@@ -43,6 +43,10 @@ fn rq6f_quarter(mut a Asm, qt int)
 
 ## The integer sum of row `r` of the four (lanes of ymm0 + ymm1 after the scales), gathered into ymm10.
 fn rq6f_row(mut a Asm, r int)
+    # The row's weights `Q4R_PF` bytes ahead (as the exact Q6_K kernel): without it one thread streamed a model's weights at
+    # the hardware prefetcher's pace.
+    for k in 0..4
+        a.prefetch(at(R10, Q4R_PF + 64 * k), 1)
     a.movzx16_rm(RAX, at(R10, 208))
     a.vmovd_xr(8, RAX)
     a.vcvtph2ps_y(8, 8)
@@ -57,8 +61,14 @@ fn rq6f_row(mut a Asm, r int)
             rq6f_quarter(mut a, qt)
             acc := if h == 0 then qt elif qt == 3 then 9 else qt + 1
             p := 4 * h + qt
-            a.vmovdqu_rm(1, acc, at(RCX, 32 * p))
-            a.dpbusd_k(1, acc, 7, at(RSI, 32 * p), 7, at(RSP, 64))
+            if a.novnni
+                # `_a2`: the scratch is added from memory, so no separate load starts the accumulator.
+                a.vpmaddubsw_m(1, 7, 7, at(RSI, 32 * p))
+                a.vpmaddwd_m(1, 7, 7, at(RSP, 64))
+                a.vpaddd_m(1, acc, 7, at(RCX, 32 * p))
+            else
+                a.vmovdqu_rm(1, acc, at(RCX, 32 * p))
+                a.vpdpbusd_m(1, acc, 7, at(RSI, 32 * p))
         if h == 0
             a.vphaddd(1, 0, 0, 1)
             a.vphaddd(1, 2, 2, 3)

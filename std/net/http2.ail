@@ -1,4 +1,4 @@
-## std.net.http2 (spec std.net.http2.1-14, ADR 1285): an HTTP/2 server
+## std.net.http2 (spec std.net.http2.1-19, ADRs 1285, 1550, 1551): an HTTP/2 server
 ## (RFC 9113) with HPACK (RFC 7541), over `net.Conn`.
 ##
 ## `serve_conn` speaks HTTP/2 on one connection that is already open: a plain
@@ -20,8 +20,18 @@
 ## `serve_streams` gives each stream to a handler as its headers arrive, to
 ## read and write the body as it goes and end it with trailers (gRPC).
 ##
-## Not here: server push (never sent), the `Upgrade: h2c` handshake from
-## HTTP/1.1, and CONNECT. The static table and the
+## With `ServeOpts.extended_connect` it also takes extended CONNECT (RFC 8441:
+## WebSocket over HTTP/2), whose streams a handler can hand to a `net.Conn`
+## with `Stream.tunnel`; the connection's task then carries both directions
+## while it goes on serving the other streams.
+##
+## With `ServeOpts.parallel` each stream's handler runs in a task of its own
+## (std.net.http2.19): the connection's task handles the frames and writes,
+## a reader task reads, and the `Stream` methods ask the connection's task
+## over channels, so a slow stream holds up only itself.
+##
+## Not here: server push (never sent), and CONNECT without `:protocol`. The
+## static table and the
 ## Huffman code are the ones the native client uses (net_h2.ail, ADR 0913).
 use std.net
 
@@ -95,6 +105,10 @@ CONN_BOOST := 16711681
 HEAD_MAX := 65536
 BODY_MAX := 16777216
 MAX_WINDOW := 2147483647
+## SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441 3).
+S_CONNECT_PROTOCOL := 8
+## The most a tunnel reads from its connection at once.
+TUNNEL_PIECE := 65536
 PLAIN := "text/plain; charset=utf-8"
 ## The answer to a client that sent HTTP/1.x instead of the preface.
 REFUSE_H1 := "HTTP/1.1 505 HTTP Version Not Supported\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 30\r\n\r\nthis server speaks HTTP/2 only"
@@ -256,11 +270,19 @@ pub fn Hpack.decode(mut self, block bytes) List[Field] ! H2Error
     self.blk = block
     self.pos = 0
     mut out := List[Field]()
+    # What the fields take decoded (RFC 7541 4.1), bounded as the server
+    # announces in SETTINGS_MAX_HEADER_LIST_SIZE: indexed fields cost a
+    # byte each, so without a bound a small block names megabytes.
+    mut listed := 0
     while self.pos < block.len()
         c := block[self.pos].to_int()
         if c >= 128
             sel := self.int_in(7)?
-            out.push(self.entry(sel)?)
+            f := self.entry(sel)?
+            listed += f.name.byte_len() + f.value.byte_len() + 32
+            if listed > HEAD_MAX
+                return bad_block("the header list decodes to over {HEAD_MAX} bytes")
+            out.push(f)
         elif c.bit_and(224) == 32
             sz := self.int_in(5)?
             if sz > 4096
@@ -275,6 +297,9 @@ pub fn Hpack.decode(mut self, block bytes) List[Field] ! H2Error
             f := Field(name: name, value: value)
             if indexed
                 self.add(f)
+            listed += f.name.byte_len() + f.value.byte_len() + 32
+            if listed > HEAD_MAX
+                return bad_block("the header list decodes to over {HEAD_MAX} bytes")
             out.push(f)
     self.blk = b""
     out
@@ -372,6 +397,8 @@ struct StreamState
     out bytes
     ## How much of `out` has been sent.
     sent int
+    ## The stream is a tunnel's (std.net.http2.18).
+    tunnel bool = false
 
 struct Session
     conn net.Conn
@@ -402,6 +429,12 @@ struct Session
     ## Frames not yet written: sent in one write before the next read, so
     ## small frames don't wait on Nagle's algorithm and delayed ACKs.
     wbuf List[u8]
+    ## Extended CONNECT is on (std.net.http2.17).
+    ext bool = false
+    ## The streams carried to connections (std.net.http2.18).
+    tunnels List[Tunnel] = []
+    ## Parallel mode: handlers still running (std.net.http2.19).
+    busy int = 0
 
 fn new_session(conn net.Conn) Session
     Session(
@@ -459,6 +492,8 @@ fn Session.complete(mut self, sid int)
         self.ready.push(sid)
 
 fn Session.forget(mut self, sid int)
+    if self.streams.contains(sid) and self.streams[sid].tunnel
+        self.drop_tunnel(sid)
     self.streams.remove(sid)
     self.ready = self.ready.filter(|x| x != sid)
     self.sending = self.sending.filter(|x| x != sid)
@@ -475,6 +510,9 @@ fn Session.fill(mut self, n int) bool ! H2Error
     if self.buf.len() < n
         self.push_out()?
     while self.buf.len() < n
+        if self.tunnels.len() > 0
+            # The tunnels are carried until the client has something to read.
+            self.serve_tunnels()?
         chunk := self.conn.read_bytes(65536) else err
             if net_timed_out(err.kind) and self.buf.len() == 0
                 return false
@@ -534,7 +572,10 @@ fn Session.start(mut self) ! H2Error
         self.conn.close()
         return fail(H2Kind.NotHttp2, "the client did not send the HTTP/2 preface")
     self.buf = self.buf[PREFACE.len()..self.buf.len()]
-    ours := settings_bytes([(3, MAX_STREAMS), (4, RECV_WINDOW), (5, MAX_FRAME), (6, HEAD_MAX)])
+    mut pairs := [(3, MAX_STREAMS), (4, RECV_WINDOW), (5, MAX_FRAME), (6, HEAD_MAX)]
+    if self.ext
+        pairs.push((S_CONNECT_PROTOCOL, 1))
+    ours := settings_bytes(pairs)
     boost := frame_bytes(T_WINDOW, 0, 0, u32_bytes(CONN_BOOST))
     self.send(frame_bytes(T_SETTINGS, 0, 0, ours) + boost)?
     first := self.read_frame()?
@@ -593,6 +634,11 @@ fn Session.on_data(mut self, f Frame) ! H2Error
     if st.ended
         self.reset(f.sid, E_STREAM_CLOSED)?
         return
+    if st.tunnel
+        self.tunnel_data(f.sid, body, f.flags.bit_and(F_END_STREAM) != 0)?
+        if f.data.len() > 0 and self.streams.contains(f.sid) and not self.streams[f.sid].ended
+            self.send(frame_bytes(T_WINDOW, 0, f.sid, u32_bytes(f.data.len())))?
+        return
     if st.data.len() + body.len() > BODY_MAX
         st.too_big = true
     elif not st.too_big
@@ -648,10 +694,10 @@ fn Session.block_done(mut self) ! H2Error
         self.streams[sid] = st
         self.complete(sid)
         return
-    if self.streams.len() >= MAX_STREAMS
+    if self.streams.len() >= MAX_STREAMS or self.busy >= MAX_STREAMS
         self.reset(sid, E_REFUSED)?
         return
-    if malformed(fields)
+    if malformed(fields, self.ext)
         self.reset(sid, E_PROTOCOL)?
         return
     self.streams[sid] = StreamState(
@@ -739,23 +785,30 @@ PSEUDO := [":method", ":scheme", ":path", ":authority"]
 ## Connection-specific fields, which HTTP/2 forbids (RFC 9113 8.2.2).
 HOP := ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"]
 
-## std.net.http2.3: whether a request's fields break RFC 9113 8.2-8.3.
-fn malformed(fields List[Field]) bool
+## std.net.http2.3: whether a request's fields break RFC 9113 8.2-8.3; with
+## extended CONNECT on (`ext`), `:protocol` is allowed on a CONNECT that
+## has `:authority` too (RFC 8441 4, std.net.http2.17).
+fn malformed(fields List[Field], ext bool) bool
     mut regular := false
     mut seen := Set[str]()
+    mut method := ""
     for f in fields
         if f.name == "" or f.name != f.name.to_lower()
             return true
         if f.name.starts_with(":")
             if regular or seen.contains(f.name)
                 return true
-            if not PSEUDO.contains(f.name)
+            if not PSEUDO.contains(f.name) and not (ext and f.name == ":protocol")
                 return true
+            if f.name == ":method"
+                method = f.value
             seen.add(f.name)
         else
             regular = true
             if HOP.contains(f.name) or (f.name == "te" and f.value != "trailers")
                 return true
+    if seen.contains(":protocol") and (method != "CONNECT" or not seen.contains(":authority"))
+        return true
     not seen.contains(":method") or not seen.contains(":scheme") or not seen.contains(":path")
 
 fn hex_val(c int) int
@@ -793,7 +846,10 @@ fn request_of(st StreamState, peer str) net.Request
     mut method := ""
     mut target := ""
     mut authority := ""
-    mut headers := Map[str, str]()
+    # Repeated fields are gathered, then joined once: joining as they come
+    # copies the value so far for every repeat.
+    mut parts := Map[str, List[str]]()
+    mut order := List[str]()
     for f in st.fields
         if f.name == ":method"
             method = f.value
@@ -802,11 +858,15 @@ fn request_of(st StreamState, peer str) net.Request
         elif f.name == ":authority"
             authority = f.value
         elif not f.name.starts_with(":")
-            sep := if f.name == "cookie" then "; " else ", "
-            if prior := headers.get(f.name)
-                headers[f.name] = "{prior}{sep}{f.value}"
-            else
-                headers[f.name] = f.value
+            if not parts.contains(f.name)
+                order.push(f.name)
+                parts[f.name] = List[str]()
+            mut got := parts[f.name]
+            got.push(f.value)
+            parts[f.name] = got
+    mut headers := Map[str, str]()
+    for name in order
+        headers[name] = parts[name].join(if name == "cookie" then "; " else ", ")
     if authority != "" and not headers.contains("host")
         headers["host"] = authority
     mut query := Map[str, str]()
@@ -913,37 +973,42 @@ fn Session.reply(mut self, sid int, method str, resp net.Response) ! H2Error
 ## flow-control windows; reads the client's frames while every window is shut.
 fn Session.flush(mut self) ! H2Error
     while self.sending.len() > 0
-        mut moved := false
-        turn := self.sending
-        for sid in turn
-            if not self.streams.contains(sid)
-                continue
-            st := self.streams[sid]
-            left := st.out.len() - st.sent
-            mut n := left
-            if n > self.max_frame
-                n = self.max_frame
-            if n > st.win
-                n = st.win
-            if n > self.win
-                n = self.win
-            if n <= 0
-                continue
-            done := n == left
-            piece := st.out[st.sent..st.sent + n]
-            self.send(frame_bytes(T_DATA, if done then F_END_STREAM else 0, sid, piece))?
-            self.win -= n
-            moved = true
-            if done
-                self.forget(sid)
-            else
-                self.streams[sid].win -= n
-                self.streams[sid].sent += n
-        if not moved and self.sending.len() > 0
+        if not self.send_round()? and self.sending.len() > 0
             f := self.read_frame()?
             if f.ty < 0
                 return fail(H2Kind.Closed, "the client went away during a response")
             self.handle(f)?
+
+## One frame of each answered stream's body that the windows let out: false
+## when none could go.
+fn Session.send_round(mut self) bool ! H2Error
+    mut moved := false
+    turn := self.sending
+    for sid in turn
+        if not self.streams.contains(sid)
+            continue
+        st := self.streams[sid]
+        left := st.out.len() - st.sent
+        mut n := left
+        if n > self.max_frame
+            n = self.max_frame
+        if n > st.win
+            n = st.win
+        if n > self.win
+            n = self.win
+        if n <= 0
+            continue
+        done := n == left
+        piece := st.out[st.sent..st.sent + n]
+        self.send(frame_bytes(T_DATA, if done then F_END_STREAM else 0, sid, piece))?
+        self.win -= n
+        moved = true
+        if done
+            self.forget(sid)
+        else
+            self.streams[sid].win -= n
+            self.streams[sid].sent += n
+    moved
 
 ## std.net.http2.2: answers the complete requests in the order they
 ## completed, then sends their bodies interleaved. The handlers run in the
@@ -1043,6 +1108,10 @@ pub struct Stream
     pub peer str
     ## Every field of the request's HEADERS, pseudo-header fields first.
     pub fields List[Field]
+    ## An extended CONNECT's `:protocol` (`websocket`), else "" (std.net.http2.17).
+    pub protocol str = ""
+    ## Parallel mode: the methods go through the connection's task (std.net.http2.19).
+    link Link? = none
 
 ## The fields of a streamed answer or of trailers: names lower case, values
 ## checked (std.net.11); none when one breaks the rules.
@@ -1069,7 +1138,7 @@ fn Session.next_open(mut self) int ! H2Error
             self.opened = self.opened[1..]
             if self.streams.contains(sid)
                 return sid
-        if self.goaway and self.blk_sid == 0
+        if self.goaway and self.blk_sid == 0 and self.tunnels.len() == 0
             return -1
         f := self.read_frame()?
         if f.ty < 0
@@ -1149,7 +1218,7 @@ fn Session.finish_stream(mut self, sid int, trailers Map[str, str]) ! H2Error
 ## After a handler: a stream it left unanswered gets `500`, one it left open
 ## is finished with no trailers.
 fn Session.after_handler(mut self, sid int) ! H2Error
-    if not self.streams.contains(sid)
+    if not self.streams.contains(sid) or self.streams[sid].tunnel
         return
     if self.streams[sid].answering
         self.finish_stream(sid, Map[str, str]())?
@@ -1219,6 +1288,11 @@ fn Stream.failed(self) H2Error?
 ## std.net.http2.12: the next chunk of the request body as it arrives, empty at
 ## its end. Fails with kind `Closed` once the client reset the stream.
 pub fn Stream.read(self) bytes ! H2Error
+    if l := self.link
+        r := l.call(cmd_of(C_READ, self.id, l.back))
+        if e := r.err
+            return e
+        return r.data
     out := self.sess.c_take(self.id)
     if e := self.failed()
         return e
@@ -1237,6 +1311,12 @@ pub fn Stream.read_all(self) bytes ! H2Error
 ## std.net.http2.13: sends the response's HEADERS (status 200 to 599, the
 ## headers in lower case, no `content-length` or connection-specific fields).
 pub fn Stream.respond(self, status int, headers Map[str, str]) ! H2Error
+    if l := self.link
+        mut c := cmd_of(C_RESPOND, self.id, l.back)
+        c.status = status
+        c.headers = headers
+        l.check(c)?
+        return
     self.sess.c_open(self.id, status, headers)
     if e := self.failed()
         return e
@@ -1244,6 +1324,11 @@ pub fn Stream.respond(self, status int, headers Map[str, str]) ! H2Error
 ## std.net.http2.13: sends `data` as DATA frames, waiting (and handling the
 ## client's frames) while the stream's or the connection's window is shut.
 pub fn Stream.write(self, data bytes) ! H2Error
+    if l := self.link
+        mut c := cmd_of(C_WRITE, self.id, l.back)
+        c.data = data
+        l.check(c)?
+        return
     self.sess.c_write(self.id, data)
     if e := self.failed()
         return e
@@ -1251,6 +1336,11 @@ pub fn Stream.write(self, data bytes) ! H2Error
 ## std.net.http2.13: ends the response: with `trailers` as a last HEADERS
 ## frame (gRPC's `grpc-status`), or an empty DATA frame when there are none.
 pub fn Stream.finish(self, trailers Map[str, str]) ! H2Error
+    if l := self.link
+        mut c := cmd_of(C_FINISH, self.id, l.back)
+        c.headers = trailers
+        l.check(c)?
+        return
     self.sess.c_finish(self.id, trailers)
     if e := self.failed()
         return e
@@ -1258,6 +1348,11 @@ pub fn Stream.finish(self, trailers Map[str, str]) ! H2Error
 ## std.net.http2.13: abandons the stream with RST_STREAM and the error `code`
 ## (RFC 9113 7: 0 `NO_ERROR`, 8 `CANCEL`, ...).
 pub fn Stream.reset(self, code int) ! H2Error
+    if l := self.link
+        mut c := cmd_of(C_RESET, self.id, l.back)
+        c.code = code
+        l.check(c)?
+        return
     self.sess.c_reset(self.id, code)
     if e := self.failed()
         return e
@@ -1266,6 +1361,8 @@ pub fn Stream.reset(self, code int) ! H2Error
 ## the smaller of the stream's and the connection's send windows, 0 once the
 ## stream has ended.
 pub fn Stream.window(self) int
+    if l := self.link
+        return l.call(cmd_of(C_WINDOW, self.id, l.back)).n
     if not self.sess.streams.contains(self.id)
         return 0
     w := self.sess.streams[self.id].win
@@ -1291,6 +1388,61 @@ pub fn serve_streams_after(conn net.Conn, early bytes, handler fn(Stream)) ! H2E
     sess.c_start()
     stream_loop(conn, sess, handler)?
 
+## std.net.http2.17: what `serve_streams_with` serves a connection with.
+pub struct ServeOpts
+    ## The connection's first bytes, already read by the caller (as
+    ## `serve_streams_after`).
+    pub early bytes = b""
+    ## Announce SETTINGS_ENABLE_CONNECT_PROTOCOL and take extended CONNECT
+    ## requests (RFC 8441): `:method` CONNECT with `:protocol`, `:scheme`,
+    ## `:path` and `:authority`.
+    pub extended_connect bool = false
+    ## Run each stream's handler in a task of its own (std.net.http2.19), so
+    ## a slow stream does not hold up the others on the connection.
+    pub parallel bool = false
+    ## Parallel mode: the connection ends after this many milliseconds with
+    ## nothing from the client and no handler running.
+    pub idle_ms int = 30000
+
+## std.net.http2.17: `serve_streams_after` with `opts`.
+pub fn serve_streams_with(conn net.Conn, opts ServeOpts, handler fn(Stream)) ! H2Error
+    mut first := new_session(conn)
+    first.buf = opts.early
+    first.streaming = true
+    first.ext = opts.extended_connect
+    if opts.parallel
+        first.start() else err
+            conn.close()
+            return err
+        par_serve(first, opts.idle_ms, handler)?
+        return
+    sess := ref first
+    sess.c_start()
+    stream_loop(conn, sess, handler)?
+
+## std.net.http2.17: `serve_streams_upgraded` with `opts`.
+pub fn serve_streams_upgraded_with(
+    conn net.Conn,
+    opts ServeOpts,
+    fields List[Field],
+    body bytes,
+    settings bytes,
+    handler fn(Stream),
+) ! H2Error
+    mut first := new_session(conn)
+    first.buf = opts.early
+    first.streaming = true
+    first.ext = opts.extended_connect
+    if opts.parallel
+        first.upgrade(fields, body, settings) else err
+            conn.close()
+            return err
+        par_serve(first, opts.idle_ms, handler)?
+        return
+    sess := ref first
+    sess.c_upgrade(fields, body, settings)
+    stream_loop(conn, sess, handler)?
+
 ## std.net.http2.16: `serve_streams_after` on a connection a client upgraded
 ## from HTTP/1.1 (RFC 7540 3.2), after the caller has answered `101`. The
 ## request that asked for the upgrade is stream 1, already complete:
@@ -1314,12 +1466,13 @@ pub fn serve_streams_upgraded(
     stream_loop(conn, sess, handler)?
 
 fn Session.c_upgrade(mut self, fields List[Field], body bytes, settings bytes)
-    self.apply_settings(settings) else err
+    self.upgrade(fields, body, settings) else err
         self.err = err
-        return
-    self.start() else err
-        self.err = err
-        return
+
+## The upgrade request becomes stream 1 (std.net.http2.16).
+fn Session.upgrade(mut self, fields List[Field], body bytes, settings bytes) ! H2Error
+    self.apply_settings(settings)?
+    self.start()?
     self.streams[1] = StreamState(
         fields: fields,
         data: body,
@@ -1355,12 +1508,632 @@ fn stream_loop(conn net.Conn, sess ref Session, handler fn(Stream)) ! H2Error
             headers: req.headers,
             peer: req.peer,
             fields: st.fields,
+            protocol: protocol_of(st.fields),
         ))
         sess.c_after(sid)
         if e := sess.err
+            sess.close_tunnels()
             conn.close()
             return e
+    sess.close_tunnels()
     sess.goodbye()
+
+# ---- parallel handlers (std.net.http2.19) ----
+
+# What a parallel handler asks of the connection's task.
+C_READ := 1
+C_RESPOND := 2
+C_WRITE := 3
+C_FINISH := 4
+C_RESET := 5
+C_WINDOW := 6
+C_TUNNEL := 7
+C_DONE := 8
+## How often, in milliseconds, the reader task looks whether to stop.
+PAR_SLICE := 1000
+## How often a parallel tunnel looks whether the client's side has ended.
+TUNNEL_SLICE := 250
+
+## A request from a handler's task to the connection's task. One `Reply`
+## comes back on `back`, except for `C_DONE`.
+struct Cmd
+    kind int
+    sid int
+    back Channel[Reply]
+    status int
+    headers Map[str, str]
+    data bytes
+    code int
+
+struct Reply
+    data bytes
+    n int
+    err H2Error?
+
+## A parallel handler's way to the connection's task.
+struct Link
+    cmds Channel[Cmd]
+    back Channel[Reply]
+
+## What the reader task hands the connection's task.
+struct Got
+    data bytes
+    ## Nothing arrived for the idle time.
+    idle bool
+    ## The client closed the connection, it failed, or the reader stopped.
+    eof bool
+
+## A handler's call that waits on the client: a read for body, a write for
+## the send windows.
+struct Wait
+    kind int
+    sid int
+    back Channel[Reply]
+    data bytes
+    at int
+
+fn cmd_of(kind int, sid int, back Channel[Reply]) Cmd
+    Cmd(kind: kind, sid: sid, back: back, status: 0, headers: Map[str, str](), data: b"", code: 0)
+
+fn ok_reply() Reply
+    Reply(data: b"", n: 0, err: none)
+
+fn err_reply(e H2Error) Reply
+    Reply(data: b"", n: 0, err: e)
+
+fn ended_reply() Reply
+    err_reply(fail(H2Kind.Closed, "the connection has ended"))
+
+fn gone_reply(sid int) Reply
+    err_reply(fail(H2Kind.Closed, "stream {sid} was reset or has finished"))
+
+fn Link.call(self, c Cmd) Reply
+    self.cmds.send(c)
+    self.back.recv() else ended_reply()
+
+fn Link.check(self, c Cmd) ! H2Error
+    r := self.call(c)
+    if e := r.err
+        return e
+
+## Whether a failure is the stream's alone (the handler hears of it), not
+## the connection's.
+fn stream_level(k H2Kind) bool
+    match k
+        H2Kind.Usage => true
+        H2Kind.Closed => true
+        H2Kind.NotHttp2 => false
+        H2Kind.Protocol => false
+        H2Kind.TimedOut => false
+        H2Kind.Net => false
+
+## The reader task: what the client sends goes to `got` as it arrives.
+## Waits in slices so a stop is seen: a read blocked on the connection would
+## only end at its timeout.
+fn par_read(conn net.Conn, got Channel[Got], stop Atomic[int], idle_ms int)
+    mut quiet := 0
+    while stop.load() == 0
+        i := net.wait_readable([conn], PAR_SLICE) else err
+            break
+        if i < 0
+            quiet += PAR_SLICE
+            if quiet >= idle_ms
+                quiet = 0
+                got.send(Got(data: b"", idle: true, eof: false))
+            continue
+        quiet = 0
+        chunk := conn.read_bytes(65536) else err
+            break
+        if chunk.len() == 0
+            break
+        got.send(Got(data: chunk, idle: false, eof: false))
+    got.send(Got(data: b"", idle: false, eof: true))
+
+## A handler call in a task of its own, so that a trap ends the stream, not
+## the connection.
+fn par_call(conn net.Conn, peer str, sid int, fields List[Field], link Link, handler fn(Stream))
+    mut solo := new_session(conn)
+    sess := ref solo
+    st := StreamState(
+        fields: fields,
+        data: b"",
+        ended: true,
+        too_big: false,
+        win: 0,
+        answering: false,
+        out: b"",
+        sent: 0,
+    )
+    req := request_of(st, peer)
+    handler(Stream(
+        sess: sess,
+        id: sid,
+        method: req.method,
+        path: req.path,
+        query: req.query,
+        headers: req.headers,
+        peer: req.peer,
+        fields: fields,
+        protocol: protocol_of(fields),
+        link: link,
+    ))
+
+fn par_stream(conn net.Conn, peer str, sid int, fields List[Field], link Link, handler fn(Stream))
+    t := spawn par_call(conn, peer, sid, fields, link, handler)
+    mut c := cmd_of(C_DONE, sid, link.back)
+    t.wait() else err
+        c.code = 1
+    link.cmds.send(c)
+
+## The whole frames buffered: handled.
+fn Session.par_frames(mut self) ! H2Error
+    while self.buf.len() >= 9
+        n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+        if n <= MAX_FRAME and self.buf.len() < 9 + n
+            return
+        f := self.read_frame()?
+        self.handle(f)?
+
+## A handler's request: answered at once, or kept in `waits`.
+fn Session.par_cmd(mut self, c Cmd, mut waits List[Wait]) ! H2Error
+    if c.kind == C_READ
+        waits.push(Wait(kind: C_READ, sid: c.sid, back: c.back, data: b"", at: 0))
+        return
+    if c.kind == C_WINDOW
+        mut n := 0
+        if self.streams.contains(c.sid)
+            w := self.streams[c.sid].win
+            n = if w < self.win then w else self.win
+        c.back.send(Reply(data: b"", n: n, err: none))
+        return
+    if not self.streams.contains(c.sid)
+        c.back.send(gone_reply(c.sid))
+        return
+    if c.kind == C_WRITE
+        if not self.streams[c.sid].answering
+            c.back.send(err_reply(usage("write before respond on stream {c.sid}")))
+        elif c.data.len() == 0
+            c.back.send(ok_reply())
+        else
+            waits.push(Wait(kind: C_WRITE, sid: c.sid, back: c.back, data: c.data, at: 0))
+        return
+    self.par_act(c) else err
+        c.back.send(err_reply(err))
+        if not stream_level(err.kind)
+            return err
+        return
+    c.back.send(ok_reply())
+
+fn Session.par_act(mut self, c Cmd) ! H2Error
+    if c.kind == C_RESPOND
+        self.open_response(c.sid, c.status, c.headers)?
+    elif c.kind == C_FINISH
+        self.finish_stream(c.sid, c.headers)?
+    elif c.kind == C_RESET
+        self.reset(c.sid, c.code)?
+    elif c.kind == C_TUNNEL
+        if not self.streams[c.sid].answering
+            return usage("tunnel before respond on stream {c.sid}")
+
+## Answers the reads that have body (or an end), and sends what the windows
+## let out of the writes, a frame of each in turn.
+fn Session.par_waits(mut self, mut waits List[Wait]) ! H2Error
+    mut i := 0
+    while i < waits.len()
+        w := waits[i]
+        if w.kind != C_READ
+            i += 1
+            continue
+        if not self.streams.contains(w.sid)
+            w.back.send(gone_reply(w.sid))
+        elif self.streams[w.sid].too_big
+            self.reset(w.sid, E_CALM)?
+            w.back.send(err_reply(fail(
+                H2Kind.Protocol,
+                "stream {w.sid} buffered over {BODY_MAX} unread bytes",
+            )))
+        elif self.streams[w.sid].data.len() > 0
+            data := self.streams[w.sid].data
+            self.streams[w.sid].data = b""
+            w.back.send(Reply(data: data, n: 0, err: none))
+        elif self.streams[w.sid].ended
+            w.back.send(ok_reply())
+        else
+            i += 1
+            continue
+        _ := waits.remove_at(i)
+    mut moved := true
+    while moved
+        moved = false
+        i = 0
+        while i < waits.len()
+            w := waits[i]
+            if w.kind != C_WRITE
+                i += 1
+                continue
+            if not self.streams.contains(w.sid)
+                w.back.send(gone_reply(w.sid))
+                _ := waits.remove_at(i)
+                continue
+            mut n := w.data.len() - w.at
+            if n > self.max_frame
+                n = self.max_frame
+            if n > self.streams[w.sid].win
+                n = self.streams[w.sid].win
+            if n > self.win
+                n = self.win
+            if n > 0
+                self.send(frame_bytes(T_DATA, 0, w.sid, w.data[w.at..w.at + n]))?
+                self.win -= n
+                self.streams[w.sid].win -= n
+                waits[i].at += n
+                moved = true
+                if w.at + n == w.data.len()
+                    w.back.send(ok_reply())
+                    _ := waits.remove_at(i)
+                    continue
+            i += 1
+        if self.send_round()?
+            moved = true
+
+## A handler has returned (or trapped): the stream is ended as
+## `after_handler` does, or reset with INTERNAL_ERROR after a trap mid-answer.
+fn Session.par_done(mut self, sid int, trapped bool) ! H2Error
+    if not self.streams.contains(sid)
+        return
+    if self.streams[sid].answering
+        if trapped
+            self.reset(sid, E_INTERNAL)?
+        else
+            self.finish_stream(sid, Map[str, str]())?
+        return
+    self.reply(sid, "GET", plain(500, "the handler sent no response"))?
+
+## Serves a started session with a task per stream (std.net.http2.19). The
+## connection's task alone reads frames (from the reader task) and writes
+## them; handlers ask it through `cmds`.
+fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
+    mut s := first
+    conn := s.conn
+    got := Channel[Got](4)
+    cmds := Channel[Cmd](64)
+    stop := Atomic(0)
+    g := TaskGroup()
+    g.add(spawn par_read(conn, got, stop, idle_ms))
+    mut waits := List[Wait]()
+    mut failure := no_error()
+    mut gone := false
+    mut eof := false
+    while true
+        if not gone
+            s.par_frames() else err
+                failure = err
+                gone = true
+        if not gone
+            s.par_waits(mut waits) else err
+                failure = err
+                gone = true
+        if gone
+            for w in waits
+                w.back.send(ended_reply())
+            waits = List[Wait]()
+        while s.opened.len() > 0
+            sid := s.opened[0]
+            s.opened = s.opened[1..]
+            if gone or not s.streams.contains(sid)
+                continue
+            link := Link(cmds: cmds, back: Channel[Reply](1))
+            s.busy += 1
+            g.add(spawn par_stream(conn, s.peer, sid, s.streams[sid].fields, link, handler))
+        if not gone
+            s.push_out() else err
+                failure = err
+                gone = true
+        if s.busy == 0 and (gone or (s.goaway and s.blk_sid == 0))
+            break
+        select
+            c := cmds.recv() =>
+                if c.kind == C_DONE
+                    s.busy -= 1
+                    if not gone
+                        s.par_done(c.sid, c.code != 0) else err
+                            failure = err
+                            gone = true
+                elif gone
+                    c.back.send(ended_reply())
+                else
+                    s.par_cmd(c, mut waits) else err
+                        failure = err
+                        gone = true
+            r := got.recv() =>
+                if r.eof
+                    eof = true
+                    if not gone and s.buf.len() > 0
+                        failure = fail(H2Kind.Closed, "the connection closed inside a frame")
+                    gone = true
+                elif r.idle
+                    if s.busy == 0 and s.buf.len() == 0
+                        gone = true
+                elif not gone
+                    s.buf = s.buf + r.data
+            closed => break
+    stop.store(1)
+    if f := failure
+        conn.close()
+    else
+        s.goodbye()
+    while not eof
+        r := got.recv() else break
+        eof = r.eof
+    g.wait_all() else err
+        conn.close()
+    if f := failure
+        return f
+
+fn no_error() H2Error?
+    none
+
+## A parallel tunnel (std.net.http2.18 in a handler's task): this task
+## carries what `conn` sends to the client, a second task the client's DATA
+## to `conn`.
+fn par_tunnel(l Link, sid int, conn net.Conn, idle_ms int, done fn(int, int)) ! H2Error
+    if idle_ms < 1
+        return usage("a tunnel's idle time is at least 1 millisecond, not {idle_ms}")
+    l.check(cmd_of(C_TUNNEL, sid, l.back))?
+    # 2: the client's side failed, the stream ends with RST_STREAM CANCEL.
+    flag := Atomic(0)
+    up := Atomic(0)
+    last := Atomic(mono_ms())
+    g := TaskGroup()
+    g.add(spawn tunnel_up(Link(cmds: l.cmds, back: Channel[Reply](1)), sid, conn, flag, up, last))
+    mut down := 0
+    mut clean := true
+    while true
+        if flag.load() == 2
+            clean = false
+            break
+        left := last.load() + idle_ms - mono_ms()
+        if left <= 0
+            break
+        wait := if left < TUNNEL_SLICE then left else TUNNEL_SLICE
+        i := net.wait_readable([conn], wait) else err
+            clean = false
+            break
+        if i < 0
+            continue
+        piece := conn.read_bytes(TUNNEL_PIECE) else err
+            clean = false
+            break
+        last.store(mono_ms())
+        if piece.len() == 0
+            break
+        mut c := cmd_of(C_WRITE, sid, l.back)
+        c.data = piece
+        r := l.call(c)
+        if _ := r.err
+            break
+        down += piece.len()
+    if clean
+        _ := l.call(cmd_of(C_FINISH, sid, l.back))
+    else
+        mut c := cmd_of(C_RESET, sid, l.back)
+        c.code = 8
+        _ := l.call(c)
+    conn.close()
+    g.wait_all() else err
+        flag.store(2)
+    done(up.load(), down)
+
+## A parallel tunnel's client side: DATA to `conn` until the client ends its
+## side (END_STREAM), resets the stream, or a write fails.
+fn tunnel_up(l Link, sid int, conn net.Conn, flag Atomic[int], up Atomic[int], last Atomic[int])
+    while true
+        r := l.call(cmd_of(C_READ, sid, l.back))
+        if _ := r.err
+            flag.store(2)
+            return
+        if r.data.len() == 0
+            return
+        conn.write_bytes(r.data) else err
+            flag.store(2)
+            return
+        _ := up.add(r.data.len())
+        last.store(mono_ms())
+
+# ---- tunnels (std.net.http2.18) ----
+
+## A stream carried to a connection: the client's DATA is written to `conn`,
+## what `conn` sends goes back as DATA.
+struct Tunnel
+    sid int
+    conn net.Conn
+    idle_ms int
+    ## When something last moved either way (monotonic milliseconds).
+    last int
+    ## Bytes read from `conn` that the send windows have not let out yet.
+    out bytes = b""
+    ## `conn` has ended: the stream ends once `out` is sent.
+    eof bool = false
+    ## The client sent END_STREAM: nothing more goes to `conn`.
+    half bool = false
+    up int = 0
+    down int = 0
+    done fn(int, int)
+
+fn mono_ms() int
+    time.mono_ns() / 1000000
+
+fn protocol_of(fields List[Field]) str
+    for f in fields
+        if f.name == ":protocol"
+            return f.value
+    ""
+
+fn Session.tunnel_at(self, sid int) int
+    for i in 0..self.tunnels.len()
+        if self.tunnels[i].sid == sid
+            return i
+    -1
+
+## Starts carrying stream `sid` to `conn`.
+fn Session.start_tunnel(mut self, sid int, conn net.Conn, idle_ms int, done fn(int, int)) ! H2Error
+    if not self.streams.contains(sid)
+        return fail(H2Kind.Closed, "stream {sid} was reset or has finished")
+    if not self.streams[sid].answering
+        return usage("tunnel before respond on stream {sid}")
+    if self.streams[sid].tunnel
+        return usage("stream {sid} is already a tunnel")
+    if idle_ms < 1
+        return usage("a tunnel's idle time is at least 1 millisecond, not {idle_ms}")
+    self.streams[sid].tunnel = true
+    self.tunnels.push(Tunnel(sid: sid, conn: conn, idle_ms: idle_ms, last: mono_ms(), done: done))
+    # A body the client sent before the tunnel began goes first.
+    early := self.streams[sid].data
+    ended := self.streams[sid].ended
+    self.streams[sid].data = b""
+    if early.len() > 0 or ended
+        self.tunnel_data(sid, early, ended)?
+
+## The client's DATA on a tunnel's stream: to its connection.
+fn Session.tunnel_data(mut self, sid int, body bytes, end bool) ! H2Error
+    i := self.tunnel_at(sid)
+    if i < 0
+        return
+    if body.len() > 0 and not self.tunnels[i].half
+        c := self.tunnels[i].conn
+        c.write_bytes(body) else err
+            self.end_tunnel(sid, false)?
+            return
+        self.tunnels[i].up += body.len()
+        self.tunnels[i].last = mono_ms()
+    if end
+        # Half-closed: what the connection still sends goes on to the client.
+        self.tunnels[i].half = true
+        self.streams[sid].ended = true
+
+## Ends tunnel `sid`: with END_STREAM (`clean`), else RST_STREAM CANCEL.
+fn Session.end_tunnel(mut self, sid int, clean bool) ! H2Error
+    if not self.streams.contains(sid)
+        self.drop_tunnel(sid)
+        return
+    if clean
+        self.send(frame_bytes(T_DATA, F_END_STREAM, sid, b""))?
+        self.forget(sid)
+    else
+        self.reset(sid, 8)?
+
+## Closes tunnel `sid`'s connection and runs its `done`.
+fn Session.drop_tunnel(mut self, sid int)
+    i := self.tunnel_at(sid)
+    if i < 0
+        return
+    t := self.tunnels.remove_at(i)
+    t.conn.close()
+    done := t.done
+    done(t.up, t.down)
+
+## Every tunnel ends with the connection.
+fn Session.close_tunnels(mut self)
+    while self.tunnels.len() > 0
+        self.drop_tunnel(self.tunnels[0].sid)
+
+## Sends what the tunnels hold, within the send windows; ends those whose
+## connection has ended and whose bytes are all out.
+fn Session.tunnel_flush(mut self) ! H2Error
+    mut i := 0
+    while i < self.tunnels.len()
+        t := self.tunnels[i]
+        if not self.streams.contains(t.sid)
+            self.drop_tunnel(t.sid)
+            continue
+        if t.out.len() > 0
+            mut n := t.out.len()
+            if n > self.max_frame
+                n = self.max_frame
+            if n > self.streams[t.sid].win
+                n = self.streams[t.sid].win
+            if n > self.win
+                n = self.win
+            if n > 0
+                self.send(frame_bytes(T_DATA, 0, t.sid, t.out[0..n]))?
+                self.win -= n
+                self.streams[t.sid].win -= n
+                self.tunnels[i].out = t.out[n..t.out.len()]
+                self.tunnels[i].down += n
+        if self.tunnels[i].eof and self.tunnels[i].out.len() == 0
+            self.end_tunnel(t.sid, true)?
+            continue
+        i += 1
+
+## Carries the tunnels until the client's connection has something to read:
+## one wait over the client and every tunnel's connection (std.net.119).
+fn Session.serve_tunnels(mut self) ! H2Error
+    while self.tunnels.len() > 0
+        self.tunnel_flush()?
+        self.push_out()?
+        now := mono_ms()
+        mut conns := [self.conn]
+        mut which := List[int]()
+        mut wait := 0
+        mut stale := List[int]()
+        for i in 0..self.tunnels.len()
+            t := self.tunnels[i]
+            left := t.last + t.idle_ms - now
+            if left <= 0
+                stale.push(t.sid)
+                continue
+            if wait == 0 or left < wait
+                wait = left
+            # A tunnel whose window is shut reads no more until it opens.
+            if t.out.len() == 0 and not t.eof
+                conns.push(t.conn)
+                which.push(i)
+        if stale.len() > 0
+            for sid in stale
+                self.end_tunnel(sid, true)?
+            continue
+        if self.tunnels.len() == 0
+            return
+        got := net.wait_readable(conns, wait) else err
+            return from_net(err)
+        if got == 0
+            return
+        if got < 0
+            continue
+        i := which[got - 1]
+        c := self.tunnels[i].conn
+        piece := c.read_bytes(TUNNEL_PIECE) else err
+            self.end_tunnel(self.tunnels[i].sid, false)?
+            continue
+        self.tunnels[i].last = mono_ms()
+        if piece.len() == 0
+            self.tunnels[i].eof = true
+        else
+            self.tunnels[i].out = piece
+    # The frames of tunnels that just ended go out before the client is read.
+    self.push_out()?
+
+fn Session.c_tunnel(mut self, sid int, conn net.Conn, idle_ms int, done fn(int, int))
+    self.start_tunnel(sid, conn, idle_ms, done) else err
+        self.err = err
+        return
+    self.c_push()
+
+## std.net.http2.18: carries the stream to `conn` once the handler has
+## responded (`2xx` to an extended CONNECT): the client's DATA is written to
+## `conn` and what `conn` sends goes back as DATA, while the connection goes
+## on serving its other streams. The tunnel ends when `conn` ends (END_STREAM),
+## when nothing moves either way for `idle_ms`, when the client resets the
+## stream or a write to `conn` fails (RST_STREAM `CANCEL`), or with the
+## connection; then `conn` is closed and `done(up, down)` runs, with the bytes
+## that went to `conn` and back. `conn` belongs to the tunnel from the call on.
+pub fn Stream.tunnel(self, conn net.Conn, idle_ms int, done fn(int, int)) ! H2Error
+    if l := self.link
+        par_tunnel(l, self.id, conn, idle_ms, done)?
+        return
+    self.sess.c_tunnel(self.id, conn, idle_ms, done)
+    if e := self.failed()
+        return e
 
 # ---- tables (RFC 7541 appendices A and B, as net_h2.ail) ----
 
