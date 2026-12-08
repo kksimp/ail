@@ -1,0 +1,199 @@
+## std.gpu.64: a K-quant model with LayerNorms and their biases, parallel blocks and a plain feed-forward of GELU
+## (`TokenCfg.norm_ln`, `lnf_b`, `parallel`, `TokenLayer.ln1b`, `ln2b`, `gated`) against a reference in double precision here:
+## every weight is `(q - 8) / 64` for a 4-bit code `q`, which Q4_K and Q6_K hold exactly (as in std_gpu_token_kq.ail). The
+## steps' logits are the reference's within the float mode's error, and a batch through the `Prefiller` chooses the tokens
+## of the steps. Prints `gpu token ln ok` on every host: where the MSL kernels with SIMD-group operations don't run
+## (std.gpu.61) it stops there.
+use std.gpu
+use std.gpu.token
+
+fn code(r int, c int) int
+    (r * 7 + c * 3 + r * c) % 16
+
+## The same rows as Q4_K (fmt 4) or Q6_K (fmt 6) blocks.
+fn k_part(fmt int, r0 int, rows int, cols int) token.KPart
+    mut b := List[u8]()
+    for r in r0..r0 + rows
+        for k in 0..cols / 256
+            q := |l int| code(r, 256 * k + l)
+            if fmt == 4
+                b.extend([0x00.to_u8(), 0x18.to_u8(), 0x00.to_u8(), 0x1C.to_u8()])
+                b.extend([8, 8, 8, 8, 160, 160, 160, 160, 8, 8, 8, 8].map(|v| v.to_u8()))
+                for c in 0..4
+                    for l in 0..32
+                        b.push((q(64 * c + l) + 16 * q(64 * c + 32 + l)).to_u8())
+            else
+                v := |l int| q(l) + 24
+                for n in 0..2
+                    for l in 0..32
+                        b.push(((v(128 * n + l) & 15) + 16 * (v(128 * n + l + 64) & 15)).to_u8())
+                    for l in 0..32
+                        b.push(((v(128 * n + l + 32) & 15) + 16 * (v(128 * n + l + 96) & 15)).to_u8())
+                for n in 0..2
+                    for l in 0..32
+                        h := (v(128 * n + l) >> 4)
+                            + 4 * (v(128 * n + l + 32) >> 4)
+                            + 16 * (v(128 * n + l + 64) >> 4)
+                            + 64 * (v(128 * n + l + 96) >> 4)
+                        b.push(h.to_u8())
+                for _i in 0..16
+                    b.push(8.to_u8())
+                b.extend([0x00.to_u8(), 0x18.to_u8()])
+    token.KPart(fmt: fmt, rows: rows, w: bytes.from_list(b), bias: [])
+
+## Row `r` of a matrix of `cols` columns made of `code`s from row `r0`, as numbers.
+fn row(r int, cols int) List[float]
+    [(code(r, c) - 8).to_float() / 64.0 for c in 0..cols]
+
+fn matvec(r0 int, rows int, x List[float]) List[float]
+    mut y := List[float]()
+    for r in r0..r0 + rows
+        w := row(r - r0, x.len())
+        mut s := 0.0
+        for c in 0..x.len()
+            s += w[c] * x[c]
+        y.push(s)
+    y
+
+## LayerNorm with the weights 1 and the bias `bias`.
+fn ln(x List[float], bias List[float]) List[float]
+    mut m := 0.0
+    for v in x
+        m += v
+    m = m / x.len().to_float()
+    mut q := 0.0
+    for v in x
+        q += (v - m) * (v - m)
+    k := 1.0 / (q / x.len().to_float() + 0.000001).sqrt()
+    [(x[i] - m) * k + bias[i] for i in 0..x.len()]
+
+fn bias(l int) List[float]
+    [((i + 3 * l) % 7).to_float() / 50.0 - 0.06 for i in 0..256]
+
+fn gelu(g float) float
+    0.5 * g * (1.0 + (0.7978845608028654 * (g + 0.044715 * g * g * g)).tanh())
+
+## RoPE of `heads` heads of 128 at `pos`, the halves turning (theta 10000).
+fn rope(v List[float], heads int, pos int) List[float]
+    mut out := v
+    for h in 0..heads
+        for i in 0..64
+            f := 1.0 / (10000.0).pow(2.0 * i.to_float() / 128.0)
+            c := (pos.to_float() * f).cos()
+            s := (pos.to_float() * f).sin()
+            a := v[h * 128 + i]
+            b := v[h * 128 + 64 + i]
+            out[h * 128 + i] = a * c - b * s
+            out[h * 128 + 64 + i] = b * c + a * s
+    out
+
+## The reference's logits for inputs `xs` at positions 0 ..: LayerNorms with the biases `bias`, parallel blocks, the
+## plain feed-forward `down(gelu(up))`.
+fn reference(xs List[List[float]]) List[List[float]]
+    mut ks := [List[List[float]](), List[List[float]]()]
+    mut vs := [List[List[float]](), List[List[float]]()]
+    mut out := List[List[float]]()
+    for pos in 0..xs.len()
+        mut x := xs[pos]
+        for l in 0..2
+            h := ln(x, bias(2 * l))
+            q := rope(matvec(0, 256, h), 2, pos)
+            k := rope(matvec(256, 128, h), 1, pos)
+            v := matvec(384, 128, h)
+            ks[l].push(k)
+            vs[l].push(v)
+            mut att := List[float]()
+            for hh in 0..2
+                mut sc := List[float]()
+                for t in 0..pos + 1
+                    mut d := 0.0
+                    for j in 0..128
+                        d += q[hh * 128 + j] * ks[l][t][j]
+                    sc.push(d / (128.0).sqrt())
+                mut mx := sc[0]
+                for s in sc
+                    mx = mx.max(s)
+                mut sum := 0.0
+                for s in sc
+                    sum += (s - mx).exp()
+                for j in 0..128
+                    mut a := 0.0
+                    for t in 0..pos + 1
+                        a += (sc[t] - mx).exp() / sum * vs[l][t][j]
+                    att.push(a)
+            o := matvec(0, 256, att)
+            u := matvec(0, 512, ln(x, bias(2 * l + 1)))
+            dn := matvec(0, 256, [gelu(g) for g in u])
+            x = [x[i] + o[i] + dn[i] for i in 0..256]
+        out.push(matvec(0, 100, ln(x, bias(9))))
+    out
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu token ln ok")
+        return
+    if not dev.msl_simd()
+        print("gpu token ln ok")
+        return
+    cfg := token.TokenCfg(
+        dim: 256,
+        nh: 2,
+        nkv: 1,
+        hd: 128,
+        ffn: 512,
+        layers: 2,
+        vocab: 100,
+        group: 64,
+        maxn: 8,
+        planes: 0,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+        act: 1,
+        norm_ln: true,
+        lnf_b: bias(9),
+        parallel: true,
+    )
+    ones := |n int| token.upload_f32(dev, [1.0 for _i in 0..n])
+    mut ls := List[token.TokenLayer]()
+    for l in 0..cfg.layers
+        ls.push(token.TokenLayer(
+            qkv: token.upload_kmat(dev, 256, [
+                k_part(4, 0, 256, 256),
+                k_part(4, 256, 128, 256),
+                k_part(6, 384, 128, 256),
+            ])?,
+            o: token.upload_kmat(dev, 256, [k_part(4, 0, 256, 256)])?,
+            gu: token.upload_kmat(dev, 256, [k_part(4, 0, 512, 256)])?,
+            down: token.upload_kmat(dev, 512, [k_part(6, 0, 256, 512)])?,
+            ln1: ones(256)?,
+            ln2: ones(256)?,
+            ln1b: bias(2 * l),
+            ln2b: bias(2 * l + 1),
+            gated: false,
+        ))
+    head := token.upload_kmat(dev, 256, [k_part(6, 0, 100, 256)])?
+    dk := token.open_decoder(dev, cfg, ls, ones(256)?, head)?
+    assert(not dk.plain(), "std.gpu.64: LayerNorm is a model option")
+    xs := [[((t * 7 + i * 3) % 13).to_float() / 8.0 - 0.7 for i in 0..256] for t in 0..4]
+    want := reference(xs)
+    mut bad := 0
+    mut steps := List[int]()
+    for pos in 0..xs.len()
+        steps.push(dk.step(xs[pos], pos)?)
+        a := dk.read_logits()?
+        mut big := 0.0
+        mut diff := 0.0
+        for i in 0..100
+            big = big.max(want[pos][i].abs())
+            diff = diff.max((a[i] - want[pos][i]).abs())
+        if not (diff <= 0.005 * big) or big == 0.0
+            print("position {pos}: max |logit| {big}, max difference {diff}")
+            bad += 1
+    mut pf := token.open_prefiller(token.open_decoder(dev, cfg, ls, ones(256)?, head)?, 8)?
+    got := pf.run(xs, 0, true)?
+    if got != steps
+        bad += 1
+        print("prefill: tokens {got}, steps {steps}")
+    print(if bad == 0 then "gpu token ln ok" else "gpu token ln: {bad} checks differ")
