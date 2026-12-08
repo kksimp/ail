@@ -10,12 +10,16 @@ use codegen
 
 ## Whether `name` is one of the context kernels.
 pub fn is_ctx_kernel(name str) bool
-    name == "rt.ctx_save" or name == "rt.ctx_jump" or name == "rt.ctx_start"
+    name == "rt.ctx_save"
+        or name == "rt.ctx_jump"
+        or name == "rt.ctx_start"
+        or name == "rt.cpu_pause"
 
 pub fn gen_ctx_kernel(mut a Asm, name str)
     match name
         "rt.ctx_save" => kernel_ctx_save(mut a)
         "rt.ctx_jump" => kernel_ctx_jump(mut a)
+        "rt.cpu_pause" => kernel_cpu_pause(mut a)
         _ => kernel_ctx_start(mut a)
 
 ## The registers a context keeps, in order from byte 16.
@@ -61,3 +65,9 @@ fn kernel_ctx_start(mut a Asm)
     a.mov_rr(RDI, RDX)
     a.call_reg(RSI)
     a.ud2()
+
+## `cpu_pause()`: the spin-wait hint `pause` (F3 90), for the pool's looks (task.ail).
+fn kernel_cpu_pause(mut a Asm)
+    a.byte(243)
+    a.byte(144)
+    a.ret()
