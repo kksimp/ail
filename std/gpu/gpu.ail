@@ -4340,6 +4340,8 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
                 "vkCreateDescriptorPool",
             )?
             dpool = cell.read()
+            mem.free(psz)
+            mem.free(dpci)
         cbai := vk_rec(4)
         cbai.write(40)
         cbai.offset(2).write(vk_st(self.vk, 5))
@@ -4348,12 +4350,15 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
             vkAllocateCommandBuffers(self.dev, addr_int(cbai), addr_int(cell)),
             "vkAllocateCommandBuffers",
         )?
+        mem.free(cbai)
         cb := vk_rec(1)
         cb.write(cell.read())
+        mem.free(cell)
         begin := vk_rec(4)
         begin.write(42)
         begin.offset(2).write(1)
         vk_check(vkBeginCommandBuffer(cb.read(), addr_int(begin)), "vkBeginCommandBuffer")?
+        mem.free(begin)
         bar := vk_rec(3)
         bar.write(46)
         bar.offset(2).write(w32(64, 96))
@@ -4385,6 +4390,8 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
                 vkAllocateDescriptorSets(self.dev, addr_int(dsai), addr_int(set)),
                 "vkAllocateDescriptorSets",
             )?
+            mem.free(lc)
+            mem.free(dsai)
             infos := vk_rec(3 * nb)
             writes := vk_rec(8 * nb)
             for b in 0..nb
@@ -4400,6 +4407,10 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
             vkUpdateDescriptorSets(self.dev, nb, addr_int(writes), 0, 0)
             vkCmdBindPipeline(cb.read(), 1, j.p.pso)
             vkCmdBindDescriptorSets(cb.read(), 1, j.p.layout, 0, 1, addr_int(set), 0, 0)
+            # The driver copies the records it is given at each call (#2478): they go back at once.
+            mem.free(infos)
+            mem.free(writes)
+            mem.free(set)
             nc := j.consts.len() + 1
             pc := vk_rec((nc + 1) / 2)
             for k in 0..nc
@@ -4407,6 +4418,7 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
                 w := pc.offset(k / 2)
                 w.write(w.read().bit_or(v.bit_and(4294967295).shl(32 * (k % 2))))
             vkCmdPushConstants(cb.read(), j.p.layout, 32, 0, nc * 4, addr_int(pc))
+            mem.free(pc)
             groups := (j.n + j.p.width - 1) / j.p.width
             vkCmdDispatch(
                 cb.read(),
@@ -4424,6 +4436,8 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         hbar.offset(2).write(w32(64, 8192))
         vkCmdPipelineBarrier(cb.read(), 2048, 16384, 0, 1, addr_int(hbar), 0, 0, 0, 0)
         vk_check(vkEndCommandBuffer(cb.read()), "vkEndCommandBuffer")?
+        mem.free(bar)
+        mem.free(hbar)
         si := vk_rec(9)
         si.write(4)
         si.offset(5).write(1)
@@ -4433,6 +4447,7 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         mem.free(shadow)
         t1 := time.mono_ns()
         vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
+        mem.free(si)
         t2 := time.mono_ns()
         vk_check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
         if qpool != 0
@@ -4446,6 +4461,7 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
                     io.eprint("  job {i}: n {j.n} tg {j.tg} bufs {j.bufs.len()} device {1000.0 * (ms[i + 1] - ms[i]):.1} us")
             vkDestroyQueryPool(self.dev, qpool, 0)
         vkFreeCommandBuffers(self.dev, vk_st(self.vk, 5), 1, addr_int(cb))
+        mem.free(cb)
         if dpool != 0
             vkDestroyDescriptorPool(self.dev, dpool, 0)
 
