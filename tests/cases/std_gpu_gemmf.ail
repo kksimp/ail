@@ -1,7 +1,8 @@
 ## std.gpu.55: the float batched product of prefill (`quant.gemm_f_pipeline`, `quant.gemm_f_job`) against the product of the
 ## dequantised weights computed here, for tiles of 8, 32 and 64 tokens, batches that do not fill a tile, rows that do not fill one,
 ## groups of 32 and 64, a bias, the small-batch products of 1 to 8 tokens (`gemv_t`, and `gemv_st` with a residual), the weights' tile in f32 and in half precision (a looser bound: a weight rounded to half
-## is within 2^-11 of itself), and slices of rows and tokens bound at offsets (`offs`). Prints `gpu gemmf ok` on every host:
+## is within 2^-11 of itself), slices of rows and tokens bound at offsets (`offs`), and on Metal the MLX-shaped product
+## (`gemm_x_pipeline`) in each shape and option. Prints `gpu gemmf ok` on every host:
 ## where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
 use std.gpu
 use std.gpu.quant
@@ -113,6 +114,69 @@ fn main() ! gpu.GpuError
                     ok,
                     "std.gpu.55: shape {shape} tile {bt} precision {prec} element {i}: {got[i]}, want {want[i]}",
                 )
+        # std.gpu.55: the MLX-shaped product (`gemm_x_pipeline`, Metal only), its shapes and options, into a slice of a wider
+        # output (`ostride` rows + 3, `obase` 2)
+        if not dev.spirv()
+            mxs := [
+                quant.GemmX(),
+                quant.GemmX(pf: false),
+                quant.GemmX(hmma: true),
+                quant.GemmX(hmma: true, sgl: true),
+                quant.GemmX(xf: true),
+                quant.GemmX(db: true),
+                quant.GemmX(bm: 64, bn: 64, hmma: true, sgl: true, db: true),
+                quant.GemmX(bm: 64),
+                quant.GemmX(bn: 64),
+                quant.GemmX(bn: 128),
+                quant.GemmX(bk: 64),
+                quant.GemmX(bm: 64, bn: 64, bk: 64),
+            ]
+            wide := rows + 3
+            ow := dev.buffer(4 * ntok * wide)?
+            biasw := dev.buffer(4 * (rows + 2))?
+            biasw.write_f32([0.0, 0.0].concat(bv))
+            for g in mxs
+                if cols % g.bk != 0
+                    continue
+                ow.write_f32([7.0 for _i in 0..ntok * wide])
+                pm := quant.gemm_x_pipeline(dev, g)?
+                dev.run_all([quant.gemm_x_job(
+                    pm,
+                    g,
+                    w,
+                    sc,
+                    bi,
+                    x,
+                    biasw,
+                    ow,
+                    rows,
+                    cols,
+                    ntok,
+                    group,
+                    0,
+                    true,
+                    wide,
+                    2,
+                    [],
+                )])?
+                gm := ow.read_f32(ntok * wide)
+                rel := if g.xf then 0.001 else 0.002
+                for t in 0..ntok
+                    for c in 0..wide
+                        r := c - 2
+                        v := gm[t * wide + c]
+                        if r < 0 or r >= rows
+                            assert(
+                                v == 7.0,
+                                "std.gpu.55: MLX-shaped {g.name()} shape {shape} wrote outside its slice",
+                            )
+                        else
+                            i := t * rows + r
+                            ok := (v - want[i]).abs() <= rel * mag[i] + 0.000001
+                            assert(
+                                ok,
+                                "std.gpu.55: MLX-shaped {g.name()} shape {shape} element {i}: {v}, want {want[i]}",
+                            )
         # std.gpu.55: tiles of 32 rows by 128 columns a step (`gemm_f_pipeline_shape`), where the columns allow
         if cols % 128 == 0
             for k in 0..4

@@ -2077,6 +2077,16 @@ fn Prefiller.gemm_cpipe(mut self, fmt int, bt int) gpu.Pipeline ! gpu.GpuError
         self.pipes.m[key] = quant.gemm_c_pipeline(self.dec.dev, fmt, bt)?
     self.pipes.m[key]
 
+## Whether a product of `m` by `ntok` tokens takes the MLX-shaped product (`quant.gemm_x_pipeline`, std.gpu.55): on Metal with
+## `AIL_GPU_GEMM_KERNEL=mlx`, more than 16 tokens, the weights' tile in half precision (`halfw`) and the columns a multiple of
+## the step; its shape and options from `AIL_GPU_GEMM_MX` (`quant.gemm_x_knob`).
+fn Prefiller.mx_ok(self, m QMat, ntok int) bool
+    if ntok <= 16 or self.dec.dev.spirv() or not self.halfw()
+        return false
+    if (env.get("AIL_GPU_GEMM_KERNEL") else "") != "mlx"
+        return false
+    m.cols % quant.gemm_x_knob().bk == 0 and self.dec.cfg.group % 32 == 0
+
 ## The float batched product's tile: 8 tokens for a batch of up to 8, 16 up to 16, else 32 (`AIL_GPU_GEMM_TILE` sets 8, 16, 32 or 64; 64 measured
 ## 3.7 times slower than 32 for a batch of 64 on the M2).
 fn gemm_tile(ntok int) int
@@ -2164,6 +2174,30 @@ fn Prefiller.fprod(
             m.has_bias,
             ct,
             64,
+            ostride,
+            obase,
+            offs,
+        )
+    if self.mx_ok(m, ntok)
+        g := quant.gemm_x_knob()
+        key := "gemmx {g.name()}"
+        if not self.pipes.m.contains(key)
+            self.pipes.m[key] = quant.gemm_x_pipeline(self.dec.dev, g)?
+        return quant.gemm_x_job(
+            self.pipes.m[key],
+            g,
+            m.w,
+            m.sc,
+            m.bi,
+            x,
+            m.bias,
+            out,
+            rows,
+            m.cols,
+            ntok,
+            c.group,
+            c.sfmt,
+            m.has_bias,
             ostride,
             obase,
             offs,
@@ -2986,7 +3020,14 @@ fn Prefiller.pass(
         while s0 < ntok
             n := (ntok - s0).min(lim)
             end := s0 + n == ntok
-            r := self.pass(xs[s0..s0 + n], pos0 + s0, all, [], head and (all or end), wait and (all or end))?
+            r := self.pass(
+                xs[s0..s0 + n],
+                pos0 + s0,
+                all,
+                [],
+                head and (all or end),
+                wait and (all or end),
+            )?
             if all
                 got.extend(r)
             else
