@@ -274,6 +274,17 @@ fn park_alone(w int) bool
         and atomic_load(global(GC_REQ)) == 0
 
 ## Whether a task parked on worker part `w` already waits on one of the `n` pollfds at `pf`.
+## Whether a task is parked on descriptor `fd` on any worker (`net_close` waits for it to wake).
+fn park_fd_waited(fd int) bool
+    pb := park_block()
+    if pb <= PARK_OFF or fd < 0
+        return false
+    for k in 0..MAXW
+        w := pb + PW_SZ * k
+        if fd < load64(w + PW_NFDS) and load8(load64(w + PW_FDS) + fd) != 0
+            return true
+    false
+
 fn park_fds_taken(w int, pf int, n int) bool
     for i in 0..n
         fd := park_fd(pf, i)
