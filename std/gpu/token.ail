@@ -2404,8 +2404,8 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
 ## The most positions the one-job attention of a batch holds (`attn_two_tok`'s threadgroup scores, std.gpu.55).
 ATTN_TWO_MAX := 2048
 
-## The attention of the batch's `ntok` tokens at positions `pos0 ..` (std.gpu.55): where `tree_ok` holds, with positions below
-## `ATTN_TWO_MAX`, one job, a threadgroup of 512 for each token and head in the short-run shape of decode (`attn_two_tok`, the
+## The attention of the batch's `ntok` tokens at positions `pos0 ..` (std.gpu.55): the flash attention where `flash_ok` holds and
+## the pass is not a tree's (`attn_flash_jobs`); else where `tree_ok` holds, with positions below `ATTN_TWO_MAX`, one job, a threadgroup of 512 for each token and head in the short-run shape of decode (`attn_two_tok`, the
 ## numbers of `attn_two_h` at each position), and past it the split shape (`attn_split_jobs`, ADR 1552); otherwise the four jobs
 ## of `Prefill32.attn`.
 fn Prefiller.attn_jobs(
@@ -2419,6 +2419,8 @@ fn Prefiller.attn_jobs(
     c := self.dec.cfg
     stride := c.nh * c.hd + 2 * c.nkv * c.hd
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    if not tree and self.flash_ok(pos0, ntok)
+        return self.attn_flash_jobs(kc, vc, pos0, ntok)
     if pos0 + ntok > ATTN_TWO_MAX and self.tree_ok(pos0, ntok)
         return self.attn_split_jobs(kc, vc, pos0, ntok, tree)
     if tree
@@ -2461,6 +2463,79 @@ fn Prefiller.attn_jobs(
         n: ntok * c.nh * 512,
         tg: 512,
     )]
+
+## Whether a batch takes the flash attention (std.gpu.55): where `tree_ok` holds, `hd` a multiple of 8 and the positions read
+## (the batch's last rounded up to 8) inside the caches, unless `AIL_GPU_FLASH=0`.
+fn Prefiller.flash_ok(self, pos0 int, ntok int) bool
+    c := self.dec.cfg
+    if (env.get("AIL_GPU_FLASH") else "") == "0" or not self.tree_ok(pos0, ntok)
+        return false
+    c.hd % 8 == 0 and (pos0 + ntok + 7) / 8 * 8 <= c.maxn
+
+## The flash attention of a batch (std.gpu.55): `attn_flash_tok` (`tools/gpu/msl/flash.h`), a SIMD group for each query head
+## and 8 tokens, `FLASH_NSG` a threadgroup, streaming the keys and values in blocks of `bk` positions (32, `AIL_GPU_FLASH_BK`
+## 64) with an online softmax. Where the batch has few threadgroups its positions are split in `nc` parts (each at least
+## `FLASH_PART` positions, enough for `FLASH_TGS` threadgroups; `AIL_GPU_FLASH_PARTS=N` sets N), each written to the scratch,
+## then added by `attn_merge_tok` as `attn_split_jobs`'s parts.
+fn Prefiller.attn_flash_jobs(
+    mut self,
+    kc gpu.Buffer,
+    vc gpu.Buffer,
+    pos0 int,
+    ntok int,
+) List[gpu.Job] ! gpu.GpuError
+    c := self.dec.cfg
+    stride := c.nh * c.hd + 2 * c.nkv * c.hd
+    sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    bk := if (env.get("AIL_GPU_FLASH_BK") else "") == "64" then 64 else 32
+    rep := c.nh / c.nkv
+    ntg := (rep * ((ntok + 7) / 8) + FLASH_NSG - 1) / FLASH_NSG
+    n := pos0 + ntok
+    tgs := c.nkv * ntg
+    knob := (env.get("AIL_GPU_FLASH_PARTS") else "0").to_int() else 0
+    mut want := if knob > 0 then knob else ((FLASH_TGS + tgs - 1) / tgs).min((n + FLASH_PART - 1) / FLASH_PART)
+    # the parts fit the scratch (`ntok * nh` heads of `nc * (hd + 4)` floats) and hold one block at least
+    room := self.nmax * (c.maxn + c.hd * ((c.maxn + 15) / 16)) / (ntok * (c.hd + 4))
+    want = want.min(room).min((n + bk - 1) / bk).max(1)
+    span := ((n + want - 1) / want + bk - 1) / bk * bk
+    nc := (n + span - 1) / span
+    key := "attn flash {c.hd} {bk}"
+    if not self.pipes.contains(key)
+        self.pipes[key] = quant.attn_flash_pipeline(self.dec.dev, c.hd, bk, FLASH_NSG)?
+    mut jobs := [gpu.Job(
+        p: self.pipes[key],
+        bufs: [self.qkv, kc, vc, self.att, self.scratch],
+        consts: [pos0, ntok, c.nkv, rep, sb, stride, nc, span],
+        n: tgs * nc * 32 * FLASH_NSG,
+        tg: 32 * FLASH_NSG,
+    )]
+    if nc > 1
+        if not self.pipes.contains("attn_merge_tok")
+            self.pipes["attn_merge_tok"] = quant.gemv_entry_pipeline(
+                self.dec.dev,
+                "attn_merge_tok",
+                1,
+                1,
+                1,
+            )?
+        jobs.push(gpu.Job(
+            p: self.pipes["attn_merge_tok"],
+            bufs: [self.scratch, self.att],
+            consts: [c.hd, nc],
+            n: ntok * c.nh * 32,
+            tg: 32,
+        ))
+    jobs
+
+## The SIMD groups of a threadgroup of the flash attention (std.gpu.55).
+FLASH_NSG := 4
+
+## The threadgroups the flash attention aims for before it splits the positions (std.gpu.55): a few for each core of the M2's
+## 10 and enough for a larger GPU's.
+FLASH_TGS := 96
+
+## The fewest positions of a part of the flash attention (std.gpu.55).
+FLASH_PART := 512
 
 ## The attention of a batch past `ATTN_TWO_MAX` (std.gpu.55, ADR 1552): the decode step's split shape (`STEP_ATTN3`) for each
 ## token and head, `nc` threadgroups of 256, part `k` the positions `k, k + nc, ...` up to the token's own (`attn_split_tok`, or

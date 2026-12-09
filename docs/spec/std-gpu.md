@@ -852,7 +852,18 @@ half-precision activations, positions below 2048 and `hd / 4` at most 32 and div
 threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu.50's `STEP_ATTN2`); past 2048 it is two jobs in
 the shape of std.gpu.50's `STEP_ATTN3` for each token and head, `nc` threadgroups of 256 a head each taking every `nc`th position,
 then one adding their parts (`attn_split_tok`, `attn_merge_tok`; `nc` 16, or `ceil((pos0 + ntok) / 256)` past 4096), at any
-`maxn`. The chosen tokens are those
+`maxn`. Under the same conditions, with `hd` a multiple of 8 and the batch's last position rounded up to 8 inside the caches,
+a batch that is not a tree pass takes the flash attention instead (`AIL_GPU_FLASH=0` keeps the jobs above):
+`quant.attn_flash_pipeline(dev, hd, bk, nsg)` (`tools/gpu/msl/flash.h`; `hd` at most 128, `bk` 32 or 64 positions a block,
+`nsg` 1 to 8 SIMD groups a threadgroup; any other traps) makes, for a SIMD group, one query head of 8 tokens, the keys and
+values read once for the 8 in blocks of `bk` positions, the scores with SIMD-group matrices (f32 queries, half keys, f32
+sums), an online softmax (the running largest score and sum in f32, the sums so far rescaled at each block) and the weights
+times the values with SIMD-group matrices; where the batch has under 96 threadgroups (4 SIMD groups each) its positions are
+split in up to `ceil((pos0 + ntok) / 512)` parts of whole blocks, added by `attn_merge_tok` (`AIL_GPU_FLASH_BK=64` and
+`AIL_GPU_FLASH_PARTS=N` set the block and the parts). The order of its sums differs from `attn_two_tok`'s; against the exact
+attention of the same f32 queries and half keys and values each output is within `2e-5` with correctly rounded `exp`
+(tools/gpu/test_flash.sh runs the kernel as C++) and `1e-4` on a GPU (tests/cases/std_gpu_flash.ail, which also translates
+it to SPIR-V and PTX on every host). The chosen tokens are those
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
 precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both
 float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps and batches of 2, 4 and 8
