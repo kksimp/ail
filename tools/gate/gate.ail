@@ -2196,10 +2196,12 @@ fn Gate.gc_pick(mut self, d str, bin str, backend str)
             "gc choice",
             "a batch program builds with the default collector, and `--gc low-pause` changes it",
         )
-    if not gc_same(g, "serve-", "serve-low-pause") or gc_same(g, "serve-", "serve-default")
+    # The automatic choice starts the low-pause collector at the first listen (kksimp/ail#2485), so it is a build of
+    # its own: neither the default one nor `--gc low-pause`, which starts it with the program.
+    if gc_same(g, "serve-", "serve-default") or gc_same(g, "serve-", "serve-low-pause")
         self.red(
             "gc choice",
-            "a program that listens builds with the low-pause collector, and `--gc default` changes it",
+            "a program that listens builds with the low-pause collector started at its first listen, unlike `--gc default` and `--gc low-pause`",
         )
     fs.write_text("{g}/app/main.ail", serve) else return
     fs.write_text("{g}/app/ail.pkg", "package app gc default\n") else return
@@ -2209,12 +2211,13 @@ fn Gate.gc_pick(mut self, d str, bin str, backend str)
     build_with(bin, backend, cache, "{g}/app", "{g}/app-flag", "--gc low-pause")
     fs.write_text("{g}/app/ail.pkg", "package app\n") else return
     build_with(bin, backend, cache, "{g}/app", "{g}/app-auto", "")
+    build_with(bin, backend, cache, "{g}/app", "{g}/app-low", "--gc low-pause")
     if not gc_same(g, "app-key", "app-default") or gc_same(g, "app-key", "app-auto")
         self.red(
             "gc choice",
             "`gc default` in ail.pkg gives the default collector to a program that listens",
         )
-    if not gc_same(g, "app-flag", "app-auto")
+    if not gc_same(g, "app-flag", "app-low")
         self.red("gc choice", "`--gc` wins over the `ail.pkg` key")
     bad := build_with(bin, backend, cache, "{g}/batch.ail", "{g}/bad", "--gc fast")
     if bad.status != 2
