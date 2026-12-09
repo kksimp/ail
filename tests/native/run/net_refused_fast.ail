@@ -1,0 +1,15 @@
+# std.net.12: a connect to a closed port on this machine fails with kind `refused` at once. Windows sends a
+# refused SYN again twice before it reports it (about 2 s); the runtime turns those retries off for loopback
+# addresses (kksimp/ail#2413).
+use std.time
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":")[1].to_int()) else 0
+    l.close()
+    t0 := time.mono_ns()
+    _ := net.connect("127.0.0.1", port) else err
+        ms := (time.mono_ns() - t0) / 1000000
+        print("{err.kind == net.NetKind.Refused} {ms < 500}")
+        return
+    print("connected")
