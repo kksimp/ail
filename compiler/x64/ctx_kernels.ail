@@ -1,10 +1,10 @@
 ## Task contexts on x86-64 (#2224, ADR 1516): the three kernels a parked task
 ## uses (compiler/rt/native/park.ail). A context is 256 bytes: 0 the stack
 ## pointer after `ctx_save` returns, 8 its return address, 16 rbx, 24 rbp,
-## 32-56 r12-r15, 64 rsi, 72 rdi, 80-152 the low halves of xmm6-xmm15 (every
-## register the AIL convention keeps across a call, which keeps only scalars in
-## xmm registers). Win64 also keeps the upper halves; tasks don't park there yet
-## (park.ail `park_target`).
+## 32-56 r12-r15, 64 rsi, 72 rdi, 80-224 xmm6-xmm15, 16 bytes each (every
+## register the AIL convention keeps across a call; it keeps only scalars in
+## xmm registers, Win64 keeps all 16 bytes, so a task parked on Windows comes
+## back with what its callers there keep, #2423).
 use mir
 use codegen
 
@@ -37,7 +37,7 @@ fn kernel_ctx_save(mut a Asm)
     for k in 0..regs.len()
         a.mov_mr(at(RDI, 16 + 8 * k), regs[k])
     for k in 0..10
-        a.vmovsd_mr(at(RDI, 80 + 8 * k), 6 + k)
+        a.vmovups_mr128(at(RDI, 80 + 16 * k), 6 + k)
     a.alu_rr("xor", RAX, RAX)
     a.ret()
 
@@ -46,7 +46,7 @@ fn kernel_ctx_jump(mut a Asm)
     a.mov_rr(RAX, RSI)
     a.mov_rr(R11, RDI)
     for k in 0..10
-        a.vmovsd_rm(6 + k, at(R11, 80 + 8 * k))
+        a.vmovups_rm128(6 + k, at(R11, 80 + 16 * k))
     regs := ctx_ints()
     for k in 0..regs.len()
         a.mov_rm(regs[k], at(R11, 16 + 8 * k))
