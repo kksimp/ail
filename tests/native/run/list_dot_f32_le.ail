@@ -1,0 +1,95 @@
+# type.bytes.63-64 (ADR 1556): `xs.dot_f32_le(b)` and `xs.dot_bf16_le(b)` are `xs.dot(ys)` where `ys` holds the
+# singles (or bfloat16 numbers) of `b` widened to doubles: the same order (std.tensor.5), the same bits, on every
+# target and for every length, with either operand a slice read in place.
+fn wild(n int, seed int) List[float]
+    mut x := seed
+    mut out := List[float]()
+    for _i in 0..n
+        x = (x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407))
+        m := ((x >> 20) & 1048575).to_float() / 1048576.0 - 0.5
+        e := (x >> 44) & 15
+        mut v := m
+        for _j in 0..e
+            v = v * 2.0
+        out.push(v)
+    out
+
+fn pack32(xs List[float]) bytes
+    mut b := List[u8]()
+    for x in xs
+        b.push_f32_le(x)
+    bytes.from_list(b)
+
+# bfloat16: the high half of the single, truncated (any 16-bit pattern is a valid input).
+fn pack16(xs List[float]) bytes
+    s := pack32(xs)
+    mut b := List[u8]()
+    for i in 0..xs.len()
+        b.push(s[4 * i + 2])
+        b.push(s[4 * i + 3])
+    bytes.from_list(b)
+
+struct Rows
+    w bytes
+    bw bytes
+    k int
+
+fn row(r Rows, x List[float], t int) float
+    x[0..r.k].dot_f32_le(r.w[4 * t * r.k..4 * (t + 1) * r.k])
+
+fn brow(r Rows, x List[float], t int) float
+    x[0..r.k].dot_bf16_le(r.bw[2 * t * r.k..2 * (t + 1) * r.k])
+
+fn main()
+    mut bad := 0
+    for n in 0..70
+        q := wild(n, 7 + n)
+        s := pack32(wild(n, 99 + n))
+        h := pack16(wild(n, 55 + n))
+        if q.dot_f32_le(s) != q.dot(s.f32s_le(0, n).map(|v| v.to_float()))
+            bad += 1
+            print("f32 differs at {n}")
+        if q.dot_bf16_le(h) != q.dot(h.bf16s_le(0, n))
+            bad += 1
+            print("bf16 differs at {n}")
+    for n in [255, 256, 257, 1000, 4096]
+        q := wild(n, 3)
+        s := pack32(wild(n, 4))
+        h := pack16(wild(n, 5))
+        if q.dot_f32_le(s) != q.dot(s.f32s_le(0, n).map(|v| v.to_float()))
+            bad += 1
+            print("f32 differs at {n}")
+        if q.dot_bf16_le(h) != q.dot(h.bf16s_le(0, n))
+            bad += 1
+            print("bf16 differs at {n}")
+    print("bad {bad}")
+    # A window of each operand, in place.
+    q := wild(300, 11)
+    s := pack32(wild(300, 12))
+    h := pack16(wild(300, 13))
+    print(
+        q[20..120].dot_f32_le(s[200..600]) == q[20..120].dot(
+            s.f32s_le(200, 100).map(|v| v.to_float()),
+        ),
+    )
+    print(q[20..120].dot_bf16_le(h[100..300]) == q[20..120].dot(h.bf16s_le(100, 100)))
+    print(q[..0].dot_f32_le(s[..0]))
+    print(q[..0].dot_bf16_le(h[..0]))
+    # Rows of a weight matrix, read in place.
+    r := Rows(w: pack32(wild(64, 5)), bw: pack16(wild(64, 5)), k: 16)
+    x := wild(16, 6)
+    print(row(r, x, 3) == x.dot(r.w.f32s_le(48 * 4, 16).map(|v| v.to_float())))
+    print(brow(r, x, 3) == x.dot(r.bw.bf16s_le(48 * 2, 16)))
+    # A `List[f32]` rounds the sum to f32 once.
+    f := [1.0.to_f32(), 2.0.to_f32(), 0.5.to_f32()]
+    print(f.dot_f32_le(pack32([1.0, 2.0, 0.1])))
+    print(f.dot_bf16_le(b"\x80\x3f\x00\x40\xcd\x3d"))
+    # Sums of the numbers 1, 2, 3, ... against 1.5 and 0.1 (numpy, in this order).
+    ramp := [(i + 1).to_float() for i in 0..37]
+    print(ramp.dot_f32_le(pack32([1.5 for _i in 0..37])))
+    print(ramp.dot_f32_le(pack32([0.1 for _i in 0..37])))
+    print(ramp.dot_bf16_le(pack16([1.5 for _i in 0..37])))
+    print(ramp.dot_bf16_le(pack16([0.1 for _i in 0..37])))
+    # Infinities pass through.
+    print([1.0, 1.0].dot_f32_le(b"\x00\x00\x80\x7f\x00\x00\x80\x3f"))
+    print([1.0, 1.0].dot_bf16_le(b"\x80\xff\x80\x3f"))
