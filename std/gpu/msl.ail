@@ -1403,6 +1403,12 @@ struct Lw
     rest_ok bool = false
     ## `cev` trusts only names bound to constants (`kev`): a variable's constant initializer may have been overwritten.
     cev_strict bool = false
+    ## CUDA's tensor cores (std.gpu.61): 0 off, 1 half products, 2 tf32 products, 3 the layout alone (tests). The half
+    ## matrices named in `bcol` hold columns (`t_matc`), and with 1 or 2 a product of a float result by one is one
+    ## `AIL.simdgroup` instruction (`mma_set` its import).
+    mma int = 0
+    mma_set int = 0
+    bcol List[str] = []
 
 fn Lw.fail(mut self, why str) Val
     if self.why.is_empty()
@@ -1443,8 +1449,16 @@ fn Lw.t_vec(mut self, el int, n int) int
 fn Lw.t_mat(mut self, el int) int
     self.intern(Ty(k: TY_VEC, n: 2, el: el, sp: 2))
 
+## The same matrix held by columns (`sp` 3), as the tensor cores take a product's second operand (std.gpu.61, CUDA with
+## `mma`): lane `l` holds rows `2 (l % 4)` and `2 (l % 4) + 1` of column `l / 4`.
+fn Lw.t_matc(mut self, el int) int
+    self.intern(Ty(k: TY_VEC, n: 2, el: el, sp: 3))
+
 fn Lw.is_mat(self, t int) bool
-    self.tys[t].k == TY_VEC and self.tys[t].sp == 2
+    self.tys[t].k == TY_VEC and (self.tys[t].sp == 2 or self.tys[t].sp == 3)
+
+fn Lw.is_matc(self, t int) bool
+    self.tys[t].k == TY_VEC and self.tys[t].sp == 3
 
 fn Lw.t_ptr(mut self, el int, sp int) int
     self.intern(Ty(k: TY_PTR, el: el, sp: if sp == SP_NONE then SP_THREAD else sp))
@@ -3105,8 +3119,6 @@ fn Lw.mat_move(mut self, load bool, args List[int]) Val
     mut tr := self.cbool(false)
     if args.len() > 4
         tr = self.convert(self.expr(args[4]), self.t_bool()).id
-    rc := self.mat_rc()
-    row := self.convert(Val(id: rc[0], ty: self.u32()), t_i64).id
     mut mt := -1
     mut li := -1
     mut mv := Val(id: 0, ty: self.i32())
@@ -3119,9 +3131,15 @@ fn Lw.mat_move(mut self, load bool, args List[int]) Val
     if not self.is_mat(mt)
         return self.fail("a SIMD-group matrix load or store of a value that is not a matrix")
     el := self.tys[mt].el
+    rc := self.mat_rc()
+    # held by columns (`t_matc`): element c of the lane is row `rc[1 + c]` of column `rc[0]`
+    cm := self.is_matc(mt)
+    lead := self.convert(Val(id: rc[0], ty: self.u32()), t_i64).id
     mut parts := List[int]()
     for c in 0..2
-        col := self.convert(Val(id: rc[1 + c], ty: self.u32()), t_i64).id
+        other := self.convert(Val(id: rc[1 + c], ty: self.u32()), t_i64).id
+        row := if cm then other else lead
+        col := if cm then lead else other
         rr := self.r(169, t_i64, [tr, col, row])
         cc := self.r(169, t_i64, [tr, row, col])
         at := self.r(128, t_i64, [
@@ -3146,7 +3164,7 @@ fn Lw.mat_mul(mut self, acc bool, args List[int]) Val
     li := self.lvalue(args[0])
     dt := self.lvs[li].ty
     a := self.expr(args[1])
-    b := self.expr(args[2])
+    mut b := self.expr(args[2])
     if not self.is_mat(dt) or not self.is_mat(a.ty) or not self.is_mat(b.ty)
         return self.fail("a SIMD-group matrix product of values that are not matrices")
     el := self.tys[dt].el
@@ -3155,9 +3173,25 @@ fn Lw.mat_mul(mut self, acc bool, args List[int]) Val
         id: self.r(80, dt, [zero, zero]),
         ty: dt,
     )
+    if (self.mma == 1 or self.mma == 2)
+        and self.is_matc(b.ty)
+        and self.tys[el].bits == 32
+        and not self.is_matc(a.ty)
+        # CUDA's tensor cores: one instruction, which std.gpu.ptx makes an `mma.sync` (std.gpu.61)
+        if self.mma_set == 0
+            self.mma_set = self.id()
+        self.simd = true
+        self.grouped = true
+        self.store(li, Val(
+            id: self.r(12, dt, [self.mma_set, self.mma, a.id, b.id, sum.id]),
+            ty: dt,
+        ))
+        return Val(id: 0, ty: self.t_void())
     sl := self.simd_lane()
     l := sl.0
     base := sl.1
+    if self.is_matc(b.ty)
+        b = self.mat_rows(b, l, base)
     arow := self.r(128, self.u32(), [base, self.r(199, self.u32(), [l, self.u32c(28)])])
     bcol := self.r(128, self.u32(), [base, self.r(199, self.u32(), [l, self.u32c(3)])])
     v2 := self.t_vec(el, 2)
@@ -3174,6 +3208,30 @@ fn Lw.mat_mul(mut self, acc bool, args List[int]) Val
         sum = Val(id: self.ext(v2, 50, [self.r(80, v2, [av.id, av.id]), bc.id, sv.id]), ty: dt)
     self.store(li, sum)
     Val(id: 0, ty: self.t_void())
+
+## A matrix held by columns (`t_matc`) as rows (`t_mat`): lane `l` takes element (`l / 4`, `2 (l % 4) + c`) from lane
+## `4 (2 (l % 4) + c) + l / 8`, component `l / 4 % 2` (std.gpu.61).
+fn Lw.mat_rows(mut self, m Val, l int, base int) Val
+    el := self.tys[m.ty].el
+    v2 := self.t_vec(el, 2)
+    t := self.r(199, self.u32(), [l, self.u32c(3)])
+    from := self.r(128, self.u32(), [base, self.r(128, self.u32(), [
+        self.r(132, self.u32(), [t, self.u32c(8)]),
+        self.r(194, self.u32(), [l, self.u32c(3)]),
+    ])])
+    odd := self.r(170, self.t_bool(), [
+        self.r(199, self.u32(), [self.r(194, self.u32(), [l, self.u32c(2)]), self.u32c(1)]),
+        self.u32c(1),
+    ])
+    mut parts := List[int]()
+    for c in 0..2
+        got := self.shuffle(Val(id: m.id, ty: v2), self.r(128, self.u32(), [
+            from,
+            self.u32c(4 * c),
+        ]))
+        parts.push(self.r(169, el, [odd, self.r(81, el, [got.id, 1]), self.r(81, el, [got.id, 0])]))
+    mt := self.t_mat(el)
+    Val(id: self.r(80, mt, parts), ty: mt)
 
 fn Lw.float_args(mut self, args List[int]) List[Val]
     mut vs := List[Val]()
@@ -3591,6 +3649,8 @@ fn Lw.decl(mut self, n Node, rest List[int]?)
     for d in n.kids
         dn := self.p.nodes[d]
         mut t := self.resolve(dn.b)
+        if self.bcol.contains(dn.s) and self.is_mat(t) and self.tys[self.tys[t].el].bits == 16
+            t = self.t_matc(self.tys[t].el)
         # An integer with a constant initializer that nothing after it in its block assigns is that constant, as a
         # compiler folds it (`int e = 2 * i2;` in an unrolled loop): indices made from it stay constant.
         if dn.kids.len() == 0 and dn.a >= 0 and not group and self.tys[t].k == TY_INT
@@ -3895,12 +3955,19 @@ fn Lw.ret_stmt(mut self, n Node)
 pub struct Library
     prog P
     nocontract bool
+    mma int = 0
 
 ## Preprocesses and parses an MSL library (std.gpu.61).
 pub fn compile(src str) Library ! MslError
     pp := preprocess(src)?
     p := parse(pp.out)?
     Library(prog: p, nocontract: pp.nocontract)
+
+## The library with its SIMD-group matrix products on CUDA's tensor cores (std.gpu.61): `mode` 1 half products (PTX
+## `mma` m16n8k8 f16, sm_75), 2 tf32 ones (sm_80), 0 none. Only `std.gpu.ptx` translates the instruction this makes, so it
+## is for the CUDA host alone.
+pub fn Library.with_mma(self, mode int) Library
+    Library(prog: self.prog, nocontract: self.nocontract, mma: mode)
 
 ## The names of the library's kernels.
 pub fn Library.kernels(self) List[str]
@@ -3921,6 +3988,9 @@ pub fn Library.kernel(self, name str) Kernel ! MslError
     if not def.kernel
         return MslError(why: "std.gpu.4: `{name}` is not a kernel")
     mut lw := new_lw(self.prog, self.nocontract)
+    if self.mma > 0
+        lw.mma = self.mma
+        lw.bcol = col_names(self.prog)
     lw.kernel_fn(def)
     if not lw.why.is_empty()
         return MslError(why: "{lw.why} (kernel `{name}`)")
@@ -4119,6 +4189,10 @@ fn Lw.module(mut self, def FnDef) List[int]
     mut imp := [self.glsl]
     imp.extend(text_words("GLSL.std.450"))
     put(mut out, 11, imp)
+    if self.mma_set != 0
+        mut mi := [self.mma_set]
+        mi.extend(text_words(MMA_SET))
+        put(mut out, 11, mi)
     put(mut out, 14, [5348, 1])
     mut ep := [5, main]
     ep.extend(text_words("main"))
@@ -4141,6 +4215,54 @@ fn Lw.module(mut self, def FnDef) List[int]
 fn put(mut out List[int], op int, args List[int])
     out.push((args.len() + 1).shl(16).bit_or(op))
     out.extend(args)
+
+## The extended instruction set of a SIMD-group matrix product on CUDA's tensor cores (std.gpu.61): instruction 1 (half
+## products) or 2 (tf32 products) of result type `float2` takes `a`, `b` and `c` and makes `a * b + c` of the 8 x 8
+## matrices, `a` and `c` held by rows (`t_mat`), `b` by columns (`t_matc`). Only `std.gpu.ptx` reads it.
+MMA_SET := "AIL.simdgroup.1"
+
+## The half SIMD-group matrices that every use of in the program is a product's second operand
+## (`simdgroup_multiply*(d, a, b, c)`'s `b`), a `simdgroup_load` or a `simdgroup_store`, and none has an initializer: on
+## CUDA's tensor cores they are held by columns (`t_matc`, std.gpu.61). Any other use keeps a name by rows.
+fn col_names(p P) List[str]
+    mut ok := Map[str, int]()
+    mut bad := List[str]()
+    mut cand := List[str]()
+    for n in p.nodes
+        if n.k == E_CALL and (n.s == "simdgroup_multiply_accumulate" or n.s == "simdgroup_multiply")
+            for k in 0..n.kids.len()
+                nm := root_name(p, n.kids[k])
+                if k == 2
+                    cand.push(nm)
+                    ok[nm] = (ok.get(nm) else 0) + 1
+                else
+                    bad.push(nm)
+        elif n.k == E_CALL
+            and (n.s == "simdgroup_load" or n.s == "simdgroup_store")
+            and n.kids.len() > 0
+            nm := root_name(p, n.kids[0])
+            ok[nm] = (ok.get(nm) else 0) + 1
+        elif n.k == N_DECLR and n.a >= 0
+            bad.push(n.s)
+    mut uses := Map[str, int]()
+    for n in p.nodes
+        if n.k == E_ID
+            uses[n.s] = (uses.get(n.s) else 0) + 1
+    mut out := List[str]()
+    for nm in cand
+        if nm != ""
+            and not bad.contains(nm)
+            and not out.contains(nm)
+            and (uses.get(nm) else 0) == (ok.get(nm) else 0)
+            out.push(nm)
+    out
+
+## The variable an expression `x`, `x[i]` or `x[i][j]` names, else "".
+fn root_name(p P, i int) str
+    mut at := i
+    while at >= 0 and p.nodes[at].k == E_INDEX
+        at = p.nodes[at].a
+    if at >= 0 and p.nodes[at].k == E_ID then p.nodes[at].s else ""
 
 ## A literal string as words: UTF-8 bytes, nul-terminated, padded to a word.
 fn text_words(s str) List[int]

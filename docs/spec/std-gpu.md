@@ -851,7 +851,8 @@ unpacked once for the batch, with no threadgroup memory. `quant.gemv_st_pipeline
 product for groups of 64 in the stream form of the decode step's product (`lb` bytes a lane, `rps` rows a SIMD group, `nsg` SIMD
 groups a threadgroup, `ks` of them splitting a row), plus `res` at the output's index where `has_res`; `mode` bit 1 makes each
 weight once for the batch, bit 2 unrolls the small loops. The sums are in the GPU's order, within
-`1e-5` of the sum of the terms' magnitudes of the exact product (`1e-3` with `halfw`). In the float modes (`planes` 0 or -1, the
+`1e-5` of the sum of the terms' magnitudes of the exact product (`1e-3` with `halfw`, also on CUDA's tensor cores, std.gpu.61,
+which round the activations to half precision too). In the float modes (`planes` 0 or -1, the
 group a multiple of 32) a `Prefiller` runs its products this way: with groups of 64, `gemv_st` for batches of 1 to 4 tokens
 (shape 4, 2, 8, 1; mode 2 at 4 tokens, else 1; the residual of `o` and `down` added in the product), else `gemv_t` for batches
 of 1 or 2 tokens, a tile of 8 (32 x 128
@@ -1075,7 +1076,14 @@ Vulkan allows, and `fma` need not be fused (Vulkan does not promise it). `dev.ms
 operations do; both are true on Metal and CUDA. On a CUDA device the SPIR-V goes on through `std.gpu.ptx` (std.gpu.58):
 the threadgroup is a block of `tg` threads, SIMD-group operations are warp shuffles, and `exp`, `log`, `pow`, `sin`, `cos`
 and `rsqrt` are the hardware's approximate forms (a half float computes them in `float`); a `double` given one of those
-fails with `std.gpu.58`. *(ADR 1501, ADR 1494)*
+fails with `std.gpu.58`. On a CUDA device of compute capability 7.5 or more, a `simdgroup_multiply_accumulate(d, a, b, c)`
+or `simdgroup_multiply(d, a, b)` whose `d` is a float matrix and whose `b` is a half matrix that the program only loads, stores
+and passes as a product's `b` (with no initializer) is one tensor-core `mma.sync` (m16n8k8, f32 accumulators, the top 8 rows
+of its 16): such a matrix is held by columns (two rows of one column a lane), `a` is rounded to half precision, and the sums
+are in the tensor core's order. `AIL_GPU_CUDA_MMA=tf32` (compute capability 8.0 or more) rounds both to tf32 instead, which
+keeps the f32 range; `AIL_GPU_CUDA_MMA=0` keeps the shuffles; `AIL_GPU_MSL_COLS=1` holds those matrices by columns on any
+translated device with the shuffles, to test that layout. Products of two float matrices keep the shuffles.
+tests/cases/std_gpu_gemmk.ail checks the K-quant product, exact in every form (kksimp/ail#2508). *(ADR 1501, ADR 1494)*
 
 ```ail rules=std.gpu.61 norun
 use std.gpu

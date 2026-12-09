@@ -38,6 +38,8 @@ pub struct Device
     vk int
     ## The CUDA context (std.gpu.58); 0 on Metal and Vulkan. `dev` is then the CUDA device number.
     cu int = 0
+    ## CUDA (std.gpu.58): the compute capability, major * 10 + minor (86 for sm_86); 0 elsewhere.
+    cc int = 0
     ## The MSL libraries `pipeline` compiled, by source (std.gpu.4): a source is compiled once a device.
     libs ref LibCache
 
@@ -3219,6 +3221,20 @@ pub fn Device.msl(self) bool
 pub fn Device.msl_simd(self) bool
     self.msl() and (self.vk == 0 or self.vk_simd32())
 
+## How the translated kernels make their SIMD-group matrix products (std.gpu.61): on CUDA with tensor cores, one `mma.sync`
+## each, the half operand's matrices held by columns: half products (1) from sm_75, or with `AIL_GPU_CUDA_MMA=tf32` tf32
+## ones (2, the f32 range) from sm_80; `AIL_GPU_CUDA_MMA=0` (and every other device) keeps the shuffles (0).
+## `AIL_GPU_MSL_COLS=1` holds those matrices by columns with the shuffles (3) on any device, to test that layout.
+fn Device.msl_mma(self) int
+    if (env.get("AIL_GPU_MSL_COLS") else "") == "1"
+        return 3
+    knob := env.get("AIL_GPU_CUDA_MMA") else ""
+    if self.cu == 0 or knob == "0"
+        return 0
+    if knob == "tf32" and self.cc >= 80
+        return 2
+    if self.cc >= 75 then 1 else 0
+
 ## A pipeline of the SPIR-V `code` over `nbufs` buffers, `nconsts` constants and `local` threads a group, on Vulkan or CUDA.
 fn Device.spv_pipeline(self, code List[int], nbufs int, nconsts int, local int) Pipeline ! GpuError
     if self.cu != 0
@@ -4709,7 +4725,7 @@ pub fn Device.library(self, source str) Library ! GpuError
     if self.vk != 0 or self.cu != 0
         lib := msl.compile(source) else e
             return GpuError(why: e.why)
-        return Library(lib: 0, tr: [lib])
+        return Library(lib: 0, tr: [lib.with_mma(self.msl_mma())])
     if self.spirv()
         return GpuError(why: "std.gpu.61: MSL source runs on Metal and Vulkan; the CUDA host takes a kernel's own pipeline function")
     unsafe
@@ -4951,6 +4967,7 @@ pub fn u4i8_fast_job(
 extern c "libcuda.so.1|nvcuda.dll" fn cuInit(flags int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuDeviceGetCount(out int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuDeviceGet(out int, ordinal int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuDeviceGetAttribute(out int, attrib int, dev int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuDeviceGetName(name int, len int, dev int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuDevicePrimaryCtxRetain(out int, dev int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuCtxSetCurrent(ctx int) i32
@@ -5063,6 +5080,13 @@ fn cu_open() Device ! GpuError
         cu_check(cuDeviceGetName(addr_int(name), 255, dev), "cuDeviceGetName")?
         label := vk_text(addr_int(name), 255)
         mem.free(name)
+        # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR (75) and _MINOR (76)
+        cell.write(0)
+        cu_check(cuDeviceGetAttribute(addr_int(cell), 75, dev), "cuDeviceGetAttribute")?
+        major := cell.read().bit_and(4294967295)
+        cell.write(0)
+        cu_check(cuDeviceGetAttribute(addr_int(cell), 76, dev), "cuDeviceGetAttribute")?
+        minor := cell.read().bit_and(4294967295)
         cell.write(0)
         cu_check(cuDevicePrimaryCtxRetain(addr_int(cell), dev), "cuDevicePrimaryCtxRetain")?
         ctx := cell.read()
@@ -5074,6 +5098,7 @@ fn cu_open() Device ! GpuError
             label: label,
             vk: 0,
             cu: ctx,
+            cc: 10 * major + minor,
             libs: ref LibCache(srcs: [], libs: []),
         )
 
