@@ -551,8 +551,11 @@ fn compiler_dir() str
 fn compile_to(file str, out_arg str, target_arg str, ms str, mb str, attach bool, gc str)
     target := if target_arg == "" then host_target() else target_arg
     out := if out_arg == "" then path.stem(file) else out_arg
+    key := cache_key(file, target, ms, mb, attach, gc) else
+        compile_fresh(file, out, target, ms, mb, attach, gc)
+        return
     dir := cache_dir()
-    exe := path.join(dir, "{cache_key(file, target, ms, mb, attach, gc)}{exe_ext(target)}")
+    exe := path.join(dir, "{key}{exe_ext(target)}")
     if cached_copy(exe, out, target)
         cache_touch(exe)
         return
@@ -1452,26 +1455,60 @@ fn cache_dir() str
     h := env.get("HOME") else "."
     path.join(h, ".cache/ail/build")
 
-## One line per `.ail` file under `root` (path and the SHA-256 of its text),
-## sorted, for the cache key.
-fn tree_stamp(tag str, root str) str
-    mut lines := List[str]()
-    stamp_tree(mut lines, tag, root, 0)
-    lines.join("\n")
+## native.build.5: a program tree over this many files, or this many bytes of `.ail` source, is not cached.
+STAMP_FILES := 4000
+STAMP_BYTES := 33554432
 
-## native.build.5: `fs.walk` lists a symbolic link to a directory without following it (std.fs.8), so a
-## module directory linked in from elsewhere is walked here, up to 8 links deep; without it an edit
-## behind the link left the key as it was and the old executable came back.
-fn stamp_tree(mut lines List[str], tag str, root str, depth int)
-    files := fs.walk(root) else []
-    for f in files.sorted()
-        if f.ends_with(".ail")
+## What `stamp_tree` has seen: one line per `.ail` file (path and the SHA-256 of its text), and the counts the
+## program tree's limits are checked against.
+struct Stamp
+    lines List[str]
+    files int
+    bytes int
+    ## The limits apply (the program's tree, not the backend's or std's).
+    capped bool
+    over bool
+
+## One line per `.ail` file under `root`, sorted, for the cache key; none when `capped` and the tree is over the
+## limits of native.build.5, so the build is not cached.
+fn tree_stamp(tag str, root str, capped bool) str?
+    mut st := Stamp(lines: [], files: 0, bytes: 0, capped: capped, over: false)
+    stamp_tree(mut st, tag, root, 0)
+    if st.over
+        return none
+    st.lines.sorted().join("\n")
+
+## Whether a directory named `name` can hold a module: `use a.b` names directories by identifiers (mod.use.1), so
+## `.git`, `node-modules` or `build output` can't, and are not walked. A program in a folder beside large trees
+## (a drive's root, `E:\AIL` beside checkouts) was hashed file by file before every build (#2502).
+fn module_dir_name(name str) bool
+    cs := name.chars()
+    if cs.len() == 0 or cs[0].is_digit()
+        return false
+    for c in cs
+        if not (c.is_alpha() or c.is_digit() or c == '_')
+            return false
+    true
+
+## native.build.5: walks only the directories a module can be in, following a symbolic link to one (an edit behind
+## a linked module directory is a new key), up to 16 levels down. Stops once a capped tree is over the limits.
+fn stamp_tree(mut st Stamp, tag str, dir str, depth int)
+    names := fs.list_dir(dir) else return
+    for name in names
+        if st.over
+            return
+        f := path.join(dir, name)
+        st.files += 1
+        if name.ends_with(".ail")
             text := fs.read_text(f) else continue
-            lines.push("{tag} {f} {hash.sha256(text)}")
-        elif depth < 8
+            st.bytes += text.len()
+            st.lines.push("{tag} {f} {hash.sha256(text)}")
+        elif depth < 16 and module_dir_name(name)
             meta := fs.metadata(f) else continue
             if meta.is_dir
-                stamp_tree(mut lines, tag, f, depth + 1)
+                stamp_tree(mut st, tag, f, depth + 1)
+        if st.capped and (st.files > STAMP_FILES or st.bytes > STAMP_BYTES)
+            st.over = true
 
 ## `--schedule=random` builds atomic operations with switch points (conc.sched.1); the build
 ## cache tells those executables apart. Other builds pay nothing.
@@ -1497,21 +1534,22 @@ fn build_knobs() str
     parts.join(" ")
 
 ## The key of building `file` for `target`: everything that decides the
-## executable's bytes.
-fn cache_key(file str, target str, ms str, mb str, attach bool, gc str) str
+## executable's bytes; none when the program's tree is too large to cache (native.build.5).
+fn cache_key(file str, target str, ms str, mb str, attach bool, gc str) str?
     dir := compiler_dir()
     root := path.dir(file)
+    program := tree_stamp("program", root, true)?
     # `ail.lock` names the commit of every git dependency, whose files live in the cache outside `root`.
     # (`file` may be the package directory itself.)
     lock := "{fs.read_text(path.join(root, "ail.lock")) else ""}{fs.read_text(path.join(file, "ail.lock")) else ""}"
     std := path.join(path.dir(dir), "std")
     parts := [
         "ail-native-cache-3 {target} {ms} {mb} {attach} {file} {sched_points()} {parallel_on()} {env.get("AIL_INSTRUMENT") else ""} {env.get("AIL_SANITIZE") else ""} {env.get("AIL_OPT_OFF") else ""} accel {env.get("AIL_ACCEL") else ""}{env.get("AIL_ACCEL_DENY") else ""} knobs {build_knobs()}",
-        tree_stamp("backend", dir),
-        tree_stamp("program", root),
+        tree_stamp("backend", dir, false) else "",
+        program,
         "lock {hash.sha256(lock)}",
         "gc {pkg.gc_choice(file, gc)}",
-        tree_stamp("std", std),
+        tree_stamp("std", std, false) else "",
         "ail {own_build()}",
     ]
     hash.sha256(parts.join("\n"))
@@ -1555,7 +1593,17 @@ fn cli_prepare(file str) str
 fn cli_prepare_with(file str, ms str, mb str, attach bool) str
     target := host_target()
     dir := cache_dir()
-    exe := path.join(dir, "{cache_key(file, target, ms, mb, attach, "")}{exe_ext(target)}")
+    # A tree too large to cache (native.build.5) still needs a file to run: a fresh key no build meets again,
+    # which `cache_trim` drops in its turn.
+    key := cache_key(
+        file,
+        target,
+        ms,
+        mb,
+        attach,
+        "",
+    ) else hash.sha256(crypto.random_bytes(32).hex())
+    exe := path.join(dir, "{key}{exe_ext(target)}")
     if fs.exists(exe)
         # The entry can be trimmed by a parallel `ail` between the check and the use: a failed touch on a
         # missing entry builds it again.
