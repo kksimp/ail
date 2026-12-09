@@ -886,7 +886,14 @@ on Vulkan and CUDA a batch of up to 4 tokens (`AIL_GPU_KQ_SMALL` N up to N, at m
 K-quant product with `f32` activations once a token, the bias added as its residual (kksimp/ail#2508).
 tests/cases/std_gpu_token_kq.ail checks a batch of a K-quant model against the same batch of an MLX model with the same
 weights; tests/cases/std_gpu_token_long.ail checks batches crossing positions 2048 and 4096 against `step` and a tree pass past
-4096 against its chains. *(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
+4096 against its chains. `quant.gemm_c_pipeline(dev, fmt, bt)` (`fmt` 0 MLX 4-bit, 4 Q4_K, 6 Q6_K; `bt` 32 or 64) is the same
+tiled product with 16 x 16 cooperative matrices (std.gpu.61), on a device whose `coop_matrix()` is true (else a `GpuError`):
+the weights and activations of each step rounded to half precision, the products summed in `float` in the driver's order,
+within the bound of `gemm_f_pipeline(dev, bt, true, true)`; its jobs are those of `gemm_f_job_shape` (`br` 64) and
+`gemm_k_job`. Where `coop_matrix()` is true, a `Prefiller` whose weights' tile is half precision runs its products of more
+than 16 tokens this way (MLX and K-quant, the batched head too), with tiles of 64 tokens past 32 tokens, else 32
+(`AIL_GPU_GEMM_TILE` 32 or 64 sets it). tests/cases/std_gpu_gemmc.ail checks it against the dequantised product and
+`gemm_k_pipeline` (kksimp/ail#2508). *(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
 
 ```ail rules=std.gpu.55 norun
 use std.gpu
@@ -1085,7 +1092,16 @@ of its 16): such a matrix is held by columns (two rows of one column a lane), `a
 are in the tensor core's order. `AIL_GPU_CUDA_MMA=tf32` (compute capability 8.0 or more) rounds both to tf32 instead, which
 keeps the f32 range; `AIL_GPU_CUDA_MMA=0` keeps the shuffles; `AIL_GPU_MSL_COLS=1` holds those matrices by columns on any
 translated device with the shuffles, to test that layout. Products of two float matrices keep the shuffles.
-tests/cases/std_gpu_gemmk.ail checks the K-quant product, exact in every form (kksimp/ail#2508). *(ADR 1501, ADR 1494)*
+tests/cases/std_gpu_gemmk.ail checks the K-quant product, exact in every form (kksimp/ail#2508).
+On Vulkan the subset also has 16 x 16 cooperative matrices at subgroup scope
+(`SPV_KHR_cooperative_matrix`): `coop_half16x16_a`, `coop_half16x16_b` and `coop_float16x16_acc`, `coop_float16x16_acc(v)`,
+`coop_load(m, p, stride, col_major)` and `coop_store(m, p, stride, col_major)` through a pointer into a `threadgroup` array of
+the matrix's component type (`col_major` a constant), and `coop_multiply_accumulate(d, a, b, c)`; a kernel with them is
+`Kernel.coop`, never written for Metal, and runs only where `dev.coop_matrix()` is true: a Vulkan device listing
+`VK_KHR_cooperative_matrix` with its `cooperativeMatrix` feature, half numbers and subgroups of 32, where `open` enabled
+the extension. The driver's shapes come from an extension function the FFI cannot call, so the 16 x 16 x 16 half shape is
+assumed from the vendor: NVIDIA by default, any device with the extension under `AIL_GPU_VK_COOP=1`; `AIL_GPU_VK_COOP=0`
+never enables it (kksimp/ail#2508). *(ADR 1501, ADR 1494)*
 
 ```ail rules=std.gpu.61 norun
 use std.gpu

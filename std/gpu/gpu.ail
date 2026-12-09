@@ -3235,6 +3235,18 @@ fn Device.msl_mma(self) int
         return 2
     if self.cc >= 75 then 1 else 0
 
+## True where translated kernels with 16 x 16 cooperative matrices run (std.gpu.61, kksimp/ail#2508): a Vulkan device
+## with `VK_KHR_cooperative_matrix` enabled (`vk_coop_ok`) that runs subgroups of 32 lanes. False on Metal and CUDA.
+pub fn Device.coop_matrix(self) bool
+    if self.vk == 0 or not self.msl_simd()
+        return false
+    if vk_st(self.vk, VK_ST_MSL).bit_and(VK_MSL_COOP) == 0
+        return false
+    lo := vk_st(self.vk, VK_ST_SUBMIN)
+    hi := vk_st(self.vk, VK_ST_SUBMAX)
+    sized := vk_st(self.vk, VK_ST_MSL).bit_and(VK_MSL_SIZES) != 0
+    if sized then lo <= 32 and hi >= 32 else vk_st(self.vk, VK_ST_SUB) == 32
+
 ## A pipeline of the SPIR-V `code` over `nbufs` buffers, `nconsts` constants and `local` threads a group, on Vulkan or CUDA.
 fn Device.spv_pipeline(self, code List[int], nbufs int, nconsts int, local int) Pipeline ! GpuError
     if self.cu != 0
@@ -3345,6 +3357,13 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceFeatures(pd int, ou
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceFeatures2(pd int, out int)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceProperties2(pd int, out int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkEnumerateDeviceExtensionProperties(
+    pd int,
+    layer int,
+    count int,
+    out int,
+) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetBufferDeviceAddress(dev int, info int) int
 
@@ -3585,6 +3604,9 @@ VK_MSL_I8 := 4
 VK_MSL_I16 := 8
 VK_MSL_SIZES := 16
 VK_MSL_FULL := 32
+## std.gpu.61: `VK_KHR_cooperative_matrix` is enabled and its 16 x 16 half products with `float` sums are taken
+## (`Device.coop_matrix`).
+VK_MSL_COOP := 64
 
 ## `n` zeroed words of host memory for a Vulkan structure.
 fn vk_rec(n int) *int
@@ -3734,7 +3756,7 @@ fn vk_open() Device ! GpuError
         vkGetPhysicalDeviceProperties(best, addr_int(bprops))
         api := vk_u32(addr_int(bprops), 0)
         feat := vk_rec(30)
-        msl_bits := if api >= 4202496 then vk_msl_features(best, api, feat) else 0
+        mut msl_bits := if api >= 4202496 then vk_msl_features(best, api, feat) else 0
         if wide
             feat.offset(21).write(w32(0, 1))
         has_i16 := if msl_bits.bit_and(VK_MSL_I16) != 0 then 1 else 0
@@ -3742,6 +3764,9 @@ fn vk_open() Device ! GpuError
         if api >= 4202496
             feat.write(1000059000)
             dci.offset(1).write(addr_int(feat))
+            if vk_coop_ok(best, addr_int(bprops), msl_bits)
+                msl_bits = msl_bits.bit_or(VK_MSL_COOP)
+                vk_coop_enable(feat, dci)
         elif wide
             dci.offset(8).write(addr_int(feat) + 16)
         vk_check(vkCreateDevice(best, addr_int(dci), 0, addr_int(cell)), "vkCreateDevice")?
@@ -3852,6 +3877,65 @@ fn vk_msl_features(pd int, api int, feat *int) int
             bits = bits.bit_or(VK_MSL_FULL)
             e13.offset(6).write(1)
         bits
+
+## Whether the device's 16 x 16 cooperative matrices are taken (std.gpu.61, kksimp/ail#2508): `AIL_GPU_VK_COOP=0` never;
+## otherwise the device must list `VK_KHR_cooperative_matrix` with its `cooperativeMatrix` feature, and translated kernels
+## with half numbers must run (`VK_MSL_ADDR`, `VK_MSL_F16`). The shapes a driver offers come from
+## `vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR`, an extension function std.gpu cannot call (the loader does not export
+## it, and the FFI calls no function pointer), so the shape is assumed from the vendor: NVIDIA (vendor 0x10DE) offers
+## 16 x 16 x 16 half products with `float` sums at subgroup scope on every GPU with the extension (Turing and later).
+## `AIL_GPU_VK_COOP=1` takes any other device with the extension too, to try one.
+fn vk_coop_ok(pd int, props int, msl_bits int) bool
+    knob := env.get("AIL_GPU_VK_COOP") else ""
+    if knob == "0"
+        return false
+    need := VK_MSL_ADDR.bit_or(VK_MSL_F16)
+    if msl_bits.bit_and(need) != need
+        return false
+    if vk_u32(props, 8) != 4318 and knob != "1"
+        return false
+    unsafe
+        cnt := vk_rec(1)
+        if vkEnumerateDeviceExtensionProperties(pd, 0, addr_int(cnt), 0).to_int() != 0
+            return false
+        n := cnt.read().bit_and(4294967295)
+        if n == 0
+            return false
+        # `VkExtensionProperties`: a name of 256 bytes, then the version
+        exts := vk_rec((260 * n + 7) / 8)
+        r := vkEnumerateDeviceExtensionProperties(pd, 0, addr_int(cnt), addr_int(exts)).to_int()
+        if r != 0 and r != 5
+            return false
+        mut found := false
+        for i in 0..cnt.read().bit_and(4294967295).min(n)
+            if vk_text(addr_int(exts) + 260 * i, 256) == "VK_KHR_cooperative_matrix"
+                found = true
+        if not found
+            return false
+        # `VkPhysicalDeviceCooperativeMatrixFeaturesKHR`: `cooperativeMatrix` at byte 16
+        q := vk_rec(3)
+        q.write(1000506000)
+        q2 := vk_rec(30)
+        q2.write(1000059000)
+        q2.offset(1).write(addr_int(q))
+        vkGetPhysicalDeviceFeatures2(pd, addr_int(q2))
+        vk_u32(addr_int(q), 16) != 0
+
+## Enables `VK_KHR_cooperative_matrix` on the device `dci` creates: its name in the extensions, and its feature at the
+## end of the chain from `feat`.
+fn vk_coop_enable(feat *int, dci *int)
+    unsafe
+        e := vk_rec(3)
+        e.write(1000506000)
+        e.offset(2).write(w32(1, 0))
+        mut at := addr_int(feat)
+        while vk_words(at + 8).read() != 0
+            at = vk_words(at + 8).read()
+        vk_words(at + 8).write(addr_int(e))
+        names := vk_rec(1)
+        names.write(addr_of(mem.cstr("VK_KHR_cooperative_matrix")))
+        dci.offset(6).write(1)
+        dci.offset(7).write(addr_int(names))
 
 ## The device's subgroup sizes: the default, the smallest and the largest (equal without size control).
 fn vk_subgroups(pd int, api int) List[int]
@@ -4215,6 +4299,8 @@ fn Device.vk_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
     bits := vk_st(self.vk, VK_ST_MSL)
     if bits.bit_and(VK_MSL_ADDR) == 0
         return GpuError(why: "std.gpu.61: this Vulkan device has no buffer device addresses or 8- and 16-bit storage access, which translated kernels need")
+    if k.coop and not self.coop_matrix()
+        return GpuError(why: "std.gpu.61: the kernel `{k.name}` uses cooperative matrices, and this device has no `VK_KHR_cooperative_matrix` with subgroups of 32 lanes")
     if k.simd and not self.vk_simd32()
         return GpuError(why: "std.gpu.61: the kernel `{k.name}` uses SIMD-group operations of 32 lanes, and this device runs subgroups of {vk_st(self.vk, VK_ST_SUBMIN)} to {vk_st(self.vk, VK_ST_SUBMAX)}")
     unsafe

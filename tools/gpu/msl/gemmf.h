@@ -249,6 +249,127 @@ kernel void MF_NAME(
     }
 }
 
+#ifdef MF_COOP
+// The same product with 16 x 16 cooperative matrices (std.gpu.55 and std.gpu.61, Vulkan with `VK_KHR_cooperative_matrix`
+// only; Metal never defines `MF_COOP`): the tensor cores' half products summed in `float`, where `MF_NAME` makes each 8 x 8
+// product of a SIMD group with shuffles. Buffers, constants, formats (`MF_FMT`), the tile of `MF_BT` tokens (32 or 64) by 64
+// rows, the steps of 32 columns, the tile order (`MF_ORDER`) and the threadgroup of 128 threads are those of `MF_NAME` with
+// `MF_HALFW` and `MF_HALFX`: the weights and the activations of a step are rounded to half precision in threadgroup memory.
+// SIMD group s makes the tokens `MF_BT / 2 * (s % 2)` .. +`MF_BT / 2` of rows 32 * (s / 2) .. +32 (`MF_BT / 32` x 2
+// accumulators); a step is two products of 16 columns. Rows of the tiles are `MC_LD` halves (80 bytes, a multiple of 16).
+#define MC_LD 40
+#define MC_CT (MF_BT / 32)
+kernel void gemm_c16(
+    device const uchar *w [[buffer(0)]],
+    device const ushort *sc [[buffer(1)]],
+    device const ushort *bi [[buffer(2)]],
+    device const float *x [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    constant int &rows [[buffer(6)]],
+    constant int &cols [[buffer(7)]],
+    constant int &ntok [[buffer(8)]],
+    constant int &group [[buffer(9)]],
+    constant int &sfmt [[buffer(10)]],
+    constant int &hasb [[buffer(11)]],
+    constant int &ostride [[buffer(12)]],
+    constant int &obase [[buffer(13)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half xs[MF_BT * MC_LD];
+    threadgroup half ws[64 * MC_LD];
+    threadgroup float cs[MF_BT * 64];
+    int nrt = (rows + 63) / 64;
+#if MF_ORDER == 0
+    int r0 = (int(tg) % nrt) * 64;
+    int t0 = (int(tg) / nrt) * MF_BT;
+#else
+    int ntt = (ntok + MF_BT - 1) / MF_BT;
+    int pan = int(tg) / (MF_ORDER * ntt);
+    int left = nrt - pan * MF_ORDER;
+    int pw = left < MF_ORDER ? left : MF_ORDER;
+    int inp = int(tg) - pan * MF_ORDER * ntt;
+    int r0 = (pan * MF_ORDER + inp % pw) * 64;
+    int t0 = (inp / pw) * MF_BT;
+#endif
+    int groups = cols / group;
+    int rb = cols / 2;
+    // this thread's loads: 16 weights of row `lr` (bytes `lb ..` +8 of the step); activations as float4s `tid + 128 q`
+    int lr = int(tid) / 2;
+    int lb = (int(tid) % 2) * 8;
+    bool row_in = r0 + lr < rows;
+    int row = row_in ? r0 + lr : rows - 1;
+#if MF_FMT == 0
+    device const uchar *wp = w + ulong(row) * ulong(rb) + ulong(lb);
+#else
+    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210));
+#endif
+    int st = int(sg) % 2 * (MF_BT / 2);
+    int sr = int(sg) / 2 * 32;
+    coop_float16x16_acc acc[MC_CT][2];
+    for (int i = 0; i < MC_CT; i++)
+        for (int j = 0; j < 2; j++) acc[i][j] = coop_float16x16_acc(0.0f);
+    for (int k0 = 0; k0 < cols; k0 += 32) {
+        float4 u[MF_BT / 16];
+        for (int q = 0; q < MF_BT / 16; q++) {
+            int e = int(tid) + 128 * q;
+            int t = t0 + e / 8;
+            u[q] = t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + e % 8 * 4)) : float4(0.0f);
+        }
+        float kv[16];
+#if MF_FMT == 0
+        uint wv[2];
+        for (int k = 0; k < 2; k++) wv[k] = ((device const uint *)(wp + k0 / 2))[k];
+        int g = (k0 + 2 * lb) / group;
+        float s = row_in ? mf_scale(sc[row * groups + g], sfmt) : 0.0f;
+        float b = row_in ? mf_scale(bi[row * groups + g], sfmt) : 0.0f;
+        for (int k = 0; k < 2; k++) {
+            for (int j = 0; j < 4; j++) {
+                uint byte = (wv[k] >> (8 * j)) & 0xFFu;
+                kv[8 * k + 2 * j] = fma(s, float(byte & 15u), b);
+                kv[8 * k + 2 * j + 1] = fma(s, float(byte >> 4), b);
+            }
+        }
+#else
+        mf_kweights(wp, k0, int(tid) % 2, kv);
+        if (!row_in)
+            for (int e = 0; e < 16; e++) kv[e] = 0.0f;
+#endif
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int q = 0; q < MF_BT / 16; q++) {
+            int e = int(tid) + 128 * q;
+            int at = e / 8 * MC_LD + e % 8 * 4;
+            xs[at] = half(u[q].x);
+            xs[at + 1] = half(u[q].y);
+            xs[at + 2] = half(u[q].z);
+            xs[at + 3] = half(u[q].w);
+        }
+        int wat = lr * MC_LD + 2 * lb;
+        for (int e = 0; e < 16; e++) ws[wat + e] = half(kv[e]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int kk = 0; kk < 32; kk += 16) {
+            coop_half16x16_a a[MC_CT];
+            coop_half16x16_b bm[2];
+            for (int i = 0; i < MC_CT; i++) coop_load(a[i], xs + (st + 16 * i) * MC_LD + kk, MC_LD, 0);
+            // the weights' tile holds rows of the matrix, which are the columns of the product's B: column-major
+            for (int j = 0; j < 2; j++) coop_load(bm[j], ws + (sr + 16 * j) * MC_LD + kk, MC_LD, 1);
+            for (int i = 0; i < MC_CT; i++)
+                for (int j = 0; j < 2; j++) coop_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+        }
+    }
+    for (int i = 0; i < MC_CT; i++)
+        for (int j = 0; j < 2; j++) coop_store(acc[i][j], cs + (st + 16 * i) * 64 + sr + 16 * j, 64, 0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = int(tid); e < MF_BT * 64; e += 128) {
+        int t = t0 + e / 64;
+        int r = r0 + e % 64;
+        if (t < ntok && r < rows)
+            out[ulong(t) * ulong(ostride) + ulong(obase + r)] = cs[e] + (hasb != 0 ? bias[obase + r] : 0.0f);
+    }
+}
+#endif
+
 // The product of small batches (std.gpu.55): the same matrix by `MT_NT` tokens (1 to 8, one pipeline each), in the shape of the
 // decode step's float product: a SIMD group makes `MT_RPS` rows, a lane takes 16 bytes of each (32 weights, 32 consecutive
 // columns), turns their nibbles into numbers once in column order, and multiplies them by the 32 activations of every token,

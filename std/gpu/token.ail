@@ -1996,7 +1996,8 @@ fn Prefiller.kprods(
     ntok int,
     tok0 int,
 ) List[gpu.Job] ! gpu.GpuError
-    bt := gemm_tile(ntok)
+    ct := self.coop_tile(ntok)
+    bt := if ct > 0 then ct else gemm_tile(ntok)
     mut jobs := List[gpu.Job]()
     mut at := 0
     if ntok <= self.kq_small() and self.dec.kqs.len() > 0 and (4 * m.rows) % 256 == 0
@@ -2023,7 +2024,7 @@ fn Prefiller.kprods(
         return jobs
     for k in m.kparts
         jobs.push(quant.gemm_k_job(
-            self.gemm_kpipe(k.fmt, bt)?,
+            if ct > 0 then self.gemm_cpipe(k.fmt, ct)? else self.gemm_kpipe(k.fmt, bt)?,
             k.w,
             x,
             m.bias,
@@ -2048,6 +2049,25 @@ fn Prefiller.kq_small(self) int
     if knob >= 0
         return knob.min(8)
     if self.dec.dev.spirv() then 4 else 0
+
+## The tile of the cooperative-matrix product (`quant.gemm_c_pipeline`, std.gpu.55, kksimp/ail#2508) for a batch of `ntok`
+## tokens, 0 where the products stay on `gemm_u4f`: it needs a Vulkan device whose `coop_matrix()` is true
+## (`AIL_GPU_VK_COOP=0` turns it off there), the weights' tile in half precision (`halfw`, so `planes` -1 by default) and
+## more than 16 tokens. 64 tokens past 32, else 32; `AIL_GPU_GEMM_TILE` 32 or 64 sets it.
+fn Prefiller.coop_tile(self, ntok int) int
+    if ntok <= 16 or not self.halfw() or not self.dec.dev.coop_matrix()
+        return 0
+    knob := (env.get("AIL_GPU_GEMM_TILE") else "0").to_int() else 0
+    if knob == 32 or knob == 64
+        return knob
+    if ntok > 32 then 64 else 32
+
+## The cooperative-matrix product's pipeline of a format (`fmt` 0 MLX, 4 Q4_K, 6 Q6_K) and a tile of `bt` tokens.
+fn Prefiller.gemm_cpipe(mut self, fmt int, bt int) gpu.Pipeline ! gpu.GpuError
+    key := "gemmc {fmt} {bt}"
+    if not self.pipes.contains(key)
+        self.pipes[key] = quant.gemm_c_pipeline(self.dec.dev, fmt, bt)?
+    self.pipes[key]
 
 ## The float batched product's tile: 8 tokens for a batch of up to 8, 16 up to 16, else 32 (`AIL_GPU_GEMM_TILE` sets 8, 16, 32 or 64; 64 measured
 ## 3.7 times slower than 32 for a batch of 64 on the M2).
@@ -2114,6 +2134,28 @@ fn Prefiller.fprod(
             c.sfmt,
             m.has_bias,
             rps,
+            ostride,
+            obase,
+            offs,
+        )
+    ct := self.coop_tile(ntok)
+    if ct > 0
+        return quant.gemm_f_job_shape(
+            self.gemm_cpipe(0, ct)?,
+            m.w,
+            m.sc,
+            m.bi,
+            x,
+            m.bias,
+            out,
+            rows,
+            m.cols,
+            ntok,
+            c.group,
+            c.sfmt,
+            m.has_bias,
+            ct,
+            64,
             ostride,
             obase,
             offs,
@@ -2436,9 +2478,10 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
             assert(m.kparts.len() == 1, "std.gpu.55: a K-quant head of one part")
             k := m.kparts[0]
             rbytes := m.cols / 256 * (if k.fmt == 4 then 144 else 210)
-            bt := gemm_tile(ntok)
+            ct := self.coop_tile(ntok)
+            bt := if ct > 0 then ct else gemm_tile(ntok)
             jobs.push(quant.gemm_k_job(
-                self.gemm_kpipe(k.fmt, bt)?,
+                if ct > 0 then self.gemm_cpipe(k.fmt, ct)? else self.gemm_kpipe(k.fmt, bt)?,
                 k.w,
                 self.h,
                 m.bias,

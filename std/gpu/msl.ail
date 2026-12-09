@@ -22,6 +22,9 @@ pub struct Kernel
     pub grouped bool
     ## True when the kernel uses a SIMD-group operation: the device must run it in subgroups of 32 lanes (or 64, clustered).
     pub simd bool
+    ## True when the kernel uses 16 x 16 cooperative matrices (`SPV_KHR_cooperative_matrix`): Vulkan only, on a device whose
+    ## `coop_matrix()` is true.
+    pub coop bool = false
 
 ## The words of the argument block a job's kernel reads (std.gpu.61): the thread count, then one address a buffer, then one
 ## 32-bit word a constant, each address 8 bytes from the start of the block.
@@ -751,6 +754,8 @@ fn builtin_type(s0 str) bool
     s := if s0.starts_with("packed_") then s0.slice(7) else s0
     if SCALARS.contains(s) or s.starts_with("simdgroup_float") or s.starts_with("simdgroup_half")
         return true
+    if COOP_TYPES.contains(s)
+        return true
     n := s.len()
     if n < 2
         return false
@@ -1300,6 +1305,9 @@ TY_VEC := 4
 TY_PTR := 5
 TY_ARR := 6
 TY_STRUCT := 7
+## A 16 x 16 cooperative matrix (std.gpu.61, Vulkan only): `el` its component type, `n` its use (`COOP_A`, `COOP_B`,
+## `COOP_ACC`).
+TY_COOP := 8
 
 struct Ty
     k int
@@ -1570,6 +1578,8 @@ fn Lw.base_type(mut self, name str) int
         return self.t_mat(self.t_float(32))
     if name == "simdgroup_half8x8"
         return self.t_mat(self.t_float(16))
+    if COOP_TYPES.contains(name)
+        return self.t_coop(name)
     mut lanes := 1
     packed := name.starts_with("packed_")
     vname := if packed then name.slice(7) else name
@@ -1639,6 +1649,13 @@ fn Lw.sty(mut self, t int) int
         len := self.cint(self.u32(), x.n)
         id = self.id()
         put(mut self.globals, 28, [id, e, len])
+    elif x.k == TY_COOP
+        e := self.sty(x.el)
+        scope := self.u32c(3)
+        side := self.u32c(COOP_N)
+        usage := self.u32c(x.n)
+        id = self.id()
+        put(mut self.globals, 4456, [id, e, scope, side, side, usage])
     elif x.k == TY_STRUCT
         def := self.p.structs.get(x.name) else
             self.fail("no struct `{x.name}`")
@@ -2819,6 +2836,8 @@ fn Lw.as_type(mut self, v Val, t int) Val
 ## `T(args)`: a conversion, or a vector from scalars and vectors.
 fn Lw.ctor(mut self, t int, args List[int]) Val
     tt := self.tys[t]
+    if tt.k == TY_COOP
+        return self.coop_fill(t, args)
     if self.is_mat(t)
         # `simdgroup_float8x8(v)`: a diagonal matrix of `v`
         if args.len() != 1
@@ -3391,6 +3410,10 @@ fn Lw.builtin(mut self, full str, args List[int]) Val
         return Val(id: self.r(80, t, [v.id, v.id]), ty: t)
     if name == "simdgroup_load" or name == "simdgroup_store"
         return self.mat_move(name == "simdgroup_load", args)
+    if name == "coop_load" or name == "coop_store"
+        return self.coop_move(name == "coop_load", args)
+    if name == "coop_multiply_accumulate"
+        return self.coop_mul(args)
     if name == "simdgroup_multiply_accumulate" or name == "simdgroup_multiply"
         return self.mat_mul(name == "simdgroup_multiply_accumulate", args)
     if name.starts_with("simdgroup_") and name != "simdgroup_barrier"
@@ -4003,7 +4026,15 @@ pub fn Library.kernel(self, name str) Kernel ! MslError
                 nb += 1
             else
                 nc += 1
-    Kernel(name: name, words: words, nbufs: nb, nconsts: nc, grouped: lw.grouped, simd: lw.simd)
+    Kernel(
+        name: name,
+        words: words,
+        nbufs: nb,
+        nconsts: nc,
+        grouped: lw.grouped,
+        simd: lw.simd,
+        coop: lw.uses_coop(),
+    )
 
 fn new_lw(p P, nocontract bool) Lw
     Lw(
@@ -4176,6 +4207,8 @@ fn Lw.capabilities(self) List[int]
         caps.push(4433)
     if self.simd
         caps.extend([61, 63, 65, 67])
+    if self.uses_coop()
+        caps.push(6022)
     caps
 
 fn Lw.module(mut self, def FnDef) List[int]
@@ -4186,6 +4219,8 @@ fn Lw.module(mut self, def FnDef) List[int]
     mut out := [119734787, 66816, 0, self.next + 1, 0]
     for c in self.capabilities()
         put(mut out, 17, [c])
+    if self.uses_coop()
+        put(mut out, 10, text_words("SPV_KHR_cooperative_matrix"))
     mut imp := [self.glsl]
     imp.extend(text_words("GLSL.std.450"))
     put(mut out, 11, imp)
@@ -4210,6 +4245,101 @@ fn Lw.module(mut self, def FnDef) List[int]
     put(mut out, 56, [])
     out[3] = self.next + 1
     out
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Cooperative matrices (std.gpu.61, Vulkan only)
+
+## The cooperative-matrix types: 16 x 16 at subgroup scope, half A and B operands and a `float` accumulator, the shape every
+## Vulkan driver with `VK_KHR_cooperative_matrix` on NVIDIA offers. A SIMD group (a 32-lane subgroup) holds one; which
+## lane holds which element is the driver's, so they are only loaded, stored, filled and multiplied.
+COOP_TYPES := ["coop_half16x16_a", "coop_half16x16_b", "coop_float16x16_acc"]
+COOP_A := 0
+COOP_B := 1
+COOP_ACC := 2
+COOP_N := 16
+
+fn Lw.t_coop(mut self, name str) int
+    if name == "coop_float16x16_acc"
+        return self.intern(Ty(k: TY_COOP, el: self.f32(), n: COOP_ACC))
+    self.intern(Ty(
+        k: TY_COOP,
+        el: self.t_float(16),
+        n: if name == "coop_half16x16_a" then COOP_A else COOP_B,
+    ))
+
+fn Lw.is_coop(self, t int) bool
+    self.tys[t].k == TY_COOP
+
+fn Lw.uses_coop(self) bool
+    for t in self.tys
+        if t.k == TY_COOP
+            return true
+    false
+
+## `coop_float16x16_acc(v)`: every element `v`.
+fn Lw.coop_fill(mut self, t int, args List[int]) Val
+    if args.len() != 1
+        return self.fail("a cooperative matrix made from {args.len()} values")
+    self.simd = true
+    self.grouped = true
+    v := self.convert(self.expr(args[0]), self.tys[t].el)
+    Val(id: self.r(80, t, [v.id]), ty: t)
+
+## `coop_load(m, src, stride, col_major)` and `coop_store(m, dst, stride, col_major)`: element (r, c) of the matrix at
+## `src[r * stride + c]`, or with `col_major` at `src[c * stride + r]`, through a `threadgroup` pointer into an array of the
+## matrix's component type; `col_major` a constant.
+fn Lw.coop_move(mut self, load bool, args List[int]) Val
+    self.simd = true
+    self.grouped = true
+    if args.len() != 4
+        return self.fail("a cooperative matrix load or store takes a matrix, a pointer, a stride and the layout")
+    p := self.expr(args[1])
+    if not self.is_ptr(p.ty) or self.is_phys(p.ty) or self.raw_ptr(p) or p.bsc != SC_WORKGROUP
+        return self.fail("a cooperative matrix load or store through a pointer that is not into a `threadgroup` array of its type")
+    cm := self.cev(args[3]) else return self.fail("a cooperative matrix layout that is not a constant")
+    layout := self.u32c(if cm != 0 then 1 else 0)
+    mut stride := 0
+    if sk := self.cev(args[2])
+        stride = self.u32c(sk)
+    else
+        stride = self.convert(self.expr(args[2]), self.u32()).id
+    lv := self.deref(p, Val(id: self.cint(self.i32(), 0), ty: self.i32()))
+    l := self.lvs[lv]
+    if l.k != LV_PTR
+        return self.fail("a cooperative matrix load or store through a pointer that is not into a `threadgroup` array")
+    if load
+        li := self.lvalue(args[0])
+        mt := self.lvs[li].ty
+        if not self.is_coop(mt) or self.tys[mt].el != l.ty
+            return self.fail("a cooperative matrix load into a value that is not a matrix of the pointer's element type")
+        self.store(li, Val(id: self.r(4457, mt, [l.id, layout, stride]), ty: mt))
+    else
+        m := self.expr(args[0])
+        if not self.is_coop(m.ty) or self.tys[m.ty].el != l.ty
+            return self.fail("a cooperative matrix store of a value that is not a matrix of the pointer's element type")
+        self.emit(4458, [l.id, m.id, layout, stride])
+    Val(id: 0, ty: self.t_void())
+
+## `coop_multiply_accumulate(d, a, b, c)`: `d = a * b + c` (`OpCooperativeMatrixMulAddKHR`), the products of the half
+## elements summed in `float` in the driver's order.
+fn Lw.coop_mul(mut self, args List[int]) Val
+    if args.len() != 4
+        return self.fail("a cooperative matrix product of {args.len()} arguments")
+    self.simd = true
+    self.grouped = true
+    li := self.lvalue(args[0])
+    dt := self.lvs[li].ty
+    a := self.expr(args[1])
+    b := self.expr(args[2])
+    c := self.expr(args[3])
+    ok := self.is_coop(dt) and self.is_coop(a.ty) and self.is_coop(b.ty) and c.ty == dt
+    if not ok
+        or self.tys[a.ty].n != COOP_A
+        or self.tys[b.ty].n != COOP_B
+        or self.tys[dt].n != COOP_ACC
+        return self.fail("a cooperative matrix product that is not `a * b + c` of an A, a B and an accumulator")
+    self.store(li, Val(id: self.r(4459, dt, [a.id, b.id, c.id]), ty: dt))
+    Val(id: 0, ty: self.t_void())
 
 ## One instruction: the opcode and its operand words.
 fn put(mut out List[int], op int, args List[int])
