@@ -694,7 +694,10 @@ fn Session.block_done(mut self) ! H2Error
         self.streams[sid] = st
         self.complete(sid)
         return
-    if self.streams.len() >= MAX_STREAMS or self.busy >= MAX_STREAMS
+    # Only open streams count (RFC 9113 5.1.2): one whose END_STREAM is sent is closed,
+    # though its handler may not have returned yet (#2419). `par_serve` holds a new
+    # stream's handler back while `MAX_STREAMS` still run.
+    if self.streams.len() >= MAX_STREAMS
         self.reset(sid, E_REFUSED)?
         return
     if malformed(fields, self.ext)
@@ -1817,7 +1820,7 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
             for w in waits
                 w.back.send(ended_reply())
             waits = List[Wait]()
-        while s.opened.len() > 0
+        while s.opened.len() > 0 and s.busy < MAX_STREAMS
             sid := s.opened[0]
             s.opened = s.opened[1..]
             if gone or not s.streams.contains(sid)

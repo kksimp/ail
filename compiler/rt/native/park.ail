@@ -50,14 +50,26 @@ PW_IO := 352
 PW_FDS := 360
 PW_NFDS := 368
 PW_SCR := 376
+## The last task parked on a word: that list is oldest first (#2495).
+PW_WTAIL := 408
+## When `park_take` last looked at the word list (`time_mono_ns`).
+PW_WSEEN := 416
 ## How many runtime write locks (`park_hold`) the running task holds; it parks only at 0.
 PW_HOLD := 440
 PW_SZ := 448
 ## After the workers' parts (`PW_SZ * MAXW`): how many workers wait in their readiness set.
 PK_IDLE := 28672
+## How many tasks are parked on a word, on every worker; how many workers sleep on the
+## queue's word (not in a readiness set) while they hold such tasks (`park_words_wake`).
+PK_WORDS := 28680
+PK_WIDLE := 28688
 PK_SZ := 28736
 ## How often a worker with tasks parked on a word looks at the words, in milliseconds.
 PARK_POLL_MS := 1
+## How long ready descriptors may keep `park_take` from looking at the tasks parked on a
+## word, in nanoseconds: a scan costs a load per such task, and a task waiting for a mutex
+## let go waits at most this long behind them (#2495).
+PARK_WORDS_NS := 50000
 ## How long a task alone on its worker looks again at its descriptors before it parks
 ## (`park_alone`), in nanoseconds: about the cost of a sleep and a wake.
 PARK_SPIN_NS := 25000
@@ -171,20 +183,30 @@ fn park_sleep(ms int) bool
 
 ## Sleep while `*a == v` in a task blocked in a channel, `wait` or mutex (`prog_wait`).
 ## While its worker holds parked tasks, the task can't keep the thread past the first
-## one's time, or that one would wait for it: it parks too, until the word changes.
+## one's time, or that one would wait for it: it parks too, until the word changes. It
+## parks also while tasks are queued.
 ## May return early, as `futex_wait` may.
 fn park_futex(a int, v int)
     w := park_here()
     if w == 0
         futex_wait(a, v)
         return
+    q := load64(global(TASKS)) + P_HEAD
     while atomic_load(a).bit_and(4294967295) == v
-        ms := park_keep_ms(w)
+        mut ms := park_keep_ms(w)
+        # With tasks queued, a thread kept here would make the pool start another for
+        # them, up to its limit of threads: park, and this worker runs them (#2495).
+        if ms != 0 and atomic_load(q) != 0
+            ms = 0
         if ms < 0
             futex_wait(a, v)
             return
         if ms == 0
+            # Every caller counted this thread blocked (`wait_enter`); parked, it isn't,
+            # and the pool must not start threads for it (#2495).
+            wait_park(-1)
             park_now(w, 0, a, v, 0, 0)
+            wait_park(1)
             return
         futex_wait_timed(a, v, ms)
 
@@ -371,8 +393,13 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) bool
             park_insert(w, buf)
     elif a != 0
         store64(buf + PB_STATE, PS_WORD)
-        store_wb_put(buf + PB_NEXT, load64(w + PW_WORDS))
-        store_wb_put(w + PW_WORDS, buf)
+        tail := load64(w + PW_WTAIL)
+        if load64(w + PW_WORDS) == 0
+            store_wb_put(w + PW_WORDS, buf)
+        else
+            store_wb_put(tail + PB_NEXT, buf)
+        store_wb_put(w + PW_WTAIL, buf)
+        atomic_add(load64(p + P_PARKB) + PK_WORDS, 1)
     else
         store64(buf + PB_STATE, PS_SLEEP)
         park_insert(w, buf)
@@ -451,7 +478,7 @@ fn park_due(p int, idx int) int
 
 ## Take the first parked task of worker part `w` that may go on off its list, or 0: one
 ## whose time is up, then one whose descriptors are ready (looked at without waiting while
-## the worker is busy), then one whose word changed.
+## the worker is busy) or one whose word changed (`PARK_WORDS_NS`).
 fn park_take(w int) int
     now := time_mono_ns()
     buf := load64(w + PW_HEAD)
@@ -461,10 +488,14 @@ fn park_take(w int) int
     if load64(w + PW_RDY) == 0 and load64(w + PW_IO) > 0
         park_collect(w, 0)
     ready := load64(w + PW_RDY)
-    if ready != 0
+    # A busy server always has descriptors ready: the words are looked at at least every
+    # `PARK_WORDS_NS`, or a task waiting for a mutex let go would wait behind them for
+    # seconds. The list is oldest first, so waiters for one mutex take turns (#2495).
+    if ready != 0 and now - load64(w + PW_WSEEN) < PARK_WORDS_NS
         store_wb_put(w + PW_RDY, load64(ready + PB_NEXT))
         store_wb_put(ready + PB_NEXT, 0)
         return ready
+    store64(w + PW_WSEEN, now)
     mut prev := 0
     mut at := load64(w + PW_WORDS)
     while at != 0
@@ -476,10 +507,17 @@ fn park_take(w int) int
                 store_wb_put(w + PW_WORDS, next)
             else
                 store_wb_put(prev + PB_NEXT, next)
+            if next == 0
+                store_wb_put(w + PW_WTAIL, prev)
             store_wb_put(at + PB_NEXT, 0)
+            atomic_add(park_block() + PK_WORDS, -1)
             return at
         prev = at
         at = next
+    if ready != 0
+        store_wb_put(w + PW_RDY, load64(ready + PB_NEXT))
+        store_wb_put(ready + PB_NEXT, 0)
+        return ready
     0
 
 ## How long worker `idx` may sleep waiting for work, in milliseconds: until its first
@@ -524,7 +562,28 @@ fn park_idle(idx int, a int, v int)
     if ms < 0
         futex_wait(a, v)
     elif ms > 0
+        words := pb > PARK_OFF and load64(pb + PW_SZ * idx + PW_WORDS) != 0
+        if words
+            atomic_add(pb + PK_WIDLE, 1)
         futex_wait_timed(a, v, ms)
+        if words
+            atomic_add(pb + PK_WIDLE, -1)
+
+## A word another task may wait on was changed and `futex_wake` is called on it: a task
+## parked on it waits until its worker looks, which an idle worker does only every
+## `PARK_POLL_MS`. Wake the idle workers that hold tasks parked on words, so a channel or
+## mutex hand-off costs a wake, not a millisecond (#2495, #2419).
+fn park_words_wake(a int)
+    pb := park_block()
+    if pb <= PARK_OFF or atomic_load(pb + PK_WORDS) == 0
+        return
+    p := load64(global(TASKS))
+    if a == p + P_SEQ
+        return
+    if atomic_load(pb + PK_WIDLE) != 0
+        futex_wake(p + P_SEQ, MAXW)
+    if atomic_load(pb + PK_IDLE) != 0
+        park_kick(MAXW)
 
 ## Look at worker part `w`'s readiness set for up to `ms` and move the tasks whose
 ## descriptors are ready to its ready list.
