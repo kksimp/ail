@@ -121,6 +121,9 @@ struct Tx
     kfold Map[int, int] = Map[int, int]()
     ## Where the first `OpFunction` is.
     fn_at int = 5
+    ## The function variables indexed at run time or used other than through constant access chains, loads and stores
+    ## (`dyn_scan`, one pass for all of them).
+    dyn Set[int] = Set[int]()
     strides Map[int, int] = Map[int, int]()
     pctys List[int] = []
     locals List[str] = []
@@ -170,6 +173,7 @@ pub fn from_spirv_for(words List[int], cc int) str ! PtxError
     t.scan()
     t.fold()
     t.align_scan()
+    t.dyn_scan()
     t.body()
     if t.err != ""
         return PtxError(why: "std.gpu.58: {t.err}")
@@ -626,7 +630,7 @@ fn Tx.inst(mut self, at int, op int, n int)
             self.fail("a function variable in storage class {self.arg(at, 2)}")
             return
         et := self.types.get(pt.elem) else Ty(kind: TK_OTHER)
-        if self.comps(pt.elem).len() > 64 or self.dyn_indexed(id)
+        if self.comps(pt.elem).len() > 64 or self.dyn.contains(id)
             # A variable indexed at run time (or too large for registers) lives in local memory.
             self.locals.push("    .local .align 8 .b8 lv{id}[{self.size(pt.elem).max(8)}];")
             base := self.tmp("rd")
@@ -792,36 +796,56 @@ fn Tx.access(mut self, at int, n int)
             return
     self.ptrs[id] = Ptr(space: base.space, ty: cty, addr: addr, al: al)
 
-## Whether an access chain indexes the variable `id` with a run-time value: such a variable lives in local memory.
-fn Tx.dyn_indexed(self, id int) bool
-    # The pointers derived from the variable by access chains; any other use of one (or a word equal to it) counts as
-    # run-time.
-    mut derived := Set[int]()
-    derived.add(id)
+## Finds the function variables that live in local memory for their uses (std.gpu.58), all in one pass from the first
+## function: a pointer derived from a variable by an access chain with constant indices belongs to that variable, and a
+## variable is indexed at run time where a chain from one of its pointers has a run-time index, one of its pointers is
+## stored through another of them, or an instruction other than a variable, a chain, a load through it or a store through it
+## has an operand word equal to one of its pointers. A malformed instruction (no words) marks every variable. (A pass a
+## variable, as before, cost 0.1 s for the flash attention's kernel.)
+fn Tx.dyn_scan(mut self)
+    # each pointer derived from a function variable, to that variable
+    mut root := Map[int, int]()
     mut at := self.fn_at
     while at < self.words.len()
         n := self.words[at].shr(16).bit_and(65535)
         if n == 0
-            return true
+            break
+        if self.words[at].bit_and(65535) == OP_VARIABLE
+            root[self.arg(at, 1)] = self.arg(at, 1)
+        at += n
+    at = self.fn_at
+    while at < self.words.len()
+        n := self.words[at].shr(16).bit_and(65535)
+        if n == 0
+            for v in root.values()
+                self.dyn.add(v)
+            return
         op := self.words[at].bit_and(65535)
-        if op == OP_ACCESS_CHAIN and derived.contains(self.arg(at, 2))
-            for k in 3..n - 1
-                if self.konst(self.arg(at, k)) == none
-                    return true
-            derived.add(self.arg(at, 1))
-        elif op == OP_LOAD and derived.contains(self.arg(at, 2))
-            at += n
-            continue
-        elif op == OP_STORE and derived.contains(self.arg(at, 0))
-            if derived.contains(self.arg(at, 1))
-                return true
-        elif op != OP_VARIABLE and op != OP_ACCESS_CHAIN
+        if op == OP_ACCESS_CHAIN
+            if r := root.get(self.arg(at, 2))
+                mut run_time := false
+                for k in 3..n - 1
+                    if self.konst(self.arg(at, k)) == none
+                        run_time = true
+                if run_time
+                    self.dyn.add(r)
+                else
+                    root[self.arg(at, 1)] = r
+        elif op != OP_VARIABLE
+            # the variable whose pointer this instruction loads through or stores through, if any
+            mut via := -1
+            if op == OP_LOAD
+                via = root.get(self.arg(at, 2)) else -1
+            elif op == OP_STORE
+                via = root.get(self.arg(at, 0)) else -1
+            if op == OP_STORE and via >= 0 and (root.get(self.arg(at, 1)) else -1) == via
+                self.dyn.add(via)
             # an extended instruction's set and number are not ids
             for k in (if op == OP_EXT_INST then 4 else 0)..n - 1
-                if derived.contains(self.arg(at, k))
-                    return true
+                if r := root.get(self.arg(at, k))
+                    if r != via
+                        self.dyn.add(r)
         at += n
-    false
 
 ## The integer constant `id` holds, from an `OpConstant` or folded: none for a run-time value or a specialization constant.
 fn Tx.konst(self, id int) int?

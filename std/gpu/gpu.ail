@@ -60,10 +60,21 @@ struct LibCache
     cu_exec int = 0
     cu_graph int = 0
     cu_graph_off bool = false
+    ## CUDA (std.gpu.58): the shapes kept with a graph besides the last one (`replay_slots`), least recently run first, with
+    ## their instantiated graphs and graphs; and the shapes run once and not yet captured, newest last.
+    cu_sigs List[List[int]] = []
+    cu_execs List[int] = []
+    cu_graphs List[int] = []
+    cu_seen List[List[int]] = []
     ## Vulkan (std.gpu.59): the shape of the last run of translated kernels (`vk_shape`) and the command buffer recorded
     ## for it, kept and submitted again (0 for none).
     vk_sig List[int] = []
     vk_cb int = 0
+    ## Vulkan (std.gpu.59): the shapes kept with a recorded command buffer besides the last one (`replay_slots`), least
+    ## recently run first, with their buffers; and the shapes run once and not yet recorded, newest last.
+    vk_sigs List[List[int]] = []
+    vk_cbs List[int] = []
+    vk_seen List[List[int]] = []
 
 ## A block of memory both the CPU and the GPU see (std.gpu.3): shared memory, or on a discrete Vulkan device the weights of
 ## `upload` in device memory, which the host reads and writes through a staging copy (std.gpu.59).
@@ -4631,6 +4642,7 @@ fn Device.vk_arena(self, size int) ! GpuError
     while cap < size
         cap *= 2
     b := self.vk_alloc(cap, 0)?
+    self.vk_drop_cbs()
     unsafe
         if vk_st(self.vk, VK_ST_ARENA) != 0
             vkDestroyBuffer(self.dev, vk_st(self.vk, VK_ST_ARENA), 0)
@@ -4717,9 +4729,8 @@ fn Device.vk_replay(
     t0 := time.mono_ns()
     sig := vk_shape(live, vk_st(self.vk, VK_ST_ARENA), addr)
     if sig != self.libs.vk_sig
-        self.vk_drop_cb()
-        self.libs.vk_sig = sig
-        return false
+        if not self.vk_pick_cb(sig)
+            return false
     unsafe
         if self.libs.vk_cb == 0
             cell := vk_rec(1)
@@ -4784,6 +4795,62 @@ fn Device.vk_drop_cb(self)
         vkFreeCommandBuffers(self.dev, vk_st(self.vk, 5), 1, addr_int(cbs))
         mem.free(cbs)
     self.libs.vk_cb = 0
+
+## Makes `sig` the shape of the Vulkan slot `vk_sig` (std.gpu.59) for a run whose shape is not the last one's, as
+## `cu_pick_graph` does for CUDA's graphs: the last shape's command buffer is kept among `vk_sigs` (at most
+## `replay_slots() - 1`), and `sig`'s is taken from there if it has one. True when the run is to be replayed or recorded;
+## false for a shape not seen yet, which is remembered.
+fn Device.vk_pick_cb(self, sig List[int]) bool
+    slots := replay_slots()
+    if slots == 1
+        self.vk_drop_cb()
+        self.libs.vk_sig = sig
+        return false
+    mut found := -1
+    for i in 0..self.libs.vk_sigs.len()
+        if self.libs.vk_sigs[i] == sig
+            found = i
+    mut seen := -1
+    for i in 0..self.libs.vk_seen.len()
+        if self.libs.vk_seen[i] == sig
+            seen = i
+    if found < 0 and seen < 0 and not replay_first()
+        self.libs.vk_seen.push(sig)
+        if self.libs.vk_seen.len() > 2 * slots
+            _ := self.libs.vk_seen.remove_at(0)
+        return false
+    if seen >= 0
+        _ := self.libs.vk_seen.remove_at(seen)
+    if self.libs.vk_cb != 0
+        self.libs.vk_sigs.push(self.libs.vk_sig)
+        self.libs.vk_cbs.push(self.libs.vk_cb)
+        self.libs.vk_cb = 0
+    if found >= 0
+        self.libs.vk_cb = self.libs.vk_cbs.remove_at(found)
+        _ := self.libs.vk_sigs.remove_at(found)
+    self.libs.vk_sig = sig
+    while self.libs.vk_sigs.len() > slots - 1
+        _ := self.libs.vk_sigs.remove_at(0)
+        self.vk_free_cb(self.libs.vk_cbs.remove_at(0))
+    true
+
+## Frees a kept command buffer (std.gpu.59).
+fn Device.vk_free_cb(self, cb int)
+    unsafe
+        cbs := vk_rec(1)
+        cbs.write(cb)
+        vkFreeCommandBuffers(self.dev, vk_st(self.vk, 5), 1, addr_int(cbs))
+        mem.free(cbs)
+
+## Frees every kept command buffer (std.gpu.59): the argument blocks' buffer they read is about to be freed.
+fn Device.vk_drop_cbs(self)
+    self.vk_drop_cb()
+    self.libs.vk_sig = []
+    for cb in self.libs.vk_cbs
+        self.vk_free_cb(cb)
+    self.libs.vk_sigs = []
+    self.libs.vk_cbs = []
+    self.libs.vk_seen = []
 
 ## Writes `xs` to the start of the buffer as binary64, 8 bytes a number (std.gpu.10): the bits a `ulong` kernel reads.
 pub fn Buffer.write_f64(self, xs List[float])
@@ -5374,9 +5441,8 @@ fn Device.cu_replay(self, live List[Job], arena int) bool ! GpuError
             return false
     sig := cu_shape(live, arena)
     if sig != self.libs.cu_sig
-        self.cu_drop_graph()
-        self.libs.cu_sig = sig
-        return false
+        if not self.cu_pick_graph(sig)
+            return false
     unsafe
         cell := vk_rec(1)
         if self.libs.cu_stream == 0
@@ -5432,6 +5498,79 @@ fn Device.cu_drop_graph(self)
             cuGraphDestroy(self.libs.cu_graph)
             self.libs.cu_graph = 0
 
+## The shapes of runs a device keeps replayable on CUDA and Vulkan (std.gpu.58, std.gpu.59): with 1 a run of a new shape
+## drops the last shape's graph or command buffer, so a decode step and a draft check or a short prompt in turn never
+## replay (each then launches its jobs one by one); with more, the last `n` shapes run twice are kept, least recently run
+## dropped first. `AIL_GPU_REPLAY_SLOTS=N` sets it (1 to 16), 4 by default.
+fn replay_slots() int
+    n := (env.get("AIL_GPU_REPLAY_SLOTS") else "").to_int() else 4
+    n.max(1).min(16)
+
+## Whether a run of a shape not seen yet is captured (CUDA) or recorded to keep (Vulkan) at once, rather than at its second
+## run (std.gpu.58, std.gpu.59): `AIL_GPU_REPLAY_FIRST=1`, for a one-off pass (a prompt's batch) on a host whose launches
+## leave the device idle; with more than one `replay_slots`.
+fn replay_first() bool
+    (env.get("AIL_GPU_REPLAY_FIRST") else "") == "1"
+
+## Makes `sig` the shape of the CUDA graph slot `cu_sig` (std.gpu.58) for a run whose shape is not the last one's: the last
+## shape's graph is kept among `cu_sigs` (at most `replay_slots() - 1`, least recently run dropped), and `sig`'s graph is
+## taken from there if it has one. True when the run is to be replayed or captured: a kept shape, or one run once before;
+## false for a shape not seen yet, which is remembered.
+fn Device.cu_pick_graph(self, sig List[int]) bool
+    slots := replay_slots()
+    if slots == 1
+        self.cu_drop_graph()
+        self.libs.cu_sig = sig
+        return false
+    mut found := -1
+    for i in 0..self.libs.cu_sigs.len()
+        if self.libs.cu_sigs[i] == sig
+            found = i
+    mut seen := -1
+    for i in 0..self.libs.cu_seen.len()
+        if self.libs.cu_seen[i] == sig
+            seen = i
+    if found < 0 and seen < 0 and not replay_first()
+        self.libs.cu_seen.push(sig)
+        if self.libs.cu_seen.len() > 2 * slots
+            _ := self.libs.cu_seen.remove_at(0)
+        return false
+    if seen >= 0
+        _ := self.libs.cu_seen.remove_at(seen)
+    # the last shape's graph joins the kept ones
+    if self.libs.cu_exec != 0
+        self.libs.cu_sigs.push(self.libs.cu_sig)
+        self.libs.cu_execs.push(self.libs.cu_exec)
+        self.libs.cu_graphs.push(self.libs.cu_graph)
+        self.libs.cu_exec = 0
+        self.libs.cu_graph = 0
+    if found >= 0
+        self.libs.cu_exec = self.libs.cu_execs.remove_at(found)
+        self.libs.cu_graph = self.libs.cu_graphs.remove_at(found)
+        _ := self.libs.cu_sigs.remove_at(found)
+    self.libs.cu_sig = sig
+    while self.libs.cu_sigs.len() > slots - 1
+        _ := self.libs.cu_sigs.remove_at(0)
+        e := self.libs.cu_execs.remove_at(0)
+        g := self.libs.cu_graphs.remove_at(0)
+        unsafe
+            cuGraphExecDestroy(e)
+            cuGraphDestroy(g)
+    true
+
+## Frees every kept CUDA graph (std.gpu.58): their argument blocks' memory is about to be freed.
+fn Device.cu_drop_graphs(self)
+    self.cu_drop_graph()
+    self.libs.cu_sig = []
+    unsafe
+        for i in 0..self.libs.cu_execs.len()
+            cuGraphExecDestroy(self.libs.cu_execs[i])
+            cuGraphDestroy(self.libs.cu_graphs[i])
+    self.libs.cu_sigs = []
+    self.libs.cu_execs = []
+    self.libs.cu_graphs = []
+    self.libs.cu_seen = []
+
 ## Runs the jobs in order on the default stream and waits once.
 ## A pipeline of a kernel translated from MSL (std.gpu.61) on CUDA: its SPIR-V translated again, to PTX (std.gpu.58). The
 ## block's threads are the job's, and SIMD groups are warps. `msl` holds 4 plus the kernel's flags (1 grouped, 2 SIMD).
@@ -5447,6 +5586,7 @@ fn Device.cu_arena(self, size int) int ! GpuError
         mut cap := 4096
         while cap < size
             cap *= 2
+        self.cu_drop_graphs()
         unsafe
             if self.libs.arena != 0
                 cuMemFree_v2(self.libs.arena)

@@ -663,7 +663,9 @@ attention's scratch, the integer products' sums and a tree pass's buffers for `n
 of more than `PREFILL_SUB` tokens in a float mode the products and the elementwise jobs take the whole batch and the attention runs
 in sub-batches of `PREFILL_SUB` tokens (each bound at its first token with `Job.offs`), except std.gpu.55's one-job attention,
 which takes the whole batch; with `all`, or in an integer mode, such a batch is run as passes of `PREFILL_SUB` tokens in order. A
-tree pass has at most `PREFILL_SUB` tokens (else a trap). The float modes make no integer sums' buffer. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
+tree pass has at most `PREFILL_SUB` tokens (else a trap). The float modes make no integer sums' buffer. The pipelines a
+`Prefiller` makes when first used are shared by all its copies, so a caller that runs a copy does not make them again
+(`AIL_GPU_PREFILL_PIPES=0`, for timing, makes them again at each `run`, `submit` and `run_tree`). `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
 positions `pos0 ..` through every layer with the batched kernels of std.gpu.27 to std.gpu.36 (the weights read once for all of
 them, the integer product with `planes * ntok` lanes), writes the caches as `Decoder.step` would, and returns the chosen token
 after the last one, or with `all` after each (to check a draft). The numbers at each position are those of `step`: RMSNorm in
@@ -882,7 +884,7 @@ with steps.
 obase, offs)` are the same product of a GGUF K-quant matrix in the file's blocks (`fmt` 4 Q4_K, 6 Q6_K, `cols` a multiple of
 256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
 matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one), except
-on Vulkan and CUDA a batch of up to 4 tokens (`AIL_GPU_KQ_SMALL` N up to N, at most 8, 0 never), which takes the decode step's
+with `AIL_GPU_KQ_SMALL` N a batch of up to N tokens (at most 8; 0, the default, never), which takes the decode step's
 K-quant product with `f32` activations once a token, the bias added as its residual (kksimp/ail#2508).
 tests/cases/std_gpu_token_kq.ail checks a batch of a K-quant model against the same batch of an MLX model with the same
 weights; tests/cases/std_gpu_token_long.ail checks batches crossing positions 2048 and 4096 against `step` and a tree pass past
@@ -988,6 +990,8 @@ driver finds a device, and the Vulkan device otherwise; `AIL_GPU=cuda` or `AIL_G
 buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
 wrote. A `run_all` of translated kernels (std.gpu.61) with the same kernels, threads and argument sizes as the run before
 it is replayed as one CUDA graph captured from that shape (`AIL_CUDA_GRAPH=0` turns this off); the results are the same.
+The graphs of the last 4 shapes run twice are kept (`AIL_GPU_REPLAY_SLOTS=N`, 1 to 16; 1 keeps only the last run's
+shape), so decode steps and short passes taken in turn each replay their own.
 Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`, or
 `ptx.from_spirv_for(words, cc)` for the device's compute capability, which picks its tensor-core instructions) into PTX that
 the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
@@ -1022,7 +1026,8 @@ the device into host memory the CPU caches and read that copy, kept and grown be
 argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. A `run_all` whose jobs are all
 translated kernels and whose kernels, thread counts, threadgroup widths and argument block sizes match the previous
 such run (in the same order, with the same argument buffer) writes its argument blocks and submits the command buffer
-recorded for that run again; `AIL_VK_REPLAY=0` records every run. `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
+recorded for that run again; `AIL_VK_REPLAY=0` records every run. The command buffers of the last 4 shapes run twice
+are kept, as CUDA's graphs (`AIL_GPU_REPLAY_SLOTS`, std.gpu.58). `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
 record and submit times, the device time between timestamps around the jobs and the wall time; `2` also prints each
 job's device time and records every run. Neither changes a result. `dev.force_local()` makes any
 Vulkan device keep uploads in device memory and read its buffers through that copy, for testing; on Metal it does
