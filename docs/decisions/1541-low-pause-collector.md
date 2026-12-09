@@ -411,7 +411,7 @@ stop that moves every thread's stack to the shared one (`gc_inc_share_all`). The
 outside the stop, and the process goes idle. The stop only copies entries: 0.1 ms worst pause in the test, the
 same as without it. Test: `tests/native/run/gc_lowpause_idle.ail` (CPU time from `/proc`, Linux only).
 
-Rejected: finishing the mark in that stop (`gc_inc_end`): the stop then marks all that is left, 4 to 9 ms in the
+Rejected: finishing the mark in that stop (`gc_inc_end`): the stop then marks all that is left, 4.4 ms in the
 test. Rejected: taking another thread's stack without a stop: its owner pushes to it with no lock. Rejected: a
 blocked thread handing over its stack in `blocked_enter`: that code must keep no value across its calls (it records
 the caller's registers for the collector), and it runs before every blocking system call.
