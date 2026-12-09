@@ -1325,3 +1325,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1550](1550-http2-extended-connect.md) | HTTP/2 extended CONNECT and tunnel streams; `net.wait_readable` (std.net.119, std.net.http2.17-18) *(delegated)* | Accepted | 2026-12-07 |
 | [1551](1551-http2-parallel-handlers.md) | HTTP/2 stream handlers in tasks of their own: `ServeOpts.parallel`, one reader task, requests and replies over channels (std.net.http2.19) *(delegated)* | Accepted | 2026-12-07 |
 | [1552](1552-gpu-prefill-attention-split.md) | A prefill batch's attention past position 2048 in the decode step's split shape, `nc` parts a head, trees too (std.gpu.51, std.gpu.55) *(delegated)* | Accepted | 2026-12-07 |
+| [1554](1554-quic-tls-client.md) | The QUIC TLS client handshake: `net.quic_tls_client` (std.net.122-124) *(delegated)* | Accepted | 2026-12-09 |

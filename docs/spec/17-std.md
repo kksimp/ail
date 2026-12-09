@@ -2608,6 +2608,25 @@ fn main() !
     q.close()
 ```
 
+**std.net.122** — `net.quic_tls_client(host str, opts TlsOptions, params bytes) QuicTls ! NetError` starts the client side of a QUIC connection's TLS 1.3 handshake (RFC 9001 section 4), with no TLS records, for the server `host`. `opts` are `connect_tls_with`'s (`std.net.112`): the roots, `verify`, `server_name` (the SNI and the name checked; `host` when empty), a client certificate sent when the server asks, and `alpn`, which must name at least one protocol. `params`, the encoded QUIC transport parameters, go in the quic_transport_parameters extension. The ClientHello offers TLS 1.3 only, has no legacy session id, and is ready to take at level 0 when the call returns. It fails with kind `bad_request` for an empty or malformed `host`, an empty `alpn`, `opts` that `connect_tls_with` refuses, or `params` over 65000 bytes, and with kind `tls` for a client certificate that does not load. No session is resumed and no early data is sent. *(ADR 1554)*
+
+**std.net.123** — On a client `QuicTls` `q`, `q.take(level)` gives the CRYPTO bytes to send (the ClientHello, and a second one after a HelloRetryRequest, at 0; the client's Certificate, CertificateVerify and Finished at 2) and `q.feed(level, data)` takes the server's (the ServerHello at 0, EncryptedExtensions to Finished at 2, post-handshake messages at 3), in order and in pieces of any size. `q.secret(level, write)` is the client's secret when `write` and the server's otherwise; the Handshake secrets (level 2) appear after the ServerHello, the 1-RTT ones (level 3) after the server's Finished. `q.done()` is true once the server's Finished has verified and the client's Finished is ready to take; `q.peer_params()` is the server's transport parameters, `q.alpn()` the agreed protocol and `q.suite()` the suite; `q.server_name()` is empty. A NewSessionTicket at level 3 is accepted and not kept. *(ADR 1554)*
+
+**std.net.124** — A client QUIC handshake fails, with kind `tls`, on the server's certificate failing the checks of `connect_tls_with`, a signature or Finished that does not verify, a malformed message, data at a level the handshake isn't at or past the end of a level's messages (the ServerHello at 0, the Finished at 2), a second HelloRetryRequest, a group other than X25519 or secp256r1, an EncryptedExtensions with no agreed protocol (no_application_protocol) or no quic_transport_parameters extension (missing_extension), and any post-handshake message other than NewSessionTicket (a KeyUpdate is not allowed in QUIC). After a failure every `feed` fails and `q.alert()` is the TLS alert the message names (bad_certificate, 42, for a certificate failure that names none; internal_error, 80, otherwise). *(ADR 1554)*
+
+```ail norun rules=std.net.122,std.net.123,std.net.124
+use std.net
+
+fn main() !
+    mut o := net.tls_options()
+    o.alpn = ["h3"]
+    mut q := net.quic_tls_client("backend.internal", o, b"\x0f\x00")?
+    hello := q.take(0)                 # Initial CRYPTO frames
+    print(hello.len())
+    # q.feed(0, server_hello)?; q.feed(2, handshake_crypto)?; q.take(2) is the client's Finished
+    print(q.done())
+```
+
 **std.net.115** — `l.on_demand(wait_ms int) ! NetError` makes a TLS listener get certificates on demand: a handshake whose server name (SNI) no pair of `l` covers, by exact or wildcard name, queues the name and waits up to `wait_ms` (1 to 60000) for the program to add a pair that covers it with `set_certs` (std.net.97), then answers with it. A handshake still uncovered when the wait ends, or one that sent no name, goes on with the pair std.net.97 picks. The wait runs in the `accept` that runs the handshake, so a server with on-demand names accepts from several tasks. The setting survives `set_certs`. It fails with kind `bad_request` on a listener without TLS or for a wait out of range. *(ADR 1512)*
 
 **std.net.116** — `l.unknown_name(ms int) str? ! NetError` gives the next name a handshake queued (std.net.115), lower case, waiting up to `ms` for one (0 does not wait), and `none` when none came. A name waits in the queue once, but is queued again by a later handshake once taken, so a program that is still fetching a certificate may see it twice. The program decides whether a name is allowed (Caddy's `ask`) and how its certificate is got. It fails with kind `bad_request` before `on_demand` and kind `closed` on a closed listener. *(ADR 1512)*
