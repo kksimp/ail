@@ -10,7 +10,10 @@
 ## super-block, r11 the row's sums, r8 the rows left, rax scratch. Frame: the row's weights (256 bytes), the negated sums (64
 ## bytes a group), then the bytes of a row of weights (1280) and the super-blocks left (1288). ymm0 and ymm1 scratch, ymm2
 ## and ymm3 a group's sums, ymm4 a broadcast quad, ymm6 `s`, ymm7 `d`, ymm8 to ymm11 the row's sums (callee-saved:
-## `kernel_keeps_xmm`), ymm13 = 32 bytes, ymm14 = 48 bytes, ymm15 = 15 bytes.
+## `kernel_keeps_xmm`), ymm13 = 32 bytes, ymm14 = 48 bytes, ymm15 = 15 bytes. The `_a2` form (`rt.vec_rq6k_a2`, x86-64
+## without VNNI, `Asm.novnni`) takes each `vpdpbusd` as `vpmaddubsw` into ymm12, `vpmaddwd` against the words of 1 at rsp +
+## 1312 and `vpaddd` (`dpbusd_k`): the weights (0 to 63) and the constant 32 are below 128, so no pair saturates and the
+## sums are the same integers.
 use codegen
 
 fn is_rq6k_kernel(name str) bool
@@ -31,6 +34,11 @@ fn gen_rq6k_kernel(mut a Asm)
     a.mov_ri(RAX, 2314885530818453536)
     a.vmovq_xr(13, RAX)
     a.vpbroadcastq(13, 13)
+    if a.novnni
+        a.mov_ri(RAX, 281479271743489)
+        a.vmovq_xr(0, RAX)
+        a.vpbroadcastq(0, 0)
+        a.vmovdqu_mr(1, at(RSP, 1312), 0)
     a.mov_rm(RSI, at(RDI, 24))
     a.mov_rm(RDX, at(RDI, 32))
     a.mov_rm(RCX, at(RDI, 40))
@@ -54,7 +62,7 @@ fn rq6k_group(mut a Asm, l int, nch int, tw int, g int)
     for k in 0..4
         a.vpbroadcastd_m(l, 4, at(RSP, 4 * (4 * g + k)))
         for tc in 0..nch
-            a.vpdpbusd_m(l, 2 + tc, 4, at(RSI, (4 * g + k) * tw * 4 + 32 * tc))
+            a.dpbusd_k(l, 2 + tc, 4, at(RSI, (4 * g + k) * tw * 4 + 32 * tc), 12, at(RSP, 1312))
     a.movzx8_rm(RAX, at(R10, 192 + g))
     a.shift_ri("shl", RAX, 56)
     a.shift_ri("sar", RAX, 56)
@@ -85,7 +93,7 @@ fn rq6k_body(mut a Asm, l int, nch int, tw int)
         for tc in 0..nch
             a.vpxor(l, 0, 0, 0)
             for k in 0..4
-                a.vpdpbusd_m(l, 0, 13, at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc))
+                a.dpbusd_k(l, 0, 13, at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc), 12, at(RSP, 1312))
             a.vpxor(l, 1, 1, 1)
             a.vpsubd(l, 0, 1, 0)
             a.vmovdqu_mr(l, at(RSP, 256 + 64 * g + 32 * tc), 0)
