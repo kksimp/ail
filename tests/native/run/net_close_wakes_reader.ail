@@ -1,0 +1,22 @@
+# Closing a Conn wakes a task blocked reading it (std.net.12, #2404): the read fails with
+# kind `closed` right away, not after the 30 s read timeout.
+fn rd(c net.Conn, out Channel[str])
+    t0 := time.mono_ns()
+    got := c.read_bytes(100) else err
+        fast := (time.mono_ns() - t0) / 1000000 < 5000
+        out.send("read failed: {err.kind}, fast: {fast}")
+        return
+    out.send("read {got.len()} bytes")
+
+fn main() ! net.NetError | Trapped
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":")[1].to_int()) else 0
+    cl := net.connect("127.0.0.1", port)?
+    sc := l.accept()?
+    out := Channel[str](1)
+    t := spawn rd(sc, out)
+    time.sleep_ms(200)
+    sc.close()
+    print(out.recv() else "none")
+    t.wait()?
+    cl.close()
