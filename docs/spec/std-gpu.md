@@ -990,7 +990,7 @@ driver finds a device, and the Vulkan device otherwise; `AIL_GPU=cuda` or `AIL_G
 buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
 wrote. A `run_all` of translated kernels (std.gpu.61) with the same kernels, threads and argument sizes as the run before
 it is replayed as one CUDA graph captured from that shape (`AIL_CUDA_GRAPH=0` turns this off); the results are the same.
-The graphs of the last 4 shapes run twice are kept (`AIL_GPU_REPLAY_SLOTS=N`, 1 to 16; 1 keeps only the last run's
+The graphs of the last N shapes run twice are kept (`AIL_GPU_REPLAY_SLOTS=N`, 1 to 16, default 1 for now; 1 keeps only the last run's
 shape), so decode steps and short passes taken in turn each replay their own.
 Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`, or
 `ptx.from_spirv_for(words, cc)` for the device's compute capability, which picks its tensor-core instructions) into PTX that
@@ -1026,7 +1026,7 @@ the device into host memory the CPU caches and read that copy, kept and grown be
 argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. A `run_all` whose jobs are all
 translated kernels and whose kernels, thread counts, threadgroup widths and argument block sizes match the previous
 such run (in the same order, with the same argument buffer) writes its argument blocks and submits the command buffer
-recorded for that run again; `AIL_VK_REPLAY=0` records every run. The command buffers of the last 4 shapes run twice
+recorded for that run again; `AIL_VK_REPLAY=0` records every run. The command buffers of the last N shapes run twice
 are kept, as CUDA's graphs (`AIL_GPU_REPLAY_SLOTS`, std.gpu.58). `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
 record and submit times, the device time between timestamps around the jobs and the wall time; `2` also prints each
 job's device time and records every run. Neither changes a result. `dev.force_local()` makes any
