@@ -81,6 +81,19 @@ fn main() ! gpu.GpuError
         ts.len() == 2 and ts.all(|v| v >= 0 and v < 100),
         "prefill returns a token of the vocabulary per position",
     )
+    # std.gpu.51: passes with no head (`submit`, committed and not waited for, inputs double-buffered) write the caches as
+    # `run` does, so the token after the prompt is the same
+    xin := |k int| [((i * 7 + k * 5) % 13).to_float() / 13.0 - 0.4 for i in 0..64]
+    pf.run([xin(1), xin(2), xin(3)], 1, false)?
+    pf.run([xin(4)], 4, false)?
+    want := pf.run([xin(5), xin(6)], 5, false)?
+    pf.submit([xin(1), xin(2), xin(3)], 1)?
+    pf.submit([xin(4)], 4)?
+    pf.submit([xin(9)], 5)?
+    pf.submit([xin(9), xin(9)], 5)?
+    assert(pf.run([xin(5), xin(6)], 5, false)? == want, "submitted passes write the caches of run")
+    pf.submit([xin(5), xin(6)], 5)?
+    pf.finish()?
     # std.gpu.52: the float product alone (`gemv_u4f_*`): 8 rows of one group of 64, every weight 1, scale 1.0, bias 0, x all 1,
     # so every output is 64, and 65 with a residual of 1
     pw := dev.upload(bytes.from_list([0x11.to_u8() for _i in 0..8 * 32]))?

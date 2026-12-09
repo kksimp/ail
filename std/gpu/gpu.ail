@@ -631,6 +631,22 @@ pub fn Device.prepare(self, chunks List[List[Job]], opts int) Prepared ! GpuErro
             cmds.push(cmd)
     Prepared(cmds: cmds, cbuf: consts.0)
 
+## `run_chunks_with` without the wait (std.gpu.50): each chunk is committed as soon as it is encoded, and the call returns
+## once the last is committed; `Device.wait_prepared` waits for them. Metal only.
+pub fn Device.submit_chunks(self, chunks List[List[Job]], opts int) Prepared ! GpuError
+    assert(self.vk == 0 and self.cu == 0, "std.gpu.50: submitted command buffers are Metal only")
+    consts := self.const_slots(chunks)
+    if consts.0 == 0
+        return GpuError(why: "std.gpu.7: cannot make the buffer of the constants")
+    mut cmds := List[int]()
+    for c in chunks
+        cmd := self.encode_with(c, consts.0, consts.1, opts)?
+        if cmd != 0
+            unsafe
+                msg0(cmd, "commit")
+            cmds.push(cmd)
+    Prepared(cmds: cmds, cbuf: consts.0)
+
 ## Commits the command buffers of `p` in order; each is committed once.
 pub fn Device.commit_prepared(self, p Prepared)
     unsafe

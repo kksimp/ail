@@ -1373,12 +1373,21 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
 ## The rotation tables of position `pos`: `cos` and `sin` of `pos * f` for each frequency `f`, as `f32` (the CPU
 ## reference's). The frequencies are `cfg.freqs` when not empty, else `1 / theta^(2 i / hd)` (std.gpu.46).
 fn rope_tables(c TokenCfg, pos int)(List[float], List[float])
+    rope_tables_of(rope_inv(c), pos)
+
+## The rotation frequencies of `rope_tables`.
+fn rope_inv(c TokenCfg) List[float]
     half := c.hd / 2
-    inv := if c.freqs.is_empty() then [
+    if c.freqs.is_empty() then [
         1.0 / c.theta.pow(2.0 * i.to_float() / c.hd.to_float())
         for i in 0..half
     ] else c.freqs
-    rope_tables_of(inv, pos)
+
+## Layers a command buffer of a prefill batch of more than 8 tokens: `CHUNK_LAYERS`, or `AIL_GPU_PREFILL_CHUNK=N` (std.gpu.50,
+## for timing; Metal, as CUDA and Vulkan run a pass as one submission).
+fn prefill_chunk_layers() int
+    n := (env.get("AIL_GPU_PREFILL_CHUNK") else "").to_int() else CHUNK_LAYERS
+    if n >= 1 then n else CHUNK_LAYERS
 
 ## The rotation tables of position `pos` for the frequencies `inv`.
 fn rope_tables_of(inv List[float], pos int)(List[float], List[float])
@@ -1650,6 +1659,16 @@ pub struct Prefiller
     ## `head_rms_tok_f32`, `geglu_tok_f32`, `attn_scores_opt_tok_f32` and `add_scale_f32`, compiled at open for a model with
     ## options.
     opt_ps List[gpu.Pipeline]
+    # std.gpu.51, `submit`: the second set of a pass's inputs (the residual stream and the rotation tables), so a pass writes
+    # one set while the device still runs a submitted pass over the other, and the passes submitted and not yet waited for,
+    # oldest first (at most two), with the encoding each was committed with
+    x_alt gpu.Buffer
+    cs_alt gpu.Buffer
+    sn_alt gpu.Buffer
+    cs2_alt gpu.Buffer
+    sn2_alt gpu.Buffer
+    pend List[gpu.Prepared]
+    pend_enc List[int]
 
 ## A layer's option buffers on the device (std.gpu.62); an absent one is a buffer of one number that is never read.
 struct LayerOpts
@@ -1792,6 +1811,13 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         sn2: dev.buffer(2 * nmax * c.hd)?,
         opts: opts,
         opt_ps: opt_ps,
+        x_alt: dev.buffer(4 * nmax * c.dim)?,
+        cs_alt: dev.buffer(2 * nmax * c.hd)?,
+        sn_alt: dev.buffer(2 * nmax * c.hd)?,
+        cs2_alt: dev.buffer(2 * nmax * c.hd)?,
+        sn2_alt: dev.buffer(2 * nmax * c.hd)?,
+        pend: List[gpu.Prepared](),
+        pend_enc: List[int](),
     )
 
 ## Whether the batched products run on the matrix units, and with how many simdgroups a threadgroup: from 4 tokens up (the M2
@@ -2740,7 +2766,45 @@ fn tagged(names List[str], n int, label str) List[str]
 ## writing the caches as `Decoder.step` would (std.gpu.51). Returns the chosen token after the last one, or with `all` after
 ## each of them (to check a draft); the numbers are those of `step` at every position (std.gpu.49), one token at a time.
 pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[int] ! gpu.GpuError
-    self.pass(xs, pos0, all, [])
+    self.pass(xs, pos0, all, [], true, true)
+
+## A pass of `xs` at `pos0 ..` as `run`, with no head: it writes the caches and chooses no token, for the batches of a prompt
+## whose next token is not wanted (std.gpu.51). With Metal it returns once the pass's command buffers are committed, so the
+## caller embeds the next batch while the device runs this one; `finish` waits for it, as do `run`, `run_tree` and `keep`.
+## Inputs are double-buffered: a pass waits for the pass submitted two before it. `AIL_GPU_PREFILL_NOHEAD=0` runs the head
+## anyway (for timing), `AIL_GPU_PREFILL_ASYNC=0` waits for the pass before returning.
+pub fn Prefiller.submit(mut self, xs List[List[float]], pos0 int) ! gpu.GpuError
+    head := (env.get("AIL_GPU_PREFILL_NOHEAD") else "") == "0"
+    _ := self.pass(xs, pos0, false, [], head, false)?
+
+## Waits for every pass `submit` committed and reports the first failure (std.gpu.51).
+pub fn Prefiller.finish(mut self) ! gpu.GpuError
+    self.wait_pend(0)?
+
+## Waits for the oldest submitted passes until at most `keep` are left (std.gpu.51).
+fn Prefiller.wait_pend(mut self, keep int) ! gpu.GpuError
+    while self.pend.len() > keep
+        p := self.pend.remove_at(0)
+        enc := self.pend_enc.remove_at(0)
+        self.dec.dev.wait_prepared(p, enc)?
+
+## Swaps the two sets of a pass's inputs (std.gpu.51, `submit`).
+fn Prefiller.swap_inputs(mut self)
+    x := self.x
+    self.x = self.x_alt
+    self.x_alt = x
+    cs := self.cs
+    self.cs = self.cs_alt
+    self.cs_alt = cs
+    sn := self.sn
+    self.sn = self.sn_alt
+    self.sn_alt = sn
+    cs2 := self.cs2
+    self.cs2 = self.cs2_alt
+    self.cs2_alt = cs2
+    sn2 := self.sn2
+    self.sn2 = self.sn2_alt
+    self.sn2_alt = sn2
 
 ## Checks a tree of tokens in one pass (std.gpu.51, issue 2146): `parents[i]` is the batch index of token `i`'s parent, below
 ## `i`, or -1 for a child of the token at `pos0 - 1`. Token `i` is at position `pos0` plus its depth (RoPE) and in cache slot
@@ -2761,7 +2825,7 @@ pub fn Prefiller.run_tree(
         self.tree_ok(pos0, xs.len()),
         "std.gpu.51: a tree pass takes the one-job attention (tree_ok)",
     )
-    self.pass(xs, pos0, true, parents)
+    self.pass(xs, pos0, true, parents, true, true)
 
 ## After `run_tree` at `pos0`, moves the keys and values of the accepted branch `path` (batch indices, each the parent of the
 ## next, the first a child of `pos0 - 1`) to the cache slots `pos0 ..`, so the caches hold the branch as a run of `step`s
@@ -2783,6 +2847,7 @@ pub fn Prefiller.keep(mut self, pos0 int, path List[int]) ! gpu.GpuError
         moved = moved or path[k] != k
     if not moved
         return
+    self.finish()?
     self.kidx.write_i32(path)
     if not self.pipes.contains("kv pick")
         self.pipes["kv pick"] = quant.gemv_entry_pipeline(d.dev, "kv_pick", 1, 1, 1)?
@@ -2802,12 +2867,15 @@ pub fn Prefiller.keep(mut self, pos0 int, path List[int]) ! gpu.GpuError
         jobs.push(pick(self.vt, d.vcs[li], 0, pos0, 0))
     d.dev.run_all(jobs)?
 
+## A pass with the head and its tokens where `head`, waited for where `wait` (else, with Metal, only committed; `submit`).
 fn Prefiller.pass(
     mut self,
     xs List[List[float]],
     pos0 int,
     all bool,
     parents List[int],
+    head bool,
+    wait bool,
 ) List[int] ! gpu.GpuError
     d := self.dec
     c := d.cfg
@@ -2817,31 +2885,37 @@ fn Prefiller.pass(
     lim := self.sub()
     if ntok > lim and (all or not self.float_products())
         # std.gpu.51: the batched head and the integer products take `PREFILL_SUB` tokens; one pass for each run of them, in
-        # order, so each sees the caches the one before it wrote (the numbers of each position are the same)
+        # order, so each sees the caches the one before it wrote (the numbers of each position are the same). With `submit`
+        # (or `run` without `all`) only the last run has the head, and only the last is waited for where `wait`.
         assert(parents.len() == 0, "std.gpu.51: a tree of at most PREFILL_SUB tokens")
         mut got := List[int]()
         mut s0 := 0
         while s0 < ntok
             n := (ntok - s0).min(lim)
-            r := self.pass(xs[s0..s0 + n], pos0 + s0, all, [])?
+            end := s0 + n == ntok
+            r := self.pass(xs[s0..s0 + n], pos0 + s0, all, [], head and (all or end), wait and end)?
             if all
                 got.extend(r)
             else
                 got = r
             s0 += n
         return got
+    if self.pend.len() > 0
+        # `submit`: the newest submitted pass may still read the current inputs; the one before it read the other set
+        self.wait_pend(self.pend.len() - 1)?
+        self.swap_inputs()
     t_in := time.mono_ns()
     w := c.nkv * c.hd
     qd := c.nh * c.hd
     stride := qd + 2 * w
-    half := c.hd / 2
     eps_bits := decode.f32_bits(c.eps.to_f32())
     has_opts := not self.opts.is_empty()
-    mut flat := List[float]()
+    # the inputs as `f32` bytes in one list and one copy (the bits of `write_f32`)
+    mut xb8 := List[u8]()
     for x in xs
         assert(x.len() == c.dim, "std.gpu.51: one input of dim numbers")
-        flat.extend(x)
-    self.x.write_f32(flat)
+        xb8.push_f32s_le([v.to_f32() for v in x])
+    self.x.put_range(0, bytes.from_list(xb8), 0, 4 * ntok * c.dim)
     tree := parents.len() > 0
     mut depth := List[int]()
     mut masks := List[int]()
@@ -2862,8 +2936,10 @@ fn Prefiller.pass(
         self.masks.write_i32([if m >= (1 << 31) then m - (1 << 32) else m for m in masks])
     mut cs := List[float]()
     mut sn := List[float]()
+    # the frequencies once a pass, not once a token
+    inv := rope_inv(c)
     for t in 0..ntok
-        tb := rope_tables(c, pos0 + depth[t])
+        tb := rope_tables_of(inv, pos0 + depth[t])
         cs.extend(tb.0)
         sn.extend(tb.1)
     self.cs.write_f32(cs)
@@ -2885,7 +2961,7 @@ fn Prefiller.pass(
     mut xb := self.x
     # issue 2144: a small batch in the decode step's big command buffers, the last one waited by spinning (ADR 1456)
     small := ntok <= 8 and (env.get("AIL_GPU_PREFILL_SMALL_ENC") else "") != "0"
-    per := if small then BIG_CHUNK_LAYERS else CHUNK_LAYERS
+    per := if small then BIG_CHUNK_LAYERS else prefill_chunk_layers()
     for li in 0..c.layers
         l := d.layers[li]
         kc := d.kcs[li]
@@ -2988,30 +3064,45 @@ fn Prefiller.pass(
             chunk_names.push(names)
             jobs = List[gpu.Job]()
             names = List[str]()
-    jobs.push(self.opt_norm(self.x, d.lnf, -1, 0, self.h, ntok))
-    names = tagged(names, jobs.len(), "rms final")
     batched := all and ntok > 1
     first := if all then 0 else ntok - 1
-    if batched and self.float_products()
-        jobs.extend(self.head_jobs_f(ntok)?)
-        names = tagged(names, jobs.len(), "head")
-    elif batched
-        jobs.push(self.pack(self.h, c.dim, ntok, 0))
-        jobs.extend(self.head_jobs(ntok)?)
-        names = tagged(names, jobs.len(), "head")
-    else
-        for t in first..ntok
-            jobs.extend(self.apply(d.head, self.h, c.dim, self.hs, 1, t)?)
-            jobs.push(d.o32.argmax(self.hs, self.ctoks[t - first], c.vocab))
+    # `submit`: no final norm, head or argmax
+    if head
+        jobs.push(self.opt_norm(self.x, d.lnf, -1, 0, self.h, ntok))
+        names = tagged(names, jobs.len(), "rms final")
+        if batched and self.float_products()
+            jobs.extend(self.head_jobs_f(ntok)?)
             names = tagged(names, jobs.len(), "head")
+        elif batched
+            jobs.push(self.pack(self.h, c.dim, ntok, 0))
+            jobs.extend(self.head_jobs(ntok)?)
+            names = tagged(names, jobs.len(), "head")
+        else
+            for t in first..ntok
+                jobs.extend(self.apply(d.head, self.h, c.dim, self.hs, 1, t)?)
+                jobs.push(d.o32.argmax(self.hs, self.ctoks[t - first], c.vocab))
+                names = tagged(names, jobs.len(), "head")
     chunks.push(jobs)
     chunk_names.push(names)
     t_built := time.mono_ns()
-    d.dev.run_chunks_with(chunks, if small then gpu.ENC_SPIN else 0)?
+    enc := if small then gpu.ENC_SPIN else 0
+    timing := (env.get("AIL_GPU_PREFILL_TIMING") else "") == "1"
+    if not wait
+        and not timing
+        and not d.dev.spirv()
+        and (env.get("AIL_GPU_PREFILL_ASYNC") else "") != "0"
+        # `submit`: committed, waited by a later pass, `finish` or `run`
+        p := d.dev.submit_chunks(chunks, enc)?
+        self.pend.push(p)
+        self.pend_enc.push(enc)
+        return List[int]()
+    d.dev.run_chunks_with(chunks, enc)?
+    # the passes submitted before ran first (one queue); their constants go back here
+    self.wait_pend(0)?
     t_ran := time.mono_ns()
     # `AIL_GPU_PREFILL_TIMING=1` prints what each kind of dispatch costs, each waited for alone (the caches and buffers hold what
     # the pass just wrote, so a job alone does the same work).
-    if (env.get("AIL_GPU_PREFILL_TIMING") else "") == "1"
+    if timing
         # issue 2144: the host's part (inputs, tables, the jobs) and the run of the pass as a whole
         io.eprint("  prefill {ntok}: host {(t_built - t_in).to_float() / 1000000.0:.2} ms, run {(t_ran - t_built).to_float() / 1000000.0:.2} ms")
         mut labels := List[str]()
@@ -3048,10 +3139,12 @@ fn Prefiller.pass(
             mut best := 1000000000000
             for _r in 0..3
                 t1 := time.mono_ns()
-                d.dev.run_chunks_with(sub, if small then gpu.ENC_SPIN else 0)?
+                d.dev.run_chunks_with(sub, enc)?
                 best = best.min(time.mono_ns() - t1)
             what := if want then "products" else "the rest"
             io.eprint("  prefill {ntok}: {what:<14} {nj:>3} dispatches {best.to_float() / 1000000.0:>8.2} ms in the pass's buffers")
+    if not head
+        return List[int]()
     if batched
         return self.btoks.read_i32(ntok)
     [self.ctoks[t - first].read_i32(1)[0] for t in first..ntok]

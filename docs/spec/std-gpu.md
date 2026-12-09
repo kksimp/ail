@@ -644,7 +644,8 @@ products in the stream form (std.gpu.52); there, with Metal, a token is one comm
 buffer, and after committing it `step` encodes the next token's buffer while the device runs (`token.STEP_AHEAD`, the same bits;
 the next call with the same options writes its inputs and commits that buffer at once). `Device.prepare(chunks, opts)` encodes
 chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
-as `run_chunks_with` does; after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
+as `run_chunks_with` does (`Device.submit_chunks(chunks, opts)` commits each chunk as it is encoded, as `run_chunks_with`, and
+returns the `Prepared` without waiting); after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
 the first's start (0 when the device reports none). `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
@@ -681,8 +682,16 @@ ntok)` says whether a batch can take the one-job attention of std.gpu.55, which 
 `Prefiller.keep(pos0, path)` then moves the keys and values of the accepted branch (batch indices going up, each the parent of
 the next, `path[k] >= k`) to slots `pos0 ..` (`kv_pick`, through buffers of its own), so the caches hold the branch as a run of
 `step`s would; a path already in place costs nothing. A tree token's numbers are those of its branch run as a chain within the
-float mode's error (the attention's sums are in another order). tests/cases/std_gpu_token.ail checks a tree's tokens against its
-branches as chains, and a step after `keep` against the step after the chain. *(ADR 1438, ADR 1487, ADR 1552)*
+float mode's error (the attention's sums are in another order).
+`Prefiller.submit(xs, pos0)` is a pass of `run` with no final norm, head or argmax: it writes the caches as `run` does and
+chooses no token, for the batches of a prompt whose next token is not wanted. With Metal it returns once the pass is committed
+(`Device.submit_chunks`), so the caller prepares the next batch while the device runs; the pass's inputs (the embedded rows and
+the rotation tables) are in two sets of buffers used in turn, and a pass first waits for the pass submitted two before it.
+`Prefiller.finish()` waits for every submitted pass and reports the first failure; `run`, `run_tree` and `keep` wait for them
+too, and the device runs the passes in the order given. On CUDA and Vulkan `submit` waits for its pass. A batch of more than 8
+tokens is cut into command buffers of two layers (`AIL_GPU_PREFILL_CHUNK=N` layers, for timing). tests/cases/std_gpu_token.ail checks a tree's tokens against its
+branches as chains, a step after `keep` against the step after the chain, and the token after passes that were submitted
+against the same passes run. *(ADR 1438, ADR 1487, ADR 1552)*
 
 **std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
 `quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
