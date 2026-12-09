@@ -66,6 +66,8 @@ struct LibCache
     cu_execs List[int] = []
     cu_graphs List[int] = []
     cu_seen List[List[int]] = []
+    ## CUDA (std.gpu.58): the event a graph's stream waits on, recorded on the legacy stream after the copies (0 none yet).
+    cu_ev int = 0
     ## Vulkan (std.gpu.59): the shape of the last run of translated kernels (`vk_shape`) and the command buffer recorded
     ## for it, kept and submitted again (0 for none).
     vk_sig List[int] = []
@@ -5155,6 +5157,7 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuEventElapsedTime(ms int, start int, end 
 extern c "libcuda.so.1|nvcuda.dll" fn cuEventDestroy_v2(ev int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuStreamCreate(out int, flags int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuStreamSynchronize(stream int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuStreamWaitEvent(stream int, ev int, flags int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuStreamBeginCapture_v2(stream int, mode int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuStreamEndCapture(stream int, out int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuGraphInstantiateWithFlags(out int, graph int, flags int) i32
@@ -5483,6 +5486,19 @@ fn Device.cu_replay(self, live List[Job], arena int) bool ! GpuError
                 return false
             self.libs.cu_graph = graph
             self.libs.cu_exec = cell.read()
+        if (env.get("AIL_GPU_CU_ORDER") else "") != "0"
+            # The argument blocks (and any buffer written by a copy) went to the device by `cuMemcpyHtoD` on the legacy
+            # stream, which returns once a pageable source is staged, before the copy lands; the graph's stream is
+            # non-blocking, so nothing orders it after that copy. Without this wait a graph could read the argument
+            # blocks of the run before: harmless when that run had the same shape and arguments, an illegal address
+            # (CUresult 700) when a kept graph of another shape ran after it (kksimp/ail#2508).
+            if self.libs.cu_ev == 0
+                cell.write(0)
+                # CU_EVENT_DISABLE_TIMING
+                cu_check(cuEventCreate(addr_int(cell), 2), "cuEventCreate")?
+                self.libs.cu_ev = cell.read()
+            cu_check(cuEventRecord(self.libs.cu_ev, 0), "cuEventRecord")?
+            cu_check(cuStreamWaitEvent(stream, self.libs.cu_ev, 0), "cuStreamWaitEvent")?
         mem.free(cell)
         cu_check(cuGraphLaunch(self.libs.cu_exec, stream), "cuGraphLaunch")?
         cu_check(cuStreamSynchronize(stream), "the kernels")?

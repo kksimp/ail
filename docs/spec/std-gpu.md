@@ -991,7 +991,8 @@ buffers are page-locked host memory mapped into the device, and its jobs run in 
 wrote. A `run_all` of translated kernels (std.gpu.61) with the same kernels, threads and argument sizes as the run before
 it is replayed as one CUDA graph captured from that shape (`AIL_CUDA_GRAPH=0` turns this off); the results are the same.
 The graphs of the last N shapes run twice are kept (`AIL_GPU_REPLAY_SLOTS=N`, 1 to 16, default 1 for now; 1 keeps only the last run's
-shape), so decode steps and short passes taken in turn each replay their own.
+shape), so decode steps and short passes taken in turn each replay their own. A graph's stream waits for the copies made
+before it (the argument blocks and buffer writes go on the legacy stream; `AIL_GPU_CU_ORDER=0` drops the wait, for timing).
 Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`, or
 `ptx.from_spirv_for(words, cc)` for the device's compute capability, which picks its tensor-core instructions) into PTX that
 the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
