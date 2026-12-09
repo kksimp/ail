@@ -2505,6 +2505,24 @@ fn main() !
     print(c.alpn())
 ```
 
+**std.net.120** — `l.defer_handshake(on bool) ! NetError` makes `accept` on the TLS listener `l` return each connection before its TLS handshake when `on` is true, so the program can read what a load balancer sends in clear text first (a PROXY protocol v1 or v2 header) and then run the handshake with `handshake` (std.net.121). The connection keeps the listener's certificate set as it is at the `accept`, with its server-name choice, ALPN list, `allow_tls12`, `tls_suites`, `verify_clients`, OCSP responses, session tickets and on-demand names. Until its handshake the connection reads and writes plain bytes. `false` goes back to handshakes inside `accept`. It fails with kind `bad_request` on a listener without TLS and kind `closed` on a closed listener. *(ADR 1553)*
+
+**std.net.121** — `c.handshake(rest bytes) ! NetError` runs the server TLS handshake on a connection that a listener with `defer_handshake(true)` accepted. The handshake reads `rest` first (bytes the program read that belong to TLS, such as the part of the ClientHello a read took along with a PROXY header), then the bytes still in the connection's buffer after a `read_line` or `read`, then the socket. It takes up to 10 seconds, as the handshake in `accept` does; the connection's own timeout applies again afterwards. A failure answers the client with an alert (an HTTP 400 to a client that did not speak TLS), closes the connection and fails with kind `tls`, or kind `timed_out` when the client stops sending. It fails with kind `bad_request`, leaving the connection as it was, on a connection from any other listener, on a second call, or when `rest` and the buffered bytes are over 65536 bytes together. *(ADR 1553)*
+
+```ail norun rules=std.net.120,std.net.121
+use std.fs
+use std.net
+
+fn main() !
+    l := net.listen("0.0.0.0:443")?
+    l.start_tls([net.TlsCert(cert: fs.read_text("site.pem")?, key: fs.read_text("site.key")?)], ["h2", "http/1.1"])?
+    l.defer_handshake(true)?
+    c := l.accept()?
+    header := c.read_line()? else ""      # PROXY TCP4 192.0.2.1 198.51.100.2 51000 443
+    c.handshake(b"")?                      # the ClientHello bytes read with the line stay in the buffer
+    print("{header} alpn={c.alpn()}")
+```
+
 **std.net.98** — Session resumption on the TLS server (RFC 8446 section 2.2). After each full handshake a TLS listener sends the client one session ticket: the session's suite, its pre-shared key, its server name and the time it was issued, sealed with AES-256-GCM under the listener's ticket key. A client that offers the ticket back (`pre_shared_key` with `psk_dhe_ke`) gets a resumed handshake: no Certificate and no CertificateVerify, and a fresh X25519 exchange, so a stolen ticket key does not expose past sessions' traffic. The server keeps no session cache. A ticket is accepted only on the first ClientHello (not after a HelloRetryRequest), for up to 7200 seconds after it was issued, for the same cipher suite and the same server name; otherwise the handshake is a full one, as it is for a client that offers no ticket. A ticket whose binder doesn't verify fails the handshake with the alert `decrypt_error`. Early data (0-RTT) is never accepted. The ticket key is 32 random bytes made when the listener opens, kept by `set_certs` (`std.net.97`), and never leaves the process, so tickets from one process are not accepted by another. `c.resumed() bool` on a `Conn` from a TLS listener says whether its handshake resumed a session; it is `false` on any other connection. The client side is `std.tls.5`. *(ADR 1532)*
 
 ```ail norun rules=std.net.98
