@@ -2978,14 +2978,15 @@ fn Prefiller.pass(
     if ntok > lim and (all or not self.float_products())
         # std.gpu.51: the batched head and the integer products take `PREFILL_SUB` tokens; one pass for each run of them, in
         # order, so each sees the caches the one before it wrote (the numbers of each position are the same). With `submit`
-        # (or `run` without `all`) only the last run has the head, and only the last is waited for where `wait`.
+        # (or `run` without `all`) only the last run has the head, and only the last is waited for where `wait`; with `all` each
+        # run reads its tokens, so each is waited for (on Metal an unwaited run's tokens are not there yet).
         assert(parents.len() == 0, "std.gpu.51: a tree of at most PREFILL_SUB tokens")
         mut got := List[int]()
         mut s0 := 0
         while s0 < ntok
             n := (ntok - s0).min(lim)
             end := s0 + n == ntok
-            r := self.pass(xs[s0..s0 + n], pos0 + s0, all, [], head and (all or end), wait and end)?
+            r := self.pass(xs[s0..s0 + n], pos0 + s0, all, [], head and (all or end), wait and (all or end))?
             if all
                 got.extend(r)
             else
