@@ -70,6 +70,12 @@ using namespace metal;
 #ifndef MF_NAME
 #define MF_NAME gemm_u4f
 #endif
+// `MF_ORDER`: the order of the tiles. 0: threadgroup `tg` is row tile `tg % nrt` of token tile `tg / nrt` (a token tile's row
+// tiles side by side). N > 0: panels of N row tiles, each panel's tiles for every token tile in turn (a row tile's token tiles
+// side by side, its weights reused from the cache over a large batch)
+#ifndef MF_ORDER
+#define MF_ORDER 0
+#endif
 
 static inline float mf_scale(ushort h, int sfmt) {
     return sfmt == 1 ? as_type<float>(uint(h) << 16) : float(as_type<half>(h));
@@ -153,8 +159,20 @@ kernel void MF_NAME(
     threadgroup MF_WT *ws = (threadgroup MF_WT *)(smem + MF_XOFF);
     threadgroup float *cs = smem;
     int nrt = (rows + MF_BR - 1) / MF_BR;
+#if MF_ORDER == 0
     int r0 = (int(tg) % nrt) * MF_BR;
     int t0 = (int(tg) / nrt) * MF_BT;
+#else
+    // panels of `MF_ORDER` row tiles: a panel's tiles for every token tile in turn, so a row tile's weights are read by
+    // neighbouring threadgroups (the last panel may be narrower)
+    int ntt = (ntok + MF_BT - 1) / MF_BT;
+    int pan = int(tg) / (MF_ORDER * ntt);
+    int left = nrt - pan * MF_ORDER;
+    int pw = left < MF_ORDER ? left : MF_ORDER;
+    int inp = int(tg) - pan * MF_ORDER * ntt;
+    int r0 = (pan * MF_ORDER + inp % pw) * MF_BR;
+    int t0 = (inp / pw) * MF_BT;
+#endif
     int groups = cols / group;
     int rb = cols / 2;
     // this thread's loads: weights of row `lr`, bytes `lb ..` +8 of the step; activations as float4s `e`, `e + 128`, ...

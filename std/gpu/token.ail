@@ -1709,11 +1709,22 @@ fn Prefiller.add_res(self, x gpu.Buffer, y gpu.Buffer, out gpu.Buffer, n int) gp
         return self.dec.o32.add(x, y, out, n)
     gpu.Job(p: self.opt_ps[3], bufs: [x, y, out], consts: [n, decode.f32_bits(rs.to_f32())], n: n)
 
-## Makes the buffers of a `Prefiller` for `d`, for batches of up to `nmax` tokens (at most 64).
+## The most tokens of a batch that its attention, a tree pass, a batched head (`all`) or the integer products take at once
+## (std.gpu.51): a larger batch runs its attention in sub-batches of this many tokens inside the pass, and its other parts in
+## passes of this many, so the buffers of these parts are made for this many tokens, not `nmax` (a tree's masks are 64 bits).
+pub PREFILL_SUB := 64
+
+## The most tokens of a batch (std.gpu.51).
+pub PREFILL_MAX := 1024
+
+## Makes the buffers of a `Prefiller` for `d`, for batches of up to `nmax` tokens (1 to `PREFILL_MAX`). The activations' buffers
+## are made for `nmax` tokens (about 156 KB a token at dim 1536 and ffn 8960); the attention's scratch, the integer products'
+## sums and the head's for `nmax.min(PREFILL_SUB)` (std.gpu.51).
 pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
     c := d.cfg
     dev := d.dev
-    assert(nmax >= 1 and nmax <= 64, "std.gpu.51: a batch of 1 to 64 tokens")
+    assert(nmax >= 1 and nmax <= PREFILL_MAX, "std.gpu.51: a batch of 1 to PREFILL_MAX tokens")
+    sub := nmax.min(PREFILL_SUB)
     w := c.nkv * c.hd
     qd := c.nh * c.hd
     assert(qd % c.group == 0, "std.gpu.62: nh * hd is a multiple of the group")
@@ -1739,11 +1750,10 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
             opt_ps.push(lib.pipeline(dev, e)?)
     # The integer sums of the biggest product of a batch: rows * groups * lanes, over the stacked gate and up, and the head
     # (one token at a time, `planes` lanes).
-    gu_sums := 2 * c.ffn * groups * prefill_planes(c) * nmax
+    gu_sums := 2 * c.ffn * groups * prefill_planes(c) * sub
     head_sums := c.vocab * groups * prefill_planes(c)
-    mut toks := List[gpu.Buffer]()
-    for _t in 0..nmax
-        toks.push(dev.buffer(8)?)
+    # the float modes (std.gpu.55) never read the integer sums: `sums_len` still sizes the head's slices and `hsb`
+    float_p := c.planes <= 0 and (c.group % 32 == 0 or d.kqs.len() > 0)
     Prefiller(
         dec: d,
         nmax: nmax,
@@ -1755,7 +1765,7 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         h: dev.buffer(4 * nmax * c.dim)?,
         h2: dev.buffer(4 * nmax * c.dim)?,
         qkv: dev.buffer(4 * nmax * stride)?,
-        scratch: dev.buffer(4 * nmax * c.nh * (c.maxn + c.hd * nb))?,
+        scratch: dev.buffer(4 * sub * c.nh * (c.maxn + c.hd * nb))?,
         att: dev.buffer(4 * nmax * qd)?,
         ov: dev.buffer(4 * nmax * c.dim)?,
         x2: dev.buffer(4 * nmax * c.dim)?,
@@ -1764,20 +1774,20 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         dn: dev.buffer(4 * nmax * c.dim)?,
         cs: dev.buffer(2 * nmax * c.hd)?,
         sn: dev.buffer(2 * nmax * c.hd)?,
-        xt: dev.buffer(big * prefill_planes(c) * nmax)?,
-        sx: dev.buffer(4 * nmax * (big / c.group))?,
-        xs: dev.buffer(4 * nmax * (big / c.group))?,
-        cx: dev.buffer(4 * nmax * (big / c.group))?,
-        sums: dev.buffer(4 * gu_sums.max(head_sums))?,
+        xt: dev.buffer(big * prefill_planes(c) * sub)?,
+        sx: dev.buffer(4 * sub * (big / c.group))?,
+        xs: dev.buffer(4 * sub * (big / c.group))?,
+        cx: dev.buffer(4 * sub * (big / c.group))?,
+        sums: dev.buffer(if float_p then 4 else 4 * gu_sums.max(head_sums))?,
         hs: dev.buffer(4 * c.vocab)?,
         hsb: dev.buffer(4 * (gu_sums.max(head_sums) / (groups * prefill_planes(c)) + 256))?,
-        cand: dev.buffer(8 * nmax * (c.vocab / 32 + 1))?,
-        btoks: dev.buffer(4 * nmax)?,
-        ctoks: toks,
-        masks: dev.buffer(8 * nmax)?,
-        kidx: dev.buffer(4 * nmax)?,
-        kt: dev.buffer(2 * nmax * w)?,
-        vt: dev.buffer(2 * nmax * w)?,
+        cand: dev.buffer(8 * sub * (c.vocab / 32 + 1))?,
+        btoks: dev.buffer(4 * sub)?,
+        ctoks: [dev.buffer(8)?],
+        masks: dev.buffer(8 * sub)?,
+        kidx: dev.buffer(4 * sub)?,
+        kt: dev.buffer(2 * sub * w)?,
+        vt: dev.buffer(2 * sub * w)?,
         cs2: dev.buffer(2 * nmax * c.hd)?,
         sn2: dev.buffer(2 * nmax * c.hd)?,
         opts: opts,
@@ -2470,7 +2480,7 @@ fn Prefiller.attn_split_jobs(
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
     nc := ((pos0 + ntok + 255) / 256).max(16)
     assert(
-        ntok * nc * (c.hd + 4) <= self.nmax * (c.maxn + c.hd * ((c.maxn + 15) / 16)),
+        ntok * nc * (c.hd + 4) <= self.sub() * (c.maxn + c.hd * ((c.maxn + 15) / 16)),
         "std.gpu.55: the split attention's parts fit the scratch",
     )
     entry := if tree then "attn_split_tree_tok" else "attn_split_tok"
@@ -2496,6 +2506,56 @@ fn Prefiller.attn_split_jobs(
             tg: 32,
         ),
     ]
+
+## The tokens a pass's attention, tree, batched head and integer products take at once: `nmax`, at most `PREFILL_SUB`
+## (std.gpu.51).
+fn Prefiller.sub(self) int
+    self.nmax.min(PREFILL_SUB)
+
+## The attention of a pass's `ntok` tokens at `pos0 ..` (std.gpu.51): the one-job attention of std.gpu.55 below `ATTN_TWO_MAX`
+## for the whole batch (it has no scratch), else the attention in sub-batches of `sub()` tokens, each with its queries and output
+## bound at its first token (`Job.offs`) and the positions of its own tokens; the keys and values of the whole batch are in the
+## caches already, so a token sees the same positions.
+fn Prefiller.attn_all(
+    mut self,
+    kc gpu.Buffer,
+    vc gpu.Buffer,
+    pos0 int,
+    ntok int,
+    tree bool,
+    has_opts bool,
+    swa bool,
+) List[gpu.Job] ! gpu.GpuError
+    c := self.dec.cfg
+    whole := not has_opts and self.tree_ok(pos0, ntok) and pos0 + ntok <= ATTN_TWO_MAX
+    step := if whole or tree then ntok else self.sub()
+    qb := 4 * (c.nh * c.hd + 2 * c.nkv * c.hd)
+    ab := 4 * c.nh * c.hd
+    mut jobs := List[gpu.Job]()
+    mut s0 := 0
+    while s0 < ntok
+        n := (ntok - s0).min(step)
+        part := if has_opts then self.attn_opt_jobs(kc, vc, pos0 + s0, n, swa) else self.attn_jobs(
+            kc,
+            vc,
+            pos0 + s0,
+            n,
+            tree,
+        )?
+        for j in part
+            jobs.push(if s0 == 0 then j else self.at_token(j, s0 * qb, s0 * ab))
+        s0 += n
+    jobs
+
+## `j` with `qkv` bound `qoff` bytes on and `att` `aoff` bytes on (a sub-batch of the attention, std.gpu.51; multiples of 256, as
+## a sub-batch starts at a multiple of `PREFILL_SUB` tokens).
+fn Prefiller.at_token(self, j gpu.Job, qoff int, aoff int) gpu.Job
+    mut offs := List[int]()
+    for i in 0..j.bufs.len()
+        o := if i < j.offs.len() then j.offs[i] else 0
+        b := j.bufs[i]
+        offs.push(if b.same(self.qkv) then o + qoff elif b.same(self.att) then o + aoff else o)
+    gpu.Job(p: j.p, bufs: j.bufs, consts: j.consts, n: j.n, tg: j.tg, offs: offs)
 
 ## The RMSNorm of each query head and each key head of `ntok` tokens' qkv rows, in place (std.gpu.62): `hd` weights shared
 ## by the heads, or one norm over all the query heads (and one over all the key heads) when the weights cover them.
@@ -2619,6 +2679,7 @@ pub fn Prefiller.run_tree(
     parents List[int],
 ) List[int] ! gpu.GpuError
     assert(parents.len() == xs.len(), "std.gpu.51: a parent for each token")
+    assert(xs.len() <= PREFILL_SUB, "std.gpu.51: a tree of at most PREFILL_SUB tokens")
     for i in 0..parents.len()
         assert(parents[i] >= -1 and parents[i] < i, "std.gpu.51: a parent comes before its child")
     assert(
@@ -2635,7 +2696,7 @@ pub fn Prefiller.keep(mut self, pos0 int, path List[int]) ! gpu.GpuError
     c := d.cfg
     n := path.len()
     assert(
-        n <= self.nmax and pos0 + n <= c.maxn,
+        n <= self.sub() and pos0 + n <= c.maxn,
         "std.gpu.51: the path is inside the batch and the caches",
     )
     mut moved := false
@@ -2678,6 +2739,22 @@ fn Prefiller.pass(
     ntok := xs.len()
     assert(ntok >= 1 and ntok <= self.nmax, "std.gpu.51: a batch of 1 to nmax tokens")
     assert(pos0 >= 0 and pos0 + ntok <= c.maxn, "std.gpu.51: the positions are inside the caches")
+    lim := self.sub()
+    if ntok > lim and (all or not self.float_products())
+        # std.gpu.51: the batched head and the integer products take `PREFILL_SUB` tokens; one pass for each run of them, in
+        # order, so each sees the caches the one before it wrote (the numbers of each position are the same)
+        assert(parents.len() == 0, "std.gpu.51: a tree of at most PREFILL_SUB tokens")
+        mut got := List[int]()
+        mut s0 := 0
+        while s0 < ntok
+            n := (ntok - s0).min(lim)
+            r := self.pass(xs[s0..s0 + n], pos0 + s0, all, [])?
+            if all
+                got.extend(r)
+            else
+                got = r
+            s0 += n
+        return got
     t_in := time.mono_ns()
     w := c.nkv * c.hd
     qd := c.nh * c.hd
@@ -2758,10 +2835,7 @@ fn Prefiller.pass(
         ))
         jobs.push(self.pf.kv_append(self.qkv, kc, vc, pos0, w, qd, stride, ntok))
         names = tagged(names, jobs.len(), "rope+kv")
-        if has_opts
-            jobs.extend(self.attn_opt_jobs(kc, vc, pos0, ntok, l.swa))
-        else
-            jobs.extend(self.attn_jobs(kc, vc, pos0, ntok, tree)?)
+        jobs.extend(self.attn_all(kc, vc, pos0, ntok, tree, has_opts, l.swa)?)
         names = tagged(names, jobs.len(), "attn")
         rs1 := c.res_scale == 1.0
         if self.st_ok(l.o, ntok) and l.post1.is_empty() and rs1
@@ -2853,7 +2927,7 @@ fn Prefiller.pass(
     else
         for t in first..ntok
             jobs.extend(self.apply(d.head, self.h, c.dim, self.hs, 1, t)?)
-            jobs.push(d.o32.argmax(self.hs, self.ctoks[t], c.vocab))
+            jobs.push(d.o32.argmax(self.hs, self.ctoks[t - first], c.vocab))
             names = tagged(names, jobs.len(), "head")
     chunks.push(jobs)
     chunk_names.push(names)
@@ -2905,7 +2979,7 @@ fn Prefiller.pass(
             io.eprint("  prefill {ntok}: {what:<14} {nj:>3} dispatches {best.to_float() / 1000000.0:>8.2} ms in the pass's buffers")
     if batched
         return self.btoks.read_i32(ntok)
-    [self.ctoks[t].read_i32(1)[0] for t in first..ntok]
+    [self.ctoks[t - first].read_i32(1)[0] for t in first..ntok]
 
 # The kernels of the model options (std.gpu.62), compiled only for a model that has them.
 OPTS_MSL := "#include <metal_stdlib>\nusing namespace metal;\n\n// The RMSNorm, in place, of `heads` vectors of `width` numbers of each token's row of `stride` numbers, the first at `base`:\n// one threadgroup of 64 a (token, vector), the weights `w` the vector's.\nkernel void head_rms_tok_f32(\n    device float *x [[buffer(0)]],\n    device const float *w [[buffer(1)]],\n    constant int &stride [[buffer(2)]],\n    constant int &base [[buffer(3)]],\n    constant int &width [[buffer(4)]],\n    constant int &heads [[buffer(5)]],\n    constant int &eps_bits [[buffer(6)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float part[64];\n    int t = int(gid) / heads;\n    int h = int(gid) % heads;\n    device float *v = x + t * stride + base + h * width;\n    float s = 0.0f;\n    for (int j = int(lid); j < width; j += 64) s = s + v[j] * v[j];\n    part[lid] = s;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float ss = 0.0f;\n        for (int l = 0; l < 64; l++) ss = ss + part[l];\n        part[0] = 1.0f / sqrt(ss / float(width) + as_type<float>(eps_bits));\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float k = part[0];\n    for (int j = int(lid); j < width; j += 64) v[j] = v[j] * k * w[j];\n}\n\n// GeGLU of a batch from the stacked gate and up product: GELU in its tanh form of the gate times the up. One thread a\n// (token, number).\nkernel void geglu_tok_f32(\n    device const float *gu [[buffer(0)]],\n    device float *out [[buffer(1)]],\n    constant int &n [[buffer(2)]],\n    uint i [[thread_position_in_grid]])\n\{\n    int t = int(i) / n;\n    int k = int(i) % n;\n    float g = gu[t * 2 * n + k];\n    float y = 0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));\n    out[i] = y * gu[t * 2 * n + n + k];\n}\n\n// The scores of `attn_scores_tok_f32` (std.gpu.32) with the options: times `scale`, plus ALiBi's `slopes[h]` times the\n// position less the query's where `alibi` (std.gpu.65), then `cap * tanh(s / cap)` where `cap`\n// is not 0, and with a window `win` (not 0) a position more than `win - 1` before the token's scores -1e30 (its weight is\n// then 0). Threadgroups of 64, one per (token, head, block of 4 positions).\nkernel void attn_scores_opt_tok_f32(\n    device const float *q [[buffer(0)]],\n    device const ushort *kc [[buffer(1)]],\n    device float *sc [[buffer(2)]],\n    device const float *slopes [[buffer(3)]],\n    constant int &pos0 [[buffer(4)]],\n    constant int &nkv [[buffer(5)]],\n    constant int &rep [[buffer(6)]],\n    constant int &hd [[buffer(7)]],\n    constant int &maxn [[buffer(8)]],\n    constant int &scale_bits [[buffer(9)]],\n    constant int &nh [[buffer(10)]],\n    constant int &qstride [[buffer(11)]],\n    constant int &cap_bits [[buffer(12)]],\n    constant int &win [[buffer(13)]],\n    constant int &alibi [[buffer(14)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float tp[64];\n    int bm = (maxn + 3) / 4;\n    int th = int(gid) / bm;\n    int blk = int(gid) % bm;\n    int tok = th / nh;\n    int h = th % nh;\n    int n = pos0 + tok + 1;\n    int t = blk * 4 + int(lid) / 16;\n    int l = int(lid) % 16;\n    int kvh = h / rep;\n    float acc = 0.0f;\n    if (t < n) \{\n        device const ushort *kp = kc + (t * nkv + kvh) * hd;\n        device const float *qh = q + tok * qstride + h * hd;\n        for (int j = l; j < hd; j += 16) acc = acc + qh[j] * float(as_type<half>(kp[j]));\n    }\n    tp[lid] = acc;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (l == 0 && t < n) \{\n        float r = 0.0f;\n        for (int k = 0; k < 16; k++) r = r + tp[lid + k];\n        float s = r * as_type<float>(scale_bits);\n        if (alibi != 0) s = s + slopes[h] * float(t - (n - 1));\n        float cap = as_type<float>(cap_bits);\n        if (cap > 0.0f) s = cap * precise::tanh(s / cap);\n        if (win > 0 && t < n - win) s = -1.0e30f;\n        sc[th * (maxn + hd * ((maxn + 15) / 16)) + t] = s;\n    }\n}\n\n// The residual add of a scaled branch (std.gpu.63): `out = x + s * y`, one thread a number.\nkernel void add_scale_f32(\n    device const float *x [[buffer(0)]],\n    device const float *y [[buffer(1)]],\n    device float *out [[buffer(2)]],\n    constant int &n [[buffer(3)]],\n    constant int &s_bits [[buffer(4)]],\n    uint i [[thread_position_in_grid]])\n\{\n    if (int(i) < n) out[i] = x[i] + as_type<float>(s_bits) * y[i];\n}\n\n// LayerNorm of each token's row of `n` numbers (std.gpu.64): one threadgroup of 64 a token; the mean, then the mean of\n// the squares of the differences, then times `w` and plus `b` where `has_b`.\nkernel void ln_tok_f32(\n    device const float *x [[buffer(0)]],\n    device const float *w [[buffer(1)]],\n    device const float *b [[buffer(2)]],\n    device float *y [[buffer(3)]],\n    constant int &n [[buffer(4)]],\n    constant int &eps_bits [[buffer(5)]],\n    constant int &has_b [[buffer(6)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float part[64];\n    device const float *v = x + int(gid) * n;\n    device float *o = y + int(gid) * n;\n    float s = 0.0f;\n    for (int j = int(lid); j < n; j += 64) s = s + v[j];\n    part[lid] = s;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float t = 0.0f;\n        for (int l = 0; l < 64; l++) t = t + part[l];\n        part[0] = t / float(n);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float mean = part[0];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float q = 0.0f;\n    for (int j = int(lid); j < n; j += 64) \{\n        float dv = v[j] - mean;\n        q = q + dv * dv;\n    }\n    part[lid] = q;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float t = 0.0f;\n        for (int l = 0; l < 64; l++) t = t + part[l];\n        part[0] = 1.0f / sqrt(t / float(n) + as_type<float>(eps_bits));\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float k = part[0];\n    for (int j = int(lid); j < n; j += 64) o[j] = (v[j] - mean) * k * w[j] + (has_b != 0 ? b[j] : 0.0f);\n}\n\n// The activation of a plain feed-forward (std.gpu.64): `kind` 0 SiLU, 1 GELU in its tanh form, 2 ReLU squared, of the\n// first `n` numbers. One thread a number.\nkernel void act_tok_f32(\n    device const float *u [[buffer(0)]],\n    device float *out [[buffer(1)]],\n    constant int &n [[buffer(2)]],\n    constant int &kind [[buffer(3)]],\n    uint i [[thread_position_in_grid]])\n\{\n    if (int(i) >= n) return;\n    float g = u[i];\n    float y;\n    if (kind == 1) y = 0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));\n    else if (kind == 2) y = g > 0.0f ? g * g : 0.0f;\n    else y = g / (1.0f + exp(-g));\n    out[i] = y;\n}\n"

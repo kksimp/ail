@@ -24,7 +24,8 @@ Objective-C objects; they are not freed unless the program calls `release`.
 shared memory, zeroed, that the CPU and GPU both see; a non-positive size is a
 `GpuError`. `b.size()`, `b.release()`, `b.write_f32(xs)` and `b.read_f32(n)`
 (single-precision, `xs` rounded as `to_f32` does), `b.write_i32(xs)` and
-`b.read_i32(n)` access the memory from the start of the buffer.
+`b.read_i32(n)` access the memory from the start of the buffer. `b.same(other)`
+is whether two `Buffer` values are the same device buffer.
 *(ADR 1319)*
 
 **std.gpu.4** — `Device.pipeline(source, entry) Pipeline ! GpuError` compiles
@@ -655,8 +656,13 @@ over 16 threadgroups, each a sixteenth of the positions (every sixteenth), then 
 `attn_merge_h`; the sums in another order, within the float mode's error); on the M2 11.24 ms against 11.52 at position 1023,
 11.75 against 12.72 at 2000, and 0.2 to 0.3 ms more below 256. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460, ADR 1462, ADR 1491)*
 
-**std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
-tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
+**std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most
+`token.PREFILL_MAX`, 1024) tokens over a `Decoder`'s weights and caches. Its activations' buffers are made for `nmax` tokens; its
+attention's scratch, the integer products' sums and a tree pass's buffers for `nmax.min(token.PREFILL_SUB)` (64) tokens. In a pass
+of more than `PREFILL_SUB` tokens in a float mode the products and the elementwise jobs take the whole batch and the attention runs
+in sub-batches of `PREFILL_SUB` tokens (each bound at its first token with `Job.offs`), except std.gpu.55's one-job attention,
+which takes the whole batch; with `all`, or in an integer mode, such a batch is run as passes of `PREFILL_SUB` tokens in order. A
+tree pass has at most `PREFILL_SUB` tokens (else a trap). The float modes make no integer sums' buffer. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
 positions `pos0 ..` through every layer with the batched kernels of std.gpu.27 to std.gpu.36 (the weights read once for all of
 them, the integer product with `planes * ntok` lanes), writes the caches as `Decoder.step` would, and returns the chosen token
 after the last one, or with `all` after each (to check a draft). The numbers at each position are those of `step`: RMSNorm in
@@ -827,7 +833,9 @@ as `Job.offs`. A threadgroup dequantises a tile of 64 rows once into threadgroup
 SIMD-group matrices; with `halfw` the dequantised weights are rounded to half precision, with `halfx` the activations' tile
 too. `quant.gemm_f_pipeline_shape(dev, bt, br, bk, halfw, halfx)` and `gemm_f_job_shape(..., bt, br, offs)` take tiles of `br`
 rows and steps of `bk` columns: 64 x 32 as `gemm_f_pipeline`, or 32 x 128 (`cols` a multiple of 128) for 8 or 16 tokens; any
-other shape traps. `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
+other shape traps. A threadgroup `tg` makes row tile `tg % nrt` of token tile `tg / nrt`; `AIL_GPU_GEMM_ORDER=N` (1 to 64,
+`quant.gemm_order()`) orders the tiles in panels of `N` row tiles instead, each panel's tiles for every token tile in turn (the
+same numbers). `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
 batch of exactly `ntok` tokens (1 to 8) in the decode step's shape: `rps` rows (1, 2 or 4) a SIMD group, each weight read and
 unpacked once for the batch, with no threadgroup memory. `quant.gemv_st_pipeline(dev, ntok, lb, rps, nsg, ks, mode)` and
 `gemv_st_job(p, w, sc, bi, x, bias, out, res, rows, cols, sfmt, hasb, has_res, rps, nsg, ks, ostride, obase, offs)` are the same
