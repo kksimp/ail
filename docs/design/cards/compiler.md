@@ -2,7 +2,7 @@
 entry: main in main.ail
 tests: 13 (`ail test` lists them)
 
-## (root) (86 items)
+## (root) (90 items)
 
 ## a64 (335 items)
 
