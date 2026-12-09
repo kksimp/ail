@@ -890,7 +890,7 @@ weights; tests/cases/std_gpu_token_long.ail checks batches crossing positions 20
 tiled product with 16 x 16 cooperative matrices (std.gpu.61), on a device whose `coop_matrix()` is true (else a `GpuError`):
 the weights and activations of each step rounded to half precision, the products summed in `float` in the driver's order,
 within the bound of `gemm_f_pipeline(dev, bt, true, true)`; its jobs are those of `gemm_f_job_shape` (`br` 64) and
-`gemm_k_job`. Where `coop_matrix()` is true, a `Prefiller` whose weights' tile is half precision runs its products of more
+`gemm_k_job`. Where `coop_matrix()` is true (on CUDA from compute capability 7.5, `AIL_GPU_CUDA_COOP=0` off), a `Prefiller` whose weights' tile is half precision runs its products of more
 than 16 tokens this way (MLX and K-quant, the batched head too), with tiles of 64 tokens past 32 tokens, else 32
 (`AIL_GPU_GEMM_TILE` 32 or 64 sets it). tests/cases/std_gpu_gemmc.ail checks it against the dequantised product and
 `gemm_k_pipeline` (kksimp/ail#2508). *(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
@@ -988,8 +988,9 @@ driver finds a device, and the Vulkan device otherwise; `AIL_GPU=cuda` or `AIL_G
 buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
 wrote. A `run_all` of translated kernels (std.gpu.61) with the same kernels, threads and argument sizes as the run before
 it is replayed as one CUDA graph captured from that shape (`AIL_CUDA_GRAPH=0` turns this off); the results are the same.
-Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
-into PTX that the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
+Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`, or
+`ptx.from_spirv_for(words, cc)` for the device's compute capability, which picks its tensor-core instructions) into PTX that
+the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
 sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
 no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
@@ -1093,15 +1094,21 @@ are in the tensor core's order. `AIL_GPU_CUDA_MMA=tf32` (compute capability 8.0 
 keeps the f32 range; `AIL_GPU_CUDA_MMA=0` keeps the shuffles; `AIL_GPU_MSL_COLS=1` holds those matrices by columns on any
 translated device with the shuffles, to test that layout. Products of two float matrices keep the shuffles.
 tests/cases/std_gpu_gemmk.ail checks the K-quant product, exact in every form (kksimp/ail#2508).
-On Vulkan the subset also has 16 x 16 cooperative matrices at subgroup scope
+On Vulkan and CUDA the subset also has 16 x 16 cooperative matrices at subgroup scope
 (`SPV_KHR_cooperative_matrix`): `coop_half16x16_a`, `coop_half16x16_b` and `coop_float16x16_acc`, `coop_float16x16_acc(v)`,
 `coop_load(m, p, stride, col_major)` and `coop_store(m, p, stride, col_major)` through a pointer into a `threadgroup` array of
 the matrix's component type (`col_major` a constant), and `coop_multiply_accumulate(d, a, b, c)`; a kernel with them is
-`Kernel.coop`, never written for Metal, and runs only where `dev.coop_matrix()` is true: a Vulkan device listing
+`Kernel.coop`, never written for Metal, and runs only where `dev.coop_matrix()` is true: a CUDA device of compute
+capability 7.5 or more (`AIL_GPU_CUDA_COOP=0` turns it off), or a Vulkan device listing
 `VK_KHR_cooperative_matrix` with its `cooperativeMatrix` feature, half numbers and subgroups of 32, where `open` enabled
 the extension. The driver's shapes come from an extension function the FFI cannot call, so the 16 x 16 x 16 half shape is
 assumed from the vendor: NVIDIA by default, any device with the extension under `AIL_GPU_VK_COOP=1`; `AIL_GPU_VK_COOP=0`
-never enables it (kksimp/ail#2508). *(ADR 1501, ADR 1494)*
+never enables it (kksimp/ail#2508). On CUDA `std.gpu.ptx` holds a matrix as the `mma.sync` fragments (8 elements a lane:
+for A and the accumulator, lane `l` has rows `l / 4` and `+8`, columns `2 (l % 4)`, `+1`, `+8`, `+9`; for B the same with k for
+rows and n for columns, swapped), loads a half matrix whose rows are 16-byte aligned with one `ldmatrix.x4` (`.trans` across
+the layout) and anything else element pairs at a time, and makes a product one `mma.sync` m16n8k16 a 8 columns from
+compute capability 8.0 (two m16n8k8 at 7.5), its half products summed in `float` in the tensor core's order.
+*(ADR 1501, ADR 1494)*
 
 ```ail rules=std.gpu.61 norun
 use std.gpu

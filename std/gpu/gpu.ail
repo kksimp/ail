@@ -3236,8 +3236,12 @@ fn Device.msl_mma(self) int
     if self.cc >= 75 then 1 else 0
 
 ## True where translated kernels with 16 x 16 cooperative matrices run (std.gpu.61, kksimp/ail#2508): a Vulkan device
-## with `VK_KHR_cooperative_matrix` enabled (`vk_coop_ok`) that runs subgroups of 32 lanes. False on Metal and CUDA.
+## with `VK_KHR_cooperative_matrix` enabled (`vk_coop_ok`) that runs subgroups of 32 lanes, or a CUDA device of compute
+## capability 7.5 or more, where `std.gpu.ptx` makes them `ldmatrix` and `mma.sync` (`AIL_GPU_CUDA_COOP=0` turns that off).
+## False on Metal.
 pub fn Device.coop_matrix(self) bool
+    if self.cu != 0
+        return self.cc >= 75 and (env.get("AIL_GPU_CUDA_COOP") else "") != "0"
     if self.vk == 0 or not self.msl_simd()
         return false
     if vk_st(self.vk, VK_ST_MSL).bit_and(VK_MSL_COOP) == 0
@@ -5218,7 +5222,7 @@ fn Device.cu_buffer(self, size int) Buffer ! GpuError
 
 ## The PTX translation of the SPIR-V `code` (std.gpu.58), loaded by the driver.
 fn Device.cu_pipeline(self, code List[int], nbufs int, nconsts int, local int) Pipeline ! GpuError
-    text := ptx.from_spirv(code) else e
+    text := ptx.from_spirv_for(code, self.cc) else e
         return GpuError(why: "{e}")
     unsafe
         cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?

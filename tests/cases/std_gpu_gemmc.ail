@@ -1,12 +1,14 @@
 ## std.gpu.55 and std.gpu.61 (kksimp/ail#2508): the float batched product with 16 x 16 cooperative matrices
 ## (`quant.gemm_c_pipeline`). With no device: a kernel with `coop_*` matrices translates to `SPV_KHR_cooperative_matrix`
-## (`Kernel.coop`), and a load through a device pointer is an `MslError`. Where `dev.coop_matrix()` (Vulkan with
-## `VK_KHR_cooperative_matrix`): MLX 4-bit products against the product of the dequantised weights computed here (the bound
+## (`Kernel.coop`), a load through a device pointer is an `MslError`, and `std.gpu.ptx` makes its loads `ldmatrix` and its
+## product two `mma.sync` m16n8k16 for sm_80 (four m16n8k8 for sm_75). Where `dev.coop_matrix()` (Vulkan with
+## `VK_KHR_cooperative_matrix`, or CUDA from compute capability 7.5): MLX 4-bit products against the product of the dequantised weights computed here (the bound
 ## of half weights and half activations, as `gemm_f_pipeline(dev, bt, true, true)`), for tiles of 32 and 64 tokens, batches
 ## and rows that do not fill a tile, groups of 32 and 64, a bias and tokens bound at an offset; and Q4_K and Q6_K products
 ## against `gemm_k_pipeline` (half weights), written into a part of a stacked output. Prints `gpu gemmc ok` on every host.
 use std.gpu
 use std.gpu.msl
+use std.gpu.ptx
 use std.gpu.quant
 
 SCALES := [0x2C00, 0x3000, 0x3400]
@@ -71,6 +73,17 @@ fn translate() ! msl.MslError
         k.coop and k.simd and ops == 4,
         "std.gpu.61: the cooperative kernel: coop {k.coop}, {ops} matrix instructions",
     )
+    for cc in [75, 86]
+        text := ptx.from_spirv_for(k.words, cc) else e
+            assert(false, "std.gpu.61: the cooperative kernel for sm_{cc}: {e}")
+            return
+        shape := if cc >= 80 then "m16n8k16" else "m16n8k8"
+        mmas := text.split("mma.sync.aligned.{shape}.row.col.f32.f16.f16.f32").len() - 1
+        loads := text.split("ldmatrix.sync.aligned.m8n8.x4.shared.b16").len() - 1
+        assert(
+            mmas == (if cc >= 80 then 2 else 4) and loads == 2,
+            "std.gpu.61: the cooperative kernel for sm_{cc}: {mmas} mma, {loads} ldmatrix",
+        )
     bad := lib.kernel("bad") else e
         assert(e.why.starts_with("std.gpu.61"), "std.gpu.61: {e.why}")
         return
