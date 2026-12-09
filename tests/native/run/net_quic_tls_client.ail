@@ -1,0 +1,164 @@
+# `net.quic_tls_client` (std.net.122-124) against `net.quic_tls` in the same
+# program: CRYPTO bytes pumped by level between the two, the same secrets on
+# both sides, the transport parameters each way, and the client's refusals
+# and failures. aioquic's server is tools/native-tls/quic-check.sh.
+use std.net
+
+## Move CRYPTO bytes between the two until neither has more; false after a failure.
+fn pump(c net.QuicTls, s net.QuicTls) bool
+    mut moved := true
+    while moved
+        moved = false
+        for level in [0, 2, 3]
+            a := c.take(level)
+            if a.len() > 0
+                moved = true
+                s.feed(level, a) else err
+                    print("server: {err.kind} alert {s.alert()}: {err.message}")
+                    return false
+            b := s.take(level)
+            if b.len() > 0
+                moved = true
+                c.feed(level, b) else err
+                    print("client: {err.kind} alert {c.alert()}: {err.message}")
+                    return false
+    true
+
+fn options(roots str, alpn List[str]) net.TlsOptions
+    mut o := net.tls_options()
+    o.roots = roots
+    o.alpn = alpn
+    o
+
+fn main() !
+    certs := [net.TlsCert(cert: a_pem(), key: a_key())]
+    l := net.listen_tls_certs("127.0.0.1:0", certs, ["http/1.1"])?
+    # A whole handshake.
+    s := net.quic_tls(l, ["h3"], b"\x01\x02")?
+    c := net.quic_tls_client("a.test", options(ca_pem(), ["h3"]), b"\x0f\x00")?
+    print("fresh client: done={c.done()} hello={c.take(0).len() > 0} alert={c.alert()}")
+    c2 := net.quic_tls_client("a.test", options(ca_pem(), ["h3"]), b"\x0f\x00")?
+    s.feed(0, c2.take(0))?
+    c.close()
+    c2.close()
+    s.close()
+    s1 := net.quic_tls(l, ["hq-interop", "h3"], b"\x01\x02")?
+    c1 := net.quic_tls_client("a.test", options(ca_pem(), ["h3", "hq-interop"]), b"\x0f\x00")?
+    ok1 := pump(c1, s1)
+    print("pumped {ok1}: client done={c1.done()} server done={s1.done()}")
+    print("alpn {c1.alpn()} {s1.alpn()}, sni {s1.server_name()}, suite same {c1.suite() == s1.suite()}")
+    print("params: client got {c1.peer_params().hex()}, server got {s1.peer_params().hex()}")
+    for level in [2, 3]
+        same := c1.secret(level, true) == s1.secret(
+            level,
+            false,
+        ) and c1.secret(level, false) == s1.secret(level, true)
+        print("level {level}: secrets match {same}, {c1.secret(level, true).len()} bytes")
+    # After the handshake: a NewSessionTicket is passed over, a KeyUpdate is refused.
+    c1.feed(3, b"\x04\x00\x00\x00")?
+    c1.feed(3, b"\x18\x00\x00\x01\x00") else err
+        print("key update: {err.kind} alert {c1.alert()}")
+    c1.close()
+    s1.close()
+    # A name the certificate doesn't cover, and roots that don't issue it.
+    for host in ["b.test", "a.test"]
+        roots := if host == "a.test" then "" else ca_pem()
+        s2 := net.quic_tls(l, ["h3"], b"")?
+        c3 := net.quic_tls_client(host, options(roots, ["h3"]), b"")?
+        ok := pump(c3, s2)
+        print("{host} roots {roots.len() > 0}: pumped {ok}, done {c3.done()}")
+        c3.close()
+        s2.close()
+    # Verification off: any certificate.
+    mut o := options("", ["h3"])
+    o.verify = false
+    o.server_name = "a.test"
+    s3 := net.quic_tls(l, ["h3"], b"")?
+    c4 := net.quic_tls_client("127.0.0.1", o, b"")?
+    ok := pump(c4, s3)
+    print("verify off: pumped {ok}, done {c4.done()}")
+    # No protocol in common: the server refuses.
+    s4 := net.quic_tls(l, ["h3"], b"")?
+    c5 := net.quic_tls_client("a.test", options(ca_pem(), ["h2"]), b"")?
+    ok2 := pump(c5, s4)
+    print("no common protocol: pumped {ok2}")
+    # A server that asks for a client certificate: sent from the options, or none.
+    lm := net.listen_tls_certs("127.0.0.1:0", certs, ["http/1.1"])?
+    lm.verify_clients(ca_pem(), true)?
+    for send in [true, false]
+        mut om := options(ca_pem(), ["h3"])
+        if send
+            om.client = net.TlsCert(cert: a_pem(), key: a_key())
+        s5 := net.quic_tls(lm, ["h3"], b"")?
+        c7 := net.quic_tls_client("a.test", om, b"")?
+        ok3 := pump(c7, s5)
+        print("client certificate {send}: pumped {ok3}, server done {s5.done()}")
+    lm.close()
+    # Server bytes at the wrong level.
+    c6 := net.quic_tls_client("a.test", options(ca_pem(), ["h3"]), b"")?
+    c6.feed(2, b"\x02\x00\x00\x00") else err
+        print("wrong level: {err.kind} alert {c6.alert()}")
+    c6.feed(0, b"\x02") else err
+        print("after a failure: {err.message}")
+    # Refusals at the call.
+    for alpn in [List[str](), [""]]
+        if _ := net.quic_tls_client("a.test", options("", alpn), b"")
+            print("accepted")
+        else err
+            print("alpn {alpn.len()}: {err.kind}")
+    if _ := net.quic_tls_client("", options("", ["h3"]), b"")
+        print("accepted")
+    else err
+        print("empty host: {err.kind}")
+    big := "x".repeat(65001).to_bytes()
+    if _ := net.quic_tls_client("a.test", options("", ["h3"]), big)
+        print("accepted")
+    else err
+        print("big params: {err.kind}")
+    l.close()
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

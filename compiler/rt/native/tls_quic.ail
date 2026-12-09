@@ -39,9 +39,13 @@ QT_NOFD := 1099511627776
 # What a step returns when it needs more CRYPTO bytes (tc_msg).
 QT_WAIT := -999999
 
-## The QT_* block of a TLS state, or 0 for any state that isn't QUIC's.
+## The QT_* block of a TLS state, or 0 for any state that isn't QUIC's: a
+## server's (`TSS_QUIC`) or a QUIC client's (tls_quic_client.ail).
 fn qt_of(st int) int
-    if load64(st + TS_ROLE) != 1
+    role := load64(st + TS_ROLE)
+    if role == QC_ROLE
+        return load64(st + QC_Q)
+    if role != 1
         return 0
     load64(st + TSS_QUIC)
 
@@ -139,6 +143,9 @@ fn qt_obj(h int, at str) int
 fn net_quic_feed(h int, level int, data str, at str)
     o := qt_obj(h, at)
     if o == 0
+        return
+    if load64(o + NET_KIND) == NET_QUICC
+        qc_feed(o, level, data, at)
         return
     st := load64(o + NET_TLS)
     q := load64(st + TSS_QUIC)
@@ -325,7 +332,7 @@ fn net_quic_take(h int, level int) str
     o := net_obj(h)
     if o == 0 or level < 0 or level > 3
         return crypto_bytes_of(0, 0)
-    q := load64(load64(o + NET_TLS) + TSS_QUIC)
+    q := qt_of(load64(o + NET_TLS))
     b := q + QT_OUT + 24 * level
     out := crypto_bytes_of(load64(b), load64(b + 8))
     store64(b + 8, 0)
@@ -339,7 +346,7 @@ fn net_quic_secret(h int, level int, write bool) str
     if o == 0 or level < 0 or level > 3
         return crypto_bytes_of(0, 0)
     st := load64(o + NET_TLS)
-    q := load64(st + TSS_QUIC)
+    q := qt_of(st)
     s := load64(q + QT_SEC + 16 * level + (if write then 8 else 0))
     if s == 0
         return crypto_bytes_of(0, 0)
@@ -360,6 +367,8 @@ fn net_quic_suite(h int) str
 ## `q.done()` (std.net.106): whether the client's Finished has verified.
 fn net_quic_done(h int) bool
     o := net_obj(h)
+    if o != 0 and load64(o + NET_KIND) == NET_QUICC
+        return load64(load64(o + NET_TLS) + QC_STAGE) == QC_DONE
     o != 0 and load64(load64(o + NET_TLS) + TSS_STAGE) == TSS_DONE
 
 ## `q.peer_params()` (std.net.106): the client's transport parameters, empty
@@ -368,7 +377,7 @@ fn net_quic_peer_params(h int) str
     o := net_obj(h)
     if o == 0
         return crypto_bytes_of(0, 0)
-    pp := load64(load64(load64(o + NET_TLS) + TSS_QUIC) + QT_PEER)
+    pp := load64(qt_of(load64(o + NET_TLS)) + QT_PEER)
     if pp == 0 then crypto_bytes_of(0, 0) else str_at(pp)
 
 ## `q.alert()` (std.net.106): the TLS alert of a failed handshake (QUIC's
@@ -378,12 +387,14 @@ fn net_quic_alert(h int) int
     if o == 0
         return 0
     st := load64(o + NET_TLS)
-    if load64(load64(st + TSS_QUIC) + QT_FAILED) == 0
+    if load64(qt_of(st) + QT_FAILED) == 0
         return 0
+    if load64(o + NET_KIND) == NET_QUICC
+        return load64(st + QC_ALERT)
     load64(st + TSS_ALERT)
 
 ## `q.close()` (std.net.106): forget the handshake. There is no socket.
 fn net_quic_close(h int)
     o := net_obj(h)
-    if o != 0 and load64(o + NET_KIND) == NET_QUIC
+    if o != 0 and (load64(o + NET_KIND) == NET_QUIC or load64(o + NET_KIND) == NET_QUICC)
         store64(o + NET_FD, -1)
