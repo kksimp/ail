@@ -2589,7 +2589,7 @@ fn main() !
     c.close()
 ```
 
-**std.net.105** — `net.quic_tls(l Listener, protocols List[str], params bytes) QuicTls ! NetError` starts the server side of a QUIC connection's TLS 1.3 handshake (RFC 9001 section 4), which carries handshake messages in CRYPTO frames with no TLS records. It answers with `l`'s certificate set as it is at the call (`std.net.97`, picked by SNI), `l`'s `tls_suites` order (`std.net.104`) and client-certificate setting (`std.net.102`), so a TLS port and its QUIC port serve the same certificates and `set_certs` reaches handshakes that start afterwards. It chooses among `protocols` by ALPN and sends `params`, the encoded QUIC transport parameters, in the quic_transport_parameters extension. It fails with kind `bad_request` when `l` has no TLS, `protocols` is empty or a protocol name is not 1 to 255 bytes, or `params` is over 65000 bytes. TLS 1.2 never applies, no session ticket is issued and early data is never accepted. *(ADR 1505)*
+**std.net.105** — `net.quic_tls(l Listener, protocols List[str], params bytes) QuicTls ! NetError` starts the server side of a QUIC connection's TLS 1.3 handshake (RFC 9001 section 4), which carries handshake messages in CRYPTO frames with no TLS records. It answers with `l`'s certificate set as it is at the call (`std.net.97`, picked by SNI), `l`'s `tls_suites` order (`std.net.104`) and client-certificate setting (`std.net.102`), so a TLS port and its QUIC port serve the same certificates and `set_certs` reaches handshakes that start afterwards. It chooses among `protocols` by ALPN and sends `params`, the encoded QUIC transport parameters, in the quic_transport_parameters extension. It fails with kind `bad_request` when `l` has no TLS, `protocols` is empty or a protocol name is not 1 to 255 bytes, or `params` is over 65000 bytes. TLS 1.2 never applies. After the handshake the server issues one session ticket at level 3 (`std.net.125`), and early data is accepted only as `std.net.126` allows. *(ADR 1505, ADR 1555)*
 
 **std.net.106** — On a `QuicTls` `q`, `q.feed(level int, data bytes) ! NetError` takes the CRYPTO bytes the client sent at `level` (0 Initial, 2 Handshake), in order and in pieces of any size, and runs the handshake as far as they allow. `q.take(level int) bytes` gives the CRYPTO bytes to send at a level since the last `take` (the ServerHello or HelloRetryRequest at 0, the rest at 2); `q.secret(level int, write bool) bytes` is the traffic secret of level 2 or 3 (1-RTT), the server's when `write` and the client's otherwise, empty until the handshake has made it; QUIC derives packet keys from it with `crypto.hkdf_expand_label` (`std.crypto.14`) using `q.suite()`, the TLS 1.3 suite name, empty before the ClientHello. `q.done()` is true once the client's Finished has verified; `q.peer_params()` is the client's transport parameters, `q.alpn()` the agreed protocol and `q.server_name()` the SNI name. Data at a level the handshake isn't at, or after it is done, is a failure. *(ADR 1505)*
 
@@ -2625,6 +2625,24 @@ fn main() !
     print(hello.len())
     # q.feed(0, server_hello)?; q.feed(2, handshake_crypto)?; q.take(2) is the client's Finished
     print(q.done())
+```
+
+**std.net.125** — Session tickets on a server `QuicTls` (RFC 9001 section 4.6). After the client's Finished verifies, `q.take(3)` gives one NewSessionTicket for the 1-RTT level, sealed with the listener's ticket key as on TCP (`std.net.98`: suite, server name, lifetime 7200 seconds), with the agreed protocol and the bytes of `q.set_ticket_data(data bytes) ! NetError`, called before the handshake is done (up to 4096 bytes, else kind `bad_request`). A ClientHello offering such a ticket resumes under the rules of `std.net.98`; a TCP ticket does not resume a QUIC handshake, nor the reverse. `q.resumed() bool` says whether the handshake resumed, and `q.ticket_data() bytes` is the ticket's data then (empty otherwise), so the program can check the transport parameters it remembered (RFC 9000 section 7.4.1); a resumed handshake's own ticket carries only what `set_ticket_data` set on it. No ticket is issued where the listener verifies client certificates. *(ADR 1555)*
+
+**std.net.126** — `q.allow_early_data(on bool) ! NetError` on a server `QuicTls`, before the ClientHello is fed, lets early data (0-RTT) in: the handshake's ticket carries early_data with max_early_data_size 0xffffffff (RFC 9001 section 4.6.1), and a ClientHello asking for early data gets it when it resumes a ticket that allowed it, the protocol agreed is the ticket's, the ticket has not been used for early data before (`std.net.127`), and no HelloRetryRequest came first. Then the EncryptedExtensions carry early_data, `q.early() bool` is true and `q.secret(1, false)` is the client's early traffic secret, which decrypts the client's 0-RTT packets; otherwise `q.early()` is false, the secret is empty, and 0-RTT packets are to be dropped. Early data can be replayed by an attacker across connections, so a program answers only requests that are safe to repeat from it. On a client handle the call fails with kind `bad_request`, as `set_ticket_data` does. *(ADR 1555)*
+
+**std.net.127** — Each ticket is good for early data once (RFC 8446 section 8.1). The tickets used so are remembered per ticket key, so across every `QuicTls` of a listener, until they expire, in a table of 65536 entries made on the first early data; a ticket seen before, or one the table has no room for, gets a 1-RTT handshake instead. The table is in memory: a restarted process does not remember it, but it also has a new ticket key, so its old tickets do not resume. *(ADR 1555)*
+
+```ail norun rules=std.net.125,std.net.126,std.net.127
+use std.net
+
+fn main() !
+    l := net.listen("0.0.0.0:443")?
+    mut q := net.quic_tls(l, ["h3"], b"")?
+    q.allow_early_data(true)?
+    q.set_ticket_data(b"limits v1")?
+    # ... feed the client's CRYPTO bytes; once q.early(), q.secret(1, false) opens 0-RTT packets
+    print("resumed={q.resumed()} early={q.early()} data={q.ticket_data().len()}")
 ```
 
 **std.net.115** — `l.on_demand(wait_ms int) ! NetError` makes a TLS listener get certificates on demand: a handshake whose server name (SNI) no pair of `l` covers, by exact or wildcard name, queues the name and waits up to `wait_ms` (1 to 60000) for the program to add a pair that covers it with `set_certs` (std.net.97), then answers with it. A handshake still uncovered when the wait ends, or one that sent no name, goes on with the pair std.net.97 picks. The wait runs in the `accept` that runs the handshake, so a server with on-demand names accepts from several tasks. The setting survives `set_certs`. It fails with kind `bad_request` on a listener without TLS or for a wait out of range. *(ADR 1512)*

@@ -1326,3 +1326,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1551](1551-http2-parallel-handlers.md) | HTTP/2 stream handlers in tasks of their own: `ServeOpts.parallel`, one reader task, requests and replies over channels (std.net.http2.19) *(delegated)* | Accepted | 2026-12-07 |
 | [1552](1552-gpu-prefill-attention-split.md) | A prefill batch's attention past position 2048 in the decode step's split shape, `nc` parts a head, trees too (std.gpu.51, std.gpu.55) *(delegated)* | Accepted | 2026-12-07 |
 | [1554](1554-quic-tls-client.md) | The QUIC TLS client handshake: `net.quic_tls_client` (std.net.122-124) *(delegated)* | Accepted | 2026-12-09 |
+| [1555](1555-quic-session-tickets-and-0rtt.md) | QUIC session tickets and 0-RTT on `net.QuicTls`, single-use tickets for early data (std.net.125-127) *(delegated)* | Accepted | 2026-12-09 |
