@@ -1985,7 +1985,8 @@ fn Prefiller.gemm_kpipe(mut self, fmt int, bt int) gpu.Pipeline ! gpu.GpuError
     self.pipes[key]
 
 ## The K-quant matrix `m` by tokens `tok0 ..` (`ntok`) of `x` (`cols` numbers each) into `out`, token-major (std.gpu.55): one
-## tiled product a part, each writing its rows of `out`.
+## tiled product a part, each writing its rows of `out`; a small batch on Vulkan or CUDA (`kq_small`) the decode step's
+## product (std.gpu.53) once a token, the bias added as its residual.
 fn Prefiller.kprods(
     mut self,
     m QMat,
@@ -1998,6 +1999,28 @@ fn Prefiller.kprods(
     bt := gemm_tile(ntok)
     mut jobs := List[gpu.Job]()
     mut at := 0
+    if ntok <= self.kq_small() and self.dec.kqs.len() > 0 and (4 * m.rows) % 256 == 0
+        kq := self.dec.kqs[0]
+        res := if m.has_bias then m.bias else out
+        for t in 0..ntok
+            at = 0
+            for k in m.kparts
+                mut j := if k.fmt
+                    == 4 then kq.q4_k_at(k.w, x, false, res, m.has_bias, out, k.rows, m.cols, at) else kq.q6_k_at(
+                        k.w,
+                        x,
+                        false,
+                        res,
+                        m.has_bias,
+                        out,
+                        k.rows,
+                        m.cols,
+                        at,
+                    )
+                j.offs = [0, 4 * cols * (tok0 + t), 0, 4 * m.rows * t]
+                jobs.push(j)
+                at += k.rows
+        return jobs
     for k in m.kparts
         jobs.push(quant.gemm_k_job(
             self.gemm_kpipe(k.fmt, bt)?,
@@ -2016,6 +2039,15 @@ fn Prefiller.kprods(
         ))
         at += k.rows
     jobs
+
+## The most tokens whose K-quant products are the decode step's, once a token (`kprods`): 4 on Vulkan and CUDA (an RTX 3070
+## ran a pass of 2 to 8 tokens in 77 ms against 11 ms a step with the tile of 8, kksimp/ail#2508), 0 on Metal;
+## `AIL_GPU_KQ_SMALL` N sets it (at most 8, 0 never).
+fn Prefiller.kq_small(self) int
+    knob := (env.get("AIL_GPU_KQ_SMALL") else "").to_int() else -1
+    if knob >= 0
+        return knob.min(8)
+    if self.dec.dev.spirv() then 4 else 0
 
 ## The float batched product's tile: 8 tokens for a batch of up to 8, 16 up to 16, else 32 (`AIL_GPU_GEMM_TILE` sets 8, 16, 32 or 64; 64 measured
 ## 3.7 times slower than 32 for a batch of 64 on the M2).

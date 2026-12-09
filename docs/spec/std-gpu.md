@@ -881,7 +881,9 @@ with steps.
 `quant.gemm_k_pipeline(dev, fmt, bt, halfw)` and `quant.gemm_k_job(p, w, x, bias, out, rows, cols, ntok, hasb, bt, ostride,
 obase, offs)` are the same product of a GGUF K-quant matrix in the file's blocks (`fmt` 4 Q4_K, 6 Q6_K, `cols` a multiple of
 256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
-matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one).
+matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one), except
+on Vulkan and CUDA a batch of up to 4 tokens (`AIL_GPU_KQ_SMALL` N up to N, at most 8, 0 never), which takes the decode step's
+K-quant product with `f32` activations once a token, the bias added as its residual (kksimp/ail#2508).
 tests/cases/std_gpu_token_kq.ail checks a batch of a K-quant model against the same batch of an MLX model with the same
 weights; tests/cases/std_gpu_token_long.ail checks batches crossing positions 2048 and 4096 against `step` and a tree pass past
 4096 against its chains. *(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
