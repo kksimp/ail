@@ -574,8 +574,11 @@ fn worker_main(idx int)
                 store64(p + P_EIDLE, load64(p + P_EIDLE) - 1)
                 unlock(p + P_LOCK)
                 continue
-            # While a low-pause mark runs, an idle worker marks (gc_inc.ail).
-            if hs(H_MARKING) != 0
+            # While a low-pause mark runs, an idle worker marks (gc_inc.ail). Not a worker the
+            # cap holds back from a queued task: it goes on to sleep counted idle, or the
+            # workers would all spin here counted running and none take the task (a parked
+            # waiter leaves the pool one thread over its cap, #2517).
+            if hs(H_MARKING) != 0 and rec == 0
                 unlock(p + P_LOCK)
                 if gc_inc_help(p + P_HEAD)
                     continue
