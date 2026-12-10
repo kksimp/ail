@@ -19,27 +19,40 @@ fn kdh_hash(hl int, src int, n int, out int)
         hash_sha512_raw(src, n, full, false)
         copy_bytes(out, full, 48)
 
-## HMAC (RFC 2104) with the hash of output length `hl` (block 64 or 128).
+## HMAC (RFC 2104) with the hash of output length `hl` (block 64 or 128). One buffer holds the key block, the
+## inner and outer messages, the inner digest and, for SHA-384, the hash's scratch, and SHA-384's round
+## constants are made once for its three hashes (#2428: a handshake makes dozens of these).
 fn kdh_hmac(hl int, key int, kn int, msg int, mn int, out int)
     bs := if hl == 32 then 64 else 128
-    block := alloc_raw(bs, KIND_BYTES)
+    inner := alloc_raw(3 * bs + mn + 1152, KIND_BYTES)
+    outer := inner + bs + mn
+    block := outer + bs + hl
+    digest := block + bs
+    sc := digest + 64
+    k := if hl == 32 then List[int]() else hash_sha512_k()
     for i in 0..bs / 8
         store64(block + 8 * i, 0)
     if kn > bs
-        kdh_hash(hl, key, kn, block)
+        kdh_hash_k(hl, key, kn, block, k, sc)
     else
         copy_bytes(block, key, kn)
-    inner := alloc_raw(bs + mn, KIND_BYTES)
-    for i in 0..bs
-        store8(inner + i, load8(block + i).bit_xor(54))
+    for i in 0..bs / 8
+        x := load64(block + 8 * i)
+        store64(inner + 8 * i, x.bit_xor(3906369333256140342))
+        store64(outer + 8 * i, x.bit_xor(6655295901103053916))
     copy_bytes(inner + bs, msg, mn)
-    digest := alloc_raw(hl, KIND_BYTES)
-    kdh_hash(hl, inner, bs + mn, digest)
-    outer := alloc_raw(bs + hl, KIND_BYTES)
-    for i in 0..bs
-        store8(outer + i, load8(block + i).bit_xor(92))
+    kdh_hash_k(hl, inner, bs + mn, digest, k, sc)
     copy_bytes(outer + bs, digest, hl)
-    kdh_hash(hl, outer, bs + hl, out)
+    kdh_hash_k(hl, outer, bs + hl, out, k, sc)
+
+## `kdh_hash` with SHA-384's constants `k` and a scratch `sc` of 1,024 bytes (`hash_sha512_run`'s 960 and the
+## 64-byte digest).
+fn kdh_hash_k(hl int, src int, n int, out int, k List[int], sc int)
+    if hl == 32
+        hash_sha256_raw(src, n, out)
+    else
+        hash_sha512_run(src, n, sc + 960, false, k, sc)
+        copy_bytes(out, sc + 960, 48)
 
 ## HKDF-Extract: the `hl`-byte pseudorandom key; an empty salt is `hl` zero bytes.
 fn kdh_extract(hl int, salt int, sn int, ikm int, ikn int, out int)
