@@ -37,6 +37,8 @@ new += 'GEMMF_MSL := "' + lit(read("gemmf.h")) + '"\n'
 new += 'GEMMX_MSL := "' + lit(read("gemmx.h")) + '"\n'
 # the stream form for a small batch (issue 2144): gemvst.h alone, its shape and tokens set by the defines in front
 new += 'GEMVST_MSL := "' + lit(read("gemvst.h")) + '"\n'
+# the sum of a split-K product's slabs (std.gpu.55): splitk.h alone
+new += 'SPLITK_MSL := "' + lit(read("splitk.h")) + '"\n'
 # the flash attention of prefill (std.gpu.55): flash.h alone, its head dimension and block set by the defines in front (public:
 # tests/cases/std_gpu_flash.ail translates it on every host)
 new += 'pub FLASH_MSL := "' + lit(read("flash.h")) + '"\n'

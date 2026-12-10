@@ -895,7 +895,19 @@ within the bound of `gemm_f_pipeline(dev, bt, true, true)`; its jobs are those o
 `gemm_k_job`. Where `coop_matrix()` is true (on CUDA from compute capability 7.5, `AIL_GPU_CUDA_COOP=0` off), a `Prefiller` whose weights' tile is half precision runs its products of more
 than 16 tokens this way (MLX and K-quant, the batched head too), with tiles of 64 tokens past 32 tokens, else 32
 (`AIL_GPU_GEMM_TILE` 32 or 64 sets it). tests/cases/std_gpu_gemmc.ail checks it against the dequantised product and
-`gemm_k_pipeline` (kksimp/ail#2508). `quant.gemm_x_pipeline(dev, g)` (Metal only, else a `GpuError`) and
+`gemm_k_pipeline` (kksimp/ail#2508). `quant.gemm_c_split(j, part, nsplit)` runs such a job split-K: `nsplit` copies of its grid
+(a kernel counts them from its threads), copy `ks` summing its share of the columns, whole steps of 32, into slab `ks` of
+`part` (`ntok * ostride` numbers a slab, the bias in slab 0); `quant.splitk_pipeline(dev)` and `quant.splitk_job(p, part, res,
+out, rows, ntok, ostride, obase, nsplit, has_res)` (`tools/gpu/msl/splitk.h`) add the slabs in slab order into the job's rows of
+`out`, plus `res` at the same index where `has_res`. One copy is the same bits as the job; more change only the order of the
+`float` sums. On Vulkan and CUDA a `Prefiller` splits each cooperative product (each K-quant part) whose tiles fill too few
+waves of the device: of 1 to 8 copies (each at least 8 steps) it takes the one of least estimated time, waves of
+`blocks * copies` tiles on `cores * resident` slots (`dev.cores()`, `dev.resident`; else 46 and 3 tiles of 64 tokens or 5
+of 32) at `1 / copies` of the steps plus about 4 steps a tile and 2 a copy for the sum, where it is at least 10% under one
+copy's; the residual of `o` and `down` is then added in the sum in place of the separate add. `AIL_GPU_SPLITK=0` never
+splits, `AIL_GPU_SPLITK=N` splits every cooperative product in N, `AIL_GPU_SPLITK_RES=0` keeps the separate add, and
+`AIL_GPU_GEMM_TILE=auto` weighs the tile of 32 tokens too (taken as 0.6 of the time of a tile of 64). tests/cases/std_gpu_splitk.ail
+checks the sum on every device and 1, 2, 3 and 5 copies against the whole product where `coop_matrix()`. `quant.gemm_x_pipeline(dev, g)` (Metal only, else a `GpuError`) and
 `quant.gemm_x_job(p, g, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, ostride, obase, offs)` are the MLX matrix's
 product in the tile shape of MLX's own quantized product (`tools/gpu/msl/gemmx.h`, an algorithm port of MLX's MIT-licensed
 `affine_qmm_t`): a `quant.GemmX` `g` of `bm` tokens (32 or 64) by `bn` rows (32, 64 or 128) by `bk` columns a step (32 or 64,
@@ -1011,7 +1023,8 @@ Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `
 the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
 sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
-no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
+no MSL. `dev.cores()` is the device's multiprocessors on CUDA (`AIL_GPU_CORES` N sets it on any host; else 0) and
+`dev.resident(p, threads)` the threadgroups of `threads` of `p` a multiprocessor holds at once by the driver's occupancy (0 off CUDA). `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
 tests/cases/std_gpu_cuda.ail translates every kernel and, with a device, compares `block_u4i8` with the CPU. *(ADR 1494)*
 
 ```ail rules=std.gpu.58 norun

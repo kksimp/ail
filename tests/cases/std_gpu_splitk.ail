@@ -1,0 +1,181 @@
+## std.gpu.55: the split-K form of the cooperative product. On every device: `quant.splitk_job` adds `nsplit` slabs in slab
+## order into rows `obase ..` of a stacked output, with and without a residual, and leaves the other rows alone. Where
+## `dev.coop_matrix()` (Vulkan with `VK_KHR_cooperative_matrix`, or CUDA from compute capability 7.5): Q4_K, Q6_K and MLX
+## products run as 1, 2, 3 and 5 copies (`quant.gemm_c_split`) and summed, against the same product run whole: one copy is
+## the same bits, more within the float bound of a changed order. Prints `gpu splitk ok` on every host.
+use std.gpu
+use std.gpu.quant
+
+fn sums(dev gpu.Device) ! gpu.GpuError
+    rows := 37
+    ntok := 5
+    ostride := 50
+    obase := 9
+    nsplit := 3
+    slab := ntok * ostride
+    part := dev.buffer(4 * nsplit * slab)?
+    pv := [((i * 7) % 13).to_float() / 4.0 - 1.5 for i in 0..nsplit * slab]
+    part.write_f32(pv)
+    res := dev.buffer(4 * slab)?
+    rv := [((i * 5) % 11).to_float() / 8.0 for i in 0..slab]
+    res.write_f32(rv)
+    p := quant.splitk_pipeline(dev)?
+    for has_res in [false, true]
+        out := dev.buffer(4 * slab)?
+        out.write_f32([-9.0 for _i in 0..slab])
+        dev.run_all([quant.splitk_job(
+            p,
+            part,
+            res,
+            out,
+            rows,
+            ntok,
+            ostride,
+            obase,
+            nsplit,
+            has_res,
+        )])?
+        got := out.read_f32(slab)
+        for i in 0..slab
+            r := i % ostride
+            mut want := -9.0
+            if r >= obase and r < obase + rows
+                mut s := pv[i]
+                for k in 1..nsplit
+                    s += pv[i + k * slab]
+                want = if has_res then rv[i] + s else s
+            assert(
+                (got[i] - want).abs() <= 0.000001,
+                "std.gpu.55: split-K sum (res {has_res}) element {i}: {got[i]}, want {want}",
+            )
+
+## `n` bytes from a simple generator, for the weights.
+fn noise(n int, seed int) List[int]
+    mut s := seed
+    mut out := List[int]()
+    for _ in 0..n
+        s = (s * 1103515245 + 12345) % 2147483648
+        out.push(s.shr(16).bit_and(255))
+    out
+
+## The product `j` (writing `out`) whole and in `nsplit` copies, the copies summed into `out` again.
+fn split_run(
+    dev gpu.Device,
+    j gpu.Job,
+    out gpu.Buffer,
+    n int,
+    nsplit int,
+    ntok int,
+    ostride int,
+    obase int,
+    rows int,
+) List[float] ! gpu.GpuError
+    part := dev.buffer(4 * nsplit * ntok * ostride)?
+    out.write_f32([0.0 for _i in 0..n])
+    dev.run_all([quant.gemm_c_split(j, part, nsplit), quant.splitk_job(
+        quant.splitk_pipeline(dev)?,
+        part,
+        part,
+        out,
+        rows,
+        ntok,
+        ostride,
+        obase,
+        nsplit,
+        false,
+    )])?
+    out.read_f32(n)
+
+fn products(dev gpu.Device) ! gpu.GpuError
+    rows := 100
+    cols := 1024
+    ostride := 128
+    obase := 14
+    ntok := 70
+    mut xv := List[float]()
+    for t in 0..ntok
+        for c in 0..cols
+            xv.push(((t * 11 + c * 7) % 23).to_float() / 11.0 - 1.0)
+    x := dev.buffer(4 * ntok * cols)?
+    x.write_f32(xv)
+    bias := dev.buffer(4 * ostride)?
+    bias.write_f32([(r % 5).to_float() for r in 0..ostride])
+    n := ntok * ostride
+    for fmt in [4, 6, 0]
+        mut wb := List[int]()
+        for r in 0..rows
+            if fmt == 0
+                wb.extend(noise(cols / 2, r * 29 + 3))
+            else
+                for blk in 0..cols / 256
+                    seed := r * 31 + blk
+                    if fmt == 4
+                        wb.extend([0x00, 0x2C, 0x00, 0x28])
+                        wb.extend(noise(140, seed))
+                    else
+                        wb.extend(noise(192, seed))
+                        wb.extend([(b % 16 + 248) % 256 for b in noise(16, seed + 1)])
+                        wb.extend([0x00, 0x20])
+        w := dev.upload(bytes.from_list([b.to_u8() for b in wb]))?
+        group := 64
+        sc := dev.upload(bytes.from_list([
+            (if i % 2 == 0 then 0 else 0x2C).to_u8()
+            for i in 0..2 * rows * cols / group
+        ]))?
+        bi := dev.upload(bytes.from_list([
+            (if i % 2 == 0 then 0 else 0xB0).to_u8()
+            for i in 0..2 * rows * cols / group
+        ]))?
+        for bt in [32, 64]
+            p := quant.gemm_c_pipeline(dev, fmt, bt)?
+            out := dev.buffer(4 * n)?
+            j := if fmt
+                == 0 then quant.gemm_f_job_shape(
+                    p,
+                    w,
+                    sc,
+                    bi,
+                    x,
+                    bias,
+                    out,
+                    rows,
+                    cols,
+                    ntok,
+                    group,
+                    0,
+                    true,
+                    bt,
+                    64,
+                    ostride,
+                    obase,
+                    [],
+                ) else quant.gemm_k_job(p, w, x, bias, out, rows, cols, ntok, true, bt, ostride, obase, [])
+            out.write_f32([0.0 for _i in 0..n])
+            dev.run_all([j])?
+            whole := out.read_f32(n)
+            mut top := 0.0
+            for v in whole
+                top = top.max(v.abs())
+            for nsplit in [1, 2, 3, 5]
+                got := split_run(dev, j, out, n, nsplit, ntok, ostride, obase, rows)?
+                for i in 0..n
+                    r := i % ostride
+                    inside := r >= obase and r < obase + rows
+                    ok := if not inside then got[i]
+                        == 0.0 elif nsplit
+                        == 1 then got[i]
+                        == whole[i] else (got[i] - whole[i]).abs()
+                        <= 0.00001 * top + 0.000001
+                    assert(
+                        ok,
+                        "std.gpu.55: split-K format {fmt} tile {bt} copies {nsplit} element {i}: {got[i]}, whole {whole[i]}",
+                    )
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu splitk ok")
+        return
+    sums(dev)?
+    if dev.coop_matrix()
+        products(dev)?
+    print("gpu splitk ok")
