@@ -232,6 +232,11 @@ fn p2_hmac_step(key int, v int, b int, x int, h1 int, buf int, out int)
 ## The 64-byte signature `r || s` of the `mn` bytes at `m` with the secret at
 ## `sp` (1 <= x < n), at `out`. The nonce is RFC 6979's (section 3.2).
 fn ecdsa_p256_sign_raw(out int, sp int, m int, mn int)
+    ecdsa_p256_sign_tab(out, sp, m, mn, 0)
+
+## `ecdsa_p256_sign_raw` with the base point table `tab` of `p2w_base_table` (a TLS server keeps one with its
+## key), or 0 for none.
+fn ecdsa_p256_sign_tab(out int, sp int, m int, mn int, tab int)
     n := sig_big_hex(sig_curve_n(0), P2_K)
     h1 := alloc_raw(32, KIND_BYTES)
     hash_sha256_raw(m, mn, h1)
@@ -257,7 +262,7 @@ fn ecdsa_p256_sign_raw(out int, sp int, m int, mn int)
         p2_hmac_step(kk, vv, -1, 0, 0, buf, vv)
         kv := tbig_from_be(vv, 32, P2_K)
         if not tbig_is_zero(kv) and tbig_cmp(kv, n) < 0
-            pt := p2_mul_base(f, kv)
+            pt := if tab != 0 then p2w_mul_base_tab(tab, kv) else p2_mul_base(f, kv)
             mut r := pt[0]
             if tbig_cmp(r, n) >= 0
                 r = tbig_sub(r, n)

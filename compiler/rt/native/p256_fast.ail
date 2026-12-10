@@ -265,17 +265,13 @@ fn p2w_mul_pt(s List[int], px List[int], py List[int]) List[List[int]]
         p2w_point_dbl(c, r0, r0)
         p2w_point_dbl(c, r0, r0)
         p2w_point_dbl(c, r0, r0)
-        d := p2_digit(s, i)
-        for k in 0..12
-            store64(a0 + 8 * k, 0)
-        for j in 0..16
-            # All ones when j == d: (j xor d) - 1 is negative only for 0.
-            m := 0 - (j.bit_xor(d) - 1).shr(63).bit_and(1)
-            e := tb + 96 * j
-            for k in 0..12
-                store64(a0 + 8 * k, load64(a0 + 8 * k).bit_or(m.bit_and(load64(e + 8 * k))))
+        p2w_pick(a0, tb, p2_digit(s, i))
         p2w_point_add(c, r0, r0, a0)
         i -= 4
+    p2w_affine(c, r0)
+
+## The projective point at `r0` as plain affine `[x, y]`, or an empty list for the point at infinity.
+fn p2w_affine(c int, r0 int) List[List[int]]
     z := r0 + 64
     if load64(z).bit_or(load64(z + 8)).bit_or(load64(z + 16)).bit_or(load64(z + 24)) == 0
         return List[List[int]]()
@@ -336,3 +332,57 @@ fn p2n_sign_s(k List[int], r List[int], x List[int], z List[int]) List[int]
     p2n_mul(e, e, zm)
     p2n_mul(e, e, one)
     p2w_unpack(e)
+
+## The table of `j * 16^i * G` for the base point G, `i` in 0..64 and `j` in 0..16, as 1024 projective points of
+## three elements (96 KB): `p2w_mul_base_tab` adds one entry per 4-bit digit of the scalar and doubles nothing.
+## It costs about a quarter of one `p2w_mul_pt`, so it is made once per key (tls_keys.ail), not per signature.
+fn p2w_base_table() int
+    c := p2w_ctx()
+    rr := p2w_el(c, P2W_RR)
+    g := p2w_el(c, P2W_R1)
+    p2w_pack(g, sig_big_hex(sig_curve_gx(0), P2_K))
+    p2w_mul(g, g, rr)
+    p2w_pack(g + 32, sig_big_hex(sig_curve_gy(0), P2_K))
+    p2w_mul(g + 32, g + 32, rr)
+    p2w_copy(g + 64, p2w_el(c, P2W_ONE))
+    tb := alloc_raw(96 * 1024, KIND_BYTES)
+    for i in 0..64
+        row := tb + 96 * 16 * i
+        for k in 0..12
+            store64(row + 8 * k, 0)
+        p2w_copy(row + 32, p2w_el(c, P2W_ONE))
+        for k in 0..12
+            store64(row + 96 + 8 * k, load64(g + 8 * k))
+        for j in 2..16
+            if j % 2 == 0
+                p2w_point_dbl(c, row + 96 * j, row + 96 * (j / 2))
+            else
+                p2w_point_add(c, row + 96 * j, row + 96 * (j - 1), g)
+        # g = 16 * g for the next row.
+        p2w_point_dbl(c, g, row + 96 * 8)
+    tb
+
+## `s * G` for the plain scalar `s` (limbs) from the table `tb` of `p2w_base_table`, as plain `[x, y]` (empty for
+## the point at infinity): 64 complete additions of entries read by masks over each row, the same steps and memory
+## for every scalar.
+fn p2w_mul_base_tab(tb int, s List[int]) List[List[int]]
+    c := p2w_ctx()
+    r0 := p2w_el(c, P2W_R0)
+    a0 := p2w_el(c, P2W_A0)
+    p2w_copy(r0 + 32, p2w_el(c, P2W_ONE))
+    for i in 0..64
+        d := p2_digit(s, 4 * i)
+        p2w_pick(a0, tb + 96 * 16 * i, d)
+        p2w_point_add(c, r0, r0, a0)
+    p2w_affine(c, r0)
+
+## The entry `d` of the 16 points at `row` into `d0`, by masks over all 16.
+fn p2w_pick(d0 int, row int, d int)
+    for k in 0..12
+        store64(d0 + 8 * k, 0)
+    for j in 0..16
+        # All ones when j == d: (j xor d) - 1 is negative only for 0.
+        m := 0 - (j.bit_xor(d) - 1).shr(63).bit_and(1)
+        e := row + 96 * j
+        for k in 0..12
+            store64(d0 + 8 * k, load64(d0 + 8 * k).bit_or(m.bit_and(load64(e + 8 * k))))

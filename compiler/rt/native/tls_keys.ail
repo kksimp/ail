@@ -30,7 +30,10 @@ TK_OCSP := 80
 TK_OCSPN := 88
 TK_CERTS := 96
 TK_CERTSN := 104
-TK_BYTES := 112
+# A P-256 key's table of multiples of the base point (`p2w_base_table`, #2428), made once when the key is
+# read, so each handshake's signature adds 64 entries and doubles nothing; 0 for an RSA key.
+TK_P256T := 112
+TK_BYTES := 120
 
 # Key types (`TK_KT`).
 TK_RSA := 1
@@ -296,6 +299,7 @@ fn tk_sec1(cfg int, p int, a int, n int) str
     store64(words + 8, 32)
     store_wb_put(cfg + TK_KDER, dk)
     store64(cfg + TK_KT, TK_P256)
+    store_wb_put(cfg + TK_P256T, p2w_base_table())
     ""
 
 ## The significant bits of the big-endian number of `n` bytes at `p`.
@@ -360,7 +364,7 @@ fn tk_sign(cfg int, scheme int, msg int, mn int, out int) int
     if load64(cfg + TK_KT) == TK_P256
         # p256_sign.ail: SHA-256 and an RFC 6979 nonce, constant time.
         rs := alloc_raw(72, KIND_BYTES)
-        ecdsa_p256_sign_raw(rs, load64(words), msg, mn)
+        ecdsa_p256_sign_tab(rs, load64(words), msg, mn, load64(cfg + TK_P256T))
         return tk_ecdsa_der(rs, out)
     alg := scheme - 2052
     tk_rsa_pss_sign(words, alg, msg, mn, out)
