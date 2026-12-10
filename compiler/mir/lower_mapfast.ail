@@ -42,6 +42,11 @@ fn Lower.word_at(mut self, base int, off int) int
         return self.rawop("load64", [base], Ty.Int)
     self.rawop("load64", [op("add", [base, konst(off, Ty.Int)], Ty.Int)], Ty.Int)
 
+## `v` as an address: the table's key cache words hold a key object and an entry, which a running mark of a
+## low-pause build must see when they are overwritten (mem.gc.11; kksimp/ail#2454).
+fn Lower.as_addr(mut self, v int) int
+    op("copy", [v], Ty.Ptr(Ty.Int))
+
 fn Lower.put_word(mut self, base int, off int, v int)
     self.rawop("store64", [op("add", [base, konst(off, Ty.Int)], Ty.Int), v], Ty.Unit)
 
@@ -162,7 +167,7 @@ fn Lower.map_entry_word(mut self, m int, k0 int, keep bool) int
     cur = hit
     if keep
         self.put_word(table, 72, k)
-        self.put_word(table, 80, e_hit)
+        self.put_word(table, 80, self.as_addr(e_hit))
     jump(join, [e_hit])
     seal(slow)
     cur = slow
@@ -198,8 +203,8 @@ fn Lower.map_entry_str(mut self, m int, k0 int, keep bool) int
     seal(hit)
     cur = hit
     if keep
-        self.put_word(table, 72, k)
-        self.put_word(table, 80, e)
+        self.put_word(table, 72, self.as_addr(k))
+        self.put_word(table, 80, self.as_addr(e))
     jump(join, [e])
     seal(slow)
     cur = slow
