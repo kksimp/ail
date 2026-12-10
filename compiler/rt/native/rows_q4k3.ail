@@ -63,12 +63,19 @@ fn rows_q4k_lanes(
     if rq4k_ok(planes, tw)
         rows_q4kf(ys, str_addr(w) + 16 + wo, xt, load64(list_addr(sx) + 16), nb, k, tw, r0, r1)
         return
-    step := (ROWS_CHUNK / (2 * tw * nb)).max(1).min(rows)
+    # ARM64 with `smmla`: the activations laid out once for the call (rows_q4kmm.ail), an even number of rows a chunk.
+    mm := mq4k_mm_ok()
+    mut step := (ROWS_CHUNK / (2 * tw * nb)).max(1)
+    if mm
+        step = (step + 1) / 2 * 2
+    step = step.min(rows)
     kp := (k + 3) / 4 * 4
-    # 128 bytes of `blk`, 32 of the join's words, the padded scales and scratch row, then the sums of a chunk.
+    # 128 bytes of `blk`, 32 of the join's words, the padded scales and scratch row, then the sums of a chunk (and the
+    # `smmla` layout).
     pad := 160
     so := pad + (8 * kp * (nb + 1) + 63) / 64 * 64
-    need := so + 16 * tw * nb * step
+    xo := so + 16 * tw * nb * step
+    need := xo + (if mm then mq4k_mm_bytes(nb, tw) else 0)
     mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
@@ -79,12 +86,17 @@ fn rows_q4k_lanes(
     sums := base + so
     x := str_addr(xt) + 16
     wp := str_addr(w) + 16 + wo
+    xr := base + xo
+    if mm
+        vec_mq4k_mmx(x, xr, nb, tw)
     mut a := r0
     while a < r1
         b := r1.min(a + step)
         p := wp + 144 * nb * a
         # `block_q4_k`'s kernel of the CPU (bmq_run, kind 2, two or more lanes) into the scratch.
-        if dp_z()
+        if mm
+            vec_mq4k_mm(p, xr, sums, nb, b - a, tw)
+        elif dp_z()
             vec_mq4k_dz(p, x, sums, nb, b - a, tw)
         elif dp_ok()
             vec_mq4k_dp(p, x, sums, nb, b - a, tw)
