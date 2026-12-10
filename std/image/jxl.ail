@@ -2219,6 +2219,8 @@ struct FrameHdr
     jup List[int]
     # Each extra channel's upsampling factor.
     ecups List[int]
+    # The noise seed (K.5): shown frames so far, and frames since the last shown one.
+    nseed int
 
 fn read_blending(mut b Br, nextra int, full bool) List[int]
     mode := b.u32(0, 0, 0, 1, 0, 2, 2, 3)
@@ -2266,6 +2268,7 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
         shifts: [],
         jup: [0, 0, 0],
         ecups: [],
+        nseed: 0,
     )
     nextra := m.extras.len()
     for _ in 0..nextra
@@ -2630,8 +2633,8 @@ fn decode_frame(
     nlg := lgx * lgy
     ntoc := if ng == 1 and f.npasses == 1 then 1 else 2 + nlg + ng * f.npasses
     toc := read_toc(mut b, ntoc, logtab)?
-    if (f.flags & 17) != 0
-        return bad(JxlKind.Unsupported, "splines or noise")
+    if (f.flags & 17) != 0 and (f.ycc or not m.xyb)
+        return bad(JxlKind.Unsupported, "splines or noise on a frame that is not XYB")
     if not f.modular
         dv := decode_vardct(mut b, f, m, logtab, toc, ntoc == 1, fw, fh, xrefs)?
         b.pos = toc.end * 8
@@ -2643,6 +2646,8 @@ fn decode_frame(
     mut patches := List[int]()
     if (f.flags & 2) != 0
         patches = read_patches(mut s, m, logtab)?
+    sp := if (f.flags & 16) != 0 then read_splines(mut s, f.cw * f.ch, logtab)? else no_splines()
+    nlut := read_noise(mut s, f)
     mut mlf := [0.03125, 0.25, 0.5]
     if not s.flag()
         mlf = [s.f16(), s.f16(), s.f16()]
@@ -2819,6 +2824,7 @@ fn decode_frame(
         if patches.len() > 0
             add_patches(mut xyb, fw, fh, patches, m.extras.len(), xrefs)?
             add_patches_int(mut chans, 3, false, fw, fh, patches, m.extras.len(), xrefs)?
+        draw_features(mut xyb, fw, fh, f, sp, nlut, 0.0, 1.0)?
         # Upsampling (K.2) before the colour transform, as on a VarDCT frame.
         mut ow := fw
         mut oh := fh
@@ -2832,6 +2838,8 @@ fn decode_frame(
             ups := upsample_extras(m, f, chans[3..], ow, oh)
             chans = chans[0..3]
             chans.extend(ups)
+        if nlut.len() > 0
+            add_noise(mut xyb, ow, oh, 128 << f.gshift, f.nseed, nlut, 0.0, 1.0)
         # A shown lossy modular frame: its XYB samples to RGB, as for VarDCT.
         if f.kind == 0 or f.kind == 3
             check_enums(m)?
@@ -4954,6 +4962,8 @@ fn decode_vardct(
     mut patches := List[int]()
     if (f.flags & 2) != 0
         patches = read_patches(mut s, m, logtab)?
+    sp := if (f.flags & 16) != 0 then read_splines(mut s, f.cw * f.ch, logtab)? else no_splines()
+    nlut := read_noise(mut s, f)
     mut mlf := [0.03125, 0.25, 0.5]
     if not s.flag()
         mlf = [s.f16(), s.f16(), s.f16()]
@@ -5266,6 +5276,7 @@ fn decode_vardct(
         out = epf(out, fw, fh, f.epf, epf_inv(v.sharp, v.qf, gs), bw)
     if patches.len() > 0
         add_patches(mut out, fw, fh, patches, m.extras.len(), xrefs)?
+    draw_features(mut out, fw, fh, f, sp, nlut, base_x, base_b)?
     mut ow := fw
     mut oh := fh
     if f.ups > 1
@@ -5279,6 +5290,8 @@ fn decode_vardct(
         u1 := upsample(p1, fw, fh, f.ups, wt, ow, oh)
         u2 := upsample(p2, fw, fh, f.ups, wt, ow, oh)
         out = [u0, u1, u2]
+    if nlut.len() > 0
+        add_noise(mut out, ow, oh, 128 << f.gshift, f.nseed, nlut, base_x, base_b)
     if not f.ycc and whole_rgba8(f, m)
         return Decoded(
             chans: [],
@@ -6441,11 +6454,19 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
         xrefs.push(List[List[float]]())
         k += 1
     mut guard := 0
+    mut nshown := 0
+    mut nhidden := 0
     while true
         guard += 1
         if guard > 100000
             return bad(JxlKind.Unsupported, "more than 100000 frames")
-        f := read_frame_header(mut b, m, cw, chh)
+        mut f := read_frame_header(mut b, m, cw, chh)
+        if (f.kind == 0 or f.kind == 3) and (f.is_last or f.duration != 0)
+            nshown += 1
+            nhidden = 0
+        else
+            nhidden += 1
+        f.nseed = (nshown << 32) + nhidden
         if b.over
             return bad(JxlKind.Truncated, "the data ends inside a frame header")
         dc := decode_frame(mut b, f, m, logtab, xrefs)?
@@ -6811,3 +6832,388 @@ UP8 := [
     -0.0207034,
     -0.0045821,
 ]
+
+# ---------------------------------------------------------------- Splines and noise (18181-1 K.4, K.5)
+# Ported from jxl-oxide (ADR 1557); checked against libjxl's decoder (std.jxl.7).
+
+# The quantized splines of a frame: `qa` the quantization adjustment; per spline its
+# control points (x, y pairs) and 128 coefficients (32 each for X, Y, B and sigma).
+struct Splines
+    qa int
+    pts List[List[int]]
+    dct List[List[int]]
+
+fn no_splines() Splines
+    Splines(qa: 0, pts: List[List[int]](), dct: List[List[int]]())
+
+fn read_splines(mut b Br, npix int, logtab List[int]) Splines ! JxlError
+    code := read_code(mut b, 6, logtab)?
+    mut r := reader(b, code, 0)
+    n := r.read(2)?
+    if n >= (1 << 24).min(npix / 4)
+        return bad(JxlKind.BadStream, "{n + 1} splines in a frame of {npix} pixels")
+    mut sx := [r.read(1)?]
+    mut sy := [r.read(1)?]
+    mut i := 1
+    while i <= n
+        sx.push(sx[i - 1] + unpack_signed(r.read(1)?))
+        sy.push(sy[i - 1] + unpack_signed(r.read(1)?))
+        i += 1
+    qa := unpack_signed(r.read(0)?)
+    mut sp := Splines(qa: qa, pts: List[List[int]](), dct: List[List[int]]())
+    mut acc := 0
+    i = 0
+    while i <= n
+        np := r.read(3)?
+        acc += np
+        if acc > (1 << 20).min(npix / 2)
+            return bad(JxlKind.BadStream, "{acc} spline control points in a frame of {npix} pixels")
+        mut x := sx[i]
+        mut y := sy[i]
+        mut dx := 0
+        mut dy := 0
+        mut pts := [x, y]
+        mut j := 0
+        while j < np
+            dx += unpack_signed(r.read(4)?)
+            dy += unpack_signed(r.read(4)?)
+            if dx == 0 and dy == 0
+                return bad(JxlKind.BadStream, "two spline control points at the same place")
+            x += dx
+            y += dy
+            pts.push(x)
+            pts.push(y)
+            j += 1
+        mut d := List[int]()
+        for _ in 0..128
+            d.push(unpack_signed(r.read(5)?))
+        sp.pts.push(pts)
+        sp.dct.push(d)
+        i += 1
+    r.check_end()?
+    b = r.b
+    sp
+
+# The level-10 bound on the splines' estimated drawing area (18181-2 profile limits).
+fn check_spline_area(sp Splines, bx float, bb float, npix int) ! JxlError
+    cx := bx.abs().ceil().to_int()
+    cb := bb.abs().ceil().to_int()
+    mut total := 0
+    for k, d in sp.dct.enumerate()
+        mut col := [0, 0, 0]
+        for c in 0..3
+            for i in 0..32
+                col[c] += qa_ceil(d[c * 32 + i].abs(), sp.qa)
+        col[0] += cx * col[1]
+        col[2] += cb * col[1]
+        mut lc := 0
+        while (1 << lc) < 1 + col[0].max(col[1]).max(col[2])
+            lc += 1
+        mut wd := 0
+        for i in 0..32
+            wt := 1 + qa_ceil(d[96 + i].abs(), sp.qa)
+            wd += wt * wt * lc
+        p := sp.pts[k]
+        mut man := 0
+        mut j := 2
+        while j + 1 < p.len()
+            man += (p[j] - p[j - 2]).abs() + (p[j + 1] - p[j - 1]).abs()
+            j += 2
+        total = (total + wd * man).min(1 << 50)
+    if total > (1 << 42).min(1024 * npix + (1 << 32))
+        return bad(JxlKind.BadStream, "splines with an estimated area of {total}")
+
+fn qa_ceil(v int, qa int) int
+    if qa >= 0 then (8 * v + 7 + qa) / (8 + qa) else v + (v * -qa + 7) / 8
+
+# The centripetal Catmull-Rom curve through the control points, 16 points a segment.
+fn spline_curve(p List[float]) List[float]
+    n := p.len() / 2
+    if n == 1
+        return [p[0], p[1]]
+    mut e := [2.0 * p[0] - p[2], 2.0 * p[1] - p[3]]
+    e.extend(p)
+    e.push(2.0 * p[2 * n - 2] - p[2 * n - 4])
+    e.push(2.0 * p[2 * n - 1] - p[2 * n - 3])
+    mut out := List[float]()
+    mut i := 0
+    while i + 3 < e.len() / 2
+        px := [e[2 * i], e[2 * i + 2], e[2 * i + 4], e[2 * i + 6]]
+        py := [e[2 * i + 1], e[2 * i + 3], e[2 * i + 5], e[2 * i + 7]]
+        out.push(px[1])
+        out.push(py[1])
+        mut t := [0.0, 0.0, 0.0, 0.0]
+        for k in 1..4
+            ddx := px[k] - px[k - 1]
+            ddy := py[k] - py[k - 1]
+            t[k] = t[k - 1] + (ddx * ddx + ddy * ddy).pow(0.25)
+        for step in 1..16
+            kn := t[1] + (step.to_float() / 16.0) * (t[2] - t[1])
+            mut ax := [0.0, 0.0, 0.0]
+            mut ay := [0.0, 0.0, 0.0]
+            for k in 0..3
+                f := (kn - t[k]) / (t[k + 1] - t[k])
+                ax[k] = px[k] + (px[k + 1] - px[k]) * f
+                ay[k] = py[k] + (py[k + 1] - py[k]) * f
+            mut bxs := [0.0, 0.0]
+            mut bys := [0.0, 0.0]
+            for k in 0..2
+                f := (kn - t[k]) / (t[k + 2] - t[k])
+                bxs[k] = ax[k] + (ax[k + 1] - ax[k]) * f
+                bys[k] = ay[k] + (ay[k + 1] - ay[k]) * f
+            f := (kn - t[1]) / (t[2] - t[1])
+            out.push(bxs[0] + (bxs[1] - bxs[0]) * f)
+            out.push(bys[0] + (bys[1] - bys[0]) * f)
+        i += 1
+    out.push(p[2 * n - 2])
+    out.push(p[2 * n - 1])
+    out
+
+# Points along the curve one unit of arc length apart: x, y and the arc length each
+# stands for (1, the last one less).
+fn spline_samples(u List[float]) List[float]
+    n := u.len() / 2
+    mut cx := u[0]
+    mut cy := u[1]
+    mut out := [cx, cy, 1.0]
+    mut next := 0
+    while next < n
+        mut prx := cx
+        mut pry := cy
+        mut arc := 0.0
+        while true
+            if next >= n
+                out.push(prx)
+                out.push(pry)
+                out.push(arc)
+                break
+            nx := u[2 * next]
+            ny := u[2 * next + 1]
+            to := ((nx - prx) * (nx - prx) + (ny - pry) * (ny - pry)).sqrt()
+            if arc + to >= 1.0
+                f := (1.0 - arc) / to
+                cx = prx + (nx - prx) * f
+                cy = pry + (ny - pry) * f
+                out.push(cx)
+                out.push(cy)
+                out.push(1.0)
+                break
+            arc += to
+            prx = nx
+            pry = ny
+            next += 1
+    out
+
+fn cont_idct(d List[float], o int, t float) float
+    mut res := d[o]
+    for i in 1..32
+        th := i.to_float() * (float.PI / 32.0) * (t + 0.5)
+        res += 2.0.sqrt() * d[o + i] * th.cos()
+    res
+
+# The error function to about 7e-4 (the approximation libjxl's splines use).
+fn spline_erf(x float) float
+    ax := x.abs()
+    d1 := ax * 0.0777394369 + 0.000205260015
+    d2 := d1 * ax + 0.232120216
+    d3 := d2 * ax + 0.277820801
+    d4 := d3 * ax + 1.0
+    d5 := d4 * d4
+    inv := 1.0 / d5
+    res := 1.0 - inv * inv
+    if x < 0.0 then -res else res
+
+# Adds each spline to the X, Y and B planes (`w` x `h`): Gaussian strokes whose colour
+# and width vary along the curve as the inverse DCT of its coefficients.
+fn draw_splines(mut img List[List[float]], w int, h int, sp Splines, bx float, bb float)
+    qa := sp.qa.to_float()
+    inv_qa := if qa >= 0.0 then 1.0 / (1.0 + qa / 8.0) else 1.0 - qa / 8.0
+    wts := [0.0042, 0.075, 0.07, 0.3333]
+    for k, q in sp.dct.enumerate()
+        mut d := List[float]()
+        for c in 0..4
+            for i in 0..32
+                d.push(q[c * 32 + i].to_float() * wts[c] * inv_qa)
+        for i in 0..32
+            d[i] = d[i] + bx * d[32 + i]
+            d[64 + i] = d[64 + i] + bb * d[32 + i]
+        mut p := List[float]()
+        for v in sp.pts[k]
+            p.push(v.to_float())
+        s := spline_samples(spline_curve(p))
+        ns := s.len() / 3
+        alen := (ns - 2).to_float() + s[s.len() - 1]
+        for i in 0..ns
+            ptx := s[3 * i]
+            pty := s[3 * i + 1]
+            al := s[3 * i + 2]
+            t := 31.0 * (i.to_float() / alen).min(1.0)
+            sigma := cont_idct(d, 96, t)
+            inv_sigma := 1.0 / sigma
+            vals := [cont_idct(d, 0, t) * al, cont_idct(d, 32, t) * al, cont_idct(d, 64, t) * al]
+            maxc := (0.01 * al).max(vals[0].abs()).max(vals[1].abs()).max(vals[2].abs())
+            maxd := (2.0 * (10.0.ln() * 3.0 + maxc.ln())).sqrt() * sigma.abs()
+            if not maxd.is_finite()
+                continue
+            x0 := (ptx - maxd + 0.5).floor().max(0.0).min(w.to_float()).to_int()
+            x1 := (ptx + maxd + 1.5).floor().max(0.0).min(w.to_float()).to_int()
+            y0 := (pty - maxd + 0.5).floor().max(0.0).min(h.to_float()).to_int()
+            y1 := (pty + maxd + 1.5).floor().max(0.0).min(h.to_float()).to_int()
+            for c in 0..3
+                mut y := y0
+                while y < y1
+                    mut x := x0
+                    while x < x1
+                        ddx := x.to_float() - ptx
+                        ddy := y.to_float() - pty
+                        dist := (ddx * ddx + ddy * ddy).sqrt()
+                        fa := spline_erf((0.5 * dist + 0.35355338) * inv_sigma) -
+                            spline_erf((0.5 * dist - 0.35355338) * inv_sigma)
+                        img[c][y * w + x] = img[c][y * w + x] + 0.25 * vals[c] * sigma * fa * fa
+                        x += 1
+                    y += 1
+
+# Logical shift right of a 64-bit pattern held in an int.
+fn shr64(x int, k int) int
+    if k == 0 then x else (x >> k) & ((1 << (64 - k)) - 1)
+
+fn split_mix(z0 int) int
+    mut z := z0
+    z = (z ^ shr64(z, 30)).wrapping_mul(-4658895280553007687)
+    z = (z ^ shr64(z, 27)).wrapping_mul(-7723592293110705685)
+    z ^ shr64(z, 31)
+
+# The noise of one group (K.5): XorShift128+ in 8 lanes seeded from the frame counts
+# (`seed0`) and the group's corner; per channel `h` rows of `w` samples in 1..2.
+fn noise_group(w int, h int, seed0 int, seed1 int) List[List[float]]
+    golden := -7046029254386353131
+    mut s0 := [split_mix(seed0.wrapping_add(golden))]
+    mut s1 := [split_mix(seed1.wrapping_add(golden))]
+    for i in 1..8
+        s0.push(split_mix(s0[i - 1]))
+        s1.push(split_mix(s1[i - 1]))
+    wn := cdiv(w, 16)
+    mut out := List[List[float]]()
+    for _ in 0..3
+        mut d := List[float]()
+        d.reserve(w * h)
+        mut y := 0
+        while y < h
+            mut x := 0
+            mut it := 0
+            while it < wn
+                mut lanes := List[int]()
+                for i in 0..8
+                    mut a := s0[i]
+                    bq := s1[i]
+                    lanes.push(a.wrapping_add(bq))
+                    s0[i] = bq
+                    a = a ^ (a << 23)
+                    s1[i] = a ^ (bq ^ shr64(a, 18) ^ shr64(bq, 5))
+                for v in lanes
+                    for half in [v & 4294967295, shr64(v, 32)]
+                        if x < w
+                            d.push(1.0 + (half >> 9).to_float() / 8388608.0)
+                        x += 1
+                it += 1
+            y += 1
+        out.push(d)
+    out
+
+# The frame's noise planes (`w` x `h`): each group's random samples, then a 5x5
+# high-pass filter over the whole frame with mirrored edges.
+fn noise_planes(w int, h int, gd int, seed0 int) List[List[float]]
+    mut raw := [zerosf(w * h), zerosf(w * h), zerosf(w * h)]
+    mut gy := 0
+    while gy < h
+        mut gx := 0
+        while gx < w
+            gw := gd.min(w - gx)
+            gh := gd.min(h - gy)
+            g := noise_group(gw, gh, seed0, (gx << 32) + gy)
+            for c in 0..3
+                mut y := 0
+                while y < gh
+                    mut x := 0
+                    while x < gw
+                        raw[c][(gy + y) * w + gx + x] = g[c][y * gw + x]
+                        x += 1
+                    y += 1
+            gx += gd
+        gy += gd
+    [noise_conv(raw[c], w, h) par for c in 0..3]
+
+fn noise_conv(a List[float], w int, h int) List[float]
+    mut out := zerosf(w * h)
+    mut y := 0
+    while y < h
+        mut x := 0
+        while x < w
+            mut sum := 0.0
+            for dy in -2..3
+                yy := mirror(y + dy, h)
+                for dx in -2..3
+                    sum += a[yy * w + mirror(x + dx, w)] * 0.16
+            out[y * w + x] = sum - a[y * w + x] * 4.0
+            x += 1
+        y += 1
+    out
+
+# Adds the noise to the X, Y and B planes, its strength from the LUT at the sample's
+# intensity (K.5).
+fn add_noise(
+    mut img List[List[float]],
+    w int,
+    h int,
+    gd int,
+    seed0 int,
+    lut List[float],
+    bx float,
+    bb float,
+)
+    nz := noise_planes(w, h, gd, seed0)
+    mut l := lut
+    l.push(lut[7])
+    mut i := 0
+    while i < w * h
+        gx := img[0][i]
+        gy := img[1][i]
+        sx := (3.0 * (gx + gy)).max(0.0)
+        sy := (3.0 * (gy - gx)).max(0.0)
+        xi := sx.floor().to_int().min(7)
+        yi := sy.floor().to_int().min(7)
+        fx := sx - xi.to_float()
+        fy := sy - yi.to_float()
+        lx := (l[xi + 1] - l[xi]) * fx + l[xi]
+        ly := (l[yi + 1] - l[yi]) * fy + l[yi]
+        nx := 0.22 * lx * (0.0078125 * nz[0][i] + 0.9921875 * nz[2][i])
+        ny := 0.22 * ly * (0.0078125 * nz[1][i] + 0.9921875 * nz[2][i])
+        img[0][i] = gx + bx * (nx + ny) + nx - ny
+        img[1][i] = gy + nx + ny
+        img[2][i] = img[2][i] + bb * (nx + ny)
+        i += 1
+
+fn read_noise(mut b Br, f FrameHdr) List[float]
+    mut lut := List[float]()
+    if (f.flags & 1) != 0
+        for _ in 0..8
+            lut.push(b.u(10).to_float() / 1024.0)
+    lut
+
+# Splines on the XYB planes after patches (K.4); the noise comes after upsampling.
+fn draw_features(
+    mut img List[List[float]],
+    w int,
+    h int,
+    f FrameHdr,
+    sp Splines,
+    nlut List[float],
+    bx float,
+    bb float,
+) ! JxlError
+    if sp.dct.len() == 0
+        return
+    if f.ups > 1
+        return bad(JxlKind.Unsupported, "splines on an upsampled frame")
+    check_spline_area(sp, bx, bb, f.cw * f.ch)?
+    draw_splines(mut img, w, h, sp, bx, bb)
