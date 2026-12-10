@@ -4,7 +4,8 @@
 # the deletion barrier must hand that block to the mark: the copy of the old list
 # made just before (a new block, born marked and never scanned) points at its
 # elements, which only the old block led to. `AIL_GC_VERIFY=snapshot` fails
-# without the barrier (tools/stress/gc_lowpause.sh). Each check prints 0.
+# without the barrier (tools/stress/gc_lowpause.sh). A `mut` list or map parameter
+# given a new value copies its header the same way. Each check prints 0.
 
 struct Item
     id int
@@ -28,6 +29,18 @@ fn items(n int, base int) List[Item]
     for i in 0..n
         xs.push(Item(id: base + i, name: "item {base + i}"))
     xs
+
+fn table(n int, base int) Map[int, Item]
+    mut m := Map[int, Item]()
+    for i in 0..n
+        m[i] = Item(id: base + i, name: "item {base + i}")
+    m
+
+fn refill(mut xs List[Item], base int)
+    xs = items(8, base)
+
+fn retable(mut m Map[int, Item], base int)
+    m = table(8, base)
 
 fn wrong(xs List[Item]) int
     mut bad := 0
@@ -83,4 +96,29 @@ fn main()
     for h in heads
         bad2 += wrong(h)
     print(bad2)
+    # A `mut` list or map parameter given a new value.
+    mut lists := List[List[Item]]()
+    mut maps := List[Map[int, Item]]()
+    for j in 0..2000
+        lists.push(items(8, j * 100000))
+        maps.push(table(8, j * 100000))
+    mut olds := List[List[Item]]()
+    mut bad3 := 0
+    for round in 1..100000
+        j := (round * 7919) % 2000
+        old := lists[j]
+        refill(mut lists[j], round * 100000 + j)
+        mut fromm := List[Item]()
+        for k in 0..8
+            fromm.push(maps[j][k])
+        retable(mut maps[j], round * 100000 + j)
+        junk += churn(round)
+        bad3 += wrong(old) + wrong(fromm)
+        olds.push(old)
+        olds.push(fromm)
+        if olds.len() > 64
+            olds.remove_at(0)
+    for o in olds
+        bad3 += wrong(o)
+    print(bad3)
     print(junk > 0)
