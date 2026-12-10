@@ -649,7 +649,13 @@ the next call with the same options writes its inputs and commits that buffer at
 chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
 as `run_chunks_with` does (`Device.submit_chunks(chunks, opts)` commits each chunk as it is encoded, as `run_chunks_with`, and
 returns the `Prepared` without waiting); after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
-the first's start (0 when the device reports none). `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
+the first's start (0 when the device reports none). `Device.submit_jobs(jobs)` is `run_all` without the wait: on CUDA the
+jobs are launched on the legacy stream with an event recorded after them, on Vulkan one command buffer (a barrier before its
+first dispatch) is submitted, on Metal one command buffer is committed; it returns a `Prepared` that `wait_prepared` waits for
+(with the runs submitted before it) and the device runs it after every earlier run. A later `run_all` on CUDA or Vulkan waits for
+the submitted runs first, and so does a Vulkan submit when it writes the one argument arena (after recording its command
+buffer). `Device.submits()` says whether `submit_jobs` returns before the jobs ran: false where `AIL_GPU_CU_ASYNC=0` (CUDA) or
+`AIL_GPU_VK_ASYNC=0` (Vulkan), and `submit_jobs` then waits. `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
 activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, 12.98 ms with the one-job attention, and
@@ -691,12 +697,20 @@ float mode's error (the attention's sums are in another order).
 `Prefiller.submit(xs, pos0)` is a pass of `run` with no final norm, head or argmax: it writes the caches as `run` does and
 chooses no token, for the batches of a prompt whose next token is not wanted. With Metal it returns once the pass is committed
 (`Device.submit_chunks`), so the caller prepares the next batch while the device runs; the pass's inputs (the embedded rows and
-the rotation tables) are in two sets of buffers used in turn, and a pass first waits for the pass submitted two before it.
+the rotation tables) are in two sets of buffers used in turn, and a pass first waits for the pass submitted two before it
+(`AIL_GPU_PREFILL_OVERLAP=0`: for every pass submitted before it), builds its jobs, then writes its inputs.
 `Prefiller.finish()` waits for every submitted pass and reports the first failure; `run`, `run_tree` and `keep` wait for them
-too, and the device runs the passes in the order given. On CUDA and Vulkan `submit` waits for its pass. A batch of more than 8
+too, and the device runs the passes in the order given. Where `Device.submits()` holds (CUDA and Vulkan by default) `submit`
+returns once its jobs are launched or submitted (`Device.submit_jobs`, std.gpu.50); on CUDA the next pass's inputs are
+copies on the legacy stream, after the pass before. `Prefiller.run_f32(rows, pos0, all)` and `Prefiller.submit_f32(rows, pos0)` are `run` and `submit`
+of inputs already as `f32`: `rows` holds whole rows of `dim` little-endian numbers, in order, in any number of parts (the bits
+`run` writes for each input's `to_f32()`), copied as they are. `AIL_GPU_PREFILL_TIMING=2` prints a line a pass of its host
+time (the tables, the jobs built, the inputs written, the submission, a waited pass's wait) without waiting for anything
+more; `1` also times every kind of dispatch alone and waits for each pass. A batch of more than 8
 tokens is cut into command buffers of two layers (`AIL_GPU_PREFILL_CHUNK=N` layers, for timing). tests/cases/std_gpu_token.ail checks a tree's tokens against its
 branches as chains, a step after `keep` against the step after the chain, and the token after passes that were submitted
-against the same passes run. *(ADR 1438, ADR 1487, ADR 1552)*
+against the same passes run; tests/cases/std_gpu_prefill_async.ail checks batches submitted as `f32` rows in parts against
+the same batches run. *(ADR 1438, ADR 1487, ADR 1552)*
 
 **std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
 `quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
@@ -1126,7 +1140,11 @@ such run (in the same order, with the same argument buffer) writes its argument 
 recorded for that run again; `AIL_VK_REPLAY=0` records every run. The command buffers of the last N shapes run twice
 are kept, as CUDA's graphs (`AIL_GPU_REPLAY_SLOTS`, std.gpu.58). `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
 record and submit times, the device time between timestamps around the jobs and the wall time; `2` also prints each
-job's device time and records every run. Neither changes a result. `dev.force_local()` makes any
+job's device time and records every run. Neither changes a result. `dev.scratch(size)` is a buffer for what kernels
+write and read and the host seldom touches (a decoder's caches, a prefiller's activations): device memory the host does not
+map where uploads go to device memory (a discrete GPU), so kernels never reach host memory over the bus; elsewhere, and with
+`AIL_GPU_SCRATCH_LOCAL=0`, `dev.buffer(size)`. Its `put_range`, `take` and `read_*`/`write_*` go through a staging copy.
+`dev.force_local()` makes any
 Vulkan device keep uploads in device memory and read its buffers through that copy, for testing; on Metal it does
 nothing. *(ADR 1495)*
 
