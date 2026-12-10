@@ -279,12 +279,21 @@ fn park_poll(pf int, n int, ms int) int
     ts := alloc(16, KIND_BYTES)
     mut nap := 1
     spin := time_mono_ns() + PARK_SPIN_NS
+    rec := load64(w + PW_REC)
+    # A cancel of this task pokes the worker, which readies the task (`park_cancel_scan`, #2525).
+    if rec != 0
+        task_block_on(w + 1)
     while true
         r := park_poll_now(pf, n, ts)
         if r != 0 and r != -4
+            park_unblock(rec)
             return r
+        if task_cancelled()
+            park_unblock(rec)
+            return PARK_CANCELLED
         now := time_mono_ns()
         if due != 0 and now >= due
+            park_unblock(rec)
             return 0
         if now < spin and park_alone(w)
             continue
@@ -296,12 +305,36 @@ fn park_poll(pf int, n int, ms int) int
             if due != 0 and due < wake
                 wake = due
             if not park_now(w, wake, 0, 0, 0, 0)
+                park_unblock(rec)
                 return PARK_NO
             if nap < 16
                 nap *= 2
         elif not park_now(w, due, 0, 0, pf, n)
+            park_unblock(rec)
             return PARK_NO
     0
+
+## The task `rec` is no longer parked on a descriptor: a cancel has nothing to poke.
+fn park_unblock(rec int)
+    if rec != 0
+        task_block_on(0)
+
+## Cancel of a task parked on worker part `w` (its `T_BLK` is `w + 1`, see `park_poll`): wake
+## the worker out of its readiness set so that `park_cancel_scan` readies the task.
+fn park_cancel_wake(w int)
+    if w > 0 and park_block() > PARK_OFF and load64(w + PW_EP) != 0
+        park_poke(w)
+
+## Ready every task parked on a descriptor of worker part `w` whose cancel was asked for;
+## it sees the cancel when it resumes in `park_poll`.
+fn park_cancel_scan(w int)
+    n := load64(w + PW_NTAGS)
+    for tag in 0..n
+        buf := load64(load64(w + PW_TAGS) + 8 * tag)
+        if buf != 0 and buf.bit_and(1) == 0 and load64(buf + PB_STATE) == PS_IO
+            rec := load64(buf + PB_REC)
+            if rec != 0 and atomic_load(rec + T_CANC) != 0
+                park_ready_io(w, buf)
 
 ## Windows: whether a wait on the `n` pollfds at `pf` can park. The readiness set asks the
 ## socket driver, which answers for one socket's readability (and a listener's connection);
@@ -643,18 +676,23 @@ fn park_events(w int, out int, n int)
         if tag == KICK_TAG
             if target() == 0 or target() == 1
                 os_read(load64(w + PW_KICK), w + PW_SCR + 8, 8)
+            park_cancel_scan(w)
             continue
         if tag < 0 or tag >= load64(w + PW_NTAGS)
             continue
         buf := load64(load64(w + PW_TAGS) + 8 * tag)
         if buf == 0 or buf.bit_and(1) != 0 or load64(buf + PB_STATE) != PS_IO
             continue
-        if load64(buf + PB_DUE) != 0
-            park_unlink(w, buf)
-        store64(buf + PB_STATE, PS_READY)
-        store64(buf + PB_FIRED, 1)
-        store_wb_put(buf + PB_NEXT, load64(w + PW_RDY))
-        store_wb_put(w + PW_RDY, buf)
+        park_ready_io(w, buf)
+
+## Move the task parked on descriptors in `buf` to worker part `w`'s ready list.
+fn park_ready_io(w int, buf int)
+    if load64(buf + PB_DUE) != 0
+        park_unlink(w, buf)
+    store64(buf + PB_STATE, PS_READY)
+    store64(buf + PB_FIRED, 1)
+    store_wb_put(buf + PB_NEXT, load64(w + PW_RDY))
+    store_wb_put(w + PW_RDY, buf)
 
 ## Make worker part `w`'s readiness set and kick descriptor, once; false if it can't.
 fn park_set(w int) bool
