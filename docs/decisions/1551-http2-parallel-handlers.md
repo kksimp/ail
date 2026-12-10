@@ -40,6 +40,19 @@ rejected a task per stream because the connection's task could not wait on a cha
   never finish; echo with trailers; no response; reset; a trap), `net_http2_parallel_tunnel.ail` (the tunnel run of
   ADR 1550 in parallel mode), `net_http2_parallel_window.ail` (a write that waits for WINDOW_UPDATE).
 
+## Amendment 2026-12-09: open streams, not running handlers, are refused past 100 (kksimp/ail#2419)
+
+Counting running handlers toward MAX_CONCURRENT_STREAMS refused streams the client was allowed to open: RFC 9113
+5.1.2 counts a stream as closed once both ends sent END_STREAM, and a client may open a new one as soon as it sees
+ours, before the handler's task has told the connection's task it returned. `nghttp -m 1000` got 3 `REFUSED_STREAM`
+and `h2load -c 8 -m 100` over TLS 2,913 errors in 8,000 requests. Now `REFUSED_STREAM` follows the open streams
+only, as serial mode does (std.net.http2.3), and the connection's task starts at most 100 handlers at once: a stream
+opened while 100 run waits in `opened` until one returns. Resets still cannot pile up handlers: a reset stream
+leaves `opened` and `streams`, and no more than 100 handler tasks ever run.
+
+Rejected: a higher cap on running handlers (200) with refusal past it: a refusal of a stream the protocol allows
+would come back under load, only later.
+
 ## Rejected alternatives
 
 - **Parallel by default.** Handlers that share state without a `Mutex` would start to race; a server opts in.

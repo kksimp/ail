@@ -1542,6 +1542,29 @@ fn main()
     print(q[..2].dot_f16_le(h[..4]))     # 1.0 - 4.0 = -3.0
 ```
 
+**type.bytes.63** — *(experimental)* `xs.dot_f32_le(b)` on a `List[float]` or `List[f32]` and a `bytes` of little-endian
+single-precision numbers (`type.bytes.15`) is `xs.dot(ys)` (`type.coll.36`) where `ys` holds the numbers of `b` widened
+exactly to doubles: the same order, the same rounding, so the same bits on every target and every vector unit. `b` must
+hold `4 * xs.len()` bytes, or the call traps. Slices of a variable or a field are read in place as in `type.bytes.22`
+(the bytes slice counts bytes). It lets a row of `f32` weights in a mapped file be multiplied without widening it into a
+list first. *(ADR 1556)*
+
+**type.bytes.64** — *(experimental)* `xs.dot_bf16_le(b)` is the same with `b` holding little-endian bfloat16 numbers
+(`type.bytes.20`), 2 bytes each, so `b` must hold `2 * xs.len()` bytes: `xs.dot(b.bf16s_le(0, xs.len()))`, bit for bit,
+with no list made. *(ADR 1556)*
+
+```ail rules=type.bytes.63,type.bytes.64
+fn main()
+    mut b := List[u8]()
+    for x in [1.0, -2.0, 0.5]
+        b.push_f32_le(x)
+    q := [1.0, 2.0, 3.0]
+    print(q.dot_f32_le(bytes.from_list(b)))      # 1.0 - 4.0 + 1.5 = -1.5
+    h := b"\x80\x3f\x00\xc0\x00\x3f"             # bfloat16 1.0, -2.0, 0.5
+    print(q.dot_bf16_le(h))                      # -1.5
+    print(q[1..].dot_bf16_le(h[2..]))            # -4.0 + 1.5 = -2.5
+```
+
 **type.bytes.28** — `b.f16s_le(at, n)` and `b.bf16s_le(at, n)` are a `List[float]` of the `n` half-precision
 (or bfloat16) numbers of 2 bytes each from index `at`, every one widened as `b.f16_le(at + 2 * i)` (or
 `b.bf16_le`) widens it. The range `at..at + 2 * n` is tested once, as the slice `b[at..at + 2 * n]` is

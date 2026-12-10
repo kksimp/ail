@@ -1,6 +1,7 @@
 # 1505. `net.quic_tls`: the TLS server handshake for QUIC
 
 - **Status:** Accepted
+- **Amended by:** [ADR 1555](1555-quic-session-tickets-and-0rtt.md) (session tickets and early data)
 - **Date:** 2026-12-04
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); issue #2291; not syntax
 - **Topic:** 17 — Standard library

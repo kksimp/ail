@@ -1,0 +1,69 @@
+use std.env
+use std.fs
+use std.net
+
+## A deferring TLS listener (std.net.120-121) for proxy-check.sh: writes its
+## port to the file `a[3]`, then for each client reads a PROXY v1 or v2 header in clear text,
+## runs `handshake` with the bytes read past it, and answers the client's
+## first line with what it saw. A client that sends `quit` ends it.
+fn main() !
+    a := env.args()
+    certs := [net.TlsCert(cert: fs.read_text(a[0])?, key: fs.read_text(a[1])?)]
+    l := net.listen("127.0.0.1:0")?
+    l.start_tls(certs, ["h2", "http/1.1"])?
+    if a[2] == "tls12"
+        l.allow_tls12(true)?
+    l.defer_handshake(true)?
+    fs.write_text(a[3], l.addr().split(":")[1])?
+    while true
+        c := l.accept()?
+        if not serve(c)
+            break
+    l.close()
+
+## Serve one client: false after `quit`.
+fn serve(c net.Conn) bool
+    mut got := b""
+    mut need := -1
+    while need < 0 or got.len() < need
+        more := c.read_bytes(4096) else err
+            print("read {err.kind}")
+            c.close()
+            return true
+        got = got + more
+        need = header_len(got)
+        if need == 0
+            print("not a PROXY header")
+            c.close()
+            return true
+    rest := got[need..got.len()]
+    c.handshake(rest) else err
+        print("handshake {err.kind}: {err.message}")
+        return true
+    line := c.read_line() else err
+        print("tls read {err.kind}")
+        c.close()
+        return true
+    text := line else ""
+    c.write("ok {kind(got)} rest={rest.len()} alpn={c.alpn()} sni={c.server_name()} {c.tls_version()} {text}\n") else err
+        print("write {err.kind}")
+    c.close()
+    text != "quit"
+
+## The length of the PROXY header at the start of `b`: -1 while more is
+## needed, 0 when `b` doesn't start with one.
+fn header_len(b bytes) int
+    sig := b"\r\n\r\n\x00\r\nQUIT\n"
+    if b.len() > 0 and b[0].to_int() == 13
+        if b.len() < 16
+            return -1
+        if b[0..12] != sig
+            return 0
+        return 16 + b[14].to_int() * 256 + b[15].to_int()
+    if b.len() > 0 and b[0].to_int() != 80
+        return 0
+    at := b.find(b"\r\n") else return if b.len() > 107 then 0 else -1
+    at + 2
+
+fn kind(b bytes) str
+    if b[0].to_int() == 13 then "v2" else "v1"

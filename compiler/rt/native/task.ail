@@ -776,6 +776,18 @@ fn wait_leave()
         store64(p + P_BLOCKED, load64(p + P_BLOCKED) - 1)
     unlock(p + P_LOCK)
 
+## A thread counted blocked (`wait_enter`) whose task parks stops counting while it is
+## parked (`d` -1) and counts again when the task goes on (1): the worker runs other tasks
+## meanwhile, so it is not blocked, and no thread is started for it (#2495).
+fn wait_park(d int)
+    p := load64(global(TASKS))
+    lock(p + P_LOCK)
+    if on_spare(p)
+        store64(p + P_SBLK, load64(p + P_SBLK) + d)
+    else
+        store64(p + P_BLOCKED, load64(p + P_BLOCKED) + d)
+    unlock(p + P_LOCK)
+
 fn is_trap_mark(a int) bool
     load8(a) == 116
         and load8(a + 1) == 114

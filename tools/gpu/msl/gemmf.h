@@ -18,6 +18,11 @@ using namespace metal;
 #ifndef MF_BT
 #define MF_BT 32
 #endif
+// threads a threadgroup (`MF_NTHR`, 128 or 256 for the 64-row tile of an MLX matrix; SIMD groups `MF_NSG`)
+#ifndef MF_NTHR
+#define MF_NTHR 128
+#endif
+#define MF_NSG (MF_NTHR / 32)
 // SIMD groups along the tokens of the tile (`MF_NT`; the others along its rows) and the 8 x 8 blocks of a SIMD group
 #if MF_BT == 8
 #define MF_NT 1
@@ -33,10 +38,10 @@ using namespace metal;
 #define MF_BK 32
 #endif
 #define MF_SGT (MF_BT / (8 * MF_NT))
-#define MF_SGR (MF_BR / (8 * (4 / MF_NT)))
+#define MF_SGR (MF_BR / (8 * (MF_NSG / MF_NT)))
 #define MF_LD (MF_BK + 8)
 // threads a row and bytes of weights a thread loads each step
-#define MF_TPR (128 / MF_BR)
+#define MF_TPR (MF_NTHR / MF_BR)
 #define MF_WB (MF_BK / 2 / MF_TPR)
 // `MF_HALFW` 1: the dequantised weights kept as half-precision numbers in threadgroup memory (the precision of MLX's own
 // half-precision products), which halves their memory, so more threadgroups fit on a core; the activations stay f32
@@ -191,9 +196,9 @@ kernel void MF_NAME(
     for (int i = 0; i < MF_SGT; i++)
         for (int j = 0; j < MF_SGR; j++) acc[i][j] = simdgroup_float8x8(0.0f);
     for (int k0 = 0; k0 < cols; k0 += MF_BK) {
-        float4 u[(MF_BT * MF_BK / 4 + 127) / 128];
-        for (int q = 0; q < (MF_BT * MF_BK / 4 + 127) / 128; q++) {
-            int e = int(tid) + 128 * q;
+        float4 u[(MF_BT * MF_BK / 4 + MF_NTHR - 1) / MF_NTHR];
+        for (int q = 0; q < (MF_BT * MF_BK / 4 + MF_NTHR - 1) / MF_NTHR; q++) {
+            int e = int(tid) + MF_NTHR * q;
             int t = t0 + e / (MF_BK / 4);
             u[q] = e < MF_BT * MF_BK / 4 && t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + e % (MF_BK / 4) * 4)) : float4(0.0f);
         }
@@ -210,8 +215,8 @@ kernel void MF_NAME(
             for (int e = 0; e < 16; e++) kv[e] = 0.0f;
 #endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int q = 0; q < (MF_BT * MF_BK / 4 + 127) / 128; q++) {
-            int e = int(tid) + 128 * q;
+        for (int q = 0; q < (MF_BT * MF_BK / 4 + MF_NTHR - 1) / MF_NTHR; q++) {
+            int e = int(tid) + MF_NTHR * q;
             if (e < MF_BT * MF_BK / 4) *(threadgroup MF_XT4 *)(xs + e / (MF_BK / 4) * MF_LD + e % (MF_BK / 4) * 4) = MF_XT4(u[q]);
         }
         threadgroup MF_WT *wr = ws + lr * MF_LD + 2 * lb;
@@ -241,7 +246,7 @@ kernel void MF_NAME(
     for (int i = 0; i < MF_SGT; i++)
         for (int j = 0; j < MF_SGR; j++) simdgroup_store(acc[i][j], cs + (st + 8 * i) * MF_BR + sr + 8 * j, MF_BR);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int e = int(tid); e < MF_BT * MF_BR; e += 128) {
+    for (int e = int(tid); e < MF_BT * MF_BR; e += MF_NTHR) {
         int t = t0 + e / MF_BR;
         int r = r0 + e % MF_BR;
         if (t < ntok && r < rows)

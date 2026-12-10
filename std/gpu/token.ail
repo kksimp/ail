@@ -2109,10 +2109,31 @@ fn Prefiller.halfw(self) bool
 fn Prefiller.gemm_pipe(mut self, bt int) gpu.Pipeline ! gpu.GpuError
     halfw := self.halfw()
     halfx := halfw and (env.get("AIL_GPU_GEMM_HALFX") else "") == "1"
-    key := "gemmf {bt} {halfw} {halfx}"
+    bk := 32
+    nthr := self.gemm_threads(bt, bk)
+    key := "gemmf {bt} {halfw} {halfx} {bk} {nthr}"
     if not self.pipes.m.contains(key)
-        self.pipes.m[key] = quant.gemm_f_pipeline(self.dec.dev, bt, halfw, halfx)?
+        self.pipes.m[key] = quant.gemm_f_pipeline_threads(
+            self.dec.dev,
+            bt,
+            64,
+            bk,
+            nthr,
+            halfw,
+            halfx,
+        )?
     self.pipes.m[key]
+
+## Threads a threadgroup of the float batched product's 64-row tile (issue 2494): 256 (8 SIMD groups of half the accumulators each; M2, batch
+## of 32: 81.5 ms to 77.7, all of it in the down product; batch of 64 the same), unless `AIL_GPU_GEMM_THREADS` is 128 or the tile is
+## under 16 tokens, the steps are not 32 columns, or a K-quant matrix is in the decoder (its unpacking is laid out for 128).
+fn Prefiller.gemm_threads(self, bt int, bk int) int
+    if (env.get("AIL_GPU_GEMM_THREADS") else "") != "128"
+        and bt >= 16
+        and bk == 32
+        and self.dec.kqs.len() == 0
+        return 256
+    128
 
 ## The float product of rows of `m` (`rows` of them, the slice `offs` binds) by `ntok` tokens of `x` into `out` (std.gpu.55): the
 ## small-batch product for 1 or 2 tokens (M2: 14.8 and 25.2 ms a batch against 32.5 and 32.8 with the tile of 8, but 45.8 at 4;
@@ -2237,7 +2258,7 @@ fn Prefiller.fprod(
             obase,
             offs,
         )
-    quant.gemm_f_job_shape(
+    quant.gemm_f_job_threads(
         self.gemm_pipe(bt)?,
         m.w,
         m.sc,
@@ -2253,6 +2274,7 @@ fn Prefiller.fprod(
         m.has_bias,
         bt,
         64,
+        self.gemm_threads(bt, 32),
         ostride,
         obase,
         offs,

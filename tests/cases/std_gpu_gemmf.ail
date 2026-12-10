@@ -177,6 +177,40 @@ fn main() ! gpu.GpuError
                                 ok,
                                 "std.gpu.55: MLX-shaped {g.name()} shape {shape} element {i}: {v}, want {want[i]}",
                             )
+        # std.gpu.55: 256 threads a threadgroup (`gemm_f_pipeline_threads`), the tiles of 16 or more tokens
+        for k in 0..6
+            bt := [16, 32, 64][k % 3]
+            halfw := k >= 3
+            rel := if halfw then 0.001 else 0.00001
+            p := quant.gemm_f_pipeline_threads(dev, bt, 64, 32, 256, halfw, false)?
+            dev.run_all([quant.gemm_f_job_threads(
+                p,
+                w,
+                sc,
+                bi,
+                x,
+                bias,
+                out,
+                rows,
+                cols,
+                ntok,
+                group,
+                0,
+                true,
+                bt,
+                64,
+                256,
+                rows,
+                0,
+                [],
+            )])?
+            got := out.read_f32(ntok * rows)
+            for i in 0..ntok * rows
+                ok := (got[i] - want[i]).abs() <= rel * mag[i] + 0.000001
+                assert(
+                    ok,
+                    "std.gpu.55: shape {shape} 256 threads tile {bt} element {i}: {got[i]}, want {want[i]}",
+                )
         # std.gpu.55: tiles of 32 rows by 128 columns a step (`gemm_f_pipeline_shape`), where the columns allow
         if cols % 128 == 0
             for k in 0..4

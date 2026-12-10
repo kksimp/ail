@@ -270,12 +270,14 @@ A connection's streams take turns frame by frame. When the client goes away
 or breaks the protocol, every waiting and later call fails with kind
 `Closed`, and the call returns once every handler has returned. A handler
 that traps ends only its stream: answered `500` if it had not responded, else
-RST_STREAM `INTERNAL_ERROR`. Handlers still running count toward
-MAX_CONCURRENT_STREAMS. `tunnel` (`std.net.http2.18`) carries the stream in
+RST_STREAM `INTERNAL_ERROR`. A stream counts toward MAX_CONCURRENT_STREAMS
+while it is open (RFC 9113 5.1.2), until its END_STREAM is sent or it is
+reset, as in `std.net.http2.3`; at most 100 handlers run at once, and a new
+stream's handler waits for one to return. `tunnel` (`std.net.http2.18`) carries the stream in
 the handler's task and a second task of its own, and returns when the tunnel
 ends, after `done`. The connection ends, with GOAWAY, after
 `ServeOpts.idle_ms` (default 30000) with nothing from the client and no
-handler running, instead of the connection's timeout. *(ADR 1551)*
+handler running, instead of the connection's timeout. *(ADR 1551, amendment 2026-12-09)*
 
 ```ail norun rules=std.net.http2.17,std.net.http2.18
 use std.net.http2

@@ -846,7 +846,7 @@ too. `quant.gemm_f_pipeline_shape(dev, bt, br, bk, halfw, halfx)` and `gemm_f_jo
 rows and steps of `bk` columns: 64 x 32 as `gemm_f_pipeline`, or 32 x 128 (`cols` a multiple of 128) for 8 or 16 tokens; any
 other shape traps. A threadgroup `tg` makes row tile `tg % nrt` of token tile `tg / nrt`; `AIL_GPU_GEMM_ORDER=N` (1 to 64,
 `quant.gemm_order()`) orders the tiles in panels of `N` row tiles instead, each panel's tiles for every token tile in turn (the
-same numbers). `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
+same numbers). `quant.gemm_f_pipeline_threads(dev, bt, br, bk, nthr, halfw, halfx)` and `gemm_f_job_threads(..., bt, br, nthr, ostride, obase, offs)` take 128 or, for a 64 x 32 tile of 16 or more tokens, 256 threads a threadgroup (the same sums in the same order; the `Prefiller` uses 256 for such tiles unless `AIL_GPU_GEMM_THREADS` is 128). `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
 batch of exactly `ntok` tokens (1 to 8) in the decode step's shape: `rps` rows (1, 2 or 4) a SIMD group, each weight read and
 unpacked once for the batch, with no threadgroup memory. `quant.gemv_st_pipeline(dev, ntok, lb, rps, nsg, ks, mode)` and
 `gemv_st_job(p, w, sc, bi, x, bias, out, res, rows, cols, sfmt, hasb, has_res, rps, nsg, ks, ostride, obase, offs)` are the same

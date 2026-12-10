@@ -1,0 +1,641 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The TLS 1.3 client handshake for QUIC (std.net.122-124, ADR 1554, #2397,
+## RFC 9001 section 4): tls_quic.ail's no-records handshake from the client's
+## side. The program takes the ClientHello at level 0, feeds the server's
+## CRYPTO bytes (ServerHello at 0, EncryptedExtensions to Finished at 2,
+## NewSessionTicket at 3) and takes the client's Finished at level 2. The
+## state is a client's (TS_*, `TS_ROLE` 2) with the QC_* words after it; its
+## QT_* block (tls_quic.ail) holds the bytes to send per level, the traffic
+## secrets and both sides' transport parameters, so `take`, `secret`,
+## `peer_params` and `alpn` are the server side's. The certificate checks and
+## the client certificate are `connect_tls_with`'s (tls_copts.ail): the
+## options block is at `TS_COPT`. The ClientHello has no legacy session id,
+## offers TLS 1.3 only and carries quic_transport_parameters (RFC 9001
+## sections 8.1-8.4); no session is resumed and no early data is sent.
+
+# `TS_ROLE` of a QUIC client's state, and its socket object's `NET_KIND`.
+QC_ROLE := 2
+NET_QUICC := 5
+
+# The QC_* words after the client layout: the QT_* block; the stage; the
+# 96 random bytes (client random, X25519 secret); the HelloRetryRequest
+# words of `tc_server_hello`; the server's key share; the group and P-256
+# secret; the key schedule block (as `tc_connect_full`'s `sec`); the server
+# name to check; the CertificateRequest context and its length (-1 for none);
+# the Certificate message kept for the CertificateVerify; the first suite of
+# a retried handshake; the alert of a failure.
+QC_Q := 448
+QC_STAGE := 456
+QC_RND := 464
+QC_CK := 472
+QC_PEER := 480
+QC_GROUP := 488
+QC_P256 := 496
+QC_SEC := 504
+QC_HOST := 512
+QC_CTX := 520
+QC_CTXN := 528
+QC_CERT := 536
+QC_CERTN := 544
+QC_FIRST := 552
+QC_ALERT := 560
+QC_BYTES := 568
+
+# The stages: the message each waits for.
+QC_HELLO := 0
+QC_EE := 1
+QC_CERTS := 2
+QC_VERIFY := 3
+QC_FIN := 4
+QC_DONE := 5
+
+## `net.quic_tls_client(host, opts, params)` (std.net.122): a client handshake
+## for `host` with the options `opts`, sending `params` as the client's
+## transport parameters; the ClientHello is ready to take at level 0. Or 0.
+fn net_quic_tls_client(host str, opts int, params str, at str) int
+    if host.len() == 0 or host.len() > 253 or host.contains(" ")
+        return net_fail(host, "bad_request", "`{host}` is not a host name", at)
+    co := tco_block(opts, host, at)
+    if co == 0
+        return 0
+    if load64(co + CO_ALPN) == 0
+        return net_fail(
+            host,
+            "bad_request",
+            "QUIC needs at least one application protocol in `alpn` (RFC 9001 section 8.1)",
+            at,
+        )
+    pn := load64(str_addr(params))
+    if pn > 65000
+        return net_fail(
+            host,
+            "bad_request",
+            "transport parameters are at most 65000 bytes, not {pn}",
+            at,
+        )
+    name := if load64(co + CO_NAME) != 0 then str_at(load64(co + CO_NAME)) else host
+    hh := net_add(QT_NOFD, NET_QUICC, "", host)
+    o := net_obj(hh)
+    st := obj_new(QC_BYTES, 4)
+    for i in 0..QC_BYTES / 8
+        store64(st + 8 * i, 0)
+    store64(st + TS_ROLE, QC_ROLE)
+    store_wb_put(st + TS_ALPNO, co)
+    store_wb_put(st + TS_COPT, co)
+    store_wb_put(st + TS_HS, alloc_raw(TC_HS_MAX + 16, KIND_BYTES))
+    store_wb_put(st + TS_TR, alloc_raw(TC_TR_MAX + 16, KIND_BYTES))
+    anchor := obj_new(8 * 4096, 4)
+    for i in 0..4096
+        store64(anchor + 8 * i, 0)
+    store_wb_put(st + TS_ANCHOR, anchor)
+    q := obj_new(QT_BYTES, 4)
+    for i in 0..QT_BYTES / 8
+        store64(q + 8 * i, 0)
+    store_wb_put(q + QT_OURS, str_addr(params))
+    store_wb_put(st + QC_Q, q)
+    store_wb_put(st + QC_HOST, str_addr(name))
+    store64(st + QC_CTXN, -1)
+    store_wb_put(o + NET_TLS, st)
+    rnd := alloc_raw(96, KIND_BYTES)
+    store_wb_put(st + QC_RND, rnd)
+    if tc_random(rnd, 96) < 0
+        net_close(hh)
+        return net_fail(host, "tls", "no secure random numbers", at)
+    ck := alloc_raw(48, KIND_BYTES)
+    for i in 0..6
+        store64(ck + 8 * i, 0)
+    store64(ck + 24, 29)
+    store_wb_put(st + QC_CK, ck)
+    store_wb_put(st + QC_PEER, alloc_raw(72, KIND_BYTES))
+    store64(st + QC_GROUP, 29)
+    store_wb_put(st + QC_SEC, alloc_raw(512, KIND_BYTES))
+    pubkey := alloc_raw(32, KIND_BYTES)
+    x25519_base(pubkey, rnd + 64)
+    e := qc_send_hello(o, st, pubkey, 0, 0)
+    if e != 0
+        msg := str_at(load64(st + TS_MSG))
+        net_close(hh)
+        return net_fail(host, "tls", msg, at)
+    net_wrap(hh)
+
+## Write a ClientHello with the key share `share` (and the cookie of a
+## HelloRetryRequest) at level 0, and add it to the transcript.
+fn qc_send_hello(o int, st int, share int, cookie int, cookien int) int
+    q := load64(st + QC_Q)
+    pn := load64(load64(q + QT_OURS))
+    ch := alloc_raw(1200 + cookien + pn + load64(load64(st + QC_HOST)), KIND_BYTES)
+    n := qc_hello(ch, st, share, cookie, cookien)
+    qt_out(q, ch, n)
+    tc_tr_add(st, ch, n)
+
+## The ClientHello of a QUIC client into `ch`: its length. As
+## `tc_client_hello`, with an empty legacy session id, TLS 1.3 only, the
+## options' ALPN list and the quic_transport_parameters extension (57).
+fn qc_hello(ch int, st int, share int, cookie int, cookien int) int
+    rnd := load64(st + QC_RND)
+    host := str_at(load64(st + QC_HOST))
+    group := load64(st + QC_GROUP)
+    mut b := 4
+    b = tc_w16(ch, b, 771)
+    copy_bytes(ch + b, rnd, 32)
+    b += 32
+    b = tc_w8(ch, b, 0)
+    b = tc_w16(ch, b, 6)
+    b = tc_w16(ch, b, 4867)
+    b = tc_w16(ch, b, 4865)
+    b = tc_w16(ch, b, 4866)
+    b = tc_w8(ch, b, 1)
+    b = tc_w8(ch, b, 0)
+    ext := b
+    b += 2
+    hn := load64(str_addr(host))
+    if net_ipv4(host) < 0 and not host.contains(":")
+        b = tc_w16(ch, b, 0)
+        b = tc_w16(ch, b, hn + 5)
+        b = tc_w16(ch, b, hn + 3)
+        b = tc_w8(ch, b, 0)
+        b = tc_w16(ch, b, hn)
+        copy_bytes(ch + b, str_addr(host) + 16, hn)
+        b += hn
+    b = tc_w16(ch, b, 43)
+    b = tc_w16(ch, b, 3)
+    b = tc_w8(ch, b, 2)
+    b = tc_w16(ch, b, 772)
+    b = tc_w16(ch, b, 10)
+    b = tc_w16(ch, b, 6)
+    b = tc_w16(ch, b, 4)
+    b = tc_w16(ch, b, 29)
+    b = tc_w16(ch, b, 23)
+    b = tc_w16(ch, b, 13)
+    b = tc_w16(ch, b, 18)
+    b = tc_w16(ch, b, 16)
+    for s in [1027, 1283, 2052, 2053, 2054, 1025, 1281, 1537]
+        b = tc_w16(ch, b, s)
+    b = tco_alpn_ext(ch, b, load64(st + TS_COPT))
+    kn := if group == 23 then 65 else 32
+    b = tc_w16(ch, b, 51)
+    b = tc_w16(ch, b, kn + 6)
+    b = tc_w16(ch, b, kn + 4)
+    b = tc_w16(ch, b, group)
+    b = tc_w16(ch, b, kn)
+    copy_bytes(ch + b, share, kn)
+    b += kn
+    if cookien > 0
+        b = tc_w16(ch, b, 44)
+        b = tc_w16(ch, b, cookien + 2)
+        b = tc_w16(ch, b, cookien)
+        copy_bytes(ch + b, cookie, cookien)
+        b += cookien
+    ours := load64(load64(st + QC_Q) + QT_OURS)
+    pn := load64(ours)
+    b = tc_w16(ch, b, 57)
+    b = tc_w16(ch, b, pn)
+    copy_bytes(ch + b, ours + 16, pn)
+    b += pn
+    tc_w16(ch, ext, b - ext - 2)
+    store8(ch, 1)
+    store8(ch + 1, 0)
+    tc_w16(ch, 2, b - 4)
+    b
+
+## `q.feed(level, data)` on a client handshake (std.net.123): the server's
+## CRYPTO bytes at `level`, in order.
+fn qc_feed(o int, level int, data str, at str)
+    st := load64(o + NET_TLS)
+    q := load64(st + QC_Q)
+    host := str_at(load64(o + NET_ADDR))
+    if load64(q + QT_FAILED) != 0
+        net_fail(host, "tls", "this QUIC handshake already failed", at)
+        return
+    stage := load64(st + QC_STAGE)
+    want := if stage == QC_HELLO then 0 else (if stage == QC_DONE then 3 else 2)
+    p := str_addr(data)
+    n := load64(p)
+    if n == 0
+        return
+    if level != want
+        qc_fail(
+            o,
+            st,
+            q,
+            tc_err(
+                st,
+                0,
+                "CRYPTO data at level {level} where level {want} belongs (unexpected_message)",
+            ),
+            at,
+        )
+        return
+    hs := load64(st + TS_HS)
+    have := load64(st + TS_HSN)
+    if have + n > TC_HS_MAX
+        qc_fail(
+            o,
+            st,
+            q,
+            tc_err(st, 0, "the server sent too much handshake data (internal_error)"),
+            at,
+        )
+        return
+    copy_bytes(hs + have, p + 16, n)
+    store64(st + TS_HSN, have + n)
+    while load64(st + TS_HSN) > 0
+        r := qc_step(o, st, q)
+        if r == QT_WAIT
+            return
+        if r < 0
+            qc_fail(o, st, q, r, at)
+            return
+
+## One handshake message of the server at the stage the handshake is at: 0
+## or 1 (done) when it was handled, `QT_WAIT` until it is all there, or an error.
+fn qc_step(o int, st int, q int) int
+    e := tc_msg(o, false)
+    if e != 0
+        return e
+    stage := load64(st + QC_STAGE)
+    if stage == QC_HELLO
+        return qc_server_hello(o, st, q)
+    if stage == QC_EE
+        return qc_ee(st, q)
+    if stage == QC_CERTS
+        return qc_certificate(st)
+    if stage == QC_VERIFY
+        return qc_verify(st)
+    if stage == QC_FIN
+        return qc_finished(o, st, q)
+    # After the handshake (RFC 9001 section 4.1.3): NewSessionTicket only;
+    # tickets are not kept (no resumption yet), and KeyUpdate is not allowed.
+    if load8(load64(st + TS_HS)) != 4
+        return tc_err(
+            st,
+            0,
+            "the server sent handshake message {load8(load64(st + TS_HS))} after the handshake (unexpected_message)",
+        )
+    tc_drop(st)
+    0
+
+## The ServerHello, or a HelloRetryRequest that is answered at level 0.
+fn qc_server_hello(o int, st int, q int) int
+    mut e := tc_expect(st, 2, "ServerHello")
+    if e != 0
+        return e
+    hs := load64(st + TS_HS)
+    m := load64(st + TS_MLEN)
+    rnd := load64(st + QC_RND)
+    ck := load64(st + QC_CK)
+    peer := load64(st + QC_PEER)
+    e = tc_server_hello(st, hs + 4, m - 4, rnd + 32, peer, ck)
+    if e < 0
+        return e
+    first := load64(st + QC_FIRST)
+    if e == 1
+        if first != 0
+            return tc_err(st, 0, "the server sent a second HelloRetryRequest (unexpected_message)")
+        return qc_retry(o, st, q)
+    if first != 0 and load64(st + TS_SUITE) != first
+        return tc_err(
+            st,
+            0,
+            "the server changed cipher suite after HelloRetryRequest (illegal_parameter)",
+        )
+    e = tc_tr_add(st, hs, m)
+    if e != 0
+        return e
+    tc_drop(st)
+    if load64(st + TS_HSN) != 0
+        return tc_err(
+            st,
+            0,
+            "the server's handshake data at level 0 went on past its ServerHello (unexpected_message)",
+        )
+    shared := alloc_raw(32, KIND_BYTES)
+    if load64(st + QC_GROUP) == 23
+        if not p256_ecdh_raw(shared, load64(st + QC_P256), peer)
+            return tc_err(st, 0, "the server's secp256r1 key share is invalid (illegal_parameter)")
+    else
+        x25519_raw(shared, rnd + 64, peer)
+        mut zero := true
+        for i in 0..32
+            if load8(shared + i) != 0
+                zero = false
+        if zero
+            return tc_err(st, 0, "the server's X25519 key share is invalid (illegal_parameter)")
+    # The key schedule (RFC 8446 section 7.1), laid out as `tc_connect_full`'s.
+    hl := load64(st + TS_HL)
+    sec := load64(st + QC_SEC)
+    zeros := sec + 448
+    for i in 0..8
+        store64(zeros + 8 * i, 0)
+    kdh_hash(hl, zeros, 0, sec + 320)
+    kdh_extract(hl, zeros, 0, zeros, hl, sec)
+    kdh_derive_secret(hl, sec, "derived", sec + 320, sec + 64)
+    kdh_extract(hl, sec + 64, hl, shared, 32, sec + 128)
+    th := alloc_raw(64, KIND_BYTES)
+    tc_tr_hash(st, th)
+    kdh_derive_secret(hl, sec + 128, "c hs traffic", th, sec + 192)
+    kdh_derive_secret(hl, sec + 128, "s hs traffic", th, sec + 256)
+    qt_keys(q, hl, true, sec + 256)
+    qt_keys(q, hl, false, sec + 192)
+    store64(st + QC_STAGE, QC_EE)
+    0
+
+## A HelloRetryRequest (RFC 8446 section 4.1.4): the transcript restarts from
+## a message_hash and a second ClientHello goes out with the asked group.
+fn qc_retry(o int, st int, q int) int
+    ck := load64(st + QC_CK)
+    asked := load64(ck + 16)
+    if asked == 29
+        return tc_err(
+            st,
+            0,
+            "the server asked again for X25519, which was already offered (illegal_parameter)",
+        )
+    if asked != 0 and asked != 23
+        return tc_err(
+            st,
+            0,
+            "the server requires key exchange group {tc_hex(asked, 4)}; AIL's TLS supports only X25519 and secp256r1 (handshake_failure)",
+        )
+    if asked == 0 and load64(ck + 8) == 0
+        return tc_err(st, 0, "the server's HelloRetryRequest asked for nothing (illegal_parameter)")
+    hs := load64(st + TS_HS)
+    hl := load64(st + TS_HL)
+    th1 := alloc_raw(64, KIND_BYTES)
+    tc_tr_hash(st, th1 + 4)
+    store8(th1, 254)
+    store8(th1 + 1, 0)
+    store8(th1 + 2, 0)
+    store8(th1 + 3, hl)
+    store64(st + TS_TRN, 0)
+    mut e := tc_tr_add(st, th1, 4 + hl)
+    if e != 0
+        return e
+    e = tc_tr_add(st, hs, load64(st + TS_MLEN))
+    if e != 0
+        return e
+    tc_drop(st)
+    if load64(st + TS_HSN) != 0
+        return tc_err(
+            st,
+            0,
+            "the server's handshake data went on past its HelloRetryRequest (unexpected_message)",
+        )
+    store64(st + QC_FIRST, load64(st + TS_SUITE))
+    rnd := load64(st + QC_RND)
+    mut share := alloc_raw(72, KIND_BYTES)
+    x25519_base(share, rnd + 64)
+    if asked == 23
+        sk := alloc_raw(32, KIND_BYTES)
+        copy_bytes(sk, rnd + 64, 32)
+        while not p256_secret_ok(sk)
+            if tc_random(sk, 32) < 0
+                return tc_err(st, 0, "no secure random numbers (internal_error)")
+        p256_public_raw(share, sk)
+        store_wb_put(st + QC_P256, sk)
+        store64(st + QC_GROUP, 23)
+    store64(ck + 16, 0)
+    store64(ck + 24, load64(st + QC_GROUP))
+    qc_send_hello(o, st, share, load64(ck), load64(ck + 8))
+
+## EncryptedExtensions: the agreed protocol (required) and the server's
+## transport parameters (required, RFC 9001 section 8.2).
+fn qc_ee(st int, q int) int
+    mut e := tc_expect(st, 8, "EncryptedExtensions")
+    if e != 0
+        return e
+    hs := load64(st + TS_HS)
+    m := load64(st + TS_MLEN)
+    if m < 6 or tc_r16(hs + 4) + 6 != m
+        return tc_bad(st, "EncryptedExtensions")
+    e = tc_alpn(st, hs + 6, m - 6)
+    if e != 0
+        return e
+    if load64(load64(st + TS_COPT) + CO_CHOSEN) == 0
+        return tc_err(st, 0, "the server agreed no application protocol (no_application_protocol)")
+    mut i := 6
+    mut found := false
+    while i + 4 <= m
+        ty := tc_r16(hs + i)
+        len := tc_r16(hs + i + 2)
+        if ty == 57
+            store_wb_put(q + QT_PEER, str_addr(crypto_bytes_of(hs + i + 4, len)))
+            found = true
+        i += 4 + len
+    if not found
+        return tc_err(
+            st,
+            0,
+            "the server sent no quic_transport_parameters extension (missing_extension)",
+        )
+    e = tc_tr_add(st, hs, m)
+    if e != 0
+        return e
+    tc_drop(st)
+    store64(st + QC_STAGE, QC_CERTS)
+    0
+
+## A CertificateRequest (kept for the answer), then the server's Certificate.
+fn qc_certificate(st int) int
+    hs := load64(st + TS_HS)
+    m := load64(st + TS_MLEN)
+    if load8(hs) == 13 and load64(st + QC_CTXN) < 0
+        ctxn := load8(hs + 4)
+        if m < 5 or 5 + ctxn > m
+            return tc_bad(st, "CertificateRequest")
+        ctx := alloc_raw(264, KIND_BYTES)
+        copy_bytes(ctx, hs + 5, ctxn)
+        store_wb_put(st + QC_CTX, ctx)
+        store64(st + QC_CTXN, ctxn)
+        tco_keep_request(st, hs, m)
+        e := tc_tr_add(st, hs, m)
+        if e != 0
+            return e
+        tc_drop(st)
+        return 0
+    mut e := tc_expect(st, 11, "Certificate")
+    if e != 0
+        return e
+    if m < 8
+        return tc_bad(st, "Certificate")
+    if load8(hs + 4) != 0
+        return tc_err(st, 0, "the server's Certificate has a request context (illegal_parameter)")
+    if tc_r24(hs + 5) + 8 != m
+        return tc_bad(st, "Certificate")
+    copy := alloc_raw(m + 8, KIND_BYTES)
+    copy_bytes(copy, hs, m)
+    store64(load64(st + TS_ANCHOR) + 8 * 4095, copy)
+    store_wb_put(st + QC_CERT, copy)
+    store64(st + QC_CERTN, m)
+    chain := qc_chain(st)
+    if load64(st + TS_MSG) != 0
+        return TC_ERR
+    if chain.len() == 0
+        return tc_err(st, 1, "the server sent no certificate")
+    e = tc_tr_add(st, hs, m)
+    if e != 0
+        return e
+    tc_drop(st)
+    store64(st + QC_STAGE, QC_VERIFY)
+    0
+
+## The certificates of the kept Certificate message, as (address, length);
+## a malformed one sets the state's message.
+fn qc_chain(st int) List[List[int]]
+    copy := load64(st + QC_CERT)
+    m := load64(st + QC_CERTN)
+    mut chain := List[List[int]]()
+    mut off := 8
+    while off < m
+        if off + 3 > m
+            tc_bad(st, "Certificate")
+            return chain
+        dn := tc_r24(copy + off)
+        off += 3
+        if off + dn + 2 > m
+            tc_bad(st, "Certificate")
+            return chain
+        if dn == 0
+            tc_err(st, 0, "the server sent an empty certificate (decode_error)")
+            return chain
+        xl := tc_r16(copy + off + dn)
+        chain.push([copy + off, dn])
+        off += dn + 2 + xl
+        if off > m
+            tc_bad(st, "Certificate")
+            return chain
+    chain
+
+## The server's CertificateVerify: the chain is checked against the roots
+## and the name, and the signature against the leaf.
+fn qc_verify(st int) int
+    mut e := tc_expect(st, 15, "CertificateVerify")
+    if e != 0
+        return e
+    hs := load64(st + TS_HS)
+    m := load64(st + TS_MLEN)
+    hl := load64(st + TS_HL)
+    if m < 8
+        return tc_bad(st, "CertificateVerify")
+    scheme := tc_r16(hs + 4)
+    sl := tc_r16(hs + 6)
+    if sl + 8 != m
+        return tc_bad(st, "CertificateVerify")
+    sig := alloc_raw(sl + 8, KIND_BYTES)
+    copy_bytes(sig, hs + 8, sl)
+    alg := tc_scheme_alg(scheme)
+    if alg == 0
+        return tc_err(
+            st,
+            0,
+            "the server signed with scheme {tc_hex(scheme, 4)}, which wasn't offered (illegal_parameter)",
+        )
+    signed := alloc_raw(192, KIND_BYTES)
+    for i in 0..64
+        store8(signed + i, 32)
+    copy_bytes(signed + 64, str_addr("TLS 1.3, server CertificateVerify") + 16, 33)
+    store8(signed + 97, 0)
+    tc_tr_hash(st, signed + 98)
+    roots := tco_roots(st)
+    if load64(st + TS_MSG) != 0
+        return TC_ERR - 1
+    chain := qc_chain(st)
+    verdict := tco_chain(st, chain, roots, str_at(load64(st + QC_HOST)))
+    if verdict != ""
+        return tc_err(st, 1, verdict)
+    leaf := x_parse(chain[0][0], chain[0][1])
+    if alg >= 7
+        wanted := if alg == 7 then 0 else 1
+        if leaf[X_KT] != 2 or leaf[X_CURVE] != wanted
+            return tc_err(
+                st,
+                1,
+                "the server signed with scheme {tc_hex(scheme, 4)}, which doesn't match its certificate's key (illegal_parameter)",
+            )
+    if not x_verify(leaf, alg, signed, 98 + hl, sig, sl)
+        return tc_err(
+            st,
+            1,
+            "the server's handshake signature doesn't match its certificate (decrypt_error)",
+        )
+    e = tc_tr_add(st, hs, m)
+    if e != 0
+        return e
+    tc_drop(st)
+    store64(st + QC_STAGE, QC_FIN)
+    0
+
+## The server's Finished; then the client's certificate when asked, and its
+## Finished at level 2, and the 1-RTT secrets: 1.
+fn qc_finished(o int, st int, q int) int
+    mut e := tc_expect(st, 20, "Finished")
+    if e != 0
+        return e
+    hs := load64(st + TS_HS)
+    m := load64(st + TS_MLEN)
+    hl := load64(st + TS_HL)
+    sec := load64(st + QC_SEC)
+    th := alloc_raw(64, KIND_BYTES)
+    tc_tr_hash(st, th)
+    want := alloc_raw(64, KIND_BYTES)
+    tc_finished(hl, sec + 256, th, want)
+    if m != 4 + hl or not tls_ct_eq(hs + 4, want, hl)
+        return tc_err(st, 0, "the server's Finished didn't verify (decrypt_error)")
+    e = tc_tr_add(st, hs, m)
+    if e != 0
+        return e
+    tc_drop(st)
+    if load64(st + TS_HSN) != 0
+        return tc_err(
+            st,
+            0,
+            "the server's handshake data at level 2 went on past its Finished (unexpected_message)",
+        )
+    tc_tr_hash(st, th)
+    kdh_derive_secret(hl, sec + 128, "derived", sec + 320, sec + 384)
+    master := alloc_raw(64, KIND_BYTES)
+    kdh_extract(hl, sec + 384, hl, sec + 448, hl, master)
+    c_ap := alloc_raw(64, KIND_BYTES)
+    s_ap := alloc_raw(64, KIND_BYTES)
+    kdh_derive_secret(hl, master, "c ap traffic", th, c_ap)
+    kdh_derive_secret(hl, master, "s ap traffic", th, s_ap)
+    ctxn := load64(st + QC_CTXN)
+    if ctxn >= 0
+        e = tco_client_cert(o, st, load64(st + QC_CTX), ctxn, hl)
+        if e != 0
+            return e
+    tc_tr_hash(st, th)
+    fin := alloc_raw(64, KIND_BYTES)
+    store8(fin, 20)
+    tc_w16(fin, 1, 0)
+    store8(fin + 3, hl)
+    tc_finished(hl, sec + 192, th, fin + 4)
+    qt_out(q, fin, 4 + hl)
+    e = tc_tr_add(st, fin, 4 + hl)
+    if e != 0
+        return e
+    qt_keys(q, hl, true, s_ap)
+    qt_keys(q, hl, false, c_ap)
+    store64(st + QC_STAGE, QC_DONE)
+    net_count(NS_TLS_FULL, 1)
+    1
+
+## Record the failure `e` of a client handshake on `o` as a NetError of kind
+## `tls`, with the alert its message names (else bad_certificate for a
+## certificate failure, internal_error otherwise).
+fn qc_fail(o int, st int, q int, e int, at str)
+    store64(q + QT_FAILED, 1)
+    mut why := "the QUIC handshake failed ({e})"
+    mut code := 80
+    if e <= TC_ERR and e > TC_ERR - 3
+        why = str_at(load64(st + TS_MSG))
+        if e == TC_ERR - 1
+            code = 42
+        for c in 0..121
+            name := tc_alert_name(c)
+            if name != "unknown alert" and why.ends_with("({name})")
+                code = c
+    store64(st + QC_ALERT, code)
+    net_fail(str_at(load64(o + NET_ADDR)), "tls", why, at)
