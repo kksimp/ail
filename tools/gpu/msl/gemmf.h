@@ -40,6 +40,15 @@ using namespace metal;
 #define MF_SGT (MF_BT / (8 * MF_NT))
 #define MF_SGR (MF_BR / (8 * (MF_NSG / MF_NT)))
 #define MF_LD (MF_BK + 8)
+// log2 of the float4s of a token's step (`MF_BK / 4`): the activations' loads index by shifts and masks, as a signed division
+// by a constant is a whole division sequence in the translated kernels
+#if MF_BK == 128
+#define MF_XSH 5
+#elif MF_BK == 64
+#define MF_XSH 4
+#else
+#define MF_XSH 3
+#endif
 // threads a row and bytes of weights a thread loads each step
 #define MF_TPR (MF_NTHR / MF_BR)
 #define MF_WB (MF_BK / 2 / MF_TPR)
@@ -95,9 +104,19 @@ static inline float mf_scale(ushort h, int sfmt) {
 #ifndef MF_FMT
 #define MF_FMT 0
 #endif
+// `MF_WPACK` 1: a K format's weights of a step by `wp_kweights` (wpack.h: the same numbers, fewer instructions); 0 `mf_kweights`
+#ifndef MF_WPACK
+#define MF_WPACK 0
+#endif
+#if MF_WPACK
+#include "wpack.h"
+#define MF_KWEIGHTS wp_kweights
+#else
+#define MF_KWEIGHTS mf_kweights
+#endif
 
-// The 16 weights of columns `k0 + 16 hh ..` of the row at `rp` (its first byte) in a K format, into `v`.
-static inline void mf_kweights(device const uchar *rp, int k0, int hh, thread float *v) {
+// The 16 weights of columns `k0 + 16 hh ..` of the row at `rp` (its first byte) in a K format, into `v`; zeros unless `in`.
+static inline void mf_kweights(device const uchar *rp, int k0, int hh, bool in, thread float *v) {
     int blk = k0 / 256;
     int i = k0 % 256;
 #if MF_FMT == 4
@@ -135,6 +154,8 @@ static inline void mf_kweights(device const uchar *rp, int k0, int hh, thread fl
         v[e] = sc * float(q - 32);
     }
 #endif
+    if (!in)
+        for (int e = 0; e < 16; e++) v[e] = 0.0f;
 }
 
 // Buffers: 0 weights, 1 scales, 2 biases, 3 x, 4 bias, 5 out. Constants: 6 rows, 7 cols, 8 ntok, 9 group, 10 sfmt, 11 hasb,
@@ -199,8 +220,8 @@ kernel void MF_NAME(
         float4 u[(MF_BT * MF_BK / 4 + MF_NTHR - 1) / MF_NTHR];
         for (int q = 0; q < (MF_BT * MF_BK / 4 + MF_NTHR - 1) / MF_NTHR; q++) {
             int e = int(tid) + MF_NTHR * q;
-            int t = t0 + e / (MF_BK / 4);
-            u[q] = e < MF_BT * MF_BK / 4 && t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + e % (MF_BK / 4) * 4)) : float4(0.0f);
+            int t = t0 + int(uint(e) >> MF_XSH);
+            u[q] = e < MF_BT * MF_BK / 4 && t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + int(uint(e) & uint(MF_BK / 4 - 1)) * 4)) : float4(0.0f);
         }
 #if MF_FMT == 0
         uint wv[MF_WB / 4];
@@ -210,14 +231,12 @@ kernel void MF_NAME(
         float b = row_in ? mf_scale(bi[row * groups + g], sfmt) : 0.0f;
 #else
         float kv[16];
-        mf_kweights(wp, k0, int(tid) % 2, kv);
-        if (!row_in)
-            for (int e = 0; e < 16; e++) kv[e] = 0.0f;
+        MF_KWEIGHTS(wp, k0, int(tid & 1u), row_in, kv);
 #endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int q = 0; q < (MF_BT * MF_BK / 4 + MF_NTHR - 1) / MF_NTHR; q++) {
             int e = int(tid) + MF_NTHR * q;
-            if (e < MF_BT * MF_BK / 4) *(threadgroup MF_XT4 *)(xs + e / (MF_BK / 4) * MF_LD + e % (MF_BK / 4) * 4) = MF_XT4(u[q]);
+            if (e < MF_BT * MF_BK / 4) *(threadgroup MF_XT4 *)(xs + int(uint(e) >> MF_XSH) * MF_LD + int(uint(e) & uint(MF_BK / 4 - 1)) * 4) = MF_XT4(u[q]);
         }
         threadgroup MF_WT *wr = ws + lr * MF_LD + 2 * lb;
 #if MF_FMT != 0
@@ -318,9 +337,9 @@ kernel void gemm_c16(
     for (int k0 = 0; k0 < cols; k0 += 32) {
         float4 u[MF_BT / 16];
         for (int q = 0; q < MF_BT / 16; q++) {
-            int e = int(tid) + 128 * q;
-            int t = t0 + e / 8;
-            u[q] = t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + e % 8 * 4)) : float4(0.0f);
+            uint e = tid + 128u * uint(q);
+            int t = t0 + int(e >> 3);
+            u[q] = t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + int(e & 7u) * 4)) : float4(0.0f);
         }
         float kv[16];
 #if MF_FMT == 0
@@ -337,14 +356,12 @@ kernel void gemm_c16(
             }
         }
 #else
-        mf_kweights(wp, k0, int(tid) % 2, kv);
-        if (!row_in)
-            for (int e = 0; e < 16; e++) kv[e] = 0.0f;
+        MF_KWEIGHTS(wp, k0, int(tid & 1u), row_in, kv);
 #endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int q = 0; q < MF_BT / 16; q++) {
-            int e = int(tid) + 128 * q;
-            int at = e / 8 * MC_LD + e % 8 * 4;
+            uint e = tid + 128u * uint(q);
+            int at = int(e >> 3) * MC_LD + int(e & 7u) * 4;
             xs[at] = half(u[q].x);
             xs[at + 1] = half(u[q].y);
             xs[at + 2] = half(u[q].z);

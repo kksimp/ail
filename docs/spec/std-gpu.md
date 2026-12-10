@@ -885,7 +885,11 @@ obase, offs)` are the same product of a GGUF K-quant matrix in the file's blocks
 256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
 matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one), except
 with `AIL_GPU_KQ_SMALL` N a batch of up to N tokens (at most 8; 0, the default, never), which takes the decode step's
-K-quant product with `f32` activations once a token, the bias added as its residual (kksimp/ail#2508).
+K-quant product with `f32` activations once a token, the bias added as its residual (kksimp/ail#2508). Both products (and
+`gemm_c_pipeline` below) turn a step's weights into numbers with `wp_kweights` (`tools/gpu/msl/wpack.h`): the numbers of the
+blocks' formula to the bit, with no division, the block's 16-byte loads (Q6_K's 2-byte aligned blocks as aligned words
+shifted together) and nibbles made numbers by their exponent; `quant.wpack_knob()` is 0 under `AIL_GPU_WPACK=0`, which keeps
+the plain unpacking (`mf_kweights`).
 tests/cases/std_gpu_token_kq.ail checks a batch of a K-quant model against the same batch of an MLX model with the same
 weights; tests/cases/std_gpu_token_long.ail checks batches crossing positions 2048 and 4096 against `step` and a tree pass past
 4096 against its chains. `quant.gemm_c_pipeline(dev, fmt, bt)` (`fmt` 0 MLX 4-bit, 4 Q4_K, 6 Q6_K; `bt` 32 or 64) is the same
