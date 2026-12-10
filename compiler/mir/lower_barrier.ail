@@ -53,27 +53,31 @@ WB_FRESH := [
 ]
 
 pub fn gc_barriers(mut m Module)
-    if not gc_lowpause_module(m)
+    young := gc_young_module(m)
+    if not gc_lowpause_module(m) and not young
         return
     always := (env.get("AIL_GC_BARRIERS") else "") == "always"
     mut found := 0
     mut rt := false
     for f in m.funcs
-        if f.name == GC_WB or f.name == GC_WB_RANGE
+        if f.name == GC_WB or f.name == GC_WB_RANGE or young and f.name == YG_CARD_RANGE
             found += 1
         rt = rt or f.name.starts_with("rt.")
     # A listing of the MIR without the runtime (`ail run compiler mir`) links nothing.
     if not rt
         return
-    if found < 2
+    if found < (if young then 1 else 2)
         unreachable("native.build.2: a low-pause build without {GC_WB} and {GC_WB_RANGE}")
     for k in 0..m.funcs.len()
         if not m.funcs[k].name.starts_with("rt.")
-            wb_func(mut m.funcs[k], always)
+            wb_func(mut m.funcs[k], always, young)
+
+## PROTOTYPE #1974: a young build's card barrier for a run of words.
+YG_CARD_RANGE := "rt.yg_card_range"
 
 ## A `wbar` before each store of `f` that may overwrite a heap pointer in an
 ## object older than the mark.
-fn wb_func(mut f Func, always bool)
+fn wb_func(mut f Func, always bool, young bool)
     defs := defs_of(f)
     for b in 0..f.blocks.len()
         mut out := List[Inst]()
@@ -81,9 +85,13 @@ fn wb_func(mut f Func, always bool)
         mut fresh := Set[int]()
         mut added := false
         for i in f.blocks[b].insts
-            if w := wb_for(f, defs, i, fresh)
+            if w := wb_for(f, defs, i, fresh, young)
                 mut x := w
-                if always and x.op == "wbar"
+                if young and x.op == "wbar"
+                    x.name = "{x.name}%"
+                elif young
+                    x.name = YG_CARD_RANGE
+                elif always and x.op == "wbar"
                     x.name = "{x.name}!"
                 out.push(x)
                 added = true
@@ -104,7 +112,15 @@ fn wb_mem_prim(name str) bool
     name.starts_with("load") or name.starts_with("store") or name == "global"
 
 ## The barrier `i` needs, if any.
-fn wb_for(f Func, defs List[Def], i Inst, fresh Set[int]) Inst?
+fn wb_for(f Func, defs List[Def], i Inst, fresh Set[int], young bool) Inst?
+    if young and i.op == "call" and i.name == "rt.list_push" and i.argc() == 2
+        # PROTOTYPE #1974: a push writes a slot that was never a pointer: the
+        # snapshot barrier skips it, the card barrier needs it.
+        if not wb_ptr(f.vals[i.arg(1)]) or wb_young(f, defs, i.arg(0), fresh)
+            return none
+        mut w := inst(-1, "wbar", [i.arg(0)])
+        w.name = "push"
+        return w
     if i.op == "store"
         if i.imm < 0 or not wb_ptr(f.vals[i.arg(1)]) or wb_young(f, defs, i.arg(0), fresh)
             return none

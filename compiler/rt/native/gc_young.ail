@@ -1,0 +1,634 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## PROTOTYPE (kksimp/ail#1974 ask 4, not for landing without the designer):
+## minor collections on the non-moving collector by sticky mark bits.
+##
+## A build compiled with `AIL_GC_YOUNG=1` (lower_gcmode.ail) calls
+## `gc_young_start` from `init`. From then on a mark bit set by a collection is
+## not cleared by its sweep: a marked block is old. A minor collection marks from
+## the roots and from the dirty cards of old blocks; marking stops at a block
+## already marked, so only blocks allocated since the last collection are
+## traced, and the sweep frees the unmarked ones. A major collection first
+## clears every mark, then collects as usual (keeping the marks again).
+##
+## The remembered set is a card table: one byte per 512 bytes of the heap
+## region, set by the barrier before a store that may put a heap pointer into
+## an object that may be old (compiled code: `wbar` with `%`, x64/gen_wbar.ail;
+## the runtime: `store_wb_*`, store_wb.ail, and `yg_card` at insertions).
+##
+## Pages: a byte per page (`YG_PG`) says the page may hold young or free
+## blocks; a minor sweep reads only those pages, since an old block cannot die
+## in a minor collection.
+
+YG_ON := 900
+YG_CARDS := 901
+YG_SPAN := 902
+YG_PG := 903
+YG_MAJGOAL := 904
+YG_NMIN := 905
+YG_NMAJ := 906
+YG_NURSERY := 907
+YG_CHECK := 908
+YG_NCARD := 909
+YG_VIS := 910
+YG_WORK := 911
+YG_SWEPT := 912
+YG_MAJNEXT := 913
+YG_PROMO := 914
+
+## Start-up of a young build, at the end of `init`.
+fn gc_young_start()
+    base := hs(H_BASE)
+    span := hs(H_LIMIT) - base
+    hset(YG_SPAN, span)
+    cards := heap_reserve(span.shr(9) + 64)
+    pg := heap_reserve(span / PAGE + 64)
+    if cards < 0 or pg < 0
+        fail(1, 0, 0)
+    hset(YG_CARDS, cards)
+    hset(YG_PG, pg)
+    hset(YG_NURSERY, lim_env("AIL_GC_NURSERY_MB", "megabytes", 32) * 1048576)
+    hset(YG_MAJNEXT, 1)
+    if os_env_get("AIL_GC_YOUNG_CHECK") != ""
+        hset(YG_CHECK, 1)
+        vis := heap_reserve(span / 128 + 64)
+        work := heap_reserve(1073741824)
+        if vis < 0 or work < 0
+            fail(1, 0, 0)
+        hset(YG_VIS, vis)
+        hset(YG_WORK, work)
+    # Barriers only (they still mark cards), the default collector: to measure
+    # the barrier's cost alone.
+    if os_env_get("AIL_GC_YOUNG_OFF") != ""
+        return
+    hset(YG_ON, 1)
+
+## What `store_card_on` answers in a young build.
+fn yg_card_on_young() bool
+    true
+
+## The barrier: the card of address `a`, if `a` is in the heap region.
+fn yg_card(a int)
+    m := load64(global(HEAP))
+    d := a - load64(m + 8 * H_BASE)
+    if d >= 0 and d < load64(m + 8 * YG_SPAN)
+        store8(load64(m + 8 * YG_CARDS) + d.shr(9), 1)
+
+## The cards of `n` words from `a` (compiled code's `rt.fill` of pointers).
+fn yg_card_range(a int, n int)
+    if n <= 0
+        return
+    m := heap_state()
+    base := load64(m + 8 * H_BASE)
+    d := a - base
+    e := d + 8 * n - 1
+    if d < 0 or e >= load64(m + 8 * YG_SPAN)
+        return
+    cards := load64(m + 8 * YG_CARDS)
+    mut ci := d.shr(9)
+    while ci <= e.shr(9)
+        store8(cards + ci, 1)
+        ci += 1
+
+## Pages `np` from `p` were handed to the allocator: a minor sweep reads them.
+fn yg_young_pages(p int, np int)
+    if hs(YG_ON) == 0
+        return
+    pg := hs(YG_PG)
+    first := (p - hs(H_BASE)) / PAGE
+    for k in 0..np
+        store8(pg + first + k, 1)
+
+## A collection of a young build (called by `gc_collect`).
+fn yg_collect()
+    gc_stop_world()
+    hg_begin()
+    tb_flush()
+    gc_lazy_finish(false)
+    minor := hs(YG_MAJNEXT) == 0
+    if minor
+        hset(YG_NMIN, hs(YG_NMIN) + 1)
+    else
+        hset(YG_NMAJ, hs(YG_NMAJ) + 1)
+        yg_unmark()
+    m := heap_state()
+    if hs(26) != 0
+        gc_verify()
+    sp := gc_regs(m + 8 * H_REGS)
+    hset(H_MARKN, 0)
+    # Cards first: a page whose byte in `H_PMARK` is still 0 then holds no old
+    # block, so its dirty cards are skipped unread.
+    if minor
+        yg_scan_cards()
+    else
+        yg_clear_cards()
+    gc_scan_range(m + 8 * H_REGS, m + 8 * (H_REGS + 10))
+    gc_scan_range(sp, stack_end_self())
+    gc_scan_threads()
+    gc_scan_range(global(OUT_BUF), globals_end())
+    gc_drain()
+    gc_pin_empty()
+    if minor and hs(YG_CHECK) != 0 and load64(global(MULTI)) == 0
+        yg_check(sp, m)
+    # An object the stack or a register holds may be part-way through being
+    # filled: its stores after an allocation have no barrier (the parent is
+    # made, then a child, then linked), so its cards are dirty for the next
+    # minor collection.
+    yg_dirty_range(m + 8 * H_REGS, m + 8 * (H_REGS + 10))
+    yg_dirty_range(sp, stack_end_self())
+    for c in 0..56
+        hset(W_BUMP + c, hs(H_BUMP + c))
+        hset(W_BEND + c, hs(H_BEND + c))
+        hset(H_HEADS + c, 0)
+        hset(H_BUMP + c, 0)
+        hset(H_BEND + c, 0)
+    base := hs(H_BASE)
+    top_i := (hs(H_TOP) - base) / PAGE
+    r := gc_sweep_block(0)
+    yg_sweep_range(r, 0, top_i, minor)
+    for idx in 0..56
+        head := load64(r + 8 * idx)
+        if head != 0
+            store64(load64(r + 8 * (56 + idx)) + 8, hs(H_HEADS + idx))
+            hset(H_HEADS + idx, head)
+    live := load64(r + 8 * 112)
+    big := load64(r + 8 * 113)
+    hset(H_LIVE, live)
+    hset(H_HINT, 0)
+    hset(H_NOFIT, 0)
+    hr_invalidate()
+    hset(H_ALLOCD, 0)
+    if minor
+        hg_pause()
+    else
+        allowance := gc_thresh(live, live - big / 8 * 7)
+        hset(YG_MAJGOAL, live + allowance)
+    hset(YG_MAJNEXT, if live >= hs(YG_MAJGOAL) then 1 else 0)
+    hset(H_THRESH, hs(YG_NURSERY))
+    hset(H_FASTLIM, if load64(global(MULTI)) == 0 and hs(26) == 0 then hs(H_THRESH) else 0)
+    if hs(25) != 0
+        yg_stats(minor, live)
+    gc_start_world()
+
+fn yg_stats(minor bool, live int)
+    flush()
+    out_str(if minor then "yg minor" else "yg major")
+    out_str(" live ")
+    out_int(live / 1048576)
+    out_str(" MB cards ")
+    out_int(hs(YG_NCARD))
+    out_str(" pages swept ")
+    out_int(hs(YG_SWEPT))
+    out_str(" heap ")
+    out_int((hs(H_TOP) - hs(H_BASE)) / 1048576)
+    out_str(" MB\n")
+    flush_to(2)
+    hset(YG_NCARD, 0)
+
+## Before a major collection: every mark, page byte and card is cleared.
+fn yg_unmark()
+    base := hs(H_BASE)
+    pt := hs(H_PAGES)
+    pm := hs(H_PMARK)
+    top_i := (hs(H_TOP) - base) / PAGE
+    mut pi := 0
+    while pi < top_i
+        t := load64(pt + 8 * pi)
+        tag := t.bit_and(255)
+        pb := base + pi * PAGE
+        if tag == 1 or tag == 4
+            if load8(pm + pi) != 0
+                csz := t.shr(16).bit_and(65535)
+                np := if tag == 4 then t.shr(32).bit_and(255) else 1
+                mut bs := pb
+                while bs + csz <= pb + np * PAGE
+                    h := load64(bs)
+                    if h.bit_and(256) != 0
+                        store64(bs, h.bit_xor(256))
+                    bs += csz
+                store8(pm + pi, 0)
+            pi += if tag == 4 then t.shr(32).bit_and(255) else 1
+        elif tag == 6
+            if load8(pm + pi) != 0
+                zero_words(hs(H_LMAP) + pi * LMAP_STRIDE, LMAP_STRIDE)
+                store8(pm + pi, 0)
+            pi += 1
+        elif tag == 2
+            h := load64(pb)
+            if h.bit_and(256) != 0
+                store64(pb, h.bit_xor(256))
+            pi += t.shr(8)
+        else
+            pi += 1
+
+fn yg_clear_cards()
+    n := (hs(H_TOP) - hs(H_BASE)).shr(9) + 8
+    zero_words(hs(YG_CARDS), (n + 7) / 8 * 8)
+
+## Mark from the dirty cards: the old blocks in each scanned as roots.
+fn yg_scan_cards()
+    base := hs(H_BASE)
+    top := hs(H_TOP)
+    cards := hs(YG_CARDS)
+    n := (top - base + 511).shr(9)
+    c := gc_stack()
+    mut ci := 0
+    while ci < n
+        if ci.bit_and(7) == 0 and ci + 8 <= n and load64(cards + ci) == 0
+            ci += 8
+            continue
+        if load8(cards + ci) != 0
+            store8(cards + ci, 0)
+            hset(YG_NCARD, hs(YG_NCARD) + 1)
+            a := base + ci.shl(9)
+            e := if a + 512 > top then top else a + 512
+            yg_scan_span(c, a, e)
+        ci += 1
+
+fn yg_scan_span(c int, from int, to int)
+    base := hs(H_BASE)
+    mut a := from
+    while a < to
+        pi := (a - base) / PAGE
+        pend := base + (pi + 1) * PAGE
+        e := if to < pend then to else pend
+        yg_scan_page(c, pi, a, e)
+        a = e
+
+## The old blocks of page `pi` that overlap `a` to `e`.
+fn yg_scan_page(c int, pi int, a int, e int)
+    base := hs(H_BASE)
+    pt := hs(H_PAGES)
+    t := load64(pt + 8 * pi)
+    tag := t.bit_and(255)
+    if (tag == 1 or tag == 4) and load8(hs(H_PMARK) + pi) == 0
+        return
+    if tag == 1
+        pb := base + pi * PAGE
+        csz := t.shr(16).bit_and(65535)
+        mut bs := pb + (a - pb) / csz * csz
+        while bs < e and bs + csz <= pb + PAGE
+            yg_scan_block(c, bs, a, e)
+            bs += csz
+    elif tag == 4 or tag == 5
+        first := if tag == 5 then t.shr(8) else pi
+        f := load64(pt + 8 * first)
+        sb := base + first * PAGE
+        csz := f.shr(16).bit_and(65535)
+        send := sb + f.shr(32).bit_and(255) * PAGE
+        mut bs := sb + (a - sb) / csz * csz
+        while bs < e and bs + csz <= send
+            yg_scan_block(c, bs, a, e)
+            bs += csz
+    elif tag == 2
+        yg_scan_block(c, base + pi * PAGE, a, e)
+    elif tag == 3
+        yg_scan_block(c, base + t.shr(8) * PAGE, a, e)
+
+fn yg_scan_block(c int, bs int, a int, e int)
+    h := load64(bs)
+    kind := h.bit_and(255)
+    if kind == 0 or h.bit_and(256) == 0
+        return
+    if kind == KIND_STR or kind == KIND_BYTES or kind == KIND_ATOMIC
+        return
+    end := bs + 8 + h.shr(16) / 8 * 8
+    lo := if a > bs + 8 then a else bs + 8
+    hi := if e < end then e else end
+    if lo < hi
+        gc_scan_in(c, lo, hi)
+
+## The sticky sweep: as `gc_sweep_range`, but a marked block keeps its mark
+## (it is old now), and a minor sweep skips the pages that hold only old blocks.
+fn yg_sweep_range(r int, from int, to int, minor bool)
+    base := hs(H_BASE)
+    pt := hs(H_PAGES)
+    pm := hs(H_PMARK)
+    pg := hs(YG_PG)
+    mut live := 0
+    mut big := 0
+    mut swept := 0
+    mut pi := from
+    while pi < to
+        t := load64(pt + 8 * pi)
+        tag := t.bit_and(255)
+        pb := base + pi * PAGE
+        if tag == 1 and minor and load8(pg + pi) == 0
+            live += PAGE / t.shr(16).bit_and(65535) * t.shr(16).bit_and(65535)
+            pi += 1
+        elif tag == 1 and load8(pm + pi) == 0
+            store64(pt + 8 * pi, 0)
+            store8(pg + pi, 0)
+            pi += 1
+        elif tag == 1
+            swept += 1
+            idx := t.shr(8).bit_and(255)
+            csz := t.shr(16).bit_and(65535)
+            per := PAGE / csz
+            mut marked := 0
+            mut head := load64(r + 8 * idx)
+            mut last := 0
+            mut k := per - 1
+            while k >= 0
+                bs := pb + k * csz
+                h := load64(bs)
+                if h.bit_and(256) != 0 and (bs < hs(W_BUMP + idx) or bs >= hs(W_BEND + idx))
+                    marked += 1
+                else
+                    store64(bs, 0)
+                    store64(bs + 8, head)
+                    if last == 0
+                        last = bs
+                    head = bs
+                k -= 1
+            if marked == 0
+                store64(pt + 8 * pi, 0)
+                store8(pm + pi, 0)
+                store8(pg + pi, 0)
+            else
+                live += marked * csz
+                store8(pg + pi, if marked < per then 1 else 0)
+                if last != 0
+                    gc_sweep_keep(r, idx, head, last)
+            pi += 1
+        elif tag == 2
+            np := t.shr(8)
+            h := load64(pb)
+            if h.bit_and(256) != 0
+                live += np * PAGE
+                k := h.bit_and(255)
+                if k == KIND_STR or k == KIND_BYTES or k == KIND_ATOMIC
+                    big += np * PAGE
+                store8(pg + pi, 0)
+            else
+                for k in 0..np
+                    store64(pt + 8 * (pi + k), 0)
+                store8(pg + pi, 0)
+            pi += np
+        elif tag == 6
+            csz := t.shr(16).bit_and(65535)
+            per := PAGE / csz
+            if minor and load8(pg + pi) == 0
+                live += per * csz
+                pi += 1
+                continue
+            mut marked := 0
+            if load8(pm + pi) != 0
+                swept += 1
+                marked = yg_sweep_leaf(r, pb, pi, per, csz, t.shr(8).bit_and(255))
+            if marked == 0
+                store64(pt + 8 * pi, 0)
+                store8(pm + pi, 0)
+                store8(pg + pi, 0)
+            else
+                live += marked * csz
+                store8(pg + pi, if marked < per then 1 else 0)
+            pi += 1
+        elif tag == 4
+            np := t.shr(32).bit_and(255)
+            idx := t.shr(8).bit_and(255)
+            csz := t.shr(16).bit_and(65535)
+            per := np * PAGE / csz
+            if minor and load8(pg + pi) == 0
+                live += per * csz
+                pi += np
+                continue
+            mut marked := 0
+            if load8(pm + pi) != 0
+                swept += 1
+                marked = yg_sweep_span(r, pb, per, csz, idx)
+            if marked == 0
+                for k in 0..np
+                    store64(pt + 8 * (pi + k), 0)
+                store8(pm + pi, 0)
+                store8(pg + pi, 0)
+            else
+                live += marked * csz
+                store8(pg + pi, if marked < per then 1 else 0)
+            pi += np
+        else
+            pi += 1
+    store64(r + 8 * 112, live)
+    store64(r + 8 * 113, big)
+    hset(YG_SWEPT, swept)
+
+fn yg_sweep_leaf(r int, pb int, pi int, per int, csz int, idx int) int
+    lm := hs(H_LMAP) + pi * LMAP_STRIDE
+    w0 := hs(W_BUMP + idx)
+    w1 := hs(W_BEND + idx)
+    mut marked := 0
+    mut head := load64(r + 8 * idx)
+    mut last := 0
+    mut k := per - 1
+    while k >= 0
+        bs := pb + k * csz
+        if load8(lm + k) != 0 and (bs < w0 or bs >= w1)
+            marked += 1
+        else
+            store8(lm + k, 0)
+            store64(bs, 0)
+            store64(bs + 8, head)
+            if last == 0
+                last = bs
+            head = bs
+        k -= 1
+    if marked != 0 and last != 0
+        gc_sweep_keep(r, idx, head, last)
+    marked
+
+fn yg_sweep_span(r int, pb int, per int, csz int, idx int) int
+    mut marked := 0
+    mut head := load64(r + 8 * idx)
+    mut last := 0
+    mut k := per - 1
+    while k >= 0
+        bs := pb + k * csz
+        h := load64(bs)
+        if h.bit_and(256) != 0 and (bs < hs(W_BUMP + idx) or bs >= hs(W_BEND + idx))
+            marked += 1
+        else
+            store64(bs, 0)
+            store64(bs + 8, head)
+            if last == 0
+                last = bs
+            head = bs
+        k -= 1
+    if marked != 0 and last != 0
+        gc_sweep_keep(r, idx, head, last)
+    marked
+
+# ---- AIL_GC_YOUNG_CHECK: a full trace after each minor mark ----
+#
+# Every block reachable from the roots must be marked once a minor mark ends;
+# one that is not was hidden by a missing barrier. The trace uses a side
+# bitmap (one bit per 16 bytes) and its own work list, and changes no mark.
+
+## The block holding `w` without side effects, or 0.
+fn yc_find(w int) int
+    base := hs(H_BASE)
+    if w < base or w >= hs(H_TOP)
+        return 0
+    pi := (w - base) / PAGE
+    pt := hs(H_PAGES)
+    t := load64(pt + 8 * pi)
+    tag := t.bit_and(255)
+    pb := base + pi * PAGE
+    if tag == 1 or tag == 6
+        csz := t.shr(16).bit_and(65535)
+        bs := pb + (w - pb) / csz * csz
+        if bs + csz > pb + PAGE
+            return 0
+        idx := t.shr(8).bit_and(255)
+        if bs >= hs(H_BUMP + idx) and bs < hs(H_BEND + idx)
+            return 0
+        if load64(bs).bit_and(255) == 0
+            return 0
+        return bs
+    if tag == 2
+        return pb
+    if tag == 3
+        return base + t.shr(8) * PAGE
+    if tag == 4 or tag == 5
+        first := if tag == 5 then t.shr(8) else pi
+        e := load64(pt + 8 * first)
+        sb := base + first * PAGE
+        csz := e.shr(16).bit_and(65535)
+        bs := sb + (w - sb) / csz * csz
+        if bs + csz > sb + e.shr(32).bit_and(255) * PAGE
+            return 0
+        idx := e.shr(8).bit_and(255)
+        if bs >= hs(H_BUMP + idx) and bs < hs(H_BEND + idx)
+            return 0
+        if load64(bs).bit_and(255) == 0
+            return 0
+        return bs
+    0
+
+fn yc_marked(bs int) bool
+    base := hs(H_BASE)
+    pi := (bs - base) / PAGE
+    t := load64(hs(H_PAGES) + 8 * pi)
+    if t.bit_and(255) == 6
+        pb := base + pi * PAGE
+        csz := t.shr(16).bit_and(65535)
+        return load8(hs(H_LMAP) + pi * LMAP_STRIDE + (bs - pb) / csz) != 0
+    load64(bs).bit_and(256) != 0
+
+fn yc_leaf(bs int) bool
+    pi := (bs - hs(H_BASE)) / PAGE
+    load64(hs(H_PAGES) + 8 * pi).bit_and(255) == 6
+
+## Visit `w` (from block `parent`, 0 for a root): push it when new.
+fn yc_visit(w int, parent int, slot int)
+    bs := yc_find(w)
+    if bs == 0
+        return
+    off := (bs - hs(H_BASE)).shr(4)
+    vb := hs(YG_VIS) + off.shr(3)
+    bit := 1.shl(off.bit_and(7))
+    v := load8(vb)
+    if v.bit_and(bit) != 0
+        return
+    store8(vb, v.bit_or(bit))
+    if not yc_marked(bs)
+        yc_report(bs, parent, slot)
+    if yc_leaf(bs)
+        return
+    kind := load64(bs).bit_and(255)
+    if kind == KIND_STR or kind == KIND_BYTES or kind == KIND_ATOMIC
+        return
+    wk := hs(YG_WORK)
+    n := load64(wk)
+    store64(wk + 8 + 8 * n, bs)
+    store64(wk, n + 1)
+
+fn yc_report(bs int, parent int, slot int)
+    flush()
+    out_str("gc young check: reachable block not marked, kind ")
+    out_int(load64(bs).bit_and(255))
+    out_str(" size ")
+    out_int(load64(bs).shr(16))
+    if parent != 0
+        out_str(" from block kind ")
+        out_int(load64(parent).bit_and(255))
+        out_str(" size ")
+        out_int(load64(parent).shr(16))
+        out_str(" marked ")
+        out_int(if yc_marked(parent) then 1 else 0)
+        out_str(" at word ")
+        out_int((slot - parent) / 8)
+    else
+        out_str(" from a root")
+    out_str(" (minor ")
+    out_int(hs(YG_NMIN))
+    out_str(")\n")
+    trace_frames_n(0)
+    flush_to(2)
+    sys_exit(71)
+
+fn yc_scan(from int, to int, parent int)
+    base := hs(H_BASE)
+    top := hs(H_TOP)
+    mut p := from
+    while p < to
+        w := load64(p)
+        if w >= base and w < top
+            yc_visit(w, parent, p)
+        p += 8
+
+fn yg_check(sp int, m int)
+    zero_words(hs(YG_VIS), ((hs(H_TOP) - hs(H_BASE)) / 128 + 8) / 8 * 8)
+    wk := hs(YG_WORK)
+    store64(wk, 0)
+    yc_scan(m + 8 * H_REGS, m + 8 * (H_REGS + 10), 0)
+    yc_scan(sp, stack_end_self(), 0)
+    yc_scan(global(OUT_BUF), globals_end(), 0)
+    for k in 0..3
+        e := hs(HE_DATA + k)
+        if e != 0
+            yc_visit(e, 0, 0)
+    while load64(wk) > 0
+        n := load64(wk) - 1
+        store64(wk, n)
+        bs := load64(wk + 8 + 8 * n)
+        h := load64(bs)
+        if h.bit_and(255) == KIND_LIST
+            d := load64(bs + 24)
+            db := yc_find(d)
+            if db != 0
+                off := (db - hs(H_BASE)).shr(4)
+                vb := hs(YG_VIS) + off.shr(3)
+                bit := 1.shl(off.bit_and(7))
+                v := load8(vb)
+                if v.bit_and(bit) == 0
+                    store8(vb, v.bit_or(bit))
+                    if not yc_marked(db)
+                        yc_report(db, bs, bs + 24)
+                    dk := load64(db).bit_and(255)
+                    len := load64(bs + 8)
+                    if dk == KIND_LDATA
+                        yc_scan(db + 8, db + 8 + 8 * len, db)
+                    elif dk > KIND_FDATA and dk < 64
+                        yc_scan(db + 8, db + 8 + 8 * len * (dk - KIND_FDATA), db)
+        else
+            yc_scan(bs + 8, bs + 8 + h.shr(16) / 8 * 8, bs)
+
+## The cards of every old scannable block a word from `from` to `to` points into.
+fn yg_dirty_range(from int, to int)
+    base := hs(H_BASE)
+    top := hs(H_TOP)
+    mut p := from
+    while p < to
+        w := load64(p)
+        if w >= base and w < top
+            bs := yc_find(w)
+            if bs != 0 and not yc_leaf(bs)
+                h := load64(bs)
+                k := h.bit_and(255)
+                # Large blocks are left out: rescanning a big array on the
+                # stack at every minor collection costs more than it saves
+                # (PROTOTYPE: their fills across an allocation are unchecked).
+                if h.bit_and(256) != 0 and k != KIND_STR and k != KIND_BYTES and k != KIND_ATOMIC and h.shr(16) <= MID_MAX
+                    yg_card_range(bs + 8, h.shr(16) / 8)
+        p += 8

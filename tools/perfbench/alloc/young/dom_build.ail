@@ -1,0 +1,40 @@
+# A Garlic-like page load: a DOM tree that grows to a few hundred MB while each
+# node's parse makes short-lived tokens and strings.
+struct Node
+    tag str
+    text str
+    attrs List[str]
+    kids List[int]
+    parent int
+
+fn tokens(i int) List[str]
+    mut out := List[str]()
+    for k in 0..6
+        out.push("tok{i % 97}-{k}")
+    out
+
+fn main()
+    n := 900000
+    mut doc := List[Node]()
+    doc.push(Node(tag: "html", text: "", attrs: [], kids: [], parent: -1))
+    mut open := [0]
+    mut sum := 0
+    for i in 1..n
+        toks := tokens(i)
+        mut attrs := List[str]()
+        for t in toks
+            if t.len() % 3 == 0
+                attrs.push(t)
+        parent := open[open.len() - 1]
+        id := doc.len()
+        doc.push(Node(tag: "div{i % 13}", text: "text node {i} {toks[0]}", attrs: attrs, kids: [], parent: parent))
+        doc[parent].kids.push(id)
+        if i % 5 == 0
+            open.push(id)
+        if i % 7 == 0 and open.len() > 1
+            open.pop()
+        sum += toks.len()
+    mut total := 0
+    for nd in doc
+        total += nd.kids.len() + nd.attrs.len() + nd.text.len()
+    print("{doc.len()} {total} {sum}")

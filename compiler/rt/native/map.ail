@@ -393,6 +393,8 @@ fn map_find(m int, k int) int
         # call once `map_find` is inlined into the caller.
         e := load64(m + MAP_KCACHE + 8 * k.shr(5).bit_and(31))
         if e != 0 and load64(e + 8) == k
+            if store_card_on()
+                yg_card(m + 72)
             store64(m + 72, k)
             store64(m + 80, e)
             return e
@@ -425,11 +427,15 @@ fn map_probe(m int, k int, h int) int
     j := map_slot(m, h)
     s := load64(load64(m + 48) + 8 * j)
     if s == 0
+        if store_card_on()
+            yg_card(m + 88)
         store64(m + 88, k)
         store64(m + 96, h)
         return 0
     e := load64(m + 40) + 24 * (s - 1)
     if load64(e) == h and load64(e + 8) == k
+        if store_card_on()
+            yg_card(m + 72)
         store64(m + 72, k)
         store64(m + 80, e)
         if load64(m + 32) == 1
@@ -440,6 +446,8 @@ fn map_probe(m int, k int, h int) int
 ## Remember entry `e` of key `k`: the last key, and the key cache of a
 ## `str`-keyed table.
 fn map_found(m int, k int, e int)
+    if store_card_on()
+        yg_card(m + 72)
     store64(m + 72, k)
     store64(m + 80, e)
     if load64(m + 32) == 1
@@ -465,6 +473,8 @@ fn map_probe_from(m int, k int, h int, from int) int
             return e
         j = (j + 1).bit_and(load64(m + 24))
         s = load64(load64(m + 48) + 8 * j)
+    if store_card_on()
+        yg_card(m + 88)
     store64(m + 88, k)
     store64(m + 96, h)
     0
@@ -509,6 +519,10 @@ fn map_append(m int, h int, k int, v int) int
         map_rebuild(m)
     used := load64(m + 8)
     e := load64(m + 40) + 24 * used
+    if store_card_on()
+        yg_card(e + 8)
+    if store_card_on()
+        yg_card(e + 16)
     store64(e, h)
     store64(e + 8, k)
     store64(e + 16, v)
@@ -531,13 +545,13 @@ fn map_set(m int, k int, v int)
     # The key just found by `get` is remembered: store without a call.
     c := load64(m + 80)
     if c != 0 and load64(m + 72) == k
-        if store_wb_on()
+        if store_wb_on() or store_card_on()
             store_wb_at(c + 16)
         store64(c + 16, v)
         return
     e := map_find_after_miss(m, k)
     if e != 0
-        if store_wb_on()
+        if store_wb_on() or store_card_on()
             store_wb_at(e + 16)
         store64(e + 16, v)
         return
@@ -569,7 +583,7 @@ fn map_remove(m int, k int) bool
         return false
     store64(m + 80, 0)
     store64(e, -1)
-    if store_wb_on()
+    if store_wb_on() or store_card_on()
         store_wb_words(e + 8, 2)
     store64(e + 8, 0)
     store64(e + 16, 0)

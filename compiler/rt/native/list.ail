@@ -70,6 +70,8 @@ fn list_extend(xs List[int], ys List[int], size int)
     k := load64(q)
     while n + k > load64(p + 8)
         list_grow(p, size)
+    if store_card_on() and size == 8
+        yg_card_range(load64(p + 16) + 8 * n, k)
     copy_list(load64(p + 16) + size * n, load64(q + 16), size * k)
     store64(p, n + k)
 
@@ -79,7 +81,7 @@ fn list_remove_at(xs List[int], i int, size int)
     n := load64(p)
     data := load64(p + 16)
     # Element `i` goes and the tail moves down over it (ADR 1541).
-    if store_wb_on()
+    if store_wb_on() or store_card_on()
         store_wb_list(p, i, n)
     # The tail moves down in one block move (ail#1808).
     copy_list(data + size * i, data + size * (i + 1), size * (n - 1 - i))
@@ -92,16 +94,18 @@ fn list_insert(xs List[int], i int, w int, size int)
     if n == load64(p + 8)
         list_grow(p, size)
     # The tail moves up a place (ADR 1541).
-    if store_wb_on()
+    if store_wb_on() or store_card_on()
         store_wb_list(p, i, n)
     data := load64(p + 16)
     copy_back(data + size * (i + 1), data + size * i, size * (n - i))
+    if store_card_on() and size == 8
+        yg_card_range(data + 8 * i, n + 1 - i)
     list_set_word(data, size, i, w)
     store64(p, n + 1)
 
 fn list_clear(xs List[int])
     p := list_addr(xs)
-    if store_wb_on()
+    if store_wb_on() or store_card_on()
         store_wb_list(p, 0, load64(p))
     store64(p, 0)
 
@@ -109,13 +113,13 @@ fn list_clear(xs List[int])
 fn list_drop_last(xs List[int])
     p := list_addr(xs)
     n := load64(p)
-    if store_wb_on()
+    if store_wb_on() or store_card_on()
         store_wb_list(p, n - 1, n)
     store64(p, n - 1)
 
 fn list_reverse(xs List[int], size int)
     p := list_addr(xs)
-    if store_wb_on()
+    if store_wb_on() or store_card_on()
         store_wb_list(p, 0, load64(p))
     data := load64(p + 16)
     mut i := 0
@@ -329,7 +333,7 @@ fn list_extreme(xs List[int], kind int, greatest int) int
 ## `xs.swap(i, j)` for indexes already checked (type.coll.7).
 fn list_swap(xs List[int], i int, j int, size int)
     p := list_addr(xs)
-    if store_wb_on()
+    if store_wb_on() or store_card_on()
         store_wb_list(p, i, i + 1)
         store_wb_list(p, j, j + 1)
     data := load64(p + 16)

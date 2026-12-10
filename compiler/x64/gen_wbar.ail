@@ -8,6 +8,9 @@ use mir
 use codegen
 
 fn Gen.wbar(mut self, i mir.Inst)
+    if i.name.ends_with("%")
+        self.wbar_card(i)
+        return
     slow := self.a.label()
     done := self.a.label()
     if i.name.ends_with("!")
@@ -51,3 +54,39 @@ fn Gen.wbar_old(mut self, i mir.Inst)
         self.a.bind(skip)
         self.a.mov_ri(RDI, 0)
         self.a.bind(got)
+
+## PROTOTYPE #1974 (rt/native/gc_young.ail): a young build's card barrier. The
+## guarded word's address into r10, then its card byte set when it lies in the
+## heap region: `card[(a - base) >> 9] = 1`. Heap words 0 (base), 902 (span) and
+## 901 (cards).
+fn Gen.wbar_card(mut self, i mir.Inst)
+    form := i.name.replace("%", "")
+    if form == "store"
+        self.a.lea(S0, at(self.gpr(i.arg(0), S0), i.imm))
+    elif form == "stx"
+        self.a.lea(S0, self.indexed_mem(i))
+    elif form == "load64"
+        self.a.lea(S0, self.address(i))
+    elif form == "push"
+        l := self.gpr(i.arg(0), S0)
+        self.a.mov_rm(S1, at(l, 0))
+        self.a.mov_rm(S0, at(l, 16))
+        self.a.lea(S0, at_index(S0, S1, 8, 0))
+    else
+        l := self.gpr(i.arg(0), S0)
+        x := self.gpr(i.arg(1), S1)
+        if x == S1
+            self.a.mov_rm(S0, at(l, 16))
+            self.a.lea(S0, at_index(S0, S1, 8, 0))
+        else
+            self.a.mov_rm(S1, at(l, 16))
+            self.a.lea(S0, at_index(S1, x, 8, 0))
+    done := self.a.label()
+    self.a.mov_rm(S1, at_sym("globals", 8 * mir.HEAP_SLOT))
+    self.a.alu_rm("sub", S0, at(S1, 0))
+    self.a.alu_rm("cmp", S0, at(S1, 8 * 902))
+    self.a.jcc(CC_AE, done)
+    self.a.shift_ri("shr", S0, 9)
+    self.a.alu_rm("add", S0, at(S1, 8 * 901))
+    self.a.mov8_mi(at(S0, 0), 1)
+    self.a.bind(done)

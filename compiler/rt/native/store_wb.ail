@@ -31,6 +31,16 @@
 fn store_wb_on() bool
     false
 
+## PROTOTYPE #1974 (gc_young.ail): whether stores mark cards. False as written; a
+## young build gives it the body of `yg_card_on_young` (lower_gcmode.ail).
+fn store_card_on() bool
+    false
+
+## The card of the word at `a`, before a store into it (gc_young.ail).
+fn store_card(a int)
+    if store_card_on()
+        yg_card(a)
+
 ## The barrier's slow path for `w`, a word about to be overwritten: only a word
 ## inside the heap can be a pointer to an object, so the others are skipped
 ## here without taking `gc_wb`'s lock.
@@ -40,6 +50,8 @@ fn store_wb_old(w int)
 
 ## The barrier for the word at `a`, before a store overwrites it.
 fn store_wb_at(a int)
+    if store_card_on()
+        yg_card(a)
     if store_wb_on()
         store_wb_old(load64(a))
 
@@ -51,12 +63,16 @@ fn store_wb_word(w int)
 
 ## `store64(a, v)` with the barrier for the word it overwrites.
 fn store_wb_put(a int, v int)
+    if store_card_on()
+        yg_card(a)
     if store_wb_on()
         store_wb_old(load64(a))
     store64(a, v)
 
 ## `atomic_store(a, v)` with the barrier for the word it overwrites.
 fn store_wb_put_atomic(a int, v int)
+    if store_card_on()
+        yg_card(a)
     if store_wb_on()
         store_wb_old(atomic_load(a))
     atomic_store(a, v)
@@ -64,6 +80,8 @@ fn store_wb_put_atomic(a int, v int)
 ## The barrier for the `n` words from `a`, before they are overwritten
 ## together (a block shifted or sorted in place, a table cleared).
 fn store_wb_words(a int, n int)
+    if store_card_on()
+        yg_card_range(a, n)
     if store_wb_on()
         for k in 0..n
             store_wb_old(load64(a + 8 * k))
@@ -75,6 +93,12 @@ fn store_wb_words(a int, n int)
 ## (`KIND_FDATA + w`, native.flat.2), or no pointer at all (`KIND_ATOMIC`,
 ## numbers, booleans and bytes), which needs nothing.
 fn store_wb_list(p int, i int, j int)
+    if store_card_on() and j > i
+        d := load64(p + 16)
+        if d != 0
+            k := load64(d - 8).bit_and(255)
+            w := if k > KIND_FDATA and k < 64 then k - KIND_FDATA else 1
+            yg_card_range(d + 8 * w * i, w * (j - i))
     if not store_wb_on() or j <= i
         return
     data := load64(p + 16)

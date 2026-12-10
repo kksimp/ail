@@ -29,6 +29,10 @@ pub fn gc_lowpause_module(m Module) bool
 ## After `lower_rt`: choose the collector, and for a low-pause build lower its
 ## start-up and barrier functions and call the start-up from `rt.init`.
 fn Lower.gc_mode_pick(mut self, r ast.Program)
+    # PROTOTYPE #1974 (rt/native/gc_young.ail): `AIL_GC_YOUNG=1` while building.
+    if (env.get("AIL_GC_YOUNG") else "") == "1"
+        self.gc_young_pick(r)
+        return
     if not self.gc_wants_lowpause()
         return
     # Chosen because the program can listen, not by `--gc` or the `gc` key: the default collector until a socket
@@ -111,3 +115,32 @@ fn Lower.gc_lower_rt_more(mut self, r ast.Program, names List[str])
         # ADR 1543: a runtime body is a stub until `rt_full` parses its text.
         self.lower_fn(self.rt_full(decls[name]))
     self.is_rt = false
+
+## PROTOTYPE #1974: a young build. Start-up `rt.gc_young_start` at the end of
+## `rt.init`, the runtime's card test `rt.store_card_on` made true, and the note
+## that lower_barrier.ail reads to put card barriers in compiled code.
+fn Lower.gc_young_pick(mut self, r ast.Program)
+    self.gc_lower_rt_more(r, ["rt.gc_young_start", "rt.yg_card_range", "rt.yg_card_on_young"])
+    mut at := -1
+    for k in 0..self.funcs.len()
+        if self.funcs[k].name == "rt.store_card_on"
+            at = k
+    if at >= 0
+        for f in self.funcs
+            if f.name == "rt.yg_card_on_young"
+                mut on := f
+                on.name = "rt.store_card_on"
+                self.funcs[at] = on
+    for k in 0..self.funcs.len()
+        if self.funcs[k].name == "rt.init"
+            for b in 0..self.funcs[k].blocks.len()
+                if self.funcs[k].blocks[b].term.kind == "return"
+                    mut call_start := inst(-1, "call", [])
+                    call_start.name = "rt.gc_young_start"
+                    self.funcs[k].blocks[b].insts.push(call_start)
+    self.tk.notes.push(GC_YOUNG_NOTE)
+
+pub GC_YOUNG_NOTE := "gc\tyoung"
+
+pub fn gc_young_module(m Module) bool
+    m.notes.contains(GC_YOUNG_NOTE)
