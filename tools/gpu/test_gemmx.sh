@@ -10,13 +10,33 @@ trap 'rm -rf "$out"' EXIT
 sed -e '/^#include/d' -e '/^using namespace metal;/d' -e 's/<thread /</g' -e 's/^    threadgroup \(MX_XT\|half\) \([a-z]*\)\[/    static \1 \2[/' \
     tools/gpu/msl/gemmx.h > "$out/gemmx.cpp.h"
 grep -q 'static MX_XT xs\[' "$out/gemmx.cpp.h" && grep -q 'static half ws\[' "$out/gemmx.cpp.h"
-# BM BN BK HMMA XF SGL DB PF XH ORDER
-for cfg in "32 32 32 0 0 0 0 1 0 0" "32 32 32 0 0 0 0 0 0 0" "32 32 32 1 0 0 0 1 0 0" "32 32 32 1 0 1 0 1 0 0" \
-    "32 32 32 0 1 0 0 1 0 0" "32 32 32 0 0 0 1 1 0 0" "64 32 32 0 0 0 0 1 0 4" "32 64 32 0 0 0 0 1 0 0" \
-    "64 64 32 1 0 1 1 1 0 0" "32 32 64 0 0 0 0 1 0 0" "64 64 64 0 0 0 0 1 0 3" "32 128 32 0 0 0 0 1 0 0" \
-    "32 32 32 0 0 0 0 1 1 0"; do
-    set -- $cfg
+build() { # BM BN BK HMMA XF SGL DB PF XH ORDER WM GLU OH RES -> $out/gemmx
     g++ -O1 -g -std=c++20 -pthread -Wno-attributes -fsanitize=address,undefined -DMX_BM=$1 -DMX_BN=$2 -DMX_BK=$3 -DMX_HMMA=$4 \
-        -DMX_XF=$5 -DMX_SGL=$6 -DMX_DB=$7 -DMX_PF=$8 -DMX_XH=$9 -DMF_ORDER=${10} -I"$out" -o "$out/gemmx" tools/gpu/test_gemmx.cpp
+        -DMX_XF=$5 -DMX_SGL=$6 -DMX_DB=$7 -DMX_PF=$8 -DMX_XH=$9 -DMF_ORDER=${10} -DMX_WM=${11} -DMX_GLU=${12} -DMX_OH=${13} \
+        -DMX_RES=${14} -I"$out" -o "$out/gemmx" tools/gpu/test_gemmx.cpp
+}
+# BM BN BK HMMA XF SGL DB PF XH ORDER WM GLU OH RES
+for cfg in "32 32 32 0 0 0 0 1 0 0 2 0 0 0" "32 32 32 0 0 0 0 0 0 0 2 0 0 0" "32 32 32 1 0 0 0 1 0 0 2 0 0 0" \
+    "32 32 32 1 0 1 0 1 0 0 2 0 0 0" "32 32 32 0 1 0 0 1 0 0 2 0 0 0" "32 32 32 0 0 0 1 1 0 0 2 0 0 0" \
+    "64 32 32 0 0 0 0 1 0 4 2 0 0 0" "32 64 32 0 0 0 0 1 0 0 2 0 0 0" "64 64 32 1 0 1 1 1 0 0 2 0 0 0" \
+    "32 32 64 0 0 0 0 1 0 0 2 0 0 0" "64 64 64 0 0 0 0 1 0 3 2 0 0 0" "32 128 32 0 0 0 0 1 0 0 2 0 0 0" \
+    "32 32 32 0 0 0 0 1 1 0 2 0 0 0" \
+    "32 128 32 0 0 0 0 1 0 0 1 0 0 0" "32 64 32 1 0 1 0 1 0 4 1 0 0 0" "64 32 32 0 0 0 0 1 0 0 4 0 0 0" \
+    "64 64 32 0 0 0 0 1 0 0 2 0 0 0" "32 128 32 0 0 0 0 1 1 0 1 0 0 0" \
+    "32 64 32 0 0 0 0 1 0 0 2 1 0 0" "32 128 32 0 0 0 0 1 0 3 1 1 1 0" "64 64 32 1 0 1 0 1 0 0 2 1 1 0" \
+    "32 32 32 0 0 0 0 1 0 0 2 1 0 0" "32 64 32 0 0 0 0 1 0 0 2 0 0 1" "32 128 32 0 0 0 0 1 1 0 1 0 0 1"; do
+    build $cfg
     "$out/gemmx"
 done
+# The fused epilogues' bits: the plain kernel's outputs followed by `swiglu_tok_f32` (in f32, no fused multiply-add) and by
+# `add_f32` against the kernels with MX_GLU (f32 and half outputs) and MX_RES, on one case
+build 32 64 32 0 0 0 0 1 0 0 2 0 0 0
+MX_DUMP="$out/plain2" MX_DUMP_ROWS=192 "$out/gemmx"
+MX_DUMP="$out/plain1" MX_DUMP_ROWS=96 "$out/gemmx"
+build 32 64 32 0 0 0 0 1 0 0 2 1 0 0
+MX_DUMP="$out/glu" MX_DUMP_ROWS=96 "$out/gemmx"
+build 32 128 32 0 0 0 0 1 0 0 1 1 1 0
+MX_DUMP="$out/gluh" MX_DUMP_ROWS=96 "$out/gemmx"
+build 64 64 32 0 0 0 0 1 0 0 2 0 0 1
+MX_DUMP="$out/res" MX_DUMP_ROWS=96 "$out/gemmx"
+python3 -I tools/gpu/test_gemmx_bits.py "$out" 45 96

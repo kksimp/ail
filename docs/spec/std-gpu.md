@@ -939,18 +939,27 @@ checks the sum on every device and 1, 2, 3 and 5 copies against the whole produc
 `quant.gemm_x_job(p, g, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, ostride, obase, offs)` are the MLX matrix's
 product in the tile shape of MLX's own quantized product (`tools/gpu/msl/gemmx.h`, an algorithm port of MLX's MIT-licensed
 `affine_qmm_t`): a `quant.GemmX` `g` of `bm` tokens (32 or 64) by `bn` rows (32, 64 or 128) by `bk` columns a step (32 or 64,
-`cols` a multiple of it), 2 x 2 SIMD groups whose 8 x 8 fragments are loaded element by element from half-precision tiles
+`cols` a multiple of it), `wm` SIMD groups along the tokens by 4 / `wm` along the rows (1, 2 or 4; 2 x 2 as MLX) whose 8 x 8 fragments are loaded element by element from half-precision tiles
 (`hmma`: half fragments, else float; `sgl`: `simdgroup_load`; `xf`: an f32 activations' tile; `db`: two sets of tiles, one
 barrier a step; `pf`: the next step's loads before the products; `xh`: half activations in device memory), the results
 stored from the fragments to `out` as `gemm_f_job_shape`; the tiles must fit 32 KiB, any other shape traps. Its error is
 `gemm_f_pipeline(dev, bt, true, true)`'s (`gemm_f_pipeline(dev, bt, true, false)`'s with `xf` or `xh`). On Metal (unless
 `AIL_GPU_GEMM_KERNEL=u4f`) a `Prefiller` whose weights' tile is half precision runs its MLX products of more than 16 tokens
 this way, the shape from `AIL_GPU_GEMM_MX` ("BM BN BK" then any of hmma, xf, sgl, db, nopf; `quant.gemm_x_knob()`, named
-by `GemmX.name()`; default 32 64 32, the M2's fastest). tests/cases/std_gpu_gemmf.ail checks every shape on Metal, tools/gpu/test_gemmx.sh
-runs the kernel as C++ against a double-precision product, and tools/gpu/layer/mxbench.ail times it against `gemm_u4f`.
+by `GemmX.name()`; default 32 64 32, the M2's fastest; also wm1, wm4, xh), or per product from `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`,
+`AIL_GPU_MX_GU` and `AIL_GPU_MX_DOWN` when set. `quant.gemm_x_job_ex(p, g, w, sc, bi, x, bias, out, res, rows, ...)` adds the
+epilogues: with `g.res` each output is `res` at the same place plus the product (`Ops32.add`'s bits); with `g.glu` the weights'
+rows are a gated product's gate then up rows, `rows` the output's, and each output is SwiGLU's `g / (1 + exp32(-g)) * u` of
+std.gpu.36 in the same f32 operations (`swiglu_tok_f32`'s bits), written as half precision with `g.oh` (the bits the next
+product's tile would round it to). The `Prefiller` adds the residual of o and down in their products (`AIL_GPU_MX_RES=0` turns
+it off) and makes the SwiGLU of a gated SiLU feed-forward in the gate_up product (`AIL_GPU_MX_GLU=0`), as half precision read
+by the down product with `xh` when that adds its residual (`AIL_GPU_MX_OH=0` keeps f32): the same numbers as the separate
+passes, with three dispatches a layer fewer. tests/cases/std_gpu_gemmf.ail checks every shape and epilogue on Metal,
+tools/gpu/test_gemmx.sh runs the kernel as C++ against a double-precision product and the epilogues' bits against the plain
+kernel followed by the passes, and tools/gpu/layer/mxbench.ail times it against `gemm_u4f`.
 The tiled products take an epilogue `epi` (`quant.gemm_f_pipeline_epi(dev, bt, br, bk, nthr, halfw, halfx, epi)`,
-`gemm_k_pipeline_epi(..., epi)`, `gemm_c_pipeline_epi(..., epi)`, `gemm_x_pipeline_epi(dev, g, epi)`; `MF_EPI` of gemmf.h and
-gemmx.h, any other value traps): 0 stores as above; 1 adds the result to what `out` holds; 2 is SwiGLU of a stacked gate and
+`gemm_k_pipeline_epi(..., epi)`, `gemm_c_pipeline_epi(..., epi)`, `gemm_x_pipeline_epi(dev, g, epi)`; `MF_EPI` of gemmf.h, any other value
+traps; for `gemm_mx` `quant.gemm_x_epi(g, epi)`, 1 `g.res` and 2 `g.glu` with `rows` the output's, as above): 0 stores as above; 1 adds the result to what `out` holds; 2 is SwiGLU of a stacked gate and
 up matrix of `rows` = 2 h rows (h a multiple of 16): the tile's local row `16 p + w` (w < 32) reads gate row `16 p + w` for
 w < 16 and up row `h + 16 p + w - 16` after, and `out[t * ostride + j]` is `swiglu_tok_f32`'s number (std.gpu.36) of gate and
 up row `j`, each with its bias; `quant.gemm_k_glu_job(p, wg, wu, uoff, x, bias, out, h, cols, ntok, hasb, bt, offs)` reads the up
@@ -961,7 +970,8 @@ tiled products), SwiGLU into the gate and up product (epilogue 2, `a` written di
 K-quant parts of one format and size), RoPE and the key and value writes in one job (`Prefill32.rope_kv`, `rope_kv_tok_f32`) and
 the RMSNorm's squares in registers (`Prefill32.rms1`, `rms1_tok_f32`; RMSNorm models). Each keeps the bits of the dispatches it
 replaces (std.gpu.25's order of operations, no fused multiply-add in the SwiGLU), so a pass makes the same numbers with it off;
-tests/cases/std_gpu_fuse.ail checks the logits of batches of an MLX and a K-quant model with each fusion off and on.
+On `gemm_mx` products (Metal) the `AIL_GPU_MX_RES`, `AIL_GPU_MX_GLU` and `AIL_GPU_MX_OH` epilogues above are
+taken first, and `AIL_GPU_FUSE` without `res` or `glu` turns those off too. tests/cases/std_gpu_fuse.ail checks the logits of batches of an MLX and a K-quant model with each fusion off and on.
 *(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
 
 ```ail rules=std.gpu.55 norun

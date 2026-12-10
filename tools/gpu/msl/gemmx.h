@@ -19,7 +19,17 @@
 //   MX_SGL 1: fragments with `simdgroup_load` (B transposed) instead of element loads (with MX_HMMA and not MX_XF)
 //   MX_DB 1: two sets of tiles, one barrier a step instead of two (the tiles must fit 32 KiB of threadgroup memory)
 //   MX_PF 0: the step's loads after the barrier, as MLX (1, the default: issued before the previous step's products)
-//   MX_XH 1: `x` is half precision in device memory (the micro-benchmark only; the Prefiller's activations are f32)
+//   MX_XH 1: `x` is half precision in device memory (the micro-benchmark, and the down product after `MX_GLU` with `MX_OH`)
+//   MX_WM 1, 2 or 4: SIMD groups along the tokens (4 / MX_WM along the rows); 2, MLX's 2 x 2. A SIMD group holds
+//     MX_BM / (8 MX_WM) x MX_BN / (8 (4 / MX_WM)) accumulators: 32 128 32 with MX_WM 1 is 4 x 4 of them (8 fragment loads
+//     for 16 products a step of 8 columns, against 6 for 8 at 32 64 32)
+//   MX_GLU 1: the gated product's SwiGLU in the epilogue (std.gpu.36): the weights are `2 rows` rows, the gate in rows
+//     0 .. rows and the up product in rows .. 2 rows; a tile holds MX_BN / 2 of each, so each lane holds both numbers of an
+//     output, and `out[t * ostride + obase + r]` is `swiglu_tok_f32`'s g / (1 + exp32(-g)) * u (same operations, no fused
+//     multiply-add), with g and u the sums plus their bias as `hasb`: no SwiGLU pass, half the output written
+//   MX_OH 1 (with MX_GLU): `out` is half precision (the next product's tile would round it to half anyway: same bits)
+//   MX_RES 1: `out[i] = res[i] + (sum + bias)` (`Ops32.add` of the residual in the epilogue, same bits); `res` is buffer 6
+//     and the constants move up by one
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -51,8 +61,36 @@ using namespace metal;
 #ifndef MX_XH
 #define MX_XH 0
 #endif
+#ifndef MX_WM
+#define MX_WM 2
+#endif
+#ifndef MX_GLU
+#define MX_GLU 0
+#endif
+#ifndef MX_OH
+#define MX_OH 0
+#endif
+#ifndef MX_RES
+#define MX_RES 0
+#endif
 #ifndef MF_ORDER
 #define MF_ORDER 0
+#endif
+#define MX_WN (4 / MX_WM)
+#if MX_WM != 1 && MX_WM != 2 && MX_WM != 4
+#error "MX_WM is 1, 2 or 4"
+#endif
+#if MX_BM % (8 * MX_WM) != 0 || MX_BN % (8 * MX_WN) != 0
+#error "the tile holds whole fragments of every SIMD group"
+#endif
+#if MX_GLU && (MX_BN / (8 * MX_WN)) % 2 != 0
+#error "MX_GLU needs an even number of fragments a SIMD group along the rows"
+#endif
+#if MX_OH && !MX_GLU
+#error "MX_OH needs MX_GLU"
+#endif
+#if MX_GLU && MX_RES
+#error "MX_GLU and MX_RES are separate epilogues"
 #endif
 #if MX_HMMA && MX_XF
 #error "MX_XF needs float fragments"
@@ -61,9 +99,11 @@ using namespace metal;
 #error "MX_SGL needs half fragments and a half activations' tile"
 #endif
 
-// accumulators a SIMD group along the tokens and the rows; padded rows of the tiles (8 halves: 16 bytes)
-#define MX_TM (MX_BM / 16)
-#define MX_TN (MX_BN / 16)
+// accumulators a SIMD group along the tokens and the rows (8 MX_WM and 8 MX_WN apart); padded rows of the tiles (8 halves)
+#define MX_TM (MX_BM / (8 * MX_WM))
+#define MX_TN (MX_BN / (8 * MX_WN))
+// rows of the output a tile (half the tile's rows with MX_GLU)
+#define MX_OR (MX_GLU ? MX_BN / 2 : MX_BN)
 #define MX_LD (MX_BK + 8)
 // bytes of weights a thread dequantises a step (4, 8 or 16) and threads a row of the tile
 #define MX_WB (MX_BN * MX_BK / 2 / 128)
@@ -94,21 +134,36 @@ using namespace metal;
 #define MX_XIN float
 #define MX_XIN4 float4
 #endif
-
-// `MF_EPI` 0, 1 or 2: the epilogues of gemmf.h (store; add to `out`; SwiGLU of the paired gate and up rows of a stacked matrix,
-// `MX_BN / 16` even, so a lane's fragments j and j + 1 hold a gate row and its up row, 16 apart in the tile).
-#ifndef MF_EPI
-#define MF_EPI 0
+#if MX_OH
+#define MX_OT half
+#else
+#define MX_OT float
 #endif
-#if MF_EPI == 2
-// the SwiGLU's operations each rounded, as ops32.h's (no fused multiply-add, the division correctly rounded): its bits
+// the constants' buffer indices: after `res` with MX_RES
+#if MX_RES
+#define MX_K6 7
+#define MX_K7 8
+#define MX_K8 9
+#define MX_K9 10
+#define MX_K10 11
+#define MX_K11 12
+#define MX_K12 13
+#define MX_K13 14
+#else
+#define MX_K6 6
+#define MX_K7 7
+#define MX_K8 8
+#define MX_K9 9
+#define MX_K10 10
+#define MX_K11 11
+#define MX_K12 12
+#define MX_K13 13
+#endif
+
+#if MX_GLU
+// `e32_exp` of ops32.h (Cephes' expf with explicit operations), so the SwiGLU is `swiglu_tok_f32`'s bits; no fused multiply-add
 #pragma METAL fp contract(off)
-static inline int mx_glu_row(int l, int h) {
-    int p = l / 32;
-    int q = l % 32;
-    return q < 16 ? 16 * p + q : h + 16 * p + q - 16;
-}
-// exp32 of ops32.h (Cephes' expf with explicit operations), so the epilogue's SwiGLU is `swiglu_tok_f32`'s
+static inline float mx_pow2(int k) { return as_type<float>(uint(k + 127) << 23); }
 static inline float mx_exp(float x) {
     if (x != x) return x;
     if (x >= 88.0f) return as_type<float>(0x7F800000u);
@@ -124,17 +179,8 @@ static inline float mx_exp(float x) {
     y = y * r + 1.6666665459E-1f;
     y = y * r + 5.0000001201E-1f;
     y = y * z + r + 1.0f;
-    return y * as_type<float>(uint(int(fx) + 127) << 23);
+    return y * mx_pow2(int(fx));
 }
-static inline float mx_swiglu(float gi, float up) { return gi / (1.0f + mx_exp(-gi)) * up; }
-#define MX_ROW(l) mx_glu_row((l), rows / 2)
-#else
-#define MX_ROW(l) (l)
-#endif
-#if MF_EPI == 1
-#define MX_STORE(op, v) *(op) = *(op) + (v)
-#else
-#define MX_STORE(op, v) *(op) = (v)
 #endif
 
 static inline float mx_scale(ushort h, int sfmt) {
@@ -157,32 +203,36 @@ static inline float mx_scale(ushort h, int sfmt) {
         b = row_in ? mx_scale(bip[g], sfmt) : 0.0f;                                                                            \
     } while (0)
 
-// Buffers: 0 weights, 1 scales, 2 biases, 3 x, 4 bias, 5 out. Constants: 6 rows, 7 cols, 8 ntok, 9 group, 10 sfmt, 11 hasb,
-// 12 ostride, 13 obase (as `gemm_u4f`). `cols` a multiple of `MX_BK`, `group` a multiple of 32.
+// Buffers: 0 weights, 1 scales, 2 biases, 3 x, 4 bias, 5 out (6 res with MX_RES). Constants: 6 rows, 7 cols, 8 ntok, 9 group,
+// 10 sfmt, 11 hasb, 12 ostride, 13 obase (as `gemm_u4f`; one later with MX_RES). `cols` a multiple of `MX_BK`, `group` a
+// multiple of 32. With MX_GLU `rows` is the output's rows (the weights have twice as many).
 kernel void gemm_mx(
     device const uchar *w [[buffer(0)]],
     device const ushort *sc [[buffer(1)]],
     device const ushort *bi [[buffer(2)]],
     device const MX_XIN *x [[buffer(3)]],
     device const float *bias [[buffer(4)]],
-    device float *out [[buffer(5)]],
-    constant int &rows [[buffer(6)]],
-    constant int &cols [[buffer(7)]],
-    constant int &ntok [[buffer(8)]],
-    constant int &group [[buffer(9)]],
-    constant int &sfmt [[buffer(10)]],
-    constant int &hasb [[buffer(11)]],
-    constant int &ostride [[buffer(12)]],
-    constant int &obase [[buffer(13)]],
+    device MX_OT *out [[buffer(5)]],
+#if MX_RES
+    device const float *res [[buffer(6)]],
+#endif
+    constant int &rows [[buffer(MX_K6)]],
+    constant int &cols [[buffer(MX_K7)]],
+    constant int &ntok [[buffer(MX_K8)]],
+    constant int &group [[buffer(MX_K9)]],
+    constant int &sfmt [[buffer(MX_K10)]],
+    constant int &hasb [[buffer(MX_K11)]],
+    constant int &ostride [[buffer(MX_K12)]],
+    constant int &obase [[buffer(MX_K13)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup MX_XT xs[MX_NB * MX_BM * MX_LD];
     threadgroup half ws[MX_NB * MX_BN * MX_LD];
-    int nrt = (rows + MX_BN - 1) / MX_BN;
+    int nrt = (rows + MX_OR - 1) / MX_OR;
 #if MF_ORDER == 0
-    int r0 = (int(tg) % nrt) * MX_BN;
+    int r0 = (int(tg) % nrt) * MX_OR;
     int t0 = (int(tg) / nrt) * MX_BM;
 #else
     int ntt = (ntok + MX_BM - 1) / MX_BM;
@@ -190,15 +240,22 @@ kernel void gemm_mx(
     int left = nrt - pan * MF_ORDER;
     int pw = left < MF_ORDER ? left : MF_ORDER;
     int inp = int(tg) - pan * MF_ORDER * ntt;
-    int r0 = (pan * MF_ORDER + inp % pw) * MX_BN;
+    int r0 = (pan * MF_ORDER + inp % pw) * MX_OR;
     int t0 = (inp / pw) * MX_BM;
 #endif
     int groups = cols / group;
     // the weights this thread dequantises: bytes `lb ..` +`MX_WB` of the step in row `lr` of the tile
     int lr = int(tid) / MX_TPR;
     int lb = (int(tid) % MX_TPR) * MX_WB;
+#if MX_GLU
+    // the tile's rows 0 .. MX_BN / 2 are gate rows r0 .., the rest the up rows rows + r0 ..
+    int lo = lr % (MX_BN / 2);
+    bool row_in = r0 + lo < rows;
+    int row = (row_in ? r0 + lo : rows - 1) + (lr / (MX_BN / 2)) * rows;
+#else
     bool row_in = r0 + lr < rows;
-    int row = MX_ROW(row_in ? r0 + lr : rows - 1);
+    int row = row_in ? r0 + lr : rows - 1;
+#endif
     device const uchar *wp = w + ulong(row) * ulong(cols / 2) + ulong(lb);
     device const ushort *scp = sc + ulong(row) * ulong(groups);
     device const ushort *bip = bi + ulong(row) * ulong(groups);
@@ -206,9 +263,9 @@ kernel void gemm_mx(
     int qid = int(lane) / 4;
     int fm = (qid & 4) + (int(lane) / 2) % 4;
     int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
-    // the SIMD group's first token and row in the tile; its fragments are 16 apart
-    int tm = 8 * (int(sg) / 2);
-    int tn = 8 * (int(sg) % 2);
+    // the SIMD group's first token and row in the tile; its fragments are 8 MX_WM and 8 MX_WN apart
+    int tm = 8 * (int(sg) / MX_WN);
+    int tn = 8 * (int(sg) % MX_WN);
     simdgroup_float8x8 acc[MX_TM][MX_TN];
     for (int i = 0; i < MX_TM; i++)
         for (int j = 0; j < MX_TN; j++) acc[i][j] = simdgroup_float8x8(0.0f);
@@ -251,19 +308,19 @@ kernel void gemm_mx(
             simdgroup_barrier(mem_flags::mem_none);
             for (int i = 0; i < MX_TM; i++) {
 #if MX_SGL
-                simdgroup_load(a[i], xb + (tm + 16 * i) * MX_LD + kk, MX_LD);
+                simdgroup_load(a[i], xb + (tm + 8 * MX_WM * i) * MX_LD + kk, MX_LD);
 #else
-                threadgroup const MX_XT *ap = xb + (tm + 16 * i + fm) * MX_LD + kk + fn;
+                threadgroup const MX_XT *ap = xb + (tm + 8 * MX_WM * i + fm) * MX_LD + kk + fn;
                 reinterpret_cast<thread MX_FE2 &>(a[i].thread_elements()) = MX_FE2(MX_FE(ap[0]), MX_FE(ap[1]));
 #endif
             }
             simdgroup_barrier(mem_flags::mem_none);
             for (int j = 0; j < MX_TN; j++) {
 #if MX_SGL
-                simdgroup_load(bm[j], wb + (tn + 16 * j) * MX_LD + kk, MX_LD, ulong2(0, 0), true);
+                simdgroup_load(bm[j], wb + (tn + 8 * MX_WN * j) * MX_LD + kk, MX_LD, ulong2(0, 0), true);
 #else
-                // B's element (k fm, n fn + e) is the weight of the tile's row tn + 16 j + fn + e at column kk + fm
-                threadgroup const half *bp = wb + (tn + 16 * j + fn) * MX_LD + kk + fm;
+                // B's element (k fm, n fn + e) is the weight of the tile's row tn + 8 MX_WN j + fn + e at column kk + fm
+                threadgroup const half *bp = wb + (tn + 8 * MX_WN * j + fn) * MX_LD + kk + fm;
                 reinterpret_cast<thread MX_FE2 &>(bm[j].thread_elements()) = MX_FE2(MX_FE(bp[0]), MX_FE(bp[MX_LD]));
 #endif
             }
@@ -275,28 +332,38 @@ kernel void gemm_mx(
         buf = 1 - buf;
 #endif
     }
-    // the results from the accumulators: token t0 + tm + 16 i + fm, rows r0 + tn + 16 j + fn and the next
+    // the results from the accumulators: token t0 + tm + 8 MX_WM i + fm, rows r0 + tn + 8 MX_WN j + fn and the next
     for (int i = 0; i < MX_TM; i++) {
-        int t = t0 + tm + 16 * i + fm;
+        int t = t0 + tm + 8 * MX_WM * i + fm;
         if (t >= ntok) continue;
-        device float *op = out + ulong(t) * ulong(ostride) + ulong(obase);
-#if MF_EPI == 2
-        // fragment j (even) holds gate rows `jo`, `jo + 1` of the output, fragment j + 1 their up rows
-        int h = rows / 2;
-        for (int j = 0; j < MX_TN; j += 2) {
-            int jo = r0 / 2 + 8 * j + tn + fn;
+        device MX_OT *op = out + ulong(t) * ulong(ostride) + ulong(obase);
+#if MX_RES
+        device const float *rp = res + ulong(t) * ulong(ostride) + ulong(obase);
+#endif
+#if MX_GLU
+        // fragment j (gate rows) and j + MX_TN / 2 (the same rows of the up product, MX_BN / 2 further) are in this lane
+        for (int j = 0; j < MX_TN / 2; j++) {
+            int r = r0 + tn + 8 * MX_WN * j + fn;
             float2 g = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
-            float2 u = reinterpret_cast<thread float2 &>(acc[i][j + 1].thread_elements());
-            if (jo < h) op[jo] = mx_swiglu(g.x + (hasb != 0 ? bias[jo] : 0.0f), u.x + (hasb != 0 ? bias[h + jo] : 0.0f));
-            if (jo + 1 < h)
-                op[jo + 1] = mx_swiglu(g.y + (hasb != 0 ? bias[jo + 1] : 0.0f), u.y + (hasb != 0 ? bias[h + jo + 1] : 0.0f));
+            float2 u = reinterpret_cast<thread float2 &>(acc[i][j + MX_TN / 2].thread_elements());
+            for (int e = 0; e < 2; e++) {
+                if (r + e >= rows) continue;
+                float gi = g[e] + (hasb != 0 ? bias[r + e] : 0.0f);
+                float ui = u[e] + (hasb != 0 ? bias[rows + r + e] : 0.0f);
+                op[r + e] = MX_OT(gi / (1.0f + mx_exp(-gi)) * ui);
+            }
         }
 #else
         for (int j = 0; j < MX_TN; j++) {
-            int r = r0 + tn + 16 * j + fn;
+            int r = r0 + tn + 8 * MX_WN * j + fn;
             float2 v = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
-            if (r < rows) MX_STORE(op + r, v.x + (hasb != 0 ? bias[obase + r] : 0.0f));
-            if (r + 1 < rows) MX_STORE(op + r + 1, v.y + (hasb != 0 ? bias[obase + r + 1] : 0.0f));
+#if MX_RES
+            if (r < rows) op[r] = rp[r] + (v.x + (hasb != 0 ? bias[obase + r] : 0.0f));
+            if (r + 1 < rows) op[r + 1] = rp[r + 1] + (v.y + (hasb != 0 ? bias[obase + r + 1] : 0.0f));
+#else
+            if (r < rows) op[r] = v.x + (hasb != 0 ? bias[obase + r] : 0.0f);
+            if (r + 1 < rows) op[r + 1] = v.y + (hasb != 0 ? bias[obase + r + 1] : 0.0f);
+#endif
         }
 #endif
     }
