@@ -1988,6 +1988,8 @@ M_SLEEPERS := 56
 M_INPLACE := 1
 # A task trapped inside such a block: the value may be half-written.
 M_POISON := 2
+# A binding reads the value in place (`mutex_lend`): a `with` block copies it first.
+M_LENT := 4
 
 fn mutex_new(v int) int
     m := alloc(64, KIND_ENV)
@@ -2094,6 +2096,34 @@ fn mutex_get(m int) int
     mutex_leave(m)
     v
 
+## `x := m.get()` that reads the value in place (#2428): as `mutex_get`, and
+## marks the value lent, so a `with` block changes a copy (`mutex_lent`).
+fn mutex_lend(m int) int
+    det_yield()
+    mutex_enter(m, false)
+    if mutex_poison_fault(m) == 0
+        mutex_leave(m)
+        return 0
+    v := load64(m + M_VAL)
+    if load64(m + M_OWN) == 0
+        store64(m + M_STATE, load64(m + M_STATE).bit_or(M_LENT))
+    mutex_leave(m)
+    v
+
+## After `mutex_lend`: whether this thread holds `m` (a `with` block or `lock`
+## that may change the value while the binding lives), so the binding copies.
+fn mutex_mine(m int) bool
+    load64(m + M_OWN) == thread_id()
+
+## In a `with` block that holds `m`: whether a binding reads its value in place,
+## so the block must change a copy; the copy it stores is lent to nobody.
+fn mutex_lent(m int) bool
+    lock(m + M_LOCK)
+    s := load64(m + M_STATE)
+    store64(m + M_STATE, s.bit_and(M_LENT.bit_not()))
+    unlock(m + M_LOCK)
+    s.bit_and(M_LENT) != 0
+
 ## `m.set(v)`: also gives a poisoned mutex a known value again (ADR 1515).
 fn mutex_set(m int, v int)
     det_yield()
@@ -2138,7 +2168,7 @@ fn mutex_with(m int, msg str) int
     v := mutex_lock(m)
     if v != 0
         lock(m + M_LOCK)
-        store64(m + M_STATE, M_INPLACE)
+        store64(m + M_STATE, M_INPLACE.bit_or(load64(m + M_STATE).bit_and(M_LENT)))
         task_wb(m + M_WHERE)
         store64(m + M_WHERE, str_addr(msg))
         unlock(m + M_LOCK)

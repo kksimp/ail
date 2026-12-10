@@ -396,7 +396,7 @@ fn Lower.lower_with(mut self, mex ast.Expr, var str, body List[ast.Stmt], pos as
     msg := str_value("a task trapped inside the `with` block at {path}:{pos.line} and left this mutex's value half-written; `m.set(v)` gives it a known value again")
     w := call("rt.mutex_with", [m.id, msg], Ty.Opt(elem))
     self.mutex_lock_check(w, pos)
-    x := unwrap(Val(id: w, ty: Ty.Opt(elem)))
+    x := self.with_own(m.id, unwrap(Val(id: w, ty: Ty.Opt(elem))))
     scopes.push(Map[str, str]())
     declare(var, elem, x.id)
     key := lookup(var) else
@@ -493,3 +493,61 @@ fn Lower.is_task_cancel(self, recv ast.Expr, name str) bool
             k := lookup(n) else return false
             tk.rets.contains(k)
         _ => false
+
+## `x := p.get()` without `mut`, where the place `p` is a `Mutex[T]` whose value
+## a binding would copy (#2428): `x` reads the value the mutex holds instead of
+## a copy. The value can't change under it: `set`, `swap` and `unlock` store a
+## new object, and a `with` block, the one change in place, first copies a
+## value that a binding reads (`rt.mutex_lend`, `lower_with`). The binding is
+## borrowed, as a parameter is, so returning, storing or moving it copies
+## (own.val.1, conc.share.1). Whether it took the binding.
+fn Lower.lend_let(mut self, name str, value ast.Expr, pos ast.Pos) bool
+    zero_arg_get(value) else return false
+    recv := match value
+        Method(r, _, _, _) => r
+        _ => return false
+    if not is_place(recv)
+        return false
+    mt := self.path_ty(recv) else return false
+    elem := mutex_elem(mt) else return false
+    if not needs_copy(elem) or is_uniq(elem)
+        return false
+    mv := lower_value(recv, none) else return false
+    m := deref(mv)
+    w := call("rt.mutex_lend", [m.id], Ty.Opt(elem))
+    self.mutex_lock_check(w, pos)
+    x := self.copy_when(
+        call("rt.mutex_mine", [m.id], Ty.Bool),
+        unwrap(Val(id: w, ty: Ty.Opt(elem))),
+    )
+    declare(name, elem, x.id)
+    key := lookup(name) else return true
+    borrowed.add(key)
+    facts.stable.add("{fname}|{key}")
+    true
+
+## In a `with` block: when a binding reads the value in place (`lend_let`),
+## the block changes a copy, which it stores when it ends.
+fn Lower.with_own(mut self, m int, x Val) Val
+    if not needs_copy(x.ty)
+        return x
+    self.copy_when(call("rt.mutex_lent", [m], Ty.Bool), x)
+
+## `x`, or a copy of it when `cond` holds.
+fn Lower.copy_when(mut self, cond int, x Val) Val
+    join := new_block()
+    r := new_value(x.ty, "")
+    blocks[join].params.push(r)
+    yes := new_block()
+    no := new_block()
+    branch(cond, yes, [], no, [])
+    seal(yes)
+    cur = yes
+    c := copy_value(x)
+    jump(join, [c])
+    seal(no)
+    cur = no
+    jump(join, [x.id])
+    seal(join)
+    cur = join
+    Val(id: r, ty: x.ty)
