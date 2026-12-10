@@ -1076,10 +1076,18 @@ pub struct FlashMx
     pub kf bool = false
     pub qt bool = false
 
-## The `FlashMx` of `AIL_GPU_FLASH_MX`: "BK TR NSG" then any of the words nopf, qh, kf, qt (unset: the defaults, 32 1 4, the
-## M2's fastest of the first sweep; "0" turns the kernel off, `flash_mx_on`).
-pub fn flash_mx_knob() FlashMx
-    flash_mx_of(env.get("AIL_GPU_FLASH_MX") else "")
+## The `FlashMx` of `AIL_GPU_FLASH_MX` ("BK TR NSG" then any of the words nopf, qh, kf, qt; "0" turns the kernel off,
+## `flash_mx_on`) for an attention over `n` positions (the batch's last plus one). Unset: `32 1 4 nopf` below
+## `FLASH_MX_LONG` positions and `16 1 8 kf qt` from there, the M2's fastest of the second sweep (at a 512-token batch ending at
+## 1024 positions 41.8 against 44.7 ms of attention, at 4096 2.61 against 2.43 times `attn_flash_tok`).
+pub fn flash_mx_knob(n int) FlashMx
+    text := env.get("AIL_GPU_FLASH_MX") else ""
+    if text != "" and text != "0"
+        return flash_mx_of(text)
+    if n < FLASH_MX_LONG then FlashMx(pf: false) else FlashMx(bk: 16, nsg: 8, kf: true, qt: true)
+
+## The positions from which `flash_mx_knob`'s default is the long shape (std.gpu.55).
+pub FLASH_MX_LONG := 1024
 
 ## The `FlashMx` of an `AIL_GPU_FLASH_MX`-style text.
 pub fn flash_mx_of(text str) FlashMx

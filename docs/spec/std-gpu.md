@@ -878,8 +878,9 @@ attention of the same f32 queries and half keys and values each output is within
 it to SPIR-V and PTX on every host). On Metal, under the same conditions but the cache bound, the batch takes the MLX-shaped
 flash attention instead, one job for the whole batch at any position (`AIL_GPU_FLASH_MX=0` keeps the flash attention above):
 `quant.attn_flash_mx_pipeline(dev, hd, f)` (`tools/gpu/msl/flashmx.h`, an algorithm port of MLX's prefill attention; a
-`GpuError` on a SPIR-V device; `quant.FlashMx`, set by `AIL_GPU_FLASH_MX="BK TR NSG [nopf] [qh] [kf] [qt]"`: blocks of 16, 32
-or 64 positions, 32 by default, `tr` 1 or 2 fragments of 8 rows a SIMD group, `nsg` 2, 4 or 8 SIMD groups, the next block's
+`GpuError` on a SPIR-V device; `quant.FlashMx`, set by `AIL_GPU_FLASH_MX="BK TR NSG [nopf] [qh] [kf] [qt]"`, unset `32 1 4 nopf` below `quant.FLASH_MX_LONG` (1024)
+positions and `16 1 8 kf qt` (half queries) from there: blocks of 16, 32
+or 64 positions, `tr` 1 or 2 fragments of 8 rows a SIMD group, `nsg` 2, 4 or 8 SIMD groups, the next block's
 loads before this one's products unless `nopf`, half queries in registers with `qh`, the tiles' fragments loaded as float with
 `kf`, the queries in threadgroup memory as half with `qt`; any other shape, or tiles past 32 KiB, traps) makes, for a threadgroup,
 `8 * tr * nsg` rows of the (token, query head) pairs of one key head, token-major, the last tokens' threadgroups first: its
