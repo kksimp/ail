@@ -2046,7 +2046,17 @@ fn Prefiller.kprods(
             [0, 0, 0, 4 * cols * tok0],
         ))
         at += k.rows
-    jobs
+    parts_apart(jobs)
+
+## The products of a matrix's parts (`kparts`, `mparts`), each writing its own rows of the output from the same input: every
+## part after the first is `apart` from the one before it (std.gpu.7), so Vulkan runs them with no barrier between them.
+fn parts_apart(jobs List[gpu.Job]) List[gpu.Job]
+    mut out := List[gpu.Job]()
+    for i in 0..jobs.len()
+        mut j := jobs[i]
+        j.apart = i > 0
+        out.push(j)
+    out
 
 ## The most tokens whose K-quant products are the decode step's, once a token (`kprods`): none by default (an RTX 3070 ran
 ## passes of 2 to 8 tokens in 334 to 411 ms with 4 or 8, against 151 to 170 ms with the tile of 8: a job a token and part,
@@ -2420,7 +2430,7 @@ fn Prefiller.apply(
                     )?,
                 )
                 at += part.rows
-            return pj
+            return parts_apart(pj)
         return [self.fprod(m, x, out, m.rows, ntok, m.rows, 0, [0, 0, 0, 4 * cols * tok0])?]
     mut jobs := [self.pack(x, cols, ntok, tok0)]
     jobs.extend(self.product(m, out, ntok, tok0)?)

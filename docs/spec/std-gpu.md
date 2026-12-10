@@ -59,7 +59,10 @@ fn main() ! gpu.GpuError
 
 **std.gpu.7** — `Device.run_all(jobs List[Job]) ! GpuError` runs every `Job(p, bufs, consts, n)` of `jobs` in order in one
 command buffer and one compute encoder and waits once, so a pass of many small kernels costs one wait instead of one each. A dispatch sees what
-the ones before it wrote; a job of `n` 0 is skipped; a failure is a `GpuError` that starts `std.gpu.5`. *(kksimp/ail#1649)*
+the ones before it wrote; a job of `n` 0 is skipped; a failure is a `GpuError` that starts `std.gpu.5`. A job with `apart` true
+promises that it neither reads nor writes what the job before it writes and writes nothing that job reads (the parts of one
+product, each writing its own rows): Vulkan then records no barrier between the two, so they may run at once, unless
+`AIL_GPU_VK_OVERLAP=0`; other hosts ignore it. *(kksimp/ail#1649)*
 
 ```ail rules=std.gpu.7 norun
 use std.gpu
@@ -1114,9 +1117,12 @@ keeps the f32 range; `AIL_GPU_CUDA_MMA=0` keeps the shuffles; `AIL_GPU_MSL_COLS=
 translated device with the shuffles, to test that layout. Products of two float matrices keep the shuffles.
 tests/cases/std_gpu_gemmk.ail checks the K-quant product, exact in every form (kksimp/ail#2508).
 On Vulkan and CUDA the subset also has 16 x 16 cooperative matrices at subgroup scope
-(`SPV_KHR_cooperative_matrix`): `coop_half16x16_a`, `coop_half16x16_b` and `coop_float16x16_acc`, `coop_float16x16_acc(v)`,
+(`SPV_KHR_cooperative_matrix`): `coop_half16x16_a`, `coop_half16x16_b`, `coop_float16x16_acc` and `coop_half16x16_acc`,
+`coop_float16x16_acc(v)` and `coop_half16x16_acc(v)`,
 `coop_load(m, p, stride, col_major)` and `coop_store(m, p, stride, col_major)` through a pointer into a `threadgroup` array of
-the matrix's component type (`col_major` a constant), and `coop_multiply_accumulate(d, a, b, c)`; a kernel with them is
+the matrix's component type (`col_major` a constant), `coop_multiply_accumulate(d, a, b, c)` with the sums in the
+accumulator's type, and `coop_add(d, x)` (`d + x` element by element, `x` an accumulator converted to `d`'s type first); a
+kernel with them is
 `Kernel.coop`, never written for Metal, and runs only where `dev.coop_matrix()` is true: a CUDA device of compute
 capability 7.5 or more (`AIL_GPU_CUDA_COOP=0` turns it off), or a Vulkan device listing
 `VK_KHR_cooperative_matrix` with its `cooperativeMatrix` feature, half numbers and subgroups of 32, where `open` enabled
@@ -1126,7 +1132,11 @@ never enables it (kksimp/ail#2508). On CUDA `std.gpu.ptx` holds a matrix as the 
 for A and the accumulator, lane `l` has rows `l / 4` and `+8`, columns `2 (l % 4)`, `+1`, `+8`, `+9`; for B the same with k for
 rows and n for columns, swapped), loads a half matrix whose rows are 16-byte aligned with one `ldmatrix.x4` (`.trans` across
 the layout) and anything else element pairs at a time, and makes a product one `mma.sync` m16n8k16 a 8 columns from
-compute capability 8.0 (two m16n8k8 at 7.5), its half products summed in `float` in the tensor core's order.
+compute capability 8.0 (two m16n8k8 at 7.5), its half products summed in `float` in the tensor core's order, or in half
+precision (the `.f16` form, two halves a register) for a `coop_half16x16_acc`. `quant.gemm_c_pipeline` sums
+`AIL_GPU_VK_F16ACC` (Vulkan) or `AIL_GPU_CUDA_F16ACC` (CUDA) columns at a time in half accumulators before adding them into
+its `float` ones, the tensor cores' fast form on GeForce GPUs; 0, the default, sums in `float` throughout, and the partial sums
+of more columns lose more precision (they are rounded to half).
 *(ADR 1501, ADR 1494)*
 
 ```ail rules=std.gpu.61 norun

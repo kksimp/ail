@@ -1975,13 +1975,32 @@ fn Tx.coop_mma(mut self, at int, ty int, id int)
     mut ok := av.len() == 8 and bv.len() == 8 and cv.len() == 8 and d.len() == 8
     for r in av.concat(bv)
         ok = ok and r.starts_with("%rs")
+    # half sums (`coop_half16x16_acc`): the `.f16` form, its accumulators two halves a register
+    hs := cv.len() == 8 and cv[0].starts_with("%rs")
     for r in cv.concat(d)
-        ok = ok and r.starts_with("%f") and not r.starts_with("%fd")
+        ok = ok
+            and (if hs then r.starts_with("%rs") else r.starts_with("%f") and not r.starts_with("%fd"))
     if not ok
-        self.fail("a cooperative matrix product that is not of half matrices with `float` sums")
+        self.fail("a cooperative matrix product that is not of half matrices with `float` or `half` sums")
         return
     a := [self.half2([av[2 * q], av[2 * q + 1]]) for q in 0..4]
     b := [self.half2([bv[2 * q], bv[2 * q + 1]]) for q in 0..4]
+    if hs
+        for h in 0..2
+            c2 := [self.half2([cv[4 * h + 2 * i], cv[4 * h + 2 * i + 1]]) for i in 0..2]
+            d2 := [self.tmp("r") for _ in 0..2]
+            dd := "\{{d2[0]}, {d2[1]}}"
+            if self.cc >= 80
+                self.sm = self.sm.max(80)
+                aa := "\{{a[0]}, {a[1]}, {a[2]}, {a[3]}}"
+                self.emit("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {dd}, {aa}, \{{b[2 * h]}, {b[2 * h + 1]}}, \{{c2[0]}, {c2[1]}};")
+            else
+                self.sm = self.sm.max(75)
+                self.emit("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {dd}, \{{a[0]}, {a[1]}}, \{{b[2 * h]}}, \{{c2[0]}, {c2[1]}};")
+                self.emit("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {dd}, \{{a[2]}, {a[3]}}, \{{b[2 * h + 1]}}, {dd};")
+            for i in 0..2
+                self.emit("mov.b32 \{{d[4 * h + 2 * i]}, {d[4 * h + 2 * i + 1]}}, {d2[i]};")
+        return
     for h in 0..2
         dd := "\{{d[4 * h]}, {d[4 * h + 1]}, {d[4 * h + 2]}, {d[4 * h + 3]}}"
         cc := "\{{cv[4 * h]}, {cv[4 * h + 1]}, {cv[4 * h + 2]}, {cv[4 * h + 3]}}"

@@ -3414,6 +3414,8 @@ fn Lw.builtin(mut self, full str, args List[int]) Val
         return self.coop_move(name == "coop_load", args)
     if name == "coop_multiply_accumulate"
         return self.coop_mul(args)
+    if name == "coop_add"
+        return self.coop_add(args)
     if name == "simdgroup_multiply_accumulate" or name == "simdgroup_multiply"
         return self.mat_mul(name == "simdgroup_multiply_accumulate", args)
     if name.starts_with("simdgroup_") and name != "simdgroup_barrier"
@@ -4249,10 +4251,11 @@ fn Lw.module(mut self, def FnDef) List[int]
 # ---------------------------------------------------------------------------------------------------------------------
 # Cooperative matrices (std.gpu.61, Vulkan and CUDA)
 
-## The cooperative-matrix types: 16 x 16 at subgroup scope, half A and B operands and a `float` accumulator, the shape every
-## Vulkan driver with `VK_KHR_cooperative_matrix` on NVIDIA offers. A SIMD group (a 32-lane subgroup) holds one; which
-## lane holds which element is the driver's, so they are only loaded, stored, filled and multiplied.
-COOP_TYPES := ["coop_half16x16_a", "coop_half16x16_b", "coop_float16x16_acc"]
+## The cooperative-matrix types: 16 x 16 at subgroup scope, half A and B operands and a `float` or `half` accumulator, the
+## shapes every Vulkan driver with `VK_KHR_cooperative_matrix` on NVIDIA offers (the half accumulator runs at twice the
+## rate on GeForce GPUs). A SIMD group (a 32-lane subgroup) holds one; which lane holds which element is the driver's, so
+## they are only loaded, stored, filled, multiplied and added.
+COOP_TYPES := ["coop_half16x16_a", "coop_half16x16_b", "coop_float16x16_acc", "coop_half16x16_acc"]
 COOP_A := 0
 COOP_B := 1
 COOP_ACC := 2
@@ -4261,6 +4264,8 @@ COOP_N := 16
 fn Lw.t_coop(mut self, name str) int
     if name == "coop_float16x16_acc"
         return self.intern(Ty(k: TY_COOP, el: self.f32(), n: COOP_ACC))
+    if name == "coop_half16x16_acc"
+        return self.intern(Ty(k: TY_COOP, el: self.t_float(16), n: COOP_ACC))
     self.intern(Ty(
         k: TY_COOP,
         el: self.t_float(16),
@@ -4320,8 +4325,28 @@ fn Lw.coop_move(mut self, load bool, args List[int]) Val
         self.emit(4458, [l.id, m.id, layout, stride])
     Val(id: 0, ty: self.t_void())
 
+## `coop_add(d, x)`: `d = d + x` element by element, `x` an accumulator converted to `d`'s component type first
+## (`OpFConvert`, then `OpFAdd`): a `half` accumulator's partial sums added into a `float` one.
+fn Lw.coop_add(mut self, args List[int]) Val
+    if args.len() != 2
+        return self.fail("a cooperative matrix sum of {args.len()} arguments")
+    li := self.lvalue(args[0])
+    dt := self.lvs[li].ty
+    x := self.expr(args[1])
+    if not self.is_coop(dt)
+        or not self.is_coop(x.ty)
+        or self.tys[dt].n != COOP_ACC
+        or self.tys[x.ty].n != COOP_ACC
+        return self.fail("a cooperative matrix sum that is not of two accumulators")
+    self.simd = true
+    self.grouped = true
+    xv := if x.ty == dt then x.id else self.r(115, dt, [x.id])
+    d := self.load(li)
+    self.store(li, Val(id: self.r(129, dt, [d.id, xv]), ty: dt))
+    Val(id: 0, ty: self.t_void())
+
 ## `coop_multiply_accumulate(d, a, b, c)`: `d = a * b + c` (`OpCooperativeMatrixMulAddKHR`), the products of the half
-## elements summed in `float` in the driver's order.
+## elements summed in the accumulator's type (`float` or `half`) in the driver's order.
 fn Lw.coop_mul(mut self, args List[int]) Val
     if args.len() != 4
         return self.fail("a cooperative matrix product of {args.len()} arguments")
