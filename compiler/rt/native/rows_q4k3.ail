@@ -63,10 +63,12 @@ fn rows_q4k_lanes(
     if rq4k_ok(planes, tw)
         rows_q4kf(ys, str_addr(w) + 16 + wo, xt, load64(list_addr(sx) + 16), nb, k, tw, r0, r1)
         return
-    # ARM64 with `smmla`: the activations laid out once for the call (rows_q4kmm.ail), an even number of rows a chunk.
-    mm := mq4k_mm_ok()
+    # ARM64: `smmla` (mode 1) or two-row `sdot` (mode 2) on the activations laid out once for the call (rows_q4kmm.ail),
+    # an even number of rows a chunk.
+    mode := mq4k_mode()
+    mm := mode == 1
     mut step := (ROWS_CHUNK / (2 * tw * nb)).max(1)
-    if mm
+    if mode != 0
         step = (step + 1) / 2 * 2
     step = step.min(rows)
     kp := (k + 3) / 4 * 4
@@ -75,7 +77,7 @@ fn rows_q4k_lanes(
     pad := 160
     so := pad + (8 * kp * (nb + 1) + 63) / 64 * 64
     xo := so + 16 * tw * nb * step
-    need := xo + (if mm then mq4k_mm_bytes(nb, tw) else 0)
+    need := xo + (if mm then mq4k_mm_bytes(nb, tw) elif mode == 2 then mq4k_xs_bytes(nb, tw) else 0)
     mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
@@ -89,6 +91,8 @@ fn rows_q4k_lanes(
     xr := base + xo
     if mm
         vec_mq4k_mmx(x, xr, nb, tw)
+    elif mode == 2
+        vec_mq4k_xs(x, xr, nb, tw)
     mut a := r0
     while a < r1
         b := r1.min(a + step)
@@ -96,6 +100,8 @@ fn rows_q4k_lanes(
         # `block_q4_k`'s kernel of the CPU (bmq_run, kind 2, two or more lanes) into the scratch.
         if mm
             vec_mq4k_mm(p, xr, sums, nb, b - a, tw)
+        elif mode == 2
+            vec_mq4k_d2(p, x, xr, sums, nb, b - a, tw)
         elif dp_z()
             vec_mq4k_dz(p, x, sums, nb, b - a, tw)
         elif dp_ok()
