@@ -85,7 +85,8 @@ pub fn inline_module(mut out Module)
                         want,
                         mut loop_notes,
                     ))),
-                    reserve and grow_only,
+                    reserve,
+                    grow_only,
                 ),
                 fills and not opt_off("fill"),
             ))))
@@ -465,5 +466,12 @@ fn rename(mut g Func, repl List[int])
         t.args = [[repl[a] for a in edge] for edge in t.args]
         g.blocks[b].term = t
 
-fn kept_lengths(f Func, on bool) Func
-    if on and not opt_off("keep") then keep_lengths(f) else f
+## Push loops keep their lengths (ADR 0816) wherever lists are reserved; in a
+## program that can shorten a list only for lists of plain values (pushes.ail).
+fn kept_lengths(f Func, on bool, grow_only bool) Func
+    if not on or opt_off("keep")
+        return f
+    # `AIL_OPT_OFF=keepplain`: only in a program where no list shrinks, as before.
+    if not grow_only and opt_off("keepplain")
+        return f
+    keep_lengths(f, grow_only)

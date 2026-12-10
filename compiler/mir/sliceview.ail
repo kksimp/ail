@@ -7,6 +7,9 @@
 ##   - the operand of a list reduction (`sum` of `int`, `float` or `f32`, `min`, `max`), which becomes the variant that
 ##     takes `(d, a, b)` and sums or compares the same elements in the same order (type.coll.12; `min` and `max` give an
 ##     index in `d`, and the `get` of that index reads `d`),
+##   - the list added by `extend` (`out.extend(d[a..b])`), which becomes `rt.list_extend_r(out, d, a, b)` and copies
+##     the same elements onto `out` with no list in between (a slice of lists or structs is copied first, so its use
+##     is that copy and it is left alone; `AIL_OPT_OFF=extendview` keeps the copy),
 ## the copy is dropped. The slice's bounds were checked before the copy, and `bytes` are immutable, so what the
 ## kernels read is the bytes they read after the copy. A slice with any other use (a block parameter, a copy, a
 ## call that wants the value) keeps its copy.
@@ -159,6 +162,12 @@ pub fn slice_views(f Func) Func
                 j.name = ranged_name(i.name)
                 out.push(j)
                 continue
+            if i.op == "call" and i.name == "rt.list_extend" and i.argc() == 3 and ok.contains(i.arg(1))
+                s := slices[i.arg(1)]
+                j = i.with_args([i.arg(0), s.arg(0), s.arg(1), s.arg(2), i.arg(2)])
+                j.name = "rt.list_extend_r"
+                out.push(j)
+                continue
             if i.op == "call"
                 for k in view_lists(i.name)
                     s := slices.get(j.arg(k)) else continue
@@ -246,6 +255,9 @@ fn rewritable(f Func, defs List[Def], ext Map[int, int], i Inst) Set[int]
         return keep
     if ranged_name(i.name) != ""
         keep.add(0)
+        return keep
+    if i.name == "rt.list_extend" and i.argc() == 3 and i.arg(0) != i.arg(1) and not opt_off("extendview")
+        keep.add(1)
         return keep
     for k in view_lists(i.name)
         if z := const_of(f, defs, i.arg(k + 1))

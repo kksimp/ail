@@ -1,0 +1,270 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The threads' large-block regions (conc.par.24). With threads, a block of more
+## than `MID_MAX` bytes and at most `LC_MAXP` pages is carved from a run of pages
+## the running thread holds, with no lock and no search of the page table. A
+## thread takes a region under the allocation lock when its own has no room:
+## the pages a block alone would take, and the free pages after them, up to 8
+## pages first, doubling up to `LC_TOP` pages (about 1 MiB) within one cycle, and
+## at least four blocks of the size asked for (`lc_refill`). The region's pages
+## are counted toward the next collection when they are taken, as a small-block
+## refill's are.
+## The pages not yet carved carry tag `LC_TAG` in the page table, which every
+## walk of it steps over as a page in use and the collector never finds a block
+## in; they go back to the free pages when the thread takes its next region and
+## before each collection marks (`lc_flush`, from `tb_flush`), so a thread holds
+## at most one region, and only between collections.
+## `AIL_LARGE_CACHE=0` turns it off (mem.tune.1): every large block then takes
+## the lock and searches the page table as before.
+## Names here start with `lc_`.
+
+# Words of the heap state block: the regions' table (one 64-byte slot per thread
+# slot, as `H_TBLK`), and 1 while regions are on.
+LC_TAB := 501
+LC_ON := 502
+## A slot's words: the next free byte, the region's end, 1 when its pages were
+## used before (not zero), and the pages of the region taken last this cycle.
+LC_SLOT := 64
+## The tag of a page held by a thread's region and not yet carved (heap.ail's
+## page-table tags are 0 to 6).
+LC_TAG := 7
+## The largest block taken from a region, in pages (about 270 KB).
+LC_MAXP := 16
+LC_FIRST := 8
+LC_TOP := 64
+## The most pages one refill of a class above 256 bytes takes (`lc_class_pages`).
+LC_CLASS_PAGES := 4
+
+## Make the table, before the process gets its second thread (`tb_init`).
+fn lc_init()
+    if os_env_get("AIL_LARGE_CACHE") == "0"
+        return
+    t := sys_mmap((MAXW + 1) * LC_SLOT)
+    if t < 0
+        return
+    hset(LC_TAB, t)
+    hset(LC_ON, 1)
+
+## The running thread's slot, found as `heap_tb` finds its cache.
+fn lc_slot() int
+    mut k := 0
+    if target() == 3
+        k = win_worker_index() + 1
+    else
+        d := sp() - load64(global(STACKS))
+        if d >= 0 and d < MAXW * STACK_SZ
+            k = d.shr(23) + 1
+    hs(LC_TAB) + k * LC_SLOT
+
+## A block of `n` payload bytes (more than `MID_MAX`) from the running thread's
+## region, or 0 when the shared path must serve it: regions are off, the block is
+## larger than `LC_MAXP` pages, or a check, a limit, a budget or a low-pause mark
+## is on. The caller holds no lock. Like `tb_mid` the carving has no safe point,
+## so no collection starts while it runs, and the zeroing is done outside the lock.
+fn lc_alloc(n int, kind int, zero int) int
+    if hs(LC_ON) == 0 or load64(global(LIM_TICK)) != 0 or hs(26) != 0
+        return 0
+    if hs(H_MARKING) != 0 or budget_on()
+        return 0
+    np := (n + 8 + PAGE - 1) / PAGE
+    if np > LC_MAXP
+        return 0
+    s := lc_slot()
+    mut p := load64(s)
+    if p == 0 or p + np * PAGE > load64(s + 8)
+        lock(global(ALLOC_LOCK))
+        atomic_store(global(ALLOC_OWNER), thread_id())
+        ok := lc_refill(s, np)
+        atomic_store(global(ALLOC_OWNER), 0)
+        unlock(global(ALLOC_LOCK))
+        # A low-pause mark that started in the refill wants objects born marked.
+        if not ok or hs(H_MARKING) != 0
+            return 0
+        p = load64(s)
+        if p == 0 or p + np * PAGE > load64(s + 8)
+            return 0
+    store64(s, p + np * PAGE)
+    if zero != 0 and load64(s + 16) != 0
+        zero_words(p + 8, n)
+    base := hs(H_BASE)
+    first := (p - base) / PAGE
+    pt := hs(H_PAGES)
+    for k in 1..np
+        store64(pt + 8 * (first + k), 3 + first * 256)
+    store64(pt + 8 * first, 2 + np * 256)
+    store64(p, kind + n * 65536)
+    p + 8
+
+## Give the slot at `s` a new region with room for `np` pages; the caller holds
+## the allocation lock. False when a low-pause mark started meanwhile. The
+## region starts where a block of `np` pages alone would (`heap_pages`, the
+## lowest free run that fits) and takes the free pages after it, up to the
+## region's size and never past the heap's top: a region never makes the heap
+## grow more than the block alone would, nor skips the free pages a block
+## alone would reuse (fresh pages cost a page fault each).
+fn lc_refill(s int, np int) bool
+    lc_drop(s)
+    last := load64(s + 24)
+    r := if last == 0 then LC_FIRST else (last * 2).min(LC_TOP)
+    want := r.max(4 * np).min(LC_TOP).max(np)
+    # Counting may collect, which empties every region (`lc_flush`).
+    heap_account(np * PAGE)
+    if hs(H_MARKING) != 0
+        return false
+    p := heap_pages(np, 0)
+    dirty := hs(H_REUSED)
+    base := hs(H_BASE)
+    first := (p - base) / PAGE
+    pt := hs(H_PAGES)
+    end := lc_extend(first, np, want)
+    for k in first..end
+        store64(pt + 8 * k, LC_TAG)
+    store64(s, p)
+    store64(s + 8, base + end * PAGE)
+    # Pages taken past the block's own were free pages, so used before.
+    store64(s + 16, if end > first + np then 1 else dirty)
+    store64(s + 24, r)
+    if end > first + np
+        # Counted last: a collection here empties the region again, which the
+        # caller sees (`lc_alloc` looks at the slot after the refill).
+        heap_account((end - first - np) * PAGE)
+    true
+
+## The pages `first` to `first + np - 1` were just taken (`heap_pages`): take
+## the free pages right after them too, up to `want` pages in all, never past the
+## heap's top nor into pages the last sweep still owes (ADR 1540). The end page.
+## The caller holds the allocation lock and counts the extra pages.
+fn lc_extend(first int, np int, want int) int
+    base := hs(H_BASE)
+    pt := hs(H_PAGES)
+    top_i := (hs(H_TOP) - base) / PAGE
+    sw_cur := hs(H_SWCUR)
+    sw_top := hs(H_SWTOP)
+    mut end := first + np
+    while end < first + want
+        and end < top_i
+        and load64(pt + 8 * end) == 0
+        and (end < sw_cur or end >= sw_top)
+        end += 1
+    if end > first + np
+        # Out of the free-run index, and back in use if they were given back.
+        hr_use(first + np, end)
+        hg_reuse(base + (first + np) * PAGE, end - first - np)
+    end
+
+## A class above 256 bytes refilling a thread's cache with a new page (`tb_refill`,
+## the lock held, regions on): the free pages right after it join, up to 64 KiB
+## of blocks in `LC_CLASS_PAGES` pages at most, their blocks chained on the
+## cache's free list (headers zero, lowest address first), so one refill serves
+## several. The first page is the cache's page being filled, as before. The
+## bytes of the extra pages' blocks, which the caller counts.
+fn lc_class_pages(s int, b int, csz int, tag int) int
+    per := PAGE / csz
+    want := (TB_TAKE_BIG / (per * csz)).max(1).min(LC_CLASS_PAGES)
+    if want == 1
+        return 0
+    base := hs(H_BASE)
+    first := (b - base) / PAGE
+    end := lc_extend(first, 1, want)
+    if end == first + 1
+        return 0
+    pt := hs(H_PAGES)
+    mut head := load64(s + 8 * H_HEADS)
+    mut j := end - 1
+    while j > first
+        store64(pt + 8 * j, tag)
+        pb := base + j * PAGE
+        mut k := per - 1
+        while k >= 0
+            bs := pb + k * csz
+            store64(bs, 0)
+            store64(bs + 8, head)
+            head = bs
+            k -= 1
+        j -= 1
+    store64(s + 8 * H_HEADS, head)
+    (end - first - 1) * per * csz
+
+## A large block at page `first` of `np` pages grown in place to `np2` pages
+## (`he_extend`, no lock held): true when the pages right after it are the start
+## of the running thread's region and it has them, which are then the block's.
+## They were counted when the region was taken.
+fn lc_grow(first int, np int, np2 int) bool
+    if hs(LC_ON) == 0 or hs(H_MARKING) != 0
+        return false
+    s := lc_slot()
+    p := load64(s)
+    base := hs(H_BASE)
+    if p != base + (first + np) * PAGE or p + (np2 - np) * PAGE > load64(s + 8)
+        return false
+    store64(s, p + (np2 - np) * PAGE)
+    pt := hs(H_PAGES)
+    for k in np..np2
+        store64(pt + 8 * (first + k), 3 + first * 256)
+    store64(pt + 8 * first, 2 + np2 * 256)
+    true
+
+## The pages of the region at `s` not yet carved go back to the free pages; the
+## caller holds the lock or has stopped the world.
+fn lc_drop(s int)
+    p := load64(s)
+    e := load64(s + 8)
+    store64(s, 0)
+    store64(s + 8, 0)
+    if p == 0 or p >= e
+        return
+    base := hs(H_BASE)
+    first := (p - base) / PAGE
+    n := (e - p) / PAGE
+    pt := hs(H_PAGES)
+    for k in 0..n
+        store64(pt + 8 * (first + k), 0)
+    lc_free_run(first, n)
+
+## Pages `first` to `first + n - 1` are free again: the page search's hint and
+## the free-run index (heap_runs.ail) learn of them.
+fn lc_free_run(first int, n int)
+    if hs(H_HINT) > first
+        hset(H_HINT, first)
+    hset(H_NOFIT, 0)
+    if hs(HR_OK) != 1
+        return
+    r := hs(HR_PTR)
+    cnt := hs(HR_N)
+    mut k := 0
+    while k < cnt and load64(r + 16 * k) < first
+        k += 1
+    if k > 0 and load64(r + 16 * (k - 1)) + load64(r + 16 * (k - 1) + 8) == first
+        mut len := load64(r + 16 * (k - 1) + 8) + n
+        if k < cnt and first + n == load64(r + 16 * k)
+            len += load64(r + 16 * k + 8)
+            hr_drop(k)
+        store64(r + 16 * (k - 1) + 8, len)
+        return
+    if k < cnt and first + n == load64(r + 16 * k)
+        store64(r + 16 * k, first)
+        store64(r + 16 * k + 8, load64(r + 16 * k + 8) + n)
+        return
+    if cnt == HR_CAP
+        hset(HR_OK, 0)
+        return
+    mut j := cnt
+    while j > k
+        store64(r + 16 * j, load64(r + 16 * (j - 1)))
+        store64(r + 16 * j + 8, load64(r + 16 * (j - 1) + 8))
+        j -= 1
+    store64(r + 16 * k, first)
+    store64(r + 16 * k + 8, n)
+    hset(HR_N, cnt + 1)
+
+## Before a collection marks (the world is stopped, `tb_flush`): every region
+## goes back, and the next cycle's regions start small again.
+fn lc_flush()
+    if hs(LC_ON) == 0
+        return
+    t := hs(LC_TAB)
+    for k in 0..MAXW + 1
+        s := t + k * LC_SLOT
+        lc_drop(s)
+        store64(s + 24, 0)
