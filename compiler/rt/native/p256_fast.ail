@@ -1,0 +1,221 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## P-256 scalar multiplication on the four-word field of p256_fe.ail (#2428): the same constant-time ladder and
+## complete addition as `p2_mul_base` (Renes, Costello and Batina 2016, algorithm 4, a = -3), on raw memory
+## instead of lists of limbs, so no step allocates. The ladder takes 256 fixed steps, picks by masks, and only
+## the public exponent of the final inverse decides a branch. Inputs and outputs are the plain 28-bit limbs of
+## tls_big.ail, so p256_sign.ail and p256_ecdh.ail keep their callers.
+##
+## A context is `P2W_ELEMS` elements of 32 bytes: b and 1 in Montgomery form, R^2, the two ladder points and the
+## two points each step reads and makes (three elements each), and the addition's temporaries.
+
+P2W_ELEMS := 40
+P2W_B := 0
+P2W_ONE := 1
+P2W_RR := 2
+P2W_R0 := 3
+P2W_R1 := 6
+P2W_A0 := 9
+P2W_A1 := 12
+P2W_N0 := 15
+P2W_N1 := 18
+P2W_T := 21
+
+fn p2w_el(c int, i int) int
+    c + 32 * i
+
+## A context with b, 1 and R^2 filled in.
+fn p2w_ctx() int
+    c := alloc_raw(32 * P2W_ELEMS, KIND_BYTES)
+    for i in 0..4 * P2W_ELEMS
+        store64(c + 8 * i, 0)
+    rr := p2w_el(c, P2W_RR)
+    store64(rr, P2W_RR0)
+    store64(rr + 8, P2W_RR1)
+    store64(rr + 16, P2W_RR2)
+    store64(rr + 24, P2W_RR3)
+    one := p2w_el(c, P2W_ONE)
+    store64(one, 1)
+    p2w_mul(one, one, rr)
+    b := p2w_el(c, P2W_B)
+    p2w_pack(b, sig_big_hex(sig_curve_b(0), P2_K))
+    p2w_mul(b, b, rr)
+    c
+
+## The plain number `x < 2^256` (ten 28-bit limbs) as four words at `d`.
+fn p2w_pack(d int, x List[int])
+    for j in 0..4
+        store64(d + 8 * j, 0)
+    for i in 0..x.len()
+        pos := BIG_BITS * i
+        j := pos / 64
+        sh := pos % 64
+        if j < 4
+            store64(d + 8 * j, load64(d + 8 * j).bit_or(x[i].shl(sh)))
+            if sh + BIG_BITS > 64 and j < 3
+                store64(d + 8 * j + 8, load64(d + 8 * j + 8).bit_or(x[i].shr(64 - sh)))
+
+## The four words at `a` as ten 28-bit limbs.
+fn p2w_unpack(a int) List[int]
+    t0 := load64(a)
+    t1 := load64(a + 8)
+    t2 := load64(a + 16)
+    t3 := load64(a + 24)
+    mut o := tbig_zero(P2_K)
+    o[0] = t0.bit_and(268435455)
+    o[1] = t0.shr(28).bit_and(268435455)
+    o[2] = t0.shr(56).bit_and(255).bit_or(t1.shl(8).bit_and(268435455))
+    o[3] = t1.shr(20).bit_and(268435455)
+    o[4] = t1.shr(48).bit_and(65535).bit_or(t2.shl(16).bit_and(268435455))
+    o[5] = t2.shr(12).bit_and(268435455)
+    o[6] = t2.shr(40).bit_and(16777215).bit_or(t3.shl(24).bit_and(268435455))
+    o[7] = t3.shr(4).bit_and(268435455)
+    o[8] = t3.shr(32).bit_and(268435455)
+    o[9] = t3.shr(60).bit_and(15)
+    o
+
+fn p2w_copy(d int, a int)
+    store64(d, load64(a))
+    store64(d + 8, load64(a + 8))
+    store64(d + 16, load64(a + 16))
+    store64(d + 24, load64(a + 24))
+
+## The three elements at `x` when `bit` is 1, else those at `y`, into `d`, by masks.
+fn p2w_sel_pt(d int, bit int, x int, y int)
+    m := 0 - bit
+    for i in 0..12
+        a := load64(x + 8 * i)
+        b := load64(y + 8 * i)
+        store64(d + 8 * i, b.bit_xor(m.bit_and(a.bit_xor(b))))
+
+## `r = p + q` (projective `x, y, z` of three elements each); `r` may be `p` or `q`.
+fn p2w_point_add(c int, r int, p int, q int)
+    x1 := p
+    y1 := p + 32
+    z1 := p + 64
+    x2 := q
+    y2 := q + 32
+    z2 := q + 64
+    bm := p2w_el(c, P2W_B)
+    t0 := p2w_el(c, P2W_T)
+    t1 := p2w_el(c, P2W_T + 1)
+    t2 := p2w_el(c, P2W_T + 2)
+    t3 := p2w_el(c, P2W_T + 3)
+    t4 := p2w_el(c, P2W_T + 4)
+    x3 := p2w_el(c, P2W_T + 5)
+    y3 := p2w_el(c, P2W_T + 6)
+    z3 := p2w_el(c, P2W_T + 7)
+    u := p2w_el(c, P2W_T + 8)
+    v := p2w_el(c, P2W_T + 9)
+    p2w_mul(t0, x1, x2)
+    p2w_mul(t1, y1, y2)
+    p2w_mul(t2, z1, z2)
+    p2w_add(u, x1, y1)
+    p2w_add(v, x2, y2)
+    p2w_mul(t3, u, v)
+    p2w_add(t4, t0, t1)
+    p2w_sub(t3, t3, t4)
+    p2w_add(u, y1, z1)
+    p2w_add(v, y2, z2)
+    p2w_mul(t4, u, v)
+    p2w_add(x3, t1, t2)
+    p2w_sub(t4, t4, x3)
+    p2w_add(u, x1, z1)
+    p2w_add(v, x2, z2)
+    p2w_mul(x3, u, v)
+    p2w_add(u, t0, t2)
+    p2w_sub(y3, x3, u)
+    p2w_mul(z3, bm, t2)
+    p2w_sub(x3, y3, z3)
+    p2w_add(z3, x3, x3)
+    p2w_add(x3, x3, z3)
+    p2w_sub(z3, t1, x3)
+    p2w_add(x3, t1, x3)
+    p2w_mul(y3, bm, y3)
+    p2w_add(t1, t2, t2)
+    p2w_add(t2, t1, t2)
+    p2w_sub(y3, y3, t2)
+    p2w_sub(y3, y3, t0)
+    p2w_add(t1, y3, y3)
+    p2w_add(y3, t1, y3)
+    p2w_add(t1, t0, t0)
+    p2w_add(t0, t1, t0)
+    p2w_sub(t0, t0, t2)
+    p2w_mul(t1, t4, y3)
+    p2w_mul(t2, t0, y3)
+    p2w_mul(u, x3, z3)
+    p2w_add(y3, u, t2)
+    p2w_mul(u, t3, x3)
+    p2w_sub(x3, u, t1)
+    p2w_mul(u, t4, z3)
+    p2w_mul(v, t3, t0)
+    p2w_add(z3, u, v)
+    p2w_copy(r, x3)
+    p2w_copy(r + 32, y3)
+    p2w_copy(r + 64, z3)
+
+## `d = a^(p-2)`, the inverse of `a != 0` (the exponent is public).
+fn p2w_inv(c int, d int, a int)
+    e := p2w_el(c, P2W_T + 10)
+    b := p2w_el(c, P2W_T + 11)
+    p2w_copy(b, a)
+    p2w_copy(e, p2w_el(c, P2W_ONE))
+    # p - 2 from its top bit down.
+    mut i := 255
+    while i >= 0
+        p2w_mul(e, e, e)
+        w := if i
+            >= 192 then P2W_P3 else if i
+            >= 128 then P2W_P2 else if i
+            >= 64 then P2W_P1 else P2W_P0 - 2
+        if w.shr(i % 64).bit_and(1) != 0
+            p2w_mul(e, e, b)
+        i -= 1
+    p2w_copy(d, e)
+
+## `s * (px, py)` for the plain scalar `s` (limbs) and the plain affine point `px, py`, as plain `[x, y]`, or
+## an empty list for the point at infinity.
+fn p2w_mul_pt(s List[int], px List[int], py List[int]) List[List[int]]
+    c := p2w_ctx()
+    rr := p2w_el(c, P2W_RR)
+    r0 := p2w_el(c, P2W_R0)
+    r1 := p2w_el(c, P2W_R1)
+    a0 := p2w_el(c, P2W_A0)
+    a1 := p2w_el(c, P2W_A1)
+    n0 := p2w_el(c, P2W_N0)
+    n1 := p2w_el(c, P2W_N1)
+    # r0 = (0, 1, 0), the point at infinity; r1 = the point.
+    p2w_copy(r0 + 32, p2w_el(c, P2W_ONE))
+    p2w_pack(r1, px)
+    p2w_mul(r1, r1, rr)
+    p2w_pack(r1 + 32, py)
+    p2w_mul(r1 + 32, r1 + 32, rr)
+    p2w_copy(r1 + 64, p2w_el(c, P2W_ONE))
+    mut i := 255
+    while i >= 0
+        bit := s[i / BIG_BITS].shr(i % BIG_BITS).bit_and(1)
+        p2w_sel_pt(a0, bit, r1, r0)
+        p2w_sel_pt(a1, bit, r0, r1)
+        p2w_point_add(c, n1, a0, a1)
+        p2w_point_add(c, n0, a0, a0)
+        p2w_sel_pt(r0, bit, n1, n0)
+        p2w_sel_pt(r1, bit, n0, n1)
+        i -= 1
+    z := r0 + 64
+    if load64(z).bit_or(load64(z + 8)).bit_or(load64(z + 16)).bit_or(load64(z + 24)) == 0
+        return List[List[int]]()
+    zi := p2w_el(c, P2W_T + 12)
+    p2w_inv(c, zi, z)
+    one := p2w_el(c, P2W_T + 13)
+    store64(one, 1)
+    store64(one + 8, 0)
+    store64(one + 16, 0)
+    store64(one + 24, 0)
+    x := p2w_el(c, P2W_T + 14)
+    y := p2w_el(c, P2W_T + 15)
+    p2w_mul(x, r0, zi)
+    p2w_mul(x, x, one)
+    p2w_mul(y, r0 + 32, zi)
+    p2w_mul(y, y, one)
+    [p2w_unpack(x), p2w_unpack(y)]
