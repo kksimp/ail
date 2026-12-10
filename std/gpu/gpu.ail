@@ -5292,7 +5292,9 @@ fn Device.cu_buffer(self, size int) Buffer ! GpuError
 
 ## The PTX translation of the SPIR-V `code` (std.gpu.58), loaded by the driver.
 fn Device.cu_pipeline(self, code List[int], nbufs int, nconsts int, local int) Pipeline ! GpuError
-    text := ptx.from_spirv_for(code, self.cc) else e
+    # `AIL_GPU_PTX_OPT=0`: the PTX without the translator's optimisations (std.gpu.58), to time against
+    opt := (env.get("AIL_GPU_PTX_OPT") else "") != "0"
+    text := ptx.from_spirv_opt(code, self.cc, opt) else e
         return GpuError(why: "{e}")
     unsafe
         cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?

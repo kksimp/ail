@@ -140,6 +140,17 @@ struct Tx
     ## The compute capability the PTX is for (`from_spirv_for`; 0 any from sm_75): a cooperative matrix product is one
     ## m16n8k16 `mma` from 80, two m16n8k8 below.
     cc int = 0
+    ## The optimisations of `from_spirv_opt` (std.gpu.58): integer division by constants as multiplies and shifts, results
+    ## folded from constants as moves. False writes the PTX of before them, for comparison (`AIL_GPU_PTX_OPT=0`).
+    opt bool = true
+    ## 64-bit integers that are 32-bit values sign- or zero-extended (`opt`): `2 src + 1` for `SConvert` of the 32-bit
+    ## value `src`, `2 src` for `UConvert`, through bitcasts. Their products are one `mul.wide`.
+    wide Map[int, int] = Map[int, int]()
+    ## 32-bit integers known to lie in [0, hi] (`range_scan`, `opt`), by id: a signed division of one by a constant is
+    ## the unsigned one, and its sign extension is a zero extension.
+    nn Map[int, int] = Map[int, int]()
+    ## The type of each integer constant and folded value (`kfold`).
+    ktype Map[int, int] = Map[int, int]()
     ## The number of low zero bits each integer value is known to have (`align_scan`), and each function variable's.
     tzs Map[int, int] = Map[int, int]()
     vtz Map[int, int] = Map[int, int]()
@@ -166,14 +177,21 @@ pub fn from_spirv(words List[int]) str ! PtxError
 ## `from_spirv` for a device of compute capability `cc` (75 for 7.5; 0 any): it picks the tensor-core instructions of the
 ## cooperative matrices (std.gpu.61), one `mma.sync` m16n8k16 a 16 x 16 x 8 half from sm_80, two m16n8k8 below.
 pub fn from_spirv_for(words List[int], cc int) str ! PtxError
+    from_spirv_opt(words, cc, true)
+
+## `from_spirv_for` with the translator's optimisations (`opt`, std.gpu.58) on or off: off writes the PTX of before them
+## (the CUDA host's `AIL_GPU_PTX_OPT=0`), for comparing the two on a device.
+pub fn from_spirv_opt(words List[int], cc int, opt bool) str ! PtxError
     if words.len() < 5 or words[0] != 119734787
         return PtxError(why: "std.gpu.58: not a SPIR-V module")
-    mut t := Tx(words: words, cc: cc)
+    mut t := Tx(words: words, cc: cc, opt: opt)
     t.next = 4 * words[3]
     t.scan()
     t.fold()
     t.align_scan()
     t.dyn_scan()
+    if opt
+        t.range_scan()
     t.body()
     if t.err != ""
         return PtxError(why: "std.gpu.58: {t.err}")
@@ -261,6 +279,7 @@ fn Tx.scan(mut self)
             if n > 4
                 v = v.bit_or(self.arg(at, 3).shl(32))
             self.consts[self.arg(at, 1)] = v
+            self.ktype[self.arg(at, 1)] = ty
         elif op == OP_DECORATE
             target := self.arg(at, 0)
             dec := self.arg(at, 1)
@@ -785,7 +804,12 @@ fn Tx.access(mut self, at int, n int)
                 sg := if (self.types.get(ixt) else Ty(kind: TK_OTHER)).signed then "s" else "u"
                 self.emit("cvt.{sg}32.{sg}{self.width(ixt)} {r32}, {r};")
                 r = r32
-            if r.starts_with("%rd")
+            r32, kn := if self.opt and r.starts_with("%rd") then self.narrow(ix) else ("", 0)
+            if kn == 1 or kn == 2
+                # a 64-bit index extended from 32 bits: one `mad.wide` of the 32-bit value
+                sg := if kn == 1 then "s" else "u"
+                self.emit("mad.wide.{sg}32 {a2}, {r32}, {es}, {addr};")
+            elif r.starts_with("%rd")
                 self.emit("mad.lo.u64 {a2}, {r}, {es}, {addr};")
             else
                 self.emit("mad.wide.u32 {a2}, {r}, {es}, {addr};")
@@ -866,6 +890,21 @@ fn Tx.fold(mut self)
         op := self.words[at].bit_and(65535)
         if op == 54 and self.fn_at == 5
             self.fn_at = at
+        if self.opt and n == 4 and (op == 113 or op == 114 or op == 124)
+            # a conversion or bitcast of an integer constant (`long(8)`), so a 64-bit division by it is a shift
+            t := self.types.get(self.arg(at, 0)) else Ty(kind: TK_OTHER)
+            st := self.types.get(self.vty_of(self.arg(at, 2))) else Ty(kind: TK_OTHER)
+            if t.kind == TK_INT
+                and st.kind == TK_INT
+                and (t.w == 32 or t.w == 64)
+                and (st.w == 32 or st.w == 64)
+                if v := self.konst(self.arg(at, 2))
+                    smask := if st.w == 64 then -1 else 4294967295
+                    sv := v.bit_and(smask)
+                    neg := st.w == 32 and sv.bit_and(2147483648) != 0
+                    wide := if op == 114 and neg then sv.bit_or(-4294967296) else sv
+                    self.kfold[self.arg(at, 1)] = wide.bit_and(if t.w == 64 then -1 else 4294967295)
+                    self.ktype[self.arg(at, 1)] = self.arg(at, 0)
         if [128, 130, 132, 134, 135, 137, 194, 195, 196, 197, 198, 199].contains(op)
             t := self.types.get(self.arg(at, 0)) else Ty(kind: TK_OTHER)
             if t.kind == TK_INT and (t.w == 32 or t.w == 64) and n >= 5
@@ -873,7 +912,12 @@ fn Tx.fold(mut self)
                     if b := self.konst(self.arg(at, 3))
                         if r := fold_op(op, a, b, t.w)
                             self.kfold[self.arg(at, 1)] = r
+                            self.ktype[self.arg(at, 1)] = self.arg(at, 0)
         at += n
+
+## The type of constant or folded value `id`, or 0.
+fn Tx.vty_of(self, id int) int
+    self.ktype.get(id) else 0
 
 ## `a op b` on `w`-bit integers (sign-extended from 32 bits for the signed operations), or none.
 fn fold_op(op int, a0 int, b0 int, w int) int?
@@ -1113,6 +1157,15 @@ fn Tx.arith(mut self, at int, op int, n int, ty int, id int)
             self.emit("fma.rn.{fty} {d[0]}, {a[k]}, {b[k]}, {d[0]};")
         return
     acs := if self.vty.contains(self.arg(at, 2)) then self.comps(self.vty[self.arg(at, 2)]) else dcs
+    if self.opt and d.len() == 1 and self.const_result(id, d[0], dcs[0])
+        return
+    if self.opt and d.len() == 1 and op == 132 and n > 4 and self.width(dcs[0]) == 64
+        if self.wide_mul(d[0], self.arg(at, 2), self.arg(at, 3))
+            return
+    if self.opt and d.len() == 1 and n > 4 and (op == 134 or op == 135 or op == 137 or op == 138)
+        if c := self.konst(self.arg(at, 3))
+            if self.div_const(op, d[0], self.arg(at, 2), a[0], c, self.width(dcs[0]))
+                return
     for k in 0..d.len()
         ak := a[k.min(a.len() - 1)]
         bk := b[k.min(b.len() - 1)]
@@ -1122,6 +1175,11 @@ fn Tx.arith(mut self, at int, op int, n int, ty int, id int)
             self.fail("8-bit arithmetic (opcode {op}); only conversions of 8-bit values are translated")
             return
         self.scalar(at, op, k, d[k], ak, bk)
+    if self.opt and d.len() == 1 and self.dw == 64
+        if (op == 113 or op == 114) and self.aw == 32
+            self.wide[id] = 2 * self.arg(at, 2) + (if op == 114 then 1 else 0)
+        elif op == 124 and self.wide.contains(self.arg(at, 2))
+            self.wide[id] = self.wide[self.arg(at, 2)]
 
 ## The PTX float type of width `w`.
 fn fname(w int) str
@@ -1256,6 +1314,123 @@ fn Tx.scalar(mut self, at int, op int, k int, d str, a str, b str)
         self.emit("mul.{half}.{sg}{aw} {d}, {a}, {b};")
     else
         self.fail("opcode {op}")
+
+## An integer result folded from constants (`kfold`): a move of the constant, which the driver's compiler propagates (it
+## does not fold a division of two registers that hold constants). False for any other value.
+fn Tx.const_result(mut self, id int, d str, ty int) bool
+    v := self.kfold.get(id) else
+        return false
+    t := self.types.get(ty) else Ty(kind: TK_OTHER)
+    if t.kind != TK_INT or (t.w != 32 and t.w != 64)
+        return false
+    self.emit("mov.{ptype(self.cls(ty))} {d}, {self.lit(ty, v)};")
+    true
+
+## `a / c` or the remainder (`op` 134 UDiv, 135 SDiv, 137 UMod, 138 SRem) of a `w`-bit integer by the constant bits `c`,
+## exactly, without a division (std.gpu.58): the driver's compiler turns `div` and `rem` into a reciprocal and a dozen
+## instructions even by a constant. A power of two is a shift (a signed one rounds toward zero first); any other divisor
+## from 3 to 2^31 - 1 is a multiply-high and shifts (Granlund and Montgomery, "Division by invariant integers using
+## multiplication", 1994: figure 4.1 unsigned, 5.2 signed), the remainder `a - q c`. False, emitting nothing, for
+## another divisor (0, negative, 64-bit and not a power of two).
+fn Tx.div_const(mut self, op int, d str, ida int, a str, c0 int, w int) bool
+    mask := if w == 64 then -1 else 4294967295
+    c := c0.bit_and(mask)
+    # a dividend known to be from 0 (`range_scan`) divides as an unsigned one
+    signed := (op == 135 or op == 138) and not (w == 32 and self.hi(ida) >= 0)
+    rem := op == 137 or op == 138
+    if w != 32 and w != 64
+        return false
+    if c <= 0 or (signed and w == 32 and c >= 2147483648)
+        return false
+    if c.bit_and(c - 1) == 0
+        k := c.trailing_zeros()
+        if k == 0
+            self.emit(if rem then "mov.b{w} {d}, 0;" else "mov.b{w} {d}, {a};")
+            return true
+        if not signed
+            if rem
+                self.emit("and.b{w} {d}, {a}, {self.int_lit(w, c - 1)};")
+            else
+                self.emit("shr.u{w} {d}, {a}, {k};")
+            return true
+        # a negative `a` adds `c - 1` (its sign bits shifted down) so the shift rounds toward zero
+        t := self.tmp(if w == 64 then "rd" else "r")
+        if k == 1
+            self.emit("shr.u{w} {t}, {a}, {w - 1};")
+        else
+            self.emit("shr.s{w} {t}, {a}, {w - 1};")
+            self.emit("shr.u{w} {t}, {t}, {w - k};")
+        self.emit("add.s{w} {t}, {a}, {t};")
+        if rem
+            self.emit("and.b{w} {t}, {t}, {self.int_lit(w, (c - 1).bit_not().bit_and(mask))};")
+            self.emit("sub.s{w} {d}, {a}, {t};")
+        else
+            self.emit("shr.s{w} {d}, {t}, {k};")
+        return true
+    if w != 32 or c >= 2147483648
+        return false
+    # l = ceil(log2 c), from 2 to 31
+    mut l := 0
+    while 1.shl(l) < c
+        l += 1
+    q := if rem then self.tmp("r") else d
+    t := self.tmp("r")
+    if signed
+        # m = 1 + 2^(31 + l) / c, in [2^31, 2^32): its bits as a signed multiplier are m - 2^32
+        m := 1 + 1.shl(31 + l) / c
+        s := self.tmp("r")
+        self.emit("mul.hi.s32 {t}, {a}, {self.int_lit(32, m)};")
+        self.emit("add.s32 {t}, {t}, {a};")
+        self.emit("shr.s32 {t}, {t}, {l - 1};")
+        self.emit("shr.s32 {s}, {a}, 31;")
+        self.emit("sub.s32 {q}, {t}, {s};")
+    else
+        m := 1.shl(32) * (1.shl(l) - c) / c + 1
+        u := self.tmp("r")
+        self.emit("mul.hi.u32 {t}, {a}, {self.int_lit(32, m)};")
+        self.emit("sub.s32 {u}, {a}, {t};")
+        self.emit("shr.u32 {u}, {u}, 1;")
+        self.emit("add.s32 {u}, {u}, {t};")
+        self.emit("shr.u32 {q}, {u}, {l - 1};")
+    if rem
+        p := self.tmp("r")
+        self.emit("mul.lo.s32 {p}, {q}, {self.int_lit(32, c)};")
+        self.emit("sub.s32 {d}, {a}, {p};")
+    true
+
+## The 32-bit operand of a 64-bit value `id` that is a 32-bit one extended (`wide`) or a constant that fits, and the
+## extensions it may stand for: 1 sign only, 2 zero only, 3 either. ("", 0) for any other value.
+fn Tx.narrow(mut self, id int)(str, int)
+    if c := self.konst(id)
+        if c >= 0 and c < 2147483648
+            return (self.int_lit(32, c), 3)
+        if c < 0 and c >= -2147483648
+            return (self.int_lit(32, c), 1)
+        return ("", 0)
+    e := self.wide.get(id) else
+        return ("", 0)
+    # a value from 0 (`range_scan`) is the same sign- or zero-extended
+    (self.one(e / 2), if self.hi(e / 2) >= 0 then 3 elif e % 2 == 1 then 1 else 2)
+
+## A 64-bit product of two 32-bit values both sign-extended or both zero-extended (`narrow`) as one `mul.wide`, which is
+## exact (the product fits in 64 bits): the driver's compiler multiplies two 64-bit registers otherwise (three
+## multiplies). False, emitting nothing, for any other operands.
+fn Tx.wide_mul(mut self, d str, x int, y int) bool
+    a, ka := self.narrow(x)
+    b, kb := self.narrow(y)
+    if ka.bit_and(kb) == 0 or (a.starts_with("0x") and b.starts_with("0x"))
+        return false
+    sg := if ka.bit_and(kb).bit_and(2) != 0 then "u" else "s"
+    # an immediate goes second
+    if a.starts_with("0x")
+        self.emit("mul.wide.{sg}32 {d}, {b}, {a};")
+    else
+        self.emit("mul.wide.{sg}32 {d}, {a}, {b};")
+    true
+
+## The PTX hexadecimal literal of the low `w` bits of `v`.
+fn Tx.int_lit(self, w int, v int) str
+    if w == 64 then "0x{hex(v, 16)}" else "0x{hex(v, 8)}"
 
 ## A shift amount or bit-field operand as a 32-bit register.
 fn Tx.shift_amount(mut self, r str) str
@@ -1829,6 +2004,134 @@ fn Tx.align_scan(mut self)
                 if r >= 0
                     self.tzs[id] = r.min(32)
             at += n
+
+## The largest value of a built-in input (by its `BuiltIn` number) that is a 32-bit integer from 0, or -1: a thread's
+## index in its block and the block's size (at most 1024), a lane and a warp's index (at most 31), the warp size, a block's
+## index (below 2^31).
+fn builtin_hi(bi int) int
+    if bi == 27 or bi == 29 or bi == 25
+        return 1024
+    if bi == 41 or bi == 40 or bi == 36
+        return 32
+    if bi == 26
+        return 2147483647
+    -1
+
+## The bound `hi` of value `id` in [0, hi] (`nn`, a non-negative constant its own), or -1.
+fn Tx.hi(self, id int) int
+    if c := self.konst(id)
+        return if c >= 0 and c < 2147483648 then c else -1
+    self.nn.get(id) else -1
+
+## `v` where it is a 32-bit bound (below 2^31), else -1.
+fn bound(v int) int
+    if v >= 0 and v < 2147483648 then v else -1
+
+## Which 32-bit integers are known to lie in [0, hi] (`nn`, std.gpu.58): built-in inputs (`builtin_hi`), non-negative
+## constants, sums and products of known values that stay below 2^31, shifts right, `BitwiseAnd` with a known value or a
+## non-negative constant, `BitwiseOr` and `Xor` of known values, unsigned remainders by a constant, divisions and signed
+## remainders of a known value by a positive constant, conversions and bitcasts, selects, phis whose every value is known
+## and function variables of one scalar whose every stored value is known. A fact is set once, from facts set before it
+## (each pass sees the variables and back edges of the pass before), so every bound holds; passes run until no fact is new.
+fn Tx.range_scan(mut self)
+    # the variables of one scalar: their bound (-1 unknown) from the pass before, and the bounds of the pass
+    mut vhi := Map[int, int]()
+    mut ptr_bi := Map[int, int]()
+    for v in self.builtin.keys()
+        ptr_bi[v] = self.builtin[v]
+    mut pass := 0
+    mut changed := true
+    while changed and pass < 12
+        pass += 1
+        changed = false
+        mut acc := Map[int, int]()
+        mut chained := Set[int]()
+        mut at := self.fn_at
+        while at < self.words.len()
+            n := self.count(at)
+            if n == 0
+                return
+            op := self.op(at)
+            if op == OP_VARIABLE and n >= 4 and self.arg(at, 2) == 7
+                id := self.arg(at, 1)
+                # -2: nothing stored yet (a variable read before any store is undefined, so it promises nothing)
+                if not acc.contains(id)
+                    acc[id] = if n > 4 then self.hi(self.arg(at, 3)) else -2
+            elif op == OP_STORE
+                p := self.arg(at, 0)
+                if acc.contains(p)
+                    h := self.hi(self.arg(at, 1))
+                    acc[p] = if h < 0 or acc[p] == -1 then -1 else acc[p].max(h)
+            elif op == OP_ACCESS_CHAIN
+                if ptr_bi.contains(self.arg(at, 2))
+                    ptr_bi[self.arg(at, 1)] = ptr_bi[self.arg(at, 2)]
+                chained.add(self.arg(at, 2))
+            elif n >= 3 and not self.nn.contains(self.arg(at, 1))
+                id := self.arg(at, 1)
+                t := self.types.get(self.arg(at, 0)) else Ty(kind: TK_OTHER)
+                scalar := t.kind == TK_INT and t.w == 32
+                vec := t.kind == TK_VEC
+                    and (self.types.get(t.elem) else Ty(kind: TK_OTHER)).kind == TK_INT
+                mut h := -1
+                if op == OP_LOAD and (scalar or vec)
+                    src := self.arg(at, 2)
+                    if ptr_bi.contains(src)
+                        h = builtin_hi(ptr_bi[src])
+                    elif scalar
+                        h = vhi.get(src) else -1
+                elif op == OP_COMPOSITE_EXTRACT and scalar
+                    h = self.nn.get(self.arg(at, 2)) else -1
+                elif scalar and n == 4 and (op == 113 or op == 114 or op == 124 or op == 83)
+                    h = self.hi(self.arg(at, 2))
+                elif scalar and op == OP_PHI
+                    h = 0
+                    mut k := 2
+                    while k + 1 <= n - 2
+                        h = if h < 0 then -1 else h.max(self.hi(self.arg(at, k)))
+                        if self.hi(self.arg(at, k)) < 0
+                            h = -1
+                        k += 2
+                elif scalar and op == 169 and n >= 6
+                    a := self.hi(self.arg(at, 3))
+                    b := self.hi(self.arg(at, 4))
+                    h = if a < 0 or b < 0 then -1 else a.max(b)
+                elif scalar and n >= 5
+                    a := self.hi(self.arg(at, 2))
+                    b := self.hi(self.arg(at, 3))
+                    c := self.konst(self.arg(at, 3)) else -1
+                    if op == 128 and a >= 0 and b >= 0
+                        h = bound(a + b)
+                    elif op == 132
+                        and a >= 0
+                        and b >= 0
+                        and (a < 65536 or b < 65536 or a * b < 2147483648)
+                        h = bound(a * b)
+                    elif (op == 194 or op == 195) and a >= 0
+                        h = if c >= 0 and c < 32 then a.shr(c) else a
+                    elif op == 196 and a >= 0 and c >= 0 and c < 31
+                        h = bound(a.shl(c))
+                    elif op == 199
+                        h = if a >= 0 and b >= 0 then a.min(b) elif a >= 0 then a else b
+                    elif (op == 197 or op == 198) and a >= 0 and b >= 0
+                        mut m := 1
+                        while m <= a.max(b)
+                            m = m * 2
+                        h = m - 1
+                    elif op == 137 and c > 0 and c < 2147483648
+                        h = c - 1
+                    elif (op == 134 or op == 135) and a >= 0 and c > 0 and c < 2147483648
+                        h = a / c
+                    elif (op == 138 or op == 139) and a >= 0 and c > 0 and c < 2147483648
+                        h = a.min(c - 1)
+                if h >= 0
+                    self.nn[id] = h
+                    changed = true
+            at += n
+        for v in acc.keys()
+            h := if chained.contains(v) or self.dyn.contains(v) then -1 else acc[v]
+            if h >= 0 and (vhi.get(v) else -1) < 0
+                vhi[v] = h
+                changed = true
 
 ## The lane's `l / 4` and `2 (l % 4)` (`%laneid` `l`), once a kernel: the rows and columns of its fragment elements.
 fn Tx.lane_regs(mut self)

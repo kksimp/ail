@@ -1012,7 +1012,12 @@ the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` 
 sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
 no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
-tests/cases/std_gpu_cuda.ail translates every kernel and, with a device, compares `block_u4i8` with the CPU. *(ADR 1494)*
+The translation does what the driver's compiler does not (`ptx.from_spirv_opt(words, cc, opt)`; `from_spirv_for` is it with
+`opt` true): an integer division or remainder by a constant is a shift or a multiply-high (a signed one by a power of two
+rounds toward zero; a value known to be from 0, such as a thread's index, divides as an unsigned one), a product of two
+64-bit integers extended from 32 bits is one `mul.wide`, and an integer computed from constants only is a move. The results
+are the same bits. `AIL_GPU_PTX_OPT=0` makes the CUDA host load the text without them, to compare the two.
+tests/cases/std_gpu_cuda.ail translates every kernel and, with a device, compares `block_u4i8` with the CPU; tests/cases/std_gpu_ptx_opt.ail checks the optimisations. *(ADR 1494)*
 
 ```ail rules=std.gpu.58 norun
 use std.gpu

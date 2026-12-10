@@ -1,0 +1,53 @@
+## std.gpu.58: the translator's optimisations (`ptx.from_spirv_opt`, `AIL_GPU_PTX_OPT=0` turns them off on the CUDA
+## host). An integer division or remainder by a constant is a multiply-high or a shift, not a `div` or `rem`; a product of
+## two 64-bit values extended from 32 bits is one `mul.wide`; without the optimisations the PTX keeps its `div` and
+## `rem`, and `from_spirv_for` is the optimised text. Runs on every host (no device). Prints `gpu ptx opt ok`.
+use std.gpu.msl
+use std.gpu.ptx
+
+DIV_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void d(device const int *x [[buffer(0)]], device int *o [[buffer(1)]], device const float *f [[buffer(2)]], device float *g [[buffer(3)]], constant int &cols [[buffer(4)]], uint i [[thread_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{\n    int a = x[i];\n    uint u = uint(a);\n    int t = int(tid);\n    o[4 * i] = a / 8 + a % 3;\n    o[4 * i + 1] = int(u / 7u) + int(u % 16u);\n    o[4 * i + 2] = t / 8 + t % 8;\n    o[4 * i + 3] = a / 144;\n    g[i] = f[ulong(t) * ulong(cols) + ulong(a % 8)];\n}\n"
+
+## The lines of `text` that are instructions starting with `op`.
+fn count(text str, op str) int
+    mut n := 0
+    for line in text.split("\n")
+        if line.trim().starts_with(op)
+            n += 1
+    n
+
+fn main()
+    lib := msl.compile(DIV_MSL) else e
+        assert(false, "{e.why}")
+        return
+    k := lib.kernel("d") else e
+        assert(false, "{e.why}")
+        return
+    on := ptx.from_spirv_opt(k.words, 86, true) else e
+        assert(false, "{e}")
+        return
+    off := ptx.from_spirv_opt(k.words, 86, false) else e
+        assert(false, "{e}")
+        return
+    deflt := ptx.from_spirv_for(k.words, 86) else e
+        assert(false, "{e}")
+        return
+    assert(deflt == on, "from_spirv_for is the optimised translation")
+    assert(
+        count(off, "div.") + count(off, "rem.") == 8,
+        "without the optimisations every division stays a `div` or `rem`",
+    )
+    assert(
+        count(on, "div.") + count(on, "rem.") == 0,
+        "a division by a constant is no `div` or `rem`",
+    )
+    assert(
+        count(on, "mul.hi.s32") >= 2 and count(on, "mul.hi.u32") >= 1,
+        "a multiply-high for 3, 7 and 144",
+    )
+    # `tid` is from 0, so its division and remainder by 8 are a shift and a mask
+    assert(count(on, "shr.u32") >= 2 and count(on, "and.b32") >= 2, "the unsigned shift and mask")
+    assert(
+        count(on, "mul.wide.") >= 1 and count(off, "mul.wide.") == 0,
+        "ulong(t) * ulong(cols) is one `mul.wide`",
+    )
+    print("gpu ptx opt ok")
