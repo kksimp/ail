@@ -19,7 +19,10 @@
 ## batch list grew from the frame. The budget is the frame words of
 ## `native.stack.1` (`STACK_MAX_WORDS`) less those its objects already took:
 ## ADR 1450 measured that a larger frame keeps stale pointers alive and costs
-## more than it saves. `AIL_OPT_OFF=stacklists` turns the pass off.
+## more than it saves. A function on a cycle of the call graph
+## (`recursive_names`) keeps its lists on the heap: a frame list makes every
+## level of the recursion deeper, and `tests/native/stack/overflow_tasks`
+## overflowed at half the depth. `AIL_OPT_OFF=stacklists` turns the pass off.
 
 ## The header word of a block: kind in the low 16 bits, payload bytes above (native-abi.md §5).
 fn sl_header(kind int, bytes int) int
@@ -110,8 +113,9 @@ fn sl_words_used(f Func) int
 pub fn stack_lists(mut m Module)
     if opt_off("stack") or opt_off("stacklists")
         return
+    rec := recursive_names(m)
     for k in 0..m.funcs.len()
-        if m.funcs[k].name.starts_with("rt.")
+        if m.funcs[k].name.starts_with("rt.") or rec.contains(m.funcs[k].name)
             continue
         mut f := m.funcs[k]
         if stack_lists_in(mut f)
