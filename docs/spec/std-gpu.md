@@ -894,8 +894,14 @@ the weights and activations of each step rounded to half precision, the products
 within the bound of `gemm_f_pipeline(dev, bt, true, true)`; its jobs are those of `gemm_f_job_shape` (`br` 64) and
 `gemm_k_job`. Where `coop_matrix()` is true (on CUDA from compute capability 7.5, `AIL_GPU_CUDA_COOP=0` off), a `Prefiller` whose weights' tile is half precision runs its products of more
 than 16 tokens this way (MLX and K-quant, the batched head too), with tiles of 64 tokens past 32 tokens, else 32
-(`AIL_GPU_GEMM_TILE` 32 or 64 sets it). tests/cases/std_gpu_gemmc.ail checks it against the dequantised product and
-`gemm_k_pipeline` (kksimp/ail#2508). `quant.gemm_x_pipeline(dev, g)` (Metal only, else a `GpuError`) and
+(`AIL_GPU_GEMM_TILE` 32 or 64 sets it). `quant.gemm_c_pipeline_br(dev, fmt, bt, br)` is the same product with a tile of
+`br` rows (64, or 128), its K-quant jobs `quant.gemm_k_job_br` (the arguments of `gemm_k_job` with `br` after `bt`). Unless
+`AIL_GPU_C16_PIPE=0` (`quant.c16_pipe()`), the product is pipelined, with the same results bit for bit: two sets of tiles,
+the next step's device loads in flight during a step's products, one barrier a step, results written through 2 KB of
+threadgroup memory; the pipelined form also takes 128-token tiles (`AIL_GPU_GEMM_TILE=128`, rows 64) and 128-row tiles, which
+a `Prefiller` uses for MLX and Q4_K matrices with tiles of up to 64 tokens (`AIL_GPU_C16_BR=64` keeps 64 rows). A
+`simdgroup_barrier` waits for the SIMD group only (on CUDA `bar.warp.sync`). tests/cases/std_gpu_gemmc.ail checks it against
+the dequantised product and `gemm_k_pipeline`, every tile, and on CUDA the same bits from every tile (kksimp/ail#2508). `quant.gemm_x_pipeline(dev, g)` (Metal only, else a `GpuError`) and
 `quant.gemm_x_job(p, g, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, ostride, obase, offs)` are the MLX matrix's
 product in the tile shape of MLX's own quantized product (`tools/gpu/msl/gemmx.h`, an algorithm port of MLX's MIT-licensed
 `affine_qmm_t`): a `quant.GemmX` `g` of `bm` tokens (32 or 64) by `bn` rows (32, 64 or 128) by `bk` columns a step (32 or 64,

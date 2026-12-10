@@ -5,7 +5,8 @@
 ## `VK_KHR_cooperative_matrix`, or CUDA from compute capability 7.5): MLX 4-bit products against the product of the dequantised weights computed here (the bound
 ## of half weights and half activations, as `gemm_f_pipeline(dev, bt, true, true)`), for tiles of 32 and 64 tokens, batches
 ## and rows that do not fill a tile, groups of 32 and 64, a bias and tokens bound at an offset; and Q4_K and Q6_K products
-## against `gemm_k_pipeline` (half weights), written into a part of a stacked output. Prints `gpu gemmc ok` on every host.
+## against `gemm_k_pipeline` (half weights), written into a part of a stacked output; with the pipelined form also tiles of
+## 64 tokens by 128 rows and 128 by 64, on CUDA the same bits as the first tile. Prints `gpu gemmc ok` on every host.
 use std.gpu
 use std.gpu.msl
 use std.gpu.ptx
@@ -50,6 +51,7 @@ fn coop_source() str
         "    coop_load(mb, b + 8, 24, 1);",
         "    coop_multiply_accumulate(acc, ma, mb, acc);",
         "    coop_store(acc, c, 16, 0);",
+        "    simdgroup_barrier(mem_flags::mem_threadgroup);",
         "    threadgroup_barrier(mem_flags::mem_threadgroup);",
         "    for (int e = int(tid); e < 256; e += 32) out[e] = c[e];",
         "}",
@@ -83,6 +85,13 @@ fn translate() ! msl.MslError
         assert(
             mmas == (if cc >= 80 then 2 else 4) and loads == 2,
             "std.gpu.61: the cooperative kernel for sm_{cc}: {mmas} mma, {loads} ldmatrix",
+        )
+        # a SIMD-group barrier waits for the warp only; a threadgroup barrier for the block
+        warps := text.split("bar.warp.sync -1;").len() - 1
+        blocks := text.split("bar.sync 0;").len() - 1
+        assert(
+            warps == 1 and blocks == 2,
+            "std.gpu.61: the cooperative kernel for sm_{cc}: {warps} warp barriers, {blocks} block barriers",
         )
     bad := lib.kernel("bad") else e
         assert(e.why.starts_with("std.gpu.61"), "std.gpu.61: {e.why}")
@@ -131,8 +140,11 @@ fn mlx(dev gpu.Device) ! gpu.GpuError
                     m += (wv * xv[(t + 1) * cols + c]).abs()
                 want.push(s + bv[r])
                 mag.push(m + bv[r].abs())
-        for bt in [32, 64]
-            p := quant.gemm_c_pipeline(dev, 0, bt)?
+        mut first := List[float]()
+        for tile in tiles()
+            bt := tile[0]
+            br := tile[1]
+            p := quant.gemm_c_pipeline_br(dev, 0, bt, br)?
             out.write_f32([0.0 for _i in 0..ntok * rows])
             dev.run_all([quant.gemm_f_job_shape(
                 p,
@@ -149,7 +161,7 @@ fn mlx(dev gpu.Device) ! gpu.GpuError
                 0,
                 true,
                 bt,
-                64,
+                br,
                 rows,
                 0,
                 [0, 0, 0, 4 * cols],
@@ -159,8 +171,27 @@ fn mlx(dev gpu.Device) ! gpu.GpuError
                 ok := (got[i] - want[i]).abs() <= 0.002 * mag[i] + 0.000001
                 assert(
                     ok,
-                    "std.gpu.55: cooperative shape {shape} tile {bt} element {i}: {got[i]}, want {want[i]}",
+                    "std.gpu.55: cooperative shape {shape} tile {bt} x {br} element {i}: {got[i]}, want {want[i]}",
                 )
+            same_bits(dev, first, got, "MLX shape {shape} tile {bt} x {br}")
+            if first.len() == 0
+                first = got
+
+## The tiles of the cooperative product, tokens by rows: 32 and 64 by 64, and with the pipelined form (`quant.c16_pipe()`,
+## `AIL_GPU_C16_PIPE=0` turns it off) 64 by 128 and 128 by 64 too.
+fn tiles() List[List[int]]
+    if quant.c16_pipe() then [[32, 64], [64, 64], [64, 128], [128, 64]] else [[32, 64], [64, 64]]
+
+## On CUDA every tile adds the same products in the same order (16 columns an `mma.sync`, the steps in turn), so its results
+## are those of the first tile bit for bit (std.gpu.55); a Vulkan driver's cooperative matrices are checked by the bound only.
+fn same_bits(dev gpu.Device, first List[float], got List[float], what str)
+    if first.len() == 0 or not dev.cuda()
+        return
+    for i in 0..got.len()
+        assert(
+            got[i] == first[i],
+            "std.gpu.55: cooperative {what} element {i}: {got[i]}, the first tile {first[i]}",
+        )
 
 ## `n` bytes from a simple generator, for the K-quant blocks.
 fn noise(n int, seed int) List[int]
@@ -225,11 +256,14 @@ fn kquant(dev gpu.Device) ! gpu.GpuError
             mut top := 0.0
             for v in want
                 top = top.max(v.abs())
-            for bt in [32, 64]
+            mut first := List[float]()
+            for tile in tiles()
+                bt := tile[0]
+                br := tile[1]
                 out := dev.buffer(4 * ntok * ostride)?
                 out.write_f32([0.0 for _i in 0..ntok * ostride])
-                cp := quant.gemm_c_pipeline(dev, fmt, bt)?
-                dev.run_all([quant.gemm_k_job(
+                cp := quant.gemm_c_pipeline_br(dev, fmt, bt, br)?
+                dev.run_all([quant.gemm_k_job_br(
                     cp,
                     w,
                     x,
@@ -240,6 +274,7 @@ fn kquant(dev gpu.Device) ! gpu.GpuError
                     ntok,
                     true,
                     bt,
+                    br,
                     ostride,
                     obase,
                     [],
@@ -253,8 +288,11 @@ fn kquant(dev gpu.Device) ! gpu.GpuError
                         == 0.0
                     assert(
                         ok,
-                        "std.gpu.55: cooperative K-quant {fmt} tile {bt} tokens {ntok} element {i}: {got[i]}, want {want[i]}",
+                        "std.gpu.55: cooperative K-quant {fmt} tile {bt} x {br} tokens {ntok} element {i}: {got[i]}, want {want[i]}",
                     )
+                same_bits(dev, first, got, "K-quant {fmt} tile {bt} x {br} tokens {ntok}")
+                if first.len() == 0
+                    first = got
 
 fn main() ! gpu.GpuError
     translate() else e
