@@ -381,6 +381,12 @@ write only in its own temporary directory, which is also where it may read what 
 new for each run, is the test's `fs.temp_dir()` (the runner sets `TMPDIR` and `TEMP`), and is removed when the
 run ends. `env`, `clock` and `random` are not limited. A property test gets a new directory for each generated
 input. *(ADR 1100)*
+Because `env` is not limited, the build of the tests is not held to a `caps` list of the package's `package`
+line that leaves `env` out (`eff.cap.5`): the runner reads its own arguments. The program itself is checked
+against the manifest as written first (`test.run.1`). *(ADR 1100)*
+
+```ail pkg=test_caps tool=test,--json,DIR expect="passed":2,"failed":0 rules=test.sandbox.1
+```
 
 ```ail tool=test,FILE expect=passed rules=test.sandbox.1
 @test fn writes_in_its_own_directory() !
