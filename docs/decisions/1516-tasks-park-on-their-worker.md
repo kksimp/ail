@@ -187,6 +187,24 @@ Test: `net_idle_reads_park` (150 tasks reading 150 sockets at once; with `AIL_PA
 On a Windows 11 PC (2026-12-10, `AIL_PARK=1`) it takes 596 ms, and `task_sleep_parks`, `net_serve`, `net_tcp_big`,
 `http2_parallel`, `http2_parallel_window` and `gc_park_regs` pass in both modes.
 
+## Amendment 2026-12-10: a socket stays in its worker's readiness set between waits (kksimp/ail#2428)
+
+Decided by: AI (delegated, ADR 0076).
+
+On Linux every parked wait on a descriptor added it to the worker's epoll set and deleted it when the task went on:
+two `epoll_ctl` calls per wait, 12% of a keep-alive reverse proxy's CPU (`perf`, two workers, 256 connections). Now
+a wait on one descriptor that the set reported leaves it there: its `EPOLLONESHOT` registration is spent, so it is
+disabled, not deleted (`park_disarm`, mark 2 in the worker's descriptor bytes). The next wait on it re-arms it with
+one `EPOLL_CTL_MOD`, which also reports it at once if it is ready. A closed descriptor leaves the set by itself; when
+its number is reused the `MOD` fails with `ENOENT` and the wait adds it. A wait that timed out or watched several
+descriptors still deletes them, so a disabled registration is the only kind left behind. On macOS the one-shot event
+is already gone after it fires, so the delete is skipped. `epoll_ctl` drops to 5% of the proxy's CPU, and its
+throughput rises about 11% (three interleaved runs each, 72k to 80k requests a second). Test: `net_park_fd_reuse`.
+
+Rejected: **edge-triggered registration once per descriptor** (as nginx does). It needs no call per wait, but each
+descriptor then needs a record of readiness that arrived while no task waited, kept and cleared with the
+descriptor's life; the `MOD` keeps the one-shot model and its tags unchanged.
+
 ## Rejected alternatives
 
 - **A stack per task** (the design note's first version): every `sp`-derived identity check, the allocator's inline
