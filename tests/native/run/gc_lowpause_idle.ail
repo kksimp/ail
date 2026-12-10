@@ -1,0 +1,75 @@
+# mem.gc.11, kksimp/ail#2519: a server that goes idle in the middle of a
+# low-pause mark uses no CPU. The main thread moves old rows over each other
+# while a mark runs (store barriers that queue work on its own mark stack),
+# then sleeps holding that work. The idle workers take it in a short stop and
+# finish the mark; before, they woke every millisecond for as long as the
+# thread slept. The CPU time is read from /proc (Linux); elsewhere the idle
+# check prints true.
+use std.gc
+
+## This process's CPU time in clock ticks, or -1 where /proc is missing.
+fn cpu_ticks() int
+    t := fs.read_text("/proc/self/stat") else return -1
+    f := t.split(") ")[1].split(" ")
+    (f[11].to_int() else 0) + (f[12].to_int() else 0)
+
+fn spin(n int) int
+    mut s := 0
+    for i in 0..n
+        s += i
+    s
+
+## The CPU time of the process over 2 s, from 0.5 s after the start (the
+## workers finish the mark first); 0 where /proc is missing.
+fn idle_ticks() int
+    time.sleep_ms(500)
+    t0 := cpu_ticks()
+    time.sleep_ms(2000)
+    t1 := cpu_ticks()
+    if t0 < 0 then 0 else t1 - t0
+
+fn main() !
+    # Listening picks the low-pause collector (mem.gc.11).
+    l := net.listen("127.0.0.1:0")?
+    g := TaskGroup[int]()
+    for k in 0..4
+        g.add(spawn spin(1000 + k))
+    g.wait_all()?
+    n := 1_000_000
+    mut live := List[List[int]]()
+    for i in 0..n
+        live.push([i, i, i])
+    # A mark has started when the pause total moves while the count of
+    # collections stays (the start's stop is counted as a pause, mem.gc.8).
+    # The default collector (`--gc default`, tools/stress/gc_lowpause.sh)
+    # never shows one: the loop ends after ten collections.
+    s0 := gc.stats()
+    first := s0.get("collections") else 0
+    mut c0 := first
+    mut p0 := s0.get("pause_us") else 0
+    mut r := 0
+    mut started := false
+    while not started and c0 < first + 10
+        for _ in 0..50
+            live[r % n] = [r, r]
+            r += 1
+        s := gc.stats()
+        c := s.get("collections") else 0
+        p := s.get("pause_us") else 0
+        if c == c0 and p != p0
+            started = true
+        elif c != c0
+            c0 = c
+            p0 = p
+    # The CPU time is read by another task: an allocation on this thread
+    # could pay for the mark and take the work it holds.
+    m := spawn idle_ticks()
+    # Old rows from the end of the list, not yet marked: no allocation here.
+    for j in 0..20_000
+        live[n - 1 - j] = live[j]
+    time.sleep_ms(3000)
+    ticks := m.wait()?
+    # Before the fix: about 4 ticks a second per idle worker.
+    print(ticks <= 3)
+    print(live.len())
+    l.close()
