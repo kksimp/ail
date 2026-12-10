@@ -1957,6 +1957,77 @@ fn decode_channels(mut r Reader, mut chans List[Chan], tree Tree, stream int, wp
         chans[i].d = d
         i += 1
 
+# A delta palette with the self-correcting predictor (H.5.2, default parameters): the
+# predictor runs over the palette's output channel, and delta entries add its guess.
+fn wp_deltas(mut d List[int], idx List[int], ndelta int, w int, h int)
+    stride := w + 2
+    mut pe0 := zeros(stride * 2)
+    mut pe1 := zeros(stride * 2)
+    mut pe2 := zeros(stride * 2)
+    mut pe3 := zeros(stride * 2)
+    mut err := zeros(stride * 2)
+    mut y := 0
+    while y < h
+        cur := if (y & 1) == 1 then 0 else stride
+        prv := if (y & 1) == 1 then stride else 0
+        mut x := 0
+        while x < w
+            at := y * w + x
+            vW := if x > 0 then d[at - 1] elif y > 0 then d[at - w] else 0
+            vN := if y > 0 then d[at - w] else vW
+            vNW := if x > 0 and y > 0 then d[at - w - 1] else vW
+            vNE := if x + 1 < w and y > 0 then d[at - w + 1] else vN
+            vNN := if y > 1 then d[at - 2 * w] else vN
+            pN := prv + x
+            pNE := if x < w - 1 then pN + 1 else pN
+            pNW := if x > 0 then pN - 1 else pN
+            mut w0 := error_weight(pe0[pN] + pe0[pNE] + pe0[pNW], 13)
+            mut w1 := error_weight(pe1[pN] + pe1[pNE] + pe1[pNW], 12)
+            mut w2 := error_weight(pe2[pN] + pe2[pNE] + pe2[pNW], 12)
+            mut w3 := error_weight(pe3[pN] + pe3[pNE] + pe3[pNW], 12)
+            n3 := vN << 3
+            w3v := vW << 3
+            ne3 := vNE << 3
+            nw3 := vNW << 3
+            nn3 := vNN << 3
+            teW := if x > 0 then err[cur + x - 1] else 0
+            teN := err[pN]
+            teNW := err[pNW]
+            teNE := err[pNE]
+            sumWN := teN + teW
+            pr0 := w3v + ne3 - n3
+            pr1 := n3 - (((sumWN + teNE) * 16) >> 5)
+            pr2 := w3v - (((sumWN + teNW) * 10) >> 5)
+            pr3 := n3 - ((teNW * 7 + teN * 7 + teNE * 7) >> 5)
+            lw := floor_log2(w0 + w1 + w2 + w3) - 4
+            w0 = w0 >> lw
+            w1 = w1 >> lw
+            w2 = w2 >> lw
+            w3 = w3 >> lw
+            ws := w0 + w1 + w2 + w3
+            s := (ws >> 1) - 1 + pr0 * w0 + pr1 * w1 + pr2 * w2 + pr3 * w3
+            mut wpred := (s * (if ws <= 64 then DIV24[ws] else 16777216 / ws)) >> 24
+            if ((teN ^ teW) | (teN ^ teNW)) <= 0
+                wpred = wpred.min(w3v.max(ne3).max(n3)).max(w3v.min(ne3).min(n3))
+            if idx[at] < ndelta
+                d[at] += (wpred + 3) >> 3
+            v3 := d[at] << 3
+            err[cur + x] = wpred - v3
+            e0 := ((pr0 - v3).abs() + 3) >> 3
+            pe0[cur + x] = e0
+            pe0[prv + x + 1] += e0
+            e1 := ((pr1 - v3).abs() + 3) >> 3
+            pe1[cur + x] = e1
+            pe1[prv + x + 1] += e1
+            e2 := ((pr2 - v3).abs() + 3) >> 3
+            pe2[cur + x] = e2
+            pe2[prv + x + 1] += e2
+            e3 := ((pr3 - v3).abs() + 3) >> 3
+            pe3[cur + x] = e3
+            pe3[prv + x + 1] += e3
+            x += 1
+        y += 1
+
 fn select_pred(vW int, vN int, vNW int) int
     p := vW + vN - vNW
     if (p - vW).abs() < (p - vN).abs()
@@ -2053,11 +2124,235 @@ fn unsqueeze(avg Chan, res Chan, hor bool) Chan
             x += 1
     out
 
+# The implicit delta palette entries (H.6.4, std.jxl.6) for negative indices: index -1
+# is zero, then each of these 71 colour deltas followed by its negation, repeating
+# every 143 indices; for 8 bits, shifted up for more. Recovered from libjxl's output
+# (ADR 1546).
+DELTA_PALETTE := [
+    4,
+    4,
+    4,
+    11,
+    0,
+    0,
+    0,
+    0,
+    -13,
+    0,
+    -12,
+    0,
+    -10,
+    -10,
+    -10,
+    -18,
+    -18,
+    -18,
+    -27,
+    -27,
+    -27,
+    -18,
+    -18,
+    0,
+    0,
+    0,
+    -32,
+    -32,
+    0,
+    0,
+    -37,
+    -37,
+    -37,
+    0,
+    -32,
+    -32,
+    24,
+    24,
+    45,
+    50,
+    50,
+    50,
+    -45,
+    -24,
+    -24,
+    -24,
+    -45,
+    -45,
+    0,
+    -24,
+    -24,
+    -34,
+    -34,
+    0,
+    -24,
+    0,
+    -24,
+    -45,
+    -45,
+    -24,
+    64,
+    64,
+    64,
+    -32,
+    0,
+    -32,
+    0,
+    -32,
+    0,
+    -32,
+    0,
+    32,
+    -24,
+    -45,
+    -24,
+    45,
+    24,
+    45,
+    24,
+    -24,
+    -45,
+    -45,
+    -24,
+    24,
+    80,
+    80,
+    80,
+    64,
+    0,
+    0,
+    0,
+    0,
+    -64,
+    0,
+    -64,
+    -64,
+    -24,
+    -24,
+    45,
+    96,
+    96,
+    96,
+    64,
+    64,
+    0,
+    45,
+    -24,
+    -24,
+    34,
+    -34,
+    0,
+    112,
+    112,
+    112,
+    24,
+    -45,
+    -45,
+    45,
+    45,
+    -24,
+    0,
+    -32,
+    32,
+    24,
+    -24,
+    45,
+    0,
+    96,
+    96,
+    45,
+    -24,
+    24,
+    24,
+    -45,
+    -24,
+    -24,
+    -45,
+    24,
+    0,
+    -64,
+    0,
+    96,
+    0,
+    0,
+    128,
+    128,
+    128,
+    64,
+    0,
+    64,
+    144,
+    144,
+    144,
+    96,
+    96,
+    0,
+    -36,
+    -36,
+    36,
+    45,
+    -24,
+    -45,
+    45,
+    -45,
+    -24,
+    0,
+    0,
+    -96,
+    0,
+    128,
+    128,
+    0,
+    96,
+    0,
+    45,
+    24,
+    -45,
+    -128,
+    0,
+    0,
+    24,
+    -45,
+    24,
+    -45,
+    24,
+    -45,
+    64,
+    0,
+    -64,
+    64,
+    -64,
+    -64,
+    96,
+    0,
+    96,
+    45,
+    -45,
+    24,
+    24,
+    45,
+    -45,
+    64,
+    64,
+    -64,
+    128,
+    128,
+    0,
+    0,
+    0,
+    -128,
+    -24,
+    45,
+    -45,
+]
+
 fn palette_value(pal Chan, idx int, c int, ncol int, bits int) int ! JxlError
     if idx >= 0 and idx < ncol
         return pal.d[c * pal.w + idx]
     if idx < 0
-        return bad(JxlKind.Unsupported, "a delta palette with implicit entries")
+        k := (-idx - 1) % 143
+        if k == 0 or c >= 3
+            return 0
+        v := DELTA_PALETTE[(k - 1) / 2 * 3 + c] << (bits - 8).max(0)
+        return if k % 2 == 1 then v else -v
     if c >= 3
         return 0
     mut i := idx - ncol
@@ -2125,17 +2420,16 @@ fn inverse_transforms(mut chans List[Chan], trs List[Transform], bits int) ! Jxl
                 while k < w * h
                     od[k] = palette_value(pal, idxc.d[k], c, t.ncol, bits)?
                     k += 1
-                if t.ndelta > 0
+                # Delta entries (below ndelta, and the implicit negative ones) add the
+                # palette predictor's guess from the samples already out.
+                if t.dpred == 6
+                    wp_deltas(mut od, idxc.d, t.ndelta, w, h)
+                else
                     mut y := 0
                     while y < h
                         mut x := 0
                         while x < w
                             if idxc.d[y * w + x] < t.ndelta
-                                if t.dpred == 6
-                                    return bad(
-                                        JxlKind.Unsupported,
-                                        "a delta palette with the weighted predictor",
-                                    )
                                 od[y * w + x] += predict_simple(od, x, y, w, t.dpred)
                             x += 1
                         y += 1
