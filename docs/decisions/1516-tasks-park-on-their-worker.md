@@ -158,6 +158,13 @@ fixes, spinning for up to 5 µs made the reproducer worse (worst request 0.2-0.9
 threads), since a holder can be the thread the spinner keeps off its core. **Waking the waiter's own worker only:**
 a word does not say which worker's task waits on it, and finding out costs a scan of every worker's list.
 
+**Follow-up (2026-12-10): the cap and the low-pause mark.** With cause 3 fixed, a task in a parallel loop's wait
+parks while its chunks are queued, and the pool, which started a thread when it was counted blocked, is one thread
+over its cap until a thread sleeps. During a low-pause mark an idle worker helped the mark instead of sleeping and
+stayed counted running, so every worker spun on the pool lock past the cap and none took the queued chunk:
+`par_task_leak` with `--gc low-pause` and `AIL_GC_GROWTH=25` hung in every run on 4 cores. A worker the cap holds back
+from a queued task now sleeps counted idle; only a worker with an empty queue helps the mark. 260 of 260 runs pass.
+
 ## Amendment 2026-12-09: Windows parks with `AIL_PARK=1` (kksimp/ail#2423)
 
 A Windows server held a thread per task blocked in `accept` or a read, and the pool stops at 64, so Allium's
@@ -177,6 +184,8 @@ gate has run with it; then it becomes the default as on Linux and macOS.
    wait, a wait on several descriptors, a pipe or standard input keep the thread as before (`park_win_poll_ok`).
 
 Test: `net_idle_reads_park` (150 tasks reading 150 sockets at once; with `AIL_PARK=0` it hangs, as Windows did).
+On a Windows 11 PC (2026-12-10, `AIL_PARK=1`) it takes 596 ms, and `task_sleep_parks`, `net_serve`, `net_tcp_big`,
+`http2_parallel`, `http2_parallel_window` and `gc_park_regs` pass in both modes.
 
 ## Rejected alternatives
 

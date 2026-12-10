@@ -116,6 +116,7 @@ fn net_errno_kind(e int) str
         or e == (if mac then 54 else 104)
         or e == (if mac then 53 else 103)
         or e == (if mac then 57 else 107)
+        or e == 9
         return "closed"
     if e == (if mac then 48 else 98) or e == (if mac then 49 else 99) or e == 13
         return "bind"
@@ -788,7 +789,8 @@ fn net_accept(h int, at str) int
             net_sys_accepted(r)
             c := net_add(r, NET_CONN, net_addr_text(sa), "")
             # std.net.46: a TLS listener's handshake fails quietly; wait for the next client.
-            if load64(o + NET_TLS_CFG) != 0 and not ts_accept_handshake(c, load64(o + NET_TLS_CFG))
+            # std.net.120: with `defer_handshake` the program runs it (tls_defer.ail).
+            if load64(o + NET_TLS_CFG) != 0 and not tsd_accept(o, c)
                 continue
             return net_wrap(c)
         if r == -4
@@ -827,11 +829,29 @@ fn net_close(h int)
             # Windows: a FIN after the queued data before `closesocket`, so a close right after a
             # large send or `TransmitFile` never turns into a reset the peer reads as `closed`.
             net_sys_shutdown(load64(o + NET_FD))
-        net_sys_close(load64(o + NET_FD))
+        fd := load64(o + NET_FD)
         store64(o + NET_FD, -1)
+        if target() != 3 and load64(o + NET_KIND) == NET_CONN and fd >= 0
+            # Linux and macOS: `close` does not wake a task blocked reading or writing the
+            # socket on another thread (#2404). Shutting both directions first makes it
+            # readable and writable; the waiter sees the handle closed and fails with kind
+            # `closed` (std.net.12). A task parked on it waits in its worker's ready set,
+            # which `close` would empty before the worker sees the event: let it wake first.
+            syscall(os_pick(48, 210, 134), fd, 2, 0, 0, 0, 0)
+            net_close_settle(fd)
+        net_sys_close(fd)
         ep := load64(o + NET_POLLER)
         if ep > 0 and atomic_cas(o + NET_POLLER, ep, -1) == ep
             rdy_close(ep)
+
+## Wait, up to about 200 ms, until no task is parked on `fd` (`park_fd_waited`): each was
+## woken by its shutdown and resumes on its own worker.
+fn net_close_settle(fd int)
+    mut n := 0
+    while n < 200 and park_fd_waited(fd)
+        if not park_sleep(1)
+            time_sleep_ms(1)
+        n += 1
 
 ## `c.set_timeout(ms)`; a failure unless `ms` is at least 1.
 fn net_set_timeout(h int, ms int, at str)
@@ -892,6 +912,8 @@ fn net_fill(o int) int
         if r != -11 and r != -35
             return r
         w := net_wait(fd, 1, net_budget(o))
+        if load64(o + NET_FD) != fd
+            return -9
         if w == 0
             return -110
         if w < 0
@@ -925,6 +947,9 @@ fn net_io_fail(o int, e int, at str) int
             "the connection made no progress for {load64(o + NET_TIMEOUT)} ms",
             at,
         )
+    if e == -9
+        # Closed by another task while this one waited (#2404).
+        return net_closed("connection", at)
     net_fail(peer, net_errno_kind(-e), "the connection failed", at)
 
 ## One step of UTF-8 decoding at `p + i` of `n` bytes: the bytes the step
@@ -1128,6 +1153,9 @@ fn net_write(h int, text str, at str)
             net_io_fail(o, r, at)
             return
         w := net_wait(fd, 4, load64(o + NET_TIMEOUT))
+        if load64(o + NET_FD) != fd
+            net_io_fail(o, -9, at)
+            return
         if w == 0
             net_io_fail(o, -110, at)
             return

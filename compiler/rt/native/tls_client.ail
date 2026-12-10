@@ -192,7 +192,7 @@ fn tc_alert(st int, p int, n int) int
 ## byte, 2 for the end of it inside, or a negative `errno` (-110 for a timeout).
 fn tc_raw_read(o int, p int, n int) int
     fd := load64(o + NET_FD)
-    mut got := 0
+    mut got := tsd_take(o, p, n)
     while got < n
         r := net_sys_recv(fd, p + got, n - got)
         if r > 0
@@ -205,6 +205,8 @@ fn tc_raw_read(o int, p int, n int) int
         if r != -11 and r != -35
             return r
         w := net_wait(fd, 1, load64(o + NET_TIMEOUT))
+        if load64(o + NET_FD) != fd
+            return -9
         if w == 0
             return -110
         if w < 0
@@ -224,6 +226,8 @@ fn tc_raw_write(o int, p int, n int) int
         if r != -11 and r != -35 and r != 0
             return r
         w := net_wait(fd, 4, load64(o + NET_TIMEOUT))
+        if load64(o + NET_FD) != fd
+            return -9
         if w == 0
             return -110
         if w < 0
@@ -861,9 +865,10 @@ fn tc_server_hello(st int, p int, n int, sid int, share int, ck int) int
             0,
             "the server chose TLS version {tc_hex(if version == -1 then legacy else version, 4)}, not 1.3 (protocol_version)",
         )
-    mut same := sl == 32
+    # A QUIC client sends no legacy session id and must get none back (RFC 9001 section 8.4).
+    mut same := sl == (if qt_of(st) != 0 then 0 else 32)
     if same
-        for i in 0..32
+        for i in 0..sl
             if load8(echoed + i) != load8(sid + i)
                 same = false
     if not same

@@ -1,0 +1,126 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## A server handshake the program starts itself (std.net.120-121, ADR 1553,
+## #2392). With `l.defer_handshake(true)` a TLS listener's `accept` returns
+## the connection before the handshake, holding the listener's certificate
+## set as it is then (`NET_TLS_CFG` of the connection). The program reads
+## what comes first in clear text (a PROXY protocol header) and calls
+## `c.handshake(rest)`, which runs the server handshake of tls_server.ail
+## with that set. The handshake reads `rest` (bytes the program read that
+## belong to TLS), then the bytes still in the connection's buffer, then the
+## socket: `tsd_take` is tc_raw_read's first source.
+
+# A listener's `NET_FLAGS` bit: `accept` leaves the handshake to the program.
+TSD_DEFER := 256
+
+# The most bytes `handshake` takes back from the program and the buffer.
+TSD_REST_MAX := 65536
+
+## `l.defer_handshake(on)` (std.net.120) on the listener handle `h`.
+fn net_defer_handshake(h int, on bool, at str)
+    o := net_obj(h)
+    if o == 0 or load64(o + NET_KIND) != NET_LISTENER
+        net_closed("listener", at)
+        return
+    if load64(o + NET_TLS_CFG) == 0
+        net_fail(
+            str_at(load64(o + NET_ADDR)),
+            "bad_request",
+            "this listener doesn't speak TLS; call `start_tls` first",
+            at,
+        )
+        return
+    f := load64(o + NET_FLAGS)
+    store64(o + NET_FLAGS, if on then f.bit_or(TSD_DEFER) else f.bit_and(-1 - TSD_DEFER))
+
+## The TLS part of `accept` on the listener `lo` for the new connection `c`:
+## the whole handshake (std.net.46), or with `defer_handshake` the listener's
+## set kept on the connection for `handshake`. False when the connection
+## was closed.
+fn tsd_accept(lo int, c int) bool
+    set := load64(lo + NET_TLS_CFG)
+    if load64(lo + NET_FLAGS).bit_and(TSD_DEFER) == 0
+        return ts_accept_handshake(c, set)
+    store_wb_put(net_obj(c) + NET_TLS_CFG, set)
+    true
+
+## `c.handshake(rest)` (std.net.121): the server handshake on a connection a
+## deferring listener accepted, reading `rest` first, then the bytes already
+## in the buffer. A failure closes the connection.
+fn net_handshake(h int, rest str, at str)
+    o := net_obj(h)
+    if o == 0
+        net_closed("connection", at)
+        return
+    peer := str_at(load64(o + NET_PEER))
+    set := load64(o + NET_TLS_CFG)
+    if load64(o + NET_KIND) != NET_CONN or load64(o + NET_TLS) != 0 or set == 0
+        net_fail(
+            peer,
+            "bad_request",
+            "`handshake` needs a connection accepted by a TLS listener with `defer_handshake(true)`, before any handshake",
+            at,
+        )
+        return
+    rp := str_addr(rest)
+    rn := load64(rp)
+    pos := load64(o + NET_POS)
+    held := load64(o + NET_LEN) - pos
+    if rn + held > TSD_REST_MAX
+        net_fail(
+            peer,
+            "bad_request",
+            "`handshake` takes back at most {TSD_REST_MAX} bytes, not {rn + held}",
+            at,
+        )
+        return
+    store64(o + NET_TLS_CFG, 0)
+    ts_attach(o, set)
+    st := load64(o + NET_TLS)
+    if rn + held > 0
+        pre := str_new(rn + held, rn + held)
+        copy_bytes(pre + 16, rp + 16, rn)
+        if held > 0
+            copy_bytes(pre + 16 + rn, load64(o + NET_BUF) + pos, held)
+        store_wb_put(st + TSS_PRE, pre)
+        store64(st + TSS_PREPOS, 0)
+    store64(o + NET_POS, 0)
+    store64(o + NET_LEN, 0)
+    keep := load64(o + NET_TIMEOUT)
+    store64(o + NET_TIMEOUT, TSS_HANDSHAKE_MS)
+    while true
+        e := ts_step(o)
+        if e == 1
+            store64(o + NET_TIMEOUT, keep)
+            return
+        if e < 0
+            ts_abort(o, e)
+            net_io_fail(o, e, at)
+            net_close(h)
+            return
+
+## Copy up to `n` bytes the program handed back to `handshake` to `p`
+## (tc_raw_read's first source on a server's connection): how many.
+fn tsd_take(o int, p int, n int) int
+    st := load64(o + NET_TLS)
+    if st == 0 or load64(st + TS_ROLE) != 1
+        return 0
+    pre := load64(st + TSS_PRE)
+    if pre == 0
+        return 0
+    at := load64(st + TSS_PREPOS)
+    left := load64(pre) - at
+    k := if n < left then n else left
+    copy_bytes(p, pre + 16 + at, k)
+    if k == left
+        store64(st + TSS_PRE, 0)
+        store64(st + TSS_PREPOS, 0)
+    else
+        store64(st + TSS_PREPOS, at + k)
+    k
+
+## Whether bytes handed back to `handshake` are still unread on `o`.
+fn tsd_held(o int) bool
+    st := load64(o + NET_TLS)
+    st != 0 and load64(st + TS_ROLE) == 1 and load64(st + TSS_PRE) != 0

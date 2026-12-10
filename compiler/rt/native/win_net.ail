@@ -110,11 +110,39 @@ fn wnet_nonblock(s int) int
     wnet_ret(import_call("ioctlsocket", s, 2147772030, one, 0))
 
 fn wnet_connect(s int, sa int) int
+    if wnet_loopback(sa)
+        wnet_no_syn_retry(s)
     r := wnet_ret(import_call("connect", s, sa, net_sa_len(sa), 0))
     # A non-blocking connect that has begun is WSAEWOULDBLOCK here, EINPROGRESS (115) to the callers.
     if r == -11
         return -115
     r
+
+## Whether `sa` is a loopback address: 127.0.0.0/8, `::1` or `::ffff:127.x.y.z`.
+fn wnet_loopback(a int) bool
+    if not net_sa_v6(a)
+        return load8(a + 4) == 127
+    mut zeros := 0
+    for i in 0..10
+        if load8(a + 8 + i) == 0
+            zeros += 1
+    if zeros != 10
+        return false
+    w := load8(a + 18) * 256 + load8(a + 19)
+    if w == 65535
+        return load8(a + 20) == 127
+    w == 0 and load64(a + 16).shr(32) == 16777216
+
+## No SYN retransmits on socket `s` (`SIO_TCP_INITIAL_RTO` with an unspecified RTT and
+## `TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS`): Windows answers a refused SYN by sending it
+## again, twice, so a connect to a closed local port took about 2 s to fail (#2413). Only
+## for loopback, where a lost SYN can't happen; a failure leaves the default.
+fn wnet_no_syn_retry(s int)
+    t := win_tmp()
+    # TCP_INITIAL_RTO_PARAMETERS: Rtt (u16) 0xFFFF, MaxSynRetransmissions (u8) 0xFE.
+    store64(t, 16711679)
+    store64(t + 8, 0)
+    import_call("WSAIoctl", s, 2550136849, t, 4, 0, 0, t + 8, 0, 0)
 
 fn wnet_bind(s int, sa int) int
     wnet_ret(import_call("bind", s, sa, net_sa_len(sa), 0))
