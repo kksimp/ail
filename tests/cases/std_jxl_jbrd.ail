@@ -1,0 +1,47 @@
+## std.jxl.11: the original JPEG file of a JPEG recompressed into JPEG XL, rebuilt from the `jbrd` box.
+## Each NAME.jxl in tests/data/jxl/jbrd/ is libjxl's recompression of NAME.jpg, and libjxl's own rebuild
+## gives NAME.jpg back (tools/jxl/jbrd_fixtures.py); `jxl.to_jpeg` must too, byte for byte.
+
+fn rebuild(name str)
+    data := fs.read_bytes("tests/data/jxl/jbrd/{name}.jxl") else b""
+    want := fs.read_bytes("tests/data/jxl/jbrd/{name}.jpg") else b""
+    got := jxl.to_jpeg(data) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    if got == want
+        print("{name}: {got.len()} bytes, identical")
+        return
+    mut at := 0
+    while at < got.len() and at < want.len() and got[at] == want[at]
+        at += 1
+    print("{name}: {got.len()} bytes, want {want.len()}, first difference at byte {at}")
+
+fn main()
+    for name in [
+        "j422",
+        "j440",
+        "groups",
+        "prog",
+        "prog420",
+        "prog_grey",
+        "restart",
+        "restart_rows",
+        "prog_restart",
+        "optimized",
+        "rgb",
+        "comment",
+        "meta",
+        "icc",
+        "icc_lab",
+        "icc_big",
+    ]
+        rebuild(name)
+    # A JPEG XL file with no jbrd box, and a jbrd box cut short.
+    plain := fs.read_bytes("tests/data/jxl/container.jxl") else b""
+    _ := jxl.to_jpeg(plain) else err
+        print("no jbrd: {err.kind.name()}: {err.why}")
+        b""
+    data := fs.read_bytes("tests/data/jxl/jbrd/meta.jxl") else b""
+    _ := jxl.to_jpeg(data[0..data.len() / 2]) else err
+        print("cut: {err.kind.name()}: {err.why}")
+        b""

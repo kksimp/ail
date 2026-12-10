@@ -71,8 +71,10 @@ HG_SLACK_MAX := 12
 ## The widest slack of the toolchain's own compiler (`hg_wide`, ADR 1226).
 HG_SLACK_WIDE := 20
 HG_FLOOR_MIN := 4194304
-## The widest floor is the old fixed one.
+## The widest floor is the old fixed one; with threads it is this times the threads a
+## collection holds, at most `HG_PAR_MAX` times.
 HG_FLOOR_MAX := 33554432
+HG_PAR_MAX := 8
 ## Collection time per 1000 of run time: above `HG_HI` the goal widens, below
 ## `HG_LO` it narrows. One step down raises the share by at most a third, so
 ## a goal that just narrowed does not widen again at once.
@@ -156,7 +158,8 @@ fn hg_pause()
     hset(HG_PAUSE, hs(HG_PAUSE) + took)
     if took > hs(HG_PMAX)
         hset(HG_PMAX, took)
-    gc := hs(HG_GC) / 2 + took
+    # A stop holds every thread of the pool: its share of the run time is that of all of them.
+    gc := hs(HG_GC) / 2 + took * gc_held_threads()
     whole := hs(HG_ALL) / 2 + span
     hset(HG_GC, gc)
     hset(HG_ALL, whole)
@@ -234,8 +237,10 @@ fn hg_goal_after(live int) int
         slack = widest
     if slack < HG_SLACK_MIN
         slack = HG_SLACK_MIN
-    if floor > HG_FLOOR_MAX
-        floor = HG_FLOOR_MAX
+    held := gc_held_threads()
+    fmax := HG_FLOOR_MAX * (if held > HG_PAR_MAX then HG_PAR_MAX else held)
+    if floor > fmax
+        floor = fmax
     if floor < HG_FLOOR_MIN
         floor = HG_FLOOR_MIN
     hset(HG_SLACK, slack)

@@ -404,7 +404,9 @@ fn Lower.put_inline(mut self, obj int, l Layout, k int, v int)
         # A list header kept in place (mem.layout.7): `v` is a list nobody else holds.
         dst := self.inline_addr(obj, l.word[k], Ty.Int)
         for i in 0..3
-            self.store_word(dst, i, self.load_word(v, i, Ty.Int))
+            # Word 2 is the elements block: typed as an address, so a low-pause build's store barrier
+            # hands the block it overwrites to a running mark (mem.gc.11; kksimp/ail#2454).
+            self.store_word(dst, i, self.load_word(v, i, header_word_ty(i == 2)))
         return
     dst := self.inline_addr(obj, l.word[k], Ty.Struct(pn))
     ps := structs[pn]
