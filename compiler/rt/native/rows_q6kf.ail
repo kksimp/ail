@@ -40,6 +40,26 @@ fn vec_rq6k(blk int)
 fn vec_rq6k_dz(blk int)
     vec_rq6k(blk)
 
+## `vec_rq6k` two rows at a time on ARM64 (compiler/a64/kernels_rq6k2.ail): an activation load and a group's `sx` and `cx`
+## serve both rows; each lane's terms and their order are `vec_rq6k`'s.
+fn vec_rq6k2(blk int)
+    vec_rq6k(blk)
+
+## Whether `rows_q6kf` takes `vec_rq6k2`: ARM64 with the dot product and not `AIL_Q6K_2=0`. Bits 12 and 13 of
+## `DOTPROD_OK` (bdp.ail) keep the answer of `AIL_Q6K_2`: 0 not asked yet, 1 on, 2 off.
+fn rq6k2_on() bool
+    t := target()
+    if not (t == 1 or t == 2) or not dp_ok()
+        return false
+    p := global(DOTPROD_OK)
+    mut v := load64(p).shr(12).bit_and(3)
+    if v == 0
+        e := env_raw("AIL_Q6K_2")
+        off := str_addr(e) != 0 and load64(str_addr(e)) == 1 and load8(str_addr(e) + 16) == 48
+        v = if off then 2 else 1
+        store64(p, load64(p).bit_and(-12289).bit_or(v.shl(12)))
+    v == 1
+
 ## `vec_rq6k` on x86-64 without VNNI (`rows4_a2`, kksimp/ail#2370): each `vpdpbusd` as `vpmaddubsw`, `vpmaddwd` and
 ## `vpaddd`, the same integers (compiler/x64/kernels_rq6k.ail).
 fn vec_rq6k_a2(blk int)
@@ -78,6 +98,8 @@ fn rows_q6kf(ys List[float], wp int, xt str, sx int, cx int, nb int, k int, tw i
         store64(blk + 48, o)
         if dp_z()
             vec_rq6k_dz(blk)
+        elif rq6k2_on()
+            vec_rq6k2(blk)
         elif dp_ok()
             vec_rq6k(blk)
         else

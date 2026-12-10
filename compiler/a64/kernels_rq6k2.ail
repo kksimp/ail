@@ -1,0 +1,160 @@
+## `rt.vec_rq6k2(blk)` on ARM64 (type.bytes.54): `rt.vec_rq6k` (kernels_rq6k.ail; definition `vec_rq6k` in
+## compiler/rt/native/rows_q6kf.ail, words of `blk` there) two rows at a time. Each activation load (four columns of
+## four tokens) serves both rows' `sdot`, and each group's `sx` and `cx` loads serve both rows' folds. Every lane's
+## terms are those of `rt.vec_rq6k` with the same operands in the same order: per group `v` (exact in `f32`, `scvtf .4s`,
+## `fcvtl`), `s = d * scale` in double, then `acc = acc + s * ((sx * v) + cx)`, one `fmul` or `fadd` at a time, group
+## after group. So each lane has the bits of the definition. A group's weights `q - 32` are made per row as
+## `rq6k_half` makes them (one `ql` and one `qh` register). An odd last row is paired with itself: both rows compute
+## the same numbers and store them to the same place.
+## x0 = blk, x1 the super-block's activations, x2 its `sx`, x3 its `cx`, x4 its weights in the chunk's first row, x5 the
+## super-blocks left, x6 and x10 the row pair's weights, x8 and x11 their sums, x7 the rows left, x9 the bytes of a row
+## (`210 nb`), x12 scratch, x14 and x15 the activation and `sx` bytes of a super-block, x16 and x17 the rows' `d` as
+## doubles. v0 + 4 r + q the group's integer sums of row `r` and tokens `4 q..4 q + 3`; v8 + (tw / 2) r + u the sums of
+## row `r`, tokens `2 u` and `2 u + 1` (v8 to v15 callee-saved: `kernel_keeps_d`); v24 and v25 the rows' weights of a
+## group, then the converted sums; v26 activations, then `sx`; v31 scratch, then `cx`; v28 and v29 the masks 0x0f and
+## 0x30, then the rows' `s`; v30 the bytes 32.
+use codegen
+
+fn is_rq6k2_kernel(name str) bool
+    name == "rt.vec_rq6k2"
+
+fn gen_rq6k2_kernel(mut a Asm)
+    l8 := a.label()
+    l16 := a.label()
+    a.lmovi16b(30, 32)
+    a.ldr(5, 0, 8)
+    a.mov_ri(12, 210)
+    a.mul(9, 5, 12)
+    a.ldr(13, 0, 56)
+    a.cmp_ri(13, 16)
+    a.b_cond(EQ, l16)
+    a.cmp_ri(13, 8)
+    a.b_cond(EQ, l8)
+    rq6k2_body(mut a, 4)
+    a.bind(l8)
+    rq6k2_body(mut a, 8)
+    a.bind(l16)
+    rq6k2_body(mut a, 16)
+
+## Group `g`'s weights `q - 32` of the row at x`p` into v`dst` (v26, v31 scratch; v28, v29 the masks).
+fn rq6k2_weights(mut a Asm, p int, g int, dst int)
+    h := g / 8
+    i := g % 8
+    qt := i / 2
+    hf := i % 2
+    a.ldr_q(26, p, 64 * h + 32 * (qt % 2) + 16 * hf)
+    a.ldr_q(31, p, 128 + 32 * h + 16 * hf)
+    if qt < 2
+        a.vand(dst, 26, 28)
+    else
+        a.lushr16b(dst, 26, 4)
+    if qt == 0
+        a.lshl16b(31, 31, 4)
+    elif qt == 1
+        a.lshl16b(31, 31, 2)
+    elif qt == 3
+        a.lushr16b(31, 31, 2)
+    a.vand(31, 31, 29)
+    a.vorr(dst, dst, 31)
+    a.vsub16b(dst, dst, 30)
+
+## Group `g` of the row pair: the integer sums of both rows, then the fold into the sums.
+fn rq6k2_group(mut a Asm, tw int, g int)
+    nq := tw / 4
+    np := tw / 2
+    a.vmovi_0f(28)
+    a.lmovi16b(29, 48)
+    rq6k2_weights(mut a, 6, g, 24)
+    rq6k2_weights(mut a, 10, g, 25)
+    for r in 0..2
+        for q in 0..nq
+            a.vzero(4 * r + q)
+    for q in 0..nq
+        for k in 0..4
+            a.ldr_q(26, 1, (4 * g + k) * 4 * tw + 16 * q)
+            a.vsdot_elem(q, 26, 24, k)
+            a.vsdot_elem(4 + q, 26, 25, k)
+    # `s = d * scale` of each row, in both lanes of v28 (row 0) and v29 (row 1).
+    for r in 0..2
+        p := if r == 0 then 6 else 10
+        t := if r == 0 then 24 else 26
+        u := if r == 0 then 25 else 31
+        fk_ldrsb(mut a, 12, p, 192 + g)
+        a.scvtf(t, 12)
+        a.fmov_dx(u, 16 + r)
+        a.fop("fmul", t, u, t)
+        a.vdup(28 + r, t)
+    for q in 0..nq
+        a.vscvtf4s(q, q)
+        a.vscvtf4s(4 + q, 4 + q)
+        for e in 0..2
+            u := 2 * q + e
+            a.ldr_q(26, 2, 8 * tw * g + 16 * u)
+            a.ldr_q(31, 3, 8 * tw * g + 16 * u)
+            for r in 0..2
+                v := 24 + r
+                if e == 0
+                    a.vcvtl(v, 4 * r + q)
+                else
+                    a.vcvtl2(v, 4 * r + q)
+                a.vop("fmul", v, 26, v)
+                a.vop("fadd", v, v, 31)
+                a.vop("fmul", v, 28 + r, v)
+                acc := 8 + np * r + u
+                a.vop("fadd", acc, acc, v)
+
+## The kernel for `tw` lanes; ends in `ret`.
+fn rq6k2_body(mut a Asm, tw int)
+    np := tw / 2
+    sb := a.label()
+    pair := a.label()
+    two := a.label()
+    pend := a.label()
+    a.ldr(1, 0, 24)
+    a.ldr(2, 0, 32)
+    a.ldr(3, 0, 40)
+    a.ldr(4, 0, 0)
+    a.mov_ri(14, 256 * tw)
+    a.mov_ri(15, 128 * tw)
+    a.bind(sb)
+    a.mov_rr(6, 4)
+    a.ldr(7, 0, 16)
+    a.ldr(8, 0, 48)
+    a.bind(pair)
+    a.cmp_ri(7, 0)
+    a.b_cond(LE, pend)
+    a.alu_rr("add", 10, 6, 9)
+    a.alu_ri("add", 11, 8, 8 * tw)
+    a.cmp_ri(7, 1)
+    a.b_cond(NE, two)
+    a.mov_rr(10, 6)
+    a.mov_rr(11, 8)
+    a.bind(two)
+    for r in 0..2
+        p := if r == 0 then 6 else 10
+        fk_ldr_h(mut a, 24, p, 208)
+        fk_fcvt_dh(mut a, 24, 24)
+        a.fmov_xd(16 + r, 24)
+    for r in 0..2
+        o := if r == 0 then 8 else 11
+        for u in 0..np
+            a.ldr_q(8 + np * r + u, o, 16 * u)
+    for g in 0..16
+        rq6k2_group(mut a, tw, g)
+    for r in 0..2
+        o := if r == 0 then 8 else 11
+        for u in 0..np
+            a.str_q(8 + np * r + u, o, 16 * u)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_ri("add", 8, 8, 16 * tw)
+    a.alu_ri("sub", 7, 7, 2)
+    a.b(pair)
+    a.bind(pend)
+    a.alu_rr("add", 1, 1, 14)
+    a.alu_rr("add", 2, 2, 15)
+    a.alu_rr("add", 3, 3, 15)
+    a.alu_ri("add", 4, 4, 210)
+    a.alu_ri("sub", 5, 5, 1)
+    a.cbnz(5, sb)
+    a.ret()
