@@ -221,3 +221,7 @@ descriptor's life; the `MOD` keeps the one-shot model and its tags unchanged.
 - **A global slot for the park block** (first version, slot 76): a runtime built by a seed from before the slot lays
   out the program's globals there, so the seed-built CLI (`ail.ps1`, stage 1 of `./ail` and of a seed cut) would
   read and write a program global as the park block. The pool word needs no seed.
+
+## Amendment 2026-12-10: a cancel ends a parked socket wait (kksimp/ail#2525)
+
+A task parked on a descriptor records its worker in `T_BLK` (low bit set). `task_cancel` pokes that worker; the worker readies the cancelled task, and `park_poll` returns `PARK_CANCELLED`, which a socket read or write reports as kind `closed`. A thread that waits in plain `poll` (not parked: no pool worker, deterministic schedule, Windows without `AIL_PARK=1`) still waits for its time. Rejected: a slice timer that wakes every parked task to look (a wake per task per slice, for a rare event).
