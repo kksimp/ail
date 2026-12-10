@@ -1,0 +1,56 @@
+# conc.par.24: with threads, blocks of 14 KiB to 16 pages (lists of about 1,800 to 33,000 numbers,
+# a map's table) come from the running thread's region of pages, with no lock. Tasks build and drop
+# many such blocks, maps whose tables must start empty among them and lists that grow in place,
+# and keep some alive across the collections they set off; the results are the sequential ones.
+# `AIL_LARGE_CACHE=0` gives the same.
+fn fill(seed int, n int) List[int]
+    mut v := List[int]()
+    v.reserve(n)
+    for k in 0..n
+        v.push(seed * 31 + k)
+    v
+
+fn grow(seed int, n int) List[int]
+    mut v := List[int]()
+    while v.len() < n
+        v.push(seed * 31 + v.len())
+    v
+
+fn check(v List[int], seed int) int
+    mut bad := 0
+    for k in 0..v.len()
+        if v[k] != seed * 31 + k
+            bad += 1
+    bad
+
+fn table(seed int, n int) int
+    mut m := Map[int, int]()
+    for k in 0..n
+        m[k * 7 + seed] = k
+    mut s := 0
+    for k in 0..n
+        s += m.get(k * 7 + seed) else 1000000
+    s + m.len()
+
+fn work(seed int, rounds int) int
+    mut keep := List[List[int]]()
+    mut bad := 0
+    mut total := 0
+    for r in 0..rounds
+        n := 1800 + (seed * 977 + r * 1313) % 32000
+        v := if r % 3 == 0 then grow(seed + r, n) else fill(seed + r, n)
+        total += v[n - 1] % 1000
+        if r % 16 == 0
+            keep.push(v)
+        if r % 25 == 0
+            total += table(seed + r, 2500) % 1000
+    for i in 0..keep.len()
+        bad += check(keep[i], seed + i * 16)
+    total * 1000 + bad
+
+fn main()
+    mut out := [0 for _ in 0..16]
+    par for i in 0..16
+        out[i] = work(i, 400)
+    print(out)
+    print(work(3, 100))
