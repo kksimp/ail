@@ -9,7 +9,7 @@
 ##     index in `d`, and the `get` of that index reads `d`),
 ##   - the list added by `extend` (`out.extend(d[a..b])`), which becomes `rt.list_extend_r(out, d, a, b)` and copies
 ##     the same elements onto `out` with no list in between (a slice of lists or structs is copied first, so its use
-##     is that copy and it is left alone),
+##     is that copy and it is left alone; `AIL_OPT_OFF=extendview` keeps the copy),
 ## the copy is dropped. The slice's bounds were checked before the copy, and `bytes` are immutable, so what the
 ## kernels read is the bytes they read after the copy. A slice with any other use (a block parameter, a copy, a
 ## call that wants the value) keeps its copy.
@@ -256,7 +256,7 @@ fn rewritable(f Func, defs List[Def], ext Map[int, int], i Inst) Set[int]
     if ranged_name(i.name) != ""
         keep.add(0)
         return keep
-    if i.name == "rt.list_extend" and i.argc() == 3 and i.arg(0) != i.arg(1)
+    if i.name == "rt.list_extend" and i.argc() == 3 and i.arg(0) != i.arg(1) and not opt_off("extendview")
         keep.add(1)
         return keep
     for k in view_lists(i.name)
