@@ -1,0 +1,56 @@
+## std.gpu.61: a translated loop whose condition fails loads nothing from its body, also when the next element would
+## lie past a buffer that ends on a page (#2501: lavapipe ran a top-tested loop's body once more with every lane off).
+## Zero-trip and full `for`, `while`, `break` and `continue` against the CPU. Prints the same lines on every host.
+use std.gpu
+
+fn source() str
+    lines := [
+        "kernel void sum(device const ulong *x [[buffer(0)]], device ulong *y [[buffer(1)]], constant int &from [[buffer(2)]],",
+        "                constant int &cols [[buffer(3)]], uint i [[thread_position_in_grid]]) \{",
+        "    ulong acc = 0;",
+        "    for (int c = from; c < cols; c++) acc += x[c];",
+        "    int k = from;",
+        "    while (k < cols) \{ acc += 2 * x[k]; k += 3; }",
+        "    for (int c = from; c < cols; c++) \{ if (x[c] == 7) break; if (c % 2 == 1) continue; acc += 4 * x[c]; }",
+        "    y[i] = acc;",
+        "}",
+    ]
+    lines.join("\n")
+
+fn expect(xs List[int], from int, cols int) int
+    mut acc := 0
+    for c in from..cols
+        acc += xs[c]
+    mut k := from
+    while k < cols
+        acc += 2 * xs[k]
+        k += 3
+    for c in from..cols
+        if xs[c] == 7
+            break
+        if c % 2 == 1
+            continue
+        acc += 4 * xs[c]
+    acc
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("loop page ok")
+        return
+    if not dev.msl()
+        print("loop page ok")
+        return
+    mut bad := 0
+    for n in [512, 1024]
+        xs := [j % 5 + (if j == n - 3 then 7 else 0) for j in 0..n]
+        x := dev.buffer(8 * n)?
+        x.write_i32([if j % 2 == 0 then xs[j / 2] else 0 for j in 0..2 * n])
+        y := dev.buffer(8 * 64)?
+        p := dev.pipeline(source(), "sum")?
+        for from in [0, n - 5, n]
+            dev.run_all([gpu.Job(p: p, bufs: [x, y], consts: [from, n], n: 64)])?
+            got := y.read_i32(2)
+            if got[0] != expect(xs, from, n) or got[1] != 0
+                print("n {n} from {from}: {got} want {expect(xs, from, n)}")
+                bad += 1
+    print(if bad == 0 then "loop page ok" else "loop page bad {bad}")
