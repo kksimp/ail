@@ -2104,9 +2104,7 @@ is not inside its list or bytes, `hd`, `vrow` or `rep` out of range (`rep` is 1 
 `w`, or more than 2^27 numbers traps. No product is fused with a sum, so the results are the same on every target.
 The cache `kc` or `vc` of `scores_f16`, `mix_f16`, `scores_q8_0` (`type.bytes.60`) and `mix_q8_0` (`type.bytes.57`) is a
 `bytes` or a `List[u8]`; a list is read in place, with the same results, so a cache that grows by `push_f16_le` or
-`push_q8_0` is passed as it is. A call of three heads or more on x86-64 widens each key and each block of 16 values once
-for all its heads (a prompt block's tile of tokens times heads); `AIL_NN_WIDE=0` keeps the pair forms and `AIL_NN_WIDE=1`
-uses the wide forms on ARM64 too, for timing: the numbers are the same. *(ADR 1361)*
+`push_q8_0` is passed as it is. *(ADR 1361)*
 
 **type.bytes.39** — *(experimental)* `x.rms_norm(w, eps)` on a `List[float]` is a new list of `x[i] * k * w[i]` (`x[i] * k`
 rounded first), `k = 1.0 / (x.dot(x) / n + eps).sqrt()` with `n = x.len()`, the sum of squares in the order of `dot`
