@@ -359,6 +359,9 @@ kernel void MF_NAME(
 // SIMD group s makes the tokens `MF_BT / 2 * (s % 2)` .. +`MF_BT / 2` of rows 32 * (s / 2) .. +32 (`MF_BT / 32` x 2
 // accumulators); a step is two products of 16 columns. Rows of the tiles are `MC_LD` halves (80 bytes, a multiple of 16).
 #define MC_LD 40
+#ifndef MC_H16
+#define MC_H16 0
+#endif
 #define MC_CT (MF_BT / 32)
 #ifndef MF_PIPE
 #define MF_PIPE 0
@@ -423,6 +426,16 @@ kernel void gemm_c16(
     coop_float16x16_acc acc[MC_CT][2];
     for (int i = 0; i < MC_CT; i++)
         for (int j = 0; j < 2; j++) acc[i][j] = coop_float16x16_acc(0.0f);
+#if MC_H16
+    // `MC_H16` columns (a multiple of 32) summed in `half` accumulators, the tensor cores' fast form on GeForce GPUs, then
+    // added into the `float` ones (std.gpu.61, `AIL_GPU_VK_F16ACC`)
+    coop_half16x16_acc hacc[MC_CT][2];
+    for (int i = 0; i < MC_CT; i++)
+        for (int j = 0; j < 2; j++) hacc[i][j] = coop_half16x16_acc(0.0f);
+#define MC_ACC hacc
+#else
+#define MC_ACC acc
+#endif
     for (int k0 = kbeg; k0 < kend; k0 += 32) {
         float4 u[MF_BT / 16];
         for (int q = 0; q < MF_BT / 16; q++) {
@@ -466,8 +479,17 @@ kernel void gemm_c16(
             // the weights' tile holds rows of the matrix, which are the columns of the product's B: column-major
             for (int j = 0; j < 2; j++) coop_load(bm[j], ws + (sr + 16 * j) * MC_LD + kk, MC_LD, 1);
             for (int i = 0; i < MC_CT; i++)
-                for (int j = 0; j < 2; j++) coop_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+                for (int j = 0; j < 2; j++) coop_multiply_accumulate(MC_ACC[i][j], a[i], bm[j], MC_ACC[i][j]);
         }
+#if MC_H16
+        if ((k0 + 32) % MC_H16 == 0 || k0 + 32 >= kend) {
+            for (int i = 0; i < MC_CT; i++)
+                for (int j = 0; j < 2; j++) {
+                    coop_add(acc[i][j], hacc[i][j]);
+                    hacc[i][j] = coop_half16x16_acc(0.0f);
+                }
+        }
+#endif
     }
     for (int i = 0; i < MC_CT; i++)
         for (int j = 0; j < 2; j++) coop_store(acc[i][j], cs + (st + 16 * i) * 64 + sr + 16 * j, 64, 0);
@@ -587,6 +609,15 @@ kernel void gemm_c16(
     coop_float16x16_acc acc[MC_CT][MP_CR];
     for (int i = 0; i < MC_CT; i++)
         for (int j = 0; j < MP_CR; j++) acc[i][j] = coop_float16x16_acc(0.0f);
+#if MC_H16
+    // `MC_H16` columns summed in `half` accumulators, then added into the `float` ones, as the form above
+    coop_half16x16_acc hacc[MC_CT][MP_CR];
+    for (int i = 0; i < MC_CT; i++)
+        for (int j = 0; j < MP_CR; j++) hacc[i][j] = coop_half16x16_acc(0.0f);
+#define MC_ACC hacc
+#else
+#define MC_ACC acc
+#endif
     // the device loads of the step at column `kl` go to registers, converted a step later
     int kl = kbeg;
     int nst = (kend - kbeg) >> 5;
@@ -711,8 +742,19 @@ kernel void gemm_c16(
                 // the weights' tile holds rows of the matrix, the columns of the product's B: column-major
                 for (int j = 0; j < MP_CR; j++) coop_load(bm[j], ts + MP_XS + (sr + 16 * j) * MC_LD + kk, MC_LD, 1);
                 for (int i = 0; i < MC_CT; i++)
-                    for (int j = 0; j < MP_CR; j++) coop_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+                    for (int j = 0; j < MP_CR; j++) coop_multiply_accumulate(MC_ACC[i][j], a[i], bm[j], MC_ACC[i][j]);
             }
+#if MC_H16
+            // step - 1 covered the columns `kl - 64` .. +32 (`kl` already the loads' next step) or, at the end, `kl - 32` ..
+            int kd = step <= nst - 1 ? kl - 32 : kl;
+            if (kd % MC_H16 == 0 || kd >= kend) {
+                for (int i = 0; i < MC_CT; i++)
+                    for (int j = 0; j < MP_CR; j++) {
+                        coop_add(acc[i][j], hacc[i][j]);
+                        hacc[i][j] = coop_half16x16_acc(0.0f);
+                    }
+            }
+#endif
         }
     }
     // the results: each SIMD group moves its accumulators one at a time through 16 x 16 floats (the tiles are halves, and a

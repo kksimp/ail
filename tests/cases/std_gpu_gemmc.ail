@@ -11,6 +11,7 @@ use std.gpu
 use std.gpu.msl
 use std.gpu.ptx
 use std.gpu.quant
+use std.env
 
 SCALES := [0x2C00, 0x3000, 0x3400]
 BIASES := [0xB000, 0xB400, 0xB800]
@@ -55,6 +56,23 @@ fn coop_source() str
         "    threadgroup_barrier(mem_flags::mem_threadgroup);",
         "    for (int e = int(tid); e < 256; e += 32) out[e] = c[e];",
         "}",
+        "kernel void mh(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], uint tid [[thread_index_in_threadgroup]]) \{",
+        "    threadgroup half a[16 * 16];",
+        "    threadgroup float c[16 * 16];",
+        "    for (int e = int(tid); e < 256; e += 32) a[e] = half(x[e]);",
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+        "    coop_half16x16_a ma;",
+        "    coop_half16x16_b mb;",
+        "    coop_half16x16_acc h = coop_half16x16_acc(0.0f);",
+        "    coop_float16x16_acc acc = coop_float16x16_acc(1.0f);",
+        "    coop_load(ma, a, 16, 0);",
+        "    coop_load(mb, a, 16, 1);",
+        "    coop_multiply_accumulate(h, ma, mb, h);",
+        "    coop_add(acc, h);",
+        "    coop_store(acc, c, 16, 0);",
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+        "    for (int e = int(tid); e < 256; e += 32) out[e] = c[e];",
+        "}",
         "kernel void bad(device half *x [[buffer(0)]]) \{",
         "    coop_half16x16_a ma;",
         "    coop_load(ma, x, 16, 0);",
@@ -92,6 +110,27 @@ fn translate() ! msl.MslError
         assert(
             warps == 1 and blocks == 2,
             "std.gpu.61: the cooperative kernel for sm_{cc}: {warps} warp barriers, {blocks} block barriers",
+        )
+    # half sums (`AIL_GPU_VK_F16ACC`): a product into a half accumulator, converted and added into a `float` one
+    h := lib.kernel("mh")?
+    mut conv := 0
+    i = 5
+    while i < h.words.len()
+        op := h.words[i].bit_and(65535)
+        # the one `float` sum and the one product (`half(x[e])` is a conversion too)
+        if op == 129 or op == 4459
+            conv += 1
+        i += h.words[i].shr(16).max(1)
+    assert(h.coop and conv == 2, "std.gpu.61: the half-sum kernel: {conv} sums and products")
+    for cc in [75, 86]
+        text := ptx.from_spirv_for(h.words, cc) else e
+            assert(false, "std.gpu.61: the half-sum kernel for sm_{cc}: {e}")
+            return
+        shape := if cc >= 80 then "m16n8k16" else "m16n8k8"
+        mmas := text.split("mma.sync.aligned.{shape}.row.col.f16.f16.f16.f16").len() - 1
+        assert(
+            mmas == (if cc >= 80 then 2 else 4),
+            "std.gpu.61: the half-sum kernel for sm_{cc}: {mmas} mma",
         )
     bad := lib.kernel("bad") else e
         assert(e.why.starts_with("std.gpu.61"), "std.gpu.61: {e.why}")
@@ -303,6 +342,10 @@ fn main() ! gpu.GpuError
     if not dev.coop_matrix()
         print("gpu gemmc ok")
         return
+    mlx(dev)?
+    kquant(dev)?
+    # the same products with partial sums of 64 columns in half accumulators (std.gpu.61), within the same bounds
+    env.set(if dev.cuda() then "AIL_GPU_CUDA_F16ACC" else "AIL_GPU_VK_F16ACC", "64")
     mlx(dev)?
     kquant(dev)?
     print("gpu gemmc ok")

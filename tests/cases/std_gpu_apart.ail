@@ -1,0 +1,34 @@
+## std.gpu.7: a job marked `apart` runs with no barrier between it and the job before it on Vulkan (`AIL_GPU_VK_OVERLAP=0`
+## keeps one), and in order elsewhere; a job that is not `apart` sees what both wrote. Two `add` jobs write doubles 0 to 3
+## and 32 to 35 of `out` (offset 256), the second `apart`; a third adds `out` to itself. Twice, so a replayed run (std.gpu.59)
+## is checked too. Prints `gpu apart ok` on every host; with no device it stops there.
+use std.gpu
+use std.gpu.decode as gdec
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu apart ok")
+        return
+    ops := gdec.open(dev)?
+    a := dev.buffer(8 * 64)?
+    a.write_f64([i.to_float() for i in 0..64])
+    out := dev.buffer(8 * 64)?
+    sum := dev.buffer(8 * 64)?
+    for round in 0..2
+        out.write_f64([0.0 for _ in 0..64])
+        j0 := ops.add(a, a, out, 4)
+        mut j1 := ops.add(a, a, out, 4)
+        j1.offs = [256, 256, 256]
+        j1.apart = true
+        j2 := ops.add(out, out, sum, 64)
+        dev.run_all([j0, j1, j2])?
+        got := sum.read_f64(36)
+        assert(
+            got[0..4] == [0.0, 4.0, 8.0, 12.0],
+            "round {round}: the sums of the first job's doubles: {got[0..4]}",
+        )
+        assert(
+            got[32..36] == [128.0, 132.0, 136.0, 140.0],
+            "round {round}: the sums of the apart job's doubles: {got[32..36]}",
+        )
+    print("gpu apart ok")

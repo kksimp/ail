@@ -2118,7 +2118,19 @@ fn Prefiller.kprods_e(
             )? else [j],
         )
         at += k.rows
-    jobs
+    # a part split-K is its copies then their sum, which waits for them: apart only where no part is split
+    if jobs.len() == m.kparts.len() then parts_apart(jobs) else jobs
+
+## The products of a matrix's parts (`kparts`, `mparts`), one job each (none split-K), each writing its own rows of the output
+## from the same input: every part after the first is `apart` from the one before it (std.gpu.7), so Vulkan runs them with no
+## barrier between them.
+fn parts_apart(jobs List[gpu.Job]) List[gpu.Job]
+    mut out := List[gpu.Job]()
+    for i in 0..jobs.len()
+        mut j := jobs[i]
+        j.apart = i > 0
+        out.push(j)
+    out
 
 ## The most tokens whose K-quant products are the decode step's, once a token (`kprods`): none by default (an RTX 3070 ran
 ## passes of 2 to 8 tokens in 334 to 411 ms with 4 or 8, against 151 to 170 ms with the tile of 8: a job a token and part,
@@ -2647,7 +2659,7 @@ fn Prefiller.apply(
                     )?,
                 )
                 at += part.rows
-            return pj
+            return if pj.len() == m.mparts.len() then parts_apart(pj) else pj
         return self.fprod_split(m, x, out, m.rows, ntok, m.rows, 0, [0, 0, 0, 4 * cols * tok0])
     mut jobs := [self.pack(x, cols, ntok, tok0)]
     jobs.extend(self.product(m, out, ntok, tok0)?)
@@ -2843,7 +2855,7 @@ fn Prefiller.apply_epi(
         )
         pj.extend(self.fprod_split_e(sub, x, out, part.rows, ntok, m.rows, at, [0, 0, 0, 0], epi)?)
         at += part.rows
-    pj
+    if pj.len() == m.mparts.len() then parts_apart(pj) else pj
 
 ## `ntok` tokens' inputs of `cols` numbers (in `x`, rows from `tok0`) packed for a product.
 fn Prefiller.pack(self, x gpu.Buffer, cols int, ntok int, tok0 int) gpu.Job
@@ -3079,7 +3091,10 @@ fn Prefiller.attn_flash_jobs(
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
     bk := if (env.get("AIL_GPU_FLASH_BK") else "") == "64" then 64 else 32
     rep := c.nh / c.nkv
-    ntg := (rep * ((ntok + 7) / 8) + FLASH_NSG - 1) / FLASH_NSG
+    coop := self.flash_coop()
+    # `attn_coop_tok` takes 16 tokens a SIMD group
+    tw := if coop then 16 else 8
+    ntg := (rep * ((ntok + tw - 1) / tw) + FLASH_NSG - 1) / FLASH_NSG
     n := pos0 + ntok
     tgs := c.nkv * ntg
     knob := (env.get("AIL_GPU_FLASH_PARTS") else "0").to_int() else 0
@@ -3089,9 +3104,14 @@ fn Prefiller.attn_flash_jobs(
     want = want.min(room).min((n + bk - 1) / bk).max(1)
     span := ((n + want - 1) / want + bk - 1) / bk * bk
     nc := (n + span - 1) / span
-    key := "attn flash {c.hd} {bk}"
+    key := if coop then "attn coop {c.hd}" else "attn flash {c.hd} {bk}"
     if not self.pipes.m.contains(key)
-        self.pipes.m[key] = quant.attn_flash_pipeline(self.dec.dev, c.hd, bk, FLASH_NSG)?
+        self.pipes.m[key] = if coop then quant.attn_coop_pipeline(self.dec.dev, c.hd)? else quant.attn_flash_pipeline(
+            self.dec.dev,
+            c.hd,
+            bk,
+            FLASH_NSG,
+        )?
     mut jobs := [gpu.Job(
         p: self.pipes.m[key],
         bufs: [self.qkv, kc, vc, self.att, self.scratch],
@@ -3119,10 +3139,13 @@ fn Prefiller.attn_flash_jobs(
 
 ## Whether a batch takes the flash attention on 16 x 16 cooperative matrices (std.gpu.55, std.gpu.61): where `flash_ok` holds,
 ## the device has them (`coop_matrix()`: Vulkan with `VK_KHR_cooperative_matrix`, CUDA from sm_75) and `hd` is a multiple of 16
-## up to 128, unless `AIL_GPU_FLASH_TC=0`.
+## up to 128, unless `AIL_GPU_FLASH_TC=0` or `AIL_GPU_FLASH_COOP=1` (which takes `attn_coop_tok`, `flash_coop`).
 fn Prefiller.flash_tc_ok(self, pos0 int, ntok int) bool
     hd := self.dec.cfg.hd
-    if (env.get("AIL_GPU_FLASH_TC") else "") == "0" or hd % 16 != 0 or hd > 128
+    if (env.get("AIL_GPU_FLASH_TC") else "") == "0"
+        or (env.get("AIL_GPU_FLASH_COOP") else "") == "1"
+        return false
+    if hd % 16 != 0 or hd > 128
         return false
     self.flash_ok(pos0, ntok) and self.dec.dev.coop_matrix()
 
@@ -3179,6 +3202,17 @@ fn Prefiller.attn_flash_tc_jobs(
             tg: 32,
         ))
     jobs
+
+## Whether the flash attention takes `attn_coop_tok` (`quant.attn_coop_pipeline`, std.gpu.55 and std.gpu.61), its products on 16 x 16
+## cooperative matrices with the query rounded to half, in place of `attn_flash_tok`'s 8 x 8 SIMD-group matrices (shuffles on
+## Vulkan), where `attn_flash_tc` is not taken (`flash_tc_ok`, the default on Vulkan and CUDA): on Vulkan where `coop_matrix()`
+## holds and the head dimension is a multiple of 16, unless `AIL_GPU_FLASH_COOP=0`; `AIL_GPU_FLASH_COOP=1` takes it on CUDA too.
+fn Prefiller.flash_coop(self) bool
+    knob := env.get("AIL_GPU_FLASH_COOP") else ""
+    dev := self.dec.dev
+    if knob == "0" or not dev.coop_matrix() or self.dec.cfg.hd % 16 != 0 or self.dec.cfg.hd > 128
+        return false
+    dev.vulkan() or knob == "1"
 
 ## The SIMD groups of a threadgroup of the flash attention (std.gpu.55).
 FLASH_NSG := 4
