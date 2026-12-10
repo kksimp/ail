@@ -1,0 +1,193 @@
+# type.bytes.65: `attend_f16` (`rt.vec_att32` where it is assembled: x86-64 AVX2 and FMA, ARM64 NEON) is bit for bit
+# the definition written here with `f32` operations and a fused multiply-add built from `float` (the product exact, the
+# sum rounded to odd, then to `f32`): 1 to 13 rows, `hd` of 8 to 144 (the multiples of 16 assembled, the others the
+# runtime's AIL), 1 to 90 positions, offsets and strides, rows of one token or a tile of tokens. A tile's rows equal the
+# rows of each token alone. The digest of every output's bits is the same on every target.
+
+fn step(x int) int
+    x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+
+fn bits(x float) int
+    mut l := List[u8]()
+    l.push_f64_le(x)
+    bytes.from_list(l).i64_le(0)
+
+fn from_bits(n int) float
+    mut l := List[u8]()
+    l.push_i64_le(n)
+    bytes.from_list(l).f64_le(0)
+
+fn r32(x float) float
+    x.to_f32().to_float()
+
+## `a * b + c` of three `f32` numbers rounded once to `f32`.
+fn fma32(a float, b float, c float) float
+    p := a * b
+    s := p + c
+    bb := s - p
+    e := (p - (s - bb)) + (c - bb)
+    if e != 0.0 and s - s == 0.0
+        n := bits(s)
+        if (n & 1) == 0
+            up := (e > 0.0) == (s > 0.0)
+            return r32(from_bits(if up then n + 1 else n - 1))
+    r32(s)
+
+## std.gpu.26's `exp32`, step by step, for `x <= 0`.
+fn exp32(x float) float
+    if x < -87.0
+        return 0.0
+    fx := r32(r32(x * r32(1.44269504088896341)) + 0.5).floor()
+    mut r := r32(x - r32(fx * r32(0.693359375)))
+    r = r32(r - r32(fx * r32(-2.12194440e-4)))
+    z := r32(r * r)
+    mut y := r32(1.9875691500E-4)
+    for c in [1.3981999507E-3, 8.3334519073E-3, 4.1665795894E-2, 1.6666665459E-1, 5.0000001201E-1]
+        y = r32(r32(y * r) + r32(c))
+    y = r32(r32(r32(y * z) + r) + 1.0)
+    r32(y * 2.0.pow(fx))
+
+fn tree(e List[float]) float
+    mut s := [0.0 for _l in 0..8]
+    for l in 0..8
+        s[l] = r32(e[l] + e[l + 8])
+    for l in 0..4
+        s[l] = r32(s[l] + s[l + 4])
+    r32(r32(s[0] + s[2]) + r32(s[1] + s[3]))
+
+fn dot(q List[float], k List[float]) float
+    hd := q.len()
+    body := hd / 16 * 16
+    mut d := 0.0
+    if body > 0
+        mut p := [0.0 for _l in 0..16]
+        for i in 0..body
+            p[i % 16] = fma32(q[i], k[i], p[i % 16])
+        d = tree(p)
+    for i in body..hd
+        d = fma32(q[i], k[i], d)
+    d
+
+## The definition: row `r` of `rows` against positions `0..n0 + r / grp`.
+fn reference(
+    q List[float],
+    qb int,
+    rows int,
+    hd int,
+    n0 int,
+    grp int,
+    ks List[bytes],
+    kb int,
+    step_ int,
+    vs List[bytes],
+    vb int,
+    scale float,
+) List[float]
+    sc := r32(scale)
+    mut out := List[float]()
+    for r in 0..rows
+        qr := [r32(q[qb + r * hd + i]) for i in 0..hd]
+        n := n0 + r / grp
+        mut m := -float.INF
+        mut l := 0.0
+        mut o := [0.0 for _i in 0..hd]
+        for j in 0..(n + 15) / 16
+            c := (n - 16 * j).min(16)
+            mut s := [-float.INF for _t in 0..16]
+            mut mb := -float.INF
+            for t in 0..c
+                k := [ks[j].f16_le(kb + t * step_ + 2 * i) for i in 0..hd]
+                s[t] = r32(dot(qr, k) * sc)
+                if s[t] > mb
+                    mb = s[t]
+            if mb > m
+                cf := exp32(r32(m - mb))
+                l = r32(l * cf)
+                for i in 0..hd
+                    o[i] = r32(o[i] * cf)
+                m = mb
+            e := [exp32(r32(s[t] - m)) for t in 0..16]
+            l = r32(l + tree(e))
+            for i in 0..hd
+                for t in 0..c
+                    o[i] = fma32(e[t], vs[j].f16_le(vb + 32 * i + 2 * t), o[i])
+        for i in 0..hd
+            out.push(r32(o[i] / l))
+    out
+
+fn halves(n int, seed int) bytes
+    mut x := seed
+    mut out := List[u8]()
+    for _i in 0..n
+        x = step(x)
+        # A sign, an exponent from 2^-6 to 2^2 and a random fraction; now and then a zero of either sign.
+        mut h := ((x >> 30) & 33791) | ((((x >> 50) & 255) % 9 + 9) << 10)
+        if ((x >> 20) & 63) == 0
+            h = h & 32768
+        out.push_u16_le(h)
+    bytes.from_list(out)
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if bits(a[i]) != bits(b[i])
+            return false
+    true
+
+fn main()
+    mut x := 12345
+    mut cases := 0
+    mut good := 0
+    mut digest := 0
+    for hd in [16, 32, 64, 128, 80, 144, 8, 24]
+        for trial in 0..6
+            x = step(x)
+            rows := 1 + ((x >> 33) & 65535) % 13
+            grp := 1 + ((x >> 40) & 65535) % 7
+            n0 := 1 + ((x >> 20) & 65535) % 70
+            kb := 2 * (((x >> 45) & 65535) % 3)
+            step_ := kb + 2 * hd + 2 * (((x >> 50) & 65535) % 3)
+            vb := 32 * (((x >> 55) & 65535) % 2)
+            qb := ((x >> 10) & 65535) % 5
+            last := n0 + (rows - 1) / grp
+            nb := (last + 15) / 16
+            ks := [halves(16 * step_ / 2 + 4, x + 7 * j) for j in 0..nb]
+            vs := [halves(vb / 2 + 16 * hd + 3, x + 11 * j + 1) for j in 0..nb]
+            mut q := List[float]()
+            for i in 0..qb + rows * hd
+                x = step(x)
+                q.push((((x >> 11) & 4194303) % 2000001 - 1000000).to_float() * 0.0000025)
+            scale := 1.0 / hd.to_float().sqrt()
+            mut got := [0.5]
+            got.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step_, vs, vb, scale)
+            want := reference(q, qb, rows, hd, n0, grp, ks, kb, step_, vs, vb, scale)
+            cases += 1
+            if got[0] == 0.5 and same(got[1..], want)
+                good += 1
+            else
+                print("differs: hd {hd} trial {trial} rows {rows} grp {grp} n0 {n0}")
+            for v in got
+                digest = (digest * 31 + (bits(v) & 1073741823)) % 1000000007
+            # A tile's rows are the rows of each of its tokens alone.
+            mut alone := List[float]()
+            for t in 0..(rows + grp - 1) / grp
+                k := grp.min(rows - t * grp)
+                alone.attend_f16(
+                    q,
+                    qb + t * grp * hd,
+                    k,
+                    hd,
+                    n0 + t,
+                    k,
+                    ks,
+                    kb,
+                    step_,
+                    vs,
+                    vb,
+                    scale,
+                )
+            if not same(alone, got[1..])
+                print("a tile differs from its tokens: hd {hd} trial {trial}")
+    print("{good} of {cases} cases match the definition")
+    print("digest {digest}")
