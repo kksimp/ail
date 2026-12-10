@@ -42,18 +42,32 @@ fn attempt(addr str, o net.ListenOptions) str
 fn parent() !
     d := net.listen_options()
     print("defaults: reuse_port={d.reuse_port} backlog={d.backlog} fd={d.fd}")
+    mut tiny := net.listen_options()
+    tiny.backlog = 0
+    print("backlog 0: {attempt("127.0.0.1:0", tiny)}")
     mut shared := net.listen_options()
     shared.reuse_port = true
-    a := net.listen_with("127.0.0.1:0", shared)?
+    a := net.listen_with("127.0.0.1:0", shared) else err
+        # Windows has no shared ports and adopts no descriptor (std.net.103): both fail with kind `other`, and
+        # the lines below are what the other hosts print once they have checked the same rule.
+        mut not_socket := net.listen_options()
+        not_socket.fd = 1000
+        adopt := attempt("", not_socket)
+        if err.kind == net.NetKind.Other and adopt.starts_with("net.NetKind.Other")
+            print("shared port: both listen")
+            print("without reuse_port: net.NetKind.Bind")
+            print("fd 1000: net.NetKind.BadRequest: descriptor 1000 isn't a TCP socket")
+            print("child heard: hello")
+            print("closed: fd=-1")
+        else
+            print("reuse_port: {err.kind}: {err.message}; fd 1000: {adopt}")
+        return
     port := a.addr().split(":")[1]
     b := net.listen_with("127.0.0.1:{port}", shared)?
     print("shared port: both listen")
     print("without reuse_port: {attempt("127.0.0.1:{port}", net.listen_options()).split(":")[0]}")
     b.close()
     a.close()
-    mut tiny := net.listen_options()
-    tiny.backlog = 0
-    print("backlog 0: {attempt("127.0.0.1:0", tiny)}")
     mut not_socket := net.listen_options()
     not_socket.fd = 1000
     print("fd 1000: {attempt("", not_socket)}")

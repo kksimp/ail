@@ -79,7 +79,8 @@ KICK_TAG := 4294967294
 ## stack too): its context, when it wakes (`time_mono_ns`, 0 never), the next and the
 ## previous task in its list, its record, the lowest address copied, the bytes copied, the
 ## word it waits to change and the value it waits while the word holds, its pollfd array
-## and count, its tag, its state, then the stack.
+## and count, its tag, its state, its poll request in the Windows readiness set, 1 once its
+## readiness set reported it (`park_events`), then the stack.
 PB_CTX := 0
 PB_DUE := 256
 PB_NEXT := 264
@@ -93,7 +94,9 @@ PB_FDS := 320
 PB_NFD := 328
 PB_TAG := 336
 PB_STATE := 344
-PB_STACK := 352
+PB_WREC := 352
+PB_FIRED := 360
+PB_STACK := 368
 ## States: in the time list (a sleep), waiting on descriptors (in the time list too when it
 ## has a time), in the ready list, on the word list, and going on.
 PS_SLEEP := 1
@@ -121,10 +124,11 @@ fn ctx_jump(buf int, v int)
 fn ctx_start(sp int, f int, arg int)
     todo
 
-## Whether tasks park on this target. Windows keeps blocking sleeps until its contexts
-## save the whole of xmm6-xmm15 and its stack limits in the thread block are handled.
+## Whether tasks park on this target. On Windows only with `AIL_PARK=1` for now (#2423): the
+## contexts keep the whole of xmm6-xmm15, a worker's stack is committed down to its base
+## (`park_worker`), and a task parks only on a socket's readability (`park_poll`).
 fn park_target() bool
-    target() != 3
+    target() != 3 or env_count("AIL_PARK") == 1
 
 ## Worker `idx`'s part of the park block, made on first use; 0 when tasks don't park.
 ## `AIL_PARK=0` turns parking off (the word then holds `PARK_OFF`), to compare.
@@ -142,8 +146,22 @@ fn park_worker(p int, idx int) int
         return 0
     w := pb + PW_SZ * idx
     if load64(w + PW_BASE) == 0
-        store64(w + PW_BASE, (stack_top(p, idx) - PARK_GAP).bit_and(-16))
+        base := (stack_top(p, idx) - PARK_GAP).bit_and(-16)
+        if target() == 3
+            park_win_commit(w, base)
+        store64(w + PW_BASE, base)
     w
+
+## Windows commits a thread's stack a page at a time, as it grows through the guard page
+## below the committed part; a task run from `base` would skip pages. Touch every page from
+## here down to just below `base`, in order, so they are committed. Runs on the worker.
+fn park_win_commit(w int, base int)
+    mut at := sp().bit_and(-4096)
+    mut sum := 0
+    while at >= base - 4096
+        sum += load8(at)
+        at -= 4096
+    store64(w + PW_SCR + 24, sum)
 
 ## Run task `rec` on worker `idx` from its base. True when it ended (the caller finishes
 ## it), false when it parked.
@@ -252,6 +270,8 @@ fn park_keep_ms(w int) int
 fn park_poll(pf int, n int, ms int) int
     if ms == 0
         return PARK_NO
+    if target() == 3 and not park_win_poll_ok(pf, n)
+        return PARK_NO
     w := park_here()
     if w == 0 or not park_set(w)
         return PARK_NO
@@ -283,6 +303,15 @@ fn park_poll(pf int, n int, ms int) int
             return PARK_NO
     0
 
+## Windows: whether a wait on the `n` pollfds at `pf` can park. The readiness set asks the
+## socket driver, which answers for one socket's readability (and a listener's connection);
+## a write, several descriptors, a pipe or standard input keep the thread (#2423).
+fn park_win_poll_ok(pf int, n int) bool
+    if n != 1 or park_events_of(pf, 0) != 1
+        return false
+    fd := park_fd(pf, 0)
+    fd >= 0 and wnet_is_socket(fd)
+
 ## Whether the running task is all worker part `w` has: no other task parked on it, none
 ## queued, no collection asked for. A wait on descriptors then looks again for up to
 ## `PARK_SPIN_NS` before it parks, so a reply that comes within that time costs no sleep
@@ -303,14 +332,14 @@ fn park_fd_waited(fd int) bool
         return false
     for k in 0..MAXW
         w := pb + PW_SZ * k
-        if fd < load64(w + PW_NFDS) and load8(load64(w + PW_FDS) + fd) != 0
+        if park_fd_busy(w, fd)
             return true
     false
 
 fn park_fds_taken(w int, pf int, n int) bool
     for i in 0..n
         fd := park_fd(pf, i)
-        if fd >= 0 and fd < load64(w + PW_NFDS) and load8(load64(w + PW_FDS) + fd) != 0
+        if fd >= 0 and park_fd_busy(w, fd)
             return true
     false
 
@@ -327,6 +356,8 @@ fn park_poll_one(fd int, events int, ms int) int
 
 ## `poll(pf, n, 0)`; `ts` is 16 zero bytes (ppoll's timeout on ARM64 Linux).
 fn park_poll_now(pf int, n int, ts int) int
+    if target() == 3
+        return wnet_poll(pf, n, 0)
     if target() == 2
         return syscall(230, pf, n, 0, 0, 0, 0)
     if target() == 1
@@ -381,6 +412,7 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) bool
     store64(buf + PB_NFD, nfd)
     store64(buf + PB_TAG, -1)
     store64(buf + PB_STATE, PS_RUN)
+    store64(buf + PB_FIRED, 0)
     if pf != 0 and not park_arm(w, buf)
         return false
     if ctx_save(buf + PB_CTX) != 0
@@ -609,7 +641,7 @@ fn park_events(w int, out int, n int)
     for i in 0..n
         tag := load64(out + 8 * i)
         if tag == KICK_TAG
-            if target() != 2
+            if target() == 0 or target() == 1
                 os_read(load64(w + PW_KICK), w + PW_SCR + 8, 8)
             continue
         if tag < 0 or tag >= load64(w + PW_NTAGS)
@@ -620,6 +652,7 @@ fn park_events(w int, out int, n int)
         if load64(buf + PB_DUE) != 0
             park_unlink(w, buf)
         store64(buf + PB_STATE, PS_READY)
+        store64(buf + PB_FIRED, 1)
         store_wb_put(buf + PB_NEXT, load64(w + PW_RDY))
         store_wb_put(w + PW_RDY, buf)
 
@@ -630,6 +663,10 @@ fn park_set(w int) bool
     ep := rdy_new()
     if ep < 0
         return false
+    if target() == 3
+        # Windows: a kick is a completion posted to the set's port (`park_poke`).
+        store64(w + PW_EP, ep + 1)
+        return true
     if target() == 2
         # EVFILT_USER (-10) with EV_ADD | EV_CLEAR, triggered by `park_poke`.
         ke := w + PW_SCR
@@ -667,6 +704,9 @@ fn park_kick(n int)
 
 ## Wake worker part `w` out of its readiness set. Allocates nothing.
 fn park_poke(w int)
+    if target() == 3
+        wrdy_kick(load64(w + PW_EP) - 1)
+        return
     if target() == 2
         # NOTE_TRIGGER on the EVFILT_USER event of `park_set`.
         ke := w + PW_SCR
@@ -695,9 +735,12 @@ fn park_events_of(pf int, i int) int
 fn park_arm(w int, buf int) bool
     pf := load64(buf + PB_FDS)
     nfd := load64(buf + PB_NFD)
+    store64(buf + PB_WREC, 0)
+    if target() == 3
+        return park_win_arm(w, buf, pf)
     for i in 0..nfd
         fd := park_fd(pf, i)
-        if fd >= 0 and fd < load64(w + PW_NFDS) and load8(load64(w + PW_FDS) + fd) != 0
+        if fd >= 0 and park_fd_busy(w, fd)
             return false
     tag := park_tag_new(w, buf)
     store64(buf + PB_TAG, tag)
@@ -717,21 +760,67 @@ fn park_arm(w int, buf int) bool
         park_fd_mark(w, fd, 1)
     true
 
-## Take the pollfds of `buf` out of the set and free its tag.
+## Take the pollfds of `buf` out of the set and free its tag. A wait on one descriptor that
+## the set reported leaves nothing to take out: its one-shot registration is spent. On Linux
+## it stays in the set, disabled (mark 2), and the next wait on that descriptor re-arms it
+## with one `EPOLL_CTL_MOD` in place of an add and a delete per wait (#2428); a closed
+## descriptor leaves the set by itself. On macOS the one-shot event is already gone.
 fn park_disarm(w int, buf int)
+    if target() == 3
+        park_win_disarm(w, buf)
+        return
     pf := load64(buf + PB_FDS)
     tag := load64(buf + PB_TAG)
-    for i in 0..load64(buf + PB_NFD)
+    nfd := load64(buf + PB_NFD)
+    spent := nfd == 1 and load64(buf + PB_FIRED) != 0
+    for i in 0..nfd
         fd := park_fd(pf, i)
-        if fd >= 0
-            park_ctl(w, fd, park_events_of(pf, i), tag, false)
+        if fd < 0
+            continue
+        ev := park_events_of(pf, i)
+        if spent and target() != 2
+            park_fd_mark(w, fd, 2)
+        elif spent and ev.bit_and(3) == 0 or spent and ev.bit_and(4) == 0
+            park_fd_mark(w, fd, 0)
+        else
+            park_ctl(w, fd, ev, tag, false)
             park_fd_mark(w, fd, 0)
     if tag >= 0
         park_tag_free(w, tag)
         store64(buf + PB_TAG, -1)
 
+## `park_arm` on Windows: one socket, for readability (`park_win_poll_ok`); its request in the
+## driver is kept in the block until `park_win_disarm` gives it back.
+fn park_win_arm(w int, buf int, pf int) bool
+    fd := park_fd(pf, 0)
+    if park_fd_busy(w, fd)
+        return false
+    tag := park_tag_new(w, buf)
+    store64(buf + PB_TAG, tag)
+    e := wrdy_arm_owned(load64(w + PW_EP) - 1, fd, tag)
+    if e <= 0
+        park_tag_free(w, tag)
+        store64(buf + PB_TAG, -1)
+        return false
+    store64(buf + PB_WREC, e)
+    park_fd_mark(w, fd, 1)
+    true
+
+fn park_win_disarm(w int, buf int)
+    e := load64(buf + PB_WREC)
+    if e != 0
+        wrdy_release(load64(w + PW_EP) - 1, e)
+        store64(buf + PB_WREC, 0)
+        park_fd_mark(w, park_fd(load64(buf + PB_FDS), 0), 0)
+    tag := load64(buf + PB_TAG)
+    if tag >= 0
+        park_tag_free(w, tag)
+        store64(buf + PB_TAG, -1)
+
 ## Add (`on`) or remove `fd` for the poll events `ev` (POLLIN 1, POLLPRI 2, POLLOUT 4) in
-## worker part `w`'s set, reported once with `tag`; 0 or a negative `errno`.
+## worker part `w`'s set, reported once with `tag`; 0 or a negative `errno`. On Linux a
+## descriptor left in the set (mark 2, `park_disarm`) is re-armed in place; when it is not
+## there any more (closed, and the number reused) it is added.
 fn park_ctl(w int, fd int, ev int, tag int, on bool) int
     ep := load64(w + PW_EP) - 1
     if target() == 2
@@ -750,6 +839,7 @@ fn park_ctl(w int, fd int, ev int, tag int, on bool) int
     if not on
         syscall(os_pick(233, 21, 0), ep, 2, fd, 0, 0, 0)
         return 0
+    kept := fd < load64(w + PW_NFDS) and load8(load64(w + PW_FDS) + fd) == 2
     e := alloc_raw(16, KIND_BYTES)
     # The poll bits are the epoll bits; EPOLLONESHOT (1 << 30).
     bits := ev.bit_and(7).bit_or(1073741824)
@@ -759,7 +849,13 @@ fn park_ctl(w int, fd int, ev int, tag int, on bool) int
     else
         store64(e, bits.bit_or(tag.shl(32)))
         store64(e + 8, 0)
-    syscall(os_pick(233, 21, 0), ep, 1, fd, e, 0, 0)
+    # EPOLL_CTL_ADD 1, EPOLL_CTL_MOD 3; ENOENT 2, EEXIST 17.
+    r := syscall(os_pick(233, 21, 0), ep, if kept then 3 else 1, fd, e, 0, 0)
+    if kept and r == -2
+        return syscall(os_pick(233, 21, 0), ep, 1, fd, e, 0, 0)
+    if not kept and r == -17
+        return syscall(os_pick(233, 21, 0), ep, 3, fd, e, 0, 0)
+    r
 
 fn park_kev(ke int, fd int, filter int, flags int, tag int)
     store64(ke, fd)
@@ -796,7 +892,12 @@ fn park_tags_grow(w int)
     store64(w + PW_NTAGS, nn)
     store64(w + PW_FREE, n + 1)
 
-## Note whether a parked task of worker part `w` waits on `fd`.
+## Whether a parked task of worker part `w` waits on `fd`.
+fn park_fd_busy(w int, fd int) bool
+    fd < load64(w + PW_NFDS) and load8(load64(w + PW_FDS) + fd) == 1
+
+## Note whether a parked task of worker part `w` waits on `fd`: 1 it does, 0 it doesn't, 2
+## it doesn't and `fd` stays in the readiness set, disabled (Linux, `park_disarm`).
 fn park_fd_mark(w int, fd int, v int)
     n := load64(w + PW_NFDS)
     if fd >= n
