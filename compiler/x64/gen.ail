@@ -120,6 +120,11 @@ struct Gen
     sallocs Map[int, int]
     ## The dynamic-library symbols this function calls (Linux, ADR 0870).
     imports List[str]
+    ## PROBE (not for main): `AIL_PROBE_ZERO_DEAD=1` at build time clears every stack slot no live value holds
+    ## before each call, push and poll, to measure what dead stack words cost the conservative collector.
+    zero_dead bool
+    live_in List[List[int]]
+    nslots int
 
 ## Generate the whole program: `_start`, then each function.
 pub fn generate(m mir.Module) codegen.Image
@@ -209,7 +214,12 @@ fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir
         holes: al.holes,
         sallocs: al.sallocs,
         imports: [],
+        zero_dead: (env.get("AIL_PROBE_ZERO_DEAD") else "") == "1",
+        live_in: [],
+        nslots: al.slots,
     )
+    if g.zero_dead
+        g.live_in = codegen.liveness(f, al.order)
     for r in al.saved
         if r >= codegen.FLOAT_BASE
             g.saved_floats.push(r)
@@ -641,10 +651,15 @@ fn Gen.gen_block(mut self, b int)
     if b == self.wrap
         self.save_registers(true)
     self.hole_moves(b, false)
+    mut after := List[Set[int]]()
+    if self.zero_dead
+        after = self.probe_live_after(b)
     for k in 0..n
         if k == fused or k == masked or by_select.contains(k)
             continue
         i := blk.insts[k]
+        if self.zero_dead and (codegen.is_call(i) or codegen.is_push(i) or codegen.is_poll(i))
+            self.probe_zero(after[k], i)
         if i.op == "select"
             shape := self.pick_shape(blk, k)
             cmp := if shape > 0 then blk.insts[k - 1] else i
@@ -2209,3 +2224,55 @@ fn Gen.gen_stubs(mut self)
             self.a.mov_rm(RDX, at(RDX, 0))
         self.a.call_sym("rt.trap")
         self.a.ud2()
+
+## PROBE: the values live after each instruction of block `b`.
+fn Gen.probe_live_after(self, b int) List[Set[int]]
+    blk := self.f.blocks[b]
+    mut live := Set[int]()
+    for t in blk.term.targets
+        for v in self.live_in[t]
+            live.add(v)
+    for v in blk.term.uses()
+        live.add(v)
+    n := blk.insts.len()
+    mut out := [Set[int]() for _ in 0..n]
+    mut k := n - 1
+    while k >= 0
+        out[k] = live
+        i := blk.insts[k]
+        if i.dst >= 0
+            live.remove(i.dst)
+        for a in i.operands()
+            live.add(a)
+        k -= 1
+    out
+
+## PROBE: clear the slots no value live across `i` (or read by it) holds.
+fn Gen.probe_zero(mut self, live Set[int], i mir.Inst)
+    mut keep := [false for _ in 0..self.nslots]
+    for v in live
+        self.probe_keep(mut keep, v)
+    for a in i.operands()
+        self.probe_keep(mut keep, a)
+    for h in self.holes
+        if h.slot >= codegen.SLOT_BASE and h.slot - codegen.SLOT_BASE < self.nslots
+            keep[h.slot - codegen.SLOT_BASE] = true
+    for blk in self.f.blocks
+        for x in blk.insts
+            if x.op != "salloc" or x.dst < 0
+                continue
+            first := self.sallocs.get(x.dst) else continue
+            for j in 0..x.imm / 8 + 1
+                if first - codegen.SLOT_BASE + j < self.nslots
+                    keep[first - codegen.SLOT_BASE + j] = true
+    for j in 0..self.nslots
+        if not keep[j]
+            self.a.mov_mi(self.slot(codegen.SLOT_BASE + j), 0)
+
+fn Gen.probe_keep(self, mut keep List[bool], v int)
+    l := self.loc[v]
+    if l < codegen.SLOT_BASE
+        return
+    for j in 0..4
+        if l - codegen.SLOT_BASE + j < self.nslots and (j == 0 or self.f.vals[v].is_vec())
+            keep[l - codegen.SLOT_BASE + j] = true
