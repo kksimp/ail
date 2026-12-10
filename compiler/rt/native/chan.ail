@@ -2,7 +2,7 @@
 ## under the Runtime Exception (see LICENSE).
 ##
 ## `Channel[str]` (native.chan.1, conc.share.3-4, conc.share.7-8, conc.select.1; ADR 0599,
-## ADR 0996). A channel is a record of fourteen words (heap kind 13, scanned conservatively),
+## ADR 0996). A channel is a record of sixteen words (heap kind 13, scanned conservatively),
 ## and a value is the record's address; a copy of the handle is the same
 ## channel. The queue is a ring of string pointers. All fields are guarded by
 ## the record's lock word. A thread that must wait joins one of the record's
@@ -13,7 +13,10 @@
 ## a system call, is made after the lock is released (`chan_unlock`), and a
 ## thread looks at the channel for a short while before it joins a line, so a
 ## busy channel is passed between running threads with no system call at all.
-## A close or a cancel wakes both lines. A thread of the pool that sleeps stops counting as
+## A close or a cancel wakes both lines. A `select` that must wait adds a word of its own to
+## each of its channels' watchers, and any change of one of them sets the word and wakes it
+## (`chan_watch_fire`), so a change wakes only the selects that wait on that channel
+## (#2419). A thread of the pool that sleeps stops counting as
 ## running, as in `wait`, so a replacement starts when work is queued
 ## (task.ail). A deterministic run keeps no lines: its threads wait on the
 ## wake word, which every change bumps (sched.ail).
@@ -41,6 +44,9 @@ C_SLINE := 96
 # The sleeper a put or a take took out of its line under the lock: `chan_unlock`
 # wakes it once the lock is free.
 C_PEND := 112
+# The watchers: the selects asleep until the channel changes (`chan_watch_add`), a list
+# of nodes of two words, the select's word and the next node.
+C_WATCH := 120
 # How often a thread looks at a channel again before it joins a line: about
 # as long as going to sleep and being woken costs the two threads (ADR 1188).
 CHAN_LOOKS := 8000
@@ -53,7 +59,8 @@ CHAN_LOOKS_IDLE := 50000
 S_NEXT := 8
 
 # Global slots 25 and 26: a counter every channel change bumps, and how many
-# `select`s sleep on it.
+# `select`s sleep (a deterministic run's selects sleep on the counter; others on
+# a word of their own, `chan_watch_add`).
 CHAN_EPOCH := 25
 CHAN_SEL := 26
 # Global slot 27: channels made so far; a channel's id is its number in order,
@@ -68,7 +75,7 @@ BLOCKED_N := 30
 
 ## A channel that holds up to `cap` values (the lowering has checked `cap >= 1`).
 fn chan_new_cap(cap int) int
-    ch := alloc(120, KIND_ENV)
+    ch := alloc(128, KIND_ENV)
     store64(ch + C_CAP, cap)
     store64(ch + C_ID, atomic_add(global(CHAN_COUNT), 1))
     ch
@@ -183,10 +190,56 @@ fn chan_changed(ch int, line int)
             futex_wake(first, 1)
         store_wb_put(ch + C_PEND, w)
     det_wake(ch + C_WAKE)
+    chan_watch_fire(ch)
     atomic_add(global(CHAN_EPOCH), 1)
     if atomic_load(global(CHAN_SEL)) != 0
-        futex_wake(global(CHAN_EPOCH), 1000000)
         det_wake(global(CHAN_EPOCH))
+
+## A select's word that `chan_watch_fire` sets: 0 until one of its channels changes.
+fn chan_watch_word() int
+    s := alloc(16, KIND_ENV)
+    atomic_store(s, 0)
+    s
+
+## Make `s` (`chan_watch_word`) a watcher of `ch`: the next change of `ch` sets it. Not
+## called holding the lock.
+fn chan_watch_add(ch int, s int)
+    node := alloc(16, KIND_ENV)
+    store_wb_put(node, s)
+    lock(ch + C_LOCK)
+    store_wb_put(node + 8, load64(ch + C_WATCH))
+    store_wb_put(ch + C_WATCH, node)
+    chan_unlock(ch)
+
+## Take `s` out of `ch`'s watchers, if a change has not already. Not called holding the lock.
+fn chan_watch_drop(ch int, s int)
+    lock(ch + C_LOCK)
+    mut prev := 0
+    mut at := load64(ch + C_WATCH)
+    while at != 0
+        next := load64(at + 8)
+        if load64(at) == s
+            if prev == 0
+                store_wb_put(ch + C_WATCH, next)
+            else
+                store_wb_put(prev + 8, next)
+        else
+            prev = at
+        at = next
+    chan_unlock(ch)
+
+## Holding the lock, after a change: set and wake every watcher, which leaves the list (a
+## select that waits again adds itself again).
+fn chan_watch_fire(ch int)
+    mut at := load64(ch + C_WATCH)
+    if at == 0
+        return
+    store_wb_put(ch + C_WATCH, 0)
+    while at != 0
+        s := load64(at)
+        if atomic_xchg(s, 1) == 0
+            futex_wake(s, 1)
+        at = load64(at + 8)
 
 ## Holding the lock: wake every sleeper of both lines (a close, a cancel).
 fn chan_wake_all(ch int)
@@ -196,9 +249,9 @@ fn chan_wake_all(ch int)
         chan_line_wake(ch, C_SLINE)
     store64(ch + C_WAKE, (load64(ch + C_WAKE) + 1).bit_and(4294967295))
     det_wake(ch + C_WAKE)
+    chan_watch_fire(ch)
     atomic_add(global(CHAN_EPOCH), 1)
     if atomic_load(global(CHAN_SEL)) != 0
-        futex_wake(global(CHAN_EPOCH), 1000000)
         det_wake(global(CHAN_EPOCH))
 
 ## Wake every thread asleep on `ch`: a task that sleeps on it was cancelled
@@ -520,19 +573,34 @@ fn chan_select_index(chans int, n int) int
         if feeder != 0
             chan_pump(feeder)
         else
-            atomic_add(global(CHAN_SEL), 1)
-            k := worker_index()
-            if k >= 0
-                wait_enter()
-            dead := prog_wait(
-                global(CHAN_EPOCH),
-                e.bit_and(4294967295),
-                "a value from one of several channels",
-                true,
-            )
-            if k >= 0
-                wait_leave()
-            atomic_add(global(CHAN_SEL), -1)
+            # Outside a deterministic run, sleep on a word of its own that the channels set
+            # (`chan_watch_add`); a value or a close since the look above goes round again.
+            s := if det_on() then 0 else chan_watch_word()
+            mut go := false
+            if s != 0
+                for i in 0..n
+                    chan_watch_add(load64(chans + 8 * i), s)
+                for i in 0..n
+                    if not chan_waits(load64(chans + 8 * i), C_RLINE)
+                        go = true
+            mut dead := false
+            if not go
+                atomic_add(global(CHAN_SEL), 1)
+                k := worker_index()
+                if k >= 0
+                    wait_enter()
+                dead = prog_wait(
+                    if s != 0 then s else global(CHAN_EPOCH),
+                    if s != 0 then 0 else e.bit_and(4294967295),
+                    "a value from one of several channels",
+                    true,
+                )
+                if k >= 0
+                    wait_leave()
+                atomic_add(global(CHAN_SEL), -1)
+            if s != 0
+                for i in 0..n
+                    chan_watch_drop(load64(chans + 8 * i), s)
             if dead
                 return -1
     -1

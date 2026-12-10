@@ -1523,7 +1523,8 @@ fn Spv.sst(mut self, v int, idx int, x int)
 fn Spv.barrier(mut self)
     self.c(SPV_OP_CONTROL_BARRIER, [self.cu(2), self.cu(2), self.cu(328)])
 
-## A `for` loop under construction: the loop variable `iv`, its value `cur` for this pass, the continue and merge labels.
+## A `for` loop under construction: the loop variable `iv`, its value `cur` for this pass, the continue and merge labels,
+## the limit `lim`, the less-than opcode `lt` and the merge label `skip` of the entry test.
 struct Lp
     header int
     iv int
@@ -1531,8 +1532,14 @@ struct Lp
     cont int
     merge int
     ty int
+    lim int
+    lt int
+    skip int
 
-## Opens `for v in init..lim` over `uint` (`ty` the `uint` type) or `int`: `lt` is the unsigned or signed less-than.
+## Opens `for v in init..lim` over `uint` (`ty` the `uint` type) or `int`. The loop is rotated: one test before it,
+## then a test after each step that branches back or leaves. No block of the loop runs after the test fails, which
+## lavapipe needs: it runs a top-tested loop's body once more with every lane off and still loads at a uniform
+## address, past the buffer's end (#2501). The rotated form is also one branch per pass instead of two.
 fn Spv.loop_start(mut self, ty int, init int, lim int) Lp
     iv := self.var(ty)
     self.vst(iv, init)
@@ -1540,28 +1547,40 @@ fn Spv.loop_start(mut self, ty int, init int, lim int) Lp
     body := self.id()
     cont := self.id()
     merge := self.id()
-    test := self.id()
-    self.c(SPV_OP_BRANCH, [header])
+    skip := self.id()
+    lt := if ty == self.tu then SPV_OP_ULESS_THAN else 177
+    enter := self.r(lt, self.tb, [init, lim])
+    self.c(SPV_OP_SELECTION_MERGE, [skip, 0])
+    self.c(SPV_OP_BRANCH_COND, [enter, header, skip])
     self.c(SPV_OP_LABEL, [header])
     self.c(SPV_OP_LOOP_MERGE, [merge, cont, 0])
-    self.c(SPV_OP_BRANCH, [test])
-    self.c(SPV_OP_LABEL, [test])
-    cur := self.vld(ty, iv)
-    op := if ty == self.tu then SPV_OP_ULESS_THAN else 177
-    more := self.r(op, self.tb, [cur, lim])
-    self.c(SPV_OP_BRANCH_COND, [more, body, merge])
+    self.c(SPV_OP_BRANCH, [body])
     self.c(SPV_OP_LABEL, [body])
-    Lp(header: header, iv: iv, cur: cur, cont: cont, merge: merge, ty: ty)
+    cur := self.vld(ty, iv)
+    Lp(
+        header: header,
+        iv: iv,
+        cur: cur,
+        cont: cont,
+        merge: merge,
+        ty: ty,
+        lim: lim,
+        lt: lt,
+        skip: skip,
+    )
 
-## Closes the loop, adding `step` to its variable.
+## Closes the loop, adding `step` to its variable and testing it against the limit.
 fn Spv.loop_end(mut self, lp Lp, step int)
     self.c(SPV_OP_BRANCH, [lp.cont])
     self.c(SPV_OP_LABEL, [lp.cont])
     x := self.vld(lp.ty, lp.iv)
     nx := self.add(lp.ty, x, step)
     self.vst(lp.iv, nx)
-    self.c(SPV_OP_BRANCH, [lp.header])
+    more := self.r(lp.lt, self.tb, [nx, lp.lim])
+    self.c(SPV_OP_BRANCH_COND, [more, lp.header, lp.merge])
     self.c(SPV_OP_LABEL, [lp.merge])
+    self.c(SPV_OP_BRANCH, [lp.skip])
+    self.c(SPV_OP_LABEL, [lp.skip])
 
 ## An `if` without `else`: the merge label.
 fn Spv.if_start(mut self, cond int) int

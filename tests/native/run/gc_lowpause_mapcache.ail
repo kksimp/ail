@@ -1,0 +1,38 @@
+# Low-pause collector stress (kksimp/ail#2454): a `str`-keyed map keeps the last
+# key found and the last key a probe missed in its header, and a copy of the map
+# copies those words. The miss's key is a text nobody else keeps; when the next
+# lookup overwrites it while a mark runs, the deletion barrier must hand it to
+# the mark, or a copy made just before (born marked, never scanned) points at a
+# freed text, and a new text at the same address reuses the old one's hash.
+# `AIL_GC_VERIFY=snapshot` fails without the barrier (tools/stress/gc_lowpause.sh).
+
+fn churn(salt int) int
+    mut t := 0
+    for k in 0..20
+        t += "junk {k} {salt}".len()
+    t
+
+fn main()
+    mut m := Map[str, int]()
+    for i in 0..50
+        m["key {i}"] = i
+    mut kept := List[Map[str, int]]()
+    mut junk := 0
+    mut bad := 0
+    for round in 1..200000
+        miss := "miss {round}"
+        if m.get(miss) != none
+            bad += 1
+        junk += churn(round)
+        kept.push(m)
+        if m.get("other {round}") != none
+            bad += 1
+        if kept.len() > 64
+            kept.remove_at(0)
+    for n in kept
+        n2 := n
+        for i in 0..50
+            if n2["key {i}"] != i
+                bad += 1
+    print(bad)
+    print(junk > 0)

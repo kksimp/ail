@@ -6,7 +6,9 @@
 ## (0 receive, 1 send), the channel, and the value to send (a receive arm's
 ## word gets the value taken), then one word for a trap's message. The table
 ## is scanned conservatively (heap kind 13), so the values in it stay alive.
-## Waiting uses the channels' shared counter, as `task.select` does (chan.ail).
+## A select that must wait sleeps on a word of its own that its channels set
+## (`chan_watch_add`), as `task.select` does (chan.ail); a deterministic run
+## sleeps on the channels' shared counter.
 
 SEL_RECV := 0
 ## What `sel_wait` gives besides a row's index.
@@ -120,17 +122,28 @@ fn sel_try(tab int, n int) int
             chan_unlock(ch)
     SEL_NONE
 
-## Sleep until any channel changes (the shared counter moves from `e`), at
-## most `left` milliseconds when `timed`. Whether the main task found a
-## deadlock instead. A cancel wakes the sleeper through the first row's
-## channel (`task_cancel`).
+## Sleep until one of the rows' channels changes (any channel in a
+## deterministic run: the shared counter moves from `e`), at most `left`
+## milliseconds when `timed`. Whether the main task found a deadlock instead.
+## A cancel wakes the sleeper through the first row's channel (`task_cancel`).
+## Each change used to wake every sleeping select of the program, so a server
+## with a select per connection did work for every connection on each message
+## (#2419).
 fn sel_sleep(tab int, n int, e int, left int, timed bool) bool
     atomic_add(global(CHAN_SEL), 1)
     task_block_on(load64(tab + 8))
-    if task_cancelled()
+    s := if det_on() then 0 else chan_watch_word()
+    if s != 0
+        for k in 0..n
+            chan_watch_add(load64(tab + 24 * k + 8), s)
+    # A change before the watchers were added (or a cancel) goes round again.
+    if task_cancelled() or s != 0 and sel_could_go(tab, n)
+        sel_unwatch(tab, n, s)
         task_block_on(0)
         atomic_add(global(CHAN_SEL), -1)
         return false
+    a := if s != 0 then s else global(CHAN_EPOCH)
+    v := if s != 0 then 0 else e.bit_and(4294967295)
     k := worker_index()
     if k >= 0
         wait_enter()
@@ -138,19 +151,34 @@ fn sel_sleep(tab int, n int, e int, left int, timed bool) bool
     if timed and not det_on()
         # A timed wait is never a deadlock (conc.task.7), so it isn't counted
         # among the blocked threads, as in `recv_for`.
-        park_futex_for(global(CHAN_EPOCH), e.bit_and(4294967295), left)
+        park_futex_for(a, v, left)
     else
-        dead = prog_wait(
-            global(CHAN_EPOCH),
-            e.bit_and(4294967295),
-            "a value from one of several channels, or room in one",
-            true,
-        )
+        dead = prog_wait(a, v, "a value from one of several channels, or room in one", true)
     if k >= 0
         wait_leave()
+    sel_unwatch(tab, n, s)
     task_block_on(0)
     atomic_add(global(CHAN_SEL), -1)
     dead
+
+## Whether a row could go ahead now (a look without the locks; a change after
+## it sets the select's word).
+fn sel_could_go(tab int, n int) bool
+    for k in 0..n
+        ch := load64(tab + 24 * k + 8)
+        if load64(ch + C_SOURCE) != 0
+            return true
+        line := if load64(tab + 24 * k) == SEL_RECV then C_RLINE else C_SLINE
+        if not chan_waits(ch, line)
+            return true
+    false
+
+## Take the select's word `s` (0: none) out of its rows' channels' watchers.
+fn sel_unwatch(tab int, n int, s int)
+    if s == 0
+        return
+    for k in 0..n
+        chan_watch_drop(load64(tab + 24 * k + 8), s)
 
 ## The message of a send arm's trap on a closed channel, or 0 (conc.share.4).
 fn sel_sent_closed(tab int, n int, r int) int

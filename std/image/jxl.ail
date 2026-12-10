@@ -1,8 +1,8 @@
-## std.image.jxl (spec std.jxl.1-10, ADR 1546): JPEG XL (ISO/IEC 18181-1 codestream,
-## 18181-2 container). `jxl.info` reads the size, bit depth, channels and animation from
-## the image header; `jxl.decode` gives the picture as RGBA and `jxl.decode_animation`
-## every frame on its canvas. Modular (lossless) frames decode; VarDCT frames report
-## `Unsupported` for now.
+## std.image.jxl (spec std.jxl.1-11, ADRs 1546 and 1557): JPEG XL (ISO/IEC 18181-1
+## codestream, 18181-2 container). `jxl.info` reads the size, bit depth, channels and
+## animation from the image header; `jxl.decode` gives the picture as RGBA and
+## `jxl.decode_animation` every frame on its canvas; `jxl.to_jpeg` gives back the original
+## file of a JPEG recompressed into JPEG XL.
 ##
 ##     i := jxl.info(fs.read_bytes("a.jxl")?)?
 ##     print("{i.width}x{i.height} {i.depth}-bit alpha {i.alpha}")
@@ -2219,6 +2219,10 @@ struct FrameHdr
     jup List[int]
     # Each extra channel's upsampling factor.
     ecups List[int]
+    # The noise seed (K.5): shown frames so far, and frames since the last shown one.
+    nseed int
+    # Set by to_jpeg: decode_vardct gives the quantized coefficients (jpeg_coefs).
+    jpeg bool
 
 fn read_blending(mut b Br, nextra int, full bool) List[int]
     mode := b.u32(0, 0, 0, 1, 0, 2, 2, 3)
@@ -2266,6 +2270,8 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
         shifts: [],
         jup: [0, 0, 0],
         ecups: [],
+        nseed: 0,
+        jpeg: false,
     )
     nextra := m.extras.len()
     for _ in 0..nextra
@@ -2630,8 +2636,8 @@ fn decode_frame(
     nlg := lgx * lgy
     ntoc := if ng == 1 and f.npasses == 1 then 1 else 2 + nlg + ng * f.npasses
     toc := read_toc(mut b, ntoc, logtab)?
-    if (f.flags & 17) != 0
-        return bad(JxlKind.Unsupported, "splines or noise")
+    if (f.flags & 17) != 0 and (f.ycc or not m.xyb)
+        return bad(JxlKind.Unsupported, "splines or noise on a frame that is not XYB")
     if not f.modular
         dv := decode_vardct(mut b, f, m, logtab, toc, ntoc == 1, fw, fh, xrefs)?
         b.pos = toc.end * 8
@@ -2643,6 +2649,8 @@ fn decode_frame(
     mut patches := List[int]()
     if (f.flags & 2) != 0
         patches = read_patches(mut s, m, logtab)?
+    sp := if (f.flags & 16) != 0 then read_splines(mut s, f.cw * f.ch, logtab)? else no_splines()
+    nlut := read_noise(mut s, f)
     mut mlf := [0.03125, 0.25, 0.5]
     if not s.flag()
         mlf = [s.f16(), s.f16(), s.f16()]
@@ -2819,6 +2827,7 @@ fn decode_frame(
         if patches.len() > 0
             add_patches(mut xyb, fw, fh, patches, m.extras.len(), xrefs)?
             add_patches_int(mut chans, 3, false, fw, fh, patches, m.extras.len(), xrefs)?
+        draw_features(mut xyb, fw, fh, f, sp, nlut, 0.0, 1.0)?
         # Upsampling (K.2) before the colour transform, as on a VarDCT frame.
         mut ow := fw
         mut oh := fh
@@ -2832,6 +2841,8 @@ fn decode_frame(
             ups := upsample_extras(m, f, chans[3..], ow, oh)
             chans = chans[0..3]
             chans.extend(ups)
+        if nlut.len() > 0
+            add_noise(mut xyb, ow, oh, 128 << f.gshift, f.nseed, nlut, 0.0, 1.0)
         # A shown lossy modular frame: its XYB samples to RGB, as for VarDCT.
         if f.kind == 0 or f.kind == 3
             check_enums(m)?
@@ -2864,6 +2875,9 @@ struct VdTab
     weights List[List[float]]
     orders List[List[int]]
     basis List[List[float]]
+    # A JPEG's quantization tables (raw DCT8 tables with denominator 1/2040), per channel,
+    # for rebuilding the JPEG (std.jxl.11); empty otherwise.
+    jq List[List[int]]
 
 fn vd_tab() VdTab
     mut nz := [0, 0, 31, 62, 62, 93, 93, 93, 93, 123, 123, 123, 123, 152, 152, 152, 152]
@@ -2993,6 +3007,7 @@ fn vd_tab() VdTab
         weights: weights,
         orders: orders,
         basis: basis,
+        jq: [],
     )
 
 # The AFV corner basis (I.2.4.6): 16 functions of 16 samples, row per function.
@@ -3476,57 +3491,72 @@ fn band_weights(params List[float], rows int, cols int) List[float]
 # The default weights of table `t` for channel `c`, rows = short side.
 fn default_weights(t int, c int) List[float]
     if t == 1
-        p := [[280.0, 3160.0, 3160.0], [60.0, 864.0, 864.0], [18.0, 200.0, 200.0]][c]
-        mut w := List[float]()
-        mut i := 0
-        while i < 64
-            w.push(p[0])
-            i += 1
-        w[1] = p[1]
-        w[8] = p[1]
-        w[9] = p[2]
-        return w
+        return hornuss_weights(
+            [[280.0, 3160.0, 3160.0], [60.0, 864.0, 864.0], [18.0, 200.0, 200.0]][c],
+        )
     if t == 2
-        p := [
-            [3840.0, 2560.0, 1280.0, 640.0, 480.0, 300.0],
-            [960.0, 640.0, 320.0, 180.0, 140.0, 120.0],
-            [640.0, 320.0, 128.0, 64.0, 32.0, 16.0],
-        ][c]
-        mut w := List[float]()
-        mut i := 0
-        while i < 64
-            y := i / 8
-            x := i % 8
-            w.push(if x >= 4 or y >= 4 then (if x >= 4 and y >= 4 then p[5] else p[4]) else if x >= 2 or y >= 2 then (if x >= 2 and y >= 2 then p[3] else p[2]) else if x == 1 and y == 1 then p[1] else p[0])
-            i += 1
-        w[0] = 1.0
-        return w
+        return dct2_weights(
+            [
+                [3840.0, 2560.0, 1280.0, 640.0, 480.0, 300.0],
+                [960.0, 640.0, 320.0, 180.0, 140.0, 120.0],
+                [640.0, 320.0, 128.0, 64.0, 32.0, 16.0],
+            ][c],
+        )
     if t == 3
-        w4 := band_weights(dq_params(3, c), 4, 4)
-        mut w := List[float]()
-        mut i := 0
-        while i < 64
-            w.push(w4[(i / 16) * 4 + (i % 8) / 2])
-            i += 1
-        return w
+        return dct4_weights([1.0, 1.0], dq_params(3, c))
     if t == 15
-        w48 := band_weights(dq_params(15, c), 4, 8)
-        mut w := List[float]()
-        mut i := 0
-        while i < 64
-            w.push(w48[(i / 16) * 8 + i % 8])
-            i += 1
-        return w
+        return dct4x8_weights([1.0], dq_params(15, c))
     if t == 16
-        return afv_weights(c)
+        return afv_weights(dq_params(16, c), dq_params(15, c), dq_params(3, c))
     rows := [8, 0, 0, 0, 16, 32, 8, 8, 16, 64, 32, 128, 64, 256, 128][t]
     cols := [8, 0, 0, 0, 16, 32, 16, 32, 32, 64, 64, 128, 128, 256, 256][t]
     band_weights(dq_params(t, c), rows, cols)
 
-fn afv_weights(c int) List[float]
-    p := dq_params(16, c)
-    w4 := band_weights(dq_params(3, c), 4, 4)
-    w48 := band_weights(dq_params(15, c), 4, 8)
+# The 8x8 weights of the parameter modes (I.2.4): mode 1, Hornuss (identity).
+fn hornuss_weights(p List[float]) List[float]
+    mut w := List[float]()
+    for _ in 0..64
+        w.push(p[0])
+    w[0] = 1.0
+    w[1] = p[1]
+    w[8] = p[1]
+    w[9] = p[2]
+    w
+
+# Mode 2, DCT2: one weight per 2x2 band, then per 4x4 band (sides and corner each).
+fn dct2_weights(p List[float]) List[float]
+    mut w := List[float]()
+    for i in 0..64
+        y := i / 8
+        x := i % 8
+        w.push(if x >= 4 or y >= 4 then (if x >= 4 and y >= 4 then p[5] else p[4]) else if x >= 2 or y >= 2 then (if x >= 2 and y >= 2 then p[3] else p[2]) else if x == 1 and y == 1 then p[1] else p[0])
+    w[0] = 1.0
+    w
+
+# Mode 3, DCT4: 4x4 distance bands, each repeated over 2x2, the lowest three divided.
+fn dct4_weights(p List[float], bands List[float]) List[float]
+    w4 := band_weights(bands, 4, 4)
+    mut w := List[float]()
+    for i in 0..64
+        w.push(w4[(i / 16) * 4 + (i % 8) / 2])
+    w[1] = w[1] / p[0]
+    w[8] = w[8] / p[0]
+    w[9] = w[9] / p[1]
+    w
+
+# Mode 4, DCT4x8: 4x8 distance bands, each row repeated, one weight divided.
+fn dct4x8_weights(p List[float], bands List[float]) List[float]
+    w48 := band_weights(bands, 4, 8)
+    mut w := List[float]()
+    for i in 0..64
+        w.push(w48[(i / 16) * 8 + i % 8])
+    w[8] = w[8] / p[0]
+    w
+
+# Mode 5, AFV: 9 parameters, then the 4x8 and 4x4 distance bands.
+fn afv_weights(p List[float], b48 List[float], b44 List[float]) List[float]
+    w4 := band_weights(b44, 4, 4)
+    w48 := band_weights(b48, 4, 8)
     freq := [
         0.0,
         0.0,
@@ -3549,10 +3579,8 @@ fn afv_weights(c int) List[float]
     lo := freq[2]
     hi := freq[15] - lo + 0.000001
     mut w := List[float]()
-    mut i := 0
-    while i < 64
+    for _ in 0..64
         w.push(0.0)
-        i += 1
     mut y := 0
     while y < 4
         mut x := 0
@@ -3567,10 +3595,10 @@ fn afv_weights(c int) List[float]
             x += 1
         y += 1
     w[0] = 1.0
-    w[1] = p[0]
-    w[8] = p[1]
-    w[2] = p[2]
-    w[16] = p[3]
+    w[8] = p[0]
+    w[1] = p[1]
+    w[16] = p[2]
+    w[2] = p[3]
     w[18] = p[4]
     w
 
@@ -4379,7 +4407,7 @@ fn up_weights(m Meta, k int) List[float]
 fn xyb_to_rgb(img List[List[float]], n int, maxv int, m Meta) List[Chan]
     # An image described by an ICC profile comes out in linear sRGB, as from libjxl's
     # decoder with no colour management (std.jxl.8).
-    enc := if m.icc then encoder(maxv, 8, m.gamma) else encoder(maxv, m.tf, m.gamma)
+    enc := if m.icc then encoder(maxv, 8, m.gamma) else encoder(maxv, m.tf, tf_param(m))
     mat := if m.icc then List[float]() else srgb_to(m)
     hlg := hlg_ootf(m)
     # Runs of 32768 samples on all cores, joined in order.
@@ -4473,6 +4501,10 @@ fn to_display(mat List[float], hlg List[float], lr float, lg float, lb float) Li
 # target, and the exponent (1 - gamma) / gamma of the BT.2100 inverse OOTF with the
 # extended gamma for that peak. Empty for other images.
 fn hlg_ootf(m Meta) List[float]
+    # PQ: only the scale, linear 1.0 to 255 of PQ's 10000 nits whatever the intensity
+    # target (as libjxl's decoder), with an exponent of 0 and no luminance.
+    if not m.icc and m.tf == 16
+        return [0.0, 0.0, 0.0, 0.0255, 0.0]
     if m.icc or m.tf != 18
         return []
     lum := rgb_xyz(prims(m), white(m))
@@ -4493,7 +4525,7 @@ fn whole_rgba8(f FrameHdr, m Meta) bool
         and m.space != 1
 
 fn xyb_to_rgba8(img List[List[float]], n int, m Meta) List[u8]
-    enc := if m.icc then encoder(255, 8, m.gamma) else encoder(255, m.tf, m.gamma)
+    enc := if m.icc then encoder(255, 8, m.gamma) else encoder(255, m.tf, tf_param(m))
     mat := if m.icc then List[float]() else srgb_to(m)
     hlg := hlg_ootf(m)
     parts := [
@@ -4623,8 +4655,12 @@ struct Encoder
     thr List[float]
 
 # The transfer functions of the colour encoding (E.4, std.jxl.8): 13 sRGB, 8 linear,
-# 1 BT.709, 17 DCI (gamma 2.6), -1 the header's gamma (encoded = linear ^ gamma), 18 HLG.
+# 1 BT.709, 17 DCI (gamma 2.6), -1 the header's gamma (encoded = linear ^ gamma), 18 HLG,
+# 16 PQ (linear 1.0 is 10000 nits; libjxl's rational approximation, ported from jxl-oxide;
+# `gamma` is then the intensity target, see tf_param).
 fn tf_encode(tf int, gamma float, v float) float
+    if tf == 16
+        return pq_encode(v, gamma)
     if tf == 13
         return if v <= 0.0031308 then 12.92 * v else 1.055 * v.pow(1.0 / 2.4) - 0.055
     if tf == 1
@@ -4641,6 +4677,17 @@ fn tf_encode(tf int, gamma float, v float) float
     v
 
 fn tf_decode(tf int, gamma float, e float) float
+    if tf == 16
+        # The approximation has no closed inverse: bisect it (it rises with v).
+        mut lo := 0.0
+        mut hi := 1.0
+        for _ in 0..80
+            mid := (lo + hi) / 2.0
+            if pq_encode(mid, gamma) < e
+                lo = mid
+            else
+                hi = mid
+        return hi
     if tf == 13
         return if e <= 0.04045 then e / 12.92 else ((e + 0.055) / 1.055).pow(2.4)
     if tf == 1
@@ -4926,10 +4973,10 @@ fn decode_vardct(
         if m.custom_opsin
             return bad(JxlKind.Unsupported, "an XYB image with a custom opsin matrix")
         check_enums(m)?
-        if m.space > 1 or (not m.icc and not [13, 8, 1, 17, -1, 18].contains(m.tf))
+        if m.space > 1 or (not m.icc and not [13, 8, 1, 17, -1, 18, 16].contains(m.tf))
             return bad(
                 JxlKind.Unsupported,
-                "an XYB image with transfer function {m.tf} (PQ and unknown are not handled)",
+                "an XYB image with transfer function {m.tf} (unknown is not handled)",
             )
         if m.tf == 18 and not (m.itarget > 0.0 and m.itarget.is_finite())
             return bad(JxlKind.BadStream, "an HLG image with intensity target {m.itarget}")
@@ -4954,6 +5001,8 @@ fn decode_vardct(
     mut patches := List[int]()
     if (f.flags & 2) != 0
         patches = read_patches(mut s, m, logtab)?
+    sp := if (f.flags & 16) != 0 then read_splines(mut s, f.cw * f.ch, logtab)? else no_splines()
+    nlut := read_noise(mut s, f)
     mut mlf := [0.03125, 0.25, 0.5]
     if not s.flag()
         mlf = [s.f16(), s.f16(), s.f16()]
@@ -5005,8 +5054,6 @@ fn decode_vardct(
     hs := [mh - kh[f.jup[0]], mh - kh[f.jup[1]], mh - kh[f.jup[2]]]
     vs := [mv - kv[f.jup[0]], mv - kv[f.jup[1]], mv - kv[f.jup[2]]]
     sub := mh + mv > 0
-    if sub and ech.len() > 0
-        return bad(JxlKind.Unsupported, "chroma subsampling with extra channels")
     cbws := [cdiv(bw, 1 << hs[0]), cdiv(bw, 1 << hs[1]), cdiv(bw, 1 << hs[2])]
     mut lfq := List[List[int]]()
     mut lfs := List[List[float]]()
@@ -5258,6 +5305,8 @@ fn decode_vardct(
         gy := (g / ngx) * gdb
         number_blocks(mut v, gx, gy, gdb.min(bw - gx), gdb.min(bh - gy))
         g += 1
+    if f.jpeg
+        return jpeg_coefs(v, tab, hf, ngx, gdb, cf, base_x, base_b, f)
     img := reconstruct(v, mut tab, hf, ngx, gdb, f, gs, cf, base_x, base_b, fw, fh)
     mut out := img
     if f.gab
@@ -5266,6 +5315,7 @@ fn decode_vardct(
         out = epf(out, fw, fh, f.epf, epf_inv(v.sharp, v.qf, gs), bw)
     if patches.len() > 0
         add_patches(mut out, fw, fh, patches, m.extras.len(), xrefs)?
+    draw_features(mut out, fw, fh, f, sp, nlut, base_x, base_b)?
     mut ow := fw
     mut oh := fh
     if f.ups > 1
@@ -5279,6 +5329,8 @@ fn decode_vardct(
         u1 := upsample(p1, fw, fh, f.ups, wt, ow, oh)
         u2 := upsample(p2, fw, fh, f.ups, wt, ow, oh)
         out = [u0, u1, u2]
+    if nlut.len() > 0
+        add_noise(mut out, ow, oh, 128 << f.gshift, f.nseed, nlut, base_x, base_b)
     if not f.ycc and whole_rgba8(f, m)
         return Decoded(
             chans: [],
@@ -5522,10 +5574,48 @@ fn read_dequant(
     gcode Code,
     logtab List[int],
 ) ! JxlError
-    mut t := 0
-    while t < 17
+    mut k := 0
+    while k < 17
+        # The tables come in libjxl's order: DCT8, identity, DCT2, DCT4, DCT16, DCT32,
+        # DCT8x16, DCT8x32, DCT16x32, DCT4x8, AFV, then the large DCTs.
+        t := [0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 9, 10, 11, 12, 13, 14][k]
+        k += 1
         mode := b.u(3)
-        if mode == 7
+        if mode >= 1 and mode <= 5
+            if t > 3 and t < 15
+                return bad(
+                    JxlKind.BadStream,
+                    "dequant matrix mode {mode} for a table larger than 8x8",
+                )
+            mut fixed := List[List[float]]()
+            n := [0, 3, 6, 2, 1, 9][mode]
+            for _ in 0..3
+                mut row := List[float]()
+                for i in 0..n
+                    v := b.f16()
+                    row.push(if mode <= 2 or (mode == 5 and i < 6) then v * 64.0 else v)
+                fixed.push(row)
+            b1 := if mode >= 3 then dct_bands(mut b) else List[List[float]]()
+            b2 := if mode == 5 then dct_bands(mut b) else List[List[float]]()
+            mut c := 0
+            while c < 3
+                w := if mode
+                    == 1 then hornuss_weights(fixed[c]) else if mode
+                    == 2 then dct2_weights(fixed[c]) else if mode
+                    == 3 then dct4_weights(fixed[c], b1[c]) else if mode
+                    == 4 then dct4x8_weights(fixed[c], b1[c]) else afv_weights(
+                        fixed[c],
+                        b1[c],
+                        b2[c],
+                    )
+                mut inv := List[float]()
+                for x in w
+                    if not (x > 0.0 and x < 100000000.0)
+                        return bad(JxlKind.BadStream, "a dequant weight of {x}")
+                    inv.push(1.0 / x)
+                tab.weights[t * 3 + c] = inv
+                c += 1
+        elif mode == 7
             den := b.f16()
             rows := [8, 8, 8, 8, 16, 32, 8, 8, 16, 64, 32, 128, 64, 256, 128, 8, 8][t]
             cols := [8, 8, 8, 8, 16, 32, 16, 32, 32, 64, 64, 128, 128, 256, 256, 8, 8][t]
@@ -5534,6 +5624,8 @@ fn read_dequant(
                 c.d = zeros(c.w * c.h)
             o := decode_modular(mut b, mut ch, 1 + 3 * nlg + t, has_gt, gtree, gcode, 0, logtab)?
             inverse_transforms(mut ch, o.trs, 8)?
+            if t == 0 and (1.0 / den + 0.5).floor() == 2040.0
+                tab.jq = [ch[0].d, ch[1].d, ch[2].d]
             mut c := 0
             while c < 3
                 mut w := List[float]()
@@ -5557,9 +5649,17 @@ fn read_dequant(
                     w.push(1.0 / x)
                 tab.weights[t * 3 + c] = w
                 c += 1
-        elif mode != 0
-            return bad(JxlKind.Unsupported, "dequant matrix mode {mode} for table {t} (std.jxl.7)")
-        t += 1
+
+# The distance bands of a DCT-parameter table (I.2.4.3), per channel, the first times 64.
+fn dct_bands(mut b Br) List[List[float]]
+    nb := 1 + b.u(4)
+    mut out := List[List[float]]()
+    for _ in 0..3
+        mut row := List[float]()
+        for i in 0..nb
+            row.push(if i == 0 then b.f16() * 64.0 else b.f16())
+        out.push(row)
+    out
 
 # One HF group decoded on its own (for the parallel loop in decode_vardct): its
 # coefficients, or why it failed.
@@ -6219,23 +6319,32 @@ fn icc_ctx(i int, b1 int, b2 int) int
     1 + p1 + 8 * p2
 
 fn skip_icc(mut b Br, logtab List[int]) ! JxlError
+    _ := read_icc(mut b, logtab)?
+
+# The encoded ICC stream (B.3): its bytes, before decode_icc undoes the prediction.
+fn read_icc(mut b Br, logtab List[int]) List[int] ! JxlError
     size := b.u64()
     if size > (1 << 28)
         return bad(JxlKind.BadStream, "an ICC profile above 256 MiB")
     code := read_code(mut b, 41, logtab)?
     mut r := reader(b, code, 0)
+    mut out := List[int]()
     mut b1 := 0
     mut b2 := 0
     mut i := 0
     while i < size
         v := r.read(icc_ctx(i, b1, b2))?
+        if v > 255
+            return bad(JxlKind.BadStream, "an ICC stream byte of {v}")
+        out.push(v)
         b2 = b1
-        b1 = v & 255
+        b1 = v
         if r.b.over
             return bad(JxlKind.Truncated, "the data ends inside the ICC profile")
         i += 1
     r.check_end()?
     b = r.b
+    out
 
 # The bits of the integer samples that XYB and YCbCr frames are converted to: the
 # image's own, or 16 for floating-point samples, which are then rounded to 8 bits.
@@ -6441,11 +6550,19 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
         xrefs.push(List[List[float]]())
         k += 1
     mut guard := 0
+    mut nshown := 0
+    mut nhidden := 0
     while true
         guard += 1
         if guard > 100000
             return bad(JxlKind.Unsupported, "more than 100000 frames")
-        f := read_frame_header(mut b, m, cw, chh)
+        mut f := read_frame_header(mut b, m, cw, chh)
+        if (f.kind == 0 or f.kind == 3) and (f.is_last or f.duration != 0)
+            nshown += 1
+            nhidden = 0
+        else
+            nhidden += 1
+        f.nseed = (nshown << 32) + nhidden
         if b.over
             return bad(JxlKind.Truncated, "the data ends inside a frame header")
         dc := decode_frame(mut b, f, m, logtab, xrefs)?
@@ -6811,3 +6928,1624 @@ UP8 := [
     -0.0207034,
     -0.0045821,
 ]
+
+# ---------------------------------------------------------------- Splines and noise (18181-1 K.4, K.5)
+# Ported from jxl-oxide (ADR 1557); checked against libjxl's decoder (std.jxl.7).
+
+# The quantized splines of a frame: `qa` the quantization adjustment; per spline its
+# control points (x, y pairs) and 128 coefficients (32 each for X, Y, B and sigma).
+struct Splines
+    qa int
+    pts List[List[int]]
+    dct List[List[int]]
+
+fn no_splines() Splines
+    Splines(qa: 0, pts: List[List[int]](), dct: List[List[int]]())
+
+fn read_splines(mut b Br, npix int, logtab List[int]) Splines ! JxlError
+    code := read_code(mut b, 6, logtab)?
+    mut r := reader(b, code, 0)
+    n := r.read(2)?
+    if n >= (1 << 24).min(npix / 4)
+        return bad(JxlKind.BadStream, "{n + 1} splines in a frame of {npix} pixels")
+    mut sx := [r.read(1)?]
+    mut sy := [r.read(1)?]
+    mut i := 1
+    while i <= n
+        sx.push(sx[i - 1] + unpack_signed(r.read(1)?))
+        sy.push(sy[i - 1] + unpack_signed(r.read(1)?))
+        i += 1
+    qa := unpack_signed(r.read(0)?)
+    mut sp := Splines(qa: qa, pts: List[List[int]](), dct: List[List[int]]())
+    mut acc := 0
+    i = 0
+    while i <= n
+        np := r.read(3)?
+        acc += np
+        if acc > (1 << 20).min(npix / 2)
+            return bad(JxlKind.BadStream, "{acc} spline control points in a frame of {npix} pixels")
+        mut x := sx[i]
+        mut y := sy[i]
+        mut dx := 0
+        mut dy := 0
+        mut pts := [x, y]
+        mut j := 0
+        while j < np
+            dx += unpack_signed(r.read(4)?)
+            dy += unpack_signed(r.read(4)?)
+            if dx == 0 and dy == 0
+                return bad(JxlKind.BadStream, "two spline control points at the same place")
+            x += dx
+            y += dy
+            pts.push(x)
+            pts.push(y)
+            j += 1
+        mut d := List[int]()
+        for _ in 0..128
+            d.push(unpack_signed(r.read(5)?))
+        sp.pts.push(pts)
+        sp.dct.push(d)
+        i += 1
+    r.check_end()?
+    b = r.b
+    sp
+
+# The level-10 bound on the splines' estimated drawing area (18181-2 profile limits).
+fn check_spline_area(sp Splines, bx float, bb float, npix int) ! JxlError
+    cx := bx.abs().ceil().to_int()
+    cb := bb.abs().ceil().to_int()
+    mut total := 0
+    for k, d in sp.dct.enumerate()
+        mut col := [0, 0, 0]
+        for c in 0..3
+            for i in 0..32
+                col[c] += qa_ceil(d[c * 32 + i].abs(), sp.qa)
+        col[0] += cx * col[1]
+        col[2] += cb * col[1]
+        mut lc := 0
+        while (1 << lc) < 1 + col[0].max(col[1]).max(col[2])
+            lc += 1
+        mut wd := 0
+        for i in 0..32
+            wt := 1 + qa_ceil(d[96 + i].abs(), sp.qa)
+            wd += wt * wt * lc
+        p := sp.pts[k]
+        mut man := 0
+        mut j := 2
+        while j + 1 < p.len()
+            man += (p[j] - p[j - 2]).abs() + (p[j + 1] - p[j - 1]).abs()
+            j += 2
+        total = (total + wd * man).min(1 << 50)
+    if total > (1 << 42).min(1024 * npix + (1 << 32))
+        return bad(JxlKind.BadStream, "splines with an estimated area of {total}")
+
+fn qa_ceil(v int, qa int) int
+    if qa >= 0 then (8 * v + 7 + qa) / (8 + qa) else v + (v * -qa + 7) / 8
+
+# The centripetal Catmull-Rom curve through the control points, 16 points a segment.
+fn spline_curve(p List[float]) List[float]
+    n := p.len() / 2
+    if n == 1
+        return [p[0], p[1]]
+    mut e := [2.0 * p[0] - p[2], 2.0 * p[1] - p[3]]
+    e.extend(p)
+    e.push(2.0 * p[2 * n - 2] - p[2 * n - 4])
+    e.push(2.0 * p[2 * n - 1] - p[2 * n - 3])
+    mut out := List[float]()
+    mut i := 0
+    while i + 3 < e.len() / 2
+        px := [e[2 * i], e[2 * i + 2], e[2 * i + 4], e[2 * i + 6]]
+        py := [e[2 * i + 1], e[2 * i + 3], e[2 * i + 5], e[2 * i + 7]]
+        out.push(px[1])
+        out.push(py[1])
+        mut t := [0.0, 0.0, 0.0, 0.0]
+        for k in 1..4
+            ddx := px[k] - px[k - 1]
+            ddy := py[k] - py[k - 1]
+            t[k] = t[k - 1] + (ddx * ddx + ddy * ddy).pow(0.25)
+        for step in 1..16
+            kn := t[1] + (step.to_float() / 16.0) * (t[2] - t[1])
+            mut ax := [0.0, 0.0, 0.0]
+            mut ay := [0.0, 0.0, 0.0]
+            for k in 0..3
+                f := (kn - t[k]) / (t[k + 1] - t[k])
+                ax[k] = px[k] + (px[k + 1] - px[k]) * f
+                ay[k] = py[k] + (py[k + 1] - py[k]) * f
+            mut bxs := [0.0, 0.0]
+            mut bys := [0.0, 0.0]
+            for k in 0..2
+                f := (kn - t[k]) / (t[k + 2] - t[k])
+                bxs[k] = ax[k] + (ax[k + 1] - ax[k]) * f
+                bys[k] = ay[k] + (ay[k + 1] - ay[k]) * f
+            f := (kn - t[1]) / (t[2] - t[1])
+            out.push(bxs[0] + (bxs[1] - bxs[0]) * f)
+            out.push(bys[0] + (bys[1] - bys[0]) * f)
+        i += 1
+    out.push(p[2 * n - 2])
+    out.push(p[2 * n - 1])
+    out
+
+# Points along the curve one unit of arc length apart: x, y and the arc length each
+# stands for (1, the last one less).
+fn spline_samples(u List[float]) List[float]
+    n := u.len() / 2
+    mut cx := u[0]
+    mut cy := u[1]
+    mut out := [cx, cy, 1.0]
+    mut next := 0
+    while next < n
+        mut prx := cx
+        mut pry := cy
+        mut arc := 0.0
+        while true
+            if next >= n
+                out.push(prx)
+                out.push(pry)
+                out.push(arc)
+                break
+            nx := u[2 * next]
+            ny := u[2 * next + 1]
+            to := ((nx - prx) * (nx - prx) + (ny - pry) * (ny - pry)).sqrt()
+            if arc + to >= 1.0
+                f := (1.0 - arc) / to
+                cx = prx + (nx - prx) * f
+                cy = pry + (ny - pry) * f
+                out.push(cx)
+                out.push(cy)
+                out.push(1.0)
+                break
+            arc += to
+            prx = nx
+            pry = ny
+            next += 1
+    out
+
+fn cont_idct(d List[float], o int, t float) float
+    mut res := d[o]
+    for i in 1..32
+        th := i.to_float() * (float.PI / 32.0) * (t + 0.5)
+        res += 2.0.sqrt() * d[o + i] * th.cos()
+    res
+
+# The error function to about 7e-4 (the approximation libjxl's splines use).
+fn spline_erf(x float) float
+    ax := x.abs()
+    d1 := ax * 0.0777394369 + 0.000205260015
+    d2 := d1 * ax + 0.232120216
+    d3 := d2 * ax + 0.277820801
+    d4 := d3 * ax + 1.0
+    d5 := d4 * d4
+    inv := 1.0 / d5
+    res := 1.0 - inv * inv
+    if x < 0.0 then -res else res
+
+# Adds each spline to the X, Y and B planes (`w` x `h`): Gaussian strokes whose colour
+# and width vary along the curve as the inverse DCT of its coefficients.
+fn draw_splines(mut img List[List[float]], w int, h int, sp Splines, bx float, bb float)
+    qa := sp.qa.to_float()
+    inv_qa := if qa >= 0.0 then 1.0 / (1.0 + qa / 8.0) else 1.0 - qa / 8.0
+    wts := [0.0042, 0.075, 0.07, 0.3333]
+    for k, q in sp.dct.enumerate()
+        mut d := List[float]()
+        for c in 0..4
+            for i in 0..32
+                d.push(q[c * 32 + i].to_float() * wts[c] * inv_qa)
+        for i in 0..32
+            d[i] = d[i] + bx * d[32 + i]
+            d[64 + i] = d[64 + i] + bb * d[32 + i]
+        mut p := List[float]()
+        for v in sp.pts[k]
+            p.push(v.to_float())
+        s := spline_samples(spline_curve(p))
+        ns := s.len() / 3
+        alen := (ns - 2).to_float() + s[s.len() - 1]
+        for i in 0..ns
+            ptx := s[3 * i]
+            pty := s[3 * i + 1]
+            al := s[3 * i + 2]
+            t := 31.0 * (i.to_float() / alen).min(1.0)
+            sigma := cont_idct(d, 96, t)
+            inv_sigma := 1.0 / sigma
+            vals := [cont_idct(d, 0, t) * al, cont_idct(d, 32, t) * al, cont_idct(d, 64, t) * al]
+            maxc := (0.01 * al).max(vals[0].abs()).max(vals[1].abs()).max(vals[2].abs())
+            maxd := (2.0 * (10.0.ln() * 3.0 + maxc.ln())).sqrt() * sigma.abs()
+            if not maxd.is_finite()
+                continue
+            x0 := (ptx - maxd + 0.5).floor().max(0.0).min(w.to_float()).to_int()
+            x1 := (ptx + maxd + 1.5).floor().max(0.0).min(w.to_float()).to_int()
+            y0 := (pty - maxd + 0.5).floor().max(0.0).min(h.to_float()).to_int()
+            y1 := (pty + maxd + 1.5).floor().max(0.0).min(h.to_float()).to_int()
+            for c in 0..3
+                mut y := y0
+                while y < y1
+                    mut x := x0
+                    while x < x1
+                        ddx := x.to_float() - ptx
+                        ddy := y.to_float() - pty
+                        dist := (ddx * ddx + ddy * ddy).sqrt()
+                        fa := spline_erf((0.5 * dist + 0.35355338) * inv_sigma) -
+                            spline_erf((0.5 * dist - 0.35355338) * inv_sigma)
+                        img[c][y * w + x] = img[c][y * w + x] + 0.25 * vals[c] * sigma * fa * fa
+                        x += 1
+                    y += 1
+
+# Logical shift right of a 64-bit pattern held in an int.
+fn shr64(x int, k int) int
+    if k == 0 then x else (x >> k) & ((1 << (64 - k)) - 1)
+
+fn split_mix(z0 int) int
+    mut z := z0
+    z = (z ^ shr64(z, 30)).wrapping_mul(-4658895280553007687)
+    z = (z ^ shr64(z, 27)).wrapping_mul(-7723592293110705685)
+    z ^ shr64(z, 31)
+
+# The noise of one group (K.5): XorShift128+ in 8 lanes seeded from the frame counts
+# (`seed0`) and the group's corner; per channel `h` rows of `w` samples in 1..2.
+fn noise_group(w int, h int, seed0 int, seed1 int) List[List[float]]
+    golden := -7046029254386353131
+    mut s0 := [split_mix(seed0.wrapping_add(golden))]
+    mut s1 := [split_mix(seed1.wrapping_add(golden))]
+    for i in 1..8
+        s0.push(split_mix(s0[i - 1]))
+        s1.push(split_mix(s1[i - 1]))
+    wn := cdiv(w, 16)
+    mut out := List[List[float]]()
+    for _ in 0..3
+        mut d := List[float]()
+        d.reserve(w * h)
+        mut y := 0
+        while y < h
+            mut x := 0
+            mut it := 0
+            while it < wn
+                mut lanes := List[int]()
+                for i in 0..8
+                    mut a := s0[i]
+                    bq := s1[i]
+                    lanes.push(a.wrapping_add(bq))
+                    s0[i] = bq
+                    a = a ^ (a << 23)
+                    s1[i] = a ^ (bq ^ shr64(a, 18) ^ shr64(bq, 5))
+                for v in lanes
+                    for half in [v & 4294967295, shr64(v, 32)]
+                        if x < w
+                            d.push(1.0 + (half >> 9).to_float() / 8388608.0)
+                        x += 1
+                it += 1
+            y += 1
+        out.push(d)
+    out
+
+# The frame's noise planes (`w` x `h`): each group's random samples, then a 5x5
+# high-pass filter over the whole frame with mirrored edges.
+fn noise_planes(w int, h int, gd int, seed0 int) List[List[float]]
+    mut raw := [zerosf(w * h), zerosf(w * h), zerosf(w * h)]
+    mut gy := 0
+    while gy < h
+        mut gx := 0
+        while gx < w
+            gw := gd.min(w - gx)
+            gh := gd.min(h - gy)
+            g := noise_group(gw, gh, seed0, (gx << 32) + gy)
+            for c in 0..3
+                mut y := 0
+                while y < gh
+                    mut x := 0
+                    while x < gw
+                        raw[c][(gy + y) * w + gx + x] = g[c][y * gw + x]
+                        x += 1
+                    y += 1
+            gx += gd
+        gy += gd
+    [noise_conv(raw[c], w, h) par for c in 0..3]
+
+fn noise_conv(a List[float], w int, h int) List[float]
+    mut out := zerosf(w * h)
+    mut y := 0
+    while y < h
+        mut x := 0
+        while x < w
+            mut sum := 0.0
+            for dy in -2..3
+                yy := mirror(y + dy, h)
+                for dx in -2..3
+                    sum += a[yy * w + mirror(x + dx, w)] * 0.16
+            out[y * w + x] = sum - a[y * w + x] * 4.0
+            x += 1
+        y += 1
+    out
+
+# Adds the noise to the X, Y and B planes, its strength from the LUT at the sample's
+# intensity (K.5).
+fn add_noise(
+    mut img List[List[float]],
+    w int,
+    h int,
+    gd int,
+    seed0 int,
+    lut List[float],
+    bx float,
+    bb float,
+)
+    nz := noise_planes(w, h, gd, seed0)
+    mut l := lut
+    l.push(lut[7])
+    mut i := 0
+    while i < w * h
+        gx := img[0][i]
+        gy := img[1][i]
+        sx := (3.0 * (gx + gy)).max(0.0)
+        sy := (3.0 * (gy - gx)).max(0.0)
+        xi := sx.floor().to_int().min(7)
+        yi := sy.floor().to_int().min(7)
+        fx := sx - xi.to_float()
+        fy := sy - yi.to_float()
+        lx := (l[xi + 1] - l[xi]) * fx + l[xi]
+        ly := (l[yi + 1] - l[yi]) * fy + l[yi]
+        nx := 0.22 * lx * (0.0078125 * nz[0][i] + 0.9921875 * nz[2][i])
+        ny := 0.22 * ly * (0.0078125 * nz[1][i] + 0.9921875 * nz[2][i])
+        img[0][i] = gx + bx * (nx + ny) + nx - ny
+        img[1][i] = gy + nx + ny
+        img[2][i] = img[2][i] + bb * (nx + ny)
+        i += 1
+
+fn read_noise(mut b Br, f FrameHdr) List[float]
+    mut lut := List[float]()
+    if (f.flags & 1) != 0
+        for _ in 0..8
+            lut.push(b.u(10).to_float() / 1024.0)
+    lut
+
+# Splines on the XYB planes after patches (K.4); the noise comes after upsampling.
+fn draw_features(
+    mut img List[List[float]],
+    w int,
+    h int,
+    f FrameHdr,
+    sp Splines,
+    nlut List[float],
+    bx float,
+    bb float,
+) ! JxlError
+    if sp.dct.len() == 0
+        return
+    if f.ups > 1
+        return bad(JxlKind.Unsupported, "splines on an upsampled frame")
+    check_spline_area(sp, bx, bb, f.cw * f.ch)?
+    draw_splines(mut img, w, h, sp, bx, bb)
+
+# The transfer function's parameter: the gamma, or for PQ the intensity target.
+fn tf_param(m Meta) float
+    if m.tf == 16 then m.itarget else m.gamma
+
+# PQ's inverse EOTF as libjxl computes it (ported from jxl-oxide, ADR 1557): a rational
+# polynomial in the fourth root of v, with its own coefficients below 1e-4.
+fn pq_encode(v float, target float) float
+    a := v.abs()
+    x := a.sqrt().sqrt()
+    mut p := [0.01351392, -1.095778, 55.22776, 149.2516, 48.38434]
+    mut q := [1.012416, 20.16708, 92.6371, 112.0607, 25.90418]
+    # libjxl picks the coefficients on the sample in units of the intensity target.
+    if a < 0.0001 * target / 10000.0
+        p = [0.000009863406, 0.3881234, 135.2821, 68898.62, -286482.4]
+        q = [33.71868, 1477.719, 16084.77, -43898.84, -207254.6]
+    mut yp := p[4]
+    mut yq := q[4]
+    mut k := 3
+    while k >= 0
+        yp = yp * x + p[k]
+        yq = yq * x + q[k]
+        k -= 1
+    y := yp / yq
+    if v < 0.0 then -y else y
+
+# ---------------------------------------------------------------- JPEG rebuild (std.jxl.11)
+# A JPEG recompressed into JPEG XL keeps what the pixels do not say in the `jbrd` box
+# (18181-2 9.1): the markers, Huffman tables, scan layout and the bytes between. With the
+# frame's quantized coefficients that gives the original file back, byte for byte.
+# Ported from jxl-oxide's jxl-jbr (ADR 1557); checked against libjxl's own rebuild.
+
+# The coefficients a JPEG frame keeps, for to_jpeg: per channel (Cb or X, Y, Cr or B) the
+# quantized LF on the channel's block grid, its blocks' 64 coefficients each (block
+# index * 64 + natural position), the block grid's width, the JPEG quantization table,
+# and the chroma-from-luma maps (one entry per 64 x 64 pixels).
+struct JpegCoefs
+    lf List[List[int]]
+    hf List[List[int]]
+    cbw List[int]
+    q List[List[int]]
+    cflx List[int]
+    cfly List[int]
+    bw int
+    nat List[int]
+
+fn jpeg_coefs(
+    v Vd,
+    tab VdTab,
+    hf List[HfOut],
+    ngx int,
+    gdb int,
+    cf int,
+    bx float,
+    bb float,
+    f FrameHdr,
+) Decoded ! JxlError
+    if tab.jq.len() != 3 or tab.jq.any(|q| q.len() != 64 or q.any(|x| x <= 0))
+        return bad(JxlKind.BadStream, "a JPEG frame without the JPEG's quantization tables")
+    sub := v.hs.any(|s| s != 0) or v.vs.any(|s| s != 0)
+    if not sub and (cf != 84 or bx != 0.0 or bb != 0.0)
+        return bad(JxlKind.BadStream, "a JPEG frame with chroma from luma scaled")
+    if (f.flags & 32) != 0
+        return bad(JxlKind.BadStream, "a JPEG frame with an LF frame")
+    mut planes := List[List[int]]()
+    for c in 0..3
+        planes.push(zeros(v.cbw[c] * cdiv(v.bh, 1 << v.vs[c]) * 64))
+    mut y := 0
+    while y < v.bh
+        mut x := 0
+        while x < v.bw
+            at := y * v.bw + x
+            if v.strat[at] != 0
+                return bad(JxlKind.BadStream, "a JPEG frame with a transform other than DCT8")
+            g := (y / gdb) * ngx + x / gdb
+            k := v.vb[at]
+            for c in 0..3
+                co := hf[g].coef[3 * k + c]
+                if co.len() == 64
+                    base := ((y >> v.vs[c]) * v.cbw[c] + (x >> v.hs[c])) * 64
+                    mut i := 0
+                    while i < 64
+                        planes[c][base + i] = co[i]
+                        i += 1
+            x += 1
+        y += 1
+    mut out := List[Chan]()
+    for c in 0..3
+        out.push(Chan(w: v.cbw[c], h: 0, hs: v.hs[c], vs: v.vs[c], d: v.lfq[c]))
+    for c in 0..3
+        out.push(Chan(w: v.cbw[c], h: 0, hs: 0, vs: 0, d: planes[c]))
+    for c in 0..3
+        out.push(Chan(w: 0, h: 0, hs: 0, vs: 0, d: tab.jq[c]))
+    out.push(Chan(w: cdiv(v.bw, 8), h: 0, hs: 0, vs: 0, d: v.cflx))
+    out.push(Chan(w: cdiv(v.bw, 8), h: 0, hs: 0, vs: 0, d: v.cfly))
+    out.push(Chan(w: 0, h: 0, hs: 0, vs: 0, d: tab.orders[0]))
+    Decoded(chans: out, px8: [], w: v.bw, h: v.bh, rgb: false, xyb: [])
+
+struct JbrdHuff
+    ac bool
+    id int
+    last bool
+    counts List[int]
+    values List[int]
+
+struct JbrdScan
+    ss int
+    se int
+    al int
+    ah int
+    comp List[int]
+    act List[int]
+    dct List[int]
+    resets List[int]
+    ezr_at List[int]
+    ezr_n List[int]
+
+struct Jbrd
+    gray bool
+    markers List[int]
+    app_type List[int]
+    app_len List[int]
+    com_len List[int]
+    qprec List[int]
+    qidx List[int]
+    qlast List[bool]
+    comp_id List[int]
+    comp_q List[int]
+    huff List[JbrdHuff]
+    scans List[JbrdScan]
+    dri int
+    inter_len List[int]
+    tail int
+    has_pad bool
+    pad List[int]
+    data bytes
+
+# Block indices as the jbrd box codes them: the first as is, each next one past the last.
+fn jbrd_indices(mut b Br, n int) List[int]
+    mut out := List[int]()
+    for k in 0..n
+        d := b.u32(0, 0, 3, 1, 5, 9, 28, 41)
+        out.push(if k == 0 then d else out[k - 1] + d + 1)
+    out
+
+fn read_jbrd(box bytes) Jbrd ! JxlError
+    mut b := br_at(box, 0, box.len())
+    mut j := Jbrd(
+        gray: b.flag(),
+        markers: [],
+        app_type: [],
+        app_len: [],
+        com_len: [],
+        qprec: [],
+        qidx: [],
+        qlast: [],
+        comp_id: [],
+        comp_q: [],
+        huff: [],
+        scans: [],
+        dri: 0,
+        inter_len: [],
+        tail: 0,
+        has_pad: false,
+        pad: [],
+        data: b"",
+    )
+    mut napp := 0
+    mut ncom := 0
+    mut nscan := 0
+    mut ninter := 0
+    mut dri := false
+    while j.markers.len() == 0 or j.markers[j.markers.len() - 1] != 217
+        if b.over or j.markers.len() > 1000000
+            return bad(JxlKind.Truncated, "the jbrd box ends inside its marker list")
+        mk := b.u(6) + 192
+        if mk >= 224 and mk <= 239
+            napp += 1
+        elif mk == 254
+            ncom += 1
+        elif mk == 218
+            nscan += 1
+        elif mk == 255
+            ninter += 1
+        elif mk == 221
+            dri = true
+        j.markers.push(mk)
+    for _ in 0..napp
+        j.app_type.push(b.u32(0, 0, 0, 1, 1, 2, 2, 4))
+        j.app_len.push(b.u(16) + 1)
+    for _ in 0..ncom
+        j.com_len.push(b.u(16) + 1)
+    nq := b.u(2) + 1
+    for _ in 0..nq
+        j.qprec.push(b.u(1))
+        j.qidx.push(b.u(2))
+        j.qlast.push(b.flag())
+    ct := b.u(2)
+    j.comp_id = if ct == 0 then [1] else if ct == 1 then [1, 2, 3] else if ct == 2 then [
+        82,
+        71,
+        66,
+    ] else List[int]()
+    if ct == 3
+        n := b.u(2) + 1
+        for _ in 0..n
+            j.comp_id.push(b.u(8))
+    for _ in j.comp_id
+        j.comp_q.push(b.u(2))
+    nh := b.u32(0, 4, 3, 2, 4, 10, 6, 26)
+    for _ in 0..nh
+        ac := b.flag()
+        id := b.u(2)
+        last := b.flag()
+        mut counts := List[int]()
+        mut total := 0
+        for _ in 0..17
+            c := b.u32(0, 0, 0, 1, 3, 2, 8, 0)
+            counts.push(c)
+            total += c
+        mut values := List[int]()
+        for k in 0..total
+            v := b.u32(2, 0, 2, 4, 4, 8, 8, 1)
+            if v > 255 and k + 1 < total
+                return bad(JxlKind.BadStream, "a jbrd Huffman symbol of {v}")
+            values.push(v)
+        j.huff.push(JbrdHuff(ac: ac, id: id, last: last, counts: counts, values: values))
+        if b.over
+            return bad(JxlKind.Truncated, "the jbrd box ends inside a Huffman table")
+    for _ in 0..nscan
+        n := b.u(2) + 1
+        mut sc := JbrdScan(
+            ss: b.u(6),
+            se: b.u(6),
+            al: b.u(4),
+            ah: b.u(4),
+            comp: [],
+            act: [],
+            dct: [],
+            resets: [],
+            ezr_at: [],
+            ezr_n: [],
+        )
+        for _ in 0..n
+            sc.comp.push(b.u(2))
+            sc.act.push(b.u(2))
+            sc.dct.push(b.u(2))
+        _ := b.u32(0, 0, 0, 1, 0, 2, 3, 3)
+        j.scans.push(sc)
+    if dri
+        j.dri = b.u(16)
+    for k in 0..nscan
+        nr := b.u32(0, 0, 2, 1, 4, 4, 16, 20)
+        j.scans[k].resets = jbrd_indices(mut b, nr)
+        nz := b.u32(0, 0, 2, 1, 4, 4, 16, 20)
+        mut runs := List[int]()
+        mut lens := List[int]()
+        for _ in 0..nz
+            runs.push(b.u32(0, 1, 2, 2, 4, 5, 8, 20))
+            d := b.u32(0, 0, 3, 1, 5, 9, 28, 41)
+            lens.push(if lens.len() == 0 then d else lens[lens.len() - 1] + d + 1)
+        j.scans[k].ezr_at = lens
+        j.scans[k].ezr_n = runs
+        if b.over
+            return bad(JxlKind.Truncated, "the jbrd box ends inside its scan list")
+    for _ in 0..ninter
+        j.inter_len.push(b.u(16))
+    j.tail = b.u32(0, 0, 8, 1, 16, 257, 22, 65793)
+    j.has_pad = b.flag()
+    if j.has_pad
+        n := b.u(24)
+        if n > box.len() * 8
+            return bad(JxlKind.BadStream, "jbrd padding longer than the box")
+        for _ in 0..n
+            j.pad.push(b.u(1))
+    b.pad()
+    if b.over
+        return bad(JxlKind.Truncated, "the jbrd box ends inside its header")
+    data := compress.unbrotli(box[b.pos / 8..]) else err
+        return bad(JxlKind.BadStream, "the jbrd box's data: {err}")
+    mut want := j.tail
+    for k, t in j.app_type.enumerate()
+        if t == 0
+            want += j.app_len[k]
+    for n in j.com_len
+        want += n
+    for n in j.inter_len
+        want += n
+    if data.len() != want
+        return bad(JxlKind.BadStream, "the jbrd box's data has {data.len()} bytes, not {want}")
+    j.data = data
+    j
+
+# A Huffman table as code length and code per symbol (0 length: not in the table).
+struct JHuff
+    len List[int]
+    code List[int]
+
+fn build_jhuff(h JbrdHuff) JHuff
+    mut lens := List[int]()
+    for l, c in h.counts.enumerate()
+        for _ in 0..c
+            lens.push(l)
+    if lens.len() > 0
+        lens.pop()
+    mut out := JHuff(len: zeros(256), code: zeros(256))
+    mut next := 0
+    mut prev := if lens.len() > 0 then lens[0] else 0
+    for i, l in lens.enumerate()
+        if l != prev
+            next = next << (l - prev)
+            prev = l
+        if i < h.values.len() and h.values[i] < 256
+            out.len[h.values[i]] = l
+            out.code[h.values[i]] = next
+        next += 1
+    out
+
+# The entropy-coded segment writer: bits most significant first, 0xFF followed by 0.
+struct JBits
+    out List[u8]
+    acc int
+    n int
+
+fn JBits.put(mut self, v int, len int)
+    if len == 0
+        return
+    self.acc = (self.acc << len) | (v & ((1 << len) - 1))
+    self.n += len
+    while self.n >= 8
+        byte := (self.acc >> (self.n - 8)) & 255
+        self.out.push(byte.to_u8())
+        if byte == 255
+            self.out.push(0.to_u8())
+        self.n -= 8
+        self.acc = self.acc & ((1 << self.n) - 1)
+
+fn JBits.sym(mut self, t JHuff, s int) ! JxlError
+    if s < 0 or s > 255 or t.len[s] == 0
+        return bad(JxlKind.BadStream, "a JPEG symbol {s} missing from its Huffman table")
+    self.put(t.code[s], t.len[s])
+
+# One scan's writer state (ported from jxl-oxide's ScanState).
+struct JScan
+    w JBits
+    pred List[int]
+    eobrun int
+    last_ac int
+    rbits List[int]
+    rlen List[int]
+    rst int
+    pad_pos int
+
+fn JScan.emit_eobrun(mut self, ac List[JHuff]) ! JxlError
+    if self.eobrun == 0
+        return
+    n := floor_log2(self.eobrun)
+    self.w.sym(ac[self.last_ac], n << 4)?
+    self.w.put(self.eobrun & ((1 << n) - 1), n)
+    self.eobrun = 0
+    for i, bits in self.rbits.enumerate()
+        self.w.put(bits, self.rlen[i])
+    self.rbits = []
+    self.rlen = []
+
+# Ends the segment: pending EOBs, then the padding bits the original had (ones if none).
+fn JScan.flush(mut self, ac List[JHuff], j Jbrd, mut out List[u8]) ! JxlError
+    self.emit_eobrun(ac)?
+    need := (8 - self.w.n % 8) % 8
+    if need != 0
+        mut bits := (1 << need) - 1
+        if j.has_pad
+            if self.pad_pos + need > j.pad.len()
+                return bad(JxlKind.BadStream, "the jbrd padding bits run out")
+            bits = 0
+            for i in 0..need
+                bits = bits | (j.pad[self.pad_pos + i] << i)
+            self.pad_pos += need
+        self.w.put(bits, need)
+    out.extend(self.w.out)
+    self.w = JBits(out: [], acc: 0, n: 0)
+
+fn jpeg_mag(v int) int
+    mut a := v.abs()
+    mut n := 0
+    while a > 0
+        n += 1
+        a = a >> 1
+    n
+
+fn jpeg_bits(v int, n int) int
+    if v < 0 then (v - 1) & ((1 << n) - 1) else v
+
+fn JScan.dc(mut self, ci int, dc int, t JHuff) ! JxlError
+    diff := dc - self.pred[ci]
+    self.pred[ci] = dc
+    n := jpeg_mag(diff)
+    self.w.sym(t, n)?
+    self.w.put(jpeg_bits(diff, n), n)
+
+# A block in a sequential scan, or the first pass of a progressive one (ported from
+# jxl-oxide's process_sequential and process_progressive_first).
+fn JScan.first(
+    mut self,
+    prog bool,
+    ci int,
+    dct JHuff,
+    act int,
+    acs List[JHuff],
+    dc int,
+    has_dc bool,
+    ac List[int],
+    ezr int,
+) ! JxlError
+    t := acs[act]
+    if has_dc
+        if prog
+            self.emit_eobrun(acs)?
+        self.dc(ci, dc, dct)?
+    mut i := 0
+    mut last := 0
+    while i < ac.len()
+        if ac[i] != 0
+            if prog
+                self.emit_eobrun(acs)?
+            mut run := i - last
+            while run >= 16
+                self.w.sym(t, 240)?
+                run -= 16
+            n := jpeg_mag(ac[i])
+            self.w.sym(t, (run << 4) | n)?
+            self.w.put(jpeg_bits(ac[i], n), n)
+            last = i + 1
+        i += 1
+    mut zeros_left := ac.len() - last
+    if ezr > 0
+        if prog
+            self.emit_eobrun(acs)?
+        for _ in 0..ezr
+            self.w.sym(t, 240)?
+        zeros_left -= ezr * 16
+    if not prog
+        if zeros_left > 0
+            self.w.sym(t, 0)?
+        return
+    if self.eobrun == 0
+        self.last_ac = act
+    if zeros_left > 0
+        self.eobrun += 1
+        if self.eobrun >= 32767
+            self.emit_eobrun(acs)?
+
+# A block in a progressive refinement pass (ported from process_progressive_refinement).
+fn JScan.refine(
+    mut self,
+    act int,
+    acs List[JHuff],
+    dc int,
+    has_dc bool,
+    ac List[int],
+    ezr int,
+) ! JxlError
+    t := acs[act]
+    if has_dc
+        self.emit_eobrun(acs)?
+        self.w.put(dc & 1, 1)
+    mut i := 0
+    mut start := 0
+    while i < ac.len()
+        if ac[i] == 1 or ac[i] == -1
+            self.emit_eobrun(acs)?
+            mut zr := 0
+            mut rl := 0
+            mut rb := 0
+            mut k := start
+            while k < i
+                if ac[k] == 0
+                    zr += 1
+                    if zr == 16
+                        self.w.sym(t, 240)?
+                        self.w.put(rb, rl)
+                        zr = 0
+                        rl = 0
+                else
+                    rb = (rb << 1) | (ac[k] & 1)
+                    rl += 1
+                k += 1
+            self.w.sym(t, (zr << 4) | 1)?
+            self.w.put(if ac[i] == 1 then 1 else 0, 1)
+            self.w.put(rb, rl)
+            start = i + 1
+        i += 1
+    mut left := ezr
+    if left > 0
+        self.emit_eobrun(acs)?
+    mut zr := 0
+    mut rl := 0
+    mut rb := 0
+    mut k := start
+    while k < ac.len()
+        if ac[k] == 0
+            zr += 1
+            if left > 0 and zr == 16
+                self.w.sym(t, 240)?
+                self.w.put(rb, rl)
+                zr = 0
+                rl = 0
+                left -= 1
+        else
+            rb = (rb << 1) | (ac[k] & 1)
+            rl += 1
+        k += 1
+    while left > 0
+        self.w.sym(t, 240)?
+        self.w.put(rb, rl)
+        zr = 0
+        rl = 0
+        left -= 1
+    if self.eobrun == 0
+        self.last_ac = act
+    if zr > 0 or rl > 0
+        self.eobrun += 1
+        self.rbits.push(rb)
+        self.rlen.push(rl)
+        if self.eobrun >= 32767
+            self.emit_eobrun(acs)?
+
+# The raw index of a quantization table entry for the coefficient at natural position
+# `pos` (row-major, y * 8 + x): the tables are kept transposed.
+fn jq_index(pos int) int
+    (pos % 8) * 8 + pos / 8
+
+# Integer chroma from luma on the X and B coefficients (as libjxl's JPEG rebuild, ported
+# from jxl-oxide): each adds the Y coefficient times the block's factor in 11-bit fixed point.
+fn jpeg_cfl(mut jc JpegCoefs)
+    for k in [0, 2]
+        maps := if k == 0 then jc.cflx else jc.cfly
+        mut ratio := List[int]()
+        for i in 0..64
+            ratio.push((jc.q[1][i] << 11) / jc.q[k][i])
+        mw := cdiv(jc.bw, 8)
+        nb := jc.hf[1].len() / 64
+        mut blk := 0
+        while blk < nb
+            bx := blk % jc.bw
+            by := blk / jc.bw
+            factor := maps[(by / 8) * mw + bx / 8]
+            sf := (factor << 11) / 84
+            mut pos := 1
+            while pos < 64
+                yv := jc.hf[1][blk * 64 + pos]
+                if yv != 0
+                    qs := (ratio[pos] * sf + 1024) >> 11
+                    jc.hf[k][blk * 64 + pos] = jc.hf[k][blk * 64 + pos] + ((yv * qs + 1024) >> 11)
+                pos += 1
+            blk += 1
+
+fn be16(mut o List[u8], v int)
+    o.push(((v >> 8) & 255).to_u8())
+    o.push((v & 255).to_u8())
+
+fn push_bytes(mut o List[u8], d bytes)
+    for x in d
+        o.push(x)
+
+# One scan (ported from jxl-oxide's process_scan): MCU by MCU, block by block.
+fn jpeg_scan(
+    mut o List[u8],
+    j Jbrd,
+    sc JbrdScan,
+    jc JpegCoefs,
+    jup List[int],
+    ycc bool,
+    fw int,
+    fh int,
+    prog bool,
+    rint int,
+    dcs List[JHuff],
+    acs List[JHuff],
+    off List[int],
+    mut pad_pos int,
+) ! JxlError
+    n := sc.comp.len()
+    mut hsam := List[int]()
+    mut vsam := List[int]()
+    for c in sc.comp
+        u := if c < jup.len() then jup[c] else 0
+        hsam.push([1, 2, 2, 1][u])
+        vsam.push([1, 2, 1, 2][u])
+    # MCUs per row and column as libjxl counts them: over the frame's largest sampling
+    # factors, or the component's own blocks for a scan of one component.
+    mut fhm := 1
+    mut fvm := 1
+    for u in jup
+        fhm = fhm.max([1, 2, 2, 1][u])
+        fvm = fvm.max([1, 2, 1, 2][u])
+    mut w8 := cdiv(fw, 8 * fhm)
+    mut h8 := cdiv(fh, 8 * fvm)
+    if n == 1
+        w8 = cdiv(fw * hsam[0], 8 * fhm)
+        h8 = cdiv(fh * vsam[0], 8 * fvm)
+        hsam = [1]
+        vsam = [1]
+    ss := sc.ss.max(1)
+    se := sc.se + 1
+    mut st := JScan(
+        w: JBits(out: [], acc: 0, n: 0),
+        pred: zeros(n),
+        eobrun: 0,
+        last_ac: sc.act[0],
+        rbits: [],
+        rlen: [],
+        rst: 0,
+        pad_pos: pad_pos,
+    )
+    mut reset := 0
+    mut ezr := 0
+    mut blk := 0
+    mut y8 := 0
+    while y8 < h8
+        mut x8 := 0
+        while x8 < w8
+            mcu := x8 + w8 * y8
+            if rint > 0 and mcu != 0 and mcu % rint == 0
+                st.pred = zeros(n)
+                st.flush(acs, j, mut o)?
+                o.push(255.to_u8())
+                o.push((208 + st.rst).to_u8())
+                st.rst = (st.rst + 1) % 8
+            for ci, c in sc.comp.enumerate()
+                p := if ycc then [1, 0, 2][c] else c
+                if p > 2
+                    return bad(JxlKind.BadStream, "a JPEG scan of component {c}")
+                cbw := jc.cbw[p]
+                for dy in 0..vsam[ci]
+                    for dx in 0..hsam[ci]
+                        xd := x8 * hsam[ci] + dx
+                        yd := y8 * vsam[ci] + dy
+                        bi := yd * cbw + xd
+                        if xd >= cbw or bi >= jc.lf[p].len()
+                            return bad(JxlKind.BadStream, "a JPEG block outside the frame")
+                        mut dc := 0
+                        if sc.ss == 0
+                            dc = ((jc.lf[p][bi] - off[p]).max(-2047).min(2047)) >> sc.al
+                        mut ac := List[int]()
+                        mut z := ss
+                        while z < se
+                            v := jc.hf[p][bi * 64 + jq_index(jc.nat[z])]
+                            ac.push(if v < 0 then -((-v) >> sc.al) else v >> sc.al)
+                            z += 1
+                        mut ez := 0
+                        while ezr < sc.ezr_at.len() and sc.ezr_at[ezr] < blk
+                            ezr += 1
+                        if ezr < sc.ezr_at.len() and sc.ezr_at[ezr] == blk
+                            ez = sc.ezr_n[ezr]
+                        while reset < sc.resets.len() and sc.resets[reset] < blk
+                            reset += 1
+                        if reset < sc.resets.len() and sc.resets[reset] == blk
+                            st.emit_eobrun(acs)?
+                        if not prog or sc.ah == 0
+                            st.first(
+                                prog,
+                                ci,
+                                dcs[sc.dct[ci]],
+                                sc.act[ci],
+                                acs,
+                                dc,
+                                sc.ss == 0,
+                                ac,
+                                ez,
+                            )?
+                        else
+                            st.refine(sc.act[ci], acs, dc, sc.ss == 0, ac, ez)?
+                        blk += 1
+            x8 += 1
+        y8 += 1
+    st.flush(acs, j, mut o)?
+    pad_pos = st.pad_pos
+
+## The original JPEG file of a JPEG recompressed into JPEG XL, rebuilt byte for byte from
+## the `jbrd` box and the frame's coefficients (std.jxl.11). `BadStream` when the file has
+## no `jbrd` box; `Unsupported` for a JPEG that kept an ICC profile.
+pub fn to_jpeg(data bytes) bytes ! JxlError
+    mut jb := b""
+    mut exif := b""
+    mut xmp := b""
+    mut found := false
+    if not (data.len() >= 2 and data[0].to_int() == 255 and data[1].to_int() == 10)
+        if not is_jxl(data)
+            return bad(JxlKind.NotJxl, "no JPEG XL signature")
+        mut pos := 0
+        while pos + 8 <= data.len()
+            mut size := data.u32_be(pos)
+            typ := data[pos + 4..pos + 8]
+            mut hdr := 8
+            if size == 1
+                if pos + 16 > data.len()
+                    return bad(JxlKind.Truncated, "the data ends inside a box header")
+                size = data.u32_be(pos + 8) * 4294967296 + data.u32_be(pos + 12)
+                hdr = 16
+            elif size == 0
+                size = data.len() - pos
+            if size < hdr or pos + size > data.len()
+                return bad(JxlKind.Truncated, "the data ends inside a box")
+            mut body := data[pos + hdr..pos + size]
+            mut t := typ
+            if typ == b"brob" and body.len() >= 4
+                t = body[0..4]
+                body = compress.unbrotli(body[4..]) else err
+                    return bad(JxlKind.BadStream, "a brob box: {err}")
+            if t == b"jbrd" and not found
+                jb = body
+                found = true
+            elif t == b"Exif" and exif.len() == 0 and body.len() >= 4
+                exif = body[4..]
+            elif t == b"xml " and xmp.len() == 0
+                xmp = body
+            pos += size
+    if not found
+        return bad(JxlKind.BadStream, "no jbrd box: the file holds no JPEG to rebuild")
+    j := read_jbrd(jb)?
+    h := read_head(data)?
+    m := h.meta
+    if m.xyb
+        return bad(JxlKind.BadStream, "a jbrd box with an XYB image")
+    logtab := logcount_table()
+    mut b := Br(data: h.cs, pos: h.pos, end: h.cs.len() * 8, over: false, wide: wide_samples(m))
+    mut icc := List[int]()
+    if m.icc
+        icc = decode_icc(read_icc(mut b, logtab)?)?
+    b.pad()
+    if m.preview
+        pf := read_frame_header(mut b, m, m.preview_size.w, m.preview_size.h)
+        _ := decode_frame(mut b, pf, m, logtab, List[List[List[float]]]())?
+    mut f := read_frame_header(mut b, m, h.size.w, h.size.h)
+    if f.modular or f.kind != 0
+        return bad(JxlKind.BadStream, "a jbrd box with a frame that is not a JPEG's")
+    f.jpeg = true
+    dc := decode_frame(mut b, f, m, logtab, List[List[List[float]]]())?
+    if dc.chans.len() != 12
+        return bad(JxlKind.BadStream, "a jbrd box with a frame that is not a JPEG's")
+    mut jc := JpegCoefs(
+        lf: [dc.chans[0].d, dc.chans[1].d, dc.chans[2].d],
+        hf: [dc.chans[3].d, dc.chans[4].d, dc.chans[5].d],
+        cbw: [dc.chans[0].w, dc.chans[1].w, dc.chans[2].w],
+        q: [dc.chans[6].d, dc.chans[7].d, dc.chans[8].d],
+        cflx: dc.chans[9].d,
+        cfly: List[int](),
+        bw: dc.w,
+        nat: List[int](),
+    )
+    jc.cfly = dc.chans[10].d
+    jc.nat = dc.chans[11].d
+    sub := f.jup.any(|u| u != 0)
+    if not j.gray and not sub
+        jpeg_cfl(mut jc)
+    mut off := [0, 0, 0]
+    if not f.ycc
+        off = [1024 / jc.q[0][0], 1024 / jc.q[1][0], 1024 / jc.q[2][0]]
+    jup := [f.jup[1], f.jup[0], f.jup[2]]
+    mut o := List[u8]()
+    o.push(255.to_u8())
+    o.push(216.to_u8())
+    mut prog := false
+    mut rint := 0
+    mut dcs := [JHuff(len: zeros(256), code: zeros(256))]
+    for _ in 0..3
+        dcs.push(dcs[0])
+    mut acs := dcs
+    mut app := 0
+    mut icc_k := 0
+    mut icc_pos := 0
+    mut com := 0
+    mut inter := 0
+    mut hp := 0
+    mut qp := 0
+    mut lastq := List[int]()
+    mut scan := 0
+    mut pad_pos := 0
+    nicc := j.app_type.count(|t| t == 1)
+    if nicc > 255 or h.size.w > 65535 or h.size.h > 65535
+        return bad(JxlKind.BadStream, "a jbrd box for a JPEG larger than JPEG allows")
+    # The data holds the APP payloads, then the comments, then the bytes between markers.
+    mut dpos := 0
+    mut cpos := 0
+    for k, t in j.app_type.enumerate()
+        if t == 0
+            cpos += j.app_len[k]
+    mut ipos := cpos
+    for n in j.com_len
+        ipos += n
+    for mk in j.markers
+        if mk == 192 or mk == 193 or mk == 194 or mk == 201 or mk == 202
+            prog = mk == 194 or mk == 202
+            nc := j.comp_id.len()
+            o.push(255.to_u8())
+            o.push(mk.to_u8())
+            be16(mut o, 8 + nc * 3)
+            o.push(8.to_u8())
+            be16(mut o, h.size.h)
+            be16(mut o, h.size.w)
+            o.push(nc.to_u8())
+            for k, id in j.comp_id.enumerate()
+                u := if k < 3 then jup[k] else 0
+                o.push(id.to_u8())
+                o.push([17, 34, 33, 18][u].to_u8())
+                o.push(j.comp_q[k].to_u8())
+        elif mk == 196
+            mut n := 0
+            while hp + n < j.huff.len() and not j.huff[hp + n].last
+                n += 1
+            if hp + n >= j.huff.len()
+                return bad(JxlKind.BadStream, "a jbrd DHT without its last table")
+            n += 1
+            mut len := 2
+            for k in 0..n
+                len += 16 + j.huff[hp + k].values.len()
+            o.push(255.to_u8())
+            o.push(196.to_u8())
+            be16(mut o, len)
+            for k in 0..n
+                hc := j.huff[hp + k]
+                if hc.values.len() == 0
+                    return bad(JxlKind.BadStream, "an empty jbrd Huffman table")
+                o.push((hc.id | (if hc.ac then 16 else 0)).to_u8())
+                mut cnt := hc.counts[1..]
+                mut z := 15
+                while z >= 0 and cnt[z] == 0
+                    z -= 1
+                if z >= 0
+                    cnt[z] = cnt[z] - 1
+                for c in cnt
+                    o.push(c.to_u8())
+                for v in hc.values[0..hc.values.len() - 1]
+                    o.push(v.to_u8())
+                t := build_jhuff(hc)
+                if hc.ac
+                    acs[hc.id] = t
+                else
+                    dcs[hc.id] = t
+            hp += n
+        elif mk >= 208 and mk <= 215
+            o.push(255.to_u8())
+            o.push(mk.to_u8())
+        elif mk == 217
+            o.push(255.to_u8())
+            o.push(217.to_u8())
+            push_bytes(mut o, j.data[j.data.len() - j.tail..])
+        elif mk == 218
+            if scan >= j.scans.len()
+                return bad(JxlKind.BadStream, "more jbrd SOS markers than scans")
+            sc := j.scans[scan]
+            scan += 1
+            n := sc.comp.len()
+            o.push(255.to_u8())
+            o.push(218.to_u8())
+            be16(mut o, 6 + 2 * n)
+            o.push(n.to_u8())
+            for k, c in sc.comp.enumerate()
+                if c >= j.comp_id.len()
+                    return bad(JxlKind.BadStream, "a jbrd scan of component {c}")
+                o.push(j.comp_id[c].to_u8())
+                o.push(((sc.dct[k] << 4) | sc.act[k]).to_u8())
+            o.push(sc.ss.to_u8())
+            o.push(sc.se.to_u8())
+            o.push(((sc.ah << 4) | sc.al).to_u8())
+            if not prog and (sc.ss != 0 or sc.se != 63 or sc.al != 0 or sc.ah != 0)
+                return bad(JxlKind.BadStream, "a sequential JPEG scan with progressive settings")
+            if sc.se > 63 or sc.ss > sc.se
+                return bad(JxlKind.BadStream, "a JPEG scan of coefficients {sc.ss} to {sc.se}")
+            jpeg_scan(
+                mut o,
+                j,
+                sc,
+                jc,
+                jup,
+                f.ycc,
+                f.cw,
+                f.ch,
+                prog,
+                rint,
+                dcs,
+                acs,
+                off,
+                mut pad_pos,
+            )?
+        elif mk == 219
+            mut n := 0
+            while qp + n < j.qidx.len() and not j.qlast[qp + n]
+                n += 1
+            if qp + n >= j.qidx.len()
+                return bad(JxlKind.BadStream, "a jbrd DQT without its last table")
+            n += 1
+            mut len := 2 + 65 * n
+            for k in 0..n
+                if j.qprec[qp + k] != 0
+                    len += 64
+            o.push(255.to_u8())
+            o.push(219.to_u8())
+            be16(mut o, len)
+            for k in 0..n
+                qi := j.qidx[qp + k]
+                mut ch := -1
+                for ci, q in j.comp_q.enumerate()
+                    if q == qi and ch < 0
+                        ch = ci
+                if ch >= 0 and ch < 3
+                    if f.ycc and ch <= 1
+                        ch = ch ^ 1
+                    mut vals := List[int]()
+                    for z in 0..64
+                        vals.push(jc.q[ch][jq_index(jc.nat[z])])
+                    lastq = vals
+                if lastq.len() != 64
+                    return bad(JxlKind.BadStream, "a jbrd DQT for a table no component uses")
+                prec := j.qprec[qp + k]
+                o.push((qi | (prec << 4)).to_u8())
+                for v in lastq
+                    if prec == 0
+                        o.push((v & 255).to_u8())
+                    else
+                        be16(mut o, v)
+            qp += n
+        elif mk == 221
+            o.push(255.to_u8())
+            o.push(221.to_u8())
+            be16(mut o, 4)
+            be16(mut o, j.dri)
+            rint = j.dri
+        elif mk >= 224 and mk <= 239
+            if app >= j.app_type.len()
+                return bad(JxlKind.BadStream, "more jbrd APP markers than lengths")
+            t := j.app_type[app]
+            n := j.app_len[app]
+            app += 1
+            if t == 0
+                if dpos + n > j.data.len()
+                    return bad(JxlKind.BadStream, "jbrd APP data past its end")
+                o.push(255.to_u8())
+                push_bytes(mut o, j.data[dpos..dpos + n])
+                dpos += n
+            elif t == 2 or t == 3
+                o.push(255.to_u8())
+                o.push(225.to_u8())
+                be16(mut o, n - 1)
+                head := if t == 2 then b"Exif\x00\x00" else b"http://ns.adobe.com/xap/1.0/\x00"
+                body := if t == 2 then exif else xmp
+                if body.len() + head.len() + 3 != n
+                    return bad(JxlKind.BadStream, "the Exif or XMP box does not match the jbrd box")
+                push_bytes(mut o, head)
+                push_bytes(mut o, body)
+            else
+                # ICC_PROFILE, then this marker's number and the count of them.
+                len := n - 17
+                if len < 0 or icc_pos + len > icc.len()
+                    return bad(JxlKind.BadStream, "the ICC profile does not match the jbrd box")
+                o.push(255.to_u8())
+                o.push(226.to_u8())
+                be16(mut o, n - 1)
+                push_bytes(mut o, b"ICC_PROFILE\x00")
+                icc_k += 1
+                o.push(icc_k.to_u8())
+                o.push(nicc.to_u8())
+                for k in icc_pos..icc_pos + len
+                    o.push(icc[k].to_u8())
+                icc_pos += len
+        elif mk == 254
+            if com >= j.com_len.len()
+                return bad(JxlKind.BadStream, "more jbrd COM markers than lengths")
+            n := j.com_len[com]
+            com += 1
+            o.push(255.to_u8())
+            push_bytes(mut o, j.data[cpos..cpos + n])
+            cpos += n
+        elif mk == 255
+            if inter >= j.inter_len.len()
+                return bad(JxlKind.BadStream, "more jbrd intermarker gaps than lengths")
+            n := j.inter_len[inter]
+            inter += 1
+            push_bytes(mut o, j.data[ipos..ipos + n])
+            ipos += n
+        else
+            return bad(JxlKind.BadStream, "an unknown JPEG marker {mk} in the jbrd box")
+    bytes.from_list(o)
+
+# ---- ICC profile decoding (18181-1 B.3), ported from jxl-oxide (ADR 1557)
+
+struct IccCur
+    d List[int]
+    pos int
+    end int
+
+fn IccCur.byte(mut self) int ! JxlError
+    if self.pos >= self.end
+        return bad(JxlKind.BadStream, "the ICC stream is too short")
+    v := self.d[self.pos]
+    self.pos += 1
+    v
+
+fn IccCur.varint(mut self) int ! JxlError
+    mut v := 0
+    mut shift := 0
+    while shift < 63
+        b := self.byte()?
+        v = v | ((b & 127) << shift)
+        if (b & 128) == 0
+            break
+        shift += 7
+    v
+
+fn IccCur.take(mut self, n int) List[int] ! JxlError
+    if n < 0 or self.pos + n > self.end
+        return bad(JxlKind.BadStream, "the ICC stream is too short")
+    out := self.d[self.pos..self.pos + n]
+    self.pos += n
+    out
+
+fn icc_predict(i int, size int, h List[int]) int
+    if i <= 3
+        return (size >> (8 * (3 - i))) & 255
+    if i == 8
+        return 4
+    if i >= 12 and i <= 23
+        return b"mntrRGB XYZ "[i - 12].to_int()
+    if i >= 36 and i <= 39
+        return b"acsp"[i - 36].to_int()
+    if i >= 41 and i <= 43
+        a := h[40]
+        if a == 65
+            return if i == 43 then 76 else 80
+        if a == 77
+            return [83, 70, 84][i - 41]
+        if a == 83 and i >= 42 and h[41] == 71
+            return if i == 42 then 73 else 32
+        if a == 83 and i >= 42 and h[41] == 85
+            return if i == 42 then 78 else 87
+        return 0
+    if i == 70
+        return 246
+    if i == 71
+        return 214
+    if i == 73
+        return 1
+    if i == 78
+        return 211
+    if i == 79
+        return 45
+    if i >= 80 and i <= 83
+        return h[4 + i - 80]
+    0
+
+fn icc_shuffle2(b List[int]) List[int]
+    n := b.len()
+    hgt := n / 2
+    odd := n % 2
+    mut out := List[int]()
+    for i in 0..hgt
+        out.push(b[i])
+        out.push(b[i + hgt + odd])
+    if odd != 0
+        out.push(b[hgt])
+    out
+
+fn icc_shuffle4(b List[int]) List[int]
+    n := b.len()
+    step := n / 4
+    wide := n % 4
+    mut out := List[int]()
+    for i in 0..step
+        mut base := i
+        for _ in 0..wide
+            out.push(b[base])
+            base += step + 1
+        for _ in wide..4
+            out.push(b[base])
+            base += step
+    for i in 1..wide + 1
+        out.push(b[(step + 1) * i - 1])
+    out
+
+fn be32(mut o List[int], v int)
+    for k in 0..4
+        o.push((v >> (8 * (3 - k))) & 255)
+
+fn push_str(mut o List[int], s bytes)
+    for x in s
+        o.push(x.to_int())
+
+# The ICC profile from its encoded stream (B.3): the predicted header, the tag table
+# from tag commands, then the tag data from data commands.
+fn decode_icc(st List[int]) List[int] ! JxlError
+    tags := [
+        b"rTRC",
+        b"rXYZ",
+        b"cprt",
+        b"wtpt",
+        b"bkpt",
+        b"rXYZ",
+        b"gXYZ",
+        b"bXYZ",
+        b"kXYZ",
+        b"rTRC",
+        b"gTRC",
+        b"bTRC",
+        b"kTRC",
+        b"chad",
+        b"desc",
+        b"chrm",
+        b"dmnd",
+        b"dmdd",
+        b"lumi",
+    ]
+    kinds := [b"XYZ ", b"desc", b"text", b"mluc", b"para", b"curv", b"sf32", b"gbd "]
+    mut hc := IccCur(d: st, pos: 0, end: st.len())
+    size := hc.varint()?
+    csize := hc.varint()?
+    if csize < 0 or hc.pos + csize > st.len()
+        return bad(JxlKind.BadStream, "an ICC stream with a bad command size")
+    if size > (1 << 28)
+        return bad(JxlKind.BadStream, "an ICC profile above 256 MiB")
+    mut cmd := IccCur(d: st, pos: hc.pos, end: hc.pos + csize)
+    mut dat := IccCur(d: st, pos: hc.pos + csize, end: st.len())
+    hsize := size.min(128)
+    head := dat.take(hsize)?
+    mut out := List[int]()
+    for i, e in head.enumerate()
+        out.push((icc_predict(i, size, head) + e) & 255)
+    if size <= 128
+        return out
+    v := cmd.varint()?
+    if v >= 1
+        ntags := v - 1
+        if (size - 128) / 12 < ntags
+            return bad(JxlKind.BadStream, "an ICC profile with too many tags")
+        be32(mut out, ntags)
+        mut pstart := ntags * 12 + 128
+        mut psize := 0
+        while true
+            if cmd.pos >= cmd.end
+                return out
+            c := cmd.byte()?
+            code := c & 63
+            if code == 0
+                break
+            mut tag := List[int]()
+            if code == 1
+                tag = dat.take(4)?
+            elif code <= 20
+                push_str(mut tag, tags[code - 2])
+            else
+                return bad(JxlKind.BadStream, "an ICC tag command of {code}")
+            start := if (c & 64) == 0 then pstart + psize else cmd.varint()?
+            mut fixed := false
+            for t in [b"rXYZ", b"gXYZ", b"bXYZ", b"kXYZ", b"wtpt", b"bkpt", b"lumi"]
+                mut same := true
+                for k in 0..4
+                    if t[k].to_int() != tag[k]
+                        same = false
+                fixed = fixed or same
+            tsize := if (c & 128) != 0 then cmd.varint()? else if fixed then 20 else psize
+            if start + tsize > size
+                return bad(JxlKind.BadStream, "an ICC tag past the profile's end")
+            pstart = start
+            psize = tsize
+            out.extend(tag)
+            be32(mut out, start)
+            be32(mut out, tsize)
+            if code == 2
+                push_str(mut out, b"gTRC")
+                be32(mut out, start)
+                be32(mut out, tsize)
+                push_str(mut out, b"bTRC")
+                be32(mut out, start)
+                be32(mut out, tsize)
+            elif code == 3
+                push_str(mut out, b"gXYZ")
+                be32(mut out, start + tsize)
+                be32(mut out, tsize)
+                push_str(mut out, b"bXYZ")
+                be32(mut out, start + tsize * 2)
+                be32(mut out, tsize)
+    while cmd.pos < cmd.end
+        c := cmd.byte()?
+        if c == 1
+            n := cmd.varint()?
+            out.extend(dat.take(n)?)
+        elif c == 2 or c == 3
+            n := cmd.varint()?
+            raw := dat.take(n)?
+            out.extend(if c == 2 then icc_shuffle2(raw) else icc_shuffle4(raw))
+        elif c == 4
+            flags := cmd.byte()?
+            width := (flags & 3) + 1
+            order := (flags >> 2) & 3
+            if width == 3 or order == 3
+                return bad(JxlKind.BadStream, "an ICC prediction of width 3 or order 3")
+            mut stride := width
+            if (flags & 16) != 0
+                stride = cmd.varint()?
+                if stride < width
+                    return bad(JxlKind.BadStream, "an ICC prediction stride below its width")
+            if stride * 4 >= out.len()
+                return bad(JxlKind.BadStream, "an ICC prediction stride past the start")
+            n := cmd.varint()?
+            raw := dat.take(n)?
+            bs := if width
+                == 1 then raw else if width
+                == 2 then icc_shuffle2(raw) else icc_shuffle4(raw)
+            mut i := 0
+            while i < n
+                mut prev := [0, 0, 0]
+                for j in 0..order + 1
+                    off := out.len() - stride * (j + 1)
+                    mut p := 0
+                    for k in 0..width
+                        p = (p << 8) | out[off + k]
+                    prev[j] = p
+                mask := 4294967295
+                p := if order
+                    == 0 then prev[0] else if order
+                    == 1 then (2 * prev[0] - prev[1]) & mask else (3 * (prev[0] - prev[1]) + prev[2]) & mask
+                for j in 0..width.min(n - i)
+                    out.push((bs[i + j] + (p >> (8 * (width - 1 - j)))) & 255)
+                i += width
+        elif c == 10
+            push_str(mut out, b"XYZ ")
+            be32(mut out, 0)
+            out.extend(dat.take(12)?)
+        elif c >= 16 and c <= 23
+            push_str(mut out, kinds[c - 16])
+            be32(mut out, 0)
+        else
+            return bad(JxlKind.BadStream, "an ICC data command of {c}")
+    if out.len() != size
+        return bad(JxlKind.BadStream, "an ICC profile of {out.len()} bytes, not {size}")
+    out
