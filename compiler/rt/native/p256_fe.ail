@@ -7,7 +7,7 @@
 ## form for R = 2^256 (#2428). Every function is straight-line: carries and borrows come from bit
 ## operations, and the final subtractions select by masks, so nothing branches or indexes on a value and
 ## the secret-key side (p256_sign.ail) stays constant time. An element is 32 bytes; results may be written
-## over an operand.
+## over an operand. The `p2n_` functions do the same modulo the group order n, for a signature's scalars.
 
 ## R^2 mod p, which `p2w_to` multiplies by; the words of p.
 P2W_RR0 := 3
@@ -633,3 +633,587 @@ fn p2w_sub(d int, a int, b int)
     c35 := w32.bit_and(cc30).bit_or(w32.bit_or(cc30).bit_and(w34.bit_xor(-1))).shr(63).bit_and(1)
     cc36 := c33 + c35
     store64(d + 24, w34)
+
+## The order n of the base point: R^2 mod n, -1/n mod 2^64 and the words of n, for the signature's
+## scalar arithmetic (`p2n_mul`, `p2n_add`).
+P2N_RR0 := -8996981949549908318
+P2N_RR1 := 5087230966250696614
+P2N_RR2 := 2901921493521525849
+P2N_RR3 := 7413256579398063648
+P2N_NINV := -3687945983376704433
+P2N_P0 := -884452912994769583
+P2N_P1 := -4834901526196019580
+P2N_P2 := -1
+P2N_P3 := -4294967296
+
+## `d = a * b / 2^256 mod n` for `a, b < n` (CIOS).
+fn p2n_mul(d int, a int, b int)
+    a0 := load64(a + 0)
+    a1 := load64(a + 8)
+    a2 := load64(a + 16)
+    a3 := load64(a + 24)
+    b0 := load64(b + 0)
+    b1 := load64(b + 8)
+    b2 := load64(b + 16)
+    b3 := load64(b + 24)
+    q0 := P2N_P0
+    q1 := P2N_P1
+    q2 := P2N_P2
+    q3 := P2N_P3
+    lo1 := a0 * b0
+    hi2 := mulhi_u64(a0, b0)
+    lo3 := a1 * b0
+    hi4 := mulhi_u64(a1, b0)
+    s5 := lo3 + hi2
+    k6 := hi4 + lo3.bit_and(hi2).bit_or(lo3.bit_or(hi2).bit_and(s5.bit_xor(-1))).shr(63).bit_and(1)
+    lo7 := a2 * b0
+    hi8 := mulhi_u64(a2, b0)
+    s9 := lo7 + k6
+    k10 := hi8 + lo7.bit_and(k6).bit_or(lo7.bit_or(k6).bit_and(s9.bit_xor(-1))).shr(63).bit_and(1)
+    lo11 := a3 * b0
+    hi12 := mulhi_u64(a3, b0)
+    s13 := lo11 + k10
+    k14 := hi12 + lo11
+        .bit_and(k10)
+        .bit_or(lo11.bit_or(k10).bit_and(s13.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    w15 := 0 + k14
+    c16 := 0.bit_and(k14).bit_or(0.bit_or(k14).bit_and(w15.bit_xor(-1))).shr(63).bit_and(1)
+    m17 := lo1 * P2N_NINV
+    lo18 := m17 * q0
+    hi19 := mulhi_u64(m17, q0)
+    s20 := lo18 + lo1
+    k21 := hi19 + lo18
+        .bit_and(lo1)
+        .bit_or(lo18.bit_or(lo1).bit_and(s20.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo22 := m17 * q1
+    hi23 := mulhi_u64(m17, q1)
+    s24 := lo22 + s5
+    k25 := hi23 + lo22
+        .bit_and(s5)
+        .bit_or(lo22.bit_or(s5).bit_and(s24.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s26 := s24 + k21
+    k27 := k25 + s24
+        .bit_and(k21)
+        .bit_or(s24.bit_or(k21).bit_and(s26.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo28 := m17 * q2
+    hi29 := mulhi_u64(m17, q2)
+    s30 := lo28 + s9
+    k31 := hi29 + lo28
+        .bit_and(s9)
+        .bit_or(lo28.bit_or(s9).bit_and(s30.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s32 := s30 + k27
+    k33 := k31 + s30
+        .bit_and(k27)
+        .bit_or(s30.bit_or(k27).bit_and(s32.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo34 := m17 * q3
+    hi35 := mulhi_u64(m17, q3)
+    s36 := lo34 + s13
+    k37 := hi35 + lo34
+        .bit_and(s13)
+        .bit_or(lo34.bit_or(s13).bit_and(s36.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s38 := s36 + k33
+    k39 := k37 + s36
+        .bit_and(k33)
+        .bit_or(s36.bit_or(k33).bit_and(s38.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    w40 := w15 + k39
+    c41 := w15.bit_and(k39).bit_or(w15.bit_or(k39).bit_and(w40.bit_xor(-1))).shr(63).bit_and(1)
+    u42 := c16 + c41
+    lo43 := a0 * b1
+    hi44 := mulhi_u64(a0, b1)
+    s45 := lo43 + s26
+    k46 := hi44 + lo43
+        .bit_and(s26)
+        .bit_or(lo43.bit_or(s26).bit_and(s45.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo47 := a1 * b1
+    hi48 := mulhi_u64(a1, b1)
+    s49 := lo47 + s32
+    k50 := hi48 + lo47
+        .bit_and(s32)
+        .bit_or(lo47.bit_or(s32).bit_and(s49.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s51 := s49 + k46
+    k52 := k50 + s49
+        .bit_and(k46)
+        .bit_or(s49.bit_or(k46).bit_and(s51.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo53 := a2 * b1
+    hi54 := mulhi_u64(a2, b1)
+    s55 := lo53 + s38
+    k56 := hi54 + lo53
+        .bit_and(s38)
+        .bit_or(lo53.bit_or(s38).bit_and(s55.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s57 := s55 + k52
+    k58 := k56 + s55
+        .bit_and(k52)
+        .bit_or(s55.bit_or(k52).bit_and(s57.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo59 := a3 * b1
+    hi60 := mulhi_u64(a3, b1)
+    s61 := lo59 + w40
+    k62 := hi60 + lo59
+        .bit_and(w40)
+        .bit_or(lo59.bit_or(w40).bit_and(s61.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s63 := s61 + k58
+    k64 := k62 + s61
+        .bit_and(k58)
+        .bit_or(s61.bit_or(k58).bit_and(s63.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    w65 := u42 + k64
+    c66 := u42.bit_and(k64).bit_or(u42.bit_or(k64).bit_and(w65.bit_xor(-1))).shr(63).bit_and(1)
+    m67 := s45 * P2N_NINV
+    lo68 := m67 * q0
+    hi69 := mulhi_u64(m67, q0)
+    s70 := lo68 + s45
+    k71 := hi69 + lo68
+        .bit_and(s45)
+        .bit_or(lo68.bit_or(s45).bit_and(s70.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo72 := m67 * q1
+    hi73 := mulhi_u64(m67, q1)
+    s74 := lo72 + s51
+    k75 := hi73 + lo72
+        .bit_and(s51)
+        .bit_or(lo72.bit_or(s51).bit_and(s74.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s76 := s74 + k71
+    k77 := k75 + s74
+        .bit_and(k71)
+        .bit_or(s74.bit_or(k71).bit_and(s76.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo78 := m67 * q2
+    hi79 := mulhi_u64(m67, q2)
+    s80 := lo78 + s57
+    k81 := hi79 + lo78
+        .bit_and(s57)
+        .bit_or(lo78.bit_or(s57).bit_and(s80.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s82 := s80 + k77
+    k83 := k81 + s80
+        .bit_and(k77)
+        .bit_or(s80.bit_or(k77).bit_and(s82.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo84 := m67 * q3
+    hi85 := mulhi_u64(m67, q3)
+    s86 := lo84 + s63
+    k87 := hi85 + lo84
+        .bit_and(s63)
+        .bit_or(lo84.bit_or(s63).bit_and(s86.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s88 := s86 + k83
+    k89 := k87 + s86
+        .bit_and(k83)
+        .bit_or(s86.bit_or(k83).bit_and(s88.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    w90 := w65 + k89
+    c91 := w65.bit_and(k89).bit_or(w65.bit_or(k89).bit_and(w90.bit_xor(-1))).shr(63).bit_and(1)
+    u92 := c66 + c91
+    lo93 := a0 * b2
+    hi94 := mulhi_u64(a0, b2)
+    s95 := lo93 + s76
+    k96 := hi94 + lo93
+        .bit_and(s76)
+        .bit_or(lo93.bit_or(s76).bit_and(s95.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo97 := a1 * b2
+    hi98 := mulhi_u64(a1, b2)
+    s99 := lo97 + s82
+    k100 := hi98 + lo97
+        .bit_and(s82)
+        .bit_or(lo97.bit_or(s82).bit_and(s99.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s101 := s99 + k96
+    k102 := k100 + s99
+        .bit_and(k96)
+        .bit_or(s99.bit_or(k96).bit_and(s101.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo103 := a2 * b2
+    hi104 := mulhi_u64(a2, b2)
+    s105 := lo103 + s88
+    k106 := hi104 + lo103
+        .bit_and(s88)
+        .bit_or(lo103.bit_or(s88).bit_and(s105.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s107 := s105 + k102
+    k108 := k106 + s105
+        .bit_and(k102)
+        .bit_or(s105.bit_or(k102).bit_and(s107.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo109 := a3 * b2
+    hi110 := mulhi_u64(a3, b2)
+    s111 := lo109 + w90
+    k112 := hi110 + lo109
+        .bit_and(w90)
+        .bit_or(lo109.bit_or(w90).bit_and(s111.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s113 := s111 + k108
+    k114 := k112 + s111
+        .bit_and(k108)
+        .bit_or(s111.bit_or(k108).bit_and(s113.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    w115 := u92 + k114
+    c116 := u92.bit_and(k114).bit_or(u92.bit_or(k114).bit_and(w115.bit_xor(-1))).shr(63).bit_and(1)
+    m117 := s95 * P2N_NINV
+    lo118 := m117 * q0
+    hi119 := mulhi_u64(m117, q0)
+    s120 := lo118 + s95
+    k121 := hi119 + lo118
+        .bit_and(s95)
+        .bit_or(lo118.bit_or(s95).bit_and(s120.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo122 := m117 * q1
+    hi123 := mulhi_u64(m117, q1)
+    s124 := lo122 + s101
+    k125 := hi123 + lo122
+        .bit_and(s101)
+        .bit_or(lo122.bit_or(s101).bit_and(s124.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s126 := s124 + k121
+    k127 := k125 + s124
+        .bit_and(k121)
+        .bit_or(s124.bit_or(k121).bit_and(s126.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo128 := m117 * q2
+    hi129 := mulhi_u64(m117, q2)
+    s130 := lo128 + s107
+    k131 := hi129 + lo128
+        .bit_and(s107)
+        .bit_or(lo128.bit_or(s107).bit_and(s130.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s132 := s130 + k127
+    k133 := k131 + s130
+        .bit_and(k127)
+        .bit_or(s130.bit_or(k127).bit_and(s132.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo134 := m117 * q3
+    hi135 := mulhi_u64(m117, q3)
+    s136 := lo134 + s113
+    k137 := hi135 + lo134
+        .bit_and(s113)
+        .bit_or(lo134.bit_or(s113).bit_and(s136.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s138 := s136 + k133
+    k139 := k137 + s136
+        .bit_and(k133)
+        .bit_or(s136.bit_or(k133).bit_and(s138.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    w140 := w115 + k139
+    c141 := w115
+        .bit_and(k139)
+        .bit_or(w115.bit_or(k139).bit_and(w140.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    u142 := c116 + c141
+    lo143 := a0 * b3
+    hi144 := mulhi_u64(a0, b3)
+    s145 := lo143 + s126
+    k146 := hi144 + lo143
+        .bit_and(s126)
+        .bit_or(lo143.bit_or(s126).bit_and(s145.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo147 := a1 * b3
+    hi148 := mulhi_u64(a1, b3)
+    s149 := lo147 + s132
+    k150 := hi148 + lo147
+        .bit_and(s132)
+        .bit_or(lo147.bit_or(s132).bit_and(s149.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s151 := s149 + k146
+    k152 := k150 + s149
+        .bit_and(k146)
+        .bit_or(s149.bit_or(k146).bit_and(s151.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo153 := a2 * b3
+    hi154 := mulhi_u64(a2, b3)
+    s155 := lo153 + s138
+    k156 := hi154 + lo153
+        .bit_and(s138)
+        .bit_or(lo153.bit_or(s138).bit_and(s155.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s157 := s155 + k152
+    k158 := k156 + s155
+        .bit_and(k152)
+        .bit_or(s155.bit_or(k152).bit_and(s157.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo159 := a3 * b3
+    hi160 := mulhi_u64(a3, b3)
+    s161 := lo159 + w140
+    k162 := hi160 + lo159
+        .bit_and(w140)
+        .bit_or(lo159.bit_or(w140).bit_and(s161.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s163 := s161 + k158
+    k164 := k162 + s161
+        .bit_and(k158)
+        .bit_or(s161.bit_or(k158).bit_and(s163.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    w165 := u142 + k164
+    c166 := u142
+        .bit_and(k164)
+        .bit_or(u142.bit_or(k164).bit_and(w165.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    m167 := s145 * P2N_NINV
+    lo168 := m167 * q0
+    hi169 := mulhi_u64(m167, q0)
+    s170 := lo168 + s145
+    k171 := hi169 + lo168
+        .bit_and(s145)
+        .bit_or(lo168.bit_or(s145).bit_and(s170.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo172 := m167 * q1
+    hi173 := mulhi_u64(m167, q1)
+    s174 := lo172 + s151
+    k175 := hi173 + lo172
+        .bit_and(s151)
+        .bit_or(lo172.bit_or(s151).bit_and(s174.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s176 := s174 + k171
+    k177 := k175 + s174
+        .bit_and(k171)
+        .bit_or(s174.bit_or(k171).bit_and(s176.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo178 := m167 * q2
+    hi179 := mulhi_u64(m167, q2)
+    s180 := lo178 + s157
+    k181 := hi179 + lo178
+        .bit_and(s157)
+        .bit_or(lo178.bit_or(s157).bit_and(s180.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s182 := s180 + k177
+    k183 := k181 + s180
+        .bit_and(k177)
+        .bit_or(s180.bit_or(k177).bit_and(s182.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    lo184 := m167 * q3
+    hi185 := mulhi_u64(m167, q3)
+    s186 := lo184 + s163
+    k187 := hi185 + lo184
+        .bit_and(s163)
+        .bit_or(lo184.bit_or(s163).bit_and(s186.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    s188 := s186 + k183
+    k189 := k187 + s186
+        .bit_and(k183)
+        .bit_or(s186.bit_or(k183).bit_and(s188.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    w190 := w165 + k189
+    c191 := w165
+        .bit_and(k189)
+        .bit_or(w165.bit_or(k189).bit_and(w190.bit_xor(-1)))
+        .shr(63)
+        .bit_and(1)
+    u192 := c166 + c191
+    x193 := s176 - q0
+    y194 := x193 - 0
+    bw195 := s176
+        .bit_xor(-1)
+        .bit_and(q0)
+        .bit_or(s176.bit_xor(q0).bit_xor(-1).bit_and(x193))
+        .shr(63)
+        .bit_and(1)
+        + x193
+            .bit_xor(-1)
+            .bit_and(0)
+            .bit_or(x193.bit_xor(0).bit_xor(-1).bit_and(y194))
+            .shr(63)
+            .bit_and(1)
+    x196 := s182 - q1
+    y197 := x196 - bw195
+    bw198 := s182
+        .bit_xor(-1)
+        .bit_and(q1)
+        .bit_or(s182.bit_xor(q1).bit_xor(-1).bit_and(x196))
+        .shr(63)
+        .bit_and(1)
+        + x196
+            .bit_xor(-1)
+            .bit_and(bw195)
+            .bit_or(x196.bit_xor(bw195).bit_xor(-1).bit_and(y197))
+            .shr(63)
+            .bit_and(1)
+    x199 := s188 - q2
+    y200 := x199 - bw198
+    bw201 := s188
+        .bit_xor(-1)
+        .bit_and(q2)
+        .bit_or(s188.bit_xor(q2).bit_xor(-1).bit_and(x199))
+        .shr(63)
+        .bit_and(1)
+        + x199
+            .bit_xor(-1)
+            .bit_and(bw198)
+            .bit_or(x199.bit_xor(bw198).bit_xor(-1).bit_and(y200))
+            .shr(63)
+            .bit_and(1)
+    x202 := w190 - q3
+    y203 := x202 - bw201
+    bw204 := w190
+        .bit_xor(-1)
+        .bit_and(q3)
+        .bit_or(w190.bit_xor(q3).bit_xor(-1).bit_and(x202))
+        .shr(63)
+        .bit_and(1)
+        + x202
+            .bit_xor(-1)
+            .bit_and(bw201)
+            .bit_or(x202.bit_xor(bw201).bit_xor(-1).bit_and(y203))
+            .shr(63)
+            .bit_and(1)
+    keep := 0 - u192.bit_or(1 - bw204)
+    store64(d + 0, s176.bit_xor(keep.bit_and(s176.bit_xor(y194))))
+    store64(d + 8, s182.bit_xor(keep.bit_and(s182.bit_xor(y197))))
+    store64(d + 16, s188.bit_xor(keep.bit_and(s188.bit_xor(y200))))
+    store64(d + 24, w190.bit_xor(keep.bit_and(w190.bit_xor(y203))))
+
+## `d = a + b mod n` for `a, b < n`.
+fn p2n_add(d int, a int, b int)
+    a0 := load64(a + 0)
+    b0 := load64(b + 0)
+    a1 := load64(a + 8)
+    b1 := load64(b + 8)
+    a2 := load64(a + 16)
+    b2 := load64(b + 16)
+    a3 := load64(a + 24)
+    b3 := load64(b + 24)
+    w1 := a0 + b0
+    c2 := a0.bit_and(b0).bit_or(a0.bit_or(b0).bit_and(w1.bit_xor(-1))).shr(63).bit_and(1)
+    w3 := w1 + 0
+    c4 := w1.bit_and(0).bit_or(w1.bit_or(0).bit_and(w3.bit_xor(-1))).shr(63).bit_and(1)
+    cc5 := c2 + c4
+    w6 := a1 + b1
+    c7 := a1.bit_and(b1).bit_or(a1.bit_or(b1).bit_and(w6.bit_xor(-1))).shr(63).bit_and(1)
+    w8 := w6 + cc5
+    c9 := w6.bit_and(cc5).bit_or(w6.bit_or(cc5).bit_and(w8.bit_xor(-1))).shr(63).bit_and(1)
+    cc10 := c7 + c9
+    w11 := a2 + b2
+    c12 := a2.bit_and(b2).bit_or(a2.bit_or(b2).bit_and(w11.bit_xor(-1))).shr(63).bit_and(1)
+    w13 := w11 + cc10
+    c14 := w11.bit_and(cc10).bit_or(w11.bit_or(cc10).bit_and(w13.bit_xor(-1))).shr(63).bit_and(1)
+    cc15 := c12 + c14
+    w16 := a3 + b3
+    c17 := a3.bit_and(b3).bit_or(a3.bit_or(b3).bit_and(w16.bit_xor(-1))).shr(63).bit_and(1)
+    w18 := w16 + cc15
+    c19 := w16.bit_and(cc15).bit_or(w16.bit_or(cc15).bit_and(w18.bit_xor(-1))).shr(63).bit_and(1)
+    cc20 := c17 + c19
+    x21 := w3 - P2N_P0
+    y22 := x21 - 0
+    bw23 := w3
+        .bit_xor(-1)
+        .bit_and(P2N_P0)
+        .bit_or(w3.bit_xor(P2N_P0).bit_xor(-1).bit_and(x21))
+        .shr(63)
+        .bit_and(1)
+        + x21
+            .bit_xor(-1)
+            .bit_and(0)
+            .bit_or(x21.bit_xor(0).bit_xor(-1).bit_and(y22))
+            .shr(63)
+            .bit_and(1)
+    x24 := w8 - P2N_P1
+    y25 := x24 - bw23
+    bw26 := w8
+        .bit_xor(-1)
+        .bit_and(P2N_P1)
+        .bit_or(w8.bit_xor(P2N_P1).bit_xor(-1).bit_and(x24))
+        .shr(63)
+        .bit_and(1)
+        + x24
+            .bit_xor(-1)
+            .bit_and(bw23)
+            .bit_or(x24.bit_xor(bw23).bit_xor(-1).bit_and(y25))
+            .shr(63)
+            .bit_and(1)
+    x27 := w13 - P2N_P2
+    y28 := x27 - bw26
+    bw29 := w13
+        .bit_xor(-1)
+        .bit_and(P2N_P2)
+        .bit_or(w13.bit_xor(P2N_P2).bit_xor(-1).bit_and(x27))
+        .shr(63)
+        .bit_and(1)
+        + x27
+            .bit_xor(-1)
+            .bit_and(bw26)
+            .bit_or(x27.bit_xor(bw26).bit_xor(-1).bit_and(y28))
+            .shr(63)
+            .bit_and(1)
+    x30 := w18 - P2N_P3
+    y31 := x30 - bw29
+    bw32 := w18
+        .bit_xor(-1)
+        .bit_and(P2N_P3)
+        .bit_or(w18.bit_xor(P2N_P3).bit_xor(-1).bit_and(x30))
+        .shr(63)
+        .bit_and(1)
+        + x30
+            .bit_xor(-1)
+            .bit_and(bw29)
+            .bit_or(x30.bit_xor(bw29).bit_xor(-1).bit_and(y31))
+            .shr(63)
+            .bit_and(1)
+    keep := 0 - cc20.bit_or(1 - bw32)
+    store64(d + 0, w3.bit_xor(keep.bit_and(w3.bit_xor(y22))))
+    store64(d + 8, w8.bit_xor(keep.bit_and(w8.bit_xor(y25))))
+    store64(d + 16, w13.bit_xor(keep.bit_and(w13.bit_xor(y28))))
+    store64(d + 24, w18.bit_xor(keep.bit_and(w18.bit_xor(y31))))

@@ -250,8 +250,8 @@ fn ecdsa_p256_sign_raw(out int, sp int, m int, mn int)
     p2_hmac_step(kk, vv, -1, 0, 0, buf, vv)
     p2_hmac_step(kk, vv, 1, sp, zb, buf, kk)
     p2_hmac_step(kk, vv, -1, 0, 0, buf, vv)
-    f := p2_field()
-    nm := mont_new(n)
+    # `p2_mul_base` runs on four words and does not read the list field.
+    f := List[List[int]]()
     x := tbig_from_be(sp, 32, P2_K)
     while true
         p2_hmac_step(kk, vv, -1, 0, 0, buf, vv)
@@ -262,10 +262,8 @@ fn ecdsa_p256_sign_raw(out int, sp int, m int, mn int)
             if tbig_cmp(r, n) >= 0
                 r = tbig_sub(r, n)
             if not tbig_is_zero(r)
-                kinv := p2_inv(nm, p2_to(nm, kv))
-                rx := p2_mul(nm, p2_to(nm, r), p2_to(nm, x))
-                sum := p2_add(nm, p2_to(nm, z), rx)
-                s := p2_from(nm, p2_mul(nm, kinv, sum))
+                # The four-word scalar arithmetic of p256_fast.ail (#2428), the same steps as on `mont_new(n)`.
+                s := p2n_sign_s(kv, r, x, z)
                 if not tbig_is_zero(s)
                     tbig_to_be(r, out, 32)
                     tbig_to_be(s, out + 32, 32)

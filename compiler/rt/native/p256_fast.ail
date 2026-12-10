@@ -155,6 +155,16 @@ fn p2w_point_add(c int, r int, p int, q int)
     p2w_copy(r + 32, y3)
     p2w_copy(r + 64, z3)
 
+## The word of a public exponent (four words, least significant first) that holds bit `i`.
+fn p2_word(i int, w0 int, w1 int, w2 int, w3 int) int
+    if i >= 192
+        return w3
+    if i >= 128
+        return w2
+    if i >= 64
+        return w1
+    w0
+
 ## `d = a^(p-2)`, the inverse of `a != 0` (the exponent is public).
 fn p2w_inv(c int, d int, a int)
     e := p2w_el(c, P2W_T + 10)
@@ -219,3 +229,46 @@ fn p2w_mul_pt(s List[int], px List[int], py List[int]) List[List[int]]
     p2w_mul(y, r0 + 32, zi)
     p2w_mul(y, y, one)
     [p2w_unpack(x), p2w_unpack(y)]
+
+## The plain `x < n` (limbs) at `d` in the Montgomery form modulo n.
+fn p2n_to(d int, x List[int])
+    rr := alloc_raw(32, KIND_BYTES)
+    store64(rr, P2N_RR0)
+    store64(rr + 8, P2N_RR1)
+    store64(rr + 16, P2N_RR2)
+    store64(rr + 24, P2N_RR3)
+    p2w_pack(d, x)
+    p2n_mul(d, d, rr)
+
+## The signature's `s = (z + r * x) / k mod n` for the plain `k, r, x, z < n` (limbs), as plain limbs: the
+## scalar side of `ecdsa_p256_sign_raw` on four words (#2428). The inverse is `k^(n-2)`, whose exponent is
+## public, so the steps do not depend on `k`.
+fn p2n_sign_s(k List[int], r List[int], x List[int], z List[int]) List[int]
+    c := alloc_raw(32 * 6, KIND_BYTES)
+    kk := c
+    rm := c + 32
+    xm := c + 64
+    zm := c + 96
+    e := c + 128
+    one := c + 160
+    p2n_to(kk, k)
+    p2n_to(rm, r)
+    p2n_to(xm, x)
+    p2n_to(zm, z)
+    # e = k^(n-2): 1 in Montgomery form is R mod n, from the plain 1.
+    for j in 0..4
+        store64(one + 8 * j, 0)
+    store64(one, 1)
+    p2n_to(e, tbig_one(P2_K))
+    mut i := 255
+    while i >= 0
+        p2n_mul(e, e, e)
+        w := p2_word(i, P2N_P0 - 2, P2N_P1, P2N_P2, P2N_P3)
+        if w.shr(i % 64).bit_and(1) != 0
+            p2n_mul(e, e, kk)
+        i -= 1
+    p2n_mul(rm, rm, xm)
+    p2n_add(zm, zm, rm)
+    p2n_mul(e, e, zm)
+    p2n_mul(e, e, one)
+    p2w_unpack(e)
