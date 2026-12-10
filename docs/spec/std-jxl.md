@@ -58,7 +58,7 @@ every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl w
 grey with alpha, 16-bit, palettes, several groups, a container file, an animation and text with patches. *(ADR 1546)*
 
 **std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines on an upsampled frame, splines or
-noise on a frame that is not XYB, an extra channel upsampled apart from the colour in a reference frame or with patches, chroma subsampling with extra channels, an XYB image with an unknown transfer, a
+noise on a frame that is not XYB, an extra channel upsampled apart from the colour in a reference frame or with patches, an XYB image with an unknown transfer, a
 custom opsin matrix on an XYB image, patches on integer samples (lossless
 frames and extra channels) with a mode other than replace and add, patches with blend modes other than replace, add and multiply, a
 subsampled extra channel, a restoration filter on a modular frame that is not XYB, blend modes 5 and up, and a delta palette entry with a negative index or the self-correcting predictor. *(ADRs 1546, 1557)*
@@ -100,7 +100,8 @@ the X and B quantization scales and chroma from luma do not apply when a channel
 (4:2:0, 4:2:2, 4:4:0, from the frame header's per-channel modes, the block grid rounded up to whole subsampled blocks)
 has no LF smoothing, and the subsampled planes are upsampled vertically then horizontally, each new sample 3/4 of the
 nearer and 1/4 of the farther source sample with the edge sample repeating. The planes are Cb, Y, Cr; RGB is the
-JPEG (JFIF) matrix with 128/255 added to Y, in the image's own colour space. Every sample is within 1 of libjxl's.
+JPEG (JFIF) matrix with 128/255 added to Y, in the image's own colour space. An extra channel beside subsampled
+chroma (libjxl's JPEG with an alpha channel) decodes at the full frame size. Every sample is within 1 of libjxl's.
 std.jxl.11 rebuilds the original JPEG file. *(ADR 1546)*
 
 **std.jxl.11** — *(experimental)* `to_jpeg(data bytes) bytes ! JxlError` gives back, byte for byte, the original JPEG

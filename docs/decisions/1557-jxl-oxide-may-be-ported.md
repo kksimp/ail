@@ -62,6 +62,10 @@ credited in `NOTICE`. libjxl stays the oracle only: every ported feature is test
   DCT4x8 parameter positions puts them 34 to 134 levels off, so the tests pin the layout. This also fixed the table
   order: the bitstream gives DCT4x8 and AFV before the large DCTs, which mode-6 and mode-7 tables past the ninth had
   read in the wrong place.
+- **Chroma subsampling with extra channels** (std.jxl.10): no port needed. libjxl's encoder writes a JPEG with an
+  alpha channel (`JxlEncoderAddJPEGFrame`, then `JxlEncoderSetExtraChannelBuffer`), and the extra channel, coded at the
+  full frame size, decoded within 1 once the `Unsupported` check was taken out (4 files, `tools/jxl/jpeg_fixtures.py
+  --alpha`).
 
 ## Rejected alternatives
 
