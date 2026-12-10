@@ -614,8 +614,39 @@ fn use_names(lines List[str]) List[UseMod]
         out.push(UseMod(name: name, path: segs.join("/")))
     out
 
-## The tests of the modules `lines` imports from directories under `dir`.
-fn module_tests(lines List[str], dir str) ModFiles
+## The module directories of the package at `base`, below `rel` (mod.use.1): each directory under it with a `.ail`
+## file, as a path like `a/b`. A hidden directory, another package (its own `ail.pkg`) and a directory of
+## programs (a file with `fn main`) are no module of this one, and nothing below them is looked at.
+fn package_modules(base str, rel str, depth int) List[str]
+    mut out := List[str]()
+    if depth > 8
+        return out
+    at := if rel.is_empty() then base else "{base}/{rel}"
+    for n in (fs.list_dir(at) else []).sorted()
+        if n.starts_with(".")
+            continue
+        sub := if rel.is_empty() then n else "{rel}/{n}"
+        m := fs.metadata("{base}/{sub}") else continue
+        if not m.is_dir or fs.exists("{base}/{sub}/ail.pkg")
+            continue
+        mut has_ail := false
+        mut has_main := false
+        for f in fs.list_dir("{base}/{sub}") else []
+            if f.ends_with(".ail")
+                has_ail = true
+                for l in (fs.read_text("{base}/{sub}/{f}") else "").lines()
+                    if l.starts_with("fn main(")
+                        has_main = true
+        if has_main
+            continue
+        if has_ail
+            out.push(sub)
+        out.extend(package_modules(base, sub, depth + 1))
+    out
+
+## The tests of the modules `lines` imports from directories under `dir`. With `whole`, a package directory
+## under test (test.run.1), every other module of the package too, after the imported ones, as `a.b`.
+fn module_tests(lines List[str], dir str, whole bool) ModFiles
     mut out := ModFiles(
         fixtures: Map[str, List[Fixture]](),
         tests: [],
@@ -631,7 +662,17 @@ fn module_tests(lines List[str], dir str) ModFiles
     for u in queue
         seen.add(u.path)
     mut qi := 0
-    while qi < queue.len()
+    mut swept := not whole
+    while qi < queue.len() or not swept
+        if qi == queue.len()
+            # Every module the package has that no import reached, in path order.
+            swept = true
+            for p in package_modules(base, "", 0)
+                if not seen.contains(p)
+                    seen.add(p)
+                    segs := p.split("/")
+                    queue.push(UseMod(name: segs[segs.len() - 1], path: p))
+            continue
         u := queue[qi]
         qi += 1
         direct := qi <= ndirect
@@ -5065,7 +5106,12 @@ fn main() !
     if not doc_note.is_empty()
         verdicts.push(plain("doc examples", "skip", doc_note))
     dir := path.dir(file)
-    mut mf := module_tests(lines, dir)
+    # test.run.1: `ail test DIR` of a package directory runs the tests of every module of the package.
+    mut mf := module_tests(
+        lines,
+        dir,
+        files[0] != file and fs.exists(path.join(files[0], "ail.pkg")),
+    )
     if contracts or not fuzz.is_empty()
         mf = ModFiles(
             fixtures: Map[str, List[Fixture]](),
