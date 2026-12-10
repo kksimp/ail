@@ -127,6 +127,37 @@ Rejected for slice B:
 - **The parked block's address as the event's data:** the kernel would hold the only reference while the block sits
   in no list, and the collector can't see kernel memory.
 
+## Amendment 2026-12-09: waiters take turns, and a parked waiter is not a blocked thread (kksimp/ail#2495)
+
+A keep-alive server with one task per connection and one short `with` on a shared `Mutex` per request
+(kksimp/ail#2495; 400 connections, 2 workers on 2 cores, `h2load --h1` on 2 others) served some connections thousands
+of requests a second and others none, with requests waiting up to 4 s, and its pool grew to 63 threads. Three causes:
+
+1. **A parked waiter still counted as a blocked thread.** `mutex_enter`, the channel waits, `wait` and parallel
+   loops call `wait_enter` before `prog_wait`, which tells the pool a thread is blocked and starts another while
+   tasks are queued. When the task then parked, its worker went on running tasks while still counted as blocked.
+   `park_futex` now takes the count back while the task is parked (`wait_park`).
+2. **Words came last and newest first.** `park_take` resumed a worker's descriptor-ready tasks before any task whose
+   word changed, and a busy server always has some, so a task waiting for a released mutex waited behind them for
+   seconds; among the word waiters the newest went first. The word list is now oldest first (`PW_WTAIL`), and a
+   worker looks at it at least every 50 µs (`PARK_WORDS_NS`) while descriptors are ready.
+3. **A lone waiter held its thread.** A task waiting on a word with nothing else parked on its worker slept on the
+   thread, and the pool started another thread for the queued tasks; it now parks while tasks are queued.
+
+An idle worker that holds tasks parked on words looked at them only every millisecond (`PARK_POLL_MS`); `futex_wake`
+on any word now wakes such workers (`park_words_wake`, counted in `PK_WORDS` and `PK_WIDLE`), so a hand-off costs a
+wake.
+
+Measured on the reproducer (x86-64 Linux container, 5-second runs, before and after): worst request 0.7-4.4 s and
+17-190 ms; slowest connection 0-85 and 120-320 requests/s; 3-63 and 3-6 threads; 106,000-136,000 and 113,000-153,000
+requests/s. Parallel HTTP/2 (`h2load -c 8 -m 100`, h2c, 2 workers): the same 5,600-6,100 requests/s on 7-9 threads
+instead of 65. The same server without the mutex is unchanged.
+
+Rejected: **spinning a few microseconds before a mutex waiter parks** (kksimp/ail#2428 point 1): with the three
+fixes, spinning for up to 5 µs made the reproducer worse (worst request 0.2-0.9 s instead of 14-22 ms, up to 7
+threads), since a holder can be the thread the spinner keeps off its core. **Waking the waiter's own worker only:**
+a word does not say which worker's task waits on it, and finding out costs a scan of every worker's list.
+
 ## Rejected alternatives
 
 - **A stack per task** (the design note's first version): every `sp`-derived identity check, the allocator's inline

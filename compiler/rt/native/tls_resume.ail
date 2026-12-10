@@ -31,7 +31,11 @@ fn tsr_new_key() int
     raw := alloc_raw(32, KIND_BYTES)
     if tc_random(raw, 32) < 0
         return 0
-    ak := alloc_raw(AK_SIZE, KIND_BYTES)
+    # Scanned, with a lock word and the 0-RTT anti-replay table after the AES schedule
+    # (tls_quic_early.ail, std.net.127).
+    ak := obj_new(TSR_KEY_BYTES, 4)
+    store64(ak + TSR_KEY_LOCK, 0)
+    store64(ak + TSR_KEY_TABLE, 0)
     aes_setup(ak, raw, 32)
     for i in 0..4
         store64(raw + 8 * i, 0)
@@ -84,7 +88,9 @@ fn tsr_accept(st int, info int, hs int, m int) int
     pt := alloc_raw(pn + 8, KIND_BYTES)
     if aes_gcm_open(ak, t, 0, 0, t + 12, tn - 12, pt) != 0
         return 0
-    if load8(pt) != TSR_VERSION or pn < 16
+    # Format 2 is a QUIC handshake's (std.net.125); neither kind resumes the other.
+    ver := load8(pt)
+    if pn < 16 or ver != (if qt_of(st) != 0 then TSR_QUIC else TSR_VERSION)
         return 0
     suite := tc_r16(pt + 1)
     issued := tsr_r64(pt + 3)
@@ -93,7 +99,7 @@ fn tsr_accept(st int, info int, hs int, m int) int
     if suite != load64(info + TSH_SUITE) or (hl != 32 and hl != 48) or 16 + hl + 1 > pn
         return 0
     sl := load8(pt + 16 + hl)
-    if 17 + hl + sl != pn
+    if 17 + hl + sl > pn or (ver == TSR_VERSION and 17 + hl + sl != pn)
         return 0
     sni := load64(info + TSH_SNI)
     if sl != (if sni == 0 then 0 else load64(sni))
@@ -106,6 +112,9 @@ fn tsr_accept(st int, info int, hs int, m int) int
         return 0
     client_age := (load64(info + TSH_PSKAGE) - age_add).bit_and(4294967295)
     if client_age > age + TSR_SKEW_MS
+        return 0
+    x := 17 + hl + sl
+    if ver == TSR_QUIC and not qe_read_extra(st, pt + x, pn - x, t, issued + TSR_LIFE * 1000)
         return 0
     # The binder (section 4.2.11.2): the Finished MAC under the binder key over
     # the ClientHello up to its binders.
@@ -156,9 +165,10 @@ fn tsr_issue(o int, st int, master int) int
     age_add := tsr_r32(rnd + 12)
     sni := load64(st + TSS_SNI)
     sl := if sni == 0 then 0 else load64(sni)
-    pn := 17 + hl + sl
+    qx := qe_extra_len(st)
+    pn := 17 + hl + sl + qx
     pt := alloc_raw(pn + 8, KIND_BYTES)
-    store8(pt, TSR_VERSION)
+    store8(pt, if qx > 0 then TSR_QUIC else TSR_VERSION)
     tc_w16(pt, 1, load64(st + TS_SUITE))
     tsr_w64(pt + 3, time_now_ms())
     tsr_w32(pt + 11, age_add)
@@ -167,11 +177,14 @@ fn tsr_issue(o int, st int, master int) int
     store8(pt + 16 + hl, sl)
     if sl > 0
         copy_bytes(pt + 17 + hl, sni + 16, sl)
+    if qx > 0
+        qe_write_extra(st, pt + 17 + hl + sl)
     tn := 12 + pn + 16
-    msg := alloc_raw(tn + 32, KIND_BYTES)
-    # NewSessionTicket: lifetime, age_add, nonce, ticket, no extensions.
+    xn := qe_nst_ext_len(st)
+    msg := alloc_raw(tn + xn + 32, KIND_BYTES)
+    # NewSessionTicket: lifetime, age_add, nonce, ticket, extensions (QUIC's early_data).
     store8(msg, 4)
-    tk_w24(msg + 1, 4 + 4 + 2 + 2 + tn + 2)
+    tk_w24(msg + 1, 4 + 4 + 2 + 2 + tn + 2 + xn)
     tsr_w32(msg + 4, TSR_LIFE)
     tsr_w32(msg + 8, age_add)
     store8(msg + 12, 1)
@@ -180,13 +193,15 @@ fn tsr_issue(o int, st int, master int) int
     t := msg + 16
     copy_bytes(t, rnd, 12)
     aes_gcm_seal(ak, t, 0, 0, pt, pn, t + 12)
-    tc_w16(msg, 16 + tn, 0)
+    tc_w16(msg, 16 + tn, xn)
+    if xn > 0
+        qe_nst_ext(st, msg + 18 + tn)
     for i in 0..(pn + 7) / 8
         store64(pt + 8 * i, 0)
     for i in 0..9
         store64(psk + 8 * i, 0)
         store64(rms + 8 * i, 0)
-    e := tc_write_record(o, 22, msg, 18 + tn)
+    e := tc_write_record(o, 22, msg, 18 + tn + xn)
     if e < 0
         return e
     0

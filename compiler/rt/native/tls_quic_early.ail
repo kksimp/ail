@@ -1,0 +1,230 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Session tickets and 0-RTT for the QUIC TLS server (std.net.125-127, ADR
+## 1555, #2409, RFC 9001 sections 4.5-4.6). After the handshake the server's
+## NewSessionTicket (tls_resume.ail's `tsr_issue`) goes out at level 3. A QUIC
+## ticket is format 2: format 1's state, then whether it allows early data,
+## the protocol agreed, and bytes the program set (`set_ticket_data`), which
+## let it check remembered transport parameters on resumption (RFC 9000
+## section 7.4.1). With `allow_early_data(true)` tickets carry early_data with
+## max_early_data_size 0xffffffff, and a resumed ClientHello that asks for
+## early data gets it when its ticket allowed it, the protocol is the same and
+## the ticket was never used for early data before: the client's early traffic
+## secret is then `secret(1, false)` and the EncryptedExtensions say so.
+##
+## Anti-replay (RFC 8446 section 8.1): each ticket is good for early data
+## once. The table of tickets used so (their first 8 nonce bytes and when they
+## expire) hangs off the ticket key (`TSR_KEY_TABLE`), so it covers exactly
+## the tickets that key opens, across every handshake of the listener and its
+## QUIC ports; it is made on the first early data. A full table refuses early
+## data (the handshake goes on in 1-RTT).
+
+# A ticket of a QUIC handshake (tls_resume.ail's TSR_VERSION is 1).
+TSR_QUIC := 2
+
+# The ticket key object (tsr_new_key): the AES schedule, then a lock word and
+# the anti-replay table (an address of `QE_SLOTS` pairs of words, or 0).
+TSR_KEY_LOCK := 1248
+TSR_KEY_TABLE := 1256
+TSR_KEY_BYTES := 1264
+
+QE_SLOTS := 65536
+QE_PROBE := 64
+
+# The most bytes `set_ticket_data` takes.
+QE_DATA_MAX := 4096
+
+## The QT_* block of a server's QUIC handle `h` for a method that only a
+## server has, or 0 after a failure.
+fn qe_server(h int, what str, at str) int
+    o := net_obj(h)
+    if o == 0
+        net_closed("QUIC handshake", at)
+        return 0
+    if load64(o + NET_KIND) != NET_QUIC
+        net_fail(
+            str_at(load64(o + NET_ADDR)),
+            "bad_request",
+            "`{what}` is for the server side of a QUIC handshake",
+            at,
+        )
+        return 0
+    qt_of(load64(o + NET_TLS))
+
+## `q.allow_early_data(on)` (std.net.126).
+fn net_quic_allow_early(h int, on bool, at str)
+    q := qe_server(h, "allow_early_data", at)
+    if q != 0
+        store64(q + QT_ALLOW, if on then 1 else 0)
+
+## `q.set_ticket_data(data)` (std.net.125): kept in the session ticket.
+fn net_quic_set_ticket_data(h int, data str, at str)
+    q := qe_server(h, "set_ticket_data", at)
+    if q == 0
+        return
+    n := load64(str_addr(data))
+    if n > QE_DATA_MAX
+        net_fail("", "bad_request", "ticket data is at most {QE_DATA_MAX} bytes, not {n}", at)
+        return
+    store_wb_put(q + QT_TDATA, str_addr(data))
+
+## `q.ticket_data()` (std.net.125): the bytes of the ticket a resumed
+## handshake used, empty otherwise.
+fn net_quic_ticket_data(h int) str
+    o := net_obj(h)
+    if o == 0 or load64(o + NET_KIND) != NET_QUIC
+        return crypto_bytes_of(0, 0)
+    st := load64(o + NET_TLS)
+    q := qt_of(st)
+    d := load64(q + QT_TK_DATA)
+    if load64(st + TSS_PSK) == 0 or d == 0 then crypto_bytes_of(0, 0) else str_at(d)
+
+## `q.resumed()` (std.net.125).
+fn net_quic_resumed(h int) bool
+    o := net_obj(h)
+    o != 0 and load64(o + NET_KIND) == NET_QUIC and load64(load64(o + NET_TLS) + TSS_PSK) != 0
+
+## `q.early()` (std.net.126): whether the client's early data was accepted.
+fn net_quic_early(h int) bool
+    o := net_obj(h)
+    o != 0
+        and load64(o + NET_KIND) == NET_QUIC
+        and load64(qt_of(load64(o + NET_TLS)) + QT_EARLY) != 0
+
+## The ClientHello (`m` bytes at `hs`) asked for early data (qt_hello_checks):
+## kept, for the early secret's transcript hash.
+fn qe_note_hello(q int, hs int, m int)
+    store_wb_put(q + QT_CH, str_addr(crypto_bytes_of(hs, m)))
+
+## The bytes a QUIC ticket adds to format 1's state (tsr_issue), 0 for TCP.
+fn qe_extra_len(st int) int
+    q := qt_of(st)
+    if q == 0
+        return 0
+    proto := load64(st + TSS_PROTO)
+    d := load64(q + QT_TDATA)
+    2 + (if proto == 0 then 0 else load64(proto)) + 2 + (if d == 0 then 0 else load64(d))
+
+## Write a QUIC ticket's extra bytes at `p`.
+fn qe_write_extra(st int, p int)
+    q := qt_of(st)
+    proto := load64(st + TSS_PROTO)
+    d := load64(q + QT_TDATA)
+    pl := if proto == 0 then 0 else load64(proto)
+    dl := if d == 0 then 0 else load64(d)
+    store8(p, load64(q + QT_ALLOW))
+    store8(p + 1, pl)
+    if pl > 0
+        copy_bytes(p + 2, proto + 16, pl)
+    tc_w16(p, 2 + pl, dl)
+    if dl > 0
+        copy_bytes(p + 4 + pl, d + 16, dl)
+
+## A QUIC ticket's extra bytes (`n` at `p`) as tsr_accept opens it, for the
+## handshake `st`; the ticket `t` names it for anti-replay and it expires at
+## `exp` (ms). True when they are well formed; kept until the binder verifies.
+fn qe_read_extra(st int, p int, n int, t int, exp int) bool
+    q := qt_of(st)
+    if q == 0 or n < 4
+        return false
+    pl := load8(p + 1)
+    if 2 + pl + 2 > n
+        return false
+    dl := tc_r16(p + 2 + pl)
+    if 4 + pl + dl != n
+        return false
+    store64(q + QT_TK_EARLY, load8(p))
+    store_wb_put(q + QT_TK_ALPN, str_addr(crypto_bytes_of(p + 2, pl)))
+    store_wb_put(q + QT_TK_DATA, str_addr(crypto_bytes_of(p + 4 + pl, dl)))
+    mut id := 0
+    for i in 0..8
+        id = id.shl(8).bit_or(load8(t + i))
+    store64(q + QT_TK_ID, if id == 0 then 1 else id)
+    store64(q + QT_TK_EXP, exp)
+    true
+
+## Room the NewSessionTicket's extensions need (tsr_issue): early_data with
+## max_early_data_size 0xffffffff when the program allows early data.
+fn qe_nst_ext_len(st int) int
+    q := qt_of(st)
+    if q == 0 or load64(q + QT_ALLOW) == 0 then 0 else 8
+
+## Write the NewSessionTicket's extensions at `p`.
+fn qe_nst_ext(st int, p int)
+    tc_w16(p, 0, 42)
+    tc_w16(p, 2, 4)
+    tc_w16(p, 4, 65535)
+    tc_w16(p, 6, 65535)
+
+## Decide early data as the EncryptedExtensions at `ee` (`b` bytes so far)
+## are built (qt_ee): when accepted the client's early traffic secret is kept
+## and the empty early_data extension added. The message's new length.
+fn qe_ee(st int, q int, ee int, b int) int
+    ch := load64(q + QT_CH)
+    psk := load64(st + TSS_PSK)
+    if ch == 0 or psk == 0 or load64(q + QT_ALLOW) == 0 or load64(q + QT_TK_EARLY) == 0
+        return b
+    proto := load64(st + TSS_PROTO)
+    want := load64(q + QT_TK_ALPN)
+    if proto == 0 or want == 0 or str_at(proto) != str_at(want)
+        return b
+    if not qe_first_use(st, load64(q + QT_TK_ID), load64(q + QT_TK_EXP))
+        return b
+    # client_early_traffic_secret (RFC 8446 section 7.1).
+    hl := load64(st + TS_HL)
+    z := alloc_raw(128, KIND_BYTES)
+    for i in 0..16
+        store64(z + 8 * i, 0)
+    sec := alloc_raw(256, KIND_BYTES)
+    kdh_extract(hl, z, 0, psk, hl, sec)
+    kdh_hash(hl, ch + 16, load64(ch), sec + 64)
+    out := alloc_raw(64, KIND_BYTES)
+    kdh_derive_secret(hl, sec, "c e traffic", sec + 64, out)
+    for i in 0..8
+        store64(sec + 8 * i, 0)
+    store_wb_put(q + QT_SEC + 16, out)
+    store64(q + QT_EARLY, 1)
+    mut nb := tc_w16(ee, b, 42)
+    nb = tc_w16(ee, nb, 0)
+    nb
+
+## Whether the ticket `id` (expiring at `exp` ms) has not been used for early
+## data under this ticket key before; it is marked used. False when the table
+## has no room near its slot.
+fn qe_first_use(st int, id int, exp int) bool
+    ak := load64(load64(st + TSS_SET) + TKS_TICKET)
+    if ak == 0
+        return false
+    lk := ak + TSR_KEY_LOCK
+    lock(lk)
+    mut tab := load64(ak + TSR_KEY_TABLE)
+    if tab == 0
+        tab = alloc_raw(16 * QE_SLOTS, KIND_BYTES)
+        for i in 0..2 * QE_SLOTS
+            store64(tab + 8 * i, 0)
+        store_wb_put(ak + TSR_KEY_TABLE, tab)
+    now := time_now_ms()
+    mut free := -1
+    mut fresh := true
+    mut i := 0
+    while i < QE_PROBE
+        s := tab + 16 * (id + i).bit_and(QE_SLOTS - 1)
+        k := load64(s)
+        if k == 0
+            if free < 0
+                free = s
+            i = QE_PROBE
+        elif k == id and load64(s + 8) > now
+            fresh = false
+            i = QE_PROBE
+        else
+            if free < 0 and load64(s + 8) <= now
+                free = s
+            i += 1
+    ok := fresh and free >= 0
+    if ok
+        store64(free, id)
+        store64(free + 8, exp)
+    unlock(lk)
+    ok

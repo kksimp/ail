@@ -827,7 +827,7 @@ as `Job.offs`. A threadgroup dequantises a tile of 64 rows once into threadgroup
 SIMD-group matrices; with `halfw` the dequantised weights are rounded to half precision, with `halfx` the activations' tile
 too. `quant.gemm_f_pipeline_shape(dev, bt, br, bk, halfw, halfx)` and `gemm_f_job_shape(..., bt, br, offs)` take tiles of `br`
 rows and steps of `bk` columns: 64 x 32 as `gemm_f_pipeline`, or 32 x 128 (`cols` a multiple of 128) for 8 or 16 tokens; any
-other shape traps. `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
+other shape traps. `quant.gemm_f_pipeline_threads(dev, bt, br, bk, nthr, halfw, halfx)` and `gemm_f_job_threads(..., bt, br, nthr, ostride, obase, offs)` take 128 or, for a 64 x 32 tile of 16 or more tokens, 256 threads a threadgroup (the same sums in the same order; the `Prefiller` uses 256 for such tiles unless `AIL_GPU_GEMM_THREADS` is 128). `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
 batch of exactly `ntok` tokens (1 to 8) in the decode step's shape: `rps` rows (1, 2 or 4) a SIMD group, each weight read and
 unpacked once for the batch, with no threadgroup memory. `quant.gemv_st_pipeline(dev, ntok, lb, rps, nsg, ks, mode)` and
 `gemv_st_job(p, w, sc, bi, x, bias, out, res, rows, cols, sfmt, hasb, has_res, rps, nsg, ks, ostride, obase, offs)` are the same
