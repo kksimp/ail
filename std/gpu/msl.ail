@@ -2632,6 +2632,8 @@ fn Lw.arith(mut self, op str, l Val, r Val) Val
         )
         code := if op == "<<" then 196 elif self.is_signed(lt) then 195 else 194
         return Val(id: self.r(code, lt, [lv.id, rv.id]), ty: lt)
+    if self.is_coop(l.ty) or self.is_coop(r.ty)
+        return self.coop_arith(op, l, r)
     t := self.common(l.ty, r.ty)
     lv := self.convert(l, t)
     rv := self.convert(r, t)
@@ -4340,6 +4342,19 @@ fn Lw.coop_mul(mut self, args List[int]) Val
         return self.fail("a cooperative matrix product that is not `a * b + c` of an A, a B and an accumulator")
     self.store(li, Val(id: self.r(4459, dt, [a.id, b.id, c.id]), ty: dt))
     Val(id: 0, ty: self.t_void())
+
+## `a + b`, `a - b` and `a * b` of two cooperative matrices of the same type (std.gpu.61): element by element (`OpFAdd`,
+## `OpFSub`, `OpFMul` on the matrix type), so both hold each element in the same lane whatever the driver's layout. A row
+## scaled by a factor is the product with a matrix of that factor in each column of the row (the flash attention's rescale).
+fn Lw.coop_arith(mut self, op str, l Val, r Val) Val
+    code := match op
+        "+" => 129
+        "-" => 131
+        "*" => 133
+        _ => 0
+    if code == 0 or l.ty != r.ty or not self.is_coop(l.ty) or self.tys[l.ty].el != self.f32()
+        return self.fail("`{op}` on cooperative matrices: only `+`, `-` and `*` of two `float` accumulators")
+    Val(id: self.r(code, l.ty, [l.id, r.id]), ty: l.ty)
 
 ## One instruction: the opcode and its operand words.
 fn put(mut out List[int], op int, args List[int])
