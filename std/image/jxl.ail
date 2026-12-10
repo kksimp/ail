@@ -2816,7 +2816,8 @@ fn decode_frame(
     if chans.len() != ncol + m.extras.len()
         return bad(JxlKind.BadStream, "the transforms change the channel count")
     if patches.len() > 0 and not m.xyb
-        add_patches_int(mut chans, ncol, true, fw, fh, patches, m.extras.len(), xrefs)?
+        mut no_col := List[List[float]]()
+        add_patches(mut no_col, mut chans, ncol, fw, fh, patches, m, xrefs)?
     b.pos = toc.end * 8
     if (f.ups > 1 or ecx) and not (m.xyb and ncol == 3)
         wt := up_weights(m, f.ups)
@@ -2847,8 +2848,10 @@ fn decode_frame(
             nb := cdiv(fw, 8)
             xyb = epf(xyb, fw, fh, f.epf, epf_inv_modular(f.msigma, nb * cdiv(fh, 8)), nb)
         if patches.len() > 0
-            add_patches(mut xyb, fw, fh, patches, m.extras.len(), xrefs)?
-            add_patches_int(mut chans, 3, false, fw, fh, patches, m.extras.len(), xrefs)?
+            mut ecs := chans[3..]
+            add_patches(mut xyb, mut ecs, 0, fw, fh, patches, m, xrefs)?
+            for k, c in ecs.enumerate()
+                chans[3 + k] = c
         # Upsampling (K.2) before the colour transform, as on a VarDCT frame.
         mut ow := fw
         mut oh := fh
@@ -5307,8 +5310,14 @@ fn decode_vardct(
         out = gaborish(out, fw, fh)
     if f.epf > 0
         out = epf(out, fw, fh, f.epf, epf_inv(v.sharp, v.qf, gs), bw)
+    if ech.len() > 0
+        inverse_transforms(mut ech, etrs, m.depth.bits)?
+        if ech.len() != m.extras.len()
+            return bad(JxlKind.BadStream, "the transforms change the extra channel count")
     if patches.len() > 0
-        add_patches(mut out, fw, fh, patches, m.extras.len(), xrefs)?
+        if f.ycc
+            return bad(JxlKind.Unsupported, "patches on a YCbCr frame")
+        add_patches(mut out, mut ech, 0, fw, fh, patches, m, xrefs)?
     mut ow := fw
     mut oh := fh
     if f.ups > 1
@@ -5342,11 +5351,6 @@ fn decode_vardct(
     if m.space == 1
         chans = [chans[1]]
     if ech.len() > 0
-        inverse_transforms(mut ech, etrs, m.depth.bits)?
-        if patches.len() > 0
-            add_patches_int(mut ech, 0, false, fw, fh, patches, m.extras.len(), xrefs)?
-        if ech.len() != m.extras.len()
-            return bad(JxlKind.BadStream, "the transforms change the extra channel count")
         for c in upsample_extras(m, f, ech, ow, oh)
             chans.push(c)
     # An LF frame keeps its XYB samples for the frame it serves.
@@ -5395,13 +5399,22 @@ fn read_patches(mut b Br, m Meta, logtab List[int]) List[int] ! JxlError
             mut k := 0
             while k <= m.extras.len()
                 md := r.read(5)?
-                modes.push(md)
+                if md > 7
+                    return bad(JxlKind.BadStream, "patch blend mode {md}")
+                mut ai := 0
+                mut cl := 0
                 if md >= 4 and m.extras.len() > 1
-                    _ := r.read(8)?
+                    ai = r.read(8)?
+                    if ai >= m.extras.len()
+                        return bad(JxlKind.BadStream, "a patch alpha channel {ai}")
                 if md >= 3
-                    _ := r.read(9)?
+                    cl = r.read(9)?
+                modes.push(md)
+                modes.push(ai)
+                modes.push(cl)
                 k += 1
-            # Then the colour's blend mode and each extra channel's.
+            # Then the colour's blend mode, alpha channel and clamp flag, and each extra
+            # channel's.
             for v in [rf, x0, y0, w, h, x, y]
                 out.push(v)
             out.extend(modes)
@@ -5411,68 +5424,71 @@ fn read_patches(mut b Br, m Meta, logtab List[int]) List[int] ! JxlError
     b = r.b
     out
 
-# Patches are drawn after the restoration filters (K.3): replace, add or multiply.
-fn add_patches(
-    mut img List[List[float]],
-    fw int,
-    fh int,
-    ps List[int],
-    ne int,
-    xrefs List[List[List[float]]],
-) ! JxlError
-    mut i := 0
-    while i < ps.len()
-        rf := ps[i]
-        x0 := ps[i + 1]
-        y0 := ps[i + 2]
-        w := ps[i + 3]
-        h := ps[i + 4]
-        x := ps[i + 5]
-        y := ps[i + 6]
-        mode := ps[i + 7]
-        i += 8 + ne
-        if mode == 0
-            continue
-        if mode > 3
-            return bad(JxlKind.Unsupported, "patch blend mode {mode}")
-        src := xrefs[rf]
-        if src.len() < 4
-            return bad(
-                JxlKind.BadStream,
-                "a patch from reference frame {rf}, which holds no XYB frame",
-            )
-        rw := src[src.len() - 1][0].to_int()
-        rh := src[src.len() - 1][1].to_int()
-        if x < 0 or y < 0 or x0 + w > rw or y0 + h > rh or x + w > fw or y + h > fh
-            return bad(JxlKind.BadStream, "a patch outside its frame")
-        mut c := 0
-        while c < 3
-            mut yy := 0
-            while yy < h
-                mut xx := 0
-                while xx < w
-                    sv := src[c][(y0 + yy) * rw + x0 + xx]
-                    at := (y + yy) * fw + x + xx
-                    img[c][at] = if mode
-                        == 1 then sv else if mode
-                        == 2 then img[c][at] + sv else img[c][at] * sv
-                    xx += 1
-                yy += 1
-            c += 1
+# One patch sample (K.3) of blend mode `mode` (1 replace, 2 add, 3 multiply, 4 and 5
+# alpha blend with the patch above or below, 6 and 7 alpha-weighted add above or below):
+# `nv` and `ov` the patch's and the frame's samples, `na` and `oa` their alphas
+# (the patch's clamped to 0..1 when `clamp`), `alpha` whether this is the alpha channel itself.
+fn patch_mix(mode int, nv float, ov float, na_in float, oa_in float, alpha bool, clamp bool) float
+    # The clamp flag clamps the upper layer's alpha: the patch's above, the frame's below.
+    na := unit_clamp(na_in, clamp and mode != 5 and mode != 7)
+    oa := unit_clamp(oa_in, clamp and (mode == 5 or mode == 7))
+    if mode == 1
+        return nv
+    if mode == 2
+        return ov + nv
+    if mode == 3
+        return ov * unit_clamp(nv, clamp)
+    if mode == 4 or mode == 5
+        # Above: the patch over the frame; below: the frame over the patch.
+        ta := if mode == 4 then na else oa
+        ba := if mode == 4 then oa else na
+        tv := if mode == 4 then nv else ov
+        bv := if mode == 4 then ov else nv
+        outa := ta + ba * (1.0 - ta)
+        if alpha
+            return outa
+        return if outa == 0.0 then 0.0 else (tv * ta + bv * ba * (1.0 - ta)) / outa
+    # Alpha-weighted add: the alpha channel keeps the lower layer's alpha.
+    if mode == 6
+        return if alpha then oa else ov + nv * na
+    if alpha then na else nv + ov * oa
 
-# Patches on integer channels (K.3): `chans` holds `ncol` colour channels (patched
-# when `colour`) then the `ne` extra channels, each with its own blend mode. A
-# reference keeps its planes in the same order, its size last. Replace and add only.
-fn add_patches_int(
-    mut chans List[Chan],
+# Patches (K.3), drawn after the restoration filters: rectangles of saved reference
+# frames blended onto this frame. `col` holds an XYB frame's three colour planes (empty
+# for an integer frame); `ints` the integer channels, the first `ncol` of them colour
+# when `col` is empty, then the extra channels. Samples are blended as floats, integer
+# ones as fractions of their maximum, and rounded back once all patches are drawn;
+# floating-point samples take replace only.
+fn add_patches(
+    mut col List[List[float]],
+    mut ints List[Chan],
     ncol int,
-    colour bool,
     fw int,
     fh int,
     ps List[int],
-    ne int,
+    m Meta,
     xrefs List[List[List[float]]],
 ) ! JxlError
+    ne := m.extras.len()
+    xyb := col.len() == 3
+    nc := if xyb then 3 else ncol
+    stride := 7 + 3 * (1 + ne)
+    ioff := if xyb then nc else 0
+    # Each channel's scale (its samples over this give 0..1; 1 for XYB floats), whether
+    # it holds floating-point bits, and its samples as floats.
+    mut scale := List[float]()
+    mut fbits := List[bool]()
+    for c in 0..nc + ne
+        dp := if c < nc then m.depth else m.extras[c - nc].depth
+        fbits.push(dp.float and not (c < nc and xyb))
+        scale.push(if c < nc and xyb then 1.0 else ((1 << dp.bits) - 1).to_float())
+    mut pl := List[List[float]]()
+    for c in 0..nc + ne
+        if c < nc and xyb
+            pl.push(col[c])
+        else
+            dp := if c < nc then m.depth else m.extras[c - nc].depth
+            pl.push(unit_floats(ints[c - ioff].d, dp))
     mut i := 0
     while i < ps.len()
         rf := ps[i]
@@ -5483,32 +5499,80 @@ fn add_patches_int(
         x := ps[i + 5]
         y := ps[i + 6]
         at0 := i + 7
-        i += 8 + ne
+        i += stride
         src := xrefs[rf]
-        if src.len() < 1 + ne + ncol
-            return bad(JxlKind.BadStream, "a patch from reference frame {rf}, which holds no frame")
+        if src.len() != nc + ne + 1
+            return bad(
+                JxlKind.BadStream,
+                "a patch from reference frame {rf}, which holds no frame of this kind",
+            )
         rw := src[src.len() - 1][0].to_int()
         rh := src[src.len() - 1][1].to_int()
         if x < 0 or y < 0 or x0 + w > rw or y0 + h > rh or x + w > fw or y + h > fh
             return bad(JxlKind.BadStream, "a patch outside its frame")
-        mut c := if colour then 0 else ncol
-        while c < ncol + ne
-            mode := if c < ncol then ps[at0] else ps[at0 + 1 + c - ncol]
-            sp := if c < ncol then c else src.len() - 1 - ne + c - ncol
-            if mode > 2
-                return bad(JxlKind.Unsupported, "patch blend mode {mode} on integer samples")
-            if mode > 0
-                plane := src[sp]
-                mut yy := 0
-                while yy < h
-                    mut xx := 0
-                    while xx < w
-                        sv := plane[(y0 + yy) * rw + x0 + xx].to_int()
-                        at := (y + yy) * fw + x + xx
-                        chans[c].d[at] = if mode == 1 then sv else chans[c].d[at] + sv
-                        xx += 1
-                    yy += 1
-            c += 1
+        for c in 0..nc + ne
+            md := ps[at0 + 3 * (if c < nc then 0 else 1 + c - nc)]
+            if md >= 2 and fbits[c]
+                return bad(JxlKind.Unsupported, "patch blend mode {md} on floating-point samples")
+        # Alpha blending the colour also sets its alpha channel, whatever that channel's
+        # own mode.
+        cm := ps[at0]
+        cai := ps[at0 + 1]
+        mut old := List[float]()
+        for _ in 0..nc + ne
+            old.push(0.0)
+        mut yy := 0
+        while yy < h
+            mut xx := 0
+            while xx < w
+                sat := (y0 + yy) * rw + x0 + xx
+                at := (y + yy) * fw + x + xx
+                for c in 0..nc + ne
+                    old[c] = pl[c][at]
+                for c in 0..nc + ne
+                    mut k := if c < nc then 0 else 1 + c - nc
+                    if ne > 0 and (cm == 4 or cm == 5) and c == nc + cai
+                        k = 0
+                    md := ps[at0 + 3 * k]
+                    if md == 0
+                        continue
+                    if fbits[c]
+                        # Replace: the reference's bits.
+                        ints[c - ioff].d[at] = src[c][sat].to_int()
+                        dp := if c < nc then m.depth else m.extras[c - nc].depth
+                        pl[c][at] = float_of(ints[c - ioff].d[at], dp.bits, dp.exp)
+                        continue
+                    ai := ps[at0 + 3 * k + 1]
+                    cl := ps[at0 + 3 * k + 2] == 1
+                    nv := src[c][sat] / scale[c]
+                    na := if ne > 0 then ref_unit(
+                        src[nc + ai][sat],
+                        fbits[nc + ai],
+                        scale[nc + ai],
+                        m.extras[ai].depth,
+                    ) else 1.0
+                    oa := if ne > 0 then old[nc + ai] else 1.0
+                    # With no extra channel, alpha blending is replace and alpha-weighted
+                    # add is add, above or below.
+                    mdx := if ne > 0 or md < 4 then md elif md < 6 then 1 else 2
+                    pl[c][at] = patch_mix(mdx, nv, old[c], na, oa, c == nc + ai and ne > 0, cl)
+                xx += 1
+            yy += 1
+    # The blended planes back: XYB as they are, integers rounded half up.
+    for c in 0..nc + ne
+        if c < nc and xyb
+            col[c] = pl[c]
+        elif not fbits[c]
+            sc := scale[c]
+            mut d := List[int]()
+            d.reserve(pl[c].len())
+            for v in pl[c]
+                d.push((v * sc + 0.5).floor().to_int())
+            ints[c - ioff].d = d
+
+# A reference sample as 0..1: floating-point bits decoded, integers scaled.
+fn ref_unit(v float, fb bool, scale float, dp Depth) float
+    if fb then float_of(v.to_int(), dp.bits, dp.exp) else v / scale
 
 # The block layout of an LF group (I.2.2): varblocks in raster order of their top-left
 # 8x8 block, none crossing a group or another varblock.
