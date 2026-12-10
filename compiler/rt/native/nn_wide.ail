@@ -1,0 +1,64 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Wide forms of `scores_f16` and `mix_f16` (type.bytes.38), by default on x86-64, for calls of several query heads, such as a
+## prompt block's tile of tokens times heads: each key, or each block of 16 values, is widened from half precision
+## once (`vec_f16w`, exact) for every head of the call, and the heads' dots run on the widened doubles
+## (`vec_dot16x2`, `vec_mix16d`). The pair forms beside them (`vec_dot16hx2`, `vec_mix16h`) widen it again for every
+## pair of heads or every head, and the conversions, not the products, bound them. Each number is the one the pair
+## forms give, bit for bit: `vec_dot16` has `vec_dot16h`'s partial sums and order (`dot`'s, type.coll.36), a
+## product of a half widened exactly is the same product, and each output still adds its dots in block order.
+## `AIL_NN_WIDE=0` keeps the pair forms and `AIL_NN_WIDE=1` turns the wide forms on for ARM64 (switches for timing;
+## the numbers are the same).
+
+## Heads a call has at least before the wide forms run: two heads already share each widening in the pair forms.
+NN_WIDE_ROWS := 3
+
+## True on x86-64 unless the environment has `AIL_NN_WIDE=0`; on ARM64 only where it has `AIL_NN_WIDE=1` (the pair forms
+## there are assembled kernels that keep the key loop inside, and the wide forms are not yet timed on the Mac). The
+## answer is kept in bits 8 (known) and 9 (on) of the `DOTPROD_OK` global (bdp.ail), whose other bits are not ours;
+## threads that ask at the same time store the same bits.
+fn nn_wide_on() bool
+    p := global(DOTPROD_OK)
+    v := load64(p)
+    if v.bit_and(256) != 0
+        return v.bit_and(512) != 0
+    e := env_raw("AIL_NN_WIDE")
+    one := str_addr(e) != 0 and load64(str_addr(e)) == 1
+    on := if one and load8(str_addr(e) + 16) == 48 then false elif one and load8(str_addr(e) + 16) == 49 then true else os_pick(1, 0, 0) == 1
+    store64(p, load64(p).bit_or(if on then 768 else 256))
+    on
+
+## `nn_scores_f16`'s body for `rep` (at least `NN_WIDE_ROWS`) heads of `hd` (a multiple of 16) doubles from `qd` and
+## `n` (from 1) keys from `kd`, `step` bytes apart: key `t` is widened into `kw` once, then two heads a call; the
+## score of head `j` and key `t` goes to `d + 8 * (len + j * n + t)`, `vec_dot16(key, head) * scale`.
+fn nn_scores_wide(qd int, rep int, kd int, step int, hd int, n int, scale float, d int, len int)
+    kw := alloc(8 * hd, KIND_ATOMIC)
+    both := alloc(16, KIND_ATOMIC)
+    for t in 0..n
+        vec_f16w(kd + t * step, kw, hd)
+        mut j := 0
+        while j + 2 <= rep
+            vec_dot16x2(kw, qd + 8 * j * hd, qd + 8 * (j + 1) * hd, hd, both)
+            storef(d + 8 * (len + j * n + t), loadf(both) * scale)
+            storef(d + 8 * (len + (j + 1) * n + t), loadf(both + 8) * scale)
+            j += 2
+        if j < rep
+            storef(d + 8 * (len + j * n + t), vec_dot16(kw, qd + 8 * j * hd, hd) * scale)
+
+## `nn_mix_f16`'s body for rows of 16 (`vrow` 16) and `rep` (at least `NN_WIDE_ROWS`) heads of `hd` numbers: the
+## first `body` (`hd / 4 * 4`, not 0) rows of values from `vd` are widened once into doubles, then `vec_mix16d` adds
+## each head's dots to its outputs at `d`; the weights of head `j` are at `wd + 8 * j * wstride`. The last rows
+## are the caller's.
+fn nn_mix_wide(d int, wd int, wstride int, rep int, vd int, hd int, body int)
+    vw := alloc(128 * body, KIND_ATOMIC)
+    vec_f16w(vd, vw, 16 * body)
+    for j in 0..rep
+        vec_mix16d(wd + 8 * j * wstride, vw, body, d + 8 * j * hd)
+
+## `rt.vec_mix16d(p, q, rows, out)`: `rt.vec_dot16` of the 16 doubles at `p` with each row of 16 doubles from `q`
+## (128 bytes apart), added to `out`: `out[i] = out[i] + dot` (an assembled kernel on x86-64, `rt.vec_mix16h` with
+## the rows already widened; this body is its definition). `rows` is a multiple of 4, not 0.
+fn vec_mix16d(p int, q int, rows int, out int)
+    for i in 0..rows
+        storef(out + 8 * i, loadf(out + 8 * i) + vec_dot16(p, q + 128 * i, 16))

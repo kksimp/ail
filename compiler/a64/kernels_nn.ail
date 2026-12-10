@@ -6,11 +6,13 @@
 ## callee-saved), v0..v7 are scratch. The AIL body in compiler/rt/native/nn.ail is the definition.
 ## x0 = p, x1 = q, x2 = r, x3 = n, x4 = out.
 pub fn is_nn_kernel(name str) bool
-    name == "rt.vec_dot16hx2" or name == "rt.vec_mix16h" or name == "rt.vec_dots16h"
+    name == "rt.vec_dot16hx2" or name == "rt.vec_mix16h" or name == "rt.vec_dots16h" or name == "rt.vec_mix16d"
 
 pub fn gen_nn_kernel(mut a Asm, name str)
     if name == "rt.vec_mix16h"
-        kernel_mix16h(mut a)
+        kernel_mix16h(mut a, true)
+    elif name == "rt.vec_mix16d"
+        kernel_mix16h(mut a, false)
     elif name == "rt.vec_dots16h"
         kernel_dots16h(mut a)
     else
@@ -60,22 +62,31 @@ fn kernel_dot16hx2(mut a Asm)
 ## of the raw ones with -0.0 turned into +0.0, so one `0.0 + sum` a row gives the same bits. Then `out + sum`.
 ## v0..v7 and v16..v31 are used (v8..v15 are callee-saved). The AIL body in compiler/rt/native/nn.ail is the
 ## definition. x0 = p, x1 = q, x2 = rows (a multiple of 4, not 0), x3 = out.
-fn kernel_mix16h(mut a Asm)
+## With `half` false it is `rt.vec_mix16d` (nn_wide.ail): each row is 16 doubles (128 bytes), already widened exactly,
+## read by `ldp` into v4 and v5 four at a time; the products and additions are the same.
+fn kernel_mix16h(mut a Asm, half bool)
     for k in 0..4
         a.ldp_q(16 + 2 * k, 17 + 2 * k, 0, 32 * k)
     top := a.label()
     a.bind(top)
     for row in 0..2
-        a.ldr_q_post(0, 1)
-        a.ldr_q_post(1, 1)
-        for r in 0..2
-            a.vcvtl_h(2, r)
-            a.vcvtl2_h(3, r)
-            for h in 0..2
-                a.vcvtl(4, 2 + h)
-                a.vcvtl2(5, 2 + h)
+        if half
+            a.ldr_q_post(0, 1)
+            a.ldr_q_post(1, 1)
+            for r in 0..2
+                a.vcvtl_h(2, r)
+                a.vcvtl2_h(3, r)
+                for h in 0..2
+                    a.vcvtl(4, 2 + h)
+                    a.vcvtl2(5, 2 + h)
+                    for e in 0..2
+                        j := 4 * r + 2 * h + e
+                        a.vop("fmul", 24 + j, 16 + j, 4 + e)
+        else
+            for k in 0..4
+                a.ldp_q_post(4, 5, 1, 32)
                 for e in 0..2
-                    j := 4 * r + 2 * h + e
+                    j := 2 * k + e
                     a.vop("fmul", 24 + j, 16 + j, 4 + e)
         for k in 0..4
             a.vop("fadd", 24 + k, 24 + k, 28 + k)
