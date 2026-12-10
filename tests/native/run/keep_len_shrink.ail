@@ -1,0 +1,43 @@
+# ADR 0816, native.bce.6: a push loop keeps its list's length in a register in a program that can also shorten
+# lists (`pop`, `clear`, a slice), for a list of plain values. A list of lists pushed in a long loop on the pool
+# keeps the length in the list, so a collection between turns marks every row. The values are the same either way.
+
+fn add_row(a List[float], b List[float]) List[float]
+    [a[t] + b[t] for t in 0..a.len()]
+
+fn scaled(xs List[int], k int) List[int]
+    [x * k + 1 for x in xs]
+
+fn flags(xs List[float]) List[bool]
+    [x > 2.0 for x in xs]
+
+fn rows(n int, w int) List[List[float]]
+    mut out := List[List[float]]()
+    for i in 0..n
+        out.push([(i * w + j).to_float() for j in 0..w])
+    out
+
+fn row_sum(r List[List[float]]) float
+    mut s := 0.0
+    for x in r
+        s = s + x[x.len() - 1]
+    s
+
+fn main()
+    mut stack := [1, 2, 3]
+    _ := stack.pop()
+    stack.clear()
+    stack.push(7)
+    for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 31, 4100, 9000]
+        a := [i.to_float() * 0.5 for i in 0..n]
+        b := [1.0 - i.to_float() for i in 0..n]
+        c := add_row(a, b)
+        mut s := 0.0
+        for x in c
+            s = s + x
+        k := scaled([i for i in 0..n], 3)
+        f := flags(a)
+        print("{n} {c.len()} {s} {k.len()} {if n > 0 then k[n - 1] else 0} {f.len()} {f.count(|x| x)}")
+    sums := [row_sum(rows(5000 + j, 3)) par for j in 0..8]
+    print("{sums}")
+    print("{stack}")
