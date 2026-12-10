@@ -878,7 +878,13 @@ split in up to `ceil((pos0 + ntok) / 512)` parts of whole blocks, added by `attn
 `AIL_GPU_FLASH_PARTS=N` set the block and the parts). The order of its sums differs from `attn_two_tok`'s; against the exact
 attention of the same f32 queries and half keys and values each output is within `2e-5` with correctly rounded `exp`
 (tools/gpu/test_flash.sh runs the kernel as C++) and `1e-4` on a GPU (tests/cases/std_gpu_flash.ail, which also translates
-it to SPIR-V and PTX on every host). The chosen tokens are those
+it to SPIR-V and PTX on every host). On Vulkan where `coop_matrix()` holds and `hd` is a multiple of 16 the flash attention is
+`quant.attn_coop_pipeline(dev, hd)` instead (`tools/gpu/msl/flashc.h`, `attn_coop_tok`; `AIL_GPU_FLASH_COOP=0` keeps
+`attn_flash_tok`, `=1` takes it on CUDA too): the same buffers, constants and parts, a SIMD group one query head of 16 tokens,
+the keys and values of a block of 16 positions copied once into threadgroup memory for the threadgroup's 4 SIMD groups, the
+products on 16 x 16 cooperative matrices (std.gpu.61) with the query scaled and rounded to half and the weights rounded to
+half, and two passes over the positions (the row's largest score, then the weights and their sums) so the sums in the
+accumulators are never rescaled; each output is within `4e-3` of the exact attention. The chosen tokens are those
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
 precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both
 float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps and batches of 2, 4 and 8

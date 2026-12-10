@@ -2666,7 +2666,10 @@ fn Prefiller.attn_flash_jobs(
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
     bk := if (env.get("AIL_GPU_FLASH_BK") else "") == "64" then 64 else 32
     rep := c.nh / c.nkv
-    ntg := (rep * ((ntok + 7) / 8) + FLASH_NSG - 1) / FLASH_NSG
+    coop := self.flash_coop()
+    # `attn_coop_tok` takes 16 tokens a SIMD group
+    tw := if coop then 16 else 8
+    ntg := (rep * ((ntok + tw - 1) / tw) + FLASH_NSG - 1) / FLASH_NSG
     n := pos0 + ntok
     tgs := c.nkv * ntg
     knob := (env.get("AIL_GPU_FLASH_PARTS") else "0").to_int() else 0
@@ -2676,9 +2679,14 @@ fn Prefiller.attn_flash_jobs(
     want = want.min(room).min((n + bk - 1) / bk).max(1)
     span := ((n + want - 1) / want + bk - 1) / bk * bk
     nc := (n + span - 1) / span
-    key := "attn flash {c.hd} {bk}"
+    key := if coop then "attn coop {c.hd}" else "attn flash {c.hd} {bk}"
     if not self.pipes.m.contains(key)
-        self.pipes.m[key] = quant.attn_flash_pipeline(self.dec.dev, c.hd, bk, FLASH_NSG)?
+        self.pipes.m[key] = if coop then quant.attn_coop_pipeline(self.dec.dev, c.hd)? else quant.attn_flash_pipeline(
+            self.dec.dev,
+            c.hd,
+            bk,
+            FLASH_NSG,
+        )?
     mut jobs := [gpu.Job(
         p: self.pipes.m[key],
         bufs: [self.qkv, kc, vc, self.att, self.scratch],
@@ -2703,6 +2711,17 @@ fn Prefiller.attn_flash_jobs(
             tg: 32,
         ))
     jobs
+
+## Whether the flash attention takes `attn_coop_tok` (`quant.attn_coop_pipeline`, std.gpu.55 and std.gpu.61), its products on 16 x 16
+## cooperative matrices with the query rounded to half, in place of `attn_flash_tok`'s 8 x 8 SIMD-group matrices (shuffles on
+## Vulkan): on Vulkan where `coop_matrix()` holds and the head dimension is a multiple of 16, unless `AIL_GPU_FLASH_COOP=0`;
+## `AIL_GPU_FLASH_COOP=1` takes it on CUDA too.
+fn Prefiller.flash_coop(self) bool
+    knob := env.get("AIL_GPU_FLASH_COOP") else ""
+    dev := self.dec.dev
+    if knob == "0" or not dev.coop_matrix() or self.dec.cfg.hd % 16 != 0 or self.dec.cfg.hd > 128
+        return false
+    dev.vulkan() or knob == "1"
 
 ## The SIMD groups of a threadgroup of the flash attention (std.gpu.55).
 FLASH_NSG := 4

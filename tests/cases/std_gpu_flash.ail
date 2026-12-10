@@ -1,7 +1,10 @@
 ## std.gpu.55, std.gpu.61: the flash attention of prefill (`quant.attn_flash_pipeline`, `tools/gpu/msl/flash.h`). On every host
 ## its MSL translates to SPIR-V and PTX for two head dimensions and both blocks; where the SIMD-group kernels run, batches at
 ## several positions, with one part and with several added by `attn_merge_tok`, are within `1e-4` of the attention computed
-## here from the same f32 queries and half keys and values. Prints `gpu flash ok` on every host.
+## here from the same f32 queries and half keys and values. The same for `attn_coop_tok` (`quant.attn_coop_pipeline`,
+## `tools/gpu/msl/flashc.h`): it translates on every host to SPIR-V with cooperative matrices and to PTX with `mma.sync`, and
+## where `coop_matrix()` holds its batches are within `4e-3` (the query and the weights are rounded to half). Prints
+## `gpu flash ok` on every host.
 use std.gpu
 use std.gpu.decode
 use std.gpu.msl
@@ -35,7 +38,16 @@ fn halves(xs List[float]) bytes
     bytes.from_list(out)
 
 ## The largest difference of one batch's flash attention from the attention computed here.
-fn case(dev gpu.Device, hd int, nkv int, rep int, pos0 int, ntok int, nc int) float ! gpu.GpuError
+fn case(
+    dev gpu.Device,
+    hd int,
+    nkv int,
+    rep int,
+    pos0 int,
+    ntok int,
+    nc int,
+    coop bool,
+) float ! gpu.GpuError
     nh := nkv * rep
     full := pos0 + ntok
     cap := (full + 7) / 8 * 8
@@ -52,10 +64,16 @@ fn case(dev gpu.Device, hd int, nkv int, rep int, pos0 int, ntok int, nc int) fl
     bk := 32
     nsg := 4
     span := ((full + nc - 1) / nc + bk - 1) / bk * bk
-    ntg := (rep * ((ntok + 7) / 8) + nsg - 1) / nsg
+    tw := if coop then 16 else 8
+    ntg := (rep * ((ntok + tw - 1) / tw) + nsg - 1) / nsg
     scale := 1.0 / hd.to_float().sqrt()
     sb := decode.f32_bits(scale.to_f32())
-    p := quant.attn_flash_pipeline(dev, hd, bk, nsg)?
+    p := if coop then quant.attn_coop_pipeline(dev, hd)? else quant.attn_flash_pipeline(
+        dev,
+        hd,
+        bk,
+        nsg,
+    )?
     mut jobs := [gpu.Job(
         p: p,
         bufs: [qb, kc, vc, out, part],
@@ -113,6 +131,26 @@ fn main() ! gpu.GpuError
         _ := ptx.from_spirv(k.words) else e
             assert(false, "{e.why}")
             ""
+    for hd in [128, 64]
+        lib := msl.compile("#define FC_D {hd}\n{quant.FLASHC_MSL}") else e
+            assert(false, "{e.why}")
+            return
+        k := lib.kernel("attn_coop_tok") else e
+            assert(false, "{e.why}")
+            return
+        assert(
+            k.nbufs == 5 and k.nconsts == 8 and k.coop,
+            "attn_coop_tok: 5 buffers, 8 constants, cooperative matrices",
+        )
+        text := ptx.from_spirv_for(k.words, 86) else e
+            assert(false, "{e.why}")
+            return
+        mmas := text.split("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32").len() - 1
+        # the scores (hd / 16 products) and the weights times the values (hd / 16), two `mma` each, in each pass's code
+        assert(
+            mmas >= 4 * hd / 16 and mmas % (2 * hd / 16) == 0,
+            "attn_coop_tok hd {hd}: {mmas} mma",
+        )
     dev := gpu.open() else
         print("gpu flash ok")
         return
@@ -127,9 +165,15 @@ fn main() ! gpu.GpuError
         [32, 1, 2, 2040, 17, 5],
         [64, 4, 1, 5, 3, 2],
     ]
-        err := case(dev, c[0], c[1], c[2], c[3], c[4], c[5])?
+        err := case(dev, c[0], c[1], c[2], c[3], c[4], c[5], false)?
         assert(
             err <= 0.0001,
             "flash attention hd {c[0]} nkv {c[1]} rep {c[2]} pos0 {c[3]} ntok {c[4]} nc {c[5]}: off by {err}",
         )
+        if dev.coop_matrix() and c[0] % 16 == 0
+            cerr := case(dev, c[0], c[1], c[2], c[3], c[4], c[5], true)?
+            assert(
+                cerr <= 0.004,
+                "cooperative flash attention hd {c[0]} nkv {c[1]} rep {c[2]} pos0 {c[3]} ntok {c[4]} nc {c[5]}: off by {cerr}",
+            )
     print("gpu flash ok")
