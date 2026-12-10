@@ -71,3 +71,28 @@ recoverable trap after a bug. 10,000 entries, Linux x86-64: lookup 60 µs to
 - C: a silent half-written value.
 - Copy-on-write snapshots for `get`: a reference count on every value for one case.
 - A new `m.reset(v)`: `set` already replaces the value; one way is enough.
+
+## Amendment 2026-12-10: a read-only binding of `m.get()` reads in place (#2428)
+
+*Decided by: AI (delegated, ADR 0076); not syntax; no rule changes.*
+
+A server keeps its configuration in a `Mutex` and each connection task binds
+it once, `live := sh.live.get()` (Allium), so every connection copied the whole
+plan. kksimp/ail#2428 asked for shared read-only data; this needs no new type
+or syntax.
+
+`x := p.get()` without `mut`, where the place `p` is a `Mutex[T]` whose value a
+binding would copy, binds `x` to the value the mutex holds (`lend_let`,
+`rt.mutex_lend`). The value can't change under `x`: `set`, `swap` and `unlock`
+store a new object, and `with`, the only change in place, now copies the value
+first when a binding has read it (`M_LENT`, one bit of the mutex's state;
+`rt.mutex_lent`). `x` is borrowed like a parameter, so returning, storing,
+sending or `mut`-binding it copies, and no later copy of it is turned into a
+move (own.val.1, conc.share.1). When the task itself holds the mutex (`lock`,
+`with`), the binding copies as before. Values are as independent as they were;
+only the copy moves from every read to the first `with` after a read.
+
+Rejected: a new `Frozen[T]` or `Shared[T]` type (a second way to share a value,
+and programs written with `Mutex` keep paying); copy-on-write with a reference
+count (a count update on every share, rejected above); lending to `mut`
+bindings (the binding itself would change the mutex's value).
