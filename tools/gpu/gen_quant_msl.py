@@ -42,6 +42,8 @@ new += 'GEMVST_MSL := "' + lit(read("gemvst.h")) + '"\n'
 new += 'pub FLASH_MSL := "' + lit(read("flash.h")) + '"\n'
 # the MLX-shaped flash attention of prefill (std.gpu.55, Metal only): flashmx.h alone, its shape set by the defines in front
 new += 'FLASHMX_MSL := "' + lit(read("flashmx.h")) + '"\n'
+# the flash-decoding attention of a decode step (std.gpu.50, Metal only): attndec.h alone, its shape set by the defines in front
+new += 'ATTNDEC_MSL := "' + lit(read("attndec.h")) + '"\n'
 if "--check" in sys.argv:
     if new != cur:
         print("std/gpu/quant.ail is out of date: run tools/gpu/gen_quant_msl.py")

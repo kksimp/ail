@@ -655,7 +655,17 @@ the short-run shape (`token.STEP_ATTN2`: the scores a SIMD group a position, the
 11.92 ms against 13.58). From position `token.STEP_SPLIT_FROM` (640) `step` adds `token.STEP_ATTN3`: a head's attention split
 over 16 threadgroups, each a sixteenth of the positions (every sixteenth), then one job adding their parts (`attn_split_h`,
 `attn_merge_h`; the sums in another order, within the float mode's error); on the M2 11.24 ms against 11.52 at position 1023,
-11.75 against 12.72 at 2000, and 0.2 to 0.3 ms more below 256. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460, ADR 1462, ADR 1491)*
+11.75 against 12.72 at 2000, and 0.2 to 0.3 ms more below 256. With Metal in the float modes (std.gpu.52) `step` instead takes
+`token.STEP_DEC` from position `token.STEP_DEC_FROM` (1024; `AIL_GPU_DEC_ATTN=N` from position N, 0 never): flash decoding
+(`attn_dec`, `attn_dec_merge`, tools/gpu/msl/attndec.h, ideas from MLX's `sdpa_vector_2pass`), a threadgroup for each KV head and
+part of the positions, its SIMD groups the head's query heads walking the same key and value rows (read from memory once for
+the group) with an online softmax, the parts in use growing with the positions (at least 16 rows a row group, at most 32
+parts), then one job adding them; it reads the number of positions from the position buffer, so with half activations a token
+stays one buffer encoded ahead at any position, past 2048 too (the sums in another order, within the float mode's error;
+`AIL_GPU_DEC_SHAPE="NC NSG U MINR"` sets the most parts, SIMD groups a query head, rows loaded at a time and fewest rows a row
+group, for tuning). tools/gpu/test_attndec.sh runs the kernels as C++ against a double-precision reference at 1 to 8000
+positions. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460,
+ADR 1462, ADR 1491; STEP_DEC: ADR pending)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most
 `token.PREFILL_MAX`, 1024) tokens over a `Decoder`'s weights and caches. Its activations' buffers are made for `nmax` tokens; its

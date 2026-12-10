@@ -455,6 +455,18 @@ pub struct Decoder
     ahead ref Ahead
     ## A model with options (std.gpu.62): its kernels and buffers, one entry; empty for a plain model.
     opt List[OptDec]
+    ## The flash-decoding attention of `STEP_DEC`, one entry; empty where it is off or does not apply (`dec_attn`).
+    dec List[DecAttn]
+
+## The decode step's flash-decoding attention (std.gpu.50, `STEP_DEC`): `attn_dec` and `attn_dec_merge`
+## (`tools/gpu/msl/attndec.h`), its most parts a KV head `nc`, the threads of its threadgroups, and the position from which
+## `step` takes it.
+struct DecAttn
+    part gpu.Pipeline
+    merge gpu.Pipeline
+    nc int
+    threads int
+    from int
 
 ## What `Decoder.step` needs for a model with options (std.gpu.62): the prefill kernels of the attention and SwiGLU, the
 ## option kernels, each layer's option buffers, `f32` inputs of the products (`h` of `dim`, `att` of `nh * hd`, `a` of
@@ -549,7 +561,52 @@ pub fn open_decoder(
         posb: dev.buffer(8)?,
         ahead: ref Ahead(opts: [], preps: []),
         opt: if plain_of(cfg, layers) then [] else [open_opt(dev, cfg, layers, head)?],
+        dec: dec_attn(dev, cfg)?,
     )
+
+## The position from which `Decoder.step` takes `STEP_DEC` (std.gpu.50); `AIL_GPU_DEC_ATTN=N` sets it, 0 turns it off.
+pub STEP_DEC_FROM := 1024
+
+## The flash-decoding attention of `STEP_DEC` for `c` (std.gpu.50), or none: on Metal, in the float modes, with `hd / 4` a power
+## of two up to 64 and at most 16 query heads a KV head, unless `AIL_GPU_DEC_ATTN=0`. At most 32 parts a KV head (as many as the
+## scratch holds), at least 16 rows a row group before a further part is used, 2 SIMD groups a query head (fewer where the
+## threadgroup would pass 32 SIMD groups or 32 KiB), 4 rows loaded at a time; `AIL_GPU_DEC_SHAPE="NC NSG U MINR"` sets them,
+## for tuning.
+fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
+    knob := env.get("AIL_GPU_DEC_ATTN") else ""
+    from := if knob == "" then STEP_DEC_FROM else (knob.to_int() else STEP_DEC_FROM)
+    h4 := c.hd / 4
+    rep := if c.nkv > 0 then c.nh / c.nkv else 0
+    if from <= 0 or c.planes > 0 or dev.spirv() or c.hd % 4 != 0 or h4 > 64 or (h4 & (h4 - 1)) != 0
+        return List[DecAttn]()
+    if rep < 1 or rep > 16 or rep * c.nkv != c.nh
+        return List[DecAttn]()
+    sh := (env.get("AIL_GPU_DEC_SHAPE") else "").split(" ")
+    mut nc := 32
+    mut nsg := 2
+    mut u := 4
+    mut minr := 16
+    if sh.len() == 4
+        nc = sh[0].to_int() else nc
+        nsg = sh[1].to_int() else nsg
+        u = sh[2].to_int() else u
+        minr = sh[3].to_int() else minr
+    # the parts, `nh * nc * (hd + 4)` floats, in the scratch of `nh * (maxn + hd * ceil(maxn / 16))`
+    nc = nc.min((c.maxn + c.hd * ((c.maxn + 15) / 16)) / (c.hd + 4)).min(64).max(1)
+    nsg = nsg.max(1)
+    while nsg > 1 and (rep * nsg > 32 or quant.attn_dec_tg_bytes(c.hd, rep, nsg) > 32768)
+        nsg -= 1
+    ps := quant.attn_dec_pipelines(
+        dev,
+        c.hd,
+        rep,
+        nsg,
+        u.max(1).min(8),
+        nc,
+        minr.max(1),
+        c.planes < 0,
+    )?
+    [DecAttn(part: ps[0], merge: ps[1], nc: nc, threads: rep * nsg * 32, from: from)]
 
 ## Whether the decoder is the plain one `step` runs (std.gpu.46): no model option of std.gpu.62 and `nh * hd` equal to `dim`.
 ## A model that is not runs its tokens through `open_prefiller` and `Prefiller.run`, one or more at a time.
@@ -1215,11 +1272,12 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     if self.opt.len() > 0
         return self.opt_jobs(pos)
     c := self.cfg
+    dec := opts / STEP_DEC % 2 == 1 and self.dec.len() > 0
     big := opts / STEP_BIG_CHUNKS % 2 == 1
     asum4 := c.planes < 0 and opts / STEP_ASUM4 % 2 == 1 and c.maxn % 64 == 0
     a1 := c.planes < 0
         and opts / STEP_ATTN1 % 2 == 1
-        and pos < 2048
+        and (pos < 2048 or dec)
         and 512 % c.hd == 0
         and c.hd % 4 == 0
     st := c.planes < 0 and opts / STEP_STREAM % 2 == 1
@@ -1250,6 +1308,23 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         ),
         gpu.Job(p: self.gemv[20], bufs: [self.scratch, xf], consts: [c.hd], n: c.nh * 32, tg: 32),
     ]
+    # std.gpu.50: the flash-decoding attention (`STEP_DEC`), its parts in the scratch, the positions from `posb`
+    decj := |kc gpu.Buffer, vc gpu.Buffer, xf gpu.Buffer| [
+        gpu.Job(
+            p: self.dec[0].part,
+            bufs: [self.qkv, kc, vc, self.scratch, self.posb],
+            consts: [c.nkv, sb],
+            n: c.nkv * self.dec[0].nc * self.dec[0].threads,
+            tg: self.dec[0].threads,
+        ),
+        gpu.Job(
+            p: self.dec[0].merge,
+            bufs: [self.scratch, xf, self.posb],
+            consts: [],
+            n: c.nh * (c.hd / 4),
+            tg: c.hd / 4,
+        ),
+    ]
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -1270,7 +1345,9 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 consts: [c.hd, c.nh, c.nkv * c.hd, if l.qkv.has_bias then 1 else 0],
                 n: (c.nh + c.nkv) * (c.hd / 2),
             ))
-            if at3
+            if dec
+                jobs.extend(decj(kc, vc, pa.xf))
+            elif at3
                 jobs.extend(split(kc, vc, pa.xf, true))
             else
                 jobs.push(gpu.Job(
@@ -1299,7 +1376,9 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 pos,
                 l.qkv.has_bias,
             ))
-        if a1 and not ap and at3
+        if dec and not ap
+            jobs.extend(decj(kc, vc, pa.xf))
+        elif a1 and not ap and at3
             jobs.extend(split(kc, vc, pa.xf, false))
         elif a1 and not ap
             jobs.push(gpu.Job(
@@ -1398,11 +1477,14 @@ fn rope_tables_of(inv List[float], pos int)(List[float], List[float])
 ## the earlier calls; positions are fed in order, from 0. From position `STEP_SPLIT_FROM` the attention is split over
 ## threadgroups (`STEP_ATTN3`).
 pub fn Decoder.step(self, x List[float], pos int) int ! gpu.GpuError
-    self.step_with(
-        x,
-        pos,
-        if pos >= STEP_SPLIT_FROM then STEP_DEFAULT + STEP_ATTN3 else STEP_DEFAULT,
-    )
+    self.step_with(x, pos, self.step_opts(pos))
+
+## The options `step` runs a token at `pos` with: from the position of `DecAttn.from` the flash-decoding attention
+## (`STEP_DEC`), else from `STEP_SPLIT_FROM` the split attention (`STEP_ATTN3`).
+fn Decoder.step_opts(self, pos int) int
+    if self.dec.len() > 0 and pos >= self.dec[0].from
+        return STEP_DEFAULT + STEP_DEC
+    if pos >= STEP_SPLIT_FROM then STEP_DEFAULT + STEP_ATTN3 else STEP_DEFAULT
 
 ## The position from which `step` splits the attention (issue 2147). M2, 1.5B shape, a step in ms without and with the split:
 ## 10.45 and 10.76 at position 64, 10.64 and 10.88 at 255, 11.52 and 11.24 at 1023, 12.72 and 11.75 at 2000; the two cross near
@@ -1450,6 +1532,13 @@ pub STEP_ATTN2 := 2048
 ## and `attn_merge_h`; an option of `Decoder.step_with` with `STEP_ATTN2`, `hd / 4` dividing 256, `maxn` at least 64): many
 ## more threadgroups at long positions; the sums in another order than `attn_two_h`'s (issue 2147).
 pub STEP_ATTN3 := 4096
+
+## The flash-decoding attention (`attn_dec` and `attn_dec_merge`, `tools/gpu/msl/attndec.h`; an option of `Decoder.step_with`,
+## Metal, the float modes, where `dec_attn` made it): a threadgroup a KV head and part of the positions reads each key and value
+## row once for all the head's query heads, with an online softmax, then one job adds the parts. Any position: with it a token of
+## half-precision activations is one buffer encoded ahead (`STEP_AHEAD`) past 2048 too. The sums in another order than
+## `attn_split_h`'s (the float mode's error).
+pub STEP_DEC := 8192
 
 ## The options of `Decoder.step` (ADR 1456): big command buffers, a spin on the last one, the attention's sum with 128-bit loads,
 ## the argmax with its best value in a register, a head's attention in one job and the stream products (ADR 1459). M2, position
@@ -1529,7 +1618,7 @@ fn Decoder.ahead_ok(self, pos int, opts int) bool
         and opts / STEP_AHEAD % 2 == 1
         and opts / STEP_ATTN1 % 2 == 1
         and c.planes < 0
-        and pos < 2048
+        and (pos < 2048 or opts / STEP_DEC % 2 == 1 and self.dec.len() > 0)
         and pos < c.maxn
         and 512 % c.hd == 0
         and c.hd % 4 == 0
