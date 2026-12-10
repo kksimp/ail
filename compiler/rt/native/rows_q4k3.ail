@@ -59,6 +59,10 @@ fn rows_q4k_lanes(
     rows := r1 - r0
     k := load64(list_addr(sx)) / nb
     tw := load64(str_addr(xt)) / (256 * nb)
+    # One plane on x86-64: the sums and the fold in one pass (rows_q4kf.ail; `AIL_CPU_GEMM=0` keeps this path).
+    if rq4k_ok(planes, tw)
+        rows_q4kf(ys, str_addr(w) + 16 + wo, xt, load64(list_addr(sx) + 16), nb, k, tw, r0, r1)
+        return
     step := (ROWS_CHUNK / (2 * tw * nb)).max(1).min(rows)
     kp := (k + 3) / 4 * 4
     # 128 bytes of `blk`, 32 of the join's words, the padded scales and scratch row, then the sums of a chunk.
