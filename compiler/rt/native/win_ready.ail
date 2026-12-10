@@ -40,7 +40,7 @@ WR_MAX_LISTEN := 4
 # A record: IO_STATUS_BLOCK at 0, AFD_POLL_INFO at 16 (timeout, the count 1,
 # the socket's base handle at 32, the events asked and found at 40), then
 # the tag, the state (0 idle, 1 in the driver), the socket and 1 for a
-# listener's record.
+# listener's record, 2 for one a parked task owns (`wrdy_arm_owned`).
 WE_INFO := 16
 WE_HANDLE := 32
 WE_EVENTS := 40
@@ -178,6 +178,44 @@ fn wrdy_ctl(set int, fd int, tag int, once bool) int
     unlock(set + WR_LOCK)
     r
 
+## A one-shot request for `fd` reported with `tag` that the caller owns (a parked task,
+## park.ail): its record, which a report does not free, or a negative `errno`. The caller
+## gives it back with `wrdy_release`.
+fn wrdy_arm_owned(set int, fd int, tag int) int
+    lock(set + WR_LOCK)
+    if load64(set + WR_CLOSED) != 0
+        unlock(set + WR_LOCK)
+        return -9
+    e := wrdy_alloc(WE_SIZE)
+    if e == 0
+        unlock(set + WR_LOCK)
+        return -12
+    store64(e + WE_TAG, tag)
+    store64(e + WE_FD, fd)
+    store64(e + WE_KEEP, 2)
+    r := wrdy_submit(set, e)
+    unlock(set + WR_LOCK)
+    if r < 0
+        wrdy_free(e)
+        return r
+    e
+
+## Give back a record of `wrdy_arm_owned`: freed now when the driver has answered, else
+## cancelled and freed when the cancel comes through the port.
+fn wrdy_release(set int, e int)
+    lock(set + WR_LOCK)
+    if load64(e + WE_STATE) != 0
+        store64(e + WE_KEEP, 0)
+        import_call("CancelIoEx", load64(set + WR_AFD), e, 0, 0)
+    else
+        wrdy_free(e)
+    unlock(set + WR_LOCK)
+
+## Wake a wait on the set: a completion that names no record, reported as `KICK_TAG`
+## (4294967294, park.ail; this file is linked without it too).
+fn wrdy_kick(set int)
+    import_call("PostQueuedCompletionStatus", load64(set + WR_PORT), 0, 4294967294, 0)
+
 ## Forget the listener's record `e`. The set's lock is held.
 fn wrdy_unlisten(set int, e int)
     n := load64(set + WR_NLISTEN)
@@ -239,11 +277,21 @@ fn wrdy_take(set int, out int, ms int) int
         # OVERLAPPED_ENTRY: the key, then the record the request named.
         e := load64(buf + 32 * i + 8)
         if e == 0
+            # A kick (`wrdy_kick`) names no record; it is reported as park.ail's `KICK_TAG`.
+            if load64(buf + 32 * i) == 4294967294 and out != 0
+                store64(out + 8 * n, 4294967294)
+                n += 1
             continue
         store64(e + WE_STATE, 0)
         store64(set + WR_PEND, load64(set + WR_PEND) - 1)
         status := load64(e).bit_and(4294967295)
         found := win_u32(e + WE_EVENTS)
+        if load64(e + WE_KEEP) == 2
+            # A parked task's: reported, and kept until `wrdy_release`.
+            if not closed and status == 0 and found.bit_and(WR_LOCAL_CLOSE) == 0 and out != 0
+                store64(out + 8 * n, load64(e + WE_TAG))
+                n += 1
+            continue
         keep := load64(e + WE_KEEP) != 0
         # A request that failed or was cancelled, and a socket closed here,
         # report nothing and are not asked again.

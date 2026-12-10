@@ -361,7 +361,7 @@ fn main()
 queued for the pool, a task that waits on that worker (a channel, `wait`, a mutex, a parallel loop) gives the worker
 back too, until what it waits for changes. A worker resumes the tasks waiting on it in the order they began to wait,
 and a busy worker looks for them at least every 50 microseconds. A task sleeping with a mutex held (in `with` or after `lock`) keeps its worker, as does every task
-in a deterministic run (conc.sched.3) and on Windows. With `AIL_PARK=0` in the environment every task keeps its worker. A task that gave its worker back goes on later on the same
+in a deterministic run (conc.sched.3) and on Windows unless `AIL_PARK=1` is in the environment. With `AIL_PARK=0` every task keeps its worker. A task that gave its worker back goes on later on the same
 worker, never on another; it waits at least as long as it asked, as before. A program cannot tell the difference
 except by time and threads used. *(ADR 1516, amendment 2026-12-09)*
 
@@ -382,7 +382,8 @@ fn main() !
 **conc.task.13** — A task on a pool worker that waits for a socket (std.net and the protocols over it), for a child
 process's output or input (std.proc) or for standard input, or waits with a time limit on a channel (`recv_for`, a
 timed `select`), gives its worker back as in conc.task.12, under the same exceptions, until the descriptor is ready,
-the channel changes or the limit passes. *(ADR 1516, amendment 2026-12-04)*
+the channel changes or the limit passes. On Windows (with `AIL_PARK=1`) only a wait for one socket to be readable,
+or for a listener's next connection, gives the worker back. *(ADR 1516, amendments 2026-12-04 and 2026-12-09)*
 
 ```ail rules=conc.task.13
 use std.net

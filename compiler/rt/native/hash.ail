@@ -530,7 +530,12 @@ fn hash_sha512_block(h int, blk int, w int, kp int)
 ## SHA-512 (or SHA-384, `wide` false) of the `n` bytes at `src`: the digest
 ## goes to `out`, 64 bytes (48 for SHA-384).
 fn hash_sha512_raw(src int, n int, out int, wide bool)
-    k := [
+    k := hash_sha512_k()
+    hash_sha512_run(src, n, out, wide, k, alloc(960, KIND_BYTES))
+
+## The 80 round constants of SHA-512.
+fn hash_sha512_k() List[int]
+    [
         4794697086780616226,
         8158064640168781261,
         -5349999486874862801,
@@ -612,12 +617,19 @@ fn hash_sha512_raw(src int, n int, out int, wide bool)
         6902733635092675308,
         7801388544844847127,
     ]
-    kp := alloc(640, KIND_BYTES)
+
+## `hash_sha512_raw` with its round constants `k` (`hash_sha512_k`), read in place, and a scratch of 960 bytes
+## for the state, the schedule and the padded tail, which a caller hashing many short inputs makes once (#2428:
+## a TLS 1.3 key schedule hashes a block or two at a time, dozens of times a handshake, and making the
+## constants and buffers was half the cost of such a hash).
+fn hash_sha512_run(src int, n int, out int, wide bool, k List[int], h int)
+    kp := load64(list_addr(k) + 16)
+    w := h + 64
+    tail := h + 704
     mut i := 0
-    while i < 80
-        store64(kp + 8 * i, k[i])
+    while i < 32
+        store64(tail + 8 * i, 0)
         i += 1
-    h := alloc(64, KIND_BYTES)
     i = 0
     if wide
         iv := [
@@ -647,7 +659,6 @@ fn hash_sha512_raw(src int, n int, out int, wide bool)
         while i < 8
             store64(h + 8 * i, iv[i])
             i += 1
-    w := alloc(640, KIND_BYTES)
     full := n - n % 128
     mut off := 0
     while off < full
@@ -655,7 +666,6 @@ fn hash_sha512_raw(src int, n int, out int, wide bool)
         off += 128
     rest := n - full
     blocks := if rest < 112 then 1 else 2
-    tail := hash_zeros(256)
     copy_bytes(tail, src + full, rest)
     store8(tail + rest, 128)
     hash_put_be(tail + 128 * blocks - 8, n * 8, 8)
