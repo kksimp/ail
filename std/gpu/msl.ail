@@ -1417,6 +1417,8 @@ struct Lw
     mma int = 0
     mma_set int = 0
     bcol List[str] = []
+    ## The import of `AIL.coop.1` (`COOP_SET`), 0 while no 8-bit product's element-wise operation is used.
+    coop_set int = 0
 
 fn Lw.fail(mut self, why str) Val
     if self.why.is_empty()
@@ -1652,10 +1654,12 @@ fn Lw.sty(mut self, t int) int
     elif x.k == TY_COOP
         e := self.sty(x.el)
         scope := self.u32c(3)
-        side := self.u32c(COOP_N)
+        dims := self.coop_dims(t)
+        nr := self.u32c(dims.0)
+        nc := self.u32c(dims.1)
         usage := self.u32c(x.n)
         id = self.id()
-        put(mut self.globals, 4456, [id, e, scope, side, side, usage])
+        put(mut self.globals, 4456, [id, e, scope, nr, nc, usage])
     elif x.k == TY_STRUCT
         def := self.p.structs.get(x.name) else
             self.fail("no struct `{x.name}`")
@@ -3414,6 +3418,8 @@ fn Lw.builtin(mut self, full str, args List[int]) Val
         return self.coop_move(name == "coop_load", args)
     if name == "coop_multiply_accumulate"
         return self.coop_mul(args)
+    if COOP_OPS.contains(name)
+        return self.coop_elem(name, args)
     if name == "simdgroup_multiply_accumulate" or name == "simdgroup_multiply"
         return self.mat_mul(name == "simdgroup_multiply_accumulate", args)
     if name.starts_with("simdgroup_") and name != "simdgroup_barrier"
@@ -4228,6 +4234,10 @@ fn Lw.module(mut self, def FnDef) List[int]
         mut mi := [self.mma_set]
         mi.extend(text_words(MMA_SET))
         put(mut out, 11, mi)
+    if self.coop_set != 0
+        mut ci := [self.coop_set]
+        ci.extend(text_words(COOP_SET))
+        put(mut out, 11, ci)
     put(mut out, 14, [5348, 1])
     mut ep := [5, main]
     ep.extend(text_words("main"))
@@ -4252,7 +4262,20 @@ fn Lw.module(mut self, def FnDef) List[int]
 ## The cooperative-matrix types: 16 x 16 at subgroup scope, half A and B operands and a `float` accumulator, the shape every
 ## Vulkan driver with `VK_KHR_cooperative_matrix` on NVIDIA offers. A SIMD group (a 32-lane subgroup) holds one; which
 ## lane holds which element is the driver's, so they are only loaded, stored, filled and multiplied.
-COOP_TYPES := ["coop_half16x16_a", "coop_half16x16_b", "coop_float16x16_acc"]
+## The 8-bit integer ones (CUDA only, std.gpu.61, the int8 products of `tools/gpu/msl/gemmq.h`): signed `char` A and B
+## operands of k 32 (`coop_char16x32_a`, `coop_char32x16_b`) or 16 (`coop_char16x16_a`, `coop_char16x16_b`) and a 32-bit
+## `int` accumulator; their `Ty.bits` is k (0 for the half ones, whose k is 16).
+COOP_TYPES := [
+    "coop_half16x16_a",
+    "coop_half16x16_b",
+    "coop_float16x16_acc",
+    "coop_char16x32_a",
+    "coop_char32x16_b",
+    "coop_char16x16_a",
+    "coop_char16x16_b",
+    "coop_int16x16_acc",
+]
+
 COOP_A := 0
 COOP_B := 1
 COOP_ACC := 2
@@ -4261,11 +4284,26 @@ COOP_N := 16
 fn Lw.t_coop(mut self, name str) int
     if name == "coop_float16x16_acc"
         return self.intern(Ty(k: TY_COOP, el: self.f32(), n: COOP_ACC))
+    if name == "coop_int16x16_acc"
+        return self.intern(Ty(k: TY_COOP, el: self.i32(), n: COOP_ACC))
+    if name.starts_with("coop_char")
+        return self.intern(Ty(
+            k: TY_COOP,
+            el: self.t_int(8, true),
+            n: if name.ends_with("_a") then COOP_A else COOP_B,
+            bits: if name.contains("32") then 32 else 16,
+        ))
     self.intern(Ty(
         k: TY_COOP,
         el: self.t_float(16),
         n: if name == "coop_half16x16_a" then COOP_A else COOP_B,
     ))
+
+## A cooperative matrix's rows and columns in SPIR-V: 16 x 16, an 8-bit A 16 x k, an 8-bit B k x 16.
+fn Lw.coop_dims(self, t int)(int, int)
+    x := self.tys[t]
+    k := if x.bits == 0 then COOP_N else x.bits
+    if x.n == COOP_A then (COOP_N, k) elif x.n == COOP_B then (k, COOP_N) else (COOP_N, COOP_N)
 
 fn Lw.is_coop(self, t int) bool
     self.tys[t].k == TY_COOP
@@ -4310,7 +4348,13 @@ fn Lw.coop_move(mut self, load bool, args List[int]) Val
     if load
         li := self.lvalue(args[0])
         mt := self.lvs[li].ty
-        if not self.is_coop(mt) or self.tys[mt].el != l.ty
+        # an 8-bit matrix also loads from a 32-bit integer array, its stride in those (4 bytes each), as SPIR-V allows
+        words := self.is_coop(mt)
+            and self.tys[self.tys[mt].el].k == TY_INT
+            and self.tys[self.tys[mt].el].bits == 8
+            and self.tys[l.ty].k == TY_INT
+            and self.tys[l.ty].bits == 32
+        if not self.is_coop(mt) or (self.tys[mt].el != l.ty and not words)
             return self.fail("a cooperative matrix load into a value that is not a matrix of the pointer's element type")
         self.store(li, Val(id: self.r(4457, mt, [l.id, layout, stride]), ty: mt))
     else
@@ -4338,7 +4382,72 @@ fn Lw.coop_mul(mut self, args List[int]) Val
         or self.tys[b.ty].n != COOP_B
         or self.tys[dt].n != COOP_ACC
         return self.fail("a cooperative matrix product that is not `a * b + c` of an A, a B and an accumulator")
-    self.store(li, Val(id: self.r(4459, dt, [a.id, b.id, c.id]), ty: dt))
+    bytes8 := self.tys[self.tys[a.ty].el].k == TY_INT
+    if bytes8 != (self.tys[self.tys[b.ty].el].k == TY_INT)
+        or bytes8 != (self.tys[self.tys[dt].el].k == TY_INT)
+        or self.tys[a.ty].bits != self.tys[b.ty].bits
+        return self.fail("a cooperative matrix product of 8-bit and half matrices, or of A and B of different k")
+    # the 8-bit products: every operand's components signed (`Cooperative Matrix Operands` 0xF)
+    ops := if bytes8 then [a.id, b.id, c.id, 15] else [a.id, b.id, c.id]
+    self.store(li, Val(id: self.r(4459, dt, ops), ty: dt))
+    Val(id: 0, ty: self.t_void())
+
+## The element-wise operations of the 8-bit products (std.gpu.61, CUDA only): instructions of `AIL.coop.1`, which only
+## `std.gpu.ptx` reads, on 16 x 16 accumulators and `threadgroup` vectors `u` (by row) and `v` (by column) of 16 numbers.
+## 1 `coop_scale_accumulate(f, i, u, v)`: `f[r][c] += u[r] * v[c] * float(i[r][c])` (`f` float, `i` int, `u` and `v` float);
+## 2 `coop_outer_accumulate(f, u, v)`: `f[r][c] += u[r] * v[c]`; 3 `coop_int_scale_accumulate(j, i, u, v)`:
+## `j[r][c] += u[r] * v[c] * i[r][c]` (`j` and `i` int, `u` and `v` int, 32-bit products and sums that wrap).
+COOP_SET := "AIL.coop.1"
+COOP_OPS := ["coop_scale_accumulate", "coop_outer_accumulate", "coop_int_scale_accumulate"]
+
+## The logical pointer to element 0 of the `threadgroup` vector `args[k]` of element type `el`.
+fn Lw.coop_vec(mut self, arg int, el int) int?
+    p := self.expr(arg)
+    if not self.is_ptr(p.ty) or self.is_phys(p.ty) or self.raw_ptr(p) or p.bsc != SC_WORKGROUP
+        self.fail("a cooperative matrix vector that is not a pointer into a `threadgroup` array")
+        return none
+    lv := self.deref(p, Val(id: self.cint(self.i32(), 0), ty: self.i32()))
+    l := self.lvs[lv]
+    if l.k != LV_PTR or l.ty != el
+        self.fail("a cooperative matrix vector that is not a pointer into a `threadgroup` array of its type")
+        return none
+    l.id
+
+fn Lw.coop_elem(mut self, name str, args List[int]) Val
+    inst := if name
+        == "coop_scale_accumulate" then 1 elif name
+        == "coop_outer_accumulate" then 2 else 3
+    want := if inst == 2 then 3 else 4
+    if args.len() != want
+        return self.fail("`{name}` of {args.len()} arguments")
+    self.simd = true
+    self.grouped = true
+    li := self.lvalue(args[0])
+    dt := self.lvs[li].ty
+    if not self.is_coop(dt) or self.tys[dt].n != COOP_ACC
+        return self.fail("`{name}` into a value that is not a cooperative accumulator")
+    f := self.load(li)
+    fl := self.tys[self.tys[dt].el].k == TY_FLOAT
+    mut ops := [f.id]
+    if inst != 2
+        i := self.expr(args[1])
+        if not self.is_coop(i.ty)
+            or self.tys[i.ty].n != COOP_ACC
+            or self.tys[self.tys[i.ty].el].k != TY_INT
+            return self.fail("`{name}` of a value that is not an `int` cooperative accumulator")
+        ops.push(i.id)
+    if fl != (inst != 3)
+        return self.fail("`{name}` into an accumulator of the wrong element type")
+    vel := if inst == 3 then self.i32() else self.f32()
+    u := self.coop_vec(args[want - 2], vel) else return Val(id: 0, ty: self.t_void())
+    ops.push(u)
+    v := self.coop_vec(args[want - 1], vel) else return Val(id: 0, ty: self.t_void())
+    ops.push(v)
+    if self.coop_set == 0
+        self.coop_set = self.id()
+    mut all := [self.coop_set, inst]
+    all.extend(ops)
+    self.store(li, Val(id: self.r(12, dt, all), ty: dt))
     Val(id: 0, ty: self.t_void())
 
 ## One instruction: the opcode and its operand words.

@@ -1672,6 +1672,8 @@ pub struct Prefiller
     sn2_alt gpu.Buffer
     pend List[gpu.Prepared]
     pend_enc List[int]
+    ## The int8 products' activations (`kquant.mmq_gemm_job`, `AIL_GPU_MMQ=1`): `nmax` tokens of the widest input, or 4 bytes.
+    mq gpu.Buffer
 
 ## The pipelines a `Prefiller` made, by key (std.gpu.51).
 struct PipeCache
@@ -1825,6 +1827,12 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         sn2_alt: dev.buffer(2 * nmax * c.hd)?,
         pend: List[gpu.Prepared](),
         pend_enc: List[int](),
+        mq: dev.buffer(
+            if d.kqs.len() > 0 and kquant.mmq_wanted(dev) then kquant.mmq_layout(
+                nmax,
+                big,
+            ).size else 4,
+        )?,
     )
 
 ## Whether the batched products run on the matrix units, and with how many simdgroups a threadgroup: from 4 tokens up (the M2
@@ -2029,6 +2037,8 @@ fn Prefiller.kprods(
                 jobs.push(j)
                 at += k.rows
         return jobs
+    if ntok > 16 and self.mq.size() > 4
+        return self.mmq_prods(m, x, cols, out, ntok, tok0)?
     for k in m.kparts
         jobs.push(quant.gemm_k_job(
             if ct > 0 then self.gemm_cpipe(k.fmt, ct)? else self.gemm_kpipe(k.fmt, bt)?,
@@ -2044,6 +2054,55 @@ fn Prefiller.kprods(
             m.rows,
             at,
             [0, 0, 0, 4 * cols * tok0],
+        ))
+        at += k.rows
+    jobs
+
+## The K-quant matrix `m` by tokens `tok0 ..` (`ntok`) of `x` as `kprods`, with the int8 products of `kquant.mmq_gemm_job` (CUDA,
+## `AIL_GPU_MMQ=1`): the activations rounded to 8-bit integers once, then one product a part, each writing its rows.
+fn Prefiller.mmq_prods(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    cols int,
+    out gpu.Buffer,
+    ntok int,
+    tok0 int,
+) List[gpu.Job] ! gpu.GpuError
+    dev := self.dec.dev
+    l := kquant.mmq_layout(self.nmax, cols)
+    bt := kquant.mmq_tile(ntok)
+    if not self.pipes.m.contains("mmq quant")
+        self.pipes.m["mmq quant"] = kquant.mmq_quant_pipeline(dev)?
+    mut jobs := [kquant.mmq_quant_job(
+        self.pipes.m["mmq quant"],
+        x,
+        4 * cols * tok0,
+        self.mq,
+        l,
+        cols,
+        ntok,
+    )]
+    mut at := 0
+    for k in m.kparts
+        key := "mmq {k.fmt} {bt}"
+        if not self.pipes.m.contains(key)
+            self.pipes.m[key] = kquant.mmq_gemm_pipeline(dev, k.fmt, bt)?
+        jobs.push(kquant.mmq_gemm_job(
+            self.pipes.m[key],
+            k.w,
+            0,
+            self.mq,
+            l,
+            m.bias,
+            out,
+            k.rows,
+            m.cols,
+            ntok,
+            m.has_bias,
+            bt,
+            m.rows,
+            at,
         ))
         at += k.rows
     jobs

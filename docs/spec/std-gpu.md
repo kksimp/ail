@@ -895,7 +895,18 @@ within the bound of `gemm_f_pipeline(dev, bt, true, true)`; its jobs are those o
 `gemm_k_job`. Where `coop_matrix()` is true (on CUDA from compute capability 7.5, `AIL_GPU_CUDA_COOP=0` off), a `Prefiller` whose weights' tile is half precision runs its products of more
 than 16 tokens this way (MLX and K-quant, the batched head too), with tiles of 64 tokens past 32 tokens, else 32
 (`AIL_GPU_GEMM_TILE` 32 or 64 sets it). tests/cases/std_gpu_gemmc.ail checks it against the dequantised product and
-`gemm_k_pipeline` (kksimp/ail#2508). `quant.gemm_x_pipeline(dev, g)` (Metal only, else a `GpuError`) and
+`gemm_k_pipeline` (kksimp/ail#2508). *(experimental)* `kquant.mmq_quant_pipeline(dev)` and `kquant.mmq_gemm_pipeline(dev, fmt,
+bt)` (`fmt` 4 or 6, `bt` 32 or 64; a `GpuError` unless `kquant.mmq_available(dev)`: CUDA where `coop_matrix()`) are the int8
+product of a K-quant matrix (`tools/gpu/msl/gemmq.h`, the shape of llama.cpp's MIT-licensed MMQ, an algorithm port):
+`mmq_quant_job(p, x, xoff, mq, l, cols, ntok)` rounds each token's activations to 8-bit integers into `mq` (laid out by
+`kquant.mmq_layout(ntok, cols)`), x = q * d * e with `d` = M / 1016 for the largest magnitude M of a block of 256 and `e` 8, 4, 2
+or 1 the smallest for which a block of 32 fits (|q| at most 127, rounded to nearest), with each block of 32's exact sum; then
+`mmq_gemm_job(p, w, woff, mq, l, bias, out, rows, cols, ntok, hasb, bt, ostride, obase)` writes `out` as `gemm_k_job`: the
+weights unpacked to signed bytes, exact 32-bit sums of a block of 256 times `d * d_w` (Q4_K the minimums times the exact sums).
+Its error against the exact product is within half of each activation's step `d * e` times `|w|`, summed, plus `1e-5` of the
+sum of the terms' magnitudes. A `Prefiller` opened with `AIL_GPU_MMQ=1` on such a device runs its K-quant products of more than
+16 tokens this way, one rounding a product (`AIL_GPU_MMQ_TILE` 32 or 64 sets the tile, else 64 past 32 tokens).
+tests/cases/std_gpu_mmq.ail checks the translation everywhere and the products on CUDA. `quant.gemm_x_pipeline(dev, g)` (Metal only, else a `GpuError`) and
 `quant.gemm_x_job(p, g, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, ostride, obase, offs)` are the MLX matrix's
 product in the tile shape of MLX's own quantized product (`tools/gpu/msl/gemmx.h`, an algorithm port of MLX's MIT-licensed
 `affine_qmm_t`): a `quant.GemmX` `g` of `bm` tokens (32 or 64) by `bn` rows (32, 64 or 128) by `bk` columns a step (32 or 64,
@@ -1126,7 +1137,15 @@ never enables it (kksimp/ail#2508). On CUDA `std.gpu.ptx` holds a matrix as the 
 for A and the accumulator, lane `l` has rows `l / 4` and `+8`, columns `2 (l % 4)`, `+1`, `+8`, `+9`; for B the same with k for
 rows and n for columns, swapped), loads a half matrix whose rows are 16-byte aligned with one `ldmatrix.x4` (`.trans` across
 the layout) and anything else element pairs at a time, and makes a product one `mma.sync` m16n8k16 a 8 columns from
-compute capability 8.0 (two m16n8k8 at 7.5), its half products summed in `float` in the tensor core's order.
+compute capability 8.0 (two m16n8k8 at 7.5), its half products summed in `float` in the tensor core's order. On CUDA only
+there are also 8-bit ones: `coop_char16x32_a` and `coop_char32x16_b` (k 32), `coop_char16x16_a` and `coop_char16x16_b` (k 16),
+signed bytes, and `coop_int16x16_acc`; an A loads row-major and a B column-major from a `threadgroup` array of `char` or of
+32-bit integers (the stride in those), with rows 4-byte aligned (one `ldmatrix` where 16-byte aligned), and
+`coop_multiply_accumulate` of them is exact (`mma.sync` m16n8k32 or m16n8k16 of signed bytes from compute capability 8.0,
+m8n8k16 at 7.5). `coop_scale_accumulate(f, i, u, v)` (`f[r][c] += u[r] * v[c] * float(i[r][c])`), `coop_outer_accumulate(f, u,
+v)` (`f[r][c] += u[r] * v[c]`) and `coop_int_scale_accumulate(j, i, u, v)` (`j[r][c] += u[r] * v[c] * i[r][c]`, wrapping) take
+`u` and `v` as pointers to 16 `float` (`int` for the last) in `threadgroup` memory; they are the `AIL.coop.1` instructions,
+which only `std.gpu.ptx` translates.
 *(ADR 1501, ADR 1494)*
 
 ```ail rules=std.gpu.61 norun
