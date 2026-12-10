@@ -6,7 +6,11 @@
 // numbers at a SIMD-group barrier and each lane makes its own two outputs in float. The output buffer is NaN, larger than the
 // product's slice (`ostride`, `obase`): every element of the slice must be written and nothing else. Run under
 // `-fsanitize=address`, an out-of-range read or write fails. Prints the largest error against the bound; exit status 1 above it.
+// With MX_GLU the reference is the SwiGLU of the gate row r and the up row rows + r; with MX_RES `res` plus the product. With
+// the environment's MX_DUMP=FILE (and MX_DUMP_ROWS) it runs one fixed case and writes its outputs and `res` as f32 to FILE, so
+// test_gemmx.sh can check the fused epilogues' bits against the plain kernel's outputs followed by the separate passes.
 #include <barrier>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -106,13 +110,14 @@ static ushort bf16_bits(float f) { return ushort(as_type<uint>(f) >> 16); }
 
 struct Case { int rows, cols, group, ntok, sfmt, ostride, obase; bool hasb; };
 
-static int run(const Case &cs, std::mt19937 &rng, double &worst) {
+static int run(const Case &cs, std::mt19937 &rng, double &worst, const char *dump = nullptr) {
     std::uniform_int_distribution<int> byte(0, 255);
     std::uniform_real_distribution<float> un(-1.0f, 1.0f);
     int g = cs.cols / cs.group;
-    std::vector<uchar> w(size_t(cs.rows) * cs.cols / 2);
+    int wrows = (MX_GLU ? 2 : 1) * cs.rows;
+    std::vector<uchar> w(size_t(wrows) * cs.cols / 2);
     for (auto &v : w) v = uchar(byte(rng));
-    std::vector<ushort> sc(size_t(cs.rows) * g), bi(sc.size());
+    std::vector<ushort> sc(size_t(wrows) * g), bi(sc.size());
     std::vector<double> scv(sc.size()), biv(sc.size());
     for (size_t i = 0; i < sc.size(); i++) {
         float s = 0.01f + 0.05f * std::fabs(un(rng)), b = -8.0f * s * (0.5f + 0.5f * un(rng));
@@ -123,10 +128,12 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst) {
     }
     std::vector<MX_XIN> x(size_t(cs.ntok) * cs.cols);
     for (auto &v : x) v = MX_XIN(2.0f * un(rng));
-    std::vector<float> bias(cs.obase + cs.rows);
+    std::vector<float> bias(cs.obase + wrows);
     for (auto &v : bias) v = un(rng);
-    std::vector<float> out(size_t(cs.ntok) * cs.ostride, NAN);
-    int nrt = (cs.rows + MX_BN - 1) / MX_BN, ntt = (cs.ntok + MX_BM - 1) / MX_BM;
+    std::vector<float> res(size_t(cs.ntok) * cs.ostride);
+    for (auto &v : res) v = 4.0f * un(rng);
+    std::vector<MX_OT> out(size_t(cs.ntok) * cs.ostride, MX_OT(NAN));
+    int nrt = (cs.rows + MX_OR - 1) / MX_OR, ntt = (cs.ntok + MX_BM - 1) / MX_BM;
     int hb = cs.hasb ? 1 : 0;
     for (int tg = 0; tg < nrt * ntt; tg++) {
         std::barrier<> tb(128);
@@ -138,31 +145,61 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst) {
             th.emplace_back([&, tid] {
                 my_sg = tid / 32;
                 my_lane = tid % 32;
-                gemm_mx(w.data(), sc.data(), bi.data(), x.data(), bias.data(), out.data(), cs.rows, cs.cols, cs.ntok, cs.group,
+                gemm_mx(w.data(), sc.data(), bi.data(), x.data(), bias.data(), out.data(),
+#if MX_RES
+                        res.data(),
+#endif
+                        cs.rows, cs.cols, cs.ntok, cs.group,
                         cs.sfmt, hb, cs.ostride, cs.obase, uint(tg), uint(tid), uint(tid / 32), uint(tid % 32));
             });
         for (auto &t : th) t.join();
     }
+    if (dump) {
+        FILE *f = fopen(dump, "wb");
+        for (auto v : out) { float o = float(v); fwrite(&o, 4, 1, f); }
+        fwrite(res.data(), 4, res.size(), f);
+        fclose(f);
+        return 0;
+    }
     // the bound: weights rounded to half (2^-11 of each) and, unless MX_XF or MX_XH, the activations too
     double rel = (MX_XF || MX_XH) ? 1.0e-3 : 2.0e-3;
     int bad = 0;
+    // the sum of matrix row `wr` for token t plus its bias (`bias[bb]`), and the sum of the terms' magnitudes
+    auto dot = [&](int t, int wr, int bb, double &mag) {
+        double s = cs.hasb ? double(bias[bb]) : 0.0;
+        mag = std::fabs(s);
+        for (int k = 0; k < cs.cols; k++) {
+            uchar by = w[size_t(wr) * cs.cols / 2 + k / 2];
+            int q = k % 2 ? by >> 4 : by & 15;
+            size_t gi = size_t(wr) * g + k / cs.group;
+            double wv = scv[gi] * q + biv[gi], term = wv * double(x[size_t(t) * cs.cols + k]);
+            s += term;
+            mag += std::fabs(term);
+        }
+        return s;
+    };
     for (int t = 0; t < cs.ntok; t++)
         for (int c = 0; c < cs.ostride; c++) {
-            float got = out[size_t(t) * cs.ostride + c];
+            float got = float(out[size_t(t) * cs.ostride + c]);
             int r = c - cs.obase;
             if (r < 0 || r >= cs.rows) {
                 if (!std::isnan(got)) bad++;
                 continue;
             }
-            double s = cs.hasb ? double(bias[cs.obase + r]) : 0.0, mag = std::fabs(s);
-            for (int k = 0; k < cs.cols; k++) {
-                uchar by = w[size_t(r) * cs.cols / 2 + k / 2];
-                int q = k % 2 ? by >> 4 : by & 15;
-                size_t gi = size_t(r) * g + k / cs.group;
-                double wv = scv[gi] * q + biv[gi], term = wv * double(x[size_t(t) * cs.cols + k]);
-                s += term;
-                mag += std::fabs(term);
-            }
+            double s, mag;
+#if MX_GLU
+            // silu(g) * u: an error of e in g moves it by at most 1.1 e |u|, one of e in u by |silu(g)| e <= |g| e
+            double gm, um, gs = dot(t, r, r, gm), us = dot(t, cs.rows + r, cs.rows + r, um);
+            s = gs / (1.0 + std::exp(-gs)) * us;
+            mag = 1.1 * gm * std::fabs(us) + std::fabs(gs) * um + std::fabs(s);
+#else
+            s = dot(t, r, cs.obase + r, mag);
+#endif
+#if MX_RES
+            double rv = res[size_t(t) * cs.ostride + c];
+            s += rv;
+            mag += std::fabs(rv);
+#endif
             double err = std::fabs(double(got) - s) / (mag + 1e-9);
             if (!(err <= rel)) bad++;
             if (err > worst || std::isnan(err)) worst = std::isnan(err) ? INFINITY : err;
@@ -172,6 +209,13 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst) {
 
 int main() {
     std::mt19937 rng(1234);
+    if (const char *dump = getenv("MX_DUMP")) {
+        // 45 tokens, 256 columns in groups of 64, f16 scales, a bias; MX_DUMP_ROWS rows (the output's with MX_GLU)
+        int rows = atoi(getenv("MX_DUMP_ROWS"));
+        double worst = 0.0;
+        run(Case{rows, 256, 64, 45, 0, rows, 0, true}, rng, worst, dump);
+        return 0;
+    }
     const Case cases[] = {
         {70, 128, 64, 37, 0, 70, 0, true},
         {64, 192, 32, 64, 1, 64, 0, false},
@@ -185,7 +229,7 @@ int main() {
         if (cs.cols % MX_BK) continue;
         bad += run(cs, rng, worst);
     }
-    printf("gemm_mx BM %d BN %d BK %d hmma %d xf %d sgl %d db %d pf %d xh %d order %d: worst %.3e, %d bad\n", MX_BM, MX_BN, MX_BK,
-           MX_HMMA, MX_XF, MX_SGL, MX_DB, MX_PF, MX_XH, MF_ORDER, worst, bad);
+    printf("gemm_mx BM %d BN %d BK %d hmma %d xf %d sgl %d db %d pf %d xh %d wm %d glu %d oh %d res %d order %d: worst %.3e, %d bad\n",
+           MX_BM, MX_BN, MX_BK, MX_HMMA, MX_XF, MX_SGL, MX_DB, MX_PF, MX_XH, MX_WM, MX_GLU, MX_OH, MX_RES, MF_ORDER, worst, bad);
     return bad ? 1 : 0;
 }
