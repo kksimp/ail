@@ -2690,8 +2690,11 @@ fn decode_frame(
         dv := decode_vardct(mut b, f, m, logtab, toc, ntoc == 1, fw, fh, xrefs)?
         b.pos = toc.end * 8
         return dv
-    if (f.gab or f.epf != 0) and not m.xyb
-        return bad(JxlKind.Unsupported, "a restoration filter on a modular frame that is not XYB")
+    if (f.gab or f.epf != 0) and not m.xyb and m.depth.float
+        return bad(
+            JxlKind.Unsupported,
+            "a restoration filter on a modular frame of floating-point samples",
+        )
     single := ntoc == 1
     mut s := if single then b else b.at(toc.offs[0], toc.offs[0] + toc.sizes[0])
     mut patches := List[int]()
@@ -2834,6 +2837,8 @@ fn decode_frame(
     inverse_transforms(mut chans, out.trs, bits)?
     if chans.len() != ncol + m.extras.len()
         return bad(JxlKind.BadStream, "the transforms change the channel count")
+    if (f.gab or f.epf != 0) and not m.xyb
+        restore_int(mut chans, ncol, fw, fh, f, m)
     # Patches are drawn on extra channels at the frame's size: upsampled ones first.
     if patches.len() > 0 and ecx
         mut ef := List[List[float]]()
@@ -2929,6 +2934,26 @@ fn decode_frame(
             return bad(JxlKind.Unsupported, "an upsampled XYB modular frame that is not shown")
         return Decoded(chans: chans, px8: [], w: ow, h: oh, rgb: false, xyb: xyb, col: [], ycc: false, ecf: ecf)
     Decoded(chans: chans, px8: [], w: fw, h: fh, rgb: false, xyb: xyb, col: [], ycc: false, ecf: ecf)
+
+# The restoration filters (J) on an integer modular frame's colour: Gaborish and the
+# edge-preserving filter with the header's sigma, on the samples as fractions of their
+# maximum (grey as three equal channels), rounded back.
+fn restore_int(mut chans List[Chan], ncol int, fw int, fh int, f FrameHdr, m Meta)
+    sc := ((1 << m.depth.bits) - 1).to_float()
+    mut pl := List[List[float]]()
+    for c in 0..3
+        pl.push(unit_floats(chans[c.min(ncol - 1)].d, m.depth))
+    if f.gab
+        pl = gaborish(pl, fw, fh)
+    if f.epf > 0
+        nb := cdiv(fw, 8)
+        pl = epf(pl, fw, fh, f.epf, epf_inv_modular(f.msigma, nb * cdiv(fh, 8)), nb)
+    for c in 0..ncol
+        mut d := List[int]()
+        d.reserve(fw * fh)
+        for v in pl[c]
+            d.push((v * sc + 0.5).floor().to_int())
+        chans[c].d = d
 
 # ---------------------------------------------------------------- VarDCT (18181-1 I, std.jxl.8)
 
