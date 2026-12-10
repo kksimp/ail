@@ -397,3 +397,21 @@ Rejected: deciding by reachability at compile time. The listen call is reachable
 arguments decide. Rejected for now: a build note when low-pause is picked; with the switch, the choice no longer
 costs a run that does not serve. What is left is the barrier's test of `H_MARKING` on pointer stores; the loops that
 motivated this store floats and bytes, which have no barrier.
+
+## Amendment 2026-12-09: an idle worker takes work a blocked thread holds (kksimp/ail#2519)
+
+Decided by: AI (delegated, ADR 0076).
+
+A thread's own mark stack is taken only by that thread, when it next pays for an allocation. A thread that queued
+work there through the barrier and then blocked (a server waiting for a connection, a sleep) held the mark open for
+as long as it waited: the idle workers saw work they could not take and woke every millisecond. With 4 workers an
+idle process used 8% of a core; Allium's 65-thread pool used about 70%. Now a worker that finds no work it can take
+waits 1 ms, and when no thread marked in that time (`H_IWORK` unchanged, the shared stack empty) it makes a short
+stop that moves every thread's stack to the shared one (`gc_inc_share_all`). The workers then finish the mark
+outside the stop, and the process goes idle. The stop only copies entries: 0.1 ms worst pause in the test, the
+same as without it. Test: `tests/native/run/gc_lowpause_idle.ail` (CPU time from `/proc`, Linux only).
+
+Rejected: finishing the mark in that stop (`gc_inc_end`): the stop then marks all that is left, 4.4 ms in the
+test. Rejected: taking another thread's stack without a stop: its owner pushes to it with no lock. Rejected: a
+blocked thread handing over its stack in `blocked_enter`: that code must keep no value across its calls (it records
+the caller's registers for the collector), and it runs before every blocking system call.
