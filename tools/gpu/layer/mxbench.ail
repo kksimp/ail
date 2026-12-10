@@ -4,6 +4,10 @@
 ## and 1024 tokens. Prints each one's ms and TFLOP/s per matrix, the layer's total, and the largest difference of its outputs
 ## from `gemm_u4f`'s. `xh` reads the activations as half precision from device memory (the Prefiller's are f32): it shows
 ## what producing half activations would gain. The weights are made up, so only the time counts.
+## Then the epilogues (`gemm_x_job_ex`) at each of `AIL_GPU_MX_GU` and `AIL_GPU_MX_DOWN` (default 64 64 32 hmma): gate_up
+## plain, with the SwiGLU (`glu`) and written as half (`glu oh`); down plain, adding the residual (`res`) and reading half
+## activations too (`xh res`, after `glu oh`). The plain rows leave out the passes the epilogues remove (the SwiGLU, the add):
+## `AIL_GPU_PREFILL_TIMING=1` times those.
 ## Run: `./ail run tools/gpu/layer/mxbench.ail [REPS] [VARIANTS]`, VARIANTS a `;`-separated list of `AIL_GPU_GEMM_MX` values
 ## (default: the list below).
 use std.gpu
@@ -48,6 +52,15 @@ VARIANTS := [
     "32 128 32",
     "32 32 32 xh",
     "64 64 32 xh",
+    "32 64 32 wm1",
+    "32 128 32 wm1 hmma sgl",
+    "64 64 32 hmma",
+    "32 64 32 hmma",
+    "32 64 32 hmma sgl",
+    "64 32 32 hmma",
+    "64 64 64 hmma",
+    "64 64 32 hmma nopf",
+    "64 64 32 hmma db",
 ]
 
 fn noise(n int, seed int) bytes
@@ -79,28 +92,74 @@ fn time_jobs(dev gpu.Device, jobs List[gpu.Job], reps int) float ! gpu.GpuError
         dev.run_all(jobs)?
     ms(time.mono_ns() - t0) / reps.to_float()
 
-## The `GemmX` of an `AIL_GPU_GEMM_MX`-style text, plus the word `xh`.
+## The `GemmX` of an `AIL_GPU_GEMM_MX`-style text (with the words `xh`, `wm1`, `wm4`).
 fn shape_of(text str) quant.GemmX
-    words := text.split(" ")
-    mut g := quant.GemmX()
-    if words.len() >= 3
-        g.bm = words[0].to_int() else 32
-        g.bn = words[1].to_int() else 32
-        g.bk = words[2].to_int() else 32
-    for wd in words
-        if wd == "hmma"
-            g.hmma = true
-        elif wd == "xf"
-            g.xf = true
-        elif wd == "sgl"
-            g.sgl = true
-        elif wd == "db"
-            g.db = true
-        elif wd == "nopf"
-            g.pf = false
+    quant.gemm_x_parse(text)
+
+## Times `g` with the epilogue options of `opts` (words glu, oh, res, xh) on `rows` x `cols` for `ntok` tokens: ms.
+fn time_epi(
+    dev gpu.Device,
+    base quant.GemmX,
+    opts str,
+    rows int,
+    cols int,
+    ntok int,
+    reps int,
+) float ! gpu.GpuError
+    mut g := base
+    for wd in opts.split(" ")
+        if wd == "glu"
+            g.glu = true
+        elif wd == "oh"
+            g.oh = true
+        elif wd == "res"
+            g.res = true
         elif wd == "xh"
             g.xh = true
-    g
+    group := 64
+    w := dev.upload(noise(rows * cols / 2, rows + cols))?
+    sc := dev.upload(halves(rows * cols / group, 0x2400))?
+    bi := dev.upload(halves(rows * cols / group, 0xB000))?
+    x := dev.upload(halves(ntok * cols * 2, 0x3000))?
+    bias := dev.buffer(4 * rows)?
+    orows := if g.glu then rows / 2 else rows
+    out := dev.buffer(4 * ntok * orows)?
+    res := dev.buffer(4 * ntok * orows)?
+    p := quant.gemm_x_pipeline(dev, g)?
+    j := quant.gemm_x_job_ex(
+        p,
+        g,
+        w,
+        sc,
+        bi,
+        x,
+        bias,
+        out,
+        res,
+        orows,
+        cols,
+        ntok,
+        group,
+        0,
+        false,
+        orows,
+        0,
+        [],
+    )
+    time_jobs(dev, [j], reps)
+
+## The epilogues' table (see the header).
+fn epilogues(dev gpu.Device, reps int) ! gpu.GpuError
+    gu := quant.gemm_x_parse(env.get("AIL_GPU_MX_GU") else "64 64 32 hmma")
+    dn := quant.gemm_x_parse(env.get("AIL_GPU_MX_DOWN") else "64 64 32 hmma")
+    for ntok in [128, 512, 1024]
+        mut line := "{ntok} tokens, epilogues: gate_up [{gu.name()}]"
+        for opts in ["", "glu", "glu oh"]
+            line = "{line} {opts}: {time_epi(dev, gu, opts, 17920, 1536, ntok, reps)?:.3} ms;"
+        line = "{line}\n  down [{dn.name()}]"
+        for opts in ["", "res", "xh res"]
+            line = "{line} {opts}: {time_epi(dev, dn, opts, 1536, 8960, ntok, reps)?:.3} ms;"
+        print(line)
 
 fn main() ! gpu.GpuError
     args := env.args()
@@ -201,3 +260,4 @@ fn main() ! gpu.GpuError
         for vi in 0..names.len()
             sum = "{sum}\n  mx [{names[vi]}] {total[vi + 1]:.3} ms ({total[0] / total[vi + 1].max(0.000001):.2}x, largest difference {diff[vi + 1]:.2e} of the largest output)"
         print(sum)
+    epilogues(dev, reps)?
