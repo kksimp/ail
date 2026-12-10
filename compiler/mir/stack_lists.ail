@@ -101,6 +101,13 @@ fn sl_stays(f Func, v0 int) bool
                     return false
     true
 
+## Whether a jump goes back to the entry block, which then is no place to set up a frame list once.
+fn sl_entry_reentered(f Func) bool
+    for blk in f.blocks
+        if blk.term.targets.contains(0)
+            return true
+    false
+
 ## The frame words the objects of `native.stack.1` already take in `f`.
 fn sl_words_used(f Func) int
     mut words := 0
@@ -138,12 +145,18 @@ fn stack_lists_in(mut f Func) bool
                 consts[i.dst] = i.imm
             elif i.op == "call" and (i.name == "rt.list_new" or i.name == "rt.list_news")
                 found = true
-    if not found
+    if not found or sl_entry_reentered(f)
         return false
+    mut looped := [false for _ in f.blocks]
+    for lp in find_loops(f)
+        for b in lp.blocks
+            looped[b] = true
     mut words := sl_words_used(f)
     mut take := Map[int, int]()
-    for blk in f.blocks
-        for i in blk.insts
+    for b in 0..f.blocks.len()
+        if not looped[b]
+            continue
+        for i in f.blocks[b].insts
             c := sl_capacity(i, consts) else continue
             # The header (one word and three slots) and the element block (one word and `c`).
             need := 4 + 1 + c
@@ -155,6 +168,10 @@ fn stack_lists_in(mut f Func) bool
             words += need
     if take.len() == 0
         return false
+    # The frame words are set up once, on entry (`sl_entry`); where the list
+    # was made, only its `len` goes back to 0.
+    mut entry := List[Inst]()
+    zero := sl_const(mut f, mut entry, 0)
     for b in 0..f.blocks.len()
         mut out := List[Inst]()
         for i in f.blocks[b].insts
@@ -166,25 +183,34 @@ fn stack_lists_in(mut f Func) bool
                 out.push(i)
                 continue
             kind := if i.name == "rt.list_news" then SL_KIND_ATOMIC else SL_KIND_LDATA
-            l := i.dst
-            d := sl_new(mut f, Ty.Int)
-            zero := sl_const(mut f, mut out, 0)
-            room := sl_const(mut f, mut out, c)
-            lh := sl_const(mut f, mut out, sl_header(SL_KIND_LIST, 24))
-            dh := sl_const(mut f, mut out, sl_header(kind, 8 * c))
-            mut sl := inst(l, "salloc", [])
-            sl.imm = 24
-            out.push(sl)
-            sl_store(mut out, l, -8, lh)
-            mut sd := inst(d, "salloc", [])
-            sd.imm = 8 * c
-            out.push(sd)
-            sl_store(mut out, d, -8, dh)
-            sl_store(mut out, l, 0, zero)
-            sl_store(mut out, l, 8, room)
-            sl_store(mut out, l, 16, d)
+            sl_entry(mut f, mut entry, i.dst, c, kind, zero)
+            sl_store(mut out, i.dst, 0, zero)
         f.blocks[b].insts = out
+    entry.extend(f.blocks[0].insts)
+    f.blocks[0].insts = entry
     true
+
+## The frame list `l` of room `c`, set up on entry: its two blocks, their
+## header words, its header slots, and elements cleared, so that no word of
+## the frame holds an old pointer the collector would follow (ADR 1450).
+fn sl_entry(mut f Func, mut out List[Inst], l int, c int, kind int, zero int)
+    d := sl_new(mut f, Ty.Int)
+    room := sl_const(mut f, mut out, c)
+    lh := sl_const(mut f, mut out, sl_header(SL_KIND_LIST, 24))
+    dh := sl_const(mut f, mut out, sl_header(kind, 8 * c))
+    mut sl := inst(l, "salloc", [])
+    sl.imm = 24
+    out.push(sl)
+    sl_store(mut out, l, -8, lh)
+    mut sd := inst(d, "salloc", [])
+    sd.imm = 8 * c
+    out.push(sd)
+    sl_store(mut out, d, -8, dh)
+    sl_store(mut out, l, 0, zero)
+    sl_store(mut out, l, 8, room)
+    sl_store(mut out, l, 16, d)
+    for k in 0..c
+        sl_store(mut out, d, 8 * k, zero)
 
 fn sl_new(mut f Func, t Ty) int
     v := f.vals.len()
