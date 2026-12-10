@@ -1412,12 +1412,32 @@ fn extra_chan(f FrameHdr, i int, fw int, fh int) Chan
     c.d = zeros(c.w * c.h)
     c
 
-# The extra channels upsampled each by its own factor to ow x oh (K.2).
-fn upsample_extras(m Meta, f FrameHdr, chans List[Chan], ow int, oh int) List[Chan]
-    mut out := List[Chan]()
+# The extra channels upsampled each by its own factor to ow x oh (K.2), unrounded.
+fn upsample_extras_f(m Meta, f FrameHdr, chans List[Chan], ow int, oh int) List[List[float]]
+    mut out := List[List[float]]()
     for i, c in chans.enumerate()
         k := f.ecups[i]
-        out.push(if k > 1 then upsample_chan(c, c.w, c.h, k, up_weights(m, k), ow, oh) else c)
+        a := floats(c.d)
+        out.push(if k > 1 then upsample(a, c.w, c.h, k, up_weights(m, k), ow, oh) else a)
+    out
+
+# Upsampled extra channels as rounded channels beside their float samples (kept so that
+# blending and patches see them unrounded, as libjxl's).
+fn ecs_of(m Meta, f FrameHdr, chans List[Chan], ow int, oh int, mut ecf List[List[float]]) List[Chan]
+    if not f.ecups.any(|u| u > 1)
+        return chans
+    ups := upsample_extras_f(m, f, chans, ow, oh)
+    ecf = ups
+    mut out := List[Chan]()
+    for i, c in chans.enumerate()
+        if f.ecups[i] > 1
+            mut o := chan(ow, oh, 0, 0)
+            o.d.reserve(ups[i].len())
+            for v in ups[i]
+                o.d.push((v + 0.5).floor().to_int())
+            out.push(o)
+        else
+            out.push(c)
     out
 
 fn zeros(n int) List[int]
@@ -2294,8 +2314,10 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
         ecups: [],
     )
     nextra := m.extras.len()
-    for _ in 0..nextra
-        f.ecups.push(1)
+    # An extra channel's dim_shift (std.jxl.7) multiplies its upsampling: it is coded that
+    # much smaller and upsampled by the product (as libjxl, at most 8).
+    for e in m.extras
+        f.ecups.push(1 << e.shift)
     if b.flag()
         return f
     f.kind = b.u(2)
@@ -2309,7 +2331,7 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
         f.ups = b.u32(0, 1, 0, 2, 0, 4, 0, 8)
         mut i := 0
         while i < nextra
-            f.ecups[i] = b.u32(0, 1, 0, 2, 0, 4, 0, 8)
+            f.ecups[i] = b.u32(0, 1, 0, 2, 0, 4, 0, 8) << m.extras[i].shift
             i += 1
     if f.modular
         f.gshift = b.u(2)
@@ -2486,6 +2508,8 @@ struct Decoded
     # canvas of blended frames (std.jxl.9); empty otherwise.
     col List[List[float]]
     ycc bool
+    # Upsampled extra channels as floats, unrounded (empty when none is upsampled).
+    ecf List[List[float]]
 
 # A modular group decoded (G.1.3): its channels and, per channel, the frame channel,
 # x0 and y0 it goes to; or why it failed.
@@ -2641,7 +2665,7 @@ fn decode_frame(
     # An extra channel may be upsampled more than the colour (K.2): it is coded at
     # 1 / (its factor / the frame's) of the frame's size.
     for u in f.ecups
-        if u < f.ups
+        if u < f.ups or u > 8
             return bad(JxlKind.BadStream, "an extra channel upsampled {u}x in a {f.ups}x frame")
     if f.ups > 1
         fw = cdiv(fw, f.ups)
@@ -2690,16 +2714,11 @@ fn decode_frame(
         chans.push(chan(fw, fh, 0, 0))
         i += 1
     for ei, e in m.extras.enumerate()
-        if e.shift != 0
-            return bad(JxlKind.Unsupported, "a subsampled extra channel")
         chans.push(extra_chan(f, ei, fw, fh))
     # Extra channels upsampled more than the colour.
-    ecx := f.ecups.any(|u| u != f.ups)
-    if ecx and ((f.flags & 2) != 0 or not (f.kind == 0 or f.kind == 3))
-        return bad(
-            JxlKind.Unsupported,
-            "an extra channel upsampled apart in a reference frame or with patches",
-        )
+    mut ecx := f.ecups.any(|u| u != f.ups)
+    if ecx and (f.flags & 2) != 0 and f.ups > 1
+        return bad(JxlKind.Unsupported, "an extra channel upsampled apart with patches in an upsampled frame")
     for mut c in chans
         c.d = zeros(c.w * c.h)
     out := decode_modular(mut s, mut chans, 0, has_gt, gtree, gcode, gd, logtab)?
@@ -2815,6 +2834,13 @@ fn decode_frame(
     inverse_transforms(mut chans, out.trs, bits)?
     if chans.len() != ncol + m.extras.len()
         return bad(JxlKind.BadStream, "the transforms change the channel count")
+    # Patches are drawn on extra channels at the frame's size: upsampled ones first.
+    if patches.len() > 0 and ecx
+        mut ef := List[List[float]]()
+        ups := ecs_of(m, f, chans[ncol..], fw, fh, mut ef)
+        chans = chans[0..ncol]
+        chans.extend(ups)
+        ecx = false
     if patches.len() > 0 and not m.xyb
         mut no_col := List[List[float]]()
         add_patches(mut no_col, mut chans, ncol, fw, fh, patches, m, xrefs)?
@@ -2825,11 +2851,23 @@ fn decode_frame(
             upsample_chan(chans[c], fw, fh, f.ups, wt, f.cw, f.ch) par
             for c in 0..ncol
         ] else chans[0..ncol]
-        up.extend(upsample_extras(m, f, chans[ncol..], f.cw, f.ch))
-        return Decoded(chans: up, px8: [], w: f.cw, h: f.ch, rgb: false, xyb: [], col: [], ycc: false)
+        mut ecf := List[List[float]]()
+        up.extend(ecs_of(m, f, chans[ncol..], f.cw, f.ch, mut ecf))
+        return Decoded(
+            chans: up,
+            px8: [],
+            w: f.cw,
+            h: f.ch,
+            rgb: false,
+            xyb: [],
+            col: [],
+            ycc: false,
+            ecf: ecf,
+        )
     # An XYB modular frame (I.3, used as a patch source): Y, X and B scaled by the LF
     # dequant factors, B relative to Y.
     mut xyb := List[List[float]]()
+    mut ecf := List[List[float]]()
     if m.xyb and ncol == 3
         mut px := List[float]()
         mut py := List[float]()
@@ -2863,7 +2901,7 @@ fn decode_frame(
                 wt := up_weights(m, f.ups)
                 low := xyb
                 xyb = [upsample(low[c], fw, fh, f.ups, wt, ow, oh) par for c in 0..3]
-            ups := upsample_extras(m, f, chans[3..], ow, oh)
+            ups := ecs_of(m, f, chans[3..], ow, oh, mut ecf)
             chans = chans[0..3]
             chans.extend(ups)
         # A shown lossy modular frame: its XYB samples to RGB, as for VarDCT.
@@ -2876,10 +2914,21 @@ fn decode_frame(
             while k < chans.len()
                 rgb.push(chans[k])
                 k += 1
-            return Decoded(chans: rgb, px8: [], w: ow, h: oh, rgb: true, xyb: xyb, col: xyb, ycc: false)
+            return Decoded(
+                chans: rgb,
+                px8: [],
+                w: ow,
+                h: oh,
+                rgb: true,
+                xyb: xyb,
+                col: xyb,
+                ycc: false,
+                ecf: ecf,
+            )
         if f.ups > 1
             return bad(JxlKind.Unsupported, "an upsampled XYB modular frame that is not shown")
-    Decoded(chans: chans, px8: [], w: fw, h: fh, rgb: false, xyb: xyb, col: [], ycc: false)
+        return Decoded(chans: chans, px8: [], w: ow, h: oh, rgb: false, xyb: xyb, col: [], ycc: false, ecf: ecf)
+    Decoded(chans: chans, px8: [], w: fw, h: fh, rgb: false, xyb: xyb, col: [], ycc: false, ecf: ecf)
 
 # ---------------------------------------------------------------- VarDCT (18181-1 I, std.jxl.8)
 
@@ -5028,14 +5077,9 @@ fn decode_vardct(
     # the small ones here, the rest in the LF groups and the pass groups (G.1.3).
     mut ech := List[Chan]()
     for ei, e in m.extras.enumerate()
-        if e.shift != 0
-            return bad(JxlKind.Unsupported, "a subsampled extra channel")
         ech.push(extra_chan(f, ei, fw, fh))
-    if f.ecups.any(|u| u != f.ups) and ((f.flags & 2) != 0 or not (f.kind == 0 or f.kind == 3))
-        return bad(
-            JxlKind.Unsupported,
-            "an extra channel upsampled apart in a reference frame or with patches",
-        )
+    if f.ecups.any(|u| u != f.ups) and (f.flags & 2) != 0 and f.ups > 1
+        return bad(JxlKind.Unsupported, "an extra channel upsampled apart with patches in an upsampled frame")
     mut estop := 0
     mut etrs := List[Transform]()
     if ech.len() > 0
@@ -5315,9 +5359,15 @@ fn decode_vardct(
         inverse_transforms(mut ech, etrs, m.depth.bits)?
         if ech.len() != m.extras.len()
             return bad(JxlKind.BadStream, "the transforms change the extra channel count")
+    mut ecdone := false
     if patches.len() > 0
         if f.ycc
             return bad(JxlKind.Unsupported, "patches on a YCbCr frame")
+        # Patches are drawn on extra channels at the frame's size: upsampled ones first.
+        if f.ecups.any(|u| u > 1)
+            mut ef := List[List[float]]()
+            ech = ecs_of(m, f, ech, fw, fh, mut ef)
+            ecdone = true
         add_patches(mut out, mut ech, 0, fw, fh, patches, m, xrefs)?
     mut ow := fw
     mut oh := fh
@@ -5342,6 +5392,7 @@ fn decode_vardct(
             xyb: [],
             col: [],
             ycc: false,
+            ecf: [],
         )
     mut chans := if f.ycc then ycc_to_rgb(out, ow * oh, (1 << out_bits(m)) - 1) else xyb_to_rgb(
         out,
@@ -5351,19 +5402,24 @@ fn decode_vardct(
     )
     if m.space == 1
         chans = [chans[1]]
+    mut ecf := List[List[float]]()
     if ech.len() > 0
-        for c in upsample_extras(m, f, ech, ow, oh)
-            chans.push(c)
-    # An LF frame keeps its XYB samples for the frame it serves.
+        if ecdone
+            chans.extend(ech)
+        else
+            chans.extend(ecs_of(m, f, ech, ow, oh, mut ecf))
+    # An LF frame keeps its XYB samples for the frame it serves, a reference frame for
+    # patches.
     Decoded(
         chans: chans,
         px8: [],
         w: ow,
         h: oh,
         rgb: true,
-        xyb: if f.kind == 1 then out else List[List[float]](),
+        xyb: if f.kind == 1 or (f.kind == 2 and not f.ycc) then out else List[List[float]](),
         col: if f.kind == 0 or f.kind == 3 then out else List[List[float]](),
         ycc: f.ycc,
+        ecf: ecf,
     )
 
 # The patch dictionary (K.3): rectangles of a saved reference frame added to this
@@ -6591,7 +6647,12 @@ fn frame_floats(dc Decoded, m Meta) List[float] ! JxlError
     mut k := ne - 1
     while k >= 0
         if m.extras[k].kind == 0
-            al = unit_floats(dc.chans[nc + k].d, m.extras[k].depth)
+            ed := m.extras[k].depth
+            if dc.ecf.len() == ne and not ed.float
+                inv := 1.0 / ((1 << ed.bits) - 1).to_float()
+                al = dc.ecf[k].map(|v| v * inv)
+            else
+                al = unit_floats(dc.chans[nc + k].d, ed)
         k -= 1
     mut px := List[float]()
     px.reserve(n * 4)
@@ -6718,7 +6779,13 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
             xrefs[3 + f.lf_level] = dc.xyb
             continue
         if f.kind == 2 and dc.xyb.len() == 3
+            # An XYB reference frame: its XYB samples for patches and, when it has RGB too,
+            # its colour for frames blended onto it.
             xrefs[f.save_as] = place_ref(dc, f, m.extras.len(), cw, chh)
+            if dc.rgb
+                mut full := zerosf_n(cw * chh * 4)
+                blend_onto(mut full, cw, chh, frame_floats(dc, m)?, f, dc.w, dc.h)
+                refs[f.save_as] = full
             continue
         if dc.px8.len() > 0
             frames.push(Frame(
@@ -6765,11 +6832,12 @@ fn place_ref(dc Decoded, f FrameHdr, ne int, cw int, chh int) List[List[float]]
     if dc.xyb.len() == 3
         for p in dc.xyb
             planes.push(p)
-        for k in dc.chans.len() - ne..dc.chans.len()
-            planes.push(floats(dc.chans[k].d))
     else
-        for c in dc.chans
+        for c in dc.chans[0..dc.chans.len() - ne]
             planes.push(floats(c.d))
+    # Upsampled extra channels unrounded.
+    for k in 0..ne
+        planes.push(if dc.ecf.len() == ne then dc.ecf[k] else floats(dc.chans[dc.chans.len() - ne + k].d))
     mut out := List[List[float]]()
     for pl in planes
         mut a := List[float]()
