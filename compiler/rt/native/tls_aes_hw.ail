@@ -6,6 +6,18 @@
 ## bodies are the fallback. `aes_hw_ok` is 0 where no kernel exists, and the
 ## bit-sliced code of tls_aes.ail runs instead.
 
+## `aes_hw_ok`, asked once a process (#2428): on x86-64 it is CPUID, which traps in a virtual machine, and every
+## TLS connection sets up keys. The answer is kept in bits 6 (known) and 7 (has the instructions) of the
+## `DOTPROD_OK` global (bdp.ail), as `sha_hw_on` keeps its own.
+fn aes_hw_on() bool
+    p := global(DOTPROD_OK)
+    v := load64(p)
+    if v.bit_and(64) != 0
+        return v.bit_and(128) != 0
+    ok := aes_hw_ok() != 0
+    store64(p, load64(p).bit_or(if ok then 192 else 64))
+    ok
+
 ## 1 when the CPU has the instructions the kernels use. x86-64 assembles this
 ## as a CPUID check; here, ARM64 on macOS (every core there has AES and PMULL)
 ## and ARM64 on Linux, which reads the kernel's AT_HWCAP.
