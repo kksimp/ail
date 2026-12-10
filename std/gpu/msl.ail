@@ -3700,6 +3700,10 @@ fn Lw.if_stmt(mut self, n Node)
         self.emit(255, [])
         self.dead = true
 
+## A `for` or `while` loop with a condition is rotated: the condition is tested once before the loop, then in the continue
+## block after each step, which branches back or leaves. No block of the loop runs after the test fails, which lavapipe
+## needs: it runs a top-tested loop's body once more with every lane off and still loads at a uniform address, past the
+## buffer's end (#2501). The condition is evaluated the same number of times, in the same order, as in C.
 fn Lw.loop_stmt(mut self, n Node)
     if self.unroll(n)
         return
@@ -3707,18 +3711,19 @@ fn Lw.loop_stmt(mut self, n Node)
     if n.a >= 0
         self.stmt(n.a)
     header := self.id()
-    cond_l := self.id()
     body_l := self.id()
     cont_l := self.id()
     merge := self.id()
-    self.branch(header)
+    skip := self.id()
+    if n.b >= 0
+        c0 := self.convert(self.expr(n.b), self.t_bool()).id
+        self.emit(247, [skip, 0])
+        self.emit(250, [c0, header, skip])
+    else
+        self.branch(header)
     self.label(header)
     self.emit(246, [merge, cont_l, 0])
-    self.emit(249, [cond_l])
-    self.dead = true
-    self.label(cond_l)
-    c := if n.b >= 0 then self.convert(self.expr(n.b), self.t_bool()).id else self.cbool(true)
-    self.emit(250, [c, body_l, merge])
+    self.emit(249, [body_l])
     self.dead = true
     self.label(body_l)
     self.merges.push(merge)
@@ -3732,8 +3737,16 @@ fn Lw.loop_stmt(mut self, n Node)
     self.label(cont_l)
     if n.c >= 0
         self.expr(n.c)
-    self.branch(header)
-    self.label(merge)
+    if n.b >= 0
+        c := self.convert(self.expr(n.b), self.t_bool()).id
+        self.emit(250, [c, header, merge])
+        self.dead = true
+        self.label(merge)
+        self.branch(skip)
+        self.label(skip)
+    else
+        self.branch(header)
+        self.label(merge)
     self.pop_scope()
 
 ## The most iterations a loop with constant bounds is unrolled to.
