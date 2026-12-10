@@ -2093,9 +2093,10 @@ fn Prefiller.mx_ok(self, m QMat, ntok int) bool
 
 ## The `gemm_mx` shape of a product of `m` by `ntok` tokens (std.gpu.55): `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`, `AIL_GPU_MX_GU` or
 ## `AIL_GPU_MX_DOWN` (as `AIL_GPU_GEMM_MX`, by the matrix's shape) when set, else `AIL_GPU_GEMM_MX`'s when set. Unset, gate_up
-## and down take 64 64 32 hmma from `AIL_GPU_MX_WIDE` tokens (default 256; 0 never), the rest 32 64 32: the M2 measured the
-## layer's products 1.25x the u4f product with them at 512 and 1024 tokens against 1.21x (gate_up 1.27x, down 1.23x), but
-## 1.16x against 1.21x at 128. Half fragments of the half tiles give the same sums (a product of two halves is exact in f32).
+## and down take 64 64 32 hmma from `AIL_GPU_MX_WIDE` tokens (default 512; 0 never): the M2 measured their products 2.5%
+## faster with it in a batch of 512 but 5% slower in one of 287 (gate_up 241 against 226 ms); below that gate_up takes
+## 32 64 32 wm1 (as fast as 32 64 32, and its SwiGLU epilogue measured free: 14.11 against 13.99 ms at 512 tokens), the rest
+## 32 64 32. Half fragments of the half tiles give the same sums (a product of two halves is exact in f32).
 fn Prefiller.mx_shape(self, m QMat, ntok int) quant.GemmX
     kind := self.mx_kind(m)
     knob := if kind == "" then "" else env.get("AIL_GPU_MX_{kind}") else ""
@@ -2103,9 +2104,11 @@ fn Prefiller.mx_shape(self, m QMat, ntok int) quant.GemmX
         return quant.gemm_x_parse(knob)
     if (env.get("AIL_GPU_GEMM_MX") else "") != ""
         return quant.gemm_x_knob()
-    wide := (env.get("AIL_GPU_MX_WIDE") else "256").to_int() else 256
+    wide := (env.get("AIL_GPU_MX_WIDE") else "512").to_int() else 512
     if (kind == "GU" or kind == "DOWN") and wide > 0 and ntok >= wide
         return quant.GemmX(bm: 64, bn: 64, bk: 32, hmma: true)
+    if kind == "GU"
+        return quant.GemmX(wm: 1)
     quant.GemmX()
 
 ## The `gemm_mx` pipeline of `g`, made once (std.gpu.55).

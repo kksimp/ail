@@ -136,11 +136,11 @@ using namespace metal;
 #endif
 #if MX_OH
 #define MX_OT half
-#define MX_OT2 half2
 #else
 #define MX_OT float
-#define MX_OT2 float2
 #endif
+// a loop unrolled in full (MLX's STEEL_PRAGMA_UNROLL)
+#define MX_UNROLL _Pragma("clang loop unroll(full)")
 // the constants' buffer indices: after `res` with MX_RES
 #if MX_RES
 #define MX_K6 7
@@ -334,7 +334,23 @@ kernel void gemm_mx(
         buf = 1 - buf;
 #endif
     }
-    // the results from the accumulators: token t0 + tm + 8 MX_WM i + fm, rows r0 + tn + 8 MX_WN j + fn and the next
+    // the results from the accumulators: token t0 + tm + 8 MX_WM i + fm, rows r0 + tn + 8 MX_WN j + fn and the next. The loops
+    // are unrolled in full (as MLX's STEEL_PRAGMA_UNROLL), so `acc` is never indexed by a variable: a loop left rolled would put
+    // the accumulators in memory for the whole kernel (the suspected cause of gate_up at 32 64 32 taking twice as long with
+    // the SwiGLU epilogue on the M2, whose larger body the compiler may not unroll by itself).
+#if MX_GLU
+    // first the gate and up sums of this lane, out of the fragments (a small body); then the SwiGLU and the stores
+    float2 gs[MX_TM][MX_TN / 2], us[MX_TM][MX_TN / 2];
+    MX_UNROLL
+    for (int i = 0; i < MX_TM; i++) {
+        MX_UNROLL
+        for (int j = 0; j < MX_TN / 2; j++) {
+            gs[i][j] = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
+            us[i][j] = reinterpret_cast<thread float2 &>(acc[i][j + MX_TN / 2].thread_elements());
+        }
+    }
+#endif
+    MX_UNROLL
     for (int i = 0; i < MX_TM; i++) {
         int t = t0 + tm + 8 * MX_WM * i + fm;
         if (t >= ntok) continue;
@@ -343,31 +359,24 @@ kernel void gemm_mx(
         device const float *rp = res + ulong(t) * ulong(ostride) + ulong(obase);
 #endif
 #if MX_GLU
-        // fragment j (gate rows) and j + MX_TN / 2 (the same rows of the up product, MX_BN / 2 further) are in this lane;
-        // straight-line code (no vector indexed by a variable) and the pair stored as one 4- or 8-byte vector when aligned
+        // fragment j (gate rows) and j + MX_TN / 2 (the same rows of the up product, MX_BN / 2 further) are in this lane
+        MX_UNROLL
         for (int j = 0; j < MX_TN / 2; j++) {
             int r = r0 + tn + 8 * MX_WN * j + fn;
-            if (r >= rows) continue;
-            float2 g = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
-            float2 u = reinterpret_cast<thread float2 &>(acc[i][j + MX_TN / 2].thread_elements());
-            float gx = g.x + (hasb != 0 ? bias[r] : 0.0f);
-            float ux = u.x + (hasb != 0 ? bias[rows + r] : 0.0f);
-            float ox = gx / (1.0f + mx_exp(-gx)) * ux;
+            float2 g = gs[i][j], u = us[i][j];
+            if (r < rows) {
+                float gi = g.x + (hasb != 0 ? bias[r] : 0.0f);
+                float ui = u.x + (hasb != 0 ? bias[rows + r] : 0.0f);
+                op[r] = MX_OT(gi / (1.0f + mx_exp(-gi)) * ui);
+            }
             if (r + 1 < rows) {
-                float gy = g.y + (hasb != 0 ? bias[r + 1] : 0.0f);
-                float uy = u.y + (hasb != 0 ? bias[rows + r + 1] : 0.0f);
-                float oy = gy / (1.0f + mx_exp(-gy)) * uy;
-                if (((ulong(t) * ulong(ostride) + ulong(obase) + ulong(r)) & 1) == 0) {
-                    *(device MX_OT2 *)(op + r) = MX_OT2(MX_OT(ox), MX_OT(oy));
-                } else {
-                    op[r] = MX_OT(ox);
-                    op[r + 1] = MX_OT(oy);
-                }
-            } else {
-                op[r] = MX_OT(ox);
+                float gi = g.y + (hasb != 0 ? bias[r + 1] : 0.0f);
+                float ui = u.y + (hasb != 0 ? bias[rows + r + 1] : 0.0f);
+                op[r + 1] = MX_OT(gi / (1.0f + mx_exp(-gi)) * ui);
             }
         }
 #else
+        MX_UNROLL
         for (int j = 0; j < MX_TN; j++) {
             int r = r0 + tn + 8 * MX_WN * j + fn;
             float2 v = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());

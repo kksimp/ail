@@ -908,7 +908,7 @@ stored from the fragments to `out` as `gemm_f_job_shape`; the tiles must fit 32 
 this way, the shape from `AIL_GPU_GEMM_MX` ("BM BN BK" then any of hmma, xf, sgl, db, nopf; `quant.gemm_x_knob()`, named
 by `GemmX.name()`; default 32 64 32, the M2's fastest; also wm1, wm4, xh), or per product from `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`,
 `AIL_GPU_MX_GU` and `AIL_GPU_MX_DOWN` when set; with neither knob set gate_up and down take 64 64 32 hmma from
-`AIL_GPU_MX_WIDE` tokens (default 256, 0 never), the M2's fastest for them. A `Prefiller` makes the pipelines its passes take
+`AIL_GPU_MX_WIDE` tokens (default 512, 0 never), the M2's fastest for them there, and gate_up 32 64 32 wm1 below. A `Prefiller` makes the pipelines its passes take
 when it opens (`AIL_GPU_MX_WARM=0`: at first use). `quant.gemm_x_job_ex(p, g, w, sc, bi, x, bias, out, res, rows, ...)` adds the
 epilogues: with `g.res` each output is `res` at the same place plus the product (`Ops32.add`'s bits); with `g.glu` the weights'
 rows are a gated product's gate then up rows, `rows` the output's, and each output is SwiGLU's `g / (1 + exp32(-g)) * u` of
