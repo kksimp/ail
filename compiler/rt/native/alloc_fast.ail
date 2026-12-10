@@ -1,0 +1,121 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The allocation fast path the code generator copies into call sites
+## (mir/lower_allocfast.ail, native.alloc.1, ADR 1559). Each function here is
+## a leaf, written out in full with no helper calls, that takes a small block
+## the way `alloc_z` (one thread: the shared class tables, counted against
+## `H_FASTLIM`) or its thread path (threads: the running thread's cache, ADR
+## 0943) would, and returns 0 where that fast path would not serve: a time or
+## limit check due, the class with nothing ready, the count past the limit,
+## Windows threads (they find their slot by id, `tb_fast`). The call site then
+## calls the full runtime function, which does everything else.
+
+## `obj_new(size, kind)` for an object of at most 56 bytes, or 0. The whole
+## slot after the header is cleared with stores, free-list block or not (no
+## `H_DIRTY` test), as `obj_new` clears it.
+fn alloc_fast_obj(size int, kind int) int
+    if size > 56 or load64(global(LIM_TICK)) != 0
+        return 0
+    idx := (size + 23).shr(4)
+    csz := idx.shl(4)
+    m := load64(global(HEAP))
+    mut s := m
+    # The new count (one thread), or 0 (threads count nothing).
+    mut a := 0
+    if load64(global(MULTI)) != 0
+        if target() == 3
+            return 0
+        d := sp() - load64(global(STACKS))
+        mut k := 0
+        if d >= 0 and d < MAXW * STACK_SZ
+            k = d.shr(23) + 1
+        s = load64(m + 8 * H_TBLK) + k * TB_SIZE
+    else
+        a = load64(m + 8 * H_ALLOCD) + csz
+        if a > load64(m + 8 * H_FASTLIM)
+            return 0
+    s = s + idx.shl(3)
+    mut b := load64(s + 8 * H_HEADS)
+    if b != 0
+        store64(s + 8 * H_HEADS, load64(b + 8))
+    else
+        b = load64(s + 8 * H_BUMP)
+        if b == 0 or b + csz > load64(s + 8 * H_BEND)
+            return 0
+        store64(s + 8 * H_BUMP, b + csz)
+    if a != 0
+        store64(m + 8 * H_ALLOCD, a)
+    store64(b + 8, 0)
+    if csz > 16
+        store64(b + 16, 0)
+        store64(b + 24, 0)
+        if csz > 32
+            store64(b + 32, 0)
+            store64(b + 40, 0)
+            if csz > 48
+                store64(b + 48, 0)
+                store64(b + 56, 0)
+    store64(b, kind + size.shl(16))
+    b + 8
+
+## `list_alloc(cap, 8)` with element blocks of kind `kind` (`KIND_LDATA` for
+## `list_new`, `KIND_ATOMIC` for `list_news`), for `cap` of 1 to 29, or 0.
+## The element block is taken first: when the header's class (2, 32 bytes)
+## then has nothing ready, that block, counted, is left unreached and the
+## next collection frees it.
+fn alloc_fast_list(cap int, kind int) int
+    if cap < 1 or cap > 29 or load64(global(LIM_TICK)) != 0
+        return 0
+    n := 8 * cap
+    idx := (n + 23).shr(4)
+    csz := idx.shl(4)
+    m := load64(global(HEAP))
+    mut t := m
+    mut a := 0
+    if load64(global(MULTI)) != 0
+        if target() == 3
+            return 0
+        d := sp() - load64(global(STACKS))
+        mut k := 0
+        if d >= 0 and d < MAXW * STACK_SZ
+            k = d.shr(23) + 1
+        t = load64(m + 8 * H_TBLK) + k * TB_SIZE
+    else
+        a = load64(m + 8 * H_ALLOCD) + csz + 32
+        if a > load64(m + 8 * H_FASTLIM)
+            return 0
+    s := t + idx.shl(3)
+    mut e := load64(s + 8 * H_HEADS)
+    if e != 0
+        store64(s + 8 * H_HEADS, load64(e + 8))
+    else
+        e = load64(s + 8 * H_BUMP)
+        if e == 0 or e + csz > load64(s + 8 * H_BEND)
+            return 0
+        store64(s + 8 * H_BUMP, e + csz)
+    store64(e, kind + n.shl(16))
+    h2 := t + 16
+    mut h := load64(h2 + 8 * H_HEADS)
+    if h != 0
+        store64(h2 + 8 * H_HEADS, load64(h + 8))
+    else
+        h = load64(h2 + 8 * H_BUMP)
+        if h == 0 or h + 32 > load64(h2 + 8 * H_BEND)
+            if a != 0
+                store64(m + 8 * H_ALLOCD, a - 32)
+            return 0
+        store64(h2 + 8 * H_BUMP, h + 32)
+    if a != 0
+        store64(m + 8 * H_ALLOCD, a)
+    store64(h, KIND_LIST + 24.shl(16))
+    store64(h + 8, 0)
+    store64(h + 16, cap)
+    store64(h + 24, e + 8)
+    h + 8
+
+## Keeps the functions above in every build (mir/lower.ail `RT_ROOTS`): the
+## pass that copies them into call sites runs after the runtime is lowered.
+fn alloc_fast_roots()
+    _ := alloc_fast_obj(0, 0)
+    _ := alloc_fast_list(0, 0)
