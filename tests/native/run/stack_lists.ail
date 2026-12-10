@@ -1,0 +1,68 @@
+# List literals that only have their elements read and written live in the
+# function's frame (native.stack.6): each loop turn has its own. Lists pushed
+# onto past their room, and lists of a recursive function, stay on the heap.
+fn depth_sum(d int) int
+    xs := [d, d * 2, d * 3]
+    if d == 0
+        return xs[0] + xs[1] + xs[2]
+    xs[0] + xs[2] + depth_sum(d - 1) - xs[1]
+
+fn words(n int) int
+    mut ws := ["a", "bb"]
+    for i in 0..n
+        # Each turn makes garbage, so collections run while the frame's
+        # list holds the only pointers to its texts.
+        junk := [i, i + 1, i + 2]
+        ws.push("w{i}-{junk[2]}")
+    mut total := 0
+    for w in ws
+        total += w.len()
+    total + ws.len()
+
+fn grow_empty(n int) int
+    mut xs := List[int]()
+    for i in 0..n
+        xs.push(i * i)
+    mut s := 0
+    for i in 0..xs.len()
+        s += xs[i]
+    s
+
+# These lists are returned, stored or passed on, so they keep their heap blocks.
+fn kept(n int) List[int]
+    xs := [n, n + 1]
+    xs
+
+fn total_of(xs List[int]) int
+    mut s := 0
+    for x in xs
+        s += x
+    s
+
+fn main()
+    mut n := 0
+    for i in 0..100000
+        xs := [i, 2]
+        n += xs[0] + xs[1]
+    print(n)
+    print(depth_sum(50))
+    print(words(20000))
+    print(grow_empty(1000))
+    mut m := 0
+    for i in 0..1000
+        ys := [i * 3, i]
+        ys2 := [ys[1], ys[0], 7]
+        m += ys2[0] - ys2[1] + ys2.len()
+    print(m)
+    ks := kept(5)
+    print(ks)
+    mut rows := 0
+    for i in 0..1000
+        inner := [i, i + 1]
+        outer := [inner, [7]]
+        rows += outer[0][1] + outer[1][0] + total_of([i, 3])
+    print(rows)
+    mut flags := [true, false]
+    flags[1] = flags[0]
+    flags.push(false)
+    print(flags.len())
