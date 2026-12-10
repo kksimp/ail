@@ -283,6 +283,10 @@ kernel void MF_NAME(
 // accumulators); a step is two products of 16 columns. Rows of the tiles are `MC_LD` halves (80 bytes, a multiple of 16).
 #define MC_LD 40
 #define MC_CT (MF_BT / 32)
+#ifndef MF_PIPE
+#define MF_PIPE 0
+#endif
+#if MF_PIPE == 0
 kernel void gemm_c16(
     device const uchar *w [[buffer(0)]],
     device const ushort *sc [[buffer(1)]],
@@ -390,6 +394,255 @@ kernel void gemm_c16(
             out[ulong(t) * ulong(ostride) + ulong(obase + r)] = cs[e] + (hasb != 0 ? bias[obase + r] : 0.0f);
     }
 }
+#else
+// The pipelined form (`MF_PIPE` 1, std.gpu.55; `AIL_GPU_C16_PIPE=0` keeps the form above): the same products and sums, so
+// the same results bit for bit, with the steps overlapped. Two sets of tiles in threadgroup memory: step s's activations and
+// weights are converted into set s % 2 from registers, one barrier, then the device loads of step s + 1 are issued into
+// registers and step s's products run while they are in flight. The barrier of step s + 1 also orders the stores into set
+// (s + 1) % 2 after every SIMD group's step-(s - 1) reads of it, so a step has one barrier where the form above has two and
+// waits for its loads. The loads are 16 bytes (`float4`, `uint4`) where the layout allows, with addresses worked out once
+// before the loop; tokens and rows past the edge are clamped to the last one rather than zeroed, as their products land
+// only in results that are not written. The tile is `MF_BT` tokens (32, 64 or 128) by `MP_BR` rows (64 or 128; 128 for the
+// MLX and Q4_K formats, each thread then unpacking a whole row of a step): SIMD group s makes tokens `MF_BT / 2 * (s % 2)`
+// .. +`MF_BT / 2` of rows `MP_BR / 2 * (s / 2)` .. +`MP_BR / 2`. More tokens a tile unpack each weight for more products,
+// more rows read each activation for more. After the loop each SIMD group writes its results through 16 x 16 floats (`cs`,
+// 2 KB: SIMD groups 0 and 2, then 1 and 3).
+#ifndef MP_BR
+#define MP_BR 64
+#endif
+#define MP_NX (MF_BT / 16)
+#define MP_XS (MF_BT * MC_LD)
+#define MP_STAGE (MP_XS + MP_BR * MC_LD)
+#define MP_CR (MP_BR / 32)
+#define MP_NU (MP_BR / 64)
+kernel void gemm_c16(
+    device const uchar *w [[buffer(0)]],
+    device const ushort *sc [[buffer(1)]],
+    device const ushort *bi [[buffer(2)]],
+    device const float *x [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    constant int &rows [[buffer(6)]],
+    constant int &cols [[buffer(7)]],
+    constant int &ntok [[buffer(8)]],
+    constant int &group [[buffer(9)]],
+    constant int &sfmt [[buffer(10)]],
+    constant int &hasb [[buffer(11)]],
+    constant int &ostride [[buffer(12)]],
+    constant int &obase [[buffer(13)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    // two sets of tiles, and 16 x 16 results for two SIMD groups
+    threadgroup half tl[2 * MP_STAGE];
+    threadgroup float cs[2 * 256];
+    int nrt = (rows + MP_BR - 1) / MP_BR;
+#if MF_ORDER == 0
+    int r0 = (int(tg) % nrt) * MP_BR;
+    int t0 = (int(tg) / nrt) * MF_BT;
+#else
+    int ntt = (ntok + MF_BT - 1) / MF_BT;
+    int pan = int(tg) / (MF_ORDER * ntt);
+    int left = nrt - pan * MF_ORDER;
+    int pw = left < MF_ORDER ? left : MF_ORDER;
+    int inp = int(tg) - pan * MF_ORDER * ntt;
+    int r0 = (pan * MF_ORDER + inp % pw) * MP_BR;
+    int t0 = (inp / pw) * MF_BT;
+#endif
+    int it = int(tid);
+    // weights: unit u (16 weights, half `hh0 + u` of a step's 32 columns) of row `lr`; activations: float4 `q` is token
+    // `it / 8 + 16 q` of the tile, columns `it % 8 * 4` .. +4. Shifts and masks, not divisions: these indices are >= 0.
+    int lr = MP_BR == 64 ? it >> 1 : it;
+    int hh0 = MP_BR == 64 ? it & 1 : 0;
+    int row = min(r0 + lr, rows - 1);
+    int xo[MP_NX];
+    for (int q = 0; q < MP_NX; q++) xo[q] = min(t0 + (it >> 3) + 16 * q, ntok - 1) * cols + (it & 7) * 4;
+    int xa = (it >> 3) * MC_LD + (it & 7) * 4;
+    int wa = MP_XS + lr * MC_LD + 16 * hh0;
+#if MF_FMT == 0
+    int groups = cols / group;
+    int gsteps = group / 32;
+    device const uchar *wp = w + ulong(row) * ulong(cols / 2) + ulong(8 * hh0);
+    device const ushort *scp = sc + row * groups;
+    device const ushort *bip = bi + row * groups;
+    // the group of the step being loaded, and its steps left
+    int gl = 0;
+    int gleft = gsteps;
+    uint2 wv[MP_NU];
+    ushort sv, bv;
+#elif MF_FMT == 4
+    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * 144);
+    uint4 hv;
+    uint4 qv[MP_NU];
+#elif MF_WPACK
+    // `wp_q6` of wpack.h: a unit's 16 bytes of ql and of qh as five aligned words each, and the step's two scale bytes
+    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * 210);
+    uint4 qlw[MP_NU], qhw[MP_NU];
+    ushort dv, spv;
+#else
+    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * 210);
+    ushort qlv[8 * MP_NU], qhv[8 * MP_NU];
+    ushort dv;
+    uchar scv[MP_NU];
+#endif
+    float4 u[MP_NX];
+    int st = int(sg) % 2 * (MF_BT / 2);
+    int sr = int(sg) / 2 * (MP_BR / 2);
+    coop_float16x16_acc acc[MC_CT][MP_CR];
+    for (int i = 0; i < MC_CT; i++)
+        for (int j = 0; j < MP_CR; j++) acc[i][j] = coop_float16x16_acc(0.0f);
+    // the device loads of the step at column `kl` go to registers, converted a step later
+    int kl = 0;
+    int nst = cols >> 5;
+    for (int step = 0; step <= nst; step++) {
+        if (step > 0) {
+            // convert the registers of step - 1 into set (step - 1) % 2
+            threadgroup half *ts = tl + ((step - 1) & 1) * MP_STAGE;
+            for (int q = 0; q < MP_NX; q++) {
+                threadgroup half *xp = ts + xa + 16 * q * MC_LD;
+                xp[0] = half(u[q].x);
+                xp[1] = half(u[q].y);
+                xp[2] = half(u[q].z);
+                xp[3] = half(u[q].w);
+            }
+#if MF_FMT == 0
+            float s = mf_scale(sv, sfmt);
+            float b = mf_scale(bv, sfmt);
+#elif MF_FMT == 4
+            int j = ((kl - 32) >> 5) & 7;
+            int k = (j & 3) * 8;
+            uint sj, mj;
+            if (j < 4) {
+                sj = (hv.y >> k) & 63u;
+                mj = (hv.z >> k) & 63u;
+            } else {
+                sj = ((hv.w >> k) & 15u) | (((hv.y >> (k + 6)) & 3u) << 4);
+                mj = ((hv.w >> (k + 4)) & 15u) | (((hv.z >> (k + 6)) & 3u) << 4);
+            }
+            float d = float(as_type<half>(ushort(hv.x & 0xFFFFu))) * float(sj);
+            float m = float(as_type<half>(ushort(hv.x >> 16))) * float(mj);
+            uint sh = uint(j & 1) * 4u;
+#else
+            int i6 = (kl - 32) & 255;
+            int k = (i6 >> 5) & 3;
+            int qs = 4 * (k >> 1);
+            float d6 = float(as_type<half>(dv));
+#endif
+            for (int un = 0; un < MP_NU; un++) {
+                float kv[16];
+#if MF_FMT == 0
+                for (int k = 0; k < 2; k++) {
+                    for (int j = 0; j < 4; j++) {
+                        uint byte = (wv[un][k] >> (8 * j)) & 0xFFu;
+                        kv[8 * k + 2 * j] = fma(s, float(byte & 15u), b);
+                        kv[8 * k + 2 * j + 1] = fma(s, float(byte >> 4), b);
+                    }
+                }
+#elif MF_FMT == 4 && MF_WPACK
+                wp_q4(qv[un], d, m, sh, kv);
+#elif MF_FMT == 4
+                for (int e = 0; e < 4; e++)
+                    for (int b = 0; b < 4; b++)
+                        kv[4 * e + b] = fma(d, float((qv[un][e] >> (8u * uint(b) + sh)) & 15u), -m);
+#elif MF_WPACK
+                float sc6 = d6 * float(as_type<char>(uchar((uint(spv) >> (8u * uint(hh0 + un))) & 0xFFu)));
+                wp_q6(qlw[un], qhw[un], uint(k), sc6, kv);
+#else
+                float sc6 = d6 * float(as_type<char>(scv[un]));
+                for (int e = 0; e < 16; e++) {
+                    int qb = (e & 1) * 8;
+                    int q = ((int(qlv[8 * un + (e >> 1)]) >> (qb + qs)) & 15) | (((int(qhv[8 * un + (e >> 1)]) >> (qb + 2 * k)) & 3) << 4);
+                    kv[e] = sc6 * float(q - 32);
+                }
+#endif
+                for (int e = 0; e < 16; e++) ts[wa + 16 * un + e] = half(kv[e]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (step < nst) {
+            // issue this step's device loads (clamped addresses; kept in registers)
+            for (int q = 0; q < MP_NX; q++) u[q] = *(device const float4 *)(x + ulong(uint(xo[q] + kl)));
+#if MF_FMT == 0
+            for (int un = 0; un < MP_NU; un++) wv[un] = *(device const uint2 *)(wp + ulong(uint(kl) >> 1u) + ulong(8 * un));
+            sv = scp[gl];
+            bv = bip[gl];
+            gleft -= 1;
+            if (gleft == 0) {
+                gl += 1;
+                gleft = gsteps;
+            }
+#elif MF_FMT == 4
+            device const uchar *bp = wp + ulong(uint(kl) >> 8u) * 144ul;
+            hv = *(device const uint4 *)bp;
+            for (int un = 0; un < MP_NU; un++)
+                qv[un] = *(device const uint4 *)(bp + 16 + 32 * ((kl >> 6) & 3) + 16 * (hh0 + un));
+#elif MF_WPACK
+            device const uchar *bp = wp + ulong(uint(kl) >> 8u) * 210ul;
+            int i6 = kl & 255;
+            int n = i6 >> 7;
+            int k = (i6 >> 5) & 3;
+            for (int un = 0; un < MP_NU; un++) {
+                qlw[un] = wp_load16_a2(bp + ulong(64 * n + 32 * (k & 1) + 16 * (hh0 + un)));
+                qhw[un] = wp_load16_a2(bp + ulong(128 + 32 * n + 16 * (hh0 + un)));
+            }
+            spv = *(device const ushort *)(bp + 192 + 8 * n + 2 * k);
+            dv = *(device const ushort *)(bp + 208);
+#else
+            device const uchar *bp = wp + ulong(uint(kl) >> 8u) * 210ul;
+            int i6 = kl & 255;
+            int n = i6 >> 7;
+            int k = (i6 >> 5) & 3;
+            for (int un = 0; un < MP_NU; un++) {
+                device const ushort *ql = (device const ushort *)(bp + 64 * n + 32 * (k & 1) + 16 * (hh0 + un));
+                device const ushort *qh = (device const ushort *)(bp + 128 + 32 * n + 16 * (hh0 + un));
+                for (int e = 0; e < 8; e++) {
+                    qlv[8 * un + e] = ql[e];
+                    qhv[8 * un + e] = qh[e];
+                }
+                scv[un] = bp[192 + 8 * n + hh0 + un + 2 * k];
+            }
+            dv = *(device const ushort *)(bp + 208);
+#endif
+            kl += 32;
+        }
+        if (step > 0) {
+            // step - 1's products from set (step - 1) % 2
+            threadgroup half *ts = tl + ((step - 1) & 1) * MP_STAGE;
+            for (int kk = 0; kk < 32; kk += 16) {
+                coop_half16x16_a a[MC_CT];
+                coop_half16x16_b bm[MP_CR];
+                for (int i = 0; i < MC_CT; i++) coop_load(a[i], ts + (st + 16 * i) * MC_LD + kk, MC_LD, 0);
+                // the weights' tile holds rows of the matrix, the columns of the product's B: column-major
+                for (int j = 0; j < MP_CR; j++) coop_load(bm[j], ts + MP_XS + (sr + 16 * j) * MC_LD + kk, MC_LD, 1);
+                for (int i = 0; i < MC_CT; i++)
+                    for (int j = 0; j < MP_CR; j++) coop_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+            }
+        }
+    }
+    // the results: each SIMD group moves its accumulators one at a time through 16 x 16 floats (the tiles are halves, and a
+    // cooperative matrix is stored only into an array of its own type), each lane writing 8 of them
+    threadgroup float *cw = cs + (int(sg) >> 1) * 256;
+    int lane = it & 31;
+    for (int round = 0; round < 2; round++) {
+        if ((int(sg) & 1) == round) {
+            for (int i = 0; i < MC_CT; i++) {
+                for (int j = 0; j < MP_CR; j++) {
+                    coop_store(acc[i][j], cw, 16, 0);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    for (int e = lane; e < 256; e += 32) {
+                        int t = t0 + st + 16 * i + (e >> 4);
+                        int r = r0 + sr + 16 * j + (e & 15);
+                        if (t < ntok && r < rows)
+                            out[ulong(t) * ulong(ostride) + ulong(obase + r)] = cw[e] + (hasb != 0 ? bias[obase + r] : 0.0f);
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#endif
 #endif
 
 // The product of small batches (std.gpu.55): the same matrix by `MT_NT` tokens (1 to 8, one pipeline each), in the shape of the

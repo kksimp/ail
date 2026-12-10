@@ -2030,8 +2030,9 @@ fn Prefiller.kprods(
                 at += k.rows
         return jobs
     for k in m.kparts
-        jobs.push(quant.gemm_k_job(
-            if ct > 0 then self.gemm_cpipe(k.fmt, ct)? else self.gemm_kpipe(k.fmt, bt)?,
+        br := if ct > 0 then self.coop_rows(k.fmt, ct) else 64
+        jobs.push(quant.gemm_k_job_br(
+            if ct > 0 then self.gemm_cpipe(k.fmt, ct, br)? else self.gemm_kpipe(k.fmt, bt)?,
             k.w,
             x,
             m.bias,
@@ -2041,6 +2042,7 @@ fn Prefiller.kprods(
             ntok,
             m.has_bias,
             bt,
+            br,
             m.rows,
             at,
             [0, 0, 0, 4 * cols * tok0],
@@ -2061,20 +2063,29 @@ fn Prefiller.kq_small(self) int
 ## The tile of the cooperative-matrix product (`quant.gemm_c_pipeline`, std.gpu.55, kksimp/ail#2508) for a batch of `ntok`
 ## tokens, 0 where the products stay on `gemm_u4f`: it needs a device whose `coop_matrix()` is true (Vulkan with the
 ## extension, `AIL_GPU_VK_COOP=0` turns it off; CUDA from compute capability 7.5, `AIL_GPU_CUDA_COOP=0`), the weights' tile in half precision (`halfw`, so `planes` -1 by default) and
-## more than 16 tokens. 64 tokens past 32, else 32; `AIL_GPU_GEMM_TILE` 32 or 64 sets it.
+## more than 16 tokens. 64 tokens past 32, else 32; `AIL_GPU_GEMM_TILE` 32 or 64 sets it (128 with the pipelined form,
+## `quant.c16_pipe()`).
 fn Prefiller.coop_tile(self, ntok int) int
     if ntok <= 16 or not self.halfw() or not self.dec.dev.coop_matrix()
         return 0
     knob := (env.get("AIL_GPU_GEMM_TILE") else "0").to_int() else 0
-    if knob == 32 or knob == 64
+    if knob == 32 or knob == 64 or (knob == 128 and quant.c16_pipe())
         return knob
     if ntok > 32 then 64 else 32
 
-## The cooperative-matrix product's pipeline of a format (`fmt` 0 MLX, 4 Q4_K, 6 Q6_K) and a tile of `bt` tokens.
-fn Prefiller.gemm_cpipe(mut self, fmt int, bt int) gpu.Pipeline ! gpu.GpuError
-    key := "gemmc {fmt} {bt}"
+## The rows of the cooperative-matrix product's tile (`quant.gemm_c_pipeline_br`, std.gpu.55) for a format and a tile of `bt`
+## tokens: 128 for MLX (0) and Q4_K (4) with the pipelined form and at most 64 tokens, so each activation a step is read
+## for twice the rows; else 64 (Q6_K's 2-byte-aligned blocks take twice the loads a row). `AIL_GPU_C16_BR=64` keeps 64.
+fn Prefiller.coop_rows(self, fmt int, bt int) int
+    if bt > 64 or fmt == 6 or not quant.c16_pipe() or (env.get("AIL_GPU_C16_BR") else "") == "64"
+        return 64
+    128
+
+## The cooperative-matrix product's pipeline of a format (`fmt` 0 MLX, 4 Q4_K, 6 Q6_K), a tile of `bt` tokens and `br` rows.
+fn Prefiller.gemm_cpipe(mut self, fmt int, bt int, br int) gpu.Pipeline ! gpu.GpuError
+    key := "gemmc {fmt} {bt} {br}"
     if not self.pipes.m.contains(key)
-        self.pipes.m[key] = quant.gemm_c_pipeline(self.dec.dev, fmt, bt)?
+        self.pipes.m[key] = quant.gemm_c_pipeline_br(self.dec.dev, fmt, bt, br)?
     self.pipes.m[key]
 
 ## Whether a product of `m` by `ntok` tokens takes the MLX-shaped product (`quant.gemm_x_pipeline`, std.gpu.55): on Metal unless
@@ -2181,8 +2192,9 @@ fn Prefiller.fprod(
         )
     ct := self.coop_tile(ntok)
     if ct > 0
+        br := self.coop_rows(0, ct)
         return quant.gemm_f_job_shape(
-            self.gemm_cpipe(0, ct)?,
+            self.gemm_cpipe(0, ct, br)?,
             m.w,
             m.sc,
             m.bi,
@@ -2196,7 +2208,7 @@ fn Prefiller.fprod(
             c.sfmt,
             m.has_bias,
             ct,
-            64,
+            br,
             ostride,
             obase,
             offs,
@@ -2546,8 +2558,9 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
             rbytes := m.cols / 256 * (if k.fmt == 4 then 144 else 210)
             ct := self.coop_tile(ntok)
             bt := if ct > 0 then ct else gemm_tile(ntok)
-            jobs.push(quant.gemm_k_job(
-                if ct > 0 then self.gemm_cpipe(k.fmt, ct)? else self.gemm_kpipe(k.fmt, bt)?,
+            br := if ct > 0 then self.coop_rows(k.fmt, ct) else 64
+            jobs.push(quant.gemm_k_job_br(
+                if ct > 0 then self.gemm_cpipe(k.fmt, ct, br)? else self.gemm_kpipe(k.fmt, bt)?,
                 k.w,
                 self.h,
                 m.bias,
@@ -2557,6 +2570,7 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
                 ntok,
                 m.has_bias,
                 bt,
+                br,
                 rn,
                 0,
                 [r0 * rbytes, 0, 0, 0, (if m.has_bias then 4 * r0 else 0)],
