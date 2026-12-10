@@ -5179,6 +5179,50 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuLaunchKernel(
     extra int,
 ) i32
 
+extern c "libcuda.so.1|nvcuda.dll" fn cuOccupancyMaxActiveBlocksPerMultiprocessor(
+    out int,
+    f int,
+    block int,
+    smem int,
+) i32
+
+## The device's cores (std.gpu.58): `AIL_GPU_CORES` N where set, else on CUDA its multiprocessors
+## (`CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`); 0 where unknown (Metal and Vulkan name no count std.gpu can read).
+pub fn Device.cores(self) int
+    knob := (env.get("AIL_GPU_CORES") else "").to_int() else 0
+    if knob > 0
+        return knob
+    if self.cu == 0
+        return 0
+    mut n := 0
+    unsafe
+        cell := vk_rec(1)
+        cell.write(0)
+        if cuDeviceGetAttribute(addr_int(cell), 16, self.dev).to_int() == 0
+            n = cell.read().bit_and(4294967295)
+        mem.free(cell)
+    n
+
+## How many threadgroups of `threads` threads of `p` a core holds at once (std.gpu.58): on CUDA the driver's occupancy of
+## the kernel (registers and shared memory, `cuOccupancyMaxActiveBlocksPerMultiprocessor`); 0 where unknown.
+pub fn Device.resident(self, p Pipeline, threads int) int
+    if self.cu == 0 or p.cu == 0 or p.func == 0
+        return 0
+    mut n := 0
+    unsafe
+        cuCtxSetCurrent(self.cu)
+        cell := vk_rec(1)
+        cell.write(0)
+        if cuOccupancyMaxActiveBlocksPerMultiprocessor(
+            addr_int(cell),
+            p.func,
+            threads,
+            0,
+        ).to_int() == 0
+            n = cell.read().bit_and(4294967295)
+        mem.free(cell)
+    n
+
 ## The first `n` bytes of a CUDA buffer in device memory: one `cuMemcpyDtoH` into a new `bytes`.
 fn cu_read(b Buffer, n int) bytes
     if n <= 0

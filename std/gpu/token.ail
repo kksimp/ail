@@ -1676,6 +1676,9 @@ pub struct Prefiller
 ## The pipelines a `Prefiller` made, by key (std.gpu.51).
 struct PipeCache
     m Map[str, gpu.Pipeline]
+    ## Split-K (std.gpu.55): the partial slabs' buffers, the last the largest (an older one may still be bound by a submitted
+    ## pass, so none is dropped).
+    sk List[gpu.Buffer] = []
 
 ## A layer's option buffers on the device (std.gpu.62); an absent one is a buffer of one number that is never read.
 struct LayerOpts
@@ -2030,9 +2033,10 @@ fn Prefiller.kprods(
                 at += k.rows
         return jobs
     for k in m.kparts
-        br := if ct > 0 then self.coop_rows(k.fmt, ct) else 64
-        jobs.push(quant.gemm_k_job_br(
-            if ct > 0 then self.gemm_cpipe(k.fmt, ct, br)? else self.gemm_kpipe(k.fmt, bt)?,
+        # std.gpu.55: each part's tile (tokens, rows) and split-K copies from its shape
+        plan := if ct > 0 then self.coop_plan(k.fmt, k.rows, m.cols, ntok)? else (bt, 64, 1)
+        j := quant.gemm_k_job_br(
+            if ct > 0 then self.gemm_cpipe(k.fmt, plan.0, plan.1)? else self.gemm_kpipe(k.fmt, bt)?,
             k.w,
             x,
             m.bias,
@@ -2041,12 +2045,25 @@ fn Prefiller.kprods(
             m.cols,
             ntok,
             m.has_bias,
-            bt,
-            br,
+            plan.0,
+            plan.1,
             m.rows,
             at,
             [0, 0, 0, 4 * cols * tok0],
-        ))
+        )
+        jobs.extend(
+            if plan.2 > 1 then self.split_jobs(
+                j,
+                plan.2,
+                k.rows,
+                ntok,
+                m.rows,
+                at,
+                out,
+                out,
+                false,
+            )? else [j],
+        )
         at += k.rows
     jobs
 
@@ -2087,6 +2104,122 @@ fn Prefiller.gemm_cpipe(mut self, fmt int, bt int, br int) gpu.Pipeline ! gpu.Gp
     if not self.pipes.m.contains(key)
         self.pipes.m[key] = quant.gemm_c_pipeline_br(self.dec.dev, fmt, bt, br)?
     self.pipes.m[key]
+
+## Threadgroups of the cooperative product `p` (a tile of `bt` tokens by `br` rows, 128 threads) the device runs at once
+## (std.gpu.55): its cores (`Device.cores`, `AIL_GPU_CORES`) times the tiles a core holds (`Device.resident`), where unknown an
+## RTX 3070's: 46 cores and 3 tiles of 64 x 64, 5 of 32 x 64, 2 of the larger tiles of the pipelined form (33 KB of shared
+## memory and more registers each).
+fn Prefiller.coop_slots(self, p gpu.Pipeline, bt int, br int) int
+    dev := self.dec.dev
+    cores := dev.cores()
+    res := dev.resident(p, 128)
+    guess := if bt * br > 4096 then 2 elif bt == 64 then 3 else 5
+    (if cores > 0 then cores else 46) * (if res > 0 then res else guess)
+
+## The time of a product of `blocks` tiles of `steps` steps (32 columns each) split in `s` copies on `slots` threadgroups at once
+## (std.gpu.55), in the time of one whole tile: the waves of `blocks * s` short tiles, each `1 / s` of the steps and about 4
+## steps of its own (loads before the first step, the results after the last); past one copy the slabs' sum, about 2 steps a
+## copy. Estimates: they order the choices, they do not time them.
+fn split_cost(blocks int, slots int, steps int, s int) float
+    waves := (blocks * s + slots - 1) / slots
+    st := steps.to_float()
+    sum := if s > 1 then 2.0 * s.to_float() / st else 0.0
+    waves.to_float() * (1.0 / s.to_float() + 4.0 / st) + sum
+
+## The copies of a split-K product of `blocks` tiles of `steps` steps on `slots` threadgroups at once (std.gpu.55): the count of
+## 1 to 8 (each copy at least 8 steps, 256 columns) of least `split_cost`, where it is at least 10% under one copy's, else 1.
+## `AIL_GPU_SPLITK=0` never splits; `AIL_GPU_SPLITK=N` (2 to 64) splits every cooperative product in N (at most its steps).
+fn split_pick(blocks int, slots int, steps int) int
+    knob := env.get("AIL_GPU_SPLITK") else ""
+    if knob == "0"
+        return 1
+    forced := knob.to_int() else 0
+    if forced >= 2
+        return forced.min(64).min(steps)
+    one := split_cost(blocks, slots, steps, 1)
+    mut best := 1
+    mut bc := one
+    for s in 2..(steps / 8).min(8) + 1
+        c := split_cost(blocks, slots, steps, s)
+        if c < bc
+            best = s
+            bc = c
+    if bc < 0.9 * one then best else 1
+
+## The tile (tokens, rows) and copies of a cooperative product of `rows` rows of `cols` columns by `ntok` tokens in format
+## `fmt` (std.gpu.55), on a device that runs them (`coop_tile(ntok)` not 0): the tile of `coop_tile` and `coop_rows`, split by
+## `split_pick` on the SPIR-V devices (the products of a few hundred rows fill a part of a GPU of tens of cores: `o` and the
+## K-quant `v` part of 1.5B-class layers, and `down` with its 8,960 columns). `AIL_GPU_GEMM_TILE=auto` also weighs the tiles
+## of 64 x 64 and 32 x 64 and, with the pipelined form (`quant.c16_pipe()`), 128 x 64 and (not Q6_K) 64 x 128, each with its
+## best split, a tile's time taken as 0.2 + 0.8 of its share of a 64 x 64 tile's numbers (32 x 64 is 0.6; estimates,
+## unmeasured), and takes the cheapest.
+fn Prefiller.coop_plan(
+    mut self,
+    fmt int,
+    rows int,
+    cols int,
+    ntok int,
+)(int, int, int) ! gpu.GpuError
+    ct := self.coop_tile(ntok)
+    cr := self.coop_rows(fmt, ct)
+    if not self.dec.dev.spirv()
+        return (ct, cr, 1)
+    steps := cols / 32
+    mut tiles := [(ct, cr)]
+    if (env.get("AIL_GPU_GEMM_TILE") else "") == "auto" and ntok > 32
+        tiles = [(64, 64), (32, 64)]
+        if quant.c16_pipe()
+            tiles.push((128, 64))
+            if fmt != 6 and (env.get("AIL_GPU_C16_BR") else "") != "64"
+                tiles.push((64, 128))
+    mut best := (ct, cr, 1)
+    mut bc := -1.0
+    for t in tiles
+        bt := t.0
+        br := t.1
+        blocks := (rows + br - 1) / br * ((ntok + bt - 1) / bt)
+        slots := self.coop_slots(self.gemm_cpipe(fmt, bt, br)?, bt, br)
+        s := split_pick(blocks, slots, steps)
+        weight := if tiles.len() > 1 then 0.2 + 0.8 * (bt * br).to_float() / 4096.0 else 1.0
+        c := split_cost(blocks, slots, steps, s) * weight
+        if bc < 0.0 or c < bc
+            best = (bt, br, s)
+            bc = c
+    best
+
+## The split-K form of `j` (std.gpu.55), a cooperative product of `rows` rows from `obase` of `out` (`ostride` numbers a token)
+## by `ntok` tokens, in `s` copies: the copies into the partial slabs, then their sum into `out`, plus `res` where `has_res`.
+fn Prefiller.split_jobs(
+    mut self,
+    j gpu.Job,
+    s int,
+    rows int,
+    ntok int,
+    ostride int,
+    obase int,
+    out gpu.Buffer,
+    res gpu.Buffer,
+    has_res bool,
+) List[gpu.Job] ! gpu.GpuError
+    need := 4 * s * ntok * ostride
+    n := self.pipes.sk.len()
+    if n == 0 or self.pipes.sk[n - 1].size() < need
+        self.pipes.sk.push(self.dec.dev.buffer(need)?)
+    part := self.pipes.sk[self.pipes.sk.len() - 1]
+    if not self.pipes.m.contains("splitk")
+        self.pipes.m["splitk"] = quant.splitk_pipeline(self.dec.dev)?
+    [quant.gemm_c_split(j, part, s), quant.splitk_job(
+        self.pipes.m["splitk"],
+        part,
+        if has_res then res else part,
+        out,
+        rows,
+        ntok,
+        ostride,
+        obase,
+        s,
+        has_res,
+    )]
 
 ## Whether a product of `m` by `ntok` tokens takes the MLX-shaped product (`quant.gemm_x_pipeline`, std.gpu.55): on Metal unless
 ## `AIL_GPU_GEMM_KERNEL=u4f`, more than 16 tokens, the weights' tile in half precision (`halfw`) and the columns a multiple of
@@ -2419,8 +2552,8 @@ fn Prefiller.apply(
                     bias: m.bias,
                     has_bias: m.has_bias,
                 )
-                pj.push(
-                    self.fprod(
+                pj.extend(
+                    self.fprod_split(
                         sub,
                         x,
                         out,
@@ -2433,10 +2566,122 @@ fn Prefiller.apply(
                 )
                 at += part.rows
             return pj
-        return [self.fprod(m, x, out, m.rows, ntok, m.rows, 0, [0, 0, 0, 4 * cols * tok0])?]
+        return self.fprod_split(m, x, out, m.rows, ntok, m.rows, 0, [0, 0, 0, 4 * cols * tok0])
     mut jobs := [self.pack(x, cols, ntok, tok0)]
     jobs.extend(self.product(m, out, ntok, tok0)?)
     jobs
+
+## `fprod`, where the product is a cooperative one (`coop_tile(ntok)` not 0) with the tile and split-K copies of `coop_plan`
+## (std.gpu.55).
+fn Prefiller.fprod_split(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    rows int,
+    ntok int,
+    ostride int,
+    obase int,
+    offs List[int],
+) List[gpu.Job] ! gpu.GpuError
+    if self.coop_tile(ntok) == 0
+        return [self.fprod(m, x, out, rows, ntok, ostride, obase, offs)?]
+    plan := self.coop_plan(0, rows, m.cols, ntok)?
+    j := self.coop_fjob(m, x, out, rows, ntok, plan.0, plan.1, ostride, obase, offs)?
+    if plan.2 > 1 then self.split_jobs(
+        j,
+        plan.2,
+        rows,
+        ntok,
+        ostride,
+        obase,
+        out,
+        out,
+        false,
+    )? else [j]
+
+## The cooperative product of an MLX matrix (`fprod`'s, std.gpu.55) with a tile of `bt` tokens by `br` rows.
+fn Prefiller.coop_fjob(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    rows int,
+    ntok int,
+    bt int,
+    br int,
+    ostride int,
+    obase int,
+    offs List[int],
+) gpu.Job ! gpu.GpuError
+    c := self.dec.cfg
+    quant.gemm_f_job_shape(
+        self.gemm_cpipe(0, bt, br)?,
+        m.w,
+        m.sc,
+        m.bi,
+        x,
+        m.bias,
+        out,
+        rows,
+        m.cols,
+        ntok,
+        c.group,
+        c.sfmt,
+        m.has_bias,
+        bt,
+        br,
+        ostride,
+        obase,
+        offs,
+    )
+
+## `out = res + m x` of `ntok` tokens of `x` (std.gpu.55): the product split-K, the residual added in the slabs' sum in place
+## of `add_res`, where `m` is one cooperative product (one K-quant part, or an MLX matrix of one part) that `coop_plan` splits
+## and the residual's scale is 1; else no jobs, and the caller makes the product and adds the residual itself.
+## `AIL_GPU_SPLITK_RES=0` never adds it here.
+fn Prefiller.apply_res(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    res gpu.Buffer,
+    ntok int,
+) List[gpu.Job] ! gpu.GpuError
+    nojobs := List[gpu.Job]()
+    if self.coop_tile(ntok) == 0
+        or self.dec.cfg.res_scale != 1.0
+        or (env.get("AIL_GPU_SPLITK_RES") else "") == "0"
+        return nojobs
+    if m.kparts.len() == 1
+        k := m.kparts[0]
+        plan := self.coop_plan(k.fmt, m.rows, m.cols, ntok)?
+        if plan.2 < 2
+            return nojobs
+        j := quant.gemm_k_job_br(
+            self.gemm_cpipe(k.fmt, plan.0, plan.1)?,
+            k.w,
+            x,
+            m.bias,
+            out,
+            m.rows,
+            m.cols,
+            ntok,
+            m.has_bias,
+            plan.0,
+            plan.1,
+            m.rows,
+            0,
+            [0, 0, 0, 0],
+        )
+        return self.split_jobs(j, plan.2, m.rows, ntok, m.rows, 0, out, res, true)
+    if m.kparts.len() > 0 or m.mparts.len() > 0 or not self.float_products()
+        return nojobs
+    plan := self.coop_plan(0, m.rows, m.cols, ntok)?
+    if plan.2 < 2
+        return nojobs
+    j := self.coop_fjob(m, x, out, m.rows, ntok, plan.0, plan.1, m.rows, 0, [0, 0, 0, 0])?
+    self.split_jobs(j, plan.2, m.rows, ntok, m.rows, 0, out, res, true)
 
 ## `ntok` tokens' inputs of `cols` numbers (in `x`, rows from `tok0`) packed for a product.
 fn Prefiller.pack(self, x gpu.Buffer, cols int, ntok int, tok0 int) gpu.Job
@@ -3162,9 +3407,20 @@ fn Prefiller.pass(
         jobs.extend(self.attn_all(kc, vc, pos0, ntok, tree, has_opts, l.swa)?)
         names = tagged(names, jobs.len(), "attn")
         rs1 := c.res_scale == 1.0
+        # std.gpu.55: split-K, the residual added in the slabs' sum (none where not split)
+        ores := if l.post1.is_empty() then self.apply_res(
+            l.o,
+            self.att,
+            self.x2,
+            xb,
+            ntok,
+        )? else List[gpu.Job]()
         if self.st_ok(l.o, ntok) and l.post1.is_empty() and rs1
             # issue 2144: the residual added in the product (one dispatch fewer)
             jobs.extend(self.st_res(l.o, self.att, self.x2, xb, ntok)?)
+            names = tagged(names, jobs.len(), "pack+product o")
+        elif ores.len() > 0
+            jobs.extend(ores)
             names = tagged(names, jobs.len(), "pack+product o")
         else
             jobs.extend(self.apply(l.o, self.att, qd, self.ov, ntok, 0)?)
@@ -3210,8 +3466,18 @@ fn Prefiller.pass(
             jobs.push(self.pf.swiglu(self.gu, self.a, c.ffn, ntok))
         names = tagged(names, jobs.len(), "swiglu+pack")
         # The layer's output goes back to `x`, the next layer's input.
+        dres := if l.post2.is_empty() then self.apply_res(
+            l.down,
+            self.a,
+            self.x,
+            self.x2,
+            ntok,
+        )? else List[gpu.Job]()
         if self.st_ok(l.down, ntok) and l.post2.is_empty() and rs1
             jobs.extend(self.st_res(l.down, self.a, self.x, self.x2, ntok)?)
+            names = tagged(names, jobs.len(), "product down")
+        elif dres.len() > 0
+            jobs.extend(dres)
             names = tagged(names, jobs.len(), "product down")
         else
             jobs.extend(self.apply(l.down, self.a, c.ffn, self.dn, ntok, 0)?)

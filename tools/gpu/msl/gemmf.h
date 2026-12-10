@@ -304,20 +304,32 @@ kernel void gemm_c16(
     constant int &obase [[buffer(13)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint gs [[threads_per_grid]]) {
     threadgroup half xs[MF_BT * MC_LD];
     threadgroup half ws[64 * MC_LD];
     threadgroup float cs[MF_BT * 64];
     int nrt = (rows + 63) / 64;
+    // split-K (std.gpu.55): `nsplit` copies of the grid, copy `ks` summing the columns `kbeg .. kend` (whole steps) into slab
+    // `ks` of `out` (`ntok * ostride` numbers a slab, the bias in slab 0 only), which `splitk_sum` adds. One copy is the whole
+    // product. The copies are counted from the grid's threads, so the constants and the pipeline stay those of one.
+    int ntiles = nrt * ((ntok + MF_BT - 1) / MF_BT);
+    int nsplit = int(gs) / (128 * ntiles);
+    int ks = int(tg) / ntiles;
+    int tgi = int(tg) - ks * ntiles;
+    int kstep = (cols / 32 + nsplit - 1) / nsplit * 32;
+    int kbeg = ks * kstep;
+    int kend = min(cols, kbeg + kstep);
+    device float *op = out + ulong(ks) * ulong(ntok) * ulong(ostride);
 #if MF_ORDER == 0
-    int r0 = (int(tg) % nrt) * 64;
-    int t0 = (int(tg) / nrt) * MF_BT;
+    int r0 = (tgi % nrt) * 64;
+    int t0 = (tgi / nrt) * MF_BT;
 #else
     int ntt = (ntok + MF_BT - 1) / MF_BT;
-    int pan = int(tg) / (MF_ORDER * ntt);
+    int pan = tgi / (MF_ORDER * ntt);
     int left = nrt - pan * MF_ORDER;
     int pw = left < MF_ORDER ? left : MF_ORDER;
-    int inp = int(tg) - pan * MF_ORDER * ntt;
+    int inp = tgi - pan * MF_ORDER * ntt;
     int r0 = (pan * MF_ORDER + inp % pw) * 64;
     int t0 = (inp / pw) * MF_BT;
 #endif
@@ -338,7 +350,7 @@ kernel void gemm_c16(
     coop_float16x16_acc acc[MC_CT][2];
     for (int i = 0; i < MC_CT; i++)
         for (int j = 0; j < 2; j++) acc[i][j] = coop_float16x16_acc(0.0f);
-    for (int k0 = 0; k0 < cols; k0 += 32) {
+    for (int k0 = kbeg; k0 < kend; k0 += 32) {
         float4 u[MF_BT / 16];
         for (int q = 0; q < MF_BT / 16; q++) {
             uint e = tid + 128u * uint(q);
@@ -391,7 +403,7 @@ kernel void gemm_c16(
         int t = t0 + e / 64;
         int r = r0 + e % 64;
         if (t < ntok && r < rows)
-            out[ulong(t) * ulong(ostride) + ulong(obase + r)] = cs[e] + (hasb != 0 ? bias[obase + r] : 0.0f);
+            op[ulong(t) * ulong(ostride) + ulong(obase + r)] = cs[e] + (hasb != 0 && ks == 0 ? bias[obase + r] : 0.0f);
     }
 }
 #else
@@ -432,20 +444,30 @@ kernel void gemm_c16(
     constant int &obase [[buffer(13)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint gs [[threads_per_grid]]) {
     // two sets of tiles, and 16 x 16 results for two SIMD groups
     threadgroup half tl[2 * MP_STAGE];
     threadgroup float cs[2 * 256];
     int nrt = (rows + MP_BR - 1) / MP_BR;
+    // split-K (std.gpu.55), as the form above: copy `ks` of `nsplit` sums the steps `kbeg .. kend` into slab `ks` of `out`
+    int ntiles = nrt * ((ntok + MF_BT - 1) / MF_BT);
+    int nsplit = int(gs) / (128 * ntiles);
+    int ks = int(tg) / ntiles;
+    int tgi = int(tg) - ks * ntiles;
+    int kstep = (cols / 32 + nsplit - 1) / nsplit * 32;
+    int kbeg = min(cols, ks * kstep);
+    int kend = min(cols, kbeg + kstep);
+    device float *op = out + ulong(ks) * ulong(ntok) * ulong(ostride);
 #if MF_ORDER == 0
-    int r0 = (int(tg) % nrt) * MP_BR;
-    int t0 = (int(tg) / nrt) * MF_BT;
+    int r0 = (tgi % nrt) * MP_BR;
+    int t0 = (tgi / nrt) * MF_BT;
 #else
     int ntt = (ntok + MF_BT - 1) / MF_BT;
-    int pan = int(tg) / (MF_ORDER * ntt);
+    int pan = tgi / (MF_ORDER * ntt);
     int left = nrt - pan * MF_ORDER;
     int pw = left < MF_ORDER ? left : MF_ORDER;
-    int inp = int(tg) - pan * MF_ORDER * ntt;
+    int inp = tgi - pan * MF_ORDER * ntt;
     int r0 = (pan * MF_ORDER + inp % pw) * MP_BR;
     int t0 = (inp / pw) * MF_BT;
 #endif
@@ -466,8 +488,8 @@ kernel void gemm_c16(
     device const ushort *scp = sc + row * groups;
     device const ushort *bip = bi + row * groups;
     // the group of the step being loaded, and its steps left
-    int gl = 0;
-    int gleft = gsteps;
+    int gl = kbeg / group;
+    int gleft = gsteps - (kbeg >> 5) % gsteps;
     uint2 wv[MP_NU];
     ushort sv, bv;
 #elif MF_FMT == 4
@@ -492,8 +514,8 @@ kernel void gemm_c16(
     for (int i = 0; i < MC_CT; i++)
         for (int j = 0; j < MP_CR; j++) acc[i][j] = coop_float16x16_acc(0.0f);
     // the device loads of the step at column `kl` go to registers, converted a step later
-    int kl = 0;
-    int nst = cols >> 5;
+    int kl = kbeg;
+    int nst = (kend - kbeg) >> 5;
     for (int step = 0; step <= nst; step++) {
         if (step > 0) {
             // convert the registers of step - 1 into set (step - 1) % 2
@@ -633,7 +655,7 @@ kernel void gemm_c16(
                         int t = t0 + st + 16 * i + (e >> 4);
                         int r = r0 + sr + 16 * j + (e & 15);
                         if (t < ntok && r < rows)
-                            out[ulong(t) * ulong(ostride) + ulong(obase + r)] = cw[e] + (hasb != 0 ? bias[obase + r] : 0.0f);
+                            op[ulong(t) * ulong(ostride) + ulong(obase + r)] = cw[e] + (hasb != 0 && ks == 0 ? bias[obase + r] : 0.0f);
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                 }

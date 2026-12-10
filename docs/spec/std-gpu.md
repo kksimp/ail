@@ -905,7 +905,19 @@ the next step's device loads in flight during a step's products, one barrier a s
 threadgroup memory; the pipelined form also takes 128-token tiles (`AIL_GPU_GEMM_TILE=128`, rows 64) and 128-row tiles, which
 a `Prefiller` uses for MLX and Q4_K matrices with tiles of up to 64 tokens (`AIL_GPU_C16_BR=64` keeps 64 rows). A
 `simdgroup_barrier` waits for the SIMD group only (on CUDA `bar.warp.sync`). tests/cases/std_gpu_gemmc.ail checks it against
-the dequantised product and `gemm_k_pipeline`, every tile, and on CUDA the same bits from every tile (kksimp/ail#2508). `quant.gemm_x_pipeline(dev, g)` (Metal only, else a `GpuError`) and
+the dequantised product and `gemm_k_pipeline`, every tile, and on CUDA the same bits from every tile (kksimp/ail#2508). `quant.gemm_c_split(j, part, nsplit)` runs such a job split-K: `nsplit` copies of its grid
+(a kernel counts them from its threads), copy `ks` summing its share of the columns, whole steps of 32, into slab `ks` of
+`part` (`ntok * ostride` numbers a slab, the bias in slab 0); `quant.splitk_pipeline(dev)` and `quant.splitk_job(p, part, res,
+out, rows, ntok, ostride, obase, nsplit, has_res)` (`tools/gpu/msl/splitk.h`) add the slabs in slab order into the job's rows of
+`out`, plus `res` at the same index where `has_res`. One copy is the same bits as the job; more change only the order of the
+`float` sums. On Vulkan and CUDA a `Prefiller` splits each cooperative product (each K-quant part) whose tiles fill too few
+waves of the device: of 1 to 8 copies (each at least 8 steps) of the tile of `coop_tile` and `coop_rows` it takes the one of least estimated time, waves of
+`blocks * copies` tiles on `cores * resident` slots (`dev.cores()`, `dev.resident`; else 46 and 3 tiles of 64 x 64, 5
+of 32 x 64, 2 of the larger) at `1 / copies` of the steps plus about 4 steps a tile and 2 a copy for the sum, where it is at least 10% under one
+copy's; the residual of `o` and `down` is then added in the sum in place of the separate add. `AIL_GPU_SPLITK=0` never
+splits, `AIL_GPU_SPLITK=N` splits every cooperative product in N, `AIL_GPU_SPLITK_RES=0` keeps the separate add, and
+`AIL_GPU_GEMM_TILE=auto` weighs the tiles of 32 x 64, 64 x 64 and, pipelined, 64 x 128 and 128 x 64 (tokens x rows) too, a tile's time taken as 0.2 + 0.8 of its share of a 64 x 64 tile's numbers (32 x 64 is 0.6). tests/cases/std_gpu_splitk.ail
+checks the sum on every device and 1, 2, 3 and 5 copies against the whole product where `coop_matrix()`. `quant.gemm_x_pipeline(dev, g)` (Metal only, else a `GpuError`) and
 `quant.gemm_x_job(p, g, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, ostride, obase, offs)` are the MLX matrix's
 product in the tile shape of MLX's own quantized product (`tools/gpu/msl/gemmx.h`, an algorithm port of MLX's MIT-licensed
 `affine_qmm_t`): a `quant.GemmX` `g` of `bm` tokens (32 or 64) by `bn` rows (32, 64 or 128) by `bk` columns a step (32 or 64,
@@ -1021,7 +1033,8 @@ Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `
 the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
 sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
-no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
+no MSL. `dev.cores()` is the device's multiprocessors on CUDA (`AIL_GPU_CORES` N sets it on any host; else 0) and
+`dev.resident(p, threads)` the threadgroups of `threads` of `p` a multiprocessor holds at once by the driver's occupancy (0 off CUDA). `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
 The translation does what the driver's compiler does not (`ptx.from_spirv_opt(words, cc, opt)`; `from_spirv_for` is it with
 `opt` true): an integer division or remainder by a constant is a shift or a multiply-high (a signed one by a power of two
 rounds toward zero; a value known to be from 0, such as a thread's index, divides as an unsigned one), a product of two
