@@ -3323,7 +3323,7 @@ fn Lw.split(mut self, t int, x int)(int, int)
 ## `a / b` in f32, correctly rounded, where the source has `fp contract(off)` (std.gpu.61): Vulkan allows 2.5 ULP, and the
 ## f32 profile needs the CPU's bits. One Newton step brings the device quotient within an ULP; of it and its neighbour
 ## toward `a / b`, the one with the smaller exact remainder `|a - q b|` is the nearest. Infinite, NaN and zero divisors and
-## quotients keep the device quotient.
+## quotients, and divisors whose split overflows, keep the device quotient.
 fn Lw.fdiv_exact(mut self, t int, a int, b int) int
     if self.lanes(t) > 1
         return self.exact_lanes(t, a, b, true)
@@ -3351,7 +3351,10 @@ fn Lw.fdiv_exact(mut self, t int, a int, b int) int
     finq := self.r(184, bt, [self.ext(t, 4, [q0]), inf])
     finb := self.r(184, bt, [self.ext(t, 4, [b]), inf])
     nz := self.r(186, bt, [self.ext(t, 4, [q0]), zero])
-    ok := self.r(167, bt, [self.r(167, bt, [finq, finb]), nz])
+    # a divisor past about 2^116 overflows Veltkamp's split (`b * 4097`) and the remainders are NaN: the device quotient then
+    # (`q == q` false)
+    num := self.r(180, bt, [q, q])
+    ok := self.r(167, bt, [self.r(167, bt, [self.r(167, bt, [finq, finb]), nz]), num])
     self.r(169, t, [ok, q, q0])
 
 ## `sqrt(x)` in f32, correctly rounded, where the source has `fp contract(off)` (std.gpu.61). One Newton step, then `lo`, the
