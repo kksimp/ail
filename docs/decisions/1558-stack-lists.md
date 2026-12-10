@@ -1,6 +1,6 @@
 # 1558. Native: list literals that stay in one function live in the frame
 
-- **Status:** Accepted
+- **Status:** Proposed (parked 2026-12-10: slows the compiler self-check and Garlic, see the end)
 - **Date:** 2026-12-10
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 23 — Compiler architecture; 25 — Optimization strategy
@@ -58,3 +58,19 @@ ARM64: `tests/native/run/stack_lists.ail` built for aarch64-linux gives the same
 - **Lending lists to user calls that only read them** (as `native.stack.1` does for structs): needs list
   parameter summaries; left for a measured follow-up.
 - **A separate, larger frame budget for lists:** ADR 1450's +15.6% on the compiler self-check.
+
+## Parked (2026-12-10)
+
+Measured at the branch head (lists made in loops of non-recursive functions, frame words set up on entry),
+callgrind, `setarch -R`, `AIL_GC_GOAL_MB=32 AIL_GC_GROWTH=100`, repeatable to the instruction:
+
+| program | pass off | pass on | change |
+|---|---:|---:|---:|
+| the issue's loop | 180,982,643 | 22,192,568 | -87.7% |
+| `ail check compiler/main.ail` | 154,876,411,280 | 157,921,421,013 | +2.0% (`gc_mark_in` +2.0%, `alloc_raw` -0.4%) |
+| Garlic, frozen Wikipedia page | 4,283,930,069 | 4,298,350,157 | +0.34% (`gc_mark_in` +2.7%, `alloc_raw` -0.6%) |
+
+Real programs allocate a little less and mark more: a bigger frame gives the conservative stack scan more stale
+words, the effect this ADR's predecessor (1450) measured for the struct frame budget. Clearing the frame list's own
+words on entry did not help, so the stale words are the frame's other slots. The pass needs the collector to read
+only the live slots of each frame (precise or live-slot stack maps) first.
