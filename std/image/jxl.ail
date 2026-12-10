@@ -4387,7 +4387,7 @@ fn up_weights(m Meta, k int) List[float]
 fn xyb_to_rgb(img List[List[float]], n int, maxv int, m Meta) List[Chan]
     # An image described by an ICC profile comes out in linear sRGB, as from libjxl's
     # decoder with no colour management (std.jxl.8).
-    enc := if m.icc then encoder(maxv, 8, m.gamma) else encoder(maxv, m.tf, m.gamma)
+    enc := if m.icc then encoder(maxv, 8, m.gamma) else encoder(maxv, m.tf, tf_param(m))
     mat := if m.icc then List[float]() else srgb_to(m)
     hlg := hlg_ootf(m)
     # Runs of 32768 samples on all cores, joined in order.
@@ -4481,6 +4481,10 @@ fn to_display(mat List[float], hlg List[float], lr float, lg float, lb float) Li
 # target, and the exponent (1 - gamma) / gamma of the BT.2100 inverse OOTF with the
 # extended gamma for that peak. Empty for other images.
 fn hlg_ootf(m Meta) List[float]
+    # PQ: only the scale, linear 1.0 to 255 of PQ's 10000 nits whatever the intensity
+    # target (as libjxl's decoder), with an exponent of 0 and no luminance.
+    if not m.icc and m.tf == 16
+        return [0.0, 0.0, 0.0, 0.0255, 0.0]
     if m.icc or m.tf != 18
         return []
     lum := rgb_xyz(prims(m), white(m))
@@ -4501,7 +4505,7 @@ fn whole_rgba8(f FrameHdr, m Meta) bool
         and m.space != 1
 
 fn xyb_to_rgba8(img List[List[float]], n int, m Meta) List[u8]
-    enc := if m.icc then encoder(255, 8, m.gamma) else encoder(255, m.tf, m.gamma)
+    enc := if m.icc then encoder(255, 8, m.gamma) else encoder(255, m.tf, tf_param(m))
     mat := if m.icc then List[float]() else srgb_to(m)
     hlg := hlg_ootf(m)
     parts := [
@@ -4631,8 +4635,12 @@ struct Encoder
     thr List[float]
 
 # The transfer functions of the colour encoding (E.4, std.jxl.8): 13 sRGB, 8 linear,
-# 1 BT.709, 17 DCI (gamma 2.6), -1 the header's gamma (encoded = linear ^ gamma), 18 HLG.
+# 1 BT.709, 17 DCI (gamma 2.6), -1 the header's gamma (encoded = linear ^ gamma), 18 HLG,
+# 16 PQ (linear 1.0 is 10000 nits; libjxl's rational approximation, ported from jxl-oxide;
+# `gamma` is then the intensity target, see tf_param).
 fn tf_encode(tf int, gamma float, v float) float
+    if tf == 16
+        return pq_encode(v, gamma)
     if tf == 13
         return if v <= 0.0031308 then 12.92 * v else 1.055 * v.pow(1.0 / 2.4) - 0.055
     if tf == 1
@@ -4649,6 +4657,17 @@ fn tf_encode(tf int, gamma float, v float) float
     v
 
 fn tf_decode(tf int, gamma float, e float) float
+    if tf == 16
+        # The approximation has no closed inverse: bisect it (it rises with v).
+        mut lo := 0.0
+        mut hi := 1.0
+        for _ in 0..80
+            mid := (lo + hi) / 2.0
+            if pq_encode(mid, gamma) < e
+                lo = mid
+            else
+                hi = mid
+        return hi
     if tf == 13
         return if e <= 0.04045 then e / 12.92 else ((e + 0.055) / 1.055).pow(2.4)
     if tf == 1
@@ -4934,10 +4953,10 @@ fn decode_vardct(
         if m.custom_opsin
             return bad(JxlKind.Unsupported, "an XYB image with a custom opsin matrix")
         check_enums(m)?
-        if m.space > 1 or (not m.icc and not [13, 8, 1, 17, -1, 18].contains(m.tf))
+        if m.space > 1 or (not m.icc and not [13, 8, 1, 17, -1, 18, 16].contains(m.tf))
             return bad(
                 JxlKind.Unsupported,
-                "an XYB image with transfer function {m.tf} (PQ and unknown are not handled)",
+                "an XYB image with transfer function {m.tf} (unknown is not handled)",
             )
         if m.tf == 18 and not (m.itarget > 0.0 and m.itarget.is_finite())
             return bad(JxlKind.BadStream, "an HLG image with intensity target {m.itarget}")
@@ -7217,3 +7236,28 @@ fn draw_features(
         return bad(JxlKind.Unsupported, "splines on an upsampled frame")
     check_spline_area(sp, bx, bb, f.cw * f.ch)?
     draw_splines(mut img, w, h, sp, bx, bb)
+
+# The transfer function's parameter: the gamma, or for PQ the intensity target.
+fn tf_param(m Meta) float
+    if m.tf == 16 then m.itarget else m.gamma
+
+# PQ's inverse EOTF as libjxl computes it (ported from jxl-oxide, ADR 1557): a rational
+# polynomial in the fourth root of v, with its own coefficients below 1e-4.
+fn pq_encode(v float, target float) float
+    a := v.abs()
+    x := a.sqrt().sqrt()
+    mut p := [0.01351392, -1.095778, 55.22776, 149.2516, 48.38434]
+    mut q := [1.012416, 20.16708, 92.6371, 112.0607, 25.90418]
+    # libjxl picks the coefficients on the sample in units of the intensity target.
+    if a < 0.0001 * target / 10000.0
+        p = [0.000009863406, 0.3881234, 135.2821, 68898.62, -286482.4]
+        q = [33.71868, 1477.719, 16084.77, -43898.84, -207254.6]
+    mut yp := p[4]
+    mut yq := q[4]
+    mut k := 3
+    while k >= 0
+        yp = yp * x + p[k]
+        yq = yq * x + q[k]
+        k -= 1
+    y := yp / yq
+    if v < 0.0 then -y else y
