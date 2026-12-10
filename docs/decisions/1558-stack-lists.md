@@ -35,7 +35,17 @@ a list is two heap blocks, a header and an element block, so `xs := [i, 2]` read
 
 ## Measured (cloud x86-64, callgrind instructions, same compiler with the pass off and on)
 
-MEASURED_TABLE
+| program | pass off | pass on | change |
+|---|---:|---:|---:|
+| the issue's loop (1M `xs := [i, 2]`) | 180,975,300 | 28,192,687 | -84.4% |
+| `tests/native/run/stack_lists.ail` | 37,108,983 | 16,408,245 | -55.8% |
+| `tests/stress/gc_churn` | 250,872,998 | 250,872,998 | 0 (no list qualifies once growth is excluded) |
+| `tests/stress/gc_refcell`, `conc_gc` | | | no list qualifies; the counts move by up to 14% between runs of one binary (threads) |
+| `ail check compiler/main.ail` (one thread, no address randomisation, two runs each, equal) | 74,553,125,519 | 73,875,766,979 | -0.91% (`gc_mark_in` -2.0%, `alloc_raw` -0.25%) |
+
+`ail check compiler/check/call.ail` no longer checks on its own (it reports unknown modules), so the
+whole compiler is the self-check here. With address randomisation on, two runs of one compiler binary
+differed by 7% (collection timing), so the self-check rows are from `setarch -R`.
 
 ARM64: `tests/native/run/stack_lists.ail` built for aarch64-linux gives the same output under qemu.
 
