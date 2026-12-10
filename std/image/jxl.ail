@@ -346,8 +346,30 @@ struct Meta
     pxy List[float]
     gamma float
     custom_opsin bool
+    # The inverse opsin matrix (9), opsin biases (3), quant biases (3) and quant bias
+    # numerator (E.1, std.jxl.8): the defaults or the header's.
+    opsin List[float]
     # The tone mapping's intensity target: the nits of linear 1.0 (255 by default).
     itarget float
+
+DEFAULT_OPSIN := [
+    11.031566901960783,
+    -9.866943921568629,
+    -0.16462299647058826,
+    -3.254147380392157,
+    4.418770392156863,
+    -0.16462299647058826,
+    -3.6588512862745097,
+    2.7129230470588235,
+    1.9459282392156863,
+    -0.0037930732552754493,
+    -0.0037930732552754493,
+    -0.0037930732552754493,
+    1.0 - 0.05465007330715401,
+    1.0 - 0.07005449891748593,
+    1.0 - 0.049935103337343655,
+    0.145,
+]
 
 fn read_meta(mut b Br) Meta
     mut m := Meta(
@@ -373,6 +395,7 @@ fn read_meta(mut b Br) Meta
         pxy: [],
         gamma: 0.0,
         custom_opsin: false,
+        opsin: DEFAULT_OPSIN,
         itarget: 255.0,
     )
     if not b.flag()
@@ -438,7 +461,10 @@ fn read_meta(mut b Br) Meta
     if not b.flag()
         if m.xyb
             if not b.flag()
-                b.skip(16 * 16)
+                mut op := List[float]()
+                for _ in 0..16
+                    op.push(b.f16())
+                m.opsin = op
                 m.plain = false
                 m.custom_opsin = true
         cw := b.u(3)
@@ -1386,12 +1412,39 @@ fn extra_chan(f FrameHdr, i int, fw int, fh int) Chan
     c.d = zeros(c.w * c.h)
     c
 
-# The extra channels upsampled each by its own factor to ow x oh (K.2).
-fn upsample_extras(m Meta, f FrameHdr, chans List[Chan], ow int, oh int) List[Chan]
-    mut out := List[Chan]()
+# The extra channels upsampled each by its own factor to ow x oh (K.2), unrounded.
+fn upsample_extras_f(m Meta, f FrameHdr, chans List[Chan], ow int, oh int) List[List[float]]
+    mut out := List[List[float]]()
     for i, c in chans.enumerate()
         k := f.ecups[i]
-        out.push(if k > 1 then upsample_chan(c, c.w, c.h, k, up_weights(m, k), ow, oh) else c)
+        a := floats(c.d)
+        out.push(if k > 1 then upsample(a, c.w, c.h, k, up_weights(m, k), ow, oh) else a)
+    out
+
+# Upsampled extra channels as rounded channels beside their float samples (kept so that
+# blending and patches see them unrounded, as libjxl's).
+fn ecs_of(
+    m Meta,
+    f FrameHdr,
+    chans List[Chan],
+    ow int,
+    oh int,
+    mut ecf List[List[float]],
+) List[Chan]
+    if not f.ecups.any(|u| u > 1)
+        return chans
+    ups := upsample_extras_f(m, f, chans, ow, oh)
+    ecf = ups
+    mut out := List[Chan]()
+    for i, c in chans.enumerate()
+        if f.ecups[i] > 1
+            mut o := chan(ow, oh, 0, 0)
+            o.d.reserve(ups[i].len())
+            for v in ups[i]
+                o.d.push((v + 0.5).floor().to_int())
+            out.push(o)
+        else
+            out.push(c)
     out
 
 fn zeros(n int) List[int]
@@ -1911,6 +1964,77 @@ fn decode_channels(mut r Reader, mut chans List[Chan], tree Tree, stream int, wp
         chans[i].d = d
         i += 1
 
+# A delta palette with the self-correcting predictor (H.5.2, default parameters): the
+# predictor runs over the palette's output channel, and delta entries add its guess.
+fn wp_deltas(mut d List[int], idx List[int], ndelta int, w int, h int)
+    stride := w + 2
+    mut pe0 := zeros(stride * 2)
+    mut pe1 := zeros(stride * 2)
+    mut pe2 := zeros(stride * 2)
+    mut pe3 := zeros(stride * 2)
+    mut err := zeros(stride * 2)
+    mut y := 0
+    while y < h
+        cur := if (y & 1) == 1 then 0 else stride
+        prv := if (y & 1) == 1 then stride else 0
+        mut x := 0
+        while x < w
+            at := y * w + x
+            vW := if x > 0 then d[at - 1] elif y > 0 then d[at - w] else 0
+            vN := if y > 0 then d[at - w] else vW
+            vNW := if x > 0 and y > 0 then d[at - w - 1] else vW
+            vNE := if x + 1 < w and y > 0 then d[at - w + 1] else vN
+            vNN := if y > 1 then d[at - 2 * w] else vN
+            pN := prv + x
+            pNE := if x < w - 1 then pN + 1 else pN
+            pNW := if x > 0 then pN - 1 else pN
+            mut w0 := error_weight(pe0[pN] + pe0[pNE] + pe0[pNW], 13)
+            mut w1 := error_weight(pe1[pN] + pe1[pNE] + pe1[pNW], 12)
+            mut w2 := error_weight(pe2[pN] + pe2[pNE] + pe2[pNW], 12)
+            mut w3 := error_weight(pe3[pN] + pe3[pNE] + pe3[pNW], 12)
+            n3 := vN << 3
+            w3v := vW << 3
+            ne3 := vNE << 3
+            nw3 := vNW << 3
+            nn3 := vNN << 3
+            teW := if x > 0 then err[cur + x - 1] else 0
+            teN := err[pN]
+            teNW := err[pNW]
+            teNE := err[pNE]
+            sumWN := teN + teW
+            pr0 := w3v + ne3 - n3
+            pr1 := n3 - (((sumWN + teNE) * 16) >> 5)
+            pr2 := w3v - (((sumWN + teNW) * 10) >> 5)
+            pr3 := n3 - ((teNW * 7 + teN * 7 + teNE * 7) >> 5)
+            lw := floor_log2(w0 + w1 + w2 + w3) - 4
+            w0 = w0 >> lw
+            w1 = w1 >> lw
+            w2 = w2 >> lw
+            w3 = w3 >> lw
+            ws := w0 + w1 + w2 + w3
+            s := (ws >> 1) - 1 + pr0 * w0 + pr1 * w1 + pr2 * w2 + pr3 * w3
+            mut wpred := (s * (if ws <= 64 then DIV24[ws] else 16777216 / ws)) >> 24
+            if ((teN ^ teW) | (teN ^ teNW)) <= 0
+                wpred = wpred.min(w3v.max(ne3).max(n3)).max(w3v.min(ne3).min(n3))
+            if idx[at] < ndelta
+                d[at] += (wpred + 3) >> 3
+            v3 := d[at] << 3
+            err[cur + x] = wpred - v3
+            e0 := ((pr0 - v3).abs() + 3) >> 3
+            pe0[cur + x] = e0
+            pe0[prv + x + 1] += e0
+            e1 := ((pr1 - v3).abs() + 3) >> 3
+            pe1[cur + x] = e1
+            pe1[prv + x + 1] += e1
+            e2 := ((pr2 - v3).abs() + 3) >> 3
+            pe2[cur + x] = e2
+            pe2[prv + x + 1] += e2
+            e3 := ((pr3 - v3).abs() + 3) >> 3
+            pe3[cur + x] = e3
+            pe3[prv + x + 1] += e3
+            x += 1
+        y += 1
+
 fn select_pred(vW int, vN int, vNW int) int
     p := vW + vN - vNW
     if (p - vW).abs() < (p - vN).abs()
@@ -2007,11 +2131,235 @@ fn unsqueeze(avg Chan, res Chan, hor bool) Chan
             x += 1
     out
 
+# The implicit delta palette entries (H.6.4, std.jxl.6) for negative indices: index -1
+# is zero, then each of these 71 colour deltas followed by its negation, repeating
+# every 143 indices; for 8 bits, shifted up for more. Recovered from libjxl's output
+# (ADR 1546).
+DELTA_PALETTE := [
+    4,
+    4,
+    4,
+    11,
+    0,
+    0,
+    0,
+    0,
+    -13,
+    0,
+    -12,
+    0,
+    -10,
+    -10,
+    -10,
+    -18,
+    -18,
+    -18,
+    -27,
+    -27,
+    -27,
+    -18,
+    -18,
+    0,
+    0,
+    0,
+    -32,
+    -32,
+    0,
+    0,
+    -37,
+    -37,
+    -37,
+    0,
+    -32,
+    -32,
+    24,
+    24,
+    45,
+    50,
+    50,
+    50,
+    -45,
+    -24,
+    -24,
+    -24,
+    -45,
+    -45,
+    0,
+    -24,
+    -24,
+    -34,
+    -34,
+    0,
+    -24,
+    0,
+    -24,
+    -45,
+    -45,
+    -24,
+    64,
+    64,
+    64,
+    -32,
+    0,
+    -32,
+    0,
+    -32,
+    0,
+    -32,
+    0,
+    32,
+    -24,
+    -45,
+    -24,
+    45,
+    24,
+    45,
+    24,
+    -24,
+    -45,
+    -45,
+    -24,
+    24,
+    80,
+    80,
+    80,
+    64,
+    0,
+    0,
+    0,
+    0,
+    -64,
+    0,
+    -64,
+    -64,
+    -24,
+    -24,
+    45,
+    96,
+    96,
+    96,
+    64,
+    64,
+    0,
+    45,
+    -24,
+    -24,
+    34,
+    -34,
+    0,
+    112,
+    112,
+    112,
+    24,
+    -45,
+    -45,
+    45,
+    45,
+    -24,
+    0,
+    -32,
+    32,
+    24,
+    -24,
+    45,
+    0,
+    96,
+    96,
+    45,
+    -24,
+    24,
+    24,
+    -45,
+    -24,
+    -24,
+    -45,
+    24,
+    0,
+    -64,
+    0,
+    96,
+    0,
+    0,
+    128,
+    128,
+    128,
+    64,
+    0,
+    64,
+    144,
+    144,
+    144,
+    96,
+    96,
+    0,
+    -36,
+    -36,
+    36,
+    45,
+    -24,
+    -45,
+    45,
+    -45,
+    -24,
+    0,
+    0,
+    -96,
+    0,
+    128,
+    128,
+    0,
+    96,
+    0,
+    45,
+    24,
+    -45,
+    -128,
+    0,
+    0,
+    24,
+    -45,
+    24,
+    -45,
+    24,
+    -45,
+    64,
+    0,
+    -64,
+    64,
+    -64,
+    -64,
+    96,
+    0,
+    96,
+    45,
+    -45,
+    24,
+    24,
+    45,
+    -45,
+    64,
+    64,
+    -64,
+    128,
+    128,
+    0,
+    0,
+    0,
+    -128,
+    -24,
+    45,
+    -45,
+]
+
 fn palette_value(pal Chan, idx int, c int, ncol int, bits int) int ! JxlError
     if idx >= 0 and idx < ncol
         return pal.d[c * pal.w + idx]
     if idx < 0
-        return bad(JxlKind.Unsupported, "a delta palette with implicit entries")
+        k := (-idx - 1) % 143
+        if k == 0 or c >= 3
+            return 0
+        v := DELTA_PALETTE[(k - 1) / 2 * 3 + c] << (bits - 8).max(0)
+        return if k % 2 == 1 then v else -v
     if c >= 3
         return 0
     mut i := idx - ncol
@@ -2079,17 +2427,16 @@ fn inverse_transforms(mut chans List[Chan], trs List[Transform], bits int) ! Jxl
                 while k < w * h
                     od[k] = palette_value(pal, idxc.d[k], c, t.ncol, bits)?
                     k += 1
-                if t.ndelta > 0
+                # Delta entries (below ndelta, and the implicit negative ones) add the
+                # palette predictor's guess from the samples already out.
+                if t.dpred == 6
+                    wp_deltas(mut od, idxc.d, t.ndelta, w, h)
+                else
                     mut y := 0
                     while y < h
                         mut x := 0
                         while x < w
                             if idxc.d[y * w + x] < t.ndelta
-                                if t.dpred == 6
-                                    return bad(
-                                        JxlKind.Unsupported,
-                                        "a delta palette with the weighted predictor",
-                                    )
                                 od[y * w + x] += predict_simple(od, x, y, w, t.dpred)
                             x += 1
                         y += 1
@@ -2274,8 +2621,10 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
         jpeg: false,
     )
     nextra := m.extras.len()
-    for _ in 0..nextra
-        f.ecups.push(1)
+    # An extra channel's dim_shift (std.jxl.7) multiplies its upsampling: it is coded that
+    # much smaller and upsampled by the product (as libjxl, at most 8).
+    for e in m.extras
+        f.ecups.push(1 << e.shift)
     if b.flag()
         return f
     f.kind = b.u(2)
@@ -2289,7 +2638,7 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
         f.ups = b.u32(0, 1, 0, 2, 0, 4, 0, 8)
         mut i := 0
         while i < nextra
-            f.ecups[i] = b.u32(0, 1, 0, 2, 0, 4, 0, 8)
+            f.ecups[i] = b.u32(0, 1, 0, 2, 0, 4, 0, 8) << m.extras[i].shift
             i += 1
     if f.modular
         f.gshift = b.u(2)
@@ -2462,6 +2811,12 @@ struct Decoded
     h int
     rgb bool
     xyb List[List[float]]
+    # A shown frame converted from XYB (or YCbCr when `ycc`): those planes, for the float
+    # canvas of blended frames (std.jxl.9); empty otherwise.
+    col List[List[float]]
+    ycc bool
+    # Upsampled extra channels as floats, unrounded (empty when none is upsampled).
+    ecf List[List[float]]
 
 # A modular group decoded (G.1.3): its channels and, per channel, the frame channel,
 # x0 and y0 it goes to; or why it failed.
@@ -2617,7 +2972,7 @@ fn decode_frame(
     # An extra channel may be upsampled more than the colour (K.2): it is coded at
     # 1 / (its factor / the frame's) of the frame's size.
     for u in f.ecups
-        if u < f.ups
+        if u < f.ups or u > 8
             return bad(JxlKind.BadStream, "an extra channel upsampled {u}x in a {f.ups}x frame")
     if f.ups > 1
         fw = cdiv(fw, f.ups)
@@ -2642,8 +2997,11 @@ fn decode_frame(
         dv := decode_vardct(mut b, f, m, logtab, toc, ntoc == 1, fw, fh, xrefs)?
         b.pos = toc.end * 8
         return dv
-    if (f.gab or f.epf != 0) and not m.xyb
-        return bad(JxlKind.Unsupported, "a restoration filter on a modular frame that is not XYB")
+    if (f.gab or f.epf != 0) and not m.xyb and m.depth.float
+        return bad(
+            JxlKind.Unsupported,
+            "a restoration filter on a modular frame of floating-point samples",
+        )
     single := ntoc == 1
     mut s := if single then b else b.at(toc.offs[0], toc.offs[0] + toc.sizes[0])
     mut patches := List[int]()
@@ -2668,15 +3026,13 @@ fn decode_frame(
         chans.push(chan(fw, fh, 0, 0))
         i += 1
     for ei, e in m.extras.enumerate()
-        if e.shift != 0
-            return bad(JxlKind.Unsupported, "a subsampled extra channel")
         chans.push(extra_chan(f, ei, fw, fh))
     # Extra channels upsampled more than the colour.
-    ecx := f.ecups.any(|u| u != f.ups)
-    if ecx and ((f.flags & 2) != 0 or not (f.kind == 0 or f.kind == 3))
+    mut ecx := f.ecups.any(|u| u != f.ups)
+    if ecx and (f.flags & 2) != 0 and f.ups > 1
         return bad(
             JxlKind.Unsupported,
-            "an extra channel upsampled apart in a reference frame or with patches",
+            "an extra channel upsampled apart with patches in an upsampled frame",
         )
     for mut c in chans
         c.d = zeros(c.w * c.h)
@@ -2793,8 +3149,18 @@ fn decode_frame(
     inverse_transforms(mut chans, out.trs, bits)?
     if chans.len() != ncol + m.extras.len()
         return bad(JxlKind.BadStream, "the transforms change the channel count")
+    if (f.gab or f.epf != 0) and not m.xyb
+        restore_int(mut chans, ncol, fw, fh, f, m)
+    # Patches are drawn on extra channels at the frame's size: upsampled ones first.
+    if patches.len() > 0 and ecx
+        mut ef := List[List[float]]()
+        ups := ecs_of(m, f, chans[ncol..], fw, fh, mut ef)
+        chans = chans[0..ncol]
+        chans.extend(ups)
+        ecx = false
     if patches.len() > 0 and not m.xyb
-        add_patches_int(mut chans, ncol, true, fw, fh, patches, m.extras.len(), xrefs)?
+        mut no_col := List[List[float]]()
+        add_patches(mut no_col, mut chans, ncol, fw, fh, patches, m, xrefs)?
     b.pos = toc.end * 8
     if (f.ups > 1 or ecx) and not (m.xyb and ncol == 3)
         wt := up_weights(m, f.ups)
@@ -2802,11 +3168,23 @@ fn decode_frame(
             upsample_chan(chans[c], fw, fh, f.ups, wt, f.cw, f.ch) par
             for c in 0..ncol
         ] else chans[0..ncol]
-        up.extend(upsample_extras(m, f, chans[ncol..], f.cw, f.ch))
-        return Decoded(chans: up, px8: [], w: f.cw, h: f.ch, rgb: false, xyb: [])
+        mut ecf := List[List[float]]()
+        up.extend(ecs_of(m, f, chans[ncol..], f.cw, f.ch, mut ecf))
+        return Decoded(
+            chans: up,
+            px8: [],
+            w: f.cw,
+            h: f.ch,
+            rgb: false,
+            xyb: [],
+            col: [],
+            ycc: false,
+            ecf: ecf,
+        )
     # An XYB modular frame (I.3, used as a patch source): Y, X and B scaled by the LF
     # dequant factors, B relative to Y.
     mut xyb := List[List[float]]()
+    mut ecf := List[List[float]]()
     if m.xyb and ncol == 3
         mut px := List[float]()
         mut py := List[float]()
@@ -2815,7 +3193,8 @@ fn decode_frame(
             yv := chans[0].d[k].to_float() * mlf[1] / 128.0
             py.push(yv)
             px.push(chans[1].d[k].to_float() * mlf[0] / 128.0)
-            pb.push(chans[2].d[k].to_float() * mlf[2] / 128.0 + yv)
+            # B is coded relative to Y before scaling (I.3).
+            pb.push((chans[2].d[k] + chans[0].d[k]).to_float() * mlf[2] / 128.0)
         xyb = [px, py, pb]
         # Gaborish and the edge-preserving filter as on a VarDCT frame (J), the
         # filter with the header's sigma for every block.
@@ -2825,8 +3204,10 @@ fn decode_frame(
             nb := cdiv(fw, 8)
             xyb = epf(xyb, fw, fh, f.epf, epf_inv_modular(f.msigma, nb * cdiv(fh, 8)), nb)
         if patches.len() > 0
-            add_patches(mut xyb, fw, fh, patches, m.extras.len(), xrefs)?
-            add_patches_int(mut chans, 3, false, fw, fh, patches, m.extras.len(), xrefs)?
+            mut ecs := chans[3..]
+            add_patches(mut xyb, mut ecs, 0, fw, fh, patches, m, xrefs)?
+            for k, c in ecs.enumerate()
+                chans[3 + k] = c
         draw_features(mut xyb, fw, fh, f, sp, nlut, 0.0, 1.0)?
         # Upsampling (K.2) before the colour transform, as on a VarDCT frame.
         mut ow := fw
@@ -2838,7 +3219,7 @@ fn decode_frame(
                 wt := up_weights(m, f.ups)
                 low := xyb
                 xyb = [upsample(low[c], fw, fh, f.ups, wt, ow, oh) par for c in 0..3]
-            ups := upsample_extras(m, f, chans[3..], ow, oh)
+            ups := ecs_of(m, f, chans[3..], ow, oh, mut ecf)
             chans = chans[0..3]
             chans.extend(ups)
         if nlut.len() > 0
@@ -2853,10 +3234,61 @@ fn decode_frame(
             while k < chans.len()
                 rgb.push(chans[k])
                 k += 1
-            return Decoded(chans: rgb, px8: [], w: ow, h: oh, rgb: true, xyb: xyb)
+            return Decoded(
+                chans: rgb,
+                px8: [],
+                w: ow,
+                h: oh,
+                rgb: true,
+                xyb: xyb,
+                col: xyb,
+                ycc: false,
+                ecf: ecf,
+            )
         if f.ups > 1
             return bad(JxlKind.Unsupported, "an upsampled XYB modular frame that is not shown")
-    Decoded(chans: chans, px8: [], w: fw, h: fh, rgb: false, xyb: xyb)
+        return Decoded(
+            chans: chans,
+            px8: [],
+            w: ow,
+            h: oh,
+            rgb: false,
+            xyb: xyb,
+            col: [],
+            ycc: false,
+            ecf: ecf,
+        )
+    Decoded(
+        chans: chans,
+        px8: [],
+        w: fw,
+        h: fh,
+        rgb: false,
+        xyb: xyb,
+        col: [],
+        ycc: false,
+        ecf: ecf,
+    )
+
+# The restoration filters (J) on an integer modular frame's colour: Gaborish and the
+# edge-preserving filter with the header's sigma, on the samples as fractions of their
+# maximum (grey as three equal channels), rounded back.
+fn restore_int(mut chans List[Chan], ncol int, fw int, fh int, f FrameHdr, m Meta)
+    sc := ((1 << m.depth.bits) - 1).to_float()
+    mut pl := List[List[float]]()
+    for c in 0..3
+        pl.push(unit_floats(chans[c.min(ncol - 1)].d, m.depth))
+    if f.gab
+        pl = gaborish(pl, fw, fh)
+    if f.epf > 0
+        nb := cdiv(fw, 8)
+        pl = epf(pl, fw, fh, f.epf, epf_inv_modular(f.msigma, nb * cdiv(fh, 8)), nb)
+    for c in 0..ncol
+        mut d := List[int]()
+        d.reserve(fw * fh)
+        for v in pl[c]
+            d.push((v * sc + 0.5).floor().to_int())
+        chans[c].d = d
 
 # ---------------------------------------------------------------- VarDCT (18181-1 I, std.jxl.8)
 
@@ -4412,7 +4844,7 @@ fn xyb_to_rgb(img List[List[float]], n int, maxv int, m Meta) List[Chan]
     hlg := hlg_ootf(m)
     # Runs of 32768 samples on all cores, joined in order.
     parts := [
-        xyb_run(img, enc, mat, hlg, k * 32768, (k * 32768 + 32768).min(n)) par
+        xyb_run(img, enc, mat, hlg, m.opsin, k * 32768, (k * 32768 + 32768).min(n)) par
         for k in 0..cdiv(n, 32768)
     ]
     mut out := List[Chan]()
@@ -4429,20 +4861,26 @@ fn xyb_run(
     enc Encoder,
     mat List[float],
     hlg List[float],
+    op List[float],
     i0 int,
     i1 int,
 ) List[List[int]]
-    bias := 0.0037930732552754493
-    cb := bias.cbrt()
-    m00 := 11.031566901960783
-    m01 := -9.866943921568629
-    m02 := -0.16462299647058826
-    m10 := -3.254147380392157
-    m11 := 4.418770392156863
-    m12 := -0.16462299647058826
-    m20 := -3.6588512862745097
-    m21 := 2.7129230470588235
-    m22 := 1.9459282392156863
+    # The inverse opsin matrix and biases (E.1): the defaults or the image's.
+    b0 := -op[9]
+    b1 := -op[10]
+    b2 := -op[11]
+    cb0 := b0.cbrt()
+    cb1 := b1.cbrt()
+    cb2 := b2.cbrt()
+    m00 := op[0]
+    m01 := op[1]
+    m02 := op[2]
+    m10 := op[3]
+    m11 := op[4]
+    m12 := op[5]
+    m20 := op[6]
+    m21 := op[7]
+    m22 := op[8]
     mut r := List[int]()
     mut g := List[int]()
     mut bl := List[int]()
@@ -4456,12 +4894,12 @@ fn xyb_run(
     while i < i1
         xv := xs[i]
         yv := ys[i]
-        l0 := yv + xv + cb
-        m0 := yv - xv + cb
-        s0 := bs[i] + cb
-        l := l0 * l0 * l0 - bias
-        mm := m0 * m0 * m0 - bias
-        sv := s0 * s0 * s0 - bias
+        l0 := yv + xv + cb0
+        m0 := yv - xv + cb1
+        s0 := bs[i] + cb2
+        l := l0 * l0 * l0 - b0
+        mm := m0 * m0 * m0 - b1
+        sv := s0 * s0 * s0 - b2
         lr := m00 * l + m01 * mm + m02 * sv
         lg := m10 * l + m11 * mm + m12 * sv
         lb := m20 * l + m21 * mm + m22 * sv
@@ -4529,7 +4967,7 @@ fn xyb_to_rgba8(img List[List[float]], n int, m Meta) List[u8]
     mat := if m.icc then List[float]() else srgb_to(m)
     hlg := hlg_ootf(m)
     parts := [
-        xyb_run8(img, enc, mat, hlg, k * 32768, (k * 32768 + 32768).min(n)) par
+        xyb_run8(img, enc, mat, hlg, m.opsin, k * 32768, (k * 32768 + 32768).min(n)) par
         for k in 0..cdiv(n, 32768)
     ]
     mut out := List[u8]()
@@ -4544,20 +4982,26 @@ fn xyb_run8(
     enc Encoder,
     mat List[float],
     hlg List[float],
+    op List[float],
     i0 int,
     i1 int,
 ) List[u8]
-    bias := 0.0037930732552754493
-    cb := bias.cbrt()
-    m00 := 11.031566901960783
-    m01 := -9.866943921568629
-    m02 := -0.16462299647058826
-    m10 := -3.254147380392157
-    m11 := 4.418770392156863
-    m12 := -0.16462299647058826
-    m20 := -3.6588512862745097
-    m21 := 2.7129230470588235
-    m22 := 1.9459282392156863
+    # The inverse opsin matrix and biases (E.1): the defaults or the image's.
+    b0 := -op[9]
+    b1 := -op[10]
+    b2 := -op[11]
+    cb0 := b0.cbrt()
+    cb1 := b1.cbrt()
+    cb2 := b2.cbrt()
+    m00 := op[0]
+    m01 := op[1]
+    m02 := op[2]
+    m10 := op[3]
+    m11 := op[4]
+    m12 := op[5]
+    m20 := op[6]
+    m21 := op[7]
+    m22 := op[8]
     mut o := List[u8]()
     o.reserve((i1 - i0) * 4)
     xs := img[0]
@@ -4574,12 +5018,12 @@ fn xyb_run8(
     while i < i1
         xv := xs[i]
         yv := ys[i]
-        l0 := yv + xv + cb
-        m0 := yv - xv + cb
-        s0 := bs[i] + cb
-        l := l0 * l0 * l0 - bias
-        mm := m0 * m0 * m0 - bias
-        sv := s0 * s0 * s0 - bias
+        l0 := yv + xv + cb0
+        m0 := yv - xv + cb1
+        s0 := bs[i] + cb2
+        l := l0 * l0 * l0 - b0
+        mm := m0 * m0 * m0 - b1
+        sv := s0 * s0 * s0 - b2
         lr := m00 * l + m01 * mm + m02 * sv
         lg := m10 * l + m11 * mm + m12 * sv
         lb := m20 * l + m21 * mm + m22 * sv
@@ -4948,6 +5392,8 @@ struct Vd
     cfly List[int]
     vb List[int]
     nz List[List[int]]
+    # The quant biases of X, Y and B and their numerator (E.1).
+    qbias List[float]
 
 # The section of index `k` (F.3): the shared stream when the frame has one section.
 fn section(b Br, toc Toc, k int, single bool) Br
@@ -4970,8 +5416,6 @@ fn decode_vardct(
     if uself and (lfi >= xrefs.len() or xrefs[lfi].len() != 3)
         return bad(JxlKind.BadStream, "a frame that takes its LF from a missing LF frame")
     if not f.ycc
-        if m.custom_opsin
-            return bad(JxlKind.Unsupported, "an XYB image with a custom opsin matrix")
         check_enums(m)?
         if m.space > 1 or (not m.icc and not [13, 8, 1, 17, -1, 18, 16].contains(m.tf))
             return bad(
@@ -5031,13 +5475,11 @@ fn decode_vardct(
     # the small ones here, the rest in the LF groups and the pass groups (G.1.3).
     mut ech := List[Chan]()
     for ei, e in m.extras.enumerate()
-        if e.shift != 0
-            return bad(JxlKind.Unsupported, "a subsampled extra channel")
         ech.push(extra_chan(f, ei, fw, fh))
-    if f.ecups.any(|u| u != f.ups) and ((f.flags & 2) != 0 or not (f.kind == 0 or f.kind == 3))
+    if f.ecups.any(|u| u != f.ups) and (f.flags & 2) != 0 and f.ups > 1
         return bad(
             JxlKind.Unsupported,
-            "an extra channel upsampled apart in a reference frame or with patches",
+            "an extra channel upsampled apart with patches in an upsampled frame",
         )
     mut estop := 0
     mut etrs := List[Transform]()
@@ -5076,6 +5518,7 @@ fn decode_vardct(
         cfly: zeros(cdiv(bw, 8) * cdiv(bh, 8)),
         vb: List[int](),
         nz: [zeros(bw * bh), zeros(bw * bh), zeros(bw * bh)],
+        qbias: m.opsin[12..16],
     )
     mut i := 0
     while i < bw * bh
@@ -5313,8 +5756,26 @@ fn decode_vardct(
         out = gaborish(out, fw, fh)
     if f.epf > 0
         out = epf(out, fw, fh, f.epf, epf_inv(v.sharp, v.qf, gs), bw)
+    if ech.len() > 0
+        inverse_transforms(mut ech, etrs, m.depth.bits)?
+        if ech.len() != m.extras.len()
+            return bad(JxlKind.BadStream, "the transforms change the extra channel count")
+    mut ecdone := false
     if patches.len() > 0
-        add_patches(mut out, fw, fh, patches, m.extras.len(), xrefs)?
+        if f.ycc
+            return bad(JxlKind.Unsupported, "patches on a YCbCr frame")
+        # Patches are drawn on extra channels at the frame's size: ones upsampled apart
+        # from the colour first.
+        if f.ecups.any(|u| u != f.ups)
+            if f.ups > 1
+                return bad(
+                    JxlKind.Unsupported,
+                    "an extra channel upsampled apart with patches in an upsampled frame",
+                )
+            mut ef := List[List[float]]()
+            ech = ecs_of(m, f, ech, fw, fh, mut ef)
+            ecdone = true
+        add_patches(mut out, mut ech, 0, fw, fh, patches, m, xrefs)?
     draw_features(mut out, fw, fh, f, sp, nlut, base_x, base_b)?
     mut ow := fw
     mut oh := fh
@@ -5339,6 +5800,9 @@ fn decode_vardct(
             h: oh,
             rgb: true,
             xyb: [],
+            col: [],
+            ycc: false,
+            ecf: [],
         )
     mut chans := if f.ycc then ycc_to_rgb(out, ow * oh, (1 << out_bits(m)) - 1) else xyb_to_rgb(
         out,
@@ -5348,22 +5812,24 @@ fn decode_vardct(
     )
     if m.space == 1
         chans = [chans[1]]
+    mut ecf := List[List[float]]()
     if ech.len() > 0
-        inverse_transforms(mut ech, etrs, m.depth.bits)?
-        if patches.len() > 0
-            add_patches_int(mut ech, 0, false, fw, fh, patches, m.extras.len(), xrefs)?
-        if ech.len() != m.extras.len()
-            return bad(JxlKind.BadStream, "the transforms change the extra channel count")
-        for c in upsample_extras(m, f, ech, ow, oh)
-            chans.push(c)
-    # An LF frame keeps its XYB samples for the frame it serves.
+        if ecdone
+            chans.extend(ech)
+        else
+            chans.extend(ecs_of(m, f, ech, ow, oh, mut ecf))
+    # An LF frame keeps its XYB samples for the frame it serves, a reference frame for
+    # patches.
     Decoded(
         chans: chans,
         px8: [],
         w: ow,
         h: oh,
         rgb: true,
-        xyb: if f.kind == 1 then out else List[List[float]](),
+        xyb: if f.kind == 1 or (f.kind == 2 and not f.ycc) then out else List[List[float]](),
+        col: if f.kind == 0 or f.kind == 3 then out else List[List[float]](),
+        ycc: f.ycc,
+        ecf: ecf,
     )
 
 # The patch dictionary (K.3): rectangles of a saved reference frame added to this
@@ -5400,13 +5866,22 @@ fn read_patches(mut b Br, m Meta, logtab List[int]) List[int] ! JxlError
             mut k := 0
             while k <= m.extras.len()
                 md := r.read(5)?
-                modes.push(md)
+                if md > 7
+                    return bad(JxlKind.BadStream, "patch blend mode {md}")
+                mut ai := 0
+                mut cl := 0
                 if md >= 4 and m.extras.len() > 1
-                    _ := r.read(8)?
+                    ai = r.read(8)?
+                    if ai >= m.extras.len()
+                        return bad(JxlKind.BadStream, "a patch alpha channel {ai}")
                 if md >= 3
-                    _ := r.read(9)?
+                    cl = r.read(9)?
+                modes.push(md)
+                modes.push(ai)
+                modes.push(cl)
                 k += 1
-            # Then the colour's blend mode and each extra channel's.
+            # Then the colour's blend mode, alpha channel and clamp flag, and each extra
+            # channel's.
             for v in [rf, x0, y0, w, h, x, y]
                 out.push(v)
             out.extend(modes)
@@ -5416,68 +5891,71 @@ fn read_patches(mut b Br, m Meta, logtab List[int]) List[int] ! JxlError
     b = r.b
     out
 
-# Patches are drawn after the restoration filters (K.3): replace, add or multiply.
-fn add_patches(
-    mut img List[List[float]],
-    fw int,
-    fh int,
-    ps List[int],
-    ne int,
-    xrefs List[List[List[float]]],
-) ! JxlError
-    mut i := 0
-    while i < ps.len()
-        rf := ps[i]
-        x0 := ps[i + 1]
-        y0 := ps[i + 2]
-        w := ps[i + 3]
-        h := ps[i + 4]
-        x := ps[i + 5]
-        y := ps[i + 6]
-        mode := ps[i + 7]
-        i += 8 + ne
-        if mode == 0
-            continue
-        if mode > 3
-            return bad(JxlKind.Unsupported, "patch blend mode {mode}")
-        src := xrefs[rf]
-        if src.len() < 4
-            return bad(
-                JxlKind.BadStream,
-                "a patch from reference frame {rf}, which holds no XYB frame",
-            )
-        rw := src[src.len() - 1][0].to_int()
-        rh := src[src.len() - 1][1].to_int()
-        if x < 0 or y < 0 or x0 + w > rw or y0 + h > rh or x + w > fw or y + h > fh
-            return bad(JxlKind.BadStream, "a patch outside its frame")
-        mut c := 0
-        while c < 3
-            mut yy := 0
-            while yy < h
-                mut xx := 0
-                while xx < w
-                    sv := src[c][(y0 + yy) * rw + x0 + xx]
-                    at := (y + yy) * fw + x + xx
-                    img[c][at] = if mode
-                        == 1 then sv else if mode
-                        == 2 then img[c][at] + sv else img[c][at] * sv
-                    xx += 1
-                yy += 1
-            c += 1
+# One patch sample (K.3) of blend mode `mode` (1 replace, 2 add, 3 multiply, 4 and 5
+# alpha blend with the patch above or below, 6 and 7 alpha-weighted add above or below):
+# `nv` and `ov` the patch's and the frame's samples, `na` and `oa` their alphas
+# (the patch's clamped to 0..1 when `clamp`), `alpha` whether this is the alpha channel itself.
+fn patch_mix(mode int, nv float, ov float, na_in float, oa_in float, alpha bool, clamp bool) float
+    # The clamp flag clamps the upper layer's alpha: the patch's above, the frame's below.
+    na := unit_clamp(na_in, clamp and mode != 5 and mode != 7)
+    oa := unit_clamp(oa_in, clamp and (mode == 5 or mode == 7))
+    if mode == 1
+        return nv
+    if mode == 2
+        return ov + nv
+    if mode == 3
+        return ov * unit_clamp(nv, clamp)
+    if mode == 4 or mode == 5
+        # Above: the patch over the frame; below: the frame over the patch.
+        ta := if mode == 4 then na else oa
+        ba := if mode == 4 then oa else na
+        tv := if mode == 4 then nv else ov
+        bv := if mode == 4 then ov else nv
+        outa := ta + ba * (1.0 - ta)
+        if alpha
+            return outa
+        return if outa == 0.0 then 0.0 else (tv * ta + bv * ba * (1.0 - ta)) / outa
+    # Alpha-weighted add: the alpha channel keeps the lower layer's alpha.
+    if mode == 6
+        return if alpha then oa else ov + nv * na
+    if alpha then na else nv + ov * oa
 
-# Patches on integer channels (K.3): `chans` holds `ncol` colour channels (patched
-# when `colour`) then the `ne` extra channels, each with its own blend mode. A
-# reference keeps its planes in the same order, its size last. Replace and add only.
-fn add_patches_int(
-    mut chans List[Chan],
+# Patches (K.3), drawn after the restoration filters: rectangles of saved reference
+# frames blended onto this frame. `col` holds an XYB frame's three colour planes (empty
+# for an integer frame); `ints` the integer channels, the first `ncol` of them colour
+# when `col` is empty, then the extra channels. Samples are blended as floats, integer
+# ones as fractions of their maximum, and rounded back once all patches are drawn;
+# floating-point samples take replace only.
+fn add_patches(
+    mut col List[List[float]],
+    mut ints List[Chan],
     ncol int,
-    colour bool,
     fw int,
     fh int,
     ps List[int],
-    ne int,
+    m Meta,
     xrefs List[List[List[float]]],
 ) ! JxlError
+    ne := m.extras.len()
+    xyb := col.len() == 3
+    nc := if xyb then 3 else ncol
+    stride := 7 + 3 * (1 + ne)
+    ioff := if xyb then nc else 0
+    # Each channel's scale (its samples over this give 0..1; 1 for XYB floats), whether
+    # it holds floating-point bits, and its samples as floats.
+    mut scale := List[float]()
+    mut fbits := List[bool]()
+    for c in 0..nc + ne
+        dp := if c < nc then m.depth else m.extras[c - nc].depth
+        fbits.push(dp.float and not (c < nc and xyb))
+        scale.push(if c < nc and xyb then 1.0 else ((1 << dp.bits) - 1).to_float())
+    mut pl := List[List[float]]()
+    for c in 0..nc + ne
+        if c < nc and xyb
+            pl.push(col[c])
+        else
+            dp := if c < nc then m.depth else m.extras[c - nc].depth
+            pl.push(unit_floats(ints[c - ioff].d, dp))
     mut i := 0
     while i < ps.len()
         rf := ps[i]
@@ -5488,32 +5966,80 @@ fn add_patches_int(
         x := ps[i + 5]
         y := ps[i + 6]
         at0 := i + 7
-        i += 8 + ne
+        i += stride
         src := xrefs[rf]
-        if src.len() < 1 + ne + ncol
-            return bad(JxlKind.BadStream, "a patch from reference frame {rf}, which holds no frame")
+        if src.len() != nc + ne + 1
+            return bad(
+                JxlKind.BadStream,
+                "a patch from reference frame {rf}, which holds no frame of this kind",
+            )
         rw := src[src.len() - 1][0].to_int()
         rh := src[src.len() - 1][1].to_int()
         if x < 0 or y < 0 or x0 + w > rw or y0 + h > rh or x + w > fw or y + h > fh
             return bad(JxlKind.BadStream, "a patch outside its frame")
-        mut c := if colour then 0 else ncol
-        while c < ncol + ne
-            mode := if c < ncol then ps[at0] else ps[at0 + 1 + c - ncol]
-            sp := if c < ncol then c else src.len() - 1 - ne + c - ncol
-            if mode > 2
-                return bad(JxlKind.Unsupported, "patch blend mode {mode} on integer samples")
-            if mode > 0
-                plane := src[sp]
-                mut yy := 0
-                while yy < h
-                    mut xx := 0
-                    while xx < w
-                        sv := plane[(y0 + yy) * rw + x0 + xx].to_int()
-                        at := (y + yy) * fw + x + xx
-                        chans[c].d[at] = if mode == 1 then sv else chans[c].d[at] + sv
-                        xx += 1
-                    yy += 1
-            c += 1
+        for c in 0..nc + ne
+            md := ps[at0 + 3 * (if c < nc then 0 else 1 + c - nc)]
+            if md >= 2 and fbits[c]
+                return bad(JxlKind.Unsupported, "patch blend mode {md} on floating-point samples")
+        # Alpha blending the colour also sets its alpha channel, whatever that channel's
+        # own mode.
+        cm := ps[at0]
+        cai := ps[at0 + 1]
+        mut old := List[float]()
+        for _ in 0..nc + ne
+            old.push(0.0)
+        mut yy := 0
+        while yy < h
+            mut xx := 0
+            while xx < w
+                sat := (y0 + yy) * rw + x0 + xx
+                at := (y + yy) * fw + x + xx
+                for c in 0..nc + ne
+                    old[c] = pl[c][at]
+                for c in 0..nc + ne
+                    mut k := if c < nc then 0 else 1 + c - nc
+                    if ne > 0 and (cm == 4 or cm == 5) and c == nc + cai
+                        k = 0
+                    md := ps[at0 + 3 * k]
+                    if md == 0
+                        continue
+                    if fbits[c]
+                        # Replace: the reference's bits.
+                        ints[c - ioff].d[at] = src[c][sat].to_int()
+                        dp := if c < nc then m.depth else m.extras[c - nc].depth
+                        pl[c][at] = float_of(ints[c - ioff].d[at], dp.bits, dp.exp)
+                        continue
+                    ai := ps[at0 + 3 * k + 1]
+                    cl := ps[at0 + 3 * k + 2] == 1
+                    nv := src[c][sat] / scale[c]
+                    na := if ne > 0 then ref_unit(
+                        src[nc + ai][sat],
+                        fbits[nc + ai],
+                        scale[nc + ai],
+                        m.extras[ai].depth,
+                    ) else 1.0
+                    oa := if ne > 0 then old[nc + ai] else 1.0
+                    # With no extra channel, alpha blending is replace and alpha-weighted
+                    # add is add, above or below.
+                    mdx := if ne > 0 or md < 4 then md elif md < 6 then 1 else 2
+                    pl[c][at] = patch_mix(mdx, nv, old[c], na, oa, c == nc + ai and ne > 0, cl)
+                xx += 1
+            yy += 1
+    # The blended planes back: XYB as they are, integers rounded half up.
+    for c in 0..nc + ne
+        if c < nc and xyb
+            col[c] = pl[c]
+        elif not fbits[c]
+            sc := scale[c]
+            mut d := List[int]()
+            d.reserve(pl[c].len())
+            for v in pl[c]
+                d.push((v * sc + 0.5).floor().to_int())
+            ints[c - ioff].d = d
+
+# A reference sample as 0..1: floating-point bits decoded, integers scaled.
+fn ref_unit(v float, fb bool, scale float, dp Depth) float
+    if fb then float_of(v.to_int(), dp.bits, dp.exp) else v / scale
 
 # The block layout of an LF group (I.2.2): varblocks in raster order of their top-left
 # 8x8 block, none crossing a group or another varblock.
@@ -6017,7 +6543,8 @@ fn recon_band(
         nrs.push(cdiv(r1 - r0, 1 << v.vs[c]) * 8)
         out.push(zerosf(pws[c] * nrs[c]))
     inv_gs := 65536.0 / gs.to_float()
-    biases := [1.0 - 0.05465007330715401, 1.0 - 0.07005449891748593, 1.0 - 0.049935103337343655]
+    # The quant biases and their numerator (E.1): the defaults or the image's.
+    biases := v.qbias
     cbw := cdiv(v.bw, 8)
     # Scratch lists reused by every block of the band.
     mut dy := List[float]()
@@ -6048,6 +6575,7 @@ fn recon_band(
                     tab.weights[t * 3 + 1],
                     mul1,
                     biases[1],
+                    biases[3],
                     0.0,
                     no_y,
                     false,
@@ -6082,6 +6610,7 @@ fn recon_band(
                             tab.weights[t * 3 + c],
                             mul1 * (if c == 0 then xqm else bqm),
                             biases[c],
+                            biases[3],
                             if c == 0 then xr else brr,
                             dy,
                             not sub,
@@ -6130,6 +6659,7 @@ fn dequant_into(
     w List[float],
     mul float,
     bias float,
+    num float,
     k float,
     y List[float],
     cfl bool,
@@ -6144,7 +6674,7 @@ fn dequant_into(
         if qv != 0
             dv = if qv
                 == 1 then bias else if qv
-                == -1 then -bias else qv.to_float() - 0.145 / qv.to_float()
+                == -1 then -bias else qv.to_float() - num / qv.to_float()
             dv = dv * mul * w[i]
         if cfl
             dv += k * y[i]
@@ -6466,9 +6996,160 @@ fn u8_run(px List[int], i0 int, i1 int) List[u8]
         i += 1
     out
 
-# Places a frame on the canvas (F.2 blending): replace, add, alpha blend, alpha-weighted
-# add or multiply, as the frame says.
-fn blend_onto(mut canvas List[int], cw int, chh int, px List[int], f FrameHdr, fw int, fh int)
+# A floating-point sample (std.jxl.5) stored as its bits: its value, NaN as 0 and the
+# infinities as +-65504 x 2^16.
+fn float_of(v int, bits int, exp int) float
+    mant := bits - 1 - exp
+    sign := if ((v >> (bits - 1)) & 1) == 1 then -1.0 else 1.0
+    e := (v >> mant) & ((1 << exp) - 1)
+    mf := v & ((1 << mant) - 1)
+    if e == (1 << exp) - 1
+        return if mf == 0 then sign * 4292870144.0 else 0.0
+    bias := (1 << (exp - 1)) - 1
+    frac := mf.to_float() / (1 << mant).to_float()
+    if e == 0
+        return sign * frac * 2.0.pow((1 - bias).to_float())
+    sign * (1.0 + frac) * 2.0.pow((e - bias).to_float())
+
+# Integer or floating-point samples as nominal 0..1 floats.
+fn unit_floats(d List[int], dp Depth) List[float]
+    mut out := List[float]()
+    out.reserve(d.len())
+    if dp.float
+        for v in d
+            out.push(float_of(v, dp.bits, dp.exp))
+    else
+        inv := 1.0 / ((1 << dp.bits) - 1).to_float()
+        for v in d
+            out.push(v.to_float() * inv)
+    out
+
+# The transfer function applied to a linear sample that may be negative: mirrored, as
+# libjxl does for samples outside the gamut.
+fn tf_signed(tf int, gamma float, v float) float
+    if v < 0.0
+        return -tf_encode(tf, gamma, -v)
+    tf_encode(tf, gamma, v)
+
+# XYB to the image's encoded RGB as floats, not clamped (std.jxl.9): xyb_run before
+# rounding.
+fn xyb_floats(img List[List[float]], n int, m Meta) List[List[float]]
+    tf := if m.icc then 8 else m.tf
+    mat := if m.icc then List[float]() else srgb_to(m)
+    hlg := hlg_ootf(m)
+    op := m.opsin
+    tp := tf_param(m)
+    mut r := List[float]()
+    mut g := List[float]()
+    mut bl := List[float]()
+    r.reserve(n)
+    g.reserve(n)
+    bl.reserve(n)
+    cb0 := (-op[9]).cbrt()
+    cb1 := (-op[10]).cbrt()
+    cb2 := (-op[11]).cbrt()
+    mut i := 0
+    while i < n
+        xv := img[0][i]
+        yv := img[1][i]
+        l0 := yv + xv + cb0
+        m0 := yv - xv + cb1
+        s0 := img[2][i] + cb2
+        l := l0 * l0 * l0 + op[9]
+        mm := m0 * m0 * m0 + op[10]
+        sv := s0 * s0 * s0 + op[11]
+        c := to_display(
+            mat,
+            hlg,
+            op[0] * l + op[1] * mm + op[2] * sv,
+            op[3] * l + op[4] * mm + op[5] * sv,
+            op[6] * l + op[7] * mm + op[8] * sv,
+        )
+        r.push(tf_signed(tf, tp, c[0]))
+        g.push(tf_signed(tf, tp, c[1]))
+        bl.push(tf_signed(tf, tp, c[2]))
+        i += 1
+    [r, g, bl]
+
+# ycc_to_rgb before rounding.
+fn ycc_floats(img List[List[float]], n int) List[List[float]]
+    mut r := List[float]()
+    mut g := List[float]()
+    mut bl := List[float]()
+    mut i := 0
+    while i < n
+        y := img[1][i] + 128.0 / 255.0
+        cb := img[0][i]
+        cr := img[2][i]
+        r.push(y + 1.402 * cr)
+        g.push(y - 0.344136 * cb - 0.714136 * cr)
+        bl.push(y + 1.772 * cb)
+        i += 1
+    [r, g, bl]
+
+# A frame as RGBA floats for the canvas (F.2, std.jxl.9): the image's encoded samples,
+# nominally 0..1 and not clamped, so that frames blend on unrounded values as libjxl's
+# do; alpha from the first alpha extra channel (1 when there is none).
+fn frame_floats(dc Decoded, m Meta) List[float] ! JxlError
+    if m.xyb and not dc.rgb
+        return bad(JxlKind.Unsupported, "XYB colour (lossy modular)")
+    n := dc.w * dc.h
+    ne := m.extras.len()
+    nc := dc.chans.len() - ne
+    mut cols := List[List[float]]()
+    if dc.col.len() == 3
+        cols = if dc.ycc then ycc_floats(dc.col, n) else xyb_floats(dc.col, n, m)
+        if m.space == 1
+            cols = [cols[1], cols[1], cols[1]]
+    elif dc.rgb
+        # Converted colour with no float planes (not expected): its integers.
+        dp := Depth(float: false, bits: out_bits(m), exp: 0)
+        for c in 0..nc
+            cols.push(unit_floats(dc.chans[c].d, dp))
+    else
+        for c in 0..nc
+            cols.push(unit_floats(dc.chans[c].d, m.depth))
+    if cols.len() == 1
+        cols = [cols[0], cols[0], cols[0]]
+    mut al := List[float]()
+    mut k := ne - 1
+    while k >= 0
+        if m.extras[k].kind == 0
+            ed := m.extras[k].depth
+            if dc.ecf.len() == ne and not ed.float
+                inv := 1.0 / ((1 << ed.bits) - 1).to_float()
+                al = dc.ecf[k].map(|v| v * inv)
+            else
+                al = unit_floats(dc.chans[nc + k].d, ed)
+        k -= 1
+    mut px := List[float]()
+    px.reserve(n * 4)
+    r := cols[0]
+    g := cols[1]
+    b := cols[2]
+    mut i := 0
+    while i < n
+        px.push(r[i])
+        px.push(g[i])
+        px.push(b[i])
+        px.push(if al.len() > 0 then al[i] else 1.0)
+        i += 1
+    px
+
+# The canvas as 8-bit RGBA: each sample clamped to 0..1 and rounded half up.
+fn canvas8(c List[float]) List[int]
+    mut out := List[int]()
+    out.reserve(c.len())
+    for v in c
+        out.push(if v > 0.0 then (v.min(1.0) * 255.0 + 0.5).floor().to_int() else 0)
+    out
+
+fn unit_clamp(v float, on bool) float
+    if on then v.max(0.0).min(1.0) else v
+
+# Places a frame on the float canvas (F.2 blending): replace, add, alpha blend,
+# alpha-weighted add or multiply, as the frame says, on unclamped samples.
+fn blend_onto(mut canvas List[float], cw int, chh int, px List[float], f FrameHdr, fw int, fh int)
     mut y := 0
     while y < fh
         cy := y + f.y0
@@ -6480,39 +7161,33 @@ fn blend_onto(mut canvas List[int], cw int, chh int, px List[int], f FrameHdr, f
                     s := (y * fw + x) * 4
                     d := (cy * cw + cx) * 4
                     if f.blend == 2
-                        sa := px[s + 3]
+                        sa := unit_clamp(px[s + 3], f.clamp)
                         da := canvas[d + 3]
-                        oa := sa + da * (255 - sa) / 255
+                        oa := sa + da * (1.0 - sa)
                         mut c := 0
                         while c < 3
-                            if oa == 0
-                                canvas[d + c] = 0
-                            else
-                                canvas[d + c] = (px[s + c] * sa + canvas[d + c] * da * (255 - sa) / 255)
-                                    / oa
+                            mix := px[s + c] * sa + canvas[d + c] * da * (1.0 - sa)
+                            canvas[d + c] = if oa == 0.0 then 0.0 else mix / oa
                             c += 1
                         canvas[d + 3] = oa
                     elif f.blend == 1
                         mut c := 0
                         while c < 4
-                            canvas[d + c] = (canvas[d + c] + px[s + c]).min(255)
+                            canvas[d + c] = canvas[d + c] + px[s + c]
                             c += 1
                     elif f.blend == 3
                         # Alpha-weighted add (std.jxl.9): each colour sample is the old one
                         # plus the frame's times its alpha; the canvas alpha stays.
-                        sa := px[s + 3].to_float() / 255.0
+                        sa := unit_clamp(px[s + 3], f.clamp)
                         mut c := 0
                         while c < 3
-                            old := canvas[d + c].to_float() / 255.0
-                            v := old + px[s + c].to_float() / 255.0 * sa
-                            canvas[d + c] = (v * 255.0 + 0.5).floor().to_int().max(0).min(255)
+                            canvas[d + c] = canvas[d + c] + px[s + c] * sa
                             c += 1
                     elif f.blend == 4
                         # Multiply: each sample is the old one times the frame's.
                         mut c := 0
                         while c < 4
-                            v := canvas[d + c].to_float() / 255.0 * (px[s + c].to_float() / 255.0)
-                            canvas[d + c] = (v * 255.0 + 0.5).floor().to_int().max(0).min(255)
+                            canvas[d + c] = canvas[d + c] * unit_clamp(px[s + c], f.clamp)
                             c += 1
                     else
                         mut c := 0
@@ -6521,6 +7196,13 @@ fn blend_onto(mut canvas List[int], cw int, chh int, px List[int], f FrameHdr, f
                             c += 1
                 x += 1
         y += 1
+
+fn zerosf_n(n int) List[float]
+    mut out := List[float]()
+    out.reserve(n)
+    for _ in 0..n
+        out.push(0.0)
+    out
 
 fn decode_all(data bytes, first_only bool) Animation ! JxlError
     h := read_head(data)?
@@ -6541,12 +7223,12 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
         pf := read_frame_header(mut b, m, m.preview_size.w, m.preview_size.h)
         _ := decode_frame(mut b, pf, m, logtab, List[List[List[float]]]())?
     mut frames := List[Frame]()
-    mut canvas := List[int]()
-    mut refs := List[List[int]]()
+    mut canvas := List[float]()
+    mut refs := List[List[float]]()
     mut xrefs := List[List[List[float]]]()
     mut k := 0
     while k < 8
-        refs.push(List[int]())
+        refs.push(List[float]())
         xrefs.push(List[List[float]]())
         k += 1
     mut guard := 0
@@ -6573,7 +7255,13 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
             xrefs[3 + f.lf_level] = dc.xyb
             continue
         if f.kind == 2 and dc.xyb.len() == 3
+            # An XYB reference frame: its XYB samples for patches and, when it has RGB too,
+            # its colour for frames blended onto it.
             xrefs[f.save_as] = place_ref(dc, f, m.extras.len(), cw, chh)
+            if dc.rgb
+                mut full := zerosf_n(cw * chh * 4)
+                blend_onto(mut full, cw, chh, frame_floats(dc, m)?, f, dc.w, dc.h)
+                refs[f.save_as] = full
             continue
         if dc.px8.len() > 0
             frames.push(Frame(
@@ -6581,11 +7269,16 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
                 delay_ms: 0,
             ))
             break
-        px := to_rgba(dc, m)?
+        if (f.kind == 0 or f.kind == 3) and f.blend == 0 and not f.has_crop and f.is_last
+            # A last frame drawn over nothing: its own 8-bit samples.
+            ms := if m.anim and m.tps_num > 0 then f.duration * 1000 * m.tps_den / m.tps_num else 0
+            frames.push(Frame(img: rgba_image(cw, chh, to_rgba(dc, m)?), delay_ms: ms))
+            break
+        px := frame_floats(dc, m)?
         if f.kind == 0 or f.kind == 3
             if f.blend != 0 or f.has_crop
                 src := refs[f.source]
-                canvas = if src.len() == cw * chh * 4 then src else zeros(cw * chh * 4)
+                canvas = if src.len() == cw * chh * 4 then src else zerosf_n(cw * chh * 4)
                 if f.blend > 4
                     return bad(JxlKind.Unsupported, "blend mode {f.blend}")
                 blend_onto(mut canvas, cw, chh, px, f, dc.w, dc.h)
@@ -6596,11 +7289,11 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
             if (m.anim and f.duration > 0) or f.is_last
                 ms := if m.anim
                     and m.tps_num > 0 then f.duration * 1000 * m.tps_den / m.tps_num else 0
-                frames.push(Frame(img: rgba_image(cw, chh, canvas), delay_ms: ms))
+                frames.push(Frame(img: rgba_image(cw, chh, canvas8(canvas)), delay_ms: ms))
                 if first_only
                     break
         elif f.kind == 2
-            mut full := zeros(cw * chh * 4)
+            mut full := zerosf_n(cw * chh * 4)
             blend_onto(mut full, cw, chh, px, f, dc.w, dc.h)
             refs[f.save_as] = full
             xrefs[f.save_as] = place_ref(dc, f, m.extras.len(), cw, chh)
@@ -6615,11 +7308,12 @@ fn place_ref(dc Decoded, f FrameHdr, ne int, cw int, chh int) List[List[float]]
     if dc.xyb.len() == 3
         for p in dc.xyb
             planes.push(p)
-        for k in dc.chans.len() - ne..dc.chans.len()
-            planes.push(floats(dc.chans[k].d))
     else
-        for c in dc.chans
+        for c in dc.chans[0..dc.chans.len() - ne]
             planes.push(floats(c.d))
+    # Upsampled extra channels unrounded.
+    for k in 0..ne
+        planes.push(if dc.ecf.len() == ne then dc.ecf[k] else floats(dc.chans[dc.chans.len() - ne + k].d))
     mut out := List[List[float]]()
     for pl in planes
         mut a := List[float]()
@@ -7409,7 +8103,17 @@ fn jpeg_coefs(
     out.push(Chan(w: cdiv(v.bw, 8), h: 0, hs: 0, vs: 0, d: v.cflx))
     out.push(Chan(w: cdiv(v.bw, 8), h: 0, hs: 0, vs: 0, d: v.cfly))
     out.push(Chan(w: 0, h: 0, hs: 0, vs: 0, d: tab.orders[0]))
-    Decoded(chans: out, px8: [], w: v.bw, h: v.bh, rgb: false, xyb: [])
+    Decoded(
+        chans: out,
+        px8: [],
+        w: v.bw,
+        h: v.bh,
+        rgb: false,
+        xyb: [],
+        col: [],
+        ycc: false,
+        ecf: [],
+    )
 
 struct JbrdHuff
     ac bool
