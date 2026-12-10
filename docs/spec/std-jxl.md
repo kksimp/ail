@@ -57,10 +57,18 @@ every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl w
 grey with alpha, 16-bit, palettes, several groups, a container file, an animation and text with patches. *(ADR 1546)*
 
 **std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines, noise, dequant matrices given by
-parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled apart from the colour in a reference frame or with patches, chroma subsampling with extra channels, an XYB image with the PQ or an unknown transfer, a
-custom opsin matrix on an XYB image, patches on integer samples (lossless
-frames and extra channels) with a mode other than replace and add, patches with blend modes other than replace, add and multiply, a
-subsampled extra channel, a restoration filter on a modular frame that is not XYB, blend modes 5 and up, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
+parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled apart from
+the colour with patches in an upsampled frame, chroma subsampling with extra channels, patches on a YCbCr frame, an XYB
+image with the PQ or an unknown transfer, patch blend modes other than replace and add on floating-point samples, and a
+restoration filter on a modular frame of floating-point samples. Blended frames are composited on a float canvas, as
+libjxl's: samples a lossy frame gives beyond 0..1 keep their value until the frame is shown. Patches blend in floats over
+the whole frame (18181-1 K.3: modes 1 to 7, the clamp flag clamping the upper layer's alpha, with no extra channel the
+alpha modes acting as replace and add). An XYB image takes the header's opsin matrix, biases and quant biases. Extra
+channels may be shifted (dim_shift) and upsampled apart from the colour, also in reference frames and under patches
+(upsampled to the frame's size first). A modular frame that is not XYB takes Gaborish and the edge-preserving filter on
+its samples as fractions of their maximum. A delta palette takes implicit entries for negative indices and every
+predictor, the self-correcting one included. The tests compare with libjxl's float decode, rounded, on codestreams
+tools/jxl/blackbox_fixtures.py writes or rewrites. *(ADR 1546)*
 
 **std.jxl.8** — *(experimental)* VarDCT frames (18181-1 I, J, K) decode. That covers the LF image and the block layout, quant field,
 sharpness and chroma-from-luma maps (modular), adaptive LF smoothing, the block context map, coefficient orders with

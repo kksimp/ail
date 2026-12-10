@@ -1423,7 +1423,14 @@ fn upsample_extras_f(m Meta, f FrameHdr, chans List[Chan], ow int, oh int) List[
 
 # Upsampled extra channels as rounded channels beside their float samples (kept so that
 # blending and patches see them unrounded, as libjxl's).
-fn ecs_of(m Meta, f FrameHdr, chans List[Chan], ow int, oh int, mut ecf List[List[float]]) List[Chan]
+fn ecs_of(
+    m Meta,
+    f FrameHdr,
+    chans List[Chan],
+    ow int,
+    oh int,
+    mut ecf List[List[float]],
+) List[Chan]
     if not f.ecups.any(|u| u > 1)
         return chans
     ups := upsample_extras_f(m, f, chans, ow, oh)
@@ -3015,7 +3022,10 @@ fn decode_frame(
     # Extra channels upsampled more than the colour.
     mut ecx := f.ecups.any(|u| u != f.ups)
     if ecx and (f.flags & 2) != 0 and f.ups > 1
-        return bad(JxlKind.Unsupported, "an extra channel upsampled apart with patches in an upsampled frame")
+        return bad(
+            JxlKind.Unsupported,
+            "an extra channel upsampled apart with patches in an upsampled frame",
+        )
     for mut c in chans
         c.d = zeros(c.w * c.h)
     out := decode_modular(mut s, mut chans, 0, has_gt, gtree, gcode, gd, logtab)?
@@ -3226,8 +3236,28 @@ fn decode_frame(
             )
         if f.ups > 1
             return bad(JxlKind.Unsupported, "an upsampled XYB modular frame that is not shown")
-        return Decoded(chans: chans, px8: [], w: ow, h: oh, rgb: false, xyb: xyb, col: [], ycc: false, ecf: ecf)
-    Decoded(chans: chans, px8: [], w: fw, h: fh, rgb: false, xyb: xyb, col: [], ycc: false, ecf: ecf)
+        return Decoded(
+            chans: chans,
+            px8: [],
+            w: ow,
+            h: oh,
+            rgb: false,
+            xyb: xyb,
+            col: [],
+            ycc: false,
+            ecf: ecf,
+        )
+    Decoded(
+        chans: chans,
+        px8: [],
+        w: fw,
+        h: fh,
+        rgb: false,
+        xyb: xyb,
+        col: [],
+        ycc: false,
+        ecf: ecf,
+    )
 
 # The restoration filters (J) on an integer modular frame's colour: Gaborish and the
 # edge-preserving filter with the header's sigma, on the samples as fractions of their
@@ -5398,7 +5428,10 @@ fn decode_vardct(
     for ei, e in m.extras.enumerate()
         ech.push(extra_chan(f, ei, fw, fh))
     if f.ecups.any(|u| u != f.ups) and (f.flags & 2) != 0 and f.ups > 1
-        return bad(JxlKind.Unsupported, "an extra channel upsampled apart with patches in an upsampled frame")
+        return bad(
+            JxlKind.Unsupported,
+            "an extra channel upsampled apart with patches in an upsampled frame",
+        )
     mut estop := 0
     mut etrs := List[Transform]()
     if ech.len() > 0
@@ -5682,8 +5715,14 @@ fn decode_vardct(
     if patches.len() > 0
         if f.ycc
             return bad(JxlKind.Unsupported, "patches on a YCbCr frame")
-        # Patches are drawn on extra channels at the frame's size: upsampled ones first.
-        if f.ecups.any(|u| u > 1)
+        # Patches are drawn on extra channels at the frame's size: ones upsampled apart
+        # from the colour first.
+        if f.ecups.any(|u| u != f.ups)
+            if f.ups > 1
+                return bad(
+                    JxlKind.Unsupported,
+                    "an extra channel upsampled apart with patches in an upsampled frame",
+                )
             mut ef := List[List[float]]()
             ech = ecs_of(m, f, ech, fw, fh, mut ef)
             ecdone = true
@@ -7017,8 +7056,8 @@ fn blend_onto(mut canvas List[float], cw int, chh int, px List[float], f FrameHd
                         oa := sa + da * (1.0 - sa)
                         mut c := 0
                         while c < 3
-                            canvas[d + c] = if oa == 0.0 then 0.0 else (px[s + c] * sa + canvas[d + c] * da * (1.0 - sa))
-                                / oa
+                            mix := px[s + c] * sa + canvas[d + c] * da * (1.0 - sa)
+                            canvas[d + c] = if oa == 0.0 then 0.0 else mix / oa
                             c += 1
                         canvas[d + 3] = oa
                     elif f.blend == 1
