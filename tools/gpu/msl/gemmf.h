@@ -115,6 +115,92 @@ static inline float mf_scale(ushort h, int sfmt) {
 #define MF_KWEIGHTS mf_kweights
 #endif
 
+// `MF_EPI`: the epilogue (std.gpu.55, the fusions of a prompt pass; `AIL_GPU_FUSE=0` keeps 0). 0 stores the product (plus the
+// bias). 1 adds it to what `out` holds (`out += product + bias`: the residual add of the attention's or the feed-forward's
+// output, in place, the bits of a store then `add_f32`). 2 is SwiGLU of a stacked gate and up matrix (`rows` = 2 h, gate rows
+// 0 .. h, up rows h .. 2 h, h a multiple of 16): a tile's local row L (16 p + w, w < 32) is gate row 16 p + w for w < 16 and up
+// row h + 16 p + w - 16 after, so a tile holds the pairs; `out[t * ostride + j] = silu(gate) * up` as `swiglu_tok_f32` (only h
+// numbers a token; `obase` 0). In the K formats the up rows are read from buffer 1 from row `sfmt` (the same buffer from row h
+// for a matrix of one part, or the up part's from 0).
+#ifndef MF_EPI
+#define MF_EPI 0
+#endif
+#if MF_EPI == 2
+// the SwiGLU's operations each rounded, as ops32.h's (no fused multiply-add, the division correctly rounded): its bits
+#pragma METAL fp contract(off)
+static inline int mf_glu_row(int l, int h) {
+    int p = l / 32;
+    int q = l % 32;
+    return q < 16 ? 16 * p + q : h + 16 * p + q - 16;
+}
+// exp32 of ops32.h (Cephes' expf with explicit operations), so the epilogue's SwiGLU is `swiglu_tok_f32`'s
+static inline float mf_exp(float x) {
+    if (x != x) return x;
+    if (x >= 88.0f) return as_type<float>(0x7F800000u);
+    if (x < -87.0f) return 0.0f;
+    float fx = floor(x * 1.44269504088896341f + 0.5f);
+    float r = x - fx * 0.693359375f;
+    r = r - fx * -2.12194440e-4f;
+    float z = r * r;
+    float y = 1.9875691500E-4f;
+    y = y * r + 1.3981999507E-3f;
+    y = y * r + 8.3334519073E-3f;
+    y = y * r + 4.1665795894E-2f;
+    y = y * r + 1.6666665459E-1f;
+    y = y * r + 5.0000001201E-1f;
+    y = y * z + r + 1.0f;
+    return y * as_type<float>(uint(int(fx) + 127) << 23);
+}
+#endif
+// The epilogue of a tile whose results are in threadgroup memory `cs` (`BR` floats a token): tokens `t0 ..`, rows `r0 ..`,
+// into `OUTP` (`out`, or a split-K copy's slab), the bias added where `HB`.
+#if MF_EPI == 1
+#define MF_STORE(op, v) *(op) = *(op) + (v)
+#else
+#define MF_STORE(op, v) *(op) = (v)
+#endif
+#if MF_EPI == 2
+#define MF_EPILOGUE(BR, NTHR, OUTP, HB)                                                                                        \
+    for (int e = int(tid); e < MF_BT * (BR) / 2; e += (NTHR)) {                                                                \
+        int tl = e / ((BR) / 2);                                                                                               \
+        int q = e % ((BR) / 2);                                                                                                \
+        int lg = q / 16 * 32 + q % 16;                                                                                         \
+        int t = t0 + tl;                                                                                                       \
+        int j = r0 / 2 + q;                                                                                                    \
+        int h = rows / 2;                                                                                                      \
+        if (t < ntok && j < h) {                                                                                               \
+            float gi = cs[tl * (BR) + lg] + ((HB) ? bias[j] : 0.0f);                                                           \
+            float up = cs[tl * (BR) + lg + 16] + ((HB) ? bias[h + j] : 0.0f);                                                  \
+            (OUTP)[ulong(t) * ulong(ostride) + ulong(j)] = gi / (1.0f + mf_exp(-gi)) * up;                                     \
+        }                                                                                                                      \
+    }
+#else
+#define MF_EPILOGUE(BR, NTHR, OUTP, HB)                                                                                        \
+    for (int e = int(tid); e < MF_BT * (BR); e += (NTHR)) {                                                                    \
+        int t = t0 + e / (BR);                                                                                                 \
+        int r = r0 + e % (BR);                                                                                                 \
+        if (t < ntok && r < rows) {                                                                                            \
+            device float *ep = (OUTP) + ulong(t) * ulong(ostride) + ulong(obase + r);                                          \
+            MF_STORE(ep, cs[e] + ((HB) ? bias[obase + r] : 0.0f));                                                             \
+        }                                                                                                                      \
+    }
+#endif
+// The row of the matrix that the tile's local row `l` reads (MF_EPI 2 pairs the gate and up rows), and its first byte
+#if MF_EPI == 2
+#define MF_ROW(l) mf_glu_row((l), rows / 2)
+#else
+#define MF_ROW(l) (l)
+#endif
+#if MF_FMT == 0
+#define MF_ROWP(row) (w + ulong(row) * ulong(rb) + ulong(lb))
+#elif MF_EPI == 2
+#define MF_ROWP(row)                                                                                                           \
+    ((row) < rows / 2 ? w + ulong(row) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210))                                         \
+                      : (device const uchar *)sc + ulong((row) - rows / 2 + sfmt) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210)))
+#else
+#define MF_ROWP(row) (w + ulong(row) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210)))
+#endif
+
 // The 16 weights of columns `k0 + 16 hh ..` of the row at `rp` (its first byte) in a K format, into `v`; zeros unless `in`.
 static inline void mf_kweights(device const uchar *rp, int k0, int hh, bool in, thread float *v) {
     int blk = k0 / 256;
@@ -205,12 +291,8 @@ kernel void MF_NAME(
     int lr = int(tid) / MF_TPR;
     int lb = (int(tid) % MF_TPR) * MF_WB;
     bool row_in = r0 + lr < rows;
-    int row = row_in ? r0 + lr : rows - 1;
-#if MF_FMT == 0
-    device const uchar *wp = w + ulong(row) * ulong(rb) + ulong(lb);
-#else
-    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210));
-#endif
+    int row = MF_ROW(row_in ? r0 + lr : rows - 1);
+    device const uchar *wp = MF_ROWP(row);
     int st = int(sg) % MF_NT * (8 * MF_SGT);
     int sr = int(sg) / MF_NT * (8 * MF_SGR);
     simdgroup_float8x8 acc[MF_SGT][MF_SGR];
@@ -265,12 +347,7 @@ kernel void MF_NAME(
     for (int i = 0; i < MF_SGT; i++)
         for (int j = 0; j < MF_SGR; j++) simdgroup_store(acc[i][j], cs + (st + 8 * i) * MF_BR + sr + 8 * j, MF_BR);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int e = int(tid); e < MF_BT * MF_BR; e += MF_NTHR) {
-        int t = t0 + e / MF_BR;
-        int r = r0 + e % MF_BR;
-        if (t < ntok && r < rows)
-            out[ulong(t) * ulong(ostride) + ulong(obase + r)] = cs[e] + (hasb != 0 ? bias[obase + r] : 0.0f);
-    }
+    MF_EPILOGUE(MF_BR, MF_NTHR, out, hasb != 0)
 }
 
 #ifdef MF_COOP
@@ -339,12 +416,8 @@ kernel void gemm_c16(
     int lr = int(tid) / 2;
     int lb = (int(tid) % 2) * 8;
     bool row_in = r0 + lr < rows;
-    int row = row_in ? r0 + lr : rows - 1;
-#if MF_FMT == 0
-    device const uchar *wp = w + ulong(row) * ulong(rb) + ulong(lb);
-#else
-    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210));
-#endif
+    int row = MF_ROW(row_in ? r0 + lr : rows - 1);
+    device const uchar *wp = MF_ROWP(row);
     int st = int(sg) % 2 * (MF_BT / 2);
     int sr = int(sg) / 2 * 32;
     coop_float16x16_acc acc[MC_CT][2];
@@ -399,12 +472,7 @@ kernel void gemm_c16(
     for (int i = 0; i < MC_CT; i++)
         for (int j = 0; j < 2; j++) coop_store(acc[i][j], cs + (st + 16 * i) * 64 + sr + 16 * j, 64, 0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int e = int(tid); e < MF_BT * 64; e += 128) {
-        int t = t0 + e / 64;
-        int r = r0 + e % 64;
-        if (t < ntok && r < rows)
-            op[ulong(t) * ulong(ostride) + ulong(obase + r)] = cs[e] + (hasb != 0 && ks == 0 ? bias[obase + r] : 0.0f);
-    }
+    MF_EPILOGUE(64, 128, op, hasb != 0 && ks == 0)
 }
 #else
 // The pipelined form (`MF_PIPE` 1, std.gpu.55; `AIL_GPU_C16_PIPE=0` keeps the form above): the same products and sums, so
@@ -427,6 +495,11 @@ kernel void gemm_c16(
 #define MP_STAGE (MP_XS + MP_BR * MC_LD)
 #define MP_CR (MP_BR / 32)
 #define MP_NU (MP_BR / 64)
+#if MF_EPI == 2
+#define MP_CW 512
+#else
+#define MP_CW 256
+#endif
 kernel void gemm_c16(
     device const uchar *w [[buffer(0)]],
     device const ushort *sc [[buffer(1)]],
@@ -446,9 +519,9 @@ kernel void gemm_c16(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint gs [[threads_per_grid]]) {
-    // two sets of tiles, and 16 x 16 results for two SIMD groups
+    // two sets of tiles, and 16 x 16 results for two SIMD groups (two each for SwiGLU: a gate block and its up block)
     threadgroup half tl[2 * MP_STAGE];
-    threadgroup float cs[2 * 256];
+    threadgroup float cs[2 * MP_CW];
     int nrt = (rows + MP_BR - 1) / MP_BR;
     // split-K (std.gpu.55), as the form above: copy `ks` of `nsplit` sums the steps `kbeg .. kend` into slab `ks` of `out`
     int ntiles = nrt * ((ntok + MF_BT - 1) / MF_BT);
@@ -476,7 +549,8 @@ kernel void gemm_c16(
     // `it / 8 + 16 q` of the tile, columns `it % 8 * 4` .. +4. Shifts and masks, not divisions: these indices are >= 0.
     int lr = MP_BR == 64 ? it >> 1 : it;
     int hh0 = MP_BR == 64 ? it & 1 : 0;
-    int row = min(r0 + lr, rows - 1);
+    // the matrix's row (`MF_ROW`: SwiGLU's tiles pair the gate and up rows)
+    int row = MF_ROW(min(r0 + lr, rows - 1));
     int xo[MP_NX];
     for (int q = 0; q < MP_NX; q++) xo[q] = min(t0 + (it >> 3) + 16 * q, ntok - 1) * cols + (it & 7) * 4;
     int xa = (it >> 3) * MC_LD + (it & 7) * 4;
@@ -493,16 +567,16 @@ kernel void gemm_c16(
     uint2 wv[MP_NU];
     ushort sv, bv;
 #elif MF_FMT == 4
-    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * 144);
+    device const uchar *wp = MF_ROWP(row);
     uint4 hv;
     uint4 qv[MP_NU];
 #elif MF_WPACK
     // `wp_q6` of wpack.h: a unit's 16 bytes of ql and of qh as five aligned words each, and the step's two scale bytes
-    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * 210);
+    device const uchar *wp = MF_ROWP(row);
     uint4 qlw[MP_NU], qhw[MP_NU];
     ushort dv, spv;
 #else
-    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * 210);
+    device const uchar *wp = MF_ROWP(row);
     ushort qlv[8 * MP_NU], qhv[8 * MP_NU];
     ushort dv;
     uchar scv[MP_NU];
@@ -643,22 +717,45 @@ kernel void gemm_c16(
     }
     // the results: each SIMD group moves its accumulators one at a time through 16 x 16 floats (the tiles are halves, and a
     // cooperative matrix is stored only into an array of its own type), each lane writing 8 of them
-    threadgroup float *cw = cs + (int(sg) >> 1) * 256;
+    // (`MF_EPI`: 1 adds to `out`; 2 takes the gate block j and its up block j + 1 together, as `MF_EPILOGUE`)
+    threadgroup float *cw = cs + (int(sg) >> 1) * MP_CW;
     int lane = it & 31;
+    bool hb = hasb != 0 && ks == 0;
     for (int round = 0; round < 2; round++) {
         if ((int(sg) & 1) == round) {
             for (int i = 0; i < MC_CT; i++) {
+#if MF_EPI == 2
+                int h = rows / 2;
+                for (int j = 0; j < MP_CR; j += 2) {
+                    coop_store(acc[i][j], cw, 16, 0);
+                    coop_store(acc[i][j + 1], cw + 256, 16, 0);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    for (int e = lane; e < 256; e += 32) {
+                        int t = t0 + st + 16 * i + (e >> 4);
+                        int jo = ((r0 + sr + 16 * j) >> 1) + (e & 15);
+                        if (t < ntok && jo < h) {
+                            float gi = cw[e] + (hb ? bias[jo] : 0.0f);
+                            float up = cw[256 + e] + (hb ? bias[h + jo] : 0.0f);
+                            op[ulong(t) * ulong(ostride) + ulong(jo)] = gi / (1.0f + mf_exp(-gi)) * up;
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+#else
                 for (int j = 0; j < MP_CR; j++) {
                     coop_store(acc[i][j], cw, 16, 0);
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                     for (int e = lane; e < 256; e += 32) {
                         int t = t0 + st + 16 * i + (e >> 4);
                         int r = r0 + sr + 16 * j + (e & 15);
-                        if (t < ntok && r < rows)
-                            op[ulong(t) * ulong(ostride) + ulong(obase + r)] = cw[e] + (hasb != 0 && ks == 0 ? bias[obase + r] : 0.0f);
+                        if (t < ntok && r < rows) {
+                            device float *ep = op + ulong(t) * ulong(ostride) + ulong(obase + r);
+                            MF_STORE(ep, cw[e] + (hb ? bias[obase + r] : 0.0f));
+                        }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
+#endif
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

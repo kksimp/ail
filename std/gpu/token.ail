@@ -1987,11 +1987,15 @@ fn Prefiller.float_products(self) bool
 
 ## The tiled product's pipeline of a K-quant format (`fmt` 4 or 6) and a tile of `bt` tokens; the weights' tile as `gemm_pipe`.
 fn Prefiller.gemm_kpipe(mut self, fmt int, bt int) gpu.Pipeline ! gpu.GpuError
+    self.gemm_kpipe_e(fmt, bt, 0)
+
+## `gemm_kpipe` with the epilogue `epi` (`quant.gemm_epi_def`, std.gpu.55).
+fn Prefiller.gemm_kpipe_e(mut self, fmt int, bt int, epi int) gpu.Pipeline ! gpu.GpuError
     knob := env.get("AIL_GPU_GEMM_HALF") else ""
     halfw := if knob == "" then self.dec.cfg.planes < 0 else knob == "1"
-    key := "gemmk {fmt} {bt} {halfw}"
+    key := "gemmk {fmt} {bt} {halfw} {epi}"
     if not self.pipes.m.contains(key)
-        self.pipes.m[key] = quant.gemm_k_pipeline(self.dec.dev, fmt, bt, halfw)?
+        self.pipes.m[key] = quant.gemm_k_pipeline_epi(self.dec.dev, fmt, bt, halfw, epi)?
     self.pipes.m[key]
 
 ## The K-quant matrix `m` by tokens `tok0 ..` (`ntok`) of `x` (`cols` numbers each) into `out`, token-major (std.gpu.55): one
@@ -2006,11 +2010,26 @@ fn Prefiller.kprods(
     ntok int,
     tok0 int,
 ) List[gpu.Job] ! gpu.GpuError
+    self.kprods_e(m, x, cols, out, ntok, tok0, 0)
+
+## `kprods` with the epilogue `epi` of the tiled products (std.gpu.55, `epi_ok`): 1 adds to `out`, 2 is SwiGLU of the gate and
+## up rows of `m` into `out` (`m.rows / 2` numbers a token; one job, the up rows the second part's or the one part's second half).
+fn Prefiller.kprods_e(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    cols int,
+    out gpu.Buffer,
+    ntok int,
+    tok0 int,
+    epi int,
+) List[gpu.Job] ! gpu.GpuError
     ct := self.coop_tile(ntok)
     bt := if ct > 0 then ct else gemm_tile(ntok)
     mut jobs := List[gpu.Job]()
     mut at := 0
     if ntok <= self.kq_small() and self.dec.kqs.len() > 0 and (4 * m.rows) % 256 == 0
+        assert(epi == 0, "std.gpu.55: the decode step's products have no epilogue (`epi_ok`)")
         kq := self.dec.kqs[0]
         res := if m.has_bias then m.bias else out
         for t in 0..ntok
@@ -2032,11 +2051,45 @@ fn Prefiller.kprods(
                 jobs.push(j)
                 at += k.rows
         return jobs
+    if epi == 2
+        k0 := m.kparts[0]
+        one := m.kparts.len() == 1
+        h := m.rows / 2
+        # never split-K: the gate and up rows fill the device's waves
+        br := if ct > 0 then self.coop_rows(k0.fmt, ct) else 64
+        return [quant.gemm_k_glu_job_br(
+            if ct > 0 then self.gemm_cpipe_e(
+                k0.fmt,
+                ct,
+                br,
+                2,
+            )? else self.gemm_kpipe_e(k0.fmt, bt, 2)?,
+            k0.w,
+            if one then k0.w else m.kparts[1].w,
+            if one then h else 0,
+            x,
+            m.bias,
+            out,
+            h,
+            m.cols,
+            ntok,
+            m.has_bias,
+            bt,
+            br,
+            [0, 0, 0, 4 * cols * tok0],
+        )]
     for k in m.kparts
-        # std.gpu.55: each part's tile (tokens, rows) and split-K copies from its shape
+        # std.gpu.55: each part's tile (tokens, rows) and split-K copies from its shape; a part split-K has no epilogue in its
+        # copies, the residual (`epi` 1) is added in the slabs' sum
         plan := if ct > 0 then self.coop_plan(k.fmt, k.rows, m.cols, ntok)? else (bt, 64, 1)
+        pe := if plan.2 > 1 then 0 else epi
         j := quant.gemm_k_job_br(
-            if ct > 0 then self.gemm_cpipe(k.fmt, plan.0, plan.1)? else self.gemm_kpipe(k.fmt, bt)?,
+            if ct > 0 then self.gemm_cpipe_e(
+                k.fmt,
+                plan.0,
+                plan.1,
+                pe,
+            )? else self.gemm_kpipe_e(k.fmt, bt, epi)?,
             k.w,
             x,
             m.bias,
@@ -2061,7 +2114,7 @@ fn Prefiller.kprods(
                 at,
                 out,
                 out,
-                false,
+                epi == 1,
             )? else [j],
         )
         at += k.rows
@@ -2100,9 +2153,13 @@ fn Prefiller.coop_rows(self, fmt int, bt int) int
 
 ## The cooperative-matrix product's pipeline of a format (`fmt` 0 MLX, 4 Q4_K, 6 Q6_K), a tile of `bt` tokens and `br` rows.
 fn Prefiller.gemm_cpipe(mut self, fmt int, bt int, br int) gpu.Pipeline ! gpu.GpuError
-    key := "gemmc {fmt} {bt} {br}"
+    self.gemm_cpipe_e(fmt, bt, br, 0)
+
+## `gemm_cpipe` with the epilogue `epi` (std.gpu.55).
+fn Prefiller.gemm_cpipe_e(mut self, fmt int, bt int, br int, epi int) gpu.Pipeline ! gpu.GpuError
+    key := "gemmc {fmt} {bt} {br} {epi}"
     if not self.pipes.m.contains(key)
-        self.pipes.m[key] = quant.gemm_c_pipeline_br(self.dec.dev, fmt, bt, br)?
+        self.pipes.m[key] = quant.gemm_c_pipeline_tile(self.dec.dev, fmt, bt, br, epi)?
     self.pipes.m[key]
 
 ## Threadgroups of the cooperative product `p` (a tile of `bt` tokens by `br` rows, 128 threads) the device runs at once
@@ -2251,13 +2308,17 @@ fn Prefiller.halfw(self) bool
     if knob == "" then self.dec.cfg.planes < 0 else knob == "1"
 
 fn Prefiller.gemm_pipe(mut self, bt int) gpu.Pipeline ! gpu.GpuError
+    self.gemm_pipe_e(bt, 0)
+
+## `gemm_pipe` with the epilogue `epi` (std.gpu.55).
+fn Prefiller.gemm_pipe_e(mut self, bt int, epi int) gpu.Pipeline ! gpu.GpuError
     halfw := self.halfw()
     halfx := halfw and (env.get("AIL_GPU_GEMM_HALFX") else "") == "1"
     bk := 32
     nthr := self.gemm_threads(bt, bk)
-    key := "gemmf {bt} {halfw} {halfx} {bk} {nthr}"
+    key := "gemmf {bt} {halfw} {halfx} {bk} {nthr} {epi}"
     if not self.pipes.m.contains(key)
-        self.pipes.m[key] = quant.gemm_f_pipeline_threads(
+        self.pipes.m[key] = quant.gemm_f_pipeline_epi(
             self.dec.dev,
             bt,
             64,
@@ -2265,6 +2326,7 @@ fn Prefiller.gemm_pipe(mut self, bt int) gpu.Pipeline ! gpu.GpuError
             nthr,
             halfw,
             halfx,
+            epi,
         )?
     self.pipes.m[key]
 
@@ -2294,11 +2356,29 @@ fn Prefiller.fprod(
     obase int,
     offs List[int],
 ) gpu.Job ! gpu.GpuError
+    self.fprod_e(m, x, out, rows, ntok, ostride, obase, offs, 0)
+
+## `fprod` with the epilogue `epi` of the tiled products (std.gpu.55, `epi_ok`): 1 adds to `out`; 2 is SwiGLU of the gate and up
+## rows (`rows` = 2 h, `ostride` h, `obase` 0).
+fn Prefiller.fprod_e(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    rows int,
+    ntok int,
+    ostride int,
+    obase int,
+    offs List[int],
+    epi int,
+) gpu.Job ! gpu.GpuError
     c := self.dec.cfg
     if self.st_ok(m, ntok)
+        assert(epi == 0, "std.gpu.55: the stream form has no epilogue (`epi_ok`)")
         return self.stprod(m, x, out, out, false, rows, ntok, ostride, obase, offs)?
     upto := (env.get("AIL_GPU_GEMV_T") else "2").to_int() else 2
     if ntok <= upto.min(8)
+        assert(epi == 0, "std.gpu.55: the small-batch product has no epilogue (`epi_ok`)")
         rk := (env.get("AIL_GPU_GEMVT_RPS") else "2").to_int() else 2
         rps := if rk == 1 or rk == 4 then rk else 2
         key := "gemvt {ntok} {rps}"
@@ -2327,7 +2407,7 @@ fn Prefiller.fprod(
     if ct > 0
         br := self.coop_rows(0, ct)
         return quant.gemm_f_job_shape(
-            self.gemm_cpipe(0, ct, br)?,
+            self.gemm_cpipe_e(0, ct, br, epi)?,
             m.w,
             m.sc,
             m.bi,
@@ -2348,9 +2428,9 @@ fn Prefiller.fprod(
         )
     if self.mx_ok(m, ntok)
         g := quant.gemm_x_knob()
-        key := "gemmx {g.name()}"
+        key := "gemmx {g.name()} {epi}"
         if not self.pipes.m.contains(key)
-            self.pipes.m[key] = quant.gemm_x_pipeline(self.dec.dev, g)?
+            self.pipes.m[key] = quant.gemm_x_pipeline_epi(self.dec.dev, g, epi)?
         return quant.gemm_x_job(
             self.pipes.m[key],
             g,
@@ -2373,15 +2453,17 @@ fn Prefiller.fprod(
     bt := gemm_tile(ntok)
     if bt == 8 and m.cols % 128 == 0 and (env.get("AIL_GPU_GEMM_SMALL") else "") != "0"
         # a few tokens: tiles of 32 rows by 128 columns a step
-        key := "gemmf small {self.halfw()}"
+        key := "gemmf small {self.halfw()} {epi}"
         if not self.pipes.m.contains(key)
-            self.pipes.m[key] = quant.gemm_f_pipeline_shape(
+            self.pipes.m[key] = quant.gemm_f_pipeline_epi(
                 self.dec.dev,
                 8,
                 32,
                 128,
+                128,
                 self.halfw(),
                 false,
+                epi,
             )?
         return quant.gemm_f_job_shape(
             self.pipes.m[key],
@@ -2404,7 +2486,7 @@ fn Prefiller.fprod(
             offs,
         )
     quant.gemm_f_job_threads(
-        self.gemm_pipe(bt)?,
+        self.gemm_pipe_e(bt, epi)?,
         m.w,
         m.sc,
         m.bi,
@@ -2584,10 +2666,27 @@ fn Prefiller.fprod_split(
     obase int,
     offs List[int],
 ) List[gpu.Job] ! gpu.GpuError
+    self.fprod_split_e(m, x, out, rows, ntok, ostride, obase, offs, 0)
+
+## `fprod_split` with the epilogue `epi` (`fprod_e`, 0 or 1, std.gpu.55): a product split-K has none in its copies, the residual
+## (`epi` 1) is added in the slabs' sum, in place in `out`.
+fn Prefiller.fprod_split_e(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    rows int,
+    ntok int,
+    ostride int,
+    obase int,
+    offs List[int],
+    epi int,
+) List[gpu.Job] ! gpu.GpuError
     if self.coop_tile(ntok) == 0
-        return [self.fprod(m, x, out, rows, ntok, ostride, obase, offs)?]
+        return [self.fprod_e(m, x, out, rows, ntok, ostride, obase, offs, epi)?]
     plan := self.coop_plan(0, rows, m.cols, ntok)?
-    j := self.coop_fjob(m, x, out, rows, ntok, plan.0, plan.1, ostride, obase, offs)?
+    pe := if plan.2 > 1 then 0 else epi
+    j := self.coop_fjob(m, x, out, rows, ntok, plan.0, plan.1, ostride, obase, offs, pe)?
     if plan.2 > 1 then self.split_jobs(
         j,
         plan.2,
@@ -2597,10 +2696,11 @@ fn Prefiller.fprod_split(
         obase,
         out,
         out,
-        false,
+        epi == 1,
     )? else [j]
 
-## The cooperative product of an MLX matrix (`fprod`'s, std.gpu.55) with a tile of `bt` tokens by `br` rows.
+## The cooperative product of an MLX matrix (`fprod`'s, std.gpu.55) with a tile of `bt` tokens by `br` rows and the epilogue
+## `epi`.
 fn Prefiller.coop_fjob(
     mut self,
     m QMat,
@@ -2613,10 +2713,11 @@ fn Prefiller.coop_fjob(
     ostride int,
     obase int,
     offs List[int],
+    epi int,
 ) gpu.Job ! gpu.GpuError
     c := self.dec.cfg
     quant.gemm_f_job_shape(
-        self.gemm_cpipe(0, bt, br)?,
+        self.gemm_cpipe_e(0, bt, br, epi)?,
         m.w,
         m.sc,
         m.bi,
@@ -2680,8 +2781,69 @@ fn Prefiller.apply_res(
     plan := self.coop_plan(0, m.rows, m.cols, ntok)?
     if plan.2 < 2
         return nojobs
-    j := self.coop_fjob(m, x, out, m.rows, ntok, plan.0, plan.1, m.rows, 0, [0, 0, 0, 0])?
+    j := self.coop_fjob(m, x, out, m.rows, ntok, plan.0, plan.1, m.rows, 0, [0, 0, 0, 0], 0)?
     self.split_jobs(j, plan.2, m.rows, ntok, m.rows, 0, out, res, true)
+
+## Whether the fusions of a prompt pass are on (std.gpu.55): the residual adds in the o and down products' epilogues, SwiGLU in
+## the gate and up product's, RoPE with the key and value writes in one job, and the RMSNorm with its squares in registers.
+## `AIL_GPU_FUSE=0` turns them off (the dispatches of before, the same results: every fusion keeps the bits of the kernels it
+## replaces); a list of the words `res`, `glu`, `rope` and `rms` (`AIL_GPU_FUSE=res,rope`) turns on only those.
+fn fuse_on(what str) bool
+    knob := env.get("AIL_GPU_FUSE") else ""
+    if knob == "" or knob == "1"
+        return true
+    knob.split(",").contains(what)
+
+## Whether `apply_epi(m, ..., ntok, epi)` can make the product of `m` by `ntok` tokens with the epilogue `epi` (std.gpu.55): the
+## tiled products (`kprods`' and `fprod`'s, not the decode step's for a small K-quant batch, the stream form or the small-batch
+## product, nor the integer products); for 2 (SwiGLU), `m` stacked gate and up rows, a multiple of 32, in one buffer or two
+## K-quant parts of one format and size.
+fn Prefiller.epi_ok(self, m QMat, ntok int, epi int) bool
+    if epi == 2
+        two := m.kparts.len() == 2
+            and m.kparts[0].fmt == m.kparts[1].fmt
+            and m.kparts[0].rows == m.kparts[1].rows
+        if m.rows % 32 != 0 or m.mparts.len() > 0 or (m.kparts.len() > 1 and not two)
+            return false
+    if m.kparts.len() > 0
+        return not (ntok <= self.kq_small() and self.dec.kqs.len() > 0 and (4 * m.rows) % 256 == 0)
+    if not self.float_products() or self.st_ok(m, ntok)
+        return false
+    upto := (env.get("AIL_GPU_GEMV_T") else "2").to_int() else 2
+    ntok > upto.min(8)
+
+## `apply` (tokens from 0) with the epilogue `epi` where `epi_ok` (std.gpu.55): 1 adds the product to what `out` holds (the
+## residual add, in place); 2 writes SwiGLU of the gate and up rows of `m` to `out` (`m.rows / 2` numbers a token).
+fn Prefiller.apply_epi(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    cols int,
+    out gpu.Buffer,
+    ntok int,
+    epi int,
+) List[gpu.Job] ! gpu.GpuError
+    if m.kparts.len() > 0
+        return self.kprods_e(m, x, cols, out, ntok, 0, epi)
+    if epi == 2
+        return [self.fprod_e(m, x, out, m.rows, ntok, m.rows / 2, 0, [0, 0, 0, 0], 2)?]
+    if m.mparts.len() == 0
+        return self.fprod_split_e(m, x, out, m.rows, ntok, m.rows, 0, [0, 0, 0, 0], epi)
+    mut pj := List[gpu.Job]()
+    mut at := 0
+    for part in m.mparts
+        sub := QMat(
+            rows: part.rows,
+            cols: m.cols,
+            w: part.w,
+            sc: part.sc,
+            bi: part.bi,
+            bias: m.bias,
+            has_bias: m.has_bias,
+        )
+        pj.extend(self.fprod_split_e(sub, x, out, part.rows, ntok, m.rows, at, [0, 0, 0, 0], epi)?)
+        at += part.rows
+    pj
 
 ## `ntok` tokens' inputs of `cols` numbers (in `x`, rows from `tok0`) packed for a product.
 fn Prefiller.pack(self, x gpu.Buffer, cols int, ntok int, tok0 int) gpu.Job
@@ -3380,12 +3542,27 @@ fn Prefiller.pass(
     # issue 2144: a small batch in the decode step's big command buffers, the last one waited by spinning (ADR 1456)
     small := ntok <= 8 and (env.get("AIL_GPU_PREFILL_SMALL_ENC") else "") != "0"
     per := if small then BIG_CHUNK_LAYERS else prefill_chunk_layers()
+    # std.gpu.55: the fusions (`fuse_on`); the norms' fused kernel is the RMSNorm's (not LayerNorm's)
+    frms := fuse_on("rms") and not c.norm_ln
+    frope := fuse_on("rope")
+    fglu := fuse_on("glu")
+    fadd := fuse_on("res")
     for li in 0..c.layers
         l := d.layers[li]
         kc := d.kcs[li]
         vc := d.vcs[li]
         if l.pre1
-            jobs.push(self.opt_norm(xb, l.ln1, li, 1, self.h, ntok))
+            jobs.push(
+                if frms then self.pf.rms1(
+                    xb,
+                    l.ln1,
+                    self.h,
+                    c.dim,
+                    eps_bits,
+                    0,
+                    ntok,
+                ) else self.opt_norm(xb, l.ln1, li, 1, self.h, ntok),
+            )
             names = tagged(names, jobs.len(), "rms+pack")
         jobs.extend(self.apply(l.qkv, if l.pre1 then self.h else xb, c.dim, self.qkv, ntok, 0)?)
         names = tagged(names, jobs.len(), "product qkv")
@@ -3393,29 +3570,56 @@ fn Prefiller.pass(
             jobs.extend(self.qk_norm_jobs(l, self.opts[li], ntok))
             names = tagged(names, jobs.len(), "qk norm")
         lt := swa_tables and l.swa
-        jobs.push(self.pf.rope(
-            self.qkv,
-            if lt then self.cs2 else self.cs,
-            if lt then self.sn2 else self.sn,
-            c.hd,
-            stride,
-            c.nh + c.nkv,
-            ntok,
-        ))
-        jobs.push(self.pf.kv_append(self.qkv, kc, vc, pos0, w, qd, stride, ntok))
+        if frope
+            jobs.push(self.pf.rope_kv(
+                self.qkv,
+                if lt then self.cs2 else self.cs,
+                if lt then self.sn2 else self.sn,
+                kc,
+                vc,
+                c.hd,
+                stride,
+                c.nh,
+                c.nkv,
+                pos0,
+                ntok,
+            ))
+        else
+            jobs.push(self.pf.rope(
+                self.qkv,
+                if lt then self.cs2 else self.cs,
+                if lt then self.sn2 else self.sn,
+                c.hd,
+                stride,
+                c.nh + c.nkv,
+                ntok,
+            ))
+            jobs.push(self.pf.kv_append(self.qkv, kc, vc, pos0, w, qd, stride, ntok))
         names = tagged(names, jobs.len(), "rope+kv")
         jobs.extend(self.attn_all(kc, vc, pos0, ntok, tree, has_opts, l.swa)?)
         names = tagged(names, jobs.len(), "attn")
         rs1 := c.res_scale == 1.0
-        # std.gpu.55: split-K, the residual added in the slabs' sum (none where not split)
-        ores := if l.post1.is_empty() then self.apply_res(
+        # std.gpu.55: the residual adds in the o and down products' epilogues, in place in `x` (the layer's input, then its
+        # output), where both products have them (a product split-K adds it in the slabs' sum, `apply_epi`)
+        fres := fadd
+            and rs1
+            and not c.parallel
+            and l.post1.is_empty()
+            and l.post2.is_empty()
+            and self.epi_ok(l.o, ntok, 1)
+            and self.epi_ok(l.down, ntok, 1)
+        # std.gpu.55: else split-K, the residual added in the slabs' sum (none where not split)
+        ores := if l.post1.is_empty() and not fres then self.apply_res(
             l.o,
             self.att,
             self.x2,
             xb,
             ntok,
         )? else List[gpu.Job]()
-        if self.st_ok(l.o, ntok) and l.post1.is_empty() and rs1
+        if fres
+            jobs.extend(self.apply_epi(l.o, self.att, qd, self.x, ntok, 1)?)
+            names = tagged(names, jobs.len(), "pack+product o")
+        elif self.st_ok(l.o, ntok) and l.post1.is_empty() and rs1
             # issue 2144: the residual added in the product (one dispatch fewer)
             jobs.extend(self.st_res(l.o, self.att, self.x2, xb, ntok)?)
             names = tagged(names, jobs.len(), "pack+product o")
@@ -3441,39 +3645,61 @@ fn Prefiller.pass(
             else
                 jobs.push(self.add_res(xb, self.ov, self.x2, ntok * c.dim))
         # std.gpu.64's parallel block: the feed-forward reads the layer's input (`xb`), or the attention's normed input.
-        fin := if c.parallel then xb else self.x2
+        fin := if c.parallel then xb elif fres then self.x else self.x2
         if l.pre2
-            jobs.push(self.opt_norm(fin, l.ln2, li, 2, self.h2, ntok))
+            jobs.push(
+                if frms then self.pf.rms1(
+                    fin,
+                    l.ln2,
+                    self.h2,
+                    c.dim,
+                    eps_bits,
+                    0,
+                    ntok,
+                ) else self.opt_norm(fin, l.ln2, li, 2, self.h2, ntok),
+            )
             names = tagged(names, jobs.len(), "add+rms+pack")
         gin := if l.pre2 then self.h2 elif c.parallel and l.pre1 then self.h else fin
-        jobs.extend(self.apply(l.gu, gin, c.dim, self.gu, ntok, 0)?)
+        # std.gpu.55: SwiGLU in the gate and up product's epilogue, straight into `a`
+        glu := fglu and l.gated and c.act != 1 and l.gu.rows == 2 * c.ffn and self.epi_ok(
+            l.gu,
+            ntok,
+            2,
+        )
+        if glu
+            jobs.extend(self.apply_epi(l.gu, gin, c.dim, self.a, ntok, 2)?)
+        else
+            jobs.extend(self.apply(l.gu, gin, c.dim, self.gu, ntok, 0)?)
         names = tagged(names, jobs.len(), "product gu")
-        if not l.gated
+        if not glu and not l.gated
             jobs.push(gpu.Job(
                 p: self.opt_ps[5],
                 bufs: [self.gu, self.a],
                 consts: [ntok * c.ffn, c.act],
                 n: ntok * c.ffn,
             ))
-        elif c.act == 1
+        elif not glu and c.act == 1
             jobs.push(gpu.Job(
                 p: self.opt_ps[1],
                 bufs: [self.gu, self.a],
                 consts: [c.ffn],
                 n: ntok * c.ffn,
             ))
-        else
+        elif not glu
             jobs.push(self.pf.swiglu(self.gu, self.a, c.ffn, ntok))
         names = tagged(names, jobs.len(), "swiglu+pack")
         # The layer's output goes back to `x`, the next layer's input.
-        dres := if l.post2.is_empty() then self.apply_res(
+        dres := if l.post2.is_empty() and not fres then self.apply_res(
             l.down,
             self.a,
             self.x,
             self.x2,
             ntok,
         )? else List[gpu.Job]()
-        if self.st_ok(l.down, ntok) and l.post2.is_empty() and rs1
+        if fres
+            jobs.extend(self.apply_epi(l.down, self.a, c.ffn, self.x, ntok, 1)?)
+            names = tagged(names, jobs.len(), "product down")
+        elif self.st_ok(l.down, ntok) and l.post2.is_empty() and rs1
             jobs.extend(self.st_res(l.down, self.a, self.x, self.x2, ntok)?)
             names = tagged(names, jobs.len(), "product down")
         elif dres.len() > 0

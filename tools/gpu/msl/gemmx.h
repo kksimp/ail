@@ -95,6 +95,48 @@ using namespace metal;
 #define MX_XIN4 float4
 #endif
 
+// `MF_EPI` 0, 1 or 2: the epilogues of gemmf.h (store; add to `out`; SwiGLU of the paired gate and up rows of a stacked matrix,
+// `MX_BN / 16` even, so a lane's fragments j and j + 1 hold a gate row and its up row, 16 apart in the tile).
+#ifndef MF_EPI
+#define MF_EPI 0
+#endif
+#if MF_EPI == 2
+// the SwiGLU's operations each rounded, as ops32.h's (no fused multiply-add, the division correctly rounded): its bits
+#pragma METAL fp contract(off)
+static inline int mx_glu_row(int l, int h) {
+    int p = l / 32;
+    int q = l % 32;
+    return q < 16 ? 16 * p + q : h + 16 * p + q - 16;
+}
+// exp32 of ops32.h (Cephes' expf with explicit operations), so the epilogue's SwiGLU is `swiglu_tok_f32`'s
+static inline float mx_exp(float x) {
+    if (x != x) return x;
+    if (x >= 88.0f) return as_type<float>(0x7F800000u);
+    if (x < -87.0f) return 0.0f;
+    float fx = floor(x * 1.44269504088896341f + 0.5f);
+    float r = x - fx * 0.693359375f;
+    r = r - fx * -2.12194440e-4f;
+    float z = r * r;
+    float y = 1.9875691500E-4f;
+    y = y * r + 1.3981999507E-3f;
+    y = y * r + 8.3334519073E-3f;
+    y = y * r + 4.1665795894E-2f;
+    y = y * r + 1.6666665459E-1f;
+    y = y * r + 5.0000001201E-1f;
+    y = y * z + r + 1.0f;
+    return y * as_type<float>(uint(int(fx) + 127) << 23);
+}
+static inline float mx_swiglu(float gi, float up) { return gi / (1.0f + mx_exp(-gi)) * up; }
+#define MX_ROW(l) mx_glu_row((l), rows / 2)
+#else
+#define MX_ROW(l) (l)
+#endif
+#if MF_EPI == 1
+#define MX_STORE(op, v) *(op) = *(op) + (v)
+#else
+#define MX_STORE(op, v) *(op) = (v)
+#endif
+
 static inline float mx_scale(ushort h, int sfmt) {
     return sfmt == 1 ? as_type<float>(uint(h) << 16) : float(as_type<half>(h));
 }
@@ -156,7 +198,7 @@ kernel void gemm_mx(
     int lr = int(tid) / MX_TPR;
     int lb = (int(tid) % MX_TPR) * MX_WB;
     bool row_in = r0 + lr < rows;
-    int row = row_in ? r0 + lr : rows - 1;
+    int row = MX_ROW(row_in ? r0 + lr : rows - 1);
     device const uchar *wp = w + ulong(row) * ulong(cols / 2) + ulong(lb);
     device const ushort *scp = sc + ulong(row) * ulong(groups);
     device const ushort *bip = bi + ulong(row) * ulong(groups);
@@ -238,11 +280,24 @@ kernel void gemm_mx(
         int t = t0 + tm + 16 * i + fm;
         if (t >= ntok) continue;
         device float *op = out + ulong(t) * ulong(ostride) + ulong(obase);
+#if MF_EPI == 2
+        // fragment j (even) holds gate rows `jo`, `jo + 1` of the output, fragment j + 1 their up rows
+        int h = rows / 2;
+        for (int j = 0; j < MX_TN; j += 2) {
+            int jo = r0 / 2 + 8 * j + tn + fn;
+            float2 g = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
+            float2 u = reinterpret_cast<thread float2 &>(acc[i][j + 1].thread_elements());
+            if (jo < h) op[jo] = mx_swiglu(g.x + (hasb != 0 ? bias[jo] : 0.0f), u.x + (hasb != 0 ? bias[h + jo] : 0.0f));
+            if (jo + 1 < h)
+                op[jo + 1] = mx_swiglu(g.y + (hasb != 0 ? bias[jo + 1] : 0.0f), u.y + (hasb != 0 ? bias[h + jo + 1] : 0.0f));
+        }
+#else
         for (int j = 0; j < MX_TN; j++) {
             int r = r0 + tn + 16 * j + fn;
             float2 v = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
-            if (r < rows) op[r] = v.x + (hasb != 0 ? bias[obase + r] : 0.0f);
-            if (r + 1 < rows) op[r + 1] = v.y + (hasb != 0 ? bias[obase + r + 1] : 0.0f);
+            if (r < rows) MX_STORE(op + r, v.x + (hasb != 0 ? bias[obase + r] : 0.0f));
+            if (r + 1 < rows) MX_STORE(op + r + 1, v.y + (hasb != 0 ? bias[obase + r + 1] : 0.0f));
         }
+#endif
     }
 }
