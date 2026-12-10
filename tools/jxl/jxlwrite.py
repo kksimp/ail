@@ -344,3 +344,133 @@ def patch_dict(entries, n_extras):
                     if mode >= 3:
                         Prefix.put(w, clamp)
     return f
+
+
+class Reader:
+    def __init__(self, data, pos=0):
+        self.d, self.pos = data, pos
+
+    def u(self, n):
+        v = 0
+        for i in range(n):
+            v |= ((self.d[(self.pos + i) >> 3] >> ((self.pos + i) & 7)) & 1) << i
+        self.pos += n
+        return v
+
+    def u32(self, dists):
+        nb, off = dists[self.u(2)]
+        return self.u(nb) + off
+
+    def u64(self):
+        s = self.u(2)
+        if s == 0:
+            return 0
+        if s == 1:
+            return 1 + self.u(4)
+        if s == 2:
+            return 17 + self.u(8)
+        v, sh = self.u(12), 12
+        while self.u(1):
+            if sh >= 60:
+                v |= self.u(4) << sh
+                break
+            v |= self.u(8) << sh
+            sh += 8
+        return v
+
+    def enm(self):
+        return self.u32(((0, 0), (0, 1), (4, 2), (6, 18)))
+
+
+def transform_data_pos(cs):
+    """For a bare codestream: the bit position of the transform data's all_default flag
+    at the end of the image metadata, and whether the image is XYB (as read_meta reads)."""
+    r = Reader(cs, 16)
+    small = r.u(1)
+    if small:
+        r.u(5)
+    else:
+        r.u32(SIZE)
+    if r.u(3) == 0:
+        if small:
+            r.u(5)
+        else:
+            r.u32(SIZE)
+    if r.u(1):
+        return r.pos, True
+    extra = r.u(1)
+    if extra:
+        r.u(3)
+        if r.u(1):
+            raise ValueError('intrinsic size')
+        if r.u(1):
+            raise ValueError('preview')
+        if r.u(1):
+            r.u32(((0, 100), (0, 1000), (10, 1), (30, 1))); r.u32(((0, 1), (0, 1001), (8, 1), (10, 1)))
+            r.u32(((0, 0), (3, 0), (16, 0), (32, 0))); r.u(1)
+    if r.u(1):
+        r.u32(((0, 32), (0, 16), (0, 24), (6, 1))); r.u(4)
+    else:
+        r.u32(((0, 8), (0, 10), (0, 12), (6, 1)))
+    r.u(1)
+    n = r.u32(((0, 0), (0, 1), (4, 2), (12, 1)))
+    for _ in range(n):
+        if r.u(1):
+            continue
+        kind = r.enm()
+        if r.u(1):
+            r.u32(((0, 32), (0, 16), (0, 24), (6, 1))); r.u(4)
+        else:
+            r.u32(((0, 8), (0, 10), (0, 12), (6, 1)))
+        r.u32(((0, 0), (0, 3), (0, 4), (3, 1)))
+        r.pos += 8 * r.u32(((0, 0), (4, 0), (5, 16), (10, 48)))
+        if kind == 0:
+            r.u(1)
+        elif kind == 2:
+            r.pos += 64
+        elif kind == 5:
+            r.u32(((0, 1), (2, 0), (4, 3), (8, 19)))
+    xyb = bool(r.u(1))
+    if not r.u(1):
+        icc = r.u(1)
+        space = r.enm()
+        if not icc:
+            if space != 2:
+                wp = r.enm()
+                if wp == 2:
+                    r.pos += 0; [r.u32(((19, 0), (19, 524288), (20, 1048576), (21, 2097152))) for _ in range(2)]
+                if space != 1:
+                    pr = r.enm()
+                    if pr == 2:
+                        [r.u32(((19, 0), (19, 524288), (20, 1048576), (21, 2097152))) for _ in range(6)]
+            if r.u(1):
+                r.u(24)
+            else:
+                r.enm()
+            r.enm()
+    if extra:
+        if not r.u(1):
+            r.pos += 16 * 3 + 16 + 1
+    ext = r.u64()
+    assert ext == 0, 'metadata extensions'
+    return r.pos, xyb
+
+
+def with_opsin(cs, opsin):
+    """A copy of a bare XYB codestream whose metadata has the custom opsin values `opsin`
+    (16 floats): only the transform data changes, the frames start at the next byte as
+    before (the image must have no ICC profile and default transform data)."""
+    pos, xyb = transform_data_pos(cs)
+    assert xyb
+    r = Reader(cs, pos)
+    assert r.u(1) == 1, 'transform data not default'
+    w = Bits()
+    for i in range(pos):
+        w.u(1, (cs[i >> 3] >> (i & 7)) & 1)
+    w.flag(0); w.flag(0)
+    for v in opsin:
+        w.f16(v)
+    w.u(3, 0)
+    w.pad()
+    start = (pos + 1 + 7) // 8
+    return w.bytes() + bytes(cs[start:])

@@ -4414,7 +4414,7 @@ fn xyb_to_rgb(img List[List[float]], n int, maxv int, m Meta) List[Chan]
     hlg := hlg_ootf(m)
     # Runs of 32768 samples on all cores, joined in order.
     parts := [
-        xyb_run(img, enc, mat, hlg, k * 32768, (k * 32768 + 32768).min(n)) par
+        xyb_run(img, enc, mat, hlg, m.opsin, k * 32768, (k * 32768 + 32768).min(n)) par
         for k in 0..cdiv(n, 32768)
     ]
     mut out := List[Chan]()
@@ -4431,20 +4431,26 @@ fn xyb_run(
     enc Encoder,
     mat List[float],
     hlg List[float],
+    op List[float],
     i0 int,
     i1 int,
 ) List[List[int]]
-    bias := 0.0037930732552754493
-    cb := bias.cbrt()
-    m00 := 11.031566901960783
-    m01 := -9.866943921568629
-    m02 := -0.16462299647058826
-    m10 := -3.254147380392157
-    m11 := 4.418770392156863
-    m12 := -0.16462299647058826
-    m20 := -3.6588512862745097
-    m21 := 2.7129230470588235
-    m22 := 1.9459282392156863
+    # The inverse opsin matrix and biases (E.1): the defaults or the image's.
+    b0 := -op[9]
+    b1 := -op[10]
+    b2 := -op[11]
+    cb0 := b0.cbrt()
+    cb1 := b1.cbrt()
+    cb2 := b2.cbrt()
+    m00 := op[0]
+    m01 := op[1]
+    m02 := op[2]
+    m10 := op[3]
+    m11 := op[4]
+    m12 := op[5]
+    m20 := op[6]
+    m21 := op[7]
+    m22 := op[8]
     mut r := List[int]()
     mut g := List[int]()
     mut bl := List[int]()
@@ -4458,12 +4464,12 @@ fn xyb_run(
     while i < i1
         xv := xs[i]
         yv := ys[i]
-        l0 := yv + xv + cb
-        m0 := yv - xv + cb
-        s0 := bs[i] + cb
-        l := l0 * l0 * l0 - bias
-        mm := m0 * m0 * m0 - bias
-        sv := s0 * s0 * s0 - bias
+        l0 := yv + xv + cb0
+        m0 := yv - xv + cb1
+        s0 := bs[i] + cb2
+        l := l0 * l0 * l0 - b0
+        mm := m0 * m0 * m0 - b1
+        sv := s0 * s0 * s0 - b2
         lr := m00 * l + m01 * mm + m02 * sv
         lg := m10 * l + m11 * mm + m12 * sv
         lb := m20 * l + m21 * mm + m22 * sv
@@ -4527,7 +4533,7 @@ fn xyb_to_rgba8(img List[List[float]], n int, m Meta) List[u8]
     mat := if m.icc then List[float]() else srgb_to(m)
     hlg := hlg_ootf(m)
     parts := [
-        xyb_run8(img, enc, mat, hlg, k * 32768, (k * 32768 + 32768).min(n)) par
+        xyb_run8(img, enc, mat, hlg, m.opsin, k * 32768, (k * 32768 + 32768).min(n)) par
         for k in 0..cdiv(n, 32768)
     ]
     mut out := List[u8]()
@@ -4542,20 +4548,26 @@ fn xyb_run8(
     enc Encoder,
     mat List[float],
     hlg List[float],
+    op List[float],
     i0 int,
     i1 int,
 ) List[u8]
-    bias := 0.0037930732552754493
-    cb := bias.cbrt()
-    m00 := 11.031566901960783
-    m01 := -9.866943921568629
-    m02 := -0.16462299647058826
-    m10 := -3.254147380392157
-    m11 := 4.418770392156863
-    m12 := -0.16462299647058826
-    m20 := -3.6588512862745097
-    m21 := 2.7129230470588235
-    m22 := 1.9459282392156863
+    # The inverse opsin matrix and biases (E.1): the defaults or the image's.
+    b0 := -op[9]
+    b1 := -op[10]
+    b2 := -op[11]
+    cb0 := b0.cbrt()
+    cb1 := b1.cbrt()
+    cb2 := b2.cbrt()
+    m00 := op[0]
+    m01 := op[1]
+    m02 := op[2]
+    m10 := op[3]
+    m11 := op[4]
+    m12 := op[5]
+    m20 := op[6]
+    m21 := op[7]
+    m22 := op[8]
     mut o := List[u8]()
     o.reserve((i1 - i0) * 4)
     xs := img[0]
@@ -4572,12 +4584,12 @@ fn xyb_run8(
     while i < i1
         xv := xs[i]
         yv := ys[i]
-        l0 := yv + xv + cb
-        m0 := yv - xv + cb
-        s0 := bs[i] + cb
-        l := l0 * l0 * l0 - bias
-        mm := m0 * m0 * m0 - bias
-        sv := s0 * s0 * s0 - bias
+        l0 := yv + xv + cb0
+        m0 := yv - xv + cb1
+        s0 := bs[i] + cb2
+        l := l0 * l0 * l0 - b0
+        mm := m0 * m0 * m0 - b1
+        sv := s0 * s0 * s0 - b2
         lr := m00 * l + m01 * mm + m02 * sv
         lg := m10 * l + m11 * mm + m12 * sv
         lb := m20 * l + m21 * mm + m22 * sv
@@ -4931,6 +4943,8 @@ struct Vd
     cfly List[int]
     vb List[int]
     nz List[List[int]]
+    # The quant biases of X, Y and B and their numerator (E.1).
+    qbias List[float]
 
 # The section of index `k` (F.3): the shared stream when the frame has one section.
 fn section(b Br, toc Toc, k int, single bool) Br
@@ -4953,8 +4967,6 @@ fn decode_vardct(
     if uself and (lfi >= xrefs.len() or xrefs[lfi].len() != 3)
         return bad(JxlKind.BadStream, "a frame that takes its LF from a missing LF frame")
     if not f.ycc
-        if m.custom_opsin
-            return bad(JxlKind.Unsupported, "an XYB image with a custom opsin matrix")
         check_enums(m)?
         if m.space > 1 or (not m.icc and not [13, 8, 1, 17, -1, 18].contains(m.tf))
             return bad(
@@ -5059,6 +5071,7 @@ fn decode_vardct(
         cfly: zeros(cdiv(bw, 8) * cdiv(bh, 8)),
         vb: List[int](),
         nz: [zeros(bw * bh), zeros(bw * bh), zeros(bw * bh)],
+        qbias: m.opsin[12..16],
     )
     mut i := 0
     while i < bw * bh
@@ -5951,7 +5964,8 @@ fn recon_band(
         nrs.push(cdiv(r1 - r0, 1 << v.vs[c]) * 8)
         out.push(zerosf(pws[c] * nrs[c]))
     inv_gs := 65536.0 / gs.to_float()
-    biases := [1.0 - 0.05465007330715401, 1.0 - 0.07005449891748593, 1.0 - 0.049935103337343655]
+    # The quant biases and their numerator (E.1): the defaults or the image's.
+    biases := v.qbias
     cbw := cdiv(v.bw, 8)
     # Scratch lists reused by every block of the band.
     mut dy := List[float]()
@@ -5982,6 +5996,7 @@ fn recon_band(
                     tab.weights[t * 3 + 1],
                     mul1,
                     biases[1],
+                    biases[3],
                     0.0,
                     no_y,
                     false,
@@ -6016,6 +6031,7 @@ fn recon_band(
                             tab.weights[t * 3 + c],
                             mul1 * (if c == 0 then xqm else bqm),
                             biases[c],
+                            biases[3],
                             if c == 0 then xr else brr,
                             dy,
                             not sub,
@@ -6064,6 +6080,7 @@ fn dequant_into(
     w List[float],
     mul float,
     bias float,
+    num float,
     k float,
     y List[float],
     cfl bool,
@@ -6078,7 +6095,7 @@ fn dequant_into(
         if qv != 0
             dv = if qv
                 == 1 then bias else if qv
-                == -1 then -bias else qv.to_float() - 0.145 / qv.to_float()
+                == -1 then -bias else qv.to_float() - num / qv.to_float()
             dv = dv * mul * w[i]
         if cfl
             dv += k * y[i]
