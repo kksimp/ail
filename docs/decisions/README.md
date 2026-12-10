@@ -1329,3 +1329,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1554](1554-quic-tls-client.md) | The QUIC TLS client handshake: `net.quic_tls_client` (std.net.122-124) *(delegated)* | Accepted | 2026-12-09 |
 | [1555](1555-quic-session-tickets-and-0rtt.md) | QUIC session tickets and 0-RTT on `net.QuicTls`, single-use tickets for early data (std.net.125-127) *(delegated)* | Accepted | 2026-12-09 |
 | [1556](1556-dot-f32-bf16-bytes.md) | `xs.dot_f32_le(b)` and `xs.dot_bf16_le(b)`: `dot` against single and bfloat16 numbers in `bytes`, read in place (type.bytes.63-64) *(delegated)* | Accepted | 2026-12-09 |
+| [1560](1560-gc-pause-counts-held-threads.md) | Runtime: a collection's pause counts once for each pool thread it holds in the heap goal's share, and a pool's floor may widen to 32 MiB times its threads (at most 256 MiB) *(delegated)* | Accepted | 2026-12-10 |
