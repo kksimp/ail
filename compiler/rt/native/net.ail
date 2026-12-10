@@ -669,8 +669,10 @@ fn net_split(addr str, out int) int
 ## `net.listen(addr)` (std.net.12): the handle of a `Listener`, or 0 after a
 ## failure.
 fn net_listen(addr str, at str) int
-    # The backlog it has always had (net_listen_opts.ail has the options, std.net.103).
-    net_listen_core(addr, false, 128, at)
+    # A backlog of 4096, capped by the kernel (ADR 1516 point 6, std.net.103; net_listen_opts.ail
+    # has the options). 128 overflowed under a burst of connects: dropped SYNs waited seconds to
+    # retry, and a SYN-cookie connection whose last ACK was dropped never reached `accept` (#2523).
+    net_listen_core(addr, false, 4096, at)
 
 ## Connect to `host:port`: the handle of a connection, or 0 after a failure
 ## whose `net.NetError` names `url`.
