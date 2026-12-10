@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes compiler/rt/native/p256_fe.ail: P-256 field arithmetic on four 64-bit words, constant time (#2428).
+"""Writes compiler/rt/native/p256_fe.ail: P-256 field and scalar arithmetic on four 64-bit words, constant time (#2428).
 
 Run from the repository root, then lay the output out with `ail fmt`:
 
@@ -8,6 +8,7 @@ Run from the repository root, then lay the output out with `ail fmt`:
 import sys
 
 P = 2**256 - 2**224 + 2**192 + 2**96 - 1
+N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 R = 2**256
 M64 = 2**64 - 1
 
@@ -50,9 +51,9 @@ def borrow(a, b, d):
     return f"{a}.bit_xor(-1).bit_and({b}).bit_or({a}.bit_xor({b}).bit_xor(-1).bit_and({d})).shr(63).bit_and(1)"
 
 
-def mac(g, t, x, y, c, ind="    "):
+def mac(g, t, x, y, c, ind="    ", zero_q2=False):
     """v = t + x*y + c (each a word; the sum fits in 128 bits): returns (low word, high word)."""
-    if y == "q2":
+    if y == "q2" and zero_q2:
         # The third word of p is 0: v = t + c.
         if t == "0":
             return c, "0"
@@ -95,7 +96,7 @@ emit("## P-256 field arithmetic on four 64-bit words of raw memory, least signif
 emit("## form for R = 2^256 (#2428). Every function is straight-line: carries and borrows come from bit")
 emit("## operations, and the final subtractions select by masks, so nothing branches or indexes on a value and")
 emit("## the secret-key side (p256_sign.ail) stays constant time. An element is 32 bytes; results may be written")
-emit("## over an operand.")
+emit("## over an operand. The `p2n_` functions do the same modulo the group order n, for a signature's scalars.")
 emit("")
 emit(f"## R^2 mod p, which `p2w_to` multiplies by; the words of p.")
 for i, w in enumerate(words(R * R % P)):
@@ -104,87 +105,99 @@ for i, w in enumerate(pw):
     emit(f"P2W_P{i} := {s64(w)}")
 emit("")
 
-# --- mul ---
-g = G()
-emit("## `d = a * b / 2^256 mod p` for `a, b < p` (CIOS; -1/p mod 2^64 is 1).")
-emit("fn p2w_mul(d int, a int, b int)")
-for i in range(4):
-    emit(f"    a{i} := load64(a + {8 * i})")
-for i in range(4):
-    emit(f"    b{i} := load64(b + {8 * i})")
-for i in range(4):
-    emit(f"    q{i} := P2W_P{i}")
-t = ["0", "0", "0", "0", "0", "0"]
-for i in range(4):
-    c = "0"
-    nt = list(t)
+def gen_mul(fp, cp, mod, what):
+    """`fp_mul`: Montgomery multiply modulo `mod` (constants `cp_*`)."""
+    ninv = (-pow(mod, -1, R)) % 2**64
+    g = G()
+    emit(f"## `d = a * b / 2^256 mod {what}` for `a, b < {what}` (CIOS" + ("; -1/p mod 2^64 is 1)." if ninv == 1 else ")."))
+    emit(f"fn {fp}_mul(d int, a int, b int)")
+    for i in range(4):
+        emit(f"    a{i} := load64(a + {8 * i})")
+    for i in range(4):
+        emit(f"    b{i} := load64(b + {8 * i})")
+    for i in range(4):
+        emit(f"    q{i} := {cp}_P{i}")
+    zero2 = words(mod)[2] == 0
+    t = ["0", "0", "0", "0", "0", "0"]
+    for i in range(4):
+        c = "0"
+        nt = list(t)
+        for j in range(4):
+            nt[j], c = mac(g, t[j], f"a{j}", f"b{i}", c)
+        s, c2 = addw(g, t[4], c)
+        nt[4] = s
+        nt[5] = c2
+        t = nt
+        if ninv == 1:
+            m = t[0]
+        else:
+            m = g.new("m")
+            emit(f"    {m} := {t[0]} * {cp}_NINV")
+        # m * mod + t, shifted down a word.
+        _, c = mac(g, t[0], m, "q0", "0")
+        nt = list(t)
+        for j in range(1, 4):
+            nt[j - 1], c = mac(g, t[j], m, f"q{j}", c, zero_q2=zero2)
+        s, c2 = addw(g, t[4], c)
+        nt[3] = s
+        top = g.new("u")
+        emit(f"    {top} := {t[5]} + {c2}")
+        nt[4] = top
+        nt[5] = "0"
+        t = nt
+    # Final: t[0..3] with t[4] (0 or 1); subtract mod, keep the difference when t[4] or no borrow.
+    d = []
+    bw = "0"
     for j in range(4):
-        nt[j], c = mac(g, t[j], f"a{j}", f"b{i}", c)
-    s, c2 = addw(g, t[4], c)
-    nt[4] = s
-    nt[5] = c2
-    t = nt
-    m = t[0]
-    # m * p + t, shifted down a word.
-    _, c = mac(g, t[0], m, "q0", "0")
-    nt = list(t)
-    for j in range(1, 4):
-        nt[j - 1], c = mac(g, t[j], m, f"q{j}", c)
-    s, c2 = addw(g, t[4], c)
-    nt[3] = s
-    top = g.new("u")
-    emit(f"    {top} := {t[5]} + {c2}")
-    nt[4] = top
-    nt[5] = "0"
-    t = nt
-# Final: t[0..3] with t[4] (0 or 1); subtract p, keep the difference when t[4] or no borrow.
-d = []
-bw = "0"
-for j in range(4):
-    x = g.new("x")
-    emit(f"    {x} := {t[j]} - q{j}")
-    y = g.new("y")
-    emit(f"    {y} := {x} - {bw}")
-    nb = g.new("bw")
-    emit(f"    {nb} := {borrow(t[j], f'q{j}', x)} + {borrow(x, bw, y)}")
-    d.append(y)
-    bw = nb
-emit(f"    keep := 0 - {t[4]}.bit_or(1 - {bw})")
-for j in range(4):
-    emit(f"    store64(d + {8 * j}, {t[j]}.bit_xor(keep.bit_and({t[j]}.bit_xor({d[j]}))))")
-emit("")
+        x = g.new("x")
+        emit(f"    {x} := {t[j]} - q{j}")
+        y = g.new("y")
+        emit(f"    {y} := {x} - {bw}")
+        nb = g.new("bw")
+        emit(f"    {nb} := {borrow(t[j], f'q{j}', x)} + {borrow(x, bw, y)}")
+        d.append(y)
+        bw = nb
+    emit(f"    keep := 0 - {t[4]}.bit_or(1 - {bw})")
+    for j in range(4):
+        emit(f"    store64(d + {8 * j}, {t[j]}.bit_xor(keep.bit_and({t[j]}.bit_xor({d[j]}))))")
+    emit("")
 
-# --- add ---
-g = G()
-emit("## `d = a + b mod p` for `a, b < p`.")
-emit("fn p2w_add(d int, a int, b int)")
-for i in range(4):
-    emit(f"    a{i} := load64(a + {8 * i})")
-    emit(f"    b{i} := load64(b + {8 * i})")
-s = []
-c = "0"
-for j in range(4):
-    x, c1 = addw(g, f"a{j}", f"b{j}")
-    y, c2 = addw(g, x, c)
-    nc = g.new("cc")
-    emit(f"    {nc} := {c1} + {c2}")
-    s.append(y)
-    c = nc
-dd = []
-bw = "0"
-for j in range(4):
-    x = g.new("x")
-    emit(f"    {x} := {s[j]} - P2W_P{j}")
-    y = g.new("y")
-    emit(f"    {y} := {x} - {bw}")
-    nb = g.new("bw")
-    emit(f"    {nb} := {borrow(s[j], f'P2W_P{j}', x)} + {borrow(x, bw, y)}")
-    dd.append(y)
-    bw = nb
-emit(f"    keep := 0 - {c}.bit_or(1 - {bw})")
-for j in range(4):
-    emit(f"    store64(d + {8 * j}, {s[j]}.bit_xor(keep.bit_and({s[j]}.bit_xor({dd[j]}))))")
-emit("")
+
+def gen_add(fp, cp, what):
+    g = G()
+    emit(f"## `d = a + b mod {what}` for `a, b < {what}`.")
+    emit(f"fn {fp}_add(d int, a int, b int)")
+    for i in range(4):
+        emit(f"    a{i} := load64(a + {8 * i})")
+        emit(f"    b{i} := load64(b + {8 * i})")
+    s = []
+    c = "0"
+    for j in range(4):
+        x, c1 = addw(g, f"a{j}", f"b{j}")
+        y, c2 = addw(g, x, c)
+        nc = g.new("cc")
+        emit(f"    {nc} := {c1} + {c2}")
+        s.append(y)
+        c = nc
+    dd = []
+    bw = "0"
+    for j in range(4):
+        x = g.new("x")
+        emit(f"    {x} := {s[j]} - {cp}_P{j}")
+        y = g.new("y")
+        emit(f"    {y} := {x} - {bw}")
+        nb = g.new("bw")
+        emit(f"    {nb} := {borrow(s[j], f'{cp}_P{j}', x)} + {borrow(x, bw, y)}")
+        dd.append(y)
+        bw = nb
+    emit(f"    keep := 0 - {c}.bit_or(1 - {bw})")
+    for j in range(4):
+        emit(f"    store64(d + {8 * j}, {s[j]}.bit_xor(keep.bit_and({s[j]}.bit_xor({dd[j]}))))")
+    emit("")
+
+
+gen_mul("p2w", "P2W", P, "p")
+gen_add("p2w", "P2W", "p")
 
 # --- sub ---
 g = G()
@@ -216,5 +229,17 @@ for j in range(4):
     emit(f"    store64(d + {8 * j}, {y})")
     c = nc
 emit("")
+
+# --- the group order n, for the scalar side of a signature ---
+emit("## The order n of the base point: R^2 mod n, -1/n mod 2^64 and the words of n, for the signature's")
+emit("## scalar arithmetic (`p2n_mul`, `p2n_add`).")
+for i, w in enumerate(words(R * R % N)):
+    emit(f"P2N_RR{i} := {s64(w)}")
+emit(f"P2N_NINV := {s64((-pow(N, -1, R)) % 2**64)}")
+for i, w in enumerate(words(N)):
+    emit(f"P2N_P{i} := {s64(w)}")
+emit("")
+gen_mul("p2n", "P2N", N, "n")
+gen_add("p2n", "P2N", "n")
 
 sys.stdout.write("\n".join(out))
