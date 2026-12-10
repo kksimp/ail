@@ -99,7 +99,7 @@ The coordinator's conditions:
    signal or (macOS) a file-watch event parks on the word instead of sleeping in slices.
 
 Known limits: no migration (above); a file watch on Linux keeps its thread in 100 ms slices; Windows does not park
-(slice E).
+(slice E; opt-in since the 2026-12-09 amendment below).
 
 `tools/native-net/park/run.sh 10000` (x86-64 Linux container, 4 cores, one task per connection, a Python asyncio
 client on the same machine; parking off is the behaviour before slice B):
@@ -157,6 +157,35 @@ Rejected: **spinning a few microseconds before a mutex waiter parks** (kksimp/ai
 fixes, spinning for up to 5 µs made the reproducer worse (worst request 0.2-0.9 s instead of 14-22 ms, up to 7
 threads), since a holder can be the thread the spinner keeps off its core. **Waking the waiter's own worker only:**
 a word does not say which worker's task waits on it, and finding out costs a scan of every worker's list.
+
+**Follow-up (2026-12-10): the cap and the low-pause mark.** With cause 3 fixed, a task in a parallel loop's wait
+parks while its chunks are queued, and the pool, which started a thread when it was counted blocked, is one thread
+over its cap until a thread sleeps. During a low-pause mark an idle worker helped the mark instead of sleeping and
+stayed counted running, so every worker spun on the pool lock past the cap and none took the queued chunk:
+`par_task_leak` with `--gc low-pause` and `AIL_GC_GROWTH=25` hung in every run on 4 cores. A worker the cap holds back
+from a queued task now sleeps counted idle; only a worker with an empty queue helps the mark. 260 of 260 runs pass.
+
+## Amendment 2026-12-09: Windows parks with `AIL_PARK=1` (kksimp/ail#2423)
+
+A Windows server held a thread per task blocked in `accept` or a read, and the pool stops at 64, so Allium's
+Windows run wedged a second after start. Tasks now park on Windows too, opt-in with `AIL_PARK=1` until the Windows
+gate has run with it; then it becomes the default as on Linux and macOS.
+
+1. **Contexts keep all of xmm6-xmm15.** The x86-64 context saves the 16 bytes of each (bytes 80-239), which Win64
+   keeps across a call; on Linux it costs nothing measurable.
+2. **The stack is committed down to the base.** Windows commits a thread's stack as it grows through a guard page, and
+   a task run from the base (64 KB below the worker's top) would skip pages; the worker touches every page from its
+   stack pointer down to the base, in order, when it first runs a task from the base.
+3. **Readiness through the completion port.** A worker's readiness set is the Windows set of ADR 1009 (`IOCTL_AFD_POLL`
+   on a port). A parked task owns its poll request (`wrdy_arm_owned`, never freed by a report) and gives it back when
+   it goes on (`wrdy_release`: freed, or cancelled and freed when the cancel comes through the port), so a request
+   is never freed while the driver may still write it. A kick is a completion posted to the port with no request.
+4. **Only a socket's readability parks.** The driver answers for readability and a listener's next connection; a write
+   wait, a wait on several descriptors, a pipe or standard input keep the thread as before (`park_win_poll_ok`).
+
+Test: `net_idle_reads_park` (150 tasks reading 150 sockets at once; with `AIL_PARK=0` it hangs, as Windows did).
+On a Windows 11 PC (2026-12-10, `AIL_PARK=1`) it takes 596 ms, and `task_sleep_parks`, `net_serve`, `net_tcp_big`,
+`http2_parallel`, `http2_parallel_window` and `gc_park_regs` pass in both modes.
 
 ## Rejected alternatives
 
