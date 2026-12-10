@@ -95,9 +95,19 @@ static inline float mf_scale(ushort h, int sfmt) {
 #ifndef MF_FMT
 #define MF_FMT 0
 #endif
+// `MF_WPACK` 1: a K format's weights of a step by `wp_kweights` (wpack.h: the same numbers, fewer instructions); 0 `mf_kweights`
+#ifndef MF_WPACK
+#define MF_WPACK 0
+#endif
+#if MF_WPACK
+#include "wpack.h"
+#define MF_KWEIGHTS wp_kweights
+#else
+#define MF_KWEIGHTS mf_kweights
+#endif
 
-// The 16 weights of columns `k0 + 16 hh ..` of the row at `rp` (its first byte) in a K format, into `v`.
-static inline void mf_kweights(device const uchar *rp, int k0, int hh, thread float *v) {
+// The 16 weights of columns `k0 + 16 hh ..` of the row at `rp` (its first byte) in a K format, into `v`; zeros unless `in`.
+static inline void mf_kweights(device const uchar *rp, int k0, int hh, bool in, thread float *v) {
     int blk = k0 / 256;
     int i = k0 % 256;
 #if MF_FMT == 4
@@ -135,6 +145,8 @@ static inline void mf_kweights(device const uchar *rp, int k0, int hh, thread fl
         v[e] = sc * float(q - 32);
     }
 #endif
+    if (!in)
+        for (int e = 0; e < 16; e++) v[e] = 0.0f;
 }
 
 // Buffers: 0 weights, 1 scales, 2 biases, 3 x, 4 bias, 5 out. Constants: 6 rows, 7 cols, 8 ntok, 9 group, 10 sfmt, 11 hasb,
@@ -210,9 +222,7 @@ kernel void MF_NAME(
         float b = row_in ? mf_scale(bi[row * groups + g], sfmt) : 0.0f;
 #else
         float kv[16];
-        mf_kweights(wp, k0, int(tid) % 2, kv);
-        if (!row_in)
-            for (int e = 0; e < 16; e++) kv[e] = 0.0f;
+        MF_KWEIGHTS(wp, k0, int(tid) % 2, row_in, kv);
 #endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int q = 0; q < (MF_BT * MF_BK / 4 + MF_NTHR - 1) / MF_NTHR; q++) {
@@ -337,9 +347,7 @@ kernel void gemm_c16(
             }
         }
 #else
-        mf_kweights(wp, k0, int(tid) % 2, kv);
-        if (!row_in)
-            for (int e = 0; e < 16; e++) kv[e] = 0.0f;
+        MF_KWEIGHTS(wp, k0, int(tid) % 2, row_in, kv);
 #endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int q = 0; q < MF_BT / 16; q++) {

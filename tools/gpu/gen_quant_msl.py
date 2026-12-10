@@ -31,8 +31,8 @@ new += 'FUSED32K_MSL := "' + lit(expanded() + "\n" + read("fused32k.h")) + '"\n'
 new += 'GEMV_MSL := "' + lit(read("gemv.h") + "\n" + read("gemvn.h")) + '"\n'
 # the stream form of the half-activation product (issue 2099): gemvs.h alone, its shape set by the defines in front
 new += 'GEMVS_MSL := "' + lit(read("gemvs.h")) + '"\n'
-# the float batched product of prefill (issue 2130): gemmf.h alone, its tile set by the defines in front
-new += 'GEMMF_MSL := "' + lit(read("gemmf.h")) + '"\n'
+# the float batched product of prefill (issue 2130): gemmf.h with wpack.h expanded in it, its tile set by the defines in front
+new += 'GEMMF_MSL := "' + lit(read("gemmf.h").replace('#include "wpack.h"\n', read("wpack.h"))) + '"\n'
 # the MLX-shaped float batched product (std.gpu.55, Metal only): gemmx.h alone, its tile and options set by the defines in front
 new += 'GEMMX_MSL := "' + lit(read("gemmx.h")) + '"\n'
 # the stream form for a small batch (issue 2144): gemvst.h alone, its shape and tokens set by the defines in front
