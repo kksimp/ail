@@ -1330,3 +1330,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1555](1555-quic-session-tickets-and-0rtt.md) | QUIC session tickets and 0-RTT on `net.QuicTls`, single-use tickets for early data (std.net.125-127) *(delegated)* | Accepted | 2026-12-09 |
 | [1556](1556-dot-f32-bf16-bytes.md) | `xs.dot_f32_le(b)` and `xs.dot_bf16_le(b)`: `dot` against single and bfloat16 numbers in `bytes`, read in place (type.bytes.63-64) *(delegated)* | Accepted | 2026-12-09 |
 | [1558](1558-stack-lists.md) | List literals that stay in one function live in the frame (native.stack.6, #1974) *(delegated)* | Accepted | 2026-12-10 |
+| [1561](1561-no-young-generation.md) | Native: no young generation on the non-moving collector; a sticky-mark-bit prototype was slower on every program measured and needed an insertion barrier at every pointer store (#1974) *(delegated)* | Accepted | 2026-12-10 |
