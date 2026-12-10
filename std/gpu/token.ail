@@ -1677,6 +1677,9 @@ pub struct Prefiller
 ## The pipelines a `Prefiller` made, by key (std.gpu.51).
 struct PipeCache
     m Map[str, gpu.Pipeline]
+    ## `Device.coop_matrix` of the decoder's device, asked once (-1 not yet): on Vulkan each question reads the device's
+    ## state words, an allocation each, and a pass asks it for every product.
+    coop int = -1
     ## `Prefiller.warm`: a pass builds its jobs, so its pipelines are made, and returns without running them.
     dry bool = false
 
@@ -2066,12 +2069,18 @@ fn Prefiller.kq_small(self) int
 ## extension, `AIL_GPU_VK_COOP=0` turns it off; CUDA from compute capability 7.5, `AIL_GPU_CUDA_COOP=0`), the weights' tile in half precision (`halfw`, so `planes` -1 by default) and
 ## more than 16 tokens. 64 tokens past 32, else 32; `AIL_GPU_GEMM_TILE` 32 or 64 sets it.
 fn Prefiller.coop_tile(self, ntok int) int
-    if ntok <= 16 or not self.halfw() or not self.dec.dev.coop_matrix()
+    if ntok <= 16 or not self.halfw() or not self.coop_ok()
         return 0
     knob := (env.get("AIL_GPU_GEMM_TILE") else "0").to_int() else 0
     if knob == 32 or knob == 64
         return knob
     if ntok > 32 then 64 else 32
+
+## `Device.coop_matrix` of the decoder's device, asked once a prefiller (std.gpu.61).
+fn Prefiller.coop_ok(self) bool
+    if self.pipes.coop < 0
+        self.pipes.coop = if self.dec.dev.coop_matrix() then 1 else 0
+    self.pipes.coop == 1
 
 ## The cooperative-matrix product's pipeline of a format (`fmt` 0 MLX, 4 Q4_K, 6 Q6_K) and a tile of `bt` tokens.
 fn Prefiller.gemm_cpipe(mut self, fmt int, bt int) gpu.Pipeline ! gpu.GpuError
@@ -3110,8 +3119,7 @@ fn Prefiller.pass(
     head bool,
     wait bool,
 ) List[int] ! gpu.GpuError
-    d := self.dec
-    c := d.cfg
+    c := self.dec.cfg
     assert(ntok >= 1 and ntok <= self.nmax, "std.gpu.51: a batch of 1 to nmax tokens")
     assert(pos0 >= 0 and pos0 + ntok <= c.maxn, "std.gpu.51: the positions are inside the caches")
     lim := self.sub()
@@ -3197,9 +3205,9 @@ fn Prefiller.pass(
     small := ntok <= 8 and (env.get("AIL_GPU_PREFILL_SMALL_ENC") else "") != "0"
     per := if small then BIG_CHUNK_LAYERS else prefill_chunk_layers()
     for li in 0..c.layers
-        l := d.layers[li]
-        kc := d.kcs[li]
-        vc := d.vcs[li]
+        l := self.dec.layers[li]
+        kc := self.dec.kcs[li]
+        vc := self.dec.vcs[li]
         if l.pre1
             jobs.push(self.opt_norm(xb, l.ln1, li, 1, self.h, ntok))
             names = tagged(names, jobs.len(), "rms+pack")
@@ -3302,7 +3310,7 @@ fn Prefiller.pass(
     first := if all then 0 else ntok - 1
     # `submit`: no final norm, head or argmax
     if head
-        jobs.push(self.opt_norm(self.x, d.lnf, -1, 0, self.h, ntok))
+        jobs.push(self.opt_norm(self.x, self.dec.lnf, -1, 0, self.h, ntok))
         names = tagged(names, jobs.len(), "rms final")
         if batched and self.float_products()
             jobs.extend(self.head_jobs_f(ntok)?)
@@ -3313,8 +3321,8 @@ fn Prefiller.pass(
             names = tagged(names, jobs.len(), "head")
         else
             for t in first..ntok
-                jobs.extend(self.apply(d.head, self.h, c.dim, self.hs, 1, t)?)
-                jobs.push(d.o32.argmax(self.hs, self.ctoks[t - first], c.vocab))
+                jobs.extend(self.apply(self.dec.head, self.h, c.dim, self.hs, 1, t)?)
+                jobs.push(self.dec.o32.argmax(self.hs, self.ctoks[t - first], c.vocab))
                 names = tagged(names, jobs.len(), "head")
     chunks.push(jobs)
     chunk_names.push(names)
@@ -3342,16 +3350,16 @@ fn Prefiller.pass(
     timing := tknob == "1"
     if not wait
         and not timing
-        and d.dev.submits()
+        and self.dec.dev.submits()
         and (env.get("AIL_GPU_PREFILL_ASYNC") else "") != "0"
         # `submit`: committed (Metal) or launched (CUDA, Vulkan: std.gpu.50), waited by a later pass, `finish` or `run`
-        p := submit_pass(d.dev, chunks, enc)?
+        p := submit_pass(self.dec.dev, chunks, enc)?
         self.pend.push(p)
         self.pend_enc.push(enc)
         if tknob == "2"
             self.host_times(ntok, t_in, t_tab, t_jobs, t_built, time.mono_ns(), -1)
         return List[int]()
-    d.dev.run_chunks_with(chunks, enc)?
+    self.dec.dev.run_chunks_with(chunks, enc)?
     # the passes submitted before ran first (one queue); their constants go back here
     self.wait_pend(0)?
     t_ran := time.mono_ns()
@@ -3371,7 +3379,7 @@ fn Prefiller.pass(
                 mut best := 1000000000000
                 for _r in 0..3
                     t1 := time.mono_ns()
-                    d.dev.run_all([chunks[ci][ji]])?
+                    self.dec.dev.run_all([chunks[ci][ji]])?
                     best = best.min(time.mono_ns() - t1)
                 if not cost.contains(label)
                     labels.push(label)
@@ -3396,7 +3404,7 @@ fn Prefiller.pass(
             mut best := 1000000000000
             for _r in 0..3
                 t1 := time.mono_ns()
-                d.dev.run_chunks_with(sub, enc)?
+                self.dec.dev.run_chunks_with(sub, enc)?
                 best = best.min(time.mono_ns() - t1)
             what := if want then "products" else "the rest"
             io.eprint("  prefill {ntok}: {what:<14} {nj:>3} dispatches {best.to_float() / 1000000.0:>8.2} ms in the pass's buffers")
