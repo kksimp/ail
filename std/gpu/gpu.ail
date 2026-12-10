@@ -77,6 +77,13 @@ struct LibCache
     vk_sigs List[List[int]] = []
     vk_cbs List[int] = []
     vk_seen List[List[int]] = []
+    ## CUDA (std.gpu.50): the events recorded after each run `submit_jobs` launched and nothing has waited for yet, oldest
+    ## first.
+    cu_pend List[int] = []
+    ## Vulkan (std.gpu.50): the command buffer and descriptor pool (0 for none) of each run `submit_jobs` submitted and
+    ## nothing has waited for yet, in pairs; and whether the run being recorded is such a run.
+    vk_pend List[int] = []
+    vk_nowait bool = false
 
 ## A block of memory both the CPU and the GPU see (std.gpu.3): shared memory, or on a discrete Vulkan device the weights of
 ## `upload` in device memory, which the host reads and writes through a staging copy (std.gpu.59).
@@ -632,6 +639,13 @@ pub fn Device.run_chunks_with(self, chunks List[List[Job]], opts int) ! GpuError
 pub struct Prepared
     cmds List[int]
     cbuf int
+    ## `PREP_METAL`: `cmds` are command buffers and `cbuf` their constants; `PREP_CUDA`: `cmds` holds the event recorded
+    ## after the jobs; `PREP_VULKAN`: a submission waited with the queue (`Device.submit_jobs`).
+    kind int = 0
+
+pub PREP_METAL := 0
+pub PREP_CUDA := 1
+pub PREP_VULKAN := 2
 
 ## Encodes `chunks` (as `run_chunks_with`, one command buffer a chunk, the encoding `opts`) and returns them not committed.
 pub fn Device.prepare(self, chunks List[List[Job]], opts int) Prepared ! GpuError
@@ -671,6 +685,10 @@ pub fn Device.commit_prepared(self, p Prepared)
 ## Waits for the command buffers of `p` (with `ENC_SPIN` in `opts`, the last by reading its status), releases its constants
 ## and reports the first failure.
 pub fn Device.wait_prepared(self, p Prepared, opts int) ! GpuError
+    if p.kind == PREP_CUDA
+        return self.cu_wait_event(p.cmds)
+    if p.kind == PREP_VULKAN
+        return self.vk_drain()
     unsafe
         s_status := sel("status")
         for i in 0..p.cmds.len()
@@ -688,7 +706,7 @@ pub fn Device.wait_prepared(self, p Prepared, opts int) ! GpuError
 ## `GPUStartTime` (std.gpu.50), so a caller that splits work between the CPU and the GPU sees the GPU's own finish; 0 when
 ## the device reports no times.
 pub fn Device.prepared_ns(self, p Prepared) int
-    if p.cmds.len() == 0
+    if p.cmds.len() == 0 or p.kind != PREP_METAL
         return 0
     unsafe
         gs := kvc_seconds(p.cmds[0], "GPUStartTime")
@@ -696,6 +714,35 @@ pub fn Device.prepared_ns(self, p Prepared) int
         if gs <= 0.0 or ge < gs
             return 0
         ((ge - gs) * 1000000000.0).to_int()
+
+## True where `submit_jobs` returns before the device has run the jobs (std.gpu.50): Metal; CUDA unless
+## `AIL_GPU_CU_ASYNC=0`; Vulkan unless `AIL_GPU_VK_ASYNC=0`. Elsewhere `submit_jobs` waits, as `run_all` does.
+pub fn Device.submits(self) bool
+    if self.cu != 0
+        return (env.get("AIL_GPU_CU_ASYNC") else "") != "0"
+    if self.vk != 0
+        return (env.get("AIL_GPU_VK_ASYNC") else "") != "0"
+    true
+
+## `run_all` without the wait (std.gpu.50): the jobs run in order after every run before them, and the call returns once
+## they are launched (CUDA: on the legacy stream, an event recorded after them) or submitted (Vulkan: one command buffer,
+## a barrier before its first dispatch; Metal: one command buffer committed), so the CPU prepares more work while the
+## device runs them. `Device.wait_prepared` waits for them and reports a failure of theirs. Buffers the host writes while
+## they run must be ones they do not read; a later `run_all` waits for them first. Where `submits` is false it waits.
+pub fn Device.submit_jobs(self, jobs List[Job]) Prepared ! GpuError
+    if not self.submits()
+        self.run_all(jobs)?
+        return Prepared(cmds: [], cbuf: 0, kind: if self.cu != 0 then PREP_CUDA else PREP_VULKAN)
+    if self.cu != 0
+        return self.cu_submit(jobs)
+    if self.vk != 0
+        self.libs.vk_nowait = true
+        self.vk_run(jobs) else err
+            self.libs.vk_nowait = false
+            return err
+        self.libs.vk_nowait = false
+        return Prepared(cmds: [], cbuf: 0, kind: PREP_VULKAN)
+    self.submit_chunks([jobs], 0)
 
 ## A number property of an Objective-C object read through key-value coding as text, so no floating-point return is needed
 ## from `objc_msgSend` (timing only).
@@ -4087,6 +4134,17 @@ fn Device.weight_buffer(self, size int) Buffer ! GpuError
         return self.vk_make(size, true)
     self.buffer(size)
 
+## A buffer of `size` bytes that kernels write and read and the host seldom touches, such as a model's caches and a batch's
+## activations (std.gpu.59): on a Vulkan device that keeps its weights in device memory (a discrete GPU), device memory the
+## host does not map, so kernels never reach it over the bus where the mapped memory types are host memory (no Resizable
+## BAR); elsewhere `buffer`. The host still writes and reads it, through a staging copy. `AIL_GPU_SCRATCH_LOCAL=0` makes it
+## `buffer`.
+pub fn Device.scratch(self, size int) Buffer ! GpuError
+    discrete := self.vk != 0 and vk_st(self.vk, VK_ST_LOCAL) >= 1
+    if size > 0 and discrete and (env.get("AIL_GPU_SCRATCH_LOCAL") else "") != "0"
+        return self.vk_make(size, true)
+    self.buffer(size)
+
 ## Makes this Vulkan device keep the weights of `upload`, `upload_range` and `map_range` in device memory, filled
 ## through a staging copy, and read the mapped buffers of `buffer` through a cached staging copy, as a discrete GPU does
 ## (std.gpu.59), so the paths are testable on any device. Call it before the uploads and buffers. Nothing on Metal.
@@ -4437,16 +4495,23 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
             live.push(j)
     if live.len() == 0
         return
+    # std.gpu.50: a run of `submit_jobs` is not waited for; any other run first waits for those
+    nowait := self.libs.vk_nowait
+    if not nowait and self.libs.vk_pend.len() > 0
+        self.vk_drain()?
     # `AIL_GPU_VK_TIMING=1` prints how long the CPU took to record and submit the jobs, how long the device ran them
     # (timestamps around them) and the wall time to the end of the wait; `2` adds each job's device time.
     asked := (env.get("AIL_GPU_VK_TIMING") else "0").to_int() else 0
-    timing := if vk_st(self.vk, VK_ST_TSP) != 0 then asked else 0
+    timing := if vk_st(self.vk, VK_ST_TSP) != 0 and not nowait then asked else 0
     t0 := time.mono_ns()
     # std.gpu.61: the argument blocks of the translated kernels, in one host-visible buffer
     mut arena_bytes := 0
     for j in live
         if j.p.msl != 0
             arena_bytes += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+    if arena_bytes > vk_st(self.vk, VK_ST_ARENA + 3) and self.libs.vk_pend.len() > 0
+        # the arena is about to be replaced: the runs submitted before read it
+        self.vk_drain()?
     if arena_bytes > 0
         self.vk_arena(arena_bytes)?
     arena_addr := vk_st(self.vk, VK_ST_ARENA + 4)
@@ -4454,7 +4519,8 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
     # on a discrete GPU, which the CPU writes combined and reads uncached (the constants' words are read and rewritten).
     shadow := vk_rec(arena_bytes / 8 + 1)
     arena_base := addr_int(shadow)
-    if timing < 2 and self.vk_replay(live, arena_base, arena_addr, timing, arena_bytes)?
+    replay := timing < 2 and not nowait
+    if replay and self.vk_replay(live, arena_base, arena_addr, timing, arena_bytes)?
         unsafe
             mem.free(shadow)
         return
@@ -4502,6 +4568,9 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         bar := vk_rec(3)
         bar.write(46)
         bar.offset(2).write(w32(64, 96))
+        if nowait
+            # std.gpu.50: nothing waited for the runs submitted before, so the first dispatch comes after theirs
+            vkCmdPipelineBarrier(cb.read(), 2048, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
         nq := if timing > 1 then live.len() + 1 else 2
         qpool := if timing > 0 then vk_query_pool(self.dev, nq) else 0
         if qpool != 0
@@ -4583,11 +4652,20 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         si.offset(5).write(1)
         si.offset(6).write(addr_int(cb))
         if arena_bytes > 0
+            if self.libs.vk_pend.len() > 0
+                # std.gpu.50: one arena, which the runs submitted before still read (the recording above overlapped them)
+                self.vk_drain()?
             vk_copy(vk_st(self.vk, VK_ST_ARENA + 2), arena_base, arena_bytes)
         mem.free(shadow)
         t1 := time.mono_ns()
         vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
         mem.free(si)
+        if nowait
+            # std.gpu.50: `vk_drain` waits for it and frees its command buffer and descriptor pool
+            self.libs.vk_pend.push(cb.read())
+            self.libs.vk_pend.push(dpool)
+            mem.free(cb)
+            return
         t2 := time.mono_ns()
         vk_check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
         if qpool != 0
@@ -4604,6 +4682,26 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         mem.free(cb)
         if dpool != 0
             vkDestroyDescriptorPool(self.dev, dpool, 0)
+
+## Waits for the runs `submit_jobs` submitted (std.gpu.50), frees their command buffers and descriptor pools and reports a
+## failure.
+fn Device.vk_drain(self) ! GpuError
+    if self.libs.vk_pend.len() == 0
+        return
+    pend := self.libs.vk_pend
+    self.libs.vk_pend = []
+    unsafe
+        r := vkQueueWaitIdle(self.queue)
+        cell := vk_rec(1)
+        mut i := 0
+        while i + 1 < pend.len()
+            cell.write(pend[i])
+            vkFreeCommandBuffers(self.dev, vk_st(self.vk, 5), 1, addr_int(cell))
+            if pend[i + 1] != 0
+                vkDestroyDescriptorPool(self.dev, pend[i + 1], 0)
+            i += 2
+        mem.free(cell)
+        vk_check(r, "vkQueueWaitIdle")?
 
 ## A timestamp query pool of `n` queries, or 0 where the driver refuses one (`AIL_GPU_VK_TIMING`, timing only).
 fn vk_query_pool(dev int, n int) int
@@ -5155,6 +5253,7 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuEventCreate(out int, flags int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuEventRecord(ev int, stream int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuEventElapsedTime(ms int, start int, end int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuEventDestroy_v2(ev int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuEventSynchronize(ev int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuStreamCreate(out int, flags int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuStreamSynchronize(stream int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuStreamWaitEvent(stream int, ev int, flags int) i32
@@ -5634,40 +5733,19 @@ fn cu_msl_args(blk int, j Job)
             word.write(keep.bit_or(j.consts[k].bit_and(4294967295).shl(sh)))
 
 fn Device.cu_run(self, jobs List[Job]) ! GpuError
-    mut live := List[Job]()
-    for j in jobs
-        if j.n > 0
-            if j.p.cu == 0
-                return GpuError(why: "std.gpu.58: a pipeline of another host was given to the CUDA host")
-            if j.bufs.len() != j.p.nbufs or j.consts.len() != j.p.nconsts
-                return GpuError(why: "std.gpu.5: the job binds {j.bufs.len()} buffers and {j.consts.len()} constants, its pipeline takes {j.p.nbufs} and {j.p.nconsts}")
-            live.push(j)
+    live := cu_live(jobs)?
     if live.len() == 0
         return
+    # std.gpu.50: the runs `submit_jobs` launched first (a graph's stream is not ordered after them)
+    self.cu_drain()?
     # `AIL_GPU_CU_TIMING=1` prints how long the CPU took to launch the jobs and how long the device ran them (CUDA events
     # around them), so launch-bound runs show; `2` adds each job's device time.
     timing := (env.get("AIL_GPU_CU_TIMING") else "0").to_int() else 0
     t0 := time.mono_ns()
     mut evs := List[int]()
-    # std.gpu.61: the argument blocks of the translated kernels, in one block of device memory copied once.
-    mut arena_bytes := 0
-    for j in live
-        if j.p.msl != 0
-            arena_bytes += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
     unsafe
         cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
-        mut arena := 0
-        if arena_bytes > 0
-            arena = self.cu_arena(arena_bytes)?
-            host := self.libs.arena_host
-            mut at := 0
-            for j in live
-                if j.p.msl != 0
-                    cu_msl_args(host + at, j)
-                    at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
-            r := cuMemcpyHtoD_v2(arena, host, arena_bytes)
-            if r != 0
-                return GpuError(why: "std.gpu.58: cuMemcpyHtoD_v2 failed (CUresult {r})")
+        arena := self.cu_args(live)?
         if timing == 0 and self.cu_replay(live, arena)?
             return
         if timing > 0
@@ -5676,45 +5754,9 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
         for j in live
             if timing > 1 and evs.len() > 0
                 evs.push(cu_event())
+            self.cu_launch(j, arena + at)?
             if j.p.msl != 0
-                width := if j.tg > 0 then j.tg else 64
-                if j.p.msl.bit_and(1) != 0 and j.n % width != 0
-                    return GpuError(why: "std.gpu.61: a kernel with barriers or SIMD-group operations runs {j.n} threads, not whole threadgroups of {width}")
-                if j.p.msl.bit_and(2) != 0 and width % 32 != 0
-                    return GpuError(why: "std.gpu.61: a threadgroup of {width} threads is not whole SIMD groups")
-                r := cu_launch_msl(j, width, arena + at, 0)
                 at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
-                cu_check(r, "cuLaunchKernel")?
-                continue
-            nb := j.bufs.len()
-            na := nb + j.consts.len() + 1
-            args := vk_rec(na)
-            ptrs := vk_rec(na)
-            for b in 0..nb
-                off := if b < j.offs.len() then j.offs[b] else 0
-                args.offset(b).write(j.bufs[b].obj + j.bufs[b].at + off)
-            for k in 0..j.consts.len()
-                args.offset(nb + k).write(j.consts[k].bit_and(4294967295))
-            args.offset(na - 1).write(j.n)
-            for i in 0..na
-                ptrs.offset(i).write(addr_int(args) + 8 * i)
-            groups := (j.n + j.p.width - 1) / j.p.width
-            r := cuLaunchKernel(
-                j.p.func,
-                groups.min(CU_ROW_GROUPS),
-                (groups + CU_ROW_GROUPS - 1) / CU_ROW_GROUPS,
-                1,
-                j.p.width,
-                1,
-                1,
-                0,
-                0,
-                addr_int(ptrs),
-                0,
-            )
-            mem.free(args)
-            mem.free(ptrs)
-            cu_check(r, "cuLaunchKernel")?
         if timing > 0
             evs.push(cu_event())
         t1 := time.mono_ns()
@@ -5729,3 +5771,138 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
                     io.eprint("  job {i}: n {j.n} tg {j.tg} bufs {j.bufs.len()} device {1000.0 * cu_event_ms(evs[i + 1], evs[i + 2]):.1} us")
             for e in evs
                 cuEventDestroy_v2(e)
+
+## The jobs of `jobs` with threads, checked against their pipelines (std.gpu.5, std.gpu.58).
+fn cu_live(jobs List[Job]) List[Job] ! GpuError
+    mut live := List[Job]()
+    for j in jobs
+        if j.n > 0
+            if j.p.cu == 0
+                return GpuError(why: "std.gpu.58: a pipeline of another host was given to the CUDA host")
+            if j.bufs.len() != j.p.nbufs or j.consts.len() != j.p.nconsts
+                return GpuError(why: "std.gpu.5: the job binds {j.bufs.len()} buffers and {j.consts.len()} constants, its pipeline takes {j.p.nbufs} and {j.p.nconsts}")
+            live.push(j)
+    live
+
+## The argument blocks of the translated kernels of `live` (std.gpu.61), written in the arena's host block and copied to
+## the device in one `cuMemcpyHtoD` on the legacy stream (so after the kernels launched there before); the arena's device
+## address, 0 when no job has one.
+fn Device.cu_args(self, live List[Job]) int ! GpuError
+    mut arena_bytes := 0
+    for j in live
+        if j.p.msl != 0
+            arena_bytes += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+    if arena_bytes == 0
+        return 0
+    if arena_bytes > self.libs.arena_cap
+        # std.gpu.50: the arena is about to be freed and made again, and submitted runs read it
+        self.cu_drain()?
+    arena := self.cu_arena(arena_bytes)?
+    unsafe
+        host := self.libs.arena_host
+        mut at := 0
+        for j in live
+            if j.p.msl != 0
+                cu_msl_args(host + at, j)
+                at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+        r := cuMemcpyHtoD_v2(arena, host, arena_bytes)
+        if r != 0
+            return GpuError(why: "std.gpu.58: cuMemcpyHtoD_v2 failed (CUresult {r})")
+    arena
+
+## Launches one job on the legacy stream (std.gpu.58): a translated kernel's (std.gpu.61) with its argument block at the
+## device address `blk`, else a SPIR-V kernel's with its buffers and constants as parameters.
+fn Device.cu_launch(self, j Job, blk int) ! GpuError
+    unsafe
+        if j.p.msl != 0
+            width := if j.tg > 0 then j.tg else 64
+            if j.p.msl.bit_and(1) != 0 and j.n % width != 0
+                return GpuError(why: "std.gpu.61: a kernel with barriers or SIMD-group operations runs {j.n} threads, not whole threadgroups of {width}")
+            if j.p.msl.bit_and(2) != 0 and width % 32 != 0
+                return GpuError(why: "std.gpu.61: a threadgroup of {width} threads is not whole SIMD groups")
+            cu_check(cu_launch_msl(j, width, blk, 0), "cuLaunchKernel")?
+            return
+        nb := j.bufs.len()
+        na := nb + j.consts.len() + 1
+        args := vk_rec(na)
+        ptrs := vk_rec(na)
+        for b in 0..nb
+            off := if b < j.offs.len() then j.offs[b] else 0
+            args.offset(b).write(j.bufs[b].obj + j.bufs[b].at + off)
+        for k in 0..j.consts.len()
+            args.offset(nb + k).write(j.consts[k].bit_and(4294967295))
+        args.offset(na - 1).write(j.n)
+        for i in 0..na
+            ptrs.offset(i).write(addr_int(args) + 8 * i)
+        groups := (j.n + j.p.width - 1) / j.p.width
+        r := cuLaunchKernel(
+            j.p.func,
+            groups.min(CU_ROW_GROUPS),
+            (groups + CU_ROW_GROUPS - 1) / CU_ROW_GROUPS,
+            1,
+            j.p.width,
+            1,
+            1,
+            0,
+            0,
+            addr_int(ptrs),
+            0,
+        )
+        mem.free(args)
+        mem.free(ptrs)
+        cu_check(r, "cuLaunchKernel")?
+
+## `submit_jobs` on CUDA (std.gpu.50): the jobs launched one by one on the legacy stream (no graph: a prompt's batches
+## are one-off shapes) after their argument blocks, then an event recorded after them; nothing waits. The legacy stream
+## orders them after the runs before, and the copies of `Buffer.write_*` and the next run's argument blocks after them.
+fn Device.cu_submit(self, jobs List[Job]) Prepared ! GpuError
+    live := cu_live(jobs)?
+    if live.len() == 0
+        return Prepared(cmds: [], cbuf: 0, kind: PREP_CUDA)
+    unsafe
+        cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
+        arena := self.cu_args(live)?
+        mut at := 0
+        for j in live
+            self.cu_launch(j, arena + at)?
+            if j.p.msl != 0
+                at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+        cell := vk_rec(1)
+        # CU_EVENT_DISABLE_TIMING
+        r := cuEventCreate(addr_int(cell), 2)
+        ev := cell.read()
+        mem.free(cell)
+        cu_check(r, "cuEventCreate")?
+        cu_check(cuEventRecord(ev, 0), "cuEventRecord")?
+        self.libs.cu_pend.push(ev)
+        Prepared(cmds: [ev], cbuf: 0, kind: PREP_CUDA)
+
+## Waits for every run `submit_jobs` launched (std.gpu.50) and reports the first failure.
+fn Device.cu_drain(self) ! GpuError
+    if self.libs.cu_pend.len() == 0
+        return
+    pend := self.libs.cu_pend
+    self.libs.cu_pend = []
+    unsafe
+        cuCtxSetCurrent(self.cu)
+        r := cuCtxSynchronize()
+        for e in pend
+            cuEventDestroy_v2(e)
+        cu_check(r, "the kernels")?
+
+## Waits for the run whose event is `evs[0]` and the runs launched before it (std.gpu.50); nothing for a run already
+## waited for, or no event.
+fn Device.cu_wait_event(self, evs List[int]) ! GpuError
+    if evs.len() == 0 or not self.libs.cu_pend.contains(evs[0])
+        return
+    unsafe
+        cuCtxSetCurrent(self.cu)
+        while self.libs.cu_pend.len() > 0
+            e := self.libs.cu_pend.remove_at(0)
+            r := cuEventSynchronize(e)
+            cuEventDestroy_v2(e)
+            if r != 0
+                # the stream's failure stays on the context; the later runs' events report it too
+                return cu_check(r, "the kernels")
+            if e == evs[0]
+                return

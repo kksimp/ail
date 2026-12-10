@@ -1,0 +1,128 @@
+## std.gpu.50-51: a prompt's batches submitted and not waited for (`Prefiller.submit`, `submit_f32`; on CUDA and Vulkan
+## `Device.submit_jobs`) write the caches as waited passes (`run`) do, while the host writes the next batch's inputs (one
+## pass submitted, the inputs double-buffered); the inputs as `f32` rows in parts (`run_f32`, `submit_f32`) are those of
+## `run`, also where a batch of the integer mode splits into passes of 64 across the parts. The last token's logits are the
+## same bits, also after `Prefiller.warm`. Prints `gpu prefill async ok` on every host: where the MSL kernels with SIMD-group
+## operations don't run (std.gpu.61) it stops there.
+use std.gpu
+use std.gpu.token
+
+fn code(r int, c int) int
+    (r * 7 + c * 3 + r * c) % 16
+
+## The rows of a matrix in MLX's format, groups of 64: weights `q / 64 - 1 / 8` for 4-bit codes `q`.
+fn mlx_part(rows int, cols int, bias bool) token.QPart
+    token.QPart(
+        rows: rows,
+        w: bytes.from_list([
+            (code(i / (cols / 2), 2 * (i % (cols / 2))) + 16 * code(i / (cols / 2), 2 * (i % (cols / 2)) + 1)).to_u8()
+            for i in 0..rows * cols / 2
+        ]),
+        sc: bytes.from_list([
+            if i % 2 == 1 then 0x24.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 64 * 2
+        ]),
+        bi: bytes.from_list([
+            if i % 2 == 1 then 0xB0.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 64 * 2
+        ]),
+        bias: if bias then [0.0 for _r in 0..rows] else [],
+    )
+
+## The embedded input of position `p`.
+fn xv(p int) List[float]
+    [((p * 7 + i * 13) % 17).to_float() / 8.0 - 1.0 for i in 0..64]
+
+## Positions `a .. b` as `f32` rows, in parts of at most `per` rows.
+fn rows(a int, b int, per int) List[bytes]
+    mut out := List[bytes]()
+    mut s := a
+    while s < b
+        e := b.min(s + per)
+        mut xb := List[u8]()
+        for p in s..e
+            xb.push_f32s_le([v.to_f32() for v in xv(p)])
+        out.push(bytes.from_list(xb))
+        s = e
+    out
+
+## A fresh two-layer model with `planes` and caches of 512 positions, and its prefiller of batches of up to 150.
+fn open(dev gpu.Device, planes int) token.Prefiller ! gpu.GpuError
+    cfg := token.TokenCfg(
+        dim: 64,
+        nh: 2,
+        nkv: 1,
+        hd: 32,
+        ffn: 128,
+        layers: 2,
+        vocab: 100,
+        group: 64,
+        maxn: 512,
+        planes: planes,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    qm := |rows int, cols int, bias bool| token.upload_qmat(dev, cols, [mlx_part(rows, cols, bias)])
+    mut layers := List[token.TokenLayer]()
+    for _l in 0..2
+        layers.push(token.TokenLayer(
+            qkv: qm(128, 64, true)?,
+            o: qm(64, 64, false)?,
+            gu: qm(256, 64, false)?,
+            down: qm(64, 128, false)?,
+            ln1: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+            ln2: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        ))
+    d := token.open_decoder(
+        dev,
+        cfg,
+        layers,
+        token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        qm(100, 64, false)?,
+    )?
+    token.open_prefiller(d, 150)
+
+## The batches at `starts` (each up to the next, the last to `end`): waited passes, then submitted ones; the chosen token
+## after the last and the last token's logits must be the same.
+fn check(dev gpu.Device, planes int, starts List[int], end int) ! gpu.GpuError
+    mut a := open(dev, planes)?
+    mut want := List[int]()
+    for i in 0..starts.len()
+        e := if i + 1 < starts.len() then starts[i + 1] else end
+        want = a.run([xv(p) for p in starts[i]..e], starts[i], false)?
+    la := a.read_logits()?
+    mut b := open(dev, planes)?
+    # `warm` makes the pipelines and runs nothing: the passes after it are the same
+    b.warm(150, 0, false)?
+    b.warm(90, 410, true)?
+    mut got := List[int]()
+    for i in 0..starts.len()
+        e := if i + 1 < starts.len() then starts[i + 1] else end
+        # parts of 37 rows: a pass of 64 of the integer mode takes rows of two or three parts
+        rs := rows(starts[i], e, 37)
+        if i + 1 < starts.len()
+            b.submit_f32(rs, starts[i])?
+        else
+            got = b.run_f32(rs, starts[i], false)?
+    b.finish()?
+    lb := b.read_logits()?
+    assert(
+        got == want,
+        "planes {planes}: submitted passes write the caches of run: {got} against {want}",
+    )
+    # as text, so a NaN equals a NaN (lavapipe's 32-lane subgroups give NaNs in the float modes, std.gpu.61)
+    assert("{lb}" == "{la}", "planes {planes}: the last token's logits are the same")
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu prefill async ok")
+        return
+    if not dev.msl_simd()
+        print("gpu prefill async ok")
+        return
+    # half-precision activations, f32 activations, the integer mode (passes of 64)
+    for planes in [-1, 0, 1]
+        check(dev, planes, [0, 150, 300, 410], 500)?
+    print("gpu prefill async ok")
