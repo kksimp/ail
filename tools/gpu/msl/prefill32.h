@@ -335,3 +335,88 @@ kernel void swiglu_tok_f32(
     float gi = gu[t * 2 * n + k];
     out[i] = gi / (1.0f + e32_exp(-gi)) * gu[t * 2 * n + n + k];
 }
+
+// ---- The fused forms of a prompt pass (std.gpu.55; `AIL_GPU_FUSE=0` keeps the kernels above). Same bits as the kernels they
+// replace.
+
+// std.gpu.27 in mode 1 with the squares in registers: each thread's subtree of the tree of std.gpu.42 is `e32_subtree_dev` of the
+// squares that `rms_tok_f32` first writes to `y`, so `x` is read twice and `y` written once (`rms_tok_f32` reads `x` twice,
+// writes `y` twice and reads it once, with a device-memory barrier between). One threadgroup of 64 a token.
+kernel void rms1_tok_f32(
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant int &n [[buffer(3)]],
+    constant int &eps_bits [[buffer(4)]],
+    constant int &base [[buffer(5)]],
+    OPS_ARGS)
+{
+    threadgroup float part[64];
+    int off = (base + int(gid)) * n;
+    device const float *v = x + off;
+    int p = 4;
+    while (p < n) p *= 2;
+    int q = p < 64 ? p : 64;
+    int sz = p / q;
+    if (int(lid) < q) {
+        int lo = int(lid) * sz;
+        float s = 0.0f;
+        if (lo < n) {
+            E32Acc a;
+            e32_acc_init(a);
+            for (int k = 0; k < sz; k++) {
+                float t = lo + k < n ? v[lo + k] : 0.0f;
+                e32_acc_push(a, t * t);
+            }
+            s = e32_acc_top(a);
+        }
+        part[lid] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ss = e32_levels(part, q, lid, 64);
+    float k = 1.0f / f32_sqrt(ss / float(n) + as_type<float>(eps_bits));
+    for (int j = int(lid); j < n; j += 64) y[off + j] = v[j] * k * w[j];
+}
+
+// std.gpu.30 and std.gpu.31 in one dispatch: RoPE of the `nh` query and `nkv` key heads of each token's row of `stride` numbers in
+// place (`rope_tok_f32`), the rotated keys and the values (the `nkv` heads after them) into the half caches at positions
+// `pos0 + t` (`kv_append_tok_f32` with `off` = nh * hd). One thread a (token, head, pair) of the nh + 2 nkv heads.
+kernel void rope_kv_tok_f32(
+    device float *v [[buffer(0)]],
+    device const float *cs [[buffer(1)]],
+    device const float *sn [[buffer(2)]],
+    device ushort *kc [[buffer(3)]],
+    device ushort *vc [[buffer(4)]],
+    constant int &hd [[buffer(5)]],
+    constant int &stride [[buffer(6)]],
+    constant int &nh [[buffer(7)]],
+    constant int &nkv [[buffer(8)]],
+    constant int &pos0 [[buffer(9)]],
+    OPS_ARGS)
+{
+    int half_ = hd / 2;
+    int per = (nh + 2 * nkv) * half_;
+    int t = int(i) / per;
+    int r = int(i) % per;
+    int h = r / half_;
+    int k = r % half_;
+    int b = t * stride + h * hd;
+    int w = nkv * hd;
+    if (h < nh + nkv) {
+        float a = v[b + k];
+        float c = v[b + k + half_];
+        float ra = a * cs[t * half_ + k] - c * sn[t * half_ + k];
+        float rc = c * cs[t * half_ + k] + a * sn[t * half_ + k];
+        v[b + k] = ra;
+        v[b + k + half_] = rc;
+        if (h >= nh) {
+            int e = (pos0 + t) * w + (h - nh) * hd + k;
+            kc[e] = as_type<ushort>(half(ra));
+            kc[e + half_] = as_type<ushort>(half(rc));
+        }
+    } else {
+        int e = (pos0 + t) * w + (h - nh - nkv) * hd + k;
+        vc[e] = as_type<ushort>(half(v[b + k]));
+        vc[e + half_] = as_type<ushort>(half(v[b + k + half_]));
+    }
+}

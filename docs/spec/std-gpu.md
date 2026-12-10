@@ -908,6 +908,20 @@ stored from the fragments to `out` as `gemm_f_job_shape`; the tiles must fit 32 
 this way, the shape from `AIL_GPU_GEMM_MX` ("BM BN BK" then any of hmma, xf, sgl, db, nopf; `quant.gemm_x_knob()`, named
 by `GemmX.name()`; default 32 64 32, the M2's fastest). tests/cases/std_gpu_gemmf.ail checks every shape on Metal, tools/gpu/test_gemmx.sh
 runs the kernel as C++ against a double-precision product, and tools/gpu/layer/mxbench.ail times it against `gemm_u4f`.
+The tiled products take an epilogue `epi` (`quant.gemm_f_pipeline_epi(dev, bt, br, bk, nthr, halfw, halfx, epi)`,
+`gemm_k_pipeline_epi(..., epi)`, `gemm_c_pipeline_epi(..., epi)`, `gemm_x_pipeline_epi(dev, g, epi)`; `MF_EPI` of gemmf.h and
+gemmx.h, any other value traps): 0 stores as above; 1 adds the result to what `out` holds; 2 is SwiGLU of a stacked gate and
+up matrix of `rows` = 2 h rows (h a multiple of 16): the tile's local row `16 p + w` (w < 32) reads gate row `16 p + w` for
+w < 16 and up row `h + 16 p + w - 16` after, and `out[t * ostride + j]` is `swiglu_tok_f32`'s number (std.gpu.36) of gate and
+up row `j`, each with its bias; `quant.gemm_k_glu_job(p, wg, wu, uoff, x, bias, out, h, cols, ntok, hasb, bt, offs)` reads the up
+rows from `wu` from row `uoff`. In the float modes a `Prefiller` fuses a prompt pass's other work where it can (`AIL_GPU_FUSE=0`
+off; a list of `res`, `glu`, `rope`, `rms` turns on only those): the residual adds into the `o` and `down` products (epilogue 1,
+in place in the residual stream, for a model with no post-norms, no residual scale and no parallel block, where both take the
+tiled products), SwiGLU into the gate and up product (epilogue 2, `a` written directly; the gate and up rows in one buffer or two
+K-quant parts of one format and size), RoPE and the key and value writes in one job (`Prefill32.rope_kv`, `rope_kv_tok_f32`) and
+the RMSNorm's squares in registers (`Prefill32.rms1`, `rms1_tok_f32`; RMSNorm models). Each keeps the bits of the dispatches it
+replaces (std.gpu.25's order of operations, no fused multiply-add in the SwiGLU), so a pass makes the same numbers with it off;
+tests/cases/std_gpu_fuse.ail checks the logits of batches of an MLX and a K-quant model with each fusion off and on.
 *(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
 
 ```ail rules=std.gpu.55 norun

@@ -1,0 +1,154 @@
+## std.gpu.55: the fusions of a prompt pass (`AIL_GPU_FUSE`): the residual adds in the o and down products' epilogues, SwiGLU
+## in the gate and up product's, RoPE with the key and value writes in one job and the RMSNorm with its squares in registers
+## keep the bits of the dispatches they replace. A batch of 6, 20 and 40 tokens through a model in MLX's 4-bit format and one
+## in GGUF K-quants (gate and up one Q4_K matrix, so SwiGLU reads the up rows from its second half; a layer whose up rows are
+## Q6_K keeps the separate SwiGLU) gives the same logits, bit for bit, with the fusions off and on. Prints
+## `gpu fuse ok` on every host: where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
+use std.env
+use std.gpu
+use std.gpu.token
+
+fn code(r int, c int) int
+    (r * 7 + c * 3 + r * c + (r * r) / 3 + c * c * 5) % 16
+
+## The rows `r0 ..` of a matrix in MLX's format: two codes a byte, low nibble first; scales and biases a group of 64.
+fn mlx_part(r0 int, rows int, cols int) token.QPart
+    token.QPart(
+        rows: rows,
+        w: bytes.from_list([
+            (code(r0 + i / (cols / 2), 2 * (i % (cols / 2))) + 16 * code(r0 + i / (cols / 2), 2 * (i % (cols / 2)) + 1)).to_u8()
+            for i in 0..rows * cols / 2
+        ]),
+        sc: bytes.from_list([
+            if i % 2 == 1 then 0x24.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 64 * 2
+        ]),
+        bi: bytes.from_list([
+            if i % 2 == 1 then 0xB0.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 64 * 2
+        ]),
+        bias: [],
+    )
+
+## The same rows as Q4_K (fmt 4) or Q6_K (fmt 6) blocks.
+fn k_part(fmt int, r0 int, rows int, cols int) token.KPart
+    mut b := List[u8]()
+    for r in r0..r0 + rows
+        for k in 0..cols / 256
+            q := |l int| code(r, 256 * k + l)
+            if fmt == 4
+                b.extend([0x00.to_u8(), 0x18.to_u8(), 0x00.to_u8(), 0x1C.to_u8()])
+                b.extend([8, 8, 8, 8, 160, 160, 160, 160, 8, 8, 8, 8].map(|v| v.to_u8()))
+                for c in 0..4
+                    for l in 0..32
+                        b.push((q(64 * c + l) + 16 * q(64 * c + 32 + l)).to_u8())
+            else
+                v := |l int| q(l) + 24
+                for n in 0..2
+                    for l in 0..32
+                        b.push(((v(128 * n + l) & 15) + 16 * (v(128 * n + l + 64) & 15)).to_u8())
+                    for l in 0..32
+                        b.push(((v(128 * n + l + 32) & 15) + 16 * (v(128 * n + l + 96) & 15)).to_u8())
+                for n in 0..2
+                    for l in 0..32
+                        h := (v(128 * n + l) >> 4)
+                            + 4 * (v(128 * n + l + 32) >> 4)
+                            + 16 * (v(128 * n + l + 64) >> 4)
+                            + 64 * (v(128 * n + l + 96) >> 4)
+                        b.push(h.to_u8())
+                for _i in 0..16
+                    b.push(8.to_u8())
+                b.extend([0x00.to_u8(), 0x18.to_u8()])
+    token.KPart(fmt: fmt, rows: rows, w: bytes.from_list(b), bias: [])
+
+## The last token's logits of a batch (std.gpu.51, `run` without `all`).
+fn logits(mut pf token.Prefiller, xs List[List[float]]) List[float] ! gpu.GpuError
+    pf.run(xs, 0, false)?
+    pf.read_logits()
+
+## Whether `a` and `b` hold the same numbers (a NaN matching a NaN).
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i] and not (a[i] != a[i] and b[i] != b[i])
+            return false
+    true
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu fuse ok")
+        return
+    if not dev.msl_simd()
+        print("gpu fuse ok")
+        return
+    cfg := token.TokenCfg(
+        dim: 256,
+        nh: 4,
+        nkv: 2,
+        hd: 64,
+        ffn: 512,
+        layers: 2,
+        vocab: 100,
+        group: 64,
+        maxn: 64,
+        planes: -1,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    ones := |n int| token.upload_f32(dev, [1.0 + 0.01 * (i % 7).to_float() for i in 0..n])
+    qkv_rows := 256 + 2 * 128
+    mut lm := List[token.TokenLayer]()
+    mut lk := List[token.TokenLayer]()
+    for l in 0..cfg.layers
+        lm.push(token.TokenLayer(
+            qkv: token.upload_qmat(dev, 256, [mlx_part(0, qkv_rows, 256)])?,
+            o: token.upload_qmat(dev, 256, [mlx_part(3, 256, 256)])?,
+            gu: token.upload_qmat(dev, 256, [mlx_part(5, 1024, 256)])?,
+            down: token.upload_qmat(dev, 512, [mlx_part(1, 256, 512)])?,
+            ln1: ones(256)?,
+            ln2: ones(256)?,
+        ))
+        # layer 1's up rows in Q6_K: the gate and up parts differ, so its SwiGLU stays a dispatch of its own
+        lk.push(token.TokenLayer(
+            qkv: token.upload_kmat(dev, 256, [k_part(4, 0, 384, 256), k_part(6, 384, 128, 256)])?,
+            o: token.upload_kmat(dev, 256, [k_part(4, 3, 256, 256)])?,
+            gu: token.upload_kmat(dev, 256, [k_part(4, 5, 512, 256), k_part(
+                if l == 0 then 4 else 6,
+                517,
+                512,
+                256,
+            )])?,
+            down: token.upload_kmat(dev, 512, [k_part(6, 1, 256, 512)])?,
+            ln1: ones(256)?,
+            ln2: ones(256)?,
+        ))
+    dm := token.open_decoder(
+        dev,
+        cfg,
+        lm,
+        ones(256)?,
+        token.upload_qmat(dev, 256, [mlx_part(0, 100, 256)])?,
+    )?
+    dk := token.open_decoder(
+        dev,
+        cfg,
+        lk,
+        ones(256)?,
+        token.upload_kmat(dev, 256, [k_part(6, 0, 100, 256)])?,
+    )?
+    mut bad := 0
+    for d in [dm, dk]
+        mut pf := token.open_prefiller(d, 64)?
+        for ntok in [6, 20, 40]
+            xs := [[((t * 7 + i * 3) % 13).to_float() / 8.0 - 0.7 for i in 0..256] for t in 0..ntok]
+            env.set("AIL_GPU_FUSE", "0")
+            off := logits(mut pf, xs)?
+            for k in ["1", "rms", "rope", "res", "glu"]
+                env.set("AIL_GPU_FUSE", k)
+                if not same(off, logits(mut pf, xs)?)
+                    bad += 1
+                    print("{ntok} tokens, AIL_GPU_FUSE={k}: the logits differ")
+    print(if bad == 0 then "gpu fuse ok" else "gpu fuse: {bad} batches differ")

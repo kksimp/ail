@@ -96,6 +96,91 @@ static inline float mf_scale(ushort h, int sfmt) {
 #define MF_FMT 0
 #endif
 
+// `MF_EPI`: the epilogue (std.gpu.55, the fusions of a prompt pass; `AIL_GPU_FUSE=0` keeps 0). 0 stores the product (plus the
+// bias). 1 adds it to what `out` holds (`out += product + bias`: the residual add of the attention's or the feed-forward's
+// output, in place, the bits of a store then `add_f32`). 2 is SwiGLU of a stacked gate and up matrix (`rows` = 2 h, gate rows
+// 0 .. h, up rows h .. 2 h, h a multiple of 16): a tile's local row L (16 p + w, w < 32) is gate row 16 p + w for w < 16 and up
+// row h + 16 p + w - 16 after, so a tile holds the pairs; `out[t * ostride + j] = silu(gate) * up` as `swiglu_tok_f32` (only h
+// numbers a token; `obase` 0). In the K formats the up rows are read from buffer 1 from row `sfmt` (the same buffer from row h
+// for a matrix of one part, or the up part's from 0).
+#ifndef MF_EPI
+#define MF_EPI 0
+#endif
+#if MF_EPI == 2
+// the SwiGLU's operations each rounded, as ops32.h's (no fused multiply-add, the division correctly rounded): its bits
+#pragma METAL fp contract(off)
+static inline int mf_glu_row(int l, int h) {
+    int p = l / 32;
+    int q = l % 32;
+    return q < 16 ? 16 * p + q : h + 16 * p + q - 16;
+}
+// exp32 of ops32.h (Cephes' expf with explicit operations), so the epilogue's SwiGLU is `swiglu_tok_f32`'s
+static inline float mf_exp(float x) {
+    if (x != x) return x;
+    if (x >= 88.0f) return as_type<float>(0x7F800000u);
+    if (x < -87.0f) return 0.0f;
+    float fx = floor(x * 1.44269504088896341f + 0.5f);
+    float r = x - fx * 0.693359375f;
+    r = r - fx * -2.12194440e-4f;
+    float z = r * r;
+    float y = 1.9875691500E-4f;
+    y = y * r + 1.3981999507E-3f;
+    y = y * r + 8.3334519073E-3f;
+    y = y * r + 4.1665795894E-2f;
+    y = y * r + 1.6666665459E-1f;
+    y = y * r + 5.0000001201E-1f;
+    y = y * z + r + 1.0f;
+    return y * as_type<float>(uint(int(fx) + 127) << 23);
+}
+#endif
+// The epilogue of a tile whose results are in threadgroup memory `cs` (`BR` floats a token): tokens `t0 ..`, rows `r0 ..`.
+#if MF_EPI == 1
+#define MF_STORE(op, v) *(op) = *(op) + (v)
+#else
+#define MF_STORE(op, v) *(op) = (v)
+#endif
+#if MF_EPI == 2
+#define MF_EPILOGUE(BR, NTHR)                                                                                                  \
+    for (int e = int(tid); e < MF_BT * (BR) / 2; e += (NTHR)) {                                                                \
+        int tl = e / ((BR) / 2);                                                                                               \
+        int q = e % ((BR) / 2);                                                                                                \
+        int lg = q / 16 * 32 + q % 16;                                                                                         \
+        int t = t0 + tl;                                                                                                       \
+        int j = r0 / 2 + q;                                                                                                    \
+        int h = rows / 2;                                                                                                      \
+        if (t < ntok && j < h) {                                                                                               \
+            float gi = cs[tl * (BR) + lg] + (hasb != 0 ? bias[j] : 0.0f);                                                      \
+            float up = cs[tl * (BR) + lg + 16] + (hasb != 0 ? bias[h + j] : 0.0f);                                             \
+            out[ulong(t) * ulong(ostride) + ulong(j)] = gi / (1.0f + mf_exp(-gi)) * up;                                       \
+        }                                                                                                                      \
+    }
+#else
+#define MF_EPILOGUE(BR, NTHR)                                                                                                  \
+    for (int e = int(tid); e < MF_BT * (BR); e += (NTHR)) {                                                                    \
+        int t = t0 + e / (BR);                                                                                                 \
+        int r = r0 + e % (BR);                                                                                                 \
+        if (t < ntok && r < rows) {                                                                                            \
+            device float *op = out + ulong(t) * ulong(ostride) + ulong(obase + r);                                             \
+            MF_STORE(op, cs[e] + (hasb != 0 ? bias[obase + r] : 0.0f));                                                        \
+        }                                                                                                                      \
+    }
+#endif
+// The row of the matrix that the tile's local row `l` reads (MF_EPI 2 pairs the gate and up rows), and its first byte
+#if MF_EPI == 2
+#define MF_ROW(l) mf_glu_row((l), rows / 2)
+#else
+#define MF_ROW(l) (l)
+#endif
+#if MF_FMT == 0
+#define MF_ROWP(row) (w + ulong(row) * ulong(rb) + ulong(lb))
+#elif MF_EPI == 2
+#define MF_ROWP(row)                                                                                                           \
+    ((row) < rows / 2 ? w + ulong(row) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210))                                         \
+                      : (device const uchar *)sc + ulong((row) - rows / 2 + sfmt) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210)))
+#else
+#define MF_ROWP(row) (w + ulong(row) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210)))
+#endif
+
 // The 16 weights of columns `k0 + 16 hh ..` of the row at `rp` (its first byte) in a K format, into `v`.
 static inline void mf_kweights(device const uchar *rp, int k0, int hh, thread float *v) {
     int blk = k0 / 256;
@@ -184,12 +269,8 @@ kernel void MF_NAME(
     int lr = int(tid) / MF_TPR;
     int lb = (int(tid) % MF_TPR) * MF_WB;
     bool row_in = r0 + lr < rows;
-    int row = row_in ? r0 + lr : rows - 1;
-#if MF_FMT == 0
-    device const uchar *wp = w + ulong(row) * ulong(rb) + ulong(lb);
-#else
-    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210));
-#endif
+    int row = MF_ROW(row_in ? r0 + lr : rows - 1);
+    device const uchar *wp = MF_ROWP(row);
     int st = int(sg) % MF_NT * (8 * MF_SGT);
     int sr = int(sg) / MF_NT * (8 * MF_SGR);
     simdgroup_float8x8 acc[MF_SGT][MF_SGR];
@@ -246,12 +327,7 @@ kernel void MF_NAME(
     for (int i = 0; i < MF_SGT; i++)
         for (int j = 0; j < MF_SGR; j++) simdgroup_store(acc[i][j], cs + (st + 8 * i) * MF_BR + sr + 8 * j, MF_BR);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int e = int(tid); e < MF_BT * MF_BR; e += MF_NTHR) {
-        int t = t0 + e / MF_BR;
-        int r = r0 + e % MF_BR;
-        if (t < ntok && r < rows)
-            out[ulong(t) * ulong(ostride) + ulong(obase + r)] = cs[e] + (hasb != 0 ? bias[obase + r] : 0.0f);
-    }
+    MF_EPILOGUE(MF_BR, MF_NTHR)
 }
 
 #ifdef MF_COOP
@@ -304,12 +380,8 @@ kernel void gemm_c16(
     int lr = int(tid) / 2;
     int lb = (int(tid) % 2) * 8;
     bool row_in = r0 + lr < rows;
-    int row = row_in ? r0 + lr : rows - 1;
-#if MF_FMT == 0
-    device const uchar *wp = w + ulong(row) * ulong(rb) + ulong(lb);
-#else
-    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210));
-#endif
+    int row = MF_ROW(row_in ? r0 + lr : rows - 1);
+    device const uchar *wp = MF_ROWP(row);
     int st = int(sg) % 2 * (MF_BT / 2);
     int sr = int(sg) / 2 * 32;
     coop_float16x16_acc acc[MC_CT][2];
@@ -366,12 +438,7 @@ kernel void gemm_c16(
     for (int i = 0; i < MC_CT; i++)
         for (int j = 0; j < 2; j++) coop_store(acc[i][j], cs + (st + 16 * i) * 64 + sr + 16 * j, 64, 0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int e = int(tid); e < MF_BT * 64; e += 128) {
-        int t = t0 + e / 64;
-        int r = r0 + e % 64;
-        if (t < ntok && r < rows)
-            out[ulong(t) * ulong(ostride) + ulong(obase + r)] = cs[e] + (hasb != 0 ? bias[obase + r] : 0.0f);
-    }
+    MF_EPILOGUE(64, 128)
 }
 #endif
 
