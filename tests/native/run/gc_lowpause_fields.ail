@@ -1,0 +1,86 @@
+# Low-pause collector stress (kksimp/ail#2454): a struct that keeps a list field's
+# header in its own words (mem.layout.7) gets a new list stored over the old one
+# while a mark runs. The store overwrites the old elements block's address, so
+# the deletion barrier must hand that block to the mark: the copy of the old list
+# made just before (a new block, born marked and never scanned) points at its
+# elements, which only the old block led to. `AIL_GC_VERIFY=snapshot` fails
+# without the barrier (tools/stress/gc_lowpause.sh). Each check prints 0.
+
+struct Item
+    id int
+    name str
+
+struct Box
+    tag int
+    items List[Item]
+
+struct Blk
+    params List[int]
+    insts List[Item]
+    term int
+
+struct Body
+    name str
+    blocks List[Blk]
+
+fn items(n int, base int) List[Item]
+    mut xs := List[Item]()
+    for i in 0..n
+        xs.push(Item(id: base + i, name: "item {base + i}"))
+    xs
+
+fn wrong(xs List[Item]) int
+    mut bad := 0
+    for i in 0..xs.len()
+        if xs[i].id != xs[0].id + i or xs[i].name != "item {xs[0].id + i}"
+            bad += 1
+    bad
+
+## Texts nobody keeps, so marks start and run between the stores.
+fn churn(salt int) int
+    mut t := 0
+    for k in 0..20
+        t += "junk {k} {salt}".len()
+    t
+
+fn main()
+    # A list field of structs held in a list.
+    mut boxes := List[Box]()
+    for j in 0..2000
+        boxes.push(Box(tag: j, items: items(8, j * 100000)))
+    mut kept := List[List[Item]]()
+    mut bad := 0
+    mut junk := 0
+    for round in 1..100000
+        j := (round * 7919) % 2000
+        old := boxes[j].items
+        boxes[j].items = items(8, round * 100000 + j)
+        junk += churn(round)
+        bad += wrong(old)
+        kept.push(old)
+        if kept.len() > 64
+            kept.remove_at(0)
+    for o in kept
+        bad += wrong(o)
+    print(bad)
+    # A list field of a struct held in a list field, as a compiler's blocks hold their instructions.
+    mut f := Body(name: "f", blocks: [])
+    for b in 0..1500
+        f.blocks.push(Blk(params: [b], insts: items(6, b * 100000), term: b))
+    mut heads := List[List[Item]]()
+    mut bad2 := 0
+    for round in 1..100000
+        b := (round * 7919) % 1500
+        mut head := List[Item]()
+        for i in f.blocks[b].insts
+            head.push(i)
+        f.blocks[b].insts = items(6, round * 100000 + b)
+        junk += churn(round)
+        bad2 += wrong(head)
+        heads.push(head)
+        if heads.len() > 64
+            heads.remove_at(0)
+    for h in heads
+        bad2 += wrong(h)
+    print(bad2)
+    print(junk > 0)
