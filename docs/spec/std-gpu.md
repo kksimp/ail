@@ -979,7 +979,8 @@ rows are a gated product's gate then up rows, `rows` the output's, and each outp
 std.gpu.36 in the same f32 operations (`swiglu_tok_f32`'s bits), written as half precision with `g.oh` (the bits the next
 product's tile would round it to). The `Prefiller` adds the residual of o and down in their products (`AIL_GPU_MX_RES=0` turns
 it off) and makes the SwiGLU of a gated SiLU feed-forward in the gate_up product (`AIL_GPU_MX_GLU=0`), as half precision read
-by the down product with `xh` when that adds its residual (`AIL_GPU_MX_OH=0` keeps f32): the same numbers as the separate
+by the down product with `xh` when that adds its residual, where `AIL_GPU_MX_OH=1` or the gate_up tile is `wm1`
+(`AIL_GPU_MX_OH=0` never; else f32: on an M2 the half output doubled the default tile's gate_up time): the same numbers as the separate
 passes, with three dispatches a layer fewer. tests/cases/std_gpu_gemmf.ail checks every shape and epilogue on Metal,
 tools/gpu/test_gemmx.sh runs the kernel as C++ against a double-precision product and the epilogues' bits against the plain
 kernel followed by the passes, and tools/gpu/layer/mxbench.ail times it against `gemm_u4f`.

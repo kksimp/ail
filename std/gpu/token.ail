@@ -4022,11 +4022,14 @@ fn Prefiller.pass(
             )
             names = tagged(names, jobs.len(), "add+rms+pack")
         gin := if l.pre2 then self.h2 elif c.parallel and l.pre1 then self.h else fin
-        # std.gpu.55: the SwiGLU in gemm_mx's epilogue (Metal), written as half precision when the down product reads it with
-        # `xh`; else in the other tiled products' epilogue, straight into `a`
+        # std.gpu.55: the SwiGLU in gemm_mx's epilogue (Metal), written as half precision (`ah`) when the down product reads it
+        # with `xh`; else in the other tiled products' epilogue, straight into `a`
         down_res := l.post2.is_empty() and rs1 and self.mx_res_ok(l.down, ntok)
         mglu := self.mx_glu_ok(l, ntok)
-        ah := mglu and down_res and (env.get("AIL_GPU_MX_OH") else "") != "0"
+        # the half output only where asked (`AIL_GPU_MX_OH=1`) or with a gate_up tile of one SIMD group along the tokens (`wm1`):
+        # on an M2 it doubled the default tile's gate_up time (2026-12-10)
+        ohk := env.get("AIL_GPU_MX_OH") else ""
+        ah := mglu and down_res and (ohk == "1" or (ohk != "0" and self.mx_shape(l.gu).wm == 1))
         glu := mglu
             or (fglu and l.gated and c.act != 1 and l.gu.rows == 2 * c.ffn and self.epi_ok(l.gu, ntok, 2) and not self.mx_epi_ok(l.gu, ntok))
         if mglu
