@@ -231,7 +231,7 @@ kernel void MF_NAME(
         float b = row_in ? mf_scale(bi[row * groups + g], sfmt) : 0.0f;
 #else
         float kv[16];
-        MF_KWEIGHTS(wp, k0, int(tid) % 2, row_in, kv);
+        MF_KWEIGHTS(wp, k0, int(tid & 1u), row_in, kv);
 #endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int q = 0; q < (MF_BT * MF_BK / 4 + MF_NTHR - 1) / MF_NTHR; q++) {
@@ -356,7 +356,7 @@ kernel void gemm_c16(
             }
         }
 #else
-        MF_KWEIGHTS(wp, k0, int(tid) % 2, row_in, kv);
+        MF_KWEIGHTS(wp, k0, int(tid & 1u), row_in, kv);
 #endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int q = 0; q < MF_BT / 16; q++) {
