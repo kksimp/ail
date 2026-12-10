@@ -1785,6 +1785,28 @@ fn main()
     print(total)
 ```
 
+**native.stack.6** — A list literal (a list made with a constant room) that
+nothing but element reads and writes, header reads and the literal's own pushes
+ever sees may live in the function's frame, header and elements both: it cannot
+be kept past the activation or the loop turn that made it. A list that is
+returned, stored, passed to a function, carried round a loop, or pushed onto
+where it may need more room keeps its heap blocks. The budget is that of
+`native.stack.1`. The value, the traps and their order are those of the heap
+list. `AIL_OPT_OFF=stacklists` turns it off. *(ADR 1558)*
+
+```ail rules=native.stack.6
+fn pair(n int) List[int]
+    [n, n + 1]
+
+fn main()
+    mut total := 0
+    for i in 0..10
+        xs := [i, 2 * i]
+        total += xs[0] + xs[1]
+    kept := pair(total)
+    print(kept)
+```
+
 **native.reuse.2** — Where a list is replaced by a new empty one (`buf = []`)
 and no reference to the old list survives, the old list may be emptied
 instead, under the conditions of native.reuse.1 and when the old list is

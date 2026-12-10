@@ -1,0 +1,201 @@
+## Lists kept in the frame (native.stack.6, #1974). `xs := [i, 2]` read and
+## dropped in the same function costs two heap blocks, a header and an element
+## block. When nothing but element reads and writes, header reads and the
+## literal's own pushes ever sees the list, it cannot outlive the activation
+## (or the loop iteration) that made it, so both blocks go into the frame: the
+## `rt.list_new` or `rt.list_news` call of a constant capacity becomes two
+## `salloc`s, their header words and the three header slots (`len` 0, `cap`,
+## `data`), the same words the runtime writes. The collector scans the frame
+## conservatively, so what the elements point at stays alive while the frame
+## does.
+##
+## Any other use keeps the list on the heap: a return, a jump argument, a
+## store of the list (or of its element address), a runtime or user call, a
+## push that may need room, and an element address (`data`) used other than
+## to load or store an element. The list's `copy`s count as the list. A list
+## that could grow stays on the heap because a grown element block reached
+## from a frame header is scanned whole, past `len`, where a heap header
+## bounds the scan: `tests/stress/gc_churn` marked 30% more when its reused
+## batch list grew from the frame. The budget is the frame words of
+## `native.stack.1` (`STACK_MAX_WORDS`) less those its objects already took:
+## ADR 1450 measured that a larger frame keeps stale pointers alive and costs
+## more than it saves. `AIL_OPT_OFF=stacklists` turns the pass off.
+
+## The header word of a block: kind in the low 16 bits, payload bytes above (native-abi.md §5).
+fn sl_header(kind int, bytes int) int
+    kind + bytes * 65536
+
+## The runtime's kinds of a list object, a scanned element block and a never-scanned one (`rt/native/heap.ail`).
+SL_KIND_LIST := 2
+SL_KIND_LDATA := 3
+SL_KIND_ATOMIC := 11
+
+## Ops that read or write memory at the address of a list's elements (operand 0) and keep nothing.
+fn sl_elem_access(op str) bool
+    op == "ldx"
+        or op == "stx"
+        or op == "load"
+        or op == "store"
+        or op == "vldx"
+        or op == "vstx"
+        or op == "lload"
+        or op == "lbcast16"
+        or op == "lstore"
+
+## Whether operand `j` of `i` may be a frame list: it reads or writes the
+## list's header slots or elements, or pushes onto it where the compiler knows
+## there is room (`imm` 1: a list literal's own pushes, native.bce.6).
+fn sl_list_use(i Inst, j int) bool
+    if j != 0
+        return i.op == "wbar"
+    match i.op
+        "get" | "set" | "len" | "cap" | "load" | "store" | "wbar" => true
+        "call" => is_push_name(i.name) and i.imm == 1
+        _ => false
+
+## Whether operand `j` of `i` may be the element address of a frame list.
+fn sl_data_use(i Inst, j int) bool
+    (j == 0 and sl_elem_access(i.op)) or i.op == "wbar"
+
+## Whether every use of the list `v0`, its `copy`s and their element
+## addresses (`data`, or a load of the header's slot at +16) keeps it in its
+## frame.
+fn sl_stays(f Func, v0 int) bool
+    mut lists := Set[int]()
+    lists.add(v0)
+    mut datas := Set[int]()
+    mut grew := true
+    while grew
+        grew = false
+        for blk in f.blocks
+            for i in blk.insts
+                for j in 0..i.argc()
+                    v := i.arg(j)
+                    if lists.contains(v)
+                        if i.op == "copy"
+                            or (j == 0 and (i.op == "data" or (i.op == "load" and i.imm == 16)))
+                            if i.dst >= 0
+                                dst := i.dst
+                                if i.op == "copy" and not lists.contains(dst)
+                                    lists.add(dst)
+                                    grew = true
+                                elif i.op != "copy" and not datas.contains(dst)
+                                    datas.add(dst)
+                                    grew = true
+                            continue
+                        if not sl_list_use(i, j)
+                            return false
+                    elif datas.contains(v)
+                        if i.op == "copy" and i.dst >= 0
+                            if not datas.contains(i.dst)
+                                datas.add(i.dst)
+                                grew = true
+                            continue
+                        if not sl_data_use(i, j)
+                            return false
+            for v in blk.term.uses()
+                if lists.contains(v) or datas.contains(v)
+                    return false
+    true
+
+## The frame words the objects of `native.stack.1` already take in `f`.
+fn sl_words_used(f Func) int
+    mut words := 0
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "salloc"
+                words += i.imm / 8 + 1
+    words
+
+pub fn stack_lists(mut m Module)
+    if opt_off("stack") or opt_off("stacklists")
+        return
+    for k in 0..m.funcs.len()
+        if m.funcs[k].name.starts_with("rt.")
+            continue
+        mut f := m.funcs[k]
+        if stack_lists_in(mut f)
+            m.funcs[k] = f
+
+## The constant capacity of list maker `i`, or `none`.
+fn sl_capacity(i Inst, consts Map[int, int]) int?
+    if i.op != "call" or i.dst < 0 or i.argc() != 1
+        return none
+    if i.name != "rt.list_new" and i.name != "rt.list_news"
+        return none
+    consts.get(i.arg(0))
+
+fn stack_lists_in(mut f Func) bool
+    mut consts := Map[int, int]()
+    mut found := false
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "const" and i.dst >= 0
+                consts[i.dst] = i.imm
+            elif i.op == "call" and (i.name == "rt.list_new" or i.name == "rt.list_news")
+                found = true
+    if not found
+        return false
+    mut words := sl_words_used(f)
+    mut take := Map[int, int]()
+    for blk in f.blocks
+        for i in blk.insts
+            c := sl_capacity(i, consts) else continue
+            # The header (one word and three slots) and the element block (one word and `c`).
+            need := 4 + 1 + c
+            if c < 0 or words + need > STACK_MAX_WORDS
+                continue
+            if not sl_stays(f, i.dst)
+                continue
+            take[i.dst] = c
+            words += need
+    if take.len() == 0
+        return false
+    for b in 0..f.blocks.len()
+        mut out := List[Inst]()
+        for i in f.blocks[b].insts
+            if i.op != "call" or i.dst < 0
+                out.push(i)
+                continue
+            c := take.get(i.dst) else -1
+            if c < 0
+                out.push(i)
+                continue
+            kind := if i.name == "rt.list_news" then SL_KIND_ATOMIC else SL_KIND_LDATA
+            l := i.dst
+            d := sl_new(mut f, Ty.Int)
+            zero := sl_const(mut f, mut out, 0)
+            room := sl_const(mut f, mut out, c)
+            lh := sl_const(mut f, mut out, sl_header(SL_KIND_LIST, 24))
+            dh := sl_const(mut f, mut out, sl_header(kind, 8 * c))
+            mut sl := inst(l, "salloc", [])
+            sl.imm = 24
+            out.push(sl)
+            sl_store(mut out, l, -8, lh)
+            mut sd := inst(d, "salloc", [])
+            sd.imm = 8 * c
+            out.push(sd)
+            sl_store(mut out, d, -8, dh)
+            sl_store(mut out, l, 0, zero)
+            sl_store(mut out, l, 8, room)
+            sl_store(mut out, l, 16, d)
+        f.blocks[b].insts = out
+    true
+
+fn sl_new(mut f Func, t Ty) int
+    v := f.vals.len()
+    f.vals.push(t)
+    f.names.push("")
+    v
+
+fn sl_const(mut f Func, mut out List[Inst], n int) int
+    v := sl_new(mut f, Ty.Int)
+    mut c := inst(v, "const", [])
+    c.imm = n
+    out.push(c)
+    v
+
+fn sl_store(mut out List[Inst], obj int, off int, v int)
+    mut st := inst(-1, "store", [obj, v])
+    st.imm = off
+    out.push(st)
