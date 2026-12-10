@@ -1,9 +1,10 @@
 ## Times the prefill products of a Qwen-style 1.5B layer (qkv 2048, o 1536, gate_up 17920 rows of 1536 columns, down 1536 of
 ## 8960) on Q4_K weights: `gemm_k_pipeline` (the SIMD-group product, half weights, tile 32) against `gemm_c_pipeline` (16 x 16
-## cooperative matrices, std.gpu.55 and std.gpu.61, kksimp/ail#2508, tiles of 32 and 64), for batches of 128 and 512 tokens,
-## and prints each one's ms and TFLOP/s and the largest difference of the outputs. The weights are made up, so only the time
-## counts. Run: `./ail run tools/gpu/layer/coopbench.ail [REPS]` (Vulkan with `VK_KHR_cooperative_matrix`; `AIL_GPU=vulkan`
-## where a CUDA driver is present).
+## cooperative matrices, std.gpu.55 and std.gpu.61, kksimp/ail#2508, tiles of 32 and 64 tokens by 64 rows, and with the
+## pipelined form 64 by 128 and 128 by 64), for batches of 128 and 512 tokens, and prints each one's ms and TFLOP/s and the
+## largest difference of the outputs. The weights are made up, so only the time counts. Run:
+## `./ail run tools/gpu/layer/coopbench.ail [REPS]` (CUDA from compute capability 7.5, or Vulkan with
+## `VK_KHR_cooperative_matrix`); `AIL_GPU_C16_PIPE=0` times the unpipelined form.
 use std.gpu
 use std.gpu.quant
 use std.env
@@ -52,7 +53,15 @@ fn main() ! gpu.GpuError
     names := ["qkv", "o", "gate_up", "down"]
     shapes := [[2048, 1536], [1536, 1536], [17920, 1536], [1536, 8960]]
     for ntok in [128, 512]
-        mut total := [0.0, 0.0, 0.0]
+        # tokens by rows of each tile; 0 is the SIMD-group product
+        tiles := if quant.c16_pipe() then [
+            [0, 0],
+            [32, 64],
+            [64, 64],
+            [64, 128],
+            [128, 64],
+        ] else [[0, 0], [32, 64], [64, 64]]
+        mut total := [0.0 for _t in tiles]
         for si in 0..shapes.len()
             name := names[si]
             rows := shapes[si][0]
@@ -63,16 +72,17 @@ fn main() ! gpu.GpuError
             bias := dev.buffer(4 * rows)?
             mut outs := List[List[float]]()
             mut line := "{ntok} tokens {name} {rows} x {cols}:"
-            for k in 0..3
-                bt := [32, 32, 64][k]
+            for k in 0..tiles.len()
+                bt := if k == 0 then 32 else tiles[k][0]
+                br := if k == 0 then 64 else tiles[k][1]
                 p := if k == 0 then quant.gemm_k_pipeline(
                     dev,
                     4,
                     32,
                     true,
-                )? else quant.gemm_c_pipeline(dev, 4, bt)?
+                )? else quant.gemm_c_pipeline_br(dev, 4, bt, br)?
                 out := dev.buffer(4 * ntok * rows)?
-                job := quant.gemm_k_job(
+                job := quant.gemm_k_job_br(
                     p,
                     w,
                     x,
@@ -83,6 +93,7 @@ fn main() ! gpu.GpuError
                     ntok,
                     false,
                     bt,
+                    br,
                     rows,
                     0,
                     [],
@@ -90,15 +101,17 @@ fn main() ! gpu.GpuError
                 t := time_jobs(dev, [job], reps)?
                 total[k] = total[k] + t
                 tf := 2.0 * rows.to_float() * cols.to_float() * ntok.to_float() / (t * 1000000000.0)
-                label := if k == 0 then "simdgroup" else "coop{bt}"
+                label := if k == 0 then "simdgroup" else "coop{bt}x{br}"
                 line = "{line} {label} {t:.3} ms ({tf:.2} TFLOP/s)"
                 outs.push(out.read_f32(ntok * rows))
             mut top := 0.0
             mut diff := 0.0
             for i in 0..ntok * rows
                 top = top.max(outs[0][i].abs())
-                diff = diff
-                    .max((outs[1][i] - outs[0][i]).abs())
-                    .max((outs[2][i] - outs[0][i]).abs())
+                for k in 1..tiles.len()
+                    diff = diff.max((outs[k][i] - outs[0][i]).abs())
             print("{line}; largest difference {diff:.3e} of {top:.3e}")
-        print("{ntok} tokens, a layer's products: simdgroup {total[0]:.3} ms, coop32 {total[1]:.3} ms, coop64 {total[2]:.3} ms")
+        mut sum := "{ntok} tokens, a layer's products: simdgroup {total[0]:.3} ms"
+        for k in 1..tiles.len()
+            sum = "{sum}, coop{tiles[k][0]}x{tiles[k][1]} {total[k]:.3} ms"
+        print(sum)
