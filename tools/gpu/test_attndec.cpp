@@ -5,6 +5,10 @@
 // (so every lane of a SIMD group must take the same number of reductions). The caches hold exactly `n` positions and the parts
 // and output start as NaN: under `-fsanitize=address` a read past the caches fails, and every output must be written. Prints the
 // largest error; exit status 1 above the bound.
+// ucontext on macOS needs _XOPEN_SOURCE before any include
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 600
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -40,16 +44,15 @@ typedef V4<half> half4;
 static float4 fma(float4 a, float4 b, float4 c) {
     return float4(std::fma(a.x, b.x, c.x), std::fma(a.y, b.y, c.y), std::fma(a.z, b.z, c.z), std::fma(a.w, b.w, c.w));
 }
-static float4 fma(float4 a, float b, float4 c) { return fma(a, float4(b), c); }
-static float fma(float a, float b, float c) { return std::fma(a, b, c); }
+template <class T> static T clamp(T v, T lo, T hi) { return v < lo ? lo : v > hi ? hi : v; }
 namespace mem_flags { enum { mem_none, mem_threadgroup }; }
 
 // The threads of a threadgroup are fibers on one OS thread (ucontext), switched round-robin at each barrier.
 struct Bar { int size = 0, count = 0, gen = 0; };
-static Bar tgbar, sgbar[8];
-static ucontext_t sched_ctx, fib_ctx[256];
+static Bar tgbar, sgbar[32];
+static ucontext_t sched_ctx, fib_ctx[1024];
 static int cur_fiber, progress;
-static float xs[8][32];
+static float xs[32][32];
 static int my_sg, my_lane;
 static void wait(Bar &b) {
     int g = b.gen;
@@ -76,11 +79,11 @@ static float simd_shuffle_xor(float v, ushort mask) {
 }
 #include "attndec.cpp.h"
 
-#define NT (AD_NSG * 32)
-struct Case { int nkv, n, nc; float qs; };
+#define NT (AD_REP * AD_NSG * 32)
+struct Case { int nkv, n; float qs; };
 
 static bool run_groups(int ngroups, int nt, void (*body)(int g, int tid)) {
-    static std::vector<char> stacks(size_t(256) << 17);
+    static std::vector<char> stacks(size_t(1024) << 17);
     static void (*B)(int, int);
     static int G;
     static std::vector<bool> *donep;
@@ -88,7 +91,7 @@ static bool run_groups(int ngroups, int nt, void (*body)(int g, int tid)) {
     for (int g = 0; g < ngroups; g++) {
         G = g;
         tgbar = Bar{nt};
-        for (int s = 0; s < 8; s++) sgbar[s] = Bar{32};
+        for (int s = 0; s < 32; s++) sgbar[s] = Bar{32};
         std::vector<bool> done(nt, false);
         donep = &done;
         for (int tid = 0; tid < nt; tid++) {
@@ -125,6 +128,7 @@ static bool run_groups(int ngroups, int nt, void (*body)(int g, int tid)) {
 }
 
 static struct Launch { const Case *cs; float *q; half4 *k, *v; float *p; void *o; int posb[2], sb; } L;
+static int launched;
 
 static int run(const Case &cs, std::mt19937 &rng, double &worst) {
     const int D = AD_HD;
@@ -138,7 +142,7 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst) {
         kc[e] = half(un(rng));
         vc[e] = half(un(rng));
     }
-    std::vector<float> part(size_t(nh) * cs.nc * (D + 4), NAN);
+    std::vector<float> part(size_t(nh) * AD_NC * (D + 4), NAN);
 #if AD_OUTH
     std::vector<half> out(size_t(nh) * D, half(NAN));
 #else
@@ -146,14 +150,14 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst) {
 #endif
     float scale = 1.0f / std::sqrt(float(D));
     L = {&cs, qkv.data(), (half4 *)kc.data(), (half4 *)vc.data(), part.data(), out.data(), {cs.n - 1, cs.n}, as_type<int>(scale)};
-    bool ok = run_groups(cs.nkv * cs.nc, NT, [](int g, int tid) {
-        attn_dec(L.q, L.k, L.v, L.p, L.posb, L.cs->nkv, L.cs->nc, L.sb, uint(g), uint(tid), uint(tid / 32), uint(tid % 32));
+    bool ok = run_groups(cs.nkv * AD_NC, NT, [](int g, int tid) {
+        attn_dec(L.q, L.k, L.v, L.p, L.posb, L.cs->nkv, L.sb, uint(g), uint(tid), uint(tid / 32), uint(tid % 32));
     });
     ok = ok && run_groups(nh, AD_H4, [](int g, int tid) {
 #if AD_OUTH
-        attn_dec_merge(L.p, (half4 *)L.o, L.cs->nc, uint(g), uint(tid));
+        attn_dec_merge(L.p, (half4 *)L.o, L.posb, uint(g), uint(tid));
 #else
-        attn_dec_merge(L.p, (float4 *)L.o, L.cs->nc, uint(g), uint(tid));
+        attn_dec_merge(L.p, (float4 *)L.o, L.posb, uint(g), uint(tid));
 #endif
     });
     if (!ok) return 1 << 20;
@@ -194,24 +198,24 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst) {
 
 int main(int argc, char **argv) {
     std::mt19937 rng(2026);
-    // nkv, n, nc, query scale (8: peaked softmax); the token's own position is `n - 1`
-    std::vector<Case> cases = {{1, 1, 1, 1.0f}, {2, 1, 32, 1.0f},  {2, 7, 32, 8.0f},   {2, 100, 32, 1.0f}, {1, 100, 3, 8.0f},
-                               {2, 333, 7, 8.0f}, {2, 640, 32, 1.0f}, {1, 1000, 32, 8.0f}, {2, 2047, 32, 1.0f}};
+    // nkv, n, query scale (8: peaked softmax); the token's own position is `n - 1`
+    std::vector<Case> cases = {{1, 1, 1.0f},   {2, 1, 1.0f},   {2, 7, 8.0f},    {2, 100, 1.0f},  {1, 100, 8.0f},
+                               {2, 333, 8.0f}, {2, 640, 1.0f}, {1, 1000, 8.0f}, {2, 2047, 1.0f}};
     bool quick = argc > 1 && strcmp(argv[1], "quick") == 0;
     if (!quick) {
-        cases.push_back({2, 4000, 32, 8.0f});
-        cases.push_back({1, 4096, 16, 1.0f});
-        cases.push_back({1, 8000, 64, 8.0f});
-        cases.push_back({2, 8000, 32, 1.0f});
+        cases.push_back({2, 4000, 8.0f});
+        cases.push_back({1, 4096, 1.0f});
+        cases.push_back({1, 8000, 8.0f});
+        cases.push_back({2, 8000, 1.0f});
     }
     int bad = 0;
     double worst = 0.0;
     for (const Case &cs : cases) {
         int b = run(cs, rng, worst);
-        if (b) printf("attn dec: nkv %d n %d nc %d qs %g: %d wrong\n", cs.nkv, cs.n, cs.nc, cs.qs, b);
+        if (b) printf("attn dec: nkv %d n %d qs %g: %d wrong\n", cs.nkv, cs.n, cs.qs, b);
         bad += b;
     }
-    printf("attn dec HD %d REP %d NSG %d U %d OUTH %d: %s, largest error %.3g\n", AD_HD, AD_REP, AD_NSG, AD_U, AD_OUTH,
-           bad ? "FAIL" : "ok", worst);
+    printf("attn dec HD %d REP %d NSG %d U %d NC %d MINR %d OUTH %d: %s, largest error %.3g\n", AD_HD, AD_REP, AD_NSG, AD_U,
+           AD_NC, AD_MINR, AD_OUTH, bad ? "FAIL" : "ok", worst);
     return bad ? 1 : 0;
 }
