@@ -5,7 +5,7 @@
 ## type.bytes.33): `vec_mq4k_mmx` lays a call's `block_i8` activations out once as `smmla` operands, and `vec_mq4k_mm`
 ## gives the 64-bit `sumi` and `summs` of `vec_mq4k` for every row, super-block and lane from that layout. The integers
 ## are those of `vec_mq4k_dp` (exact in 32 bits), so the fold after them (`vec_fold_q4kk`) gives the same floats.
-## `vec_mq4k_xs` and `vec_mq4k_d2` are the `sdot` form for cores without FEAT_I8MM (or `AIL_Q4K_MM=0`): two rows an
+## `vec_mq4k_xs` and `vec_mq4k_d2` are the `sdot` form (the default; `smmla` with `AIL_Q4K_MM=1`): two rows an
 ## activation load, `summs` from each token's sub-block sums. Assembled on ARM64 (compiler/a64/kernels_mq4kmm.ail,
 ## compiler/a64/kernels_mq4kd2.ail); these bodies are their definitions. `rows_q4k_lanes` picks them by `mq4k_mode`.
 ##
@@ -89,10 +89,11 @@ fn vec_mq4k_xs(x int, xs int, nb int, tw int)
 fn vec_mq4k_d2(p int, x int, xs int, d int, nb int, rows int, tw int)
     bmq_ref4k(p, x, d, nb, rows, tw)
 
-## Which kernels `rows_q4k_lanes` takes on ARM64 for one-plane and three-plane blocks: 1 the `smmla` ones (`mm_ok`: FEAT_I8MM,
-## not `AIL_I8MM=0`; and not `AIL_Q4K_MM=0`), 2 the two-row `sdot` ones (`dp_ok`), 0 `vec_mq4k_dp` (`AIL_CPU_GEMM=0`, the
-## switch of the fused x86-64 kernels, or no dot product). Bits 10 and 11 of `DOTPROD_OK` (bdp.ail) keep the answer of
-## `AIL_Q4K_MM`: 0 not asked yet, 1 on, 2 off.
+## Which kernels `rows_q4k_lanes` takes on ARM64 for one-plane and three-plane blocks: 2 the two-row `sdot` ones (`dp_ok`;
+## the default: 2 to 4% faster than `smmla` on an M2, the same end to end), 1 the `smmla` ones where FEAT_I8MM is
+## (`mm_ok`, not `AIL_I8MM=0`) and the environment has `AIL_Q4K_MM=1`, 0 `vec_mq4k_dp` (`AIL_CPU_GEMM=0`, the switch of
+## the fused x86-64 kernels, or no dot product). Bits 10 and 11 of `DOTPROD_OK` (bdp.ail) keep the answer of
+## `AIL_Q4K_MM`: 0 not asked yet, 1 `smmla`, 2 not.
 fn mq4k_mode() int
     t := target()
     if not (t == 1 or t == 2) or not dp_ok() or dp_z() or not rq4k_on()
@@ -103,7 +104,7 @@ fn mq4k_mode() int
     mut v := load64(p).shr(10).bit_and(3)
     if v == 0
         e := env_raw("AIL_Q4K_MM")
-        off := str_addr(e) != 0 and load64(str_addr(e)) == 1 and load8(str_addr(e) + 16) == 48
-        v = if off then 2 else 1
+        on := str_addr(e) != 0 and load64(str_addr(e)) == 1 and load8(str_addr(e) + 16) == 49
+        v = if on then 1 else 2
         store64(p, load64(p).bit_and(-3073).bit_or(v.shl(10)))
     if v == 1 then 1 else 2
