@@ -40,6 +40,15 @@ using namespace metal;
 #define MF_SGT (MF_BT / (8 * MF_NT))
 #define MF_SGR (MF_BR / (8 * (MF_NSG / MF_NT)))
 #define MF_LD (MF_BK + 8)
+// log2 of the float4s of a token's step (`MF_BK / 4`): the activations' loads index by shifts and masks, as a signed division
+// by a constant is a whole division sequence in the translated kernels
+#if MF_BK == 128
+#define MF_XSH 5
+#elif MF_BK == 64
+#define MF_XSH 4
+#else
+#define MF_XSH 3
+#endif
 // threads a row and bytes of weights a thread loads each step
 #define MF_TPR (MF_NTHR / MF_BR)
 #define MF_WB (MF_BK / 2 / MF_TPR)
@@ -211,8 +220,8 @@ kernel void MF_NAME(
         float4 u[(MF_BT * MF_BK / 4 + MF_NTHR - 1) / MF_NTHR];
         for (int q = 0; q < (MF_BT * MF_BK / 4 + MF_NTHR - 1) / MF_NTHR; q++) {
             int e = int(tid) + MF_NTHR * q;
-            int t = t0 + e / (MF_BK / 4);
-            u[q] = e < MF_BT * MF_BK / 4 && t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + e % (MF_BK / 4) * 4)) : float4(0.0f);
+            int t = t0 + int(uint(e) >> MF_XSH);
+            u[q] = e < MF_BT * MF_BK / 4 && t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + int(uint(e) & uint(MF_BK / 4 - 1)) * 4)) : float4(0.0f);
         }
 #if MF_FMT == 0
         uint wv[MF_WB / 4];
@@ -227,7 +236,7 @@ kernel void MF_NAME(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int q = 0; q < (MF_BT * MF_BK / 4 + MF_NTHR - 1) / MF_NTHR; q++) {
             int e = int(tid) + MF_NTHR * q;
-            if (e < MF_BT * MF_BK / 4) *(threadgroup MF_XT4 *)(xs + e / (MF_BK / 4) * MF_LD + e % (MF_BK / 4) * 4) = MF_XT4(u[q]);
+            if (e < MF_BT * MF_BK / 4) *(threadgroup MF_XT4 *)(xs + int(uint(e) >> MF_XSH) * MF_LD + int(uint(e) & uint(MF_BK / 4 - 1)) * 4) = MF_XT4(u[q]);
         }
         threadgroup MF_WT *wr = ws + lr * MF_LD + 2 * lb;
 #if MF_FMT != 0
@@ -328,9 +337,9 @@ kernel void gemm_c16(
     for (int k0 = 0; k0 < cols; k0 += 32) {
         float4 u[MF_BT / 16];
         for (int q = 0; q < MF_BT / 16; q++) {
-            int e = int(tid) + 128 * q;
-            int t = t0 + e / 8;
-            u[q] = t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + e % 8 * 4)) : float4(0.0f);
+            uint e = tid + 128u * uint(q);
+            int t = t0 + int(e >> 3);
+            u[q] = t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + int(e & 7u) * 4)) : float4(0.0f);
         }
         float kv[16];
 #if MF_FMT == 0
@@ -351,8 +360,8 @@ kernel void gemm_c16(
 #endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int q = 0; q < MF_BT / 16; q++) {
-            int e = int(tid) + 128 * q;
-            int at = e / 8 * MC_LD + e % 8 * 4;
+            uint e = tid + 128u * uint(q);
+            int at = int(e >> 3) * MC_LD + int(e & 7u) * 4;
             xs[at] = half(u[q].x);
             xs[at + 1] = half(u[q].y);
             xs[at + 2] = half(u[q].z);
