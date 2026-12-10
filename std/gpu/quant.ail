@@ -835,7 +835,7 @@ pub fn gemm_c_pipeline(dev gpu.Device, fmt int, bt int) gpu.Pipeline ! gpu.GpuEr
 ## before this step's products; `xh`: `x` is half precision in device memory (2 bytes a number, the benchmark's).
 pub struct GemmX
     pub bm int = 32
-    pub bn int = 32
+    pub bn int = 64
     pub bk int = 32
     pub hmma bool = false
     pub xf bool = false
@@ -844,13 +844,14 @@ pub struct GemmX
     pub pf bool = true
     pub xh bool = false
 
-## The `GemmX` of `AIL_GPU_GEMM_MX`: "BM BN BK" then any of the words hmma, xf, sgl, db, nopf (unset: MLX's 32 32 32).
+## The `GemmX` of `AIL_GPU_GEMM_MX`: "BM BN BK" then any of the words hmma, xf, sgl, db, nopf (unset: 32 64 32, the M2's
+## fastest: 1.21x the u4f product at 512 tokens; MLX's own 32 32 32 1.10x).
 pub fn gemm_x_knob() GemmX
     words := (env.get("AIL_GPU_GEMM_MX") else "").split(" ")
     mut g := GemmX()
     if words.len() >= 3
         g.bm = words[0].to_int() else 32
-        g.bn = words[1].to_int() else 32
+        g.bn = words[1].to_int() else 64
         g.bk = words[2].to_int() else 32
     for wd in words
         if wd == "hmma"

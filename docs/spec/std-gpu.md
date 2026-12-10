@@ -903,10 +903,10 @@ product in the tile shape of MLX's own quantized product (`tools/gpu/msl/gemmx.h
 (`hmma`: half fragments, else float; `sgl`: `simdgroup_load`; `xf`: an f32 activations' tile; `db`: two sets of tiles, one
 barrier a step; `pf`: the next step's loads before the products; `xh`: half activations in device memory), the results
 stored from the fragments to `out` as `gemm_f_job_shape`; the tiles must fit 32 KiB, any other shape traps. Its error is
-`gemm_f_pipeline(dev, bt, true, true)`'s (`gemm_f_pipeline(dev, bt, true, false)`'s with `xf` or `xh`). On Metal with
-`AIL_GPU_GEMM_KERNEL=mlx` a `Prefiller` whose weights' tile is half precision runs its MLX products of more than 16 tokens
+`gemm_f_pipeline(dev, bt, true, true)`'s (`gemm_f_pipeline(dev, bt, true, false)`'s with `xf` or `xh`). On Metal (unless
+`AIL_GPU_GEMM_KERNEL=u4f`) a `Prefiller` whose weights' tile is half precision runs its MLX products of more than 16 tokens
 this way, the shape from `AIL_GPU_GEMM_MX` ("BM BN BK" then any of hmma, xf, sgl, db, nopf; `quant.gemm_x_knob()`, named
-by `GemmX.name()`; default 32 32 32). tests/cases/std_gpu_gemmf.ail checks every shape on Metal, tools/gpu/test_gemmx.sh
+by `GemmX.name()`; default 32 64 32, the M2's fastest). tests/cases/std_gpu_gemmf.ail checks every shape on Metal, tools/gpu/test_gemmx.sh
 runs the kernel as C++ against a double-precision product, and tools/gpu/layer/mxbench.ail times it against `gemm_u4f`.
 *(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
 
