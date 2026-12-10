@@ -40,6 +40,9 @@ new += 'GEMVST_MSL := "' + lit(read("gemvst.h")) + '"\n'
 # the flash attention of prefill (std.gpu.55): flash.h alone, its head dimension and block set by the defines in front (public:
 # tests/cases/std_gpu_flash.ail translates it on every host)
 new += 'pub FLASH_MSL := "' + lit(read("flash.h")) + '"\n'
+# the flash attention of prefill on 16 x 16 cooperative matrices (std.gpu.55, std.gpu.61; Vulkan and CUDA): flashtc.h alone,
+# its head dimension set by the define in front (public: tests/cases/std_gpu_flashtc.ail translates it)
+new += 'pub FLASHTC_MSL := "' + lit(read("flashtc.h")) + '"\n'
 if "--check" in sys.argv:
     if new != cur:
         print("std/gpu/quant.ail is out of date: run tools/gpu/gen_quant_msl.py")

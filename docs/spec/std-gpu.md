@@ -875,7 +875,16 @@ split in up to `ceil((pos0 + ntok) / 512)` parts of whole blocks, added by `attn
 `AIL_GPU_FLASH_PARTS=N` set the block and the parts). The order of its sums differs from `attn_two_tok`'s; against the exact
 attention of the same f32 queries and half keys and values each output is within `2e-5` with correctly rounded `exp`
 (tools/gpu/test_flash.sh runs the kernel as C++) and `1e-4` on a GPU (tests/cases/std_gpu_flash.ail, which also translates
-it to SPIR-V and PTX on every host). The chosen tokens are those
+it to SPIR-V and PTX on every host). Where `dev.coop_matrix()` holds and `hd` is a multiple of 16 (at most 128), such a batch
+takes the cooperative flash attention instead (`AIL_GPU_FLASH_TC=0` keeps `attn_flash_tok`): `quant.attn_flash_tc_pipeline(dev,
+hd)` (`tools/gpu/msl/flashtc.h`, the same buffers, constants and parts) makes, for a threadgroup of 4 SIMD groups, 64 rows of
+one key head (row `r` token `r / rep` of query head `kvh * rep + r % rep`, so a group's heads share every key and value read),
+the keys and values of each block of 64 positions copied to threadgroup memory (zeros past the last position read), the scores
+and the weights times the values with 16 x 16 cooperative matrices (the queries and weights rounded to half, half keys and
+values, f32 sums) and the same online softmax in f32 (`exp2`, two lanes a row), the sums so far rescaled element by element by
+a matrix of each row's factor; blocks past the threadgroup's last token are skipped, and the parts are whole blocks. Each output
+is within `2e-3` of the exact attention of the half-rounded queries (tests/cases/std_gpu_flashtc.ail, which also translates it
+for sm_75 and sm_86 on every host); rounding the queries to half moves an output by about `1e-3` of the values. The chosen tokens are those
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
 precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both
 float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps and batches of 2, 4 and 8
@@ -1008,7 +1017,8 @@ shape), so decode steps and short passes taken in turn each replay their own. A 
 before it (the argument blocks and buffer writes go on the legacy stream; `AIL_GPU_CU_ORDER=0` drops the wait, for timing).
 Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`, or
 `ptx.from_spirv_for(words, cc)` for the device's compute capability, which picks its tensor-core instructions) into PTX that
-the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
+the driver compiles (a subgroup's barrier, `simdgroup_barrier`, is the warp's `bar.warp.sync`; any other `bar.sync`), so
+`u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
 sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
 no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
@@ -1116,7 +1126,8 @@ tests/cases/std_gpu_gemmk.ail checks the K-quant product, exact in every form (k
 On Vulkan and CUDA the subset also has 16 x 16 cooperative matrices at subgroup scope
 (`SPV_KHR_cooperative_matrix`): `coop_half16x16_a`, `coop_half16x16_b` and `coop_float16x16_acc`, `coop_float16x16_acc(v)`,
 `coop_load(m, p, stride, col_major)` and `coop_store(m, p, stride, col_major)` through a pointer into a `threadgroup` array of
-the matrix's component type (`col_major` a constant), and `coop_multiply_accumulate(d, a, b, c)`; a kernel with them is
+the matrix's component type (`col_major` a constant), `coop_multiply_accumulate(d, a, b, c)`, and `a + b`, `a - b`, `a * b` of
+two `float` accumulators, element by element (both hold each element in the same lane); a kernel with them is
 `Kernel.coop`, never written for Metal, and runs only where `dev.coop_matrix()` is true: a CUDA device of compute
 capability 7.5 or more (`AIL_GPU_CUDA_COOP=0` turns it off), or a Vulkan device listing
 `VK_KHR_cooperative_matrix` with its `cooperativeMatrix` feature, half numbers and subgroups of 32, where `open` enabled

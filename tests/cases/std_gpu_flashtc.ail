@@ -1,0 +1,166 @@
+## std.gpu.55, std.gpu.61: the flash attention of prefill on 16 x 16 cooperative matrices (`quant.attn_flash_tc_pipeline`,
+## `tools/gpu/msl/flashtc.h`). On every host its MSL translates to SPIR-V and to PTX for sm_75 (two m16n8k8 a product) and
+## sm_86 (one m16n8k16) for three head dimensions, with the products, `ldmatrix` loads and warp barriers counted; on a device
+## with cooperative matrices, batches at several positions (rows not a multiple of 64, positions past 2,048), with one part
+## and with several added by `attn_merge_tok`, are within `2e-3` of the attention computed here (the queries and keys are
+## exact in half precision; the weights are rounded to half, about `5e-4` of the values). Prints `gpu flashtc ok` on every host.
+use std.gpu
+use std.gpu.decode
+use std.gpu.msl
+use std.gpu.ptx
+use std.gpu.quant
+
+## The half-precision bits of `x`, a normal number with at most 11 significant bits or zero.
+fn half_bits(x float) int
+    if x == 0.0
+        return 0
+    mut a := x.abs()
+    mut e := 15
+    while a >= 2.0
+        a = a / 2.0
+        e += 1
+    while a < 1.0
+        a = a * 2.0
+        e -= 1
+    (if x < 0.0 then 0x8000 else 0) + e * 1024 + ((a - 1.0) * 1024.0).to_int()
+
+## A key or value of the test: a multiple of 1/16 in [-0.5, 0.5], exact in half precision.
+fn kv(i int, salt int) float
+    ((i * 37 + salt * 11) % 17 - 8).to_float() / 16.0
+
+fn halves(xs List[float]) bytes
+    mut out := List[u8]()
+    for x in xs
+        b := half_bits(x)
+        out.push((b % 256).to_u8())
+        out.push((b / 256).to_u8())
+    bytes.from_list(out)
+
+## `b` with every half from number `from` on set to a quiet NaN (a stale cache row past the batch's last position).
+fn stale(b bytes, from int) bytes
+    mut out := b.to_list()
+    for i in from..out.len() / 2
+        out[2 * i] = 0.to_u8()
+        out[2 * i + 1] = 0x7E.to_u8()
+    bytes.from_list(out)
+
+## The largest difference of one batch's cooperative flash attention from the attention computed here (positions past the
+## batch's last hold a stale non-finite half, which the kernel must never read).
+fn case(dev gpu.Device, hd int, nkv int, rep int, pos0 int, ntok int, nc int) float ! gpu.GpuError
+    nh := nkv * rep
+    full := pos0 + ntok
+    cap := (full + 63) / 64 * 64 + 64
+    stride := nh * hd + 2 * nkv * hd
+    q := [((i * 29 + 3) % 23 - 11).to_float() / 8.0 for i in 0..ntok * stride]
+    ks := [if i < full * nkv * hd then kv(i, 1) else 0.0 for i in 0..cap * nkv * hd]
+    vs := [if i < full * nkv * hd then kv(i, 2) else 0.0 for i in 0..cap * nkv * hd]
+    qb := dev.buffer(4 * ntok * stride)?
+    qb.write_f32(q)
+    kc := dev.upload(stale(halves(ks), full * nkv * hd))?
+    vc := dev.upload(stale(halves(vs), full * nkv * hd))?
+    out := dev.buffer(4 * ntok * nh * hd)?
+    part := dev.buffer(4 * ntok * nh * nc * (hd + 4))?
+    span := ((full + nc - 1) / nc + 63) / 64 * 64
+    assert((full + span - 1) / span == nc, "std.gpu.55: {nc} parts of whole blocks")
+    tgs := nkv * ((ntok * rep + 63) / 64)
+    scale := 1.0 / hd.to_float().sqrt()
+    sb := decode.f32_bits(scale.to_f32())
+    p := quant.attn_flash_tc_pipeline(dev, hd)?
+    mut jobs := [gpu.Job(
+        p: p,
+        bufs: [qb, kc, vc, out, part],
+        consts: [pos0, ntok, nkv, rep, sb, stride, nc, span],
+        n: tgs * nc * 128,
+        tg: 128,
+    )]
+    if nc > 1
+        jobs.push(gpu.Job(
+            p: quant.gemv_entry_pipeline(dev, "attn_merge_tok", 1, 1, 1)?,
+            bufs: [part, out],
+            consts: [hd, nc],
+            n: ntok * nh * 32,
+            tg: 32,
+        ))
+    dev.run_all(jobs)?
+    got := out.read_f32(ntok * nh * hd)
+    mut worst := 0.0
+    for t in 0..ntok
+        n := pos0 + t + 1
+        for h in 0..nh
+            kvh := h / rep
+            mut s := List[float]()
+            mut mx := -1.0e30
+            for pp in 0..n
+                mut d := 0.0
+                for e in 0..hd
+                    d += q[t * stride + h * hd + e] * ks[(pp * nkv + kvh) * hd + e]
+                s.push(d * scale)
+                mx = mx.max(d * scale)
+            mut tot := 0.0
+            for pp in 0..n
+                s[pp] = (s[pp] - mx).exp()
+                tot += s[pp]
+            for e in 0..hd
+                mut o := 0.0
+                for pp in 0..n
+                    o += s[pp] * vs[(pp * nkv + kvh) * hd + e]
+                worst = worst.max((got[(t * nh + h) * hd + e] - o / tot).abs())
+    worst
+
+## How many times `pat` occurs in `text`.
+fn count(text str, pat str) int
+    text.split(pat).len() - 1
+
+fn main() ! gpu.GpuError
+    for hd in [32, 64, 128]
+        lib := msl.compile("#define FT_D {hd}\n{quant.FLASHTC_MSL}") else e
+            assert(false, "{e.why}")
+            return
+        k := lib.kernel("attn_flash_tc") else e
+            assert(false, "{e.why}")
+            return
+        assert(
+            k.nbufs == 5 and k.nconsts == 8 and k.coop,
+            "attn_flash_tc: 5 buffers, 8 constants, cooperative matrices",
+        )
+        # a block of 64 positions: 4 x hd / 16 products for the scores and as many for the values, each of two 8-column halves;
+        # `ldmatrix` loads: the queries once, the keys and values 4 x hd / 16, the weights 4
+        mmas := 8 * hd / 16
+        for cc in [75, 86]
+            text := ptx.from_spirv_for(k.words, cc) else e
+                assert(false, "{e.why}")
+                ""
+            per := if cc >= 80 then 2 else 4
+            assert(
+                count(text, "mma.sync.aligned.") == per * mmas,
+                "attn_flash_tc hd {hd} sm_{cc}: {per * mmas} mma",
+            )
+            assert(
+                count(text, "ldmatrix.sync.aligned.m8n8.x4") == 9 * hd / 16 + 4,
+                "attn_flash_tc hd {hd}: ldmatrix",
+            )
+            assert(
+                count(text, "bar.warp.sync") > 0,
+                "attn_flash_tc: SIMD-group barriers are the warp's",
+            )
+    dev := gpu.open() else
+        print("gpu flashtc ok")
+        return
+    if not dev.coop_matrix()
+        print("gpu flashtc ok")
+        return
+    for c in [
+        [64, 2, 3, 0, 21, 1],
+        [64, 2, 3, 37, 45, 1],
+        [128, 2, 6, 300, 64, 1],
+        [128, 2, 6, 300, 64, 3],
+        [32, 1, 2, 2040, 17, 5],
+        [128, 2, 6, 2100, 70, 1],
+        [64, 4, 1, 5, 3, 1],
+    ]
+        err := case(dev, c[0], c[1], c[2], c[3], c[4], c[5])?
+        assert(
+            err <= 0.002,
+            "cooperative flash attention hd {c[0]} nkv {c[1]} rep {c[2]} pos0 {c[3]} ntok {c[4]} nc {c[5]}: off by {err}",
+        )
+    print("gpu flashtc ok")

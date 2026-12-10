@@ -2586,6 +2586,8 @@ fn Prefiller.attn_jobs(
     c := self.dec.cfg
     stride := c.nh * c.hd + 2 * c.nkv * c.hd
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    if not tree and self.flash_tc_ok(pos0, ntok)
+        return self.attn_flash_tc_jobs(kc, vc, pos0, ntok)
     if not tree and self.flash_ok(pos0, ntok)
         return self.attn_flash_jobs(kc, vc, pos0, ntok)
     if pos0 + ntok > ATTN_TWO_MAX and self.tree_ok(pos0, ntok)
@@ -2694,12 +2696,80 @@ fn Prefiller.attn_flash_jobs(
         ))
     jobs
 
+## Whether a batch takes the flash attention on 16 x 16 cooperative matrices (std.gpu.55, std.gpu.61): where `flash_ok` holds,
+## the device has them (`coop_matrix()`: Vulkan with `VK_KHR_cooperative_matrix`, CUDA from sm_75) and `hd` is a multiple of 16
+## up to 128, unless `AIL_GPU_FLASH_TC=0`.
+fn Prefiller.flash_tc_ok(self, pos0 int, ntok int) bool
+    hd := self.dec.cfg.hd
+    if (env.get("AIL_GPU_FLASH_TC") else "") == "0" or hd % 16 != 0 or hd > 128
+        return false
+    self.flash_ok(pos0, ntok) and self.dec.dev.coop_matrix()
+
+## The flash attention of a batch on cooperative matrices (std.gpu.55, std.gpu.61): `attn_flash_tc` (`tools/gpu/msl/flashtc.h`),
+## a threadgroup for each 64 rows of a key head (a row a token and query head of its group, so the group's heads share each key
+## and value read), streaming blocks of 64 positions. The parts as `attn_flash_jobs` (`FLASH_PART`, `AIL_GPU_FLASH_PARTS`), each
+## a whole number of blocks, added by `attn_merge_tok`, aiming at `FLASH_TC_TGS` threadgroups (`AIL_GPU_FLASH_TC_TGS=N`).
+fn Prefiller.attn_flash_tc_jobs(
+    mut self,
+    kc gpu.Buffer,
+    vc gpu.Buffer,
+    pos0 int,
+    ntok int,
+) List[gpu.Job] ! gpu.GpuError
+    c := self.dec.cfg
+    stride := c.nh * c.hd + 2 * c.nkv * c.hd
+    sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    rep := c.nh / c.nkv
+    tgs := c.nkv * ((ntok * rep + 63) / 64)
+    n := pos0 + ntok
+    knob := (env.get("AIL_GPU_FLASH_PARTS") else "0").to_int() else 0
+    aim := (env.get("AIL_GPU_FLASH_TC_TGS") else "0").to_int() else 0
+    goal := if aim > 0 then aim else FLASH_TC_TGS
+    mut want := if knob > 0 then knob else ((goal + tgs - 1) / tgs).min((n + FLASH_PART - 1) / FLASH_PART)
+    # the parts fit the scratch (`ntok * nh` heads of `nc * (hd + 4)` floats) and hold one block at least
+    room := self.nmax * (c.maxn + c.hd * ((c.maxn + 15) / 16)) / (ntok * (c.hd + 4))
+    want = want.min(room).min((n + 63) / 64).max(1)
+    span := ((n + want - 1) / want + 63) / 64 * 64
+    nc := (n + span - 1) / span
+    key := "attn flashtc {c.hd}"
+    if not self.pipes.m.contains(key)
+        self.pipes.m[key] = quant.attn_flash_tc_pipeline(self.dec.dev, c.hd)?
+    mut jobs := [gpu.Job(
+        p: self.pipes.m[key],
+        bufs: [self.qkv, kc, vc, self.att, self.scratch],
+        consts: [pos0, ntok, c.nkv, rep, sb, stride, nc, span],
+        n: tgs * nc * 128,
+        tg: 128,
+    )]
+    if nc > 1
+        if not self.pipes.m.contains("attn_merge_tok")
+            self.pipes.m["attn_merge_tok"] = quant.gemv_entry_pipeline(
+                self.dec.dev,
+                "attn_merge_tok",
+                1,
+                1,
+                1,
+            )?
+        jobs.push(gpu.Job(
+            p: self.pipes.m["attn_merge_tok"],
+            bufs: [self.scratch, self.att],
+            consts: [c.hd, nc],
+            n: ntok * c.nh * 32,
+            tg: 32,
+        ))
+    jobs
+
 ## The SIMD groups of a threadgroup of the flash attention (std.gpu.55).
 FLASH_NSG := 4
 
 ## The threadgroups the flash attention aims for before it splits the positions (std.gpu.55): a few for each core of the M2's
 ## 10 and enough for a larger GPU's.
 FLASH_TGS := 96
+
+## The threadgroups the cooperative flash attention aims for before it splits the positions (std.gpu.55): about four rounds of
+## two threadgroups (48 KB of threadgroup memory each) on each of a 46-core GPU's cores, so the last round's long threadgroups
+## do not leave most cores idle.
+FLASH_TC_TGS := 368
 
 ## The fewest positions of a part of the flash attention (std.gpu.55).
 FLASH_PART := 512

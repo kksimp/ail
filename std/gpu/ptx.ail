@@ -667,7 +667,12 @@ fn Tx.inst(mut self, at int, op int, n int)
         self.store(at)
         return
     if op == 224
-        self.emit("bar.sync 0;")
+        # OpControlBarrier: a subgroup's (execution scope 3, `simdgroup_barrier`) is the warp's, with its memory ordering
+        # among the warp's lanes; any other the block's
+        if (self.consts.get(self.arg(at, 0)) else 2) == 3
+            self.emit("bar.warp.sync -1;")
+        else
+            self.emit("bar.sync 0;")
         return
     if op == OP_COOP_STORE
         self.coop_move(at, false)
