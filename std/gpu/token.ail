@@ -2586,6 +2586,8 @@ fn Prefiller.attn_jobs(
     c := self.dec.cfg
     stride := c.nh * c.hd + 2 * c.nkv * c.hd
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    if not tree and self.fmx_ok(pos0, ntok)
+        return self.attn_fmx_jobs(kc, vc, pos0, ntok)
     if not tree and self.flash_ok(pos0, ntok)
         return self.attn_flash_jobs(kc, vc, pos0, ntok)
     if pos0 + ntok > ATTN_TWO_MAX and self.tree_ok(pos0, ntok)
@@ -2694,6 +2696,70 @@ fn Prefiller.attn_flash_jobs(
         ))
     jobs
 
+## Whether a batch takes the MLX-shaped flash attention (std.gpu.55, `attn_fmx_jobs`): on Metal where `flash_ok`'s conditions
+## hold but the cache bound (it reads no position past the batch's last), unless `AIL_GPU_FLASH_MX=0` or `AIL_GPU_FLASH=0`.
+fn Prefiller.fmx_ok(self, pos0 int, ntok int) bool
+    d := self.dec.dev
+    if d.spirv() or not d.msl_simd() or not quant.flash_mx_on()
+        return false
+    if (env.get("AIL_GPU_FLASH") else "") == "0" or not self.tree_ok(pos0, ntok)
+        return false
+    self.dec.cfg.hd % 8 == 0
+
+## The flash attention of a batch in MLX's shape (std.gpu.55): `attn_flash_mx` (`tools/gpu/msl/flashmx.h`, shape
+## `AIL_GPU_FLASH_MX`), one job for the whole batch, a threadgroup for each block of (token, query head) rows of a key head, the
+## last tokens first. Where the batch has fewer than `FLASH_TGS` threadgroups its positions are split in `nc` parts (each at least
+## `FLASH_PART` positions; `AIL_GPU_FLASH_PARTS=N` sets N, as many as the scratch holds), added by `attn_merge_tok`.
+fn Prefiller.attn_fmx_jobs(
+    mut self,
+    kc gpu.Buffer,
+    vc gpu.Buffer,
+    pos0 int,
+    ntok int,
+) List[gpu.Job] ! gpu.GpuError
+    c := self.dec.cfg
+    f := quant.flash_mx_knob()
+    bk := f.block(c.hd)
+    stride := c.nh * c.hd + 2 * c.nkv * c.hd
+    sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    rep := c.nh / c.nkv
+    n := pos0 + ntok
+    tgs := quant.attn_flash_mx_tgs(f, ntok, c.nkv, rep, 1)
+    knob := (env.get("AIL_GPU_FLASH_PARTS") else "0").to_int() else 0
+    mut want := if knob > 0 then knob else ((FLASH_TGS + tgs - 1) / tgs).min((n + FLASH_PART - 1) / FLASH_PART)
+    # the parts fit the scratch (`sub()` tokens of `nh` heads of `maxn + hd * ceil(maxn / 16)` floats)
+    room := self.sub() * (c.maxn + c.hd * ((c.maxn + 15) / 16)) / (ntok * (c.hd + 4))
+    want = want.min(room).min((n + bk - 1) / bk).max(1)
+    span := ((n + want - 1) / want + bk - 1) / bk * bk
+    nc := (n + span - 1) / span
+    key := "attn flash mx {c.hd} {f.name(c.hd)}"
+    if not self.pipes.m.contains(key)
+        self.pipes.m[key] = quant.attn_flash_mx_pipeline(self.dec.dev, c.hd, f)?
+    mut jobs := [gpu.Job(
+        p: self.pipes.m[key],
+        bufs: [self.qkv, kc, vc, self.att, self.scratch],
+        consts: [pos0, ntok, c.nkv, rep, sb, stride, nc, span],
+        n: quant.attn_flash_mx_tgs(f, ntok, c.nkv, rep, nc) * 32 * f.nsg,
+        tg: 32 * f.nsg,
+    )]
+    if nc > 1
+        if not self.pipes.m.contains("attn_merge_tok")
+            self.pipes.m["attn_merge_tok"] = quant.gemv_entry_pipeline(
+                self.dec.dev,
+                "attn_merge_tok",
+                1,
+                1,
+                1,
+            )?
+        jobs.push(gpu.Job(
+            p: self.pipes.m["attn_merge_tok"],
+            bufs: [self.scratch, self.att],
+            consts: [c.hd, nc],
+            n: ntok * c.nh * 32,
+            tg: 32,
+        ))
+    jobs
+
 ## The SIMD groups of a threadgroup of the flash attention (std.gpu.55).
 FLASH_NSG := 4
 
@@ -2769,7 +2835,9 @@ fn Prefiller.attn_all(
     swa bool,
 ) List[gpu.Job] ! gpu.GpuError
     c := self.dec.cfg
-    whole := not has_opts and self.tree_ok(pos0, ntok) and pos0 + ntok <= ATTN_TWO_MAX
+    # the MLX-shaped flash attention takes the whole batch at any position (std.gpu.55)
+    mx := not tree and self.fmx_ok(pos0, ntok)
+    whole := not has_opts and self.tree_ok(pos0, ntok) and (pos0 + ntok <= ATTN_TWO_MAX or mx)
     step := if whole or tree then ntok else self.sub()
     qb := 4 * (c.nh * c.hd + 2 * c.nkv * c.hd)
     ab := 4 * c.nh * c.hd

@@ -875,7 +875,19 @@ split in up to `ceil((pos0 + ntok) / 512)` parts of whole blocks, added by `attn
 `AIL_GPU_FLASH_PARTS=N` set the block and the parts). The order of its sums differs from `attn_two_tok`'s; against the exact
 attention of the same f32 queries and half keys and values each output is within `2e-5` with correctly rounded `exp`
 (tools/gpu/test_flash.sh runs the kernel as C++) and `1e-4` on a GPU (tests/cases/std_gpu_flash.ail, which also translates
-it to SPIR-V and PTX on every host). The chosen tokens are those
+it to SPIR-V and PTX on every host). On Metal, under the same conditions but the cache bound, the batch takes the MLX-shaped
+flash attention instead, one job for the whole batch at any position (`AIL_GPU_FLASH_MX=0` keeps the flash attention above):
+`quant.attn_flash_mx_pipeline(dev, hd, f)` (`tools/gpu/msl/flashmx.h`, an algorithm port of MLX's prefill attention; a
+`GpuError` on a SPIR-V device; `quant.FlashMx`, set by `AIL_GPU_FLASH_MX="BK TR NSG [nopf] [qh]"`: blocks of 16, 32 or 64
+positions, 16 by default past `hd` 64, `tr` 1 or 2 fragments of 8 rows a SIMD group, `nsg` 2, 4 or 8 SIMD groups, the next
+block's loads before this one's products unless `nopf`, half queries with `qh`; any other shape traps) makes, for a threadgroup,
+`8 * tr * nsg` rows of the (token, query head) pairs of one key head, token-major, the last tokens' threadgroups first: its
+threads copy each block of keys and values (half) into threadgroup memory up to the threadgroup's last token's position (none
+past it is read), the scores stay in the fragments (queries times `scale * log2(e)`), the online softmax works on each lane's
+numbers of a fragment row with `exp2`, and the weights' fragments times the values are added to the sums; the parts, where the
+batch has under 96 threadgroups, are those of the flash attention above. Each output is within `2e-5` of the exact attention
+with correctly rounded `exp2` (tools/gpu/test_flashmx.sh runs the kernel as C++ in Apple's fragment layout), `1e-4` on a GPU
+(tests/cases/std_gpu_flash_mx.ail; `2e-3` with `qh`). The chosen tokens are those
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
 precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both
 float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps and batches of 2, 4 and 8
