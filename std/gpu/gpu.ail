@@ -84,6 +84,8 @@ struct LibCache
     ## nothing has waited for yet, in pairs; and whether the run being recorded is such a run.
     vk_pend List[int] = []
     vk_nowait bool = false
+    ## `Device.cell`: the address of four words made once (0 none yet).
+    cell int = 0
 
 ## A block of memory both the CPU and the GPU see (std.gpu.3): shared memory, or on a discrete Vulkan device the weights of
 ## `upload` in device memory, which the host reads and writes through a staging copy (std.gpu.59).
@@ -169,11 +171,9 @@ fn addr_i32(p *i32) int
 ## The pointer at address `a`.
 fn ptr_at(a int) *u8
     unsafe
-        cell := mem.alloc(1, 0)
-        cell.write(a)
-        p := mem.cast(cell, mem.null()).read()
-        mem.free(cell)
-        p
+        # unsafe.ptr.2: `a` bytes past address 0. Not a block of `std.mem` through a word read: each such block is a mapping
+        # of its own (a system call to make and one to return), which cost the CUDA and Vulkan hosts microseconds a word.
+        mem.null().offset(a)
 
 fn sel(name str) int
     unsafe
@@ -4766,11 +4766,11 @@ fn Device.vk_msl_job(self, cb int, j Job, base int, addr int, at int) int ! GpuE
     pso := self.vk_msl_pso(j.p, width)?
     next := vk_msl_args(j, base, at)
     unsafe
-        pc := vk_rec(1)
-        pc.write(addr + at)
+        # the push constant from `Device.cell` (the driver copies it during the call)
+        pc := self.cell()
+        vk_words(pc).write(addr + at)
         vkCmdBindPipeline(cb, 1, pso)
-        vkCmdPushConstants(cb, j.p.layout, 32, 0, 8, addr_int(pc))
-        mem.free(pc)
+        vkCmdPushConstants(cb, j.p.layout, 32, 0, 8, pc)
         groups := (j.n + width - 1) / width
         vkCmdDispatch(
             cb,
@@ -5493,12 +5493,13 @@ fn cu_event_ms(a int, b int) float
 
 ## Launches a translated kernel's job (std.gpu.61) of threadgroups of `width` on `stream`, its argument block at the device
 ## address `blk`.
-fn cu_launch_msl(j Job, width int, blk int, stream int) i32
+fn cu_launch_msl(j Job, width int, blk int, stream int, rec int) i32
     unsafe
-        arg := vk_rec(1)
-        arg.write(blk)
-        ptr := vk_rec(1)
-        ptr.write(addr_int(arg))
+        # the kernel's one parameter and the array of its address, in the two words at `rec` (`Device.cell`): the driver
+        # copies them during the call
+        w := vk_words(rec)
+        w.write(blk)
+        w.offset(1).write(rec)
         groups := (j.n + width - 1) / width
         r := cuLaunchKernel(
             j.p.func,
@@ -5510,11 +5511,9 @@ fn cu_launch_msl(j Job, width int, blk int, stream int) i32
             1,
             0,
             stream,
-            addr_int(ptr),
+            rec + 8,
             0,
         )
-        mem.free(arg)
-        mem.free(ptr)
         r
 
 ## The shape of a run of translated kernels (std.gpu.58): the arena's address, then each job's kernel, threads and
@@ -5565,7 +5564,7 @@ fn Device.cu_replay(self, live List[Job], arena int) bool ! GpuError
             mut ok := true
             for j in live
                 width := if j.tg > 0 then j.tg else 64
-                if cu_launch_msl(j, width, arena + at, stream).to_int() != 0
+                if cu_launch_msl(j, width, arena + at, stream, self.cell()).to_int() != 0
                     ok = false
                 at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
             cell.write(0)
@@ -5772,6 +5771,14 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
             for e in evs
                 cuEventDestroy_v2(e)
 
+## The address of four words of host memory the device keeps (std.gpu.58, std.gpu.61): a call's small records (a kernel's
+## parameter, a push constant) that the driver copies during the call, written in place instead of in a block made and
+## returned for each call. One thread drives a device.
+fn Device.cell(self) int
+    if self.libs.cell == 0
+        self.libs.cell = addr_int(vk_rec(4))
+    self.libs.cell
+
 ## The jobs of `jobs` with threads, checked against their pipelines (std.gpu.5, std.gpu.58).
 fn cu_live(jobs List[Job]) List[Job] ! GpuError
     mut live := List[Job]()
@@ -5820,7 +5827,7 @@ fn Device.cu_launch(self, j Job, blk int) ! GpuError
                 return GpuError(why: "std.gpu.61: a kernel with barriers or SIMD-group operations runs {j.n} threads, not whole threadgroups of {width}")
             if j.p.msl.bit_and(2) != 0 and width % 32 != 0
                 return GpuError(why: "std.gpu.61: a threadgroup of {width} threads is not whole SIMD groups")
-            cu_check(cu_launch_msl(j, width, blk, 0), "cuLaunchKernel")?
+            cu_check(cu_launch_msl(j, width, blk, 0, self.cell()), "cuLaunchKernel")?
             return
         nb := j.bufs.len()
         na := nb + j.consts.len() + 1
