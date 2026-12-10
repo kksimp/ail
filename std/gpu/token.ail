@@ -1780,7 +1780,7 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
     head_sums := c.vocab * groups * prefill_planes(c)
     # the float modes (std.gpu.55) never read the integer sums: `sums_len` still sizes the head's slices and `hsb`
     float_p := c.planes <= 0 and (c.group % 32 == 0 or d.kqs.len() > 0)
-    Prefiller(
+    mut pf := Prefiller(
         dec: d,
         nmax: nmax,
         head_rows: 0,
@@ -1826,6 +1826,8 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         pend: List[gpu.Prepared](),
         pend_enc: List[int](),
     )
+    pf.mx_warm()?
+    pf
 
 ## Whether the batched products run on the matrix units, and with how many simdgroups a threadgroup: from 4 tokens up (the M2
 ## measured it slower at 1 and 2, equal at 4, 1.5x at 16) over groups of 64, 4 simdgroups. `AIL_GPU_MMA=N` overrides: `0` never,
@@ -2087,15 +2089,78 @@ fn Prefiller.mx_ok(self, m QMat, ntok int) bool
     # `AIL_GPU_GEMM_KERNEL=u4f` keeps the u4f product
     if (env.get("AIL_GPU_GEMM_KERNEL") else "") == "u4f"
         return false
-    m.cols % self.mx_shape(m).bk == 0 and self.dec.cfg.group % 32 == 0
+    m.cols % self.mx_shape(m, ntok).bk == 0 and self.dec.cfg.group % 32 == 0
 
-## The `gemm_mx` shape of a product of `m` (std.gpu.55): `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`, `AIL_GPU_MX_GU` or `AIL_GPU_MX_DOWN`
-## (as `AIL_GPU_GEMM_MX`, by the matrix's shape) when set, else `AIL_GPU_GEMM_MX`'s, so the narrow and wide products of a layer
-## can each take their own tile.
-fn Prefiller.mx_shape(self, m QMat) quant.GemmX
+## The `gemm_mx` shape of a product of `m` by `ntok` tokens (std.gpu.55): `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`, `AIL_GPU_MX_GU` or
+## `AIL_GPU_MX_DOWN` (as `AIL_GPU_GEMM_MX`, by the matrix's shape) when set, else `AIL_GPU_GEMM_MX`'s when set. Unset, gate_up
+## and down take 64 64 32 hmma from `AIL_GPU_MX_WIDE` tokens (default 256; 0 never), the rest 32 64 32: the M2 measured the
+## layer's products 1.25x the u4f product with them at 512 and 1024 tokens against 1.21x (gate_up 1.27x, down 1.23x), but
+## 1.16x against 1.21x at 128. Half fragments of the half tiles give the same sums (a product of two halves is exact in f32).
+fn Prefiller.mx_shape(self, m QMat, ntok int) quant.GemmX
     kind := self.mx_kind(m)
     knob := if kind == "" then "" else env.get("AIL_GPU_MX_{kind}") else ""
-    if knob == "" then quant.gemm_x_knob() else quant.gemm_x_parse(knob)
+    if knob != ""
+        return quant.gemm_x_parse(knob)
+    if (env.get("AIL_GPU_GEMM_MX") else "") != ""
+        return quant.gemm_x_knob()
+    wide := (env.get("AIL_GPU_MX_WIDE") else "256").to_int() else 256
+    if (kind == "GU" or kind == "DOWN") and wide > 0 and ntok >= wide
+        return quant.GemmX(bm: 64, bn: 64, bk: 32, hmma: true)
+    quant.GemmX()
+
+## The `gemm_mx` pipeline of `g`, made once (std.gpu.55).
+fn Prefiller.mx_pipe(mut self, g quant.GemmX) gpu.Pipeline ! gpu.GpuError
+    key := "gemmx {g.name()}"
+    if not self.pipes.m.contains(key)
+        self.pipes.m[key] = quant.gemm_x_pipeline(self.dec.dev, g)?
+    self.pipes.m[key]
+
+## The epilogues a layer's `gemm_mx` products take for a batch of `ntok` (std.gpu.55): (o adds its residual, gate_up makes the
+## SwiGLU, that written as half precision, down adds its residual). The half output is opt-in (`AIL_GPU_MX_OH=1`): the M2
+## measured down's product no faster reading half activations (7.74 against 7.79 ms at 512 tokens), and gate_up's 32 64 32
+## product writing half twice as slow (29.85 against 14.27 ms; with 32 64 32 wm1 tiles the same).
+fn Prefiller.mx_plan(self, l TokenLayer, ntok int)(bool, bool, bool, bool)
+    c := self.dec.cfg
+    rs1 := c.res_scale == 1.0
+    o_res := l.post1.is_empty() and rs1 and self.mx_res_ok(l.o, ntok)
+    down_res := l.post2.is_empty() and rs1 and self.mx_res_ok(l.down, ntok)
+    glu := self.mx_glu_ok(l, ntok)
+    ah := glu and down_res and (env.get("AIL_GPU_MX_OH") else "") == "1"
+    (o_res, glu, ah, down_res)
+
+## Makes the `gemm_mx` pipelines a pass of `nmax` tokens and of 64 take (std.gpu.55, `mx_plan`) when the Prefiller opens, so
+## a prompt does not wait for Metal's compiler; `AIL_GPU_MX_WARM=0` makes each at its first use.
+fn Prefiller.mx_warm(mut self) ! gpu.GpuError
+    if (env.get("AIL_GPU_MX_WARM") else "") == "0" or self.dec.layers.is_empty()
+        return
+    l := self.dec.layers[0]
+    for ntok in [self.nmax, self.nmax.min(64)]
+        if ntok <= 16
+            continue
+        plan := self.mx_plan(l, ntok)
+        if self.mx_ok(l.qkv, ntok)
+            _ := self.mx_pipe(self.mx_shape(l.qkv, ntok))?
+        if plan.0
+            _ := self.mx_pipe(mx_with(self.mx_shape(l.o, ntok), false, false, false, true))?
+        elif self.mx_ok(l.o, ntok)
+            _ := self.mx_pipe(self.mx_shape(l.o, ntok))?
+        if plan.1
+            _ := self.mx_pipe(mx_with(self.mx_shape(l.gu, ntok), false, true, plan.2, false))?
+        elif self.mx_ok(l.gu, ntok)
+            _ := self.mx_pipe(self.mx_shape(l.gu, ntok))?
+        if plan.3
+            _ := self.mx_pipe(mx_with(self.mx_shape(l.down, ntok), plan.2, false, false, true))?
+        elif self.mx_ok(l.down, ntok)
+            _ := self.mx_pipe(self.mx_shape(l.down, ntok))?
+
+## `g` with the options of an epilogue (`xh`, `glu`, `oh`, `res`).
+fn mx_with(g quant.GemmX, xh bool, glu bool, oh bool, res bool) quant.GemmX
+    mut e := g
+    e.xh = xh
+    e.glu = glu
+    e.oh = oh
+    e.res = res
+    e
 
 ## Which product of a layer `m` is, by its shape: "QKV", "O", "GU", "DOWN", or "" (the head, or a shape of two kinds).
 fn Prefiller.mx_kind(self, m QMat) str
@@ -2132,7 +2197,7 @@ fn Prefiller.mx_glu_ok(self, l TokenLayer, ntok int) bool
         and c.act == 0
         and l.gu.rows == 2 * c.ffn
         and self.mx_epi_ok(l.gu, ntok)
-        and (self.mx_shape(l.gu).bn * self.mx_shape(l.gu).wm / 32) % 2 == 0
+        and (self.mx_shape(l.gu, ntok).bn * self.mx_shape(l.gu, ntok).wm / 32) % 2 == 0
 
 ## The `gemm_mx` job of `m` by `ntok` tokens of `x` (token-major, `m.cols` numbers each; half precision with `xh`) into `out`
 ## (`ostride` numbers a token) with an epilogue (std.gpu.55): `glu` the SwiGLU of the gated product (`ostride` the output's
@@ -2150,17 +2215,11 @@ fn Prefiller.mx_epi(
     has_res bool,
 ) gpu.Job ! gpu.GpuError
     c := self.dec.cfg
-    mut g := self.mx_shape(m)
-    g.xh = xh
-    g.glu = glu
-    g.oh = oh
-    g.res = has_res
-    key := "gemmx {g.name()}"
-    if not self.pipes.m.contains(key)
-        self.pipes.m[key] = quant.gemm_x_pipeline(self.dec.dev, g)?
+    g := mx_with(self.mx_shape(m, ntok), xh, glu, oh, has_res)
+    p := self.mx_pipe(g)?
     rows := if glu then m.rows / 2 else m.rows
     quant.gemm_x_job_ex(
-        self.pipes.m[key],
+        p,
         g,
         m.w,
         m.sc,
@@ -2293,7 +2352,7 @@ fn Prefiller.fprod(
             offs,
         )
     if self.mx_ok(m, ntok)
-        g := self.mx_shape(m)
+        g := self.mx_shape(m, ntok)
         key := "gemmx {g.name()}"
         if not self.pipes.m.contains(key)
             self.pipes.m[key] = quant.gemm_x_pipeline(self.dec.dev, g)?
@@ -3243,7 +3302,7 @@ fn Prefiller.pass(
             # issue 2144: the residual added in the product (one dispatch fewer)
             jobs.extend(self.st_res(l.o, self.att, self.x2, xb, ntok)?)
             names = tagged(names, jobs.len(), "pack+product o")
-        elif l.post1.is_empty() and rs1 and self.mx_res_ok(l.o, ntok)
+        elif self.mx_plan(l, ntok).0
             # std.gpu.55: the residual added in gemm_mx's epilogue
             jobs.push(self.mx_epi(l.o, self.att, self.x2, xb, ntok, false, false, false, true)?)
             names = tagged(names, jobs.len(), "pack+product o")
@@ -3271,10 +3330,11 @@ fn Prefiller.pass(
             jobs.push(self.opt_norm(fin, l.ln2, li, 2, self.h2, ntok))
             names = tagged(names, jobs.len(), "add+rms+pack")
         gin := if l.pre2 then self.h2 elif c.parallel and l.pre1 then self.h else fin
-        # std.gpu.55: the SwiGLU in gemm_mx's epilogue, written as half precision when the down product reads it with `xh`
-        down_res := l.post2.is_empty() and rs1 and self.mx_res_ok(l.down, ntok)
-        glu := self.mx_glu_ok(l, ntok)
-        ah := glu and down_res and (env.get("AIL_GPU_MX_OH") else "") != "0"
+        # std.gpu.55: the SwiGLU in gemm_mx's epilogue (as half precision read by down with `xh` if `ah`)
+        plan := self.mx_plan(l, ntok)
+        glu := plan.1
+        ah := plan.2
+        down_res := plan.3
         if glu
             jobs.push(self.mx_epi(l.gu, gin, self.a, self.a, ntok, false, true, ah, false)?)
             names = tagged(names, jobs.len(), "product gu")

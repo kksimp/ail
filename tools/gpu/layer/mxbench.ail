@@ -4,7 +4,7 @@
 ## and 1024 tokens. Prints each one's ms and TFLOP/s per matrix, the layer's total, and the largest difference of its outputs
 ## from `gemm_u4f`'s. `xh` reads the activations as half precision from device memory (the Prefiller's are f32): it shows
 ## what producing half activations would gain. The weights are made up, so only the time counts.
-## Then the epilogues (`gemm_x_job_ex`) at each of `AIL_GPU_MX_GU` and `AIL_GPU_MX_DOWN` (default `AIL_GPU_GEMM_MX`'s): gate_up
+## Then the epilogues (`gemm_x_job_ex`) at each of `AIL_GPU_MX_GU` and `AIL_GPU_MX_DOWN` (default 64 64 32 hmma): gate_up
 ## plain, with the SwiGLU (`glu`) and written as half (`glu oh`); down plain, adding the residual (`res`) and reading half
 ## activations too (`xh res`, after `glu oh`). The plain rows leave out the passes the epilogues remove (the SwiGLU, the add):
 ## `AIL_GPU_PREFILL_TIMING=1` times those.
@@ -53,11 +53,14 @@ VARIANTS := [
     "32 32 32 xh",
     "64 64 32 xh",
     "32 64 32 wm1",
-    "32 128 32 wm1",
     "32 128 32 wm1 hmma sgl",
     "64 64 32 hmma",
-    "64 128 32",
+    "32 64 32 hmma",
     "32 64 32 hmma sgl",
+    "64 32 32 hmma",
+    "64 64 64 hmma",
+    "64 64 32 hmma nopf",
+    "64 64 32 hmma db",
 ]
 
 fn noise(n int, seed int) bytes
@@ -147,8 +150,8 @@ fn time_epi(
 
 ## The epilogues' table (see the header).
 fn epilogues(dev gpu.Device, reps int) ! gpu.GpuError
-    gu := quant.gemm_x_parse(env.get("AIL_GPU_MX_GU") else (env.get("AIL_GPU_GEMM_MX") else ""))
-    dn := quant.gemm_x_parse(env.get("AIL_GPU_MX_DOWN") else (env.get("AIL_GPU_GEMM_MX") else ""))
+    gu := quant.gemm_x_parse(env.get("AIL_GPU_MX_GU") else "64 64 32 hmma")
+    dn := quant.gemm_x_parse(env.get("AIL_GPU_MX_DOWN") else "64 64 32 hmma")
     for ntok in [128, 512, 1024]
         mut line := "{ntok} tokens, epilogues: gate_up [{gu.name()}]"
         for opts in ["", "glu", "glu oh"]

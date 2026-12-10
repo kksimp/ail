@@ -136,8 +136,10 @@ using namespace metal;
 #endif
 #if MX_OH
 #define MX_OT half
+#define MX_OT2 half2
 #else
 #define MX_OT float
+#define MX_OT2 float2
 #endif
 // the constants' buffer indices: after `res` with MX_RES
 #if MX_RES
@@ -341,16 +343,28 @@ kernel void gemm_mx(
         device const float *rp = res + ulong(t) * ulong(ostride) + ulong(obase);
 #endif
 #if MX_GLU
-        // fragment j (gate rows) and j + MX_TN / 2 (the same rows of the up product, MX_BN / 2 further) are in this lane
+        // fragment j (gate rows) and j + MX_TN / 2 (the same rows of the up product, MX_BN / 2 further) are in this lane;
+        // straight-line code (no vector indexed by a variable) and the pair stored as one 4- or 8-byte vector when aligned
         for (int j = 0; j < MX_TN / 2; j++) {
             int r = r0 + tn + 8 * MX_WN * j + fn;
+            if (r >= rows) continue;
             float2 g = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
             float2 u = reinterpret_cast<thread float2 &>(acc[i][j + MX_TN / 2].thread_elements());
-            for (int e = 0; e < 2; e++) {
-                if (r + e >= rows) continue;
-                float gi = g[e] + (hasb != 0 ? bias[r + e] : 0.0f);
-                float ui = u[e] + (hasb != 0 ? bias[rows + r + e] : 0.0f);
-                op[r + e] = MX_OT(gi / (1.0f + mx_exp(-gi)) * ui);
+            float gx = g.x + (hasb != 0 ? bias[r] : 0.0f);
+            float ux = u.x + (hasb != 0 ? bias[rows + r] : 0.0f);
+            float ox = gx / (1.0f + mx_exp(-gx)) * ux;
+            if (r + 1 < rows) {
+                float gy = g.y + (hasb != 0 ? bias[r + 1] : 0.0f);
+                float uy = u.y + (hasb != 0 ? bias[rows + r + 1] : 0.0f);
+                float oy = gy / (1.0f + mx_exp(-gy)) * uy;
+                if (((ulong(t) * ulong(ostride) + ulong(obase) + ulong(r)) & 1) == 0) {
+                    *(device MX_OT2 *)(op + r) = MX_OT2(MX_OT(ox), MX_OT(oy));
+                } else {
+                    op[r] = MX_OT(ox);
+                    op[r + 1] = MX_OT(oy);
+                }
+            } else {
+                op[r] = MX_OT(ox);
             }
         }
 #else
