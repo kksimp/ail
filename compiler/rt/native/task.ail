@@ -1850,6 +1850,13 @@ fn gc_poll()
     if load64(global(MULTI)) != 0
         gc_park()
 
+## The threads a collection holds (mem.gc.5): the pool's running count, the main thread among them.
+fn gc_held_threads() int
+    if load64(global(MULTI)) == 0
+        return 1
+    n := load64(load64(global(TASKS)) + P_TARGET)
+    if n < 1 then 1 else n
+
 ## Ask every other thread to park and wait until each has. A thread that
 ## computes without reaching the runtime delays the collection, nothing else.
 fn gc_stop_world()
@@ -2389,7 +2396,10 @@ fn task_cancel(rec int)
     det_yield()
     atomic_xchg(rec + T_CANC, 1)
     b := atomic_load(rec + T_BLK)
-    if b != 0
+    if b.bit_and(1) != 0
+        # Parked on a descriptor of worker part `b - 1` (park_poll, #2525).
+        park_cancel_wake(b - 1)
+    elif b != 0
         chan_wake(b)
     mut kid := atomic_load(rec + T_KIDS)
     while kid != 0

@@ -6,6 +6,7 @@
 - **Topic:** Standard library, images
 - **Spec rules:** std.jxl.1 to std.jxl.10 (std.jxl.10 reserved for lossless JPEG recompression)
 - **Issues:** ail#2312 (split from ail#1759)
+- **Amended by:** [1557](1557-jxl-oxide-may-be-ported.md) (jxl-oxide may be read and ported; libjxl stays the oracle)
 
 ## Context
 
