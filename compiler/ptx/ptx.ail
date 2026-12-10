@@ -68,8 +68,10 @@ TK_ARR := 6
 TK_PTR := 7
 TK_OTHER := 8
 ## A 16 x 16 cooperative matrix (`OpTypeCooperativeMatrixKHR`, std.gpu.61): `n` 8 components a lane, `elem` their type,
-## `cu` its use (0 A, 1 B, 2 accumulator).
+## `cu` its use (0 A, 1 B, 2 accumulator). An 8-bit A (16 x `k`) or B (`k` x 16) has `w` 8 and `k` 16 or 32: `n` 32-bit
+## registers a lane (`k / 8`), each 4 of its bytes (`PACKED`, the type of those registers).
 TK_COOP := 9
+PACKED := -2
 
 ## Where a pointer points: a storage buffer, a workgroup array, a function variable (registers), a push-constant word,
 ## an input built-in.
@@ -89,6 +91,7 @@ struct Ty
     sc int = 0
     members List[int] = []
     cu int = 0
+    k int = 0
 
 struct Ptr
     space int
@@ -135,6 +138,8 @@ struct Tx
     ## `mma_set` is the instruction set's id, `zr` and `zf` a zero `b32` and `f32` register.
     sm int = 0
     mma_set int = 0
+    ## The import of `AIL.coop.1` (std.gpu.61: the element-wise operations of the 8-bit products), 0 for none.
+    coop_set int = 0
     zr str = ""
     zf str = ""
     ## The compute capability the PTX is for (`from_spirv_for`; 0 any from sm_75): a cooperative matrix product is one
@@ -186,6 +191,7 @@ pub fn from_spirv_opt(words List[int], cc int, opt bool) str ! PtxError
         return PtxError(why: "std.gpu.58: not a SPIR-V module")
     mut t := Tx(words: words, cc: cc, opt: opt)
     t.next = 4 * words[3]
+    t.types[PACKED] = Ty(kind: TK_INT, w: 32)
     t.scan()
     t.fold()
     t.align_scan()
@@ -255,18 +261,30 @@ fn Tx.scan(mut self)
                 for k in 1..n - 1
             ])
         elif op == OP_TYPE_COOP
-            # 16 x 16 at subgroup scope (3) only: the shape of std.gpu.msl's `coop_*` types.
-            side := self.consts.get(self.arg(at, 3)) else 0
-            if (self.consts.get(self.arg(at, 2)) else 0) != 3
-                or side != 16
-                or (self.consts.get(self.arg(at, 4)) else 0) != 16
-                self.fail("a cooperative matrix that is not 16 x 16 at subgroup scope")
-            self.types[self.arg(at, 0)] = Ty(
-                kind: TK_COOP,
-                elem: self.arg(at, 1),
-                n: 8,
-                cu: self.consts.get(self.arg(at, 5)) else 0,
-            )
+            # at subgroup scope (3) only, the shapes of std.gpu.msl's `coop_*` types: 16 x 16, or 8-bit 16 x k (A) and
+            # k x 16 (B), k 16 or 32
+            nr := self.consts.get(self.arg(at, 3)) else 0
+            nc := self.consts.get(self.arg(at, 4)) else 0
+            cu := self.consts.get(self.arg(at, 5)) else 0
+            et := self.types.get(self.arg(at, 1)) else Ty(kind: TK_OTHER)
+            if et.kind == TK_INT and et.w == 8 and cu != 2
+                kk := if cu == 0 then nc else nr
+                if (self.consts.get(self.arg(at, 2)) else 0) != 3
+                    or (kk != 16 and kk != 32)
+                    or (if cu == 0 then nr else nc) != 16
+                    self.fail("an 8-bit cooperative matrix that is not 16 x 16 or 32 at subgroup scope")
+                self.types[self.arg(at, 0)] = Ty(
+                    kind: TK_COOP,
+                    elem: PACKED,
+                    n: kk / 8,
+                    cu: cu,
+                    w: 8,
+                    k: kk,
+                )
+            else
+                if (self.consts.get(self.arg(at, 2)) else 0) != 3 or nr != 16 or nc != 16
+                    self.fail("a cooperative matrix that is not 16 x 16 at subgroup scope")
+                self.types[self.arg(at, 0)] = Ty(kind: TK_COOP, elem: self.arg(at, 1), n: 8, cu: cu)
         elif op == OP_TYPE_POINTER
             self.types[self.arg(at, 0)] = Ty(
                 kind: TK_PTR,
@@ -302,6 +320,8 @@ fn Tx.scan(mut self)
         elif op == OP_EXT_INST_IMPORT
             if words_text(self.words, at + 2, at + n) == "AIL.simdgroup.1"
                 self.mma_set = self.arg(at, 0)
+            if words_text(self.words, at + 2, at + n) == "AIL.coop.1"
+                self.coop_set = self.arg(at, 0)
         elif op == OP_LABEL
             label = self.arg(at, 0)
         elif op == OP_PHI
@@ -752,6 +772,9 @@ fn Tx.inst(mut self, at int, op int, n int)
         return
     if op == OP_EXT_INST and self.mma_set != 0 and self.arg(at, 2) == self.mma_set
         self.mma(at, ty, id)
+        return
+    if op == OP_EXT_INST and self.coop_set != 0 and self.arg(at, 2) == self.coop_set
+        self.coop_elem(at, ty, id)
         return
     if op == OP_EXT_INST
         d := self.def(id, ty)
@@ -2175,6 +2198,9 @@ fn Tx.coop_move(mut self, at int, load bool)
     if cm != 0 and cm != 1
         self.fail("cooperative matrix layout {cm}")
         return
+    if mt.w == 8
+        self.coop_move8(at, load, p, mt, cm)
+        return
     sid := self.arg(at, if load then 4 else 3)
     ks := self.konst(sid)
     es := self.size(mt.elem)
@@ -2276,6 +2302,9 @@ fn Tx.ldm_offset(mut self, cm int, stride int) str
 ## `OpCooperativeMatrixMulAddKHR`: `d = a * b + c` of 16 x 16 half matrices with `float` sums, for each 8 columns h one
 ## `mma.sync.aligned.m16n8k16` (sm_80) or two m16n8k8 (k 0..8, then 8..16; sm_75) on the fragments `coop_move` loads.
 fn Tx.coop_mma(mut self, at int, ty int, id int)
+    if (self.types.get(self.type_of(self.arg(at, 2))) else Ty(kind: TK_OTHER)).w == 8
+        self.coop_mma8(at, ty, id)
+        return
     av := self.val(self.arg(at, 2))
     bv := self.val(self.arg(at, 3))
     cv := self.val(self.arg(at, 4))
@@ -2320,3 +2349,203 @@ fn Tx.coop_mma(mut self, at int, ty int, id int)
             self.sm = self.sm.max(75)
             self.emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {dd}, \{{a[0]}, {a[1]}}, \{{b[2 * h]}}, {cc};")
             self.emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {dd}, \{{a[2]}, {a[3]}}, \{{b[2 * h + 1]}}, {dd};")
+
+# ---------------------------------------------------------------------------------------------------------------------
+# 8-bit cooperative matrices on tensor cores (std.gpu.61, the int8 products)
+
+## A load of an 8-bit A (16 x k, row-major: element (r, c) at `p[r * stride + c]`) or B (k x 16, column-major: element (k, n)
+## at `p[n * stride + k]`) from workgroup memory into the `mma.sync` fragments of k 32 (m16n8k32) or 16 (m16n8k16): lane `l`
+## (`g` = l / 4, `t` = l % 4) holds in register `q` the 4 bytes of k `4 t + 16 (q / 2)` .. +3 of row `g + 8 (q % 2)` (A), or of
+## column `g + 8 (q / 2)` at k `4 t + 16 (q % 2)` (B, k 32; k 16: register `q` is column `g + 8 q`). Each 8 x 16-byte piece is one
+## matrix of an `ldmatrix` (x4 for k 32, x2 for 16) where the rows are 16-byte aligned, else one 32-bit load a register where
+## they are 4-byte aligned. Other layouts and stores are not translated.
+fn Tx.coop_move8(mut self, at int, load bool, p Ptr, mt Ty, cm int)
+    if not load or p.space != SP_SHARED
+        self.fail("an 8-bit cooperative matrix store, or a load from outside workgroup memory")
+        return
+    if cm != (if mt.cu == 1 then 1 else 0)
+        self.fail("an 8-bit cooperative matrix A that is not row-major or B that is not column-major")
+        return
+    ks0 := self.konst(self.arg(at, 4)) else
+        self.fail("an 8-bit cooperative matrix load with a stride that is not a constant")
+        return
+    # the stride in bytes: the pointer's elements are bytes or 32-bit words
+    ks := ks0 * self.size(p.ty)
+    regs := self.def(self.arg(at, 1), self.arg(at, 0))
+    self.sm = self.sm.max(75)
+    nm := mt.n
+    if p.al >= 16 and ks % 16 == 0
+        off := self.ldm8_offset(mt.cu, nm, ks)
+        a := self.tmp("rd")
+        self.emit("add.u64 {a}, {p.addr}, {off};")
+        self.emit("ldmatrix.sync.aligned.m8n8.x{nm}.shared.b16 \{{regs.join(", ")}}, [{a}];")
+        return
+    if p.al < 4 or ks % 4 != 0
+        self.fail("an 8-bit cooperative matrix load whose rows are not 4-byte aligned")
+        return
+    self.lane_regs()
+    for q in 0..nm
+        # row (A) or column (B) `rr`, byte `cb` along it: the lane's `4 t` is `2 * lane_t2`
+        mut rb := 0
+        mut cb := 0
+        if mt.cu == 0
+            rb = 8 * (q % 2)
+            cb = 16 * (q / 2)
+        elif nm == 4
+            rb = 8 * (q / 2)
+            cb = 16 * (q % 2)
+        else
+            rb = 8 * q
+        ix := self.tmp("r")
+        self.emit("add.u32 {ix}, {self.lane_g}, {rb};")
+        self.emit("mul.lo.u32 {ix}, {ix}, {ks};")
+        self.emit("mad.lo.u32 {ix}, {self.lane_t2}, 2, {ix};")
+        a := self.tmp("rd")
+        self.emit("cvt.u64.u32 {a}, {ix};")
+        self.emit("add.u64 {a}, {a}, {p.addr};")
+        self.emit("ld.shared.b32 {regs[q]}, [{a}+{cb}];")
+
+## The lane's byte offset for the `ldmatrix` of an 8-bit matrix (`coop_move8`), once a kernel for a use, size and stride:
+## lane `8 j + i` gives row `i` of piece `j`, which starts at row `8 (j % 2)`, byte `16 (j / 2)` (A) or row `8 (j / 2)`, byte
+## `16 (j % 2)` (B of k 32) or row `8 j` (B of k 16).
+fn Tx.ldm8_offset(mut self, cu int, nm int, stride int) str
+    key := "i8 {cu} {nm} {stride}"
+    if r := self.ldm.get(key)
+        return r
+    l := self.tmp("r")
+    j := self.tmp("r")
+    i := self.tmp("r")
+    rb := self.tmp("r")
+    cb := self.tmp("r")
+    e := self.tmp("r")
+    off := self.tmp("rd")
+    self.pre.push("    mov.u32 {l}, %laneid;")
+    self.pre.push("    shr.u32 {j}, {l}, 3;")
+    # x2 reads the addresses of lanes 0 to 15 only: the others repeat them
+    self.pre.push("    and.b32 {j}, {j}, {nm - 1};")
+    self.pre.push("    and.b32 {i}, {l}, 7;")
+    if cu == 0 or nm == 2
+        self.pre.push("    and.b32 {rb}, {j}, 1;")
+        self.pre.push("    shr.u32 {cb}, {j}, 1;")
+    else
+        self.pre.push("    shr.u32 {rb}, {j}, 1;")
+        self.pre.push("    and.b32 {cb}, {j}, 1;")
+    self.pre.push("    mad.lo.u32 {e}, {rb}, 8, {i};")
+    self.pre.push("    mul.lo.u32 {e}, {e}, {stride};")
+    self.pre.push("    mad.lo.u32 {e}, {cb}, 16, {e};")
+    self.pre.push("    cvt.u64.u32 {off}, {e};")
+    self.ldm[key] = off
+    off
+
+## `OpCooperativeMatrixMulAddKHR` of 8-bit matrices with 32-bit sums (`coop_move8`'s fragments; the accumulator's as the
+## half product's): for each 8 columns h, one `mma.sync` m16n8k32 (k 32) or m16n8k16 (k 16) of signed bytes from sm_80;
+## below, `m8n8k16` for each 8 rows and 16 of k. The sums are exact (wrapping at 32 bits).
+fn Tx.coop_mma8(mut self, at int, ty int, id int)
+    ta := self.types.get(self.type_of(self.arg(at, 2))) else Ty(kind: TK_OTHER)
+    bt := self.types.get(self.type_of(self.arg(at, 3))) else Ty(kind: TK_OTHER)
+    av := self.val(self.arg(at, 2))
+    bv := self.val(self.arg(at, 3))
+    cv := self.val(self.arg(at, 4))
+    d := self.def(id, ty)
+    mut ok := ta.k == bt.k and ta.cu == 0 and bt.cu == 1 and cv.len() == 8 and d.len() == 8
+    for r in cv.concat(d)
+        ok = ok and r.starts_with("%r") and not r.starts_with("%rd") and not r.starts_with("%rs")
+    if not ok
+        self.fail("an 8-bit cooperative matrix product that is not of an A and a B of one k into `int` sums")
+        return
+    k32 := ta.k == 32
+    for h in 0..2
+        dd := "\{{d[4 * h]}, {d[4 * h + 1]}, {d[4 * h + 2]}, {d[4 * h + 3]}}"
+        cc := "\{{cv[4 * h]}, {cv[4 * h + 1]}, {cv[4 * h + 2]}, {cv[4 * h + 3]}}"
+        if self.cc >= 80
+            self.sm = self.sm.max(80)
+            if k32
+                aa := "\{{av[0]}, {av[1]}, {av[2]}, {av[3]}}"
+                self.emit("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {dd}, {aa}, \{{bv[2 * h]}, {bv[2 * h + 1]}}, {cc};")
+            else
+                self.emit("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {dd}, \{{av[0]}, {av[1]}}, \{{bv[h]}}, {cc};")
+            continue
+        self.sm = self.sm.max(75)
+        # rows g (top, a0 / a2) and g + 8 (bottom, a1 / a3), k 0..15 then 16..31
+        for mh in 0..2
+            d2 := "\{{d[4 * h + 2 * mh]}, {d[4 * h + 2 * mh + 1]}}"
+            c2 := "\{{cv[4 * h + 2 * mh]}, {cv[4 * h + 2 * mh + 1]}}"
+            if k32
+                self.emit("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {d2}, \{{av[mh]}}, \{{bv[2 * h]}}, {c2};")
+                self.emit("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {d2}, \{{av[2 + mh]}}, \{{bv[2 * h + 1]}}, {d2};")
+            else
+                self.emit("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {d2}, \{{av[mh]}}, \{{bv[h]}}, {c2};")
+
+## The instructions of `AIL.coop.1` (std.gpu.61) on the accumulators' fragments: component `4 h + 2 i + e` of a lane is row
+## `g + 8 i`, column `2 t + e + 8 h`, so it reads `u` at rows g and g + 8 and `v` at columns 2t, 2t + 1, 2t + 8, 2t + 9 (two
+## `v2` loads where `v` is 8-byte aligned). 1: `f += u[r] * v[c] * float(i)` (the conversion exact, then a product and a
+## fused multiply-add); 2: `f += u[r] * v[c]` (one fused multiply-add); 3: `j += u[r] * v[c] * i` (`mul.lo` and `mad.lo`).
+fn Tx.coop_elem(mut self, at int, ty int, id int)
+    inst := self.arg(at, 3)
+    if inst < 1 or inst > 3
+        self.fail("AIL.coop instruction {inst}")
+        return
+    fv := self.val(self.arg(at, 4))
+    iv := if inst == 2 then fv else self.val(self.arg(at, 5))
+    nu := if inst == 2 then 5 else 6
+    nv := nu + 1
+    d := self.def(id, ty)
+    if fv.len() != 8 or iv.len() != 8 or d.len() != 8
+        self.fail("an AIL.coop instruction on values that are not 16 x 16 accumulators")
+        return
+    self.lane_regs()
+    fl := inst != 3
+    cls := if fl then "f" else "r"
+    pt := if fl then "f32" else "b32"
+    mut us := List[str]()
+    up := self.ptrs.get(self.arg(at, nu)) else
+        self.fail("an AIL.coop vector that is not a known pointer")
+        return
+    if up.space != SP_SHARED
+        self.fail("an AIL.coop vector outside workgroup memory")
+        return
+    ua := self.tmp("rd")
+    self.emit("mul.wide.u32 {ua}, {self.lane_g}, 4;")
+    self.emit("add.u64 {ua}, {ua}, {up.addr};")
+    for i in 0..2
+        u := self.tmp(cls)
+        self.emit("ld.shared.{pt} {u}, [{ua}+{32 * i}];")
+        us.push(u)
+    vp := self.ptrs.get(self.arg(at, nv)) else
+        self.fail("an AIL.coop vector that is not a known pointer")
+        return
+    if vp.space != SP_SHARED
+        self.fail("an AIL.coop vector outside workgroup memory")
+        return
+    va := self.tmp("rd")
+    self.emit("mul.wide.u32 {va}, {self.lane_t2}, 4;")
+    self.emit("add.u64 {va}, {va}, {vp.addr};")
+    mut vs := List[str]()
+    for h in 0..2
+        v0 := self.tmp(cls)
+        v1 := self.tmp(cls)
+        if vp.al >= 8
+            self.emit("ld.shared.v2.{pt} \{{v0}, {v1}}, [{va}+{32 * h}];")
+        else
+            self.emit("ld.shared.{pt} {v0}, [{va}+{32 * h}];")
+            self.emit("ld.shared.{pt} {v1}, [{va}+{32 * h + 4}];")
+        vs.push(v0)
+        vs.push(v1)
+    for h in 0..2
+        for i in 0..2
+            for e in 0..2
+                c := 4 * h + 2 * i + e
+                v := vs[2 * h + e]
+                if inst == 3
+                    uvi := self.tmp("r")
+                    self.emit("mul.lo.s32 {uvi}, {us[i]}, {v};")
+                    self.emit("mad.lo.s32 {d[c]}, {iv[c]}, {uvi}, {fv[c]};")
+                    continue
+                if inst == 2
+                    self.emit("fma.rn.f32 {d[c]}, {us[i]}, {v}, {fv[c]};")
+                    continue
+                uv := self.tmp("f")
+                self.emit("mul.rn.f32 {uv}, {us[i]}, {v};")
+                x := self.tmp("f")
+                self.emit("cvt.rn.f32.s32 {x}, {iv[c]};")
+                self.emit("fma.rn.f32 {d[c]}, {uv}, {x}, {fv[c]};")

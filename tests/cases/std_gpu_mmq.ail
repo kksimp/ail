@@ -1,0 +1,190 @@
+## std.gpu.55 and std.gpu.61 (kksimp/ail#2508): the int8 batched product of K-quant matrices on CUDA's tensor cores
+## (`kquant.mmq_gemm_pipeline`, `tools/gpu/msl/gemmq.h`). With no device: the kernels translate to SPIR-V with 8-bit
+## cooperative matrices and the `AIL.coop.1` instructions, and `std.gpu.ptx` makes their loads `ldmatrix` and their products
+## `mma.sync` of signed bytes (m16n8k32 for Q4_K and m16n8k16 for Q6_K from sm_80, m8n8k16 for sm_75); an 8-bit A loaded
+## column-major is a `PtxError`. Where `kquant.mmq_available(dev)` (CUDA from compute capability 7.5): Q4_K and Q6_K products
+## of batches that do not fill a tile, into a part of a stacked output with a bias, against `gemm_k_pipeline` (f32 weights and
+## activations) within the activations' rounding. Prints `gpu mmq ok` on every host.
+use std.gpu
+use std.gpu.kquant
+use std.gpu.msl
+use std.gpu.ptx
+use std.gpu.quant
+
+fn count(text str, s str) int
+    text.split(s).len() - 1
+
+fn translate() ! msl.MslError
+    for fmt in [4, 6]
+        for bt in [32, 64]
+            lib := msl.compile(kquant.mmq_source(fmt, bt))?
+            k := lib.kernel("gemm_q8")?
+            q := lib.kernel("mmq_quant")?
+            assert(k.coop and k.simd, "std.gpu.61: the int8 kernel is a cooperative one")
+            ct := bt / 32
+            for cc in [75, 86]
+                text := ptx.from_spirv_for(k.words, cc) else e
+                    assert(false, "std.gpu.61: gemm_q8 {fmt} {bt} for sm_{cc}: {e}")
+                    return
+                qt := ptx.from_spirv_for(q.words, cc) else e
+                    assert(false, "std.gpu.61: mmq_quant for sm_{cc}: {e}")
+                    return
+                assert(qt.contains("shfl.sync"), "std.gpu.61: mmq_quant has its SIMD-group maxima")
+                # a step: Q4_K two sub-blocks of 32 columns, Q6_K four groups of 16, each a product of every tile pair
+                prods := (if fmt == 4 then 2 else 4) * ct * 2
+                mma := if cc
+                    >= 80 then count(
+                        text,
+                        if fmt
+                            == 4 then "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32" else "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32",
+                    ) else count(text, "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32")
+                want := prods * (if cc >= 80 then 2 elif fmt == 4 then 8 else 4)
+                ldm := count(
+                    text,
+                    if fmt
+                        == 4 then "ldmatrix.sync.aligned.m8n8.x4.shared.b16" else "ldmatrix.sync.aligned.m8n8.x2.shared.b16",
+                )
+                lwant := (if fmt == 4 then 2 else 4) * (ct + 2)
+                assert(
+                    mma == want and ldm == lwant,
+                    "std.gpu.61: gemm_q8 {fmt} {bt} sm_{cc}: {mma} mma (want {want}), {ldm} ldmatrix (want {lwant})",
+                )
+    blib := msl.compile(
+        [
+            "#include <metal_stdlib>",
+            "using namespace metal;",
+            "kernel void bad(device int *o [[buffer(0)]], uint tid [[thread_index_in_threadgroup]]) \{",
+            "    threadgroup uint a[16 * 8];",
+            "    a[tid] = tid;",
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+            "    coop_char16x32_a ma;",
+            "    coop_load(ma, a, 8, 1);",
+            "    coop_int16x16_acc acc = coop_int16x16_acc(0);",
+            "    coop_char32x16_b mb;",
+            "    coop_load(mb, a, 8, 1);",
+            "    coop_multiply_accumulate(acc, ma, mb, acc);",
+            "    threadgroup int c[256];",
+            "    coop_store(acc, c, 16, 0);",
+            "    o[tid] = c[tid];",
+            "}",
+        ].join("\n"),
+    )?
+    bad := blib.kernel("bad")?
+    _ := ptx.from_spirv_for(bad.words, 86) else e
+        assert(e.why.contains("row-major"), "std.gpu.61: {e.why}")
+        return
+    assert(false, "std.gpu.61: an 8-bit A loaded column-major translated")
+
+## `n` bytes from a simple generator, for the K-quant blocks.
+fn noise(n int, seed int) List[int]
+    mut s := seed
+    mut out := List[int]()
+    for _ in 0..n
+        s = (s * 1103515245 + 12345) % 2147483648
+        out.push(s.shr(16).bit_and(255))
+    out
+
+fn products(dev gpu.Device) ! gpu.GpuError
+    rows := 100
+    cols := 512
+    ostride := 128
+    obase := 14
+    mut kb := List[int]()
+    for r in 0..rows
+        for blk in 0..cols / 256
+            # Q4_K: d 1/16, dmin 1/32, then 12 bytes of scales and mins and 128 of nibbles
+            kb.extend([0x00, 0x2C, 0x00, 0x28])
+            kb.extend(noise(140, r * 31 + blk))
+    mut qb := List[int]()
+    for r in 0..rows
+        for blk in 0..cols / 256
+            seed := r * 37 + blk + 7
+            # Q6_K: 192 bytes of ql and qh, 16 scales from -8 to 7, d 1/128
+            qb.extend(noise(192, seed))
+            qb.extend([(b % 16 + 248) % 256 for b in noise(16, seed + 1)])
+            qb.extend([0x00, 0x20])
+    for ntok in [20, 33, 70]
+        mut xv := List[float]()
+        for t in 0..ntok
+            for c in 0..cols
+                xv.push(((t * 11 + c * 7) % 23).to_float() / 11.0 - 1.0)
+        # one large activation: its block's other numbers keep their bits through the scales of 32
+        xv[5] = 40.0
+        x := dev.buffer(4 * ntok * cols)?
+        x.write_f32(xv)
+        bias := dev.buffer(4 * ostride)?
+        bias.write_f32([(r % 5).to_float() for r in 0..ostride])
+        l := kquant.mmq_layout(ntok, cols)
+        mq := dev.buffer(l.size)?
+        qp := kquant.mmq_quant_pipeline(dev)?
+        for fmt in [4, 6]
+            blocks := if fmt == 4 then kb else qb
+            w := dev.upload(bytes.from_list([b.to_u8() for b in blocks]))?
+            reference := dev.buffer(4 * ntok * ostride)?
+            reference.write_f32([0.0 for _i in 0..ntok * ostride])
+            kp := quant.gemm_k_pipeline(dev, fmt, 32, false)?
+            dev.run_all([quant.gemm_k_job(
+                kp,
+                w,
+                x,
+                bias,
+                reference,
+                rows,
+                cols,
+                ntok,
+                true,
+                32,
+                ostride,
+                obase,
+                [],
+            )])?
+            want := reference.read_f32(ntok * ostride)
+            mut top := 0.0
+            for v in want
+                top = top.max(v.abs())
+            for bt in [32, 64]
+                out := dev.buffer(4 * ntok * ostride)?
+                out.write_f32([0.0 for _i in 0..ntok * ostride])
+                gp := kquant.mmq_gemm_pipeline(dev, fmt, bt)?
+                dev.run_all([
+                    kquant.mmq_quant_job(qp, x, 0, mq, l, cols, ntok),
+                    kquant.mmq_gemm_job(
+                        gp,
+                        w,
+                        0,
+                        mq,
+                        l,
+                        bias,
+                        out,
+                        rows,
+                        cols,
+                        ntok,
+                        true,
+                        bt,
+                        ostride,
+                        obase,
+                    ),
+                ])?
+                got := out.read_f32(ntok * ostride)
+                for i in 0..ntok * ostride
+                    r := i % ostride
+                    inside := r >= obase and r < obase + rows
+                    ok := if inside then (got[i] - want[i]).abs()
+                        <= 0.01 * top + 0.000001 else got[i]
+                        == 0.0
+                    assert(
+                        ok,
+                        "std.gpu.55: int8 K-quant {fmt} tile {bt} tokens {ntok} element {i}: {got[i]}, want {want[i]}",
+                    )
+
+fn main() ! gpu.GpuError
+    translate() else e
+        assert(false, "std.gpu.61: {e.why}")
+    dev := gpu.open() else
+        print("gpu mmq ok")
+        return
+    if not kquant.mmq_available(dev)
+        print("gpu mmq ok")
+        return
+    products(dev)?
+    print("gpu mmq ok")

@@ -1672,6 +1672,8 @@ pub struct Prefiller
     sn2_alt gpu.Buffer
     pend List[gpu.Prepared]
     pend_enc List[int]
+    ## The int8 products' activations (`kquant.mmq_gemm_job`, `AIL_GPU_MMQ=1`): `nmax` tokens of the widest input, or 4 bytes.
+    mq gpu.Buffer
 
 ## The pipelines a `Prefiller` made, by key (std.gpu.51).
 struct PipeCache
@@ -1828,6 +1830,12 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         sn2_alt: dev.buffer(2 * nmax * c.hd)?,
         pend: List[gpu.Prepared](),
         pend_enc: List[int](),
+        mq: dev.buffer(
+            if d.kqs.len() > 0 and kquant.mmq_wanted(dev) then kquant.mmq_layout(
+                nmax,
+                big,
+            ).size else 4,
+        )?,
     )
 
 ## Whether the batched products run on the matrix units, and with how many simdgroups a threadgroup: from 4 tokens up (the M2
@@ -2051,6 +2059,9 @@ fn Prefiller.kprods_e(
                 jobs.push(j)
                 at += k.rows
         return jobs
+    # the int8 products (`AIL_GPU_MMQ=1`) take no epilogue and no split-K (`epi_ok` is false where they run)
+    if epi == 0 and self.mmq_on(ntok)
+        return self.mmq_prods(m, x, cols, out, ntok, tok0)?
     if epi == 2
         k0 := m.kparts[0]
         one := m.kparts.len() == 1
@@ -2131,6 +2142,60 @@ fn parts_apart(jobs List[gpu.Job]) List[gpu.Job]
         j.apart = i > 0
         out.push(j)
     out
+
+## Whether a batch of `ntok` tokens takes the int8 products of K-quant matrices (`mmq_prods`, `AIL_GPU_MMQ=1` on CUDA): more than
+## 16 tokens, and the activations' buffer made at `open_prefiller`.
+fn Prefiller.mmq_on(self, ntok int) bool
+    ntok > 16 and self.mq.size() > 4
+
+## The K-quant matrix `m` by tokens `tok0 ..` (`ntok`) of `x` as `kprods`, with the int8 products of `kquant.mmq_gemm_job` (CUDA,
+## `AIL_GPU_MMQ=1`): the activations rounded to 8-bit integers once, then one product a part, each writing its rows.
+fn Prefiller.mmq_prods(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    cols int,
+    out gpu.Buffer,
+    ntok int,
+    tok0 int,
+) List[gpu.Job] ! gpu.GpuError
+    dev := self.dec.dev
+    l := kquant.mmq_layout(self.nmax, cols)
+    bt := kquant.mmq_tile(ntok)
+    if not self.pipes.m.contains("mmq quant")
+        self.pipes.m["mmq quant"] = kquant.mmq_quant_pipeline(dev)?
+    mut jobs := [kquant.mmq_quant_job(
+        self.pipes.m["mmq quant"],
+        x,
+        4 * cols * tok0,
+        self.mq,
+        l,
+        cols,
+        ntok,
+    )]
+    mut at := 0
+    for k in m.kparts
+        key := "mmq {k.fmt} {bt}"
+        if not self.pipes.m.contains(key)
+            self.pipes.m[key] = kquant.mmq_gemm_pipeline(dev, k.fmt, bt)?
+        jobs.push(kquant.mmq_gemm_job(
+            self.pipes.m[key],
+            k.w,
+            0,
+            self.mq,
+            l,
+            m.bias,
+            out,
+            k.rows,
+            m.cols,
+            ntok,
+            m.has_bias,
+            bt,
+            m.rows,
+            at,
+        ))
+        at += k.rows
+    jobs
 
 ## The most tokens whose K-quant products are the decode step's, once a token (`kprods`): none by default (an RTX 3070 ran
 ## passes of 2 to 8 tokens in 334 to 411 ms with 4 or 8, against 151 to 170 ms with the tile of 8: a job a token and part,
@@ -2859,6 +2924,7 @@ fn Prefiller.apply_res(
 ) List[gpu.Job] ! gpu.GpuError
     nojobs := List[gpu.Job]()
     if self.coop_tile(ntok) == 0
+        or (m.kparts.len() > 0 and self.mmq_on(ntok))
         or self.dec.cfg.res_scale != 1.0
         or (env.get("AIL_GPU_SPLITK_RES") else "") == "0"
         return nojobs
@@ -2915,6 +2981,7 @@ fn Prefiller.epi_ok(self, m QMat, ntok int, epi int) bool
             return false
     if m.kparts.len() > 0
         return not (ntok <= self.kq_small() and self.dec.kqs.len() > 0 and (4 * m.rows) % 256 == 0)
+            and not self.mmq_on(ntok)
     if not self.float_products() or self.st_ok(m, ntok)
         return false
     # `gemm_mx`'s SwiGLU pairs a lane's gate and up fragments (`quant.gemm_x_epi`)

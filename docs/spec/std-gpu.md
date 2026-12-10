@@ -935,7 +935,19 @@ of 32 x 64, 2 of the larger) at `1 / copies` of the steps plus about 4 steps a t
 copy's; the residual of `o` and `down` is then added in the sum in place of the separate add. `AIL_GPU_SPLITK=0` never
 splits, `AIL_GPU_SPLITK=N` splits every cooperative product in N, `AIL_GPU_SPLITK_RES=0` keeps the separate add, and
 `AIL_GPU_GEMM_TILE=auto` weighs the tiles of 32 x 64, 64 x 64 and, pipelined, 64 x 128 and 128 x 64 (tokens x rows) too, a tile's time taken as 0.2 + 0.8 of its share of a 64 x 64 tile's numbers (32 x 64 is 0.6). tests/cases/std_gpu_splitk.ail
-checks the sum on every device and 1, 2, 3 and 5 copies against the whole product where `coop_matrix()`. `quant.gemm_x_pipeline(dev, g)` (Metal only, else a `GpuError`) and
+checks the sum on every device and 1, 2, 3 and 5 copies against the whole product where `coop_matrix()`. 
+*(experimental)* `kquant.mmq_quant_pipeline(dev)` and `kquant.mmq_gemm_pipeline(dev, fmt,
+bt)` (`fmt` 4 or 6, `bt` 32 or 64; a `GpuError` unless `kquant.mmq_available(dev)`: CUDA where `coop_matrix()`) are the int8
+product of a K-quant matrix (`tools/gpu/msl/gemmq.h`, the shape of llama.cpp's MIT-licensed MMQ, an algorithm port):
+`mmq_quant_job(p, x, xoff, mq, l, cols, ntok)` rounds each token's activations to 8-bit integers into `mq` (laid out by
+`kquant.mmq_layout(ntok, cols)`), x = q * d * e with `d` = M / 1016 for the largest magnitude M of a block of 256 and `e` 8, 4, 2
+or 1 the smallest for which a block of 32 fits (|q| at most 127, rounded to nearest), with each block of 32's exact sum; then
+`mmq_gemm_job(p, w, woff, mq, l, bias, out, rows, cols, ntok, hasb, bt, ostride, obase)` writes `out` as `gemm_k_job`: the
+weights unpacked to signed bytes, exact 32-bit sums of a block of 256 times `d * d_w` (Q4_K the minimums times the exact sums).
+Its error against the exact product is within half of each activation's step `d * e` times `|w|`, summed, plus `1e-5` of the
+sum of the terms' magnitudes. A `Prefiller` opened with `AIL_GPU_MMQ=1` on such a device runs its K-quant products of more than
+16 tokens this way, one rounding a product (`AIL_GPU_MMQ_TILE` 32 or 64 sets the tile, else 64 past 32 tokens).
+tests/cases/std_gpu_mmq.ail checks the translation everywhere and the products on CUDA. The int8 products take no epilogue and no split-K: with them a `Prefiller` adds the residual and makes the SwiGLU in their own passes. `quant.gemm_x_pipeline(dev, g)` (Metal only, else a `GpuError`) and
 `quant.gemm_x_job(p, g, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, ostride, obase, offs)` are the MLX matrix's
 product in the tile shape of MLX's own quantized product (`tools/gpu/msl/gemmx.h`, an algorithm port of MLX's MIT-licensed
 `affine_qmm_t`): a `quant.GemmX` `g` of `bm` tokens (32 or 64) by `bn` rows (32, 64 or 128) by `bk` columns a step (32 or 64,
@@ -1205,7 +1217,15 @@ compute capability 8.0 (two m16n8k8 at 7.5), its half products summed in `float`
 precision (the `.f16` form, two halves a register) for a `coop_half16x16_acc`. `quant.gemm_c_pipeline` sums
 `AIL_GPU_VK_F16ACC` (Vulkan) or `AIL_GPU_CUDA_F16ACC` (CUDA) columns at a time in half accumulators before adding them into
 its `float` ones, the tensor cores' fast form on GeForce GPUs; 0, the default, sums in `float` throughout, and the partial sums
-of more columns lose more precision (they are rounded to half).
+of more columns lose more precision (they are rounded to half). On CUDA only
+there are also 8-bit ones: `coop_char16x32_a` and `coop_char32x16_b` (k 32), `coop_char16x16_a` and `coop_char16x16_b` (k 16),
+signed bytes, and `coop_int16x16_acc`; an A loads row-major and a B column-major from a `threadgroup` array of `char` or of
+32-bit integers (the stride in those), with rows 4-byte aligned (one `ldmatrix` where 16-byte aligned), and
+`coop_multiply_accumulate` of them is exact (`mma.sync` m16n8k32 or m16n8k16 of signed bytes from compute capability 8.0,
+m8n8k16 at 7.5). `coop_scale_accumulate(f, i, u, v)` (`f[r][c] += u[r] * v[c] * float(i[r][c])`), `coop_outer_accumulate(f, u,
+v)` (`f[r][c] += u[r] * v[c]`) and `coop_int_scale_accumulate(j, i, u, v)` (`j[r][c] += u[r] * v[c] * i[r][c]`, wrapping) take
+`u` and `v` as pointers to 16 `float` (`int` for the last) in `threadgroup` memory; they are the `AIL.coop.1` instructions,
+which only `std.gpu.ptx` translates.
 *(ADR 1501, ADR 1494)*
 
 ```ail rules=std.gpu.61 norun
