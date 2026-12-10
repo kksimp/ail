@@ -55,6 +55,14 @@ credited in `NOTICE`. libjxl stays the oracle only: every ported feature is test
   flag "skip adaptive LF smoothing"; libjxl's recompressed JPEGs leave it clear and the quantized LF is used as coded,
   so it is not required.
 
+- **Dequant modes 1 to 5** (std.jxl.8), from jxl-oxide's `jxl-vardct`: libjxl's encoder writes only default
+  tables, so `tools/jxl/dequant_fixtures.py` rewrites the HF global section of libjxl files to give tables in each mode
+  (on their own tables, and modes 2 to 4 on the DCT8 table, since libjxl picked no DCT4 blocks), checks that each
+  rewrite changes libjxl's decode, and takes libjxl's decode as the reference: 8 files within 1. Swapping the AFV or
+  DCT4x8 parameter positions puts them 34 to 134 levels off, so the tests pin the layout. This also fixed the table
+  order: the bitstream gives DCT4x8 and AFV before the large DCTs, which mode-6 and mode-7 tables past the ninth had
+  read in the wrong place.
+
 ## Rejected alternatives
 
 - Option B: `jbrd` has no public description to work from; the result could not be exact.

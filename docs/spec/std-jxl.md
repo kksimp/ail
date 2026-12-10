@@ -58,8 +58,7 @@ every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl w
 grey with alpha, 16-bit, palettes, several groups, a container file, an animation and text with patches. *(ADR 1546)*
 
 **std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines on an upsampled frame, splines or
-noise on a frame that is not XYB, dequant matrices given by
-parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled apart from the colour in a reference frame or with patches, chroma subsampling with extra channels, an XYB image with an unknown transfer, a
+noise on a frame that is not XYB, an extra channel upsampled apart from the colour in a reference frame or with patches, chroma subsampling with extra channels, an XYB image with an unknown transfer, a
 custom opsin matrix on an XYB image, patches on integer samples (lossless
 frames and extra channels) with a mode other than replace and add, patches with blend modes other than replace, add and multiply, a
 subsampled extra channel, a restoration filter on a modular frame that is not XYB, blend modes 5 and up, and a delta palette entry with a negative index or the self-correcting predictor. *(ADRs 1546, 1557)*
@@ -88,7 +87,9 @@ them (ADR 1557). A progressive frame's HF passes each add their coefficients shi
 pass's shift. An LF frame (level 1 to 3, decoded at 1/8, 1/64 or 1/512 of the size, VarDCT or modular) is not shown;
 its XYB samples, B taken relative to Y, are the LF of the next frame that names it, whose LF groups then carry no LF
 coefficients and which skips adaptive LF smoothing. Custom dequant matrices in mode 6 give per channel distance bands (the first times 64) weighted as the
-default DCT tables are. Extra channels (alpha)
+default DCT tables are; modes 1 to 5 (Hornuss, DCT2, DCT4, DCT4x8, AFV; allowed on the six 8x8 tables only) give
+their parameters (the first ones times 64) and bands in the shapes of the default tables of those transforms. The 17
+tables come in libjxl's order, DCT4x8 and AFV before the large DCTs (ADR 1557). Extra channels (alpha)
 decode as modular images beside the XYB planes. A grey image gives the green channel. Samples are rounded to the
 image's bit depth; the tests require every sample within 1 of libjxl's decoder, since float rounding differs.
 *(ADR 1546)*

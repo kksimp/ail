@@ -3491,57 +3491,72 @@ fn band_weights(params List[float], rows int, cols int) List[float]
 # The default weights of table `t` for channel `c`, rows = short side.
 fn default_weights(t int, c int) List[float]
     if t == 1
-        p := [[280.0, 3160.0, 3160.0], [60.0, 864.0, 864.0], [18.0, 200.0, 200.0]][c]
-        mut w := List[float]()
-        mut i := 0
-        while i < 64
-            w.push(p[0])
-            i += 1
-        w[1] = p[1]
-        w[8] = p[1]
-        w[9] = p[2]
-        return w
+        return hornuss_weights(
+            [[280.0, 3160.0, 3160.0], [60.0, 864.0, 864.0], [18.0, 200.0, 200.0]][c],
+        )
     if t == 2
-        p := [
-            [3840.0, 2560.0, 1280.0, 640.0, 480.0, 300.0],
-            [960.0, 640.0, 320.0, 180.0, 140.0, 120.0],
-            [640.0, 320.0, 128.0, 64.0, 32.0, 16.0],
-        ][c]
-        mut w := List[float]()
-        mut i := 0
-        while i < 64
-            y := i / 8
-            x := i % 8
-            w.push(if x >= 4 or y >= 4 then (if x >= 4 and y >= 4 then p[5] else p[4]) else if x >= 2 or y >= 2 then (if x >= 2 and y >= 2 then p[3] else p[2]) else if x == 1 and y == 1 then p[1] else p[0])
-            i += 1
-        w[0] = 1.0
-        return w
+        return dct2_weights(
+            [
+                [3840.0, 2560.0, 1280.0, 640.0, 480.0, 300.0],
+                [960.0, 640.0, 320.0, 180.0, 140.0, 120.0],
+                [640.0, 320.0, 128.0, 64.0, 32.0, 16.0],
+            ][c],
+        )
     if t == 3
-        w4 := band_weights(dq_params(3, c), 4, 4)
-        mut w := List[float]()
-        mut i := 0
-        while i < 64
-            w.push(w4[(i / 16) * 4 + (i % 8) / 2])
-            i += 1
-        return w
+        return dct4_weights([1.0, 1.0], dq_params(3, c))
     if t == 15
-        w48 := band_weights(dq_params(15, c), 4, 8)
-        mut w := List[float]()
-        mut i := 0
-        while i < 64
-            w.push(w48[(i / 16) * 8 + i % 8])
-            i += 1
-        return w
+        return dct4x8_weights([1.0], dq_params(15, c))
     if t == 16
-        return afv_weights(c)
+        return afv_weights(dq_params(16, c), dq_params(15, c), dq_params(3, c))
     rows := [8, 0, 0, 0, 16, 32, 8, 8, 16, 64, 32, 128, 64, 256, 128][t]
     cols := [8, 0, 0, 0, 16, 32, 16, 32, 32, 64, 64, 128, 128, 256, 256][t]
     band_weights(dq_params(t, c), rows, cols)
 
-fn afv_weights(c int) List[float]
-    p := dq_params(16, c)
-    w4 := band_weights(dq_params(3, c), 4, 4)
-    w48 := band_weights(dq_params(15, c), 4, 8)
+# The 8x8 weights of the parameter modes (I.2.4): mode 1, Hornuss (identity).
+fn hornuss_weights(p List[float]) List[float]
+    mut w := List[float]()
+    for _ in 0..64
+        w.push(p[0])
+    w[0] = 1.0
+    w[1] = p[1]
+    w[8] = p[1]
+    w[9] = p[2]
+    w
+
+# Mode 2, DCT2: one weight per 2x2 band, then per 4x4 band (sides and corner each).
+fn dct2_weights(p List[float]) List[float]
+    mut w := List[float]()
+    for i in 0..64
+        y := i / 8
+        x := i % 8
+        w.push(if x >= 4 or y >= 4 then (if x >= 4 and y >= 4 then p[5] else p[4]) else if x >= 2 or y >= 2 then (if x >= 2 and y >= 2 then p[3] else p[2]) else if x == 1 and y == 1 then p[1] else p[0])
+    w[0] = 1.0
+    w
+
+# Mode 3, DCT4: 4x4 distance bands, each repeated over 2x2, the lowest three divided.
+fn dct4_weights(p List[float], bands List[float]) List[float]
+    w4 := band_weights(bands, 4, 4)
+    mut w := List[float]()
+    for i in 0..64
+        w.push(w4[(i / 16) * 4 + (i % 8) / 2])
+    w[1] = w[1] / p[0]
+    w[8] = w[8] / p[0]
+    w[9] = w[9] / p[1]
+    w
+
+# Mode 4, DCT4x8: 4x8 distance bands, each row repeated, one weight divided.
+fn dct4x8_weights(p List[float], bands List[float]) List[float]
+    w48 := band_weights(bands, 4, 8)
+    mut w := List[float]()
+    for i in 0..64
+        w.push(w48[(i / 16) * 8 + i % 8])
+    w[8] = w[8] / p[0]
+    w
+
+# Mode 5, AFV: 9 parameters, then the 4x8 and 4x4 distance bands.
+fn afv_weights(p List[float], b48 List[float], b44 List[float]) List[float]
+    w4 := band_weights(b44, 4, 4)
+    w48 := band_weights(b48, 4, 8)
     freq := [
         0.0,
         0.0,
@@ -3564,10 +3579,8 @@ fn afv_weights(c int) List[float]
     lo := freq[2]
     hi := freq[15] - lo + 0.000001
     mut w := List[float]()
-    mut i := 0
-    while i < 64
+    for _ in 0..64
         w.push(0.0)
-        i += 1
     mut y := 0
     while y < 4
         mut x := 0
@@ -3582,10 +3595,10 @@ fn afv_weights(c int) List[float]
             x += 1
         y += 1
     w[0] = 1.0
-    w[1] = p[0]
-    w[8] = p[1]
-    w[2] = p[2]
-    w[16] = p[3]
+    w[8] = p[0]
+    w[1] = p[1]
+    w[16] = p[2]
+    w[2] = p[3]
     w[18] = p[4]
     w
 
@@ -5563,10 +5576,48 @@ fn read_dequant(
     gcode Code,
     logtab List[int],
 ) ! JxlError
-    mut t := 0
-    while t < 17
+    mut k := 0
+    while k < 17
+        # The tables come in libjxl's order: DCT8, identity, DCT2, DCT4, DCT16, DCT32,
+        # DCT8x16, DCT8x32, DCT16x32, DCT4x8, AFV, then the large DCTs.
+        t := [0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 9, 10, 11, 12, 13, 14][k]
+        k += 1
         mode := b.u(3)
-        if mode == 7
+        if mode >= 1 and mode <= 5
+            if t > 3 and t < 15
+                return bad(
+                    JxlKind.BadStream,
+                    "dequant matrix mode {mode} for a table larger than 8x8",
+                )
+            mut fixed := List[List[float]]()
+            n := [0, 3, 6, 2, 1, 9][mode]
+            for _ in 0..3
+                mut row := List[float]()
+                for i in 0..n
+                    v := b.f16()
+                    row.push(if mode <= 2 or (mode == 5 and i < 6) then v * 64.0 else v)
+                fixed.push(row)
+            b1 := if mode >= 3 then dct_bands(mut b) else List[List[float]]()
+            b2 := if mode == 5 then dct_bands(mut b) else List[List[float]]()
+            mut c := 0
+            while c < 3
+                w := if mode
+                    == 1 then hornuss_weights(fixed[c]) else if mode
+                    == 2 then dct2_weights(fixed[c]) else if mode
+                    == 3 then dct4_weights(fixed[c], b1[c]) else if mode
+                    == 4 then dct4x8_weights(fixed[c], b1[c]) else afv_weights(
+                        fixed[c],
+                        b1[c],
+                        b2[c],
+                    )
+                mut inv := List[float]()
+                for x in w
+                    if not (x > 0.0 and x < 100000000.0)
+                        return bad(JxlKind.BadStream, "a dequant weight of {x}")
+                    inv.push(1.0 / x)
+                tab.weights[t * 3 + c] = inv
+                c += 1
+        elif mode == 7
             den := b.f16()
             rows := [8, 8, 8, 8, 16, 32, 8, 8, 16, 64, 32, 128, 64, 256, 128, 8, 8][t]
             cols := [8, 8, 8, 8, 16, 32, 16, 32, 32, 64, 64, 128, 128, 256, 256, 8, 8][t]
@@ -5600,9 +5651,17 @@ fn read_dequant(
                     w.push(1.0 / x)
                 tab.weights[t * 3 + c] = w
                 c += 1
-        elif mode != 0
-            return bad(JxlKind.Unsupported, "dequant matrix mode {mode} for table {t} (std.jxl.7)")
-        t += 1
+
+# The distance bands of a DCT-parameter table (I.2.4.3), per channel, the first times 64.
+fn dct_bands(mut b Br) List[List[float]]
+    nb := 1 + b.u(4)
+    mut out := List[List[float]]()
+    for _ in 0..3
+        mut row := List[float]()
+        for i in 0..nb
+            row.push(if i == 0 then b.f16() * 64.0 else b.f16())
+        out.push(row)
+    out
 
 # One HF group decoded on its own (for the parallel loop in decode_vardct): its
 # coefficients, or why it failed.
