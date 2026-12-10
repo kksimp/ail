@@ -668,6 +668,33 @@ fn module_tests(lines List[str], dir str) ModFiles
             out.hidden.push("use {u.path.split("/").join(".")} as {via}")
     out
 
+## test.sandbox.1: the manifest the build of the tests uses in place of `pkg_dir/ail.pkg`, or none when that one
+## does. The runner's `main` reads its own arguments (`env.args`), and `env` is not limited in a test's run, so a
+## `caps` list on the `package` line that leaves `env` out gets it added; nothing else changes. The program
+## itself was checked against the real manifest first (`ail check`, test.run.1).
+fn test_manifest(pkg_dir str) str?
+    text := fs.read_text("{pkg_dir}/ail.pkg") else return none
+    mut lines := text.lines()
+    for i in 0..lines.len()
+        mut body := lines[i]
+        if body.contains("#")
+            body = body.slice(0, body.find("#") else body.len())
+        words := [w for w in body.trim().split(" ") if not w.is_empty()]
+        # mod.pkg.2, mod.pkg.10: the `package` line, after an `ail` line and comments when there are any.
+        if words.is_empty() or words[0] != "package"
+            continue
+        k := words.index_of("caps") else return none
+        if k + 1 >= words.len()
+            return none
+        list := words[k + 1]
+        for e in list.split(",")
+            if e == "all" or e == "env" or e.starts_with("env=")
+                return none
+        wider := if list == "none" then "env" else "{list},env"
+        lines[i] = lines[i].replace(" caps {list}", " caps {wider}")
+        return "{lines.join("\n")}\n"
+    none
+
 ## The function that runs test `t` with its fixtures (test.fixture.4): each is set up in the order
 ## listed, a setup that fails ends the test as `setup of fixture NAME: ...` with the ones already
 ## set up torn down, and each teardown is deferred right after its setup so it always runs.
@@ -5135,13 +5162,16 @@ fn main() !
         for n in fs.list_dir(files[0]) else []
             if n.ends_with(".ail") and n != path.base(file) and not n.starts_with(".ail-test-")
                 unit = true
-    if unit or not mf.tests.is_empty()
+    pkg_dir := if dir.is_empty() then "." else dir
+    manifest := test_manifest(pkg_dir)
+    if unit or not mf.tests.is_empty() or manifest != none
         # The directory is copied so the modules' tests can be made `pub` without touching the tree.
         # Beside the directory, so its package's relative `dep ... path ../x` lines still find their modules.
-        pkg_dir := if dir.is_empty() then "." else dir
         scratch = "{pkg_dir}/../{SCRAP_PREFIX}{time.now_ms()}-{random.int(0, 999999999)}"
         fs.make_dir(scratch)? "creating {scratch}"
         fs.copy(pkg_dir, scratch)? "copying {dir}"
+        if m := manifest
+            fs.write_text("{scratch}/ail.pkg", m)? "writing {scratch}/ail.pkg"
     plain_copy := if dir.is_empty() then copy_name else "{dir}/{copy_name}"
     copy := if scratch.is_empty() then plain_copy else if unit then "{scratch}/{path.base(file)}" else "{scratch}/{copy_name}"
     exe := if unit then "{scratch}/.ail-test.bin" else "{copy}.bin"
