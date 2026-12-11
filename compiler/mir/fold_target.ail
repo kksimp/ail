@@ -1,0 +1,29 @@
+## The build's target as a constant (ADR 1562, amending ADR 0608; kksimp/ail#1974): the backend knows which
+## target it generates for, so `prim "target"` (prim.ail's codes: 0 Linux x86-64, 1 Linux ARM64, 2 macOS
+## ARM64, 3 Windows) is that number, and the runtime's `target() == N` tests fold away with the arms that
+## can't run. The lowered module stays the same for every target; each backend folds a function just before
+## it generates it.
+
+## `f` with `target()` as `t` and its tests folded; `f` itself when it never asks for the target.
+pub fn fold_target(f Func, t int) Func
+    if not asks_target(f)
+        return f
+    mut g := f
+    for b in 0..g.blocks.len()
+        for k in 0..g.blocks[b].insts.len()
+            i := g.blocks[b].insts[k]
+            if i.op == "prim" and i.name == "target"
+                mut c := inst(i.dst, "const", [])
+                c.imm = t
+                g.blocks[b].insts[k] = c
+    fold_in(mut g)
+    simplify_in(mut g)
+    merge_blocks_in(mut g)
+    g
+
+fn asks_target(f Func) bool
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "prim" and i.name == "target"
+                return true
+    false
