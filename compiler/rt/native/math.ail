@@ -57,8 +57,8 @@ fn float_max(a float, b float) float
 #
 # Algorithms after Sun's fdlibm (1993, permissive licence; the same code
 # FreeBSD's libm uses as msun), rewritten in the native subset: exp, ln,
-# sin, cos, tan, atan, atan2, pow, hypot, cbrt and log10; `expm1` and `tanh`
-# (fdlibm's s_expm1.c and s_tanh.c) serve the tensor activations. Each is accurate
+# sin, cos, tan, atan, atan2, pow, hypot, cbrt and log10; `expm1`, `tanh`, `sinh`
+# and `cosh` (fdlibm's s_expm1.c, s_tanh.c, e_sinh.c, e_cosh.c) serve the tensor activations. Each is accurate
 # to about one unit in the last place; `ail` tests compare them with the
 # platform's libm (see NOTICE and docs/decisions/0592).
 
@@ -288,6 +288,53 @@ fn float_tanh(x float) float
     if neg
         return 0.0 - z
     z
+
+## cosh(x) (after fdlibm e_cosh.c): below 22 it is `1 + t * t / (2 (1 + t))` over `t = expm1(|x|)`, which stays within
+## one unit in the last place where fdlibm's `exp(|x|) / 2 + 1 / (2 exp(|x|))` can be off by one more; above that fdlibm's
+## `exp` forms; past the overflow threshold (710.4758600739439) the result is infinity.
+fn float_cosh(x float) float
+    ix := fm_hi(x)
+    if ix >= 2146435072
+        return x * x
+    ax := x.abs()
+    if ix < 1077280768
+        t := float_expm1(ax)
+        w := 1.0 + t
+        if ix < 1015021568
+            return w
+        return 1.0 + (t * t) / (w + w)
+    if ix < 1082535490
+        return 0.5 * float_exp(ax)
+    if ax <= 710.4758600739439
+        w := float_exp(0.5 * ax)
+        t := 0.5 * w
+        return t * w
+    fm_inf()
+
+## sinh(x) (fdlibm e_sinh.c): odd, keeps the sign of a zero; infinity of the sign of `x` past the
+## overflow threshold.
+fn float_sinh(x float) float
+    ix := fm_hi(x)
+    if ix >= 2146435072
+        return x + x
+    h := if fm_sign(x) then -0.5 else 0.5
+    ax := x.abs()
+    if ix < 1077280768
+        if ix < 1043333120
+            return x
+        t := float_expm1(ax)
+        if ix < 1072693248
+            return h * (2.0 * t - t * t / (t + 1.0))
+        return h * (t + t / (t + 1.0))
+    if ix < 1082535490
+        return h * float_exp(ax)
+    if ax <= 710.4758600739439
+        w := float_exp(0.5 * ax)
+        t := h * w
+        return t * w
+    if fm_sign(x)
+        return 0.0 - fm_inf()
+    fm_inf()
 
 ## The coefficients of `erf` (fdlibm s_erf.c; Copyright (C) 1993 by Sun Microsystems, Inc., see NOTICE).
 ERF_ERX := 8.45062911510467529297e-01

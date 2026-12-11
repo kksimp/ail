@@ -3137,10 +3137,10 @@ fn main()
     print((0.0 / 0.0).pow(0.0))     # 1.0: pow(x, 0) is 1 even for nan
 ```
 
-**type.num.21** — *(experimental)* `x.tanh()` and `x.erf()` return a `float`: the hyperbolic tangent and the error
+**type.num.21** — *(experimental)* `x.tanh()`, `x.sinh()`, `x.cosh()` and `x.erf()` return a `float`: the hyperbolic tangent, sine and cosine and the error
 function (`erf(x)` is 2 / sqrt(pi) times the integral of `exp(-t * t)` from 0 to `x`). A `nan` gives `nan`; `tanh` of
-an infinity is 1 or -1, `erf` of one is 1 or -1, and both keep the sign of a zero. The algorithms are fdlibm's
-(`s_tanh.c` over `expm1`, `s_erf.c` over `exp`), so a result is within about one unit in the last place of the exact
+an infinity is 1 or -1, `erf` of one is 1 or -1, `sinh` of one is that infinity, `cosh` of one is positive infinity (as it is past about 710.48, where `exp` overflows), and both keep the sign of a zero. The algorithms are fdlibm's
+(`s_tanh.c` over `expm1`, `e_sinh.c` and `e_cosh.c` over `expm1` and `exp`, `s_erf.c` over `exp`), so a result is within about one unit in the last place of the exact
 value and is the same on every target. *(ADR 1431)*
 
 ```ail rules=type.num.21
@@ -3149,6 +3149,9 @@ fn main()
     print(1.0.erf())                # 0.8427007929497149
     print((-30.0).tanh())           # -1.0
     print((1.0 / 0.0).erf())        # 1.0
+    print(0.0.sinh())               # 0.0
+    print(0.0.cosh())               # 1.0
+    print(800.0.cosh())             # inf
 ```
 
 **type.num.22** — `a.mul_hi(b)` on `u64` values is the high 64 bits of the 128-bit product of `a` and `b`, read as unsigned
