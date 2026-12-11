@@ -148,22 +148,6 @@ fn gc_mark_in(c int, w int)
                 store64(load64(c) + 8 * top, bs)
                 store64(c + 16, top + 1)
 
-## Mark a list's element block and scan its first `len` elements; the rest is
-## unused. A block already marked (another pointer reached it) was queued
-## whole, so there is nothing to do.
-fn gc_mark_list_data(c int, w int, len int)
-    bs := gc_find(w)
-    if bs != 0
-        h := load64(bs)
-        kind := h.bit_and(255)
-        if kind != 0 and h.bit_and(256) == 0
-            store64(bs, h.bit_or(256))
-            if kind == KIND_LDATA
-                gc_scan_in(c, bs + 8, bs + 8 + 8 * len)
-            elif kind > KIND_FDATA and kind < 64
-                # Elements of `kind - KIND_FDATA` words each (native.flat.2).
-                gc_scan_in(c, bs + 8, bs + 8 + 8 * len * (kind - KIND_FDATA))
-
 fn gc_scan_range(from int, to int)
     # With AIL_LEAK the ranges are counted per root (leak.ail, san.leak.2).
     if hs(LK_STATE) != 0
@@ -171,55 +155,120 @@ fn gc_scan_range(from int, to int)
     else
         gc_scan_in(gc_stack(), from, to)
 
-## Most words are not heap addresses (integers, characters, small values), so
-## the range test is done here once per word, with the heap bounds read once,
-## and only a word inside the heap is looked up.
+## Mark what the words from `from` to `to` point at, onto mark stack `c`.
 fn gc_scan_in(c int, from int, to int)
-    base := hs(H_BASE)
-    top := hs(H_TOP)
-    mut p := from
-    while p < to
-        w := load64(p)
-        if w >= base and w < top
-            gc_mark_in(c, w)
-        p += 8
+    gc_mark_loop(c, from, to, false)
 
 ## Scan the queued objects until none is left (the collector alone).
 fn gc_drain()
-    c := gc_stack()
-    mut top := load64(c + 16)
-    while top > 0
-        top -= 1
-        store64(c + 16, top)
-        bs := load64(load64(c) + 8 * top)
-        h := load64(bs)
-        if h.bit_and(255) == KIND_LIST
-            # +0 len, +8 cap, +16 data: only the first `len` elements are live
-            gc_mark_list_data(c, load64(bs + 24), load64(bs + 8))
-        else
-            gc_scan_in(c, bs + 8, bs + 8 + h.shr(16) / 8 * 8)
-        top = load64(c + 16)
+    gc_mark_loop(gc_stack(), 0, 0, true)
 
 ## The same for a helper's mark stack `c` (gc_par.ail): it hands half of a
 ## long stack to the shared one while that is empty, so idle helpers get work.
 fn gc_drain_in(c int)
-    g := gc_stack()
-    mut top := load64(c + 16)
-    while top > 0
-        top -= 1
-        store64(c + 16, top)
-        bs := load64(load64(c) + 8 * top)
-        h := load64(bs)
-        n := h.shr(16)
-        if h.bit_and(255) == KIND_LIST
-            # +0 len, +8 cap, +16 data: only the first `len` elements are live
-            gc_mark_list_data(c, load64(bs + 24), load64(bs + 8))
-        else
-            gc_scan_in(c, bs + 8, bs + 8 + n / 8 * 8)
-        top = load64(c + 16)
-        if top >= GCP_SHARE and atomic_load(g + 16) == 0
+    gc_mark_loop(c, 0, 0, true)
+
+## The marking loop (#1974): scan the words from `from` to `to`, then, with
+## `drain`, pop the queued objects and scan each until the stack is empty.
+## One loop for both, with the state block's words read once, so an object
+## costs no call. Most words are not heap addresses (integers, characters,
+## small values), so the range test comes first. A word into a page of small
+## blocks (tag 1) or of leaf blocks (tag 6), the usual cases, is marked here:
+## the same steps as `gc_find_small`, `gc_mark_leaf` and `gc_mark_in`. Other
+## pages go to `gc_mark_in`. Two threads may mark one object at once
+## (parallel marking): both set the same bit and both scan it, which is only
+## work done twice.
+fn gc_mark_loop(c int, from int, to int, drain bool)
+    h := heap_state()
+    g := h + 8 * H_MARKS
+    base := load64(h + 8 * H_BASE)
+    top := load64(h + 8 * H_TOP)
+    pages := load64(h + 8 * H_PAGES)
+    mut p := from
+    mut end := to
+    while true
+        while p < end
+            w := load64(p)
+            p += 8
+            if w >= base and w < top
+                pi := ((w - base).shr(6) * PAGE_RECIP).shr(38)
+                t := load64(pages + 8 * pi)
+                tag := t.bit_and(255)
+                if tag == 1 or tag == 6
+                    pb := base + pi * PAGE
+                    csz := t.shr(16).bit_and(65535)
+                    k := ((w - pb) * t.shr(32)).shr(32)
+                    bs := pb + k * csz
+                    idx := t.shr(8).bit_and(255)
+                    # Blocks of the page being filled that are not yet handed
+                    # out may hold an old object's words: not objects.
+                    if bs + csz <= pb + PAGE
+                        and (bs < load64(h + 8 * (H_BUMP + idx)) or bs >= load64(h + 8 * (H_BEND + idx)))
+                        store8(load64(h + 8 * H_PMARK) + pi, 1)
+                        if tag == 6
+                            # A leaf block (mem.gc.7): a byte of the side map, the block unread.
+                            store8(load64(h + 8 * H_LMAP) + pi * LMAP_STRIDE + k, 1)
+                        else
+                            hd := load64(bs)
+                            kind := hd.bit_and(255)
+                            if kind != 0 and hd.bit_and(256) == 0
+                                store64(bs, hd.bit_or(256))
+                                if kind != KIND_STR and kind != KIND_BYTES and kind != KIND_ATOMIC
+                                    mut n := load64(c + 16)
+                                    if n >= load64(c + 8)
+                                        gc_stack_full(c)
+                                        n = load64(c + 16)
+                                    store64(load64(c) + 8 * n, bs)
+                                    store64(c + 16, n + 1)
+                else
+                    gc_mark_in(c, w)
+        if not drain
+            return
+        mut n := load64(c + 16)
+        # A helper hands half of a long stack to the empty shared one.
+        if n >= GCP_SHARE and atomic_load(g + 16) == 0
             gc_par_spill(c)
-            top = load64(c + 16)
+            n = load64(c + 16)
+        if n == 0
+            return
+        n -= 1
+        store64(c + 16, n)
+        bs := load64(load64(c) + 8 * n)
+        hd := load64(bs)
+        p = bs + 8
+        end = p + hd.shr(16) / 8 * 8
+        if hd.bit_and(255) == KIND_LIST
+            # +0 len, +8 cap, +16 data: only the first `len` elements are
+            # live. A data block already marked (another pointer reached it)
+            # was queued whole, so there is nothing to do.
+            end = p
+            d := gc_find(load64(bs + 24))
+            if d != 0
+                dh := load64(d)
+                kind := dh.bit_and(255)
+                if kind != 0 and dh.bit_and(256) == 0
+                    store64(d, dh.bit_or(256))
+                    p = d + 8
+                    if kind == KIND_LDATA
+                        end = p + 8 * load64(bs + 8)
+                    elif kind > KIND_FDATA and kind < 64
+                        # Elements of `kind - KIND_FDATA` words each (native.flat.2).
+                        end = p + 8 * load64(bs + 8) * (kind - KIND_FDATA)
+                    else
+                        end = p
+
+## `x / PAGE` for `0 <= x < 2^37` (the heap is at most 16 GiB) as
+## `(x.shr(6) * PAGE_RECIP).shr(38)`: PAGE is 64 * 265 and this is
+## ceil(2^38 / 265), exact for every `x.shr(6)` below 2^31 (checked for each
+## value). Three instructions where the division takes nine.
+PAGE_RECIP := 1037275121
+
+## Mark stack `c` is full: a helper's hands half to the shared one; the
+## shared one full is out of memory.
+fn gc_stack_full(c int)
+    if c == gc_stack()
+        fail(1, 0, 0)
+    gc_par_spill(c)
 
 ## Words 600-655 and 656-711 of the state block keep the sweep's windows.
 W_BUMP := 600
@@ -253,8 +302,10 @@ fn gc_sweep_block(k int) int
     r
 
 ## Put the free blocks of one page (chain `head`, whose last block is `last`)
-## in front of class `idx`'s chain of results block `r`.
+## in front of class `idx`'s chain of results block `r`, cut into batches of
+## the class's free list (`fl_cut`, heap.ail).
 fn gc_sweep_keep(r int, idx int, head int, last int)
+    fl_cut(idx, head, last)
     if load64(r + 8 * idx) == 0
         store64(r + 8 * (56 + idx), last)
     store64(r + 8 * idx, head)

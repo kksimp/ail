@@ -1,0 +1,55 @@
+# A binding of `m.get()` without `mut` reads the value in place; a `with` block copies it first (conc.share.5, conc.share.6, ADR 1515, #2428).
+struct Cfg
+    name str
+    items List[int]
+
+fn keep(c Cfg) Cfg
+    c
+
+fn main()
+    m := Mutex(Cfg(name: "a", items: [1, 2]))
+    x := m.get()
+    with m as mut v
+        v.items.push(3)
+        v.name = "b"
+    print("{x.name} {x.items.len()}")
+    y := m.get()
+    print("{y.name} {y.items.len()}")
+    mut z := y
+    z.items.push(4)
+    print("{y.items.len()} {z.items.len()} {m.get().items.len()}")
+    k := keep(y)
+    with m as mut v
+        v.items.push(5)
+        v.items.push(6)
+        print("inside {v.items.len()}")
+    print("{y.items.len()} {k.items.len()} {m.get().items.len()}")
+    m.set(Cfg(name: "c", items: []))
+    print("{y.name} {m.get().name}")
+    mut g := TaskGroup[int]()
+    for t in 0..4
+        g.add(spawn work(m, t))
+    rs := g.wait_all() else
+        print("trap")
+        return
+    mut bad := 0
+    for r in rs
+        bad += r
+    print("bad {bad} final {m.get().items.len()}")
+
+fn work(m Mutex[Cfg], t int) int
+    mut bad := 0
+    for i in 0..2000
+        if t % 2 == 0
+            with m as mut v
+                v.items.push(i)
+                v.items.push(i)
+        else
+            c := m.get()
+            n := c.items.len()
+            for j in 0..100
+                if c.items.len() != n
+                    bad += 1
+            if n % 2 != 0
+                bad += 1
+    bad
