@@ -1,4 +1,4 @@
-# 1562. Attention over a half-precision cache in single precision
+# 1563. Attention over a half-precision cache in single precision
 
 - **Status:** Accepted
 - **Date:** 2026-12-10

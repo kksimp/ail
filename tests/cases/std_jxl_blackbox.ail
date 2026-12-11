@@ -1,0 +1,48 @@
+## std.jxl.7, std.jxl.8: JPEG XL codestreams libjxl's encoder does not write, made by tools/jxl/blackbox_fixtures.py
+## (tests/data/jxl/blackbox/): blended frames beyond 0..1, a custom opsin matrix, patch blend modes 1-7,
+## extra channels shifted and upsampled apart, restoration filters on integer modular frames and delta
+## palettes. NAME.K.ref.jxl is libjxl's decode of frame K stored losslessly; every sample must be within 1.
+
+fn compare(name str)
+    data := fs.read_bytes("tests/data/jxl/blackbox/{name}.jxl") else b""
+    a := jxl.decode_animation(data) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    mut worst := 0
+    for k, fr in a.frames.enumerate()
+        want := fs.read_bytes("tests/data/jxl/blackbox/{name}.{k}.ref.jxl") else b""
+        b := jxl.decode_animation(want) else err
+            print("{name} reference {k}: {err.kind.name()}: {err.why}")
+            return
+        p := fr.img.pixels
+        q := b.frames[0].img.pixels
+        if p.len() != q.len()
+            print("{name} frame {k}: {p.len()} samples, want {q.len()}")
+            return
+        mut i := 0
+        while i < p.len()
+            worst = worst.max((p[i].to_int() - q[i].to_int()).abs())
+            i += 1
+    verdict := if worst <= 1 then "within 1" else "off by {worst}"
+    print("{name} {a.width}x{a.height} frames {a.frames.len()}: {verdict}")
+
+fn main()
+    for name in [
+        "blend_float_a",
+        "blend_float_b",
+        "opsin_matrix",
+        "opsin_quant",
+        "patches_rgb",
+        "patches_alpha",
+        "patches_ec2",
+        "patches_xyb",
+        "ec_shift",
+        "ec_shift_ups",
+        "ec_apart_ref",
+        "ec_apart_patches",
+        "filters_rgb",
+        "filters_grey12",
+        "palette_implicit",
+        "palette_wp",
+    ]
+        compare(name)

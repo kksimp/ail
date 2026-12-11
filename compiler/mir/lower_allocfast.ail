@@ -1,0 +1,266 @@
+## Small allocations at their call sites (native.alloc.1, ADR 1559, #1974).
+## A call of `rt.obj_new` with a constant size of at most 56 bytes, or of
+## `rt.list_news` / `rt.list_new` with a constant room of 1 to 29, becomes a
+## copy of the matching leaf of rt/native/alloc_fast.ail, specialised to the
+## constant arguments, and a test of its result: a block from the running
+## thread's cache goes straight on, 0 takes the original call, which does
+## everything the runtime does (one thread, collections, limits, Windows).
+## So a block comes from the inline path exactly when the runtime's own fast
+## path would have given it, with the same header, contents and accounting.
+##
+## The pass runs after every pass that removes allocations (`sroa`,
+## `stackify`, `scalar_lists`) and before `drop_unused`, so the leaves are
+## still in the module. A low-pause build is left alone: its barrier pass
+## knows a new object by its `rt.obj_new` call (lower_barrier.ail `WB_FRESH`).
+## `AIL_OPT_OFF=allocfast` turns it off.
+
+## The runtime's element block kinds (rt/native/heap.ail `KIND_LDATA`,
+## `KIND_ATOMIC`): `list_new`'s blocks are scanned, `list_news`'s are not.
+AF_KIND_LDATA := 3
+AF_KIND_ATOMIC := 11
+
+## The most call sites one function gets copies for; the rest keep the call,
+## so one huge function does not grow without bound.
+AF_MAX_SITES := 64
+
+pub fn alloc_fast(mut m Module)
+    if opt_off("allocfast") or gc_lowpause_module(m)
+        return
+    mut leaves := Map[str, Func]()
+    for f in m.funcs
+        if f.name.starts_with("rt.alloc_fast_") and af_is_leaf(f)
+            leaves[f.name] = f
+    if leaves.len() == 0
+        return
+    mut specs := Map[str, Func]()
+    for k in 0..m.funcs.len()
+        if not m.funcs[k].name.starts_with("rt.")
+            if af_func(mut m.funcs[k], leaves, mut specs)
+                merge_blocks_in(mut m.funcs[k])
+
+## A function this small gets copies at every site, in a loop or not.
+AF_SMALL_FUNC := 80
+
+fn af_small(f Func) bool
+    mut n := 0
+    for blk in f.blocks
+        n += blk.insts.len()
+    n <= AF_SMALL_FUNC
+
+## Whether `f` calls nothing, so its copy adds no call to a site.
+fn af_is_leaf(f Func) bool
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "call" or i.op == "icall" or i.op == "prim" and i.name == "syscall"
+                return false
+    true
+
+## A call the pass copies the fast path into: the leaf and its constant arguments.
+struct AfHit
+    leaf str
+    args List[int]
+
+## The leaf and its arguments for the call `i` of `f`, if it has one.
+fn af_match(f Func, defs List[Def], i Inst) AfHit?
+    if i.op != "call" or i.dst < 0
+        return none
+    if i.name == "rt.obj_new" and i.argc() == 2
+        size := const_of(f, defs, i.arg(0)) else return none
+        kind := const_of(f, defs, i.arg(1)) else return none
+        if size >= 0 and size <= 56
+            return AfHit(leaf: "rt.alloc_fast_obj", args: [size, kind])
+        return none
+    if (i.name == "rt.list_news" or i.name == "rt.list_new") and i.argc() == 1
+        cap := const_of(f, defs, i.arg(0)) else return none
+        if cap >= 1 and cap <= 29
+            kind := if i.name == "rt.list_news" then AF_KIND_ATOMIC else AF_KIND_LDATA
+            return AfHit(leaf: "rt.alloc_fast_list", args: [cap, kind])
+    none
+
+## Copy the fast path into each eligible call site of `f`; true when any changed.
+fn af_func(mut f Func, leaves Map[str, Func], mut specs Map[str, Func]) bool
+    mut defs := defs_of(f)
+    mut count := 0
+    mut b := 0
+    # The blocks holding a fallback call, which must stay a call.
+    mut slow := Set[int]()
+    # Which blocks get copies: those in a loop, or all of a small function (a
+    # constructor or helper a loop calls). Elsewhere a site runs once per call
+    # of a larger function, and the call is cheaper than the code it would add.
+    small := af_small(f)
+    mut hot := [small for _ in 0..f.blocks.len()]
+    for lp in find_loops(f)
+        for k in 0..f.blocks.len()
+            if lp.member[k]
+                hot[k] = true
+    while b < f.blocks.len() and count < AF_MAX_SITES
+        while hot.len() < f.blocks.len()
+            hot.push(false)
+        if slow.contains(b) or not hot[b]
+            b += 1
+            continue
+        mut at := -1
+        mut leaf := ""
+        mut args := List[int]()
+        mut k := 0
+        while at < 0 and k < f.blocks[b].insts.len()
+            if hit := af_match(f, defs, f.blocks[b].insts[k])
+                if leaves.contains(hit.leaf)
+                    at = k
+                    leaf = hit.leaf
+                    args = hit.args
+            k += 1
+        if at >= 0
+            words := ["{a}" for a in args]
+            key := "{leaf}:{words.join(",")}"
+            if not specs.contains(key)
+                specs[key] = af_specialise(leaves[leaf], args)
+            slow.add(f.blocks.len() + 1)
+            # The rest of the block (the join, at `len + 2`) is as hot as the block.
+            while hot.len() < f.blocks.len() + 3
+                hot.push(false)
+            hot[f.blocks.len() + 2] = hot[b]
+            af_rewrite(mut f, b, at, specs[key])
+            count += 1
+            # The rest of block `b` moved to a block at the end, which this loop reaches later;
+            # instructions moved, so their places are found again.
+            defs = defs_of(f)
+        b += 1
+    count > 0
+
+## `leaf` with its parameters bound to the constants `args`, folded.
+fn af_specialise(leaf Func, args List[int]) Func
+    mut g := leaf
+    mut entry := List[Inst]()
+    for j in 0..g.blocks[0].params.len()
+        mut c := inst(g.blocks[0].params[j], "const", [])
+        c.imm = args[j]
+        entry.push(c)
+    entry.extend(g.blocks[0].insts)
+    g.blocks[0].insts = entry
+    g.blocks[0].params = []
+    g.params = []
+    # The class arithmetic is shifts, which `fold` leaves alone: fold them here, a few rounds.
+    for _ in 0..3
+        simplify_in(mut g)
+        fold_in(mut g)
+        af_fold_shifts(mut g)
+    simplify_in(mut g)
+    merge_blocks_in(mut g)
+    g
+
+## `shl` and `shr` of two constants become a constant, where no bit is lost.
+fn af_fold_shifts(mut g Func)
+    mut consts := Map[int, int]()
+    for blk in g.blocks
+        for i in blk.insts
+            if i.op == "const" and i.dst >= 0
+                consts[i.dst] = i.imm
+    for b in 0..g.blocks.len()
+        for k in 0..g.blocks[b].insts.len()
+            i := g.blocks[b].insts[k]
+            if (i.op == "shl" or i.op == "shr") and i.argc() == 2 and i.dst >= 0
+                x := consts.get(i.arg(0)) else continue
+                n := consts.get(i.arg(1)) else continue
+                if n < 0 or n > 62
+                    continue
+                v := if i.op == "shl" then x.shl(n) else x.shr(n)
+                if i.op == "shl" and v.shr(n) != x
+                    continue
+                mut c := inst(i.dst, "const", [])
+                c.imm = v
+                g.blocks[b].insts[k] = c
+                consts[i.dst] = v
+
+## Block `b` of `f` with its call at `at` replaced by a copy of `spec`. A
+## leaf returns 0 or the new object, never 0 for an object: so each
+## `return` of the constant 0 jumps to a block that makes the original call,
+## and each other `return` to the rest of block `b` with its value, with no
+## test of it.
+fn af_rewrite(mut f Func, b int, at int, spec Func)
+    call := f.blocks[b].insts[at]
+    dst := call.dst
+    ty := f.vals[dst]
+    nv := f.vals.len()
+    for k in 0..spec.vals.len()
+        f.vals.push(spec.vals[k])
+        f.names.push(spec.names[k])
+    raw := af_val(mut f, Ty.Int)
+    slow_v := af_val(mut f, ty)
+    fast_v := af_val(mut f, ty)
+    zeros := af_zero_values(spec)
+    # Values an instruction makes, as opposed to block parameters.
+    mut made := Set[int]()
+    for blk in spec.blocks
+        for i in blk.insts
+            if i.dst >= 0
+                made.add(i.dst)
+    nb := f.blocks.len()
+    fast_at := nb
+    slow_at := nb + 1
+    join_at := nb + 2
+    first := nb + 3
+    mut tail := List[Inst]()
+    for k in at + 1..f.blocks[b].insts.len()
+        tail.push(f.blocks[b].insts[k])
+    join := Block(params: [dst], insts: tail, term: f.blocks[b].term)
+    mut slow_call := call
+    slow_call.dst = slow_v
+    f.blocks.push(Block(
+        params: [raw],
+        insts: [inst(fast_v, "copy", [raw])],
+        term: jump_to(join_at, [fast_v]),
+    ))
+    f.blocks.push(Block(params: [], insts: [slow_call], term: jump_to(join_at, [slow_v])))
+    f.blocks.push(join)
+    for blk in spec.blocks
+        mut insts := List[Inst]()
+        for i in blk.insts
+            mut c := i
+            c.dst = if i.dst >= 0 then i.dst + nv else -1
+            insts.push(c.with_args([a + nv for a in i.operands()]))
+        t := blk.term
+        mut nt := t
+        if t.kind == "return" and (t.value < 0 or zeros.contains(t.value))
+            nt = jump_to(slow_at, [])
+        elif t.kind == "return" and made.contains(t.value)
+            nt = jump_to(fast_at, [t.value + nv])
+        elif t.kind == "return"
+            # A value joined from several paths may be 0: test it.
+            zero := af_val(mut f, Ty.Int)
+            ok := af_val(mut f, Ty.Bool)
+            mut z := inst(zero, "const", [])
+            z.imm = 0
+            insts.push(z)
+            insts.push(inst(ok, "ne", [t.value + nv, zero]))
+            nt = Term(
+                kind: "branch",
+                cond: ok,
+                targets: [fast_at, slow_at],
+                args: [[t.value + nv], []],
+                value: -1,
+            )
+        else
+            nt.cond = if t.cond >= 0 then t.cond + nv else -1
+            nt.targets = [x + first for x in t.targets]
+            nt.args = [[a + nv for a in edge] for edge in t.args]
+        f.blocks.push(Block(params: [p + nv for p in blk.params], insts: insts, term: nt))
+    mut head := List[Inst]()
+    for k in 0..at
+        head.push(f.blocks[b].insts[k])
+    f.blocks[b].insts = head
+    f.blocks[b].term = jump_to(first, [])
+
+## The values of `spec` that are the constant 0.
+fn af_zero_values(spec Func) Set[int]
+    mut out := Set[int]()
+    for blk in spec.blocks
+        for i in blk.insts
+            if i.op == "const" and i.imm == 0 and i.dst >= 0
+                out.add(i.dst)
+    out
+
+fn af_val(mut f Func, t Ty) int
+    f.vals.push(t)
+    f.names.push("")
+    f.vals.len() - 1

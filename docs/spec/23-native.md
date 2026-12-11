@@ -1794,6 +1794,30 @@ fn main()
     print(total)
 ```
 
+**native.alloc.1** — A heap allocation of a small constant size (a struct,
+tuple or enum object of at most 56 bytes, a list made with room for 1 to 29
+elements) may take its block from the running thread's allocation cache in the
+caller's own code, falling back to the runtime call when the cache has none
+ready or the runtime's fast path would not serve (one thread, a limit check
+due, Windows). The block, its header, its contents and the collector's
+accounting are those the runtime call gives: nothing observable changes. A
+`--gc low-pause` build keeps the call, so its store barriers are unchanged.
+`AIL_OPT_OFF=allocfast` turns it off. *(ADR 1559)*
+
+```ail rules=native.alloc.1
+struct P
+    x int
+    y int
+
+fn main()
+    mut total := 0
+    for i in 0..1000
+        xs := [i, 2]
+        p := P(x: xs[0], y: xs.len())
+        total += p.x + p.y
+    print(total)
+```
+
 **native.reuse.2** — Where a list is replaced by a new empty one (`buf = []`)
 and no reference to the old list survives, the old list may be emptied
 instead, under the conditions of native.reuse.1 and when the old list is
