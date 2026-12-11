@@ -91,8 +91,6 @@ TB_SIZE := 2048
 TB_TAKE := 4096
 ## The same for a class of more than 256 bytes: a refill takes the lock once for more blocks.
 TB_TAKE_MID := 16384
-## The same with the large-block regions on (`AIL_LARGE_CACHE`, heap_lcache.ail).
-TB_TAKE_BIG := 65536
 ## The fewest blocks of a class above 256 bytes a refill from the free list takes.
 TB_TAKE_MIN := 4
 
@@ -563,10 +561,9 @@ fn alloc_slow(n int, kind int, zero int) int
             gc_inc_black(p, zero)
         return p
     # A block of a larger class (a list of 64 floats, a task record) comes from the
-    # thread's own cache too, with no lock, once a refill has put some there (conc.par.24, ADR 1348);
-    # a larger one of up to 16 pages from the thread's region (heap_lcache.ail).
+    # thread's own cache too, with no lock, once a refill has put some there (conc.par.24, ADR 1348).
     if n > 232
-        b := if (n + 23) / 16 * 16 > MID_MAX then lc_alloc(n, kind, zero) else tb_mid(n, kind, zero)
+        b := tb_mid(n, kind, zero)
         if b != 0
             return b
     lock(global(ALLOC_LOCK))
@@ -776,7 +773,6 @@ fn tb_init()
         fail(1, 0, 0)
     hset(H_TBLK, t)
     hset(H_FASTLIM, 0)
-    lc_init()
 
 ## A small object from this thread's cache, refilled first when the class has
 ## nothing ready; the caller holds the allocation lock.
@@ -853,9 +849,7 @@ fn tb_refill(m int, s int, idx int, csz int)
     g := m + 8 * idx
     head := load64(g + 8 * H_HEADS)
     if head != 0
-        # With the large-block regions on (heap_lcache.ail) a class above 256 bytes takes 64 KiB at a time.
-        take := if hs(LC_ON) != 0 then TB_TAKE_BIG else TB_TAKE_MID
-        want := if csz <= 256 then TB_TAKE / csz else (take / csz).max(TB_TAKE_MIN)
+        want := if csz <= 256 then TB_TAKE / csz else (TB_TAKE_MID / csz).max(TB_TAKE_MIN)
         mut last := head
         mut next := load64(head + 8)
         mut k := 1
@@ -892,19 +886,17 @@ fn tb_refill(m int, s int, idx int, csz int)
         return
     b := heap_pages(1, 0)
     first := (b - hs(H_BASE)) / PAGE
-    tag := (if idx > LEAF then 6 else 1)
-        + idx * 256
-        + csz * 65536
-        + (4294967296 / csz + 1) * 4294967296
-    store64(hs(H_PAGES) + 8 * first, tag)
+    store64(
+        hs(H_PAGES) + 8 * first,
+        (if idx > LEAF then 6 else 1)
+            + idx * 256
+            + csz * 65536
+            + (4294967296 / csz + 1) * 4294967296,
+    )
     store64(s + 8 * H_DIRTY, hs(H_REUSED))
     store64(s + 8 * H_BUMP, b)
     store64(s + 8 * H_BEND, b + PAGE / csz * csz)
-    # With regions on, a larger class takes the free pages after this one too (heap_lcache.ail).
-    mut more := 0
-    if csz > 256 and idx < LEAF and hs(LC_ON) != 0
-        more = lc_class_pages(s, b, csz, tag)
-    heap_account(PAGE / csz * csz + more)
+    heap_account(PAGE / csz * csz)
 
 ## Before a collection marks (the world is stopped): every cache's blocks go
 ## back to the heap. A block not yet handed out from a cache's page may hold
@@ -914,7 +906,6 @@ fn tb_refill(m int, s int, idx int, csz int)
 fn tb_flush()
     if load64(global(MULTI)) == 0
         return
-    lc_flush()
     t := hs(H_TBLK)
     for k in 0..MAXW + 1
         for c in 1..56

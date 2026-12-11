@@ -1028,12 +1028,8 @@ others at a lower one. Only the time of a region changes: results, traps and eff
 
 **conc.par.24** — A block of 232 to 14336 bytes (a list of 30 to 1,790 numbers, a task record) a
 task allocates comes from the running thread's own cache, as a small block does (ADR 0943),
-and no lock is taken once a refill has put blocks in it; a refill takes up to 64 KiB of such blocks
-at a time (16 KiB with `AIL_LARGE_CACHE=0`), and at least four free blocks, a whole new span of the
-largest sizes, or a new page and up to three free pages after it. A larger block of up to 16 pages
-(about 270 KB, a list of up to about 33,000 numbers) is carved with no lock from a run of free pages
-the thread holds until it takes its next run or a collection starts: at first 8 pages, up to 64 within
-one collection cycle, never more than the free pages that follow where the block alone would go. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
+and no lock is taken once a refill has put blocks in it; a refill takes up to 16 KiB of such blocks
+at a time, and at least four free blocks or a whole new span of the larger sizes. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
 is as large as the performance cores, and its workers ask for the interactive quality of service.
 This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348, ADR 1488)*
 
