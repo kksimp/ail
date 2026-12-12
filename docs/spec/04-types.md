@@ -2307,6 +2307,40 @@ fn main()
     print(ys)                            # 0.5 * 96 and 2^(129 - 128) * 192: [48.0, 384.0]
 ```
 
+**type.bytes.69** — *(experimental)* `ys.rows_iq4_nl(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_iq4_xs`, `out.sums_iq4_nl(w, x)`
+and `out.sums_iq4_xs` are `rows_q4_0` (`type.bytes.33`) and `sums_q4_0` (`type.bytes.25`) for the IQ4_NL and IQ4_XS blocks
+of GGUF files. Both have 32 weights a block against 32 bytes of `x`; weight `j` of a block is `kvalues[nibble]` with
+`kvalues = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]`, its nibbles 16 bytes laid out as
+Q4_0's. An **IQ4_NL** block is 18 bytes: a half-precision `d`, then the nibbles; its scale is `d`. An **IQ4_XS**
+super-block is 136 bytes holding eight blocks: a half-precision `d`, `scales_h` (a little-endian `u16`), `scales_l` (4
+bytes), then the nibbles of its eight blocks in order. Block `i`'s 6-bit scale `ls` has nibble `i % 2` of byte `i / 2` of
+`scales_l` as its low four bits and bits `2i` and `2i + 1` of `scales_h` as its high two; its scale is `d * (ls - 32)`.
+A row of `nb` IQ4_XS blocks is `17 * nb` bytes and `nb` is a multiple of 8, else the call traps. A block's sum is
+`sum(weight * x)`, exact on every target, and the rows add their terms in order as `type.bytes.33` does, unfused. The
+lanes, `sx`, `cx`, the shapes and the traps are those of `type.bytes.33` and `type.bytes.25`. *(ADR 1569)*
+
+```ail rules=type.bytes.69
+fn main()
+    mut nl := List[u8]()
+    nl.push_f16_le(0.5)
+    for _k in 0..16
+        nl.push_u8(0x98)
+    mut xs := List[u8]()
+    xs.push_f16_le(0.25)
+    for k in 0..134
+        xs.push_u8(if k < 2 then 0xaa elif k < 6 then 0x11 else 0x98)
+    x := bytes.from_list([(3).to_u8() for _k in 0..256])
+    mut sums := List[int]()
+    sums.sums_iq4_nl(bytes.from_list(nl), x[..32])
+    print(sums)                          # weights 1 and 13: 16 * 1 * 3 + 16 * 13 * 3 = [672]
+    sums.sums_iq4_xs(bytes.from_list(xs), x)
+    print(sums.len())                    # eight blocks of 672
+    mut ys := List[float]()
+    ys.rows_iq4_nl(bytes.from_list(nl), x[..32].block_i8(32), [1.0], [0.0], 1, 0, 1)
+    ys.rows_iq4_xs(bytes.from_list(xs), x.block_i8(256), [1.0 for _h in 0..8], [0.0 for _h in 0..8], 8, 0, 1)
+    print(ys)                            # 0.5 * 672 and 8 * 0.25 * (33 - 32) * 672: [336.0, 1344.0]
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It

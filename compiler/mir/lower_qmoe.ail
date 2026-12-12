@@ -1,9 +1,17 @@
 ## The names of the two mixture-of-experts GGUF formats (type.bytes.61, ADR 1500): `rows_q5_0` and `rows_mxfp4` on a
 ## `List[float]` (lowered by `rows_q_call`, lower_rows.ail) and `sums_q5_0` and `sums_mxfp4` on a `List[int]` (by
-## `qsums_call`, lower_bdot.ail), as the runtime's `kind` 7 (Q5_0) and 8 (MXFP4) of rt/native/bq_moe.ail.
+## `qsums_call`, lower_bdot.ail), as the runtime's `kind` 7 (Q5_0) and 8 (MXFP4) of rt/native/bq_moe.ail; the IQ4_NL and
+## IQ4_XS forms (type.bytes.69, ADR 1569) as `kind` 9 and 10 of rt/native/bq_iq4.ail.
 
 fn is_qmoe_name(name str) bool
-    name == "rows_q5_0" or name == "rows_mxfp4" or name == "sums_q5_0" or name == "sums_mxfp4"
+    name == "rows_q5_0"
+        or name == "rows_mxfp4"
+        or name == "sums_q5_0"
+        or name == "sums_mxfp4"
+        or name == "rows_iq4_nl"
+        or name == "rows_iq4_xs"
+        or name == "sums_iq4_nl"
+        or name == "sums_iq4_xs"
 
 ## The runtime `kind` of `name`, or `other` for a name of another format.
 fn qmoe_kind(name str, other int) int
@@ -11,10 +19,16 @@ fn qmoe_kind(name str, other int) int
         return 7
     if name.ends_with("_mxfp4")
         return 8
+    if name.ends_with("_iq4_nl")
+        return 9
+    if name.ends_with("_iq4_xs")
+        return 10
     other
 
 ## The rule a trap of `kind` cites: type.bytes.61 for kinds 7 and 8, else `other`.
 fn qmoe_rule(kind int, other str) str
+    if kind >= 9
+        return "type.bytes.69"
     if kind >= 7
         return "type.bytes.61"
     other
