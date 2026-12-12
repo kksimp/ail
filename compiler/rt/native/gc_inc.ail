@@ -141,8 +141,11 @@ fn gc_inc_account(bytes int, a int)
 fn gc_inc_start(a int) bool
     if hs(26) != 0 or hs(LK_STATE) != 0 or hs(H_SWEAGER) != 0
         return false
+    # The wait for the others to park is part of the pause they all spend
+    # (mem.gc.5), as in `gc_collect`.
+    t0 := hg_now()
     gc_stop_world()
-    hset(HG_T0, hg_now())
+    hset(HG_T0, t0)
     # Blocks in the threads' caches go back first (ADR 0943); while marking,
     # the caches stay empty.
     tb_flush()
@@ -178,8 +181,10 @@ fn gc_inc_start(a int) bool
 ## End the mark: a short stop that scans what the threads' stacks and the
 ## shared one still hold, then starts the lazy sweep.
 fn gc_inc_finish()
+    t0 := hg_now()
     gc_stop_world()
     hg_begin()
+    hset(HG_T0, t0)
     tb_flush()
     gc_inc_take_all()
     mut work := hs(H_IWORK)
@@ -570,8 +575,9 @@ fn gc_inc_share_all()
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
     if hs(H_MARKING) != 0
+        t0 := hg_now()
         gc_stop_world()
-        hset(HG_T0, hg_now())
+        hset(HG_T0, t0)
         gc_inc_take_all()
         hg_pause_part()
         gc_start_world()
