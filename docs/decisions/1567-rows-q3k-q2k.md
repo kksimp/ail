@@ -1,0 +1,46 @@
+# 1567. `ys.rows_q3_k` and `ys.rows_q2_k`: fused Q3_K and Q2_K rows
+
+- **Status:** Accepted (experimental in 0.3)
+- **Date:** 2026-12-12
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer's call of 2026-11-28 that ail-llm gets fast pure-AIL primitives with the exact path kept
+- **Topic:** 04 — Types
+- **Spec rules:** [type.bytes.67](../spec/04-types.md)
+- **Relates to:** [ADR 1350](1350-k-quant-block-sums.md), [ADR 1452](1452-rows-q4k-fused.md), [ADR 1453](1453-rows-q6k.md), [ADR 1514](1514-rows-q5k.md)
+
+(The ADR and rule numbers are provisional; the integrator assigns the final ones.)
+
+## Context
+
+Q3_K and Q2_K are most rows of the small `Q3_K_M` and `Q2_K` files. ail-llm runs them by `sums_q3_k` / `sums_q2_k` a row and
+a fold in AIL. On a cloud x86-64 core (AVX-VNNI), one token of an 8,960 x 1,536 matrix took 5,232 us for Q3_K and 1,326 us
+for Q2_K, against 387 us for the fused Q4_K kernel; a 1.5B `Q3_K_M` model decoded at a third of llama.cpp's CPU speed.
+
+## Decision
+
+Add `ys.rows_q3_k` and `ys.rows_q2_k(w, xt, sx, cx, nb, r0, r1)` for one token of one or three digit planes. Q3_K takes
+`rows_q6_k`'s arguments and fold (one `sx` a group of 16, `cx` with one plane), Q2_K those of `rows_q5_k` (one `sx` a
+super-block, `d * sumi - dmin * summs`), so a caller switches by name.
+
+- Four rows at a time in `rt.vec_rows4q3_1/_3` and `rt.vec_rows4q2_1/_3`: x86-64 with AVX-VNNI, with `_1a/_3a` AVX2 forms
+  where it is missing; ARM64 with `sdot`. Q3_K's third bit is put in from `hmask` before the products and four times the
+  group's input sum taken off after; Q2_K's mins are a second product of the scales' high nibbles with the group sums.
+- The rest of the rows and other CPUs run `rows4q3_def` / `rows4q2_def` over the `sums_*` kernels. Control words and
+  scratch live in `rows_scratch`, so nothing is allocated after `rows_room` (ADR 1469).
+
+Measured on the cloud x86-64 core, 8,960 x 1,536, one plane: Q3_K 5,232 to 953 us, Q2_K 1,326 to about 800 us. In ail-llm
+a 1.5B `Q3_K_M` model went from 7.8 to 25-28 tokens a second with `--act 8` (llama.cpp CPU 24.0 on the same box). ARM64 was
+checked under qemu only; the M2 timing is the integrator's gate job.
+
+## Consequences
+
+- `tests/native/run/bytes_rows_q3k.ail`: 160 cases (both formats, one and three planes, noise and extreme bytes, 1 to 5
+  super-blocks, 1 to 33 rows) against `sums_q3_k` / `sums_q2_k` with the folds written out. Same results on x86-64 with
+  VNNI, with `AIL_VNNI=0`, with `AIL_ROWS4=0`, and on ARM64 under qemu.
+- Several tokens (prefill, drafts) still go through `block_q3_k` / `block_q2_k` and the fold in AIL; a lanes kernel is
+  left for later.
+
+## Rejected alternatives
+
+- **A `kind` argument on one method.** The format would be a number in every call; a name says it (as in ADR 1514).
+- **Q2_K by `vpmulld` a pair of groups.** Measured no faster than the `sums_q2_k` path; `vpmaddubsw` against the scales
+  and `vpdpwssd` into a row's accumulators is what made it pay.
