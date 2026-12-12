@@ -2154,7 +2154,7 @@ and each `o` are multiplied by `exp32(m - m')` and `m` becomes `m'`; the weights
 0.0 for a position the row does not reach), `l` adds their sum by that tree, and `o[i] = fma(e[t], v[t][i], o[i])` for the
 positions the row reaches in order. The outputs are `o / l`. With finite numbers the results are the same bits on every
 target, and a row does not depend on the other rows of the call. Out-of-range arguments, a missing block, or a key or value
-row outside its bytes trap. *(ADR 1563)*
+row outside its bytes trap. *(ADR 1564)*
 
 ```ail rules=type.bytes.65
 fn main()
@@ -3168,11 +3168,18 @@ fn main()
     print((0.0 / 0.0).pow(0.0))     # 1.0: pow(x, 0) is 1 even for nan
 ```
 
-**type.num.21** — *(experimental)* `x.tanh()` and `x.erf()` return a `float`: the hyperbolic tangent and the error
-function (`erf(x)` is 2 / sqrt(pi) times the integral of `exp(-t * t)` from 0 to `x`). A `nan` gives `nan`; `tanh` of
-an infinity is 1 or -1, `erf` of one is 1 or -1, and both keep the sign of a zero. The algorithms are fdlibm's
-(`s_tanh.c` over `expm1`, `s_erf.c` over `exp`), so a result is within about one unit in the last place of the exact
-value and is the same on every target. *(ADR 1431)*
+**type.num.21** — *(experimental)* `x.tanh()`, `x.sinh()`, `x.cosh()`, `x.asinh()`, `x.acosh()`, `x.atanh()`,
+`x.log1p()`, `x.expm1()` and `x.erf()` return a `float`: the hyperbolic tangent, sine and cosine, their inverses,
+`ln(1 + x)`, `exp(x) - 1` and the error function (`erf(x)` is 2 / sqrt(pi) times the integral of `exp(-t * t)` from 0
+to `x`). `log1p` and `expm1` keep the low bits of a small `x` that `(1.0 + x).ln()` and `x.exp() - 1.0` lose. A `nan`
+gives `nan`. Outside its domain a function gives `nan`: `acosh` below 1, `atanh` beyond -1 and 1, `log1p` below -1.
+At the edges: `atanh` of 1 or -1 is an infinity of that sign, `log1p(-1)` is negative infinity, `expm1` of negative
+infinity is -1; `tanh` and `erf` of an infinity are 1 or -1, `sinh` and `asinh` of one are that infinity, `cosh` and
+`acosh` of positive infinity (and `cosh` of anything past about 710.48, where `exp` overflows) are positive infinity.
+`tanh`, `sinh`, `asinh`, `atanh`, `log1p`, `expm1` and `erf` keep the sign of a zero. The algorithms are fdlibm's
+(`s_tanh.c`, `e_sinh.c`, `e_cosh.c` and `s_expm1.c` over `expm1` and `exp`; `s_log1p.c`; `s_asinh.c`, `e_acosh.c` and
+`e_atanh.c` over `log1p` and `ln`; `s_erf.c` over `exp`), so a result is within about one unit in the last place of the
+exact value and is the same on every target. *(ADR 1431)*
 
 ```ail rules=type.num.21
 fn main()
@@ -3180,6 +3187,15 @@ fn main()
     print(1.0.erf())                # 0.8427007929497149
     print((-30.0).tanh())           # -1.0
     print((1.0 / 0.0).erf())        # 1.0
+    print(0.0.sinh())               # 0.0
+    print(0.0.cosh())               # 1.0
+    print(800.0.cosh())             # inf
+    print(1.0e-20.log1p())          # 1e-20
+    print(1.0e-10.expm1())          # 1.00000000005e-10
+    print(1.0.asinh())              # 0.881373587019543
+    print(2.0.acosh())              # 1.3169578969248166
+    print(0.5.atanh())              # 0.5493061443340548
+    print((-1.0).log1p())           # -inf
 ```
 
 **type.num.22** — `a.mul_hi(b)` on `u64` values is the high 64 bits of the 128-bit product of `a` and `b`, read as unsigned
