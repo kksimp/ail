@@ -17,6 +17,7 @@ pub fn is_rows4q8_kernel(name str) bool
         or name == "rt.vec_rows4q8_q5"
         or name == "rt.vec_rows4q8_nl"
         or name == "rt.vec_rows4q8_xs"
+        or name == "rt.vec_rows4q8_xk"
         or name == "rt.vec_fold_q8kk"
 
 pub fn gen_rows4q8_kernel(mut a Asm, name str)
@@ -31,12 +32,13 @@ pub fn gen_rows4q8_kernel(mut a Asm, name str)
         if name
             == "rt.vec_rows4q8_q5" then 7 elif name
             == "rt.vec_rows4q8_nl" then 9 elif name
-            == "rt.vec_rows4q8_xs" then 10 else 1,
+            == "rt.vec_rows4q8_xs" then 10 elif name
+            == "rt.vec_rows4q8_xk" then 12 else 1,
     )
 
 fn rows4q8_kernel(mut a Asm, kind int)
-    bs := if kind == 7 then 22 elif kind == 9 then 18 elif kind == 10 then 136 else 34
-    nk := if kind == 10 then 8 else 1
+    bs := if kind == 7 then 22 elif kind == 9 then 18 elif kind >= 10 then 136 else 34
+    nk := if kind >= 10 then 8 else 1
     if kind != 1
         q8xa_consts(mut a, kind)
     quad := a.label()
@@ -54,13 +56,26 @@ fn rows4q8_kernel(mut a Asm, kind int)
     a.vzero(28)
     a.vzero(29)
     a.bind(blk)
-    if kind == 10
+    if kind >= 10
         # The super-block's four halves `d` as doubles (rows 0 and 1 in v25, 2 and 3 in v26), once for its eight blocks.
         q3a_halves(mut a, 0, 16)
         a.vcvtl(25, 16)
         a.vcvtl2(26, 16)
+    if kind == 12
+        a.vzero(19)
     for k in 0..nk
         q8a_block(mut a, kind, k)
+    if kind == 12
+        # `acc = acc + sx * (d * sumi)` once a super-block, `sumi` in v19 made doubles (exact).
+        a.vsxtl2d(4, 19)
+        a.vsxtl2d_hi(5, 19)
+        a.vscvtf2d(4, 4)
+        a.vscvtf2d(5, 5)
+        a.ld1r2d_post(6, 13)
+        for h in 0..2
+            a.vop("fmul", 4 + h, 25 + h, 4 + h)
+            a.vop("fmul", 4 + h, 6, 4 + h)
+            a.vop("fadd", 28 + h, 28 + h, 4 + h)
     for r in 0..4
         a.alu_ri("add", 1 + r, 1 + r, bs)
     a.alu_ri("add", 5, 5, 32 * nk)
@@ -94,7 +109,7 @@ fn q8a_block(mut a Asm, kind int, k int)
                 mut a,
                 kind,
                 1 + r,
-                if kind == 10 then 8 + 16 * k elif kind == 7 then 6 else 2,
+                if kind >= 10 then 8 + 16 * k elif kind == 7 then 6 else 2,
             )
         a.vzero(r)
         a.lsdot(r, 14, 20)
@@ -102,6 +117,17 @@ fn q8a_block(mut a Asm, kind int, k int)
     a.vaddp4s(0, 0, 1)
     a.vaddp4s(2, 2, 3)
     a.vaddp4s(0, 0, 2)
+    if kind == 12
+        # `sumi = sumi + (ls - 32) * v` per row in v19 (exact): the four rows' `ls` in v27, less 32 (v24).
+        for h in 0..2
+            q8a_ls(mut a, 2 * h, k, 15)
+            q8a_ls(mut a, 2 * h + 1, k, 16)
+            a.add_lsl(15, 15, 16, 32)
+            a.fmov_dx(27 + 3 * h, 15)
+        a.vins_hi(27, 30)
+        a.vint("visub32", 27, 27, 24)
+        a.vmla4s(19, 0, 27)
+        return
     a.vsxtl2d(4, 0)
     a.vsxtl2d_hi(5, 0)
     a.vscvtf2d(4, 4)
@@ -160,6 +186,10 @@ fn q8xa_consts(mut a Asm, kind int)
         # 32.0 in both lanes.
         a.mov_ri(9, 4629700416936869888)
         a.vdup_x(24, 9)
+    if kind == 12
+        # 32 in every word.
+        a.mov_ri(9, 32)
+        a.vdup4w(24, 9)
 
 ## The 32 weights of the block at x`b` as signed bytes in v14 (0..15) and v15 (16..31), made as `rt.vec_qx8q5` and
 ## `rt.vec_qx8nl` make them (kernels_qx8.ail): the low and high nibbles of the 16 bytes; IQ4_NL looks them up in the

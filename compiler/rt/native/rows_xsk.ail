@@ -52,11 +52,66 @@ fn vec_rq8xk_dz(blk int)
 fn vec_rq8xka(blk int)
     rxsk_def(blk)
 
+## `rt.vec_rows4q8_xk` and `_xka(blk)`: one token of `rows_iq4_xs_k` four rows at a time in the fused one-token kernels
+## (compiler/x64/kernels_rows4q8.ail, compiler/a64/kernels_rows4q8.ail), the words of `blk` those of `rows_q8_one`
+## (rt/native/rows_q8.ail) with `nb` the blocks of 32 and `sx` one double a super-block. These bodies are the definition.
+fn vec_rows4q8_xk(blk int)
+    rows4xk_def(blk)
+
+fn vec_rows4q8_xka(blk int)
+    rows4xk_def(blk)
+
+fn rows4xk_def(blk int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24) / 8
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    rb := load64(blk + 56)
+    for _r in 0..4 * load64(blk + 16)
+        mut acc := 0.0
+        for b in 0..nb
+            bp := w + 136 * b
+            mut sumi := 0
+            for j in 0..8
+                mut v := 0
+                for i in 0..32
+                    v += bq_iq4_w(10, bp, j, i) * rows_q8_i8(load8(x + 256 * b + 32 * j + i))
+                sumi += (rxsk_ls(bp, j) - 32) * v
+            acc = acc + loadf(sxd + 8 * b) * (rows_f16(bp) * sumi.to_float())
+        storef(out, acc)
+        out += 8
+        w += rb
+
 ## `rows_iq4_xs_k` (from `rows_q`, kind 12, checked by `rows_q_check`): rows `r0..r1` of `w` from byte `wo`, `(r1 - r0) * k`
 ## floats at the end of `ys` (room made by the caller), the token the faster index, `tw0` the lanes of `xt`. One token runs
 ## in four lanes (the other three zero) so every case takes the one-pass kernels where they are assembled; elsewhere
 ## (`rq80_ok`) `rxsk_def` runs. Nothing here allocates once `rows_scratch` is taken.
 fn rows_xsk(ys List[float], w str, wo int, xt str, sx List[float], nb int, k int, tw0 int, r0 int, r1 int)
+    # One token: four rows at a time in the fused one-token kernels where they are assembled.
+    quads := (r1 - r0) / 4
+    if tw0 == 1 and k == 1 and quads > 0 and rows4q8_ok()
+        mut blk := rows_scratch(128)
+        if blk == 0
+            blk = alloc_raw(128, KIND_ATOMIC)
+        yq := list_addr(ys)
+        sd := load64(list_addr(sx) + 16)
+        store64(blk, str_addr(w) + 16 + wo + r0 * 136 * nb)
+        store64(blk + 8, str_addr(xt) + 16)
+        store64(blk + 16, quads)
+        store64(blk + 24, 8 * nb)
+        store64(blk + 32, sd)
+        store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
+        store64(blk + 56, 136 * nb)
+        store64(blk + 72, sd)
+        if rows4_a2()
+            vec_rows4q8_xka(blk)
+        else
+            vec_rows4q8_xk(blk)
+        store64(yq, load64(yq) + 4 * quads)
+        if r0 + 4 * quads < r1
+            rows_xsk(ys, w, wo, xt, sx, nb, k, tw0, r0 + 4 * quads, r1)
+        return
     tw := tw0.max(4)
     xn := if tw0 == 1 then 1024 * nb else 0
     base := rq80_need(8 * nb, tw)
