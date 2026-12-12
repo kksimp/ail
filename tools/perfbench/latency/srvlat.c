@@ -1,6 +1,7 @@
 /* Twin of srvlat.ail: the same server with malloc/free and one thread per
    connection. Usage: srvlat [SESSIONS] [CONNS]. */
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE /* INADDR_LOOPBACK on macOS */
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>

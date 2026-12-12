@@ -2,9 +2,9 @@
 entry: main in main.ail
 tests: 13 (`ail test` lists them)
 
-## (root) (86 items)
+## (root) (90 items)
 
-## a64 (331 items)
+## a64 (335 items)
 
 ## api (346 items)
 
@@ -16,7 +16,7 @@ tests: 13 (`ail test` lists them)
 
 ## cheader (55 items)
 
-## check (686 items)
+## check (688 items)
 
 ## checktests (30 items)
 
@@ -42,7 +42,7 @@ tests: 13 (`ail test` lists them)
 
 ## load (186 items)
 
-## mir (1484 items)
+## mir (1513 items)
 
 ## msl (55 items)
 
@@ -62,6 +62,6 @@ tests: 13 (`ail test` lists them)
 
 ## watch (5 items)
 
-## x64 (408 items)
+## x64 (413 items)
 
 trimmed to fit 4000 tokens (~318); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)

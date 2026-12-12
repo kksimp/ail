@@ -32,6 +32,20 @@ fn is_list_edit(name str) bool
         or is_list_build(name)
         or is_set_op(name)
 
+## The type argument `argi` of `r.name(...)` on a list `r` of `e` is lowered against, so an `if` or
+## `match` value passed straight in takes the type the method expects (#2442): the list itself for
+## `extend`, `concat`, `cmp`, `dot` and `dot_rows`, an element for `push`, `insert`, `contains` and
+## `index_of`, and otherwise what the byte methods take (an `int` by default).
+fn list_arg_want(r Ty, e Ty, name str, argi int) Ty
+    if argi == 0
+        and (name == "extend" or name == "concat" or name == "cmp" or name == "dot" or name == "dot_rows")
+        return r
+    if name == "push"
+        or (name == "insert" and argi == 1)
+        or ((name == "contains" or name == "index_of") and argi == 0)
+        return e
+    bytesint_want(name, e, argi)
+
 ## Bytes of one element of a list of `e`.
 fn elem_bytes(e Ty) int
     e.elem_bytes()
@@ -494,12 +508,12 @@ fn Lower.list_method(
             e,
             npos,
         )
-    # type.bytes.22 (lower_hdot.ail).
-    if name == "dot_f16_le"
+    # type.bytes.22, type.bytes.63-64 (lower_hdot.ail).
+    if is_hdot_name(name)
         and vs.len() == 1
         and vs[0].ty == Ty.Bytes
         and (e == Ty.Float or e == Ty.F32)
-        return self.hdot_lists(r, vs[0], e, npos)
+        return self.hdot_lists(name, r, vs[0], e, npos)
     if is_list_edit(name)
         return self.lower_list_edit(r, e, name, npos, args, vs)
     if rv := self.list_reserve_call(r, e, name, vs, npos)

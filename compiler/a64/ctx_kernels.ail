@@ -7,12 +7,16 @@ use codegen
 
 ## Whether `name` is one of the context kernels.
 pub fn is_ctx_kernel(name str) bool
-    name == "rt.ctx_save" or name == "rt.ctx_jump" or name == "rt.ctx_start"
+    name == "rt.ctx_save"
+        or name == "rt.ctx_jump"
+        or name == "rt.ctx_start"
+        or name == "rt.cpu_pause"
 
 pub fn gen_ctx_kernel(mut a Asm, name str)
     match name
         "rt.ctx_save" => kernel_ctx_save(mut a)
         "rt.ctx_jump" => kernel_ctx_jump(mut a)
+        "rt.cpu_pause" => kernel_cpu_pause(mut a)
         _ => kernel_ctx_start(mut a)
 
 ## `ctx_save(buf)`: x0 = buf. Returns 0; a `ctx_jump(buf, v)` later returns
@@ -53,3 +57,8 @@ fn kernel_ctx_start(mut a Asm)
     a.mov_rr(0, 2)
     a.blr(1)
     a.brk()
+
+## `cpu_pause()`: the spin-wait hint `yield` (D503203F), for the pool's looks (task.ail).
+fn kernel_cpu_pause(mut a Asm)
+    a.word(3573751871)
+    a.ret()

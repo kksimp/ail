@@ -41,7 +41,10 @@ TSS_MS := 488
 # 496 and 504: client certificates (tls_mtls.ail, std.net.102).
 # A QUIC handshake's block (tls_quic.ail, std.net.105), or 0.
 TSS_QUIC := 512
-TSS_BYTES := 520
+# Bytes handed back to `c.handshake` (tls_defer.ail, std.net.121): a `str` address, or 0, and how many are read.
+TSS_PRE := 520
+TSS_PREPOS := 528
+TSS_BYTES := 536
 
 # A set of certificate and key pairs (std.net.97): the list of pair objects
 # (tls_keys.ail), the first the default; the application protocols (a list
@@ -74,6 +77,9 @@ TSS_DONE := 3
 TSS12_KEX := 4
 
 TSS_TR_MAX := 65536
+# The handshake buffer a server connection starts with; it grows to `TC_HS_MAX` (`tc_hs_room`). The transcript
+# starts with this much and room for the certificates, and grows to `TSS_TRCAP`.
+TSS_HS_START := 8192
 # How long each flight of a handshake may take on `listen_tls`.
 TSS_HANDSHAKE_MS := 10000
 # A ClientHello larger than this is refused (real ones are a few KiB).
@@ -138,8 +144,8 @@ fn ts_attach(o int, set int)
     store64(st + TSS_TRCAP, TSS_TR_MAX + load64(set + TKS_CERTMAX))
     store64(st + TS_REC, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
     store64(st + TS_PBUF, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
-    store64(st + TS_HS, alloc_raw(TC_HS_MAX + 16, KIND_BYTES))
-    store64(st + TS_TR, alloc_raw(load64(st + TSS_TRCAP) + 16, KIND_BYTES))
+    store64(st + TS_HS, tc_hs_new(TSS_HS_START))
+    store64(st + TS_TR, tc_hs_new(TSS_HS_START + load64(set + TKS_CERTMAX)))
     store64(st + TSS_SEC, alloc_raw(256, KIND_BYTES))
     store_wb_put(o + NET_TLS, st)
 
@@ -162,7 +168,19 @@ fn ts_tr_add(st int, p int, n int) int
     t := load64(st + TS_TRN)
     if t + n > load64(st + TSS_TRCAP)
         return ts_fail(st, 80, "the handshake is too long")
-    copy_bytes(load64(st + TS_TR) + t, p, n)
+    mut tr := load64(st + TS_TR)
+    if t + n > load64(tr - 8)
+        # It starts with room for most handshakes (`TSS_HS_START` and the certificates) and grows to `TSS_TRCAP`.
+        mut cap := load64(tr - 8) * 2
+        if cap < t + n
+            cap = t + n
+        if cap > load64(st + TSS_TRCAP)
+            cap = load64(st + TSS_TRCAP)
+        nb := tc_hs_new(cap)
+        copy_bytes(nb, tr, t)
+        store_wb_put(st + TS_TR, nb)
+        tr = nb
+    copy_bytes(tr + t, p, n)
     store64(st + TS_TRN, t + n)
     0
 

@@ -1,7 +1,8 @@
 ## `rt.vec_rows4q_1` and `rt.vec_rows4q_3` on ARM64 (type.bytes.33): the `sdot` forms of the x86-64 kernels of
 ## compiler/x64/kernels_rows4q.ail, with the same words of `blk` and the same order of every multiply and add of the fold, so
 ## the same results bit for bit. The definition is `rows4q_def` in compiler/rt/native/rows_q4k.ail. They are called where
-## `rows4q_ok()` says so (the CPU has `sdot`).
+## `rows4q_ok()` says so (the CPU has `sdot`). What follows describes `rt.vec_rows4q_3`; `rt.vec_rows4q_1` is
+## `rows4q1_kernel` below (running `sdot` sums and the scales as differences, the same integers).
 ##
 ## First the activation sums of every sub-block of 32 columns of each plane go to the scratch as halfwords (`saddlp`,
 ## `sadalp`, `saddlp`, `saddlv`). Then per super-block: the 12 scale bytes of each of the four rows are unpacked (as `bq_sm`)
@@ -33,7 +34,7 @@ pub fn is_rows4q_kernel(name str) bool
 
 pub fn gen_rows4q_kernel(mut a Asm, name str)
     match name
-        "rt.vec_rows4q_1" => rows4q_kernel(mut a, 1)
+        "rt.vec_rows4q_1" => rows4q1_kernel(mut a)
         "rt.vec_rows4q_3" => rows4q_kernel(mut a, 3)
         _ => rows4_yes(mut a)
 
@@ -227,3 +228,159 @@ fn rows4q_kernel(mut a Asm, planes int)
     a.pop_pair(21, 22)
     a.pop_pair(19, 20)
     a.ret()
+
+## `mul vd.4s, vn.4s, vm.s[k]` (`mla` by element without the add).
+fn Asm.q4a_mul_elem(mut self, d int, n int, m int, k int)
+    self.word(1333821440 + k % 2 * 2097152 + k / 2 * 2048 + m * 65536 + n * 32 + d)
+
+## `sub xd, xn, xm, lsr #k`.
+fn Asm.q4a_sub_lsr(mut self, d int, n int, m int, k int)
+    self.word(3409969152 + m * 65536 + k * 1024 + n * 32 + d)
+
+## The one-plane kernel `rt.vec_rows4q_1`: the same `blk`, scratch and fold as `rows4q_kernel` with one plane, and the same
+## integers `sumi` and `summs`, so the same doubles. Its inner loop has no zeroed register and no scalar work a sub-block:
+## each row keeps two running `sdot` sums through the super-block, `P` over the even sub-blocks and `Q` over the odd ones
+## (zeroed once a super-block). With `P_k` the even chain after sub-block `k`, `sum(s_k * (P_k - P_(k-2)))` is
+## `sum((s_k - s_(k+2)) * P_k)` (the last sub-block of a chain keeps `s_k`), so one `mla` by element per sub-block adds
+## `P_k` (or `Q_k`) times `s'_k = s_k - s_(k+2)` into the row's four-lane integer sum. `s'` is made with the scales in
+## x17: `((x17 + 0x80..80) - (x17 >> 16)) xor 0x80..80` (each byte `128 + s_k - s_(k+2)` in 65..191, so no borrow; the
+## `xor` makes it the signed byte), widened signed. Per half super-block (128 columns) the activations are loaded once for
+## the four rows (v20 to v27); per row and half: two `ldp` of weights, four `and`, four `ushr`, eight `sdot`, four `mla`.
+## Lanes stay below 2^31: `|P| <= 4 * 8 * 15 * 128`, `|s'| <= 63`, eight `mla` a super-block.
+## x0 = blk, x1 to x4 the super-blocks of rows 0 to 3, x5 the super-block's activations, x8 their sums, x12 the super-blocks
+## left, x13 `sx`, x14 to x17 scratch, x19 to x21 the masks 0x3f, 0x0f, 0x03 in every byte, x22 0x80 in every byte.
+## v0 to v3 `P` and v4 to v7 `Q` of rows 0 to 3, v8 to v11 the rows' integer sums, v12 a row's `s'` for the half, v13 and
+## v14 the rows' sums (doubles: rows 0 and 1, rows 2 and 3), v15 the nibble mask, v16 to v19 a row's weights (high
+## nibbles after `ushr`), v28 to v31 their low nibbles, v20 to v27 the activations of the half.
+fn rows4q1_kernel(mut a Asm)
+    a.push_pair(19, 20)
+    a.push_pair(21, 22)
+    a.alu_ri("sub", SP, SP, Q4A_FRAME)
+    a.vmovi_0f(15)
+    a.mov_ri(19, 1061109567)
+    a.mov_ri(20, 252645135)
+    a.mov_ri(21, 50529027)
+    a.mov_ri(22, -9187201950435737472)
+    q4a_xsums(mut a, 1)
+    quad := a.label()
+    sb := a.label()
+    a.bind(quad)
+    a.ldr(1, 0, 0)
+    a.ldr(14, 0, 56)
+    a.alu_rr("add", 2, 1, 14)
+    a.alu_rr("add", 3, 2, 14)
+    a.alu_rr("add", 4, 3, 14)
+    a.ldr(5, 0, 8)
+    a.ldr(8, 0, 64)
+    a.ldr(13, 0, 32)
+    a.ldr(12, 0, 24)
+    a.vzero(13)
+    a.vzero(14)
+    a.bind(sb)
+    q4a_unpack1(mut a)
+    for v in 0..8
+        a.vzero(v)
+    for h in 0..2
+        for i in 0..4
+            a.ldp_q(20 + 2 * i, 21 + 2 * i, 5, 128 * h + 32 * i)
+        for r in 0..4
+            a.ldr_q(12, SP, Q4A_TBL + 32 * r + 16 * h)
+            a.ldp_q(16, 17, 1 + r, 16 + 64 * h)
+            a.ldp_q(18, 19, 1 + r, 48 + 64 * h)
+            for k in 0..4
+                a.vand(28 + k, 16 + k, 15)
+            for k in 0..4
+                a.vushr16b(16 + k, 16 + k, 4)
+            for k in 0..4
+                # Sub-block `4h + k`: low nibbles of the first 32 bytes, high, then of the next 32.
+                chain := if k % 2 == 0 then r else 4 + r
+                n := if k % 2 == 0 then 28 + k else 16 + k - 1
+                a.lsdot(chain, n, 20 + 2 * k)
+                a.lsdot(chain, n + 1, 21 + 2 * k)
+                if h == 0 and k == 0
+                    a.q4a_mul_elem(8 + r, chain, 12, k)
+                else
+                    a.vmla_elem(8 + r, chain, 12, k)
+    # sumi in v8, lane `r` row `r`.
+    a.vaddp4s(8, 8, 9)
+    a.vaddp4s(10, 10, 11)
+    a.vaddp4s(8, 8, 10)
+    # summs in v9: the mins (halfwords) against the activation sums.
+    a.ldr_q(20, 8, 0)
+    for r in 0..4
+        a.ldr_q(24 + r, SP, Q4A_MTB + 16 * r)
+        a.wsmull4s(16 + r, 24 + r, 20)
+        a.vsmlal_hi(16 + r, 24 + r, 20)
+    a.vaddp4s(16, 16, 17)
+    a.vaddp4s(18, 18, 19)
+    a.vaddp4s(9, 16, 18)
+    # As doubles: sumi in v28 (rows 0, 1) and v29 (rows 2, 3), summs in v30 and v31.
+    for b in [0, 1]
+        lo := 28 + 2 * b
+        a.vsxtl2d(lo, 8 + b)
+        a.vsxtl2d_hi(lo + 1, 8 + b)
+        a.vscvtf2d(lo, lo)
+        a.vscvtf2d(lo + 1, lo + 1)
+    q4a_halves(mut a, 0, 24, 25)
+    q4a_halves(mut a, 1, 22, 23)
+    a.ld1r2d_post(21, 13)
+    for k in 0..2
+        a.vop("fmul", 24 + k, 24 + k, 28 + k)
+        a.vop("fmul", 22 + k, 22 + k, 30 + k)
+        a.vop("fsub", 24 + k, 24 + k, 22 + k)
+        a.vop("fmul", 24 + k, 21, 24 + k)
+        a.vop("fadd", 13 + k, 13 + k, 24 + k)
+    for r in 0..4
+        a.alu_ri("add", 1 + r, 1 + r, 144)
+    a.alu_ri("add", 5, 5, 256)
+    a.alu_ri("add", 8, 8, 16)
+    a.alu_ri("subs", 12, 12, 1)
+    a.b_cond(NE, sb)
+    a.ldr(11, 0, 40)
+    a.stp_q(13, 14, 11, 0)
+    a.alu_ri("add", 11, 11, 32)
+    a.str(11, 0, 40)
+    a.ldr(11, 0, 0)
+    a.ldr(14, 0, 56)
+    a.add_lsl(11, 11, 14, 2)
+    a.str(11, 0, 0)
+    a.ldr(11, 0, 16)
+    a.alu_ri("subs", 11, 11, 1)
+    a.str(11, 0, 16)
+    a.b_cond(NE, quad)
+    a.alu_ri("add", SP, SP, Q4A_FRAME)
+    a.pop_pair(21, 22)
+    a.pop_pair(19, 20)
+    a.ret()
+
+## `q4a_unpack` for `rows4q1_kernel`: the scales as `s'` (signed words, 32 bytes a row), the mins as halfwords.
+fn q4a_unpack1(mut a Asm)
+    for r in 0..4
+        x := 1 + r
+        a.ldr_w_off(14, x, 1)
+        a.ldr_w_off(16, x, 3)
+        a.alu_rr("and", 17, 14, 19)
+        a.shift_ri("lsr", 14, 14, 6)
+        a.alu_rr("and", 14, 14, 21)
+        a.alu_rr("and", 15, 16, 20)
+        a.add_lsl(15, 15, 14, 4)
+        a.add_lsl(17, 17, 15, 32)
+        a.alu_rr("add", 14, 17, 22)
+        a.q4a_sub_lsr(14, 14, 17, 16)
+        a.alu_rr("eor", 14, 14, 22)
+        a.fmov_dx(16, 14)
+        a.ldr_w_off(15, x, 2)
+        a.alu_rr("and", 14, 15, 19)
+        a.shift_ri("lsr", 15, 15, 6)
+        a.alu_rr("and", 15, 15, 21)
+        a.shift_ri("lsr", 16, 16, 4)
+        a.alu_rr("and", 16, 16, 20)
+        a.add_lsl(16, 16, 15, 4)
+        a.add_lsl(14, 14, 16, 32)
+        a.fmov_dx(17, 14)
+        a.vsshll(16, 16)
+        a.q6a_sxtl4s(18, 16)
+        a.q6a_sxtl4s_hi(19, 16)
+        a.stp_q(18, 19, SP, Q4A_TBL + 32 * r)
+        a.vushll(17, 17)
+        a.str_q(17, SP, Q4A_MTB + 16 * r)

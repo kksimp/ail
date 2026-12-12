@@ -2096,12 +2096,16 @@ fn Gate.edit_oracle_modules(mut self, tmp str)
     fs.write_text("{g}/llm/dot.ail", new_dot) else return
     fs.write_text("{g}/llm/ops.ail", new_ops) else return
     r := sh_run("cd {g} && AIL_TEST_ORACLE=why {bin} test main.ail")
-    self.want("edit oracle modules", r.out, [
+    mut wants := [
         "changed behaviour: llm.dot(a: ",
         "changed behaviour: llm.zero(a: ",
         "was 0.0, now -0.0",
-        "same behaviour: llm.twice (old against new on generated inputs)\n",
-    ])
+    ]
+    # test.oracle.4: `twice` runs last, and a function whose calls pass the 2 s allowance is left out. Twelve
+    # process starts can use it up on a loaded Windows host; `why` then says so on standard error.
+    if not r.err.contains("llm.twice: a run passed its time allowance")
+        wants.push("same behaviour: llm.twice (old against new on generated inputs)\n")
+    self.want("edit oracle modules", "{r.out}{r.err}", wants)
     j := sh_run("cd {g} && {bin} test --json main.ail")
     last := j.out.lines().last() else ""
     if not last.starts_with("\{\"summary\":true,")
@@ -2173,7 +2177,37 @@ fn Gate.build_cache(mut self, tmp str)
                 "an edit behind a linked module directory gave the old executable: {ran.out}",
             )
     self.gc_pick(d, bin, backend)
+    self.big_tree(d, bin, backend)
     sh_run("rm -rf {d} {backend}")
+
+## native.build.5 (#2502): a program beside large trees builds without hashing them. A directory no module can be
+## in (`.git`, `not-a-module`) is not part of the key; a tree over 4,000 files builds and is not cached.
+fn Gate.big_tree(mut self, d str, bin str, backend str)
+    b := "{d}/big"
+    cache := "{b}/cache"
+    sh_run("mkdir -p {b}/app/.git {b}/app/not-a-module {b}/huge/sub")
+    sh_run("cd {b}/app/.git && seq 1 4100 | xargs touch; cd ../not-a-module && seq 1 4100 | sed 's/$/.ail/' | xargs touch")
+    sh_run("cd {b}/huge/sub && seq 1 4100 | xargs touch")
+    prog := "fn main()\n    print(\"big\")\n"
+    fs.write_text("{b}/app/main.ail", prog) else return
+    fs.write_text("{b}/huge/main.ail", prog) else return
+    one := build_with(bin, backend, cache, "{b}/app/main.ail", "{b}/app-one", "")
+    if one.status != 0 or sh_run("{b}/app-one").out.trim() != "big"
+        self.red("build cache big tree", "a program beside skipped directories: {one.err}")
+    if cache_entries(cache) != 1
+        self.red("build cache big tree", "directories no module can be in don't stop the cache")
+    fs.write_text("{b}/app/not-a-module/1.ail", "x") else return
+    build_with(bin, backend, cache, "{b}/app/main.ail", "{b}/app-two", "")
+    if cache_entries(cache) != 1
+        self.red(
+            "build cache big tree",
+            "a file under a directory no module can be in changed the key",
+        )
+    huge := build_with(bin, backend, cache, "{b}/huge/main.ail", "{b}/huge-one", "")
+    if huge.status != 0 or sh_run("{b}/huge-one").out.trim() != "big"
+        self.red("build cache big tree", "a program in a tree over 4,000 files: {huge.err}")
+    if cache_entries(cache) != 1
+        self.red("build cache big tree", "a tree over 4,000 files is not cached")
 
 ## mem.gc.11, mod.pkg.13: a program that listens gets the low-pause collector, others the default one; `--gc` and the
 ## root `ail.pkg` key override it, and the flag wins. Each choice is seen in the executable's bytes.
@@ -2196,10 +2230,12 @@ fn Gate.gc_pick(mut self, d str, bin str, backend str)
             "gc choice",
             "a batch program builds with the default collector, and `--gc low-pause` changes it",
         )
-    if not gc_same(g, "serve-", "serve-low-pause") or gc_same(g, "serve-", "serve-default")
+    # The automatic choice starts the low-pause collector at the first listen (kksimp/ail#2485), so it is a build of
+    # its own: neither the default one nor `--gc low-pause`, which starts it with the program.
+    if gc_same(g, "serve-", "serve-default") or gc_same(g, "serve-", "serve-low-pause")
         self.red(
             "gc choice",
-            "a program that listens builds with the low-pause collector, and `--gc default` changes it",
+            "a program that listens builds with the low-pause collector started at its first listen, unlike `--gc default` and `--gc low-pause`",
         )
     fs.write_text("{g}/app/main.ail", serve) else return
     fs.write_text("{g}/app/ail.pkg", "package app gc default\n") else return
@@ -2209,12 +2245,13 @@ fn Gate.gc_pick(mut self, d str, bin str, backend str)
     build_with(bin, backend, cache, "{g}/app", "{g}/app-flag", "--gc low-pause")
     fs.write_text("{g}/app/ail.pkg", "package app\n") else return
     build_with(bin, backend, cache, "{g}/app", "{g}/app-auto", "")
+    build_with(bin, backend, cache, "{g}/app", "{g}/app-low", "--gc low-pause")
     if not gc_same(g, "app-key", "app-default") or gc_same(g, "app-key", "app-auto")
         self.red(
             "gc choice",
             "`gc default` in ail.pkg gives the default collector to a program that listens",
         )
-    if not gc_same(g, "app-flag", "app-auto")
+    if not gc_same(g, "app-flag", "app-low")
         self.red("gc choice", "`--gc` wins over the `ail.pkg` key")
     bad := build_with(bin, backend, cache, "{g}/batch.ail", "{g}/bad", "--gc fast")
     if bad.status != 2

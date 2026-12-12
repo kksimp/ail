@@ -82,3 +82,22 @@ made and freed a buffer for its argument blocks (std.gpu.61). Now:
 The GPU still reads those buffers at device speed; only the CPU's reads move. Rejected: `HOST_CACHED` host memory for
 every mapped buffer (kernels would read activations and caches over PCIe); streaming loads (`MOVNTDQA`) from the
 write-combined window (no such intrinsic in AIL, and still several times slower than a device copy).
+
+## Amendment 2026-12-07 (issue 2319: per-run host cost and a Vulkan profile)
+
+A decode token of `std.gpu.token` is one `run_all` of about 300 translated kernels, each recorded as a pipeline bind,
+a push constant, a dispatch and a barrier, plus a command buffer and descriptor pool made and freed every run. CUDA
+replays the same run as a graph (ADR 1494). Now on Vulkan:
+
+- A run whose jobs are all translated kernels (std.gpu.61) and whose shape matches the previous such run (the argument
+  buffer and its device address, and per job the kernel, threads, threadgroup width and argument block size) writes its
+  argument blocks into the kept arena and submits the command buffer recorded for that shape again. The commands only
+  name pipelines and arena offsets, so a new shape is the only thing that needs recording. `AIL_VK_REPLAY=0` turns it
+  off for comparison.
+- `AIL_GPU_VK_TIMING=1|2` prints the record, submit, device (timestamp queries) and wall time of a run, and with `2`
+  each job's device time, as `AIL_GPU_CU_TIMING` does on CUDA, so the RTX 3070 shows whether Vulkan's gap to CUDA is
+  host time or kernels.
+
+Rejected: secondary command buffers per job (still a bind and dispatch recorded per job); keeping several shapes (a
+decode token has one, and the shape changes with the attention length only).
+`tests/cases/std_gpu_vk_replay.ail` checks replayed runs with new constants and buffers, and a new shape, against the CPU.

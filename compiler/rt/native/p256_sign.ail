@@ -174,6 +174,11 @@ fn p2_field() List[List[int]]
 ## s * G for the plain scalar `s` (a fixed 256-step ladder), affine plain
 ## `[x, y]`.
 fn p2_mul_base(f List[List[int]], s List[int]) List[List[int]]
+    # The four-word ladder of p256_fast.ail (#2428); the list ladder below is its reference.
+    p2w_mul_pt(s, sig_big_hex(sig_curve_gx(0), P2_K), sig_big_hex(sig_curve_gy(0), P2_K))
+
+## `p2_mul_base` on lists of limbs: the reference the four-word ladder is checked against.
+fn p2_mul_base_list(f List[List[int]], s List[int]) List[List[int]]
     bm := p2_to(f, sig_big_hex(sig_curve_b(0), P2_K))
     g := [
         p2_to(f, sig_big_hex(sig_curve_gx(0), P2_K)),
@@ -227,6 +232,11 @@ fn p2_hmac_step(key int, v int, b int, x int, h1 int, buf int, out int)
 ## The 64-byte signature `r || s` of the `mn` bytes at `m` with the secret at
 ## `sp` (1 <= x < n), at `out`. The nonce is RFC 6979's (section 3.2).
 fn ecdsa_p256_sign_raw(out int, sp int, m int, mn int)
+    ecdsa_p256_sign_tab(out, sp, m, mn, 0)
+
+## `ecdsa_p256_sign_raw` with the base point table `tab` of `p2w_base_table` (a TLS server keeps one with its
+## key), or 0 for none.
+fn ecdsa_p256_sign_tab(out int, sp int, m int, mn int, tab int)
     n := sig_big_hex(sig_curve_n(0), P2_K)
     h1 := alloc_raw(32, KIND_BYTES)
     hash_sha256_raw(m, mn, h1)
@@ -245,22 +255,20 @@ fn ecdsa_p256_sign_raw(out int, sp int, m int, mn int)
     p2_hmac_step(kk, vv, -1, 0, 0, buf, vv)
     p2_hmac_step(kk, vv, 1, sp, zb, buf, kk)
     p2_hmac_step(kk, vv, -1, 0, 0, buf, vv)
-    f := p2_field()
-    nm := mont_new(n)
+    # `p2_mul_base` runs on four words and does not read the list field.
+    f := List[List[int]]()
     x := tbig_from_be(sp, 32, P2_K)
     while true
         p2_hmac_step(kk, vv, -1, 0, 0, buf, vv)
         kv := tbig_from_be(vv, 32, P2_K)
         if not tbig_is_zero(kv) and tbig_cmp(kv, n) < 0
-            pt := p2_mul_base(f, kv)
+            pt := if tab != 0 then p2w_mul_base_tab(tab, kv) else p2_mul_base(f, kv)
             mut r := pt[0]
             if tbig_cmp(r, n) >= 0
                 r = tbig_sub(r, n)
             if not tbig_is_zero(r)
-                kinv := p2_inv(nm, p2_to(nm, kv))
-                rx := p2_mul(nm, p2_to(nm, r), p2_to(nm, x))
-                sum := p2_add(nm, p2_to(nm, z), rx)
-                s := p2_from(nm, p2_mul(nm, kinv, sum))
+                # The four-word scalar arithmetic of p256_fast.ail (#2428), the same steps as on `mont_new(n)`.
+                s := p2n_sign_s(kv, r, x, z)
                 if not tbig_is_zero(s)
                     tbig_to_be(r, out, 32)
                     tbig_to_be(s, out + 32, 32)

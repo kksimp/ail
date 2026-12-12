@@ -1034,7 +1034,7 @@ fn err_end()
 
 ## Refill the standard-input buffer; false at the end of input.
 fn os_in_fill(rule str) bool
-    flush()
+    proc_flush()
     mut b := load64(global(IN_BUF))
     if b == 0
         b = alloc(OS_IN_SIZE, KIND_BYTES)
@@ -2063,6 +2063,12 @@ fn fs_unmap(b str)
 ## positive, nothing inside the view, or Windows, which these hints do not reach). `madvise`, `mlock` and
 ## `munlock` all take whole pages (std.fs.42, std.fs.43).
 fn fs_page_span(b str, at int, n int, which int) int
+    if target() == 3
+        return 0
+    fs_pages(b, at, n, which)
+
+## `fs_page_span` on every target, Windows included (4 KiB pages there).
+fn fs_pages(b str, at int, n int, which int) int
     len := load64(str_addr(b))
     mut lo := at
     if lo < 0
@@ -2070,7 +2076,7 @@ fn fs_page_span(b str, at int, n int, which int) int
     mut hi := at + n
     if hi > len
         hi = len
-    if n <= 0 or lo >= hi or target() == 3
+    if n <= 0 or lo >= hi
         return 0
     page := os_pick(4096, 16384, 16384)
     first := (str_addr(b) + 16 + lo) / page * page
@@ -2100,8 +2106,15 @@ fn fs_will_need_ranges(b str, ranges List[int])
 
 ## `fs.drop(b, at, n)` (std.fs.43, ADR 1331): lets the system take the pages of the range out of memory
 ## (`madvise` with `MADV_DONTNEED`, 4 on Linux and macOS). The mapping is private and read-only, so a page
-## touched again is read from the file again with the same contents; a refusal is ignored.
+## touched again is read from the file again with the same contents; a refusal is ignored. On Windows,
+## `VirtualUnlock` over the pages (kksimp/ail#2484): on pages that are not locked it fails with
+## `ERROR_NOT_LOCKED` but takes them out of the working set, which is the effect wanted; the view stays mapped.
 fn fs_drop(b str, at int, n int)
+    if target() == 3
+        w := fs_pages(b, at, n, 0)
+        if w != 0
+            import_call("VirtualUnlock", w, fs_pages(b, at, n, 1), 0, 0)
+        return
     first := fs_page_span(b, at, n, 0)
     if first != 0
         syscall(os_pick(28, 233, 75), first, fs_page_span(b, at, n, 1), 4, 0, 0, 0)

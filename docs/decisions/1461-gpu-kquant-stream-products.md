@@ -42,6 +42,26 @@ matrix of more rows than twice its columns takes eight rows a SIMD group and the
 shapes keep their kernels. About 4 ms of a 53 ms token over 28 layers. The Q6_K picks stay: within 2% of the best at every
 7B shape.
 
+## Amendment 2026-12-07 (NVIDIA shapes, kksimp/ail#2166)
+
+The shapes above are the M2's. `tools/gpu/kbench/kstream.ail` on an RTX 3070 (Windows, under CUDA and Vulkan, same
+kernels through std.gpu.61) found them far from the card's best at the 1.5B shapes, in us (CUDA / Vulkan, the token's
+shape against the pick):
+
+| matrix | today | pick | shape |
+|---|---|---|---|
+| down, Q4_K 1,536 x 8,960 | 159 / 128 | 64 / 62 | 8 bytes of qs a part, 8 rows over 4 SIMD groups split 4 ways |
+| gate and up, Q4_K 17,920 x 1,536 | 88 / 111 | 64 / 80 | 8 bytes, 8 rows a SIMD group, 2 SIMD groups |
+| q, k and o, Q4_K 2,048 x 1,536 | 91 / 100 | 28 / 39 | 8 bytes, 2 rows a SIMD group, 2 SIMD groups |
+| down, Q6_K 1,536 x 8,960 | 134 / 91 | 80 / 82 | 4 rows a SIMD group, 4 SIMD groups |
+| head, Q6_K 151,936 x 1,536 | 733 / 581 | 663 / 581 | 8 rows over 4 SIMD groups split 2 ways |
+
+Each pick is within 10% of the best of either host, so one set serves both. `KQuant` compiles the five on Vulkan and
+CUDA only (`Device.spirv()`), and uses them for half activations at those shapes: Q4_K over 4,096 columns or at most
+2,048, and Q6_K over 2,048 columns or 65,536 rows. Metal and the 7B's 2,304 to 4,096 columns keep the shapes above (not
+measured on the 3070). On the 3070 8-byte parts win, unlike the M2 (see the rejected 8-byte parts below): with 32-wide
+warps and more threads in flight, every lane busy matters more than re-reading the 16-byte header.
+
 ## Rejected alternatives
 
 - **Splitting the head's rows over SIMD groups** (4 a row): 58.6 GB/s against 83.0; the head has rows enough to fill the GPU.

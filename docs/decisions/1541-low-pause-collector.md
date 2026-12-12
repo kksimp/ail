@@ -299,19 +299,20 @@ added code runs behind `H_GCMODE` or `H_MARKING`.
 
 ### Verification (lane E)
 
-1. `AIL_GC_VERIFY=snapshot` (`gc_snapcheck.ail`, heap words 294-296): when a
-   mark ends, before its sweep and with the world stopped, the mark bits are
-   saved in a side bitmap (one bit per 16 heap bytes, mapped once) and
-   cleared, the heap is marked again from the roots on one thread, and the two
-   are compared. A reachable object the first mark left unmarked stops the
-   program with `gc verify snapshot: a reachable object was not marked`, its
-   kind, block size and heap offset, exit 70. Then the first mark's bits go
-   back, so the sweep frees what it would have. The default collector calls
-   it at the end of every collection, so it also checks the parallel mark
-   (ADR 0944); the incremental mark calls it from its finish stop. With
-   `AIL_GC_STATS` it prints how many marked objects the second mark did not
-   reach. `AIL_GC_VERIFY=snapshot-drop` leaves one list out of the saved bits,
-   so the check must fail: its own test.
+1. `AIL_GC_VERIFY=snapshot` (`gc_snapcheck.ail`, heap words 294-296): when a mark
+   ends, before its sweep and with the world stopped, every marked object's
+   pointer words are read as the marker reads them (a list's first `len`
+   elements; no words of strings, bytes or atomics). A word that leads to an
+   allocated, unmarked object would be freed while reachable: the check
+   names both objects (kind, size, heap offset) and exits 70. A default
+   build also marks the heap again from the roots on one thread and compares
+   (this checks the parallel mark, ADR 0944); a low-pause build does not,
+   because its stacks are scanned only at the start and a frame pushed since
+   may hold a stale word that a conservative re-mark would take for a
+   pointer. The marks are put back, so the sweep frees what it would have.
+   The default collector calls the check at the end of every collection,
+   the incremental mark from its finish stop. `AIL_GC_VERIFY=snapshot-drop`
+   unmarks one list's element block first, so the check must fail.
 2. Marked objects that are unreachable at the finish are counted, not
    trapped. A snapshot mark keeps everything reachable when it began, and an
    object dropped during the mark is floating garbage until the next
@@ -335,6 +336,12 @@ added code runs behind `H_GCMODE` or `H_MARKING`.
    `run.py --gc auto,default,low-pause` builds AIL in each mode and reports
    p50, p99, p99.9, the worst request, the requests over 5 ms, the
    collector's worst pause and the server's peak RSS.
+5. Measured on the cloud Linux host (2026-12-07, `tools/perfbench/README.md`):
+   the worst pause falls from 37-109 ms to 0.1-0.4 ms (reqlat, srvlat), and
+   an automatic build of srvlat picks the low-pause collector. reqlat runs
+   14% longer on one thread and 36% on four in low-pause mode, more than the
+   2-5% estimated; batch programs keep the default collector, so they do not
+   pay it.
 
 ## Rejected alternatives
 
@@ -373,3 +380,38 @@ added code runs behind `H_GCMODE` or `H_MARKING`.
   20 ms slice.
 - **New global slots for the mode and the flag:** unsafe until a seed that
   knows them is pinned (an older seed puts the program's global 0 there).
+
+## Amendment 2026-12-08: the automatic choice starts at the first listen (kksimp/ail#2485)
+
+Decided by: AI (delegated, ADR 0076).
+
+A program that only can listen paid for the low-pause collector on every run. ail-llm has a `serve --http` command, so
+its CPU decode ran with the incremental marker: about 4.5% slower than `--gc default` on the M2 at bb65a7ec (13% when
+this ADR landed). Whether a run listens is known only at run time, so a build that the listener roots make low-pause
+(no `--gc`, no `gc` key) now starts with `H_GCMODE` 2: the default collector, with the barriers compiled in. The
+first `listen` (`net_sys_listen`, `nlo_listen`) switches it to 1 under the allocation lock. No mark runs in the
+default mode, so the switch falls between collections; the paced sweep starts from there. `--gc low-pause` and the
+`gc` key still start low-pause at `init`.
+
+Rejected: deciding by reachability at compile time. The listen call is reachable in such a program; only its
+arguments decide. Rejected for now: a build note when low-pause is picked; with the switch, the choice no longer
+costs a run that does not serve. What is left is the barrier's test of `H_MARKING` on pointer stores; the loops that
+motivated this store floats and bytes, which have no barrier.
+
+## Amendment 2026-12-09: an idle worker takes work a blocked thread holds (kksimp/ail#2519)
+
+Decided by: AI (delegated, ADR 0076).
+
+A thread's own mark stack is taken only by that thread, when it next pays for an allocation. A thread that queued
+work there through the barrier and then blocked (a server waiting for a connection, a sleep) held the mark open for
+as long as it waited: the idle workers saw work they could not take and woke every millisecond. With 4 workers an
+idle process used 8% of a core; Allium's 65-thread pool used about 70%. Now a worker that finds no work it can take
+waits 1 ms, and when no thread marked in that time (`H_IWORK` unchanged, the shared stack empty) it makes a short
+stop that moves every thread's stack to the shared one (`gc_inc_share_all`). The workers then finish the mark
+outside the stop, and the process goes idle. The stop only copies entries: 0.1 ms worst pause in the test, the
+same as without it. Test: `tests/native/run/gc_lowpause_idle.ail` (CPU time from `/proc`, Linux only).
+
+Rejected: finishing the mark in that stop (`gc_inc_end`): the stop then marks all that is left, 4.4 ms in the
+test. Rejected: taking another thread's stack without a stop: its owner pushes to it with no lock. Rejected: a
+blocked thread handing over its stack in `blocked_enter`: that code must keep no value across its calls (it records
+the caller's registers for the collector), and it runs before every blocking system call.

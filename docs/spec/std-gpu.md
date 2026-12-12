@@ -287,7 +287,11 @@ finished double of each (row, lane) from the 32-bit sums of an integer kernel (`
 groups of the row in order with the CPU's expression: mode 0 (MLX 4-bit, three planes) `acc += s * sx * float(v) + b * xs`;
 mode 1 (one plane) `acc += s * (sx * float(v) + cx) + b * xs`; modes 2 and 3 (Q4_0, Q8_0) `acc += d * sx * float(v)` and
 `acc += d * (sx * float(v) + cx)`; mode 4 (Q4_K) `acc += sx * (d * float(A) - dmin * float(B))`, with `v = s0 + 256 * s1 +
-65536 * s2`. `sfmt` 0 reads scales as IEEE halves, 1 as bfloat16. *(ADR 1351)*
+65536 * s2`; mode 5 is mode 4 with three planes in lanes 0 to 2 (`A = a0 + 256 * a1 + 65536 * a2`, `B` alike; Q4_K, Q5_K,
+Q2_K). Modes 6 and 7 (Q6_K) and 8 and 9 (Q3_K), three planes and one plane, fold the 16 sums of a super-block in pairs of
+groups with the scales read from the blocks (`sc` is the weights; `d` and the `i8` or 6-bit scales `sa`, `sb` of the pair):
+`acc += sa * sx * float(va) + sb * sx' * float(vb)`, or `acc += sa * (sx * float(s) + cx)` then the same for the second
+group. `sfmt` 0 reads scales as IEEE halves, 1 as bfloat16. *(ADR 1351)*
 
 **std.gpu.12** — `ops.attn_fast` is `ops.attn` in four dispatches (scores, softmax, block dots, block sums; `scratch` is
 `heads * (maxn + hd * ((maxn + 15) / 16))` doubles) with the same numbers and far more threads. `ops.kv_append(k, v, kc, vc, pos, w)` stores `w` numbers as halves (nearest even, as `push_f16_le`) at
@@ -666,13 +670,13 @@ tokens are those of one-token heads (the first largest of the same logits). `Job
 `Prefiller.run_tree(xs, pos0, parents)` checks a tree of tokens in one pass: `parents[i]` is the batch index of token `i`'s
 parent, below `i`, or -1 for a child of the token at `pos0 - 1` (else a trap). Token `i` is at position `pos0` plus its depth in
 the tree (its RoPE angle), its keys and values go to cache slot `pos0 + i`, and it attends to the positions below `pos0` and the
-slots of its ancestors and itself only (`attn_tree_tok`); it returns the chosen token after each token. `Prefiller.tree_ok(pos0,
+slots of its ancestors and itself only (`attn_tree_tok`, past position 2048 `attn_split_tree_tok`); it returns the chosen token after each token. `Prefiller.tree_ok(pos0,
 ntok)` says whether a batch can take the one-job attention of std.gpu.55, which a tree pass needs (else a trap).
 `Prefiller.keep(pos0, path)` then moves the keys and values of the accepted branch (batch indices going up, each the parent of
 the next, `path[k] >= k`) to slots `pos0 ..` (`kv_pick`, through buffers of its own), so the caches hold the branch as a run of
 `step`s would; a path already in place costs nothing. A tree token's numbers are those of its branch run as a chain within the
 float mode's error (the attention's sums are in another order). tests/cases/std_gpu_token.ail checks a tree's tokens against its
-branches as chains, and a step after `keep` against the step after the chain. *(ADR 1438, ADR 1487)*
+branches as chains, and a step after `keep` against the step after the chain. *(ADR 1438, ADR 1487, ADR 1552)*
 
 **std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
 `quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
@@ -823,24 +827,35 @@ as `Job.offs`. A threadgroup dequantises a tile of 64 rows once into threadgroup
 SIMD-group matrices; with `halfw` the dequantised weights are rounded to half precision, with `halfx` the activations' tile
 too. `quant.gemm_f_pipeline_shape(dev, bt, br, bk, halfw, halfx)` and `gemm_f_job_shape(..., bt, br, offs)` take tiles of `br`
 rows and steps of `bk` columns: 64 x 32 as `gemm_f_pipeline`, or 32 x 128 (`cols` a multiple of 128) for 8 or 16 tokens; any
-other shape traps. `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
+other shape traps. `quant.gemm_f_pipeline_threads(dev, bt, br, bk, nthr, halfw, halfx)` and `gemm_f_job_threads(..., bt, br, nthr, ostride, obase, offs)` take 128 or, for a 64 x 32 tile of 16 or more tokens, 256 threads a threadgroup (the same sums in the same order; the `Prefiller` uses 256 for such tiles unless `AIL_GPU_GEMM_THREADS` is 128). `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
 batch of exactly `ntok` tokens (1 to 8) in the decode step's shape: `rps` rows (1, 2 or 4) a SIMD group, each weight read and
-unpacked once for the batch, with no threadgroup memory. The sums are in the GPU's order, within
+unpacked once for the batch, with no threadgroup memory. `quant.gemv_st_pipeline(dev, ntok, lb, rps, nsg, ks, mode)` and
+`gemv_st_job(p, w, sc, bi, x, bias, out, res, rows, cols, sfmt, hasb, has_res, rps, nsg, ks, ostride, obase, offs)` are the same
+product for groups of 64 in the stream form of the decode step's product (`lb` bytes a lane, `rps` rows a SIMD group, `nsg` SIMD
+groups a threadgroup, `ks` of them splitting a row), plus `res` at the output's index where `has_res`; `mode` bit 1 makes each
+weight once for the batch, bit 2 unrolls the small loops. The sums are in the GPU's order, within
 `1e-5` of the sum of the terms' magnitudes of the exact product (`1e-3` with `halfw`). In the float modes (`planes` 0 or -1, the
-group a multiple of 32) a `Prefiller` runs its products this way: `gemv_t` for batches of 1 or 2 tokens, a tile of 8 (32 x 128
+group a multiple of 32) a `Prefiller` runs its products this way: with groups of 64, `gemv_st` for batches of 1 to 4 tokens
+(shape 4, 2, 8, 1; mode 2 at 4 tokens, else 1; the residual of `o` and `down` added in the product), else `gemv_t` for batches
+of 1 or 2 tokens, a tile of 8 (32 x 128
 where the columns allow) for batches of up to 8, of 16 up to 16, else 32, the weights in half precision with half-precision
 activations; a batch of up to 8 tokens takes the decode step's larger command buffers, the last waited by spinning (std.gpu.50); the head of a batch in slices of rows into the logits' buffer. With
 half-precision activations, positions below 2048 and `hd / 4` at most 32 and dividing 512, its attention is one job, a
-threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu.50's `STEP_ATTN2`). The chosen tokens are those
+threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu.50's `STEP_ATTN2`); past 2048 it is two jobs in
+the shape of std.gpu.50's `STEP_ATTN3` for each token and head, `nc` threadgroups of 256 a head each taking every `nc`th position,
+then one adding their parts (`attn_split_tok`, `attn_merge_tok`; `nc` 16, or `ceil((pos0 + ntok) / 256)` past 4096), at any
+`maxn`. The chosen tokens are those
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
 precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both
-float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps.
+float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps and batches of 2, 4 and 8
+with steps.
 `quant.gemm_k_pipeline(dev, fmt, bt, halfw)` and `quant.gemm_k_job(p, w, x, bias, out, rows, cols, ntok, hasb, bt, ostride,
 obase, offs)` are the same product of a GGUF K-quant matrix in the file's blocks (`fmt` 4 Q4_K, 6 Q6_K, `cols` a multiple of
 256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
 matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one).
 tests/cases/std_gpu_token_kq.ail checks a batch of a K-quant model against the same batch of an MLX model with the same
-weights. *(ADR 1468, ADR 1476, ADR 1477)*
+weights; tests/cases/std_gpu_token_long.ail checks batches crossing positions 2048 and 4096 against `step` and a tree pass past
+4096 against its chains. *(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
 
 ```ail rules=std.gpu.55 norun
 use std.gpu
@@ -903,6 +918,29 @@ RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the
 and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
 The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR pending)*
 
+**std.gpu.63** — *(experimental)* Residual scale and missing pre-norms. `TokenCfg.res_scale` (default 1) multiplies the
+attention's and the feed-forward's outputs, after their post norms, before each is added to the residual;
+`TokenLayer.pre1` and `pre2` (default true) say whether the RMSNorm `ln1` comes before the attention and `ln2` before the
+feed-forward: where false that product reads the residual itself and the norm's buffer is not read (models that norm only
+after). A model with any of them is not `plain()` and runs as std.gpu.62's do, in `Decoder.step` and `Prefiller.run`; the
+scaled add is one job (`add_scale_f32`). tests/cases/std_gpu_token_res.ail checks the steps' logits against a
+double-precision reference and the batch's tokens against the steps'. *(ADR pending)*
+
+**std.gpu.64** — *(experimental)* LayerNorm, parallel blocks and plain feed-forwards. With `TokenCfg.norm_ln` the norms
+before the attention and the feed-forward and the final norm are LayerNorm (the mean taken out, then the weight, then
+`TokenLayer.ln1b`, `ln2b` or `TokenCfg.lnf_b` where not empty; one job, `ln_tok_f32`); q, k and post norms stay RMSNorm.
+`TokenCfg.parallel` makes each block parallel: the feed-forward reads the block's input through `ln2` (with `pre2` false,
+the attention's normed input) and the attention's and the feed-forward's outputs both join that input. A layer with
+`TokenLayer.gated` false has a plain feed-forward, `down(act(up))`: its `gu` holds the up rows only and `TokenCfg.act` is 0
+(SiLU), 1 (GELU in its tanh form) or 2 (ReLU squared) (`act_tok_f32`). A model with any of them is not `plain()` and runs
+as std.gpu.62's do. tests/cases/std_gpu_token_ln.ail checks the steps' logits against a double-precision reference and
+the batch's tokens against the steps'. *(ADR pending)*
+
+**std.gpu.65** — *(experimental)* ALiBi. `TokenCfg.alibi` holds each query head's slope (empty for none): a head's score
+of the key at position `t` for the query at `p` gains `slope * (t - p)` after the scale and before the soft cap and the
+window, in `Decoder.step` and `Prefiller.run` (`attn_scores_opt_tok_f32`). A model with it is not `plain()`.
+tests/cases/std_gpu_token_ln.ail covers it. *(ADR pending)*
+
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
@@ -942,7 +980,12 @@ staging copy too. `dev.buffer(size)` stays host-visible: device memory the host 
 BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. Where that memory is
 device memory the CPU does not cache (a discrete GPU's mapped window), `Buffer.take` and the `read_*` methods copy it on
 the device into host memory the CPU caches and read that copy, kept and grown between reads. A translated kernel's
-argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. `dev.force_local()` makes any
+argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. A `run_all` whose jobs are all
+translated kernels and whose kernels, thread counts, threadgroup widths and argument block sizes match the previous
+such run (in the same order, with the same argument buffer) writes its argument blocks and submits the command buffer
+recorded for that run again; `AIL_VK_REPLAY=0` records every run. `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
+record and submit times, the device time between timestamps around the jobs and the wall time; `2` also prints each
+job's device time and records every run. Neither changes a result. `dev.force_local()` makes any
 Vulkan device keep uploads in device memory and read its buffers through that copy, for testing; on Metal it does
 nothing. *(ADR 1495)*
 

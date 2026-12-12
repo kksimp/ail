@@ -50,21 +50,37 @@ PW_IO := 352
 PW_FDS := 360
 PW_NFDS := 368
 PW_SCR := 376
+## The last task parked on a word: that list is oldest first (#2495).
+PW_WTAIL := 408
+## When `park_take` last looked at the word list (`time_mono_ns`).
+PW_WSEEN := 416
 ## How many runtime write locks (`park_hold`) the running task holds; it parks only at 0.
 PW_HOLD := 440
 PW_SZ := 448
 ## After the workers' parts (`PW_SZ * MAXW`): how many workers wait in their readiness set.
 PK_IDLE := 28672
+## How many tasks are parked on a word, on every worker; how many workers sleep on the
+## queue's word (not in a readiness set) while they hold such tasks (`park_words_wake`).
+PK_WORDS := 28680
+PK_WIDLE := 28688
 PK_SZ := 28736
 ## How often a worker with tasks parked on a word looks at the words, in milliseconds.
 PARK_POLL_MS := 1
+## How long ready descriptors may keep `park_take` from looking at the tasks parked on a
+## word, in nanoseconds: a scan costs a load per such task, and a task waiting for a mutex
+## let go waits at most this long behind them (#2495).
+PARK_WORDS_NS := 50000
+## How long a task alone on its worker looks again at its descriptors before it parks
+## (`park_alone`), in nanoseconds: about the cost of a sleep and a wake.
+PARK_SPIN_NS := 25000
 ## The tag of a worker's kick descriptor in its readiness set.
 KICK_TAG := 4294967294
 ## A parked task's block (`KIND_ENV`, so the collector scans every word of it, the copied
 ## stack too): its context, when it wakes (`time_mono_ns`, 0 never), the next and the
 ## previous task in its list, its record, the lowest address copied, the bytes copied, the
 ## word it waits to change and the value it waits while the word holds, its pollfd array
-## and count, its tag, its state, then the stack.
+## and count, its tag, its state, its poll request in the Windows readiness set, 1 once its
+## readiness set reported it (`park_events`), then the stack.
 PB_CTX := 0
 PB_DUE := 256
 PB_NEXT := 264
@@ -78,7 +94,9 @@ PB_FDS := 320
 PB_NFD := 328
 PB_TAG := 336
 PB_STATE := 344
-PB_STACK := 352
+PB_WREC := 352
+PB_FIRED := 360
+PB_STACK := 368
 ## States: in the time list (a sleep), waiting on descriptors (in the time list too when it
 ## has a time), in the ready list, on the word list, and going on.
 PS_SLEEP := 1
@@ -92,6 +110,12 @@ PS_RUN := 5
 fn ctx_save(buf int) int
     todo
 
+## A spin-wait hint for a thread that looks at a word in a loop: `pause` on x86-64, `yield`
+## on ARM64 (x64 and a64 ctx_kernels.ail), so on a core with two threads the other keeps its
+## share. This body is the reference: it does nothing, which is also correct.
+fn cpu_pause()
+    return
+
 ## Return from the `ctx_save(buf)` that saved `buf` again, with `v`. Never returns.
 fn ctx_jump(buf int, v int)
     todo
@@ -100,10 +124,11 @@ fn ctx_jump(buf int, v int)
 fn ctx_start(sp int, f int, arg int)
     todo
 
-## Whether tasks park on this target. Windows keeps blocking sleeps until its contexts
-## save the whole of xmm6-xmm15 and its stack limits in the thread block are handled.
+## Whether tasks park on this target. On Windows only with `AIL_PARK=1` for now (#2423): the
+## contexts keep the whole of xmm6-xmm15, a worker's stack is committed down to its base
+## (`park_worker`), and a task parks only on a socket's readability (`park_poll`).
 fn park_target() bool
-    target() != 3
+    target() != 3 or env_count("AIL_PARK") == 1
 
 ## Worker `idx`'s part of the park block, made on first use; 0 when tasks don't park.
 ## `AIL_PARK=0` turns parking off (the word then holds `PARK_OFF`), to compare.
@@ -121,8 +146,22 @@ fn park_worker(p int, idx int) int
         return 0
     w := pb + PW_SZ * idx
     if load64(w + PW_BASE) == 0
-        store64(w + PW_BASE, (stack_top(p, idx) - PARK_GAP).bit_and(-16))
+        base := (stack_top(p, idx) - PARK_GAP).bit_and(-16)
+        if target() == 3
+            park_win_commit(w, base)
+        store64(w + PW_BASE, base)
     w
+
+## Windows commits a thread's stack a page at a time, as it grows through the guard page
+## below the committed part; a task run from `base` would skip pages. Touch every page from
+## here down to just below `base`, in order, so they are committed. Runs on the worker.
+fn park_win_commit(w int, base int)
+    mut at := sp().bit_and(-4096)
+    mut sum := 0
+    while at >= base - 4096
+        sum += load8(at)
+        at -= 4096
+    store64(w + PW_SCR + 24, sum)
 
 ## Run task `rec` on worker `idx` from its base. True when it ended (the caller finishes
 ## it), false when it parked.
@@ -162,20 +201,30 @@ fn park_sleep(ms int) bool
 
 ## Sleep while `*a == v` in a task blocked in a channel, `wait` or mutex (`prog_wait`).
 ## While its worker holds parked tasks, the task can't keep the thread past the first
-## one's time, or that one would wait for it: it parks too, until the word changes.
+## one's time, or that one would wait for it: it parks too, until the word changes. It
+## parks also while tasks are queued.
 ## May return early, as `futex_wait` may.
 fn park_futex(a int, v int)
     w := park_here()
     if w == 0
         futex_wait(a, v)
         return
+    q := load64(global(TASKS)) + P_HEAD
     while atomic_load(a).bit_and(4294967295) == v
-        ms := park_keep_ms(w)
+        mut ms := park_keep_ms(w)
+        # With tasks queued, a thread kept here would make the pool start another for
+        # them, up to its limit of threads: park, and this worker runs them (#2495).
+        if ms != 0 and atomic_load(q) != 0
+            ms = 0
         if ms < 0
             futex_wait(a, v)
             return
         if ms == 0
+            # Every caller counted this thread blocked (`wait_enter`); parked, it isn't,
+            # and the pool must not start threads for it (#2495).
+            wait_park(-1)
             park_now(w, 0, a, v, 0, 0)
+            wait_park(1)
             return
         futex_wait_timed(a, v, ms)
 
@@ -221,19 +270,33 @@ fn park_keep_ms(w int) int
 fn park_poll(pf int, n int, ms int) int
     if ms == 0
         return PARK_NO
+    if target() == 3 and not park_win_poll_ok(pf, n)
+        return PARK_NO
     w := park_here()
     if w == 0 or not park_set(w)
         return PARK_NO
     due := if ms < 0 then 0 else time_mono_ns() + ms * 1000000
     ts := alloc(16, KIND_BYTES)
     mut nap := 1
+    spin := time_mono_ns() + PARK_SPIN_NS
+    rec := load64(w + PW_REC)
+    # A cancel of this task pokes the worker, which readies the task (`park_cancel_scan`, #2525).
+    if rec != 0
+        task_block_on(w + 1)
     while true
         r := park_poll_now(pf, n, ts)
         if r != 0 and r != -4
+            park_unblock(rec)
             return r
+        if task_cancelled()
+            park_unblock(rec)
+            return PARK_CANCELLED
         now := time_mono_ns()
         if due != 0 and now >= due
+            park_unblock(rec)
             return 0
+        if now < spin and park_alone(w)
+            continue
         if park_fds_taken(w, pf, n)
             # Another task parked here waits on one of these descriptors (several
             # `http.run` workers on one listener): sleep-park and poll again, 1 ms
@@ -242,18 +305,74 @@ fn park_poll(pf int, n int, ms int) int
             if due != 0 and due < wake
                 wake = due
             if not park_now(w, wake, 0, 0, 0, 0)
+                park_unblock(rec)
                 return PARK_NO
             if nap < 16
                 nap *= 2
         elif not park_now(w, due, 0, 0, pf, n)
+            park_unblock(rec)
             return PARK_NO
     0
 
+## The task `rec` is no longer parked on a descriptor: a cancel has nothing to poke.
+fn park_unblock(rec int)
+    if rec != 0
+        task_block_on(0)
+
+## Cancel of a task parked on worker part `w` (its `T_BLK` is `w + 1`, see `park_poll`): wake
+## the worker out of its readiness set so that `park_cancel_scan` readies the task.
+fn park_cancel_wake(w int)
+    if w > 0 and park_block() > PARK_OFF and load64(w + PW_EP) != 0
+        park_poke(w)
+
+## Ready every task parked on a descriptor of worker part `w` whose cancel was asked for;
+## it sees the cancel when it resumes in `park_poll`.
+fn park_cancel_scan(w int)
+    n := load64(w + PW_NTAGS)
+    for tag in 0..n
+        buf := load64(load64(w + PW_TAGS) + 8 * tag)
+        if buf != 0 and buf.bit_and(1) == 0 and load64(buf + PB_STATE) == PS_IO
+            rec := load64(buf + PB_REC)
+            if rec != 0 and atomic_load(rec + T_CANC) != 0
+                park_ready_io(w, buf)
+
+## Windows: whether a wait on the `n` pollfds at `pf` can park. The readiness set asks the
+## socket driver, which answers for one socket's readability (and a listener's connection);
+## a write, several descriptors, a pipe or standard input keep the thread (#2423).
+fn park_win_poll_ok(pf int, n int) bool
+    if n != 1 or park_events_of(pf, 0) != 1
+        return false
+    fd := park_fd(pf, 0)
+    fd >= 0 and wnet_is_socket(fd)
+
+## Whether the running task is all worker part `w` has: no other task parked on it, none
+## queued, no collection asked for. A wait on descriptors then looks again for up to
+## `PARK_SPIN_NS` before it parks, so a reply that comes within that time costs no sleep
+## and no wake of the worker, each tens of microseconds on some hosts (ADR 1549).
+fn park_alone(w int) bool
+    load64(w + PW_IO) == 0
+        and load64(w + PW_RDY) == 0
+        and load64(w + PW_WORDS) == 0
+        and load64(w + PW_HEAD) == 0
+        and atomic_load(load64(global(TASKS)) + P_HEAD) == 0
+        and atomic_load(global(GC_REQ)) == 0
+
 ## Whether a task parked on worker part `w` already waits on one of the `n` pollfds at `pf`.
+## Whether a task is parked on descriptor `fd` on any worker (`net_close` waits for it to wake).
+fn park_fd_waited(fd int) bool
+    pb := park_block()
+    if pb <= PARK_OFF or fd < 0
+        return false
+    for k in 0..MAXW
+        w := pb + PW_SZ * k
+        if park_fd_busy(w, fd)
+            return true
+    false
+
 fn park_fds_taken(w int, pf int, n int) bool
     for i in 0..n
         fd := park_fd(pf, i)
-        if fd >= 0 and fd < load64(w + PW_NFDS) and load8(load64(w + PW_FDS) + fd) != 0
+        if fd >= 0 and park_fd_busy(w, fd)
             return true
     false
 
@@ -270,6 +389,8 @@ fn park_poll_one(fd int, events int, ms int) int
 
 ## `poll(pf, n, 0)`; `ts` is 16 zero bytes (ppoll's timeout on ARM64 Linux).
 fn park_poll_now(pf int, n int, ts int) int
+    if target() == 3
+        return wnet_poll(pf, n, 0)
     if target() == 2
         return syscall(230, pf, n, 0, 0, 0, 0)
     if target() == 1
@@ -324,6 +445,7 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) bool
     store64(buf + PB_NFD, nfd)
     store64(buf + PB_TAG, -1)
     store64(buf + PB_STATE, PS_RUN)
+    store64(buf + PB_FIRED, 0)
     if pf != 0 and not park_arm(w, buf)
         return false
     if ctx_save(buf + PB_CTX) != 0
@@ -347,12 +469,17 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) bool
             park_insert(w, buf)
     elif a != 0
         store64(buf + PB_STATE, PS_WORD)
-        store64(buf + PB_NEXT, load64(w + PW_WORDS))
-        store64(w + PW_WORDS, buf)
+        tail := load64(w + PW_WTAIL)
+        if load64(w + PW_WORDS) == 0
+            store_wb_put(w + PW_WORDS, buf)
+        else
+            store_wb_put(tail + PB_NEXT, buf)
+        store_wb_put(w + PW_WTAIL, buf)
+        atomic_add(load64(p + P_PARKB) + PK_WORDS, 1)
     else
         store64(buf + PB_STATE, PS_SLEEP)
         park_insert(w, buf)
-    store64(p + P_CUR + 8 * k, 0)
+    store_wb_put(p + P_CUR + 8 * k, 0)
     store_wb_put(w + PW_REC, 0)
     ctx_jump(w + PW_CTX, 2)
     true
@@ -363,40 +490,40 @@ fn park_insert(w int, buf int)
     due := load64(buf + PB_DUE)
     tail := load64(w + PW_TAIL)
     if tail == 0
-        store64(w + PW_HEAD, buf)
-        store64(w + PW_TAIL, buf)
+        store_wb_put(w + PW_HEAD, buf)
+        store_wb_put(w + PW_TAIL, buf)
         return
     if due >= load64(tail + PB_DUE)
-        store64(tail + PB_NEXT, buf)
-        store64(buf + PB_PREV, tail)
-        store64(w + PW_TAIL, buf)
+        store_wb_put(tail + PB_NEXT, buf)
+        store_wb_put(buf + PB_PREV, tail)
+        store_wb_put(w + PW_TAIL, buf)
         return
     mut at := load64(w + PW_HEAD)
     while load64(at + PB_DUE) <= due
         at = load64(at + PB_NEXT)
     prev := load64(at + PB_PREV)
-    store64(buf + PB_NEXT, at)
-    store64(buf + PB_PREV, prev)
-    store64(at + PB_PREV, buf)
+    store_wb_put(buf + PB_NEXT, at)
+    store_wb_put(buf + PB_PREV, prev)
+    store_wb_put(at + PB_PREV, buf)
     if prev == 0
-        store64(w + PW_HEAD, buf)
+        store_wb_put(w + PW_HEAD, buf)
     else
-        store64(prev + PB_NEXT, buf)
+        store_wb_put(prev + PB_NEXT, buf)
 
 ## Take `buf` off its worker's time list.
 fn park_unlink(w int, buf int)
     next := load64(buf + PB_NEXT)
     prev := load64(buf + PB_PREV)
     if prev == 0
-        store64(w + PW_HEAD, next)
+        store_wb_put(w + PW_HEAD, next)
     else
-        store64(prev + PB_NEXT, next)
+        store_wb_put(prev + PB_NEXT, next)
     if next == 0
-        store64(w + PW_TAIL, prev)
+        store_wb_put(w + PW_TAIL, prev)
     else
-        store64(next + PB_PREV, prev)
-    store64(buf + PB_NEXT, 0)
-    store64(buf + PB_PREV, 0)
+        store_wb_put(next + PB_PREV, prev)
+    store_wb_put(buf + PB_NEXT, 0)
+    store_wb_put(buf + PB_PREV, 0)
 
 ## A parked task of worker `idx` that may go on: resume it. Returns the task's record when
 ## it ran to its end (the caller finishes it), -1 when it parked again, 0 when none could
@@ -416,7 +543,7 @@ fn park_due(p int, idx int) int
     store_wb_words(w + PW_CTX, PW_REC / 8 + 1)
     rec := load64(buf + PB_REC)
     store64(buf + PB_STATE, PS_RUN)
-    store64(p + P_CUR + 8 * idx, rec)
+    store_wb_put(p + P_CUR + 8 * idx, rec)
     store64(w + PW_REC, rec)
     r := ctx_save(w + PW_CTX)
     if r != 0
@@ -427,7 +554,7 @@ fn park_due(p int, idx int) int
 
 ## Take the first parked task of worker part `w` that may go on off its list, or 0: one
 ## whose time is up, then one whose descriptors are ready (looked at without waiting while
-## the worker is busy), then one whose word changed.
+## the worker is busy) or one whose word changed (`PARK_WORDS_NS`).
 fn park_take(w int) int
     now := time_mono_ns()
     buf := load64(w + PW_HEAD)
@@ -437,10 +564,14 @@ fn park_take(w int) int
     if load64(w + PW_RDY) == 0 and load64(w + PW_IO) > 0
         park_collect(w, 0)
     ready := load64(w + PW_RDY)
-    if ready != 0
-        store64(w + PW_RDY, load64(ready + PB_NEXT))
-        store64(ready + PB_NEXT, 0)
+    # A busy server always has descriptors ready: the words are looked at at least every
+    # `PARK_WORDS_NS`, or a task waiting for a mutex let go would wait behind them for
+    # seconds. The list is oldest first, so waiters for one mutex take turns (#2495).
+    if ready != 0 and now - load64(w + PW_WSEEN) < PARK_WORDS_NS
+        store_wb_put(w + PW_RDY, load64(ready + PB_NEXT))
+        store_wb_put(ready + PB_NEXT, 0)
         return ready
+    store64(w + PW_WSEEN, now)
     mut prev := 0
     mut at := load64(w + PW_WORDS)
     while at != 0
@@ -449,13 +580,20 @@ fn park_take(w int) int
         if atomic_load(load64(at + PB_ADDR)).bit_and(4294967295) != load64(at + PB_VAL)
             or due != 0 and due <= now
             if prev == 0
-                store64(w + PW_WORDS, next)
+                store_wb_put(w + PW_WORDS, next)
             else
-                store64(prev + PB_NEXT, next)
-            store64(at + PB_NEXT, 0)
+                store_wb_put(prev + PB_NEXT, next)
+            if next == 0
+                store_wb_put(w + PW_WTAIL, prev)
+            store_wb_put(at + PB_NEXT, 0)
+            atomic_add(park_block() + PK_WORDS, -1)
             return at
         prev = at
         at = next
+    if ready != 0
+        store_wb_put(w + PW_RDY, load64(ready + PB_NEXT))
+        store_wb_put(ready + PB_NEXT, 0)
+        return ready
     0
 
 ## How long worker `idx` may sleep waiting for work, in milliseconds: until its first
@@ -500,7 +638,28 @@ fn park_idle(idx int, a int, v int)
     if ms < 0
         futex_wait(a, v)
     elif ms > 0
+        words := pb > PARK_OFF and load64(pb + PW_SZ * idx + PW_WORDS) != 0
+        if words
+            atomic_add(pb + PK_WIDLE, 1)
         futex_wait_timed(a, v, ms)
+        if words
+            atomic_add(pb + PK_WIDLE, -1)
+
+## A word another task may wait on was changed and `futex_wake` is called on it: a task
+## parked on it waits until its worker looks, which an idle worker does only every
+## `PARK_POLL_MS`. Wake the idle workers that hold tasks parked on words, so a channel or
+## mutex hand-off costs a wake, not a millisecond (#2495, #2419).
+fn park_words_wake(a int)
+    pb := park_block()
+    if pb <= PARK_OFF or atomic_load(pb + PK_WORDS) == 0
+        return
+    p := load64(global(TASKS))
+    if a == p + P_SEQ
+        return
+    if atomic_load(pb + PK_WIDLE) != 0
+        futex_wake(p + P_SEQ, MAXW)
+    if atomic_load(pb + PK_IDLE) != 0
+        park_kick(MAXW)
 
 ## Look at worker part `w`'s readiness set for up to `ms` and move the tasks whose
 ## descriptors are ready to its ready list.
@@ -515,19 +674,25 @@ fn park_events(w int, out int, n int)
     for i in 0..n
         tag := load64(out + 8 * i)
         if tag == KICK_TAG
-            if target() != 2
+            if target() == 0 or target() == 1
                 os_read(load64(w + PW_KICK), w + PW_SCR + 8, 8)
+            park_cancel_scan(w)
             continue
         if tag < 0 or tag >= load64(w + PW_NTAGS)
             continue
         buf := load64(load64(w + PW_TAGS) + 8 * tag)
         if buf == 0 or buf.bit_and(1) != 0 or load64(buf + PB_STATE) != PS_IO
             continue
-        if load64(buf + PB_DUE) != 0
-            park_unlink(w, buf)
-        store64(buf + PB_STATE, PS_READY)
-        store64(buf + PB_NEXT, load64(w + PW_RDY))
-        store64(w + PW_RDY, buf)
+        park_ready_io(w, buf)
+
+## Move the task parked on descriptors in `buf` to worker part `w`'s ready list.
+fn park_ready_io(w int, buf int)
+    if load64(buf + PB_DUE) != 0
+        park_unlink(w, buf)
+    store64(buf + PB_STATE, PS_READY)
+    store64(buf + PB_FIRED, 1)
+    store_wb_put(buf + PB_NEXT, load64(w + PW_RDY))
+    store_wb_put(w + PW_RDY, buf)
 
 ## Make worker part `w`'s readiness set and kick descriptor, once; false if it can't.
 fn park_set(w int) bool
@@ -536,6 +701,10 @@ fn park_set(w int) bool
     ep := rdy_new()
     if ep < 0
         return false
+    if target() == 3
+        # Windows: a kick is a completion posted to the set's port (`park_poke`).
+        store64(w + PW_EP, ep + 1)
+        return true
     if target() == 2
         # EVFILT_USER (-10) with EV_ADD | EV_CLEAR, triggered by `park_poke`.
         ke := w + PW_SCR
@@ -573,6 +742,9 @@ fn park_kick(n int)
 
 ## Wake worker part `w` out of its readiness set. Allocates nothing.
 fn park_poke(w int)
+    if target() == 3
+        wrdy_kick(load64(w + PW_EP) - 1)
+        return
     if target() == 2
         # NOTE_TRIGGER on the EVFILT_USER event of `park_set`.
         ke := w + PW_SCR
@@ -601,9 +773,12 @@ fn park_events_of(pf int, i int) int
 fn park_arm(w int, buf int) bool
     pf := load64(buf + PB_FDS)
     nfd := load64(buf + PB_NFD)
+    store64(buf + PB_WREC, 0)
+    if target() == 3
+        return park_win_arm(w, buf, pf)
     for i in 0..nfd
         fd := park_fd(pf, i)
-        if fd >= 0 and fd < load64(w + PW_NFDS) and load8(load64(w + PW_FDS) + fd) != 0
+        if fd >= 0 and park_fd_busy(w, fd)
             return false
     tag := park_tag_new(w, buf)
     store64(buf + PB_TAG, tag)
@@ -623,21 +798,67 @@ fn park_arm(w int, buf int) bool
         park_fd_mark(w, fd, 1)
     true
 
-## Take the pollfds of `buf` out of the set and free its tag.
+## Take the pollfds of `buf` out of the set and free its tag. A wait on one descriptor that
+## the set reported leaves nothing to take out: its one-shot registration is spent. On Linux
+## it stays in the set, disabled (mark 2), and the next wait on that descriptor re-arms it
+## with one `EPOLL_CTL_MOD` in place of an add and a delete per wait (#2428); a closed
+## descriptor leaves the set by itself. On macOS the one-shot event is already gone.
 fn park_disarm(w int, buf int)
+    if target() == 3
+        park_win_disarm(w, buf)
+        return
     pf := load64(buf + PB_FDS)
     tag := load64(buf + PB_TAG)
-    for i in 0..load64(buf + PB_NFD)
+    nfd := load64(buf + PB_NFD)
+    spent := nfd == 1 and load64(buf + PB_FIRED) != 0
+    for i in 0..nfd
         fd := park_fd(pf, i)
-        if fd >= 0
-            park_ctl(w, fd, park_events_of(pf, i), tag, false)
+        if fd < 0
+            continue
+        ev := park_events_of(pf, i)
+        if spent and target() != 2
+            park_fd_mark(w, fd, 2)
+        elif spent and ev.bit_and(3) == 0 or spent and ev.bit_and(4) == 0
+            park_fd_mark(w, fd, 0)
+        else
+            park_ctl(w, fd, ev, tag, false)
             park_fd_mark(w, fd, 0)
     if tag >= 0
         park_tag_free(w, tag)
         store64(buf + PB_TAG, -1)
 
+## `park_arm` on Windows: one socket, for readability (`park_win_poll_ok`); its request in the
+## driver is kept in the block until `park_win_disarm` gives it back.
+fn park_win_arm(w int, buf int, pf int) bool
+    fd := park_fd(pf, 0)
+    if park_fd_busy(w, fd)
+        return false
+    tag := park_tag_new(w, buf)
+    store64(buf + PB_TAG, tag)
+    e := wrdy_arm_owned(load64(w + PW_EP) - 1, fd, tag)
+    if e <= 0
+        park_tag_free(w, tag)
+        store64(buf + PB_TAG, -1)
+        return false
+    store64(buf + PB_WREC, e)
+    park_fd_mark(w, fd, 1)
+    true
+
+fn park_win_disarm(w int, buf int)
+    e := load64(buf + PB_WREC)
+    if e != 0
+        wrdy_release(load64(w + PW_EP) - 1, e)
+        store64(buf + PB_WREC, 0)
+        park_fd_mark(w, park_fd(load64(buf + PB_FDS), 0), 0)
+    tag := load64(buf + PB_TAG)
+    if tag >= 0
+        park_tag_free(w, tag)
+        store64(buf + PB_TAG, -1)
+
 ## Add (`on`) or remove `fd` for the poll events `ev` (POLLIN 1, POLLPRI 2, POLLOUT 4) in
-## worker part `w`'s set, reported once with `tag`; 0 or a negative `errno`.
+## worker part `w`'s set, reported once with `tag`; 0 or a negative `errno`. On Linux a
+## descriptor left in the set (mark 2, `park_disarm`) is re-armed in place; when it is not
+## there any more (closed, and the number reused) it is added.
 fn park_ctl(w int, fd int, ev int, tag int, on bool) int
     ep := load64(w + PW_EP) - 1
     if target() == 2
@@ -656,6 +877,7 @@ fn park_ctl(w int, fd int, ev int, tag int, on bool) int
     if not on
         syscall(os_pick(233, 21, 0), ep, 2, fd, 0, 0, 0)
         return 0
+    kept := fd < load64(w + PW_NFDS) and load8(load64(w + PW_FDS) + fd) == 2
     e := alloc_raw(16, KIND_BYTES)
     # The poll bits are the epoll bits; EPOLLONESHOT (1 << 30).
     bits := ev.bit_and(7).bit_or(1073741824)
@@ -665,7 +887,13 @@ fn park_ctl(w int, fd int, ev int, tag int, on bool) int
     else
         store64(e, bits.bit_or(tag.shl(32)))
         store64(e + 8, 0)
-    syscall(os_pick(233, 21, 0), ep, 1, fd, e, 0, 0)
+    # EPOLL_CTL_ADD 1, EPOLL_CTL_MOD 3; ENOENT 2, EEXIST 17.
+    r := syscall(os_pick(233, 21, 0), ep, if kept then 3 else 1, fd, e, 0, 0)
+    if kept and r == -2
+        return syscall(os_pick(233, 21, 0), ep, 1, fd, e, 0, 0)
+    if not kept and r == -17
+        return syscall(os_pick(233, 21, 0), ep, 3, fd, e, 0, 0)
+    r
 
 fn park_kev(ke int, fd int, filter int, flags int, tag int)
     store64(ke, fd)
@@ -680,11 +908,11 @@ fn park_tag_new(w int, buf int) int
     t := load64(w + PW_FREE) - 1
     tags := load64(w + PW_TAGS)
     store64(w + PW_FREE, load64(tags + 8 * t).shr(1))
-    store64(tags + 8 * t, buf)
+    store_wb_put(tags + 8 * t, buf)
     t
 
 fn park_tag_free(w int, t int)
-    store64(load64(w + PW_TAGS) + 8 * t, load64(w + PW_FREE) * 2 + 1)
+    store_wb_put(load64(w + PW_TAGS) + 8 * t, load64(w + PW_FREE) * 2 + 1)
     store64(w + PW_FREE, t + 1)
 
 ## Double the tag table; the new entries are free, each naming the next.
@@ -702,7 +930,12 @@ fn park_tags_grow(w int)
     store64(w + PW_NTAGS, nn)
     store64(w + PW_FREE, n + 1)
 
-## Note whether a parked task of worker part `w` waits on `fd`.
+## Whether a parked task of worker part `w` waits on `fd`.
+fn park_fd_busy(w int, fd int) bool
+    fd < load64(w + PW_NFDS) and load8(load64(w + PW_FDS) + fd) == 1
+
+## Note whether a parked task of worker part `w` waits on `fd`: 1 it does, 0 it doesn't, 2
+## it doesn't and `fd` stays in the readiness set, disabled (Linux, `park_disarm`).
 fn park_fd_mark(w int, fd int, v int)
     n := load64(w + PW_NFDS)
     if fd >= n

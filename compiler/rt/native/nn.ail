@@ -8,6 +8,15 @@
 ## and element: a call, two slices and a push.
 
 ## Why a call did not run: 0 is no reason, else the code `nn_trap` takes.
+## The first data byte of the cache argument of `scores_f16`, `mix_f16`, `scores_q8_0` and `mix_q8_0` (type.bytes.38):
+## a `bytes` value's, or a `List[u8]`'s read in place (kksimp/ail#2488). The kernels take this address; the collector
+## counts it as a pointer into the cache, so the cache stays alive through the call.
+fn nn_bytes_at(b str) int
+    str_addr(b) + 16
+
+fn nn_u8s_at(xs List[int]) int
+    load64(list_addr(xs) + 16)
+
 ## `scores_f16`: `qn`, `kn` are the lengths of `q` and of the key bytes; `rep` query heads of `hd` numbers from `qb`
 ## are read, the keys are `n` rows of `2 * hd` bytes from byte `kb`, `step` bytes apart.
 fn nn_scores_check(qn int, qb int, rep int, kn int, kb int, step int, hd int, n int) int
@@ -86,7 +95,7 @@ fn nn_scores_f16(
     q List[int],
     qb int,
     rep int,
-    kc str,
+    kc int,
     kb int,
     step int,
     hd int,
@@ -98,7 +107,7 @@ fn nn_scores_f16(
     len := load64(p)
     d := load64(p + 16)
     qd := load64(list_addr(q) + 16) + 8 * qb
-    kd := str_addr(kc) + 16 + kb
+    kd := kc + kb
     both := alloc(16, KIND_ATOMIC)
     mut j := 0
     if hd % 16 == 0 and n > 0 and rep >= 2
@@ -191,12 +200,12 @@ fn nn_mix_check(m int, wn int, t0 int, wstride int, rep int, vn int, vb int, vro
 ## `out[j * (m / rep) + i] += wt[t0 + j * wstride..][..vrow].dot_f16_le(vc[vb + 2 * i * vrow..][..2 * vrow])`.
 ## Rows of 16 (a block of 16 positions a row, the layout of a cache by feature) go through `vec_mix16h`, one call a
 ## head for the rows in fours, the last 0 to 3 rows as before; else two heads at a time read each row of values once.
-fn nn_mix_f16(out List[int], wt List[int], t0 int, wstride int, rep int, vc str, vb int, vrow int)
+fn nn_mix_f16(out List[int], wt List[int], t0 int, wstride int, rep int, vc int, vb int, vrow int)
     m := load64(list_addr(out))
     hd := m / rep
     d := load64(list_addr(out) + 16)
     wd := load64(list_addr(wt) + 16) + 8 * t0
-    vd := str_addr(vc) + 16 + vb
+    vd := vc + vb
     if vrow == 16 and hd >= 4
         body := hd / 4 * 4
         # Two heads a call share the widening of each row; one head keeps `vec_mix16h` and no block of words.

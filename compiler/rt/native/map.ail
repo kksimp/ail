@@ -21,6 +21,10 @@
 ##   +104 shift: a hash's index slot is `hash >> shift`, its top bits (ADR 1148)
 ##   +112 str keys only: 32 words, entry addresses by key object (ADR 0936)
 ## The index has twice the array's capacity, so it is at most half full.
+## A table with no entries yet has no arrays of its own (mem.layout.5): `ecap`
+## and `mask` are 0, `shift` 63 (every hash's slot is 0), and `ents` and `index`
+## both point at one shared block of zeros (`HE_MAP`), so a probe reads an empty
+## slot 0 and the first insert makes the arrays.
 ## `compiler/mir/lower_mapfast.ail` reads this layout too (native.map.1).
 
 MAP_BYTES := 112
@@ -31,6 +35,10 @@ MAP_KCACHE := 112
 ## The table object's size for key kind `kind`.
 fn map_bytes(kind int) int
     if kind == 1 then MAP_BYTES_STR else MAP_BYTES
+
+## Word of the heap state block holding the shared block of an empty table
+## (`HE_DATA` + 2, made by `map_empty_init`, kept by `gc_pin_empty`).
+HE_MAP := 497
 
 ## Heap kinds (native-abi.md): 7 table, 3 entries (scanned word by word),
 ## 11 index (no pointers). `alloc(n, kind)`.
@@ -99,7 +107,7 @@ fn map_hash(kind int, k int) int
 # shapes (a struct or tuple, one word per field), `E` or `H` n `;` and n variants
 # `V` m `;` and m shapes (an enum whose first word is the variant, or, as `H`, whose header word holds it), `O` and
 # a shape (an optional: 0 is `none`, and a word, float or optional inside is
-# boxed), `I` and an `S` shape (a variant's struct kept in the object: its fields are consecutive words, mem.layout.2), `@` n `;` (the shape at offset n: a type that holds itself), `_` (a
+# boxed), `I` and an `S` shape (a variant's struct kept in the object: its fields are consecutive words, mem.layout.2), `J` and an `L` shape (a struct field's list header kept in the struct, three words, mem.layout.7), `@` n `;` (the shape at offset n: a type that holds itself), `_` (a
 # struct field that `impl Hash ... uses` leaves out: neither hashed nor compared).
 
 fn shape_at(sh int, p int) int
@@ -124,7 +132,7 @@ fn shape_semi(sh int, p int) int
 ## The index after the shape that starts at `p`.
 fn shape_end(sh int, p int) int
     c := shape_at(sh, p)
-    if c == 76 or c == 79 or c == 73
+    if c == 76 or c == 79 or c == 73 or c == 74
         return shape_end(sh, p + 1)
     if c == 64
         return shape_semi(sh, p + 1)
@@ -196,8 +204,15 @@ fn shape_hash(sh int, p int, v int, h int) int
         n := shape_num(sh, p + 1)
         mut i := shape_semi(sh, p + 1)
         mut r := h
-        for k in 0..n
-            r = shape_hash(sh, i, load64(v + 8 * k), r)
+        mut w := 0
+        for _ in 0..n
+            if shape_at(sh, i) == 74
+                # `J` and an `L` shape: a list header kept in the struct, three words (mem.layout.7).
+                r = shape_hash(sh, i + 1, v + 8 * w, r)
+                w += 3
+            else
+                r = shape_hash(sh, i, load64(v + 8 * w), r)
+                w += 1
             i = shape_end(sh, i)
         return r
     tag := shape_tag(c, v)
@@ -253,9 +268,16 @@ fn shape_eq(sh int, p int, a int, b int) bool
     if c == 83
         n := shape_num(sh, p + 1)
         mut i := shape_semi(sh, p + 1)
-        for k in 0..n
-            if not shape_eq(sh, i, load64(a + 8 * k), load64(b + 8 * k))
-                return false
+        mut w := 0
+        for _ in 0..n
+            if shape_at(sh, i) == 74
+                if not shape_eq(sh, i + 1, a + 8 * w, b + 8 * w)
+                    return false
+                w += 3
+            else
+                if not shape_eq(sh, i, load64(a + 8 * w), load64(b + 8 * w))
+                    return false
+                w += 1
             i = shape_end(sh, i)
         return true
     tag := shape_tag(c, a)
@@ -323,6 +345,27 @@ fn map_tables(m int, ecap int)
     map_zero(idx, ecap * 2)
     store_wb_put(m + 48, idx)
 
+## The shared block of an empty table: one index word, zero and never
+## written (mem.layout.5). Made by `rt.init`.
+fn map_empty_init()
+    hset(HE_MAP, map_alloc(8, 11))
+
+## No arrays yet (mem.layout.5): every probe reads slot 0 of the shared block,
+## which is empty, and the first `map_append` makes tables of 8. Before
+## `map_empty_init` has run, the table gets its arrays at once.
+fn map_lazy(m int)
+    z := hs(HE_MAP)
+    if z == 0
+        map_tables(m, 8)
+        return
+    if load64(m + 32) == 1
+        map_zero(m + MAP_KCACHE, 32)
+    store64(m + 16, 0)
+    store64(m + 24, 0)
+    store64(m + 104, 63)
+    store64(m + 40, z)
+    store64(m + 48, z)
+
 ## An empty map or set. `kind` is the key kind; `vmode` and `vinfo` say how
 ## a copy treats values.
 fn map_new(kind int, vmode int, vinfo int) int
@@ -335,7 +378,7 @@ fn map_new(kind int, vmode int, vinfo int) int
     store64(m + 80, 0)
     store64(m + 88, 0)
     store64(m + 96, if kind == 1 or kind > 15 then 0 else map_hash_int(0))
-    map_tables(m, 8)
+    map_lazy(m)
     m
 
 ## `get` then assignment on one key is the common pattern: the entry of the
@@ -350,8 +393,8 @@ fn map_find(m int, k int) int
         # call once `map_find` is inlined into the caller.
         e := load64(m + MAP_KCACHE + 8 * k.shr(5).bit_and(31))
         if e != 0 and load64(e + 8) == k
-            store64(m + 72, k)
-            store64(m + 80, e)
+            store_wb_put(m + 72, k)
+            store_wb_put(m + 80, e)
             return e
         return map_probe(m, k, map_hash_str(k))
     if kind > 15
@@ -382,25 +425,25 @@ fn map_probe(m int, k int, h int) int
     j := map_slot(m, h)
     s := load64(load64(m + 48) + 8 * j)
     if s == 0
-        store64(m + 88, k)
+        store_wb_put(m + 88, k)
         store64(m + 96, h)
         return 0
     e := load64(m + 40) + 24 * (s - 1)
     if load64(e) == h and load64(e + 8) == k
-        store64(m + 72, k)
-        store64(m + 80, e)
+        store_wb_put(m + 72, k)
+        store_wb_put(m + 80, e)
         if load64(m + 32) == 1
-            store64(m + MAP_KCACHE + 8 * k.shr(5).bit_and(31), e)
+            store_wb_put(m + MAP_KCACHE + 8 * k.shr(5).bit_and(31), e)
         return e
     map_probe_from(m, k, h, j)
 
 ## Remember entry `e` of key `k`: the last key, and the key cache of a
 ## `str`-keyed table.
 fn map_found(m int, k int, e int)
-    store64(m + 72, k)
-    store64(m + 80, e)
+    store_wb_put(m + 72, k)
+    store_wb_put(m + 80, e)
     if load64(m + 32) == 1
-        store64(map_kslot(m, k), e)
+        store_wb_put(map_kslot(m, k), e)
 
 ## The hash of `k`, a key a probe has just missed: kept from that probe
 ## (ADR 0936), else computed. The table holds `misskey`, so the object stays
@@ -422,7 +465,7 @@ fn map_probe_from(m int, k int, h int, from int) int
             return e
         j = (j + 1).bit_and(load64(m + 24))
         s = load64(load64(m + 48) + 8 * j)
-    store64(m + 88, k)
+    store_wb_put(m + 88, k)
     store64(m + 96, h)
     0
 
@@ -439,7 +482,10 @@ fn map_index_put(m int, h int, number int)
 fn map_rebuild(m int)
     used := load64(m + 8)
     ecap := load64(m + 16)
-    ncap := if load64(m) * 2 >= ecap then ecap * 2 else ecap
+    # A table with no arrays yet (mem.layout.5) starts at 8 entries.
+    mut ncap := if ecap == 0 then 8 else ecap
+    if ecap > 0 and load64(m) * 2 >= ecap
+        ncap = ecap * 2
     old := load64(m + 40)
     store64(m + 80, 0)
     map_tables(m, ncap)
@@ -547,7 +593,9 @@ fn map_clear(m int)
     store64(m, 0)
     store64(m + 8, 0)
     if ecap > 64
-        map_tables(m, 8)
+        map_lazy(m)
+        return
+    if ecap == 0
         return
     if load64(m + 32) == 1
         map_zero(m + MAP_KCACHE, 32)
@@ -610,6 +658,9 @@ fn map_copy(m int) int
     store64(n + 80, 0)
     if obj == MAP_BYTES_STR
         map_zero(n + MAP_KCACHE, 32)
+    # A table with no arrays shares the empty block (mem.layout.5).
+    if load64(m + 16) == 0
+        return n
     used := load64(m + 8)
     ents := map_alloc(load64(m + 16) * 24, 3)
     copy_bytes(ents, load64(m + 40), 24 * used)

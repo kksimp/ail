@@ -5,6 +5,7 @@
 - **Decided by:** AI (delegated, ADR 0076; the designer delegated this batch's decisions on 2026-10-20)
 - **Topic:** 23 — Compiler architecture
 - **Spec rules:** [native.build.4](../spec/23-native.md)
+- **Amended by:** [ADR 1562](1562-fold-target-at-code-generation.md) (`target()` is folded before code generation)
 - **Builds on:** [ADR 0597](0597-pe-executables-for-windows.md) (PE writer), [ADR 0598](0598-windows-imports-and-system-calls.md) (imports), [ADR 0606](0606-win64-calls-to-system-dlls.md) (Win64 calls), [ADR 0607](0607-windows-runtime-guard.md) (the build guard this replaces)
 
 ## Context

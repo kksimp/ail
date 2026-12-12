@@ -99,7 +99,7 @@ The coordinator's conditions:
    signal or (macOS) a file-watch event parks on the word instead of sleeping in slices.
 
 Known limits: no migration (above); a file watch on Linux keeps its thread in 100 ms slices; Windows does not park
-(slice E).
+(slice E; opt-in since the 2026-12-09 amendment below).
 
 `tools/native-net/park/run.sh 10000` (x86-64 Linux container, 4 cores, one task per connection, a Python asyncio
 client on the same machine; parking off is the behaviour before slice B):
@@ -127,6 +127,84 @@ Rejected for slice B:
 - **The parked block's address as the event's data:** the kernel would hold the only reference while the block sits
   in no list, and the collector can't see kernel memory.
 
+## Amendment 2026-12-09: waiters take turns, and a parked waiter is not a blocked thread (kksimp/ail#2495)
+
+A keep-alive server with one task per connection and one short `with` on a shared `Mutex` per request
+(kksimp/ail#2495; 400 connections, 2 workers on 2 cores, `h2load --h1` on 2 others) served some connections thousands
+of requests a second and others none, with requests waiting up to 4 s, and its pool grew to 63 threads. Three causes:
+
+1. **A parked waiter still counted as a blocked thread.** `mutex_enter`, the channel waits, `wait` and parallel
+   loops call `wait_enter` before `prog_wait`, which tells the pool a thread is blocked and starts another while
+   tasks are queued. When the task then parked, its worker went on running tasks while still counted as blocked.
+   `park_futex` now takes the count back while the task is parked (`wait_park`).
+2. **Words came last and newest first.** `park_take` resumed a worker's descriptor-ready tasks before any task whose
+   word changed, and a busy server always has some, so a task waiting for a released mutex waited behind them for
+   seconds; among the word waiters the newest went first. The word list is now oldest first (`PW_WTAIL`), and a
+   worker looks at it at least every 50 µs (`PARK_WORDS_NS`) while descriptors are ready.
+3. **A lone waiter held its thread.** A task waiting on a word with nothing else parked on its worker slept on the
+   thread, and the pool started another thread for the queued tasks; it now parks while tasks are queued.
+
+An idle worker that holds tasks parked on words looked at them only every millisecond (`PARK_POLL_MS`); `futex_wake`
+on any word now wakes such workers (`park_words_wake`, counted in `PK_WORDS` and `PK_WIDLE`), so a hand-off costs a
+wake.
+
+Measured on the reproducer (x86-64 Linux container, 5-second runs, before and after): worst request 0.7-4.4 s and
+17-190 ms; slowest connection 0-85 and 120-320 requests/s; 3-63 and 3-6 threads; 106,000-136,000 and 113,000-153,000
+requests/s. Parallel HTTP/2 (`h2load -c 8 -m 100`, h2c, 2 workers): the same 5,600-6,100 requests/s on 7-9 threads
+instead of 65. The same server without the mutex is unchanged.
+
+Rejected: **spinning a few microseconds before a mutex waiter parks** (kksimp/ail#2428 point 1): with the three
+fixes, spinning for up to 5 µs made the reproducer worse (worst request 0.2-0.9 s instead of 14-22 ms, up to 7
+threads), since a holder can be the thread the spinner keeps off its core. **Waking the waiter's own worker only:**
+a word does not say which worker's task waits on it, and finding out costs a scan of every worker's list.
+
+**Follow-up (2026-12-10): the cap and the low-pause mark.** With cause 3 fixed, a task in a parallel loop's wait
+parks while its chunks are queued, and the pool, which started a thread when it was counted blocked, is one thread
+over its cap until a thread sleeps. During a low-pause mark an idle worker helped the mark instead of sleeping and
+stayed counted running, so every worker spun on the pool lock past the cap and none took the queued chunk:
+`par_task_leak` with `--gc low-pause` and `AIL_GC_GROWTH=25` hung in every run on 4 cores. A worker the cap holds back
+from a queued task now sleeps counted idle; only a worker with an empty queue helps the mark. 260 of 260 runs pass.
+
+## Amendment 2026-12-09: Windows parks with `AIL_PARK=1` (kksimp/ail#2423)
+
+A Windows server held a thread per task blocked in `accept` or a read, and the pool stops at 64, so Allium's
+Windows run wedged a second after start. Tasks now park on Windows too, opt-in with `AIL_PARK=1` until the Windows
+gate has run with it; then it becomes the default as on Linux and macOS.
+
+1. **Contexts keep all of xmm6-xmm15.** The x86-64 context saves the 16 bytes of each (bytes 80-239), which Win64
+   keeps across a call; on Linux it costs nothing measurable.
+2. **The stack is committed down to the base.** Windows commits a thread's stack as it grows through a guard page, and
+   a task run from the base (64 KB below the worker's top) would skip pages; the worker touches every page from its
+   stack pointer down to the base, in order, when it first runs a task from the base.
+3. **Readiness through the completion port.** A worker's readiness set is the Windows set of ADR 1009 (`IOCTL_AFD_POLL`
+   on a port). A parked task owns its poll request (`wrdy_arm_owned`, never freed by a report) and gives it back when
+   it goes on (`wrdy_release`: freed, or cancelled and freed when the cancel comes through the port), so a request
+   is never freed while the driver may still write it. A kick is a completion posted to the port with no request.
+4. **Only a socket's readability parks.** The driver answers for readability and a listener's next connection; a write
+   wait, a wait on several descriptors, a pipe or standard input keep the thread as before (`park_win_poll_ok`).
+
+Test: `net_idle_reads_park` (150 tasks reading 150 sockets at once; with `AIL_PARK=0` it hangs, as Windows did).
+On a Windows 11 PC (2026-12-10, `AIL_PARK=1`) it takes 596 ms, and `task_sleep_parks`, `net_serve`, `net_tcp_big`,
+`http2_parallel`, `http2_parallel_window` and `gc_park_regs` pass in both modes.
+
+## Amendment 2026-12-10: a socket stays in its worker's readiness set between waits (kksimp/ail#2428)
+
+Decided by: AI (delegated, ADR 0076).
+
+On Linux every parked wait on a descriptor added it to the worker's epoll set and deleted it when the task went on:
+two `epoll_ctl` calls per wait, 12% of a keep-alive reverse proxy's CPU (`perf`, two workers, 256 connections). Now
+a wait on one descriptor that the set reported leaves it there: its `EPOLLONESHOT` registration is spent, so it is
+disabled, not deleted (`park_disarm`, mark 2 in the worker's descriptor bytes). The next wait on it re-arms it with
+one `EPOLL_CTL_MOD`, which also reports it at once if it is ready. A closed descriptor leaves the set by itself; when
+its number is reused the `MOD` fails with `ENOENT` and the wait adds it. A wait that timed out or watched several
+descriptors still deletes them, so a disabled registration is the only kind left behind. On macOS the one-shot event
+is already gone after it fires, so the delete is skipped. `epoll_ctl` drops to 5% of the proxy's CPU, and its
+throughput rises about 11% (three interleaved runs each, 72k to 80k requests a second). Test: `net_park_fd_reuse`.
+
+Rejected: **edge-triggered registration once per descriptor** (as nginx does). It needs no call per wait, but each
+descriptor then needs a record of readiness that arrived while no task waited, kept and cleared with the
+descriptor's life; the `MOD` keeps the one-shot model and its tags unchanged.
+
 ## Rejected alternatives
 
 - **A stack per task** (the design note's first version): every `sp`-derived identity check, the allocator's inline
@@ -143,3 +221,7 @@ Rejected for slice B:
 - **A global slot for the park block** (first version, slot 76): a runtime built by a seed from before the slot lays
   out the program's globals there, so the seed-built CLI (`ail.ps1`, stage 1 of `./ail` and of a seed cut) would
   read and write a program global as the park block. The pool word needs no seed.
+
+## Amendment 2026-12-10: a cancel ends a parked socket wait (kksimp/ail#2525)
+
+A task parked on a descriptor records its worker in `T_BLK` (low bit set). `task_cancel` pokes that worker; the worker readies the cancelled task, and `park_poll` returns `PARK_CANCELLED`, which a socket read or write reports as kind `closed`. A thread that waits in plain `poll` (not parked: no pool worker, deterministic schedule, Windows without `AIL_PARK=1`) still waits for its time. Rejected: a slice timer that wakes every parked task to look (a wake per task per slice, for a rare event).

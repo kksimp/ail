@@ -1,0 +1,26 @@
+# conc.task.13: a task that waits on the same socket again, and on new sockets that reuse
+# the numbers of closed ones, is woken each time (a socket stays in its worker's readiness
+# set between waits, #2428).
+ROUNDS := 40
+
+fn client(port int) int
+    mut got := 0
+    for _ in 0..ROUNDS
+        c := net.connect("127.0.0.1", port) else return -1
+        for _ in 0..3
+            line := c.read_line() else return -2
+            got += (line else "").len()
+        c.close()
+    got
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":")[1].to_int()) else 0
+    t := spawn client(port)
+    for _ in 0..ROUNDS
+        c := l.accept()?
+        for _ in 0..3
+            time.sleep_ms(2)
+            c.write("hello\n")?
+        c.close()
+    print(t.wait()?)

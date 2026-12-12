@@ -1,0 +1,28 @@
+## std.jxl.8: JPEG XL images with the HLG transfer function, with BT.2100, sRGB and P3 primaries and
+## intensity targets from 300 to 4000 nits. Each file in tests/data/jxl/hlg/ was written by libjxl
+## (tools/jxl/hlg_fixtures.py) beside NAME.ref.jxl, libjxl's decode of it rounded to 8 bits; every sample
+## must be within 1.
+
+fn compare(name str)
+    data := fs.read_bytes("tests/data/jxl/hlg/{name}.jxl") else b""
+    want := fs.read_bytes("tests/data/jxl/hlg/{name}.ref.jxl") else b""
+    a := jxl.decode(data) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    b := jxl.decode(want) else err
+        print("{name} reference: {err.kind.name()}: {err.why}")
+        return
+    if a.width != b.width or a.height != b.height
+        print("{name}: {a.width}x{a.height}, want {b.width}x{b.height}")
+        return
+    mut worst := 0
+    mut i := 0
+    while i < a.pixels.len()
+        worst = worst.max((a.pixels[i].to_int() - b.pixels[i].to_int()).abs())
+        i += 1
+    verdict := if worst <= 1 then "within 1" else "off by {worst}"
+    print("{name} {a.width}x{a.height}: {verdict}")
+
+fn main()
+    for name in ["hlg1000", "hlg300", "hlg4000_srgb", "hlg500_p3"]
+        compare(name)

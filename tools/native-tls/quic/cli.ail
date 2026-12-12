@@ -1,0 +1,45 @@
+use std.env
+use std.fs
+use std.io
+use std.net
+
+## A QUIC client handshake (std.net.122-124) driven over standard input:
+## `send LEVEL HEX` for the CRYPTO bytes to send, `LEVEL HEX` lines of the
+## server's CRYPTO bytes in, `secret LEVEL r|w HEX` and the results out.
+## Arguments: the CA file ("" for verification off) and the server name.
+fn main() !
+    a := env.args()
+    mut o := net.tls_options()
+    if a[0] == ""
+        o.verify = false
+    else
+        o.roots = fs.read_text(a[0])?
+    o.alpn = ["h3", "hq-interop"]
+    q := net.quic_tls_client(a[1], o, bytes.from_hex("0104800075300304800005") else b"")?
+    mut seen := List[str]()
+    report(q, mut seen)
+    while true
+        line := io.read_line() else break
+        parts := line.split(" ")
+        lv := parts[0].to_int() else 0
+        q.feed(lv, bytes.from_hex(parts[1]) else b"") else err
+            print("error {q.alert()} {err.message}")
+            break
+        report(q, mut seen)
+    q.close()
+
+fn report(q net.QuicTls, mut seen List[str])
+    for level in [0, 2, 3]
+        out := q.take(level)
+        if out.len() > 0
+            print("send {level} {out.hex()}")
+        for w in [false, true]
+            s := q.secret(level, w)
+            key := "{level}{w}"
+            if s.len() > 0 and not seen.contains(key)
+                seen.push(key)
+                print("secret {level} {if w then "w" else "r"} {s.hex()}")
+    if q.done() and not seen.contains("done")
+        seen.push("done")
+        print("done suite={q.suite()} alpn={q.alpn()} peer={q.peer_params().hex()}")
+    print("ok")

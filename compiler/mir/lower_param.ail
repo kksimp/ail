@@ -89,18 +89,17 @@ fn Lower.assign_param(mut self, key str, ty Ty, v int, pos ast.Pos) int
         Struct(n) =>
             slots := structs[n]
             if self.is_packed(n)
-                for w in 0..self.struct_words(n)
-                    store_word(p, w, load_word(v, w, self.phys_tys(n)[w]))
+                self.copy_struct_words(n, v, p)
             else
                 for k in 0..slots.len()
                     store(p, k, load(v, k, slots[k].ty))
         List(_) =>
             for k in 0..3
-                store(p, k, load(v, k, Ty.Int))
+                store(p, k, load(v, k, header_word_ty(k == 2)))
         Map(_, _) | Set(_) =>
             # The 14 header words of `compiler/rt/native/map.ail` (the slot shift is word 13).
             for k in 0..14
-                store(p, k, load(v, k, Ty.Int))
+                store(p, k, load(v, k, header_word_ty(MAP_HEADER_PTRS.contains(k))))
             # The remembered entry belongs to the old table.
             store(p, 10, konst(0, Ty.Int))
             # So do a `str` table's cached entries (ADR 0936).
@@ -114,6 +113,15 @@ fn Lower.assign_param(mut self, key str, ty Ty, v int, pos ast.Pos) int
             store(p, 0, v)
             return v
     p
+
+## The words of a map's header that may hold heap pointers (`compiler/rt/native/map.ail`): the entries and the
+## index, the last key found and its entry, and the key a probe last missed.
+MAP_HEADER_PTRS := [5, 6, 9, 10, 11]
+
+## The type a header word is copied as: an address where it may hold a heap pointer, so a low-pause build's
+## store barrier hands the word it overwrites to a running mark (mem.gc.11; kksimp/ail#2454).
+fn header_word_ty(ptr bool) Ty
+    if ptr then Ty.Ptr(Ty.Int) else Ty.Int
 
 ## Whether a map or set has `str` keys, so its table holds the key cache.
 fn str_keyed(t Ty) bool

@@ -1,0 +1,67 @@
+# own.val.1 (#2486): an `if` or `match` value is copied only on the arms that name a place, where it is
+# bound or returned. A fresh value on another arm is not copied; the place's owner never sees a change.
+struct Box
+    xs List[int]
+    tag int
+
+enum Pick
+    Own(ys List[int])
+    Fresh
+
+fn grow(xs List[int]) List[int]
+    [x + 10 for x in xs]
+
+fn maybe(xs List[int], on bool) List[int]?
+    if on then grow(xs) else none
+
+fn pick(xs List[int], on bool) List[int]
+    if on then xs else grow(xs)
+
+fn nested(b Box, a bool, c bool) List[int]
+    if a
+        if c then b.xs else grow(b.xs)
+    else
+        t := b.xs
+        t
+
+fn by_match(p Pick, b Box) List[int]
+    match p
+        Own(ys) => ys
+        Fresh => grow(b.xs)
+
+fn main()
+    xs := [1, 2, 3]
+    for on in [true, false]
+        mut y := if on then xs else grow(xs)
+        y.push(4)
+        mut z := pick(xs, on)
+        z.push(5)
+        print("bind {on}: {y} {z} {xs}")
+    b := Box(xs: [7, 8], tag: 1)
+    for a in [true, false]
+        for c in [true, false]
+            mut n := nested(b, a, c)
+            n.push(9)
+            mut m := if a then (if c then b.xs else grow(b.xs)) else b.xs
+            m.push(6)
+            print("nested {a} {c}: {n} {m} {b.xs}")
+    own := Pick.Own([4, 4])
+    for p in [own, Pick.Fresh]
+        mut r := by_match(p, b)
+        r.push(0)
+        mut s := match p
+            Own(ys) => ys
+            Fresh => b.xs
+        s.push(1)
+        print("match: {r} {s} {b.xs}")
+    for on in [true, false]
+        mut w := if on then xs else (maybe(xs, on) else [0])
+        w.push(3)
+        mut o := if on then maybe(xs, on) else xs
+        if v := o
+            mut u := v
+            u.push(2)
+        print("opt {on}: {w} {o} {xs}")
+    match own
+        Own(ys) => print("own: {ys}")
+        Fresh => print("fresh")

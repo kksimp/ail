@@ -161,9 +161,6 @@ fn hash_rotr32(x int, n int) int
 fn hash_lsr(x int, n int) int
     x.shr(n).bit_and(1.shl(64 - n) - 1)
 
-fn hash_rotr64(x int, n int) int
-    hash_lsr(x, n).bit_or(x.shl(64 - n))
-
 ## The big-endian word of `w` bytes at `p`.
 fn hash_be(p int, w int) int
     mut v := 0
@@ -392,7 +389,7 @@ fn hash_sha256_kp() int
 
 ## SHA-256 of the `n` bytes at `src`: the 32-byte digest goes to `out`.
 fn hash_sha256_raw(src int, n int, out int)
-    if sha_hw_ok() != 0
+    if sha_hw_on()
         hash_sha256_hw(src, n, out)
         return
     iv := [
@@ -432,17 +429,59 @@ fn hash_sha256_raw(src int, n int, out int)
         hash_put_be(out + 4 * i, load64(h + 8 * i), 4)
         i += 1
 
-## One 128-byte SHA-512 block at `blk` into the eight words at `h`.
-fn hash_sha512_block(h int, blk int, w int, k List[int])
+## The masks that make `x.shr(n)` logical for the shifts SHA-512 uses:
+## `H512_Rn` is 2^(64 - n) - 1, so `x.shr(n).bit_and(H512_Rn).bit_or(x.shl(64 - n))`
+## rotates `x` right by `n`. Written out in the block below, since a call per
+## rotation cost more than the rotation (eight in each of 80 rounds).
+H512_R1 := 9223372036854775807
+H512_R6 := 288230376151711743
+H512_R7 := 144115188075855871
+H512_R8 := 72057594037927935
+H512_R14 := 1125899906842623
+H512_R18 := 70368744177663
+H512_R19 := 35184372088831
+H512_R28 := 68719476735
+H512_R34 := 1073741823
+H512_R39 := 33554431
+H512_R41 := 8388607
+H512_R61 := 7
+
+## The big-endian 64-bit word at `p`.
+fn hash_be64(p int) int
+    hi := load8(p)
+        .shl(24)
+        .bit_or(load8(p + 1).shl(16))
+        .bit_or(load8(p + 2).shl(8))
+        .bit_or(load8(p + 3))
+    lo := load8(p + 4)
+        .shl(24)
+        .bit_or(load8(p + 5).shl(16))
+        .bit_or(load8(p + 6).shl(8))
+        .bit_or(load8(p + 7))
+    hi.shl(32).bit_or(lo)
+
+## One 128-byte SHA-512 block at `blk` into the eight words at `h`; `kp` holds
+## the 80 round constants, 8 bytes each (`hash_sha512_raw` writes them).
+fn hash_sha512_block(h int, blk int, w int, kp int)
     mut t := 0
     while t < 16
-        store64(w + 8 * t, hash_be(blk + 8 * t, 8))
+        store64(w + 8 * t, hash_be64(blk + 8 * t))
         t += 1
     while t < 80
         x := load64(w + 8 * (t - 15))
         y := load64(w + 8 * (t - 2))
-        s0 := hash_rotr64(x, 1).bit_xor(hash_rotr64(x, 8)).bit_xor(hash_lsr(x, 7))
-        s1 := hash_rotr64(y, 19).bit_xor(hash_rotr64(y, 61)).bit_xor(hash_lsr(y, 6))
+        s0 := x
+            .shr(1)
+            .bit_and(H512_R1)
+            .bit_or(x.shl(63))
+            .bit_xor(x.shr(8).bit_and(H512_R8).bit_or(x.shl(56)))
+            .bit_xor(x.shr(7).bit_and(H512_R7))
+        s1 := y
+            .shr(19)
+            .bit_and(H512_R19)
+            .bit_or(y.shl(45))
+            .bit_xor(y.shr(61).bit_and(H512_R61).bit_or(y.shl(3)))
+            .bit_xor(y.shr(6).bit_and(H512_R6))
         store64(w + 8 * t, load64(w + 8 * (t - 16)) + s0 + load64(w + 8 * (t - 7)) + s1)
         t += 1
     mut a := load64(h)
@@ -455,12 +494,21 @@ fn hash_sha512_block(h int, blk int, w int, k List[int])
     mut hh := load64(h + 56)
     t = 0
     while t < 80
-        s1 := hash_rotr64(e, 14).bit_xor(hash_rotr64(e, 18)).bit_xor(hash_rotr64(e, 41))
-        ch := e.bit_and(f).bit_xor(e.bit_not().bit_and(g))
-        t1 := hh + s1 + ch + k[t] + load64(w + 8 * t)
-        s0 := hash_rotr64(a, 28).bit_xor(hash_rotr64(a, 34)).bit_xor(hash_rotr64(a, 39))
-        maj := a.bit_and(b).bit_xor(a.bit_and(c)).bit_xor(b.bit_and(c))
-        t2 := s0 + maj
+        s1 := e
+            .shr(14)
+            .bit_and(H512_R14)
+            .bit_or(e.shl(50))
+            .bit_xor(e.shr(18).bit_and(H512_R18).bit_or(e.shl(46)))
+            .bit_xor(e.shr(41).bit_and(H512_R41).bit_or(e.shl(23)))
+        ch := g.bit_xor(e.bit_and(f.bit_xor(g)))
+        t1 := hh + s1 + ch + load64(kp + 8 * t) + load64(w + 8 * t)
+        s0 := a
+            .shr(28)
+            .bit_and(H512_R28)
+            .bit_or(a.shl(36))
+            .bit_xor(a.shr(34).bit_and(H512_R34).bit_or(a.shl(30)))
+            .bit_xor(a.shr(39).bit_and(H512_R39).bit_or(a.shl(25)))
+        maj := a.bit_and(b).bit_or(c.bit_and(a.bit_or(b)))
         hh = g
         g = f
         f = e
@@ -468,7 +516,7 @@ fn hash_sha512_block(h int, blk int, w int, k List[int])
         d = c
         c = b
         b = a
-        a = t1 + t2
+        a = t1 + s0 + maj
         t += 1
     store64(h, load64(h) + a)
     store64(h + 8, load64(h + 8) + b)
@@ -482,7 +530,12 @@ fn hash_sha512_block(h int, blk int, w int, k List[int])
 ## SHA-512 (or SHA-384, `wide` false) of the `n` bytes at `src`: the digest
 ## goes to `out`, 64 bytes (48 for SHA-384).
 fn hash_sha512_raw(src int, n int, out int, wide bool)
-    k := [
+    k := hash_sha512_k()
+    hash_sha512_run(src, n, out, wide, k, alloc(960, KIND_BYTES))
+
+## The 80 round constants of SHA-512.
+fn hash_sha512_k() List[int]
+    [
         4794697086780616226,
         8158064640168781261,
         -5349999486874862801,
@@ -564,8 +617,20 @@ fn hash_sha512_raw(src int, n int, out int, wide bool)
         6902733635092675308,
         7801388544844847127,
     ]
-    h := alloc(64, KIND_BYTES)
+
+## `hash_sha512_raw` with its round constants `k` (`hash_sha512_k`), read in place, and a scratch of 960 bytes
+## for the state, the schedule and the padded tail, which a caller hashing many short inputs makes once (#2428:
+## a TLS 1.3 key schedule hashes a block or two at a time, dozens of times a handshake, and making the
+## constants and buffers was half the cost of such a hash).
+fn hash_sha512_run(src int, n int, out int, wide bool, k List[int], h int)
+    kp := load64(list_addr(k) + 16)
+    w := h + 64
+    tail := h + 704
     mut i := 0
+    while i < 32
+        store64(tail + 8 * i, 0)
+        i += 1
+    i = 0
     if wide
         iv := [
             7640891576956012808,
@@ -594,21 +659,19 @@ fn hash_sha512_raw(src int, n int, out int, wide bool)
         while i < 8
             store64(h + 8 * i, iv[i])
             i += 1
-    w := alloc(640, KIND_BYTES)
     full := n - n % 128
     mut off := 0
     while off < full
-        hash_sha512_block(h, src + off, w, k)
+        hash_sha512_block(h, src + off, w, kp)
         off += 128
     rest := n - full
     blocks := if rest < 112 then 1 else 2
-    tail := hash_zeros(256)
     copy_bytes(tail, src + full, rest)
     store8(tail + rest, 128)
     hash_put_be(tail + 128 * blocks - 8, n * 8, 8)
-    hash_sha512_block(h, tail, w, k)
+    hash_sha512_block(h, tail, w, kp)
     if blocks == 2
-        hash_sha512_block(h, tail + 128, w, k)
+        hash_sha512_block(h, tail + 128, w, kp)
     i = 0
     while i < 8
         hash_put_be(out + 8 * i, load64(h + 8 * i), 8)

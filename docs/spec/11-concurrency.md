@@ -357,12 +357,13 @@ fn main()
 ```
 
 **conc.task.12** — A task that sleeps in
-`time.sleep_ms` on a pool worker gives the worker back for the sleep, so many sleeping tasks need no thread each. While its worker holds such a task, a
-task that waits on that worker (a channel, `wait`, a mutex, a parallel loop) gives the worker back too, until what it
-waits for changes. A task sleeping with a mutex held (in `with` or after `lock`) keeps its worker, as does every task
-in a deterministic run (conc.sched.3) and on Windows. With `AIL_PARK=0` in the environment every task keeps its worker. A task that gave its worker back goes on later on the same
+`time.sleep_ms` on a pool worker gives the worker back for the sleep, so many sleeping tasks need no thread each. While its worker holds such a task, or other tasks are
+queued for the pool, a task that waits on that worker (a channel, `wait`, a mutex, a parallel loop) gives the worker
+back too, until what it waits for changes. A worker resumes the tasks waiting on it in the order they began to wait,
+and a busy worker looks for them at least every 50 microseconds. A task sleeping with a mutex held (in `with` or after `lock`) keeps its worker, as does every task
+in a deterministic run (conc.sched.3) and on Windows unless `AIL_PARK=1` is in the environment. With `AIL_PARK=0` every task keeps its worker. A task that gave its worker back goes on later on the same
 worker, never on another; it waits at least as long as it asked, as before. A program cannot tell the difference
-except by time and threads used. *(ADR 1516)*
+except by time and threads used. *(ADR 1516, amendment 2026-12-09)*
 
 ```ail rules=conc.task.12
 use std.time
@@ -381,7 +382,10 @@ fn main() !
 **conc.task.13** — A task on a pool worker that waits for a socket (std.net and the protocols over it), for a child
 process's output or input (std.proc) or for standard input, or waits with a time limit on a channel (`recv_for`, a
 timed `select`), gives its worker back as in conc.task.12, under the same exceptions, until the descriptor is ready,
-the channel changes or the limit passes. *(ADR 1516, amendment 2026-12-04)*
+the channel changes or the limit passes. On Windows (with `AIL_PARK=1`) only a wait for one socket to be readable,
+or for a listener's next connection, gives the worker back. Cancelling the task (`conc.cancel.1`) ends
+such a wait at once: a socket read or write fails with kind `closed`, as a channel wait does (#2525).
+*(ADR 1516, amendments 2026-12-04, 2026-12-09 and 2026-12-10)*
 
 ```ail rules=conc.task.13
 use std.net
@@ -986,11 +990,12 @@ The chunks of a region are not queued one by one: a task record holds each, and 
 worker the region uses (one fewer when the main thread starts it) takes chunks from a shared
 counter. The main thread runs chunks as one more worker and waits only when none is left, and the
 last chunk to end wakes it once (a worker that starts a region sleeps, as in `conc.task.7`). A
-worker with nothing to run looks at the queue for 200 microseconds before it sleeps, when a region
+worker with nothing to run looks at the queue for 200 microseconds, with a spin-wait hint in each look, before it sleeps, when a region
 is still running or the previous one ended within the last 500 microseconds (the workers of a pool
 with fewer cores than workers, the last one, sleep at once); a look that saw a task another worker
 then took starts another look. A new task wakes a sleeping worker only when the queue holds more
-tasks than workers are looking at it. An idle program sleeps at once and uses no processor time.
+tasks than workers are looking at it, and a look that saw a task counts as looking until that worker
+takes the queue's lock. An idle program sleeps at once and uses no processor time.
 A region reads no clock on the way in, and a spinning thread reads it once in 256 looks. This changes how long a region takes and nothing else: the chunks, their order
 and the results are those of `conc.par.8` and `conc.par.11`. A trap in a chunk the main thread ran
 is reported after the chunks before it ended, so it is still the trap of the first failing
@@ -1119,7 +1124,12 @@ fn main()
 cores the default pool does not use. `task.cores_logical()` is the number of logical cores the process may run on,
 `task.cores_fast()` the performance cores (`conc.par.26`) and `task.cores_slow()` the efficiency cores; on a machine
 whose cores are alike `cores_fast()` is every core and `cores_slow()` is 0, and on every machine
-`cores_fast() + cores_slow() == cores_logical()`. The spare pool is a second set of workers with a queue of its own:
+`cores_fast() + cores_slow() == cores_logical()`. `task.cores_physical()` is the number of physical cores among
+them, so `1 <= cores_physical() <= cores_logical()`: fewer on a machine whose cores run two threads each (Linux counts
+the distinct package and core of each CPU the process may run on, Windows the processor cores of
+`GetLogicalProcessorInformationEx`, macOS `hw.physicalcpu`), and the logical cores where the system does not say.
+The default pool still uses every logical core; a program bound by memory bandwidth can call
+`task.set_threads(task.cores_physical())`. The spare pool is a second set of workers with a queue of its own:
 `task.spare_threads()` is how many it has, the efficiency cores of a machine that reports two kinds (0 on a machine
 with alike cores, and on Windows, where a thread cannot be kept on them), or `n` when `AIL_SPARE_THREADS=n` is set
 (0 for none). After `task.spare(true)` the tasks the calling thread starts with `spawn` run in the spare pool,
@@ -1141,6 +1151,7 @@ fn work(n int) int
 
 fn main() ! Trapped
     print(task.cores_fast() + task.cores_slow() == task.cores_logical())   # true
+    print(task.cores_physical() <= task.cores_logical())   # true
     task.spare(true)
     h := spawn work(1000)    # in the spare pool when there is one
     task.spare(false)

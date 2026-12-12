@@ -33,6 +33,8 @@ fn net_send_file(h int, fd int, off int, count int, at str) int
         return nsf_transmit(o, fd, off, count, at)
     sock := load64(o + NET_FD)
     inout := alloc_raw(16, KIND_BYTES)
+    if target() != 2
+        nsf_no_sigpipe()
     mut done := 0
     while done < count
         want := if count - done > NSF_CALL_MAX then NSF_CALL_MAX else count - done
@@ -76,6 +78,19 @@ fn net_send_file(h int, fd int, off int, count int, at str) int
             return done
     done
 
+## Linux `sendfile(2)` takes no `MSG_NOSIGNAL`, so a peer that has gone raises SIGPIPE, whose default action
+## ends the whole program (#2421). SIGPIPE is set to ignored for the process, as Go and Rust do at start;
+## `EPIPE` then comes back as the connection's error. It is set on every call, not once, because a
+## `proc.run` puts back the action it found when it ends (`proc_sigpipe_restore`).
+fn nsf_no_sigpipe()
+    act := alloc_raw(32, KIND_BYTES)
+    # rt_sigaction(SIGPIPE, {SIG_IGN, 0, 0, 0}, NULL, 8)
+    store64(act, 1)
+    store64(act + 8, 0)
+    store64(act + 16, 0)
+    store64(act + 24, 0)
+    syscall(os_pick(13, 134, 0), 13, act, 0, 8, 0, 0)
+
 ## Send `count` bytes of `fd` from `off` by reading them: the bytes sent.
 fn nsf_copy(o int, fd int, off int, count int, at str) int
     buf := alloc_raw(NSF_PART, KIND_BYTES)
@@ -108,12 +123,27 @@ fn nsf_transmit(o int, fd int, off int, count int, at str) int
     ev := import_call("CreateEventW", 0, 1, 0, 0)
     if ev == 0
         return nsf_copy(o, fd, off, count, at)
+    # TransmitFile is never asked past the end of the file: a call that meets the
+    # end before its count fails, and a failed send aborts the connection, so the
+    # peer reads a reset in place of the last bytes (std.net.96: only what the
+    # file holds is sent). A handle with no size is left to the call, which
+    # refuses it, and is copied.
+    mut total := count
+    sz := alloc_raw(8, KIND_BYTES)
+    store64(sz, 0)
+    if (import_call("GetFileSizeEx", hf, sz, 0, 0) & 4294967295) != 0
+        left := load64(sz) - off
+        if left <= 0
+            import_call("CloseHandle", ev, 0, 0, 0)
+            return 0
+        if left < total
+            total = left
     # OVERLAPPED (32 bytes): Internal, InternalHigh, Offset, OffsetHigh, hEvent;
     # the bytes sent and the flags go after it.
     ov := alloc_raw(48, KIND_BYTES)
     mut done := 0
-    while done < count
-        want := if count - done > NSF_CALL_MAX then NSF_CALL_MAX else count - done
+    while done < total
+        want := if total - done > NSF_CALL_MAX then NSF_CALL_MAX else total - done
         pos := off + done
         store64(ov, 0)
         store64(ov + 8, 0)
@@ -133,7 +163,7 @@ fn nsf_transmit(o int, fd int, off int, count int, at str) int
                     # ERROR_INVALID_PARAMETER, WSAEOPNOTSUPP, ERROR_INVALID_FUNCTION:
                     # not a file TransmitFile sends; copy the rest.
                     return done + nsf_copy(o, fd, pos, count - done, at)
-                net_io_fail(o, wnet_errno(code), at)
+                nsf_win_fail(o, code, at)
                 return done
             ms := load64(o + NET_TIMEOUT)
             if nsf_event_wait(ev, if ms > 0 then ms else -1) != 0
@@ -150,11 +180,13 @@ fn nsf_transmit(o int, fd int, off int, count int, at str) int
             import_call("CloseHandle", ev, 0, 0, 0)
             net_count(NS_OUT, sent)
             return done + sent + nsf_copy(o, fd, pos + sent, count - done - sent, at)
-        if (import_call("WSAGetOverlappedResult", sock, ov, ov + 32, 0, ov + 40, 0) & 4294967295)
+        # fWait: the call returns only once the transfer has completed or failed, so
+        # `send_file` never returns with part of the file still in flight.
+        if (import_call("WSAGetOverlappedResult", sock, ov, ov + 32, 1, ov + 40, 0) & 4294967295)
             == 0
             code := import_call("WSAGetLastError", 0, 0, 0, 0) & 4294967295
             import_call("CloseHandle", ev, 0, 0, 0)
-            net_io_fail(o, wnet_errno(code), at)
+            nsf_win_fail(o, code, at)
             return done
         sent := load64(ov + 32) & 4294967295
         if sent == 0
@@ -201,3 +233,14 @@ fn nsf_event_wait(ev int, ms int) int
     if pool
         wait_leave()
     w
+
+## A `TransmitFile` failure with the Windows error code in the message (the
+## kind is the one `net_io_fail` gives), so a reset is told from an abort.
+fn nsf_win_fail(o int, code int, at str) int
+    peer := str_at(load64(o + NET_PEER))
+    net_fail(
+        peer,
+        net_errno_kind(0 - wnet_errno(code)),
+        "TransmitFile failed (Windows error {code})",
+        at,
+    )

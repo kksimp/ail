@@ -81,3 +81,31 @@ After the first parallel loop allocation costs what it did before it. Memory
 held in caches between collections is at most one page and 4 KiB of list per
 class per thread. Parallel marking ([ADR 0944](0944-parallel-gc-marking.md))
 keeps each marker's stack in the same cache block.
+
+## Amendment 2026-12-10: free-list batches (#2428)
+
+*Decided by: AI (delegated, ADR 0076).*
+
+A refill walked up to 4 KiB of a class's shared free list under the
+allocation lock, one cache miss per block (the blocks were last touched by the
+sweep). On Allium's reverse-proxy row (2 server cores, 256 connections) that
+walk was about 5.5% of the server's CPU, and the waits it caused on the lock
+(`futex_wait`, the wake in `unlock`) about 9% more.
+
+Now the shared list of each class of 32 bytes or more is a chain of batches of
+at most `fl_want` blocks (the same 4 KiB, or 16 KiB above 256 bytes). A batch's
+first block holds its last block and its block count in its third and fourth
+words, which a free block does not otherwise use. The sweep cuts each page's
+free blocks into batches while it still has them in cache (`gc_sweep_keep`), a
+refill takes the first batch whole with no walk (`tb_refill`), a locked
+allocation that takes one block moves the batch's words to the next block
+(`fl_pop`), and `tb_init` cuts the lists afresh once, since the single-thread
+fast path takes blocks without keeping batches. The 16-byte classes keep the
+walk. The memory a cache holds between collections is unchanged.
+
+Measured on a 4-core Linux x86-64 cloud container (Allium proxy row, wrk on
+one core, nginx origin on one core): server CPU per request 105 to 92 µs (3
+runs each, interleaved). Whole-page batches gave the same CPU per request, so
+the 4 KiB bound stays. Rejected: taking a whole page's free blocks per refill
+(the memory reason above); walking outside the lock (a collection can start
+between the walk and the relink).

@@ -192,7 +192,7 @@ fn tc_alert(st int, p int, n int) int
 ## byte, 2 for the end of it inside, or a negative `errno` (-110 for a timeout).
 fn tc_raw_read(o int, p int, n int) int
     fd := load64(o + NET_FD)
-    mut got := 0
+    mut got := tsd_take(o, p, n)
     while got < n
         r := net_sys_recv(fd, p + got, n - got)
         if r > 0
@@ -205,6 +205,8 @@ fn tc_raw_read(o int, p int, n int) int
         if r != -11 and r != -35
             return r
         w := net_wait(fd, 1, load64(o + NET_TIMEOUT))
+        if load64(o + NET_FD) != fd
+            return -9
         if w == 0
             return -110
         if w < 0
@@ -224,6 +226,8 @@ fn tc_raw_write(o int, p int, n int) int
         if r != -11 and r != -35 and r != 0
             return r
         w := net_wait(fd, 4, load64(o + NET_TIMEOUT))
+        if load64(o + NET_FD) != fd
+            return -9
         if w == 0
             return -110
         if w < 0
@@ -470,7 +474,7 @@ fn tc_write_record_locked(o int, ty int, p int, n int) int
 ## its header. `ccs` allows unprotected change_cipher_spec records between.
 fn tc_msg(o int, ccs bool) int
     st := load64(o + NET_TLS)
-    hs := load64(st + TS_HS)
+    mut hs := load64(st + TS_HS)
     while true
         n := load64(st + TS_HSN)
         if n >= 4
@@ -491,7 +495,8 @@ fn tc_msg(o int, ccs bool) int
         pl := load64(st + TS_PLEN)
         pp := load64(st + TS_PLAIN)
         if ty == 22 and pl > 0
-            if n + pl > TC_HS_MAX
+            hs = tc_hs_room(st, n + pl)
+            if hs == 0
                 return tc_err(st, 0, "{tc_peer(st)} sent too much handshake data")
             copy_bytes(hs + n, pp, pl)
             store64(st + TS_HSN, n + pl)
@@ -506,6 +511,31 @@ fn tc_msg(o int, ccs bool) int
                 "{tc_peer(st)} sent a record of type {ty} in the middle of the handshake (unexpected_message)",
             )
     0
+
+## A handshake buffer of `cap` bytes (and 16 to spare): its address, with `cap` in the word before it.
+fn tc_hs_new(cap int) int
+    b := alloc_raw(cap + 24, KIND_BYTES)
+    store64(b, cap)
+    b + 8
+
+## The handshake buffer of `st` with room for `need` bytes, grown (twice its size, or `need`) up to
+## `TC_HS_MAX`, or 0 past that. A server starts small, since most handshakes need a few KB and a 140 KB
+## buffer for each connection cost page faults and the allocator's lock (#2428 point 2).
+fn tc_hs_room(st int, need int) int
+    hs := load64(st + TS_HS)
+    if need <= load64(hs - 8)
+        return hs
+    if need > TC_HS_MAX
+        return 0
+    mut cap := load64(hs - 8) * 2
+    if cap < need
+        cap = need
+    if cap > TC_HS_MAX
+        cap = TC_HS_MAX
+    nb := tc_hs_new(cap)
+    copy_bytes(nb, hs, load64(st + TS_HSN))
+    store_wb_put(st + TS_HS, nb)
+    nb
 
 fn tc_drop(st int)
     hs := load64(st + TS_HS)
@@ -861,9 +891,10 @@ fn tc_server_hello(st int, p int, n int, sid int, share int, ck int) int
             0,
             "the server chose TLS version {tc_hex(if version == -1 then legacy else version, 4)}, not 1.3 (protocol_version)",
         )
-    mut same := sl == 32
+    # A QUIC client sends no legacy session id and must get none back (RFC 9001 section 8.4).
+    mut same := sl == (if qt_of(st) != 0 then 0 else 32)
     if same
-        for i in 0..32
+        for i in 0..sl
             if load8(echoed + i) != load8(sid + i)
                 same = false
     if not same
@@ -959,7 +990,7 @@ fn tc_connect_full(o int, host str, alpn int, copt int) int
     store64(st + TS_COPT, copt)
     store64(st + TS_REC, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
     store64(st + TS_PBUF, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
-    store64(st + TS_HS, alloc_raw(TC_HS_MAX + 16, KIND_BYTES))
+    store64(st + TS_HS, tc_hs_new(TC_HS_MAX))
     store64(st + TS_TR, alloc_raw(TC_TR_MAX + 16, KIND_BYTES))
     anchor := obj_new(8 * 4096, 4)
     for i in 0..4096
@@ -1417,10 +1448,10 @@ fn tc_alert_app(st int, p int) int
 ## a KeyUpdate rolls the read keys (and ours when asked).
 fn tc_post(o int) int
     st := load64(o + NET_TLS)
-    hs := load64(st + TS_HS)
     n0 := load64(st + TS_HSN)
     pl := load64(st + TS_PLEN)
-    if n0 + pl > TC_HS_MAX
+    hs := tc_hs_room(st, n0 + pl)
+    if hs == 0
         return tc_err(st, 0, "{tc_peer(st)} sent an oversized post-handshake message")
     copy_bytes(hs + n0, load64(st + TS_PLAIN), pl)
     store64(st + TS_HSN, n0 + pl)
