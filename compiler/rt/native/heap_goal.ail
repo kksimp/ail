@@ -171,7 +171,11 @@ fn hg_pause()
     hset(HG_TEND, now)
 
 ## The first stop of a low-pause collection (gc_inc.ail), from `HG_T0`: counted
-## in the pauses and in the time spent collecting, not as a collection.
+## in the pauses and in the time spent collecting, not as a collection. Like
+## `hg_pause`, it counts once for every thread the stop holds (mem.gc.5): counted
+## once, the stops of a low-pause build looked cheap, its goal stayed near the
+## live bytes, and it collected about nine times as often as the default
+## (kksimp/ail#2474).
 fn hg_pause_part()
     mut took := hg_now() - hs(HG_T0)
     if took < 0
@@ -179,7 +183,7 @@ fn hg_pause_part()
     hset(HG_PAUSE, hs(HG_PAUSE) + took)
     if took > hs(HG_PMAX)
         hset(HG_PMAX, took)
-    hset(HG_GC, hs(HG_GC) + took)
+    hset(HG_GC, hs(HG_GC) + took * gc_held_threads())
 
 ## The goal after the pause `hg_pause` counted: the slack follows the share of
 ## time spent collecting.

@@ -460,3 +460,24 @@ Rejected: finishing the mark in that stop (`gc_inc_end`): the stop then marks al
 test. Rejected: taking another thread's stack without a stop: its owner pushes to it with no lock. Rejected: a
 blocked thread handing over its stack in `blocked_enter`: that code must keep no value across its calls (it records
 the caller's registers for the collector), and it runs before every blocking system call.
+
+## Amendment 2026-12-12: a low-pause stop counts like a default one in the goal (kksimp/ail#2474)
+
+Decided by: AI (delegated, ADR 0076).
+
+mem.gc.5 widens the goal while collecting takes more than about 6% of the run time, and counts a pause once for
+every thread of the pool it holds, from the moment the others are asked to park (`gc_collect`). The low-pause stops
+(`gc_inc_start`, `gc_inc_finish`, `gc_inc_share_all`) started their clock only after every thread had parked, and the
+start stop counted once. In a program whose threads are mostly inside `par` regions, the wait to park is most of a
+stop, so a low-pause build saw a share of about 1% where the default saw 3 to 8%, kept its goal near the live
+bytes, and collected far more often: ail-llm's CPU decode (5 MB live, 265 `par` regions a token, 4 threads, a
+6-token prompt and 32 tokens under callgrind) made 270 collections against the default's 61, each with at least two
+stops that wake every worker. Now each low-pause stop starts its clock before the request to park and counts once per
+held thread, as `gc_collect` does; the mark's slices are counted as before. The same decode then made 62
+collections, and its instruction count (with kksimp/ail#2441's black thread caches) was 0.1% above the default
+build's (1.5% before). `gc.stats()` pauses of a low-pause build now include
+the wait to park, as the default's always did.
+
+Rejected: a fixed floor for the low-pause goal (for example the default's 32 MiB per thread): it would hide the cost
+in programs it does not fit, while counting the stops the way the default does lets one rule set both goals.
+Rejected: ending a mark without the finish stop: the finish must scan what the threads' stacks still hold.
