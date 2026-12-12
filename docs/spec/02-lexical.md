@@ -329,7 +329,7 @@ src := r"""
 **lex.str.7** — An interpolation may carry a format specification:
 `{expression:spec}`. The `:` is the first one outside brackets, strings and
 character literals. The specification is
-`[[fill]align][+][0][width][,][.decimals][x|b|e]` and nothing else:
+`[[fill]align][+][0][width][,][.decimals][x|b|e|g]` and nothing else:
 
 - `align` is `<` (left), `>` (right) or `^` (centre); `fill` is any one
   character before it. The default fill is a space. Without `align`, numbers
@@ -340,15 +340,15 @@ character literals. The specification is
   counts characters.
 - `+` writes a `+` before a number that isn't negative. `,` puts a `,` between
   each three digits of a number's integer part.
-- `.decimals`, `x`, `b` and `e` are typed by `type.str.11`.
+- `.decimals`, `x`, `b`, `e` and `g` are typed by `type.str.11`.
 - `width` and `decimals` are at most 1000. `x` and `b` don't combine with
-  `.decimals`, and `,` doesn't combine with `x`, `b` or `e`.
+  `.decimals`, and `,` doesn't combine with `x`, `b`, `e` or `g`.
 
 Anything else is a compile-time error whose help shows the grammar. There is
 no `{x!r}` or `#` form, and no type letter: a specification that is valid
 without a final `f` (after `.decimals`), `d` or `s`, as printf and Python
 write it (`{x:.2f}`, `{n:5d}`), is reported with the fix that drops the
-letter. *(ADR 0173, ADR 1087, ADR 1356)*
+letter. *(ADR 0173, ADR 1087, ADR 1356, ADR 1563)*
 
 ```ail fragment
 n := 255

@@ -185,3 +185,110 @@ fn str_to_int_radix(s str, radix int) int
         v = 0 - v
     store64(parse_ok_addr(), 1)
     v
+
+## `{x:g}` and `{x:.Ng}` (lex.str.7, type.str.11, ADR 1563): `x` to `prec` significant digits (default 6,
+## and 0 is 1), rounded half to even on its exact value as C's `%g` does, in fixed notation when the decimal
+## exponent `X` of the rounded value is from -4 to `prec - 1` and in the exponent form of `fmt_exp` (`1e-5`, no
+## `+` and no padding) otherwise. Trailing zeros of the fraction go, and so does a `.` left bare. `nan` and `inf`
+## print as `{x}` does; zero is `0` (`-0` for negative zero).
+fn fmt_gen(x float, prec0 int) str
+    if x != x or x > 1.7976931348623157e308 or x < -1.7976931348623157e308
+        return fmt_float(x)
+    mut prec := if prec0 < 0 then 6 else prec0
+    if prec == 0
+        prec = 1
+    neg := x < 0.0 or (x == 0.0 and 1.0 / x < 0.0)
+    m := if x < 0.0 then 0.0 - x else x
+    mut ds := List[int]()
+    mut e := 0
+    if m == 0.0
+        for _ in 0..prec
+            ds.push(0)
+    else
+        all := digits_of(m)
+        e = all[all.len() - 1] - 1
+        # The exact digits: rounded in place when the value has at most `prec` digits before the point, cut from
+        # its whole expansion (at most 60 decimals above 10) otherwise.
+        dec := prec - 1 - e
+        mut text := ""
+        if dec >= 0
+            text = fmt_float_fixed(m, dec)
+        else
+            text = fmt_float_fixed(m, 60)
+        mut all_d := List[int]()
+        mut seen := false
+        mut int_digits := 0
+        mut in_int := true
+        for ch in text.chars()
+            if ch == '.'
+                in_int = false
+            else
+                d := ch.code() - 48
+                if d != 0
+                    seen = true
+                if seen
+                    all_d.push(d)
+                    if in_int
+                        int_digits += 1
+        if dec >= 0
+            # `all_d` starts at the first non-zero digit, so it holds `prec` digits, or one more after a carry.
+            if all_d.len() > prec
+                e += 1
+            for i in 0..prec
+                ds.push(if i < all_d.len() then all_d[i] else 0)
+        else
+            e = int_digits - 1
+            for i in 0..prec
+                ds.push(all_d[i])
+            # Half to even on the exact expansion: the digit after the cut and whether any later one is not 0.
+            first := if all_d.len() > prec then all_d[prec] else 0
+            mut later := false
+            for k in prec + 1..all_d.len()
+                if all_d[k] != 0
+                    later = true
+            up := first > 5 or (first == 5 and (later or ds[prec - 1] % 2 == 1))
+            if up
+                mut j := prec - 1
+                while j >= 0 and ds[j] == 9
+                    ds[j] = 0
+                    j -= 1
+                if j >= 0
+                    ds[j] = ds[j] + 1
+                else
+                    ds[0] = 1
+                    e += 1
+    sb_reset()
+    if neg
+        sb_byte(45)
+    if e < -4 or e >= prec
+        mut last := prec - 1
+        while last > 0 and ds[last] == 0
+            last -= 1
+        sb_byte(48 + ds[0])
+        if last > 0
+            sb_byte(46)
+            for i in 1..last + 1
+                sb_byte(48 + ds[i])
+        sb_byte(101)
+        if e < 0
+            sb_byte(45)
+        put_int(e.abs())
+    else
+        mut last := prec - 1
+        while last > e and ds[last] == 0
+            last -= 1
+        if e < 0
+            sb_byte(48)
+            sb_byte(46)
+            for _ in 0..(0 - e - 1)
+                sb_byte(48)
+            for i in 0..last + 1
+                sb_byte(48 + ds[i])
+        else
+            for i in 0..e + 1
+                sb_byte(48 + ds[i])
+            if last > e
+                sb_byte(46)
+                for i in e + 1..last + 1
+                    sb_byte(48 + ds[i])
+    sb_str()

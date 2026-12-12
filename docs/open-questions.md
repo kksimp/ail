@@ -572,3 +572,18 @@ types over `int` would both put methods on `int`.
 ## OQ-145 — Adaptive element width for `List[int]` (binarytrees, 2026-12-05)
 
 **Resolved** 2026-12-05 by the designer: [ADR 1525](decisions/1525-list-int-width.md) (no run-time adaptive width; sized lists made fast; compile-time narrowing where proven).
+
+## OQ-146 — Gaps found porting the anti-heater tooling (2026-12-12)
+
+Source: a port of Python helpers to AIL (`PORT-NOTES.md` of that project). The `g` format spec is done ([ADR 1563](decisions/1563-format-spec-g.md)). Three gaps remain, none implemented.
+
+1. **No struct update form.** `Machine(..base, h_leak: 5.0)` is `gram.foreign.1`; the workaround is `mut c := base` then `c.h_leak = 5.0`.
+   - Option A: add `T(..base, f: v)` (copy of `base` with the named fields replaced). Pros: one expression, fits tests and configs, short. Cons: new grammar and a checker rule (`base` must be the same type, names must be fields), a second way to build a struct.
+   - Option B: leave it. Pros: no new syntax; the two-line form is clear. Cons: a struct with many fields costs a statement per change in an expression context.
+   - Recommendation: A after the keyword and fix surface is checked with `tools/tokbench` (ADR 0029); it is a language feature, so the designer decides.
+2. **`ail run . -- ARGS` passes `--` as `env.args()[0]`, while `ail run . ARGS` does not.** The quick reference says "words after FILE are env.args()", and no rule says `--` is reserved, so a program cannot tell which form was typed (checked on 2026-12-12: no spec rule or ADR on the point, so it is an unspecified behaviour, not an intended one).
+   - Option A: the CLI drops one leading `--` after FILE or the folder (the common convention), and the quick reference says so. Pros: both forms give the same `env.args()`. Cons: a program that wants a literal `--` first needs `-- --`.
+   - Option B: keep passing it and document it. Pros: no change. Cons: every program that is run both ways strips it.
+   - Recommendation: A. It touches the `ail` entry point and the CLI argument parser, which this change does not, so it is filed and not fixed here.
+3. **`e` writes `4.0000e0` where C and Python write `4.0000e+00`** (ADR 1087 chose the short form; `g` follows it, ADR 1563). A padded form would be a new letter or flag (for example `E`), not a change of `e`. Recommendation: leave until a program needs it; the port pads by hand.
+4. **`par` is a keyword**, so a parameter named `par` is rejected (with a certain fix that renames it). Recommendation: add `par` to the quick reference's keyword list.
