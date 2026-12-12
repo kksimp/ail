@@ -141,9 +141,14 @@ if [ "${GATE_SKIP_HOSTFREE:-}" = 1 ]; then
 fi
 # selfhost1 goes in right after the first (lone) suite, so it overlaps the long suites; the nativex shards need it, and wait for it.
 # nativex is sharded into the pool (`nativex@K/N`, one process each): its parts ran serially while three cores idled.
+# A list that names selfhost1 itself (`--changed`: changed-suites.sh prints it last) still gets the wait: it is taken out
+# of the list and goes in as `sel`, so nativex never runs next to the build that rewrites its NATIVE_COMPILER (and adds a
+# second 6-9 GB compiler build beside the shards' `ail run compiler`; a cloud OOM on 2026-12-12).
 sel=""
 for s in $native_suites; do case "$s" in nativex*) sel=selfhost1 ;; esac; done
-case " $native_suites " in *" selfhost1 "*) sel="" ;; esac
+if [ -n "$sel" ]; then
+  kept=""; for s in $native_suites; do [ "$s" = selfhost1 ] || kept="$kept $s"; done; native_suites=${kept# }
+fi
 [ -z "$prebuilt" ] || sel=""
 # checkfuzz times 300 generated programs under one alarm: it runs alone after the pool, so the other suites' load can't
 # push it past the alarm (a red under load on 2026-11-15).
