@@ -259,8 +259,15 @@ collector would collect, and pays the mark while it runs.
    the threads go. No object is scanned in the stop. The leak report and
    `AIL_GC_VERIFY` keep the stop-the-world collector.
 2. **Black allocation:** while marking, `H_FASTLIM` is 0 and the thread caches
-   stay empty, so every allocation takes the locked slow path, which sets the
-   new block's mark (a leaf string's side-map byte).
+   stay empty, so every allocation takes the slow path, which sets the new
+   block's mark (a leaf string's side-map byte). With threads, a block of at
+   most `MID_MAX` bytes comes from the thread's black cache (`gc_inc_alloc`),
+   a second set of caches the inline fast paths never read, refilled under
+   the allocation lock and used without it; every block it hands out is
+   marked there. `tb_flush` empties the black caches a thread filled (word 0
+   of the cache says so) at the start and the finish, so a block not handed
+   out is never left marked. Before this, every allocation during a mark took
+   the allocation lock.
 3. **Pacing:** the mark gets a quarter of the goal's allocation (`room`). Each
    byte allocated owes `ratio / 16` units of mark work, where a unit is a byte
    scanned and a pointer found costs 48; `ratio` comes from the last mark's
@@ -280,7 +287,8 @@ collector would collect, and pays the mark while it runs.
    allocator takes a new page, and a pair read across the change can hide a
    live block. The marker's lookup (`gc_inc_find`) counts the window only in
    the block's own page, and rejects a header whose size does not fit the
-   block.
+   block. `gc_inc_mark_cas` does its common cases inline: a page of one small
+   class or of leaf blocks.
 7. **Goal:** the heap goal is four fifths of the default's, for the garbage
    made during a mark. Words used: 297-299 and 444-447.
 8. **The sweep's pace:** while pages are owed, an allocation sweeps one batch
@@ -296,6 +304,38 @@ default, 2.2 to 2.4 s low-pause, about 28% more (the barrier and the
 slow-path allocation), a cost only server builds pay;
 peak RSS 434 MB default, 413 MB low-pause. Default builds are unchanged: the
 added code runs behind `H_GCMODE` or `H_MARKING`.
+
+With the black caches and the inline lookup (2026-12-07, same host, 15 runs
+each, best run): 4 threads 1.41 s default, 1.81 s low-pause before, 1.60 s
+after (+28% to +13%); 1 thread 1.65 s default, 1.83 s before, 1.79 s after
+(+11% to +8.5%). Instructions at 1 thread (callgrind, 600,000 requests):
++18.9% to +10.7% over the default collector. What is left is mostly the mark
+itself: about 12% more pointers marked (the snapshot keeps what dies during a
+mark) at a higher cost each (compare-and-swap, the concurrent lookup), and at
+4 threads the mark runs on the allocating thread where the default collector
+marks with every core in its stop.
+
+The black caches let the allocating thread outrun the marking threads: one
+worker held all the work on its own stack, below the 256 entries at which a
+stack shares half (`GCP_SHARE`), while the others waited, so marks reached
+`H_IHARD` and the finish drained about 11 million units in the stop (2 ms
+worst pause at 4 threads, 0.2 ms before). A concurrent marker shares from 32
+entries (`GI_SHARE`) while the shared stack is empty: worst pause back to about
+0.1 ms. Cloud, 4 cores, 9 interleaved runs, median (2026-12-12): reqlat 4
+threads 1.73 s default, 2.00 s low-pause before, 1.58 s after; a parallel
+program allocating short-lived lists over a large live heap (kksimp/ail#2474)
+1.84 s default, 3.02 s before, 2.13 s after (+64% to +16%), with a third of
+the context switches.
+
+At the end of a mark an idle worker often saw another thread still in its
+last slice, slept 1 ms (`gc_inc_wait_others`), found no work had moved and
+stopped the world to share stacks that were already empty: in the same
+parallel program, about 40 such stops and 800 sleeps a run, and every mark
+lasted a millisecond or more past its work. The worker now looks again up to
+`GI_WAIT_LOOKS` (16) times, yielding the processor, before it sleeps, and ends
+the mark instead of stopping when no thread has work after the sleep. Same
+host, 9 interleaved runs, median: 1.96 s against 2.03 s default and 2.14 s
+before; reqlat at 4 threads unchanged, worst pause over 20 runs 0.14 ms.
 
 ### Verification (lane E)
 
@@ -344,6 +384,11 @@ added code runs behind `H_GCMODE` or `H_MARKING`.
    pay it.
 
 ## Rejected alternatives
+
+- **Black allocation in the inline fast paths** (the refill sets every block's
+  mark bit, and the fast path keeps that bit when it writes the header):
+  rejected because it adds a load to every allocation of every build, batch
+  programs included. The black caches cost nothing outside a mark.
 
 - **Choosing by the source text (an import of `std.net`, like the task
   runtime's choice):** a program that only dials out, or a library that has a

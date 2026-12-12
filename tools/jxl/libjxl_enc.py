@@ -26,9 +26,11 @@ RESPONSIVE, PROGRESSIVE_AC, QPROGRESSIVE_AC, PROGRESSIVE_DC = 16, 17, 18, 19
 class Fmt(C.Structure):
     _fields_ = [('n', C.c_uint32), ('t', C.c_int), ('e', C.c_int), ('a', C.c_size_t)]
 
-def encode(a, distance=1.0, opts=(), fopts=(), ups_modes=(), lossless=False, scale=1, icc=None):
+def encode(a, distance=1.0, opts=(), fopts=(), ups_modes=(), lossless=False, scale=1, icc=None,
+           original=None):
     # float32 and float16 arrays are written as floating-point samples (32 bits with an 8-bit
-    # exponent, 16 with 5); anything else as 8 bits.
+    # exponent, 16 with 5); anything else as 8 bits. original: lossy in the image's own colour
+    # space (uses_original_profile), not XYB; it defaults to `lossless`.
     fl = {np.dtype(np.float32): (32, 8, 0), np.dtype(np.float16): (16, 5, 5)}.get(np.asarray(a).dtype)
     a = np.ascontiguousarray(a, np.asarray(a).dtype if fl else np.uint8)
     h, w = a.shape[:2]; nc = 1 if a.ndim == 2 else a.shape[2]
@@ -37,7 +39,7 @@ def encode(a, distance=1.0, opts=(), fopts=(), ups_modes=(), lossless=False, sca
     bi = (C.c_uint8 * 512)(); lib.JxlEncoderInitBasicInfo(bi)
     u32 = lambda off, v: C.c_uint32.from_buffer(bi, off).__setattr__('value', v)
     u32(4, w * scale); u32(8, h * scale);  # scale: frames given already downsampled
-    u32(12, bits); u32(16, ebits); u32(36, int(lossless)); u32(52, min(nc, 3))
+    u32(12, bits); u32(16, ebits); u32(36, int(lossless if original is None else original)); u32(52, min(nc, 3))
     if nc == 4: u32(56, 1); u32(60, bits); u32(64, ebits)  # one extra channel: alpha
     assert lib.JxlEncoderSetBasicInfo(enc, bi) == 0, 'basic info'
     if icc is not None:
