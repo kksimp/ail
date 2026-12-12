@@ -57,18 +57,23 @@ XYB to RGB as VarDCT. The tests compare
 every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl wrote at efforts 1 to 9: grey, RGB, RGBA,
 grey with alpha, 16-bit, palettes, several groups, a container file, an animation and text with patches. *(ADR 1546)*
 
-**std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines on an upsampled frame, splines or
-noise on a frame that is not XYB, an extra channel upsampled apart from the colour with patches in an upsampled frame,
-patches on a YCbCr frame, an XYB image with an unknown transfer, patch blend modes other than replace and add on
-floating-point samples, and a restoration filter on a modular frame of floating-point samples. Blended frames are
+**std.jxl.7** — *(experimental)* These give `Unsupported`: an extra channel upsampled apart from the colour with
+patches in an upsampled frame (libjxl's decoder refuses it too), and patches, splines or noise on a YCbCr VarDCT frame
+(libjxl's encoder never writes them, so no reference exists). An XYB image with an unknown transfer function comes out
+linear, as jxl-oxide gives it (libjxl's decoder refuses it). Blended frames are
 composited on a float canvas, as libjxl's: samples a lossy frame gives beyond 0..1 keep their value until the frame is
 shown. Patches blend in floats over the whole frame (18181-1 K.3: modes 1 to 7, the clamp flag clamping the upper layer's
 alpha, with no extra channel the alpha modes acting as replace and add). An XYB image takes the header's opsin matrix,
 biases and quant biases. Extra channels may be shifted (dim_shift) and upsampled apart from the colour, also in reference
-frames and under patches (upsampled to the frame's size first). A modular frame that is not XYB takes Gaborish and the
-edge-preserving filter on its samples as fractions of their maximum. A delta palette takes implicit entries for negative
-indices and every predictor, the self-correcting one included. The tests compare with libjxl's float decode, rounded, on
-codestreams tools/jxl/blackbox_fixtures.py writes or rewrites. *(ADRs 1546, 1557)*
+frames and under patches (upsampled to the frame's size first). A modular frame that is not XYB takes Gaborish, the
+edge-preserving filter, splines and noise on its samples as fractions of their maximum, integer or floating point,
+rounded back to samples; splines and noise draw on three planes, so a grey frame with them comes out in colour, as
+libjxl gives it. Patches blend floating-point samples in every mode, the result rounded to the samples' format. A
+modular YCbCr frame has Cb, Y and Cr as fractions of their maximum and gives RGB as std.jxl.10 does; a reference
+frame saved before its colour transform keeps them for patches. An upsampled XYB modular frame may be a reference
+frame. A delta palette takes implicit entries for negative indices and every predictor, the self-correcting one
+included. The tests compare with libjxl's float decode, rounded, on codestreams tools/jxl/blackbox_fixtures.py and
+tools/jxl/more_fixtures.py write or rewrite. *(ADRs 1546, 1557)*
 
 **std.jxl.8** — *(experimental)* VarDCT frames (18181-1 I, J, K) decode. That covers the LF image and the block layout, quant field,
 sharpness and chroma-from-luma maps (modular), adaptive LF smoothing, the block context map, coefficient orders with
@@ -97,7 +102,12 @@ coefficients and which skips adaptive LF smoothing. Custom dequant matrices in m
 default DCT tables are; modes 1 to 5 (Hornuss, DCT2, DCT4, DCT4x8, AFV; allowed on the six 8x8 tables only) give
 their parameters (the first ones times 64) and bands in the shapes of the default tables of those transforms. The 17
 tables come in libjxl's order, DCT4x8 and AFV before the large DCTs (ADR 1557). Extra channels (alpha)
-decode as modular images beside the XYB planes. A grey image gives the green channel. Samples are rounded to the
+decode as modular images beside the XYB planes. A grey image gives the green channel. A VarDCT frame of an image that
+is not XYB (libjxl's lossy mode in the original colour space) has the colour channels as its three planes, fractions
+of their maximum, with no colour transform; its X and B scales are 1, except that an all-default frame header keeps
+the X scale field's default 3 (a factor 0.8), as libjxl's decoder does. A grey image coded that way keeps its three planes, as libjxl gives
+it. Its LF frames are modular images of the colour channels (a grey one copied to three), as fractions of their
+maximum. Samples are rounded to the
 image's bit depth; the tests require every sample within 1 of libjxl's decoder, since float rounding differs.
 *(ADR 1546)*
 

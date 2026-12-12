@@ -575,7 +575,7 @@ types over `int` would both put methods on `int`.
 
 ## OQ-146 — Gaps found porting the anti-heater tooling (2026-12-12)
 
-Source: a port of Python helpers to AIL (`PORT-NOTES.md` of that project). The `g` format spec is done ([ADR 1563](decisions/1563-format-spec-g.md)). Three gaps remain, none implemented.
+Source: a port of Python helpers to AIL (`PORT-NOTES.md` of that project). The `g` format spec is done ([ADR 1564](decisions/1564-format-spec-g.md)). Three gaps remain, none implemented.
 
 1. **No struct update form.** `Machine(..base, h_leak: 5.0)` is `gram.foreign.1`; the workaround is `mut c := base` then `c.h_leak = 5.0`.
    - Option A: add `T(..base, f: v)` (copy of `base` with the named fields replaced). Pros: one expression, fits tests and configs, short. Cons: new grammar and a checker rule (`base` must be the same type, names must be fields), a second way to build a struct.
@@ -585,5 +585,5 @@ Source: a port of Python helpers to AIL (`PORT-NOTES.md` of that project). The `
    - Option A: the CLI drops one leading `--` after FILE or the folder (the common convention), and the quick reference says so. Pros: both forms give the same `env.args()`. Cons: a program that wants a literal `--` first needs `-- --`.
    - Option B: keep passing it and document it. Pros: no change. Cons: every program that is run both ways strips it.
    - Recommendation: A. It touches the `ail` entry point and the CLI argument parser, which this change does not, so it is filed and not fixed here.
-3. **`e` writes `4.0000e0` where C and Python write `4.0000e+00`** (ADR 1087 chose the short form; `g` follows it, ADR 1563). A padded form would be a new letter or flag (for example `E`), not a change of `e`. Recommendation: leave until a program needs it; the port pads by hand.
+3. **`e` writes `4.0000e0` where C and Python write `4.0000e+00`** (ADR 1087 chose the short form; `g` follows it, ADR 1564). A padded form would be a new letter or flag (for example `E`), not a change of `e`. Recommendation: leave until a program needs it; the port pads by hand.
 4. **`par` is a keyword**, so a parameter named `par` is rejected (with a certain fix that renames it). Recommendation: add `par` to the quick reference's keyword list.

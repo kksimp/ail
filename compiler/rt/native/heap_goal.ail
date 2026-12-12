@@ -8,7 +8,7 @@
 ## of the recent run time. After each sweep the free pages the next cycle
 ## will not need go back to the system.
 
-# Words of the heap state block (`heap.ail`); 460-488 are this file's (487 and 488 for heap_avail.ail).
+# Words of the heap state block (`heap.ail`); 460-488, 493 and 494 are this file's (487 and 488 for heap_avail.ail).
 ## The slack in quarters: the goal is `live / 4 * slack`.
 HG_SLACK := 460
 HG_FLOOR := 461
@@ -51,6 +51,10 @@ HG_UGROW := 486
 ## its first check, and 1 once the system gave no reading (ADR 1464).
 HA_BUF := 487
 HA_OFF := 488
+## The weighed live bytes the last sweep left, and the bytes allocated in the
+## cycle now being collected (`hg_grow`, ADR 1563).
+HG_PLIVE := 493
+HG_CYC := 494
 ## The counters of `gc.stats()` (mem.gc.8): collections, nanoseconds paused in
 ## all and in the longest one, and the hints that started a collection.
 HG_NCOLL := 480
@@ -130,6 +134,7 @@ fn hg_wide()
 ## Called by `gc_collect` once the other threads are parked.
 fn hg_begin()
     hset(HG_T0, hg_now())
+    hset(HG_CYC, hs(H_ALLOCD))
     hset(HG_WBYTES, hs(HG_WBYTES) + hs(H_ALLOCD))
     hset(HG_WN, hs(HG_WN) + 1)
 
@@ -232,6 +237,7 @@ fn hg_goal_after(live int) int
         # Halving the floor can double the share.
         if gc * 4000 < whole * HG_LO
             floor = floor / 2
+    floor = hg_grow(live, floor)
     widest := if hs(HG_WIDEST) > 0 then hs(HG_WIDEST) else HG_SLACK_MAX
     if slack > widest
         slack = widest
@@ -259,6 +265,18 @@ fn hg_goal_after(live int) int
         goal = goal / 5 * 4
     hg_release(goal)
     goal
+
+## The floor after a collection that left `live` bytes. When more than half
+## of the bytes allocated in the cycle survived it, the program is building
+## its data (a page load, a parse) and the cycle marked mostly survivors: the
+## floor doubles at once, without a trial, up to `HG_FLOOR_MAX` (ADR 1563).
+fn hg_grow(live int, floor int) int
+    prev := hs(HG_PLIVE)
+    hset(HG_PLIVE, live)
+    a := hs(HG_CYC)
+    if a > 0 and (live - prev) * 2 > a
+        return floor * 2
+    floor
 
 ## Give back the free pages the next cycle will not need. Pages are handed
 ## out lowest first (`heap_pages_try`), so the lowest free ones are kept:
