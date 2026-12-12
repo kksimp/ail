@@ -56,3 +56,21 @@ numbers (Evas-PC) are to come.
   sleeps and wakes after a collection cost more, and fewer collections remove both.
 - **ail-llm calling `gc.tune`:** fixes one program; others with the same shape still collect every
   few milliseconds on many threads.
+
+## Amendment 2026-12-12: the floor bounds the heap (draft, for the designer)
+
+With threads the adaptive floor less the live bytes, and at least half the floor, is the least goal
+(`hg_goal_after`). A program whose live set is a large share of the floor no longer stacks a whole
+floor on top of it; one with a small live set (ail-llm decode, 4 to 8 MB live under a 128 MiB floor)
+keeps nearly all of it. One thread, `gc.tune` and the `AIL_GC_*` settings are unchanged.
+
+Measured on the shared 4-core x86-64 cloud box (ail-llm, 1.5B Q4_K_M, `--act 8`, 4 threads, identical
+token ids in every run): prefill of 228 tokens, default collector, 74 to 92 collections (+24%), heap
+span 176 to 143 MB, instructions +0.10% (callgrind); peak RSS 0 to 40 MB lower over 4 runs of both
+collectors; decode unchanged within noise. Collections cost almost no instructions (all policies
+within 0.6%); their cost is the wall time of stopping and waking the pool, which this box cannot
+measure, so the designer decides whether +24% collections in prefill is worth the memory.
+
+Rejected: a lower thread cap for the floor (64 MiB on 4 threads: prefill collections +78% for about
+60 MB of RSS), and needing two shares over 6% in a row before widening (did not remove the start-up
+widening, which comes from workers paging in the weights during the first stops).
