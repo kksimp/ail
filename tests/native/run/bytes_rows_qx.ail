@@ -1,0 +1,83 @@
+# type.bytes.61, type.bytes.69: `rows_q5_0`, `rows_mxfp4`, `rows_iq4_nl` and `rows_iq4_xs` with several tokens in the lanes
+# of `block_i8` (their block sums on the Q8_0 lanes kernels, rt/native/rows_qx.ail) give each token the floats it gets
+# alone: one chunk of rows and several, a row wider than a chunk, 2 to 16 tokens.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+## Bytes of a block of `kind` (IQ4_XS: an eighth of its super-block) and where a half-precision scale sits in it.
+fn stride(kind int) int
+    [22, 17, 18, 17][kind - 7]
+
+## `n` blocks of `kind`: noise, with a finite half at each scale (MXFP4's exponent byte is any byte).
+fn blocks(kind int, n int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 600.0, 1.5, -0.0009765625, 0.3333]
+    body := noise(n * stride(kind), seed)
+    mut out := List[u8]()
+    unit := if kind == 10 then 136 else stride(kind)
+    for u in 0..n * stride(kind) / unit
+        if kind == 8
+            out.push_u8(body.u8(u * unit))
+        else
+            out.push_f16_le(pool[(u * 5 + seed) % pool.len()])
+        for i in (if kind == 8 then 1 else 2)..unit
+            out.push_u8(body.u8(u * unit + i))
+    bytes.from_list(out)
+
+fn call(
+    kind int,
+    mut ys List[float],
+    w bytes,
+    xt bytes,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    if kind == 7
+        ys.rows_q5_0(w, xt, sx, cx, nb, r0, r1)
+    elif kind == 8
+        ys.rows_mxfp4(w, xt, sx, cx, nb, r0, r1)
+    elif kind == 9
+        ys.rows_iq4_nl(w, xt, sx, cx, nb, r0, r1)
+    else
+        ys.rows_iq4_xs(w, xt, sx, cx, nb, r0, r1)
+
+fn case(label str, kind int, k int, nrows int, nb int)
+    w := blocks(kind, nrows * nb, 3 + nrows + nb)
+    mut acts := noise(0, 1)
+    for t in 0..k
+        acts = acts.concat(noise(32 * nb, 100 + t))
+    sx := fl(nb * k, 2)
+    cx := fl(nb * k, 6)
+    mut ys := List[float]()
+    call(kind, mut ys, w, acts.block_i8(32 * nb), sx, cx, nb, 1, nrows)
+    mut ok := ys.len() == (nrows - 1) * k
+    for t in 0..k
+        one := acts[32 * nb * t..32 * nb * (t + 1)].block_i8(32 * nb)
+        sx1 := [sx[h * k + t] for h in 0..nb]
+        cx1 := [cx[h * k + t] for h in 0..nb]
+        mut y1 := List[float]()
+        call(kind, mut y1, w, one, sx1, cx1, nb, 1, nrows)
+        for r in 0..nrows - 1
+            if ok and y1[r] != ys[r * k + t]
+                ok = false
+    print("{label} {ok}")
+
+fn main()
+    for kind in [7, 8, 9, 10]
+        name := ["q5_0", "mxfp4", "iq4_nl", "iq4_xs"][kind - 7]
+        case("{name} two tokens", kind, 2, 9, 8)
+        case("{name} five tokens", kind, 5, 7, 16)
+        case("{name} eight tokens, chunks of rows", kind, 8, 300, 8)
+        case("{name} sixteen tokens", kind, 16, 11, 24)
+        case("{name} three tokens, a row wider than a chunk", kind, 3, 4, 2048)
