@@ -2406,15 +2406,15 @@ fn main()
     print(ys)                            # 0.5 * 672 and 8 * 0.25 * (33 - 32) * 672: [336.0, 1344.0]
 ```
 
-**type.bytes.74** — *(experimental)* `ys.rows_tq2_0(w, xt, sx, cx, nb, r0, r1)` and `out.sums_tq2_0(w, x)` are
+**type.bytes.75** — *(experimental)* `ys.rows_tq2_0(w, xt, sx, cx, nb, r0, r1)` and `out.sums_tq2_0(w, x)` are
 `rows_q4_0` (`type.bytes.33`) and `sums_q4_0` (`type.bytes.25`) for the TQ2_0 blocks of GGUF files, with blocks of 256
 weights against 256 bytes of `x`. A block is 66 bytes: 64 bytes of 2-bit codes `q`, then a half-precision `d`, its scale.
 Weight `128 h + 32 l + k` (`h` 0 or 1, `l` 0 to 3, `k` 0 to 31) is `q - 1`, `q` bits `2 l` and `2 l + 1` of byte
 `32 h + k`. A block's sum is `sum(weight * x)`, exact on every target, and the rows add their terms in order as
 `type.bytes.33` does, unfused. The lanes, `sx`, `cx`, the shapes and the traps are those of `type.bytes.33` and
-`type.bytes.25`, with 256 columns a block. *(ADR 1574)*
+`type.bytes.25`, with 256 columns a block. *(ADR 1575)*
 
-```ail rules=type.bytes.74
+```ail rules=type.bytes.75
 fn main()
     mut w := List[u8]()
     for _k in 0..64
