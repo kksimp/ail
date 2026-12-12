@@ -31,6 +31,13 @@ pub fn gen_iq3_kernel(mut a Asm, name str)
             a.byte(b)
         return
     fmt := if name.contains("_xxs_") then 0 elif name.contains("_s_") then 1 elif name.contains("_1s_") then 2 else 3
+    if name.ends_with("_t2") or name.ends_with("_t4") or name.ends_with("_t8")
+        riq3_kernel_t(
+            mut a,
+            fmt,
+            if name.ends_with("_t2") then 2 elif name.ends_with("_t4") then 4 else 8,
+        )
+        return
     riq3_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
 
 ## Word `l` (0 to 3) of four into ymm`dst` from rax, xmm`tmp` holding words 2 and 3 until `iq2_join`.
@@ -207,6 +214,79 @@ fn riq3_kernel(mut a Asm, fmt int, planes int)
     a.jcc(CC_NE, sb)
     a.vmovsd_mr(at(RBX, 0), 15)
     a.alu_ri("add", RBX, 8)
+    a.alu_ri("sub", F14, 1)
+    a.jcc(CC_NE, row)
+    a.vzeroupper()
+    for r in [F15, F14, F13, F12, RBX]
+        a.pop(r)
+    a.ret()
+
+## `rt.vec_riq3_{xxs,s,1s,1m}_t{2,4,8}` (definition `riq3_tdef`): one plane of `tw` (2, 4 or 8) tokens against the same
+## rows, each super-block's weights made once (`iq3_block`) for all of them, as `riq2_kernel_t` does for IQ2: token `t`'s
+## 256 activations of a super-block at `rcx + 256 * t`, its `sx` at `r13 + 8 * t`, its integer sum in ymm`8 + t`, its row
+## sum at `rbx + 8 * t` (zeroed first), each folded as the one-token kernel folds (`f` by rdx into xmm5 each time): each
+## token's numbers are the one-token kernel's.
+fn riq3_kernel_t(mut a Asm, fmt int, tw int)
+    for r in [RBX, F12, F13, F14, F15]
+        a.push(r)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(F14, at(RDI, 16))
+    a.mov_rm(RBX, at(RDI, 40))
+    a.mov_rm(F15, at(RDI, 64))
+    a.mov_rm(R10, at(RDI, 72))
+    row := a.label()
+    sb := a.label()
+    a.bind(row)
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(F13, at(RDI, 32))
+    a.mov_rm(F12, at(RDI, 24))
+    for t in 0..tw
+        a.mov_mi(at(RBX, 8 * t), 0)
+    a.bind(sb)
+    a.prefetch(at(RSI, 1024), 1)
+    for t in 0..tw
+        a.vpxor(1, 8 + t, 8 + t, 8 + t)
+    for ib in 0..8
+        iq3_block(mut a, fmt, ib)
+        for t in 0..tw
+            a.vmovdqu_rm(1, 4, at(RCX, 256 * t + 32 * ib))
+            a.vpabsb_r(1, 5, 4)
+            a.vpsignb(1, 6, 0, 4)
+            a.vpmaddubsw(1, 5, 5, 6)
+            a.vpmaddwd(1, 5, 5, 3)
+            a.vpaddd(1, 8 + t, 8 + t, 5)
+    for t in 0..tw
+        iq2_hsum(mut a, 8 + t, RAX)
+        a.vpd_rrr(87, 7, 7, 7)
+        a.vcvtsi2sd(7, RAX)
+        if fmt == 3
+            iq1m_d(mut a)
+        else
+            a.vcvtph2ps_rm(6, at(RSI, 0))
+        a.vcvtss2sd(6, 6, 6)
+        a.mov_ri(
+            RDX,
+            [
+                4598175219545276416,
+                4607182418800017408,
+                4593671619917905920,
+                4593671619917905920,
+            ][fmt],
+        )
+        a.vmovq_xr(5, RDX)
+        a.vsd_rrr("fmul", 6, 6, 5)
+        a.vsd_rrr("fmul", 6, 6, 7)
+        a.vmovsd_rm(5, at(F13, 8 * t))
+        a.vsd_rrr("fmul", 6, 6, 5)
+        a.vmovsd_rm(7, at(RBX, 8 * t))
+        a.vsd_rrr("fadd", 7, 7, 6)
+        a.vmovsd_mr(at(RBX, 8 * t), 7)
+    a.alu_ri("add", RSI, [98, 110, 50, 56][fmt])
+    a.alu_ri("add", RCX, 256 * tw)
+    a.alu_ri("add", F13, 8 * tw)
+    a.alu_ri("sub", F12, 1)
+    a.jcc(CC_NE, sb)
+    a.alu_ri("add", RBX, 8 * tw)
     a.alu_ri("sub", F14, 1)
     a.jcc(CC_NE, row)
     a.vzeroupper()
