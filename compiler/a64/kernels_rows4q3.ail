@@ -32,10 +32,14 @@ pub fn is_rows4q3_kernel(name str) bool
         or name == "rt.vec_rows4q3_3"
         or name == "rt.vec_rows4q2_1"
         or name == "rt.vec_rows4q2_3"
+        or name == "rt.vec_fold_q2kk"
 
 pub fn gen_rows4q3_kernel(mut a Asm, name str)
     if name == "rt.vec_rows4q3_ok"
         rows4_yes(mut a)
+        return
+    if name == "rt.vec_fold_q2kk"
+        fold_q2kk(mut a)
         return
     rows4q3_kernel(
         mut a,
@@ -399,4 +403,74 @@ fn rows4q3_kernel(mut a Asm, q3 bool, planes int)
     a.str(11, 0, 16)
     a.b_cond(NE, quad)
     a.alu_ri("add", SP, SP, Q3A_FRAME)
+    a.ret()
+
+## `rt.vec_fold_q2kk(blk)` on ARM64: `rt.vec_fold_q4kk` (compiler/a64/kernels_foldk.ail) with Q2_K's 84-byte super-blocks and
+## `d` and `dmin` at bytes 80 and 82 (definition in compiler/rt/native/rows_q3k.ail).
+fn fold_q2kk(mut a Asm)
+    row := a.label()
+    sb := a.label()
+    endsb := a.label()
+    done := a.label()
+    a.ldr(9, 0, 24)
+    a.ldr(10, 0, 32)
+    a.ldr(11, 0, 88)
+    a.bind(row)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 56)
+    a.ldr(5, 0, 40)
+    a.ldr(7, 0, 8)
+    for u in 0..8
+        a.scvtf(u, 31)
+    a.bind(sb)
+    fk_ldr_h(mut a, 30, 5, 80)
+    fk_fcvt_dh(mut a, 30, 30)
+    a.vdup(30, 30)
+    fk_ldr_h(mut a, 31, 5, 82)
+    fk_fcvt_dh(mut a, 31, 31)
+    a.vdup(31, 31)
+    a.alu_rr("add", 12, 1, 10)
+    for u in 0..8
+        if u > 0 and u % 2 == 0
+            a.ldr(13, 0, 96)
+            a.cmp_ri(13, u / 2)
+            a.b_cond(LS, endsb)
+        a.ldr_q(16, 1, 16 * u)
+        fk_scvtf(mut a, 16, 16)
+        a.vop("fmul", 16, 30, 16)
+        a.ldr_q(17, 12, 16 * u)
+        fk_scvtf(mut a, 17, 17)
+        a.vop("fmul", 17, 31, 17)
+        a.vop("fsub", 16, 16, 17)
+        a.ldr_q(18, 2, 16 * u)
+        a.vop("fmul", 16, 18, 16)
+        a.vop("fadd", u, u, 16)
+    a.bind(endsb)
+    a.alu_rr("add", 1, 1, 9)
+    a.alu_rr("add", 2, 2, 11)
+    a.alu_ri("add", 5, 5, 84)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, sb)
+    a.ldr(8, 0, 80)
+    for u in 0..8
+        if u > 0 and u % 2 == 0
+            a.ldr(13, 0, 96)
+            a.cmp_ri(13, u / 2)
+            a.b_cond(LS, done)
+        a.str_q(u, 8, 16 * u)
+    a.bind(done)
+    a.alu_rr("add", 8, 8, 11)
+    a.str(8, 0, 80)
+    a.ldr(12, 0, 0)
+    a.ldr(13, 0, 64)
+    a.alu_rr("add", 12, 12, 13)
+    a.str(12, 0, 0)
+    a.ldr(12, 0, 40)
+    a.ldr(13, 0, 48)
+    a.alu_rr("add", 12, 12, 13)
+    a.str(12, 0, 40)
+    a.ldr(12, 0, 16)
+    a.alu_ri("sub", 12, 12, 1)
+    a.str(12, 0, 16)
+    a.cbnz(12, row)
     a.ret()

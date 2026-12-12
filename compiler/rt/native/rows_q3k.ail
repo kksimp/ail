@@ -88,7 +88,11 @@ fn rows_q3k_one(
         )
         store64(yq, load64(yq) + rows)
         return
-    # Several tokens: each token's plane taken out of the lanes, its `sx` and `cx` gathered and its rows run as one token
+    # Q2_K, several tokens: the block kernel's sums in token lanes and their fold (`rows_q2_lanes`).
+    if not q3
+        rows_q2_lanes(ys, w, wo, xt, sx, nb, r0, r1)
+        return
+    # Q3_K, several tokens: each token's plane taken out of the lanes, its `sx` and `cx` gathered and its rows run as one token
     # would, into a scratch; then spread to element `row * k + token`. The rows of a call are few enough to stay in cache.
     tw := n / (256 * nb)
     base := rows_q3k_need(nb, 1)
@@ -290,3 +294,83 @@ fn rows4q2_def(blk int, planes int)
         storef(out, acc)
         out += 8
         w += rb
+
+## Q2_K rows `r0..r1` against `k` (2 to 16) tokens of one plane in the lanes of `xt`, `(r1 - r0) * k` floats at the end of
+## `ys` (room made by the caller): the sums of `block_q2_k` (two a super-block and lane, `sumi` then `summs`) for a chunk of
+## rows into `rows_scratch`, then `vec_fold_q2kk` in token lanes, four a register. Nothing here allocates after `rows_room`.
+fn rows_q2_lanes(ys List[float], w str, wo int, xt str, sx List[float], nb int, r0 int, r1 int)
+    rows := r1 - r0
+    k := load64(list_addr(sx)) / nb
+    tw := load64(str_addr(xt)) / (256 * nb)
+    kp := (k + 3) / 4 * 4
+    step := (ROWS_CHUNK / (2 * tw * nb)).max(1).min(rows)
+    sxo := 128
+    oo := sxo + 8 * kp * nb
+    so := oo + 8 * kp * step
+    need := so + 16 * tw * nb * step
+    mut blk := rows_scratch(need)
+    if blk == 0
+        blk = alloc_raw(need, KIND_ATOMIC)
+    sa := load64(list_addr(sx) + 16)
+    for b in 0..nb
+        for t in 0..kp
+            store64(blk + sxo + 8 * (b * kp + t), if t < k then load64(sa + 8 * (b * k + t)) else 0)
+    store64(blk + 8, nb)
+    store64(blk + 24, 16 * tw)
+    store64(blk + 32, 8 * tw)
+    store64(blk + 48, 84 * nb)
+    store64(blk + 64, 16 * tw * nb)
+    store64(blk + 88, 8 * kp)
+    store64(blk + 96, kp / 4)
+    x := str_addr(xt) + 16
+    wp := str_addr(w) + 16 + wo
+    yq := list_addr(ys)
+    mut y := load64(yq + 16) + 8 * load64(yq)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        p := wp + 84 * nb * a
+        sums := blk + so
+        if kq_fast() == 1
+            kq_block(6, p, x, sums, nb, b - a, tw)
+        else
+            bmq_ref_k(6, p, x, sums, nb, b - a, tw)
+        store64(blk, sums)
+        store64(blk + 16, b - a)
+        store64(blk + 40, p)
+        store64(blk + 56, blk + sxo)
+        store64(blk + 80, blk + oo)
+        vec_fold_q2kk(blk)
+        for r in 0..b - a
+            for t in 0..k
+                store64(y + 8 * (r * k + t), load64(blk + oo + 8 * (r * kp + t)))
+        y += 8 * k * (b - a)
+        a = b
+    store64(yq, load64(yq) + rows * k)
+
+## The fold of `rows_q2_lanes` (this body is the definition the assembled kernels are checked against), `vec_fold_q4kk`'s
+## (rt/native/rows_q4kk.ail, whose words of `blk` it takes) for Q2_K's 84-byte super-blocks, `d` and `dmin` at bytes 80 and
+## 82: each row and lane `j < kp` adds its super-blocks in order as `acc = acc + sx * (d * sumi - dmin * summs)`.
+fn vec_fold_q2kk(blk int)
+    nb := load64(blk + 8)
+    gb := load64(blk + 24)
+    hb := load64(blk + 32)
+    sxd := load64(blk + 56)
+    kb := load64(blk + 88)
+    kp := 4 * load64(blk + 96)
+    for _r in 0..load64(blk + 16)
+        sums := load64(blk)
+        w := load64(blk + 40)
+        out := load64(blk + 80)
+        for j in 0..kp
+            mut acc := 0.0
+            for h in 0..nb
+                bp := w + 84 * h
+                at := sums + gb * h + 8 * j
+                acc = acc
+                    + loadf(sxd + kb * h + 8 * j)
+                        * (rows_f16(bp + 80) * load64(at).to_float() - rows_f16(bp + 82) * load64(at + hb).to_float())
+            storef(out + 8 * j, acc)
+        store64(blk, sums + load64(blk + 64))
+        store64(blk + 40, w + load64(blk + 48))
+        store64(blk + 80, out + kb)
