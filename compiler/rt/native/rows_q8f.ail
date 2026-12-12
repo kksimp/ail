@@ -1,0 +1,165 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Several tokens of one plane of `rows_q8_0` (type.bytes.33) and of the formats rewritten as Q8_0 blocks by `vec_qx8`
+## (`rows_qx_lanes`: Q5_0, MXFP4, IQ4_NL, IQ4_XS), 2 to 16 tokens in 4 to 16 lanes: the block sums and the fold in one
+## pass (`vec_rq80`), so no 64-bit sum is stored and read back. Row by row, each token's `acc` stays in a register over the
+## row's blocks, and each block adds `acc = acc + d * (sx * v + cx)` in the definition's order (every multiply and add
+## rounded on its own), so the bits are those of `vec_fold_q8kk` and `vec_fold_qx`. Assembled on x86-64 with AVX-VNNI or
+## AVX512-VNNI (compiler/x64/kernels_rq80.ail) and on ARM64 with `sdot` (compiler/a64/kernels_rq80.ail); this body is their
+## definition. Where it is not assembled (x86-64 with AVX2 only) and with `AIL_CPU_GEMM=0` or `AIL_ROWS4=0`, the two-pass
+## paths run.
+
+## The rows of a call of `vec_rq80`.
+RQ80_ROWS := 32
+
+## The words of `blk`: 0 the first row's blocks (34 bytes: a half, then 32 `i8`), 8 `nb`, 16 the rows, 24 the activations
+## (`block_i8` over `tw` lanes), 32 `sx` and 40 `cx` (`tw` doubles a block, token `j` of block `b` at `8 * (b * tw + j)`), 48
+## the doubles out (`tw` a row, written), 56 `tw` (4, 8 or 16), 64 the bytes of a row of blocks, 72 the first row's scales
+## (`nb` doubles a row; 0: each block's half), 80 the bytes of a row of scales, 88 a scratch of `4 * tw * nb` bytes for the
+## kernels (the activation sums times 128).
+fn vec_rq80(blk int)
+    rq8x_def(1, blk)
+
+## `vec_rq80` read from the Q5_0 (`vec_rq85`, 22-byte blocks, weights `bq_q5_0`) and IQ4_NL (`vec_rq8n`, 18-byte blocks,
+## weights `bq_iq4_w`) blocks in place, `d` each block's half: the floats of `vec_qx8` and then `vec_rq80`, with no rewriting.
+fn vec_rq85(blk int)
+    rq8x_def(7, blk)
+
+fn vec_rq8n(blk int)
+    rq8x_def(9, blk)
+
+## `vec_rq80` read from IQ4_XS super-blocks in place (`vec_rq8x`, 136 bytes, eight blocks: `nb` a multiple of 8), `d` each
+## block's `bq_iq4_scale`, as `vec_qx8` makes it.
+fn vec_rq8x(blk int)
+    rq8x_def(10, blk)
+
+## The definition for `kind` 1 (Q8_0 or blocks rewritten as Q8_0), 7 (Q5_0), 9 (IQ4_NL) or 10 (IQ4_XS).
+fn rq8x_def(kind int, blk int)
+    w := load64(blk)
+    nb := load64(blk + 8)
+    x := load64(blk + 24)
+    sx := load64(blk + 32)
+    cx := load64(blk + 40)
+    out := load64(blk + 48)
+    tw := load64(blk + 56)
+    rb := load64(blk + 64)
+    sc := load64(blk + 72)
+    stride := if kind == 1 then 34 else bq_stride(kind)
+    for r in 0..load64(blk + 16)
+        for l in 0..tw
+            mut acc := 0.0
+            for b in 0..nb
+                rp := w + rb * r
+                bp := rp + stride * b
+                mut v := 0
+                for i in 0..32
+                    mut wv := 0
+                    if kind == 1
+                        wv = rows_q8_i8(load8(bp + 2 + i))
+                    elif kind == 7
+                        wv = bq_q5_0(bp, i)
+                    elif kind == 9
+                        wv = bq_iq4_w(9, bp, 0, i)
+                    else
+                        wv = bq_iq4_w(10, rp, b, i)
+                    v = v + wv * bmq_x(x, tw, l, 32 * b + i)
+                mut d := if sc == 0 then rows_f16(bp) else loadf(sc + load64(blk + 80) * r + 8 * b)
+                if kind == 10
+                    d = bq_iq4_scale(10, rp, b)
+                at := 8 * (b * tw + l)
+                acc = acc + d * (loadf(sx + at) * v.to_float() + loadf(cx + at))
+            storef(out + 8 * (r * tw + l), acc)
+
+## `vec_rq80` with AVX512-VNNI (x86-64; the kernel is `vec_rq80`'s with EVEX encodings).
+fn vec_rq80_dz(blk int)
+    vec_rq80(blk)
+
+fn vec_rq85_dz(blk int)
+    vec_rq85(blk)
+
+fn vec_rq8n_dz(blk int)
+    vec_rq8n(blk)
+
+fn vec_rq8x_dz(blk int)
+    vec_rq8x(blk)
+
+## Whether one plane of `tw` lanes takes `vec_rq80`: 4 to 16 lanes, the kernel assembled for this CPU (x86-64 with AVX-VNNI
+## or AVX512-VNNI, ARM64 with `sdot`), the fused kernels on (not `AIL_ROWS4=0`) and not `AIL_CPU_GEMM=0`.
+fn rq80_ok(tw int) bool
+    tw >= 4 and dp_ok() and rows4_on() and rq4k_on()
+
+## The bytes of `rows_q8f`'s scratch.
+fn rq80_need(nb int, tw int) int
+    96 + 20 * tw * nb + 8 * tw * RQ80_ROWS
+
+## `k` tokens of one plane in `tw` lanes (4 to 16) by `vec_rq80` (`kind` 1; 7 `vec_rq85`, 9 `vec_rq8n`, 10 `vec_rq8x`): `rows` rows of blocks
+## from `wp` (`rb` bytes a
+## row), their scales `sc` (0: the halves; else `nb` doubles a row, `scb` bytes apart), `sx` and `cx` (lists' data, `k` a
+## block, padded to `tw` here), `rows * k` floats at the end of `ys` (room made by the caller), the token the faster index.
+## `blk` is a scratch of `rq80_need(nb, tw)` bytes.
+fn rows_q8f(
+    kind int,
+    ys List[float],
+    wp int,
+    rb int,
+    sc int,
+    scb int,
+    xt str,
+    sx int,
+    cx int,
+    nb int,
+    k int,
+    tw int,
+    rows int,
+    blk int,
+)
+    direct := k == tw
+    sxo := 96
+    cxo := sxo + 8 * tw * nb
+    nso := cxo + 8 * tw * nb
+    oo := nso + 4 * tw * nb
+    store64(blk + 8, nb)
+    store64(blk + 24, str_addr(xt) + 16)
+    store64(blk + 32, sx)
+    store64(blk + 40, cx)
+    store64(blk + 56, tw)
+    store64(blk + 64, rb)
+    store64(blk + 80, scb)
+    store64(blk + 88, blk + nso)
+    if not direct
+        rows_pad(sx, blk + sxo, nb, k, tw)
+        rows_pad(cx, blk + cxo, nb, k, tw)
+        store64(blk + 32, blk + sxo)
+        store64(blk + 40, blk + cxo)
+    yq := list_addr(ys)
+    mut a := 0
+    while a < rows
+        b := rows.min(a + RQ80_ROWS)
+        yo := load64(yq + 16) + 8 * load64(yq)
+        store64(blk, wp + rb * a)
+        store64(blk + 16, b - a)
+        store64(blk + 48, if direct then yo else blk + oo)
+        store64(blk + 72, if sc == 0 then 0 else sc + scb * a)
+        if kind == 7 and dp_z()
+            vec_rq85_dz(blk)
+        elif kind == 7
+            vec_rq85(blk)
+        elif kind == 9 and dp_z()
+            vec_rq8n_dz(blk)
+        elif kind == 9
+            vec_rq8n(blk)
+        elif kind == 10 and dp_z()
+            vec_rq8x_dz(blk)
+        elif kind == 10
+            vec_rq8x(blk)
+        elif dp_z()
+            vec_rq80_dz(blk)
+        else
+            vec_rq80(blk)
+        if not direct
+            for r in 0..b - a
+                for j in 0..k
+                    storef(yo + 8 * (r * k + j), loadf(blk + oo + 8 * (r * tw + j)))
+        store64(yq, load64(yq) + (b - a) * k)
+        a = b
