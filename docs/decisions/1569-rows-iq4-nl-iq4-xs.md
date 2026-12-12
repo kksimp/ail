@@ -5,7 +5,7 @@
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); kksimp/ail#2270, for ail-llm's IQ4_NL and IQ4_XS files
 - **Topic:** 04 — Types
 - **Spec rules:** [type.bytes.69](../spec/04-types.md)
-- **Relates to:** [ADR 1500](1500-rows-q5-0-mxfp4.md), [ADR 1336](1336-bytes-gguf-block-sums.md), [ADR 1344](1344-block-q-multi-token.md)
+- **Relates to:** [ADR 1500](1500-rows-q5-0-mxfp4.md) (amends its MXFP4 fold), [ADR 1336](1336-bytes-gguf-block-sums.md), [ADR 1344](1344-block-q-multi-token.md)
 
 ## Context
 
@@ -30,6 +30,10 @@ text says so). New row kernels:
   IQ4_XS runs a super-block a pass as two runs of four blocks.
 - ARM64 with `sdot` (`rt.vec_qnl_dp`, `rt.vec_qxs_dp`): one `tbl` a half block and one `sdot`. Without `sdot` the AIL
   definitions run.
+
+MXFP4's one-token fold moves into the assembled `vec_fold_q` too (modes 3 and 4: modes 0 and 1 with the scale built from
+the exponent byte as the bits of a double, `(e + 895) << 52`), which ADR 1500 left for later: its AIL loop was 13% of an
+MXFP4 mixture's decode in ail-llm (OLMoE, x86-64), and a matrix now takes 728 us against 821. `bq_moe_fold1` is gone.
 
 The one-token IQ4_NL fold is `vec_fold_q` (its `d` is a half at the block's start, as Q4_0's). IQ4_XS's has its own loop
 (`bq_iq4_fold1`) reading the super-block's half and scale bytes once for its eight blocks. Several tokens use the AIL
