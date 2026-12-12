@@ -1,0 +1,164 @@
+## Times the attention of a prefill batch on Metal at long positions (std.gpu.55): 12 query heads, 2 key heads, head dimension 128,
+## a batch of 512 tokens ending at 512, 2048, 4096 and 6144 positions. `tok` is what the Prefiller runs without the MLX-shaped
+## kernel (`attn_flash_tok`: the whole batch up to 2048 positions, past it sub-batches of 64 tokens, each with its parts and
+## `attn_merge_tok`, as `Prefiller.attn_all`); each other line is `attn_flash_mx` in one `AIL_GPU_FLASH_MX` shape, the whole
+## batch in one job (and its parts, as `Prefiller.attn_fmx_jobs`). Prints ms, TFLOP/s (4 * hd * heads * the positions each
+## token sees), the time of 28 such layers and the largest difference from `tok`. The keys, values and queries are made up.
+## Run: `./ail run tools/gpu/layer/fabench.ail [REPS] [VARIANTS]`, VARIANTS a `;`-separated list of `AIL_GPU_FLASH_MX` values
+## (default: the list below).
+use std.gpu
+use std.gpu.decode
+use std.gpu.quant
+use std.env
+use std.time
+
+VARIANTS := [
+    "32 1 4",
+    "32 1 4 nopf",
+    "16 1 4",
+    "16 1 4 nopf",
+    "32 1 4 kf",
+    "32 1 4 qt",
+    "32 1 4 kf qt",
+    "16 1 4 kf qt nopf",
+    "16 1 4 kf qt",
+    "16 2 4 qt",
+    "16 2 4 kf qt",
+    "32 1 8",
+    "16 1 8 kf qt",
+    "32 1 2",
+    "32 1 4 qh",
+]
+
+HD := 128
+NKV := 2
+REP := 6
+NTOK := 512
+SUB := 64
+## The Prefiller's `FLASH_TGS` and `FLASH_PART` (the parts at most 8, the scratch's).
+TGS := 96
+PART := 512
+
+fn noise_halves(n int, seed int) bytes
+    mut xs := List[u8]()
+    mut s := seed * 2654435761 % 4294967296
+    for _i in 0..n
+        s = (s * 1103515245 + 12345) % 2147483648
+        # a half in [-1, 1): sign, exponent 14 or less, any mantissa
+        e := s / 65536 % 15
+        m := s / 16 % 1024
+        h := (if s % 2 == 1 then 0x8000 else 0) + e * 1024 + m
+        xs.push((h % 256).to_u8())
+        xs.push((h / 256).to_u8())
+    bytes.from_list(xs)
+
+fn ms(ns int) float
+    ns.to_float() / 1000000.0
+
+fn time_jobs(dev gpu.Device, jobs List[gpu.Job], reps int) float ! gpu.GpuError
+    dev.run_all(jobs)?
+    t0 := time.mono_ns()
+    for _ in 0..reps
+        dev.run_all(jobs)?
+    ms(time.mono_ns() - t0) / reps.to_float()
+
+## `nc` and `span` of a batch of `tgs` threadgroups at `n` positions in blocks of `bk` (as the Prefiller).
+fn parts(tgs int, n int, bk int) List[int]
+    mut want := ((TGS + tgs - 1) / tgs).min((n + PART - 1) / PART)
+    want = want.min(8).min((n + bk - 1) / bk).max(1)
+    span := ((n + want - 1) / want + bk - 1) / bk * bk
+    [(n + span - 1) / span, span]
+
+fn merge_job(merge gpu.Pipeline, scratch gpu.Buffer, att gpu.Buffer, ntok int, nc int) gpu.Job
+    gpu.Job(p: merge, bufs: [scratch, att], consts: [HD, nc], n: ntok * NKV * REP * 32, tg: 32)
+
+fn main() ! gpu.GpuError
+    args := env.args()
+    reps := if args.len() > 0 then (args[0].to_int() else 10) else 10
+    names := if args.len() > 1 then args[1].split(";") else VARIANTS
+    dev := gpu.open()?
+    if dev.spirv() or not dev.msl_simd()
+        print("fabench: the MLX-shaped flash attention runs on Metal only ({dev.name()})")
+        return
+    print("fabench: {dev.name()}, {reps} reps, {NTOK} tokens, hd {HD}, {NKV * REP} heads ({NKV} key heads)")
+    nh := NKV * REP
+    stride := nh * HD + 2 * NKV * HD
+    maxn := 6144
+    kc := dev.upload(noise_halves(maxn * NKV * HD, 1))?
+    vc := dev.upload(noise_halves(maxn * NKV * HD, 2))?
+    qkv := dev.buffer(4 * NTOK * stride)?
+    qkv.write_f32([((i * 29 + 3) % 23 - 11).to_float() / 8.0 for i in 0..NTOK * stride])
+    att := dev.buffer(4 * NTOK * nh * HD)?
+    att0 := dev.buffer(4 * NTOK * nh * HD)?
+    scratch := dev.buffer(4 * NTOK * nh * 8 * (HD + 4))?
+    sb := decode.f32_bits(1.0.to_f32() / HD.to_f32().sqrt())
+    merge := quant.gemv_entry_pipeline(dev, "attn_merge_tok", 1, 1, 1)?
+    tokp := quant.attn_flash_pipeline(dev, HD, 32, 4)?
+    for end in [512, 2048, 4096, 6144]
+        pos0 := end - NTOK
+        mut seen := 0
+        for t in 0..NTOK
+            seen += pos0 + t + 1
+        flop := 4.0 * HD.to_float() * nh.to_float() * seen.to_float()
+        # the flash attention of today: one job up to 2048 positions, else sub-batches of 64 tokens
+        step := if end <= 2048 then NTOK else SUB
+        mut jobs := List[gpu.Job]()
+        mut s0 := 0
+        while s0 < NTOK
+            n := pos0 + s0 + step
+            ntg := (REP * ((step + 7) / 8) + 3) / 4
+            ps := parts(NKV * ntg, n, 32)
+            mut j := gpu.Job(
+                p: tokp,
+                bufs: [qkv, kc, vc, att0, scratch],
+                consts: [pos0 + s0, step, NKV, REP, sb, stride, ps[0], ps[1]],
+                n: NKV * ntg * ps[0] * 128,
+                tg: 128,
+            )
+            mut m := merge_job(merge, scratch, att0, step, ps[0])
+            if s0 > 0
+                j = gpu.Job(
+                    p: j.p,
+                    bufs: j.bufs,
+                    consts: j.consts,
+                    n: j.n,
+                    tg: j.tg,
+                    offs: [4 * s0 * stride, 0, 0, 4 * s0 * nh * HD, 0],
+                )
+                m = gpu.Job(
+                    p: m.p,
+                    bufs: m.bufs,
+                    consts: m.consts,
+                    n: m.n,
+                    tg: m.tg,
+                    offs: [0, 4 * s0 * nh * HD],
+                )
+            jobs.push(j)
+            if ps[0] > 1
+                jobs.push(m)
+            s0 += step
+        t := time_jobs(dev, jobs, reps)?
+        reference := att0.read_f32(NTOK * nh * HD)
+        print("end {end}: tok {t} ms, {flop / t / 1.0e9} TFLOP/s, x28 {28.0 * t} ms ({jobs.len()} jobs)")
+        for name in names
+            f := quant.flash_mx_of(name)
+            p := quant.attn_flash_mx_pipeline(dev, HD, f) else e
+                print("  {name}: {e.why}")
+                continue
+            tgs := quant.attn_flash_mx_tgs(f, NTOK, NKV, REP, 1)
+            ps := parts(tgs, end, f.block(HD))
+            mut mj := [gpu.Job(
+                p: p,
+                bufs: [qkv, kc, vc, att, scratch],
+                consts: [pos0, NTOK, NKV, REP, sb, stride, ps[0], ps[1]],
+                n: quant.attn_flash_mx_tgs(f, NTOK, NKV, REP, ps[0]) * 32 * f.nsg,
+                tg: 32 * f.nsg,
+            )]
+            if ps[0] > 1
+                mj.push(merge_job(merge, scratch, att, NTOK, ps[0]))
+            tm := time_jobs(dev, mj, reps)?
+            got := att.read_f32(NTOK * nh * HD)
+            mut d := 0.0
+            for i in 0..got.len()
+                d = d.max((got[i] - reference[i]).abs())
+            print("  mx {f.name(HD)}: {tm} ms, {flop / tm / 1.0e9} TFLOP/s, x28 {28.0 * tm} ms, {t / tm}x tok, nc {ps[0]}, diff {d}")

@@ -2056,6 +2056,40 @@ fn main()
     print(ys)                            # [4352.0]
 ```
 
+**type.bytes.67** — *(experimental)* `ys.rows_q3_k(w, xt, sx, cx, nb, r0, r1)` and `ys.rows_q2_k(w, xt, sx, cx, nb, r0, r1)`
+on a `List[float]` push one float for each GGUF Q3_K row (110-byte super-blocks) or Q2_K row (84-byte super-blocks)
+`r0..r1` of `w` against one token: `xt` one plane (`block_i8(256 * nb)`) or its three digit planes as they are
+(`3 * 256 * nb` bytes). `rows_q3_k` is `rows_q6_k` (`type.bytes.54`) with the group sums of `sums_q3_k` (`type.bytes.34`)
+and `scale` the group's signed 6-bit scale: `sx` holds one number a group of 16 inputs (`16 * nb`), `cx` as long as `sx`
+with one plane and empty with three, and the same fold. `rows_q2_k` is `rows_q5_k` (`type.bytes.62`) with the `sumi` and
+`summs` of `sums_q2_k`: `sx` holds one number a super-block, `cx` is empty, and each super-block adds
+`acc = acc + sx * (d * sumi - dmin * summs)`. Every multiply and add is rounded on its own, so the bits are those of the
+block sums and the fold written out, on every target. A trap unless `xt` is one token's one or three planes and `sx` and
+`cx` are as long as said. Several tokens (a draft, a prompt block) come as 2 to 16 tokens of one plane in the lanes of
+`block_i8` (`type.bytes.24`): `k = sx.len()` over one token's length, `sx` and `cx` at `group * k + token` (Q2_K: `block *
+k + token`), `(r1 - r0) * k` floats pushed, element `row * k + token`, each the float that token alone gives. *(ADR 1567)*
+
+```ail rules=type.bytes.67
+fn main()
+    # One Q3_K super-block: every high bit set, every 2-bit weight 1 (so 1 + 4 - 4 = 1), every scale 1, `d` 1.0.
+    mut q3 := List[u8]()
+    for i in 0..108
+        q3.push_u8(if i < 32 then 0xff elif i < 96 then 0x55 elif i < 104 then 0x11 else 0xaa)
+    q3.push_f16_le(1.0)
+    # One Q2_K super-block: every scale 1 and min 1, every 2-bit weight 1, `d` 1.0 and `dmin` 0.5.
+    mut q2 := List[u8]()
+    for i in 0..80
+        q2.push_u8(if i < 16 then 0x11 else 0x55)
+    q2.push_f16_le(1.0)
+    q2.push_f16_le(0.5)
+    xt := bytes.from_list([1.to_u8() for _i in 0..256]).block_i8(256)
+    mut ys := List[float]()
+    ys.rows_q3_k(bytes.from_list(q3), xt, [1.0 for _i in 0..16], [0.0 for _i in 0..16], 1, 0, 1)
+    # Q2_K: d * sumi - dmin * summs = 256 - 0.5 * 256.
+    ys.rows_q2_k(bytes.from_list(q2), xt, [1.0], [], 1, 0, 1)
+    print(ys)                            # [256.0, 128.0]
+```
+
 **type.bytes.34** — *(experimental)* `out.sums_q6_k(w, x)`, `out.sums_q5_k(w, x)`, `out.sums_q3_k(w, x)` and
 `out.sums_q2_k(w, x)` on a `List[int]` store the exact integer sums of a row of GGUF K-quant super-blocks `w` (256 weights
 each) against the `i8` activations `x` (256 bytes a block, `x[256b..256b + 256]` meets block `b`), as `type.bytes.25` does for
@@ -2138,6 +2172,37 @@ fn main()
     v.rope(1, 4, [0.0, 1.0], [1.0, 0.0])
     print(v)                             # [0.0, 0.0, 1.0, 1.0]
     print([0.0, 1.0].silu_mul([2.0, 2.0], 0, 2)[0])   # 0.0
+```
+
+**type.bytes.65** — *(experimental)* `out.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, scale)` on a `List[float]`
+pushes the attention outputs of `rows` query rows of `hd` numbers (row `r` is `q[qb + r * hd..][..hd]`) over a
+half-precision cache in blocks of 16 positions, computed in `f32`: `rows * hd` numbers, row `r`'s before row `r + 1`'s, each an
+`f32` widened exactly. Row `r` attends to positions `0..n0 + r / grp`. Position `16 * j + t` of block `j` has its key at
+`ks[j][kb + t * step..][..2 * hd]` and its value number `i` at `vs[j][vb + 32 * i + 2 * t..][..2]` (a value cache by feature,
+16 positions a row); `ks` and `vs` are `List[bytes]`. Every operation is one correctly rounded `f32` operation, the query
+numbers and `scale` first rounded to `f32`; `fma(a, b, c)` is `a * b + c` rounded once. A score is `dot * scale`, `dot` with 16
+partial sums: number `i` of the first `16 * (hd / 16)` is fused into partial `i % 16`, the partials are halved as `dot32`'s
+(`std.gpu.26`), and the other numbers are fused in order. Each row keeps `m` (from minus infinity), `l` (from 0.0) and its
+outputs `o` (from 0.0), block by block: when the block's largest score `m'` (of the positions the row reaches) is above `m`, `l`
+and each `o` are multiplied by `exp32(m - m')` and `m` becomes `m'`; the weights are `e[t] = exp32(s[t] - m)` (`std.gpu.26`;
+0.0 for a position the row does not reach), `l` adds their sum by that tree, and `o[i] = fma(e[t], v[t][i], o[i])` for the
+positions the row reaches in order. The outputs are `o / l`. With finite numbers the results are the same bits on every
+target, and a row does not depend on the other rows of the call. Out-of-range arguments, a missing block, or a key or value
+row outside its bytes trap. *(ADR 1564)*
+
+```ail rules=type.bytes.65
+fn main()
+    mut kb := List[u8]()
+    for x in [1.0, 0.0, 0.0, 1.0]
+        kb.push_f16_le(x)
+    mut vb := List[u8]()
+    for i in 0..2
+        for t in 0..16
+            vb.push_f16_le(if t == 0 then 2.0 else if t == 1 then 4.0 else 0.0)
+    mut out := List[float]()
+    # One row against two positions with equal scores: the mean of the two values, 3.0, for both numbers.
+    out.attend_f16([1.0, 1.0], 0, 1, 2, 2, 1, [bytes.from_list(kb)], 0, 4, [bytes.from_list(vb)], 0, 1.0)
+    print(out)                           # [3.0, 3.0]
 ```
 
 **type.bytes.57** — *(experimental)* An 8-bit key and value cache in Q8_0 blocks (34 bytes: a little-endian half-precision

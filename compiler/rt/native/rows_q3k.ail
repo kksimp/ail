@@ -1,0 +1,376 @@
+## `ys.rows_q3_k(w, xt, sx, cx, nb, r0, r1)` and `ys.rows_q2_k(w, xt, sx, cx, nb, r0, r1)` (type.bytes.67, ADR 1567): one
+## token of GGUF Q3_K or Q2_K rows, the block sums of `sums_q3_k` and `sums_q2_k` (type.bytes.34) and their fold in one call,
+## four rows at a time in one kernel where it is assembled (`rt.vec_rows4q3_*`, `rt.vec_rows4q2_*`:
+## compiler/x64/kernels_rows4q3.ail, compiler/a64/kernels_rows4q3.ail), the rest by `rows4q3_def` and `rows4q2_def`. `xt` is
+## one plane (`block_i8(256 * nb)`) or the three digit planes as they are (`3 * 256 * nb` bytes), whose sums are joined as
+## `s0 + 256 * s1 + 65536 * s2`. Q3_K folds as `rows_q6_k` does (type.bytes.54): `s = d * scale` a group of 16 (`d` the half
+## at byte 108, `scale` the group's six bits minus 32), one plane `acc = acc + s * (sx * v + cx)` group by group, three
+## planes `acc = acc + (sa * sx_a * va + sb * sx_b * vb)` a pair of groups at a time. Q2_K folds as `rows_q4_k` does
+## (type.bytes.33): `acc = acc + sx * (d * sumi - dmin * summs)` a super-block, `d` and `dmin` the halves at bytes 80 and 82,
+## `cx` empty. Every multiply and add is rounded on its own, so the bits are the same on every target.
+
+## Why `rows_q3_k` or `rows_q2_k` does not run (the codes of `rows_trap`): `q3` Q3_K, `n` the bytes of `xt`, `xk` those of
+## one plane, `sn` and `cn` the lengths of `sx` and `cx`, `rows` the rows.
+fn rows_q3k_check(q3 bool, n int, xk int, sn int, cn int, nb int, rows int) int
+    per := if q3 then 16 * nb else nb
+    if sn == 0 or sn % per != 0
+        return 4
+    k := sn / per
+    if k == 1
+        if n != xk and n != 3 * xk
+            return 3
+        # One plane with `cx` (Q3_K), three planes or Q2_K without.
+        if cn != (if q3 and n == xk then sn else 0)
+            return 5
+        return 0
+    # 2 to 16 tokens of one plane in the lanes of `block_i8` (type.bytes.24).
+    if k > 16 or (n != 4 * xk and n != 8 * xk and n != 16 * xk) or n / xk < k
+        return 3
+    if cn != (if q3 then sn else 0)
+        return 5
+    if rows * k > 134217728
+        return 6
+    0
+
+## 1 where the fused Q3_K and Q2_K kernels are assembled; this body (0) is what other targets run.
+fn vec_rows4q3_ok() int
+    0
+
+## Whether the fused Q3_K and Q2_K kernels run here (where the fused Q4_K ones do, `rows4q_ok`, or their AVX2 forms).
+fn rows4q3_ok() bool
+    (rows4_ok() or rows4_a2()) and vec_rows4q3_ok() == 1
+
+## The bytes of `rows_scratch` `rows_q3k_run` uses for `planes` planes.
+fn rows_q3k_need(nb int, planes int) int
+    128 + 256 * nb * planes + 64 + 128 * nb * planes
+
+## Rows `r0..r1` of the Q3_K (`q3`) or Q2_K matrix `w` (from byte `wo`, `nb` super-blocks a row) against one token, or 2 to
+## 16 tokens of one plane in the lanes of `xt`; `ys` has room for `(r1 - r0) * k` more. The control words and the scratches
+## are in `rows_scratch`, so nothing here allocates after `rows_room` (the call runs from `par` tasks many times a token, ADR
+## 1469).
+fn rows_q3k_one(
+    q3 bool,
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    n := load64(str_addr(xt))
+    per := if q3 then 16 * nb else nb
+    k := load64(list_addr(sx)) / per
+    rows := r1 - r0
+    rb := (if q3 then 110 else 84) * nb
+    yq := list_addr(ys)
+    wa := str_addr(w) + 16 + wo + r0 * rb
+    if k == 1
+        planes := if n == 768 * nb then 3 else 1
+        mut blk := rows_scratch(rows_q3k_need(nb, planes))
+        if blk == 0
+            blk = alloc_raw(rows_q3k_need(nb, planes), KIND_ATOMIC)
+        cp := if q3 and planes == 1 then load64(list_addr(cx) + 16) else 0
+        y := load64(yq + 16) + 8 * load64(yq)
+        rows_q3k_run(
+            q3,
+            blk,
+            wa,
+            str_addr(xt) + 16,
+            load64(list_addr(sx) + 16),
+            cp,
+            y,
+            nb,
+            rows,
+            planes,
+        )
+        store64(yq, load64(yq) + rows)
+        return
+    # Q2_K, several tokens: the block kernel's sums in token lanes and their fold (`rows_q2_lanes`).
+    if not q3
+        rows_q2_lanes(ys, w, wo, xt, sx, nb, r0, r1)
+        return
+    # Q3_K, several tokens: each token's plane taken out of the lanes, its `sx` and `cx` gathered and its rows run as one token
+    # would, into a scratch; then spread to element `row * k + token`. The rows of a call are few enough to stay in cache.
+    tw := n / (256 * nb)
+    base := rows_q3k_need(nb, 1)
+    need := base + 256 * nb + 16 * per + 8 * rows
+    mut blk := rows_scratch(need)
+    if blk == 0
+        blk = alloc_raw(need, KIND_ATOMIC)
+    xs := blk + base
+    ss := xs + 256 * nb
+    cs := ss + 8 * per
+    os := cs + 8 * per
+    xa := str_addr(xt) + 16
+    sa := load64(list_addr(sx) + 16)
+    ca := if q3 then load64(list_addr(cx) + 16) else 0
+    y := load64(yq + 16) + 8 * load64(yq)
+    for t in 0..k
+        # Two 4-byte groups a word, each read as the high half of the word before it (`t` or `g` past 0) so nothing is
+        # read past `xt`.
+        for h in 0..32 * nb
+            i0 := 2 * h * tw + t
+            i1 := i0 + tw
+            lo := if i0
+                == 0 then load64(xa).bit_and(4294967295) else load64(xa + 4 * i0 - 4).shr(32).bit_and(4294967295)
+            hi := load64(xa + 4 * i1 - 4).shr(32).bit_and(4294967295)
+            store64(xs + 8 * h, lo.bit_or(hi.shl(32)))
+        for i in 0..per
+            store64(ss + 8 * i, load64(sa + 8 * (i * k + t)))
+            if q3
+                store64(cs + 8 * i, load64(ca + 8 * (i * k + t)))
+        rows_q3k_run(q3, blk, wa, xs, ss, if q3 then cs else 0, os, nb, rows, 1)
+        for r in 0..rows
+            store64(y + 8 * (r * k + t), load64(os + 8 * r))
+    store64(yq, load64(yq) + rows * k)
+
+## One token's rows from raw addresses: weights `wa`, activations `xa` (`planes` planes), the `sx` and `cx` doubles at `sp`
+## and `cp` (0: none), `rows` doubles out at `y`, `blk` a scratch of `rows_q3k_need` bytes.
+fn rows_q3k_run(
+    q3 bool,
+    blk int,
+    wa int,
+    xa int,
+    sp int,
+    cp int,
+    y int,
+    nb int,
+    rows int,
+    planes int,
+)
+    rb := (if q3 then 110 else 84) * nb
+    store64(blk, wa)
+    store64(blk + 8, xa)
+    store64(blk + 24, nb)
+    store64(blk + 32, sp)
+    store64(blk + 40, y)
+    store64(blk + 48, 256 * nb)
+    store64(blk + 56, rb)
+    store64(blk + 64, blk + 128)
+    store64(blk + 72, cp)
+    store64(blk + 80, blk + 128 + 256 * nb * planes + 64)
+    mut done := 0
+    if rows >= 4 and rows4q3_ok()
+        quads := rows / 4
+        store64(blk + 16, quads)
+        a2 := rows4_a2()
+        if q3 and planes == 3 and a2
+            vec_rows4q3_3a(blk)
+        elif q3 and planes == 3
+            vec_rows4q3_3(blk)
+        elif q3 and a2
+            vec_rows4q3_1a(blk)
+        elif q3
+            vec_rows4q3_1(blk)
+        elif planes == 3 and a2
+            vec_rows4q2_3a(blk)
+        elif planes == 3
+            vec_rows4q2_3(blk)
+        elif a2
+            vec_rows4q2_1a(blk)
+        else
+            vec_rows4q2_1(blk)
+        done = 4 * quads
+    if done < rows
+        store64(blk, wa + done * rb)
+        store64(blk + 40, y + 8 * done)
+        store64(blk + 16, rows - done)
+        if q3
+            rows4q3_def(blk, planes)
+        else
+            rows4q2_def(blk, planes)
+
+## The fused kernels (these bodies are their definitions). The words of `blk`: 0 the weights of the first row, 8 the
+## activations (plane `p` at `+ p * blk[48]`), 16 the groups of four rows (for the definitions, the rows), 24 `nb`, 32 `sx`,
+## 40 the doubles out, 48 the columns (`256 * nb`), 56 the bytes of a row, 64 the kernel's scratch, 72 `cx` (0: three planes
+## or Q2_K), 80 the definitions' block sums. Rows are stored in order, one double each.
+fn vec_rows4q3_1(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q3_def(blk, 1)
+
+fn vec_rows4q3_3(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q3_def(blk, 3)
+
+fn vec_rows4q2_1(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q2_def(blk, 1)
+
+fn vec_rows4q2_3(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q2_def(blk, 3)
+
+## The AVX2 forms (`rows4_a2`): `vpmaddubsw` and `vpmaddwd` in place of `vpdpbusd`, the same integers.
+fn vec_rows4q3_1a(blk int)
+    vec_rows4q3_1(blk)
+
+fn vec_rows4q3_3a(blk int)
+    vec_rows4q3_3(blk)
+
+fn vec_rows4q2_1a(blk int)
+    vec_rows4q2_1(blk)
+
+fn vec_rows4q2_3a(blk int)
+    vec_rows4q2_3(blk)
+
+## The scale of group `i` of the Q3_K super-block at `bp`, as `dequantize_row_q3_K` unpacks it: the low four bits from byte
+## `96 + i % 8` (nibble `i / 8`), the high two from byte `104 + i % 4` (pair `i / 4`), minus 32.
+fn rows_q3k_scale(bp int, i int) int
+    lo := load8(bp + 96 + i % 8).shr(4 * (i / 8)).bit_and(15)
+    hi := load8(bp + 104 + i % 4).shr(2 * (i / 4)).bit_and(3)
+    lo.bit_or(hi.shl(4)) - 32
+
+## `blk[16]` Q3_K rows from `blk[0]`, each by `bq_run_at` a plane (the sums of `sums_q3_k`) and the fold of `rows_q6_k`.
+fn rows4q3_def(blk int, planes int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    cols := load64(blk + 48)
+    rb := load64(blk + 56)
+    cxd := load64(blk + 72)
+    sums := load64(blk + 80)
+    for _r in 0..load64(blk + 16)
+        for p in 0..planes
+            bq_run_at(5, w, x + p * cols, nb, sums + 128 * nb * p)
+        mut acc := 0.0
+        for b in 0..nb
+            bp := w + 110 * b
+            d := rows_f16(bp + 108)
+            for i in 0..8
+                ga := 16 * b + 2 * i
+                sa := d * rows_q3k_scale(bp, 2 * i).to_float()
+                sb := d * rows_q3k_scale(bp, 2 * i + 1).to_float()
+                if planes == 1
+                    va := load64(sums + 8 * ga).to_float()
+                    vb := load64(sums + 8 * ga + 8).to_float()
+                    acc = acc + sa * (loadf(sxd + 8 * ga) * va + loadf(cxd + 8 * ga))
+                    acc = acc + sb * (loadf(sxd + 8 * ga + 8) * vb + loadf(cxd + 8 * ga + 8))
+                else
+                    mut ia := 0
+                    mut ib := 0
+                    mut m := 1
+                    for p in 0..3
+                        ia += m * load64(sums + 128 * nb * p + 8 * ga)
+                        ib += m * load64(sums + 128 * nb * p + 8 * ga + 8)
+                        m *= 256
+                    acc = acc
+                        + (sa * loadf(sxd + 8 * ga) * ia.to_float() + sb * loadf(sxd + 8 * ga + 8) * ib.to_float())
+        storef(out, acc)
+        out += 8
+        w += rb
+
+## `blk[16]` Q2_K rows from `blk[0]`, each by `bq_run_at` a plane (`sumi` and `summs` of `sums_q2_k`) and the fold of
+## `rows_q4_k`.
+fn rows4q2_def(blk int, planes int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    cols := load64(blk + 48)
+    rb := load64(blk + 56)
+    sums := load64(blk + 80)
+    for _r in 0..load64(blk + 16)
+        for p in 0..planes
+            bq_run_at(6, w, x + p * cols, nb, sums + 16 * nb * p)
+        mut acc := 0.0
+        for sb in 0..nb
+            mut si := 0
+            mut sm := 0
+            mut m := 1
+            for p in 0..planes
+                si += m * load64(sums + 16 * (nb * p + sb))
+                sm += m * load64(sums + 16 * (nb * p + sb) + 8)
+                m *= 256
+            bp := w + 84 * sb
+            acc = acc
+                + loadf(sxd + 8 * sb)
+                    * (rows_f16(bp + 80) * si.to_float() - rows_f16(bp + 82) * sm.to_float())
+        storef(out, acc)
+        out += 8
+        w += rb
+
+## Q2_K rows `r0..r1` against `k` (2 to 16) tokens of one plane in the lanes of `xt`, `(r1 - r0) * k` floats at the end of
+## `ys` (room made by the caller): the sums of `block_q2_k` (two a super-block and lane, `sumi` then `summs`) for a chunk of
+## rows into `rows_scratch`, then `vec_fold_q2kk` in token lanes, four a register. Nothing here allocates after `rows_room`.
+fn rows_q2_lanes(ys List[float], w str, wo int, xt str, sx List[float], nb int, r0 int, r1 int)
+    rows := r1 - r0
+    k := load64(list_addr(sx)) / nb
+    tw := load64(str_addr(xt)) / (256 * nb)
+    kp := (k + 3) / 4 * 4
+    step := (ROWS_CHUNK / (2 * tw * nb)).max(1).min(rows)
+    sxo := 128
+    oo := sxo + 8 * kp * nb
+    so := oo + 8 * kp * step
+    need := so + 16 * tw * nb * step
+    mut blk := rows_scratch(need)
+    if blk == 0
+        blk = alloc_raw(need, KIND_ATOMIC)
+    sa := load64(list_addr(sx) + 16)
+    for b in 0..nb
+        for t in 0..kp
+            store64(blk + sxo + 8 * (b * kp + t), if t < k then load64(sa + 8 * (b * k + t)) else 0)
+    store64(blk + 8, nb)
+    store64(blk + 24, 16 * tw)
+    store64(blk + 32, 8 * tw)
+    store64(blk + 48, 84 * nb)
+    store64(blk + 64, 16 * tw * nb)
+    store64(blk + 88, 8 * kp)
+    store64(blk + 96, kp / 4)
+    x := str_addr(xt) + 16
+    wp := str_addr(w) + 16 + wo
+    yq := list_addr(ys)
+    mut y := load64(yq + 16) + 8 * load64(yq)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        p := wp + 84 * nb * a
+        sums := blk + so
+        if kq_fast() == 1
+            kq_block(6, p, x, sums, nb, b - a, tw)
+        else
+            bmq_ref_k(6, p, x, sums, nb, b - a, tw)
+        store64(blk, sums)
+        store64(blk + 16, b - a)
+        store64(blk + 40, p)
+        store64(blk + 56, blk + sxo)
+        store64(blk + 80, blk + oo)
+        vec_fold_q2kk(blk)
+        for r in 0..b - a
+            for t in 0..k
+                store64(y + 8 * (r * k + t), load64(blk + oo + 8 * (r * kp + t)))
+        y += 8 * k * (b - a)
+        a = b
+    store64(yq, load64(yq) + rows * k)
+
+## The fold of `rows_q2_lanes` (this body is the definition the assembled kernels are checked against), `vec_fold_q4kk`'s
+## (rt/native/rows_q4kk.ail, whose words of `blk` it takes) for Q2_K's 84-byte super-blocks, `d` and `dmin` at bytes 80 and
+## 82: each row and lane `j < kp` adds its super-blocks in order as `acc = acc + sx * (d * sumi - dmin * summs)`.
+fn vec_fold_q2kk(blk int)
+    nb := load64(blk + 8)
+    gb := load64(blk + 24)
+    hb := load64(blk + 32)
+    sxd := load64(blk + 56)
+    kb := load64(blk + 88)
+    kp := 4 * load64(blk + 96)
+    for _r in 0..load64(blk + 16)
+        sums := load64(blk)
+        w := load64(blk + 40)
+        out := load64(blk + 80)
+        for j in 0..kp
+            mut acc := 0.0
+            for h in 0..nb
+                bp := w + 84 * h
+                at := sums + gb * h + 8 * j
+                acc = acc
+                    + loadf(sxd + kb * h + 8 * j)
+                        * (rows_f16(bp + 80) * load64(at).to_float() - rows_f16(bp + 82) * load64(at + hb).to_float())
+            storef(out + 8 * j, acc)
+        store64(blk, sums + load64(blk + 64))
+        store64(blk + 40, w + load64(blk + 48))
+        store64(blk + 80, out + kb)
