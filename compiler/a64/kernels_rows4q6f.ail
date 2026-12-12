@@ -6,15 +6,15 @@
 ## exactly. Per super-block: the four rows' sixteen `i8` scales are gathered a group's four rows together (`tbl` with the
 ## indices of `q6a_tidx`, widened to words) onto the stack, and `d * sx` made in single precision (`fcvtl` of the four rows'
 ## `d`, `fcvt` of `sx`, `fmul`). Per pair of groups each row's weights are put together as `rows4q6`'s are (`q6a_weights`),
-## dotted with the activations from the scratch's start, and `addp`, `addp`, `uzp1`, `uzp2` give each group its four rows
-## (lane `r` row `r`); `mla` adds `scale * v` into the integer sums of the super-block (below 2^28 in magnitude, exact).
+## dotted with the activations from the scratch's start, and `addp` twice a group gives each group its four rows (lane `r`
+## row `r`, `q6a_join`); `mla` adds `scale * v` into the integer sums of the super-block (below 2^28 in magnitude, exact).
 ## Then `scvtf`, `fmul` by `d * sx` and `fadd` into the rows' sums (single), widened to doubles (`fcvtl`, `fcvtl2`) at the
 ## end.
 ## x0 = blk, x1 to x4 the super-blocks of rows 0 to 3, x5 the super-block's activations, x6 its scratch, x8 its `sx`, x12 the
-## super-blocks left, x15 and x16 scratch. v0 to v3 the rows' pair sums, v12 and v13 the dot products, v14 to v17 a row's
-## weights and high bits, v18 and v19 the pair's scales, v20 and v21 the pair's activations (v20 to v23 the scale bytes
-## while they are gathered), v24 `d * sx`, v25 `sx`, v26 the 0x0f mask, v27 the 0x30 mask, v28 the super-block's integer sums,
-## v29 the rows' sums (callee-saved v8 to v15 are used: `kernel_keeps_d`). Stack: the scales (16 bytes a group) from 0, the
+## super-blocks left, x15 and x16 scratch. v0 to v7 the dot products (as `rows4q6_1`'s), v14 to v17 a row's weights and
+## high bits, v18 and v19 the pair's scales, v20 and v21 the pair's activations (v20 to v23 the scale bytes
+## while they are gathered), v24 `d * sx`, v25 `sx`, v26 the 0x33 mask, v28 the super-block's integer sums, v29 the rows'
+## sums (callee-saved v8 to v15 are used: `kernel_keeps_d`). Stack: the scales (16 bytes a group) from 0, the
 ## `tbl` indices at `Q6A_TIDX`.
 use codegen
 
@@ -99,21 +99,16 @@ fn gen_rows4q6f_kernel(mut a Asm)
     a.vzero(29)
     a.bind(sb)
     q6f_scales(mut a)
-    a.vmovi_0f(26)
-    a.lmovi16b(27, 48)
+    a.lmovi16b(26, 51)
     a.vzero(28)
     for t in 0..8
         a.ldp_q(20, 21, 5, 32 * t)
         for r in 0..4
             q6a_weights(mut a, r, t)
-            a.ldp_q(12, 13, 6, 32 * t)
-            a.lsdot(12, 14, 20)
-            a.lsdot(13, 15, 21)
-            a.vaddp4s(r, 12, 13)
-        a.vaddp4s(0, 0, 1)
-        a.vaddp4s(2, 2, 3)
-        a.q6a_uzp1(1, 0, 2)
-        a.q6a_uzp2(3, 0, 2)
+            a.ldp_q(r, 4 + r, 6, 32 * t)
+            a.lsdot(r, 14, 20)
+            a.lsdot(4 + r, 15, 21)
+        q6a_join(mut a)
         a.ldp_q(18, 19, SP, 32 * t)
         a.q6f_mla4s(28, 1, 18)
         a.q6f_mla4s(28, 3, 19)
