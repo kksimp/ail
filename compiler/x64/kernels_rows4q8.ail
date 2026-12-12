@@ -1,0 +1,118 @@
+## `rt.vec_rows4q8_1` and `rt.vec_rows4q8_1a` (type.bytes.33, ADR 1346): `rows_q8_0` for one token of one plane, four rows
+## side by side, the block sums and the fold in one kernel. The definition is `rows4q8_def` in
+## compiler/rt/native/rows_q8.ail (the words of the block are described there). Per block of 32 the activations are widened
+## to words once (`vpmovsxbw`) and each row's 32 weights, widened from memory, meet them by `vpmaddwd` and `vpdpwssd` (the
+## AVX2 form `_1a`: `vpmaddwd` twice and `vpaddd`), exact for every byte, -128 included. `vphaddd` gathers the four rows'
+## sums in one register (lane `r` row `r`), they are made doubles (exact), and the term `d * (sx * v + cx)` is formed with
+## separate `vmulpd` and `vaddpd` (the four rows' `d` by `vpinsrw` and `vcvtph2ps`, exact) and added to the accumulator.
+## Each row's chain is the scalar one, bit for bit.
+## rdi = blk, rsi the block of row 0 (r8, r9, r10 = rb, 2 rb, 3 rb), rcx the activations, r12 the blocks left, r14 and r15
+## `sx` and `cx`; ymm0 to ymm3 the rows' sums, ymm11 the accumulator, ymm12 and ymm13 the activations as words, ymm14
+## and ymm15 a row's weights.
+use codegen
+
+## How far ahead each row's weights are fetched, in bytes.
+Q8R_PF := 4096
+
+pub fn is_rows4q8_kernel(name str) bool
+    name == "rt.vec_rows4q8_ok" or name == "rt.vec_rows4q8_1" or name == "rt.vec_rows4q8_1a"
+
+pub fn gen_rows4q8_kernel(mut a Asm, name str)
+    if name == "rt.vec_rows4q8_ok"
+        rows4_yes(mut a)
+        return
+    rows4q8_kernel(mut a, name == "rt.vec_rows4q8_1")
+
+## `vpinsrw xmm, xmm, m16, imm`.
+fn Asm.q8r_pinsrw(mut self, dst int, m Mem, imm int)
+    self.vex_rm(1, 1, 0, 196, dst, dst, m, 1)
+    self.byte(imm)
+
+## `vcvtph2ps xmm, xmm`.
+fn Asm.q8r_cvtph2ps(mut self, dst int, src int)
+    self.vex_prefix_l(1, 2, 0, dst, 0, src, 0, 0)
+    self.byte(19)
+    self.modrm_reg(dst, src)
+
+fn rows4q8_kernel(mut a Asm, vnni bool)
+    for r in [RBX, F12, F14, F15]
+        a.push(r)
+    a.mov_rm(R8, at(RDI, 56))
+    a.mov_rr(R9, R8)
+    a.alu_rr("add", R9, R8)
+    a.mov_rr(R10, R9)
+    a.alu_rr("add", R10, R8)
+    a.mov_rm(RSI, at(RDI, 0))
+    quad := a.label()
+    blk := a.label()
+    a.bind(quad)
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(F14, at(RDI, 32))
+    a.mov_rm(F15, at(RDI, 72))
+    a.mov_rm(F12, at(RDI, 24))
+    a.vpd_rrr(87, 11, 11, 11)
+    a.mov_rr(R11, RSI)
+    a.alu_rr("add", R11, R10)
+    a.alu_rr("add", R11, R10)
+    a.alu_rr("add", R11, R9)
+    a.bind(blk)
+    # The next four rows' weights at the same block.
+    a.prefetch(at(R11, 0), 1)
+    a.prefetch(at_index(R11, R8, 1, 0), 1)
+    a.prefetch(at_index(R11, R9, 1, 0), 1)
+    a.prefetch(at_index(R11, R10, 1, 0), 1)
+    # The activations as words: the even bytes (`vpsllw` 8, `vpsraw` 8) and the odd ones (`vpsraw` 8).
+    a.vmovdqu_rm(1, 13, at(RCX, 0))
+    a.vpsllw_i(1, 12, 13, 8)
+    a.vpsraw_i(1, 12, 12, 8)
+    a.vpsraw_i(1, 13, 13, 8)
+    for r in 0..4
+        a.vmovdqu_rm(1, 14, q4r_row(r, 2))
+        a.vpsraw_i(1, 15, 14, 8)
+        a.vpsllw_i(1, 14, 14, 8)
+        a.vpsraw_i(1, 14, 14, 8)
+        a.vpmaddwd(1, r, 14, 12)
+        if vnni
+            a.vpdpwssd(1, r, 15, 13)
+        else
+            a.vpmaddwd(1, 15, 15, 13)
+            a.vpaddd(1, r, r, 15)
+    a.vphaddd(1, 0, 0, 1)
+    a.vphaddd(1, 2, 2, 3)
+    a.vphaddd(1, 0, 0, 2)
+    a.vextracti128_hi(1, 0)
+    a.vpaddd(0, 0, 0, 1)
+    a.vcvtdq2pd_y(0, 0)
+    # The four rows' `d`.
+    a.movzx16_rm(RAX, q4r_row(0, 0))
+    for r in 1..4
+        a.movzx16_rm(RDX, q4r_row(r, 0))
+        a.shift_ri("shl", RDX, 16 * r)
+        a.alu_rr("or", RAX, RDX)
+    a.vmovq_xr(2, RAX)
+    a.q8r_cvtph2ps(2, 2)
+    a.vcvtps2pd(2, 2)
+    a.vbroadcastsd_m(1, at(F14, 0))
+    a.vpd256_rrr("fmul", 0, 1, 0)
+    a.vbroadcastsd_m(1, at(F15, 0))
+    a.vpd256_rrr("fadd", 0, 0, 1)
+    a.vpd256_rrr("fmul", 0, 2, 0)
+    a.vpd256_rrr("fadd", 11, 11, 0)
+    a.alu_ri("add", RSI, 34)
+    a.alu_ri("add", R11, 34)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("add", F14, 8)
+    a.alu_ri("add", F15, 8)
+    a.alu_ri("sub", F12, 1)
+    a.jcc(CC_NE, blk)
+    a.mov_rm(RAX, at(RDI, 40))
+    a.vmovupd_mr(at(RAX, 0), 11)
+    a.alu_ri("add", RAX, 32)
+    a.mov_mr(at(RDI, 40), RAX)
+    a.alu_rr("add", RSI, R10)
+    a.alu_mi("sub", at(RDI, 16), 1)
+    a.jcc(CC_NE, quad)
+    a.vzeroupper()
+    for r in [F15, F14, F12, RBX]
+        a.pop(r)
+    a.ret()
