@@ -10,31 +10,18 @@
 ## super-block, r11 the row's sums, r8 the rows left, rax scratch. Frame: the row's weights (256 bytes), the negated sums (64
 ## bytes a group), then the bytes of a row of weights (1280) and the super-blocks left (1288). ymm0 and ymm1 scratch, ymm2
 ## and ymm3 a group's sums, ymm4 a broadcast quad, ymm6 `s`, ymm7 `d`, ymm8 to ymm11 the row's sums (callee-saved:
-## `kernel_keeps_xmm`), ymm13 = 32 bytes, ymm14 = 48 bytes, ymm15 = 15 bytes. The `_a2` form (`rt.vec_rq6k_a2`, x86-64
-## without VNNI, `Asm.novnni`) takes each `vpdpbusd` as `vpmaddubsw` into ymm12, `vpmaddwd` against the words of 1 at rsp +
-## 1312 and `vpaddd` (`dpbusd_k`): the weights (0 to 63) and the constant 32 are below 128, so no pair saturates and the
-## sums are the same integers.
+## `kernel_keeps_xmm`), ymm13 = 32 bytes, ymm14 = 48 bytes, ymm15 = 15 bytes.
+## `rt.vec_rq6k_a2` is the same kernel for x86-64 CPUs with AVX2 and no VNNI (`Asm.novnni`, kksimp/ail#2370): each
+## `vpdpbusd` becomes `vpmaddubsw`, and two of those (the products of two quads) are added as words (`vpaddw`) before one
+## `vpmaddwd` against words of 1 (ymm12) and `vpaddd`. The unsigned bytes are the 6-bit weights or 32, so a word holds at most
+## two pairs of 63 * 128 (or four of 32 * 128), never past 16 bits: the sums, and so the doubles, are those of `vpdpbusd`.
 use codegen
-
-## The frame: as described above, then the row's sixteen `s = d * scale` as doubles at `RQ6K_S` (`rq6k_scales`).
-RQ6K_S := 1344
-RQ6K_FRAME := 1472
-
-## The row's sixteen `s = d * scale` (`d` in the low double of ymm7) at rsp + `RQ6K_S`: four `i8` scales at a time sign-extended
-## (`vpmovsxbd`), made doubles (`vcvtdq2pd`, exact) and multiplied by `d` (`vmulpd`), the product the scalar `vmulsd` gives.
-fn rq6k_scales(mut a Asm)
-    a.vbroadcastsd(7, 7)
-    for i in 0..4
-        a.vint_rm(0, 2, 33, 0, 0, at(R10, 192 + 4 * i))
-        a.vcvtdq2pd_y(0, 0)
-        a.vpd256_rrr("fmul", 0, 7, 0)
-        a.vmovupd_mr(at(RSP, RQ6K_S + 32 * i), 0)
 
 fn is_rq6k_kernel(name str) bool
     name == "rt.vec_rq6k"
 
 fn gen_rq6k_kernel(mut a Asm)
-    a.alu_ri("sub", RSP, RQ6K_FRAME)
+    a.alu_ri("sub", RSP, 1344)
     a.mov_rm(RAX, at(RDI, 8))
     a.mov_mr(at(RSP, 1288), RAX)
     a.imul_rri(RAX, RAX, 210)
@@ -50,9 +37,8 @@ fn gen_rq6k_kernel(mut a Asm)
     a.vpbroadcastq(13, 13)
     if a.novnni
         a.mov_ri(RAX, 281479271743489)
-        a.vmovq_xr(0, RAX)
-        a.vpbroadcastq(0, 0)
-        a.vmovdqu_mr(1, at(RSP, 1312), 0)
+        a.vmovq_xr(12, RAX)
+        a.vpbroadcastq(12, 12)
     a.mov_rm(RSI, at(RDI, 24))
     a.mov_rm(RDX, at(RDI, 32))
     a.mov_rm(RCX, at(RDI, 40))
@@ -74,24 +60,28 @@ fn rq6k_group(mut a Asm, l int, nch int, tw int, g int)
     for tc in 0..nch
         a.vmovdqu_rm(l, 2 + tc, at(RSP, 256 + 64 * g + 32 * tc))
     if a.novnni
-        # Two quads' `vpmaddubsw` added in words before one `vpmaddwd` by ones: a pair is at most 63 * 128 * 2 = 16128,
-        # two of them 32256, so no word saturates and the sums are the same integers.
         for kp in 0..2
-            a.vpbroadcastd_m(l, 4, at(RSP, 4 * (4 * g + 2 * kp)))
-            a.vpbroadcastd_m(l, 5, at(RSP, 4 * (4 * g + 2 * kp + 1)))
+            k := 4 * g + 2 * kp
+            a.vpbroadcastd_m(l, 4, at(RSP, 4 * k))
+            a.vpbroadcastd_m(l, 5, at(RSP, 4 * (k + 1)))
             for tc in 0..nch
-                a.vpmaddubsw_m(l, 12, 4, at(RSI, (4 * g + 2 * kp) * tw * 4 + 32 * tc))
-                a.vpmaddubsw_m(l, 1, 5, at(RSI, (4 * g + 2 * kp + 1) * tw * 4 + 32 * tc))
-                a.vpaddw(l, 12, 12, 1)
-                a.vpmaddwd_m(l, 12, 12, at(RSP, 1312))
-                a.vpaddd(l, 2 + tc, 2 + tc, 12)
+                a.vpmaddubsw_m(l, 0, 4, at(RSI, k * tw * 4 + 32 * tc))
+                a.vpmaddubsw_m(l, 1, 5, at(RSI, (k + 1) * tw * 4 + 32 * tc))
+                a.vpaddw(l, 0, 0, 1)
+                a.vpmaddwd(l, 0, 0, 12)
+                a.vpaddd(l, 2 + tc, 2 + tc, 0)
     else
         for k in 0..4
             a.vpbroadcastd_m(l, 4, at(RSP, 4 * (4 * g + k)))
             for tc in 0..nch
-                a.dpbusd_k(l, 2 + tc, 4, at(RSI, (4 * g + k) * tw * 4 + 32 * tc), 12, at(RSP, 1312))
-    # `s = d * scale` of the group, made for the row by `rq6k_scales`.
-    a.vbroadcastsd_m(6, at(RSP, RQ6K_S + 8 * g))
+                a.vpdpbusd_m(l, 2 + tc, 4, at(RSI, (4 * g + k) * tw * 4 + 32 * tc))
+    a.movzx8_rm(RAX, at(R10, 192 + g))
+    a.shift_ri("shl", RAX, 56)
+    a.shift_ri("sar", RAX, 56)
+    a.vpd_rrr(87, 6, 6, 6)
+    a.vcvtsi2sd(6, RAX)
+    a.vsd_rrr("fmul", 6, 7, 6)
+    a.vbroadcastsd(6, 6)
     for tc in 0..nch
         for half in 0..(if l == 1 then 2 else 1)
             q := 2 * tc + half
@@ -113,9 +103,19 @@ fn rq6k_body(mut a Asm, l int, nch int, tw int)
     a.bind(sb)
     for g in 0..16
         for tc in 0..nch
-            a.vpxor(l, 0, 0, 0)
-            for k in 0..4
-                a.dpbusd_k(l, 0, 13, at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc), 12, at(RSP, 1312))
+            if a.novnni
+                for k in 0..4
+                    m := at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc)
+                    if k == 0
+                        a.vpmaddubsw_m(l, 0, 13, m)
+                    else
+                        a.vpmaddubsw_m(l, 1, 13, m)
+                        a.vpaddw(l, 0, 0, 1)
+                a.vpmaddwd(l, 0, 0, 12)
+            else
+                a.vpxor(l, 0, 0, 0)
+                for k in 0..4
+                    a.vpdpbusd_m(l, 0, 13, at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc))
             a.vpxor(l, 1, 1, 1)
             a.vpsubd(l, 0, 1, 0)
             a.vmovdqu_mr(l, at(RSP, 256 + 64 * g + 32 * tc), 0)
@@ -130,7 +130,6 @@ fn rq6k_body(mut a Asm, l int, nch int, tw int)
     a.vmovd_xr(7, RAX)
     a.vcvtph2ps_y(7, 7)
     a.vcvtps2pd(7, 7)
-    rq6k_scales(mut a)
     for g in 0..16
         rq6k_group(mut a, l, nch, tw, g)
     for q in 0..nacc
@@ -145,6 +144,6 @@ fn rq6k_body(mut a Asm, l int, nch int, tw int)
     a.alu_ri("add", RCX, 128 * tw)
     a.alu_mi("sub", at(RSP, 1288), 1)
     a.jcc(CC_NE, sb)
-    a.alu_ri("add", RSP, RQ6K_FRAME)
+    a.alu_ri("add", RSP, 1344)
     a.vzeroupper()
     a.ret()
