@@ -79,6 +79,9 @@ GI_LIVE_MIN := 4194304
 ## Entries a thread takes from the shared stack at a time, and the work an
 ## idle worker does before it looks at the task list again.
 GI_TAKE := 256
+## A thread's stack with this many entries hands half to the shared one
+## while that is empty, so idle workers and paying threads find work.
+GI_SHARE := 32
 GI_HELP_WORK := 262144
 
 ## Whether the mark of a low-pause collection is running.
@@ -345,6 +348,63 @@ fn gc_inc_black(p int, zero int)
         if zero == 0 and gc_inc_stale_kind(h.bit_and(255))
             zero_words(p, (h.shr(16) + 7) / 8 * 8)
 
+## With threads, while a low-pause mark runs: a block of at most `MID_MAX`
+## bytes from this thread's black cache, born marked, with no lock; 0 when the
+## locked path must serve it (a limit check is due, or the mark ended during the
+## refill). The black caches are the `MAXW + 1` slots past the threads' own
+## (`tb_init`); the inline fast paths read only the own ones, which stay empty
+## while marking, so every block a black cache hands out is marked here.
+## `tb_flush` empties both at the start and the finish of a mark, so a block not
+## yet handed out is never left marked.
+fn gc_inc_alloc(n int, kind int, zero int, leaf int) int
+    if load64(global(LIM_TICK)) != 0
+        return 0
+    idx := class_of((n + 23) / 16 * 16) + leaf
+    csz := class_size(idx)
+    m := heap_state()
+    t := heap_tb(m) + (MAXW + 1) * TB_SIZE
+    s := t + 8 * idx
+    if not tb_ready(s, csz)
+        lock(global(ALLOC_LOCK))
+        atomic_store(global(ALLOC_OWNER), thread_id())
+        # Word 0 (no class uses it) tells `tb_flush` this cache holds blocks.
+        store64(t, 1)
+        # A refill counts its bytes, which can end the mark and empty the cache.
+        while hs(H_MARKING) != 0 and not tb_ready(s, csz)
+            tb_refill(m, s, idx, csz)
+        atomic_store(global(ALLOC_OWNER), 0)
+        unlock(global(ALLOC_LOCK))
+        if hs(H_MARKING) == 0
+            return 0
+    # A block born marked is never scanned, so a stale word in it would point
+    # at a block the sweep frees (`gc_inc_black`): those kinds are zeroed too.
+    zw := zero != 0 or gc_inc_stale_kind(kind)
+    mut b := load64(s + 8 * H_HEADS)
+    if b != 0
+        store64(s + 8 * H_HEADS, load64(b + 8))
+        if zw
+            zero_words(b + 8, csz - 8)
+    else
+        b = load64(s + 8 * H_BUMP)
+        store64(s + 8 * H_BUMP, b + csz)
+        if zw and load64(s + 8 * H_DIRTY) != 0
+            zero_words(b + 8, csz - 8)
+    base := hs(H_BASE)
+    pi := (b - base) / PAGE
+    if leaf != 0
+        # A leaf page: the mark is a byte of the side map (mem.gc.7).
+        store64(b, kind + n * 65536)
+        store8(hs(H_LMAP) + pi * LMAP_STRIDE + (b - base - pi * PAGE) / csz, 1)
+        store8(hs(H_PMARK) + pi, 1)
+    else
+        store64(b, kind + n * 65536 + 256)
+        # The sweep reads only the pages marked here (`gc_find`); a mid-size
+        # span is marked at its first page.
+        e := load64(hs(H_PAGES) + 8 * pi)
+        first := if e.bit_and(255) == 5 then e.shr(8) else pi
+        store8(hs(H_PMARK) + first, 1)
+    b + 8
+
 ## Whether a block of `kind` is scanned word by word, so that a stale word in it
 ## counts: not text, bytes, scalar elements, or a list's elements (scanned only up
 ## to the list's length).
@@ -437,10 +497,38 @@ fn gc_inc_find(w int) int
 ## with a compare-and-swap, so a header the allocator writes at the same
 ## moment is never overwritten, and a full stack hands half to the shared one.
 fn gc_inc_mark_cas(c int, w int)
-    bs := gc_inc_find(w)
-    if bs == 0
-        return
-    mut h := load64(bs)
+    # `gc_inc_find`'s common cases, a page of one small class or of leaf
+    # blocks, are done here: a mark costs a call less (`w` lies in the heap).
+    base := hs(H_BASE)
+    pi := (w - base) / PAGE
+    t := load64(hs(H_PAGES) + 8 * pi)
+    tag := t.bit_and(255)
+    mut bs := 0
+    mut h := 0
+    if tag == 1 or tag == 6
+        pb := base + pi * PAGE
+        csz := t.shr(16).bit_and(65535)
+        k := ((w - pb) * t.shr(32)).shr(32)
+        bs = pb + k * csz
+        if bs + csz > pb + PAGE
+            return
+        idx := t.shr(8).bit_and(255)
+        b := hs(H_BUMP + idx)
+        if b >= pb and bs >= b and bs < hs(H_BEND + idx)
+            return
+        store8(hs(H_PMARK) + pi, 1)
+        if tag == 6
+            # A leaf page: the mark is a byte of the side map (mem.gc.7).
+            store8(hs(H_LMAP) + pi * LMAP_STRIDE + k, 1)
+            return
+        h = load64(bs)
+        if h.shr(16) + 8 > csz
+            return
+    else
+        bs = gc_inc_find(w)
+        if bs == 0
+            return
+        h = load64(bs)
     while h.bit_and(255) != 0 and h.bit_and(256) == 0
         old := atomic_cas(bs, h, h.bit_or(256))
         if old == h
@@ -492,11 +580,13 @@ fn gc_inc_work(c int, budget int) int
             bs = gc_find(from)
         to := bs + 8 + load64(bs).shr(16) / 8 * 8
         mut upto := to
-        lim := gc_inc_chunk(budget - done)
-        if to - from > lim
-            upto = from + lim
-            store64(load64(c) + 8 * top, upto + 1)
-            top += 1
+        # Most objects are smaller than any chunk.
+        if to - from > GI_CHUNK_MIN
+            lim := gc_inc_chunk(budget - done)
+            if to - from > lim
+                upto = from + lim
+                store64(load64(c) + 8 * top, upto + 1)
+                top += 1
         store64(c + 16, top)
         base := hs(H_BASE)
         hi := hs(H_TOP)
@@ -508,7 +598,7 @@ fn gc_inc_work(c int, budget int) int
                 done += GI_PTR
             p += 8
         done += upto - from + 8
-        if load64(c + 16) >= GCP_SHARE and atomic_load(g + 16) == 0
+        if load64(c + 16) >= GI_SHARE and atomic_load(g + 16) == 0
             gc_par_spill(c)
     done
 
