@@ -7,7 +7,8 @@
 ## sums in one register (lane `r` row `r`), they are made doubles (exact), and the term `d * (sx * v + cx)` is formed with
 ## separate `vmulpd` and `vaddpd` (the four rows' `d` by `vpinsrw` and `vcvtph2ps`, exact) and added to the accumulator.
 ## Each row's chain is the scalar one, bit for bit. `rt.vec_rows4q8_q5`, `rt.vec_rows4q8_nl` and their AVX2 forms (`_q5a`,
-## `_nla`) are the same loop over Q5_0 and IQ4_NL blocks (22 and 18 bytes), each row's weights made in ymm14 by
+## `_nla`) and `rt.vec_rows4q8_q4` (`_q4a`, Q4_0: the nibble less 8 by the same table lookup) are the same loop over
+## Q5_0, IQ4_NL and Q4_0 blocks (22, 18 and 18 bytes), each row's weights made in ymm14 by
 ## `q8x_weights` (definitions in compiler/rt/native/rows_qx.ail).
 ## rdi = blk, rsi the block of row 0 (r8, r9, r10 = rb, 2 rb, 3 rb), rcx the activations, r12 the blocks left, r14 and r15
 ## `sx` and `cx`, r11 the rows two quads ahead (prefetched); ymm0 to ymm3 the rows' sums, ymm10 0x80 bytes, ymm11 the
@@ -25,6 +26,8 @@ pub fn is_rows4q8_kernel(name str) bool
         or name == "rt.vec_rows4q8_q5a"
         or name == "rt.vec_rows4q8_nl"
         or name == "rt.vec_rows4q8_nla"
+        or name == "rt.vec_rows4q8_q4"
+        or name == "rt.vec_rows4q8_q4a"
         or name == "rt.vec_rows4q8_xs"
         or name == "rt.vec_rows4q8_xsa"
         or name == "rt.vec_fold_q8kk"
@@ -39,7 +42,8 @@ pub fn gen_rows4q8_kernel(mut a Asm, name str)
     vnni := not name.ends_with("a")
     q5 := name.starts_with("rt.vec_rows4q8_q5")
     nl := name.starts_with("rt.vec_rows4q8_nl")
-    kind := if q5 then 7 elif nl then 9 elif name.starts_with("rt.vec_rows4q8_xs") then 10 else 1
+    q4 := name.starts_with("rt.vec_rows4q8_q4")
+    kind := if q5 then 7 elif nl then 9 elif q4 then 0 elif name.starts_with("rt.vec_rows4q8_xs") then 10 else 1
     rows4q8_kernel(mut a, vnni, kind)
 
 ## `vpinsrw xmm, xmm, m16, imm`.
@@ -54,7 +58,7 @@ fn Asm.q8r_cvtph2ps(mut self, dst int, src int)
     self.modrm_reg(dst, src)
 
 fn rows4q8_kernel(mut a Asm, vnni bool, kind int)
-    bs := if kind == 7 then 22 elif kind == 9 then 18 elif kind == 10 then 136 else 34
+    bs := if kind == 7 then 22 elif kind == 9 or kind == 0 then 18 elif kind == 10 then 136 else 34
     for r in [RBX, F12, F14, F15]
         a.push(r)
     a.mov_rm(R8, at(RDI, 56))
@@ -208,15 +212,25 @@ fn q8r_block(mut a Asm, vnni bool, kind int, k int)
     a.vpd256_rrr("fmul", 0, 2, 0)
     a.vpd256_rrr("fadd", 11, 11, 0)
 
-## Q5_0's and IQ4_NL's constants for `q8x_weights`: ymm4 15 in every byte, ymm5 the shift counts (0 in the low lane, 4 in
-## the high), ymm6 the table `kvalues_iq4nl` (IQ4_NL) or the index `i / 8` of byte `i` (Q5_0), ymm7 the bits `1 << (i %
-## 8)` and ymm8 16 in every byte (Q5_0).
+## Q5_0's, IQ4_NL's and Q4_0's constants for `q8x_weights`: ymm4 15 in every byte, ymm5 the shift counts (0 in the low
+## lane, 4 in the high), ymm6 the table `kvalues_iq4nl` (IQ4_NL), the nibble less 8 (Q4_0) or the index `i / 8` of byte
+## `i` (Q5_0), ymm7 the bits `1 << (i % 8)` and ymm8 16 in every byte (Q5_0).
 fn q8x_consts(mut a Asm, kind int)
     qmoe_splat(mut a, 4, 1085102592571150095)
     a.alu_ri("sub", RSP, 32)
     qmoe_quads(mut a, 5, 0, 0, 17179869188, 17179869188)
     if kind == 7
         qmoe_quads(mut a, 6, 0, 72340172838076673, 144680345676153346, 217020518514230019)
+    elif kind == 0
+        # Q4_0's nibble less 8: -8 to 7.
+        qmoe_quads(
+            mut a,
+            6,
+            -283686952306184,
+            506097522914230528,
+            -283686952306184,
+            506097522914230528,
+        )
     else
         lo := -654466911485192063
         hi := 8167635493787864321
