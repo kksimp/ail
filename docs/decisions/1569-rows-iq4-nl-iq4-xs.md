@@ -60,3 +60,18 @@ MXFP4 821 us, IQ4_NL 765 us, IQ4_XS 1,029 us a matrix.
 - **The offset form of MXFP4 (`kvalues + 127`, unsigned).** Pairs of 240 * 128 saturate `vpmaddubsw`.
 - **Reading IQ4_XS as eight IQ4_NL blocks with converted scales at load.** It needs a second copy of the weights, which
   is what the mixture-of-experts files cannot afford.
+
+## Amendment 2026-12-12: one Q4_0 token in the same fused kernels
+
+Decided by: AI (delegated, ADR 0076). One token of one plane of `rows_q4_0` (type.bytes.33) now takes `rows_qx_one`
+too: `rt.vec_rows4q8_q4` (x86-64 AVX-VNNI, `_q4a` AVX2; ARM64 `sdot`) is IQ4_NL's loop with the table `-8 .. 7`, so a
+Q4_0 weight, its nibble less 8, is one table lookup; the half at the block's start, four rows at a time, the one to three
+rows left by the two-step path, the fold `acc = acc + d * (sx * v + cx)` as before, so the bits stay. Before, one Q4_0
+token ran `sums` and a separate fold (or `rows_u4i8`), about 40% of llama.cpp's speed at one thread.
+
+Measured (cloud x86-64, ail-llm 1.5B Q4_0, `--act 8`, ail-llm calling `rows_q4_0` for one plane as it does for Q8_0):
+decode 4.4 to 10.4-10.8 tokens/s at 1 thread (llama.cpp 10.5) and 11.3 to 31-32 at 4 (llama.cpp 35.6). `bytes_rows`,
+`bytes_rows_qx`, `bytes_rows_q8`, `kernel_keeps_floats` and `kernel_sums_defined` give the same results with AVX-VNNI,
+with AVX2 (`AIL_VNNI=0`) and on ARM64 under qemu; with the table changed on purpose one case differs on each.
+
+Rejected: a `vpsubb` of 8 after the nibbles: one more instruction where the lookup already exists for IQ4_NL.

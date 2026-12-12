@@ -204,12 +204,12 @@ fn vec_fold_xs1(blk int)
         yo += 8
         sb += 136
 
-## One Q5_0, IQ4_NL or IQ4_XS token of one plane (from `rows_q`, where the fused Q8_0 kernels run): the groups of four rows in the
-## fused Q8_0 kernels with the block's weights made in place (`rt.vec_rows4q8_q5`, `_nl`, `_xs` and their AVX2
-## forms; compiler/x64/kernels_rows4q8.ail, compiler/a64/kernels_rows4q8.ail), the one to three rows left by `rows_q`'s
-## two-step path. All fold as `acc = acc + d * (sx * v + cx)` with the block's scale `d` (`rows_q_scale`: the half, or
-## for IQ4_XS the super-block's half times `ls - 32`, exact) and the exact sum `v`, so the bits
-## are those of the two-step path. The words of `blk` are `rows_q8_one`'s (rt/native/rows_q8.ail).
+## One Q4_0, Q5_0, IQ4_NL or IQ4_XS token of one plane (from `rows_q`, where the fused Q8_0 kernels run): the groups of
+## four rows in the fused Q8_0 kernels with the block's weights made in place (`rt.vec_rows4q8_q4`, `_q5`, `_nl`, `_xs`
+## and their AVX2 forms; compiler/x64/kernels_rows4q8.ail, compiler/a64/kernels_rows4q8.ail), the one to three rows left
+## by `rows_q`'s two-step path. All fold as `acc = acc + d * (sx * v + cx)` with the block's scale `d` (`rows_q_scale`:
+## the half, or for IQ4_XS the super-block's half times `ls - 32`, exact) and the exact sum `v`, so the bits are those
+## of the two-step path. The words of `blk` are `rows_q8_one`'s (rt/native/rows_q8.ail).
 fn rows_qx_one(
     kind int,
     ys List[float],
@@ -237,7 +237,11 @@ fn rows_qx_one(
     store64(blk + 56, rb)
     store64(blk + 72, load64(list_addr(cx) + 16))
     a2 := rows4_a2()
-    if kind == 7 and a2
+    if kind == 0 and a2
+        vec_rows4q8_q4a(blk)
+    elif kind == 0
+        vec_rows4q8_q4(blk)
+    elif kind == 7 and a2
         vec_rows4q8_q5a(blk)
     elif kind == 7
         vec_rows4q8_q5(blk)
@@ -253,8 +257,15 @@ fn rows_qx_one(
     if r0 + 4 * quads < r1
         rows_q(kind, ys, w, wo, xt, sx, cx, nb, (r0 + 4 * quads).shl(32).bit_or(r1))
 
-## `rt.vec_rows4q8_q5`, `_q5a`, `_nl`, `_nla`, `_xs` and `_xsa(blk)`: `blk[16]` groups of four rows of Q5_0 (22 bytes a
-## block), IQ4_NL (18) or IQ4_XS (136 a super-block of 8), one row at a time. These bodies are the definitions.
+## `rt.vec_rows4q8_q4`, `_q4a`, `_q5`, `_q5a`, `_nl`, `_nla`, `_xs` and `_xsa(blk)`: `blk[16]` groups of four rows of
+## Q4_0 (18 bytes a block, the nibble less 8), Q5_0 (22), IQ4_NL (18) or IQ4_XS (136 a super-block of 8), one row at a
+## time. These bodies are the definitions.
+fn vec_rows4q8_q4(blk int)
+    rows4qx_def(0, blk)
+
+fn vec_rows4q8_q4a(blk int)
+    rows4qx_def(0, blk)
+
 fn vec_rows4q8_q5(blk int)
     rows4qx_def(7, blk)
 
@@ -287,7 +298,13 @@ fn rows4qx_def(kind int, blk int)
         for b in 0..nb
             mut v := 0
             for j in 0..32
-                q := if kind == 7 then bq_moe_w(7, w + st * b, j) else bq_iq4_w(kind, w, b, j)
+                mut q := 0
+                if kind == 0
+                    q = ((load8(w + st * b + 2 + j % 16) >> (4 * (j / 16))) & 15) - 8
+                elif kind == 7
+                    q = bq_moe_w(7, w + st * b, j)
+                else
+                    q = bq_iq4_w(kind, w, b, j)
                 v += q * rows_q8_i8(load8(x + 32 * b + j))
             acc = acc
                 + rows_f16(w + st * b) * (loadf(sxd + 8 * b) * v.to_float() + loadf(cxd + 8 * b))
