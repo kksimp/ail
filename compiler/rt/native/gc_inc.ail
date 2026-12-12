@@ -51,26 +51,40 @@ H_INSL := 299
 ## The work of the running mark (all threads) and of the last one.
 H_IWORK := 444
 H_IWLAST := 445
+## Threads in a mark slice now (`gc_inc_timed`): work they took from a stack
+## may not be queued anywhere yet, so the mark is not idle.
+H_IBUSY := 449
 
 GI_TIMED := 16
-## The least and most work of one slice: under 0.5 ms on a 2020s core.
+## The least and most work of one slice. A pointer followed is mostly a cache
+## miss, so the most is a few hundred microseconds on a 2020s core; a smaller
+## most lets the debt outrun the payments, and the mark then ends in a long
+## stop at `H_IHARD`.
 GI_SLICE_MIN := 16384
-GI_SLICE_MAX := 131072
+GI_SLICE_MAX := 65536
 ## The work a word that points into the heap costs, in bytes scanned: the
 ## lookup is mostly a cache miss.
 GI_PTR := 48
 ## Batches of owed pages a low-pause build sweeps before the heap grows.
 GI_GROW := 4
-## The most bytes of one object scanned at a time.
+## The most and the least bytes of one object scanned at a time.
 GI_CHUNK := 16384
-## Allocated bytes between two steps of the paced sweep.
-GI_PACE := 1048576
+GI_CHUNK_MIN := 512
+## Allocated bytes between two steps of the paced sweep: one step sweeps
+## about a batch of pages, not a hundred; a smaller step costs p99 with
+## threads (a slow path per step) and gains little on the worst request.
+GI_PACE := 131072
 ## The live bytes assumed before the first collection measured any.
 GI_LIVE_MIN := 4194304
 ## Entries a thread takes from the shared stack at a time, and the work an
 ## idle worker does before it looks at the task list again.
 GI_TAKE := 256
+## A thread's stack with this many entries hands half to the shared one
+## while that is empty, so idle workers and paying threads find work.
+GI_SHARE := 32
 GI_HELP_WORK := 262144
+## Looks an idle worker takes for mark work before it sleeps (`gc_inc_wait_others`).
+GI_WAIT_LOOKS := 16
 
 ## Whether the mark of a low-pause collection is running.
 fn gc_inc_marking() bool
@@ -96,17 +110,20 @@ fn gc_inc_after_sweep()
     hset(H_IPACE, hs(H_ALLOCD) + GI_PACE)
     hset(H_FASTLIM, gc_inc_fastlim())
 
-## A pacing step (`heap_account`, the lock held): sweep the share of the pages
-## owed that this step's `GI_PACE` bytes pay for, so the sweep ends by about
-## four fifths of the goal.
+## A pacing step (`heap_account`, the lock held), at least `GI_PACE` bytes
+## after the last: sweep the share of the pages owed that the bytes since then
+## pay for, so the sweep ends by about four fifths of the goal.
 fn gc_inc_pace(a int)
     if a < hs(H_IPACE)
         return
     goal := hs(H_THRESH).max(GI_PACE)
-    want := hs(H_SWTOP) * GI_PACE / goal * 5 / 4 + 1
+    # The bytes since the last step: with threads they come a cache refill at a
+    # time, often more than `GI_PACE` at once.
+    paid := a - (hs(H_IPACE) - GI_PACE)
+    want := hs(H_SWTOP) * paid * 5 / (goal * 4) + 1
     stop := hs(H_SWCUR) + want
     while hs(H_SWTOP) != 0 and hs(H_SWCUR) < stop
-        gc_lazy_pay()
+        gc_lazy_pay_n((stop - hs(H_SWCUR)).min(SW_BATCH))
     hset(H_IPACE, a + GI_PACE)
     hset(H_FASTLIM, gc_inc_fastlim())
 
@@ -185,6 +202,31 @@ fn gc_inc_finish()
     gc_stop_world()
     hg_begin()
     hset(HG_T0, t0)
+    gc_inc_finish_stopped()
+
+## No thread was seen with mark work (`gc_inc_end`): stop and look again. That
+## look runs while the threads move entries between stacks, so work can turn
+## up again, up to a whole heap's worth just after the start: the stop marks at
+## most one slice, and when work is still left it lets the threads go on
+## marking. True when the mark ended.
+fn gc_inc_try_end() bool
+    t0 := hg_now()
+    gc_stop_world()
+    hset(HG_T0, t0)
+    gc_inc_take_all()
+    atomic_add(heap_state() + 8 * H_IWORK, gc_inc_drain(GI_SLICE_MAX))
+    if load64(gc_stack() + 16) != 0
+        hg_pause_part()
+        gc_start_world()
+        gc_inc_wake_helpers()
+        return false
+    hg_begin()
+    hset(HG_T0, t0)
+    gc_inc_finish_stopped()
+    true
+
+## The rest of the finish, the world stopped.
+fn gc_inc_finish_stopped()
     tb_flush()
     gc_inc_take_all()
     mut work := hs(H_IWORK)
@@ -235,7 +277,11 @@ fn gc_inc_timed(c int, budget int) int
     m := heap_state()
     n := atomic_add(m + 8 * H_INSL, 1)
     t0 := if n % GI_TIMED == 0 then hg_now() else 0
+    if c != 0
+        atomic_add(m + 8 * H_IBUSY, 1)
     done := if c == 0 then gc_inc_drain(budget) else gc_inc_work(c, budget)
+    if c != 0
+        atomic_add(m + 8 * H_IBUSY, -1)
     if t0 != 0
         atomic_add(m + 8 * HG_GC, (hg_now() - t0).max(0) * GI_TIMED)
     atomic_add(m + 8 * H_IWORK, done)
@@ -260,14 +306,22 @@ fn gc_inc_drain(budget int) int
             bs = gc_find(from)
         to := bs + 8 + load64(bs).shr(16) / 8 * 8
         mut upto := to
-        if to - from > GI_CHUNK
-            upto = from + GI_CHUNK
+        lim := gc_inc_chunk(budget - done)
+        if to - from > lim
+            upto = from + lim
             store64(load64(c) + 8 * top, upto + 1)
             top += 1
         store64(c + 16, top)
         done += gc_inc_scan(c, from, upto) * GI_PTR + upto - from + 8
         top = load64(c + 16)
     done
+
+## The most bytes of one object to scan with `left` units of the slice's
+## budget left: a word that points into the heap costs `GI_PTR` + 8 units, so
+## a chunk of pointers stays within the budget (one slice of a large list of
+## objects took 7 times its budget, a millisecond, when it scanned 16 KB).
+fn gc_inc_chunk(left int) int
+    (left / (GI_PTR + 8) * 8).max(GI_CHUNK_MIN).min(GI_CHUNK)
 
 ## `gc_scan_in` that counts the words inside the heap.
 fn gc_inc_scan(c int, from int, to int) int
@@ -300,6 +354,63 @@ fn gc_inc_black(p int, zero int)
         # block the sweep frees. The words that can hold pointers are cleared.
         if zero == 0 and gc_inc_stale_kind(h.bit_and(255))
             zero_words(p, (h.shr(16) + 7) / 8 * 8)
+
+## With threads, while a low-pause mark runs: a block of at most `MID_MAX`
+## bytes from this thread's black cache, born marked, with no lock; 0 when the
+## locked path must serve it (a limit check is due, or the mark ended during the
+## refill). The black caches are the `MAXW + 1` slots past the threads' own
+## (`tb_init`); the inline fast paths read only the own ones, which stay empty
+## while marking, so every block a black cache hands out is marked here.
+## `tb_flush` empties both at the start and the finish of a mark, so a block not
+## yet handed out is never left marked.
+fn gc_inc_alloc(n int, kind int, zero int, leaf int) int
+    if load64(global(LIM_TICK)) != 0
+        return 0
+    idx := class_of((n + 23) / 16 * 16) + leaf
+    csz := class_size(idx)
+    m := heap_state()
+    t := heap_tb(m) + (MAXW + 1) * TB_SIZE
+    s := t + 8 * idx
+    if not tb_ready(s, csz)
+        lock(global(ALLOC_LOCK))
+        atomic_store(global(ALLOC_OWNER), thread_id())
+        # Word 0 (no class uses it) tells `tb_flush` this cache holds blocks.
+        store64(t, 1)
+        # A refill counts its bytes, which can end the mark and empty the cache.
+        while hs(H_MARKING) != 0 and not tb_ready(s, csz)
+            tb_refill(m, s, idx, csz)
+        atomic_store(global(ALLOC_OWNER), 0)
+        unlock(global(ALLOC_LOCK))
+        if hs(H_MARKING) == 0
+            return 0
+    # A block born marked is never scanned, so a stale word in it would point
+    # at a block the sweep frees (`gc_inc_black`): those kinds are zeroed too.
+    zw := zero != 0 or gc_inc_stale_kind(kind)
+    mut b := load64(s + 8 * H_HEADS)
+    if b != 0
+        store64(s + 8 * H_HEADS, load64(b + 8))
+        if zw
+            zero_words(b + 8, csz - 8)
+    else
+        b = load64(s + 8 * H_BUMP)
+        store64(s + 8 * H_BUMP, b + csz)
+        if zw and load64(s + 8 * H_DIRTY) != 0
+            zero_words(b + 8, csz - 8)
+    base := hs(H_BASE)
+    pi := (b - base) / PAGE
+    if leaf != 0
+        # A leaf page: the mark is a byte of the side map (mem.gc.7).
+        store64(b, kind + n * 65536)
+        store8(hs(H_LMAP) + pi * LMAP_STRIDE + (b - base - pi * PAGE) / csz, 1)
+        store8(hs(H_PMARK) + pi, 1)
+    else
+        store64(b, kind + n * 65536 + 256)
+        # The sweep reads only the pages marked here (`gc_find`); a mid-size
+        # span is marked at its first page.
+        e := load64(hs(H_PAGES) + 8 * pi)
+        first := if e.bit_and(255) == 5 then e.shr(8) else pi
+        store8(hs(H_PMARK) + first, 1)
+    b + 8
 
 ## Whether a block of `kind` is scanned word by word, so that a stale word in it
 ## counts: not text, bytes, scalar elements, or a list's elements (scanned only up
@@ -393,10 +504,38 @@ fn gc_inc_find(w int) int
 ## with a compare-and-swap, so a header the allocator writes at the same
 ## moment is never overwritten, and a full stack hands half to the shared one.
 fn gc_inc_mark_cas(c int, w int)
-    bs := gc_inc_find(w)
-    if bs == 0
-        return
-    mut h := load64(bs)
+    # `gc_inc_find`'s common cases, a page of one small class or of leaf
+    # blocks, are done here: a mark costs a call less (`w` lies in the heap).
+    base := hs(H_BASE)
+    pi := (w - base) / PAGE
+    t := load64(hs(H_PAGES) + 8 * pi)
+    tag := t.bit_and(255)
+    mut bs := 0
+    mut h := 0
+    if tag == 1 or tag == 6
+        pb := base + pi * PAGE
+        csz := t.shr(16).bit_and(65535)
+        k := ((w - pb) * t.shr(32)).shr(32)
+        bs = pb + k * csz
+        if bs + csz > pb + PAGE
+            return
+        idx := t.shr(8).bit_and(255)
+        b := hs(H_BUMP + idx)
+        if b >= pb and bs >= b and bs < hs(H_BEND + idx)
+            return
+        store8(hs(H_PMARK) + pi, 1)
+        if tag == 6
+            # A leaf page: the mark is a byte of the side map (mem.gc.7).
+            store8(hs(H_LMAP) + pi * LMAP_STRIDE + k, 1)
+            return
+        h = load64(bs)
+        if h.shr(16) + 8 > csz
+            return
+    else
+        bs = gc_inc_find(w)
+        if bs == 0
+            return
+        h = load64(bs)
     while h.bit_and(255) != 0 and h.bit_and(256) == 0
         old := atomic_cas(bs, h, h.bit_or(256))
         if old == h
@@ -431,9 +570,11 @@ fn gc_inc_work(c int, budget int) int
             take := n.min(GI_TAKE)
             for i in 0..take
                 store64(load64(c) + 8 * i, load64(load64(g) + 8 * (n - take + i)))
+            # Queued here before the shared stack lets go of them, so the
+            # entries are always in one count (`gc_inc_idle`).
+            atomic_store(c + 16, take)
             atomic_store(g + 16, n - take)
             gcp_unlock(m)
-            store64(c + 16, take)
             top = take
             if take == 0
                 return done
@@ -446,10 +587,13 @@ fn gc_inc_work(c int, budget int) int
             bs = gc_find(from)
         to := bs + 8 + load64(bs).shr(16) / 8 * 8
         mut upto := to
-        if to - from > GI_CHUNK
-            upto = from + GI_CHUNK
-            store64(load64(c) + 8 * top, upto + 1)
-            top += 1
+        # Most objects are smaller than any chunk.
+        if to - from > GI_CHUNK_MIN
+            lim := gc_inc_chunk(budget - done)
+            if to - from > lim
+                upto = from + lim
+                store64(load64(c) + 8 * top, upto + 1)
+                top += 1
         store64(c + 16, top)
         base := hs(H_BASE)
         hi := hs(H_TOP)
@@ -461,13 +605,16 @@ fn gc_inc_work(c int, budget int) int
                 done += GI_PTR
             p += 8
         done += upto - from + 8
-        if load64(c + 16) >= GCP_SHARE and atomic_load(g + 16) == 0
+        if load64(c + 16) >= GI_SHARE and atomic_load(g + 16) == 0
             gc_par_spill(c)
     done
 
-## Whether no thread has work queued: the shared stack and every thread's
-## are empty (read without stopping them, so only a hint).
+## Whether no thread has mark work: none is in a slice, and the shared stack
+## and every thread's are empty (read without stopping them, so a hint; a
+## wrong one only makes the finish's stop longer).
 fn gc_inc_idle() bool
+    if atomic_load(heap_state() + 8 * H_IBUSY) != 0
+        return false
     if atomic_load(gc_stack() + 16) != 0
         return false
     t := hs(H_TBLK)
@@ -499,12 +646,13 @@ fn gc_inc_pay()
     elif gc_inc_idle()
         gc_inc_end()
 
-## No thread has mark work left: finish the mark, under the allocation lock.
+## No thread has mark work left: finish the mark, under the allocation lock,
+## unless work turns up (`gc_inc_try_end`).
 fn gc_inc_end()
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
     if hs(H_MARKING) != 0
-        gc_inc_finish()
+        _ := gc_inc_try_end()
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))
 
@@ -564,9 +712,21 @@ fn gc_inc_help(head int) bool
 fn gc_inc_wait_others()
     m := heap_state()
     w := atomic_load(m + 8 * H_IWORK)
+    # Most often the thread that held the work is ending its slice: look again
+    # a few times before sleeping, and end the mark if no work is left.
+    for _ in 0..GI_WAIT_LOOKS
+        yield_cpu()
+        if hs(H_MARKING) == 0 or atomic_load(gc_stack() + 16) != 0
+            return
+        if gc_inc_idle()
+            gc_inc_end()
+            return
     futex_wait_timed(m + 8 * H_MARKING, 1, 1)
     if atomic_load(m + 8 * H_IWORK) == w and atomic_load(gc_stack() + 16) == 0
-        gc_inc_share_all()
+        if gc_inc_idle()
+            gc_inc_end()
+        else
+            gc_inc_share_all()
 
 ## A short stop that moves every thread's stack to the shared one, where the
 ## idle workers take it; the marking itself stays outside the stop. Under the
