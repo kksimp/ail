@@ -11,6 +11,10 @@
 ## bytes a group), then the bytes of a row of weights (1280) and the super-blocks left (1288). ymm0 and ymm1 scratch, ymm2
 ## and ymm3 a group's sums, ymm4 a broadcast quad, ymm6 `s`, ymm7 `d`, ymm8 to ymm11 the row's sums (callee-saved:
 ## `kernel_keeps_xmm`), ymm13 = 32 bytes, ymm14 = 48 bytes, ymm15 = 15 bytes.
+## `rt.vec_rq6k_a2` is the same kernel for x86-64 CPUs with AVX2 and no VNNI (`Asm.novnni`, kksimp/ail#2370): each
+## `vpdpbusd` becomes `vpmaddubsw`, and two of those (the products of two quads) are added as words (`vpaddw`) before one
+## `vpmaddwd` against words of 1 (ymm12) and `vpaddd`. The unsigned bytes are the 6-bit weights or 32, so a word holds at most
+## two pairs of 63 * 128 (or four of 32 * 128), never past 16 bits: the sums, and so the doubles, are those of `vpdpbusd`.
 use codegen
 
 fn is_rq6k_kernel(name str) bool
@@ -31,6 +35,10 @@ fn gen_rq6k_kernel(mut a Asm)
     a.mov_ri(RAX, 2314885530818453536)
     a.vmovq_xr(13, RAX)
     a.vpbroadcastq(13, 13)
+    if a.novnni
+        a.mov_ri(RAX, 281479271743489)
+        a.vmovq_xr(12, RAX)
+        a.vpbroadcastq(12, 12)
     a.mov_rm(RSI, at(RDI, 24))
     a.mov_rm(RDX, at(RDI, 32))
     a.mov_rm(RCX, at(RDI, 40))
@@ -51,10 +59,22 @@ fn gen_rq6k_kernel(mut a Asm)
 fn rq6k_group(mut a Asm, l int, nch int, tw int, g int)
     for tc in 0..nch
         a.vmovdqu_rm(l, 2 + tc, at(RSP, 256 + 64 * g + 32 * tc))
-    for k in 0..4
-        a.vpbroadcastd_m(l, 4, at(RSP, 4 * (4 * g + k)))
-        for tc in 0..nch
-            a.vpdpbusd_m(l, 2 + tc, 4, at(RSI, (4 * g + k) * tw * 4 + 32 * tc))
+    if a.novnni
+        for kp in 0..2
+            k := 4 * g + 2 * kp
+            a.vpbroadcastd_m(l, 4, at(RSP, 4 * k))
+            a.vpbroadcastd_m(l, 5, at(RSP, 4 * (k + 1)))
+            for tc in 0..nch
+                a.vpmaddubsw_m(l, 0, 4, at(RSI, k * tw * 4 + 32 * tc))
+                a.vpmaddubsw_m(l, 1, 5, at(RSI, (k + 1) * tw * 4 + 32 * tc))
+                a.vpaddw(l, 0, 0, 1)
+                a.vpmaddwd(l, 0, 0, 12)
+                a.vpaddd(l, 2 + tc, 2 + tc, 0)
+    else
+        for k in 0..4
+            a.vpbroadcastd_m(l, 4, at(RSP, 4 * (4 * g + k)))
+            for tc in 0..nch
+                a.vpdpbusd_m(l, 2 + tc, 4, at(RSI, (4 * g + k) * tw * 4 + 32 * tc))
     a.movzx8_rm(RAX, at(R10, 192 + g))
     a.shift_ri("shl", RAX, 56)
     a.shift_ri("sar", RAX, 56)
@@ -83,9 +103,19 @@ fn rq6k_body(mut a Asm, l int, nch int, tw int)
     a.bind(sb)
     for g in 0..16
         for tc in 0..nch
-            a.vpxor(l, 0, 0, 0)
-            for k in 0..4
-                a.vpdpbusd_m(l, 0, 13, at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc))
+            if a.novnni
+                for k in 0..4
+                    m := at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc)
+                    if k == 0
+                        a.vpmaddubsw_m(l, 0, 13, m)
+                    else
+                        a.vpmaddubsw_m(l, 1, 13, m)
+                        a.vpaddw(l, 0, 0, 1)
+                a.vpmaddwd(l, 0, 0, 12)
+            else
+                a.vpxor(l, 0, 0, 0)
+                for k in 0..4
+                    a.vpdpbusd_m(l, 0, 13, at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc))
             a.vpxor(l, 1, 1, 1)
             a.vpsubd(l, 0, 1, 0)
             a.vmovdqu_mr(l, at(RSP, 256 + 64 * g + 32 * tc), 0)
