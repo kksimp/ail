@@ -75,3 +75,7 @@ decode 4.4 to 10.4-10.8 tokens/s at 1 thread (llama.cpp 10.5) and 11.3 to 31-32 
 with AVX2 (`AIL_VNNI=0`) and on ARM64 under qemu; with the table changed on purpose one case differs on each.
 
 Rejected: a `vpsubb` of 8 after the nibbles: one more instruction where the lookup already exists for IQ4_NL.
+
+The x86-64 Q4_0 block-sum kernel (`rt.vec_q40`, `_dp`; the exact mode's three planes still use it) also fetches the
+weights 1 KiB ahead (`prefetcht1`; found by the I-quants lane): exact-mode Q4_0 decode 1.9-2.1 to 2.3 tokens/s at 1
+thread, 5.7-6.0 to 6.2-6.3 at 4. ARM64's hardware prefetcher keeps up there, so it has no such line.
