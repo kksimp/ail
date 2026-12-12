@@ -90,3 +90,101 @@ fn rows4q8_def(blk int)
 ## A byte as a signed number.
 fn rows_q8_i8(b int) int
     if b >= 128 then b - 256 else b
+
+## Rows `r0..r1` of the Q8_0 matrix `w` against `k` (2 to 16) tokens of one plane in the lanes of `xt` (`cx` set), `(r1 -
+## r0) * k` floats at the end of `ys` (room made by the caller), element `row * k + token`, each the float that token gives
+## alone. The sums of a chunk of rows come from `block_q8_0`'s kernel into the scratch, then `vec_fold_q8kk` folds them in
+## token lanes, four tokens a register. After `rows_room` nothing here allocates: the control words, `sx` and `cx` padded
+## to a multiple of four tokens, the floats out and the sums are in `rows_scratch`.
+fn rows_q8_lanes(
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    rows := r1 - r0
+    k := load64(list_addr(sx)) / nb
+    tw := load64(str_addr(xt)) / (32 * nb)
+    kp := (k + 3) / 4 * 4
+    step := (ROWS_CHUNK / (tw * nb)).max(1).min(rows)
+    sxo := 128
+    cxo := sxo + 8 * kp * nb
+    oo := cxo + 8 * kp * nb
+    so := oo + 8 * kp * step
+    need := so + 8 * tw * nb * step
+    mut blk := rows_scratch(need)
+    if blk == 0
+        blk = alloc_raw(need, KIND_ATOMIC)
+    sa := load64(list_addr(sx) + 16)
+    ca := load64(list_addr(cx) + 16)
+    for b in 0..nb
+        for t in 0..kp
+            store64(blk + sxo + 8 * (b * kp + t), if t < k then load64(sa + 8 * (b * k + t)) else 0)
+            store64(blk + cxo + 8 * (b * kp + t), if t < k then load64(ca + 8 * (b * k + t)) else 0)
+    store64(blk + 8, nb)
+    store64(blk + 24, 8 * tw)
+    store64(blk + 48, 34 * nb)
+    store64(blk + 64, 8 * tw * nb)
+    store64(blk + 88, 8 * kp)
+    store64(blk + 96, kp / 4)
+    x := str_addr(xt) + 16
+    wp := str_addr(w) + 16 + wo
+    yq := list_addr(ys)
+    mut y := load64(yq + 16) + 8 * load64(yq)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        p := wp + 34 * nb * a
+        sums := blk + so
+        if dp_z()
+            vec_mq80_dz(p, x, sums, nb, b - a, tw)
+        elif dp_ok()
+            vec_mq80_dp(p, x, sums, nb, b - a, tw)
+        else
+            vec_mq80(p, x, sums, nb, b - a, tw)
+        store64(blk, sums)
+        store64(blk + 16, b - a)
+        store64(blk + 40, p)
+        store64(blk + 56, blk + sxo)
+        store64(blk + 72, blk + cxo)
+        store64(blk + 80, blk + oo)
+        vec_fold_q8kk(blk)
+        for r in 0..b - a
+            for t in 0..k
+                store64(y + 8 * (r * k + t), load64(blk + oo + 8 * (r * kp + t)))
+        y += 8 * k * (b - a)
+        a = b
+    store64(yq, load64(yq) + rows * k)
+
+## The fold of `rows_q8_lanes` (this body is the definition the assembled kernels are checked against). The words of `blk`:
+## 0 the sums of the first row (64-bit, `blk[24]` bytes a block, lane `j` at `8 * j`), 8 `nb`, 16 the rows, 24 the bytes
+## of a block's sums, 40 the weights of the first row, 48 the bytes of a row of weights, 56 `sx` and 72 `cx` (`kp` doubles a
+## block), 64 the bytes of a row's sums, 80 the doubles out (`kp` a row), 88 `8 * kp`, 96 `kp / 4`. Each row and lane
+## `j < kp` adds its blocks in order as `acc = acc + d * (sx * v + cx)`.
+fn vec_fold_q8kk(blk int)
+    nb := load64(blk + 8)
+    gb := load64(blk + 24)
+    kb := load64(blk + 88)
+    kp := 4 * load64(blk + 96)
+    sxd := load64(blk + 56)
+    cxd := load64(blk + 72)
+    mut sums := load64(blk)
+    mut w := load64(blk + 40)
+    mut out := load64(blk + 80)
+    for _r in 0..load64(blk + 16)
+        for j in 0..kp
+            mut acc := 0.0
+            for b in 0..nb
+                v := load64(sums + gb * b + 8 * j).to_float()
+                acc = acc
+                    + rows_f16(w + 34 * b)
+                        * (loadf(sxd + kb * b + 8 * j) * v + loadf(cxd + kb * b + 8 * j))
+            storef(out + 8 * j, acc)
+        sums += load64(blk + 64)
+        w += load64(blk + 48)
+        out += kb

@@ -11,11 +11,14 @@
 use codegen
 
 pub fn is_rows4q8_kernel(name str) bool
-    name == "rt.vec_rows4q8_ok" or name == "rt.vec_rows4q8_1"
+    name == "rt.vec_rows4q8_ok" or name == "rt.vec_rows4q8_1" or name == "rt.vec_fold_q8kk"
 
 pub fn gen_rows4q8_kernel(mut a Asm, name str)
     if name == "rt.vec_rows4q8_ok"
         rows4_yes(mut a)
+        return
+    if name == "rt.vec_fold_q8kk"
+        fold_q8kk(mut a)
         return
     rows4q8_kernel(mut a)
 
@@ -76,4 +79,73 @@ fn rows4q8_kernel(mut a Asm)
     a.alu_ri("subs", 11, 11, 1)
     a.str(11, 0, 16)
     a.b_cond(NE, quad)
+    a.ret()
+
+## `rt.vec_fold_q8kk(blk)` on ARM64: the fold of `rows_q8_lanes` as the x86-64 kernel makes it (the words of `blk` and the
+## definition in compiler/rt/native/rows_q8.ail), two tokens a `v.2d`, `4 * blk[96]` tokens a row: per block `acc = acc + d *
+## (sx * v + cx)` in every lane, the sums made doubles by `scvtf` (exact), `d` by `ldr h` and `fcvt` (exact), each multiply
+## and add one `fmul` or `fadd`. x0 = blk, x1 the block's sums, x2 its `sx`, x3 its `cx`, x5 its weights, x7 the blocks
+## left, x8 out, x9 = `blk[24]`, x11 = `blk[88]`, x12 and x13 scratch; v0 to v7 the tokens' sums, v16 to v18 scratch, v30
+## `d` in both lanes.
+fn fold_q8kk(mut a Asm)
+    row := a.label()
+    blk := a.label()
+    endb := a.label()
+    done := a.label()
+    a.ldr(9, 0, 24)
+    a.ldr(11, 0, 88)
+    a.bind(row)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 56)
+    a.ldr(3, 0, 72)
+    a.ldr(5, 0, 40)
+    a.ldr(7, 0, 8)
+    for u in 0..8
+        a.vzero(u)
+    a.bind(blk)
+    fk_ldr_h(mut a, 30, 5, 0)
+    fk_fcvt_dh(mut a, 30, 30)
+    a.vdup(30, 30)
+    for u in 0..8
+        if u > 0 and u % 2 == 0
+            a.ldr(13, 0, 96)
+            a.cmp_ri(13, u / 2)
+            a.b_cond(LS, endb)
+        a.ldr_q(16, 1, 16 * u)
+        fk_scvtf(mut a, 16, 16)
+        a.ldr_q(17, 2, 16 * u)
+        a.vop("fmul", 16, 17, 16)
+        a.ldr_q(18, 3, 16 * u)
+        a.vop("fadd", 16, 16, 18)
+        a.vop("fmul", 16, 30, 16)
+        a.vop("fadd", u, u, 16)
+    a.bind(endb)
+    a.alu_rr("add", 1, 1, 9)
+    a.alu_rr("add", 2, 2, 11)
+    a.alu_rr("add", 3, 3, 11)
+    a.alu_ri("add", 5, 5, 34)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, blk)
+    a.ldr(8, 0, 80)
+    for u in 0..8
+        if u > 0 and u % 2 == 0
+            a.ldr(13, 0, 96)
+            a.cmp_ri(13, u / 2)
+            a.b_cond(LS, done)
+        a.str_q(u, 8, 16 * u)
+    a.bind(done)
+    a.alu_rr("add", 8, 8, 11)
+    a.str(8, 0, 80)
+    a.ldr(12, 0, 0)
+    a.ldr(13, 0, 64)
+    a.alu_rr("add", 12, 12, 13)
+    a.str(12, 0, 0)
+    a.ldr(12, 0, 40)
+    a.ldr(13, 0, 48)
+    a.alu_rr("add", 12, 12, 13)
+    a.str(12, 0, 40)
+    a.ldr(12, 0, 16)
+    a.alu_ri("sub", 12, 12, 1)
+    a.str(12, 0, 16)
+    a.cbnz(12, row)
     a.ret()
