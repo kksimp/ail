@@ -1,0 +1,122 @@
+## `rt.vec_scores2h(blk)` and `rt.vec_mix16h2(blk)` on x86-64 (type.bytes.38): the two-head attention kernels that ARM64
+## assembles (compiler/a64/kernels_scores.ail), so a key or a row of values is widened once for two query heads and the key
+## loop runs in the kernel instead of one `rt.vec_dot16hx2` call a key. Definitions and the words of `blk`:
+## `vec_scores2h` and `vec_mix16h2` in compiler/rt/native/nn_scores.ail. Only ymm0..ymm7, ymm14 and ymm15 are used (AIL
+## keeps xmm8 to xmm13 across a call).
+
+pub fn is_scores_kernel(name str) bool
+    name == "rt.vec_scores2h" or name == "rt.vec_mix16h2"
+
+pub fn gen_scores_kernel(mut a Asm, name str)
+    if name == "rt.vec_mix16h2"
+        kernel_mix16h2(mut a)
+    else
+        kernel_scores2h(mut a)
+
+## Per key the body of `rt.vec_dot16hx2` (compiler/x64/kernels_nn.ail): each block of 16 halves widened once (`vcvtph2ps`,
+## `vcvtps2pd`), the half first in each product, the partial sums of head `a` in ymm0..ymm3 and of `b` in ymm4..ymm7,
+## halved down as `rt.vec_dot16h` does; then each sum times `scale` (`vmulsd`, rounded after the sum) and stored. So each
+## score has the bits of the definition. rdi = blk, r8 and r9 the heads, rsi the key, rdx the byte of the key within it,
+## rax its bytes (`2 * hd`), rcx the keys left, r10 and r11 where the next scores go.
+fn kernel_scores2h(mut a Asm)
+    a.mov_rm(R8, at(RDI, 0))
+    a.mov_rm(R9, at(RDI, 8))
+    a.mov_rm(RSI, at(RDI, 16))
+    a.mov_rm(RAX, at(RDI, 32))
+    a.alu_rr("add", RAX, RAX)
+    a.mov_rm(RCX, at(RDI, 40))
+    a.mov_rm(R10, at(RDI, 48))
+    a.mov_rm(R11, at(RDI, 56))
+    key := a.label()
+    a.bind(key)
+    for k in 0..8
+        a.vpd_rrr(87, k, k, k)
+    a.mov_ri(RDX, 0)
+    top := a.label()
+    a.bind(top)
+    for k in 0..4
+        a.vcvtph2ps_rm(14, at_index(RSI, RDX, 1, 8 * k))
+        a.vcvtps2pd(14, 14)
+        a.vpd256_rrm("fmul", 15, 14, at_index(R8, RDX, 4, 32 * k))
+        a.vpd256_rrr("fadd", k, k, 15)
+        a.vpd256_rrm("fmul", 15, 14, at_index(R9, RDX, 4, 32 * k))
+        a.vpd256_rrr("fadd", 4 + k, 4 + k, 15)
+    a.alu_ri("add", RDX, 32)
+    a.alu_rr("cmp", RDX, RAX)
+    a.jcc(CC_NE, top)
+    for r in 0..2
+        b := 4 * r
+        a.vpd256_rrr("fadd", b, b, b + 2)
+        a.vpd256_rrr("fadd", b + 1, b + 1, b + 3)
+        a.vpd256_rrr("fadd", b, b, b + 1)
+        a.vextractf128_hi(b + 1, b)
+        a.vpd_op("fadd", b, b, b + 1)
+        a.vunpckhpd(b + 1, b, b)
+        a.vsd_rrr("fadd", b, b, b + 1)
+        a.vsd_rrm("fmul", b, b, at(RDI, 64))
+    a.vmovsd_mr(at(R10, 0), 0)
+    a.vmovsd_mr(at(R11, 0), 4)
+    a.alu_ri("add", R10, 8)
+    a.alu_ri("add", R11, 8)
+    a.alu_rm("add", RSI, at(RDI, 24))
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, key)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_mix16h` (compiler/x64/kernels_nn.ail) for two heads, two rows a step. Each quarter of a row (four halves) is
+## widened once into ymm14 and multiplied by both heads' weights (the half first); a head's products of quarters 0 and 2
+## and of 1 and 3 are added, then the two (ymm4 + ymm6 for `a`, ymm5 + ymm7 for `b`): `rt.vec_mix16h`'s operations in its
+## order, the rows' four lanes in ymm0, ymm1 (`a`) and ymm2, ymm3 (`b`). Their last two levels as there: `vperm2f128` pairs
+## the low and the high halves of the two rows, one `vaddpd`, then `vhaddpd` gives the rows' sums of `a` and of `b`
+## (lanes `a0, b0, a1, b1`), `0.0 + sum`, `vpermq` puts each head's two together, and `out + sum`. rdi = blk, r8 and r9 the
+## heads' weights, rsi the row, rcx the rows left, r10 and r11 the heads' sums.
+fn kernel_mix16h2(mut a Asm)
+    a.mov_rm(R8, at(RDI, 0))
+    a.mov_rm(R9, at(RDI, 8))
+    a.mov_rm(RSI, at(RDI, 16))
+    a.mov_rm(RCX, at(RDI, 24))
+    a.mov_rm(R10, at(RDI, 32))
+    a.mov_rm(R11, at(RDI, 40))
+    top := a.label()
+    a.bind(top)
+    for d in 0..2
+        for k in [0, 2, 1, 3]
+            a.vcvtph2ps_rm(14, at(RSI, 32 * d + 8 * k))
+            a.vcvtps2pd(14, 14)
+            # Quarters 0 and 1 start a head's two sums (ymm4/ymm5 and ymm6/ymm7); 2 and 3 are added to them.
+            s := if k == 0 or k == 2 then 4 else 6
+            if k < 2
+                a.vpd256_rrm("fmul", s, 14, at(R8, 32 * k))
+                a.vpd256_rrm("fmul", s + 1, 14, at(R9, 32 * k))
+            else
+                a.vpd256_rrm("fmul", 15, 14, at(R8, 32 * k))
+                a.vpd256_rrr("fadd", s, s, 15)
+                a.vpd256_rrm("fmul", 15, 14, at(R9, 32 * k))
+                a.vpd256_rrr("fadd", s + 1, s + 1, 15)
+        a.vpd256_rrr("fadd", d, 4, 6)
+        a.vpd256_rrr("fadd", 2 + d, 5, 7)
+    a.vperm2f128(4, 0, 1, 32)
+    a.vperm2f128(5, 0, 1, 49)
+    a.vpd256_rrr("fadd", 4, 4, 5)
+    a.vperm2f128(6, 2, 3, 32)
+    a.vperm2f128(7, 2, 3, 49)
+    a.vpd256_rrr("fadd", 6, 6, 7)
+    a.vhaddpd256(7, 4, 6)
+    a.vpd_rrr(87, 5, 5, 5)
+    a.vpd256_rrr("fadd", 7, 5, 7)
+    a.vpermq(7, 7, 216)
+    a.vmovupd_rm128(5, at(R10, 0))
+    a.vpd_op("fadd", 5, 5, 7)
+    a.vmovupd_mr128(at(R10, 0), 5)
+    a.vextractf128_hi(6, 7)
+    a.vmovupd_rm128(5, at(R11, 0))
+    a.vpd_op("fadd", 5, 5, 6)
+    a.vmovupd_mr128(at(R11, 0), 5)
+    a.alu_ri("add", RSI, 64)
+    a.alu_ri("add", R10, 16)
+    a.alu_ri("add", R11, 16)
+    a.alu_ri("sub", RCX, 2)
+    a.jcc(CC_NE, top)
+    a.vzeroupper()
+    a.ret()

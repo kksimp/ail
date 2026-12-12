@@ -27,6 +27,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_dot16"
         or name == "rt.vec_dot16x2"
         or is_nn_kernel(name)
+        or is_scores_kernel(name)
         or is_kvq_kernel(name)
         or name == "rt.vec_dot16h"
         or name == "rt.vec_dot16s"
@@ -157,6 +158,7 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_bf16w" => kernel_halfw(mut a, true)
         "rt.vec_dot16x2" => kernel_dot16x2(mut a)
         "rt.vec_dot16hx2" | "rt.vec_mix16h" | "rt.vec_dots16h" => gen_nn_kernel(mut a, name)
+        "rt.vec_scores2h" | "rt.vec_mix16h2" => gen_scores_kernel(mut a, name)
         "rt.vec_mixq8" | "rt.vec_scoresq8" | "rt.vec_mixq8x2" => gen_kvq_kernel(mut a, name)
         "rt.vec_dot_i8" => kernel_dot_i8(mut a, false)
         "rt.vec_dot_u8i8" => kernel_dot_i8(mut a, true)
@@ -1055,18 +1057,19 @@ fn kernel_halfw(mut a Asm, brain bool)
 ## at once, the two sums stored at `out` and `out + 8`. The rows' 16 partial sums are eight independent chains
 ## (ymm0..ymm3 for `q`, ymm4..ymm7 for `r`), so a short row no longer waits for its own adds, and each block of
 ## `p` is read once. Each row's products and sums are those of `rt.vec_dot16`, bit for bit. rdi = p, rsi = q,
-## rdx = r, rcx = n (a multiple of 16, not 0), r8 = out.
+## rdx = r, rcx = n (a multiple of 16, not 0), r8 = out. ymm14 holds the block of `p` and ymm15 a product: AIL keeps
+## xmm8 to xmm13 across a call, so a caller's `float` there survives `dot_rows`.
 fn kernel_dot16x2(mut a Asm)
     for k in 0..8
         a.vpd_rrr(87, k, k, k)
     top := a.label()
     a.bind(top)
     for k in 0..4
-        a.vmovupd_rm(8, at(RDI, 32 * k))
-        a.vpd256_rrm("fmul", 9, 8, at(RSI, 32 * k))
-        a.vpd256_rrr("fadd", k, k, 9)
-        a.vpd256_rrm("fmul", 10, 8, at(RDX, 32 * k))
-        a.vpd256_rrr("fadd", 4 + k, 4 + k, 10)
+        a.vmovupd_rm(14, at(RDI, 32 * k))
+        a.vpd256_rrm("fmul", 15, 14, at(RSI, 32 * k))
+        a.vpd256_rrr("fadd", k, k, 15)
+        a.vpd256_rrm("fmul", 15, 14, at(RDX, 32 * k))
+        a.vpd256_rrr("fadd", 4 + k, 4 + k, 15)
     a.alu_ri("add", RDI, 128)
     a.alu_ri("add", RSI, 128)
     a.alu_ri("add", RDX, 128)
