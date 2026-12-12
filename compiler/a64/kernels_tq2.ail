@@ -1,0 +1,42 @@
+## The `sdot` block-sum kernel of the ternary GGUF format TQ2_0 (type.bytes.74, ADR 1574): `rt.vec_qt2_dp` of
+## compiler/rt/native/bq_tq2.ail, whose AIL body is its definition; called only where `dp_ok` says the CPU has `sdot`.
+## x0 = p (66-byte blocks), x1 = q (256 `i8` a block), x2 = nb (not 0), x3 = out. Each 16 code bytes give four planes
+## (`ushr` by `2 l`, `and` with three bytes), each less one bytes is a weight from -1 to 1, so one `sdot` a plane against
+## its 16 activations is exact. It uses v4 to v7 and v16 to v31 only (v8 to v15 are the caller's).
+use codegen
+
+## The kernels this file assembles.
+pub fn is_tq2_kernel(name str) bool
+    name == "rt.vec_qt2_dp"
+
+pub fn gen_tq2_kernel(mut a Asm, name str)
+    if not is_tq2_kernel(name)
+        unreachable("a64: no kernel {name} yet")
+    # v4 three bytes, v5 one bytes.
+    qmoe_const(mut a, 4, 217020518514230019, 217020518514230019)
+    qmoe_const(mut a, 5, 72340172838076673, 72340172838076673)
+    top := a.label()
+    a.bind(top)
+    a.vzero(16)
+    a.vzero(17)
+    # Code bytes 16 c to 16 c + 15 hold weights 128 (c / 2) + 32 l + 16 (c % 2) + k.
+    for c in 0..4
+        a.ldr_q(20, 0, 16 * c)
+        for l in 0..4
+            if l == 0
+                a.vand(21, 20, 4)
+            else
+                a.vushr16b(21, 20, 2 * l)
+                a.vand(21, 21, 4)
+            a.vsub16b(21, 21, 5)
+            a.ldr_q(22, 1, 128 * (c / 2) + 32 * l + 16 * (c % 2))
+            a.lsdot(16 + c % 2, 21, 22)
+    a.vadd4s(16, 16, 17)
+    a.vsaddlv4s(16, 16)
+    a.str_d(16, 3, 0)
+    a.alu_ri("add", 0, 0, 66)
+    a.alu_ri("add", 1, 1, 256)
+    a.alu_ri("add", 3, 3, 8)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, top)
+    a.ret()

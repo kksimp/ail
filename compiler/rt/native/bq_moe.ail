@@ -14,6 +14,9 @@ fn bq_moe_stride(kind int) int
     # IQ4_NL (9) 18; IQ4_XS (10) 136 bytes a super-block of eight blocks (bq_iq4.ail).
     if kind == 9
         return 18
+    # TQ2_0 (11) 66 bytes a block of 256 (bq_tq2.ail).
+    if kind == 11
+        return 66
     17
 
 ## Weight `j` (0 to 31) of the Q5_0 block at `w` (22 bytes: a half `d`, the 32 fifth bits `qh` as a little-endian `u32`,
@@ -81,6 +84,9 @@ fn bq_moe_row(kind int, p int, q int, nb int, out int)
 
 ## The row kernel of `kind` 7 or 8 for this CPU (from `bq_run_at`).
 fn bq_moe_run(kind int, p int, q int, nb int, d int)
+    if kind == 11
+        bq_tq2_run(p, q, nb, d)
+        return
     if kind >= 9
         bq_iq4_run(kind, p, q, nb, d)
         return
@@ -98,6 +104,9 @@ fn bq_moe_run(kind int, p int, q int, nb int, d int)
 ## `rows` rows of `nb` blocks of `kind` 7 or 8 at `p` against the `tw` (4, 8 or 16) token lanes of `block_i8` at `x`:
 ## `d[(r * nb + b) * tw + l]` is the block's sum for token `l`, as `bmq_run` lays it out (from `bmq_run`).
 fn bmq_moe(kind int, p int, x int, d int, nb int, rows int, tw int)
+    if kind == 11
+        bmq_tq2(p, x, d, nb, rows, tw)
+        return
     if kind >= 9
         bmq_iq4(kind, p, x, d, nb, rows, tw)
         return

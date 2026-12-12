@@ -1,0 +1,65 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The ternary GGUF format TQ2_0 (type.bytes.74, ADR 1574): `kind` 11, a 66-byte block of 256 weights, each -1, 0 or 1,
+## against 256 `i8` activations, one exact integer sum a block (as Q4_0's, bdot_q.ail, with K-quant sized blocks). The
+## first 64 bytes hold the weights as 2-bit codes `q` (the weight is `q - 1`): weight `128 h + 32 l + k` (h 0 or 1, l 0
+## to 3, k 0 to 31) is bits `2 l` and `2 l + 1` of byte `32 h + k`; then the block's scale `d`, a half. `out.sums_tq2_0`
+## and `ys.rows_tq2_0` reach it through `bq_run_at`, `bmq_run` and `rows_q`, as kinds 7 to 10 do (bq_moe.ail). The AIL
+## body of `rt.vec_qt2` is the definition the assembled kernels (AVX2 on x86-64, `sdot` on ARM64 as `rt.vec_qt2_dp`) are
+## checked against.
+
+## Weight `j` (0 to 255) of the TQ2_0 block at `w`: `q - 1`.
+fn bq_tq2_w(w int, j int) int
+    v := load8(w + 32 * (j / 128) + j % 32)
+    ((v >> (2 * ((j % 128) / 32))) & 3) - 1
+
+## `rt.vec_qt2(p, q, nb, out)`: for each of the `nb` TQ2_0 blocks at `p` and the 256 `i8` activations a block at `q`,
+## the exact `sum((q - 1) * x)`, a 64-bit word a block from `out`.
+fn vec_qt2(p int, q int, nb int, out int)
+    bq_tq2_row(p, q, nb, out)
+
+## `vec_qt2` with the dot product instructions (assembled on ARM64 only, and only called when `dp_ok` is true).
+fn vec_qt2_dp(p int, q int, nb int, out int)
+    bq_tq2_row(p, q, nb, out)
+
+## The definition of the row kernels: block `b` against `x[256b..256b + 256]`.
+fn bq_tq2_row(p int, q int, nb int, out int)
+    for b in 0..nb
+        w := p + 66 * b
+        x := q + 256 * b
+        mut s := 0
+        for j in 0..256
+            s = s + bq_tq2_w(w, j) * bq_i8(x + j)
+        store64(out + 8 * b, s)
+
+## The row kernel of TQ2_0 for this CPU (from `bq_moe_run`).
+fn bq_tq2_run(p int, q int, nb int, d int)
+    if arm_dp()
+        vec_qt2_dp(p, q, nb, d)
+    else
+        vec_qt2(p, q, nb, d)
+
+## `rows` rows of `nb` TQ2_0 blocks at `p` against the `tw` (4, 8 or 16) token lanes of `block_i8` at `x`:
+## `d[(r * nb + b) * tw + l]` is the block's sum for token `l`, as `bmq_run` lays it out (from `bmq_moe`). Each token's
+## activations are first copied out of the lanes into a row of their own (a column group of 4 bytes at a time: an 8-byte
+## load and store, the next group's store writing over the 4 bytes past it; the very last group by bytes), then every row runs the one-token kernel
+## (`bq_tq2_run`) for each token, so its sums are the definition's.
+fn bmq_tq2(p int, x int, d int, nb int, rows int, tw int)
+    cols := 256 * nb
+    buf := alloc_raw(cols * tw + 8 * nb + 8, KIND_ATOMIC)
+    for l in 0..tw
+        row := buf + l * cols
+        # The last token's last group is copied a byte at a time: an 8-byte load there would read past `x`.
+        last := if l == tw - 1 then cols / 4 - 1 else cols / 4
+        for g in 0..last
+            store64(row + 4 * g, load64(x + (g * tw + l) * 4))
+        for c in 4 * last..cols
+            store8(row + c, load8(x + (c / 4 * tw + l) * 4 + c % 4))
+    sums := buf + cols * tw
+    for r in 0..rows
+        w := p + 66 * nb * r
+        for l in 0..tw
+            bq_tq2_run(w, buf + l * cols, nb, sums)
+            for b in 0..nb
+                store64(d + 8 * ((r * nb + b) * tw + l), load64(sums + 8 * b))

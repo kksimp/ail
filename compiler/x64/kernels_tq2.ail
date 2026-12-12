@@ -1,0 +1,54 @@
+## The block-sum kernel of the ternary GGUF format TQ2_0 (type.bytes.74, ADR 1574): `rt.vec_qt2` of
+## compiler/rt/native/bq_tq2.ail, whose AIL body is its definition. rdi = p (66-byte blocks), rsi = q (256 `i8` a block),
+## rdx = nb (not 0), rcx = out. A block's 64 code bytes are two loads of 32; code plane `l` of load `h` (`vpsrlw` by
+## `2 l`, `vpand` by 3 bytes) is weights `128 h + 32 l` to `+ 31`, against the 32 activations there. `vpmaddubsw` of the
+## codes (0 to 3, unsigned) by the activations makes `q * x` in pairs (at most 2 * 3 * 128 in size), and of one bytes by
+## the activations their sums; eight of each add in words (at most 6144 and 2048), their difference is the block's
+## `(q - 1) * x` in words, and `vpmaddwd` by ones and a horizontal add make it one 64-bit word.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_tq2_kernel(name str) bool
+    name == "rt.vec_qt2"
+
+pub fn gen_tq2_kernel(mut a Asm, name str)
+    if not is_tq2_kernel(name)
+        unreachable("x64: no kernel {name} yet")
+    # ymm4 three bytes, ymm5 one words, ymm6 one bytes.
+    qmoe_splat(mut a, 4, 217020518514230019)
+    qmoe_splat(mut a, 5, 281479271743489)
+    qmoe_splat(mut a, 6, 72340172838076673)
+    top := a.label()
+    a.bind(top)
+    a.prefetch(at(RDI, 4096), 1)
+    a.vpxor(1, 8, 8, 8)
+    a.vpxor(1, 9, 9, 9)
+    for h in 0..2
+        a.vmovdqu_rm(1, 0, at(RDI, 32 * h))
+        for l in 0..4
+            if l == 0
+                a.vint_rr(1, 1, 219, 1, 0, 4)
+            else
+                a.vpsrlw_i(1, 1, 0, 2 * l)
+                a.vint_rr(1, 1, 219, 1, 1, 4)
+            a.vmovdqu_rm(1, 2, at(RSI, 128 * h + 32 * l))
+            a.vpmaddubsw(1, 3, 1, 2)
+            a.vint_rr(1, 1, 253, 8, 8, 3)
+            a.vpmaddubsw(1, 3, 6, 2)
+            a.vint_rr(1, 1, 253, 9, 9, 3)
+    a.vint_rr(1, 1, 249, 8, 8, 9)
+    a.vint_rr(1, 1, 245, 8, 8, 5)
+    a.vphaddd256(8, 8, 8)
+    a.vphaddd256(8, 8, 8)
+    a.vextracti128_hi(9, 8)
+    a.vpaddd_rrr(8, 8, 9)
+    a.vpmovsxdq(8, 8)
+    a.vmovq_rx(RAX, 8)
+    a.mov_mr(at(RCX, 0), RAX)
+    a.alu_ri("add", RDI, 66)
+    a.alu_ri("add", RSI, 256)
+    a.alu_ri("add", RCX, 8)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+    a.vzeroupper()
+    a.ret()
