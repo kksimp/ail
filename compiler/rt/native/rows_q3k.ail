@@ -92,9 +92,25 @@ fn rows_q3k_one(
     if not q3
         rows_q2_lanes(ys, w, wo, xt, sx, nb, r0, r1)
         return
-    # Q3_K, several tokens: each token's plane taken out of the lanes, its `sx` and `cx` gathered and its rows run as one token
-    # would, into a scratch; then spread to element `row * k + token`. The rows of a call are few enough to stay in cache.
     tw := n / (256 * nb)
+    # Q3_K, several tokens where `vec_rq3k` is assembled: the sums and the fold in one pass (rt/native/rows_q3kf.ail).
+    if rq3k_ok(tw)
+        rows_q3kf(
+            ys,
+            wa,
+            xt,
+            load64(list_addr(sx) + 16),
+            load64(list_addr(cx) + 16),
+            nb,
+            k,
+            tw,
+            0,
+            rows,
+        )
+        return
+    # Q3_K, several tokens elsewhere: each token's plane taken out of the lanes, its `sx` and `cx` gathered and its rows run
+    # as one token would, into a scratch; then spread to element `row * k + token`. The rows of a call are few enough to stay
+    # in cache.
     base := rows_q3k_need(nb, 1)
     need := base + 256 * nb + 16 * per + 8 * rows
     mut blk := rows_scratch(need)

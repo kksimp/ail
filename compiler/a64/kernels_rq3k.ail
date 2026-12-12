@@ -1,0 +1,138 @@
+## `rt.vec_rq3k(blk)` on ARM64 with `sdot` (type.bytes.67): `rows_q3_k` for 4, 8 or 16 tokens in lanes with one plane, the
+## group sums and the fold in one pass (definition `vec_rq3k` in compiler/rt/native/rows_q3kf.ail, words of `blk` there). It
+## is `rt.vec_rq6k` (compiler/a64/kernels_rq6k.ail: `sdot` by element, the fold per two tokens in doubles) on the 110-byte
+## Q3_K super-block: each half's eight groups of weights are made as signed bytes `q - 4` (`rq3k_half`: the two bits of `qs`
+## and the bit of `hmask` as bit 2, then `sub` 4), and a group's scale is unpacked in scalar code (`rq3k_scale`: the low
+## four bits from byte `96 + g % 8`, the high two from byte `104 + g % 4`, minus 32), `d` the half at byte 108.
+## Registers as `rt.vec_rq6k`: x0 = blk, x1 the super-block's activations, x2 its `sx`, x3 its `cx`, x4 its weights in the
+## first row, x5 the super-blocks left, x6 the row's super-block, x7 the rows left, x8 the row's sums, x9 the bytes of a row
+## (`110 nb`), x12 and x13 scratch, x14 and x15 the activation and `sx` bytes of a super-block. v0 to v7 a half's weights,
+## v8 to v15 the row's sums (callee-saved: `kernel_keeps_d`), v16 to v23 scratch, v24 `s`, v25 `d`, v26 and v27 scratch, v28
+## = 3 bytes, v29 = 4 bytes.
+use codegen
+
+fn is_rq3k_kernel(name str) bool
+    name == "rt.vec_rq3k"
+
+fn gen_rq3k_kernel(mut a Asm)
+    l8 := a.label()
+    l16 := a.label()
+    a.lmovi16b(28, 3)
+    a.lmovi16b(29, 4)
+    a.ldr(5, 0, 8)
+    a.mov_ri(12, 110)
+    a.mul(9, 5, 12)
+    a.ldr(13, 0, 56)
+    a.cmp_ri(13, 16)
+    a.b_cond(EQ, l16)
+    a.cmp_ri(13, 8)
+    a.b_cond(EQ, l8)
+    rq3k_body(mut a, 4)
+    a.bind(l8)
+    rq3k_body(mut a, 8)
+    a.bind(l16)
+    rq3k_body(mut a, 16)
+
+## The signed weights `q - 4` of the eight groups of half `h` of the super-block at x6 as bytes in v0 to v7 (group `8h + i`
+## in v`i`): pair `t = 4h + j` (groups `2j` and `2j + 1` of the half, columns 0 to 15 and 16 to 31) is `qs` at `32 + 32h`
+## shifted right by `2j` and masked with 3, plus bit `t` of `hmask` (at 0) moved to bit 2. Uses v16 to v19, v22 and v23.
+fn rq3k_half(mut a Asm, h int)
+    a.ldr_q(16, 6, 32 + 32 * h)
+    a.ldr_q(17, 6, 48 + 32 * h)
+    a.ldr_q(18, 6, 0)
+    a.ldr_q(19, 6, 16)
+    for j in 0..4
+        t := 4 * h + j
+        for half in 0..2
+            if j == 0
+                a.vand(22, 16 + half, 28)
+            else
+                a.lushr16b(22, 16 + half, 2 * j)
+                a.vand(22, 22, 28)
+            hq := 18 + half
+            if t < 2
+                a.lshl16b(23, hq, 2 - t)
+                a.vand(23, 23, 29)
+            elif t == 2
+                a.vand(23, hq, 29)
+            else
+                a.lushr16b(23, hq, t - 2)
+                a.vand(23, 23, 29)
+            a.vorr(22, 22, 23)
+            a.vsub16b(2 * j + half, 22, 29)
+
+## The signed scale of group `g` of the row at x6 in x13 (x12 scratch).
+fn rq3k_scale(mut a Asm, g int)
+    a.ldrb_off(13, 6, 96 + g % 8)
+    if g >= 8
+        a.shift_ri("lsr", 13, 13, 4)
+    a.logic_ri("and", 13, 13, 15)
+    a.ldrb_off(12, 6, 104 + g % 4)
+    if g >= 4
+        a.shift_ri("lsr", 12, 12, 2 * (g / 4))
+    a.logic_ri("and", 12, 12, 3)
+    a.add_lsl(13, 13, 12, 4)
+    a.alu_ri("sub", 13, 13, 32)
+
+## Group `g` (weights in v`g % 8`) of the row: its sums for every lane, then the fold into v8 up, as `rq6k_group`.
+fn rq3k_group(mut a Asm, tw int, g int)
+    nq := tw / 4
+    for t in 0..nq
+        a.vzero(16 + t)
+        for k in 0..4
+            a.ldr_q(20, 1, (4 * g + k) * 4 * tw + 16 * t)
+            a.vsdot_elem(16 + t, 20, g % 8, k)
+    rq3k_scale(mut a, g)
+    a.scvtf(24, 13)
+    a.fop("fmul", 24, 25, 24)
+    a.vdup(24, 24)
+    for t in 0..nq
+        a.vscvtf4s(16 + t, 16 + t)
+        a.vcvtl(21, 16 + t)
+        a.vcvtl2(22, 16 + t)
+        for e in 0..2
+            u := 2 * t + e
+            a.ldr_q(26, 2, 8 * tw * g + 16 * u)
+            a.vop("fmul", 26, 26, 21 + e)
+            a.ldr_q(27, 3, 8 * tw * g + 16 * u)
+            a.vop("fadd", 26, 26, 27)
+            a.vop("fmul", 26, 24, 26)
+            a.vop("fadd", 8 + u, 8 + u, 26)
+
+## The kernel for `tw` lanes; ends in `ret`.
+fn rq3k_body(mut a Asm, tw int)
+    nacc := tw / 2
+    sb := a.label()
+    row := a.label()
+    a.ldr(1, 0, 24)
+    a.ldr(2, 0, 32)
+    a.ldr(3, 0, 40)
+    a.ldr(4, 0, 0)
+    a.mov_ri(14, 256 * tw)
+    a.mov_ri(15, 128 * tw)
+    a.bind(sb)
+    a.mov_rr(6, 4)
+    a.ldr(7, 0, 16)
+    a.ldr(8, 0, 48)
+    a.bind(row)
+    for u in 0..nacc
+        a.ldr_q(8 + u, 8, 16 * u)
+    fk_ldr_h(mut a, 25, 6, 108)
+    fk_fcvt_dh(mut a, 25, 25)
+    for h in 0..2
+        rq3k_half(mut a, h)
+        for i in 0..8
+            rq3k_group(mut a, tw, 8 * h + i)
+    for u in 0..nacc
+        a.str_q(8 + u, 8, 16 * u)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_ri("add", 8, 8, 8 * tw)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, row)
+    a.alu_rr("add", 1, 1, 14)
+    a.alu_rr("add", 2, 2, 15)
+    a.alu_rr("add", 3, 3, 15)
+    a.alu_ri("add", 4, 4, 110)
+    a.alu_ri("sub", 5, 5, 1)
+    a.cbnz(5, sb)
+    a.ret()

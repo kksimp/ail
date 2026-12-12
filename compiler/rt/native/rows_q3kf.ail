@@ -1,0 +1,99 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `rows_q3_k` for 2 to 16 tokens of one plane in 4 to 16 lanes (type.bytes.67: a prompt block or a draft of the 8-bit mode):
+## the group sums of `block_q3_k` and the fold of `rows_q6_k` in one pass (`vec_rq3k`, as `vec_rq6k` does for Q6_K in
+## rows_q6kf.ail), so no token is run on its own and no sum is stored. Super-block by super-block over a chunk of rows; each
+## row's `tw` sums live in `out` between super-blocks, so each token's terms are added in the order of the definition
+## (`acc = acc + s * (sx * v + cx)`, `s = d * scale`, group after group, every multiply and add rounded on its own) and the
+## bits are those of one token at a time (`rows_q3k_run`). Assembled on x86-64 (compiler/x64/kernels_rq3k.ail: AVX-VNNI,
+## AVX512-VNNI `_dz`, AVX2 `_a2`) and ARM64 with `sdot` (compiler/a64/kernels_rq3k.ail); this body is their definition.
+## `AIL_CPU_GEMM=0` and `AIL_ROWS4=0` keep one token at a time.
+
+## The words of `blk`: 0 the weights of the chunk's first row, 8 `nb`, 16 the rows, 24 the activations (`block_i8` over `tw`
+## lanes), 32 `sx` and 40 `cx` (`tw` doubles a group, token `j` of group `h` at `8 * (h * tw + j)`), 48 the sums out (`tw`
+## doubles a row, added to), 56 `tw` (4, 8 or 16). Every one of the `tw` lanes is folded. A group's sum is `bk_block`'s
+## (`sum((q - 4) * x)` over its 16 columns), its scale `rows_q3k_scale` and `d` the half at byte 108.
+fn vec_rq3k(blk int)
+    w := load64(blk)
+    nb := load64(blk + 8)
+    rows := load64(blk + 16)
+    x := load64(blk + 24)
+    sx := load64(blk + 32)
+    cx := load64(blk + 40)
+    out := load64(blk + 48)
+    tw := load64(blk + 56)
+    v := alloc_raw(128, KIND_ATOMIC)
+    for b in 0..nb
+        for r in 0..rows
+            bp := w + 110 * nb * r + 110 * b
+            d := rows_f16(bp + 108)
+            o := out + 8 * tw * r
+            for j in 0..tw
+                bk_block(5, bp, x, tw, j, 256 * b, v, 1)
+                mut acc := loadf(o + 8 * j)
+                for g in 0..16
+                    s := d * rows_q3k_scale(bp, g).to_float()
+                    at := 8 * ((16 * b + g) * tw + j)
+                    acc = acc + s * (loadf(sx + at) * load64(v + 8 * g).to_float() + loadf(cx + at))
+                storef(o + 8 * j, acc)
+
+## `vec_rq3k` with AVX512-VNNI (x86-64; the kernel is `vec_rq3k`'s with EVEX encodings).
+fn vec_rq3k_dz(blk int)
+    vec_rq3k(blk)
+
+## `vec_rq3k` on x86-64 with AVX2 and no VNNI (`rows4_a2`): `vpmaddubsw` in place of `vpdpbusd`, the same sums and bits.
+fn vec_rq3k_a2(blk int)
+    vec_rq3k(blk)
+
+## Whether `rows_q3_k` takes `rows_q3kf` for `tw` lanes: 4 to 16 lanes, the kernels assembled for this CPU (x86-64 with
+## AVX-VNNI, AVX512-VNNI or AVX2, ARM64 with `sdot`), the fused kernels on (not `AIL_ROWS4=0`) and not `AIL_CPU_GEMM=0`.
+fn rq3k_ok(tw int) bool
+    tw >= 4 and (dp_ok() or rows4_a2()) and rows4_on() and rq4k_on()
+
+## `rows_q3_k`'s form for `k` tokens of one plane in `tw` lanes (4 to 16) by `vec_rq3k`: rows `r0..r1` of `w` from `wp`,
+## `(r1 - r0) * k` floats at the end of `ys` (room made by the caller), the token the faster index. `sx` and `cx` (lists'
+## data, `k` a group) are padded to `tw` when `k` is less. Nothing here allocates once `rows_scratch` is taken.
+fn rows_q3kf(ys List[float], wp int, xt str, sx int, cx int, nb int, k int, tw int, r0 int, r1 int)
+    groups := 16 * nb
+    direct := k == tw
+    need := 64 + 16 * tw * groups + 8 * tw * RQ6K_ROWS
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    blk := base
+    pp := base + 64
+    sc := pp + 16 * tw * groups
+    store64(blk + 8, nb)
+    store64(blk + 24, str_addr(xt) + 16)
+    store64(blk + 32, sx)
+    store64(blk + 40, cx)
+    store64(blk + 56, tw)
+    if not direct
+        rows_pad(sx, pp, groups, k, tw)
+        rows_pad(cx, pp + 8 * tw * groups, groups, k, tw)
+        store64(blk + 32, pp)
+        store64(blk + 40, pp + 8 * tw * groups)
+    yq := list_addr(ys)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + RQ6K_ROWS)
+        yo := load64(yq + 16) + 8 * load64(yq)
+        o := if direct then yo else sc
+        for i in 0..(b - a) * tw
+            storef(o + 8 * i, 0.0)
+        store64(blk, wp + 110 * nb * a)
+        store64(blk + 16, b - a)
+        store64(blk + 48, o)
+        if dp_z()
+            vec_rq3k_dz(blk)
+        elif dp_ok()
+            vec_rq3k(blk)
+        else
+            vec_rq3k_a2(blk)
+        if not direct
+            for r in 0..b - a
+                for j in 0..k
+                    storef(yo + 8 * (r * k + j), loadf(sc + 8 * (r * tw + j)))
+        store64(yq, load64(yq) + (b - a) * k)
+        a = b
