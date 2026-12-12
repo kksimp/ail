@@ -16,14 +16,24 @@ use codegen
 RQ80_FRAME := 96
 
 fn is_rq80_kernel(name str) bool
-    name == "rt.vec_rq80"
+    name == "rt.vec_rq80" or name == "rt.vec_rq85" or name == "rt.vec_rq8n"
+
+## The format of the kernel `name`: 1 Q8_0, 7 Q5_0, 9 IQ4_NL.
+fn rq80_kind(name str) int
+    match name
+        "rt.vec_rq85" => 7
+        "rt.vec_rq8n" => 9
+        _ => 1
 
 ## The activations of column group `m` (4 bytes a token) of chunk `c` from `base`.
 fn rq80_x(base int, m int, tw int, c int) Mem
     at(base, m * tw * 4 + 32 * c)
 
-fn gen_rq80_kernel(mut a Asm)
+fn gen_rq80_kernel(mut a Asm, name str)
+    kind := rq80_kind(name)
     a.alu_ri("sub", RSP, RQ80_FRAME)
+    if kind != 1
+        rq80_consts(mut a, kind)
     a.mov_ri(RAX, -9187201950435737472)
     a.vmovq_xr(15, RAX)
     a.vpbroadcastq(15, 15)
@@ -41,11 +51,55 @@ fn gen_rq80_kernel(mut a Asm)
     a.jcc(CC_E, l16)
     a.alu_ri("cmp", RAX, 8)
     a.jcc(CC_E, l8)
-    rq80_body(mut a, 0, 1, 4)
+    rq80_body(mut a, kind, 0, 1, 4)
     a.bind(l8)
-    rq80_body(mut a, 1, 1, 8)
+    rq80_body(mut a, kind, 1, 1, 8)
     a.bind(l16)
-    rq80_body(mut a, 1, 2, 16)
+    rq80_body(mut a, kind, 1, 2, 16)
+
+## The bytes of a block of `kind`.
+fn rq80_stride(kind int) int
+    match kind
+        7 => 22
+        9 => 18
+        _ => 34
+
+## Q5_0's and IQ4_NL's constants (as `q8x_consts`, other registers): ymm4 15 in every byte, ymm7 the shift counts (0 in the
+## low lane, 4 in the high), ymm12 the table `kvalues_iq4nl` (IQ4_NL) or the index `i / 8` of byte `i` (Q5_0), ymm13 the bits
+## `1 << (i % 8)` and ymm14 16 in every byte (Q5_0). Through the frame's first 32 bytes.
+fn rq80_consts(mut a Asm, kind int)
+    qmoe_splat(mut a, 4, 1085102592571150095)
+    qmoe_quads(mut a, 7, 0, 0, 17179869188, 17179869188)
+    if kind == 7
+        qmoe_quads(mut a, 12, 0, 72340172838076673, 144680345676153346, 217020518514230019)
+        qmoe_splat(mut a, 13, -9205322385119247871)
+        qmoe_splat(mut a, 14, 1157442765409226768)
+    else
+        lo := -654466911485192063
+        hi := 8167635493787864321
+        qmoe_quads(mut a, 12, lo, hi, lo, hi)
+
+## The block at r10's 32 weights plus 128 (`vpxor` 0x80) at the frame's first 32 bytes: Q8_0 bytes 2 to 33; Q5_0 and
+## IQ4_NL made as `q8x_weights` makes them (the 16 nibble bytes in both lanes, the high lane shifted right by 4, masked;
+## IQ4_NL looked up in the table, Q5_0 less 16 where the fifth bit of `qh` is clear). Uses ymm2 and ymm3.
+fn rq80_weights(mut a Asm, kind int)
+    if kind == 1
+        a.vmovdqu_rm(1, 2, at(R10, 2))
+    else
+        a.vbroadcasti128_rm(2, at(R10, if kind == 7 then 6 else 2))
+        a.vpsrlvd256(2, 2, 7)
+        a.vint_rr(1, 1, 219, 2, 2, 4)
+        if kind == 7
+            a.vint_rm(1, 2, 88, 3, 0, at(R10, 2))
+            a.vint_rr(1, 2, 0, 3, 3, 12)
+            a.vint_rr(1, 1, 219, 3, 3, 13)
+            a.vint_rr(1, 1, 116, 3, 3, 13)
+            a.vint_rr(1, 1, 223, 3, 3, 14)
+            a.vint_rr(1, 1, 248, 2, 2, 3)
+        else
+            a.vint_rr(1, 2, 0, 2, 12, 2)
+    a.vpxor(1, 2, 2, 15)
+    a.vmovdqu_mr(1, at(RSP, 0), 2)
 
 ## `-128 * sum(x)` of every block and chunk of tokens into the scratch (`4 * tw` bytes a block); rdi = blk.
 fn rq80_neg(mut a Asm, l int, nch int, tw int)
@@ -81,7 +135,7 @@ fn rq80_fold(mut a Asm, l int, nq int)
         a.vpd256_rrr("fadd", 8 + q, 8 + q, 6)
 
 ## The kernel for `tw` lanes: `l` 0 (xmm, 4 tokens) or 1 (ymm), `nch` chunks of 8 tokens (1 or 2); ends in `ret`.
-fn rq80_body(mut a Asm, l int, nch int, tw int)
+fn rq80_body(mut a Asm, kind int, l int, nch int, tw int)
     nq := tw / 4
     rq80_neg(mut a, l, nch, tw)
     a.mov_rm(R8, at(RDI, 16))
@@ -106,9 +160,7 @@ fn rq80_body(mut a Asm, l int, nch int, tw int)
     a.mov_rr(R10, RDI)
     a.mov_rm(RAX, at(RSP, 56))
     a.bind(top)
-    a.vmovdqu_rm(1, 2, at(R10, 2))
-    a.vpxor(1, 2, 2, 15)
-    a.vmovdqu_mr(1, at(RSP, 0), 2)
+    rq80_weights(mut a, kind)
     for c in 0..nch
         a.vmovdqu_rm(l, c, at(R9, 32 * c))
     for m in 0..8
@@ -125,7 +177,7 @@ fn rq80_body(mut a Asm, l int, nch int, tw int)
     rq4k_half(mut a, 5, at(R10, 0))
     a.bind(scaled)
     rq80_fold(mut a, l, nq)
-    a.alu_ri("add", R10, 34)
+    a.alu_ri("add", R10, rq80_stride(kind))
     a.alu_ri("add", RSI, 32 * tw)
     a.alu_ri("add", RDX, 8 * tw)
     a.alu_ri("add", RCX, 8 * tw)

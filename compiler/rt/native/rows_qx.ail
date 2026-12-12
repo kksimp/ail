@@ -28,8 +28,20 @@ fn rows_qx_lanes(
     tw := load64(str_addr(xt)) / (32 * nb)
     three := load64(list_addr(cx)) == 0
     rb := nb * bq_stride(kind)
-    # One plane where `vec_rq80` is assembled: a chunk of rows rewritten as Q8_0 blocks, then the sums and the fold in one
-    # pass (rt/native/rows_q8f.ail).
+    # One plane of Q5_0 or IQ4_NL where `vec_rq85` and `vec_rq8n` are assembled: the blocks read in place, the sums and the
+    # fold in one pass (rt/native/rows_q8f.ail).
+    if not three and (kind == 7 or kind == 9) and rq80_ok(tw)
+        need := rq80_need(nb, tw)
+        mut fb := rows_scratch(need)
+        if fb == 0
+            fb = alloc_raw(need, KIND_ATOMIC)
+        wq := str_addr(w) + 16 + wo + rb * r0
+        sd := load64(list_addr(sx) + 16)
+        cd := load64(list_addr(cx) + 16)
+        rows_q8f(kind, ys, wq, rb, 0, 0, xt, sd, cd, nb, k, tw, rows, fb)
+        return
+    # One plane of the others where `vec_rq80` is assembled: a chunk of rows rewritten as Q8_0 blocks, then the sums and
+    # the fold in one pass.
     if not three and rq80_ok(tw)
         base := rq80_need(nb, tw)
         need := base + 42 * nb * RQ80_ROWS
@@ -46,7 +58,7 @@ fn rows_qx_lanes(
             b := r1.min(a + RQ80_ROWS)
             for i in 0..b - a
                 vec_qx8(kind, src + (a + i) * rb, q + 34 * nb * i, nb, scs + 8 * nb * i)
-            rows_q8f(ys, q, 34 * nb, scs, 8 * nb, xt, sd, cd, nb, k, tw, b - a, fb)
+            rows_q8f(1, ys, q, 34 * nb, scs, 8 * nb, xt, sd, cd, nb, k, tw, b - a, fb)
             a = b
         return
     kp := (k + 3) / 4 * 4
