@@ -29,7 +29,12 @@ fn vec_rq85(blk int)
 fn vec_rq8n(blk int)
     rq8x_def(9, blk)
 
-## The definition for `kind` 1 (Q8_0 or blocks rewritten as Q8_0), 7 (Q5_0) or 9 (IQ4_NL).
+## `vec_rq80` read from IQ4_XS super-blocks in place (`vec_rq8x`, 136 bytes, eight blocks: `nb` a multiple of 8), `d` each
+## block's `bq_iq4_scale`, as `vec_qx8` makes it.
+fn vec_rq8x(blk int)
+    rq8x_def(10, blk)
+
+## The definition for `kind` 1 (Q8_0 or blocks rewritten as Q8_0), 7 (Q5_0), 9 (IQ4_NL) or 10 (IQ4_XS).
 fn rq8x_def(kind int, blk int)
     w := load64(blk)
     nb := load64(blk + 8)
@@ -45,7 +50,8 @@ fn rq8x_def(kind int, blk int)
         for l in 0..tw
             mut acc := 0.0
             for b in 0..nb
-                bp := w + rb * r + stride * b
+                rp := w + rb * r
+                bp := rp + stride * b
                 mut v := 0
                 for i in 0..32
                     mut wv := 0
@@ -53,10 +59,14 @@ fn rq8x_def(kind int, blk int)
                         wv = rows_q8_i8(load8(bp + 2 + i))
                     elif kind == 7
                         wv = bq_q5_0(bp, i)
-                    else
+                    elif kind == 9
                         wv = bq_iq4_w(9, bp, 0, i)
+                    else
+                        wv = bq_iq4_w(10, rp, b, i)
                     v = v + wv * bmq_x(x, tw, l, 32 * b + i)
-                d := if sc == 0 then rows_f16(bp) else loadf(sc + load64(blk + 80) * r + 8 * b)
+                mut d := if sc == 0 then rows_f16(bp) else loadf(sc + load64(blk + 80) * r + 8 * b)
+                if kind == 10
+                    d = bq_iq4_scale(10, rp, b)
                 at := 8 * (b * tw + l)
                 acc = acc + d * (loadf(sx + at) * v.to_float() + loadf(cx + at))
             storef(out + 8 * (r * tw + l), acc)
@@ -71,6 +81,9 @@ fn vec_rq85_dz(blk int)
 fn vec_rq8n_dz(blk int)
     vec_rq8n(blk)
 
+fn vec_rq8x_dz(blk int)
+    vec_rq8x(blk)
+
 ## Whether one plane of `tw` lanes takes `vec_rq80`: 4 to 16 lanes, the kernel assembled for this CPU (x86-64 with AVX-VNNI
 ## or AVX512-VNNI, ARM64 with `sdot`), the fused kernels on (not `AIL_ROWS4=0`) and not `AIL_CPU_GEMM=0`.
 fn rq80_ok(tw int) bool
@@ -80,7 +93,7 @@ fn rq80_ok(tw int) bool
 fn rq80_need(nb int, tw int) int
     96 + 20 * tw * nb + 8 * tw * RQ80_ROWS
 
-## `k` tokens of one plane in `tw` lanes (4 to 16) by `vec_rq80` (`kind` 1; 7 `vec_rq85`, 9 `vec_rq8n`): `rows` rows of blocks
+## `k` tokens of one plane in `tw` lanes (4 to 16) by `vec_rq80` (`kind` 1; 7 `vec_rq85`, 9 `vec_rq8n`, 10 `vec_rq8x`): `rows` rows of blocks
 ## from `wp` (`rb` bytes a
 ## row), their scales `sc` (0: the halves; else `nb` doubles a row, `scb` bytes apart), `sx` and `cx` (lists' data, `k` a
 ## block, padded to `tw` here), `rows * k` floats at the end of `ys` (room made by the caller), the token the faster index.
@@ -136,6 +149,10 @@ fn rows_q8f(
             vec_rq8n_dz(blk)
         elif kind == 9
             vec_rq8n(blk)
+        elif kind == 10 and dp_z()
+            vec_rq8x_dz(blk)
+        elif kind == 10
+            vec_rq8x(blk)
         elif dp_z()
             vec_rq80_dz(blk)
         else
