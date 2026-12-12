@@ -6,7 +6,9 @@
 ## every byte, -128 included. `vphaddd` gathers the four rows'
 ## sums in one register (lane `r` row `r`), they are made doubles (exact), and the term `d * (sx * v + cx)` is formed with
 ## separate `vmulpd` and `vaddpd` (the four rows' `d` by `vpinsrw` and `vcvtph2ps`, exact) and added to the accumulator.
-## Each row's chain is the scalar one, bit for bit.
+## Each row's chain is the scalar one, bit for bit. `rt.vec_rows4q8_q5`, `rt.vec_rows4q8_nl` and their AVX2 forms (`_q5a`,
+## `_nla`) are the same loop over Q5_0 and IQ4_NL blocks (22 and 18 bytes), each row's weights made in ymm14 by
+## `q8x_weights` (definitions in compiler/rt/native/rows_qx.ail).
 ## rdi = blk, rsi the block of row 0 (r8, r9, r10 = rb, 2 rb, 3 rb), rcx the activations, r12 the blocks left, r14 and r15
 ## `sx` and `cx`, r11 the rows two quads ahead (prefetched); ymm0 to ymm3 the rows' sums, ymm10 0x80 bytes, ymm11 the
 ## accumulator, ymm12 and ymm13 the activations (`-128 * x` and the bytes; words in `_1a`), ymm14 and ymm15 a row's weights.
@@ -19,6 +21,10 @@ pub fn is_rows4q8_kernel(name str) bool
     name == "rt.vec_rows4q8_ok"
         or name == "rt.vec_rows4q8_1"
         or name == "rt.vec_rows4q8_1a"
+        or name == "rt.vec_rows4q8_q5"
+        or name == "rt.vec_rows4q8_q5a"
+        or name == "rt.vec_rows4q8_nl"
+        or name == "rt.vec_rows4q8_nla"
         or name == "rt.vec_fold_q8kk"
 
 pub fn gen_rows4q8_kernel(mut a Asm, name str)
@@ -28,7 +34,9 @@ pub fn gen_rows4q8_kernel(mut a Asm, name str)
     if name == "rt.vec_fold_q8kk"
         fold_q8kk(mut a)
         return
-    rows4q8_kernel(mut a, name == "rt.vec_rows4q8_1")
+    vnni := name == "rt.vec_rows4q8_1" or name == "rt.vec_rows4q8_q5" or name == "rt.vec_rows4q8_nl"
+    kind := if name.starts_with("rt.vec_rows4q8_q5") then 7 elif name.starts_with("rt.vec_rows4q8_nl") then 9 else 1
+    rows4q8_kernel(mut a, vnni, kind)
 
 ## `vpinsrw xmm, xmm, m16, imm`.
 fn Asm.q8r_pinsrw(mut self, dst int, m Mem, imm int)
@@ -41,7 +49,8 @@ fn Asm.q8r_cvtph2ps(mut self, dst int, src int)
     self.byte(19)
     self.modrm_reg(dst, src)
 
-fn rows4q8_kernel(mut a Asm, vnni bool)
+fn rows4q8_kernel(mut a Asm, vnni bool, kind int)
+    bs := if kind == 7 then 22 elif kind == 9 then 18 else 34
     for r in [RBX, F12, F14, F15]
         a.push(r)
     a.mov_rm(R8, at(RDI, 56))
@@ -54,6 +63,8 @@ fn rows4q8_kernel(mut a Asm, vnni bool)
         a.mov_ri(RAX, -9187201950435737472)
         a.vmovq_xr(10, RAX)
         a.vpbroadcastq(10, 10)
+    if kind != 1
+        q8x_consts(mut a, kind)
     quad := a.label()
     blk := a.label()
     a.bind(quad)
@@ -81,7 +92,11 @@ fn rows4q8_kernel(mut a Asm, vnni bool)
         a.vpxor(1, 14, 14, 14)
         a.vpsubd(1, 12, 14, 12)
         for r in 0..4
-            a.vpxor_m(1, 14, 10, q4r_row(r, 2))
+            if kind == 1
+                a.vpxor_m(1, 14, 10, q4r_row(r, 2))
+            else
+                q8x_weights(mut a, kind, r)
+                a.vpxor(1, 14, 14, 10)
             a.vmovdqa_rr(1, r, 12)
             a.vpdpbusd(1, r, 14, 13)
     else
@@ -91,7 +106,10 @@ fn rows4q8_kernel(mut a Asm, vnni bool)
         a.vpsraw_i(1, 12, 12, 8)
         a.vpsraw_i(1, 13, 13, 8)
         for r in 0..4
-            a.vmovdqu_rm(1, 14, q4r_row(r, 2))
+            if kind == 1
+                a.vmovdqu_rm(1, 14, q4r_row(r, 2))
+            else
+                q8x_weights(mut a, kind, r)
             a.vpsraw_i(1, 15, 14, 8)
             a.vpsllw_i(1, 14, 14, 8)
             a.vpsraw_i(1, 14, 14, 8)
@@ -119,8 +137,8 @@ fn rows4q8_kernel(mut a Asm, vnni bool)
     a.vpd256_rrr("fadd", 0, 0, 1)
     a.vpd256_rrr("fmul", 0, 2, 0)
     a.vpd256_rrr("fadd", 11, 11, 0)
-    a.alu_ri("add", RSI, 34)
-    a.alu_ri("add", R11, 34)
+    a.alu_ri("add", RSI, bs)
+    a.alu_ri("add", R11, bs)
     a.alu_ri("add", RCX, 32)
     a.alu_ri("add", F14, 8)
     a.alu_ri("add", F15, 8)
@@ -137,6 +155,41 @@ fn rows4q8_kernel(mut a Asm, vnni bool)
     for r in [F15, F14, F12, RBX]
         a.pop(r)
     a.ret()
+
+## Q5_0's and IQ4_NL's constants for `q8x_weights`: ymm4 15 in every byte, ymm5 the shift counts (0 in the low lane, 4 in
+## the high), ymm6 the table `kvalues_iq4nl` (IQ4_NL) or the index `i / 8` of byte `i` (Q5_0), ymm7 the bits `1 << (i %
+## 8)` and ymm8 16 in every byte (Q5_0).
+fn q8x_consts(mut a Asm, kind int)
+    qmoe_splat(mut a, 4, 1085102592571150095)
+    a.alu_ri("sub", RSP, 32)
+    qmoe_quads(mut a, 5, 0, 0, 17179869188, 17179869188)
+    if kind == 7
+        qmoe_quads(mut a, 6, 0, 72340172838076673, 144680345676153346, 217020518514230019)
+    else
+        lo := -654466911485192063
+        hi := 8167635493787864321
+        qmoe_quads(mut a, 6, lo, hi, lo, hi)
+    a.alu_ri("add", RSP, 32)
+    if kind == 7
+        qmoe_splat(mut a, 7, -9205322385119247871)
+        qmoe_splat(mut a, 8, 1157442765409226768)
+
+## Row `r`'s 32 weights of the block at rsi as signed bytes in ymm14, made as `rt.vec_qx8q5` and `rt.vec_qx8nl` make them
+## (kernels_qx8.ail): the 16 nibble bytes broadcast to both lanes, the high lane shifted right by 4 and masked with 15;
+## IQ4_NL looks them up in the table, Q5_0 takes 16 where the fifth bit (`qh` at byte 2) is clear (ymm15 scratch).
+fn q8x_weights(mut a Asm, kind int, r int)
+    a.vbroadcasti128_rm(14, q4r_row(r, if kind == 7 then 6 else 2))
+    a.vpsrlvd256(14, 14, 5)
+    a.vint_rr(1, 1, 219, 14, 14, 4)
+    if kind == 7
+        a.vint_rm(1, 2, 88, 15, 0, q4r_row(r, 2))
+        a.vint_rr(1, 2, 0, 15, 15, 6)
+        a.vint_rr(1, 1, 219, 15, 15, 7)
+        a.vint_rr(1, 1, 116, 15, 15, 7)
+        a.vint_rr(1, 1, 223, 15, 15, 8)
+        a.vint_rr(1, 1, 248, 14, 14, 15)
+    else
+        a.vint_rr(1, 2, 0, 14, 6, 14)
 
 ## `rt.vec_fold_q8kk(blk)`: the fold of `rows_q8_lanes` (compiler/rt/native/rows_q8.ail, which lists the words of `blk` and
 ## has the definition), four tokens a ymm of doubles, one row at a time: per block `acc = acc + d * (sx * v + cx)` in every

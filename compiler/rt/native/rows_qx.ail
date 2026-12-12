@@ -203,3 +203,83 @@ fn vec_fold_xs1(blk int)
         storef(yo, acc)
         yo += 8
         sb += 136
+
+## One Q5_0 or IQ4_NL token of one plane (from `rows_q`, where the fused Q8_0 kernels run): the groups of four rows in the
+## fused Q8_0 kernels with the block's weights made in place (`rt.vec_rows4q8_q5`, `rt.vec_rows4q8_nl` and their AVX2
+## forms; compiler/x64/kernels_rows4q8.ail, compiler/a64/kernels_rows4q8.ail), the one to three rows left by `rows_q`'s
+## two-step path. Both fold as `acc = acc + d * (sx * v + cx)` with the block's half `d` and the exact sum `v`, so the bits
+## are those of the two-step path. The words of `blk` are `rows_q8_one`'s (rt/native/rows_q8.ail).
+fn rows_qx_one(
+    kind int,
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    quads := (r1 - r0) / 4
+    rb := bq_stride(kind) * nb
+    mut blk := rows_scratch(128)
+    if blk == 0
+        blk = alloc_raw(128, KIND_ATOMIC)
+    yq := list_addr(ys)
+    store64(blk, str_addr(w) + 16 + wo + r0 * rb)
+    store64(blk + 8, str_addr(xt) + 16)
+    store64(blk + 16, quads)
+    store64(blk + 24, nb)
+    store64(blk + 32, load64(list_addr(sx) + 16))
+    store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
+    store64(blk + 56, rb)
+    store64(blk + 72, load64(list_addr(cx) + 16))
+    a2 := rows4_a2()
+    if kind == 7 and a2
+        vec_rows4q8_q5a(blk)
+    elif kind == 7
+        vec_rows4q8_q5(blk)
+    elif a2
+        vec_rows4q8_nla(blk)
+    else
+        vec_rows4q8_nl(blk)
+    store64(yq, load64(yq) + 4 * quads)
+    if r0 + 4 * quads < r1
+        rows_q(kind, ys, w, wo, xt, sx, cx, nb, (r0 + 4 * quads).shl(32).bit_or(r1))
+
+## `rt.vec_rows4q8_q5`, `rt.vec_rows4q8_q5a`, `rt.vec_rows4q8_nl` and `rt.vec_rows4q8_nla(blk)`: `blk[16]` groups of four
+## rows of Q5_0 (22 bytes a block) or IQ4_NL (18), one row at a time. These bodies are the definitions.
+fn vec_rows4q8_q5(blk int)
+    rows4qx_def(7, blk)
+
+fn vec_rows4q8_q5a(blk int)
+    rows4qx_def(7, blk)
+
+fn vec_rows4q8_nl(blk int)
+    rows4qx_def(9, blk)
+
+fn vec_rows4q8_nla(blk int)
+    rows4qx_def(9, blk)
+
+fn rows4qx_def(kind int, blk int)
+    st := bq_stride(kind)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    rb := load64(blk + 56)
+    cxd := load64(blk + 72)
+    for _r in 0..4 * load64(blk + 16)
+        mut acc := 0.0
+        for b in 0..nb
+            mut v := 0
+            for j in 0..32
+                q := if kind == 7 then bq_moe_w(7, w + st * b, j) else bq_iq4_w(9, w, b, j)
+                v += q * rows_q8_i8(load8(x + 32 * b + j))
+            acc = acc
+                + rows_f16(w + st * b) * (loadf(sxd + 8 * b) * v.to_float() + loadf(cxd + 8 * b))
+        storef(out, acc)
+        out += 8
+        w += rb

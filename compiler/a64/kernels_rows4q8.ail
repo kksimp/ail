@@ -4,14 +4,19 @@
 ## compiler/rt/native/rows_q8.ail. Per block each row's 32 weights meet the 32 activations by two `sdot` (exact for every
 ## byte), `addp` gathers the four rows' sums a lane a row, `sxtl` and `scvtf` make them doubles (exact), and the term `d *
 ## (sx * v + cx)` is formed with separate `fmul` and `fadd` (the rows' `d` by `ldrh` and `fcvtl`, exact) and added to the
-## accumulators.
+## accumulators. `rt.vec_rows4q8_q5` and `rt.vec_rows4q8_nl` are the same loop over Q5_0 and IQ4_NL blocks, each row's
+## weights made in v14 and v15 by `q8xa_weights` (definitions in compiler/rt/native/rows_qx.ail).
 ## x0 = blk, x1 to x4 the blocks of rows 0 to 3, x5 the activations, x12 the blocks left, x13 `sx`, x14 `cx`, x15 to x17
 ## scratch. v0 to v3 the rows' sums, v4 and v5 the sums as doubles (rows 0 and 1, rows 2 and 3), v6 `sx`, v7 `cx`, v16 to
 ## v18 `d`, v20 and v21 the activations, v14 and v15 a row's weights, v28 and v29 the accumulators.
 use codegen
 
 pub fn is_rows4q8_kernel(name str) bool
-    name == "rt.vec_rows4q8_ok" or name == "rt.vec_rows4q8_1" or name == "rt.vec_fold_q8kk"
+    name == "rt.vec_rows4q8_ok"
+        or name == "rt.vec_rows4q8_1"
+        or name == "rt.vec_rows4q8_q5"
+        or name == "rt.vec_rows4q8_nl"
+        or name == "rt.vec_fold_q8kk"
 
 pub fn gen_rows4q8_kernel(mut a Asm, name str)
     if name == "rt.vec_rows4q8_ok"
@@ -20,9 +25,15 @@ pub fn gen_rows4q8_kernel(mut a Asm, name str)
     if name == "rt.vec_fold_q8kk"
         fold_q8kk(mut a)
         return
-    rows4q8_kernel(mut a)
+    rows4q8_kernel(
+        mut a,
+        if name == "rt.vec_rows4q8_q5" then 7 elif name == "rt.vec_rows4q8_nl" then 9 else 1,
+    )
 
-fn rows4q8_kernel(mut a Asm)
+fn rows4q8_kernel(mut a Asm, kind int)
+    bs := if kind == 7 then 22 elif kind == 9 then 18 else 34
+    if kind != 1
+        q8xa_consts(mut a, kind)
     quad := a.label()
     blk := a.label()
     a.bind(quad)
@@ -40,8 +51,11 @@ fn rows4q8_kernel(mut a Asm)
     a.bind(blk)
     a.ldp_q(20, 21, 5, 0)
     for r in 0..4
-        a.ldur_q(14, 1 + r, 2)
-        a.ldur_q(15, 1 + r, 18)
+        if kind == 1
+            a.ldur_q(14, 1 + r, 2)
+            a.ldur_q(15, 1 + r, 18)
+        else
+            q8xa_weights(mut a, kind, 1 + r)
         a.vzero(r)
         a.lsdot(r, 14, 20)
         a.lsdot(r, 15, 21)
@@ -63,7 +77,7 @@ fn rows4q8_kernel(mut a Asm)
         a.vop("fmul", 4 + k, 17 + k, 4 + k)
         a.vop("fadd", 28 + k, 28 + k, 4 + k)
     for r in 0..4
-        a.alu_ri("add", 1 + r, 1 + r, 34)
+        a.alu_ri("add", 1 + r, 1 + r, bs)
     a.alu_ri("add", 5, 5, 32)
     a.alu_ri("subs", 12, 12, 1)
     a.b_cond(NE, blk)
@@ -80,6 +94,40 @@ fn rows4q8_kernel(mut a Asm)
     a.str(11, 0, 16)
     a.b_cond(NE, quad)
     a.ret()
+
+## Q5_0's and IQ4_NL's constants for `q8xa_weights`: v22 0x0f in every byte, v23 the table `kvalues_iq4nl` (IQ4_NL) or the
+## index `i / 8` of bytes 0..15 (Q5_0, v24 of bytes 16..31), v25 the bits `1 << (i % 8)` and v26 16 in every byte (Q5_0).
+fn q8xa_consts(mut a Asm, kind int)
+    a.vmovi_0f(22)
+    if kind == 7
+        qmoe_const(mut a, 23, 0, 72340172838076673)
+        qmoe_const(mut a, 24, 144680345676153346, 217020518514230019)
+        qmoe_const(mut a, 25, -9205322385119247871, -9205322385119247871)
+        a.mov_ri(9, 1157442765409226768)
+        a.vdup16b_w(26, 9)
+    else
+        qmoe_const(mut a, 23, -654466911485192063, 8167635493787864321)
+
+## The 32 weights of the block at x`b` as signed bytes in v14 (0..15) and v15 (16..31), made as `rt.vec_qx8q5` and
+## `rt.vec_qx8nl` make them (kernels_qx8.ail): the low and high nibbles of the 16 bytes; IQ4_NL looks them up in the
+## table, Q5_0 takes 16 where the fifth bit (`qh` at byte 2) is clear. v27, v30 and v31 scratch.
+fn q8xa_weights(mut a Asm, kind int, b int)
+    a.ldur_q(27, b, if kind == 7 then 6 else 2)
+    a.vand(14, 27, 22)
+    a.vushr16b(15, 27, 4)
+    if kind == 7
+        a.ldur_q(30, b, 2)
+        a.ltbl(31, 30, 23, 1)
+        a.ltbl(30, 30, 24, 1)
+        a.vcmtst16b(31, 31, 25)
+        a.vcmtst16b(30, 30, 25)
+        a.vbic(31, 26, 31)
+        a.vbic(30, 26, 30)
+        a.vsub16b(14, 14, 31)
+        a.vsub16b(15, 15, 30)
+    else
+        a.ltbl(14, 23, 14, 1)
+        a.ltbl(15, 23, 15, 1)
 
 ## `rt.vec_fold_q8kk(blk)` on ARM64: the fold of `rows_q8_lanes` as the x86-64 kernel makes it (the words of `blk` and the
 ## definition in compiler/rt/native/rows_q8.ail), two tokens a `v.2d`, `4 * blk[96]` tokens a row: per block `acc = acc + d *
