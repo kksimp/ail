@@ -302,7 +302,12 @@ fn main()
 **native.bce.6** — A `push` in a counted loop may skip the test that the
 list is full where, before the loop, the list's spare room is at least the
 number of pushes the loop can make; otherwise the loop with the test runs.
-*(ADR 0611)*
+Such a loop that calls nothing else and reads the list nowhere else may keep
+the list's length in a register and store it back where the loop exits; in a
+program where some operation can shorten a list (`pop`, `clear`, a slice),
+only for a list whose elements hold no object (numbers, `bool`, `char`), so a
+collection between turns has nothing past the stored length to mark.
+*(ADR 0611, ADR 0816)*
 
 ```ail rules=native.bce.6
 fn main()
@@ -799,7 +804,11 @@ fn main()
 **native.fwd.4** — Two lists never share part of their elements. Two list
 values are known to be different lists when each is a parameter or a list the
 function made, and they are two different values of which at least one was
-made in the function, or both are parameters (own.excl.1, own.excl.4). A
+made in the function, or both are parameters (own.excl.1, own.excl.4). A list
+the function made is also different from any list value taken in the same
+block before it was made, or after it with nothing in between, that value's own
+instruction included, using it except for its length, capacity, elements
+address or a bounds check: nothing could hold it, so no load or call gives it. A
 write to an element of one list then leaves what is known about the other
 list's elements (native.fwd.3). A loop's first block starts with what was
 known before the loop, less what any part of the loop may write, so a value

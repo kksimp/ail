@@ -1,0 +1,110 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The block sums of `rows_q4_k` for 4 to 16 token lanes with `smmla` (FEAT_I8MM, ADR 1365) on ARM64 (type.bytes.30,
+## type.bytes.33): `vec_mq4k_mmx` lays a call's `block_i8` activations out once as `smmla` operands, and `vec_mq4k_mm`
+## gives the 64-bit `sumi` and `summs` of `vec_mq4k` for every row, super-block and lane from that layout. The integers
+## are those of `vec_mq4k_dp` (exact in 32 bits), so the fold after them (`vec_fold_q4kk`) gives the same floats.
+## `vec_mq4k_xs` and `vec_mq4k_d2` are the `sdot` form (the default; `smmla` with `AIL_Q4K_MM=1`): two rows an
+## activation load, `summs` from each token's sub-block sums. Assembled on ARM64 (compiler/a64/kernels_mq4kmm.ail,
+## compiler/a64/kernels_mq4kd2.ail); these bodies are their definitions. `rows_q4k_lanes` picks them by `mq4k_mode`.
+##
+## The layout at `xr` for `nb` super-blocks of `tw` lanes (`tp = tw / 2` token pairs): first the operands, 16 bytes for
+## super-block `b`, step `ks` (columns `256 b + 8 ks` to `+ 7`) and pair `p` at `xr + ((32 b + ks) tp + p) 16`, token
+## `2 p` in the first 8 bytes and `2 p + 1` in the next; then, from `xr + 256 tw nb`, 32 bytes for super-block `b` and
+## pair `p` at `+ (b tp + p) 32`: each token's sum over each sub-block of 32 columns `s = a + 128 c` as two signed bytes,
+## `a = s & 127` (16 bytes: token `2 p` sub-blocks 0 to 7, then token `2 p + 1`) and `c = s >> 7` (16 bytes).
+
+## The bytes `vec_mq4k_mmx` writes for `nb` super-blocks of `tw` lanes.
+fn mq4k_mm_bytes(nb int, tw int) int
+    272 * tw * nb
+
+## Byte `l` (a lane) of column `c` of `block_i8` activations at `x` of `tw` lanes, as a signed number.
+fn mq4k_mm_x(x int, tw int, l int, c int) int
+    bq_i8(x + (c / 4 * tw + l) * 4 + c % 4)
+
+## The layout above at `xr` from the `block_i8` activations at `x`.
+fn vec_mq4k_mmx(x int, xr int, nb int, tw int)
+    tp := tw / 2
+    xs := xr + 256 * tw * nb
+    for b in 0..nb
+        for l in 0..tw
+            for ks in 0..32
+                for c in 0..8
+                    v := load8(x + ((64 * b + 2 * ks + c / 4) * tw + l) * 4 + c % 4)
+                    store8(xr + ((32 * b + ks) * tp + l / 2) * 16 + 8 * (l % 2) + c, v)
+            for j in 0..8
+                mut s := 0
+                for k in 0..32
+                    s = s + mq4k_mm_x(x, tw, l, 256 * b + 32 * j + k)
+                at := xs + (b * tp + l / 2) * 32 + 8 * (l % 2) + j
+                store8(at, s & 127)
+                store8(at + 16, (s >> 7) & 255)
+
+## The sums of `vec_mq4k` (`d + 8 * (((r * nb + b) * 2 + h) * tw + l)`, `h` 0 for `sumi`, 1 for `summs`) of `rows` rows of
+## `nb` Q4_K super-blocks at `p` against the layout at `xr`.
+fn vec_mq4k_mm(p int, xr int, d int, nb int, rows int, tw int)
+    tp := tw / 2
+    for r in 0..rows
+        for b in 0..nb
+            w := p + (r * nb + b) * 144
+            for l in 0..tw
+                mut sumi := 0
+                mut summs := 0
+                for j in 0..8
+                    mut dot := 0
+                    mut xs := 0
+                    for k in 0..32
+                        v := load8(w + 16 + 32 * (j / 2) + k)
+                        nib := if j % 2 == 0 then v & 15 else v >> 4
+                        ks := 4 * j + k / 8
+                        xv := bq_i8(xr + ((32 * b + ks) * tp + l / 2) * 16 + 8 * (l % 2) + k % 8)
+                        dot = dot + nib * xv
+                        xs = xs + xv
+                    sumi = sumi + bq_sm(w, j, 0) * dot
+                    summs = summs + bq_sm(w, j, 1) * xs
+                store64(d + 8 * (((r * nb + b) * 2) * tw + l), sumi)
+                store64(d + 8 * (((r * nb + b) * 2 + 1) * tw + l), summs)
+
+## The bytes `vec_mq4k_xs` writes for `nb` super-blocks of `tw` lanes.
+fn mq4k_xs_bytes(nb int, tw int) int
+    32 * tw * nb
+
+## Each lane's sum over each sub-block of 32 columns of the `block_i8` activations at `x` as a 32-bit word, for
+## `vec_mq4k_d2`: super-block `b`, lanes `4 q..4 q + 3` (word `i` lane `4 q + i`), sub-block `j` at
+## `xs + (b * tw / 4 + q) * 128 + 16 j`.
+fn vec_mq4k_xs(x int, xs int, nb int, tw int)
+    for b in 0..nb
+        for l in 0..tw
+            for j in 0..8
+                mut s := 0
+                for k in 0..32
+                    s = s + mq4k_mm_x(x, tw, l, 256 * b + 32 * j + k)
+                at := xs + (b * (tw / 4) + l / 4) * 128 + 16 * j + 4 * (l % 4)
+                for i in 0..4
+                    store8(at + i, (s >> (8 * i)) & 255)
+
+## The sums of `vec_mq4k` of `rows` rows of `nb` Q4_K super-blocks at `p` against the `block_i8` activations at `x`
+## (`summs` from the sub-block sums at `xs` of `vec_mq4k_xs`, which are those of `x`).
+fn vec_mq4k_d2(p int, x int, xs int, d int, nb int, rows int, tw int)
+    bmq_ref4k(p, x, d, nb, rows, tw)
+
+## Which kernels `rows_q4k_lanes` takes on ARM64 for one-plane and three-plane blocks: 2 the two-row `sdot` ones (`dp_ok`;
+## the default: 2 to 4% faster than `smmla` on an M2, the same end to end), 1 the `smmla` ones where FEAT_I8MM is
+## (`mm_ok`, not `AIL_I8MM=0`) and the environment has `AIL_Q4K_MM=1`, 0 `vec_mq4k_dp` (`AIL_CPU_GEMM=0`, the switch of
+## the fused x86-64 kernels, or no dot product). Bits 10 and 11 of `DOTPROD_OK` (bdp.ail) keep the answer of
+## `AIL_Q4K_MM`: 0 not asked yet, 1 `smmla`, 2 not.
+fn mq4k_mode() int
+    t := target()
+    if not (t == 1 or t == 2) or not dp_ok() or dp_z() or not rq4k_on()
+        return 0
+    if not mm_ok()
+        return 2
+    p := global(DOTPROD_OK)
+    mut v := load64(p).shr(10).bit_and(3)
+    if v == 0
+        e := env_raw("AIL_Q4K_MM")
+        on := str_addr(e) != 0 and load64(str_addr(e)) == 1 and load8(str_addr(e) + 16) == 49
+        v = if on then 1 else 2
+        store64(p, load64(p).bit_and(-3073).bit_or(v.shl(10)))
+    if v == 1 then 1 else 2
