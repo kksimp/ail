@@ -2338,8 +2338,10 @@ fn main()
     print(ys)                            # 0.5 * 96 and 2^(129 - 128) * 192: [48.0, 384.0]
 ```
 
-**type.bytes.73** — *(experimental)* `ys.rows_iq2_xxs(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_iq2_xs` and `ys.rows_iq2_s`
-on a `List[float]` push one float for each GGUF IQ2_XXS, IQ2_XS or IQ2_S row `r0..r1` of `w` (`nb` super-blocks of 256
+**type.bytes.73** — *(experimental)*
+`ys.rows_iq2_xxs`, `rows_iq2_xs` and `rows_iq2_s` push
+GGUF IQ2 rows' products, read in place. `ys.rows_iq2_xxs(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_iq2_xs` and
+`ys.rows_iq2_s` on a `List[float]` push one float for each GGUF IQ2_XXS, IQ2_XS or IQ2_S row `r0..r1` of `w` (`nb` super-blocks of 256
 weights a row: 66, 74 and 82 bytes, ggml's `block_iq2_xxs`, `block_iq2_xs` and `block_iq2_s`) against 8-bit activations.
 Each super-block is a half-precision `d`, then for each block of 32 weights four groups of 8, each an index into the
 format's codebook (llama.cpp's `iq2xxs_grid`, `iq2xs_grid`, `iq2s_grid`: entries of eight sizes 8, 25 or 43) with eight
@@ -2355,9 +2357,6 @@ than 2^27 floats trap. *(ADR 1573)*
 
 ```ail rules=type.bytes.73
 fn main()
-    # One IQ2_XXS super-block: d = 1.0; every block's four indices 0 (codebook entry 0: eight 8s), no signs, and the
-    # scale `s` of block `ib` (the top 4 bits of its second word) equal to `ib`, so block `ib`'s weights are
-    # 1 / 8 * (2 * ib + 1) * 8 = 2 * ib + 1.
     mut blk := List[u8]()
     blk.push_f16_le(1.0)
     for ib in 0..8
@@ -2365,6 +2364,7 @@ fn main()
         blk.push_u32_le(ib << 28)
     xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
     mut ys := List[float]()
+    # d = 1.0, indices 0 (entry 0: eight 8s), no signs, block `ib`'s scale `ib`: weights 2 * ib + 1.
     ys.rows_iq2_xxs(bytes.from_list(blk), xt, [0.5], [], 1, 0, 1)
     print(ys)                            # 0.5 * (1 + 3 + ... + 15) * 32 * 2: [2048.0]
 ```
