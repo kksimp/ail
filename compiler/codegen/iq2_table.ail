@@ -1,0 +1,44 @@
+## The table of the IQ2 row kernels (type.bytes.73, ADR 1573), the same bytes on every target: `rt.vec_iq2_tab` returns
+## its address, and the assembled kernels (compiler/x64/kernels_iq2.ail, compiler/a64/kernels_iq2.ail) and the AIL
+## definitions (compiler/rt/native/rows_iq2.ail) read it. The parts, at these offsets:
+## - the three codebooks (iq2_grids.ail), eight bytes an entry, each byte 8, 25 or 43;
+## - `IQ2_TAB_SIGN`: for each byte `s` of eight sign bits, eight bytes, byte `j` -1 (0xff) when bit `j` of `s` is set, else 1;
+## - `IQ2_TAB_KSIGN`: for each 7-bit sign group `i`, the eight bytes of `IQ2_TAB_SIGN` of `i` with its parity as bit 7
+##   (ggml's `ksigns_iq2xs`);
+## - `IQ2_TAB_SCALE`: for each scale byte `b`, sixteen 16-bit words, eight of `2 * (b & 15) + 1` then eight of
+##   `2 * (b >> 4) + 1`.
+
+pub IQ2_TAB_XXS := 0
+pub IQ2_TAB_XS := 2048
+pub IQ2_TAB_S := 6144
+pub IQ2_TAB_SIGN := 14336
+pub IQ2_TAB_KSIGN := 16384
+pub IQ2_TAB_SCALE := 17408
+pub IQ2_TAB_BYTES := 25600
+
+## The table's bytes, in order.
+pub fn iq2_table() List[int]
+    mut t := List[int]()
+    t.reserve(IQ2_TAB_BYTES)
+    for g in [IQ2_GRID_XXS, IQ2_GRID_XS, IQ2_GRID_S]
+        b := bytes.from_hex(g) else b""
+        for e in 0..b.len() / 2
+            c := b.u16_be(2 * e)
+            for j in 0..8
+                t.push([8, 25, 43][(c >> (2 * j)) & 3])
+    for s in 0..256
+        iq2_signs(mut t, s)
+    for i in 0..128
+        iq2_signs(mut t, i | ((i.count_ones() & 1) << 7))
+    for b in 0..256
+        for h in 0..2
+            v := 2 * ((b >> (4 * h)) & 15) + 1
+            for _w in 0..8
+                t.push(v)
+                t.push(0)
+    t
+
+## The eight sign bytes of the sign bits `s`.
+fn iq2_signs(mut t List[int], s int)
+    for j in 0..8
+        t.push(if ((s >> j) & 1) == 1 then 255 else 1)

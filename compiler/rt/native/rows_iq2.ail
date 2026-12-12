@@ -1,0 +1,262 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `ys.rows_iq2_xxs(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_iq2_xs(...)` and `ys.rows_iq2_s(...)` (type.bytes.73, ADR 1573,
+## provisional numbers): GGUF IQ2_XXS, IQ2_XS and IQ2_S rows against 8-bit activations, the integer sums and their fold in one
+## call, one row at a time in an assembled kernel (`rt.vec_riq2_*`: compiler/x64/kernels_iq2.ail with AVX2,
+## compiler/a64/kernels_iq2.ail with `sdot`), else by `riq2_def`. `fmt` is 0 (IQ2_XXS, 66-byte super-blocks), 1 (IQ2_XS, 74)
+## or 2 (IQ2_S, 82); the layouts are ggml's `block_iq2_xxs`, `block_iq2_xs` and `block_iq2_s` (ggml/src/ggml-quants.c, MIT):
+## a half `d`, then for each block of 32 weights four groups of 8, each an index into a codebook (`rt.vec_iq2_tab`,
+## compiler/codegen/iq2_table.ail) with eight sign bits, and a 4-bit scale `s` a block (IQ2_XXS) or a half block (the others).
+## A weight is `d / 8 * (2s + 1) * grid * sign`. So a super-block's sum against `i8` activations is the exact integer
+## `v = sum((2s + 1) * sum(grid * sign * x))` (below 2^26 in size), and a row is `acc = acc + sx * (d / 8 * v)` over its
+## super-blocks in order, every multiply and add rounded on its own: the bits are the same on every target.
+
+## The bytes of a super-block of `fmt`.
+fn riq2_bytes(fmt int) int
+    66 + 8 * fmt
+
+## Why a call does not run (the codes of `rows_iq2_trap`): `wn` the bytes of `w`, `n` those of `xt`, `sn` and `cn` the
+## lengths of `sx` and `cx`.
+fn rows_iq2_check(
+    fmt int,
+    wn int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+) int
+    if nb < 1 or nb > 1048576
+        return 1
+    if r0 < 0 or r1 < r0 or r1 > 2147483647 or r1 * nb * riq2_bytes(fmt) > wn
+        return 2
+    n := load64(str_addr(xt))
+    sn := load64(list_addr(sx))
+    xk := 256 * nb
+    if sn == 0 or sn % nb != 0
+        return 4
+    if load64(list_addr(cx)) != 0
+        return 5
+    k := sn / nb
+    if k == 1
+        return if n == xk or n == 3 * xk then 0 else 3
+    # 2 to 16 tokens of one plane in the lanes of `block_i8` (type.bytes.24).
+    if k > 16 or (n != 4 * xk and n != 8 * xk and n != 16 * xk) or n / xk < k
+        return 3
+    if (r1 - r0) * k > 134217728
+        return 6
+    0
+
+fn rows_iq2_trap(code int, name str, head str, tail str)
+    flush()
+    out_str(head)
+    out_str("`")
+    out_str(name)
+    if code == 1
+        out_str("` needs `nb`, the super-blocks of a row, from 1 to 1048576\n")
+    elif code == 2
+        out_str("` needs rows `r0 <= r1` inside the weights (`nb` super-blocks a row)\n")
+    elif code == 3
+        out_str("` needs `xt` from `block_i8(256 * nb)` (one token's one plane, or its three planes as they are, or 2 to 16 tokens in lanes)\n")
+    elif code == 4
+        out_str("` needs `sx` to hold one number a super-block for each token\n")
+    elif code == 5
+        out_str("` takes an empty `cx`: the IQ2 formats have no rounding correction\n")
+    else
+        out_str("` would push more than 134217728 numbers; take fewer rows\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)
+
+## 1 where the kernels are assembled (x86-64 and ARM64); this body (0) is what other targets run.
+fn vec_riq2_ok() int
+    0
+
+## The address of the table of compiler/codegen/iq2_table.ail (assembled into the code on every target).
+fn vec_iq2_tab() int
+    0
+
+## Whether the assembled kernels run: x86-64 (AVX2 is the baseline), ARM64 with `sdot`; `AIL_ROWS4=0` turns them off.
+fn riq2_fast() bool
+    t := target()
+    rows4_on() and vec_riq2_ok() == 1 and (t == 0 or t == 3 or arm_dp())
+
+## The control words of a call: 0 the weights of the first row, 8 the activations (plane `p` at `+ p * blk[48]`), 16 the
+## rows, 24 `nb`, 32 `sx` (one double a super-block), 40 the doubles out (one a row, in order), 48 the columns
+## (`256 * nb`), 56 the bytes of a row, 64 the table.
+RIQ2_BLK := 128
+
+## `ys.rows_iq2_*` (lowered by compiler/mir/lower_iq2.ail after `rows_iq2_check`): `span` is `r0 << 32 | r1`. `(r1 - r0) * k`
+## floats are pushed, element `row * k + token`. Nothing here allocates after `rows_room` (the call runs from `par` tasks).
+fn rows_iq2(
+    fmt int,
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    span int,
+)
+    r0 := span.shr(32)
+    r1 := span.bit_and(4294967295)
+    rows := r1 - r0
+    k := load64(list_addr(sx)) / nb
+    rows_room(ys, rows * k)
+    if rows == 0
+        return
+    n := load64(str_addr(xt))
+    cols := 256 * nb
+    rb := riq2_bytes(fmt) * nb
+    yq := list_addr(ys)
+    y := load64(yq + 16) + 8 * load64(yq)
+    wa := str_addr(w) + 16 + wo + r0 * rb
+    xa := str_addr(xt) + 16
+    sa := load64(list_addr(sx) + 16)
+    need := RIQ2_BLK + (if k == 1 then 0 else cols + 8 * nb + 8 * rows)
+    mut blk := rows_scratch(need)
+    if blk == 0
+        blk = alloc_raw(need, KIND_ATOMIC)
+    store64(blk + 24, nb)
+    store64(blk + 48, cols)
+    store64(blk + 56, rb)
+    store64(blk + 64, vec_iq2_tab())
+    if k == 1
+        riq2_run(fmt, blk, wa, xa, sa, y, rows, if n == cols then 1 else 3)
+        store64(yq, load64(yq) + rows)
+        return
+    # Several tokens: each token's plane taken out of the lanes and its `sx` gathered, its rows run as one token's into
+    # the scratch, then spread to element `row * k + token`. Two 4-byte groups a word, each read as the high half of the
+    # word before it (`t` or the group past 0) so nothing is read past `xt`.
+    tw := n / cols
+    xs := blk + RIQ2_BLK
+    ss := xs + cols
+    os := ss + 8 * nb
+    for t in 0..k
+        for h in 0..32 * nb
+            i0 := 2 * h * tw + t
+            i1 := i0 + tw
+            lo := if i0
+                == 0 then load64(xa).bit_and(4294967295) else load64(xa + 4 * i0 - 4).shr(32).bit_and(4294967295)
+            hi := load64(xa + 4 * i1 - 4).shr(32).bit_and(4294967295)
+            store64(xs + 8 * h, lo.bit_or(hi.shl(32)))
+        for b in 0..nb
+            store64(ss + 8 * b, load64(sa + 8 * (b * k + t)))
+        riq2_run(fmt, blk, wa, xs, ss, os, rows, 1)
+        for r in 0..rows
+            store64(y + 8 * (r * k + t), load64(os + 8 * r))
+    store64(yq, load64(yq) + rows * k)
+
+## One token's `rows` rows from raw addresses: weights `wa`, activations `xa` (`planes` planes), `sx` at `sp`, doubles out
+## at `y`.
+fn riq2_run(fmt int, blk int, wa int, xa int, sp int, y int, rows int, planes int)
+    store64(blk, wa)
+    store64(blk + 8, xa)
+    store64(blk + 16, rows)
+    store64(blk + 32, sp)
+    store64(blk + 40, y)
+    if not riq2_fast()
+        riq2_def(blk, fmt, planes)
+    elif fmt == 0 and planes == 1
+        vec_riq2_xxs_1(blk)
+    elif fmt == 0
+        vec_riq2_xxs_3(blk)
+    elif fmt == 1 and planes == 1
+        vec_riq2_xs_1(blk)
+    elif fmt == 1
+        vec_riq2_xs_3(blk)
+    elif planes == 1
+        vec_riq2_s_1(blk)
+    else
+        vec_riq2_s_3(blk)
+
+## The kernels; these bodies are their definitions.
+fn vec_riq2_xxs_1(blk int)
+    riq2_def(blk, 0, 1)
+
+fn vec_riq2_xxs_3(blk int)
+    riq2_def(blk, 0, 3)
+
+fn vec_riq2_xs_1(blk int)
+    riq2_def(blk, 1, 1)
+
+fn vec_riq2_xs_3(blk int)
+    riq2_def(blk, 1, 3)
+
+fn vec_riq2_s_1(blk int)
+    riq2_def(blk, 2, 1)
+
+fn vec_riq2_s_3(blk int)
+    riq2_def(blk, 2, 3)
+
+## The definition: `blk[16]` rows of `fmt` from `blk[0]`, each super-block's planes joined as `s0 + 256 * s1 + 65536 * s2`
+## and folded as `acc = acc + sx * (d * 0.125 * v)` (`d * 0.125` is exact).
+fn riq2_def(blk int, fmt int, planes int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    cols := load64(blk + 48)
+    tab := load64(blk + 64)
+    bs := riq2_bytes(fmt)
+    for _r in 0..load64(blk + 16)
+        mut acc := 0.0
+        for b in 0..nb
+            bp := w + bs * b
+            mut v := 0
+            mut m := 1
+            for p in 0..planes
+                v += m * riq2_sum(fmt, tab, bp, x + p * cols + 256 * b)
+                m *= 256
+            acc = acc + loadf(sxd + 8 * b) * (rows_f16(bp) * 0.125 * v.to_float())
+        storef(out, acc)
+        out += 8
+        w += bs * nb
+
+## The integer sum of the super-block at `bp` against the 256 `i8` activations at `xa`.
+fn riq2_sum(fmt int, tab int, bp int, xa int) int
+    mut s := 0
+    for ib in 0..8
+        for l in 0..4
+            mut g := 0
+            mut sg := 0
+            mut sc := 0
+            if fmt == 0
+                a1 := riq2_u32(bp + 6 + 8 * ib)
+                g = load8(bp + 2 + 8 * ib + l)
+                sg = riq2_ksign(a1.shr(7 * l).bit_and(127))
+                sc = a1.shr(28)
+            elif fmt == 1
+                q := load8(bp + 2 + 8 * ib + 2 * l) + 256 * load8(bp + 3 + 8 * ib + 2 * l)
+                g = q.bit_and(511)
+                sg = riq2_ksign(q.shr(9))
+                sc = load8(bp + 66 + ib).shr(4 * (l / 2)).bit_and(15)
+            else
+                g = load8(bp + 2 + 4 * ib + l) + 256 * load8(bp + 66 + ib).shr(2 * l).bit_and(3)
+                sg = load8(bp + 34 + 4 * ib + l)
+                sc = load8(bp + 74 + ib).shr(4 * (l / 2)).bit_and(15)
+            gp := tab + 2048 * fmt * (fmt + 1) / 2 + 8 * g
+            xp := xa + 32 * ib + 8 * l
+            mut t := 0
+            for j in 0..8
+                xv := load8(xp + j)
+                p := load8(gp + j) * (if xv >= 128 then xv - 256 else xv)
+                t += if sg.shr(j).bit_and(1) == 1 then -p else p
+            s += (2 * sc + 1) * t
+    s
+
+## The little-endian 32-bit word at `a`.
+fn riq2_u32(a int) int
+    load8(a) + 256 * load8(a + 1) + 65536 * load8(a + 2) + 16777216 * load8(a + 3)
+
+## ggml's `ksigns_iq2xs[i]`: the seven sign bits `i` with their parity as the eighth.
+fn riq2_ksign(i int) int
+    mut p := 0
+    for j in 0..7
+        p += i.shr(j).bit_and(1)
+    i.bit_or(p.bit_and(1).shl(7))

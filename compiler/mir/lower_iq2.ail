@@ -1,0 +1,50 @@
+## `ys.rows_iq2_xxs(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_iq2_xs(...)` and `ys.rows_iq2_s(...)` on a `List[float]`
+## (type.bytes.73, ADR 1573): by `rt.rows_iq2` (rt/native/rows_iq2.ail) after `rt.rows_iq2_check`; a failure is a call of
+## `rt.rows_iq2_trap` in a cold block. `w` written as a slice of a variable or of a field is read in place, as for `dot_i8`.
+use ast
+
+## The methods this file lowers.
+fn is_iq2_name(name str) bool
+    name == "rows_iq2_xxs" or name == "rows_iq2_xs" or name == "rows_iq2_s"
+
+## The runtime `fmt` of `name`: 0 IQ2_XXS, 1 IQ2_XS, 2 IQ2_S.
+fn iq2_fmt(name str) int
+    if name == "rows_iq2_xxs"
+        return 0
+    if name == "rows_iq2_xs"
+        return 1
+    2
+
+## `ys.rows_iq2_*(...)` with `ys` lowered; none (not this call) for arguments it does not take.
+fn Lower.rows_iq2_call(mut self, ys Val, name str, args List[ast.Arg], npos ast.Pos) Val?
+    w := self.bdot_operand(args[0].value)?
+    xt := self.lower_value(args[1].value, Ty.Bytes)?
+    sx := self.rows_floats(args[2].value, Ty.Float)?
+    cx := self.rows_floats(args[3].value, Ty.Float)?
+    mut n := List[Val]()
+    for i in 4..7
+        n.push(self.lower_value(args[i].value, Ty.Int)?)
+    if xt.ty != Ty.Bytes
+        return self.unsupported(npos, "`.{name}()` with these arguments")
+    for v in n
+        if v.ty != Ty.Int
+            return self.unsupported(npos, "`.{name}()` with these arguments")
+    f := konst(iq2_fmt(name), Ty.Int)
+    wn := op("sub", [w.to, w.from], Ty.Int)
+    code := call(
+        "rt.rows_iq2_check",
+        [f, wn, xt.id, sx.id, cx.id, n[0].id, n[1].id, n[2].id],
+        Ty.Int,
+    )
+    fail := new_block()
+    self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts("type.bytes.73", npos)
+    call("rt.rows_iq2_trap", [code, self.str_value(name), texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+    span := op("add", [op("mul", [n[1].id, konst(4294967296, Ty.Int)], Ty.Int), n[2].id], Ty.Int)
+    call("rt.rows_iq2", [f, ys.id, w.list, w.from, xt.id, sx.id, cx.id, n[0].id, span], Ty.Unit)
+    Val(id: -1, ty: Ty.Unit)
