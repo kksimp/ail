@@ -1,0 +1,121 @@
+# type.bytes.74 (ADR 1574): `sums_tq2_0` and `rows_tq2_0`, bit for bit what a loop over the blocks written with the
+# format's definition gives: one block and several, one plane and three, one token and several, odd row counts, every
+# code (3 included, the weight 2 a TQ2_0 writer never makes) and activations of -128.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Noise with every eleventh byte -128.
+fn acts(n int, seed int) bytes
+    b := noise(n, seed)
+    bytes.from_list([(if i % 11 == 3 then 128 else b.u8(i)).to_u8() for i in 0..n])
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i]
+            return false
+    true
+
+## `n` blocks: 64 code bytes of noise, then a half-precision `d` (a subnormal, a negative, a zero and a large one among
+## them).
+fn blocks(n int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    body := noise(n * 64, seed)
+    mut out := List[u8]()
+    for b in 0..n
+        for i in 0..64
+            out.push_u8(body.u8(b * 64 + i))
+        out.push_f16_le(pool[(b * 7 + seed) % pool.len()])
+    bytes.from_list(out)
+
+## Weight `j` of block `b` of the row at byte `o` of `w`, by the definition of type.bytes.74.
+fn weight(w bytes, o int, b int, j int) int
+    v := w.u8(o + 66 * b + 32 * (j / 128) + j % 32)
+    ((v >> (2 * ((j % 128) / 32))) & 3) - 1
+
+fn ref_sums(w bytes, x bytes, nb int) List[int]
+    mut out := List[int]()
+    for b in 0..nb
+        mut s := 0
+        for j in 0..256
+            s += weight(w, 0, b, j) * x.i8(256 * b + j)
+        out.push(s)
+    out
+
+fn sums(nb int)
+    w := blocks(nb, 11 + nb)
+    x := acts(256 * nb, 40 + nb)
+    mut got := [7, 7, 7]
+    got.sums_tq2_0(w, x)
+    print("tq2_0 sums nb {nb} {got == ref_sums(w, x, nb)} {got.len()}")
+
+## The loop a caller writes without `rows_tq2_0`: `k` tokens of `planes` planes, `xs` their planes one after the other
+## (token `t`'s plane `p` at `(planes * t + p) * cols`).
+fn ref_rows(
+    w bytes,
+    xs bytes,
+    planes int,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+) List[float]
+    k := sx.len() / nb
+    cols := 256 * nb
+    mut ys := List[float]()
+    for r in r0..r1
+        o := r * 66 * nb
+        for j in 0..k
+            mut acc := 0.0
+            for h in 0..nb
+                mut vs := List[int]()
+                for p in 0..planes
+                    base := (planes * j + p) * cols + 256 * h
+                    mut s := 0
+                    for t in 0..256
+                        s += weight(w, o, h, t) * xs.i8(base + t)
+                    vs.push(s)
+                d := w.f16_le(o + 66 * h + 64)
+                if planes == 1
+                    acc = acc + d * (sx[h * k + j] * vs[0].to_float() + cx[h * k + j])
+                else
+                    v := vs[0].wrapping_add(vs[1] << 8).wrapping_add(vs[2] << 16)
+                    acc = acc + d * sx[h * k + j] * v.to_float()
+            ys.push(acc)
+    ys
+
+fn rows(label str, k int, planes int, nrows int, nb int)
+    w := blocks(nrows * nb, 5 + nrows)
+    mut xs := noise(0, 1)
+    for t in 0..k * planes
+        xs = xs.concat(acts(256 * nb, 200 + t))
+    xt := xs.block_i8(256 * nb)
+    sx := fl(nb * k, 2)
+    cx := if planes == 1 then fl(nb * k, 6) else []
+    mut ys := [1.5]
+    ys.rows_tq2_0(w, xt, sx, cx, nb, 1, nrows)
+    want := [1.5].concat(ref_rows(w, xs, planes, sx, cx, nb, 1, nrows))
+    print("tq2_0 {label} {same(ys, want)} {ys.len()}")
+
+fn main()
+    for nb in [1, 2, 3, 5, 8]
+        sums(nb)
+    rows("one token one plane odd rows", 1, 1, 9, 3)
+    rows("one token one plane even rows", 1, 1, 8, 2)
+    rows("one token three planes", 1, 3, 7, 3)
+    rows("four tokens one plane", 4, 1, 5, 2)
+    rows("seven tokens one plane", 7, 1, 4, 3)
+    rows("two tokens three planes", 2, 3, 6, 2)
+    rows("sixteen tokens one plane", 16, 1, 3, 2)
+    rows("many rows", 1, 1, 70, 4)

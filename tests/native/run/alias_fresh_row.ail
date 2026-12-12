@@ -1,0 +1,25 @@
+# native.fwd.4, native.vec.4: a list a function makes is apart from a list taken in the same block before it was
+# made, or after it with nothing holding it, so a comprehension over such a row runs in vector lanes; a row taken
+# from where an earlier new list was put is still read with the values that list was given.
+
+struct Lin
+    rows int
+    bias List[float]
+
+fn biased(m Lin, out List[List[float]]) List[List[float]]
+    [[v + m.bias[r] for v in out[r]] for r in 0..m.rows]
+
+fn chain(n int) List[List[float]]
+    mut rows := [[1.0, 2.0, 3.0, 4.0, 5.0]]
+    for _k in 0..n
+        prev := rows[rows.len() - 1]
+        rows.push([v * 2.0 - 1.0 for v in prev])
+    rows
+
+fn main()
+    out := [[(r * 7 + c).to_float() * 0.5 for c in 0..(r + 3)] for r in 0..9]
+    m := Lin(rows: 9, bias: [r.to_float() - 4.0 for r in 0..9])
+    b := biased(m, out)
+    print("{b[0]} {b[8]}")
+    c := chain(6)
+    print("{c[6]} {c[0]}")

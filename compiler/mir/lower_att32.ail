@@ -1,0 +1,72 @@
+## `out.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, scale)` on a `List[float]` (type.bytes.65): the
+## checks (`rt.att32_check`, a failure `rt.att32_trap` in a cold block), then `rt.nn_attend_f16` (rt/native/att32.ail).
+use ast
+
+## The `List[bytes]` the expression `e` gives, or none.
+fn Lower.att32_blocks(mut self, e ast.Expr) Val?
+    v := deref_use(self.lower_value(e, Ty.List(Ty.Bytes))?, expr_pos(e))
+    if v.ty != Ty.List(Ty.Bytes)
+        return none
+    v
+
+fn Lower.att32_call(mut self, xs Val, args List[ast.Arg], npos ast.Pos) Val?
+    q := self.nn_floats(args[0].value)?
+    qb := self.nn_int(args[1].value)?
+    rows := self.nn_int(args[2].value)?
+    hd := self.nn_int(args[3].value)?
+    n0 := self.nn_int(args[4].value)?
+    grp := self.nn_int(args[5].value)?
+    ks := self.att32_blocks(args[6].value)?
+    kb := self.nn_int(args[7].value)?
+    step := self.nn_int(args[8].value)?
+    vs := self.att32_blocks(args[9].value)?
+    vb := self.nn_int(args[10].value)?
+    scale := self.lower_value(args[11].value, Ty.Float)?
+    if scale.ty != Ty.Float
+        return none
+    code := call(
+        "rt.att32_check",
+        [
+            self.nn_len(q).id,
+            qb.id,
+            rows.id,
+            hd.id,
+            n0.id,
+            grp.id,
+            self.nn_len(ks).id,
+            kb.id,
+            step.id,
+            self.nn_len(vs).id,
+            vb.id,
+        ],
+        Ty.Int,
+    )
+    fail := new_block()
+    self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts("type.bytes.65", npos)
+    call("rt.att32_trap", [code, self.str_value("attend_f16"), texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+    call(
+        "rt.nn_attend_f16",
+        [
+            xs.id,
+            q.id,
+            qb.id,
+            rows.id,
+            hd.id,
+            n0.id,
+            grp.id,
+            ks.id,
+            kb.id,
+            step.id,
+            vs.id,
+            vb.id,
+            scale.id,
+        ],
+        Ty.Unit,
+    )
+    Val(id: -1, ty: Ty.Unit)
