@@ -1,0 +1,135 @@
+## std.gpu.55, std.gpu.61: the flash attention of prefill (`quant.attn_flash_pipeline`, `tools/gpu/msl/flash.h`). On every host
+## its MSL translates to SPIR-V and PTX for two head dimensions and both blocks; where the SIMD-group kernels run, batches at
+## several positions, with one part and with several added by `attn_merge_tok`, are within `1e-4` of the attention computed
+## here from the same f32 queries and half keys and values. Prints `gpu flash ok` on every host.
+use std.gpu
+use std.gpu.decode
+use std.gpu.msl
+use std.gpu.ptx
+use std.gpu.quant
+
+## The half-precision bits of `x`, a normal number with at most 11 significant bits or zero.
+fn half_bits(x float) int
+    if x == 0.0
+        return 0
+    mut a := x.abs()
+    mut e := 15
+    while a >= 2.0
+        a = a / 2.0
+        e += 1
+    while a < 1.0
+        a = a * 2.0
+        e -= 1
+    (if x < 0.0 then 0x8000 else 0) + e * 1024 + ((a - 1.0) * 1024.0).to_int()
+
+## A key or value of the test: a multiple of 1/16 in [-0.5, 0.5], exact in half precision.
+fn kv(i int, salt int) float
+    ((i * 37 + salt * 11) % 17 - 8).to_float() / 16.0
+
+fn halves(xs List[float]) bytes
+    mut out := List[u8]()
+    for x in xs
+        b := half_bits(x)
+        out.push((b % 256).to_u8())
+        out.push((b / 256).to_u8())
+    bytes.from_list(out)
+
+## The largest difference of one batch's flash attention from the attention computed here.
+fn case(dev gpu.Device, hd int, nkv int, rep int, pos0 int, ntok int, nc int) float ! gpu.GpuError
+    nh := nkv * rep
+    full := pos0 + ntok
+    cap := (full + 7) / 8 * 8
+    stride := nh * hd + 2 * nkv * hd
+    q := [((i * 29 + 3) % 23 - 11).to_float() / 8.0 for i in 0..ntok * stride]
+    ks := [if i < full * nkv * hd then kv(i, 1) else 0.0 for i in 0..cap * nkv * hd]
+    vs := [if i < full * nkv * hd then kv(i, 2) else 0.0 for i in 0..cap * nkv * hd]
+    qb := dev.buffer(4 * ntok * stride)?
+    qb.write_f32(q)
+    kc := dev.upload(halves(ks))?
+    vc := dev.upload(halves(vs))?
+    out := dev.buffer(4 * ntok * nh * hd)?
+    part := dev.buffer(4 * ntok * nh * nc * (hd + 4))?
+    bk := 32
+    nsg := 4
+    span := ((full + nc - 1) / nc + bk - 1) / bk * bk
+    ntg := (rep * ((ntok + 7) / 8) + nsg - 1) / nsg
+    scale := 1.0 / hd.to_float().sqrt()
+    sb := decode.f32_bits(scale.to_f32())
+    p := quant.attn_flash_pipeline(dev, hd, bk, nsg)?
+    mut jobs := [gpu.Job(
+        p: p,
+        bufs: [qb, kc, vc, out, part],
+        consts: [pos0, ntok, nkv, rep, sb, stride, nc, span],
+        n: nkv * ntg * nc * 32 * nsg,
+        tg: 32 * nsg,
+    )]
+    if nc > 1
+        jobs.push(gpu.Job(
+            p: quant.gemv_entry_pipeline(dev, "attn_merge_tok", 1, 1, 1)?,
+            bufs: [part, out],
+            consts: [hd, nc],
+            n: ntok * nh * 32,
+            tg: 32,
+        ))
+    dev.run_all(jobs)?
+    got := out.read_f32(ntok * nh * hd)
+    mut worst := 0.0
+    for t in 0..ntok
+        n := pos0 + t + 1
+        for h in 0..nh
+            kvh := h / rep
+            mut s := List[float]()
+            mut mx := -1.0e30
+            for pp in 0..n
+                mut d := 0.0
+                for e in 0..hd
+                    d += q[t * stride + h * hd + e] * ks[(pp * nkv + kvh) * hd + e]
+                s.push(d * scale)
+                mx = mx.max(d * scale)
+            mut tot := 0.0
+            for pp in 0..n
+                s[pp] = (s[pp] - mx).exp()
+                tot += s[pp]
+            for e in 0..hd
+                mut o := 0.0
+                for pp in 0..n
+                    o += s[pp] * vs[(pp * nkv + kvh) * hd + e]
+                worst = worst.max((got[(t * nh + h) * hd + e] - o / tot).abs())
+    worst
+
+fn main() ! gpu.GpuError
+    for d in [[128, 32, 4], [64, 64, 8], [32, 32, 4]]
+        src := "#define FA_D {d[0]}\n#define FA_BK {d[1]}\n#define FA_NSG {d[2]}\n{quant.FLASH_MSL}"
+        lib := msl.compile(src) else e
+            assert(false, "{e.why}")
+            return
+        k := lib.kernel("attn_flash_tok") else e
+            assert(false, "{e.why}")
+            return
+        assert(
+            k.nbufs == 5 and k.nconsts == 8 and k.simd,
+            "attn_flash_tok: 5 buffers, 8 constants, SIMD-group operations",
+        )
+        _ := ptx.from_spirv(k.words) else e
+            assert(false, "{e.why}")
+            ""
+    dev := gpu.open() else
+        print("gpu flash ok")
+        return
+    if not dev.msl_simd()
+        print("gpu flash ok")
+        return
+    for c in [
+        [64, 2, 3, 0, 21, 1],
+        [64, 2, 3, 37, 21, 1],
+        [128, 2, 6, 300, 64, 1],
+        [128, 2, 6, 300, 64, 3],
+        [32, 1, 2, 2040, 17, 5],
+        [64, 4, 1, 5, 3, 2],
+    ]
+        err := case(dev, c[0], c[1], c[2], c[3], c[4], c[5])?
+        assert(
+            err <= 0.0001,
+            "flash attention hd {c[0]} nkv {c[1]} rep {c[2]} pos0 {c[3]} ntok {c[4]} nc {c[5]}: off by {err}",
+        )
+    print("gpu flash ok")
