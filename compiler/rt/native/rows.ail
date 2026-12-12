@@ -103,6 +103,17 @@ fn rows_q_check(
     xk := nb * bq_xstride(kind)
     if kind == 3
         return rows_q6k_check(n, xk, load64(list_addr(sx)), load64(list_addr(cx)), nb, r1 - r0)
+    # Q3_K and Q2_K: one token, or 2 to 16 of one plane in lanes (rt/native/rows_q3k.ail).
+    if kind == 5 or kind == 6
+        return rows_q3k_check(
+            kind == 5,
+            n,
+            xk,
+            load64(list_addr(sx)),
+            load64(list_addr(cx)),
+            nb,
+            r1 - r0,
+        )
     # Q4_K and Q5_K also take the three raw digit planes of one token (`3 * xk` bytes, rt/native/rows_q4k.ail,
     # rows_q5k.ail).
     kk := kind == 2 or kind == 4
@@ -653,6 +664,10 @@ fn rows_q(
     # One Q4_K token, fused or as three raw planes (rt/native/rows_q4k.ail).
     if kind == 2 and k == 1 and (rows_q4k_raw3(xt, nb) or rows4q_ok() or rows4_a2())
         rows_q4k_one(ys, w, wo, xt, sx, nb, r0, r1)
+        return
+    # Q3_K and Q2_K tokens (rt/native/rows_q3k.ail; `rows_q3k_check` takes no other shape).
+    if kind == 5 or kind == 6
+        rows_q3k_one(kind == 5, ys, w, wo, xt, sx, cx, nb, r0, r1)
         return
     # One Q5_K token, one plane or three raw planes (rt/native/rows_q5k.ail).
     if kind == 4 and k == 1 and (tw == 1 or rows_q4k_raw3(xt, nb))
