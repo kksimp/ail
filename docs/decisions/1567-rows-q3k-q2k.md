@@ -36,8 +36,10 @@ checked under qemu only; the M2 timing is the integrator's gate job.
 - `tests/native/run/bytes_rows_q3k.ail`: 288 cases (both formats, one and three planes, 2 to 16 tokens in lanes, noise and extreme bytes, 1 to 5
   super-blocks, 1 to 33 rows) against `sums_q3_k` / `sums_q2_k` with the folds written out. Same results on x86-64 with
   VNNI, with `AIL_VNNI=0`, with `AIL_ROWS4=0`, and on ARM64 under qemu.
-- Several tokens of one plane (drafts, prompt blocks in ail-llm's 8-bit mode) are taken in the lanes of `block_i8`: each
-  token's plane is taken out of the lanes and its rows run on the one-token kernel, the rows of a call staying in cache.
+- Several tokens of one plane (drafts, prompt blocks in ail-llm's 8-bit mode) are taken in the lanes of `block_i8`. Q3_K
+  takes each token's plane out of the lanes and runs its rows on the one-token kernel, the rows of a call staying in cache;
+  Q2_K runs `block_q2_k`'s kernel once for all the tokens and folds in token lanes (`rt.vec_fold_q2kk`, `vec_fold_q4kk`
+  with Q2_K's layout), which took a 56-token prompt from 33 to 42-45 tokens a second.
   `block_q3_k` / `block_q2_k` and a fold in AIL cost 2.8 times a one-token pass for two tokens before the fold; with this
   a 1.5B `Q2_K` model decodes at 27.4-27.8 tokens a second with drafts against 18.0-18.5 before (28.8 without drafts),
   and its 56-token prompt at 33 against 22. A kernel that unpacks the weights once for all the tokens is left for later.

@@ -55,10 +55,14 @@ pub fn is_rows4q3_kernel(name str) bool
         or name == "rt.vec_rows4q2_3"
         or name == "rt.vec_rows4q2_1a"
         or name == "rt.vec_rows4q2_3a"
+        or name == "rt.vec_fold_q2kk"
 
 pub fn gen_rows4q3_kernel(mut a Asm, name str)
     if name == "rt.vec_rows4q3_ok"
         rows4_yes(mut a)
+        return
+    if name == "rt.vec_fold_q2kk"
+        fold_q2kk(mut a)
         return
     q3 := name.starts_with("rt.vec_rows4q3_")
     planes := if name.ends_with("_3") or name.ends_with("_3a") then 3 else 1
@@ -435,3 +439,69 @@ fn q3r_sb_end(mut a Asm, q3 bool, planes int)
         a.alu_ri("add", F15, 128)
     else
         a.alu_mi("add", at(RSP, Q3R_SXC), 128)
+
+## `rt.vec_fold_q2kk(blk)`: the fold of `rows_q2_k` for tokens in lanes, `rt.vec_fold_q4kk` (compiler/x64/kernels_foldk.ail,
+## whose comment describes it) with Q2_K's 84-byte super-blocks and `d` and `dmin` at bytes 80 and 82. The definition and
+## the words of `blk` are in compiler/rt/native/rows_q3k.ail.
+fn fold_q2kk(mut a Asm)
+    a.mov_ri(RAX, 4843621399236968448)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    a.mov_rm(R10, at(RDI, 32))
+    row := a.label()
+    sb := a.label()
+    endsb := a.label()
+    a.bind(row)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(RCX, at(RDI, 40))
+    a.mov_rm(R8, at(RDI, 56))
+    a.mov_rm(RDX, at(RDI, 8))
+    for q in 0..4
+        a.vpd_rrr(87, q, q, q)
+    a.bind(sb)
+    a.vcvtph2ps_rm(6, at(RCX, 80))
+    a.vcvtps2pd(6, 6)
+    a.vunpckhpd(7, 6, 6)
+    a.vbroadcastsd(7, 7)
+    a.vbroadcastsd(6, 6)
+    for q in 0..4
+        if q > 0
+            a.alu_mi("cmp", at(RDI, 96), q)
+            a.jcc(CC_BE, endsb)
+        a.vmovdqu_rm(1, 4, at(RSI, 32 * q))
+        a.vpaddq_rrr(4, 4, 15)
+        a.vpd256_rrr("fsub", 4, 4, 15)
+        a.vpd256_rrr("fmul", 4, 6, 4)
+        a.vmovdqu_rm(1, 5, at_index(RSI, R10, 1, 32 * q))
+        a.vpaddq_rrr(5, 5, 15)
+        a.vpd256_rrr("fsub", 5, 5, 15)
+        a.vpd256_rrr("fmul", 5, 7, 5)
+        a.vpd256_rrr("fsub", 4, 4, 5)
+        a.vpd256_rrm("fmul", 4, 4, at(R8, 32 * q))
+        a.vpd256_rrr("fadd", q, q, 4)
+    a.bind(endsb)
+    a.alu_rm("add", RSI, at(RDI, 24))
+    a.alu_rm("add", R8, at(RDI, 88))
+    a.alu_ri("add", RCX, 84)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, sb)
+    a.mov_rm(RAX, at(RDI, 80))
+    done := a.label()
+    for q in 0..4
+        if q > 0
+            a.alu_mi("cmp", at(RDI, 96), q)
+            a.jcc(CC_BE, done)
+        a.vmovupd_mr(at(RAX, 32 * q), q)
+    a.bind(done)
+    a.alu_rm("add", RAX, at(RDI, 88))
+    a.mov_mr(at(RDI, 80), RAX)
+    a.mov_rm(RAX, at(RDI, 0))
+    a.alu_rm("add", RAX, at(RDI, 64))
+    a.mov_mr(at(RDI, 0), RAX)
+    a.mov_rm(RAX, at(RDI, 40))
+    a.alu_rm("add", RAX, at(RDI, 48))
+    a.mov_mr(at(RDI, 40), RAX)
+    a.alu_mi("sub", at(RDI, 16), 1)
+    a.jcc(CC_NE, row)
+    a.vzeroupper()
+    a.ret()
