@@ -992,17 +992,27 @@ fn kernel_sum16(mut a Asm, single bool)
     a.vzeroupper()
     a.ret()
 
+## How far ahead `kernel_dot16` prefetches its half-precision and bfloat16 operand (bytes; 384 measured slower,
+## 1536 to 4096 alike).
+DOT16_PF := 2048
+
 ## `rt.vec_dot16(p, q, n) float` (type.coll.36, ADR 1316): the products of the `n` (a multiple of 16, not 0)
 ## doubles at `p` and `q` in std.tensor.5's 16 partial sums, halved down to one. Product `i` of a block of 16
 ## adds to lane `i`, four lanes in each of ymm0..ymm3; each product and each sum is rounded (no fused
 ## multiply-add). rdi = p, rsi = q, rdx = n; the sum returns in xmm0. `kind` 0 reads `q` as doubles;
 ## `rt.vec_dot16h` (kind 1) reads it as `n` half-precision numbers (2 bytes each), `rt.vec_dot16s` (kind 2) as
 ## singles (4 bytes each, type.bytes.63) and `rt.vec_dot16b` (kind 3) as bfloat16 numbers (type.bytes.64).
+## The half-precision and bfloat16 forms read a matrix's rows in place (`dot_f16_le`, `dot_bf16_le`), one row
+## after the other, from memory: they prefetch the line `DOT16_PF` bytes ahead each step (a prefetch never
+## faults, so past the end is harmless). On the x86 cloud box a 1.5B F16 model's one-thread decode went from
+## 1.3 to 2.9-3.3 tokens a second (llama.cpp 2.8), BF16 from 1.2 to 3.2; the loads stalled without it.
 fn kernel_dot16(mut a Asm, kind int)
     for k in 0..4
         a.vpd_rrr(87, k, k, k)
     top := a.label()
     a.bind(top)
+    if kind == 1 or kind == 3
+        a.prefetch(at(RSI, DOT16_PF), 1)
     for k in 0..4
         if kind == 0
             a.vmovupd_rm(4, at(RDI, 32 * k))
