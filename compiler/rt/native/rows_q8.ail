@@ -110,6 +110,17 @@ fn rows_q8_lanes(
     rows := r1 - r0
     k := load64(list_addr(sx)) / nb
     tw := load64(str_addr(xt)) / (32 * nb)
+    # The sums and the fold in one pass where `vec_rq80` is assembled (rt/native/rows_q8f.ail).
+    if rq80_ok(tw)
+        need := rq80_need(nb, tw)
+        mut fb := rows_scratch(need)
+        if fb == 0
+            fb = alloc_raw(need, KIND_ATOMIC)
+        wq := str_addr(w) + 16 + wo + 34 * nb * r0
+        sd := load64(list_addr(sx) + 16)
+        cd := load64(list_addr(cx) + 16)
+        rows_q8f(ys, wq, 34 * nb, 0, 0, xt, sd, cd, nb, k, tw, rows, fb)
+        return
     kp := (k + 3) / 4 * 4
     step := (ROWS_CHUNK / (tw * nb)).max(1).min(rows)
     sxo := 128

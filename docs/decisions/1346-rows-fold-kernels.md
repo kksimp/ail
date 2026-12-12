@@ -53,3 +53,26 @@ half-precision scales a group, converts them and does the float arithmetic with 
   with the sdot and VNNI kernel work going on in the same files; the fold reads sums that are hot in cache. Left for a
   follow-up if profiles ask.
 - **Returning the sums as before and a separate fold** (`fold_planes` generalised): the caller keeps the sums in AIL lists.
+
+## Amendment 2026-12-12: Q8_0 tokens in lanes in one pass
+
+Decided by: AI (delegated, ADR 0076). `rows_q8_0` with 2 to 16 tokens of one plane in 4 to 16 lanes, and the formats
+`rows_qx_lanes` rewrites as Q8_0 blocks (Q5_0, MXFP4, IQ4_NL, IQ4_XS) with one plane, now run `vec_rq80`
+(compiler/rt/native/rows_q8f.ail): the block sums and the fold in one pass, row by row, with each token's `acc` kept in a
+register over the row's blocks and `acc = acc + d * (sx * v + cx)` in the definition's order, so the bits are those of
+`vec_fold_q8kk` and `vec_fold_qx`. `d` is the block's half, or for the rewritten formats the double `vec_qx8` gives.
+
+- x86-64 with AVX-VNNI or AVX512-VNNI (compiler/x64/kernels_rq80.ail): the weights plus 128 by `vpdpbusd` into lanes started
+  at `-128 * sum(x)`, which is made once a call for every block (the two-pass `rt.vec_mq80_dp` made it again for every
+  pair of rows). x86-64 with AVX2 only keeps the two-pass path: `vpmaddubsw` of a biased weight saturates.
+- ARM64 with `sdot` (compiler/a64/kernels_rq80.ail): signed weights straight into `sdot` by element.
+- `AIL_CPU_GEMM=0` and `AIL_ROWS4=0` keep the two-pass paths.
+
+Measured (cloud x86-64, 4 threads, ail-llm 1.5B, `--act 8`, 33-token prompt): `Q8_0` 53 to 65-68 tok/s; Q5_0, IQ4_NL and
+IQ4_XS about the same as before (35-39): the fold's doubles (five operations per four tokens a block) bound both forms, and
+the rewriting as Q8_0 blocks (`vec_qx8`, 16% of the time) stays. Logits byte-identical in both modes. `bytes_rows_q8` and
+`bytes_rows_qx` give the same results on x86-64 and on ARM64 under qemu; with the bias or the weights' address changed on
+purpose, 109 and 108 cases differed, so both kernels run.
+
+Rejected: keeping the 64-bit sums in the scratch and folding after (the two-pass path): every sum is stored and read back
+as 64 bits and the activation sums are made for every pair of rows.

@@ -1,0 +1,147 @@
+## `rt.vec_rq80(blk)` on x86-64 with AVX-VNNI (`rt.vec_rq80_dz`: AVX512-VNNI) (type.bytes.33): several tokens of one plane
+## of Q8_0 blocks, the block sums and the fold in one pass (definition `vec_rq80` in compiler/rt/native/rows_q8f.ail, words
+## of `blk` there). First the activation sums of every block times 128 (`vpdpbusd` of 0x80 bytes, negated) go to the
+## scratch at `blk[88]`. Then row by row, block by block: the 32 weights plus 128 (`vpxor` 0x80) are stored to the frame
+## and broadcast four at a time to `vpdpbusd` against the tokens' activations into lanes started at `-128 * sum(x)`, so each
+## lane is the exact `v = sum(w * x)` for every signed byte; `vcvtdq2pd` makes four tokens' sums doubles (exact) and
+## `acc = acc + d * (sx * v + cx)` runs as one `vmulpd` or `vaddpd` at a time, `acc` in ymm8 to ymm11 over the row. `d` is
+## the block's half (`blk[72]` 0) or a double from the row's scales.
+## rdi the row's first block, r10 the block, rsi its activations, rdx its `sx`, rcx its `cx`, r9 its `-128 * sum(x)`, r11
+## the row's doubles out, r8 the rows left, rax the block's scale (scales from the list) or scratch; ymm0 and ymm1 the
+## sums, ymm2 and ymm3 weights, ymm5 `d`, ymm6 scratch, ymm8 to ymm11 the accumulators (callee-saved: `kernel_keeps_xmm`),
+## ymm15 0x80 bytes. The frame: the biased weights (0), `nb` (32), the blocks left (40), `blk` (48), the row's scales (56),
+## the bytes of a row of scales (64), `blk[72]` (72).
+use codegen
+
+RQ80_FRAME := 96
+
+fn is_rq80_kernel(name str) bool
+    name == "rt.vec_rq80"
+
+## The activations of column group `m` (4 bytes a token) of chunk `c` from `base`.
+fn rq80_x(base int, m int, tw int, c int) Mem
+    at(base, m * tw * 4 + 32 * c)
+
+fn gen_rq80_kernel(mut a Asm)
+    a.alu_ri("sub", RSP, RQ80_FRAME)
+    a.mov_ri(RAX, -9187201950435737472)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    a.mov_mr(at(RSP, 48), RDI)
+    a.mov_rm(RAX, at(RDI, 8))
+    a.mov_mr(at(RSP, 32), RAX)
+    a.mov_rm(RAX, at(RDI, 80))
+    a.mov_mr(at(RSP, 64), RAX)
+    a.mov_rm(RAX, at(RDI, 72))
+    a.mov_mr(at(RSP, 72), RAX)
+    l16 := a.label()
+    l8 := a.label()
+    a.mov_rm(RAX, at(RDI, 56))
+    a.alu_ri("cmp", RAX, 16)
+    a.jcc(CC_E, l16)
+    a.alu_ri("cmp", RAX, 8)
+    a.jcc(CC_E, l8)
+    rq80_body(mut a, 0, 1, 4)
+    a.bind(l8)
+    rq80_body(mut a, 1, 1, 8)
+    a.bind(l16)
+    rq80_body(mut a, 1, 2, 16)
+
+## `-128 * sum(x)` of every block and chunk of tokens into the scratch (`4 * tw` bytes a block); rdi = blk.
+fn rq80_neg(mut a Asm, l int, nch int, tw int)
+    a.mov_rm(RSI, at(RDI, 24))
+    a.mov_rm(R9, at(RDI, 88))
+    a.mov_rm(RAX, at(RSP, 32))
+    top := a.label()
+    a.bind(top)
+    for c in 0..nch
+        a.vpxor(l, c, c, c)
+        for m in 0..8
+            a.vpdpbusd_m(l, c, 15, rq80_x(RSI, m, tw, c))
+        a.vpxor(l, 6, 6, 6)
+        a.vpsubd(l, c, 6, c)
+        a.vmovdqu_mr(l, at(R9, 32 * c), c)
+    a.alu_ri("add", RSI, 32 * tw)
+    a.alu_ri("add", R9, 4 * tw)
+    a.alu_ri("sub", RAX, 1)
+    a.jcc(CC_NE, top)
+
+## One block's `acc = acc + d * (sx * v + cx)` for the `tw` tokens, four a ymm of doubles.
+fn rq80_fold(mut a Asm, l int, nq int)
+    for q in 0..nq
+        c := q / 2
+        if l == 0 or q % 2 == 0
+            a.vcvtdq2pd_y(6, c)
+        else
+            a.vextracti128_i(6, c, 1)
+            a.vcvtdq2pd_y(6, 6)
+        a.vpd256_rrm("fmul", 6, 6, at(RDX, 32 * q))
+        a.vpd256_rrm("fadd", 6, 6, at(RCX, 32 * q))
+        a.vpd256_rrr("fmul", 6, 5, 6)
+        a.vpd256_rrr("fadd", 8 + q, 8 + q, 6)
+
+## The kernel for `tw` lanes: `l` 0 (xmm, 4 tokens) or 1 (ymm), `nch` chunks of 8 tokens (1 or 2); ends in `ret`.
+fn rq80_body(mut a Asm, l int, nch int, tw int)
+    nq := tw / 4
+    rq80_neg(mut a, l, nch, tw)
+    a.mov_rm(R8, at(RDI, 16))
+    a.mov_rm(R11, at(RDI, 48))
+    a.mov_rm(RAX, at(RDI, 72))
+    a.mov_mr(at(RSP, 56), RAX)
+    a.mov_rm(RDI, at(RDI, 0))
+    row := a.label()
+    top := a.label()
+    half := a.label()
+    scaled := a.label()
+    a.bind(row)
+    for q in 0..nq
+        a.vpd_rrr(87, 8 + q, 8 + q, 8 + q)
+    a.mov_rm(RAX, at(RSP, 48))
+    a.mov_rm(RSI, at(RAX, 24))
+    a.mov_rm(RDX, at(RAX, 32))
+    a.mov_rm(RCX, at(RAX, 40))
+    a.mov_rm(R9, at(RAX, 88))
+    a.mov_rm(RAX, at(RSP, 32))
+    a.mov_mr(at(RSP, 40), RAX)
+    a.mov_rr(R10, RDI)
+    a.mov_rm(RAX, at(RSP, 56))
+    a.bind(top)
+    a.vmovdqu_rm(1, 2, at(R10, 2))
+    a.vpxor(1, 2, 2, 15)
+    a.vmovdqu_mr(1, at(RSP, 0), 2)
+    for c in 0..nch
+        a.vmovdqu_rm(l, c, at(R9, 32 * c))
+    for m in 0..8
+        wr := 2 + m % 2
+        a.vpbroadcastd_m(l, wr, at(RSP, 4 * m))
+        for c in 0..nch
+            a.vpdpbusd_m(l, c, wr, rq80_x(RSI, m, tw, c))
+    a.alu_mi("cmp", at(RSP, 72), 0)
+    a.jcc(CC_E, half)
+    a.vbroadcastsd_m(5, at(RAX, 0))
+    a.alu_ri("add", RAX, 8)
+    a.jmp(scaled)
+    a.bind(half)
+    rq4k_half(mut a, 5, at(R10, 0))
+    a.bind(scaled)
+    rq80_fold(mut a, l, nq)
+    a.alu_ri("add", R10, 34)
+    a.alu_ri("add", RSI, 32 * tw)
+    a.alu_ri("add", RDX, 8 * tw)
+    a.alu_ri("add", RCX, 8 * tw)
+    a.alu_ri("add", R9, 4 * tw)
+    a.alu_mi("sub", at(RSP, 40), 1)
+    a.jcc(CC_NE, top)
+    for q in 0..nq
+        a.vmovupd_mr(at(R11, 32 * q), 8 + q)
+    a.alu_ri("add", R11, 8 * tw)
+    a.mov_rm(RAX, at(RSP, 48))
+    a.alu_rm("add", RDI, at(RAX, 64))
+    a.mov_rm(RAX, at(RSP, 56))
+    a.alu_rm("add", RAX, at(RSP, 64))
+    a.mov_mr(at(RSP, 56), RAX)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, row)
+    a.alu_ri("add", RSP, RQ80_FRAME)
+    a.vzeroupper()
+    a.ret()
