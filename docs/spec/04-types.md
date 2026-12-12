@@ -2307,6 +2307,37 @@ fn main()
     print(ys)                            # 0.5 * 96 and 2^(129 - 128) * 192: [48.0, 384.0]
 ```
 
+**type.bytes.73** — *(experimental)* `ys.rows_iq2_xxs(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_iq2_xs` and `ys.rows_iq2_s`
+on a `List[float]` push one float for each GGUF IQ2_XXS, IQ2_XS or IQ2_S row `r0..r1` of `w` (`nb` super-blocks of 256
+weights a row: 66, 74 and 82 bytes, ggml's `block_iq2_xxs`, `block_iq2_xs` and `block_iq2_s`) against 8-bit activations.
+Each super-block is a half-precision `d`, then for each block of 32 weights four groups of 8, each an index into the
+format's codebook (llama.cpp's `iq2xxs_grid`, `iq2xs_grid`, `iq2s_grid`: entries of eight sizes 8, 25 or 43) with eight
+sign bits (IQ2_XXS and IQ2_XS: seven, the eighth their parity), and a 4-bit scale `s` a block (IQ2_XXS) or a half block.
+Weight `j` is `d / 8 * (2s + 1) * size * sign`, as ggml's `dequantize_row_iq2_*`. `v` is the exact integer
+`sum((2s + 1) * size * sign * x)` of a super-block (three planes: `s0 + 256 * s1 + 65536 * s2`), and each row adds its
+super-blocks in order as `acc = acc + sx * (d * 0.125 * v)`, every multiply and add rounded on its own, so the bits are
+the same on every target. `xt` is one token's plane (`block_i8(256 * nb)`) or its three digit planes as they are
+(`3 * 256 * nb` bytes), or 2 to 16 tokens of one plane in the lanes of `block_i8` (`type.bytes.24`); `sx` holds one number
+a super-block and token at `block * k + token` (`k = sx.len() / nb`), and `(r1 - r0) * k` floats are pushed, element
+`row * k + token`, each the float that token alone gives. `cx` must be empty. Another shape, rows outside `w` or more
+than 2^27 floats trap. *(ADR 1573)*
+
+```ail rules=type.bytes.73
+fn main()
+    # One IQ2_XXS super-block: d = 1.0; every block's four indices 0 (codebook entry 0: eight 8s), no signs, and the
+    # scale `s` of block `ib` (the top 4 bits of its second word) equal to `ib`, so block `ib`'s weights are
+    # 1 / 8 * (2 * ib + 1) * 8 = 2 * ib + 1.
+    mut blk := List[u8]()
+    blk.push_f16_le(1.0)
+    for ib in 0..8
+        blk.push_u32_le(0)
+        blk.push_u32_le(ib << 28)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    mut ys := List[float]()
+    ys.rows_iq2_xxs(bytes.from_list(blk), xt, [0.5], [], 1, 0, 1)
+    print(ys)                            # 0.5 * (1 + 3 + ... + 15) * 32 * 2: [2048.0]
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It

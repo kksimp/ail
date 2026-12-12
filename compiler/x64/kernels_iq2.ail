@@ -1,0 +1,177 @@
+## The IQ2 row kernels on x86-64 (type.bytes.73, ADR 1573): `rt.vec_riq2_{xxs,xs,s}_{1,3}` (one plane or three), whose
+## definitions are `riq2_def` in compiler/rt/native/rows_iq2.ail (the words of the block are described there), and
+## `rt.vec_iq2_tab`, the address of the table of compiler/codegen/iq2_table.ail, assembled after its `ret`. AVX2 only (the
+## x86-64-v3 baseline), after llama.cpp's `ggml_vec_dot_iq2_*_q8_K` (MIT). One row at a time, a super-block a pass: for
+## each block of 32 weights the four codebook entries (`vmovsd`, `vpinsrq`, `vinserti128` from `[r15 + 8 * index]`) are
+## signed by the sign table's ±1 bytes (`vpsignb`), then meet each plane's activations as `vpmaddubsw(|x|, w * sign(x))`
+## (`vpabsb`, `vpsignb`: |w| <= 43 and |x| <= 128, so pairs stay below 2^14) and `vpmaddwd` by the block's `2s + 1` words
+## (the scale table), added into the plane's doubleword accumulator: a plane's eight words end as its exact sum. The planes
+## are joined as `s0 + (s1 << 8) + (s2 << 16)` in 64 bits, made a double (`vcvtsi2sd`, exact below 2^53) and folded as
+## `acc = acc + (d * 0.125 * v) * sx` with separate `vmulsd` and `vaddsd` (`d` by `vcvtph2ps` and `vcvtss2sd`): the AIL
+## chain, bit for bit. rdi = blk, rsi the super-block, rcx its activations (plane `p` at `+ p * r11`), r13 its `sx`,
+## r12 the super-blocks left in the row, r14 the rows left, rbx the doubles out, r15 the table; rax, rdx, r8 scratch.
+## ymm0 the signed weights, ymm2 the signs, ymm3 the scales, ymm1 and ymm4 to ymm7 scratch, ymm8 to ymm10 the planes'
+## accumulators, xmm14 0.125, xmm15 the row's sum.
+use codegen
+
+pub fn is_iq2_kernel(name str) bool
+    name == "rt.vec_iq2_tab" or name.starts_with("rt.vec_riq2_")
+
+pub fn gen_iq2_kernel(mut a Asm, name str)
+    if name == "rt.vec_riq2_ok"
+        rows4_yes(mut a)
+        return
+    if name == "rt.vec_iq2_tab"
+        data := a.label()
+        a.lea_label(RAX, data)
+        a.ret()
+        a.bind(data)
+        for b in codegen.iq2_table()
+            a.byte(b)
+        return
+    fmt := if name.contains("_xxs_") then 0 elif name.contains("_xs_") then 1 else 2
+    riq2_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
+
+## `vpinsrq xmm, a, [m], imm`.
+fn Asm.iq2_vpinsrq_m(mut self, dst int, a int, m Mem, imm int)
+    self.vex_rm(1, 3, 1, 34, dst, a, m, 1)
+    self.byte(imm)
+
+## Entry `l` (0 to 3) of four 8-byte table entries at `m` into ymm`dst`, xmm`tmp` holding entries 2 and 3 until
+## `iq2_join`.
+fn iq2_entry(mut a Asm, dst int, tmp int, l int, m Mem)
+    if l == 0
+        a.vmovsd_rm(dst, m)
+    elif l == 1
+        a.iq2_vpinsrq_m(dst, dst, m, 1)
+    elif l == 2
+        a.vmovsd_rm(tmp, m)
+    else
+        a.iq2_vpinsrq_m(tmp, tmp, m, 1)
+
+fn iq2_join(mut a Asm, dst int, tmp int)
+    a.vinserti128(dst, dst, tmp, 1)
+
+## Block `ib` of the super-block at rsi: its 32 signed weights in ymm0, its scale words in ymm3.
+fn iq2_block(mut a Asm, fmt int, ib int)
+    sign := codegen.IQ2_TAB_SIGN
+    ks := codegen.IQ2_TAB_KSIGN
+    if fmt == 0
+        a.mov32_rm(RAX, at(RSI, 6 + 8 * ib))
+        for l in 0..4
+            a.movzx8_rm(RDX, at(RSI, 2 + 8 * ib + l))
+            iq2_entry(mut a, 0, 1, l, at_index(F15, RDX, 8, codegen.IQ2_TAB_XXS))
+            a.mov_rr(R8, RAX)
+            if l > 0
+                a.shift_ri("shr", R8, 7 * l)
+            a.alu_ri("and", R8, 127)
+            iq2_entry(mut a, 2, 5, l, at_index(F15, R8, 8, ks))
+        a.shift_ri("shr", RAX, 28)
+        a.imul_rri(RAX, RAX, 544)
+    elif fmt == 1
+        for l in 0..4
+            a.movzx16_rm(RAX, at(RSI, 2 + 8 * ib + 2 * l))
+            a.mov_rr(RDX, RAX)
+            a.alu_ri("and", RDX, 511)
+            iq2_entry(mut a, 0, 1, l, at_index(F15, RDX, 8, codegen.IQ2_TAB_XS))
+            a.shift_ri("shr", RAX, 9)
+            iq2_entry(mut a, 2, 5, l, at_index(F15, RAX, 8, ks))
+        a.movzx8_rm(RAX, at(RSI, 66 + ib))
+        a.shift_ri("shl", RAX, 5)
+    else
+        a.movzx8_rm(R8, at(RSI, 66 + ib))
+        for l in 0..4
+            a.movzx8_rm(RDX, at(RSI, 2 + 4 * ib + l))
+            a.mov_rr(RAX, R8)
+            if l > 0
+                a.shift_ri("shr", RAX, 2 * l)
+            a.alu_ri("and", RAX, 3)
+            a.shift_ri("shl", RAX, 8)
+            a.alu_rr("or", RDX, RAX)
+            iq2_entry(mut a, 0, 1, l, at_index(F15, RDX, 8, codegen.IQ2_TAB_S))
+            a.movzx8_rm(RAX, at(RSI, 34 + 4 * ib + l))
+            iq2_entry(mut a, 2, 5, l, at_index(F15, RAX, 8, sign))
+        a.movzx8_rm(RAX, at(RSI, 74 + ib))
+        a.shift_ri("shl", RAX, 5)
+    a.vmovdqu_rm(1, 3, at_index(F15, RAX, 1, codegen.IQ2_TAB_SCALE))
+    iq2_join(mut a, 0, 1)
+    iq2_join(mut a, 2, 5)
+    a.vpsignb(1, 0, 0, 2)
+
+## The activations of plane `p` at `disp`.
+fn iq2_x(p int, disp int) Mem
+    if p == 0
+        return at(RCX, disp)
+    at_index(RCX, R11, p, disp)
+
+## The sum of the eight doublewords of ymm`r`, sign-extended into `dst` (xmm5, xmm6 scratch).
+fn iq2_hsum(mut a Asm, r int, dst int)
+    a.vextracti128_hi(5, r)
+    a.vpaddd(0, 5, 5, r)
+    a.vpshufd(0, 6, 5, 78)
+    a.vpaddd(0, 5, 5, 6)
+    a.vpshufd(0, 6, 5, 177)
+    a.vpaddd(0, 5, 5, 6)
+    a.vmovd_rx(dst, 5)
+    a.shift_ri("shl", dst, 32)
+    a.shift_ri("sar", dst, 32)
+
+fn riq2_kernel(mut a Asm, fmt int, planes int)
+    for r in [RBX, F12, F13, F14, F15]
+        a.push(r)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(R11, at(RDI, 48))
+    a.mov_rm(F14, at(RDI, 16))
+    a.mov_rm(RBX, at(RDI, 40))
+    a.mov_rm(F15, at(RDI, 64))
+    a.mov_ri(RAX, 4593671619917905920)
+    a.vmovq_xr(14, RAX)
+    row := a.label()
+    sb := a.label()
+    a.bind(row)
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(F13, at(RDI, 32))
+    a.mov_rm(F12, at(RDI, 24))
+    a.vpxor(0, 15, 15, 15)
+    a.bind(sb)
+    a.prefetch(at(RSI, 1024), 1)
+    for p in 0..planes
+        a.vpxor(1, 8 + p, 8 + p, 8 + p)
+    for ib in 0..8
+        iq2_block(mut a, fmt, ib)
+        for p in 0..planes
+            a.vmovdqu_rm(1, 4, iq2_x(p, 32 * ib))
+            a.vpabsb_r(1, 5, 4)
+            a.vpsignb(1, 6, 0, 4)
+            a.vpmaddubsw(1, 5, 5, 6)
+            a.vpmaddwd(1, 5, 5, 3)
+            a.vpaddd(1, 8 + p, 8 + p, 5)
+    iq2_hsum(mut a, 8, RAX)
+    if planes == 3
+        iq2_hsum(mut a, 9, RDX)
+        a.shift_ri("shl", RDX, 8)
+        a.alu_rr("add", RAX, RDX)
+        iq2_hsum(mut a, 10, RDX)
+        a.shift_ri("shl", RDX, 16)
+        a.alu_rr("add", RAX, RDX)
+    a.vcvtsi2sd(7, RAX)
+    a.vcvtph2ps_rm(6, at(RSI, 0))
+    a.vcvtss2sd(6, 6, 6)
+    a.vsd_rrr("fmul", 6, 6, 14)
+    a.vsd_rrr("fmul", 6, 6, 7)
+    a.vmovsd_rm(5, at(F13, 0))
+    a.vsd_rrr("fmul", 6, 6, 5)
+    a.vsd_rrr("fadd", 15, 15, 6)
+    a.alu_ri("add", RSI, 66 + 8 * fmt)
+    a.alu_ri("add", RCX, 256)
+    a.alu_ri("add", F13, 8)
+    a.alu_ri("sub", F12, 1)
+    a.jcc(CC_NE, sb)
+    a.vmovsd_mr(at(RBX, 0), 15)
+    a.alu_ri("add", RBX, 8)
+    a.alu_ri("sub", F14, 1)
+    a.jcc(CC_NE, row)
+    a.vzeroupper()
+    for r in [F15, F14, F13, F12, RBX]
+        a.pop(r)
+    a.ret()

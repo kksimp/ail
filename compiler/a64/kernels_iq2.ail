@@ -1,0 +1,167 @@
+## The IQ2 row kernels on ARM64 (type.bytes.73, ADR 1573): `rt.vec_riq2_{xxs,xs,s}_{1,3}` (one plane or three), whose
+## definitions are `riq2_def` in compiler/rt/native/rows_iq2.ail (the words of the block are described there), and
+## `rt.vec_iq2_tab`, the address of the table of compiler/codegen/iq2_table.ail, assembled after its `ret`. Called only where
+## the CPU has `sdot` (`riq2_fast`). One row at a time, a super-block a pass: for each block of 32 weights the four codebook
+## entries (`ldr d` from `[x12, index, lsl #3]`, two a register) are multiplied by the sign table's ±1 bytes (`mul .16b`),
+## so they are the signed weights (at most 43 in size), and meet each plane's activations by `sdot` (exact) into a zeroed
+## register, added into the plane's accumulator times the block's (or half block's) `2s + 1` (`mla` by element of v7).
+## At the end of a super-block each plane is summed in 64 bits (`saddlv`), the planes joined as `s0 + (s1 << 8) +
+## (s2 << 16)`, made a double (`scvtf`, exact below 2^53) and folded as `acc = acc + (d * 0.125 * v) * sx` with separate
+## `fmul` and `fadd` (`d` by `fcvt` from the half): the AIL chain, bit for bit. x0 = blk, x1 the super-block, x2 its
+## activations (planes 1 and 2 at x16 and x17, x3 the columns), x4 the super-blocks left in the row, x5 its `sx`, x6 the
+## rows left, x7 the doubles out, x8 the table, x12 the codebook, x13 the sign table; x9 to x11, x14, x15 scratch. v16 and
+## v17 the weights, v18 and v19 the signs, v20 and v21 the activations, v26 and v27 the products, v28 to v30 the planes'
+## accumulators, v7 the scales, d3 the row's sum, d6 0.125. v8 to v15 are not used (they are the caller's).
+use codegen
+
+pub fn is_iq2_kernel(name str) bool
+    name == "rt.vec_iq2_tab" or name.starts_with("rt.vec_riq2_")
+
+pub fn gen_iq2_kernel(mut a Asm, name str)
+    if name == "rt.vec_riq2_ok"
+        rows4_yes(mut a)
+        return
+    if name == "rt.vec_iq2_tab"
+        data := a.label()
+        a.adr_label(0, data)
+        a.ret()
+        a.bind(data)
+        t := codegen.iq2_table()
+        for i in 0..t.len() / 4
+            a.word(t[4 * i] + 256 * t[4 * i + 1] + 65536 * t[4 * i + 2] + 16777216 * t[4 * i + 3])
+        return
+    fmt := if name.contains("_xxs_") then 0 elif name.contains("_xs_") then 1 else 2
+    riq2_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
+
+## `ldur wt, [xn, #off]` (-256 to 255) and `mul vd.16b, vn.16b, vm.16b`.
+fn Asm.iq2_ldur_w(mut self, t int, n int, off int)
+    self.word(3091202048 + off.bit_and(511) * 4096 + n * 32 + t)
+
+fn Asm.iq2_mul16b(mut self, d int, n int, m int)
+    self.word(rrr(1310759936, d, n, m))
+
+## Entry `l` (0 to 3) of four 8-byte table entries from `[base, x10, lsl #3]`: entries 0 and 1 in v`lo`, 2 and 3 in v`hi`
+## (v24 scratch).
+fn iq2_entry(mut a Asm, lo int, hi int, l int, base int)
+    if l % 2 == 0
+        a.ldr_d_idx(if l == 0 then lo else hi, base, 10)
+    else
+        a.ldr_d_idx(24, base, 10)
+        a.vins_hi(if l == 1 then lo else hi, 24)
+
+## Block `ib` of the super-block at x1: its signed weights in v16 and v17, its scales in v7 (lane 0 the first half,
+## lane 1 the second).
+fn iq2_block(mut a Asm, fmt int, ib int)
+    if fmt == 0
+        a.iq2_ldur_w(9, 1, 6 + 8 * ib)
+        for l in 0..4
+            a.ldrb_off(10, 1, 2 + 8 * ib + l)
+            iq2_entry(mut a, 16, 17, l, 12)
+            a.lubfx(10, 9, 7 * l, 7)
+            iq2_entry(mut a, 18, 19, l, 13)
+        a.shift_ri("lsr", 10, 9, 28)
+        iq2_scale(mut a, 0)
+        a.vins_s(7, 1, 10)
+    elif fmt == 1
+        for l in 0..4
+            a.ldrh_off(9, 1, 1 + 4 * ib + l)
+            a.lubfx(10, 9, 0, 9)
+            iq2_entry(mut a, 16, 17, l, 12)
+            a.lubfx(10, 9, 9, 7)
+            iq2_entry(mut a, 18, 19, l, 13)
+        iq2_scales(mut a, 66 + ib)
+    else
+        a.ldrb_off(9, 1, 66 + ib)
+        for l in 0..4
+            a.ldrb_off(10, 1, 2 + 4 * ib + l)
+            a.lubfx(11, 9, 2 * l, 2)
+            a.add_lsl(10, 10, 11, 8)
+            iq2_entry(mut a, 16, 17, l, 12)
+            a.ldrb_off(10, 1, 34 + 4 * ib + l)
+            iq2_entry(mut a, 18, 19, l, 13)
+        iq2_scales(mut a, 74 + ib)
+    a.iq2_mul16b(16, 16, 18)
+    a.iq2_mul16b(17, 17, 19)
+
+## `2 * x10 + 1` into lane `lane` of v7.
+fn iq2_scale(mut a Asm, lane int)
+    a.add_lsl(10, 10, 10, 0)
+    a.alu_ri("add", 10, 10, 1)
+    a.vins_s(7, lane, 10)
+
+## The two scales of the byte at `[x1 + off]` into lanes 0 and 1 of v7.
+fn iq2_scales(mut a Asm, off int)
+    a.ldrb_off(11, 1, off)
+    a.lubfx(10, 11, 0, 4)
+    iq2_scale(mut a, 0)
+    a.lubfx(10, 11, 4, 4)
+    iq2_scale(mut a, 1)
+
+fn riq2_kernel(mut a Asm, fmt int, planes int)
+    a.ldr(1, 0, 0)
+    a.ldr(3, 0, 48)
+    a.ldr(6, 0, 16)
+    a.ldr(7, 0, 40)
+    a.ldr(8, 0, 64)
+    a.alu_ri("add", 12, 8, [codegen.IQ2_TAB_XXS, codegen.IQ2_TAB_XS, codegen.IQ2_TAB_S][fmt])
+    a.alu_ri("add", 13, 8, if fmt == 2 then codegen.IQ2_TAB_SIGN else codegen.IQ2_TAB_KSIGN)
+    a.mov_ri(10, 4593671619917905920)
+    a.fmov_dx(6, 10)
+    row := a.label()
+    sb := a.label()
+    a.bind(row)
+    a.ldr(2, 0, 8)
+    a.ldr(5, 0, 32)
+    a.ldr(4, 0, 24)
+    a.vzero(3)
+    a.bind(sb)
+    a.lprfm(1, 1024, 0)
+    if planes == 3
+        a.alu_rr("add", 16, 2, 3)
+        a.alu_rr("add", 17, 16, 3)
+    for p in 0..planes
+        a.vzero(28 + p)
+    for ib in 0..8
+        iq2_block(mut a, fmt, ib)
+        for p in 0..planes
+            xp := [2, 16, 17][p]
+            a.ldr_q(20, xp, 32 * ib)
+            a.ldr_q(21, xp, 32 * ib + 16)
+            a.vzero(26)
+            a.lsdot(26, 16, 20)
+            if fmt == 0
+                a.lsdot(26, 17, 21)
+                a.vmla_elem(28 + p, 26, 7, 0)
+            else
+                a.vzero(27)
+                a.lsdot(27, 17, 21)
+                a.vmla_elem(28 + p, 26, 7, 0)
+                a.vmla_elem(28 + p, 27, 7, 1)
+    a.vsaddlv4s(28, 28)
+    a.fmov_xd(9, 28)
+    if planes == 3
+        a.vsaddlv4s(29, 29)
+        a.fmov_xd(10, 29)
+        a.add_lsl(9, 9, 10, 8)
+        a.vsaddlv4s(30, 30)
+        a.fmov_xd(10, 30)
+        a.add_lsl(9, 9, 10, 16)
+    a.scvtf(0, 9)
+    a.ldrh_off(10, 1, 0)
+    a.fmov_dx(1, 10)
+    a.fcvt_dh(1, 1)
+    a.fop("fmul", 1, 1, 6)
+    a.fop("fmul", 1, 1, 0)
+    a.ldr_d(2, 5, 0)
+    a.fop("fmul", 1, 1, 2)
+    a.fop("fadd", 3, 3, 1)
+    a.alu_ri("add", 1, 1, 66 + 8 * fmt)
+    a.alu_ri("add", 2, 2, 256)
+    a.alu_ri("add", 5, 5, 8)
+    a.alu_ri("sub", 4, 4, 1)
+    a.cbnz(4, sb)
+    a.str_d(3, 7, 0)
+    a.alu_ri("add", 7, 7, 8)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, row)
+    a.ret()
