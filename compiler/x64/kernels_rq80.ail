@@ -26,6 +26,7 @@ fn is_rq80_kernel(name str) bool
         or name == "rt.vec_rq85"
         or name == "rt.vec_rq8n"
         or name == "rt.vec_rq8x"
+        or name == "rt.vec_rq8xk"
         or rq80_avx2(name)
 
 ## The AVX2 forms (no AVX-VNNI): the sums by `vpmaddwd` on words, exact for every byte.
@@ -35,14 +36,16 @@ fn rq80_avx2(name str) bool
         or name == "rt.vec_rq85a"
         or name == "rt.vec_rq8na"
         or name == "rt.vec_rq8xa"
+        or name == "rt.vec_rq8xka"
 
-## The format of the kernel `name`: 1 Q8_0, 0 Q4_0, 7 Q5_0, 9 IQ4_NL, 10 IQ4_XS.
+## The format of the kernel `name`: 1 Q8_0, 0 Q4_0, 7 Q5_0, 9 IQ4_NL, 10 IQ4_XS, 12 IQ4_XS-K (`rows_iq4_xs_k`).
 fn rq80_kind(name str) int
     match name
         "rt.vec_rq84" | "rt.vec_rq84a" => 0
         "rt.vec_rq85" | "rt.vec_rq85a" => 7
         "rt.vec_rq8n" | "rt.vec_rq8na" => 9
         "rt.vec_rq8x" | "rt.vec_rq8xa" => 10
+        "rt.vec_rq8xk" | "rt.vec_rq8xka" => 12
         _ => 1
 
 ## The activations of column group `m` (4 bytes a token) of chunk `c` from `base`.
@@ -57,7 +60,7 @@ fn gen_rq80_kernel(mut a Asm, name str)
     kind := rq80_kind(name)
     a2 := rq80_avx2(name)
     a.alu_ri("sub", RSP, RQ80_FRAME)
-    if kind == 10
+    if kind >= 10
         a.mov_mr(at(RSP, 80), RBX)
     if kind != 1
         rq80_consts(mut a, kind)
@@ -91,6 +94,7 @@ fn rq80_stride(kind int) int
         7 => 22
         9 => 18
         10 => 136
+        12 => 136
         _ => 34
 
 ## Q5_0's and IQ4_NL's constants (as `q8x_consts`, other registers): ymm4 15 in every byte, ymm7 the shift counts (0 in the
@@ -187,6 +191,21 @@ fn rq80_wide(mut a Asm, tw int)
     a.alu_ri("sub", RAX, 1)
     a.jcc(CC_NE, top)
 
+## Kind 12's fold once a super-block: `acc = acc + sx * (d * sumi)` for the `tw` tokens, four a ymm of doubles, `sumi` in
+## ymm13 and ymm14, `d` the super-block's half at r10.
+fn rxsk_fold(mut a Asm, l int, nq int)
+    rq4k_half(mut a, 5, at(R10, 0))
+    for q in 0..nq
+        c := q / 2
+        if l == 0 or q % 2 == 0
+            a.vcvtdq2pd_y(6, 13 + c)
+        else
+            a.vextracti128_i(6, 13 + c, 1)
+            a.vcvtdq2pd_y(6, 6)
+        a.vpd256_rrr("fmul", 6, 5, 6)
+        a.vpd256_rrm("fmul", 6, 6, at(RDX, 32 * q))
+        a.vpd256_rrr("fadd", 8 + q, 8 + q, 6)
+
 ## One block's `acc = acc + d * (sx * v + cx)` for the `tw` tokens, four a ymm of doubles.
 fn rq80_fold(mut a Asm, l int, nq int)
     for q in 0..nq
@@ -228,7 +247,16 @@ fn rq80_body(mut a Asm, kind int, a2 bool, l int, nch int, tw int)
     a.mov_rr(R10, RDI)
     a.mov_rm(RAX, at(RSP, 56))
     a.bind(top)
-    if kind == 10
+    if kind == 12
+        for c in 0..nch
+            a.vpxor(l, 13 + c, 13 + c, 13 + c)
+        for k in 0..8
+            rq80_block(mut a, kind, a2, l, nch, tw, k)
+        rxsk_fold(mut a, l, nq)
+        a.alu_ri("add", R10, 136)
+        a.alu_ri("add", RDX, 8 * tw)
+        a.alu_mi("sub", at(RSP, 40), 8)
+    elif kind == 10
         for k in 0..8
             rq80_block(mut a, kind, a2, l, nch, tw, k)
         a.alu_ri("add", R10, 136)
@@ -248,7 +276,7 @@ fn rq80_body(mut a Asm, kind int, a2 bool, l int, nch int, tw int)
     a.mov_mr(at(RSP, 56), RAX)
     a.alu_ri("sub", R8, 1)
     a.jcc(CC_NE, row)
-    if kind == 10
+    if kind >= 10
         a.mov_rm(RBX, at(RSP, 80))
     a.alu_ri("add", RSP, RQ80_FRAME)
     a.vzeroupper()
@@ -284,8 +312,9 @@ fn rq80_block(mut a Asm, kind int, a2 bool, l int, nch int, tw int, k int)
             a.vpbroadcastd_m(l, wr, at(RSP, 4 * m))
             for c in 0..nch
                 a.vpdpbusd_m(l, c, wr, rq80_x(RSI, m, tw, c))
-    if kind == 10
-        rq4k_half(mut a, 5, at(R10, 0))
+    if kind >= 10
+        if kind == 10
+            rq4k_half(mut a, 5, at(R10, 0))
         a.movzx8_rm(RAX, at(R10, 4 + k / 2))
         if k % 2 == 1
             a.shift_ri("shr", RAX, 4)
@@ -297,6 +326,16 @@ fn rq80_block(mut a Asm, kind int, a2 bool, l int, nch int, tw int, k int)
         a.shift_ri("shl", RBX, 4)
         a.alu_rr("add", RAX, RBX)
         a.alu_ri("sub", RAX, 32)
+        if kind == 12
+            # `sumi = sumi + (ls - 32) * v`, exact in doublewords (ymm13 and ymm14).
+            a.mov_mr(at(RSP, 88), RAX)
+            a.vpbroadcastd_m(l, 6, at(RSP, 88))
+            for c in 0..nch
+                a.vpmulld(l, c, c, 6)
+                a.vpaddd(l, 13 + c, 13 + c, c)
+            a.alu_ri("add", RSI, 32 * tw)
+            a.alu_ri("add", R9, if a2 then 64 * tw else 4 * tw)
+            return
         a.vpd_rrr(87, 6, 6, 6)
         a.vcvtsi2sd(6, RAX)
         a.vbroadcastsd(6, 6)

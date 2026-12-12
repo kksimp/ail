@@ -19,14 +19,16 @@ fn is_rq80_kernel(name str) bool
         or name == "rt.vec_rq85"
         or name == "rt.vec_rq8n"
         or name == "rt.vec_rq8x"
+        or name == "rt.vec_rq8xk"
 
-## The format of the kernel `name`: 1 Q8_0, 0 Q4_0, 7 Q5_0, 9 IQ4_NL, 10 IQ4_XS.
+## The format of the kernel `name`: 1 Q8_0, 0 Q4_0, 7 Q5_0, 9 IQ4_NL, 10 IQ4_XS, 12 IQ4_XS-K (`rows_iq4_xs_k`).
 fn rq80_kind(name str) int
     match name
         "rt.vec_rq84" => 0
         "rt.vec_rq85" => 7
         "rt.vec_rq8n" => 9
         "rt.vec_rq8x" => 10
+        "rt.vec_rq8xk" => 12
         _ => 1
 
 ## The bytes of a block of format `kind`.
@@ -36,6 +38,7 @@ fn rq80_stride(kind int) int
         7 => 22
         9 => 18
         10 => 136
+        12 => 136
         _ => 34
 
 ## Q5_0's, Q4_0's and IQ4_NL's constants (as `q8xa_consts`, other registers): v2 0x0f in every byte, v3 the table -8..7
@@ -128,7 +131,16 @@ fn rq80_body(mut a Asm, kind int, tw int)
     a.mov_rr(14, 15)
     a.bind(top)
     a.mov_rr(12, 6)
-    if kind == 10
+    if kind == 12
+        for t in 0..tw / 4
+            a.vzero(20 + t)
+        for k in 0..8
+            rq80_block(mut a, kind, tw, k)
+        rxsk_fold(mut a, tw)
+        a.alu_rr("add", 2, 2, 11)
+        a.alu_ri("add", 6, 6, 136)
+        a.alu_ri("sub", 5, 5, 8)
+    elif kind == 10
         for k in 0..8
             rq80_block(mut a, kind, tw, k)
         a.alu_ri("add", 6, 6, 136)
@@ -147,6 +159,24 @@ fn rq80_body(mut a Asm, kind int, tw int)
     a.cbnz(7, row)
     a.ret()
 
+## Kind 12's fold once a super-block: `acc = acc + sx * (d * sumi)` for the `tw` tokens, two a register of doubles, `sumi`
+## in v20 up, `d` the super-block's half at x12.
+fn rxsk_fold(mut a Asm, tw int)
+    fk_ldr_h(mut a, 28, 12, 0)
+    fk_fcvt_dh(mut a, 28, 28)
+    a.vdup(28, 28)
+    for t in 0..tw / 4
+        a.vsxtl2d(24, 20 + t)
+        a.vsxtl2d_hi(25, 20 + t)
+        a.vscvtf2d(24, 24)
+        a.vscvtf2d(25, 25)
+        for e in 0..2
+            u := 2 * t + e
+            a.vop("fmul", 26, 28, 24 + e)
+            a.ldr_q(27, 2, 16 * u)
+            a.vop("fmul", 26, 26, 27)
+            a.vop("fadd", 8 + u, 8 + u, 26)
+
 ## One block (block `k` of the super-block at x12 for IQ4_XS): the sums, `d` in v28 and the fold; x1, x2 and x3 move to
 ## the next block. IQ4_XS's `d` is the super-block's half times `ls - 32` (`bq_iq4_scale`: the low 4 bits of byte
 ## `4 + k / 2`, the high 2 of byte `2 + k / 4`, taken by two shifts each), exact, made in x13 and x14 (no scales list there).
@@ -161,9 +191,10 @@ fn rq80_block(mut a Asm, kind int, tw int, k int)
         for t in 0..nq
             a.ldr_q(7, 1, m * tw * 4 + 16 * t)
             a.vsdot_elem(16 + t, 7, m / 4, m % 4)
-    if kind == 10
-        fk_ldr_h(mut a, 28, 12, 0)
-        fk_fcvt_dh(mut a, 28, 28)
+    if kind >= 10
+        if kind == 10
+            fk_ldr_h(mut a, 28, 12, 0)
+            fk_fcvt_dh(mut a, 28, 28)
         a.ldrb_off(14, 12, 4 + k / 2)
         a.shift_ri("lsl", 14, 14, 60 - 4 * (k % 2))
         a.shift_ri("lsr", 14, 14, 60)
@@ -172,6 +203,13 @@ fn rq80_block(mut a Asm, kind int, tw int, k int)
         a.shift_ri("lsr", 13, 13, 62)
         a.add_lsl(14, 14, 13, 4)
         a.alu_ri("sub", 14, 14, 32)
+        if kind == 12
+            # `sumi = sumi + (ls - 32) * v`, exact in words (v20 up).
+            a.vdup4w(29, 14)
+            for t in 0..nq
+                a.vmla4s(20 + t, 16 + t, 29)
+            a.alu_rr("add", 1, 1, 10)
+            return
         a.scvtf(29, 14)
         a.fop("fmul", 28, 28, 29)
     else

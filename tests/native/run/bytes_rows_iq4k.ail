@@ -1,0 +1,88 @@
+# type.bytes.69: `rows_iq4_xs_k`, IQ4_XS rows against activations with one scale a super-block, give for each row and
+# token `acc = acc + sx * (d * sumi)` over the super-blocks in order, `sumi` the exact sum of `(ls - 32) * sum(kv[q] * x)`
+# over the eight blocks: one token and 4, 8 and 16 lanes with fewer tokens than lanes, one chunk of rows and several, a row
+# of many super-blocks, extreme bytes, and each token the floats it gets alone.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Bytes drawn from the extremes only.
+fn harsh(n int, seed int) bytes
+    pool := [0x00, 0xff, 0x80, 0x7f, 0x88, 0xf0, 0x0f, 0x81]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8(pool[(x >> 40) & 7])
+    bytes.from_list(xs)
+
+fn gen(mode int, n int, seed int) bytes
+    if mode == 0 then noise(n, seed) else harsh(n, seed)
+
+## `n` IQ4_XS super-blocks (136 bytes: a half `d`, then the bytes of `gen`).
+fn xs4(mode int, n int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    raw := gen(mode, n * 136, seed)
+    mut out := List[u8]()
+    for b in 0..n
+        out.push_f16_le(pool[(b * 7 + seed) % 10])
+        for j in 2..136
+            out.push_u8(raw.u8(136 * b + j))
+    bytes.from_list(out)
+
+fn i8(b bytes, at int) int
+    v := b.u8(at)
+    if v >= 128 then v - 256 else v
+
+## The definition for token `t` of `k` (activations `acts`, `256 * nb` bytes a token, token after token) and row `r`.
+fn want(w bytes, acts bytes, sx List[float], nb int, k int, t int, r int) float
+    kv := [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+    mut acc := 0.0
+    for b in 0..nb
+        sb := 136 * (r * nb + b)
+        mut sumi := 0
+        for j in 0..8
+            lo := (w.u8(sb + 4 + j / 2) >> (4 * (j % 2))) & 15
+            hi := (w.u8(sb + 2 + j / 4) >> (2 * (j % 4))) & 3
+            ls := lo + 16 * hi
+            mut dot := 0
+            for i in 0..32
+                q := w.u8(sb + 8 + 16 * j + i % 16)
+                nib := if i < 16 then q & 15 else q >> 4
+                dot = dot + kv[nib] * i8(acts, 256 * nb * t + 256 * b + 32 * j + i)
+            sumi = sumi + (ls - 32) * dot
+        acc = acc + sx[b * k + t] * (w.f16_le(sb) * sumi.to_float())
+    acc
+
+fn case(label str, mode int, k int, lanes int, nrows int, nb int)
+    w := xs4(mode, nrows * nb, 3 + nrows + nb)
+    mut acts := noise(0, 1)
+    for t in 0..k
+        acts = acts.concat(gen(mode, 256 * nb, 100 + t))
+    mut lane := acts
+    for _t in k..lanes
+        lane = lane.concat(noise(256 * nb, 7))
+    sx := [((i * 13 + 2) % 29).to_float() * 0.0173 - 0.2 for i in 0..nb * k]
+    mut ys := List[float]()
+    ys.rows_iq4_xs_k(w, lane.block_i8(256 * nb), sx, List[float](), nb, 1, nrows)
+    mut ok := ys.len() == (nrows - 1) * k
+    for t in 0..k
+        for r in 1..nrows
+            if ok and want(w, acts, sx, nb, k, t, r) != ys[(r - 1) * k + t]
+                ok = false
+    print("{label} {ok}")
+
+fn main()
+    for mode in [0, 1]
+        m := if mode == 0 then "noise" else "extremes"
+        case("{m} one token", mode, 1, 1, 9, 2)
+        case("{m} three tokens in four lanes", mode, 3, 4, 7, 3)
+        case("{m} four tokens", mode, 4, 4, 40, 2)
+        case("{m} five tokens in eight lanes, chunks of rows", mode, 5, 8, 70, 1)
+        case("{m} sixteen tokens", mode, 16, 16, 11, 2)
+        case("{m} two tokens, a long row", mode, 2, 4, 3, 40)

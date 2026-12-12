@@ -119,15 +119,15 @@ fn rows_q_check(
         )
     # Q4_K and Q5_K also take the three raw digit planes of one token (`3 * xk` bytes, rt/native/rows_q4k.ail,
     # rows_q5k.ail).
-    kk := kind == 2 or kind == 4
-    raw3 := kk and n == 3 * xk and load64(list_addr(sx)) == nb
+    kk := kind == 2 or kind == 4 or kind == 12
+    raw3 := (kind == 2 or kind == 4) and n == 3 * xk and load64(list_addr(sx)) == nb
     if n != xk and n != 4 * xk and n != 8 * xk and n != 16 * xk and not raw3
         return 3
     cn := load64(list_addr(cx))
     if kk and cn != 0
         return 7
     if kk
-        # Q4_K and Q5_K have one lane a token: no planes.
+        # Q4_K, Q5_K and IQ4_XS-K have one lane a token: no planes.
         sn := load64(list_addr(sx))
         if sn == 0 or sn % nb != 0
             return 4
@@ -679,6 +679,10 @@ fn rows_q(
     per := bq_per(kind)
     rows_room(ys, rows * k)
     if rows == 0
+        return
+    # IQ4_XS with one activation scale a super-block (rt/native/rows_xsk.ail).
+    if kind == 12
+        rows_xsk(ys, w, wo, xt, sx, nb, k, tw, r0, r1)
         return
     # Q6_K: one token (rt/native/rows_q6k.ail).
     if kind == 3

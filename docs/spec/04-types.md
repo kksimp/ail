@@ -2382,7 +2382,12 @@ bytes), then the nibbles of its eight blocks in order. Block `i`'s 6-bit scale `
 `scales_l` as its low four bits and bits `2i` and `2i + 1` of `scales_h` as its high two; its scale is `d * (ls - 32)`.
 A row of `nb` IQ4_XS blocks is `17 * nb` bytes and `nb` is a multiple of 8, else the call traps. A block's sum is
 `sum(weight * x)`, exact on every target, and the rows add their terms in order as `type.bytes.33` does, unfused. The
-lanes, `sx`, `cx`, the shapes and the traps are those of `type.bytes.33` and `type.bytes.25`. *(ADR 1569)*
+lanes, `sx`, `cx`, the shapes and the traps are those of `type.bytes.33` and `type.bytes.25`.
+`ys.rows_iq4_xs_k(w, xt, sx, cx, nb, r0, r1)` takes rows of `nb` IQ4_XS super-blocks (`136 * nb` bytes a row) against
+activations with one scale a super-block, as `rows_q4_k` takes them: one lane a token (1, 4, 8 or 16 lanes of `256 * nb`
+bytes), `sx` one number a super-block and token, `cx` empty. Each row and token adds `acc = acc + sx * (d * sumi)` over
+the super-blocks in order from 0.0, `d` the super-block's half and `sumi` the exact integer sum over its eight blocks of
+`(ls - 32) * sum(weight * x)`; the shapes and traps are those of `rows_q4_k`. *(ADR 1569)*
 
 ```ail rules=type.bytes.69
 fn main()
@@ -2403,7 +2408,8 @@ fn main()
     mut ys := List[float]()
     ys.rows_iq4_nl(bytes.from_list(nl), x[..32].block_i8(32), [1.0], [0.0], 1, 0, 1)
     ys.rows_iq4_xs(bytes.from_list(xs), x.block_i8(256), [1.0 for _h in 0..8], [0.0 for _h in 0..8], 8, 0, 1)
-    print(ys)                            # 0.5 * 672 and 8 * 0.25 * (33 - 32) * 672: [336.0, 1344.0]
+    ys.rows_iq4_xs_k(bytes.from_list(xs), x.block_i8(256), [1.0], [], 1, 0, 1)
+    print(ys)                            # 0.5 * 672, then 8 * 0.25 * (33 - 32) * 672 twice: [336.0, 1344.0, 1344.0]
 ```
 
 **type.bytes.75** — *(experimental)* `ys.rows_tq2_0(w, xt, sx, cx, nb, r0, r1)` and `out.sums_tq2_0(w, x)` are

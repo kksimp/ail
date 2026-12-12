@@ -42,12 +42,25 @@ definition of the block sums (`bmq_iq4`) and the general fold, as Q5_0 and MXFP4
 Timing (4 cloud x86-64 cores, one token, 3,072 x 3,072 in 96 blocks a row, best of two rounds of 50): Q4_0 832 us,
 MXFP4 821 us, IQ4_NL 765 us, IQ4_XS 1,029 us a matrix.
 
+## Amendment 2026-12-12: `rows_iq4_xs_k`
+
+ail-llm's 8-bit mode packs a K-quant's activations with one scale a super-block of 256 (as llama.cpp's CPU products pack
+them, Q8_K), so a super-block's eight sums stay integers and the fold runs once a super-block. IQ4_XS took one scale a
+block of 32 and a fold a block, and its prompts ran at a third of llama.cpp's on x86-64 AVX2 (40 against 120 tokens a
+second, 1.5B, 4 threads). `rows_iq4_xs_k` is IQ4_XS under `rows_q4_k`'s contract: each block's sum times `ls - 32` added
+exactly into `sumi`, then `acc = acc + sx * (d * sumi)` once a super-block. It runs on the one-pass kernels of the
+Q8_0 lanes family (`vec_rq8xk`: AVX-VNNI, AVX512-VNNI, AVX2 and ARM64 `sdot`, the block sums made as `vec_rq8x` makes
+them), one token in four lanes; `rxsk_def` (rt/native/rows_xsk.ail) is the definition. A new method rather than a mode of
+`rows_iq4_xs`: its `sx` and its numbers differ, and the caller chooses them.
+
 ## Consequences
 
 - `tests/native/run/bytes_rows_iq4.ail` checks the sums for every remainder of the four-block loop (IQ4_NL 1 to 13
   blocks, IQ4_XS 8 to 40) and the rows for one and three planes, 1 to 16 tokens and odd and even rows, against loops
   written from the formats' definitions, with activations of -128 and every IQ4_XS scale. Same output on x86-64 and on
   ARM64 (qemu, with `sdot`). `bytes_iq4_trap.ail` and `bytes_iq4_rows_trap.ail` check the traps.
+- `tests/native/run/bytes_rows_iq4k.ail` checks `rows_iq4_xs_k` against a loop written from its definition: one token,
+  4 to 16 lanes with fewer tokens than lanes, one chunk of rows and several, a row of 40 super-blocks, extreme bytes.
 - IQ4_XS one token still costs about 1.2 times Q4_0: its fold is an AIL loop. Multi-token kernels (as `rt.vec_mq40`) are
   left until ail-llm's prompt timing asks for them.
 
