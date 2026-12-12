@@ -1,6 +1,7 @@
-# type.bytes.61, type.bytes.69: `rows_q5_0`, `rows_mxfp4`, `rows_iq4_nl` and `rows_iq4_xs` with several tokens in the lanes
-# of `block_i8` (their block sums on the Q8_0 lanes kernels, rt/native/rows_qx.ail) give each token the floats it gets
-# alone: one chunk of rows and several, a row wider than a chunk, 2 to 16 tokens.
+# type.bytes.61, type.bytes.69: `rows_q4_0`, `rows_q5_0`, `rows_mxfp4`, `rows_iq4_nl` and `rows_iq4_xs` with several
+# tokens in the lanes of `block_i8` (their block sums on the Q8_0 lanes kernels, rt/native/rows_qx.ail; Q4_0 read in place
+# by `vec_rq84`) give each token the floats it gets alone: one chunk of rows and several, a row wider than a chunk, 2 to 16
+# tokens.
 
 fn noise(n int, seed int) bytes
     mut x := seed
@@ -15,7 +16,7 @@ fn fl(n int, seed int) List[float]
 
 ## Bytes of a block of `kind` (IQ4_XS: an eighth of its super-block) and where a half-precision scale sits in it.
 fn stride(kind int) int
-    [22, 17, 18, 17][kind - 7]
+    if kind == 0 then 18 else [22, 17, 18, 17][kind - 7]
 
 ## `n` blocks of `kind`: noise, with a finite half at each scale (MXFP4's exponent byte is any byte).
 fn blocks(kind int, n int, seed int) bytes
@@ -43,7 +44,9 @@ fn call(
     r0 int,
     r1 int,
 )
-    if kind == 7
+    if kind == 0
+        ys.rows_q4_0(w, xt, sx, cx, nb, r0, r1)
+    elif kind == 7
         ys.rows_q5_0(w, xt, sx, cx, nb, r0, r1)
     elif kind == 8
         ys.rows_mxfp4(w, xt, sx, cx, nb, r0, r1)
@@ -74,8 +77,8 @@ fn case(label str, kind int, k int, nrows int, nb int)
     print("{label} {ok}")
 
 fn main()
-    for kind in [7, 8, 9, 10]
-        name := ["q5_0", "mxfp4", "iq4_nl", "iq4_xs"][kind - 7]
+    for kind in [7, 8, 9, 10, 0]
+        name := if kind == 0 then "q4_0" else ["q5_0", "mxfp4", "iq4_nl", "iq4_xs"][kind - 7]
         case("{name} two tokens", kind, 2, 9, 8)
         case("{name} five tokens", kind, 5, 7, 16)
         case("{name} eight tokens, chunks of rows", kind, 8, 300, 8)

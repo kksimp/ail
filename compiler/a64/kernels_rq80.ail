@@ -14,11 +14,16 @@
 use codegen
 
 fn is_rq80_kernel(name str) bool
-    name == "rt.vec_rq80" or name == "rt.vec_rq85" or name == "rt.vec_rq8n" or name == "rt.vec_rq8x"
+    name == "rt.vec_rq80"
+        or name == "rt.vec_rq84"
+        or name == "rt.vec_rq85"
+        or name == "rt.vec_rq8n"
+        or name == "rt.vec_rq8x"
 
-## The format of the kernel `name`: 1 Q8_0, 7 Q5_0, 9 IQ4_NL, 10 IQ4_XS.
+## The format of the kernel `name`: 1 Q8_0, 0 Q4_0, 7 Q5_0, 9 IQ4_NL, 10 IQ4_XS.
 fn rq80_kind(name str) int
     match name
+        "rt.vec_rq84" => 0
         "rt.vec_rq85" => 7
         "rt.vec_rq8n" => 9
         "rt.vec_rq8x" => 10
@@ -27,14 +32,15 @@ fn rq80_kind(name str) int
 ## The bytes of a block of format `kind`.
 fn rq80_stride(kind int) int
     match kind
+        0 => 18
         7 => 22
         9 => 18
         10 => 136
         _ => 34
 
-## Q5_0's and IQ4_NL's constants (as `q8xa_consts`, other registers): v2 0x0f in every byte, v3 the table `kvalues_iq4nl`
-## (IQ4_NL) or the index `i / 8` of bytes 0..15 (Q5_0, v4 of bytes 16..31), v5 the bits `1 << (i % 8)` and v6 16 in every
-## byte (Q5_0). Uses x9 and v31, so it runs before they are loaded.
+## Q5_0's, Q4_0's and IQ4_NL's constants (as `q8xa_consts`, other registers): v2 0x0f in every byte, v3 the table -8..7
+## (Q4_0), `kvalues_iq4nl` (IQ4_NL) or the index `i / 8` of bytes 0..15 (Q5_0, v4 of bytes 16..31), v5 the bits
+## `1 << (i % 8)` and v6 16 in every byte (Q5_0). Uses x9 and v31, so it runs before they are loaded.
 fn rq80_consts(mut a Asm, kind int)
     a.vmovi_0f(2)
     if kind == 7
@@ -43,6 +49,8 @@ fn rq80_consts(mut a Asm, kind int)
         qmoe_const(mut a, 5, -9205322385119247871, -9205322385119247871)
         a.mov_ri(9, 1157442765409226768)
         a.vdup16b_w(6, 9)
+    elif kind == 0
+        qmoe_const(mut a, 3, -283686952306184, 506097522914230528)
     else
         qmoe_const(mut a, 3, -654466911485192063, 8167635493787864321)
 
@@ -57,6 +65,7 @@ fn rq80_weights(mut a Asm, kind int, k int)
         return
     qs := match kind
         7 => 6
+        0 => 2
         9 => 2
         _ => 8 + 16 * k
     a.ldur_q(29, 12, qs)

@@ -29,12 +29,17 @@ fn vec_rq85(blk int)
 fn vec_rq8n(blk int)
     rq8x_def(9, blk)
 
+## `vec_rq80` read from Q4_0 blocks in place (`vec_rq84`, 18 bytes: a half, then 16 bytes of nibbles less 8, the low
+## nibbles weights 0..15 and the high 16..31), `d` each block's half.
+fn vec_rq84(blk int)
+    rq8x_def(0, blk)
+
 ## `vec_rq80` read from IQ4_XS super-blocks in place (`vec_rq8x`, 136 bytes, eight blocks: `nb` a multiple of 8), `d` each
 ## block's `bq_iq4_scale`, as `vec_qx8` makes it.
 fn vec_rq8x(blk int)
     rq8x_def(10, blk)
 
-## The definition for `kind` 1 (Q8_0 or blocks rewritten as Q8_0), 7 (Q5_0), 9 (IQ4_NL) or 10 (IQ4_XS).
+## The definition for `kind` 1 (Q8_0 or blocks rewritten as Q8_0), 0 (Q4_0), 7 (Q5_0), 9 (IQ4_NL) or 10 (IQ4_XS).
 fn rq8x_def(kind int, blk int)
     w := load64(blk)
     nb := load64(blk + 8)
@@ -57,6 +62,8 @@ fn rq8x_def(kind int, blk int)
                     mut wv := 0
                     if kind == 1
                         wv = rows_q8_i8(load8(bp + 2 + i))
+                    elif kind == 0
+                        wv = ((load8(bp + 2 + i % 16) >> (4 * (i / 16))) & 15) - 8
                     elif kind == 7
                         wv = bq_q5_0(bp, i)
                     elif kind == 9
@@ -81,6 +88,9 @@ fn vec_rq85_dz(blk int)
 fn vec_rq8n_dz(blk int)
     vec_rq8n(blk)
 
+fn vec_rq84_dz(blk int)
+    vec_rq84(blk)
+
 fn vec_rq8x_dz(blk int)
     vec_rq8x(blk)
 
@@ -93,7 +103,7 @@ fn rq80_ok(tw int) bool
 fn rq80_need(nb int, tw int) int
     96 + 20 * tw * nb + 8 * tw * RQ80_ROWS
 
-## `k` tokens of one plane in `tw` lanes (4 to 16) by `vec_rq80` (`kind` 1; 7 `vec_rq85`, 9 `vec_rq8n`, 10 `vec_rq8x`): `rows` rows of blocks
+## `k` tokens of one plane in `tw` lanes (4 to 16) by `vec_rq80` (`kind` 1; 0 `vec_rq84`, 7 `vec_rq85`, 9 `vec_rq8n`, 10 `vec_rq8x`): `rows` rows of blocks
 ## from `wp` (`rb` bytes a
 ## row), their scales `sc` (0: the halves; else `nb` doubles a row, `scb` bytes apart), `sx` and `cx` (lists' data, `k` a
 ## block, padded to `tw` here), `rows * k` floats at the end of `ys` (room made by the caller), the token the faster index.
@@ -141,7 +151,11 @@ fn rows_q8f(
         store64(blk + 16, b - a)
         store64(blk + 48, if direct then yo else blk + oo)
         store64(blk + 72, if sc == 0 then 0 else sc + scb * a)
-        if kind == 7 and dp_z()
+        if kind == 0 and dp_z()
+            vec_rq84_dz(blk)
+        elif kind == 0
+            vec_rq84(blk)
+        elif kind == 7 and dp_z()
             vec_rq85_dz(blk)
         elif kind == 7
             vec_rq85(blk)

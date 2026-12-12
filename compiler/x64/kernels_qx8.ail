@@ -1,5 +1,5 @@
 ## The kernels of compiler/rt/native/rows_qx.ail (type.bytes.61, type.bytes.69), whose AIL bodies are their definitions:
-## `rt.vec_qx8q5` (Q5_0), `rt.vec_qx8mx` (MXFP4), `rt.vec_qx8nl` (IQ4_NL) and `rt.vec_qx8xs` (IQ4_XS) rewrite a row as Q8_0
+## `rt.vec_qx8q4` (Q4_0), `rt.vec_qx8q5` (Q5_0), `rt.vec_qx8mx` (MXFP4), `rt.vec_qx8nl` (IQ4_NL) and `rt.vec_qx8xs` (IQ4_XS) rewrite a row as Q8_0
 ## blocks and its block scales as doubles (rdi = src, rsi = dst, rdx = nb, not 0 and for IQ4_XS a multiple of 8, rcx =
 ## the scales), a block's weights made as the block-sum kernels make them (kernels_qmoe.ail, kernels_iq4.ail) and stored
 ## as 32 signed bytes from byte 2 of its 34; `rt.vec_fold_qx` folds the Q8_0 lanes kernels' sums in token lanes. They use
@@ -8,7 +8,8 @@ use codegen
 
 ## The kernels this file assembles.
 pub fn is_qx8_kernel(name str) bool
-    name == "rt.vec_qx8q5"
+    name == "rt.vec_qx8q4"
+        or name == "rt.vec_qx8q5"
         or name == "rt.vec_qx8mx"
         or name == "rt.vec_qx8nl"
         or name == "rt.vec_qx8xs"
@@ -51,6 +52,7 @@ pub fn gen_qx8_kernel(mut a Asm, name str)
         return
     q5 := name == "rt.vec_qx8q5"
     mx := name == "rt.vec_qx8mx"
+    q4 := name == "rt.vec_qx8q4"
     qmoe_splat(mut a, 4, 1085102592571150095)
     a.alu_ri("sub", RSP, 32)
     qmoe_quads(mut a, 7, 0, 0, 17179869188, 17179869188)
@@ -69,6 +71,11 @@ pub fn gen_qx8_kernel(mut a Asm, name str)
             866949542568919296,
             -794609369730842880,
         )
+    elif q4
+        # Q4_0's weights: the nibble less 8, -8..7.
+        lo := -283686952306184
+        hi := 506097522914230528
+        qmoe_quads(mut a, 5, lo, hi, lo, hi)
     else
         # `kvalues_iq4nl`.
         lo := -654466911485192063

@@ -83,3 +83,12 @@ Rejected: rewriting Q5_0, IQ4_NL and IQ4_XS as Q8_0 blocks first (`vec_qx8`, 16%
 
 Rejected: keeping the 64-bit sums in the scratch and folding after (the two-pass path): every sum is stored and read back
 as 64 bits and the activation sums are made for every pair of rows.
+
+Q4_0 (2026-12-12): `rows_q4_0` with 2 to 16 tokens of one plane takes `rows_qx_lanes` too: `vec_rq84` reads its blocks
+in place (the nibbles less 8 by the table -8..7, as IQ4_NL's lookup), and where `vec_rq80` is not assembled (x86-64 with
+AVX2 only, `AIL_CPU_GEMM=0`, `AIL_ROWS4=0`) `vec_qx8q4` rewrites them as Q8_0 blocks for the two-pass path, as Q5_0's
+are. The bits are those of the generic Q4_0 path (`bytes_rows_qx` compares each token with the token alone). Measured
+(cloud x86-64, 4 threads, ail-llm 1.5B Q4_0, `--act 8`, 128-token prompt, with ail-llm sending a run's tokens to
+`rows_q4_0`): 15 tok/s on the old route to 69-77 with AVX-VNNI and 38 with AVX2 only (`AIL_VNNI=0`); the generic path
+alone was 10. With the table changed on purpose, 5 lines of `bytes_rows_qx` differed on x86-64 (VNNI: `vec_rq84`; AVX2:
+`vec_qx8q4`) and 5 on ARM64.

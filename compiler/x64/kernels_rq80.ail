@@ -18,11 +18,16 @@ use codegen
 RQ80_FRAME := 96
 
 fn is_rq80_kernel(name str) bool
-    name == "rt.vec_rq80" or name == "rt.vec_rq85" or name == "rt.vec_rq8n" or name == "rt.vec_rq8x"
+    name == "rt.vec_rq80"
+        or name == "rt.vec_rq84"
+        or name == "rt.vec_rq85"
+        or name == "rt.vec_rq8n"
+        or name == "rt.vec_rq8x"
 
-## The format of the kernel `name`: 1 Q8_0, 7 Q5_0, 9 IQ4_NL, 10 IQ4_XS.
+## The format of the kernel `name`: 1 Q8_0, 0 Q4_0, 7 Q5_0, 9 IQ4_NL, 10 IQ4_XS.
 fn rq80_kind(name str) int
     match name
+        "rt.vec_rq84" => 0
         "rt.vec_rq85" => 7
         "rt.vec_rq8n" => 9
         "rt.vec_rq8x" => 10
@@ -65,13 +70,14 @@ fn gen_rq80_kernel(mut a Asm, name str)
 ## The bytes of a block of `kind`.
 fn rq80_stride(kind int) int
     match kind
+        0 => 18
         7 => 22
         9 => 18
         10 => 136
         _ => 34
 
 ## Q5_0's and IQ4_NL's constants (as `q8x_consts`, other registers): ymm4 15 in every byte, ymm7 the shift counts (0 in the
-## low lane, 4 in the high), ymm12 the table `kvalues_iq4nl` (IQ4_NL) or the index `i / 8` of byte `i` (Q5_0), ymm13 the bits
+## low lane, 4 in the high), ymm12 the table `kvalues_iq4nl` (IQ4_NL), -8..7 (Q4_0) or the index `i / 8` of byte `i` (Q5_0), ymm13 the bits
 ## `1 << (i % 8)` and ymm14 16 in every byte (Q5_0). Through the frame's first 32 bytes.
 fn rq80_consts(mut a Asm, kind int)
     qmoe_splat(mut a, 4, 1085102592571150095)
@@ -80,6 +86,10 @@ fn rq80_consts(mut a Asm, kind int)
         qmoe_quads(mut a, 12, 0, 72340172838076673, 144680345676153346, 217020518514230019)
         qmoe_splat(mut a, 13, -9205322385119247871)
         qmoe_splat(mut a, 14, 1157442765409226768)
+    elif kind == 0
+        lo := -283686952306184
+        hi := 506097522914230528
+        qmoe_quads(mut a, 12, lo, hi, lo, hi)
     else
         lo := -654466911485192063
         hi := 8167635493787864321
@@ -95,6 +105,7 @@ fn rq80_weights(mut a Asm, kind int, k int)
     else
         qs := match kind
             7 => 6
+            0 => 2
             9 => 2
             _ => 8 + 16 * k
         a.vbroadcasti128_rm(2, at(R10, qs))
