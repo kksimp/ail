@@ -1,14 +1,15 @@
 ## `rt.vec_rows4q8_1` and `rt.vec_rows4q8_1a` (type.bytes.33, ADR 1346): `rows_q8_0` for one token of one plane, four rows
 ## side by side, the block sums and the fold in one kernel. The definition is `rows4q8_def` in
-## compiler/rt/native/rows_q8.ail (the words of the block are described there). Per block of 32 the activations are widened
-## to words once (`vpmovsxbw`) and each row's 32 weights, widened from memory, meet them by `vpmaddwd` and `vpdpwssd` (the
-## AVX2 form `_1a`: `vpmaddwd` twice and `vpaddd`), exact for every byte, -128 included. `vphaddd` gathers the four rows'
+## compiler/rt/native/rows_q8.ail (the words of the block are described there). Per block of 32, with AVX-VNNI, each row's
+## weights plus 128 (`vpxor` 0x80) meet the activations by `vpdpbusd` into lanes started at `-128 * x`; the AVX2 form `_1a`
+## widens activations and weights to words by shifts and adds them by `vpmaddwd` twice and `vpaddd`. Both are exact for
+## every byte, -128 included. `vphaddd` gathers the four rows'
 ## sums in one register (lane `r` row `r`), they are made doubles (exact), and the term `d * (sx * v + cx)` is formed with
 ## separate `vmulpd` and `vaddpd` (the four rows' `d` by `vpinsrw` and `vcvtph2ps`, exact) and added to the accumulator.
 ## Each row's chain is the scalar one, bit for bit.
 ## rdi = blk, rsi the block of row 0 (r8, r9, r10 = rb, 2 rb, 3 rb), rcx the activations, r12 the blocks left, r14 and r15
-## `sx` and `cx`; ymm0 to ymm3 the rows' sums, ymm11 the accumulator, ymm12 and ymm13 the activations as words, ymm14
-## and ymm15 a row's weights.
+## `sx` and `cx`, r11 the rows two quads ahead (prefetched); ymm0 to ymm3 the rows' sums, ymm10 0x80 bytes, ymm11 the
+## accumulator, ymm12 and ymm13 the activations (`-128 * x` and the bytes; words in `_1a`), ymm14 and ymm15 a row's weights.
 use codegen
 
 ## How far ahead each row's weights are fetched, in bytes.
@@ -43,6 +44,10 @@ fn rows4q8_kernel(mut a Asm, vnni bool)
     a.mov_rr(R10, R9)
     a.alu_rr("add", R10, R8)
     a.mov_rm(RSI, at(RDI, 0))
+    if vnni
+        a.mov_ri(RAX, -9187201950435737472)
+        a.vmovq_xr(10, RAX)
+        a.vpbroadcastq(10, 10)
     quad := a.label()
     blk := a.label()
     a.bind(quad)
@@ -61,20 +66,30 @@ fn rows4q8_kernel(mut a Asm, vnni bool)
     a.prefetch(at_index(R11, R8, 1, 0), 1)
     a.prefetch(at_index(R11, R9, 1, 0), 1)
     a.prefetch(at_index(R11, R10, 1, 0), 1)
-    # The activations as words: the even bytes (`vpsllw` 8, `vpsraw` 8) and the odd ones (`vpsraw` 8).
-    a.vmovdqu_rm(1, 13, at(RCX, 0))
-    a.vpsllw_i(1, 12, 13, 8)
-    a.vpsraw_i(1, 12, 12, 8)
-    a.vpsraw_i(1, 13, 13, 8)
-    for r in 0..4
-        a.vmovdqu_rm(1, 14, q4r_row(r, 2))
-        a.vpsraw_i(1, 15, 14, 8)
-        a.vpsllw_i(1, 14, 14, 8)
-        a.vpsraw_i(1, 14, 14, 8)
-        a.vpmaddwd(1, r, 14, 12)
-        if vnni
-            a.vpdpwssd(1, r, 15, 13)
-        else
+    if vnni
+        # `w + 128` (`vpxor` 0x80) as unsigned bytes against the activations by `vpdpbusd`, each row's lanes started at
+        # `-128 * x` (`vpdpbusd` of 128 against them, negated), so the sums are `sum(w * x)` exactly.
+        a.vmovdqu_rm(1, 13, at(RCX, 0))
+        a.vpxor(1, 12, 12, 12)
+        a.vpdpbusd(1, 12, 10, 13)
+        a.vpxor(1, 14, 14, 14)
+        a.vpsubd(1, 12, 14, 12)
+        for r in 0..4
+            a.vpxor_m(1, 14, 10, q4r_row(r, 2))
+            a.vmovdqa_rr(1, r, 12)
+            a.vpdpbusd(1, r, 14, 13)
+    else
+        # The activations as words: the even bytes (`vpsllw` 8, `vpsraw` 8) and the odd ones (`vpsraw` 8).
+        a.vmovdqu_rm(1, 13, at(RCX, 0))
+        a.vpsllw_i(1, 12, 13, 8)
+        a.vpsraw_i(1, 12, 12, 8)
+        a.vpsraw_i(1, 13, 13, 8)
+        for r in 0..4
+            a.vmovdqu_rm(1, 14, q4r_row(r, 2))
+            a.vpsraw_i(1, 15, 14, 8)
+            a.vpsllw_i(1, 14, 14, 8)
+            a.vpsraw_i(1, 14, 14, 8)
+            a.vpmaddwd(1, r, 14, 12)
             a.vpmaddwd(1, 15, 15, 13)
             a.vpaddd(1, r, r, 15)
     a.vphaddd(1, 0, 0, 1)
