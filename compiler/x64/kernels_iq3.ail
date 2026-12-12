@@ -255,32 +255,35 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
             a.vpmaddubsw(1, 5, 5, 6)
             a.vpmaddwd(1, 5, 5, 3)
             a.vpaddd(1, 8 + t, 8 + t, 5)
-    for t in 0..tw
-        iq2_hsum(mut a, 8 + t, RAX)
-        a.vpd_rrr(87, 7, 7, 7)
-        a.vcvtsi2sd(7, RAX)
-        if fmt == 3
-            iq1m_d(mut a)
-        else
-            a.vcvtph2ps_rm(6, at(RSI, 0))
-        a.vcvtss2sd(6, 6, 6)
-        a.mov_ri(
-            RDX,
-            [
-                4598175219545276416,
-                4607182418800017408,
-                4593671619917905920,
-                4593671619917905920,
-            ][fmt],
-        )
-        a.vmovq_xr(5, RDX)
-        a.vsd_rrr("fmul", 6, 6, 5)
-        a.vsd_rrr("fmul", 6, 6, 7)
-        a.vmovsd_rm(5, at(F13, 8 * t))
-        a.vsd_rrr("fmul", 6, 6, 5)
-        a.vmovsd_rm(7, at(RBX, 8 * t))
-        a.vsd_rrr("fadd", 7, 7, 6)
-        a.vmovsd_mr(at(RBX, 8 * t), 7)
+    if tw >= 4
+        iq3_fold_wide(mut a, fmt, tw)
+    else
+        for t in 0..tw
+            iq2_hsum(mut a, 8 + t, RAX)
+            a.vpd_rrr(87, 7, 7, 7)
+            a.vcvtsi2sd(7, RAX)
+            if fmt == 3
+                iq1m_d(mut a)
+            else
+                a.vcvtph2ps_rm(6, at(RSI, 0))
+            a.vcvtss2sd(6, 6, 6)
+            a.mov_ri(
+                RDX,
+                [
+                    4598175219545276416,
+                    4607182418800017408,
+                    4593671619917905920,
+                    4593671619917905920,
+                ][fmt],
+            )
+            a.vmovq_xr(5, RDX)
+            a.vsd_rrr("fmul", 6, 6, 5)
+            a.vsd_rrr("fmul", 6, 6, 7)
+            a.vmovsd_rm(5, at(F13, 8 * t))
+            a.vsd_rrr("fmul", 6, 6, 5)
+            a.vmovsd_rm(7, at(RBX, 8 * t))
+            a.vsd_rrr("fadd", 7, 7, 6)
+            a.vmovsd_mr(at(RBX, 8 * t), 7)
     a.alu_ri("add", RSI, [98, 110, 50, 56][fmt])
     a.alu_ri("add", RCX, 256 * tw)
     a.alu_ri("add", F13, 8 * tw)
@@ -293,3 +296,20 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()
+
+## The fold of `riq3_kernel_t` for four or eight tokens at once (`iq2_tok_sums`, `iq2_fold_packed`): each token's
+## `acc + (d * f * v) * sx` with the one-token kernel's operands in the same order, so the same bits.
+fn iq3_fold_wide(mut a Asm, fmt int, tw int)
+    iq2_tok_sums(mut a, tw)
+    if fmt == 3
+        iq1m_d(mut a)
+    else
+        a.vcvtph2ps_rm(6, at(RSI, 0))
+    a.vcvtss2sd(6, 6, 6)
+    a.mov_ri(
+        RDX,
+        [4598175219545276416, 4607182418800017408, 4593671619917905920, 4593671619917905920][fmt],
+    )
+    a.vmovq_xr(5, RDX)
+    a.vsd_rrr("fmul", 6, 6, 5)
+    iq2_fold_packed(mut a, tw, false)

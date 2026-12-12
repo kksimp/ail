@@ -211,11 +211,14 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
     a.mov_rm(RCX, at(RDI, 8))
     a.mov_rm(F13, at(RDI, 32))
     a.mov_rm(F12, at(RDI, 24))
-    for t in 0..tw
-        if tw > 4
-            a.mov_mi(at(RBX, 8 * t), 0)
-        else
-            a.vpxor(0, 12 + t, 12 + t, 12 + t)
+    if tw == 4
+        a.vpxor(1, 12, 12, 12)
+    else
+        for t in 0..tw
+            if tw == 8
+                a.mov_mi(at(RBX, 8 * t), 0)
+            else
+                a.vpxor(0, 12 + t, 12 + t, 12 + t)
     a.bind(sb)
     a.prefetch(at(RSI, 1024), 1)
     for t in 0..tw
@@ -229,30 +232,30 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
             a.vpmaddubsw(1, 5, 5, 6)
             a.vpmaddwd(1, 5, 5, 3)
             a.vpaddd(1, 8 + t, 8 + t, 5)
-    for t in 0..tw
-        iq2_hsum(mut a, 8 + t, RAX)
-        a.vpxor(0, 7, 7, 7)
-        a.vcvtsi2sd(7, RAX)
-        a.vcvtph2ps_rm(6, at(RSI, 0))
-        a.vcvtss2sd(6, 6, 6)
-        a.mov_ri(RDX, 4593671619917905920)
-        a.vmovq_xr(5, RDX)
-        a.vsd_rrr("fmul", 6, 6, 5)
-        a.vsd_rrr("fmul", 6, 6, 7)
-        a.vmovsd_rm(5, at(F13, 8 * t))
-        a.vsd_rrr("fmul", 6, 6, 5)
-        if tw > 4
-            a.vmovsd_rm(7, at(RBX, 8 * t))
-            a.vsd_rrr("fadd", 7, 7, 6)
-            a.vmovsd_mr(at(RBX, 8 * t), 7)
-        else
+    if tw == 4 or tw == 8
+        iq2_fold_wide(mut a, tw)
+    else
+        for t in 0..tw
+            iq2_hsum(mut a, 8 + t, RAX)
+            a.vpxor(0, 7, 7, 7)
+            a.vcvtsi2sd(7, RAX)
+            a.vcvtph2ps_rm(6, at(RSI, 0))
+            a.vcvtss2sd(6, 6, 6)
+            a.mov_ri(RDX, 4593671619917905920)
+            a.vmovq_xr(5, RDX)
+            a.vsd_rrr("fmul", 6, 6, 5)
+            a.vsd_rrr("fmul", 6, 6, 7)
+            a.vmovsd_rm(5, at(F13, 8 * t))
+            a.vsd_rrr("fmul", 6, 6, 5)
             a.vsd_rrr("fadd", 12 + t, 12 + t, 6)
     a.alu_ri("add", RSI, 66 + 8 * fmt)
     a.alu_ri("add", RCX, 256 * tw)
     a.alu_ri("add", F13, 8 * tw)
     a.alu_ri("sub", F12, 1)
     a.jcc(CC_NE, sb)
-    if tw <= 4
+    if tw == 4
+        a.vmovupd_mr(at(RBX, 0), 12)
+    elif tw < 4
         for t in 0..tw
             a.vmovsd_mr(at(RBX, 8 * t), 12 + t)
     a.alu_ri("add", RBX, 8 * tw)
@@ -262,3 +265,53 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()
+
+## The fold of `riq2_kernel_t` for four or eight tokens at once, with the same numbers: the integer sums of ymm8 to
+## ymm`8 + tw - 1` are added across (`vphaddd`, exact) into one sum per token, made doubles (`vcvtdq2pd`, exact), and
+## each token's `acc + (d * 0.125 * v) * sx` is done in packed doubles, every operation with the one-token kernel's
+## operands in the same order (so the same bits). Four tokens keep their row sums in ymm12, eight at rbx.
+fn iq2_fold_wide(mut a Asm, tw int)
+    iq2_tok_sums(mut a, tw)
+    a.vcvtph2ps_rm(6, at(RSI, 0))
+    a.vcvtss2sd(6, 6, 6)
+    a.mov_ri(RDX, 4593671619917905920)
+    a.vmovq_xr(5, RDX)
+    a.vsd_rrr("fmul", 6, 6, 5)
+    iq2_fold_packed(mut a, tw, tw == 4)
+
+## The `tw` (4 or 8) integer sums of ymm8 to ymm`8 + tw - 1` (eight doublewords each) as `tw` doublewords in ymm0,
+## added across with `vphaddd` (exact; ymm8 to ymm15 are overwritten).
+fn iq2_tok_sums(mut a Asm, tw int)
+    a.vphaddd(1, 8, 8, 9)
+    a.vphaddd(1, 10, 10, 11)
+    a.vphaddd(1, 8, 8, 10)
+    if tw == 8
+        a.vphaddd(1, 12, 12, 13)
+        a.vphaddd(1, 14, 14, 15)
+        a.vphaddd(1, 12, 12, 14)
+        a.vperm2i128(0, 8, 12, 32)
+        a.vperm2i128(1, 8, 12, 49)
+        a.vpaddd(1, 0, 0, 1)
+    else
+        a.vextracti128_hi(0, 8)
+        a.vpaddd(0, 0, 0, 8)
+
+## With the token sums in ymm0 (`iq2_tok_sums`) and the super-block's scaled `d` in xmm6: each token's
+## `acc + (d * v) * sx`, `sx` at r13, four tokens at a time in packed doubles, the row sums in ymm12 (`in_reg`, four
+## tokens) or at rbx.
+fn iq2_fold_packed(mut a Asm, tw int, in_reg bool)
+    a.vbroadcastsd(6, 6)
+    for h in 0..tw / 4
+        if h == 0
+            a.vcvtdq2pd_y(1, 0)
+        else
+            a.vextracti128_hi(2, 0)
+            a.vcvtdq2pd_y(1, 2)
+        a.vpd256_rrr("fmul", 1, 6, 1)
+        a.vpd256_rrm("fmul", 1, 1, at(F13, 32 * h))
+        if in_reg
+            a.vpd256_rrr("fadd", 12, 12, 1)
+        else
+            a.vmovupd_rm(7, at(RBX, 32 * h))
+            a.vpd256_rrr("fadd", 7, 7, 1)
+            a.vmovupd_mr(at(RBX, 32 * h), 7)
