@@ -1,4 +1,4 @@
-# 1564. Format specification `g`: significant digits, shortest of fixed and exponent form
+# 1565. Format specification `g`: significant digits, shortest of fixed and exponent form
 
 - **Status:** Accepted
 - **Date:** 2026-12-12
