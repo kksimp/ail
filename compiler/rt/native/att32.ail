@@ -1,0 +1,371 @@
+## `out.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, scale)` (type.bytes.65): the attention of `rows` query
+## rows over a half-precision cache in blocks of 16 positions, in single precision with fused multiply-adds. One
+## assembled kernel, `rt.vec_att32`, does the whole call on x86-64 (AVX2 and FMA) and on ARM64 (NEON); the AIL body of
+## `att32_def` is its definition, bit for bit, and runs where `hd` is not a multiple of 16 (or above 512).
+##
+## Every number is an `f32` held in a `float` (`f32_round` after each operation), and the scratch keeps them packed as
+## singles, so the kernels read and write the same words:
+## - a query number is `q[i]` rounded to `f32`; `scale` too.
+## - a score is `d * scale`, `d` the dot of the query row and a key (each half widened exactly): 16 partial sums,
+##   number `i` added to partial `i % 16` by a fused multiply-add (`fma32`), then halved as `dot32` halves them
+##   (`s[l] + s[l + 8]`, `s[l] + s[l + 4]`, then `(s0 + s2) + (s1 + s3)`), then the numbers past the last 16 fused in
+##   order. Positions a row does not reach are minus infinity.
+## - the softmax runs block by block (an online softmax): `m` the row's largest score so far; when a block's largest
+##   is above it, the row's sum `l` and outputs `o` are multiplied by `exp32(m - m')` and `m = m'`; the block's weights
+##   are `e = exp32(s - m)` (std.gpu.26's `exp32`, its operations one by one), their sum the tree above, added to `l`.
+## - each output is fused in position order: `o = fma32(e[t], v[t], o)` for the positions the row reaches.
+## - at the end each output is `o / l`.
+
+## The words of a call's block (`blk`): 0 the first query double, 8 the rows, 16 `hd`, 24 the rows' position counts
+## (a word each, not decreasing), 32 the data of `ks` (a word a block: its bytes), 40 `kb`, 48 `step`, 56 the data of `vs`,
+## 64 `vb`, 72 the blocks, 80 the first output double, 88 the queries as singles (`rows * hd`), 96 the outputs as
+## singles, 104 a block's keys as singles (`16 * hd`, position by position), 112 its values as singles (`16 * hd`, also
+## position by position), 120 the rows' `m`, 128 their `l` (singles), 136 a row's 16 weights then its 16 scores
+## (singles), 144 the constants (`ATT32_K` entries of eight equal singles each).
+ATT32_BLK := 152
+
+## The constants of the table (`blk[144]`), entry by entry: log2(e), 0.5, ln 2 high, ln 2 low, the six coefficients of
+## `exp32`'s polynomial, 1.0, -87.0, 127 (an integer), minus infinity, the lane numbers 0 to 7 and 8 to 15, `scale`.
+ATT32_K := 17
+
+## The bits of the `f32` constants of `exp32` (std/gpu/decode.ail), from `x.to_f32()` of its literals.
+fn att32_consts() List[int]
+    [
+        1069066811,
+        1056964608,
+        1060208640,
+        3109978243,
+        961571175,
+        985088974,
+        1007192328,
+        1026206145,
+        1042983594,
+        1056964608,
+        1065353216,
+        3266183168,
+        127,
+        4286578688,
+    ]
+
+## `n0`, `grp`: row `r` reaches positions `0..n0 + r / grp`. The checks of a call: `qn` and the lengths of `ks` and `vs`
+## (`kn`, `vn`); the byte counts of each block are checked by `att32_bytes_check`.
+fn att32_check(
+    qn int,
+    qb int,
+    rows int,
+    hd int,
+    n0 int,
+    grp int,
+    kn int,
+    kb int,
+    step int,
+    vn int,
+    vb int,
+) int
+    if hd < 1
+        or hd > 65536
+        or rows < 1
+        or rows > 4096
+        or grp < 1
+        or n0 < 1
+        or kb < 0
+        or step < 0
+        or vb < 0
+        return 1
+    if step > 1099511627776 or kb > 1099511627776 or vb > 1099511627776 or n0 > 134217728
+        return 1
+    if qb < 0 or qb > qn or rows * hd > qn - qb
+        return 2
+    last := n0 + (rows - 1) / grp
+    nb := (last + 15) / 16
+    if nb > kn or nb > vn
+        return 3
+    0
+
+## Block `j` of `ks` and of `vs` (bytes): the keys of the positions the rows reach, `hd` halves from `kb + t * step`, and
+## every value row, 16 halves from `vb + 32 * i`, inside the bytes.
+fn att32_bytes_check(ks List[int], vs List[int], hd int, last int, kb int, step int, vb int) int
+    kd := load64(list_addr(ks) + 16)
+    vd := load64(list_addr(vs) + 16)
+    nb := (last + 15) / 16
+    for j in 0..nb
+        c := (last - 16 * j).min(16)
+        if kb + (c - 1) * step + 2 * hd > load64(load64(kd + 8 * j))
+            return 4
+        if vb + 32 * hd > load64(load64(vd + 8 * j))
+            return 5
+    0
+
+fn att32_trap(code int, name str, head str, tail str)
+    flush()
+    out_str(head)
+    out_str("`")
+    out_str(name)
+    if code == 1
+        out_str("` needs `rows` from 1 to 4096, `hd` from 1 to 65536, `n0` and `grp` from 1, and offsets and strides that are not negative\n")
+    elif code == 2
+        out_str("` needs `q[qb..qb + rows * hd]` to be inside the query list\n")
+    elif code == 3
+        out_str("` needs a block of `ks` and of `vs` for every 16 positions the last row reaches\n")
+    elif code == 4
+        out_str("` needs every key a row reaches, `hd` half-precision numbers from `kb + t * step`, to be inside its block's bytes\n")
+    else
+        out_str("` needs every row of values, 16 half-precision numbers from `vb + 32 * i`, to be inside its block's bytes\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)
+
+## `out.attend_f16(...)`: pushes `rows * hd` numbers to `out`, row `r`'s outputs before those of row `r + 1`.
+fn nn_attend_f16(
+    out List[int],
+    q List[int],
+    qb int,
+    rows int,
+    hd int,
+    n0 int,
+    grp int,
+    ks List[int],
+    kb int,
+    step int,
+    vs List[int],
+    vb int,
+    scale float,
+)
+    last := n0 + (rows - 1) / grp
+    code := att32_bytes_check(ks, vs, hd, last, kb, step, vb)
+    if code != 0
+        att32_trap(code, "attend_f16", "trap: ", "")
+    list_room(out, rows * hd, 8)
+    p := list_addr(out)
+    len := load64(p)
+    blk := att32_block(rows, hd)
+    store64(blk, load64(list_addr(q) + 16) + 8 * qb)
+    store64(blk + 8, rows)
+    store64(blk + 16, hd)
+    cnt := load64(blk + 24)
+    for r in 0..rows
+        store64(cnt + 8 * r, n0 + r / grp)
+    store64(blk + 32, load64(list_addr(ks) + 16))
+    store64(blk + 40, kb)
+    store64(blk + 48, step)
+    store64(blk + 56, load64(list_addr(vs) + 16))
+    store64(blk + 64, vb)
+    store64(blk + 72, (last + 15) / 16)
+    store64(blk + 80, load64(p + 16) + 8 * len)
+    tb := load64(blk + 144)
+    storef32(tb + 32 * 16, scale)
+    att32_splat(tb + 32 * 16, 4 * 8)
+    if hd % 16 == 0 and hd <= 512
+        vec_att32(blk)
+    else
+        att32_def(blk)
+    store64(p, len + rows * hd)
+
+## A call's block and scratch (one allocation, the vectors 32-byte aligned), the counts' words and the constants filled.
+fn att32_block(rows int, hd int) int
+    a := 4 * rows * hd
+    b := 64 * hd
+    size := ATT32_BLK + 32 + 2 * a + 2 * b + 8 * rows + 128 + 32 * ATT32_K + 8 * rows + 64
+    blk := alloc(size, KIND_ATOMIC)
+    mut at := (blk + ATT32_BLK + 31) / 32 * 32
+    store64(blk + 88, at)
+    at += (a + 31) / 32 * 32
+    store64(blk + 96, at)
+    at += (a + 31) / 32 * 32
+    store64(blk + 104, at)
+    at += b
+    store64(blk + 112, at)
+    at += b
+    store64(blk + 144, at)
+    at += 32 * ATT32_K
+    store64(blk + 136, at)
+    at += 128
+    store64(blk + 120, at)
+    at += 4 * rows
+    store64(blk + 128, at)
+    at += 4 * rows
+    store64(blk + 24, (at + 7) / 8 * 8)
+    tb := load64(blk + 144)
+    ks := att32_consts()
+    for k in 0..ks.len()
+        store64(tb + 32 * k, ks[k])
+        att32_splat(tb + 32 * k, 4 * 8)
+    for l in 0..16
+        storef32(tb + 32 * 14 + 4 * l, l.to_float())
+    blk
+
+## The word of 4 bytes at `p` copied to the `n - 4` bytes after it.
+fn att32_splat(p int, n int)
+    w := load64(p).bit_and(4294967295)
+    mut i := 4
+    while i < n
+        store8(p + i, w.bit_and(255))
+        store8(p + i + 1, w.shr(8).bit_and(255))
+        store8(p + i + 2, w.shr(16).bit_and(255))
+        store8(p + i + 3, w.shr(24).bit_and(255))
+        i += 4
+
+## The assembled kernel's definition (x86-64 and ARM64 replace this body).
+fn vec_att32(blk int)
+    att32_def(blk)
+
+## `x` rounded to `f32`.
+fn r32(x float) float
+    f32_round(x)
+
+## `a * b + c` on `f32` numbers, rounded once to `f32` (a fused multiply-add): the product is exact in a `float`; the
+## sum is rounded to odd (the nearest `float` below or above, the one with an odd last bit when the sum is not exact),
+## which a rounding to `f32` then turns into the correctly rounded `f32` (53 bits hold 24 and two more).
+fn fma32(a float, b float, c float) float
+    p := a * b
+    s := p + c
+    bb := s - p
+    e := (p - (s - bb)) + (c - bb)
+    if e != 0.0 and s - s == 0.0
+        bits := float_bits(s)
+        if bits.bit_and(1) == 0
+            up := (e > 0.0) == (s > 0.0)
+            return f32_round(bits_float(if up then bits + 1 else bits - 1))
+    f32_round(s)
+
+## The single at `p`, as a `float`.
+fn ld32(p int) float
+    loadf32(p)
+
+fn st32(p int, x float)
+    storef32(p, x)
+
+## `exp32(x)` of std.gpu.26 for `x <= 0` (a single): 0 below -87, else Cephes' `expf`, each operation rounded to `f32`.
+fn att32_exp(x float, tb int) float
+    if x < -87.0
+        return 0.0
+    fx := r32(r32(x * ld32(tb)) + ld32(tb + 32)).floor()
+    mut r := r32(x - r32(fx * ld32(tb + 64)))
+    r = r32(r - r32(fx * ld32(tb + 96)))
+    z := r32(r * r)
+    mut y := ld32(tb + 128)
+    for k in 5..10
+        y = r32(r32(y * r) + ld32(tb + 32 * k))
+    y = r32(r32(r32(y * z) + r) + 1.0)
+    r32(y * bits_float((fx.to_int() + 1023).shl(52)))
+
+## The tree of the 16 singles at `p`: `s[l] + s[l + 8]`, then `+ s[l + 4]`, then `(s0 + s2) + (s1 + s3)`.
+fn att32_tree(p int) float
+    mut s := [0.0 for _l in 0..8]
+    for l in 0..8
+        s[l] = r32(ld32(p + 4 * l) + ld32(p + 4 * l + 32))
+    for l in 0..4
+        s[l] = r32(s[l] + s[l + 4])
+    r32(r32(s[0] + s[2]) + r32(s[1] + s[3]))
+
+## The dot of the `hd` singles at `qp` and at `kp`: 16 fused partial sums, their tree, then the rest fused in order.
+fn att32_dot(qp int, kp int, hd int, sp int) float
+    body := hd / 16 * 16
+    mut d := 0.0
+    if body > 0
+        for l in 0..16
+            st32(sp + 4 * l, 0.0)
+        for i in 0..body
+            a := sp + 4 * (i % 16)
+            st32(a, fma32(ld32(qp + 4 * i), ld32(kp + 4 * i), ld32(a)))
+        d = att32_tree(sp)
+    for i in body..hd
+        d = fma32(ld32(qp + 4 * i), ld32(kp + 4 * i), d)
+    d
+
+## The definition of a call (`vec_att32`), its block `blk` filled by `nn_attend_f16`.
+fn att32_def(blk int)
+    rows := load64(blk + 8)
+    hd := load64(blk + 16)
+    qs := load64(blk + 88)
+    os := load64(blk + 96)
+    kf := load64(blk + 104)
+    vf := load64(blk + 112)
+    ms := load64(blk + 120)
+    ls := load64(blk + 128)
+    ep := load64(blk + 136)
+    tb := load64(blk + 144)
+    cnt := load64(blk + 24)
+    scale := ld32(tb + 32 * 16)
+    for i in 0..rows * hd
+        st32(qs + 4 * i, loadf(load64(blk) + 8 * i))
+        st32(os + 4 * i, 0.0)
+    for r in 0..rows
+        st32(ms + 4 * r, 0.0 - fm_inf())
+        st32(ls + 4 * r, 0.0)
+    last := load64(cnt + 8 * (rows - 1))
+    for j in 0..load64(blk + 72)
+        kp := load64(load64(blk + 32) + 8 * j) + 16 + load64(blk + 40)
+        vp := load64(load64(blk + 56) + 8 * j) + 16 + load64(blk + 64)
+        cmax := (last - 16 * j).min(16)
+        for t in 0..cmax
+            for i in 0..hd
+                st32(
+                    kf + 4 * (t * hd + i),
+                    bytes_conv_f16_bits(load8(kp + t * load64(blk + 48) + 2 * i) + 256 * load8(kp + t * load64(blk + 48) + 2 * i + 1)),
+                )
+                st32(
+                    vf + 4 * (t * hd + i),
+                    bytes_conv_f16_bits(load8(vp + 32 * i + 2 * t) + 256 * load8(vp + 32 * i + 2 * t + 1)),
+                )
+        for r in 0..rows
+            c := (load64(cnt + 8 * r) - 16 * j).min(16)
+            if c > 0
+                att32_row(
+                    qs + 4 * r * hd,
+                    os + 4 * r * hd,
+                    ms + 4 * r,
+                    ls + 4 * r,
+                    kf,
+                    vf,
+                    ep,
+                    tb,
+                    hd,
+                    c,
+                    scale,
+                )
+    for r in 0..rows
+        l := ld32(ls + 4 * r)
+        for i in 0..hd
+            storef(load64(blk + 80) + 8 * (r * hd + i), r32(ld32(os + 4 * (r * hd + i)) / l))
+
+## One row against one block whose first `c` positions it reaches: scores, the online softmax, the outputs.
+fn att32_row(
+    qp int,
+    op int,
+    mp int,
+    lp int,
+    kf int,
+    vf int,
+    ep int,
+    tb int,
+    hd int,
+    c int,
+    scale float,
+)
+    sp := ep + 64
+    mut mb := 0.0 - fm_inf()
+    for t in 0..16
+        mut s := 0.0 - fm_inf()
+        if t < c
+            s = r32(att32_dot(qp, kf + 4 * t * hd, hd, ep) * scale)
+        st32(sp + 4 * t, s)
+        if s > mb
+            mb = s
+    mo := ld32(mp)
+    if mb > mo
+        cf := att32_exp(r32(mo - mb), tb)
+        st32(lp, r32(ld32(lp) * cf))
+        for i in 0..hd
+            st32(op + 4 * i, r32(ld32(op + 4 * i) * cf))
+        st32(mp, mb)
+    m := ld32(mp)
+    for t in 0..16
+        st32(ep + 4 * t, att32_exp(r32(ld32(sp + 4 * t) - m), tb))
+    st32(lp, r32(ld32(lp) + att32_tree(ep)))
+    for i in 0..hd
+        mut o := ld32(op + 4 * i)
+        for t in 0..c
+            o = fma32(ld32(ep + 4 * t), ld32(vf + 4 * (t * hd + i)), o)
+        st32(op + 4 * i, o)
