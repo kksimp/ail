@@ -88,11 +88,15 @@ fn rows_q3k_one(
         )
         store64(yq, load64(yq) + rows)
         return
-    # Q2_K, several tokens: the block kernel's sums in token lanes and their fold (`rows_q2_lanes`).
+    tw := n / (256 * nb)
+    # Q2_K, several tokens where `vec_rq2k` is assembled: the sums and the fold in one pass (rt/native/rows_q2kf.ail).
+    if not q3 and rq2k_ok(tw)
+        rows_q2kf(ys, wa, xt, load64(list_addr(sx) + 16), nb, k, tw, rows)
+        return
+    # Q2_K, several tokens elsewhere: the block kernel's sums in token lanes and their fold (`rows_q2_lanes`).
     if not q3
         rows_q2_lanes(ys, w, wo, xt, sx, nb, r0, r1)
         return
-    tw := n / (256 * nb)
     # Q3_K, several tokens where `vec_rq3k` is assembled: the sums and the fold in one pass (rt/native/rows_q3kf.ail).
     if rq3k_ok(tw)
         rows_q3kf(

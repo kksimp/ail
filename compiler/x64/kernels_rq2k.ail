@@ -1,0 +1,219 @@
+## `rt.vec_rq2k(blk)` on x86-64 (type.bytes.67): `rows_q2_k` for 4, 8 or 16 tokens in lanes with one plane, the block sums
+## and the fold in one pass (definition `vec_rq2k` in compiler/rt/native/rows_q2kf.ail, words of `blk` there). It is
+## `rt.vec_rq4k` (compiler/x64/kernels_rq4k.ail) on the 84-byte Q2_K super-block of 16 groups of 16: each row's `qs` is
+## unpacked to bytes from 0 to 3 in the frame in column order (`rq2k_unpack`), the 16 scales (low nibbles of bytes 0 to 15)
+## become doublewords and the 16 mins words, two groups a doubleword (`rq2k_scales`). A group's four column groups are summed
+## by `vpdpbusd` (VNNI) or by `vpmaddubsw` pairs added in words (AVX2: a word is at most 4 * 2 * 3 * 128), weighed by the scale
+## (`vpmulld`, or `vpmaddwd` by the scale as two words) into `sumi` (`rq2k_pair`). Multiplying the weights by their scales
+## as they are unpacked (at most 45, a byte) to `vpdpbusd` all 64 column groups straight into `sumi` measured 5 to 8% slower:
+## the `vpmullw` a row costs more than the `vpmulld` it saves. `summs` is a `vpmaddwd` a pair of groups, the mins against the
+## activation sums made once a super-block as words (`rq2k_xsums`: a group's sum of 16 `i8` is
+## a word). The fold is `rq4k_fold`'s with `d` and `dmin` at bytes 80 and 82, so each lane has the bits of the definition.
+## rdi the super-block's weights in the first row, rsi its activations, rdx its `sx`, r10 the row's super-block, r11 the row's
+## sums, r8 the rows left. ymm8 and ymm9 `sumi`, ymm10 and ymm11 `summs` (callee-saved: `kernel_keeps_xmm`), ymm14 one
+## bytes, ymm15 0x03 bytes.
+use codegen
+
+## The frame: the row's scales (`RQ2K_SC`, a doubleword a group: the scale with VNNI, the scale as two words in the AVX2
+## form), its mins two groups a doubleword as words (`RQ2K_MP`), the activation sums of groups `2 p` and `2 p + 1` as the low
+## and high word of a doubleword a token (`RQ2K_XS2 + 64 p + 32 tc`), the counters, 0x0f bytes (`RQ2K_C`), staging and the
+## row's 256 weights as bytes (`RQ2K_W`).
+RQ2K_SC := 0
+RQ2K_MP := 64
+RQ2K_XS2 := 128
+RQ2K_ROWS := 640
+RQ2K_RB := 648
+RQ2K_OUT := 656
+RQ2K_TW := 664
+RQ2K_LEFT := 672
+RQ2K_C := 704
+RQ2K_STAGE := 736
+RQ2K_W := 768
+RQ2K_FRAME := 1024
+
+fn is_rq2k_kernel(name str) bool
+    name == "rt.vec_rq2k"
+
+fn gen_rq2k_kernel(mut a Asm)
+    a.alu_ri("sub", RSP, RQ2K_FRAME)
+    a.mov_rm(RAX, at(RDI, 8))
+    a.mov_mr(at(RSP, RQ2K_LEFT), RAX)
+    a.imul_rri(RAX, RAX, 84)
+    a.mov_mr(at(RSP, RQ2K_RB), RAX)
+    a.mov_rm(RAX, at(RDI, 16))
+    a.mov_mr(at(RSP, RQ2K_ROWS), RAX)
+    a.mov_rm(RAX, at(RDI, 48))
+    a.mov_mr(at(RSP, RQ2K_OUT), RAX)
+    a.mov_rm(RAX, at(RDI, 56))
+    a.mov_mr(at(RSP, RQ2K_TW), RAX)
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    a.vmovdqu_mr(1, at(RSP, RQ2K_C), 15)
+    a.mov_ri(RAX, 217020518514230019)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    a.mov_ri(RAX, 72340172838076673)
+    a.vmovq_xr(14, RAX)
+    a.vpbroadcastq(14, 14)
+    a.mov_rm(RSI, at(RDI, 24))
+    a.mov_rm(RDX, at(RDI, 32))
+    a.mov_rm(RDI, at(RDI, 0))
+    l16 := a.label()
+    l8 := a.label()
+    a.alu_mi("cmp", at(RSP, RQ2K_TW), 16)
+    a.jcc(CC_E, l16)
+    a.alu_mi("cmp", at(RSP, RQ2K_TW), 8)
+    a.jcc(CC_E, l8)
+    rq2k_body(mut a, 0, 1, 4)
+    a.bind(l8)
+    rq2k_body(mut a, 1, 1, 8)
+    a.bind(l16)
+    rq2k_body(mut a, 1, 2, 16)
+
+## The activations of column group `m` (4 bytes a token) of chunk `tc`.
+fn rq2k_x(m int, tw int, tc int) Mem
+    at(RSI, m * tw * 4 + 32 * tc)
+
+## The activation sums of the super-block's 16 groups, the same for every row: group `2 p` in the low word and `2 p + 1` in
+## the high word of a doubleword a token at `RQ2K_XS2 + 64 p + 32 tc` (a group's sum is within -2048 to 2032).
+fn rq2k_xsums(mut a Asm, l int, nch int, tw int)
+    if a.novnni
+        a.vpsrlw_i(l, 12, 14, 8)
+    for p in 0..8
+        for tc in 0..nch
+            for h in 0..2
+                for m in 0..4
+                    x := rq2k_x(8 * p + 4 * h + m, tw, tc)
+                    if a.novnni
+                        if m == 0
+                            a.vpmaddubsw_m(l, h, 14, x)
+                        else
+                            a.vpmaddubsw_m(l, 2, 14, x)
+                            a.vpaddw(l, h, h, 2)
+                    else
+                        if m == 0
+                            a.vpxor(l, h, h, h)
+                        a.vpdpbusd_m(l, h, 14, x)
+                if a.novnni
+                    a.vpmaddwd(l, h, h, 12)
+            a.vpslld_i(l, 1, 1, 16)
+            a.vpblendw(l, 0, 0, 1, 170)
+            a.vmovdqu_mr(l, at(RSP, RQ2K_XS2 + 64 * p + 32 * tc), 0)
+
+## The row's scales at `RQ2K_SC` (a doubleword a group; in the AVX2 form the scale as two words) and mins at `RQ2K_MP` from the 16 bytes at r10 (xmm2 to xmm7).
+fn rq2k_scales(mut a Asm)
+    a.vmovdqu_rm(0, 2, at(R10, 0))
+    a.vpand_m(0, 3, 2, at(RSP, RQ2K_C))
+    a.vpsrlw_i(0, 4, 2, 4)
+    a.vpand_m(0, 4, 4, at(RSP, RQ2K_C))
+    a.vint_rr(1, 2, 48, 5, 0, 4)
+    a.vmovdqu_mr(1, at(RSP, RQ2K_MP), 5)
+    a.vmovdqu_mr(0, at(RSP, RQ2K_STAGE), 3)
+    for h in 0..2
+        a.vint_rm(1, 2, 49, 6, 0, at(RSP, RQ2K_STAGE + 8 * h))
+        if a.novnni
+            a.vpslld_i(1, 7, 6, 16)
+            a.vpor(1, 6, 6, 7)
+        a.vmovdqu_mr(1, at(RSP, RQ2K_SC + 32 * h), 6)
+
+## The row's `qs` (64 bytes at r10 + 16) as 256 bytes from 0 to 3 at `RQ2K_W` in column order: weight `32 s + c` is bits
+## `2 (s % 4)` of byte `32 (s / 4) + c` (`bk_q2`).
+fn rq2k_unpack(mut a Asm)
+    for n in 0..2
+        a.vmovdqu_rm(1, 2, at(R10, 16 + 32 * n))
+        for j in 0..4
+            if j == 0
+                a.vpand(1, 3, 2, 15)
+            else
+                a.vpsrlw_i(1, 3, 2, 2 * j)
+                a.vpand(1, 3, 3, 15)
+            a.vmovdqu_mr(1, at(RSP, RQ2K_W + 32 * (4 * n + j)), 3)
+
+## Groups `2 p` and `2 p + 1` of the row into `sumi` (ymm8 up) and `summs` (ymm10 up).
+fn rq2k_pair(mut a Asm, l int, nch int, tw int, p int)
+    for m in 0..4
+        a.vpbroadcastd_m(l, 3, at(RSP, RQ2K_W + 32 * p + 4 * m))
+        a.vpbroadcastd_m(l, 6, at(RSP, RQ2K_W + 32 * p + 16 + 4 * m))
+        for tc in 0..nch
+            lo := rq2k_x(8 * p + m, tw, tc)
+            hi := rq2k_x(8 * p + 4 + m, tw, tc)
+            if not a.novnni
+                if m == 0
+                    a.vpxor(l, tc, tc, tc)
+                    a.vpxor(l, 4 + tc, 4 + tc, 4 + tc)
+                a.vpdpbusd_m(l, tc, 3, lo)
+                a.vpdpbusd_m(l, 4 + tc, 6, hi)
+            elif m == 0
+                a.vpmaddubsw_m(l, tc, 3, lo)
+                a.vpmaddubsw_m(l, 4 + tc, 6, hi)
+            else
+                a.vpmaddubsw_m(l, 7, 3, lo)
+                a.vpaddw(l, tc, tc, 7)
+                a.vpmaddubsw_m(l, 7, 6, hi)
+                a.vpaddw(l, 4 + tc, 4 + tc, 7)
+    for h in 0..2
+        a.vpbroadcastd_m(l, 12, at(RSP, RQ2K_SC + 4 * (2 * p + h)))
+        for tc in 0..nch
+            if a.novnni
+                a.vpmaddwd(l, 7, 4 * h + tc, 12)
+            else
+                a.vpmulld(l, 7, 4 * h + tc, 12)
+            a.vpaddd(l, 8 + tc, 8 + tc, 7)
+    a.vpbroadcastd_m(l, 13, at(RSP, RQ2K_MP + 4 * p))
+    for tc in 0..nch
+        a.vpmaddwd_m(l, 7, 13, at(RSP, RQ2K_XS2 + 64 * p + 32 * tc))
+        a.vpaddd(l, 10 + tc, 10 + tc, 7)
+
+## `rq4k_fold` with `d` and `dmin` at bytes 80 and 82 of the row's super-block.
+fn rq2k_fold(mut a Asm, l int, nch int)
+    rq4k_half(mut a, 12, at(R10, 80))
+    rq4k_half(mut a, 13, at(R10, 82))
+    for tc in 0..nch
+        for half in 0..(if l == 1 then 2 else 1)
+            q := 2 * tc + half
+            if half == 0
+                a.vcvtdq2pd_y(0, 8 + tc)
+                a.vcvtdq2pd_y(1, 10 + tc)
+            else
+                a.vextracti128_i(0, 8 + tc, 1)
+                a.vcvtdq2pd_y(0, 0)
+                a.vextracti128_i(1, 10 + tc, 1)
+                a.vcvtdq2pd_y(1, 1)
+            a.vpd256_rrr("fmul", 0, 12, 0)
+            a.vpd256_rrr("fmul", 1, 13, 1)
+            a.vpd256_rrr("fsub", 0, 0, 1)
+            a.vpd256_rrm("fmul", 0, 0, at(RDX, 32 * q))
+            a.vpd256_rrm("fadd", 0, 0, at(R11, 32 * q))
+            a.vmovupd_mr(at(R11, 32 * q), 0)
+
+## The kernel for `tw` lanes: `l` 0 (xmm, 4 tokens) or 1 (ymm), `nch` chunks of 8 tokens (1 or 2); ends in `ret`.
+fn rq2k_body(mut a Asm, l int, nch int, tw int)
+    top := a.label()
+    rowtop := a.label()
+    a.bind(top)
+    rq2k_xsums(mut a, l, nch, tw)
+    a.mov_rr(R10, RDI)
+    a.mov_rm(R11, at(RSP, RQ2K_OUT))
+    a.mov_rm(R8, at(RSP, RQ2K_ROWS))
+    a.bind(rowtop)
+    rq2k_scales(mut a)
+    rq2k_unpack(mut a)
+    for tc in 0..nch
+        a.vpd_rrr(87, 8 + tc, 8 + tc, 8 + tc)
+        a.vpd_rrr(87, 10 + tc, 10 + tc, 10 + tc)
+    for p in 0..8
+        rq2k_pair(mut a, l, nch, tw, p)
+    rq2k_fold(mut a, l, nch)
+    a.alu_rm("add", R10, at(RSP, RQ2K_RB))
+    a.alu_ri("add", R11, 8 * tw)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, rowtop)
+    a.alu_ri("add", RDI, 84)
+    a.alu_ri("add", RSI, 256 * tw)
+    a.alu_ri("add", RDX, 8 * tw)
+    a.alu_mi("sub", at(RSP, RQ2K_LEFT), 1)
+    a.jcc(CC_NE, top)
+    a.alu_ri("add", RSP, RQ2K_FRAME)
+    a.vzeroupper()
+    a.ret()

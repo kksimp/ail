@@ -1,0 +1,105 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `rows_q2_k` for 2 to 16 tokens of one plane in 4 to 16 lanes (type.bytes.67: a prompt block or a draft of the 8-bit mode):
+## the block sums of `block_q2_k` and the fold of `rows_q2_lanes` in one pass (`vec_rq2k`, as `vec_rq5k` does for Q5_K in
+## rows_q5kf.ail and `vec_rq4k` for Q4_K), so the 64-bit sums of a chunk of rows are never stored and read back.
+## Super-block by super-block over a chunk of rows; each row's `tw` sums live in `out` between super-blocks, so each
+## token's terms are added in the order of the definition (`acc = acc + sx * (d * sumi - dmin * summs)`, super-block after
+## super-block, every multiply and add rounded on its own) and the bits are those of the two-pass path (`kq_block` kind 6 and
+## `vec_fold_q2kk`). Assembled on x86-64 (compiler/x64/kernels_rq2k.ail: AVX-VNNI, AVX512-VNNI `_dz`, AVX2 `_a2`) and ARM64
+## with `sdot` (compiler/a64/kernels_rq2k.ail); this body is their definition. `AIL_CPU_GEMM=0` and `AIL_ROWS4=0` keep the
+## two-pass path.
+
+## The words of `blk`: 0 the weights of the chunk's first row, 8 `nb`, 16 the rows, 24 the activations (`block_i8` over `tw`
+## lanes), 32 `sx` (`tw` doubles a super-block, token `j` of super-block `h` at `8 * (h * tw + j)`), 48 the sums out (`tw`
+## doubles a row, added to), 56 `tw` (4, 8 or 16). Every one of the `tw` lanes is folded. A weight is `bk_q2`, the scale and
+## min of group `g` the low and high nibbles of byte `g`, `d` and `dmin` the halves at bytes 80 and 82.
+fn vec_rq2k(blk int)
+    w := load64(blk)
+    nb := load64(blk + 8)
+    rows := load64(blk + 16)
+    x := load64(blk + 24)
+    sx := load64(blk + 32)
+    out := load64(blk + 48)
+    tw := load64(blk + 56)
+    for b in 0..nb
+        for r in 0..rows
+            bp := w + 84 * nb * r + 84 * b
+            o := out + 8 * tw * r
+            for l in 0..tw
+                mut sumi := 0
+                mut summs := 0
+                for g in 0..16
+                    mut dot := 0
+                    mut xs := 0
+                    for t in 0..16
+                        xv := bmq_x(x, tw, l, 256 * b + 16 * g + t)
+                        dot = dot + bk_q2(bp, g, t) * xv
+                        xs = xs + xv
+                    sumi = sumi + (load8(bp + g) & 15) * dot
+                    summs = summs + (load8(bp + g) >> 4) * xs
+                acc := loadf(o + 8 * l)
+                storef(
+                    o + 8 * l,
+                    acc
+                        + loadf(sx + 8 * (b * tw + l))
+                            * (rows_f16(bp + 80) * sumi.to_float() - rows_f16(bp + 82) * summs.to_float()),
+                )
+
+## `vec_rq2k` with AVX512-VNNI (x86-64; the kernel is `vec_rq2k`'s with EVEX encodings).
+fn vec_rq2k_dz(blk int)
+    vec_rq2k(blk)
+
+## `vec_rq2k` on x86-64 with AVX2 and no VNNI (`rows4_a2`): `vpmaddubsw` pairs of a group's four column groups added in
+## words, weighed by the scale with `vpmaddwd`: the same integers.
+fn vec_rq2k_a2(blk int)
+    vec_rq2k(blk)
+
+## Whether `rows_q2_k` takes `rows_q2kf` for `tw` lanes: 4 to 16 lanes, the kernels assembled for this CPU (x86-64 with
+## AVX-VNNI, AVX512-VNNI or AVX2, ARM64 with `sdot`), the fused kernels on (not `AIL_ROWS4=0`) and not `AIL_CPU_GEMM=0`.
+fn rq2k_ok(tw int) bool
+    tw >= 4 and (dp_ok() or rows4_a2()) and rows4_on() and rq4k_on()
+
+## `rows_q2_k`'s form for `k` tokens in `tw` lanes (4 to 16) by `vec_rq2k`: `rows` rows of weights from `wp`, `rows * k`
+## floats at the end of `ys` (room made by the caller), the token the faster index. `sx` (a list's data, `k` a super-block)
+## is padded to `tw` when `k` is less. Nothing here allocates once `rows_scratch` is taken.
+fn rows_q2kf(ys List[float], wp int, xt str, sx int, nb int, k int, tw int, rows int)
+    direct := k == tw
+    need := 64 + 8 * tw * nb + 8 * tw * RQ4K_ROWS
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    blk := base
+    pp := base + 64
+    sc := pp + 8 * tw * nb
+    store64(blk + 8, nb)
+    store64(blk + 24, str_addr(xt) + 16)
+    store64(blk + 32, sx)
+    store64(blk + 56, tw)
+    if not direct
+        rows_pad(sx, pp, nb, k, tw)
+        store64(blk + 32, pp)
+    yq := list_addr(ys)
+    mut a := 0
+    while a < rows
+        b := rows.min(a + RQ4K_ROWS)
+        yo := load64(yq + 16) + 8 * load64(yq)
+        o := if direct then yo else sc
+        for i in 0..(b - a) * tw
+            storef(o + 8 * i, 0.0)
+        store64(blk, wp + 84 * nb * a)
+        store64(blk + 16, b - a)
+        store64(blk + 48, o)
+        if dp_z()
+            vec_rq2k_dz(blk)
+        elif dp_ok()
+            vec_rq2k(blk)
+        else
+            vec_rq2k_a2(blk)
+        if not direct
+            for r in 0..b - a
+                for j in 0..k
+                    storef(yo + 8 * (r * k + j), loadf(sc + 8 * (r * tw + j)))
+        store64(yq, load64(yq) + (b - a) * k)
+        a = b

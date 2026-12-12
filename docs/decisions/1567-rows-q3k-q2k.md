@@ -65,11 +65,36 @@ AVX2 (`AIL_VNNI=0`). `bytes_rows_q3k` (288 cases) gives the same results on x86-
 under qemu; with the mask of 3 changed on purpose in the ARM64 kernel, 48 cases (the ones in 4 to 16 lanes) differed, so
 the kernel runs there. The M2 timing is the integrator's gate job.
 
-Rejected: Q2_K in the same pass for now (it already folds in token lanes from one `block_q2_k` pass; its one-pass kernel
-would follow `vec_rq4k`'s form with sixteen groups and is left for a later change).
+Rejected at the time: Q2_K in the same pass (it already folded in token lanes from one `block_q2_k` pass; done in the
+Q2_K amendment below).
 
 ## Rejected alternatives
 
 - **A `kind` argument on one method.** The format would be a number in every call; a name says it (as in ADR 1514).
 - **Q2_K by `vpmulld` a pair of groups.** Measured no faster than the `sums_q2_k` path; `vpmaddubsw` against the scales
   and `vpdpwssd` into a row's accumulators is what made it pay.
+
+## Amendment 2026-12-12: Q2_K tokens in lanes in one pass
+
+Decided by: AI (delegated, ADR 0076). Q2_K with 2 to 16 tokens of one plane in 4 to 16 lanes now runs `vec_rq2k`
+(compiler/rt/native/rows_q2kf.ail), the one-pass form of `vec_rq4k` and `vec_rq5k` on the 84-byte super-block of 16 groups
+of 16: each row's weights are unpacked once for all the tokens, `sumi` and `summs` are made as `block_q2_k` makes them, and
+`acc = acc + sx * (d * sumi - dmin * summs)` runs super-block by super-block as `vec_fold_q2kk` does, so the bits are those
+of the two-pass path.
+
+- x86-64 (compiler/x64/kernels_rq2k.ail): `qs` unpacked to bytes in column order, a group's four column groups by
+  `vpdpbusd` (VNNI, `_dz`) or `vpmaddubsw` pairs added in words (AVX2 `_a2`: a word is at most 3,072), weighed by the scale;
+  `summs` a `vpmaddwd` a pair of groups against activation sums made once a super-block; the fold of `rq4k_fold`.
+- ARM64 with `sdot` (compiler/a64/kernels_rq2k.ail): a group's weights multiplied by its scale as bytes (`mul`, at most 45),
+  `sdot` by element straight into `sumi`, `sdot` against the min in every byte into `summs`, the fold of `vec_rq5k`.
+- `AIL_CPU_GEMM=0` and `AIL_ROWS4=0` keep the two-pass path.
+
+Measured (cloud x86-64, one core, 8,960 x 1,536, best of 40): 16 tokens 4.2 ms on the two-pass path, 3.1 ms with
+AVX-VNNI or AVX2; ail-llm's `Q2_K` file (half its time in Q3_K rows) `--act 8` 33-token prompt 56-60 to 59-66 tok/s, logits
+byte-identical. `bytes_rows_q3k` gives the same results on x86-64 with VNNI and `AIL_VNNI=0` and on ARM64 under qemu; with the
+0x03 mask changed on purpose (x86-64) or a wrong `mul` encoding (ARM64), 40 cases differed, so both kernels run.
+
+Rejected: on x86-64 multiplying each weight by its scale as it is unpacked (`vpmullw` of byte pairs, exact since 45 < 256)
+so all 64 column groups `vpdpbusd` straight into `sumi`, as ARM64 does: 5 to 8% slower here, the unpacking a row costing more
+than the per-group `vpmulld` it saves.
+
