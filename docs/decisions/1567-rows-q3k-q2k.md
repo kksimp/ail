@@ -42,8 +42,31 @@ checked under qemu only; the M2 timing is the integrator's gate job.
   with Q2_K's layout), which took a 56-token prompt from 33 to 42-45 tokens a second.
   `block_q3_k` / `block_q2_k` and a fold in AIL cost 2.8 times a one-token pass for two tokens before the fold; with this
   a 1.5B `Q2_K` model decodes at 27.4-27.8 tokens a second with drafts against 18.0-18.5 before (28.8 without drafts),
-  and its 56-token prompt at 33 against 22. A kernel that unpacks the weights once for all the tokens is left for later.
+  and its 56-token prompt at 33 against 22. A kernel that unpacks the weights once for all the tokens is left for later
+  (Q3_K: amendment of 2026-12-12 below).
 - Three planes in lanes (the exact mode's prompt blocks) still go through the block kernels.
+
+## Amendment 2026-12-12: Q3_K tokens in lanes in one pass
+
+Decided by: AI (delegated, ADR 0076). Q3_K with 2 to 16 tokens of one plane in 4 to 16 lanes now runs `vec_rq3k`
+(compiler/rt/native/rows_q3kf.ail): `vec_rq6k`'s one-pass form (ADR 1453's kernel files) on the 110-byte super-block. Each
+row's weights are unpacked once for all the tokens, a group's sums start at the negated `4 * sum(x)` so they are
+`sum((q - 4) * x)`, and the fold `acc = acc + s * (sx * v + cx)` runs group by group in the definition's order, so each token
+has the bits it gives alone.
+
+- x86-64 (compiler/x64/kernels_rq3k.ail): `rq6k_group` as it is (VNNI, `_dz`, and the AVX2 `_a2` form: a weight is at most
+  7, so every word sum is exact), `rq3k_row` (the unpacking of `q3r_weights`) and `rq3k_scales` (that of `q3r_unpack`).
+- ARM64 with `sdot` (compiler/a64/kernels_rq3k.ail): the weights as signed bytes `q - 4`, `sdot` by element, each group's
+  scale unpacked in scalar code, the fold of `rq6k_group`.
+- `AIL_CPU_GEMM=0` and `AIL_ROWS4=0` keep one token at a time.
+
+Measured (cloud x86-64, one core, 8,960 x 1,536, 16 tokens): 16.9 ms a token at a time, 6.4 ms with AVX-VNNI, 7.1 ms with
+AVX2 (`AIL_VNNI=0`). `bytes_rows_q3k` (288 cases) gives the same results on x86-64 with VNNI and `AIL_VNNI=0` and on ARM64
+under qemu; with the mask of 3 changed on purpose in the ARM64 kernel, 48 cases (the ones in 4 to 16 lanes) differed, so
+the kernel runs there. The M2 timing is the integrator's gate job.
+
+Rejected: Q2_K in the same pass for now (it already folds in token lanes from one `block_q2_k` pass; its one-pass kernel
+would follow `vec_rq4k`'s form with sixteen groups and is left for a later change).
 
 ## Rejected alternatives
 
