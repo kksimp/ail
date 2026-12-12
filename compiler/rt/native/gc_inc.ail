@@ -83,6 +83,8 @@ GI_TAKE := 256
 ## while that is empty, so idle workers and paying threads find work.
 GI_SHARE := 32
 GI_HELP_WORK := 262144
+## Looks an idle worker takes for mark work before it sleeps (`gc_inc_wait_others`).
+GI_WAIT_LOOKS := 16
 
 ## Whether the mark of a low-pause collection is running.
 fn gc_inc_marking() bool
@@ -705,9 +707,21 @@ fn gc_inc_help(head int) bool
 fn gc_inc_wait_others()
     m := heap_state()
     w := atomic_load(m + 8 * H_IWORK)
+    # Most often the thread that held the work is ending its slice: look again
+    # a few times before sleeping, and end the mark if no work is left.
+    for _ in 0..GI_WAIT_LOOKS
+        yield_cpu()
+        if hs(H_MARKING) == 0 or atomic_load(gc_stack() + 16) != 0
+            return
+        if gc_inc_idle()
+            gc_inc_end()
+            return
     futex_wait_timed(m + 8 * H_MARKING, 1, 1)
     if atomic_load(m + 8 * H_IWORK) == w and atomic_load(gc_stack() + 16) == 0
-        gc_inc_share_all()
+        if gc_inc_idle()
+            gc_inc_end()
+        else
+            gc_inc_share_all()
 
 ## A short stop that moves every thread's stack to the shared one, where the
 ## idle workers take it; the marking itself stays outside the stop. Under the

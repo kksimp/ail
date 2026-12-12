@@ -327,6 +327,16 @@ program allocating short-lived lists over a large live heap (kksimp/ail#2474)
 1.84 s default, 3.02 s before, 2.13 s after (+64% to +16%), with a third of
 the context switches.
 
+At the end of a mark an idle worker often saw another thread still in its
+last slice, slept 1 ms (`gc_inc_wait_others`), found no work had moved and
+stopped the world to share stacks that were already empty: in the same
+parallel program, about 40 such stops and 800 sleeps a run, and every mark
+lasted a millisecond or more past its work. The worker now looks again up to
+`GI_WAIT_LOOKS` (16) times, yielding the processor, before it sleeps, and ends
+the mark instead of stopping when no thread has work after the sleep. Same
+host, 9 interleaved runs, median: 1.96 s against 2.03 s default and 2.14 s
+before; reqlat at 4 threads unchanged, worst pause over 20 runs 0.14 ms.
+
 ### Verification (lane E)
 
 1. `AIL_GC_VERIFY=snapshot` (`gc_snapcheck.ail`, heap words 294-296): when a mark
