@@ -1,0 +1,35 @@
+## std.gpu.55, std.gpu.61: the prefill knobs' parsers with no device (`gemm_x_parse`, `flash_mx_of`, their defaults
+## `gemm_x_knob`, `flash_mx_knob`, `flash_mx_on`, `gemm_order` with the gate's empty environment), the decode attention's
+## threadgroup memory (`attn_dec_tg_bytes`), a library marked for CUDA's tensor cores (`Library.with_mma`), and
+## `attn_dec_pipelines`: two pipelines on Metal, a `GpuError` on Vulkan and CUDA. Prints the same lines on every host.
+use std.gpu
+use std.gpu.msl
+use std.gpu.quant
+
+fn main() ! gpu.GpuError
+    print(quant.gemm_x_parse("64 64 32 hmma wm1").name())
+    g := quant.gemm_x_parse("32 128 32 nopf xh wm4")
+    print("{g.bn} {g.pf} {g.xh} {g.wm}")
+    print(quant.gemm_x_knob().name())
+    f := quant.flash_mx_of("16 2 8 kf qt")
+    print("{f.bk} {f.tr} {f.nsg} {f.pf} {f.kf} {f.qt} {f.qh}")
+    s := quant.flash_mx_knob(quant.FLASH_MX_LONG - 1)
+    l := quant.flash_mx_knob(quant.FLASH_MX_LONG)
+    print("{s.bk} {s.nsg} {s.pf} / {l.bk} {l.nsg} {l.kf} {l.qt}")
+    print("{quant.flash_mx_on()} {quant.gemm_order()}")
+    print(quant.attn_dec_tg_bytes(64, 6, 2))
+    lib := msl.compile("kernel void f(device float *x [[buffer(0)]]) \{ x[0] = 1.0f; }") else e
+        print(e.why)
+        return
+    print(lib.with_mma(1).kernels())
+    dev := gpu.open() else
+        print("attn_dec ok")
+        return
+    if dev.spirv()
+        _ := quant.attn_dec_pipelines(dev, 64, 6, 2, 4, 8, 16, false) else
+            print("attn_dec ok")
+            return
+        print("attn_dec made on SPIR-V")
+        return
+    ps := quant.attn_dec_pipelines(dev, 64, 6, 2, 4, 8, 16, false)?
+    print(if ps.len() == 2 then "attn_dec ok" else "attn_dec: {ps.len()} pipelines")
