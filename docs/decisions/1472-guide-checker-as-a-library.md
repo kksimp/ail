@@ -39,6 +39,13 @@ process, once a token, on text that is unfinished by construction.
   of a line the NEWLINE above is uncertain (a line that starts with an operator or `.name` takes it back, lex.stmt.2), so
   both readings are tried. A bracket left open (lex.stmt.2) is expected; an indentation error on the last line
   (lex.block.*) is final.
+- **Text the parser always rejects** (amended 2026-12-12, kksimp/ail#2574; Decided by: AI (delegated, ADR 0076)). Level 1
+  is `dead` after a lexer error no later text removes: a character no token starts with, `f"..."`, `//`, `/*`,
+  `format!` and the other habits of gram.foreign.1, a `;` (lex.stmt.3). Such an error counts only when no string, char
+  or bytes literal is left open at or after its line, since an open one may make the lexer read text as code (a lifetime
+  on the last line may still become a char). An `else if` after the block of an `if` or `elif` is `dead` (expr.if.1: the
+  parser asks for `elif`), and `if` is not offered after that `else`; the one-line `if c then a else if d then b else e`
+  stays. `x in xs` outside a `for` was already `dead` in the grammar.
 - **Incremental.** The chart has one column a token: a call compares the new tokens with the last call's, drops the
   columns after the first difference and feeds the rest. The text before the last line that starts a declaration in
   column 1 is lexed once and kept (the lexer starts afresh at such a line, gram.rec.5); when it grows by whole
