@@ -170,14 +170,24 @@ def rct_tr(begin, rct):
 
 
 class Extra:
-    def __init__(self, kind=0, bits=8, shift=0, assoc=False):
+    def __init__(self, kind=0, bits=8, shift=0, assoc=False, fexp=None):
         self.kind, self.bits, self.shift, self.assoc = kind, bits, shift, assoc
+        self.fexp = fexp
+
+
+def depth(w, bits, fexp):
+    """A bit depth: integers, or floating point with `fexp` exponent bits."""
+    if fexp is None:
+        w.flag(0); w.u32(((0, 8), (0, 10), (0, 12), (6, 1)), bits)
+    else:
+        w.flag(1); w.u32(((0, 32), (0, 16), (0, 24), (6, 1)), bits); w.u(4, fexp - 1)
 
 
 def header(w, width, height, bits=8, extras=(), xyb=False, grey=False, anim=False,
-           opsin=None, ups_weights=None):
+           opsin=None, ups_weights=None, fexp=None):
     """Signature, size header and image metadata. `opsin`: 16 floats (inverse matrix,
-    opsin biases, quant biases, quant bias numerator) or None for the defaults."""
+    opsin biases, quant biases, quant bias numerator) or None for the defaults. `fexp`:
+    floating-point samples of `bits` bits with that many exponent bits."""
     w.u(8, 0xFF); w.u(8, 0x0A)
     w.flag(0)
     w.u32(SIZE, height); w.u(3, 0); w.u32(SIZE, width)
@@ -190,13 +200,13 @@ def header(w, width, height, bits=8, extras=(), xyb=False, grey=False, anim=Fals
         w.u32(((0, 1), (0, 1001), (8, 1), (10, 1)), 1)
         w.u32(((0, 0), (3, 0), (16, 0), (32, 0)), 0)
         w.flag(0)
-    w.flag(0); w.u32(((0, 8), (0, 10), (0, 12), (6, 1)), bits)
-    w.flag(1)  # modular 16-bit buffers
+    depth(w, bits, fexp)
+    w.flag(fexp is None)  # modular 16-bit buffers (not for float bits)
     w.u32(((0, 0), (0, 1), (4, 2), (12, 1)), len(extras))
     for e in extras:
         w.flag(0)
         w.enm(e.kind)
-        w.flag(0); w.u32(((0, 8), (0, 10), (0, 12), (6, 1)), e.bits)
+        depth(w, e.bits, e.fexp)
         w.u32(((0, 0), (0, 3), (0, 4), (3, 1)), e.shift)
         w.u32(((0, 0), (4, 0), (5, 16), (10, 48)), 0)  # no name
         if e.kind == 0:
@@ -225,16 +235,19 @@ def header(w, width, height, bits=8, extras=(), xyb=False, grey=False, anim=Fals
 
 def frame(w, extras_n, xyb=False, kind=0, flags=0, ups=1, ecups=(), crop=None, blend=None,
           ec_blend=None, last=True, save_as=0, duration=None, filters=None, anim=False,
-          image_size=None, save_before_ct=0):
+          image_size=None, save_before_ct=0, ycc=False):
     """A frame header (F.2) for a modular frame. blend: (mode, alpha, clamp, source).
-    filters: None (gab off, epf 0), 'default' (all default) or (gab, epf, sigma)."""
+    filters: None (gab off, epf 0), 'default' (all default) or (gab, epf, sigma).
+    ycc: the samples are YCbCr (Y, Cb, Cr as in JPEG, in channel order Cb, Y, Cr)."""
     w.pad()
     w.flag(0)
     w.u(2, kind)
     w.u(1, 1)  # modular
     w.u64(flags)
     if not xyb:
-        w.flag(0)  # no YCbCr
+        w.flag(ycc)
+        if ycc and not flags & 32:
+            w.u(2, 0); w.u(2, 0); w.u(2, 0)  # no chroma subsampling
     if not flags & 32:
         w.u32(UPS, ups)
         for k in range(extras_n):
