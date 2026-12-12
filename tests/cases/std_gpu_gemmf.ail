@@ -163,26 +163,49 @@ fn main() ! gpu.GpuError
                     continue
                 ow.write_f32([7.0 for _i in 0..ntok * wide])
                 pm := quant.gemm_x_pipeline(dev, g)?
-                dev.run_all([quant.gemm_x_job_ex(
-                    pm,
-                    g,
-                    w,
-                    sc,
-                    bi,
-                    x,
-                    biasw,
-                    ow,
-                    rb,
-                    rows,
-                    cols,
-                    ntok,
-                    group,
-                    0,
-                    true,
-                    wide,
-                    2,
-                    [],
-                )])?
+                # `gemm_x_job` is `gemm_x_job_ex` with no residual buffer of its own
+                job := if g.res
+                    quant.gemm_x_job_ex(
+                        pm,
+                        g,
+                        w,
+                        sc,
+                        bi,
+                        x,
+                        biasw,
+                        ow,
+                        rb,
+                        rows,
+                        cols,
+                        ntok,
+                        group,
+                        0,
+                        true,
+                        wide,
+                        2,
+                        [],
+                    )
+                else
+                    quant.gemm_x_job(
+                        pm,
+                        g,
+                        w,
+                        sc,
+                        bi,
+                        x,
+                        biasw,
+                        ow,
+                        rows,
+                        cols,
+                        ntok,
+                        group,
+                        0,
+                        true,
+                        wide,
+                        2,
+                        [],
+                    )
+                dev.run_all([job])?
                 gm := ow.read_f32(ntok * wide)
                 rel := if g.xf then 0.001 else 0.002
                 for t in 0..ntok

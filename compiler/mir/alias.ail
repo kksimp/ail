@@ -42,12 +42,7 @@ pub fn alias_list(f Func, defs List[Def], base int) int
 fn alias_fresh(f Func, defs List[Def], v int) bool
     i := inst_of(f, defs, v) else return false
     i.op == "call"
-        and (
-            i.name == "rt.list_new"
-                or i.name == "rt.list_news"
-                or i.name == "rt.list_new_for"
-                or i.name == "rt.list_copy"
-        )
+        and (i.name == "rt.list_new" or i.name == "rt.list_news" or i.name == "rt.list_new_for" or i.name == "rt.list_copy")
 
 ## A parameter of the function, when nothing jumps back to the entry (which would give it another value).
 fn alias_param(f Func, v int) bool
@@ -72,9 +67,11 @@ pub fn alias_apart(f Func, defs List[Def], x int, y int) bool
     fy := alias_fresh(f, defs, ly)
     px := alias_param(f, lx)
     py := alias_param(f, ly)
-    (fx and (fy or py)) or (fy and px) or (px and py) or (fx and alias_unseen(f, defs, lx, ly)) or (
-        fy and alias_unseen(f, defs, ly, lx)
-    )
+    (fx and (fy or py))
+        or (fy and px)
+        or (px and py)
+        or (fx and alias_unseen(f, defs, lx, ly))
+        or (fy and alias_unseen(f, defs, ly, lx))
 
 ## Whether the list `x`, made in this function, is a different list from `y` because `y` was taken in `x`'s block
 ## while nothing could hold `x`: before `x` was made (`x` did not exist), or after it with no instruction between
@@ -91,7 +88,11 @@ fn alias_unseen(f Func, defs List[Def], x int, y int) bool
     insts := f.blocks[dx.block].insts
     for k in dx.at + 1..dy.at + 1
         i := insts[k]
-        if i.operands().contains(x) and i.op != "len" and i.op != "cap" and i.op != "data" and i.op != "bounds"
+        if i.operands().contains(x)
+            and i.op != "len"
+            and i.op != "cap"
+            and i.op != "data"
+            and i.op != "bounds"
             return false
     true
 
