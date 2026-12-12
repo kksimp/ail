@@ -110,6 +110,8 @@ Design notes:
   and per-dependency capability grants.
 - [design/formatting.md](design/formatting.md): the canonical layout `ail fmt`
   writes.
+- [design/flat-nested-lists.md](design/flat-nested-lists.md): #1642, nested lists as one block:
+  where the cost is, the first step and the plan.
 - [design/compile-time-execution.md](design/compile-time-execution.md),
   [design/metaprogramming.md](design/metaprogramming.md),
   [design/reflection.md](design/reflection.md),

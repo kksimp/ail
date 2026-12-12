@@ -44,6 +44,30 @@ fn Lower.lower_list_build(mut self, r Val, e Ty, name str, npos ast.Pos, vs List
     kind := konst(key_kind(e), Ty.Int)
     Val(id: call("rt.map_counts", [kind, r.id], want), ty: want)
 
+## `xs.flatten()` of a receiver that is a value of its own (`fresh_temp`): the
+## inner lists' elements are moved into the result instead of copied deep.
+## Nothing else holds them and the receiver is gone after the call, so no
+## program can tell (own.val.1, type.coll.19; #1642). ail-llm's
+## `[rows(b) par for b in 0..n].flatten()` builds a `List[List[float]]` of
+## 8,960 rows this way at every layer.
+fn Lower.flatten_fresh(mut self, r Val, e Ty, npos ast.Pos) Val?
+    inner := e.elem() else return unsupported(npos, "`.flatten()` on `{r.ty.name()}`")
+    size := konst(elem_bytes(inner), Ty.Int)
+    Val(id: call("rt.list_flatten", [r.id, size], e), ty: e)
+
+## Whether `e` makes a list that no place, parameter or other value holds and
+## that nothing reads after the expression using it: a comprehension or list
+## literal (their elements are copied in, `owns_fresh`) or a call of a
+## function, whose result is its own (`copy_if_borrowed`; as `of_fresh_call`).
+fn Lower.fresh_temp(self, e ast.Expr) bool
+    match e
+        Comp | ListLit => true
+        Call(callee, _, _) =>
+            match callee
+                Name(n, _) => self.lookup(n) == none
+                _ => false
+        _ => false
+
 ## `xs.counts()` for any key type (type.coll.19): `m[x] += 1` for each element
 ## into a new `Map[T, int]`, in the order keys first appear.
 fn Lower.counts_loop(mut self, r Val, e Ty, npos ast.Pos) Val?
