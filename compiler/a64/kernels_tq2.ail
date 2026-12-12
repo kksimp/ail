@@ -1,0 +1,116 @@
+## The `sdot` block-sum kernel of the ternary GGUF format TQ2_0 (type.bytes.75, ADR 1575): `rt.vec_qt2_dp` of
+## compiler/rt/native/bq_tq2.ail, whose AIL body is its definition; called only where `dp_ok` says the CPU has `sdot`.
+## x0 = p (66-byte blocks), x1 = q (256 `i8` a block), x2 = nb (not 0), x3 = out. Each 16 code bytes give four planes
+## (`ushr` by `2 l`, `and` with three bytes), each less one bytes is a weight from -1 to 1, so one `sdot` a plane against
+## its 16 activations is exact. It uses v4 to v7 and v16 to v31 only (v8 to v15 are the caller's).
+use codegen
+
+## The kernels this file assembles.
+pub fn is_tq2_kernel(name str) bool
+    name == "rt.vec_qt2_dp" or name == "rt.vec_mqt2_dp"
+
+pub fn gen_tq2_kernel(mut a Asm, name str)
+    if not is_tq2_kernel(name)
+        unreachable("a64: no kernel {name} yet")
+    if name == "rt.vec_mqt2_dp"
+        gen_mqt2_dp(mut a)
+        return
+    # v4 three bytes, v5 one bytes.
+    qmoe_const(mut a, 4, 217020518514230019, 217020518514230019)
+    qmoe_const(mut a, 5, 72340172838076673, 72340172838076673)
+    top := a.label()
+    a.bind(top)
+    a.vzero(16)
+    a.vzero(17)
+    # Code bytes 16 c to 16 c + 15 hold weights 128 (c / 2) + 32 l + 16 (c % 2) + k.
+    for c in 0..4
+        a.ldr_q(20, 0, 16 * c)
+        for l in 0..4
+            if l == 0
+                a.vand(21, 20, 4)
+            else
+                a.vushr16b(21, 20, 2 * l)
+                a.vand(21, 21, 4)
+            a.vsub16b(21, 21, 5)
+            a.ldr_q(22, 1, 128 * (c / 2) + 32 * l + 16 * (c % 2))
+            a.lsdot(16 + c % 2, 21, 22)
+    a.vadd4s(16, 16, 17)
+    a.vsaddlv4s(16, 16)
+    a.str_d(16, 3, 0)
+    a.alu_ri("add", 0, 0, 66)
+    a.alu_ri("add", 1, 1, 256)
+    a.alu_ri("add", 3, 3, 8)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, top)
+    a.ret()
+
+## `rt.vec_mqt2_dp(p, x, d, nb, rows, tw)` (x0 to x5; `tw` 4, 8 or 16): `vec_qt2` for every row, block and token of the
+## `tw`-lane layout of `block_i8`, block by block, every row of a block in turn (as `gen_kq_multi`). x6 to x8: the row's
+## weights, output and rows left; x9 the weight bytes of a row, x10 the output bytes of a row, x11 the activation bytes of
+## a block.
+fn gen_mqt2_dp(mut a Asm)
+    qmoe_const(mut a, 4, 217020518514230019, 217020518514230019)
+    qmoe_const(mut a, 5, 72340172838076673, 72340172838076673)
+    a.mov_ri(12, 66)
+    a.mul(9, 3, 12)
+    a.mul(10, 3, 5)
+    a.shift_ri("lsl", 10, 10, 3)
+    a.mov_rr(11, 5)
+    a.shift_ri("lsl", 11, 11, 8)
+    l16 := a.label()
+    l8 := a.label()
+    a.cmp_ri(5, 16)
+    a.b_cond(EQ, l16)
+    a.cmp_ri(5, 8)
+    a.b_cond(EQ, l8)
+    mqt2_dp_body(mut a, 4)
+    a.bind(l8)
+    mqt2_dp_body(mut a, 8)
+    a.bind(l16)
+    mqt2_dp_body(mut a, 16)
+
+## One block of every row for `tw` tokens: each 16 code bytes give four planes of 16 weights from -1 to 1 (v21, as in
+## `gen_tq2_kernel`), 16 consecutive columns; `sdot` by element of each column quad against the 16 activation bytes of
+## four tokens (v16 to v19 in turn) adds into token register v24 + t, widened and stored as `tw` 64-bit sums.
+fn mqt2_dp_body(mut a Asm, tw int)
+    nq := tw / 4
+    top := a.label()
+    rowtop := a.label()
+    a.bind(top)
+    a.mov_rr(6, 0)
+    a.mov_rr(7, 2)
+    a.mov_rr(8, 4)
+    a.bind(rowtop)
+    for t in 0..nq
+        a.vzero(24 + t)
+    mut ar := 0
+    for c in 0..4
+        a.ldr_q(20, 6, 16 * c)
+        for l in 0..4
+            if l == 0
+                a.vand(21, 20, 4)
+            else
+                a.vushr16b(21, 20, 2 * l)
+                a.vand(21, 21, 4)
+            a.vsub16b(21, 21, 5)
+            cb := 128 * (c / 2) + 32 * l + 16 * (c % 2)
+            for t in 0..nq
+                for k in 0..4
+                    a.ldr_q(16 + ar, 1, (cb / 4 + k) * tw * 4 + 16 * t)
+                    a.vsdot_elem(24 + t, 16 + ar, 21, k)
+                    ar = (ar + 1) % 4
+    for t in 0..nq
+        a.vsxtl2d(30, 24 + t)
+        a.vsxtl2d_hi(31, 24 + t)
+        a.str_q(30, 7, 32 * t)
+        a.str_q(31, 7, 32 * t + 16)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_rr("add", 7, 7, 10)
+    a.alu_ri("sub", 8, 8, 1)
+    a.cbnz(8, rowtop)
+    a.alu_ri("add", 0, 0, 66)
+    a.alu_ri("add", 2, 2, 8 * tw)
+    a.alu_rr("add", 1, 1, 11)
+    a.alu_ri("sub", 3, 3, 1)
+    a.cbnz(3, top)
+    a.ret()

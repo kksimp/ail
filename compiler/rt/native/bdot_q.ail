@@ -25,7 +25,7 @@ fn bq_stride(kind int) int
 
 ## The bytes of the activations of one block.
 fn bq_xstride(kind int) int
-    if kind >= 2 and kind < 7
+    if (kind >= 2 and kind < 7) or kind == 11
         return 256
     32
 
@@ -56,6 +56,12 @@ fn bq_name(kind int) str
         return "sums_q5_0"
     if kind == 8
         return "sums_mxfp4"
+    if kind == 9
+        return "sums_iq4_nl"
+    if kind == 10
+        return "sums_iq4_xs"
+    if kind == 11
+        return "sums_tq2_0"
     "dot_q4_k"
 
 ## A trap of type.bytes.25: `n` bytes of `w` is not a whole number of blocks of `kind`, or `m` bytes of `x` is not
@@ -69,7 +75,10 @@ fn bytes_qdot_trap(kind int, n int, m int, head str, tail str)
     out_int(bq_stride(kind))
     out_str(" bytes of weights and ")
     out_int(bq_xstride(kind))
-    out_str(" bytes of activations each, but they have ")
+    out_str(" bytes of activations each")
+    if kind == 10
+        out_str(", eight blocks at a time")
+    out_str(", but they have ")
     out_int(n)
     out_str(" and ")
     out_int(m)
@@ -84,7 +93,7 @@ fn bytes_qdot_trap(kind int, n int, m int, head str, tail str)
 fn bytes_qdot(kind int, w str, wo int, n int, x str, xo int, m int, head str, tail str) List[int]
     st := bq_stride(kind)
     nb := n / st
-    if n != nb * st or m != nb * bq_xstride(kind)
+    if n != nb * st or m != nb * bq_xstride(kind) or (kind == 10 and nb % 8 != 0)
         bytes_qdot_trap(kind, n, m, head, tail)
     cnt := nb * bq_per(kind)
     out := list_new(cnt)
@@ -107,7 +116,7 @@ fn bytes_qdot_into(
 )
     st := bq_stride(kind)
     nb := n / st
-    if n != nb * st or m != nb * bq_xstride(kind)
+    if n != nb * st or m != nb * bq_xstride(kind) or (kind == 10 and nb % 8 != 0)
         bytes_qdot_trap(kind, n, m, head, tail)
     store64(list_addr(out), 0)
     list_room(out, nb * bq_per(kind), 8)
