@@ -41,11 +41,41 @@ fn bq_tq2_run(p int, q int, nb int, d int)
         vec_qt2(p, q, nb, d)
 
 ## `rows` rows of `nb` TQ2_0 blocks at `p` against the `tw` (4, 8 or 16) token lanes of `block_i8` at `x`:
-## `d[(r * nb + b) * tw + l]` is the block's sum for token `l`, as `bmq_run` lays it out (from `bmq_moe`). Each token's
-## activations are first copied out of the lanes into a row of their own (a column group of 4 bytes at a time: an 8-byte
-## load and store, the next group's store writing over the 4 bytes past it; the very last group by bytes), then every row runs the one-token kernel
-## (`bq_tq2_run`) for each token, so its sums are the definition's.
+## `d[(r * nb + b) * tw + l]` is the block's sum for token `l`, as `bmq_run` lays it out (from `bmq_moe`): the lanes
+## kernels where they are assembled (x86-64; ARM64 with `sdot`), else each token's activations copied out of the lanes
+## and the one-token kernel a token (`bmq_tq2_each`).
 fn bmq_tq2(p int, x int, d int, nb int, rows int, tw int)
+    t := target()
+    if t == 0 or t == 3
+        vec_mqt2(p, x, d, nb, rows, tw)
+    elif arm_dp()
+        vec_mqt2_dp(p, x, d, nb, rows, tw)
+    else
+        bmq_tq2_each(p, x, d, nb, rows, tw)
+
+## `rt.vec_mqt2(p, x, d, nb, rows, tw)`: the sums of `vec_qt2` for every row, block and token of the `tw`-lane layout
+## of `block_i8` at `x`. The definition the assembled lanes kernels (x86-64 AVX2; `rt.vec_mqt2_dp` on ARM64 with `sdot`)
+## are checked against.
+fn vec_mqt2(p int, x int, d int, nb int, rows int, tw int)
+    bmq_tq2_ref(p, x, d, nb, rows, tw)
+
+fn vec_mqt2_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_tq2_ref(p, x, d, nb, rows, tw)
+
+fn bmq_tq2_ref(p int, x int, d int, nb int, rows int, tw int)
+    for r in 0..rows
+        for b in 0..nb
+            w := p + 66 * (r * nb + b)
+            for l in 0..tw
+                mut s := 0
+                for j in 0..256
+                    s = s + bq_tq2_w(w, j) * bmq_x(x, tw, l, 256 * b + j)
+                store64(d + 8 * ((r * nb + b) * tw + l), s)
+
+## `bmq_tq2` with no lanes kernel: each token's activations are first copied out of the lanes into a row of their own
+## (a column group of 4 bytes at a time: an 8-byte load and store, the next group's store writing over the 4 bytes past
+## it; the very last group by bytes), then every row runs the one-token kernel (`bq_tq2_run`) for each token.
+fn bmq_tq2_each(p int, x int, d int, nb int, rows int, tw int)
     cols := 256 * nb
     buf := alloc_raw(cols * tw + 8 * nb + 8, KIND_ATOMIC)
     for l in 0..tw
