@@ -18,8 +18,7 @@
 use codegen
 
 pub fn is_iq3_kernel(name str) bool
-    name == "rt.vec_iq3_tab"
-        or (name.starts_with("rt.vec_riq3_") and not name.ends_with("_t2") and not name.ends_with("_t4") and not name.ends_with("_t8"))
+    name == "rt.vec_iq3_tab" or name.starts_with("rt.vec_riq3_")
 
 pub fn gen_iq3_kernel(mut a Asm, name str)
     if name == "rt.vec_riq3_ok"
@@ -35,6 +34,13 @@ pub fn gen_iq3_kernel(mut a Asm, name str)
             a.word(t[4 * i] + 256 * t[4 * i + 1] + 65536 * t[4 * i + 2] + 16777216 * t[4 * i + 3])
         return
     fmt := if name.contains("_xxs_") then 0 elif name.contains("_s_") then 1 elif name.contains("_1s_") then 2 else 3
+    if name.ends_with("_t2") or name.ends_with("_t4") or name.ends_with("_t8")
+        riq3_kernel_t(
+            mut a,
+            fmt,
+            if name.ends_with("_t2") then 2 elif name.ends_with("_t4") then 4 else 8,
+        )
+        return
     riq3_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
 
 ## The IQ3 codebook entries x10 and x11 (indices) as one word, put as entry `l` (0 to 3) into v16 (0 and 1) or v17.
@@ -193,6 +199,91 @@ fn riq3_kernel(mut a Asm, fmt int, planes int)
     a.cbnz(4, sb)
     a.str_d(3, 7, 0)
     a.alu_ri("add", 7, 7, 8)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, row)
+    a.ret()
+
+## `rt.vec_riq3_{xxs,s,1s,1m}_t{2,4,8}` (definition `riq3_tdef`): `riq3_kernel` for `tw` tokens, each block's weights
+## made once (`iq3_block`) for all of them; token layout and row sums as in `riq2_kernel_t`, accumulators
+## `IQ2_TOK_ACC` (the block's work uses v24, not those). Each token is folded as the one-token kernel folds it.
+fn riq3_kernel_t(mut a Asm, fmt int, tw int)
+    a.ldr(1, 0, 0)
+    a.ldr(6, 0, 16)
+    a.ldr(7, 0, 40)
+    a.ldr(8, 0, 64)
+    if fmt <= 1
+        a.alu_ri("add", 12, 8, [codegen.IQ3_TAB_XXS, codegen.IQ3_TAB_S][fmt])
+        a.ldr(13, 0, 72)
+        a.alu_ri("add", 13, 13, if fmt == 0 then codegen.IQ2_TAB_KSIGN else codegen.IQ2_TAB_SIGN)
+    else
+        a.mov_ri(12, codegen.IQ1_TAB_S)
+        a.alu_rr("add", 12, 8, 12)
+        a.mov_ri(13, codegen.IQ1_TAB_DELTA)
+        a.alu_rr("add", 13, 8, 13)
+    a.mov_ri(
+        10,
+        [4598175219545276416, 4607182418800017408, 4593671619917905920, 4593671619917905920][fmt],
+    )
+    a.fmov_dx(6, 10)
+    row := a.label()
+    sb := a.label()
+    a.bind(row)
+    a.ldr(2, 0, 8)
+    a.ldr(5, 0, 32)
+    a.ldr(4, 0, 24)
+    a.vzero(3)
+    for t in 0..tw
+        a.str_d(3, 7, 8 * t)
+    a.bind(sb)
+    a.lprfm(1, 1024, 0)
+    for t in 0..tw
+        a.vzero(IQ2_TOK_ACC[t])
+    for ib in 0..8
+        iq3_block(mut a, fmt, ib)
+        for t in 0..tw
+            acc := IQ2_TOK_ACC[t]
+            a.ldr_q(20, 2, 256 * t + 32 * ib)
+            a.ldr_q(21, 2, 256 * t + 32 * ib + 16)
+            a.vzero(26)
+            a.lsdot(26, 16, 20)
+            if fmt != 3
+                a.lsdot(26, 17, 21)
+                a.vmla_elem(acc, 26, 7, 0)
+            else
+                a.vzero(27)
+                a.lsdot(27, 17, 21)
+                a.vmla_elem(acc, 26, 7, 0)
+                a.vmla_elem(acc, 27, 7, 1)
+    if fmt == 3
+        # IQ1_M's `d`: the top 4 bits of its four scale words, low word first.
+        a.ldrh_off(11, 1, 24)
+        a.lubfx(10, 11, 12, 4)
+        for k in 1..4
+            a.ldrh_off(11, 1, 24 + k)
+            a.lubfx(11, 11, 12, 4)
+            a.add_lsl(10, 10, 11, 4 * k)
+    else
+        a.ldrh_off(10, 1, 0)
+    a.fmov_dx(1, 10)
+    a.fcvt_dh(1, 1)
+    a.fop("fmul", 1, 1, 6)
+    for t in 0..tw
+        acc := IQ2_TOK_ACC[t]
+        a.vsaddlv4s(acc, acc)
+        a.fmov_xd(9, acc)
+        a.scvtf(0, 9)
+        a.fop("fmul", 0, 1, 0)
+        a.ldr_d(2, 5, 8 * t)
+        a.fop("fmul", 0, 0, 2)
+        a.ldr_d(3, 7, 8 * t)
+        a.fop("fadd", 3, 3, 0)
+        a.str_d(3, 7, 8 * t)
+    a.alu_ri("add", 1, 1, [98, 110, 50, 56][fmt])
+    a.alu_ri("add", 2, 2, 256 * tw)
+    a.alu_ri("add", 5, 5, 8 * tw)
+    a.alu_ri("sub", 4, 4, 1)
+    a.cbnz(4, sb)
+    a.alu_ri("add", 7, 7, 8 * tw)
     a.alu_ri("sub", 6, 6, 1)
     a.cbnz(6, row)
     a.ret()

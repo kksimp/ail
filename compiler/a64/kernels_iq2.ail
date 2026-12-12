@@ -15,8 +15,7 @@
 use codegen
 
 pub fn is_iq2_kernel(name str) bool
-    name == "rt.vec_iq2_tab"
-        or (name.starts_with("rt.vec_riq2_") and not name.ends_with("_t2") and not name.ends_with("_t3") and not name.ends_with("_t4") and not name.ends_with("_t8"))
+    name == "rt.vec_iq2_tab" or name.starts_with("rt.vec_riq2_")
 
 pub fn gen_iq2_kernel(mut a Asm, name str)
     if name == "rt.vec_riq2_ok"
@@ -32,6 +31,13 @@ pub fn gen_iq2_kernel(mut a Asm, name str)
             a.word(t[4 * i] + 256 * t[4 * i + 1] + 65536 * t[4 * i + 2] + 16777216 * t[4 * i + 3])
         return
     fmt := if name.contains("_xxs_") then 0 elif name.contains("_xs_") then 1 else 2
+    if name.ends_with("_t2")
+        or name.ends_with("_t3")
+        or name.ends_with("_t4")
+        or name.ends_with("_t8")
+        tw := if name.ends_with("_t2") then 2 elif name.ends_with("_t3") then 3 elif name.ends_with("_t4") then 4 else 8
+        riq2_kernel_t(mut a, fmt, tw)
+        return
     riq2_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
 
 ## `ldur wt, [xn, #off]` (-256 to 255) and `mul vd.16b, vn.16b, vm.16b`.
@@ -163,6 +169,76 @@ fn riq2_kernel(mut a Asm, fmt int, planes int)
     a.cbnz(4, sb)
     a.str_d(3, 7, 0)
     a.alu_ri("add", 7, 7, 8)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, row)
+    a.ret()
+
+## The accumulator of token `t` in the tokens form: registers the block's work leaves alone (v8 to v15 are the caller's).
+IQ2_TOK_ACC := [28, 29, 30, 31, 22, 23, 25, 4]
+
+## `rt.vec_riq2_{xxs,xs,s}_t{2,3,4,8}` (definition `riq2_tdef`): one plane of `tw` tokens against the same rows, each
+## block's signed weights made once (`iq2_block`) for all of them. Token `t`'s 256 activations of a super-block at
+## `x2 + 256 * t` (a super-block's tokens side by side), its `sx` at `x5 + 8 * t`, its integer sum in v`IQ2_TOK_ACC[t]`,
+## its row sum at `x7 + 8 * t` (zeroed first), folded as the one-token kernel folds: each token's numbers are its.
+fn riq2_kernel_t(mut a Asm, fmt int, tw int)
+    a.ldr(1, 0, 0)
+    a.ldr(6, 0, 16)
+    a.ldr(7, 0, 40)
+    a.ldr(8, 0, 64)
+    a.alu_ri("add", 12, 8, [codegen.IQ2_TAB_XXS, codegen.IQ2_TAB_XS, codegen.IQ2_TAB_S][fmt])
+    a.alu_ri("add", 13, 8, if fmt == 2 then codegen.IQ2_TAB_SIGN else codegen.IQ2_TAB_KSIGN)
+    a.mov_ri(10, 4593671619917905920)
+    a.fmov_dx(6, 10)
+    row := a.label()
+    sb := a.label()
+    a.bind(row)
+    a.ldr(2, 0, 8)
+    a.ldr(5, 0, 32)
+    a.ldr(4, 0, 24)
+    a.vzero(3)
+    for t in 0..tw
+        a.str_d(3, 7, 8 * t)
+    a.bind(sb)
+    a.lprfm(1, 1024, 0)
+    for t in 0..tw
+        a.vzero(IQ2_TOK_ACC[t])
+    for ib in 0..8
+        iq2_block(mut a, fmt, ib)
+        for t in 0..tw
+            acc := IQ2_TOK_ACC[t]
+            a.ldr_q(20, 2, 256 * t + 32 * ib)
+            a.ldr_q(21, 2, 256 * t + 32 * ib + 16)
+            a.vzero(26)
+            a.lsdot(26, 16, 20)
+            if fmt == 0
+                a.lsdot(26, 17, 21)
+                a.vmla_elem(acc, 26, 7, 0)
+            else
+                a.vzero(27)
+                a.lsdot(27, 17, 21)
+                a.vmla_elem(acc, 26, 7, 0)
+                a.vmla_elem(acc, 27, 7, 1)
+    for t in 0..tw
+        acc := IQ2_TOK_ACC[t]
+        a.vsaddlv4s(acc, acc)
+        a.fmov_xd(9, acc)
+        a.scvtf(0, 9)
+        a.ldrh_off(10, 1, 0)
+        a.fmov_dx(1, 10)
+        a.fcvt_dh(1, 1)
+        a.fop("fmul", 1, 1, 6)
+        a.fop("fmul", 1, 1, 0)
+        a.ldr_d(2, 5, 8 * t)
+        a.fop("fmul", 1, 1, 2)
+        a.ldr_d(3, 7, 8 * t)
+        a.fop("fadd", 3, 3, 1)
+        a.str_d(3, 7, 8 * t)
+    a.alu_ri("add", 1, 1, 66 + 8 * fmt)
+    a.alu_ri("add", 2, 2, 256 * tw)
+    a.alu_ri("add", 5, 5, 8 * tw)
+    a.alu_ri("sub", 4, 4, 1)
+    a.cbnz(4, sb)
+    a.alu_ri("add", 7, 7, 8 * tw)
     a.alu_ri("sub", 6, 6, 1)
     a.cbnz(6, row)
     a.ret()
