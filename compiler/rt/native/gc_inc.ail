@@ -51,20 +51,29 @@ H_INSL := 299
 ## The work of the running mark (all threads) and of the last one.
 H_IWORK := 444
 H_IWLAST := 445
+## Threads in a mark slice now (`gc_inc_timed`): work they took from a stack
+## may not be queued anywhere yet, so the mark is not idle.
+H_IBUSY := 449
 
 GI_TIMED := 16
-## The least and most work of one slice: under 0.5 ms on a 2020s core.
+## The least and most work of one slice. A pointer followed is mostly a cache
+## miss, so the most is a few hundred microseconds on a 2020s core; a smaller
+## most lets the debt outrun the payments, and the mark then ends in a long
+## stop at `H_IHARD`.
 GI_SLICE_MIN := 16384
-GI_SLICE_MAX := 131072
+GI_SLICE_MAX := 65536
 ## The work a word that points into the heap costs, in bytes scanned: the
 ## lookup is mostly a cache miss.
 GI_PTR := 48
 ## Batches of owed pages a low-pause build sweeps before the heap grows.
 GI_GROW := 4
-## The most bytes of one object scanned at a time.
+## The most and the least bytes of one object scanned at a time.
 GI_CHUNK := 16384
-## Allocated bytes between two steps of the paced sweep.
-GI_PACE := 1048576
+GI_CHUNK_MIN := 512
+## Allocated bytes between two steps of the paced sweep: one step sweeps
+## about a batch of pages, not a hundred; a smaller step costs p99 with
+## threads (a slow path per step) and gains little on the worst request.
+GI_PACE := 131072
 ## The live bytes assumed before the first collection measured any.
 GI_LIVE_MIN := 4194304
 ## Entries a thread takes from the shared stack at a time, and the work an
@@ -96,17 +105,20 @@ fn gc_inc_after_sweep()
     hset(H_IPACE, hs(H_ALLOCD) + GI_PACE)
     hset(H_FASTLIM, gc_inc_fastlim())
 
-## A pacing step (`heap_account`, the lock held): sweep the share of the pages
-## owed that this step's `GI_PACE` bytes pay for, so the sweep ends by about
-## four fifths of the goal.
+## A pacing step (`heap_account`, the lock held), at least `GI_PACE` bytes
+## after the last: sweep the share of the pages owed that the bytes since then
+## pay for, so the sweep ends by about four fifths of the goal.
 fn gc_inc_pace(a int)
     if a < hs(H_IPACE)
         return
     goal := hs(H_THRESH).max(GI_PACE)
-    want := hs(H_SWTOP) * GI_PACE / goal * 5 / 4 + 1
+    # The bytes since the last step: with threads they come a cache refill at a
+    # time, often more than `GI_PACE` at once.
+    paid := a - (hs(H_IPACE) - GI_PACE)
+    want := hs(H_SWTOP) * paid * 5 / (goal * 4) + 1
     stop := hs(H_SWCUR) + want
     while hs(H_SWTOP) != 0 and hs(H_SWCUR) < stop
-        gc_lazy_pay()
+        gc_lazy_pay_n((stop - hs(H_SWCUR)).min(SW_BATCH))
     hset(H_IPACE, a + GI_PACE)
     hset(H_FASTLIM, gc_inc_fastlim())
 
@@ -180,6 +192,31 @@ fn gc_inc_start(a int) bool
 fn gc_inc_finish()
     gc_stop_world()
     hg_begin()
+    gc_inc_finish_stopped()
+
+## No thread was seen with mark work (`gc_inc_end`): stop and look again. That
+## look runs while the threads move entries between stacks, so work can turn
+## up again, up to a whole heap's worth just after the start: the stop marks at
+## most one slice, and when work is still left it lets the threads go on
+## marking. True when the mark ended.
+fn gc_inc_try_end() bool
+    gc_stop_world()
+    t0 := hg_now()
+    hset(HG_T0, t0)
+    gc_inc_take_all()
+    atomic_add(heap_state() + 8 * H_IWORK, gc_inc_drain(GI_SLICE_MAX))
+    if load64(gc_stack() + 16) != 0
+        hg_pause_part()
+        gc_start_world()
+        gc_inc_wake_helpers()
+        return false
+    hg_begin()
+    hset(HG_T0, t0)
+    gc_inc_finish_stopped()
+    true
+
+## The rest of the finish, the world stopped.
+fn gc_inc_finish_stopped()
     tb_flush()
     gc_inc_take_all()
     mut work := hs(H_IWORK)
@@ -230,7 +267,11 @@ fn gc_inc_timed(c int, budget int) int
     m := heap_state()
     n := atomic_add(m + 8 * H_INSL, 1)
     t0 := if n % GI_TIMED == 0 then hg_now() else 0
+    if c != 0
+        atomic_add(m + 8 * H_IBUSY, 1)
     done := if c == 0 then gc_inc_drain(budget) else gc_inc_work(c, budget)
+    if c != 0
+        atomic_add(m + 8 * H_IBUSY, -1)
     if t0 != 0
         atomic_add(m + 8 * HG_GC, (hg_now() - t0).max(0) * GI_TIMED)
     atomic_add(m + 8 * H_IWORK, done)
@@ -255,14 +296,22 @@ fn gc_inc_drain(budget int) int
             bs = gc_find(from)
         to := bs + 8 + load64(bs).shr(16) / 8 * 8
         mut upto := to
-        if to - from > GI_CHUNK
-            upto = from + GI_CHUNK
+        lim := gc_inc_chunk(budget - done)
+        if to - from > lim
+            upto = from + lim
             store64(load64(c) + 8 * top, upto + 1)
             top += 1
         store64(c + 16, top)
         done += gc_inc_scan(c, from, upto) * GI_PTR + upto - from + 8
         top = load64(c + 16)
     done
+
+## The most bytes of one object to scan with `left` units of the slice's
+## budget left: a word that points into the heap costs `GI_PTR` + 8 units, so
+## a chunk of pointers stays within the budget (one slice of a large list of
+## objects took 7 times its budget, a millisecond, when it scanned 16 KB).
+fn gc_inc_chunk(left int) int
+    (left / (GI_PTR + 8) * 8).max(GI_CHUNK_MIN).min(GI_CHUNK)
 
 ## `gc_scan_in` that counts the words inside the heap.
 fn gc_inc_scan(c int, from int, to int) int
@@ -426,9 +475,11 @@ fn gc_inc_work(c int, budget int) int
             take := n.min(GI_TAKE)
             for i in 0..take
                 store64(load64(c) + 8 * i, load64(load64(g) + 8 * (n - take + i)))
+            # Queued here before the shared stack lets go of them, so the
+            # entries are always in one count (`gc_inc_idle`).
+            atomic_store(c + 16, take)
             atomic_store(g + 16, n - take)
             gcp_unlock(m)
-            store64(c + 16, take)
             top = take
             if take == 0
                 return done
@@ -441,8 +492,9 @@ fn gc_inc_work(c int, budget int) int
             bs = gc_find(from)
         to := bs + 8 + load64(bs).shr(16) / 8 * 8
         mut upto := to
-        if to - from > GI_CHUNK
-            upto = from + GI_CHUNK
+        lim := gc_inc_chunk(budget - done)
+        if to - from > lim
+            upto = from + lim
             store64(load64(c) + 8 * top, upto + 1)
             top += 1
         store64(c + 16, top)
@@ -460,9 +512,12 @@ fn gc_inc_work(c int, budget int) int
             gc_par_spill(c)
     done
 
-## Whether no thread has work queued: the shared stack and every thread's
-## are empty (read without stopping them, so only a hint).
+## Whether no thread has mark work: none is in a slice, and the shared stack
+## and every thread's are empty (read without stopping them, so a hint; a
+## wrong one only makes the finish's stop longer).
 fn gc_inc_idle() bool
+    if atomic_load(heap_state() + 8 * H_IBUSY) != 0
+        return false
     if atomic_load(gc_stack() + 16) != 0
         return false
     t := hs(H_TBLK)
@@ -494,12 +549,13 @@ fn gc_inc_pay()
     elif gc_inc_idle()
         gc_inc_end()
 
-## No thread has mark work left: finish the mark, under the allocation lock.
+## No thread has mark work left: finish the mark, under the allocation lock,
+## unless work turns up (`gc_inc_try_end`).
 fn gc_inc_end()
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
     if hs(H_MARKING) != 0
-        gc_inc_finish()
+        _ := gc_inc_try_end()
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))
 
