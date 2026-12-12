@@ -161,3 +161,45 @@ fn qx8_ref(kind int, src int, dst int, nb int, sc int)
             v := if kind <= 8 then bq_moe_w(kind, src + st * b, j) else bq_iq4_w(kind, src, b, j)
             store8(o + j, v & 255)
         storef(sc + 8 * b, rows_q_scale(kind, src, b, st))
+
+## The fold of `rows_iq4_xs` for one token of one plane (from `rows_q`; `bq_iq4_fold1`'s terms in its order): with one
+## lane a block (`tw` 1) the assembled `vec_fold_xs1`, else `bq_iq4_fold1`.
+fn rows_qxs_fold1(o int, bp int, nb int, tw int, sxd int, cxd int, yo int, rows int)
+    if tw != 1
+        bq_iq4_fold1(o, bp, nb, tw, sxd, cxd, yo, rows)
+        return
+    blk := alloc_raw(56, KIND_ATOMIC)
+    store64(blk, o)
+    store64(blk + 8, bp)
+    store64(blk + 16, nb)
+    store64(blk + 24, sxd)
+    store64(blk + 32, cxd)
+    store64(blk + 40, yo)
+    store64(blk + 48, rows)
+    vec_fold_xs1(blk)
+
+## `rt.vec_fold_xs1(blk)`: the words of `blk` are 0 the sums (one word a block, the rows one after the other), 8 the
+## first row's IQ4_XS super-blocks (`nb * 17` bytes a row), 16 `nb`, 24 `sx` and 32 `cx` (a double a block), 40 the
+## doubles out, 48 the rows. Each row adds its blocks in order as `acc = acc + d * (sx * v + cx)`, `d` the block's
+## `bq_iq4_scale`: the super-block's half times `ls - 32`, `ls` the block's low 4 bits from the 32-bit word at byte 4
+## and high 2 from the 16-bit word at byte 2. This body is the definition the assembled kernels are checked against.
+fn vec_fold_xs1(blk int)
+    nb := load64(blk + 16)
+    sxd := load64(blk + 24)
+    cxd := load64(blk + 32)
+    mut o := load64(blk)
+    mut sb := load64(blk + 8)
+    mut yo := load64(blk + 40)
+    for _r in 0..load64(blk + 48)
+        mut acc := 0.0
+        for b in 0..nb
+            if b % 8 == 0 and b > 0
+                sb += 136
+            i := b % 8
+            ls := ((load64(sb + 4) >> (4 * i)) & 15) + 16 * ((load64(sb + 2) >> (2 * i)) & 3)
+            d := rows_f16(sb) * (ls - 32).to_float()
+            acc = acc + d * (loadf(sxd + 8 * b) * load64(o).to_float() + loadf(cxd + 8 * b))
+            o += 8
+        storef(yo, acc)
+        yo += 8
+        sb += 136

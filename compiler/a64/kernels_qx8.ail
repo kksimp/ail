@@ -13,6 +13,7 @@ pub fn is_qx8_kernel(name str) bool
         or name == "rt.vec_qx8nl"
         or name == "rt.vec_qx8xs"
         or name == "rt.vec_fold_qx"
+        or name == "rt.vec_fold_xs1"
 
 ## One block whose 16 nibble bytes are at `[x0 + qs]`: the nibbles (v4 = 0x0f) of weights 0..15 to v23 and of 16..31 to
 ## v24. Q5_0: `tbl` by v6 and v7 copies byte `i / 8` of `qh` to byte `i`, `cmtst` with the bits `1 << (i % 8)` (v28) is
@@ -42,6 +43,9 @@ fn qx8a_block(mut a Asm, q5 bool, qs int)
 pub fn gen_qx8_kernel(mut a Asm, name str)
     if name == "rt.vec_fold_qx"
         fold_qx(mut a)
+        return
+    if name == "rt.vec_fold_xs1"
+        fold_xs1(mut a)
         return
     q5 := name == "rt.vec_qx8q5"
     mx := name == "rt.vec_qx8mx"
@@ -182,5 +186,64 @@ fn fold_qx_rows(mut a Asm, three bool)
     a.ldr(12, 0, 16)
     a.alu_ri("sub", 12, 12, 1)
     a.str(12, 0, 16)
+    a.cbnz(12, row)
+    a.ret()
+
+## `rt.vec_fold_xs1(blk)` on ARM64: the IQ4_XS one-token fold as the x86-64 kernel makes it (rows_qx.ail has the words of
+## `blk` and the definition): `d` (d29) the super-block's half by `ldr h` and `fcvt` (exact), each block's scale
+## `d * (ls - 32)` (d30, `scvtf` of `ls - 32`), its sum by `scvtf` (exact below 2^53), then `acc = acc + scale * (sx * v +
+## cx)` in d0. x0 = blk, x1 the sums, x2 the super-block, x3 `sx`, x4 `cx`, x5 the blocks left, w10 the high bits, x11 to
+## x13 scratch, d16 to d18 scratch.
+fn fold_xs1(mut a Asm)
+    row := a.label()
+    sb := a.label()
+    a.bind(row)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 8)
+    a.ldr(3, 0, 24)
+    a.ldr(4, 0, 32)
+    a.ldr(5, 0, 16)
+    a.vzero(0)
+    a.bind(sb)
+    fk_ldr_h(mut a, 29, 2, 0)
+    fk_fcvt_dh(mut a, 29, 29)
+    a.ldrh_off(10, 2, 1)
+    for k in 0..8
+        a.ldrb_off(11, 2, 4 + k / 2)
+        if k % 2 == 1
+            a.shift_ri("lsr", 11, 11, 4)
+        a.mov_ri(12, 15)
+        a.alu_rr("and", 11, 11, 12)
+        a.shift_ri("lsr", 13, 10, 2 * k)
+        a.mov_ri(12, 3)
+        a.alu_rr("and", 13, 13, 12)
+        a.shift_ri("lsl", 13, 13, 4)
+        a.alu_rr("add", 11, 11, 13)
+        a.alu_ri("sub", 11, 11, 32)
+        a.scvtf(30, 11)
+        a.fop("fmul", 30, 29, 30)
+        a.ldr(11, 1, 8 * k)
+        a.scvtf(16, 11)
+        a.ldr_d(17, 3, 8 * k)
+        a.fop("fmul", 16, 17, 16)
+        a.ldr_d(18, 4, 8 * k)
+        a.fop("fadd", 16, 16, 18)
+        a.fop("fmul", 16, 30, 16)
+        a.fop("fadd", 0, 0, 16)
+    a.alu_ri("add", 2, 2, 136)
+    a.alu_ri("add", 1, 1, 64)
+    a.alu_ri("add", 3, 3, 64)
+    a.alu_ri("add", 4, 4, 64)
+    a.alu_ri("sub", 5, 5, 8)
+    a.cbnz(5, sb)
+    a.ldr(11, 0, 40)
+    a.str_d(0, 11, 0)
+    a.alu_ri("add", 11, 11, 8)
+    a.str(11, 0, 40)
+    a.str(1, 0, 0)
+    a.str(2, 0, 8)
+    a.ldr(12, 0, 48)
+    a.alu_ri("sub", 12, 12, 1)
+    a.str(12, 0, 48)
     a.cbnz(12, row)
     a.ret()

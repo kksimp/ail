@@ -13,6 +13,7 @@ pub fn is_qx8_kernel(name str) bool
         or name == "rt.vec_qx8nl"
         or name == "rt.vec_qx8xs"
         or name == "rt.vec_fold_qx"
+        or name == "rt.vec_fold_xs1"
 
 ## One block: its 16 nibble bytes at `[rdi + qs]` broadcast to both lanes, the high lane shifted right by 4 (ymm7) and
 ## masked with 15 (ymm4), weights 0..15 low and 16..31 high. Q5_0 (`qh` at `[rdi + 2]`): `vpshufb` by ymm5 copies byte
@@ -44,6 +45,9 @@ pub fn gen_qx8_kernel(mut a Asm, name str)
         unreachable("x64: no kernel {name} yet")
     if name == "rt.vec_fold_qx"
         fold_qx(mut a)
+        return
+    if name == "rt.vec_fold_xs1"
+        fold_xs1(mut a)
         return
     q5 := name == "rt.vec_qx8q5"
     mx := name == "rt.vec_qx8mx"
@@ -190,3 +194,62 @@ fn fold_qx_rows(mut a Asm, three bool)
     a.jcc(CC_NE, row)
     a.vzeroupper()
     a.ret()
+
+## `rt.vec_fold_xs1(blk)`: the IQ4_XS one-token fold of rows_qx.ail (the words of `blk` and the definition there), one
+## row at a time, a super-block of eight blocks a pass: `d` (xmm1) the super-block's half (`vcvtph2ps`, `vcvtps2pd`:
+## exact), each block's scale `d * (ls - 32)` (xmm2) from `ls`'s bits, its sum made a double by `vcvtsi2sd` (exact below
+## 2^53), then `acc = acc + scale * (sx * v + cx)` in xmm0, one `vmulsd` or `vaddsd` a step in the definition's order
+## (`sx * v` as `v * sx`: the same product). rdi = blk, rsi the sums, rdx the super-block, rcx `sx`, r8 `cx`, r9 the
+## blocks left, rax and r10 scratch.
+fn fold_xs1(mut a Asm)
+    row := a.label()
+    sb := a.label()
+    a.bind(row)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(RDX, at(RDI, 8))
+    a.mov_rm(RCX, at(RDI, 24))
+    a.mov_rm(R8, at(RDI, 32))
+    a.mov_rm(R9, at(RDI, 16))
+    a.vpd_rrr(87, 0, 0, 0)
+    a.bind(sb)
+    qx8_d(mut a)
+    for k in 0..8
+        a.movzx8_rm(RAX, at(RDX, 4 + k / 2))
+        if k % 2 == 1
+            a.shift_ri("shr", RAX, 4)
+        a.alu_ri("and", RAX, 15)
+        a.movzx16_rm(R10, at(RDX, 2))
+        if k > 0
+            a.shift_ri("shr", R10, 2 * k)
+        a.alu_ri("and", R10, 3)
+        a.shift_ri("shl", R10, 4)
+        a.alu_rr("add", RAX, R10)
+        a.alu_ri("sub", RAX, 32)
+        a.vcvtsi2sd(2, RAX)
+        a.vsd_rrr("fmul", 2, 1, 2)
+        a.mov_rm(RAX, at(RSI, 8 * k))
+        a.vcvtsi2sd(3, RAX)
+        a.vsd_rrm("fmul", 3, 3, at(RCX, 8 * k))
+        a.vsd_rrm("fadd", 3, 3, at(R8, 8 * k))
+        a.vsd_rrr("fmul", 3, 2, 3)
+        a.vsd_rrr("fadd", 0, 0, 3)
+    a.alu_ri("add", RDX, 136)
+    a.alu_ri("add", RSI, 64)
+    a.alu_ri("add", RCX, 64)
+    a.alu_ri("add", R8, 64)
+    a.alu_ri("sub", R9, 8)
+    a.jcc(CC_NE, sb)
+    a.mov_rm(RAX, at(RDI, 40))
+    a.vmovsd_mr(at(RAX, 0), 0)
+    a.alu_mi("add", at(RDI, 40), 8)
+    a.mov_mr(at(RDI, 0), RSI)
+    a.mov_mr(at(RDI, 8), RDX)
+    a.alu_mi("sub", at(RDI, 48), 1)
+    a.jcc(CC_NE, row)
+    a.vzeroupper()
+    a.ret()
+
+## The super-block's half at `[rdx]` as a double in xmm1.
+fn qx8_d(mut a Asm)
+    a.vcvtph2ps_rm(1, at(RDX, 0))
+    a.vcvtps2pd(1, 1)
