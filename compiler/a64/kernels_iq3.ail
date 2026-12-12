@@ -1,0 +1,197 @@
+## The IQ3 and IQ1 row kernels on ARM64 (type.bytes.74, ADR 1574): `rt.vec_riq3_{xxs,s,1s,1m}_{1,3}` (IQ3_XXS, IQ3_S,
+## IQ1_S, IQ1_M; one plane or three), whose definitions are `riq3_def` in compiler/rt/native/rows_iq3.ail (the words of
+## the block are described there), and `rt.vec_iq3_tab`, the address of the table of compiler/codegen/iq3_table.ail,
+## assembled after its `ret`. Called only where the CPU has `sdot` (`riq3_fast`). The IQ2 kernels' shape
+## (kernels_iq2.ail): for each block of 32 weights its four groups of eight `q` are made in v16 and v17 (IQ3: two
+## codebook entries of four sizes, `ldr w` from `[x12, index, lsl #2]`, joined in a word, times the sign table's ±1 bytes
+## by `mul .16b`; IQ1: a codebook entry of `8 * g` bytes, `ldr d` from `[x12, index, lsl #3]`, plus the group's `delta`
+## bytes by `add .16b`), at most 62 in size, and meet each plane's activations by `sdot` (exact) into a zeroed register,
+## added into the plane's accumulator times the block's (IQ1_M: each half block's) `2s + 1` (`mla` by element of v7).
+## At the end of a super-block each plane is summed in 64 bits (`saddlv`), the planes joined as `s0 + (s1 << 8) +
+## (s2 << 16)`, made a double (`scvtf`) and folded as `acc = acc + (d * f * v) * sx` with separate `fmul` and `fadd`
+## (`d` by `fcvt` from the half): the AIL chain, bit for bit. x0 = blk, x1 the super-block, x2 its activations (planes 1
+## and 2 at x16 and x17, x3 the columns), x4 the super-blocks left in the row, x5 its `sx`, x6 the rows left, x7 the
+## doubles out, x8 the codebook table, x12 the format's codebook, x13 its sign (IQ3, from the IQ2 table) or delta (IQ1)
+## entries; x9 to x11, x14 scratch. v16 and v17 the weights, v18 and v19 the signs or deltas, v20 and v21 the
+## activations, v26 and v27 the products, v28 to v30 the planes' accumulators, v7 the scales, d3 the row's sum, d6 `f`.
+## v8 to v15 are not used (they are the caller's).
+use codegen
+
+pub fn is_iq3_kernel(name str) bool
+    name == "rt.vec_iq3_tab" or name.starts_with("rt.vec_riq3_")
+
+pub fn gen_iq3_kernel(mut a Asm, name str)
+    if name == "rt.vec_riq3_ok"
+        rows4_yes(mut a)
+        return
+    if name == "rt.vec_iq3_tab"
+        data := a.label()
+        a.adr_label(0, data)
+        a.ret()
+        a.bind(data)
+        t := codegen.iq3_table()
+        for i in 0..t.len() / 4
+            a.word(t[4 * i] + 256 * t[4 * i + 1] + 65536 * t[4 * i + 2] + 16777216 * t[4 * i + 3])
+        return
+    fmt := if name.contains("_xxs_") then 0 elif name.contains("_s_") then 1 elif name.contains("_1s_") then 2 else 3
+    riq3_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
+
+## The IQ3 codebook entries x10 and x11 (indices) as one word, put as entry `l` (0 to 3) into v16 (0 and 1) or v17.
+fn iq3_pair(mut a Asm, l int)
+    a.ldr_w_idx(10, 12, 10)
+    a.ldr_w_idx(11, 12, 11)
+    a.add_lsl(10, 10, 11, 32)
+    dst := if l < 2 then 16 else 17
+    if l % 2 == 0
+        a.fmov_dx(dst, 10)
+    else
+        a.fmov_dx(24, 10)
+        a.vins_hi(dst, 24)
+
+## Block `ib` of the super-block at x1: its `q` in v16 and v17, its scales in v7 (IQ1_M: lane 0 the first half, lane 1
+## the second).
+fn iq3_block(mut a Asm, fmt int, ib int)
+    if fmt == 0
+        a.iq2_ldur_w(9, 1, 66 + 4 * ib)
+        for l in 0..4
+            a.ldrb_off(10, 1, 2 + 8 * ib + 2 * l)
+            a.ldrb_off(11, 1, 3 + 8 * ib + 2 * l)
+            iq3_pair(mut a, l)
+            a.lubfx(10, 9, 7 * l, 7)
+            iq2_entry(mut a, 18, 19, l, 13)
+        a.shift_ri("lsr", 10, 9, 28)
+        iq2_scale(mut a, 0)
+    elif fmt == 1
+        a.ldrb_off(9, 1, 66 + ib)
+        for l in 0..4
+            for h in 0..2
+                k := 2 * l + h
+                a.ldrb_off(10 + h, 1, 2 + 8 * ib + k)
+                a.lubfx(14, 9, k, 1)
+                a.add_lsl(10 + h, 10 + h, 14, 8)
+            iq3_pair(mut a, l)
+            a.ldrb_off(10, 1, 74 + 4 * ib + l)
+            iq2_entry(mut a, 18, 19, l, 13)
+        a.ldrb_off(11, 1, 106 + ib / 2)
+        a.lubfx(10, 11, 4 * (ib % 2), 4)
+        iq2_scale(mut a, 0)
+    elif fmt == 2
+        a.ldrh_off(9, 1, 17 + ib)
+        for l in 0..4
+            a.ldrb_off(10, 1, 2 + 4 * ib + l)
+            a.lubfx(11, 9, 3 * l, 3)
+            a.add_lsl(10, 10, 11, 8)
+            iq2_entry(mut a, 16, 17, l, 12)
+        a.lubfx(10, 9, 15, 1)
+        for l in 0..4
+            iq2_entry(mut a, 18, 19, l, 13)
+        a.lubfx(10, 9, 12, 3)
+        iq2_scale(mut a, 0)
+    else
+        for l in 0..4
+            a.ldrb_off(9, 1, 32 + 2 * ib + l / 2)
+            a.ldrb_off(10, 1, 4 * ib + l)
+            a.lubfx(11, 9, 4 * (l % 2), 3)
+            a.add_lsl(10, 10, 11, 8)
+            iq2_entry(mut a, 16, 17, l, 12)
+            a.lubfx(10, 9, 4 * (l % 2) + 3, 1)
+            iq2_entry(mut a, 18, 19, l, 13)
+        a.ldrh_off(11, 1, 24 + ib / 2)
+        a.lubfx(10, 11, 6 * (ib % 2), 3)
+        iq2_scale(mut a, 0)
+        a.lubfx(10, 11, 6 * (ib % 2) + 3, 3)
+        iq2_scale(mut a, 1)
+    if fmt <= 1
+        a.iq2_mul16b(16, 16, 18)
+        a.iq2_mul16b(17, 17, 19)
+    else
+        a.ladd16b(16, 16, 18)
+        a.ladd16b(17, 17, 19)
+
+fn riq3_kernel(mut a Asm, fmt int, planes int)
+    a.ldr(1, 0, 0)
+    a.ldr(3, 0, 48)
+    a.ldr(6, 0, 16)
+    a.ldr(7, 0, 40)
+    a.ldr(8, 0, 64)
+    if fmt <= 1
+        a.alu_ri("add", 12, 8, [codegen.IQ3_TAB_XXS, codegen.IQ3_TAB_S][fmt])
+        a.ldr(13, 0, 72)
+        a.alu_ri("add", 13, 13, if fmt == 0 then codegen.IQ2_TAB_KSIGN else codegen.IQ2_TAB_SIGN)
+    else
+        a.mov_ri(12, codegen.IQ1_TAB_S)
+        a.alu_rr("add", 12, 8, 12)
+        a.mov_ri(13, codegen.IQ1_TAB_DELTA)
+        a.alu_rr("add", 13, 8, 13)
+    a.mov_ri(
+        10,
+        [4598175219545276416, 4607182418800017408, 4593671619917905920, 4593671619917905920][fmt],
+    )
+    a.fmov_dx(6, 10)
+    row := a.label()
+    sb := a.label()
+    a.bind(row)
+    a.ldr(2, 0, 8)
+    a.ldr(5, 0, 32)
+    a.ldr(4, 0, 24)
+    a.vzero(3)
+    a.bind(sb)
+    a.lprfm(1, 1024, 0)
+    if planes == 3
+        a.alu_rr("add", 16, 2, 3)
+        a.alu_rr("add", 17, 16, 3)
+    for p in 0..planes
+        a.vzero(28 + p)
+    for ib in 0..8
+        iq3_block(mut a, fmt, ib)
+        for p in 0..planes
+            xp := [2, 16, 17][p]
+            a.ldr_q(20, xp, 32 * ib)
+            a.ldr_q(21, xp, 32 * ib + 16)
+            a.vzero(26)
+            a.lsdot(26, 16, 20)
+            if fmt != 3
+                a.lsdot(26, 17, 21)
+                a.vmla_elem(28 + p, 26, 7, 0)
+            else
+                a.vzero(27)
+                a.lsdot(27, 17, 21)
+                a.vmla_elem(28 + p, 26, 7, 0)
+                a.vmla_elem(28 + p, 27, 7, 1)
+    a.vsaddlv4s(28, 28)
+    a.fmov_xd(9, 28)
+    if planes == 3
+        a.vsaddlv4s(29, 29)
+        a.fmov_xd(10, 29)
+        a.add_lsl(9, 9, 10, 8)
+        a.vsaddlv4s(30, 30)
+        a.fmov_xd(10, 30)
+        a.add_lsl(9, 9, 10, 16)
+    a.scvtf(0, 9)
+    if fmt == 3
+        # IQ1_M's `d`: the top 4 bits of its four scale words, low word first.
+        a.ldrh_off(11, 1, 24)
+        a.lubfx(10, 11, 12, 4)
+        for k in 1..4
+            a.ldrh_off(11, 1, 24 + k)
+            a.lubfx(11, 11, 12, 4)
+            a.add_lsl(10, 10, 11, 4 * k)
+    else
+        a.ldrh_off(10, 1, 0)
+    a.fmov_dx(1, 10)
+    a.fcvt_dh(1, 1)
+    a.fop("fmul", 1, 1, 6)
+    a.fop("fmul", 1, 1, 0)
+    a.ldr_d(2, 5, 0)
+    a.fop("fmul", 1, 1, 2)
+    a.fop("fadd", 3, 3, 1)
+    a.alu_ri("add", 1, 1, [98, 110, 50, 56][fmt])
+    a.alu_ri("add", 2, 2, 256)
+    a.alu_ri("add", 5, 5, 8)
+    a.alu_ri("sub", 4, 4, 1)
+    a.cbnz(4, sb)
+    a.str_d(3, 7, 0)
+    a.alu_ri("add", 7, 7, 8)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, row)
+    a.ret()
