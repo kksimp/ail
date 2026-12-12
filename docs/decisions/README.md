@@ -1337,3 +1337,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1563](1563-heap-floor-doubles-while-data-grows.md) | Heap goal: the floor doubles at once while more than half of each cycle's allocation survives; `gc.tune(0, …)` drops a least at once (#1974) *(delegated)* | Accepted | 2026-12-12 |
 | [1564](1564-attend-f16-single-precision.md) | `out.attend_f16(...)`: a block of query rows' attention over a half-precision cache in `f32` with fused multiply-adds, the same bits on x86-64 and ARM64 (type.bytes.65) *(delegated)* | Accepted | 2026-12-10 |
 | [1573](1573-rows-iq2.md) | IQ2_XXS, IQ2_XS and IQ2_S rows: `rows_iq2_*` with a codebook table assembled in the code, AVX2 and `sdot` kernels (#2583) *(delegated)* | Accepted | 2026-12-12 |
+| [1574](1574-rows-iq3-iq1.md) | IQ3_XXS, IQ3_S, IQ1_S and IQ1_M rows: `rows_iq3_*` and `rows_iq1_*` on the IQ2 kernels' shape, AVX2 and `sdot` kernels (#2583) *(delegated)* | Accepted | 2026-12-12 |

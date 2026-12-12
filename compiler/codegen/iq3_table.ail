@@ -1,0 +1,31 @@
+## The table of the IQ3 and IQ1 row kernels (type.bytes.74, ADR 1574), the same bytes on every target: `rt.vec_iq3_tab`
+## returns its address, and the assembled kernels (compiler/x64/kernels_iq3.ail, compiler/a64/kernels_iq3.ail) and the AIL
+## definitions (compiler/rt/native/rows_iq3.ail) read it. The sign and scale tables are the IQ2 kernels'
+## (iq2_table.ail: `IQ2_TAB_SIGN`, `IQ2_TAB_KSIGN`, `IQ2_TAB_SCALE`). The parts, at these offsets:
+## - `IQ3_TAB_XXS` and `IQ3_TAB_S`: the two IQ3 codebooks (iq3_grids.ail), four bytes an entry, each a size below 64;
+## - `IQ1_TAB_S`: the IQ1 codebook (IQ1_S and IQ1_M), eight bytes an entry, each `8 * g` for `g` in -1, 0, 1 (-8 as 0xf8);
+## - `IQ1_TAB_DELTA`: eight bytes of 1, then eight of -1 (0xff): the `delta` of a group of eight, times 8.
+
+pub IQ3_TAB_XXS := 0
+pub IQ3_TAB_S := 1024
+pub IQ1_TAB_S := 3072
+pub IQ1_TAB_DELTA := 19456
+pub IQ3_TAB_BYTES := 19472
+
+## The table's bytes, in order.
+pub fn iq3_table() List[int]
+    mut t := List[int]()
+    t.reserve(IQ3_TAB_BYTES)
+    for g in [IQ3_GRID_XXS, IQ3_GRID_S]
+        b := bytes.from_hex(g) else b""
+        for i in 0..b.len()
+            t.push(b.u8(i))
+    b := bytes.from_hex(IQ1_GRID_S) else b""
+    for e in 0..b.len() / 2
+        c := b.u16_be(2 * e)
+        for j in 0..8
+            t.push([248, 0, 8][(c >> (2 * j)) & 3])
+    for v in [1, 255]
+        for _j in 0..8
+            t.push(v)
+    t
