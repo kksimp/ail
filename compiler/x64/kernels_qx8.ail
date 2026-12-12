@@ -94,6 +94,7 @@ pub fn gen_qx8_kernel(mut a Asm, name str)
             a.shift_ri("shl", R8, 4)
             a.alu_rr("add", RAX, R8)
             a.alu_ri("sub", RAX, 32)
+            a.vpd_rrr(87, 1, 1, 1)
             a.vcvtsi2sd(1, RAX)
             a.vsd_rrr("fmul", 1, 0, 1)
             a.vmovsd_mr(at(RCX, 8 * k), 1)
@@ -197,7 +198,7 @@ fn fold_qx_rows(mut a Asm, three bool)
 
 ## `rt.vec_fold_xs1(blk)`: the IQ4_XS one-token fold of rows_qx.ail (the words of `blk` and the definition there), one
 ## row at a time, a super-block of eight blocks a pass: `d` (xmm1) the super-block's half (`vcvtph2ps`, `vcvtps2pd`:
-## exact), each block's scale `d * (ls - 32)` (xmm2) from `ls`'s bits, its sum made a double by `vcvtsi2sd` (exact below
+## exact), each block's scale `d * (ls - 32)` (xmm2) from `ls`'s bits, its sum made a double by `vcvtsi2sd` after a `vxorpd` that cuts the false dependency (exact below
 ## 2^53), then `acc = acc + scale * (sx * v + cx)` in xmm0, one `vmulsd` or `vaddsd` a step in the definition's order
 ## (`sx * v` as `v * sx`: the same product). rdi = blk, rsi the sums, rdx the super-block, rcx `sx`, r8 `cx`, r9 the
 ## blocks left, rax and r10 scratch.
@@ -225,9 +226,11 @@ fn fold_xs1(mut a Asm)
         a.shift_ri("shl", R10, 4)
         a.alu_rr("add", RAX, R10)
         a.alu_ri("sub", RAX, 32)
+        a.vpd_rrr(87, 2, 2, 2)
         a.vcvtsi2sd(2, RAX)
         a.vsd_rrr("fmul", 2, 1, 2)
         a.mov_rm(RAX, at(RSI, 8 * k))
+        a.vpd_rrr(87, 3, 3, 3)
         a.vcvtsi2sd(3, RAX)
         a.vsd_rrm("fmul", 3, 3, at(RCX, 8 * k))
         a.vsd_rrm("fadd", 3, 3, at(R8, 8 * k))
