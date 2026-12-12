@@ -145,6 +145,43 @@ fn case(q3 bool, planes int, mode int, rows int, nb int) bool
         got.rows_q2_k(ww[3..ww.len()], given, sx, cx, nb, 1, rows)
     got[0] == 9.5 and same(got[1..got.len()], want)
 
+## `k` tokens of one plane in the lanes of `block_i8`: each token's floats are those it gives alone, at `row * k + token`.
+fn lanes_case(q3 bool, k int, mode int, rows int, nb int) bool
+    w := if q3 then blocks(
+        110,
+        108,
+        1,
+        mode,
+        rows,
+        nb,
+        11 + rows + nb,
+    ) else blocks(84, 80, 2, mode, rows, nb, 13 + rows + nb)
+    ng := if q3 then 16 * nb else nb
+    mut raw := gen(mode, 0, 1)
+    mut sx := [0.0 for _i in 0..ng * k]
+    mut cx := if q3 then [0.0 for _i in 0..ng * k] else []
+    mut want := [0.0 for _i in 0..(rows - 1) * k]
+    for t in 0..k
+        p := gen(mode, 256 * nb, 200 + 3 * t + nb)
+        raw = raw.concat(p)
+        st := [((i * 13 + nb + 5 * t) % 29).to_float() * 0.0173 - 0.2 for i in 0..ng]
+        ct := if q3 then [((i * 7 + nb + t) % 31).to_float() * 0.25 - 3.0 for i in 0..ng] else []
+        for i in 0..ng
+            sx[i * k + t] = st[i]
+            if q3
+                cx[i * k + t] = ct[i]
+        one := if q3 then ref_q3(w, [p], st, ct, nb, 1, rows) else ref_q2(w, [p], st, nb, 1, rows)
+        for r in 0..rows - 1
+            want[r * k + t] = one[r]
+    mut got := [9.5]
+    ww := noise(5, 0).concat(w)
+    given := raw.block_i8(256 * nb)
+    if q3
+        got.rows_q3_k(ww[5..ww.len()], given, sx, cx, nb, 1, rows)
+    else
+        got.rows_q2_k(ww[5..ww.len()], given, sx, cx, nb, 1, rows)
+    got[0] == 9.5 and same(got[1..got.len()], want)
+
 fn main()
     mut n := 0
     mut bad := 0
@@ -157,4 +194,13 @@ fn main()
                         if not case(q3, planes, mode, rows, nb)
                             bad += 1
                             print("differs: q3 {q3} planes {planes} mode {mode} nb {nb} rows {rows}")
+    for q3 in [true, false]
+        for k in [2, 3, 7, 16]
+            for mode in [0, 1]
+                for nb in [1, 3]
+                    for rows in [1, 2, 6, 33]
+                        n += 1
+                        if not lanes_case(q3, k, mode, rows, nb)
+                            bad += 1
+                            print("differs: q3 {q3} lanes {k} mode {mode} nb {nb} rows {rows}")
     print("{n} cases, {bad} differ")

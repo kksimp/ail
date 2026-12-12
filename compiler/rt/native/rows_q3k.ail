@@ -10,15 +10,26 @@
 ## `cx` empty. Every multiply and add is rounded on its own, so the bits are the same on every target.
 
 ## Why `rows_q3_k` or `rows_q2_k` does not run (the codes of `rows_trap`): `q3` Q3_K, `n` the bytes of `xt`, `xk` those of
-## one plane, `sn` and `cn` the lengths of `sx` and `cx`.
-fn rows_q3k_check(q3 bool, n int, xk int, sn int, cn int, nb int) int
-    if n != xk and n != 3 * xk
-        return 3
-    if sn != (if q3 then 16 * nb else nb)
+## one plane, `sn` and `cn` the lengths of `sx` and `cx`, `rows` the rows.
+fn rows_q3k_check(q3 bool, n int, xk int, sn int, cn int, nb int, rows int) int
+    per := if q3 then 16 * nb else nb
+    if sn == 0 or sn % per != 0
         return 4
-    # One plane with `cx` (Q3_K), three planes or Q2_K without.
-    if cn != (if q3 and n == xk then sn else 0)
+    k := sn / per
+    if k == 1
+        if n != xk and n != 3 * xk
+            return 3
+        # One plane with `cx` (Q3_K), three planes or Q2_K without.
+        if cn != (if q3 and n == xk then sn else 0)
+            return 5
+        return 0
+    # 2 to 16 tokens of one plane in the lanes of `block_i8` (type.bytes.24).
+    if k > 16 or (n != 4 * xk and n != 8 * xk and n != 16 * xk) or n / xk < k
+        return 3
+    if cn != (if q3 then sn else 0)
         return 5
+    if rows * k > 134217728
+        return 6
     0
 
 ## 1 where the fused Q3_K and Q2_K kernels are assembled; this body (0) is what other targets run.
@@ -29,9 +40,14 @@ fn vec_rows4q3_ok() int
 fn rows4q3_ok() bool
     (rows4_ok() or rows4_a2()) and vec_rows4q3_ok() == 1
 
-## Rows `r0..r1` of the Q3_K (`q3`) or Q2_K matrix `w` (from byte `wo`, `nb` super-blocks a row) against one token `xt`;
-## `ys` has room for `r1 - r0` more. The control words and both scratches are in `rows_scratch`, so nothing here allocates
-## after `rows_room` (the call runs from `par` tasks many times a token, ADR 1469).
+## The bytes of `rows_scratch` `rows_q3k_run` uses for `planes` planes.
+fn rows_q3k_need(nb int, planes int) int
+    128 + 256 * nb * planes + 64 + 128 * nb * planes
+
+## Rows `r0..r1` of the Q3_K (`q3`) or Q2_K matrix `w` (from byte `wo`, `nb` super-blocks a row) against one token, or 2 to
+## 16 tokens of one plane in the lanes of `xt`; `ys` has room for `(r1 - r0) * k` more. The control words and the scratches
+## are in `rows_scratch`, so nothing here allocates after `rows_room` (the call runs from `par` tasks many times a token, ADR
+## 1469).
 fn rows_q3k_one(
     q3 bool,
     ys List[float],
@@ -44,25 +60,93 @@ fn rows_q3k_one(
     r0 int,
     r1 int,
 )
-    planes := if load64(str_addr(xt)) == 768 * nb then 3 else 1
+    n := load64(str_addr(xt))
+    per := if q3 then 16 * nb else nb
+    k := load64(list_addr(sx)) / per
     rows := r1 - r0
     rb := (if q3 then 110 else 84) * nb
-    # `blk` (128 bytes), the kernel's group sums of the activations (256 bytes a super-block and plane), the definition's
-    # block sums (128 bytes a super-block and plane).
-    need := 128 + 256 * nb * planes + 64 + 128 * nb * planes
+    yq := list_addr(ys)
+    wa := str_addr(w) + 16 + wo + r0 * rb
+    if k == 1
+        planes := if n == 768 * nb then 3 else 1
+        mut blk := rows_scratch(rows_q3k_need(nb, planes))
+        if blk == 0
+            blk = alloc_raw(rows_q3k_need(nb, planes), KIND_ATOMIC)
+        cp := if q3 and planes == 1 then load64(list_addr(cx) + 16) else 0
+        y := load64(yq + 16) + 8 * load64(yq)
+        rows_q3k_run(
+            q3,
+            blk,
+            wa,
+            str_addr(xt) + 16,
+            load64(list_addr(sx) + 16),
+            cp,
+            y,
+            nb,
+            rows,
+            planes,
+        )
+        store64(yq, load64(yq) + rows)
+        return
+    # Several tokens: each token's plane taken out of the lanes, its `sx` and `cx` gathered and its rows run as one token
+    # would, into a scratch; then spread to element `row * k + token`. The rows of a call are few enough to stay in cache.
+    tw := n / (256 * nb)
+    base := rows_q3k_need(nb, 1)
+    need := base + 256 * nb + 16 * per + 8 * rows
     mut blk := rows_scratch(need)
     if blk == 0
         blk = alloc_raw(need, KIND_ATOMIC)
-    yq := list_addr(ys)
-    store64(blk, str_addr(w) + 16 + wo + r0 * rb)
-    store64(blk + 8, str_addr(xt) + 16)
+    xs := blk + base
+    ss := xs + 256 * nb
+    cs := ss + 8 * per
+    os := cs + 8 * per
+    xa := str_addr(xt) + 16
+    sa := load64(list_addr(sx) + 16)
+    ca := if q3 then load64(list_addr(cx) + 16) else 0
+    y := load64(yq + 16) + 8 * load64(yq)
+    for t in 0..k
+        # Two 4-byte groups a word, each read as the high half of the word before it (`t` or `g` past 0) so nothing is
+        # read past `xt`.
+        for h in 0..32 * nb
+            i0 := 2 * h * tw + t
+            i1 := i0 + tw
+            lo := if i0
+                == 0 then load64(xa).bit_and(4294967295) else load64(xa + 4 * i0 - 4).shr(32).bit_and(4294967295)
+            hi := load64(xa + 4 * i1 - 4).shr(32).bit_and(4294967295)
+            store64(xs + 8 * h, lo.bit_or(hi.shl(32)))
+        for i in 0..per
+            store64(ss + 8 * i, load64(sa + 8 * (i * k + t)))
+            if q3
+                store64(cs + 8 * i, load64(ca + 8 * (i * k + t)))
+        rows_q3k_run(q3, blk, wa, xs, ss, if q3 then cs else 0, os, nb, rows, 1)
+        for r in 0..rows
+            store64(y + 8 * (r * k + t), load64(os + 8 * r))
+    store64(yq, load64(yq) + rows * k)
+
+## One token's rows from raw addresses: weights `wa`, activations `xa` (`planes` planes), the `sx` and `cx` doubles at `sp`
+## and `cp` (0: none), `rows` doubles out at `y`, `blk` a scratch of `rows_q3k_need` bytes.
+fn rows_q3k_run(
+    q3 bool,
+    blk int,
+    wa int,
+    xa int,
+    sp int,
+    cp int,
+    y int,
+    nb int,
+    rows int,
+    planes int,
+)
+    rb := (if q3 then 110 else 84) * nb
+    store64(blk, wa)
+    store64(blk + 8, xa)
     store64(blk + 24, nb)
-    store64(blk + 32, load64(list_addr(sx) + 16))
-    store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
+    store64(blk + 32, sp)
+    store64(blk + 40, y)
     store64(blk + 48, 256 * nb)
     store64(blk + 56, rb)
     store64(blk + 64, blk + 128)
-    store64(blk + 72, if q3 and planes == 1 then load64(list_addr(cx) + 16) else 0)
+    store64(blk + 72, cp)
     store64(blk + 80, blk + 128 + 256 * nb * planes + 64)
     mut done := 0
     if rows >= 4 and rows4q3_ok()
@@ -87,14 +171,13 @@ fn rows_q3k_one(
             vec_rows4q2_1(blk)
         done = 4 * quads
     if done < rows
-        store64(blk, str_addr(w) + 16 + wo + (r0 + done) * rb)
-        store64(blk + 40, load64(yq + 16) + 8 * (load64(yq) + done))
+        store64(blk, wa + done * rb)
+        store64(blk + 40, y + 8 * done)
         store64(blk + 16, rows - done)
         if q3
             rows4q3_def(blk, planes)
         else
             rows4q2_def(blk, planes)
-    store64(yq, load64(yq) + rows)
 
 ## The fused kernels (these bodies are their definitions). The words of `blk`: 0 the weights of the first row, 8 the
 ## activations (plane `p` at `+ p * blk[48]`), 16 the groups of four rows (for the definitions, the rows), 24 `nb`, 32 `sx`,

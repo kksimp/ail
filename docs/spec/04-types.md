@@ -2065,7 +2065,9 @@ with one plane and empty with three, and the same fold. `rows_q2_k` is `rows_q5_
 `summs` of `sums_q2_k`: `sx` holds one number a super-block, `cx` is empty, and each super-block adds
 `acc = acc + sx * (d * sumi - dmin * summs)`. Every multiply and add is rounded on its own, so the bits are those of the
 block sums and the fold written out, on every target. A trap unless `xt` is one token's one or three planes and `sx` and
-`cx` are as long as said. *(ADR 1567)*
+`cx` are as long as said. Several tokens (a draft, a prompt block) come as 2 to 16 tokens of one plane in the lanes of
+`block_i8` (`type.bytes.24`): `k = sx.len()` over one token's length, `sx` and `cx` at `group * k + token` (Q2_K: `block *
+k + token`), `(r1 - r0) * k` floats pushed, element `row * k + token`, each the float that token alone gives. *(ADR 1567)*
 
 ```ail rules=type.bytes.67
 fn main()
