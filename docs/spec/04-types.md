@@ -2094,7 +2094,9 @@ fn main()
 a `List[float]`. `sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)` pushes `rep * n` numbers after the elements `sc`
 has: those of query head `j` (`q[qb + j * hd..][..hd]`, `j < rep`) come before those of head `j + 1`, and number `t` of
 head `j` is `q[qb + j * hd..][..hd].dot_f16_le(kc[kb + t * step..][..2 * hd]) * scale` (`type.bytes.22`), so the same bits
-as that expression, each key widened once for two heads. `ys.softmax_rows(w)` replaces each row of `w` elements by
+as that expression, each key widened once for two heads. `sc.scores_bf16(...)` takes the same arguments with the keys
+bfloat16 numbers: number `t` of head `j` is `q[qb + j * hd..][..hd].dot_bf16_le(kc[kb + t * step..][..2 * hd]) * scale`
+(`type.bytes.64`), the same bits as that expression. `ys.softmax_rows(w)` replaces each row of `w` elements by
 `exp(x - top) / total`, `top` the largest element of the row (a NaN skipped) and `total` the sum of the `exp` terms in
 element order: the softmax of `std.tensor.24` on each row. `out.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)` with
 `out` of `rep` heads of `m / rep` numbers adds to `out[j * (m / rep) + i]` the number
@@ -2102,7 +2104,7 @@ element order: the softmax of `std.tensor.24` on each row. `out.mix_f16(wt, t0, 
 numbers each (the positions of one dimension, a transposed value cache), `i` below `m / rep`. A key, weight or value row that
 is not inside its list or bytes, `hd`, `vrow` or `rep` out of range (`rep` is 1 to 1024), a list that is not whole rows of
 `w`, or more than 2^27 numbers traps. No product is fused with a sum, so the results are the same on every target.
-The cache `kc` or `vc` of `scores_f16`, `mix_f16`, `scores_q8_0` (`type.bytes.60`) and `mix_q8_0` (`type.bytes.57`) is a
+The cache `kc` or `vc` of `scores_f16`, `scores_bf16`, `mix_f16`, `scores_q8_0` (`type.bytes.60`) and `mix_q8_0` (`type.bytes.57`) is a
 `bytes` or a `List[u8]`; a list is read in place, with the same results, so a cache that grows by `push_f16_le` or
 `push_q8_0` is passed as it is. *(ADR 1361)*
 
