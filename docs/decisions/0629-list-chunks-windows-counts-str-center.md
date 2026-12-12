@@ -39,3 +39,14 @@ loop (~45 tokens) against `xs.chunks(8)` (8).
   change, out of this lane's scope. `counts` and `sorted(by:)` cover most uses.
 - **Default argument for `center`'s fill.** AIL has no default arguments
   (type.str.9).
+
+## Amendment (2026-12-12): `flatten` of a fresh receiver moves
+
+Decided by: AI (delegated, ADR 0076). `xs.flatten()` copies the inner lists' elements deep when they
+are lists, structs or tables, because the receiver may still hold them (own.val.1). When the receiver
+is a comprehension, a list literal or a function call, nothing else holds them and the receiver is
+gone after the call, so the native lowering moves them (`flatten_fresh`, `compiler/mir/lower_listops.ail`).
+Nothing a program observes changes. Measured: building and flattening 70 blocks of 128 rows of 74
+floats, 1.29 ms to 0.68 ms. Plan for the rest of the flat-layout work: [flat-nested-lists](../design/flat-nested-lists.md) (#1642).
+Rejected: moving out of a named local at its last use as well. `elide_moves` tracks the copy's own
+source, not the receiver; it is a separate change, and no measured program needs it yet.
