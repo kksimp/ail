@@ -6,7 +6,7 @@
 - **Topic:** Native heap and collector
 - **Spec rules:** [mem.gc.5](../spec/06-memory.md)
 - **Amends:** [ADR 0564](0564-collection-trigger-and-sweep.md) (the collection trigger)
-- **Amended by:** [ADR 1464](1464-heap-goal-held-to-free-memory.md) (on Linux the goal is held to the memory the system has free), [ADR 1560](1560-gc-pause-counts-held-threads.md) (a pause counts once for each thread it holds; the floor's cap scales with them)
+- **Amended by:** [ADR 1464](1464-heap-goal-held-to-free-memory.md) (on Linux the goal is held to the memory the system has free), [ADR 1560](1560-gc-pause-counts-held-threads.md) (a pause counts once for each thread it holds; the floor's cap scales with them), [ADR 1563](1563-heap-floor-doubles-while-data-grows.md) (the floor doubles at once while most of each cycle's allocation survives)
 
 ## Context
 

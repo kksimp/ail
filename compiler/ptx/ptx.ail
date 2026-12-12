@@ -12,6 +12,7 @@
 pub error struct PtxError "{self.why}"
     pub why str
 
+OP_EXT_INST_IMPORT := 11
 OP_EXT_INST := 12
 OP_EXECUTION_MODE := 16
 OP_TYPE_VOID := 19
@@ -24,6 +25,10 @@ OP_TYPE_RUNTIME_ARRAY := 29
 OP_TYPE_STRUCT := 30
 OP_TYPE_POINTER := 32
 OP_TYPE_FUNCTION := 33
+OP_TYPE_COOP := 4456
+OP_COOP_LOAD := 4457
+OP_COOP_STORE := 4458
+OP_COOP_MUL_ADD := 4459
 OP_CONSTANT_TRUE := 41
 OP_CONSTANT_FALSE := 42
 OP_CONSTANT := 43
@@ -62,6 +67,9 @@ TK_STRUCT := 5
 TK_ARR := 6
 TK_PTR := 7
 TK_OTHER := 8
+## A 16 x 16 cooperative matrix (`OpTypeCooperativeMatrixKHR`, std.gpu.61): `n` 8 components a lane, `elem` their type,
+## `cu` its use (0 A, 1 B, 2 accumulator).
+TK_COOP := 9
 
 ## Where a pointer points: a storage buffer, a workgroup array, a function variable (registers), a push-constant word,
 ## an input built-in.
@@ -80,6 +88,7 @@ struct Ty
     n int = 0
     sc int = 0
     members List[int] = []
+    cu int = 0
 
 struct Ptr
     space int
@@ -88,6 +97,8 @@ struct Ptr
     regs List[str] = []
     pc int = 0
     bi int = 0
+    ## The alignment in bytes the address is known to have (a power of two; 0 unknown): workgroup arrays only.
+    al int = 0
 
 struct Tx
     words List[int]
@@ -110,6 +121,9 @@ struct Tx
     kfold Map[int, int] = Map[int, int]()
     ## Where the first `OpFunction` is.
     fn_at int = 5
+    ## The function variables indexed at run time or used other than through constant access chains, loads and stores
+    ## (`dyn_scan`, one pass for all of them).
+    dyn Set[int] = Set[int]()
     strides Map[int, int] = Map[int, int]()
     pctys List[int] = []
     locals List[str] = []
@@ -117,6 +131,22 @@ struct Tx
     dyn_local bool = false
     ## Half floats or warp operations: the target is sm_60 (sm_53 has half arithmetic, PTX 6 `shfl.sync`).
     sm60 bool = false
+    ## Tensor-core products (`AIL.simdgroup`, std.gpu.61): the target is at least sm_`sm` (75 for half `mma`, 80 for tf32);
+    ## `mma_set` is the instruction set's id, `zr` and `zf` a zero `b32` and `f32` register.
+    sm int = 0
+    mma_set int = 0
+    zr str = ""
+    zf str = ""
+    ## The compute capability the PTX is for (`from_spirv_for`; 0 any from sm_75): a cooperative matrix product is one
+    ## m16n8k16 `mma` from 80, two m16n8k8 below.
+    cc int = 0
+    ## The number of low zero bits each integer value is known to have (`align_scan`), and each function variable's.
+    tzs Map[int, int] = Map[int, int]()
+    vtz Map[int, int] = Map[int, int]()
+    ## Cooperative matrices: the lane's `l / 4` and `2 (l % 4)` registers, and the `ldmatrix` lane offsets by layout.
+    lane_g str = ""
+    lane_t2 str = ""
+    ldm Map[str, str] = Map[str, str]()
     ## The widths of the result and of the first operand of the instruction `scalar` translates.
     dw int = 32
     aw int = 32
@@ -131,12 +161,19 @@ struct Tx
 ## The PTX of the SPIR-V module `words` (std.gpu.58): one kernel, `ail_kernel`. A `PtxError` names the first construct
 ## outside the subset.
 pub fn from_spirv(words List[int]) str ! PtxError
+    from_spirv_for(words, 0)
+
+## `from_spirv` for a device of compute capability `cc` (75 for 7.5; 0 any): it picks the tensor-core instructions of the
+## cooperative matrices (std.gpu.61), one `mma.sync` m16n8k16 a 16 x 16 x 8 half from sm_80, two m16n8k8 below.
+pub fn from_spirv_for(words List[int], cc int) str ! PtxError
     if words.len() < 5 or words[0] != 119734787
         return PtxError(why: "std.gpu.58: not a SPIR-V module")
-    mut t := Tx(words: words)
+    mut t := Tx(words: words, cc: cc)
     t.next = 4 * words[3]
     t.scan()
     t.fold()
+    t.align_scan()
+    t.dyn_scan()
     t.body()
     if t.err != ""
         return PtxError(why: "std.gpu.58: {t.err}")
@@ -199,6 +236,19 @@ fn Tx.scan(mut self)
                 self.arg(at, k)
                 for k in 1..n - 1
             ])
+        elif op == OP_TYPE_COOP
+            # 16 x 16 at subgroup scope (3) only: the shape of std.gpu.msl's `coop_*` types.
+            side := self.consts.get(self.arg(at, 3)) else 0
+            if (self.consts.get(self.arg(at, 2)) else 0) != 3
+                or side != 16
+                or (self.consts.get(self.arg(at, 4)) else 0) != 16
+                self.fail("a cooperative matrix that is not 16 x 16 at subgroup scope")
+            self.types[self.arg(at, 0)] = Ty(
+                kind: TK_COOP,
+                elem: self.arg(at, 1),
+                n: 8,
+                cu: self.consts.get(self.arg(at, 5)) else 0,
+            )
         elif op == OP_TYPE_POINTER
             self.types[self.arg(at, 0)] = Ty(
                 kind: TK_PTR,
@@ -230,6 +280,9 @@ fn Tx.scan(mut self)
         elif op == OP_EXECUTION_MODE
             if self.arg(at, 1) == 17
                 self.local = self.arg(at, 2)
+        elif op == OP_EXT_INST_IMPORT
+            if words_text(self.words, at + 2, at + n) == "AIL.simdgroup.1"
+                self.mma_set = self.arg(at, 0)
         elif op == OP_LABEL
             label = self.arg(at, 0)
         elif op == OP_PHI
@@ -248,7 +301,7 @@ fn Tx.size(self, ty int) int
         return (t.w / 8).max(1)
     if t.kind == TK_BOOL
         return 4
-    if t.kind == TK_VEC
+    if t.kind == TK_VEC or t.kind == TK_COOP
         return t.n * self.size(t.elem)
     if t.kind == TK_ARR
         return t.n * self.stride(ty)
@@ -289,7 +342,7 @@ fn Tx.member_off(self, ty int, m int) int
 ## The byte offset of each scalar component of a value of type `ty` (in the order of `comps`).
 fn Tx.comp_offsets(self, ty int) List[int]
     t := self.types.get(ty) else Ty(kind: TK_OTHER)
-    if t.kind == TK_VEC
+    if t.kind == TK_VEC or t.kind == TK_COOP
         return [k * self.size(t.elem) for k in 0..t.n]
     if t.kind == TK_ARR and t.n > 0
         mut out := List[int]()
@@ -310,7 +363,7 @@ fn Tx.comp_offsets(self, ty int) List[int]
 ## sized array.
 fn Tx.comps(self, ty int) List[int]
     t := self.types.get(ty) else Ty(kind: TK_OTHER)
-    if t.kind == TK_VEC
+    if t.kind == TK_VEC or t.kind == TK_COOP
         return [t.elem for _ in 0..t.n]
     if t.kind == TK_ARR and t.n > 0
         mut out := List[int]()
@@ -483,10 +536,10 @@ fn Tx.global_var(mut self, at int)
     elif sc == 1
         self.ptrs[id] = Ptr(space: SP_INPUT, ty: inner, bi: self.builtin.get(id) else 0)
     elif sc == 4
-        self.shared.push("    .shared .align 8 .b8 sh{id}[{self.size(inner).max(8)}];")
+        self.shared.push("    .shared .align 16 .b8 sh{id}[{self.size(inner).max(8)}];")
         base := self.tmp("rd")
         self.pre.push("    mov.u64 {base}, sh{id};")
-        self.ptrs[id] = Ptr(space: SP_SHARED, ty: inner, addr: base)
+        self.ptrs[id] = Ptr(space: SP_SHARED, ty: inner, addr: base, al: 16)
     else
         self.fail("a module variable in storage class {sc}")
 
@@ -577,7 +630,7 @@ fn Tx.inst(mut self, at int, op int, n int)
             self.fail("a function variable in storage class {self.arg(at, 2)}")
             return
         et := self.types.get(pt.elem) else Ty(kind: TK_OTHER)
-        if self.comps(pt.elem).len() > 64 or self.dyn_indexed(id)
+        if self.comps(pt.elem).len() > 64 or self.dyn.contains(id)
             # A variable indexed at run time (or too large for registers) lives in local memory.
             self.locals.push("    .local .align 8 .b8 lv{id}[{self.size(pt.elem).max(8)}];")
             base := self.tmp("rd")
@@ -617,8 +670,24 @@ fn Tx.inst(mut self, at int, op int, n int)
     if op == 224
         self.emit("bar.sync 0;")
         return
+    if op == OP_COOP_STORE
+        self.coop_move(at, false)
+        return
     ty := self.arg(at, 0)
     id := self.arg(at, 1)
+    if op == OP_COOP_LOAD
+        self.coop_move(at, true)
+        return
+    if op == OP_COOP_MUL_ADD
+        self.coop_mma(at, ty, id)
+        return
+    if op == OP_COMPOSITE_CONSTRUCT and (self.types.get(ty) else Ty(kind: TK_OTHER)).kind == TK_COOP
+        # A cooperative matrix of one value: every element.
+        d := self.def(id, ty)
+        v := self.one(self.arg(at, 2))
+        for r in d
+            self.emit("mov.{btype_of(r)} {r}, {v};")
+        return
     if op == 240 or op == 241
         p := self.ptrs.get(self.arg(at, 2)) else Ptr(space: SP_GLOBAL, ty: 0)
         d := self.def(id, ty)
@@ -658,6 +727,9 @@ fn Tx.inst(mut self, at int, op int, n int)
     if (op >= 349 and op <= 358) or (op >= 337 and op <= 338) or op == 345 or op == 346
         self.group(at, op, n, ty, id)
         return
+    if op == OP_EXT_INST and self.mma_set != 0 and self.arg(at, 2) == self.mma_set
+        self.mma(at, ty, id)
+        return
     if op == OP_EXT_INST
         d := self.def(id, ty)
         for k in 0..d.len()
@@ -689,6 +761,7 @@ fn Tx.access(mut self, at int, n int)
         return
     mut addr := base.addr
     mut cty := base.ty
+    mut al := base.al
     for k in 3..n - 1
         t := self.types.get(cty) else Ty(kind: TK_OTHER)
         ix := self.arg(at, k)
@@ -699,9 +772,11 @@ fn Tx.access(mut self, at int, n int)
                 a2 := self.tmp("rd")
                 self.emit("add.u64 {a2}, {addr}, {off};")
                 addr = a2
+                al = al.min(low_bit(off))
             cty = t.members[m]
         elif t.kind == TK_ARR or t.kind == TK_VEC
             es := if t.kind == TK_ARR then self.stride(cty) else self.size(t.elem)
+            al = al.min(low_bit(es).shl(self.tz(ix).min(16)))
             a2 := self.tmp("rd")
             mut r := self.one(ix)
             if rw(r) == 16
@@ -719,38 +794,58 @@ fn Tx.access(mut self, at int, n int)
         else
             self.fail("access chain through type kind {t.kind}")
             return
-    self.ptrs[id] = Ptr(space: base.space, ty: cty, addr: addr)
+    self.ptrs[id] = Ptr(space: base.space, ty: cty, addr: addr, al: al)
 
-## Whether an access chain indexes the variable `id` with a run-time value: such a variable lives in local memory.
-fn Tx.dyn_indexed(self, id int) bool
-    # The pointers derived from the variable by access chains; any other use of one (or a word equal to it) counts as
-    # run-time.
-    mut derived := Set[int]()
-    derived.add(id)
+## Finds the function variables that live in local memory for their uses (std.gpu.58), all in one pass from the first
+## function: a pointer derived from a variable by an access chain with constant indices belongs to that variable, and a
+## variable is indexed at run time where a chain from one of its pointers has a run-time index, one of its pointers is
+## stored through another of them, or an instruction other than a variable, a chain, a load through it or a store through it
+## has an operand word equal to one of its pointers. A malformed instruction (no words) marks every variable. (A pass a
+## variable, as before, cost 0.1 s for the flash attention's kernel.)
+fn Tx.dyn_scan(mut self)
+    # each pointer derived from a function variable, to that variable
+    mut root := Map[int, int]()
     mut at := self.fn_at
     while at < self.words.len()
         n := self.words[at].shr(16).bit_and(65535)
         if n == 0
-            return true
+            break
+        if self.words[at].bit_and(65535) == OP_VARIABLE
+            root[self.arg(at, 1)] = self.arg(at, 1)
+        at += n
+    at = self.fn_at
+    while at < self.words.len()
+        n := self.words[at].shr(16).bit_and(65535)
+        if n == 0
+            for v in root.values()
+                self.dyn.add(v)
+            return
         op := self.words[at].bit_and(65535)
-        if op == OP_ACCESS_CHAIN and derived.contains(self.arg(at, 2))
-            for k in 3..n - 1
-                if self.konst(self.arg(at, k)) == none
-                    return true
-            derived.add(self.arg(at, 1))
-        elif op == OP_LOAD and derived.contains(self.arg(at, 2))
-            at += n
-            continue
-        elif op == OP_STORE and derived.contains(self.arg(at, 0))
-            if derived.contains(self.arg(at, 1))
-                return true
-        elif op != OP_VARIABLE and op != OP_ACCESS_CHAIN
+        if op == OP_ACCESS_CHAIN
+            if r := root.get(self.arg(at, 2))
+                mut run_time := false
+                for k in 3..n - 1
+                    if self.konst(self.arg(at, k)) == none
+                        run_time = true
+                if run_time
+                    self.dyn.add(r)
+                else
+                    root[self.arg(at, 1)] = r
+        elif op != OP_VARIABLE
+            # the variable whose pointer this instruction loads through or stores through, if any
+            mut via := -1
+            if op == OP_LOAD
+                via = root.get(self.arg(at, 2)) else -1
+            elif op == OP_STORE
+                via = root.get(self.arg(at, 0)) else -1
+            if op == OP_STORE and via >= 0 and (root.get(self.arg(at, 1)) else -1) == via
+                self.dyn.add(via)
             # an extended instruction's set and number are not ids
             for k in (if op == OP_EXT_INST then 4 else 0)..n - 1
-                if derived.contains(self.arg(at, k))
-                    return true
+                if r := root.get(self.arg(at, k))
+                    if r != via
+                        self.dyn.add(r)
         at += n
-    false
 
 ## The integer constant `id` holds, from an `OpConstant` or folded: none for a run-time value or a specialization constant.
 fn Tx.konst(self, id int) int?
@@ -1453,7 +1548,7 @@ fn Tx.text(self) str
         "// Generated by std.gpu.ptx (std.gpu.58) from SPIR-V.",
         "//",
         ".version 7.0",
-        ".target {if self.sm60 then "sm_60" else "sm_50"}",
+        ".target {if self.sm >= 80 then "sm_80" elif self.sm >= 75 then "sm_75" elif self.sm60 then "sm_60" else "sm_50"}",
         ".address_size 64",
         "",
         ".visible .entry ail_kernel(",
@@ -1561,3 +1656,341 @@ fn Tx.shfl(mut self, mode str, d str, x str, lane str, w int)
     self.emit("shfl.sync.{mode}.b32 {lo}, {lo}, {lane}, 31, -1;")
     self.emit("shfl.sync.{mode}.b32 {hi}, {hi}, {lane}, 31, -1;")
     self.emit("mov.b64 {d}, \{{lo}, {hi}};")
+
+## The literal string in `words[a .. b]` (UTF-8, nul-terminated).
+fn words_text(words List[int], a int, b int) str
+    mut out := List[u8]()
+    for i in a..b
+        for k in 0..4
+            c := words[i].shr(8 * k).bit_and(255)
+            if c == 0
+                return bytes.from_list(out).to_str() else ""
+            out.push(c.to_u8())
+    bytes.from_list(out).to_str() else ""
+
+## Instruction 1 or 2 of `AIL.simdgroup` (std.gpu.61): `d = a * b + c` of the 8 x 8 matrices of a SIMD group (a
+## warp), lane `l` holding elements (`l / 4`, `2 (l % 4)` + 0 and 1) of `a`, `c` and `d` and (`2 (l % 4)` + 0 and 1,
+## `l / 4`) of `b`. Those are the fragments of `mma.sync` m16n8k8 with f32 accumulators as they are, `a` and `c` its top 8
+## rows (the bottom 8 zero), so there is no shuffle. Instruction 1 rounds `a` and `b` to half precision (sm_75);
+## 2 rounds them to tf32 (sm_80, the f32 range), whose lanes hold columns `t` and `t + 4` where ours hold `2 t` and
+## `2 t + 1`: the order of k is permuted alike in `a` and `b`, so the sum is the same.
+fn Tx.mma(mut self, at int, ty int, id int)
+    inst := self.arg(at, 3)
+    if inst != 1 and inst != 2
+        self.fail("AIL.simdgroup instruction {inst}")
+        return
+    av := self.val(self.arg(at, 4))
+    bv := self.val(self.arg(at, 5))
+    cv := self.val(self.arg(at, 6))
+    d := self.def(id, ty)
+    for v in [av, bv]
+        if v.len() != 2
+            or not (v[0].starts_with("%rs") or (v[0].starts_with("%f") and not v[0].starts_with("%fd")))
+            self.fail("a tensor-core product of operands other than 8 x 8 half or f32 matrices")
+            return
+    if cv.len() != 2 or d.len() != 2 or not d[0].starts_with("%f") or d[0].starts_with("%fd")
+        self.fail("a tensor-core product whose result is not an 8 x 8 f32 matrix")
+        return
+    if self.zr == ""
+        self.zr = self.tmp("r")
+        self.zf = self.tmp("f")
+        self.pre.push("    mov.b32 {self.zr}, 0;")
+        self.pre.push("    mov.f32 {self.zf}, 0f00000000;")
+    t2 := self.tmp("f")
+    t3 := self.tmp("f")
+    dd := "\{{d[0]}, {d[1]}, {t2}, {t3}}"
+    cc := "\{{cv[0]}, {cv[1]}, {self.zf}, {self.zf}}"
+    z := self.zr
+    if inst == 1
+        self.sm = self.sm.max(75)
+        a0 := self.half2(av)
+        b0 := self.half2(bv)
+        self.emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {dd}, \{{a0}, {z}}, \{{b0}}, {cc};")
+        return
+    self.sm = self.sm.max(80)
+    a0 := self.tf32(av[0])
+    a2 := self.tf32(av[1])
+    b0 := self.tf32(bv[0])
+    b1 := self.tf32(bv[1])
+    self.emit("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {dd}, \{{a0}, {z}, {a2}, {z}}, \{{b0}, {b1}}, {cc};")
+
+## Two half or f32 registers as one `b32` of two halves, the first in the low bits.
+fn Tx.half2(mut self, v List[str]) str
+    r := self.tmp("r")
+    if v[0].starts_with("%rs")
+        self.emit("mov.b32 {r}, \{{v[0]}, {v[1]}};")
+        return r
+    h0 := self.tmp("rs")
+    h1 := self.tmp("rs")
+    self.emit("cvt.rn.f16.f32 {h0}, {v[0]};")
+    self.emit("cvt.rn.f16.f32 {h1}, {v[1]};")
+    self.emit("mov.b32 {r}, \{{h0}, {h1}};")
+    r
+
+## A half or f32 register as a tf32 in a `b32` (a half one exactly, an f32 rounded to nearest, ties away).
+fn Tx.tf32(mut self, x str) str
+    r := self.tmp("r")
+    if x.starts_with("%rs")
+        f := self.tmp("f")
+        self.emit("cvt.f32.f16 {f}, {x};")
+        self.emit("mov.b32 {r}, {f};")
+        return r
+    self.emit("cvt.rna.tf32.f32 {r}, {x};")
+    r
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Cooperative matrices on tensor cores (std.gpu.61)
+
+## The lowest set bit of `v` (`v` > 0), 65536 for 0.
+fn low_bit(v int) int
+    if v == 0
+        return 65536
+    1.shl(v.trailing_zeros().min(16))
+
+## The low zero bits integer value `id` is known to have (`align_scan`): 32 for the constant 0.
+fn Tx.tz(self, id int) int
+    if c := self.konst(id)
+        return if c == 0 then 32 else c.trailing_zeros().min(32)
+    self.tzs.get(id) else 0
+
+## Which integer values are multiples of a power of two, for the alignment of workgroup addresses (`Ptr.al`), so a
+## cooperative matrix's load is one `ldmatrix` and its store a `st.v2`: `IAdd`, `ISub` (the smaller), `IMul` (the sum),
+## `ShiftLeftLogical` by a constant, `BitwiseAnd`, conversions, phis (the smallest of their values) and function
+## variables of one scalar (the smallest of every value stored), passes until nothing changes, optimistic at first;
+## anything else has none.
+fn Tx.align_scan(mut self)
+    # the variables some `OpStore` writes: any other starts with nothing known (an undefined value promises nothing)
+    mut stored := Set[int]()
+    mut at0 := self.fn_at
+    while at0 < self.words.len() and self.count(at0) > 0
+        if self.op(at0) == OP_STORE
+            stored.add(self.arg(at0, 0))
+        at0 += self.count(at0)
+    mut pass := 0
+    mut changed := true
+    while changed
+        pass += 1
+        if pass > 12
+            # not settled: nothing is known (sound)
+            self.tzs = Map[int, int]()
+            self.vtz = Map[int, int]()
+            return
+        changed = false
+        mut at := self.fn_at
+        while at < self.words.len()
+            n := self.count(at)
+            if n == 0
+                return
+            op := self.op(at)
+            if op == OP_VARIABLE and n >= 4 and self.arg(at, 2) == 7
+                id := self.arg(at, 1)
+                if pass == 1
+                    init := if n > 4 then self.tz(self.arg(at, 3)) else 0
+                    self.vtz[id] = if n > 4 then init elif stored.contains(id) then 64 else 0
+            elif op == OP_STORE
+                p := self.arg(at, 0)
+                if self.vtz.contains(p)
+                    v := self.vtz[p].min(self.tz(self.arg(at, 1)))
+                    if v < self.vtz[p]
+                        self.vtz[p] = v
+                        changed = true
+            elif op == OP_ACCESS_CHAIN
+                # a variable reached by an access chain is not one scalar
+                if self.vtz.contains(self.arg(at, 2)) and self.vtz[self.arg(at, 2)] != 0
+                    self.vtz[self.arg(at, 2)] = 0
+                    changed = true
+            elif n >= 3
+                id := self.arg(at, 1)
+                mut r := -1
+                if op == OP_LOAD
+                    r = self.vtz.get(self.arg(at, 2)) else 0
+                elif op == OP_PHI
+                    r = 64
+                    mut k := 2
+                    while k + 1 <= n - 2
+                        v := self.arg(at, k)
+                        # a value not yet reached (a back edge) is optimistic in the first pass only
+                        late := if pass == 1 then 64 else 0
+                        r = r.min(if self.konst(v) != none then self.tz(v) else self.tzs.get(v) else late)
+                        k += 2
+                    if pass == 1 or r < (self.tzs.get(id) else 64)
+                        changed = true
+                elif n >= 5 and (op == 128 or op == 130)
+                    r = self.tz(self.arg(at, 2)).min(self.tz(self.arg(at, 3)))
+                elif n >= 5 and op == 132
+                    r = (self.tz(self.arg(at, 2)) + self.tz(self.arg(at, 3))).min(32)
+                elif n >= 5 and op == 199
+                    r = self.tz(self.arg(at, 2)).max(self.tz(self.arg(at, 3)))
+                elif n >= 5 and op == 196
+                    if c := self.konst(self.arg(at, 3))
+                        r = (self.tz(self.arg(at, 2)) + c.bit_and(63)).min(32)
+                elif n == 4 and (op == 113 or op == 114 or op == 124 or op == 83)
+                    r = self.tz(self.arg(at, 2))
+                if r >= 0
+                    self.tzs[id] = r.min(32)
+            at += n
+
+## The lane's `l / 4` and `2 (l % 4)` (`%laneid` `l`), once a kernel: the rows and columns of its fragment elements.
+fn Tx.lane_regs(mut self)
+    if self.lane_g != ""
+        return
+    l := self.tmp("r")
+    self.lane_g = self.tmp("r")
+    self.lane_t2 = self.tmp("r")
+    self.pre.push("    mov.u32 {l}, %laneid;")
+    self.pre.push("    shr.u32 {self.lane_g}, {l}, 2;")
+    self.pre.push("    and.b32 {self.lane_t2}, {l}, 3;")
+    self.pre.push("    shl.b32 {self.lane_t2}, {self.lane_t2}, 1;")
+
+## `OpCooperativeMatrixLoadKHR` (`load`) or `StoreKHR` of a 16 x 16 matrix in workgroup memory, element (r, c) at
+## `p[r * stride + c]` (layout 0, row-major) or `p[c * stride + r]` (1, column-major); for a B matrix r is k and c is n.
+## A lane holds the elements of the `mma.sync` fragments (`g` = l / 4, `t` = l % 4): an A or accumulator component
+## `4 h + 2 i + e` is (g + 8 i, 2 t + e + 8 h), a B component (k 2 t + e + 8 i, n g + 8 h): the m16n8k16 A fragment, and
+## for each 8 columns h the B fragment and the accumulator. A half load whose rows are 16-byte aligned is one
+## `ldmatrix.x4` (`.trans` when the layout runs across the fragment's pairs); otherwise each pair of components is one
+## two-element access where they are adjacent and aligned, else two.
+fn Tx.coop_move(mut self, at int, load bool)
+    pid := if load then self.arg(at, 2) else self.arg(at, 0)
+    p := self.ptrs.get(pid) else
+        self.fail("a cooperative matrix access through %{pid}, which is not a known pointer")
+        return
+    if p.space != SP_SHARED and p.space != SP_GLOBAL
+        self.fail("a cooperative matrix access in storage space {p.space}")
+        return
+    mty := if load then self.arg(at, 0) else self.type_of(self.arg(at, 1))
+    mt := self.types.get(mty) else Ty(kind: TK_OTHER)
+    if mt.kind != TK_COOP
+        self.fail("a cooperative matrix access of a value that is not one")
+        return
+    cm := self.konst(self.arg(at, if load then 3 else 2)) else
+        self.fail("a cooperative matrix layout that is not a constant")
+        return
+    if cm != 0 and cm != 1
+        self.fail("cooperative matrix layout {cm}")
+        return
+    sid := self.arg(at, if load then 4 else 3)
+    ks := self.konst(sid)
+    es := self.size(mt.elem)
+    regs := if load then self.def(self.arg(at, 1), mty) else self.val(self.arg(at, 1))
+    self.sm = self.sm.max(75)
+    self.lane_regs()
+    sp := if p.space == SP_SHARED then "shared" else "global"
+    bt := if es == 2 then "b16" else "b32"
+    # the pair of a fragment's components lies along a row in memory: A and accumulators row-major, B column-major
+    along := (mt.cu == 1) == (cm == 1)
+    if load and es == 2 and p.space == SP_SHARED and p.al >= 16
+        if s := ks
+            if (s * 2) % 16 == 0
+                off := self.ldm_offset(cm, s)
+                a := self.tmp("rd")
+                self.emit("add.u64 {a}, {p.addr}, {off};")
+                w := [self.tmp("r") for _ in 0..4]
+                tr := if along then "" else ".trans"
+                self.emit("ldmatrix.sync.aligned.m8n8.x4{tr}.shared.b16 \{{w.join(", ")}}, [{a}];")
+                for q in 0..4
+                    self.emit("mov.b32 \{{regs[2 * q]}, {regs[2 * q + 1]}}, {w[q]};")
+                return
+    mut sr := ""
+    if s := ks
+        sr = "{s}"
+    else
+        sr = self.one(sid)
+        if rw(sr) != 32
+            self.fail("a cooperative matrix stride that is not 32-bit")
+            return
+    even := (ks else 1) % 2 == 0
+    pair := along and p.al >= 2 * es and even
+    for q in 0..4
+        # pair q: components 2 q, 2 q + 1; i = q % 2 (rows or k + 8), h = q / 2 (columns + 8)
+        rr := if mt.cu == 1 then self.lane_t2 else self.lane_g
+        rc := 8 * (q % 2)
+        cr := if mt.cu == 1 then self.lane_g else self.lane_t2
+        cc := 8 * (q / 2)
+        mr := if cm == 0 then rr else cr
+        mc := if cm == 0 then rc else cc
+        nr := if cm == 0 then cr else rr
+        nc := if cm == 0 then cc else rc
+        m := self.tmp("r")
+        ix := self.tmp("r")
+        self.emit("add.u32 {m}, {mr}, {mc};")
+        self.emit("mad.lo.u32 {ix}, {m}, {sr}, {nr};")
+        self.emit("add.u32 {ix}, {ix}, {nc};")
+        a := self.tmp("rd")
+        self.emit("mad.wide.u32 {a}, {ix}, {es}, {p.addr};")
+        r0 := regs[2 * q]
+        r1 := regs[2 * q + 1]
+        if pair
+            if load
+                self.emit("ld.{sp}.v2.{bt} \{{r0}, {r1}}, [{a}];")
+            else
+                self.emit("st.{sp}.v2.{bt} [{a}], \{{r0}, {r1}};")
+            continue
+        a1 := self.tmp("rd")
+        if along
+            self.emit("add.u64 {a1}, {a}, {es};")
+        else
+            self.emit("mad.wide.u32 {a1}, {sr}, {es}, {a};")
+        if load
+            self.emit("ld.{sp}.{bt} {r0}, [{a}];")
+            self.emit("ld.{sp}.{bt} {r1}, [{a1}];")
+        else
+            self.emit("st.{sp}.{bt} [{a}], {r0};")
+            self.emit("st.{sp}.{bt} [{a1}], {r1};")
+
+## The lane's byte offset for an `ldmatrix.x4` of a 16 x 16 half matrix of layout `cm` and constant `stride`, once a kernel:
+## lane `8 j + i` gives the address of row `i` in memory of the 8 x 8 block `j` (block rows `8 (j % 2)`, columns
+## `8 (j / 2)`), so register `j` holds fragment pair `j`.
+fn Tx.ldm_offset(mut self, cm int, stride int) str
+    key := "{cm} {stride}"
+    if r := self.ldm.get(key)
+        return r
+    l := self.tmp("r")
+    j := self.tmp("r")
+    i := self.tmp("r")
+    lo := self.tmp("r")
+    hi := self.tmp("r")
+    e := self.tmp("r")
+    off := self.tmp("rd")
+    self.pre.push("    mov.u32 {l}, %laneid;")
+    self.pre.push("    shr.u32 {j}, {l}, 3;")
+    self.pre.push("    and.b32 {i}, {l}, 7;")
+    # the block's offset along memory rows (`lo`) and across them (`hi`), in units of 8
+    self.pre.push("    and.b32 {lo}, {j}, 1;")
+    self.pre.push("    shr.u32 {hi}, {j}, 1;")
+    maj := if cm == 0 then lo else hi
+    mnr := if cm == 0 then hi else lo
+    self.pre.push("    mad.lo.u32 {e}, {maj}, 8, {i};")
+    self.pre.push("    mul.lo.u32 {e}, {e}, {stride};")
+    self.pre.push("    mad.lo.u32 {e}, {mnr}, 8, {e};")
+    self.pre.push("    mul.wide.u32 {off}, {e}, 2;")
+    self.ldm[key] = off
+    off
+
+## `OpCooperativeMatrixMulAddKHR`: `d = a * b + c` of 16 x 16 half matrices with `float` sums, for each 8 columns h one
+## `mma.sync.aligned.m16n8k16` (sm_80) or two m16n8k8 (k 0..8, then 8..16; sm_75) on the fragments `coop_move` loads.
+fn Tx.coop_mma(mut self, at int, ty int, id int)
+    av := self.val(self.arg(at, 2))
+    bv := self.val(self.arg(at, 3))
+    cv := self.val(self.arg(at, 4))
+    d := self.def(id, ty)
+    mut ok := av.len() == 8 and bv.len() == 8 and cv.len() == 8 and d.len() == 8
+    for r in av.concat(bv)
+        ok = ok and r.starts_with("%rs")
+    for r in cv.concat(d)
+        ok = ok and r.starts_with("%f") and not r.starts_with("%fd")
+    if not ok
+        self.fail("a cooperative matrix product that is not of half matrices with `float` sums")
+        return
+    a := [self.half2([av[2 * q], av[2 * q + 1]]) for q in 0..4]
+    b := [self.half2([bv[2 * q], bv[2 * q + 1]]) for q in 0..4]
+    for h in 0..2
+        dd := "\{{d[4 * h]}, {d[4 * h + 1]}, {d[4 * h + 2]}, {d[4 * h + 3]}}"
+        cc := "\{{cv[4 * h]}, {cv[4 * h + 1]}, {cv[4 * h + 2]}, {cv[4 * h + 3]}}"
+        if self.cc >= 80
+            self.sm = self.sm.max(80)
+            aa := "\{{a[0]}, {a[1]}, {a[2]}, {a[3]}}"
+            self.emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {dd}, {aa}, \{{b[2 * h]}, {b[2 * h + 1]}}, {cc};")
+        else
+            self.sm = self.sm.max(75)
+            self.emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {dd}, \{{a[0]}, {a[1]}}, \{{b[2 * h]}}, {cc};")
+            self.emit("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {dd}, \{{a[2]}, {a[3]}}, \{{b[2 * h + 1]}}, {dd};")

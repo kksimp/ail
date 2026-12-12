@@ -2140,6 +2140,37 @@ fn main()
     print([0.0, 1.0].silu_mul([2.0, 2.0], 0, 2)[0])   # 0.0
 ```
 
+**type.bytes.65** — *(experimental)* `out.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, scale)` on a `List[float]`
+pushes the attention outputs of `rows` query rows of `hd` numbers (row `r` is `q[qb + r * hd..][..hd]`) over a
+half-precision cache in blocks of 16 positions, computed in `f32`: `rows * hd` numbers, row `r`'s before row `r + 1`'s, each an
+`f32` widened exactly. Row `r` attends to positions `0..n0 + r / grp`. Position `16 * j + t` of block `j` has its key at
+`ks[j][kb + t * step..][..2 * hd]` and its value number `i` at `vs[j][vb + 32 * i + 2 * t..][..2]` (a value cache by feature,
+16 positions a row); `ks` and `vs` are `List[bytes]`. Every operation is one correctly rounded `f32` operation, the query
+numbers and `scale` first rounded to `f32`; `fma(a, b, c)` is `a * b + c` rounded once. A score is `dot * scale`, `dot` with 16
+partial sums: number `i` of the first `16 * (hd / 16)` is fused into partial `i % 16`, the partials are halved as `dot32`'s
+(`std.gpu.26`), and the other numbers are fused in order. Each row keeps `m` (from minus infinity), `l` (from 0.0) and its
+outputs `o` (from 0.0), block by block: when the block's largest score `m'` (of the positions the row reaches) is above `m`, `l`
+and each `o` are multiplied by `exp32(m - m')` and `m` becomes `m'`; the weights are `e[t] = exp32(s[t] - m)` (`std.gpu.26`;
+0.0 for a position the row does not reach), `l` adds their sum by that tree, and `o[i] = fma(e[t], v[t][i], o[i])` for the
+positions the row reaches in order. The outputs are `o / l`. With finite numbers the results are the same bits on every
+target, and a row does not depend on the other rows of the call. Out-of-range arguments, a missing block, or a key or value
+row outside its bytes trap. *(ADR 1564)*
+
+```ail rules=type.bytes.65
+fn main()
+    mut kb := List[u8]()
+    for x in [1.0, 0.0, 0.0, 1.0]
+        kb.push_f16_le(x)
+    mut vb := List[u8]()
+    for i in 0..2
+        for t in 0..16
+            vb.push_f16_le(if t == 0 then 2.0 else if t == 1 then 4.0 else 0.0)
+    mut out := List[float]()
+    # One row against two positions with equal scores: the mean of the two values, 3.0, for both numbers.
+    out.attend_f16([1.0, 1.0], 0, 1, 2, 2, 1, [bytes.from_list(kb)], 0, 4, [bytes.from_list(vb)], 0, 1.0)
+    print(out)                           # [3.0, 3.0]
+```
+
 **type.bytes.57** — *(experimental)* An 8-bit key and value cache in Q8_0 blocks (34 bytes: a little-endian half-precision
 scale `d`, then 32 `i8` weights, the block of `type.bytes.25`). `out.push_q8_0(xs)` on a `mut` `List[u8]` appends one block
 for each 32 numbers of the `List[float]` `xs`, in order. For a block, `h` is each number rounded to half precision
@@ -3137,11 +3168,18 @@ fn main()
     print((0.0 / 0.0).pow(0.0))     # 1.0: pow(x, 0) is 1 even for nan
 ```
 
-**type.num.21** — *(experimental)* `x.tanh()` and `x.erf()` return a `float`: the hyperbolic tangent and the error
-function (`erf(x)` is 2 / sqrt(pi) times the integral of `exp(-t * t)` from 0 to `x`). A `nan` gives `nan`; `tanh` of
-an infinity is 1 or -1, `erf` of one is 1 or -1, and both keep the sign of a zero. The algorithms are fdlibm's
-(`s_tanh.c` over `expm1`, `s_erf.c` over `exp`), so a result is within about one unit in the last place of the exact
-value and is the same on every target. *(ADR 1431)*
+**type.num.21** — *(experimental)* `x.tanh()`, `x.sinh()`, `x.cosh()`, `x.asinh()`, `x.acosh()`, `x.atanh()`,
+`x.log1p()`, `x.expm1()` and `x.erf()` return a `float`: the hyperbolic tangent, sine and cosine, their inverses,
+`ln(1 + x)`, `exp(x) - 1` and the error function (`erf(x)` is 2 / sqrt(pi) times the integral of `exp(-t * t)` from 0
+to `x`). `log1p` and `expm1` keep the low bits of a small `x` that `(1.0 + x).ln()` and `x.exp() - 1.0` lose. A `nan`
+gives `nan`. Outside its domain a function gives `nan`: `acosh` below 1, `atanh` beyond -1 and 1, `log1p` below -1.
+At the edges: `atanh` of 1 or -1 is an infinity of that sign, `log1p(-1)` is negative infinity, `expm1` of negative
+infinity is -1; `tanh` and `erf` of an infinity are 1 or -1, `sinh` and `asinh` of one are that infinity, `cosh` and
+`acosh` of positive infinity (and `cosh` of anything past about 710.48, where `exp` overflows) are positive infinity.
+`tanh`, `sinh`, `asinh`, `atanh`, `log1p`, `expm1` and `erf` keep the sign of a zero. The algorithms are fdlibm's
+(`s_tanh.c`, `e_sinh.c`, `e_cosh.c` and `s_expm1.c` over `expm1` and `exp`; `s_log1p.c`; `s_asinh.c`, `e_acosh.c` and
+`e_atanh.c` over `log1p` and `ln`; `s_erf.c` over `exp`), so a result is within about one unit in the last place of the
+exact value and is the same on every target. *(ADR 1431)*
 
 ```ail rules=type.num.21
 fn main()
@@ -3149,6 +3187,15 @@ fn main()
     print(1.0.erf())                # 0.8427007929497149
     print((-30.0).tanh())           # -1.0
     print((1.0 / 0.0).erf())        # 1.0
+    print(0.0.sinh())               # 0.0
+    print(0.0.cosh())               # 1.0
+    print(800.0.cosh())             # inf
+    print(1.0e-20.log1p())          # 1e-20
+    print(1.0e-10.expm1())          # 1.00000000005e-10
+    print(1.0.asinh())              # 0.881373587019543
+    print(2.0.acosh())              # 1.3169578969248166
+    print(0.5.atanh())              # 0.5493061443340548
+    print((-1.0).log1p())           # -inf
 ```
 
 **type.num.22** — `a.mul_hi(b)` on `u64` values is the high 64 bits of the 128-bit product of `a` and `b`, read as unsigned
