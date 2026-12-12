@@ -141,15 +141,9 @@ fn rows_iq2(
     mut t0 := 0
     while t0 < k
         g := if k - t0 >= 8 and most == 8 then 8 else (k - t0).min(most.min(4))
+        riq2_take(xa, xs, nb, tw, t0, g)
         for j in 0..g
             tk := t0 + j
-            for h in 0..32 * nb
-                i0 := 2 * h * tw + tk
-                i1 := i0 + tw
-                lo := if i0
-                    == 0 then load64(xa).bit_and(4294967295) else load64(xa + 4 * i0 - 4).shr(32).bit_and(4294967295)
-                hi := load64(xa + 4 * i1 - 4).shr(32).bit_and(4294967295)
-                store64(xs + 256 * ((h / 32) * g + j) + 8 * (h % 32), lo.bit_or(hi.shl(32)))
             for b in 0..nb
                 store64(ss + 8 * (b * g + j), load64(sa + 8 * (b * k + tk)))
         if g == 1
@@ -161,6 +155,34 @@ fn rows_iq2(
                 store64(y + 8 * (r * k + t0 + j), load64(os + 8 * (r * g + j)))
         t0 += g
     store64(yq, load64(yq) + rows * k)
+
+## Tokens `t0` to `t0 + g - 1` of `tw` in the lanes at `xa` (4-byte groups, group `i` of token `t` at `2 * h * tw + t`
+## for the low half of its 8-byte chunk `h`, `+ tw` for the high half) into the scratch at `xs`: super-block `b` of the
+## group's token `j` at `xs + 256 * (b * g + j)`. Where `tw` and the token are even, one 8-byte word holds a group of
+## it and of the next token, so a pair takes two loads a chunk; an odd one reads each group as the high half of the
+## word before it (or the low half of word 0), so nothing is read past `xt`.
+fn riq2_take(xa int, xs int, nb int, tw int, t0 int, g int)
+    mut j := 0
+    while j < g
+        tk := t0 + j
+        if tw % 2 == 0 and tk % 2 == 0 and j + 1 < g
+            for h in 0..32 * nb
+                i0 := 2 * h * tw + tk
+                w0 := load64(xa + 4 * i0)
+                w1 := load64(xa + 4 * (i0 + tw))
+                dst := xs + 256 * ((h / 32) * g + j) + 8 * (h % 32)
+                store64(dst, w0.bit_and(4294967295).bit_or(w1.shl(32)))
+                store64(dst + 256, w0.shr(32).bit_and(4294967295).bit_or(w1.bit_and(-4294967296)))
+            j += 2
+        else
+            for h in 0..32 * nb
+                i0 := 2 * h * tw + tk
+                i1 := i0 + tw
+                lo := if i0
+                    == 0 then load64(xa).bit_and(4294967295) else load64(xa + 4 * i0 - 4).shr(32).bit_and(4294967295)
+                hi := load64(xa + 4 * i1 - 4).shr(32).bit_and(4294967295)
+                store64(xs + 256 * ((h / 32) * g + j) + 8 * (h % 32), lo.bit_or(hi.shl(32)))
+            j += 1
 
 ## `g` (2, 3, 4 or 8) tokens' `rows` rows at once: activations at `xa` (super-block `b` of token `j` at
 ## `xa + 256 * (b * g + j)`), `sx` at `sp` (`g` a super-block), the `g` sums of a row stored in order at `y`.
