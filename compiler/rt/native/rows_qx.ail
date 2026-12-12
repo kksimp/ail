@@ -1,0 +1,160 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Several token lanes of the 32-weight GGUF formats that have no lanes kernels of their own: `kind` 7 Q5_0, 8 MXFP4
+## (type.bytes.61), 9 IQ4_NL and 10 IQ4_XS (type.bytes.69), from `rows_q` when `xt` has more than one lane (two to 16
+## tokens of one plane, or one to five of three). Every weight of these is a small integer (Q5_0 `q - 16`, the others a
+## `kvalues` byte) times its block's scale, so a chunk of rows is rewritten as Q8_0 blocks of those integers, with each
+## block's scale as a double, in the thread's scratch (`vec_qx8`); the Q8_0 lanes kernels (`vec_mq80*`, bmq.ail) make the
+## block sums; three planes are joined in place (`vec_join3`); and `vec_fold_qx` folds them in token lanes with the
+## terms of `rows_q`'s general loop, so every token gets the floats it gets alone.
+
+## `rows_q` for `kind` 7 to 10 and lanes `tw > 1` (checked by `rows_q_check`): pushes `(r1 - r0) * k` floats, the token the
+## faster index. The words of the scratch block are those `vec_fold_qx` reads, then the `vec_join3` block at 112.
+fn rows_qx_lanes(
+    kind int,
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    rows := r1 - r0
+    k := load64(list_addr(sx)) / nb
+    tw := load64(str_addr(xt)) / (32 * nb)
+    three := load64(list_addr(cx)) == 0
+    kp := (k + 3) / 4 * 4
+    step := (ROWS_CHUNK / (tw * nb)).max(1).min(rows)
+    sxo := 160
+    cxo := sxo + 8 * kp * nb
+    oo := cxo + 8 * kp * nb
+    so := oo + 8 * kp * step
+    qo := so + 8 * tw * nb * step
+    sco := qo + 34 * nb * step
+    need := sco + 8 * nb * step
+    mut blk := rows_scratch(need)
+    if blk == 0
+        blk = alloc_raw(need, KIND_ATOMIC)
+    sa := load64(list_addr(sx) + 16)
+    ca := if three then 0 else load64(list_addr(cx) + 16)
+    for b in 0..nb
+        for t in 0..kp
+            store64(blk + sxo + 8 * (b * kp + t), if t < k then load64(sa + 8 * (b * k + t)) else 0)
+            store64(blk + cxo + 8 * (b * kp + t), if t < k and not three then load64(ca + 8 * (b * k + t)) else 0)
+    store64(blk + 8, nb)
+    store64(blk + 24, 8 * tw)
+    store64(blk + 48, 8 * nb)
+    store64(blk + 64, 8 * tw * nb)
+    store64(blk + 88, 8 * kp)
+    store64(blk + 96, kp / 4)
+    store64(blk + 104, if three then 3 else 1)
+    x := str_addr(xt) + 16
+    wp := str_addr(w) + 16 + wo
+    rb := nb * bq_stride(kind)
+    yq := list_addr(ys)
+    mut y := load64(yq + 16) + 8 * load64(yq)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        n := b - a
+        for i in 0..n
+            vec_qx8(kind, wp + (a + i) * rb, blk + qo + 34 * nb * i, nb, blk + sco + 8 * nb * i)
+        sums := blk + so
+        if dp_z()
+            vec_mq80_dz(blk + qo, x, sums, nb, n, tw)
+        elif dp_ok()
+            vec_mq80_dp(blk + qo, x, sums, nb, n, tw)
+        else
+            vec_mq80(blk + qo, x, sums, nb, n, tw)
+        if three
+            store64(blk + 112, sums)
+            store64(blk + 120, k)
+            store64(blk + 128, n * nb)
+            store64(blk + 136, 8 * tw)
+            vec_join3(blk + 112)
+        store64(blk, sums)
+        store64(blk + 16, n)
+        store64(blk + 40, blk + sco)
+        store64(blk + 56, blk + sxo)
+        store64(blk + 72, blk + cxo)
+        store64(blk + 80, blk + oo)
+        vec_fold_qx(blk)
+        for r in 0..n
+            for t in 0..k
+                store64(y + 8 * (r * k + t), load64(blk + oo + 8 * (r * kp + t)))
+        y += 8 * k * n
+        a = b
+    store64(yq, load64(yq) + rows * k)
+
+## The fold of `rows_qx_lanes` (this body is the definition the assembled kernels are checked against). The words of
+## `blk`: 0 the sums of the first row (64-bit, `blk[24]` bytes a block, lane `j` at `8 * j`; with three planes already
+## joined), 8 `nb`, 16 the rows, 24 the bytes of a block's sums, 40 the block scales of the first row (doubles), 48 the
+## bytes of a row of scales, 56 `sx` and 72 `cx` (`kp` doubles a block), 64 the bytes of a row's sums, 80 the doubles out
+## (`kp` a row), 88 `8 * kp`, 96 `kp / 4`, 104 the planes (1 or 3). Each row and lane `j < kp` adds its blocks in order,
+## `d` the block's scale: one plane `acc = acc + d * (sx * v + cx)`, three `acc = acc + d * sx * v`.
+fn vec_fold_qx(blk int)
+    nb := load64(blk + 8)
+    gb := load64(blk + 24)
+    kb := load64(blk + 88)
+    kp := 4 * load64(blk + 96)
+    three := load64(blk + 104) == 3
+    sxd := load64(blk + 56)
+    cxd := load64(blk + 72)
+    mut sums := load64(blk)
+    mut sc := load64(blk + 40)
+    mut out := load64(blk + 80)
+    for _r in 0..load64(blk + 16)
+        for j in 0..kp
+            mut acc := 0.0
+            for b in 0..nb
+                v := load64(sums + gb * b + 8 * j).to_float()
+                d := loadf(sc + 8 * b)
+                if three
+                    acc = acc + d * loadf(sxd + kb * b + 8 * j) * v
+                else
+                    acc = acc + d * (loadf(sxd + kb * b + 8 * j) * v + loadf(cxd + kb * b + 8 * j))
+            storef(out + 8 * j, acc)
+        sums += load64(blk + 64)
+        sc += load64(blk + 48)
+        out += kb
+
+## The `nb` blocks of the row of `kind` 7 to 10 at `src` as Q8_0 blocks at `dst` (34 bytes each, the 32 weights as signed
+## bytes from byte 2; the first two bytes are not written) and their scales as doubles at `sc`, by the kernel of the
+## format.
+fn vec_qx8(kind int, src int, dst int, nb int, sc int)
+    if kind == 7
+        vec_qx8q5(src, dst, nb, sc)
+    elif kind == 8
+        vec_qx8mx(src, dst, nb, sc)
+    elif kind == 9
+        vec_qx8nl(src, dst, nb, sc)
+    else
+        vec_qx8xs(src, dst, nb, sc)
+
+## `rt.vec_qx8q5`, `rt.vec_qx8mx`, `rt.vec_qx8nl` and `rt.vec_qx8xs` (`src`, `dst`, `nb` not 0, for IQ4_XS a multiple of
+## 8, `sc`): `vec_qx8` for Q5_0, MXFP4, IQ4_NL and IQ4_XS. These bodies are the definitions the assembled kernels (x86-64
+## and ARM64) are checked against; a scale is `rows_q_scale`'s.
+fn vec_qx8q5(src int, dst int, nb int, sc int)
+    qx8_ref(7, src, dst, nb, sc)
+
+fn vec_qx8mx(src int, dst int, nb int, sc int)
+    qx8_ref(8, src, dst, nb, sc)
+
+fn vec_qx8nl(src int, dst int, nb int, sc int)
+    qx8_ref(9, src, dst, nb, sc)
+
+fn vec_qx8xs(src int, dst int, nb int, sc int)
+    qx8_ref(10, src, dst, nb, sc)
+
+fn qx8_ref(kind int, src int, dst int, nb int, sc int)
+    st := bq_stride(kind)
+    for b in 0..nb
+        o := dst + 34 * b + 2
+        for j in 0..32
+            v := if kind <= 8 then bq_moe_w(kind, src + st * b, j) else bq_iq4_w(kind, src, b, j)
+            store8(o + j, v & 255)
+        storef(sc + 8 * b, rows_q_scale(kind, src, b, st))

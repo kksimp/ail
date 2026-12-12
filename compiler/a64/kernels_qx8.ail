@@ -1,0 +1,186 @@
+## The kernels of compiler/rt/native/rows_qx.ail on ARM64 (type.bytes.61, type.bytes.69), as the x86-64 ones make them
+## (compiler/x64/kernels_qx8.ail): `rt.vec_qx8q5`, `rt.vec_qx8mx`, `rt.vec_qx8nl` and `rt.vec_qx8xs` rewrite a row as Q8_0
+## blocks and its block scales as doubles (x0 = src, x1 = dst, x2 = nb, not 0 and for IQ4_XS a multiple of 8, x3 = the
+## scales), a block's weights made as the block-sum kernels make them (kernels_qmoe.ail, kernels_iq4.ail);
+## `rt.vec_fold_qx` folds the sums in token lanes. They need no `sdot` and use v0 to v7 and v16 to v31 only (v8 to v15
+## are the caller's).
+use codegen
+
+## The kernels this file assembles.
+pub fn is_qx8_kernel(name str) bool
+    name == "rt.vec_qx8q5"
+        or name == "rt.vec_qx8mx"
+        or name == "rt.vec_qx8nl"
+        or name == "rt.vec_qx8xs"
+        or name == "rt.vec_fold_qx"
+
+## One block whose 16 nibble bytes are at `[x0 + qs]`: the nibbles (v4 = 0x0f) of weights 0..15 to v23 and of 16..31 to
+## v24. Q5_0: `tbl` by v6 and v7 copies byte `i / 8` of `qh` to byte `i`, `cmtst` with the bits `1 << (i % 8)` (v28) is
+## all ones where the fifth bit is set, and `bic` from 16 (v5) leaves 16 where it is clear: the nibble less that is
+## `q - 16`. The others: `tbl` by the table v6 is `kvalues[nibble]`. Stored from `[x1 + 2]`, then x1 moves on a block.
+fn qx8a_block(mut a Asm, q5 bool, qs int)
+    a.ldur_q(20, 0, qs)
+    a.vand(23, 20, 4)
+    a.vushr16b(24, 20, 4)
+    if q5
+        a.ldur_q(25, 0, 2)
+        a.ltbl(26, 25, 6, 1)
+        a.ltbl(27, 25, 7, 1)
+        a.vcmtst16b(26, 26, 28)
+        a.vcmtst16b(27, 27, 28)
+        a.vbic(26, 5, 26)
+        a.vbic(27, 5, 27)
+        a.vsub16b(23, 23, 26)
+        a.vsub16b(24, 24, 27)
+    else
+        a.ltbl(23, 6, 23, 1)
+        a.ltbl(24, 6, 24, 1)
+    a.stur_q(23, 1, 2)
+    a.stur_q(24, 1, 18)
+    a.alu_ri("add", 1, 1, 34)
+
+pub fn gen_qx8_kernel(mut a Asm, name str)
+    if name == "rt.vec_fold_qx"
+        fold_qx(mut a)
+        return
+    q5 := name == "rt.vec_qx8q5"
+    mx := name == "rt.vec_qx8mx"
+    a.vmovi_0f(4)
+    if q5
+        # 16 in every byte; the index `i / 8` of byte `i` (v6 bytes 0..15, v7 16..31); the bits `1 << (i % 8)`.
+        a.mov_ri(9, 1157442765409226768)
+        a.vdup16b_w(5, 9)
+        qmoe_const(mut a, 6, 0, 72340172838076673)
+        qmoe_const(mut a, 7, 144680345676153346, 217020518514230019)
+        qmoe_const(mut a, 28, -9205322385119247871, -9205322385119247871)
+    elif mx
+        # MXFP4's kvalues: 0, 1, 2, 3, 4, 6, 8, 12, then the same negated.
+        qmoe_const(mut a, 6, 866949542568919296, -794609369730842880)
+    else
+        # `kvalues_iq4nl`.
+        qmoe_const(mut a, 6, -654466911485192063, 8167635493787864321)
+    top := a.label()
+    a.bind(top)
+    if name == "rt.vec_qx8xs"
+        # A super-block a pass: `d` (v29), the eight blocks of 16 nibble bytes from `[x0 + 8]`, and each block's scale
+        # `d * (ls - 32)`, `ls` its low 4 bits from `[x0 + 4]` and high 2 from the halfword at `[x0 + 2]` (w10).
+        fk_ldr_h(mut a, 29, 0, 0)
+        fk_fcvt_dh(mut a, 29, 29)
+        a.ldrh_off(10, 0, 1)
+        for k in 0..8
+            qx8a_block(mut a, false, 8 + 16 * k)
+            a.ldrb_off(11, 0, 4 + k / 2)
+            if k % 2 == 1
+                a.shift_ri("lsr", 11, 11, 4)
+            a.mov_ri(12, 15)
+            a.alu_rr("and", 11, 11, 12)
+            a.shift_ri("lsr", 13, 10, 2 * k)
+            a.mov_ri(12, 3)
+            a.alu_rr("and", 13, 13, 12)
+            a.shift_ri("lsl", 13, 13, 4)
+            a.alu_rr("add", 11, 11, 13)
+            a.alu_ri("sub", 11, 11, 32)
+            a.scvtf(30, 11)
+            a.fop("fmul", 30, 29, 30)
+            a.str_d(30, 3, 8 * k)
+        a.alu_ri("add", 0, 0, 136)
+        a.alu_ri("add", 3, 3, 64)
+        a.alu_ri("sub", 2, 2, 8)
+    else
+        qx8a_block(mut a, q5, if q5 then 6 elif mx then 1 else 2)
+        if mx
+            # `2^(e - 128)`: the exponent bits `e + 895` of a double.
+            a.ldrb(9, 0)
+            a.alu_ri("add", 9, 9, 895)
+            a.shift_ri("lsl", 9, 9, 52)
+            a.str(9, 3, 0)
+        else
+            fk_ldr_h(mut a, 30, 0, 0)
+            fk_fcvt_dh(mut a, 30, 30)
+            a.str_d(30, 3, 0)
+        a.alu_ri("add", 0, 0, if q5 then 22 elif mx then 17 else 18)
+        a.alu_ri("add", 3, 3, 8)
+        a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, top)
+    a.ret()
+
+## `rt.vec_fold_qx(blk)` on ARM64: the loop of `rt.vec_fold_q8kk` with the block's scale read as a double, two tokens a
+## `v.2d`, `4 * blk[96]` tokens a row: per block `acc = acc + d * (sx * v + cx)` (one plane) or `acc = acc + d * sx * v`
+## (three) in every lane, the sums made doubles by `scvtf` (exact), each multiply and add one `fmul` or `fadd` in the
+## definition's order. x0 = blk, x1 the block's sums, x2 its `sx`, x3 its `cx`, x5 its scale, x7 the blocks left, x8 out,
+## x9 = `blk[24]`, x11 = `blk[88]`, x12 and x13 scratch; v0 to v7 the tokens' sums, v16 to v18 scratch, v30 `d` in both
+## lanes.
+fn fold_qx(mut a Asm)
+    three := a.label()
+    a.ldr(9, 0, 24)
+    a.ldr(11, 0, 88)
+    a.ldr(13, 0, 104)
+    a.cmp_ri(13, 3)
+    a.b_cond(EQ, three)
+    fold_qx_rows(mut a, false)
+    a.bind(three)
+    fold_qx_rows(mut a, true)
+
+fn fold_qx_rows(mut a Asm, three bool)
+    row := a.label()
+    blk := a.label()
+    endb := a.label()
+    done := a.label()
+    a.bind(row)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 56)
+    a.ldr(3, 0, 72)
+    a.ldr(5, 0, 40)
+    a.ldr(7, 0, 8)
+    for u in 0..8
+        a.vzero(u)
+    a.bind(blk)
+    a.ldr_d(30, 5, 0)
+    a.vdup(30, 30)
+    for u in 0..8
+        if u > 0 and u % 2 == 0
+            a.ldr(13, 0, 96)
+            a.cmp_ri(13, u / 2)
+            a.b_cond(LS, endb)
+        a.ldr_q(16, 1, 16 * u)
+        fk_scvtf(mut a, 16, 16)
+        a.ldr_q(17, 2, 16 * u)
+        if three
+            a.vop("fmul", 17, 30, 17)
+            a.vop("fmul", 16, 17, 16)
+        else
+            a.vop("fmul", 16, 17, 16)
+            a.ldr_q(18, 3, 16 * u)
+            a.vop("fadd", 16, 16, 18)
+            a.vop("fmul", 16, 30, 16)
+        a.vop("fadd", u, u, 16)
+    a.bind(endb)
+    a.alu_rr("add", 1, 1, 9)
+    a.alu_rr("add", 2, 2, 11)
+    a.alu_rr("add", 3, 3, 11)
+    a.alu_ri("add", 5, 5, 8)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, blk)
+    a.ldr(8, 0, 80)
+    for u in 0..8
+        if u > 0 and u % 2 == 0
+            a.ldr(13, 0, 96)
+            a.cmp_ri(13, u / 2)
+            a.b_cond(LS, done)
+        a.str_q(u, 8, 16 * u)
+    a.bind(done)
+    a.alu_rr("add", 8, 8, 11)
+    a.str(8, 0, 80)
+    a.ldr(12, 0, 0)
+    a.ldr(13, 0, 64)
+    a.alu_rr("add", 12, 12, 13)
+    a.str(12, 0, 0)
+    a.ldr(12, 0, 40)
+    a.ldr(13, 0, 48)
+    a.alu_rr("add", 12, 12, 13)
+    a.str(12, 0, 40)
+    a.ldr(12, 0, 16)
+    a.alu_ri("sub", 12, 12, 1)
+    a.str(12, 0, 16)
+    a.cbnz(12, row)
+    a.ret()

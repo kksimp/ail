@@ -1,0 +1,185 @@
+## The kernels of compiler/rt/native/rows_qx.ail (type.bytes.61, type.bytes.69), whose AIL bodies are their definitions:
+## `rt.vec_qx8q5` (Q5_0), `rt.vec_qx8mx` (MXFP4), `rt.vec_qx8nl` (IQ4_NL) and `rt.vec_qx8xs` (IQ4_XS) rewrite a row as Q8_0
+## blocks and its block scales as doubles (rdi = src, rsi = dst, rdx = nb, not 0 and for IQ4_XS a multiple of 8, rcx =
+## the scales), a block's weights made as the block-sum kernels make them (kernels_qmoe.ail, kernels_iq4.ail) and stored
+## as 32 signed bytes from byte 2 of its 34; `rt.vec_fold_qx` folds the Q8_0 lanes kernels' sums in token lanes. They use
+## ymm0 to ymm7 and ymm15 only (xmm8 to xmm13 are the caller's), so no entry keeps them.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_qx8_kernel(name str) bool
+    name == "rt.vec_qx8q5"
+        or name == "rt.vec_qx8mx"
+        or name == "rt.vec_qx8nl"
+        or name == "rt.vec_qx8xs"
+        or name == "rt.vec_fold_qx"
+
+## One block: its 16 nibble bytes at `[rdi + qs]` broadcast to both lanes, the high lane shifted right by 4 (ymm7) and
+## masked with 15 (ymm4), weights 0..15 low and 16..31 high. Q5_0 (`qh` at `[rdi + 2]`): `vpshufb` by ymm5 copies byte
+## `i / 8` of `qh` to byte `i`, `vpand` and `vpcmpeqb` with the bits `1 << (i % 8)` (ymm6) make 0xff where the fifth bit
+## is set, `vpandn` with 16 (ymm3) leaves 16 where it is clear, and the nibble less that is `q - 16`. The others:
+## `vpshufb` of the table ymm5 by the nibbles is `kvalues[nibble]`. Stored at `[rsi + o + 2]`.
+fn qx8_block(mut a Asm, q5 bool, qs int, o int)
+    a.vbroadcasti128_rm(1, at(RDI, qs))
+    a.vpsrlvd256(1, 1, 7)
+    a.vint_rr(1, 1, 219, 1, 1, 4)
+    if q5
+        a.vint_rm(1, 2, 88, 2, 0, at(RDI, 2))
+        a.vint_rr(1, 2, 0, 2, 2, 5)
+        a.vint_rr(1, 1, 219, 2, 2, 6)
+        a.vint_rr(1, 1, 116, 2, 2, 6)
+        a.vint_rr(1, 1, 223, 2, 2, 3)
+        a.vint_rr(1, 1, 248, 1, 1, 2)
+    else
+        a.vint_rr(1, 2, 0, 1, 5, 1)
+    a.vmovdqu_mr(1, at(RSI, o + 2), 1)
+
+## The half at `[rdi + o]` as a double in the low lane of xmm`r` (`vcvtph2ps`, `vcvtps2pd`: exact, as `rows_f16`).
+fn qx8_half(mut a Asm, r int, o int)
+    a.vcvtph2ps_rm(r, at(RDI, o))
+    a.vcvtps2pd(r, r)
+
+pub fn gen_qx8_kernel(mut a Asm, name str)
+    if not is_qx8_kernel(name)
+        unreachable("x64: no kernel {name} yet")
+    if name == "rt.vec_fold_qx"
+        fold_qx(mut a)
+        return
+    q5 := name == "rt.vec_qx8q5"
+    mx := name == "rt.vec_qx8mx"
+    qmoe_splat(mut a, 4, 1085102592571150095)
+    a.alu_ri("sub", RSP, 32)
+    qmoe_quads(mut a, 7, 0, 0, 17179869188, 17179869188)
+    if q5
+        # 16 in every byte; the index `i / 8` of byte `i`; the bits `1 << (i % 8)`.
+        qmoe_splat(mut a, 3, 1157442765409226768)
+        qmoe_quads(mut a, 5, 0, 72340172838076673, 144680345676153346, 217020518514230019)
+        qmoe_splat(mut a, 6, -9205322385119247871)
+    elif mx
+        # MXFP4's kvalues: 0, 1, 2, 3, 4, 6, 8, 12, then the same negated.
+        qmoe_quads(mut a, 5, 866949542568919296, -794609369730842880, 866949542568919296, -794609369730842880)
+    else
+        # `kvalues_iq4nl`.
+        lo := -654466911485192063
+        hi := 8167635493787864321
+        qmoe_quads(mut a, 5, lo, hi, lo, hi)
+    a.alu_ri("add", RSP, 32)
+    top := a.label()
+    a.bind(top)
+    if name == "rt.vec_qx8xs"
+        # A super-block a pass: `d` (xmm0), the eight blocks of 16 nibble bytes from `[rdi + 8]`, and each block's
+        # scale `d * (ls - 32)`, `ls` its low 4 bits from `[rdi + 4]` and high 2 from the word at `[rdi + 2]`.
+        qx8_half(mut a, 0, 0)
+        for k in 0..8
+            qx8_block(mut a, false, 8 + 16 * k, 34 * k)
+            a.movzx8_rm(RAX, at(RDI, 4 + k / 2))
+            if k % 2 == 1
+                a.shift_ri("shr", RAX, 4)
+            a.alu_ri("and", RAX, 15)
+            a.movzx16_rm(R8, at(RDI, 2))
+            if k > 0
+                a.shift_ri("shr", R8, 2 * k)
+            a.alu_ri("and", R8, 3)
+            a.shift_ri("shl", R8, 4)
+            a.alu_rr("add", RAX, R8)
+            a.alu_ri("sub", RAX, 32)
+            a.vcvtsi2sd(1, RAX)
+            a.vsd_rrr("fmul", 1, 0, 1)
+            a.vmovsd_mr(at(RCX, 8 * k), 1)
+        a.alu_ri("add", RDI, 136)
+        a.alu_ri("add", RSI, 272)
+        a.alu_ri("add", RCX, 64)
+        a.alu_ri("sub", RDX, 8)
+    else
+        qx8_block(mut a, q5, if q5 then 6 elif mx then 1 else 2, 0)
+        if mx
+            # `2^(e - 128)`: the exponent bits `e + 895` of a double.
+            a.movzx8_rm(RAX, at(RDI, 0))
+            a.alu_ri("add", RAX, 895)
+            a.shift_ri("shl", RAX, 52)
+            a.mov_mr(at(RCX, 0), RAX)
+        else
+            qx8_half(mut a, 0, 0)
+            a.vmovsd_mr(at(RCX, 0), 0)
+        a.alu_ri("add", RDI, if q5 then 22 elif mx then 17 else 18)
+        a.alu_ri("add", RSI, 34)
+        a.alu_ri("add", RCX, 8)
+        a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_fold_qx(blk)`: the fold of `rows_qx_lanes` (rows_qx.ail lists the words of `blk` and has the definition), four
+## tokens a ymm of doubles, one row at a time, the loop of `rt.vec_fold_q8kk` with the block's scale read as a double:
+## per block `acc = acc + d * (sx * v + cx)` (one plane) or `acc = acc + d * sx * v` (three) in every lane. The sums are
+## 64-bit integers made doubles exactly (`vpaddq` of 1.5 * 2^52 as an integer, `vsubpd` of it: exact below 2^51), every
+## multiply and add one `vmulpd` or `vaddpd` in the definition's order. rdi = blk, rsi = the block's sums, r8 its `sx`, r9
+## its `cx`, rcx its scale, rdx the blocks left, rax scratch; ymm0 to ymm3 the tokens' sums, ymm4 and ymm5 scratch, ymm6
+## `d` in every lane, ymm15 = 1.5 * 2^52.
+fn fold_qx(mut a Asm)
+    a.mov_ri(RAX, 4843621399236968448)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    three := a.label()
+    a.alu_mi("cmp", at(RDI, 104), 3)
+    a.jcc(CC_E, three)
+    fold_qx_rows(mut a, false)
+    a.bind(three)
+    fold_qx_rows(mut a, true)
+
+fn fold_qx_rows(mut a Asm, three bool)
+    row := a.label()
+    blk := a.label()
+    endb := a.label()
+    a.bind(row)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(RCX, at(RDI, 40))
+    a.mov_rm(R8, at(RDI, 56))
+    a.mov_rm(R9, at(RDI, 72))
+    a.mov_rm(RDX, at(RDI, 8))
+    for q in 0..4
+        a.vpd_rrr(87, q, q, q)
+    a.bind(blk)
+    a.vbroadcastsd_m(6, at(RCX, 0))
+    for q in 0..4
+        if q > 0
+            a.alu_mi("cmp", at(RDI, 96), q)
+            a.jcc(CC_BE, endb)
+        a.vmovdqu_rm(1, 4, at(RSI, 32 * q))
+        a.vpaddq_rrr(4, 4, 15)
+        a.vpd256_rrr("fsub", 4, 4, 15)
+        if three
+            a.vpd256_rrm("fmul", 5, 6, at(R8, 32 * q))
+            a.vpd256_rrr("fmul", 4, 5, 4)
+        else
+            a.vpd256_rrm("fmul", 4, 4, at(R8, 32 * q))
+            a.vpd256_rrm("fadd", 4, 4, at(R9, 32 * q))
+            a.vpd256_rrr("fmul", 4, 6, 4)
+        a.vpd256_rrr("fadd", q, q, 4)
+    a.bind(endb)
+    a.alu_rm("add", RSI, at(RDI, 24))
+    a.alu_rm("add", R8, at(RDI, 88))
+    a.alu_rm("add", R9, at(RDI, 88))
+    a.alu_ri("add", RCX, 8)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, blk)
+    a.mov_rm(RAX, at(RDI, 80))
+    done := a.label()
+    for q in 0..4
+        if q > 0
+            a.alu_mi("cmp", at(RDI, 96), q)
+            a.jcc(CC_BE, done)
+        a.vmovupd_mr(at(RAX, 32 * q), q)
+    a.bind(done)
+    a.alu_rm("add", RAX, at(RDI, 88))
+    a.mov_mr(at(RDI, 80), RAX)
+    a.mov_rm(RAX, at(RDI, 0))
+    a.alu_rm("add", RAX, at(RDI, 64))
+    a.mov_mr(at(RDI, 0), RAX)
+    a.mov_rm(RAX, at(RDI, 40))
+    a.alu_rm("add", RAX, at(RDI, 48))
+    a.mov_mr(at(RDI, 40), RAX)
+    a.alu_mi("sub", at(RDI, 16), 1)
+    a.jcc(CC_NE, row)
+    a.vzeroupper()
+    a.ret()
