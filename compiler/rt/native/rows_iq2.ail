@@ -117,7 +117,7 @@ fn rows_iq2(
     wa := str_addr(w) + 16 + wo + r0 * rb
     xa := str_addr(xt) + 16
     sa := load64(list_addr(sx) + 16)
-    need := RIQ2_BLK + (if k == 1 then 0 else cols + 8 * nb + 8 * rows)
+    need := RIQ2_BLK + (if k == 1 then 0 else 8 * cols + 64 * nb + 64 * rows)
     mut blk := rows_scratch(need)
     if blk == 0
         blk = alloc_raw(need, KIND_ATOMIC)
@@ -129,27 +129,76 @@ fn rows_iq2(
         riq2_run(fmt, blk, wa, xa, sa, y, rows, if n == cols then 1 else 3)
         store64(yq, load64(yq) + rows)
         return
-    # Several tokens: each token's plane taken out of the lanes and its `sx` gathered, its rows run as one token's into
-    # the scratch, then spread to element `row * k + token`. Two 4-byte groups a word, each read as the high half of the
+    # Several tokens, eight or up to four at a time on x86-64 (`riq2_run_t`; one at a time elsewhere): each token's plane taken out of the lanes into the scratch
+    # (super-block `b` of the group's token `j` at `xs + 256 * (b * g + j)`; one token: its plane) and its `sx` gathered (`g` doubles a super-block), the group's rows run
+    # at once, then spread to element `row * k + token`. Two 4-byte groups a word, each read as the high half of the
     # word before it (`t` or the group past 0) so nothing is read past `xt`.
     tw := n / cols
     xs := blk + RIQ2_BLK
-    ss := xs + cols
-    os := ss + 8 * nb
-    for t in 0..k
-        for h in 0..32 * nb
-            i0 := 2 * h * tw + t
-            i1 := i0 + tw
-            lo := if i0
-                == 0 then load64(xa).bit_and(4294967295) else load64(xa + 4 * i0 - 4).shr(32).bit_and(4294967295)
-            hi := load64(xa + 4 * i1 - 4).shr(32).bit_and(4294967295)
-            store64(xs + 8 * h, lo.bit_or(hi.shl(32)))
-        for b in 0..nb
-            store64(ss + 8 * b, load64(sa + 8 * (b * k + t)))
-        riq2_run(fmt, blk, wa, xs, ss, os, rows, 1)
+    ss := xs + 8 * cols
+    os := ss + 64 * nb
+    t := target()
+    most := if riq2_fast() and (t == 0 or t == 3) then 8 else 1
+    mut t0 := 0
+    while t0 < k
+        g := if k - t0 >= 8 and most == 8 then 8 else (k - t0).min(most.min(4))
+        for j in 0..g
+            tk := t0 + j
+            for h in 0..32 * nb
+                i0 := 2 * h * tw + tk
+                i1 := i0 + tw
+                lo := if i0
+                    == 0 then load64(xa).bit_and(4294967295) else load64(xa + 4 * i0 - 4).shr(32).bit_and(4294967295)
+                hi := load64(xa + 4 * i1 - 4).shr(32).bit_and(4294967295)
+                store64(xs + 256 * ((h / 32) * g + j) + 8 * (h % 32), lo.bit_or(hi.shl(32)))
+            for b in 0..nb
+                store64(ss + 8 * (b * g + j), load64(sa + 8 * (b * k + tk)))
+        if g == 1
+            riq2_run(fmt, blk, wa, xs, ss, os, rows, 1)
+        else
+            riq2_run_t(fmt, blk, wa, xs, ss, os, rows, g)
         for r in 0..rows
-            store64(y + 8 * (r * k + t), load64(os + 8 * r))
+            for j in 0..g
+                store64(y + 8 * (r * k + t0 + j), load64(os + 8 * (r * g + j)))
+        t0 += g
     store64(yq, load64(yq) + rows * k)
+
+## `g` (2, 3, 4 or 8) tokens' `rows` rows at once: activations at `xa` (super-block `b` of token `j` at
+## `xa + 256 * (b * g + j)`), `sx` at `sp` (`g` a super-block), the `g` sums of a row stored in order at `y`.
+fn riq2_run_t(fmt int, blk int, wa int, xa int, sp int, y int, rows int, g int)
+    store64(blk, wa)
+    store64(blk + 8, xa)
+    store64(blk + 16, rows)
+    store64(blk + 32, sp)
+    store64(blk + 40, y)
+    if not riq2_fast()
+        riq2_tdef(blk, fmt, g)
+    elif fmt == 0
+        if g == 2
+            vec_riq2_xxs_t2(blk)
+        elif g == 3
+            vec_riq2_xxs_t3(blk)
+        elif g == 4
+            vec_riq2_xxs_t4(blk)
+        else
+            vec_riq2_xxs_t8(blk)
+    elif fmt == 1
+        if g == 2
+            vec_riq2_xs_t2(blk)
+        elif g == 3
+            vec_riq2_xs_t3(blk)
+        elif g == 4
+            vec_riq2_xs_t4(blk)
+        else
+            vec_riq2_xs_t8(blk)
+    elif g == 2
+        vec_riq2_s_t2(blk)
+    elif g == 3
+        vec_riq2_s_t3(blk)
+    elif g == 4
+        vec_riq2_s_t4(blk)
+    else
+        vec_riq2_s_t8(blk)
 
 ## One token's `rows` rows from raw addresses: weights `wa`, activations `xa` (`planes` planes), `sx` at `sp`, doubles out
 ## at `y`.
@@ -192,6 +241,64 @@ fn vec_riq2_s_1(blk int)
 
 fn vec_riq2_s_3(blk int)
     riq2_def(blk, 2, 3)
+
+fn vec_riq2_xxs_t2(blk int)
+    riq2_tdef(blk, 0, 2)
+
+fn vec_riq2_xxs_t3(blk int)
+    riq2_tdef(blk, 0, 3)
+
+fn vec_riq2_xxs_t4(blk int)
+    riq2_tdef(blk, 0, 4)
+
+fn vec_riq2_xxs_t8(blk int)
+    riq2_tdef(blk, 0, 8)
+
+fn vec_riq2_xs_t2(blk int)
+    riq2_tdef(blk, 1, 2)
+
+fn vec_riq2_xs_t3(blk int)
+    riq2_tdef(blk, 1, 3)
+
+fn vec_riq2_xs_t4(blk int)
+    riq2_tdef(blk, 1, 4)
+
+fn vec_riq2_xs_t8(blk int)
+    riq2_tdef(blk, 1, 8)
+
+fn vec_riq2_s_t2(blk int)
+    riq2_tdef(blk, 2, 2)
+
+fn vec_riq2_s_t3(blk int)
+    riq2_tdef(blk, 2, 3)
+
+fn vec_riq2_s_t4(blk int)
+    riq2_tdef(blk, 2, 4)
+
+fn vec_riq2_s_t8(blk int)
+    riq2_tdef(blk, 2, 8)
+
+## The definition of the tokens form: `g` tokens' one plane each (super-block `b` of token `j` at
+## `blk[8] + 256 * (b * g + j)`, its `sx` at
+## `blk[32] + 8 * (b * g + j)`), each token's row folded as `riq2_def` folds one plane, the `g` sums of a row in order.
+fn riq2_tdef(blk int, fmt int, g int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    tab := load64(blk + 64)
+    bs := riq2_bytes(fmt)
+    for _r in 0..load64(blk + 16)
+        for j in 0..g
+            mut acc := 0.0
+            for b in 0..nb
+                bp := w + bs * b
+                v := riq2_sum(fmt, tab, bp, x + 256 * (b * g + j))
+                acc = acc + loadf(sxd + 8 * (b * g + j)) * (rows_f16(bp) * 0.125 * v.to_float())
+            storef(out + 8 * j, acc)
+        out += 8 * g
+        w += bs * nb
 
 ## The definition: `blk[16]` rows of `fmt` from `blk[0]`, each super-block's planes joined as `s0 + 256 * s1 + 65536 * s2`
 ## and folded as `acc = acc + sx * (d * 0.125 * v)` (`d * 0.125` is exact).
