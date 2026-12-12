@@ -1,0 +1,139 @@
+## `rt.vec_rq5k(blk)` on x86-64 (type.bytes.62): `rows_q5_k` for 4, 8 or 16 tokens in lanes with one plane, the block sums
+## and the fold in one pass (definition `vec_rq5k` in compiler/rt/native/rows_q5kf.ail, words of `blk` there). It is
+## `rt.vec_rq4k` (compiler/x64/kernels_rq4k.ail: frame, activation sums, scales, fold) on the 176-byte Q5_K super-block:
+## `qh` at 16 and `qs` at 48, and the unpacking adds the fifth bit (`rq5k_unpack`), so each weight is a byte from 0 to 31.
+## `rt.vec_rq5k` and `rt.vec_rq5k_dz` take `rq4k_pair`'s VNNI body as it is (`vpdpbusd` of bytes is exact for any byte);
+## `rt.vec_rq5k_a2` (`Asm.novnni`) adds four column groups' `vpmaddubsw` pairs in words, not eight (a pair is at most
+## 2 * 31 * 128 = 7936, so four are within a word, eight are not), and weighs each half by the scale with `vpmaddwd`.
+use codegen
+
+fn is_rq5k_kernel(name str) bool
+    name == "rt.vec_rq5k"
+
+## The Q5_K super-block at r10 unpacked to bytes at rsp + `RQ4K_W` as `rq4k_unpack` does, plus 16 where the sub-block's bit
+## of `qh` is set: bit `j` of byte `t` of `qh` (at 16) is the fifth bit of column `t` of sub-block `j` (ggml's
+## `dequantize_row_q5_K`). `vpsrlw` by `j` and `vpand` with the one bytes (ymm14) put that bit at bit 0 of every byte (bits
+## shifted in from the byte above are cleared), `vpsllw` by 4 makes it 16. ymm5 holds `qh`, ymm2 to ymm4 scratch.
+fn rq5k_unpack(mut a Asm)
+    a.vmovdqu_rm(1, 5, at(R10, 16))
+    for c in 0..4
+        a.vmovdqu_rm(1, 2, at(R10, 48 + 32 * c))
+        a.vpand(1, 3, 2, 15)
+        rq5k_bit(mut a, 2 * c)
+        a.vpor(1, 3, 3, 4)
+        a.vmovdqu_mr(1, at(RSP, RQ4K_W + 64 * c), 3)
+        a.vpsrlw_i(1, 2, 2, 4)
+        a.vpand(1, 2, 2, 15)
+        rq5k_bit(mut a, 2 * c + 1)
+        a.vpor(1, 2, 2, 4)
+        a.vmovdqu_mr(1, at(RSP, RQ4K_W + 64 * c + 32), 2)
+
+## Bit `j` of every byte of `qh` (ymm5) times 16 in ymm4.
+fn rq5k_bit(mut a Asm, j int)
+    if j == 0
+        a.vpand(1, 4, 5, 14)
+    else
+        a.vpsrlw_i(1, 4, 5, j)
+        a.vpand(1, 4, 4, 14)
+    a.vpsllw_i(1, 4, 4, 4)
+
+## The AVX2 form of `rq4k_pair` for Q5_K: sub-blocks `2c` and `2c + 1` into `sumi` (ymm8 up) and `summs` (ymm10 up), the
+## column groups in two halves of four, each half's words weighed by the sub-block's scale (`vpmaddwd`) and added.
+fn rq5k_pair_a2(mut a Asm, l int, nch int, tw int, c int)
+    for half in 0..2
+        for i in 0..4
+            m := 4 * half + i
+            a.vpbroadcastd_m(l, 3, at(RSP, RQ4K_W + 64 * c + 4 * m))
+            a.vpbroadcastd_m(l, 6, at(RSP, RQ4K_W + 64 * c + 32 + 4 * m))
+            for tc in 0..nch
+                lo := at(RSI, (8 * (2 * c) + m) * tw * 4 + 32 * tc)
+                hi := at(RSI, (8 * (2 * c + 1) + m) * tw * 4 + 32 * tc)
+                if i == 0
+                    a.vpmaddubsw_m(l, tc, 3, lo)
+                    a.vpmaddubsw_m(l, 4 + tc, 6, hi)
+                else
+                    a.vpmaddubsw_m(l, 7, 3, lo)
+                    a.vpaddw(l, tc, tc, 7)
+                    a.vpmaddubsw_m(l, 7, 6, hi)
+                    a.vpaddw(l, 4 + tc, 4 + tc, 7)
+        for h in 0..2
+            j := 2 * c + h
+            a.vpbroadcastd_m(l, 12, at(RSP, 4 * j))
+            for tc in 0..nch
+                a.vpmaddwd(l, 7, 4 * h + tc, 12)
+                a.vpaddd(l, 8 + tc, 8 + tc, 7)
+    # `summs` of the pair: one `vpmaddwd` of the joined sums by the two mins, as `rq4k_pair`.
+    a.vpbroadcastd_m(l, 13, at(RSP, RQ4K_MP + 4 * c))
+    for tc in 0..nch
+        a.vpmaddwd_m(l, 7, 13, at(RSP, RQ4K_XS2 + 64 * c + 32 * tc))
+        a.vpaddd(l, 10 + tc, 10 + tc, 7)
+
+fn gen_rq5k_kernel(mut a Asm)
+    a.alu_ri("sub", RSP, RQ4K_FRAME)
+    a.mov_rm(RAX, at(RDI, 8))
+    a.mov_mr(at(RSP, 608), RAX)
+    a.imul_rri(RAX, RAX, 176)
+    a.mov_mr(at(RSP, 584), RAX)
+    a.mov_rm(RAX, at(RDI, 16))
+    a.mov_mr(at(RSP, 576), RAX)
+    a.mov_rm(RAX, at(RDI, 48))
+    a.mov_mr(at(RSP, 592), RAX)
+    a.mov_rm(RAX, at(RDI, 56))
+    a.mov_mr(at(RSP, 600), RAX)
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    a.mov_ri(RAX, 72340172838076673)
+    a.vmovq_xr(14, RAX)
+    a.vpbroadcastq(14, 14)
+    a.mov_rm(RSI, at(RDI, 24))
+    a.mov_rm(RDX, at(RDI, 32))
+    a.mov_rm(RDI, at(RDI, 0))
+    l16 := a.label()
+    l8 := a.label()
+    a.alu_mi("cmp", at(RSP, 600), 16)
+    a.jcc(CC_E, l16)
+    a.alu_mi("cmp", at(RSP, 600), 8)
+    a.jcc(CC_E, l8)
+    rq5k_body(mut a, 0, 1, 4)
+    a.bind(l8)
+    rq5k_body(mut a, 1, 1, 8)
+    a.bind(l16)
+    rq5k_body(mut a, 1, 2, 16)
+
+## `rq4k_body` on Q5_K super-blocks: `rq5k_unpack`, `rq5k_pair_a2` in the AVX2 form, 176 bytes a super-block.
+fn rq5k_body(mut a Asm, l int, nch int, tw int)
+    top := a.label()
+    rowtop := a.label()
+    a.bind(top)
+    rq4k_xsums(mut a, l, nch, tw)
+    a.mov_rr(R10, RDI)
+    a.mov_rm(R11, at(RSP, 592))
+    a.mov_rm(R8, at(RSP, 576))
+    a.bind(rowtop)
+    if a.novnni
+        rq4k_scales_a2(mut a)
+    else
+        mq4k_dp_scales(mut a)
+    rq5k_unpack(mut a)
+    for tc in 0..nch
+        a.vpd_rrr(87, 8 + tc, 8 + tc, 8 + tc)
+        a.vpd_rrr(87, 10 + tc, 10 + tc, 10 + tc)
+    for c in 0..4
+        if a.novnni
+            rq5k_pair_a2(mut a, l, nch, tw, c)
+        else
+            rq4k_pair(mut a, l, nch, tw, c)
+    rq4k_fold(mut a, l, nch)
+    a.alu_rm("add", R10, at(RSP, 584))
+    a.alu_ri("add", R11, 8 * tw)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, rowtop)
+    a.alu_ri("add", RDI, 176)
+    a.alu_ri("add", RSI, 256 * tw)
+    a.alu_ri("add", RDX, 8 * tw)
+    a.alu_mi("sub", at(RSP, 608), 1)
+    a.jcc(CC_NE, top)
+    a.alu_ri("add", RSP, RQ4K_FRAME)
+    a.vzeroupper()
+    a.ret()
