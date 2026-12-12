@@ -25,6 +25,8 @@ pub fn is_rows4q8_kernel(name str) bool
         or name == "rt.vec_rows4q8_q5a"
         or name == "rt.vec_rows4q8_nl"
         or name == "rt.vec_rows4q8_nla"
+        or name == "rt.vec_rows4q8_xs"
+        or name == "rt.vec_rows4q8_xsa"
         or name == "rt.vec_fold_q8kk"
 
 pub fn gen_rows4q8_kernel(mut a Asm, name str)
@@ -34,8 +36,10 @@ pub fn gen_rows4q8_kernel(mut a Asm, name str)
     if name == "rt.vec_fold_q8kk"
         fold_q8kk(mut a)
         return
-    vnni := name == "rt.vec_rows4q8_1" or name == "rt.vec_rows4q8_q5" or name == "rt.vec_rows4q8_nl"
-    kind := if name.starts_with("rt.vec_rows4q8_q5") then 7 elif name.starts_with("rt.vec_rows4q8_nl") then 9 else 1
+    vnni := not name.ends_with("a")
+    q5 := name.starts_with("rt.vec_rows4q8_q5")
+    nl := name.starts_with("rt.vec_rows4q8_nl")
+    kind := if q5 then 7 elif nl then 9 elif name.starts_with("rt.vec_rows4q8_xs") then 10 else 1
     rows4q8_kernel(mut a, vnni, kind)
 
 ## `vpinsrw xmm, xmm, m16, imm`.
@@ -50,7 +54,7 @@ fn Asm.q8r_cvtph2ps(mut self, dst int, src int)
     self.modrm_reg(dst, src)
 
 fn rows4q8_kernel(mut a Asm, vnni bool, kind int)
-    bs := if kind == 7 then 22 elif kind == 9 then 18 else 34
+    bs := if kind == 7 then 22 elif kind == 9 then 18 elif kind == 10 then 136 else 34
     for r in [RBX, F12, F14, F15]
         a.push(r)
     a.mov_rm(R8, at(RDI, 56))
@@ -83,66 +87,18 @@ fn rows4q8_kernel(mut a Asm, vnni bool, kind int)
     a.prefetch(at_index(R11, R8, 1, 0), 1)
     a.prefetch(at_index(R11, R9, 1, 0), 1)
     a.prefetch(at_index(R11, R10, 1, 0), 1)
-    if vnni
-        # `w + 128` (`vpxor` 0x80) as unsigned bytes against the activations by `vpdpbusd`, each row's lanes started at
-        # `-128 * x` (`vpdpbusd` of 128 against them, negated), so the sums are `sum(w * x)` exactly.
-        a.vmovdqu_rm(1, 13, at(RCX, 0))
-        a.vpxor(1, 12, 12, 12)
-        a.vpdpbusd(1, 12, 10, 13)
-        a.vpxor(1, 14, 14, 14)
-        a.vpsubd(1, 12, 14, 12)
-        for r in 0..4
-            if kind == 1
-                a.vpxor_m(1, 14, 10, q4r_row(r, 2))
-            else
-                q8x_weights(mut a, kind, r)
-                a.vpxor(1, 14, 14, 10)
-            a.vmovdqa_rr(1, r, 12)
-            a.vpdpbusd(1, r, 14, 13)
-    else
-        # The activations as words: the even bytes (`vpsllw` 8, `vpsraw` 8) and the odd ones (`vpsraw` 8).
-        a.vmovdqu_rm(1, 13, at(RCX, 0))
-        a.vpsllw_i(1, 12, 13, 8)
-        a.vpsraw_i(1, 12, 12, 8)
-        a.vpsraw_i(1, 13, 13, 8)
-        for r in 0..4
-            if kind == 1
-                a.vmovdqu_rm(1, 14, q4r_row(r, 2))
-            else
-                q8x_weights(mut a, kind, r)
-            a.vpsraw_i(1, 15, 14, 8)
-            a.vpsllw_i(1, 14, 14, 8)
-            a.vpsraw_i(1, 14, 14, 8)
-            a.vpmaddwd(1, r, 14, 12)
-            a.vpmaddwd(1, 15, 15, 13)
-            a.vpaddd(1, r, r, 15)
-    a.vphaddd(1, 0, 0, 1)
-    a.vphaddd(1, 2, 2, 3)
-    a.vphaddd(1, 0, 0, 2)
-    a.vextracti128_hi(1, 0)
-    a.vpaddd(0, 0, 0, 1)
-    a.vcvtdq2pd_y(0, 0)
-    # The four rows' `d`.
-    a.movzx16_rm(RAX, q4r_row(0, 0))
-    for r in 1..4
-        a.movzx16_rm(RDX, q4r_row(r, 0))
-        a.shift_ri("shl", RDX, 16 * r)
-        a.alu_rr("or", RAX, RDX)
-    a.vmovq_xr(2, RAX)
-    a.q8r_cvtph2ps(2, 2)
-    a.vcvtps2pd(2, 2)
-    a.vbroadcastsd_m(1, at(F14, 0))
-    a.vpd256_rrr("fmul", 0, 1, 0)
-    a.vbroadcastsd_m(1, at(F15, 0))
-    a.vpd256_rrr("fadd", 0, 0, 1)
-    a.vpd256_rrr("fmul", 0, 2, 0)
-    a.vpd256_rrr("fadd", 11, 11, 0)
+    if kind == 10
+        # The super-block's four halves `d`, once for its eight blocks.
+        q8r_halves(mut a, 9)
+    for k in 0..(if kind == 10 then 8 else 1)
+        q8r_block(mut a, vnni, kind, k)
+    nk := if kind == 10 then 8 else 1
     a.alu_ri("add", RSI, bs)
     a.alu_ri("add", R11, bs)
-    a.alu_ri("add", RCX, 32)
-    a.alu_ri("add", F14, 8)
-    a.alu_ri("add", F15, 8)
-    a.alu_ri("sub", F12, 1)
+    a.alu_ri("add", RCX, 32 * nk)
+    a.alu_ri("add", F14, 8 * nk)
+    a.alu_ri("add", F15, 8 * nk)
+    a.alu_ri("sub", F12, nk)
     a.jcc(CC_NE, blk)
     a.mov_rm(RAX, at(RDI, 40))
     a.vmovupd_mr(at(RAX, 0), 11)
@@ -155,6 +111,102 @@ fn rows4q8_kernel(mut a Asm, vnni bool, kind int)
     for r in [F15, F14, F12, RBX]
         a.pop(r)
     a.ret()
+
+## The four rows' halves at byte 0 of their blocks as doubles in ymm`dst` (lane `r` row `r`; `vcvtph2ps`, `vcvtps2pd`:
+## exact). rax and rdx scratch.
+fn q8r_halves(mut a Asm, dst int)
+    a.movzx16_rm(RAX, q4r_row(0, 0))
+    for r in 1..4
+        a.movzx16_rm(RDX, q4r_row(r, 0))
+        a.shift_ri("shl", RDX, 16 * r)
+        a.alu_rr("or", RAX, RDX)
+    a.vmovq_xr(dst, RAX)
+    a.q8r_cvtph2ps(dst, dst)
+    a.vcvtps2pd(dst, dst)
+
+## IQ4_XS block `k` of the super-block: row `r`'s `ls` in `t` (its low 4 bits from byte `4 + k / 2`, high 2 from the word
+## at byte 2), `u` scratch.
+fn q8r_ls(mut a Asm, r int, k int, t int, u int)
+    a.movzx8_rm(t, q4r_row(r, 4 + k / 2))
+    if k % 2 == 1
+        a.shift_ri("shr", t, 4)
+    a.alu_ri("and", t, 15)
+    a.movzx16_rm(u, q4r_row(r, 2))
+    if k > 0
+        a.shift_ri("shr", u, 2 * k)
+    a.alu_ri("and", u, 3)
+    a.shift_ri("shl", u, 4)
+    a.alu_rr("add", t, u)
+
+## One block of the four rows (block `k` of an IQ4_XS super-block): the sums against the activations at `[rcx + 32 * k]`,
+## made doubles in ymm0, and `acc = acc + d * (sx * v + cx)` into ymm11, `d` the block's half (ymm2) or, for IQ4_XS,
+## the super-block's half (ymm9) times `ls - 32` (ymm7 = 32.0; exact).
+fn q8r_block(mut a Asm, vnni bool, kind int, k int)
+    qs := if kind == 10 then 8 + 16 * k elif kind == 7 then 6 elif kind == 9 then 2 else 2
+    if vnni
+        # `w + 128` (`vpxor` 0x80) as unsigned bytes against the activations by `vpdpbusd`, each row's lanes started at
+        # `-128 * x` (`vpdpbusd` of 128 against them, negated), so the sums are `sum(w * x)` exactly.
+        a.vmovdqu_rm(1, 13, at(RCX, 32 * k))
+        a.vpxor(1, 12, 12, 12)
+        a.vpdpbusd(1, 12, 10, 13)
+        a.vpxor(1, 14, 14, 14)
+        a.vpsubd(1, 12, 14, 12)
+        for r in 0..4
+            if kind == 1
+                a.vpxor_m(1, 14, 10, q4r_row(r, 2))
+            else
+                q8x_weights(mut a, kind, r, qs)
+                a.vpxor(1, 14, 14, 10)
+            a.vmovdqa_rr(1, r, 12)
+            a.vpdpbusd(1, r, 14, 13)
+    else
+        # The activations as words: the even bytes (`vpsllw` 8, `vpsraw` 8) and the odd ones (`vpsraw` 8).
+        a.vmovdqu_rm(1, 13, at(RCX, 32 * k))
+        a.vpsllw_i(1, 12, 13, 8)
+        a.vpsraw_i(1, 12, 12, 8)
+        a.vpsraw_i(1, 13, 13, 8)
+        for r in 0..4
+            if kind == 1
+                a.vmovdqu_rm(1, 14, q4r_row(r, 2))
+            else
+                q8x_weights(mut a, kind, r, qs)
+            a.vpsraw_i(1, 15, 14, 8)
+            a.vpsllw_i(1, 14, 14, 8)
+            a.vpsraw_i(1, 14, 14, 8)
+            a.vpmaddwd(1, r, 14, 12)
+            a.vpmaddwd(1, 15, 15, 13)
+            a.vpaddd(1, r, r, 15)
+    a.vphaddd(1, 0, 0, 1)
+    a.vphaddd(1, 2, 2, 3)
+    a.vphaddd(1, 0, 0, 2)
+    a.vextracti128_hi(1, 0)
+    a.vpaddd(0, 0, 0, 1)
+    a.vcvtdq2pd_y(0, 0)
+    if kind == 10
+        # `ls` of rows 0 and 1 in rax, of rows 2 and 3 in rdx (32 bits each), made doubles less 32, times `d`.
+        q8r_ls(mut a, 0, k, RAX, RBX)
+        q8r_ls(mut a, 1, k, RDX, RBX)
+        a.shift_ri("shl", RDX, 32)
+        a.alu_rr("or", RAX, RDX)
+        a.vmovq_xr(2, RAX)
+        q8r_ls(mut a, 2, k, RAX, RBX)
+        q8r_ls(mut a, 3, k, RDX, RBX)
+        a.shift_ri("shl", RDX, 32)
+        a.alu_rr("or", RAX, RDX)
+        a.vmovq_xr(3, RAX)
+        a.vpunpcklqdq(0, 2, 2, 3)
+        a.vcvtdq2pd_y(2, 2)
+        a.vpd256_rrr("fsub", 2, 2, 7)
+        a.vpd256_rrr("fmul", 2, 9, 2)
+    else
+        # The four rows' `d`.
+        q8r_halves(mut a, 2)
+    a.vbroadcastsd_m(1, at(F14, 8 * k))
+    a.vpd256_rrr("fmul", 0, 1, 0)
+    a.vbroadcastsd_m(1, at(F15, 8 * k))
+    a.vpd256_rrr("fadd", 0, 0, 1)
+    a.vpd256_rrr("fmul", 0, 2, 0)
+    a.vpd256_rrr("fadd", 11, 11, 0)
 
 ## Q5_0's and IQ4_NL's constants for `q8x_weights`: ymm4 15 in every byte, ymm5 the shift counts (0 in the low lane, 4 in
 ## the high), ymm6 the table `kvalues_iq4nl` (IQ4_NL) or the index `i / 8` of byte `i` (Q5_0), ymm7 the bits `1 << (i %
@@ -173,12 +225,15 @@ fn q8x_consts(mut a Asm, kind int)
     if kind == 7
         qmoe_splat(mut a, 7, -9205322385119247871)
         qmoe_splat(mut a, 8, 1157442765409226768)
+    if kind == 10
+        # 32.0 in every lane.
+        qmoe_splat(mut a, 7, 4629700416936869888)
 
 ## Row `r`'s 32 weights of the block at rsi as signed bytes in ymm14, made as `rt.vec_qx8q5` and `rt.vec_qx8nl` make them
 ## (kernels_qx8.ail): the 16 nibble bytes broadcast to both lanes, the high lane shifted right by 4 and masked with 15;
 ## IQ4_NL looks them up in the table, Q5_0 takes 16 where the fifth bit (`qh` at byte 2) is clear (ymm15 scratch).
-fn q8x_weights(mut a Asm, kind int, r int)
-    a.vbroadcasti128_rm(14, q4r_row(r, if kind == 7 then 6 else 2))
+fn q8x_weights(mut a Asm, kind int, r int, qs int)
+    a.vbroadcasti128_rm(14, q4r_row(r, qs))
     a.vpsrlvd256(14, 14, 5)
     a.vint_rr(1, 1, 219, 14, 14, 4)
     if kind == 7
