@@ -173,9 +173,11 @@ STD_FUNCTIONS := [
         "serve_tls",
         "stats",
         "quic_tls",
+        "quic_tls_client",
         "tls_options",
         "udp",
         "udp_with",
+        "wait_readable",
     ],
     ["once", "get", "set"],
     ["os", "hostname", "service", "signals"],
@@ -237,6 +239,7 @@ STD_FUNCTIONS := [
         "check",
         "cores_fast",
         "cores_logical",
+        "cores_physical",
         "cores_slow",
         "limit_alloc",
         "select",
@@ -790,6 +793,12 @@ fn Checker.std_signature(self, module str, f str) StdSig
             params: [conn, conn, Ty.Int],
             ret: self.fails_with("net.NetError", Ty.Tuple([Ty.Int, Ty.Int])),
         )
+    # std.net.119: the first of several connections with something to read.
+    if key == "net.wait_readable"
+        return StdSig(
+            params: [Ty.ListOf(self.std_struct("net.Conn")), Ty.Int],
+            ret: self.fails_with("net.NetError", Ty.Int),
+        )
     if key == "net.connect_within" or key == "net.connect_tls_within"
         return StdSig(
             params: [text, Ty.Int, Ty.Int],
@@ -811,6 +820,12 @@ fn Checker.std_signature(self, module str, f str) StdSig
     if key == "net.quic_tls"
         return StdSig(
             params: [self.std_struct("net.Listener"), Ty.ListOf(text), Ty.Bytes],
+            ret: self.fails_with("net.NetError", self.std_struct("net.QuicTls")),
+        )
+    # std.net.122 (ADR 1554): the client side of a QUIC handshake.
+    if key == "net.quic_tls_client"
+        return StdSig(
+            params: [text, self.std_struct("net.TlsOptions"), Ty.Bytes],
             ret: self.fails_with("net.NetError", self.std_struct("net.QuicTls")),
         )
     if key == "net.lookup" or key == "net.lookup_v6" or key == "net.lookup_all"
@@ -858,6 +873,7 @@ fn Checker.std_signature(self, module str, f str) StdSig
     if key == "task.cores_fast"
         or key == "task.cores_slow"
         or key == "task.cores_logical"
+        or key == "task.cores_physical"
         or key == "task.spare_threads"
         return StdSig(params: [], ret: Ty.Int)
     if key == "task.spare"

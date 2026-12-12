@@ -1,0 +1,24 @@
+# conc.task.13: tasks waiting to read a socket give their worker back, so more of them
+# than the pool has threads (64) wait at once and all get their line (#2423).
+N := 150
+
+fn client(port int) int
+    c := net.connect("127.0.0.1", port) else return -1
+    line := c.read_line() else return -2
+    (line else "").len()
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":")[1].to_int()) else 0
+    mut g := TaskGroup[int]()
+    for _ in 0..N
+        g.add(spawn client(port))
+    mut conns := List[net.Conn]()
+    for _ in 0..N
+        conns.push(l.accept()?)
+    for c in conns
+        c.write("hello\n")?
+    mut sum := 0
+    for r in g.wait_all()?
+        sum += r
+    print(sum)

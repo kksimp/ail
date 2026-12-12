@@ -246,3 +246,88 @@ fn cores_slow_mask() int
             if load64(caps + 8 * j) * 2 < top
                 mask = mask.bit_or(1.shl(j))
     mask
+
+## The physical cores this process may run on (conc.par.28), 0 when the system does not say:
+## Linux counts the distinct (package, core) pairs of the CPUs in its affinity mask (sysfs
+## `topology/physical_package_id` and `topology/core_id`), Windows the processor-core records of
+## `GetLogicalProcessorInformationEx`, macOS `hw.physicalcpu`.
+fn cores_physical() int
+    if target() == 3
+        return cores_phys_win()
+    if target() == 2
+        buf := alloc_raw(16, KIND_BYTES)
+        store64(buf, 0)
+        store64(buf + 8, 8)
+        r := import_call("_sysctlbyname", os_cstr(OS_PATH_A, "hw.physicalcpu"), buf, buf + 8, 0, 0)
+        return if r != 0 or load64(buf) < 1 then 0 else load64(buf)
+    cores_phys_linux()
+
+## The whole number at the start of the file at `path` (NUL-terminated), -1 when it is missing.
+fn cores_read_int(path int, scratch int) int
+    n := cores_read(path, scratch, 20)
+    if n <= 0
+        return -1
+    mut v := 0
+    mut k := 0
+    while k < n
+        c := load8(scratch + k)
+        if c < 48 or c > 57
+            break
+        v = v * 10 + c - 48
+        k += 1
+    if k == 0 then -1 else v
+
+## Linux: each CPU of the affinity mask by its package and core; 0 when a file is missing.
+fn cores_phys_linux() int
+    mask := alloc_raw(128, KIND_BYTES)
+    k := if target() == 0 then 204 else 123
+    r := syscall(k, 0, 128, mask, 0, 0, 0)
+    if r <= 0
+        return 0
+    b := alloc_raw(512, KIND_BYTES)
+    root := cores_root(b)
+    r1 := cores_put(b, root, "/system/cpu/cpu")
+    keys := alloc_raw(8 * 1024, KIND_BYTES)
+    mut n := 0
+    for cpu in 0..8 * r
+        if load8(mask + cpu / 8).shr(cpu % 8).bit_and(1) == 0
+            continue
+        o := cores_put_int(b, r1, cpu)
+        o1 := cores_put(b, o, "/topology/physical_package_id")
+        store8(b + o1, 0)
+        pkg := cores_read_int(b, b + 400)
+        o2 := cores_put(b, o, "/topology/core_id")
+        store8(b + o2, 0)
+        core := cores_read_int(b, b + 400)
+        if pkg < 0 or core < 0
+            return 0
+        key := pkg * 1048576 + core
+        mut seen := false
+        for j in 0..n
+            if load64(keys + 8 * j) == key
+                seen = true
+                break
+        if not seen and n < 1024
+            store64(keys + 8 * n, key)
+            n += 1
+    n
+
+## Windows: `GetLogicalProcessorInformationEx(RelationProcessorCore)` gives one record a physical core;
+## a record's size is its second 32-bit word.
+fn cores_phys_win() int
+    cap := 65536
+    buf := alloc_raw(cap + 8, KIND_BYTES)
+    store64(buf + cap, cap)
+    if import_call("GetLogicalProcessorInformationEx", 0, buf, buf + cap, 0) == 0
+        return 0
+    len := load64(buf + cap).bit_and(4294967295)
+    mut n := 0
+    mut off := 0
+    while off + 8 <= len
+        size := load64(buf + off + 4).bit_and(4294967295)
+        if size < 8
+            break
+        if load64(buf + off).bit_and(4294967295) == 0
+            n += 1
+        off += size
+    n

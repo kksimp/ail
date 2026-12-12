@@ -201,7 +201,9 @@ fn main()
 **native.build.5** — `ail build` keeps the executables it makes, under a
 SHA-256 key of everything that decides their bytes: the path as given, the
 target, the `.ail` sources of the backend and of the program's directory tree
-(a tree over 4,000 files or 32 MB is not cached), the `AIL_*` environment
+(only directories a module can be in, named by an identifier, are walked, so
+`.git` or `build-output` is not; a tree over 4,000 files or 32 MB of source is
+not cached), the `AIL_*` environment
 variables the compiler reads while it builds (`AIL_OPT_OFF`, `AIL_ACCEL`,
 `AIL_VEC4_PROBE` and the like), and the build of `ail` itself. Building again with the same key writes the stored bytes to OUT and
 runs nothing else; the check of native.build.3 still runs first. A build
@@ -1780,6 +1782,30 @@ fn main()
     for i in 0..10
         v := V.Num(i.to_float())
         total += weight(v)
+    print(total)
+```
+
+**native.alloc.1** — A heap allocation of a small constant size (a struct,
+tuple or enum object of at most 56 bytes, a list made with room for 1 to 29
+elements) may take its block from the running thread's allocation cache in the
+caller's own code, falling back to the runtime call when the cache has none
+ready or the runtime's fast path would not serve (one thread, a limit check
+due, Windows). The block, its header, its contents and the collector's
+accounting are those the runtime call gives: nothing observable changes. A
+`--gc low-pause` build keeps the call, so its store barriers are unchanged.
+`AIL_OPT_OFF=allocfast` turns it off. *(ADR 1559)*
+
+```ail rules=native.alloc.1
+struct P
+    x int
+    y int
+
+fn main()
+    mut total := 0
+    for i in 0..1000
+        xs := [i, 2]
+        p := P(x: xs[0], y: xs.len())
+        total += p.x + p.y
     print(total)
 ```
 

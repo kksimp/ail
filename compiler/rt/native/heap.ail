@@ -335,7 +335,7 @@ fn heap_pages_try(np int, tried int, zero int) int
             zero_words(p, np * PAGE)
         return p
     if sw_top != 0 and tried < 2
-        if hs(H_GCMODE) != 0
+        if hs(H_GCMODE) == 1
             # A low-pause build sweeps a few batches and then grows: a long
             # sweep here would be a pause, and its paced sweep (gc_inc.ail) ends
             # by half the goal, which bounds the growth.
@@ -378,7 +378,7 @@ fn heap_pages_try(np int, tried int, zero int) int
 fn heap_account(bytes int)
     budget_charge(bytes)
     mut a := hs(H_ALLOCD) + bytes
-    if hs(H_GCMODE) != 0
+    if hs(H_GCMODE) == 1
         # The low-pause collector marks in steps paid by allocation (gc_inc.ail).
         hset(H_ALLOCD, a)
         gc_inc_account(bytes, a)
@@ -684,7 +684,7 @@ fn alloc_locked_in(n int, kind int, zero int, leaf int) int
     heap_account(csz)
     mut b := hs(H_HEADS + idx)
     if b != 0
-        hset(H_HEADS + idx, load64(b + 8))
+        fl_pop(idx, b)
         if zero != 0
             zero_words(b + 8, csz - 8)
     else
@@ -693,7 +693,7 @@ fn alloc_locked_in(n int, kind int, zero int, leaf int) int
             if hs(H_SWTOP) != 0 and gc_lazy_fill(idx)
                 # The pages the last sweep owed gave this class free blocks.
                 b = hs(H_HEADS + idx)
-                hset(H_HEADS + idx, load64(b + 8))
+                fl_pop(idx, b)
                 if zero != 0
                     zero_words(b + 8, csz - 8)
                 store64(b, kind + n * 65536)
@@ -785,6 +785,10 @@ fn tb_init()
         fail(1, 0, 0)
     hset(H_TBLK, t)
     hset(H_FASTLIM, 0)
+    # The single-thread fast path took blocks from the shared lists without
+    # keeping their batches: cut each list into batches afresh.
+    for idx in 1..56
+        fl_cut(idx, hs(H_HEADS + idx), 0)
 
 ## A small object from this thread's cache, refilled first when the class has
 ## nothing ready; the caller holds the allocation lock.
@@ -860,8 +864,16 @@ fn tb_ready(s int, csz int) bool
 fn tb_refill(m int, s int, idx int, csz int)
     g := m + 8 * idx
     head := load64(g + 8 * H_HEADS)
+    if head != 0 and fl_batched(idx)
+        # The first batch, as a whole, with no walk (`fl_tag`).
+        last := load64(head + 16)
+        store64(g + 8 * H_HEADS, load64(last + 8))
+        store64(last + 8, 0)
+        store64(s + 8 * H_HEADS, head)
+        heap_account(load64(head + 24) * csz)
+        return
     if head != 0
-        want := if csz <= 256 then TB_TAKE / csz else (TB_TAKE_MID / csz).max(TB_TAKE_MIN)
+        want := fl_want(csz)
         mut last := head
         mut next := load64(head + 8)
         mut k := 1
@@ -909,6 +921,56 @@ fn tb_refill(m int, s int, idx int, csz int)
     store64(s + 8 * H_BUMP, b)
     store64(s + 8 * H_BEND, b + PAGE / csz * csz)
     heap_account(PAGE / csz * csz)
+
+## The blocks a refill of a class of `csz` bytes takes from a free list it walks.
+fn fl_want(csz int) int
+    if csz <= 256 then TB_TAKE / csz else (TB_TAKE_MID / csz).max(TB_TAKE_MIN)
+
+## Free-list batches (#2428): the shared free list of a class whose blocks have
+## room for two more words (32 bytes or more) is a chain of batches of at most
+## `fl_want` blocks. A batch's first block holds the batch's last block in its
+## third word and its block count in its fourth, so a thread's refill
+## (`tb_refill`) takes one batch under the allocation lock with no walk over
+## blocks that are not in the cache. The sweep cuts each page's free blocks into
+## batches while they are still in the cache (`gc_sweep_keep`); every other
+## change to a shared list takes or adds whole batches, or keeps them (`fl_pop`).
+## Free blocks' other words are unspecified (`alloc_raw`).
+fn fl_batched(idx int) bool
+    idx > 0 and class_size(idx) >= 32
+
+## Mark `head` as the first block of a batch of `n` blocks ending at `last`.
+fn fl_tag(idx int, head int, last int, n int)
+    if fl_batched(idx)
+        store64(head + 16, last)
+        store64(head + 24, n)
+
+## Cut the chain of class `idx`'s free blocks from `head` into batches: up to
+## and including block `end`, or to the end of the chain when `end` is 0.
+fn fl_cut(idx int, head int, end int)
+    if not fl_batched(idx)
+        return
+    want := fl_want(class_size(idx))
+    mut b := head
+    while b != 0
+        mut last := b
+        mut k := 1
+        while k < want and last != end and load64(last + 8) != 0
+            last = load64(last + 8)
+            k += 1
+        fl_tag(idx, b, last, k)
+        if last == end
+            return
+        b = load64(last + 8)
+
+## Take block `b`, the head of class `idx`'s shared free list, off the list; when
+## it starts a batch of more than one block, the next block starts the rest.
+fn fl_pop(idx int, b int)
+    nb := load64(b + 8)
+    hset(H_HEADS + idx, nb)
+    if fl_batched(idx) and nb != 0
+        n := load64(b + 24)
+        if n > 1
+            fl_tag(idx, nb, load64(b + 16), n - 1)
 
 ## Before a collection marks (the world is stopped): every cache's blocks go
 ## back to the heap. A block not yet handed out from a cache's page may hold

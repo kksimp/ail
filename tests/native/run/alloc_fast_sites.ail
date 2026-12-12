@@ -1,0 +1,128 @@
+# native.alloc.1: small constant-size allocations in loops take the thread cache in the caller's
+# code (ADR 1559). Structs of one to seven words, enum variants, and list literals of 1 to 30
+# elements (scalar and pointer elements) are made, some kept past many collections, on one thread
+# and then inside `par for` workers; every kept value is checked afterwards.
+struct P1
+    a int
+
+struct P3
+    a int
+    b str
+    c int
+
+struct P7
+    a int
+    b int
+    c int
+    d int
+    e int
+    f int
+    g int
+
+enum Shape
+    Dot(x int)
+    Box(w int, h int)
+    Nil
+
+fn area(s Shape) int
+    match s
+        Dot(x) => x
+        Box(w, h) => w * h
+        Nil => 0
+
+fn churn(seed int, n int) int
+    mut kept := List[P3]()
+    mut lists := List[List[int]]()
+    mut names := List[List[str]]()
+    mut total := 0
+    for i in 0..n
+        p := P1(a: i + seed)
+        q := P7(a: i, b: i + 1, c: i + 2, d: i + 3, e: i + 4, f: i + 5, g: i + 6)
+        s := if i % 3 == 0 then Shape.Dot(x: i) else if i % 3 == 1 then Shape.Box(
+            w: 2,
+            h: i,
+        ) else Shape.Nil
+        xs := [i, i + 1]
+        ys := [
+            i,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+        ]
+        zs := [
+            i,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+        ]
+        total += p.a - seed + q.g - q.a + area(s) + xs[1] + ys[28] + zs[29] + ys.len() + zs.len()
+        if i % 97 == 0
+            kept.push(P3(a: i, b: "k{i}", c: -i))
+            lists.push([i, i * 2, i * 3])
+            names.push(["n{i}", "m{i}"])
+    for k in 0..kept.len()
+        e := kept[k]
+        if e.a != k * 97 or e.b != "k{k * 97}" or e.c != -k * 97
+            return -1
+        if lists[k][2] != k * 97 * 3 or names[k][1] != "m{k * 97}"
+            return -2
+    total
+
+fn main()
+    print(churn(0, 1000000))
+    mut sums := [0 for _ in 0..8]
+    par for w in 0..8
+        sums[w] = churn(w, 200000)
+    for w in 0..8
+        print("{w}: {sums[w]}")

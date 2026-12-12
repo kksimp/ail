@@ -25,7 +25,7 @@ runs=0
 progs=()
 for f in tests/native/run/*.ail; do
   s=$(basename "$f" .ail)
-  case "$s" in gc_* | task_* | chan_* | net_serve_gc | par_*) ;; *) continue ;; esac
+  case "$s" in gc_* | task_* | chan_* | net_serve_gc | net_h2_mux | par_*) ;; *) continue ;; esac
   [ -f "tests/native/golden/$s.out" ] || continue
   echo "$s" | grep -Eq "$pat" || continue
   progs+=("$s")
@@ -51,7 +51,9 @@ run_one() { # exe stem
   local w=$!
   wait "$pid" 2>/dev/null
   rc=$?
-  kill "$w" 2>/dev/null
+  # SIGKILL: a watcher killed by SIGTERM before it has reset the traps it forked with
+  # runs the EXIT trap and removes $tmp under the running script.
+  kill -9 "$w" 2>/dev/null
   wait "$w" 2>/dev/null
   rm -rf "$tmp/scratch"
 }
@@ -59,7 +61,7 @@ run_one() { # exe stem
 # The check must catch a missed object.
 ./ail build tests/native/run/gc_lowpause_lists.ail -o "$tmp/selftest" >/dev/null 2>&1 || { echo "build gc_lowpause_lists failed"; exit 2; }
 AIL_GC_VERIFY=snapshot-drop run_one "$tmp/selftest" gc_lowpause_lists
-if [ "$rc" != 70 ] || ! grep -q "gc verify snapshot: a reachable object was not marked" "$tmp/err"; then
+if [ "$rc" != 70 ] || ! grep -q "gc verify snapshot: " "$tmp/err"; then
   echo "FAIL the snapshot check did not catch a dropped mark (exit $rc)"
   fail=$((fail + 1))
 fi

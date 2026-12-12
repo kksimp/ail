@@ -11,14 +11,16 @@
 ## The runtime global caching `dotprod_ok` (ADR 1347): 0 not asked yet, 1 the CPU has the dot product instructions, 2 it
 ## has not, 3 x86-64 with AVX512-VNNI only, 4 ARM64 with the dot product and `smmla` too (ADR 1365). Threads that ask at the same time store the same value.
 ## 8 is added where the environment has `AIL_ROWS4=0` (`rows4_ok` is then false: a switch for timing the fused `rows_u4i8`
-## kernels against the two-step path, rt/native/rows.ail); `dp_level` is the value without it.
+## kernels against the two-step path, rt/native/rows.ail); `dp_level` is the value without it. Bits 4 and 5 belong to
+## `sha_hw_on` (hash_sha_hw.ail) and bits 6 and 7 to `aes_hw_on` (tls_aes_hw.ail): the dot product answer is the low
+## four bits, and each side keeps the others' bits.
 DOTPROD_OK := 72
 
 ## True when the dot product kernels may run. `dotprod_ok` (bmq.ail) walks the process's auxiliary vector on Linux, so
 ## the answer is kept in a global slot: a row of `sums_q4_0` is worth less time than that walk.
 fn dp_ok() bool
     p := global(DOTPROD_OK)
-    mut v := load64(p)
+    mut v := load64(p).bit_and(15)
     if v == 0
         mut ok := 0
         if target() == 0 or target() == 3
@@ -38,7 +40,7 @@ fn dp_ok() bool
         r := env_raw("AIL_ROWS4")
         if str_addr(r) != 0 and load64(str_addr(r)) == 1 and load8(str_addr(r) + 16) == 48
             v += 8
-        store64(p, v)
+        store64(p, v.bit_or(load64(p).bit_and(-16)))
     v = v & 7
     v == 1 or v == 3 or v == 4
 
@@ -49,7 +51,7 @@ fn dp_level() int
 ## False where the environment has `AIL_ROWS4=0` (asks `dp_ok` first so that the slot is filled).
 fn rows4_on() bool
     dp_ok()
-    load64(global(DOTPROD_OK)) < 8
+    load64(global(DOTPROD_OK)).bit_and(8) == 0
 
 ## True on ARM64 when the CPU also has the 8-bit integer matrix multiply (`smmla`, FEAT_I8MM): `DOTPROD_OK` is 4 (ADR 1365).
 fn mm_ok() bool
@@ -223,7 +225,7 @@ fn x86_dp() bool
 fn dp_slot() int
     p := global(DOTPROD_OK)
     v := load64(p)
-    if v == 0
+    if v.bit_and(15) == 0
         dp_ok()
         return load64(p) & 7
     v & 7

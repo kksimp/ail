@@ -1,0 +1,109 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `net.wait_readable(conns, ms)` (std.net.119): wait until one of several
+## connections has something to read, so one task can serve a connection and
+## the tunnels it carries (HTTP/2 and HTTP/3 extended CONNECT) without a
+## thread per direction. Bytes already in a connection's buffer, or TLS
+## plaintext already decrypted, count as ready without a poll.
+
+## The index in `conns` (a `List[Conn]`) of the first connection that has
+## bytes to read or has reached its end; -1 when none has after `ms`
+## milliseconds (0 polls once without waiting); 0 after a failure.
+fn net_wait_readable(conns List[int], ms int, at str) int
+    xs := list_addr(conns)
+    n := load64(xs)
+    if n == 0
+        return net_fail("", "other", "`wait_readable` needs at least one connection", at)
+    if n > 1024
+        return net_fail("", "other", "`wait_readable` takes at most 1024 connections, not {n}", at)
+    objs := alloc_raw(8 * n, KIND_BYTES)
+    for i in 0..n
+        o := net_obj(load64(load64(load64(xs + 16) + 8 * i)))
+        if o == 0
+            return net_closed("connection", at)
+        store64(objs + 8 * i, o)
+    # What a connection already holds is ready now.
+    for i in 0..n
+        if nw_held(load64(objs + 8 * i))
+            return i
+    pf := alloc_z(8 * n, KIND_BYTES, 1)
+    for i in 0..n
+        fd := load64(load64(objs + 8 * i) + NET_FD)
+        store64(pf + 8 * i, fd.bit_and(4294967295).bit_or(4294967296))
+    r := nw_poll(pf, n, if ms < 0 then 0 else ms)
+    if r < 0
+        return net_io_fail(load64(objs), r, at)
+    if r == 0
+        return -1
+    # Readable, error, hang-up or invalid (1, 8, 16, 32) in the revents at bit 48.
+    for i in 0..n
+        if load64(pf + 8 * i).shr(48).bit_and(57) != 0
+            return i
+    -1
+
+## Whether `o` holds unread bytes (its buffer, or TLS plaintext) or has seen
+## the end of its stream.
+fn nw_held(o int) bool
+    if load64(o + NET_POS) < load64(o + NET_LEN)
+        return true
+    if load64(o + NET_FLAGS).bit_and(NET_EOF) != 0
+        return true
+    st := load64(o + NET_TLS)
+    if st == 0
+        return false
+    if load64(st + TS_CLOSED) != 0 or tsd_held(o)
+        return true
+    load64(st + TS_PPOS) < load64(st + TS_PLEN) and load64(st + TS_TYPE) == 23
+
+## `poll` over the `n` descriptors at `pf` for up to `ms`: the count ready, 0 on
+## timeout, or a negative `errno`. A task parks instead where it can (as
+## `nr_poll2_once`, conc.task.13).
+fn nw_poll(pf int, n int, ms int) int
+    if det_on() and ms > 0
+        # A deterministic schedule: poll without waiting and let the others run.
+        deadline := time_mono_ms() + ms
+        while true
+            r := nw_poll_once(pf, n, 0)
+            if r != 0
+                return r
+            if time_mono_ms() >= deadline
+                return 0
+            if det_relax()
+                continue
+            r2 := nw_poll_once(pf, n, 1)
+            if r2 != 0
+                return r2
+        return 0
+    nw_poll_once(pf, n, ms)
+
+fn nw_poll_once(pf int, n int, ms int) int
+    multi := ms != 0 and load64(global(MULTI)) != 0 and worker_index() >= 0
+    if multi
+        pr := park_poll(pf, n, ms)
+        if pr != PARK_NO
+            return pr
+        wait_enter()
+    mut r := 0
+    if target() == 3
+        r = wnet_poll(pf, n, ms)
+    else
+        ts := alloc_raw(16, KIND_BYTES)
+        park := net_park_wait(ms)
+        while true
+            mut ps := 0
+            if park
+                ps = blocked_enter()
+            if target() == 1
+                store64(ts, ms / 1000)
+                store64(ts + 8, ms % 1000 * 1000000)
+                r = syscall(73, pf, n, ts, 0, 0, 0)
+            else
+                r = syscall(if target() == 2 then 230 else 7, pf, n, ms, 0, 0, 0)
+            if park
+                blocked_leave(ps)
+            if r != -4
+                break
+    if multi
+        wait_leave()
+    r

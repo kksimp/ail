@@ -165,7 +165,9 @@ Nothing a program observes changes. *(ADR 0562, ADR 1413)*
 the last one exceed the heap goal: the live bytes after it, and at least
 4 MiB, so the heap peaks near twice the live data. While collecting takes
 more than about 6% of recent run time the goal widens, to at most three times
-the live bytes and 32 MiB, and it narrows again when the share falls. On a
+the live bytes and 32 MiB, and it narrows again when the share falls. With
+threads a collection's pause counts once for every thread of the pool it
+holds, and the 32 MiB becomes 32 MiB times those threads, at most 256 MiB. On a
 heap under 48 MiB a widening is a trial: it is undone, and not tried again for
 a while, when the run time per allocated byte rose by more than 1% over the
 next few collections; the
@@ -379,6 +381,20 @@ fn main()
     print("{p == q} {p.title} {p.k}") # false t 12
 ```
 
+**mem.layout.5** — [definitional] A `Map` or `Set` that has never held an entry takes no entry array or index of its
+own: both are one shared block that is never written, and its first insert gives it its own. Nothing a program observes
+changes except its memory use and run time. *(ADR 1478)*
+
+```ail rules=mem.layout.5
+fn main()
+    mut seen := Set[str]()
+    mut ages := Map[str, int]()
+    print("{seen.len()} {ages.contains("ann")}")   # 0 false
+    seen.add("ann")
+    ages["ann"] = 31
+    print("{seen} {ages}")                          # {"ann"} {"ann": 31}
+```
+
 **mem.gc.9** — A program can trade memory for collections. `AIL_GC_GOAL_MB` is the least
 number of megabytes allocated between two collections, and `AIL_GC_GROWTH` is the growth
 in percent of the live bytes (the bytes allowed between collections are the live bytes
@@ -402,6 +418,50 @@ fn main()
     print(keep.len())                         # 1000
 ```
 
+**mem.layout.6** — [definitional] A struct field whose type is a struct of one to eight fields, each a number, a text
+or a `ref`, is kept in its parent's slots, not as a separate value. Nothing a program observes changes: a field read is
+a value that is copied when stored, writes through `mut` places reach only that parent, and copies, `==`, ordering,
+text, map keys and patterns see the same fields. *(ADR 1481)*
+
+```ail rules=mem.layout.6
+struct Pos
+    line int
+    col int
+
+struct Token
+    text str
+    at Pos
+
+fn main()
+    mut t := Token(text: "x", at: Pos(line: 3, col: 4))
+    u := t
+    p := t.at
+    t.at.line = 9
+    t.at = Pos(line: t.at.line, col: 1)
+    print("{t.at.line} {t.at.col} {u.at.line} {p.col}")   # 9 1 3 4
+    print(t == u)                                        # false
+```
+
+**mem.layout.7** — [definitional] A struct keeps a `List[T]` field's length, capacity and elements in its own slots,
+not in a separate list object. Nothing a program observes changes: a field read is a list that is copied when stored,
+and pushes, `mut` arguments, copies, `==`, ordering, text and map keys see the same list. *(ADR 1482)*
+
+```ail rules=mem.layout.7
+struct Node
+    id int
+    kids List[int]
+
+fn main()
+    mut a := Node(id: 1, kids: [])
+    a.kids.push(2)
+    b := a
+    a.kids.push(3)
+    ks := a.kids
+    a.kids = []
+    print("{a.kids} {b.kids} {ks}")   # [] [2] [2, 3]
+    print(a == Node(id: 1, kids: []))  # true
+```
+
 **mem.gc.10** — [definitional] The registers a thread publishes when it parks are the
 callee-saved registers its caller had when it called the parking routine, whichever
 registers the routine's own code uses. A value held only in such a register of a thread
@@ -409,8 +469,11 @@ parked at a loop's stop point, a lock wait or a task wait is therefore a root
 (`mem.gc.2`). *(ADR 1418, ADR 0599; kksimp/ail#1923)*
 
 **mem.gc.11** — A program that listens (`net.listen`, `http.run`) gets the low-pause
-collector, others the default one. `ail build --gc low-pause|default` and the `gc` key
-(`mod.pkg.13`) override it. Output does not change. *(ADR 1541)*
+collector, others the default one. Chosen this way, the low-pause collector starts when the
+first socket listens; until then the program runs the default one, so a command-line program
+with a server mode keeps the default collector on its other runs. `ail build --gc
+low-pause|default` and the `gc` key (`mod.pkg.13`) override the choice, and their low-pause
+starts with the program. Output does not change. *(ADR 1541)*
 
 ```ail rules=mem.gc.11
 fn main()

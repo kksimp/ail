@@ -1,0 +1,44 @@
+## std.jxl.7, std.jxl.8: splines and noise (18181-1 K.4, K.5). Each file in tests/data/jxl/feat/ was written by
+## tools/jxl/feature_fixtures.py: libjxl's encoder with photon noise, or a libjxl file with seeded splines written
+## into it; NAME.ref.jxl is libjxl's decode of it (its floating-point samples rounded), stored losslessly.
+## Every sample must be within 1 of libjxl's; the reference is never this code's output.
+
+fn compare(name str)
+    data := fs.read_bytes("tests/data/jxl/feat/{name}.jxl") else b""
+    want := fs.read_bytes("tests/data/jxl/feat/{name}.ref.jxl") else b""
+    a := jxl.decode_animation(data) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    b := jxl.decode_animation(want) else err
+        print("{name} reference: {err.kind.name()}: {err.why}")
+        return
+    if a.frames.len() != b.frames.len() or a.width != b.width or a.height != b.height
+        print("{name}: {a.width}x{a.height} {a.frames.len()} frames, want {b.width}x{b.height} {b.frames.len()}")
+        return
+    mut worst := 0
+    for k, fr in a.frames.enumerate()
+        p := fr.img.pixels
+        q := b.frames[k].img.pixels
+        mut i := 0
+        while i < p.len()
+            worst = worst.max((p[i].to_int() - q[i].to_int()).abs())
+            i += 1
+    verdict := if worst <= 1 then "within 1" else "off by {worst}"
+    print("{name} {a.width}x{a.height} frames {a.frames.len()}: {verdict}")
+
+fn main()
+    for name in [
+        "spline",
+        "spline_qa",
+        "spline_qa2",
+        "spline_groups",
+        "spline_mod",
+        "spline_noise",
+        "noise",
+        "noise_groups",
+        "noise_grey",
+        "noise_mod",
+        "noise_ups",
+        "noise_anim",
+    ]
+        compare(name)

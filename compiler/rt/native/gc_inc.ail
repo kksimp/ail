@@ -91,7 +91,7 @@ fn gc_inc_marking() bool
 fn gc_inc_fastlim() int
     if load64(global(MULTI)) != 0 or hs(26) != 0 or hs(H_MARKING) != 0
         return 0
-    if hs(H_GCMODE) != 0 and hs(H_SWTOP) != 0 and hs(H_IPACE) < hs(H_THRESH)
+    if hs(H_GCMODE) == 1 and hs(H_SWTOP) != 0 and hs(H_IPACE) < hs(H_THRESH)
         return hs(H_IPACE)
     hs(H_THRESH)
 
@@ -100,7 +100,7 @@ fn gc_inc_fastlim() int
 ## After a sweep started (lazy or not) in a low-pause build: the first pacing
 ## step comes after `GI_PACE` bytes.
 fn gc_inc_after_sweep()
-    if hs(H_GCMODE) == 0
+    if hs(H_GCMODE) != 1
         return
     hset(H_IPACE, hs(H_ALLOCD) + GI_PACE)
     hset(H_FASTLIM, gc_inc_fastlim())
@@ -223,6 +223,9 @@ fn gc_inc_finish_stopped()
     while load64(gc_stack() + 16) != 0
         work += gc_inc_drain(1073741824)
     hset(H_IWLAST, work.max(GI_LIVE_MIN))
+    # `AIL_GC_VERIFY=snapshot`: no marked object may point to an unmarked one (gc_snapcheck.ail).
+    if hs(H_SNAPCHECK) != 0
+        gc_snapcheck(gc_regs(heap_state() + 8 * H_REGS))
     hset(H_MARKING, 0)
     hset(H_IOWED, 0)
     hset(H_FASTLIM, gc_inc_fastlim())
@@ -669,7 +672,7 @@ fn gc_inc_take_all()
 ## An idle worker before it sleeps (task.ail `worker_main`): while a mark
 ## runs and no task is queued (`head`, the pool's queue word), mark one slice
 ## on this thread's stack, or, with no work left, end the mark when no thread
-## has any, else wait 1 ms for the allocating threads to share theirs. It
+## has any, else wait for the threads that hold some (`gc_inc_wait_others`). It
 ## parks when a stop is asked for, keeping its stack, which the finish takes.
 ## One step at a time: the worker loop between steps resumes a parked task
 ## that may go on (park.ail), which a mark no allocation pays for must not
@@ -687,5 +690,33 @@ fn gc_inc_help(head int) bool
         if gc_inc_idle()
             gc_inc_end()
         else
-            futex_wait_timed(heap_state() + 8 * H_MARKING, 1, 1)
+            gc_inc_wait_others()
     true
+
+## The only mark work left is on other threads' stacks, which only their
+## owners take: wait 1 ms for them to share it. A thread keeps its entries
+## while it blocks (a server waiting for a connection, a sleep), so the mark
+## could wait for it for good while every idle worker wakes each millisecond
+## (kksimp/ail#2519). When no thread marked during the wait (`H_IWORK` the
+## same, the shared stack still empty), take the work (`gc_inc_share_all`).
+fn gc_inc_wait_others()
+    m := heap_state()
+    w := atomic_load(m + 8 * H_IWORK)
+    futex_wait_timed(m + 8 * H_MARKING, 1, 1)
+    if atomic_load(m + 8 * H_IWORK) == w and atomic_load(gc_stack() + 16) == 0
+        gc_inc_share_all()
+
+## A short stop that moves every thread's stack to the shared one, where the
+## idle workers take it; the marking itself stays outside the stop. Under the
+## allocation lock, as every stop.
+fn gc_inc_share_all()
+    lock(global(ALLOC_LOCK))
+    atomic_store(global(ALLOC_OWNER), thread_id())
+    if hs(H_MARKING) != 0
+        gc_stop_world()
+        hset(HG_T0, hg_now())
+        gc_inc_take_all()
+        hg_pause_part()
+        gc_start_world()
+    atomic_store(global(ALLOC_OWNER), 0)
+    unlock(global(ALLOC_LOCK))

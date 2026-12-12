@@ -1,0 +1,48 @@
+use std.env
+use std.fs
+use std.io
+use std.net
+
+## QUIC server handshakes on one listener (std.net.125-127), driven over
+## standard input: `new ALLOW DATAHEX` starts a handshake (ALLOW 1 lets early
+## data in; DATAHEX, or `-`, is the ticket data), `LEVEL HEX` lines feed the
+## client's CRYPTO bytes; `send LEVEL HEX`, `secret LEVEL r|w HEX` and the
+## results come out, then `ok`.
+fn main() !
+    a := env.args()
+    certs := [net.TlsCert(cert: fs.read_text(a[0])?, key: fs.read_text(a[1])?)]
+    l := net.listen_tls_certs("127.0.0.1:0", certs, ["http/1.1"])?
+    mut q := net.quic_tls(l, ["h3"], b"")?
+    mut seen := List[str]()
+    while true
+        line := io.read_line() else break
+        parts := line.split(" ")
+        if parts[0] == "new"
+            q.close()
+            q = net.quic_tls(l, ["h3"], bytes.from_hex("0104800075300304800005") else b"")?
+            q.allow_early_data(parts[1] == "1")?
+            if parts[2] != "-"
+                q.set_ticket_data(bytes.from_hex(parts[2]) else b"")?
+            seen = List[str]()
+            print("ok")
+            continue
+        q.feed(parts[0].to_int() else 0, bytes.from_hex(parts[1]) else b"") else err
+            print("error {q.alert()} {err.message}")
+            print("ok")
+            continue
+        for level in [0, 1, 2, 3]
+            out := q.take(level)
+            if out.len() > 0
+                print("send {level} {out.hex()}")
+            for w in [false, true]
+                s := q.secret(level, w)
+                key := "{level}{w}"
+                if s.len() > 0 and not seen.contains(key)
+                    seen.push(key)
+                    print("secret {level} {if w then "w" else "r"} {s.hex()}")
+        if q.done() and not seen.contains("done")
+            seen.push("done")
+            print("done resumed={q.resumed()} early={q.early()} data={q.ticket_data().hex()}")
+        print("ok")
+    q.close()
+    l.close()

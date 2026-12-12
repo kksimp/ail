@@ -1318,3 +1318,19 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1544](1544-env-set.md) | `env.set(name, value)` and `env.unset(name)`: a program changes its own environment, so a configuration file can drive `std.log` (std.env.7-8) *(delegated)* | Accepted | 2026-12-07 |
 | [1546](1546-jpeg-xl-decoder.md) | A JPEG XL decoder for `std.image`, written from the format description; modular frames first *(delegated)* | Accepted | 2026-12-07 |
 | [1548](1548-pool-workers-stay-awake.md) | Pool workers stay awake between back-to-back parallel regions: a lost race looks again, a running region counts, a wake only past the spinners, `LOCK_LOOKS` 2048 *(delegated)* | Accepted | 2026-12-07 |
+| [1478](1478-empty-tables-allocate-on-first-insert.md) | Native maps: an empty `Map` or `Set` points its arrays at one shared zero block and makes them at the first insert (mem.layout.5) *(delegated)* | Accepted | 2026-12-03 |
+| [1481](1481-small-struct-fields-in-place.md) | A small struct field is stored in its parent struct's slots (mem.layout.6) *(delegated)* | Accepted | 2026-12-03 |
+| [1482](1482-list-fields-in-place.md) | A struct's list field keeps its header words in the struct (mem.layout.7) *(delegated)* | Accepted | 2026-12-03 |
+| [1549](1549-park-repoll-before-sleep.md) | A task alone on its worker polls its descriptors again for up to 25 us before it parks *(delegated)* | Accepted | 2026-12-07 |
+| [1550](1550-http2-extended-connect.md) | HTTP/2 extended CONNECT and tunnel streams; `net.wait_readable` (std.net.119, std.net.http2.17-18) *(delegated)* | Accepted | 2026-12-07 |
+| [1551](1551-http2-parallel-handlers.md) | HTTP/2 stream handlers in tasks of their own: `ServeOpts.parallel`, one reader task, requests and replies over channels (std.net.http2.19) *(delegated)* | Accepted | 2026-12-07 |
+| [1552](1552-gpu-prefill-attention-split.md) | A prefill batch's attention past position 2048 in the decode step's split shape, `nc` parts a head, trees too (std.gpu.51, std.gpu.55) *(delegated)* | Accepted | 2026-12-07 |
+| [1553](1553-deferred-tls-handshake.md) | Deferred server TLS handshakes: TLS after a PROXY protocol header (std.net.120-121) *(delegated)* | Accepted | 2026-12-09 |
+| [1554](1554-quic-tls-client.md) | The QUIC TLS client handshake: `net.quic_tls_client` (std.net.122-124) *(delegated)* | Accepted | 2026-12-09 |
+| [1555](1555-quic-session-tickets-and-0rtt.md) | QUIC session tickets and 0-RTT on `net.QuicTls`, single-use tickets for early data (std.net.125-127) *(delegated)* | Accepted | 2026-12-09 |
+| [1556](1556-dot-f32-bf16-bytes.md) | `xs.dot_f32_le(b)` and `xs.dot_bf16_le(b)`: `dot` against single and bfloat16 numbers in `bytes`, read in place (type.bytes.63-64) *(delegated)* | Accepted | 2026-12-09 |
+| [1560](1560-gc-pause-counts-held-threads.md) | Runtime: a collection's pause counts once for each pool thread it holds in the heap goal's share, and a pool's floor may widen to 32 MiB times its threads (at most 256 MiB) *(delegated)* | Accepted | 2026-12-10 |
+| [1557](1557-jxl-oxide-may-be-ported.md) | JPEG XL: jxl-oxide may be read and ported for splines, noise, PQ and the `jbrd` JPEG rebuild; libjxl stays the oracle (std.jxl.11) | Accepted | 2026-12-10 |
+| [1559](1559-inline-allocation-fast-path.md) | Small constant-size allocations in loops take the allocation cache in the caller's code, falling back to the runtime call (native.alloc.1) *(delegated)* | Accepted | 2026-12-10 |
+| [1561](1561-no-young-generation.md) | Native: no young generation on the non-moving collector; a sticky-mark-bit prototype was slower on every program measured and needed an insertion barrier at every pointer store (#1974) *(delegated)* | Accepted | 2026-12-10 |
+| [1562](1562-fold-target-at-code-generation.md) | Native: `target()` is folded to the build target's code before code generation, dropping the other systems' runtime arms (#1974) *(delegated)* | Accepted | 2026-12-10 |

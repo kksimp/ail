@@ -139,7 +139,10 @@ indexed, Huffman-coded strings, dynamic table size updates up to 4096) and
 keeps the table for the next block of the same connection. `Field` has `name
 str` and `value str`. A bad index, integer, string or Huffman code (padding
 over 7 bits, or the EOS symbol) fails with kind `Protocol`, whose message
-starts `HPACK: `. *(ADR 1285)*
+starts `HPACK: `. So does a block whose fields decode to more than 65536 bytes,
+counting each field's name and value and 32 more (RFC 7541 4.1): the
+SETTINGS_MAX_HEADER_LIST_SIZE the server announces, without which a small
+block of indexed fields could name megabytes. *(ADR 1285)*
 
 **std.net.http2.11** — `encode(fields List[Field]) bytes` is the header block
 of `fields` in order: a field equal to a static table entry is that entry's
@@ -201,7 +204,7 @@ was reset or finished. *(ADR 1285)*
 **std.net.http2.14** — When `handler` returns, a stream it responded on and
 did not finish is finished with no trailers, and one it never responded on is
 answered `500` with a plain-text body. A handler that traps traps the
-connection's task. A gRPC method is a handler that reads messages with `read`,
+connection's task (in parallel mode, only its stream: `std.net.http2.19`). A gRPC method is a handler that reads messages with `read`,
 answers with `respond(200, {"content-type": "application/grpc"})`, `write` and
 `finish({"grpc-status": "0"})`. *(ADR 1285)*
 
@@ -222,6 +225,82 @@ are its header fields, pseudo-headers first, and `body` its body.
 put in force without an acknowledgement, since the `101` is one. The
 client's preface follows, in `early` or on `conn`; the other streams are
 served as by `serve_streams`.
+
+**std.net.http2.17** — `serve_streams_with(conn net.Conn, opts ServeOpts,
+handler fn(Stream)) ! H2Error` is `serve_streams_after` with `opts.early`
+as `early`, and `serve_streams_upgraded_with(conn, opts, fields, body,
+settings, handler)` is `serve_streams_upgraded` the same way. `ServeOpts`
+has `early bytes` (default empty) and `extended_connect bool` (default
+false). With `extended_connect` the server's SETTINGS carry
+`SETTINGS_ENABLE_CONNECT_PROTOCOL` = 1 and a request may have `:protocol`
+(RFC 8441 4): only with `:method` CONNECT, and then with `:scheme`, `:path`
+and `:authority`; any other `:protocol` request is malformed
+(`std.net.http2.3`). `s.protocol str` is the request's `:protocol`, `""`
+when it has none. *(ADR 1550)*
+
+**std.net.http2.18** — `s.tunnel(conn net.Conn, idle_ms int, done fn(int,
+int)) ! H2Error`, after `respond`, carries the stream to `conn` and returns;
+the stream stays open when the handler returns. From then on, whenever the
+connection's task would read from the client it waits on the client and on
+every tunnel's connection together (`std.net.119`): the client's DATA on the
+stream is written to `conn` (with the body that arrived before `tunnel`),
+and what `conn` sends goes to the client as DATA within the send windows
+(a tunnel whose window is shut reads nothing until it opens). The client's
+END_STREAM ends only what goes to `conn`. The tunnel ends with END_STREAM
+when `conn` reaches its end and its bytes are sent, or when nothing moves
+either way for `idle_ms`; with RST_STREAM `CANCEL` when a write to `conn`
+fails; when the client resets the stream; and with the connection. Then
+`conn` is closed and `done(up, down)` runs in the connection's task with the
+bytes that went to `conn` and to the client. While a handler runs, the
+tunnels move only when it waits on the client. It fails with kind `Usage`
+before `respond`, on a stream that is already a tunnel, or for `idle_ms`
+below 1. *(ADR 1550)*
+
+**std.net.http2.19** — With `ServeOpts.parallel` (default false),
+`serve_streams_with` and `serve_streams_upgraded_with` run each stream's
+handler in a task of its own as soon as its headers arrive, so a handler that
+waits (on a backend, a long body or a long response) holds up only its own
+stream. The connection's task alone handles the client's frames and writes
+frames; a reader task reads the connection beside it, the one case where a
+`Conn` is read in one task and written in another (TLS records are sealed
+under the write lock, ADR 1342). The `Stream` methods behave as in
+`std.net.http2.12`-`13` and wait in the handler's task: `read` until body or
+the end arrives, `write` until the send windows have let all of `data` out.
+A connection's streams take turns frame by frame. When the client goes away
+or breaks the protocol, every waiting and later call fails with kind
+`Closed`, and the call returns once every handler has returned. A handler
+that traps ends only its stream: answered `500` if it had not responded, else
+RST_STREAM `INTERNAL_ERROR`. A stream counts toward MAX_CONCURRENT_STREAMS
+while it is open (RFC 9113 5.1.2), until its END_STREAM is sent or it is
+reset, as in `std.net.http2.3`; at most 100 handlers run at once, and a new
+stream's handler waits for one to return. `tunnel` (`std.net.http2.18`) carries the stream in
+the handler's task and a second task of its own, and returns when the tunnel
+ends, after `done`. The connection ends, with GOAWAY, after
+`ServeOpts.idle_ms` (default 30000) with nothing from the client and no
+handler running, instead of the connection's timeout. *(ADR 1551, amendment 2026-12-09)*
+
+```ail norun rules=std.net.http2.17,std.net.http2.18
+use std.net.http2
+
+fn on_stream(s http2.Stream)
+    if s.protocol != "websocket"
+        s.respond(404, Map[str, str]()) else err
+            return
+        return
+    backend := net.connect("127.0.0.1", 9000) else err
+        s.respond(502, Map[str, str]()) else e2
+            return
+        return
+    s.respond(200, Map[str, str]()) else err
+        return
+    s.tunnel(backend, 60000, |up, down| print("{up} up, {down} down")) else err
+        return
+
+fn main() !
+    l := net.listen("127.0.0.1:8080")?
+    conn := l.accept()?
+    http2.serve_streams_with(conn, http2.ServeOpts(extended_connect: true), on_stream)?
+```
 
 ```ail norun rules=std.net.http2.12,std.net.http2.13,std.net.http2.14
 use std.net.http2
@@ -250,4 +329,11 @@ The tests are `tests/native/run/net_http2.ail` (an h2c client over
 protocol error, `505` for HTTP/1.1, `l.close()`) and
 `tests/native/run/net_http2_hpack.ail` (RFC 7541 C.3 and C.4, `encode`, bad
 blocks) and `tests/native/run/net_http2_streams.ail` (`serve_streams`: a body
-echoed frame by frame with trailers, a handler that never responds, a reset).
+echoed frame by frame with trailers, a handler that never responds, a reset)
+and `tests/native/run/net_http2_tunnel.ail` (extended CONNECT: a tunnel beside
+an ordinary stream, its end and its idle end, `:protocol` refused without
+`extended_connect`, `net.wait_readable`), and with `ServeOpts.parallel`
+`tests/native/run/net_http2_parallel.ail` (a stream that waits for a later
+one, echo with trailers, no response, a reset, a trap),
+`net_http2_parallel_tunnel.ail` (the tunnel run in parallel mode) and
+`net_http2_parallel_window.ail` (a write that waits for WINDOW_UPDATE).

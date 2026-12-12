@@ -1,0 +1,80 @@
+# Session tickets and early data on `net.QuicTls` (std.net.125-127): what a
+# fresh handshake reports, the server's ticket at level 3 after the handshake,
+# and the refusals. Resumption and 0-RTT with a real client are
+# tools/native-tls/quic-check.sh (aioquic).
+use std.net
+
+fn main() !
+    certs := [net.TlsCert(cert: a_pem(), key: a_key())]
+    l := net.listen_tls_certs("127.0.0.1:0", certs, ["http/1.1"])?
+    s := net.quic_tls(l, ["h3"], b"")?
+    s.allow_early_data(true)?
+    s.set_ticket_data(b"limits")?
+    print("fresh: resumed={s.resumed()} early={s.early()} data={s.ticket_data().len()} early secret={s.secret(1, false).len()}")
+    mut o := net.tls_options()
+    o.roots = ca_pem()
+    o.alpn = ["h3"]
+    c := net.quic_tls_client("a.test", o, b"")?
+    s.feed(0, c.take(0))?
+    c.feed(0, s.take(0))?
+    c.feed(2, s.take(2))?
+    s.feed(2, c.take(2))?
+    t := s.take(3)
+    print("done {s.done()} {c.done()}; ticket at level 3: type {t[0].to_int()}, early_data extension {t.find(b"\x00\x2a\x00\x04\xff\xff\xff\xff") != none}")
+    c.feed(3, t)?
+    print("client took the ticket; resumed={s.resumed()} early={s.early()}")
+    c.allow_early_data(true) else err
+        print("client allow_early_data: {err.kind}")
+    c.set_ticket_data(b"x") else err
+        print("client set_ticket_data: {err.kind}")
+    s.set_ticket_data("x".repeat(4097).to_bytes()) else err
+        print("4097 bytes: {err.kind}")
+    c.close()
+    s.close()
+    l.close()
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

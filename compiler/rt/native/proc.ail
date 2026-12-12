@@ -263,7 +263,7 @@ fn proc_launch(cmd str, args List[int], at str, st int, opts int) int
     err_w := load64(st + 16).shr(32)
     sta_r := load64(st + 24).bit_and(4294967295)
     sta_w := load64(st + 24).shr(32)
-    flush()
+    proc_flush()
     pid := if target() == 2 then import_call("_fork", 0, 0, 0, 0) else syscall(
         os_pick(56, 220, 0),
         17,
@@ -1053,3 +1053,11 @@ fn os_hostname() str
     if syscall(os_pick(63, 160, 0), buf, 0, 0, 0, 0, 0) < 0
         return ""
     os_str_from(buf + 65, os_c_len(buf + 65))
+
+## Flush the output buffer holding its lock (`out_lock`, as `print` does), for a flush that a task can reach while
+## another thread prints: before a child starts (so it doesn't inherit buffered output) and before standard input is
+## read. A bare `flush()` there races a `print` on the buffer's length and loses or repeats lines.
+fn proc_flush()
+    out_lock()
+    flush()
+    out_unlock()

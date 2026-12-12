@@ -53,6 +53,8 @@ struct Lower
     infer_errs Map[str, Ty]
     ## The type the next block's final expression should have (consumed by `lower_block`).
     tail_want Ty?
+    ## The arms of each value `if` or `match`, by function and join value, for copies made per arm (lower_armcopy.ail).
+    arm_tails Map[str, List[ArmTail]]
     ## Where the function's last expression begins: the trace line of an error it ends in.
     tail_pos ast.Pos
     ## The function being lowered can fail.
@@ -327,6 +329,7 @@ fn lower_unoptimized(
         fn_errs: {},
         infer_errs: {},
         tail_want: none,
+        arm_tails: {},
         tail_pos: ast.Pos(line: 1, col: 1),
         fails: false,
         sigs: {},
@@ -449,6 +452,7 @@ fn lower_unoptimized(
         l.declare_struct_fields(srcs[k].prog)
         l.declare_enums(srcs[k].prog)
         l.quiet_lazy(k, before)
+    l.inline_fields()
     for k in 0..srcs.len()
         l.enter_file(k)
         before := l.problems.len()
@@ -539,6 +543,7 @@ RT_ROOTS := [
     "rt.bytes_sum_u8",
     "rt.bytes_dot4h",
     "rt.gc_poll",
+    "rt.alloc_fast_roots",
 ]
 
 ## Lower the runtime functions the program reaches, and those they reach
@@ -1256,7 +1261,8 @@ fn Lower.fallback_jump(mut self, x ast.Expr, t Ty, join int, pos ast.Pos)
     if v.id < 0
         self.problem(expr_pos(x), "this expression has no value")
         return
-    self.jump(join, [self.convert(v, t, pos)])
+    # A place fallback is copied, as the result is a value of its own (own.val.1, #2152).
+    self.jump(join, [self.convert(Val(id: self.copy_if_place(x, v), ty: v.ty), t, pos)])
 
 ## The receiver of `s.to_int()` when `e` is that call.
 fn str_to_int_recv(e ast.Expr) ast.Expr?
@@ -1303,6 +1309,8 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
                 return
             if other := otherwise
                 self.lower_let_else(name, pos, value, other)
+                return
+            if not mutable and self.lend_let(name, value, pos)
                 return
             v := self.lower_value(value, none) else
                 # Reported; uses of the name stay quiet.
@@ -1360,9 +1368,11 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
 fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
-    if self.stolen(e)
+    if self.stolen(e) and not self.in_place_header(v.id)
         return v.id
-    if is_branchy(e) and place_tail(e, true)
+    if self.of_fresh_call(e, v.ty)
+        return v.id
+    if is_branchy(e) and place_tail(e, true) and not copy_arms(e, v, true)
         if v.ty.is_coll()
             return copy_coll(v)
         return if needs_copy(v.ty) then copy_value(v) else v.id
@@ -1380,7 +1390,7 @@ fn Lower.copy_if_borrowed(mut self, e ast.Expr, v Val) int
     if not needs_copy(v.ty)
         return v.id
     match e
-        Index(_, ix, _) => if is_range(ix) then v.id else copy_value(v)
+        Index(_, ix, _) => if is_range(ix) or of_fresh_call(e, v.ty) then v.id else copy_value(v)
         Member => copy_value(v)
         Name(n, _) =>
             local := self.tail_local
@@ -1392,8 +1402,12 @@ fn Lower.copy_if_borrowed(mut self, e ast.Expr, v Val) int
                     return v.id
                 return copy_value(v)
             if self.borrowed.contains(key) then copy_value(v) else v.id
-        If | Match => if place_tail(e, false) then copy_value(v) else v.id
-        _ => v.id
+        If | Match => if place_tail(e, false) and not copy_arms(
+            e,
+            v,
+            false,
+        ) then copy_value(v) else v.id
+        _ => if self.ret_aliases(e) then copy_value(v) else v.id
 
 ## Remember the local a block's tail expression `e` names, if it names one.
 fn Lower.note_tail_local(mut self, e ast.Expr)
@@ -1596,7 +1610,8 @@ fn Lower.lower_for(
             elem = e
             list = l.id
             copied = l.id != l0.id
-            if mutates(body, iter) and l.id == l0.id and not mutable and not self.fixed_place(iter)
+            shared := mutates(body, iter) or self.header_shared(l.id, body)
+            if shared and l.id == l0.id and not mutable and not self.fixed_place(iter)
                 list = self.copy_list(l)
                 copied = true
             lo = self.konst(0, Ty.Int)
@@ -1963,10 +1978,11 @@ fn Lower.lower_if(
         if bound != ""
             u := if failable then bval else unwrap(bval)
             self.declare(bound, u.ty, u.id)
+            self.note_bound_borrowed(bound, br.cond, failable)
         self.tail_want = if value and not rty.is_unknown() then rty else none
         v := self.lower_block(br.body, value)
         self.scopes.pop()
-        rty = self.arm_end(join, value, v, pos, rty)
+        rty = self.arm_end(join, value, v, pos, rty, br.body)
         self.cur = no
     if body := els
         self.scopes.push(Map[str, str]())
@@ -1976,7 +1992,7 @@ fn Lower.lower_if(
         self.tail_want = if value and not rty.is_unknown() then rty else none
         v := self.lower_block(body, value)
         self.scopes.pop()
-        rty = self.arm_end(join, value, v, pos, rty)
+        rty = self.arm_end(join, value, v, pos, rty, body)
     else
         self.jump(join, [])
     self.seal(join)
@@ -1992,7 +2008,15 @@ fn want_value(want Ty?) bool
     not w.is_unit()
 
 ## Finish an arm of an `if`; gives the `if`'s type as known so far.
-fn Lower.arm_end(mut self, join int, value bool, v Val?, pos ast.Pos, rty Ty) Ty
+fn Lower.arm_end(
+    mut self,
+    join int,
+    value bool,
+    v Val?,
+    pos ast.Pos,
+    rty Ty,
+    body List[ast.Stmt],
+) Ty
     if self.done()
         return rty
     if not value
@@ -2006,6 +2030,7 @@ fn Lower.arm_end(mut self, join int, value bool, v Val?, pos ast.Pos, rty Ty) Ty
     mut t := self.widen_arms(join, x, rty, pos)
     if t.is_unknown() or is_pending_opt(t)
         t = settle_arm_ty(t, x.ty)
+    self.note_arm_tail(join, body, t)
     self.jump(join, [self.convert(x, t, pos)])
     t
 
@@ -2354,8 +2379,8 @@ fn Lower.lower_method(
             return d
     if hs := self.hoist_touching_args(recv, args)
         return self.lower_method(recv, name, npos, hs, want)
-    if name == "dot_f16_le" and args.len() == 1
-        if d := self.hdot_call(recv, args[0], npos)
+    if is_hdot_name(name) and args.len() == 1
+        if d := self.hdot_call(recv, name, args[0], npos)
             return d
     if is_nn_name(name)
         if d := self.nn_call(recv, name, args, npos)
@@ -2416,7 +2441,7 @@ fn Lower.lower_method(
             return self.unsupported(npos, "this method call")
         mut arg_want := str_arg_want(r.ty, name)
         if e := r.ty.elem()
-            arg_want = if name == "push" then e else bytesint_want(name, e, vs.len())
+            arg_want = list_arg_want(r.ty, e, name, vs.len())
             if name == "join"
                 arg_want = Ty.Str
         vs.push(self.lower_value(a.value, if arg_want.is_unknown() then none else arg_want)?)

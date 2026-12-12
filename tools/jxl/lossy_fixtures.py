@@ -8,7 +8,8 @@ of it, stored losslessly, so tests/cases/std_jxl_lossy.ail compares std.image.jx
 libjxl's samples (to 1 level of 255, for float rounding). The pictures are seeded
 arrays chosen so the encoder uses its lossy tools: varied transforms (AFV, DCT2X2,
 identity, the rectangular and large DCTs), the restoration filters at 1, 2 and 3
-passes, alpha, grey, 16-bit linear samples, 2x upsampling, patches and animation.
+passes, alpha, grey, 16-bit linear samples, 2x upsampling, patches, animation, and the
+Display P3 and Rec.2020 primaries with the sRGB, BT.709 and linear transfers.
 ADR 1546.
 """
 import os, sys
@@ -64,7 +65,14 @@ def cases():
         ("ups2", rich(80, 96, 5), dict(distance=15.0, effort=7)),
         ("groups", rich(40, 300, 6), dict(distance=2.0, effort=5)),
         ("patches", text(100, 120, 7), dict(distance=1.0, effort=7)),
+        ("patches_alpha", np.dstack([text(100, 120, 7), ((np.mgrid[0:100, 0:120].sum(0) * 2) % 256).astype(np.uint8)]),
+         dict(distance=1.0, effort=7)),
         ("anim", np.stack([rich(48, 64, s) for s in (8, 9)]), dict(distance=1.0, effort=7)),
+        ("p3", rich(64, 80, 10), dict(distance=1.0, effort=7, primaries="P3")),
+        ("rec2020", rich(64, 80, 11), dict(distance=1.0, effort=7, primaries="BT2100")),
+        ("bt709", rich(64, 80, 12), dict(distance=1.0, effort=7, transfer="BT709")),
+        ("p3lin16", rich(64, 80, 13).astype(np.uint16) * 257,
+         dict(distance=1.0, effort=7, primaries="P3", transfer="LINEAR")),
     ]
 
 

@@ -36,18 +36,24 @@ fn main() !
     # Reads may end anywhere, so the head is gathered until it has 15 bytes.
     mut head := b""
     mut total := 0
+    mut failed := ""
     while true
-        s := c.read_bytes(65536)?
+        s := c.read_bytes(65536) else err
+            failed = "{err.kind}: {err.message}"
+            break
         if s.len() == 0
             break
         total += s.len()
         if head.len() < 15
             head = head + s[0..(if s.len() < 15 - head.len() then s.len() else 15 - head.len())]
-    print(head)
-    print(total)
     c.close()
     l.close()
+    # The server's own failure first: a client read that fails is only its echo.
     t.wait()?
+    if failed != ""
+        print("read failed after {total} bytes: {failed}")
+    print(head)
+    print(total)
     fs.remove(path)?
     fs.remove(big)?
     fs.remove(dir)?

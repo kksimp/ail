@@ -614,8 +614,39 @@ fn use_names(lines List[str]) List[UseMod]
         out.push(UseMod(name: name, path: segs.join("/")))
     out
 
-## The tests of the modules `lines` imports from directories under `dir`.
-fn module_tests(lines List[str], dir str) ModFiles
+## The module directories of the package at `base`, below `rel` (mod.use.1): each directory under it with a `.ail`
+## file, as a path like `a/b`. A hidden directory, another package (its own `ail.pkg`) and a directory of
+## programs (a file with `fn main`) are no module of this one, and nothing below them is looked at.
+fn package_modules(base str, rel str, depth int) List[str]
+    mut out := List[str]()
+    if depth > 8
+        return out
+    at := if rel.is_empty() then base else "{base}/{rel}"
+    for n in (fs.list_dir(at) else []).sorted()
+        if n.starts_with(".")
+            continue
+        sub := if rel.is_empty() then n else "{rel}/{n}"
+        m := fs.metadata("{base}/{sub}") else continue
+        if not m.is_dir or fs.exists("{base}/{sub}/ail.pkg")
+            continue
+        mut has_ail := false
+        mut has_main := false
+        for f in fs.list_dir("{base}/{sub}") else []
+            if f.ends_with(".ail")
+                has_ail = true
+                for l in (fs.read_text("{base}/{sub}/{f}") else "").lines()
+                    if l.starts_with("fn main(")
+                        has_main = true
+        if has_main
+            continue
+        if has_ail
+            out.push(sub)
+        out.extend(package_modules(base, sub, depth + 1))
+    out
+
+## The tests of the modules `lines` imports from directories under `dir`. With `whole`, a package directory
+## under test (test.run.1), every other module of the package too, after the imported ones, as `a.b`.
+fn module_tests(lines List[str], dir str, whole bool) ModFiles
     mut out := ModFiles(
         fixtures: Map[str, List[Fixture]](),
         tests: [],
@@ -631,7 +662,17 @@ fn module_tests(lines List[str], dir str) ModFiles
     for u in queue
         seen.add(u.path)
     mut qi := 0
-    while qi < queue.len()
+    mut swept := not whole
+    while qi < queue.len() or not swept
+        if qi == queue.len()
+            # Every module the package has that no import reached, in path order.
+            swept = true
+            for p in package_modules(base, "", 0)
+                if not seen.contains(p)
+                    seen.add(p)
+                    segs := p.split("/")
+                    queue.push(UseMod(name: segs[segs.len() - 1], path: p))
+            continue
         u := queue[qi]
         qi += 1
         direct := qi <= ndirect
@@ -667,6 +708,33 @@ fn module_tests(lines List[str], dir str) ModFiles
         if has_tests and not direct
             out.hidden.push("use {u.path.split("/").join(".")} as {via}")
     out
+
+## test.sandbox.1: the manifest the build of the tests uses in place of `pkg_dir/ail.pkg`, or none when that one
+## does. The runner's `main` reads its own arguments (`env.args`), and `env` is not limited in a test's run, so a
+## `caps` list on the `package` line that leaves `env` out gets it added; nothing else changes. The program
+## itself was checked against the real manifest first (`ail check`, test.run.1).
+fn test_manifest(pkg_dir str) str?
+    text := fs.read_text("{pkg_dir}/ail.pkg") else return none
+    mut lines := text.lines()
+    for i in 0..lines.len()
+        mut body := lines[i]
+        if body.contains("#")
+            body = body.slice(0, body.find("#") else body.len())
+        words := [w for w in body.trim().split(" ") if not w.is_empty()]
+        # mod.pkg.2, mod.pkg.10: the `package` line, after an `ail` line and comments when there are any.
+        if words.is_empty() or words[0] != "package"
+            continue
+        k := words.index_of("caps") else return none
+        if k + 1 >= words.len()
+            return none
+        list := words[k + 1]
+        for e in list.split(",")
+            if e == "all" or e == "env" or e.starts_with("env=")
+                return none
+        wider := if list == "none" then "env" else "{list},env"
+        lines[i] = lines[i].replace(" caps {list}", " caps {wider}")
+        return "{lines.join("\n")}\n"
+    none
 
 ## The function that runs test `t` with its fixtures (test.fixture.4): each is set up in the order
 ## listed, a setup that fails ends the test as `setup of fixture NAME: ...` with the ones already
@@ -3290,6 +3358,9 @@ ORACLE_MAX_FNS := 8
 ORACLE_SHOWN := 5
 ORACLE_BATCH_MS := 1000
 ORACLE_BUDGET_MS := 2000
+## Cases of an imported module's function a run: few runs, since starting a process costs 50 to 150 ms on a
+## loaded Windows host and the budget above covers all of them (100 cases at 16 a run, old and new, made 14).
+ORACLE_MOD_BATCH := 64
 ORACLE_SHRINKS := 40
 
 ## A function the oracle calls in both versions.
@@ -4278,14 +4349,14 @@ fn mod_build(fns List[MFn], plans List[List[str]], mut dropped Set[int], copy st
             return false
     false
 
-## The cases `first` to `count` of function `slot` in `exe`, 16 to a run; a trap ends a run and the cases after
+## The cases `first` to `count` of function `slot` in `exe`, ORACLE_MOD_BATCH to a run; a trap ends a run and the cases after
 ## it go in the next. None when a run passes its time allowance or its output can't be read.
 fn mod_outcomes(exe str, slot int, count int, seed int, deadline int) List[MCase]?
     mut out := List[MCase]()
     while out.len() < count
         if time.now_ms() > deadline
             return none
-        batch := (count - out.len()).min(16)
+        batch := (count - out.len()).min(ORACLE_MOD_BATCH)
         r := proc.run(
             exe,
             ["{slot}", "{batch}", "{seed}", "{out.len()}"],
@@ -5035,7 +5106,12 @@ fn main() !
     if not doc_note.is_empty()
         verdicts.push(plain("doc examples", "skip", doc_note))
     dir := path.dir(file)
-    mut mf := module_tests(lines, dir)
+    # test.run.1: `ail test DIR` of a package directory runs the tests of every module of the package.
+    mut mf := module_tests(
+        lines,
+        dir,
+        files[0] != file and fs.exists(path.join(files[0], "ail.pkg")),
+    )
     if contracts or not fuzz.is_empty()
         mf = ModFiles(
             fixtures: Map[str, List[Fixture]](),
@@ -5132,13 +5208,16 @@ fn main() !
         for n in fs.list_dir(files[0]) else []
             if n.ends_with(".ail") and n != path.base(file) and not n.starts_with(".ail-test-")
                 unit = true
-    if unit or not mf.tests.is_empty()
+    pkg_dir := if dir.is_empty() then "." else dir
+    manifest := test_manifest(pkg_dir)
+    if unit or not mf.tests.is_empty() or manifest != none
         # The directory is copied so the modules' tests can be made `pub` without touching the tree.
         # Beside the directory, so its package's relative `dep ... path ../x` lines still find their modules.
-        pkg_dir := if dir.is_empty() then "." else dir
         scratch = "{pkg_dir}/../{SCRAP_PREFIX}{time.now_ms()}-{random.int(0, 999999999)}"
         fs.make_dir(scratch)? "creating {scratch}"
         fs.copy(pkg_dir, scratch)? "copying {dir}"
+        if m := manifest
+            fs.write_text("{scratch}/ail.pkg", m)? "writing {scratch}/ail.pkg"
     plain_copy := if dir.is_empty() then copy_name else "{dir}/{copy_name}"
     copy := if scratch.is_empty() then plain_copy else if unit then "{scratch}/{path.base(file)}" else "{scratch}/{copy_name}"
     exe := if unit then "{scratch}/.ail-test.bin" else "{copy}.bin"

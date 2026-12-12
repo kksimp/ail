@@ -30,16 +30,48 @@ $ail = Join-Path $root 'ail.ps1'
 $fails = 0
 $pattern = '^RED |^test .* FAILED|panicked at|differs from|^error|disagreement|FAIL '
 
+# Read a log that a process may still hold open: the suite's own process has ended, but a child it started can keep
+# its inherited stderr handle a moment longer, and File.ReadAllText then fails with a sharing violation (chain123
+# spec on Evas-PC, 2026-12-07). Opened for reading with FileShare.ReadWrite, tried again for a few seconds.
+function Read-SharedText([string]$path) {
+    for ($i = 0; $i -lt 20; $i++) {
+        try {
+            $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+            try { return (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+        } catch [IO.IOException] { Start-Sleep -Milliseconds 250 }
+    }
+    "RED gate: could not read $path (held open by another process)`n"
+}
+
+# A log's lines, read through Read-SharedText (Select-String -Path, Get-Content and File.ReadAllText all open the file
+# without sharing a writer, and a suite's child process can still hold its gate_NAME.log: chain129 spec, 2026-12-07).
+function Get-LogLines([string]$path) {
+    if (-not (Test-Path $path)) { return @() }
+    @((Read-SharedText $path) -split "`r?`n")
+}
+
+# Append to a log that a process may still hold open, with the same sharing and retries. 1 when it was written.
+function Add-SharedText([string]$path, [string]$text) {
+    for ($i = 0; $i -lt 20; $i++) {
+        try {
+            $fs = [IO.File]::Open($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]'ReadWrite, Delete')
+            try { $w = New-Object IO.StreamWriter($fs); $w.Write($text); $w.Flush(); return 1 } finally { $fs.Dispose() }
+        } catch [IO.IOException] { Start-Sleep -Milliseconds 250 }
+    }
+    0
+}
+
 function Run([string]$name, [string[]]$cmdArgs) {
     $log = Join-Path $out "$name.log"
     & powershell -NoProfile -ExecutionPolicy Bypass -File $ail @cmdArgs *> $log
     # The gate prints `RED name` lines for what failed: a log with one is red whatever the exit status says.
     $rc = $LASTEXITCODE
-    $redLines = @(Select-String -Path $log -Pattern '^RED ' -ErrorAction SilentlyContinue)
+    $lines = Get-LogLines $log
+    $redLines = @($lines | Where-Object { $_ -match '^RED ' })
     if ($rc -eq 0 -and $redLines.Count -eq 0) { return }
     $script:fails++
     "RED $name"
-    Select-String -Path $log -Pattern $pattern | Select-Object -First 8 | ForEach-Object { $_.Line.Substring(0, [Math]::Min(200, $_.Line.Length)) }
+    $lines | Where-Object { $_ -match $pattern } | Select-Object -First 8 | ForEach-Object { $_.Substring(0, [Math]::Min(200, $_.Length)) }
 }
 
 # Every native binary must start.
@@ -106,19 +138,23 @@ function Finish-Suite($r) {
     $r.Proc.WaitForExit()
     $rc = $r.Proc.ExitCode
     $script:times += [pscustomobject]@{ Suite = $r.Name; Seconds = [int]((Get-Date) - $r.Start).TotalSeconds }
+    # Every read and write of the suite's logs goes through the sharing helpers: a child can still hold them.
+    $lines = Get-LogLines $r.Log
     if (Test-Path "$($r.Log).err") {
-        [IO.File]::AppendAllText($r.Log, [IO.File]::ReadAllText("$($r.Log).err"))
-        Remove-Item -Force "$($r.Log).err" -ErrorAction SilentlyContinue
+        $errText = Read-SharedText "$($r.Log).err"
+        $lines += @($errText -split "`r?`n")
+        # Kept beside the log when the log can't be written yet, so nothing is lost.
+        if (Add-SharedText $r.Log $errText) { Remove-Item -Force "$($r.Log).err" -ErrorAction SilentlyContinue }
     }
     Remove-Item -Recurse -Force $r.Tmp -ErrorAction SilentlyContinue
     # The gate prints `RED name` lines for what failed: a log with one is red whatever the exit status says.
-    $redLines = @(Select-String -Path $r.Log -Pattern '^RED ' -ErrorAction SilentlyContinue)
+    $redLines = @($lines | Where-Object { $_ -match '^RED ' })
     if ($rc -eq 0 -and $redLines.Count -eq 0) { return }
     $script:fails++
     "RED $($r.Name)"
     # Every failing case of the suite in one pass (GATE_SHOW lines, default 60), so one round fixes them all.
     $show = if ("$env:GATE_SHOW" -match '^[1-9]\d*$') { [int]$env:GATE_SHOW } else { 60 }
-    Select-String -Path $r.Log -Pattern $pattern | Select-Object -First $show | ForEach-Object { $_.Line.Substring(0, [Math]::Min(200, $_.Line.Length)) }
+    $lines | Where-Object { $_ -match $pattern } | Select-Object -First $show | ForEach-Object { $_.Substring(0, [Math]::Min(200, $_.Length)) }
 }
 
 function Run-Pool([string[]]$names, [int]$width) {
@@ -148,7 +184,7 @@ if ($late.Count -gt 0) { Run-Pool $late 1 }
 $times | Sort-Object Seconds -Descending | ForEach-Object { "$($_.Seconds)`t$($_.Suite)" } | Set-Content (Join-Path $out 'times.log')
 # The shards of a suite must have run every item exactly once (all N shards, one total, ran counts add up, none empty).
 if ($args.Count -eq 0 -and $fails -eq 0) {
-    $sh = @(Get-ChildItem $out -Filter 'gate_*.log' | ForEach-Object { Select-String -Path $_.FullName -Pattern '^SHARD ' } | ForEach-Object { $f = $_.Line -split ' '; [pscustomobject]@{ Name = $f[1]; K = [int](($f[2] -split '/')[0]); N = [int](($f[2] -split '/')[1]); Total = [int]$f[4]; Ran = [int]$f[6] } })
+    $sh = @(Get-ChildItem $out -Filter 'gate_*.log' | ForEach-Object { Get-LogLines $_.FullName | Where-Object { $_ -match '^SHARD ' } } | ForEach-Object { $f = $_ -split ' '; [pscustomobject]@{ Name = $f[1]; K = [int](($f[2] -split '/')[0]); N = [int](($f[2] -split '/')[1]); Total = [int]$f[4]; Ran = [int]$f[6] } })
     foreach ($g in ($sh | Group-Object Name)) {
         $n = $g.Group[0].N; $ks = @($g.Group | ForEach-Object { $_.K } | Sort-Object -Unique)
         $sum = ($g.Group | Measure-Object Ran -Sum).Sum
@@ -159,7 +195,7 @@ if ($args.Count -eq 0 -and $fails -eq 0) {
     }
 }
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'ps1-args-test.ps1') *> (Join-Path $out 'ps1_args.log')
-if ($LASTEXITCODE -ne 0) { $fails++; 'RED ps1_args'; Get-Content (Join-Path $out 'ps1_args.log') | Select-Object -First 8 }
+if ($LASTEXITCODE -ne 0) { $fails++; 'RED ps1_args'; Get-LogLines (Join-Path $out 'ps1_args.log') | Select-Object -First 8 }
 # The shipped commands with only git on PATH (ADR 1059).
 $shipped = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'win-shipped-tools.ps1') 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) { $fails++; 'RED shipped tools'; $shipped }

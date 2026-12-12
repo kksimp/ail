@@ -27,9 +27,11 @@ fn cz_words(n int) int
 ## The tables of RFC 1951 in one block of words: 0 length bases (29), 29
 ## length extra bits (29), 58 distance bases (30), 88 distance extra bits
 ## (30), 118 the order of the code-length codes (19), 137 the length symbol
-## of each length 0-258 (259).
+## of each length 0-258 (259), 396 the distance symbol by distance - 1 for
+## the first 256 distances and by (distance - 1) >> 7 after them (512, as
+## zlib's `dist_code`).
 fn cz_tables() int
-    t := cz_words(396)
+    t := cz_words(908)
     mut base := 3
     for s in 0..29
         extra := if s < 8 or s == 28 then 0 else (s - 4) / 4
@@ -51,6 +53,15 @@ fn cz_tables() int
         while n <= hi
             cz_wr(t, 137 + n, s)
             n += 1
+    for d in 0..30
+        lo := cz_rd(t, 58 + d) - 1
+        hi := lo + 1.shl(cz_rd(t, 88 + d)) - 1
+        if hi < 256
+            for v in lo..hi + 1
+                cz_wr(t, 396 + v, d)
+        else
+            for k in lo.shr(7)..hi.shr(7) + 1
+                cz_wr(t, 652 + k, d)
     t
 
 ## The length symbol (0-28) of a match length 3-258.
@@ -59,10 +70,10 @@ fn cz_len_sym(t int, len int) int
 
 ## The distance symbol (0-29) of a distance 1-32768: the last base not above.
 fn cz_dist_sym(t int, dist int) int
-    mut s := 29
-    while cz_rd(t, 58 + s) > dist
-        s -= 1
-    s
+    d := dist - 1
+    if d < 256
+        return cz_rd(t, 396 + d)
+    cz_rd(t, 652 + d.shr(7))
 
 # ---- the bit writer ----
 
@@ -446,46 +457,76 @@ fn cz_block(t int, w int, out int, tl int, td int, n int, raw int, rawn int, las
 # ---- matching ----
 
 ## The hash of the three bytes at `p`.
+# Level 6 (zlib's `configuration_table`): how many earlier positions a
+# search looks at, the match length below which the next position is tried
+# too, and the length after which that try looks a quarter as far.
+CZ_CHAIN := 128
+CZ_LAZY := 16
+CZ_GOOD := 8
+
 fn cz_hash(p int) int
     v := load8(p).bit_or(load8(p + 1).shl(8)).bit_or(load8(p + 2).shl(16))
     (v * 2654435761).bit_and(4294967295).shr(17)
 
 ## The longest match for the bytes at `i` of the `n` at `data`, as
-## `length | distance << 16`, or 0 for none (level 6: chains of 128, good
-## enough at 128). `head` and `prev` hold positions plus one, 0 for none.
-fn cz_find(data int, n int, head int, prev int, i int) int
+## `length | distance << 16`, or 0 for none, looking at up to `chain`
+## earlier positions (level 6: 128, stopping at a match of 128). `head` and
+## `prev` hold positions plus one, 0 for none; `prev` by position mod 32768.
+fn cz_find(data int, n int, head int, prev int, i int, chain0 int) int
     if i + 3 > n
         return 0
     max_len := if n - i < 258 then n - i else 258
     mut best_len := 2
     mut best_dist := 0
     mut cand := cz_rd(head, cz_hash(data + i))
-    mut chain := 128
+    mut chain := chain0
     while cand != 0 and chain > 0
         c := cand - 1
         dist := i - c
         if dist > 32768
             break
-        probe := if best_len < max_len - 1 then best_len else max_len - 1
-        if load8(data + c + probe) == load8(data + i + probe)
-            mut l := 0
-            while l < max_len and load8(data + c + l) == load8(data + i + l)
-                l += 1
+        # Only a match longer than `best_len` helps, so bytes 0 to best_len
+        # must agree: tested a word at a time before the full compare.
+        mut worth := false
+        if max_len < 9 or best_len >= max_len
+            probe := if best_len < max_len - 1 then best_len else max_len - 1
+            worth = load8(data + c + probe) == load8(data + i + probe)
+        elif best_len < 8
+            x := load64(data + c).bit_xor(load64(data + i))
+            worth = x == 0 or x.trailing_zeros().shr(3) > best_len
+        else
+            worth = load64(data + c + best_len - 7) == load64(data + i + best_len - 7)
+        if worth
+            l := cz_match_len(data + c, data + i, max_len)
             if l > best_len
                 best_len = l
                 best_dist = dist
                 if l >= 128 or l == max_len
                     break
-        cand = cz_rd(prev, c)
+        cand = cz_rd(prev, c.bit_and(32767))
         chain -= 1
     if best_len >= 3
         return best_len.bit_or(best_dist.shl(16))
     0
 
+## How many of the first `limit` bytes at `a` and `b` are equal: eight at a
+## time, then the lowest differing byte of the first word that differs (the
+## targets are little-endian, ADR 0007). `limit` bytes at both are readable.
+fn cz_match_len(a int, b int, limit int) int
+    mut l := 0
+    while l + 8 <= limit
+        x := load64(a + l).bit_xor(load64(b + l))
+        if x != 0
+            return l + x.trailing_zeros().shr(3)
+        l += 8
+    while l < limit and load8(a + l) == load8(b + l)
+        l += 1
+    l
+
 fn cz_insert(data int, n int, head int, prev int, i int)
     if i + 3 <= n
         h := cz_hash(data + i)
-        cz_wr(prev, i, cz_rd(head, h))
+        cz_wr(prev, i.bit_and(32767), cz_rd(head, h))
         cz_wr(head, h, i + 1)
 
 # ---- DEFLATE ----
@@ -516,22 +557,39 @@ fn cz_deflate_core(data int, n int, start int, final bool) str
     tl := cz_words(32768)
     td := cz_words(32768)
     head := cz_words(32768)
-    prev := cz_words(n)
+    # The chain links of the last 32 KiB of positions (zlib's window): a
+    # search stops at that distance, so an older link is never read.
+    prev := cz_words(32768)
     for k in 0..start
         cz_insert(data, n, head, prev, k)
     mut ntok := 0
     mut block_start := start
     mut i := start
+    # The match found at i + 1 by the lazy check, when a literal went out at
+    # i instead: the search at the next i would find it again.
+    mut ahead := -1
     while i < n
-        m := cz_find(data, n, head, prev, i)
+        m := if ahead >= 0 then ahead else cz_find(data, n, head, prev, i, CZ_CHAIN)
+        ahead = -1
         len := m.bit_and(65535)
         dist := m.shr(16)
         mut lit := false
-        if len >= 3 and len < 128 and i + 1 < n
+        if len >= 3 and len < CZ_LAZY and i + 1 < n
+            # Lazy matching as zlib's level 6 does it: a match shorter than
+            # 16 is kept only if the next position has no longer one, and
+            # after a match of 8 or more that search looks a quarter as far.
             cz_insert(data, n, head, prev, i)
-            m2 := cz_find(data, n, head, prev, i + 1)
+            m2 := cz_find(
+                data,
+                n,
+                head,
+                prev,
+                i + 1,
+                if len >= CZ_GOOD then CZ_CHAIN / 4 else CZ_CHAIN,
+            )
             if m2.bit_and(65535) > len
                 lit = true
+                ahead = m2
             else
                 cz_wr(tl, ntok, len)
                 cz_wr(td, ntok, dist)

@@ -498,10 +498,16 @@ fn worker_main(idx int)
         spare_main(idx)
         return
     mut spun := false
+    # A look that saw a task keeps the worker counted in `P_SPIN` until it holds the lock:
+    # a task queued meanwhile then wakes no sleeper for a task this worker is about to take.
+    mut claim := false
     while true
         # Between tasks is a safe point: park if a collection wants the world.
         if atomic_load(global(GC_REQ)) != 0
             gc_park()
+        if claim and park_block() > PARK_OFF
+            atomic_add(p + P_SPIN, -1)
+            claim = false
         # A parked task of this worker whose sleep is over goes first (conc.task.12).
         done := park_due(p, idx)
         if done != 0
@@ -509,6 +515,9 @@ fn worker_main(idx int)
                 task_ran(p, idx, done)
             continue
         lock(p + P_LOCK)
+        if claim
+            atomic_add(p + P_SPIN, -1)
+            claim = false
         rec := load64(p + P_HEAD)
         # Past the cap `set_threads` lowered: take nothing, sleep (conc.par.18).
         # An efficiency worker (conc.par.27) takes work only while a wide region runs, and then the
@@ -553,7 +562,8 @@ fn worker_main(idx int)
                 # A spin that saw a task another worker then took spins again: the worker
                 # sleeps after a spin that saw nothing, or while the cap holds it back.
                 unlock(p + P_LOCK)
-                spun = not spin_for_work(p, idx) or rec != 0
+                claim = spin_for_work(p, idx)
+                spun = not claim or rec != 0
                 continue
             if is_e
                 es := load64(p + P_ESEQ)
@@ -564,8 +574,11 @@ fn worker_main(idx int)
                 store64(p + P_EIDLE, load64(p + P_EIDLE) - 1)
                 unlock(p + P_LOCK)
                 continue
-            # While a low-pause mark runs, an idle worker marks (gc_inc.ail).
-            if hs(H_MARKING) != 0
+            # While a low-pause mark runs, an idle worker marks (gc_inc.ail). Not a worker the
+            # cap holds back from a queued task: it goes on to sleep counted idle, or the
+            # workers would all spin here counted running and none take the task (a parked
+            # waiter leaves the pool one thread over its cap, #2517).
+            if hs(H_MARKING) != 0 and rec == 0
                 unlock(p + P_LOCK)
                 if gc_inc_help(p + P_HEAD)
                     continue
@@ -764,6 +777,18 @@ fn wait_leave()
         store64(p + P_SBLK, load64(p + P_SBLK) - 1)
     else
         store64(p + P_BLOCKED, load64(p + P_BLOCKED) - 1)
+    unlock(p + P_LOCK)
+
+## A thread counted blocked (`wait_enter`) whose task parks stops counting while it is
+## parked (`d` -1) and counts again when the task goes on (1): the worker runs other tasks
+## meanwhile, so it is not blocked, and no thread is started for it (#2495).
+fn wait_park(d int)
+    p := load64(global(TASKS))
+    lock(p + P_LOCK)
+    if on_spare(p)
+        store64(p + P_SBLK, load64(p + P_SBLK) + d)
+    else
+        store64(p + P_BLOCKED, load64(p + P_BLOCKED) + d)
     unlock(p + P_LOCK)
 
 fn is_trap_mark(a int) bool
@@ -1334,11 +1359,13 @@ fn spin_for_work(p int, idx int) bool
     mut i := 0
     atomic_add(p + P_SPIN, 1)
     while atomic_load(p + P_HEAD) == 0 and atomic_load(global(GC_REQ)) == 0
+        # A spin-wait hint: on a core with two threads the looker leaves the other its share.
+        cpu_pause()
         i += 1
         if i % 256 == 0 and time_mono_ns() - t0 > SPIN_NS
             atomic_add(p + P_SPIN, -1)
             return false
-    atomic_add(p + P_SPIN, -1)
+    # It saw a task: it stays counted until it takes the lock (`worker_main`).
     true
 
 ## Wait for every chunk; whether none trapped. The main thread runs chunks itself
@@ -1367,6 +1394,7 @@ fn par_wait(grp int) bool
             while atomic_load(g_fin(grp)) == 0
                 if atomic_load(global(GC_REQ)) != 0
                     gc_park()
+                cpu_pause()
                 i += 1
                 if i % 256 == 0 and time_mono_ns() - t0 > SPIN_CALLER_NS
                     break
@@ -1487,6 +1515,13 @@ fn task_set_threads(n int)
 ## `task.cores_logical()` (conc.par.28): the logical cores this process may run on.
 fn task_cores_logical() int
     hw_cores()
+
+## `task.cores_physical()` (conc.par.28): the physical cores this process may run on, at least 1 and
+## at most `cores_logical()`; the logical cores where the system does not say.
+fn task_cores_physical() int
+    hw := hw_cores()
+    c := cores_physical()
+    if c < 1 or c > hw then hw else c
 
 ## The fast cores the system reports, else 0 (the pool's own answer once there is a pool).
 fn cores_reported() int
@@ -1815,6 +1850,13 @@ fn gc_poll()
     if load64(global(MULTI)) != 0
         gc_park()
 
+## The threads a collection holds (mem.gc.5): the pool's running count, the main thread among them.
+fn gc_held_threads() int
+    if load64(global(MULTI)) == 0
+        return 1
+    n := load64(load64(global(TASKS)) + P_TARGET)
+    if n < 1 then 1 else n
+
 ## Ask every other thread to park and wait until each has. A thread that
 ## computes without reaching the runtime delays the collection, nothing else.
 fn gc_stop_world()
@@ -1953,6 +1995,8 @@ M_SLEEPERS := 56
 M_INPLACE := 1
 # A task trapped inside such a block: the value may be half-written.
 M_POISON := 2
+# A binding reads the value in place (`mutex_lend`): a `with` block copies it first.
+M_LENT := 4
 
 fn mutex_new(v int) int
     m := alloc(64, KIND_ENV)
@@ -2059,6 +2103,34 @@ fn mutex_get(m int) int
     mutex_leave(m)
     v
 
+## `x := m.get()` that reads the value in place (#2428): as `mutex_get`, and
+## marks the value lent, so a `with` block changes a copy (`mutex_lent`).
+fn mutex_lend(m int) int
+    det_yield()
+    mutex_enter(m, false)
+    if mutex_poison_fault(m) == 0
+        mutex_leave(m)
+        return 0
+    v := load64(m + M_VAL)
+    if load64(m + M_OWN) == 0
+        store64(m + M_STATE, load64(m + M_STATE).bit_or(M_LENT))
+    mutex_leave(m)
+    v
+
+## After `mutex_lend`: whether this thread holds `m` (a `with` block or `lock`
+## that may change the value while the binding lives), so the binding copies.
+fn mutex_mine(m int) bool
+    load64(m + M_OWN) == thread_id()
+
+## In a `with` block that holds `m`: whether a binding reads its value in place,
+## so the block must change a copy; the copy it stores is lent to nobody.
+fn mutex_lent(m int) bool
+    lock(m + M_LOCK)
+    s := load64(m + M_STATE)
+    store64(m + M_STATE, s.bit_and(M_LENT.bit_not()))
+    unlock(m + M_LOCK)
+    s.bit_and(M_LENT) != 0
+
 ## `m.set(v)`: also gives a poisoned mutex a known value again (ADR 1515).
 fn mutex_set(m int, v int)
     det_yield()
@@ -2103,7 +2175,7 @@ fn mutex_with(m int, msg str) int
     v := mutex_lock(m)
     if v != 0
         lock(m + M_LOCK)
-        store64(m + M_STATE, M_INPLACE)
+        store64(m + M_STATE, M_INPLACE.bit_or(load64(m + M_STATE).bit_and(M_LENT)))
         task_wb(m + M_WHERE)
         store64(m + M_WHERE, str_addr(msg))
         unlock(m + M_LOCK)
@@ -2354,7 +2426,10 @@ fn task_cancel(rec int)
     det_yield()
     atomic_xchg(rec + T_CANC, 1)
     b := atomic_load(rec + T_BLK)
-    if b != 0
+    if b.bit_and(1) != 0
+        # Parked on a descriptor of worker part `b - 1` (park_poll, #2525).
+        park_cancel_wake(b - 1)
+    elif b != 0
         chan_wake(b)
     mut kid := atomic_load(rec + T_KIDS)
     while kid != 0

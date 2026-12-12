@@ -58,6 +58,10 @@ struct LibCache
     cu_exec int = 0
     cu_graph int = 0
     cu_graph_off bool = false
+    ## Vulkan (std.gpu.59): the shape of the last run of translated kernels (`vk_shape`) and the command buffer recorded
+    ## for it, kept and submitted again (0 for none).
+    vk_sig List[int] = []
+    vk_cb int = 0
 
 ## A block of memory both the CPU and the GPU see (std.gpu.3): shared memory, or on a discrete Vulkan device the weights of
 ## `upload` in device memory, which the host reads and writes through a staging copy (std.gpu.59).
@@ -79,6 +83,9 @@ pub struct Buffer
     ## Vulkan only (std.gpu.59): the device's state block where the buffer is mapped device memory the host reads uncached
     ## (not `HOST_CACHED`, as the window of a discrete GPU): reads go through a cached staging copy; 0 otherwise.
     rd int = 0
+    ## Vulkan only (std.gpu.61): the buffer's device address, asked of the driver once when it was made (0 where the
+    ## device has no buffer device addresses).
+    va int = 0
 
 ## A compiled kernel (std.gpu.4).
 pub struct Pipeline
@@ -1480,7 +1487,8 @@ fn Spv.sst(mut self, v int, idx int, x int)
 fn Spv.barrier(mut self)
     self.c(SPV_OP_CONTROL_BARRIER, [self.cu(2), self.cu(2), self.cu(328)])
 
-## A `for` loop under construction: the loop variable `iv`, its value `cur` for this pass, the continue and merge labels.
+## A `for` loop under construction: the loop variable `iv`, its value `cur` for this pass, the continue and merge labels,
+## the limit `lim`, the less-than opcode `lt` and the merge label `skip` of the entry test.
 struct Lp
     header int
     iv int
@@ -1488,8 +1496,14 @@ struct Lp
     cont int
     merge int
     ty int
+    lim int
+    lt int
+    skip int
 
-## Opens `for v in init..lim` over `uint` (`ty` the `uint` type) or `int`: `lt` is the unsigned or signed less-than.
+## Opens `for v in init..lim` over `uint` (`ty` the `uint` type) or `int`. The loop is rotated: one test before it,
+## then a test after each step that branches back or leaves. No block of the loop runs after the test fails, which
+## lavapipe needs: it runs a top-tested loop's body once more with every lane off and still loads at a uniform
+## address, past the buffer's end (#2501). The rotated form is also one branch per pass instead of two.
 fn Spv.loop_start(mut self, ty int, init int, lim int) Lp
     iv := self.var(ty)
     self.vst(iv, init)
@@ -1497,28 +1511,40 @@ fn Spv.loop_start(mut self, ty int, init int, lim int) Lp
     body := self.id()
     cont := self.id()
     merge := self.id()
-    test := self.id()
-    self.c(SPV_OP_BRANCH, [header])
+    skip := self.id()
+    lt := if ty == self.tu then SPV_OP_ULESS_THAN else 177
+    enter := self.r(lt, self.tb, [init, lim])
+    self.c(SPV_OP_SELECTION_MERGE, [skip, 0])
+    self.c(SPV_OP_BRANCH_COND, [enter, header, skip])
     self.c(SPV_OP_LABEL, [header])
     self.c(SPV_OP_LOOP_MERGE, [merge, cont, 0])
-    self.c(SPV_OP_BRANCH, [test])
-    self.c(SPV_OP_LABEL, [test])
-    cur := self.vld(ty, iv)
-    op := if ty == self.tu then SPV_OP_ULESS_THAN else 177
-    more := self.r(op, self.tb, [cur, lim])
-    self.c(SPV_OP_BRANCH_COND, [more, body, merge])
+    self.c(SPV_OP_BRANCH, [body])
     self.c(SPV_OP_LABEL, [body])
-    Lp(header: header, iv: iv, cur: cur, cont: cont, merge: merge, ty: ty)
+    cur := self.vld(ty, iv)
+    Lp(
+        header: header,
+        iv: iv,
+        cur: cur,
+        cont: cont,
+        merge: merge,
+        ty: ty,
+        lim: lim,
+        lt: lt,
+        skip: skip,
+    )
 
-## Closes the loop, adding `step` to its variable.
+## Closes the loop, adding `step` to its variable and testing it against the limit.
 fn Spv.loop_end(mut self, lp Lp, step int)
     self.c(SPV_OP_BRANCH, [lp.cont])
     self.c(SPV_OP_LABEL, [lp.cont])
     x := self.vld(lp.ty, lp.iv)
     nx := self.add(lp.ty, x, step)
     self.vst(lp.iv, nx)
-    self.c(SPV_OP_BRANCH, [lp.header])
+    more := self.r(lp.lt, self.tb, [nx, lp.lim])
+    self.c(SPV_OP_BRANCH_COND, [more, lp.header, lp.merge])
     self.c(SPV_OP_LABEL, [lp.merge])
+    self.c(SPV_OP_BRANCH, [lp.skip])
+    self.c(SPV_OP_LABEL, [lp.skip])
 
 ## An `if` without `else`: the merge label.
 fn Spv.if_start(mut self, cond int) int
@@ -3463,6 +3489,40 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueSubmit(
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueWaitIdle(queue int) i32
 
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateQueryPool(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyQueryPool(dev int, pool int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdResetQueryPool(
+    cb int,
+    pool int,
+    first int,
+    count int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdWriteTimestamp(
+    cb int,
+    stage int,
+    pool int,
+    query int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetQueryPoolResults(
+    dev int,
+    pool int,
+    first int,
+    count int,
+    size int,
+    data int,
+    stride int,
+    flags int,
+) i32
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdCopyBuffer(
     cb int,
     src int,
@@ -3499,6 +3559,8 @@ VK_ST_MSL := 41
 VK_ST_SUB := 42
 VK_ST_SUBMIN := 43
 VK_ST_SUBMAX := 44
+## The queue's timestamp period in nanoseconds (binary32 bits), 0 where its timestamps are not valid (`AIL_GPU_VK_TIMING`).
+VK_ST_TSP := 45
 VK_MSL_ADDR := 1
 VK_MSL_F16 := 2
 VK_MSL_I8 := 4
@@ -3609,6 +3671,7 @@ fn vk_open() Device ! GpuError
         mut best_score := -1
         mut best_family := 0
         mut best_name := ""
+        mut best_tsp := 0
         scores := [1, 3, 4, 2, 0]
         for i in 0..cnt.read()
             pd := pds.offset(i).read()
@@ -3629,6 +3692,9 @@ fn vk_open() Device ! GpuError
                 best_score = score
                 best_family = family
                 best_name = vk_text(addr_int(props) + 20, 256)
+                # the family's `timestampValidBits`, and the device's `limits.timestampPeriod`
+                valid := vk_u32(addr_int(fams), 24 * family + 8)
+                best_tsp = if valid != 0 then vk_u32(addr_int(props), 720) else 0
         if best == 0
             return GpuError(why: "std.gpu.1: no Vulkan device with a compute queue")
         prio := vk_rec(1)
@@ -3693,6 +3759,7 @@ fn vk_open() Device ! GpuError
         if best_score == 4
             st.offset(VK_ST_LOCAL).write(1)
         st.offset(VK_ST_MSL).write(msl_bits)
+        st.offset(VK_ST_TSP).write(best_tsp)
         if api >= 4198400
             sub := vk_subgroups(best, api)
             st.offset(VK_ST_SUB).write(sub[0])
@@ -3862,8 +3929,17 @@ fn Device.vk_alloc(self, size int, mode int) Buffer ! GpuError
             vkDestroyBuffer(self.dev, buf, 0)
             return GpuError(why: "std.gpu.3: {why} for a buffer of {size} bytes")
         vk_check(vkBindBufferMemory(self.dev, buf, memory, 0), "vkBindBufferMemory")?
+        va := if addr then vk_buffer_address(self.dev, buf) else 0
         if local
-            b := Buffer(obj: buf, base: 0, size: size, vmem: memory, dev: self.dev, vk: self.vk)
+            b := Buffer(
+                obj: buf,
+                base: 0,
+                size: size,
+                vmem: memory,
+                dev: self.dev,
+                vk: self.vk,
+                va: va,
+            )
             vk_transfer(self.vk, 0, buf, 0, 0, 0, true)?
             return b
         vk_check(vkMapMemory(self.dev, memory, 0, -1, 0, addr_int(cell)), "vkMapMemory")?
@@ -3878,6 +3954,7 @@ fn Device.vk_alloc(self, size int, mode int) Buffer ! GpuError
             vmem: memory,
             dev: self.dev,
             rd: if slow then self.vk else 0,
+            va: va,
         )
 
 ## True for a buffer in device memory the host does not map (std.gpu.59).
@@ -4096,11 +4173,19 @@ fn Device.vk_pipeline_local(
 
 ## The device address a translated kernel sees as the buffer's start (std.gpu.61).
 fn Buffer.vk_address(self) int
+    if self.va != 0
+        return self.va + self.at
+    vk_buffer_address(self.dev, self.obj) + self.at
+
+## The device address of the Vulkan buffer `buf` (std.gpu.61).
+fn vk_buffer_address(dev int, buf int) int
     unsafe
         info := vk_rec(3)
         info.write(1000244001)
-        info.offset(2).write(self.obj)
-        vkGetBufferDeviceAddress(self.dev, addr_int(info)) + self.at
+        info.offset(2).write(buf)
+        a := vkGetBufferDeviceAddress(dev, addr_int(info))
+        mem.free(info)
+        a
 
 ## The words of a translated kernel's state block: module, layout, flags (1 grouped, 2 SIMD), cached pipelines, then
 ## (width, pipeline) pairs.
@@ -4231,6 +4316,11 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
             live.push(j)
     if live.len() == 0
         return
+    # `AIL_GPU_VK_TIMING=1` prints how long the CPU took to record and submit the jobs, how long the device ran them
+    # (timestamps around them) and the wall time to the end of the wait; `2` adds each job's device time.
+    asked := (env.get("AIL_GPU_VK_TIMING") else "0").to_int() else 0
+    timing := if vk_st(self.vk, VK_ST_TSP) != 0 then asked else 0
+    t0 := time.mono_ns()
     # std.gpu.61: the argument blocks of the translated kernels, in one host-visible buffer
     mut arena_bytes := 0
     for j in live
@@ -4238,8 +4328,15 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
             arena_bytes += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
     if arena_bytes > 0
         self.vk_arena(arena_bytes)?
-    arena_base := vk_st(self.vk, VK_ST_ARENA + 2)
     arena_addr := vk_st(self.vk, VK_ST_ARENA + 4)
+    # The argument blocks are written in host memory and copied to the arena at once: the arena is mapped device memory
+    # on a discrete GPU, which the CPU writes combined and reads uncached (the constants' words are read and rewritten).
+    shadow := vk_rec(arena_bytes / 8 + 1)
+    arena_base := addr_int(shadow)
+    if timing < 2 and self.vk_replay(live, arena_base, arena_addr, timing, arena_bytes)?
+        unsafe
+            mem.free(shadow)
+        return
     unsafe
         mut total := 0
         mut sets := 0
@@ -4262,6 +4359,8 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
                 "vkCreateDescriptorPool",
             )?
             dpool = cell.read()
+            mem.free(psz)
+            mem.free(dpci)
         cbai := vk_rec(4)
         cbai.write(40)
         cbai.offset(2).write(vk_st(self.vk, 5))
@@ -4270,20 +4369,32 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
             vkAllocateCommandBuffers(self.dev, addr_int(cbai), addr_int(cell)),
             "vkAllocateCommandBuffers",
         )?
+        mem.free(cbai)
         cb := vk_rec(1)
         cb.write(cell.read())
+        mem.free(cell)
         begin := vk_rec(4)
         begin.write(42)
         begin.offset(2).write(1)
         vk_check(vkBeginCommandBuffer(cb.read(), addr_int(begin)), "vkBeginCommandBuffer")?
+        mem.free(begin)
         bar := vk_rec(3)
         bar.write(46)
         bar.offset(2).write(w32(64, 96))
+        nq := if timing > 1 then live.len() + 1 else 2
+        qpool := if timing > 0 then vk_query_pool(self.dev, nq) else 0
+        if qpool != 0
+            vkCmdResetQueryPool(cb.read(), qpool, 0, nq)
+            vkCmdWriteTimestamp(cb.read(), 1, qpool, 0)
         mut at := 0
+        mut ji := 0
         for j in live
+            ji += 1
             if j.p.msl != 0
                 at = self.vk_msl_job(cb.read(), j, arena_base, arena_addr, at)?
                 vkCmdPipelineBarrier(cb.read(), 2048, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
+                if qpool != 0 and timing > 1
+                    vkCmdWriteTimestamp(cb.read(), 8192, qpool, ji)
                 continue
             nb := j.bufs.len()
             lc := vk_rec(1)
@@ -4298,10 +4409,14 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
                 vkAllocateDescriptorSets(self.dev, addr_int(dsai), addr_int(set)),
                 "vkAllocateDescriptorSets",
             )?
+            mem.free(lc)
+            mem.free(dsai)
             infos := vk_rec(3 * nb)
             writes := vk_rec(8 * nb)
             for b in 0..nb
                 infos.offset(3 * b).write(j.bufs[b].obj)
+                # `Job.offs` (std.gpu.51): the descriptor's offset, as the translated kernels add it to the address.
+                infos.offset(3 * b + 1).write(if b < j.offs.len() then j.offs[b] else 0)
                 infos.offset(3 * b + 2).write(-1)
                 writes.offset(8 * b).write(35)
                 writes.offset(8 * b + 2).write(set.read())
@@ -4311,6 +4426,10 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
             vkUpdateDescriptorSets(self.dev, nb, addr_int(writes), 0, 0)
             vkCmdBindPipeline(cb.read(), 1, j.p.pso)
             vkCmdBindDescriptorSets(cb.read(), 1, j.p.layout, 0, 1, addr_int(set), 0, 0)
+            # The driver copies the records it is given at each call (#2478): they go back at once.
+            mem.free(infos)
+            mem.free(writes)
+            mem.free(set)
             nc := j.consts.len() + 1
             pc := vk_rec((nc + 1) / 2)
             for k in 0..nc
@@ -4318,6 +4437,7 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
                 w := pc.offset(k / 2)
                 w.write(w.read().bit_or(v.bit_and(4294967295).shl(32 * (k % 2))))
             vkCmdPushConstants(cb.read(), j.p.layout, 32, 0, nc * 4, addr_int(pc))
+            mem.free(pc)
             groups := (j.n + j.p.width - 1) / j.p.width
             vkCmdDispatch(
                 cb.read(),
@@ -4326,20 +4446,72 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
                 1,
             )
             vkCmdPipelineBarrier(cb.read(), 2048, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
+            if qpool != 0 and timing > 1
+                vkCmdWriteTimestamp(cb.read(), 8192, qpool, ji)
+        if qpool != 0 and timing == 1
+            vkCmdWriteTimestamp(cb.read(), 8192, qpool, 1)
         hbar := vk_rec(3)
         hbar.write(46)
         hbar.offset(2).write(w32(64, 8192))
         vkCmdPipelineBarrier(cb.read(), 2048, 16384, 0, 1, addr_int(hbar), 0, 0, 0, 0)
         vk_check(vkEndCommandBuffer(cb.read()), "vkEndCommandBuffer")?
+        mem.free(bar)
+        mem.free(hbar)
         si := vk_rec(9)
         si.write(4)
         si.offset(5).write(1)
         si.offset(6).write(addr_int(cb))
+        if arena_bytes > 0
+            vk_copy(vk_st(self.vk, VK_ST_ARENA + 2), arena_base, arena_bytes)
+        mem.free(shadow)
+        t1 := time.mono_ns()
         vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
+        mem.free(si)
+        t2 := time.mono_ns()
         vk_check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        if qpool != 0
+            t3 := time.mono_ns()
+            ms := vk_query_ms(self.dev, qpool, nq, vk_st(self.vk, VK_ST_TSP))
+            ns := |a int, b int| (b - a).to_float() / 1000000.0
+            io.eprint("vulkan run: {live.len()} jobs, recorded in {ns(t0, t1):.3} ms, submitted in {ns(t1, t2):.3} ms, device {ms[nq - 1]:.3} ms, wall {ns(t0, t3):.3} ms")
+            if timing > 1
+                for i in 0..live.len()
+                    j := live[i]
+                    io.eprint("  job {i}: n {j.n} tg {j.tg} bufs {j.bufs.len()} device {1000.0 * (ms[i + 1] - ms[i]):.1} us")
+            vkDestroyQueryPool(self.dev, qpool, 0)
         vkFreeCommandBuffers(self.dev, vk_st(self.vk, 5), 1, addr_int(cb))
+        mem.free(cb)
         if dpool != 0
             vkDestroyDescriptorPool(self.dev, dpool, 0)
+
+## A timestamp query pool of `n` queries, or 0 where the driver refuses one (`AIL_GPU_VK_TIMING`, timing only).
+fn vk_query_pool(dev int, n int) int
+    unsafe
+        qci := vk_rec(4)
+        qci.write(11)
+        qci.offset(2).write(w32(0, 2))
+        qci.offset(3).write(n)
+        cell := vk_rec(1)
+        r := vkCreateQueryPool(dev, addr_int(qci), 0, addr_int(cell)).to_int()
+        out := if r == 0 then cell.read() else 0
+        mem.free(qci)
+        mem.free(cell)
+        out
+
+## The `n` timestamps of `pool` after its commands completed, in milliseconds past the first; `period` the bits of the
+## binary32 nanoseconds a tick (timing only).
+fn vk_query_ms(dev int, pool int, n int, period int) List[float]
+    mut xs := List[u8]()
+    xs.push_u32_le(period)
+    tick := bytes.from_list(xs).f32_le(0)
+    mut out := List[float]()
+    unsafe
+        data := vk_rec(n)
+        r := vkGetQueryPoolResults(dev, pool, 0, n, 8 * n, addr_int(data), 8, 3).to_int()
+        for i in 0..n
+            out.push(if r == 0 then (data.offset(i).read() - data.read()).to_float() * tick / 1000000.0 else 0.0)
+        mem.free(data)
+    out
 
 ## The mapped buffer of at least `size` bytes of argument blocks of translated kernels (std.gpu.61), kept in the state
 ## block between submits and grown to a power of two (std.gpu.59): a buffer made and freed for every submit cost about a
@@ -4372,6 +4544,25 @@ fn Device.vk_msl_job(self, cb int, j Job, base int, addr int, at int) int ! GpuE
     if flags.bit_and(1) != 0 and j.n % width != 0
         return GpuError(why: "std.gpu.61: a kernel with barriers or SIMD-group operations runs {j.n} threads, not whole threadgroups of {width}")
     pso := self.vk_msl_pso(j.p, width)?
+    next := vk_msl_args(j, base, at)
+    unsafe
+        pc := vk_rec(1)
+        pc.write(addr + at)
+        vkCmdBindPipeline(cb, 1, pso)
+        vkCmdPushConstants(cb, j.p.layout, 32, 0, 8, addr_int(pc))
+        mem.free(pc)
+        groups := (j.n + width - 1) / width
+        vkCmdDispatch(
+            cb,
+            groups.min(VK_ROW_GROUPS),
+            (groups + VK_ROW_GROUPS - 1) / VK_ROW_GROUPS,
+            1,
+        )
+    next
+
+## Writes the argument block of a job of a translated kernel (std.gpu.61) at byte `at` of the arena mapped at `base`: its
+## threads, its buffers' device addresses, its constants. The next free byte of the arena.
+fn vk_msl_args(j Job, base int, at int) int
     unsafe
         blk := vk_words(base + at)
         blk.write(j.n)
@@ -4384,18 +4575,107 @@ fn Device.vk_msl_job(self, cb int, j Job, base int, addr int, at int) int ! GpuE
             sh := 32 * ((cw + 4 * k) % 8 / 4)
             keep := w.read().bit_and(4294967295.shl(32 - sh))
             w.write(keep.bit_or(j.consts[k].bit_and(4294967295).shl(sh)))
-        pc := vk_rec(1)
-        pc.write(addr + at)
-        vkCmdBindPipeline(cb, 1, pso)
-        vkCmdPushConstants(cb, j.p.layout, 32, 0, 8, addr_int(pc))
-        groups := (j.n + width - 1) / width
-        vkCmdDispatch(
-            cb,
-            groups.min(VK_ROW_GROUPS),
-            (groups + VK_ROW_GROUPS - 1) / VK_ROW_GROUPS,
-            1,
-        )
     at + (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+
+## The shape of a run of translated kernels on Vulkan (std.gpu.59): the arena's buffer and device address, then each
+## job's kernel, threads, threadgroup width and argument block size. Two runs of one shape record the same commands (the
+## argument blocks are at the same addresses); only the blocks' contents differ.
+fn vk_shape(live List[Job], arena int, addr int) List[int]
+    mut sig := [arena, addr]
+    for j in live
+        sig.push(j.p.msl)
+        sig.push(j.n)
+        sig.push(j.tg)
+        sig.push(msl.args_bytes(j.bufs.len(), j.consts.len()))
+    sig
+
+## Runs `live` from a kept command buffer when this run has the shape of the last one (std.gpu.59): the commands are
+## recorded once, and each later run of that shape writes its argument blocks and submits that buffer again, in place
+## of recording a bind, a push constant, a dispatch and a barrier a job (about 300 a decode token). False when the run is
+## not replayed: a job outside std.gpu.61, a new shape (remembered for the next run), or `AIL_VK_REPLAY=0`.
+fn Device.vk_replay(
+    self,
+    live List[Job],
+    base int,
+    addr int,
+    timing int,
+    nbytes int,
+) bool ! GpuError
+    if (env.get("AIL_VK_REPLAY") else "") == "0"
+        return false
+    for j in live
+        if j.p.msl == 0
+            return false
+    t0 := time.mono_ns()
+    sig := vk_shape(live, vk_st(self.vk, VK_ST_ARENA), addr)
+    if sig != self.libs.vk_sig
+        self.vk_drop_cb()
+        self.libs.vk_sig = sig
+        return false
+    unsafe
+        if self.libs.vk_cb == 0
+            cell := vk_rec(1)
+            cbai := vk_rec(4)
+            cbai.write(40)
+            cbai.offset(2).write(vk_st(self.vk, 5))
+            cbai.offset(3).write(w32(0, 1))
+            vk_check(
+                vkAllocateCommandBuffers(self.dev, addr_int(cbai), addr_int(cell)),
+                "vkAllocateCommandBuffers",
+            )?
+            cb := cell.read()
+            # no ONE_TIME_SUBMIT: the buffer is submitted again
+            begin := vk_rec(4)
+            begin.write(42)
+            vk_check(vkBeginCommandBuffer(cb, addr_int(begin)), "vkBeginCommandBuffer")?
+            bar := vk_rec(3)
+            bar.write(46)
+            bar.offset(2).write(w32(64, 96))
+            mut at := 0
+            for j in live
+                at = self.vk_msl_job(cb, j, base, addr, at)?
+                vkCmdPipelineBarrier(cb, 2048, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
+            bar.offset(2).write(w32(64, 8192))
+            vkCmdPipelineBarrier(cb, 2048, 16384, 0, 1, addr_int(bar), 0, 0, 0, 0)
+            vk_check(vkEndCommandBuffer(cb), "vkEndCommandBuffer")?
+            self.libs.vk_cb = cb
+            mem.free(cell)
+            mem.free(cbai)
+            mem.free(begin)
+            mem.free(bar)
+        else
+            mut at := 0
+            for j in live
+                at = vk_msl_args(j, base, at)
+        vk_copy(vk_st(self.vk, VK_ST_ARENA + 2), base, nbytes)
+        t1 := time.mono_ns()
+        cbs := vk_rec(1)
+        cbs.write(self.libs.vk_cb)
+        si := vk_rec(9)
+        si.write(4)
+        si.offset(5).write(1)
+        si.offset(6).write(addr_int(cbs))
+        vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
+        t2 := time.mono_ns()
+        vk_check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        mem.free(cbs)
+        mem.free(si)
+        if timing > 0
+            t3 := time.mono_ns()
+            ns := |a int, b int| (b - a).to_float() / 1000000.0
+            io.eprint("vulkan run: {live.len()} jobs replayed, written in {ns(t0, t1):.3} ms, submitted in {ns(t1, t2):.3} ms, wall {ns(t0, t3):.3} ms")
+    true
+
+## Frees the command buffer kept for the last run's shape, if any (std.gpu.59).
+fn Device.vk_drop_cb(self)
+    if self.libs.vk_cb == 0
+        return
+    unsafe
+        cbs := vk_rec(1)
+        cbs.write(self.libs.vk_cb)
+        vkFreeCommandBuffers(self.dev, vk_st(self.vk, 5), 1, addr_int(cbs))
+        mem.free(cbs)
+    self.libs.vk_cb = 0
 
 ## Writes `xs` to the start of the buffer as binary64, 8 bytes a number (std.gpu.10): the bits a `ulong` kernel reads.
 pub fn Buffer.write_f64(self, xs List[float])
