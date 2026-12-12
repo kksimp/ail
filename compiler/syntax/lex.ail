@@ -175,7 +175,7 @@ pub struct Token
     pub tok Tok
     pub pos ast.Pos
 
-## `[[fill]align][+][0][width][,][.precision][x|b|e]` after the `:` in `{expression:spec}`
+## `[[fill]align][+][0][width][,][.precision][x|b|e|g]` after the `:` in `{expression:spec}`
 ## (lex.str.7).
 pub struct FormatSpec
     pub fill char?
@@ -187,7 +187,7 @@ pub struct FormatSpec
     ## `x`: lowercase hexadecimal for an int.
     pub hex bool
     ## The other marks, each at most once: `+` (always a sign), `0` (zero padding), `,`
-    ## (thousands separators), `b` (binary int), `e` (exponent form of a float).
+    ## (thousands separators), `b` (binary int), `e` (exponent form of a float), `g` (shortest of fixed and exponent form).
     pub flags str
 
 ## A mistake: the rule it breaks and where. The parser keeps the message
@@ -1396,7 +1396,7 @@ fn Lexer.content(
                     "lex.str.7",
                     ast.Pos(line: line_no, col: colon + 2),
                     "invalid format specification `{shown}`: {spec_why(line[colon + 1..close])}",
-                    "a specification is `[[fill]align][+][0][width][,][.decimals][x|b|e]`, e.g. `\{n:>8}`, `\{n:08}`, `\{r:.2}`, `\{n:,}`, `\{n:b}`",
+                    "a specification is `[[fill]align][+][0][width][,][.decimals][x|b|e|g]`, e.g. `\{n:>8}`, `\{n:08}`, `\{r:.2}`, `\{n:,}`, `\{n:b}`",
                 )
             if code.len() == 1 and quoted
                 # Reported once for the whole string, after it closes (`placeholders`).
@@ -2083,7 +2083,7 @@ fn parse_spec(c List[char]) FormatSpec?
     if at(c, i) == 'x' and i < c.len()
         f.hex = true
         i += 1
-    elif (at(c, i) == 'b' or at(c, i) == 'e') and i < c.len()
+    elif (at(c, i) == 'b' or at(c, i) == 'e' or at(c, i) == 'g') and i < c.len()
         f.flags = "{f.flags}{c[i]}"
         i += 1
     if i < c.len()
@@ -2096,8 +2096,9 @@ fn parse_spec(c List[char]) FormatSpec?
 fn spec_clash(f FormatSpec) str
     if (f.hex or f.flags.contains("b")) and f.precision != none
         return "`x` and `b` take no `.N`"
-    if (f.hex or f.flags.contains("b") or f.flags.contains("e")) and f.flags.contains(",")
-        return "`,` goes with a decimal number, not `x`, `b` or `e`"
+    if (f.hex or f.flags.contains("b") or f.flags.contains("e") or f.flags.contains("g"))
+        and f.flags.contains(",")
+        return "`,` goes with a decimal number, not `x`, `b`, `e` or `g`"
     ""
 
 fn is_align(c char) bool
@@ -2181,7 +2182,7 @@ fn spec_why(c List[char]) str
         has_precision = true
         precision = spec_number(c, from, i) else MAX_FORMAT_WIDTH + 1
     mut typed := ""
-    if (at(c, i) == 'x' or at(c, i) == 'b' or at(c, i) == 'e') and i < c.len()
+    if (at(c, i) == 'x' or at(c, i) == 'b' or at(c, i) == 'e' or at(c, i) == 'g') and i < c.len()
         typed = "{c[i]}"
         i += 1
     if i < c.len()
@@ -2193,7 +2194,7 @@ fn spec_why(c List[char]) str
     if typed == "x" or typed == "b"
         if has_precision
             return "`x` and `b` take no `.N`"
-    "`,` goes with a decimal number, not `x`, `b` or `e`"
+    "`,` goes with a decimal number, not `x`, `b`, `e` or `g`"
 
 ## Whether a character literal's text holds a `"`, `\` or `{`, which a string
 ## would need escaped (so no fix is offered).
