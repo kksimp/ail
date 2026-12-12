@@ -1,0 +1,117 @@
+## std.gpu.51: a prefill batch of more than `token.PREFILL_SUB` (64) tokens. In the float modes its products take the whole batch
+## and its attention runs in sub-batches of 64 (half-precision activations: the one-job attention for the whole batch below
+## position 2048, sub-batches of the split one past it; f32 activations: sub-batches of `Prefill32.attn`); with `all`, and in the
+## integer mode, the batch runs as passes of 64. Its numbers are those of `Decoder.step` at each position within the float mode's
+## error. A one-layer model with caches of 2304 positions and batches of 150. Prints `gpu token big ok` on every host: where the
+## MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
+use std.gpu
+use std.gpu.token
+
+fn code(r int, c int) int
+    (r * 7 + c * 3 + r * c) % 16
+
+## The rows of a matrix in MLX's format, groups of 64: weights `q / 64 - 1 / 8` for 4-bit codes `q`.
+fn mlx_part(rows int, cols int, bias bool) token.QPart
+    token.QPart(
+        rows: rows,
+        w: bytes.from_list([
+            (code(i / (cols / 2), 2 * (i % (cols / 2))) + 16 * code(i / (cols / 2), 2 * (i % (cols / 2)) + 1)).to_u8()
+            for i in 0..rows * cols / 2
+        ]),
+        sc: bytes.from_list([
+            if i % 2 == 1 then 0x24.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 64 * 2
+        ]),
+        bi: bytes.from_list([
+            if i % 2 == 1 then 0xB0.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 64 * 2
+        ]),
+        bias: if bias then [0.0 for _r in 0..rows] else [],
+    )
+
+## The embedded input of position `p`.
+fn xv(p int) List[float]
+    [((p * 7 + i * 13) % 17).to_float() / 8.0 - 1.0 for i in 0..64]
+
+## The largest magnitude of `xs`.
+fn biggest(xs List[float]) float
+    mut big := 0.0
+    for v in xs
+        big = big.max(v.abs())
+    big
+
+## Batches of 150 at `p0` for the model with `planes` (-1, 0 or 1): the last token's logits and every token against `step`.
+fn check(dev gpu.Device, planes int, starts List[int]) ! gpu.GpuError
+    cfg := token.TokenCfg(
+        dim: 64,
+        nh: 2,
+        nkv: 1,
+        hd: 32,
+        ffn: 128,
+        layers: 1,
+        vocab: 100,
+        group: 64,
+        maxn: 2304,
+        planes: planes,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    qm := |rows int, cols int, bias bool| token.upload_qmat(dev, cols, [mlx_part(rows, cols, bias)])
+    layer := token.TokenLayer(
+        qkv: qm(128, 64, true)?,
+        o: qm(64, 64, false)?,
+        gu: qm(256, 64, false)?,
+        down: qm(64, 128, false)?,
+        ln1: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        ln2: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+    )
+    d := token.open_decoder(
+        dev,
+        cfg,
+        [layer],
+        token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        qm(100, 64, false)?,
+    )?
+    mut pf := token.open_prefiller(d, 150)?
+    mut filled := 0
+    for p0 in starts
+        while filled < p0
+            n := (p0 - filled).min(150)
+            pf.run([xv(filled + k) for k in 0..n], filled, false)?
+            filled += n
+        xs := [xv(p0 + k) for k in 0..150]
+        pf.run(xs, p0, false)?
+        lb := pf.read_logits()?
+        tb := pf.run(xs, p0, true)?
+        assert(tb.len() == 150, "a token after each")
+        for k in 0..150
+            ts := d.step(xs[k], p0 + k)?
+            ls := d.read_logits()?
+            tol := 0.01 * biggest(ls) + 0.000001
+            assert(
+                tb[k] == ts or ls[tb[k]] >= ls[ts] - tol,
+                "planes {planes}: the batch's token at {p0 + k}: {tb[k]} against {ts}",
+            )
+            if k == 149
+                mut worst := 0.0
+                for i in 0..ls.len()
+                    worst = worst.max((lb[i] - ls[i]).abs())
+                assert(worst <= tol, "planes {planes}: the batch's logits at {p0 + k}: {worst}")
+        filled = p0 + 150
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu token big ok")
+        return
+    if not dev.msl_simd()
+        print("gpu token big ok")
+        return
+    # half-precision activations: below 2048 the one-job attention of the whole batch, from 1990 sub-batches of the split one
+    check(dev, -1, [0, 1990])?
+    # f32 activations: sub-batches of `Prefill32.attn`
+    check(dev, 0, [0, 300])?
+    # the integer mode: passes of 64
+    check(dev, 1, [0])?
+    print("gpu token big ok")

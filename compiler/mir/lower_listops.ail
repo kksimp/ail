@@ -44,13 +44,16 @@ fn Lower.lower_list_build(mut self, r Val, e Ty, name str, npos ast.Pos, vs List
     kind := konst(key_kind(e), Ty.Int)
     Val(id: call("rt.map_counts", [kind, r.id], want), ty: want)
 
-## `xs.flatten()` of a receiver that is a value of its own (`fresh_temp`): the
-## inner lists' elements are moved into the result instead of copied deep.
-## Nothing else holds them and the receiver is gone after the call, so no
-## program can tell (own.val.1, type.coll.19; #1642). ail-llm's
-## `[rows(b) par for b in 0..n].flatten()` builds a `List[List[float]]` of
-## 8,960 rows this way at every layer.
-fn Lower.flatten_fresh(mut self, r Val, e Ty, npos ast.Pos) Val?
+## `xs.flatten()` of a receiver that is a value of its own (`fresh_temp`: a
+## comprehension, list literal or call; expr.comp.1, #1642): nobody
+## else holds that list or the lists in it (its elements were
+## copied in, own.val.1), and nothing reads it after the call, so the result
+## takes the inner lists' elements as they are, with no deep copy. A `par`
+## comprehension of rows then joined is the common case (one list of rows a
+## task). Any other receiver keeps the copy of `lower_list_build`.
+fn Lower.flatten_fresh(mut self, r Val, e Ty, recv ast.Expr, npos ast.Pos) Val?
+    if not self.fresh_temp(recv) or opt_off("flatfresh")
+        return none
     inner := e.elem() else return unsupported(npos, "`.flatten()` on `{r.ty.name()}`")
     size := konst(elem_bytes(inner), Ty.Int)
     Val(id: call("rt.list_flatten", [r.id, size], e), ty: e)

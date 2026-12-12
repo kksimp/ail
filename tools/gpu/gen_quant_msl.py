@@ -33,8 +33,17 @@ new += 'GEMV_MSL := "' + lit(read("gemv.h") + "\n" + read("gemvn.h")) + '"\n'
 new += 'GEMVS_MSL := "' + lit(read("gemvs.h")) + '"\n'
 # the float batched product of prefill (issue 2130): gemmf.h alone, its tile set by the defines in front
 new += 'GEMMF_MSL := "' + lit(read("gemmf.h")) + '"\n'
+# the MLX-shaped float batched product (std.gpu.55, Metal only): gemmx.h alone, its tile and options set by the defines in front
+new += 'GEMMX_MSL := "' + lit(read("gemmx.h")) + '"\n'
 # the stream form for a small batch (issue 2144): gemvst.h alone, its shape and tokens set by the defines in front
 new += 'GEMVST_MSL := "' + lit(read("gemvst.h")) + '"\n'
+# the flash attention of prefill (std.gpu.55): flash.h alone, its head dimension and block set by the defines in front (public:
+# tests/cases/std_gpu_flash.ail translates it on every host)
+new += 'pub FLASH_MSL := "' + lit(read("flash.h")) + '"\n'
+# the MLX-shaped flash attention of prefill (std.gpu.55, Metal only): flashmx.h alone, its shape set by the defines in front
+new += 'FLASHMX_MSL := "' + lit(read("flashmx.h")) + '"\n'
+# the flash-decoding attention of a decode step (std.gpu.50, Metal only): attndec.h alone, its shape set by the defines in front
+new += 'ATTNDEC_MSL := "' + lit(read("attndec.h")) + '"\n'
 if "--check" in sys.argv:
     if new != cur:
         print("std/gpu/quant.ail is out of date: run tools/gpu/gen_quant_msl.py")

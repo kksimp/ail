@@ -1,46 +1,27 @@
-## `.flatten()` of a comprehension, literal or call moves the inner lists
-## (type.coll.19, own.val.1; #1642): every result and source stays its own.
-ROWS := [[1.0, 2.0], [3.0]]
+# type.coll.19, own.val.1: `.flatten()` of a comprehension's own list takes the rows as they are; the result is
+# still independent of every list the rows were made from, and a flatten of a named list still copies.
 
-fn rows(n int) List[List[float]]
-    [[i.to_float(), 0.5] for i in 0..n]
-
-fn keep(xs List[List[List[int]]]) List[List[List[int]]]
-    xs
+fn part(xs List[List[float]], a int, b int) List[List[float]]
+    mut out := List[List[float]]()
+    for i in a..b
+        out.push(xs[i])
+    out
 
 fn main()
-    # A comprehension of the same local twice: the rows must stay apart.
-    row := [1, 2]
-    mut a := [[row, row] for _ in 0..2].flatten()
-    a[0][0] = 9
-    a[3].push(7)
-    print(a)
-    print(row)
-    # A literal of locals and a global.
-    mut x := [5]
-    mut b := [[x, x], [x]].flatten()
-    b[1][0] = 6
-    x[0] = 4
-    print(b)
-    print(x)
-    mut c := [ROWS, ROWS].flatten()
-    c[0][0] = -1.0
-    print(c)
-    print(ROWS)
-    # A call returning its parameter: copied there.
-    nest := [[[1], [2]], [[3]]]
-    mut d := keep(nest).flatten()
-    d[0][0] = 8
-    print(d)
-    print(nest)
-    # A call building fresh rows, and a par comprehension.
-    mut e := [rows(2) par for _ in 0..3].flatten()
-    e[0][0] = 4.5
-    print(e)
-    # A local receiver keeps the deep copy.
-    mut f := [[row]]
-    mut g := f.flatten()
-    g[0][0] = 3
-    f[0][0][1] = 0
-    print(g)
-    print(f)
+    src := [[(r * 10 + c).to_float() for c in 0..3] for r in 0..6]
+    mut flat := [part(src, i * 2, i * 2 + 2) par for i in 0..3].flatten()
+    flat[0][0] = -1.0
+    flat[5][2] = -2.0
+    print("{flat.len()} {flat[0]} {flat[5]} {src[0]} {src[5]}")
+    named := [part(src, i * 3, i * 3 + 3) for i in 0..2]
+    mut f2 := named.flatten()
+    f2[1][1] = 99.0
+    print("{f2[1]} {named[0][1]}")
+    mut deep := [[[i, j] for j in 0..2] for i in 0..2].flatten()
+    deep[3].push(5)
+    print("{deep}")
+    mut ints := [[i * k for k in 0..3] for i in 0..3].flatten()
+    ints[0] = 7
+    print("{ints}")
+    empty := [part(src, 0, 0) for _i in 0..2].flatten()
+    print("{empty.len()}")

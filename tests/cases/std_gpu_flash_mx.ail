@@ -1,0 +1,143 @@
+## std.gpu.55: the MLX-shaped flash attention of prefill (`quant.attn_flash_mx_pipeline`, `tools/gpu/msl/flashmx.h`, Metal only).
+## On Metal, batches at several positions, head dimensions and shapes (`quant.FlashMx`), with one part and with several added by
+## `attn_merge_tok`, are within `1e-4` of the attention computed here from the same f32 queries and half keys and values (`2e-3`
+## with half queries, `qh` or `qt`); on a SPIR-V device the pipeline is a `GpuError`. Prints `gpu flash mx ok` on every host.
+use std.gpu
+use std.gpu.decode
+use std.gpu.quant
+
+## The half-precision bits of `x`, a normal number with at most 11 significant bits or zero.
+fn half_bits(x float) int
+    if x == 0.0
+        return 0
+    mut a := x.abs()
+    mut e := 15
+    while a >= 2.0
+        a = a / 2.0
+        e += 1
+    while a < 1.0
+        a = a * 2.0
+        e -= 1
+    (if x < 0.0 then 0x8000 else 0) + e * 1024 + ((a - 1.0) * 1024.0).to_int()
+
+## A key or value of the test: a multiple of 1/16 in [-0.5, 0.5], exact in half precision.
+fn kv(i int, salt int) float
+    ((i * 37 + salt * 11) % 17 - 8).to_float() / 16.0
+
+fn halves(xs List[float]) bytes
+    mut out := List[u8]()
+    for x in xs
+        b := half_bits(x)
+        out.push((b % 256).to_u8())
+        out.push((b / 256).to_u8())
+    bytes.from_list(out)
+
+## The largest difference of one batch's MLX-shaped flash attention from the attention computed here. The caches hold exactly
+## the batch's positions.
+fn case(
+    dev gpu.Device,
+    f quant.FlashMx,
+    hd int,
+    nkv int,
+    rep int,
+    pos0 int,
+    ntok int,
+    nc int,
+) float ! gpu.GpuError
+    nh := nkv * rep
+    full := pos0 + ntok
+    stride := nh * hd + 2 * nkv * hd
+    q := [((i * 29 + 3) % 23 - 11).to_float() / 8.0 for i in 0..ntok * stride]
+    ks := [kv(i, 1) for i in 0..full * nkv * hd]
+    vs := [kv(i, 2) for i in 0..full * nkv * hd]
+    qb := dev.buffer(4 * ntok * stride)?
+    qb.write_f32(q)
+    kc := dev.upload(halves(ks))?
+    vc := dev.upload(halves(vs))?
+    out := dev.buffer(4 * ntok * nh * hd)?
+    part := dev.buffer(4 * ntok * nh * nc * (hd + 4))?
+    bk := f.block(hd)
+    span := ((full + nc - 1) / nc + bk - 1) / bk * bk
+    scale := 1.0 / hd.to_float().sqrt()
+    sb := decode.f32_bits(scale.to_f32())
+    p := quant.attn_flash_mx_pipeline(dev, hd, f)?
+    mut jobs := [gpu.Job(
+        p: p,
+        bufs: [qb, kc, vc, out, part],
+        consts: [pos0, ntok, nkv, rep, sb, stride, nc, span],
+        n: quant.attn_flash_mx_tgs(f, ntok, nkv, rep, nc) * 32 * f.nsg,
+        tg: 32 * f.nsg,
+    )]
+    if nc > 1
+        jobs.push(gpu.Job(
+            p: quant.gemv_entry_pipeline(dev, "attn_merge_tok", 1, 1, 1)?,
+            bufs: [part, out],
+            consts: [hd, nc],
+            n: ntok * nh * 32,
+            tg: 32,
+        ))
+    dev.run_all(jobs)?
+    got := out.read_f32(ntok * nh * hd)
+    mut worst := 0.0
+    for t in 0..ntok
+        n := pos0 + t + 1
+        for h in 0..nh
+            kvh := h / rep
+            mut s := List[float]()
+            mut mx := -1.0e30
+            for pp in 0..n
+                mut d := 0.0
+                for e in 0..hd
+                    d += q[t * stride + h * hd + e] * ks[(pp * nkv + kvh) * hd + e]
+                s.push(d * scale)
+                mx = mx.max(d * scale)
+            mut tot := 0.0
+            for pp in 0..n
+                s[pp] = (s[pp] - mx).exp()
+                tot += s[pp]
+            for e in 0..hd
+                mut o := 0.0
+                for pp in 0..n
+                    o += s[pp] * vs[(pp * nkv + kvh) * hd + e]
+                worst = worst.max((got[(t * nh + h) * hd + e] - o / tot).abs())
+    worst
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu flash mx ok")
+        return
+    if dev.spirv()
+        _ := quant.attn_flash_mx_pipeline(dev, 128, quant.FlashMx()) else
+            print("gpu flash mx ok")
+            return
+        assert(false, "std.gpu.55: the MLX-shaped flash attention is a GpuError on a SPIR-V device")
+    if not dev.msl_simd()
+        print("gpu flash mx ok")
+        return
+    shapes := [
+        quant.FlashMx(),
+        quant.FlashMx(pf: false),
+        quant.FlashMx(bk: 16),
+        quant.FlashMx(kf: true),
+        quant.FlashMx(bk: 16, kf: true, qt: true, pf: false),
+        quant.FlashMx(bk: 16, tr: 2, qt: true),
+        quant.FlashMx(nsg: 8),
+        quant.FlashMx(tr: 2, nsg: 2, qh: true),
+    ]
+    for f in shapes
+        for c in [
+            [128, 2, 6, 0, 64, 1],
+            [128, 2, 6, 300, 21, 1],
+            [128, 2, 6, 300, 64, 3],
+            [64, 2, 3, 37, 21, 1],
+            [32, 1, 2, 2040, 17, 5],
+            [64, 4, 1, 5, 3, 2],
+            [128, 2, 6, 0, 1, 1],
+        ]
+            err := case(dev, f, c[0], c[1], c[2], c[3], c[4], c[5])?
+            bound := if f.qh or f.qt then 0.002 else 0.0001
+            assert(
+                err <= bound,
+                "flash mx {f.name(c[0])} hd {c[0]} nkv {c[1]} rep {c[2]} pos0 {c[3]} ntok {c[4]} nc {c[5]}: off by {err}",
+            )
+    print("gpu flash mx ok")

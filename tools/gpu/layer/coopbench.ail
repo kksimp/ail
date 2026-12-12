@@ -1,0 +1,104 @@
+## Times the prefill products of a Qwen-style 1.5B layer (qkv 2048, o 1536, gate_up 17920 rows of 1536 columns, down 1536 of
+## 8960) on Q4_K weights: `gemm_k_pipeline` (the SIMD-group product, half weights, tile 32) against `gemm_c_pipeline` (16 x 16
+## cooperative matrices, std.gpu.55 and std.gpu.61, kksimp/ail#2508, tiles of 32 and 64), for batches of 128 and 512 tokens,
+## and prints each one's ms and TFLOP/s and the largest difference of the outputs. The weights are made up, so only the time
+## counts. Run: `./ail run tools/gpu/layer/coopbench.ail [REPS]` (Vulkan with `VK_KHR_cooperative_matrix`; `AIL_GPU=vulkan`
+## where a CUDA driver is present).
+use std.gpu
+use std.gpu.quant
+use std.env
+use std.time
+
+fn noise(n int, seed int) bytes
+    mut xs := List[u8]()
+    mut s := seed * 2654435761 % 4294967296
+    for _i in 0..4096
+        s = (s * 1103515245 + 12345) % 2147483648
+        xs.push((s / 65536 % 256).to_u8())
+    mut b := bytes.from_list(xs)
+    while b.len() < n
+        b = b.concat(b)
+    b[0..n]
+
+## Q4_K blocks of `rows` rows of `cols` columns with d 2^-9 and dmin 2^-10, so the outputs stay finite.
+fn q4k(rows int, cols int, seed int) bytes
+    n := rows * cols / 256
+    raw := noise(144 * n, seed)
+    mut xs := List[u8]()
+    for b in 0..n
+        xs.extend([0x00.to_u8(), 0x18.to_u8(), 0x00.to_u8(), 0x14.to_u8()])
+        for i in 4..144
+            xs.push(raw[144 * b + i])
+    bytes.from_list(xs)
+
+fn ms(ns int) float
+    ns.to_float() / 1000000.0
+
+fn time_jobs(dev gpu.Device, jobs List[gpu.Job], reps int) float ! gpu.GpuError
+    dev.run_all(jobs)?
+    t0 := time.mono_ns()
+    for _ in 0..reps
+        dev.run_all(jobs)?
+    ms(time.mono_ns() - t0) / reps.to_float()
+
+fn main() ! gpu.GpuError
+    args := env.args()
+    reps := if args.len() > 0 then (args[0].to_int() else 10) else 10
+    dev := gpu.open()?
+    if not dev.coop_matrix()
+        print("coopbench: no cooperative matrices on {dev.name()} (Vulkan with VK_KHR_cooperative_matrix; AIL_GPU_VK_COOP)")
+        return
+    print("coopbench: {dev.name()}")
+    names := ["qkv", "o", "gate_up", "down"]
+    shapes := [[2048, 1536], [1536, 1536], [17920, 1536], [1536, 8960]]
+    for ntok in [128, 512]
+        mut total := [0.0, 0.0, 0.0]
+        for si in 0..shapes.len()
+            name := names[si]
+            rows := shapes[si][0]
+            cols := shapes[si][1]
+            w := dev.upload(q4k(rows, cols, rows + cols))?
+            x := dev.buffer(4 * ntok * cols)?
+            x.write_f32([((t * 7) % 23).to_float() / 23.0 - 0.5 for t in 0..ntok * cols])
+            bias := dev.buffer(4 * rows)?
+            mut outs := List[List[float]]()
+            mut line := "{ntok} tokens {name} {rows} x {cols}:"
+            for k in 0..3
+                bt := [32, 32, 64][k]
+                p := if k == 0 then quant.gemm_k_pipeline(
+                    dev,
+                    4,
+                    32,
+                    true,
+                )? else quant.gemm_c_pipeline(dev, 4, bt)?
+                out := dev.buffer(4 * ntok * rows)?
+                job := quant.gemm_k_job(
+                    p,
+                    w,
+                    x,
+                    bias,
+                    out,
+                    rows,
+                    cols,
+                    ntok,
+                    false,
+                    bt,
+                    rows,
+                    0,
+                    [],
+                )
+                t := time_jobs(dev, [job], reps)?
+                total[k] = total[k] + t
+                tf := 2.0 * rows.to_float() * cols.to_float() * ntok.to_float() / (t * 1000000000.0)
+                label := if k == 0 then "simdgroup" else "coop{bt}"
+                line = "{line} {label} {t:.3} ms ({tf:.2} TFLOP/s)"
+                outs.push(out.read_f32(ntok * rows))
+            mut top := 0.0
+            mut diff := 0.0
+            for i in 0..ntok * rows
+                top = top.max(outs[0][i].abs())
+                diff = diff
+                    .max((outs[1][i] - outs[0][i]).abs())
+                    .max((outs[2][i] - outs[0][i]).abs())
+            print("{line}; largest difference {diff:.3e} of {top:.3e}")
+        print("{ntok} tokens, a layer's products: simdgroup {total[0]:.3} ms, coop32 {total[1]:.3} ms, coop64 {total[2]:.3} ms")

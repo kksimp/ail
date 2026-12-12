@@ -1421,6 +1421,9 @@ fn upsample_extras_f(m Meta, f FrameHdr, chans List[Chan], ow int, oh int) List[
         out.push(if k > 1 then upsample(a, c.w, c.h, k, up_weights(m, k), ow, oh) else a)
     out
 
+# libjxl's decoder refuses this case, so there is no reference to test a decode against.
+EC_APART_WHY := "an extra channel upsampled apart with patches in an upsampled frame (libjxl refuses it)"
+
 # Upsampled extra channels as rounded channels beside their float samples (kept so that
 # blending and patches see them unrounded, as libjxl's).
 fn ecs_of(
@@ -2570,6 +2573,8 @@ struct FrameHdr
     nseed int
     # Set by to_jpeg: decode_vardct gives the quantized coefficients (jpeg_coefs).
     jpeg bool
+    # A reference frame saved before its colour transform (YCbCr kept for patches).
+    sbct bool
 
 fn read_blending(mut b Br, nextra int, full bool) List[int]
     mode := b.u32(0, 0, 0, 1, 0, 2, 2, 3)
@@ -2619,14 +2624,19 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
         ecups: [],
         nseed: 0,
         jpeg: false,
+        sbct: false,
     )
     nextra := m.extras.len()
     # An extra channel's dim_shift (std.jxl.7) multiplies its upsampling: it is coded that
     # much smaller and upsampled by the product (as libjxl, at most 8).
     for e in m.extras
         f.ecups.push(1 << e.shift)
+    # An all-default header keeps the X scale 3 whatever the image, as libjxl's decoder
+    # does; otherwise it is coded only on an XYB VarDCT frame and is 2 elsewhere.
     if b.flag()
         return f
+    if not m.xyb
+        f.xqm = 2
     f.kind = b.u(2)
     f.modular = b.u(1) == 1
     f.flags = b.u64()
@@ -2695,7 +2705,7 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
     resets := (f.kind == 0 or f.kind == 3) and f.blend == 0 and full
     if f.kind == 2
         or (resets and not f.is_last and (f.duration == 0 or f.save_as != 0) and f.kind != 1)
-        b.skip(1)
+        f.sbct = b.flag()
     n := b.u32(0, 0, 4, 0, 5, 16, 10, 48)
     b.skip(n * 8)
     if not b.flag()
@@ -2991,17 +3001,12 @@ fn decode_frame(
     nlg := lgx * lgy
     ntoc := if ng == 1 and f.npasses == 1 then 1 else 2 + nlg + ng * f.npasses
     toc := read_toc(mut b, ntoc, logtab)?
-    if (f.flags & 17) != 0 and (f.ycc or not m.xyb)
-        return bad(JxlKind.Unsupported, "splines or noise on a frame that is not XYB")
+    if (f.flags & 17) != 0 and f.ycc and not f.modular
+        return bad(JxlKind.Unsupported, "splines or noise on a VarDCT YCbCr frame")
     if not f.modular
         dv := decode_vardct(mut b, f, m, logtab, toc, ntoc == 1, fw, fh, xrefs)?
         b.pos = toc.end * 8
         return dv
-    if (f.gab or f.epf != 0) and not m.xyb and m.depth.float
-        return bad(
-            JxlKind.Unsupported,
-            "a restoration filter on a modular frame of floating-point samples",
-        )
     single := ntoc == 1
     mut s := if single then b else b.at(toc.offs[0], toc.offs[0] + toc.sizes[0])
     mut patches := List[int]()
@@ -3019,7 +3024,7 @@ fn decode_frame(
         gtree = read_tree(mut s, logtab)?
         gcode = read_code(mut s, gtree.leaves, logtab)?
     bits := m.depth.bits
-    ncol := if m.space == 1 and not m.xyb then 1 else 3
+    mut ncol := if m.space == 1 and not m.xyb then 1 else 3
     mut chans := List[Chan]()
     mut i := 0
     while i < ncol
@@ -3030,10 +3035,7 @@ fn decode_frame(
     # Extra channels upsampled more than the colour.
     mut ecx := f.ecups.any(|u| u != f.ups)
     if ecx and (f.flags & 2) != 0 and f.ups > 1
-        return bad(
-            JxlKind.Unsupported,
-            "an extra channel upsampled apart with patches in an upsampled frame",
-        )
+        return bad(JxlKind.Unsupported, EC_APART_WHY)
     for mut c in chans
         c.d = zeros(c.w * c.h)
     out := decode_modular(mut s, mut chans, 0, has_gt, gtree, gcode, gd, logtab)?
@@ -3161,6 +3163,14 @@ fn decode_frame(
     if patches.len() > 0 and not m.xyb
         mut no_col := List[List[float]]()
         add_patches(mut no_col, mut chans, ncol, fw, fh, patches, m, xrefs)?
+    if (sp.dct.len() > 0 or nlut.len() > 0) and not m.xyb and ncol == 1
+        # Splines and noise draw on three planes, so grey becomes colour (as libjxl
+        # gives it).
+        chans.insert(1, chans[0])
+        chans.insert(1, chans[0])
+        ncol = 3
+    if sp.dct.len() > 0 and not m.xyb
+        features_int(mut chans, ncol, fw, fh, f, m, sp, [])?
     b.pos = toc.end * 8
     if (f.ups > 1 or ecx) and not (m.xyb and ncol == 3)
         wt := up_weights(m, f.ups)
@@ -3168,19 +3178,11 @@ fn decode_frame(
             upsample_chan(chans[c], fw, fh, f.ups, wt, f.cw, f.ch) par
             for c in 0..ncol
         ] else chans[0..ncol]
+        if nlut.len() > 0
+            features_int(mut up, ncol, f.cw, f.ch, f, m, no_splines(), nlut)?
         mut ecf := List[List[float]]()
         up.extend(ecs_of(m, f, chans[ncol..], f.cw, f.ch, mut ecf))
-        return Decoded(
-            chans: up,
-            px8: [],
-            w: f.cw,
-            h: f.ch,
-            rgb: false,
-            xyb: [],
-            col: [],
-            ycc: false,
-            ecf: ecf,
-        )
+        return modular_ycc(up, ncol, f.cw, f.ch, f, m, ecf)
     # An XYB modular frame (I.3, used as a patch source): Y, X and B scaled by the LF
     # dequant factors, B relative to Y.
     mut xyb := List[List[float]]()
@@ -3245,8 +3247,6 @@ fn decode_frame(
                 ycc: false,
                 ecf: ecf,
             )
-        if f.ups > 1
-            return bad(JxlKind.Unsupported, "an upsampled XYB modular frame that is not shown")
         return Decoded(
             chans: chans,
             px8: [],
@@ -3258,6 +3258,10 @@ fn decode_frame(
             ycc: false,
             ecf: ecf,
         )
+    if nlut.len() > 0 and not m.xyb
+        features_int(mut chans, ncol, fw, fh, f, m, no_splines(), nlut)?
+    if not m.xyb
+        return modular_ycc(chans, ncol, fw, fh, f, m, ecf)
     Decoded(
         chans: chans,
         px8: [],
@@ -3270,11 +3274,72 @@ fn decode_frame(
         ecf: ecf,
     )
 
-# The restoration filters (J) on an integer modular frame's colour: Gaborish and the
-# edge-preserving filter with the header's sigma, on the samples as fractions of their
-# maximum (grey as three equal channels), rounded back.
+# An integer modular frame that is not XYB, as decoded. A YCbCr one (F.2) has Cb, Y and
+# Cr as fractions of their maximum, Y offset by 128/255, turned into RGB as on a
+# JPEG-transcoded frame; a reference frame saved before the colour transform keeps them.
+fn modular_ycc(
+    chans List[Chan],
+    ncol int,
+    w int,
+    h int,
+    f FrameHdr,
+    m Meta,
+    ecf List[List[float]],
+) Decoded
+    if not f.ycc or ncol != 3 or (f.kind == 2 and f.sbct)
+        return Decoded(
+            chans: chans,
+            px8: [],
+            w: w,
+            h: h,
+            rgb: false,
+            xyb: [],
+            col: [],
+            ycc: false,
+            ecf: ecf,
+        )
+    pl := [unit_floats(chans[c].d, m.depth) for c in 0..3]
+    mut out := ycc_to_rgb(pl, w * h, (1 << out_bits(m)) - 1)
+    out.extend(chans[3..])
+    Decoded(
+        chans: out,
+        px8: [],
+        w: w,
+        h: h,
+        rgb: true,
+        xyb: [],
+        col: if f.kind == 0 or f.kind == 3 then pl else List[List[float]](),
+        ycc: true,
+        ecf: ecf,
+    )
+
+# Splines and noise (K.4, K.5) on a modular frame's three colour channels, as
+# libjxl draws them: on the samples as fractions of their maximum, with the default
+# chroma-from-luma (X 0, B 1), rounded back.
+fn features_int(
+    mut chans List[Chan],
+    ncol int,
+    w int,
+    h int,
+    f FrameHdr,
+    m Meta,
+    sp Splines,
+    nlut List[float],
+) ! JxlError
+    mut pl := List[List[float]]()
+    for c in 0..ncol
+        pl.push(unit_floats(chans[c].d, m.depth))
+    if sp.dct.len() > 0
+        draw_features(mut pl, w, h, f, sp, [], 0.0, 1.0)?
+    if nlut.len() > 0
+        add_noise(mut pl, w, h, 128 << f.gshift, f.nseed, nlut, 0.0, 1.0)
+    for c in 0..ncol
+        chans[c].d = from_unit(pl[c], m.depth)
+
+# The restoration filters (J) on a modular frame's colour that is not XYB: Gaborish and
+# the edge-preserving filter with the header's sigma, on the samples as fractions of
+# their maximum (grey as three equal channels), rounded back to samples.
 fn restore_int(mut chans List[Chan], ncol int, fw int, fh int, f FrameHdr, m Meta)
-    sc := ((1 << m.depth.bits) - 1).to_float()
     mut pl := List[List[float]]()
     for c in 0..3
         pl.push(unit_floats(chans[c.min(ncol - 1)].d, m.depth))
@@ -3284,11 +3349,7 @@ fn restore_int(mut chans List[Chan], ncol int, fw int, fh int, f FrameHdr, m Met
         nb := cdiv(fw, 8)
         pl = epf(pl, fw, fh, f.epf, epf_inv_modular(f.msigma, nb * cdiv(fh, 8)), nb)
     for c in 0..ncol
-        mut d := List[int]()
-        d.reserve(fw * fh)
-        for v in pl[c]
-            d.push((v * sc + 0.5).floor().to_int())
-        chans[c].d = d
+        chans[c].d = from_unit(pl[c], m.depth)
 
 # ---------------------------------------------------------------- VarDCT (18181-1 I, std.jxl.8)
 
@@ -5086,6 +5147,19 @@ fn ycc_to_rgb(img List[List[float]], n int, maxv int) List[Chan]
         Chan(w: 0, h: 0, hs: 0, vs: 0, d: bl),
     ]
 
+# A VarDCT frame of an image that is not XYB and not YCbCr: its planes are the colour
+# channels as fractions of their maximum.
+fn plain_to_rgb(img List[List[float]], maxv int) List[Chan]
+    mx := maxv.to_float()
+    mut out := List[Chan]()
+    for pl in img
+        mut d := List[int]()
+        d.reserve(pl.len())
+        for v in pl
+            d.push(unit_code(v, mx, maxv))
+        out.push(Chan(w: 0, h: 0, hs: 0, vs: 0, d: d))
+    out
+
 fn unit_code(v float, mx float, maxv int) int
     (v * mx + 0.5).floor().to_int().max(0).min(maxv)
 
@@ -5415,13 +5489,11 @@ fn decode_vardct(
     lfi := 4 + f.lf_level
     if uself and (lfi >= xrefs.len() or xrefs[lfi].len() != 3)
         return bad(JxlKind.BadStream, "a frame that takes its LF from a missing LF frame")
-    if not f.ycc
+    if not f.ycc and m.xyb
         check_enums(m)?
-        if m.space > 1 or (not m.icc and not [13, 8, 1, 17, -1, 18, 16].contains(m.tf))
-            return bad(
-                JxlKind.Unsupported,
-                "an XYB image with transfer function {m.tf} (unknown is not handled)",
-            )
+        # An unknown transfer (2) comes out linear, as jxl-oxide gives it (libjxl refuses it).
+        if m.space > 1 or (not m.icc and not [13, 8, 1, 17, -1, 18, 16, 2].contains(m.tf))
+            return bad(JxlKind.Unsupported, "an XYB image with transfer function {m.tf}")
         if m.tf == 18 and not (m.itarget > 0.0 and m.itarget.is_finite())
             return bad(JxlKind.BadStream, "an HLG image with intensity target {m.itarget}")
     mut tab := vd_tab()
@@ -5476,11 +5548,6 @@ fn decode_vardct(
     mut ech := List[Chan]()
     for ei, e in m.extras.enumerate()
         ech.push(extra_chan(f, ei, fw, fh))
-    if f.ecups.any(|u| u != f.ups) and (f.flags & 2) != 0 and f.ups > 1
-        return bad(
-            JxlKind.Unsupported,
-            "an extra channel upsampled apart with patches in an upsampled frame",
-        )
     mut estop := 0
     mut etrs := List[Transform]()
     if ech.len() > 0
@@ -5763,15 +5830,12 @@ fn decode_vardct(
     mut ecdone := false
     if patches.len() > 0
         if f.ycc
-            return bad(JxlKind.Unsupported, "patches on a YCbCr frame")
+            return bad(JxlKind.Unsupported, "patches on a VarDCT YCbCr frame")
         # Patches are drawn on extra channels at the frame's size: ones upsampled apart
         # from the colour first.
         if f.ecups.any(|u| u != f.ups)
             if f.ups > 1
-                return bad(
-                    JxlKind.Unsupported,
-                    "an extra channel upsampled apart with patches in an upsampled frame",
-                )
+                return bad(JxlKind.Unsupported, EC_APART_WHY)
             mut ef := List[List[float]]()
             ech = ecs_of(m, f, ech, fw, fh, mut ef)
             ecdone = true
@@ -5792,7 +5856,7 @@ fn decode_vardct(
         out = [u0, u1, u2]
     if nlut.len() > 0
         add_noise(mut out, ow, oh, 128 << f.gshift, f.nseed, nlut, base_x, base_b)
-    if not f.ycc and whole_rgba8(f, m)
+    if not f.ycc and m.xyb and whole_rgba8(f, m)
         return Decoded(
             chans: [],
             px8: xyb_to_rgba8(out, ow * oh, m),
@@ -5804,13 +5868,16 @@ fn decode_vardct(
             ycc: false,
             ecf: [],
         )
-    mut chans := if f.ycc then ycc_to_rgb(out, ow * oh, (1 << out_bits(m)) - 1) else xyb_to_rgb(
+    maxv := (1 << out_bits(m)) - 1
+    mut chans := if f.ycc then ycc_to_rgb(out, ow * oh, maxv) elif m.xyb then xyb_to_rgb(
         out,
         ow * oh,
-        (1 << out_bits(m)) - 1,
+        maxv,
         m,
-    )
-    if m.space == 1
+    ) else plain_to_rgb(out, maxv)
+    # Grey from XYB gives its green; a grey image coded as three planes otherwise keeps
+    # them, as libjxl gives it.
+    if m.space == 1 and m.xyb
         chans = [chans[1]]
     mut ecf := List[List[float]]()
     if ech.len() > 0
@@ -5826,7 +5893,8 @@ fn decode_vardct(
         w: ow,
         h: oh,
         rgb: true,
-        xyb: if f.kind == 1 or (f.kind == 2 and not f.ycc) then out else List[List[float]](),
+        xyb: if f.kind == 1
+            or (f.kind == 2 and m.xyb and not f.ycc) then out else List[List[float]](),
         col: if f.kind == 0 or f.kind == 3 then out else List[List[float]](),
         ycc: f.ycc,
         ecf: ecf,
@@ -5977,10 +6045,6 @@ fn add_patches(
         rh := src[src.len() - 1][1].to_int()
         if x < 0 or y < 0 or x0 + w > rw or y0 + h > rh or x + w > fw or y + h > fh
             return bad(JxlKind.BadStream, "a patch outside its frame")
-        for c in 0..nc + ne
-            md := ps[at0 + 3 * (if c < nc then 0 else 1 + c - nc)]
-            if md >= 2 and fbits[c]
-                return bad(JxlKind.Unsupported, "patch blend mode {md} on floating-point samples")
         # Alpha blending the colour also sets its alpha channel, whatever that channel's
         # own mode.
         cm := ps[at0]
@@ -6003,15 +6067,15 @@ fn add_patches(
                     md := ps[at0 + 3 * k]
                     if md == 0
                         continue
-                    if fbits[c]
+                    dp := if c < nc then m.depth else m.extras[c - nc].depth
+                    if fbits[c] and md == 1
                         # Replace: the reference's bits.
                         ints[c - ioff].d[at] = src[c][sat].to_int()
-                        dp := if c < nc then m.depth else m.extras[c - nc].depth
                         pl[c][at] = float_of(ints[c - ioff].d[at], dp.bits, dp.exp)
                         continue
                     ai := ps[at0 + 3 * k + 1]
                     cl := ps[at0 + 3 * k + 2] == 1
-                    nv := src[c][sat] / scale[c]
+                    nv := ref_unit(src[c][sat], fbits[c], scale[c], dp)
                     na := if ne > 0 then ref_unit(
                         src[nc + ai][sat],
                         fbits[nc + ai],
@@ -6023,6 +6087,9 @@ fn add_patches(
                     # add is add, above or below.
                     mdx := if ne > 0 or md < 4 then md elif md < 6 then 1 else 2
                     pl[c][at] = patch_mix(mdx, nv, old[c], na, oa, c == nc + ai and ne > 0, cl)
+                    if fbits[c]
+                        # Floating-point samples keep their bits, the blend rounded to them.
+                        ints[c - ioff].d[at] = bits_of(pl[c][at], dp.bits, dp.exp)
                 xx += 1
             yy += 1
     # The blended planes back: XYB as they are, integers rounded half up.
@@ -7011,6 +7078,61 @@ fn float_of(v int, bits int, exp int) float
         return sign * frac * 2.0.pow((1 - bias).to_float())
     sign * (1.0 + frac) * 2.0.pow((e - bias).to_float())
 
+# A float as the nearest floating-point sample of `bits` bits, `exp` of them the
+# exponent (ties to even); beyond the largest finite value, infinity.
+fn bits_of(x float, bits int, exp int) int
+    mant := bits - 1 - exp
+    sgn := if x < 0.0 or (x == 0.0 and 1.0 / x < 0.0) then 1 << (bits - 1) else 0
+    a := x.abs()
+    emax := (1 << exp) - 1
+    if a.is_nan()
+        return sgn | (emax << mant) | 1
+    bias := (1 << (exp - 1)) - 1
+    if a == 0.0
+        return sgn
+    mut e := a.log2().floor().to_int()
+    if a < 2.0.pow(e.to_float())
+        e -= 1
+    elif a >= 2.0.pow((e + 1).to_float())
+        e += 1
+    # Subnormals share the smallest exponent.
+    q := (e.max(1 - bias) - mant).to_float()
+    mut mf := round_even(a / 2.0.pow(q))
+    mut be := e.max(1 - bias) + bias
+    if e < 1 - bias
+        be = 0
+        if mf >= (1 << mant)
+            be = 1
+            mf -= 1 << mant
+    else
+        if mf >= (2 << mant)
+            mf = mf / 2
+            be += 1
+        mf -= 1 << mant
+    if be >= emax
+        return sgn | (emax << mant)
+    sgn | (be << mant) | mf
+
+fn round_even(v float) int
+    f := v.floor()
+    d := v - f
+    n := f.to_int()
+    if d > 0.5 or (d == 0.5 and n % 2 == 1) then n + 1 else n
+
+# Nominal 0..1 floats back as samples: integers rounded half up, floating point to its
+# nearest bits.
+fn from_unit(pl List[float], dp Depth) List[int]
+    mut d := List[int]()
+    d.reserve(pl.len())
+    if dp.float
+        for v in pl
+            d.push(bits_of(v, dp.bits, dp.exp))
+    else
+        sc := ((1 << dp.bits) - 1).to_float()
+        for v in pl
+            d.push((v * sc + 0.5).floor().to_int())
+    d
+
 # Integer or floating-point samples as nominal 0..1 floats.
 fn unit_floats(d List[int], dp Depth) List[float]
     mut out := List[float]()
@@ -7098,8 +7220,12 @@ fn frame_floats(dc Decoded, m Meta) List[float] ! JxlError
     nc := dc.chans.len() - ne
     mut cols := List[List[float]]()
     if dc.col.len() == 3
-        cols = if dc.ycc then ycc_floats(dc.col, n) else xyb_floats(dc.col, n, m)
-        if m.space == 1
+        cols = if dc.ycc then ycc_floats(dc.col, n) elif m.xyb then xyb_floats(
+            dc.col,
+            n,
+            m,
+        ) else dc.col
+        if m.space == 1 and m.xyb
             cols = [cols[1], cols[1], cols[1]]
     elif dc.rgb
         # Converted colour with no float planes (not expected): its integers.
@@ -7251,7 +7377,17 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
         if f.kind == 1
             # An LF frame (I.2.2): its XYB samples are the LF of a later frame.
             if dc.xyb.len() != 3
-                return bad(JxlKind.Unsupported, "an LF frame that is not XYB")
+                # A modular LF frame of an image that is not XYB: its samples as fractions
+                # of their maximum, B absolute (as libjxl reads it).
+                nlc := dc.chans.len() - m.extras.len()
+                if (nlc != 3 and nlc != 1) or dc.rgb
+                    return bad(JxlKind.Unsupported, "an LF frame that is not XYB, RGB or grey")
+                # Grey gives all three planes.
+                xrefs[3 + f.lf_level] = [
+                    unit_floats(dc.chans[c.min(nlc - 1)].d, m.depth)
+                    for c in 0..3
+                ]
+                continue
             xrefs[3 + f.lf_level] = dc.xyb
             continue
         if f.kind == 2 and dc.xyb.len() == 3
@@ -8003,8 +8139,6 @@ fn draw_features(
 ) ! JxlError
     if sp.dct.len() == 0
         return
-    if f.ups > 1
-        return bad(JxlKind.Unsupported, "splines on an upsampled frame")
     check_spline_area(sp, bx, bb, f.cw * f.ch)?
     draw_splines(mut img, w, h, sp, bx, bb)
 

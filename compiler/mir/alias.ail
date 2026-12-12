@@ -5,7 +5,8 @@
 ##
 ## Two list values are known to be different lists when, with copies and `data` taken off, they are two different
 ## values each of which is a parameter of the function or a list this function made (`rt.list_new`,
-## `rt.list_new_for`, `rt.list_copy`), and at least one is made here or both are parameters. A list made here is
+## `rt.list_news`, `rt.list_new_for`, `rt.list_copy`), and at least one is made here or both are parameters; or
+## one is made here and the other was taken in the same block where nothing could hold it (`alias_unseen`). A list made here is
 ## held by nothing else until it is stored or passed on, and the function's own code is what the pass reads. Two
 ## parameters that are both read are never in question; a parameter that is written is a `mut` parameter, which
 ## no other argument of the call overlaps: another `mut` argument may not (own.excl.1), and a read-only one is
@@ -41,7 +42,7 @@ pub fn alias_list(f Func, defs List[Def], base int) int
 fn alias_fresh(f Func, defs List[Def], v int) bool
     i := inst_of(f, defs, v) else return false
     i.op == "call"
-        and (i.name == "rt.list_new" or i.name == "rt.list_new_for" or i.name == "rt.list_copy")
+        and (i.name == "rt.list_new" or i.name == "rt.list_news" or i.name == "rt.list_new_for" or i.name == "rt.list_copy")
 
 ## A parameter of the function, when nothing jumps back to the entry (which would give it another value).
 fn alias_param(f Func, v int) bool
@@ -66,7 +67,34 @@ pub fn alias_apart(f Func, defs List[Def], x int, y int) bool
     fy := alias_fresh(f, defs, ly)
     px := alias_param(f, lx)
     py := alias_param(f, ly)
-    (fx and (fy or py)) or (fy and px) or (px and py)
+    (fx and (fy or py))
+        or (fy and px)
+        or (px and py)
+        or (fx and alias_unseen(f, defs, lx, ly))
+        or (fy and alias_unseen(f, defs, ly, lx))
+
+## Whether the list `x`, made in this function, is a different list from `y` because `y` was taken in `x`'s block
+## while nothing could hold `x`: before `x` was made (`x` did not exist), or after it with no instruction between
+## them, `y`'s own included, reading `x` except for its length, capacity, elements' address or a bounds check (`x`
+## was in no list, field or call, so no load or call could give it). The row a comprehension reads,
+## `[[v + b[r] for v in out[r]] for r in ...]`, is apart from the row it pushes (native.vec.4).
+fn alias_unseen(f Func, defs List[Def], x int, y int) bool
+    dx := defs[x]
+    dy := defs[y]
+    if dx.at < 0 or dy.at < 0 or dx.block != dy.block or opt_off("aliasunseen")
+        return false
+    if dy.at < dx.at
+        return true
+    insts := f.blocks[dx.block].insts
+    for k in dx.at + 1..dy.at + 1
+        i := insts[k]
+        if i.operands().contains(x)
+            and i.op != "len"
+            and i.op != "cap"
+            and i.op != "data"
+            and i.op != "bounds"
+            return false
+    true
 
 fn alias_is_list(t Ty) bool
     match t
