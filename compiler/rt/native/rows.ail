@@ -127,6 +127,15 @@ fn rows_q_check(
         return 0
     rows_shape(n / xk, nb, load64(list_addr(sx)), cn, 0, r1 - r0, 0)
 
+## The scale `d` of block `h` of the row of `kind` at `bp` (`stride` bytes a block) in the general loop of `rows_q`: MXFP4's
+## exponent, IQ4_XS's 6-bit scale times its super-block's half, else the half at the block's start.
+fn rows_q_scale(kind int, bp int, h int, stride int) float
+    if kind == 10
+        return bq_iq4_scale(10, bp, h)
+    if kind == 8
+        return bq_moe_scale(8, bp + h * stride)
+    rows_f16(bp + h * stride)
+
 fn rows_trap(code int, name str, head str, tail str)
     flush()
     out_str(head)
@@ -722,10 +731,7 @@ fn rows_q(
                 mut acc := 0.0
                 mut oo := o
                 for h in 0..nb
-                    d := if kind == 10 then bq_iq4_scale(10, bp, h) elif kind == 8 then bq_moe_scale(
-                        8,
-                        bp + h * stride,
-                    ) else rows_f16(bp + h * stride)
+                    d := rows_q_scale(kind, bp, h, stride)
                     sxv := loadf(sxd + 8 * (h * k + j))
                     if kind == 2 or kind == 4
                         dmin := rows_f16(bp + h * stride + 2)
