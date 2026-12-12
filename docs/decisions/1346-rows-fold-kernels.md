@@ -68,7 +68,8 @@ of the rewritten blocks, so the bits stay. MXFP4 is still rewritten.
 
 - x86-64 with AVX-VNNI or AVX512-VNNI (compiler/x64/kernels_rq80.ail): the weights plus 128 by `vpdpbusd` into lanes started
   at `-128 * sum(x)`, which is made once a call for every block (the two-pass `rt.vec_mq80_dp` made it again for every
-  pair of rows). x86-64 with AVX2 only keeps the two-pass path: `vpmaddubsw` of a biased weight saturates.
+  pair of rows). x86-64 with AVX2 only takes the AVX2 forms (`vec_rq80a` and the rest, 2026-12-12): `vpmaddubsw` of a
+  biased weight saturates, so activations and weights are made signed words and summed by `vpmaddwd` (see below).
 - ARM64 with `sdot` (compiler/a64/kernels_rq80.ail): signed weights straight into `sdot` by element.
 - `AIL_CPU_GEMM=0` and `AIL_ROWS4=0` keep the two-pass paths.
 
@@ -92,3 +93,12 @@ are. The bits are those of the generic Q4_0 path (`bytes_rows_qx` compares each 
 `rows_q4_0`): 15 tok/s on the old route to 69-77 with AVX-VNNI and 38 with AVX2 only (`AIL_VNNI=0`); the generic path
 alone was 10. With the table changed on purpose, 5 lines of `bytes_rows_qx` differed on x86-64 (VNNI: `vec_rq84`; AVX2:
 `vec_qx8q4`) and 5 on ARM64.
+
+AVX2 forms (2026-12-12): on x86-64 with neither AVX-VNNI nor AVX512-VNNI the one-pass kernels run as `vec_rq80a`,
+`vec_rq84a`, `vec_rq85a`, `vec_rq8na` and `vec_rq8xa`: a call first writes every block's activations as signed words to
+the scratch (the even and odd bytes apart, 64 bytes a lane a block instead of the 4 of `-128 * sum(x)`), each block's
+weights are made words in the frame, and `vpmaddwd` of even against even and odd against odd, added by `vpaddd`, gives the
+same exact `v` for every byte, so the bits are those of the VNNI forms. Measured with `AIL_VNNI=0` (cloud x86-64, 4
+threads, ail-llm 1.5B, `--act 8`, 128-token prompt): Q4_0 45 to 51 tok/s, Q8_0 49 to 55, Q5_0 32 to 35-36, IQ4_NL 32 to 35,
+IQ4_XS 34 to 40; logits byte-identical. With the weights' word shift changed on purpose, 109 lines of `bytes_rows_q8` and 25
+of `bytes_rows_qx` differed under `AIL_VNNI=0` and none with VNNI, so the AVX2 forms run where they should.
