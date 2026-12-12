@@ -9,6 +9,7 @@ pub error struct ptx.PtxError
 pub impl ToStr for ptx.PtxError
     pub fn to_str(self) str
 pub fn ptx.from_spirv(words List[int]) str ! ptx.PtxError [fail]  ## The PTX of the SPIR-V module `words` (std.gpu.58): one kernel, `ail_kernel`. A `PtxError` names the first construct
+pub fn ptx.from_spirv_for(words List[int], cc int) str ! ptx.PtxError [fail]  ## `from_spirv` for a device of compute capability `cc` (75 for 7.5; 0 any): it picks the tensor-core instructions of the
 ```
 
-trimmed to fit 2000 tokens (~190); dropped: private items
+trimmed to fit 2000 tokens (~258); dropped: private items
