@@ -33,7 +33,7 @@ checked under qemu only; the M2 timing is the integrator's gate job.
 
 ## Consequences
 
-- `tests/native/run/bytes_rows_q3k.ail`: 160 cases (both formats, one and three planes, noise and extreme bytes, 1 to 5
+- `tests/native/run/bytes_rows_q3k.ail`: 288 cases (both formats, one and three planes, 2 to 16 tokens in lanes, noise and extreme bytes, 1 to 5
   super-blocks, 1 to 33 rows) against `sums_q3_k` / `sums_q2_k` with the folds written out. Same results on x86-64 with
   VNNI, with `AIL_VNNI=0`, with `AIL_ROWS4=0`, and on ARM64 under qemu.
 - Several tokens of one plane (drafts, prompt blocks in ail-llm's 8-bit mode) are taken in the lanes of `block_i8`: each
