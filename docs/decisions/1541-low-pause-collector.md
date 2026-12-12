@@ -315,6 +315,18 @@ mark) at a higher cost each (compare-and-swap, the concurrent lookup), and at
 4 threads the mark runs on the allocating thread where the default collector
 marks with every core in its stop.
 
+The black caches let the allocating thread outrun the marking threads: one
+worker held all the work on its own stack, below the 256 entries at which a
+stack shares half (`GCP_SHARE`), while the others waited, so marks reached
+`H_IHARD` and the finish drained about 11 million units in the stop (2 ms
+worst pause at 4 threads, 0.2 ms before). A concurrent marker shares from 32
+entries (`GI_SHARE`) while the shared stack is empty: worst pause back to about
+0.1 ms. Cloud, 4 cores, 9 interleaved runs, median (2026-12-12): reqlat 4
+threads 1.73 s default, 2.00 s low-pause before, 1.58 s after; a parallel
+program allocating short-lived lists over a large live heap (kksimp/ail#2474)
+1.84 s default, 3.02 s before, 2.13 s after (+64% to +16%), with a third of
+the context switches.
+
 ### Verification (lane E)
 
 1. `AIL_GC_VERIFY=snapshot` (`gc_snapcheck.ail`, heap words 294-296): when a mark
