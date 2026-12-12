@@ -2406,6 +2406,29 @@ fn main()
     print(ys)                            # 0.5 * 672 and 8 * 0.25 * (33 - 32) * 672: [336.0, 1344.0]
 ```
 
+**type.bytes.74** — *(experimental)* `ys.rows_tq2_0(w, xt, sx, cx, nb, r0, r1)` and `out.sums_tq2_0(w, x)` are
+`rows_q4_0` (`type.bytes.33`) and `sums_q4_0` (`type.bytes.25`) for the TQ2_0 blocks of GGUF files, with blocks of 256
+weights against 256 bytes of `x`. A block is 66 bytes: 64 bytes of 2-bit codes `q`, then a half-precision `d`, its scale.
+Weight `128 h + 32 l + k` (`h` 0 or 1, `l` 0 to 3, `k` 0 to 31) is `q - 1`, `q` bits `2 l` and `2 l + 1` of byte
+`32 h + k`. A block's sum is `sum(weight * x)`, exact on every target, and the rows add their terms in order as
+`type.bytes.33` does, unfused. The lanes, `sx`, `cx`, the shapes and the traps are those of `type.bytes.33` and
+`type.bytes.25`, with 256 columns a block. *(ADR 1574)*
+
+```ail rules=type.bytes.74
+fn main()
+    mut w := List[u8]()
+    for _k in 0..64
+        w.push_u8(0x96)                  # codes 2, 1, 1, 2 (bits 0, 2, 4, 6): weights 1, 0, 0, 1
+    w.push_f16_le(0.5)
+    x := bytes.from_list([(3).to_u8() for _k in 0..256])
+    mut sums := List[int]()
+    sums.sums_tq2_0(bytes.from_list(w), x)
+    print(sums)                          # 128 weights of 1: [384]
+    mut ys := List[float]()
+    ys.rows_tq2_0(bytes.from_list(w), x.block_i8(256), [1.0], [0.0], 1, 0, 1)
+    print(ys)                            # 0.5 * 384: [192.0]
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It

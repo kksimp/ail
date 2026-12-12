@@ -148,10 +148,13 @@ fn rows_fold_mode(kind int, one bool) int
     if one then 0 else 1
 
 ## The scale `d` of block `h` of the row of `kind` at `bp` (`stride` bytes a block) in the general loop of `rows_q`: MXFP4's
-## exponent, IQ4_XS's 6-bit scale times its super-block's half, else the half at the block's start.
+## exponent, IQ4_XS's 6-bit scale times its super-block's half, TQ2_0's half after its 64 bytes of weights, else the
+## half at the block's start.
 fn rows_q_scale(kind int, bp int, h int, stride int) float
     if kind == 10
         return bq_iq4_scale(10, bp, h)
+    if kind == 11
+        return rows_f16(bp + h * stride + 64)
     if kind == 8
         return bq_moe_scale(8, bp + h * stride)
     rows_f16(bp + h * stride)
@@ -719,7 +722,7 @@ fn rows_q(
         rows_qx_one(kind, ys, w, wo, xt, sx, cx, nb, r0, r1)
         return
     # Q5_0, MXFP4, IQ4_NL and IQ4_XS in several lanes: on the Q8_0 lanes kernels (rt/native/rows_qx.ail).
-    if kind >= 7 and tw > 1
+    if kind >= 7 and kind <= 10 and tw > 1
         rows_qx_lanes(kind, ys, w, wo, xt, sx, cx, nb, r0, r1)
         return
     sxd := load64(list_addr(sx) + 16)
@@ -754,7 +757,8 @@ fn rows_q(
             pairs := (b - a) / 2
             store64(blk, o)
             store64(blk + 16, pairs)
-            store64(blk + 40, wp + a * nb * stride)
+            # TQ2_0's half follows its weights: the kernel reads it at the block's start plus 64.
+            store64(blk + 40, wp + a * nb * stride + (if kind == 11 then 64 else 0))
             store64(blk + 80, yo)
             vec_fold_q(blk)
             done = 2 * pairs

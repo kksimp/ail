@@ -1338,3 +1338,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1564](1564-attend-f16-single-precision.md) | `out.attend_f16(...)`: a block of query rows' attention over a half-precision cache in `f32` with fused multiply-adds, the same bits on x86-64 and ARM64 (type.bytes.65) *(delegated)* | Accepted | 2026-12-10 |
 | [1567](1567-rows-q3k-q2k.md) | `ys.rows_q3_k` and `ys.rows_q2_k`: fused Q3_K and Q2_K rows, one token in one kernel on x86-64 and ARM64 (type.bytes.67) *(delegated)* | Accepted | 2026-12-12 |
 | [1569](1569-rows-iq4-nl-iq4-xs.md) | `rows_iq4_nl`, `rows_iq4_xs`, `sums_iq4_nl`, `sums_iq4_xs`: the non-linear 4-bit IQ4_NL and IQ4_XS blocks of GGUF files, AVX2 and `sdot` kernels (type.bytes.69) *(delegated)* | Accepted | 2026-12-12 |
+| [1574](1574-rows-tq2-0.md) | `rows_tq2_0`, `sums_tq2_0`: the ternary TQ2_0 blocks of GGUF files read in place, AVX2 and `sdot` kernels (type.bytes.74) *(delegated)* | Accepted | 2026-12-12 |
