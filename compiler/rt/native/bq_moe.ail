@@ -110,22 +110,3 @@ fn bmq_moe(kind int, p int, x int, d int, nb int, rows int, tw int)
                 for j in 0..32
                     s = s + bq_moe_w(kind, w, j) * bmq_x(x, tw, l, 32 * b + j)
                 store64(d + 8 * ((r * nb + b) * tw + l), s)
-
-## The fold of `rows_mxfp4` for one token of one plane (from `rows_q`): for each of `rows` rows of `nb` blocks from `bp`, its
-## sums from `o` (`tw` words a block), `acc = acc + d * (sx * v + cx)` over its blocks in order, `d` the block's
-## `2^(e - 128)`, the float stored from `yo`. The terms are those of the general loop of `rows_q`.
-fn bq_moe_fold1(o int, bp int, nb int, tw int, sxd int, cxd int, yo int, rows int)
-    mut p := bp
-    mut oo := o
-    for r in 0..rows
-        mut acc := 0.0
-        mut hx := sxd
-        mut hc := cxd
-        for _h in 0..nb
-            d := bits_float((load8(p) + 895).shl(52))
-            acc = acc + d * (loadf(hx) * load64(oo).to_float() + loadf(hc))
-            p += 17
-            hx += 8
-            hc += 8
-            oo += 8 * tw
-        storef(yo + 8 * r, acc)

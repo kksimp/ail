@@ -57,6 +57,6 @@ Q4_0 615 us, Q5_0 646 us, MXFP4 622 us a matrix. The two formats now cost what Q
 - **One generic "lookup table" kernel taking the table as an argument.** The two formats differ in layout (Q5_0's fifth
   bits), and a fixed table in a register costs nothing; a third format would get its own kind.
 - **A new mode in the assembled `vec_fold_q` for the exponent byte.** The AIL loop for one token already brought MXFP4 to
-  Q4_0's time, so the change to the shared fold kernels is not worth its risk now.
+  Q4_0's time, so the change to the shared fold kernels is not worth its risk now. Done later, measured, in [ADR 1569](1569-rows-iq4-nl-iq4-xs.md).
 - **Signed `vpsignb` products on x86-64.** `vpsignb` of an activation of -128 overflows; the offset form is exact for
   every `i8`.

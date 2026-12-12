@@ -127,6 +127,15 @@ fn rows_q_check(
         return 0
     rows_shape(n / xk, nb, load64(list_addr(sx)), cn, 0, r1 - r0, 0)
 
+## The mode of `vec_fold_q` for `kind` (`one`: one plane): 2 for Q4_K and Q5_K, 3 and 4 the MXFP4 forms of 0 (one plane)
+## and 1 (three planes).
+fn rows_fold_mode(kind int, one bool) int
+    if kind == 2 or kind == 4
+        return 2
+    if kind == 8
+        return if one then 3 else 4
+    if one then 0 else 1
+
 ## The scale `d` of block `h` of the row of `kind` at `bp` (`stride` bytes a block) in the general loop of `rows_q`: MXFP4's
 ## exponent, IQ4_XS's 6-bit scale times its super-block's half, else the half at the block's start.
 fn rows_q_scale(kind int, bp int, h int, stride int) float
@@ -692,7 +701,7 @@ fn rows_q(
     store64(blk + 48, stride)
     store64(blk + 56, sxd)
     store64(blk + 64, if one then cxd else 0)
-    store64(blk + 72, if kind == 2 or kind == 4 then 2 else if one then 0 else 1)
+    store64(blk + 72, rows_fold_mode(kind, one))
     store64(blk + 88, 8 * nb)
     store64(blk + 96, nb * stride)
     store64(blk + 104, 8 * tw)
@@ -704,8 +713,8 @@ fn rows_q(
         mut yo := load64(yq + 16) + 8 * load64(yq)
         mut o := load64(list_addr(out) + 16)
         mut done := 0
-        # The fold kernel reads a half `d`; MXFP4's scale is an exponent byte (bq_moe.ail), folded below.
-        if k == 1 and b - a >= 2 and kind != 8 and kind != 10
+        # The fold kernel reads a half `d` or MXFP4's exponent byte; IQ4_XS's scale is folded below.
+        if k == 1 and b - a >= 2 and kind != 10
             pairs := (b - a) / 2
             store64(blk, o)
             store64(blk + 16, pairs)
@@ -715,11 +724,6 @@ fn rows_q(
             done = 2 * pairs
             yo += 8 * done
             o += 8 * nb * per * tw * done
-        if kind == 8 and k == 1 and one
-            bq_moe_fold1(o, wp + a * nb * stride, nb, tw, sxd, cxd, yo, b - a)
-            store64(yq, load64(yq) + (b - a))
-            a = b
-            continue
         if kind == 10 and k == 1 and one
             bq_iq4_fold1(o, wp + a * nb * stride, nb, tw, sxd, cxd, yo, b - a)
             store64(yq, load64(yq) + (b - a))
@@ -804,13 +808,14 @@ fn vec_fold_q(blk int)
             for h in 0..nb
                 at := sums + rb * i + gb * h
                 bp := wp + rw * i + ws * h
-                d := rows_f16(bp)
+                # Modes 3 and 4 are 0 and 1 for MXFP4, whose scale is `2^(e - 128)` from the exponent byte `e`.
+                d := if mode >= 3 then bits_float((load8(bp) + 895).shl(52)) else rows_f16(bp)
                 sx := loadf(sxd + 8 * h)
                 if mode == 2
                     sumi := load64(at).to_float()
                     summs := load64(at + sb).to_float()
                     acc = acc + sx * (d * sumi - rows_f16(bp + 2) * summs)
-                elif mode == 0
+                elif mode == 0 or mode == 3
                     acc = acc + d * (sx * load64(at).to_float() + loadf(cxd + 8 * h))
                 else
                     acc = acc + d * sx * rows_v3(at, 0)
