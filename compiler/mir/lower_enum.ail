@@ -144,6 +144,9 @@ fn Lower.bare_variant(self, name str, want Ty?) VariantRef?
         return here[0]
     if found.len() == 1 then found[0] else none
 
+## The standard constructors a bare call names before any variant (compiler/check CONC_TYPES).
+CONC_CTORS := ["Task", "TaskGroup", "Channel", "Mutex", "Atomic"]
+
 ## A call `V(...)` that builds a variant: of the expected enum, or, when no
 ## local, struct or function has the name, of the only enum with it.
 fn Lower.call_variant(self, callee ast.Expr, want Ty?) VariantRef?
@@ -151,6 +154,11 @@ fn Lower.call_variant(self, callee ast.Expr, want Ty?) VariantRef?
         Name(n, _) => n
         _ => return none
     if lookup(name) != none
+        return none
+    # A bare `Atomic(v)` or `Mutex(v)` is the standard constructor, as the checker has it
+    # (conc.atomic.3, conc.share.5); a user variant of that name is written `E.Atomic(...)`
+    # (type.enum.3, kksimp/ail#2573).
+    if not is_rt and CONC_CTORS.contains(name)
         return none
     if w := want
         if n := want_enum(w)

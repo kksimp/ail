@@ -1,0 +1,25 @@
+# type.enum.3, conc.atomic.3, conc.share.5: a bare `Atomic(v)` or `Mutex(v)` is the standard
+# constructor, as the checker resolves it, even when a user enum has variants of those names
+# (kksimp/ail#2573); outside a place that expects the enum, its variants are `Ty.Atomic(...)`.
+enum Ty
+    Plain
+    Atomic(inner Ty)
+    Mutex(inner Ty)
+
+fn depth(t Ty) int
+    match t
+        Plain => 0
+        Atomic(inner) => 1 + depth(inner)
+        Mutex(inner) => 1 + depth(inner)
+
+fn main()
+    a := Atomic(false)
+    print(a.load())
+    n := Atomic(41)
+    n.add(1)
+    print(n.load())
+    m := Mutex(5)
+    m.set(m.get() + 1)
+    print(m.get())
+    t := Ty.Mutex(Ty.Atomic(Ty.Plain))
+    print(depth(t))
