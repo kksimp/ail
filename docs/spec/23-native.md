@@ -1347,7 +1347,12 @@ fn main()
 each, ADR 1592) whose body is `f32` arithmetic: each `+ - * /` of `f32` is the `float` operation and a rounding to
 `f32`, so a lane is a double, loaded widened from a single, rounded to `f32` after each operation as the scalar
 loop rounds, and stored narrowed. Every element gets the bits of the scalar loop. Every list the body reads or
-writes is a `List[f32]`. `AIL_OPT_OFF=vsingle` keeps such a loop scalar. *(ADR 1593, provisional)*
+writes is a `List[f32]`. When every `+ - * /` of the body is read only by its rounding and each operand is a lane or
+a value that holds an `f32` number (of type `f32`, a rounding to `f32`, or a constant that is one), the lanes stay
+singles and each operation is the single-precision one: the double result of two singles' sum, difference or
+product is exact and their quotient is rounded more finely than the single, so the rounding after it gives the same
+bits. `AIL_OPT_OFF=vsingle` keeps such a loop scalar, `AIL_OPT_OFF=vps` keeps its lanes doubles.
+*(ADR 1593, provisional)*
 
 ```ail rules=native.vec.14
 fn step(mut st List[f32], dt List[f32], a f32)

@@ -46,7 +46,7 @@ fn Gen.put_vec(mut self, v int, x int)
 fn Gen.vec_mem(mut self, i mir.Inst) Mem
     b := gpr(i.arg(0), S0)
     # `imm` 1: the index is a byte offset (vecmap.ail); `imm` 2 too, of singles (native.vec.14).
-    scale := if i.imm == 1 or i.imm == 2 then 1 else 8
+    scale := if i.imm == 1 or i.imm == 2 or i.imm == 3 then 1 else 8
     if k := imm32(i.arg(1))
         return at(b, scale * k + 8 * i.elem_off())
     at_index(b, gpr(i.arg(1), S1), scale, 8 * i.elem_off())
@@ -60,6 +60,9 @@ fn Gen.vec4_inst(mut self, i mir.Inst)
             if i.imm == 2
                 # Four singles widened (native.vec.14).
                 a.vcvtps2pd_rm(d, mem)
+            elif i.imm == 3
+                # Four singles as they are (native.vec.14).
+                a.vmovupd_rm128(d, mem)
             else
                 a.vmovupd_rm(d, mem)
             self.put_vec(i.dst, d)
@@ -69,11 +72,15 @@ fn Gen.vec4_inst(mut self, i mir.Inst)
                 # Four doubles narrowed to singles: exact, each lane holds an `f32` value.
                 a.vcvtpd2ps(X1, x)
                 a.vmovups_mr128(self.vec_mem(i), X1)
+            elif i.imm == 3
+                a.vmovups_mr128(self.vec_mem(i), x)
             else
                 a.vmovupd_mr(self.vec_mem(i), x)
         "vsplat" =>
             d := out_xmm(i.dst, X0)
-            if f.vals[i.arg(0)].in_float_reg()
+            if i.imm == 3
+                self.splat_single(i, d)
+            elif f.vals[i.arg(0)].in_float_reg()
                 xa := xmm(i.arg(0), X0)
                 a.vbroadcastsd(d, xa)
             else
@@ -91,7 +98,10 @@ fn Gen.vec4_inst(mut self, i mir.Inst)
             xa := self.vreg(i.arg(0), X0)
             xb := self.vreg(i.arg(1), X1)
             d := out_xmm(i.dst, X0)
-            a.vpd256_rrr(i.op.slice(1, i.op.len()), d, xa, xb)
+            if i.imm == 3
+                a.vps128_rrr(i.op.slice(1, i.op.len()), d, xa, xb)
+            else
+                a.vpd256_rrr(i.op.slice(1, i.op.len()), d, xa, xb)
             self.put_vec(i.dst, d)
         "vfcmp" =>
             xa := self.vreg(i.arg(0), X0)
@@ -177,6 +187,8 @@ fn Gen.vec_inst(mut self, i mir.Inst)
             d := out_xmm(i.dst, X0)
             if i.imm == 2
                 a.vcvtps2pd_rm128(d, mem)
+            elif i.imm == 3
+                a.vmovsd_rm(d, mem)
             else
                 a.vmovupd_rm128(d, mem)
             self.put_vec(i.dst, d)
@@ -185,17 +197,24 @@ fn Gen.vec_inst(mut self, i mir.Inst)
             if i.imm == 2
                 a.vcvtpd2ps128(X1, x)
                 a.vmovsd_mr(self.vec_mem(i), X1)
+            elif i.imm == 3
+                a.vmovsd_mr(self.vec_mem(i), x)
             else
                 a.vmovupd_mr128(self.vec_mem(i), x)
         "vfadd" | "vfsub" | "vfmul" | "vfdiv" =>
             xa := self.vreg(i.arg(0), X0)
             xb := self.vreg(i.arg(1), X1)
             d := out_xmm(i.dst, X0)
-            a.vpd_op(i.op.slice(1, i.op.len()), d, xa, xb)
+            if i.imm == 3
+                a.vps128_rrr(i.op.slice(1, i.op.len()), d, xa, xb)
+            else
+                a.vpd_op(i.op.slice(1, i.op.len()), d, xa, xb)
             self.put_vec(i.dst, d)
         "vsplat" =>
             d := out_xmm(i.dst, X0)
-            if f.vals[i.arg(0)].in_float_reg()
+            if i.imm == 3
+                self.splat_single(i, d)
+            elif f.vals[i.arg(0)].in_float_reg()
                 xa := xmm(i.arg(0), X0)
                 a.vunpcklpd(d, xa, xa)
             else
@@ -291,3 +310,14 @@ fn Gen.emit_vec_move(mut self, mv Move)
             a.vmovupd_mr(self.vslot4(mv.dst), x)
         else
             a.vmovupd_mr128(self.vslot(mv.dst), x)
+
+## `vsplat` `imm` 3 (native.vec.14): the `f32` number a double holds, narrowed (exact) to a single in each lane.
+fn Gen.splat_single(mut self, i mir.Inst, d int)
+    if f.vals[i.arg(0)].in_float_reg()
+        xa := xmm(i.arg(0), X0)
+        a.vcvtsd2ss(d, xa, xa)
+    else
+        ra := gpr(i.arg(0), S0)
+        a.vmovq_xr(d, ra)
+        a.vcvtsd2ss(d, d, d)
+    a.vbroadcastss128(d, d)

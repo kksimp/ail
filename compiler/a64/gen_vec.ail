@@ -103,6 +103,9 @@ fn Gen.vec_inst(mut self, i mir.Inst)
                 # Two singles at a byte offset, widened (native.vec.14).
                 a.ldr_d_reg(d, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
                 a.vcvtl(d, d)
+            elif i.imm == 3
+                # Two singles as they are (native.vec.14).
+                a.ldr_d_reg(d, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
             else
                 self.vec_elems(true, d, i)
             self.put_vec(i.dst, d)
@@ -112,11 +115,21 @@ fn Gen.vec_inst(mut self, i mir.Inst)
                 # Narrowed to two singles: exact, each lane holds an `f32` value.
                 a.vcvtn(X1, x)
                 a.str_d_reg(X1, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
+            elif i.imm == 3
+                a.str_d_reg(x, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
             else
                 self.vec_elems(false, x, i)
         "vsplat" =>
             d := out_fpr(i.dst, X0)
-            if f.vals[i.arg(0)].in_float_reg()
+            if i.imm == 3
+                # The `f32` number a double holds, narrowed (exact) to a single in both lanes (native.vec.14).
+                if f.vals[i.arg(0)].in_float_reg()
+                    a.fop1("fcvt_sd", d, fpr(i.arg(0), X0))
+                else
+                    a.fmov_dx(d, gpr(i.arg(0), S0))
+                    a.fop1("fcvt_sd", d, d)
+                a.vdup_s(d, d)
+            elif f.vals[i.arg(0)].in_float_reg()
                 xa := fpr(i.arg(0), X0)
                 a.vdup(d, xa)
             else
@@ -207,5 +220,8 @@ fn Gen.vec_inst(mut self, i mir.Inst)
                 "vfsub" => "fsub"
                 "vfmul" => "fmul"
                 _ => "fdiv"
-            a.vop(name, d, xa, xb)
+            if i.imm == 3
+                a.vop_s(name, d, xa, xb)
+            else
+                a.vop(name, d, xa, xb)
             self.put_vec(i.dst, d)
