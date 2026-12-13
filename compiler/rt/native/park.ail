@@ -263,6 +263,14 @@ fn park_keep_ms(w int) int
         return 0
     (left + 999999) / 1000000
 
+## Whether a wait of the running task would park at once (`park_futex`): its worker
+## has other tasks to look after, so a wait should not spin first (#2560).
+fn park_at_once() bool
+    w := park_here()
+    if w == 0
+        return false
+    park_keep_ms(w) == 0 or atomic_load(load64(global(TASKS)) + P_HEAD) != 0
+
 ## A wait of up to `ms` (negative: no limit) for one of the `n` pollfds at `pf` in a task:
 ## parks the task until one is ready or the time is up, then polls them once; the count of
 ## ready ones (0 when the time ran out) or a negative `errno`. `PARK_NO` when the task can't
