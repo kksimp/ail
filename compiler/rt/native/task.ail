@@ -1228,8 +1228,12 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     # Workers spinning for the next region (conc.par.22) join this one from `P_JOIN` (`par_join`):
     # runners are queued only for the rest, so a region the spinners cover takes no lock and wakes nobody.
     mut joins := 0
-    if runners > 0 and not held and not wide and worker_index() < 0
-        and load64(p + P_DET + D_MODE) == 0 and not on_spare(p)
+    if runners > 0
+        and not held
+        and not wide
+        and worker_index() < 0
+        and load64(p + P_DET + D_MODE) == 0
+        and not on_spare(p)
         joins = atomic_load(p + P_SPIN)
         if joins > runners
             joins = runners
@@ -1417,9 +1421,12 @@ fn chunk_end(rec int, state int)
 ## How long the caller of a region looks at the end of its chunks before it sleeps, and
 ## how long a worker looks for the next task after a region ended (conc.par.22), in
 ## nanoseconds; a worker looks only within `SPIN_AFTER_NS` of the end of a region.
+## 1.5 ms covers the main thread's work between the regions of a decode step (a norm, the
+## attention of a short context, joining packed inputs): with 200 us the workers slept in
+## about three such gaps a token and each next region waited for their wakes.
 SPIN_CALLER_NS := 100000
-SPIN_NS := 200000
-SPIN_AFTER_NS := 500000
+SPIN_NS := 1500000
+SPIN_AFTER_NS := 2000000
 
 ## A worker with nothing to do: if a region ended a moment ago, or one is still running
 ## (the worker ran one of its chunks), look at the queue for `SPIN_NS` before sleeping; it
