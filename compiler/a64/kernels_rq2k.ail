@@ -1,0 +1,125 @@
+## `rt.vec_rq2k(blk)` on ARM64 with `sdot` (type.bytes.67): `rows_q2_k` for 4, 8 or 16 tokens in lanes with one plane, the
+## block sums and the fold in one pass (definition `vec_rq2k` in compiler/rt/native/rows_q2kf.ail, words of `blk` there). It
+## is `rt.vec_rq5k` (compiler/a64/kernels_rq5k.ail: the row's sums loaded from `out`, `sdot` by element of four weight
+## columns against four tokens' activations, the fold per two tokens in doubles) on the 84-byte Q2_K super-block of 16
+## groups of 16. A group's weights are two bits of `qs` (`ushr` and `and` with 3) multiplied by the group's scale as bytes
+## (`mul`: at most 3 * 15, exact as a signed byte), so its four column groups go by `sdot` straight into `sumi`
+## (`sumi = sum_g sc_g * sum(q * x)` is the same integer) and by `sdot` against the min in every byte into `summs`. The scale
+## and min are the low and high nibbles of byte `g`, `d` and `dmin` the halves at 80 and 82. So each lane has the bits of
+## the definition.
+## x0 = blk, x1 the super-block's activations, x2 its `sx`, x3 the super-blocks left, x4 its weights in the first row, x6
+## the row's super-block, x7 the rows left, x8 the row's sums, x9 the bytes of a row (`84 nb`), x10 and x11 the activation
+## and `sx` bytes of a super-block, x12 and x13 scratch. v2 and v3 a half's `qs`, v5 a group's weights, v6 the scale in
+## every byte, v7 activations, v8 to v15 the row's sums (callee-saved: `kernel_keeps_d`), v16 up `sumi`, v20 up `summs`,
+## v24 to v27 the fold's scratch, v28 = 3 bytes, v31 the min in every byte.
+use codegen
+
+fn is_rq2k_kernel(name str) bool
+    name == "rt.vec_rq2k"
+
+## `mul vd.16b, vn.16b, vm.16b`: the bytes multiplied, each product's low eight bits kept.
+fn Asm.rq2k_mul16b(mut self, d int, n int, m int)
+    self.word(rrr(1310759936, d, n, m))
+
+fn gen_rq2k_kernel(mut a Asm)
+    l8 := a.label()
+    l16 := a.label()
+    a.lmovi16b(28, 3)
+    a.ldr(3, 0, 8)
+    a.mov_ri(12, 84)
+    a.mul(9, 3, 12)
+    a.ldr(13, 0, 56)
+    a.cmp_ri(13, 16)
+    a.b_cond(EQ, l16)
+    a.cmp_ri(13, 8)
+    a.b_cond(EQ, l8)
+    rq2k_body(mut a, 4)
+    a.bind(l8)
+    rq2k_body(mut a, 8)
+    a.bind(l16)
+    rq2k_body(mut a, 16)
+
+## Group `g` of the row at x6 into `sumi` and `summs`: its 16 weights (`qs` byte `32 h + 16 (u % 2) + t` shifted right by
+## `2 (u / 2)`, `h = g / 8`, `u = g % 8`; v2 and v3 hold the half's 32 bytes) times the scale in v5, the min in v31.
+fn rq2k_group(mut a Asm, tw int, g int)
+    nq := tw / 4
+    u := g % 8
+    src := 2 + u % 2
+    sh := 2 * (u / 2)
+    if sh == 0
+        a.vand(5, src, 28)
+    else
+        a.vushr16b(5, src, sh)
+        a.vand(5, 5, 28)
+    a.ldrb_off(12, 6, g)
+    a.logic_ri("and", 13, 12, 15)
+    a.shift_ri("lsr", 12, 12, 4)
+    a.vdup16b_w(6, 13)
+    a.rq2k_mul16b(5, 5, 6)
+    a.vdup16b_w(31, 12)
+    for m in 0..4
+        for t in 0..nq
+            a.ldr_q(7, 1, (4 * g + m) * tw * 4 + 16 * t)
+            a.vsdot_elem(16 + t, 7, 5, m)
+            a.vsdot_elem(20 + t, 7, 31, 0)
+
+## The kernel for `tw` lanes; ends in `ret`.
+fn rq2k_body(mut a Asm, tw int)
+    nq := tw / 4
+    nacc := tw / 2
+    sb := a.label()
+    row := a.label()
+    a.ldr(1, 0, 24)
+    a.ldr(2, 0, 32)
+    a.ldr(4, 0, 0)
+    a.mov_ri(10, 256 * tw)
+    a.mov_ri(11, 8 * tw)
+    a.bind(sb)
+    a.mov_rr(6, 4)
+    a.ldr(7, 0, 16)
+    a.ldr(8, 0, 48)
+    a.bind(row)
+    for u in 0..nacc
+        a.ldr_q(8 + u, 8, 16 * u)
+    for t in 0..nq
+        a.vzero(16 + t)
+        a.vzero(20 + t)
+    for h in 0..2
+        a.ldr_q(2, 6, 16 + 32 * h)
+        a.ldr_q(3, 6, 32 + 32 * h)
+        for u in 0..8
+            rq2k_group(mut a, tw, 8 * h + u)
+    # The fold: `d` in v24 and `dmin` in v25 (both lanes), then per two tokens in the definition's order.
+    fk_ldr_h(mut a, 24, 6, 80)
+    fk_fcvt_dh(mut a, 24, 24)
+    a.vdup(24, 24)
+    fk_ldr_h(mut a, 25, 6, 82)
+    fk_fcvt_dh(mut a, 25, 25)
+    a.vdup(25, 25)
+    for t in 0..nq
+        a.vsxtl2d(2, 16 + t)
+        a.vsxtl2d_hi(3, 16 + t)
+        a.vsxtl2d(5, 20 + t)
+        a.vsxtl2d_hi(6, 20 + t)
+        for r in [2, 3, 5, 6]
+            a.vscvtf2d(r, r)
+        for e in 0..2
+            u := 2 * t + e
+            a.vop("fmul", 26, 24, 2 + e)
+            a.vop("fmul", 27, 25, 5 + e)
+            a.vop("fsub", 26, 26, 27)
+            a.ldr_q(27, 2, 16 * u)
+            a.vop("fmul", 26, 27, 26)
+            a.vop("fadd", 8 + u, 8 + u, 26)
+    for u in 0..nacc
+        a.str_q(8 + u, 8, 16 * u)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_ri("add", 8, 8, 8 * tw)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, row)
+    a.alu_rr("add", 1, 1, 10)
+    a.alu_rr("add", 2, 2, 11)
+    a.alu_ri("add", 4, 4, 84)
+    a.alu_ri("sub", 3, 3, 1)
+    a.cbnz(3, sb)
+    a.ret()
