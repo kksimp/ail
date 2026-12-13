@@ -1,0 +1,45 @@
+# type.num.9: `round` (half away from zero) against its definition written out (rt.float_round's), on doubles with
+# every fraction near a half, every scale from 2^-70 to 2^70, both signs, zeros and infinities: the same doubles,
+# the sign of a zero included.
+
+fn round_def(x float) float
+    t := if x >= 0.0 then x.floor() else x.ceil()
+    d := x - t
+    if d >= 0.5
+        return t + 1.0
+    if d <= -0.5
+        return t - 1.0
+    t
+
+fn same(a float, b float) bool
+    if a != a
+        return b != b
+    a == b and (a != 0.0 or 1.0 / a == 1.0 / b)
+
+fn main()
+    mut n := 0
+    mut bad := 0
+    mut seed := 12345
+    mut scale := 1.0
+    for _ in 0..70
+        scale = scale / 2.0
+    for _e in 0..141
+        for k in 0..400
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            m := if k < 8 then 4503599627370496 + k - 4 else (seed >> 11) & 9007199254740991
+            for sign in [1.0, -1.0]
+                for x in [sign * m.to_float() * scale, sign * (m.to_float() * scale + 0.5), sign * (0.5 + m.to_float() * scale * 1e-20)]
+                    n += 1
+                    if not same(x.round(), round_def(x))
+                        bad += 1
+                        if bad < 5
+                            print("differ at {x}: {x.round()} against {round_def(x)}")
+        scale = scale * 2.0
+    for x in [0.5, -0.5, 0.49999999999999994, -0.49999999999999994, 1.5, 2.5, -2.5, 0.0, -0.0, 4503599627370495.5, -4503599627370495.5, 2251799813685248.5, 1.0 / 0.0, -1.0 / 0.0, 1e308, 5e-324, -5e-324]
+        n += 1
+        if not same(x.round(), round_def(x))
+            bad += 1
+            print("differ at {x}")
+    nan := 0.0 / 0.0
+    print("nan stays {nan.round() != nan.round()}")
+    print("{n} doubles, {bad} differ")
