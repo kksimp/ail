@@ -43,6 +43,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_blk_u4i8_8"
         or name == "rt.vec_blk_u4i8_16"
         or name == "rt.vec_exp"
+        or is_silu_kernel(name)
         or name == "rt.fill"
         or is_aes_kernel(name)
         or is_sha_kernel(name)
@@ -212,6 +213,7 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_blk_u4i8_8" => kernel_blk_u4i8(mut a, 8)
         "rt.vec_blk_u4i8_16" => kernel_blk_u4i8(mut a, 16)
         "rt.vec_exp" => kernel_exp(mut a)
+        "rt.vec_silux" => gen_silu_kernel(mut a, kn)
         "rt.fill" => kernel_fill(mut a)
         "rt.aes_hw_ok" | "rt.aes_hw_blocks" | "rt.aes_hw_ghash" => gen_aes_kernel(mut a, kn)
         "rt.sha_hw_ok" | "rt.sha_hw_blocks" => gen_sha_kernel(mut a, kn)
@@ -1535,6 +1537,24 @@ fn kernel_exp(mut a Asm)
     a.jcc(CC_E, cont)
     a.jmp(end)
     a.bind(cont)
+    exp_quad(mut a)
+    a.vmovupd_mr(at(RDI, 0), 3)
+    a.alu_ri("add", RDI, 32)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("add", RCX, 4)
+    a.alu_ri("sub", RDX, 4)
+    a.jmp(loop)
+    a.bind(end)
+    a.mov_rr(RAX, RCX)
+    a.vmovups_rm128(6, at(RSP, 576))
+    a.vmovups_rm128(7, at(RSP, 592))
+    a.alu_ri("add", RSP, 608)
+    a.vzeroupper()
+    a.ret()
+
+## `exp` of the four doubles of ymm0 (all in `|x| < 700`, ymm1 their absolute values) into ymm3, the operations of
+## `rt.vec_exp` (`float_exp` step for step); ymm0 is kept, ymm1, ymm2 and ymm4 to ymm7 are scratch, the constants at `vx`.
+pub fn exp_quad(mut a Asm)
     # s1 = x > 0 ? 1 : -1 (ymm5); ymm2 = the mask x > 0.
     a.vpd_rrr(87, 3, 3, 3)
     a.vcmppd_rrr(2, 0, 3, 30)
@@ -1590,19 +1610,6 @@ fn kernel_exp(mut a Asm)
     a.vcmppd_rrm(3, 1, vx(VX_TINY), 17)
     a.vpd256_rrm("fadd", 5, 0, vx(VX_ONE))
     a.vblendvpd(3, 2, 5, 3)
-    a.vmovupd_mr(at(RDI, 0), 3)
-    a.alu_ri("add", RDI, 32)
-    a.alu_ri("add", RSI, 32)
-    a.alu_ri("add", RCX, 4)
-    a.alu_ri("sub", RDX, 4)
-    a.jmp(loop)
-    a.bind(end)
-    a.mov_rr(RAX, RCX)
-    a.vmovups_rm128(6, at(RSP, 576))
-    a.vmovups_rm128(7, at(RSP, 592))
-    a.alu_ri("add", RSP, 608)
-    a.vzeroupper()
-    a.ret()
 
 ## `rt.vec_escape(cr, out, n, max, keep; ci, thr)` (native.vec.2): escape counts
 ## of `z <- z * z + c`, eight points a pass in two independent groups of four

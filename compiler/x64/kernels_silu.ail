@@ -1,0 +1,56 @@
+## `rt.vec_silux(o, p, q, n) int` (x86-64): `silu_mul`'s passes fused, `o[i] = p[i] / (exp(p[i] * -1.0) + 1.0) * q[i]`
+## for as many leading quads as have all four `|p[i] * -1.0| < 700`; the count done comes back and the caller does the rest
+## one at a time (compiler/rt/native/nn.ail). Each operation is the one of the separate passes it replaces (`vec_scal` by
+## -1.0, `exp_quad` as `rt.vec_exp`, `vec_scal` + 1.0, `vec_zip` / and *), so the bits are theirs; the exponentials no
+## longer go through memory. rdi = o, rsi = p, rdx = q, rcx = n, r9 the count; ymm0 to ymm7 work (xmm6 and xmm7 saved), the
+## constants of `rt.vec_exp` on the stack.
+use codegen
+
+pub fn is_silu_kernel(name str) bool
+    name == "rt.vec_silux"
+
+pub fn gen_silu_kernel(mut a Asm, name str)
+    if not is_silu_kernel(name)
+        unreachable("x64: no kernel {name}")
+    a.alu_ri("sub", RSP, 608)
+    a.vmovups_mr128(at(RSP, 576), 6)
+    a.vmovups_mr128(at(RSP, 592), 7)
+    for i in 0..18
+        a.mov_ri(RAX, VX_CONSTS[i])
+        for j in 0..4
+            a.mov_mr(at(RSP, 32 * i + 8 * j), RAX)
+    a.mov_ri(R9, 0)
+    loop := a.label()
+    cont := a.label()
+    end := a.label()
+    a.bind(loop)
+    a.alu_ri("cmp", RCX, 4)
+    a.jcc(CC_B, end)
+    a.vmovupd_rm(0, at(RSI, 0))
+    a.vpd256_rrm("fmul", 0, 0, vx(VX_NEG1))
+    a.vlogic256_rrm(84, 1, 0, vx(VX_ABS))
+    a.vcmppd_rrm(2, 1, vx(VX_C700), 17)
+    a.vmovmskpd(R8, 2)
+    a.alu_ri("cmp", R8, 15)
+    a.jcc(CC_E, cont)
+    a.jmp(end)
+    a.bind(cont)
+    exp_quad(mut a)
+    a.vpd256_rrm("fadd", 3, 3, vx(VX_ONE))
+    a.vmovupd_rm(4, at(RSI, 0))
+    a.vpd256_rrr("fdiv", 4, 4, 3)
+    a.vpd256_rrm("fmul", 4, 4, at(RDX, 0))
+    a.vmovupd_mr(at(RDI, 0), 4)
+    a.alu_ri("add", RDI, 32)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("add", RDX, 32)
+    a.alu_ri("add", R9, 4)
+    a.alu_ri("sub", RCX, 4)
+    a.jmp(loop)
+    a.bind(end)
+    a.mov_rr(RAX, R9)
+    a.vmovups_rm128(6, at(RSP, 576))
+    a.vmovups_rm128(7, at(RSP, 592))
+    a.alu_ri("add", RSP, 608)
+    a.vzeroupper()
+    a.ret()
