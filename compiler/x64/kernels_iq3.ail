@@ -31,11 +31,14 @@ pub fn gen_iq3_kernel(mut a Asm, name str)
             a.byte(b)
         return
     fmt := if name.contains("_xxs_") then 0 elif name.contains("_s_") then 1 elif name.contains("_1s_") then 2 else 3
-    if name.ends_with("_t2") or name.ends_with("_t4") or name.ends_with("_t8")
+    if name.ends_with("_t2")
+        or name.ends_with("_t4")
+        or name.ends_with("_t8")
+        or name.ends_with("_t16")
         riq3_kernel_t(
             mut a,
             fmt,
-            if name.ends_with("_t2") then 2 elif name.ends_with("_t4") then 4 else 8,
+            if name.ends_with("_t2") then 2 elif name.ends_with("_t4") then 4 elif name.ends_with("_t8") then 8 else 16,
         )
         return
     riq3_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
@@ -245,7 +248,7 @@ fn riq3_kernel(mut a Asm, fmt int, planes int)
         a.pop(r)
     a.ret()
 
-## `rt.vec_riq3_{xxs,s,1s,1m}_t{2,4,8}` (definition `riq3_tdef`): one plane of `tw` (2, 4 or 8) tokens against the same
+## `rt.vec_riq3_{xxs,s,1s,1m}_t{2,4,8,16}` (definition `riq3_tdef`): one plane of `tw` (2, 4, 8 or 16) tokens against the same
 ## rows, each super-block's weights made once (`iq3_block`) for all of them, as `riq2_kernel_t` does for IQ2: token `t`'s
 ## 256 activations of a super-block at `rcx + 256 * t`, its `sx` at `r13 + 8 * t`, its integer sum in ymm`8 + t`, its row
 ## sum at `rbx + 8 * t` (zeroed first), each folded as the one-token kernel folds (`f` by rdx into xmm5 each time): each
@@ -258,6 +261,8 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
     a.mov_rm(RBX, at(RDI, 40))
     a.mov_rm(F15, at(RDI, 64))
     a.mov_rm(R10, at(RDI, 72))
+    if tw == 16
+        a.mov_rm(R11, at(RDI, 88))
     row := a.label()
     sb := a.label()
     a.bind(row)
@@ -268,20 +273,39 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
         a.mov_mi(at(RBX, 8 * t), 0)
     a.bind(sb)
     a.prefetch(at(RSI, 1024), 1)
-    for t in 0..tw
-        a.vpxor(1, 8 + t, 8 + t, 8 + t)
-    for ib in 0..8
-        iq3_block(mut a, fmt, ib)
-        for t in 0..tw
-            a.vmovdqu_rm(1, 4, at(RCX, 256 * t + 32 * ib))
-            a.vpabsb_r(1, 5, 4)
-            a.vpsignb(1, 6, 0, 4)
-            a.vpmaddubsw(1, 5, 5, 6)
-            a.vpmaddwd(1, 5, 5, 3)
-            a.vpaddd(1, 8 + t, 8 + t, 5)
-    if tw >= 4
-        iq3_fold_wide(mut a, fmt, tw)
+    if tw == 16
+        # Sixteen tokens: the super-block's eight blocks made once into the tile at r11 (each block's weights, then its
+        # scale words), then two passes of eight tokens over it, each folded as eight tokens fold (r13 and rbx moved on
+        # by eight doubles for the second).
+        for ib in 0..8
+            iq3_block(mut a, fmt, ib)
+            a.vmovdqu_mr(1, at(R11, 64 * ib), 0)
+            a.vmovdqu_mr(1, at(R11, 64 * ib + 32), 3)
+        for h in 0..2
+            for t in 0..8
+                a.vpxor(1, 8 + t, 8 + t, 8 + t)
+            for ib in 0..8
+                a.vmovdqu_rm(1, 0, at(R11, 64 * ib))
+                a.vmovdqu_rm(1, 3, at(R11, 64 * ib + 32))
+                for t in 0..8
+                    iq3_dot(mut a, t, 256 * (8 * h + t) + 32 * ib)
+            if h == 1
+                a.alu_ri("add", F13, 64)
+                a.alu_ri("add", RBX, 64)
+            iq3_fold_wide(mut a, fmt, 8)
+            if h == 1
+                a.alu_ri("sub", F13, 64)
+                a.alu_ri("sub", RBX, 64)
     else
+        for t in 0..tw
+            a.vpxor(1, 8 + t, 8 + t, 8 + t)
+        for ib in 0..8
+            iq3_block(mut a, fmt, ib)
+            for t in 0..tw
+                iq3_dot(mut a, t, 256 * t + 32 * ib)
+    if tw == 4 or tw == 8
+        iq3_fold_wide(mut a, fmt, tw)
+    elif tw < 4
         for t in 0..tw
             iq2_hsum(mut a, 8 + t, RAX)
             a.vpd_rrr(87, 7, 7, 7)
@@ -320,6 +344,15 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()
+
+## Token `t`'s activations at `rcx + disp` against the block's weights (ymm0) and scale words (ymm3), into ymm`8 + t`.
+fn iq3_dot(mut a Asm, t int, disp int)
+    a.vmovdqu_rm(1, 4, at(RCX, disp))
+    a.vpabsb_r(1, 5, 4)
+    a.vpsignb(1, 6, 0, 4)
+    a.vpmaddubsw(1, 5, 5, 6)
+    a.vpmaddwd(1, 5, 5, 3)
+    a.vpaddd(1, 8 + t, 8 + t, 5)
 
 ## The fold of `riq3_kernel_t` for four or eight tokens at once (`iq2_tok_sums`, `iq2_fold_packed`): each token's
 ## `acc + (d * f * v) * sx` with the one-token kernel's operands in the same order, so the same bits.
