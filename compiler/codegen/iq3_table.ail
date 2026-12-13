@@ -9,7 +9,10 @@
 ##   bytes broadcast that puts sign byte `l` under weights `8 * l` to `8 * l + 7`;
 ## - `IQ3_TAB_BITS`: 32 bytes, `1 << (j % 8)`: the sign bit of each weight;
 ## - `IQ3_TAB_QH`: eight 32-bit words `8 - k`, then eight of 256: a `vpsllvd` that puts bit `k` of IQ3_S's `qh` (broadcast
-##   to every byte) at bit 8 of index `k`, and the mask that keeps it.
+##   to every byte) at bit 8 of index `k`, and the mask that keeps it;
+## - `IQ1_TAB_SH`: four 32-bit words `4 * l` (IQ1_M), four `3 * l` (IQ1_S), four of 0x700 and four of 0x800: a `vpsrlvd`
+##   of the `qh` word (shifted up by 8) that puts group `l`'s three high index bits at bits 8 to 10 (IQ1_M's delta bit
+##   at bit 11), and the masks that keep them.
 
 pub IQ3_TAB_XXS := 0
 pub IQ3_TAB_S := 1024
@@ -18,7 +21,8 @@ pub IQ1_TAB_DELTA := 19456
 pub IQ3_TAB_SPREAD := 19472
 pub IQ3_TAB_BITS := 19504
 pub IQ3_TAB_QH := 19536
-pub IQ3_TAB_BYTES := 19600
+pub IQ1_TAB_SH := 19600
+pub IQ3_TAB_BYTES := 19664
 
 ## The table's bytes, in order.
 pub fn iq3_table() List[int]
@@ -46,4 +50,7 @@ pub fn iq3_table() List[int]
     for _k in 0..8
         for i in 0..4
             t.push(if i == 1 then 1 else 0)
+    for v in [0, 4, 8, 12, 0, 3, 6, 9, 1792, 1792, 1792, 1792, 2048, 2048, 2048, 2048]
+        for i in 0..4
+            t.push((v >> (8 * i)) & 255)
     t
