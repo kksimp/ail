@@ -106,9 +106,6 @@ fn rows_q_check(
     xk := nb * bq_xstride(kind)
     if kind == 3
         return rows_q6k_check(n, xk, load64(list_addr(sx)), load64(list_addr(cx)), nb, r1 - r0)
-    # Q4_1 and Q5_1: one plane, `cx` the block sums (rt/native/rows_q41.ail).
-    if kind == 13 or kind == 14
-        return rows_q41_check(n, xk, load64(list_addr(sx)), load64(list_addr(cx)), nb, r1 - r0)
     # Q3_K and Q2_K: one token, or 2 to 16 of one plane in lanes (rt/native/rows_q3k.ail).
     if kind == 5 or kind == 6
         return rows_q3k_check(
@@ -683,10 +680,6 @@ fn rows_q(
     rows_room(ys, rows * k)
     if rows == 0
         return
-    # Q4_1 and Q5_1 against the block sums of the inputs (rt/native/rows_q41.ail).
-    if kind == 13 or kind == 14
-        rows_q41(kind, ys, w, wo, xt, sx, cx, nb, k, tw, r0, r1)
-        return
     # IQ4_XS with one activation scale a super-block (rt/native/rows_xsk.ail).
     if kind == 12
         rows_xsk(ys, w, wo, xt, sx, nb, k, tw, r0, r1)
@@ -744,10 +737,6 @@ fn rows_q(
         and rows >= 4
         and rows4q8_ok()
         rows_qx_one(kind, ys, w, wo, xt, sx, cx, nb, r0, r1)
-        return
-    # TQ2_0 in 4 to 16 lanes: the super-block sums and the fold in one pass (`vec_rqt2`, rt/native/bq_tq2.ail).
-    if kind == 11 and one and rq80_ok(tw)
-        rows_tq2_pass(ys, w, wo, xt, sx, cx, nb, k, tw, r0, r1)
         return
     # Q5_0, MXFP4, IQ4_NL and IQ4_XS in several lanes: on the Q8_0 lanes kernels (rt/native/rows_qx.ail).
     if kind >= 7 and kind <= 10 and tw > 1
