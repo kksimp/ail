@@ -161,8 +161,17 @@ fn aes_unpack(s int, n int, dst int)
 ## Encrypt the `n` (at most 64) bytes at `src` as independent blocks into
 ## `dst`. `sc` is scratch of at least AS_SIZE + 288 bytes.
 fn aes_blocks(ak int, src int, n int, dst int, sc int)
-    if load64(ak + AK_HWF) != 0 and n % 16 == 0
-        aes_hw_blocks(ak + AK_HW, load64(ak + AK_NR), src, n / 16, dst)
+    if load64(ak + AK_HWF) != 0
+        # Whole blocks only: a part block goes through a padded copy (the bit-sliced keys aren't made).
+        if n % 16 == 0
+            aes_hw_blocks(ak + AK_HW, load64(ak + AK_NR), src, n / 16, dst)
+            return
+        pad := alloc_raw(128, KIND_BYTES)
+        for i in 0..16
+            store64(pad + 8 * i, 0)
+        copy_bytes(pad, src, n)
+        aes_hw_blocks(ak + AK_HW, load64(ak + AK_NR), pad, (n + 15) / 16, pad + 64)
+        copy_bytes(dst, pad + 64, n)
         return
     s := sc + AS_SIZE
     u := s + 64
@@ -193,6 +202,11 @@ fn aes_sub4(w int, sc int) int
         .bit_or(load8(buf + 2).shl(16))
         .bit_or(load8(buf + 3).shl(24))
 
+## SubWord of the key schedule: one AES instruction when the CPU has them (`aes_hw_sub4`), else the
+## bit-sliced S-box. Both take the same time whatever the key.
+fn aes_setup_sub(w int, sc int, hw bool) int
+    if hw then aes_hw_sub4(w).bit_and(4294967295) else aes_sub4(w, sc)
+
 ## Set up `ak` (room for 24 + 64 * (rounds + 1) bytes) for the `klen`-byte
 ## key (16 or 32) at `key`.
 fn aes_setup(ak int, key int, klen int)
@@ -202,6 +216,7 @@ fn aes_setup(ak int, key int, klen int)
     store64(ak + AK_NR, nr)
     ks := alloc_raw(16 * (nr + 1) + 16, KIND_BYTES)
     copy_bytes(ks, key, klen)
+    hw := aes_hw_on()
     mut rcon := 1
     for i in nk..4 * (nr + 1)
         mut t := load8(ks + 4 * i - 4)
@@ -210,15 +225,18 @@ fn aes_setup(ak int, key int, klen int)
             .bit_or(load8(ks + 4 * i - 1).shl(24))
         if i % nk == 0
             t = t.shr(8).bit_and(16777215).bit_or(t.bit_and(255).shl(24))
-            t = aes_sub4(t, sc).bit_xor(rcon)
+            t = aes_setup_sub(t, sc, hw).bit_xor(rcon)
             rcon = rcon.shl(1).bit_and(255).bit_xor(if rcon >= 128 then 27 else 0)
         elif nk == 8 and i % nk == 4
-            t = aes_sub4(t, sc)
+            t = aes_setup_sub(t, sc, hw)
         for j in 0..4
             store8(ks + 4 * i + j, load8(ks + 4 * (i - nk) + j).bit_xor(t.shr(8 * j).bit_and(255)))
     copy_bytes(ak + AK_HW, ks, 16 * (nr + 1))
-    store64(ak + AK_HWF, if aes_hw_on() then 1 else 0)
-    for r in 0..nr + 1
+    store64(ak + AK_HWF, if hw then 1 else 0)
+    # With the AES instructions `aes_blocks` reads only the plain round keys: the bit-sliced
+    # ones would cost a TLS handshake more than its few blocks do (#2428).
+    sliced := if hw then 0 else nr + 1
+    for r in 0..sliced
         for i in 0..8
             mut w := 0
             for j in 0..16

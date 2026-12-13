@@ -7,13 +7,25 @@
 
 ## The kernels this file assembles.
 pub fn is_aes_kernel(name str) bool
-    name == "rt.aes_hw_blocks" or name == "rt.aes_hw_ghash"
+    name == "rt.aes_hw_blocks" or name == "rt.aes_hw_ghash" or name == "rt.aes_hw_sub4"
 
 pub fn gen_aes_kernel(mut a Asm, name str)
     if name == "rt.aes_hw_blocks"
         kernel_aes_blocks(mut a)
+    elif name == "rt.aes_hw_sub4"
+        kernel_aes_sub4(mut a)
     else
         kernel_aes_ghash(mut a)
+
+## `rt.aes_hw_sub4(w) int`: the S-box of each byte of the low 32 bits of x0, in the low 32 bits of
+## x0. `w` goes to all four columns (`dup v0.4s, w0`), so ShiftRows moves nothing, and `aese` with a zero
+## key leaves SubBytes.
+fn kernel_aes_sub4(mut a Asm)
+    a.vdup4w(0, 0)
+    a.vzero(1)
+    a.aese(0, 1)
+    a.fmov_xd(0, 0)
+    a.ret()
 
 ## `rt.aes_hw_blocks(rk, nr, src, n, dst)`: x0 = rk (`nr + 1` round keys of 16
 ## bytes, FIPS 197 order), x1 = nr, x2 = src, x3 = n blocks, x4 = dst. `aese`
