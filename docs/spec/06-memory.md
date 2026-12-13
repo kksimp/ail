@@ -169,7 +169,8 @@ the live bytes and 32 MiB, and it narrows again when the share falls. When more
 than half of the bytes allocated since the last collection survive it, the
 4 MiB minimum doubles at once, without a trial, up to the same 32 MiB (ADR 1563). With
 threads a collection's pause counts once for every thread of the pool it
-holds, and the 32 MiB becomes 32 MiB times those threads, at most 256 MiB. On a
+holds, and the 32 MiB becomes 32 MiB times those threads, at most 256 MiB; with
+threads the floor less the live bytes, and at least half of it, bounds the goal. On a
 heap under 48 MiB a widening is a trial: it is undone, and not tried again for
 a while, when the run time per allocated byte rose by more than 1% over the
 next few collections; the
