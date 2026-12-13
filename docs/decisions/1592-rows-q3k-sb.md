@@ -1,4 +1,4 @@
-# 1591. `ys.rows_q3_k_sb`: Q3_K rows with one activation scale a super-block, the same bits everywhere
+# 1592. `ys.rows_q3_k_sb`: Q3_K rows with one activation scale a super-block, the same bits everywhere
 
 - **Status:** Accepted (experimental in 0.3)
 - **Date:** 2026-12-13

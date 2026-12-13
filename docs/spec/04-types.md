@@ -2028,7 +2028,7 @@ fn main()
 sums `sum((q - 4) * x)` of `sums_q3_k` (`type.bytes.34`), `scale` each group's six bits minus 32 as `rows_q3_k` unpacks them
 (`type.bytes.67`), and `d` the half at byte 108. For each row and token it starts from 0.0 and adds its super-blocks in order as
 `acc = acc + (d * sx) * isum`, `isum = sum(scale * v)` exact. The results are the same bits on every target, and a token gives
-the same float alone or in lanes. The traps are those of `rows_q6_k_sb`. *(ADR 1591)*
+the same float alone or in lanes. The traps are those of `rows_q6_k_sb`. *(ADR 1592)*
 
 ```ail rules=type.bytes.81
 fn main()
@@ -2260,6 +2260,26 @@ fn main()
     # One row against two positions with equal scores: the mean of the two values, 3.0, for both numbers.
     out.attend_f16([1.0, 1.0], 0, 1, 2, 2, 1, [bytes.from_list(kb)], 0, 4, [bytes.from_list(vb)], 0, 1.0)
     print(out)                           # [3.0, 3.0]
+```
+
+**type.bytes.77** — *(experimental)* `sc.scores32_f16(q, qb, rep, kc, kb, step, hd, n, scale)` and
+`sc.scores32_bf16(q, qb, rep, kc, kb, step, hd, n, scale)` on a `List[float]` take the arguments of `scores_f16` and `scores_bf16` (`type.bytes.38`) and push
+the same `rep * n` numbers in the same order, computed in `f32` as `attend_f16` (`type.bytes.65`) makes a score: the query
+numbers and `scale` rounded to `f32`, each key number widened exactly, `dot` with 16 partial sums (number `i` of the first
+`16 * (hd / 16)` fused into partial `i % 16`, the partials halved as `dot32`'s, `std.gpu.26`, the other numbers fused in
+order), and the number `dot * scale` rounded to `f32`, pushed as a `float`. With finite numbers the results are the same
+bits on every target, and a number does not depend on the other heads or keys of the call. The traps are those of
+`scores_f16`. *(ADR 1591)*
+
+```ail rules=type.bytes.77
+fn main()
+    mut kc := List[u8]()
+    for x in [1.0, 2.0, 0.5, 0.5]
+        kc.push_f16_le(x)
+    mut sc := List[float]()
+    # One head against two keys of two numbers: 1 * 1 + 1 * 2 and 1 * 0.5 + 1 * 0.5, times 0.5.
+    sc.scores32_f16([1.0, 1.0], 0, 1, kc, 0, 4, 2, 2, 0.5)
+    print(sc)                            # [1.5, 0.5]
 ```
 
 **type.bytes.57** — *(experimental)* An 8-bit key and value cache in Q8_0 blocks (34 bytes: a little-endian half-precision
