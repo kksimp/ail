@@ -1,0 +1,93 @@
+## Two tokens of one plane of `rows_q4_k` and `rows_q6_k` (type.bytes.33, type.bytes.54) on ARM64: each token by the
+## one-token fused kernels (`vec_rows4q_1`, `vec_rows4q6_1`) instead of four token lanes of which two are padding. The
+## lanes kernels pay for every lane, so two tokens cost what four do. Under qemu (aarch64, 1536 rows of 8192 columns, an
+## instruction count rather than a time) two Q4_K tokens took 33.4 ms in lanes against 23.2 one at a time, Q6_K 97.3
+## against 67.8; three tokens one at a time cost what the lanes do, so only two go this way. x86-64 has its own fused
+## two and three token kernels. A row's number is the same either way (each token's float is the one it gives alone), so
+## this is a choice of speed only (`AIL_CPU_GEMM=0` keeps the lanes).
+
+## Whether `rows_qk2` takes `k` tokens: two, on ARM64 with the one-token kernels assembled.
+fn rows_qk2_ok(k int) bool
+    t := target()
+    k == 2 and (t == 1 or t == 2) and rows4q_ok() and rq4k_on()
+
+## Two tokens (`xt` in its lanes, `block_i8`'s layout of type.bytes.24) of rows `r0..r1` of `w` (from `wo`), Q6_K when
+## `q6` else Q4_K; `sx` (and `cx`, Q6_K) at `group * 2 + token`. Each token's columns, scales and offsets are copied out
+## of the lanes into `rows_scratch`, its rows made there by the one-token kernel (and the definition for the last rows
+## that do not fill a group of four), then put at `row * 2 + token` at the end of `ys` (room made by the caller).
+fn rows_qk2(
+    q6 bool,
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    k := 2
+    rows := r1 - r0
+    cols := 256 * nb
+    per := if q6 then 16 * nb else nb
+    rb := if q6 then 210 * nb else 144 * nb
+    tw := load64(str_addr(xt)) / cols
+    xa := str_addr(xt) + 16
+    sxa := load64(list_addr(sx) + 16)
+    cxa := if q6 then load64(list_addr(cx) + 16) else 0
+    # `blk`, the kernel's scratch, then the token's columns, its scales and offsets, its rows.
+    ko := 128
+    xo := (ko + (if q6 then 256 * nb else 16 * nb) + 64 + 63) / 64 * 64
+    so := xo + cols
+    co := so + 8 * per
+    yo := co + 8 * per
+    need := yo + 8 * rows
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    yq := list_addr(ys)
+    y := load64(yq + 16) + 8 * load64(yq)
+    blk := base
+    for t in 0..k
+        # Column `c` of token `t` is byte `c % 4` of lane `t` of column group `c / 4`.
+        for g in 0..cols / 4
+            src := xa + (g * tw + t) * 4
+            dst := base + xo + 4 * g
+            store8(dst, load8(src))
+            store8(dst + 1, load8(src + 1))
+            store8(dst + 2, load8(src + 2))
+            store8(dst + 3, load8(src + 3))
+        for i in 0..per
+            storef(base + so + 8 * i, loadf(sxa + 8 * (i * k + t)))
+            if q6
+                storef(base + co + 8 * i, loadf(cxa + 8 * (i * k + t)))
+        store64(blk, str_addr(w) + 16 + wo + r0 * rb)
+        store64(blk + 8, base + xo)
+        store64(blk + 24, nb)
+        store64(blk + 32, base + so)
+        store64(blk + 40, base + yo)
+        store64(blk + 48, cols)
+        store64(blk + 56, rb)
+        store64(blk + 64, base + ko)
+        store64(blk + 72, if q6 then base + co else 0)
+        mut done := 0
+        if rows >= 4
+            quads := rows / 4
+            store64(blk + 16, quads)
+            if q6
+                vec_rows4q6_1(blk)
+            else
+                vec_rows4q_1(blk)
+            done = 4 * quads
+        if done < rows
+            store64(blk, str_addr(w) + 16 + wo + (r0 + done) * rb)
+            store64(blk + 40, base + yo + 8 * done)
+            store64(blk + 16, rows - done)
+            if q6
+                rows4q6_def(blk, 1)
+            else
+                rows4q_def(blk, 1)
+        for r in 0..rows
+            storef(y + 8 * (r * k + t), loadf(base + yo + 8 * r))
+    store64(yq, load64(yq) + k * rows)
