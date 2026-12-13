@@ -117,14 +117,17 @@ pub fn gen_s32_kernel(mut a Asm)
     a.vzeroupper()
     a.ret()
 
-## `rt.vec_s32h(blk)` (type.bytes.77): one head against `count` keys as they are, half precision or bfloat16 (`bf`),
+## How far ahead of the position each key of `vec_s32h` is prefetched, in bytes.
+S32H_PF := 16384
+
+## `rt.vec_s32h(blk)` (type.bytes.77): one head against `count` keys as they are, half precision, bfloat16 or `f32` (`bf` 0, 1, 2),
 ## each number a single-precision score times `scale` stored as a double. The AIL body of `s32h_def`
 ## (compiler/rt/native/nn32.ail) is the definition, which this equals bit for bit: six keys at a time (then one), each
 ## key's 16 partials in two accumulators as `vec_s32x4`'s (numbers `16 i + l` and `16 i + 8 + l`, `l < 8`), its
-## sixteen numbers of a step widened exactly as they are loaded (`vcvtph2ps`, or `vpmovzxwd` and `vpslld` 16) and
+## sixteen numbers of a step widened exactly as they are loaded (`vcvtph2ps`, or `vpmovzxwd` and `vpslld` 16; `f32` loaded) and
 ## fused in (`vfmadd231ps`); then the tree of `vec_s32x4`. rdi = blk, r8 the head, r12 r13 r14 r9 r10 r11 the keys, rcx
-## the bytes from one key to the next, rdx the bytes of `body` in the keys, r15 the position there (the head's at twice
-## it), rax the keys left, rsi the outputs. ymm0 to ymm11 the accumulators (key `b` in ymm`2 b` and ymm`2 b + 1`),
+## the bytes from one key to the next, rdx twice `body`, r15 twice the position (a half-precision key's byte offset; the head's and an `f32` key's at
+## twice it), rax the keys left, rsi the outputs. ymm0 to ymm11 the accumulators (key `b` in ymm`2 b` and ymm`2 b + 1`),
 ## ymm12 and ymm13 the head's sixteen singles, ymm14 and ymm15 a key's. The callee-saved ymm8 to ymm13 are kept at
 ## [rsp].
 pub fn gen_s32h_kernel(mut a Asm)
@@ -141,13 +144,18 @@ pub fn gen_s32h_kernel(mut a Asm)
     a.alu_rr("add", RDX, RDX)
     a.mov_rm(RSI, at(RDI, 40))
     l_bf := a.label()
+    l_f32 := a.label()
     l_end := a.label()
     a.mov_rm(RBX, at(RDI, 56))
     a.test_ri(RBX, 1)
     a.jcc(CC_NE, l_bf)
-    s32h_keys(mut a, false, l_end)
+    a.test_ri(RBX, 2)
+    a.jcc(CC_NE, l_f32)
+    s32h_keys(mut a, 0, l_end)
     a.bind(l_bf)
-    s32h_keys(mut a, true, l_end)
+    s32h_keys(mut a, 1, l_end)
+    a.bind(l_f32)
+    s32h_keys(mut a, 2, l_end)
     a.bind(l_end)
     for k in 0..6
         a.vmovups_rm(8 + k, at(RSP, 32 * k))
@@ -158,7 +166,7 @@ pub fn gen_s32h_kernel(mut a Asm)
     a.ret()
 
 ## The keys of `vec_s32h`, six at a time while six are left, then one at a time; then a jump to `l_end`.
-fn s32h_keys(mut a Asm, bf bool, l_end int)
+fn s32h_keys(mut a Asm, bf int, l_end int)
     keys := [12, 13, 14, R9, R10, R11]
     for nk in [6, 1]
         l_top := a.label()
@@ -176,9 +184,14 @@ fn s32h_keys(mut a Asm, bf bool, l_end int)
         a.vmovups_rm(12, at_index(R8, 15, 2, 0))
         a.vmovups_rm(13, at_index(R8, 15, 2, 32))
         for b in 0..nk
+            # `f32` keys (`bf` 2) are twice the bytes: at twice the position.
+            ks := if bf == 2 then 2 else 1
+            a.prefetch(at_index(keys[b], 15, ks, S32H_PF), 1)
             for h in 0..2
-                m := at_index(keys[b], 15, 1, 16 * h)
-                if bf
+                m := at_index(keys[b], 15, ks, 16 * ks * h)
+                if bf == 2
+                    a.vmovups_rm(14 + h, m)
+                elif bf == 1
                     a.vpmovzxwd_m(1, 14 + h, m)
                     a.vpslld_i(1, 14 + h, 14 + h, 16)
                 else

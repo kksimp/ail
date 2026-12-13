@@ -2178,7 +2178,8 @@ numbers and `scale` rounded to `f32`, each key number widened exactly, `dot` wit
 `16 * (hd / 16)` fused into partial `i % 16`, the partials halved as `dot32`'s, `std.gpu.26`, the other numbers fused in
 order), and the number `dot * scale` rounded to `f32`, pushed as a `float`. With finite numbers the results are the same
 bits on every target, and a number does not depend on the other heads or keys of the call. The traps are those of
-`scores_f16`. *(ADR 1591)*
+`scores_f16`. `sc.scores32_f32(q, qb, rep, kc, kb, step, hd, n, scale)` is the same with keys of little-endian `f32`
+numbers (4 bytes each, so the last key ends at `kb + (n - 1) * step + 4 * hd`). *(ADR 1591)*
 
 ```ail rules=type.bytes.77
 fn main()
