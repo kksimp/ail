@@ -305,6 +305,18 @@ fn net_wait(fd int, events int, ms int) int
             return r2
     0
 
+## `net_wait` right after a read or write on `fd` said `EAGAIN`, by a caller that tries it
+## again whenever this says ready: a parked task skips the look before it parks and the one
+## after its readiness set reports `fd` (`PARK_UNREADY`, `PARK_TRUST`), two system calls
+## per wait.
+fn net_wait_again(fd int, events int, ms int) int
+    if det_on() or ms == 0 or load64(global(MULTI)) == 0 or worker_index() < 0
+        return net_wait(fd, events, ms)
+    pr := park_wait_one(fd, events, ms, PARK_UNREADY.bit_or(PARK_TRUST))
+    if pr != PARK_NO
+        return pr
+    net_poll_blocked(fd, events, ms)
+
 ## `net_poll` on a pool worker (native.task.2): a worker asleep in `poll` stops
 ## counting as running, so a task queued meanwhile gets a thread even when
 ## `AIL_THREADS` is 1. Any thread asleep in it is parked, so the collector may
@@ -913,7 +925,7 @@ fn net_fill(o int) int
             continue
         if r != -11 and r != -35
             return r
-        w := net_wait(fd, 1, net_budget(o))
+        w := net_wait_again(fd, 1, net_budget(o))
         if load64(o + NET_FD) != fd
             return -9
         if w == 0
@@ -1157,7 +1169,7 @@ fn net_write(h int, text str, at str)
         if r != -11 and r != -35 and r != 0
             net_io_fail(o, r, at)
             return
-        w := net_wait(fd, 4, load64(o + NET_TIMEOUT))
+        w := net_wait_again(fd, 4, load64(o + NET_TIMEOUT))
         if load64(o + NET_FD) != fd
             net_io_fail(o, -9, at)
             return
