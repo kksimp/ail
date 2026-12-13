@@ -9,6 +9,7 @@
 ## - `exp32` is its operations one by one (`vmulps`, `vaddps`, `vroundps` toward minus infinity, `vsubps`, the power of two
 ##   built in the exponent bits), never fused, 0.0 below -87;
 ## - each output is fused in position order, eight outputs a register, 64 at a time (16 for the rest of a row).
+## - two blocks ahead, the keys and values are prefetched into L2 (`prefetch_ahead`), which only changes the timing.
 ## The callee-saved ymm8 to ymm13 are kept on the stack, and rbx, rbp, r12 to r15 pushed.
 ## rdi = blk; rbx the constants, rsi 4 * hd, r13 the keys, r14 the values, r15 the weights (the scores at r15 + 64),
 ## r8 the block, r9 the row, r11 and r12 the row's queries and outputs. Stack: 0..191 ymm8 to ymm13, 192 the row's count
@@ -218,6 +219,7 @@ fn block_body(mut a Asm)
     a.alu_ri("add", RDX, 32)
     a.alu_ri("sub", RBP, 8)
     a.jcc(CC_NE, l_v)
+    prefetch_ahead(mut a)
     # The rows.
     a.alu_rr("xor", 9, 9)
     l_row := a.label()
@@ -247,6 +249,50 @@ fn block_body(mut a Asm)
     a.alu_ri("add", 9, 1)
     a.jmp(l_row)
     a.bind(l_rows_end)
+
+## Block r8 + 2's keys (the head's 16 keys of `2 * hd` bytes, `step` apart) and values (`32 * hd` bytes) asked into
+## L2 (`prefetcht1`) before the rows run over block r8. The blocks are separate lists, so the hardware's stream
+## prefetchers start over at each one; with few rows (a decode step's heads) the widening of each block's first keys
+## waited on memory. Only the timing changes. rax, rcx, rdx, rbp, r10 and r11 are free here.
+fn prefetch_ahead(mut a Asm)
+    l_done := a.label()
+    a.mov_rr(RAX, 8)
+    a.alu_ri("add", RAX, 2)
+    a.alu_rm("cmp", RAX, at(RDI, 72))
+    a.jcc(CC_AE, l_done)
+    a.mov_rm(R10x(), at(RDI, 32))
+    a.mov_rm(R10x(), at_index(R10x(), RAX, 8, 0))
+    a.alu_ri("add", R10x(), 16)
+    a.alu_rm("add", R10x(), at(RDI, 40))
+    a.mov_rr(R11x(), RSI)
+    a.shift_ri("shr", R11x(), 1)
+    a.mov_ri(RBP, 16)
+    l_key := a.label()
+    a.bind(l_key)
+    a.alu_rr("xor", RCX, RCX)
+    l_kl := a.label()
+    a.bind(l_kl)
+    a.prefetch(at_index(R10x(), RCX, 1, 0), 2)
+    a.alu_ri("add", RCX, 64)
+    a.alu_rr("cmp", RCX, R11x())
+    a.jcc(CC_B, l_kl)
+    a.alu_rm("add", R10x(), at(RDI, 48))
+    a.alu_ri("sub", RBP, 1)
+    a.jcc(CC_NE, l_key)
+    a.mov_rm(RDX, at(RDI, 56))
+    a.mov_rm(RDX, at_index(RDX, RAX, 8, 0))
+    a.alu_ri("add", RDX, 16)
+    a.alu_rm("add", RDX, at(RDI, 64))
+    a.mov_rr(R11x(), RSI)
+    a.shift_ri("shl", R11x(), 3)
+    a.alu_rr("xor", RCX, RCX)
+    l_vl := a.label()
+    a.bind(l_vl)
+    a.prefetch(at_index(RDX, RCX, 1, 0), 2)
+    a.alu_ri("add", RCX, 64)
+    a.alu_rr("cmp", RCX, R11x())
+    a.jcc(CC_B, l_vl)
+    a.bind(l_done)
 
 fn R10x() int
     10
