@@ -77,11 +77,15 @@ token's inputs before rounding (ail-llm's `X`), not a correction term. Each row 
 `acc = acc + (h * (sx * v) + c * cx)` in block order, unfused. Several tokens (4 to 16 lanes; one token is padded to four)
 run on the one-pass lanes kernels of `rows_q8f` (`vec_rq41`, `vec_rq51`): AVX-VNNI, AVX512-VNNI and AVX2 (`vpmaddubsw`
 of the unsigned `q`, `v = 2 * sum(q * x) - K * sum(x)` with `sum(x)` from a prepass) on x86-64 and `sdot` of `2 * q - K`
-on ARM64. Elsewhere `rq41_def` runs.
+on ARM64. One token of four rows or more runs on the fused one-token kernels (`rt.vec_rows4q8_q41`, `_q51` and their AVX2
+forms; ARM64 `sdot`): each row's weights made in place as the signed bytes `2 * q - K` (a table lookup of the nibble;
+Q5_1 adds 32 where the fifth bit is set), so the block sum is Q4_0's loop, and the fold above. Elsewhere `rq41_def` runs.
 
 `tests/native/run/bytes_rows_q41.ail` checks 1 to 16 tokens in 1, 4, 8 and 16 lanes, odd row counts, more rows than a
 kernel call takes, activations of -128 and `d` and `m` of mixed signs against the loop written from the definition: the
-same output with AVX512-VNNI, AVX2 (`AIL_VNNI=0`), the definition (`AIL_CPU_GEMM=0`) and ARM64 under qemu.
+same output with AVX512-VNNI, AVX2 (`AIL_VNNI=0`), the definition (`AIL_CPU_GEMM=0`, `AIL_ROWS4=0`) and ARM64 under qemu.
+In ail-llm's 8-bit mode (4 cloud x86-64 threads, a 1.5B) a Q4_1 file's 97-token prompt went from 24 to 39 tok/s and its
+decode from 21 to 23; Q5_1 24 to 44 and 17.6 to 18.8.
 
 Rejected: **`m` folded into `cx` by the caller** (`cx = m * X` a row): `cx` is a block and token number shared by every
 row, and `m` differs a row. **Rows as Q4_0 or Q5_0 rows plus a second `dot` of the halves** (ail-llm's present form):
