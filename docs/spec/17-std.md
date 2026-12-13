@@ -5644,9 +5644,10 @@ fn main()
 ```
 
 **std.tensor.28** — *(experimental)* `w.matmul_q(kind, m, x)` on `bytes` multiplies `m` rows of quantized weights by the
-`k` by `n` `Tensor[f32]` `x` and gives an `m` by `n` `Tensor[f32]`. `kind` is `"q4_k"`, `"q6_k"` or `"q8_0"`; `w` holds
-`m` rows of `k / 256` super-blocks (Q4_K, 144 bytes; Q6_K, 210 bytes) or `k / 32` blocks (Q8_0, 34 bytes) in the layouts of
-`type.bytes.30`. Weight `(i, p)` is dequantised in `f32`, each product and difference rounded to `f32`: Q4_K
+`k` by `n` `Tensor[f32]` `x` and gives an `m` by `n` `Tensor[f32]`. `kind` is `"q4_k"`, `"q6_k"`, `"q8_0"`, `"f16"` or
+`"bf16"`; `w` holds `m` rows of `k / 256` super-blocks (Q4_K, 144 bytes; Q6_K, 210 bytes) or `k / 32` blocks (Q8_0, 34 bytes)
+in the layouts of `type.bytes.30`, or `k` little-endian half-precision or bfloat16 numbers (`k` a multiple of 16), each
+weight its number widened exactly to `f32`. Weight `(i, p)` is dequantised in `f32`, each product and difference rounded to `f32`: Q4_K
 `d * sc * q - dmin * mn` (`d1 = d * sc` and `m1 = dmin * mn` rounded first, as GGUF's reference), Q6_K `(d * scale) * (q - 32)`,
 Q8_0 `d * q`, `d` and `dmin` the half-precision numbers of the block read as `f32`. Element `(i, j)` of the result adds
 `dq(w(i, p)) * x(p, j)` for `p` from 0 to `k - 1`, in that order, starting from zero, as `f32` operations, unfused: the
@@ -5655,7 +5656,9 @@ order and rounding of std.tensor.7, so the result is the same on every target. T
 exactly `m * (k / block) * block bytes`. It runs on the calling thread; split the rows of `w` to use several. Rows are
 dequantised a few at a time (vector kernels on x86-64 and ARM64) into a buffer of at most `16 k` elements, so no copy of
 all the weights is made; with 8 or fewer columns 16 rows share each vector of sums. It differs from `rows_q4_k` and
-its kin (`type.bytes.33`), which multiply by activations quantised to `i8` in integer sums. Native only. *(ADR 1498, ADR 1547)*
+its kin (`type.bytes.33`), which multiply by activations quantised to `i8` in integer sums. A receiver written as a slice
+of a variable or a field (`w[a..b].matmul_q(...)`) is read in place, its bounds checked and trapped as a slice's
+(`type.bytes.4`), so a model's rows in a mapped file are not copied. Native only. *(ADR 1498, ADR 1547)*
 
 ```ail rules=std.tensor.28
 fn main()
