@@ -1339,3 +1339,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1567](1567-rows-q3k-q2k.md) | `ys.rows_q3_k` and `ys.rows_q2_k`: fused Q3_K and Q2_K rows, one token in one kernel on x86-64 and ARM64 (type.bytes.67) *(delegated)* | Accepted | 2026-12-12 |
 | [1569](1569-rows-iq4-nl-iq4-xs.md) | `rows_iq4_nl`, `rows_iq4_xs`, `sums_iq4_nl`, `sums_iq4_xs`: the non-linear 4-bit IQ4_NL and IQ4_XS blocks of GGUF files, AVX2 and `sdot` kernels (type.bytes.69) *(delegated)* | Accepted | 2026-12-12 |
 | [1575](1575-rows-tq2-0.md) | `rows_tq2_0`, `sums_tq2_0`: the ternary TQ2_0 blocks of GGUF files read in place, AVX2 and `sdot` kernels (type.bytes.75) *(delegated)* | Accepted | 2026-12-12 |
+| [1573](1573-rows-iq2.md) | IQ2_XXS, IQ2_XS and IQ2_S rows: `rows_iq2_*` with a codebook table assembled in the code, AVX2 and `sdot` kernels (#2583) *(delegated)* | Accepted | 2026-12-12 |
+| [1574](1574-rows-iq3-iq1.md) | IQ3_XXS, IQ3_S, IQ1_S and IQ1_M rows: `rows_iq3_*` and `rows_iq1_*` on the IQ2 kernels' shape, AVX2 and `sdot` kernels (#2583) *(delegated)* | Accepted | 2026-12-12 |

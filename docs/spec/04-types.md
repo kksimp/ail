@@ -2433,6 +2433,59 @@ fn main()
     mut ys := List[float]()
     ys.rows_tq2_0(bytes.from_list(w), x.block_i8(256), [1.0], [0.0], 1, 0, 1)
     print(ys)                            # 0.5 * 384: [192.0]
+**type.bytes.73** — *(experimental)*
+`ys.rows_iq2_xxs`, `rows_iq2_xs` and `rows_iq2_s` push
+GGUF IQ2 rows' products, read in place. `ys.rows_iq2_xxs(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_iq2_xs` and
+`ys.rows_iq2_s` on a `List[float]` push one float for each GGUF IQ2_XXS, IQ2_XS or IQ2_S row `r0..r1` of `w` (`nb` super-blocks of 256
+weights a row: 66, 74 and 82 bytes, ggml's `block_iq2_xxs`, `block_iq2_xs` and `block_iq2_s`) against 8-bit activations.
+Each super-block is a half-precision `d`, then for each block of 32 weights four groups of 8, each an index into the
+format's codebook (llama.cpp's `iq2xxs_grid`, `iq2xs_grid`, `iq2s_grid`: entries of eight sizes 8, 25 or 43) with eight
+sign bits (IQ2_XXS and IQ2_XS: seven, the eighth their parity), and a 4-bit scale `s` a block (IQ2_XXS) or a half block.
+Weight `j` is `d / 8 * (2s + 1) * size * sign`, as ggml's `dequantize_row_iq2_*`. `v` is the exact integer
+`sum((2s + 1) * size * sign * x)` of a super-block (three planes: `s0 + 256 * s1 + 65536 * s2`), and each row adds its
+super-blocks in order as `acc = acc + sx * (d * 0.125 * v)`, every multiply and add rounded on its own, so the bits are
+the same on every target. `xt` is one token's plane (`block_i8(256 * nb)`) or its three digit planes as they are
+(`3 * 256 * nb` bytes), or 2 to 16 tokens of one plane in the lanes of `block_i8` (`type.bytes.24`); `sx` holds one number
+a super-block and token at `block * k + token` (`k = sx.len() / nb`), and `(r1 - r0) * k` floats are pushed, element
+`row * k + token`, each the float that token alone gives. `cx` must be empty. Another shape, rows outside `w` or more
+than 2^27 floats trap. *(ADR 1573)*
+
+```ail rules=type.bytes.73
+    mut blk := List[u8]()
+    blk.push_f16_le(1.0)
+    for ib in 0..8
+        blk.push_u32_le(0)
+        blk.push_u32_le(ib << 28)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    # d = 1.0, indices 0 (entry 0: eight 8s), no signs, block `ib`'s scale `ib`: weights 2 * ib + 1.
+    ys.rows_iq2_xxs(bytes.from_list(blk), xt, [0.5], [], 1, 0, 1)
+    print(ys)                            # 0.5 * (1 + 3 + ... + 15) * 32 * 2: [2048.0]
+
+**type.bytes.74** — *(experimental)*
+`ys.rows_iq3_xxs`, `rows_iq3_s`, `rows_iq1_s` and
+`rows_iq1_m` are `rows_iq2_*` (`type.bytes.73`)
+for IQ3 and IQ1 rows. They take GGUF IQ3_XXS, IQ3_S, IQ1_S and IQ1_M rows (98, 110, 50, 56 bytes a super-block of 256,
+ggml's `block_iq3_xxs`, `block_iq3_s`, `block_iq1_s`, `block_iq1_m`) with the arguments `(w, xt, sx, cx, nb, r0, r1)`.
+Weight `j` is
+`d * f * (2s + 1) * q`, as ggml's `dequantize_row_*`: for IQ3, `q` a size from the format's codebook (llama.cpp's
+`iq3xxs_grid`, `iq3s_grid`) with its sign bit (IQ3_XXS: seven a group of 8, the eighth their parity) and `f` 1/4 (IQ3_XXS)
+or 1 (IQ3_S); for IQ1, `q = 8 * g + delta` with `g` -1, 0 or 1 from `iq1s_grid`, `delta` ±1 for each block of 32 (IQ1_S)
+or group of 8 (IQ1_M), and `f` 1/8. `s` is a 3- or 4-bit scale a block of 32, or a half block (IQ1_M); IQ1_M's `d` is
+the half made of the top 4 bits of its four scale words. `v` is the exact integer `sum((2s + 1) * q * x)` of a
+super-block, and each row adds its super-blocks in order as `acc = acc + sx * (d * f * v)`, every multiply and add
+rounded on its own, so the bits are the same on every target. Shapes and traps are `type.bytes.73`'s. *(ADR 1574)*
+
+```ail rules=type.bytes.74
+    mut blk := List[u8]()
+    blk.push_f16_le(1.0)
+    for _k in 0..32
+        blk.push_u8(0)
+    for _ib in 0..8
+        blk.push_u16_le(1 << 12)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    # IQ1_S, d = 1: entry 0 (eight -1s), s = 1, delta +1 in every block, so every `q` is -7.
+    ys.rows_iq1_s(bytes.from_list(blk), xt, [0.5], [], 1, 0, 1)
+    print(ys)                            # 0.5 * (1.0 / 8 * 3 * -7 * 2 * 256): [-672.0]
 ```
 
 ## Characters
