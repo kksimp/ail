@@ -44,4 +44,4 @@ accumulators). `s32_def` in compiler/rt/native/nn32.ail is the definition and ru
 - ail-llm's `--act 8` prompt passes use it for F16 and BF16 weights: cloud x86-64 VM, 4 threads, 402-token prompt,
   Qwen2.5 1.5B F16 35.7 -> 61.5 tokens a second, BF16 34.1 -> 51.0 (llama.cpp AVX2 92.4 and 83.5).
 - The kernels keep ymm8 to ymm13 (x86-64) and d8 to d15 (ARM64, through kernels_save.ail).
-- tests/native/run/nn_scores32.ail checks 360 calls against a reference in AIL, natively and for ARM64 under qemu.
+- tests/native/run/nn_scores32.ail checks 364 calls (several chunks of keys and blocks of heads among them) against a reference in AIL, natively and for ARM64 under qemu.
