@@ -9,6 +9,8 @@
 ## - `exp32` is its operations one by one (`vmulps`, `vaddps`, `vroundps` toward minus infinity, `vsubps`, the power of two
 ##   built in the exponent bits), never fused, 0.0 below -87;
 ## - each output is fused in position order, eight outputs a register, 64 at a time (16 for the rest of a row).
+## - a Q8_0 cache (`attend_q8_0`, `blk[152]` 1) widens its keys and values alike, row by row (`widen_q8`), and the rest
+##   is the same;
 ## - two blocks ahead, the keys and values are prefetched into L2 (`prefetch_ahead`), which only changes the timing.
 ## The callee-saved ymm8 to ymm13 are kept on the stack, and rbx, rbp, r12 to r15 pushed.
 ## rdi = blk; rbx the constants, rsi 4 * hd, r13 the keys, r14 the values, r15 the weights (the scores at r15 + 64),
@@ -165,6 +167,12 @@ fn block_body(mut a Asm)
     a.mov_ri(RAX, 16)
     a.alu_rr("cmp", RCX, RAX)
     a.cmov_rr(CC_G, RCX, RAX)
+    # A Q8_0 cache (`blk[152]` 1) has its own widening.
+    l_q8 := a.label()
+    l_wide := a.label()
+    a.mov_rm(RAX, at(RDI, 152))
+    a.alu_ri("cmp", RAX, 0)
+    a.jcc(CC_NE, l_q8)
     # Keys: rax walks a key's halves, rdx the scratch, r10 the key's start, rbp the keys left.
     a.mov_rm(R10x(), at(RDI, 32))
     a.mov_rm(R10x(), at_index(R10x(), 8, 8, 0))
@@ -219,6 +227,11 @@ fn block_body(mut a Asm)
     a.alu_ri("add", RDX, 32)
     a.alu_ri("sub", RBP, 8)
     a.jcc(CC_NE, l_v)
+    a.jmp(l_wide)
+    a.bind(l_q8)
+    widen_q8(mut a, 32, 40, 48, 13)
+    widen_q8(mut a, 56, 64, 160, 14)
+    a.bind(l_wide)
     prefetch_ahead(mut a)
     # The rows.
     a.alu_rr("xor", 9, 9)
@@ -249,6 +262,42 @@ fn block_body(mut a Asm)
     a.alu_ri("add", 9, 1)
     a.jmp(l_row)
     a.bind(l_rows_end)
+
+## The first rcx (cmax) rows of block r8 of a Q8_0 cache widened to singles at register `dst`, position by position: the
+## blocks' data at `[rdi + data]`, the first row at `[rdi + off]`, rows `[rdi + stp]` bytes apart. Each 34-byte block:
+## its scale broadcast and widened (`vpbroadcastw`, `vcvtph2ps`), its 32 weights sign-extended (`vpmovsxbd`) and
+## converted (`vcvtdq2ps`), each times the scale (`vmulps`, exact). rax, rdx, rbp, r10 and r11 are free; rcx is kept.
+fn widen_q8(mut a Asm, data int, off int, stp int, dst int)
+    a.mov_rm(R10x(), at(RDI, data))
+    a.mov_rm(R10x(), at_index(R10x(), 8, 8, 0))
+    a.alu_ri("add", R10x(), 16)
+    a.alu_rm("add", R10x(), at(RDI, off))
+    a.mov_rr(RDX, dst)
+    a.mov_rr(RBP, RCX)
+    l_row := a.label()
+    a.bind(l_row)
+    a.mov_rr(RAX, R10x())
+    a.mov_rr(R11x(), RSI)
+    a.shift_ri("shr", R11x(), 7)
+    l_b := a.label()
+    a.bind(l_b)
+    a.vex256_rm(1, 2, 121, 1, 0, at(RAX, 0))
+    a.vex256_rr(1, 2, 19, 1, 0, 1)
+    for k in 0..4
+        a.vex256_rm(1, 2, 33, 2 + k, 0, at(RAX, 2 + 8 * k))
+    for k in 0..4
+        a.vex256_rr(0, 1, 91, 2 + k, 0, 2 + k)
+    for k in 0..4
+        ps(mut a, 89, 2 + k, 2 + k, 1)
+    for k in 0..4
+        a.vmovups_mr(at(RDX, 32 * k), 2 + k)
+    a.alu_ri("add", RAX, 34)
+    a.alu_ri("add", RDX, 128)
+    a.alu_ri("sub", R11x(), 1)
+    a.jcc(CC_NE, l_b)
+    a.alu_rm("add", R10x(), at(RDI, stp))
+    a.alu_ri("sub", RBP, 1)
+    a.jcc(CC_NE, l_row)
 
 ## Block r8 + 2's keys (the head's 16 keys of `2 * hd` bytes, `step` apart) and values (`32 * hd` bytes) asked into
 ## L2 (`prefetcht1`) before the rows run over block r8. The blocks are separate lists, so the hardware's stream

@@ -9,6 +9,8 @@
 ## - `exp32` is its operations one by one (`fmul`, `fadd`, `frintm`, `fsub`, the power of two built in the exponent bits),
 ##   never fused, 0.0 below -87;
 ## - each output is fused in position order (`fmla` by the weight, loaded to all lanes), 64 at a time (16 for the rest).
+## - a Q8_0 cache (`attend_q8_0`, `blk[152]` 1) widens its keys and values alike, row by row (`widen_q8`), and the rest
+##   is the same.
 ## v0..v7 and v16..v31 only (v8..v15 are callee-saved); x0..x17 only.
 ## x0 = blk; x1 the constants, x2 4 * hd, x3 the keys, x4 the values, x5 the weights (the scores at x5 + 64), x6 the block,
 ## x7 the row, x8 the row's count of positions in the block, x9 and x10 the row's queries and outputs, x11 the positions
@@ -164,6 +166,11 @@ fn block_body(mut a Asm)
     a.mov_ri(12, 16)
     a.cmp_rr(14, 12)
     a.csel(14, 12, 14, GT)
+    # A Q8_0 cache (`blk[152]` 1) has its own widening.
+    l_q8 := a.label()
+    l_wide := a.label()
+    a.ldr(12, 0, 152)
+    a.cbnz(12, l_q8)
     # Keys: x12 the key's start, x13 the scratch, x15 a key's halves, x16 the halves left.
     a.ldr(12, 0, 32)
     a.ldr_idx(12, 12, 6)
@@ -217,6 +224,11 @@ fn block_body(mut a Asm)
     a.alu_ri("add", 13, 13, 16)
     a.alu_ri("sub", 16, 16, 4)
     a.cbnz(16, l_v)
+    a.b(l_wide)
+    a.bind(l_q8)
+    widen_q8(mut a, 32, 40, 48, 3)
+    widen_q8(mut a, 56, 64, 160, 4)
+    a.bind(l_wide)
     # The rows.
     a.mov_ri(7, 0)
     l_row := a.label()
@@ -244,6 +256,55 @@ fn block_body(mut a Asm)
     a.alu_ri("add", 7, 7, 1)
     a.b(l_row)
     a.bind(l_rows_end)
+
+## The first x14 (cmax) rows of block x6 of a Q8_0 cache widened to singles at x`dst`, position by position: the blocks'
+## data at `[x0 + data]`, the first row at `[x0 + off]`, rows `[x0 + stp]` bytes apart. Each 34-byte block: its scale
+## widened and copied to the lanes (`ldr h`, `fcvt`, `dup`), its 32 weights sign-extended (`sxtl`, `sxtl2`) and converted
+## (`scvtf`), each times the scale (`fmul`, exact). x7, x12, x13, x15, x16 and x17 are free here; x14 is kept.
+fn widen_q8(mut a Asm, data int, off int, stp int, dst int)
+    a.ldr(12, 0, data)
+    a.ldr_idx(12, 12, 6)
+    a.alu_ri("add", 12, 12, 16)
+    a.ldr(13, 0, off)
+    a.alu_rr("add", 12, 12, 13)
+    a.ldr(17, 0, stp)
+    a.mov_rr(13, dst)
+    a.mov_rr(16, 14)
+    l_row := a.label()
+    a.bind(l_row)
+    a.mov_rr(15, 12)
+    a.shift_ri("lsr", 7, 2, 7)
+    l_b := a.label()
+    a.bind(l_b)
+    # ldr h1, [x15]; fcvt s1, h1; dup v1.4s, v1.s[0]
+    w2(mut a, 2101346304, 1, 15)
+    w2(mut a, 518144000, 1, 1)
+    w2(mut a, 1308886016, 1, 1)
+    # ldur q0, [x15, #2]; ldur q16, [x15, #18]
+    w2(mut a, 1019215872 + 2 * 4096, 0, 15)
+    w2(mut a, 1019215872 + 18 * 4096, 16, 15)
+    # sxtl, sxtl2 to halfwords: v2, v3 from v0; v17, v18 from v16.
+    w2(mut a, 252224512, 2, 0)
+    w2(mut a, 1325966336, 3, 0)
+    w2(mut a, 252224512, 17, 16)
+    w2(mut a, 1325966336, 18, 16)
+    # Then to words: the weights in order in v4, v5, v6, v7, v19, v20, v21, v22.
+    for p in [[2, 4], [3, 6], [17, 19], [18, 21]]
+        w2(mut a, 252748800, p[1], p[0])
+        w2(mut a, 1326490624, p[1] + 1, p[0])
+    for r in [4, 5, 6, 7, 19, 20, 21, 22]
+        w2(mut a, 1310840832, r, r)
+        fmul4(mut a, r, r, 1)
+    a.stp_q_post_att(4, 5, 13)
+    a.stp_q_post_att(6, 7, 13)
+    a.stp_q_post_att(19, 20, 13)
+    a.stp_q_post_att(21, 22, 13)
+    a.alu_ri("add", 15, 15, 34)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, l_b)
+    a.alu_rr("add", 12, 12, 17)
+    a.alu_ri("sub", 16, 16, 1)
+    a.cbnz(16, l_row)
 
 ## `stp qt1, qt2, [xn], #32`.
 fn Asm.stp_q_post_att(mut self, t1 int, t2 int, n int)

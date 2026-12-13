@@ -2154,7 +2154,12 @@ and each `o` are multiplied by `exp32(m - m')` and `m` becomes `m'`; the weights
 0.0 for a position the row does not reach), `l` adds their sum by that tree, and `o[i] = fma(e[t], v[t][i], o[i])` for the
 positions the row reaches in order. The outputs are `o / l`. With finite numbers the results are the same bits on every
 target, and a row does not depend on the other rows of the call. Out-of-range arguments, a missing block, or a key or value
-row outside its bytes trap. *(ADR 1564)*
+row outside its bytes trap. `out.attend_q8_0(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, vstep, scale)` is the same
+over a cache in Q8_0 blocks (`type.bytes.57`), keys and values alike position by position: position `16 * j + t` has its
+key at `ks[j][kb + t * step..]` and its value at `vs[j][vb + t * vstep..]`, each `hd / 32` blocks of 34 bytes, and number
+`i` of either is `d * w`, `d` the half-precision scale of its block and `w` its `i8` weight (exact in an `f32`); the rest
+is `attend_f16`'s, the same bits on every target. `hd` must be a multiple of 32 and `vstep` not negative, else it traps.
+*(ADR 1564)*
 
 ```ail rules=type.bytes.65
 fn main()

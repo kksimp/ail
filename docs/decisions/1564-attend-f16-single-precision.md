@@ -55,3 +55,17 @@ runner opts in.
 - ail-llm runs it under `AIL_LLM_CPU_ATT=f32`, for a prompt block's tiles and for one token.
 - The kernels keep ymm8 to ymm13 (x86-64) and v8 to v15 (ARM64), which AIL keeps across a call.
 - Measurements are in the ail-llm change that uses it.
+
+## Amendment 2026-12-13: `attend_q8_0`
+
+`out.attend_q8_0(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, vstep, scale)` is the same call over an 8-bit cache in
+Q8_0 blocks (type.bytes.57), keys and values position by position. Its only difference is the widening: a block's numbers
+become singles as `d * w` (exact), then the same kernel runs (`blk[152]` names the form). The per-block calls of
+`scores_q8_0` and `mix_q8_0` (one call 16 positions, `float` arithmetic, allocations each call) made ail-llm's 8-bit
+cache 3 to 4 times slower than its half-precision one in prompts (4,500 positions: attention 51 s of 60 s for 530
+tokens, cloud x86-64); with this method that attention was 4.9 s.
+
+- **Rejected:** scores as integer dots of a query rounded to Q8_0 (llama.cpp's form): a second rounding of the query,
+  and a second scoring path in the kernel; widening each key once a block for all rows costs as little.
+- **Rejected:** a separate kernel: the widening is the only part that differs.
+
