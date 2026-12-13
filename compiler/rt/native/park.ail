@@ -54,6 +54,10 @@ PW_SCR := 376
 PW_WTAIL := 408
 ## When `park_take` last looked at the word list (`time_mono_ns`).
 PW_WSEEN := 416
+## A parked task's block kept for the next park (`park_spare`), 0 none, and the buffer the
+## readiness set reports into (`park_out`), made once.
+PW_SPARE := 424
+PW_OUT := 432
 ## How many runtime write locks (`park_hold`) the running task holds; it parks only at 0.
 PW_HOLD := 440
 PW_SZ := 448
@@ -434,7 +438,7 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) bool
     p := load64(global(TASKS))
     base := load64(w + PW_BASE)
     room := base - sp() + 256
-    buf := alloc_raw(PB_STACK + room, KIND_ENV)
+    buf := park_block_for(w, PB_STACK + room)
     store64(buf + PB_DUE, due)
     store64(buf + PB_NEXT, 0)
     store64(buf + PB_PREV, 0)
@@ -452,6 +456,7 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) bool
         if pf != 0
             park_disarm(w, buf)
             store64(w + PW_IO, load64(w + PW_IO) - 1)
+        park_spare(w, buf)
         return true
     low := load64(buf + PB_CTX)
     size := base - low
@@ -483,6 +488,41 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) bool
     store_wb_put(w + PW_REC, 0)
     ctx_jump(w + PW_CTX, 2)
     true
+
+## A block of at least `n` bytes for a task parking on worker part `w`: the one kept from
+## the last park when it is large enough, else a new one (`KIND_ENV`). A busy server parks
+## about once a request, and a new block each time was its largest allocation (#2428).
+## Taking the kept block out of `PW_SPARE` goes through the barrier, so a running mark
+## scans it.
+fn park_block_for(w int, n int) int
+    b := load64(w + PW_SPARE)
+    if b != 0 and load64(b - 8).shr(16) >= n
+        store_wb_put(w + PW_SPARE, 0)
+        return b
+    alloc_raw(n, KIND_ENV)
+
+## A resumed task's block `buf` (worker part `w`, off every list): keep it for the next
+## park unless a larger one is kept. Its words are cleared first, so the copied stack keeps
+## nothing alive. Not while a mark runs: the barrier at the resume (`park_due`) only
+## queued the block, and the mark must still read the stack it holds.
+fn park_spare(w int, buf int)
+    if store_wb_on()
+        return
+    old := load64(w + PW_SPARE)
+    if old != 0 and load64(old - 8).shr(16) >= load64(buf - 8).shr(16)
+        return
+    zero_words(buf, PB_STACK + load64(buf + PB_LEN))
+    store64(w + PW_SPARE, buf)
+
+## Worker part `w`'s buffer for the `RDY_MAX` tags its readiness set reports, made once:
+## the worker looks at the set about once a request.
+fn park_out(w int) int
+    out := load64(w + PW_OUT)
+    if out != 0
+        return out
+    made := alloc_raw(8 * RDY_MAX, KIND_BYTES)
+    store_wb_put(w + PW_OUT, made)
+    made
 
 ## Add a parked task to its worker's time list, which is in order of waking. Most waits end
 ## after the ones before them, so the end is tried first.
@@ -627,7 +667,7 @@ fn park_idle(idx int, a int, v int)
     if pb > PARK_OFF and ms != 0
         w := pb + PW_SZ * idx
         if load64(w + PW_IO) > 0
-            out := alloc_raw(8 * RDY_MAX, KIND_BYTES)
+            out := park_out(w)
             atomic_store(w + PW_WAIT, 1)
             atomic_add(pb + PK_IDLE, 1)
             if atomic_load(a).bit_and(4294967295) == v
@@ -664,7 +704,7 @@ fn park_words_wake(a int)
 ## Look at worker part `w`'s readiness set for up to `ms` and move the tasks whose
 ## descriptors are ready to its ready list.
 fn park_collect(w int, ms int)
-    out := alloc_raw(8 * RDY_MAX, KIND_BYTES)
+    out := park_out(w)
     park_events(w, out, rdy_wait_raw(load64(w + PW_EP) - 1, out, ms))
 
 ## The `n` tags at `out` from worker part `w`'s readiness set: a kick is drained; a task
