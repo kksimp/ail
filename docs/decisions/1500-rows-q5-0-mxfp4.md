@@ -60,3 +60,29 @@ Q4_0 615 us, Q5_0 646 us, MXFP4 622 us a matrix. The two formats now cost what Q
   Q4_0's time, so the change to the shared fold kernels is not worth its risk now. Done later, measured, in [ADR 1569](1569-rows-iq4-nl-iq4-xs.md).
 - **Signed `vpsignb` products on x86-64.** `vpsignb` of an activation of -128 overflows; the offset form is exact for
   every `i8`.
+
+## Amendment 2026-12-13: `rows_q4_1` and `rows_q5_1`
+
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)), for ail-llm's Q4_1 and Q5_1 files.
+
+ail-llm ran Q4_1 and Q5_1 as a Q4_0 or Q5_0 copy of every row plus a table of the blocks' `(d, m)` halves, about twice
+the file in memory, the offset term a second `dot` a row. The two formats differ from Q4_0 and Q5_0 only by the offset
+`m` a block, and `m` times the block's sum of the token's float inputs is one multiply-add a block and token, so they
+read in place.
+
+`ys.rows_q4_1` and `ys.rows_q5_1` (kinds 13 and 14 of `rows_q`) write weight `j` as `h * (2 * q - K) + c` with
+`h = 0.5 * d`, `c = (K / 2) * d + m` and `K` 15 or 31: the centred integers `2 * q - K` are exact, the block sum `v` is an
+exact integer for every `i8` activation, and the offset meets `cx`, which for these two kinds is each block's sum of the
+token's inputs before rounding (ail-llm's `X`), not a correction term. Each row and token adds
+`acc = acc + (h * (sx * v) + c * cx)` in block order, unfused. Several tokens (4 to 16 lanes; one token is padded to four)
+run on the one-pass lanes kernels of `rows_q8f` (`vec_rq41`, `vec_rq51`): AVX-VNNI, AVX512-VNNI and AVX2 (`vpmaddubsw`
+of the unsigned `q`, `v = 2 * sum(q * x) - K * sum(x)` with `sum(x)` from a prepass) on x86-64 and `sdot` of `2 * q - K`
+on ARM64. Elsewhere `rq41_def` runs.
+
+`tests/native/run/bytes_rows_q41.ail` checks 1 to 16 tokens in 1, 4, 8 and 16 lanes, odd row counts, more rows than a
+kernel call takes, activations of -128 and `d` and `m` of mixed signs against the loop written from the definition: the
+same output with AVX512-VNNI, AVX2 (`AIL_VNNI=0`), the definition (`AIL_CPU_GEMM=0`) and ARM64 under qemu.
+
+Rejected: **`m` folded into `cx` by the caller** (`cx = m * X` a row): `cx` is a block and token number shared by every
+row, and `m` differs a row. **Rows as Q4_0 or Q5_0 rows plus a second `dot` of the halves** (ail-llm's present form):
+two passes over a copy of the weights.
