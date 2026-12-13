@@ -5,15 +5,20 @@
 ## columns of the right operand (transposed by `vec_tr16`), so a vector holds 16 rows' sums.
 ## Block layouts are those of type.bytes.30 (Q4_K, Q6_K, Q8_0).
 
-## The kind code of the text `kind`: 1 `q4_k`, 2 `q6_k`, 3 `q8_0`, else 0.
+## The kind code of the text `kind`: 1 `q4_k`, 2 `q6_k`, 3 `q8_0`, 4 `f16`, 5 `bf16`, else 0.
 fn mq_kind(kind str) int
     p := str_addr(kind)
-    if load64(p) != 4
-        return 0
+    n := load64(p)
     a := load8(p + 16)
     b := load8(p + 17)
     c := load8(p + 18)
+    if n == 3 and a == 102 and b == 49 and c == 54
+        return 4
+    if n != 4
+        return 0
     d := load8(p + 19)
+    if a == 98 and b == 102 and c == 49 and d == 54
+        return 5
     if a == 113 and c == 95
         if b == 52 and d == 107
             return 1
@@ -23,26 +28,34 @@ fn mq_kind(kind str) int
             return 3
     0
 
-## Weights in a block: 256 for Q4_K and Q6_K, 32 for Q8_0.
+## Weights in a block: 256 for Q4_K and Q6_K, 32 for Q8_0, 16 for F16 and BF16 (rows of whole 16s).
 fn mq_block(code int) int
     if code == 3
         return 32
+    if code >= 4
+        return 16
     256
 
-## Bytes in a block: 144, 210 or 34.
+## Bytes in a block: 144, 210, 34 or 32.
 fn mq_bytes(code int) int
     if code == 1
         return 144
     if code == 2
         return 210
+    if code >= 4
+        return 32
     34
 
 ## The message of `w.matmul_q(kind, m, x)` failing (std.tensor.28), or 0.
 fn tensor_matmul_q_fault(w str, kind str, m int, x int) int
+    tensor_matmul_q_fault_n(load64(str_addr(w)), kind, m, x)
+
+## The same for `nb` bytes of weights (a slice of a `bytes` read in place).
+fn tensor_matmul_q_fault_n(nbytes int, kind str, m int, x int) int
     code := mq_kind(kind)
     if code == 0
         sb_reset()
-        sb_text("`matmul_q` takes the kind \"q4_k\", \"q6_k\" or \"q8_0\"")
+        sb_text("`matmul_q` takes the kind \"q4_k\", \"q6_k\", \"q8_0\", \"f16\" or \"bf16\"")
         return str_addr(sb_str())
     if load64(x + 8) != 2
         sb_reset()
@@ -61,12 +74,12 @@ fn tensor_matmul_q_fault(w str, kind str, m int, x int) int
         sb_text("`matmul_q` of ")
         put_int(k)
         sb_text(" inner elements: ")
-        sb_text(if code == 3 then "Q8_0" else "a K-quant")
+        sb_text(if code == 3 then "Q8_0" elif code >= 4 then "half-precision" else "a K-quant")
         sb_text(" blocks hold ")
         put_int(bs)
         return str_addr(sb_str())
     need := m * (k / bs) * mq_bytes(code)
-    n := load64(str_addr(w))
+    n := nbytes
     if m > 1099511627776 or n != need
         sb_reset()
         sb_text("`matmul_q` of ")
@@ -156,6 +169,17 @@ fn mq_deq_q80(b int, out int)
     for l in 0..32
         storef32(out + 4 * l, d * mq_i8(b + 2 + l).to_float())
 
+## `nb` blocks of 16 half-precision numbers at `b` into `16 nb` consecutive `f32` words at `out`, each exactly (an
+## assembled kernel on x86-64 (`vcvtph2ps`) and ARM64 (`fcvtl`); this body is its definition).
+fn vec_dqh(b int, out int, nb int)
+    for i in 0..16 * nb
+        storef32(out + 4 * i, mq_f16(b + 2 * i))
+
+## The same with bfloat16 numbers: each the high half of its single (`vpmovzxwd` and `vpslld` 16; `shll` 16).
+fn vec_dqb(b int, out int, nb int)
+    for i in 0..16 * nb
+        storef32(out + 4 * i, bytes_conv_bf16_bits(load8(b + 2 * i) + 256 * load8(b + 2 * i + 1)))
+
 ## `nb` Q4_K blocks at `b` into `256 nb` consecutive `f32` words at `out`. x86-64 and ARM64 assemble it
 ## (`compiler/x64/kernels_dq.ail`, `compiler/a64/kernels_dq.ail`); this body is the definition.
 fn vec_dq4k(b int, out int, nb int)
@@ -189,11 +213,19 @@ fn mq_deq_row(code int, src int, nb int, dst int)
         vec_dq4k(src, dst, nb)
     elif code == 2
         vec_dq6k(src, dst, nb)
+    elif code == 4
+        vec_dqh(src, dst, nb)
+    elif code == 5
+        vec_dqb(src, dst, nb)
     else
         vec_dq80(src, dst, nb)
 
 ## `w.matmul_q(kind, m, x)` once `tensor_matmul_q_fault` found nothing wrong: an `m` by `n` `f32` tensor.
 fn tensor_matmul_q(w str, kind str, m int, x int) int
+    tensor_matmul_q_at(w, 0, kind, m, x)
+
+## `w[off..].matmul_q(kind, m, x)` with the slice read in place: its bounds and length checked by the caller.
+fn tensor_matmul_q_at(w str, off int, kind str, m int, x int) int
     code := mq_kind(kind)
     k := load64(x + 32)
     n := load64(x + 40)
@@ -216,7 +248,7 @@ fn tensor_matmul_q(w str, kind str, m int, x int) int
         xt = alloc(4 * n * k + 8, KIND_ATOMIC)
         ct = alloc(64 * n + 8, KIND_ATOMIC)
         tr = alloc(64 * k + 8, KIND_ATOMIC)
-    src := str_addr(w) + 16
+    src := str_addr(w) + 16 + off
     db := tensor_data(x)
     out := tensor_data(t)
     if wide
