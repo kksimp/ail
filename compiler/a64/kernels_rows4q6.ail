@@ -5,10 +5,11 @@
 ##
 ## First, for each plane and pair of groups of 16 activations, 32 times each group's sum goes to the scratch in four words
 ## (`sdot` against ones, `addp` twice, `shl`). Per super-block: the four rows' `d` (as `f32`) and their sixteen `i8`
-## scales (gathered a group's four rows together by `tbl`, widened by `sshll`, `scvtf`) give `s = d * scale` per group and
-## row in `f32` (exact: 11 bits times 8 bits), widened by `fcvtl` to doubles on the stack. Per pair of groups (32 weights a row): each row's 6-bit weights `q` (0 to 63) are put together
-## from `ql` and `qh` (`and`, `ushr`, `shl`, `bit`) and dotted (`sdot`) with each plane's activations, a group into its own
-## zeroed register; `addp` joins a row's two groups into one register. `addp` twice and `uzp1`, `uzp2` give each group its
+## scales (gathered a group's four rows together by `tbl` into the high bytes of four words, `scvtf` by 24 fraction bits)
+## give `s = d * scale` per group and row in `f32` (exact: 11 bits times 8 bits), widened by `fcvtl` to doubles on the
+## stack (`q6a_scales`). Per pair of groups (32 weights a row): each row's 6-bit weights `q` (0 to 63) are put together
+## from `ql` and `qh` (`q6a_weights`: `and`, `ushr`, `sli`, `sri`) and dotted (`sdot`) with each plane's activations, a
+## group into its own zeroed register; `addp` joins a row's two groups into one register. `addp` twice and `uzp1`, `uzp2` give each group its
 ## four rows (lane `r` row `r`); subtracting the scratch makes each sum `sum((q - 32) * x)` exactly. Three planes are widened
 ## and joined as `s0 + (s1 << 8) + (s2 << 16)` and the sums made doubles (`scvtf v.2d`), rows 0 and 1 in one register, rows 2
 ## and 3 in another; each term is one `fmul` or `fadd` at a time in the order of the definition, added to the rows' sums in
@@ -17,13 +18,16 @@
 ## scratch (plane `p` at `+ p * x9`, x9 = 256 nb), x10 and x11 scratch addresses, x12 the super-blocks left, x13 `sx`, x14
 ## `cx`, x15 to x17 scratch. v0 to v11 the accumulators (plane `p`, row `r` in v`4p + r`), v12 and v13 the dot products of the
 ## two groups, v14 and v15 a row's weights, v16 to v19 their high bits, v20 to v25 the activations (plane `p` from
-## v`20 + 2p`), v26 the 0x0f mask, v27 the 0x30 mask, v28 and v29 the rows' sums. Stack: `s` (32 bytes a group: rows 0 and 1,
-## then 2 and 3), the `tbl` indices of the scales.
+## v`20 + 2p`), v26 the 0x33 mask, v28 and v29 the rows' sums. Stack: `s` (32 bytes a group: rows 0 and 1, then 2 and 3),
+## the `tbl` indices of the scales (`q6a_hidx`).
 use codegen
 
 Q6A_STAB := 0
 Q6A_TIDX := 512
 Q6A_FRAME := 576
+## `rows4q6`'s `tbl` indices (one register a group, `q6a_hidx`) and its frame.
+Q6A_HIDX := 576
+Q6A_HFRAME := 832
 
 pub fn is_rows4q6_kernel(name str) bool
     name == "rt.vec_rows4q6_1" or name == "rt.vec_rows4q6_3"
@@ -47,10 +51,6 @@ fn Asm.q6a_sxtl4s(mut self, d int, n int)
 
 fn Asm.q6a_sxtl4s_hi(mut self, d int, n int)
     self.word(1326490624 + n * 32 + d)
-
-## `bit vd.16b, vn.16b, vm.16b`: the bits of `n` where `m` has a 1 go into `d`.
-fn Asm.q6a_bit(mut self, d int, n int, m int)
-    self.word(1855986688 + m * 65536 + n * 32 + d)
 
 ## `fmul vd.4s, vn.4s, vm.4s`.
 fn Asm.q6a_fmul4s(mut self, d int, n int, m int)
@@ -91,8 +91,25 @@ fn q6a_tidx(mut a Asm)
             a.mov_ri(15, v)
             a.str(15, SP, Q6A_TIDX + 16 * i + 8 * half)
 
+## The `tbl` indices that put group `g`'s scale byte of row `r` (loaded one after the other in v20 to v23) in the high byte
+## of word `r`, the other bytes 0 (index 255), one register a group.
+fn q6a_hidx(mut a Asm)
+    for g in 0..16
+        for half in 0..2
+            mut v := 0
+            for b in 0..8
+                k := 8 * half + 7 - b
+                v = v * 256 + (if k % 4 == 3 then 16 * (k / 4) + g else 255)
+            a.mov_ri(15, v)
+            a.str(15, SP, Q6A_HIDX + 16 * g + 8 * half)
+
+## `scvtf vd.4s, vn.4s, #24`: a word `scale << 24` as `scale`, exactly.
+fn Asm.q6a_scvtf24(mut self, d int, n int)
+    self.word(1328079872 + n * 32 + d)
+
 ## `s = d * scale` for the sixteen groups of the four rows' super-blocks onto the stack (rows 0 and 1, then 2 and 3, as
-## doubles). x15, x16 and v12 to v27 are scratch.
+## doubles): `tbl` puts a group's four scales in the high bytes of four words, `scvtf` by 24 fraction bits makes them
+## `f32`, `fmul` by `d` (exact: 11 bits times 8 bits), `fcvtl` and `fcvtl2`. x15, x16 and v16 to v24 are scratch.
 fn q6a_scales(mut a Asm)
     a.ldrh_off(15, 4, 104)
     for i in 1..4
@@ -102,50 +119,68 @@ fn q6a_scales(mut a Asm)
     a.vcvtl_h(24, 24)
     for r in 0..4
         a.ldr_q(20 + r, 1 + r, 192)
-    for i in 0..4
-        a.ldr_q(16, SP, Q6A_TIDX + 16 * i)
+    for g in 0..16
+        a.ldr_q(16, SP, Q6A_HIDX + 16 * g)
         a.ltbl(16, 20, 16, 4)
-        a.vsshll(17, 16)
-        a.vsshll_hi(18, 16)
-        for k in 0..4
-            g := 4 * i + k
-            src := if k < 2 then 17 else 18
-            if k % 2 == 0
-                a.q6a_sxtl4s(19, src)
-            else
-                a.q6a_sxtl4s_hi(19, src)
-            a.vscvtf4s(19, 19)
-            a.q6a_fmul4s(19, 24, 19)
-            a.vcvtl(26, 19)
-            a.vcvtl2(27, 19)
-            a.stp_q(26, 27, SP, Q6A_STAB + 32 * g)
+        a.q6a_scvtf24(19, 16)
+        a.q6a_fmul4s(19, 24, 19)
+        a.vcvtl(17, 19)
+        a.vcvtl2(18, 19)
+        a.stp_q(17, 18, SP, Q6A_STAB + 32 * g)
 
-## The 6-bit weights of pair `t` (groups `2t` and `2t + 1`) of row `r` (x`1 + r`) into v14 and v15 (v16 and v17 scratch).
+## The 6-bit weights of pair `t` (groups `2t` and `2t + 1`) of row `r` (x`1 + r`) into v14 and v15 (v16 and v17 scratch),
+## with the 0x33 mask in v26. The two high bits of group `j = t % 4` are bits `2j` and `2j + 1` of `qh`. For `j` 0 and 1
+## they are brought to bits 0 and 1 with bits 2 and 3 clear (`and` with 0x33, after `ushr` by 2 for `j` 1) and `sli` by 4
+## puts them above the low four bits of `ql`; for `j` 2 and 3 they are brought to bits 4 and 5 with bits 6 and 7 clear
+## (`and` with 0x33, or `ushr` by 2) and `sri` by 4 puts the high four bits of `ql` below them. Two or three operations a
+## register in place of three (llama.cpp's NEON Q6_K dot in ggml-cpu, MIT licence, puts them together with `and`, `shl`
+## and `orr`).
 fn q6a_weights(mut a Asm, r int, t int)
     h := t / 4
     j := t % 4
-    a.ldp_q(14, 15, 1 + r, 64 * h + 32 * (j % 2))
+    lo := 64 * h + 32 * (j % 2)
+    hi := 128 + 32 * h
     if j < 2
-        a.vand(14, 14, 26)
-        a.vand(15, 15, 26)
+        a.ldp_q(14, 15, 1 + r, lo)
+        a.ldp_q(16, 17, 1 + r, hi)
+        for v in [16, 17]
+            if j == 1
+                a.lushr16b(v, v, 2)
+            a.vand(v, v, 26)
+        a.q6a_sli4(14, 16)
+        a.q6a_sli4(15, 17)
     else
-        a.lushr16b(14, 14, 4)
-        a.lushr16b(15, 15, 4)
-    a.ldp_q(16, 17, 1 + r, 128 + 32 * h)
-    for v in [16, 17]
-        if j == 0
-            a.lshl16b(v, v, 4)
-        elif j == 1
-            a.lshl16b(v, v, 2)
-        elif j == 3
-            a.lushr16b(v, v, 2)
-    # Bits 4 and 5 of the high bits go into the low four (whose bits 4 to 7 are 0): `bit` with the 0x30 mask.
-    a.q6a_bit(14, 16, 27)
-    a.q6a_bit(15, 17, 27)
+        a.ldp_q(14, 15, 1 + r, hi)
+        a.ldp_q(16, 17, 1 + r, lo)
+        for v in [14, 15]
+            if j == 2
+                a.vand(v, v, 26)
+            else
+                a.lushr16b(v, v, 2)
+        a.q6a_sri4(14, 16)
+        a.q6a_sri4(15, 17)
+
+## `sli vd.16b, vn.16b, #4` (`n << 4` above the low four bits of `d`) and `sri vd.16b, vn.16b, #4` (`n >> 4` below the high
+## four bits of `d`).
+fn Asm.q6a_sli4(mut self, d int, n int)
+    self.word(1863078912 + n * 32 + d)
+
+fn Asm.q6a_sri4(mut self, d int, n int)
+    self.word(1863074816 + n * 32 + d)
+
+## The four rows' sums of pair `t` from the dot products in v0 to v7 (row `r`'s group `2t` in v`r`, group `2t + 1` in
+## v`4 + r`): `addp` twice a group gives group `2t` in v1 and group `2t + 1` in v3, lane `r` row `r`.
+fn q6a_join(mut a Asm)
+    a.vaddp4s(0, 0, 1)
+    a.vaddp4s(2, 2, 3)
+    a.vaddp4s(1, 0, 2)
+    a.vaddp4s(4, 4, 5)
+    a.vaddp4s(6, 6, 7)
+    a.vaddp4s(3, 4, 6)
 
 fn rows4q6_kernel(mut a Asm, planes int)
-    a.alu_ri("sub", SP, SP, Q6A_FRAME)
-    q6a_tidx(mut a)
+    a.alu_ri("sub", SP, SP, Q6A_HFRAME)
+    q6a_hidx(mut a)
     q6a_xsums(mut a, planes)
     a.ldr(9, 0, 24)
     a.shift_ri("lsl", 9, 9, 8)
@@ -169,8 +204,7 @@ fn rows4q6_kernel(mut a Asm, planes int)
     a.vzero(29)
     a.bind(sb)
     q6a_scales(mut a)
-    a.vmovi_0f(26)
-    a.lmovi16b(27, 48)
+    a.lmovi16b(26, 51)
     for t in 0..8
         for p in 0..planes
             a.ldp_q(20 + 2 * p, 21 + 2 * p, 5 + p, 32 * t)
@@ -250,22 +284,23 @@ fn rows4q6_kernel(mut a Asm, planes int)
     a.alu_ri("subs", 11, 11, 1)
     a.str(11, 0, 16)
     a.b_cond(NE, quad)
-    a.alu_ri("add", SP, SP, Q6A_FRAME)
+    a.alu_ri("add", SP, SP, Q6A_HFRAME)
     a.ret()
 
 ## The one-plane kernel `rt.vec_rows4q6_1`: the same `blk` and fold as `rows4q6_kernel` with one plane and the same integer
 ## group sums, so the same doubles. The scratch holds, as `rt.vec_rows4q6f`'s does, -32 times the sum of each quad of
 ## activations (`q6f_xinit`), and each row's two `sdot` start from it, so a group's sum comes out as `sum((q - 32) * x)`
-## with no zeroed register and no subtraction. The sums (below 2^17 in magnitude) become doubles exactly through single
+## with no zeroed register and no subtraction, and `addp` twice a group joins the eight dot products of a pair of groups
+## (`q6a_join`). The sums (below 2^17 in magnitude) become doubles exactly through single
 ## precision (`scvtf v.4s`, `fcvtl`, `fcvtl2`). The weights, the scales `s` and the fold (`fmul`, `fadd`, `fmul`, `fadd` a
 ## group, in the order of the definition) are those of `rows4q6_kernel`.
 ## x0 = blk, x1 to x4 the super-blocks of rows 0 to 3, x5 the super-block's activations, x8 its scratch, x12 the
-## super-blocks left, x13 `sx`, x14 `cx`, x15 to x17 scratch. v0 to v3 the rows' pair sums, v12 and v13 the dot products,
-## v14 and v15 a row's weights, v16 to v19 their high bits, v20 and v21 the pair's activations, v26 the 0x0f mask, v27 the
-## 0x30 mask, v28 and v29 the rows' sums.
+## super-blocks left, x13 `sx`, x14 `cx`, x15 to x17 scratch. v0 to v7 the rows' dot products (row `r`'s group `2t` in
+## v`r`, group `2t + 1` in v`4 + r`), v12 to v15 the pair as doubles, v14 and v15 a row's weights, v16 to v19 their high
+## bits and the fold's operands, v20 and v21 the pair's activations, v26 the 0x33 mask, v28 and v29 the rows' sums.
 fn rows4q6_1_kernel(mut a Asm)
-    a.alu_ri("sub", SP, SP, Q6A_FRAME)
-    q6a_tidx(mut a)
+    a.alu_ri("sub", SP, SP, Q6A_HFRAME)
+    q6a_hidx(mut a)
     q6f_xinit(mut a, 64)
     quad := a.label()
     sb := a.label()
@@ -284,22 +319,17 @@ fn rows4q6_1_kernel(mut a Asm)
     a.vzero(29)
     a.bind(sb)
     q6a_scales(mut a)
-    a.vmovi_0f(26)
-    a.lmovi16b(27, 48)
+    a.lmovi16b(26, 51)
     for t in 0..8
         a.ldp_q(20, 21, 5, 32 * t)
         for r in 0..4
             q6a_weights(mut a, r, t)
-            a.ldp_q(12, 13, 8, 32 * t)
-            a.lsdot(12, 14, 20)
-            a.lsdot(13, 15, 21)
-            a.vaddp4s(r, 12, 13)
+            a.ldp_q(r, 4 + r, 8, 32 * t)
+            a.lsdot(r, 14, 20)
+            a.lsdot(4 + r, 15, 21)
         # Group `2t` in v1, group `2t + 1` in v3, lane `r` row `r`; as doubles: group `2t` in v12 (rows 0, 1) and v13
         # (rows 2, 3), group `2t + 1` in v14 and v15.
-        a.vaddp4s(0, 0, 1)
-        a.vaddp4s(2, 2, 3)
-        a.q6a_uzp1(1, 0, 2)
-        a.q6a_uzp2(3, 0, 2)
+        q6a_join(mut a)
         a.vscvtf4s(1, 1)
         a.vscvtf4s(3, 3)
         a.vcvtl(12, 1)
@@ -334,5 +364,5 @@ fn rows4q6_1_kernel(mut a Asm)
     a.alu_ri("subs", 11, 11, 1)
     a.str(11, 0, 16)
     a.b_cond(NE, quad)
-    a.alu_ri("add", SP, SP, Q6A_FRAME)
+    a.alu_ri("add", SP, SP, Q6A_HFRAME)
     a.ret()
