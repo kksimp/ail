@@ -1,0 +1,34 @@
+# conc.task.8: a long-lived `TaskGroup()` lets go of tasks that finished
+# cleanly (nothing left for `wait_all` to report), so an accept loop's group
+# stays small; a trap among them is still reported, and a `TaskGroup[T]`
+# keeps every result in the order added.
+fn work(i int, xs List[int])
+    if i == 30000
+        print(xs[i])
+
+fn twice(i int) int
+    2 * i
+
+fn many() ! Trapped
+    g := TaskGroup()
+    xs := [1, 2, 3]
+    for i in 0..40000
+        g.add(spawn work(i, xs))
+    g.wait_all()?
+
+fn main()
+    g := TaskGroup()
+    for i in 0..100000
+        g.add(spawn work(-1 - i, []))
+    g.wait_all() else return
+    print("100000 tasks waited")
+    many() else err
+        print("trapped: {err.rule}")
+    r := TaskGroup[int]()
+    for i in 0..5000
+        r.add(spawn twice(i))
+    got := r.wait_all() else return
+    mut sum := 0
+    for v in got
+        sum += v
+    print("{got.len()} results, first {got[0]}, last {got[got.len() - 1]}, sum {sum}")
