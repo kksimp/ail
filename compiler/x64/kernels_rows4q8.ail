@@ -37,6 +37,8 @@ pub fn is_rows4q8_kernel(name str) bool
         or name == "rt.vec_rows4q8_xk"
         or name == "rt.vec_rows4q8_xka"
         or name == "rt.vec_fold_q8kk"
+        or name == "rt.vec_rows4q8_3"
+        or name == "rt.vec_rows4q8_3a"
 
 pub fn gen_rows4q8_kernel(mut a Asm, name str)
     if name == "rt.vec_rows4q8_ok"
@@ -44,6 +46,9 @@ pub fn gen_rows4q8_kernel(mut a Asm, name str)
         return
     if name == "rt.vec_fold_q8kk"
         fold_q8kk(mut a)
+        return
+    if name.starts_with("rt.vec_rows4q8_3")
+        rows4q83_kernel(mut a, name == "rt.vec_rows4q8_3")
         return
     vnni := not name.ends_with("a")
     q5 := name.starts_with("rt.vec_rows4q8_q5") and not name.starts_with("rt.vec_rows4q8_q51")
@@ -436,3 +441,104 @@ fn fold_q8kk(mut a Asm)
     a.jcc(CC_NE, row)
     a.vzeroupper()
     a.ret()
+
+## `rt.vec_rows4q8_3` and `rt.vec_rows4q8_3a` (type.bytes.33): `rows_q8_0` for one token as its three raw digit planes
+## (the exact mode), four rows side by side; definition `rows4q83_def` in compiler/rt/native/rows_q8.ail (`blk[80]` the
+## bytes of a plane). Per block, plane by plane, the four rows' sums are made as `vec_rows4q8_1`'s (`q8r_plane`), gathered
+## by `vphaddd` and made doubles (exact) in ymm4, ymm5 and ymm6; `v = s0 + 256 * s1 + 65536 * s2` in doubles is the exact
+## integer (under 2^34), and `acc = acc + d * sx * v` is `vmulpd` of `d` (the rows' halves) by `sx`, of that by `v`, and
+## `vaddpd`. rbx the bytes of a plane, ymm7 256.0, ymm8 65536.0; the rest as `vec_rows4q8_1`.
+fn rows4q83_kernel(mut a Asm, vnni bool)
+    for r in [RBX, F12, F14, F15]
+        a.push(r)
+    a.mov_rm(R8, at(RDI, 56))
+    a.mov_rr(R9, R8)
+    a.alu_rr("add", R9, R8)
+    a.mov_rr(R10, R9)
+    a.alu_rr("add", R10, R8)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(RBX, at(RDI, 80))
+    if vnni
+        a.mov_ri(RAX, -9187201950435737472)
+        a.vmovq_xr(10, RAX)
+        a.vpbroadcastq(10, 10)
+    qmoe_splat(mut a, 7, 4643211215818981376)
+    qmoe_splat(mut a, 8, 4679240012837945344)
+    quad := a.label()
+    blk := a.label()
+    a.bind(quad)
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(F14, at(RDI, 32))
+    a.mov_rm(F12, at(RDI, 24))
+    a.vpd_rrr(87, 11, 11, 11)
+    a.mov_rr(R11, RSI)
+    a.alu_rr("add", R11, R10)
+    a.alu_rr("add", R11, R10)
+    a.alu_rr("add", R11, R9)
+    a.bind(blk)
+    a.prefetch(at(R11, 0), 1)
+    a.prefetch(at_index(R11, R8, 1, 0), 1)
+    a.prefetch(at_index(R11, R9, 1, 0), 1)
+    a.prefetch(at_index(R11, R10, 1, 0), 1)
+    for p in 0..3
+        m := if p == 0 then at(RCX, 0) else at_index(RCX, RBX, p, 0)
+        q8r_plane(mut a, vnni, m)
+        a.vcvtdq2pd_y(4 + p, 0)
+    a.vpd256_rrr("fmul", 5, 5, 7)
+    a.vpd256_rrr("fmul", 6, 6, 8)
+    a.vpd256_rrr("fadd", 4, 4, 5)
+    a.vpd256_rrr("fadd", 4, 4, 6)
+    q8r_halves(mut a, 2)
+    a.vbroadcastsd_m(1, at(F14, 0))
+    a.vpd256_rrr("fmul", 2, 2, 1)
+    a.vpd256_rrr("fmul", 4, 2, 4)
+    a.vpd256_rrr("fadd", 11, 11, 4)
+    a.alu_ri("add", RSI, 34)
+    a.alu_ri("add", R11, 34)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("add", F14, 8)
+    a.alu_ri("sub", F12, 1)
+    a.jcc(CC_NE, blk)
+    a.mov_rm(RAX, at(RDI, 40))
+    a.vmovupd_mr(at(RAX, 0), 11)
+    a.alu_ri("add", RAX, 32)
+    a.mov_mr(at(RDI, 40), RAX)
+    a.alu_rr("add", RSI, R10)
+    a.alu_mi("sub", at(RDI, 16), 1)
+    a.jcc(CC_NE, quad)
+    a.vzeroupper()
+    for r in [F15, F14, F12, RBX]
+        a.pop(r)
+    a.ret()
+
+## The four rows' exact sums of the Q8_0 block at rsi against the 32 activation bytes at `m`, gathered in xmm0 (lane `r`
+## row `r`), as `q8r_block` makes them for kind 1.
+fn q8r_plane(mut a Asm, vnni bool, m Mem)
+    if vnni
+        a.vmovdqu_rm(1, 13, m)
+        a.vpxor(1, 12, 12, 12)
+        a.vpdpbusd(1, 12, 10, 13)
+        a.vpxor(1, 14, 14, 14)
+        a.vpsubd(1, 12, 14, 12)
+        for r in 0..4
+            a.vpxor_m(1, 14, 10, q4r_row(r, 2))
+            a.vmovdqa_rr(1, r, 12)
+            a.vpdpbusd(1, r, 14, 13)
+    else
+        a.vmovdqu_rm(1, 13, m)
+        a.vpsllw_i(1, 12, 13, 8)
+        a.vpsraw_i(1, 12, 12, 8)
+        a.vpsraw_i(1, 13, 13, 8)
+        for r in 0..4
+            a.vmovdqu_rm(1, 14, q4r_row(r, 2))
+            a.vpsraw_i(1, 15, 14, 8)
+            a.vpsllw_i(1, 14, 14, 8)
+            a.vpsraw_i(1, 14, 14, 8)
+            a.vpmaddwd(1, r, 14, 12)
+            a.vpmaddwd(1, 15, 15, 13)
+            a.vpaddd(1, r, r, 15)
+    a.vphaddd(1, 0, 0, 1)
+    a.vphaddd(1, 2, 2, 3)
+    a.vphaddd(1, 0, 0, 2)
+    a.vextracti128_hi(1, 0)
+    a.vpaddd(0, 0, 0, 1)

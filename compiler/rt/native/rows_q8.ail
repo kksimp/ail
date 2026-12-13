@@ -199,3 +199,77 @@ fn vec_fold_q8kk(blk int)
         sums += load64(blk + 64)
         w += load64(blk + 48)
         out += kb
+
+## Whether `xt` is the three raw digit planes of one token (`pa ++ pb ++ pc`, `3 * 32 * nb` bytes) for Q8_0 rows of `nb`
+## blocks: `rows_q8_0` with `cx` empty and one number of `sx` a block (type.bytes.33).
+fn rows_q8_raw3(xt str, sx List[float], cx List[float], nb int) bool
+    load64(str_addr(xt)) == 96 * nb and load64(list_addr(sx)) == nb and load64(list_addr(cx)) == 0
+
+## Rows `r0..r1` of the Q8_0 matrix `w` against the three raw digit planes of one token (exact mode): per block the three
+## planes' exact sums `s0`, `s1`, `s2` joined as `v = s0 + 256 * s1 + 65536 * s2` (an integer), and each row adds its blocks
+## in order as `acc = acc + d * sx * v`, the bits of the three-lane path. Four rows at a time in one kernel where it is
+## assembled (`rt.vec_rows4q8_3`, `rt.vec_rows4q8_3a`), the rest by `rows4q83_def`. The words of `blk` are those of
+## `rows_q8_one` (8 the first plane, 72 unused) and 80 the bytes of a plane.
+fn rows_q8_one3(ys List[float], w str, wo int, xt str, sx List[float], nb int, r0 int, r1 int)
+    rows := r1 - r0
+    rb := 34 * nb
+    mut blk := rows_scratch(128)
+    if blk == 0
+        blk = alloc_raw(128, KIND_ATOMIC)
+    yq := list_addr(ys)
+    wa := str_addr(w) + 16 + wo + r0 * rb
+    y := load64(yq + 16) + 8 * load64(yq)
+    store64(blk, wa)
+    store64(blk + 8, str_addr(xt) + 16)
+    store64(blk + 24, nb)
+    store64(blk + 32, load64(list_addr(sx) + 16))
+    store64(blk + 40, y)
+    store64(blk + 56, rb)
+    store64(blk + 80, 32 * nb)
+    mut done := 0
+    if rows >= 4 and rows4q8_ok()
+        quads := rows / 4
+        store64(blk + 16, quads)
+        if rows4_a2()
+            vec_rows4q8_3a(blk)
+        else
+            vec_rows4q8_3(blk)
+        done = 4 * quads
+    if done < rows
+        store64(blk, wa + done * rb)
+        store64(blk + 40, y + 8 * done)
+        store64(blk + 16, rows - done)
+        rows4q83_def(blk)
+    store64(yq, load64(yq) + rows)
+
+## The fused three-plane kernels (these bodies are their definitions): `blk[16]` groups of four rows.
+fn vec_rows4q8_3(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q83_def(blk)
+
+fn vec_rows4q8_3a(blk int)
+    vec_rows4q8_3(blk)
+
+## `blk[16]` rows against the three planes, one at a time.
+fn rows4q83_def(blk int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    rb := load64(blk + 56)
+    ps := load64(blk + 80)
+    for _r in 0..load64(blk + 16)
+        mut acc := 0.0
+        for b in 0..nb
+            bp := w + 34 * b
+            mut v := 0
+            for p in 0..3
+                mut s := 0
+                for i in 0..32
+                    s += rows_q8_i8(load8(bp + 2 + i)) * rows_q8_i8(load8(x + p * ps + 32 * b + i))
+                v += s.shl(8 * p)
+            acc = acc + rows_f16(bp) * loadf(sxd + 8 * b) * v.to_float()
+        storef(out, acc)
+        out += 8
+        w += rb
