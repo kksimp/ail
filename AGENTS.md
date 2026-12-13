@@ -33,7 +33,7 @@ Per [ADR 0028](docs/decisions/0028-git-workflow.md):
   macOS and Windows checks still run on the designer's machines (the Mac,
   `ail-linux`, `ail-win`). There is no cargo; `./ail selftest` is the native gate suites
   (ADR 0865) and `ail test` runs a program's tests.
-- **Short Mac gate ([ADR NNNN](docs/decisions/NNNN-short-mac-final-gate.md)):** the full suites run first on Linux
+- **Short Mac gate ([ADR 1577](docs/decisions/1577-short-mac-final-gate.md)):** the full suites run first on Linux
   (Evas-PC WSL2, then `ail-linux`, cloud fan-out last) and Windows; the Mac then runs `tools/gate/mac-gate.sh --final`
   (`tools/gate/mac-final.txt`). Tags still run the full Mac gate.
 - **Fan-out ([ADR 1340](docs/decisions/1340-gate-fanout.md)):** `tools/gate/fanout.sh` builds the CLI and stage-1 compiler once per head
@@ -130,7 +130,7 @@ its documentation is complete.
 | Add or change normative language behavior | Edit `docs/spec/` using rule IDs (see `docs/spec/README.md`) and cite the ADR that justifies it |
 | Introduce a new term | Add it to `docs/glossary.md` |
 | Finish a roadmap item or change its scope | Update `docs/roadmap.md` and `docs/status.md` |
-| Supersede a decision | Never delete the old ADR. Set its status to `Superseded by NNNN` and link both ways |
+| Supersede a decision | Never delete the old ADR. Set its status to `Superseded by 1577` and link both ways |
 
 Style:
 - Use plain Markdown, with no generated or site-specific syntax (ADR 0003).

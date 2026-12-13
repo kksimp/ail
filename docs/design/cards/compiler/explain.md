@@ -45,7 +45,7 @@ fn explain.emit(text str) [io]  ## `text` with the last `ch` characters or fewer
 fn explain.list(json bool) [env fs io]  ## `ail explain [--json]` (explain.list.1): every rule, its chapter key and
 fn explain.shorten(text str) str  ## `text` cut after the last sentence within `TEXT_CHARS`.
 fn explain.strip_links(text str) str  ## `[label](target)` as `label`: a link target costs tokens and an agent can't
-fn explain.adrs_in(text str) List[explain.Adr] [env fs io]  ## The ADRs cited in `text` (`ADR NNNN`), with titles from the ADR index.
+fn explain.adrs_in(text str) List[explain.Adr] [env fs io]  ## The ADRs cited in `text` (`ADR 1577`), with titles from the ADR index.
 fn explain.block(lines List[str], at int) str  ## The lines of a code block that opens at `at`, up to the closing fence.
 fn explain.worked_example(chs List[explain.Chapter], rule str) explain.Worked?  ## The first block tagged `error=RULE` anywhere in the specification, and the
 fn explain.tagged_example(chs List[explain.Chapter], rule str) str?  ## The first block of the specification whose `rules=` tag names `rule`, when

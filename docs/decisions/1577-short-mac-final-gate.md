@@ -1,4 +1,4 @@
-# NNNN. A short final gate on the Mac after the full gates on Linux and Windows
+# 1577. A short final gate on the Mac after the full gates on Linux and Windows
 
 - **Status:** Accepted
 - **Date:** 2026-12-13

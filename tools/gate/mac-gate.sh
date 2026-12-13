@@ -4,7 +4,7 @@
 #   tools/gate/mac-gate.sh --changed [BASE]  partial gate: only the suites tools/gate/changed-suites.sh names for the diff against
 #                                        BASE (default origin/main); FULL (the gate, seed or entry points, or an unlisted path) runs everything.
 #                                        The verdict says PARTIAL. Not for a seed, a tag or the release gate (ADR 0925).
-#   tools/gate/mac-gate.sh --final       the Mac's final gate (ADR NNNN): only the suites of tools/gate/mac-final.txt (macOS
+#   tools/gate/mac-gate.sh --final       the Mac's final gate (ADR 1577): only the suites of tools/gate/mac-final.txt (macOS
 #                                        and ARM64 programs); the full suites ran green on the same head on Linux and Windows.
 #   tools/gate/mac-gate.sh --failed      only the suites that were red in the last run (their gate_*.rc files); for a
 #                                        fix that touches nothing but what those suites read. The release gate is a full run.

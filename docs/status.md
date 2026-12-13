@@ -7,7 +7,7 @@ deleted ([ADR 0904](decisions/0904-rust-bootstrap-deleted.md)); the compiler, ch
 and tools are written in AIL and `ail` builds itself from the published seed. The
 Stage 1 core design is complete ([ADR 0086](decisions/0086-finish-core-design-before-stage-2.md)).
 The Mac gate ([ADR 0842](decisions/0842-mac-first-gate.md)) gates every change: since 2026-12-13 a short final run
-(`mac-gate.sh --final`) after the full suites are green on Linux and Windows ([ADR NNNN](decisions/NNNN-short-mac-final-gate.md));
+(`mac-gate.sh --final`) after the full suites are green on Linux and Windows ([ADR 1577](decisions/1577-short-mac-final-gate.md));
 Linux and Windows are tested on Evas-PC and the designer's VMs, and the full gate (the same
 suite list, `tools/gate/suites.txt`) must pass on Windows before every release ([ADR 0925](decisions/0925-windows-release-gate.md)).
 v0.1.0 was published on 2026-11-15 (the first public tag; seed trust is set in [ADR 0976](decisions/0976-public-release-and-seed-trust.md) and the freeze in [ADR 1035](decisions/1035-v0-1-0-freeze-and-release-candidate.md)), with [SECURITY.md](../SECURITY.md) and [CONTRIBUTING.md](../CONTRIBUTING.md) at the root; versions and the changelog follow [ADR 1043](decisions/1043-versions-tags-changelog.md). 0.2.0 was released on 2026-11-21 (see "0.2.0" below). Landed 2026-11-08 and 2026-11-09: FLAC decoding and Opus CELT (`std.audio`), the VP9 decoder (`std.video.vp9`), gamepad input, `try_recv`/`recv_for`, coverage-guided `ail test --fuzz`, `ail test --mutate`, `ail context` and `ail infer --contracts` (all gated in the `agent_tools` suite). See
@@ -525,7 +525,7 @@ Legend: **—** not started · **Q** questions open · **D** decided (ADR) ·
 | Stage 2 entry criteria; Hello World milestone | D | [0086](decisions/0086-finish-core-design-before-stage-2.md) |
 | Private, pinned Rust toolchain for the bootstrap | D; moot since the Rust bootstrap was deleted | [0087](decisions/0087-private-rust-toolchain.md), [0904](decisions/0904-rust-bootstrap-deleted.md) |
 | Mac gate: `tools/gate/mac-gate.sh` gates every change | D, implemented | [0842](decisions/0842-mac-first-gate.md) |
-| Short Mac final gate (`mac-gate.sh --final`) after full Linux and Windows gates; full Mac gate at tags | D, implemented | [NNNN](decisions/NNNN-short-mac-final-gate.md) |
+| Short Mac final gate (`mac-gate.sh --final`) after full Linux and Windows gates; full Mac gate at tags | D, implemented | [1577](decisions/1577-short-mac-final-gate.md) |
 | The full gate green on Windows before every release | D | [0925](decisions/0925-windows-release-gate.md) |
 | Seeds: designer-built, hash-pinned in the tree; hosted at seeds.voltare.us with the GitHub release as fallback | D, implemented | [0855](decisions/0855-retire-the-rust-bootstrap.md) |
 | Public release and seed trust; SECURITY.md, CONTRIBUTING.md, issue and PR templates | Accepted | [0976](decisions/0976-public-release-and-seed-trust.md) |

@@ -31,7 +31,7 @@ to load selectively.
 
 ## Decision
 
-Each design decision gets its own file `docs/decisions/NNNN-short-title.md`,
+Each design decision gets its own file `docs/decisions/1577-short-title.md`,
 following [0000-template.md](0000-template.md) and listed in the
 [index](README.md).
 
@@ -44,7 +44,7 @@ rejected alternatives preserve reasoning for both humans and AI.
 
 - Every decision the designer makes must produce an ADR before the work counts
   as done (enforced through [AGENTS.md](../../AGENTS.md)).
-- ADRs are never deleted. A replaced decision is marked `Superseded by NNNN`.
+- ADRs are never deleted. A replaced decision is marked `Superseded by 1577`.
 - An RFC-style proposal stage can be added later if outside contributors join.
   This ADR does not prevent it.
 

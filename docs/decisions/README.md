@@ -2,7 +2,7 @@
 
 Each design decision has its own file (see [ADR 0001](0001-record-decisions-as-adrs.md)).
 New ADRs copy [0000-template.md](0000-template.md) and take the next free number.
-ADRs are never deleted. Replaced decisions are marked `Superseded by NNNN`.
+ADRs are never deleted. Replaced decisions are marked `Superseded by 1577`.
 
 Status legend: **Accepted** is decided; the spec and code may still be catching up (see [status.md](../status.md)). **Proposed** is not decided or not built: *planned, not implemented* means the direction is chosen but no code exists, so do not read it as shipped behaviour. **Deferred**: direction chosen, not built, not in 0.1.0. **Superseded** and **Rejected** are kept for history.
 
@@ -673,7 +673,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [0643](0643-inlined-callees-keep-their-frame.md) | A check inlined from a callee keeps the callee's frame and the call that was inlined *(delegated)* | Accepted | 2026-10-21 |
 | [0644](0644-native-trap-stack-always-on.md) | The trap stack is always built, with no flag: cost measured *(delegated)* | Accepted | 2026-10-21 |
 | [0845](0845-vectorization-order-and-idioms.md) | Vectorization order: idioms first, a runtime fill and copy on both ISAs, `break` loops under a bit-identical rule *(delegated)* | Accepted | 2026-10-21 |
-| [0842](0842-mac-first-gate.md) | Gate on the designer's Mac with `tools/gate/mac-gate.sh`; no Linux VM *(designer)* | Accepted (amended by NNNN) | 2026-10-22 |
+| [0842](0842-mac-first-gate.md) | Gate on the designer's Mac with `tools/gate/mac-gate.sh`; no Linux VM *(designer)* | Accepted (amended by 1577) | 2026-10-22 |
 | [0846](0846-native-proc-start-and-macos-proc.md) | Native `proc.start` with streams fed by a poll through the channels' `source` word; `std.proc` on macOS by libSystem `fork` *(delegated)* | Accepted | 2026-10-21 |
 | [0855](0855-retire-the-rust-bootstrap.md) | Retire the Rust bootstrap: `ail` is a native AIL program, seeded from private release binaries with a committed SHA-256 *(designer; detail delegated)* | Accepted | 2026-10-22 |
 | [0852](0852-native-tls-one-suite-first.md) | Native TLS 1.3 offers ChaCha20-Poly1305 first and lands in checked slices; verification ships with the handshake *(delegated)* | Accepted | 2026-10-22 |
@@ -1336,4 +1336,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1562](1562-fold-target-at-code-generation.md) | Native: `target()` is folded to the build target's code before code generation, dropping the other systems' runtime arms (#1974) *(delegated)* | Accepted | 2026-12-10 |
 | [1563](1563-heap-floor-doubles-while-data-grows.md) | Heap goal: the floor doubles at once while more than half of each cycle's allocation survives; `gc.tune(0, …)` drops a least at once (#1974) *(delegated)* | Accepted | 2026-12-12 |
 | [1564](1564-attend-f16-single-precision.md) | `out.attend_f16(...)`: a block of query rows' attention over a half-precision cache in `f32` with fused multiply-adds, the same bits on x86-64 and ARM64 (type.bytes.65) *(delegated)* | Accepted | 2026-12-10 |
-| [NNNN](NNNN-short-mac-final-gate.md) | The Mac runs a short final gate (`mac-gate.sh --final`, `tools/gate/mac-final.txt`) after the full suites are green on the same head on Linux and Windows; tags still run the full Mac gate *(designer)* | Accepted | 2026-12-13 |
+| [1577](1577-short-mac-final-gate.md) | The Mac runs a short final gate (`mac-gate.sh --final`, `tools/gate/mac-final.txt`) after the full suites are green on the same head on Linux and Windows; tags still run the full Mac gate *(designer)* | Accepted | 2026-12-13 |
