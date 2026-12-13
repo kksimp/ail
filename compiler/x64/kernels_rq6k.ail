@@ -19,7 +19,13 @@ use codegen
 
 ## The frame: as described above, then the row's sixteen `s = d * scale` as doubles at `RQ6K_S` (`rq6k_scales`).
 RQ6K_S := 1344
-RQ6K_FRAME := 1472
+RQ6K_FRAME := 1984
+
+## `sb` without VNNI (`rq6s_group_a2`): the scales twice as words (64 bytes) and `32 * scale` as words (32) where
+## `RQ6K_S` is, and two groups' `-sum(x)` as words a token (512 bytes) past it.
+RQ6S_SW := 1344
+RQ6S_SN := 1408
+RQ6S_XW := 1472
 
 ## The row's sixteen `s = d * scale` (`d` in the low double of ymm7) at rsp + `RQ6K_S`: four `i8` scales at a time sign-extended
 ## (`vpmovsxbd`), made doubles (`vcvtdq2pd`, exact) and multiplied by `d` (`vmulpd`), the product the scalar `vmulsd` gives.
@@ -76,6 +82,9 @@ fn gen_rq6k_kernel(mut a Asm, name str)
 
 ## Group `g` of the row: its sums for every token (`l`, `nch` as `mq6k_dp_body`), then the fold into ymm8 up.
 fn rq6k_group(mut a Asm, l int, nch int, tw int, g int, sb bool)
+    if sb and a.novnni
+        rq6s_group_a2(mut a, l, nch, tw, g)
+        return
     for tc in 0..nch
         a.vmovdqu_rm(l, 2 + tc, at(RSP, 256 + 64 * g + 32 * tc))
     if a.novnni
@@ -115,6 +124,57 @@ fn rq6k_group(mut a Asm, l int, nch int, tw int, g int, sb bool)
             a.vpd256_rrm("fadd", 0, 0, at(RCX, 8 * tw * g + 32 * q))
             a.vpd256_rrr("fmul", 0, 6, 0)
             a.vpd256_rrr("fadd", 8 + q, 8 + q, 0)
+
+## `sb` without VNNI: each pair of quads' products added as words (`vpmaddubsw`, `vpaddw`, as `rt.vec_rq6k_a2`), then
+## `vpmaddwd` against the group's scale as words (`RQ6S_SW`, ymm3) straight into `isum`, in place of `vpmaddwd` by ones and a
+## `vpmulld` (a word of two pairs is at most 32,256, so the products and their sums are exact). The groups' `-32 * sum(x)`
+## start `isum` once a row (`rq6s_scales_a2`).
+fn rq6s_group_a2(mut a Asm, l int, nch int, tw int, g int)
+    a.vpbroadcastd_m(l, 3, at(RSP, RQ6S_SW + 4 * g))
+    for kp in 0..2
+        k := 4 * g + 2 * kp
+        a.vpbroadcastd_m(l, 4, at(RSP, 4 * k))
+        a.vpbroadcastd_m(l, 5, at(RSP, 4 * (k + 1)))
+        for tc in 0..nch
+            a.vpmaddubsw_m(l, 0, 4, at(RSI, k * tw * 4 + 32 * tc))
+            a.vpmaddubsw_m(l, 1, 5, at(RSI, (k + 1) * tw * 4 + 32 * tc))
+            a.vpaddw(l, 0, 0, 1)
+            a.vpmaddwd(l, 0, 0, 3)
+            a.vpaddd(l, 6 + tc, 6 + tc, 0)
+
+## For `rq6s_group_a2`, once a row: each group's scale twice as words at rsp + `RQ6S_SW + 4 g` (`vpmovsxbw`, `vpunpcklwd`,
+## `vpunpckhwd`), `32 * scale` as words at rsp + `RQ6S_SN + 2 g` (at most 4,096 in magnitude), and `isum` started at
+## `sum(scale * -32 * sum(x))`: `vpmaddwd` of two groups' `32 * scale` against their `-sum(x)` as words (`RQ6S_XW`, made
+## once a super-block by `rq6s_xw`).
+fn rq6s_scales_a2(mut a Asm, l int, nch int)
+    for i in 0..2
+        a.vint_rm(0, 2, 32, 0, 0, at(R10, 192 + 8 * i))
+        a.vint_rr(0, 1, 97, 1, 0, 0)
+        a.vmovups_mr128(at(RSP, RQ6S_SW + 32 * i), 1)
+        a.vint_rr(0, 1, 105, 1, 0, 0)
+        a.vmovups_mr128(at(RSP, RQ6S_SW + 32 * i + 16), 1)
+        a.vpsllw_i(0, 0, 0, 5)
+        a.vmovups_mr128(at(RSP, RQ6S_SN + 16 * i), 0)
+    for tc in 0..nch
+        a.vpxor(l, 6 + tc, 6 + tc, 6 + tc)
+    for p in 0..8
+        a.vpbroadcastd_m(l, 5, at(RSP, RQ6S_SN + 4 * p))
+        for tc in 0..nch
+            a.vpmaddwd_m(l, 0, 5, at(RSP, RQ6S_XW + 64 * p + 32 * tc))
+            a.vpaddd(l, 6 + tc, 6 + tc, 0)
+
+## `RQ6S_XW` from the groups' `-32 * sum(x)` at rsp + 256, once a super-block: `-sum(x)` (`vpsrad` by 5, exact) of groups
+## `2 p` and `2 p + 1` as the low and high word of each token's doubleword (`vpslld`, `vpblendw`).
+fn rq6s_xw(mut a Asm, l int, nch int)
+    for p in 0..8
+        for tc in 0..nch
+            a.vmovdqu_rm(l, 0, at(RSP, 256 + 64 * (2 * p) + 32 * tc))
+            a.vpsrad_i(l, 0, 0, 5)
+            a.vmovdqu_rm(l, 1, at(RSP, 256 + 64 * (2 * p + 1) + 32 * tc))
+            a.vpsrad_i(l, 1, 1, 5)
+            a.vpslld_i(l, 1, 1, 16)
+            a.vpblendw(l, 0, 0, 1, 170)
+            a.vmovdqu_mr(l, at(RSP, RQ6S_XW + 64 * p + 32 * tc), 0)
 
 ## The row's sixteen `i8` scales as doublewords at rsp + `RQ6K_S` (`vpmovsxbd`), for `sb`.
 fn rq6s_scales(mut a Asm)
@@ -166,6 +226,8 @@ fn rq6k_body(mut a Asm, l int, nch int, tw int, sbs bool)
             a.vpxor(l, 1, 1, 1)
             a.vpsubd(l, 0, 1, 0)
             a.vmovdqu_mr(l, at(RSP, 256 + 64 * g + 32 * tc), 0)
+    if sbs and a.novnni
+        rq6s_xw(mut a, l, nch)
     a.mov_rr(R10, R9)
     a.mov_rm(R11, at(RDI, 48))
     a.mov_rm(R8, at(RDI, 16))
@@ -177,7 +239,9 @@ fn rq6k_body(mut a Asm, l int, nch int, tw int, sbs bool)
     mq6k_row(mut a)
     for q in 0..nacc
         a.vmovupd_rm(8 + q, at(R11, 32 * q))
-    if sbs
+    if sbs and a.novnni
+        rq6s_scales_a2(mut a, l, nch)
+    elif sbs
         rq6s_scales(mut a)
         for tc in 0..nch
             a.vpxor(l, 6 + tc, 6 + tc, 6 + tc)
