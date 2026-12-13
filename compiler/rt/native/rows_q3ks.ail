@@ -1,0 +1,54 @@
+## Two tokens of one plane of `rows_q3_k` and `rows_q2_k` (type.bytes.67): each token by the one-token fused kernels
+## instead of four token lanes of which two are padding. The lanes kernels pay their fold for every lane, so two tokens
+## cost what four do. On the cloud x86 box (1 thread, 8960 rows of 1536 columns) Q2_K took 1367 us for two tokens in lanes
+## against 451 for one, Q3_K 1827 against 857; with AVX2 only (`vpmaddwd`) Q2_K 1855 against 772 and Q3_K 2099 against
+## 685. One at a time, two tokens took 1196 us for Q2_K and 1802 for Q3_K (AVX2: 1068 and 1905, from 1718 and 2613 in
+## lanes in the same run). Three tokens one at a time cost what the lanes do, so only two go this way. A row's number is the same either way
+## (the same terms in the same order), so this is a choice of speed only (`AIL_CPU_GEMM=0` keeps the lanes).
+
+## Whether `rows_q3ks` takes `k` tokens.
+fn rows_q3ks_ok(k int) bool
+    k == 2 and rows4q3_ok() and rq4k_on()
+
+## `k` tokens (`xa` in `tw` lanes, `block_i8`'s layout of type.bytes.24) of `rows` rows from `wa`, `sx` and `cx` at
+## `group * k + token`: each token's columns, scales and offsets copied out of the lanes, its rows by `rows_q3k_run` into
+## the scratch, then put at `row * k + token` from `y`.
+fn rows_q3ks(q3 bool, wa int, xa int, sxa int, cxa int, y int, nb int, rows int, k int, tw int)
+    per := if q3 then 16 * nb else nb
+    cols := 256 * nb
+    # The one-token kernel's own scratch, then the token's columns, its scales and offsets, its rows.
+    xo := (rows_q3k_need(nb, 1) + 63) / 64 * 64
+    so := xo + cols
+    co := so + 8 * per
+    yo := co + 8 * per
+    need := yo + 8 * rows
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    for t in 0..k
+        # Column `c` of token `t` is byte `c % 4` of lane `t` of column group `c / 4`.
+        for g in 0..cols / 4
+            src := xa + (g * tw + t) * 4
+            dst := base + xo + 4 * g
+            store8(dst, load8(src))
+            store8(dst + 1, load8(src + 1))
+            store8(dst + 2, load8(src + 2))
+            store8(dst + 3, load8(src + 3))
+        for i in 0..per
+            storef(base + so + 8 * i, loadf(sxa + 8 * (i * k + t)))
+            if q3
+                storef(base + co + 8 * i, loadf(cxa + 8 * (i * k + t)))
+        rows_q3k_run(
+            q3,
+            base,
+            wa,
+            base + xo,
+            base + so,
+            if q3 then base + co else 0,
+            base + yo,
+            nb,
+            rows,
+            1,
+        )
+        for r in 0..rows
+            storef(y + 8 * (r * k + t), loadf(base + yo + 8 * r))
