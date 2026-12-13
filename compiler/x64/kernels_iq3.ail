@@ -254,6 +254,9 @@ fn riq3_kernel(mut a Asm, fmt int, planes int)
 ## sum at `rbx + 8 * t` (zeroed first), each folded as the one-token kernel folds (`f` by rdx into xmm5 each time): each
 ## token's numbers are the one-token kernel's.
 fn riq3_kernel_t(mut a Asm, fmt int, tw int)
+    if tw == 16
+        riq_t16(mut a, false, fmt)
+        return
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
     a.mov_rm(RSI, at(RDI, 0))
@@ -261,8 +264,6 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
     a.mov_rm(RBX, at(RDI, 40))
     a.mov_rm(F15, at(RDI, 64))
     a.mov_rm(R10, at(RDI, 72))
-    if tw == 16
-        a.mov_rm(R11, at(RDI, 88))
     row := a.label()
     sb := a.label()
     a.bind(row)
@@ -273,36 +274,12 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
         a.mov_mi(at(RBX, 8 * t), 0)
     a.bind(sb)
     a.prefetch(at(RSI, 1024), 1)
-    if tw == 16
-        # Sixteen tokens: the super-block's eight blocks made once into the tile at r11 (each block's weights, then its
-        # scale words), then two passes of eight tokens over it, each folded as eight tokens fold (r13 and rbx moved on
-        # by eight doubles for the second).
-        for ib in 0..8
-            iq3_block(mut a, fmt, ib)
-            a.vmovdqu_mr(1, at(R11, 64 * ib), 0)
-            a.vmovdqu_mr(1, at(R11, 64 * ib + 32), 3)
-        for h in 0..2
-            for t in 0..8
-                a.vpxor(1, 8 + t, 8 + t, 8 + t)
-            for ib in 0..8
-                a.vmovdqu_rm(1, 0, at(R11, 64 * ib))
-                a.vmovdqu_rm(1, 3, at(R11, 64 * ib + 32))
-                for t in 0..8
-                    iq3_dot(mut a, t, 256 * (8 * h + t) + 32 * ib)
-            if h == 1
-                a.alu_ri("add", F13, 64)
-                a.alu_ri("add", RBX, 64)
-            iq3_fold_wide(mut a, fmt, 8)
-            if h == 1
-                a.alu_ri("sub", F13, 64)
-                a.alu_ri("sub", RBX, 64)
-    else
+    for t in 0..tw
+        a.vpxor(1, 8 + t, 8 + t, 8 + t)
+    for ib in 0..8
+        iq3_block(mut a, fmt, ib)
         for t in 0..tw
-            a.vpxor(1, 8 + t, 8 + t, 8 + t)
-        for ib in 0..8
-            iq3_block(mut a, fmt, ib)
-            for t in 0..tw
-                iq3_dot(mut a, t, 256 * t + 32 * ib)
+            iq3_dot(mut a, t, 256 * t + 32 * ib)
     if tw == 4 or tw == 8
         iq3_fold_wide(mut a, fmt, tw)
     elif tw < 4
