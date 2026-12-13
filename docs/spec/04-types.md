@@ -2379,7 +2379,16 @@ mixture-of-experts GGUF files. Both have 32 weights a block against 32 bytes of 
 `kvalues[nibble]` with `kvalues = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]`, and the block's scale is
 `2^(e - 128)` in place of `d`. A block's sum is `sum(weight * x)`, exact on every target, and the rows add their terms
 in order as `type.bytes.33` does, unfused. The lanes, `sx`, `cx`, the
-shapes and the traps are those of `type.bytes.33` and `type.bytes.25`. *(ADR 1500)*
+shapes and the traps are those of `type.bytes.33` and `type.bytes.25`.
+`ys.rows_q4_1(w, xt, sx, cx, nb, r0, r1)` and `ys.rows_q5_1` take the offset blocks: a **Q4_1** block is 20 bytes, a
+half-precision `d`, a half-precision `m`, then 16 bytes of nibbles laid out as Q4_0's, and weight `j` is `d * q + m` with
+`q` its nibble; a **Q5_1** block is 24 bytes, `d`, `m`, `qh` (a little-endian `u32`), then the nibbles, and `q` is the
+nibble plus 16 where bit `j` of `qh` is set. `xt` holds `k` tokens of one plane of `block_i8(32 * nb)` in 1, 4, 8 or 16
+lanes (`k` at most the lanes and 16), and `sx` and `cx` are `nb * k` numbers each, token `j` of block `b` at `b * k + j`:
+`sx` the activation scale and `cx` the block's sum of the token's inputs before rounding. With `h = 0.5 * d`, `c = 7.5 * d + m`
+(Q5_1: `15.5 * d + m`) and `v` the exact `sum((2 * q - 15) * x)` (Q5_1: `2 * q - 31`), each row and token adds
+`acc = acc + (h * (sx * v) + c * cx)` over the blocks in order from 0.0, every multiply and add rounded on its own; the
+rows land as `type.bytes.33`'s. Anything else traps with `type.bytes.61`. *(ADR 1500)*
 
 ```ail rules=type.bytes.61
 fn main()
@@ -2401,6 +2410,14 @@ fn main()
     ys.rows_q5_0(bytes.from_list(q5), x.block_i8(32), [1.0], [0.0], 1, 0, 1)
     ys.rows_mxfp4(bytes.from_list(mx), x.block_i8(32), [1.0], [0.0], 1, 0, 1)
     print(ys)                            # 0.5 * 96 and 2^(129 - 128) * 192: [48.0, 384.0]
+    mut q4 := List[u8]()
+    q4.push_f16_le(2.0)
+    q4.push_f16_le(-1.0)
+    for _k in 0..16
+        q4.push_u8(0x88)
+    mut ys1 := List[float]()
+    ys1.rows_q4_1(bytes.from_list(q4), x.block_i8(32), [1.0], [96.0], 1, 0, 1)
+    print(ys1)                           # every weight 2 * 8 - 1 = 15: v = 32 * 1 * 3, 1.0 * 96 + 14.0 * 96 = [1440.0]
 ```
 
 **type.bytes.73** — *(experimental)*
