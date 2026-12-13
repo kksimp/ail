@@ -6,7 +6,14 @@
 use ast
 
 ## `b"..."` (lex.bytes.1): `hex` holds the two digits of every byte.
+## A literal that is valid UTF-8 (nearly all are) is lowered as the string
+## constant of the same bytes, since a `bytes` object has a string's layout:
+## it then costs nothing where it runs, where decoding its digits allocated a
+## new object each time (a header name compared in a loop, a line end).
 fn Lower.lower_bytes_lit(mut self, hex str, pos ast.Pos) Val?
+    if b := bytes.from_hex(hex)
+        if s := b.to_str()
+            return Val(id: str_value(s), ty: Ty.Bytes)
     Val(id: call("rt.bytes_from_hex", [str_value(hex)], Ty.Bytes), ty: Ty.Bytes)
 
 ## `b[i]` and `b[lo..hi]` (type.bytes.3, type.bytes.4).
