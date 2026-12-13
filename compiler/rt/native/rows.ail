@@ -124,6 +124,9 @@ fn rows_q_check(
     # rows_q5k.ail).
     kk := kind == 2 or kind == 4 or kind == 12
     raw3 := (kind == 2 or kind == 4) and n == 3 * xk and load64(list_addr(sx)) == nb
+    # Q8_0 takes them too, `cx` empty (rt/native/rows_q8.ail).
+    if kind == 1 and n == 3 * xk and load64(list_addr(sx)) == nb and load64(list_addr(cx)) == 0
+        return 0
     if n != xk and n != 4 * xk and n != 8 * xk and n != 16 * xk and not raw3
         return 3
     cn := load64(list_addr(cx))
@@ -709,6 +712,10 @@ fn rows_q(
     # Two or three tokens of one plane of the Q8_0-block formats, a token at a time in the one-token kernels (rows_q8s.ail).
     if one and rows_q8s_ok(kind, k, rows)
         rows_q8s(kind, ys, w, wo, xt, sx, cx, nb, r0, r1, k, tw)
+        return
+    # One Q8_0 token as its three raw digit planes (exact mode), fused (rt/native/rows_q8.ail).
+    if kind == 1 and rows_q8_raw3(xt, sx, cx, nb)
+        rows_q8_one3(ys, w, wo, xt, sx, nb, r0, r1)
         return
     # One Q8_0 token of one plane, fused (rt/native/rows_q8.ail).
     if kind == 1 and k == 1 and tw == 1 and one and rows4q8_ok()
