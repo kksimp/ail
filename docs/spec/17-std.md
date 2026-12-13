@@ -1870,6 +1870,19 @@ fn main()
     print(os.hostname().len() > 0)         # true
 ```
 
+**std.os.8** — `memory() int` is the machine's physical memory in bytes as the
+system reports it (`sysinfo` on Linux, `hw.memsize` on macOS,
+`GlobalMemoryStatusEx` on Windows), or 0 when it gives none. It is the
+machine's, not a limit set on the process (a container's or a job object's).
+Needs the `env` capability. *(ADR 1576)*
+
+```ail rules=std.os.8
+use std.os
+
+fn main()
+    print(os.memory() > 0)                 # true
+```
+
 ## Counting: `Map[K, int]`
 
 **std.count.1** — `m[k] += 1` adds one to the count at `k`, and starts the count
