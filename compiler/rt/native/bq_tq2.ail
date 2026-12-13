@@ -93,3 +93,63 @@ fn bmq_tq2_each(p int, x int, d int, nb int, rows int, tw int)
             bq_tq2_run(w, buf + l * cols, nb, sums)
             for b in 0..nb
                 store64(d + 8 * ((r * nb + b) * tw + l), load64(sums + 8 * b))
+
+## `rt.vec_rqt2(blk)`: several tokens of TQ2_0 rows in lanes, the super-block sums and the fold in one pass, on the
+## one-pass kernels of `rows_q8f` (compiler/x64/kernels_rq80.ail: AVX-VNNI, AVX512-VNNI `_dz`, AVX2 `a`;
+## compiler/a64/kernels_rq80.ail: `sdot`). The words of `blk` are `vec_rq80`'s (rows_q8f.ail) with `nb` the blocks of 32
+## (eight a super-block of 66 bytes), `sx` and `cx` `tw` doubles a super-block: for each row and lane,
+## `acc = acc + d * (sx * v + cx)` over the super-blocks in order from 0.0, `v` the exact `sum((q - 1) * x)` and `d` the
+## half at 64, the fold `rows_q` gives with the sums of `bmq_tq2`. This body is the definition.
+fn rqt2_def(blk int)
+    w := load64(blk)
+    nb := load64(blk + 8) / 8
+    x := load64(blk + 24)
+    sx := load64(blk + 32)
+    cx := load64(blk + 40)
+    out := load64(blk + 48)
+    tw := load64(blk + 56)
+    rb := load64(blk + 64)
+    for r in 0..load64(blk + 16)
+        for l in 0..tw
+            mut acc := 0.0
+            for b in 0..nb
+                bp := w + rb * r + 66 * b
+                mut v := 0
+                for j in 0..256
+                    v = v + bq_tq2_w(bp, j) * bmq_x(x, tw, l, 256 * b + j)
+                at := 8 * (b * tw + l)
+                acc = acc + rows_f16(bp + 64) * (loadf(sx + at) * v.to_float() + loadf(cx + at))
+            storef(out + 8 * (r * tw + l), acc)
+
+fn vec_rqt2(blk int)
+    rqt2_def(blk)
+
+fn vec_rqt2_dz(blk int)
+    rqt2_def(blk)
+
+fn vec_rqt2a(blk int)
+    rqt2_def(blk)
+
+## TQ2_0 rows `r0..r1` of `w` from byte `wo` (from `rows_q`: one plane, `k` tokens in `tw` lanes, 4 to 16, `rq80_ok`):
+## `(r1 - r0) * k` floats at the end of `ys` by `vec_rqt2`, the token the faster index.
+fn rows_tq2_lanes(
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    k int,
+    tw int,
+    r0 int,
+    r1 int,
+)
+    need := rq80_need(8 * nb, tw)
+    mut fb := rows_scratch(need)
+    if fb == 0
+        fb = alloc_raw(need, KIND_ATOMIC)
+    wq := str_addr(w) + 16 + wo + 66 * nb * r0
+    sd := load64(list_addr(sx) + 16)
+    cd := load64(list_addr(cx) + 16)
+    rows_q8f(11, ys, wq, 66 * nb, 0, 0, str_addr(xt) + 16, sd, cd, 8 * nb, k, tw, r1 - r0, fb)
