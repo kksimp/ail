@@ -18,7 +18,9 @@ single-precision score with 16 fused partial sums and the same bits on every tar
 ## Decision
 
 `sc.scores32_f16(...)` and `sc.scores32_bf16(...)` (type.bytes.77) take `scores_f16`'s arguments and push its numbers in
-its order, each computed as `attend_f16` computes a score (`att32_dot`) and rounded to `f32` after the scale. The call
+its order, each computed in `f32` with 16 fused partial sums halved as `dot32`'s (the dot `attend_f16` used when this
+was written; ail 2626 later made `attend_f16`'s dot one in order, which this does not follow) and rounded to `f32`
+after the scale. The call
 rounds a block of heads to singles and widens a chunk of keys to singles once (in a per-thread scratch mapping kept in
 an OS word, `OS_S32`, so no allocation a call), then runs four heads against three keys at a time: `rt.vec_s32x4`,
 assembled for x86-64 (AVX2 and FMA, two passes of eight lanes a block of 16, twelve accumulators, chunks of 1,024 bytes

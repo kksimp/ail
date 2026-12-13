@@ -2173,7 +2173,7 @@ fn main()
 
 **type.bytes.77** — *(experimental)* `sc.scores32_f16(q, qb, rep, kc, kb, step, hd, n, scale)` and
 `sc.scores32_bf16(q, qb, rep, kc, kb, step, hd, n, scale)` on a `List[float]` take the arguments of `scores_f16` and `scores_bf16` (`type.bytes.38`) and push
-the same `rep * n` numbers in the same order, computed in `f32` as `attend_f16` (`type.bytes.65`) makes a score: the query
+the same `rep * n` numbers in the same order, computed in `f32`: the query
 numbers and `scale` rounded to `f32`, each key number widened exactly, `dot` with 16 partial sums (number `i` of the first
 `16 * (hd / 16)` fused into partial `i % 16`, the partials halved as `dot32`'s, `std.gpu.26`, the other numbers fused in
 order), and the number `dot * scale` rounded to `f32`, pushed as a `float`. With finite numbers the results are the same
