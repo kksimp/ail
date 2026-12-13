@@ -16,7 +16,7 @@ pub fn hoist_loads(f Func) Func
     loops := find_loops(f)
     if loops.len() == 0
         return f
-    defs := defs_of(f)
+    mut defs := defs_of(f)
     mut g := f
     # Inner loops first, so a load can move out of a nest one loop at a time.
     for lp in loops.sorted(by: |l| l.blocks.len())
@@ -24,14 +24,24 @@ pub fn hoist_loads(f Func) Func
             or g.blocks[lp.pre].term.kind != "jump"
             or g.blocks[lp.pre].term.targets[0] != lp.header
             continue
-        licm_copies(mut g, defs, lp)
+        # Moving copies shifts the places of the instructions after them, so `defs` is taken again.
+        if licm_copies(mut g, defs, lp)
+            defs = defs_of(g)
         licm_loop(mut g, defs, lp)
     g
 
 ## A `copy` in the loop of a value defined before it (or of such a copy) moves to the preheader: it only renames the
 ## value, so the reads through it see a value fixed for the loop (a list read through a `ref` cell's field,
 ## kksimp/ail#2592).
-fn licm_copies(mut g Func, defs List[Def], lp LoopInfo)
+fn licm_copies(mut g Func, defs List[Def], lp LoopInfo) bool
+    # A value defined more than once (a variable a later pass made) stays where it is.
+    mut ndef := [0 for _ in 0..g.vals.len()]
+    for blk in g.blocks
+        for p in blk.params
+            ndef[p] += 1
+        for i in blk.insts
+            if i.dst >= 0
+                ndef[i.dst] += 1
     mut out := Set[int]()
     mut lifted := List[Inst]()
     for b in lp.blocks
@@ -40,6 +50,10 @@ fn licm_copies(mut g Func, defs List[Def], lp LoopInfo)
             if i.op == "copy"
                 and i.dst >= 0
                 and i.argc() == 1
+                and ndef[i.dst] == 1
+                and ndef[i.arg(0)] <= 1
+                and licm_name_only(g.vals[i.dst])
+                and licm_name_only(g.vals[i.arg(0)])
                 and (out.contains(i.arg(0)) or (defs[i.arg(0)].block >= 0 and not lp.member[defs[i.arg(0)].block]))
                 lifted.push(i)
                 out.add(i.dst)
@@ -47,6 +61,11 @@ fn licm_copies(mut g Func, defs List[Def], lp LoopInfo)
                 keep.push(i)
         g.blocks[b].insts = keep
     g.blocks[lp.pre].insts.extend(lifted)
+    lifted.len() > 0
+
+## A type whose `copy` only renames the object (a struct or tuple may be copied by value once in a stack slot).
+fn licm_name_only(t Ty) bool
+    t == Ty.Int or t.is_ref() or alias_is_list(t)
 
 fn licm_loop(mut g Func, defs List[Def], lp LoopInfo)
     # What the loop writes: everything (`wipes`), or fields at these offsets.
