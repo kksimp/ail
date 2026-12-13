@@ -1,0 +1,26 @@
+# native.rot.1: `x.shr(k).bit_and(2^(64-k) - 1).bit_or(x.shl(64 - k))` is one rotation;
+# near misses stay the shifts and masks they are. The golden is what the shifts give unfused.
+R1 := 9223372036854775807
+R8 := 72057594037927935
+R63 := 1
+
+fn rot(x int, k int) int
+    mut r := x
+    for _ in 0..k
+        r = r.shr(1).bit_and(R1).bit_or(r.shl(63))
+    r
+
+fn main()
+    xs := [0, 1, -1, 81985529216486895, -6148914691236517206, -9223372036854775807 - 1]
+    mut ok := 0
+    for x in xs
+        a := x.shr(1).bit_and(R1).bit_or(x.shl(63))
+        b := x.shl(56).bit_or(x.shr(8).bit_and(R8))
+        c := x.shr(63).bit_and(R63).bit_or(x.shl(1))
+        if a == rot(x, 1) and b == rot(x, 8) and c == rot(x, 63)
+            ok += 1
+        # A mask one bit short, and a left shift that doesn't match the right one.
+        d := x.shr(8).bit_and(R8 - 1).bit_or(x.shl(56))
+        e := x.shr(8).bit_and(R8).bit_or(x.shl(55))
+        print("{a} {b} {c} {d} {e}")
+    print("rotations right: {ok} of {xs.len()}")

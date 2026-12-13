@@ -1988,6 +1988,12 @@ fn Gen.prim(mut self, i mir.Inst)
             if i.name != "bswap64"
                 self.a.shift_ri("shr", d, if i.name == "bswap16" then 48 else 32)
             self.put_gpr(i.dst, d)
+        "rotr64" =>
+            # A rotation by a constant, from `fold` (native.rot.1): `ror`.
+            d := self.out_gpr(i.dst, S1)
+            self.a.mov_rr(d, self.gpr(i.arg(0), d))
+            self.a.shift_ri("ror", d, (self.imm(i.arg(1)) else 0) % 64)
+            self.put_gpr(i.dst, d)
         "clz64" | "ctz64" | "popcnt64" =>
             # The bit counts (type.num.17): one `lzcnt`, `tzcnt` or `popcnt`.
             code := if i.name == "clz64" then 189 else if i.name == "ctz64" then 188 else 184

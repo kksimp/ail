@@ -1906,6 +1906,19 @@ fn main()
     print(scale(0.0))
 ```
 
+**native.rot.1** — A rotation written with shifts compiles to one rotate instruction. When `k` is a constant from 1 to
+63 and `m` is the constant `2^(64 - k) - 1`, `x.shr(k).bit_and(m).bit_or(x.shl(64 - k))` (the operands of `bit_or` and
+of `bit_and` in either order) is `x` rotated right by `k`: `ror` on x86-64 and on arm64 (`extr` with both sources `x`).
+The mask makes the arithmetic `shr` logical, so the value is the same as the shifts give. Any other mask or count
+keeps the shifts. A shift by a constant from 0 to 63 has no count check (expr.bit.2), so a shift whose value nothing
+reads is dropped. SHA-512 and SHA-384 (std.hash.2, and the TLS key schedule) are written this way.
+
+```ail rules=native.rot.1
+fn main()
+    x := 81985529216486895
+    print(x.shr(8).bit_and(72057594037927935).bit_or(x.shl(56)))
+```
+
 ## Checked examples for the native rules
 
 Each block runs `ail test` or `ail build` with the options on its fence. The rules below have no observable output the harness can check (a Windows image, the cache, a backend fault, a package staging run), so their blocks are `norun`: checked, not run (native.build.2, native.build.4, native.build.5, native.test.5).
