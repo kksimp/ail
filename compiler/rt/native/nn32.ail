@@ -1,0 +1,159 @@
+## `sc.scores32_f16(q, qb, rep, kc, kb, step, hd, n, scale)` and `sc.scores32_bf16(...)` (type.bytes.77): the numbers
+## of `scores_f16` and `scores_bf16` (type.bytes.38) computed in `f32` as `attend_f16` (type.bytes.65) makes its scores:
+## the query numbers and `scale` rounded to `f32`, each key widened exactly, `dot` with 16 fused partial sums halved as
+## `dot32`'s and the other numbers fused in order (`att32_dot`), then `dot * scale` rounded to `f32`. A model runner
+## multiplies half-precision or bfloat16 weight rows (the keys) by several tokens (the heads) with it.
+##
+## The call rounds up to `S32_HEADS` bytes of heads at a time to singles and widens up to `S32_CHUNK` bytes of keys at a
+## time to singles; then four heads at a time go against the keys of the chunk three at a time (`vec_s32x4`: twelve numbers each group). x86-64
+## and ARM64 assemble `vec_s32x4`; its body here is the definition the kernels equal bit for bit.
+
+## Bytes of widened keys a chunk holds at most (whole groups of three, at least one group).
+S32_CHUNK := 98304
+
+## Bytes of heads rounded to singles a call takes at a time (whole groups of three, at least one): with more, each
+## chunk of keys would read them from beyond the second level of the cache.
+S32_HEADS := 1048576
+
+## `sc.scores32_f16(...)` (`bf` 0) and `sc.scores32_bf16(...)` (`bf` 1), after `nn_scores_check`.
+fn nn_scores32(
+    sc List[int],
+    q List[int],
+    qb int,
+    rep int,
+    kc int,
+    kb int,
+    step int,
+    hd int,
+    n int,
+    scale float,
+    bf int,
+)
+    list_room(sc, rep * n, 8)
+    p := list_addr(sc)
+    len := load64(p)
+    d := load64(p + 16)
+    store64(p, len + rep * n)
+    if n == 0
+        return
+    qd := load64(list_addr(q) + 16) + 8 * qb
+    kd := kc + kb
+    body := hd / 16 * 16
+    rs := 4 * hd
+    mut chunk := (S32_CHUNK / rs / 3 * 3).max(3)
+    chunk = chunk.min((n + 2) / 3 * 3)
+    hb := (S32_HEADS / rs / 4 * 4).max(4).min(rep)
+    # A block of heads rounded to singles (row `j - h0` at `qs + rs * (j - h0)`), the chunk's keys, the block and `tmp`
+    # in this thread's scratch (`s32_scratch`): no allocation a call.
+    qs := s32_scratch(rs * (hb + chunk) + 256)
+    ws := qs + rs * hb
+    blk := ws + rs * chunk
+    storef32(blk + 96, scale)
+    store64(blk + 40, rs)
+    store64(blk + 56, body)
+    tmp := blk + 128
+    mut h0 := 0
+    while h0 < rep
+        hn := (rep - h0).min(hb)
+        vec_narrow(qs, qd + 8 * h0 * hd, hn * hd)
+        mut t0 := 0
+        while t0 < n
+            cnt := (n - t0).min(chunk)
+            full := cnt / 3
+            # The chunk's keys widened; a short last group repeats its last key (its extra sums go to `tmp`).
+            for i in 0..(cnt + 2) / 3 * 3
+                s32_widen(kd + (t0 + i.min(cnt - 1)) * step, ws + rs * i, hd, bf == 1)
+            mut j := 0
+            while j < hn
+                for a in 0..4
+                    jj := (j + a).min(hn - 1)
+                    store64(blk + 8 * a, qs + rs * jj)
+                    store64(blk + 64 + 8 * a, d + 8 * (len + (h0 + jj) * n + t0))
+                if full > 0
+                    store64(blk + 32, ws)
+                    store64(blk + 48, full)
+                    s32_run(blk, hd)
+                if cnt > 3 * full
+                    store64(blk + 32, ws + rs * 3 * full)
+                    store64(blk + 48, 1)
+                    for a in 0..4
+                        store64(blk + 64 + 8 * a, tmp + 24 * a)
+                    s32_run(blk, hd)
+                    for a in 0..4
+                        if j + a < hn
+                            o := d + 8 * (len + (h0 + j + a) * n + t0 + 3 * full)
+                            for b in 0..cnt - 3 * full
+                                storef(o + 8 * b, loadf(tmp + 24 * a + 8 * b))
+                j += 4
+            t0 += cnt
+        h0 += hn
+
+## `vec_s32x4(blk)` when `hd` is a whole number of 16s, else its definition with the numbers after the last 16.
+fn s32_run(blk int, hd int)
+    if hd % 16 == 0
+        vec_s32x4(blk)
+    else
+        s32_def(blk, hd)
+
+## `need` bytes of this thread's scratch for `nn_scores32`, mapped outside the heap and kept (a larger call maps a
+## larger one): a prompt's calls would otherwise allocate and sweep megabytes each. A call does not yield, so no other
+## task runs on the thread while it uses the scratch.
+fn s32_scratch(need int) int
+    cell := os_scratch(OS_S32)
+    if load64(cell + 8) >= need
+        return load64(cell)
+    old := load64(cell)
+    size := need.max(2 * load64(cell + 8)).max(1048576)
+    if old != 0
+        if target() == 3
+            import_call("VirtualFree", old, 0, 32768, 0)
+        else
+            syscall(os_pick(11, 215, 73), old, load64(cell + 8), 0, 0, 0, 0)
+    p := sys_mmap(size)
+    if p <= 0
+        store64(cell + 8, 0)
+        store64(cell, 0)
+        return alloc(need, KIND_ATOMIC)
+    store64(cell, p)
+    store64(cell + 8, size)
+    p
+
+## The `hd` half-precision (or bfloat16) numbers at `src` widened exactly to singles at `dst`.
+fn s32_widen(src int, dst int, hd int, bf bool)
+    nb := hd / 16
+    if nb > 0
+        if bf
+            vec_dqb(src, dst, nb)
+        else
+            vec_dqh(src, dst, nb)
+    for i in 16 * nb..hd
+        h := load8(src + 2 * i) + 256 * load8(src + 2 * i + 1)
+        storef32(dst + 4 * i, if bf then bytes_conv_bf16_bits(h) else bytes_conv_f16_bits(h))
+
+## Twelve numbers of a group of four heads and three keys, `groups` times: block `blk` holds the heads' singles
+## (words 0 to 3), the first key's singles (4), the bytes from one key to the next (5: a group's keys follow each other,
+## and group `g + 1` follows group `g`), `groups` (6), `body` (7: a multiple of 16, not 0), the four heads' outputs (8
+## to 11) and `scale` as a single (the low half of word 12). Number `3 a + b` of group `g` goes to the double at
+## `out_a + 8 (3 g + b)`: head `a` against key `3 g + b` by 16 fused partial sums and `att32_tree`, times `scale`,
+## rounded to a single. A head given twice writes the same numbers twice. x86-64 and ARM64 assemble it for `hd` a whole
+## number of 16s (`body == hd`); this body is its definition.
+fn vec_s32x4(blk int)
+    s32_def(blk, load64(blk + 56))
+
+## `vec_s32x4`'s definition for rows of `hd` numbers: the numbers after `body` fused in order after the tree.
+fn s32_def(blk int, hd int)
+    rs := load64(blk + 40)
+    body := load64(blk + 56)
+    sc32 := loadf32(blk + 96)
+    sp := alloc(64, KIND_ATOMIC)
+    for g in 0..load64(blk + 48)
+        for a in 0..4
+            qa := load64(blk + 8 * a)
+            for b in 0..3
+                w := load64(blk + 32) + rs * (3 * g + b)
+                mut s := 0.0
+                if body > 0
+                    s = att32_dot(qa, w, body, sp)
+                for e in body..hd
+                    s = fma32(loadf32(qa + 4 * e), loadf32(w + 4 * e), s)
+                storef(load64(blk + 64 + 8 * a) + 8 * (3 * g + b), f32_round(s * sc32))

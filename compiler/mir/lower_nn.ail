@@ -22,6 +22,8 @@ fn nn_arity(name str) int
         return 8
     if name == "scores_q8_0"
         return 9
+    if name == "scores32_f16" or name == "scores32_bf16"
+        return 9
     if name == "attend_f16"
         return 12
     -1
@@ -87,6 +89,8 @@ fn Lower.nn_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast
         return self.kvq_scores(xs, args, npos)
     if name == "attend_f16"
         return self.att32_call(xs, args, npos)
+    if name == "scores32_f16" or name == "scores32_bf16"
+        return self.nn_scores32(xs, name, args, npos)
     if name == "scores_f16"
         q := self.nn_floats(args[0].value)?
         qb := self.nn_int(args[1].value)?
@@ -175,3 +179,31 @@ fn Lower.nn_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast
     self.nn_guard(code, name, "type.bytes.39", npos)
     r := call("rt.nn_silu_mul", [xs.id, u.id, a.id, b.id], Ty.List(Ty.Float))
     Val(id: r, ty: Ty.List(Ty.Float))
+
+## `sc.scores32_f16(...)` and `sc.scores32_bf16(...)` (type.bytes.77): the checks of `scores_f16`, then
+## `rt.nn_scores32` (rt/native/nn32.ail) with 0 for half-precision keys and 1 for bfloat16.
+fn Lower.nn_scores32(mut self, xs Val, name str, args List[ast.Arg], npos ast.Pos) Val?
+    q := self.nn_floats(args[0].value)?
+    qb := self.nn_int(args[1].value)?
+    rep := self.nn_int(args[2].value)?
+    kc := self.nn_cache(args[3].value)?
+    kb := self.nn_int(args[4].value)?
+    step := self.nn_int(args[5].value)?
+    hd := self.nn_int(args[6].value)?
+    n := self.nn_int(args[7].value)?
+    scale := self.lower_value(args[8].value, Ty.Float)?
+    if scale.ty != Ty.Float
+        return none
+    code := call(
+        "rt.nn_scores_check",
+        [self.nn_len(q).id, qb.id, rep.id, kc[0].id, kb.id, step.id, hd.id, n.id],
+        Ty.Int,
+    )
+    self.nn_guard(code, name, "type.bytes.77", npos)
+    bf := konst(if name == "scores32_bf16" then 1 else 0, Ty.Int)
+    call(
+        "rt.nn_scores32",
+        [xs.id, q.id, qb.id, rep.id, kc[1].id, kb.id, step.id, hd.id, n.id, scale.id, bf],
+        Ty.Unit,
+    )
+    Val(id: -1, ty: Ty.Unit)

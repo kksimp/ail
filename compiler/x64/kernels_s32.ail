@@ -1,0 +1,103 @@
+## `rt.vec_s32x4(blk)` (type.bytes.77): twelve single-precision scores a group, four heads against three keys,
+## `groups` times, on x86-64 with AVX2 and FMA, each times `scale` and stored as a double. The AIL body of `s32_def`
+## (compiler/rt/native/nn32.ail) is the definition, which this equals bit for bit:
+## - a sum's 16 partials are lanes 0 to 7 of one accumulator (numbers `16 i + l`, `l < 8`) and lanes 0 to 7 of a
+##   second (`16 i + 8 + l`), each number fused in (`vfmadd231ps`), so the two halves of every block of 16 run as two
+##   passes over the numbers, each with twelve accumulators in ymm0 to ymm11 (sum `3 a + b`: head `a`, key `b`);
+## - the numbers go in chunks of `S32_CHUNK_BYTES` (of a row of singles), each pass of a chunk loading its
+##   accumulators from the stack and storing them back, so the second pass reads the seven rows from the first level of
+##   the cache;
+## - the tree is `att32_tree`: the two halves added (`s[l] + s[l + 8]`), the high 128 bits added to the low
+##   (`+ s[l + 4]`), `vmovhlps` and `vaddps` (`s0 + s2`, `s1 + s3`), `vmovshdup` and `vaddss`.
+## rdi = blk. r8 to r11 the heads, r12 the group's first key, r13 and r14 its other keys, rcx the bytes from one key to
+## the next, rdx the bytes of `body`, rax the groups left, rsi the group's offset in the outputs (rbp a head's
+## outputs), r15 the position, rbx the chunk's end and [rsp + 960] its start. ymm12 to ymm14 the keys' eight singles,
+## ymm15 a head's. The callee-saved ymm8 to ymm13 are kept at [rsp + 768], the two passes' accumulators at [rsp] and
+## [rsp + 384].
+use codegen
+
+pub fn is_s32_kernel(name str) bool
+    name == "rt.vec_s32x4"
+
+## Bytes of a row of singles a chunk holds.
+S32_CHUNK_BYTES := 1024
+
+## `vfmadd231ps d, x, y`: `d = x * y + d` on eight singles, rounded once.
+fn fma_rrr(mut a Asm, d int, x int, y int)
+    a.vex256_rr(1, 2, 184, d, x, y)
+
+pub fn gen_s32_kernel(mut a Asm)
+    for r in [RBX, RBP, 12, 13, 14, 15]
+        a.push(r)
+    a.alu_ri("sub", RSP, 976)
+    for k in 0..6
+        a.vmovups_mr(at(RSP, 768 + 32 * k), 8 + k)
+    heads := [R8, R9, R10, R11]
+    for i in 0..4
+        a.mov_rm(heads[i], at(RDI, 8 * i))
+    a.mov_rm(12, at(RDI, 32))
+    a.mov_rm(RCX, at(RDI, 40))
+    a.mov_rm(RAX, at(RDI, 48))
+    a.mov_rm(RDX, at(RDI, 56))
+    a.shift_ri("shl", RDX, 2)
+    a.alu_rr("xor", RSI, RSI)
+    l_group := a.label()
+    a.bind(l_group)
+    a.lea(13, at_index(12, RCX, 1, 0))
+    a.lea(14, at_index(13, RCX, 1, 0))
+    # Both passes' accumulators start at zero.
+    a.vpd_rrr(87, 0, 0, 0)
+    for k in 0..24
+        a.vmovups_mr(at(RSP, 32 * k), 0)
+    a.alu_rr("xor", RBX, RBX)
+    l_chunk := a.label()
+    a.bind(l_chunk)
+    a.mov_mr(at(RSP, 960), RBX)
+    a.alu_ri("add", RBX, S32_CHUNK_BYTES)
+    a.alu_rr("cmp", RBX, RDX)
+    a.cmov_rr(CC_G, RBX, RDX)
+    for h in 0..2
+        for k in 0..12
+            a.vmovups_rm(k, at(RSP, 384 * h + 32 * k))
+        a.mov_rm(15, at(RSP, 960))
+        l_in := a.label()
+        a.bind(l_in)
+        a.vmovups_rm(12, at_index(12, 15, 1, 32 * h))
+        a.vmovups_rm(13, at_index(13, 15, 1, 32 * h))
+        a.vmovups_rm(14, at_index(14, 15, 1, 32 * h))
+        for i in 0..4
+            a.vmovups_rm(15, at_index(heads[i], 15, 1, 32 * h))
+            for b in 0..3
+                fma_rrr(mut a, 3 * i + b, 15, 12 + b)
+        a.alu_ri("add", 15, 64)
+        a.alu_rr("cmp", 15, RBX)
+        a.jcc(CC_B, l_in)
+        for k in 0..12
+            a.vmovups_mr(at(RSP, 384 * h + 32 * k), k)
+    a.alu_rr("cmp", RBX, RDX)
+    a.jcc(CC_B, l_chunk)
+    # The tree of each sum: ymm`k` holds the second pass; the first is at [rsp + 32 k].
+    for k in 0..12
+        a.vex256_rm(0, 1, 88, k, k, at(RSP, 32 * k))
+        a.vextractf128_hi(12, k)
+        a.vex_rr(0, 1, 0, 88, k, k, 12)
+        a.vex_rr(0, 1, 0, 18, 12, 12, k)
+        a.vex_rr(0, 1, 0, 88, k, k, 12)
+        a.vex_rr(2, 1, 0, 22, 12, 0, k)
+        a.vss_rrr("fadd", k, k, 12)
+        # Times `scale`, rounded to a single, stored as a double: head `k / 3`, key `k % 3` of the group.
+        a.vex_rm(2, 1, 0, 89, k, k, at(RDI, 96), 0)
+        a.vcvtss2sd(k, k, k)
+        a.mov_rm(RBP, at(RDI, 64 + 8 * (k / 3)))
+        a.vmovsd_mr(at_index(RBP, RSI, 1, 8 * (k % 3)), k)
+    a.alu_ri("add", RSI, 24)
+    a.lea(12, at_index(14, RCX, 1, 0))
+    a.alu_ri("sub", RAX, 1)
+    a.jcc(CC_NE, l_group)
+    for k in 0..6
+        a.vmovups_rm(8 + k, at(RSP, 768 + 32 * k))
+    a.alu_ri("add", RSP, 976)
+    for r in [15, 14, 13, 12, RBP, RBX]
+        a.pop(r)
+    a.vzeroupper()
+    a.ret()
