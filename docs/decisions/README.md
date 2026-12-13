@@ -2,7 +2,7 @@
 
 Each design decision has its own file (see [ADR 0001](0001-record-decisions-as-adrs.md)).
 New ADRs copy [0000-template.md](0000-template.md) and take the next free number.
-ADRs are never deleted. Replaced decisions are marked `Superseded by 1577`.
+ADRs are never deleted. Replaced decisions are marked `Superseded by NNNN`.
 
 Status legend: **Accepted** is decided; the spec and code may still be catching up (see [status.md](../status.md)). **Proposed** is not decided or not built: *planned, not implemented* means the direction is chosen but no code exists, so do not read it as shipped behaviour. **Deferred**: direction chosen, not built, not in 0.1.0. **Superseded** and **Rejected** are kept for history.
 

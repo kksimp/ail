@@ -130,7 +130,7 @@ its documentation is complete.
 | Add or change normative language behavior | Edit `docs/spec/` using rule IDs (see `docs/spec/README.md`) and cite the ADR that justifies it |
 | Introduce a new term | Add it to `docs/glossary.md` |
 | Finish a roadmap item or change its scope | Update `docs/roadmap.md` and `docs/status.md` |
-| Supersede a decision | Never delete the old ADR. Set its status to `Superseded by 1577` and link both ways |
+| Supersede a decision | Never delete the old ADR. Set its status to `Superseded by NNNN` and link both ways |
 
 Style:
 - Use plain Markdown, with no generated or site-specific syntax (ADR 0003).
