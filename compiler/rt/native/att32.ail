@@ -1,4 +1,4 @@
-## `out.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, scale, cap, win)` (type.bytes.65): the attention of `rows`
+## `out.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, scale, cap)` (type.bytes.65): the attention of `rows`
 ## query rows over a half-precision cache in blocks of 16 positions, in single precision with fused multiply-adds. One
 ## assembled kernel, `rt.vec_att32`, does the whole call on x86-64 (AVX2 and FMA) and on ARM64 (NEON); the AIL body of
 ## `att32_def` is its definition, bit for bit, and runs where `hd` is not a multiple of 16 (or above 512).
@@ -9,14 +9,12 @@
 ##   `k = scale / cap` (in `float`) rounded, and `c = cap` rounded.
 ## - a score is `d * k`, `d` the dot of the query row and a key (each half widened exactly), each number fused in order
 ##   from 0.0 (`fma32`), so the kernels run a block's 16 keys in vector lanes with no sums across lanes; with a soft cap
-##   it is then `c * tanh32(d * k)` (`att32_tanh`). Positions a row does not reach are minus infinity: row `r` reaches
-##   `lo..c` of its count `c`, `lo = max(0, c - win)` with a window (`win` above 0), else 0.
+##   it is then `c * tanh32(d * k)` (`att32_tanh`). Positions a row does not reach are minus infinity.
 ## - the softmax runs block by block (an online softmax): `m` the row's largest score so far; when a block's largest
 ##   is above it, the row's sum `l` and outputs `o` are multiplied by `exp32(m - m')` and `m = m'`; the block's weights
 ##   are `e = exp32(s - m)` (std.gpu.26's `exp32`, its operations one by one), their sum by a tree (`att32_tree`), added
 ##   to `l`.
-## - a row skips a block where it reaches no position; in the others each output is fused in position order,
-##   `o = fma32(e[t], v[t], o)` for the block's positions below the row's count (a weight below `lo` is 0.0).
+## - each output is fused in position order: `o = fma32(e[t], v[t], o)` for the positions the row reaches.
 ## - at the end each output is `o / l`.
 
 ## The words of a call's block (`blk`): 0 the first query double, 8 the rows, 16 `hd`, 24 the rows' position counts
@@ -26,9 +24,8 @@
 ## position by position), 120 the rows' `m`, 128 their `l` (singles), 136 64 bytes a row (at least 128): the definition's
 ## 16 weights then 16 scores of the row it is on, the kernels' row `r` scores then weights at `64 * r` (singles), 144 the
 ## constants (`ATT32_K` entries of eight equal singles each), 152 the block's keys by feature (number `i` of position `t`
-## at `64 * i + 4 * t`, for the kernels), 160 1 with a soft cap, else 0, 168 the rows' first positions `lo` (a word
-## each, not decreasing), 176 and 184 the kernels' first and end row of the block they are on.
-ATT32_BLK := 192
+## at `64 * i + 4 * t`, for the kernels), 160 1 with a soft cap, else 0.
+ATT32_BLK := 168
 
 ## The constants of the table (`blk[144]`), entry by entry: log2(e), 0.5, ln 2 high, ln 2 low, the six coefficients of
 ## `exp32`'s polynomial, 1.0, -87.0, 127 (an integer), minus infinity, the lane numbers 0 to 7 and 8 to 15, `k`, `c`,
@@ -68,7 +65,6 @@ fn att32_check(
     step int,
     vn int,
     vb int,
-    win int,
 ) int
     if hd < 1
         or hd > 65536
@@ -79,13 +75,8 @@ fn att32_check(
         or kb < 0
         or step < 0
         or vb < 0
-        or win < 0
         return 1
-    if step > 1099511627776
-        or kb > 1099511627776
-        or vb > 1099511627776
-        or n0 > 134217728
-        or win > 134217728
+    if step > 1099511627776 or kb > 1099511627776 or vb > 1099511627776 or n0 > 134217728
         return 1
     if qb < 0 or qb > qn or rows * hd > qn - qb
         return 2
@@ -145,7 +136,6 @@ fn nn_attend_f16(
     vb int,
     scale float,
     cap float,
-    win int,
 )
     last := n0 + (rows - 1) / grp
     code := att32_bytes_check(ks, vs, hd, last, kb, step, vb)
@@ -159,10 +149,8 @@ fn nn_attend_f16(
     store64(blk + 8, rows)
     store64(blk + 16, hd)
     cnt := load64(blk + 24)
-    lo := load64(blk + 168)
     for r in 0..rows
         store64(cnt + 8 * r, n0 + r / grp)
-        store64(lo + 8 * r, if win > 0 then (n0 + r / grp - win).max(0) else 0)
     store64(blk + 32, load64(list_addr(ks) + 16))
     store64(blk + 40, kb)
     store64(blk + 48, step)
@@ -197,7 +185,6 @@ fn att32_block(rows int, hd int) int
         + 64 * rows.max(2)
         + 32 * ATT32_K
         + 8 * rows
-        + 8 * rows
         + 64
     blk := alloc(size, KIND_ATOMIC)
     mut at := (blk + ATT32_BLK + 31) / 32 * 32
@@ -220,7 +207,6 @@ fn att32_block(rows int, hd int) int
     store64(blk + 128, at)
     at += 4 * rows
     store64(blk + 24, (at + 7) / 8 * 8)
-    store64(blk + 168, load64(blk + 24) + 8 * rows)
     tb := load64(blk + 144)
     ks := att32_consts()
     for k in 0..ks.len()
@@ -332,7 +318,6 @@ fn att32_def(blk int)
         st32(ms + 4 * r, 0.0 - fm_inf())
         st32(ls + 4 * r, 0.0)
     last := load64(cnt + 8 * (rows - 1))
-    lo := load64(blk + 168)
     for j in 0..load64(blk + 72)
         kp := load64(load64(blk + 32) + 8 * j) + 16 + load64(blk + 40)
         vp := load64(load64(blk + 56) + 8 * j) + 16 + load64(blk + 64)
@@ -349,8 +334,7 @@ fn att32_def(blk int)
                 )
         for r in 0..rows
             c := (load64(cnt + 8 * r) - 16 * j).min(16)
-            f := load64(lo + 8 * r) - 16 * j
-            if c > 0 and f < 16
+            if c > 0
                 att32_row(
                     qs + 4 * r * hd,
                     os + 4 * r * hd,
@@ -361,7 +345,6 @@ fn att32_def(blk int)
                     ep,
                     tb,
                     hd,
-                    f,
                     c,
                     scale,
                     cap,
@@ -371,7 +354,7 @@ fn att32_def(blk int)
         for i in 0..hd
             storef(load64(blk + 80) + 8 * (r * hd + i), r32(ld32(os + 4 * (r * hd + i)) / l))
 
-## One row against one block whose positions `f..c` it reaches: scores, the online softmax, the outputs.
+## One row against one block whose first `c` positions it reaches: scores, the online softmax, the outputs.
 fn att32_row(
     qp int,
     op int,
@@ -382,7 +365,6 @@ fn att32_row(
     ep int,
     tb int,
     hd int,
-    f int,
     c int,
     scale float,
     cap float,
@@ -391,7 +373,7 @@ fn att32_row(
     mut mb := 0.0 - fm_inf()
     for t in 0..16
         mut s := 0.0 - fm_inf()
-        if t < c and t >= f
+        if t < c
             s = r32(att32_dot(qp, kf + 4 * t * hd, hd) * scale)
             if cap != 0.0
                 s = r32(cap * att32_tanh(s, tb))

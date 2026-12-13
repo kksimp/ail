@@ -1,11 +1,11 @@
-# 1591. attend_f16: scores with keys across lanes, a soft cap and a sliding window
+# 1591. attend_f16: scores with keys across lanes, and a soft cap
 
 - **Status:** Accepted (number provisional)
 - **Date:** 2026-12-13
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** Standard library (bytes), model runners
 - **Spec rules:** type.bytes.65
-- **Amends:** [ADR 1564](1564-attend-f16-single-precision.md) (the order of a score's dot product; a 13th and a 14th argument)
+- **Amends:** [ADR 1564](1564-attend-f16-single-precision.md) (the order of a score's dot product; a 13th argument)
 
 ## Context
 
@@ -13,9 +13,7 @@
 reduction per position. llama.cpp's CPU tiled
 attention computes scores as a small matrix product with the keys transposed, keys in the lanes, no reductions.
 Models with an attention soft cap (Gemma 2: `cap * tanh(s / cap)`) could not use `attend_f16` at all and fell back to
-the exact `float` path (11.5% of a Gemma 2 2B prompt on cloud x86). Sliding-window layers (Gemma 2 and 3, Mistral-style
-models) could not use it either: Gemma 3 1B's 4,730-token prompt spent 24 of 49.5 s in the exact path's windowed
-attention.
+the exact `float` path (11.5% of a Gemma 2 2B prompt on cloud x86).
 
 ## Decision
 
@@ -24,11 +22,6 @@ attention.
   query number a fused multiply-add: the same bits as the in-order definition, and no horizontal sums.
 - A 13th argument `cap`: 0.0 is no cap; otherwise a score is `cap * tanh32(dot * (scale / cap))`, `tanh32` built from
   `exp32` (std.gpu.26), so it has the same bits on every target and the definition.
-- A 14th argument `win`: 0 is no window; otherwise row `r` reaches positions `max(0, c - win)..c` of its count `c`.
-  Both bounds do not decrease from row to row, so the rows that reach a block are one run: the kernels find it once a
-  block, skip a block no row reaches (its keys and values are not widened), and mask a row's scores below its first
-  position as they mask them past its count. Weights below the first position are 0.0, so the outputs' fused order
-  over the block is unchanged.
 
 ## Options considered
 
@@ -48,6 +41,6 @@ attention.
 
 ## Consequences
 
-- tests/native/run/att32.ail checks capped, uncapped and windowed cases; x86-64, x86-64 with `AIL_VNNI=0` and ARM64 under qemu
+- tests/native/run/att32.ail checks capped and uncapped cases; x86-64, x86-64 with `AIL_VNNI=0` and ARM64 under qemu
   give the same digest.
-- Callers add `, 0.0, 0` for no cap and no window.
+- Callers add `, 0.0` for no cap.
