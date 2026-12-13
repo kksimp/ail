@@ -2135,8 +2135,8 @@ fn main()
 a `List[float]`. `sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)` pushes `rep * n` numbers after the elements `sc`
 has: those of query head `j` (`q[qb + j * hd..][..hd]`, `j < rep`) come before those of head `j + 1`, and number `t` of
 head `j` is `q[qb + j * hd..][..hd].dot_f16_le(kc[kb + t * step..][..2 * hd]) * scale` (`type.bytes.22`), so the same bits
-as that expression, each key widened once for two heads. `sc.scores_bf16(...)` takes the same arguments with the keys
-bfloat16 numbers: number `t` of head `j` is `q[qb + j * hd..][..hd].dot_bf16_le(kc[kb + t * step..][..2 * hd]) * scale`
+as that expression, each key widened once for two heads. `sc.scores_bf16(q, qb, rep, kc, kb, step, hd, n, scale)`
+takes the same arguments with the keys bfloat16 numbers: number `t` of head `j` is `q[qb + j * hd..][..hd].dot_bf16_le(kc[kb + t * step..][..2 * hd]) * scale`
 (`type.bytes.64`), the same bits as that expression. `ys.softmax_rows(w)` replaces each row of `w` elements by
 `exp(x - top) / total`, `top` the largest element of the row (a NaN skipped) and `total` the sum of the `exp` terms in
 element order: the softmax of `std.tensor.24` on each row. `out.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)` with
@@ -2442,6 +2442,8 @@ fn main()
     mut ys := List[float]()
     ys.rows_tq2_0(bytes.from_list(w), x.block_i8(256), [1.0], [0.0], 1, 0, 1)
     print(ys)                            # 0.5 * 384: [192.0]
+```
+
 **type.bytes.73** — *(experimental)*
 `ys.rows_iq2_xxs`, `rows_iq2_xs` and `rows_iq2_s` push
 GGUF IQ2 rows' products, read in place. `ys.rows_iq2_xxs(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_iq2_xs` and
@@ -2460,15 +2462,18 @@ a super-block and token at `block * k + token` (`k = sx.len() / nb`), and `(r1 -
 than 2^27 floats trap. *(ADR 1573)*
 
 ```ail rules=type.bytes.73
+fn main()
     mut blk := List[u8]()
     blk.push_f16_le(1.0)
     for ib in 0..8
         blk.push_u32_le(0)
         blk.push_u32_le(ib << 28)
     xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    mut ys := List[float]()
     # d = 1.0, indices 0 (entry 0: eight 8s), no signs, block `ib`'s scale `ib`: weights 2 * ib + 1.
     ys.rows_iq2_xxs(bytes.from_list(blk), xt, [0.5], [], 1, 0, 1)
     print(ys)                            # 0.5 * (1 + 3 + ... + 15) * 32 * 2: [2048.0]
+```
 
 **type.bytes.74** — *(experimental)*
 `ys.rows_iq3_xxs`, `rows_iq3_s`, `rows_iq1_s` and
@@ -2485,6 +2490,7 @@ super-block, and each row adds its super-blocks in order as `acc = acc + sx * (d
 rounded on its own, so the bits are the same on every target. Shapes and traps are `type.bytes.73`'s. *(ADR 1574)*
 
 ```ail rules=type.bytes.74
+fn main()
     mut blk := List[u8]()
     blk.push_f16_le(1.0)
     for _k in 0..32
@@ -2492,6 +2498,7 @@ rounded on its own, so the bits are the same on every target. Shapes and traps a
     for _ib in 0..8
         blk.push_u16_le(1 << 12)
     xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    mut ys := List[float]()
     # IQ1_S, d = 1: entry 0 (eight -1s), s = 1, delta +1 in every block, so every `q` is -7.
     ys.rows_iq1_s(bytes.from_list(blk), xt, [0.5], [], 1, 0, 1)
     print(ys)                            # 0.5 * (1.0 / 8 * 3 * -7 * 2 * 256): [-672.0]
