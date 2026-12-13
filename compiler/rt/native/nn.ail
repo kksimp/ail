@@ -317,12 +317,14 @@ fn nn_silu_mul(g List[int], u List[int], a int, b int) List[int]
                 storef(o + 8 * k, x / (1.0 + float_exp(0.0 - x)) * loadf(q + 8 * k))
             i += m
         return out
-    t := alloc(8 * n, KIND_ATOMIC)
-    vec_scal(2, t, p, n, 0, 0, -1.0)
-    exp_in_place(t, n)
-    vec_scal(0, t, t, n, 0, 0, 1.0)
-    vec_zip(3, o, p, t, n, 0)
-    vec_zip(2, o, o, q, n, 0)
+    # x86-64: the passes `x * -1.0`, `exp`, `+ 1.0`, `p / e` and `* q` fused four at a time (`vec_silux`, silux.ail), the
+    # same operations with no scratch list; an element the kernel leaves (`|x| >= 700`, NaN, the tail) by them alone.
+    mut i := 0
+    while i < n
+        i += vec_silux(o + 8 * i, p + 8 * i, q + 8 * i, n - i)
+        if i < n
+            silux_one(o + 8 * i, p + 8 * i, q + 8 * i)
+            i += 1
     out
 
 fn nn_trap(code int, name str, head str, tail str)
