@@ -673,7 +673,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [0643](0643-inlined-callees-keep-their-frame.md) | A check inlined from a callee keeps the callee's frame and the call that was inlined *(delegated)* | Accepted | 2026-10-21 |
 | [0644](0644-native-trap-stack-always-on.md) | The trap stack is always built, with no flag: cost measured *(delegated)* | Accepted | 2026-10-21 |
 | [0845](0845-vectorization-order-and-idioms.md) | Vectorization order: idioms first, a runtime fill and copy on both ISAs, `break` loops under a bit-identical rule *(delegated)* | Accepted | 2026-10-21 |
-| [0842](0842-mac-first-gate.md) | Gate on the designer's Mac with `tools/gate/mac-gate.sh`; no Linux VM *(designer)* | Accepted | 2026-10-22 |
+| [0842](0842-mac-first-gate.md) | Gate on the designer's Mac with `tools/gate/mac-gate.sh`; no Linux VM *(designer)* | Accepted (amended by 1577) | 2026-10-22 |
 | [0846](0846-native-proc-start-and-macos-proc.md) | Native `proc.start` with streams fed by a poll through the channels' `source` word; `std.proc` on macOS by libSystem `fork` *(delegated)* | Accepted | 2026-10-21 |
 | [0855](0855-retire-the-rust-bootstrap.md) | Retire the Rust bootstrap: `ail` is a native AIL program, seeded from private release binaries with a committed SHA-256 *(designer; detail delegated)* | Accepted | 2026-10-22 |
 | [0852](0852-native-tls-one-suite-first.md) | Native TLS 1.3 offers ChaCha20-Poly1305 first and lands in checked slices; verification ships with the handshake *(delegated)* | Accepted | 2026-10-22 |
@@ -1343,3 +1343,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1574](1574-rows-iq3-iq1.md) | IQ3_XXS, IQ3_S, IQ1_S and IQ1_M rows: `rows_iq3_*` and `rows_iq1_*` on the IQ2 kernels' shape, AVX2 and `sdot` kernels (#2583) *(delegated)* | Accepted | 2026-12-12 |
 | [1565](1565-format-spec-g.md) | Format specification `g`: `.N` significant digits, fixed or exponent form, exponent written as `e` writes it (`e6`, not `e+06`) *(delegated)* | Accepted | 2026-12-12 |
 | [1576](1576-os-memory.md) | `os.memory()`: the machine's physical memory in bytes *(delegated)* | Accepted | 2026-12-13 |
+| [1577](1577-short-mac-final-gate.md) | The Mac runs a short final gate (`mac-gate.sh --final`, `tools/gate/mac-final.txt`) after the full suites are green on the same head on Linux and Windows; tags still run the full Mac gate *(designer)* | Accepted | 2026-12-13 |
