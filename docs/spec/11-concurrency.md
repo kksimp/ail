@@ -995,7 +995,11 @@ is still running or the previous one ended within the last 500 microseconds (the
 with fewer cores than workers, the last one, sleep at once); a look that saw a task another worker
 then took starts another look. A new task wakes a sleeping worker only when the queue holds more
 tasks than workers are looking at it, and a look that saw a task counts as looking until that worker
-takes the queue's lock. An idle program sleeps at once and uses no processor time.
+takes the queue's lock. An idle program sleeps at once and uses no processor time. With the
+environment variable `AIL_POOL` set to `step`, both looks last 3 milliseconds and a worker looks
+within 3 milliseconds of the end of a region, giving its core to any thread waiting for it once in
+256 looks: a program that runs regions with short serial work between them, such as one step of a
+model, then finds its workers awake (*ADR 1596*).
 A region reads no clock on the way in, and a spinning thread reads it once in 256 looks. This changes how long a region takes and nothing else: the chunks, their order
 and the results are those of `conc.par.8` and `conc.par.11`. A trap in a chunk the main thread ran
 is reported after the chunks before it ended, so it is still the trap of the first failing
