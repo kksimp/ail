@@ -87,6 +87,11 @@ fn vec_iq3_tab() int
     0
 
 ## Whether the assembled kernels run: x86-64 (AVX2 is the baseline), ARM64 with `sdot`; `AIL_ROWS4=0` turns them off.
+## x86-64: the token takes (`vec_riq2_take*`) are kernels there only.
+fn riq3_x64() bool
+    t := target()
+    t == 0 or t == 3
+
 fn riq3_fast() bool
     t := target()
     rows4_on() and vec_riq3_ok() == 1 and (t == 0 or t == 3 or arm_dp())
@@ -94,7 +99,7 @@ fn riq3_fast() bool
 ## The control words of a call: 0 the weights of the first row, 8 the activations (plane `p` at `+ p * blk[48]`), 16 the
 ## rows, 24 `nb`, 32 `sx` (one double a super-block), 40 the doubles out (one a row, in order), 48 the columns
 ## (`256 * nb`), 56 the bytes of a row, 64 the codebook table (`rt.vec_iq3_tab`), 72 the sign and scale table
-## (`rt.vec_iq2_tab`).
+## (`rt.vec_iq2_tab`), 88 the sixteen-token kernels' 512-byte tile.
 RIQ3_BLK := 128
 
 ## `ys.rows_iq3_*` and `ys.rows_iq1_*` (lowered by compiler/mir/lower_iq3.ail after `rows_iq3_check`): `span` is
@@ -126,7 +131,7 @@ fn rows_iq3(
     wa := str_addr(w) + 16 + wo + r0 * rb
     xa := str_addr(xt) + 16
     sa := load64(list_addr(sx) + 16)
-    need := RIQ3_BLK + (if k == 1 then 0 else 8 * cols + 64 * nb + 64 * rows)
+    need := RIQ3_BLK + (if k == 1 then 0 else 16 * cols + 384 * nb + 128 * rows + 640)
     mut blk := rows_scratch(need)
     if blk == 0
         blk = alloc_raw(need, KIND_ATOMIC)
@@ -146,17 +151,20 @@ fn rows_iq3(
     # group past 0) so nothing is read past `xt`.
     tw := n / cols
     xs := blk + RIQ3_BLK
-    ss := xs + 8 * cols
-    os := ss + 64 * nb
+    ss := xs + 16 * cols
+    os := ss + 128 * nb
+    # The sixteen-token kernels' tile: a super-block's blocks made once (`blk[88]`, 640 + 256 * nb bytes; `riq_t16`).
+    store64(blk + 88, os + 128 * rows)
     fast := riq3_fast()
     mut t0 := 0
     while t0 < k
         left := k - t0
         g := if not fast then 1 elif left
+            >= 16 then 16 elif left
             >= 8 then 8 elif left
             >= 4 then 4 elif left
             >= 2 then 2 else 1
-        riq2_take(xa, xs, nb, tw, t0, g)
+        riq2_take_at(blk, xa, xs, nb, tw, t0, g)
         for j in 0..g
             tk := t0 + j
             for b in 0..nb
@@ -171,7 +179,7 @@ fn rows_iq3(
         t0 += g
     store64(yq, load64(yq) + rows * k)
 
-## `g` (2, 4 or 8) tokens' `rows` rows at once: activations at `xa` (super-block `b` of token `j` at
+## `g` (2, 4, 8 or 16) tokens' `rows` rows at once: activations at `xa` (super-block `b` of token `j` at
 ## `xa + 256 * (b * g + j)`), `sx` at `sp` (`g` a super-block), the `g` sums of a row stored in order at `y`.
 fn riq3_run_t(fmt int, blk int, wa int, xa int, sp int, y int, rows int, g int)
     store64(blk, wa)
@@ -186,28 +194,36 @@ fn riq3_run_t(fmt int, blk int, wa int, xa int, sp int, y int, rows int, g int)
             vec_riq3_xxs_t2(blk)
         elif g == 4
             vec_riq3_xxs_t4(blk)
-        else
+        elif g == 8
             vec_riq3_xxs_t8(blk)
+        else
+            vec_riq3_xxs_t16(blk)
     elif fmt == 1
         if g == 2
             vec_riq3_s_t2(blk)
         elif g == 4
             vec_riq3_s_t4(blk)
-        else
+        elif g == 8
             vec_riq3_s_t8(blk)
+        else
+            vec_riq3_s_t16(blk)
     elif fmt == 2
         if g == 2
             vec_riq3_1s_t2(blk)
         elif g == 4
             vec_riq3_1s_t4(blk)
-        else
+        elif g == 8
             vec_riq3_1s_t8(blk)
+        else
+            vec_riq3_1s_t16(blk)
     elif g == 2
         vec_riq3_1m_t2(blk)
     elif g == 4
         vec_riq3_1m_t4(blk)
-    else
+    elif g == 8
         vec_riq3_1m_t8(blk)
+    else
+        vec_riq3_1m_t16(blk)
 
 ## One token's `rows` rows from raw addresses: weights `wa`, activations `xa` (`planes` planes), `sx` at `sp`, doubles out
 ## at `y`.
@@ -271,6 +287,9 @@ fn vec_riq3_xxs_t4(blk int)
 fn vec_riq3_xxs_t8(blk int)
     riq3_tdef(blk, 0, 8)
 
+fn vec_riq3_xxs_t16(blk int)
+    riq3_tdef(blk, 0, 16)
+
 fn vec_riq3_s_t2(blk int)
     riq3_tdef(blk, 1, 2)
 
@@ -279,6 +298,9 @@ fn vec_riq3_s_t4(blk int)
 
 fn vec_riq3_s_t8(blk int)
     riq3_tdef(blk, 1, 8)
+
+fn vec_riq3_s_t16(blk int)
+    riq3_tdef(blk, 1, 16)
 
 fn vec_riq3_1s_t2(blk int)
     riq3_tdef(blk, 2, 2)
@@ -289,6 +311,9 @@ fn vec_riq3_1s_t4(blk int)
 fn vec_riq3_1s_t8(blk int)
     riq3_tdef(blk, 2, 8)
 
+fn vec_riq3_1s_t16(blk int)
+    riq3_tdef(blk, 2, 16)
+
 fn vec_riq3_1m_t2(blk int)
     riq3_tdef(blk, 3, 2)
 
@@ -297,6 +322,9 @@ fn vec_riq3_1m_t4(blk int)
 
 fn vec_riq3_1m_t8(blk int)
     riq3_tdef(blk, 3, 8)
+
+fn vec_riq3_1m_t16(blk int)
+    riq3_tdef(blk, 3, 16)
 
 ## The definition of the tokens form: `g` tokens' one plane each (super-block `b` of token `j` at
 ## `blk[8] + 256 * (b * g + j)`, its `sx` at `blk[32] + 8 * (b * g + j)`), each token's row folded as `riq3_def` folds

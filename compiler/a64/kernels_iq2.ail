@@ -14,8 +14,11 @@
 ## accumulators, v7 the scales, d3 the row's sum, d6 0.125. v8 to v15 are not used (they are the caller's).
 use codegen
 
+## The token takes (`vec_riq2_take*`) are x86-64 kernels only; here they keep their definitions (never called:
+## `riq3_x64`).
 pub fn is_iq2_kernel(name str) bool
-    name == "rt.vec_iq2_tab" or name.starts_with("rt.vec_riq2_")
+    name == "rt.vec_iq2_tab"
+        or (name.starts_with("rt.vec_riq2_") and not name.starts_with("rt.vec_riq2_take"))
 
 pub fn gen_iq2_kernel(mut a Asm, name str)
     if name == "rt.vec_riq2_ok"
@@ -35,7 +38,8 @@ pub fn gen_iq2_kernel(mut a Asm, name str)
         or name.ends_with("_t3")
         or name.ends_with("_t4")
         or name.ends_with("_t8")
-        tw := if name.ends_with("_t2") then 2 elif name.ends_with("_t3") then 3 elif name.ends_with("_t4") then 4 else 8
+        or name.ends_with("_t16")
+        tw := if name.ends_with("_t2") then 2 elif name.ends_with("_t3") then 3 elif name.ends_with("_t4") then 4 elif name.ends_with("_t8") then 8 else 16
         riq2_kernel_t(mut a, fmt, tw)
         return
     riq2_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
@@ -189,6 +193,8 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
     a.alu_ri("add", 13, 8, if fmt == 2 then codegen.IQ2_TAB_SIGN else codegen.IQ2_TAB_KSIGN)
     a.mov_ri(10, 4593671619917905920)
     a.fmov_dx(6, 10)
+    if tw == 16
+        a.ldr(16, 0, 88)
     row := a.label()
     sb := a.label()
     a.bind(row)
@@ -200,24 +206,67 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
         a.str_d(3, 7, 8 * t)
     a.bind(sb)
     a.lprfm(1, 1024, 0)
-    for t in 0..tw
-        a.vzero(IQ2_TOK_ACC[t])
-    for ib in 0..8
-        iq2_block(mut a, fmt, ib)
+    if tw == 16
+        # Sixteen tokens: the super-block's eight blocks made once into the tile at x16 (v16, v17, v7 a block), then
+        # two passes of eight tokens over it, each folded as eight tokens fold (x5 and x7 moved on by eight doubles for
+        # the second).
+        for ib in 0..8
+            iq2_block(mut a, fmt, ib)
+            a.str_q(16, 16, 48 * ib)
+            a.str_q(17, 16, 48 * ib + 16)
+            a.str_q(7, 16, 48 * ib + 32)
+        for h in 0..2
+            for t in 0..8
+                a.vzero(IQ2_TOK_ACC[t])
+            for ib in 0..8
+                a.ldr_q(16, 16, 48 * ib)
+                a.ldr_q(17, 16, 48 * ib + 16)
+                a.ldr_q(7, 16, 48 * ib + 32)
+                for t in 0..8
+                    iq2_dot(mut a, fmt, t, 256 * (8 * h + t) + 32 * ib)
+            if h == 1
+                a.alu_ri("add", 5, 5, 64)
+                a.alu_ri("add", 7, 7, 64)
+            iq2_fold_t(mut a, 8)
+            if h == 1
+                a.alu_ri("sub", 5, 5, 64)
+                a.alu_ri("sub", 7, 7, 64)
+    else
         for t in 0..tw
-            acc := IQ2_TOK_ACC[t]
-            a.ldr_q(20, 2, 256 * t + 32 * ib)
-            a.ldr_q(21, 2, 256 * t + 32 * ib + 16)
-            a.vzero(26)
-            a.lsdot(26, 16, 20)
-            if fmt == 0
-                a.lsdot(26, 17, 21)
-                a.vmla_elem(acc, 26, 7, 0)
-            else
-                a.vzero(27)
-                a.lsdot(27, 17, 21)
-                a.vmla_elem(acc, 26, 7, 0)
-                a.vmla_elem(acc, 27, 7, 1)
+            a.vzero(IQ2_TOK_ACC[t])
+        for ib in 0..8
+            iq2_block(mut a, fmt, ib)
+            for t in 0..tw
+                iq2_dot(mut a, fmt, t, 256 * t + 32 * ib)
+        iq2_fold_t(mut a, tw)
+    a.alu_ri("add", 1, 1, 66 + 8 * fmt)
+    a.alu_ri("add", 2, 2, 256 * tw)
+    a.alu_ri("add", 5, 5, 8 * tw)
+    a.alu_ri("sub", 4, 4, 1)
+    a.cbnz(4, sb)
+    a.alu_ri("add", 7, 7, 8 * tw)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, row)
+    a.ret()
+
+## Token `t`'s activations at `x2 + disp` against the block (v16, v17, scales in v7) into its accumulator.
+fn iq2_dot(mut a Asm, fmt int, t int, disp int)
+    acc := IQ2_TOK_ACC[t]
+    a.ldr_q(20, 2, disp)
+    a.ldr_q(21, 2, disp + 16)
+    a.vzero(26)
+    a.lsdot(26, 16, 20)
+    if fmt == 0
+        a.lsdot(26, 17, 21)
+        a.vmla_elem(acc, 26, 7, 0)
+    else
+        a.vzero(27)
+        a.lsdot(27, 17, 21)
+        a.vmla_elem(acc, 26, 7, 0)
+        a.vmla_elem(acc, 27, 7, 1)
+
+## The fold of `tw` tokens' accumulators into their row sums at x7 (`sx` at x5).
+fn iq2_fold_t(mut a Asm, tw int)
     for t in 0..tw
         acc := IQ2_TOK_ACC[t]
         a.vsaddlv4s(acc, acc)
@@ -233,12 +282,3 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
         a.ldr_d(3, 7, 8 * t)
         a.fop("fadd", 3, 3, 1)
         a.str_d(3, 7, 8 * t)
-    a.alu_ri("add", 1, 1, 66 + 8 * fmt)
-    a.alu_ri("add", 2, 2, 256 * tw)
-    a.alu_ri("add", 5, 5, 8 * tw)
-    a.alu_ri("sub", 4, 4, 1)
-    a.cbnz(4, sb)
-    a.alu_ri("add", 7, 7, 8 * tw)
-    a.alu_ri("sub", 6, 6, 1)
-    a.cbnz(6, row)
-    a.ret()

@@ -21,6 +21,9 @@ pub fn gen_iq2_kernel(mut a Asm, name str)
     if name == "rt.vec_riq2_ok"
         rows4_yes(mut a)
         return
+    if name == "rt.vec_riq2_take8" or name == "rt.vec_riq2_take16"
+        riq2_take_kernel(mut a, if name == "rt.vec_riq2_take8" then 8 else 16)
+        return
     if name == "rt.vec_iq2_tab"
         data := a.label()
         a.lea_label(RAX, data)
@@ -34,13 +37,65 @@ pub fn gen_iq2_kernel(mut a Asm, name str)
         or name.ends_with("_t3")
         or name.ends_with("_t4")
         or name.ends_with("_t8")
+        or name.ends_with("_t16")
         riq2_kernel_t(
             mut a,
             fmt,
-            if name.ends_with("_t2") then 2 elif name.ends_with("_t3") then 3 elif name.ends_with("_t4") then 4 else 8,
+            if name.ends_with("_t2") then 2 elif name.ends_with("_t3") then 3 elif name.ends_with("_t4") then 4 elif name.ends_with("_t8") then 8 else 16,
         )
         return
     riq2_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
+
+## `rt.vec_riq2_take{8,16}` (definition `riq2_take`): `g` (8 or 16) tokens out of the lanes into the tokens form. The
+## words: `blk[96]` the lanes `xa`, `[104]` the scratch `xs`, `[112]` the lanes' token count `tw`, `[120]` the first token
+## `t0`, `[24]` `nb`. Chunk `h` (8 bytes of each token) has the tokens' low 4-byte groups at `xa + 4 * (2 * h * tw + t)`
+## and their high ones `4 * tw` on; eight tokens' halves are interleaved (`vpunpckldq`, `vpunpckhdq`) into their 8-byte
+## chunks and stored at `xs + 256 * ((h / 32) * g + j) + 8 * (h % 32)`, all `g` tokens' reads within the lanes.
+fn riq2_take_kernel(mut a Asm, g int)
+    a.mov_rm(R8, at(RDI, 96))
+    a.mov_rm(R9, at(RDI, 104))
+    a.mov_rm(R11, at(RDI, 112))
+    a.mov_rm(RDX, at(RDI, 120))
+    a.lea(R8, at_index(R8, RDX, 4, 0))
+    a.shift_ri("shl", R11, 2)
+    a.mov_rm(R10, at(RDI, 24))
+    a.shift_ri("shl", R10, 5)
+    a.alu_rr("xor", RAX, RAX)
+    top := a.label()
+    same := a.label()
+    a.bind(top)
+    for u in 0..g / 8
+        a.vmovdqu_rm(1, 0, at(R8, 32 * u))
+        a.vmovdqu_rm(1, 1, at_index(R8, R11, 1, 32 * u))
+        a.vpunpckldq(1, 2, 0, 1)
+        a.vpunpckhdq(1, 3, 0, 1)
+        for half in 0..2
+            if half == 1
+                a.vextracti128_hi(2, 2)
+                a.vextracti128_hi(3, 3)
+            j := 8 * u + 4 * half
+            a.vmovsd_mr(at(R9, 256 * j), 2)
+            a.iq2_vmovhpd_mr(at(R9, 256 * (j + 1)), 2)
+            a.vmovsd_mr(at(R9, 256 * (j + 2)), 3)
+            a.iq2_vmovhpd_mr(at(R9, 256 * (j + 3)), 3)
+    a.lea(R8, at_index(R8, R11, 2, 0))
+    a.alu_ri("add", R9, 8)
+    a.alu_ri("add", RAX, 1)
+    a.alu_ri("cmp", RAX, 32)
+    a.jcc(CC_NE, same)
+    a.alu_rr("xor", RAX, RAX)
+    a.alu_ri("add", R9, 256 * g - 256)
+    a.bind(same)
+    a.alu_ri("sub", R10, 1)
+    a.jcc(CC_NE, top)
+    a.vzeroupper()
+    a.ret()
+
+## `vmovhpd [m], xmm`: the high 8 bytes of xmm`src`.
+fn Asm.iq2_vmovhpd_mr(mut self, m Mem, src int)
+    self.vex_prefix_l(1, 1, 0, src, index_of(m), base_of(m), 0, 0)
+    self.byte(23)
+    self.modrm_mem(src, m, 0)
 
 ## `vpinsrq xmm, a, [m], imm`.
 fn Asm.iq2_vpinsrq_m(mut self, dst int, a int, m Mem, imm int)
@@ -191,7 +246,7 @@ fn riq2_kernel(mut a Asm, fmt int, planes int)
 fn iq2_tok(t int, disp int) Mem
     at(RCX, 256 * t + disp)
 
-## `rt.vec_riq2_{xxs,xs,s}_t{2,3,4,8}` (definition `riq2_tdef`): one plane of `tw` (2, 3, 4 or 8) tokens against the same rows,
+## `rt.vec_riq2_{xxs,xs,s}_t{2,3,4,8,16}` (definition `riq2_tdef`): one plane of `tw` (2, 3, 4, 8 or 16) tokens against the same rows,
 ## each super-block's codebook entries, signs and scales gathered once (`iq2_block`) for all of them. Token `t`'s 256
 ## activations of a super-block are at `rcx + 256 * t` (a super-block's tokens side by side), its `sx` at
 ## `r13 + 8 * t` (`tw` doubles a super-block), its integer sum in ymm`8 + t` and its row sum in xmm`12 + t` (at
@@ -199,6 +254,9 @@ fn iq2_tok(t int, disp int) Mem
 ## the one-token kernel folds (`acc = acc + (d * 0.125 * v) * sx`, each operation rounded, 0.125 by rdx into xmm5):
 ## each token's numbers are the one-token kernel's. The `tw` sums of a row are stored in order at rbx.
 fn riq2_kernel_t(mut a Asm, fmt int, tw int)
+    if tw == 16
+        riq_t16(mut a, true, fmt)
+        return
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
     a.mov_rm(RSI, at(RDI, 0))
@@ -215,7 +273,7 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
         a.vpxor(1, 12, 12, 12)
     else
         for t in 0..tw
-            if tw == 8
+            if tw >= 8
                 a.mov_mi(at(RBX, 8 * t), 0)
             else
                 a.vpxor(0, 12 + t, 12 + t, 12 + t)
@@ -226,15 +284,10 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
     for ib in 0..8
         iq2_block(mut a, fmt, ib)
         for t in 0..tw
-            a.vmovdqu_rm(1, 4, iq2_tok(t, 32 * ib))
-            a.vpabsb_r(1, 5, 4)
-            a.vpsignb(1, 6, 0, 4)
-            a.vpmaddubsw(1, 5, 5, 6)
-            a.vpmaddwd(1, 5, 5, 3)
-            a.vpaddd(1, 8 + t, 8 + t, 5)
+            iq3_dot(mut a, t, 256 * t + 32 * ib)
     if tw == 4 or tw == 8
         iq2_fold_wide(mut a, tw)
-    else
+    elif tw < 4
         for t in 0..tw
             iq2_hsum(mut a, 8 + t, RAX)
             a.vpxor(0, 7, 7, 7)
