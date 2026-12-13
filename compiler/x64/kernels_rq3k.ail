@@ -21,7 +21,8 @@ RQ3S_C := 1984
 RQ3S_STAGE := 2112
 RQ3S_W2 := 2144
 RQ3S_S2 := 2400
-RQ3S_FRAME := 2464
+RQ3S_SN2 := 2464
+RQ3S_FRAME := 2496
 
 fn is_rq3k_kernel(name str) bool
     name == "rt.vec_rq3k"
@@ -117,22 +118,27 @@ fn rq3s_group(mut a Asm, l int, nch int, tw int, g int)
 ## `4 * scale` as words at rsp + `RQ6S_SN + 2 g`, and `isum` started at `sum(scale * -4 * sum(x))` by `vpmaddwd` of two
 ## groups' `4 * scale` against their `-sum(x)` words (`RQ6S_XW`, `rq3s_xw`).
 fn rq3s_scales_a2(mut a Asm, l int, nch int)
-    rq3k_unpack(mut a, RQ3S_C, RQ3S_STAGE)
+    rq3s_scales_a2_at(mut a, l, nch, R10, RQ6S_SW, RQ6S_SN, 6)
+
+## `rq3s_scales_a2` for the super-block at `base`: the scale words to rsp + `sw` and rsp + `sn`, `isum` in ymm`is` (and
+## the next register for a second chunk).
+fn rq3s_scales_a2_at(mut a Asm, l int, nch int, base int, sw int, sn int, is int)
+    rq3k_unpack_at(mut a, base, RQ3S_C, RQ3S_STAGE)
     for i in 0..2
         a.vint_rm(0, 2, 32, 0, 0, at(RSP, RQ3S_STAGE + 8 * i))
         a.vint_rr(0, 1, 97, 1, 0, 0)
-        a.vmovups_mr128(at(RSP, RQ6S_SW + 32 * i), 1)
+        a.vmovups_mr128(at(RSP, sw + 32 * i), 1)
         a.vint_rr(0, 1, 105, 1, 0, 0)
-        a.vmovups_mr128(at(RSP, RQ6S_SW + 32 * i + 16), 1)
+        a.vmovups_mr128(at(RSP, sw + 32 * i + 16), 1)
         a.vpsllw_i(0, 0, 0, 2)
-        a.vmovups_mr128(at(RSP, RQ6S_SN + 16 * i), 0)
+        a.vmovups_mr128(at(RSP, sn + 16 * i), 0)
     for tc in 0..nch
-        a.vpxor(l, 6 + tc, 6 + tc, 6 + tc)
+        a.vpxor(l, is + tc, is + tc, is + tc)
     for p in 0..8
-        a.vpbroadcastd_m(l, 5, at(RSP, RQ6S_SN + 4 * p))
+        a.vpbroadcastd_m(l, 5, at(RSP, sn + 4 * p))
         for tc in 0..nch
             a.vpmaddwd_m(l, 0, 5, at(RSP, RQ6S_XW + 64 * p + 32 * tc))
-            a.vpaddd(l, 6 + tc, 6 + tc, 0)
+            a.vpaddd(l, is + tc, is + tc, 0)
 
 ## `RQ6S_XW` from the groups' `-4 * sum(x)` at rsp + 256, once a super-block (as `rq6s_xw`): `-sum(x)` (`vpsrad` by 2,
 ## exact) of groups `2 p` and `2 p + 1` as the low and high word of each token's doubleword.
@@ -256,14 +262,17 @@ fn rq3k_body(mut a Asm, l int, nch int, tw int, sbs bool)
     a.mov_rm(R11, at(RDI, 48))
     a.mov_rm(R8, at(RDI, 16))
     done := a.label()
-    if sbs and not a.novnni
+    if sbs
         # Two rows a pass while two are left, then the last one, if any, on its own.
         pair := a.label()
         one := a.label()
         a.bind(pair)
         a.alu_ri("cmp", R8, 2)
         a.jcc(CC_L, one)
-        rq3s_pair(mut a, l, nch, tw)
+        if a.novnni
+            rq3s_pair_a2(mut a, l, nch, tw)
+        else
+            rq3s_pair(mut a, l, nch, tw)
         a.alu_rm("add", R10, at(RSP, 1280))
         a.alu_rm("add", R10, at(RSP, 1280))
         a.alu_ri("add", R11, 16 * tw)
@@ -346,6 +355,43 @@ fn rq3s_pair(mut a Asm, l int, nch int, tw int)
             for tc in 0..nch
                 a.vpmaddwd(l, 7, 2 * r + tc, 6)
                 a.vpaddd(l, 8 + 2 * r + tc, 8 + 2 * r + tc, 7)
+    rq3s_fold_mem(mut a, l, nch, tw, R10, 8, 0)
+    rq3s_fold_mem(mut a, l, nch, tw, RCX, 10, 8 * tw)
+
+## `rt.vec_rq3s` without VNNI, two rows a pass (as `rq3s_pair`): the second row's weights at rsp + `RQ3S_W2`, its scale
+## words at `RQ3S_S2` (taking the VNNI form's doublewords' place) and `RQ3S_SN2`. Each pair of activation registers (ymm0,
+## ymm1) is loaded once for both rows' `vpmaddubsw` (weights ymm2, ymm3 and ymm4, ymm5; a word sum is at most
+## 2 * 2 * 7 * 128 in magnitude, exact), `vpmaddwd` by the row's scale words (ymm6, ymm7) into `isum` (ymm8 to ymm11). The
+## products take ymm12 and ymm13, so the words of 1 and the 4 bytes are put back after.
+fn rq3s_pair_a2(mut a Asm, l int, nch int, tw int)
+    a.mov_rr(RCX, R10)
+    a.alu_rm("add", RCX, at(RSP, 1280))
+    rq3k_row_at(mut a, R10, 0)
+    rq3k_row_at(mut a, RCX, RQ3S_W2)
+    rq3s_scales_a2_at(mut a, l, nch, R10, RQ6S_SW, RQ6S_SN, 8)
+    rq3s_scales_a2_at(mut a, l, nch, RCX, RQ3S_S2, RQ3S_SN2, 10)
+    for g in 0..16
+        a.vpbroadcastd_m(l, 6, at(RSP, RQ6S_SW + 4 * g))
+        a.vpbroadcastd_m(l, 7, at(RSP, RQ3S_S2 + 4 * g))
+        for kp in 0..2
+            k := 4 * g + 2 * kp
+            a.vpbroadcastd_m(l, 2, at(RSP, 4 * k))
+            a.vpbroadcastd_m(l, 3, at(RSP, 4 * (k + 1)))
+            a.vpbroadcastd_m(l, 4, at(RSP, RQ3S_W2 + 4 * k))
+            a.vpbroadcastd_m(l, 5, at(RSP, RQ3S_W2 + 4 * (k + 1)))
+            for tc in 0..nch
+                a.vmovdqu_rm(l, 0, at(RSI, k * tw * 4 + 32 * tc))
+                a.vmovdqu_rm(l, 1, at(RSI, (k + 1) * tw * 4 + 32 * tc))
+                for r in 0..2
+                    a.vpmaddubsw(l, 12, 2 + 2 * r, 0)
+                    a.vpmaddubsw(l, 13, 3 + 2 * r, 1)
+                    a.vpaddw(l, 12, 12, 13)
+                    a.vpmaddwd(l, 12, 12, 6 + r)
+                    a.vpaddd(l, 8 + 2 * r + tc, 8 + 2 * r + tc, 12)
+    a.mov_ri(RAX, 281479271743489)
+    a.vmovq_xr(12, RAX)
+    a.vpbroadcastq(12, 12)
+    a.vmovdqa_rr(1, 13, 15)
     rq3s_fold_mem(mut a, l, nch, tw, R10, 8, 0)
     rq3s_fold_mem(mut a, l, nch, tw, RCX, 10, 8 * tw)
 
