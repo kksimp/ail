@@ -28,6 +28,11 @@ to stay in the second level of the cache (more than `S32_HEADS`, 1.5 MiB, of hea
 once a slice and the partial sums go on from slice to slice, the same sums as one pass. `s32_def` in
 compiler/rt/native/nn32.ail is the definition and runs when `hd` is not a multiple of 16.
 
+One to three heads (a token of decode, or a few) go one head at a time against the keys as they are
+(`rt.vec_s32h`): each key widened exactly as it is loaded, six keys at a time on x86-64 and four on ARM64, the same
+partial sums and tree, so the same numbers. With so few heads widening keys into a buffer first would cost a second
+pass over them for little reuse; with four heads or more the shared widening costs less. `s32h_def` is its definition.
+
 ## Options considered
 
 ### Option A — a single-precision form of `scores_f16` with `attend_f16`'s dot (chosen)
@@ -47,5 +52,6 @@ compiler/rt/native/nn32.ail is the definition and runs when `hd` is not a multip
 - ail-llm's `--act 8` prompt passes use it for F16 and BF16 weights: cloud x86-64 VM, 4 threads, 402-token prompt,
   Qwen2.5 1.5B F16 35.7 -> 55-63 tokens a second, BF16 34.1 -> 51-56 (llama.cpp AVX2 84-92 and 83.5); 1 thread F16
   12.4 -> 19.6 (llama.cpp 23.5).
+- One head (x86-64 cloud VM, 1 thread, F16 rows from memory): 30 GB/s of keys against 13 for `scores_f16`.
 - The kernels keep ymm8 to ymm13 (x86-64) and d8 to d15 (ARM64, through kernels_save.ail).
-- tests/native/run/nn_scores32.ail checks 364 calls (several chunks of keys and blocks of heads among them) against a reference in AIL, natively and for ARM64 under qemu.
+- tests/native/run/nn_scores32.ail checks 402 calls (several chunks of keys and blocks of heads, and one to three heads, among them) against a reference in AIL, natively and for ARM64 under qemu.

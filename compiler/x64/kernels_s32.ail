@@ -17,7 +17,7 @@
 use codegen
 
 pub fn is_s32_kernel(name str) bool
-    name == "rt.vec_s32x4"
+    name == "rt.vec_s32x4" or name == "rt.vec_s32h"
 
 ## Bytes of a row of singles a chunk holds.
 S32_CHUNK_BYTES := 1024
@@ -116,3 +116,92 @@ pub fn gen_s32_kernel(mut a Asm)
         a.pop(r)
     a.vzeroupper()
     a.ret()
+
+## `rt.vec_s32h(blk)` (type.bytes.77): one head against `count` keys as they are, half precision or bfloat16 (`bf`),
+## each number a single-precision score times `scale` stored as a double. The AIL body of `s32h_def`
+## (compiler/rt/native/nn32.ail) is the definition, which this equals bit for bit: six keys at a time (then one), each
+## key's 16 partials in two accumulators as `vec_s32x4`'s (numbers `16 i + l` and `16 i + 8 + l`, `l < 8`), its
+## sixteen numbers of a step widened exactly as they are loaded (`vcvtph2ps`, or `vpmovzxwd` and `vpslld` 16) and
+## fused in (`vfmadd231ps`); then the tree of `vec_s32x4`. rdi = blk, r8 the head, r12 r13 r14 r9 r10 r11 the keys, rcx
+## the bytes from one key to the next, rdx the bytes of `body` in the keys, r15 the position there (the head's at twice
+## it), rax the keys left, rsi the outputs. ymm0 to ymm11 the accumulators (key `b` in ymm`2 b` and ymm`2 b + 1`),
+## ymm12 and ymm13 the head's sixteen singles, ymm14 and ymm15 a key's. The callee-saved ymm8 to ymm13 are kept at
+## [rsp].
+pub fn gen_s32h_kernel(mut a Asm)
+    for r in [RBX, RBP, 12, 13, 14, 15]
+        a.push(r)
+    a.alu_ri("sub", RSP, 192)
+    for k in 0..6
+        a.vmovups_mr(at(RSP, 32 * k), 8 + k)
+    a.mov_rm(R8, at(RDI, 0))
+    a.mov_rm(12, at(RDI, 8))
+    a.mov_rm(RCX, at(RDI, 16))
+    a.mov_rm(RAX, at(RDI, 24))
+    a.mov_rm(RDX, at(RDI, 32))
+    a.alu_rr("add", RDX, RDX)
+    a.mov_rm(RSI, at(RDI, 40))
+    l_bf := a.label()
+    l_end := a.label()
+    a.mov_rm(RBX, at(RDI, 56))
+    a.test_ri(RBX, 1)
+    a.jcc(CC_NE, l_bf)
+    s32h_keys(mut a, false, l_end)
+    a.bind(l_bf)
+    s32h_keys(mut a, true, l_end)
+    a.bind(l_end)
+    for k in 0..6
+        a.vmovups_rm(8 + k, at(RSP, 32 * k))
+    a.alu_ri("add", RSP, 192)
+    for r in [15, 14, 13, 12, RBP, RBX]
+        a.pop(r)
+    a.vzeroupper()
+    a.ret()
+
+## The keys of `vec_s32h`, six at a time while six are left, then one at a time; then a jump to `l_end`.
+fn s32h_keys(mut a Asm, bf bool, l_end int)
+    keys := [12, 13, 14, R9, R10, R11]
+    for nk in [6, 1]
+        l_top := a.label()
+        l_done := a.label()
+        a.bind(l_top)
+        a.alu_ri("cmp", RAX, nk)
+        a.jcc(CC_L, l_done)
+        for b in 1..nk
+            a.lea(keys[b], at_index(keys[b - 1], RCX, 1, 0))
+        for k in 0..2 * nk
+            a.vpd_rrr(87, k, k, k)
+        a.alu_rr("xor", 15, 15)
+        l_in := a.label()
+        a.bind(l_in)
+        a.vmovups_rm(12, at_index(R8, 15, 2, 0))
+        a.vmovups_rm(13, at_index(R8, 15, 2, 32))
+        for b in 0..nk
+            for h in 0..2
+                m := at_index(keys[b], 15, 1, 16 * h)
+                if bf
+                    a.vpmovzxwd_m(1, 14 + h, m)
+                    a.vpslld_i(1, 14 + h, 14 + h, 16)
+                else
+                    a.vex256_rm(1, 2, 19, 14 + h, 0, m)
+                fma_rrr(mut a, 2 * b + h, 12 + h, 14 + h)
+        a.alu_ri("add", 15, 32)
+        a.alu_rr("cmp", 15, RDX)
+        a.jcc(CC_B, l_in)
+        for b in 0..nk
+            k := 2 * b
+            a.vex256_rr(0, 1, 88, k, k, k + 1)
+            a.vextractf128_hi(14, k)
+            a.vex_rr(0, 1, 0, 88, k, k, 14)
+            a.vex_rr(0, 1, 0, 18, 14, 14, k)
+            a.vex_rr(0, 1, 0, 88, k, k, 14)
+            a.vex_rr(2, 1, 0, 22, 14, 0, k)
+            a.vss_rrr("fadd", k, k, 14)
+            a.vex_rm(2, 1, 0, 89, k, k, at(RDI, 48), 0)
+            a.vcvtss2sd(k, k, k)
+            a.vmovsd_mr(at(RSI, 8 * b), k)
+        a.alu_ri("add", RSI, 8 * nk)
+        a.lea(12, at_index(keys[nk - 1], RCX, 1, 0))
+        a.alu_ri("sub", RAX, nk)
+        a.jmp(l_top)
+        a.bind(l_done)
+    a.jmp(l_end)

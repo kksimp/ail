@@ -22,6 +22,14 @@ S32_HEADS := 1638400
 ## about as often as the numbers.
 S32_SLICE_MIN := 256
 
+## Heads a call takes one at a time against the keys as they are (`s32_one`): with four heads or more, widening each
+## key once for four heads costs less than widening it in the kernel once for each.
+S32_ONE_MAX := 3
+
+## Bytes of keys `s32_one` takes at a time for two or three heads, so the second and third head read them from the
+## second level of the cache.
+S32_ONE_KEYS := 262144
+
 ## `sc.scores32_f16(...)` (`bf` 0) and `sc.scores32_bf16(...)` (`bf` 1), after `nn_scores_check`.
 fn nn_scores32(
     sc List[int],
@@ -45,6 +53,11 @@ fn nn_scores32(
         return
     qd := load64(list_addr(q) + 16) + 8 * qb
     kd := kc + kb
+    # One to three heads (one token, or a few, against weight rows): each head on its own against the keys as they
+    # are (`vec_s32h`).
+    if rep <= S32_ONE_MAX
+        s32_one(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf)
+        return
     # Rows too wide for all the heads to stay in the second level of the cache go in slices (`s32_slices`).
     ks := S32_HEADS / (4 * rep) / 16 * 16
     if hd % 16 == 0 and ks >= S32_SLICE_MIN and ks < hd
@@ -264,3 +277,65 @@ fn s32_def(blk int, hd int)
                     for e in body..hd
                         s = fma32(loadf32(qa + 4 * e), loadf32(w + 4 * e), s)
                     storef(load64(blk + 64 + 8 * a) + 8 * (3 * g + b), f32_round(s * sc32))
+
+## One to three heads (`rep`) against `n` keys: each head rounded to singles, then against the keys as they are, a
+## chunk of `S32_ONE_KEYS` bytes at a time (all of them for one head), with `vec_s32h`; its definition when `hd` is not
+## a whole number of 16s.
+fn s32_one(out int, qd int, rep int, kd int, step int, hd int, n int, scale float, bf int)
+    hb := (4 * rep * hd + 15) / 16 * 16
+    qs := s32_scratch(hb + 128)
+    blk := qs + hb
+    vec_narrow(qs, qd, rep * hd)
+    ck := if rep == 1 then n else (S32_ONE_KEYS / (2 * hd).max(1)).max(6)
+    store64(blk + 16, step)
+    store64(blk + 32, hd / 16 * 16)
+    storef32(blk + 48, scale)
+    store64(blk + 56, bf)
+    mut t0 := 0
+    while t0 < n
+        cnt := (n - t0).min(ck)
+        for j in 0..rep
+            store64(blk, qs + 4 * hd * j)
+            store64(blk + 8, kd + t0 * step)
+            store64(blk + 24, cnt)
+            store64(blk + 40, out + 8 * (j * n + t0))
+            if hd % 16 == 0 and hd > 0
+                vec_s32h(blk)
+            else
+                s32h_def(blk, hd)
+        t0 += cnt
+
+## One head against `count` keys as they are (half precision, or bfloat16 with `bf` 1): block `blk` holds the head's
+## singles (word 0), the first key (1), the bytes from one key to the next (2), `count` (3), `body` (4: a multiple of
+## 16, not 0), the outputs (5: key `k`'s number the double at `out + 8 k`), `scale` as a single (the low half of word
+## 6) and `bf` (7); words 8 to 15 hold the definition's partial sums. Each key is widened exactly and its number is
+## `vec_s32x4`'s: each number `i` fused into partial `i % 16` from 0.0, `att32_tree` of the partials times `scale`,
+## rounded to a single. x86-64 and ARM64 assemble it for `hd` a whole number of 16s (`body == hd`); this body is its
+## definition.
+fn vec_s32h(blk int)
+    s32h_def(blk, load64(blk + 32))
+
+## `vec_s32h`'s definition for rows of `hd` numbers: the numbers after `body` fused in order after the tree.
+fn s32h_def(blk int, hd int)
+    qa := load64(blk)
+    step := load64(blk + 16)
+    body := load64(blk + 32)
+    sc32 := loadf32(blk + 48)
+    bf := load64(blk + 56) == 1
+    pp := blk + 64
+    for k in 0..load64(blk + 24)
+        w := load64(blk + 8) + step * k
+        for l in 0..16
+            storef32(pp + 4 * l, 0.0)
+        for i in 0..body
+            at := pp + 4 * (i % 16)
+            storef32(at, fma32(loadf32(qa + 4 * i), s32h_key(w + 2 * i, bf), loadf32(at)))
+        mut s := if body > 0 then att32_tree(pp) else 0.0
+        for e in body..hd
+            s = fma32(loadf32(qa + 4 * e), s32h_key(w + 2 * e, bf), s)
+        storef(load64(blk + 40) + 8 * k, f32_round(s * sc32))
+
+## The half-precision (or bfloat16) number at `p` widened exactly.
+fn s32h_key(p int, bf bool) float
+    h := load8(p) + 256 * load8(p + 1)
+    if bf then bytes_conv_bf16_bits(h) else bytes_conv_f16_bits(h)
