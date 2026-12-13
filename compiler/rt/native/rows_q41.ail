@@ -84,7 +84,8 @@ fn rows_q41_check(n int, xk int, sn int, cn int, nb int, rows int) int
 ## `rows_q4_1` and `rows_q5_1` (from `rows_q`, `kind` 13 or 14): rows `r0..r1` of `w` from byte `wo`, `(r1 - r0) * k` floats
 ## at the end of `ys` (room made by the caller), the token the faster index, `tw0` the lanes of `xt`. One token runs in
 ## four lanes (the other three zero) so every case takes the one-pass kernels where they are assembled; elsewhere
-## (`rq80_ok`) `rq41_def` runs. Nothing here allocates once `rows_scratch` is taken.
+## (`rq80_ok`) `rq41_def` runs; one token of four rows or more runs on the fused one-token kernels. Nothing here
+## allocates once `rows_scratch` is taken.
 fn rows_q41(
     kind int,
     ys List[float],
@@ -99,6 +100,10 @@ fn rows_q41(
     r0 int,
     r1 int,
 )
+    # One token, four rows at a time: the fused one-token kernels (`vec_rows4q8_q41`, `_q51`; rt/native/rows_qx.ail).
+    if tw0 == 1 and k == 1 and r1 - r0 >= 4 and rows4q8_ok()
+        rows_qx_one(kind, ys, w, wo, xt, sx, cx, nb, r0, r1)
+        return
     stride := if kind == 14 then 24 else 20
     tw := tw0.max(4)
     xn := if tw0 == 1 then 128 * nb else 0
