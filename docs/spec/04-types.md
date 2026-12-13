@@ -1347,12 +1347,19 @@ hex without `0x`, with a leading `-` for a negative number (as `n.to_hex()`);
 `b` does the same in binary and `{n:08b}` pads it. `e` formats a `float` as
 `d.ddde` and a decimal exponent, from the shortest digits that read back as `x`
 (`{1234.5:e}` is `1.2345e3`, `{0.00123:e}` is `1.23e-3`); `{x:.2e}` keeps two
-decimals of the mantissa, rounding those digits half up. `+` forces a sign on
+decimals of the mantissa, rounding those digits half up. `g` formats a `float`
+as C's `%g` does: `.N` is the number of significant digits (default 6, and `.0`
+is 1), rounded half to even on the exact value; the result is in fixed notation
+when the decimal exponent of the rounded value is from -4 to `N - 1` and in the
+exponent form of `e` otherwise, with the zeros at the end of the fraction (and a
+bare `.`) removed (`{0.066667:.5g}` is `0.066667`, `{1234567.0:g}` is `1.23457e6`,
+`{100.0:g}` is `100`, `{0.00001234:g}` is `1.234e-5`). Like `e`, `g` writes the
+exponent without `+` or padding (`e6`, not C's `e+06`). `+` forces a sign on
 an `int` or `float`, `,` groups the digits of its integer part
 (`{1234567:,}` is `1,234,567`), and `0` with a width pads with zeros after the
-sign (`{-5:04}` is `-005`). Using `.N` or `e` on a non-float, `x` or `b` on a
+sign (`{-5:04}` is `-005`). Using `.N`, `e` or `g` on a non-float, `x` or `b` on a
 non-int, or `+`, `,` or `0` on a non-number is a compile-time error. Width,
-fill and alignment apply to the text form of any value. *(ADR 0173, ADR 1087)*
+fill and alignment apply to the text form of any value. *(ADR 0173, ADR 1087, ADR 1565)*
 
 ```ail error=type.str.11
 n := 1
