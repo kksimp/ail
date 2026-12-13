@@ -12,6 +12,7 @@
 ## native.bce.7-9 (computed starts and steps, and index arithmetic bounded by a
 ## constant; ADR 0622). native.bce.5-6 are cited where they are tested below.
 ## native.bce.21: the tests of `bytes` reads (`AIL_OPT_OFF=bytesbce`).
+## The busy tests of `ref` cells read in a loop with no call (own.ref.7, `AIL_OPT_OFF=refbce`).
 ## native.bce.16: loops that also leave from blocks other than the header,
 ## and `xs[a + i]` with `a` fixed (`AIL_OPT_OFF=mexit` keeps the first out).
 ##
@@ -591,6 +592,44 @@ fn Guard.emit_need(mut self, nd Need, x int, idx int, hi int, hi_is_len bool)
                 room = self.emit("sub", [room, self.konst(nd.off)], Ty.Int)
             self.check(self.emit("le", [hi, room], Ty.Bool))
         _ => self.in_bounds(x, idx, none)
+
+## The cell is not in use: bit 9 of its header word is clear (own.ref.7, `Lower.deref_use`).
+fn Guard.idle(mut self, cell int)
+    hdr := self.value(Ty.Int)
+    mut ld := inst(hdr, "load", [cell])
+    ld.imm = -8
+    self.cur.push(ld)
+    bit := self.emit("band", [hdr, self.konst(512)], Ty.Int)
+    self.check(self.emit("eq", [bit, self.konst(0)], Ty.Bool))
+
+## How many times `v` is read, by instructions and block ends.
+fn uses_of(f Func, v int) int
+    mut n := 0
+    for blk in f.blocks
+        for i in blk.insts
+            for a in i.operands()
+                if a == v
+                    n += 1
+        for a in blk.term.uses()
+            if a == v
+                n += 1
+    n
+
+## The cell whose busy mark `cond`, a value block `b` computes, tests (`Lower.deref_use`: `hdr & 512 == 0` with `hdr`
+## the header word), else none.
+fn busy_test(f Func, defs List[Def], cond int, b int) int?
+    if defs[cond].block != b
+        return none
+    eq := inst_of(f, defs, cond)?
+    if eq.op != "eq" or (const_of(f, defs, eq.arg(1)) else -1) != 0
+        return none
+    bit := inst_of(f, defs, eq.arg(0))?
+    if bit.op != "band" or (const_of(f, defs, bit.arg(1)) else -1) != 512
+        return none
+    hdr := inst_of(f, defs, bit.arg(0))?
+    if hdr.op != "load" or hdr.imm != -8 or not f.vals[hdr.arg(0)].is_ref()
+        return none
+    hdr.arg(0)
 
 ## A value's range from the loops around it, when the loops are counted from
 ## and to constants (or values with such ranges): `ok` says whether it is known.
@@ -1189,6 +1228,36 @@ fn version(
             for b in lp.blocks
                 if byte_drop.contains(b) and f.blocks[b].term.targets[1] == fail
                     byte_drop.add(lows[fail])
+    # A read through a `ref` cell made before the loop tests the cell's busy mark (own.ref.7) on every pass. Only a
+    # call sets the mark (a `push` doesn't), so in a loop with none the guard tests it once and the copy jumps past the test, which keeps
+    # the copy's body one block for the lanes (native.bce.1, kksimp/ail#2592).
+    mut idle := List[int]()
+    mut busy_dead := Set[int]()
+    if not opt_off("refbce")
+        mut calls := false
+        for b in lp.blocks
+            for i in f.blocks[b].insts
+                if (i.op == "call" and not is_push(i)) or i.op == "icall"
+                    calls = true
+        for b in lp.blocks
+            if calls
+                break
+            t := f.blocks[b].term
+            if t.kind != "branch" or inl[t.targets[1]] or f.blocks[t.targets[1]].term.kind != "unreachable"
+                continue
+            cell := busy_test(f, defs, t.cond, b) else continue
+            if inl[defs[cell].block]
+                continue
+            if not idle.contains(cell)
+                idle.push(cell)
+            byte_drop.add(b)
+            # The test's own values go too when nothing else reads them.
+            bit := (inst_of(f, defs, t.cond) else continue).arg(0)
+            hdr := (inst_of(f, defs, bit) else continue).arg(0)
+            if uses_of(f, t.cond) == 1 and uses_of(f, bit) == 1 and uses_of(f, hdr) == 1
+                busy_dead.add(t.cond)
+                busy_dead.add(bit)
+                busy_dead.add(hdr)
     # `xs[y]` and `xs[y + k]` with `y` fixed here but bounded by the counted loops around
     # it: one test of the highest index per list, with the arithmetic bounds'
     # (native.bce.10).
@@ -1206,7 +1275,7 @@ fn version(
         needs.push(Need(kind: "const", x: x, arg: reach[x], off: 0, mul: 0))
     # Worth the guard on the operands: two checks, or one in a loop that is
     # versioned anyway.
-    versioned := needs.len() > 0 or hoists.len() > 0 or roomy.len() > 0
+    versioned := needs.len() > 0 or hoists.len() > 0 or roomy.len() > 0 or idle.len() > 0
     # Sites the needs above already make safe don't need the operand tests.
     mut more_sites := 0
     for key in pr.sites
@@ -1293,6 +1362,8 @@ fn version(
         gd.in_bounds(y, ci, cst(f, defs, hoists[h].c))
         d := gd.emit("get", [y, ci], f.vals[hoists[h].dst])
         hoists[h].fresh = d
+    for cell in idle
+        gd.idle(cell)
     if use_ranges
         if pr.limited.len() > 8
             return none
@@ -1540,7 +1611,7 @@ fn version(
         mut insts := List[Inst]()
         for k in 0..blk.insts.len()
             i := blk.insts[k]
-            if i.dst >= 0 and hidx.contains(i.dst)
+            if i.dst >= 0 and (hidx.contains(i.dst) or busy_dead.contains(i.dst))
                 continue
             if i.op == "bounds" and relax.contains("{b}:{k}") and flat_checks.contains("{b}:{k}")
                 continue

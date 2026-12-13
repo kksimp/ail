@@ -24,8 +24,29 @@ pub fn hoist_loads(f Func) Func
             or g.blocks[lp.pre].term.kind != "jump"
             or g.blocks[lp.pre].term.targets[0] != lp.header
             continue
+        licm_copies(mut g, defs, lp)
         licm_loop(mut g, defs, lp)
     g
+
+## A `copy` in the loop of a value defined before it (or of such a copy) moves to the preheader: it only renames the
+## value, so the reads through it see a value fixed for the loop (a list read through a `ref` cell's field,
+## kksimp/ail#2592).
+fn licm_copies(mut g Func, defs List[Def], lp LoopInfo)
+    mut out := Set[int]()
+    mut lifted := List[Inst]()
+    for b in lp.blocks
+        mut keep := List[Inst]()
+        for i in g.blocks[b].insts
+            if i.op == "copy"
+                and i.dst >= 0
+                and i.argc() == 1
+                and (out.contains(i.arg(0)) or (defs[i.arg(0)].block >= 0 and not lp.member[defs[i.arg(0)].block]))
+                lifted.push(i)
+                out.add(i.dst)
+            else
+                keep.push(i)
+        g.blocks[b].insts = keep
+    g.blocks[lp.pre].insts.extend(lifted)
 
 fn licm_loop(mut g Func, defs List[Def], lp LoopInfo)
     # What the loop writes: everything (`wipes`), or fields at these offsets.
