@@ -1,11 +1,11 @@
 ## `rt.vec_rq4k(blk)` on x86-64 (type.bytes.33): `rows_q4_k` for 4, 8 or 16 tokens in lanes with one plane, the block sums
 ## and the fold in one pass (definition `vec_rq4k` in compiler/rt/native/rows_q4kf.ail, words of `blk` there). The sums are
 ## those of `rt.vec_mq4k` (compiler/x64/kernels_mq4k.ail), made the same way: `rt.vec_rq4k` and `rt.vec_rq4k_dz` take the
-## AVX-VNNI body (`mq4k_dp_body`'s sums, `vpdpbusd`, `vpmulld` by the scales), `rt.vec_rq4k_a2` (x86-64 without VNNI,
+## AVX-VNNI body (`mq4k_dp_body`'s sums, `vpdpbusd`, `vpmulld` by the scales, the mins by `vpdpwssd`), `rt.vec_rq4k_a2` (x86-64 without VNNI,
 ## `Asm.novnni`) the AVX2 one (`mq4k_body`'s: `vpmaddubsw`, eight column groups added in words, `vpmaddwd` by the scale as
 ## a pair of words). Each row's super-block is first unpacked to bytes in the frame (`rq4k_unpack`), so a column group is a
-## `vpbroadcastd` from memory with no `vpand` or `vpsrlw` of its own, and the AVX2 form makes `summs` two sub-blocks a
-## `vpmaddwd` (`RQ4K_XS2`). In place of storing the 64-bit `sumi` and `summs`, the row's exact doublewords become doubles
+## `vpbroadcastd` from memory with no `vpand` or `vpsrlw` of its own, and both forms make `summs` two sub-blocks a
+## `vpmaddwd` or `vpdpwssd` (`RQ4K_XS2`). In place of storing the 64-bit `sumi` and `summs`, the row's exact doublewords become doubles
 ## (`vcvtdq2pd`), `d` and `dmin` are widened from half precision (exact), and per four tokens
 ## `acc = acc + sx * (d * sumi - dmin * summs)` runs as one `vmulpd`, `vsubpd` or `vaddpd` at a time on the row's sums in
 ## `out`, super-block after super-block. So each lane has the bits of the definition and of the two-pass path.
@@ -20,7 +20,7 @@ use codegen
 RQ4K_W := 640
 RQ4K_FRAME := 1152
 
-## The AVX2 form's `summs` two sub-blocks a `vpmaddwd`: at `RQ4K_XS2 + 64 p + 32 tc` each token's activation sums of
+## `summs` two sub-blocks a `vpmaddwd` (AVX2) or `vpdpwssd` (VNNI): at `RQ4K_XS2 + 64 p + 32 tc` each token's activation sums of
 ## sub-blocks `2 p` (low word) and `2 p + 1` (high word), made once a super-block (`rq4k_xs2`); at `RQ4K_MP + 4 p` the row's
 ## mins of the same sub-blocks as two words (`rq4k_scales_a2`). A sub-block's sum of 32 `i8` is within -4096 to 4064, so it
 ## is a word, and `vpmaddwd` gives `min_2p * xs_2p + min_2p+1 * xs_2p+1` exactly.
@@ -95,6 +95,35 @@ fn rq4k_xsums(mut a Asm, l int, nch int, tw int)
             a.vmovdqu_mr(l, at(RSP, 64 + 64 * j + 32 * tc), 0)
     if a.novnni
         rq4k_xs2(mut a, l, nch)
+    else
+        rq4k_xs2_dp(mut a, l, nch)
+
+## `RQ4K_XS2` from the doubleword sums at rsp + 64 (VNNI): each sum is within a word, so the even sub-block's low word and
+## the odd one's moved to the high word (`vpslld`) are joined (`vpblendw`).
+fn rq4k_xs2_dp(mut a Asm, l int, nch int)
+    for p in 0..4
+        for tc in 0..nch
+            a.vmovdqu_rm(l, 0, at(RSP, 64 + 64 * (2 * p) + 32 * tc))
+            a.vmovdqu_rm(l, 1, at(RSP, 64 + 64 * (2 * p + 1) + 32 * tc))
+            a.vpslld_i(l, 1, 1, 16)
+            a.vpblendw(l, 0, 0, 1, 170)
+            a.vmovdqu_mr(l, at(RSP, RQ4K_XS2 + 64 * p + 32 * tc), 0)
+
+## The scales of `mq4k_dp_scales` at rsp + 0 (doublewords) and the eight mins as words at rsp + `RQ4K_MP` (`vpmovzxbw`),
+## for the VNNI form (uses rax, rcx, r9, xmm6).
+fn rq4k_scales_dp(mut a Asm)
+    a.mov32_rm(R9, at(R10, 4))
+    a.mov32_rm(RCX, at(R10, 12))
+    mq4k_unpack(mut a, R9, RCX, false)
+    a.mov_mr(at(RSP, 616), RAX)
+    a.vint_rm(1, 2, 49, 6, 0, at(RSP, 616))
+    a.vmovdqu_mr(1, at(RSP, 0), 6)
+    a.mov32_rm(R9, at(R10, 8))
+    a.mov32_rm(RCX, at(R10, 12))
+    mq4k_unpack(mut a, R9, RCX, true)
+    a.mov_mr(at(RSP, 616), RAX)
+    a.vint_rm(0, 2, 48, 6, 0, at(RSP, 616))
+    a.vmovups_mr128(at(RSP, RQ4K_MP), 6)
 
 ## `RQ4K_XS2` from the word sums at rsp + 64: each sub-block's sum a doubleword (`vpmaddwd` by words of 1, made in ymm12
 ## from the one bytes), the odd sub-block's moved to the high word (`vpslld`) and the two joined (`vpblendw`).
@@ -169,12 +198,18 @@ fn rq4k_pair(mut a Asm, l int, nch int, tw int, c int)
     for h in 0..2
         j := 2 * c + h
         a.vpbroadcastd_m(l, 12, at(RSP, 4 * j))
-        a.vpbroadcastd_m(l, 13, at(RSP, 32 + 4 * j))
         for tc in 0..nch
             a.vpmulld(l, 7, 4 * h + tc, 12)
             a.vpaddd(l, 8 + tc, 8 + tc, 7)
-            a.vpmulld_m(l, 7, 13, at(RSP, 64 + 64 * j + 32 * tc))
+    # `summs` of the pair: the two mins (words) against the joined activation sums, `vpdpwssd` (`vpmaddwd` and `vpaddd`
+    # in the `_dz` form: AVX512-VNNI has no VEX `vpdpwssd`), in place of a `vpmulld` a sub-block.
+    a.vpbroadcastd_m(l, 13, at(RSP, RQ4K_MP + 4 * c))
+    for tc in 0..nch
+        if a.evex
+            a.vpmaddwd_m(l, 7, 13, at(RSP, RQ4K_XS2 + 64 * c + 32 * tc))
             a.vpaddd(l, 10 + tc, 10 + tc, 7)
+        else
+            a.vpdpwssd_m(l, 10 + tc, 13, at(RSP, RQ4K_XS2 + 64 * c + 32 * tc))
 
 ## The half-precision number at `m` as a double in every lane of ymm `dst` (exact: half to single to double).
 fn rq4k_half(mut a Asm, dst int, m Mem)
@@ -224,7 +259,7 @@ fn rq4k_body(mut a Asm, l int, nch int, tw int)
     if a.novnni
         rq4k_scales_a2(mut a)
     else
-        mq4k_dp_scales(mut a)
+        rq4k_scales_dp(mut a)
     rq4k_unpack(mut a)
     for tc in 0..nch
         a.vpd_rrr(87, 8 + tc, 8 + tc, 8 + tc)
