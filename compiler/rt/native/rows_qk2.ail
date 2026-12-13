@@ -27,9 +27,6 @@ fn rows_qk2(
     r0 int,
     r1 int,
 )
-    if not q6 and r1 - r0 >= 4 and vec_rows4q2_ok() == 1
-        rows_q4k2(ys, w, wo, xt, sx, nb, r0, r1)
-        return
     k := 2
     rows := r1 - r0
     cols := 256 * nb
@@ -99,11 +96,23 @@ fn rows_qk2(
 fn vec_rows4q2_ok() int
     0
 
-## `rows_qk2` for Q4_K with both tokens in one pass of `rt.vec_rows4q_2` over each group of four rows: both tokens'
-## columns copied out of the lanes one after the other, their scales likewise, their rows at `row` and `rows + row` of the
-## scratch, then put at `row * 2 + token` at the end of `ys`.
-fn rows_q4k2(ys List[float], w str, wo int, xt str, sx List[float], nb int, r0 int, r1 int)
-    k := 2
+## Whether `rows_q4k_few` takes `k` Q4_K tokens of one plane for `rows` rows: two where `rows_qk2` does, three where the
+## two-token kernel is assembled and there is a group of four rows.
+fn rows_q4k_few_ok(k int, rows int) bool
+    rows_qk2_ok(k) or (k == 3 and rows >= 4 and rows_qk2_ok(2) and vec_rows4q2_ok() == 1)
+
+## Two or three Q4_K tokens of one plane (`rows_q4k_few_ok`): tokens 0 and 1 in one pass of `rt.vec_rows4q_2` where it is
+## assembled, token 2 by `rt.vec_rows4q_1`; else two tokens by `rows_qk2`.
+fn rows_q4k_few(ys List[float], w str, wo int, xt str, sx List[float], nb int, k int, r0 int, r1 int)
+    if r1 - r0 >= 4 and vec_rows4q2_ok() == 1
+        rows_q4k2(ys, w, wo, xt, sx, nb, k, r0, r1)
+    else
+        rows_qk2(false, ys, w, wo, xt, sx, [], nb, r0, r1)
+
+## `k` (2 or 3) Q4_K tokens with tokens 0 and 1 in one pass of `rt.vec_rows4q_2` over each group of four rows and token 2
+## in one of `rt.vec_rows4q_1`: the tokens' columns copied out of the lanes one after the other, their scales likewise,
+## token `t`'s rows at `t * rows + row` of the scratch, then put at `row * k + token` at the end of `ys`.
+fn rows_q4k2(ys List[float], w str, wo int, xt str, sx List[float], nb int, k int, r0 int, r1 int)
     rows := r1 - r0
     cols := 256 * nb
     rb := 144 * nb
@@ -123,7 +132,7 @@ fn rows_q4k2(ys List[float], w str, wo int, xt str, sx List[float], nb int, r0 i
     blk := base
     # Column `c` of token `t` is byte `c % 4` of lane `t` of column group `c / 4`; with two lanes, groups `g` and `g + 1`
     # are 16 bytes, token 0's halves at 0 and 8, token 1's at 4 and 12.
-    if tw == 2
+    if tw == 2 and k == 2
         lo := 4294967295
         for g in 0..cols / 8
             a := load64(xa + 16 * g)
@@ -154,6 +163,13 @@ fn rows_q4k2(ys List[float], w str, wo int, xt str, sx List[float], nb int, r0 i
     store64(blk + 64, base + ko)
     store64(blk + 80, 8 * rows)
     vec_rows4q_2(blk)
+    if k == 3
+        store64(blk, str_addr(w) + 16 + wo + r0 * rb)
+        store64(blk + 8, base + xo + 2 * cols)
+        store64(blk + 16, quads)
+        store64(blk + 32, base + so + 16 * nb)
+        store64(blk + 40, base + yo + 16 * rows)
+        vec_rows4q_1(blk)
     done := 4 * quads
     if done < rows
         for t in 0..k
