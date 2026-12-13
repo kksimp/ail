@@ -1,0 +1,42 @@
+# std.net.12: a closed connection leaves the table of sockets, so a server that takes
+# connection after connection keeps only the open ones; its slot is used again, and the old
+# handle stays closed (it never reaches the socket that took its slot).
+use std.gc
+
+fn serve(c net.Conn)
+    line := c.read_line() else
+        c.close()
+        return
+    c.write("{line else ""}\n") else return
+    c.close()
+
+fn accept_loop(l net.Listener)
+    g := TaskGroup()
+    while true
+        c := l.accept() else break
+        g.add(spawn serve(c))
+    g.wait_all() else return
+
+fn main() ! net.NetError | Trapped
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":")[1].to_int()) else 0
+    a := spawn accept_loop(l)
+    mut ok := 0
+    for _ in 0..20000
+        c := net.connect("127.0.0.1", port)?
+        c.write("hi\n")?
+        if (c.read_line()? else "") == "hi"
+            ok += 1
+        c.close()
+    # Kept, 40000 connections with 16 KiB buffers would be 640 MiB.
+    print("answers: {ok}, released: {(gc.stats().get("live_bytes") else -1) < 64 * 1024 * 1024}")
+    old := net.connect("127.0.0.1", port)?
+    old.close()
+    fresh := net.connect("127.0.0.1", port)?
+    old.write("stale\n") else err
+        print("old handle: {err.kind}")
+    fresh.write("new\n")?
+    print("fresh: {fresh.read_line()? else ""}")
+    fresh.close()
+    l.close()
+    a.wait()?

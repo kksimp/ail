@@ -17,8 +17,12 @@
 ## Linux x86-64, Linux ARM64 and macOS ARM64 (`target()` 0, 1, 2). The system
 ## calls are behind the `net_sys_*` functions.
 
-# Global slot 40: the table of socket objects (a list of pointers).
+# Global slot 40: the table of socket objects (a list of pointers). Entry 0 is a block of
+# three words: the lock that serialises changes, the list of free slots, and the count of
+# handles made. A handle is its slot plus that count times 2^32, so a closed socket's slot is
+# used again while an old handle to it finds nothing (`net_obj`).
 NET_TAB := 40
+NET_SLOT_MASK := 4294967295
 
 # Global slot 41: the pool of idle HTTP connections (net_http.ail, std.net.19).
 NET_POOL := 41
@@ -399,32 +403,66 @@ fn net_add(fd int, kind int, peer str, addr str) int
     store64(o + NET_POLLER, 0)
     store64(o + NET_TLS_CFG, 0)
     store64(o + NET_H2, 0)
-    # The table is shared by every thread: entry 0 holds the lock word that
-    # serialises additions.
+    # The table is shared by every thread (entry 0, above).
     mut t := load64(global(NET_TAB))
     if t == 0
         xs := list_new(8)
-        # `alloc_raw` reuses freed blocks without clearing them: zero the lock.
-        lw := alloc_raw(8, KIND_BYTES)
-        store64(lw, 0)
+        # `alloc` clears the block: the lock is free, no slot is, no handle was made.
+        lw := alloc(24, KIND_ENV)
+        store_wb_put(lw + 8, list_addr(list_new(8)))
         list_push(xs, lw)
         atomic_cas(global(NET_TAB), 0, list_addr(xs))
         t = load64(global(NET_TAB))
-    lk := load64(load64(t + 16))
-    lock(lk)
-    list_push(list_at(t), o)
-    n := load64(t) - 1
-    store64(o + NET_HANDLE, n)
-    unlock(lk)
-    n
+    lw := load64(load64(t + 16))
+    lock(lw)
+    free := load64(lw + 8)
+    mut slot := 0
+    if load64(free) > 0
+        slot = load64(load64(free + 16) + 8 * (load64(free) - 1))
+        store64(free, load64(free) - 1)
+        store_wb_put(load64(t + 16) + 8 * slot, o)
+    else
+        list_push(list_at(t), o)
+        slot = load64(t) - 1
+    made := load64(lw + 16) + 1
+    store64(lw + 16, made)
+    h := slot + made.bit_and(2147483647).shl(32)
+    store64(o + NET_HANDLE, h)
+    unlock(lw)
+    h
+
+## The socket object in slot `i` of the table while it is open, else 0 (a scan of the table,
+## and a readiness set's tag, which is the slot).
+fn net_slot_obj(i int) int
+    t := load64(global(NET_TAB))
+    if t == 0 or i < 1 or i >= load64(t)
+        return 0
+    o := load64(load64(t + 16) + 8 * i)
+    if o == 0 or load64(o + NET_FD) < 0
+        return 0
+    o
+
+## Take closed socket object `o` out of the table: its slot is free for the next socket, and
+## the object, its buffer and its TLS state go with the last reference to them. A server
+## that takes connection after connection would otherwise keep every one it ever had.
+fn net_forget(o int)
+    t := load64(global(NET_TAB))
+    h := load64(o + NET_HANDLE)
+    slot := h.bit_and(NET_SLOT_MASK)
+    if t == 0 or slot < 1
+        return
+    lw := load64(load64(t + 16))
+    lock(lw)
+    at := load64(t + 16) + 8 * slot
+    if slot < load64(t) and load64(at) == o
+        store_wb_put(at, 0)
+        list_push(list_at(load64(lw + 8)), slot)
+    unlock(lw)
 
 ## The socket object of a handle, or 0 when it is closed or not a handle.
 fn net_obj(h int) int
-    t := load64(global(NET_TAB))
-    if t == 0 or h < 1 or h >= load64(t)
-        return 0
-    o := load64(load64(t + 16) + 8 * h)
-    if o == 0 or load64(o + NET_FD) < 0
+    o := net_slot_obj(h.bit_and(NET_SLOT_MASK))
+    if o == 0 or load64(o + NET_HANDLE) != h
         return 0
     o
 
@@ -857,6 +895,7 @@ fn net_close(h int)
         ep := load64(o + NET_POLLER)
         if ep > 0 and atomic_cas(o + NET_POLLER, ep, -1) == ep
             rdy_close(ep)
+        net_forget(o)
 
 ## Wait, up to about 200 ms, until no task is parked on `fd` (`park_fd_waited`): each was
 ## woken by its shutdown and resumes on its own worker.

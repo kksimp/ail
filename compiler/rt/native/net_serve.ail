@@ -138,6 +138,7 @@ fn serve_end(o int)
     net_sys_shutdown(fd)
     net_sys_close(fd)
     store64(o + NET_FD, -1)
+    net_forget(o)
 
 ## Answer a connection the server is dropping: best effort, then close.
 fn serve_refuse(o int, status int, message str)
@@ -503,7 +504,7 @@ fn serve_idle_drop(h int, all bool)
     if t == 0
         return
     for i in 1..load64(t)
-        o := net_obj(i)
+        o := net_slot_obj(i)
         if o != 0 and load64(o + NET_KIND) == NET_CONN and load64(o + NET_STREAM) == h
             if all or (load64(o + NET_FLAGS).bit_and(SERVE_PENDING) == 0 and not serve_ready(o))
                 if atomic_cas(o + NET_STREAM, h, 0) == h
@@ -519,7 +520,7 @@ fn serve_idle_scan(h int, out int)
         return
     now := time_mono_ms()
     for i in 1..load64(t)
-        o := net_obj(i)
+        o := net_slot_obj(i)
         if o != 0 and load64(o + NET_KIND) == NET_CONN and load64(o + NET_STREAM) == h
             if load64(o + NET_TIMEOUT) <= now
                 if atomic_cas(o + NET_STREAM, h, 0) == h
@@ -606,7 +607,8 @@ fn serve_arm(h int, o int)
         return
     ep := load64(so + NET_POLLER)
     if ep > 0
-        rdy_arm(ep, load64(o + NET_FD), load64(o + NET_HANDLE))
+        # The tag is the slot: a readiness set may keep only 32 bits of it.
+        rdy_arm(ep, load64(o + NET_FD), load64(o + NET_HANDLE).bit_and(NET_SLOT_MASK))
 
 ## The readiness set of server `h` (listener object `o`, descriptor `fd`),
 ## made on first use with the listener and every connection already parked
@@ -626,7 +628,7 @@ fn serve_poller(h int, o int, fd int) int
         return if ep2 > 0 then ep2 else 0
     t := load64(global(NET_TAB))
     for i in 1..load64(t)
-        co := net_obj(i)
+        co := net_slot_obj(i)
         if co != 0 and load64(co + NET_KIND) == NET_CONN and load64(co + NET_STREAM) == h
             rdy_arm(n, load64(co + NET_FD), i)
     n
@@ -634,7 +636,7 @@ fn serve_poller(h int, o int, fd int) int
 ## Read what has arrived on parked connection `c` of server `h`: the request
 ## as an exchange when it is complete, else 0 (it stays parked, or is gone).
 fn serve_idle_take(h int, c int) int
-    o := net_obj(c)
+    o := net_slot_obj(c)
     if o == 0 or atomic_cas(o + NET_STREAM, h, 0 - h) != h
         return 0
     if net_wait(load64(o + NET_FD), 1, 0) <= 0
@@ -655,7 +657,7 @@ fn serve_idle_take(h int, c int) int
         return 0
     flags := load64(o + NET_FLAGS).bit_and(-33)
     store64(o + NET_FLAGS, flags.bit_or(SERVE_PENDING))
-    req := serve_try(c, o, h)
+    req := serve_try(load64(o + NET_HANDLE), o, h)
     if req == 0
         return 0
     if req < 0
@@ -664,7 +666,8 @@ fn serve_idle_take(h int, c int) int
         return 0
     ex := obj_new(16, 4)
     store64(ex, req)
-    store64(ex + 8, c)
+    # `c` is the slot (a readiness set's tag): the exchange holds the handle.
+    store64(ex + 8, load64(o + NET_HANDLE))
     ex
 
 ## Fail `accept` with `closed`.
@@ -736,7 +739,7 @@ fn serve_accept(h int, at str) int
                         # The tags not taken were disarmed by being reported: arm them again.
                         nx := k + 1
                         for j in nx..w
-                            rj := net_obj(load64(tags + 8 * j))
+                            rj := net_slot_obj(load64(tags + 8 * j))
                             if rj != 0 and load64(rj + NET_STREAM) == h
                                 serve_arm(h, rj)
                         return ex
@@ -752,7 +755,7 @@ fn serve_accept(h int, at str) int
         pf := alloc_raw(8 * (n + 1), KIND_BYTES)
         store64(pf, fd.bit_and(4294967295).bit_or(1.shl(32)))
         for k in 0..n
-            po := net_obj(load64(ids + 8 + 8 * k))
+            po := net_slot_obj(load64(ids + 8 + 8 * k))
             pfd := if po == 0 then -1 else load64(po + NET_FD)
             store64(pf + 8 * (k + 1), pfd.bit_and(4294967295).bit_or(1.shl(32)))
         w := serve_poll(pf, n + 1, 50)
