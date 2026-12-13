@@ -33,16 +33,7 @@ fn rows_q4k_few(ys List[float], w str, wo int, xt str, sx List[float], nb int, r
         base = alloc_raw(need, KIND_ATOMIC)
     blk := base
     x := base + xo
-    src := str_addr(xt) + 16
-    # Two groups of four bytes at a time: lanes `l` of groups `g` and `g + 1` (`l < k < tw`, so the eight bytes read are
-    # in the activations).
-    mut g := 0
-    while g < cols / 4
-        for l in 0..k
-            lo := load64(src + 4 * (g * tw + l)).bit_and(4294967295)
-            hi := load64(src + 4 * ((g + 1) * tw + l)).shl(32)
-            store64(x + l * cols + 4 * g, lo.bit_or(hi))
-        g += 2
+    rows_lanes_split(xt, k, tw, cols, x)
     yq := list_addr(ys)
     rb := 144 * nb
     store64(blk, str_addr(w) + 16 + wo + r0 * rb)
@@ -73,6 +64,19 @@ fn rows_q4k_few(ys List[float], w str, wo int, xt str, sx List[float], nb int, r
         rows4qt_def(blk, k)
     store64(yq, load64(yq) + rows * k)
     true
+
+## The first `k` (fewer than `tw`) of the `tw` token lanes of `xt` (`block_i8` of `cols` columns) one after another at `x`,
+## `cols` bytes each. Two groups of four bytes at a time: lane `l` of groups `g` and `g + 1` (`l < k < tw`, so the eight
+## bytes read are in the activations).
+fn rows_lanes_split(xt str, k int, tw int, cols int, x int)
+    src := str_addr(xt) + 16
+    mut g := 0
+    while g < cols / 4
+        for l in 0..k
+            lo := load64(src + 4 * (g * tw + l)).bit_and(4294967295)
+            hi := load64(src + 4 * ((g + 1) * tw + l)).shl(32)
+            store64(x + l * cols + 4 * g, lo.bit_or(hi))
+        g += 2
 
 ## The kernels (assembled on x86-64; these bodies are their definitions). The words of `blk`: 0 the weights of the first
 ## row, 8 the tokens (token `t` at `+ t * blk[48]`), 16 the groups of four rows (for `rows4qt_def`, the rows), 24 `nb`,

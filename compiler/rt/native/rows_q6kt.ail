@@ -1,0 +1,126 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `rows_q6_k` for two or three tokens of one plane each (type.bytes.54: a short pass of the 8-bit mode, drafts or the last
+## tokens of a prompt), as `rows_q4k_few` does for Q4_K (rows_q4kt.ail): the tokens are copied out of their lanes into a
+## row each, then `rt.vec_rows4q6t_2` or `rt.vec_rows4q6t_3` take four weight rows at a time and put each pair of groups'
+## 6-bit weights together once for every token. With `s = d * scale`, each token adds its groups in order as
+## `acc = acc + s * (sx * v + cx)`, every multiply and add on its own, so each token gets the bits of `rows_q6kk`'s paths.
+
+## 1 where `rt.vec_rows4q6t_2` and `rt.vec_rows4q6t_3` are assembled (x86-64, compiler/x64/kernels_rows4q6t.ail); this body
+## (0) is what other targets run.
+fn vec_rows4q6t_ok() int
+    0
+
+## Rows `r0..r1` of the Q6_K matrix `w` (from byte `wo`) against `k` (2 or 3) tokens in the first `k` of the `tw` lanes of
+## `xt`, `sx` and `cx` `k` numbers a group (token `t` of group `g` at `g * k + t`), `(r1 - r0) * k` floats at the end of
+## `ys` (room made by the caller), the token the faster index. False (nothing done) where the kernels are not assembled, for
+## the three-plane form (`cx` empty) or fewer than four rows. Nothing here allocates once `rows_scratch` is taken.
+fn rows_q6k_few(
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+) bool
+    rows := r1 - r0
+    k := load64(list_addr(sx)) / (16 * nb)
+    tw := load64(str_addr(xt)) / (256 * nb)
+    if (k != 2 and k != 3) or tw < 4 or rows < 4 or load64(list_addr(cx)) == 0
+        return false
+    if not rows4_ok() or vec_rows4q6t_ok() != 1
+        return false
+    cols := 256 * nb
+    # `blk`, the kernel's scratch (32 times each group's activation sum, 256 bytes a super-block a token), the tokens.
+    xo := 128 + 256 * nb * k
+    need := xo + k * cols
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    blk := base
+    x := base + xo
+    rows_lanes_split(xt, k, tw, cols, x)
+    yq := list_addr(ys)
+    rb := 210 * nb
+    store64(blk, str_addr(w) + 16 + wo + r0 * rb)
+    store64(blk + 8, x)
+    store64(blk + 24, nb)
+    store64(blk + 32, load64(list_addr(sx) + 16))
+    store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
+    store64(blk + 48, cols)
+    store64(blk + 56, rb)
+    store64(blk + 64, base + 128)
+    store64(blk + 72, load64(list_addr(cx) + 16))
+    quads := rows / 4
+    store64(blk + 16, quads)
+    a2 := rows4_a2()
+    if k == 2
+        if a2
+            vec_rows4q6t_2a(blk)
+        else
+            vec_rows4q6t_2(blk)
+    elif a2
+        vec_rows4q6t_3a(blk)
+    else
+        vec_rows4q6t_3(blk)
+    done := 4 * quads
+    if done < rows
+        store64(blk, str_addr(w) + 16 + wo + (r0 + done) * rb)
+        store64(blk + 40, load64(yq + 16) + 8 * (load64(yq) + done * k))
+        store64(blk + 16, rows - done)
+        rows4q6t_def(blk, k)
+    store64(yq, load64(yq) + rows * k)
+    true
+
+## The kernels (assembled on x86-64; these bodies are their definitions). The words of `blk`: 0 the weights of the first
+## row, 8 the tokens (token `t` at `+ t * blk[48]`), 16 the groups of four rows (for `rows4q6t_def`, the rows), 24 `nb`,
+## 32 `sx`, 40 the doubles out (`k` a row, the token the faster index), 48 the columns (`256 * nb`), 56 the bytes of a row
+## (`210 * nb`), 64 the scratch (`256 * nb * k` bytes), 72 `cx`.
+fn vec_rows4q6t_2(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q6t_def(blk, 2)
+
+fn vec_rows4q6t_3(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q6t_def(blk, 3)
+
+## The AVX2 forms (x86-64 without AVX-VNNI, `rows4_a2`): the integers of `vpdpbusd` from `vpmaddubsw`, `vphaddw` and
+## `vpmaddwd` (as `vec_rows4q6_1a`).
+fn vec_rows4q6t_2a(blk int)
+    vec_rows4q6t_2(blk)
+
+fn vec_rows4q6t_3a(blk int)
+    vec_rows4q6t_3(blk)
+
+## `blk[16]` rows from `blk[0]` against `k` tokens: each token's sums by `bq_run_at` (those of `sums_q6_k`, type.bytes.25,
+## sixteen a super-block) into the scratch, then its fold.
+fn rows4q6t_def(blk int, k int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    cols := load64(blk + 48)
+    rb := load64(blk + 56)
+    sums := load64(blk + 64)
+    cxd := load64(blk + 72)
+    for _r in 0..load64(blk + 16)
+        for t in 0..k
+            bq_run_at(3, w, x + t * cols, nb, sums + 128 * nb * t)
+        for t in 0..k
+            mut acc := 0.0
+            for b in 0..nb
+                bp := w + 210 * b
+                d := rows_f16(bp + 208)
+                for i in 0..16
+                    g := 16 * b + i
+                    s := d * bq_i8(bp + 192 + i).to_float()
+                    v := load64(sums + 128 * nb * t + 8 * g).to_float()
+                    acc = acc + s * (loadf(sxd + 8 * (g * k + t)) * v + loadf(cxd + 8 * (g * k + t)))
+            storef(out, acc)
+            out += 8
+        w += rb
