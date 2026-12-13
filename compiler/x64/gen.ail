@@ -92,6 +92,8 @@ struct Gen
     nglobals int
     calls List[codegen.CallRow]
     f64s List[float]
+    ## The vector constants of `vconst` values (gen_vconst.ail), added to the image as `f64s` are.
+    v32s List[int]
     f mir.Func
     loc List[int]
     blabels List[int]
@@ -157,15 +159,15 @@ pub fn generate(m mir.Module) codegen.Image
 ## `win` is set for the Windows target: `target()` is then 3 (ADR 0608).
 fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir.Func, win bool)
     ft := mir.fold_target(f0, if win then 3 else 0)
-    f := codegen.split_for_calls(codegen.split_edges(
+    f := vconsts(codegen.split_for_calls(codegen.split_edges(
         mir.remat_branch_compares(mir.hold_consts(ft, [])),
-    ))
+    )))
     al := codegen.allocate(f, registers())
     mut remat := [mir.inst(-1, "", []) for _ in 0..f.vals.len()]
     mut uses := [0 for _ in 0..f.vals.len()]
     for blk in f.blocks
         for i in blk.insts
-            if codegen.is_remat(i)
+            if codegen.is_remat(i) or i.op == "vconst"
                 remat[i.dst] = i
             for u in i.operands()
                 uses[u] += 1
@@ -190,6 +192,7 @@ fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir
         nglobals: img.globals,
         calls: [],
         f64s: [],
+        v32s: [],
         f: f,
         loc: al.loc,
         blabels: [],
@@ -242,6 +245,8 @@ fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir
         codegen.import_slot(mut img, sym)
     for x in g.f64s
         codegen.add_f64(mut img, x)
+    for x in g.v32s
+        codegen.add_v32(mut img, x)
     for s in g.stubs
         codegen.add_trap_texts(mut img, m, s.site, s.op)
     base := img.code.len()
@@ -1144,6 +1149,7 @@ fn Gen.gen_inst(mut self, i mir.Inst)
             self.put_xmm(i.dst, d)
         "vldx" | "vstx" | "vfadd" | "vfsub" | "vfmul" | "vfdiv" => vec_inst(i)
         "vsplat" | "vpack" | "vlane" | "vhadd" | "vend" => vec_inst(i)
+        "vconst" => vconst_inst(i)
         "viadd" | "visub" | "vand" | "vor" | "vxor" | "vsign" => vec_inst(i)
         "vfma" => vec_inst(i)
         "vfcmp" | "vround" | "vshl" | "vsqrt" => vec_inst(i)
