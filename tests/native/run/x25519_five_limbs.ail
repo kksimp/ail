@@ -1,0 +1,33 @@
+# std.crypto.6 on the five-limb field (tls_x25519_x5.ail): the RFC 7748 vectors, its iterated test to
+# 1,000, u-coordinates at and above p and with the top bit set, and shared secrets that agree. The
+# golden is the output of the ten-limb ladder.
+fn hex(s str) bytes
+    bytes.from_hex(s) else b""
+
+fn main()
+    print((crypto.x25519(hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"), hex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")) else b"").hex())
+    print((crypto.x25519(hex("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d"), hex("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")) else b"").hex())
+    mut k := hex("0900000000000000000000000000000000000000000000000000000000000000")
+    mut u := k
+    for i in 0..1000
+        r := crypto.x25519(k, u) else b""
+        u = k
+        k = r
+        if i == 0
+            print(k.hex())
+    print(k.hex())
+    s := hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    print(crypto.x25519_public(s).hex())
+    # u = p, p + 1, 2^255 - 1, and the same with the top bit set (ignored).
+    for x in ["edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "0900000000000000000000000000000000000000000000000000000000000080", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]
+        r := crypto.x25519(s, hex(x))
+        print(if r == none then "none" else (r else b"").hex())
+    mut agree := 0
+    for i in 0..50
+        a := crypto.random_bytes(32)
+        b := crypto.random_bytes(32)
+        ab := crypto.x25519(a, crypto.x25519_public(b)) else b"1"
+        ba := crypto.x25519(b, crypto.x25519_public(a)) else b"2"
+        if ab == ba
+            agree += 1
+    print("shared secrets agree: {agree} of 50")
