@@ -72,7 +72,11 @@ fn rows_q6kk(
     # with zeros to `kp` tokens and a row out of `kp` doubles when `k` is not a multiple of 4, then the sums of a chunk.
     pp := 160
     so := pp + (if padded then (8 * kp * (2 * groups + 1) + 63) / 64 * 64 else 0)
-    need := so + 8 * tw * groups * step
+    # Three planes in 16 lanes on x86-64: the activations in plane order after the sums, the join in the kernel's store
+    # (bmq4kj.ail).
+    kj := not one and mq4kj_ok(tw)
+    xo := so + 8 * tw * groups * step
+    need := xo + (if kj then 4096 * nb else 0)
     mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
@@ -97,19 +101,23 @@ fn rows_q6kk(
     store64(blkj + 24, 8 * tw)
     wp := str_addr(w) + 16 + wo
     x := str_addr(xt) + 16
+    if kj
+        vec_lanes3(x, base + xo, 64 * nb)
     mut a := r0
     while a < r1
         b := r1.min(a + step)
         # `block_q6_k`'s kernel of the CPU (bmq_run, kind 3, two or more lanes) into the scratch.
         p := wp + 210 * nb * a
-        if dp_z()
+        if kj
+            mq6kj_run(p, base + xo, sums, nb, b - a)
+        elif dp_z()
             vec_mq6k_dz(p, x, sums, nb, b - a, tw)
         elif dp_ok()
             vec_mq6k_dp(p, x, sums, nb, b - a, tw)
         else
             vec_mq6k(p, x, sums, nb, b - a, tw)
         o := sums
-        if not one
+        if not one and not kj
             store64(blkj, o)
             store64(blkj + 16, (b - a) * groups)
             vec_join3(blkj)
