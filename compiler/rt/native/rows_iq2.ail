@@ -86,7 +86,8 @@ fn riq2_fast() bool
 
 ## The control words of a call: 0 the weights of the first row, 8 the activations (plane `p` at `+ p * blk[48]`), 16 the
 ## rows, 24 `nb`, 32 `sx` (one double a super-block), 40 the doubles out (one a row, in order), 48 the columns
-## (`256 * nb`), 56 the bytes of a row, 64 the table, 88 the x64 sixteen-token kernels' 512-byte tile.
+## (`256 * nb`), 56 the bytes of a row, 64 the table, 88 the x64 sixteen-token kernels' 512-byte tile, 96 to 120 the
+## words of `vec_riq2_take*` (`riq2_take_at`).
 RIQ2_BLK := 128
 
 ## `ys.rows_iq2_*` (lowered by compiler/mir/lower_iq2.ail after `rows_iq2_check`): `span` is `r0 << 32 | r1`. `(r1 - r0) * k`
@@ -145,7 +146,7 @@ fn rows_iq2(
         g := if k - t0 >= 16
             and most == 16 then 16 elif k - t0 >= 8
             and most >= 8 then 8 else (k - t0).min(most.min(4))
-        riq2_take(xa, xs, nb, tw, t0, g)
+        riq2_take_at(blk, xa, xs, nb, tw, t0, g)
         for j in 0..g
             tk := t0 + j
             for b in 0..nb
@@ -165,6 +166,40 @@ fn rows_iq2(
 ## group's token `j` at `xs + 256 * (b * g + j)`. Where `tw` and the token are even, one 8-byte word holds a group of
 ## it and of the next token, so a pair takes two loads a chunk; an odd one reads each group as the high half of the
 ## word before it (or the low half of word 0), so nothing is read past `xt`.
+fn riq2_take_at(blk int, xa int, xs int, nb int, tw int, t0 int, g int)
+    if (g == 8 or g == 16) and riq3_x64() and riq2_fast()
+        store64(blk + 96, xa)
+        store64(blk + 104, xs)
+        store64(blk + 112, tw)
+        store64(blk + 120, t0)
+        if g == 8
+            vec_riq2_take8(blk)
+        else
+            vec_riq2_take16(blk)
+    else
+        riq2_take(xa, xs, nb, tw, t0, g)
+
+## The kernels' definitions (`blk[24]` is `nb`).
+fn vec_riq2_take8(blk int)
+    riq2_take(
+        load64(blk + 96),
+        load64(blk + 104),
+        load64(blk + 24),
+        load64(blk + 112),
+        load64(blk + 120),
+        8,
+    )
+
+fn vec_riq2_take16(blk int)
+    riq2_take(
+        load64(blk + 96),
+        load64(blk + 104),
+        load64(blk + 24),
+        load64(blk + 112),
+        load64(blk + 120),
+        16,
+    )
+
 fn riq2_take(xa int, xs int, nb int, tw int, t0 int, g int)
     mut j := 0
     while j < g
