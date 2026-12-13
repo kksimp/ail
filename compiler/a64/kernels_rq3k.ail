@@ -13,8 +13,23 @@ use codegen
 
 fn is_rq3k_kernel(name str) bool
     name == "rt.vec_rq3k"
+        or name == "rt.vec_rq3s"
+        or name == "rt.vec_rows4q3s"
+        or name == "rt.vec_rows4q3s_ok"
 
-fn gen_rq3k_kernel(mut a Asm)
+## `rt.vec_rq3s` (type.bytes.81, `rows_q3_k_sb`: one activation scale a super-block) is this kernel with `sbs`, as
+## `rt.vec_rq6s` (compiler/a64/kernels_rq6k.ail): the row's sixteen scales go to the lanes of v12 to v15 (`rq3k_scale`,
+## `mov v.s[i], w`), each group's sums are added times its scale into the row's integer sums `isum` in v8 up (`mla` by
+## element; below 2^24 in magnitude, exact), and once a super-block `rq6s_fold` adds `(d * sx) * isum` in double to the
+## row's sums in `out`: the bits of `vec_rq3s` (compiler/rt/native/rows_q3ksb.ail).
+fn gen_rq3k_kernel(mut a Asm, name str)
+    if name == "rt.vec_rows4q3s_ok"
+        rows4_yes(mut a)
+        return
+    if name == "rt.vec_rows4q3s"
+        gen_rows4q3s_kernel(mut a)
+        return
+    sbs := name == "rt.vec_rq3s"
     l8 := a.label()
     l16 := a.label()
     a.lmovi16b(28, 3)
@@ -27,11 +42,11 @@ fn gen_rq3k_kernel(mut a Asm)
     a.b_cond(EQ, l16)
     a.cmp_ri(13, 8)
     a.b_cond(EQ, l8)
-    rq3k_body(mut a, 4)
+    rq3k_body(mut a, 4, sbs)
     a.bind(l8)
-    rq3k_body(mut a, 8)
+    rq3k_body(mut a, 8, sbs)
     a.bind(l16)
-    rq3k_body(mut a, 16)
+    rq3k_body(mut a, 16, sbs)
 
 ## The signed weights `q - 4` of the eight groups of half `h` of the super-block at x6 as bytes in v0 to v7 (group `8h + i`
 ## in v`i`): pair `t = 4h + j` (groups `2j` and `2j + 1` of the half, columns 0 to 15 and 16 to 31) is `qs` at `32 + 32h`
@@ -75,13 +90,17 @@ fn rq3k_scale(mut a Asm, g int)
     a.alu_ri("sub", 13, 13, 32)
 
 ## Group `g` (weights in v`g % 8`) of the row: its sums for every lane, then the fold into v8 up, as `rq6k_group`.
-fn rq3k_group(mut a Asm, tw int, g int)
+fn rq3k_group(mut a Asm, tw int, g int, sbs bool)
     nq := tw / 4
     for t in 0..nq
         a.vzero(16 + t)
         for k in 0..4
             a.ldr_q(20, 1, (4 * g + k) * 4 * tw + 16 * t)
             a.vsdot_elem(16 + t, 20, g % 8, k)
+    if sbs
+        for t in 0..nq
+            a.vmla_elem(8 + t, 16 + t, 12 + g / 4, g % 4)
+        return
     rq3k_scale(mut a, g)
     a.scvtf(24, 13)
     a.fop("fmul", 24, 25, 24)
@@ -100,7 +119,7 @@ fn rq3k_group(mut a Asm, tw int, g int)
             a.vop("fadd", 8 + u, 8 + u, 26)
 
 ## The kernel for `tw` lanes; ends in `ret`.
-fn rq3k_body(mut a Asm, tw int)
+fn rq3k_body(mut a Asm, tw int, sbs bool)
     nacc := tw / 2
     sb := a.label()
     row := a.label()
@@ -109,30 +128,104 @@ fn rq3k_body(mut a Asm, tw int)
     a.ldr(3, 0, 40)
     a.ldr(4, 0, 0)
     a.mov_ri(14, 256 * tw)
-    a.mov_ri(15, 128 * tw)
+    a.mov_ri(15, if sbs then 8 * tw else 128 * tw)
     a.bind(sb)
     a.mov_rr(6, 4)
     a.ldr(7, 0, 16)
     a.ldr(8, 0, 48)
     a.bind(row)
-    for u in 0..nacc
-        a.ldr_q(8 + u, 8, 16 * u)
+    if sbs
+        for g in 0..16
+            rq3k_scale(mut a, g)
+            a.vins_s(12 + g / 4, g % 4, 13)
+        for t in 0..tw / 4
+            a.vzero(8 + t)
+    else
+        for u in 0..nacc
+            a.ldr_q(8 + u, 8, 16 * u)
     fk_ldr_h(mut a, 25, 6, 108)
     fk_fcvt_dh(mut a, 25, 25)
     for h in 0..2
         rq3k_half(mut a, h)
         for i in 0..8
-            rq3k_group(mut a, tw, 8 * h + i)
-    for u in 0..nacc
-        a.str_q(8 + u, 8, 16 * u)
+            rq3k_group(mut a, tw, 8 * h + i, sbs)
+    if sbs
+        rq6s_fold(mut a, tw)
+    else
+        for u in 0..nacc
+            a.str_q(8 + u, 8, 16 * u)
     a.alu_rr("add", 6, 6, 9)
     a.alu_ri("add", 8, 8, 8 * tw)
     a.alu_ri("sub", 7, 7, 1)
     a.cbnz(7, row)
     a.alu_rr("add", 1, 1, 14)
     a.alu_rr("add", 2, 2, 15)
-    a.alu_rr("add", 3, 3, 15)
+    if not sbs
+        a.alu_rr("add", 3, 3, 15)
     a.alu_ri("add", 4, 4, 110)
     a.alu_ri("sub", 5, 5, 1)
     a.cbnz(5, sb)
+    a.ret()
+
+## `rt.vec_rows4q3s(blk)` (type.bytes.81, `rows_q3_k_sb` for one token; definition `vec_rows4q3s` in
+## compiler/rt/native/rows_q3ksb.ail, words of `blk` there): the `4 * blk[16]` rows one at a time, super-block after
+## super-block. Per super-block the row's sixteen scales go to the lanes of v12 to v15 (`rq3k_scale`, `mov v.s[i], w`), each
+## half's weights are made as `q - 4` (`rq3k_half`), each group's four quad sums by `sdot` against its 16 activations, `addp`
+## twice gives four groups' sums a register, `mla` by their scales adds them into `isum` (v26, exact); `addp` twice makes
+## the total, `sshll` and `scvtf` a double (exact), then `acc = acc + (d * sx) * isum` in double (d30): the bits of the
+## definition. x1 the super-block's activations, x6 the row's super-block, x7 the rows left, x8 its `sx`, x9 the bytes of a
+## row, x10 the row's first super-block, x11 the doubles out, x5 the super-blocks left, x12 and x13 scratch.
+fn gen_rows4q3s_kernel(mut a Asm)
+    a.lmovi16b(28, 3)
+    a.lmovi16b(29, 4)
+    a.ldr(9, 0, 48)
+    a.ldr(10, 0, 0)
+    a.ldr(11, 0, 40)
+    a.ldr(7, 0, 16)
+    a.shift_ri("lsl", 7, 7, 2)
+    row := a.label()
+    sb := a.label()
+    a.bind(row)
+    a.mov_rr(6, 10)
+    a.ldr(1, 0, 8)
+    a.ldr(8, 0, 32)
+    a.ldr(5, 0, 24)
+    a.vzero(30)
+    a.bind(sb)
+    for g in 0..16
+        rq3k_scale(mut a, g)
+        a.vins_s(12 + g / 4, g % 4, 13)
+    a.vzero(26)
+    for h in 0..2
+        rq3k_half(mut a, h)
+        for q in 0..2
+            g0 := 8 * h + 4 * q
+            for i in 0..4
+                a.vzero(16 + i)
+                a.ldr_q(20, 1, 16 * (g0 + i))
+                a.lsdot(16 + i, (g0 + i) % 8, 20)
+            a.laddp4s(16, 16, 17)
+            a.laddp4s(18, 18, 19)
+            a.laddp4s(16, 16, 18)
+            a.q6f_mla4s(26, 16, 12 + g0 / 4)
+    a.laddp4s(26, 26, 26)
+    a.laddp4s(26, 26, 26)
+    a.vsshll2d(27, 26, 0)
+    a.vscvtf2d(27, 27)
+    fk_ldr_h(mut a, 25, 6, 108)
+    fk_fcvt_dh(mut a, 25, 25)
+    a.ldr_d(24, 8, 0)
+    a.fop("fmul", 24, 25, 24)
+    a.fop("fmul", 24, 24, 27)
+    a.fop("fadd", 30, 30, 24)
+    a.alu_ri("add", 6, 6, 110)
+    a.alu_ri("add", 1, 1, 256)
+    a.alu_ri("add", 8, 8, 8)
+    a.alu_ri("sub", 5, 5, 1)
+    a.cbnz(5, sb)
+    a.str_d(30, 11, 0)
+    a.alu_ri("add", 11, 11, 8)
+    a.alu_rr("add", 10, 10, 9)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, row)
     a.ret()

@@ -1344,3 +1344,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1575](1575-rows-tq2-0.md) | `rows_tq2_0`, `sums_tq2_0`: the ternary TQ2_0 blocks of GGUF files read in place, AVX2 and `sdot` kernels (type.bytes.75) *(delegated)* | Accepted | 2026-12-12 |
 | [1590](1590-rows-q6k-sb.md) | `ys.rows_q6_k_sb(...)`: Q6_K prompt blocks with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.80) *(delegated)* | Accepted | 2026-12-13 |
 | [1591](1591-scores32-half-weights.md) | `sc.scores32_f16(...)` and `scores32_bf16`: `scores_f16`'s numbers in `f32` with `attend_f16`'s dot, one kernel on x86-64 and ARM64 with the same bits (type.bytes.77) *(delegated)* | Accepted | 2026-12-13 |
+| [1591](1591-rows-q3k-sb.md) | `ys.rows_q3_k_sb(...)`: Q3_K rows with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.81) *(delegated)* | Accepted | 2026-12-13 |
