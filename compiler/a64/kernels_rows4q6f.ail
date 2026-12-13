@@ -19,7 +19,12 @@
 use codegen
 
 fn is_rows4q6f_kernel(name str) bool
-    name == "rt.vec_rows4q6f"
+    name == "rt.vec_rows4q6f" or name == "rt.vec_rows4q6d"
+
+## `rt.vec_rows4q6d` (type.bytes.80, `rows_q6_k_sb` for one token) is this kernel with the fold in double, in the order of
+## the definition (`rows_q6f_def`): the rows' `d` widened to doubles (exact), `d * sx` by `fmul .2d`, the integer sums
+## made doublewords (`sshll`, exact) then doubles (`scvtf .2d`), `fmul` and `fadd` into the rows' sums in v29 (rows 0, 1)
+## and v30 (rows 2, 3), stored as they are.
 
 ## `mla vd.4s, vn.4s, vm.4s` and `fcvt sd, dn`.
 fn Asm.q6f_mla4s(mut self, d int, n int, m int)
@@ -53,8 +58,9 @@ fn q6f_xinit(mut a Asm, off int)
     a.alu_ri("subs", 12, 12, 1)
     a.b_cond(NE, lp)
 
-## The sixteen groups' scales of the four rows as words onto the stack (a group's four rows in 16 bytes), and `d * sx` in v24.
-fn q6f_scales(mut a Asm)
+## The sixteen groups' scales of the four rows as words onto the stack (a group's four rows in 16 bytes), and `d * sx` in v24
+## (single); with `dbl` `d * sx` in double in v22 (rows 0, 1) and v23 (rows 2, 3).
+fn q6f_scales(mut a Asm, dbl bool)
     for r in 0..4
         a.ldr_q(20 + r, 1 + r, 192)
     for i in 0..4
@@ -76,11 +82,19 @@ fn q6f_scales(mut a Asm)
     a.fmov_dx(24, 15)
     a.vcvtl_h(24, 24)
     a.ldr_d(25, 8, 0)
+    if dbl
+        a.vcvtl(22, 24)
+        a.vcvtl2(23, 24)
+        a.vdup(25, 25)
+        a.vop("fmul", 22, 22, 25)
+        a.vop("fmul", 23, 23, 25)
+        return
     a.q6f_fcvt_sd(25, 25)
     a.q6f_dup_s(25, 25)
     a.q6a_fmul4s(24, 24, 25)
 
-fn gen_rows4q6f_kernel(mut a Asm)
+fn gen_rows4q6f_kernel(mut a Asm, name str)
+    dbl := name == "rt.vec_rows4q6d"
     a.alu_ri("sub", SP, SP, Q6A_FRAME)
     q6a_tidx(mut a)
     q6f_xinit(mut a, 56)
@@ -97,8 +111,9 @@ fn gen_rows4q6f_kernel(mut a Asm)
     a.ldr(8, 0, 32)
     a.ldr(12, 0, 24)
     a.vzero(29)
+    a.vzero(30)
     a.bind(sb)
-    q6f_scales(mut a)
+    q6f_scales(mut a, dbl)
     a.vmovi_0f(26)
     a.lmovi16b(27, 48)
     a.vzero(28)
@@ -117,9 +132,19 @@ fn gen_rows4q6f_kernel(mut a Asm)
         a.ldp_q(18, 19, SP, 32 * t)
         a.q6f_mla4s(28, 1, 18)
         a.q6f_mla4s(28, 3, 19)
-    a.vscvtf4s(28, 28)
-    a.q6a_fmul4s(28, 28, 24)
-    a.vop4("fadd", 29, 29, 28)
+    if dbl
+        a.vsshll2d(26, 28, 0)
+        a.vsshll2d_hi(27, 28, 0)
+        a.vscvtf2d(26, 26)
+        a.vscvtf2d(27, 27)
+        a.vop("fmul", 26, 22, 26)
+        a.vop("fmul", 27, 23, 27)
+        a.vop("fadd", 29, 29, 26)
+        a.vop("fadd", 30, 30, 27)
+    else
+        a.vscvtf4s(28, 28)
+        a.q6a_fmul4s(28, 28, 24)
+        a.vop4("fadd", 29, 29, 28)
     for r in 0..4
         a.alu_ri("add", 1 + r, 1 + r, 210)
     a.alu_ri("add", 5, 5, 256)
@@ -127,8 +152,12 @@ fn gen_rows4q6f_kernel(mut a Asm)
     a.alu_ri("add", 8, 8, 8)
     a.alu_ri("subs", 12, 12, 1)
     a.b_cond(NE, sb)
-    a.vcvtl(0, 29)
-    a.vcvtl2(1, 29)
+    if dbl
+        a.vmov(0, 29)
+        a.vmov(1, 30)
+    else
+        a.vcvtl(0, 29)
+        a.vcvtl2(1, 29)
     a.ldr(11, 0, 40)
     a.stp_q(0, 1, 11, 0)
     a.alu_ri("add", 11, 11, 32)

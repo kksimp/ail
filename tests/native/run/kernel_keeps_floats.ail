@@ -100,6 +100,10 @@ fn call(
         ys.clear()
         cx := if x.len() == 256 * nb then sx else []
         ys.rows_q6_k(w, x, sx, cx, nb, 0, 4)
+    elif op == 47
+        # type.bytes.80: `rows_q6_k_sb`, four rows of one token (`rt.vec_rows4q6f`, `rt.vec_rows4q6d`) or lanes (`rt.vec_rq6s`).
+        ys.clear()
+        ys.rows_q6_k_sb(w, xt, sx, nb, 0, 4)
     elif op == 40
         # type.bytes.38: two query heads of `g` numbers (`sx`) against three keys of `w`, by `rt.vec_dot16hx2`.
         ys.clear()
@@ -246,6 +250,13 @@ fn main()
             r := run(op, w, noise(planes * 256 * nb, 5), b"", b"", sx, nb, 0, 1.5, 2.5)
             if r != want()
                 print("changed: four rows op {op} planes {planes}: {r}")
+    for k in [0, 3, 8, 16]
+        nb := 2
+        xt := if k == 0 then noise(256 * nb, 5) else noise(k * 256 * nb, 5).block_i8(256 * nb)
+        sx := [0.25 * i.to_float() for i in 0..nb * k.max(1)]
+        r := run(47, noise(4 * nb * 210, 3), b"", xt, b"", sx, nb, 0, 1.5, 2.5)
+        if r != want()
+            print("changed: rows_q6_k_sb k {k}: {r}")
     for op in [40, 41]
         for g in [16, 17, 32, 48]
             sx := [0.25 * i.to_float() for i in 0..2 * g]
