@@ -1342,3 +1342,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1573](1573-rows-iq2.md) | IQ2_XXS, IQ2_XS and IQ2_S rows: `rows_iq2_*` with a codebook table assembled in the code, AVX2 and `sdot` kernels (#2583) *(delegated)* | Accepted | 2026-12-12 |
 | [1574](1574-rows-iq3-iq1.md) | IQ3_XXS, IQ3_S, IQ1_S and IQ1_M rows: `rows_iq3_*` and `rows_iq1_*` on the IQ2 kernels' shape, AVX2 and `sdot` kernels (#2583) *(delegated)* | Accepted | 2026-12-12 |
 | [1565](1565-format-spec-g.md) | Format specification `g`: `.N` significant digits, fixed or exponent form, exponent written as `e` writes it (`e6`, not `e+06`) *(delegated)* | Accepted | 2026-12-12 |
+| [1576](1576-os-memory.md) | `os.memory()`: the machine's physical memory in bytes *(delegated)* | Accepted | 2026-12-13 |
