@@ -3,16 +3,15 @@
 ## - each key is widened (`vcvtph2ps`) once a block into a scratch of singles, position by position, and the values are
 ##   widened and turned to position by position (8 x 8 transposes: `vunpcklps`, `vshufps`, `vperm2f128`), once a block
 ##   for every row;
-## - a score's 16 partial sums are ymm`2k` (lanes 0 to 7) and ymm`2k + 1` (8 to 15) for key `k` of a group of four, each
-##   number fused in (`vfmadd231ps`); `s[l] + s[l + 8]` is one `vaddps`, `+ s[l + 4]` the halves of the register, and
-##   `(s0 + s2) + (s1 + s3)` of four keys at once `vunpcklpd`, `vunpckhpd`, `vaddps` and `vhaddps`;
+## - each block's keys are also turned to feature by position (8 x 8 transposes) at blk[152], and `scores_pass` computes the
+##   scores of 6, 4, 2 or 1 rows at a time (4, 2, 1 with a soft cap): two ymm registers the 16 positions of a row, each
+##   feature fused in in order against a broadcast query number, so no sums across lanes; times `k`, `c * tanh32` with a
+##   soft cap, masked and stored at r15 + 64 * row;
 ## - `exp32` is its operations one by one (`vmulps`, `vaddps`, `vroundps` toward minus infinity, `vsubps`, the power of two
 ##   built in the exponent bits), never fused, 0.0 below -87;
 ## - each output is fused in position order, eight outputs a register, 64 at a time (16 for the rest of a row).
-## - a block's rows go in three passes, the scores of every row, then their softmax, then their outputs, so that the
-##   chains of one row (a score's partials, `exp32`, the outputs) run beside the next row's; the order of each row's
-##   operations is the definition's. One thread, one Llama 3.2 1B layer (hd 64), 256 tokens at 1,792..2,048: 100 ms -> 85 ms with
-##   the score loop on moving pointers (an indexed memory operand splits a fused multiply-add in two).
+## - a block's rows go in passes: the scores of every row, then their softmax, then their outputs, so that one row's
+##   chains (`exp32`, the outputs) run beside the next row's; the order of each row's operations is the definition's.
 ## The callee-saved ymm8 to ymm13 are kept on the stack, and rbx, rbp, r12 to r15 pushed.
 ## rdi = blk; rbx the constants, rsi 4 * hd, r13 the keys, r14 the values, r15 the rows' scores and weights (64 bytes
 ## a row; r15 moved to the row's while a pass is on it), r8 the block, r9 the row, r11 and r12 the row's queries and outputs. Stack: 0..191 ymm8 to ymm13, 192 the row's count
@@ -65,6 +64,21 @@ fn exp32(mut a Asm, x int, f int, r int, t int, y int)
     ps_m(mut a, 194, t, x, kt(11))
     a.byte(1)
     ps(mut a, 85, x, t, y)
+
+## `c * tanh32(y)` of the eight singles of ymm`y` in place (`att32_tanh`): `t = exp32(-(|y| + |y|))`, then
+## `(1 - t) / (1 + t)` with the sign of `y`, times `c`. ymm12 holds the sign bit; ymm8 to ymm11, ymm13 and ymm14 scratch.
+fn tanh32(mut a Asm, y int)
+    ps(mut a, 85, 8, 12, y)
+    ps(mut a, 86, 9, 12, 8)
+    ps(mut a, 88, 9, 9, 9)
+    exp32(mut a, 9, 10, 11, 13, 14)
+    a.vmovups_rm(11, kt(10))
+    ps(mut a, 92, 10, 11, 9)
+    ps(mut a, 88, 11, 11, 9)
+    ps(mut a, 94, 10, 10, 11)
+    ps(mut a, 84, 8, 12, y)
+    ps(mut a, 86, 10, 10, 8)
+    ps_m(mut a, 89, y, 10, kt(17))
 
 ## The sum of the eight singles of ymm`x` added to its other eight in ymm`z` by the tree, into the low single of xmm`x`
 ## (`t` scratch): `x[l] + z[l]`, the halves, `(s0 + s2) + (s1 + s3)`.
@@ -222,9 +236,157 @@ fn block_body(mut a Asm)
     a.alu_ri("add", RDX, 32)
     a.alu_ri("sub", RBP, 8)
     a.jcc(CC_NE, l_v)
-    # The rows, in three passes over them (scores, softmax, outputs) so that one row's chains run beside the next's.
-    for phase in 0..3
+    keys_by_feature(mut a)
+    # The rows: their scores six rows at a time, then their softmax and their outputs a row at a time, each a pass over
+    # the rows so that one row's chains run beside the next's.
+    scores_pass(mut a)
+    for phase in 1..3
         rows_pass(mut a, phase)
+
+## The block's keys (r13, position by position) turned by feature into blk[152]: number `i` of position `t` at
+## `64 * i + 4 * t`, 8 x 8 transposes (`vunpcklps`, `vshufps`, `vperm2f128`).
+fn keys_by_feature(mut a Asm)
+    a.mov_rr(RAX, 13)
+    a.mov_rm(R10x(), at(RDI, 152))
+    a.mov_rm(RBP, at(RDI, 16))
+    a.shift_ri("shr", RBP, 3)
+    l_t := a.label()
+    a.bind(l_t)
+    for h in 0..2
+        a.mov_rr(RCX, RAX)
+        if h == 1
+            a.mov_rr(RDX, RSI)
+            a.shift_ri("shl", RDX, 3)
+            a.alu_rr("add", RCX, RDX)
+        for f in 0..8
+            a.vmovups_rm(f, at(RCX, 0))
+            if f < 7
+                a.alu_rr("add", RCX, RSI)
+        for p in 0..4
+            a.vex256_rr(0, 1, 20, 8 + 2 * p, 2 * p, 2 * p + 1)
+            a.vex256_rr(0, 1, 21, 9 + 2 * p, 2 * p, 2 * p + 1)
+        for p in 0..2
+            for s in 0..2
+                for hi in 0..2
+                    a.vex256_rr(0, 1, 198, 4 * p + 2 * s + hi, 8 + 4 * p + s, 10 + 4 * p + s)
+                    a.byte(if hi == 0 then 68 else 238)
+        for k in 0..8
+            a.vperm2f128(8, k % 4, 4 + k % 4, if k < 4 then 32 else 49)
+            a.vmovups_mr(at(R10x(), 64 * k + 32 * h), 8)
+    a.alu_ri("add", RAX, 32)
+    a.alu_ri("add", R10x(), 512)
+    a.alu_ri("sub", RBP, 1)
+    a.jcc(CC_NE, l_t)
+
+## The scores of the rows that reach block r8 (the rows from the first that does, as the counts do not decrease), in
+## groups of 6, then 4, 2 and 1 rows (4, 2 and 1 with a soft cap, blk[160]): `scores_group`.
+fn scores_pass(mut a Asm)
+    a.alu_rr("xor", 9, 9)
+    l_find := a.label()
+    l_found := a.label()
+    l_end := a.label()
+    a.bind(l_find)
+    a.alu_rm("cmp", 9, at(RDI, 8))
+    a.jcc(CC_AE, l_end)
+    a.mov_rm(RCX, at(RDI, 24))
+    a.mov_rm(RCX, at_index(RCX, 9, 8, 0))
+    a.mov_rr(RAX, 8)
+    a.shift_ri("shl", RAX, 4)
+    a.alu_rr("cmp", RCX, RAX)
+    a.jcc(CC_G, l_found)
+    a.alu_ri("add", 9, 1)
+    a.jmp(l_find)
+    a.bind(l_found)
+    l_cap := a.label()
+    a.alu_mi("cmp", at(RDI, 160), 0)
+    a.jcc(CC_NE, l_cap)
+    for capped in [false, true]
+        if capped
+            a.bind(l_cap)
+        for n in (if capped then [4, 2, 1] else [6, 4, 2, 1])
+            l_g := a.label()
+            l_g_end := a.label()
+            a.bind(l_g)
+            a.mov_rm(RAX, at(RDI, 8))
+            a.alu_rr("sub", RAX, 9)
+            a.alu_ri("cmp", RAX, n)
+            a.jcc(CC_L, l_g_end)
+            scores_group(mut a, n, capped)
+            a.alu_ri("add", 9, n)
+            a.jmp(l_g)
+            a.bind(l_g_end)
+        a.jmp(l_end)
+    a.bind(l_end)
+
+## Rows r9..r9 + n (n at most 6) against the 16 positions of block r8: row `i`'s scores in ymm`2i` (positions 0 to 7)
+## and ymm`2i + 1` (8 to 15), each a fused multiply-add a feature in order (`vfmadd231ps` by the query number, loaded
+## to all lanes), then times `k`; with a soft cap (`capped`, n at most 4) `c * tanh32` of that (`tanh32`); masked past
+## the row's count with minus infinity, and stored at r15 + 64 * row.
+fn scores_group(mut a Asm, n int, capped bool)
+    for k in 0..2 * n
+        a.vpd_rrr(87, k, k, k)
+    a.mov_rr(RAX, 9)
+    a.imul_rr(RAX, RSI)
+    a.alu_rm("add", RAX, at(RDI, 88))
+    a.lea(RDX, at_index(RAX, RSI, 2, 0))
+    a.lea(RBP, at_index(RDX, RSI, 2, 0))
+    a.mov_rm(R10x(), at(RDI, 152))
+    a.mov_rm(RCX, at(RDI, 16))
+    qs := [
+        at(RAX, 0),
+        at_index(RAX, RSI, 1, 0),
+        at(RDX, 0),
+        at_index(RDX, RSI, 1, 0),
+        at(RBP, 0),
+        at_index(RBP, RSI, 1, 0),
+    ]
+    l_d := a.label()
+    a.bind(l_d)
+    a.vmovups_rm(12, at(R10x(), 0))
+    a.vmovups_rm(13, at(R10x(), 32))
+    for i in 0..n
+        b := 14 + i % 2
+        a.vbroadcastss_rm(b, qs[i])
+        a.vex256_rr(1, 2, 184, 2 * i, b, 12)
+        a.vex256_rr(1, 2, 184, 2 * i + 1, b, 13)
+    a.alu_ri("add", RAX, 4)
+    if n > 2
+        a.alu_ri("add", RDX, 4)
+    if n > 4
+        a.alu_ri("add", RBP, 4)
+    a.alu_ri("add", R10x(), 64)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, l_d)
+    for r in 0..2 * n
+        ps_m(mut a, 89, r, r, kt(16))
+    if capped
+        a.vmovups_rm(12, kt(18))
+        for r in 0..2 * n
+            tanh32(mut a, r)
+    # Masked past each row's count: lanes whose number is not below the count take minus infinity.
+    a.vmovups_rm(12, kt(13))
+    a.mov_rm(RDX, at(RDI, 24))
+    a.lea(RDX, at_index(RDX, 9, 8, 0))
+    a.mov_rr(RAX, 9)
+    a.shift_ri("shl", RAX, 6)
+    a.alu_rr("add", RAX, 15)
+    for i in 0..n
+        a.mov_rm(RCX, at(RDX, 8 * i))
+        a.mov_rr(R10x(), 8)
+        a.shift_ri("shl", R10x(), 4)
+        a.alu_rr("sub", RCX, R10x())
+        a.mov_ri(R10x(), 16)
+        a.alu_rr("cmp", RCX, R10x())
+        a.cmov_rr(CC_G, RCX, R10x())
+        a.vex_rr(2, 1, 1, 42, 13, 13, RCX)
+        a.vbroadcastss(13, 13)
+        for h in 0..2
+            r := 2 * i + h
+            ps_m(mut a, 194, 14, 13, kt(14 + h))
+            a.byte(14)
+            a.vex256_rr(1, 3, 74, r, 12, r)
+            a.byte(224)
+            a.vmovups_mr(at(RAX, 64 * i + 32 * h), r)
 
 ## One pass over the rows that reach block r8: for each, rcx its count of positions (also at [rsp + 192]), r11 and r12
 ## its queries and outputs, and r15 moved to its 64 bytes of scores and weights for the phase's body.
@@ -255,9 +417,7 @@ fn rows_pass(mut a Asm, phase int)
     a.mov_rr(RAX, 9)
     a.shift_ri("shl", RAX, 6)
     a.alu_rr("add", 15, RAX)
-    if phase == 0
-        row_scores(mut a)
-    elif phase == 1
+    if phase == 1
         row_softmax(mut a)
     else
         row_outputs(mut a)
@@ -274,68 +434,6 @@ fn R10x() int
 
 fn R11x() int
     11
-
-## Row r9's scores (queries r11) against the block, masked past its count of positions ([rsp + 192]), at r15.
-fn row_scores(mut a Asm)
-    # Scores, a group of four keys at a time while the group starts below the count.
-    l_sc_end := a.label()
-    for g in 0..4
-        if g > 0
-            a.alu_mi("cmp", at(RSP, 192), 4 * g)
-            a.jcc(CC_LE, l_sc_end)
-        a.mov_rr(RAX, RSI)
-        a.imul_rri(RAX, RAX, 4 * g)
-        a.alu_rr("add", RAX, 13)
-        a.lea(RDX, at_index(RAX, RSI, 1, 0))
-        a.lea(R10x(), at_index(RDX, RSI, 1, 0))
-        a.lea(RBP, at_index(R10x(), RSI, 1, 0))
-        for k in 0..8
-            a.vpd_rrr(87, k, k, k)
-        # Pointers that move (r12 the query), not an index: an indexed memory operand splits a fused multiply-add
-        # in two micro-operations.
-        a.mov_rr(12, R11x())
-        a.mov_rr(RCX, RSI)
-        l_dot := a.label()
-        a.bind(l_dot)
-        a.vmovups_rm(8, at(12, 0))
-        a.vmovups_rm(9, at(12, 32))
-        ptrs := [RAX, RDX, R10x(), RBP]
-        for k in 0..4
-            fma_m(mut a, 2 * k, 8, at(ptrs[k], 0))
-            fma_m(mut a, 2 * k + 1, 9, at(ptrs[k], 32))
-        for r in [RAX, RDX, R10x(), RBP, 12]
-            a.alu_ri("add", r, 64)
-        a.alu_ri("sub", RCX, 64)
-        a.jcc(CC_NE, l_dot)
-        for k in 0..4
-            ps(mut a, 88, 2 * k, 2 * k, 2 * k + 1)
-            a.vextractf128_hi(2 * k + 1, 2 * k)
-            a.vex_rr(0, 1, 0, 88, 2 * k, 2 * k, 2 * k + 1)
-        for p in 0..2
-            b := 4 * p
-            u := 8 + 2 * p
-            a.vex_rr(1, 1, 0, 20, u, b, b + 2)
-            a.vex_rr(1, 1, 0, 21, u + 1, b, b + 2)
-            a.vex_rr(0, 1, 0, 88, u, u, u + 1)
-        # vhaddps xmm8, xmm8, xmm10: the four scores, then the scale.
-        a.vex_rr(3, 1, 0, 124, 8, 8, 10)
-        a.vex_rm(0, 1, 0, 89, 8, 8, kt(16), 0)
-        a.vmovups_mr128(at(15, 16 * g), 8)
-    a.bind(l_sc_end)
-    # Mask the positions past the count with minus infinity.
-    a.mov_rm(RCX, at(RSP, 192))
-    a.vex_rr(2, 1, 1, 42, 2, 2, RCX)
-    a.vbroadcastss(2, 2)
-    a.vmovups_rm(3, kt(13))
-    a.vmovups_rm(0, at(15, 0))
-    a.vmovups_rm(1, at(15, 32))
-    for h in 0..2
-        ps_m(mut a, 194, 4, 2, kt(14 + h))
-        a.byte(14)
-        a.vex256_rr(1, 3, 74, h, 3, h)
-        a.byte(64)
-    a.vmovups_mr(at(15, 0), 0)
-    a.vmovups_mr(at(15, 32), 1)
 
 ## Row r9's softmax over the block (its scores at r15, outputs r12): `m`, `l` and the outputs rescaled where the block's
 ## largest score is above `m`, then the weights at r15 in place of the scores.
