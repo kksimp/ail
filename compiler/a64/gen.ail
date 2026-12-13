@@ -1514,7 +1514,8 @@ fn Gen.push(mut self, i mir.Inst)
         self.a.b_cond(EQ, slow)
     self.a.ldr(S1, l, 16)
     if float
-        self.a.str_d_idx(r, S1, S2)
+        # `rt.list_pushs` pushes onto a `List[f32]`: a single (ADR 1592).
+        self.store_float(r, S1, S2, 0, if i.name == "rt.list_pushs" then 4 else 8)
     else
         self.store_elem(r, S1, S2, 0, mir.push_bytes(i.name))
     self.a.alu_ri("add", S2, S2, 1)
@@ -1986,10 +1987,10 @@ fn Gen.list_get(mut self, i mir.Inst)
     at := self.list_index(i)
     if self.f.vals[i.dst].is_float()
         d := self.out_fpr(i.dst, X0)
-        if at[0] < 0
-            self.a.ldr_d(d, S2, at[1])
-        else
-            self.a.ldr_d_idx(d, S2, at[0])
+        self.load_float(d, S2, at[0], at[1] / 8, mir.slot_bytes(
+            self.f.vals[i.arg(0)],
+            self.f.vals[i.dst],
+        ))
         self.put_fpr(i.dst, d)
         return
     d := self.out_gpr(i.dst, S1)
@@ -2010,10 +2011,10 @@ fn Gen.list_set(mut self, i mir.Inst)
     if self.f.vals[v].is_float()
         x := self.fpr(v, X0)
         at := self.list_index(i)
-        if at[0] < 0
-            self.a.str_d(x, S2, at[1])
-        else
-            self.a.str_d_idx(x, S2, at[0])
+        self.store_float(x, S2, at[0], at[1] / 8, mir.slot_bytes(
+            self.f.vals[i.arg(0)],
+            self.f.vals[v],
+        ))
         return
     # x0 is free between calls; a stored 0 is `xzr` (ADR 1154).
     r := self.pick_reg(v, 0)
@@ -2040,10 +2041,7 @@ fn Gen.indexed_load(mut self, i mir.Inst)
     x := self.indexed_at(i)
     if self.f.vals[i.dst].is_float()
         d := self.out_fpr(i.dst, X0)
-        if x < 0
-            self.a.ldr_d(d, base, 8 * (-1 - x))
-        else
-            self.a.ldr_d_idx(d, base, x)
+        self.load_float(d, base, x, -1 - x, i.imm)
         self.put_fpr(i.dst, d)
         return
     d := self.out_gpr(i.dst, S1)
@@ -2055,12 +2053,36 @@ fn Gen.indexed_store(mut self, i mir.Inst)
     base := self.gpr(i.arg(0), S0)
     x := self.indexed_at(i)
     if self.f.vals[v].is_float()
-        if x < 0
-            self.a.str_d(self.fpr(v, X0), base, 8 * (-1 - x))
-        else
-            self.a.str_d_idx(self.fpr(v, X0), base, x)
+        self.store_float(self.fpr(v, X0), base, x, -1 - x, i.imm)
         return
     self.store_elem(self.pick_reg(v, 0), base, x, -1 - x, i.imm)
+
+## A float element of `w` bytes at `base[x]` (`x` an index register) or, when `x` is negative, at element `k`,
+## into `d`: 8 a double, 4 a `List[f32]`'s single, widened exactly (ADR 1592).
+fn Gen.load_float(mut self, d int, base int, x int, k int, w int)
+    if w == 4
+        if x < 0
+            self.a.ldr_s(d, base, 4 * k)
+        else
+            self.a.ldr_s_idx(d, base, x)
+        self.a.fop1("fcvt_ds", d, d)
+    elif x < 0
+        self.a.ldr_d(d, base, 8 * k)
+    else
+        self.a.ldr_d_idx(d, base, x)
+
+## The float in `r` stored as an element of `w` bytes: 4 a single (an `f32` value, so exact), 8 a double.
+fn Gen.store_float(mut self, r int, base int, x int, k int, w int)
+    if w == 4
+        self.a.fop1("fcvt_sd", X1, r)
+        if x < 0
+            self.a.str_s(X1, base, 4 * k)
+        else
+            self.a.str_s_idx(X1, base, x)
+    elif x < 0
+        self.a.str_d(r, base, 8 * k)
+    else
+        self.a.str_d_idx(r, base, x)
 
 ## An element of `w` bytes (1, 2, 4 or 8) at `base[x]` (`x` an index register)
 ## or, when `x` is negative, at element `k`. A load zero-extends.

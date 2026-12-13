@@ -1,0 +1,54 @@
+# ADR 1592 (provisional): loops over `List[f32]` that the bounds, hoisting, fill and push passes rewrite. `fill` once
+# gave zeros on the 8-byte layout (the fill pass stored an `f32` register as raw bits).
+fn matvec(m List[f32], x List[f32], rows int, cols int) List[f32]
+    mut out := List[f32]()
+    for r in 0..rows
+        mut s := 0.0.to_f32()
+        for c in 0..cols
+            s = s + m[r * cols + c] * x[c]
+        out.push(s)
+    out
+
+fn scan(mut st List[f32], dt List[f32], n int)
+    for i in 0..n
+        st[i] = st[i] * 0.9.to_f32() + dt[i]
+
+fn fill(n int, v f32) List[f32]
+    mut out := List[f32]()
+    for _i in 0..n
+        out.push(v)
+    out
+
+fn main()
+    rows := 7
+    cols := 13
+    m := [((i * 7) % 11).to_f32() * 0.25.to_f32() - 1.0.to_f32() for i in 0..rows * cols]
+    x := [(i % 5).to_f32() * 0.5.to_f32() for i in 0..cols]
+    print(matvec(m, x, rows, cols))
+    mut st := fill(20, 0.5.to_f32())
+    dt := [i.to_f32() * 0.01.to_f32() for i in 0..20]
+    for _k in 0..5
+        scan(mut st, dt, 20)
+    print(st)
+    mut c := [0.0.to_f32() for _i in 0..8]
+    for i in 0..8
+        c[i] = 1.5.to_f32()
+    print(c)
+    mut grid := [[0.0.to_f32() for _j in 0..4] for _i in 0..3]
+    for i in 0..3
+        for j in 0..4
+            grid[i][j] = (i * 4 + j).to_f32() / 3.0.to_f32()
+    print(grid)
+    mut tot := 0.0
+    for v in m
+        tot += v.to_float()
+    print(tot)
+    mut big := List[f32]()
+    for i in 0..100000
+        big.push(i.to_f32() * 0.001.to_f32())
+    mut s2 := 0.0.to_f32()
+    for i in 0..big.len()
+        s2 = s2 + big[i]
+    print("{s2} {big.sum()} {big[99999]}")
+    parts := [big.slice(k * 25000, k * 25000 + 25000).sum() par for k in 0..4]
+    print(parts)

@@ -107,16 +107,18 @@ fn Lower.dot_window(
     cur = good
     DotSide(list: l.id, from: a, to: end)
 
-## The call: the two counts must be equal (a trap of type.coll.36 otherwise). An `f32` list holds its
-## elements as doubles, so the products are exact and the sum is rounded to `f32` once.
+## The call: the two counts must be equal (a trap of type.coll.36 otherwise). An `f32` list's singles are
+## widened to doubles, so the products are exact and the sum is rounded to `f32` once.
 fn Lower.dot_sum(mut self, a DotSide, b DotSide, e Ty, npos ast.Pos) Val?
     texts := trap_texts("type.coll.36", npos)
     na := op("sub", [a.to, a.from], Ty.Int)
     nb := op("sub", [b.to, b.from], Ty.Int)
     n := call("rt.list_dot_len", [na, nb, texts[0], texts[1]], Ty.Int)
-    s := call("rt.list_dot", [a.list, a.from, b.list, b.from, n], Ty.Float)
     if e == Ty.F32
+        # A `List[f32]` holds singles (ADR 1592): the windows are widened first.
+        s := call("rt.list_f32_dot", [a.list, a.from, b.list, b.from, n], Ty.Float)
         return Val(id: self.f32_round(s), ty: Ty.F32)
+    s := call("rt.list_dot", [a.list, a.from, b.list, b.from, n], Ty.Float)
     Val(id: s, ty: Ty.Float)
 
 ## `recv.dot_rows(m, stride, n)` for a receiver `dot_call` takes; none for any other, which `list_method`
@@ -142,7 +144,14 @@ fn Lower.dot_rows_sum(mut self, a DotSide, m DotSide, stride int, n int, e Ty, n
     texts := trap_texts("type.coll.38", npos)
     xn := op("sub", [a.to, a.from], Ty.Int)
     yn := op("sub", [m.to, m.from], Ty.Int)
-    single := konst(if e == Ty.F32 then 1 else 0, Ty.Int)
+    if e == Ty.F32
+        fr := call(
+            "rt.list_f32_dot_rows",
+            [a.list, a.from, xn, m.list, m.from, yn, stride, n, texts[0], texts[1]],
+            Ty.List(e),
+        )
+        return Val(id: fr, ty: Ty.List(e))
+    single := konst(0, Ty.Int)
     r := call(
         "rt.list_dot_rows",
         [a.list, a.from, xn, m.list, m.from, yn, stride, n, single, texts[0], texts[1]],
