@@ -1343,3 +1343,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1569](1569-rows-iq4-nl-iq4-xs.md) | `rows_iq4_nl`, `rows_iq4_xs`, `sums_iq4_nl`, `sums_iq4_xs`: the non-linear 4-bit IQ4_NL and IQ4_XS blocks of GGUF files, AVX2 and `sdot` kernels (type.bytes.69) *(delegated)* | Accepted | 2026-12-12 |
 | [1575](1575-rows-tq2-0.md) | `rows_tq2_0`, `sums_tq2_0`: the ternary TQ2_0 blocks of GGUF files read in place, AVX2 and `sdot` kernels (type.bytes.75) *(delegated)* | Accepted | 2026-12-12 |
 | [1590](1590-rows-q6k-sb.md) | `ys.rows_q6_k_sb(...)`: Q6_K prompt blocks with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.80) *(delegated)* | Accepted | 2026-12-13 |
+| [1591](1591-rows-q3k-sb.md) | `ys.rows_q3_k_sb(...)`: Q3_K rows with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.81) *(delegated)* | Accepted | 2026-12-13 |
