@@ -5,14 +5,17 @@
 ## - a sum's 16 partials are four registers (numbers `16 i + 4 q + l`, `l < 4`), each number fused in (`fmla`); the
 ##   halves of every block of 16 run as two passes over the numbers, each with 24 accumulators in v0 to v23 (part `q`
 ##   of sum `3 a + b`, head `a`, key `b`, in v(12 (q % 2) + 3 a + b));
-## - the numbers go in chunks of `S32_CHUNK_BYTES`, each pass of a chunk loading its accumulators from the stack and
-##   storing them back, so the second pass reads the seven rows from the first level of the cache;
+## - the numbers go in chunks of `S32_CHUNK_BYTES`, each pass of a chunk loading its accumulators from the group's 768
+##   bytes of partial sums (`acc`, sum `s`'s 16 at `64 s`) and storing them back, so the second pass reads the seven
+##   rows from the first level of the cache; `mode` bit 1 starts from those partial sums (else zero), bit 2 keeps them
+##   (no tree, no outputs);
 ## - the tree is `att32_tree`: `s[l] + s[l + 8]`, then `+ s[l + 4]`, then `ext` and `fadd` (`s0 + s2`, `s1 + s3`)
 ##   and `faddp`.
 ## It works in v8 to v15, so its entry keeps d8 to d15 (kernels_save.ail). x0 = blk; x1 to x4 the heads, x5 the
 ## group's first key, x6 the bytes from one key to the next, x7 the groups left, x8 the bytes of `body`, x9 the
 ## group's offset in the outputs, x10 and x11 the chunk's start and end, x12 to x14 the keys, x15 and x16 the
-## position and the position 16 bytes on, x17 the pass's end. v24 to v26 the keys' four singles, v27 and v28 a head's.
+## position and the position 16 bytes on, x17 the pass's end, x19 (kept on the stack) the group's partial sums.
+## v24 to v26 the keys' four singles, v27 and v28 a head's.
 use codegen
 
 pub fn is_s32_kernel(name str) bool
@@ -29,7 +32,8 @@ fn fadd_s32(mut a Asm, d int, n int, m int)
     a.word(1310774272 + m * 65536 + n * 32 + d)
 
 pub fn gen_s32_kernel(mut a Asm)
-    a.alu_ri("sub", SP, SP, 768)
+    a.alu_ri("sub", SP, SP, 16)
+    a.str(19, SP, 0)
     for i in 0..4
         a.ldr(1 + i, 0, 8 * i)
     a.ldr(5, 0, 32)
@@ -38,17 +42,23 @@ pub fn gen_s32_kernel(mut a Asm)
     a.ldr(8, 0, 56)
     a.shift_ri("lsl", 8, 8, 2)
     a.mov_ri(9, 0)
+    a.ldr(19, 0, 104)
     a.ldr_s(31, 0, 96)
     l_group := a.label()
     a.bind(l_group)
     a.mov_rr(12, 5)
     a.alu_rr("add", 13, 12, 6)
     a.alu_rr("add", 14, 13, 6)
-    # Both passes' accumulators start at zero.
+    # The group's partial sums start at zero unless `mode` bit 1 says they go on from the buffer.
+    l_kept := a.label()
+    a.ldr(10, 0, 112)
+    a.tst_ri(10, 1)
+    a.b_cond(NE, l_kept)
     a.vzero(0)
     for k in 0..24
-        a.str_q(0, SP, 32 * k)
-        a.str_q(0, SP, 32 * k + 16)
+        a.str_q(0, 19, 32 * k)
+        a.str_q(0, 19, 32 * k + 16)
+    a.bind(l_kept)
     a.mov_ri(10, 0)
     l_chunk := a.label()
     a.bind(l_chunk)
@@ -56,8 +66,9 @@ pub fn gen_s32_kernel(mut a Asm)
     a.cmp_rr(11, 8)
     a.csel(11, 8, 11, GT)
     for h in 0..2
-        for k in 0..24
-            a.ldr_q(k, SP, 384 * h + 16 * k)
+        for q in 0..2
+            for s in 0..12
+                a.ldr_q(12 * q + s, 19, 64 * s + 32 * h + 16 * q)
         a.alu_ri("add", 15, 10, 32 * h)
         a.alu_ri("add", 17, 11, 32 * h)
         l_in := a.label()
@@ -75,17 +86,23 @@ pub fn gen_s32_kernel(mut a Asm)
         a.alu_ri("add", 15, 15, 64)
         a.cmp_rr(15, 17)
         a.b_cond(LO, l_in)
-        for k in 0..24
-            a.str_q(k, SP, 384 * h + 16 * k)
+        for q in 0..2
+            for s in 0..12
+                a.str_q(12 * q + s, 19, 64 * s + 32 * h + 16 * q)
     a.mov_rr(10, 11)
     a.cmp_rr(11, 8)
     a.b_cond(LO, l_chunk)
-    # The tree of each sum: pass `h`, part `q` at [sp + 384 h + 192 q + 16 s].
+    # Unless `mode` bit 2 keeps the partial sums, the tree of each: partials `4 j` to `4 j + 3` of sum `s` at
+    # [x19 + 64 s + 16 j].
+    l_next := a.label()
+    a.ldr(10, 0, 112)
+    a.tst_ri(10, 2)
+    a.b_cond(NE, l_next)
     for s in 0..12
-        a.ldr_q(0, SP, 16 * s)
-        a.ldr_q(1, SP, 192 + 16 * s)
-        a.ldr_q(2, SP, 384 + 16 * s)
-        a.ldr_q(3, SP, 576 + 16 * s)
+        a.ldr_q(0, 19, 64 * s)
+        a.ldr_q(1, 19, 64 * s + 16)
+        a.ldr_q(2, 19, 64 * s + 32)
+        a.ldr_q(3, 19, 64 * s + 48)
         fadd_s32(mut a, 0, 0, 2)
         fadd_s32(mut a, 1, 1, 3)
         fadd_s32(mut a, 0, 0, 1)
@@ -98,9 +115,12 @@ pub fn gen_s32_kernel(mut a Asm)
         a.ldr(16, 0, 64 + 8 * (s / 3))
         a.alu_rr("add", 16, 16, 9)
         a.str_d(0, 16, 8 * (s % 3))
+    a.bind(l_next)
     a.alu_ri("add", 9, 9, 24)
     a.alu_rr("add", 5, 14, 6)
+    a.alu_ri("add", 19, 19, 768)
     a.alu_ri("sub", 7, 7, 1)
     a.cbnz(7, l_group)
-    a.alu_ri("add", SP, SP, 768)
+    a.ldr(19, SP, 0)
+    a.alu_ri("add", SP, SP, 16)
     a.ret()
