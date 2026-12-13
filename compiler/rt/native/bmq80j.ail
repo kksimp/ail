@@ -1,0 +1,33 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The exact form's Q8_0 block sums with the plane join in the kernel's store (type.bytes.56, ADR 1469), for the formats
+## `rows_qx_lanes` rewrites as Q8_0 blocks (Q4_0, Q5_0, MXFP4, IQ4_NL, IQ4_XS: rows_qx.ail). For 16 lanes, five tokens of
+## three digit planes each, the activations are first put in plane order (`vec_lanes3`, bmq4kj.ail), so that
+## `rt.vec_mq80j_dp` joins each block's planes in registers before the sums are stored: four tokens with no lane crossing,
+## token 4 by shifts and a pairwise add. The separate pass over the sums (`vec_join3`, 12 to 17% of the instructions of an
+## exact MoE prompt on ARM64) goes. Assembled on x86-64 (compiler/x64/kernels_mq80.ail) and ARM64
+## (compiler/a64/kernels_mqdp.ail); these bodies are their definitions.
+
+## `vec_mq80_dp` on activations in plane order, then for `tw` 16 each block's group joined (`lanes3_join`, one group of
+## 16 lanes a block). Other `tw` as `vec_mq80_dp`.
+fn vec_mq80j_dp(p int, x int, d int, nb int, rows int, tw int)
+    vec_mq80_dp(p, x, d, nb, rows, tw)
+    if tw == 16
+        lanes3_join(d, rows * nb)
+
+## The EVEX form (AVX512-VNNI, `dp_z`): the same definition.
+fn vec_mq80j_dz(p int, x int, d int, nb int, rows int, tw int)
+    vec_mq80j_dp(p, x, d, nb, rows, tw)
+
+## Whether three planes in `tw` lanes take the joining kernel: 16 lanes and a dot-product form (x86-64 VNNI, ARM64
+## `sdot`).
+fn mq80j_ok(tw int) bool
+    tw == 16 and dp_ok()
+
+## The sums of `rows` Q8_0 rows from `p` against `x` (in plane order) into `d`, joined (the form the CPU has).
+fn mq80j_run(p int, x int, d int, nb int, rows int)
+    if dp_z()
+        vec_mq80j_dz(p, x, d, nb, rows, 16)
+    else
+        vec_mq80j_dp(p, x, d, nb, rows, 16)
