@@ -87,7 +87,7 @@ fn vec_iq3_tab() int
     0
 
 ## Whether the assembled kernels run: x86-64 (AVX2 is the baseline), ARM64 with `sdot`; `AIL_ROWS4=0` turns them off.
-## Sixteen tokens at a time (the `_t16` kernels) on x86-64 only.
+## x86-64: the token takes (`vec_riq2_take*`) are kernels there only.
 fn riq3_x64() bool
     t := target()
     t == 0 or t == 3
@@ -99,7 +99,7 @@ fn riq3_fast() bool
 ## The control words of a call: 0 the weights of the first row, 8 the activations (plane `p` at `+ p * blk[48]`), 16 the
 ## rows, 24 `nb`, 32 `sx` (one double a super-block), 40 the doubles out (one a row, in order), 48 the columns
 ## (`256 * nb`), 56 the bytes of a row, 64 the codebook table (`rt.vec_iq3_tab`), 72 the sign and scale table
-## (`rt.vec_iq2_tab`), 88 the x64 sixteen-token kernels' 512-byte tile.
+## (`rt.vec_iq2_tab`), 88 the sixteen-token kernels' 512-byte tile.
 RIQ3_BLK := 128
 
 ## `ys.rows_iq3_*` and `ys.rows_iq1_*` (lowered by compiler/mir/lower_iq3.ail after `rows_iq3_check`): `span` is
@@ -153,14 +153,17 @@ fn rows_iq3(
     xs := blk + RIQ3_BLK
     ss := xs + 16 * cols
     os := ss + 128 * nb
-    # The x64 sixteen-token kernels' tile: a super-block's blocks made once (`blk[88]`, 512 bytes).
+    # The sixteen-token kernels' tile: a super-block's blocks made once (`blk[88]`, 512 bytes).
     store64(blk + 88, os + 128 * rows)
     fast := riq3_fast()
     mut t0 := 0
     while t0 < k
         left := k - t0
-        g := if not fast then 1 elif left >= 16
-            and riq3_x64() then 16 elif left >= 8 then 8 elif left >= 4 then 4 elif left >= 2 then 2 else 1
+        g := if not fast then 1 elif left
+            >= 16 then 16 elif left
+            >= 8 then 8 elif left
+            >= 4 then 4 elif left
+            >= 2 then 2 else 1
         riq2_take_at(blk, xa, xs, nb, tw, t0, g)
         for j in 0..g
             tk := t0 + j

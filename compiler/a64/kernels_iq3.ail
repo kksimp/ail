@@ -17,9 +17,8 @@
 ## v8 to v15 are not used (they are the caller's).
 use codegen
 
-## The sixteen-token forms (`_t16`) are x86-64 kernels only; here they keep their definitions (never called: `riq3_x64`).
 pub fn is_iq3_kernel(name str) bool
-    name == "rt.vec_iq3_tab" or (name.starts_with("rt.vec_riq3_") and not name.ends_with("_t16"))
+    name == "rt.vec_iq3_tab" or name.starts_with("rt.vec_riq3_")
 
 pub fn gen_iq3_kernel(mut a Asm, name str)
     if name == "rt.vec_riq3_ok"
@@ -35,11 +34,14 @@ pub fn gen_iq3_kernel(mut a Asm, name str)
             a.word(t[4 * i] + 256 * t[4 * i + 1] + 65536 * t[4 * i + 2] + 16777216 * t[4 * i + 3])
         return
     fmt := if name.contains("_xxs_") then 0 elif name.contains("_s_") then 1 elif name.contains("_1s_") then 2 else 3
-    if name.ends_with("_t2") or name.ends_with("_t4") or name.ends_with("_t8")
+    if name.ends_with("_t2")
+        or name.ends_with("_t4")
+        or name.ends_with("_t8")
+        or name.ends_with("_t16")
         riq3_kernel_t(
             mut a,
             fmt,
-            if name.ends_with("_t2") then 2 elif name.ends_with("_t4") then 4 else 8,
+            if name.ends_with("_t2") then 2 elif name.ends_with("_t4") then 4 elif name.ends_with("_t8") then 8 else 16,
         )
         return
     riq3_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
@@ -226,6 +228,8 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
         [4598175219545276416, 4607182418800017408, 4593671619917905920, 4593671619917905920][fmt],
     )
     a.fmov_dx(6, 10)
+    if tw == 16
+        a.ldr(16, 0, 88)
     row := a.label()
     sb := a.label()
     a.bind(row)
@@ -237,24 +241,67 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
         a.str_d(3, 7, 8 * t)
     a.bind(sb)
     a.lprfm(1, 1024, 0)
-    for t in 0..tw
-        a.vzero(IQ2_TOK_ACC[t])
-    for ib in 0..8
-        iq3_block(mut a, fmt, ib)
+    if tw == 16
+        # Sixteen tokens: the super-block's eight blocks made once into the tile at x16 (v16, v17, v7 a block), then
+        # two passes of eight tokens over it, each folded as eight tokens fold (x5 and x7 moved on by eight doubles for
+        # the second).
+        for ib in 0..8
+            iq3_block(mut a, fmt, ib)
+            a.str_q(16, 16, 48 * ib)
+            a.str_q(17, 16, 48 * ib + 16)
+            a.str_q(7, 16, 48 * ib + 32)
+        for h in 0..2
+            for t in 0..8
+                a.vzero(IQ2_TOK_ACC[t])
+            for ib in 0..8
+                a.ldr_q(16, 16, 48 * ib)
+                a.ldr_q(17, 16, 48 * ib + 16)
+                a.ldr_q(7, 16, 48 * ib + 32)
+                for t in 0..8
+                    iq3_dot(mut a, fmt, t, 256 * (8 * h + t) + 32 * ib)
+            if h == 1
+                a.alu_ri("add", 5, 5, 64)
+                a.alu_ri("add", 7, 7, 64)
+            iq3_fold_t(mut a, fmt, 8)
+            if h == 1
+                a.alu_ri("sub", 5, 5, 64)
+                a.alu_ri("sub", 7, 7, 64)
+    else
         for t in 0..tw
-            acc := IQ2_TOK_ACC[t]
-            a.ldr_q(20, 2, 256 * t + 32 * ib)
-            a.ldr_q(21, 2, 256 * t + 32 * ib + 16)
-            a.vzero(26)
-            a.lsdot(26, 16, 20)
-            if fmt != 3
-                a.lsdot(26, 17, 21)
-                a.vmla_elem(acc, 26, 7, 0)
-            else
-                a.vzero(27)
-                a.lsdot(27, 17, 21)
-                a.vmla_elem(acc, 26, 7, 0)
-                a.vmla_elem(acc, 27, 7, 1)
+            a.vzero(IQ2_TOK_ACC[t])
+        for ib in 0..8
+            iq3_block(mut a, fmt, ib)
+            for t in 0..tw
+                iq3_dot(mut a, fmt, t, 256 * t + 32 * ib)
+        iq3_fold_t(mut a, fmt, tw)
+    a.alu_ri("add", 1, 1, [98, 110, 50, 56][fmt])
+    a.alu_ri("add", 2, 2, 256 * tw)
+    a.alu_ri("add", 5, 5, 8 * tw)
+    a.alu_ri("sub", 4, 4, 1)
+    a.cbnz(4, sb)
+    a.alu_ri("add", 7, 7, 8 * tw)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, row)
+    a.ret()
+
+## Token `t`'s activations at `x2 + disp` against the block (v16, v17, scales in v7) into its accumulator.
+fn iq3_dot(mut a Asm, fmt int, t int, disp int)
+    acc := IQ2_TOK_ACC[t]
+    a.ldr_q(20, 2, disp)
+    a.ldr_q(21, 2, disp + 16)
+    a.vzero(26)
+    a.lsdot(26, 16, 20)
+    if fmt != 3
+        a.lsdot(26, 17, 21)
+        a.vmla_elem(acc, 26, 7, 0)
+    else
+        a.vzero(27)
+        a.lsdot(27, 17, 21)
+        a.vmla_elem(acc, 26, 7, 0)
+        a.vmla_elem(acc, 27, 7, 1)
+
+## The fold of `tw` tokens' accumulators into their row sums at x7 (`sx` at x5).
+fn iq3_fold_t(mut a Asm, fmt int, tw int)
     if fmt == 3
         # IQ1_M's `d`: the top 4 bits of its four scale words, low word first.
         a.ldrh_off(11, 1, 24)
@@ -279,12 +326,3 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
         a.ldr_d(3, 7, 8 * t)
         a.fop("fadd", 3, 3, 0)
         a.str_d(3, 7, 8 * t)
-    a.alu_ri("add", 1, 1, [98, 110, 50, 56][fmt])
-    a.alu_ri("add", 2, 2, 256 * tw)
-    a.alu_ri("add", 5, 5, 8 * tw)
-    a.alu_ri("sub", 4, 4, 1)
-    a.cbnz(4, sb)
-    a.alu_ri("add", 7, 7, 8 * tw)
-    a.alu_ri("sub", 6, 6, 1)
-    a.cbnz(6, row)
-    a.ret()

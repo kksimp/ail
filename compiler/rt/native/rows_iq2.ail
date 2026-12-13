@@ -86,7 +86,7 @@ fn riq2_fast() bool
 
 ## The control words of a call: 0 the weights of the first row, 8 the activations (plane `p` at `+ p * blk[48]`), 16 the
 ## rows, 24 `nb`, 32 `sx` (one double a super-block), 40 the doubles out (one a row, in order), 48 the columns
-## (`256 * nb`), 56 the bytes of a row, 64 the table, 88 the x64 sixteen-token kernels' 512-byte tile, 96 to 120 the
+## (`256 * nb`), 56 the bytes of a row, 64 the table, 88 the sixteen-token kernels' 512-byte tile, 96 to 120 the
 ## words of `vec_riq2_take*` (`riq2_take_at`).
 RIQ2_BLK := 128
 
@@ -130,7 +130,7 @@ fn rows_iq2(
         riq2_run(fmt, blk, wa, xa, sa, y, rows, if n == cols then 1 else 3)
         store64(yq, load64(yq) + rows)
         return
-    # Several tokens, sixteen (x86-64), eight or up to four at a time where the kernels run (`riq2_run_t`): each token's plane taken out of the lanes into the scratch
+    # Several tokens, sixteen, eight or up to four at a time where the kernels run (`riq2_run_t`): each token's plane taken out of the lanes into the scratch
     # (super-block `b` of the group's token `j` at `xs + 256 * (b * g + j)`; one token: its plane) and its `sx` gathered (`g` doubles a super-block), the group's rows run
     # at once, then spread to element `row * k + token`. Two 4-byte groups a word, each read as the high half of the
     # word before it (`t` or the group past 0) so nothing is read past `xt`.
@@ -138,9 +138,9 @@ fn rows_iq2(
     xs := blk + RIQ2_BLK
     ss := xs + 16 * cols
     os := ss + 128 * nb
-    # The x64 sixteen-token kernels' tile: a super-block's blocks made once (`blk[88]`, 512 bytes).
+    # The sixteen-token kernels' tile: a super-block's blocks made once (`blk[88]`, 512 bytes).
     store64(blk + 88, os + 128 * rows)
-    most := if not riq2_fast() then 1 elif riq3_x64() then 16 else 8
+    most := if riq2_fast() then 16 else 1
     mut t0 := 0
     while t0 < k
         g := if k - t0 >= 16
