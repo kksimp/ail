@@ -2,8 +2,8 @@
 # the definition written here with `f32` operations and a fused multiply-add built from `float` (the product exact, the
 # sum rounded to odd, then to `f32`): 1 to 13 rows, `hd` of 8 to 144 (the multiples of 16 assembled, the others the
 # runtime's AIL), 1 to 90 positions, offsets and strides, rows of one token or a tile of tokens. A tile's rows equal the
-# rows of each token alone. Every other case has a soft cap. The digest of every output's bits is the same on every
-# target.
+# rows of each token alone. Every other case has a soft cap, every third a sliding window. The digest of every output's
+# bits is the same on every target.
 
 fn step(x int) int
     x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
@@ -70,7 +70,7 @@ fn dot(q List[float], k List[float]) float
         d = fma32(q[i], k[i], d)
     d
 
-## The definition: row `r` of `rows` against positions `0..n0 + r / grp`.
+## The definition: row `r` of `rows` against positions `lo..n`, `n = n0 + r / grp`, `lo = max(0, n - win)` with a window.
 fn reference(
     q List[float],
     qb int,
@@ -85,6 +85,7 @@ fn reference(
     vb int,
     scale float,
     cap float,
+    win int,
 ) List[float]
     sc := r32(if cap != 0.0 then scale / cap else scale)
     c32 := r32(cap)
@@ -92,14 +93,18 @@ fn reference(
     for r in 0..rows
         qr := [r32(q[qb + r * hd + i]) for i in 0..hd]
         n := n0 + r / grp
+        lo := if win > 0 then (n - win).max(0) else 0
         mut m := -float.INF
         mut l := 0.0
         mut o := [0.0 for _i in 0..hd]
         for j in 0..(n + 15) / 16
             c := (n - 16 * j).min(16)
+            f := lo - 16 * j
+            if f >= 16
+                continue
             mut s := [-float.INF for _t in 0..16]
             mut mb := -float.INF
-            for t in 0..c
+            for t in f.max(0)..c
                 k := [ks[j].f16_le(kb + t * step_ + 2 * i) for i in 0..hd]
                 s[t] = r32(dot(qr, k) * sc)
                 if cap != 0.0
@@ -166,14 +171,15 @@ fn main()
                 q.push((((x >> 11) & 4194303) % 2000001 - 1000000).to_float() * 0.0000025)
             scale := 1.0 / hd.to_float().sqrt()
             cap := if trial % 2 == 1 then 0.75 + 0.5 * trial.to_float() else 0.0
+            win := if trial % 3 == 2 then 1 + ((x >> 25) & 65535) % 40 else 0
             mut got := [0.5]
-            got.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step_, vs, vb, scale, cap)
-            want := reference(q, qb, rows, hd, n0, grp, ks, kb, step_, vs, vb, scale, cap)
+            got.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step_, vs, vb, scale, cap, win)
+            want := reference(q, qb, rows, hd, n0, grp, ks, kb, step_, vs, vb, scale, cap, win)
             cases += 1
             if got[0] == 0.5 and same(got[1..], want)
                 good += 1
             else
-                print("differs: hd {hd} trial {trial} rows {rows} grp {grp} n0 {n0}")
+                print("differs: hd {hd} trial {trial} rows {rows} grp {grp} n0 {n0} win {win}")
             for v in got
                 digest = (digest * 31 + (bits(v) & 1073741823)) % 1000000007
             # A tile's rows are the rows of each of its tokens alone.
@@ -194,6 +200,7 @@ fn main()
                     vb,
                     scale,
                     cap,
+                    win,
                 )
             if not same(alone, got[1..])
                 print("a tile differs from its tokens: hd {hd} trial {trial}")
