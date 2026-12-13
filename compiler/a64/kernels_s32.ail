@@ -125,11 +125,11 @@ pub fn gen_s32_kernel(mut a Asm)
     a.alu_ri("add", SP, SP, 16)
     a.ret()
 
-## `rt.vec_s32h(blk)` (type.bytes.77): one head against `count` keys as they are, half precision or bfloat16 (`bf`),
+## `rt.vec_s32h(blk)` (type.bytes.77): one head against `count` keys as they are, half precision, bfloat16 or `f32` (`bf` 0, 1, 2),
 ## each number a single-precision score times `scale` stored as a double. The AIL body of `s32h_def`
 ## (compiler/rt/native/nn32.ail) is the definition, which this equals bit for bit: four keys at a time (then one),
 ## each key's 16 partials in four registers as `vec_s32x4`'s (numbers `16 i + 4 q + l`, `l < 4`), its sixteen numbers
-## of a step loaded as they are and widened exactly (`fcvtl` and `fcvtl2`, or `shll` and `shll2` 16) and fused in
+## of a step loaded as they are and widened exactly (`fcvtl` and `fcvtl2`, or `shll` and `shll2` 16; `f32` loaded at twice the position, x11 to x14) and fused in
 ## (`fmla`); then the tree of `vec_s32x4`. It works in v8 to v15, so its entry keeps d8 to d15 (kernels_save.ail).
 ## x0 = blk; x7 the head and x1 its position, x2 to x5 the keys, x6 the bytes from one key to the next, x8 the keys
 ## left, x9 the bytes of `body` in the keys, x10 the outputs, x15 and x16 the position in the keys and 16 bytes on.
@@ -145,18 +145,23 @@ pub fn gen_s32h_kernel(mut a Asm)
     a.ldr(10, 0, 40)
     a.ldr_s(31, 0, 48)
     l_bf := a.label()
+    l_f32 := a.label()
     l_end := a.label()
     a.ldr(11, 0, 56)
     a.tst_ri(11, 1)
     a.b_cond(NE, l_bf)
-    s32h_keys(mut a, false, l_end)
+    a.tst_ri(11, 2)
+    a.b_cond(NE, l_f32)
+    s32h_keys(mut a, 0, l_end)
     a.bind(l_bf)
-    s32h_keys(mut a, true, l_end)
+    s32h_keys(mut a, 1, l_end)
+    a.bind(l_f32)
+    s32h_keys(mut a, 2, l_end)
     a.bind(l_end)
     a.ret()
 
 ## The keys of `vec_s32h`, four at a time while four are left, then one at a time; then a branch to `l_end`.
-fn s32h_keys(mut a Asm, bf bool, l_end int)
+fn s32h_keys(mut a Asm, bf int, l_end int)
     for nk in [4, 1]
         l_top := a.label()
         l_done := a.label()
@@ -172,14 +177,25 @@ fn s32h_keys(mut a Asm, bf bool, l_end int)
         l_in := a.label()
         a.bind(l_in)
         a.alu_ri("add", 16, 15, 16)
+        # `f32` keys (`bf` 2): four loads at twice the position (x12, x13, x14, x11).
+        fx := [12, 13, 14, 11]
+        if bf == 2
+            a.alu_rr("add", 12, 15, 15)
+            for q in 1..4
+                a.alu_ri("add", fx[q], 12, 16 * q)
         for q in 0..4
             a.ldr_q(16 + q, 1, 16 * q)
         for b in 0..nk
+            if bf == 2
+                for q in 0..4
+                    a.ldr_q_reg(22 + q, 2 + b, fx[q])
+                    fmla_s32(mut a, 4 * b + q, 16 + q, 22 + q)
+                continue
             a.ldr_q_reg(20, 2 + b, 15)
             a.ldr_q_reg(21, 2 + b, 16)
             for q in 0..4
                 src := 20 + q / 2
-                if bf
+                if bf == 1
                     if q % 2 == 0
                         a.vshll16(22 + q, src)
                     else

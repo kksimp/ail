@@ -32,6 +32,11 @@ One to three heads (a token of decode, or a few) go one head at a time against t
 (`rt.vec_s32h`): each key widened exactly as it is loaded, six keys at a time on x86-64 and four on ARM64, the same
 partial sums and tree, so the same numbers. With so few heads widening keys into a buffer first would cost a second
 pass over them for little reuse; with four heads or more the shared widening costs less. `s32h_def` is its definition.
+On x86-64 it prefetches each key 16 KiB ahead (decode 4 threads 11.5 -> 12.8 tokens a second against 4 KiB).
+
+`sc.scores32_f32(...)` takes `f32` keys (4 bytes a number) the same way: copied instead of widened, loaded as they are
+in `vec_s32h`. Models keep small matrices in `f32` (routers, Gemma 3n and 4 input gates and projections) that a runner
+multiplies by the same tokens.
 
 ## Options considered
 
@@ -54,4 +59,4 @@ pass over them for little reuse; with four heads or more the shared widening cos
   12.4 -> 19.6 (llama.cpp 23.5).
 - One head (x86-64 cloud VM, 1 thread, F16 rows from memory): 30 GB/s of keys against 13 for `scores_f16`.
 - The kernels keep ymm8 to ymm13 (x86-64) and d8 to d15 (ARM64, through kernels_save.ail).
-- tests/native/run/nn_scores32.ail checks 402 calls (several chunks of keys and blocks of heads, and one to three heads, among them) against a reference in AIL, natively and for ARM64 under qemu.
+- tests/native/run/nn_scores32.ail checks 603 calls (several chunks of keys and blocks of heads, one to three heads and `f32` keys among them) against a reference in AIL, natively and for ARM64 under qemu.
