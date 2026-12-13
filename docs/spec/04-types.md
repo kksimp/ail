@@ -1994,6 +1994,35 @@ fn main()
     print(ys)                            # [2176.0]
 ```
 
+**type.bytes.80** — *(experimental)* `ys.rows_q6_k_sb(w, xt, sx, nb, r0, r1)` on a `List[float]` is `rows_q6_k_fast`
+(`type.bytes.55`) with its order and precision fixed, for one token or a prompt block: `xt` is one token's `256 * nb` `i8`
+activations, or 4, 8 or 16 lanes of `block_i8(256 * nb)` (`type.bytes.24`) holding `k = sx.len() / nb` tokens, and `sx` holds
+one number a super-block and token, at `block * k + token`. For each row `r0..r1` and token it starts from 0.0 and adds its
+super-blocks in order as `acc = acc + (d * sx) * isum`, every multiply and add rounded on its own in double, `isum` the exact
+`sum(scale * v)` of `type.bytes.55`. It pushes `(r1 - r0) * k` floats, element `row * k + token`. The results are the same
+bits on every target, and a token gives the same float alone or in lanes. A trap unless `nb` is 1 to 1048576, the rows lie
+inside `w`, `sx` is a non-empty multiple of `nb` long, and `xt` is one token's bytes with `k` 1 or lanes holding `k` tokens at
+least. *(ADR 1590)*
+
+```ail rules=type.bytes.80
+fn main()
+    # One Q6_K super-block: every 6-bit weight 33 (`q - 32` = 1), the sixteen scales 1, 2, ..., 16, `d` = 0.5.
+    mut blk := List[u8]()
+    for _i in 0..128
+        blk.push_u8(0x11)
+    for _i in 0..64
+        blk.push_u8(0xaa)
+    for g in 0..16
+        blk.push_u8(g + 1)
+    blk.push_f16_le(0.5)
+    w := bytes.from_list(blk)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    mut ys := List[float]()
+    # isum = 32 * (1 + ... + 16) = 4352, times 0.5 * 1.0.
+    ys.rows_q6_k_sb(w, xt, [1.0], 1, 0, 1)
+    print(ys)                            # [2176.0]
+```
+
 **type.bytes.56** — *(experimental)* `ys.rows_q4_k_planes(w, xt, sx, nb, r0, r1)` on a `List[float]` is `rows_q4_k`
 (`type.bytes.33`) for `k = sx.len() / nb` tokens (1 to 5) of three `i8` digit planes each, the exact form of a prompt block:
 `xt` holds them in the lanes of `block_i8(256 * nb)` (`type.bytes.24`), lanes `3j..3j + 2` the planes of token `j`, or one

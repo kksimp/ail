@@ -9,9 +9,13 @@
 ## - `exp32` is its operations one by one (`vmulps`, `vaddps`, `vroundps` toward minus infinity, `vsubps`, the power of two
 ##   built in the exponent bits), never fused, 0.0 below -87;
 ## - each output is fused in position order, eight outputs a register, 64 at a time (16 for the rest of a row).
+## - a block's rows go in three passes, the scores of every row, then their softmax, then their outputs, so that the
+##   chains of one row (a score's partials, `exp32`, the outputs) run beside the next row's; the order of each row's
+##   operations is the definition's. One thread, one Llama 3.2 1B layer (hd 64), 256 tokens at 1,792..2,048: 100 ms -> 85 ms with
+##   the score loop on moving pointers (an indexed memory operand splits a fused multiply-add in two).
 ## The callee-saved ymm8 to ymm13 are kept on the stack, and rbx, rbp, r12 to r15 pushed.
-## rdi = blk; rbx the constants, rsi 4 * hd, r13 the keys, r14 the values, r15 the weights (the scores at r15 + 64),
-## r8 the block, r9 the row, r11 and r12 the row's queries and outputs. Stack: 0..191 ymm8 to ymm13, 192 the row's count
+## rdi = blk; rbx the constants, rsi 4 * hd, r13 the keys, r14 the values, r15 the rows' scores and weights (64 bytes
+## a row; r15 moved to the row's while a pass is on it), r8 the block, r9 the row, r11 and r12 the row's queries and outputs. Stack: 0..191 ymm8 to ymm13, 192 the row's count
 ## of positions in the block, 200 the positions of the last row, 208 the blocks.
 use codegen
 
@@ -218,7 +222,13 @@ fn block_body(mut a Asm)
     a.alu_ri("add", RDX, 32)
     a.alu_ri("sub", RBP, 8)
     a.jcc(CC_NE, l_v)
-    # The rows.
+    # The rows, in three passes over them (scores, softmax, outputs) so that one row's chains run beside the next's.
+    for phase in 0..3
+        rows_pass(mut a, phase)
+
+## One pass over the rows that reach block r8: for each, rcx its count of positions (also at [rsp + 192]), r11 and r12
+## its queries and outputs, and r15 moved to its 64 bytes of scores and weights for the phase's body.
+fn rows_pass(mut a Asm, phase int)
     a.alu_rr("xor", 9, 9)
     l_row := a.label()
     l_next := a.label()
@@ -242,7 +252,18 @@ fn block_body(mut a Asm)
     a.mov_rr(12, R11x())
     a.alu_rm("add", R11x(), at(RDI, 88))
     a.alu_rm("add", 12, at(RDI, 96))
-    row_body(mut a)
+    a.mov_rr(RAX, 9)
+    a.shift_ri("shl", RAX, 6)
+    a.alu_rr("add", 15, RAX)
+    if phase == 0
+        row_scores(mut a)
+    elif phase == 1
+        row_softmax(mut a)
+    else
+        row_outputs(mut a)
+    a.mov_rr(RAX, 9)
+    a.shift_ri("shl", RAX, 6)
+    a.alu_rr("sub", 15, RAX)
     a.bind(l_next)
     a.alu_ri("add", 9, 1)
     a.jmp(l_row)
@@ -254,8 +275,8 @@ fn R10x() int
 fn R11x() int
     11
 
-## Row r9 (queries r11, outputs r12) against the block; its count of positions at [rsp + 192].
-fn row_body(mut a Asm)
+## Row r9's scores (queries r11) against the block, masked past its count of positions ([rsp + 192]), at r15.
+fn row_scores(mut a Asm)
     # Scores, a group of four keys at a time while the group starts below the count.
     l_sc_end := a.label()
     for g in 0..4
@@ -270,18 +291,22 @@ fn row_body(mut a Asm)
         a.lea(RBP, at_index(R10x(), RSI, 1, 0))
         for k in 0..8
             a.vpd_rrr(87, k, k, k)
-        a.alu_rr("xor", RCX, RCX)
+        # Pointers that move (r12 the query), not an index: an indexed memory operand splits a fused multiply-add
+        # in two micro-operations.
+        a.mov_rr(12, R11x())
+        a.mov_rr(RCX, RSI)
         l_dot := a.label()
         a.bind(l_dot)
-        a.vmovups_rm(8, at_index(R11x(), RCX, 1, 0))
-        a.vmovups_rm(9, at_index(R11x(), RCX, 1, 32))
+        a.vmovups_rm(8, at(12, 0))
+        a.vmovups_rm(9, at(12, 32))
         ptrs := [RAX, RDX, R10x(), RBP]
         for k in 0..4
-            fma_m(mut a, 2 * k, 8, at_index(ptrs[k], RCX, 1, 0))
-            fma_m(mut a, 2 * k + 1, 9, at_index(ptrs[k], RCX, 1, 32))
-        a.alu_ri("add", RCX, 64)
-        a.alu_rr("cmp", RCX, RSI)
-        a.jcc(CC_B, l_dot)
+            fma_m(mut a, 2 * k, 8, at(ptrs[k], 0))
+            fma_m(mut a, 2 * k + 1, 9, at(ptrs[k], 32))
+        for r in [RAX, RDX, R10x(), RBP, 12]
+            a.alu_ri("add", r, 64)
+        a.alu_ri("sub", RCX, 64)
+        a.jcc(CC_NE, l_dot)
         for k in 0..4
             ps(mut a, 88, 2 * k, 2 * k, 2 * k + 1)
             a.vextractf128_hi(2 * k + 1, 2 * k)
@@ -295,20 +320,28 @@ fn row_body(mut a Asm)
         # vhaddps xmm8, xmm8, xmm10: the four scores, then the scale.
         a.vex_rr(3, 1, 0, 124, 8, 8, 10)
         a.vex_rm(0, 1, 0, 89, 8, 8, kt(16), 0)
-        a.vmovups_mr128(at(15, 64 + 16 * g), 8)
+        a.vmovups_mr128(at(15, 16 * g), 8)
     a.bind(l_sc_end)
     # Mask the positions past the count with minus infinity.
     a.mov_rm(RCX, at(RSP, 192))
     a.vex_rr(2, 1, 1, 42, 2, 2, RCX)
     a.vbroadcastss(2, 2)
     a.vmovups_rm(3, kt(13))
-    a.vmovups_rm(0, at(15, 64))
-    a.vmovups_rm(1, at(15, 96))
+    a.vmovups_rm(0, at(15, 0))
+    a.vmovups_rm(1, at(15, 32))
     for h in 0..2
         ps_m(mut a, 194, 4, 2, kt(14 + h))
         a.byte(14)
         a.vex256_rr(1, 3, 74, h, 3, h)
         a.byte(64)
+    a.vmovups_mr(at(15, 0), 0)
+    a.vmovups_mr(at(15, 32), 1)
+
+## Row r9's softmax over the block (its scores at r15, outputs r12): `m`, `l` and the outputs rescaled where the block's
+## largest score is above `m`, then the weights at r15 in place of the scores.
+fn row_softmax(mut a Asm)
+    a.vmovups_rm(0, at(15, 0))
+    a.vmovups_rm(1, at(15, 32))
     # The block's largest score into xmm4, the row's m into xmm5.
     ps(mut a, 95, 4, 0, 1)
     a.vextractf128_hi(5, 4)
@@ -354,6 +387,9 @@ fn row_body(mut a Asm)
     a.vmovss_rm(1, at(RDX, 0))
     a.vss_rrr("fadd", 1, 1, 0)
     a.vmovss_mr(at(RDX, 0), 1)
+
+## Row r9's outputs (r12) fused with the block's values by its weights at r15, in position order.
+fn row_outputs(mut a Asm)
     # The outputs: rcx the byte of the first output of a run, rax the value row, rdx the weights left.
     a.alu_rr("xor", RCX, RCX)
     for wide in [true, false]

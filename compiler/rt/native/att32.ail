@@ -20,7 +20,8 @@
 ## (a word each, not decreasing), 32 the data of `ks` (a word a block: its bytes), 40 `kb`, 48 `step`, 56 the data of `vs`,
 ## 64 `vb`, 72 the blocks, 80 the first output double, 88 the queries as singles (`rows * hd`), 96 the outputs as
 ## singles, 104 a block's keys as singles (`16 * hd`, position by position), 112 its values as singles (`16 * hd`, also
-## position by position), 120 the rows' `m`, 128 their `l` (singles), 136 a row's 16 weights then its 16 scores
+## position by position), 120 the rows' `m`, 128 their `l` (singles), 136 64 bytes a row (at least 128): the definition's
+## 16 weights then 16 scores of the row it is on, the x86-64 kernel's row `r` scores then weights at `64 * r`
 ## (singles), 144 the constants (`ATT32_K` entries of eight equal singles each).
 ATT32_BLK := 152
 
@@ -166,7 +167,7 @@ fn nn_attend_f16(
 fn att32_block(rows int, hd int) int
     a := 4 * rows * hd
     b := 64 * hd
-    size := ATT32_BLK + 32 + 2 * a + 2 * b + 8 * rows + 128 + 32 * ATT32_K + 8 * rows + 64
+    size := ATT32_BLK + 32 + 2 * a + 2 * b + 8 * rows + 64 * rows.max(2) + 32 * ATT32_K + 8 * rows + 64
     blk := alloc(size, KIND_ATOMIC)
     mut at := (blk + ATT32_BLK + 31) / 32 * 32
     store64(blk + 88, at)
@@ -180,7 +181,7 @@ fn att32_block(rows int, hd int) int
     store64(blk + 144, at)
     at += 32 * ATT32_K
     store64(blk + 136, at)
-    at += 128
+    at += 64 * rows.max(2)
     store64(blk + 120, at)
     at += 4 * rows
     store64(blk + 128, at)
