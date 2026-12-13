@@ -1,0 +1,137 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The two non-linear 4-bit GGUF formats (type.bytes.69, ADR 1569): `kind` 9 is IQ4_NL and `kind` 10 is IQ4_XS, both 32
+## weights a block against 32 `i8` activations, one exact integer sum a block, as Q4_0 is (bdot_q.ail). Each weight is
+## `kvalues[nibble]`, a signed byte from llama.cpp's `kvalues_iq4nl` (`bq_iq4v`). `out.sums_iq4_nl(w, x)`,
+## `out.sums_iq4_xs(w, x)`, `ys.rows_iq4_nl(...)` and `ys.rows_iq4_xs(...)` reach them through `bq_run_at`, `bmq_run` and
+## `rows_q`, as kinds 7 and 8 do (bq_moe.ail). The AIL bodies of `rt.vec_qnl` and `rt.vec_qxs` are the definitions the
+## assembled kernels (AVX2 on x86-64, `sdot` on ARM64 as `rt.vec_qnl_dp` and `rt.vec_qxs_dp`) are checked against.
+##
+## IQ4_NL: an 18-byte block is a half `d`, then 16 bytes of nibbles laid out as Q4_0's (weight `j` the low nibble of byte
+## `j`, weight `j + 16` the high one); the block's scale is `d`.
+## IQ4_XS: a 136-byte super-block of 256 weights is a half `d`, the two high bits of eight 6-bit scales (`scales_h`, a
+## little-endian `u16`), their low nibbles (`scales_l`, 4 bytes, block `i`'s in nibble `i % 2` of byte `i / 2`), then
+## eight blocks of 16 nibble bytes laid out as IQ4_NL's; block `i`'s scale is `d * (ls - 32)`, `ls` its 6-bit scale.
+## A row of `nb` blocks of 32 is `nb / 8` super-blocks, `17 * nb` bytes, so `bq_stride` gives 17 and `nb` must be a
+## multiple of 8.
+
+## `kvalues_iq4nl[n]`: the weight of nibble `n` (0 to 15).
+fn bq_iq4v(n int) int
+    match n
+        0 => -127
+        1 => -104
+        2 => -83
+        3 => -65
+        4 => -49
+        5 => -35
+        6 => -22
+        7 => -10
+        8 => 1
+        9 => 13
+        10 => 25
+        11 => 38
+        12 => 53
+        13 => 69
+        14 => 89
+        _ => 113
+
+## The address of the 16 nibble bytes of block `b` of the row of `kind` 9 or 10 at `p`.
+fn bq_iq4_qs(kind int, p int, b int) int
+    if kind == 9
+        return p + 18 * b + 2
+    p + 136 * (b / 8) + 8 + 16 * (b % 8)
+
+## Weight `j` (0 to 31) of block `b` of the row of `kind` 9 or 10 at `p`.
+fn bq_iq4_w(kind int, p int, b int, j int) int
+    v := load8(bq_iq4_qs(kind, p, b) + j % 16)
+    bq_iq4v(if j < 16 then v & 15 else v >> 4)
+
+## The scale of block `b` of the row of `kind` 9 or 10 at `p`: IQ4_NL's half `d` widened exactly; IQ4_XS's `d * (ls - 32)`,
+## the product of a half and a small integer, exact in a double.
+fn bq_iq4_scale(kind int, p int, b int) float
+    if kind == 9
+        return rows_f16(p + 18 * b)
+    sb := p + 136 * (b / 8)
+    i := b % 8
+    lo := (load8(sb + 4 + i / 2) >> (4 * (i % 2))) & 15
+    hi := ((load8(sb + 2 + i / 4)) >> (2 * (i % 4))) & 3
+    rows_f16(sb) * (lo + 16 * hi - 32).to_float()
+
+## `rt.vec_qnl(p, q, nb, out)`: for each of the `nb` IQ4_NL blocks at `p` and the 32 `i8` activations a block at `q`, the
+## exact `sum(kvalues[nibble] * x)`, a 64-bit word a block from `out`.
+fn vec_qnl(p int, q int, nb int, out int)
+    bq_iq4_row(9, p, q, nb, out)
+
+## `rt.vec_qxs(p, q, nb, out)`: the same for the `nb` blocks (`nb / 8` super-blocks) of IQ4_XS at `p`.
+fn vec_qxs(p int, q int, nb int, out int)
+    bq_iq4_row(10, p, q, nb, out)
+
+## `vec_qnl` and `vec_qxs` with the dot product instructions (assembled on ARM64 only, and only called when `dp_ok` is true).
+fn vec_qnl_dp(p int, q int, nb int, out int)
+    bq_iq4_row(9, p, q, nb, out)
+
+fn vec_qxs_dp(p int, q int, nb int, out int)
+    bq_iq4_row(10, p, q, nb, out)
+
+## The definition of the row kernels: block `b` of `kind` against `x[32b..32b + 32]`.
+fn bq_iq4_row(kind int, p int, q int, nb int, out int)
+    for b in 0..nb
+        x := q + 32 * b
+        mut s := 0
+        for j in 0..32
+            s = s + bq_iq4_w(kind, p, b, j) * bq_i8(x + j)
+        store64(out + 8 * b, s)
+
+## The row kernel of `kind` 9 or 10 for this CPU (from `bq_moe_run`).
+fn bq_iq4_run(kind int, p int, q int, nb int, d int)
+    dp := arm_dp()
+    if kind == 9
+        if dp
+            vec_qnl_dp(p, q, nb, d)
+        else
+            vec_qnl(p, q, nb, d)
+    elif dp
+        vec_qxs_dp(p, q, nb, d)
+    else
+        vec_qxs(p, q, nb, d)
+
+## `rows` rows of `nb` blocks of `kind` 9 or 10 at `p` against the `tw` (4, 8 or 16) token lanes of `block_i8` at `x`:
+## `d[(r * nb + b) * tw + l]` is the block's sum for token `l`, as `bmq_run` lays it out (from `bmq_moe`).
+fn bmq_iq4(kind int, p int, x int, d int, nb int, rows int, tw int)
+    rb := nb * bq_stride(kind)
+    for r in 0..rows
+        rp := p + r * rb
+        for b in 0..nb
+            for l in 0..tw
+                mut s := 0
+                for j in 0..32
+                    s = s + bq_iq4_w(kind, rp, b, j) * bmq_x(x, tw, l, 32 * b + j)
+                store64(d + 8 * ((r * nb + b) * tw + l), s)
+
+## The fold of `rows_iq4_xs` for one token of one plane (from `rows_q`): for each of `rows` rows of `nb` blocks from `bp`,
+## its sums from `o` (`tw` words a block), `acc = acc + d * (sx * v + cx)` over its blocks in order, `d` the block's
+## `bq_iq4_scale` (the super-block's half read once for its eight blocks), the float stored from `yo`. The terms are those
+## of the general loop of `rows_q`.
+fn bq_iq4_fold1(o int, bp int, nb int, tw int, sxd int, cxd int, yo int, rows int)
+    mut oo := o
+    for r in 0..rows
+        mut sb := bp + r * nb * 17
+        mut acc := 0.0
+        mut hx := sxd
+        mut hc := cxd
+        for _s in 0..nb / 8
+            d := rows_f16(sb)
+            head := load64(sb)
+            mut sh := (head >> 16) & 65535
+            mut sl := (head >> 32) & 4294967295
+            for _i in 0..8
+                sc := d * ((sl & 15) + 16 * (sh & 3) - 32).to_float()
+                sl = sl >> 4
+                sh = sh >> 2
+                acc = acc + sc * (loadf(hx) * load64(oo).to_float() + loadf(hc))
+                hx += 8
+                hc += 8
+                oo += 8 * tw
+            sb += 136
+        storef(yo + 8 * r, acc)
