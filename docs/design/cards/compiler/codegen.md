@@ -86,7 +86,11 @@ pub codegen.IQ3_TAB_XXS := 0
 pub codegen.IQ3_TAB_S := 1024
 pub codegen.IQ1_TAB_S := 3072
 pub codegen.IQ1_TAB_DELTA := 19456
-pub codegen.IQ3_TAB_BYTES := 19472
+pub codegen.IQ3_TAB_SPREAD := 19472
+pub codegen.IQ3_TAB_BITS := 19504
+pub codegen.IQ3_TAB_QH := 19536
+pub codegen.IQ1_TAB_SH := 19600
+pub codegen.IQ3_TAB_BYTES := 19664
 pub fn codegen.iq3_table() List[int]  ## The table's bytes, in order.
 pub fn codegen.split_edges(f mir.Func) mir.Func  ## Split each branch or switch edge that passes arguments: the new block
 pub fn codegen.block_order(f mir.Func) List[int]  ## The blocks in reverse postorder from the entry.
@@ -96,4 +100,4 @@ pub fn codegen.wrap_block(f mir.Func, order List[int], dom mir.Doms, blocks List
 pub fn codegen.div_magic(d int) List[int]  ## Division by the constant `d` (3 <= d < 2^31) with a multiply, after
 ```
 
-trimmed to fit 2000 tokens (~1847); dropped: private items
+trimmed to fit 2000 tokens (~1889); dropped: private items
