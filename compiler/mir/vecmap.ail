@@ -53,7 +53,17 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
     narrow := lp.blocks.len() > 2
     if narrow and opt_off("vnarrow")
         return false
-    esz := if narrow then 4 else 8
+    mut esz := if narrow then 4 else 8
+    # A one-block body over `List[f32]` elements (four bytes each, ADR 1592): the lanes are doubles, loaded widened
+    # from singles and stored narrowed (`vldx`/`vstx` `imm` 2, native.vec.14), four or two elements a pass.
+    mut single := false
+    if not narrow and not opt_off("vsingle")
+        for b in lp.blocks
+            for i in g.blocks[b].insts
+                if (i.op == "ldx" or i.op == "stx") and i.imm == 4
+                    single = true
+        if single
+            esz = 4
     mut cc := counted(g, defs, lp)
     if narrow
         cc = counted_multi(g, defs, lp)
@@ -124,7 +134,7 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
     mut kind := Ty.Unit
     for i in bb.insts
         if i.op == "ldx" or i.op == "stx"
-            if i.imm != esz or (narrow and i.elem_off() != 0)
+            if i.imm != esz or ((narrow or single) and i.elem_off() != 0)
                 return false
             if narrow and i.op == "stx" and g.vals[i.arg(2)] != Ty.Sized("i32")
                 return false
@@ -137,7 +147,12 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
                 if i.dst < 0
                     return false
                 mut et := g.vals[i.dst]
-                if narrow
+                if single
+                    # An `f32` element is a `float` lane.
+                    if et != Ty.F32
+                        return false
+                    et = Ty.Float
+                elif narrow
                     # An `i32` element is an `int` lane of 32 bits.
                     if et != Ty.Sized("i32")
                         return false
@@ -193,6 +208,12 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
             if masked and (stores > 0 or (i.op != "add" and i.op != "sub"))
                 return false
             lane.add(i.dst)
+        elif i.op == "prim" and i.name == "f32_round" and i.dst >= 0 and i.argc() == 1
+            # Each lane rounded to `f32` and widened back (`vround` `imm` 2, native.vec.14): an `f32` operation's
+            # rounding.
+            if kind != Ty.Float or not lane.contains(i.arg(0))
+                return false
+            lane.add(i.dst)
         elif i.op == "sqrt" and g.vals[i.dst] == Ty.Float and not opt_off("vminmax")
             # The correctly rounded square root, in lanes (`vsqrt`, native.vec.12).
             if kind != Ty.Float or not lane.contains(i.arg(0))
@@ -231,7 +252,7 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
         for y in access
             if not vmap_same_index(offs, x, y) and not alias_apart(g, defs, x.arg(0), y.arg(0))
                 return false
-    vmap_build(mut g, lp, c, bb, esz, steps, offs)
+    vmap_build(mut g, lp, c, bb, esz, single, steps, offs)
     true
 
 ## An index that is a counter plus a value that does not change in the loop (native.vec.8): `counter` is the
@@ -312,14 +333,15 @@ fn vmap_build(
     c Counted,
     bb Block,
     esz int,
+    single bool,
     steps List[int],
     offs Map[int, Off],
 )
     h := lp.header
     hb := g.blocks[h]
     np := hb.params.len()
-    narrow := esz == 4
-    lg := if narrow then 2 else 3
+    narrow := esz == 4 and not single
+    lg := if esz == 4 then 2 else 3
     # Which parameters the vector loops carry in bytes: the loop's counter and every counter used as an index.
     mut wide := [false for _ in 0..np]
     wide[c.k] = true
@@ -421,8 +443,9 @@ fn vmap_build(
     odd := new_val(mut g, Ty.Bool)
     mut pa_insts := pa_pre
     pa_insts.extend([
-        vmap_const(three, 3),
-        vmap_const(mask, 24),
+        vmap_const(three, lg),
+        # Singles: a four-lane pass stores 16 bytes, so 16-byte alignment is enough.
+        vmap_const(mask, if single then 12 else 24),
         vmap_const(nought, 0),
         inst(sh, "shl", [sidx, three]),
         inst(addr, "add", [store.arg(0), sh]),
@@ -462,6 +485,7 @@ fn vmap_build(
             bytes1,
             1,
             8,
+            false,
             offs,
             mut unused,
             mut pe_insts,
@@ -476,10 +500,12 @@ fn vmap_build(
     bm3 := new_val(mut g, Ty.Int)
     top := new_val(mut g, Ty.Int)
     fits := new_val(mut g, Ty.Bool)
+    # Elements a four-lane pass does: 4 (8 in 32-bit lanes).
+    per4 := if single then 4 else 32 / esz
     pb_insts := [
-        vmap_const(one, 16 / esz - 1),
+        vmap_const(one, per4 / 2 - 1),
         inst(bm1, "sub", [c.bound, one]),
-        vmap_const(tri, 32 / esz - 1),
+        vmap_const(tri, per4 - 1),
         inst(bm3, "sub", [c.bound, tri]),
         vmap_const(top, 576460752303423488),
         inst(fits, "lt", [c.bound, top]),
@@ -515,6 +541,7 @@ fn vmap_build(
         wide,
         4,
         esz,
+        single,
         offs,
         mut pre,
         mut wb_insts,
@@ -536,6 +563,7 @@ fn vmap_build(
         wide,
         2,
         esz,
+        single,
         offs,
         mut pre2,
         mut vb_insts,
@@ -652,6 +680,7 @@ fn vmap_body(
     bytes8 List[bool],
     width int,
     esz int,
+    single bool,
     offs Map[int, Off],
     mut pre List[Inst],
     mut out List[Inst],
@@ -660,7 +689,9 @@ fn vmap_body(
     # new block. `stays` holds the new constants made in `pre`.
     lanes2 := width > 1
     # 32-bit lanes (native.vec.13): a pass does `width * 8 / esz` elements.
-    narrow := esz == 4
+    narrow := esz == 4 and not single
+    # In lanes an index is in bytes (`imm` 1), of singles widened to doubles with `imm` 2.
+    lane_imm := if single then 2 else 1
     mut kval := Map[int, int]()
     mut lanes := Map[int, int]()
     mut scal := Map[int, int]()
@@ -698,7 +729,7 @@ fn vmap_body(
                 if eight < 0
                     k3 := new_val(mut g, Ty.Int)
                     eight = new_val(mut g, Ty.Int)
-                    pre.push(vmap_const(k3, if narrow then 2 else 3))
+                    pre.push(vmap_const(k3, if esz == 4 then 2 else 3))
                     pre.push(inst(eight, "shl", [iv, k3]))
                     inv8[iv] = eight
                 out.push(inst(d, "add", [cn, eight]))
@@ -716,7 +747,7 @@ fn vmap_body(
             mut ld := inst(d, if lanes2 then "vldx" else "ldx", [i.arg(0), idx])
             ld.fimm = i.fimm
             # In lanes the index is the counter in bytes (`imm` 1).
-            ld.imm = if lanes2 then 1 else i.imm
+            ld.imm = if lanes2 then lane_imm else i.imm
             out.push(ld)
             lanes[i.dst] = d
         elif i.op == "stx"
@@ -726,7 +757,7 @@ fn vmap_body(
             idx := vmap_scalar(scal, i.arg(1))
             mut st := inst(-1, if lanes2 then "vstx" else "stx", [i.arg(0), idx, val])
             st.fimm = i.fimm
-            st.imm = if lanes2 then 1 else i.imm
+            st.imm = if lanes2 then lane_imm else i.imm
             out.push(st)
         else
             vt := vmap_ty(width, g.vals[i.dst])
@@ -745,6 +776,14 @@ fn vmap_body(
                     if i.op == "fneg" then "vxor" else "vand",
                     [lanes.get(i.arg(0)) else -1, m],
                 ))
+                lanes[i.dst] = d
+                continue
+            if lanes2 and i.op == "prim"
+                # `f32_round` (the only primitive the check takes).
+                d := new_val(mut g, vt)
+                mut ro := inst(d, "vround", [lanes.get(i.arg(0)) else -1])
+                ro.imm = 2
+                out.push(ro)
                 lanes[i.dst] = d
                 continue
             if lanes2 and i.op == "call" and vmap_math(i.name)
@@ -833,9 +872,9 @@ fn vmap_body(
                         guard = both
             lanes[i.dst] = d
     inc := new_val(mut g, Ty.Int)
-    out.push(vmap_const(inc, if lanes2 then width * 8 / esz else 1))
+    out.push(vmap_const(inc, if lanes2 then (if single then width else width * 8 / esz) else 1))
     inc16 := new_val(mut g, Ty.Int)
-    out.push(vmap_const(inc16, 8 * width))
+    out.push(vmap_const(inc16, if single then 4 * width else 8 * width))
     mut nexts := List[int]()
     for j in 0..params.len()
         if steps[j] == 0

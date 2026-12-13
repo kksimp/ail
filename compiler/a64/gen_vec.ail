@@ -99,11 +99,21 @@ fn Gen.vec_inst(mut self, i mir.Inst)
     match i.op
         "vldx" =>
             d := out_fpr(i.dst, X0)
-            self.vec_elems(true, d, i)
+            if i.imm == 2
+                # Two singles at a byte offset, widened (native.vec.14).
+                a.ldr_d_reg(d, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
+                a.vcvtl(d, d)
+            else
+                self.vec_elems(true, d, i)
             self.put_vec(i.dst, d)
         "vstx" =>
             x := self.vpr(i.arg(2), X0)
-            self.vec_elems(false, x, i)
+            if i.imm == 2
+                # Narrowed to two singles: exact, each lane holds an `f32` value.
+                a.vcvtn(X1, x)
+                a.str_d_reg(X1, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
+            else
+                self.vec_elems(false, x, i)
         "vsplat" =>
             d := out_fpr(i.dst, X0)
             if f.vals[i.arg(0)].in_float_reg()
@@ -133,7 +143,11 @@ fn Gen.vec_inst(mut self, i mir.Inst)
         "vround" =>
             xa := self.vpr(i.arg(0), X0)
             d := out_fpr(i.dst, X0)
-            if i.imm == 0
+            if i.imm == 2
+                # Each lane rounded to `f32` and widened back (native.vec.14).
+                a.vcvtn(d, xa)
+                a.vcvtl(d, d)
+            elif i.imm == 0
                 a.vfrintm(d, xa)
             else
                 a.vfrintp(d, xa)
