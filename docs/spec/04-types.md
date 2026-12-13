@@ -2231,11 +2231,12 @@ fn main()
     print([0.0, 1.0].silu_mul([2.0, 2.0], 0, 2)[0])   # 0.0
 ```
 
-**type.bytes.65** — *(experimental)* `out.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, scale, cap)` on a
-`List[float]`
+**type.bytes.65** — *(experimental)* `out.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap)` on
+a `List[float]`
 pushes the attention outputs of `rows` query rows of `hd` numbers (row `r` is `q[qb + r * hd..][..hd]`) over a
 half-precision cache in blocks of 16 positions, computed in `f32`: `rows * hd` numbers, row `r`'s before row `r + 1`'s, each an
-`f32` widened exactly. Row `r` attends to positions `0..n0 + r / grp`. Position `16 * j + t` of block `j` has its key at
+`f32` widened exactly. Row `r` attends to positions `lo..n0 + r / grp`, `lo` being `n0 + r / grp - win` (at least 0) for a
+window `win` above 0, else 0; the blocks no row reaches are not read. Position `16 * j + t` of block `j` has its key at
 `ks[j][kb + t * step..][..2 * hd]` and its value number `i` at `vs[j][vb + 32 * i + 2 * t..][..2]` (a value cache by feature,
 16 positions a row); `ks` and `vs` are `List[bytes]`. Every operation is one correctly rounded `f32` operation, the query
 numbers, `scale` and `cap` first rounded to `f32`; `fma(a, b, c)` is `a * b + c` rounded once. `dot` fuses the `hd` products in
@@ -2246,7 +2247,12 @@ and each `o` are multiplied by `exp32(m - m')` and `m` becomes `m'`; the weights
 0.0 for a position the row does not reach), `l` adds their sum by that tree, and `o[i] = fma(e[t], v[t][i], o[i])` for the
 positions the row reaches in order. The outputs are `o / l`. With finite numbers the results are the same bits on every
 target, and a row does not depend on the other rows of the call. Out-of-range arguments, a missing block, or a key or value
-row outside its bytes trap. *(ADR 1564, ADR 1591)*
+row outside its bytes trap. `out.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap)` is
+the same over a cache in Q8_0 blocks (`type.bytes.57`), keys and values alike position by position: position `16 * j + t`
+has its key at `ks[j][kb + t * step..]` and its value at `vs[j][vb + t * vstep..]`, each `hd / 32` blocks of 34 bytes,
+and number `i` of either is `d * w`, `d` the half-precision scale of its block and `w` its `i8` weight (exact in an
+`f32`); the rest is `attend_f16`'s, the same bits on every target. `hd` must be a multiple of 32 and `vstep` not
+negative, else it traps. *(ADR 1564, ADR 1591)*
 
 ```ail rules=type.bytes.65
 fn main()
@@ -2259,7 +2265,7 @@ fn main()
             vb.push_f16_le(if t == 0 then 2.0 else if t == 1 then 4.0 else 0.0)
     mut out := List[float]()
     # One row against two positions with equal scores: the mean of the two values, 3.0, for both numbers.
-    out.attend_f16([1.0, 1.0], 0, 1, 2, 2, 1, [bytes.from_list(kb)], 0, 4, [bytes.from_list(vb)], 0, 1.0, 0.0)
+    out.attend_f16([1.0, 1.0], 0, 1, 2, 2, 1, 0, [bytes.from_list(kb)], 0, 4, [bytes.from_list(vb)], 0, 1.0, 0.0)
     print(out)                           # [3.0, 3.0]
 ```
 

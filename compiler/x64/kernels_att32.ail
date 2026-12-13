@@ -10,6 +10,10 @@
 ## - `exp32` is its operations one by one (`vmulps`, `vaddps`, `vroundps` toward minus infinity, `vsubps`, the power of two
 ##   built in the exponent bits), never fused, 0.0 below -87;
 ## - each output is fused in position order, eight outputs a register, 64 at a time (16 for the rest of a row).
+## - a window (`blk[184]`): blocks before `blk[192]` are skipped, a row's softmax and outputs skip a block wholly below
+##   its window's start, and the scores below it are minus infinity like those past the count;
+## - a Q8_0 cache (`attend_q8_0`, `blk[168]` 1) widens its keys and values alike, row by row (`widen_q8`), and the rest
+##   is the same;
 ## - a block's rows go in passes: the scores of every row, then their softmax, then their outputs, so that one row's
 ##   chains (`exp32`, the outputs) run beside the next row's; the order of each row's operations is the definition's.
 ## The callee-saved ymm8 to ymm13 are kept on the stack, and rbx, rbp, r12 to r15 pushed.
@@ -153,7 +157,8 @@ pub fn gen_att32_kernel(mut a Asm)
     a.mov_rm(RDX, at(RDI, 24))
     a.mov_rm(RAX, at_index(RDX, RAX, 8, -8))
     a.mov_mr(at(RSP, 200), RAX)
-    a.alu_rr("xor", 8, 8)
+    # The first block any row reaches (`blk[192]`, from the window).
+    a.mov_rm(8, at(RDI, 192))
     l_blk := a.label()
     l_blk_end := a.label()
     a.bind(l_blk)
@@ -182,6 +187,12 @@ fn block_body(mut a Asm)
     a.mov_ri(RAX, 16)
     a.alu_rr("cmp", RCX, RAX)
     a.cmov_rr(CC_G, RCX, RAX)
+    # A Q8_0 cache (`blk[168]` 1) has its own widening.
+    l_q8 := a.label()
+    l_wide := a.label()
+    a.mov_rm(RAX, at(RDI, 168))
+    a.alu_ri("cmp", RAX, 0)
+    a.jcc(CC_NE, l_q8)
     # Keys: rax walks a key's halves, rdx the scratch, r10 the key's start, rbp the keys left.
     a.mov_rm(R10x(), at(RDI, 32))
     a.mov_rm(R10x(), at_index(R10x(), 8, 8, 0))
@@ -236,12 +247,53 @@ fn block_body(mut a Asm)
     a.alu_ri("add", RDX, 32)
     a.alu_ri("sub", RBP, 8)
     a.jcc(CC_NE, l_v)
+    a.jmp(l_wide)
+    a.bind(l_q8)
+    widen_q8(mut a, 32, 40, 48, 13)
+    widen_q8(mut a, 56, 64, 176, 14)
+    a.bind(l_wide)
     keys_by_feature(mut a)
     # The rows: their scores six rows at a time, then their softmax and their outputs a row at a time, each a pass over
     # the rows so that one row's chains run beside the next's.
     scores_pass(mut a)
     for phase in 1..3
         rows_pass(mut a, phase)
+
+## The first rcx (cmax) rows of block r8 of a Q8_0 cache widened to singles at register `dst`, position by position: the
+## blocks' data at `[rdi + data]`, the first row at `[rdi + off]`, rows `[rdi + stp]` bytes apart. Each 34-byte block:
+## its scale broadcast and widened (`vpbroadcastw`, `vcvtph2ps`), its 32 weights sign-extended (`vpmovsxbd`) and
+## converted (`vcvtdq2ps`), each times the scale (`vmulps`, exact). rax, rdx, rbp, r10 and r11 are free; rcx is kept.
+fn widen_q8(mut a Asm, data int, off int, stp int, dst int)
+    a.mov_rm(R10x(), at(RDI, data))
+    a.mov_rm(R10x(), at_index(R10x(), 8, 8, 0))
+    a.alu_ri("add", R10x(), 16)
+    a.alu_rm("add", R10x(), at(RDI, off))
+    a.mov_rr(RDX, dst)
+    a.mov_rr(RBP, RCX)
+    l_row := a.label()
+    a.bind(l_row)
+    a.mov_rr(RAX, R10x())
+    a.mov_rr(R11x(), RSI)
+    a.shift_ri("shr", R11x(), 7)
+    l_b := a.label()
+    a.bind(l_b)
+    a.vex256_rm(1, 2, 121, 1, 0, at(RAX, 0))
+    a.vex256_rr(1, 2, 19, 1, 0, 1)
+    for k in 0..4
+        a.vex256_rm(1, 2, 33, 2 + k, 0, at(RAX, 2 + 8 * k))
+    for k in 0..4
+        a.vex256_rr(0, 1, 91, 2 + k, 0, 2 + k)
+    for k in 0..4
+        ps(mut a, 89, 2 + k, 2 + k, 1)
+    for k in 0..4
+        a.vmovups_mr(at(RDX, 32 * k), 2 + k)
+    a.alu_ri("add", RAX, 34)
+    a.alu_ri("add", RDX, 128)
+    a.alu_ri("sub", R11x(), 1)
+    a.jcc(CC_NE, l_b)
+    a.alu_rm("add", R10x(), at(RDI, stp))
+    a.alu_ri("sub", RBP, 1)
+    a.jcc(CC_NE, l_row)
 
 ## The block's keys (r13, position by position) turned by feature into blk[152]: number `i` of position `t` at
 ## `64 * i + 4 * t`, 8 x 8 transposes (`vunpcklps`, `vshufps`, `vperm2f128`).
@@ -375,6 +427,11 @@ fn scores_group(mut a Asm, n int, capped bool)
         a.mov_rr(R10x(), 8)
         a.shift_ri("shl", R10x(), 4)
         a.alu_rr("sub", RCX, R10x())
+        # The window's start in the block, `lo` (count - window, often below 0), in ymm15.
+        a.mov_rr(R10x(), RCX)
+        a.alu_rm("sub", R10x(), at(RDI, 184))
+        a.vex_rr(2, 1, 1, 42, 15, 15, R10x())
+        a.vbroadcastss(15, 15)
         a.mov_ri(R10x(), 16)
         a.alu_rr("cmp", RCX, R10x())
         a.cmov_rr(CC_G, RCX, R10x())
@@ -384,6 +441,11 @@ fn scores_group(mut a Asm, n int, capped bool)
             r := 2 * i + h
             ps_m(mut a, 194, 14, 13, kt(14 + h))
             a.byte(14)
+            a.vex256_rr(1, 3, 74, r, 12, r)
+            a.byte(224)
+            # And below `lo`: lanes whose number is below it take minus infinity too.
+            ps_m(mut a, 194, 14, 15, kt(14 + h))
+            a.byte(2)
             a.vex256_rr(1, 3, 74, r, 12, r)
             a.byte(224)
             a.vmovups_mr(at(RAX, 64 * i + 32 * h), r)
@@ -405,6 +467,11 @@ fn rows_pass(mut a Asm, phase int)
     a.alu_rr("sub", RCX, RAX)
     a.alu_ri("cmp", RCX, 0)
     a.jcc(CC_LE, l_next)
+    # A row whose window starts past the block skips it: count - window >= 16.
+    a.mov_rr(RAX, RCX)
+    a.alu_rm("sub", RAX, at(RDI, 184))
+    a.alu_ri("cmp", RAX, 16)
+    a.jcc(CC_GE, l_next)
     a.mov_ri(RAX, 16)
     a.alu_rr("cmp", RCX, RAX)
     a.cmov_rr(CC_G, RCX, RAX)
