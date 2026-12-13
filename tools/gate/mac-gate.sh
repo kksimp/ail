@@ -4,6 +4,8 @@
 #   tools/gate/mac-gate.sh --changed [BASE]  partial gate: only the suites tools/gate/changed-suites.sh names for the diff against
 #                                        BASE (default origin/main); FULL (the gate, seed or entry points, or an unlisted path) runs everything.
 #                                        The verdict says PARTIAL. Not for a seed, a tag or the release gate (ADR 0925).
+#   tools/gate/mac-gate.sh --final       the Mac's final gate (ADR NNNN): only the suites of tools/gate/mac-final.txt (macOS
+#                                        and ARM64 programs); the full suites ran green on the same head on Linux and Windows.
 #   tools/gate/mac-gate.sh --failed      only the suites that were red in the last run (their gate_*.rc files); for a
 #                                        fix that touches nothing but what those suites read. The release gate is a full run.
 # Native only (ADR 0865): runs gate.ail's suites, which build and run everything with
@@ -57,6 +59,13 @@ if [ "${1:-}" = --changed ]; then
   shift; b=origin/main; [ $# -gt 0 ] && { b=$1; shift; }
   sel_list=$(tools/gate/changed-suites.sh "$b")
   if [ "$sel_list" = FULL ]; then echo "changed paths need the FULL gate"; else set -- $sel_list; echo "PARTIAL gate: $*"; partial=1; fi
+fi
+final=""
+if [ "${1:-}" = --final ]; then
+  shift; [ $# -eq 0 ] || { echo "RED --final takes no suite names (the list is tools/gate/mac-final.txt)"; exit 1; }
+  set -- $(grep -v '^#' tools/gate/mac-final.txt); final=1
+  for s in "$@"; do grep -qx "$s" tools/gate/suites.txt || { echo "RED mac-final.txt names $s, which suites.txt doesn't have"; exit 1; }; done
+  echo "FINAL gate: the Mac half (tools/gate/mac-final.txt)"
 fi
 rerun=""
 if [ "${1:-}" = --failed ]; then
@@ -125,7 +134,7 @@ pool() { # pool WIDTH SUITE...
   done
   wait
 }
-fullrun=1; [ $# -gt 0 ] && fullrun=0
+fullrun=1; [ $# -gt 0 ] && [ -z "$final" ] && fullrun=0
 [ $# -gt 0 ] && native_suites="$*"
 [ -n "$rerun" ] && fullrun=0
 [ -n "$rerun" ] && native_suites="$rerun"
@@ -188,5 +197,5 @@ sort -rn "$out/times.unsorted" >"$out/times.log" 2>/dev/null; rm -f "$out/times.
 if [ "$arith_ok" = 1 ]; then
   "$out/hello" >/dev/null 2>&1 || { fails=$((fails+1)); echo "RED native binaries do not start"; }
 else fails=$((fails+1)); echo "RED native build of arith.ail"; fi
-[ "$fails" = 0 ] && echo "GATE GREEN${partial:+ (PARTIAL: not a release gate)}${skipped:+ (not run:$skipped)}" || echo "GATE RED ($fails failures); logs in $out"
+[ "$fails" = 0 ] && echo "GATE GREEN${final:+ (FINAL: counts only with the full suites green on this head on Linux and Windows)}${partial:+ (PARTIAL: not a release gate)}${skipped:+ (not run:$skipped)}" || echo "GATE RED ($fails failures); logs in $out"
 exit $((fails > 0))
