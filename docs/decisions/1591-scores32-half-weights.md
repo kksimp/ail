@@ -1,0 +1,57 @@
+# 1591. Single-precision scores for half-precision and bfloat16 rows
+
+- **Status:** Accepted
+- **Date:** 2026-12-13
+- **Decided by:** AI (delegated, ADR 0076)
+- **Topic:** Standard library (bytes), model runners
+- **Spec rules:** type.bytes.77
+
+## Context
+
+A model runner with half-precision or bfloat16 weights multiplies each weight row by every token of a prompt pass.
+ail-llm does this with `scores_f16` and `scores_bf16` (`type.bytes.38`), or `matmul_q`'s half kinds, whose numbers are
+exact `float` arithmetic: 16 partial sums, no fused multiply-add, four lanes on x86-64. On a 4-core x86-64 VM a 1.5B
+F16 model's 400-token prompt ran at 35.7 tokens a second against 92.4 for llama.cpp (AVX2 build), and the products were
+about 70% of the time. `attend_f16` (`type.bytes.65`, [ADR 1564](1564-attend-f16-single-precision.md)) already defines a
+single-precision score with 16 fused partial sums and the same bits on every target.
+
+## Decision
+
+`sc.scores32_f16(...)` and `sc.scores32_bf16(...)` (type.bytes.77) take `scores_f16`'s arguments and push its numbers in
+its order, each computed as `attend_f16` computes a score (`att32_dot`) and rounded to `f32` after the scale. The call
+rounds a block of heads to singles and widens a chunk of keys to singles once (in a per-thread scratch mapping kept in
+an OS word, `OS_S32`, so no allocation a call), then runs four heads against three keys at a time: `rt.vec_s32x4`,
+assembled for x86-64 (AVX2 and FMA, two passes of eight lanes a block of 16, twelve accumulators, chunks of 1,024 bytes
+so the second pass reads from the first level of the cache) and ARM64 (NEON, two passes of two registers, 24
+accumulators). A group's 16 partial sums a score live in a buffer the call gives the kernel, so rows too wide for all the heads
+to stay in the second level of the cache (more than `S32_HEADS`, 1.5 MiB, of heads) go in slices: each key is widened
+once a slice and the partial sums go on from slice to slice, the same sums as one pass. `s32_def` in
+compiler/rt/native/nn32.ail is the definition and runs when `hd` is not a multiple of 16.
+
+One to three heads (a token of decode, or a few) go one head at a time against the keys as they are
+(`rt.vec_s32h`): each key widened exactly as it is loaded, six keys at a time on x86-64 and four on ARM64, the same
+partial sums and tree, so the same numbers. With so few heads widening keys into a buffer first would cost a second
+pass over them for little reuse; with four heads or more the shared widening costs less. `s32h_def` is its definition.
+
+## Options considered
+
+### Option A — a single-precision form of `scores_f16` with `attend_f16`'s dot (chosen)
+- **Pros:** the call shape runners already use; 8 lanes of fused multiply-adds; the definition of a score already in
+  the spec; same bits on both targets, so a runner's output does not depend on the machine.
+- **Cons:** two more methods; not the `float` path's numbers (about 1e-6 relative): a runner opts in.
+
+### Option B — `Tensor[f32]` matrix products
+- **Pros:** general.
+- **Cons:** the rows would be copied into tensors every pass; `std.tensor` has no half-precision operand.
+
+### Option C — fused multiply-adds inside `scores_f16`
+- **Cons:** changes `type.bytes.38`'s bits, which ail-llm's exact mode checks against its reference.
+
+## Consequences
+
+- ail-llm's `--act 8` prompt passes use it for F16 and BF16 weights: cloud x86-64 VM, 4 threads, 402-token prompt,
+  Qwen2.5 1.5B F16 35.7 -> 55-63 tokens a second, BF16 34.1 -> 51-56 (llama.cpp AVX2 84-92 and 83.5); 1 thread F16
+  12.4 -> 19.6 (llama.cpp 23.5).
+- One head (x86-64 cloud VM, 1 thread, F16 rows from memory): 30 GB/s of keys against 13 for `scores_f16`.
+- The kernels keep ymm8 to ymm13 (x86-64) and d8 to d15 (ARM64, through kernels_save.ail).
+- tests/native/run/nn_scores32.ail checks 402 calls (several chunks of keys and blocks of heads, and one to three heads, among them) against a reference in AIL, natively and for ARM64 under qemu.
