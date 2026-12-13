@@ -34,10 +34,11 @@ pub fn gen_iq2_kernel(mut a Asm, name str)
         or name.ends_with("_t3")
         or name.ends_with("_t4")
         or name.ends_with("_t8")
+        or name.ends_with("_t16")
         riq2_kernel_t(
             mut a,
             fmt,
-            if name.ends_with("_t2") then 2 elif name.ends_with("_t3") then 3 elif name.ends_with("_t4") then 4 else 8,
+            if name.ends_with("_t2") then 2 elif name.ends_with("_t3") then 3 elif name.ends_with("_t4") then 4 elif name.ends_with("_t8") then 8 else 16,
         )
         return
     riq2_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
@@ -191,7 +192,7 @@ fn riq2_kernel(mut a Asm, fmt int, planes int)
 fn iq2_tok(t int, disp int) Mem
     at(RCX, 256 * t + disp)
 
-## `rt.vec_riq2_{xxs,xs,s}_t{2,3,4,8}` (definition `riq2_tdef`): one plane of `tw` (2, 3, 4 or 8) tokens against the same rows,
+## `rt.vec_riq2_{xxs,xs,s}_t{2,3,4,8,16}` (definition `riq2_tdef`): one plane of `tw` (2, 3, 4, 8 or 16) tokens against the same rows,
 ## each super-block's codebook entries, signs and scales gathered once (`iq2_block`) for all of them. Token `t`'s 256
 ## activations of a super-block are at `rcx + 256 * t` (a super-block's tokens side by side), its `sx` at
 ## `r13 + 8 * t` (`tw` doubles a super-block), its integer sum in ymm`8 + t` and its row sum in xmm`12 + t` (at
@@ -205,6 +206,8 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
     a.mov_rm(F14, at(RDI, 16))
     a.mov_rm(RBX, at(RDI, 40))
     a.mov_rm(F15, at(RDI, 64))
+    if tw == 16
+        a.mov_rm(R11, at(RDI, 88))
     row := a.label()
     sb := a.label()
     a.bind(row)
@@ -215,26 +218,45 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
         a.vpxor(1, 12, 12, 12)
     else
         for t in 0..tw
-            if tw == 8
+            if tw >= 8
                 a.mov_mi(at(RBX, 8 * t), 0)
             else
                 a.vpxor(0, 12 + t, 12 + t, 12 + t)
     a.bind(sb)
     a.prefetch(at(RSI, 1024), 1)
-    for t in 0..tw
-        a.vpxor(1, 8 + t, 8 + t, 8 + t)
-    for ib in 0..8
-        iq2_block(mut a, fmt, ib)
+    if tw == 16
+        # Sixteen tokens: the super-block's eight blocks made once into the tile at r11 (each block's weights, then its
+        # scale words), then two passes of eight tokens over it, each folded as eight tokens fold (r13 and rbx moved on
+        # by eight doubles for the second).
+        for ib in 0..8
+            iq2_block(mut a, fmt, ib)
+            a.vmovdqu_mr(1, at(R11, 64 * ib), 0)
+            a.vmovdqu_mr(1, at(R11, 64 * ib + 32), 3)
+        for h in 0..2
+            for t in 0..8
+                a.vpxor(1, 8 + t, 8 + t, 8 + t)
+            for ib in 0..8
+                a.vmovdqu_rm(1, 0, at(R11, 64 * ib))
+                a.vmovdqu_rm(1, 3, at(R11, 64 * ib + 32))
+                for t in 0..8
+                    iq3_dot(mut a, t, 256 * (8 * h + t) + 32 * ib)
+            if h == 1
+                a.alu_ri("add", F13, 64)
+                a.alu_ri("add", RBX, 64)
+            iq2_fold_wide(mut a, 8)
+            if h == 1
+                a.alu_ri("sub", F13, 64)
+                a.alu_ri("sub", RBX, 64)
+    else
         for t in 0..tw
-            a.vmovdqu_rm(1, 4, iq2_tok(t, 32 * ib))
-            a.vpabsb_r(1, 5, 4)
-            a.vpsignb(1, 6, 0, 4)
-            a.vpmaddubsw(1, 5, 5, 6)
-            a.vpmaddwd(1, 5, 5, 3)
-            a.vpaddd(1, 8 + t, 8 + t, 5)
+            a.vpxor(1, 8 + t, 8 + t, 8 + t)
+        for ib in 0..8
+            iq2_block(mut a, fmt, ib)
+            for t in 0..tw
+                iq3_dot(mut a, t, 256 * t + 32 * ib)
     if tw == 4 or tw == 8
         iq2_fold_wide(mut a, tw)
-    else
+    elif tw < 4
         for t in 0..tw
             iq2_hsum(mut a, 8 + t, RAX)
             a.vpxor(0, 7, 7, 7)

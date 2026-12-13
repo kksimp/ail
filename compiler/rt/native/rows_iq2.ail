@@ -86,7 +86,7 @@ fn riq2_fast() bool
 
 ## The control words of a call: 0 the weights of the first row, 8 the activations (plane `p` at `+ p * blk[48]`), 16 the
 ## rows, 24 `nb`, 32 `sx` (one double a super-block), 40 the doubles out (one a row, in order), 48 the columns
-## (`256 * nb`), 56 the bytes of a row, 64 the table.
+## (`256 * nb`), 56 the bytes of a row, 64 the table, 88 the x64 sixteen-token kernels' 512-byte tile.
 RIQ2_BLK := 128
 
 ## `ys.rows_iq2_*` (lowered by compiler/mir/lower_iq2.ail after `rows_iq2_check`): `span` is `r0 << 32 | r1`. `(r1 - r0) * k`
@@ -117,7 +117,7 @@ fn rows_iq2(
     wa := str_addr(w) + 16 + wo + r0 * rb
     xa := str_addr(xt) + 16
     sa := load64(list_addr(sx) + 16)
-    need := RIQ2_BLK + (if k == 1 then 0 else 8 * cols + 64 * nb + 64 * rows)
+    need := RIQ2_BLK + (if k == 1 then 0 else 16 * cols + 128 * nb + 128 * rows + 512)
     mut blk := rows_scratch(need)
     if blk == 0
         blk = alloc_raw(need, KIND_ATOMIC)
@@ -129,18 +129,22 @@ fn rows_iq2(
         riq2_run(fmt, blk, wa, xa, sa, y, rows, if n == cols then 1 else 3)
         store64(yq, load64(yq) + rows)
         return
-    # Several tokens, eight or up to four at a time where the kernels run (`riq2_run_t`): each token's plane taken out of the lanes into the scratch
+    # Several tokens, sixteen (x86-64), eight or up to four at a time where the kernels run (`riq2_run_t`): each token's plane taken out of the lanes into the scratch
     # (super-block `b` of the group's token `j` at `xs + 256 * (b * g + j)`; one token: its plane) and its `sx` gathered (`g` doubles a super-block), the group's rows run
     # at once, then spread to element `row * k + token`. Two 4-byte groups a word, each read as the high half of the
     # word before it (`t` or the group past 0) so nothing is read past `xt`.
     tw := n / cols
     xs := blk + RIQ2_BLK
-    ss := xs + 8 * cols
-    os := ss + 64 * nb
-    most := if riq2_fast() then 8 else 1
+    ss := xs + 16 * cols
+    os := ss + 128 * nb
+    # The x64 sixteen-token kernels' tile: a super-block's blocks made once (`blk[88]`, 512 bytes).
+    store64(blk + 88, os + 128 * rows)
+    most := if not riq2_fast() then 1 elif riq3_x64() then 16 else 8
     mut t0 := 0
     while t0 < k
-        g := if k - t0 >= 8 and most == 8 then 8 else (k - t0).min(most.min(4))
+        g := if k - t0 >= 16
+            and most == 16 then 16 elif k - t0 >= 8
+            and most >= 8 then 8 else (k - t0).min(most.min(4))
         riq2_take(xa, xs, nb, tw, t0, g)
         for j in 0..g
             tk := t0 + j
@@ -201,8 +205,10 @@ fn riq2_run_t(fmt int, blk int, wa int, xa int, sp int, y int, rows int, g int)
             vec_riq2_xxs_t3(blk)
         elif g == 4
             vec_riq2_xxs_t4(blk)
-        else
+        elif g == 8
             vec_riq2_xxs_t8(blk)
+        else
+            vec_riq2_xxs_t16(blk)
     elif fmt == 1
         if g == 2
             vec_riq2_xs_t2(blk)
@@ -210,16 +216,20 @@ fn riq2_run_t(fmt int, blk int, wa int, xa int, sp int, y int, rows int, g int)
             vec_riq2_xs_t3(blk)
         elif g == 4
             vec_riq2_xs_t4(blk)
-        else
+        elif g == 8
             vec_riq2_xs_t8(blk)
+        else
+            vec_riq2_xs_t16(blk)
     elif g == 2
         vec_riq2_s_t2(blk)
     elif g == 3
         vec_riq2_s_t3(blk)
     elif g == 4
         vec_riq2_s_t4(blk)
-    else
+    elif g == 8
         vec_riq2_s_t8(blk)
+    else
+        vec_riq2_s_t16(blk)
 
 ## One token's `rows` rows from raw addresses: weights `wa`, activations `xa` (`planes` planes), `sx` at `sp`, doubles out
 ## at `y`.
@@ -275,6 +285,9 @@ fn vec_riq2_xxs_t4(blk int)
 fn vec_riq2_xxs_t8(blk int)
     riq2_tdef(blk, 0, 8)
 
+fn vec_riq2_xxs_t16(blk int)
+    riq2_tdef(blk, 0, 16)
+
 fn vec_riq2_xs_t2(blk int)
     riq2_tdef(blk, 1, 2)
 
@@ -287,6 +300,9 @@ fn vec_riq2_xs_t4(blk int)
 fn vec_riq2_xs_t8(blk int)
     riq2_tdef(blk, 1, 8)
 
+fn vec_riq2_xs_t16(blk int)
+    riq2_tdef(blk, 1, 16)
+
 fn vec_riq2_s_t2(blk int)
     riq2_tdef(blk, 2, 2)
 
@@ -298,6 +314,9 @@ fn vec_riq2_s_t4(blk int)
 
 fn vec_riq2_s_t8(blk int)
     riq2_tdef(blk, 2, 8)
+
+fn vec_riq2_s_t16(blk int)
+    riq2_tdef(blk, 2, 16)
 
 ## The definition of the tokens form: `g` tokens' one plane each (super-block `b` of token `j` at
 ## `blk[8] + 256 * (b * g + j)`, its `sx` at
