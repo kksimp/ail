@@ -1,0 +1,99 @@
+# type.bytes.81: `rows_q3_k_sb` (Q3_K rows, one activation scale a super-block, the fold in double in a fixed order), bit for
+# bit what a loop over `sums_q3_k` gives (`acc = acc + (d * sx) * sum_g scale_g * v_g` super-block after super-block), for
+# one token and 1 to 16 tokens in lanes, row counts on and off a multiple of four and across a chunk, one to seven
+# super-blocks a row, extreme bytes, half-precision `d` with subnormals, zeros, negatives and large numbers, and slices read
+# in place.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Bytes drawn from the extremes only.
+fn harsh(n int, seed int) bytes
+    pool := [0x00, 0xff, 0x80, 0x7f, 0x88, 0xf0, 0x0f, 0x81]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8(pool[(x >> 40) & 7])
+    bytes.from_list(xs)
+
+fn gen(mode int, n int, seed int) bytes
+    if mode == 0 then noise(n, seed) else harsh(n, seed)
+
+## `rows` rows of `nb` Q3_K super-blocks: `d` from a pool of half-precision numbers, the rest from `gen`.
+fn q3k(mode int, rows int, nb int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    raw := gen(mode, rows * nb * 110, seed)
+    mut out := List[u8]()
+    for b in 0..rows * nb
+        for j in 0..108
+            out.push_u8(raw.u8(110 * b + j))
+        out.push_f16_le(pool[(b * 7 + seed) % 10])
+    bytes.from_list(out)
+
+## The signed scale of group `g` of the Q3_K super-block at `at`.
+fn scale(w bytes, at int, g int) int
+    lo := (w.u8(at + 96 + g % 8) >> (4 * (g / 8))) & 15
+    hi := (w.u8(at + 104 + g % 4) >> (2 * (g / 4))) & 3
+    (lo | (hi << 4)) - 32
+
+## Row `r` for token `x` with scales `sx[b * k + j]`.
+fn reference(w bytes, x bytes, sx List[float], k int, j int, nb int, r int) float
+    rb := 110 * nb
+    mut s := List[int]()
+    s.sums_q3_k(w[r * rb..(r + 1) * rb], x)
+    mut acc := 0.0
+    for b in 0..nb
+        at := r * rb + 110 * b
+        mut isum := 0
+        for g in 0..16
+            isum += scale(w, at, g) * s[16 * b + g]
+        acc = acc + w.f16_le(at + 108) * sx[b * k + j] * isum.to_float()
+    acc
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i] and not (a[i].is_nan() and b[i].is_nan())
+            return false
+    true
+
+## `k` tokens (0: one token as it is, not in lanes).
+fn case(k int, mode int, rows int, nb int) bool
+    w := q3k(mode, rows, nb, 7 + rows + nb + k)
+    kk := k.max(1)
+    mut xs := List[bytes]()
+    mut acts := gen(mode, 0, 1)
+    for t in 0..kk
+        p := gen(mode, 256 * nb, 100 + t + nb)
+        xs.push(p)
+        acts = acts.concat(p)
+    sx := [((i * 13 + nb) % 29).to_float() * 0.0173 - 0.2 for i in 0..nb * kk]
+    mut want := List[float]()
+    for r in 1..rows
+        for j in 0..kk
+            want.push(reference(w, xs[j], sx, kk, j, nb, r))
+    mut got := [9.5]
+    ww := noise(3, 0).concat(w)
+    xt := if k == 0 then acts else acts.block_i8(256 * nb)
+    got.rows_q3_k_sb(ww[3..ww.len()], xt, sx, nb, 1, rows)
+    got[0] == 9.5 and same(got[1..got.len()], want)
+
+fn main()
+    mut n := 0
+    mut bad := 0
+    for k in [0, 1, 2, 3, 4, 5, 8, 13, 16]
+        for mode in [0, 1]
+            for nb in [1, 2, 7]
+                for rows in [2, 5, 9, 40]
+                    n += 1
+                    if not case(k, mode, rows, nb)
+                        bad += 1
+                        print("differs: k {k} mode {mode} nb {nb} rows {rows}")
+    print("{n} cases, {bad} differ")
