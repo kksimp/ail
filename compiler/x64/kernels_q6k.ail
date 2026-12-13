@@ -81,7 +81,7 @@ fn gen_q6k_kernel(mut a Asm, name str)
 
 ## The kernels of `out.block_q6_k` (type.bytes.35): `rt.vec_mq6k` of compiler/rt/native/bmq.ail.
 pub fn is_mq6k_kernel(name str) bool
-    name == "rt.vec_mq6k" or name == "rt.vec_mq6k_dp"
+    name == "rt.vec_mq6k" or name == "rt.vec_mq6k_dp" or name == "rt.vec_mq6kj_dp"
 
 ## The unsigned 6-bit weights of the 256 columns of the Q6_K block at `r10` as bytes at rsp + 0 .. 255 in column order
 ## (`gen_q6k_kernel`'s quarters). ymm15 = 15 bytes, ymm14 = 48 bytes; uses ymm4 to ymm8.
@@ -113,7 +113,7 @@ fn mq6k_row(mut a Asm)
 ## first, the activations second) into the doubleword lane directly, so there are no word sums and no `vpmaddwd`. A group's
 ## accumulator starts at the negated `32 * sum(x)` of the frame, which the first pass makes with `vpdpbusd` against 32 bytes
 ## (ymm13). ymm13 = 32 bytes, ymm14 = 48 bytes, ymm15 = 15 bytes.
-fn mq6k_dp_body(mut a Asm, l int, nch int, tw int)
+fn mq6k_dp_body(mut a Asm, kj bool, join bool, l int, nch int, tw int)
     top := a.label()
     rowtop := a.label()
     a.bind(top)
@@ -141,6 +141,9 @@ fn mq6k_dp_body(mut a Asm, l int, nch int, tw int)
             a.vpbroadcastd_m(l, 4, at(RSP, 4 * (4 * g + k)))
             for tc in 0..nch
                 a.vpdpbusd_m(l, 2 + tc, 4, at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc))
+        if join
+            join5_store(mut a, 2, 3, 128 * g, 1344, 4, 5, 6)
+            continue
         for tc in 0..nch
             o := 8 * tw * g + 64 * tc
             a.vpmovsxdq_r(1, 4, 2 + tc)
@@ -149,10 +152,10 @@ fn mq6k_dp_body(mut a Asm, l int, nch int, tw int)
                 a.vextracti128_i(5, 2 + tc, 1)
                 a.vpmovsxdq_r(1, 5, 5)
                 a.vmovdqu_mr(1, at(R11, o + 32), 5)
-    mq6k_next(mut a, rowtop, top, tw)
+    mq6k_next(mut a, rowtop, top, tw, if kj then 1376 else 1344)
 
-## The next row, then the next super-block of the activations; the end of the kernel.
-fn mq6k_next(mut a Asm, rowtop int, top int, tw int)
+## The next row, then the next super-block of the activations; the end of the kernel (`fs` the frame's bytes).
+fn mq6k_next(mut a Asm, rowtop int, top int, tw int, fs int)
     a.alu_rm("add", R10, at(RSP, 1288))
     a.alu_rm("add", R11, at(RSP, 1296))
     a.alu_ri("sub", R8, 1)
@@ -162,7 +165,7 @@ fn mq6k_next(mut a Asm, rowtop int, top int, tw int)
     a.alu_rm("add", RSI, at(RSP, 1304))
     a.alu_mi("sub", at(RSP, 1312), 1)
     a.jcc(CC_NE, top)
-    a.alu_ri("add", RSP, 1344)
+    a.alu_ri("add", RSP, fs)
     a.vzeroupper()
     a.ret()
 
@@ -244,8 +247,11 @@ fn mq6k_body(mut a Asm, l int, nch int, tw int)
 pub fn gen_mq6k_kernel(mut a Asm, name str)
     if not is_mq6k_kernel(name)
         unreachable("x64: no kernel {name}")
-    dp := name == "rt.vec_mq6k_dp"
-    a.alu_ri("sub", RSP, 1344)
+    kj := name == "rt.vec_mq6kj_dp"
+    dp := name == "rt.vec_mq6k_dp" or kj
+    a.alu_ri("sub", RSP, if kj then 1376 else 1344)
+    if kj
+        join5_shifts(mut a, 1344)
     a.mov_mr(at(RSP, 1280), R8)
     a.mov_mr(at(RSP, 1312), RCX)
     a.imul_rri(RAX, RCX, 210)
@@ -275,14 +281,15 @@ pub fn gen_mq6k_kernel(mut a Asm, name str)
     a.jcc(CC_E, l16)
     a.alu_ri("cmp", R9, 8)
     a.jcc(CC_E, l8)
-    mq6k_pick(mut a, dp, 0, 1, 4)
+    mq6k_pick(mut a, dp, kj, false, 0, 1, 4)
     a.bind(l8)
-    mq6k_pick(mut a, dp, 1, 1, 8)
+    mq6k_pick(mut a, dp, kj, false, 1, 1, 8)
     a.bind(l16)
-    mq6k_pick(mut a, dp, 1, 2, 16)
+    mq6k_pick(mut a, dp, kj, kj, 1, 2, 16)
 
-fn mq6k_pick(mut a Asm, dp bool, l int, nch int, tw int)
+## `kj` the kernel is `rt.vec_mq6kj_dp` (its frame), `join` this body joins the planes as it stores (kernels_join5.ail).
+fn mq6k_pick(mut a Asm, dp bool, kj bool, join bool, l int, nch int, tw int)
     if dp
-        mq6k_dp_body(mut a, l, nch, tw)
+        mq6k_dp_body(mut a, kj, join, l, nch, tw)
     else
         mq6k_body(mut a, l, nch, tw)
