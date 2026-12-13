@@ -1347,3 +1347,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1582](1582-rows-q6k-sb.md) | `ys.rows_q6_k_sb(...)`: Q6_K prompt blocks with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.80) *(delegated)* | Accepted | 2026-12-13 |
 | [1583](1583-attend-f16-keys-in-lanes-soft-cap.md) | `attend_f16` scores fused in order with keys across lanes (no reductions), and a soft cap argument (type.bytes.65) *(delegated)* | Accepted | 2026-12-13 |
 | [1585](1585-rows-q3k-sb.md) | `ys.rows_q3_k_sb(...)`: Q3_K rows with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.81) *(delegated)* | Accepted | 2026-12-13 |
+| [1586](1586-rows-q8-raw-planes.md) | One-token `ys.rows_q8_0(...)` takes the three raw digit planes (`3 * 32 * nb` bytes, `cx` empty) in one fused kernel, the bits of the three-lane form (type.bytes.33) *(delegated)* | Accepted | 2026-12-13 |

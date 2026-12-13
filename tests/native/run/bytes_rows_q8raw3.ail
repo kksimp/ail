@@ -1,0 +1,89 @@
+# type.bytes.33: `rows_q8_0` for one token as its three raw digit planes (`pa ++ pb ++ pc`, `3 * 32 * nb` bytes, `cx`
+# empty) runs the fused three-plane kernel where there is one; each row is bit for bit what a loop over `dot_q8_0` of the
+# three planes with `v = s0 + 256 * s1 + 65536 * s2` and `acc = acc + d * sx * v` written out gives, and what the
+# three-lane form (`block_i8` lanes, three a token) gives, over one to seven blocks a row and one to eleven rows, extreme
+# bytes (-128 weights and activations included), half-precision `d` with subnormals, zeros, negatives and large numbers.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Bytes drawn from the extremes only.
+fn harsh(n int, seed int) bytes
+    pool := [0x00, 0xff, 0x80, 0x7f, 0x88, 0xf0, 0x0f, 0x81]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8(pool[(x >> 40) & 7])
+    bytes.from_list(xs)
+
+fn gen(mode int, n int, seed int) bytes
+    if mode == 0 then noise(n, seed) else harsh(n, seed)
+
+## `rows` rows of `nb` Q8_0 blocks: `d` from a pool, the 32 weights from `gen`.
+fn blocks(mode int, rows int, nb int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    raw := gen(mode, rows * nb * 32, seed)
+    mut out := List[u8]()
+    for b in 0..rows * nb
+        out.push_f16_le(pool[(b * 7 + seed) % 10])
+        for j in 0..32
+            out.push_u8(raw.u8(32 * b + j))
+    bytes.from_list(out)
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i] and not (a[i].is_nan() and b[i].is_nan())
+            return false
+    true
+
+fn want_rows(w bytes, ps List[bytes], sx List[float], nb int, r0 int, r1 int) List[float]
+    mut ys := List[float]()
+    for r in r0..r1
+        row := w[34 * nb * r..34 * nb * (r + 1)]
+        v0 := row.dot_q8_0(ps[0])
+        v1 := row.dot_q8_0(ps[1])
+        v2 := row.dot_q8_0(ps[2])
+        mut acc := 0.0
+        for b in 0..nb
+            v := v0[b] + 256 * v1[b] + 65536 * v2[b]
+            acc = acc + row.f16_le(34 * b) * sx[b] * v.to_float()
+        ys.push(acc)
+    ys
+
+fn case(mode int, rows int, nb int) bool
+    w := blocks(mode, rows, nb, 3 + rows + nb)
+    ps := [gen(mode, 32 * nb, 50 + nb + 11 * p) for p in 0..3]
+    sx := [((i * 13 + nb) % 29).to_float() * 0.0173 - 0.2 for i in 0..nb]
+    want := want_rows(w, ps, sx, nb, 1, rows)
+    mut got := [9.5]
+    ww := noise(3, 0).concat(w)
+    got.rows_q8_0(ww[3..ww.len()], ps[0].concat(ps[1]).concat(ps[2]), sx, [], nb, 1, rows)
+    # The three-lane form of the same token: lanes 0, 1, 2 the planes, lane 3 zeros.
+    mut lanes := [7.25]
+    xl := ps[0]
+        .concat(ps[1])
+        .concat(ps[2])
+        .concat(bytes.from_list([(0).to_u8() for _i in 0..32 * nb]))
+        .block_i8(32 * nb)
+    lanes.rows_q8_0(w, xl, sx, [], nb, 1, rows)
+    got[0] == 9.5 and same(got[1..got.len()], want) and same(lanes[1..lanes.len()], want)
+
+fn main()
+    mut bad := 0
+    mut n := 0
+    for mode in 0..2
+        for nb in 1..8
+            for rows in [2, 4, 5, 8, 9, 12]
+                n += 1
+                if not case(mode, rows, nb)
+                    bad += 1
+                    print("differ: mode {mode} nb {nb} rows {rows}")
+    print("{n} cases, {bad} differ")
