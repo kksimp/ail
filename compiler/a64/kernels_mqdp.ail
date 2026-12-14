@@ -6,7 +6,7 @@ use codegen
 
 ## The kernels this file assembles.
 pub fn is_mqdp_kernel(name str) bool
-    name == "rt.vec_mq40_dp" or name == "rt.vec_mq80_dp"
+    name == "rt.vec_mq40_dp" or name == "rt.vec_mq80_dp" or name == "rt.vec_mq80j_dp" or name == "rt.vec_lanes3"
 
 ## The body for `tw` (4, 8 or 16) tokens, `nq = tw / 4` registers of four tokens, one row at a time, one block at a time.
 ## The 32 weights of a block are 2 registers (v5: columns 0 to 15, v6: columns 16 to 31; for Q4_0 the low and the high
@@ -15,7 +15,7 @@ pub fn is_mqdp_kernel(name str) bool
 ## multiply-adds into v16 + t. The sums are widened to 64 bits and stored. x6 the row's weights, x14 the block's, x7 the
 ## block's activations, x8 the output, x9 the weight bytes of a row, x11 the activation bytes of a block, x12 blocks left,
 ## x13 rows left; v4 = 0x0f bytes, v3 = 8 in every byte.
-fn mqdp_body(mut a Asm, tw int, q4 bool)
+fn mqdp_body(mut a Asm, tw int, q4 bool, join bool)
     nq := tw / 4
     stride := if q4 then 18 else 34
     rowtop := a.label()
@@ -43,11 +43,14 @@ fn mqdp_body(mut a Asm, tw int, q4 bool)
         for t in 0..nq
             a.ldr_q(7, 7, g * tw * 4 + 16 * t)
             a.vsdot_elem(16 + t, 7, 5 + g / 4, g % 4)
-    for t in 0..nq
-        a.vsxtl2d(28, 16 + t)
-        a.vsxtl2d_hi(29, 16 + t)
-        a.str_q(28, 8, 32 * t)
-        a.str_q(29, 8, 32 * t + 16)
+    if join
+        mqdp_join_store(mut a)
+    else
+        for t in 0..nq
+            a.vsxtl2d(28, 16 + t)
+            a.vsxtl2d_hi(29, 16 + t)
+            a.str_q(28, 8, 32 * t)
+            a.str_q(29, 8, 32 * t + 16)
     a.alu_ri("add", 14, 14, stride)
     a.alu_rr("add", 7, 7, 11)
     a.alu_ri("add", 8, 8, 8 * tw)
@@ -61,6 +64,9 @@ fn mqdp_body(mut a Asm, tw int, q4 bool)
 ## `rt.vec_mq40_dp(p, x, d, nb, rows, tw)` and `rt.vec_mq80_dp` (x0 to x5; `tw` 4, 8 or 16): the sums of `rt.vec_mq40` and
 ## `rt.vec_mq80` for every token, one word each, at `d + 8 * ((r * nb + b) * tw + l)`.
 pub fn gen_mqdp_kernel(mut a Asm, name str)
+    if name == "rt.vec_lanes3"
+        lanes3(mut a)
+        return
     q4 := name == "rt.vec_mq40_dp"
     stride := if q4 then 18 else 34
     a.vmovi_0f(4)
@@ -70,14 +76,82 @@ pub fn gen_mqdp_kernel(mut a Asm, name str)
     a.mul(9, 3, 9)
     a.mov_rr(11, 5)
     a.shift_ri("lsl", 11, 11, 5)
+    # `rt.vec_mq80j_dp` (bmq80j.ail): 16 lanes only, its callers pass no other `tw`.
+    if name == "rt.vec_mq80j_dp"
+        mqdp_body(mut a, 16, false, true)
+        return
     l16 := a.label()
     l8 := a.label()
     a.cmp_ri(5, 16)
     a.b_cond(EQ, l16)
     a.cmp_ri(5, 8)
     a.b_cond(EQ, l8)
-    mqdp_body(mut a, 4, q4)
+    mqdp_body(mut a, 4, q4, false)
     a.bind(l8)
-    mqdp_body(mut a, 8, q4)
+    mqdp_body(mut a, 8, q4, false)
     a.bind(l16)
-    mqdp_body(mut a, 16, q4)
+    mqdp_body(mut a, 16, q4, false)
+
+## The joined sums of a block (ADR 1469, `lanes3_join` of bmq80j.ail), the activations in plane order: v16 plane 0 of
+## tokens 0 to 3, v17 plane 1, v18 plane 2, v19 token 4's three planes and lane 15. Tokens 0 to 3 as words at x8 (each
+## `s0 + (s1 << 8) + (s2 << 16)`, wrapping, in 64-bit lanes with no lane crossing), token 4 at x8 + 32 by an `ext` and a
+## pairwise add, lane 15 cleared first. Lanes 5 to 15 are not written. Uses v20 to v25 and v28 to v31.
+fn mqdp_join_store(mut a Asm)
+    a.vsxtl2d(20, 16)
+    a.vsxtl2d_hi(21, 16)
+    a.vsxtl2d(22, 17)
+    a.vshl2d(22, 22, 8)
+    a.vsxtl2d_hi(23, 17)
+    a.vshl2d(23, 23, 8)
+    a.vsxtl2d(24, 18)
+    a.vshl2d(24, 24, 16)
+    a.vsxtl2d_hi(25, 18)
+    a.vshl2d(25, 25, 16)
+    a.ladd2d(20, 20, 22)
+    a.ladd2d(20, 20, 24)
+    a.ladd2d(21, 21, 23)
+    a.ladd2d(21, 21, 25)
+    a.str_q(20, 8, 0)
+    a.str_q(21, 8, 16)
+    a.vins_s(19, 3, 31)
+    a.vsxtl2d(28, 19)
+    a.vsxtl2d_hi(29, 19)
+    a.vshl2d(30, 28, 8)
+    a.vext(31, 30, 28, 8)
+    a.vshl2d(29, 29, 16)
+    a.ladd2d(31, 31, 29)
+    a.vaddp_d(31, 31)
+    a.str_d(31, 8, 32)
+
+## `rt.vec_lanes3(x, y, n)` (x0 to x2, bmq4kj.ail): the `n` rows of 16 four-byte lanes at `x` copied to `y` with the lanes
+## in plane order, new lane `m < 12` old lane `3 * (m % 4) + m / 4`, lanes 12 to 15 as they are. A row is v0 to v3, the
+## table of three `tbl`s (indices v20 to v22).
+fn lanes3(mut a Asm)
+    idx := [
+        [1084818905484099840, 2820983053597939992],
+        [1374179596836406532, 3110343744950246684],
+        [1663540288188713224, 3399704436302553376],
+    ]
+    for i in 0..3
+        a.mov_ri(9, idx[i][0])
+        a.mov_ri(10, idx[i][1])
+        a.vdup_x(20 + i, 9)
+        a.vdup_x(23, 10)
+        a.vins_hi(20 + i, 23)
+    done := a.label()
+    top := a.label()
+    a.cbz(2, done)
+    a.bind(top)
+    a.ldp_q(0, 1, 0, 0)
+    a.ldp_q(2, 3, 0, 32)
+    a.ltbl(4, 0, 20, 4)
+    a.ltbl(5, 0, 21, 4)
+    a.ltbl(6, 0, 22, 4)
+    a.stp_q(4, 5, 1, 0)
+    a.stp_q(6, 3, 1, 32)
+    a.alu_ri("add", 0, 0, 64)
+    a.alu_ri("add", 1, 1, 64)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, top)
+    a.bind(done)
+    a.ret()
