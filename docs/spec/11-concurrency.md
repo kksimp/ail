@@ -999,6 +999,11 @@ takes the queue's lock. A worker looking when the main thread starts a region jo
 shared word, with no runner record, queue, lock or wake, and counts as looking while it runs the
 region's chunks; runners are queued only for the workers the lookers do not cover, all under one
 hold of the queue's lock with one wake. An idle program sleeps at once and uses no processor time.
+takes the queue's lock. An idle program sleeps at once and uses no processor time. With the
+environment variable `AIL_POOL` set to `step`, both looks last 3 milliseconds and a worker looks
+within 3 milliseconds of the end of a region, giving its core to any thread waiting for it once in
+256 looks: a program that runs regions with short serial work between them, such as one step of a
+model, then finds its workers awake (*ADR 1596*).
 A region reads no clock on the way in, and a spinning thread reads it once in 256 looks. This changes how long a region takes and nothing else: the chunks, their order
 and the results are those of `conc.par.8` and `conc.par.11`. A trap in a chunk the main thread ran
 is reported after the chunks before it ended, so it is still the trap of the first failing

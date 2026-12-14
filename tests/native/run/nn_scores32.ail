@@ -1,4 +1,4 @@
-# type.bytes.77: `scores32_f16` and `scores32_bf16` (`rt.vec_s32x3` where it is assembled: x86-64 AVX2 and FMA, ARM64
+# type.bytes.77: `scores32_f16`, `scores32_bf16` and `scores32_f32` (`rt.vec_s32x3` where it is assembled: x86-64 AVX2 and FMA, ARM64
 # NEON) are bit for bit the definition written here with `f32` operations and a fused multiply-add built from `float`
 # (the product exact, the sum rounded to odd, then to `f32`): 1 to 10 heads, 0 to 8 keys (groups of three and the
 # short last group), rows of 16 to 272 numbers (more than one chunk of 256) and rows with a tail past the last 16,
@@ -67,6 +67,20 @@ fn halves(n int, seed int, harsh bool, bf bool) List[u8]
         out.push_u16_le(h)
     out
 
+## `n` 32-bit numbers: any 32 bits (`harsh`, NaNs and infinities among them), or a sign, a small exponent and a
+## random fraction.
+fn singles(n int, seed int, harsh bool) List[u8]
+    mut x := seed
+    mut out := List[u8]()
+    for _i in 0..n
+        x = step(x)
+        mut h := (x >> 20) & 4294967295
+        if not harsh
+            h = (h & 2155872255) | (((((x >> 52) & 255) % 12) + 120) << 23)
+        out.push_u16_le(h & 65535)
+        out.push_u16_le(h >> 16)
+    out
+
 POOL := [0.0, -0.0, 1.0, -0.5, 0.0625, 1.0e-300, -3.0e300, 0.3333, 7.25, -2.0e-7, 1.0e-30, 0.999]
 
 fn nums(n int, seed int, pooled bool) List[float]
@@ -80,8 +94,10 @@ fn nums(n int, seed int, pooled bool) List[float]
             out.push(((x >> 11) % 2000001 - 1000000).to_float() * 0.000001)
     out
 
-fn key(kc bytes, at int, hd int, bf bool) List[float]
-    if bf
+fn key(kc bytes, at int, hd int, kind int) List[float]
+    if kind == 2
+        return [kc.f32_le(at + 4 * i) for i in 0..hd]
+    if kind == 1
         return [kc.bf16_le(at + 2 * i) for i in 0..hd]
     [kc.f16_le(at + 2 * i) for i in 0..hd]
 
@@ -116,7 +132,8 @@ fn main()
         (1024, [1, 2, 3], [300]),
         (1040, [1, 3], [9]),
     ]
-    for bf in [false, true]
+    for kind in [0, 1, 2]
+        bf := kind == 1
         for c in cases
             hd, reps, ns := c
             for rep in reps
@@ -125,19 +142,29 @@ fn main()
                     seed += 1
                     qb := seed % 3
                     kb := 2 * (seed % 5)
-                    stp := 2 * hd + 2 * (seed % 4)
+                    wb := if kind == 2 then 4 else 2
+                    stp := wb * hd + 2 * (seed % 4)
                     q := nums(qb + rep * hd + 2, seed, seed % 2 == 0 and hd <= 272)
-                    kl := halves((kb + n * stp) / 2 + hd + 3, seed * 31, harsh, bf)
+                    kl := if kind
+                        == 2 then singles((kb + n * stp) / 4 + hd + 3, seed * 31, harsh) else halves(
+                            (kb + n * stp) / 2 + hd + 3,
+                            seed * 31,
+                            harsh,
+                            bf,
+                        )
                     kc := bytes.from_list(kl)
                     scale := if seed % 3 == 0 then 1.0 else 0.125
                     mut want := [9.0]
                     for j in 0..rep
                         qj := [r32(v) for v in q[qb + j * hd..][..hd]]
                         for t in 0..n
-                            want.push(r32(dot(qj, key(kc, kb + t * stp, hd, bf)) * r32(scale)))
+                            want.push(r32(dot(qj, key(kc, kb + t * stp, hd, kind)) * r32(scale)))
                     mut got := [9.0]
                     mut got2 := [9.0]
-                    if bf
+                    if kind == 2
+                        got.scores32_f32(q, qb, rep, kc, kb, stp, hd, n, scale)
+                        got2.scores32_f32(q, qb, rep, kl, kb, stp, hd, n, scale)
+                    elif bf
                         got.scores32_bf16(q, qb, rep, kc, kb, stp, hd, n, scale)
                         got2.scores32_bf16(q, qb, rep, kl, kb, stp, hd, n, scale)
                     else
@@ -146,5 +173,5 @@ fn main()
                     runs += 1
                     if not same(want, got) or not same(want, got2)
                         bad += 1
-                        print("differs: bf {bf} hd {hd} rep {rep} n {n} harsh {harsh}")
+                        print("differs: kind {kind} hd {hd} rep {rep} n {n} harsh {harsh}")
     print("scores32: {runs} calls, {bad} differ")
