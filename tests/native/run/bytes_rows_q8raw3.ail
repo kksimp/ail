@@ -76,6 +76,26 @@ fn case(mode int, rows int, nb int) bool
     lanes.rows_q8_0(w, xl, sx, [], nb, 1, rows)
     got[0] == 9.5 and same(got[1..got.len()], want) and same(lanes[1..lanes.len()], want)
 
+## One to three rows of a larger matrix (one kernel pass over four rows that hold them), three planes and one plane.
+fn few(mode int, rows int, nb int, a int, b int) bool
+    w := blocks(mode, rows, nb, 5 + rows + nb)
+    ps := [gen(mode, 32 * nb, 70 + nb + 11 * p) for p in 0..3]
+    sx := [((i * 13 + nb) % 29).to_float() * 0.0173 - 0.2 for i in 0..nb]
+    cx := [((i * 7 + nb) % 11).to_float() * 0.31 - 1.5 for i in 0..nb]
+    mut got := [9.5]
+    got.rows_q8_0(w, ps[0].concat(ps[1]).concat(ps[2]), sx, [], nb, a, b)
+    mut one := [9.5]
+    one.rows_q8_0(w, ps[0], sx, cx, nb, a, b)
+    mut want1 := List[float]()
+    for r in a..b
+        row := w[34 * nb * r..34 * nb * (r + 1)]
+        v0 := row.dot_q8_0(ps[0])
+        mut acc := 0.0
+        for k in 0..nb
+            acc = acc + row.f16_le(34 * k) * (sx[k] * v0[k].to_float() + cx[k])
+        want1.push(acc)
+    same(got[1..got.len()], want_rows(w, ps, sx, nb, a, b)) and same(one[1..one.len()], want1)
+
 fn main()
     mut bad := 0
     mut n := 0
@@ -86,4 +106,18 @@ fn main()
                 if not case(mode, rows, nb)
                     bad += 1
                     print("differ: mode {mode} nb {nb} rows {rows}")
+    for mode in 0..2
+        for nb in [1, 3, 6]
+            for rows in [4, 5, 9]
+                for span in [
+                    [0, 1],
+                    [1, 3],
+                    [rows - 3, rows],
+                    [rows - 1, rows],
+                    [rows - 4, rows - 2],
+                ]
+                    n += 1
+                    if not few(mode, rows, nb, span[0], span[1])
+                        bad += 1
+                        print("differ: few mode {mode} nb {nb} rows {rows} span {span[0]}..{span[1]}")
     print("{n} cases, {bad} differ")

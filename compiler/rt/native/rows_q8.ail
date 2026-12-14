@@ -65,12 +65,38 @@ fn rows_q8_one(
         else
             vec_rows4q8_1(blk)
         done = rows
+    if rows < 4 and rows4q8_ok() and rows_q8_few(blk, w, wo, rb, r0, r1, y, false)
+        done = rows
     if done < rows
         store64(blk, wa + done * rb)
         store64(blk + 40, y + 8 * done)
         store64(blk + 16, rows - done)
         rows4q8_def(blk)
     store64(yq, load64(yq) + rows)
+
+## One to three rows `r0..r1` by one pass of the kernel (three planes when `three`) over four rows of `w` that hold them,
+## into `blk[96..128]`, then copied to `y`: each row's bits are the kernel's for that row alone. `blk` holds the other
+## arguments (`rows_q8_one`, `rows_q8_one3`). False, with nothing written, when `w` has fewer than four rows.
+fn rows_q8_few(blk int, w str, wo int, rb int, r0 int, r1 int, y int, three bool) bool
+    total := (load64(str_addr(w)) - wo) / rb
+    if total < 4
+        return false
+    s := r0.min(total - 4)
+    store64(blk, str_addr(w) + 16 + wo + s * rb)
+    store64(blk + 40, blk + 96)
+    store64(blk + 16, 1)
+    if three
+        if rows4_a2()
+            vec_rows4q8_3a(blk)
+        else
+            vec_rows4q8_3(blk)
+    elif rows4_a2()
+        vec_rows4q8_1a(blk)
+    else
+        vec_rows4q8_1(blk)
+    for r in r0..r1
+        store64(y + 8 * (r - r0), load64(blk + 96 + 8 * (r - s)))
+    true
 
 ## The fused kernels (these bodies are their definitions): `blk[16]` groups of four rows.
 fn vec_rows4q8_1(blk int)
@@ -261,6 +287,8 @@ fn rows_q8_one3(ys List[float], w str, wo int, xt str, sx List[float], nb int, r
             vec_rows4q8_3a(blk)
         else
             vec_rows4q8_3(blk)
+        done = rows
+    if rows < 4 and rows4q8_ok() and rows_q8_few(blk, w, wo, rb, r0, r1, y, true)
         done = rows
     if done < rows
         store64(blk, wa + done * rb)
