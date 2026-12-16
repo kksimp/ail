@@ -1,0 +1,32 @@
+# conc.share.5, conc.share.6: many tasks contend for one Mutex with `with`,
+# `lock`/`unlock` and reads; every change lands and nobody waits forever
+# (an unlock wakes one waiter, which hands the wake on).
+fn bump(m Mutex[int], n int)
+    for i in 0..n
+        with m as mut x
+            x += 1
+        if i % 3 == 0
+            v := m.lock()
+            m.unlock(v + 1)
+        if i % 5 == 0
+            _ := m.get()
+
+fn reader(m Mutex[int], n int) int
+    mut seen := 0
+    for _ in 0..n
+        seen = seen.max(m.get())
+    seen
+
+fn main() !
+    m := Mutex(0)
+    g := TaskGroup()
+    for _ in 0..64
+        g.add(spawn bump(m, 3000))
+    r := TaskGroup[int]()
+    for _ in 0..8
+        r.add(spawn reader(m, 3000))
+    g.wait_all()?
+    seen := r.wait_all()?
+    assert(seen.len() == 8)
+    # 3000 `with` changes and 1000 `lock` changes per task.
+    print(m.get())

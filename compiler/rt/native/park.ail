@@ -52,22 +52,41 @@ PW_NFDS := 368
 PW_SCR := 376
 ## The last task parked on a word: that list is oldest first (#2495).
 PW_WTAIL := 408
-## When `park_take` last looked at the word list (`time_mono_ns`).
+## When `park_take` last looked through the whole word list (`time_mono_ns`).
 PW_WSEEN := 416
-## A parked task's block kept for the next park (`park_spare`), 0 none, and the buffer the
-## readiness set reports into (`park_out`), made once.
-PW_SPARE := 424
-PW_OUT := 432
+## The worker's wake ring (`park_ring_push`): a `KIND_BYTES` block made with the first
+## task it parks on a word, and whose turn it is in `park_take` (1: the woken words').
+PW_RING := 424
+PW_TURN := 432
 ## How many runtime write locks (`park_hold`) the running task holds; it parks only at 0.
 PW_HOLD := 440
-PW_SZ := 448
+## The tag table of the tasks parked on a word (the ring names them by these tags), laid
+## out as the descriptors' one (`PW_TAGS`, `PW_NTAGS`, `PW_FREE`): kept apart, so a kick's
+## look for cancelled descriptor waits (`park_cancel_scan`) does not pass over them.
+PW_WTAGS := 448
+## A parked task's block kept for the next park (`park_spare`), 0 none, and the buffer the
+## readiness set reports into (`park_out`), made once.
+PW_SPARE := 512
+PW_OUT := 520
+PW_SZ := 528
 ## After the workers' parts (`PW_SZ * MAXW`): how many workers wait in their readiness set.
-PK_IDLE := 28672
+PK_IDLE := 33792
 ## How many tasks are parked on a word, on every worker; how many workers sleep on the
 ## queue's word (not in a readiness set) while they hold such tasks (`park_words_wake`).
-PK_WORDS := 28680
-PK_WIDLE := 28688
-PK_SZ := 28736
+PK_WORDS := 33800
+PK_WIDLE := 33808
+## The wake table: `PARK_BUCKETS` buckets of two words, a spin lock and the first task
+## parked on a word whose address falls in the bucket (`park_bucket`).
+PK_HASH := 33856
+PK_SZ := 42048
+PARK_BUCKETS := 512
+## The slots of a worker's wake ring; past them a wake sets the ring's overflow word and
+## the worker looks through its whole word list instead.
+PARK_RING_N := 4096
+## How often a worker looks through its whole word list for a change no wake reported (a
+## word changed without `futex_wake`, a wake lost to a full ring) or a time that is up,
+## in nanoseconds. Woken words come through the ring at once (#2560).
+PARK_WORDS_SCAN_NS := 1000000
 ## How often a worker with tasks parked on a word looks at the words, in milliseconds.
 PARK_POLL_MS := 1
 ## How long ready descriptors may keep `park_take` from looking at the tasks parked on a
@@ -84,7 +103,10 @@ KICK_TAG := 4294967294
 ## previous task in its list, its record, the lowest address copied, the bytes copied, the
 ## word it waits to change and the value it waits while the word holds, its pollfd array
 ## and count, its tag, its state, its poll request in the Windows readiness set, 1 once its
-## readiness set reported it (`park_events`), then the stack.
+## readiness set reported it (`park_events`), the next and the previous task in its wake
+## table bucket (stored `bit_not`, so the collector never takes them for pointers: a task
+## leaves its bucket before it leaves its word list), its worker's index, 1 once a wake put
+## its tag in the worker's ring, then the stack.
 PB_CTX := 0
 PB_DUE := 256
 PB_NEXT := 264
@@ -100,7 +122,11 @@ PB_TAG := 336
 PB_STATE := 344
 PB_WREC := 352
 PB_FIRED := 360
-PB_STACK := 368
+PB_HNEXT := 368
+PB_HPREV := 376
+PB_OWNER := 384
+PB_SIG := 392
+PB_STACK := 400
 ## States: in the time list (a sleep), waiting on descriptors (in the time list too when it
 ## has a time), in the ready list, on the word list, and going on.
 PS_SLEEP := 1
@@ -266,6 +292,14 @@ fn park_keep_ms(w int) int
     if left <= 0
         return 0
     (left + 999999) / 1000000
+
+## Whether a wait of the running task would park at once (`park_futex`): its worker
+## has other tasks to look after, so a wait should not spin first (#2560).
+fn park_at_once() bool
+    w := park_here()
+    if w == 0
+        return false
+    park_keep_ms(w) == 0 or atomic_load(load64(global(TASKS)) + P_HEAD) != 0
 
 ## A wait of up to `ms` (negative: no limit) for one of the `n` pollfds at `pf` in a task:
 ## parks the task until one is ready or the time is up, then polls them once; the count of
@@ -450,8 +484,18 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) bool
     store64(buf + PB_TAG, -1)
     store64(buf + PB_STATE, PS_RUN)
     store64(buf + PB_FIRED, 0)
+    store64(buf + PB_HNEXT, 0)
+    store64(buf + PB_HPREV, 0)
+    store64(buf + PB_OWNER, k)
+    store64(buf + PB_SIG, 0)
     if pf != 0 and not park_arm(w, buf)
         return false
+    if pf == 0 and a != 0
+        # A wake finds the task by its word (`park_words_wake`) and names it to this
+        # worker by its tag, through the ring.
+        if load64(w + PW_RING) == 0
+            store_wb_put(w + PW_RING, alloc(8 * (PARK_RING_N + 3), KIND_BYTES))
+        store64(buf + PB_TAG, park_tag_new(park_wtags(w), buf))
     if ctx_save(buf + PB_CTX) != 0
         if pf != 0
             park_disarm(w, buf)
@@ -463,6 +507,8 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) bool
     if size > room
         if pf != 0
             park_disarm(w, buf)
+        elif a != 0
+            park_tag_free(park_wtags(w), load64(buf + PB_TAG))
         return false
     store64(buf + PB_LOW, low)
     store64(buf + PB_LEN, size)
@@ -479,8 +525,14 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) bool
             store_wb_put(w + PW_WORDS, buf)
         else
             store_wb_put(tail + PB_NEXT, buf)
+        store_wb_put(buf + PB_PREV, tail)
         store_wb_put(w + PW_WTAIL, buf)
         atomic_add(load64(p + P_PARKB) + PK_WORDS, 1)
+        park_bucket_add(buf)
+        # A change between the caller's look and the bucket: the wake found no task, so
+        # this one names itself.
+        if atomic_load(a).bit_and(4294967295) != v and atomic_cas(buf + PB_SIG, 0, 1) == 0
+            park_ring_push(w, load64(buf + PB_TAG))
     else
         store64(buf + PB_STATE, PS_SLEEP)
         park_insert(w, buf)
@@ -593,8 +645,10 @@ fn park_due(p int, idx int) int
     0
 
 ## Take the first parked task of worker part `w` that may go on off its list, or 0: one
-## whose time is up, then one whose descriptors are ready (looked at without waiting while
-## the worker is busy) or one whose word changed (`PARK_WORDS_NS`).
+## whose time is up, then, in turns, one whose descriptors are ready (looked at without
+## waiting while the worker is busy) and one a wake named in the ring; then one whose word
+## changed or whose time is up, found by looking through the word list, which is done at
+## most every `PARK_WORDS_SCAN_NS` unless the ring overflowed.
 fn park_take(w int) int
     now := time_mono_ns()
     buf := load64(w + PW_HEAD)
@@ -604,36 +658,151 @@ fn park_take(w int) int
     if load64(w + PW_RDY) == 0 and load64(w + PW_IO) > 0
         park_collect(w, 0)
     ready := load64(w + PW_RDY)
-    # A busy server always has descriptors ready: the words are looked at at least every
-    # `PARK_WORDS_NS`, or a task waiting for a mutex let go would wait behind them for
-    # seconds. The list is oldest first, so waiters for one mutex take turns (#2495).
-    if ready != 0 and now - load64(w + PW_WSEEN) < PARK_WORDS_NS
+    # A busy server always has descriptors ready: the woken words take turns with them,
+    # or a task waiting for a mutex let go would wait behind them for seconds (#2495).
+    if ready != 0 and load64(w + PW_TURN) == 0
+        store64(w + PW_TURN, 1)
         store_wb_put(w + PW_RDY, load64(ready + PB_NEXT))
         store_wb_put(ready + PB_NEXT, 0)
         return ready
-    store64(w + PW_WSEEN, now)
-    mut prev := 0
-    mut at := load64(w + PW_WORDS)
-    while at != 0
-        next := load64(at + PB_NEXT)
-        due := load64(at + PB_DUE)
-        if atomic_load(load64(at + PB_ADDR)).bit_and(4294967295) != load64(at + PB_VAL)
-            or due != 0 and due <= now
-            if prev == 0
-                store_wb_put(w + PW_WORDS, next)
-            else
-                store_wb_put(prev + PB_NEXT, next)
-            if next == 0
-                store_wb_put(w + PW_WTAIL, prev)
-            store_wb_put(at + PB_NEXT, 0)
-            atomic_add(park_block() + PK_WORDS, -1)
-            return at
-        prev = at
-        at = next
+    store64(w + PW_TURN, 0)
+    woke := park_ring_take(w)
+    if woke != 0
+        return woke
+    if load64(w + PW_WORDS) != 0
+        and (park_ring_over(w) or now - load64(w + PW_WSEEN) >= PARK_WORDS_SCAN_NS)
+        store64(w + PW_WSEEN, now)
+        mut at := load64(w + PW_WORDS)
+        while at != 0
+            due := load64(at + PB_DUE)
+            if atomic_load(load64(at + PB_ADDR)).bit_and(4294967295) != load64(at + PB_VAL)
+                or due != 0 and due <= now
+                park_word_out(w, at)
+                return at
+            at = load64(at + PB_NEXT)
     if ready != 0
         store_wb_put(w + PW_RDY, load64(ready + PB_NEXT))
         store_wb_put(ready + PB_NEXT, 0)
         return ready
+    0
+
+## Take the task in `buf` off worker part `w`'s word list and its wake table bucket, and
+## free its tag.
+fn park_word_out(w int, buf int)
+    next := load64(buf + PB_NEXT)
+    prev := load64(buf + PB_PREV)
+    if prev == 0
+        store_wb_put(w + PW_WORDS, next)
+    else
+        store_wb_put(prev + PB_NEXT, next)
+    if next == 0
+        store_wb_put(w + PW_WTAIL, prev)
+    else
+        store_wb_put(next + PB_PREV, prev)
+    store_wb_put(buf + PB_NEXT, 0)
+    store_wb_put(buf + PB_PREV, 0)
+    atomic_add(park_block() + PK_WORDS, -1)
+    park_bucket_drop(buf)
+    tag := load64(buf + PB_TAG)
+    if tag >= 0
+        park_tag_free(park_wtags(w), tag)
+        store64(buf + PB_TAG, -1)
+
+## Worker part `w` moved so that its descriptor tag table's words are its word tag
+## table's (`PW_WTAGS`): the `park_tag_*` functions then work on the word tags.
+fn park_wtags(w int) int
+    w + PW_WTAGS - PW_TAGS
+
+## The wake table bucket of word address `a`.
+fn park_bucket(pb int, a int) int
+    h := a.shr(3).bit_xor(a.shr(12)).bit_xor(a.shr(21)).bit_and(PARK_BUCKETS - 1)
+    pb + PK_HASH + 16 * h
+
+## Take bucket `b`'s spin lock. Held for a few loads and stores, never across a call that
+## may block or allocate: `futex_wake` takes it, so the lock can't be a `lock`.
+fn park_bucket_lock(b int)
+    while atomic_cas(b, 0, 1) != 0
+        while atomic_load(b) != 0
+            cpu_pause()
+
+## A link of the wake table as stored, and back: `bit_not`, so never a heap address.
+fn park_enc(p int) int
+    if p == 0 then 0 else p.bit_not()
+
+## Put the task in `buf`, parked on its word, at the front of its word's bucket.
+fn park_bucket_add(buf int)
+    b := park_bucket(park_block(), load64(buf + PB_ADDR))
+    park_bucket_lock(b)
+    first := park_enc(load64(b + 8))
+    store64(buf + PB_HNEXT, park_enc(first))
+    store64(buf + PB_HPREV, 0)
+    if first != 0
+        store64(first + PB_HPREV, park_enc(buf))
+    store64(b + 8, park_enc(buf))
+    atomic_store(b, 0)
+
+## Take the task in `buf` out of its word's bucket.
+fn park_bucket_drop(buf int)
+    b := park_bucket(park_block(), load64(buf + PB_ADDR))
+    park_bucket_lock(b)
+    next := park_enc(load64(buf + PB_HNEXT))
+    prev := park_enc(load64(buf + PB_HPREV))
+    if prev == 0
+        store64(b + 8, park_enc(next))
+    else
+        store64(prev + PB_HNEXT, park_enc(next))
+    if next != 0
+        store64(next + PB_HPREV, park_enc(prev))
+    store64(buf + PB_HNEXT, 0)
+    store64(buf + PB_HPREV, 0)
+    atomic_store(b, 0)
+
+## Name tag `tag` to worker part `w` through its ring; when the ring is full, set its
+## overflow word instead. Any thread; allocates nothing and takes no `lock`.
+fn park_ring_push(w int, tag int)
+    r := atomic_load(w + PW_RING)
+    if r == 0
+        return
+    while true
+        h := atomic_load(r)
+        if h - atomic_load(r + 8) >= PARK_RING_N
+            atomic_store(r + 16, 1)
+            return
+        if atomic_cas(r, h, h + 1) == h
+            atomic_store(r + 24 + 8 * (h % PARK_RING_N), tag + 1)
+            return
+
+## Whether worker part `w`'s ring overflowed since this was last asked.
+fn park_ring_over(w int) bool
+    r := load64(w + PW_RING)
+    r != 0 and atomic_load(r + 16) != 0 and atomic_xchg(r + 16, 0) != 0
+
+## The next task the ring of worker part `w` names that is still parked on a word, taken
+## off its lists; 0 when there is none. A slot reserved but not yet written ends the look.
+fn park_ring_take(w int) int
+    r := load64(w + PW_RING)
+    if r == 0
+        return 0
+    while true
+        t := load64(r + 8)
+        if t == atomic_load(r)
+            return 0
+        slot := r + 24 + 8 * (t % PARK_RING_N)
+        v := atomic_load(slot)
+        if v == 0
+            return 0
+        atomic_store(slot, 0)
+        atomic_store(r + 8, t + 1)
+        tag := v - 1
+        # The tag may have been freed since, or name another task: one not parked on a
+        # word is passed over, and one that is goes on early and parks again, as after a
+        # spurious `futex_wait` return.
+        wt := park_wtags(w)
+        if tag < load64(wt + PW_NTAGS)
+            buf := load64(load64(wt + PW_TAGS) + 8 * tag)
+            if buf != 0 and buf.bit_and(1) == 0 and load64(buf + PB_STATE) == PS_WORD
+                park_word_out(w, buf)
+                return buf
     0
 
 ## How long worker `idx` may sleep waiting for work, in milliseconds: until its first
@@ -696,10 +865,31 @@ fn park_words_wake(a int)
     p := load64(global(TASKS))
     if a == p + P_SEQ
         return
+    # Name each task parked on `a` to its worker (once per park), so the worker need not
+    # look through every parked task to find it, and wake only those workers (#2560).
+    b := park_bucket(pb, a)
+    if atomic_load(b + 8) == 0
+        return
+    mut owners := 0
+    park_bucket_lock(b)
+    mut at := park_enc(load64(b + 8))
+    while at != 0
+        if load64(at + PB_ADDR) == a and atomic_cas(at + PB_SIG, 0, 1) == 0
+            k := load64(at + PB_OWNER)
+            park_ring_push(pb + PW_SZ * k, load64(at + PB_TAG))
+            owners = owners.bit_or(1.shl(k))
+        at = park_enc(load64(at + PB_HNEXT))
+    atomic_store(b, 0)
+    if owners == 0
+        return
     if atomic_load(pb + PK_WIDLE) != 0
         futex_wake(p + P_SEQ, MAXW)
     if atomic_load(pb + PK_IDLE) != 0
-        park_kick(MAXW)
+        for k in 0..MAXW
+            if owners.shr(k).bit_and(1) != 0
+                w := pb + PW_SZ * k
+                if atomic_load(w + PW_WAIT) == 1 and atomic_cas(w + PW_WAIT, 1, 2) == 1
+                    park_poke(w)
 
 ## Look at worker part `w`'s readiness set for up to `ms` and move the tasks whose
 ## descriptors are ready to its ready list.

@@ -1,0 +1,44 @@
+## The blocks of a loop split into a parallel head and an ordered tail
+## (conc.par.20, `mir/lower_split.ail`). A block keeps every iteration's head
+## values until its tail runs, so its length follows the bytes the last block
+## kept: blocks of 4,096 iterations that each kept a list of 1 MB held 4 GB
+## (ail#2635).
+
+## The bytes the head values of one block may hold.
+SPLIT_BUDGET := 67108864
+
+## The bytes a block of `n` iterations kept in `xs`, one list of head values:
+## the list's elements, and the blocks they point at with a list's elements.
+fn split_kept(xs List[int]) int
+    p := list_addr(xs)
+    d := gc_find_pure(load64(p + 16))
+    if d == 0
+        return 0
+    dh := load64(d)
+    kind := dh.bit_and(255)
+    mut total := dh.shr(16) + 8
+    mut words := 0
+    if kind == KIND_LDATA
+        words = load64(p)
+    elif kind > KIND_FDATA and kind < 64
+        words = load64(p) * (kind - KIND_FDATA)
+    for i in 0..words
+        b := gc_find_pure(load64(d + 8 + 8 * i))
+        if b != 0
+            bh := load64(b)
+            total += bh.shr(16) + 8
+            if bh.bit_and(255) == KIND_LIST
+                e := gc_find_pure(load64(b + 24))
+                if e != 0
+                    total += load64(e).shr(16) + 8
+    total
+
+## The length of the block after one of `n` iterations whose head values held
+## `kept` bytes, at most `most`. A block that kept nothing (it ran in order)
+## doubles, so the first block that runs on the pool is at most twice the last
+## one measured.
+fn split_next(n int, kept int, most int) int
+    if kept <= 0
+        return (2 * n).min(most)
+    per := (kept / n.max(1)).max(1)
+    (SPLIT_BUDGET / per).max(1).min(most)
