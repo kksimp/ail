@@ -167,8 +167,7 @@ the last one exceed the heap goal: the live bytes after it, and at least
 more than about 6% of recent run time the goal widens, to at most three times
 the live bytes and 32 MiB, and it narrows again when the share falls. With
 threads a collection's pause counts once for every thread of the pool it
-holds, and the 32 MiB becomes 32 MiB times those threads, at most 256 MiB; with
-threads the floor less the live bytes, and at least half of it, bounds the goal. On a
+holds, and the 32 MiB becomes 32 MiB times those threads, at most 256 MiB. On a
 heap under 48 MiB a widening is a trial: it is undone, and not tried again for
 a while, when the run time per allocated byte rose by more than 1% over the
 next few collections; the
@@ -407,6 +406,12 @@ setting replaces the matching part of the adaptive heap goal (`mem.gc.5`): the o
 adapting. The least takes effect at once, the growth at the next collection. Neither
 changes what a program prints or returns, and neither needs a capability. *(ADR 1414)*
 
+An opt-in amends mem.gc.5: with `AIL_GC_BOUND=1` in the environment (off by default) and a pool of more than one
+thread, the least goal is the adaptive floor less the live bytes, and never less than half the floor, so a large
+live set does not stack a whole floor on top of itself. It trades more collections for a smaller heap span
+(ail-llm prefill: about 24% more collections, 176 to 143 MB). One thread, `gc.tune` and `AIL_GC_GOAL_MB` are
+unchanged; the default memory use is unchanged. *(ADR 1560, amendment)*
+
 ```ail rules=mem.gc.9
 use std.gc
 
@@ -589,6 +594,7 @@ program prints or returns.
 | `AIL_GC_STATS` | Before each sweep, live bytes and blocks per object kind on standard error | ADR 0564 |
 | `AIL_GC_GOAL_MB` | The least megabytes allocated between collections; a positive whole number, else exit 2 | `mem.gc.9`, ADR 1414 |
 | `AIL_GC_GROWTH` | Heap growth in percent of the live bytes; a positive whole number, else exit 2 | `mem.gc.9`, ADR 1414 |
+| `AIL_GC_BOUND` | `1`: with threads the floor less the live bytes, and at least half of it, is the least goal (`mem.gc.5`). Off by default | `mem.gc.5`, ADR 1560 |
 | `AIL_GC_VERIFY` | `1` checks the heap at each collection; `LO,HI,STRIDE` also checks during allocation, and every allocation takes the counted, shared path | ADR 0943, ADR 0944 |
 | `AIL_HUGE_PAGES=1` | On Linux, asks for transparent huge pages over the heap (`MADV_HUGEPAGE`): fewer TLB misses for random access to a large heap, possibly more resident memory. No effect on macOS and Windows | #2079 |
 | `AIL_LEAK` | `1`, `json`, `all` or `all,json`: the leak report | `san.leak.3`, ADR 0969 |
