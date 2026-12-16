@@ -1,0 +1,28 @@
+## std.csv.9: the byte scan used for ASCII text gives the rows the character scan gives. The same
+## table is parsed alone and with a non-ASCII field added (which takes the character scan).
+use std.csv
+
+fn show(rows List[List[str]])
+    for r in rows
+        print(r.join("|"))
+
+fn main() !
+    text := "a,b,c\r\n1,\"x,y\",3\n\n\"say \"\"hi\"\"\",,\"q\"tail\nlast,\"two\nlines\",z"
+    plain := csv.parse(text)?
+    wide := csv.parse("{text}\n\u{e9},\u{20ac}")?
+    show(plain)
+    print(plain.len())
+    mut same := true
+    for i in 0..plain.len()
+        if plain[i] != wide[i]
+            same = false
+    print("wide path agrees: {same}, rows {wide.len()}")
+    d := csv.semicolon()
+    show(csv.parse_with("p;q;r\n1;\"a;b\";3\n", d)?)
+    mut bs := csv.dialect()
+    bs.backslash = true
+    show(csv.parse_with("a,\"b\\\"c\",d\n\"e\\\\f\",g\n", bs)?)
+    bad := csv.parse("a,\"open") else err
+        print("error: {err}")
+        return
+    print(bad.len())

@@ -1,0 +1,38 @@
+# JSON: parse a 20 MB document, walk every value, write it back as text; prints counts, the sum of
+# the numbers and the length of the text written.
+
+struct Stats
+    objects int
+    arrays int
+    strings int
+    numbers int
+    other int
+    text_bytes int
+    sum float
+
+fn walk(j Json, mut s Stats)
+    match j
+        Obj(members) =>
+            s.objects += 1
+            for m in members
+                walk(m.value, mut s)
+        Arr(items) =>
+            s.arrays += 1
+            for x in items
+                walk(x, mut s)
+        Str(t) =>
+            s.strings += 1
+            s.text_bytes += t.byte_len()
+        Num(n) =>
+            s.numbers += 1
+            s.sum += n
+        Null | Bool => s.other += 1
+
+fn main() !
+    args := env.args()
+    doc := parse_json(fs.read_text(args[args.len() - 1])?)?
+    mut s := Stats(objects: 0, arrays: 0, strings: 0, numbers: 0, other: 0, text_bytes: 0, sum: 0.0)
+    walk(doc, mut s)
+    out := doc.to_text()
+    print("objects {s.objects}, arrays {s.arrays}, strings {s.strings} ({s.text_bytes} bytes), numbers {s.numbers}, other {s.other}")
+    print("sum {s.sum:.2}, written {out.byte_len()}")

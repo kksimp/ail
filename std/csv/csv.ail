@@ -106,6 +106,79 @@ fn scan(text str, cs List[char], d Dialect, start int) Scan
         i += 1
     Scan(fields: fields, next: i, blank: blank, open: false)
 
+## `scan` for ASCII text (one byte a character, so byte and character index agree) and an ASCII
+## separator and quote (`sep` and `quote` are their byte values): `bs` is the text's bytes, so no
+## list of characters (eight bytes each) is built. The result is the same as `scan`'s.
+fn scan_ascii(text str, bs bytes, d Dialect, sep u8, quote u8, start int) Scan
+    n := bs.len()
+    blank := start < n and (bs[start] == 10 or bs[start] == 13)
+    mut fields := List[str]()
+    mut i := start
+    while true
+        mut s := i
+        # A quoted field with no quote or escape inside and nothing after the closing quote is one slice.
+        mut simple := false
+        if i < n and bs[i] == quote and not d.backslash
+            mut j := i + 1
+            while j < n and bs[j] != quote
+                j += 1
+            if j < n and (j + 1 == n or bs[j + 1] == sep or bs[j + 1] == 10 or bs[j + 1] == 13)
+                fields.push(text.slice(i + 1, j))
+                i = j + 1
+                simple = true
+        if simple
+            s = i
+        elif i < n and bs[i] == quote
+            i += 1
+            s = i
+            mut parts := List[str]()
+            mut closed := false
+            while i < n
+                c := bs[i]
+                if d.backslash and c == 92 and i + 1 < n
+                    parts.push(text.slice(s, i))
+                    parts.push(text.slice(i + 1, i + 2))
+                    i += 2
+                    s = i
+                elif c == quote
+                    if not d.backslash and i + 1 < n and bs[i + 1] == quote
+                        parts.push(text.slice(s, i + 1))
+                        i += 2
+                        s = i
+                    else
+                        parts.push(text.slice(s, i))
+                        i += 1
+                        closed = true
+                        break
+                else
+                    i += 1
+            if not closed
+                return Scan(fields: fields, next: n, blank: false, open: true)
+            # Text after the closing quote is kept as it stands.
+            s = i
+            while i < n and bs[i] != sep and bs[i] != 10 and bs[i] != 13
+                i += 1
+            parts.push(text.slice(s, i))
+            fields.push(parts.join(""))
+        else
+            while i < n and bs[i] != sep and bs[i] != 10 and bs[i] != 13
+                i += 1
+            fields.push(text.slice(s, i))
+        if i < n and bs[i] == sep
+            i += 1
+            continue
+        break
+    if i < n and bs[i] == 13
+        i += 1
+    if i < n and bs[i] == 10
+        i += 1
+    Scan(fields: fields, next: i, blank: blank, open: false)
+
+## The byte value of `c` when it is ASCII, else 128.
+fn ascii_byte(c char) int
+    n := c.to_str().to_bytes()
+    if n.len() == 1 then n[0].to_int() else 128
+
 ## The rows of `text`, split at commas (std.csv.1).
 pub fn parse(text str) List[List[str]] ! CsvError
     parse_with(text, dialect())?
@@ -118,9 +191,25 @@ pub fn parse_sep(text str, sep char) List[List[str]] ! CsvError
 
 ## The rows of `text` read with the dialect `d` (std.csv.9).
 pub fn parse_with(text str, d Dialect) List[List[str]] ! CsvError
-    cs := text.chars()
     mut rows := List[List[str]]()
     mut pos := 0
+    sep := ascii_byte(d.sep)
+    quote := ascii_byte(d.quote)
+    if text.len() == text.byte_len() and sep < 128 and quote < 128
+        # The usual text: scan its bytes (no list of characters).
+        bs := text.to_bytes()
+        sb := sep.to_u8()
+        qb := quote.to_u8()
+        while pos < bs.len()
+            sc := scan_ascii(text, bs, d, sb, qb, pos)
+            if sc.open
+                # std.csv.6: a quote that is never closed.
+                return CsvError(why: "unterminated quote", row: rows.len() + 1)
+            pos = sc.next
+            if not sc.blank
+                rows.push(sc.fields)
+        return rows
+    cs := text.chars()
     while pos < cs.len()
         sc := scan(text, cs, d, pos)
         if sc.open

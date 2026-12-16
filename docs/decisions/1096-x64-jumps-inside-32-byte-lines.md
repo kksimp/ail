@@ -122,6 +122,14 @@ x86-64-v3 machine (ADR 0005).
   and reading the processor's kind to decide at build time (rejected below
   for now).
 
+## Amendment 2026-12-16
+
+The pad bytes are `cs` segment prefixes (0x2e, ignored in 64-bit mode), at most five on an instruction and never past
+15 bytes, put on the instructions since the last call, return, indirect or short jump, instead of executed NOPs; the NOP
+stays where they cannot hold the pad or a jump placed meanwhile would break the rule. x86-64 only; code size and layout
+are unchanged. Executed NOPs had been 2 to 11% of the instructions of 11 of 12 perfbench programs
+(`beat-c-plan/results/S5.md`). Decided by: AI (delegated, ADR 0076).
+
 ## Rejected alternatives
 
 - **Loops only** (B): slower on four of six programs it changes, see above.
@@ -133,4 +141,5 @@ x86-64-v3 machine (ADR 0005).
   built on one machine runs on another.
 - **Padding with prefixes on earlier instructions** (as gas can): no `nop`
   runs, but every encoder needs a padded form; left until the simpler
-  padding is shown to cost something.
+  padding is shown to cost something. Adopted on 2026-12-16, see the
+  amendment.
