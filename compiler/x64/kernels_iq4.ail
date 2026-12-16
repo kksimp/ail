@@ -1,0 +1,101 @@
+## The block-sum kernels of the two non-linear 4-bit GGUF formats (type.bytes.69, ADR 1569): `rt.vec_qnl` (IQ4_NL, 18-byte
+## blocks) and `rt.vec_qxs` (IQ4_XS, 136-byte super-blocks of eight blocks) of compiler/rt/native/bq_iq4.ail, whose AIL
+## bodies are their definitions. rdi = p, rsi = q, rdx = nb (not 0; for IQ4_XS a multiple of 8), rcx = out. The loop is
+## that of `rt.vec_qmx` (kernels_qmoe.ail): four blocks joined by `vphaddd` into four words.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_iq4_kernel(name str) bool
+    name == "rt.vec_qnl" or name == "rt.vec_qxs"
+
+## One block into the eight doublewords of ymm `r`, whose sum is the block's; its 16 nibble bytes at `[rdi + o]`, its
+## activations at `[rsi + x]`. The nibble bytes are broadcast to both lanes, the high lane shifted right by 4 (ymm7) and
+## all masked with 15 (ymm4): nibbles of weights 0..15 in the low lane, 16..31 in the high one. `vpshufb` of the table
+## ymm12 by them is `kvalues[nibble]` (-127 to 113, signed). `vpmaddubsw` of `|x|` (`vpabsb`, 0 to 128 unsigned) by the
+## weights with the activation's sign (`vpsignb`; a weight is at least -127 in size, so nothing wraps) is
+## `kvalues[nibble] * x` in pairs, at most 2 * 128 * 127 in size (no saturation); `vpmaddwd` by ones (ymm5) widens them.
+fn iq4_block(mut a Asm, o int, x int, r int)
+    a.vbroadcasti128_rm(1, at(RDI, o))
+    a.vpsrlvd256(1, 1, 7)
+    a.vint_rr(1, 1, 219, 1, 1, 4)
+    a.vint_rr(1, 2, 0, 1, 12, 1)
+    a.vmovdqu_rm(1, 2, at(RSI, x))
+    a.vpabsb_r(1, 3, 2)
+    a.vpsignb(1, 1, 1, 2)
+    a.vpmaddubsw(1, 2, 3, 1)
+    a.vint_rr(1, 1, 245, r, 2, 5)
+
+## Blocks 8..11 (ymm8 to ymm11) joined into four doublewords, widened to quadwords and stored at `[rcx + o]`.
+fn iq4_four(mut a Asm, o int)
+    a.vphaddd256(8, 8, 9)
+    a.vphaddd256(10, 10, 11)
+    a.vphaddd256(8, 8, 10)
+    a.vextracti128_hi(9, 8)
+    a.vpaddd_rrr(8, 8, 9)
+    a.vpmovsxdq(8, 8)
+    a.vmovups_mr(at(RCX, o), 8)
+
+pub fn gen_iq4_kernel(mut a Asm, name str)
+    if not is_iq4_kernel(name)
+        unreachable("x64: no kernel {name} yet")
+    nl := name == "rt.vec_qnl"
+    qmoe_splat(mut a, 4, 1085102592571150095)
+    qmoe_splat(mut a, 5, 281479271743489)
+    a.alu_ri("sub", RSP, 32)
+    qmoe_quads(mut a, 7, 0, 0, 17179869188, 17179869188)
+    # `kvalues_iq4nl` in both lanes.
+    lo := -654466911485192063
+    hi := 8167635493787864321
+    qmoe_quads(mut a, 12, lo, hi, lo, hi)
+    a.alu_ri("add", RSP, 32)
+    done := a.label()
+    if nl
+        top := a.label()
+        tail := a.label()
+        one := a.label()
+        a.bind(top)
+        a.alu_ri("cmp", RDX, 4)
+        a.jcc(CC_B, tail)
+        a.prefetch(at(RDI, 4096), 1)
+        for k in 0..4
+            iq4_block(mut a, 18 * k + 2, 32 * k, 8 + k)
+        iq4_four(mut a, 0)
+        a.alu_ri("add", RDI, 72)
+        a.alu_ri("add", RSI, 128)
+        a.alu_ri("add", RCX, 32)
+        a.alu_ri("sub", RDX, 4)
+        a.jmp(top)
+        a.bind(tail)
+        a.alu_ri("cmp", RDX, 0)
+        a.jcc(CC_E, done)
+        a.bind(one)
+        iq4_block(mut a, 2, 0, 8)
+        a.vphaddd256(8, 8, 8)
+        a.vphaddd256(8, 8, 8)
+        a.vextracti128_hi(9, 8)
+        a.vpaddd_rrr(8, 8, 9)
+        a.vpmovsxdq(8, 8)
+        a.vmovq_rx(RAX, 8)
+        a.mov_mr(at(RCX, 0), RAX)
+        a.alu_ri("add", RDI, 18)
+        a.alu_ri("add", RSI, 32)
+        a.alu_ri("add", RCX, 8)
+        a.alu_ri("sub", RDX, 1)
+        a.jcc(CC_NE, one)
+    else
+        # A super-block a pass: its eight blocks of 16 nibble bytes from `[rdi + 8]`, as two runs of four.
+        top := a.label()
+        a.bind(top)
+        a.prefetch(at(RDI, 4096), 1)
+        for g in 0..2
+            for k in 0..4
+                iq4_block(mut a, 8 + 16 * (4 * g + k), 32 * (4 * g + k), 8 + k)
+            iq4_four(mut a, 32 * g)
+        a.alu_ri("add", RDI, 136)
+        a.alu_ri("add", RSI, 256)
+        a.alu_ri("add", RCX, 64)
+        a.alu_ri("sub", RDX, 8)
+        a.jcc(CC_NE, top)
+    a.bind(done)
+    a.vzeroupper()
+    a.ret()

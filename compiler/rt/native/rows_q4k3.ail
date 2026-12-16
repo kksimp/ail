@@ -59,9 +59,12 @@ fn rows_q4k_lanes(
     rows := r1 - r0
     k := load64(list_addr(sx)) / nb
     tw := load64(str_addr(xt)) / (256 * nb)
-    # Two or three tokens of one plane on ARM64: on the one-token and two-token kernels (rows_qk2.ail).
-    if planes == 1 and rows_q4k_few_ok(k, rows)
-        rows_q4k_few(ys, w, wo, xt, sx, nb, k, r0, r1)
+    # Two or three tokens of one plane: four rows at a time, each super-block unpacked once (rows_q4kt.ail).
+    if planes == 1 and rows_q4k_few(ys, w, wo, xt, sx, nb, r0, r1)
+        return
+    # Two to four tokens of one plane on ARM64: on the one-token and two-token kernels (rows_qk2.ail).
+    if planes == 1 and rows_q4k_pairs_ok(k, rows)
+        rows_q4k_pairs(ys, w, wo, xt, sx, nb, k, r0, r1)
         return
     # One plane on x86-64: the sums and the fold in one pass (rows_q4kf.ail; `AIL_CPU_GEMM=0` keeps this path).
     if rq4k_ok(planes, tw)
