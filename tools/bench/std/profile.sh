@@ -23,4 +23,7 @@ PY
 )
 ./ail build "$here/programs/$name.ail" -o "$out/$name" >/dev/null
 AIL_THREADS=1 valgrind --tool=callgrind --callgrind-out-file="$out/$name.cg" "$out/$name" $args >/dev/null 2>"$out/$name.vg"
-callgrind_annotate "$out/$name.cg" 2>/dev/null | sed -n '/^Ir/,$p' | head -n $((top + 3))
+callgrind_annotate "$out/$name.cg" 2>/dev/null | awk -v top="$top" '
+    /PROGRAM TOTALS/ { print }
+    /file:function/ { on = 1; getline; next }
+    on && NF && n < top { sub(/ \[.*\]$/, ""); print; n++ }'
