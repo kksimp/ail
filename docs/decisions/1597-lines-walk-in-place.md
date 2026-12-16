@@ -5,7 +5,7 @@
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); beat-C slice S2 (JSON)
 - **Topic:** native code generation (ADR 0823 feature files)
 - **Spec rules:** none new; keeps [type.str.7, expr.loop.3](../spec/04-types.md)
-- **Relates to:** ADR 1580 (text and bytes in place, PR #2689)
+- **Relates to:** [ADR 1580](1580-str-bytes-in-place.md) (text and bytes in place, PR #2689)
 
 ## Context
 

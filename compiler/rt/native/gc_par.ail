@@ -7,7 +7,9 @@
 ## allocation cache, heap.ail), scans from it, and hands half of it back
 ## while the shared one is empty, so no thread idles while another has a long
 ## stack. Marking is done when the shared stack is empty and no thread holds
-## work. The collector starts and ends the phase (`gc_par_mark`, task.ail).
+## work. An object longer than two pieces (`GCP_CHUNK`) is cut up, so one
+## long list is scanned by all of them (`gc_par_split`). The collector starts
+## and ends the phase (`gc_par_mark`, task.ail).
 
 # Words of the heap state block.
 H_MLOCK := 281
@@ -17,8 +19,16 @@ H_MIN := 284
 
 ## Entries of a helper's own mark stack.
 GCP_LCAP := 32768
-## A helper stack this long gives half to an empty shared stack.
-GCP_SHARE := 256
+## A helper stack this long gives half to an empty shared stack. Small, so a
+## tree, whose stack stays short, still feeds the idle helpers.
+GCP_SHARE := 4
+## The bytes of one piece of a long object that a helper hands out
+## (`gc_par_split`). The shared stack holds a piece of every 8 KiB of the
+## largest heap many times over.
+GCP_CHUNK := 8192
+## The least header (the size is above bit 16) of an object of two pieces or more.
+GCP_LONG_HD := 1073741824
+
 ## A smaller heap is marked by the collector alone: waking the helpers would
 ## cost more than it saves.
 GCP_MIN_HEAP := 33554432
@@ -83,17 +93,33 @@ fn gc_par_work()
                 take = if n < 64 then n else 64
             if take > GCP_LCAP / 2
                 take = GCP_LCAP / 2
-            from := load64(g) + 8 * (n - take)
+            top := load64(g) + 8 * n
+            # A piece of a long list (`gc_par_split`) is taken alone, and
+            # never copied to a helper's stack.
+            piece := load64(top - 8)
+            if piece.bit_and(1) != 0
+                take = 1
+            else
+                mut k := 1
+                while k < take and load64(top - 8 * (k + 1)).bit_and(1) == 0
+                    k += 1
+                take = k
+            from := top - 8 * take
             to := load64(c)
-            for i in 0..take
-                store64(to + 8 * i, load64(from + 8 * i))
+            if take > 1 or piece.bit_and(1) == 0
+                for i in 0..take
+                    store64(to + 8 * i, load64(from + 8 * i))
             atomic_store(g + 16, n - take)
             # Counted while the lock is held, so nobody sees an empty stack
             # and no worker while this one has work.
             atomic_add(m + 8 * H_MBUSY, 1)
             gcp_unlock(m)
-            store64(c + 16, take)
-            gc_drain_in(c)
+            if piece.bit_and(1) != 0
+                store64(c + 16, 0)
+                gc_mark_loop(c, piece - 1, piece - 1 + GCP_CHUNK, GCM_HELP)
+            else
+                store64(c + 16, take)
+                gc_drain_in(c)
             atomic_add(m + 8 * H_MBUSY, -1)
         else
             if atomic_load(m + 8 * H_MBUSY) == 0
@@ -132,3 +158,64 @@ fn gc_sweep_work()
         r := hs(H_GSBUF) + 8 * GS_W * k
         gc_sweep_range(r, gc_sweep_from(k, top_i), gc_sweep_from(k + 1, top_i))
         atomic_add(m + 8 * H_GSDONE, 1)
+
+## A helper is about to scan the words from `p` to `end` of one object, more
+## than two pieces: the last pieces go to the shared stack, each as its
+## address plus 1 (`gc_par_work`), so the others scan them meanwhile. The
+## helper scans from `p` to the result.
+fn gc_par_split(p int, end int) int
+    k := (end - p) / GCP_CHUNK - 1
+    first := end - k * GCP_CHUNK
+    m := heap_state()
+    g := gc_stack()
+    gcp_lock(m)
+    gn := load64(g + 16)
+    if gn + k > load64(g + 8)
+        fail(1, 0, 0)
+    dst := load64(g) + 8 * gn
+    for i in 0..k
+        store64(dst + 8 * i, first + i * GCP_CHUNK + 1)
+    atomic_store(g + 16, gn + k)
+    gcp_unlock(m)
+    first
+
+## Hand the words from `p` to `end` of a long object to the helpers, as
+## whole pieces on the shared stack; the rest is scanned now onto stack `c`.
+fn gc_par_cut(c int, p int, end int)
+    k := (end - p) / GCP_CHUNK
+    m := heap_state()
+    g := gc_stack()
+    gcp_lock(m)
+    gn := load64(g + 16)
+    if gn + k > load64(g + 8)
+        fail(1, 0, 0)
+    dst := load64(g) + 8 * gn
+    for i in 0..k
+        store64(dst + 8 * i, p + i * GCP_CHUNK + 1)
+    atomic_store(g + 16, gn + k)
+    gcp_unlock(m)
+    gc_mark_loop(c, p + k * GCP_CHUNK, end, GCM_SCAN)
+
+## A parallel mark starts (`gc_par_mark`): each long object the roots queued
+## on the shared stack becomes pieces, its first in its entry's place. Lists
+## are cut when they are scanned (`gc_mark_loop`).
+fn gc_par_cut_roots()
+    g := gc_stack()
+    n := load64(g + 16)
+    for i in 0..n
+        e := load64(g) + 8 * i
+        bs := load64(e)
+        hd := load64(bs)
+        if bs.bit_and(1) == 0 and hd >= GCP_LONG_HD and hd.bit_and(255) != KIND_LIST
+            p := bs + 8
+            end := p + hd.shr(16) / 8 * 8
+            k := (end - p) / GCP_CHUNK
+            store64(e, p + 1)
+            mut gn := load64(g + 16)
+            if gn + k > load64(g + 8)
+                fail(1, 0, 0)
+            for j in 1..k
+                store64(load64(g) + 8 * gn, p + j * GCP_CHUNK + 1)
+                gn += 1
+            store64(g + 16, gn)
+            gc_mark_loop(g, p + k * GCP_CHUNK, end, GCM_SCAN)
