@@ -1,0 +1,111 @@
+# type.bytes.33 (ADR 1346): `rows_q8_0` for one token of one plane (`cx` set) runs the fused kernel where there is one;
+# each row is bit for bit what a loop over `dot_q8_0` with `acc = acc + d * (sx * v + cx)` written out gives, over one to
+# seven blocks a row, extreme bytes (-128 weights and activations included), half-precision `d` with subnormals, zeros,
+# negatives and large numbers, and slices read in place; and 2 to 16 tokens of one plane in `block_i8` lanes, each token's
+# floats those it gives alone.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Bytes drawn from the extremes only.
+fn harsh(n int, seed int) bytes
+    pool := [0x00, 0xff, 0x80, 0x7f, 0x88, 0xf0, 0x0f, 0x81]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8(pool[(x >> 40) & 7])
+    bytes.from_list(xs)
+
+fn gen(mode int, n int, seed int) bytes
+    if mode == 0 then noise(n, seed) else harsh(n, seed)
+
+## `rows` rows of `nb` super-blocks of `bs` bytes, the halves at `at` (one or two) from a pool, the rest from `gen`.
+## `rows` rows of `nb` Q8_0 blocks: `d` from a pool, the 32 weights from `gen`.
+fn blocks(mode int, rows int, nb int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    raw := gen(mode, rows * nb * 32, seed)
+    mut out := List[u8]()
+    for b in 0..rows * nb
+        out.push_f16_le(pool[(b * 7 + seed) % 10])
+        for j in 0..32
+            out.push_u8(raw.u8(32 * b + j))
+    bytes.from_list(out)
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i] and not (a[i].is_nan() and b[i].is_nan())
+            return false
+    true
+
+fn want_rows(w bytes, x bytes, sx List[float], cx List[float], nb int, r0 int, r1 int) List[float]
+    mut ys := List[float]()
+    for r in r0..r1
+        row := w[34 * nb * r..34 * nb * (r + 1)]
+        v := row.dot_q8_0(x)
+        mut acc := 0.0
+        for b in 0..nb
+            acc = acc + row.f16_le(34 * b) * (sx[b] * v[b].to_float() + cx[b])
+        ys.push(acc)
+    ys
+
+fn case(mode int, rows int, nb int) bool
+    w := blocks(mode, rows, nb, 3 + rows + nb)
+    x := gen(mode, 32 * nb, 50 + nb)
+    sx := [((i * 13 + nb) % 29).to_float() * 0.0173 - 0.2 for i in 0..nb]
+    cx := [((i * 7 + nb) % 31).to_float() * 0.25 - 3.0 for i in 0..nb]
+    want := want_rows(w, x, sx, cx, nb, 1, rows)
+    mut got := [9.5]
+    ww := noise(3, 0).concat(w)
+    got.rows_q8_0(ww[3..ww.len()], x.block_i8(32 * nb), sx, cx, nb, 1, rows)
+    got[0] == 9.5 and same(got[1..got.len()], want)
+
+## `k` tokens of one plane in the lanes of `block_i8`: each token's floats are those it gives alone, at `row * k + token`.
+fn lanes_case(k int, mode int, rows int, nb int) bool
+    w := blocks(mode, rows, nb, 9 + rows + nb)
+    mut raw := gen(mode, 0, 1)
+    mut sx := [0.0 for _i in 0..nb * k]
+    mut cx := [0.0 for _i in 0..nb * k]
+    mut want := [0.0 for _i in 0..(rows - 1) * k]
+    for t in 0..k
+        x := gen(mode, 32 * nb, 70 + 3 * t + nb)
+        raw = raw.concat(x)
+        st := [((i * 13 + nb + 5 * t) % 29).to_float() * 0.0173 - 0.2 for i in 0..nb]
+        ct := [((i * 7 + nb + t) % 31).to_float() * 0.25 - 3.0 for i in 0..nb]
+        for i in 0..nb
+            sx[i * k + t] = st[i]
+            cx[i * k + t] = ct[i]
+        one := want_rows(w, x, st, ct, nb, 1, rows)
+        for r in 0..rows - 1
+            want[r * k + t] = one[r]
+    mut got := [9.5]
+    ww := noise(5, 0).concat(w)
+    got.rows_q8_0(ww[5..ww.len()], raw.block_i8(32 * nb), sx, cx, nb, 1, rows)
+    got[0] == 9.5 and same(got[1..got.len()], want)
+
+fn main()
+    mut n := 0
+    mut bad := 0
+    for mode in [0, 1]
+        for nb in [1, 2, 3, 7, 48]
+            for rows in [1, 2, 5, 9, 33]
+                n += 1
+                if not case(mode, rows, nb)
+                    bad += 1
+                    print("differs: mode {mode} nb {nb} rows {rows}")
+    for k in [2, 3, 5, 8, 13, 16]
+        for mode in [0, 1]
+            for nb in [1, 3, 48]
+                for rows in [1, 2, 6, 33]
+                    n += 1
+                    if not lanes_case(k, mode, rows, nb)
+                        bad += 1
+                        print("differs: lanes {k} mode {mode} nb {nb} rows {rows}")
+    print("{n} cases, {bad} differ")
