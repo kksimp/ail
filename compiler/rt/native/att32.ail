@@ -1,18 +1,19 @@
-## `out.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, scale)` (type.bytes.65): the attention of `rows` query
-## rows over a half-precision cache in blocks of 16 positions, in single precision with fused multiply-adds. One
+## `out.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, scale, cap)` (type.bytes.65): the attention of `rows`
+## query rows over a half-precision cache in blocks of 16 positions, in single precision with fused multiply-adds. One
 ## assembled kernel, `rt.vec_att32`, does the whole call on x86-64 (AVX2 and FMA) and on ARM64 (NEON); the AIL body of
 ## `att32_def` is its definition, bit for bit, and runs where `hd` is not a multiple of 16 (or above 1024).
 ##
 ## Every number is an `f32` held in a `float` (`f32_round` after each operation), and the scratch keeps them packed as
 ## singles, so the kernels read and write the same words:
-## - a query number is `q[i]` rounded to `f32`; `scale` too.
-## - a score is `d * scale`, `d` the dot of the query row and a key (each half widened exactly): 16 partial sums,
-##   number `i` added to partial `i % 16` by a fused multiply-add (`fma32`), then halved as `dot32` halves them
-##   (`s[l] + s[l + 8]`, `s[l] + s[l + 4]`, then `(s0 + s2) + (s1 + s3)`), then the numbers past the last 16 fused in
-##   order. Positions a row does not reach are minus infinity.
+## - a query number is `q[i]` rounded to `f32`; `k = scale` rounded to `f32`, or with a soft cap (`cap` not 0.0)
+##   `k = scale / cap` (in `float`) rounded, and `c = cap` rounded.
+## - a score is `d * k`, `d` the dot of the query row and a key (each half widened exactly), each number fused in order
+##   from 0.0 (`fma32`), so the kernels run a block's 16 keys in vector lanes with no sums across lanes; with a soft cap
+##   it is then `c * tanh32(d * k)` (`att32_tanh`). Positions a row does not reach are minus infinity.
 ## - the softmax runs block by block (an online softmax): `m` the row's largest score so far; when a block's largest
 ##   is above it, the row's sum `l` and outputs `o` are multiplied by `exp32(m - m')` and `m = m'`; the block's weights
-##   are `e = exp32(s - m)` (std.gpu.26's `exp32`, its operations one by one), their sum the tree above, added to `l`.
+##   are `e = exp32(s - m)` (std.gpu.26's `exp32`, its operations one by one), their sum by a tree (`att32_tree`), added
+##   to `l`.
 ## - each output is fused in position order: `o = fma32(e[t], v[t], o)` for the positions the row reaches.
 ## - at the end each output is `o / l`.
 
@@ -20,13 +21,16 @@
 ## (a word each, not decreasing), 32 the data of `ks` (a word a block: its bytes), 40 `kb`, 48 `step`, 56 the data of `vs`,
 ## 64 `vb`, 72 the blocks, 80 the first output double, 88 the queries as singles (`rows * hd`), 96 the outputs as
 ## singles, 104 a block's keys as singles (`16 * hd`, position by position), 112 its values as singles (`16 * hd`, also
-## position by position), 120 the rows' `m`, 128 their `l` (singles), 136 a row's 16 weights then its 16 scores
-## (singles), 144 the constants (`ATT32_K` entries of eight equal singles each).
-ATT32_BLK := 152
+## position by position), 120 the rows' `m`, 128 their `l` (singles), 136 64 bytes a row (at least 128): the definition's
+## 16 weights then 16 scores of the row it is on, the kernels' row `r` scores then weights at `64 * r` (singles), 144 the
+## constants (`ATT32_K` entries of eight equal singles each), 152 the block's keys by feature (number `i` of position `t`
+## at `64 * i + 4 * t`, for the kernels), 160 1 with a soft cap, else 0.
+ATT32_BLK := 168
 
 ## The constants of the table (`blk[144]`), entry by entry: log2(e), 0.5, ln 2 high, ln 2 low, the six coefficients of
-## `exp32`'s polynomial, 1.0, -87.0, 127 (an integer), minus infinity, the lane numbers 0 to 7 and 8 to 15, `scale`.
-ATT32_K := 17
+## `exp32`'s polynomial, 1.0, -87.0, 127 (an integer), minus infinity, the lane numbers 0 to 7 and 8 to 15, `k`, `c`,
+## the sign bit.
+ATT32_K := 19
 
 ## The bits of the `f32` constants of `exp32` (std/gpu/decode.ail), from `x.to_f32()` of its literals.
 fn att32_consts() List[int]
@@ -131,6 +135,7 @@ fn nn_attend_f16(
     vs List[int],
     vb int,
     scale float,
+    cap float,
 )
     last := n0 + (rows - 1) / grp
     code := att32_bytes_check(ks, vs, hd, last, kb, step, vb)
@@ -154,8 +159,14 @@ fn nn_attend_f16(
     store64(blk + 72, (last + 15) / 16)
     store64(blk + 80, load64(p + 16) + 8 * len)
     tb := load64(blk + 144)
-    storef32(tb + 32 * 16, scale)
+    capped := cap != 0.0
+    store64(blk + 160, if capped then 1 else 0)
+    storef32(tb + 32 * 16, if capped then scale / cap else scale)
     att32_splat(tb + 32 * 16, 4 * 8)
+    storef32(tb + 32 * 17, cap)
+    att32_splat(tb + 32 * 17, 4 * 8)
+    store64(tb + 32 * 18, 2147483648)
+    att32_splat(tb + 32 * 18, 4 * 8)
     if hd % 16 == 0 and hd <= 1024
         vec_att32(blk)
     else
@@ -170,7 +181,15 @@ fn nn_attend_f16(
 fn att32_block(rows int, hd int) int
     a := 4 * rows * hd
     b := 64 * hd
-    size := ATT32_BLK + 32 + 2 * a + 2 * b + 8 * rows + 128 + 32 * ATT32_K + 8 * rows + 64
+    size := ATT32_BLK
+        + 32
+        + 2 * a
+        + 3 * b
+        + 8 * rows
+        + 64 * rows.max(2)
+        + 32 * ATT32_K
+        + 8 * rows
+        + 64
     mut blk := rows_scratch(size)
     reused := blk != 0
     if not reused
@@ -184,17 +203,22 @@ fn att32_block(rows int, hd int) int
     at += b
     store64(blk + 112, at)
     at += b
+    store64(blk + 152, at)
+    at += b
     store64(blk + 144, at)
     at += 32 * ATT32_K
     store64(blk + 136, at)
-    at += 128
+    at += 64 * rows.max(2)
     store64(blk + 120, at)
     at += 4 * rows
     store64(blk + 128, at)
     at += 4 * rows
     store64(blk + 24, (at + 7) / 8 * 8)
     if reused
-        zero_words(load64(blk + 104), 2 * b)
+        # The keys, the values and the keys in lanes (`blk + 152`), and the score rows (`blk + 136`), zeroed as a new
+        # block's are.
+        zero_words(load64(blk + 104), 3 * b)
+        zero_words(load64(blk + 136), 64 * rows.max(2))
     tb := load64(blk + 144)
     ks := att32_consts()
     for k in 0..ks.len()
@@ -259,6 +283,15 @@ fn att32_exp(x float, tb int) float
     y = r32(r32(r32(y * z) + r) + 1.0)
     r32(y * bits_float((fx.to_int() + 1023).shl(52)))
 
+## `tanh32(y)` of a single: `t = exp32(-(|y| + |y|))` (`att32_exp`), then `(1 - t) / (1 + t)` with the sign of `y`
+## (the kernels' sign bit, so `-0.0` stays `-0.0`).
+fn att32_tanh(y float, tb int) float
+    neg := float_bits(y) < 0
+    ay := if neg then -y else y
+    t := att32_exp(-r32(ay + ay), tb)
+    th := r32(r32(1.0 - t) / r32(1.0 + t))
+    if neg then -th else th
+
 ## The tree of the 16 singles at `p`: `s[l] + s[l + 8]`, then `+ s[l + 4]`, then `(s0 + s2) + (s1 + s3)`.
 fn att32_tree(p int) float
     mut s := [0.0 for _l in 0..8]
@@ -268,18 +301,10 @@ fn att32_tree(p int) float
         s[l] = r32(s[l] + s[l + 4])
     r32(r32(s[0] + s[2]) + r32(s[1] + s[3]))
 
-## The dot of the `hd` singles at `qp` and at `kp`: 16 fused partial sums, their tree, then the rest fused in order.
-fn att32_dot(qp int, kp int, hd int, sp int) float
-    body := hd / 16 * 16
+## The dot of the `hd` singles at `qp` and at `kp`: each number fused in order, from 0.0.
+fn att32_dot(qp int, kp int, hd int) float
     mut d := 0.0
-    if body > 0
-        for l in 0..16
-            st32(sp + 4 * l, 0.0)
-        for i in 0..body
-            a := sp + 4 * (i % 16)
-            st32(a, fma32(ld32(qp + 4 * i), ld32(kp + 4 * i), ld32(a)))
-        d = att32_tree(sp)
-    for i in body..hd
+    for i in 0..hd
         d = fma32(ld32(qp + 4 * i), ld32(kp + 4 * i), d)
     d
 
@@ -297,6 +322,7 @@ fn att32_def(blk int)
     tb := load64(blk + 144)
     cnt := load64(blk + 24)
     scale := ld32(tb + 32 * 16)
+    cap := if load64(blk + 160) == 1 then ld32(tb + 32 * 17) else 0.0
     for i in 0..rows * hd
         st32(qs + 4 * i, loadf(load64(blk) + 8 * i))
         st32(os + 4 * i, 0.0)
@@ -333,6 +359,7 @@ fn att32_def(blk int)
                     hd,
                     c,
                     scale,
+                    cap,
                 )
     for r in 0..rows
         l := ld32(ls + 4 * r)
@@ -352,13 +379,16 @@ fn att32_row(
     hd int,
     c int,
     scale float,
+    cap float,
 )
     sp := ep + 64
     mut mb := 0.0 - fm_inf()
     for t in 0..16
         mut s := 0.0 - fm_inf()
         if t < c
-            s = r32(att32_dot(qp, kf + 4 * t * hd, hd, ep) * scale)
+            s = r32(att32_dot(qp, kf + 4 * t * hd, hd) * scale)
+            if cap != 0.0
+                s = r32(cap * att32_tanh(s, tb))
         st32(sp + 4 * t, s)
         if s > mb
             mb = s
