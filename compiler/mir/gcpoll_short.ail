@@ -49,76 +49,18 @@ fn copy_short(mut f Func, lp LoopInfo, c Counted, mut made Set[int]) bool
     pt := f.blocks[lp.pre].term
     if pt.kind != "jump" or pt.targets[0] != lp.header
         return false
-    # The one block the loop leaves to.
-    mut exit := -1
-    for b in lp.blocks
-        for x in f.blocks[b].term.targets
-            if lp.member[x]
-                continue
-            if exit >= 0 and exit != x
-                return false
-            exit = x
+    exit := poll_exit(f, lp)
     if exit < 0
         return false
-    # The exit may have predecessors outside the loop (the slower copy of a versioned loop, native.bce.10): the code
-    # after it then reads nothing the loop defines, which would not dominate it.
-    mut shared := false
-    for b in 0..n
-        if lp.member[b]
-            continue
-        for x in f.blocks[b].term.targets
-            if x == exit
-                shared = true
-    # The values the loop defines.
-    mut inl := [false for _ in 0..f.vals.len()]
-    for b in lp.blocks
-        for p in f.blocks[b].params
-            inl[p] = true
-        for i in f.blocks[b].insts
-            if i.dst >= 0
-                inl[i.dst] = true
-    # Those read after it.
-    mut outs := List[int]()
-    mut seen := Set[int]()
-    for b in 0..n
-        if lp.member[b]
-            continue
-        mut reads := List[int]()
-        for i in f.blocks[b].insts
-            reads.extend(i.operands())
-        reads.extend(f.blocks[b].term.uses())
-        for u in reads
-            if u >= 0 and inl[u] and not seen.contains(u)
-                seen.add(u)
-                outs.push(u)
-    if shared and outs.len() > 0
+    outs := poll_outs(f, lp)
+    if poll_shared(f, lp, exit) and outs.len() > 0
         return false
     # Long runs go in chunks when the header compares the one counter with the bound.
     mut chunked := false
     if c.q < 0
         if cmp := inst_of(f, defs_of(f), f.blocks[lp.header].term.cond)
             chunked = (cmp.arg(0) == c.bound) != (cmp.arg(1) == c.bound)
-    # The exit's new parameters, and every read after the loop renamed to them.
-    mut qs := Map[int, int]()
-    mut qlist := List[int]()
-    for u in outs
-        q := poll_val(mut f, u)
-        qs[u] = q
-        qlist.push(q)
-    for b in 0..n
-        if lp.member[b]
-            continue
-        for k in 0..f.blocks[b].insts.len()
-            f.blocks[b].insts[k] = f.blocks[b].insts[k].with_args([
-                poll_renamed(qs, a)
-                for a in f.blocks[b].insts[k].operands()
-            ])
-        mut t := f.blocks[b].term
-        t.cond = poll_renamed(qs, t.cond)
-        t.value = poll_renamed(qs, t.value)
-        t.args = [[poll_renamed(qs, a) for a in edge] for edge in t.args]
-        f.blocks[b].term = t
-    f.blocks[exit].params.extend(qlist)
+    poll_rename_outs(mut f, lp, exit, outs)
     # The copies, then the loop's own edges to the exit pass the values out.
     mut short := Map[int, int]()
     mut svals := Map[int, int]()
@@ -186,6 +128,170 @@ fn copy_short(mut f Func, lp LoopInfo, c Counted, mut made Set[int]) bool
     made.add(short[lp.header])
     if chunked
         made.add(long[lp.header])
+    true
+
+## The one block the loop leaves to, or -1 when it has none or several.
+fn poll_exit(f Func, lp LoopInfo) int
+    mut exit := -1
+    for b in lp.blocks
+        for x in f.blocks[b].term.targets
+            if lp.member[x]
+                continue
+            if exit >= 0 and exit != x
+                return -1
+            exit = x
+    exit
+
+## Whether the exit has predecessors outside the loop (the slower copy of a versioned loop, native.bce.10): the code
+## after it then reads nothing the loop defines, which would not dominate it.
+fn poll_shared(f Func, lp LoopInfo, exit int) bool
+    for b in 0..f.blocks.len()
+        if lp.member[b]
+            continue
+        for x in f.blocks[b].term.targets
+            if x == exit
+                return true
+    false
+
+## The values the loop defines that the code after it reads.
+fn poll_outs(f Func, lp LoopInfo) List[int]
+    n := f.blocks.len()
+    mut inl := [false for _ in 0..f.vals.len()]
+    for b in lp.blocks
+        for p in f.blocks[b].params
+            inl[p] = true
+        for i in f.blocks[b].insts
+            if i.dst >= 0
+                inl[i.dst] = true
+    mut outs := List[int]()
+    mut seen := Set[int]()
+    for b in 0..n
+        if lp.member[b]
+            continue
+        mut reads := List[int]()
+        for i in f.blocks[b].insts
+            reads.extend(i.operands())
+        reads.extend(f.blocks[b].term.uses())
+        for u in reads
+            if u >= 0 and inl[u] and not seen.contains(u)
+                seen.add(u)
+                outs.push(u)
+    outs
+
+## The exit's new parameters, and every read after the loop renamed to them.
+fn poll_rename_outs(mut f Func, lp LoopInfo, exit int, outs List[int])
+    n := f.blocks.len()
+    mut qs := Map[int, int]()
+    mut qlist := List[int]()
+    for u in outs
+        q := poll_val(mut f, u)
+        qs[u] = q
+        qlist.push(q)
+    for b in 0..n
+        if lp.member[b]
+            continue
+        for k in 0..f.blocks[b].insts.len()
+            f.blocks[b].insts[k] = f.blocks[b].insts[k].with_args([
+                poll_renamed(qs, a)
+                for a in f.blocks[b].insts[k].operands()
+            ])
+        mut t := f.blocks[b].term
+        t.cond = poll_renamed(qs, t.cond)
+        t.value = poll_renamed(qs, t.value)
+        t.args = [[poll_renamed(qs, a) for a in edge] for edge in t.args]
+        f.blocks[b].term = t
+    f.blocks[exit].params.extend(qlist)
+
+## Unrolling of small uncounted loops (mem.gc.2): an innermost loop that would keep a stop point on every turn, with
+## at most `UNROLL_POLL_BODY` instructions (constants not counted) in at most `UNROLL_POLL_BLOCKS` blocks, in a function of at most `UNROLL_POLL_FUNC` instructions, no call, no stack object and no vector operation (a vector turn already does a block of work), becomes `UNROLL_POLL` copies in a row; each
+## copy keeps its own exit test and checks, in order, and only the last copy's back edges get the stop point. A
+## collection then waits for at most `UNROLL_POLL` turns of a tiny body longer than before, far below the
+## `SHORT_LOOP` turns a counted loop already runs between stop points. The loop needs one exit block; when other
+## blocks also jump to it, the code after it reads nothing the loop defines. `AIL_OPT_OFF=pollunroll` turns it off.
+UNROLL_POLL := 4
+UNROLL_POLL_BODY := 16
+UNROLL_POLL_BLOCKS := 10
+UNROLL_POLL_FUNC := 80
+
+## The headers of the loops unrolled, out of `cand`, those that would keep a stop point on every turn. The loop's
+## latches are then those of the last copy.
+pub fn poll_unroll(mut f Func, copies Set[int], cand Set[int]) Set[int]
+    mut done := Set[int]()
+    if opt_off("pollunroll")
+        return done
+    # Exits that pass the loop's values on cost spills in a function with many live values (fannkuch's main
+    # function: 3% more instructions, 5% more time): only a small function is taken.
+    mut insts := 0
+    for b in f.blocks
+        insts += b.insts.len()
+    if insts > UNROLL_POLL_FUNC
+        return done
+    mut tried := Set[int]()
+    mut again := true
+    while again
+        again = false
+        loops := find_loops(f)
+        for lp in loops
+            if tried.contains(lp.header) or copies.contains(lp.header) or done.contains(lp.header)
+                continue
+            tried.add(lp.header)
+            if lp.pre < 0 or lp.blocks.len() > UNROLL_POLL_BLOCKS or not cand.contains(lp.header)
+                continue
+            mut inner := true
+            for o in loops
+                if o.header != lp.header and lp.member[o.header]
+                    inner = false
+            if not inner
+                continue
+            if unroll_small(mut f, lp)
+                done.add(lp.header)
+                again = true
+                break
+    done
+
+fn unroll_small(mut f Func, lp LoopInfo) bool
+    mut size := 0
+    for b in lp.blocks
+        for i in f.blocks[b].insts
+            if i.op != "const"
+                size += 1
+            if i.op == "call" or i.op == "salloc" or i.op.starts_with("v")
+                return false
+        if f.blocks[b].term.kind == "return"
+            return false
+    if size > UNROLL_POLL_BODY
+        return false
+    exit := poll_exit(f, lp)
+    if exit < 0
+        return false
+    outs := poll_outs(f, lp)
+    if poll_shared(f, lp, exit) and outs.len() > 0
+        return false
+    poll_rename_outs(mut f, lp, exit, outs)
+    # The copies; the copy's edges to the exit pass its own values out, then the loop's own do.
+    mut maps := List[Map[int, int]]()
+    mut own := Map[int, int]()
+    for b in lp.blocks
+        own[b] = b
+    maps.push(own)
+    for _ in 1..UNROLL_POLL
+        mut cb := Map[int, int]()
+        mut vm := Map[int, int]()
+        poll_clone(mut f, lp, exit, outs, mut cb, mut vm)
+        maps.push(cb)
+    for b in lp.blocks
+        for e in 0..f.blocks[b].term.targets.len()
+            if f.blocks[b].term.targets[e] == exit
+                f.blocks[b].term.args[e].extend(outs)
+    # The back edges of each copy go to the next copy's header, those of the last to the loop's own.
+    for k in 0..UNROLL_POLL
+        next := if k + 1 < UNROLL_POLL then maps[k + 1][lp.header] else lp.header
+        for l in lp.latches
+            mut t := f.blocks[maps[k][l]].term
+            for e in 0..t.targets.len()
+                if t.targets[e] == maps[k][lp.header]
+                    t.targets[e] = next
+            f.blocks[maps[k][l]].term = t
     true
 
 ## A copy of the loop's blocks at the end of `f`: `cb` maps each block to its copy and `vm` each value the loop

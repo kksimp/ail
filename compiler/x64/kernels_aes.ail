@@ -9,12 +9,16 @@ use codegen
 
 ## The kernels this file assembles.
 pub fn is_aes_kernel(name str) bool
-    name == "rt.aes_hw_ok" or name == "rt.aes_hw_blocks" or name == "rt.aes_hw_ghash"
+    name == "rt.aes_hw_ok"
+        or name == "rt.aes_hw_blocks"
+        or name == "rt.aes_hw_ghash"
+        or name == "rt.aes_hw_sub"
 
 pub fn gen_aes_kernel(mut a Asm, name str)
     match name
         "rt.aes_hw_ok" => kernel_aes_ok(mut a)
         "rt.aes_hw_blocks" => kernel_aes_blocks(mut a)
+        "rt.aes_hw_sub" => kernel_aes_sub(mut a)
         _ => kernel_aes_ghash(mut a)
 
 ## `rt.aes_hw_ok() int`: 1 when the CPU has AES-NI, PCLMULQDQ and SSSE3
@@ -63,6 +67,16 @@ fn kernel_aes_blocks(mut a Asm)
     a.alu_ri("sub", RCX, 1)
     a.jcc(CC_NE, blocks)
     a.bind(done)
+    a.ret()
+
+## `rt.aes_hw_sub(p)`: the 16 bytes at `p` become ShiftRows(SubBytes(them)),
+## `aesenclast` with a zero round key (#2428: the key schedule's SubWord, as
+## `aeskeygenassist` does it). rdi = p.
+fn kernel_aes_sub(mut a Asm)
+    a.movdqu_rm(0, at(RDI, 0))
+    a.pxor_rr(1, 1)
+    a.aesenclast_rr(0, 1)
+    a.movdqu_mr(at(RDI, 0), 0)
     a.ret()
 
 ## `rt.aes_hw_ghash(h, y, p, n)`: `y = (y ^ block) * h` in GF(2^128) for each
