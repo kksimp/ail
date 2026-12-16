@@ -142,7 +142,7 @@ scalars holds no pointers). With tasks on threads, every other thread parks at
 its next allocation, lock wait, task wait or loop turn before the collector
 scans its stack. In a program that may start threads, each turn of a loop in
 program code is a stop point, except in a run of a loop that a counter it
-tests on every turn ends within 4,096 turns of the run's start (the loop around it, if any, stops); recursion that never allocates is not,
+tests on every turn ends within 4,096 turns of the run's start (the loop around it, if any, stops), and in a small loop with no such counter (`while n != 1`) only every fourth turn is; recursion that never allocates is not,
 and delays a collection until it allocates or loops. *(ADR 0562, ADR 0563,
 ADR 1384)*
 
