@@ -1157,6 +1157,22 @@ fn Gen.gen_inst(mut self, i mir.Inst)
             else
                 self.a.vroundsd(d, xa, xa, if i.op == "floor" then 9 else 10)
             self.put_xmm(i.dst, d)
+        # type.num.9 (rt.float_round is the definition): `x + copysign(0.49999999999999994, x)` truncated. The sum is
+        # rounded to nearest, so it reaches the next integer exactly when `x`'s fraction is at least 0.5 (0.5 itself gives
+        # `1 - 2^-54`, a tie that rounds to the even 1.0; past 2^52 the sum is `x`), and the signs of `-0.0` and of the
+        # negative fractions under 0.5 are kept: the same doubles, with no branch on the sign or the fraction.
+        "round" =>
+            xa := self.xmm(i.arg(0), X0)
+            self.a.vmovq_rx(S1, xa)
+            self.a.shift_ri("shr", S1, 63)
+            self.a.shift_ri("shl", S1, 63)
+            self.a.mov_ri(S0, 4602678819172646911)
+            self.a.alu_rr("or", S1, S0)
+            self.a.vmovq_xr(X1, S1)
+            d := self.out_xmm(i.dst, X0)
+            self.a.vsd_rrr("fadd", d, xa, X1)
+            self.a.vroundsd(d, d, d, 11)
+            self.put_xmm(i.dst, d)
         "itof" =>
             r := self.gpr(i.arg(0), S1)
             d := self.out_xmm(i.dst, X0)
