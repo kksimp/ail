@@ -460,9 +460,14 @@ fn hash_be64(p int) int
         .bit_or(load8(p + 7))
     hi.shl(32).bit_or(lo)
 
-## One 128-byte SHA-512 block at `blk` into the eight words at `h`; `kp` holds
-## the 80 round constants, 8 bytes each (`hash_sha512_raw` writes them).
-fn hash_sha512_block(h int, blk int, w int, kp int)
+## One 128-byte SHA-512 block at `blk` into the eight words at `h`; `kp` is 0 or the address of the
+## 80 round constants, 8 bytes each. The x86-64 and ARM64 kernels carry the constants after their
+## code and ignore `kp`, so callers pass 0 and no table is made per hash; this body, the reference
+## and the fallback, makes it from `hash_sha512_k` when `kp` is 0.
+fn hash_sha512_block(h int, blk int, w int, kp0 int)
+    mut kp := kp0
+    if kp == 0
+        kp = load64(list_addr(hash_sha512_k()) + 16)
     mut t := 0
     while t < 16
         store64(w + 8 * t, hash_be64(blk + 8 * t))
@@ -530,8 +535,7 @@ fn hash_sha512_block(h int, blk int, w int, kp int)
 ## SHA-512 (or SHA-384, `wide` false) of the `n` bytes at `src`: the digest
 ## goes to `out`, 64 bytes (48 for SHA-384).
 fn hash_sha512_raw(src int, n int, out int, wide bool)
-    k := hash_sha512_k()
-    hash_sha512_run(src, n, out, wide, k, alloc(960, KIND_BYTES))
+    hash_sha512_run(src, n, out, wide, alloc(960, KIND_BYTES))
 
 ## The 80 round constants of SHA-512.
 fn hash_sha512_k() List[int]
@@ -618,12 +622,11 @@ fn hash_sha512_k() List[int]
         7801388544844847127,
     ]
 
-## `hash_sha512_raw` with its round constants `k` (`hash_sha512_k`), read in place, and a scratch of 960 bytes
-## for the state, the schedule and the padded tail, which a caller hashing many short inputs makes once (#2428:
-## a TLS 1.3 key schedule hashes a block or two at a time, dozens of times a handshake, and making the
-## constants and buffers was half the cost of such a hash).
-fn hash_sha512_run(src int, n int, out int, wide bool, k List[int], h int)
-    kp := load64(list_addr(k) + 16)
+## `hash_sha512_raw` with a scratch of 960 bytes for the state, the schedule and the padded tail, which a
+## caller hashing many short inputs makes once (#2428: a TLS 1.3 key schedule hashes a block or two at a
+## time, dozens of times a handshake, and making the buffers was a large part of the cost of such a hash).
+fn hash_sha512_run(src int, n int, out int, wide bool, h int)
+    kp := 0
     w := h + 64
     tail := h + 704
     mut i := 0
@@ -674,6 +677,56 @@ fn hash_sha512_run(src int, n int, out int, wide bool, k List[int], h int)
         hash_sha512_block(h, tail + 128, w, kp)
     i = 0
     while i < 8
+        hash_put_be(out + 8 * i, load64(h + 8 * i), 8)
+        i += 1
+
+## A running SHA-384 over a growing input, such as a TLS 1.3 transcript that is hashed after each
+## flight: a block of 1,024 bytes holds the running words (0), the schedule (64), the padded tail
+## (704) and a copy of the words for a digest (960). `sha384_run_absorb` adds whole 128-byte
+## blocks; `sha384_run_digest` gives the digest of everything so far plus `rest` bytes, leaving
+## the running words as they were, so the same prefix is never hashed twice.
+fn sha384_run_start(s int)
+    iv := [
+        -3766243637369397544,
+        7105036623409894663,
+        -7973340178411365097,
+        1526699215303891257,
+        7436329637833083697,
+        -8163818279084223215,
+        -2662702644619276377,
+        5167115440072839076,
+    ]
+    mut i := 0
+    while i < 8
+        store64(s + 8 * i, iv[i])
+        i += 1
+
+## Adds `n` bytes at `src` (a multiple of 128) to the running words of `s`.
+fn sha384_run_absorb(s int, src int, n int)
+    mut off := 0
+    while off < n
+        hash_sha512_block(s, src + off, s + 64, 0)
+        off += 128
+
+## The 48-byte digest, into `out`, of the input absorbed into `s` followed by the `rest` bytes
+## (under 128) at `src`, `total` bytes in all.
+fn sha384_run_digest(s int, src int, rest int, total int, out int)
+    h := s + 960
+    tail := s + 704
+    copy_bytes(h, s, 64)
+    mut i := 0
+    while i < 32
+        store64(tail + 8 * i, 0)
+        i += 1
+    blocks := if rest < 112 then 1 else 2
+    copy_bytes(tail, src, rest)
+    store8(tail + rest, 128)
+    hash_put_be(tail + 128 * blocks - 8, total * 8, 8)
+    hash_sha512_block(h, tail, s + 64, 0)
+    if blocks == 2
+        hash_sha512_block(h, tail + 128, s + 64, 0)
+    i = 0
+    while i < 6
         hash_put_be(out + 8 * i, load64(h + 8 * i), 8)
         i += 1
 

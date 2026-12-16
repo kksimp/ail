@@ -49,7 +49,11 @@ TS_KEY := 400
 # The write lock word (ADR 1342): a record is sealed with the write key and sequence number and
 # written under it, and a KeyUpdate answer switches the key under it, so tasks never interleave.
 TS_WLK := 440
-TS_BYTES := 448
+# The transcript's running SHA-384 (`tc_tr_hash`): its block of 1,024 bytes, or 0, and how many
+# transcript bytes it has absorbed. Past the server's (TSS_*) and QUIC client's (QC_*) fields too.
+TS_TRH := 568
+TS_TRD := 576
+TS_BYTES := 584
 
 # Global slot 71: the cache of session tickets (tr_cache, ADR 1339).
 TLS_TICKETS := 71
@@ -553,8 +557,32 @@ fn tc_tr_add(st int, p int, n int) int
     store64(st + TS_TRN, t + n)
     0
 
+## The hash of the transcript so far. With SHA-384 the transcript's whole blocks are absorbed
+## once into a running state (TS_TRH), so a handshake that hashes its transcript after every
+## flight hashes each block once; a transcript that was started again (TS_TRD put back to 0, or
+## shorter than what was absorbed) starts the state again. SHA-256 hashes the whole transcript,
+## with the SHA instructions where the processor has them.
 fn tc_tr_hash(st int, out int)
-    kdh_hash(load64(st + TS_HL), load64(st + TS_TR), load64(st + TS_TRN), out)
+    hl := load64(st + TS_HL)
+    tr := load64(st + TS_TR)
+    n := load64(st + TS_TRN)
+    if hl != 48
+        kdh_hash(hl, tr, n, out)
+        return
+    mut s := load64(st + TS_TRH)
+    if s == 0
+        s = alloc_raw(1024, KIND_BYTES)
+        store_wb_put(st + TS_TRH, s)
+        store64(st + TS_TRD, 0)
+    mut d := load64(st + TS_TRD)
+    if d > n
+        d = 0
+    if d == 0
+        sha384_run_start(s)
+    full := n - n % 128
+    sha384_run_absorb(s, tr + d, full - d)
+    store64(st + TS_TRD, full)
+    sha384_run_digest(s, tr + full, n - full, n, out)
 
 ## `expect`: the message at `TS_HS` must have type `ty`.
 fn tc_expect(st int, ty int, what str) int
@@ -1084,6 +1112,7 @@ fn tc_connect_full(o int, host str, alpn int, copt int) int
         store8(th1 + 2, 0)
         store8(th1 + 3, hl)
         store64(st + TS_TRN, 0)
+        store64(st + TS_TRD, 0)
         e = tc_tr_add(st, th1, 4 + hl)
         if e != 0
             return e
