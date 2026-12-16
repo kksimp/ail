@@ -44,7 +44,8 @@ TSS_QUIC := 512
 # Bytes handed back to `c.handshake` (tls_defer.ail, std.net.121): a `str` address, or 0, and how many are read.
 TSS_PRE := 520
 TSS_PREPOS := 528
-TSS_BYTES := 536
+# 536: TS_TRH, the transcript's running hash (tls_client.ail).
+TSS_BYTES := 544
 
 # A set of certificate and key pairs (std.net.97): the list of pair objects
 # (tls_keys.ail), the first the default; the application protocols (a list
@@ -683,7 +684,7 @@ fn ts_retry(o int, st int, info int) int
     store8(th1 + 1, 0)
     store8(th1 + 2, 0)
     store8(th1 + 3, hl)
-    store64(st + TS_TRN, 0)
+    tc_tr_reset(st)
     mut e := ts_tr_add(st, th1, 4 + hl)
     if e != 0
         return e
@@ -754,8 +755,10 @@ fn ts_flight(o int, st int, info int) int
     tc_tr_hash(st, th)
     c_hs := sec + 192
     s_hs := sec + 256
-    kdh_derive_secret(hl, hsec, "c hs traffic", th, c_hs)
-    kdh_derive_secret(hl, hsec, "s hs traffic", th, s_hs)
+    # One HMAC key per secret expanded more than once (#2428).
+    hk := kdh_key(hl, hsec, hl)
+    kdh_derive_secret_k(hk, "c hs traffic", th, c_hs)
+    kdh_derive_secret_k(hk, "s hs traffic", th, s_hs)
     tc_set_keys(st, false, s_hs)
     tc_set_keys(st, true, c_hs)
 
@@ -801,13 +804,14 @@ fn ts_flight(o int, st int, info int) int
     # transcript through the server's Finished.
     tc_tr_hash(st, th)
     derived2 := sec + 384
-    kdh_derive_secret(hl, hsec, "derived", eh, derived2)
+    kdh_derive_secret_k(hk, "derived", eh, derived2)
     master := alloc_raw(72, KIND_BYTES)
     kdh_extract(hl, derived2, hl, zeros, hl, master)
     keep := load64(st + TSS_SEC)
     s_ap := alloc_raw(72, KIND_BYTES)
-    kdh_derive_secret(hl, master, "c ap traffic", th, keep)
-    kdh_derive_secret(hl, master, "s ap traffic", th, s_ap)
+    mk := kdh_key(hl, master, hl)
+    kdh_derive_secret_k(mk, "c ap traffic", th, keep)
+    kdh_derive_secret_k(mk, "s ap traffic", th, s_ap)
     tc_finished(hl, c_hs, th, keep + 64)
     # The client handshake secret, for its Finished after its certificate.
     copy_bytes(keep + 192, c_hs, hl)
@@ -889,6 +893,7 @@ fn ts_client_finished(o int, st int) int
     for i in 0..32
         store64(keep + 8 * i, 0)
     store_wb_put(st + TS_TR, 0)
+    store_wb_put(st + TS_TRH, 0)
     store64(st + TS_TRN, 0)
     store64(st + TSS_STAGE, TSS_DONE)
     1
