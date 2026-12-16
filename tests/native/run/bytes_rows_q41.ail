@@ -1,0 +1,104 @@
+# type.bytes.61 (ADR 1500): `rows_q4_1` and `rows_q5_1`, bit for bit what a loop over the blocks written with the rule's
+# definition gives: one token (one lane and four), several tokens in 4, 8 and 16 lanes, odd row counts, more rows than a
+# kernel call takes, every nibble and fifth bit, activations of -128, and `d` and `m` of mixed signs and sizes.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Noise with every eleventh byte -128.
+fn acts(n int, seed int) bytes
+    b := noise(n, seed)
+    bytes.from_list([(if i % 11 == 3 then 128 else b.u8(i)).to_u8() for i in 0..n])
+
+fn fl(n int, seed int, scale float) List[float]
+    [(((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2) * scale for i in 0..n]
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i]
+            return false
+    true
+
+## `n` blocks of Q4_1 (`q5` false) or Q5_1: `d`, `m`, (`qh`), 16 nibble bytes of noise.
+fn blocks(q5 bool, n int, seed int) bytes
+    ds := [0.0625, -0.5, 0.000001, 0.0, 600.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    ms := [-0.25, 0.75, 0.0, -3.5, 0.001, 12.0, -0.0625]
+    per := if q5 then 20 else 16
+    body := noise(n * per, seed)
+    mut out := List[u8]()
+    for b in 0..n
+        out.push_f16_le(ds[(b * 7 + seed) % ds.len()])
+        out.push_f16_le(ms[(b * 5 + seed) % ms.len()])
+        for i in 0..per
+            out.push_u8(body.u8(b * per + i))
+    bytes.from_list(out)
+
+## `q` of weight `j` of block `b` of the row at byte `o`, by the definition of type.bytes.61.
+fn quant(q5 bool, w bytes, o int, b int, j int) int
+    bs := if q5 then 24 else 20
+    p := o + bs * b
+    qs := if q5 then 8 else 4
+    nib := (w.u8(p + qs + j % 16) >> (4 * (j / 16))) & 15
+    if not q5
+        return nib
+    nib + 16 * ((w.u8(p + 4 + j / 8) >> (j % 8)) & 1)
+
+## The loop a caller writes without the methods: `k` tokens, `xs` their inputs one after the other.
+fn ref_rows(q5 bool, w bytes, xs bytes, sx List[float], cx List[float], nb int, r0 int, r1 int) List[float]
+    k := sx.len() / nb
+    bs := if q5 then 24 else 20
+    odd := if q5 then 31 else 15
+    mut ys := List[float]()
+    for r in r0..r1
+        o := r * bs * nb
+        for j in 0..k
+            mut acc := 0.0
+            for h in 0..nb
+                mut v := 0
+                for t in 0..32
+                    v += (2 * quant(q5, w, o, h, t) - odd) * xs.i8((j * nb + h) * 32 + t)
+                d := w.f16_le(o + bs * h)
+                hd := 0.5 * d
+                c := (if q5 then 15.5 else 7.5) * d + w.f16_le(o + bs * h + 2)
+                acc = acc + (hd * (sx[h * k + j] * v.to_float()) + c * cx[h * k + j])
+            ys.push(acc)
+    ys
+
+fn rows(q5 bool, label str, k int, lanes int, nrows int, nb int)
+    w := blocks(q5, nrows * nb, 5 + nrows)
+    mut xs := noise(0, 1)
+    for t in 0..k
+        xs = xs.concat(acts(32 * nb, 200 + t))
+    # The lanes: `k` tokens and `lanes - k` of zeros.
+    mut xl := xs
+    for _t in k..lanes
+        xl = xl.concat(bytes.from_list([(0).to_u8() for _i in 0..32 * nb]))
+    xt := xl.block_i8(32 * nb)
+    sx := fl(nb * k, 2, 1.0)
+    cx := fl(nb * k, 6, 40.0)
+    mut ys := [1.5]
+    if q5
+        ys.rows_q5_1(w, xt, sx, cx, nb, 1, nrows)
+    else
+        ys.rows_q4_1(w, xt, sx, cx, nb, 1, nrows)
+    want := [1.5].concat(ref_rows(q5, w, xs, sx, cx, nb, 1, nrows))
+    print("{if q5 then "q5_1" else "q4_1"} {label} {same(ys, want)} {ys.len()}")
+
+fn main()
+    for q5 in [false, true]
+        rows(q5, "one token one lane", 1, 1, 9, 3)
+        rows(q5, "one token, 38 rows", 1, 1, 38, 5)
+        rows(q5, "one token four lanes", 1, 4, 6, 2)
+        rows(q5, "two tokens", 2, 4, 7, 3)
+        rows(q5, "four tokens", 4, 4, 5, 1)
+        rows(q5, "seven tokens", 7, 8, 4, 3)
+        rows(q5, "eight tokens, 37 rows", 8, 8, 37, 4)
+        rows(q5, "twelve tokens, 33 rows", 12, 16, 33, 2)
+        rows(q5, "sixteen tokens", 16, 16, 35, 5)
