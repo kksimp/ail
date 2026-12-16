@@ -162,12 +162,19 @@ fn nn_attend_f16(
         att32_def(blk)
     store64(p, len + rows * hd)
 
-## A call's block and scratch (one allocation, the vectors 32-byte aligned), the counts' words and the constants filled.
+## A call's block and scratch (one piece of memory, the vectors 32-byte aligned), the counts' words and the constants
+## filled. The piece is the thread's `rows_scratch` (rows.ail): a new heap block every call took the heap's lock and
+## woke its waiters, which made one-token calls (a query row or a few at a time) cost several times their attention
+## (OLMoE 1B-7B, 216-token prompt on 4 x86 cores, token by token: 760 ms against 150 for the exact path). The keys' and
+## values' singles are zeroed, as a new block's are; every other word is written before it is read.
 fn att32_block(rows int, hd int) int
     a := 4 * rows * hd
     b := 64 * hd
     size := ATT32_BLK + 32 + 2 * a + 2 * b + 8 * rows + 128 + 32 * ATT32_K + 8 * rows + 64
-    blk := alloc(size, KIND_ATOMIC)
+    mut blk := rows_scratch(size)
+    reused := blk != 0
+    if not reused
+        blk = alloc(size, KIND_ATOMIC)
     mut at := (blk + ATT32_BLK + 31) / 32 * 32
     store64(blk + 88, at)
     at += (a + 31) / 32 * 32
@@ -186,6 +193,8 @@ fn att32_block(rows int, hd int) int
     store64(blk + 128, at)
     at += 4 * rows
     store64(blk + 24, (at + 7) / 8 * 8)
+    if reused
+        zero_words(load64(blk + 104), 2 * b)
     tb := load64(blk + 144)
     ks := att32_consts()
     for k in 0..ks.len()
