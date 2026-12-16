@@ -1,0 +1,47 @@
+# mir/strbytes.ail: `s.to_bytes()` read in place, `b[a..b].to_str()` and `bytes.from_list(xs).to_str()` in one
+# copy, give what the copies gave (type.bytes.4, 7, 10, 11, 18).
+
+fn count_quotes(s str) int
+    b := s.to_bytes()
+    mut n := 0
+    for i in 0..b.len()
+        if b[i].to_int() == 34
+            n += 1
+    n
+
+fn main()
+    s := "héllo \"wörld\""
+    print(count_quotes(s))
+    b := s.to_bytes()
+    print(b.len())
+    print(b[0..1].to_str() else "none")
+    # A slice that cuts a two-byte character is not text.
+    print(b[0..2].to_str() else "none")
+    print(b[0..3].to_str() else "none")
+    print((b[7..15].to_str() else "none").len())
+    mut xs := List[u8]()
+    xs.push_bytes("ab".to_bytes())
+    xs.push_bytes(s.to_bytes())
+    print(bytes.from_list(xs).to_str() else "none")
+    xs.push_u8(255)
+    print(bytes.from_list(xs).to_str() else "none")
+    t := bytes.from_list(xs)
+    print(t.len())
+    mut e := List[u8]()
+    print("[{bytes.from_list(e).to_str() else "none"}]")
+    e.push_u8(0xE2)
+    e.push_u8(0x82)
+    e.push_u8(0xAC)
+    euro := bytes.from_list(e).to_str() else "none"
+    print("{euro} {euro.len()} {euro.byte_len()}")
+    j := parse_json("\{\"a\":[1,-2.5,0.1,1e3,-0,123456789012345678,1E-7,\"x\\ny\\u00e9\\\"\",true,false,null],\"ü\":\{}}") else
+        print("bad")
+        return
+    print(j.to_text())
+    print(j.pretty(2))
+    print(json_quote("tab\tq\"bs\\é\u{1}"))
+    for bad in ["[1,]", "\{\"a\" 1}", "[01]", "[1.]", "[-]", "[1e]", "[1e999]", "\"ab", "[tru]", "[\"\\x\"]"]
+        p := parse_json(bad) else err
+            print("{bad}: {err.at} {err.message}")
+            continue
+        print("ok {bad} {p}")
