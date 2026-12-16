@@ -20,7 +20,7 @@ tests: 13 (`ail test` lists them)
 
 ## checktests (30 items)
 
-## codegen (85 items)
+## codegen (87 items)
 
 ## derive (45 items)
 
@@ -42,7 +42,7 @@ tests: 13 (`ail test` lists them)
 
 ## load (186 items)
 
-## mir (1522 items)
+## mir (1541 items)
 
 ## msl (55 items)
 
@@ -62,6 +62,6 @@ tests: 13 (`ail test` lists them)
 
 ## watch (5 items)
 
-## x64 (628 items)
+## x64 (632 items)
 
 trimmed to fit 4000 tokens (~318); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)

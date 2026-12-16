@@ -2120,19 +2120,20 @@ fn gc_scan_threads()
 # ---- Mutex and TaskGroup (conc.share.5, conc.task.8) ----
 #
 # A mutex is a record: +0 lock word, +8 the value (as an optional holds it),
-# +16 the holder's thread id or 0, +24 wake word, +32 the next mutex its
+# +16 the holder's thread id or 0, +24 the first waiter, +32 the next mutex its
 # holder holds, +40 state (M_INPLACE, M_POISON), +48 the trap message of a
-# poisoned mutex (ADR 1515), +56 how many threads sleep on the wake word. A group is a record: +0 the
+# poisoned mutex (ADR 1515), +56 the last waiter. A waiter is a record of its
+# own (`mutex_queue`): +0 its wake word, +8 the next waiter. A group is a record: +0 the
 # count, +8 whether `wait_all` has run, +16 the array of task records.
 
 M_LOCK := 0
 M_VAL := 8
 M_OWN := 16
-M_WAKE := 24
+M_FIRST := 24
 M_NEXT := 32
 M_STATE := 40
 M_WHERE := 48
-M_SLEEPERS := 56
+M_LAST := 56
 
 # A `with` block is changing the value in place (conc.share.6).
 M_INPLACE := 1
@@ -2155,8 +2156,13 @@ fn mutex_fault(text str) int
 ## holder. Returns 0 if this thread holds it already and `take` is set.
 fn mutex_enter(m int, take bool) int
     me := thread_id()
+    mut node := 0
+    mut spare := 0
     while true
         lock(m + M_LOCK)
+        if node != 0
+            mutex_unqueue(m, node)
+            node = 0
         o := load64(m + M_OWN)
         if o == me and take
             unlock(m + M_LOCK)
@@ -2168,19 +2174,67 @@ fn mutex_enter(m int, take bool) int
                 task_wb(m + M_NEXT)
                 store64(m + M_NEXT, load64(slot))
                 store64(slot, m)
+            elif o == 0 and load64(m + M_FIRST) != 0
+                # A reader may have been the one woken: it hands the wake on, since
+                # it leaves the mutex free.
+                mutex_wake(m)
             race_acquire(m)
             return 1
-        w := load64(m + M_WAKE)
-        atomic_add(m + M_SLEEPERS, 1)
+        if spare == 0
+            # The waiter record is made with the lock word free (an allocation may
+            # wait for the collector), then the holder is looked at again.
+            unlock(m + M_LOCK)
+            spare = alloc(16, KIND_ENV)
+            continue
+        node = spare
+        spare = 0
+        mutex_queue(m, node)
         unlock(m + M_LOCK)
         k := worker_index()
         if k >= 0
             wait_enter()
-        prog_wait(m + M_WAKE, w, "a mutex another task holds", false)
+        prog_wait(node, 0, "a mutex another task holds", false)
         if k >= 0
             wait_leave()
-        atomic_add(m + M_SLEEPERS, -1)
     0
+
+## Puts waiter record `node` (word 0) last in `m`'s queue; `m`'s lock word is held.
+fn mutex_queue(m int, node int)
+    store64(node, 0)
+    store64(node + 8, 0)
+    last := load64(m + M_LAST)
+    if last == 0
+        task_wb(m + M_FIRST)
+        store64(m + M_FIRST, node)
+    else
+        task_wb(last + 8)
+        store64(last + 8, node)
+    task_wb(m + M_LAST)
+    store64(m + M_LAST, node)
+
+## Takes waiter `node` out of `m`'s queue if no wake took it out already; `m`'s
+## lock word is held. A waiter that was not woken looks again (a deadlock check
+## or the collector woke it).
+fn mutex_unqueue(m int, node int)
+    if atomic_load(node) != 0
+        return
+    mut prev := 0
+    mut at := load64(m + M_FIRST)
+    while at != 0 and at != node
+        prev = at
+        at = load64(at + 8)
+    if at == 0
+        return
+    next := load64(node + 8)
+    if prev == 0
+        task_wb(m + M_FIRST)
+        store64(m + M_FIRST, next)
+    else
+        task_wb(prev + 8)
+        store64(prev + 8, next)
+    if load64(m + M_LAST) == node
+        task_wb(m + M_LAST)
+        store64(m + M_LAST, prev)
 
 fn mutex_leave(m int)
     race_release(m)
@@ -2228,11 +2282,21 @@ fn mutex_drop(m int, h int)
 ## Wake the tasks waiting for `m` (its lock word is held). A sleeper counts
 ## itself under the lock before it sleeps, so with none the system call is
 ## skipped.
+## `m` is free again (its lock word is held): wake the first waiter only. It
+## takes `m`, or, if another task took it first, waits again; whoever leaves
+## `m` free next wakes the next one (no thundering herd).
 fn mutex_wake(m int)
-    store64(m + M_WAKE, (load64(m + M_WAKE) + 1).bit_and(4294967295))
-    if atomic_load(m + M_SLEEPERS) != 0
-        futex_wake(m + M_WAKE, 1000000)
-    det_wake(m + M_WAKE)
+    node := load64(m + M_FIRST)
+    if node != 0
+        next := load64(node + 8)
+        task_wb(m + M_FIRST)
+        store64(m + M_FIRST, next)
+        if next == 0
+            task_wb(m + M_LAST)
+            store64(m + M_LAST, 0)
+        atomic_store(node, 1)
+        futex_wake(node, 1)
+        det_wake(node)
     atomic_add(global(CHAN_EPOCH), 1)
 
 ## `m.get()` of a value that needs no copy.
