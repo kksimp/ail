@@ -1,0 +1,33 @@
+# File I/O: write N blocks of 64 KiB, then read them back in 64 KiB blocks; prints the size and a
+# checksum of each block's first two bytes and last byte.
+
+fn size(default int) int
+    args := env.args()
+    if args.len() == 0
+        return default
+    n := args[0].to_int() else return default
+    n
+
+fn main() !
+    n := size(4000)
+    p := path.join(fs.temp_dir(), "stdbench-binary-ail.bin")
+    mut buf := [0.to_u8() for _ in 0..65536]
+    for j in 0..65536
+        buf[j] = (j * 31 % 256).to_u8()
+    mut w := file.create(p)?
+    for i in 0..n
+        buf[0] = (i % 256).to_u8()
+        buf[1] = (i / 256 % 256).to_u8()
+        w.write_bytes(bytes.from_list(buf))?
+    w.close()?
+    mut r := file.open(p)?
+    mut total := 0
+    mut sum := 0
+    while true
+        k := r.read_into(mut buf, 65536)?
+        if k == 0
+            break
+        total += k
+        sum += buf[0].to_int() + buf[1].to_int() * 256 + buf[k - 1].to_int()
+    fs.remove(p)?
+    print("bytes {total}, check {sum}")
