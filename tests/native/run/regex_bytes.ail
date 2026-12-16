@@ -1,0 +1,52 @@
+# std.regex on UTF-8 bytes (std.regex.4-9, 27-29): character offsets over
+# mixed text, the eight-byte DFA and start skip over long ASCII text, groups
+# from the one-pass table, and empty matches between multi-byte characters.
+use std.regex
+
+fn show(ms List[regex.Match]) str
+    mut out := List[str]()
+    for m in ms
+        out.push("{m.start}-{m.end}:{m.text}")
+    out.join(" ")
+
+fn main() !
+    mixed := "héllo wörld, ünïcode 42 and naïve x7@corp.org end"
+    print(show(regex.compile(r"\w+")?.find_all(mixed)))
+    print(show(regex.compile(r"[^a-z ]+")?.find_all(mixed)))
+    print(show(regex.compile(r"ö|ï")?.find_all(mixed)))
+    print(show(regex.compile(r"")?.find_all("aé€😀b")))
+    print(regex.compile(r"x*")?.split("é€x😀"))
+    print(regex.compile(r"ï")?.replace(mixed, "[$0]"))
+    re := regex.compile(r"([a-z]+)([0-9]+)@([a-z]+)\.(com|org)")?
+    if c := re.captures(mixed)
+        print("{c.start} {c.end} {c.groups}")
+    if c := re.captures_at("é bob1@a.com é ann22@bc.org", 10)
+        print("{c.start} {c.end} {c.groups}")
+    if m := regex.compile(r"\d+")?.find_at("ü1 ü22 ü333", 3)
+        print("{m.start} {m.end} {m.text}")
+    # Long ASCII text: every step of the word loop, the start skip and flags inside a word.
+    mut words := List[str]()
+    mut seed := 7
+    for i in 0..4000
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        k := seed % 9
+        words.push(if k == 0 then "apple" elif k == 1 then "Banana 12" elif k == 2 then "cherry{i}" elif k == 3 then "mail{i}@x.org" else "zz")
+    long := words.join(" ")
+    for pat in [
+        r"apple|banana|cherry",
+        r"[A-Z][a-z]+ [0-9]+",
+        r"[^a-z ]+",
+        r"cherry\d+",
+        r"([a-z]+)([0-9]+)@([a-z]+)\.(com|org)",
+    ]
+        r := regex.compile(pat)?
+        found := r.find_all(long)
+        mut total := 0
+        for m in found
+            total += m.end - m.start + m.start % 7
+        print("{pat}: {found.len()} {total} {r.replace(long, "<$0>").len()}")
+    caps := regex.group_all(re, long, 2)
+    print("{caps.len()} {caps[0]} {caps[caps.len() - 1]}")
+    # The same with one character outside ASCII at the end: the VM answers.
+    tail := "{long} é"
+    print(regex.compile(r"cherry\d+")?.find_all(tail).len())
