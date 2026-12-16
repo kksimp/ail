@@ -1,6 +1,6 @@
 # compiler
 (root)  90 items
-a64  454 items
+a64  455 items
 api  346 items
 ast  200 items
 attachcli  25 items
@@ -19,7 +19,7 @@ fixrun  18 items
 fmt  72 items
 help  14 items
 load  186 items
-mir  1541 items
+mir  1557 items
 msl  55 items
 obj  69 items
 pkg  61 items
@@ -29,4 +29,4 @@ spirv  16 items
 std.args  40 items
 syntax  156 items
 watch  5 items
-x64  632 items
+x64  638 items
