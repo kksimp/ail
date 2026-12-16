@@ -326,6 +326,15 @@ fn map_key_eq(kind int, a int, b int) bool
 
 # ---- tables ----
 
+## The heap kind of the entries array of `m`: 11, which the collector never
+## reads, when no word in it can be a pointer (the compiler marks a table of
+## numbers, booleans and chars by `vmode` 0 and `vinfo` 1: native.map.2), else
+## 3, scanned word by word.
+fn map_ents_kind(m int) int
+    if load64(m + 56) == 0 and load64(m + 64) == 1
+        return 11
+    3
+
 ## Fresh tables of capacity `ecap` (a power of two); `used` is not changed.
 fn map_tables(m int, ecap int)
     if load64(m + 32) == 1
@@ -340,10 +349,8 @@ fn map_tables(m int, ecap int)
     store64(m + 104, 62 - bits)
     # The old tables of a rebuilt or cleared map are handed to a running mark
     # first (ADR 1541): the new entries are copies, in a block born marked.
-    store_wb_put(m + 40, map_alloc(ecap * 24, 3))
-    idx := map_alloc(ecap * 16, 11)
-    map_zero(idx, ecap * 2)
-    store_wb_put(m + 48, idx)
+    store_wb_put(m + 40, map_alloc(ecap * 24, map_ents_kind(m)))
+    store_wb_put(m + 48, map_alloc(ecap * 16, 11))
 
 ## The shared block of an empty table: one index word, zero and never
 ## written (mem.layout.5). Made by `rt.init`.
@@ -662,7 +669,7 @@ fn map_copy(m int) int
     if load64(m + 16) == 0
         return n
     used := load64(m + 8)
-    ents := map_alloc(load64(m + 16) * 24, 3)
+    ents := map_alloc(load64(m + 16) * 24, map_ents_kind(m))
     copy_bytes(ents, load64(m + 40), 24 * used)
     store64(n + 40, ents)
     size := load64(m + 24) + 1
