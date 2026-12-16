@@ -7,11 +7,13 @@
 
 ## The kernels this file assembles.
 pub fn is_aes_kernel(name str) bool
-    name == "rt.aes_hw_blocks" or name == "rt.aes_hw_ghash"
+    name == "rt.aes_hw_blocks" or name == "rt.aes_hw_ghash" or name == "rt.aes_hw_sub"
 
 pub fn gen_aes_kernel(mut a Asm, name str)
     if name == "rt.aes_hw_blocks"
         kernel_aes_blocks(mut a)
+    elif name == "rt.aes_hw_sub"
+        kernel_aes_sub(mut a)
     else
         kernel_aes_ghash(mut a)
 
@@ -42,6 +44,15 @@ fn kernel_aes_blocks(mut a Asm)
     a.alu_ri("subs", 3, 3, 1)
     a.b_cond(NE, blocks)
     a.bind(done)
+    a.ret()
+
+## `rt.aes_hw_sub(p)`: the 16 bytes at `p` become ShiftRows(SubBytes(them)):
+## `aese` with a zero round key, as the x86-64 kernel's `aesenclast`. x0 = p.
+fn kernel_aes_sub(mut a Asm)
+    a.ldr_q(0, 0, 0)
+    a.vzero(1)
+    a.aese(0, 1)
+    a.str_q(0, 0, 0)
     a.ret()
 
 ## Reverse the 16 bytes of v`r`.
