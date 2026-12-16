@@ -1,0 +1,51 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Text made straight from bytes, for the fused forms `mir/strbytes.ail` writes:
+## `b[lo..hi].to_str()` and `bytes.from_list(xs).to_str()` (type.bytes.4, type.bytes.7,
+## type.bytes.11) give the same `str?` with one copy instead of two.
+
+## How many characters the `n` bytes at `d` hold, or -1 when they are not UTF-8
+## (type.bytes.11). `utf8_step` reads `p + 16 + i`, so `p` is `d - 16`. Nothing is
+## allocated here; the caller reads its source again after allocating the string.
+fn bytes_str_chars(d int, n int) int
+    p := d - 16
+    mut i := 0
+    mut chars := 0
+    while i < n
+        # Eight ASCII bytes at a time.
+        while i + 8 <= n and load64(d + i).bit_and(-9187201950435737472) == 0
+            i += 8
+            chars += 8
+        if i >= n
+            break
+        if load8(d + i) < 128
+            i += 1
+            chars += 1
+            continue
+        k := utf8_step(p, i, n)
+        if k < 0
+            return -1
+        i += k
+        chars += 1
+    chars
+
+## `b[lo..hi].to_str()`, the bounds already checked: the address of a new string, or 0.
+fn bytes_str_slice(b str, lo int, hi int) str
+    n := hi - lo
+    chars := bytes_str_chars(str_addr(b) + 16 + lo, n)
+    if chars < 0
+        return str_at(0)
+    s := str_new(n, chars)
+    copy_bytes(s + 16, str_addr(b) + 16 + lo, n)
+    str_at(s)
+
+## `bytes.from_list(xs).to_str()` for a `List[u8]`.
+fn bytes_str_list(xs List[int]) str
+    n := load64(list_addr(xs))
+    chars := bytes_str_chars(load64(list_addr(xs) + 16), n)
+    if chars < 0
+        return str_at(0)
+    s := str_new(n, chars)
+    copy_bytes(s + 16, load64(list_addr(xs) + 16), n)
+    str_at(s)
