@@ -1,7 +1,7 @@
 ## `out.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, scale)` (type.bytes.65): the attention of `rows` query
 ## rows over a half-precision cache in blocks of 16 positions, in single precision with fused multiply-adds. One
 ## assembled kernel, `rt.vec_att32`, does the whole call on x86-64 (AVX2 and FMA) and on ARM64 (NEON); the AIL body of
-## `att32_def` is its definition, bit for bit, and runs where `hd` is not a multiple of 16 (or above 512).
+## `att32_def` is its definition, bit for bit, and runs where `hd` is not a multiple of 16 (or above 1024).
 ##
 ## Every number is an `f32` held in a `float` (`f32_round` after each operation), and the scratch keeps them packed as
 ## singles, so the kernels read and write the same words:
@@ -156,7 +156,7 @@ fn nn_attend_f16(
     tb := load64(blk + 144)
     storef32(tb + 32 * 16, scale)
     att32_splat(tb + 32 * 16, 4 * 8)
-    if hd % 16 == 0 and hd <= 512
+    if hd % 16 == 0 and hd <= 1024
         vec_att32(blk)
     else
         att32_def(blk)
