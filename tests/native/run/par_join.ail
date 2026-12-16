@@ -1,0 +1,51 @@
+# conc.par.22: workers spinning after a region join the next one without the queue. Regions of
+# 4 to 64 iterations run back to back, with tasks started between them (they take the queue
+# and wake sleepers while spinners count as joined) and regions run inside a task (a worker
+# starts those, and they are queued). Every sum is the one of the loop run in order.
+fn rows(xs List[float], n int) List[float]
+    mut out := List[float]()
+    for _ in 0..n
+        out.push(0.0)
+    par for k in 0..n
+        mut s := 0.0
+        for x in xs
+            s += x * (k + 1).to_float()
+        out[k] = s
+    out
+
+fn in_task(xs List[float], rounds int) float
+    mut t := 0.0
+    for r in 0..rounds
+        t += rows(xs, 4 + r % 9).sum()
+    t
+
+fn main() !
+    xs := [0.25 * (i % 13).to_float() for i in 0..600]
+    mut total := 0.0
+    for r in 0..3000
+        total += rows(xs, 4 + r % 61).sum()
+        if r % 500 == 7
+            a := spawn in_task(xs, 40)
+            b := spawn in_task(xs, 25)
+            total += rows(xs, 8).sum()
+            total += a.wait()? + b.wait()?
+    print(total)
+    mut check := 0.0
+    for r in 0..3000
+        n := 4 + r % 61
+        for k in 0..n
+            for x in xs
+                check += x * (k + 1).to_float()
+        if r % 500 == 7
+            for q in 0..40
+                for k in 0..4 + q % 9
+                    for x in xs
+                        check += x * (k + 1).to_float()
+            for q in 0..25
+                for k in 0..4 + q % 9
+                    for x in xs
+                        check += x * (k + 1).to_float()
+            for k in 0..8
+                for x in xs
+                    check += x * (k + 1).to_float()
+    print(total == check)

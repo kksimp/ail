@@ -1,4 +1,4 @@
-# 1590. `ys.rows_q6_k_sb`: Q6_K prompt blocks with one activation scale a super-block, the same bits everywhere
+# 1582. `ys.rows_q6_k_sb`: Q6_K prompt blocks with one activation scale a super-block, the same bits everywhere
 
 - **Status:** Accepted (experimental in 0.3)
 - **Date:** 2026-12-13

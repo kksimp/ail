@@ -10,7 +10,12 @@ use codegen
 
 ## The kernels this file assembles.
 pub fn is_dq_kernel(name str) bool
-    name == "rt.vec_dq4k" or name == "rt.vec_dq6k" or name == "rt.vec_dq80" or name == "rt.vec_tr16"
+    name == "rt.vec_dq4k"
+        or name == "rt.vec_dq6k"
+        or name == "rt.vec_dq80"
+        or name == "rt.vec_tr16"
+        or name == "rt.vec_dqh"
+        or name == "rt.vec_dqb"
 
 pub fn gen_dq_kernel(mut a Asm, name str)
     if name == "rt.vec_tr16"
@@ -28,6 +33,10 @@ pub fn gen_dq_kernel(mut a Asm, name str)
         dq6k_block(mut a)
         a.alu_ri("add", 0, 0, 210)
         a.alu_ri("add", 1, 1, 1024)
+    elif name == "rt.vec_dqh" or name == "rt.vec_dqb"
+        dqh_block(mut a, name == "rt.vec_dqb")
+        a.alu_ri("add", 0, 0, 32)
+        a.alu_ri("add", 1, 1, 64)
     else
         dq80_block(mut a)
         a.alu_ri("add", 0, 0, 34)
@@ -197,3 +206,18 @@ fn gen_tr16_kernel(mut a Asm)
         a.cmp_rr(13, 15)
         a.b_cond(1, top)
     a.ret()
+
+## One block of 16 half-precision (`brain`: bfloat16) numbers to singles, eight at a time: `fcvtl` and `fcvtl2`
+## (exact), or `shll` and `shll2` by 16 (a bfloat16 is the high half of its single), then the stores.
+fn dqh_block(mut a Asm, brain bool)
+    a.ldr_q(16, 0, 0)
+    a.ldr_q(17, 0, 16)
+    for h in 0..2
+        if brain
+            a.vshll16(18, 16 + h)
+            a.vshll16_hi(19, 16 + h)
+        else
+            a.vcvtl_h(18, 16 + h)
+            a.vcvtl2_h(19, 16 + h)
+        a.str_q(18, 1, 32 * h)
+        a.str_q(19, 1, 32 * h + 16)

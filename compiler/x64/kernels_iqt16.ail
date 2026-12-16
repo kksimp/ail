@@ -1,0 +1,195 @@
+## Rows a sixteen-token pass takes together (`riq_t16`): each super-block's 4 KiB of activations stays in L1 for them.
+IQT16_RB := 4
+
+## `rt.vec_riq{2,3}_*_t16` (definitions `riq2_tdef`, `riq3_tdef` with `g` 16) on x64: sixteen tokens' one plane
+## against `blk[16]` rows. The activations are made unsigned once (`iq3_bias16`). Rows go `IQT16_RB` at a time:
+## for each super-block, each row's eight blocks are made once into the tile at r11 (`iq3_tile16`), then two passes of
+## eight tokens take one `vpmaddubsw` a block a token (`iq3_dotb`), and the sixteen integer sums are kept at
+## r11 + 640 (64 bytes a super-block, `64 * nb` a row). After the block's super-blocks each row is folded as the
+## one-token kernel folds, from 0.0 and in super-block order (`acc + (d * f * v) * sx`, the same operands in the same
+## order, so the same bits), four tokens a packed double, and its sixteen sums stored in order at rbx.
+## Words at r11: 512 the tile's start sums, 544 the sums' cursor, 552 the block's first row, 560 a count, 568 the
+## block's rows, 576 their bytes, 584 the cursor's step back a super-block, 600 `64 * nb`.
+fn riq_t16(mut a Asm, iq2 bool, fmt int)
+    for r in [RBX, F12, F13, F14, F15]
+        a.push(r)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(F14, at(RDI, 16))
+    a.mov_rm(RBX, at(RDI, 40))
+    a.mov_rm(F15, at(RDI, 64))
+    if not iq2
+        a.mov_rm(R10, at(RDI, 72))
+    a.mov_rm(R11, at(RDI, 88))
+    iq3_bias16(mut a)
+    a.mov_rm(RAX, at(RDI, 24))
+    a.shift_ri("shl", RAX, 6)
+    a.mov_mr(at(R11, 600), RAX)
+    bs := if iq2 then 66 + 8 * fmt else [98, 110, 50, 56][fmt]
+    blk := a.label()
+    sb := a.label()
+    rw := a.label()
+    fl := a.label()
+    top := a.label()
+    a.bind(blk)
+    a.mov_ri(RAX, IQT16_RB)
+    a.alu_rr("cmp", F14, RAX)
+    a.cmov_rr(CC_L, RAX, F14)
+    a.mov_mr(at(R11, 568), RAX)
+    a.mov_rr(RDX, RAX)
+    a.mov_rm(R8, at(RDI, 56))
+    a.imul_rr(RDX, R8)
+    a.mov_mr(at(R11, 576), RDX)
+    a.mov_rr(RDX, RAX)
+    a.mov_rm(R8, at(R11, 600))
+    a.imul_rr(RDX, R8)
+    a.alu_ri("sub", RDX, 64)
+    a.mov_mr(at(R11, 584), RDX)
+    a.mov_mr(at(R11, 552), RSI)
+    a.mov_rr(RAX, R11)
+    a.alu_ri("add", RAX, 640)
+    a.mov_mr(at(R11, 544), RAX)
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(F13, at(RDI, 32))
+    a.mov_rm(F12, at(RDI, 24))
+    a.bind(sb)
+    a.mov_rm(RAX, at(R11, 568))
+    a.mov_mr(at(R11, 560), RAX)
+    a.bind(rw)
+    a.prefetch(at(RSI, 1024), 1)
+    for ib in 0..8
+        if iq2
+            iq2_block(mut a, fmt, ib)
+        else
+            iq3_block(mut a, fmt, ib)
+        iq3_tile16(mut a, ib)
+    for h in 0..2
+        for t in 0..8
+            a.vmovdqu_rm(1, 8 + t, at(R11, 512))
+        for ib in 0..8
+            a.vmovdqu_rm(1, 0, at(R11, 64 * ib))
+            a.vmovdqu_rm(1, 3, at(R11, 64 * ib + 32))
+            for t in 0..8
+                iq3_dotb(mut a, t, 256 * (8 * h + t) + 32 * ib)
+        iq2_tok_sums(mut a, 8)
+        a.mov_rm(RAX, at(R11, 544))
+        a.vmovdqu_mr(1, at(RAX, 32 * h), 0)
+    a.alu_rm("add", RAX, at(R11, 600))
+    a.mov_mr(at(R11, 544), RAX)
+    a.alu_rm("add", RSI, at(RDI, 56))
+    a.mov_rm(RAX, at(R11, 560))
+    a.alu_ri("sub", RAX, 1)
+    a.mov_mr(at(R11, 560), RAX)
+    a.jcc(CC_NE, rw)
+    a.alu_rm("sub", RSI, at(R11, 576))
+    a.alu_ri("add", RSI, bs)
+    a.mov_rm(RAX, at(R11, 544))
+    a.alu_rm("sub", RAX, at(R11, 584))
+    a.mov_mr(at(R11, 544), RAX)
+    a.alu_ri("add", RCX, 4096)
+    a.alu_ri("add", F13, 128)
+    a.alu_ri("sub", F12, 1)
+    a.jcc(CC_NE, sb)
+    # The block's rows folded one after the other; rsi walks each row's super-blocks, so it ends at the next block.
+    a.mov_rm(RAX, at(R11, 568))
+    a.mov_mr(at(R11, 560), RAX)
+    a.mov_rr(RAX, R11)
+    a.alu_ri("add", RAX, 640)
+    a.mov_mr(at(R11, 544), RAX)
+    a.mov_rm(RSI, at(R11, 552))
+    a.bind(fl)
+    a.mov_rm(RCX, at(R11, 544))
+    a.mov_rm(F13, at(RDI, 32))
+    a.mov_rm(F12, at(RDI, 24))
+    for q in 0..4
+        a.vpxor(1, 8 + q, 8 + q, 8 + q)
+    a.bind(top)
+    if not iq2 and fmt == 3
+        iq1m_d(mut a)
+    else
+        a.vcvtph2ps_rm(6, at(RSI, 0))
+    a.vcvtss2sd(6, 6, 6)
+    scale := if iq2 then 4593671619917905920 else [
+        4598175219545276416,
+        4607182418800017408,
+        4593671619917905920,
+        4593671619917905920,
+    ][fmt]
+    a.mov_ri(RDX, scale)
+    a.vmovq_xr(5, RDX)
+    a.vsd_rrr("fmul", 6, 6, 5)
+    a.vbroadcastsd(6, 6)
+    for q in 0..4
+        a.vmovdqu_rm(0, 4, at(RCX, 16 * q))
+        a.vcvtdq2pd_y(4, 4)
+        a.vpd256_rrr("fmul", 4, 6, 4)
+        a.vpd256_rrm("fmul", 4, 4, at(F13, 32 * q))
+        a.vpd256_rrr("fadd", 8 + q, 8 + q, 4)
+    a.alu_ri("add", RSI, bs)
+    a.alu_ri("add", RCX, 64)
+    a.alu_ri("add", F13, 128)
+    a.alu_ri("sub", F12, 1)
+    a.jcc(CC_NE, top)
+    for q in 0..4
+        a.vmovupd_mr(at(RBX, 32 * q), 8 + q)
+    a.alu_ri("add", RBX, 128)
+    a.mov_rm(RAX, at(R11, 544))
+    a.alu_rm("add", RAX, at(R11, 600))
+    a.mov_mr(at(R11, 544), RAX)
+    a.mov_rm(RAX, at(R11, 560))
+    a.alu_ri("sub", RAX, 1)
+    a.mov_mr(at(R11, 560), RAX)
+    a.jcc(CC_NE, fl)
+    a.alu_rm("sub", F14, at(R11, 568))
+    a.jcc(CC_NE, blk)
+    a.vzeroupper()
+    for r in [F15, F14, F13, F12, RBX]
+        a.pop(r)
+    a.ret()
+
+## The sixteen-token kernels' activations made unsigned once a call (`riq_t16`): the `16 * cols`
+## bytes at rdi[8] each XORed with 0x80 (`x + 128`), so `iq3_dotb` takes one `vpmaddubsw` with the signed weights
+## (|w| <= 62, so `2 * 255 * 62` fits a word). ymm4 and ymm7 scratch.
+fn iq3_bias16(mut a Asm)
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(RDX, at(RDI, 48))
+    a.shift_ri("shr", RDX, 1)
+    a.mov_ri(RAX, 2155905152)
+    a.vmovd_xr(7, RAX)
+    a.vpbroadcastd_r(1, 7, 7)
+    top := a.label()
+    a.bind(top)
+    a.vpxor_m(1, 4, 7, at(RCX, 0))
+    a.vmovdqu_mr(1, at(RCX, 0), 4)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+
+## Block `ib` of the sixteen-token tile (ymm0 its weights, ymm3 its scale words) stored at r11, and its share of the
+## row's `128 * sum(scale * w)` (what `x + 128` adds to the dot) gathered in ymm8 (ymm9 bytes of 1, ymm4 scratch).
+## After the eighth block, `-128` times that sum is stored at r11 + 512: each token's sums start from it, so
+## `iq3_dotb`'s sums are the signed dot's integers.
+fn iq3_tile16(mut a Asm, ib int)
+    a.vmovdqu_mr(1, at(R11, 64 * ib), 0)
+    a.vmovdqu_mr(1, at(R11, 64 * ib + 32), 3)
+    if ib == 0
+        a.vpcmpeqb(1, 9, 9, 9)
+        a.vpabsb_r(1, 9, 9)
+    a.vpmaddubsw(1, 4, 9, 0)
+    a.vpmaddwd(1, 4, 4, 3)
+    if ib == 0
+        a.vmovdqa_rr(1, 8, 4)
+    else
+        a.vpaddd(1, 8, 8, 4)
+    if ib == 7
+        a.vpslld_i(1, 8, 8, 7)
+        a.vpxor(1, 9, 9, 9)
+        a.vpsubd(1, 8, 9, 8)
+        a.vmovdqu_mr(1, at(R11, 512), 8)
+
+## Token `t`'s dot with the tile's block in ymm0 (weights) and ymm3 (scale words), its activations unsigned
+## (`iq3_bias16`) at `disp` from rcx, into ymm`8 + t`.
+fn iq3_dotb(mut a Asm, t int, disp int)
+    a.vmovdqu_rm(1, 4, at(RCX, disp))
+    a.vpmaddubsw(1, 5, 4, 0)
+    a.vpmaddwd(1, 5, 5, 3)
+    a.vpaddd(1, 8 + t, 8 + t, 5)

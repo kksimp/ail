@@ -10,7 +10,12 @@ use codegen
 
 ## The kernels this file assembles.
 pub fn is_dq_kernel(name str) bool
-    name == "rt.vec_dq4k" or name == "rt.vec_dq6k" or name == "rt.vec_dq80" or name == "rt.vec_tr16"
+    name == "rt.vec_dq4k"
+        or name == "rt.vec_dq6k"
+        or name == "rt.vec_dq80"
+        or name == "rt.vec_tr16"
+        or name == "rt.vec_dqh"
+        or name == "rt.vec_dqb"
 
 pub fn gen_dq_kernel(mut a Asm, name str)
     if name == "rt.vec_tr16"
@@ -30,6 +35,10 @@ pub fn gen_dq_kernel(mut a Asm, name str)
         dq6k_block(mut a)
         a.alu_ri("add", RDI, 210)
         a.alu_ri("add", RSI, 1024)
+    elif name == "rt.vec_dqh" or name == "rt.vec_dqb"
+        dqh_block(mut a, name == "rt.vec_dqb")
+        a.alu_ri("add", RDI, 32)
+        a.alu_ri("add", RSI, 64)
     else
         dq80_block(mut a)
         a.alu_ri("add", RDI, 34)
@@ -217,3 +226,14 @@ fn tr_row(base int, i int, disp int) Mem
 fn tr_shuf(mut a Asm, d int, x int, y int, imm int)
     a.vex256_rr(0, 1, 198, d, x, y)
     a.byte(imm)
+
+## One block of 16 half-precision (`brain`: bfloat16) numbers to singles, four at a time: `vcvtph2ps` (exact), or
+## `vpmovzxwd` and `vpslld` 16 (a bfloat16 is the high half of its single), then a 16-byte store.
+fn dqh_block(mut a Asm, brain bool)
+    for g in 0..4
+        if brain
+            a.vpmovzxwd_rm128(g, at(RDI, 8 * g))
+            a.vpslld_i128(g, g, 16)
+        else
+            a.vcvtph2ps_rm(g, at(RDI, 8 * g))
+        a.vmovups_mr128(at(RSI, 16 * g), g)
