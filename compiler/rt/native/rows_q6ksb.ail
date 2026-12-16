@@ -1,0 +1,183 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `ys.rows_q6_k_sb(w, xt, sx, nb, r0, r1)` (type.bytes.80): GGUF Q6_K rows against activations with one `i8` scale a
+## super-block of 256, as `rows_q4_k` takes them (one token's `256 * nb` bytes, or 4, 8 or 16 lanes of `block_i8`). Per
+## super-block the sixteen group sums `v` (exact, type.bytes.34) are joined with the group scales in integers,
+## `isum = sum(scale * v)` (exact, below 2^28 in magnitude), and the row's sum of each token gains `(d * sx) * isum` in
+## double, super-block after super-block from 0.0. That is `rows_q6_k_fast`'s definition (`rows_q6f_def`) with the order
+## and precision fixed, so the bits are the same on every target and for a token alone or in lanes. One float fold a
+## super-block, where `rows_q6_k` folds every group of 16. One token: `rt.vec_rows4q6f` on x86-64 (its double fold is the
+## definition's), `rows_q6f_def` elsewhere; lanes: `rt.vec_rq6s` (compiler/x64/kernels_rq6k.ail) on x86-64, its body
+## (`vec_rq6s`) elsewhere.
+
+## Why `rows_q6_k_sb` cannot run (`wn` the bytes of `w`): 0 for no reason, else the code of `rows_trap`.
+fn rows_q6sb_check(wn int, xt str, sx List[float], nb int, r0 int, r1 int) int
+    if nb < 1 or nb > 1048576
+        return 1
+    if r0 < 0 or r1 < r0 or r1 > 2147483647 or r1 * nb * 210 > wn
+        return 2
+    n := load64(str_addr(xt))
+    xk := 256 * nb
+    sn := load64(list_addr(sx))
+    if sn == 0 or sn % nb != 0
+        return 4
+    k := sn / nb
+    if (r1 - r0) * k > 134217728
+        return 6
+    if k == 1 and n == xk
+        return 0
+    if n != 4 * xk and n != 8 * xk and n != 16 * xk
+        return 3
+    if k > n / xk
+        return 11
+    0
+
+## Pushes the `k` floats of each row `r0..r1` of `w` (from byte `wo`) to `ys`, token the faster index.
+fn rows_q6sb(ys List[float], w str, wo int, xt str, sx List[float], nb int, span int)
+    r0 := span.shr(32)
+    r1 := span.bit_and(4294967295)
+    rows := r1 - r0
+    k := load64(list_addr(sx)) / nb
+    rows_room(ys, rows * k)
+    if rows == 0
+        return
+    wp := str_addr(w) + 16 + wo
+    if load64(str_addr(xt)) == 256 * nb
+        rows_q6sb_one(ys, wp, xt, sx, nb, r0, r1)
+        return
+    tw := load64(str_addr(xt)) / (256 * nb)
+    rows_q6sb_lanes(ys, wp, xt, load64(list_addr(sx) + 16), nb, k, tw, r0, r1)
+
+## True where the x86-64 kernels of this file run: x86-64 and not `AIL_ROWS4=0`.
+fn rows_q6sb_x64() bool
+    t := target()
+    (t == 0 or t == 3) and rows4_on()
+
+## One token: rows in fours by `rt.vec_rows4q6f` on x86-64 (double, the definition's bits) and by `rt.vec_rows4q6d` on ARM64
+## with `sdot` (that kernel's fold in double; `vec_rows4q6f` is single precision there), the rest by `rows_q6f_def`.
+fn rows_q6sb_one(ys List[float], wp int, xt str, sx List[float], nb int, r0 int, r1 int)
+    rows := r1 - r0
+    rb := 210 * nb
+    yq := list_addr(ys)
+    blk := alloc_raw(64, KIND_ATOMIC)
+    store64(blk, wp + r0 * rb)
+    store64(blk + 8, str_addr(xt) + 16)
+    store64(blk + 24, nb)
+    store64(blk + 32, load64(list_addr(sx) + 16))
+    store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
+    store64(blk + 48, rb)
+    mut done := 0
+    x64 := rows_q6sb_x64()
+    t := target()
+    if rows >= 4
+        and ((x64 and (dp_ok() or rows4_a2())) or ((t == 1 or t == 2) and rows4_on() and dp_ok()))
+        quads := rows / 4
+        store64(blk + 56, alloc_raw(256 * nb + 64, KIND_ATOMIC))
+        store64(blk + 16, quads)
+        if not x64
+            vec_rows4q6d(blk)
+        elif dp_z()
+            vec_rows4q6f_dz(blk)
+        elif dp_ok()
+            vec_rows4q6f(blk)
+        else
+            vec_rows4q6f_a2(blk)
+        done = 4 * quads
+    if done < rows
+        store64(blk, wp + (r0 + done) * rb)
+        store64(blk + 40, load64(yq + 16) + 8 * (load64(yq) + done))
+        store64(blk + 16, rows - done)
+        rows_q6f_def(blk)
+    store64(yq, load64(yq) + rows)
+
+## `blk[16]` groups of four rows as `rows_q6f_def` gives them (the words of `vec_rows4q6f`); assembled on ARM64
+## (compiler/a64/kernels_rows4q6f.ail).
+fn vec_rows4q6d(blk int)
+    rows := load64(blk + 16)
+    store64(blk + 16, 4 * rows)
+    rows_q6f_def(blk)
+    store64(blk + 16, rows)
+
+## The rows of a call of `vec_rq6s`: their `tw` sums stay in the first level of cache.
+RQ6S_ROWS := 32
+
+## `k` tokens in `tw` lanes (4, 8 or 16): rows `r0..r1` of `w` from `wp`, `(r1 - r0) * k` floats at the end of `ys` (room
+## made by the caller). `sx` (a list's data, `k` a super-block) is padded to `tw` when `k` is less.
+fn rows_q6sb_lanes(ys List[float], wp int, xt str, sx int, nb int, k int, tw int, r0 int, r1 int)
+    direct := k == tw
+    need := 64 + 8 * tw * nb + 8 * tw * RQ6S_ROWS
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    blk := base
+    pp := base + 64
+    sc := pp + 8 * tw * nb
+    store64(blk + 8, nb)
+    store64(blk + 24, str_addr(xt) + 16)
+    store64(blk + 32, sx)
+    store64(blk + 56, tw)
+    if not direct
+        rows_pad(sx, pp, nb, k, tw)
+        store64(blk + 32, pp)
+    x64 := rows_q6sb_x64()
+    yq := list_addr(ys)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + RQ6S_ROWS)
+        yo := load64(yq + 16) + 8 * load64(yq)
+        o := if direct then yo else sc
+        for i in 0..(b - a) * tw
+            storef(o + 8 * i, 0.0)
+        store64(blk, wp + 210 * nb * a)
+        store64(blk + 16, b - a)
+        store64(blk + 48, o)
+        if not x64
+            vec_rq6s(blk)
+        elif dp_z()
+            vec_rq6s_dz(blk)
+        elif dp_ok()
+            vec_rq6s(blk)
+        else
+            vec_rq6s_a2(blk)
+        if not direct
+            for r in 0..b - a
+                for j in 0..k
+                    storef(yo + 8 * (r * k + j), loadf(sc + 8 * (r * tw + j)))
+        store64(yq, load64(yq) + (b - a) * k)
+        a = b
+
+## The words of `blk`: 0 the weights of the chunk's first row, 8 `nb`, 16 the rows, 24 the activations (`block_i8` over
+## `tw` lanes), 32 `sx` (`tw` doubles a super-block, token `j` of super-block `h` at `8 * (h * tw + j)`), 48 the sums out
+## (`tw` doubles a row, added to), 56 `tw` (4, 8 or 16). Every one of the `tw` lanes is folded.
+fn vec_rq6s(blk int)
+    w := load64(blk)
+    nb := load64(blk + 8)
+    rows := load64(blk + 16)
+    x := load64(blk + 24)
+    sx := load64(blk + 32)
+    out := load64(blk + 48)
+    tw := load64(blk + 56)
+    v := alloc_raw(128, KIND_ATOMIC)
+    for b in 0..nb
+        for r in 0..rows
+            bp := w + 210 * nb * r + 210 * b
+            o := out + 8 * tw * r
+            for j in 0..tw
+                bk_block(3, bp, x, tw, j, 256 * b, v, 1)
+                mut isum := 0
+                for g in 0..16
+                    isum += bq_i8(bp + 192 + g) * load64(v + 8 * g)
+                storef(
+                    o + 8 * j,
+                    loadf(o + 8 * j)
+                        + rows_f16(bp + 208) * loadf(sx + 8 * (b * tw + j)) * isum.to_float(),
+                )
+
+## `vec_rq6s` with AVX512-VNNI (x86-64; the kernel is `vec_rq6s`'s with EVEX encodings).
+fn vec_rq6s_dz(blk int)
+    vec_rq6s(blk)
+
+## `vec_rq6s` on x86-64 with AVX2 and no VNNI (`rows4_a2`; the kernel's `novnni` form, the same sums and bits).
+fn vec_rq6s_a2(blk int)
+    vec_rq6s(blk)
