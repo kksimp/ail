@@ -34,7 +34,51 @@ MAP_KCACHE := 112
 
 ## The table object's size for key kind `kind`.
 fn map_bytes(kind int) int
-    if kind == 1 then MAP_BYTES_STR else MAP_BYTES
+    if kind == 1
+        return if map_lazy_cache() then MAP_BYTES + 8 else MAP_BYTES_STR
+    MAP_BYTES
+
+## Whether a `str`-keyed table keeps its key cache in a block of its own, `+112` pointing at it
+## (native.map.3): true in a runtime this compiler lowers, whose inline probes read the cache
+## through that pointer. A runtime an older seed lowers keeps the 32 words in the table object,
+## where the probes that seed writes into a program read them. The block is shared and zero
+## (the one `map_empty_init` makes) until a lookup first finds a key, so an empty table is a
+## 120-byte object that the inline allocation path serves.
+fn map_lazy_cache() bool
+    false
+
+## The first word of the key cache of table `m` (kind 1).
+fn map_cache_base(m int) int
+    if map_lazy_cache()
+        return load64(m + MAP_KCACHE)
+    m + MAP_KCACHE
+
+## `m` starts with no key cache entries: the shared zero block, or before that exists a block of its own.
+fn map_cache_init(m int)
+    if map_lazy_cache()
+        z := hs(HE_MAP)
+        store64(m + MAP_KCACHE, if z != 0 then z else map_alloc(256, 11))
+
+## Forget every cached entry (a rebuild, a clear, a copy): a block of the table's own is zeroed in place.
+fn map_cache_clear(m int)
+    if map_lazy_cache()
+        b := load64(m + MAP_KCACHE)
+        if b != hs(HE_MAP)
+            map_zero(b, 32)
+    else
+        map_zero(m + MAP_KCACHE, 32)
+
+## Cache entry `e` for key object `k` of `str`-keyed table `m`.
+fn map_cache_put(m int, k int, e int)
+    off := 8 * k.shr(5).bit_and(31)
+    if not map_lazy_cache()
+        store_wb_put(m + MAP_KCACHE + off, e)
+        return
+    mut b := load64(m + MAP_KCACHE)
+    if b == hs(HE_MAP)
+        b = map_alloc(256, 11)
+        store_wb_put(m + MAP_KCACHE, b)
+    store64(b + off, e)
 
 ## Word of the heap state block holding the shared block of an empty table
 ## (`HE_DATA` + 2, made by `map_empty_init`, kept by `gc_pin_empty`).
@@ -338,7 +382,7 @@ fn map_ents_kind(m int) int
 ## Fresh tables of capacity `ecap` (a power of two); `used` is not changed.
 fn map_tables(m int, ecap int)
     if load64(m + 32) == 1
-        map_zero(m + MAP_KCACHE, 32)
+        map_cache_clear(m)
     store64(m + 16, ecap)
     store64(m + 24, ecap * 2 - 1)
     mut bits := 0
@@ -355,18 +399,22 @@ fn map_tables(m int, ecap int)
 ## The shared block of an empty table: one index word, zero and never
 ## written (mem.layout.5). Made by `rt.init`.
 fn map_empty_init()
-    hset(HE_MAP, map_alloc(8, 11))
+    hset(HE_MAP, map_alloc(256, 11))
 
 ## No arrays yet (mem.layout.5): every probe reads slot 0 of the shared block,
 ## which is empty, and the first `map_append` makes tables of 8. Before
 ## `map_empty_init` has run, the table gets its arrays at once.
 fn map_lazy(m int)
+    if load64(m + 32) == 1
+        map_cache_clear(m)
+    map_lazy_arrays(m)
+
+## `map_lazy` for a table whose key cache is already empty (a table just made).
+fn map_lazy_arrays(m int)
     z := hs(HE_MAP)
     if z == 0
         map_tables(m, 8)
         return
-    if load64(m + 32) == 1
-        map_zero(m + MAP_KCACHE, 32)
     store64(m + 16, 0)
     store64(m + 24, 0)
     store64(m + 104, 63)
@@ -385,7 +433,9 @@ fn map_new(kind int, vmode int, vinfo int) int
     store64(m + 80, 0)
     store64(m + 88, 0)
     store64(m + 96, if kind == 1 or kind > 15 then 0 else map_hash_int(0))
-    map_lazy(m)
+    if kind == 1
+        map_cache_init(m)
+    map_lazy_arrays(m)
     m
 
 ## Whether keys of kind `kind` are plain words: `int`, `bool` and `char` keys, never pointers, so a
@@ -467,7 +517,7 @@ fn map_find(m int, k int) int
     if kind == 1
         # The key cache (ADR 0936), written out here so that the hit makes no
         # call once `map_find` is inlined into the caller.
-        e := load64(m + MAP_KCACHE + 8 * k.shr(5).bit_and(31))
+        e := load64(map_cache_base(m) + 8 * k.shr(5).bit_and(31))
         if e != 0 and load64(e + 8) == k
             store_wb_put(m + 72, k)
             store_wb_put(m + 80, e)
@@ -491,7 +541,7 @@ fn map_find(m int, k int) int
 ## object alive, so no other string can have its address, and strings never
 ## change. A removal clears the entry's key; a rebuild or copy clears the cache.
 fn map_kslot(m int, k int) int
-    m + MAP_KCACHE + 8 * k.shr(5).bit_and(31)
+    map_cache_base(m) + 8 * k.shr(5).bit_and(31)
 
 ## The probe of `map_find`, apart from the hash so that only `m` and `k` live
 ## across the hash call. A hit in the first slot, the usual case, makes no
@@ -509,7 +559,7 @@ fn map_probe(m int, k int, h int) int
         store_wb_put(m + 72, k)
         store_wb_put(m + 80, e)
         if load64(m + 32) == 1
-            store_wb_put(m + MAP_KCACHE + 8 * k.shr(5).bit_and(31), e)
+            map_cache_put(m, k, e)
         return e
     map_probe_from(m, k, h, j)
 
@@ -519,7 +569,7 @@ fn map_found(m int, k int, e int)
     store_wb_put(m + 72, k)
     store_wb_put(m + 80, e)
     if load64(m + 32) == 1
-        store_wb_put(map_kslot(m, k), e)
+        map_cache_put(m, k, e)
 
 ## The hash of `k`, a key a probe has just missed: kept from that probe
 ## (ADR 0936), else computed. The table holds `misskey`, so the object stays
@@ -683,7 +733,7 @@ fn map_clear(m int)
     if ecap == 0
         return
     if load64(m + 32) == 1
-        map_zero(m + MAP_KCACHE, 32)
+        map_cache_clear(m)
     # The `used` entries' keys and values go (ADR 1541); `used` was read
     # before it was cleared above.
     store_wb_words(load64(m + 40), used * 3)
@@ -741,8 +791,12 @@ fn map_copy(m int) int
     n := map_alloc(obj, 7)
     copy_bytes(n, m, obj)
     store64(n + 80, 0)
-    if obj == MAP_BYTES_STR
-        map_zero(n + MAP_KCACHE, 32)
+    if load64(m + 32) == 1
+        if map_lazy_cache()
+            store64(n + MAP_KCACHE, 0)
+            map_cache_init(n)
+        else
+            map_zero(n + MAP_KCACHE, 32)
     # A table with no arrays shares the empty block (mem.layout.5).
     if load64(m + 16) == 0
         return n

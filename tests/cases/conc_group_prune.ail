@@ -1,0 +1,27 @@
+# conc.task.8, conc.cancel.3: a `TaskGroup()` that many finished tasks pass
+# through drops them (a server adds each connection to one), and its parent's
+# list of children drops them too. The task still running is kept by both: the
+# group waits for it and a cancel reaches it.
+
+## Runs until it is cancelled: nothing is ever sent on `ch`.
+fn blocker(ch Channel[int], stopped Atomic[int])
+    mut got := 0
+    for v in ch
+        got += v
+    stopped.add(1 + got)
+
+fn quick(n Atomic[int])
+    n.add(1)
+
+fn main()
+    ran := Atomic(0)
+    stopped := Atomic(0)
+    ch := Channel[int](1)
+    g := TaskGroup()
+    g.add(spawn blocker(ch, stopped))
+    for _ in 0..5000
+        g.add(spawn quick(ran))
+    g.cancel()
+    g.wait_all() else return
+    print(ran.load())
+    print(stopped.load())
