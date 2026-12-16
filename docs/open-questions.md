@@ -8,7 +8,7 @@ and its entry here is replaced by a link.
 
 IDs (`OQ-NNN`) are never reused.
 
-State on 2026-11-20: 84 entries, 23 open and 61 resolved. Resolved entries stay
+State on 2026-12-16: 21 entries resolved by ADR 1587; see the entries without a "Resolved" line for what is open. Resolved entries stay
 here for history; each links the ADR that settled it. Open ones are live design
 work, and new ones are welcome as issues (the proposal template has the same shape).
 
@@ -30,6 +30,8 @@ work, and new ones are welcome as issues (the proposal template has the same sha
 **Resolved** by [ADR 0031](decisions/0031-hosts-and-cross-compilation.md).
 
 ## OQ-006 — Spec chapter outline
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 Approve, reorder, or replace the provisional chapter list in
 [spec/README.md](spec/README.md). *Recommendation:* approve it as a starting
 point. Chapters can be added later without renumbering existing rule IDs.
@@ -85,6 +87,8 @@ point. Chapters can be added later without renumbering existing rule IDs.
 **Resolved** by [ADR 0032](decisions/0032-keep-rust-interpreter-as-oracle.md).
 
 ## OQ-023 — Backend-ready core subset
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 [ADR 0022](decisions/0022-staged-self-hosting.md) requires the language features
 the backend uses to stabilise early. Which features make up the "core
 subset"? To be decided once the type system and syntax are drafted.
@@ -105,6 +109,8 @@ subset"? To be decided once the type system and syntax are drafted.
 **Resolved** by [ADR 0084](decisions/0084-no-shadowing-module-names.md).
 
 ## OQ-029 — Error and absence handling forms
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 **Partly resolved:** fallbacks and early exit ([ADR 0049](decisions/0049-else-for-fallback-and-early-exit.md)),
 context ([ADR 0050](decisions/0050-error-return-traces.md)), `?` on optionals
 ([ADR 0051](decisions/0051-no-implicit-optional-to-error.md)), and handling
@@ -120,6 +126,8 @@ member types and their variants).
 measurement is then rerun.
 
 ## OQ-030 — What is an error type?
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 **Partly resolved:** error types are declared with `error`
 ([ADR 0120](decisions/0120-error-keyword.md)). Unions, propagation and
 recursion are covered by [ADR 0122](decisions/0122-error-unions-and-reports.md).
@@ -145,6 +153,8 @@ and inference through generic functions.
 **Resolved** by [ADR 0082](decisions/0082-method-placement-coherence.md).
 
 ## OQ-037 — Associated types vs. trait type parameters
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 Should traits declare associated types (`type Item` inside `trait Iterator`;
 one per implementing type), take type parameters (`trait Iterator[Item]`), or
 both, as in Rust (`From[T]` vs. `Iterator`)? To be decided with collections
@@ -197,6 +207,8 @@ questions. They will be opened topic by topic during Stage 1.
 **Resolved** by [ADR 0383](decisions/0383-no-package-registry.md) (no registry; git URLs with tags as versions).
 
 ## OQ-050 — Unique values in generic code, sets and traits
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 **Partly resolved:** `move self` receivers by
 [ADR 0317](decisions/0317-move-self-receivers.md); lists and maps of unique
 values by [ADR 0318](decisions/0318-unique-values-in-lists-and-maps.md) and
@@ -212,6 +224,8 @@ library's resource types (files, sockets). *Owner: AI under ADR 0076, with
 the standard-library resource types.*
 
 ## OQ-060 — Loop invariants and static proof for contracts
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 Items (1) `old(x)`, (2) inherited trait contracts and (3) type invariants are
 **resolved** by [ADR 0303](decisions/0303-contract-old.md),
 [ADR 0304](decisions/0304-trait-contract-inheritance.md) and
@@ -238,6 +252,8 @@ a message after each variant or the struct's name).
 **Resolved** by [ADR 0381](decisions/0381-driver-compilers-are-platform.md) (yes: the driver's compiler is platform; AIL generates the device program itself).
 
 ## OQ-091 — Field attributes for derive generators
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 A `ToJson` derive (ADR 0227) wants per-field options (`@json("user_id")`,
 skip a field). Today an unknown attribute is an error (`test.attr.1`), and
 `FieldInfo` (ADR 0229) has no attributes. Options: (a) a trait declares the
@@ -252,6 +268,8 @@ member names, which `examples/` needs; still open until a program needs a
 rename, with (a) recommended.
 
 ## OQ-092 — Type information in constants and compile-time assertions
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 `TypeInfo` reaches only derive generators (`refl.info.2`). A compile-time
 check such as "every variant of `Cmd` has a help line" needs it in a
 constant. Options: (a) a prelude `type_info[T]()` callable only in
@@ -263,6 +281,8 @@ compile time (rejected in ADR 0225 and ADR 0229). *Owner: AI under ADR 0076.*
 program needs it in a constant yet, so this stays open with (a) recommended.
 
 ## OQ-093 — Generating items other than an impl body
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 Generated code is limited to the methods of the deriving `impl` and
 associated functions of its type (`ct.gen.1`, ADR 0307). Bindings generated from a schema, or a type per table, would
 need generators that add types or functions to a module. Options: (a) defer
@@ -274,6 +294,8 @@ appear in `ail api --expanded` like derives. *Owner: AI under ADR 0076.*
 **Resolved** by [ADR 0877](decisions/0877-no-downcast-of-any-trait.md) (option a: no downcast; an enum is the checked way).
 
 ## OQ-095 — Compile-time evaluation limits
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 `ct.eval.3` sets 100,000,000 steps and 1 GiB per constant or derive.
 Options: (a) keep these and let a package manifest raise the step limit
 (recommended: a constant that needs more is rare, and the limit is
@@ -341,6 +363,8 @@ Recommendation: **b.** One language in the tooling (the AI-first goal), a
 real on-ramp for Python developers, and no second syntax to keep in step
 with every rule. Decide after milestone 8; see the roadmap.
 ## OQ-120 — Must a unique value be consumed, or does scope-end cleanup suffice?
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 Lane 125 (streaming processes) kills a child process left running when the
 program ends (`std.proc.7`). A general rule that a unique value MUST be
 consumed (waited, closed, or moved) before its scope ends would replace that
@@ -364,6 +388,8 @@ the locals they name (`type.fn.4`-`5`), so a handler is `|req| reply(req, store)
 with shared state in a captured `ref`.
 
 ## OQ-122 — What `t[i][j]` on a one-dimensional tensor means
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 
 `std.tensor.15` gives `t[i]` the tensor of the rows after the first, so a
 one-dimensional `t[i]` is a tensor with no axes (ADR 0328). The checker
@@ -376,6 +402,8 @@ the spec's shape rule stays true and an agent gets a diagnostic at the second
 index. The decision belongs to the designer, because it changes a spec rule
 (std.tensor.15). The corpus omits the program until then (ADR 0647).
 ## OQ-123 — Compare `bytes` with `str` directly?
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 Round 4 ([measurements](design/program-measurements-agent-r4.md)) found
 `gz_check` and `frames` comparing a file's bytes with its text through
 `to_bytes()`, `text()` and `len()`. Options: (a) keep `==` between `bytes`
@@ -390,6 +418,8 @@ integrator with a measurement, not by this lane.
 Resolved by [ADR 0791](decisions/0791-tuples.md): full tuples.
 
 ## OQ-135 — Spec rules that need a tool the bootstrap doesn't have (lane 238)
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 
 Lane 238 implemented the rules of the lane 223 and lane 225 lists that a checker or interpreter change could carry (own.ref.2, trait.op.2, ct.const.4, err.type.3, ct.eval.3's step limit, ADRs 0741–0743). Six remain, each because the rule names something that doesn't exist yet. The spec is unchanged.
 
@@ -402,6 +432,8 @@ Lane 238 implemented the rules of the lane 223 and lane 225 lists that a checker
 | `plat.isa.3` | A native start-up check of the CPU level needs the code generator's entry sequence (`compiler/mir/lower.ail`, the merge queue's critical path) or a start-up stub in the object writers. | (a) a stub in `compiler/obj/` that runs `cpuid` before `main`, x86-64 only (ARM64's baseline is checked by the OS); (b) wait for the queue to empty | (a) after the queue empties, so it lands without conflicts. |
 
 ## OQ-136 — A typed buffer for `mem.alloc` and C strings (day-3 brief)
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 
 Raw FFI code is the most expensive shape in the corpus. In `ffi_buffers`, each
 buffer is an `extern` declaration, a `mem.alloc`/`free` pair, an `unsafe`
@@ -430,6 +462,8 @@ card. Both options change the card, so the designer should decide the
 ownership rule for **b** (release at scope end versus an explicit `free`).
 
 ## OQ-137 — Free-form inline assembly in `driver` packages
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 
 [ADR 0820](decisions/0820-driver-level-unsafe.md) gives `unsafe driver`
 packages CPU intrinsics (`hw.x64.*`, `hw.a64.*`) but no free-form assembly.
@@ -450,6 +484,8 @@ sequence that intrinsics can't express. Measure tokens on a real driver before
 adding anything to the card.
 
 ## OQ-138 — An LLM runner written in AIL (Kaleb's idea, 2026-10-22)
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 
 Run a language model's inference in AIL itself. Not for now: it follows two
 milestones, a faster `matmul` (it was 2.0x C in instructions when this was written, from layout and register spills) and a GPU path
@@ -472,6 +508,8 @@ Recommendation: **a**, as a small tool in `tools/` once `matmul` is within
 exists. Measure with `tools/perfbench` (tokens per second against a C twin).
 
 ## OQ-139 — Copy-on-write or last-use moves for whole-value copies (day-4 profile)
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 
 Value semantics make the native compiler copy a `Func`, `Block` or `Module`
 whenever a pass binds one to a new name or takes it as a value argument.
@@ -499,6 +537,8 @@ programs too. Do **c** only if measurement shows shared-then-read lists
 dominating. Measure with callgrind on stage 1 and `tools/perfbench`.
 
 ## OQ-140 — Computed values for `@observe` (ADR 0884)
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 
 `@observe` marks a struct field (ADR 0879, ADR 0884), so an agent can read what
 the program stores but not what it computes (a cart total from its lines, a
@@ -552,6 +592,8 @@ tools (not `--strict`; skipped on Windows), after the `fix` golden drifted to 91
 **Decision needed from:** AI (delegated, ADR 0076).
 
 ## OQ-144 — Methods on distinct types (ADR 1103)
+**Resolved 2026-12-16** by [ADR 1587](decisions/1587-open-questions-closed-2026-12-16.md); the text below records the options considered.
+
 
 `type UserId = int` (type.distinct.1-7) has no methods or `impl`s of its own in 0.1.0 and 0.2
 (type.distinct.6): native code erases it to its base before lowering, so two distinct
