@@ -81,8 +81,9 @@ fn gc_par_work()
         st := sys_mmap(8 * GCP_LCAP)
         if st < 0
             fail(1, 0, 0)
-        store64(c, st)
-        store64(c + 8, GCP_LCAP)
+        # The mark loop's ring comes first (`GCM_RING_WORDS`, gc.ail).
+        store64(c, st + 8 * GCM_RING_WORDS)
+        store64(c + 8, GCP_LCAP - GCM_RING_WORDS)
     store64(c + 16, 0)
     while true
         gcp_lock(m)
@@ -205,8 +206,8 @@ fn gc_par_cut_roots()
     for i in 0..n
         e := load64(g) + 8 * i
         bs := load64(e)
-        hd := load64(bs)
-        if bs.bit_and(1) == 0 and hd >= GCP_LONG_HD and hd.bit_and(255) != KIND_LIST
+        hd := load64(bs.bit_and(-4))
+        if bs.bit_and(3) == 0 and hd >= GCP_LONG_HD and hd.bit_and(255) != KIND_LIST
             p := bs + 8
             end := p + hd.shr(16) / 8 * 8
             k := (end - p) / GCP_CHUNK
