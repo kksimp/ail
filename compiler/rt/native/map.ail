@@ -388,6 +388,73 @@ fn map_new(kind int, vmode int, vinfo int) int
     map_lazy(m)
     m
 
+## Whether keys of kind `kind` are plain words: `int`, `bool` and `char` keys, never pointers, so a
+## lookup hashes the key itself and the memo words need no store barrier (native.map.2).
+fn map_word_kind(kind int) bool
+    kind != 1 and kind <= 15
+
+## `map_find` for a word key `k`: one loop over the index, no call. A miss keeps the key and its
+## hash for the insert that follows (ADR 0936), a hit is remembered as the last key found.
+fn map_find_word(m int, k int) int
+    h := map_hash_int(k)
+    idx := load64(m + 48)
+    ents := load64(m + 40)
+    mask := load64(m + 24)
+    mut j := h.shr(load64(m + 104))
+    while true
+        s := load64(idx + 8 * j)
+        if s == 0
+            store64(m + 88, k)
+            store64(m + 96, h)
+            return 0
+        e := ents + 24 * (s - 1)
+        if load64(e) == h and load64(e + 8) == k
+            store64(m + 72, k)
+            store64(m + 80, e)
+            return e
+        j = (j + 1).bit_and(mask)
+    0
+
+## `m[k] = v` and `s.add(k)` for a word key `k`: the entry of `k` when it is there (its value
+## untouched), else 0 after adding a new entry of `v`. One hash, one probe, and the empty slot the
+## probe ended at is the new entry's index slot.
+fn map_ins_word(m int, k int, v int) int
+    h := map_hash_int(k)
+    mut idx := load64(m + 48)
+    ents := load64(m + 40)
+    mask := load64(m + 24)
+    mut j := h.shr(load64(m + 104))
+    while true
+        s := load64(idx + 8 * j)
+        if s == 0
+            break
+        e := ents + 24 * (s - 1)
+        if load64(e) == h and load64(e + 8) == k
+            store64(m + 72, k)
+            store64(m + 80, e)
+            return e
+        j = (j + 1).bit_and(mask)
+    mut used := load64(m + 8)
+    if used == load64(m + 16)
+        # No room: the rebuilt index has no dead slots, so the key's slot is the first empty one.
+        map_rebuild(m)
+        used = load64(m + 8)
+        idx = load64(m + 48)
+        j = h.shr(load64(m + 104))
+        mask2 := load64(m + 24)
+        while load64(idx + 8 * j) != 0
+            j = (j + 1).bit_and(mask2)
+    e := load64(m + 40) + 24 * used
+    store64(e, h)
+    store64(e + 8, k)
+    store64(e + 16, v)
+    store64(idx + 8 * j, used + 1)
+    store64(m + 8, used + 1)
+    store64(m, load64(m) + 1)
+    store64(m + 72, k)
+    store64(m + 80, e)
+    0
+
 ## `get` then assignment on one key is the common pattern: the entry of the
 ## last key found or added is remembered, so the second lookup skips the
 ## hash and the probe. A rebuild or a removal forgets it.
@@ -395,6 +462,8 @@ fn map_find(m int, k int) int
     if load64(m + 80) != 0 and load64(m + 72) == k
         return load64(m + 80)
     kind := load64(m + 32)
+    if map_word_kind(kind)
+        return map_find_word(m, k)
     if kind == 1
         # The key cache (ADR 0936), written out here so that the hit makes no
         # call once `map_find` is inlined into the caller.
@@ -542,6 +611,13 @@ fn map_set(m int, k int, v int)
             store_wb_at(c + 16)
         store64(c + 16, v)
         return
+    if map_word_kind(load64(m + 32))
+        w := map_ins_word(m, k, v)
+        if w != 0
+            if store_wb_on()
+                store_wb_at(w + 16)
+            store64(w + 16, v)
+        return
     e := map_find_after_miss(m, k)
     if e != 0
         if store_wb_on()
@@ -561,6 +637,8 @@ fn map_find_after_miss(m int, k int) int
 
 ## `s.add(x)`: whether `x` was new.
 fn map_add(m int, k int) bool
+    if map_word_kind(load64(m + 32))
+        return map_ins_word(m, k, 0) == 0
     if map_find_after_miss(m, k) != 0
         return false
     map_append(m, map_hash_missed(m, k), k, 0)
