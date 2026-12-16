@@ -43,8 +43,10 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_blk_u4i8_8"
         or name == "rt.vec_blk_u4i8_16"
         or name == "rt.vec_exp"
+        or is_silu_kernel(name)
         or name == "rt.fill"
         or is_aes_kernel(name)
+        or is_x5_kernel(name)
         or is_sha_kernel(name)
         or is_q40_kernel(name)
         or is_qmoe_kernel(name)
@@ -76,6 +78,7 @@ pub fn is_kernel(name str) bool
         or is_pack_kernel(name)
         or is_fold32_kernel(name)
         or is_att32_kernel(name)
+        or is_s32_kernel(name)
         or is_mq6k_kernel(name)
         or is_kq_kernel(name)
         or is_mq40_kernel(name)
@@ -144,6 +147,7 @@ fn dz_base(name str) str
         "rt.vec_rq8n_dz" => "rt.vec_rq8n"
         "rt.vec_rq8x_dz" => "rt.vec_rq8x"
         "rt.vec_rq8xk_dz" => "rt.vec_rq8xk"
+        "rt.vec_rq6s_dz" => "rt.vec_rq6s"
         "rt.vec_rq4k_dz" => "rt.vec_rq4k"
         "rt.vec_rq5k_dz" => "rt.vec_rq5k"
         "rt.vec_rows4q6f_dz" => "rt.vec_rows4q6f"
@@ -206,12 +210,14 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_blk_u4i8_8" => kernel_blk_u4i8(mut a, 8)
         "rt.vec_blk_u4i8_16" => kernel_blk_u4i8(mut a, 16)
         "rt.vec_exp" => kernel_exp(mut a)
+        "rt.vec_silux" => gen_silu_kernel(mut a, kn)
         "rt.fill" => kernel_fill(mut a)
         "rt.aes_hw_ok" | "rt.aes_hw_blocks" | "rt.aes_hw_ghash" | "rt.aes_hw_sub" => gen_aes_kernel(
             mut a,
             kn,
         )
         "rt.sha_hw_ok" | "rt.sha_hw_blocks" => gen_sha_kernel(mut a, kn)
+        "rt.x5_mul" | "rt.x5_sq" => gen_x5_kernel(mut a, kn)
         "rt.vec_q40" => gen_q40_kernel(mut a, kn)
         "rt.vec_q50" | "rt.vec_qmx" => gen_qmoe_kernel(mut a, kn)
         "rt.vec_qnl" | "rt.vec_qxs" => gen_iq4_kernel(mut a, kn)
@@ -238,6 +244,8 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         )
         "rt.vec_fold_f32" => gen_fold32_kernel(mut a)
         "rt.vec_att32" => gen_att32_kernel(mut a)
+        "rt.vec_s32x4" => gen_s32_kernel(mut a)
+        "rt.vec_s32h" => gen_s32h_kernel(mut a)
         "rt.vec_mq6k" | "rt.vec_mq6k_dp" | "rt.vec_mq6kj_dp" => gen_mq6k_kernel(mut a, kn)
         "rt.vec_q3k" | "rt.vec_mq3k" | "rt.vec_q5k" | "rt.vec_mq5k" | "rt.vec_q2k" | "rt.vec_mq2k" | "rt.vec_mq3k_dp" | "rt.vec_mq5k_dp" | "rt.vec_mq2k_dp" => gen_kq_kernel(
             mut a,
@@ -284,7 +292,7 @@ pub fn gen_kernel(mut img codegen.Image, name str)
             elif is_rq80_kernel(kn)
                 gen_rq80_kernel(mut a, kn)
             elif is_rq6k_kernel(kn)
-                gen_rq6k_kernel(mut a)
+                gen_rq6k_kernel(mut a, kn)
             elif is_rq3k_kernel(kn)
                 gen_rq3k_kernel(mut a)
             elif is_rq2k_kernel(kn)
@@ -1530,6 +1538,24 @@ fn kernel_exp(mut a Asm)
     a.jcc(CC_E, cont)
     a.jmp(end)
     a.bind(cont)
+    exp_quad(mut a)
+    a.vmovupd_mr(at(RDI, 0), 3)
+    a.alu_ri("add", RDI, 32)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("add", RCX, 4)
+    a.alu_ri("sub", RDX, 4)
+    a.jmp(loop)
+    a.bind(end)
+    a.mov_rr(RAX, RCX)
+    a.vmovups_rm128(6, at(RSP, 576))
+    a.vmovups_rm128(7, at(RSP, 592))
+    a.alu_ri("add", RSP, 608)
+    a.vzeroupper()
+    a.ret()
+
+## `exp` of the four doubles of ymm0 (all in `|x| < 700`, ymm1 their absolute values) into ymm3, the operations of
+## `rt.vec_exp` (`float_exp` step for step); ymm0 is kept, ymm1, ymm2 and ymm4 to ymm7 are scratch, the constants at `vx`.
+pub fn exp_quad(mut a Asm)
     # s1 = x > 0 ? 1 : -1 (ymm5); ymm2 = the mask x > 0.
     a.vpd_rrr(87, 3, 3, 3)
     a.vcmppd_rrr(2, 0, 3, 30)
@@ -1585,19 +1611,6 @@ fn kernel_exp(mut a Asm)
     a.vcmppd_rrm(3, 1, vx(VX_TINY), 17)
     a.vpd256_rrm("fadd", 5, 0, vx(VX_ONE))
     a.vblendvpd(3, 2, 5, 3)
-    a.vmovupd_mr(at(RDI, 0), 3)
-    a.alu_ri("add", RDI, 32)
-    a.alu_ri("add", RSI, 32)
-    a.alu_ri("add", RCX, 4)
-    a.alu_ri("sub", RDX, 4)
-    a.jmp(loop)
-    a.bind(end)
-    a.mov_rr(RAX, RCX)
-    a.vmovups_rm128(6, at(RSP, 576))
-    a.vmovups_rm128(7, at(RSP, 592))
-    a.alu_ri("add", RSP, 608)
-    a.vzeroupper()
-    a.ret()
 
 ## `rt.vec_escape(cr, out, n, max, keep; ci, thr)` (native.vec.2): escape counts
 ## of `z <- z * z + c`, eight points a pass in two independent groups of four
