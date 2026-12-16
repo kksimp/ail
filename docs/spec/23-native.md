@@ -1506,6 +1506,27 @@ fn main()
     print(counts.contains(3))
 ```
 
+**native.map.2** — A `Map` or `Set` whose keys are `int`, a sized integer, `bool` or `char`
+and whose values (a set has none) are one of those or `float` keeps its entries in a
+block the collector does not read, since no word in it can be a pointer. For a key of
+those types, `m[k] = v`, `s.add(k)` and a runtime lookup hash the key once, probe the
+index in one loop and, for a new key, append the entry at the empty slot the probe ended
+at, with no call between. Results, iteration order (type.map.1), copies and traps are
+those of every other table. *(ADR 1578)*
+
+```ail rules=native.map.2
+fn main()
+    mut m := Map[int, int]()
+    mut s := Set[char]()
+    for i in 0..1000
+        m[i * 7 % 101] = i
+        s.add(char.from_code(97 + i % 5) else 'a')
+    m.remove(0)
+    copy := m
+    m[1000] = 1
+    print("{m.len()} {copy.len()} {s.len()} {m.contains(1000)} {copy.contains(1000)}")
+```
+
 **native.flat.1** — A `List[S]` keeps its elements in place, not as one
 object each, when `S` is a struct of one to 16 fields that are each an
 `int`, `float`, `bool` or `char`, and every use of a `List[S]` in the program
