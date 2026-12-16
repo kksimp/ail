@@ -1,0 +1,87 @@
+## `sc.scores_bf16(q, qb, rep, kc, kb, step, hd, n, scale)` (type.bytes.38): `scores_f16` with the keys bfloat16
+## numbers, number `t` of head `j` being `q[qb + j * hd..][..hd].dot_bf16_le(kc[kb + t * step..][..2 * hd]) * scale`
+## (type.bytes.64), the same bits as that expression. Two heads at a time widen each key once (`vec_dot16bx2`); one
+## head takes the keys two at a time (`vec_dots16b`). The check is `nn_scores_check`, as for `scores_f16`.
+fn nn_scores_bf16(
+    sc List[int],
+    q List[int],
+    qb int,
+    rep int,
+    kc int,
+    kb int,
+    step int,
+    hd int,
+    n int,
+    scale float,
+)
+    list_room(sc, rep * n, 8)
+    p := list_addr(sc)
+    len := load64(p)
+    d := load64(p + 16)
+    qd := load64(list_addr(q) + 16) + 8 * qb
+    kd := kc + kb
+    both := alloc(16, KIND_ATOMIC)
+    mut j := 0
+    while j + 2 <= rep
+        a := qd + 8 * j * hd
+        b := qd + 8 * (j + 1) * hd
+        oa := d + 8 * (len + j * n)
+        ob := d + 8 * (len + (j + 1) * n)
+        for t in 0..n
+            nn_bf16_dot2(a, b, kd + t * step, hd, both)
+            storef(oa + 8 * t, loadf(both) * scale)
+            storef(ob + 8 * t, loadf(both + 8) * scale)
+        j += 2
+    if j < rep
+        mut t0 := 0
+        o := d + 8 * (len + j * n)
+        if hd % 16 == 0 and n >= 2
+            t0 = n / 2 * 2
+            vec_dots16b(qd + 8 * j * hd, kd, step, hd, t0, o)
+            for t in 0..t0
+                storef(o + 8 * t, loadf(o + 8 * t) * scale)
+        for t in t0..n
+            storef(o + 8 * t, nn_bf16_dot1(qd + 8 * j * hd, kd + t * step, hd) * scale)
+    store64(p, len + rep * n)
+
+## The sum of the products of the `n` doubles at `p` and the `n` bfloat16 numbers at `q`, as `dot_bf16_le` makes it.
+fn nn_bf16_dot1(p int, q int, n int) float
+    body := n / 16 * 16
+    mut acc := 0.0
+    if body > 0
+        acc = vec_dot16b(p, q, body)
+    for i in body..n
+        h := load8(q + 2 * i) + load8(q + 2 * i + 1) * 256
+        acc = acc + loadf(p + 8 * i) * bytes_conv_bf16_bits(h)
+    acc
+
+## `nn_bf16_dot1` of `p` and of `r` against the numbers at `q`, stored at `out` and `out + 8`.
+fn nn_bf16_dot2(p int, r int, q int, n int, out int)
+    body := n / 16 * 16
+    mut a := 0.0
+    mut b := 0.0
+    if body > 0
+        vec_dot16bx2(p, q, r, body, out)
+        a = loadf(out)
+        b = loadf(out + 8)
+    for i in body..n
+        h := load8(q + 2 * i) + load8(q + 2 * i + 1) * 256
+        x := bytes_conv_bf16_bits(h)
+        a = a + loadf(p + 8 * i) * x
+        b = b + loadf(r + 8 * i) * x
+    storef(out, a)
+    storef(out + 8, b)
+
+## `rt.vec_dot16b` of the doubles at `p` and at `r` with the `n` (a multiple of 16, not 0) bfloat16 numbers at `q`, the
+## sums stored at `out` and `out + 8` (an assembled kernel on x86-64 and ARM64, which widens each block once for both;
+## this body is its definition).
+fn vec_dot16bx2(p int, q int, r int, n int, out int)
+    storef(out, vec_dot16b(p, q, n))
+    storef(out + 8, vec_dot16b(r, q, n))
+
+## `rt.vec_dot16b` of the `n` (a multiple of 16, not 0) doubles at `p` with each of `rows` (a multiple of 2, not 0) rows
+## of `n` bfloat16 numbers from `q`, `step` bytes apart, stored at `out` (an assembled kernel on x86-64 and ARM64, which
+## sums two rows at a time; this body is its definition).
+fn vec_dots16b(p int, q int, step int, n int, rows int, out int)
+    for r in 0..rows
+        storef(out + 8 * r, vec_dot16b(p, q + r * step, n))

@@ -52,6 +52,8 @@ pub struct Guide
     ## again on each call.
     head str
     head_lex List[Lexeme]
+    ## The head already breaks the language: see `lex_dead` and `else_if`.
+    head_dead bool
     ## The prelude and standard types the checks load, kept between calls.
     cache load.LoadCache
 
@@ -67,6 +69,7 @@ pub fn new() Guide
         keywords: kw,
         head: "",
         head_lex: [],
+        head_dead: false,
         cache: load.new_cache(),
     )
 
@@ -101,27 +104,36 @@ pub fn Guide.follow(mut self, text str) Follow
         kept = 0
         self.head = ""
         self.head_lex = []
+        self.head_dead = false
     else
         head := text.slice(0, cut)
         if head != self.head
             if self.head != "" and head.starts_with(self.head)
                 # The head grew by whole declarations: lex only what was added.
                 kept = self.head_lex.len()
-                for t in syntax.lex(head.slice(self.head.len())).tokens
+                added := syntax.lex(head.slice(self.head.len()))
+                mut more := List[Lexeme]()
+                for t in added.tokens
                     if t.tok != syntax.Tok.Eof
-                        self.head_lex.push(lexeme(t))
+                        more.push(lexeme(t))
+                self.head_dead = self.head_dead or broken(added, more)
+                self.head_lex.extend(more)
             else
                 kept = 0
-                self.head_lex = [
-                    lexeme(t)
-                    for t in syntax.lex(head).tokens if t.tok != syntax.Tok.Eof
-                ]
+                lexed := syntax.lex(head)
+                self.head_lex = [lexeme(t) for t in lexed.tokens if t.tok != syntax.Tok.Eof]
+                self.head_dead = broken(lexed, self.head_lex)
             self.head = head
+    if self.head_dead
+        return dead_follow()
     f := frontier(if cut == 0 then text else text.slice(cut))
     if f.dead
         return dead_follow()
     if f.open
         return open_follow()
+    elif_at := else_if(f.lexemes)
+    if elif_at.dead
+        return dead_follow()
     if not self.sync(f.lexemes, kept)
         return dead_follow()
     if f.in_comment
@@ -129,6 +141,9 @@ pub fn Guide.follow(mut self, text str) Follow
     if not f.line_start
         exp := self.chart.expected()
         mut out := self.describe(exp, f.partial)
+        if elif_at.ends
+            # `else` after an `if` block takes a block, not `if` (expr.if.1: `elif`).
+            out.words = [w for w in out.words if w != "if"]
         if f.partial != "" and out.words.len() + out.symbols.len() + out.classes.len() == 0
             return dead_follow()
         if f.partial != ""
@@ -456,6 +471,18 @@ fn frontier(text str) Frontier
     # A newline after the text closes nothing that the text left open, and every
     # token the lexer adds to end the file lands on the line after it.
     lexed := syntax.lex("{text}\n")
+    if dead_lexing(lexed, cursor)
+        return Frontier(
+            open: false,
+            dead: true,
+            lexemes: [],
+            partial: "",
+            in_comment: false,
+            line_start: false,
+            newline_pending: false,
+            width: 0,
+            depth: 0,
+        )
     for d in lexed.diags
         # lex.stmt.2 is a bracket still open, which later text closes; a line's
         # indentation (lex.block.*) is final once its first token is written.
@@ -538,6 +565,92 @@ fn frontier(text str) Frontier
         width: if blank then lead.len() else 0,
         depth: depth,
     )
+
+## A lexer error that no later text removes: a character no token starts with
+## (lex.sym), a habit of another language such as `f"..."`, `//` or `format!` (gram.foreign.1),
+## a `;` (lex.stmt.3). A lifetime (`<'a`) on the last line may still become a char.
+fn lex_dead(d syntax.Diag, cursor int) bool
+    if d.rule == "lex.stmt.3"
+        return true
+    if d.rule == "bootstrap.unsupported"
+        return d.msg.contains("isn't part of AIL")
+    d.rule == "gram.foreign.1"
+        and (d.pos.line < cursor or not d.msg.starts_with("AIL has no lifetimes"))
+
+## A dead lexer error in `lexed`. A string, char or bytes literal left open at or after
+## its line (`"\{f("a f"`) may have made the lexer read text as code, so it counts only
+## when none is.
+fn dead_lexing(lexed syntax.Lexed, cursor int) bool
+    for d in lexed.diags
+        if lex_dead(d, cursor)
+            and not lexed.diags.any(|e| e.pos.line >= d.pos.line and (e.rule.starts_with("lex.str.") or e.rule.starts_with("lex.bytes.")))
+            return true
+    false
+
+## Lexed text that no later text mends: a dead lexer error, or an `else if`.
+fn broken(lexed syntax.Lexed, xs List[Lexeme]) bool
+    dead_lexing(lexed, HEAD_LINES) or else_if(xs).dead
+
+## Every line of a head comes before the text's last line.
+HEAD_LINES := 1 << 40
+
+## Where an `else` follows the block of an `if` or `elif`.
+struct ElseIf
+    ## An `else if` there: the parser asks for `elif` (expr.if.1). The one-line
+    ## `if c then a else if d then b else e` is not one; its `else` takes any value.
+    dead bool
+    ## The lexemes end with such an `else`: `if` may not come next.
+    ends bool
+
+fn else_if(xs List[Lexeme]) ElseIf
+    # For each open block, whether an `if` or `elif` header opened it.
+    mut blocks := List[bool]()
+    mut line := 0
+    mut header := 0
+    mut header_end := 0
+    mut after_if := false
+    for i in 0..xs.len()
+        lx := xs[i]
+        match lx.class
+            "NEWLINE" =>
+                header = line
+                header_end = i
+                line = i + 1
+                after_if = false
+            "INDENT" =>
+                blocks.push(if_header(xs[header..header_end]))
+                line = i + 1
+                after_if = false
+            "DEDENT" =>
+                after_if = blocks.pop() else false
+                line = i + 1
+            _ =>
+                if after_if and lx.class == "KEYWORD" and lx.text == "else"
+                    if i + 1 == xs.len()
+                        return ElseIf(dead: false, ends: true)
+                    if xs[i + 1].class == "KEYWORD" and xs[i + 1].text == "if"
+                        return ElseIf(dead: true, ends: false)
+                after_if = false
+    ElseIf(dead: false, ends: false)
+
+## Whether a header line opens the block of an `if` or `elif`: its last `if` or `elif`
+## outside brackets, after any `=>`, has no `then`.
+fn if_header(h List[Lexeme]) bool
+    mut depth := 0
+    mut found := false
+    for lx in h
+        if lx.class == "SYM"
+            if lx.text == "(" or lx.text == "[" or lx.text == "\{"
+                depth += 1
+            elif lx.text == ")" or lx.text == "]" or lx.text == "}"
+                depth -= 1
+            elif depth == 0 and lx.text == "=>"
+                found = false
+        elif depth == 0 and lx.class == "KEYWORD" and (lx.text == "if" or lx.text == "elif")
+            found = true
+        elif depth == 0 and lx.class == "NAME" and lx.text == "then"
+            found = false
+    found
 
 ## A token that more characters could make longer: a name, a word, a number, or a
 ## symbol that begins a longer one (`=` of `==`, not `)`).
