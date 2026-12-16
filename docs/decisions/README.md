@@ -1344,3 +1344,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1565](1565-format-spec-g.md) | Format specification `g`: `.N` significant digits, fixed or exponent form, exponent written as `e` writes it (`e6`, not `e+06`) *(delegated)* | Accepted | 2026-12-12 |
 | [1576](1576-os-memory.md) | `os.memory()`: the machine's physical memory in bytes *(delegated)* | Accepted | 2026-12-13 |
 | [1577](1577-short-mac-final-gate.md) | The Mac runs a short final gate (`mac-gate.sh --final`, `tools/gate/mac-final.txt`) after the full suites are green on the same head on Linux and Windows; tags still run the full Mac gate *(designer)* | Accepted | 2026-12-13 |
+| [1578](1578-word-key-tables-and-pointer-free-entries.md) | Maps and sets of numbers keep their entries in a block the collector does not read, and a word key hashes, probes and inserts in one call (native.map.2; amends native.map.1) *(delegated)* | Accepted | 2026-12-16 |
+| [1580](1580-str-bytes-in-place.md) | `s.to_bytes()` read in place, `b[a..b].to_str()` and `bytes.from_list(xs).to_str()` in one copy (`AIL_OPT_OFF=strbytes`) *(delegated)* | Accepted | 2026-12-16 |

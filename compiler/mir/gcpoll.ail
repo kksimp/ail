@@ -46,17 +46,22 @@ SHORT_LOOP := 4096
 ## (`while cand >= 0 and chain < 32`) gets none either.
 fn gc_poll_loops(mut f Func)
     copies := short_copies(mut f)
+    # The loops that keep a stop point on every turn; the tiny ones are unrolled first.
+    mut cand := Set[int]()
+    defs0 := defs_of(f)
+    dom0 := dominators(f)
+    for lp in find_loops(f)
+        if not copies.contains(lp.header) and needs_poll(f, defs0, dom0, lp)
+            if counted_multi(f, defs0, lp) == none
+                cand.add(lp.header)
+    unrolled := poll_unroll(mut f, copies, cand)
     defs := defs_of(f)
     dom := dominators(f)
     mut done := Set[int]()
     for lp in find_loops(f)
         if copies.contains(lp.header)
             continue
-        if c := counted_multi(f, defs, lp)
-            if n := fuse_most(f, defs, c.bound)
-                if n <= SHORT_LOOP
-                    continue
-        elif short_exit(f, defs, dom, lp)
+        if not unrolled.contains(lp.header) and not needs_poll(f, defs, dom, lp)
             continue
         for b in lp.latches
             if not done.contains(b)
@@ -64,6 +69,16 @@ fn gc_poll_loops(mut f Func)
                 mut park := inst(-1, "call", [])
                 park.name = GC_POLL
                 f.blocks[b].insts.push(park)
+
+## Whether the loop keeps a stop point on every turn.
+fn needs_poll(f Func, defs List[Def], dom Doms, lp LoopInfo) bool
+    if c := counted_multi(f, defs, lp)
+        if n := fuse_most(f, defs, c.bound)
+            if n <= SHORT_LOOP
+                return false
+    elif short_exit(f, defs, dom, lp)
+        return false
+    true
 
 ## The value block `b` passes to parameter `k` of `header`, when it only jumps there.
 fn latch_arg(f Func, b int, header int, k int) int?

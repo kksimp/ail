@@ -898,6 +898,18 @@ fn str_map_case(s str, upper bool) str
     n := load64(p)
     lo := if upper then 97 else 65
     mut i := 0
+    # The case_mask8 test written out (a call costs more than the word): `gek` and `gtk` are the
+    # additions that set bit 7 of a byte at or above `lo` and above `lo + 25`.
+    ones := 72340172838076673
+    hi := -9187201950435737472
+    gek := (128 - lo) * ones
+    gtk := (128 - lo - 26) * ones
+    # Eight bytes at a time while they are ASCII with no letter to change.
+    while i + 8 <= n
+        w := load64(p + 16 + i)
+        if w.bit_and(hi) != 0 or (w + gek).bit_and((w + gtk).bit_xor(-1)).bit_and(hi) != 0
+            break
+        i += 8
     # The ASCII prefix: the first byte that is a letter to change, or a non-ASCII byte.
     while i < n
         b := load8(p + 16 + i)
@@ -906,11 +918,40 @@ fn str_map_case(s str, upper bool) str
         i += 1
     if i == n
         return s
+    # ASCII from here on (the usual text): map eight bytes at a time into a string of the same size, and
+    # give the work up at the first non-ASCII byte.
+    r := str_new(n, n)
+    copy_bytes(r + 16, p + 16, i)
+    mut x := i
+    mut ascii := true
+    while x + 8 <= n
+        w := load64(p + 16 + x)
+        if w.bit_and(hi) != 0
+            ascii = false
+            break
+        m := (w + gek).bit_and((w + gtk).bit_xor(-1)).bit_and(hi)
+        store64(r + 16 + x, w.bit_xor(m.shr(2).bit_and(2314885530818453536)))
+        x += 8
+    while ascii and x < n
+        b := load8(p + 16 + x)
+        if b >= 128
+            ascii = false
+            break
+        store8(r + 16 + x, if b >= lo and b <= lo + 25 then b + (if upper then -32 else 32) else b)
+        x += 1
+    if ascii
+        return str_at(r)
     mut size := i
     mut chars := i
     mut j := i
     # A mapping can change the length (`"ß"` is `"SS"`), so measure first.
     while j < n
+        # An all-ASCII word is eight characters of one byte each.
+        if j + 8 <= n and load64(p + 16 + j).bit_and(hi) == 0
+            size += 8
+            chars += 8
+            j += 8
+            continue
         b := load8(p + 16 + j)
         if b < 128
             size += 1
@@ -927,6 +968,14 @@ fn str_map_case(s str, upper bool) str
     at += i
     j = i
     while j < n
+        if j + 8 <= n
+            w := load64(p + 16 + j)
+            if w.bit_and(hi) == 0
+                m := (w + gek).bit_and((w + gtk).bit_xor(-1)).bit_and(hi)
+                store64(at, w.bit_xor(m.shr(2).bit_and(2314885530818453536)))
+                at += 8
+                j += 8
+                continue
         b := load8(p + 16 + j)
         if b < 128
             store8(at, if b >= lo and b <= lo + 25 then b + (if upper then -32 else 32) else b)
@@ -1137,7 +1186,10 @@ fn str_find_from_opt(s str, sub str, from int) int
     at := bytes_find(p, str_addr(sub), start)
     if at < 0
         return 0
-    box(u8_count(p, 0, at))
+    # Count only the characters after `from`: a scan that calls this in a loop stays linear.
+    if load64(p) == n
+        return box(at)
+    box(from + u8_count(p, start, at))
 
 ## `s.char_at(i)`: the boxed character, or 0.
 fn str_char_at(s str, i int) int
