@@ -1294,6 +1294,8 @@ fn Stream.failed(self) H2Error?
 ## its end. Fails with kind `Closed` once the client reset the stream.
 pub fn Stream.read(self) bytes ! H2Error
     if l := self.link
+        if l.bare
+            return b""
         r := l.call(cmd_of(C_READ, self.id, l.back))
         if e := r.err
             return e
@@ -1317,10 +1319,25 @@ pub fn Stream.read_all(self) bytes ! H2Error
 ## headers in lower case, no `content-length` or connection-specific fields).
 pub fn Stream.respond(self, status int, headers Map[str, str]) ! H2Error
     if l := self.link
+        # Checked here and sent without waiting (std.net.http2.19): the connection's
+        # task writes it in turn, before this handler's next call.
+        st := l.state.load()
+        if st == 2
+            return fail(H2Kind.Closed, "stream {self.id} was reset or has finished")
+        if st == 1
+            return usage("stream {self.id} has already responded")
+        if status < 200 or status > 599
+            return usage("status {status} is not 200 to 599")
+        fields := checked_fields([Field(name: ":status", value: "{status}")], headers) else
+            return usage("a response header is not a token or has CR, LF or NUL")
+        # The header block is made here, beside the other handlers, not in the
+        # connection's task.
         mut c := cmd_of(C_RESPOND, self.id, l.back)
         c.status = status
-        c.headers = headers
-        l.check(c)?
+        c.data = encode(fields)
+        c.quiet = true
+        l.cmds.send(c)
+        l.state.store(1)
         return
     self.sess.c_open(self.id, status, headers)
     if e := self.failed()
@@ -1342,9 +1359,19 @@ pub fn Stream.write(self, data bytes) ! H2Error
 ## frame (gRPC's `grpc-status`), or an empty DATA frame when there are none.
 pub fn Stream.finish(self, trailers Map[str, str]) ! H2Error
     if l := self.link
+        st := l.state.load()
+        if st == 2
+            return fail(H2Kind.Closed, "stream {self.id} was reset or has finished")
+        if st == 0
+            return usage("finish before respond on stream {self.id}")
         mut c := cmd_of(C_FINISH, self.id, l.back)
-        c.headers = trailers
-        l.check(c)?
+        if trailers.len() > 0
+            fields := checked_fields(List[Field](), trailers) else
+                return usage("a trailer is not a token or has CR, LF or NUL")
+            c.data = encode(fields)
+        c.quiet = true
+        l.cmds.send(c)
+        l.state.store(2)
         return
     self.sess.c_finish(self.id, trailers)
     if e := self.failed()
@@ -1357,6 +1384,7 @@ pub fn Stream.reset(self, code int) ! H2Error
         mut c := cmd_of(C_RESET, self.id, l.back)
         c.code = code
         l.check(c)?
+        l.state.store(2)
         return
     self.sess.c_reset(self.id, code)
     if e := self.failed()
@@ -1549,6 +1577,9 @@ struct Cmd
     headers Map[str, str]
     data bytes
     code int
+    ## `respond` and `finish`: no `Reply` comes back. They are checked in the
+    ## handler's task, and a stream gone meanwhile fails the handler's next call.
+    quiet bool = false
 
 struct Reply
     data bytes
@@ -1559,6 +1590,11 @@ struct Reply
 struct Link
     cmds Channel[Cmd]
     back Channel[Reply]
+    ## The answer so far, as the handler sent it: 0 none, 1 responded, 2 finished.
+    state Atomic[int]
+    ## The request had no body (END_STREAM on its HEADERS): `read` gives the end
+    ## without asking the connection's task.
+    bare bool = false
 
 ## What the reader task hands the connection's task.
 struct Got
@@ -1692,7 +1728,8 @@ fn Session.par_cmd(mut self, c Cmd, mut waits List[Wait]) ! H2Error
         c.back.send(Reply(data: b"", n: n, err: none))
         return
     if not self.streams.contains(c.sid)
-        c.back.send(gone_reply(c.sid))
+        if not c.quiet
+            c.back.send(gone_reply(c.sid))
         return
     if c.kind == C_WRITE
         if not self.streams[c.sid].answering
@@ -1703,15 +1740,31 @@ fn Session.par_cmd(mut self, c Cmd, mut waits List[Wait]) ! H2Error
             waits.push(Wait(kind: C_WRITE, sid: c.sid, back: c.back, data: c.data, at: 0))
         return
     self.par_act(c) else err
-        c.back.send(err_reply(err))
+        if not c.quiet
+            c.back.send(err_reply(err))
         if not stream_level(err.kind)
             return err
         return
-    c.back.send(ok_reply())
+    if not c.quiet
+        c.back.send(ok_reply())
 
 fn Session.par_act(mut self, c Cmd) ! H2Error
-    if c.kind == C_RESPOND
+    if c.kind == C_RESPOND and c.quiet
+        # Checked and encoded in the handler's task (`Stream.respond`).
+        if self.streams[c.sid].answering
+            return usage("stream {c.sid} has already responded")
+        self.send_block(c.sid, c.data, false)?
+        self.streams[c.sid].answering = true
+    elif c.kind == C_RESPOND
         self.open_response(c.sid, c.status, c.headers)?
+    elif c.kind == C_FINISH and c.quiet
+        if not self.streams[c.sid].answering
+            return usage("finish before respond on stream {c.sid}")
+        if c.data.len() == 0
+            self.send(frame_bytes(T_DATA, F_END_STREAM, c.sid, b""))?
+        else
+            self.send_block(c.sid, c.data, true)?
+        self.forget(c.sid)
     elif c.kind == C_FINISH
         self.finish_stream(c.sid, c.headers)?
     elif c.kind == C_RESET
@@ -1827,7 +1880,13 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
             s.opened = s.opened[1..]
             if gone or not s.streams.contains(sid)
                 continue
-            link := Link(cmds: cmds, back: Channel[Reply](1))
+            st := s.streams[sid]
+            link := Link(
+                cmds: cmds,
+                back: Channel[Reply](1),
+                state: Atomic(0),
+                bare: st.ended and st.data.len() == 0,
+            )
             s.busy += 1
             g.add(spawn par_stream(conn, s.peer, sid, s.streams[sid].fields, link, handler))
         if not gone
@@ -1845,7 +1904,8 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
                             failure = err
                             gone = true
                 elif gone
-                    c.back.send(ended_reply())
+                    if not c.quiet
+                        c.back.send(ended_reply())
                 else
                     s.par_cmd(c, mut waits) else err
                         failure = err
@@ -1890,7 +1950,7 @@ fn par_tunnel(l Link, sid int, conn net.Conn, idle_ms int, done fn(int, int)) ! 
     up := Atomic(0)
     last := Atomic(mono_ms())
     g := TaskGroup()
-    g.add(spawn tunnel_up(Link(cmds: l.cmds, back: Channel[Reply](1)), sid, conn, flag, up, last))
+    g.add(spawn tunnel_up(Link(cmds: l.cmds, back: Channel[Reply](1), state: Atomic(1)), sid, conn, flag, up, last))
     mut down := 0
     mut clean := true
     while true

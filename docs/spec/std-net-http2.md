@@ -266,6 +266,8 @@ frames; a reader task reads the connection beside it, the one case where a
 under the write lock, ADR 1342). The `Stream` methods behave as in
 `std.net.http2.12`-`13` and wait in the handler's task: `read` until body or
 the end arrives, `write` until the send windows have let all of `data` out.
+`respond` and `finish` are checked in the handler's task and do not wait; a
+stream the client reset meanwhile fails the handler's next call with `Closed`.
 A connection's streams take turns frame by frame. When the client goes away
 or breaks the protocol, every waiting and later call fails with kind
 `Closed`, and the call returns once every handler has returned. A handler
@@ -277,7 +279,7 @@ stream's handler waits for one to return. `tunnel` (`std.net.http2.18`) carries 
 the handler's task and a second task of its own, and returns when the tunnel
 ends, after `done`. The connection ends, with GOAWAY, after
 `ServeOpts.idle_ms` (default 30000) with nothing from the client and no
-handler running, instead of the connection's timeout. *(ADR 1551, amendment 2026-12-09)*
+handler running, instead of the connection's timeout. *(ADR 1551, amendments 2026-12-09 and 2026-12-16)*
 
 ```ail norun rules=std.net.http2.17,std.net.http2.18
 use std.net.http2
