@@ -19,6 +19,65 @@ S32_CHUNK := 98304
 ## keys once (1-thread prompt 7-16% faster than with 1 MiB on a 2 MiB second level).
 S32_HEADS := 1638400
 
+## Bytes of heads a call takes at a time on this machine (`S32_HEADS` at most): `AIL_S32_HEADS` when set (64 KiB or
+## more), else on Linux three quarters of the second level of the cache that `cpu0` reports (256 KiB at least: a
+## 512 KiB second level takes 384 KiB, 64 heads of 1,536 numbers), else `S32_HEADS`. Found once a thread and kept
+## in its scratch words (`OS_S32` + 16). It changes which keys are widened when, never a number.
+fn s32_heads() int
+    cell := os_scratch(OS_S32)
+    v := load64(cell + 16)
+    if v > 0
+        return v
+    mut h := S32_HEADS
+    e := os_env_get("AIL_S32_HEADS")
+    mut set := false
+    if os_ok() and str_addr(e) != 0 and load64(str_addr(e)) > 0
+        n := s32_digits(str_addr(e) + 16, load64(str_addr(e)))
+        if n >= 65536
+            h = n
+            set = true
+    if not set and (target() == 0 or target() == 1)
+        l2 := s32_l2()
+        if l2 > 0
+            h = (l2 / 4 * 3).max(262144).min(S32_HEADS)
+    store64(cell + 16, h)
+    h
+
+## The whole number in the leading digits of the `n` bytes at `p`, times 1,024 for a `K` after them and 1,048,576 for
+## an `M`; 0 when none.
+fn s32_digits(p int, n int) int
+    mut v := 0
+    mut k := 0
+    while k < n
+        c := load8(p + k)
+        if c < 48 or c > 57
+            break
+        v = v * 10 + c - 48
+        k += 1
+    if k < n
+        c := load8(p + k)
+        if c == 75
+            return v * 1024
+        if c == 77
+            return v * 1048576
+    v
+
+## Linux: the bytes of `cpu0`'s second level of the cache (`cache/index2`, when its `level` says 2); 0 when unknown.
+fn s32_l2() int
+    b := alloc_raw(512, KIND_BYTES)
+    r := cores_root(b)
+    r1 := cores_put(b, r, "/system/cpu/cpu0/cache/index2/level")
+    store8(b + r1, 0)
+    n := cores_read(b, b + 256, 16)
+    if n < 1 or load8(b + 256) != 50
+        return 0
+    r2 := cores_put(b, r, "/system/cpu/cpu0/cache/index2/size")
+    store8(b + r2, 0)
+    m := cores_read(b, b + 256, 32)
+    if m < 1
+        return 0
+    s32_digits(b + 256, m)
+
 ## Numbers a slice of `s32_slices` holds at least: with fewer, the groups' partial sums would be read and written
 ## about as often as the numbers.
 S32_SLICE_MIN := 256
@@ -68,7 +127,7 @@ fn nn_scores32(
         s32_one(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf)
         return
     # Rows too wide for all the heads to stay in the second level of the cache go in slices (`s32_slices`).
-    ks := S32_HEADS / (4 * rep) / 16 * 16
+    ks := s32_heads() / (4 * rep) / 16 * 16
     if hd % 16 == 0 and ks >= S32_SLICE_MIN and ks < hd
         s32_slices(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf, ks)
         return
@@ -76,7 +135,7 @@ fn nn_scores32(
     rs := 4 * hd
     mut chunk := (S32_CHUNK / rs / 3 * 3).max(3)
     chunk = chunk.min((n + 2) / 3 * 3)
-    hb := (S32_HEADS / rs / 4 * 4).max(4).min(rep)
+    hb := (s32_heads() / rs / 4 * 4).max(4).min(rep)
     # A block of heads rounded to singles (row `j - h0` at `qs + rs * (j - h0)`), the chunk's keys, the block, `tmp`
     # and the groups' partial sums in this thread's scratch (`s32_scratch`): no allocation a call.
     qs := s32_scratch(rs * (hb + chunk) + 256 + 768 * (chunk / 3))
