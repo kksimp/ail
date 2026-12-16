@@ -53,6 +53,9 @@ NET_TLS_CFG := 120
 # `NET_FLAGS` bits.
 NET_EOF := 1
 NET_SHUT := 2
+# The last read on a plain socket filled less than the room it had, so the kernel's receive
+# buffer was empty then: the next fill waits for readiness before it reads (`net_fill`).
+NET_DRAINED := 512
 
 # `NET_KIND`: 0 a connection, 1 a listener, 2 a UDP socket (`NET_UDP`, net_udp.ail).
 NET_CONN := 0
@@ -946,16 +949,28 @@ fn net_room(o int)
 
 ## Read once into the buffer: at least a byte, or the end of the stream
 ## (the `NET_EOF` flag). 0, or a negative `errno` (-110 for a timeout).
+##
+## A read that came back short emptied the socket, so the next fill would most often only
+## hear `EAGAIN`: it waits first instead (`NET_DRAINED`), one system call less for each
+## request on a kept-alive connection. The wait reports at once if bytes came meanwhile.
 fn net_fill(o int) int
     net_room(o)
     fd := load64(o + NET_FD)
+    flags := load64(o + NET_FLAGS)
+    mut drained := flags.bit_and(NET_DRAINED) != 0
+    if drained
+        store64(o + NET_FLAGS, flags.bit_and(-1 - NET_DRAINED))
     while true
         len := load64(o + NET_LEN)
         dst := load64(o + NET_BUF) + len
         room := load64(o + NET_CAP) - len
-        r := if load64(o + NET_TLS) != 0 then tc_read(o, dst, room) else net_sys_recv(fd, dst, room)
+        tls := load64(o + NET_TLS) != 0
+        r := if drained then -11 else if tls then tc_read(o, dst, room) else net_sys_recv(fd, dst, room)
+        drained = false
         if r > 0
             store64(o + NET_LEN, len + r)
+            if r < room and not tls
+                store64(o + NET_FLAGS, load64(o + NET_FLAGS).bit_or(NET_DRAINED))
             return 0
         if r == 0
             store64(o + NET_FLAGS, load64(o + NET_FLAGS).bit_or(NET_EOF))
