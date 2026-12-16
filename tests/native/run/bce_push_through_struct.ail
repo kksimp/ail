@@ -1,0 +1,73 @@
+## A counted loop that pushes to a list kept in place in a struct and calls
+## methods that push to the same list through the struct (an assembler that
+## writes an instruction's prefix and operand bytes around its opcode): the
+## guard before the loop checks the list's room for the pushes it sees, so a
+## call that gets the struct counts as changing the list, else the pushes
+## write past the list's room (native.bce.6, mem.layout.7).
+struct Buf
+    code List[u8]
+    labels List[int]
+    keep List[List[u8]]
+
+fn Buf.prefix(mut self, l int, r int, x int, b int, m int, w int, v int)
+    if x < 8 and b < 8 and w == 0 and m == 1
+        self.code.push(197.to_u8())
+        mut c := if r < 8 then 128 else 0
+        c += ((15 - v % 16) % 16) * 8 + l * 4 + 1
+        self.code.push((c % 256).to_u8())
+    else
+        self.code.push(196.to_u8())
+        mut c1 := if r < 8 then 128 else 0
+        if x < 8
+            c1 += 64
+        if b < 8
+            c1 += 32
+        self.code.push((c1 + m % 32).to_u8())
+        mut c2 := if w == 0 then 0 else 128
+        c2 += ((15 - v % 16) % 16) * 8 + l * 4 + 1
+        self.code.push((c2 % 256).to_u8())
+    pad := (r + x + b) % 3
+    if pad > 0
+        self.code.push(102.to_u8())
+    if pad > 1
+        self.code.push(103.to_u8())
+    self.keep.push([1.to_u8(), 2.to_u8(), 3.to_u8()])
+
+fn Buf.modrm(mut self, reg int, rm int)
+    self.code.push((192 + (reg % 8) * 8 + rm % 8).to_u8())
+
+fn Buf.label(mut self) int
+    self.labels.push(self.code.len())
+    self.labels.len() - 1
+
+## The shape of the loop: one push of its own and two calls that push.
+fn fill(mut b Buf, n int)
+    b.labels.push(b.code.len())
+    for q in 0..n
+        b.prefix(1, q, 0, q, 1, 0, q)
+        b.code.push(87.to_u8())
+        b.modrm(q, q)
+    b.labels[0] = b.code.len() - b.labels[0]
+
+fn other(mut b Buf, n int)
+    for q in 0..n
+        b.prefix(0, 9, 9, 1, 2, 1, q)
+        b.code.push(89.to_u8())
+        b.modrm(q, 1)
+
+fn sum(xs List[u8]) int
+    mut s := 0
+    for x in xs
+        s += x.to_int()
+    s
+
+fn main()
+    for n in [0, 1, 4, 17, 100, 5000, 70000]
+        mut b := Buf(code: [], labels: [], keep: [])
+        fill(mut b, n)
+        other(mut b, n / 2)
+        mut bad := 0
+        for k in b.keep
+            if k.len() != 3 or sum(k) != 6
+                bad += 1
+        print("{n} {b.code.len()} {sum(b.code)} {b.labels[0]} {b.keep.len()} {bad}")

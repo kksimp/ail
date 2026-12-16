@@ -1,0 +1,22 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+
+## `os.memory()` (std.os.8, ADR 1576): the machine's physical memory in bytes, 0 when the system does not say. Linux
+## `sysinfo` (`totalram` at byte 32 times `mem_unit` at byte 104), macOS `hw.memsize` (`sysctlbyname`), Windows
+## `GlobalMemoryStatusEx` (`ullTotalPhys` at byte 8 of a 64-byte `MEMORYSTATUSEX`).
+fn os_memory() int
+    buf := alloc_raw(128, KIND_BYTES)
+    if target() == 3
+        # `dwLength`, and `dwMemoryLoad` 0.
+        store64(buf, 64)
+        if import_call("GlobalMemoryStatusEx", buf, 0, 0, 0) == 0
+            return 0
+        return load64(buf + 8).max(0)
+    if target() == 2
+        store64(buf, 0)
+        store64(buf + 8, 8)
+        r := import_call("_sysctlbyname", os_cstr(OS_PATH_A, "hw.memsize"), buf, buf + 8, 0, 0)
+        return if r != 0 then 0 else load64(buf).max(0)
+    if syscall(os_pick(99, 179, 0), buf, 0, 0, 0, 0, 0) < 0
+        return 0
+    (load64(buf + 32) * load64(buf + 104).bit_and(4294967295)).max(0)
