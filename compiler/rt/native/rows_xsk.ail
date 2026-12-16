@@ -1,0 +1,176 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `ys.rows_iq4_xs_k(w, xt, sx, cx, nb, r0, r1)` (type.bytes.69, ADR 1569): IQ4_XS rows against activations with one scale
+## a super-block, as `rows_q4_k` takes them. `w` holds rows of `nb` super-blocks of 136 bytes (bq_iq4.ail), `xt` the
+## `k = sx.len() / nb` tokens in the lanes of `block_i8(256 * nb)` (one lane a token: 1, 4, 8 or 16 lanes), `sx` one number
+## a super-block and token (token `j` of super-block `h` at `h * k + j`), `cx` empty. For each row and token,
+## `acc = acc + sx * (d * sumi)` over the super-blocks in order from 0.0, every multiply and add rounded on its own, `d` the
+## super-block's half and `sumi` the exact sum over its eight blocks of `(ls - 32) * sum(kvalues[q] * x)`. So a block's
+## scale meets an integer, not a double, and the fold runs once a super-block instead of once a block (`rows_iq4_xs`).
+## The rows run on the one-pass kernels of `rows_q8f` (`vec_rq8xk`, compiler/x64/kernels_rq80.ail and
+## compiler/a64/kernels_rq80.ail); `rxsk_def` is their definition.
+
+## `vec_rq80`'s words of `blk` (rows_q8f.ail) with `nb` the blocks of 32 (eight a super-block), `sx` `tw` doubles a
+## super-block, `cx` not read: each row's `tw` doubles out are `rows_iq4_xs_k`'s.
+fn rxsk_def(blk int)
+    w := load64(blk)
+    nb := load64(blk + 8) / 8
+    x := load64(blk + 24)
+    sx := load64(blk + 32)
+    out := load64(blk + 48)
+    tw := load64(blk + 56)
+    rb := load64(blk + 64)
+    for r in 0..load64(blk + 16)
+        for l in 0..tw
+            mut acc := 0.0
+            for b in 0..nb
+                bp := w + rb * r + 136 * b
+                mut sumi := 0
+                for j in 0..8
+                    mut dot := 0
+                    for i in 0..32
+                        dot = dot + bq_iq4_w(10, bp, j, i) * bmq_x(x, tw, l, 256 * b + 32 * j + i)
+                    sumi = sumi + (rxsk_ls(bp, j) - 32) * dot
+                acc = acc + loadf(sx + 8 * (b * tw + l)) * (rows_f16(bp) * sumi.to_float())
+            storef(out + 8 * (r * tw + l), acc)
+
+## The 6-bit scale `ls` of block `j` of the IQ4_XS super-block at `sb`.
+fn rxsk_ls(sb int, j int) int
+    lo := (load8(sb + 4 + j / 2) >> (4 * (j % 2))) & 15
+    hi := (load8(sb + 2 + j / 4) >> (2 * (j % 4))) & 3
+    lo + 16 * hi
+
+## `rxsk_def` as `vec_rq80`'s kernels take it: assembled with AVX-VNNI (`vec_rq8xk`), AVX512-VNNI (`_dz`), AVX2 (`a`) and
+## ARM64 `sdot`.
+fn vec_rq8xk(blk int)
+    rxsk_def(blk)
+
+fn vec_rq8xk_dz(blk int)
+    rxsk_def(blk)
+
+fn vec_rq8xka(blk int)
+    rxsk_def(blk)
+
+## `rt.vec_rows4q8_xk` and `_xka(blk)`: one token of `rows_iq4_xs_k` four rows at a time in the fused one-token kernels
+## (compiler/x64/kernels_rows4q8.ail, compiler/a64/kernels_rows4q8.ail), the words of `blk` those of `rows_q8_one`
+## (rt/native/rows_q8.ail) with `nb` the blocks of 32 and `sx` one double a super-block. These bodies are the definition.
+fn vec_rows4q8_xk(blk int)
+    rows4xk_def(blk)
+
+fn vec_rows4q8_xka(blk int)
+    rows4xk_def(blk)
+
+fn rows4xk_def(blk int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24) / 8
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    rb := load64(blk + 56)
+    for _r in 0..4 * load64(blk + 16)
+        mut acc := 0.0
+        for b in 0..nb
+            bp := w + 136 * b
+            mut sumi := 0
+            for j in 0..8
+                mut v := 0
+                for i in 0..32
+                    v += bq_iq4_w(10, bp, j, i) * rows_q8_i8(load8(x + 256 * b + 32 * j + i))
+                sumi += (rxsk_ls(bp, j) - 32) * v
+            acc = acc + loadf(sxd + 8 * b) * (rows_f16(bp) * sumi.to_float())
+        storef(out, acc)
+        out += 8
+        w += rb
+
+## `rows_iq4_xs_k` (from `rows_q`, kind 12, checked by `rows_q_check`): rows `r0..r1` of `w` from byte `wo`, `(r1 - r0) * k`
+## floats at the end of `ys` (room made by the caller), the token the faster index, `tw0` the lanes of `xt`. One token runs
+## in four lanes (the other three zero) so every case takes the one-pass kernels where they are assembled; elsewhere
+## (`rq80_ok`) `rxsk_def` runs. Nothing here allocates once `rows_scratch` is taken.
+fn rows_xsk(
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    nb int,
+    k int,
+    tw0 int,
+    r0 int,
+    r1 int,
+)
+    # One token: four rows at a time in the fused one-token kernels where they are assembled.
+    quads := (r1 - r0) / 4
+    if tw0 == 1 and k == 1 and quads > 0 and rows4q8_ok()
+        mut blk := rows_scratch(128)
+        if blk == 0
+            blk = alloc_raw(128, KIND_ATOMIC)
+        yq := list_addr(ys)
+        sd := load64(list_addr(sx) + 16)
+        store64(blk, str_addr(w) + 16 + wo + r0 * 136 * nb)
+        store64(blk + 8, str_addr(xt) + 16)
+        store64(blk + 16, quads)
+        store64(blk + 24, 8 * nb)
+        store64(blk + 32, sd)
+        store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
+        store64(blk + 56, 136 * nb)
+        store64(blk + 72, sd)
+        if rows4_a2()
+            vec_rows4q8_xka(blk)
+        else
+            vec_rows4q8_xk(blk)
+        store64(yq, load64(yq) + 4 * quads)
+        if r0 + 4 * quads < r1
+            rows_xsk(ys, w, wo, xt, sx, nb, k, tw0, r0 + 4 * quads, r1)
+        return
+    tw := tw0.max(4)
+    xn := if tw0 == 1 then 1024 * nb else 0
+    base := rq80_need(8 * nb, tw)
+    need := base + xn
+    mut fb := rows_scratch(need)
+    if fb == 0
+        fb = alloc_raw(need, KIND_ATOMIC)
+    x := str_addr(xt) + 16
+    mut xa := x
+    if tw0 == 1
+        # The token's `256 * nb` bytes into lane 0 of four (`bmq_x`: four bytes a lane a column group).
+        xa = fb + base
+        for g in 0..64 * nb
+            store64(xa + 16 * g, 0)
+            store64(xa + 16 * g + 8, 0)
+            for i in 0..4
+                store8(xa + 16 * g + i, load8(x + 4 * g + i))
+    wq := str_addr(w) + 16 + wo + 136 * nb * r0
+    sd := load64(list_addr(sx) + 16)
+    if rq80_ok(tw)
+        rows_q8f(12, ys, wq, 136 * nb, 0, 0, xa, sd, sd, 8 * nb, k, tw, r1 - r0, fb)
+        return
+    # The definition on a block of `vec_rq80`'s words, a chunk of rows at a time.
+    rows_q8f_def12(ys, wq, nb, xa, sd, k, tw, r1 - r0, fb)
+
+## `rows_q8f` of kind 12 by `rxsk_def` (where the kernels are not assembled or are off), the same words of `blk`.
+fn rows_q8f_def12(ys List[float], wq int, nb int, xa int, sd int, k int, tw int, rows int, blk int)
+    sxo := 96
+    oo := sxo + 8 * tw * nb
+    store64(blk + 8, 8 * nb)
+    store64(blk + 24, xa)
+    store64(blk + 32, sd)
+    store64(blk + 56, tw)
+    store64(blk + 64, 136 * nb)
+    if k != tw
+        rows_pad(sd, blk + sxo, nb, k, tw)
+        store64(blk + 32, blk + sxo)
+    yq := list_addr(ys)
+    mut a := 0
+    while a < rows
+        b := rows.min(a + RQ80_ROWS)
+        yo := load64(yq + 16) + 8 * load64(yq)
+        store64(blk, wq + 136 * nb * a)
+        store64(blk + 16, b - a)
+        store64(blk + 48, blk + oo)
+        rxsk_def(blk)
+        for r in 0..b - a
+            for j in 0..k
+                storef(yo + 8 * (r * k + j), loadf(blk + oo + 8 * (r * tw + j)))
+        store64(yq, load64(yq) + (b - a) * k)
+        a = b

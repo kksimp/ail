@@ -673,7 +673,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [0643](0643-inlined-callees-keep-their-frame.md) | A check inlined from a callee keeps the callee's frame and the call that was inlined *(delegated)* | Accepted | 2026-10-21 |
 | [0644](0644-native-trap-stack-always-on.md) | The trap stack is always built, with no flag: cost measured *(delegated)* | Accepted | 2026-10-21 |
 | [0845](0845-vectorization-order-and-idioms.md) | Vectorization order: idioms first, a runtime fill and copy on both ISAs, `break` loops under a bit-identical rule *(delegated)* | Accepted | 2026-10-21 |
-| [0842](0842-mac-first-gate.md) | Gate on the designer's Mac with `tools/gate/mac-gate.sh`; no Linux VM *(designer)* | Accepted | 2026-10-22 |
+| [0842](0842-mac-first-gate.md) | Gate on the designer's Mac with `tools/gate/mac-gate.sh`; no Linux VM *(designer)* | Accepted (amended by 1577) | 2026-10-22 |
 | [0846](0846-native-proc-start-and-macos-proc.md) | Native `proc.start` with streams fed by a poll through the channels' `source` word; `std.proc` on macOS by libSystem `fork` *(delegated)* | Accepted | 2026-10-21 |
 | [0855](0855-retire-the-rust-bootstrap.md) | Retire the Rust bootstrap: `ail` is a native AIL program, seeded from private release binaries with a committed SHA-256 *(designer; detail delegated)* | Accepted | 2026-10-22 |
 | [0852](0852-native-tls-one-suite-first.md) | Native TLS 1.3 offers ChaCha20-Poly1305 first and lands in checked slices; verification ships with the handshake *(delegated)* | Accepted | 2026-10-22 |
@@ -1336,5 +1336,13 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1562](1562-fold-target-at-code-generation.md) | Native: `target()` is folded to the build target's code before code generation, dropping the other systems' runtime arms (#1974) *(delegated)* | Accepted | 2026-12-10 |
 | [1563](1563-heap-floor-doubles-while-data-grows.md) | Heap goal: the floor doubles at once while more than half of each cycle's allocation survives; `gc.tune(0, …)` drops a least at once (#1974) *(delegated)* | Accepted | 2026-12-12 |
 | [1564](1564-attend-f16-single-precision.md) | `out.attend_f16(...)`: a block of query rows' attention over a half-precision cache in `f32` with fused multiply-adds, the same bits on x86-64 and ARM64 (type.bytes.65) *(delegated)* | Accepted | 2026-12-10 |
+| [1567](1567-rows-q3k-q2k.md) | `ys.rows_q3_k` and `ys.rows_q2_k`: fused Q3_K and Q2_K rows, one token in one kernel on x86-64 and ARM64 (type.bytes.67) *(delegated)* | Accepted | 2026-12-12 |
+| [1569](1569-rows-iq4-nl-iq4-xs.md) | `rows_iq4_nl`, `rows_iq4_xs`, `sums_iq4_nl`, `sums_iq4_xs`: the non-linear 4-bit IQ4_NL and IQ4_XS blocks of GGUF files, AVX2 and `sdot` kernels (type.bytes.69) *(delegated)* | Accepted | 2026-12-12 |
+| [1575](1575-rows-tq2-0.md) | `rows_tq2_0`, `sums_tq2_0`: the ternary TQ2_0 blocks of GGUF files read in place, AVX2 and `sdot` kernels (type.bytes.75) *(delegated)* | Accepted | 2026-12-12 |
+| [1573](1573-rows-iq2.md) | IQ2_XXS, IQ2_XS and IQ2_S rows: `rows_iq2_*` with a codebook table assembled in the code, AVX2 and `sdot` kernels (#2583) *(delegated)* | Accepted | 2026-12-12 |
+| [1574](1574-rows-iq3-iq1.md) | IQ3_XXS, IQ3_S, IQ1_S and IQ1_M rows: `rows_iq3_*` and `rows_iq1_*` on the IQ2 kernels' shape, AVX2 and `sdot` kernels (#2583) *(delegated)* | Accepted | 2026-12-12 |
+| [1565](1565-format-spec-g.md) | Format specification `g`: `.N` significant digits, fixed or exponent form, exponent written as `e` writes it (`e6`, not `e+06`) *(delegated)* | Accepted | 2026-12-12 |
+| [1576](1576-os-memory.md) | `os.memory()`: the machine's physical memory in bytes *(delegated)* | Accepted | 2026-12-13 |
+| [1577](1577-short-mac-final-gate.md) | The Mac runs a short final gate (`mac-gate.sh --final`, `tools/gate/mac-final.txt`) after the full suites are green on the same head on Linux and Windows; tags still run the full Mac gate *(designer)* | Accepted | 2026-12-13 |
 | [1590](1590-rows-q6k-sb.md) | `ys.rows_q6_k_sb(...)`: Q6_K prompt blocks with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.80) *(delegated)* | Accepted | 2026-12-13 |
 | [1591](1591-attend-f16-keys-in-lanes-soft-cap.md) | `attend_f16` scores fused in order with keys across lanes (no reductions), and a soft cap argument (type.bytes.65) *(delegated)* | Accepted | 2026-12-13 |
