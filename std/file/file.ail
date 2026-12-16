@@ -181,12 +181,28 @@ fn Reader.line(mut self, complete bool) str? ! fs.IoError
             self.fill(0)?
             if self.buf.len() == 0
                 break
-        size := self.buf.len()
+        buf := self.buf
+        size := buf.len()
         mut i := self.at
-        while i < size and self.buf[i] != 10
+        # Eight bytes at a time: a word xor `\n` repeated has a zero byte where a newline is
+        # (the test of `bytes_find`); its lowest flagged byte is the first newline.
+        while i + 8 <= size
+            x := buf.i64_le(i) ^ 723401728380766730
+            t := x.wrapping_sub(72340172838076673) & ~x & -9187201950435737472
+            if t != 0
+                i += t.trailing_zeros() / 8
+                break
+            i += 8
+        while i < size and buf[i] != 10
             i += 1
         if i < size
-            parts.push(self.buf[self.at..i])
+            # A line inside one chunk (the usual case) is one slice, with no list of parts.
+            if parts.len() == 0
+                end := if i > self.at and buf[i - 1] == 13 then i - 1 else i
+                line := buf[self.at..end].text()
+                self.at = i + 1
+                return line
+            parts.push(buf[self.at..i])
             self.at = i + 1
             return line_text(join(parts))
         parts.push(self.buf[self.at..size])

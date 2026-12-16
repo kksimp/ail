@@ -1,0 +1,22 @@
+## std.file.4: read_line splits at `\n`, drops a closing `\r`, and handles lines of every length
+## around the eight-byte step of the newline scan, long lines, and a last line without an ending.
+use std.file
+
+fn main() !
+    path := "{fs.temp_dir()}/ail_read_lines_edges.txt"
+    mut text := "a\nbcdefgh\nbcdefghi\n\r\nabcdefghijklmnopqrstuvwxyz\r\nnoeol \u{e9}\u{e9} \n\n"
+    for n in 0..20
+        text = "{text}{"x".repeat(n)}\n"
+    long := "y".repeat(200000)
+    text = "{text}{long}\n{long}\r\nlast"
+    fs.write_text(path, text)?
+    mut r := file.open(path)?
+    mut lines := 0
+    mut chars := 0
+    while line := r.read_line()?
+        lines += 1
+        chars += line.len()
+        if lines <= 8
+            print("[{line}] {line.len()}")
+    print("lines {lines}, chars {chars}")
+    fs.remove(path)?
