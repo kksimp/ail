@@ -96,6 +96,20 @@ fn alarm_for(stem str) int
 fn first_lines(text str, n int) str
     text.lines().take(n).join("\n")
 
+## What a step that failed printed, and how it ended: its exit status, and the
+## signal when one ended it (128 + n, std.proc.1). A runner killed by the gate's
+## alarm (SIGALRM, 142) or by the kernel (SIGKILL, 137, often out of memory)
+## prints nothing of its own, so the status is the only clue.
+fn why_of(r proc.Output) str
+    how := match r.status
+        137 => " (SIGKILL: killed, often out of memory)"
+        142 => " (SIGALRM: the gate's alarm ran out)"
+        143 => " (SIGTERM)"
+        139 => " (SIGSEGV)"
+        134 => " (SIGABRT)"
+        _ => ""
+    "{r.out}{r.err}exit status {r.status}{how}"
+
 fn Gate.red(mut self, name str, why str)
     self.fails += 1
     print("RED {name}")
@@ -1614,7 +1628,7 @@ fn Gate.docs(mut self)
     ]
         r := proc.run("python3", cat(["-I"], args)) else return
         if r.status != 0
-            self.red("{args.join(" ")}", "{r.out}{r.err}")
+            self.red("{args.join(" ")}", why_of(r))
 
 ## checkbench (ADR 1111): `ail check` against one injected mistake per copy of the corpus and examples programs
 ## (tools/checkbench). The fast form's totals may not fall below tools/checkbench/floors.txt.
@@ -1632,7 +1646,7 @@ fn Gate.checkbench(mut self)
         "tools/checkbench/floors.txt",
     ]) else return
     if r.status != 0
-        self.red("checkbench", "{r.out}{r.err}")
+        self.red("checkbench", why_of(r))
 
 ## golden (D0, OQ-143): explain, fmt, fix, api and edit against tests/golden/*.tsv (tools/golden/golden.py).
 ## A stale row (its input changed) is skipped, not a failure; refreeze on purpose with `golden.py freeze`.
@@ -1655,7 +1669,7 @@ fn Gate.golden(mut self)
         "edit",
     ]) else return
     if r.status != 0
-        self.red("golden", "{r.out}{r.err}")
+        self.red("golden", why_of(r))
 
 ## `ail fmt` end to end (fmt.rs, ported; ADR 0170).
 fn Gate.fmt(mut self, tmp str)
@@ -2010,7 +2024,7 @@ fn Gate.diff(mut self, tmp str)
         bin := bin_path(root)
         r := sh_run("cd {g} && {bin} diff --rev HEAD --no-tests p.ail")
         if not r.out.ends_with("1 added, 1 removed, 3 changed; diagnostics +1 -0; tests not run\n")
-            self.red("diff --rev", "{r.out}{r.err}")
+            self.red("diff --rev", why_of(r))
         bad := sh_run("cd {g} && {bin} diff --rev nosuchrev p.ail")
         if bad.status != 2 or not bad.err.contains("(diff.out.5)")
             self.red("diff --rev nosuchrev", "exit {bad.status}\n{bad.err}")
@@ -3093,15 +3107,17 @@ fn Gate.globals(mut self)
         self.red("globals", "could not start tools/gate/globals.ail")
         return
     if r.status != 0 or not r.out.contains("GLOBALS GREEN")
-        self.red("globals", "{r.out}{r.err}")
+        self.red("globals", why_of(r))
 
 ## ported to tools/gate/pe.ail (B6).
 fn Gate.pe(mut self)
-    r := ail_run(["run", "tools/gate/pe.ail"]) else
+    # pe builds the compiler (`pe-sample`): 112 s alone on a cloud box, over the
+    # 120 s alarm beside other suites (chain167b fan-out shard 2).
+    r := ail_run_for(600, ["run", "tools/gate/pe.ail"]) else
         self.red("pe", "could not start tools/gate/pe.ail")
         return
     if r.status != 0 or not r.out.contains("PE GREEN")
-        self.red("pe", "{r.out}{r.err}")
+        self.red("pe", why_of(r))
 
 ## ported to tools/gate/asm.ail (B6).
 fn Gate.asm(mut self)
@@ -3109,13 +3125,13 @@ fn Gate.asm(mut self)
         self.red("asm", "could not start tools/gate/asm.ail")
         return
     if r.status != 0 or not r.out.contains("ASM GREEN")
-        self.red("asm", "{r.out}{r.err}")
+        self.red("asm", why_of(r))
 
 fn Gate.native_misc(mut self)
     # The runtime's own tests build and run many programs: a loaded 4-core container passes 120 s.
     r := ail_run_for(600, ["test", "compiler/rt/rt.ail"]) else return
     if r.status != 0 or not r.out.contains(" 0 failed")
-        self.red("native runtime tests", "{r.out}{r.err}")
+        self.red("native runtime tests", why_of(r))
     mixed := "tests/native_test/mixed.ail"
     # ADR 0900: `test --native` is refused; `ail test` runs the same tests natively.
     n := native_run(["test", "--native", mixed]) else return
