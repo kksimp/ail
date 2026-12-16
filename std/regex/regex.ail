@@ -1359,20 +1359,42 @@ fn find_prefix(re Regex, t Text, lo int) int
     if t.ascii
         at := t.s.find(re.pre, lo) else return -1
         return at
+    # Mixed text: the same test of the first and last byte eight places at a
+    # time as the string search (`rt.bytes_find`), on the text's bytes.
     pb := re.pre.to_bytes()
+    tb := t.b
     n := pb.len()
-    last := t.b.len() - n
+    last := tb.len() - n
     first := pb.u8(0)
+    lastb := pb.u8(n - 1)
+    ones := 72340172838076673
+    pat := first.wrapping_mul(ones)
+    pat2 := lastb.wrapping_mul(ones)
     mut i := lo
+    while i + n + 7 <= tb.len()
+        x := tb.i64_le(i).bit_xor(pat).bit_or(tb.i64_le(i + n - 1).bit_xor(pat2))
+        y := x.bit_and(9187201950435737471).wrapping_add(9187201950435737471)
+        mut m := y.bit_or(x).bit_not().bit_and(HIGH_BITS)
+        while m != 0
+            at := i + m.trailing_zeros().shr(3)
+            if prefix_at(tb, pb, at)
+                return at
+            m = m.bit_and(m.wrapping_sub(1))
+        i += 8
     while i <= last
-        if t.b.u8(i) == first
-            mut k := 1
-            while k < n and t.b.u8(i + k) == pb.u8(k)
-                k += 1
-            if k == n
-                return i
+        if tb.u8(i) == first and prefix_at(tb, pb, i)
+            return i
         i += 1
     -1
+
+## Whether `pb` lies at byte `at` of `tb` (it fits).
+fn prefix_at(tb bytes, pb bytes, at int) bool
+    mut k := 0
+    while k < pb.len()
+        if tb.u8(at + k) != pb.u8(k)
+            return false
+        k += 1
+    true
 
 ## The ASCII characters a match can start with (empty: no restriction, because
 ## the pattern can match the empty string or starts with `.`). Assertions are
@@ -1574,8 +1596,8 @@ pub fn compile(pattern str) Regex ! RegexError
         rcode: [],
         rtab: [],
         rclo: [],
-        fwd: Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: []),
-        rev: Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: []),
+        fwd: Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [], rep: -1),
+        rev: Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [], rep: -1),
         prefix: [],
         pre: "",
         one: OnePass(sid: [], next: [], mask: [], fin: []),
@@ -1599,9 +1621,12 @@ pub fn compile(pattern str) Regex ! RegexError
             re.fwd = build_dfa(re, re.code, re.tab, re.clo, true)
             re.rev = build_dfa(re, re.rcode, re.rtab, re.rclo, false)
             if re.rev.k == 0
-                re.fwd = Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [])
+                re.fwd = Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [], rep: -1)
             if re.fwd.k > 0
                 re.fwd.skip = skip_ranges(re.fwd, re.start)
+                r := free_char(re, re.code)
+                re.fwd.rep = r
+                re.rev.rep = r
                 if re.fwd.skip.len() > 0
                     re.fwd.skip2 = ranges_of(second_set(re))
             if re.fwd.k > 0 and re.groups > 1
@@ -1625,6 +1650,10 @@ struct Dfa
     ## The same for the character after a match's first one (see
     ## `second_set`); empty when that filter is not used.
     skip2 List[int]
+    ## An ASCII character no instruction takes, which every byte of 128 or
+    ## more steps as when no instruction takes a character outside ASCII
+    ## (see `free_char`); -1 when such a byte hands the search to the VM.
+    rep int
 
 ## The states being built: the instructions of each, in priority order.
 struct B
@@ -1698,7 +1727,7 @@ MAX_DFA_PROG := 1500
 ## reached reading the text in reverse from a match end.
 fn build_dfa(re Regex, code List[int], tab List[int], clo List[int], forward bool) Dfa
     n := code.len() / 4
-    empty := Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [])
+    empty := Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [], rep: -1)
     if clo.len() == 0 or n > MAX_DFA_PROG
         return empty
     # Split the characters into classes no instruction tells apart: each
@@ -1804,7 +1833,7 @@ fn build_dfa(re Regex, code List[int], tab List[int], clo List[int], forward boo
             full.push(b.trans[st * kc + cmap[ch]])
             ch += 1
         st += 1
-    Dfa(k: kc, cmap: cmap, trans: full, hit0: b.flags[0].bit_and(2), skip: [], skip2: [])
+    Dfa(k: kc, cmap: cmap, trans: full, hit0: b.flags[0].bit_and(2), skip: [], skip2: [], rep: -1)
 
 ## Where the leftmost-first match from `start` ends: -1 for none, -2 when the
 ## text has a character outside ASCII (the VM takes over). With `earliest`,
@@ -1874,9 +1903,11 @@ fn dfa_forward(d Dfa, text bytes, start int, earliest bool) int
                     s = r
                     pos += 8
                     continue
-        c := text.u8(pos)
+        mut c := text.u8(pos)
         if c >= 128
-            return -2
+            if d.rep < 0
+                return -2
+            c = d.rep
         t := d.trans[s.bit_or(c)]
         s = t.shr(2)
         pos += 1
@@ -1888,6 +1919,51 @@ fn dfa_forward(d Dfa, text bytes, start int, earliest bool) int
             if t.bit_and(1) != 0
                 break
     last
+
+## When no consuming instruction of `code` can take a character outside
+## ASCII, an ASCII character none of them takes, else -1. With one, the DFAs
+## step each byte of such a character as that ASCII character: no thread
+## takes it, so no match spans it, and a thread started inside it dies at its
+## next byte. Case folding and `.` can take such characters, so they give
+## -1, as do negated classes and the Unicode classes (std.regex.10).
+fn free_char(re Regex, code List[int]) int
+    n := code.len() / 4
+    mut pc := 0
+    while pc < n
+        op := code[pc * 4]
+        x := code[pc * 4 + 1]
+        if op == I_ANY or op == I_ANYNL
+            return -1
+        if op == I_CHAR and x >= 128
+            return -1
+        if op == I_FOLD and (x >= 128 or is_alpha(x))
+            return -1
+        if op == I_CLASS
+            if code[pc * 4 + 2] == 1 or re.cls_neg[x] == 1
+                return -1
+            mut i := re.cls_at[x]
+            end := if x + 1 < re.cls_at.len() then re.cls_at[x + 1] else re.cls_items.len()
+            while i < end
+                kind := re.cls_items[i]
+                if kind == 0 and re.cls_items[i + 2] >= 128
+                    return -1
+                if kind == 2 or (kind == 1 and re.cls_items[i + 1] > 13)
+                    return -1
+                i += 3
+        pc += 1
+    mut c := 0
+    while c < 128
+        mut taken := false
+        pc = 0
+        while pc < n and not taken
+            op := code[pc * 4]
+            if op == I_CHAR or op == I_FOLD or op == I_CLASS
+                taken = takes(re, code, re.tab, pc, c)
+            pc += 1
+        if not taken
+            return c
+        c += 1
+    -1
 
 ## The ranges of the ASCII characters that leave the start state of `d`
 ## (the others take it back to itself with no flag), as the constants that
@@ -2042,9 +2118,11 @@ fn dfa_backward(d Dfa, text bytes, start int, end int) int
     if d.hit0 != 0
         found = pos
     while pos > start
-        c := text.u8(pos - 1)
+        mut c := text.u8(pos - 1)
         if c >= 128
-            return -2
+            if d.rep < 0
+                return -2
+            c = d.rep
         t := d.trans[s.bit_or(c)]
         s = t.shr(2)
         pos -= 1
@@ -2254,6 +2332,12 @@ struct Chars
 fn Chars.of(mut self, t Text, i int) int
     if t.ascii or i < 0
         return i
+    # Eight bytes at a time: a character starts at every byte that is not a
+    # continuation byte (top bits 10).
+    while self.at + 8 <= i
+        w := t.b.i64_le(self.at)
+        self.n += 8 - w.bit_and(w.shl(1).bit_not()).bit_and(HIGH_BITS).count_ones()
+        self.at += 8
     while self.at < i
         c := t.b.u8(self.at)
         if c < 128 or c >= 192
