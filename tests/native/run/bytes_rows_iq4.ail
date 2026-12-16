@@ -1,0 +1,151 @@
+# type.bytes.69 (ADR 1569): `sums_iq4_nl`, `sums_iq4_xs`, `rows_iq4_nl` and `rows_iq4_xs`, bit for bit what a loop over
+# the blocks written with the formats' definitions gives: every remainder of the four-block kernel loop, one plane and
+# three, one token and several, odd row counts, activations of -128, and every IQ4_XS scale from -32 to 31.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Noise with every eleventh byte -128, the activation `vpsignb` cannot negate.
+fn acts(n int, seed int) bytes
+    b := noise(n, seed)
+    bytes.from_list([(if i % 11 == 3 then 128 else b.u8(i)).to_u8() for i in 0..n])
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i]
+            return false
+    true
+
+## Bytes a block of 32 weights: IQ4_NL 18; IQ4_XS 136 a super-block of eight.
+fn bytes_of(kind int, nblocks int) int
+    if kind == 9 then 18 * nblocks else 17 * nblocks
+
+## `n` blocks of `kind` (9 IQ4_NL, 10 IQ4_XS; `n` a multiple of 8 for IQ4_XS): noise, with a half-precision `d` (a
+## subnormal, a negative, a zero and a large one among them) at the start of every block or super-block.
+fn blocks(kind int, n int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    st := if kind == 9 then 18 else 136
+    count := if kind == 9 then n else n / 8
+    body := noise(count * st, seed)
+    mut out := List[u8]()
+    for b in 0..count
+        out.push_f16_le(pool[(b * 7 + seed) % pool.len()])
+        for i in 2..st
+            out.push_u8(body.u8(b * st + i))
+    bytes.from_list(out)
+
+fn kv(n int) int
+    [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113][n]
+
+## Weight `j` of block `b` of the row at byte `o` of `w`, by the definition of type.bytes.69.
+fn weight(kind int, w bytes, o int, b int, j int) int
+    at := if kind == 9 then o + 18 * b + 2 else o + 136 * (b / 8) + 8 + 16 * (b % 8)
+    v := w.u8(at + j % 16)
+    kv(if j < 16 then v & 15 else v >> 4)
+
+fn scale(kind int, w bytes, o int, b int) float
+    if kind == 9
+        return w.f16_le(o + 18 * b)
+    sb := o + 136 * (b / 8)
+    i := b % 8
+    ls := ((w.u8(sb + 4 + i / 2) >> (4 * (i % 2))) & 15) | (((w.u16_le(sb + 2) >> (2 * i)) & 3) << 4)
+    w.f16_le(sb) * (ls - 32).to_float()
+
+fn ref_sums(kind int, w bytes, x bytes, nb int) List[int]
+    mut out := List[int]()
+    for b in 0..nb
+        mut s := 0
+        for j in 0..32
+            s += weight(kind, w, 0, b, j) * x.i8(32 * b + j)
+        out.push(s)
+    out
+
+fn sums(label str, kind int, nb int)
+    w := blocks(kind, nb, 11 + nb)
+    x := acts(32 * nb, 40 + nb)
+    mut got := [7, 7, 7]
+    if kind == 9
+        got.sums_iq4_nl(w, x)
+    else
+        got.sums_iq4_xs(w, x)
+    print("{label} {got == ref_sums(kind, w, x, nb)} {got.len()}")
+
+## The loop a caller writes without `rows_iq4_nl` and `rows_iq4_xs`: `k` tokens of `planes` planes, `xs` their planes
+## one after the other (token `t`'s plane `p` at `(planes * t + p) * cols`).
+fn ref_rows(
+    kind int,
+    w bytes,
+    xs bytes,
+    planes int,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+) List[float]
+    k := sx.len() / nb
+    cols := 32 * nb
+    mut ys := List[float]()
+    for r in r0..r1
+        o := r * bytes_of(kind, nb)
+        for j in 0..k
+            mut acc := 0.0
+            for h in 0..nb
+                mut vs := List[int]()
+                for p in 0..planes
+                    base := (planes * j + p) * cols + 32 * h
+                    mut s := 0
+                    for t in 0..32
+                        s += weight(kind, w, o, h, t) * xs.i8(base + t)
+                    vs.push(s)
+                d := scale(kind, w, o, h)
+                if planes == 1
+                    acc = acc + d * (sx[h * k + j] * vs[0].to_float() + cx[h * k + j])
+                else
+                    v := vs[0].wrapping_add(vs[1] << 8).wrapping_add(vs[2] << 16)
+                    acc = acc + d * sx[h * k + j] * v.to_float()
+            ys.push(acc)
+    ys
+
+fn rows(label str, kind int, k int, planes int, nrows int, nb int)
+    w := blocks(kind, nrows * nb, 5 + nrows)
+    mut xs := noise(0, 1)
+    for t in 0..k * planes
+        xs = xs.concat(acts(32 * nb, 200 + t))
+    xt := xs.block_i8(32 * nb)
+    sx := fl(nb * k, 2)
+    cx := if planes == 1 then fl(nb * k, 6) else []
+    mut ys := [1.5]
+    if kind == 9
+        ys.rows_iq4_nl(w, xt, sx, cx, nb, 1, nrows)
+    else
+        ys.rows_iq4_xs(w, xt, sx, cx, nb, 1, nrows)
+    want := [1.5].concat(ref_rows(kind, w, xs, planes, sx, cx, nb, 1, nrows))
+    print("{label} {same(ys, want)} {ys.len()}")
+
+fn main()
+    for nb in [1, 2, 3, 4, 5, 7, 8, 9, 13]
+        sums("iq4_nl sums nb {nb}", 9, nb)
+    for nb in [8, 16, 24, 40]
+        sums("iq4_xs sums nb {nb}", 10, nb)
+    for kind in [9, 10]
+        name := if kind == 9 then "iq4_nl" else "iq4_xs"
+        nb := if kind == 9 then 5 else 8
+        rows("{name} one token one plane odd rows", kind, 1, 1, 9, nb)
+        rows("{name} one token one plane even rows", kind, 1, 1, 8, if kind == 9 then 4 else 16)
+        rows("{name} one token three planes", kind, 1, 3, 7, nb)
+        rows("{name} four tokens one plane", kind, 4, 1, 5, nb)
+        rows("{name} seven tokens one plane", kind, 7, 1, 4, nb)
+        rows("{name} two tokens three planes", kind, 2, 3, 6, if kind == 9 then 9 else 16)
+        rows("{name} sixteen tokens one plane", kind, 16, 1, 3, nb)
+        rows("{name} many rows", kind, 1, 1, 70, 8)

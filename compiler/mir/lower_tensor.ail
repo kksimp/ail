@@ -114,6 +114,28 @@ fn Lower.tensor_matmul_q(mut self, r Val, vs List[Val], npos ast.Pos) Val?
     self.tensor_trap_if(msg, "std.tensor.28", npos)
     Val(id: call("rt.tensor_matmul_q", [r.id, vs[0].id, vs[1].id, vs[2].id], t), ty: t)
 
+## `w[a..b].matmul_q(kind, m, x)` with `w` a variable or a field: the slice read in place (its bounds and trap those of
+## a slice, type.bytes.4), so no copy of the rows is made (std.tensor.28); none for any other receiver.
+fn Lower.matmul_q_slice_call(mut self, recv ast.Expr, args List[ast.Arg], npos ast.Pos) Val?
+    base := dot_slice_base(recv)?
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    l := deref_use(self.lower_value(base, none)?, expr_pos(base))
+    if l.ty != Ty.Bytes
+        return none
+    side := self.bdot_side(l, recv)?
+    t := Ty.Tensor(Ty.F32)
+    kind := self.lower_value(args[0].value, Ty.Str)?
+    m := self.lower_value(args[1].value, Ty.Int)?
+    x := deref_use(self.lower_value(args[2].value, t)?, expr_pos(args[2].value))
+    if kind.ty != Ty.Str or m.ty != Ty.Int or not same_ty(x.ty, t)
+        return none
+    n := op("sub", [side.to, side.from], Ty.Int)
+    msg := call("rt.tensor_matmul_q_fault_n", [n, kind.id, m.id, x.id], Ty.Int)
+    self.tensor_trap_if(msg, "std.tensor.28", npos)
+    Val(id: call("rt.tensor_matmul_q_at", [side.list, side.from, kind.id, m.id, x.id], t), ty: t)
+
 ## `tensor.NAME(...)`: `from`, `from_f32`, `from_f32_le`, `zeros` and `from_fn` (std.tensor.2, std.tensor.25, std.tensor.26).
 fn Lower.lower_tensor_call(mut self, name str, args List[ast.Arg], npos ast.Pos, want Ty?) Val?
     if name == "from"
