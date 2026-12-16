@@ -204,7 +204,7 @@ fn Lower.lower_tensor_from_fn(mut self, args List[ast.Arg], npos ast.Pos) Val?
     if rv := r
         if rv.ty == Ty.Int or rv.ty == Ty.Float or rv.ty == Ty.F32
             et = rv.ty
-            call(push_fn(et), [out, rv.id], Ty.Unit)
+            call(tensor_push_fn(et), [out, rv.id], Ty.Unit)
         else
             problem(
                 expr_pos(f.value),
@@ -216,6 +216,13 @@ fn Lower.lower_tensor_from_fn(mut self, args List[ast.Arg], npos ast.Pos) Val?
     t := Ty.Tensor(et)
     Val(id: call("rt.tensor_from_shape", [out, konst(tensor_kind(et), Ty.Int), shape], t), ty: t)
 
+## The push of an element of type `et` onto the word list that `rt.tensor_from_shape` reads: an `f32` as the
+## double that holds it, 8 bytes, not a `List[f32]`'s single (ADR 1592).
+fn tensor_push_fn(et Ty) str
+    if et == Ty.F32
+        return "rt.list_pushf"
+    push_fn(et)
+
 ## `t.map(|x| e)` (std.tensor.8): `e` is lowered inline in a loop over the elements in
 ## row-major order; its type (`int` or `float`) is the new element type.
 fn Lower.lower_tensor_map(mut self, r Val, args List[ast.Arg], npos ast.Pos) Val?
@@ -225,7 +232,9 @@ fn Lower.lower_tensor_map(mut self, r Val, args List[ast.Arg], npos ast.Pos) Val
     x := f.param else return unsupported(npos, "`.map()` with this argument")
     e := tensor_elem(r.ty)
     xe := e
-    items := call("rt.tensor_to_list", [r.id], Ty.List(xe))
+    # `rt.tensor_to_list` gives 8-byte words: a `Tensor[f32]`'s elements widened, so the list is a
+    # `List[float]` and each element is read as the `f32` it holds (ADR 1592).
+    items := call("rt.tensor_to_list", [r.id], Ty.List(if e == Ty.F32 then Ty.Float else e))
     n := op("len", [items], Ty.Int)
     out := call("rt.list_new", [n], Ty.List(Ty.Int))
     c := count_open(n)
@@ -237,7 +246,7 @@ fn Lower.lower_tensor_map(mut self, r Val, args List[ast.Arg], npos ast.Pos) Val
     if vv := v
         if vv.ty == Ty.Int or vv.ty == Ty.Float or vv.ty == Ty.F32
             et = vv.ty
-            call(push_fn(et), [out, vv.id], Ty.Unit)
+            call(tensor_push_fn(et), [out, vv.id], Ty.Unit)
         else
             problem(
                 expr_pos(f.value),
