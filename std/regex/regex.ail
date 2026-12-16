@@ -1596,8 +1596,8 @@ pub fn compile(pattern str) Regex ! RegexError
         rcode: [],
         rtab: [],
         rclo: [],
-        fwd: Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], rep: -1),
-        rev: Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], rep: -1),
+        fwd: Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [], rep: -1),
+        rev: Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [], rep: -1),
         prefix: [],
         pre: "",
         one: OnePass(sid: [], next: [], mask: [], fin: []),
@@ -1621,12 +1621,14 @@ pub fn compile(pattern str) Regex ! RegexError
             re.fwd = build_dfa(re, re.code, re.tab, re.clo, true)
             re.rev = build_dfa(re, re.rcode, re.rtab, re.rclo, false)
             if re.rev.k == 0
-                re.fwd = Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], rep: -1)
+                re.fwd = Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [], rep: -1)
             if re.fwd.k > 0
                 re.fwd.skip = skip_ranges(re.fwd, re.start)
                 r := free_char(re, re.code)
                 re.fwd.rep = r
                 re.rev.rep = r
+                if re.fwd.skip.len() > 0
+                    re.fwd.skip2 = ranges_of(second_set(re))
             if re.fwd.k > 0 and re.groups > 1
                 re.one = build_one(re)
     re
@@ -1645,6 +1647,9 @@ struct Dfa
     ## Pairs of word constants, one per range of the characters that leave the
     ## start state (see `skip_ranges`); empty when the search can't skip.
     skip List[int]
+    ## The same for the character after a match's first one (see
+    ## `second_set`); empty when that filter is not used.
+    skip2 List[int]
     ## An ASCII character no instruction takes, which every byte of 128 or
     ## more steps as when no instruction takes a character outside ASCII
     ## (see `free_char`); -1 when such a byte hands the search to the VM.
@@ -1722,7 +1727,7 @@ MAX_DFA_PROG := 1500
 ## reached reading the text in reverse from a match end.
 fn build_dfa(re Regex, code List[int], tab List[int], clo List[int], forward bool) Dfa
     n := code.len() / 4
-    empty := Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], rep: -1)
+    empty := Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [], rep: -1)
     if clo.len() == 0 or n > MAX_DFA_PROG
         return empty
     # Split the characters into classes no instruction tells apart: each
@@ -1828,7 +1833,7 @@ fn build_dfa(re Regex, code List[int], tab List[int], clo List[int], forward boo
             full.push(b.trans[st * kc + cmap[ch]])
             ch += 1
         st += 1
-    Dfa(k: kc, cmap: cmap, trans: full, hit0: b.flags[0].bit_and(2), skip: [], rep: -1)
+    Dfa(k: kc, cmap: cmap, trans: full, hit0: b.flags[0].bit_and(2), skip: [], skip2: [], rep: -1)
 
 ## Where the leftmost-first match from `start` ends: -1 for none, -2 when the
 ## text has a character outside ASCII (the VM takes over). With `earliest`,
@@ -1849,7 +1854,7 @@ fn dfa_forward(d Dfa, text bytes, start int, earliest bool) int
     mut slow := 0
     while pos < end
         if s == 0 and skips
-            pos = skip_to(d.skip, text, pos)
+            pos = skip_to(d.skip, d.skip2, text, pos)
             if pos >= end
                 break
         # Eight ASCII characters at a time while no step meets a flag; a word
@@ -1975,13 +1980,20 @@ fn skip_ranges(d Dfa, start List[int]) List[int]
         if start[c] == 0 and d.trans[c] != 0
             return []
         c += 1
+    ranges_of(start)
+
+## The word constants of the ranges of the set `flags` (128 flags; empty
+## for no flags or more than three ranges).
+fn ranges_of(flags List[int]) List[int]
+    if flags.len() == 0
+        return []
     ones := 72340172838076673
     mut out := List[int]()
-    c = 0
+    mut c := 0
     while c < 128
-        if start[c] == 1
+        if flags[c] == 1
             lo := c
-            while c + 1 < 128 and start[c + 1] == 1
+            while c + 1 < 128 and flags[c + 1] == 1
                 c += 1
             if out.len() == 6
                 return []
@@ -1990,34 +2002,110 @@ fn skip_ranges(d Dfa, start List[int]) List[int]
         c += 1
     out
 
-## The first byte at or after `pos` that is in one of the ranges of `sk` or
-## is 128 or more, or `text.len()`. Bytes before the first one of 128 or more
-## in a word see no carry from it, so the lowest mark is exact.
-fn skip_to(sk List[int], text bytes, pos0 int) int
+## The ASCII characters that can follow the first character of a match:
+## those the instructions reached after one consuming instruction of the
+## start take. Empty when a match can end after one character (or none),
+## or when most characters can follow (the filter would not skip).
+fn second_set(re Regex) List[int]
+    code := re.code
+    clo := re.clo
+    n := code.len() / 4
+    mut flags := [0 for k0 in 0..128]
+    off0 := clo[n]
+    mut j := 1
+    while j <= clo[off0]
+        pc := clo[off0 + j]
+        if code[pc * 4] == I_MATCH
+            return []
+        off := clo[pc]
+        mut k := 1
+        while k <= clo[off]
+            q := clo[off + k]
+            if code[q * 4] == I_MATCH
+                return []
+            mut c := 0
+            while c < 128
+                if flags[c] == 0 and takes(re, code, re.tab, q, c)
+                    flags[c] = 1
+                c += 1
+            k += 1
+        j += 1
+    mut count := 0
+    for f in flags
+        count += f
+    if count > 64
+        return []
+    flags
+
+## The top bit of each byte of `w` (ASCII bytes) in one of three ranges,
+## given by their constants (an unused range is 0, 0: never in it).
+fn in3(w int, a0 int, b0 int, a1 int, b1 int, a2 int, b2 int) int
+    x0 := w.wrapping_add(a0).bit_and(w.wrapping_add(b0).bit_not())
+    x1 := w.wrapping_add(a1).bit_and(w.wrapping_add(b1).bit_not())
+    x2 := w.wrapping_add(a2).bit_and(w.wrapping_add(b2).bit_not())
+    x0.bit_or(x1).bit_or(x2).bit_and(HIGH_BITS)
+
+## Word `k` of the constants `sk`, 0 past its end.
+fn word_at(sk List[int], k int) int
+    if k < sk.len() then sk[k] else 0
+
+## Whether ASCII byte `c` is in a range of `sk`.
+fn in_ranges1(c int, sk List[int]) bool
+    mut k := 0
+    while k < sk.len()
+        lo := 128 - sk[k].bit_and(255)
+        hi := 127 - sk[k + 1].bit_and(255)
+        if lo <= c and c <= hi
+            return true
+        k += 2
+    false
+
+## The first byte at or after `pos` that may start a match, or `text.len()`:
+## a byte in a range of `sk` that is followed by one in `sk2` (or by a byte
+## of 128 or more, or by the end; any byte when `sk2` is empty), or a byte of
+## 128 or more. Eight places at a time. Bytes before the first one of 128 or
+## more in a word see no carry from it, so the lowest mark is exact; a word of
+## next bytes with such a byte is tested on its first bytes alone.
+fn skip_to(sk List[int], sk2 List[int], text bytes, pos0 int) int
+    a0 := word_at(sk, 0)
+    b0 := word_at(sk, 1)
+    a1 := word_at(sk, 2)
+    b1 := word_at(sk, 3)
+    a2 := word_at(sk, 4)
+    b2 := word_at(sk, 5)
+    pair := sk2.len() > 0
+    c0 := word_at(sk2, 0)
+    d0 := word_at(sk2, 1)
+    c1 := word_at(sk2, 2)
+    d1 := word_at(sk2, 3)
+    c2 := word_at(sk2, 4)
+    d2 := word_at(sk2, 5)
     mut pos := pos0
     end := text.len()
-    while pos + 8 <= end
+    while pos + 9 <= end
         w := text.i64_le(pos)
-        mut hit := w
-        mut k := 0
-        while k < sk.len()
-            hit = hit.bit_or(w.wrapping_add(sk[k]).bit_and(w.wrapping_add(sk[k + 1]).bit_not()))
-            k += 2
-        hit = hit.bit_and(HIGH_BITS)
-        if hit != 0
-            return pos + hit.trailing_zeros().shr(3)
+        hi := w.bit_and(HIGH_BITS)
+        if hi != 0
+            m := in3(w, a0, b0, a1, b1, a2, b2).bit_or(hi)
+            return pos + m.trailing_zeros().shr(3)
+        mut m := in3(w, a0, b0, a1, b1, a2, b2)
+        if pair and m != 0
+            w1 := text.i64_le(pos + 1)
+            if w1.bit_and(HIGH_BITS) == 0
+                m = m.bit_and(in3(w1, c0, d0, c1, d1, c2, d2))
+        if m != 0
+            return pos + m.trailing_zeros().shr(3)
         pos += 8
     while pos < end
         c := text.u8(pos)
         if c >= 128
             return pos
-        mut k := 0
-        while k < sk.len()
-            lo := 128 - sk[k].bit_and(255)
-            hi := 127 - sk[k + 1].bit_and(255)
-            if lo <= c and c <= hi
+        if in_ranges1(c, sk)
+            if not pair or pos + 1 >= end
                 return pos
-            k += 2
+            n := text.u8(pos + 1)
+            if n >= 128 or in_ranges1(n, sk2)
+                return pos
         pos += 1
     end
 
