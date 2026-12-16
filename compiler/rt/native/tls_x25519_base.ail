@@ -1,0 +1,237 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## X25519 public keys from a table (#2428). A TLS server makes one key share per handshake:
+## `x25519(k, 9)`, a full Montgomery ladder of 255 steps. The same point is k * B on the
+## Edwards curve that is birationally equivalent (RFC 7748 4.1: u = (1 + y) / (1 - y)), and
+## there a table of multiples of B, made once per server key (`xb_table`), turns it into 64
+## additions and 4 doublings. The method is the fixed-base one of the public-domain ref10
+## Ed25519 code (an algorithm port, written fresh): 64 signed digits of 4 bits, a row of
+## 8 multiples per byte position. Every step reads every entry of its row and selects by
+## masks, so no branch or index depends on the scalar.
+##
+## Elements are the ten limbs of tls_x25519_fast.ail. A point is extended (X, Y, Z, T), four
+## elements at one address (320 bytes); a table entry is (y + x, y - x, 2d * x * y) of an
+## affine point, three elements (240 bytes).
+
+## A table: 32 rows of 8 entries, row `r` holding j * 256^r * B for j = 1 to 8.
+XB_ENTRY := 240
+XB_ROW := 1920
+XB_BYTES := 61440
+
+## Set the element `o` to the ten limbs given.
+fn xb_limbs(o int, l List[int])
+    for i in 0..10
+        tls_set(o, i, l[i])
+
+## 2d, d = -121665/121666 mod 2^255 - 19.
+fn xb_d2(o int)
+    xb_limbs(o, [
+        45281625,
+        27714825,
+        36363642,
+        13898781,
+        229458,
+        15978800,
+        54557047,
+        27058993,
+        29715967,
+        9444199,
+    ])
+
+## The element `v` (a small number).
+fn xb_small(o int, v int)
+    for i in 0..10
+        tls_set(o, i, 0)
+    tls_set(o, 0, v)
+
+## r = p + q for extended points (the complete formula for a = -1, add-2008-hwcd-3), with `q`
+## given as (Y + X, Y - X, 2d * T, 2 * Z) in `q`'s cached form when `nz` is 1, or as a table
+## entry (Z = 1) when `nz` is 0. `r` may be `p`; `s` is scratch for 8 elements.
+fn xb_add_cached(r int, p int, q int, nz int, s int)
+    a := s
+    b := s + 80
+    c := s + 160
+    d := s + 240
+    e := s + 320
+    f := s + 400
+    g := s + 480
+    h := s + 560
+    x2_sub(e, p + 80, p)
+    x2_mul(a, e, q + 80)
+    x2_add(e, p + 80, p)
+    x2_mul(b, e, q)
+    x2_mul(c, p + 240, q + 160)
+    if nz == 1
+        x2_mul(d, p + 160, q + 240)
+    else
+        x2_add(d, p + 160, p + 160)
+    x2_sub(e, b, a)
+    x2_sub(f, d, c)
+    x2_add(g, d, c)
+    x2_add(h, b, a)
+    x2_mul(r, e, f)
+    x2_mul(r + 80, g, h)
+    x2_mul(r + 160, f, g)
+    x2_mul(r + 240, e, h)
+
+## The cached form of the extended point `p` at `o` (four elements): Y + X, Y - X, 2d * T, 2 * Z.
+fn xb_cache(o int, p int, d2 int)
+    x2_add(o, p + 80, p)
+    x2_car(o)
+    x2_sub(o + 80, p + 80, p)
+    x2_car(o + 80)
+    x2_mul(o + 160, p + 240, d2)
+    x2_add(o + 240, p + 160, p + 160)
+    x2_car(o + 240)
+
+## r = p + p for an extended point (`r` may be `p`).
+fn xb_dbl(r int, p int, d2 int, s int)
+    cq := alloc_raw(320, KIND_BYTES)
+    xb_cache(cq, p, d2)
+    xb_add_cached(r, p, cq, 1, s)
+
+## The table of multiples of the base point, made once per server key (61,440 bytes).
+fn xb_table() int
+    s := alloc_raw(640, KIND_BYTES)
+    d2 := alloc_raw(80, KIND_BYTES)
+    xb_d2(d2)
+    # The 256 points, extended, before their Z is divided out.
+    pts := alloc_raw(256 * 320, KIND_BYTES)
+    base := alloc_raw(320, KIND_BYTES)
+    cur := alloc_raw(320, KIND_BYTES)
+    cb := alloc_raw(320, KIND_BYTES)
+    xb_limbs(base, [
+        52811034,
+        25909283,
+        16144682,
+        17082669,
+        27570973,
+        30858332,
+        40966398,
+        8378388,
+        20764389,
+        8758491,
+    ])
+    xb_limbs(base + 80, [
+        40265304,
+        26843545,
+        13421772,
+        20132659,
+        26843545,
+        6710886,
+        53687091,
+        13421772,
+        40265318,
+        26843545,
+    ])
+    xb_small(base + 160, 1)
+    x2_mul(base + 240, base, base + 80)
+    for r in 0..32
+        copy_bytes(cur, base, 320)
+        xb_cache(cb, base, d2)
+        for j in 0..8
+            copy_bytes(pts + (r * 8 + j) * 320, cur, 320)
+            if j < 7
+                xb_add_cached(cur, cur, cb, 1, s)
+        if r < 31
+            for _ in 0..8
+                xb_dbl(base, base, d2, s)
+    # Divide out every Z with one inversion (Montgomery's trick): pre[k] = Z0 * ... * Zk.
+    pre := alloc_raw(256 * 80, KIND_BYTES)
+    copy_bytes(pre, pts + 160, 80)
+    for k in 1..256
+        x2_mul(pre + k * 80, pre + (k - 1) * 80, pts + k * 320 + 160)
+    inv := alloc_raw(80, KIND_BYTES)
+    zi := alloc_raw(80, KIND_BYTES)
+    x := alloc_raw(80, KIND_BYTES)
+    y := alloc_raw(80, KIND_BYTES)
+    x2_inv(inv, pre + 255 * 80)
+    tab := alloc_raw(XB_BYTES, KIND_BYTES)
+    mut k := 255
+    while k >= 0
+        pk := pts + k * 320
+        if k > 0
+            x2_mul(zi, inv, pre + (k - 1) * 80)
+            x2_mul(inv, inv, pk + 160)
+        else
+            x2_copy(zi, inv)
+        x2_mul(x, pk, zi)
+        x2_mul(y, pk + 80, zi)
+        en := tab + k * XB_ENTRY
+        x2_add(en, y, x)
+        x2_car(en)
+        x2_sub(en + 80, y, x)
+        x2_car(en + 80)
+        x2_mul(en + 160, x, y)
+        x2_mul(en + 160, en + 160, d2)
+        k -= 1
+    tab
+
+## The entry for digit `e` (-8 to 8) of row `r` at `o`: every entry of the row is read and the
+## one wanted kept by masks; a negative digit swaps y + x and y - x and negates 2d * x * y.
+fn xb_select(o int, tab int, r int, e int)
+    neg := e.shr(63).bit_and(1)
+    a := e.bit_xor(0 - neg) + neg
+    xb_small(o, 1)
+    xb_small(o + 80, 1)
+    xb_small(o + 160, 0)
+    row := tab + r * XB_ROW
+    for j in 0..8
+        m := 0 - (a.bit_xor(j + 1) - 1).shr(63).bit_and(1)
+        en := row + j * XB_ENTRY
+        for i in 0..30
+            v := load64(o + 8 * i)
+            store64(o + 8 * i, v.bit_xor(v.bit_xor(load64(en + 8 * i)).bit_and(m)))
+    x2_sel(o, o + 80, neg)
+    nm := 0 - neg
+    for i in 0..10
+        v := tls_get(o + 160, i)
+        tls_set(o + 160, i, v.bit_xor(v.bit_xor(0 - v).bit_and(nm)))
+
+## `x25519_base(q, n)` with the table `tab` of `xb_table`: the same 32 bytes at `q`.
+fn x25519_base_tab(q int, n int, tab int)
+    z := alloc_raw(32, KIND_BYTES)
+    for i in 0..32
+        store8(z + i, load8(n + i))
+    store8(z + 31, load8(z + 31).bit_and(127).bit_or(64))
+    store8(z, load8(z).bit_and(248))
+    # The scalar as 64 digits of -8 to 8 (the clamped scalar is below 2^255, so the last
+    # digit takes the carry).
+    dg := alloc_raw(512, KIND_BYTES)
+    for i in 0..32
+        b := load8(z + i)
+        store64(dg + 16 * i, b.bit_and(15))
+        store64(dg + 16 * i + 8, b.shr(4))
+    mut c := 0
+    for i in 0..63
+        v := load64(dg + 8 * i) + c
+        c = (v + 8).shr(4)
+        store64(dg + 8 * i, v - c.shl(4))
+    store64(dg + 504, load64(dg + 504) + c)
+    s := alloc_raw(640, KIND_BYTES)
+    d2 := alloc_raw(80, KIND_BYTES)
+    xb_d2(d2)
+    h := alloc_raw(320, KIND_BYTES)
+    t := alloc_raw(240, KIND_BYTES)
+    xb_small(h, 0)
+    xb_small(h + 80, 1)
+    xb_small(h + 160, 1)
+    xb_small(h + 240, 0)
+    for r in 0..32
+        xb_select(t, tab, r, load64(dg + 8 * (2 * r + 1)))
+        xb_add_cached(h, h, t, 0, s)
+    for _ in 0..4
+        xb_dbl(h, h, d2, s)
+    for r in 0..32
+        xb_select(t, tab, r, load64(dg + 16 * r))
+        xb_add_cached(h, h, t, 0, s)
+    # u = (Z + Y) / (Z - Y).
+    num := alloc_raw(80, KIND_BYTES)
+    den := alloc_raw(80, KIND_BYTES)
+    x2_add(num, h + 160, h + 80)
+    x2_sub(den, h + 160, h + 80)
+    x2_car(den)
+    x2_inv(den, den)
+    x2_mul(num, num, den)
+    x2_pack(q, num, s)

@@ -296,15 +296,7 @@ fn rows_qx_one(
     store64(blk + 56, rb)
     store64(blk + 72, load64(list_addr(cx) + 16))
     a2 := rows4_a2()
-    if kind == 13 and a2
-        vec_rows4q8_q41a(blk)
-    elif kind == 13
-        vec_rows4q8_q41(blk)
-    elif kind == 14 and a2
-        vec_rows4q8_q51a(blk)
-    elif kind == 14
-        vec_rows4q8_q51(blk)
-    elif kind == 0 and a2
+    if kind == 0 and a2
         vec_rows4q8_q4a(blk)
     elif kind == 0
         vec_rows4q8_q4(blk)
@@ -336,20 +328,6 @@ fn vec_rows4q8_q4a(blk int)
 fn vec_rows4q8_q5(blk int)
     rows4qx_def(7, blk)
 
-## `rt.vec_rows4q8_q41`, `_q41a`, `_q51` and `_q51a(blk)`: one Q4_1 (20 bytes a block) or Q5_1 (24) token, four rows at a
-## time, each row's weights made as `2 * q - K` and folded as `rq41_def` folds (compiler/rt/native/rows_q41.ail).
-fn vec_rows4q8_q41(blk int)
-    rows4qx_def(13, blk)
-
-fn vec_rows4q8_q41a(blk int)
-    rows4qx_def(13, blk)
-
-fn vec_rows4q8_q51(blk int)
-    rows4qx_def(14, blk)
-
-fn vec_rows4q8_q51a(blk int)
-    rows4qx_def(14, blk)
-
 fn vec_rows4q8_q5a(blk int)
     rows4qx_def(7, blk)
 
@@ -380,21 +358,15 @@ fn rows4qx_def(kind int, blk int)
             mut v := 0
             for j in 0..32
                 mut q := 0
-                if kind == 13 or kind == 14
-                    q = 2 * rq41_q(kind, w + st * b, j) - (if kind == 14 then 31 else 15)
-                elif kind == 0
+                if kind == 0
                     q = ((load8(w + st * b + 2 + j % 16) >> (4 * (j / 16))) & 15) - 8
                 elif kind == 7
                     q = bq_moe_w(7, w + st * b, j)
                 else
                     q = bq_iq4_w(kind, w, b, j)
                 v += q * rows_q8_i8(load8(x + 32 * b + j))
-            d := rows_f16(w + st * b)
-            if kind == 13 or kind == 14
-                c := (if kind == 14 then 15.5 else 7.5) * d + rows_f16(w + st * b + 2)
-                acc = acc + (0.5 * d * (loadf(sxd + 8 * b) * v.to_float()) + c * loadf(cxd + 8 * b))
-            else
-                acc = acc + d * (loadf(sxd + 8 * b) * v.to_float() + loadf(cxd + 8 * b))
+            acc = acc
+                + rows_f16(w + st * b) * (loadf(sxd + 8 * b) * v.to_float() + loadf(cxd + 8 * b))
         storef(out, acc)
         out += 8
         w += rb

@@ -1,11 +1,11 @@
-# 1592. `ys.rows_q3_k_sb`: Q3_K rows with one activation scale a super-block, the same bits everywhere
+# 1585. `ys.rows_q3_k_sb`: Q3_K rows with one activation scale a super-block, the same bits everywhere
 
 - **Status:** Accepted (experimental in 0.3)
 - **Date:** 2026-12-13
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer's call of 2026-12-13 that ail-llm's prompts reach llama.cpp's speed first
 - **Topic:** 04 — Types
 - **Spec rules:** [type.bytes.81](../spec/04-types.md)
-- **Relates to:** [ADR 1590](1590-rows-q6k-sb.md), [ADR 1567](1567-rows-q3k-q2k.md)
+- **Relates to:** [ADR 1582](1582-rows-q6k-sb.md), [ADR 1567](1567-rows-q3k-q2k.md)
 
 The ADR and spec rule numbers are provisional; the integrator assigns them.
 
@@ -14,7 +14,7 @@ The ADR and spec rule numbers are provisional; the integrator assigns them.
 ail-llm's 8-bit prompt mode runs Q3_K rows through `rows_q3_k` (`vec_rq3k` for token lanes), which takes an activation scale
 and a rounding correction for every group of 16 and folds each group in double. On a Q3_K_S file that kernel was 76% of a
 450-token prompt pass, about 30 GMAC/s a core on the cloud x86-64 box, and the prompt ran at a third of llama.cpp's speed.
-llama.cpp quantizes activations with one scale per 256 and joins the Q3_K group scales in integers. ADR 1590 made that form
+llama.cpp quantizes activations with one scale per 256 and joins the Q3_K group scales in integers. ADR 1582 made that form
 for Q6_K (`rows_q6_k_sb`); Q3_K has the same group layout.
 
 ## Decision
