@@ -2199,20 +2199,9 @@ fn mutex_unlock(m int, v int) int
     0
 
 ## A group record: the task count, whether `wait_all` reported, the tasks,
-## whether it was cancelled, its owner (`G_OWNER`), the room in the task list
-## (`G_CAP`) and whether it keeps finished tasks for their results (`G_KEEP`).
+## whether it was cancelled, and its owner (`G_OWNER`).
 fn group_new() int
-    alloc(56, KIND_ENV)
-
-## A `TaskGroup[T]` (`TaskGroup[! E]` too): `wait_all` reads every task's
-## result, so finished tasks stay in the list.
-fn group_new_kept() int
-    g := group_new()
-    store64(g + G_KEEP, 1)
-    g
-
-G_CAP := 40
-G_KEEP := 48
+    alloc(40, KIND_ENV)
 
 ## Who waits for a group's tasks (conc.task.10, ADR 0996): 0 the block that made
 ## it, 1 the `unique` struct whose field holds it, 2 nobody any more (released).
@@ -2235,44 +2224,18 @@ fn group_add(g int, rec int)
         if not wait_done_dl(rec, true)
             group_trap(rec)
         return
-    mut n := load64(g)
+    n := load64(g)
     arr := load64(g + 16)
-    if n == load64(g + G_CAP)
-        if load64(g + G_KEEP) == 0 and arr != 0
-            n = group_drop_done(g, arr, n)
-        # The list doubles when at least half of it is still in use, so a
-        # long-lived group (an accept loop's) costs a constant per add.
-        if 2 * n >= load64(g + G_CAP)
-            room := if n < 4 then 8 else 2 * n
-            bigger := alloc(8 * room, KIND_ENV)
-            for i in 0..n
-                store64(bigger + 8 * i, load64(arr + 8 * i))
-            task_wb(g + 16)
-            store64(g + 16, bigger)
-            store64(g + G_CAP, room)
-    task_wb(load64(g + 16) + 8 * n)
+    if arr == 0 or n % 8 == 0
+        bigger := alloc(8 * (n + 8), KIND_ENV)
+        for i in 0..n
+            store64(bigger + 8 * i, load64(arr + 8 * i))
+        task_wb(g + 16)
+        store64(g + 16, bigger)
     store64(load64(g + 16) + 8 * n, rec)
     store64(g, n + 1)
     if load64(g + 24) != 0
         task_cancel(rec)
-
-## Takes the tasks of a `TaskGroup()` that finished without a trap or an
-## error out of its list (they have nothing left for `wait_all` to report,
-## conc.task.8), keeping the others in order; the new count.
-fn group_drop_done(g int, arr int, n int) int
-    mut k := 0
-    for i in 0..n
-        rec := load64(arr + 8 * i)
-        if atomic_load(rec + T_STATE) != 2
-            if k != i
-                task_wb(arr + 8 * k)
-                store64(arr + 8 * k, rec)
-            k += 1
-    for i in k..n
-        task_wb(arr + 8 * i)
-        store64(arr + 8 * i, 0)
-    store64(g, k)
-    k
 
 ## `g.wait_all()` on a `TaskGroup[T]`: how many results there are to collect
 ## after `group_wait`: none when a task trapped or failed.
