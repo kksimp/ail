@@ -58,6 +58,7 @@ pub struct codegen.Image
 pub fn codegen.new_image() codegen.Image
 pub fn codegen.add_str(mut img codegen.Image, sym str, s str) [mutates]  ## A string object (native-abi.md §2) in the read-only data, once per symbol.
 pub fn codegen.f64_sym(x float) str  ## The symbol of a float constant in the read-only data (`add_f64`).
+pub fn codegen.add_v32(mut img codegen.Image, bits int) str [mutates]  ## A vector constant in the read-only data: the 64 bits `bits` four times (32 bytes, aligned to 32), which a `Vec4` or a
 pub struct codegen.Sites  ## The module's sites, shared by reference: a code generator keeps one per
     pub list List[mir.Site]
 pub fn codegen.add_f64(mut img codegen.Image, x float) str [mutates]  ## A float constant in the read-only data; gives its symbol.
@@ -100,4 +101,4 @@ pub fn codegen.wrap_block(f mir.Func, order List[int], dom mir.Doms, blocks List
 pub fn codegen.div_magic(d int) List[int]  ## Division by the constant `d` (3 <= d < 2^31) with a multiply, after
 ```
 
-trimmed to fit 2000 tokens (~1889); dropped: private items
+trimmed to fit 2000 tokens (~1952); dropped: private items
