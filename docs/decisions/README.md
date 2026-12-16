@@ -1348,3 +1348,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1580](1580-str-bytes-in-place.md) | `s.to_bytes()` read in place, `b[a..b].to_str()` and `bytes.from_list(xs).to_str()` in one copy (`AIL_OPT_OFF=strbytes`) *(delegated)* | Accepted | 2026-12-16 |
 | [1582](1582-rows-q6k-sb.md) | `ys.rows_q6_k_sb(...)`: Q6_K prompt blocks with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.80) *(delegated)* | Accepted | 2026-12-13 |
 | [1583](1583-attend-f16-keys-in-lanes-soft-cap.md) | `attend_f16` scores fused in order with keys across lanes (no reductions), and a soft cap argument (type.bytes.65) *(delegated)* | Accepted | 2026-12-13 |
+| [1584](1584-scores32-half-weights.md) | `sc.scores32_f16(...)` and `scores32_bf16`: `scores_f16`'s numbers in `f32` with `attend_f16`'s dot, one kernel on x86-64 and ARM64 with the same bits (type.bytes.77) *(delegated)* | Accepted | 2026-12-13 |
