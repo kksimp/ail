@@ -1,0 +1,457 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## X25519 on five limbs of 51 bits (#2428). The Montgomery ladder of `tls_x25519_fast.ail` (RFC 7748) on
+## elements of five unsigned 51-bit limbs, so a product is 25 full 64 x 64 products (15 for a square), not
+## the 100 of ten limbs: each product's low word and high word (`mulhi_u64`) split at bit 51, the low part
+## summed into its limb and the rest into the next, so no sum needs a carry flag. Inputs of a product stay
+## under 2^54 (sums of two carried elements, or a difference with 2p added), so a product is under 2^112.
+## Straight-line arithmetic and masked swaps only: nothing branches on or indexes by a secret.
+## Elements are 5 words (40 bytes).
+
+X5M := 2251799813685247
+
+## The carried element of the five limb sums `l` and the five sums `h` of the parts at the next limb up
+## (h4 wraps to limb 0 as 19, split so that 19 times it stays in 64 bits).
+fn x5_fold(o int, l0 int, l1 int, l2 int, l3 int, l4 int, h0 int, h1 int, h2 int, h3 int, h4 int)
+    mut r0 := l0 + 19 * h4.bit_and(X5M)
+    mut r1 := l1 + h0 + 19 * h4.shr(51)
+    mut r2 := l2 + h1
+    mut r3 := l3 + h2
+    mut r4 := l4 + h3
+    r1 += r0.shr(51)
+    r0 = r0.bit_and(X5M)
+    r2 += r1.shr(51)
+    r1 = r1.bit_and(X5M)
+    r3 += r2.shr(51)
+    r2 = r2.bit_and(X5M)
+    r4 += r3.shr(51)
+    r3 = r3.bit_and(X5M)
+    r0 += 19 * r4.shr(51)
+    r4 = r4.bit_and(X5M)
+    r1 += r0.shr(51)
+    r0 = r0.bit_and(X5M)
+    tls_set(o, 0, r0)
+    tls_set(o, 1, r1)
+    tls_set(o, 2, r2)
+    tls_set(o, 3, r3)
+    tls_set(o, 4, r4)
+
+## o = a * b.
+fn x5_mul(o int, a int, b int)
+    a0 := tls_get(a, 0)
+    a1 := tls_get(a, 1)
+    a2 := tls_get(a, 2)
+    a3 := tls_get(a, 3)
+    a4 := tls_get(a, 4)
+    b0 := tls_get(b, 0)
+    b1 := tls_get(b, 1)
+    b2 := tls_get(b, 2)
+    b3 := tls_get(b, 3)
+    b4 := tls_get(b, 4)
+    b1x19 := b1 * 19
+    b2x19 := b2 * 19
+    b3x19 := b3 * 19
+    b4x19 := b4 * 19
+    p00 := a0 * b0
+    q00 := mulhi_u64(a0, b0)
+    p01 := a1 * b4x19
+    q01 := mulhi_u64(a1, b4x19)
+    p02 := a2 * b3x19
+    q02 := mulhi_u64(a2, b3x19)
+    p03 := a3 * b2x19
+    q03 := mulhi_u64(a3, b2x19)
+    p04 := a4 * b1x19
+    q04 := mulhi_u64(a4, b1x19)
+    l0 := p00.bit_and(X5M)
+        + p01.bit_and(X5M)
+        + p02.bit_and(X5M)
+        + p03.bit_and(X5M)
+        + p04.bit_and(X5M)
+    h0 := p00.shr(51).bit_and(8191).bit_or(q00.shl(13))
+        + p01.shr(51).bit_and(8191).bit_or(q01.shl(13))
+        + p02.shr(51).bit_and(8191).bit_or(q02.shl(13))
+        + p03.shr(51).bit_and(8191).bit_or(q03.shl(13))
+        + p04.shr(51).bit_and(8191).bit_or(q04.shl(13))
+    p10 := a0 * b1
+    q10 := mulhi_u64(a0, b1)
+    p11 := a1 * b0
+    q11 := mulhi_u64(a1, b0)
+    p12 := a2 * b4x19
+    q12 := mulhi_u64(a2, b4x19)
+    p13 := a3 * b3x19
+    q13 := mulhi_u64(a3, b3x19)
+    p14 := a4 * b2x19
+    q14 := mulhi_u64(a4, b2x19)
+    l1 := p10.bit_and(X5M)
+        + p11.bit_and(X5M)
+        + p12.bit_and(X5M)
+        + p13.bit_and(X5M)
+        + p14.bit_and(X5M)
+    h1 := p10.shr(51).bit_and(8191).bit_or(q10.shl(13))
+        + p11.shr(51).bit_and(8191).bit_or(q11.shl(13))
+        + p12.shr(51).bit_and(8191).bit_or(q12.shl(13))
+        + p13.shr(51).bit_and(8191).bit_or(q13.shl(13))
+        + p14.shr(51).bit_and(8191).bit_or(q14.shl(13))
+    p20 := a0 * b2
+    q20 := mulhi_u64(a0, b2)
+    p21 := a1 * b1
+    q21 := mulhi_u64(a1, b1)
+    p22 := a2 * b0
+    q22 := mulhi_u64(a2, b0)
+    p23 := a3 * b4x19
+    q23 := mulhi_u64(a3, b4x19)
+    p24 := a4 * b3x19
+    q24 := mulhi_u64(a4, b3x19)
+    l2 := p20.bit_and(X5M)
+        + p21.bit_and(X5M)
+        + p22.bit_and(X5M)
+        + p23.bit_and(X5M)
+        + p24.bit_and(X5M)
+    h2 := p20.shr(51).bit_and(8191).bit_or(q20.shl(13))
+        + p21.shr(51).bit_and(8191).bit_or(q21.shl(13))
+        + p22.shr(51).bit_and(8191).bit_or(q22.shl(13))
+        + p23.shr(51).bit_and(8191).bit_or(q23.shl(13))
+        + p24.shr(51).bit_and(8191).bit_or(q24.shl(13))
+    p30 := a0 * b3
+    q30 := mulhi_u64(a0, b3)
+    p31 := a1 * b2
+    q31 := mulhi_u64(a1, b2)
+    p32 := a2 * b1
+    q32 := mulhi_u64(a2, b1)
+    p33 := a3 * b0
+    q33 := mulhi_u64(a3, b0)
+    p34 := a4 * b4x19
+    q34 := mulhi_u64(a4, b4x19)
+    l3 := p30.bit_and(X5M)
+        + p31.bit_and(X5M)
+        + p32.bit_and(X5M)
+        + p33.bit_and(X5M)
+        + p34.bit_and(X5M)
+    h3 := p30.shr(51).bit_and(8191).bit_or(q30.shl(13))
+        + p31.shr(51).bit_and(8191).bit_or(q31.shl(13))
+        + p32.shr(51).bit_and(8191).bit_or(q32.shl(13))
+        + p33.shr(51).bit_and(8191).bit_or(q33.shl(13))
+        + p34.shr(51).bit_and(8191).bit_or(q34.shl(13))
+    p40 := a0 * b4
+    q40 := mulhi_u64(a0, b4)
+    p41 := a1 * b3
+    q41 := mulhi_u64(a1, b3)
+    p42 := a2 * b2
+    q42 := mulhi_u64(a2, b2)
+    p43 := a3 * b1
+    q43 := mulhi_u64(a3, b1)
+    p44 := a4 * b0
+    q44 := mulhi_u64(a4, b0)
+    l4 := p40.bit_and(X5M)
+        + p41.bit_and(X5M)
+        + p42.bit_and(X5M)
+        + p43.bit_and(X5M)
+        + p44.bit_and(X5M)
+    h4 := p40.shr(51).bit_and(8191).bit_or(q40.shl(13))
+        + p41.shr(51).bit_and(8191).bit_or(q41.shl(13))
+        + p42.shr(51).bit_and(8191).bit_or(q42.shl(13))
+        + p43.shr(51).bit_and(8191).bit_or(q43.shl(13))
+        + p44.shr(51).bit_and(8191).bit_or(q44.shl(13))
+    mut r0 := l0 + 19 * h4.bit_and(X5M)
+    mut r1 := l1 + h0 + 19 * h4.shr(51)
+    mut r2 := l2 + h1
+    mut r3 := l3 + h2
+    mut r4 := l4 + h3
+    r1 += r0.shr(51)
+    r0 = r0.bit_and(X5M)
+    r2 += r1.shr(51)
+    r1 = r1.bit_and(X5M)
+    r3 += r2.shr(51)
+    r2 = r2.bit_and(X5M)
+    r4 += r3.shr(51)
+    r3 = r3.bit_and(X5M)
+    r0 += 19 * r4.shr(51)
+    r4 = r4.bit_and(X5M)
+    r1 += r0.shr(51)
+    r0 = r0.bit_and(X5M)
+    tls_set(o, 0, r0)
+    tls_set(o, 1, r1)
+    tls_set(o, 2, r2)
+    tls_set(o, 3, r3)
+    tls_set(o, 4, r4)
+
+## o = a * a.
+fn x5_sq(o int, a int)
+    a0 := tls_get(a, 0)
+    a1 := tls_get(a, 1)
+    a2 := tls_get(a, 2)
+    a3 := tls_get(a, 3)
+    a4 := tls_get(a, 4)
+    d0 := a0 * 2
+    d1 := a1 * 2
+    d2 := a2 * 2
+    d3 := a3 * 2
+    a3x19 := a3 * 19
+    a4x19 := a4 * 19
+    p00 := a0 * a0
+    q00 := mulhi_u64(a0, a0)
+    p01 := d1 * a4x19
+    q01 := mulhi_u64(d1, a4x19)
+    p02 := d2 * a3x19
+    q02 := mulhi_u64(d2, a3x19)
+    l0 := p00.bit_and(X5M) + p01.bit_and(X5M) + p02.bit_and(X5M)
+    h0 := p00.shr(51).bit_and(8191).bit_or(q00.shl(13))
+        + p01.shr(51).bit_and(8191).bit_or(q01.shl(13))
+        + p02.shr(51).bit_and(8191).bit_or(q02.shl(13))
+    p10 := d0 * a1
+    q10 := mulhi_u64(d0, a1)
+    p11 := d2 * a4x19
+    q11 := mulhi_u64(d2, a4x19)
+    p12 := a3 * a3x19
+    q12 := mulhi_u64(a3, a3x19)
+    l1 := p10.bit_and(X5M) + p11.bit_and(X5M) + p12.bit_and(X5M)
+    h1 := p10.shr(51).bit_and(8191).bit_or(q10.shl(13))
+        + p11.shr(51).bit_and(8191).bit_or(q11.shl(13))
+        + p12.shr(51).bit_and(8191).bit_or(q12.shl(13))
+    p20 := d0 * a2
+    q20 := mulhi_u64(d0, a2)
+    p21 := a1 * a1
+    q21 := mulhi_u64(a1, a1)
+    p22 := d3 * a4x19
+    q22 := mulhi_u64(d3, a4x19)
+    l2 := p20.bit_and(X5M) + p21.bit_and(X5M) + p22.bit_and(X5M)
+    h2 := p20.shr(51).bit_and(8191).bit_or(q20.shl(13))
+        + p21.shr(51).bit_and(8191).bit_or(q21.shl(13))
+        + p22.shr(51).bit_and(8191).bit_or(q22.shl(13))
+    p30 := d0 * a3
+    q30 := mulhi_u64(d0, a3)
+    p31 := d1 * a2
+    q31 := mulhi_u64(d1, a2)
+    p32 := a4 * a4x19
+    q32 := mulhi_u64(a4, a4x19)
+    l3 := p30.bit_and(X5M) + p31.bit_and(X5M) + p32.bit_and(X5M)
+    h3 := p30.shr(51).bit_and(8191).bit_or(q30.shl(13))
+        + p31.shr(51).bit_and(8191).bit_or(q31.shl(13))
+        + p32.shr(51).bit_and(8191).bit_or(q32.shl(13))
+    p40 := d0 * a4
+    q40 := mulhi_u64(d0, a4)
+    p41 := d1 * a3
+    q41 := mulhi_u64(d1, a3)
+    p42 := a2 * a2
+    q42 := mulhi_u64(a2, a2)
+    l4 := p40.bit_and(X5M) + p41.bit_and(X5M) + p42.bit_and(X5M)
+    h4 := p40.shr(51).bit_and(8191).bit_or(q40.shl(13))
+        + p41.shr(51).bit_and(8191).bit_or(q41.shl(13))
+        + p42.shr(51).bit_and(8191).bit_or(q42.shl(13))
+    mut r0 := l0 + 19 * h4.bit_and(X5M)
+    mut r1 := l1 + h0 + 19 * h4.shr(51)
+    mut r2 := l2 + h1
+    mut r3 := l3 + h2
+    mut r4 := l4 + h3
+    r1 += r0.shr(51)
+    r0 = r0.bit_and(X5M)
+    r2 += r1.shr(51)
+    r1 = r1.bit_and(X5M)
+    r3 += r2.shr(51)
+    r2 = r2.bit_and(X5M)
+    r4 += r3.shr(51)
+    r3 = r3.bit_and(X5M)
+    r0 += 19 * r4.shr(51)
+    r4 = r4.bit_and(X5M)
+    r1 += r0.shr(51)
+    r0 = r0.bit_and(X5M)
+    tls_set(o, 0, r0)
+    tls_set(o, 1, r1)
+    tls_set(o, 2, r2)
+    tls_set(o, 3, r3)
+    tls_set(o, 4, r4)
+
+## o = a squared `n` times.
+fn x5_sqn(o int, a int, n int)
+    x5_sq(o, a)
+    for _ in 1..n
+        x5_sq(o, o)
+
+fn x5_add(o int, a int, b int)
+    tls_set(o, 0, tls_get(a, 0) + tls_get(b, 0))
+    tls_set(o, 1, tls_get(a, 1) + tls_get(b, 1))
+    tls_set(o, 2, tls_get(a, 2) + tls_get(b, 2))
+    tls_set(o, 3, tls_get(a, 3) + tls_get(b, 3))
+    tls_set(o, 4, tls_get(a, 4) + tls_get(b, 4))
+
+## o = a - b + 2p, with every limb of `b` under 2^52 (a carried element).
+fn x5_sub(o int, a int, b int)
+    tls_set(o, 0, tls_get(a, 0) + 4503599627370458 - tls_get(b, 0))
+    tls_set(o, 1, tls_get(a, 1) + 4503599627370494 - tls_get(b, 1))
+    tls_set(o, 2, tls_get(a, 2) + 4503599627370494 - tls_get(b, 2))
+    tls_set(o, 3, tls_get(a, 3) + 4503599627370494 - tls_get(b, 3))
+    tls_set(o, 4, tls_get(a, 4) + 4503599627370494 - tls_get(b, 4))
+
+## Swap `p` and `q` when `b` is 1, by masks.
+fn x5_sel(p int, q int, b int)
+    c := 0 - b
+    t0 := c.bit_and(tls_get(p, 0).bit_xor(tls_get(q, 0)))
+    tls_set(p, 0, tls_get(p, 0).bit_xor(t0))
+    tls_set(q, 0, tls_get(q, 0).bit_xor(t0))
+    t1 := c.bit_and(tls_get(p, 1).bit_xor(tls_get(q, 1)))
+    tls_set(p, 1, tls_get(p, 1).bit_xor(t1))
+    tls_set(q, 1, tls_get(q, 1).bit_xor(t1))
+    t2 := c.bit_and(tls_get(p, 2).bit_xor(tls_get(q, 2)))
+    tls_set(p, 2, tls_get(p, 2).bit_xor(t2))
+    tls_set(q, 2, tls_get(q, 2).bit_xor(t2))
+    t3 := c.bit_and(tls_get(p, 3).bit_xor(tls_get(q, 3)))
+    tls_set(p, 3, tls_get(p, 3).bit_xor(t3))
+    tls_set(q, 3, tls_get(q, 3).bit_xor(t3))
+    t4 := c.bit_and(tls_get(p, 4).bit_xor(tls_get(q, 4)))
+    tls_set(p, 4, tls_get(p, 4).bit_xor(t4))
+    tls_set(q, 4, tls_get(q, 4).bit_xor(t4))
+
+## o = a * 121665 (the curve's (A - 2) / 4); a limb of a difference times 2^17 needs the high word too.
+fn x5_mul_a24(o int, a int)
+    p0 := tls_get(a, 0) * 121665
+    q0 := mulhi_u64(tls_get(a, 0), 121665)
+    p1 := tls_get(a, 1) * 121665
+    q1 := mulhi_u64(tls_get(a, 1), 121665)
+    p2 := tls_get(a, 2) * 121665
+    q2 := mulhi_u64(tls_get(a, 2), 121665)
+    p3 := tls_get(a, 3) * 121665
+    q3 := mulhi_u64(tls_get(a, 3), 121665)
+    p4 := tls_get(a, 4) * 121665
+    q4 := mulhi_u64(tls_get(a, 4), 121665)
+    x5_fold(
+        o,
+        p0.bit_and(X5M),
+        p1.bit_and(X5M),
+        p2.bit_and(X5M),
+        p3.bit_and(X5M),
+        p4.bit_and(X5M),
+        p0.shr(51).bit_and(8191).bit_or(q0.shl(13)),
+        p1.shr(51).bit_and(8191).bit_or(q1.shl(13)),
+        p2.shr(51).bit_and(8191).bit_or(q2.shl(13)),
+        p3.shr(51).bit_and(8191).bit_or(q3.shl(13)),
+        p4.shr(51).bit_and(8191).bit_or(q4.shl(13)),
+    )
+
+## o = 1 / z: z^(2^255 - 21) by the usual chain of 254 squarings and 11 products.
+fn x5_inv(o int, z int)
+    z2 := alloc_raw(40, KIND_BYTES)
+    z9 := alloc_raw(40, KIND_BYTES)
+    z11 := alloc_raw(40, KIND_BYTES)
+    a := alloc_raw(40, KIND_BYTES)
+    b := alloc_raw(40, KIND_BYTES)
+    c := alloc_raw(40, KIND_BYTES)
+    x5_sq(z2, z)
+    x5_sqn(a, z2, 2)
+    x5_mul(z9, z, a)
+    x5_mul(z11, z2, z9)
+    x5_sq(a, z11)
+    x5_mul(b, z9, a)
+    x5_sqn(a, b, 5)
+    x5_mul(c, a, b)
+    x5_sqn(a, c, 10)
+    x5_mul(b, a, c)
+    x5_sqn(a, b, 20)
+    x5_mul(a, a, b)
+    x5_sqn(a, a, 10)
+    x5_mul(c, a, c)
+    x5_sqn(a, c, 50)
+    x5_mul(b, a, c)
+    x5_sqn(a, b, 100)
+    x5_mul(a, a, b)
+    x5_sqn(a, a, 50)
+    x5_mul(a, a, c)
+    x5_sqn(a, a, 5)
+    x5_mul(o, a, z11)
+
+## The element of the 32 bytes at `n` (the top bit ignored) at `o`.
+fn x5_unpack(o int, n int)
+    tls_set(o, 0, load64(n).bit_and(X5M))
+    tls_set(o, 1, load64(n + 6).shr(3).bit_and(X5M))
+    tls_set(o, 2, load64(n + 12).shr(6).bit_and(X5M))
+    tls_set(o, 3, load64(n + 19).shr(1).bit_and(X5M))
+    tls_set(o, 4, load64(n + 24).shr(12).bit_and(X5M))
+
+## The fully reduced 32 bytes of the carried element `a` at `out`.
+fn x5_pack(out int, a int)
+    mut h0 := tls_get(a, 0)
+    mut h1 := tls_get(a, 1)
+    mut h2 := tls_get(a, 2)
+    mut h3 := tls_get(a, 3)
+    mut h4 := tls_get(a, 4)
+    # Carry fully, then: is the value at least p = 2^255 - 19? Add 19 and see whether it reaches 2^255.
+    h2 += h1.shr(51)
+    h1 = h1.bit_and(X5M)
+    h3 += h2.shr(51)
+    h2 = h2.bit_and(X5M)
+    h4 += h3.shr(51)
+    h3 = h3.bit_and(X5M)
+    h0 += 19 * h4.shr(51)
+    h4 = h4.bit_and(X5M)
+    h1 += h0.shr(51)
+    h0 = h0.bit_and(X5M)
+    mut q := (h0 + 19).shr(51)
+    q = (h1 + q).shr(51)
+    q = (h2 + q).shr(51)
+    q = (h3 + q).shr(51)
+    q = (h4 + q).shr(51)
+    h0 += 19 * q
+    h1 += h0.shr(51)
+    h0 = h0.bit_and(X5M)
+    h2 += h1.shr(51)
+    h1 = h1.bit_and(X5M)
+    h3 += h2.shr(51)
+    h2 = h2.bit_and(X5M)
+    h4 += h3.shr(51)
+    h3 = h3.bit_and(X5M)
+    h4 = h4.bit_and(X5M)
+    store64(out, h0.bit_or(h1.shl(51)))
+    store64(out + 8, h1.shr(13).bit_or(h2.shl(38)))
+    store64(out + 16, h2.shr(26).bit_or(h3.shl(25)))
+    store64(out + 24, h3.shr(39).bit_or(h4.shl(12)))
+
+## The 32-byte result of the scalar `n` times the point `p` at `q` (RFC 7748).
+fn x25519_51(q int, n int, p int)
+    z := alloc_raw(32, KIND_BYTES)
+    for i in 0..32
+        store8(z + i, load8(n + i))
+    store8(z + 31, load8(z + 31).bit_and(127).bit_or(64))
+    store8(z, load8(z).bit_and(248))
+    x := alloc_raw(40, KIND_BYTES)
+    a := alloc_raw(40, KIND_BYTES)
+    b := alloc_raw(40, KIND_BYTES)
+    c := alloc_raw(40, KIND_BYTES)
+    d := alloc_raw(40, KIND_BYTES)
+    e := alloc_raw(40, KIND_BYTES)
+    f := alloc_raw(40, KIND_BYTES)
+    x5_unpack(x, p)
+    for i in 0..5
+        tls_set(b, i, tls_get(x, i))
+        tls_set(a, i, 0)
+        tls_set(c, i, 0)
+        tls_set(d, i, 0)
+    tls_set(a, 0, 1)
+    tls_set(d, 0, 1)
+    for step in 0..255
+        i := 254 - step
+        r := load8(z + i.shr(3)).shr(i.bit_and(7)).bit_and(1)
+        x5_sel(a, b, r)
+        x5_sel(c, d, r)
+        x5_add(e, a, c)
+        x5_sub(a, a, c)
+        x5_add(c, b, d)
+        x5_sub(b, b, d)
+        x5_sq(d, e)
+        x5_sq(f, a)
+        x5_mul(a, c, a)
+        x5_mul(c, b, e)
+        x5_add(e, a, c)
+        x5_sub(a, a, c)
+        x5_sq(b, a)
+        x5_sub(c, d, f)
+        x5_mul_a24(a, c)
+        x5_add(a, a, d)
+        x5_mul(c, c, a)
+        x5_mul(a, d, f)
+        x5_mul(d, b, x)
+        x5_sq(b, e)
+        x5_sel(a, b, r)
+        x5_sel(c, d, r)
+    x5_inv(c, c)
+    x5_mul(a, a, c)
+    x5_pack(q, a)

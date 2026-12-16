@@ -2250,6 +2250,27 @@ fn main()
     print(out)                           # [3.0, 3.0]
 ```
 
+**type.bytes.77** — *(experimental)* `sc.scores32_f16(q, qb, rep, kc, kb, step, hd, n, scale)` and
+`sc.scores32_bf16(q, qb, rep, kc, kb, step, hd, n, scale)` on a `List[float]` take the arguments of `scores_f16` and `scores_bf16` (`type.bytes.38`) and push
+the same `rep * n` numbers in the same order, computed in `f32`: the query
+numbers and `scale` rounded to `f32`, each key number widened exactly, `dot` with 16 partial sums (number `i` of the first
+`16 * (hd / 16)` fused into partial `i % 16`, the partials halved as `dot32`'s, `std.gpu.26`, the other numbers fused in
+order), and the number `dot * scale` rounded to `f32`, pushed as a `float`. With finite numbers the results are the same
+bits on every target, and a number does not depend on the other heads or keys of the call. The traps are those of
+`scores_f16`. `sc.scores32_f32(q, qb, rep, kc, kb, step, hd, n, scale)` is the same with keys of little-endian `f32`
+numbers (4 bytes each, so the last key ends at `kb + (n - 1) * step + 4 * hd`). *(ADR 1584)*
+
+```ail rules=type.bytes.77
+fn main()
+    mut kc := List[u8]()
+    for x in [1.0, 2.0, 0.5, 0.5]
+        kc.push_f16_le(x)
+    mut sc := List[float]()
+    # One head against two keys of two numbers: 1 * 1 + 1 * 2 and 1 * 0.5 + 1 * 0.5, times 0.5.
+    sc.scores32_f16([1.0, 1.0], 0, 1, kc, 0, 4, 2, 2, 0.5)
+    print(sc)                            # [1.5, 0.5]
+```
+
 **type.bytes.57** — *(experimental)* An 8-bit key and value cache in Q8_0 blocks (34 bytes: a little-endian half-precision
 scale `d`, then 32 `i8` weights, the block of `type.bytes.25`). `out.push_q8_0(xs)` on a `mut` `List[u8]` appends one block
 for each 32 numbers of the `List[float]` `xs`, in order. For a block, `h` is each number rounded to half precision
