@@ -2,7 +2,10 @@
 ## parser and the Pike VM of the former Rust regex engine, written in AIL and compiled
 ## with the program, so native builds match in time proportional to pattern
 ## times text (std.regex.4). The interpreter keeps the Rust engine; the two
-## agree on every vector (`tools/native-regex`). Offsets are characters.
+## agree on every vector (`tools/native-regex`). The matcher reads the text's
+## UTF-8 bytes (no list of characters is built); the offsets the API gives
+## are characters. Where the DFAs find a match, a one-pass table gives its
+## groups; the Pike VM answers the rest.
 
 ## What a pattern that does not compile is (std.regex.23).
 pub error struct RegexError "{self.message}"
@@ -56,8 +59,12 @@ pub struct Regex
     fwd Dfa
     rev Dfa
     ## The character codes every match starts with (std.regex.27), empty when
-    ## there is no such literal of 2 or more characters.
+    ## there is no such literal of 2 or more characters; `pre` is that literal as text.
     prefix List[int]
+    pre str
+    ## The one-pass table that resolves groups between the ends the DFAs
+    ## found; `fin` is empty when not built.
+    one OnePass
 
 pub struct Match
     pub start int
@@ -1346,16 +1353,21 @@ fn literal_prefix(code List[int]) List[int]
         return []
     out
 
-## The first `i >= lo` with the prefix at `text[i..]`, or -1 (std.regex.27).
-fn find_prefix(pre List[int], text List[char], lo int) int
-    n := pre.len()
-    last := text.len() - n
-    first := pre[0]
+## The first byte `i >= lo` with the prefix at `t[i..]`, or -1 (std.regex.27).
+## ASCII text searches the string itself, eight places at a time.
+fn find_prefix(re Regex, t Text, lo int) int
+    if t.ascii
+        at := t.s.find(re.pre, lo) else return -1
+        return at
+    pb := re.pre.to_bytes()
+    n := pb.len()
+    last := t.b.len() - n
+    first := pb.u8(0)
     mut i := lo
     while i <= last
-        if text[i].code() == first
+        if t.b.u8(i) == first
             mut k := 1
-            while k < n and text[i + k].code() == pre[k]
+            while k < n and t.b.u8(i + k) == pb.u8(k)
                 k += 1
             if k == n
                 return i
@@ -1562,11 +1574,17 @@ pub fn compile(pattern str) Regex ! RegexError
         rcode: [],
         rtab: [],
         rclo: [],
-        fwd: Dfa(k: 0, cmap: [], trans: [], hit0: 0),
-        rev: Dfa(k: 0, cmap: [], trans: [], hit0: 0),
+        fwd: Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: []),
+        rev: Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: []),
         prefix: [],
+        pre: "",
+        one: OnePass(sid: [], next: [], mask: [], fin: []),
     )
     re.prefix = literal_prefix(c.code)
+    mut pcs := List[char]()
+    for x in re.prefix
+        pcs.push(chr(x))
+    re.pre = pcs.join("")
     re.start = start_set(re)
     re.tab = class_tables(re, re.code)
     re.clo = closures(re.code)
@@ -1581,20 +1599,27 @@ pub fn compile(pattern str) Regex ! RegexError
             re.fwd = build_dfa(re, re.code, re.tab, re.clo, true)
             re.rev = build_dfa(re, re.rcode, re.rtab, re.rclo, false)
             if re.rev.k == 0
-                re.fwd = Dfa(k: 0, cmap: [], trans: [], hit0: 0)
+                re.fwd = Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [])
+            if re.fwd.k > 0
+                re.fwd.skip = skip_ranges(re.fwd, re.start)
+            if re.fwd.k > 0 and re.groups > 1
+                re.one = build_one(re)
     re
 
 # ---- the DFAs ----
 
 ## A DFA over the ASCII characters (`k` classes of characters no instruction
 ## tells apart, `cmap` maps a character to its class; 0 classes: not built).
-## `trans[state * 128 + c]` is the next state times 4, plus 2
-## when that state holds `Match` and 1 when it is dead (no threads).
+## `trans[state * 128 + c]` is the next state times 512 (its row times 4),
+## plus 2 when that state holds `Match` and 1 when it is dead (no threads).
 struct Dfa
     k int
     cmap List[int]
     trans List[int]
     hit0 int
+    ## Pairs of word constants, one per range of the characters that leave the
+    ## start state (see `skip_ranges`); empty when the search can't skip.
+    skip List[int]
 
 ## The states being built: the instructions of each, in priority order.
 struct B
@@ -1654,6 +1679,9 @@ fn takes(re Regex, code List[int], tab List[int], pc int, c int) bool
         return c != 10
     tab[code[pc * 4 + 3] + c] == 1
 
+## The top bit of each byte of a word: a byte of 128 or more is not ASCII.
+HIGH_BITS := -9187201950435737472
+
 ## The most states a DFA is built with; a pattern needing more matches with the VM.
 MAX_STATES := 256
 MAX_DFA_PROG := 1500
@@ -1665,7 +1693,7 @@ MAX_DFA_PROG := 1500
 ## reached reading the text in reverse from a match end.
 fn build_dfa(re Regex, code List[int], tab List[int], clo List[int], forward bool) Dfa
     n := code.len() / 4
-    empty := Dfa(k: 0, cmap: [], trans: [], hit0: 0)
+    empty := Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [])
     if clo.len() == 0 or n > MAX_DFA_PROG
         return empty
     # Split the characters into classes no instruction tells apart: each
@@ -1761,7 +1789,7 @@ fn build_dfa(re Regex, code List[int], tab List[int], clo List[int], forward boo
         return empty
     mut i := 0
     while i < b.trans.len()
-        b.trans[i] = b.trans[i] * 4 + b.flags[b.trans[i]]
+        b.trans[i] = b.trans[i] * 512 + b.flags[b.trans[i]]
         i += 1
     mut full := List[int]()
     mut st := 0
@@ -1771,55 +1799,384 @@ fn build_dfa(re Regex, code List[int], tab List[int], clo List[int], forward boo
             full.push(b.trans[st * kc + cmap[ch]])
             ch += 1
         st += 1
-    Dfa(k: kc, cmap: cmap, trans: full, hit0: b.flags[0].bit_and(2))
+    Dfa(k: kc, cmap: cmap, trans: full, hit0: b.flags[0].bit_and(2), skip: [])
 
 ## Where the leftmost-first match from `start` ends: -1 for none, -2 when the
 ## text has a character outside ASCII (the VM takes over). With `earliest`,
-## any end will do.
-fn dfa_forward(d Dfa, text List[char], start int, earliest bool) int
+## any end will do. `s` is the row of the state (state times 128), so a step
+## is one load, a shift and one test of the two flag bits.
+fn dfa_forward(d Dfa, text bytes, start int, earliest bool) int
     mut s := 0
     mut last := -1
     mut pos := start
-    end := text.len()
     if d.hit0 != 0
         if earliest
             return pos
         last = pos
+    end := text.len()
+    tr := d.trans
+    skips := d.skip.len() > 0
+    # Bytes before `slow` go one at a time: the word that holds them met a flag.
+    mut slow := 0
     while pos < end
-        c := text[pos].code()
+        if s == 0 and skips
+            pos = skip_to(d.skip, text, pos)
+            if pos >= end
+                break
+        # Eight ASCII characters at a time while no step meets a flag; a word
+        # with a flag or a byte of 128 or more goes one byte at a time.
+        if pos >= slow and pos + 8 <= end
+            w0 := text.i64_le(pos)
+            slow = pos + 8
+            if w0.bit_and(HIGH_BITS) == 0
+                mut w := w0
+                mut r := s
+                mut f := 0
+                mut t := 0
+                t = tr[r.bit_or(w.bit_and(127))]
+                f = f.bit_or(t)
+                r = t.shr(2)
+                w = w.shr(8)
+                t = tr[r.bit_or(w.bit_and(127))]
+                f = f.bit_or(t)
+                r = t.shr(2)
+                w = w.shr(8)
+                t = tr[r.bit_or(w.bit_and(127))]
+                f = f.bit_or(t)
+                r = t.shr(2)
+                w = w.shr(8)
+                t = tr[r.bit_or(w.bit_and(127))]
+                f = f.bit_or(t)
+                r = t.shr(2)
+                w = w.shr(8)
+                t = tr[r.bit_or(w.bit_and(127))]
+                f = f.bit_or(t)
+                r = t.shr(2)
+                w = w.shr(8)
+                t = tr[r.bit_or(w.bit_and(127))]
+                f = f.bit_or(t)
+                r = t.shr(2)
+                w = w.shr(8)
+                t = tr[r.bit_or(w.bit_and(127))]
+                f = f.bit_or(t)
+                r = t.shr(2)
+                w = w.shr(8)
+                t = tr[r.bit_or(w.bit_and(127))]
+                f = f.bit_or(t)
+                r = t.shr(2)
+                w = w.shr(8)
+                if f.bit_and(3) == 0
+                    s = r
+                    pos += 8
+                    continue
+        c := text.u8(pos)
         if c >= 128
             return -2
-        t := d.trans[s * 128 + c]
-        s = t / 4
+        t := d.trans[s.bit_or(c)]
+        s = t.shr(2)
         pos += 1
-        if t.bit_and(2) != 0
-            if earliest
-                return pos
-            last = pos
-        if t.bit_and(1) != 0
-            break
+        if t.bit_and(3) != 0
+            if t.bit_and(2) != 0
+                if earliest
+                    return pos
+                last = pos
+            if t.bit_and(1) != 0
+                break
     last
+
+## The ranges of the ASCII characters that leave the start state of `d`
+## (the others take it back to itself with no flag), as the constants that
+## test eight bytes at once: for a range `lo..=hi`, `(128 - lo)` and
+## `(127 - hi)` in every byte. Adding the first sets a byte's top bit when
+## it is at least `lo`; adding the second when it is more than `hi` (an ASCII
+## byte plus either stays within its byte). Empty for more than three ranges,
+## or when `start` puts no limit.
+fn skip_ranges(d Dfa, start List[int]) List[int]
+    if start.len() == 0
+        return []
+    mut c := 0
+    while c < 128
+        if start[c] == 0 and d.trans[c] != 0
+            return []
+        c += 1
+    ones := 72340172838076673
+    mut out := List[int]()
+    c = 0
+    while c < 128
+        if start[c] == 1
+            lo := c
+            while c + 1 < 128 and start[c + 1] == 1
+                c += 1
+            if out.len() == 6
+                return []
+            out.push(if lo == 0 then HIGH_BITS else (128 - lo) * ones)
+            out.push((127 - c) * ones)
+        c += 1
+    out
+
+## The first byte at or after `pos` that is in one of the ranges of `sk` or
+## is 128 or more, or `text.len()`. Bytes before the first one of 128 or more
+## in a word see no carry from it, so the lowest mark is exact.
+fn skip_to(sk List[int], text bytes, pos0 int) int
+    mut pos := pos0
+    end := text.len()
+    while pos + 8 <= end
+        w := text.i64_le(pos)
+        mut hit := w
+        mut k := 0
+        while k < sk.len()
+            hit = hit.bit_or(w.wrapping_add(sk[k]).bit_and(w.wrapping_add(sk[k + 1]).bit_not()))
+            k += 2
+        hit = hit.bit_and(HIGH_BITS)
+        if hit != 0
+            return pos + hit.trailing_zeros().shr(3)
+        pos += 8
+    while pos < end
+        c := text.u8(pos)
+        if c >= 128
+            return pos
+        mut k := 0
+        while k < sk.len()
+            lo := 128 - sk[k].bit_and(255)
+            hi := 127 - sk[k + 1].bit_and(255)
+            if lo <= c and c <= hi
+                return pos
+            k += 2
+        pos += 1
+    end
 
 ## The smallest `s` in `start..=end` with `text[s..end]` matching, scanning back
 ## from `end`: -1 for none, -2 for a character outside ASCII.
-fn dfa_backward(d Dfa, text List[char], start int, end int) int
+fn dfa_backward(d Dfa, text bytes, start int, end int) int
     mut s := 0
     mut found := -1
     mut pos := end
     if d.hit0 != 0
         found = pos
     while pos > start
-        c := text[pos - 1].code()
+        c := text.u8(pos - 1)
         if c >= 128
             return -2
-        t := d.trans[s * 128 + c]
-        s = t / 4
+        t := d.trans[s.bit_or(c)]
+        s = t.shr(2)
         pos -= 1
-        if t.bit_and(2) != 0
-            found = pos
-        if t.bit_and(1) != 0
-            break
+        if t.bit_and(3) != 0
+            if t.bit_and(2) != 0
+                found = pos
+            if t.bit_and(1) != 0
+                break
     found
+
+# ---- groups in one pass ----
+
+## Where the DFAs found a match, the groups follow from the one path through
+## the program that takes exactly those characters, when each step has one
+## way to go. State `q` stands for the empty transitions followed from pc
+## `pcs[q]` (0, or a consuming instruction plus 1; `sid` maps a pc to its
+## state). For an ASCII character `c`, `next[q * 128 + c]` is the state after
+## taking it (-1: no thread takes it, -2: more than one could) and
+## `mask[q * 128 + c]` the capture words set to the position before it (bit
+## `k`: word `k`); `fin[q]` is the mask on the way to `Match` (-1: none, -2:
+## the state is not one-pass).
+struct OnePass
+    sid List[int]
+    next List[int]
+    mask List[int]
+    fin List[int]
+
+## The most instructions a one-pass table is built for, and the most capture words.
+MAX_ONE_PROG := 600
+MAX_ONE_SLOTS := 62
+
+fn build_one(re Regex) OnePass
+    empty := OnePass(sid: [], next: [], mask: [], fin: [])
+    code := re.code
+    n := code.len() / 4
+    if n > MAX_ONE_PROG or 2 * re.groups > MAX_ONE_SLOTS
+        return empty
+    # States: pc 0, then the pc after every consuming instruction.
+    mut sid := [-1 for k0 in 0..(n + 1)]
+    mut pcs := [0]
+    sid[0] = 0
+    mut pc := 0
+    while pc < n
+        op := code[pc * 4]
+        if op == I_CHAR or op == I_FOLD or op == I_ANY or op == I_ANYNL or op == I_CLASS
+            if sid[pc + 1] < 0
+                sid[pc + 1] = pcs.len()
+                pcs.push(pc + 1)
+        pc += 1
+    ns := pcs.len()
+    mut next := [-1 for k1 in 0..(ns * 128)]
+    mut mask := [0 for k2 in 0..(ns * 128)]
+    mut fin := [-1 for k3 in 0..ns]
+    mut seen := [0 for k4 in 0..n]
+    mut stamp := 0
+    mut st := List[int]()
+    mut q := 0
+    while q < ns
+        stamp += 1
+        st.clear()
+        st.push(pcs[q])
+        st.push(0)
+        mut bad := false
+        while st.len() > 0 and not bad
+            m := st[st.len() - 1]
+            st.pop()
+            at := st[st.len() - 1]
+            st.pop()
+            if seen[at] == stamp
+                bad = true
+                break
+            seen[at] = stamp
+            op := code[at * 4]
+            if op == I_JMP
+                st.push(code[at * 4 + 1])
+                st.push(m)
+            elif op == I_SPLIT
+                st.push(code[at * 4 + 2])
+                st.push(m)
+                st.push(code[at * 4 + 1])
+                st.push(m)
+            elif op == I_SAVE
+                st.push(at + 1)
+                st.push(m.bit_or(1.shl(code[at * 4 + 1])))
+            elif op == I_MATCH
+                fin[q] = m
+            elif op == I_ASSERT
+                bad = true
+            else
+                to := sid[at + 1]
+                mut c := 0
+                while c < 128
+                    if takes(re, code, re.tab, at, c)
+                        i := q * 128 + c
+                        if next[i] == -1
+                            next[i] = to
+                            mask[i] = m
+                        else
+                            next[i] = -2
+                    c += 1
+        if bad
+            fin[q] = -2
+            mut c := 0
+            while c < 128
+                next[q * 128 + c] = -2
+                c += 1
+        q += 1
+    OnePass(sid: sid, next: next, mask: mask, fin: fin)
+
+## The groups of the match `text[s..e]` into `res` by the one-pass table:
+## false when a step is not one-pass or a character is not ASCII (the Pike VM
+## answers then).
+fn one_run(o OnePass, text bytes, s int, e int, mut res List[int]) bool
+    mut j := 0
+    while j < res.len()
+        res[j] = -1
+        j += 1
+    mut q := 0
+    mut pos := s
+    while pos < e
+        c := text.u8(pos)
+        if c >= 128
+            return false
+        i := q * 128 + c
+        nx := o.next[i]
+        if nx < 0
+            return false
+        mut m := o.mask[i]
+        while m != 0
+            res[m.trailing_zeros()] = pos
+            m = m.bit_and(m - 1)
+        q = nx
+        pos += 1
+    mut m := o.fin[q]
+    if m < 0
+        return false
+    while m != 0
+        res[m.trailing_zeros()] = e
+        m = m.bit_and(m - 1)
+    true
+
+# ---- the text ----
+
+## The text a search reads: its UTF-8 bytes, which are the string itself when
+## every character is ASCII (`s.to_bytes()` shares them then). The matcher's
+## positions are byte offsets; the API turns them into characters (std.regex.5).
+struct Text
+    s str
+    b bytes
+    ascii bool
+
+fn text_of(s str) Text
+    Text(s: s, b: s.to_bytes(), ascii: s.len() == s.byte_len())
+
+## The width in bytes of the character whose first byte is `b0`.
+fn width_of(b0 int) int
+    if b0 < 128
+        return 1
+    if b0 < 224
+        return 2
+    if b0 < 240
+        return 3
+    4
+
+## The code point at byte `i` of `t` (well-formed UTF-8: it came from a `str`).
+fn dec(t bytes, i int) int
+    b0 := t.u8(i)
+    if b0 < 128
+        return b0
+    if b0 < 224
+        return (b0 - 192) * 64 + (t.u8(i + 1) - 128)
+    if b0 < 240
+        return ((b0 - 224) * 64 + (t.u8(i + 1) - 128)) * 64 + (t.u8(i + 2) - 128)
+    (((b0 - 240) * 64 + (t.u8(i + 1) - 128)) * 64 + (t.u8(i + 2) - 128)) * 64 + (t.u8(i + 3) - 128)
+
+## The byte after the character at byte `i`, or `i + 1` at the end (an empty
+## match there moves the search past the text).
+fn next_at(t bytes, i int) int
+    if i >= t.len()
+        return i + 1
+    i + width_of(t.u8(i))
+
+## The code point of the character that ends at byte `i` (`i > 0`).
+fn dec_before(t bytes, i int) int
+    mut j := i - 1
+    while j > 0 and t.u8(j) >= 128 and t.u8(j) < 192
+        j -= 1
+    dec(t, j)
+
+## The byte offset of character `n` of `t` (`0 <= n <= t.s.len()`).
+fn byte_of(t Text, n int) int
+    if t.ascii
+        return n
+    mut i := 0
+    mut k := 0
+    while k < n
+        i += width_of(t.b.u8(i))
+        k += 1
+    i
+
+## Byte offsets to character offsets, walking from the last answer: the
+## offsets a search reports come in increasing order, groups within their match.
+struct Chars
+    at int
+    n int
+
+fn Chars.of(mut self, t Text, i int) int
+    if t.ascii or i < 0
+        return i
+    while self.at < i
+        c := t.b.u8(self.at)
+        if c < 128 or c >= 192
+            self.n += 1
+        self.at += 1
+    while self.at > i
+        self.at -= 1
+        c := t.b.u8(self.at)
+        if c < 128 or c >= 192
+            self.n -= 1
+    self.n
 
 # ---- the matcher ----
 
@@ -1847,21 +2204,23 @@ fn class_matches(re Regex, k int, n int, fold bool) bool
 fn is_line_end(c int) bool
     c == 10 or c == 13 or c == 8232 or c == 8233
 
-fn holds(a int, text List[char], pos int) bool
-    before := pos > 0 and is_word(text[pos - 1].code())
-    after := pos < text.len() and is_word(text[pos].code())
+## Assertion `a` at byte `pos`. A word character is ASCII, so a byte of 128
+## or more next to `pos` is never one.
+fn holds(a int, text bytes, pos int) bool
+    before := pos > 0 and is_word(text.u8(pos - 1))
+    after := pos < text.len() and is_word(text.u8(pos))
     if a == 0
         return pos == 0
     if a == 1
         return pos == text.len()
     if a == 2
-        return pos == 0 or text[pos - 1].code() == 10
+        return pos == 0 or text.u8(pos - 1) == 10
     if a == 3
-        return pos == text.len() or text[pos].code() == 10
+        return pos == text.len() or text.u8(pos) == 10
     if a == 6
-        return pos == 0 or is_line_end(text[pos - 1].code())
+        return pos == 0 or is_line_end(dec_before(text, pos))
     if a == 7
-        return pos == text.len() or is_line_end(text[pos].code())
+        return pos == text.len() or is_line_end(dec(text, pos))
     if a == 4
         return before != after
     before == after
@@ -1886,7 +2245,7 @@ struct Vm
 
 fn new_vm(re Regex, slots int) Vm
     n := re.code.len() / 4
-    if re.fwd.k == 0 or slots > 2
+    if re.fwd.k == 0
         return full_vm(re, slots)
     Vm(
         n: n,
@@ -1898,7 +2257,7 @@ fn new_vm(re Regex, slots int) Vm
         caps: [0],
         work_at: 2 * n * slots,
         st: [0],
-        res: if slots == 2 then [-1, -1] else [],
+        res: [-1 for k3 in 0..slots],
         ready: false,
     )
 
@@ -1957,7 +2316,7 @@ fn add_fast(re Regex, mut vm Vm, w int, off int)
 ## reachable consuming instruction (and `Match`) to list `w`. The stack holds
 ## instruction numbers to try later, and below a negative word `-1 - slot` the
 ## capture word to put back when that branch is done.
-fn add(re Regex, mut vm Vm, w int, pc0 int, pos int, text List[char])
+fn add(re Regex, mut vm Vm, w int, pc0 int, pos int, text bytes)
     base := w * vm.n
     stamp := vm.mem[vm.stamp_at + w]
     mut sp := 0
@@ -2009,10 +2368,11 @@ fn add(re Regex, mut vm Vm, w int, pc0 int, pos int, text List[char])
 ## words, two per group and -1 for a group that didn't take part, are left in
 ## `vm.res`. With `earliest` the first match found is returned without
 ## resolving priorities, which is enough to say whether there is one.
-fn exec(re Regex, text List[char], start0 int, earliest bool, mut vm Vm) bool
+fn exec(re Regex, t Text, start0 int, earliest bool, mut vm Vm) bool
+    text := t.b
     mut start := start0
     if re.prefix.len() > 0 and not re.anchored
-        at := find_prefix(re.prefix, text, start0)
+        at := find_prefix(re, t, start0)
         if at < 0
             return false
         start = at
@@ -2029,11 +2389,13 @@ fn exec(re Regex, text List[char], start0 int, earliest bool, mut vm Vm) bool
                     vm.res[0] = s
                     vm.res[1] = e
                     return true
+                if re.one.fin.len() > 0 and one_run(re.one, text, s, e, mut vm.res)
+                    return true
                 return pike(re, text, s, earliest, mut vm)
     pike(re, text, start, earliest, mut vm)
 
 ## The Pike VM search (see `exec`).
-fn pike(re Regex, text List[char], start int, earliest bool, mut vm Vm) bool
+fn pike(re Regex, text bytes, start int, earliest bool, mut vm Vm) bool
     if not vm.ready
         vm.fill(re)
     if re.anchored and start > 0
@@ -2048,7 +2410,7 @@ fn pike(re Regex, text List[char], start int, earliest bool, mut vm Vm) bool
     fast := re.clo.len() > 0 and vm.slots <= 2
     while true
         if vm.mem[vm.cnt_at + cur] == 0 and not matched and not re.anchored and re.start.len() > 0
-            while pos < text.len() and text[pos].code() < 128 and re.start[text[pos].code()] == 0
+            while pos < text.len() and text.u8(pos) < 128 and re.start[text.u8(pos)] == 0
                 pos += 1
         if not matched and (not re.anchored or pos == start)
             mut j := 0
@@ -2063,7 +2425,8 @@ fn pike(re Regex, text List[char], start int, earliest bool, mut vm Vm) bool
                 add(re, mut vm, cur, 0, pos, text)
         if vm.mem[vm.cnt_at + cur] == 0 and (matched or re.anchored or pos >= text.len())
             break
-        c := if pos < text.len() then text[pos].code() else -1
+        c := if pos < text.len() then dec(text, pos) else -1
+        after := if c < 128 then pos + 1 else pos + width_of(text.u8(pos))
         nxt := 1 - cur
         vm.mem[vm.cnt_at + nxt] = 0
         vm.mem[vm.stamp_at + nxt] += 1
@@ -2106,48 +2469,44 @@ fn pike(re Regex, text List[char], start int, earliest bool, mut vm Vm) bool
                 if fast
                     add_fast(re, mut vm, nxt, re.clo[pc])
                 else
-                    add(re, mut vm, nxt, pc + 1, pos + 1, text)
+                    add(re, mut vm, nxt, pc + 1, after, text)
             k += 1
         cur = nxt
         if pos >= text.len()
             break
-        pos += 1
+        pos = after
     matched
 
 ## Every match, left to right, none overlapping (std.regex.6), as `slots`
 ## capture words each, flat. An empty match right after the previous match
 ## isn't one.
-fn spans(re Regex, cs List[char], limit int, mut vm Vm) List[int]
+fn spans(re Regex, t Text, limit int, mut vm Vm) List[int]
     mut out := List[int]()
     mut pos := 0
     mut prev_end := -1
     mut count := 0
-    while pos <= cs.len() and count < limit
-        if not exec(re, cs, pos, false, mut vm)
+    while pos <= t.b.len() and count < limit
+        if not exec(re, t, pos, false, mut vm)
             break
         s := vm.res[0]
         e := vm.res[1]
         if s == e and prev_end == e
-            pos = e + 1
+            pos = next_at(t.b, e)
             continue
-        pos = if e > s then e else e + 1
+        pos = if e > s then e else next_at(t.b, e)
         prev_end = e
         for x in vm.res
             out.push(x)
         count += 1
     out
 
-## `cs[a..b]` as a string: a slice of `text` when it is all ASCII (one byte per
-## character), else built from the characters.
-fn cut(text str, cs List[char], a int, b int) str
-    if text.len() == cs.len()
-        return text.slice(a, b)
-    mut out := List[char]()
-    mut i := a
-    while i < b
-        out.push(cs[i])
-        i += 1
-    out.join("")
+## Bytes `a..b` of the text as a string: a slice of the string when it is all
+## ASCII (one byte per character), else decoded from the bytes, which start
+## and end on character boundaries.
+fn cut(t Text, a int, b int) str
+    if t.ascii
+        return t.s.slice(a, b)
+    t.b[a..b].text()
 
 ## The trap of std.regex.7 and std.regex.24: a group the pattern doesn't have.
 fn no_group(rule str, why str) int
@@ -2157,72 +2516,79 @@ fn no_group(rule str, why str) int
 
 fn m_is_match(re Regex, text str) bool
     mut vm := new_vm(re, 0)
-    exec(re, text.chars(), 0, true, mut vm)
+    exec(re, text_of(text), 0, true, mut vm)
+
+## The match whose byte offsets are in `vm.res`, with character offsets.
+fn match_of(t Text, mut at Chars, vm Vm) Match
+    Match(start: at.of(t, vm.res[0]), end: at.of(t, vm.res[1]), text: cut(t, vm.res[0], vm.res[1]))
 
 fn m_find(re Regex, text str) Match?
-    cs := text.chars()
+    t := text_of(text)
     mut vm := new_vm(re, 2)
-    if not exec(re, cs, 0, false, mut vm)
+    if not exec(re, t, 0, false, mut vm)
         return none
-    Match(start: vm.res[0], end: vm.res[1], text: cut(text, cs, vm.res[0], vm.res[1]))
+    mut at := Chars(at: 0, n: 0)
+    match_of(t, mut at, vm)
 
-fn m_captures(re Regex, text str) Captures?
-    cs := text.chars()
-    mut vm := new_vm(re, 2 * re.groups)
-    if not exec(re, cs, 0, false, mut vm)
-        return none
+## The captures whose byte offsets are in `vm.res`, with character offsets.
+fn captures_of(re Regex, t Text, vm Vm) Captures
     mut groups := List[str?]()
     for g in 0..re.groups
         if vm.res[2 * g] >= 0
-            groups.push(cut(text, cs, vm.res[2 * g], vm.res[2 * g + 1]))
+            groups.push(cut(t, vm.res[2 * g], vm.res[2 * g + 1]))
         else
             groups.push(none)
     mut named := Map[str, str]()
     for k in 0..re.names.len()
-        if t := groups[re.name_ix[k]]
-            named[re.names[k]] = t
-    Captures(start: vm.res[0], end: vm.res[1], groups: groups, named: named)
+        if g := groups[re.name_ix[k]]
+            named[re.names[k]] = g
+    mut at := Chars(at: 0, n: 0)
+    s := at.of(t, vm.res[0])
+    Captures(start: s, end: at.of(t, vm.res[1]), groups: groups, named: named)
+
+fn m_captures(re Regex, text str) Captures?
+    t := text_of(text)
+    mut vm := new_vm(re, 2 * re.groups)
+    if not exec(re, t, 0, false, mut vm)
+        return none
+    captures_of(re, t, vm)
 
 ## `captures_at` (std.regex.28): `m_captures` from character `from`, the whole
 ## text in view, so `^` and `\b` see what lies before it. The
 ## positions are those of the whole text. `from` outside 0..=len is none.
 fn m_captures_at(re Regex, text str, from int) Captures?
-    cs := text.chars()
-    if from < 0 or from > cs.len()
+    if from < 0 or from > text.len()
         return none
+    t := text_of(text)
     mut vm := new_vm(re, 2 * re.groups)
-    if not exec(re, cs, from, false, mut vm)
+    if not exec(re, t, byte_of(t, from), false, mut vm)
         return none
-    mut groups := List[str?]()
-    for g in 0..re.groups
-        if vm.res[2 * g] >= 0
-            groups.push(cut(text, cs, vm.res[2 * g], vm.res[2 * g + 1]))
-        else
-            groups.push(none)
-    mut named := Map[str, str]()
-    for k in 0..re.names.len()
-        if t := groups[re.name_ix[k]]
-            named[re.names[k]] = t
-    Captures(start: vm.res[0], end: vm.res[1], groups: groups, named: named)
+    captures_of(re, t, vm)
 
 ## `find_at` (std.regex.29): `m_find` from character `from`, as `m_captures_at`.
 fn m_find_at(re Regex, text str, from int) Match?
-    cs := text.chars()
-    if from < 0 or from > cs.len()
+    if from < 0 or from > text.len()
         return none
+    t := text_of(text)
     mut vm := new_vm(re, 2)
-    if not exec(re, cs, from, false, mut vm)
+    if not exec(re, t, byte_of(t, from), false, mut vm)
         return none
-    Match(start: vm.res[0], end: vm.res[1], text: cut(text, cs, vm.res[0], vm.res[1]))
+    mut at := Chars(at: 0, n: 0)
+    match_of(t, mut at, vm)
 
 fn m_find_all(re Regex, text str) List[Match]
-    cs := text.chars()
+    t := text_of(text)
     mut vm := new_vm(re, 2)
-    sp := spans(re, cs, 1073741824, mut vm)
+    sp := spans(re, t, 1073741824, mut vm)
+    mut at := Chars(at: 0, n: 0)
     mut out := List[Match]()
     mut i := 0
     while i < sp.len()
-        out.push(Match(start: sp[i], end: sp[i + 1], text: cut(text, cs, sp[i], sp[i + 1])))
+        out.push(Match(
+            start: at.of(t, sp[i]),
+            end: at.of(t, sp[i + 1]),
+            text: cut(t, sp[i], sp[i + 1]),
+        ))
         i += 2
     out
 
@@ -2232,9 +2598,9 @@ fn m_group_all(re Regex, text str, group int) List[str]
             "std.regex.24",
             "the pattern has groups 0 to {re.groups - 1}, not group {group}",
         )
-    cs := text.chars()
+    t := text_of(text)
     mut vm := new_vm(re, 2 * re.groups)
-    sp := spans(re, cs, 1073741824, mut vm)
+    sp := spans(re, t, 1073741824, mut vm)
     stride := 2 * re.groups
     mut out := List[str]()
     mut i := 0
@@ -2242,7 +2608,7 @@ fn m_group_all(re Regex, text str, group int) List[str]
         if sp[i + 2 * group] < 0
             out.push("")
         else
-            out.push(cut(text, cs, sp[i + 2 * group], sp[i + 2 * group + 1]))
+            out.push(cut(t, sp[i + 2 * group], sp[i + 2 * group + 1]))
         i += stride
     out
 
@@ -2337,26 +2703,26 @@ fn replace_n(re Regex, text str, rep str, limit int) str
     t := template(re, rep)
     if t.bad != ""
         _ := no_group("std.regex.7", "the replacement refers to {t.bad}")
-    cs := text.chars()
+    tx := text_of(text)
     stride := if t.refs.len() == 0 then 2 else 2 * re.groups
     mut vm := new_vm(re, stride)
-    sp := spans(re, cs, limit, mut vm)
+    sp := spans(re, tx, limit, mut vm)
     mut out := List[str]()
     mut last := 0
     mut i := 0
     while i < sp.len()
-        out.push(cut(text, cs, last, sp[i]))
+        out.push(cut(tx, last, sp[i]))
         mut k := 0
         while k < t.refs.len()
             out.push(t.lits[k])
             g := t.refs[k]
             if sp[i + 2 * g] >= 0
-                out.push(cut(text, cs, sp[i + 2 * g], sp[i + 2 * g + 1]))
+                out.push(cut(tx, sp[i + 2 * g], sp[i + 2 * g + 1]))
             k += 1
         out.push(t.lits[t.refs.len()])
         last = sp[i + 1]
         i += stride
-    out.push(cut(text, cs, last, cs.len()))
+    out.push(cut(tx, last, tx.b.len()))
     out.join("")
 
 fn m_replace(re Regex, text str, rep str) str
@@ -2367,9 +2733,9 @@ fn m_replace_first(re Regex, text str, rep str) str
 
 ## The text between matches (std.regex.8).
 fn m_split(re Regex, text str) List[str]
-    cs := text.chars()
+    t := text_of(text)
     mut vm := new_vm(re, 2)
-    sp := spans(re, cs, 1073741824, mut vm)
+    sp := spans(re, t, 1073741824, mut vm)
     mut out := List[str]()
     mut beg := 0
     mut end := 0
@@ -2377,11 +2743,11 @@ fn m_split(re Regex, text str) List[str]
     while i < sp.len()
         end = sp[i]
         if sp[i + 1] != 0
-            out.push(cut(text, cs, beg, end))
+            out.push(cut(t, beg, end))
         beg = sp[i + 1]
         i += 2
-    if end != cs.len() or out.len() == 0
-        out.push(cut(text, cs, beg, cs.len()))
+    if end != t.b.len() or out.len() == 0
+        out.push(cut(t, beg, t.b.len()))
     out
 
 ## `s` with every character the pattern syntax treats specially escaped (std.regex.1).
