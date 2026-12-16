@@ -1,7 +1,7 @@
-## `out.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap)` (type.bytes.65): the attention of
-## `rows` query rows over a half-precision cache in blocks of 16 positions, in single precision with fused multiply-adds. One
+## `out.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, scale, cap)` (type.bytes.65): the attention of `rows`
+## query rows over a half-precision cache in blocks of 16 positions, in single precision with fused multiply-adds. One
 ## assembled kernel, `rt.vec_att32`, does the whole call on x86-64 (AVX2 and FMA) and on ARM64 (NEON); the AIL body of
-## `att32_def` is its definition, bit for bit, and runs where `hd` is not a multiple of 16 (or above 512).
+## `att32_def` is its definition, bit for bit, and runs where `hd` is not a multiple of 16 (or above 1024).
 ##
 ## Every number is an `f32` held in a `float` (`f32_round` after each operation), and the scratch keeps them packed as
 ## singles, so the kernels read and write the same words:
@@ -16,12 +16,6 @@
 ##   to `l`.
 ## - each output is fused in position order: `o = fma32(e[t], v[t], o)` for the positions the row reaches.
 ## - at the end each output is `o / l`.
-## - a window (`win` above 0): row `r` reaches positions from `n0 + r / grp - win` on; those below are minus infinity, a
-##   row skips a block wholly below its window, and the blocks below row 0's window are not read.
-## `out.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap)` is the same call over a cache
-## in Q8_0 blocks (type.bytes.57), keys and values alike position by position: a block's numbers are widened to singles
-## as `d * w` (the block's half-precision scale times each `i8` weight, exact in an `f32`), and everything after the
-## widening is `attend_f16`'s, the same kernel (`blk[168]` says which widening).
 
 ## The words of a call's block (`blk`): 0 the first query double, 8 the rows, 16 `hd`, 24 the rows' position counts
 ## (a word each, not decreasing), 32 the data of `ks` (a word a block: its bytes), 40 `kb`, 48 `step`, 56 the data of `vs`,
@@ -30,13 +24,8 @@
 ## position by position), 120 the rows' `m`, 128 their `l` (singles), 136 64 bytes a row (at least 128): the definition's
 ## 16 weights then 16 scores of the row it is on, the kernels' row `r` scores then weights at `64 * r` (singles), 144 the
 ## constants (`ATT32_K` entries of eight equal singles each), 152 the block's keys by feature (number `i` of position `t`
-## at `64 * i + 4 * t`, for the kernels), 160 1 with a soft cap, else 0, 168 the cache's form (0 half precision, 1 Q8_0),
-## 176 the bytes from a value row to the next (Q8_0), 184 the window (`ATT32_NO_WIN` for none), 192 the first block any
-## row reaches.
-ATT32_BLK := 200
-
-## The window word of a call with none: past every position a call can have (`n0` is at most 2^27).
-ATT32_NO_WIN := 1099511627776
+## at `64 * i + 4 * t`, for the kernels), 160 1 with a soft cap, else 0.
+ATT32_BLK := 168
 
 ## The constants of the table (`blk[144]`), entry by entry: log2(e), 0.5, ln 2 high, ln 2 low, the six coefficients of
 ## `exp32`'s polynomial, 1.0, -87.0, 127 (an integer), minus infinity, the lane numbers 0 to 7 and 8 to 15, `k`, `c`,
@@ -62,7 +51,7 @@ fn att32_consts() List[int]
         4286578688,
     ]
 
-## `n0`, `grp`, `win`: row `r` reaches positions `0..n0 + r / grp`, from `n0 + r / grp - win` with a window. The checks of a call: `qn` and the lengths of `ks` and `vs`
+## `n0`, `grp`: row `r` reaches positions `0..n0 + r / grp`. The checks of a call: `qn` and the lengths of `ks` and `vs`
 ## (`kn`, `vn`); the byte counts of each block are checked by `att32_bytes_check`.
 fn att32_check(
     qn int,
@@ -71,7 +60,6 @@ fn att32_check(
     hd int,
     n0 int,
     grp int,
-    win int,
     kn int,
     kb int,
     step int,
@@ -83,7 +71,6 @@ fn att32_check(
         or rows < 1
         or rows > 4096
         or grp < 1
-        or win < 0
         or n0 < 1
         or kb < 0
         or step < 0
@@ -113,50 +100,19 @@ fn att32_bytes_check(ks List[int], vs List[int], hd int, last int, kb int, step 
             return 5
     0
 
-## `att32_bytes_check` of a Q8_0 cache: the key rows the rows reach (`hd / 32` blocks of 34 bytes from
-## `kb + t * step`) and the value rows (from `vb + t * vstep`).
-fn att32_bytes_check_q8(
-    ks List[int],
-    vs List[int],
-    hd int,
-    last int,
-    kb int,
-    step int,
-    vb int,
-    vstep int,
-) int
-    kd := load64(list_addr(ks) + 16)
-    vd := load64(list_addr(vs) + 16)
-    nb := (last + 15) / 16
-    rw := hd / 32 * 34
-    for j in 0..nb
-        c := (last - 16 * j).min(16)
-        if kb + (c - 1) * step + rw > load64(load64(kd + 8 * j))
-            return 4
-        if vb + (c - 1) * vstep + rw > load64(load64(vd + 8 * j))
-            return 5
-    0
-
 fn att32_trap(code int, name str, head str, tail str)
     flush()
     out_str(head)
     out_str("`")
     out_str(name)
-    q8 := name == "attend_q8_0"
     if code == 1
-        out_str("` needs `rows` from 1 to 4096, `hd` from 1 to 65536, `n0` and `grp` from 1, and `win`, offsets and strides that are not negative\n")
+        out_str("` needs `rows` from 1 to 4096, `hd` from 1 to 65536, `n0` and `grp` from 1, and offsets and strides that are not negative\n")
     elif code == 2
         out_str("` needs `q[qb..qb + rows * hd]` to be inside the query list\n")
     elif code == 3
         out_str("` needs a block of `ks` and of `vs` for every 16 positions the last row reaches\n")
-    elif code == 6
-        out_str("` needs `hd` to be a multiple of 32 and `vstep` not negative\n")
-    elif code == 4 and q8
-        out_str("` needs every key a row reaches, `hd / 32` Q8_0 blocks from `kb + t * step`, to be inside its block's bytes\n")
     elif code == 4
         out_str("` needs every key a row reaches, `hd` half-precision numbers from `kb + t * step`, to be inside its block's bytes\n")
-    elif q8
-        out_str("` needs every value row a row reaches, `hd / 32` Q8_0 blocks from `vb + t * vstep`, to be inside its block's bytes\n")
     else
         out_str("` needs every row of values, 16 half-precision numbers from `vb + 32 * i`, to be inside its block's bytes\n")
     trap_tail(tail)
@@ -173,7 +129,6 @@ fn nn_attend_f16(
     hd int,
     n0 int,
     grp int,
-    win int,
     ks List[int],
     kb int,
     step int,
@@ -186,56 +141,6 @@ fn nn_attend_f16(
     code := att32_bytes_check(ks, vs, hd, last, kb, step, vb)
     if code != 0
         att32_trap(code, "attend_f16", "trap: ", "")
-    att32_run(out, q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, 0, 0, scale, cap)
-
-## `out.attend_q8_0(...)`: `attend_f16` over a Q8_0 cache (`blk[168]` is 1).
-fn nn_attend_q8_0(
-    out List[int],
-    q List[int],
-    qb int,
-    rows int,
-    hd int,
-    n0 int,
-    grp int,
-    win int,
-    ks List[int],
-    kb int,
-    step int,
-    vs List[int],
-    vb int,
-    vstep int,
-    scale float,
-    cap float,
-)
-    if hd % 32 != 0 or vstep < 0 or vstep > 1099511627776
-        att32_trap(6, "attend_q8_0", "trap: ", "")
-    last := n0 + (rows - 1) / grp
-    code := att32_bytes_check_q8(ks, vs, hd, last, kb, step, vb, vstep)
-    if code != 0
-        att32_trap(code, "attend_q8_0", "trap: ", "")
-    att32_run(out, q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, 1, vstep, scale, cap)
-
-## A checked call of either form (`form` 0 half precision, 1 Q8_0): the block filled, then the kernel or the definition.
-fn att32_run(
-    out List[int],
-    q List[int],
-    qb int,
-    rows int,
-    hd int,
-    n0 int,
-    grp int,
-    win int,
-    ks List[int],
-    kb int,
-    step int,
-    vs List[int],
-    vb int,
-    form int,
-    vstep int,
-    scale float,
-    cap float,
-)
-    last := n0 + (rows - 1) / grp
     list_room(out, rows * hd, 8)
     p := list_addr(out)
     len := load64(p)
@@ -253,13 +158,6 @@ fn att32_run(
     store64(blk + 64, vb)
     store64(blk + 72, (last + 15) / 16)
     store64(blk + 80, load64(p + 16) + 8 * len)
-    store64(blk + 168, form)
-    store64(blk + 176, vstep)
-    # The window: row `r` reaches positions from `cnt[r] - win` (no limit for 0); row 0 the lowest, so the blocks
-    # below its first are skipped.
-    w := if win == 0 then ATT32_NO_WIN else win
-    store64(blk + 184, w)
-    store64(blk + 192, (n0 - w).max(0) / 16)
     tb := load64(blk + 144)
     capped := cap != 0.0
     store64(blk + 160, if capped then 1 else 0)
@@ -269,13 +167,17 @@ fn att32_run(
     att32_splat(tb + 32 * 17, 4 * 8)
     store64(tb + 32 * 18, 2147483648)
     att32_splat(tb + 32 * 18, 4 * 8)
-    if hd % 16 == 0 and hd <= 512
+    if hd % 16 == 0 and hd <= 1024
         vec_att32(blk)
     else
         att32_def(blk)
     store64(p, len + rows * hd)
 
-## A call's block and scratch (one allocation, the vectors 32-byte aligned), the counts' words and the constants filled.
+## A call's block and scratch (one piece of memory, the vectors 32-byte aligned), the counts' words and the constants
+## filled. The piece is the thread's `rows_scratch` (rows.ail): a new heap block every call took the heap's lock and
+## woke its waiters, which made one-token calls (a query row or a few at a time) cost several times their attention
+## (OLMoE 1B-7B, 216-token prompt on 4 x86 cores, token by token: 760 ms against 150 for the exact path). The keys' and
+## values' singles are zeroed, as a new block's are; every other word is written before it is read.
 fn att32_block(rows int, hd int) int
     a := 4 * rows * hd
     b := 64 * hd
@@ -288,7 +190,10 @@ fn att32_block(rows int, hd int) int
         + 32 * ATT32_K
         + 8 * rows
         + 64
-    blk := alloc(size, KIND_ATOMIC)
+    mut blk := rows_scratch(size)
+    reused := blk != 0
+    if not reused
+        blk = alloc(size, KIND_ATOMIC)
     mut at := (blk + ATT32_BLK + 31) / 32 * 32
     store64(blk + 88, at)
     at += (a + 31) / 32 * 32
@@ -309,6 +214,11 @@ fn att32_block(rows int, hd int) int
     store64(blk + 128, at)
     at += 4 * rows
     store64(blk + 24, (at + 7) / 8 * 8)
+    if reused
+        # The keys, the values and the keys in lanes (`blk + 152`), and the score rows (`blk + 136`), zeroed as a new
+        # block's are.
+        zero_words(load64(blk + 104), 3 * b)
+        zero_words(load64(blk + 136), 64 * rows.max(2))
     tb := load64(blk + 144)
     ks := att32_consts()
     for k in 0..ks.len()
@@ -420,20 +330,23 @@ fn att32_def(blk int)
         st32(ms + 4 * r, 0.0 - fm_inf())
         st32(ls + 4 * r, 0.0)
     last := load64(cnt + 8 * (rows - 1))
-    win := load64(blk + 184)
-    for j in load64(blk + 192)..load64(blk + 72)
+    for j in 0..load64(blk + 72)
         kp := load64(load64(blk + 32) + 8 * j) + 16 + load64(blk + 40)
         vp := load64(load64(blk + 56) + 8 * j) + 16 + load64(blk + 64)
         cmax := (last - 16 * j).min(16)
-        if load64(blk + 168) == 1
-            att32_widen_q8(kp, load64(blk + 48), kf, hd, cmax)
-            att32_widen_q8(vp, load64(blk + 176), vf, hd, cmax)
-        else
-            att32_widen16(kp, vp, load64(blk + 48), kf, vf, hd, cmax)
+        for t in 0..cmax
+            for i in 0..hd
+                st32(
+                    kf + 4 * (t * hd + i),
+                    bytes_conv_f16_bits(load8(kp + t * load64(blk + 48) + 2 * i) + 256 * load8(kp + t * load64(blk + 48) + 2 * i + 1)),
+                )
+                st32(
+                    vf + 4 * (t * hd + i),
+                    bytes_conv_f16_bits(load8(vp + 32 * i + 2 * t) + 256 * load8(vp + 32 * i + 2 * t + 1)),
+                )
         for r in 0..rows
             c := (load64(cnt + 8 * r) - 16 * j).min(16)
-            lo := load64(cnt + 8 * r) - win - 16 * j
-            if c > 0 and lo < 16
+            if c > 0
                 att32_row(
                     qs + 4 * r * hd,
                     os + 4 * r * hd,
@@ -445,7 +358,6 @@ fn att32_def(blk int)
                     tb,
                     hd,
                     c,
-                    lo,
                     scale,
                     cap,
                 )
@@ -454,37 +366,7 @@ fn att32_def(blk int)
         for i in 0..hd
             storef(load64(blk + 80) + 8 * (r * hd + i), r32(ld32(os + 4 * (r * hd + i)) / l))
 
-## A half-precision block's first `cmax` keys (from `kp`, `step` apart) and values (by feature from `vp`) widened to
-## singles, position by position, at `kf` and `vf`.
-fn att32_widen16(kp int, vp int, step int, kf int, vf int, hd int, cmax int)
-    for t in 0..cmax
-        for i in 0..hd
-            st32(
-                kf + 4 * (t * hd + i),
-                bytes_conv_f16_bits(load8(kp + t * step + 2 * i) + 256 * load8(kp + t * step + 2 * i + 1)),
-            )
-            st32(
-                vf + 4 * (t * hd + i),
-                bytes_conv_f16_bits(load8(vp + 32 * i + 2 * t) + 256 * load8(vp + 32 * i + 2 * t + 1)),
-            )
-
-## A Q8_0 block's first `cmax` rows (from `p`, `step` apart, `hd / 32` blocks of 34 bytes each) widened to singles at
-## `f`, position by position: number `i` is `d * w`, `d` the half-precision scale of its block and `w` its `i8` weight
-## (exact in an `f32`).
-fn att32_widen_q8(p int, step int, f int, hd int, cmax int)
-    for t in 0..cmax
-        for b in 0..hd / 32
-            r := p + t * step + 34 * b
-            d := bytes_conv_f16_bits(load8(r) + 256 * load8(r + 1))
-            for i in 0..32
-                x := load8(r + 2 + i)
-                st32(
-                    f + 4 * (t * hd + 32 * b + i),
-                    r32(d * (if x < 128 then x else x - 256).to_float()),
-                )
-
-## One row against one block whose positions `lo..c` it reaches (`lo` may be below 0): scores, the online softmax, the
-## outputs.
+## One row against one block whose first `c` positions it reaches: scores, the online softmax, the outputs.
 fn att32_row(
     qp int,
     op int,
@@ -496,7 +378,6 @@ fn att32_row(
     tb int,
     hd int,
     c int,
-    lo int,
     scale float,
     cap float,
 )
@@ -508,8 +389,6 @@ fn att32_row(
             s = r32(att32_dot(qp, kf + 4 * t * hd, hd) * scale)
             if cap != 0.0
                 s = r32(cap * att32_tanh(s, tb))
-        if t < lo
-            s = 0.0 - fm_inf()
         st32(sp + 4 * t, s)
         if s > mb
             mb = s

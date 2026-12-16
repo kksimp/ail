@@ -1,8 +1,8 @@
 # type.bytes.65: `attend_f16` (`rt.vec_att32` where it is assembled: x86-64 AVX2 and FMA, ARM64 NEON) is bit for bit
 # the definition written here with `f32` operations and a fused multiply-add built from `float` (the product exact, the
-# sum rounded to odd, then to `f32`): 1 to 13 rows, `hd` of 8 to 144 (the multiples of 16 assembled, the others the
+# sum rounded to odd, then to `f32`): 1 to 13 rows, `hd` of 8 to 1024 (the multiples of 16 assembled, the others the
 # runtime's AIL), 1 to 90 positions, offsets and strides, rows of one token or a tile of tokens. A tile's rows equal the
-# rows of each token alone. Every other case has a soft cap, and half have a window. The digest of every output's bits is the same on every
+# rows of each token alone. Every other case has a soft cap. The digest of every output's bits is the same on every
 # target.
 
 fn step(x int) int
@@ -78,7 +78,6 @@ fn reference(
     hd int,
     n0 int,
     grp int,
-    win int,
     ks List[bytes],
     kb int,
     step_ int,
@@ -93,13 +92,10 @@ fn reference(
     for r in 0..rows
         qr := [r32(q[qb + r * hd + i]) for i in 0..hd]
         n := n0 + r / grp
-        lo := if win == 0 then 0 else n - win
         mut m := -float.INF
         mut l := 0.0
         mut o := [0.0 for _i in 0..hd]
         for j in 0..(n + 15) / 16
-            if 16 * j + 16 <= lo
-                continue
             c := (n - 16 * j).min(16)
             mut s := [-float.INF for _t in 0..16]
             mut mb := -float.INF
@@ -108,8 +104,6 @@ fn reference(
                 s[t] = r32(dot(qr, k) * sc)
                 if cap != 0.0
                     s[t] = r32(c32 * tanh32(s[t]))
-                if 16 * j + t < lo
-                    s[t] = -float.INF
                 if s[t] > mb
                     mb = s[t]
             if mb > m
@@ -152,7 +146,7 @@ fn main()
     mut cases := 0
     mut good := 0
     mut digest := 0
-    for hd in [16, 32, 64, 128, 80, 144, 8, 24]
+    for hd in [16, 32, 64, 128, 80, 144, 8, 24, 576, 1024]
         for trial in 0..6
             x = step(x)
             rows := 1 + ((x >> 33) & 65535) % 13
@@ -162,8 +156,6 @@ fn main()
             step_ := kb + 2 * hd + 2 * (((x >> 50) & 65535) % 3)
             vb := 32 * (((x >> 55) & 65535) % 2)
             qb := ((x >> 10) & 65535) % 5
-            # A window half the time: 1 to 40 positions.
-            win := if ((x >> 61) & 1) == 0 then 0 else 1 + ((x >> 3) & 65535) % 40
             last := n0 + (rows - 1) / grp
             nb := (last + 15) / 16
             ks := [halves(16 * step_ / 2 + 4, x + 7 * j) for j in 0..nb]
@@ -175,8 +167,8 @@ fn main()
             scale := 1.0 / hd.to_float().sqrt()
             cap := if trial % 2 == 1 then 0.75 + 0.5 * trial.to_float() else 0.0
             mut got := [0.5]
-            got.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step_, vs, vb, scale, cap)
-            want := reference(q, qb, rows, hd, n0, grp, win, ks, kb, step_, vs, vb, scale, cap)
+            got.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step_, vs, vb, scale, cap)
+            want := reference(q, qb, rows, hd, n0, grp, ks, kb, step_, vs, vb, scale, cap)
             cases += 1
             if got[0] == 0.5 and same(got[1..], want)
                 good += 1
@@ -195,7 +187,6 @@ fn main()
                     hd,
                     n0 + t,
                     k,
-                    win,
                     ks,
                     kb,
                     step_,

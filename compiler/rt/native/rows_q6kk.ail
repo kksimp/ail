@@ -63,10 +63,6 @@ fn rows_q6kk(
     tw := load64(str_addr(xt)) / (256 * nb)
     k := load64(list_addr(sx)) / (16 * nb)
     one := load64(list_addr(cx)) != 0
-    # Two tokens of one plane on ARM64: a token at a time on the one-token kernel (rows_qk2.ail).
-    if one and rows_qk2_ok(k)
-        rows_qk2(true, ys, w, wo, xt, sx, cx, nb, r0, r1)
-        return
     if one and tw >= 4 and (dp_ok() or rows4_a2())
         sxp := load64(list_addr(sx) + 16)
         rows_q6kf(ys, str_addr(w) + 16 + wo, xt, sxp, load64(list_addr(cx) + 16), nb, k, tw, r0, r1)
@@ -79,11 +75,7 @@ fn rows_q6kk(
     # with zeros to `kp` tokens and a row out of `kp` doubles when `k` is not a multiple of 4, then the sums of a chunk.
     pp := 160
     so := pp + (if padded then (8 * kp * (2 * groups + 1) + 63) / 64 * 64 else 0)
-    # Three planes in 16 lanes on x86-64: the activations in plane order after the sums, the join in the kernel's store
-    # (bmq4kj.ail).
-    kj := not one and mq4kj_ok(tw)
-    xo := so + 8 * tw * groups * step
-    need := xo + (if kj then 4096 * nb else 0)
+    need := so + 8 * tw * groups * step
     mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
@@ -108,23 +100,19 @@ fn rows_q6kk(
     store64(blkj + 24, 8 * tw)
     wp := str_addr(w) + 16 + wo
     x := str_addr(xt) + 16
-    if kj
-        vec_lanes3(x, base + xo, 64 * nb)
     mut a := r0
     while a < r1
         b := r1.min(a + step)
         # `block_q6_k`'s kernel of the CPU (bmq_run, kind 3, two or more lanes) into the scratch.
         p := wp + 210 * nb * a
-        if kj
-            mq6kj_run(p, base + xo, sums, nb, b - a)
-        elif dp_z()
+        if dp_z()
             vec_mq6k_dz(p, x, sums, nb, b - a, tw)
         elif dp_ok()
             vec_mq6k_dp(p, x, sums, nb, b - a, tw)
         else
             vec_mq6k(p, x, sums, nb, b - a, tw)
         o := sums
-        if not one and not kj
+        if not one
             store64(blkj, o)
             store64(blkj + 16, (b - a) * groups)
             vec_join3(blkj)

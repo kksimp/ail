@@ -84,11 +84,7 @@ fn rows_qx_lanes(
     so := oo + 8 * kp * step
     qo := so + 8 * tw * nb * step
     sco := qo + 34 * nb * step
-    # Three planes in 16 lanes with a dot-product form: the activations in plane order at `xo`, the join in the
-    # kernel's store (bmq80j.ail).
-    kj := three and mq80j_ok(tw)
-    xo := sco + 8 * nb * step
-    need := xo + (if kj then 512 * nb else 0)
+    need := sco + 8 * nb * step
     mut blk := rows_scratch(need)
     if blk == 0
         blk = alloc_raw(need, KIND_ATOMIC)
@@ -109,9 +105,6 @@ fn rows_qx_lanes(
     store64(blk + 96, kp / 4)
     store64(blk + 104, if three then 3 else 1)
     x := str_addr(xt) + 16
-    xr := blk + xo
-    if kj
-        vec_lanes3(x, xr, 8 * nb)
     wp := str_addr(w) + 16 + wo
     yq := list_addr(ys)
     mut y := load64(yq + 16) + 8 * load64(yq)
@@ -122,15 +115,13 @@ fn rows_qx_lanes(
         for i in 0..n
             vec_qx8(kind, wp + (a + i) * rb, blk + qo + 34 * nb * i, nb, blk + sco + 8 * nb * i)
         sums := blk + so
-        if kj
-            mq80j_run(blk + qo, xr, sums, nb, n)
-        elif dp_z()
+        if dp_z()
             vec_mq80_dz(blk + qo, x, sums, nb, n, tw)
         elif dp_ok()
             vec_mq80_dp(blk + qo, x, sums, nb, n, tw)
         else
             vec_mq80(blk + qo, x, sums, nb, n, tw)
-        if three and not kj
+        if three
             store64(blk + 112, sums)
             store64(blk + 120, k)
             store64(blk + 128, n * nb)

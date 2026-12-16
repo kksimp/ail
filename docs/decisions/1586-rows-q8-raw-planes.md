@@ -1,4 +1,4 @@
-# 1593. One-token `rows_q8_0` on the three raw digit planes
+# 1586. One-token `rows_q8_0` on the three raw digit planes
 
 - **Status:** Accepted (experimental in 0.3)
 - **Date:** 2026-12-13
