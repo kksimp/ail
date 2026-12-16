@@ -53,3 +53,52 @@ half-precision scales a group, converts them and does the float arithmetic with 
   with the sdot and VNNI kernel work going on in the same files; the fold reads sums that are hot in cache. Left for a
   follow-up if profiles ask.
 - **Returning the sums as before and a separate fold** (`fold_planes` generalised): the caller keeps the sums in AIL lists.
+
+## Amendment 2026-12-12: Q8_0 tokens in lanes in one pass
+
+Decided by: AI (delegated, ADR 0076). `rows_q8_0` with 2 to 16 tokens of one plane in 4 to 16 lanes, and the formats
+`rows_qx_lanes` rewrites as Q8_0 blocks (Q5_0, MXFP4, IQ4_NL, IQ4_XS) with one plane, now run `vec_rq80`
+(compiler/rt/native/rows_q8f.ail): the block sums and the fold in one pass, row by row, with each token's `acc` kept in a
+register over the row's blocks and `acc = acc + d * (sx * v + cx)` in the definition's order, so the bits are those of
+`vec_fold_q8kk` and `vec_fold_qx`. `d` is the block's half, or for the rewritten formats the double `vec_qx8` gives.
+Q5_0, IQ4_NL and IQ4_XS are not rewritten: `vec_rq85`, `vec_rq8n` and `vec_rq8x` read their blocks in place and decode
+the weights in registers as the one-token kernels do (nibbles, the fifth bit less 16, or the IQ4_NL table), `d` their
+half or, for IQ4_XS, the super-block's half times `ls - 32` (exact, eight blocks a step); their sums and scales are those
+of the rewritten blocks, so the bits stay. MXFP4 is still rewritten.
+
+- x86-64 with AVX-VNNI or AVX512-VNNI (compiler/x64/kernels_rq80.ail): the weights plus 128 by `vpdpbusd` into lanes started
+  at `-128 * sum(x)`, which is made once a call for every block (the two-pass `rt.vec_mq80_dp` made it again for every
+  pair of rows). x86-64 with AVX2 only takes the AVX2 forms (`vec_rq80a` and the rest, 2026-12-12): `vpmaddubsw` of a
+  biased weight saturates, so activations and weights are made signed words and summed by `vpmaddwd` (see below).
+- ARM64 with `sdot` (compiler/a64/kernels_rq80.ail): signed weights straight into `sdot` by element.
+- `AIL_CPU_GEMM=0` and `AIL_ROWS4=0` keep the two-pass paths.
+
+Measured (cloud x86-64, 4 threads, ail-llm 1.5B, `--act 8`, 33-token prompt): `Q8_0` 53 to 65-68 tok/s; Q5_0 34-35 to
+40-42 and IQ4_NL 33-39 to 38-43 with the blocks read in place; IQ4_XS 35-38 to 37-39 (its rewriting was cheaper): the
+fold's doubles (five operations per four tokens a block) bound them now. Logits byte-identical in both modes. `bytes_rows_q8` and
+`bytes_rows_qx` give the same results on x86-64 and on ARM64 under qemu; with the bias or the weights' address changed on
+purpose, 109 and 108 cases differed, so both kernels run; with the Q5_0 and IQ4_NL decode changed, 5 (x86-64) and 10
+(ARM64) lines of `bytes_rows_qx` differed, and with IQ4_XS's `ls - 32` changed, 5 on each.
+
+Rejected: rewriting Q5_0, IQ4_NL and IQ4_XS as Q8_0 blocks first (`vec_qx8`, 16% of the time, more bytes read).
+
+Rejected: keeping the 64-bit sums in the scratch and folding after (the two-pass path): every sum is stored and read back
+as 64 bits and the activation sums are made for every pair of rows.
+
+Q4_0 (2026-12-12): `rows_q4_0` with 2 to 16 tokens of one plane takes `rows_qx_lanes` too: `vec_rq84` reads its blocks
+in place (the nibbles less 8 by the table -8..7, as IQ4_NL's lookup), and where `vec_rq80` is not assembled (x86-64 with
+AVX2 only, `AIL_CPU_GEMM=0`, `AIL_ROWS4=0`) `vec_qx8q4` rewrites them as Q8_0 blocks for the two-pass path, as Q5_0's
+are. The bits are those of the generic Q4_0 path (`bytes_rows_qx` compares each token with the token alone). Measured
+(cloud x86-64, 4 threads, ail-llm 1.5B Q4_0, `--act 8`, 128-token prompt, with ail-llm sending a run's tokens to
+`rows_q4_0`): 15 tok/s on the old route to 69-77 with AVX-VNNI and 38 with AVX2 only (`AIL_VNNI=0`); the generic path
+alone was 10. With the table changed on purpose, 5 lines of `bytes_rows_qx` differed on x86-64 (VNNI: `vec_rq84`; AVX2:
+`vec_qx8q4`) and 5 on ARM64.
+
+AVX2 forms (2026-12-12): on x86-64 with neither AVX-VNNI nor AVX512-VNNI the one-pass kernels run as `vec_rq80a`,
+`vec_rq84a`, `vec_rq85a`, `vec_rq8na` and `vec_rq8xa`: a call first writes every block's activations as signed words to
+the scratch (the even and odd bytes apart, 64 bytes a lane a block instead of the 4 of `-128 * sum(x)`), each block's
+weights are made words in the frame, and `vpmaddwd` of even against even and odd against odd, added by `vpaddd`, gives the
+same exact `v` for every byte, so the bits are those of the VNNI forms. Measured with `AIL_VNNI=0` (cloud x86-64, 4
+threads, ail-llm 1.5B, `--act 8`, 128-token prompt): Q4_0 45 to 51 tok/s, Q8_0 49 to 55, Q5_0 32 to 35-36, IQ4_NL 32 to 35,
+IQ4_XS 34 to 40; logits byte-identical. With the weights' word shift changed on purpose, 109 lines of `bytes_rows_q8` and 25
+of `bytes_rows_qx` differed under `AIL_VNNI=0` and none with VNNI, so the AVX2 forms run where they should.

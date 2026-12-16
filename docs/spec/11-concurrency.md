@@ -990,12 +990,15 @@ The chunks of a region are not queued one by one: a task record holds each, and 
 worker the region uses (one fewer when the main thread starts it) takes chunks from a shared
 counter. The main thread runs chunks as one more worker and waits only when none is left, and the
 last chunk to end wakes it once (a worker that starts a region sleeps, as in `conc.task.7`). A
-worker with nothing to run looks at the queue for 200 microseconds, with a spin-wait hint in each look, before it sleeps, when a region
-is still running or the previous one ended within the last 500 microseconds (the workers of a pool
+worker with nothing to run looks at the queue for 1.5 milliseconds, with a spin-wait hint in each look, before it sleeps, when a region
+is still running or the previous one ended within the last 2 milliseconds (the workers of a pool
 with fewer cores than workers, the last one, sleep at once); a look that saw a task another worker
 then took starts another look. A new task wakes a sleeping worker only when the queue holds more
 tasks than workers are looking at it, and a look that saw a task counts as looking until that worker
-takes the queue's lock. An idle program sleeps at once and uses no processor time. With the
+takes the queue's lock. A worker looking when the main thread starts a region joins it from one
+shared word, with no runner record, queue, lock or wake, and counts as looking while it runs the
+region's chunks; runners are queued only for the workers the lookers do not cover, all under one
+hold of the queue's lock with one wake. An idle program sleeps at once and uses no processor time. With the
 environment variable `AIL_POOL` set to `step`, both looks last 3 milliseconds and a worker looks
 within 3 milliseconds of the end of a region, giving its core to any thread waiting for it once in
 256 looks: a program that runs regions with short serial work between them, such as one step of a
