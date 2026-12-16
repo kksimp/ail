@@ -2030,6 +2030,32 @@ fn main()
     print(ys)                            # [2176.0]
 ```
 
+**type.bytes.81** — *(experimental)* `ys.rows_q3_k_sb(w, xt, sx, nb, r0, r1)` on a `List[float]` is `rows_q6_k_sb`
+(`type.bytes.80`) for GGUF Q3_K rows (110-byte super-blocks): the same arguments, order and precision, with `v` the exact group
+sums `sum((q - 4) * x)` of `sums_q3_k` (`type.bytes.34`), `scale` each group's six bits minus 32 as `rows_q3_k` unpacks them
+(`type.bytes.67`), and `d` the half at byte 108. For each row and token it starts from 0.0 and adds its super-blocks in order as
+`acc = acc + (d * sx) * isum`, `isum = sum(scale * v)` exact. The results are the same bits on every target, and a token gives
+the same float alone or in lanes. The traps are those of `rows_q6_k_sb`. *(ADR 1591)*
+
+```ail rules=type.bytes.81
+fn main()
+    # One Q3_K super-block: every weight 5 (`q - 4` = 1), the sixteen scales 1, 2, ..., 16, `d` = 0.5.
+    mut blk := List[u8]()
+    for _i in 0..32
+        blk.push_u8(0xff)
+    for _i in 0..64
+        blk.push_u8(0x55)
+    for b in [0x91, 0xa2, 0xb3, 0xc4, 0xd5, 0xe6, 0xf7, 0x08, 0xaa, 0xaa, 0xaa, 0xea]
+        blk.push_u8(b)
+    blk.push_f16_le(0.5)
+    w := bytes.from_list(blk)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    mut ys := List[float]()
+    # isum = 32 * (1 + ... + 16) = 4352, times 0.5 * 1.0.
+    ys.rows_q3_k_sb(w, xt, [1.0], 1, 0, 1)
+    print(ys)                            # [2176.0]
+```
+
 **type.bytes.56** — *(experimental)* `ys.rows_q4_k_planes(w, xt, sx, nb, r0, r1)` on a `List[float]` is `rows_q4_k`
 (`type.bytes.33`) for `k = sx.len() / nb` tokens (1 to 5) of three `i8` digit planes each, the exact form of a prompt block:
 `xt` holds them in the lanes of `block_i8(256 * nb)` (`type.bytes.24`), lanes `3j..3j + 2` the planes of token `j`, or one
