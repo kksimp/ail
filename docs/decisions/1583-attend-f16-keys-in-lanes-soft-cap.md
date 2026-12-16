@@ -1,4 +1,4 @@
-# 1591. attend_f16: scores with keys across lanes, and a soft cap
+# 1583. attend_f16: scores with keys across lanes, and a soft cap
 
 - **Status:** Accepted (number provisional)
 - **Date:** 2026-12-13

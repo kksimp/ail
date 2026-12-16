@@ -183,6 +183,9 @@ fn is_sums_q_name(n str) bool
         or n == "sums_q2_k"
         or n == "sums_q5_0"
         or n == "sums_mxfp4"
+        or n == "sums_iq4_nl"
+        or n == "sums_iq4_xs"
+        or n == "sums_tq2_0"
 
 fn binary_kind(n str) str?
     for k in BINARY_KINDS
@@ -778,8 +781,8 @@ fn read(params List[Ty], result Ty) Builtin?
                 return read([], Ty.Int)
             if n == "push"
                 return make(true, [e], Ty.Unit, Need.NoNeed)
-            # type.bytes.38: attention over a half-precision cache, pushed to or added into the list.
-            if e == Ty.Float and n == "scores_f16"
+            # type.bytes.38: attention over a half-precision (or bfloat16) cache, pushed to or added into the list.
+            if e == Ty.Float and (n == "scores_f16" or n == "scores_bf16")
                 return make(
                     true,
                     [
@@ -949,7 +952,8 @@ fn read(params List[Ty], result Ty) Builtin?
                     Need.NoNeed,
                 )
             # type.bytes.55: the opt-in fast Q6_K rows, one activation scale a super-block; type.bytes.80 the exact form.
-            if e == Ty.Float and (n == "rows_q6_k_fast" or n == "rows_q6_k_sb" or n == "rows_q4_k_planes")
+            if e == Ty.Float
+                and (n == "rows_q6_k_fast" or n == "rows_q6_k_sb" or n == "rows_q4_k_planes")
                 return make(
                     true,
                     [Ty.Bytes, Ty.Bytes, Ty.ListOf(Ty.Float), Ty.Int, Ty.Int, Ty.Int],
@@ -957,7 +961,7 @@ fn read(params List[Ty], result Ty) Builtin?
                     Need.NoNeed,
                 )
             if e == Ty.Float
-                and (n == "rows_q4_0" or n == "rows_q8_0" or n == "rows_q4_k" or n == "rows_q5_k" or n == "rows_q6_k" or n == "rows_q5_0" or n == "rows_mxfp4")
+                and (n == "rows_q4_0" or n == "rows_q8_0" or n == "rows_q4_k" or n == "rows_q5_k" or n == "rows_q6_k" or n == "rows_q3_k" or n == "rows_q2_k" or n == "rows_q5_0" or n == "rows_mxfp4" or n == "rows_iq4_nl" or n == "rows_iq4_xs" or n == "rows_iq4_xs_k" or n == "rows_tq2_0" or n == "rows_iq2_xxs" or n == "rows_iq2_xs" or n == "rows_iq2_s" or n == "rows_iq3_xxs" or n == "rows_iq3_s" or n == "rows_iq1_s" or n == "rows_iq1_m")
                 return make(
                     true,
                     [
@@ -1397,7 +1401,7 @@ fn Checker.builtin_call(mut self, recv ast.Expr, rt Ty, n str, at ast.Pos, args 
 fn nn_cache_slot(rt Ty, n str) int
     if rt != Ty.ListOf(Ty.Float)
         return -1
-    if n == "scores_f16" or n == "scores_q8_0"
+    if n == "scores_f16" or n == "scores_bf16" or n == "scores_q8_0"
         return 3
     if n == "mix_f16" or n == "mix_q8_0"
         return 4

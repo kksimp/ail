@@ -1,7 +1,7 @@
 ## `out.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap)` (type.bytes.65): the attention of
 ## `rows` query rows over a half-precision cache in blocks of 16 positions, in single precision with fused multiply-adds. One
 ## assembled kernel, `rt.vec_att32`, does the whole call on x86-64 (AVX2 and FMA) and on ARM64 (NEON); the AIL body of
-## `att32_def` is its definition, bit for bit, and runs where `hd` is not a multiple of 16 (or above 512).
+## `att32_def` is its definition, bit for bit, and runs where `hd` is not a multiple of 16 (or above 1024).
 ##
 ## Every number is an `f32` held in a `float` (`f32_round` after each operation), and the scratch keeps them packed as
 ## singles, so the kernels read and write the same words:
@@ -269,13 +269,17 @@ fn att32_run(
     att32_splat(tb + 32 * 17, 4 * 8)
     store64(tb + 32 * 18, 2147483648)
     att32_splat(tb + 32 * 18, 4 * 8)
-    if hd % 16 == 0 and hd <= 512
+    if hd % 16 == 0 and hd <= 1024
         vec_att32(blk)
     else
         att32_def(blk)
     store64(p, len + rows * hd)
 
-## A call's block and scratch (one allocation, the vectors 32-byte aligned), the counts' words and the constants filled.
+## A call's block and scratch (one piece of memory, the vectors 32-byte aligned), the counts' words and the constants
+## filled. The piece is the thread's `rows_scratch` (rows.ail): a new heap block every call took the heap's lock and
+## woke its waiters, which made one-token calls (a query row or a few at a time) cost several times their attention
+## (OLMoE 1B-7B, 216-token prompt on 4 x86 cores, token by token: 760 ms against 150 for the exact path). The keys' and
+## values' singles are zeroed, as a new block's are; every other word is written before it is read.
 fn att32_block(rows int, hd int) int
     a := 4 * rows * hd
     b := 64 * hd
@@ -288,7 +292,10 @@ fn att32_block(rows int, hd int) int
         + 32 * ATT32_K
         + 8 * rows
         + 64
-    blk := alloc(size, KIND_ATOMIC)
+    mut blk := rows_scratch(size)
+    reused := blk != 0
+    if not reused
+        blk = alloc(size, KIND_ATOMIC)
     mut at := (blk + ATT32_BLK + 31) / 32 * 32
     store64(blk + 88, at)
     at += (a + 31) / 32 * 32
@@ -309,6 +316,11 @@ fn att32_block(rows int, hd int) int
     store64(blk + 128, at)
     at += 4 * rows
     store64(blk + 24, (at + 7) / 8 * 8)
+    if reused
+        # The keys, the values and the keys in lanes (`blk + 152`), and the score rows (`blk + 136`), zeroed as a new
+        # block's are.
+        zero_words(load64(blk + 104), 3 * b)
+        zero_words(load64(blk + 136), 64 * rows.max(2))
     tb := load64(blk + 144)
     ks := att32_consts()
     for k in 0..ks.len()

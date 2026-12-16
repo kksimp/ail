@@ -6,23 +6,27 @@
 ## a call, so they are left alone; no fused multiply-add).
 ## The AIL body in compiler/rt/native/nn.ail is the definition. rdi = p, rsi = q, rdx = r, rcx = n, r8 = out.
 pub fn is_nn_kernel(name str) bool
-    name == "rt.vec_dot16hx2" or name == "rt.vec_mix16h" or name == "rt.vec_dots16h"
+    name == "rt.vec_dot16hx2"
+        or name == "rt.vec_mix16h"
+        or name == "rt.vec_dots16h"
+        or name == "rt.vec_dot16bx2"
+        or name == "rt.vec_dots16b"
 
 pub fn gen_nn_kernel(mut a Asm, name str)
     if name == "rt.vec_mix16h"
         kernel_mix16h(mut a)
-    elif name == "rt.vec_dots16h"
-        kernel_dots16h(mut a)
+    elif name == "rt.vec_dots16h" or name == "rt.vec_dots16b"
+        kernel_dots16h(mut a, name == "rt.vec_dots16b")
     else
-        kernel_dot16hx2(mut a)
+        kernel_dot16hx2(mut a, name == "rt.vec_dot16bx2")
 
-fn kernel_dot16hx2(mut a Asm)
+fn kernel_dot16hx2(mut a Asm, brain bool)
     for k in 0..8
         a.vpd_rrr(87, k, k, k)
     top := a.label()
     a.bind(top)
     for k in 0..4
-        a.vcvtph2ps_rm(14, at(RSI, 8 * k))
+        nn_widen(mut a, 14, at(RSI, 8 * k), brain)
         a.vcvtps2pd(14, 14)
         a.vpd256_rrm("fmul", 15, 14, at(RDI, 32 * k))
         a.vpd256_rrr("fadd", k, k, 15)
@@ -91,7 +95,7 @@ fn kernel_mix16h(mut a Asm)
 ## `rt.vec_dot16h`, bit for bit (the half first in each product, no fused multiply-add). The AIL body in
 ## compiler/rt/native/nn.ail is the definition. rdi = p, rsi = q, rdx = step, rcx = n (a multiple of 16, not 0),
 ## r8 = rows (a multiple of 2, not 0), r9 = out; r10, r11 and rax walk `p`, the rows and `n`.
-fn kernel_dots16h(mut a Asm)
+fn kernel_dots16h(mut a Asm, brain bool)
     outer := a.label()
     a.bind(outer)
     for k in 0..8
@@ -104,7 +108,7 @@ fn kernel_dots16h(mut a Asm)
     for k in 0..4
         for r in 0..2
             m := if r == 0 then at(R11, 8 * k) else at_index(R11, RDX, 1, 8 * k)
-            a.vcvtph2ps_rm(14, m)
+            nn_widen(mut a, 14, m, brain)
             a.vcvtps2pd(14, 14)
             a.vpd256_rrm("fmul", 15, 14, at(R10, 32 * k))
             a.vpd256_rrr("fadd", 4 * r + k, 4 * r + k, 15)
@@ -129,3 +133,12 @@ fn kernel_dots16h(mut a Asm)
     a.jcc(CC_NE, outer)
     a.vzeroupper()
     a.ret()
+
+## Four halves at `m` into singles in xmm`x` (`vcvtph2ps`), or four bfloat16 numbers (`vpmovzxwd` and `vpslld` 16:
+## the high halves of singles), as `rt.vec_dot16h` and `rt.vec_dot16b` widen them.
+fn nn_widen(mut a Asm, x int, m Mem, brain bool)
+    if brain
+        a.vpmovzxwd_rm128(x, m)
+        a.vpslld_i128(x, x, 16)
+    else
+        a.vcvtph2ps_rm(x, m)
