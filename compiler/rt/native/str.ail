@@ -894,17 +894,6 @@ fn case_many(r int, at int) int
         k += 1
     n * 16 + bytes
 
-## Bit 7 of each byte of `w` that is a letter in `lo` .. `lo + 25` (`a`..`z` for upper-casing, `A`..`Z` for
-## lower-casing); 0 when there is none, -1 when some byte of `w` is not ASCII.
-fn case_mask8(w int, lo int) int
-    if w.bit_and(-9187201950435737472) != 0
-        return -1
-    ones := 72340172838076673
-    ge := w + (128 - lo) * ones
-    gt := w + (128 - lo - 26) * ones
-    m := ge.bit_and(gt.bit_xor(-1)).bit_and(-9187201950435737472)
-    m
-
 ## `s.to_upper()` and `s.to_lower()` (type.str.14). ASCII is mapped by byte (no tables, no
 ## measuring pass: an ASCII letter maps to one byte), and a string with nothing to change is
 ## returned as it is. Only the bytes from the first non-ASCII character on go through the tables.
@@ -913,8 +902,17 @@ fn str_map_case(s str, upper bool) str
     n := load64(p)
     lo := if upper then 97 else 65
     mut i := 0
+    # The case_mask8 test written out (a call costs more than the word): `gek` and `gtk` are the
+    # additions that set bit 7 of a byte at or above `lo` and above `lo + 25`.
+    ones := 72340172838076673
+    hi := -9187201950435737472
+    gek := (128 - lo) * ones
+    gtk := (128 - lo - 26) * ones
     # Eight bytes at a time while they are ASCII with no letter to change.
-    while i + 8 <= n and case_mask8(load64(p + 16 + i), lo) == 0
+    while i + 8 <= n
+        w := load64(p + 16 + i)
+        if w.bit_and(hi) != 0 or (w + gek).bit_and((w + gtk).bit_xor(-1)).bit_and(hi) != 0
+            break
         i += 8
     # The ASCII prefix: the first byte that is a letter to change, or a non-ASCII byte.
     while i < n
@@ -932,10 +930,10 @@ fn str_map_case(s str, upper bool) str
     mut ascii := true
     while x + 8 <= n
         w := load64(p + 16 + x)
-        m := case_mask8(w, lo)
-        if m == -1
+        if w.bit_and(hi) != 0
             ascii = false
             break
+        m := (w + gek).bit_and((w + gtk).bit_xor(-1)).bit_and(hi)
         store64(r + 16 + x, w.bit_xor(m.shr(2).bit_and(2314885530818453536)))
         x += 8
     while ascii and x < n
@@ -952,6 +950,12 @@ fn str_map_case(s str, upper bool) str
     mut j := i
     # A mapping can change the length (`"ß"` is `"SS"`), so measure first.
     while j < n
+        # An all-ASCII word is eight characters of one byte each.
+        if j + 8 <= n and load64(p + 16 + j).bit_and(hi) == 0
+            size += 8
+            chars += 8
+            j += 8
+            continue
         b := load8(p + 16 + j)
         if b < 128
             size += 1
@@ -968,6 +972,14 @@ fn str_map_case(s str, upper bool) str
     at += i
     j = i
     while j < n
+        if j + 8 <= n
+            w := load64(p + 16 + j)
+            if w.bit_and(hi) == 0
+                m := (w + gek).bit_and((w + gtk).bit_xor(-1)).bit_and(hi)
+                store64(at, w.bit_xor(m.shr(2).bit_and(2314885530818453536)))
+                at += 8
+                j += 8
+                continue
         b := load8(p + 16 + j)
         if b < 128
             store8(at, if b >= lo and b <= lo + 25 then b + (if upper then -32 else 32) else b)
