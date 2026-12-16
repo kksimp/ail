@@ -16,9 +16,10 @@
 ## and `xs[a + i]` with `a` fixed (`AIL_OPT_OFF=mexit` keeps the first out).
 ##
 ## What may change a list's length or elements inside the loop is a call
-## that gets the list (or one that holds it: a list of lists), a `push`, and
-## a `set` on it. A value fetched from a list is treated as a part of that
-## list, so changing the part changes the whole.
+## that gets the list (or one that holds it: a list of lists, or a struct
+## that keeps its header in place, mem.layout.7), a `push`, a `set` on it,
+## and a store into a struct that holds it. A value fetched from a list is
+## treated as a part of that list, so changing the part changes the whole.
 
 ## What a loop needs for one list access to be in bounds.
 struct Need
@@ -159,14 +160,51 @@ fn taint(f Func, defs List[Def], v int, mut marks List[bool])
         marks[x] = true
         x = parent(f, defs, x)
 
-## Whether neither `v` nor a list it is part of is marked.
+## Whether neither `v` nor a list it is part of is marked, nor a value that
+## holds it (`held_marked`).
 fn clean(f Func, defs List[Def], v int, marks List[bool]) bool
     mut x := v
     while x >= 0
-        if marks[x]
+        if marks[x] or held_marked(f, defs, x, marks)
             return false
         x = parent(f, defs, x)
     true
+
+## Whether a value that holds the list `v` is marked (native.bce.6): the
+## struct its header is kept in place in (mem.layout.7), the object it was
+## loaded from, or a list that holds either. A call that gets that struct
+## can push to the list, and a store into it can replace the list's header.
+fn held_marked(f Func, defs List[Def], v int, marks List[bool]) bool
+    i := inst_of(f, defs, v) else return false
+    if i.op != "copy" and i.op != "load"
+        return false
+    mut x := i.arg(0)
+    for _ in 0..16
+        if x < 0
+            return false
+        if is_list(f.vals[x])
+            return not clean(f, defs, x, marks)
+        if marks[x]
+            return true
+        j := inst_of(f, defs, x) else return false
+        if j.op == "copy" or j.op == "load" or j.op == "get"
+            x = j.arg(0)
+        elif j.op == "add"
+            x = j.arg(0)
+            if k := cst(f, defs, x)
+                x = j.arg(1)
+        else
+            return false
+    true
+
+## Mark what a call or a store may change through a value that holds a
+## list (`held_marked`): every operand of a call, the base of a store.
+fn mark_holders(i Inst, mut marks List[bool])
+    if i.op == "call" or i.op == "prim"
+        for a in i.operands()
+            marks[a] = true
+    elif i.op == "store"
+        marks[i.arg(0)] = true
 
 fn is_push(i Inst) bool
     i.op == "call" and is_push_name(i.name)
@@ -708,6 +746,7 @@ fn floor_loop(f Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, b int) 
         mut marks := [false for _ in 0..f.vals.len()]
         for blk in o.blocks
             for i in f.blocks[blk].insts
+                mark_holders(i, mut marks)
                 if i.op == "call" or i.op == "prim"
                     for a in i.operands()
                         if is_list(f.vals[a])
@@ -829,11 +868,14 @@ fn data_loop(f Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, r int, d
                         or i.name == "rt.datarange_work"
                         or i.name == "rt.list_rows_min"
                         continue
+                    mark_holders(i, mut marks)
                     for a in i.operands()
                         if is_list(f.vals[a])
                             taint(f, defs, a, mut marks)
                 elif i.op == "set"
                     taint(f, defs, i.arg(0), mut marks)
+                elif i.op == "store"
+                    mark_holders(i, mut marks)
                 elif i.op == "stx"
                     # A store through a list's element address, from a loop
                     # versioned earlier.
@@ -867,6 +909,8 @@ fn version(
     mut et := [false for _ in 0..nv]
     for b in lp.blocks
         for i in f.blocks[b].insts
+            mark_holders(i, mut lt)
+            mark_holders(i, mut et)
             if i.op == "call" or i.op == "prim"
                 for a in i.operands()
                     if is_list(f.vals[a])
@@ -888,6 +932,8 @@ fn version(
         mut bad := Set[int]()
         for b in lp.blocks
             for i in f.blocks[b].insts
+                if not is_push(i)
+                    mark_holders(i, mut nl)
                 if (i.op == "call" or i.op == "prim") and not is_push(i)
                     for a in i.operands()
                         if is_list(f.vals[a])
@@ -1603,6 +1649,7 @@ fn room_loop(f Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, x int, a
         mut marks := [false for _ in 0..f.vals.len()]
         for blk in o.blocks
             for i in f.blocks[blk].insts
+                mark_holders(i, mut marks)
                 if i.op == "call" or i.op == "prim"
                     for v in i.operands()
                         if is_list(f.vals[v])

@@ -1,0 +1,73 @@
+# type.bytes.38: `scores_bf16` is bit for bit the loop a caller writes with `dot_bf16_le` (type.bytes.64): random
+# bfloat16 keys over every bit pattern and over a normal range, pooled and random queries, 1 to 9 heads, 0 to 7 keys,
+# rows of 16 to 48 numbers and rows with a tail past the last 16, offsets and strides, the cache as `bytes` and as a
+# `List[u8]`. Compared by the bytes of each double.
+
+fn step(x int) int
+    x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+
+## `n` bfloat16 numbers: any 16 bits (`harsh`), or a sign, an exponent from 2^-9 to 2^5 and a random fraction.
+fn brains(n int, seed int, harsh bool) List[u8]
+    mut x := seed
+    mut out := List[u8]()
+    for _i in 0..n
+        x = step(x)
+        mut h := (x >> 30) & 65535
+        if not harsh
+            h = (h & 32895) | (((((x >> 50) & 255) % 15) + 118) << 7)
+        out.push_u16_le(h)
+    out
+
+POOL := [0.0, -0.0, 1.0, -0.5, 0.0625, 1.0e-300, -3.0e300, 0.3333, 7.25, -2.0e-7, 1.0e-30, 0.999]
+
+fn nums(n int, seed int, pooled bool) List[float]
+    mut x := seed
+    mut out := List[float]()
+    for _i in 0..n
+        x = step(x)
+        if pooled
+            out.push(POOL[((x >> 40) & 255) % POOL.len()])
+        else
+            out.push(((x >> 11) % 2000001 - 1000000).to_float() * 0.000001)
+    out
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    mut x := List[u8]()
+    mut y := List[u8]()
+    for v in a
+        x.push_f64_le(v)
+    for v in b
+        y.push_f64_le(v)
+    x == y
+
+fn main()
+    mut bad := 0
+    mut runs := 0
+    mut seed := 7
+    for hd in [16, 32, 48, 20, 3]
+        for rep in [1, 2, 3, 4, 9]
+            for n in [0, 1, 2, 3, 7]
+                for harsh in [false, true]
+                    seed += 1
+                    qb := seed % 3
+                    kb := 2 * (seed % 5)
+                    step := 2 * hd + 2 * (seed % 4)
+                    q := nums(qb + rep * hd + 2, seed, seed % 2 == 0)
+                    kl := brains((kb + n * step) / 2 + hd + 3, seed * 31, harsh)
+                    kc := bytes.from_list(kl)
+                    scale := if seed % 3 == 0 then 1.0 else 0.125
+                    mut want := [9.0]
+                    for j in 0..rep
+                        for t in 0..n
+                            want.push(q[qb + j * hd..][..hd].dot_bf16_le(kc[kb + t * step..][..2 * hd]) * scale)
+                    mut got := [9.0]
+                    got.scores_bf16(q, qb, rep, kc, kb, step, hd, n, scale)
+                    mut got2 := [9.0]
+                    got2.scores_bf16(q, qb, rep, kl, kb, step, hd, n, scale)
+                    runs += 1
+                    if not same(want, got) or not same(want, got2)
+                        bad += 1
+                        print("differs: hd {hd} rep {rep} n {n} harsh {harsh}")
+    print("scores_bf16: {runs} calls, {bad} differ")

@@ -27,6 +27,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_dot16"
         or name == "rt.vec_dot16x2"
         or is_nn_kernel(name)
+        or is_scores_kernel(name)
         or is_kvq_kernel(name)
         or name == "rt.vec_dot16h"
         or name == "rt.vec_dot16s"
@@ -47,6 +48,10 @@ pub fn is_kernel(name str) bool
         or is_sha_kernel(name)
         or is_q40_kernel(name)
         or is_qmoe_kernel(name)
+        or is_iq4_kernel(name)
+        or is_qx8_kernel(name)
+        or is_tq2_kernel(name)
+        or is_mqt2_kernel(name)
         or is_q80_kernel(name)
         or is_q4k_kernel(name)
         or is_q6k_kernel(name)
@@ -56,9 +61,17 @@ pub fn is_kernel(name str) bool
         or is_rows4q_kernel(name)
         or is_rows4q6_kernel(name)
         or is_rows4q5_kernel(name)
+        or is_rows4q3_kernel(name)
+        or is_rows4q8_kernel(name)
+        or is_iq2_kernel(name)
+        or is_iq3_kernel(name)
         or is_foldk_kernel(name)
         or is_rq6k_kernel(name)
+        or is_rq3k_kernel(name)
+        or is_rq2k_kernel(name)
+        or is_rq80_kernel(name)
         or is_rq4k_kernel(name)
+        or is_rq5k_kernel(name)
         or is_rows4q6f_kernel(name)
         or is_pack_kernel(name)
         or is_fold32_kernel(name)
@@ -85,7 +98,13 @@ fn a2_base(name str) str
     b := name.slice(0, name.len() - 3)
     if b.ends_with("_ok")
         return ""
-    if is_rows4_kernel(b) or is_rows4q6f_kernel(b) or is_rq6k_kernel(b) or is_rq4k_kernel(b)
+    if is_rows4_kernel(b)
+        or is_rows4q6f_kernel(b)
+        or is_rq6k_kernel(b)
+        or is_rq4k_kernel(b)
+        or is_rq3k_kernel(b)
+        or is_rq2k_kernel(b)
+        or is_rq5k_kernel(b)
         return b
     ""
 
@@ -114,7 +133,16 @@ fn dz_base(name str) str
         "rt.vec_mq5k_dz" => "rt.vec_mq5k_dp"
         "rt.vec_mq2k_dz" => "rt.vec_mq2k_dp"
         "rt.vec_rq6k_dz" => "rt.vec_rq6k"
+        "rt.vec_rq3k_dz" => "rt.vec_rq3k"
+        "rt.vec_rq2k_dz" => "rt.vec_rq2k"
+        "rt.vec_rq80_dz" => "rt.vec_rq80"
+        "rt.vec_rq84_dz" => "rt.vec_rq84"
+        "rt.vec_rq85_dz" => "rt.vec_rq85"
+        "rt.vec_rq8n_dz" => "rt.vec_rq8n"
+        "rt.vec_rq8x_dz" => "rt.vec_rq8x"
+        "rt.vec_rq8xk_dz" => "rt.vec_rq8xk"
         "rt.vec_rq4k_dz" => "rt.vec_rq4k"
+        "rt.vec_rq5k_dz" => "rt.vec_rq5k"
         "rt.vec_rows4q6f_dz" => "rt.vec_rows4q6f"
         "rt.vec_dot_u8i8_dz" => "rt.vec_dot_u8i8_dp"
         "rt.vec_dot_i8_dz" => "rt.vec_dot_i8_dp"
@@ -160,7 +188,11 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_f16w" => kernel_halfw(mut a, false)
         "rt.vec_bf16w" => kernel_halfw(mut a, true)
         "rt.vec_dot16x2" => kernel_dot16x2(mut a)
-        "rt.vec_dot16hx2" | "rt.vec_mix16h" | "rt.vec_dots16h" => gen_nn_kernel(mut a, name)
+        "rt.vec_dot16hx2" | "rt.vec_mix16h" | "rt.vec_dots16h" | "rt.vec_dot16bx2" | "rt.vec_dots16b" => gen_nn_kernel(
+            mut a,
+            name,
+        )
+        "rt.vec_scores2h" | "rt.vec_mix16h2" => gen_scores_kernel(mut a, name)
         "rt.vec_mixq8" | "rt.vec_scoresq8" | "rt.vec_mixq8x2" => gen_kvq_kernel(mut a, name)
         "rt.vec_dot_i8" => kernel_dot_i8(mut a, false)
         "rt.vec_dot_u8i8" => kernel_dot_i8(mut a, true)
@@ -176,6 +208,13 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.sha_hw_ok" | "rt.sha_hw_blocks" => gen_sha_kernel(mut a, kn)
         "rt.vec_q40" => gen_q40_kernel(mut a, kn)
         "rt.vec_q50" | "rt.vec_qmx" => gen_qmoe_kernel(mut a, kn)
+        "rt.vec_qnl" | "rt.vec_qxs" => gen_iq4_kernel(mut a, kn)
+        "rt.vec_qx8q4" | "rt.vec_qx8q5" | "rt.vec_qx8mx" | "rt.vec_qx8nl" | "rt.vec_qx8xs" | "rt.vec_fold_qx" | "rt.vec_fold_xs1" => gen_qx8_kernel(
+            mut a,
+            kn,
+        )
+        "rt.vec_qt2" => gen_tq2_kernel(mut a, kn)
+        "rt.vec_mqt2" => gen_mqt2_kernel(mut a, kn)
         "rt.vec_q80" => gen_q80_kernel(mut a, kn)
         "rt.vec_q4k" => gen_q4k_kernel(mut a, kn)
         "rt.vec_q6k" => gen_q6k_kernel(mut a, kn)
@@ -209,7 +248,10 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_mq40" | "rt.vec_mq40_dp" => gen_mq40_kernel(mut a, kn)
         "rt.vec_mq80" | "rt.vec_mq80_dp" => gen_mq80_kernel(mut a, kn)
         "rt.vec_mq4k" | "rt.vec_mq4k_dp" => gen_mq4k_kernel(mut a, kn)
-        "rt.vec_dq4k" | "rt.vec_dq6k" | "rt.vec_dq80" | "rt.vec_tr16" => gen_dq_kernel(mut a, kn)
+        "rt.vec_dq4k" | "rt.vec_dq6k" | "rt.vec_dq80" | "rt.vec_tr16" | "rt.vec_dqh" | "rt.vec_dqb" => gen_dq_kernel(
+            mut a,
+            kn,
+        )
         "rt.ffi_ccall" | "rt.ffi_ccall_win" => kernel_ffi_ccall(mut a, name == "rt.ffi_ccall_win")
         "rt.ctx_save" | "rt.ctx_jump" | "rt.ctx_start" => gen_ctx_kernel(mut a, name)
         "rt.cpu_pause" => gen_ctx_kernel(mut a, name)
@@ -222,12 +264,28 @@ pub fn gen_kernel(mut img codegen.Image, name str)
                 gen_rows4q6_kernel(mut a, kn)
             elif is_rows4q5_kernel(kn)
                 gen_rows4q5_kernel(mut a, kn)
+            elif is_rows4q3_kernel(kn)
+                gen_rows4q3_kernel(mut a, kn)
+            elif is_rows4q8_kernel(kn)
+                gen_rows4q8_kernel(mut a, kn)
+            elif is_iq2_kernel(kn)
+                gen_iq2_kernel(mut a, kn)
+            elif is_iq3_kernel(kn)
+                gen_iq3_kernel(mut a, kn)
             elif is_foldk_kernel(kn)
                 gen_foldk_kernel(mut a, kn)
+            elif is_rq80_kernel(kn)
+                gen_rq80_kernel(mut a, kn)
             elif is_rq6k_kernel(kn)
                 gen_rq6k_kernel(mut a)
+            elif is_rq3k_kernel(kn)
+                gen_rq3k_kernel(mut a)
+            elif is_rq2k_kernel(kn)
+                gen_rq2k_kernel(mut a)
             elif is_rq4k_kernel(kn)
                 gen_rq4k_kernel(mut a)
+            elif is_rq5k_kernel(kn)
+                gen_rq5k_kernel(mut a)
             elif is_rows4q6f_kernel(kn)
                 gen_rows4q6f_kernel(mut a)
             else
@@ -992,17 +1050,27 @@ fn kernel_sum16(mut a Asm, single bool)
     a.vzeroupper()
     a.ret()
 
+## How far ahead `kernel_dot16` prefetches its half-precision and bfloat16 operand (bytes; 384 measured slower,
+## 1536 to 4096 alike).
+DOT16_PF := 2048
+
 ## `rt.vec_dot16(p, q, n) float` (type.coll.36, ADR 1316): the products of the `n` (a multiple of 16, not 0)
 ## doubles at `p` and `q` in std.tensor.5's 16 partial sums, halved down to one. Product `i` of a block of 16
 ## adds to lane `i`, four lanes in each of ymm0..ymm3; each product and each sum is rounded (no fused
 ## multiply-add). rdi = p, rsi = q, rdx = n; the sum returns in xmm0. `kind` 0 reads `q` as doubles;
 ## `rt.vec_dot16h` (kind 1) reads it as `n` half-precision numbers (2 bytes each), `rt.vec_dot16s` (kind 2) as
 ## singles (4 bytes each, type.bytes.63) and `rt.vec_dot16b` (kind 3) as bfloat16 numbers (type.bytes.64).
+## The half-precision and bfloat16 forms read a matrix's rows in place (`dot_f16_le`, `dot_bf16_le`), one row
+## after the other, from memory: they prefetch the line `DOT16_PF` bytes ahead each step (a prefetch never
+## faults, so past the end is harmless). On the x86 cloud box a 1.5B F16 model's one-thread decode went from
+## 1.3 to 2.9-3.3 tokens a second (llama.cpp 2.8), BF16 from 1.2 to 3.2; the loads stalled without it.
 fn kernel_dot16(mut a Asm, kind int)
     for k in 0..4
         a.vpd_rrr(87, k, k, k)
     top := a.label()
     a.bind(top)
+    if kind == 1 or kind == 3
+        a.prefetch(at(RSI, DOT16_PF), 1)
     for k in 0..4
         if kind == 0
             a.vmovupd_rm(4, at(RDI, 32 * k))
