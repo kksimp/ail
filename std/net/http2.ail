@@ -133,15 +133,17 @@ pub struct Hpack
     values List[str]
     size int
     max int
-    ## The Huffman decoding tree: two words a node (the 0 and the 1 child); a
-    ## child is a node number, `-1 - symbol` for a leaf, or 0 for none.
-    tree List[int]
     blk bytes
     pos int
 
 ## std.net.http2.10: a decoder with an empty dynamic table of 4096 bytes.
 pub fn decoder() Hpack
-    Hpack(names: [], values: [], size: 0, max: 4096, tree: huff_tree(), blk: b"", pos: 0)
+    Hpack(names: [], values: [], size: 0, max: 4096, blk: b"", pos: 0)
+
+## The Huffman decoding tree, built once for every decoder: two words a node
+## (the 0 and the 1 child); a child is a node number, `-1 - symbol` for a
+## leaf, or 0 for none.
+HUFF_TREE := huff_tree()
 
 fn huff_tree() List[int]
     mut t := [0, 0]
@@ -202,7 +204,7 @@ fn Hpack.unhuff(self, data bytes) bytes ! H2Error
         mut k := 7
         while k >= 0
             b := (c >> k).bit_and(1)
-            nx := self.tree[2 * cur + b]
+            nx := HUFF_TREE[2 * cur + b]
             if nx == 0
                 return bad_block("a Huffman code is not in the table")
             if nx < 0
