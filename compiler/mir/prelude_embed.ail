@@ -175,11 +175,17 @@ fn JsonParser.document(mut self) !Json
         return self.fail("extra data after value")
     value
 
+## The hot paths below read the byte at `pos` in place rather than through `cur`, and call
+## `skip_space` only at a byte below 33, which is where it has anything to skip.
 fn JsonParser.value(mut self) !Json
-    self.skip_space()
-    c := self.cur()
+    n := self.data.len()
+    if self.pos < n and self.data[self.pos].to_int() <= 32
+        self.skip_space()
+    c := if self.pos < n then self.data[self.pos].to_int() else -1
     if c < 0
         return self.unexpected()
+    if c == 34
+        return Str(self.string()?)
     if c == 45 or (c >= 48 and c <= 57)
         return self.number()
     if c == 123
@@ -192,41 +198,48 @@ fn JsonParser.value(mut self) !Json
         v := self.array()?
         self.depth -= 1
         return v
-    if c == 34
-        return Str(self.string()?)
-    if self.word(b"true")
+    if self.word(c, 116, "true")
         return Bool(true)
-    if self.word(b"false")
+    if self.word(c, 102, "false")
         return Bool(false)
-    if self.word(b"null")
+    if self.word(c, 110, "null")
         return Null
     self.unexpected()
 
-fn JsonParser.word(mut self, w bytes) bool
-    end := self.pos + w.len()
+## Whether the text at `pos`, whose byte is `c`, starts with the ASCII word `w` (first byte `first`),
+## advancing past it.
+fn JsonParser.word(mut self, c int, first int, w str) bool
+    if c != first
+        return false
+    wb := w.to_bytes()
+    end := self.pos + wb.len()
     if end > self.data.len()
         return false
-    for k in 0..w.len()
-        if self.data[self.pos + k] != w[k]
+    for k in 1..wb.len()
+        if self.data[self.pos + k] != wb[k]
             return false
     self.pos = end
     true
 
 fn JsonParser.object(mut self) !Json
+    n := self.data.len()
     self.pos += 1
-    self.skip_space()
-    if self.cur() == 125
+    if self.pos < n and self.data[self.pos].to_int() <= 32
+        self.skip_space()
+    if self.pos < n and self.data[self.pos].to_int() == 125
         self.pos += 1
         return Obj([])
     mut members := []
     while true
-        self.skip_space()
-        if self.cur() != 34
+        if self.pos < n and self.data[self.pos].to_int() <= 32
+            self.skip_space()
+        if self.pos >= n or self.data[self.pos].to_int() != 34
             return self.unexpected()
         key := self.string()?
-        self.skip_space()
-        if self.cur() != 58
-            if self.cur() < 0
+        if self.pos < n and self.data[self.pos].to_int() <= 32
+            self.skip_space()
+        if self.pos >= n or self.data[self.pos].to_int() != 58
+            if self.pos >= n
                 return self.unexpected()
             return self.fail("expected ':' after object key")
         self.pos += 1
@@ -235,9 +248,11 @@ fn JsonParser.object(mut self) !Json
             return Obj(members)
 
 fn JsonParser.array(mut self) !Json
+    n := self.data.len()
     self.pos += 1
-    self.skip_space()
-    if self.cur() == 93
+    if self.pos < n and self.data[self.pos].to_int() <= 32
+        self.skip_space()
+    if self.pos < n and self.data[self.pos].to_int() == 93
         self.pos += 1
         return Arr([])
     mut items := []
@@ -248,17 +263,23 @@ fn JsonParser.array(mut self) !Json
 
 ## True after the closing bracket `close` (a byte), false after a comma.
 fn JsonParser.container_end(mut self, close int) !bool
-    self.skip_space()
-    if self.cur() == close
+    n := self.data.len()
+    if self.pos < n and self.data[self.pos].to_int() <= 32
+        self.skip_space()
+    c := if self.pos < n then self.data[self.pos].to_int() else -1
+    if c == close
         self.pos += 1
         return true
-    if self.cur() != 44
+    if c != 44
         return self.unexpected()
     comma := self.pos
     self.pos += 1
-    self.skip_space()
-    if self.cur() == 93 or self.cur() == 125
-        return self.fail_at(comma, "trailing comma")
+    if self.pos < n and self.data[self.pos].to_int() <= 32
+        self.skip_space()
+    if self.pos < n
+        d := self.data[self.pos].to_int()
+        if d == 93 or d == 125
+            return self.fail_at(comma, "trailing comma")
     false
 
 ## json.parse.1: a run of bytes that need no escape is scanned in place and cut out
@@ -384,105 +405,97 @@ fn JsonParser.unicode(mut self, at int) !str
     ch := char.from_code(code) else return self.fail_at(at, "invalid unicode escape")
     "{ch}"
 
-fn JsonParser.digits(mut self) int
-    start := self.pos
-    n := self.data.len()
-    mut i := start
-    while i < n and self.data[i].to_int() >= 48 and self.data[i].to_int() <= 57
-        i += 1
-    self.pos = i
-    i - start
-
+## One pass over a number: the grammar is checked (an error at the byte where a digit
+## was wanted), and the value is gathered as it is read when it has at most 15
+## significant digits and a power of ten within 10^22, where one multiplication or
+## division of exact doubles is the correctly rounded result (the same value `to_float`
+## gives). Other numbers, and a zero with a sign, are read from their text.
 fn JsonParser.number(mut self) !Json
     start := self.pos
-    if self.cur() == 45
-        self.pos += 1
-    if self.cur() == 48
-        self.pos += 1
-    elif self.digits() == 0
-        return self.fail("invalid number")
-    if self.cur() == 46
-        self.pos += 1
-        if self.digits() == 0
-            return self.fail("invalid number")
-    if self.cur() == 101 or self.cur() == 69
-        self.pos += 1
-        if self.cur() == 43 or self.cur() == 45
-            self.pos += 1
-        if self.digits() == 0
-            return self.fail("invalid number")
-    mut n := self.number_value(start, self.pos)
-    if n != n
-        text := self.data[start..self.pos].to_str() else ""
-        n = text.to_float() else
-            return self.fail_at(start, "invalid number")
-    ## json.parse.2: an infinite or NaN number fails at its first character.
-    if n - n != 0.0
-        return self.fail_at(start, "number out of range")
-    Num(n)
-
-## The value of the checked number text `data[a..b]` when it has at most 15
-## significant digits and a power of ten within 10^22, where one multiplication or
-## division of exact doubles is the correctly rounded result (the same value
-## `to_float` gives); NaN otherwise, and for a zero with a sign, so the caller
-## reads those from text.
-fn JsonParser.number_value(self, a int, b int) float
-    nan := 0.0 / 0.0
-    mut i := a
-    neg := self.data[i].to_int() == 45
+    d := self.data
+    n := d.len()
+    mut i := start
+    neg := d[i].to_int() == 45
     if neg
         i += 1
     mut m := 0
     mut nd := 0
-    mut frac := 0
-    mut ex := 0
-    while i < b and self.data[i].to_int() >= 48 and self.data[i].to_int() <= 57
-        dg := self.data[i].to_int() - 48
-        if nd > 0 or dg != 0
-            if nd >= 15
-                return nan
-            m = m * 10 + dg
-            nd += 1
+    mut exact := true
+    if i < n and d[i].to_int() == 48
         i += 1
-    if i < b and self.data[i].to_int() == 46
-        i += 1
-        while i < b and self.data[i].to_int() >= 48 and self.data[i].to_int() <= 57
-            dg := self.data[i].to_int() - 48
-            if nd > 0 or dg != 0
-                if nd >= 15
-                    return nan
+    else
+        first := i
+        while i < n
+            dg := d[i].to_int() - 48
+            if dg < 0 or dg > 9
+                break
+            if nd < 15
                 m = m * 10 + dg
                 nd += 1
+            else
+                exact = false
+            i += 1
+        if i == first
+            self.pos = i
+            return self.fail("invalid number")
+    mut frac := 0
+    if i < n and d[i].to_int() == 46
+        i += 1
+        first := i
+        while i < n
+            dg := d[i].to_int() - 48
+            if dg < 0 or dg > 9
+                break
+            if nd > 0 or dg != 0
+                if nd < 15
+                    m = m * 10 + dg
+                    nd += 1
+                else
+                    exact = false
             frac += 1
             i += 1
-    if i < b
+        if i == first
+            self.pos = i
+            return self.fail("invalid number")
+    mut ex := 0
+    if i < n and (d[i].to_int() == 101 or d[i].to_int() == 69)
         i += 1
         mut eneg := false
-        sign := self.data[i].to_int()
-        if sign == 43 or sign == 45
-            eneg = sign == 45
+        if i < n and (d[i].to_int() == 43 or d[i].to_int() == 45)
+            eneg = d[i].to_int() == 45
             i += 1
-        while i < b
+        first := i
+        while i < n
+            dg := d[i].to_int() - 48
+            if dg < 0 or dg > 9
+                break
             if ex > 1000
-                return nan
-            ex = ex * 10 + self.data[i].to_int() - 48
+                exact = false
+            else
+                ex = ex * 10 + dg
             i += 1
+        if i == first
+            self.pos = i
+            return self.fail("invalid number")
         if eneg
             ex = 0 - ex
-    if m == 0
-        if neg
-            return nan
-        return 0.0
+    self.pos = i
     e10 := ex - frac
-    if e10 < -22 or e10 > 22
-        return nan
-    mut p := 1.0
-    for _ in 0..(if e10 < 0 then 0 - e10 else e10)
-        p *= 10.0
-    v := if e10 < 0 then m.to_float() / p else m.to_float() * p
-    if neg
-        return 0.0 - v
-    v
+    if m == 0 and not neg and exact
+        return Num(0.0)
+    if exact and m != 0 and e10 >= -22 and e10 <= 22
+        mut p := 1.0
+        for _ in 0..(if e10 < 0 then 0 - e10 else e10)
+            p *= 10.0
+        v := if e10 < 0 then m.to_float() / p else m.to_float() * p
+        return Num(if neg then 0.0 - v else v)
+    text := d[start..i].to_str() else ""
+    v := text.to_float() else
+        return self.fail_at(start, "invalid number")
+    ## json.parse.2: an infinite or NaN number fails at its first character.
+    if v - v != 0.0
+        return self.fail_at(start, "number out of range")
+    Num(v)
 
 ## Every line of `text` that is one JSON document, in order; other lines are
 ## skipped (json.lines.1).
@@ -506,27 +519,67 @@ fn parse_json_with(text str, max_depth int) Json ! JsonError
 ## A number as JSON text: whole numbers below 1e15 without a fraction (json.print.1),
 ## infinite and NaN as `null` (json.print.2).
 fn json_num(n float) str
-    if n - n != 0.0
-        return "null"
-    if n.abs() < 1000000000000000.0 and n.floor() == n
-        return "{n.to_int()}"
-    "{n}"
+    mut out := List[u8]()
+    json_num_into(n, mut out)
+    bytes.from_list(out).to_str() else ""
 
-## Appends `s` as JSON text to `out`: runs of bytes that need no escape are cut out whole
-## (a string with none is pushed as it is).
-fn json_quote_into(s str, mut out List[str])
+## Appends `json_num(n)` to `out`; a whole number's digits are written in place.
+fn json_num_into(n float, mut out List[u8])
+    if n - n != 0.0
+        out.push_bytes("null".to_bytes())
+        return
+    if n.abs() < 1000000000000000.0 and n.floor() == n
+        json_int_into(n.to_int(), mut out)
+        return
+    out.push_bytes("{n}".to_bytes())
+
+## Appends the decimal digits of `v` (more than -10^15) to `out`.
+fn json_int_into(v int, mut out List[u8])
+    mut x := v
+    if x < 0
+        out.push_u8(45)
+        x = 0 - x
+    if x < 10
+        out.push_u8(48 + x)
+        return
+    start := out.len()
+    while x > 0
+        out.push_u8(48 + x % 10)
+        x = x / 10
+    mut lo := start
+    mut hi := out.len() - 1
+    while lo < hi
+        t := out[lo]
+        out[lo] = out[hi]
+        out[hi] = t
+        lo += 1
+        hi -= 1
+
+## Appends `s` as JSON text to `out`: a string with nothing to escape is copied whole,
+## and `s.to_bytes()` reads `s` in place (mir/strbytes.ail).
+fn json_quote_into(s str, mut out List[u8])
     b := s.to_bytes()
     n := b.len()
-    out.push("\"")
-    mut seg := 0
+    out.push_u8(34)
     mut i := 0
     while i < n
         c := b[i].to_int()
         if c >= 32 and c != 34 and c != 92
             i += 1
             continue
-        if i > seg
-            out.push(b[seg..i].to_str() else "")
+        break
+    if i == n
+        out.push_bytes(b)
+        out.push_u8(34)
+        return
+    for k in 0..i
+        out.push_u8(b[k].to_int())
+    while i < n
+        c := b[i].to_int()
+        i += 1
+        if c >= 32 and c != 34 and c != 92
+            out.push_u8(c)
+            continue
         piece := match c
             34 => "\\\""
             92 => "\\\\"
@@ -536,100 +589,94 @@ fn json_quote_into(s str, mut out List[str])
             8 => "\\b"
             12 => "\\f"
             _ => "\\u{c.to_hex().pad_left(4, '0')}"
-        out.push(piece)
-        i += 1
-        seg = i
-    if seg == 0
-        out.push(s)
-    elif n > seg
-        out.push(b[seg..n].to_str() else "")
-    out.push("\"")
+        out.push_bytes(piece.to_bytes())
+    out.push_u8(34)
 
 fn json_quote(s str) str
-    mut out := List[str]()
+    mut out := List[u8]()
     json_quote_into(s, mut out)
-    out.join("")
+    bytes.from_list(out).to_str() else ""
 
 ## Compact text: no spaces, object members in document order (json.print.1).
 ## Infinite and NaN numbers print as `null` (json.print.2).
 fn Json.to_text(self) str
-    mut out := List[str]()
+    mut out := List[u8]()
     self.write_text(mut out)
-    out.join("")
+    bytes.from_list(out).to_str() else ""
 
-## Appends the compact text to `out`, so nesting adds no intermediate strings.
-fn Json.write_text(self, mut out List[str])
+## Appends the compact text's UTF-8 bytes to `out`, so nesting adds no intermediate strings.
+fn Json.write_text(self, mut out List[u8])
     match self
-        Null => out.push("null")
-        Bool(b) => out.push(if b then "true" else "false")
-        Num(n) => out.push(json_num(n))
+        Null => out.push_bytes("null".to_bytes())
+        Bool(b) => out.push_bytes((if b then "true" else "false").to_bytes())
+        Num(n) => json_num_into(n, mut out)
         Str(s) => json_quote_into(s, mut out)
         Arr(items) =>
-            out.push("[")
+            out.push_u8(91)
             mut lead := true
             for item in items
                 if not lead
-                    out.push(",")
+                    out.push_u8(44)
                 lead = false
                 item.write_text(mut out)
-            out.push("]")
+            out.push_u8(93)
         Obj(members) =>
-            out.push("\{")
+            out.push_u8(123)
             mut lead := true
             for m in members
                 if not lead
-                    out.push(",")
+                    out.push_u8(44)
                 lead = false
                 json_quote_into(m.key, mut out)
-                out.push(":")
+                out.push_u8(58)
                 m.value.write_text(mut out)
-            out.push("}")
+            out.push_u8(125)
 
 ## Indented text (json.print.4): every array element and object member on a
 ## line of its own, `indent` spaces deeper per level, `": "` after a key, and
 ## no line break at the end. An empty array or object stays `[]` or `\{}`. A
 ## negative `indent` is 0. The values are written as `to_text` writes them.
 fn Json.pretty(self, indent int) str
-    mut out := List[str]()
+    mut out := List[u8]()
     self.write_pretty(mut out, " ".repeat(indent.max(0)), "\n")
-    out.join("")
+    bytes.from_list(out).to_str() else ""
 
-## Appends the indented text to `out`; `lead` is the line break and the
+## Appends the indented text's bytes to `out`; `lead` is the line break and the
 ## indentation of this value's own line.
-fn Json.write_pretty(self, mut out List[str], step str, lead str)
+fn Json.write_pretty(self, mut out List[u8], step str, lead str)
     match self
         Arr(items) =>
             if items.is_empty()
-                out.push("[]")
+                out.push_bytes("[]".to_bytes())
                 return
             inner := "{lead}{step}"
-            out.push("[")
+            out.push_u8(91)
             mut first := true
             for item in items
                 if not first
-                    out.push(",")
+                    out.push_u8(44)
                 first = false
-                out.push(inner)
+                out.push_bytes(inner.to_bytes())
                 item.write_pretty(mut out, step, inner)
-            out.push(lead)
-            out.push("]")
+            out.push_bytes(lead.to_bytes())
+            out.push_u8(93)
         Obj(members) =>
             if members.is_empty()
-                out.push("\{}")
+                out.push_bytes("\{}".to_bytes())
                 return
             inner := "{lead}{step}"
-            out.push("\{")
+            out.push_u8(123)
             mut first := true
             for m in members
                 if not first
-                    out.push(",")
+                    out.push_u8(44)
                 first = false
-                out.push(inner)
+                out.push_bytes(inner.to_bytes())
                 json_quote_into(m.key, mut out)
-                out.push(": ")
+                out.push_bytes(": ".to_bytes())
                 m.value.write_pretty(mut out, step, inner)
-            out.push(lead)
-            out.push("}")
+            out.push_bytes(lead.to_bytes())
+            out.push_u8(125)
         Null | Bool | Num | Str => self.write_text(mut out)
 
 ## The text form is the JSON text, so `j.to_str()`, `print(j)` and `"{j}"` write JSON
