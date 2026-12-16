@@ -1,0 +1,80 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Freeing a block the compiler proved dead (`compiler/mir/scopefree.ail`, beat-c plan S1): the block goes
+## straight back to the running thread's free list for its class, so the next allocation of that size
+## reuses it while it is still in the cache, and the collector never sees it. The allocated-bytes count
+## drops by the block's size, so a freed block does not bring the next collection closer.
+##
+## Only a small block (232 payload bytes or fewer, a page of tag 1 or a leaf page of tag 6) is freed; any
+## other address is left to the collector. Nothing is freed while a low-pause mark could see the block
+## (`H_GCMODE` 1), under the heap checks or the leak report (they count every block, `hs(26)`,
+## `LK_STATE`), or while the block's page is still owed to the lazy sweep (ADR 1540): that sweep would
+## chain the block a second time.
+
+## The live bytes below which `free_str` leaves blocks to the collector (measured: 30M temporary
+## strings, 0 live: freeing +13%; 2 MB live: freeing -20 to -40%).
+FREE_LIVE_MIN := 1048576
+
+## Give back the block whose payload starts at `p`, of kind `kind`, if it is a small block of that kind
+## in a page already swept; otherwise do nothing. A block of 232 payload bytes or fewer is always in a
+## page of small blocks (`alloc_z`, `alloc_str`): its class follows from its size, and the page table
+## says only whether it is a leaf page.
+fn free_small(p int, kind int)
+    m := load64(global(HEAP))
+    base := load64(m + 8 * H_BASE)
+    if p < base + 8 or p >= load64(m + 8 * H_TOP)
+        return
+    bs := p - 8
+    hd := load64(bs)
+    n := hd.shr(16)
+    if hd.bit_and(255) != kind or n > 232
+        return
+    # The flags are 0 or positive: one sum tests all three.
+    if load64(m + 8 * H_GCMODE) + load64(m + 8 * 26) + load64(m + 8 * LK_STATE) != 0
+        return
+    pi := ((bs - base).shr(6) * PAGE_RECIP).shr(38)
+    # A page the lazy sweep has not reached yet. `H_SWCUR` only grows during a sweep, so a stale read
+    # with threads only skips more.
+    top := load64(m + 8 * H_SWTOP)
+    if top != 0 and pi >= load64(m + 8 * H_SWCUR) and pi < top
+        return
+    mut idx := (n + 23).shr(4)
+    if load8(load64(m + 8 * H_PAGES) + 8 * pi) == 6
+        idx += LEAF
+    # Free blocks have a zero header (the sweep and `tb_flush` rely on it).
+    store64(bs, 0)
+    if load64(global(MULTI)) == 0
+        # The single-thread fast path keeps no free-list batches either: `tb_init` cuts them afresh.
+        s := m + 8 * idx
+        store64(bs + 8, load64(s + 8 * H_HEADS))
+        store64(s + 8 * H_HEADS, bs)
+        a := load64(m + 8 * H_ALLOCD) - (n + 23).shr(4).shl(4)
+        store64(m + 8 * H_ALLOCD, if a < 0 then 0 else a)
+        return
+    # With threads the block joins the running thread's own cache, which a refill already counted. The
+    # slot is worked out as the allocation fast path does (`alloc_z`); Windows asks `heap_tb`.
+    mut t := 0
+    if target() == 3
+        t = heap_tb(m)
+    else
+        d := sp() - load64(global(STACKS))
+        mut k := 0
+        if d >= 0 and d < MAXW * STACK_SZ
+            k = d.shr(23) + 1
+        t = load64(m + 8 * H_TBLK) + k * TB_SIZE
+    s := t + 8 * idx
+    store64(bs + 8, load64(s + 8 * H_HEADS))
+    store64(s + 8 * H_HEADS, bs)
+
+## `free_small` for a string (kind `KIND_STR`), the call `scopefree.ail` makes. With little live data a
+## collection costs next to nothing (its pages go back unread) and a free would only add work, so blocks
+## are freed only once the last collection found `FREE_LIVE_MIN` bytes live.
+fn free_str(s str)
+    if load64(load64(global(HEAP)) + 8 * H_LIVE) >= FREE_LIVE_MIN
+        free_small(str_addr(s), KIND_STR)
+
+## Keeps the functions above in every build (mir/lower.ail `RT_ROOTS`): the pass that calls them
+## (`scopefree.ail`) runs after the runtime is lowered.
+fn free_roots()
+    free_str("")

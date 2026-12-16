@@ -1,0 +1,249 @@
+## Free dead temporaries where their last use is (beat-c plan S1, sub-PR (a): strings). A string made by
+## a runtime function that always returns a new block (`SF_FRESH`), whose every use only reads it and
+## lies in the straight run of blocks that starts where it is made (`sf_chain`), and which no
+## terminator, store or other instruction sees, gets `rt.free_str` after its last use: the block goes
+## back to the thread's free list (`compiler/rt/native/heap_free.ail`) while it is still in the cache,
+## and the collector never sees it. The runtime frees only once a collection found enough live data for
+## collections to cost something (`FREE_LIVE_MIN`).
+##
+## Reading means: a `copy` (the same value), a call that only reads its argument (`sf_rt_borrows`, or a
+## user function whose parameter only reads it, `sf_summaries`), and loads through the string's address
+## (a string holds no pointers). A trap between the use and the free leaves the block to the collector.
+## Low-pause builds are left alone (a block freed while a mark runs needs its own check).
+## `AIL_OPT_OFF=scopefree` turns the pass off.
+
+## Runtime functions whose `str` result is always a block they allocated (never an argument, a
+## constant or a cached string).
+SF_FRESH := [
+    "rt.fmt_int",
+    "rt.fmt_hex",
+    "rt.fmt_float",
+    "rt.sb_str",
+    "rt.sb_str_at",
+    "rt.str_cat",
+    "rt.str_cat3",
+    "rt.str_quoted",
+    "rt.str_repeat",
+    "rt.list_join",
+]
+
+## Runtime functions that only read the argument at the given index and keep no reference to it (a
+## map lookup keeps its key in the map's last-key cache, so it is not here).
+fn sf_rt_borrows(name str, j int) bool
+    match name
+        "rt.out_str" | "rt.str_len" | "rt.str_byte_len" | "rt.str_to_int" | "rt.str_char_at" => j == 0
+        "rt.str_quoted" | "rt.str_to_bytes" | "rt.str_chars" | "rt.str_repeat" => j == 0
+        "rt.str_eq" | "rt.str_cat" => j <= 1
+        "rt.str_cat3" => j <= 2
+        "rt.sb_text_at" => j == 1
+        "rt.list_join" => j <= 1
+        _ => false
+
+fn sf_call_borrows(sum Map[str, List[bool]], name str, j int) bool
+    if sf_rt_borrows(name, j)
+        return true
+    if name.starts_with("rt.")
+        return false
+    g := sum.get(name) else return false
+    j < g.len() and g[j]
+
+## Whether every use of parameter `p` of `f` (and of its `copy`s) only lends it to a borrowing call.
+fn sf_param_borrowed(f Func, p int, sum Map[str, List[bool]]) bool
+    grp := es_group(f, p)
+    for blk in f.blocks
+        for i in blk.insts
+            for j in 0..i.argc()
+                if not grp.contains(i.arg(j))
+                    continue
+                if i.op == "copy"
+                    continue
+                if i.op == "call" and sf_call_borrows(sum, i.name, j)
+                    continue
+                return false
+        for u in blk.term.uses()
+            if grp.contains(u)
+                return false
+    true
+
+## For each user function, which `str` parameters it only reads.
+fn sf_summaries(m Module) Map[str, List[bool]]
+    mut sum := Map[str, List[bool]]()
+    for f in m.funcs
+        if not f.name.starts_with("rt.")
+            sum[f.name] = [f.vals[p] == Ty.Str for p in f.blocks[0].params]
+    mut changed := true
+    while changed
+        changed = false
+        for f in m.funcs
+            ok0 := sum.get(f.name) else continue
+            mut ok := ok0
+            ps := f.blocks[0].params
+            for j in 0..ps.len()
+                if ok[j] and not sf_param_borrowed(f, ps[j], sum)
+                    ok[j] = false
+                    sum[f.name] = ok
+                    changed = true
+    sum
+
+## Every use of each value of a function: `b.shl(32) + k.shl(8) + j` for operand `j` of instruction `k`
+## of block `b`; -1 for a terminator's use.
+fn sf_uses(f Func) Map[int, List[int]]
+    mut uses := Map[int, List[int]]()
+    for b in 0..f.blocks.len()
+        blk := f.blocks[b]
+        for k in 0..blk.insts.len()
+            i := blk.insts[k]
+            for j in 0..i.argc()
+                v := i.arg(j)
+                if v >= 0 and j < 256
+                    mut us := uses.get(v) else List[int]()
+                    us.push(b.shl(32) + k.shl(8) + j)
+                    uses[v] = us
+        for v in blk.term.uses()
+            mut us := uses.get(v) else List[int]()
+            us.push(-1)
+            uses[v] = us
+    uses
+
+## How many edges enter each block.
+fn sf_preds(f Func) List[int]
+    mut n := [0 for _ in f.blocks]
+    for blk in f.blocks
+        for t in blk.term.targets
+            n[t] += 1
+    n
+
+## The straight run of blocks from `b`: each next one is the only target of a jump with no arguments
+## from the one before, and has no other way in. Each block's position in the run.
+fn sf_chain(f Func, preds List[int], b int) Map[int, int]
+    mut run := Map[int, int]()
+    run[b] = 0
+    mut at := b
+    while true
+        t := f.blocks[at].term
+        if t.kind != "jump" or t.args[0].len() != 0
+            break
+        nx := t.targets[0]
+        if preds[nx] != 1 or run.contains(nx)
+            break
+        run[nx] = run.len()
+        at = nx
+    run
+
+## What the analysis of one candidate shares: the function's uses, the run of blocks, and the
+## summaries.
+struct SfCtx
+    uses Map[int, List[int]]
+    run Map[int, int]
+    sum Map[str, List[bool]]
+
+## Where a use is in the run (`position.shl(24) + k`), or -1 outside it.
+fn sf_pos(c SfCtx, u int) int
+    if u < 0
+        return -1
+    p := c.run.get(u.shr(32)) else return -1
+    p.shl(24) + u.shr(8).bit_and(16777215)
+
+fn sf_inst(f Func, u int) Inst
+    f.blocks[u.shr(32)].insts[u.shr(8).bit_and(16777215)]
+
+## The last position that reads through address `d` (of a string, which holds no pointers), or -1 when
+## `d` is used another way or outside the run: loads from it, and sums used the same way.
+fn sf_addr_last(f Func, c SfCtx, d int, depth int) int
+    mut last := 0
+    for u in c.uses.get(d) else List[int]()
+        pos := sf_pos(c, u)
+        if pos < 0 or depth > 3
+            return -1
+        i := sf_inst(f, u)
+        if i.op == "prim" and (i.name == "load64" or i.name == "load8") and u.bit_and(255) == 0
+            last = last.max(pos)
+        elif i.op == "add" and i.dst >= 0
+            l := sf_addr_last(f, c, i.dst, depth + 1)
+            if l < 0
+                return -1
+            last = last.max(l.max(pos))
+        else
+            return -1
+    last
+
+## The last position that uses string `v` (or a `copy` of it), when every use only reads it; -1 when
+## one does not.
+fn sf_str_last(f Func, c SfCtx, v int) int
+    mut grp := [v]
+    mut last := 0
+    mut g := 0
+    while g < grp.len()
+        for u in c.uses.get(grp[g]) else List[int]()
+            pos := sf_pos(c, u)
+            if pos < 0
+                return -1
+            i := sf_inst(f, u)
+            last = last.max(pos)
+            if i.op == "copy" and i.dst >= 0
+                grp.push(i.dst)
+            elif i.op == "call" and sf_call_borrows(c.sum, i.name, u.bit_and(255))
+                continue
+            elif i.op == "prim" and i.name == "str_addr" and i.dst >= 0
+                l := sf_addr_last(f, c, i.dst, 0)
+                if l < 0
+                    return -1
+                last = last.max(l)
+            else
+                return -1
+        g += 1
+    last
+
+fn sf_func(mut f Func, sum Map[str, List[bool]])
+    # Each free as block, the index it follows and the value; all found before any block changes.
+    mut frees := List[List[int]]()
+    mut have := false
+    mut uses := Map[int, List[int]]()
+    mut preds := List[int]()
+    for b in 0..f.blocks.len()
+        for at in 0..f.blocks[b].insts.len()
+            i := f.blocks[b].insts[at]
+            if i.op != "call" or i.dst < 0
+                continue
+            if not SF_FRESH.contains(i.name) or f.vals[i.dst] != Ty.Str
+                continue
+            if not have
+                uses = sf_uses(f)
+                preds = sf_preds(f)
+                have = true
+            run := sf_chain(f, preds, b)
+            c := SfCtx(uses: uses, run: run, sum: sum)
+            last0 := sf_str_last(f, c, i.dst)
+            last := if last0 < 0 then -1 else last0.max(at)
+            if last < 0
+                continue
+            mut lb := b
+            for blk, p in run
+                if p == last.shr(24)
+                    lb = blk
+            frees.push([lb, last.bit_and(16777215), i.dst])
+    if frees.len() == 0
+        return
+    mut done := Set[int]()
+    for fr in frees
+        b := fr[0]
+        if done.contains(b)
+            continue
+        done.add(b)
+        mut out := List[Inst]()
+        for k in 0..f.blocks[b].insts.len()
+            out.push(f.blocks[b].insts[k])
+            for x in 0..frees.len()
+                if frees[x][0] == b and frees[x][1] == k
+                    mut call := inst(-1, "call", [frees[x][2]])
+                    call.name = "rt.free_str"
+                    out.push(call)
+        f.blocks[b].insts = out
+
+pub fn scope_free(mut m Module)
+    if opt_off("scopefree") or gc_lowpause_module(m)
+        return
+    sum := sf_summaries(m)
+    for k in 0..m.funcs.len()
+        if not m.funcs[k].name.starts_with("rt.")
+            sf_func(mut m.funcs[k], sum)
