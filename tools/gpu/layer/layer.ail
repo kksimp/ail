@@ -2700,6 +2700,29 @@ fn decoder_bench(pos int, layers int, planes int) !
         print("  batch of {n} against {n} steps: {zsame} of {n} tokens the same")
     if small
         return
+    # std.gpu.51: a prompt of up to 512 tokens from position 0 in batches, the inputs made on the CPU before each batch
+    # (as a runner embeds them): every batch run with its head and waited, against the batches before the last submitted with
+    # no head and the last run with its head (the CPU makes the next batch while the device runs)
+    np := 512.min(cfg.maxn)
+    # `AIL_BENCH_PROMPT_BATCH=N`: batches of N tokens (1 to `token.PREFILL_MAX`)
+    bs := (env.get("AIL_BENCH_PROMPT_BATCH") else "64").to_int() else 64
+    mut pfp := token.open_prefiller(dc, bs.max(1).min(token.PREFILL_MAX))?
+    for way in ["run", "submit"]
+        mut bp := 1000000000000
+        for _i in 0..3
+            t1 := time.mono_ns()
+            mut at := 0
+            while at < np
+                n := (np - at).min(pfp.nmax)
+                xs := [r.floats(c.dim, 2.0) for _k in 0..n]
+                if way == "run" or at + n == np
+                    _ := pfp.run(xs, at, false)?
+                else
+                    pfp.submit(xs, at)?
+                at += n
+            pfp.finish()?
+            bp = bp.min(time.mono_ns() - t1)
+        print("  prompt of {np} ({way:<6}, batches of {pfp.nmax})  {ms_f(bp):>8.2} ms   {np.to_float() * 1000.0 / ms_f(bp):>6.1} tok/s")
     # The tokens of one batch against a step a token over the same inputs (std.gpu.55: in the float modes both are float
     # products, in their own orders).
     ys := [r.floats(c.dim, 2.0) for _k in 0..32]

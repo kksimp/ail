@@ -1,0 +1,68 @@
+## std.jxl.7, std.jxl.8: the last JPEG XL cases (#2509), made by tools/jxl/more_fixtures.py (tests/data/jxl/more/):
+## splines on upsampled frames, splines and noise on modular frames that are not XYB (also float), modular
+## YCbCr frames with patches, patch blend modes and restoration filters on float samples, an upsampled XYB
+## reference frame, and lossy files libjxl writes in the image's own colour space (VarDCT, not XYB) with LF
+## frames and noise. NAME.K.ref.jxl is libjxl's decode of frame K stored losslessly; every sample must be
+## within 1. unknown_tf (libjxl refuses it) is compared with libjxl's decode of the linear file it came
+## from; ec_apart_ups (libjxl refuses it too) gives Unsupported.
+
+fn compare(name str)
+    data := fs.read_bytes("tests/data/jxl/more/{name}.jxl") else b""
+    a := jxl.decode_animation(data) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    mut worst := 0
+    for k, fr in a.frames.enumerate()
+        want := fs.read_bytes("tests/data/jxl/more/{name}.{k}.ref.jxl") else b""
+        b := jxl.decode_animation(want) else err
+            print("{name} reference {k}: {err.kind.name()}: {err.why}")
+            return
+        p := fr.img.pixels
+        q := b.frames[0].img.pixels
+        if p.len() != q.len()
+            print("{name} frame {k}: {p.len()} samples, want {q.len()}")
+            return
+        mut i := 0
+        while i < p.len()
+            worst = worst.max((p[i].to_int() - q[i].to_int()).abs())
+            i += 1
+    verdict := if worst <= 1 then "within 1" else "off by {worst}"
+    print("{name} {a.width}x{a.height} frames {a.frames.len()}: {verdict}")
+
+fn main()
+    for name in [
+        "spline_ups2",
+        "spline_ups4",
+        "spline_rgb",
+        "spline_rgb16",
+        "spline_grey",
+        "spline_f32_noise",
+        "noise_rgb",
+        "noise_f16",
+        "ycc",
+        "ycc16",
+        "ycc_patches",
+        "ycc_patches_ref",
+        "fpatch16",
+        "fpatch32",
+        "fpatch16_alpha",
+        "fpatch32_alpha8",
+        "ffilter16",
+        "ffilter32",
+        "ffilter16_grey",
+        "xyb_ref_ups2",
+        "xyb_ref_ups4",
+        "orig",
+        "orig_filters",
+        "orig_alpha",
+        "orig_grey",
+        "orig_f32",
+        "orig_ups2",
+        "orig_noise",
+        "orig_lf",
+        "orig_lf2",
+        "orig_lf_grey",
+        "unknown_tf",
+        "ec_apart_ups",
+    ]
+        compare(name)

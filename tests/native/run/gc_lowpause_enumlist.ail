@@ -1,0 +1,91 @@
+# Low-pause collector stress (kksimp/ail#2542): a struct that keeps a list of
+# enum values in its own words (mem.layout.7) gets a new list stored over the
+# old one while a mark runs, as a QUIC connection's packet spaces swap their
+# pending frames. Without the deletion barrier on the elements word (#2454) the
+# old elements block, still reached by a copy born marked, was swept and
+# reused, and a `Padding(n int)` payload read back as a heap address (Allium's
+# HTTP/3 server ran out of memory). Each check prints 0.
+
+enum Frame
+    Padding(n int)
+    Ping
+    Crypto(offset int, data bytes)
+    Stream(id int, offset int, data bytes, fin bool)
+    Close(code int, reason str)
+
+struct Space
+    level int
+    next int
+    pending List[Frame]
+
+fn frames(n int, base int) List[Frame]
+    mut fs := List[Frame]()
+    for i in 0..n
+        k := base + i
+        match i % 4
+            0 => fs.push(Frame.Padding(k))
+            1 => fs.push(Frame.Stream(
+                id: k,
+                offset: k * 2,
+                data: "s{k}".to_bytes(),
+                fin: i % 3 == 0,
+            ))
+            2 => fs.push(Frame.Crypto(k, "c{k}".to_bytes()))
+            _ => fs.push(Frame.Close(k, "r{k}"))
+    fs
+
+## Frames that do not hold the payloads `frames(fs.len(), base)` built.
+fn wrong(fs List[Frame], base int) int
+    mut bad := 0
+    for i in 0..fs.len()
+        k := base + i
+        ok := match fs[i]
+            Padding(n) => i % 4 == 0 and n == k
+            Stream(id, offset, data, fin) => i % 4 == 1
+                and id == k
+                and offset == k * 2
+                and data == "s{k}".to_bytes()
+                and fin == (i % 3 == 0)
+            Crypto(offset, data) => i % 4 == 2 and offset == k and data == "c{k}".to_bytes()
+            Close(code, reason) => i % 4 == 3 and code == k and reason == "r{k}"
+            Ping => false
+        if not ok
+            bad += 1
+    bad
+
+## Texts nobody keeps, so marks start and run between the stores.
+fn churn(salt int) int
+    mut t := 0
+    for k in 0..20
+        t += "junk {k} {salt}".len()
+    t
+
+fn main()
+    mut spaces := List[Space]()
+    for j in 0..1500
+        spaces.push(Space(level: j % 3, next: j * 100000, pending: frames(8, j * 100000)))
+    mut kept := List[List[Frame]]()
+    mut bases := List[int]()
+    mut bad := 0
+    mut junk := 0
+    for round in 1..100000
+        j := (round * 7919) % 1500
+        old := spaces[j].pending
+        base := spaces[j].next
+        spaces[j].next = round * 100000 + j
+        spaces[j].pending = frames(8, spaces[j].next)
+        junk += churn(round)
+        bad += wrong(old, base)
+        kept.push(old)
+        bases.push(base)
+        if kept.len() > 64
+            kept.remove_at(0)
+            bases.remove_at(0)
+    for i in 0..kept.len()
+        bad += wrong(kept[i], bases[i])
+    mut rest := 0
+    for s in spaces
+        rest += wrong(s.pending, s.next)
+    print(bad)
+    print(rest)
+    print(junk > 0)

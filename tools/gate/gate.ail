@@ -3025,6 +3025,11 @@ fn Gate.net(mut self)
         "fn:worker \{fail, io, net}",
     ])
 
+## A sub-gate's output without its `SHARD` lines, for a red's body: the gate already printed them once, and
+## `fanout.sh merge` counts every log line that starts with `SHARD ` (a repeat reads as a shard run twice).
+fn no_shard_lines(out str) str
+    [l for l in out.lines() if not l.starts_with("SHARD ")].join("\n")
+
 ## The spec conformance harness (spec.rs, ported to tools/gate/spec.ail; ADR 0002).
 fn Gate.spec(mut self)
     # A shard (`spec@K/N`) goes on to spec.ail, which checks the fences i % N == K.
@@ -3041,7 +3046,10 @@ fn Gate.spec(mut self)
         for i in 0..errl.len()
             if i < 8
                 tail.push(errl[i])
-        self.red("spec", "{r.out}\nspec.ail exit {r.status}; stderr:\n{tail.join("\n")}")
+        self.red(
+            "spec",
+            "{no_shard_lines(r.out)}\nspec.ail exit {r.status}; stderr:\n{tail.join("\n")}",
+        )
 
 ## The native runtime's tests, the refusals of ADR 0900, and the native subset table
 ## (native_runtime.rs, native_test.rs, native_subset_table.rs, ported).
@@ -3077,7 +3085,7 @@ fn Gate.nativex(mut self)
         if l.starts_with("SHARD ")
             print(l)
     if r.status != 0 or not r.out.contains("NATIVEX GREEN")
-        self.red("nativex", "{r.out}{r.err}")
+        self.red("nativex", "{no_shard_lines(r.out)}{r.err}")
 
 ## ported to tools/gate/globals.ail (B6).
 fn Gate.globals(mut self)

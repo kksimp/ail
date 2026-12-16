@@ -718,12 +718,23 @@ fn gc_tune(goal_mb int, growth int)
             "mem.gc.9",
             "gc.tune takes a goal of 0 to 1048576 megabytes and a growth of 0 to 100000 percent",
         )
+    had := hs(HG_UFLOOR)
     hset(HG_UFLOOR, goal_mb * 1048576)
     hset(HG_UGROW, growth)
-    if goal_mb > 0
-        hset(H_THRESH, goal_mb * 1048576)
-        if load64(global(MULTI)) == 0 and hs(26) == 0
-            hset(H_FASTLIM, goal_mb * 1048576)
+    mut goal := goal_mb * 1048576
+    if goal_mb == 0
+        if had == 0
+            return
+        # Back to automatic: the least the program set goes at once too, so
+        # the next collection comes at the adaptive goal (ADR 1563).
+        goal = hs(H_LIVE) / 4 * hs(HG_SLACK)
+        if goal < hs(HG_FLOOR)
+            goal = hs(HG_FLOOR)
+        if goal >= hs(H_THRESH)
+            return
+    hset(H_THRESH, goal)
+    if load64(global(MULTI)) == 0 and hs(26) == 0
+        hset(H_FASTLIM, goal)
 
 ## `gc.hint()` (mem.gc.8): collect now when at least half the bytes the goal
 ## allows have been allocated since the last collection, else do nothing.

@@ -48,6 +48,11 @@ fn gc_lazy_start(top_i int) bool
 ## Sweep the next `SW_BATCH` pages owed; the caller holds the allocation
 ## lock (or is the only thread). Ends the sweep after the last page.
 fn gc_lazy_pay()
+    gc_lazy_pay_n(SW_BATCH)
+
+## The same for at most `n` pages (the low-pause build's paced sweep,
+## gc_inc.ail, takes a few at a time).
+fn gc_lazy_pay_n(n int)
     cur := hs(H_SWCUR)
     top := hs(H_SWTOP)
     # A large block or a span counts as one page: it is swept whole from its
@@ -55,7 +60,7 @@ fn gc_lazy_pay()
     pt := hs(H_PAGES)
     mut to := cur
     mut k := 0
-    while k < SW_BATCH and to < top
+    while k < n and to < top
         t := load64(pt + 8 * to)
         tag := t.bit_and(255)
         to += if tag == 2 then t.shr(8) elif tag == 4 then t.shr(32).bit_and(255) else 1

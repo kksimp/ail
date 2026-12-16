@@ -1,0 +1,39 @@
+# type.coll.4, type.coll.7 (#1727): `out.extend(xs[a..b])` copies the slice's elements onto `out` with no list in
+# between; a list extended by a slice of itself gets the elements it had before, and a write before the extend
+# keeps the slice's copy.
+
+fn gather(parts List[List[float]], n int, w int) List[float]
+    mut flat := List[float]()
+    for t in 0..n
+        for p in parts
+            flat.extend(p[t * w..(t + 1) * w])
+    flat
+
+fn written(mut xs List[int], ys List[int]) List[int]
+    s := ys[1..3]
+    xs[0] = 100
+    mut out := xs
+    out.extend(s)
+    out
+
+fn main()
+    parts := [[(k * 100 + i).to_float() for i in 0..12] for k in 0..3]
+    g := gather(parts, 4, 3)
+    print("{g.len()} {g[0..7]} {g[33..36]}")
+    mut xs := [1, 2, 3, 4]
+    xs.extend(xs[1..3])
+    xs.extend(xs[0..0])
+    xs.extend(xs[4..])
+    print("{xs}")
+    mut ys := [1, 2, 3]
+    for _ in 0..12
+        ys.extend(ys[ys.len() - 2..])
+    print("{ys.len()} {ys[ys.len() - 1]}")
+    mut zs := [5, 6, 7]
+    print("{written(mut zs, zs)}")
+    mut ts := ["a", "b"]
+    ts.extend(ts[0..1])
+    print("{ts}")
+    mut bs := [true, false]
+    bs.extend(bs[1..2])
+    print("{bs}")

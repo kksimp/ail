@@ -6,12 +6,19 @@
 ## the loop instead carries the length as a block parameter, writes the
 ## element at `data[length]` through a pointer read once before the loop,
 ## and stores the length back where the loop exits.
+##
+## In a program where some list operation can shorten a list (`pop`, `clear`,
+## a slice: not `lists_only_grow`) a loop still keeps the length of a list of
+## plain values (numbers, `bool`, `char`): the loop calls nothing, so no other
+## code sees the list while its length is in a register, and a stop point of
+## the collector between its turns (mem.gc.2) finds nothing to mark past the
+## stale length. A list of objects keeps the old code there (`any_elem` false).
 
 struct Push
     block int
     at int
 
-pub fn keep_lengths(f Func) Func
+pub fn keep_lengths(f Func, any_elem bool) Func
     loops := find_loops(f)
     defs := defs_of(f)
     dom := dominators(f)
@@ -33,11 +40,20 @@ pub fn keep_lengths(f Func) Func
                 if is_room_push(i)
                     and not lp.member[defs[i.arg(0)].block]
                     and not lists.contains(i.arg(0))
+                    and (any_elem or plain_list(g.vals[i.arg(0)]))
                     lists.push(i.arg(0))
         for x in lists
             g = keep_length(g, defs, dom, loops, lp, latch, x)
     simplify_in(mut g)
     g
+
+## Whether `t` is a list whose elements hold no object: the collector scans none of them.
+fn plain_list(t Ty) bool
+    match t
+        List(e) => match e
+            Int | Float | Bool | Char | Byte | F32 | Sized => true
+            _ => false
+        _ => false
 
 fn is_room_push(i Inst) bool
     i.op == "call" and i.imm == 1 and is_push_name(i.name)

@@ -1,0 +1,127 @@
+## std.gpu.55: the float batched product of a GGUF Q4_K or Q6_K matrix (`quant.gemm_k_pipeline`, `quant.gemm_k_job`) against the
+## product of the dequantised weights computed here, for tiles of 8, 16 and 32 tokens, partial tiles of rows and tokens, a bias
+## and both weight precisions. Weights and activations are exact in half precision and every sum is exact in f32, so the
+## SIMD-group products, their shuffles and the tensor cores of CUDA (std.gpu.61, `AIL_GPU_CUDA_MMA`) all give the same numbers;
+## the bound is the half-precision one. Prints `gpu gemmk ok` on every host: where the MSL kernels with SIMD-group operations
+## don't run it stops there.
+use std.gpu
+use std.gpu.quant
+
+## Rows, columns and tokens of each case.
+SHAPES := [[64, 256, 32], [70, 512, 37], [40, 256, 5], [128, 256, 16]]
+
+## Q4_K's 6-bit scale and min of sub-block `j` from the block's 12 bytes `q` (GGUF `get_scale_min_k4`).
+fn scale_min(q List[int], j int)(int, int)
+    if j < 4
+        return (q[j].bit_and(63), q[j + 4].bit_and(63))
+    (q[j + 4].bit_and(15).bit_or(q[j - 4].shr(6).shl(4)), q[j + 4].shr(4).bit_or(q[j].shr(6).shl(4)))
+
+## A Q4_K matrix: its bytes and its weights. d is 1/64 (half 0x2400) and dmin 1/128 (0x2000), so every weight is a multiple of
+## 1/128 below 16: exact in half precision.
+fn q4_k(rows int, cols int)(bytes, List[float])
+    mut b := List[u8]()
+    mut w := [0.0 for _ in 0..rows * cols]
+    for r in 0..rows
+        for blk in 0..cols / 256
+            for v in [0x00, 0x24, 0x00, 0x20]
+                b.push(v.to_u8())
+            q := [(r * 5 + blk * 3 + i * 37 + 11) % 256 for i in 0..12]
+            for v in q
+                b.push(v.to_u8())
+            qs := [(r * 13 + blk * 7 + i * 29 + i / 3) % 256 for i in 0..128]
+            for v in qs
+                b.push(v.to_u8())
+            for c in 0..4
+                for h in 0..2
+                    sm := scale_min(q, 2 * c + h)
+                    for l in 0..32
+                        n := qs[32 * c + l].shr(4 * h).bit_and(15)
+                        w[r * cols + blk * 256 + 64 * c + 32 * h + l] = (sm.0 * n).to_float() / 64.0 -
+                            sm.1.to_float() / 128.0
+    (bytes.from_list(b), w)
+
+## A Q6_K matrix: d 1/128 (0x2000) and scales in -60 .. 59, so every weight is a multiple of 1/128 below 16 in magnitude.
+fn q6_k(rows int, cols int)(bytes, List[float])
+    mut b := List[u8]()
+    mut w := [0.0 for _ in 0..rows * cols]
+    for r in 0..rows
+        for blk in 0..cols / 256
+            ql := [(r * 11 + blk * 5 + i * 23 + 3) % 256 for i in 0..128]
+            qh := [(r * 7 + blk * 13 + i * 41 + 1) % 256 for i in 0..64]
+            sc := [(r * 3 + blk + i * 17) % 120 - 60 for i in 0..16]
+            for v in ql
+                b.push(v.to_u8())
+            for v in qh
+                b.push(v.to_u8())
+            for v in sc
+                b.push((if v < 0 then v + 256 else v).to_u8())
+            b.push(0x00.to_u8())
+            b.push(0x20.to_u8())
+            for i in 0..256
+                n := i / 128
+                k := i % 128 / 32
+                l := i % 32
+                lo := ql[64 * n + 32 * (k % 2) + l].shr(4 * (k / 2)).bit_and(15)
+                q := lo.bit_or(qh[32 * n + l].shr(2 * k).bit_and(3).shl(4))
+                w[r * cols + blk * 256 + i] = (sc[8 * n + l / 16 + 2 * k] * (q - 32)).to_float()
+                    / 128.0
+    (bytes.from_list(b), w)
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu gemmk ok")
+        return
+    if not dev.msl_simd()
+        print("gpu gemmk ok")
+        return
+    for shape in SHAPES
+        rows := shape[0]
+        cols := shape[1]
+        ntok := shape[2]
+        xs := [((t * 7 + c * 3) % 17 - 8).to_float() / 8.0 for t in 0..ntok for c in 0..cols]
+        bv := [((r * 5) % 9 - 4).to_float() / 4.0 for r in 0..rows]
+        x := dev.buffer(4 * ntok * cols)?
+        x.write_f32(xs)
+        bias := dev.buffer(4 * rows)?
+        bias.write_f32(bv)
+        for fmt in [4, 6]
+            m := if fmt == 4 then q4_k(rows, cols) else q6_k(rows, cols)
+            w := dev.upload(m.0)?
+            mut want := List[float]()
+            mut mag := List[float]()
+            for t in 0..ntok
+                for r in 0..rows
+                    mut s := bv[r]
+                    mut a := bv[r].abs()
+                    for c in 0..cols
+                        p := m.1[r * cols + c] * xs[t * cols + c]
+                        s += p
+                        a += p.abs()
+                    want.push(s)
+                    mag.push(a)
+            for bt in [8, 16, 32]
+                for halfw in [false, true]
+                    p := quant.gemm_k_pipeline(dev, fmt, bt, halfw)?
+                    out := dev.buffer(4 * ntok * rows)?
+                    dev.run_all([quant.gemm_k_job(
+                        p,
+                        w,
+                        x,
+                        bias,
+                        out,
+                        rows,
+                        cols,
+                        ntok,
+                        true,
+                        bt,
+                        rows,
+                        0,
+                        [],
+                    )])?
+                    got := out.read_f32(ntok * rows)
+                    for i in 0..ntok * rows
+                        assert(
+                            (got[i] - want[i]).abs() <= 0.001 * mag[i] + 0.000001,
+                            "std.gpu.55: Q{fmt}_K shape {shape} tile {bt} halfw {halfw} element {i}: {got[i]}, want {want[i]}",
+                        )
+    print("gpu gemmk ok")

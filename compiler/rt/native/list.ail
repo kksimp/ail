@@ -64,13 +64,21 @@ fn list_narrow_into(xs List[int], wide List[int], size int)
 
 ## `xs.extend(ys)`.
 fn list_extend(xs List[int], ys List[int], size int)
+    # The whole of `ys` as a window: it also brings `list_extend_r` into every program that extends a list.
+    list_extend_r(xs, ys, 0, load64(list_addr(ys)), size)
+
+## `xs.extend(ys[lo..hi])` with the slice read in place (mir/sliceview.ail): the
+## words `list_slice` and then `list_extend` copied, with no list in between.
+## `lo..hi` is already checked against `ys`. `ys` may be `xs`: its elements are
+## read after `xs` grows.
+fn list_extend_r(xs List[int], ys List[int], lo int, hi int, size int)
     p := list_addr(xs)
-    q := list_addr(ys)
     n := load64(p)
-    k := load64(q)
+    k := hi - lo
     while n + k > load64(p + 8)
         list_grow(p, size)
-    copy_list(load64(p + 16) + size * n, load64(q + 16), size * k)
+    q := list_addr(ys)
+    copy_list(load64(p + 16) + size * n, load64(q + 16) + size * lo, size * k)
     store64(p, n + k)
 
 ## `xs.remove_at(i)`, the index already checked.

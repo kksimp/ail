@@ -24,7 +24,8 @@ Objective-C objects; they are not freed unless the program calls `release`.
 shared memory, zeroed, that the CPU and GPU both see; a non-positive size is a
 `GpuError`. `b.size()`, `b.release()`, `b.write_f32(xs)` and `b.read_f32(n)`
 (single-precision, `xs` rounded as `to_f32` does), `b.write_i32(xs)` and
-`b.read_i32(n)` access the memory from the start of the buffer.
+`b.read_i32(n)` access the memory from the start of the buffer. `b.same(other)`
+is whether two `Buffer` values are the same device buffer.
 *(ADR 1319)*
 
 **std.gpu.4** — `Device.pipeline(source, entry) Pipeline ! GpuError` compiles
@@ -643,7 +644,8 @@ products in the stream form (std.gpu.52); there, with Metal, a token is one comm
 buffer, and after committing it `step` encodes the next token's buffer while the device runs (`token.STEP_AHEAD`, the same bits;
 the next call with the same options writes its inputs and commits that buffer at once). `Device.prepare(chunks, opts)` encodes
 chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
-as `run_chunks_with` does; after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
+as `run_chunks_with` does (`Device.submit_chunks(chunks, opts)` commits each chunk as it is encoded, as `run_chunks_with`, and
+returns the `Prepared` without waiting); after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
 the first's start (0 when the device reports none). `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
@@ -653,10 +655,27 @@ the short-run shape (`token.STEP_ATTN2`: the scores a SIMD group a position, the
 11.92 ms against 13.58). From position `token.STEP_SPLIT_FROM` (640) `step` adds `token.STEP_ATTN3`: a head's attention split
 over 16 threadgroups, each a sixteenth of the positions (every sixteenth), then one job adding their parts (`attn_split_h`,
 `attn_merge_h`; the sums in another order, within the float mode's error); on the M2 11.24 ms against 11.52 at position 1023,
-11.75 against 12.72 at 2000, and 0.2 to 0.3 ms more below 256. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460, ADR 1462, ADR 1491)*
+11.75 against 12.72 at 2000, and 0.2 to 0.3 ms more below 256. With Metal in the float modes (std.gpu.52) `step` instead takes
+`token.STEP_DEC` from position `token.STEP_DEC_FROM` (1024; `AIL_GPU_DEC_ATTN=N` from position N, 0 never): flash decoding
+(`attn_dec`, `attn_dec_merge`, tools/gpu/msl/attndec.h, ideas from MLX's `sdpa_vector_2pass`), a threadgroup for each KV head and
+part of the positions, its SIMD groups the head's query heads walking the same key and value rows (read from memory once for
+the group) with an online softmax, the parts in use growing with the positions (at least 16 rows a row group, at most 32
+parts), then one job adding them; it reads the number of positions from the position buffer, so with half activations a token
+stays one buffer encoded ahead at any position, past 2048 too (the sums in another order, within the float mode's error;
+`AIL_GPU_DEC_SHAPE="NC NSG U MINR"` sets the most parts, SIMD groups a query head, rows loaded at a time and fewest rows a row
+group, for tuning). tools/gpu/test_attndec.sh runs the kernels as C++ against a double-precision reference at 1 to 8000
+positions. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460,
+ADR 1462, ADR 1491; STEP_DEC: ADR pending)*
 
-**std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
-tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
+**std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most
+`token.PREFILL_MAX`, 1024) tokens over a `Decoder`'s weights and caches. Its activations' buffers are made for `nmax` tokens; its
+attention's scratch, the integer products' sums and a tree pass's buffers for `nmax.min(token.PREFILL_SUB)` (64) tokens. In a pass
+of more than `PREFILL_SUB` tokens in a float mode the products and the elementwise jobs take the whole batch and the attention runs
+in sub-batches of `PREFILL_SUB` tokens (each bound at its first token with `Job.offs`), except std.gpu.55's one-job attention,
+which takes the whole batch; with `all`, or in an integer mode, such a batch is run as passes of `PREFILL_SUB` tokens in order. A
+tree pass has at most `PREFILL_SUB` tokens (else a trap). The float modes make no integer sums' buffer. The pipelines a
+`Prefiller` makes when first used are shared by all its copies, so a caller that runs a copy does not make them again
+(`AIL_GPU_PREFILL_PIPES=0`, for timing, makes them again at each `run`, `submit` and `run_tree`). `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
 positions `pos0 ..` through every layer with the batched kernels of std.gpu.27 to std.gpu.36 (the weights read once for all of
 them, the integer product with `planes * ntok` lanes), writes the caches as `Decoder.step` would, and returns the chosen token
 after the last one, or with `all` after each (to check a draft). The numbers at each position are those of `step`: RMSNorm in
@@ -675,8 +694,16 @@ ntok)` says whether a batch can take the one-job attention of std.gpu.55, which 
 `Prefiller.keep(pos0, path)` then moves the keys and values of the accepted branch (batch indices going up, each the parent of
 the next, `path[k] >= k`) to slots `pos0 ..` (`kv_pick`, through buffers of its own), so the caches hold the branch as a run of
 `step`s would; a path already in place costs nothing. A tree token's numbers are those of its branch run as a chain within the
-float mode's error (the attention's sums are in another order). tests/cases/std_gpu_token.ail checks a tree's tokens against its
-branches as chains, and a step after `keep` against the step after the chain. *(ADR 1438, ADR 1487, ADR 1552)*
+float mode's error (the attention's sums are in another order).
+`Prefiller.submit(xs, pos0)` is a pass of `run` with no final norm, head or argmax: it writes the caches as `run` does and
+chooses no token, for the batches of a prompt whose next token is not wanted. With Metal it returns once the pass is committed
+(`Device.submit_chunks`), so the caller prepares the next batch while the device runs; the pass's inputs (the embedded rows and
+the rotation tables) are in two sets of buffers used in turn, and a pass first waits for the pass submitted two before it.
+`Prefiller.finish()` waits for every submitted pass and reports the first failure; `run`, `run_tree` and `keep` wait for them
+too, and the device runs the passes in the order given. On CUDA and Vulkan `submit` waits for its pass. A batch of more than 8
+tokens is cut into command buffers of two layers (`AIL_GPU_PREFILL_CHUNK=N` layers, for timing). tests/cases/std_gpu_token.ail checks a tree's tokens against its
+branches as chains, a step after `keep` against the step after the chain, and the token after passes that were submitted
+against the same passes run. *(ADR 1438, ADR 1487, ADR 1552)*
 
 **std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
 `quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
@@ -827,14 +854,17 @@ as `Job.offs`. A threadgroup dequantises a tile of 64 rows once into threadgroup
 SIMD-group matrices; with `halfw` the dequantised weights are rounded to half precision, with `halfx` the activations' tile
 too. `quant.gemm_f_pipeline_shape(dev, bt, br, bk, halfw, halfx)` and `gemm_f_job_shape(..., bt, br, offs)` take tiles of `br`
 rows and steps of `bk` columns: 64 x 32 as `gemm_f_pipeline`, or 32 x 128 (`cols` a multiple of 128) for 8 or 16 tokens; any
-other shape traps. `quant.gemm_f_pipeline_threads(dev, bt, br, bk, nthr, halfw, halfx)` and `gemm_f_job_threads(..., bt, br, nthr, ostride, obase, offs)` take 128 or, for a 64 x 32 tile of 16 or more tokens, 256 threads a threadgroup (the same sums in the same order; the `Prefiller` uses 256 for such tiles unless `AIL_GPU_GEMM_THREADS` is 128). `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
+other shape traps. A threadgroup `tg` makes row tile `tg % nrt` of token tile `tg / nrt`; `AIL_GPU_GEMM_ORDER=N` (1 to 64,
+`quant.gemm_order()`) orders the tiles in panels of `N` row tiles instead, each panel's tiles for every token tile in turn (the
+same numbers). `quant.gemm_f_pipeline_threads(dev, bt, br, bk, nthr, halfw, halfx)` and `gemm_f_job_threads(..., bt, br, nthr, ostride, obase, offs)` take 128 or, for a 64 x 32 tile of 16 or more tokens, 256 threads a threadgroup (the same sums in the same order; the `Prefiller` uses 256 for such tiles unless `AIL_GPU_GEMM_THREADS` is 128). `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
 batch of exactly `ntok` tokens (1 to 8) in the decode step's shape: `rps` rows (1, 2 or 4) a SIMD group, each weight read and
 unpacked once for the batch, with no threadgroup memory. `quant.gemv_st_pipeline(dev, ntok, lb, rps, nsg, ks, mode)` and
 `gemv_st_job(p, w, sc, bi, x, bias, out, res, rows, cols, sfmt, hasb, has_res, rps, nsg, ks, ostride, obase, offs)` are the same
 product for groups of 64 in the stream form of the decode step's product (`lb` bytes a lane, `rps` rows a SIMD group, `nsg` SIMD
 groups a threadgroup, `ks` of them splitting a row), plus `res` at the output's index where `has_res`; `mode` bit 1 makes each
 weight once for the batch, bit 2 unrolls the small loops. The sums are in the GPU's order, within
-`1e-5` of the sum of the terms' magnitudes of the exact product (`1e-3` with `halfw`). In the float modes (`planes` 0 or -1, the
+`1e-5` of the sum of the terms' magnitudes of the exact product (`1e-3` with `halfw`, also on CUDA's tensor cores, std.gpu.61,
+which round the activations to half precision too). In the float modes (`planes` 0 or -1, the
 group a multiple of 32) a `Prefiller` runs its products this way: with groups of 64, `gemv_st` for batches of 1 to 4 tokens
 (shape 4, 2, 8, 1; mode 2 at 4 tokens, else 1; the residual of `o` and `down` added in the product), else `gemv_t` for batches
 of 1 or 2 tokens, a tile of 8 (32 x 128
@@ -844,7 +874,32 @@ half-precision activations, positions below 2048 and `hd / 4` at most 32 and div
 threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu.50's `STEP_ATTN2`); past 2048 it is two jobs in
 the shape of std.gpu.50's `STEP_ATTN3` for each token and head, `nc` threadgroups of 256 a head each taking every `nc`th position,
 then one adding their parts (`attn_split_tok`, `attn_merge_tok`; `nc` 16, or `ceil((pos0 + ntok) / 256)` past 4096), at any
-`maxn`. The chosen tokens are those
+`maxn`. Under the same conditions, with `hd` a multiple of 8 and the batch's last position rounded up to 8 inside the caches,
+a batch that is not a tree pass takes the flash attention instead (`AIL_GPU_FLASH=0` keeps the jobs above):
+`quant.attn_flash_pipeline(dev, hd, bk, nsg)` (`tools/gpu/msl/flash.h`; `hd` at most 128, `bk` 32 or 64 positions a block,
+`nsg` 1 to 8 SIMD groups a threadgroup; any other traps) makes, for a SIMD group, one query head of 8 tokens, the keys and
+values read once for the 8 in blocks of `bk` positions, the scores with SIMD-group matrices (f32 queries, half keys, f32
+sums), an online softmax (the running largest score and sum in f32, the sums so far rescaled at each block) and the weights
+times the values with SIMD-group matrices; where the batch has under 96 threadgroups (4 SIMD groups each) its positions are
+split in up to `ceil((pos0 + ntok) / 512)` parts of whole blocks, added by `attn_merge_tok` (`AIL_GPU_FLASH_BK=64` and
+`AIL_GPU_FLASH_PARTS=N` set the block and the parts). The order of its sums differs from `attn_two_tok`'s; against the exact
+attention of the same f32 queries and half keys and values each output is within `2e-5` with correctly rounded `exp`
+(tools/gpu/test_flash.sh runs the kernel as C++) and `1e-4` on a GPU (tests/cases/std_gpu_flash.ail, which also translates
+it to SPIR-V and PTX on every host). On Metal, under the same conditions but the cache bound, the batch takes the MLX-shaped
+flash attention instead, one job for the whole batch at any position (`AIL_GPU_FLASH_MX=0` keeps the flash attention above):
+`quant.attn_flash_mx_pipeline(dev, hd, f)` (`tools/gpu/msl/flashmx.h`, an algorithm port of MLX's prefill attention; a
+`GpuError` on a SPIR-V device; `quant.FlashMx`, set by `AIL_GPU_FLASH_MX="BK TR NSG [nopf] [qh] [kf] [qt]"`, unset `32 1 4 nopf` below `quant.FLASH_MX_LONG` (1024)
+positions and `16 1 8 kf qt` (half queries) from there: blocks of 16, 32
+or 64 positions, `tr` 1 or 2 fragments of 8 rows a SIMD group, `nsg` 2, 4 or 8 SIMD groups, the next block's
+loads before this one's products unless `nopf`, half queries in registers with `qh`, the tiles' fragments loaded as float with
+`kf`, the queries in threadgroup memory as half with `qt`; any other shape, or tiles past 32 KiB, traps) makes, for a threadgroup,
+`8 * tr * nsg` rows of the (token, query head) pairs of one key head, token-major, the last tokens' threadgroups first: its
+threads copy each block of keys and values (half) into threadgroup memory up to the threadgroup's last token's position (none
+past it is read), the scores stay in the fragments (queries times `scale * log2(e)`), the online softmax works on each lane's
+numbers of a fragment row with `exp2`, and the weights' fragments times the values are added to the sums; the parts, where the
+batch has under 96 threadgroups, are those of the flash attention above. Each output is within `2e-5` of the exact attention
+with correctly rounded `exp2` (tools/gpu/test_flashmx.sh runs the kernel as C++ in Apple's fragment layout), `1e-4` on a GPU
+(tests/cases/std_gpu_flash_mx.ail; `2e-3` with `qh` or `qt`). The chosen tokens are those
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
 precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both
 float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps and batches of 2, 4 and 8
@@ -852,10 +907,43 @@ with steps.
 `quant.gemm_k_pipeline(dev, fmt, bt, halfw)` and `quant.gemm_k_job(p, w, x, bias, out, rows, cols, ntok, hasb, bt, ostride,
 obase, offs)` are the same product of a GGUF K-quant matrix in the file's blocks (`fmt` 4 Q4_K, 6 Q6_K, `cols` a multiple of
 256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
-matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one).
+matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one), except
+with `AIL_GPU_KQ_SMALL` N a batch of up to N tokens (at most 8; 0, the default, never), which takes the decode step's
+K-quant product with `f32` activations once a token, the bias added as its residual (kksimp/ail#2508).
 tests/cases/std_gpu_token_kq.ail checks a batch of a K-quant model against the same batch of an MLX model with the same
 weights; tests/cases/std_gpu_token_long.ail checks batches crossing positions 2048 and 4096 against `step` and a tree pass past
-4096 against its chains. *(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
+4096 against its chains. `quant.gemm_c_pipeline(dev, fmt, bt)` (`fmt` 0 MLX 4-bit, 4 Q4_K, 6 Q6_K; `bt` 32 or 64) is the same
+tiled product with 16 x 16 cooperative matrices (std.gpu.61), on a device whose `coop_matrix()` is true (else a `GpuError`):
+the weights and activations of each step rounded to half precision, the products summed in `float` in the driver's order,
+within the bound of `gemm_f_pipeline(dev, bt, true, true)`; its jobs are those of `gemm_f_job_shape` (`br` 64) and
+`gemm_k_job`. Where `coop_matrix()` is true (on CUDA from compute capability 7.5, `AIL_GPU_CUDA_COOP=0` off), a `Prefiller` whose weights' tile is half precision runs its products of more
+than 16 tokens this way (MLX and K-quant, the batched head too), with tiles of 64 tokens past 32 tokens, else 32
+(`AIL_GPU_GEMM_TILE` 32 or 64 sets it). tests/cases/std_gpu_gemmc.ail checks it against the dequantised product and
+`gemm_k_pipeline` (kksimp/ail#2508). `quant.gemm_x_pipeline(dev, g)` (Metal only, else a `GpuError`) and
+`quant.gemm_x_job(p, g, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, ostride, obase, offs)` are the MLX matrix's
+product in the tile shape of MLX's own quantized product (`tools/gpu/msl/gemmx.h`, an algorithm port of MLX's MIT-licensed
+`affine_qmm_t`): a `quant.GemmX` `g` of `bm` tokens (32 or 64) by `bn` rows (32, 64 or 128) by `bk` columns a step (32 or 64,
+`cols` a multiple of it), `wm` SIMD groups along the tokens by 4 / `wm` along the rows (1, 2 or 4; 2 x 2 as MLX) whose 8 x 8 fragments are loaded element by element from half-precision tiles
+(`hmma`: half fragments, else float; `sgl`: `simdgroup_load`; `xf`: an f32 activations' tile; `db`: two sets of tiles, one
+barrier a step; `pf`: the next step's loads before the products; `xh`: half activations in device memory), the results
+stored from the fragments to `out` as `gemm_f_job_shape`; the tiles must fit 32 KiB, any other shape traps. Its error is
+`gemm_f_pipeline(dev, bt, true, true)`'s (`gemm_f_pipeline(dev, bt, true, false)`'s with `xf` or `xh`). On Metal (unless
+`AIL_GPU_GEMM_KERNEL=u4f`) a `Prefiller` whose weights' tile is half precision runs its MLX products of more than 16 tokens
+this way, the shape from `AIL_GPU_GEMM_MX` ("BM BN BK" then any of hmma, xf, sgl, db, nopf; `quant.gemm_x_knob()`, named
+by `GemmX.name()`; default 32 64 32, the M2's fastest; also wm1, wm4, xh), or per product from `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`,
+`AIL_GPU_MX_GU` and `AIL_GPU_MX_DOWN` when set; with neither knob set gate_up and down take 64 64 32 hmma from
+`AIL_GPU_MX_WIDE` tokens (default 512, 0 never), the M2's fastest for them there, and gate_up 32 64 32 wm1 below. A `Prefiller` makes the pipelines its passes take
+when it opens (`AIL_GPU_MX_WARM=0`: at first use). `quant.gemm_x_job_ex(p, g, w, sc, bi, x, bias, out, res, rows, ...)` adds the
+epilogues: with `g.res` each output is `res` at the same place plus the product (`Ops32.add`'s bits); with `g.glu` the weights'
+rows are a gated product's gate then up rows, `rows` the output's, and each output is SwiGLU's `g / (1 + exp32(-g)) * u` of
+std.gpu.36 in the same f32 operations (`swiglu_tok_f32`'s bits), written as half precision with `g.oh` (the bits the next
+product's tile would round it to). The `Prefiller` adds the residual of o and down in their products (`AIL_GPU_MX_RES=0` turns
+it off) and makes the SwiGLU of a gated SiLU feed-forward in the gate_up product (`AIL_GPU_MX_GLU=0`), with
+`AIL_GPU_MX_OH=1` as half precision read by the down product with `xh` when that adds its residual: the same numbers as the
+separate passes, with three dispatches a layer fewer. tests/cases/std_gpu_gemmf.ail checks every shape and epilogue on Metal,
+tools/gpu/test_gemmx.sh runs the kernel as C++ against a double-precision product and the epilogues' bits against the plain
+kernel followed by the passes, and tools/gpu/layer/mxbench.ail times it against `gemm_u4f`.
+*(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
 
 ```ail rules=std.gpu.55 norun
 use std.gpu
@@ -950,8 +1038,12 @@ driver finds a device, and the Vulkan device otherwise; `AIL_GPU=cuda` or `AIL_G
 buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
 wrote. A `run_all` of translated kernels (std.gpu.61) with the same kernels, threads and argument sizes as the run before
 it is replayed as one CUDA graph captured from that shape (`AIL_CUDA_GRAPH=0` turns this off); the results are the same.
-Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
-into PTX that the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
+The graphs of the last N shapes run twice are kept (`AIL_GPU_REPLAY_SLOTS=N`, 1 to 16, default 1 for now; 1 keeps only the last run's
+shape), so decode steps and short passes taken in turn each replay their own. A graph's stream waits for the copies made
+before it (the argument blocks and buffer writes go on the legacy stream; `AIL_GPU_CU_ORDER=0` drops the wait, for timing).
+Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`, or
+`ptx.from_spirv_for(words, cc)` for the device's compute capability, which picks its tensor-core instructions) into PTX that
+the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
 sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
 no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
@@ -983,7 +1075,8 @@ the device into host memory the CPU caches and read that copy, kept and grown be
 argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. A `run_all` whose jobs are all
 translated kernels and whose kernels, thread counts, threadgroup widths and argument block sizes match the previous
 such run (in the same order, with the same argument buffer) writes its argument blocks and submits the command buffer
-recorded for that run again; `AIL_VK_REPLAY=0` records every run. `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
+recorded for that run again; `AIL_VK_REPLAY=0` records every run. The command buffers of the last N shapes run twice
+are kept, as CUDA's graphs (`AIL_GPU_REPLAY_SLOTS`, std.gpu.58). `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
 record and submit times, the device time between timestamps around the jobs and the wall time; `2` also prints each
 job's device time and records every run. Neither changes a result. `dev.force_local()` makes any
 Vulkan device keep uploads in device memory and read its buffers through that copy, for testing; on Metal it does
@@ -1047,7 +1140,29 @@ Vulkan allows, and `fma` need not be fused (Vulkan does not promise it). `dev.ms
 operations do; both are true on Metal and CUDA. On a CUDA device the SPIR-V goes on through `std.gpu.ptx` (std.gpu.58):
 the threadgroup is a block of `tg` threads, SIMD-group operations are warp shuffles, and `exp`, `log`, `pow`, `sin`, `cos`
 and `rsqrt` are the hardware's approximate forms (a half float computes them in `float`); a `double` given one of those
-fails with `std.gpu.58`. *(ADR 1501, ADR 1494)*
+fails with `std.gpu.58`. On a CUDA device of compute capability 7.5 or more, a `simdgroup_multiply_accumulate(d, a, b, c)`
+or `simdgroup_multiply(d, a, b)` whose `d` is a float matrix and whose `b` is a half matrix that the program only loads, stores
+and passes as a product's `b` (with no initializer) is one tensor-core `mma.sync` (m16n8k8, f32 accumulators, the top 8 rows
+of its 16): such a matrix is held by columns (two rows of one column a lane), `a` is rounded to half precision, and the sums
+are in the tensor core's order. `AIL_GPU_CUDA_MMA=tf32` (compute capability 8.0 or more) rounds both to tf32 instead, which
+keeps the f32 range; `AIL_GPU_CUDA_MMA=0` keeps the shuffles; `AIL_GPU_MSL_COLS=1` holds those matrices by columns on any
+translated device with the shuffles, to test that layout. Products of two float matrices keep the shuffles.
+tests/cases/std_gpu_gemmk.ail checks the K-quant product, exact in every form (kksimp/ail#2508).
+On Vulkan and CUDA the subset also has 16 x 16 cooperative matrices at subgroup scope
+(`SPV_KHR_cooperative_matrix`): `coop_half16x16_a`, `coop_half16x16_b` and `coop_float16x16_acc`, `coop_float16x16_acc(v)`,
+`coop_load(m, p, stride, col_major)` and `coop_store(m, p, stride, col_major)` through a pointer into a `threadgroup` array of
+the matrix's component type (`col_major` a constant), and `coop_multiply_accumulate(d, a, b, c)`; a kernel with them is
+`Kernel.coop`, never written for Metal, and runs only where `dev.coop_matrix()` is true: a CUDA device of compute
+capability 7.5 or more (`AIL_GPU_CUDA_COOP=0` turns it off), or a Vulkan device listing
+`VK_KHR_cooperative_matrix` with its `cooperativeMatrix` feature, half numbers and subgroups of 32, where `open` enabled
+the extension. The driver's shapes come from an extension function the FFI cannot call, so the 16 x 16 x 16 half shape is
+assumed from the vendor: NVIDIA by default, any device with the extension under `AIL_GPU_VK_COOP=1`; `AIL_GPU_VK_COOP=0`
+never enables it (kksimp/ail#2508). On CUDA `std.gpu.ptx` holds a matrix as the `mma.sync` fragments (8 elements a lane:
+for A and the accumulator, lane `l` has rows `l / 4` and `+8`, columns `2 (l % 4)`, `+1`, `+8`, `+9`; for B the same with k for
+rows and n for columns, swapped), loads a half matrix whose rows are 16-byte aligned with one `ldmatrix.x4` (`.trans` across
+the layout) and anything else element pairs at a time, and makes a product one `mma.sync` m16n8k16 a 8 columns from
+compute capability 8.0 (two m16n8k8 at 7.5), its half products summed in `float` in the tensor core's order.
+*(ADR 1501, ADR 1494)*
 
 ```ail rules=std.gpu.61 norun
 use std.gpu

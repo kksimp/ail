@@ -1,0 +1,412 @@
+## `rt.vec_att32(blk)` (type.bytes.65): `attend_f16`'s whole call on x86-64 with AVX2 and FMA, eight singles a ymm
+## register. The AIL body of `att32_def` (compiler/rt/native/att32.ail) is the definition, which this equals bit for bit:
+## - each key is widened (`vcvtph2ps`) once a block into a scratch of singles, position by position, and the values are
+##   widened and turned to position by position (8 x 8 transposes: `vunpcklps`, `vshufps`, `vperm2f128`), once a block
+##   for every row;
+## - a score's 16 partial sums are ymm`2k` (lanes 0 to 7) and ymm`2k + 1` (8 to 15) for key `k` of a group of four, each
+##   number fused in (`vfmadd231ps`); `s[l] + s[l + 8]` is one `vaddps`, `+ s[l + 4]` the halves of the register, and
+##   `(s0 + s2) + (s1 + s3)` of four keys at once `vunpcklpd`, `vunpckhpd`, `vaddps` and `vhaddps`;
+## - `exp32` is its operations one by one (`vmulps`, `vaddps`, `vroundps` toward minus infinity, `vsubps`, the power of two
+##   built in the exponent bits), never fused, 0.0 below -87;
+## - each output is fused in position order, eight outputs a register, 64 at a time (16 for the rest of a row).
+## The callee-saved ymm8 to ymm13 are kept on the stack, and rbx, rbp, r12 to r15 pushed.
+## rdi = blk; rbx the constants, rsi 4 * hd, r13 the keys, r14 the values, r15 the weights (the scores at r15 + 64),
+## r8 the block, r9 the row, r11 and r12 the row's queries and outputs. Stack: 0..191 ymm8 to ymm13, 192 the row's count
+## of positions in the block, 200 the positions of the last row, 208 the blocks.
+use codegen
+
+pub fn is_att32_kernel(name str) bool
+    name == "rt.vec_att32"
+
+fn ps(mut a Asm, op int, d int, x int, y int)
+    a.vex256_rr(0, 1, op, d, x, y)
+
+fn ps_m(mut a Asm, op int, d int, x int, m Mem)
+    a.vex256_rm(0, 1, op, d, x, m)
+
+## `vfmadd231ps d, x, [m]`: `d = x * [m] + d`, rounded once.
+fn fma_m(mut a Asm, d int, x int, m Mem)
+    a.vex256_rm(1, 2, 184, d, x, m)
+
+## The constant entry `k` (eight singles) of the table at rbx.
+fn kt(k int) Mem
+    at(RBX, 32 * k)
+
+## `exp32` of the eight singles of ymm`x` (all at most 0), in place; `f`, `r`, `t` and `y` are scratch.
+fn exp32(mut a Asm, x int, f int, r int, t int, y int)
+    ps_m(mut a, 89, f, x, kt(0))
+    ps_m(mut a, 88, f, f, kt(1))
+    a.vex256_rr(1, 3, 8, f, 0, f)
+    a.byte(9)
+    ps_m(mut a, 89, t, f, kt(2))
+    ps(mut a, 92, r, x, t)
+    ps_m(mut a, 89, t, f, kt(3))
+    ps(mut a, 92, r, r, t)
+    ps(mut a, 89, t, r, r)
+    ps_m(mut a, 89, y, r, kt(4))
+    for k in 5..10
+        ps_m(mut a, 88, y, y, kt(k))
+        if k < 9
+            ps(mut a, 89, y, y, r)
+    ps(mut a, 89, y, y, t)
+    ps(mut a, 88, y, y, r)
+    ps_m(mut a, 88, y, y, kt(10))
+    # 2^fx: the integer of fx plus 127, shifted into the exponent.
+    a.vex256_rr(2, 1, 91, f, 0, f)
+    a.vex256_rm(1, 1, 254, f, f, kt(12))
+    a.vex256_rr(1, 1, 114, 6, f, f)
+    a.byte(23)
+    ps(mut a, 89, y, y, f)
+    # Lanes below -87 are 0.0.
+    ps_m(mut a, 194, t, x, kt(11))
+    a.byte(1)
+    ps(mut a, 85, x, t, y)
+
+## The sum of the eight singles of ymm`x` added to its other eight in ymm`z` by the tree, into the low single of xmm`x`
+## (`t` scratch): `x[l] + z[l]`, the halves, `(s0 + s2) + (s1 + s3)`.
+fn tree16(mut a Asm, x int, z int, t int)
+    ps(mut a, 88, x, x, z)
+    a.vextractf128_hi(t, x)
+    a.vex_rr(0, 1, 0, 88, x, x, t)
+    a.vex_rr(0, 1, 0, 18, t, t, x)
+    a.vex_rr(0, 1, 0, 88, x, x, t)
+    a.vex_rr(2, 1, 0, 22, t, 0, x)
+    a.vex_rr(2, 1, 0, 88, x, x, t)
+
+pub fn gen_att32_kernel(mut a Asm)
+    for r in [RBX, RBP, 12, 13, 14, 15]
+        a.push(r)
+    a.alu_ri("sub", RSP, 232)
+    for k in 0..6
+        a.vmovups_mr(at(RSP, 32 * k), 8 + k)
+    a.mov_rm(RSI, at(RDI, 16))
+    a.shift_ri("shl", RSI, 2)
+    a.mov_rm(RBX, at(RDI, 144))
+    a.mov_rm(13, at(RDI, 104))
+    a.mov_rm(14, at(RDI, 112))
+    a.mov_rm(15, at(RDI, 136))
+    # The queries as singles; the outputs and the keys' scratch zero.
+    a.mov_rm(RAX, at(RDI, 0))
+    a.mov_rm(RDX, at(RDI, 88))
+    a.mov_rm(RCX, at(RDI, 8))
+    a.imul_rm(RCX, at(RDI, 16))
+    l_q := a.label()
+    a.bind(l_q)
+    a.vex256_rm(1, 1, 90, 0, 0, at(RAX, 0))
+    a.vmovups_mr128(at(RDX, 0), 0)
+    a.alu_ri("add", RAX, 32)
+    a.alu_ri("add", RDX, 16)
+    a.alu_ri("sub", RCX, 4)
+    a.jcc(CC_NE, l_q)
+    a.vpd_rrr(87, 0, 0, 0)
+    a.mov_rm(RDX, at(RDI, 96))
+    a.mov_rm(RCX, at(RDI, 8))
+    a.imul_rm(RCX, at(RDI, 16))
+    l_o := a.label()
+    a.bind(l_o)
+    a.vmovups_mr(at(RDX, 0), 0)
+    a.alu_ri("add", RDX, 32)
+    a.alu_ri("sub", RCX, 8)
+    a.jcc(CC_NE, l_o)
+    a.mov_rr(RDX, 13)
+    a.mov_rr(RCX, RSI)
+    a.shift_ri("shl", RCX, 4)
+    l_k := a.label()
+    a.bind(l_k)
+    a.vmovups_mr(at(RDX, 0), 0)
+    a.alu_ri("add", RDX, 32)
+    a.alu_ri("sub", RCX, 32)
+    a.jcc(CC_NE, l_k)
+    # m = minus infinity and l = 0 for each row.
+    a.vmovss_rm(1, kt(13))
+    a.mov_rm(RAX, at(RDI, 120))
+    a.mov_rm(RDX, at(RDI, 128))
+    a.mov_rm(RCX, at(RDI, 8))
+    l_ml := a.label()
+    a.bind(l_ml)
+    a.vmovss_mr(at(RAX, 0), 1)
+    a.vmovss_mr(at(RDX, 0), 0)
+    a.alu_ri("add", RAX, 4)
+    a.alu_ri("add", RDX, 4)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, l_ml)
+    # The last row's positions.
+    a.mov_rm(RAX, at(RDI, 8))
+    a.mov_rm(RDX, at(RDI, 24))
+    a.mov_rm(RAX, at_index(RDX, RAX, 8, -8))
+    a.mov_mr(at(RSP, 200), RAX)
+    a.alu_rr("xor", 8, 8)
+    l_blk := a.label()
+    l_blk_end := a.label()
+    a.bind(l_blk)
+    a.alu_rm("cmp", 8, at(RDI, 72))
+    a.jcc(CC_AE, l_blk_end)
+    block_body(mut a)
+    a.alu_ri("add", 8, 1)
+    a.jmp(l_blk)
+    a.bind(l_blk_end)
+    finish_rows(mut a)
+    for k in 0..6
+        a.vmovups_rm(8 + k, at(RSP, 32 * k))
+    a.alu_ri("add", RSP, 232)
+    for r in [15, 14, 13, 12, RBP, RBX]
+        a.pop(r)
+    a.vzeroupper()
+    a.ret()
+
+## Block r8: widen its keys and values, then each row that reaches it.
+fn block_body(mut a Asm)
+    # rcx = cmax = min(16, last - 16 j): the positions any row reaches.
+    a.mov_rm(RCX, at(RSP, 200))
+    a.mov_rr(RAX, 8)
+    a.shift_ri("shl", RAX, 4)
+    a.alu_rr("sub", RCX, RAX)
+    a.mov_ri(RAX, 16)
+    a.alu_rr("cmp", RCX, RAX)
+    a.cmov_rr(CC_G, RCX, RAX)
+    # Keys: rax walks a key's halves, rdx the scratch, r10 the key's start, rbp the keys left.
+    a.mov_rm(R10x(), at(RDI, 32))
+    a.mov_rm(R10x(), at_index(R10x(), 8, 8, 0))
+    a.alu_ri("add", R10x(), 16)
+    a.alu_rm("add", R10x(), at(RDI, 40))
+    a.mov_rr(RDX, 13)
+    a.mov_rr(RBP, RCX)
+    l_key := a.label()
+    a.bind(l_key)
+    a.mov_rr(RAX, R10x())
+    a.mov_rr(R11x(), RSI)
+    l_h := a.label()
+    a.bind(l_h)
+    a.vex256_rm(1, 2, 19, 0, 0, at(RAX, 0))
+    a.vmovups_mr(at(RDX, 0), 0)
+    a.alu_ri("add", RAX, 16)
+    a.alu_ri("add", RDX, 32)
+    a.alu_ri("sub", R11x(), 32)
+    a.jcc(CC_NE, l_h)
+    a.alu_rm("add", R10x(), at(RDI, 48))
+    a.alu_ri("sub", RBP, 1)
+    a.jcc(CC_NE, l_key)
+    # Values: rax the 8 features' rows, rdx their column in the scratch, rbp the features left.
+    a.mov_rm(RAX, at(RDI, 56))
+    a.mov_rm(RAX, at_index(RAX, 8, 8, 0))
+    a.alu_ri("add", RAX, 16)
+    a.alu_rm("add", RAX, at(RDI, 64))
+    a.mov_rr(RDX, 14)
+    a.mov_rm(RBP, at(RDI, 16))
+    l_v := a.label()
+    a.bind(l_v)
+    for h in 0..2
+        for f in 0..8
+            a.vex256_rm(1, 2, 19, f, 0, at(RAX, 32 * f + 16 * h))
+        for p in 0..4
+            a.vex256_rr(0, 1, 20, 8 + 2 * p, 2 * p, 2 * p + 1)
+            a.vex256_rr(0, 1, 21, 9 + 2 * p, 2 * p, 2 * p + 1)
+        for p in 0..2
+            for s in 0..2
+                for hi in 0..2
+                    a.vex256_rr(0, 1, 198, 4 * p + 2 * s + hi, 8 + 4 * p + s, 10 + 4 * p + s)
+                    a.byte(if hi == 0 then 68 else 238)
+        # ymm(2s + hi) of the first four features and ymm(4 + 2s + hi) of the last four: position 2s + hi (+ 4).
+        a.mov_rr(RCX, RSI)
+        a.imul_rri(RCX, RCX, 8 * h)
+        a.alu_rr("add", RCX, RDX)
+        for k in 0..8
+            a.vperm2f128(8, k % 4, 4 + k % 4, if k < 4 then 32 else 49)
+            a.vmovups_mr(at(RCX, 0), 8)
+            a.alu_rr("add", RCX, RSI)
+    a.alu_ri("add", RAX, 256)
+    a.alu_ri("add", RDX, 32)
+    a.alu_ri("sub", RBP, 8)
+    a.jcc(CC_NE, l_v)
+    # The rows.
+    a.alu_rr("xor", 9, 9)
+    l_row := a.label()
+    l_next := a.label()
+    l_rows_end := a.label()
+    a.bind(l_row)
+    a.alu_rm("cmp", 9, at(RDI, 8))
+    a.jcc(CC_AE, l_rows_end)
+    a.mov_rm(RCX, at(RDI, 24))
+    a.mov_rm(RCX, at_index(RCX, 9, 8, 0))
+    a.mov_rr(RAX, 8)
+    a.shift_ri("shl", RAX, 4)
+    a.alu_rr("sub", RCX, RAX)
+    a.alu_ri("cmp", RCX, 0)
+    a.jcc(CC_LE, l_next)
+    a.mov_ri(RAX, 16)
+    a.alu_rr("cmp", RCX, RAX)
+    a.cmov_rr(CC_G, RCX, RAX)
+    a.mov_mr(at(RSP, 192), RCX)
+    a.mov_rr(R11x(), 9)
+    a.imul_rr(R11x(), RSI)
+    a.mov_rr(12, R11x())
+    a.alu_rm("add", R11x(), at(RDI, 88))
+    a.alu_rm("add", 12, at(RDI, 96))
+    row_body(mut a)
+    a.bind(l_next)
+    a.alu_ri("add", 9, 1)
+    a.jmp(l_row)
+    a.bind(l_rows_end)
+
+fn R10x() int
+    10
+
+fn R11x() int
+    11
+
+## Row r9 (queries r11, outputs r12) against the block; its count of positions at [rsp + 192].
+fn row_body(mut a Asm)
+    # Scores, a group of four keys at a time while the group starts below the count.
+    l_sc_end := a.label()
+    for g in 0..4
+        if g > 0
+            a.alu_mi("cmp", at(RSP, 192), 4 * g)
+            a.jcc(CC_LE, l_sc_end)
+        a.mov_rr(RAX, RSI)
+        a.imul_rri(RAX, RAX, 4 * g)
+        a.alu_rr("add", RAX, 13)
+        a.lea(RDX, at_index(RAX, RSI, 1, 0))
+        a.lea(R10x(), at_index(RDX, RSI, 1, 0))
+        a.lea(RBP, at_index(R10x(), RSI, 1, 0))
+        for k in 0..8
+            a.vpd_rrr(87, k, k, k)
+        a.alu_rr("xor", RCX, RCX)
+        l_dot := a.label()
+        a.bind(l_dot)
+        a.vmovups_rm(8, at_index(R11x(), RCX, 1, 0))
+        a.vmovups_rm(9, at_index(R11x(), RCX, 1, 32))
+        ptrs := [RAX, RDX, R10x(), RBP]
+        for k in 0..4
+            fma_m(mut a, 2 * k, 8, at_index(ptrs[k], RCX, 1, 0))
+            fma_m(mut a, 2 * k + 1, 9, at_index(ptrs[k], RCX, 1, 32))
+        a.alu_ri("add", RCX, 64)
+        a.alu_rr("cmp", RCX, RSI)
+        a.jcc(CC_B, l_dot)
+        for k in 0..4
+            ps(mut a, 88, 2 * k, 2 * k, 2 * k + 1)
+            a.vextractf128_hi(2 * k + 1, 2 * k)
+            a.vex_rr(0, 1, 0, 88, 2 * k, 2 * k, 2 * k + 1)
+        for p in 0..2
+            b := 4 * p
+            u := 8 + 2 * p
+            a.vex_rr(1, 1, 0, 20, u, b, b + 2)
+            a.vex_rr(1, 1, 0, 21, u + 1, b, b + 2)
+            a.vex_rr(0, 1, 0, 88, u, u, u + 1)
+        # vhaddps xmm8, xmm8, xmm10: the four scores, then the scale.
+        a.vex_rr(3, 1, 0, 124, 8, 8, 10)
+        a.vex_rm(0, 1, 0, 89, 8, 8, kt(16), 0)
+        a.vmovups_mr128(at(15, 64 + 16 * g), 8)
+    a.bind(l_sc_end)
+    # Mask the positions past the count with minus infinity.
+    a.mov_rm(RCX, at(RSP, 192))
+    a.vex_rr(2, 1, 1, 42, 2, 2, RCX)
+    a.vbroadcastss(2, 2)
+    a.vmovups_rm(3, kt(13))
+    a.vmovups_rm(0, at(15, 64))
+    a.vmovups_rm(1, at(15, 96))
+    for h in 0..2
+        ps_m(mut a, 194, 4, 2, kt(14 + h))
+        a.byte(14)
+        a.vex256_rr(1, 3, 74, h, 3, h)
+        a.byte(64)
+    # The block's largest score into xmm4, the row's m into xmm5.
+    ps(mut a, 95, 4, 0, 1)
+    a.vextractf128_hi(5, 4)
+    a.vex_rr(0, 1, 0, 95, 4, 4, 5)
+    a.vex_rr(0, 1, 0, 18, 5, 5, 4)
+    a.vex_rr(0, 1, 0, 95, 4, 4, 5)
+    a.vex_rr(2, 1, 0, 22, 5, 0, 4)
+    a.vex_rr(2, 1, 0, 95, 4, 4, 5)
+    a.mov_rm(RAX, at(RDI, 120))
+    a.lea(RAX, at_index(RAX, 9, 4, 0))
+    a.mov_rm(RDX, at(RDI, 128))
+    a.lea(RDX, at_index(RDX, 9, 4, 0))
+    a.vmovss_rm(5, at(RAX, 0))
+    l_same := a.label()
+    a.vex_rr(0, 1, 0, 46, 4, 0, 5)
+    a.jcc(CC_BE, l_same)
+    # A larger m: l and the outputs times exp32(m - m'), then m = m'.
+    a.vmovss_mr(at(RAX, 0), 4)
+    a.vss_rrr("fsub", 6, 5, 4)
+    a.vbroadcastss(6, 6)
+    exp32(mut a, 6, 7, 8, 9, 10)
+    a.vmovss_rm(7, at(RDX, 0))
+    a.vss_rrr("fmul", 7, 7, 6)
+    a.vmovss_mr(at(RDX, 0), 7)
+    a.alu_rr("xor", RCX, RCX)
+    l_cf := a.label()
+    a.bind(l_cf)
+    ps_m(mut a, 89, 7, 6, at_index(12, RCX, 1, 0))
+    a.vmovups_mr(at_index(12, RCX, 1, 0), 7)
+    a.alu_ri("add", RCX, 32)
+    a.alu_rr("cmp", RCX, RSI)
+    a.jcc(CC_B, l_cf)
+    a.bind(l_same)
+    # The weights exp32(s - m), stored for the outputs; their tree added to l.
+    a.vbroadcastss_rm(2, at(RAX, 0))
+    ps(mut a, 92, 0, 0, 2)
+    ps(mut a, 92, 1, 1, 2)
+    exp32(mut a, 0, 3, 4, 5, 6)
+    exp32(mut a, 1, 3, 4, 5, 6)
+    a.vmovups_mr(at(15, 0), 0)
+    a.vmovups_mr(at(15, 32), 1)
+    tree16(mut a, 0, 1, 2)
+    a.vmovss_rm(1, at(RDX, 0))
+    a.vss_rrr("fadd", 1, 1, 0)
+    a.vmovss_mr(at(RDX, 0), 1)
+    # The outputs: rcx the byte of the first output of a run, rax the value row, rdx the weights left.
+    a.alu_rr("xor", RCX, RCX)
+    for wide in [true, false]
+        n := if wide then 8 else 2
+        l_run := a.label()
+        l_run_end := a.label()
+        a.bind(l_run)
+        a.lea(RAX, at(RCX, 32 * n))
+        a.alu_rr("cmp", RAX, RSI)
+        a.jcc(CC_A, l_run_end)
+        for k in 0..n
+            a.vmovups_rm(k, at_index(12, RCX, 1, 32 * k))
+        a.lea(RAX, at_index(14, RCX, 1, 0))
+        a.mov_rm(RDX, at(RSP, 192))
+        a.mov_rr(R10x(), 15)
+        l_t := a.label()
+        a.bind(l_t)
+        a.vbroadcastss_rm(8, at(R10x(), 0))
+        for k in 0..n
+            fma_m(mut a, k, 8, at(RAX, 32 * k))
+        a.alu_rr("add", RAX, RSI)
+        a.alu_ri("add", R10x(), 4)
+        a.alu_ri("sub", RDX, 1)
+        a.jcc(CC_NE, l_t)
+        for k in 0..n
+            a.vmovups_mr(at_index(12, RCX, 1, 32 * k), k)
+        a.alu_ri("add", RCX, 32 * n)
+        a.jmp(l_run)
+        a.bind(l_run_end)
+
+## Each output `o / l`, widened to doubles at blk[80].
+fn finish_rows(mut a Asm)
+    a.mov_rm(RAX, at(RDI, 96))
+    a.mov_rm(RDX, at(RDI, 80))
+    a.mov_rm(R10x(), at(RDI, 128))
+    a.mov_rm(9, at(RDI, 8))
+    l_r := a.label()
+    a.bind(l_r)
+    a.vbroadcastss_rm(15, at(R10x(), 0))
+    a.mov_rr(RCX, RSI)
+    l_i := a.label()
+    a.bind(l_i)
+    a.vmovups_rm(0, at(RAX, 0))
+    ps(mut a, 94, 0, 0, 15)
+    a.vcvtps2pd(1, 0)
+    a.vextractf128_hi(2, 0)
+    a.vcvtps2pd(2, 2)
+    a.vmovupd_mr(at(RDX, 0), 1)
+    a.vmovupd_mr(at(RDX, 32), 2)
+    a.alu_ri("add", RAX, 32)
+    a.alu_ri("add", RDX, 64)
+    a.alu_ri("sub", RCX, 32)
+    a.jcc(CC_NE, l_i)
+    a.alu_ri("add", R10x(), 4)
+    a.alu_ri("sub", 9, 1)
+    a.jcc(CC_NE, l_r)

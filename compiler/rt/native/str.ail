@@ -384,17 +384,14 @@ fn str_slice(s str, a int, b int, head str, tail str) str
     from := str_char_off(p, a)
     str_sub(p, from, u8_skip(p, from, b - a))
 
-## Whether the bytes of `q` after its first match those of `p` at `i`.
-fn bytes_tail_eq(p int, q int, i int, m int) bool
-    mut k := 1
-    while k < m and load8(p + 16 + i + k) == load8(q + 16 + k)
-        k += 1
-    k == m
-
 ## The byte offset of the first `sub` in `s` at or after byte `from`, or -1.
-## Eight bytes at a time look for the first byte of `sub`: a word xored with
-## it has a zero byte where it occurs, found by the usual subtract-and-mask
-## test, whose lowest flagged byte is exact (ADR 0768).
+## Eight starting places are tested at a time (ADR 0768). For a `sub` of two or
+## more bytes a place is a candidate only when both its first and its last byte
+## match: the word at `i` xored with the first byte and the word at
+## `i + m - 1` xored with the last are or-ed, and a zero byte of that is a
+## candidate. The test is exact per byte (no borrow crosses bytes), so each
+## candidate is the lowest set mark in turn. Text whose words share the first
+## byte of `sub` (class names, words of one language) makes few candidates.
 fn bytes_find(p int, q int, from int) int
     n := load64(p)
     m := load64(q)
@@ -402,27 +399,26 @@ fn bytes_find(p int, q int, from int) int
         return if from <= n then from else -1
     c := load8(q + 16)
     pat := c * 72340172838076673
+    lastb := load8(q + 15 + m)
+    pat2 := lastb * 72340172838076673
+    d := p + 16
     last := n - m
     mut i := from
+    # Both words lie in the text: `i + m - 1 + 8 <= n`.
+    while i + m + 7 <= n
+        x := load64(d + i).bit_xor(pat).bit_or(load64(d + i + m - 1).bit_xor(pat2))
+        y := x.bit_and(9187201950435737471) + 9187201950435737471
+        mut t := y.bit_or(x).bit_xor(-1).bit_and(-9187201950435737472)
+        while t != 0
+            at := i + t.trailing_zeros().shr(3)
+            if m <= 2 or bytes_eq_at(d + at + 1, q + 17, m - 2)
+                return at
+            t = t.bit_and(t - 1)
+        i += 8
     while i <= last
-        if i + 8 <= n
-            x := load64(p + 16 + i).bit_xor(pat)
-            mut z := (x - 72340172838076673).bit_and(x.bit_xor(-1)).bit_and(-9187201950435737472)
-            if z == 0
-                i += 8
-                continue
-            mut k := 0
-            while z.bit_and(128) == 0
-                z = z.shr(8)
-                k += 1
-            i += k
-            if i > last
-                return -1
-        elif load8(p + 16 + i) != c
-            i += 1
-            continue
-        if m == 1 or bytes_tail_eq(p, q, i, m)
-            return i
+        if load8(d + i) == c and load8(d + i + m - 1) == lastb
+            if m <= 2 or bytes_eq_at(d + i + 1, q + 17, m - 2)
+                return i
         i += 1
     -1
 

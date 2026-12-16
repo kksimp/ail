@@ -1,0 +1,46 @@
+## `.flatten()` of a comprehension, literal or call moves the inner lists
+## (type.coll.19, own.val.1; #1642): every result and source stays its own.
+ROWS := [[1.0, 2.0], [3.0]]
+
+fn rows(n int) List[List[float]]
+    [[i.to_float(), 0.5] for i in 0..n]
+
+fn keep(xs List[List[List[int]]]) List[List[List[int]]]
+    xs
+
+fn main()
+    # A comprehension of the same local twice: the rows must stay apart.
+    row := [1, 2]
+    mut a := [[row, row] for _ in 0..2].flatten()
+    a[0][0] = 9
+    a[3].push(7)
+    print(a)
+    print(row)
+    # A literal of locals and a global.
+    mut x := [5]
+    mut b := [[x, x], [x]].flatten()
+    b[1][0] = 6
+    x[0] = 4
+    print(b)
+    print(x)
+    mut c := [ROWS, ROWS].flatten()
+    c[0][0] = -1.0
+    print(c)
+    print(ROWS)
+    # A call returning its parameter: copied there.
+    nest := [[[1], [2]], [[3]]]
+    mut d := keep(nest).flatten()
+    d[0][0] = 8
+    print(d)
+    print(nest)
+    # A call building fresh rows, and a par comprehension.
+    mut e := [rows(2) par for _ in 0..3].flatten()
+    e[0][0] = 4.5
+    print(e)
+    # A local receiver keeps the deep copy.
+    mut f := [[row]]
+    mut g := f.flatten()
+    g[0][0] = 3
+    f[0][0][1] = 0
+    print(g)
+    print(f)

@@ -497,6 +497,13 @@ fn Run.misc_builds(mut self)
             "run `./ail run tools/native/gen_derive.ail > compiler/derive/gens.ail && ./ail fmt compiler/derive`",
         )
 
+## The first line of a `without_derived` red: which side failed, or how the bytes differ. `Run.red` keeps four
+## lines, and the compiler's own warnings on stderr would otherwise fill them.
+fn why_differs(c proc.Output, b proc.Output, built str) str
+    if c.status != 0 or b.status != 0
+        return "compiler exit {c.status}, `ail build` exit {b.status}"
+    "same exits, different bytes: compiler {squeeze(c.out).len() / 2} bytes, `ail build` {hex_of_file(built).len() / 2}"
+
 ## The native compiler run without `ail build`'s AIL_DERIVED file builds the same bytes `ail build` does.
 fn Run.without_derived(mut self)
     for name in ["json_modules"]
@@ -511,7 +518,7 @@ fn Run.without_derived(mut self)
         if c.status != 0 or b.status != 0 or squeeze(c.out) != hex_of_file(built)
             self.red(
                 "{name} without the derived file",
-                "{c.err}{b.err}\nthe embedded prelude builds different bytes than `ail build`",
+                "{why_differs(c, b, built)}\nthe embedded prelude builds different bytes than `ail build`\n{c.err}{b.err}",
             )
     for name in ["json_prelude", "json_native", "derive_default", "derive_json_args", "derive_user"]
         self.checks += 1
@@ -525,7 +532,7 @@ fn Run.without_derived(mut self)
         if c.status != 0 or b.status != 0 or squeeze(c.out) != hex_of_file(built)
             self.red(
                 "{name} without the derived file",
-                "{c.err}{b.err}\nthe built-in generators differ from `ail build`'s",
+                "{why_differs(c, b, built)}\nthe built-in generators differ from `ail build`'s\n{c.err}{b.err}",
             )
     self.checks += 1
     rel := "tests/cases/derive_generator_fails.ail"
