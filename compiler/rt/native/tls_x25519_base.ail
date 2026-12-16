@@ -10,184 +10,170 @@
 ## 8 multiples per byte position. Every step reads every entry of its row and selects by
 ## masks, so no branch or index depends on the scalar.
 ##
-## Elements are the ten limbs of tls_x25519_fast.ail. A point is extended (X, Y, Z, T), four
-## elements at one address (320 bytes); a table entry is (y + x, y - x, 2d * x * y) of an
-## affine point, three elements (240 bytes).
+## Elements are the five limbs of 51 bits of tls_x25519_x5.ail. A sum or difference of two
+## carried elements is used only as a factor of `x5_mul` or `x5_sq` (limbs under 2^53), and
+## every negation is 2p minus a carried element, so no limb is negative. A point is extended
+## (X, Y, Z, T), four elements at one address (160 bytes); a table entry is (y + x, y - x,
+## 2d * x * y) of an affine point, three elements (120 bytes).
 
 ## A table: 32 rows of 8 entries, row `r` holding j * 256^r * B for j = 1 to 8.
-XB_ENTRY := 240
-XB_ROW := 1920
-XB_BYTES := 61440
+XB_ENTRY := 120
+XB_ROW := 960
+XB_BYTES := 30720
 
-## Set the element `o` to the ten limbs given.
+## Set the element `o` to the five limbs given.
 fn xb_limbs(o int, l List[int])
-    for i in 0..10
-        tls_set(o, i, l[i])
+    for i in 0..5
+        store64(o + 8 * i, l[i])
 
 ## 2d, d = -121665/121666 mod 2^255 - 19.
 fn xb_d2(o int)
     xb_limbs(o, [
-        45281625,
-        27714825,
-        36363642,
-        13898781,
-        229458,
-        15978800,
-        54557047,
-        27058993,
-        29715967,
-        9444199,
+        1859910466990425,
+        932731440258426,
+        1072319116312658,
+        1815898335770999,
+        633789495995903,
     ])
 
 ## The element `v` (a small number).
 fn xb_small(o int, v int)
-    for i in 0..10
-        tls_set(o, i, 0)
-    tls_set(o, 0, v)
+    for i in 0..5
+        store64(o + 8 * i, 0)
+    store64(o, v)
 
 ## r = p + q for extended points (the complete formula for a = -1, add-2008-hwcd-3), with `q`
 ## given as (Y + X, Y - X, 2d * T, 2 * Z) in `q`'s cached form when `nz` is 1, or as a table
 ## entry (Z = 1) when `nz` is 0. `r` may be `p`; `s` is scratch for 8 elements.
 fn xb_add_cached(r int, p int, q int, nz int, s int)
     a := s
-    b := s + 80
-    c := s + 160
-    d := s + 240
-    e := s + 320
-    f := s + 400
-    g := s + 480
-    h := s + 560
-    x2_sub(e, p + 80, p)
-    x2_mul(a, e, q + 80)
-    x2_add(e, p + 80, p)
-    x2_mul(b, e, q)
-    x2_mul(c, p + 240, q + 160)
+    b := s + 40
+    c := s + 80
+    d := s + 120
+    e := s + 160
+    f := s + 200
+    g := s + 240
+    h := s + 280
+    x5_sub(e, p + 40, p)
+    x5_mul(a, e, q + 40)
+    x5_add(e, p + 40, p)
+    x5_mul(b, e, q)
+    x5_mul(c, p + 120, q + 80)
     if nz == 1
-        x2_mul(d, p + 160, q + 240)
+        x5_mul(d, p + 80, q + 120)
     else
-        x2_add(d, p + 160, p + 160)
-    x2_sub(e, b, a)
-    x2_sub(f, d, c)
-    x2_add(g, d, c)
-    x2_add(h, b, a)
-    x2_mul(r, e, f)
-    x2_mul(r + 80, g, h)
-    x2_mul(r + 160, f, g)
-    x2_mul(r + 240, e, h)
+        x5_add(d, p + 80, p + 80)
+    x5_sub(e, b, a)
+    x5_sub(f, d, c)
+    x5_add(g, d, c)
+    x5_add(h, b, a)
+    x5_mul(r, e, f)
+    x5_mul(r + 40, g, h)
+    x5_mul(r + 80, f, g)
+    x5_mul(r + 120, e, h)
 
 ## The cached form of the extended point `p` at `o` (four elements): Y + X, Y - X, 2d * T, 2 * Z.
 fn xb_cache(o int, p int, d2 int)
-    x2_add(o, p + 80, p)
-    x2_car(o)
-    x2_sub(o + 80, p + 80, p)
-    x2_car(o + 80)
-    x2_mul(o + 160, p + 240, d2)
-    x2_add(o + 240, p + 160, p + 160)
-    x2_car(o + 240)
+    x5_add(o, p + 40, p)
+    x5_sub(o + 40, p + 40, p)
+    x5_mul(o + 80, p + 120, d2)
+    x5_add(o + 120, p + 80, p + 80)
 
 ## r = p + p for an extended point (`r` may be `p`).
 fn xb_dbl(r int, p int, d2 int, s int)
-    cq := alloc_raw(320, KIND_BYTES)
+    cq := alloc_raw(160, KIND_BYTES)
     xb_cache(cq, p, d2)
     xb_add_cached(r, p, cq, 1, s)
 
-## The table of multiples of the base point, made once per server key (61,440 bytes).
+## The table of multiples of the base point, made once per server key (30,720 bytes).
 fn xb_table() int
-    s := alloc_raw(640, KIND_BYTES)
-    d2 := alloc_raw(80, KIND_BYTES)
+    s := alloc_raw(320, KIND_BYTES)
+    d2 := alloc_raw(40, KIND_BYTES)
     xb_d2(d2)
     # The 256 points, extended, before their Z is divided out.
-    pts := alloc_raw(256 * 320, KIND_BYTES)
-    base := alloc_raw(320, KIND_BYTES)
-    cur := alloc_raw(320, KIND_BYTES)
-    cb := alloc_raw(320, KIND_BYTES)
+    pts := alloc_raw(256 * 160, KIND_BYTES)
+    base := alloc_raw(160, KIND_BYTES)
+    cur := alloc_raw(160, KIND_BYTES)
+    cb := alloc_raw(160, KIND_BYTES)
     xb_limbs(base, [
-        52811034,
-        25909283,
-        16144682,
-        17082669,
-        27570973,
-        30858332,
-        40966398,
-        8378388,
-        20764389,
-        8758491,
+        1738742601995546,
+        1146398526822698,
+        2070867633025821,
+        562264141797630,
+        587772402128613,
     ])
-    xb_limbs(base + 80, [
-        40265304,
-        26843545,
-        13421772,
-        20132659,
-        26843545,
-        6710886,
-        53687091,
-        13421772,
-        40265318,
-        26843545,
+    xb_limbs(base + 40, [
+        1801439850948184,
+        1351079888211148,
+        450359962737049,
+        900719925474099,
+        1801439850948198,
     ])
-    xb_small(base + 160, 1)
-    x2_mul(base + 240, base, base + 80)
+    xb_small(base + 80, 1)
+    x5_mul(base + 120, base, base + 40)
     for r in 0..32
-        copy_bytes(cur, base, 320)
+        copy_bytes(cur, base, 160)
         xb_cache(cb, base, d2)
         for j in 0..8
-            copy_bytes(pts + (r * 8 + j) * 320, cur, 320)
+            copy_bytes(pts + (r * 8 + j) * 160, cur, 160)
             if j < 7
                 xb_add_cached(cur, cur, cb, 1, s)
         if r < 31
             for _ in 0..8
                 xb_dbl(base, base, d2, s)
     # Divide out every Z with one inversion (Montgomery's trick): pre[k] = Z0 * ... * Zk.
-    pre := alloc_raw(256 * 80, KIND_BYTES)
-    copy_bytes(pre, pts + 160, 80)
+    pre := alloc_raw(256 * 40, KIND_BYTES)
+    copy_bytes(pre, pts + 80, 40)
     for k in 1..256
-        x2_mul(pre + k * 80, pre + (k - 1) * 80, pts + k * 320 + 160)
-    inv := alloc_raw(80, KIND_BYTES)
-    zi := alloc_raw(80, KIND_BYTES)
-    x := alloc_raw(80, KIND_BYTES)
-    y := alloc_raw(80, KIND_BYTES)
-    x2_inv(inv, pre + 255 * 80)
+        x5_mul(pre + k * 40, pre + (k - 1) * 40, pts + k * 160 + 80)
+    inv := alloc_raw(40, KIND_BYTES)
+    zi := alloc_raw(40, KIND_BYTES)
+    x := alloc_raw(40, KIND_BYTES)
+    y := alloc_raw(40, KIND_BYTES)
+    x5_inv(inv, pre + 255 * 40)
     tab := alloc_raw(XB_BYTES, KIND_BYTES)
     mut k := 255
     while k >= 0
-        pk := pts + k * 320
+        pk := pts + k * 160
         if k > 0
-            x2_mul(zi, inv, pre + (k - 1) * 80)
-            x2_mul(inv, inv, pk + 160)
+            x5_mul(zi, inv, pre + (k - 1) * 40)
+            x5_mul(inv, inv, pk + 80)
         else
-            x2_copy(zi, inv)
-        x2_mul(x, pk, zi)
-        x2_mul(y, pk + 80, zi)
+            copy_bytes(zi, inv, 40)
+        x5_mul(x, pk, zi)
+        x5_mul(y, pk + 40, zi)
         en := tab + k * XB_ENTRY
-        x2_add(en, y, x)
-        x2_car(en)
-        x2_sub(en + 80, y, x)
-        x2_car(en + 80)
-        x2_mul(en + 160, x, y)
-        x2_mul(en + 160, en + 160, d2)
+        x5_add(en, y, x)
+        x5_sub(en + 40, y, x)
+        x5_mul(en + 80, x, y)
+        x5_mul(en + 80, en + 80, d2)
         k -= 1
     tab
 
 ## The entry for digit `e` (-8 to 8) of row `r` at `o`: every entry of the row is read and the
-## one wanted kept by masks; a negative digit swaps y + x and y - x and negates 2d * x * y.
+## one wanted kept by masks; a negative digit swaps y + x and y - x and makes 2d * x * y into
+## 2p minus it.
 fn xb_select(o int, tab int, r int, e int)
     neg := e.shr(63).bit_and(1)
     a := e.bit_xor(0 - neg) + neg
     xb_small(o, 1)
-    xb_small(o + 80, 1)
-    xb_small(o + 160, 0)
+    xb_small(o + 40, 1)
+    xb_small(o + 80, 0)
     row := tab + r * XB_ROW
     for j in 0..8
         m := 0 - (a.bit_xor(j + 1) - 1).shr(63).bit_and(1)
         en := row + j * XB_ENTRY
-        for i in 0..30
+        for i in 0..15
             v := load64(o + 8 * i)
             store64(o + 8 * i, v.bit_xor(v.bit_xor(load64(en + 8 * i)).bit_and(m)))
-    x2_sel(o, o + 80, neg)
+    x5_sel(o, o + 40, neg)
+    nt := alloc_raw(40, KIND_BYTES)
+    xb_small(nt, 0)
+    x5_sub(nt, nt, o + 80)
     nm := 0 - neg
-    for i in 0..10
-        v := tls_get(o + 160, i)
-        tls_set(o + 160, i, v.bit_xor(v.bit_xor(0 - v).bit_and(nm)))
+    for i in 0..5
+        v := load64(o + 80 + 8 * i)
+        store64(o + 80 + 8 * i, v.bit_xor(v.bit_xor(load64(nt + 8 * i)).bit_and(nm)))
 
 ## `x25519_base(q, n)` with the table `tab` of `xb_table`: the same 32 bytes at `q`.
 fn x25519_base_tab(q int, n int, tab int)
@@ -209,15 +195,15 @@ fn x25519_base_tab(q int, n int, tab int)
         c = (v + 8).shr(4)
         store64(dg + 8 * i, v - c.shl(4))
     store64(dg + 504, load64(dg + 504) + c)
-    s := alloc_raw(640, KIND_BYTES)
-    d2 := alloc_raw(80, KIND_BYTES)
+    s := alloc_raw(320, KIND_BYTES)
+    d2 := alloc_raw(40, KIND_BYTES)
     xb_d2(d2)
-    h := alloc_raw(320, KIND_BYTES)
-    t := alloc_raw(240, KIND_BYTES)
+    h := alloc_raw(160, KIND_BYTES)
+    t := alloc_raw(120, KIND_BYTES)
     xb_small(h, 0)
+    xb_small(h + 40, 1)
     xb_small(h + 80, 1)
-    xb_small(h + 160, 1)
-    xb_small(h + 240, 0)
+    xb_small(h + 120, 0)
     for r in 0..32
         xb_select(t, tab, r, load64(dg + 8 * (2 * r + 1)))
         xb_add_cached(h, h, t, 0, s)
@@ -227,11 +213,10 @@ fn x25519_base_tab(q int, n int, tab int)
         xb_select(t, tab, r, load64(dg + 16 * r))
         xb_add_cached(h, h, t, 0, s)
     # u = (Z + Y) / (Z - Y).
-    num := alloc_raw(80, KIND_BYTES)
-    den := alloc_raw(80, KIND_BYTES)
-    x2_add(num, h + 160, h + 80)
-    x2_sub(den, h + 160, h + 80)
-    x2_car(den)
-    x2_inv(den, den)
-    x2_mul(num, num, den)
-    x2_pack(q, num, s)
+    num := alloc_raw(40, KIND_BYTES)
+    den := alloc_raw(40, KIND_BYTES)
+    x5_add(num, h + 80, h + 40)
+    x5_sub(den, h + 80, h + 40)
+    x5_inv(den, den)
+    x5_mul(num, num, den)
+    x5_pack(q, num)
