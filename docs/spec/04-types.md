@@ -1347,12 +1347,19 @@ hex without `0x`, with a leading `-` for a negative number (as `n.to_hex()`);
 `b` does the same in binary and `{n:08b}` pads it. `e` formats a `float` as
 `d.ddde` and a decimal exponent, from the shortest digits that read back as `x`
 (`{1234.5:e}` is `1.2345e3`, `{0.00123:e}` is `1.23e-3`); `{x:.2e}` keeps two
-decimals of the mantissa, rounding those digits half up. `+` forces a sign on
+decimals of the mantissa, rounding those digits half up. `g` formats a `float`
+as C's `%g` does: `.N` is the number of significant digits (default 6, and `.0`
+is 1), rounded half to even on the exact value; the result is in fixed notation
+when the decimal exponent of the rounded value is from -4 to `N - 1` and in the
+exponent form of `e` otherwise, with the zeros at the end of the fraction (and a
+bare `.`) removed (`{0.066667:.5g}` is `0.066667`, `{1234567.0:g}` is `1.23457e6`,
+`{100.0:g}` is `100`, `{0.00001234:g}` is `1.234e-5`). Like `e`, `g` writes the
+exponent without `+` or padding (`e6`, not C's `e+06`). `+` forces a sign on
 an `int` or `float`, `,` groups the digits of its integer part
 (`{1234567:,}` is `1,234,567`), and `0` with a width pads with zeros after the
-sign (`{-5:04}` is `-005`). Using `.N` or `e` on a non-float, `x` or `b` on a
+sign (`{-5:04}` is `-005`). Using `.N`, `e` or `g` on a non-float, `x` or `b` on a
 non-int, or `+`, `,` or `0` on a non-number is a compile-time error. Width,
-fill and alignment apply to the text form of any value. *(ADR 0173, ADR 1087)*
+fill and alignment apply to the text form of any value. *(ADR 0173, ADR 1087, ADR 1565)*
 
 ```ail error=type.str.11
 n := 1
@@ -2128,7 +2135,9 @@ fn main()
 a `List[float]`. `sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)` pushes `rep * n` numbers after the elements `sc`
 has: those of query head `j` (`q[qb + j * hd..][..hd]`, `j < rep`) come before those of head `j + 1`, and number `t` of
 head `j` is `q[qb + j * hd..][..hd].dot_f16_le(kc[kb + t * step..][..2 * hd]) * scale` (`type.bytes.22`), so the same bits
-as that expression, each key widened once for two heads. `ys.softmax_rows(w)` replaces each row of `w` elements by
+as that expression, each key widened once for two heads. `sc.scores_bf16(q, qb, rep, kc, kb, step, hd, n, scale)` takes the same arguments with the keys
+bfloat16 numbers: number `t` of head `j` is `q[qb + j * hd..][..hd].dot_bf16_le(kc[kb + t * step..][..2 * hd]) * scale`
+(`type.bytes.64`), the same bits as that expression. `ys.softmax_rows(w)` replaces each row of `w` elements by
 `exp(x - top) / total`, `top` the largest element of the row (a NaN skipped) and `total` the sum of the `exp` terms in
 element order: the softmax of `std.tensor.24` on each row. `out.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)` with
 `out` of `rep` heads of `m / rep` numbers adds to `out[j * (m / rep) + i]` the number
@@ -2136,7 +2145,7 @@ element order: the softmax of `std.tensor.24` on each row. `out.mix_f16(wt, t0, 
 numbers each (the positions of one dimension, a transposed value cache), `i` below `m / rep`. A key, weight or value row that
 is not inside its list or bytes, `hd`, `vrow` or `rep` out of range (`rep` is 1 to 1024), a list that is not whole rows of
 `w`, or more than 2^27 numbers traps. No product is fused with a sum, so the results are the same on every target.
-The cache `kc` or `vc` of `scores_f16`, `mix_f16`, `scores_q8_0` (`type.bytes.60`) and `mix_q8_0` (`type.bytes.57`) is a
+The cache `kc` or `vc` of `scores_f16`, `scores_bf16`, `mix_f16`, `scores_q8_0` (`type.bytes.60`) and `mix_q8_0` (`type.bytes.57`) is a
 `bytes` or a `List[u8]`; a list is read in place, with the same results, so a cache that grows by `push_f16_le` or
 `push_q8_0` is passed as it is. *(ADR 1361)*
 
@@ -2450,6 +2459,66 @@ fn main()
     mut ys := List[float]()
     ys.rows_tq2_0(bytes.from_list(w), x.block_i8(256), [1.0], [0.0], 1, 0, 1)
     print(ys)                            # 0.5 * 384: [192.0]
+```
+
+**type.bytes.73** — *(experimental)*
+`ys.rows_iq2_xxs`, `rows_iq2_xs` and `rows_iq2_s` push
+GGUF IQ2 rows' products, read in place. `ys.rows_iq2_xxs(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_iq2_xs` and
+`ys.rows_iq2_s` on a `List[float]` push one float for each GGUF IQ2_XXS, IQ2_XS or IQ2_S row `r0..r1` of `w` (`nb` super-blocks of 256
+weights a row: 66, 74 and 82 bytes, ggml's `block_iq2_xxs`, `block_iq2_xs` and `block_iq2_s`) against 8-bit activations.
+Each super-block is a half-precision `d`, then for each block of 32 weights four groups of 8, each an index into the
+format's codebook (llama.cpp's `iq2xxs_grid`, `iq2xs_grid`, `iq2s_grid`: entries of eight sizes 8, 25 or 43) with eight
+sign bits (IQ2_XXS and IQ2_XS: seven, the eighth their parity), and a 4-bit scale `s` a block (IQ2_XXS) or a half block.
+Weight `j` is `d / 8 * (2s + 1) * size * sign`, as ggml's `dequantize_row_iq2_*`. `v` is the exact integer
+`sum((2s + 1) * size * sign * x)` of a super-block (three planes: `s0 + 256 * s1 + 65536 * s2`), and each row adds its
+super-blocks in order as `acc = acc + sx * (d * 0.125 * v)`, every multiply and add rounded on its own, so the bits are
+the same on every target. `xt` is one token's plane (`block_i8(256 * nb)`) or its three digit planes as they are
+(`3 * 256 * nb` bytes), or 2 to 16 tokens of one plane in the lanes of `block_i8` (`type.bytes.24`); `sx` holds one number
+a super-block and token at `block * k + token` (`k = sx.len() / nb`), and `(r1 - r0) * k` floats are pushed, element
+`row * k + token`, each the float that token alone gives. `cx` must be empty. Another shape, rows outside `w` or more
+than 2^27 floats trap. *(ADR 1573)*
+
+```ail rules=type.bytes.73
+fn main()
+    mut blk := List[u8]()
+    blk.push_f16_le(1.0)
+    for ib in 0..8
+        blk.push_u32_le(0)
+        blk.push_u32_le(ib << 28)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    mut ys := List[float]()
+    # d = 1.0, indices 0 (entry 0: eight 8s), no signs, block `ib`'s scale `ib`: weights 2 * ib + 1.
+    ys.rows_iq2_xxs(bytes.from_list(blk), xt, [0.5], [], 1, 0, 1)
+    print(ys)                            # 0.5 * (1 + 3 + ... + 15) * 32 * 2: [2048.0]
+```
+
+**type.bytes.74** — *(experimental)*
+`ys.rows_iq3_xxs`, `rows_iq3_s`, `rows_iq1_s` and
+`rows_iq1_m` are `rows_iq2_*` (`type.bytes.73`)
+for IQ3 and IQ1 rows. They take GGUF IQ3_XXS, IQ3_S, IQ1_S and IQ1_M rows (98, 110, 50, 56 bytes a super-block of 256,
+ggml's `block_iq3_xxs`, `block_iq3_s`, `block_iq1_s`, `block_iq1_m`) with the arguments `(w, xt, sx, cx, nb, r0, r1)`.
+Weight `j` is
+`d * f * (2s + 1) * q`, as ggml's `dequantize_row_*`: for IQ3, `q` a size from the format's codebook (llama.cpp's
+`iq3xxs_grid`, `iq3s_grid`) with its sign bit (IQ3_XXS: seven a group of 8, the eighth their parity) and `f` 1/4 (IQ3_XXS)
+or 1 (IQ3_S); for IQ1, `q = 8 * g + delta` with `g` -1, 0 or 1 from `iq1s_grid`, `delta` ±1 for each block of 32 (IQ1_S)
+or group of 8 (IQ1_M), and `f` 1/8. `s` is a 3- or 4-bit scale a block of 32, or a half block (IQ1_M); IQ1_M's `d` is
+the half made of the top 4 bits of its four scale words. `v` is the exact integer `sum((2s + 1) * q * x)` of a
+super-block, and each row adds its super-blocks in order as `acc = acc + sx * (d * f * v)`, every multiply and add
+rounded on its own, so the bits are the same on every target. Shapes and traps are `type.bytes.73`'s. *(ADR 1574)*
+
+```ail rules=type.bytes.74
+fn main()
+    mut blk := List[u8]()
+    blk.push_f16_le(1.0)
+    for _k in 0..32
+        blk.push_u8(0)
+    for _ib in 0..8
+        blk.push_u16_le(1 << 12)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    mut ys := List[float]()
+    # IQ1_S, d = 1: entry 0 (eight -1s), s = 1, delta +1 in every block, so every `q` is -7.
+    ys.rows_iq1_s(bytes.from_list(blk), xt, [0.5], [], 1, 0, 1)
+    print(ys)                            # 0.5 * (1.0 / 8 * 3 * -7 * 2 * 256): [-672.0]
 ```
 
 ## Characters
