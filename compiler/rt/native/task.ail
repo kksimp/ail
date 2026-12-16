@@ -132,6 +132,8 @@ T_PAR := 200
 T_BLK := 208
 T_KIDS := 216
 T_SIB := 224
+# `T_SIB` of a child `kids_prune` took off its parent's list (not an address).
+SIB_GONE := 1
 # The race detector's id for the task (race.ail); 0 when it is off.
 T_RACE := 232
 # While the task sleeps in `prog_wait`: the word it sleeps on (0 when it
@@ -370,8 +372,10 @@ fn task_new(id int) int
 ## Take the finished children of `rec` off its `T_KIDS` list, with none of their own
 ## left (a finished child's list is pruned first), and give how many stay. Only the
 ## thread running `rec` adds to its list, and it calls this; a finished child adds to
-## its list no more. A `task_cancel` walking the list meanwhile still reaches every
-## child that stays: a child taken off keeps its `T_SIB`.
+## its list no more. A child taken off gets `T_SIB` 1 (`SIB_GONE`): a `task_cancel`
+## walking the list meanwhile that reaches it starts again from `T_KIDS`, so it still
+## reaches every child that stays. Its old link would keep the siblings started before
+## it alive, and through theirs every task the parent ever started.
 fn kids_prune(rec int) int
     mut kept := 0
     mut last := 0
@@ -390,6 +394,8 @@ fn kids_prune(rec int) int
                 atomic_store(last + T_SIB, kid)
             last = kid
             kept += 1
+        else
+            atomic_store(kid + T_SIB, SIB_GONE)
         kid = next
     if last == 0
         atomic_store(rec + T_KIDS, 0)
@@ -2425,13 +2431,22 @@ fn mutex_unlock(m int, v int) int
     0
 
 ## A group record: the task count, whether `wait_all` reported, the tasks,
-## whether it was cancelled, and its owner (`G_OWNER`).
-fn group_new() int
-    alloc(40, KIND_ENV)
+## whether it was cancelled, its owner (`G_OWNER`), whether its tasks give
+## no results (`G_UNIT`), the room in its task array (`G_CAP`) and the count
+## at which finished tasks are taken out (`G_PRUNE`). `unit` is 1 for a
+## `TaskGroup()`, 0 for a `TaskGroup[T]`.
+fn group_new(unit int) int
+    g := alloc(64, KIND_ENV)
+    store64(g + G_UNIT, unit)
+    store64(g + G_PRUNE, 64)
+    g
 
 ## Who waits for a group's tasks (conc.task.10, ADR 0996): 0 the block that made
 ## it, 1 the `unique` struct whose field holds it, 2 nobody any more (released).
 G_OWNER := 32
+G_UNIT := 40
+G_CAP := 48
+G_PRUNE := 56
 
 ## The group became a field of a `unique` struct: the struct's release waits
 ## for its tasks, not the block that made the group.
@@ -2450,18 +2465,48 @@ fn group_add(g int, rec int)
         if not wait_done_dl(rec, true)
             group_trap(rec)
         return
-    n := load64(g)
-    arr := load64(g + 16)
-    if arr == 0 or n % 8 == 0
-        bigger := alloc(8 * (n + 8), KIND_ENV)
+    mut n := load64(g)
+    if load64(g + G_UNIT) != 0 and n >= load64(g + G_PRUNE)
+        n = group_prune(g, n)
+    cap := load64(g + G_CAP)
+    if n == cap
+        # The array doubles, so a group of n tasks copies O(n) words in all.
+        ncap := if cap == 0 then 8 else 2 * cap
+        arr := load64(g + 16)
+        bigger := alloc(8 * ncap, KIND_ENV)
         for i in 0..n
             store64(bigger + 8 * i, load64(arr + 8 * i))
         task_wb(g + 16)
         store64(g + 16, bigger)
+        store64(g + G_CAP, ncap)
     store64(load64(g + 16) + 8 * n, rec)
     store64(g, n + 1)
     if load64(g + 24) != 0
         task_cancel(rec)
+
+## Take the tasks of the `TaskGroup()` `g` (its first `n`) that ended without
+## a trap or an error out of it, and give the new count. They have nothing
+## left for `wait_all` or the block's end to report, and a group that a server
+## adds each connection to would otherwise keep every finished task and its
+## arguments alive until the group ends (conc.task.8). The tasks left keep
+## their order, so the first failure in add order is still the one reported.
+## Done again once the count has doubled, so the work is O(1) a task.
+fn group_prune(g int, n int) int
+    arr := load64(g + 16)
+    mut j := 0
+    for i in 0..n
+        r := load64(arr + 8 * i)
+        if atomic_load(r + T_STATE) != 2
+            if j != i
+                task_wb(arr + 8 * j)
+                store64(arr + 8 * j, r)
+            j += 1
+    for i in j..n
+        task_wb(arr + 8 * i)
+        store64(arr + 8 * i, 0)
+    store64(g, j)
+    store64(g + G_PRUNE, 2 * j + 64)
+    j
 
 ## `g.wait_all()` on a `TaskGroup[T]`: how many results there are to collect
 ## after `group_wait`: none when a task trapped or failed.
@@ -2660,7 +2705,11 @@ fn task_cancel(rec int)
     mut kid := atomic_load(rec + T_KIDS)
     while kid != 0
         task_cancel(kid)
-        kid = load64(kid + T_SIB)
+        kid = atomic_load(kid + T_SIB)
+        if kid == SIB_GONE
+            # Taken off by `kids_prune` while this walk stood on it: start again.
+            # The tasks already cancelled are cancelled again, which changes nothing.
+            kid = atomic_load(rec + T_KIDS)
 
 ## The running task is about to sleep in `prog_wait` while the word at `a`
 ## holds `v` (`a` 0: it has woken), so the deadlock check can tell a task the
