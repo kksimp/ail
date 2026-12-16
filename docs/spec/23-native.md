@@ -1288,12 +1288,13 @@ fn main()
     print(dot(a, b))
 ```
 
-**native.vec.11** — A loop of native.vec.7 may also call `tanh` and `erf` (type.num.21) on a `float` computed in
-the body. A lane runs the operations of the scalar function (`float_tanh` over `float_expm1`, and `float_erf`, the
-fdlibm functions of the runtime), in the same order and without fused multiply-add, every branch computed and
-picked by a mask, and the two `exp` of `erf` are the lanes of native.vec.7; so every lane has the bits of the
-scalar function. A pass in which a lane has a NaN writes nothing and leaves the vector loops, as for `exp`, and
-the remaining iterations run one at a time. A body with `tanh` or `erf` may not store before it.
+**native.vec.11** — A loop of native.vec.7 may also call `tanh`, `erf` and `ln` (type.num.21) on a `float` computed
+in the body. A lane runs the operations of the scalar function (`float_tanh` over `float_expm1`, `float_erf` and
+`float_ln`, the fdlibm functions of the runtime), in the same order and without fused multiply-add, every branch
+computed and picked by a mask, and the two `exp` of `erf` are the lanes of native.vec.7; so every lane has the bits
+of the scalar function. A pass in which a lane has a NaN writes nothing and leaves the vector loops, as for `exp`, and
+the remaining iterations run one at a time; for `ln` so does a lane whose argument is not a normal positive finite
+number. A body with `tanh`, `erf` or `ln` may not store before it.
 `AIL_OPT_OFF=vexp` keeps such a loop scalar, and on ARM64 it stays scalar always, where the lanes measured slower. *(ADR 1432)*
 
 ```ail rules=native.vec.11
@@ -1304,6 +1305,7 @@ fn main()
     g := [x.to_float() * 0.5 - 2.0 for x in 0..9]
     print(gelu(g))
     print([g[i].tanh() for i in 0..9])
+    print([(1.0 + x.exp()).ln() for x in g])
 ```
 
 **native.vec.12** — A loop of native.vec.4 may also call `max`, `min` and `sqrt` on `float`s computed in the body
@@ -1620,13 +1622,18 @@ fn main()
 **native.jump.1** — In x86-64 code no jump, call or return crosses a 32-byte
 line of the code or ends on one, nor does a comparison together with the
 conditional jump right after it: such an instruction starts on the next
-line, after instructions that do nothing. Lines are counted from the first
+line. The gap before it is not made of instructions that run: it is bytes
+of a redundant `cs` segment prefix (ignored in 64-bit mode, at most five on an
+instruction and never past 15 bytes) put on the instructions just before, back
+to the last call, return, indirect or short jump, so that the code is the same
+size and every other jump stays inside its line; only where those cannot hold
+the gap is it instructions that do nothing. Lines are counted from the first
 byte of the code, which is loaded at a multiple of 64, and each function
 starts on a line. The stubs that report a trap are left as they fall. No
 result changes: processors that decode a jump on a line's edge slowly (Intel,
 2015 to 2019) no longer run a loop slower or faster by where an edit
 elsewhere happened to put it. ARM64 code is not changed.
-`AIL_OPT_OFF=jumpline` turns it off. *(ADR 1096)*
+`AIL_OPT_OFF=jumpline` turns it off. *(ADR 1096, amended 2026-12-16)*
 
 ```ail rules=native.jump.1
 fn count(xs List[int], want int) int

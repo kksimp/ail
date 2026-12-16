@@ -15,7 +15,10 @@
 ## made in rax and rbx) are the same loop over their own blocks, the weights decoded in place by `rq80_weights`. The AVX2
 ## forms (`rt.vec_rq80a`, `_rq84a`, `_rq85a`, `_rq8na`, `_rq8xa`) first write every block's activations as signed words
 ## (even and odd bytes apart) to the scratch, and each block's weights as words to the frame; `vpmaddwd` of even against
-## even and odd against odd, added by `vpaddd` into lanes started at 0, is the same exact `v` for every byte.
+## even and odd against odd, added by `vpaddd` into lanes started at 0, is the same exact `v` for every byte. Q4_0's and
+## Q5_0's (`rq80_ub`) instead keep the activation bytes and take the weights unsigned (0 to 15, 0 to 31) by `vpmaddubsw`
+## from lanes started at `-8 * sum(x)` or `-16 * sum(x)`: exact too, and Q4_0's AVX2 prompt in Ail-LLM (1.5B, 97 tokens,
+## cloud x86) went from 57 to 70 tok/s on 4 threads and 19 to 26 on 1 (Q5_0 56 to 75, 20 to 25).
 use codegen
 
 RQ80_FRAME := 160
@@ -37,6 +40,12 @@ fn rq80_avx2(name str) bool
         or name == "rt.vec_rq8na"
         or name == "rt.vec_rq8xa"
         or name == "rt.vec_rq8xka"
+
+## Whether the AVX2 form of `kind` takes its weights unsigned (Q4_0's nibble, Q5_0's five bits) against the activation
+## bytes by `vpmaddubsw`, the small products summed as words and once (Q5_0: twice) a block made doublewords, from lanes
+## started at `-k * sum(x)` (`rq80_ksum`; `k` 8 or 16): the same exact `v`, about half the multiplies of `vpmaddwd` on words.
+fn rq80_ub(kind int) bool
+    kind == 0 or kind == 7
 
 ## The format of the kernel `name`: 1 Q8_0, 0 Q4_0, 7 Q5_0, 9 IQ4_NL, 10 IQ4_XS, 12 IQ4_XS-K (`rows_iq4_xs_k`).
 fn rq80_kind(name str) int
@@ -64,6 +73,12 @@ fn gen_rq80_kernel(mut a Asm, name str)
         a.mov_mr(at(RSP, 80), RBX)
     if kind != 1
         rq80_consts(mut a, kind)
+    if a2 and rq80_ub(kind)
+        # Words of 1 at the frame's 96 and bytes of `k` at 128 (`rq80_ksum`, `rq80_block`).
+        qmoe_splat(mut a, 6, 281479271743489)
+        a.vmovdqu_mr(1, at(RSP, 96), 6)
+        qmoe_splat(mut a, 6, if kind == 7 then 1157442765409226768 else 578721382704613384)
+        a.vmovdqu_mr(1, at(RSP, 128), 6)
     a.mov_ri(RAX, -9187201950435737472)
     a.vmovq_xr(15, RAX)
     a.vpbroadcastq(15, 15)
@@ -132,15 +147,25 @@ fn rq80_weights(mut a Asm, kind int, a2 bool, k int)
         a.vbroadcasti128_rm(2, at(R10, qs))
         a.vpsrlvd256(2, 2, 7)
         a.vint_rr(1, 1, 219, 2, 2, 4)
+        ub := a2 and rq80_ub(kind)
         if kind == 7
             a.vint_rm(1, 2, 88, 3, 0, at(R10, 2))
             a.vint_rr(1, 2, 0, 3, 3, 12)
             a.vint_rr(1, 1, 219, 3, 3, 13)
             a.vint_rr(1, 1, 116, 3, 3, 13)
-            a.vint_rr(1, 1, 223, 3, 3, 14)
-            a.vint_rr(1, 1, 248, 2, 2, 3)
-        else
+            if ub
+                # The nibble plus 16 where the fifth bit is set (`vpand`, `vpaddb`): 0 to 31.
+                a.vint_rr(1, 1, 219, 3, 3, 14)
+                a.vint_rr(1, 1, 252, 2, 2, 3)
+            else
+                a.vint_rr(1, 1, 223, 3, 3, 14)
+                a.vint_rr(1, 1, 248, 2, 2, 3)
+        elif not ub
             a.vint_rr(1, 2, 0, 2, 12, 2)
+        if ub
+            # Unsigned bytes at the frame's first 32 for `vpmaddubsw`.
+            a.vmovdqu_mr(1, at(RSP, 0), 2)
+            return
     if a2
         # Signed words: the even bytes at 96 (`vpsllw` 8, `vpsraw` 8), the odd ones at 128 (`vpsraw` 8).
         a.vpsllw_i(1, 3, 2, 8)
@@ -191,6 +216,30 @@ fn rq80_wide(mut a Asm, tw int)
     a.alu_ri("sub", RAX, 1)
     a.jcc(CC_NE, top)
 
+## The unsigned AVX2 forms' `-k * sum(x)` of every block and chunk of tokens into the scratch (`4 * tw` bytes a block):
+## `vpmaddubsw` of `k` bytes against the activations (a word at most `16 * 256 * 8` in size, exact), made doublewords by
+## `vpmaddwd` of ones and negated; rdi = blk.
+fn rq80_ksum(mut a Asm, l int, nch int, tw int)
+    a.mov_rm(RSI, at(RDI, 24))
+    a.mov_rm(R9, at(RDI, 88))
+    a.mov_rm(RAX, at(RSP, 32))
+    a.vmovdqu_rm(l, 2, at(RSP, 128))
+    top := a.label()
+    a.bind(top)
+    for c in 0..nch
+        a.vpxor(l, 3, 3, 3)
+        for m in 0..8
+            a.vpmaddubsw_m(l, 6, 2, rq80_x(RSI, m, tw, c))
+            a.vpaddw(l, 3, 3, 6)
+        a.vpmaddwd_m(l, 3, 3, at(RSP, 96))
+        a.vpxor(l, 6, 6, 6)
+        a.vpsubd(l, 3, 6, 3)
+        a.vmovdqu_mr(l, at(R9, 32 * c), 3)
+    a.alu_ri("add", RSI, 32 * tw)
+    a.alu_ri("add", R9, 4 * tw)
+    a.alu_ri("sub", RAX, 1)
+    a.jcc(CC_NE, top)
+
 ## Kind 12's fold once a super-block: `acc = acc + sx * (d * sumi)` for the `tw` tokens, four a ymm of doubles, `sumi` in
 ## ymm13 and ymm14, `d` the super-block's half at r10.
 fn rxsk_fold(mut a Asm, l int, nq int)
@@ -223,7 +272,9 @@ fn rq80_fold(mut a Asm, l int, nq int)
 ## The kernel for `tw` lanes: `l` 0 (xmm, 4 tokens) or 1 (ymm), `nch` chunks of 8 tokens (1 or 2); ends in `ret`.
 fn rq80_body(mut a Asm, kind int, a2 bool, l int, nch int, tw int)
     nq := tw / 4
-    if a2
+    if a2 and rq80_ub(kind)
+        rq80_ksum(mut a, l, nch, tw)
+    elif a2
         rq80_wide(mut a, tw)
     else
         rq80_neg(mut a, l, nch, tw)
@@ -292,7 +343,28 @@ fn rq80_block(mut a Asm, kind int, a2 bool, l int, nch int, tw int, k int)
     half := a.label()
     scaled := a.label()
     rq80_weights(mut a, kind, a2, k)
-    if a2
+    ub := a2 and rq80_ub(kind)
+    if ub
+        # Four unsigned weights at a time against each token's four activation bytes by `vpmaddubsw` (ymm6), the words
+        # added in ymm3 and ymm15 (at most `15 * 128 * 2 * 8` or `31 * 128 * 2 * 4`: exact), made doublewords by
+        # `vpmaddwd` of ones and added to the lanes started at `-k * sum(x)`.
+        for c in 0..nch
+            a.vmovdqu_rm(l, c, at(R9, 32 * c))
+            a.vpxor(l, [3, 15][c], [3, 15][c], [3, 15][c])
+        for m in 0..8
+            a.vpbroadcastd_m(l, 2, at(RSP, 4 * m))
+            for c in 0..nch
+                w := [3, 15][c]
+                a.vpmaddubsw_m(l, 6, 2, rq80_x(RSI, m, tw, c))
+                a.vpaddw(l, w, w, 6)
+            if m == 7 or (kind == 7 and m == 3)
+                for c in 0..nch
+                    w := [3, 15][c]
+                    a.vpmaddwd_m(l, w, w, at(RSP, 96))
+                    a.vpaddd(l, c, c, w)
+                    if m == 3
+                        a.vpxor(l, w, w, w)
+    elif a2
         # The words of group `m`: even weights against even activations and odd against odd, by `vpmaddwd` (ymm15 and
         # ymm6 the products), into lanes started at 0.
         for c in 0..nch
@@ -355,4 +427,4 @@ fn rq80_block(mut a Asm, kind int, a2 bool, l int, nch int, tw int, k int)
     a.alu_ri("add", RSI, 32 * tw)
     a.alu_ri("add", RDX, 8 * tw)
     a.alu_ri("add", RCX, 8 * tw)
-    a.alu_ri("add", R9, if a2 then 64 * tw else 4 * tw)
+    a.alu_ri("add", R9, if a2 and not ub then 64 * tw else 4 * tw)

@@ -137,6 +137,14 @@ fn gc_mark_in(c int, w int)
         if kind != 0 and h.bit_and(256) == 0
             store64(bs, h.bit_or(256))
             if kind != KIND_STR and kind != KIND_BYTES and kind != KIND_ATOMIC
+                # A helper of a parallel mark (`GC_REQ` 2, not a low-pause
+                # mark) hands a long object to the others in pieces (gc_par.ail).
+                if h >= GCP_LONG_HD
+                    and kind != KIND_LIST
+                    and c != gc_stack()
+                    and load64(global(GC_REQ)) == 2
+                    gc_par_cut(c, bs + 8, bs + 8 + h.shr(16) / 8 * 8)
+                    return
                 mut top := load64(c + 16)
                 if top >= load64(c + 8)
                     # A helper's stack hands half to the shared one; the
@@ -157,19 +165,27 @@ fn gc_scan_range(from int, to int)
 
 ## Mark what the words from `from` to `to` point at, onto mark stack `c`.
 fn gc_scan_in(c int, from int, to int)
-    gc_mark_loop(c, from, to, false)
+    gc_mark_loop(c, from, to, GCM_SCAN)
 
 ## Scan the queued objects until none is left (the collector alone).
 fn gc_drain()
-    gc_mark_loop(gc_stack(), 0, 0, true)
+    gc_mark_loop(gc_stack(), 0, 0, GCM_ALONE)
 
 ## The same for a helper's mark stack `c` (gc_par.ail): it hands half of a
 ## long stack to the shared one while that is empty, so idle helpers get work.
 fn gc_drain_in(c int)
-    gc_mark_loop(c, 0, 0, true)
+    gc_mark_loop(c, 0, 0, GCM_HELP)
+
+## What `gc_mark_loop` does after its range: return (`GCM_SCAN`), or pop the
+## queued objects and scan each until the stack is empty, as the collector
+## alone (`GCM_ALONE`) or as a helper of a parallel mark (`GCM_HELP`), which
+## hands work to the others (gc_par.ail).
+GCM_SCAN := 0
+GCM_ALONE := 1
+GCM_HELP := 2
 
 ## The marking loop (#1974): scan the words from `from` to `to`, then, with
-## `drain`, pop the queued objects and scan each until the stack is empty.
+## `mode` not `GCM_SCAN`, pop the queued objects and scan each until the stack is empty.
 ## One loop for both, with the state block's words read once, so an object
 ## costs no call. Most words are not heap addresses (integers, characters,
 ## small values), so the range test comes first. A word into a page of small
@@ -178,7 +194,7 @@ fn gc_drain_in(c int)
 ## pages go to `gc_mark_in`. Two threads may mark one object at once
 ## (parallel marking): both set the same bit and both scan it, which is only
 ## work done twice.
-fn gc_mark_loop(c int, from int, to int, drain bool)
+fn gc_mark_loop(c int, from int, to int, mode int)
     h := heap_state()
     g := h + 8 * H_MARKS
     base := load64(h + 8 * H_BASE)
@@ -222,11 +238,11 @@ fn gc_mark_loop(c int, from int, to int, drain bool)
                                     store64(c + 16, n + 1)
                 else
                     gc_mark_in(c, w)
-        if not drain
+        if mode == GCM_SCAN
             return
         mut n := load64(c + 16)
-        # A helper hands half of a long stack to the empty shared one.
-        if n >= GCP_SHARE and atomic_load(g + 16) == 0
+        # A helper hands half of its stack to the empty shared one.
+        if mode == GCM_HELP and n >= GCP_SHARE and atomic_load(g + 16) == 0
             gc_par_spill(c)
             n = load64(c + 16)
         if n == 0
@@ -256,6 +272,9 @@ fn gc_mark_loop(c int, from int, to int, drain bool)
                         end = p + 8 * load64(bs + 8) * (kind - KIND_FDATA)
                     else
                         end = p
+                    # A helper hands pieces of a long list to the others (gc_par.ail).
+                    if mode == GCM_HELP and end - p > 2 * GCP_CHUNK
+                        end = gc_par_split(p, end)
 
 ## `x / PAGE` for `0 <= x < 2^37` (the heap is at most 16 GiB) as
 ## `(x.shr(6) * PAGE_RECIP).shr(38)`: PAGE is 64 * 265 and this is
@@ -574,8 +593,8 @@ fn gc_verify_chains()
             mut t := load64(pt + 8 * pi)
             mut pb := base + pi * PAGE
             csz := class_size(idx)
-            if idx > 36 and idx <= 39
-                # A mid-size span (classes 37-39; the leaf classes above LEAF are small blocks in a tag-6 page): the entry is on its first page.
+            if idx > 36 and idx <= LEAF
+                # A mid-size span (classes 37-40; the leaf classes above LEAF are small blocks in a tag-6 page): the entry is on its first page.
                 f := if t.bit_and(255) == 5 then t.shr(8) else pi
                 t = load64(pt + 8 * f)
                 pb = base + f * PAGE

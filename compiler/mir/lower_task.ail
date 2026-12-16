@@ -76,6 +76,9 @@ pub struct TaskState
     ## While lowering a chunk function: no loop inside it goes parallel again,
     ## and `+=` on these names also tracks the running sum's extremes.
     in_chunk bool
+    ## While the copy of a region's body for a run on one thread is lowered: no loop the compiler chose inside
+    ## it makes a region, so the nest keeps the shape the loop passes (interchange, lanes) match (conc.par.9).
+    serial bool
     ## While a chunk function is built, its `par for`'s enclosing function.
     owner str
     accs Set[str]
@@ -119,6 +122,7 @@ pub fn new_task_state() TaskState
         rets: {},
         fails: Set[str](),
         in_chunk: false,
+        serial: false,
         owner: "",
         accs: Set[str](),
         exits: [],
@@ -594,6 +598,9 @@ fn Lower.lower_par_for(
     pos ast.Pos,
     auto bool,
 )
+    if auto and tk.serial
+        lower_for(var, iter, body, false, pos)
+        return
     if auto and self.lower_split(var, iter, body, pos)
         return
     plan := self.par_plan(var, iter, body, pos) else
@@ -736,7 +743,27 @@ fn Lower.lower_par_for(
     seal(seq)
     # The loop in order first: it finds the element type of a built list (conc.par.16).
     cur = seq
-    lower_for(var, seq_iter, body, false, pos)
+    if auto and plan.open and loops.len() == 0
+        # With one thread (or a deterministic run) no region is worth starting: that copy of the body has
+        # none, so a nest inside is the one the loop passes match (conc.par.9).
+        one := new_block()
+        many := new_block()
+        both := new_block()
+        branch(call("rt.par_serial", [], Ty.Bool), one, [], many, [])
+        seal(one)
+        seal(many)
+        cur = one
+        tk.serial = true
+        lower_for(var, seq_iter, body, false, pos)
+        tk.serial = false
+        jump(both, [])
+        cur = many
+        lower_for(var, seq_iter, body, false, pos)
+        jump(both, [])
+        seal(both)
+        cur = both
+    else
+        lower_for(var, seq_iter, body, false, pos)
     if learn
         tkey := lookup(t0) else return
         call(

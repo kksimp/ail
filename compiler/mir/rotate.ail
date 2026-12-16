@@ -1,0 +1,59 @@
+## Logical shifts and rotations (#2428). `int` has only the arithmetic `shr`, so code that wants a
+## logical shift writes `x.shr(k).bit_and(2^(64 - k) - 1)` and a rotation adds `.bit_or(x.shl(64 - k))`:
+## SHA-512 and SHA-256 do six of these a round, and each was a shift, a 64-bit mask load, an `and`, a
+## second shift and an `or`. This pass finds the two shapes, with a constant `k` from 1 to 63, and
+## writes `lsr` (x86-64 `shr`, arm64 `lsr`) and `ror` (x86-64 `ror`, arm64 `ror`): the same bits, one
+## instruction each. The masked shift and the other shift die unless something else reads them.
+
+pub fn rotate_shifts(mut g Func)
+    mut defs := defs_of(g)
+    mut changed := false
+    # Logical shifts first, so a rotation sees its `lsr`.
+    for pass in 0..2
+        for b in 0..g.blocks.len()
+            for k in 0..g.blocks[b].insts.len()
+                i := g.blocks[b].insts[k]
+                if i.dst < 0 or i.argc() != 2
+                    continue
+                if pass == 0 and i.op == "band"
+                    if r := as_lsr(g, defs, i, 0)
+                        g.blocks[b].insts[k] = r
+                        changed = true
+                    elif r := as_lsr(g, defs, i, 1)
+                        g.blocks[b].insts[k] = r
+                        changed = true
+                elif pass == 1 and (i.op == "bor" or i.op == "bxor")
+                    if r := as_ror(g, defs, i, 0)
+                        g.blocks[b].insts[k] = r
+                        changed = true
+                    elif r := as_ror(g, defs, i, 1)
+                        g.blocks[b].insts[k] = r
+                        changed = true
+        if pass == 0 and changed
+            defs = defs_of(g)
+    if changed
+        simplify_in(mut g)
+
+## `band(shr(x, k), 2^(64 - k) - 1)` with the shift as operand `s`: `lsr(x, k)`.
+fn as_lsr(g Func, defs List[Def], i Inst, s int) Inst?
+    m := const_of(g, defs, i.arg(1 - s))?
+    sh := inst_of(g, defs, i.arg(s))?
+    if sh.op != "shr" or sh.argc() != 2
+        return none
+    k := const_of(g, defs, sh.arg(1))?
+    if k < 1 or k > 63 or m != (9223372036854775807).shr(k - 1)
+        return none
+    inst(i.dst, "lsr", [sh.arg(0), sh.arg(1)])
+
+## `bor(lsr(x, k), shl(x, 64 - k))` (or `bxor`: the bits don't overlap) with the `lsr` as operand `s`:
+## `ror(x, k)`.
+fn as_ror(g Func, defs List[Def], i Inst, s int) Inst?
+    lo := inst_of(g, defs, i.arg(s))?
+    hi := inst_of(g, defs, i.arg(1 - s))?
+    if lo.op != "lsr" or hi.op != "shl" or hi.argc() != 2 or hi.arg(0) != lo.arg(0)
+        return none
+    k := const_of(g, defs, lo.arg(1))?
+    k2 := const_of(g, defs, hi.arg(1))?
+    if k2 != 64 - k
+        return none
+    inst(i.dst, "ror", [lo.arg(0), lo.arg(1)])

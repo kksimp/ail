@@ -1160,6 +1160,11 @@ fn Gen.gen_inst(mut self, i mir.Inst)
             self.a.umulh(d, self.gpr(i.arg(0), S0), self.gpr(i.arg(1), S1))
             self.put_gpr(i.dst, d)
         "shl" | "shr" => self.shift(i)
+        "lsr" | "ror" =>
+            # A logical shift or rotation by a constant (mir/rotate.ail).
+            d := self.out_gpr(i.dst, S1)
+            self.a.shift_ri(i.op, d, self.gpr(i.arg(0), S0), self.imm(i.arg(1)) else 0)
+            self.put_gpr(i.dst, d)
         "neg" =>
             r := self.gpr(i.arg(0), S0)
             d := self.out_checked(i.dst, i)
@@ -1236,7 +1241,7 @@ fn Gen.gen_inst(mut self, i mir.Inst)
         "vsplat" | "vpack" | "vlane" | "vhadd" => vec_inst(i)
         "viadd" | "visub" | "vand" | "vor" | "vxor" | "vsign" => vec_inst(i)
         "vfma" => vec_inst(i)
-        "vfcmp" | "vround" | "vshl" | "vsqrt" => vec_inst(i)
+        "vfcmp" | "vround" | "vshl" | "vshr" | "vsqrt" => vec_inst(i)
         "lload" | "lstore" | "lmovi" | "ltbl" | "lshl" | "lshr" | "lashr" | "ladd" | "lsatadd" | "lalu" => lane_inst(i)
         "lpack" | "lext" | "lwiden" | "lmaddubs" | "lmaddwd" | "ldot4" | "lhsum" | "lhsum4" => self.lane_wide_inst(i)
         "ldx" => self.indexed_load(i)
@@ -1836,6 +1841,8 @@ fn Gen.prim(mut self, i mir.Inst)
             self.put_gpr(i.dst, d)
         # Threads and atomics (ADRs 0599, 0600): ARMv8.1 LSE read-modify-write
         # operations, `ldar`/`stlr`, all sequentially consistent.
+        # `prefetch(a)`: a hint that the line at `a` is wanted soon; never faults (`prfm pldl1keep`).
+        "prefetch" => self.a.lprfm(self.gpr(i.arg(0), S0), 0, 0)
         "atomic_load" =>
             d := self.out_gpr(i.dst, S1)
             self.a.ldar(d, self.gpr(i.arg(0), S0))
