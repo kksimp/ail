@@ -640,6 +640,38 @@ fn str_lines(s str) List[int]
         list_push(out, str_to_obj(str_sub(p, last, n)))
     out
 
+## The two steps of `for line in s.lines()` (lower_charwalk.ail): the offset
+## of the `\n` that ends the line starting at `from`, or the length when no
+## `\n` follows. Eight bytes are tested at a time, as in `str_split1`.
+fn str_line_end(s str, from int) int
+    p := str_addr(s)
+    n := load64(p)
+    d := p + 16
+    mut i := from
+    while i + 8 <= n
+        x := load64(d + i).bit_xor(723401728380766730)
+        y := x.bit_and(9187201950435737471) + 9187201950435737471
+        t := y.bit_or(x).bit_xor(-1).bit_and(-9187201950435737472)
+        if t != 0
+            return i + t.trailing_zeros().shr(3)
+        i += 8
+    # The last bytes one at a time: a word read from an offset off the word
+    # grid could reach past the string's block.
+    while i < n
+        if load8(d + i) == 10
+            return i
+        i += 1
+    n
+
+## The line from `from` up to `end`, without a `\r` before its `\n`
+## (type.str.7): a last line with no `\n` keeps its `\r`, as `str_lines`.
+fn str_line_at(s str, from int, end int) str
+    p := str_addr(s)
+    mut e := end
+    if e < load64(p) and e > from and load8(p + 15 + e) == 13
+        e -= 1
+    str_sub(p, from, e)
+
 ## `s.chars()`: the scalar values (type.str.7).
 fn str_chars(s str) List[int]
     p := str_addr(s)
