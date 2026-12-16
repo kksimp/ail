@@ -1,0 +1,85 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## A `List[f32]` holds four bytes an element, the single of each value (ADR 1592).
+## The code generators load an element with one widening conversion and store it
+## with one narrowing conversion, exact both ways since an `f32` value is a
+## `float` that a single holds. The functions here are the slow push, and the
+## widened copy for the operations written against 8-byte `float` words (sort,
+## min, max, ordering, `contains`, `index_of`, the dot kernels), which then give
+## the same results they gave when the elements were doubles.
+
+## `xs.push(x)` onto a full `List[f32]`: the slow path of the inlined push.
+fn list_pushs(xs List[int], x float)
+    p := list_addr(xs)
+    n := load64(p)
+    if n == load64(p + 8)
+        list_grow(p, 4)
+    storef32(load64(p + 16) + 4 * n, x)
+    store64(p, n + 1)
+
+## The elements `a..b` of the `List[f32]` `xs` as a `List[float]`: each single
+## widened to the bits of its double.
+fn list_f32_widen_r(xs List[int], a int, b int) List[int]
+    n := b - a
+    out := list_news(n)
+    q := list_addr(out)
+    s := load64(list_addr(xs) + 16) + 4 * a
+    d := load64(q + 16)
+    for i in 0..n
+        storef(d + 8 * i, loadf32(s + 4 * i))
+    store64(q, n)
+    out
+
+## The whole `List[f32]` `xs` as a `List[float]`.
+fn list_f32_widen(xs List[int]) List[int]
+    list_f32_widen_r(xs, 0, load64(list_addr(xs)))
+
+## A `List[float]` of `f32` values as a `List[f32]`.
+fn list_f32_narrow(wide List[int]) List[int]
+    p := list_addr(wide)
+    n := load64(p)
+    out := list_alloc(n, 4)
+    q := list_addr(out)
+    s := load64(p + 16)
+    d := load64(q + 16)
+    for i in 0..n
+        storef32(d + 4 * i, loadf(s + 8 * i))
+    store64(q, n)
+    out
+
+## Writes the doubles of `wide` back into the singles of `xs`, as many as `xs` has.
+fn list_f32_narrow_into(xs List[int], wide List[int])
+    p := list_addr(xs)
+    d := load64(p + 16)
+    s := load64(list_addr(wide) + 16)
+    for i in 0..load64(p)
+        storef32(d + 4 * i, loadf(s + 8 * i))
+
+## `xs.insert(i, x)` on a `List[f32]`; the index is checked.
+fn list_f32_insert(xs List[int], i int, x float)
+    list_insert(xs, i, 0, 4)
+    storef32(load64(list_addr(xs) + 16) + 4 * i, x)
+
+## `xs[xo..xo + n].dot(ys[yo..yo + n])` of two `List[f32]` windows: the windows widened, then `list_dot`, so the
+## products and their order are those of the doubles (type.coll.36).
+fn list_f32_dot(xs List[int], xo int, ys List[int], yo int, n int) float
+    list_dot(list_f32_widen_r(xs, xo, xo + n), 0, list_f32_widen_r(ys, yo, yo + n), 0, n)
+
+## `dot_rows` of `List[f32]` windows (type.coll.38): `list_dot_rows` of the widened windows (its count checks
+## and trap), the sums rounded to `f32`, as a `List[f32]`.
+fn list_f32_dot_rows(
+    xs List[int],
+    xo int,
+    xn int,
+    ys List[int],
+    yo int,
+    yn int,
+    stride int,
+    n int,
+    head str,
+    tail str,
+) List[int]
+    a := list_f32_widen_r(xs, xo, xo + xn)
+    m := list_f32_widen_r(ys, yo, yo + yn)
+    list_f32_narrow(list_dot_rows(a, 0, xn, m, 0, yn, stride, n, 1, head, tail))

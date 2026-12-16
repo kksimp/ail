@@ -56,7 +56,53 @@ fn vec_fold_f32(blk int)
         zc += load64(blk + 48)
         out += load64(blk + 88)
 
+## A `List[f32]` holds singles (ADR 1592): the three factor lists are read widened, and the sums are made in a list
+## of doubles and then added to `ys` as singles (each already an `f32` value).
 fn rows_u4i8_f32(
+    ys List[float],
+    w str,
+    wo int,
+    sc str,
+    so int,
+    bi str,
+    bo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    xs List[float],
+    rbg int,
+    span int,
+)
+    wide := List[float]()
+    rows_u4i8_f32_wide(
+        wide,
+        w,
+        wo,
+        sc,
+        so,
+        bi,
+        bo,
+        xt,
+        rows_f32_widened(sx),
+        rows_f32_widened(cx),
+        rows_f32_widened(xs),
+        rbg,
+        span,
+    )
+    out := list_at(list_addr(ys))
+    for x in wide
+        list_pushs(out, x)
+
+## The singles of a `List[f32]` as a list of doubles.
+fn rows_f32_widened(xs List[float]) List[float]
+    p := list_addr(xs)
+    d := load64(p + 16)
+    mut out := List[float]()
+    for i in 0..load64(p)
+        out.push(loadf32(d + 4 * i))
+    out
+
+fn rows_u4i8_f32_wide(
     ys List[float],
     w str,
     wo int,

@@ -1344,3 +1344,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1565](1565-format-spec-g.md) | Format specification `g`: `.N` significant digits, fixed or exponent form, exponent written as `e` writes it (`e6`, not `e+06`) *(delegated)* | Accepted | 2026-12-12 |
 | [1576](1576-os-memory.md) | `os.memory()`: the machine's physical memory in bytes *(delegated)* | Accepted | 2026-12-13 |
 | [1577](1577-short-mac-final-gate.md) | The Mac runs a short final gate (`mac-gate.sh --final`, `tools/gate/mac-final.txt`) after the full suites are green on the same head on Linux and Windows; tags still run the full Mac gate *(designer)* | Accepted | 2026-12-13 |
+| [1592](1592-list-f32-four-bytes.md) | Native `List[f32]` holds four bytes per element: loads widen, stores narrow, word-reading operations read a widened copy (#2644) *(delegated; number provisional)* | Accepted | 2026-12-13 |
+| [1593](1593-f32-list-lanes.md) | Loops over `List[f32]` in lanes: single-precision lanes when every operation is an `f32` one, else doubles loaded widened and stored narrowed (native.vec.14, #2644) *(delegated; number provisional)* | Accepted | 2026-12-13 |

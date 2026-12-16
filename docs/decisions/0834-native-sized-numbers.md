@@ -79,3 +79,4 @@ element is the rounded `float` in its 8-byte slot, so storage, equality,
 `rt.out_list_deep` for lists). `List[f32].sum()` adds in `f32` one element
 after another (`rt.list_sum_f32`), as the interpreter does. Sized lists, `Opt`
 and map keys (4b) follow.
+Since [ADR 1592](1592-list-f32-four-bytes.md) a `List[f32]` element is four bytes, the single of its value.
