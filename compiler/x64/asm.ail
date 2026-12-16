@@ -61,6 +61,19 @@ pub struct Fixup
     pub sym str
     pub tail int
 
+## What `keep_in_window` knows of the instructions since the last call, return, indirect jump or short jump (the
+## region, where it can put a redundant prefix on an earlier instruction instead of a `nop` before a jump): where each
+## instruction that `rex` began starts, and how many prefix bytes it has been given; the start and end of each jump
+## placed; the labels bound; and where the region starts in each of those lists.
+pub struct PadRegion
+    pub bounds List[int]
+    pub bused List[int]
+    pub jumps List[int]
+    pub bound List[int]
+    pub bfrom int
+    pub jfrom int
+    pub lfrom int
+
 pub struct Asm
     pub code List[u8]
     pub labels List[int]
@@ -84,6 +97,7 @@ pub struct Asm
     ## When true, the kernel is the `_a2` form for x86-64 CPUs where the VNNI kernels do not run (kksimp/ail#2370):
     ## `dpbusd_k` and `dpbusd_kr` assemble each `vpdpbusd` as `vpmaddubsw`, `vpmaddwd` and `vpaddd`.
     pub novnni bool
+    pub rg PadRegion
 
 ## The bytes of a line of code for `Asm.window`: processors of 2015 to 2019
 ## decode a jump that crosses or ends on a 32-byte line many times slower
@@ -105,6 +119,7 @@ pub fn new_asm() Asm
         st_reg: -1,
         evex: false,
         novnni: false,
+        rg: PadRegion(bounds: [], bused: [], jumps: [], bound: [], bfrom: 0, jfrom: 0, lfrom: 0),
     )
 
 ## The instruction emitted since `start` sets the flags a jump may read.
@@ -157,26 +172,179 @@ fn Asm.nops(mut self, n int)
                 self.u32(0)
         left -= k
 
-## Move the instructions from `start` to the end past the next line when
-## they cross one or end on one, filling with `nops` (native.jump.1).
+## The prefix that lengthens an instruction and does nothing in 64-bit mode (a `cs` segment override), as the
+## assembler's own branch alignment uses.
+PAD_PREFIX := 46
+
+## The most `PAD_PREFIX` bytes one instruction takes: five, as the GNU assembler's own branch alignment does.
+PAD_MAX := 5
+
+## How many instructions before a jump may be given prefixes: five each fill the longest pad in seven.
+PAD_SPAN := 8
+
+## Whether a jump from `s` to `e` keeps the rule of `keep_in_window`.
+fn in_line(s int, e int, window int) bool
+    s % window == 0 or (s / window == (e - 1) / window and e % window != 0)
+
+## An instruction starts here, where `pad_with_prefixes` may put prefix bytes.
+fn Asm.note_start(mut self)
+    self.rg.bounds.push(self.code.len())
+    self.rg.bused.push(0)
+
+## The region ends here: nothing before it is lengthened for a later jump.
+fn Asm.barrier(mut self)
+    self.rg.bfrom = self.rg.bounds.len()
+    self.rg.jfrom = self.rg.jumps.len()
+    self.rg.lfrom = self.rg.bound.len()
+
+## Whether `at` is inside a jump placed in the region (with the comparison it is joined to), after its first
+## instruction, which may take prefixes: the pair then stays in one line, a check `pad_with_prefixes` makes.
+fn Asm.inside_jump(self, at int) bool
+    mut k := self.rg.jumps.len() - 2
+    while k >= self.rg.jfrom and self.rg.jumps[k + 1] > at
+        if self.rg.jumps[k] < at
+            return true
+        k -= 2
+    false
+
+## Fill `pad` bytes before `start` with `PAD_PREFIX` bytes on the instructions of the region, so that no instruction
+## that runs is a `nop` (native.jump.1). The jumps placed since, which move with them, must keep the rule. False, with
+## nothing changed, when the instructions cannot hold the bytes or a jump would break the rule.
+fn Asm.pad_with_prefixes(mut self, start int, pad int) bool
+    mut top := self.rg.bounds.len()
+    while top > self.rg.bfrom and self.rg.bounds[top - 1] >= start
+        top -= 1
+    lo := (top - PAD_SPAN).max(self.rg.bfrom)
+    n := top - lo
+    if n <= 0
+        return false
+    mut room := [0 for _ in 0..n]
+    for k in 0..n
+        b := self.rg.bounds[lo + k]
+        next := if k + 1 < n then self.rg.bounds[lo + k + 1] else start
+        if not self.inside_jump(b) and next > b
+            room[k] = (15 - (next - b)).min(PAD_MAX - self.rg.bused[lo + k]).max(0)
+    mut take := [0 for _ in 0..n]
+    mut left := pad
+    mut k := n - 1
+    while k >= 0 and left > 0
+        take[k] = room[k].min(left)
+        left -= take[k]
+        k -= 1
+    if left > 0
+        return false
+    mut first := 0
+    while take[first] == 0
+        first += 1
+    from := self.rg.bounds[lo + first]
+    # The bytes put in before `at`.
+    mut shifts := [0 for _ in 0..n + 1]
+    for j in 0..n
+        shifts[j + 1] = shifts[j] + take[j]
+    mut j := self.rg.jumps.len() - 2
+    while j >= self.rg.jfrom and self.rg.jumps[j] >= from
+        mut c := 0
+        while c < n and self.rg.bounds[lo + c] < self.rg.jumps[j]
+            c += 1
+        mut c1 := c
+        while c1 < n and self.rg.bounds[lo + c1] == self.rg.jumps[j]
+            c1 += 1
+        if not in_line(self.rg.jumps[j] + shifts[c], self.rg.jumps[j + 1] + shifts[c1], self.window)
+            return false
+        j -= 2
+    end := self.code.len()
+    mut tail := List[u8]()
+    for q in from..end
+        tail.push(self.code[q])
+    for _ in from..end
+        self.code.pop()
+    mut at := from
+    mut c := first
+    for b in tail
+        while c < n and self.rg.bounds[lo + c] == at
+            for _ in 0..take[c]
+                self.code.push(PAD_PREFIX.to_u8())
+            c += 1
+        self.code.push(b)
+        at += 1
+    # Everything placed at or after `from` moves by the prefixes before it.
+    mut f := self.fixups.len() - 1
+    while f >= 0 and self.fixups[f].at >= from
+        mut c2 := 0
+        while c2 < n and self.rg.bounds[lo + c2] <= self.fixups[f].at
+            c2 += 1
+        self.fixups[f].at = self.fixups[f].at + shifts[c2]
+        f -= 1
+    mut l := self.rg.bound.len() - 1
+    while l >= self.rg.lfrom and self.labels[self.rg.bound[l]] >= from
+        mut c3 := 0
+        while c3 < n and self.rg.bounds[lo + c3] < self.labels[self.rg.bound[l]]
+            c3 += 1
+        id := self.rg.bound[l]
+        self.labels[id] = self.labels[id] + shifts[c3]
+        l -= 1
+    mut jj := self.rg.jumps.len() - 2
+    while jj >= self.rg.jfrom and self.rg.jumps[jj] >= from
+        mut c4 := 0
+        while c4 < n and self.rg.bounds[lo + c4] < self.rg.jumps[jj]
+            c4 += 1
+        mut c6 := c4
+        while c6 < n and self.rg.bounds[lo + c6] == self.rg.jumps[jj]
+            c6 += 1
+        self.rg.jumps[jj + 1] = self.rg.jumps[jj + 1] + shifts[c6]
+        self.rg.jumps[jj] = self.rg.jumps[jj] + shifts[c4]
+        jj -= 2
+    mut q := self.rg.bounds.len() - 1
+    while q >= lo + first
+        mut c5 := 0
+        # An instruction starts where it did, before its own prefixes.
+        while c5 < n and lo + c5 < q
+            c5 += 1
+        self.rg.bounds[q] = self.rg.bounds[q] + shifts[c5]
+        if q < top
+            self.rg.bused[q] = self.rg.bused[q] + take[q - lo]
+        q -= 1
+    true
+
+## A jump, call or return was placed: what came before it is not lengthened for a later one.
 fn Asm.keep_in_window(mut self, start int)
+    self.keep_jump(start)
+    self.barrier()
+
+## Move the instructions from `start` to the end past the next line when they cross one or end on one, filling with
+## prefixes on the instructions before them, or `nops` where those cannot hold the fill (native.jump.1). A jump that
+## is placed this way stays in the region, so that a later one can move it.
+fn Asm.keep_jump(mut self, start int)
+    end := self.code.len()
+    size := end - start
+    self.place_in_window(start)
+    self.rg.jumps.push(self.code.len() - size)
+    self.rg.jumps.push(self.code.len())
+
+fn Asm.place_in_window(mut self, start int)
     end := self.code.len()
     if self.window == 0 or start % self.window == 0
         return
     if start / self.window == (end - 1) / self.window and end % self.window != 0
+        return
+    pad := self.window - start % self.window
+    if self.pad_with_prefixes(start, pad)
         return
     mut tail := List[u8]()
     for k in start..end
         tail.push(self.code[k])
     for _ in start..end
         self.code.pop()
-    pad := self.window - start % self.window
     self.nops(pad)
     self.code.extend(tail)
     mut k := self.fixups.len() - 1
     while k >= 0 and self.fixups[k].at >= start
         self.fixups[k].at = self.fixups[k].at + pad
         k -= 1
+    mut q := self.rg.bounds.len() - 1
+    while q >= self.rg.bfrom and self.rg.bounds[q] >= start
+        self.rg.bounds[q] = self.rg.bounds[q] + pad
+        q -= 1
 
 fn Asm.byte(mut self, b int)
     self.code.push(b.bit_and(255).to_u8())
@@ -202,6 +370,7 @@ fn Asm.label(mut self) int
 
 fn Asm.bind(mut self, l int)
     self.labels[l] = self.code.len()
+    self.rg.bound.push(l)
     self.fuse_end = -1
     self.st_end = -1
 
@@ -214,6 +383,7 @@ fn low(r int) int
 ## REX prefix: `w` 64-bit operand, `r` the ModRM reg field, `x` the SIB
 ## index, `b` the ModRM rm or SIB base; `force` for byte registers 4-7.
 fn Asm.rex(mut self, w int, r int, x int, b int, force bool)
+    self.note_start()
     v := 64 + w * 8 + ext(r) * 4 + ext(x) * 2 + ext(b)
     if v != 64 or force
         self.byte(v)
@@ -597,7 +767,7 @@ pub fn Asm.jmp(mut self, l int)
         return
     self.byte(233)
     self.rel_label(l)
-    self.keep_in_window(start)
+    self.keep_jump(start)
 
 pub fn Asm.jcc(mut self, cc int, l int)
     start := if self.fuse_end == self.code.len() then self.fuse else self.code.len()
@@ -610,7 +780,7 @@ pub fn Asm.jcc(mut self, cc int, l int)
     self.byte(15)
     self.byte(128 + cc)
     self.rel_label(l)
-    self.keep_in_window(start)
+    self.keep_jump(start)
 
 ## `jmp r`: an indirect jump (a `switch`, native.match.2).
 pub fn Asm.jmp_reg(mut self, r int)

@@ -1580,7 +1580,12 @@ fn main()
 **native.jump.1** — In x86-64 code no jump, call or return crosses a 32-byte
 line of the code or ends on one, nor does a comparison together with the
 conditional jump right after it: such an instruction starts on the next
-line, after instructions that do nothing. Lines are counted from the first
+line. The gap before it is not made of instructions that run: it is bytes
+of a redundant `cs` segment prefix (ignored in 64-bit mode, at most five on an
+instruction and never past 15 bytes) put on the instructions just before, back
+to the last call, return, indirect or short jump, so that the code is the same
+size and every other jump stays inside its line; only where those cannot hold
+the gap is it instructions that do nothing. Lines are counted from the first
 byte of the code, which is loaded at a multiple of 64, and each function
 starts on a line. The stubs that report a trap are left as they fall. No
 result changes: processors that decode a jump on a line's edge slowly (Intel,
