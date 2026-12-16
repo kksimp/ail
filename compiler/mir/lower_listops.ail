@@ -44,22 +44,31 @@ fn Lower.lower_list_build(mut self, r Val, e Ty, name str, npos ast.Pos, vs List
     kind := konst(key_kind(e), Ty.Int)
     Val(id: call("rt.map_counts", [kind, r.id], want), ty: want)
 
-## `[...].flatten()` of a comprehension's own new list (expr.comp.1): nobody
-## else holds the comprehension's list or the lists in it (its elements were
+## `xs.flatten()` of a receiver that is a value of its own (`fresh_temp`: a
+## comprehension, list literal or call; expr.comp.1, #1642): nobody
+## else holds that list or the lists in it (its elements were
 ## copied in, own.val.1), and nothing reads it after the call, so the result
 ## takes the inner lists' elements as they are, with no deep copy. A `par`
 ## comprehension of rows then joined is the common case (one list of rows a
 ## task). Any other receiver keeps the copy of `lower_list_build`.
 fn Lower.flatten_fresh(mut self, r Val, e Ty, recv ast.Expr, npos ast.Pos) Val?
-    if not comp_expr(recv) or opt_off("flatfresh")
+    if not self.fresh_temp(recv) or opt_off("flatfresh")
         return none
     inner := e.elem() else return unsupported(npos, "`.flatten()` on `{r.ty.name()}`")
     size := konst(elem_bytes(inner), Ty.Int)
     Val(id: call("rt.list_flatten", [r.id, size], e), ty: e)
 
-fn comp_expr(e ast.Expr) bool
+## Whether `e` makes a list that no place, parameter or other value holds and
+## that nothing reads after the expression using it: a comprehension or list
+## literal (their elements are copied in, `owns_fresh`) or a call of a
+## function, whose result is its own (`copy_if_borrowed`; as `of_fresh_call`).
+fn Lower.fresh_temp(self, e ast.Expr) bool
     match e
-        Comp => true
+        Comp | ListLit => true
+        Call(callee, _, _) =>
+            match callee
+                Name(n, _) => self.lookup(n) == none
+                _ => false
         _ => false
 
 ## `xs.counts()` for any key type (type.coll.19): `m[x] += 1` for each element

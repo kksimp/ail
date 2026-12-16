@@ -1,0 +1,65 @@
+# std.tensor.28: `w.matmul_q("f16", m, x)` and `w.matmul_q("bf16", m, x)` are the `f32` matmul (std.tensor.7) of the rows
+# widened exactly to `f32`: against `tensor.from_f32_le` of the widened rows times `x`, for random numbers over a normal
+# range and over every bit pattern (infinities, NaNs and subnormals too), row counts on both sides of 4 and 16, column
+# counts on both sides of the 16-rows-a-vector form (8 or fewer), and rows of 16 to 272 numbers; the rows also as a
+# slice of a longer `bytes` (read in place). Compared bit for bit.
+
+fn step(x int) int
+    x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+
+fn main()
+    mut seed := 11
+    mut runs := 0
+    mut bad := 0
+    for brain in [false, true]
+        kind := if brain then "bf16" else "f16"
+        for harsh in [false, true]
+            for k in [16, 48, 272]
+                for m in [1, 5, 16, 17, 35]
+                    for n in [1, 3, 8, 9, 20]
+                        seed += 1
+                        mut x := seed
+                        mut raw := List[u8]()
+                        mut wide := List[u8]()
+                        for _i in 0..m * k
+                            x = step(x)
+                            mut h := (x >> 30) & 65535
+                            if not harsh
+                                e := ((x >> 50) & 255) % 15
+                                h = if brain then (h & 32895) | ((e + 118) << 7) else (h & 33791) | ((e + 6) << 10)
+                            raw.push_u16_le(h)
+                            if brain
+                                wide.push_u32_le(h << 16)
+                            else
+                                wide.push_f32_le(
+                                    bytes
+                                        .from_list([h.bit_and(255).to_u8(), (h >> 8).to_u8()])
+                                        .f16_le(0),
+                                )
+                        mut xs := List[float]()
+                        for _i in 0..k * n
+                            x = step(x)
+                            xs.push(((x >> 11) % 2000001 - 1000000).to_float() * 0.000001)
+                        xt := tensor.from(xs, [k, n]).to_f32()
+                        got := bytes.from_list(raw).matmul_q(kind, m, xt)
+                        pad := bytes.from_list(
+                            [7.to_u8() for _i in 0..6]
+                                .concat(raw)
+                                .concat([9.to_u8() for _i in 0..4]),
+                        )
+                        got2 := pad[6..6 + raw.len()].matmul_q(kind, m, xt)
+                        want := tensor.from_f32_le(bytes.from_list(wide), [m, k]).matmul(xt)
+                        mut gb := List[u8]()
+                        for v in got.to_list()
+                            gb.push_f32_le(v)
+                        mut wb := List[u8]()
+                        for v in want.to_list()
+                            wb.push_f32_le(v)
+                        mut gb2 := List[u8]()
+                        for v in got2.to_list()
+                            gb2.push_f32_le(v)
+                        runs += 1
+                        if gb != wb or gb2 != wb
+                            bad += 1
+                            print("differs: {kind} harsh {harsh} k {k} m {m} n {n}")
+    print("matmul_q f16/bf16: {runs} calls, {bad} differ")
