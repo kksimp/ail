@@ -156,7 +156,7 @@ fn cores() int
     if n > 0
         return n
     # Apple Silicon with performance and efficiency cores: the efficiency cores only slow a
-    # region down (a chunk on one finishes last), so the pool is the performance cores (conc.par.24).
+    # region down (a chunk on one finishes last), so the pool is the performance cores (conc.par.9).
     # Linux and Windows read the fast cores too (conc.par.26), but the pool stays whole there until a
     # machine with two kinds of core has timed it.
     pc := perf_cores()
@@ -531,7 +531,7 @@ fn thread_entry(idx int) int
     if load64(p + P_CLASSES) != 0 and pc > 0
         import_call("_pthread_set_qos_class_self_np", if idx < pc - 1 then 33 else 17, 0, 0, 0)
     elif pc > 0
-        # The default pool fits the performance cores: ask for them (conc.par.24). A worker past
+        # The default pool fits the performance cores: ask for them (conc.par.9). A worker past
         # them is an efficiency worker of a wide region (conc.par.27): a lower class.
         import_call(
             "_pthread_set_qos_class_self_np",
@@ -1089,6 +1089,13 @@ fn par_learn(id int, n int) bool
         flush_to(2)
         out_unlock()
     big
+
+## Whether every region of this run goes in order: a deterministic run, or a pool of one thread
+## (conc.par.9). A loop run in order then takes the copy of its body with no regions inside (conc.par.9).
+fn par_serial() bool
+    if det_on()
+        return true
+    cap_here(pool()) < 2
 
 ## The clock a region in order is timed by (nanoseconds).
 fn par_clock() int
