@@ -2035,7 +2035,7 @@ fn main()
 sums `sum((q - 4) * x)` of `sums_q3_k` (`type.bytes.34`), `scale` each group's six bits minus 32 as `rows_q3_k` unpacks them
 (`type.bytes.67`), and `d` the half at byte 108. For each row and token it starts from 0.0 and adds its super-blocks in order as
 `acc = acc + (d * sx) * isum`, `isum = sum(scale * v)` exact. The results are the same bits on every target, and a token gives
-the same float alone or in lanes. The traps are those of `rows_q6_k_sb`. *(ADR 1591)*
+the same float alone or in lanes. The traps are those of `rows_q6_k_sb`. *(ADR 1585)*
 
 ```ail rules=type.bytes.81
 fn main()
