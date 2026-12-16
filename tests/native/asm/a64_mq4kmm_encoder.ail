@@ -1,0 +1,49 @@
+## Test driver for the ARM64 encoders of the `smmla` Q4_K block-sum kernels (`compiler/a64/asm_mq4kmm.ail`, type.bytes.30),
+## run by the `asm` gate suite (tools/gate/asm.ail). Prints `intent|bytes` per case; the harness checks each against llvm-mc.
+
+use a64.asm
+
+fn emit(text str, a asm.Asm)
+    mut s := ""
+    for b in a.code
+        s = "{s} {b}"
+    print("{text}|{s}")
+
+fn main()
+    for k in 0..12
+        d := k % 32
+        n := (k * 7 + 3) % 32
+        m := (k * 11 + 5) % 32
+        mut a := asm.new_asm()
+        a.vuzp1_4s(d, n, m)
+        emit("uzp1 v{d}.4s, v{n}.4s, v{m}.4s", a)
+        mut b := asm.new_asm()
+        b.vuzp2_4s(d, n, m)
+        emit("uzp2 v{d}.4s, v{n}.4s, v{m}.4s", b)
+        mut c := asm.new_asm()
+        c.vuzp1_8h(d, n, m)
+        emit("uzp1 v{d}.8h, v{n}.8h, v{m}.8h", c)
+        mut e := asm.new_asm()
+        e.vuzp2_8h(d, n, m)
+        emit("uzp2 v{d}.8h, v{n}.8h, v{m}.8h", e)
+        mut f := asm.new_asm()
+        f.vaddp8h(d, n, m)
+        emit("addp v{d}.8h, v{n}.8h, v{m}.8h", f)
+        mut g := asm.new_asm()
+        g.vzip1_16b(d, n, m)
+        emit("zip1 v{d}.16b, v{n}.16b, v{m}.16b", g)
+        mut h := asm.new_asm()
+        h.vmla4s(d, n, m)
+        emit("mla v{d}.4s, v{n}.4s, v{m}.4s", h)
+        mut i := asm.new_asm()
+        i.vsshr8h_7(d, n)
+        emit("sshr v{d}.8h, v{n}.8h, #7", i)
+        mut j := asm.new_asm()
+        j.vmovi8h_7f(d)
+        emit("movi v{d}.8h, #0x7f", j)
+        mut l := asm.new_asm()
+        l.vxtn8b(d, n)
+        emit("xtn v{d}.8b, v{n}.8h", l)
+        mut o := asm.new_asm()
+        o.vxtn2_16b(d, n)
+        emit("xtn2 v{d}.16b, v{n}.8h", o)

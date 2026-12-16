@@ -165,7 +165,9 @@ Nothing a program observes changes. *(ADR 0562, ADR 1413)*
 the last one exceed the heap goal: the live bytes after it, and at least
 4 MiB, so the heap peaks near twice the live data. While collecting takes
 more than about 6% of recent run time the goal widens, to at most three times
-the live bytes and 32 MiB, and it narrows again when the share falls. With
+the live bytes and 32 MiB, and it narrows again when the share falls. When more
+than half of the bytes allocated since the last collection survive it, the
+4 MiB minimum doubles at once, without a trial, up to the same 32 MiB (ADR 1563). With
 threads a collection's pause counts once for every thread of the pool it
 holds, and the 32 MiB becomes 32 MiB times those threads, at most 256 MiB. On a
 heap under 48 MiB a widening is a trial: it is undone, and not tried again for
@@ -403,7 +405,8 @@ positive whole number or the program exits 2 (`run.limit.4`). `gc.tune(goal_mb i
 growth int)` of `std.gc` sets the same two while the program runs; 0 leaves one of them
 automatic, and a goal over 1,048,576 megabytes or a growth over 100,000 percent traps. A
 setting replaces the matching part of the adaptive heap goal (`mem.gc.5`): the others keep
-adapting. The least takes effect at once, the growth at the next collection. Neither
+adapting. The least takes effect at once, and so does going back to automatic with 0
+(ADR 1563); the growth takes effect at the next collection. Neither
 changes what a program prints or returns, and neither needs a capability. *(ADR 1414)*
 
 ```ail rules=mem.gc.9

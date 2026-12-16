@@ -1347,12 +1347,19 @@ hex without `0x`, with a leading `-` for a negative number (as `n.to_hex()`);
 `b` does the same in binary and `{n:08b}` pads it. `e` formats a `float` as
 `d.ddde` and a decimal exponent, from the shortest digits that read back as `x`
 (`{1234.5:e}` is `1.2345e3`, `{0.00123:e}` is `1.23e-3`); `{x:.2e}` keeps two
-decimals of the mantissa, rounding those digits half up. `+` forces a sign on
+decimals of the mantissa, rounding those digits half up. `g` formats a `float`
+as C's `%g` does: `.N` is the number of significant digits (default 6, and `.0`
+is 1), rounded half to even on the exact value; the result is in fixed notation
+when the decimal exponent of the rounded value is from -4 to `N - 1` and in the
+exponent form of `e` otherwise, with the zeros at the end of the fraction (and a
+bare `.`) removed (`{0.066667:.5g}` is `0.066667`, `{1234567.0:g}` is `1.23457e6`,
+`{100.0:g}` is `100`, `{0.00001234:g}` is `1.234e-5`). Like `e`, `g` writes the
+exponent without `+` or padding (`e6`, not C's `e+06`). `+` forces a sign on
 an `int` or `float`, `,` groups the digits of its integer part
 (`{1234567:,}` is `1,234,567`), and `0` with a width pads with zeros after the
-sign (`{-5:04}` is `-005`). Using `.N` or `e` on a non-float, `x` or `b` on a
+sign (`{-5:04}` is `-005`). Using `.N`, `e` or `g` on a non-float, `x` or `b` on a
 non-int, or `+`, `,` or `0` on a non-number is a compile-time error. Width,
-fill and alignment apply to the text form of any value. *(ADR 0173, ADR 1087)*
+fill and alignment apply to the text form of any value. *(ADR 0173, ADR 1087, ADR 1565)*
 
 ```ail error=type.str.11
 n := 1
@@ -2056,6 +2063,40 @@ fn main()
     print(ys)                            # [4352.0]
 ```
 
+**type.bytes.67** — *(experimental)* `ys.rows_q3_k(w, xt, sx, cx, nb, r0, r1)` and `ys.rows_q2_k(w, xt, sx, cx, nb, r0, r1)`
+on a `List[float]` push one float for each GGUF Q3_K row (110-byte super-blocks) or Q2_K row (84-byte super-blocks)
+`r0..r1` of `w` against one token: `xt` one plane (`block_i8(256 * nb)`) or its three digit planes as they are
+(`3 * 256 * nb` bytes). `rows_q3_k` is `rows_q6_k` (`type.bytes.54`) with the group sums of `sums_q3_k` (`type.bytes.34`)
+and `scale` the group's signed 6-bit scale: `sx` holds one number a group of 16 inputs (`16 * nb`), `cx` as long as `sx`
+with one plane and empty with three, and the same fold. `rows_q2_k` is `rows_q5_k` (`type.bytes.62`) with the `sumi` and
+`summs` of `sums_q2_k`: `sx` holds one number a super-block, `cx` is empty, and each super-block adds
+`acc = acc + sx * (d * sumi - dmin * summs)`. Every multiply and add is rounded on its own, so the bits are those of the
+block sums and the fold written out, on every target. A trap unless `xt` is one token's one or three planes and `sx` and
+`cx` are as long as said. Several tokens (a draft, a prompt block) come as 2 to 16 tokens of one plane in the lanes of
+`block_i8` (`type.bytes.24`): `k = sx.len()` over one token's length, `sx` and `cx` at `group * k + token` (Q2_K: `block *
+k + token`), `(r1 - r0) * k` floats pushed, element `row * k + token`, each the float that token alone gives. *(ADR 1567)*
+
+```ail rules=type.bytes.67
+fn main()
+    # One Q3_K super-block: every high bit set, every 2-bit weight 1 (so 1 + 4 - 4 = 1), every scale 1, `d` 1.0.
+    mut q3 := List[u8]()
+    for i in 0..108
+        q3.push_u8(if i < 32 then 0xff elif i < 96 then 0x55 elif i < 104 then 0x11 else 0xaa)
+    q3.push_f16_le(1.0)
+    # One Q2_K super-block: every scale 1 and min 1, every 2-bit weight 1, `d` 1.0 and `dmin` 0.5.
+    mut q2 := List[u8]()
+    for i in 0..80
+        q2.push_u8(if i < 16 then 0x11 else 0x55)
+    q2.push_f16_le(1.0)
+    q2.push_f16_le(0.5)
+    xt := bytes.from_list([1.to_u8() for _i in 0..256]).block_i8(256)
+    mut ys := List[float]()
+    ys.rows_q3_k(bytes.from_list(q3), xt, [1.0 for _i in 0..16], [0.0 for _i in 0..16], 1, 0, 1)
+    # Q2_K: d * sumi - dmin * summs = 256 - 0.5 * 256.
+    ys.rows_q2_k(bytes.from_list(q2), xt, [1.0], [], 1, 0, 1)
+    print(ys)                            # [256.0, 128.0]
+```
+
 **type.bytes.34** — *(experimental)* `out.sums_q6_k(w, x)`, `out.sums_q5_k(w, x)`, `out.sums_q3_k(w, x)` and
 `out.sums_q2_k(w, x)` on a `List[int]` store the exact integer sums of a row of GGUF K-quant super-blocks `w` (256 weights
 each) against the `i8` activations `x` (256 bytes a block, `x[256b..256b + 256]` meets block `b`), as `type.bytes.25` does for
@@ -2094,7 +2135,9 @@ fn main()
 a `List[float]`. `sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)` pushes `rep * n` numbers after the elements `sc`
 has: those of query head `j` (`q[qb + j * hd..][..hd]`, `j < rep`) come before those of head `j + 1`, and number `t` of
 head `j` is `q[qb + j * hd..][..hd].dot_f16_le(kc[kb + t * step..][..2 * hd]) * scale` (`type.bytes.22`), so the same bits
-as that expression, each key widened once for two heads. `ys.softmax_rows(w)` replaces each row of `w` elements by
+as that expression, each key widened once for two heads. `sc.scores_bf16(q, qb, rep, kc, kb, step, hd, n, scale)` takes the same arguments with the keys
+bfloat16 numbers: number `t` of head `j` is `q[qb + j * hd..][..hd].dot_bf16_le(kc[kb + t * step..][..2 * hd]) * scale`
+(`type.bytes.64`), the same bits as that expression. `ys.softmax_rows(w)` replaces each row of `w` elements by
 `exp(x - top) / total`, `top` the largest element of the row (a NaN skipped) and `total` the sum of the `exp` terms in
 element order: the softmax of `std.tensor.24` on each row. `out.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)` with
 `out` of `rep` heads of `m / rep` numbers adds to `out[j * (m / rep) + i]` the number
@@ -2102,7 +2145,7 @@ element order: the softmax of `std.tensor.24` on each row. `out.mix_f16(wt, t0, 
 numbers each (the positions of one dimension, a transposed value cache), `i` below `m / rep`. A key, weight or value row that
 is not inside its list or bytes, `hd`, `vrow` or `rep` out of range (`rep` is 1 to 1024), a list that is not whole rows of
 `w`, or more than 2^27 numbers traps. No product is fused with a sum, so the results are the same on every target.
-The cache `kc` or `vc` of `scores_f16`, `mix_f16`, `scores_q8_0` (`type.bytes.60`) and `mix_q8_0` (`type.bytes.57`) is a
+The cache `kc` or `vc` of `scores_f16`, `scores_bf16`, `mix_f16`, `scores_q8_0` (`type.bytes.60`) and `mix_q8_0` (`type.bytes.57`) is a
 `bytes` or a `List[u8]`; a list is read in place, with the same results, so a cache that grows by `push_f16_le` or
 `push_q8_0` is passed as it is. *(ADR 1361)*
 
@@ -2138,6 +2181,37 @@ fn main()
     v.rope(1, 4, [0.0, 1.0], [1.0, 0.0])
     print(v)                             # [0.0, 0.0, 1.0, 1.0]
     print([0.0, 1.0].silu_mul([2.0, 2.0], 0, 2)[0])   # 0.0
+```
+
+**type.bytes.65** — *(experimental)* `out.attend_f16(q, qb, rows, hd, n0, grp, ks, kb, step, vs, vb, scale)` on a `List[float]`
+pushes the attention outputs of `rows` query rows of `hd` numbers (row `r` is `q[qb + r * hd..][..hd]`) over a
+half-precision cache in blocks of 16 positions, computed in `f32`: `rows * hd` numbers, row `r`'s before row `r + 1`'s, each an
+`f32` widened exactly. Row `r` attends to positions `0..n0 + r / grp`. Position `16 * j + t` of block `j` has its key at
+`ks[j][kb + t * step..][..2 * hd]` and its value number `i` at `vs[j][vb + 32 * i + 2 * t..][..2]` (a value cache by feature,
+16 positions a row); `ks` and `vs` are `List[bytes]`. Every operation is one correctly rounded `f32` operation, the query
+numbers and `scale` first rounded to `f32`; `fma(a, b, c)` is `a * b + c` rounded once. A score is `dot * scale`, `dot` with 16
+partial sums: number `i` of the first `16 * (hd / 16)` is fused into partial `i % 16`, the partials are halved as `dot32`'s
+(`std.gpu.26`), and the other numbers are fused in order. Each row keeps `m` (from minus infinity), `l` (from 0.0) and its
+outputs `o` (from 0.0), block by block: when the block's largest score `m'` (of the positions the row reaches) is above `m`, `l`
+and each `o` are multiplied by `exp32(m - m')` and `m` becomes `m'`; the weights are `e[t] = exp32(s[t] - m)` (`std.gpu.26`;
+0.0 for a position the row does not reach), `l` adds their sum by that tree, and `o[i] = fma(e[t], v[t][i], o[i])` for the
+positions the row reaches in order. The outputs are `o / l`. With finite numbers the results are the same bits on every
+target, and a row does not depend on the other rows of the call. Out-of-range arguments, a missing block, or a key or value
+row outside its bytes trap. *(ADR 1564)*
+
+```ail rules=type.bytes.65
+fn main()
+    mut kb := List[u8]()
+    for x in [1.0, 0.0, 0.0, 1.0]
+        kb.push_f16_le(x)
+    mut vb := List[u8]()
+    for i in 0..2
+        for t in 0..16
+            vb.push_f16_le(if t == 0 then 2.0 else if t == 1 then 4.0 else 0.0)
+    mut out := List[float]()
+    # One row against two positions with equal scores: the mean of the two values, 3.0, for both numbers.
+    out.attend_f16([1.0, 1.0], 0, 1, 2, 2, 1, [bytes.from_list(kb)], 0, 4, [bytes.from_list(vb)], 0, 1.0)
+    print(out)                           # [3.0, 3.0]
 ```
 
 **type.bytes.57** — *(experimental)* An 8-bit key and value cache in Q8_0 blocks (34 bytes: a little-endian half-precision
@@ -2305,6 +2379,129 @@ fn main()
     ys.rows_q5_0(bytes.from_list(q5), x.block_i8(32), [1.0], [0.0], 1, 0, 1)
     ys.rows_mxfp4(bytes.from_list(mx), x.block_i8(32), [1.0], [0.0], 1, 0, 1)
     print(ys)                            # 0.5 * 96 and 2^(129 - 128) * 192: [48.0, 384.0]
+```
+
+**type.bytes.69** — *(experimental)* `ys.rows_iq4_nl(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_iq4_xs`, `out.sums_iq4_nl(w, x)`
+and `out.sums_iq4_xs` are `rows_q4_0` (`type.bytes.33`) and `sums_q4_0` (`type.bytes.25`) for the IQ4_NL and IQ4_XS blocks
+of GGUF files. Both have 32 weights a block against 32 bytes of `x`; weight `j` of a block is `kvalues[nibble]` with
+`kvalues = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]`, its nibbles 16 bytes laid out as
+Q4_0's. An **IQ4_NL** block is 18 bytes: a half-precision `d`, then the nibbles; its scale is `d`. An **IQ4_XS**
+super-block is 136 bytes holding eight blocks: a half-precision `d`, `scales_h` (a little-endian `u16`), `scales_l` (4
+bytes), then the nibbles of its eight blocks in order. Block `i`'s 6-bit scale `ls` has nibble `i % 2` of byte `i / 2` of
+`scales_l` as its low four bits and bits `2i` and `2i + 1` of `scales_h` as its high two; its scale is `d * (ls - 32)`.
+A row of `nb` IQ4_XS blocks is `17 * nb` bytes and `nb` is a multiple of 8, else the call traps. A block's sum is
+`sum(weight * x)`, exact on every target, and the rows add their terms in order as `type.bytes.33` does, unfused. The
+lanes, `sx`, `cx`, the shapes and the traps are those of `type.bytes.33` and `type.bytes.25`.
+`ys.rows_iq4_xs_k(w, xt, sx, cx, nb, r0, r1)` takes rows of `nb` IQ4_XS super-blocks (`136 * nb` bytes a row) against
+activations with one scale a super-block, as `rows_q4_k` takes them: one lane a token (1, 4, 8 or 16 lanes of `256 * nb`
+bytes), `sx` one number a super-block and token, `cx` empty. Each row and token adds `acc = acc + sx * (d * sumi)` over
+the super-blocks in order from 0.0, `d` the super-block's half and `sumi` the exact integer sum over its eight blocks of
+`(ls - 32) * sum(weight * x)`; the shapes and traps are those of `rows_q4_k`. *(ADR 1569)*
+
+```ail rules=type.bytes.69
+fn main()
+    mut nl := List[u8]()
+    nl.push_f16_le(0.5)
+    for _k in 0..16
+        nl.push_u8(0x98)
+    mut xs := List[u8]()
+    xs.push_f16_le(0.25)
+    for k in 0..134
+        xs.push_u8(if k < 2 then 0xaa elif k < 6 then 0x11 else 0x98)
+    x := bytes.from_list([(3).to_u8() for _k in 0..256])
+    mut sums := List[int]()
+    sums.sums_iq4_nl(bytes.from_list(nl), x[..32])
+    print(sums)                          # weights 1 and 13: 16 * 1 * 3 + 16 * 13 * 3 = [672]
+    sums.sums_iq4_xs(bytes.from_list(xs), x)
+    print(sums.len())                    # eight blocks of 672
+    mut ys := List[float]()
+    ys.rows_iq4_nl(bytes.from_list(nl), x[..32].block_i8(32), [1.0], [0.0], 1, 0, 1)
+    ys.rows_iq4_xs(bytes.from_list(xs), x.block_i8(256), [1.0 for _h in 0..8], [0.0 for _h in 0..8], 8, 0, 1)
+    ys.rows_iq4_xs_k(bytes.from_list(xs), x.block_i8(256), [1.0], [], 1, 0, 1)
+    print(ys)                            # 0.5 * 672, then 8 * 0.25 * (33 - 32) * 672 twice: [336.0, 1344.0, 1344.0]
+```
+
+**type.bytes.75** — *(experimental)* `ys.rows_tq2_0(w, xt, sx, cx, nb, r0, r1)` and `out.sums_tq2_0(w, x)` are
+`rows_q4_0` (`type.bytes.33`) and `sums_q4_0` (`type.bytes.25`) for the TQ2_0 blocks of GGUF files, with blocks of 256
+weights against 256 bytes of `x`. A block is 66 bytes: 64 bytes of 2-bit codes `q`, then a half-precision `d`, its scale.
+Weight `128 h + 32 l + k` (`h` 0 or 1, `l` 0 to 3, `k` 0 to 31) is `q - 1`, `q` bits `2 l` and `2 l + 1` of byte
+`32 h + k`. A block's sum is `sum(weight * x)`, exact on every target, and the rows add their terms in order as
+`type.bytes.33` does, unfused. The lanes, `sx`, `cx`, the shapes and the traps are those of `type.bytes.33` and
+`type.bytes.25`, with 256 columns a block. *(ADR 1575)*
+
+```ail rules=type.bytes.75
+fn main()
+    mut w := List[u8]()
+    for _k in 0..64
+        w.push_u8(0x96)                  # codes 2, 1, 1, 2 (bits 0, 2, 4, 6): weights 1, 0, 0, 1
+    w.push_f16_le(0.5)
+    x := bytes.from_list([(3).to_u8() for _k in 0..256])
+    mut sums := List[int]()
+    sums.sums_tq2_0(bytes.from_list(w), x)
+    print(sums)                          # 128 weights of 1: [384]
+    mut ys := List[float]()
+    ys.rows_tq2_0(bytes.from_list(w), x.block_i8(256), [1.0], [0.0], 1, 0, 1)
+    print(ys)                            # 0.5 * 384: [192.0]
+```
+
+**type.bytes.73** — *(experimental)*
+`ys.rows_iq2_xxs`, `rows_iq2_xs` and `rows_iq2_s` push
+GGUF IQ2 rows' products, read in place. `ys.rows_iq2_xxs(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_iq2_xs` and
+`ys.rows_iq2_s` on a `List[float]` push one float for each GGUF IQ2_XXS, IQ2_XS or IQ2_S row `r0..r1` of `w` (`nb` super-blocks of 256
+weights a row: 66, 74 and 82 bytes, ggml's `block_iq2_xxs`, `block_iq2_xs` and `block_iq2_s`) against 8-bit activations.
+Each super-block is a half-precision `d`, then for each block of 32 weights four groups of 8, each an index into the
+format's codebook (llama.cpp's `iq2xxs_grid`, `iq2xs_grid`, `iq2s_grid`: entries of eight sizes 8, 25 or 43) with eight
+sign bits (IQ2_XXS and IQ2_XS: seven, the eighth their parity), and a 4-bit scale `s` a block (IQ2_XXS) or a half block.
+Weight `j` is `d / 8 * (2s + 1) * size * sign`, as ggml's `dequantize_row_iq2_*`. `v` is the exact integer
+`sum((2s + 1) * size * sign * x)` of a super-block (three planes: `s0 + 256 * s1 + 65536 * s2`), and each row adds its
+super-blocks in order as `acc = acc + sx * (d * 0.125 * v)`, every multiply and add rounded on its own, so the bits are
+the same on every target. `xt` is one token's plane (`block_i8(256 * nb)`) or its three digit planes as they are
+(`3 * 256 * nb` bytes), or 2 to 16 tokens of one plane in the lanes of `block_i8` (`type.bytes.24`); `sx` holds one number
+a super-block and token at `block * k + token` (`k = sx.len() / nb`), and `(r1 - r0) * k` floats are pushed, element
+`row * k + token`, each the float that token alone gives. `cx` must be empty. Another shape, rows outside `w` or more
+than 2^27 floats trap. *(ADR 1573)*
+
+```ail rules=type.bytes.73
+fn main()
+    mut blk := List[u8]()
+    blk.push_f16_le(1.0)
+    for ib in 0..8
+        blk.push_u32_le(0)
+        blk.push_u32_le(ib << 28)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    mut ys := List[float]()
+    # d = 1.0, indices 0 (entry 0: eight 8s), no signs, block `ib`'s scale `ib`: weights 2 * ib + 1.
+    ys.rows_iq2_xxs(bytes.from_list(blk), xt, [0.5], [], 1, 0, 1)
+    print(ys)                            # 0.5 * (1 + 3 + ... + 15) * 32 * 2: [2048.0]
+```
+
+**type.bytes.74** — *(experimental)*
+`ys.rows_iq3_xxs`, `rows_iq3_s`, `rows_iq1_s` and
+`rows_iq1_m` are `rows_iq2_*` (`type.bytes.73`)
+for IQ3 and IQ1 rows. They take GGUF IQ3_XXS, IQ3_S, IQ1_S and IQ1_M rows (98, 110, 50, 56 bytes a super-block of 256,
+ggml's `block_iq3_xxs`, `block_iq3_s`, `block_iq1_s`, `block_iq1_m`) with the arguments `(w, xt, sx, cx, nb, r0, r1)`.
+Weight `j` is
+`d * f * (2s + 1) * q`, as ggml's `dequantize_row_*`: for IQ3, `q` a size from the format's codebook (llama.cpp's
+`iq3xxs_grid`, `iq3s_grid`) with its sign bit (IQ3_XXS: seven a group of 8, the eighth their parity) and `f` 1/4 (IQ3_XXS)
+or 1 (IQ3_S); for IQ1, `q = 8 * g + delta` with `g` -1, 0 or 1 from `iq1s_grid`, `delta` ±1 for each block of 32 (IQ1_S)
+or group of 8 (IQ1_M), and `f` 1/8. `s` is a 3- or 4-bit scale a block of 32, or a half block (IQ1_M); IQ1_M's `d` is
+the half made of the top 4 bits of its four scale words. `v` is the exact integer `sum((2s + 1) * q * x)` of a
+super-block, and each row adds its super-blocks in order as `acc = acc + sx * (d * f * v)`, every multiply and add
+rounded on its own, so the bits are the same on every target. Shapes and traps are `type.bytes.73`'s. *(ADR 1574)*
+
+```ail rules=type.bytes.74
+fn main()
+    mut blk := List[u8]()
+    blk.push_f16_le(1.0)
+    for _k in 0..32
+        blk.push_u8(0)
+    for _ib in 0..8
+        blk.push_u16_le(1 << 12)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    mut ys := List[float]()
+    # IQ1_S, d = 1: entry 0 (eight -1s), s = 1, delta +1 in every block, so every `q` is -7.
+    ys.rows_iq1_s(bytes.from_list(blk), xt, [0.5], [], 1, 0, 1)
+    print(ys)                            # 0.5 * (1.0 / 8 * 3 * -7 * 2 * 256): [-672.0]
 ```
 
 ## Characters
@@ -3137,11 +3334,18 @@ fn main()
     print((0.0 / 0.0).pow(0.0))     # 1.0: pow(x, 0) is 1 even for nan
 ```
 
-**type.num.21** — *(experimental)* `x.tanh()` and `x.erf()` return a `float`: the hyperbolic tangent and the error
-function (`erf(x)` is 2 / sqrt(pi) times the integral of `exp(-t * t)` from 0 to `x`). A `nan` gives `nan`; `tanh` of
-an infinity is 1 or -1, `erf` of one is 1 or -1, and both keep the sign of a zero. The algorithms are fdlibm's
-(`s_tanh.c` over `expm1`, `s_erf.c` over `exp`), so a result is within about one unit in the last place of the exact
-value and is the same on every target. *(ADR 1431)*
+**type.num.21** — *(experimental)* `x.tanh()`, `x.sinh()`, `x.cosh()`, `x.asinh()`, `x.acosh()`, `x.atanh()`,
+`x.log1p()`, `x.expm1()` and `x.erf()` return a `float`: the hyperbolic tangent, sine and cosine, their inverses,
+`ln(1 + x)`, `exp(x) - 1` and the error function (`erf(x)` is 2 / sqrt(pi) times the integral of `exp(-t * t)` from 0
+to `x`). `log1p` and `expm1` keep the low bits of a small `x` that `(1.0 + x).ln()` and `x.exp() - 1.0` lose. A `nan`
+gives `nan`. Outside its domain a function gives `nan`: `acosh` below 1, `atanh` beyond -1 and 1, `log1p` below -1.
+At the edges: `atanh` of 1 or -1 is an infinity of that sign, `log1p(-1)` is negative infinity, `expm1` of negative
+infinity is -1; `tanh` and `erf` of an infinity are 1 or -1, `sinh` and `asinh` of one are that infinity, `cosh` and
+`acosh` of positive infinity (and `cosh` of anything past about 710.48, where `exp` overflows) are positive infinity.
+`tanh`, `sinh`, `asinh`, `atanh`, `log1p`, `expm1` and `erf` keep the sign of a zero. The algorithms are fdlibm's
+(`s_tanh.c`, `e_sinh.c`, `e_cosh.c` and `s_expm1.c` over `expm1` and `exp`; `s_log1p.c`; `s_asinh.c`, `e_acosh.c` and
+`e_atanh.c` over `log1p` and `ln`; `s_erf.c` over `exp`), so a result is within about one unit in the last place of the
+exact value and is the same on every target. *(ADR 1431)*
 
 ```ail rules=type.num.21
 fn main()
@@ -3149,6 +3353,15 @@ fn main()
     print(1.0.erf())                # 0.8427007929497149
     print((-30.0).tanh())           # -1.0
     print((1.0 / 0.0).erf())        # 1.0
+    print(0.0.sinh())               # 0.0
+    print(0.0.cosh())               # 1.0
+    print(800.0.cosh())             # inf
+    print(1.0e-20.log1p())          # 1e-20
+    print(1.0e-10.expm1())          # 1.00000000005e-10
+    print(1.0.asinh())              # 0.881373587019543
+    print(2.0.acosh())              # 1.3169578969248166
+    print(0.5.atanh())              # 0.5493061443340548
+    print((-1.0).log1p())           # -inf
 ```
 
 **type.num.22** — `a.mul_hi(b)` on `u64` values is the high 64 bits of the 128-bit product of `a` and `b`, read as unsigned

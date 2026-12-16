@@ -1,0 +1,145 @@
+## `rt.vec_rq5k(blk)` on ARM64 with `sdot` (type.bytes.62): `rows_q5_k` for 4, 8 or 16 tokens in lanes with one plane, the
+## block sums and the fold in one pass (definition `vec_rq5k` in compiler/rt/native/rows_q5kf.ail, words of `blk` there).
+## Super-block by super-block, row by row: the row's `tw` sums are loaded from `out` (two tokens a `v.2d`); the sums are
+## made as `rt.vec_mq4k_dp` makes Q4_K's (compiler/a64/kernels_mq4k.ail: `sdot` by element of four weight columns against
+## four tokens' activations, the dot of a sub-block times its scale by `mla` into `sumi`, `sdot` against the min in every
+## byte into `summs`), with each weight the nibble plus 16 where its bit of `qh` is set (at most 31, exact as a signed
+## byte). Then per two tokens `acc = acc + sx * (d * sumi - dmin * summs)` in doubles (`sxtl`, `scvtf`: exact), one `fmul`,
+## `fsub` or `fadd` at a time. So each lane has the bits of the definition.
+## x0 = blk, x1 the super-block's activations, x2 its `sx`, x3 the super-blocks left, x4 its weights in the first row, x5 =
+## 0x03 bytes, x6 the row's super-block, x7 the rows left, x8 the row's sums, x9 the bytes of a row (`176 nb`), x10 and x11
+## the activation and `sx` bytes of a super-block, x12 to x17 `mq4k_unpack`'s. v0 and v1 the scales as words, v2 and v3
+## the chunk's bytes, v4 = 0x0f bytes, v5 and v6 the sub-block's weights, v7 activations, v8 to v15 the row's sums
+## (callee-saved: `kernel_keeps_d`), v16 up `sumi`, v20 up `summs`, v24 up a sub-block's dot, v28 and v30 `qh`, v29 = 0x10
+## bytes, v31 the min in every byte (scratch before it).
+use codegen
+
+fn is_rq5k_kernel(name str) bool
+    name == "rt.vec_rq5k"
+
+fn gen_rq5k_kernel(mut a Asm)
+    l8 := a.label()
+    l16 := a.label()
+    a.vmovi_0f(4)
+    a.lmovi16b(29, 16)
+    a.mov_ri(16, 1061109567)
+    a.mov_ri(17, 252645135)
+    a.mov_ri(5, 50529027)
+    a.ldr(3, 0, 8)
+    a.mov_ri(12, 176)
+    a.mul(9, 3, 12)
+    a.ldr(13, 0, 56)
+    a.cmp_ri(13, 16)
+    a.b_cond(EQ, l16)
+    a.cmp_ri(13, 8)
+    a.b_cond(EQ, l8)
+    rq5k_body(mut a, 4)
+    a.bind(l8)
+    rq5k_body(mut a, 8)
+    a.bind(l16)
+    rq5k_body(mut a, 16)
+
+## The weights of sub-block `j` of the row at x6 as bytes in v5 (columns 0 to 15) and v6 (16 to 31): the low (`j` even)
+## or high nibbles of the chunk's 32 bytes of `qs` (at 48, loaded into v2 and v3 for even `j`), plus bit `j` of the
+## column's byte of `qh` moved to bit 4 (a shift of the bytes by `4 - j` and `and` with 0x10).
+fn rq5k_weights(mut a Asm, j int)
+    c := j / 2
+    if j % 2 == 0
+        a.ldr_q(2, 6, 48 + 32 * c)
+        a.ldr_q(3, 6, 64 + 32 * c)
+        a.vand(5, 2, 4)
+        a.vand(6, 3, 4)
+    else
+        a.vushr16b(5, 2, 4)
+        a.vushr16b(6, 3, 4)
+    for h in 0..2
+        w := 5 + h
+        qh := if h == 0 then 28 else 30
+        if j < 4
+            a.lshl16b(31, qh, 4 - j)
+            a.vand(31, 31, 29)
+        elif j == 4
+            a.vand(31, qh, 29)
+        else
+            a.lushr16b(31, qh, j - 4)
+            a.vand(31, 31, 29)
+        a.vorr(w, w, 31)
+
+## The kernel for `tw` lanes; ends in `ret`.
+fn rq5k_body(mut a Asm, tw int)
+    nq := tw / 4
+    nacc := tw / 2
+    sb := a.label()
+    row := a.label()
+    a.ldr(1, 0, 24)
+    a.ldr(2, 0, 32)
+    a.ldr(4, 0, 0)
+    a.mov_ri(10, 256 * tw)
+    a.mov_ri(11, 8 * tw)
+    a.bind(sb)
+    a.mov_rr(6, 4)
+    a.ldr(7, 0, 16)
+    a.ldr(8, 0, 48)
+    a.bind(row)
+    for u in 0..nacc
+        a.ldr_q(8 + u, 8, 16 * u)
+    a.ldr_w_off(12, 6, 1)
+    a.ldr_w_off(13, 6, 3)
+    mq4k_unpack(mut a, false, 1, 0)
+    a.ldr_w_off(12, 6, 2)
+    a.ldr_w_off(13, 6, 3)
+    mq4k_unpack(mut a, true, 3, 2)
+    a.ldr_q(28, 6, 16)
+    a.ldr_q(30, 6, 32)
+    for t in 0..nq
+        a.vzero(16 + t)
+        a.vzero(20 + t)
+    for j in 0..8
+        rq5k_weights(mut a, j)
+        a.shift_ri("lsr", 15, 14, 8 * j)
+        a.logic_ri("and", 15, 15, 255)
+        a.vdup16b_w(31, 15)
+        for t in 0..nq
+            a.vzero(24 + t)
+        for g in 0..8
+            for t in 0..nq
+                a.ldr_q(7, 1, (8 * j + g) * tw * 4 + 16 * t)
+                a.vsdot_elem(24 + t, 7, 5 + g / 4, g % 4)
+                a.vsdot_elem(20 + t, 7, 31, 0)
+        sc := if j < 4 then 1 else 0
+        for t in 0..nq
+            a.vmla_elem(16 + t, 24 + t, sc, j % 4)
+    # The fold: `d` in v24 and `dmin` in v25 (both lanes), then per two tokens in the definition's order.
+    fk_ldr_h(mut a, 24, 6, 0)
+    fk_fcvt_dh(mut a, 24, 24)
+    a.vdup(24, 24)
+    fk_ldr_h(mut a, 25, 6, 2)
+    fk_fcvt_dh(mut a, 25, 25)
+    a.vdup(25, 25)
+    for t in 0..nq
+        a.vsxtl2d(2, 16 + t)
+        a.vsxtl2d_hi(3, 16 + t)
+        a.vsxtl2d(5, 20 + t)
+        a.vsxtl2d_hi(6, 20 + t)
+        for r in [2, 3, 5, 6]
+            a.vscvtf2d(r, r)
+        for e in 0..2
+            u := 2 * t + e
+            a.vop("fmul", 26, 24, 2 + e)
+            a.vop("fmul", 27, 25, 5 + e)
+            a.vop("fsub", 26, 26, 27)
+            a.ldr_q(27, 2, 16 * u)
+            a.vop("fmul", 26, 27, 26)
+            a.vop("fadd", 8 + u, 8 + u, 26)
+    for u in 0..nacc
+        a.str_q(8 + u, 8, 16 * u)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_ri("add", 8, 8, 8 * tw)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, row)
+    a.alu_rr("add", 1, 1, 10)
+    a.alu_rr("add", 2, 2, 11)
+    a.alu_ri("add", 4, 4, 176)
+    a.alu_ri("sub", 3, 3, 1)
+    a.cbnz(3, sb)
+    a.ret()

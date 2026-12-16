@@ -1,7 +1,9 @@
 ## std.gpu.55: the float batched product of prefill (`quant.gemm_f_pipeline`, `quant.gemm_f_job`) against the product of the
 ## dequantised weights computed here, for tiles of 8, 32 and 64 tokens, batches that do not fill a tile, rows that do not fill one,
 ## groups of 32 and 64, a bias, the small-batch products of 1 to 8 tokens (`gemv_t`, and `gemv_st` with a residual), the weights' tile in f32 and in half precision (a looser bound: a weight rounded to half
-## is within 2^-11 of itself), and slices of rows and tokens bound at offsets (`offs`). Prints `gpu gemmf ok` on every host:
+## is within 2^-11 of itself), slices of rows and tokens bound at offsets (`offs`), and on Metal the MLX-shaped product
+## (`gemm_x_pipeline`) in each shape and option, with its epilogues (`gemm_x_job_ex`: a residual added, and the SwiGLU of a
+## gated product written as f32 or half precision). Prints `gpu gemmf ok` on every host:
 ## where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
 use std.gpu
 use std.gpu.quant
@@ -34,6 +36,19 @@ fn halves(xs List[int]) bytes
         b.push((h % 256).to_u8())
         b.push((h / 256).to_u8())
     bytes.from_list(b)
+
+## The first `n` half-precision numbers of `b`.
+fn read_halves(b gpu.Buffer, n int) List[float]
+    raw := b.take(2 * n)
+    mut out := List[float]()
+    for i in 0..n
+        h := raw[2 * i].to_int() + 256 * raw[2 * i + 1].to_int()
+        e := h / 1024 % 32
+        mut v := (h % 1024).to_float() / 1024.0 + (if e == 0 then 0.0 else 1.0)
+        for _k in 0..(if e == 0 then 14 else (15 - e).abs())
+            v = if e > 15 then v * 2.0 else v / 2.0
+        out.push(if h >= 32768 then -v else v)
+    out
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
@@ -113,6 +128,156 @@ fn main() ! gpu.GpuError
                     ok,
                     "std.gpu.55: shape {shape} tile {bt} precision {prec} element {i}: {got[i]}, want {want[i]}",
                 )
+        # std.gpu.55: the MLX-shaped product (`gemm_x_pipeline`, Metal only), its shapes and options, into a slice of a wider
+        # output (`ostride` rows + 3, `obase` 2)
+        if not dev.spirv()
+            mxs := [
+                quant.GemmX(),
+                quant.GemmX(pf: false),
+                quant.GemmX(hmma: true),
+                quant.GemmX(hmma: true, sgl: true),
+                quant.GemmX(xf: true),
+                quant.GemmX(db: true),
+                quant.GemmX(bm: 64, bn: 64, hmma: true, sgl: true, db: true),
+                quant.GemmX(bm: 64),
+                quant.GemmX(bn: 64),
+                quant.GemmX(bn: 128),
+                quant.GemmX(bk: 64),
+                quant.GemmX(bm: 64, bn: 64, bk: 64),
+                quant.GemmX(bn: 128, wm: 1),
+                quant.GemmX(wm: 1, hmma: true, sgl: true),
+                quant.GemmX(bm: 64, bn: 32, wm: 4),
+                quant.GemmX(res: true),
+                quant.GemmX(bn: 128, wm: 1, res: true),
+            ]
+            # the residual of the `res` shapes: res[t * wide + c]
+            resv := [((t * 3 + c) % 5).to_float() / 2.0 - 1.0 for t in 0..ntok for c in 0..rows + 3]
+            rb := dev.buffer(4 * ntok * (rows + 3))?
+            rb.write_f32(resv)
+            wide := rows + 3
+            ow := dev.buffer(4 * ntok * wide)?
+            biasw := dev.buffer(4 * (rows + 2))?
+            biasw.write_f32([0.0, 0.0].concat(bv))
+            for g in mxs
+                if cols % g.bk != 0
+                    continue
+                ow.write_f32([7.0 for _i in 0..ntok * wide])
+                pm := quant.gemm_x_pipeline(dev, g)?
+                # `gemm_x_job` is `gemm_x_job_ex` with no residual buffer of its own
+                job := if g.res
+                    quant.gemm_x_job_ex(
+                        pm,
+                        g,
+                        w,
+                        sc,
+                        bi,
+                        x,
+                        biasw,
+                        ow,
+                        rb,
+                        rows,
+                        cols,
+                        ntok,
+                        group,
+                        0,
+                        true,
+                        wide,
+                        2,
+                        [],
+                    )
+                else
+                    quant.gemm_x_job(
+                        pm,
+                        g,
+                        w,
+                        sc,
+                        bi,
+                        x,
+                        biasw,
+                        ow,
+                        rows,
+                        cols,
+                        ntok,
+                        group,
+                        0,
+                        true,
+                        wide,
+                        2,
+                        [],
+                    )
+                dev.run_all([job])?
+                gm := ow.read_f32(ntok * wide)
+                rel := if g.xf then 0.001 else 0.002
+                for t in 0..ntok
+                    for c in 0..wide
+                        r := c - 2
+                        v := gm[t * wide + c]
+                        if r < 0 or r >= rows
+                            assert(
+                                v == 7.0,
+                                "std.gpu.55: MLX-shaped {g.name()} shape {shape} wrote outside its slice",
+                            )
+                        else
+                            i := t * rows + r
+                            rv := if g.res then resv[t * wide + c] else 0.0
+                            ok := (v - rv - want[i]).abs() <= rel * (mag[i] + rv.abs()) + 0.000001
+                            assert(
+                                ok,
+                                "std.gpu.55: MLX-shaped {g.name()} shape {shape} element {i}: {v}, want {want[i]}",
+                            )
+        # std.gpu.55: the SwiGLU epilogue (`GemmX.glu`): rows 0 .. rows / 2 the gate, the rest the up product, `bias` theirs;
+        # silu(g) * u moves by at most 1.1 |u| for an error in g and |g| for one in u
+        if not dev.spirv()
+            half_rows := rows / 2
+            gx := [
+                quant.GemmX(glu: true),
+                quant.GemmX(bn: 128, wm: 1, glu: true, oh: true),
+                quant.GemmX(bm: 64, bn: 64, hmma: true, sgl: true, glu: true),
+                quant.GemmX(bn: 32, glu: true, oh: true),
+            ]
+            og := dev.buffer(4 * ntok * half_rows)?
+            for g in gx
+                if cols % g.bk != 0
+                    continue
+                pg := quant.gemm_x_pipeline(dev, g)?
+                dev.run_all([quant.gemm_x_job_ex(
+                    pg,
+                    g,
+                    w,
+                    sc,
+                    bi,
+                    x,
+                    bias,
+                    og,
+                    og,
+                    half_rows,
+                    cols,
+                    ntok,
+                    group,
+                    0,
+                    true,
+                    half_rows,
+                    0,
+                    [],
+                )])?
+                gv := if g.oh then read_halves(
+                    og,
+                    ntok * half_rows,
+                ) else og.read_f32(ntok * half_rows)
+                for t in 0..ntok
+                    for r in 0..half_rows
+                        gs := want[t * rows + r]
+                        us := want[t * rows + half_rows + r]
+                        wantg := gs / (1.0 + (-gs).exp()) * us
+                        bound := 0.002
+                            * (1.1 * mag[t * rows + r] * us.abs() + gs.abs() * mag[t * rows + half_rows + r])
+                            + 0.001 * wantg.abs()
+                            + 0.000001
+                        v := gv[t * half_rows + r]
+                        assert(
+                            (v - wantg).abs() <= bound,
+                            "std.gpu.55: MLX-shaped {g.name()} SwiGLU shape {shape} token {t} row {r}: {v}, want {wantg}",
+                        )
         # std.gpu.55: 256 threads a threadgroup (`gemm_f_pipeline_threads`), the tiles of 16 or more tokens
         for k in 0..6
             bt := [16, 32, 64][k % 3]

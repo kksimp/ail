@@ -57,8 +57,9 @@ fn float_max(a float, b float) float
 #
 # Algorithms after Sun's fdlibm (1993, permissive licence; the same code
 # FreeBSD's libm uses as msun), rewritten in the native subset: exp, ln,
-# sin, cos, tan, atan, atan2, pow, hypot, cbrt and log10; `expm1` and `tanh`
-# (fdlibm's s_expm1.c and s_tanh.c) serve the tensor activations. Each is accurate
+# sin, cos, tan, atan, atan2, pow, hypot, cbrt and log10; `expm1`, `tanh`, `sinh`
+# and `cosh` (fdlibm's s_expm1.c, s_tanh.c, e_sinh.c, e_cosh.c) serve the tensor activations; `log1p`, `asinh`,
+# `acosh` and `atanh` (s_log1p.c, s_asinh.c, e_acosh.c, e_atanh.c) are float methods (type.num.21). Each is accurate
 # to about one unit in the last place; `ail` tests compare them with the
 # platform's libm (see NOTICE and docs/decisions/0592).
 
@@ -288,6 +289,189 @@ fn float_tanh(x float) float
     if neg
         return 0.0 - z
     z
+
+## cosh(x) (after fdlibm e_cosh.c): below 22 it is `1 + t * t / (2 (1 + t))` over `t = expm1(|x|)`, which stays within
+## one unit in the last place where fdlibm's `exp(|x|) / 2 + 1 / (2 exp(|x|))` can be off by one more; above that fdlibm's
+## `exp` forms; past the overflow threshold (710.4758600739439) the result is infinity.
+fn float_cosh(x float) float
+    ix := fm_hi(x)
+    if ix >= 2146435072
+        return x * x
+    ax := x.abs()
+    if ix < 1077280768
+        t := float_expm1(ax)
+        w := 1.0 + t
+        if ix < 1015021568
+            return w
+        return 1.0 + (t * t) / (w + w)
+    if ix < 1082535490
+        return 0.5 * float_exp(ax)
+    if ax <= 710.4758600739439
+        w := float_exp(0.5 * ax)
+        t := 0.5 * w
+        return t * w
+    fm_inf()
+
+## sinh(x) (fdlibm e_sinh.c): odd, keeps the sign of a zero; infinity of the sign of `x` past the
+## overflow threshold.
+fn float_sinh(x float) float
+    ix := fm_hi(x)
+    if ix >= 2146435072
+        return x + x
+    h := if fm_sign(x) then -0.5 else 0.5
+    ax := x.abs()
+    if ix < 1077280768
+        if ix < 1043333120
+            return x
+        t := float_expm1(ax)
+        if ix < 1072693248
+            return h * (2.0 * t - t * t / (t + 1.0))
+        return h * (t + t / (t + 1.0))
+    if ix < 1082535490
+        return h * float_exp(ax)
+    if ax <= 710.4758600739439
+        w := float_exp(0.5 * ax)
+        t := h * w
+        return t * w
+    if fm_sign(x)
+        return 0.0 - fm_inf()
+    fm_inf()
+
+## The high 32 bits of `x` as a signed 32-bit value (fdlibm's GET_HIGH_WORD): negative for a negative `x`.
+fn fm_hi_signed(x float) int
+    h := float_bits(x).shr(32).bit_and(4294967295)
+    if h >= 2147483648
+        return h - 4294967296
+    h
+
+## `u` with its high 32 bits replaced by `hi` (fdlibm's SET_HIGH_WORD); the low 32 bits are kept.
+fn fm_set_hi(u float, hi int) float
+    bits_float(float_bits(u).bit_and(4294967295).bit_or(hi.shl(32)))
+
+## log(1 + x) (fdlibm s_log1p.c; Copyright (C) 1993 by Sun Microsystems, Inc., see NOTICE): exact near 0 where
+## `(1.0 + x).ln()` loses the low bits of `x`. -1 gives negative infinity, below -1 (and negative infinity) nan.
+fn float_log1p(x float) float
+    hx := fm_hi_signed(x)
+    ax := hx.bit_and(2147483647)
+    mut k := 1
+    mut f := 0.0
+    mut hu := 0
+    mut c := 0.0
+    if hx < 1071284858
+        if ax >= 1072693248
+            if x == -1.0
+                return 0.0 - fm_inf()
+            return fm_nan()
+        if ax < 1042284544
+            if ax < 1016070144
+                return x
+            return x - x * x * 0.5
+        if hx > 0 or hx <= -1076707644
+            k = 0
+            f = x
+            hu = 1
+    if hx >= 2146435072
+        return x + x
+    if k != 0
+        mut u := x
+        if hx < 1128267776
+            u = 1.0 + x
+            hu = fm_hi_signed(u)
+            k = hu.shr(20) - 1023
+            c = if k > 0 then 1.0 - (u - x) else x - (u - 1.0)
+            c = c / u
+        else
+            hu = fm_hi_signed(u)
+            k = hu.shr(20) - 1023
+            c = 0.0
+        hu = hu.bit_and(1048575)
+        if hu < 434334
+            u = fm_set_hi(u, hu.bit_or(1072693248))
+        else
+            k += 1
+            u = fm_set_hi(u, hu.bit_or(1071644672))
+            hu = (1048576 - hu).shr(2)
+        f = u - 1.0
+    hfsq := 0.5 * f * f
+    dk := k.to_float()
+    if hu == 0
+        if f == 0.0
+            if k == 0
+                return 0.0
+            return dk * LN2HI + (c + dk * LN2LO)
+        r0 := hfsq * (1.0 - 0.66666666666666666 * f)
+        if k == 0
+            return f - r0
+        return dk * LN2HI - ((r0 - (dk * LN2LO + c)) - f)
+    s := f / (2.0 + f)
+    z := s * s
+    r := z
+        * (6.666666666666735130e-01 + z * (3.999999999940941908e-01 + z * (2.857142874366239149e-01 + z * (2.222219843214978396e-01 + z * (1.818357216161805012e-01 + z * (1.531383769920937332e-01 + z * 1.479819860511658591e-01))))))
+    if k == 0
+        return f - (hfsq - s * (hfsq + r))
+    dk * LN2HI - ((hfsq - (s * (hfsq + r) + (dk * LN2LO + c))) - f)
+
+## ln 2 to double precision (fdlibm's `ln2` in s_asinh.c and e_acosh.c).
+FM_LN2 := 6.93147180559945286227e-01
+
+## asinh(x) (fdlibm s_asinh.c): odd, keeps the sign of a zero; `ln(2|x|)` above 2^28, `log1p` below 2.
+fn float_asinh(x float) float
+    ix := fm_hi(x)
+    if ix >= 2146435072
+        return x + x
+    if ix < 1043333120
+        return x
+    t := x.abs()
+    mut w := 0.0
+    if ix > 1102053376
+        w = float_ln(t) + FM_LN2
+    elif ix > 1073741824
+        w = float_ln(2.0 * t + 1.0 / ((x * x + 1.0).sqrt() + t))
+    else
+        tt := x * x
+        w = float_log1p(t + tt / (1.0 + (1.0 + tt).sqrt()))
+    if fm_sign(x)
+        return 0.0 - w
+    w
+
+## acosh(x) (fdlibm e_acosh.c): nan below 1, 0 at 1, `ln(2x)` above 2^28, `log1p` below 2.
+fn float_acosh(x float) float
+    if x != x
+        return x
+    if x < 1.0
+        return fm_nan()
+    hx := fm_hi(x)
+    if hx >= 1102053376
+        if hx >= 2146435072
+            return x + x
+        return float_ln(x) + FM_LN2
+    if x == 1.0
+        return 0.0
+    if hx > 1073741824
+        return float_ln(2.0 * x - 1.0 / (x + (x * x - 1.0).sqrt()))
+    t := x - 1.0
+    float_log1p(t + (2.0 * t + t * t).sqrt())
+
+## atanh(x) (fdlibm e_atanh.c): odd, keeps the sign of a zero; 1 and -1 give infinities of their sign, beyond them nan.
+fn float_atanh(x float) float
+    if x != x
+        return x
+    a := x.abs()
+    if a > 1.0
+        return fm_nan()
+    if a == 1.0
+        return x / 0.0
+    if fm_hi(x) < 1043333120
+        return x
+    mut t := 0.0
+    if a < 0.5
+        t = a + a
+        t = 0.5 * float_log1p(t + t * a / (1.0 - a))
+    else
+        t = 0.5 * float_log1p((a + a) / (1.0 - a))
+    if fm_sign(x)
+        return 0.0 - t
+    t
 
 ## The coefficients of `erf` (fdlibm s_erf.c; Copyright (C) 1993 by Sun Microsystems, Inc., see NOTICE).
 ERF_ERX := 8.45062911510467529297e-01

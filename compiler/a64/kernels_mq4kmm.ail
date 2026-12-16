@@ -1,0 +1,265 @@
+## The `smmla` (FEAT_I8MM, ADR 1365) multi-token Q4_K block sums of `rows_q4_k` (type.bytes.30, type.bytes.33):
+## `rt.vec_mq4k_mmx` (a call's `block_i8` activations laid out once as `smmla` operands, with each token's sub-block sums)
+## and `rt.vec_mq4k_mm` (the `sumi` and `summs` of `rt.vec_mq4k` from that layout). Their AIL bodies in
+## compiler/rt/native/rows_q4kmm.ail are the definitions and give the layout.
+##
+## `rt.vec_mq4k_mm` takes a row pair against every token pair of the lanes at once: `smmla vT, vB, vA` adds the 2 by 2
+## products of a token pair's 8 columns (vB, one `ldr` from the layout) and the row pair's 8 columns (vA), word
+## `2 i + j` token `i` and row `j`. A 32-byte chunk of each row is loaded once and its doublewords zipped (row 0's 8
+## bytes, then row 1's); `and` or `ushr` gives the nibbles of the chunk's low or high sub-block. The scales are applied
+## without a zeroed accumulator a sub-block: vT keeps the running dot `T_j` of sub-blocks 0 to `j`, and after sub-block
+## `j` `sumi += T_j * (s_j - s_{j+1})` (`s_8 = 0`), which adds up to `sum_j s_j * dot_j` (all exact in 32 bits: a dot is
+## under 2^16, a scale 63). The differences are signed bytes (`zip1`, `ext`, `sub` of the two rows' 8 scales), widened to
+## words `[d r0, d r1, d r0, d r1]` (`dup` of a doubleword). `summs` is a second `smmla` pair against the rows' mins (a
+## sub-block sum is `a + 128 c` with `a` and `c` signed bytes from the layout, so `((mins . c) << 7) + mins . a`).
+## Super-block by super-block over the rows (as `rt.vec_mq4k_dp`), so a super-block's operands stay in the first cache.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_mq4kmm_kernel(name str) bool
+    name == "rt.vec_mq4k_mm" or name == "rt.vec_mq4k_mmx"
+
+pub fn gen_mq4kmm_kernel(mut a Asm, name str)
+    if name == "rt.vec_mq4k_mmx"
+        gen_mmx(mut a)
+    else
+        gen_mm4k(mut a)
+
+## `rt.vec_mq4k_mmx(x, xr, nb, tw)`: x0 the activations, x1 the layout's operands, x2 `nb`, x3 `tw` (4, 8 or 16). x4 the
+## layout's sub-block sums. A pass takes four lanes (two pairs) of a super-block: for each step of 8 columns, two
+## column groups (16 bytes, 4 columns of the 4 lanes each) zipped by words into the two pairs' operands, stored, and
+## added in pairs into halfwords (v0 to v7: pair 0's sub-blocks, v8 to v15 pair 1's); then `addp` twice and `uzp` give
+## each token's 8 sub-block sums, split into `s & 127` and `s >> 7` and narrowed to bytes.
+fn gen_mmx(mut a Asm)
+    a.mov_ri(12, 256)
+    a.mul(12, 12, 3)
+    a.mul(13, 12, 2)
+    a.alu_rr("add", 4, 1, 13)
+    a.vmovi8h_7f(30)
+    l16 := a.label()
+    l8 := a.label()
+    a.cmp_ri(3, 16)
+    a.b_cond(EQ, l16)
+    a.cmp_ri(3, 8)
+    a.b_cond(EQ, l8)
+    mmx_body(mut a, 4)
+    a.bind(l8)
+    mmx_body(mut a, 8)
+    a.bind(l16)
+    mmx_body(mut a, 16)
+
+fn mmx_body(mut a Asm, tw int)
+    tp := tw / 2
+    sb := a.label()
+    quad := a.label()
+    a.bind(sb)
+    a.mov_rr(6, 0)
+    a.mov_rr(7, 1)
+    a.mov_rr(8, 4)
+    a.mov_ri(5, tw / 4)
+    a.bind(quad)
+    for ks in 0..32
+        a.ldr_q(16, 6, 8 * ks * tw)
+        a.ldr_q(17, 6, 8 * ks * tw + 4 * tw)
+        a.vzip1_4s(18, 16, 17)
+        a.vzip2_4s(19, 16, 17)
+        a.str_q(18, 7, 16 * ks * tp)
+        a.str_q(19, 7, 16 * ks * tp + 16)
+        j := ks / 4
+        if ks % 4 == 0
+            a.vsaddlp16b(j, 18)
+            a.vsaddlp16b(8 + j, 19)
+        else
+            a.vsadalp16b(j, 18)
+            a.vsadalp16b(8 + j, 19)
+    for i in 0..2
+        hb := 8 * i
+        a.vaddp8h(20, hb, hb + 1)
+        a.vaddp8h(21, hb + 2, hb + 3)
+        a.vaddp8h(22, hb + 4, hb + 5)
+        a.vaddp8h(23, hb + 6, hb + 7)
+        a.vaddp8h(24, 20, 21)
+        a.vaddp8h(26, 22, 23)
+        a.vuzp1_8h(20, 24, 26)
+        a.vuzp2_8h(21, 24, 26)
+        a.vand(22, 20, 30)
+        a.vand(23, 21, 30)
+        a.vsshr8h_7(20, 20)
+        a.vsshr8h_7(21, 21)
+        a.vxtn8b(24, 22)
+        a.vxtn2_16b(24, 23)
+        a.vxtn8b(26, 20)
+        a.vxtn2_16b(26, 21)
+        a.stp_q(24, 26, 8, 32 * i)
+    a.alu_ri("add", 6, 6, 16)
+    a.alu_ri("add", 7, 7, 32)
+    a.alu_ri("add", 8, 8, 64)
+    a.alu_ri("sub", 5, 5, 1)
+    a.cbnz(5, quad)
+    a.alu_rr("add", 0, 0, 12)
+    a.alu_rr("add", 1, 1, 12)
+    a.alu_ri("add", 4, 4, 16 * tw)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, sb)
+    a.ret()
+
+## `rt.vec_mq4k_mm(p, xr, d, nb, rows, tw)` (x0 to x5). x9 the bytes of a row of weights, x10 of a row's sums, x11 of a
+## super-block's operands, x12 the sub-block sums of the super-block, x13 their bytes (and of a super-block's sums);
+## x6, x15 the row pair's weights, x7, x14 its sums, x8 the pairs left. x16, x17, x5 hold 0x3f, 0x0f and 0x03 in every
+## byte for the scales' unpacking into x19 to x22 (x23 to x26 scratch); these are saved.
+fn gen_mm4k(mut a Asm)
+    for k in 0..4
+        a.push_pair(19 + 2 * k, 20 + 2 * k)
+    a.mov_ri(12, 144)
+    a.mul(9, 3, 12)
+    a.shift_ri("lsl", 13, 5, 4)
+    a.mul(10, 13, 3)
+    a.shift_ri("lsl", 11, 5, 8)
+    a.mul(12, 11, 3)
+    a.alu_rr("add", 12, 1, 12)
+    a.mov_ri(16, 1061109567)
+    a.mov_ri(17, 252645135)
+    a.vmovi_0f(25)
+    done := a.label()
+    l16 := a.label()
+    l8 := a.label()
+    a.cmp_ri(5, 16)
+    a.b_cond(EQ, l16)
+    a.cmp_ri(5, 8)
+    a.b_cond(EQ, l8)
+    mm4k_body(mut a, 4, done)
+    a.bind(l8)
+    mm4k_body(mut a, 8, done)
+    a.bind(l16)
+    mm4k_body(mut a, 16, done)
+    a.bind(done)
+    for k in 0..4
+        q := 3 - k
+        a.pop_pair(19 + 2 * q, 20 + 2 * q)
+    a.ret()
+
+fn mm4k_body(mut a Asm, tw int, done int)
+    sb := a.label()
+    pair := a.label()
+    pend := a.label()
+    next := a.label()
+    a.mov_ri(5, 50529027)
+    a.bind(sb)
+    a.mov_rr(6, 0)
+    a.mov_rr(7, 2)
+    a.shift_ri("lsr", 8, 4, 1)
+    a.bind(pair)
+    a.cbz(8, pend)
+    a.alu_rr("add", 15, 6, 9)
+    mm4k_pair(mut a, tw, false)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_rr("add", 7, 7, 10)
+    a.alu_rr("add", 7, 7, 10)
+    a.alu_ri("sub", 8, 8, 1)
+    a.b(pair)
+    a.bind(pend)
+    a.logic_ri("and", 14, 4, 1)
+    a.cbz(14, next)
+    a.mov_rr(15, 6)
+    mm4k_pair(mut a, tw, true)
+    a.bind(next)
+    a.alu_ri("add", 0, 0, 144)
+    a.alu_rr("add", 2, 2, 13)
+    a.alu_rr("add", 1, 1, 11)
+    a.alu_rr("add", 12, 12, 13)
+    a.alu_ri("sub", 3, 3, 1)
+    a.cbnz(3, sb)
+    a.b(done)
+
+## The scales (into x`s`) and mins (x`m`) of the super-block at x`p` as 8 bytes each (`bq_sm`).
+fn mm4k_unpack(mut a Asm, p int, s int, m int)
+    a.ldr_w_off(23, p, 1)
+    a.ldr_w_off(24, p, 3)
+    a.ldr_w_off(14, p, 2)
+    for which in 0..2
+        src := if which == 0 then 23 else 14
+        out := if which == 0 then s else m
+        a.alu_rr("and", out, src, 16)
+        if which == 0
+            a.alu_rr("and", 25, 24, 17)
+        else
+            a.shift_ri("lsr", 25, 24, 4)
+            a.alu_rr("and", 25, 25, 17)
+        a.shift_ri("lsr", 26, src, 6)
+        a.alu_rr("and", 26, 26, 5)
+        a.shift_ri("lsl", 26, 26, 4)
+        a.alu_rr("orr", 25, 25, 26)
+        a.shift_ri("lsl", 25, 25, 32)
+        a.alu_rr("orr", out, out, 25)
+
+## The row pair at x6 and x15 against every token pair: the sums of this super-block, stored from x7 (and x7 + x10 for
+## the second row unless `odd`).
+fn mm4k_pair(mut a Asm, tw int, odd bool)
+    tp := tw / 2
+    mm4k_unpack(mut a, 6, 19, 21)
+    mm4k_unpack(mut a, 15, 20, 22)
+    # The scale differences of the two rows as words: v27 sub-blocks 0 and 1, v28 2 and 3, v29 4 and 5, v30 6 and 7.
+    a.fmov_dx(16, 19)
+    a.fmov_dx(17, 20)
+    a.vzip1_16b(18, 16, 17)
+    a.vzero(31)
+    a.vext(19, 18, 31, 2)
+    a.vsub16b(18, 18, 19)
+    a.vsshll(16, 18)
+    a.vsshll_hi(17, 18)
+    a.vsxtl4s(27, 16)
+    a.vsxtl4s_hi(28, 16)
+    a.vsxtl4s(29, 17)
+    a.vsxtl4s_hi(30, 17)
+    for t in 0..tp
+        a.vzero(t)
+        a.vzero(8 + t)
+    for c in 0..4
+        a.ldp_q(16, 17, 6, 16 + 32 * c)
+        a.ldp_q(18, 19, 15, 16 + 32 * c)
+        a.vzip1_2d(20, 16, 18)
+        a.vzip2_2d(21, 16, 18)
+        a.vzip1_2d(22, 17, 19)
+        a.vzip2_2d(23, 17, 19)
+        for h in 0..2
+            j := 2 * c + h
+            for kk in 0..4
+                if h == 0
+                    a.vand(24, 20 + kk, 25)
+                else
+                    a.vushr16b(24, 20 + kk, 4)
+                ks := 4 * j + kk
+                for t in 0..tp
+                    a.ldr_q(16 + t % 4, 1, 16 * (ks * tp + t))
+                    a.vsmmla(t, 16 + t % 4, 24)
+            if j % 2 == 0
+                a.vdup(26, 27 + j / 2)
+            else
+                a.vdup_hi(26, 27 + j / 2)
+            for t in 0..tp
+                a.vmla4s(8 + t, t, 26)
+    # summs: the mins of the two rows (v24) against each pair's `c` then `a` bytes.
+    a.fmov_dx(24, 21)
+    a.fmov_dx(31, 22)
+    a.vins_hi(24, 31)
+    for t in 0..tp
+        a.vzero(t)
+        a.ldp_q(16, 17, 12, 32 * t)
+        a.vsmmla(t, 17, 24)
+        a.vshl4(t, t, 7)
+        a.vsmmla(t, 16, 24)
+    a.alu_rr("add", 14, 7, 10)
+    for q in 0..tp / 2
+        for h in 0..2
+            base := if h == 0 then 8 else 0
+            off := 8 * tw * h + 32 * q
+            a.vuzp1_4s(16, base + 2 * q, base + 2 * q + 1)
+            a.vuzp2_4s(17, base + 2 * q, base + 2 * q + 1)
+            a.vsxtl2d(18, 16)
+            a.vsxtl2d_hi(19, 16)
+            a.stp_q(18, 19, 7, off)
+            if not odd
+                a.vsxtl2d(20, 17)
+                a.vsxtl2d_hi(21, 17)
+                a.stp_q(20, 21, 14, off)

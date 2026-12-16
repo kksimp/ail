@@ -1,0 +1,263 @@
+## Times the prefill products of a Qwen-style 1.5B layer (qkv 2048, o 1536, gate_up 17920 rows of 1536 columns, down 1536 of
+## 8960) on MLX 4-bit weights (groups of 64) on Metal: `gemm_f_pipeline` (`gemm_u4f`, half weights, tile 32: the Prefiller's
+## default) against the MLX-shaped `gemm_x_pipeline` (`gemm_mx`, std.gpu.55) in each shape and option, for batches of 128, 512
+## and 1024 tokens. Prints each one's ms and TFLOP/s per matrix, the layer's total, and the largest difference of its outputs
+## from `gemm_u4f`'s. `xh` reads the activations as half precision from device memory (the Prefiller's are f32): it shows
+## what producing half activations would gain. The weights are made up, so only the time counts.
+## Then the epilogues (`gemm_x_job_ex`) at each of `AIL_GPU_MX_GU` and `AIL_GPU_MX_DOWN` (default 64 64 32 hmma): gate_up
+## plain, with the SwiGLU (`glu`) and written as half (`glu oh`); down plain, adding the residual (`res`) and reading half
+## activations too (`xh res`, after `glu oh`). The plain rows leave out the passes the epilogues remove (the SwiGLU, the add):
+## `AIL_GPU_PREFILL_TIMING=1` times those.
+## Run: `./ail run tools/gpu/layer/mxbench.ail [REPS] [VARIANTS]`, VARIANTS a `;`-separated list of `AIL_GPU_GEMM_MX` values
+## (default: the list below).
+use std.gpu
+use std.gpu.quant
+use std.env
+use std.time
+
+## The half-precision bits of (k - 8) / 16 for k 0 to 15, the activations' values.
+XH := [
+    47104,
+    46848,
+    46592,
+    46336,
+    46080,
+    45568,
+    45056,
+    44032,
+    0,
+    11264,
+    12288,
+    12800,
+    13312,
+    13568,
+    13824,
+    14080,
+]
+
+VARIANTS := [
+    "32 32 32",
+    "32 32 32 nopf",
+    "32 32 32 hmma",
+    "32 32 32 hmma sgl",
+    "32 32 32 db",
+    "32 32 32 xf",
+    "32 32 64",
+    "32 64 32",
+    "64 32 32",
+    "64 64 32",
+    "64 64 32 hmma sgl",
+    "64 64 32 db",
+    "64 64 64",
+    "32 128 32",
+    "32 32 32 xh",
+    "64 64 32 xh",
+    "32 64 32 wm1",
+    "32 128 32 wm1 hmma sgl",
+    "64 64 32 hmma",
+    "32 64 32 hmma",
+    "32 64 32 hmma sgl",
+    "64 32 32 hmma",
+    "64 64 64 hmma",
+    "64 64 32 hmma nopf",
+    "64 64 32 hmma db",
+]
+
+fn noise(n int, seed int) bytes
+    mut xs := List[u8]()
+    mut s := seed * 2654435761 % 4294967296
+    for _i in 0..4096
+        s = (s * 1103515245 + 12345) % 2147483648
+        xs.push((s / 65536 % 256).to_u8())
+    mut b := bytes.from_list(xs)
+    while b.len() < n
+        b = b.concat(b)
+    b[0..n]
+
+## `n` 16-bit numbers `h` as bytes.
+fn halves(n int, h int) bytes
+    mut xs := List[u8]()
+    for _i in 0..n
+        xs.push((h % 256).to_u8())
+        xs.push((h / 256).to_u8())
+    bytes.from_list(xs)
+
+fn ms(ns int) float
+    ns.to_float() / 1000000.0
+
+fn time_jobs(dev gpu.Device, jobs List[gpu.Job], reps int) float ! gpu.GpuError
+    dev.run_all(jobs)?
+    t0 := time.mono_ns()
+    for _ in 0..reps
+        dev.run_all(jobs)?
+    ms(time.mono_ns() - t0) / reps.to_float()
+
+## The `GemmX` of an `AIL_GPU_GEMM_MX`-style text (with the words `xh`, `wm1`, `wm4`).
+fn shape_of(text str) quant.GemmX
+    quant.gemm_x_parse(text)
+
+## Times `g` with the epilogue options of `opts` (words glu, oh, res, xh) on `rows` x `cols` for `ntok` tokens: ms.
+fn time_epi(
+    dev gpu.Device,
+    base quant.GemmX,
+    opts str,
+    rows int,
+    cols int,
+    ntok int,
+    reps int,
+) float ! gpu.GpuError
+    mut g := base
+    for wd in opts.split(" ")
+        if wd == "glu"
+            g.glu = true
+        elif wd == "oh"
+            g.oh = true
+        elif wd == "res"
+            g.res = true
+        elif wd == "xh"
+            g.xh = true
+    group := 64
+    w := dev.upload(noise(rows * cols / 2, rows + cols))?
+    sc := dev.upload(halves(rows * cols / group, 0x2400))?
+    bi := dev.upload(halves(rows * cols / group, 0xB000))?
+    x := dev.upload(halves(ntok * cols * 2, 0x3000))?
+    bias := dev.buffer(4 * rows)?
+    orows := if g.glu then rows / 2 else rows
+    out := dev.buffer(4 * ntok * orows)?
+    res := dev.buffer(4 * ntok * orows)?
+    p := quant.gemm_x_pipeline(dev, g)?
+    j := quant.gemm_x_job_ex(
+        p,
+        g,
+        w,
+        sc,
+        bi,
+        x,
+        bias,
+        out,
+        res,
+        orows,
+        cols,
+        ntok,
+        group,
+        0,
+        false,
+        orows,
+        0,
+        [],
+    )
+    time_jobs(dev, [j], reps)
+
+## The epilogues' table (see the header).
+fn epilogues(dev gpu.Device, reps int) ! gpu.GpuError
+    gu := quant.gemm_x_parse(env.get("AIL_GPU_MX_GU") else "64 64 32 hmma")
+    dn := quant.gemm_x_parse(env.get("AIL_GPU_MX_DOWN") else "64 64 32 hmma")
+    for ntok in [128, 512, 1024]
+        mut line := "{ntok} tokens, epilogues: gate_up [{gu.name()}]"
+        for opts in ["", "glu", "glu oh"]
+            line = "{line} {opts}: {time_epi(dev, gu, opts, 17920, 1536, ntok, reps)?:.3} ms;"
+        line = "{line}\n  down [{dn.name()}]"
+        for opts in ["", "res", "xh res"]
+            line = "{line} {opts}: {time_epi(dev, dn, opts, 1536, 8960, ntok, reps)?:.3} ms;"
+        print(line)
+
+fn main() ! gpu.GpuError
+    args := env.args()
+    reps := if args.len() > 0 then (args[0].to_int() else 10) else 10
+    names := if args.len() > 1 then args[1].split(";") else VARIANTS
+    dev := gpu.open()?
+    if dev.spirv()
+        print("mxbench: the MLX-shaped product runs on Metal only ({dev.name()})")
+        return
+    print("mxbench: {dev.name()}, {reps} reps")
+    shapes := [[2048, 1536], [1536, 1536], [17920, 1536], [1536, 8960]]
+    labels := ["qkv", "o", "gate_up", "down"]
+    group := 64
+    nv := names.len() + 1
+    for ntok in [128, 512, 1024]
+        mut total := [0.0 for _i in 0..nv]
+        mut diff := [0.0 for _i in 0..nv]
+        for si in 0..shapes.len()
+            rows := shapes[si][0]
+            cols := shapes[si][1]
+            w := dev.upload(noise(rows * cols / 2, rows + cols))?
+            # scales 1/64 and biases -1/8 (half bits 0x2400 and 0xB000), so the outputs stay small
+            sc := dev.upload(halves(rows * cols / group, 0x2400))?
+            bi := dev.upload(halves(rows * cols / group, 0xB000))?
+            xv := [((t * 7 + t / 5) % 16 - 8).to_float() / 16.0 for t in 0..ntok * cols]
+            x := dev.buffer(4 * ntok * cols)?
+            x.write_f32(xv)
+            mut hb := List[u8]()
+            for t in 0..ntok * cols
+                h := XH[(t * 7 + t / 5) % 16]
+                hb.push((h % 256).to_u8())
+                hb.push((h / 256).to_u8())
+            xh := dev.upload(bytes.from_list(hb))?
+            bias := dev.buffer(4 * rows)?
+            out0 := dev.buffer(4 * ntok * rows)?
+            out := dev.buffer(4 * ntok * rows)?
+            mut line := "{ntok} tokens {labels[si]} {rows} x {cols}:"
+            flop := 2.0 * rows.to_float() * cols.to_float() * ntok.to_float()
+            p0 := quant.gemm_f_pipeline(dev, 32, true, false)?
+            j0 := quant.gemm_f_job(
+                p0,
+                w,
+                sc,
+                bi,
+                x,
+                bias,
+                out0,
+                rows,
+                cols,
+                ntok,
+                group,
+                0,
+                false,
+                32,
+                [],
+            )
+            t0 := time_jobs(dev, [j0], reps)?
+            total[0] = total[0] + t0
+            line = "{line}\n  u4f {t0:.3} ms ({flop / (t0 * 1000000000.0):.2} TFLOP/s)"
+            want := out0.read_f32(ntok * rows)
+            mut top := 0.0
+            for v in want
+                top = top.max(v.abs())
+            for vi in 0..names.len()
+                g := shape_of(names[vi])
+                if cols % g.bk != 0
+                    continue
+                p := quant.gemm_x_pipeline(dev, g)?
+                j := quant.gemm_x_job(
+                    p,
+                    g,
+                    w,
+                    sc,
+                    bi,
+                    if g.xh then xh else x,
+                    bias,
+                    out,
+                    rows,
+                    cols,
+                    ntok,
+                    group,
+                    0,
+                    false,
+                    rows,
+                    0,
+                    [],
+                )
+                t := time_jobs(dev, [j], reps)?
+                total[vi + 1] = total[vi + 1] + t
+                got := out.read_f32(ntok * rows)
+                mut d := 0.0
+                for i in 0..ntok * rows
+                    d = d.max((got[i] - want[i]).abs())
+                diff[vi + 1] = diff[vi + 1].max(d / top.max(0.000001))
+                line = "{line}\n  mx [{names[vi]}] {t:.3} ms ({flop / (t * 1000000000.0):.2} TFLOP/s, {t0 / t:.2}x)"
+            print(line)
+        mut sum := "{ntok} tokens, a layer's products: u4f {total[0]:.3} ms"
+        for vi in 0..names.len()
+            sum = "{sum}\n  mx [{names[vi]}] {total[vi + 1]:.3} ms ({total[0] / total[vi + 1].max(0.000001):.2}x, largest difference {diff[vi + 1]:.2e} of the largest output)"
+        print(sum)
+    epilogues(dev, reps)?
