@@ -12,13 +12,13 @@ pub fn is_aes_kernel(name str) bool
     name == "rt.aes_hw_ok"
         or name == "rt.aes_hw_blocks"
         or name == "rt.aes_hw_ghash"
-        or name == "rt.aes_hw_sub4"
+        or name == "rt.aes_hw_sub"
 
 pub fn gen_aes_kernel(mut a Asm, name str)
     match name
         "rt.aes_hw_ok" => kernel_aes_ok(mut a)
         "rt.aes_hw_blocks" => kernel_aes_blocks(mut a)
-        "rt.aes_hw_sub4" => kernel_aes_sub4(mut a)
+        "rt.aes_hw_sub" => kernel_aes_sub(mut a)
         _ => kernel_aes_ghash(mut a)
 
 ## `rt.aes_hw_ok() int`: 1 when the CPU has AES-NI, PCLMULQDQ and SSSE3
@@ -34,18 +34,6 @@ fn kernel_aes_ok(mut a Asm)
     a.setcc(CC_E, RAX)
     a.movzx8_rr(RAX, RAX)
     a.pop(RBX)
-    a.ret()
-
-## `rt.aes_hw_sub4(w) int`: the S-box of each byte of the low 32 bits of rdi, in the low 32 bits of
-## rax. `w` goes to all four columns (`pshufd` 0), so ShiftRows moves nothing, and `aesenclast` with a
-## zero key leaves SubBytes.
-fn kernel_aes_sub4(mut a Asm)
-    a.vmovq_xr(0, RDI)
-    a.sse_rr(102, 0, 112, 0, 0)
-    a.byte(0)
-    a.pxor_rr(1, 1)
-    a.aesenclast_rr(0, 1)
-    a.vmovq_rx(RAX, 0)
     a.ret()
 
 ## `rt.aes_hw_blocks(rk, nr, src, n, dst)`: encrypt `n` independent 16-byte
@@ -79,6 +67,16 @@ fn kernel_aes_blocks(mut a Asm)
     a.alu_ri("sub", RCX, 1)
     a.jcc(CC_NE, blocks)
     a.bind(done)
+    a.ret()
+
+## `rt.aes_hw_sub(p)`: the 16 bytes at `p` become ShiftRows(SubBytes(them)),
+## `aesenclast` with a zero round key (#2428: the key schedule's SubWord, as
+## `aeskeygenassist` does it). rdi = p.
+fn kernel_aes_sub(mut a Asm)
+    a.movdqu_rm(0, at(RDI, 0))
+    a.pxor_rr(1, 1)
+    a.aesenclast_rr(0, 1)
+    a.movdqu_mr(at(RDI, 0), 0)
     a.ret()
 
 ## `rt.aes_hw_ghash(h, y, p, n)`: `y = (y ^ block) * h` in GF(2^128) for each

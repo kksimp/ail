@@ -2,8 +2,7 @@
 ## operations on constants that can't trap, checks that a constant operand
 ## or a dominating comparison rules out (expr.arith.4), checks and
 ## comparisons that function-wide value ranges decide (vrange.ail, ADR 1063),
-## `x % 2^k == 0` as a bit test, and a rotation written with shifts as one `ror`
-## (native.rot.1). Each rewrite keeps the value's id, so uses need no
+## and `x % 2^k == 0` as a bit test. Each rewrite keeps the value's id, so uses need no
 ## renaming; `simplify` then drops what died.
 
 MAX := 9223372036854775807
@@ -229,24 +228,6 @@ fn Folder.rewrite(mut self, i Inst, mut vals List[Ty], mut names List[str]) List
             if d := self.int_of(i.arg(1))
                 if d != 0 and (i.op == "rem" or d != -1)
                     r.site = -1
-        elif i.op == "shl" or i.op == "shr"
-            # expr.bit.2: a constant count in 0..=63 can't trap.
-            if c := self.int_of(i.arg(1))
-                if c >= 0 and c <= 63
-                    r.site = -1
-        elif i.op == "bor" and self.rotation(i) != none
-            # `x.shr(k).bit_and(2^(64-k) - 1).bit_or(x.shl(64 - k))` is `x` rotated right by `k`:
-            # one `ror` (native.rot.1).
-            rot := self.rotation(i) else [0, 0]
-            kv := vals.len()
-            vals.push(Ty.Int)
-            names.push("")
-            self.defs.push(-1)
-            mut p := inst(i.dst, "prim", [rot[0], kv])
-            p.name = "rotr64"
-            self.defs[p.dst] = self.insts.len()
-            self.insts.push(p)
-            return [konst(kv, rot[1]), p]
         elif i.op == "eq" or i.op == "ne"
             if self.int_of(i.arg(1)) == 0
                 if m := self.low_bits(i.arg(0))
@@ -267,25 +248,6 @@ fn Folder.rewrite(mut self, i Inst, mut vals List[Ty], mut names List[str]) List
         self.defs[r.dst] = self.insts.len()
         self.insts.push(r)
     [r]
-
-## `[x, k]` when `i`, a `bor`, is `x.shr(k).bit_and(2^(64-k) - 1)` or-ed with `x.shl(64 - k)`, in
-## either order, for 1 <= k <= 63: the rotation of `x` right by `k`.
-fn Folder.rotation(self, i Inst) List[int]?
-    for side in 0..2
-        lo := self.def(i.arg(side)) else continue
-        hi := self.def(i.arg(1 - side)) else continue
-        if lo.op != "band" or hi.op != "shl"
-            continue
-        for m in 0..2
-            mask := self.int_of(lo.arg(1 - m)) else continue
-            sh := self.def(lo.arg(m)) else continue
-            if sh.op != "shr" or sh.arg(0) != hi.arg(0)
-                continue
-            k := self.int_of(sh.arg(1)) else continue
-            up := self.int_of(hi.arg(1)) else continue
-            if k >= 1 and k <= 63 and up == 64 - k and mask == MAX.shr(k - 1)
-                return [sh.arg(0), k]
-    none
 
 ## `k - 1` when `v` is `x % k` for a constant `k = 2^n`, n >= 1.
 fn Folder.low_bits(self, v int) int?

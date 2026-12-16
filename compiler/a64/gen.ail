@@ -1160,6 +1160,11 @@ fn Gen.gen_inst(mut self, i mir.Inst)
             self.a.umulh(d, self.gpr(i.arg(0), S0), self.gpr(i.arg(1), S1))
             self.put_gpr(i.dst, d)
         "shl" | "shr" => self.shift(i)
+        "lsr" | "ror" =>
+            # A logical shift or rotation by a constant (mir/rotate.ail).
+            d := self.out_gpr(i.dst, S1)
+            self.a.shift_ri(i.op, d, self.gpr(i.arg(0), S0), self.imm(i.arg(1)) else 0)
+            self.put_gpr(i.dst, d)
         "neg" =>
             r := self.gpr(i.arg(0), S0)
             d := self.out_checked(i.dst, i)
@@ -1836,6 +1841,8 @@ fn Gen.prim(mut self, i mir.Inst)
             self.put_gpr(i.dst, d)
         # Threads and atomics (ADRs 0599, 0600): ARMv8.1 LSE read-modify-write
         # operations, `ldar`/`stlr`, all sequentially consistent.
+        # `prefetch(a)`: a hint that the line at `a` is wanted soon; never faults (`prfm pldl1keep`).
+        "prefetch" => self.a.lprfm(self.gpr(i.arg(0), S0), 0, 0)
         "atomic_load" =>
             d := self.out_gpr(i.dst, S1)
             self.a.ldar(d, self.gpr(i.arg(0), S0))
@@ -1908,11 +1915,6 @@ fn Gen.prim(mut self, i mir.Inst)
             self.a.rev_x(d, self.gpr(i.arg(0), S0))
             if i.name != "bswap64"
                 self.a.shift_ri("lsr", d, d, if i.name == "bswap16" then 48 else 32)
-            self.put_gpr(i.dst, d)
-        "rotr64" =>
-            # A rotation by a constant, from `fold` (native.rot.1): `ror`.
-            d := self.out_gpr(i.dst, S1)
-            self.a.ror_ri(d, self.gpr(i.arg(0), S0), (self.imm(i.arg(1)) else 0) % 64)
             self.put_gpr(i.dst, d)
         "clz64" | "ctz64" | "popcnt64" =>
             # The bit counts (type.num.17): `clz`, `rbit` then `clz`, or the
