@@ -297,6 +297,7 @@ fn allocate_with(f mir.Func, t Target, heads List[int]) Alloc
         weighed: false,
         hot: [],
         func: f,
+        vconst: vconsts_of(f),
         whole: whole,
         held: Map[int, List[int]](),
     )
@@ -684,6 +685,9 @@ struct Scan
     ## of a value it is moved to or from when their ranges do not meet (`slot_for`).
     whole List[List[int]]
     held Map[int, List[int]]
+    ## Whether a value is a `vconst` (x64/gen_vconst.ail): spilled, it is rebuilt at each use (`REMAT`) from the
+    ## read-only data instead of being stored, so it is the cheapest value to spill.
+    vconst List[bool]
 
 ## Whether `v` is live across a call, so it needs a callee-saved register.
 fn Scan.crosses(self, v int) bool
@@ -849,6 +853,8 @@ COMPARES := ["eq", "ne", "lt", "le", "gt", "ge"]
 ## load, so it outranks a value held across the loop (a chain of
 ## accumulator versions otherwise goes through memory one by one).
 fn Scan.cost(self, v int) int
+    if self.vconst[v]
+        return self.weight[v] / 4
     if self.end[v] - self.start[v] <= 64
         return self.weight[v] * 8
     self.weight[v]
@@ -868,6 +874,8 @@ fn Scan.sole(self, a int, v int) bool
 ## the versions of a loop's accumulator then share one slot and the edge back to the loop moves nothing
 ## (kksimp/ail#1598 item 1).
 fn Scan.slot_for(mut self, v int) int
+    if self.vconst[v]
+        return REMAT
     if self.func.vals[v].is_vec()
         at := self.new_slot()
         self.slots += 1
@@ -889,6 +897,15 @@ fn Scan.slot_for(mut self, v int) int
     at := self.new_slot()
     self.held[at] = [v]
     at
+
+## Which values are `vconst`s.
+fn vconsts_of(f mir.Func) List[bool]
+    mut out := [false for _ in 0..f.vals.len()]
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "vconst"
+                out[i.dst] = true
+    out
 
 fn Scan.new_slot(mut self) int
     self.slots += 1

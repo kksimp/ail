@@ -11,6 +11,13 @@ fn Gen.vreg(mut self, v int, scratch int) int
     l := loc[v]
     if is_reg(l)
         return l - codegen.FLOAT_BASE
+    if l == codegen.REMAT and remat[v].op == "vconst"
+        mem := at_sym(self.v32_const(remat[v].imm), 0)
+        if f.vals[v].is_vec4()
+            a.vmovupd_rm(scratch, mem)
+        else
+            a.vmovupd_rm128(scratch, mem)
+        return scratch
     if not is_slot(l)
         unreachable("vector v{v} has no location")
     if f.vals[v].is_vec4()
@@ -139,6 +146,8 @@ fn Gen.vfma_inst(mut self, i mir.Inst)
     l := loc[c]
     if is_reg(l)
         a.vfmadd213pd_rr(X0, xb, l - codegen.FLOAT_BASE, wide)
+    elif l == codegen.REMAT and remat[c].op == "vconst"
+        a.vfmadd213pd_rm(X0, xb, at_sym(self.v32_const(remat[c].imm), 0), wide)
     elif wide
         a.vfmadd213pd_rm(X0, xb, self.vslot4(l), true)
     else
