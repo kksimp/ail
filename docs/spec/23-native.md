@@ -302,6 +302,9 @@ fn main()
 **native.bce.6** — A `push` in a counted loop may skip the test that the
 list is full where, before the loop, the list's spare room is at least the
 number of pushes the loop can make; otherwise the loop with the test runs.
+A push counts only where nothing else in the loop can push to the list: no
+call gets the list, a list that holds it, or a struct that keeps its header
+in place (mem.layout.7), and no store writes into such a struct.
 Such a loop that calls nothing else and reads the list nowhere else may keep
 the list's length in a register and store it back where the loop exits; in a
 program where some operation can shorten a list (`pop`, `clear`, a slice),

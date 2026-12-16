@@ -88,6 +88,12 @@ P_SQOS := 808
 # wakes a sleeping worker only when the queue holds more than the spinners will take.
 P_SPIN := 824
 P_QLEN := 832
+# The region the main thread started last, while its chunks are being taken (else 0): a worker
+# spinning in `spin_for_work` joins it without the queue (`par_join`, conc.par.22).
+P_JOIN := 840
+# The workers running chunks of a region they joined (a bit each): a trap there restarts the
+# worker outside `spin_for_work`, which must give back its `P_SPIN` count (`on_trap`).
+P_JOINED := 848
 # macOS: each worker's restart stack pointer (workers run on pthreads there).
 P_TOP := 1024
 # A thread parked for the collector publishes its stack pointer here, with
@@ -423,6 +429,62 @@ fn task_start(rec int)
     if fresh >= 0
         start_thread(p, fresh)
 
+## Queue `count` runners of the region `grp` under one hold of the lock, and wake the sleepers
+## the spinners will not cover with one futex call (conc.par.22). Queuing them one by one took
+## the lock once a runner, and the workers spinning for the region took it between those
+## (`spin_for_work` saw the first one), so the caller waited for them and paid their wakes
+## before it ran a chunk itself.
+## `reserved` spinners join the region from `P_JOIN` and take none of these.
+fn par_start_runners(p int, grp int, count int, reserved int)
+    if load64(p + P_DET + D_MODE) != 0 or on_spare(p)
+        for _ in 0..count
+            r := task_new(PAR_RUNNER)
+            store64(r + T_ARGS, grp)
+            task_start(r)
+        return
+    first := task_new(PAR_RUNNER)
+    store64(first + T_ARGS, grp)
+    mut last := first
+    for _ in 1..count
+        r := task_new(PAR_RUNNER)
+        store64(r + T_ARGS, grp)
+        store64(last + T_NEXT, r)
+        last = r
+    lock(p + P_LOCK)
+    tail := load64(p + P_TAIL)
+    if tail == 0
+        store64(p + P_HEAD, first)
+    else
+        store64(tail + T_NEXT, first)
+    store64(p + P_TAIL, last)
+    store64(p + P_SEQ, load64(p + P_SEQ) + 1)
+    atomic_add(global(TASKS_LIVE), count)
+    qlen := load64(p + P_QLEN) + count
+    store64(p + P_QLEN, qlen)
+    idle := load64(p + P_IDLE)
+    mut wake := qlen - (atomic_load(p + P_SPIN) - reserved)
+    if wake > idle
+        wake = idle
+    if wake > count
+        wake = count
+    # Workers to start while fewer than the target run and none sleeps (`task_start`, one a runner).
+    mut fresh := 0
+    mut live := load64(p + P_LIVE)
+    if idle == 0
+        while fresh < count
+            and live - load64(p + P_ECNT) - load64(p + P_SCNT) - load64(p + P_BLOCKED) < load64(p + P_TARGET)
+            and live < MAXW
+            live += 1
+            fresh += 1
+    first_new := load64(p + P_LIVE)
+    store64(p + P_LIVE, live)
+    unlock(p + P_LOCK)
+    if wake > 0
+        futex_wake(p + P_SEQ, wake)
+        park_kick(wake)
+    for i in 0..fresh
+        start_thread(p, first_new + i)
+
 ## Worker `idx`: its stack's low page is a guard, then a new thread.
 fn start_thread(p int, idx int)
     if target() == 3
@@ -613,7 +675,9 @@ fn finish_task(rec int, state int)
         chunk_end(rec, state)
         return
     atomic_xchg(rec + T_STATE, state)
-    futex_wake(rec + T_STATE, 2147483647)
+    # Nothing waits for a region's runner: its end needs no wake (a system call a runner, conc.par.22).
+    if load64(rec + T_ID) != PAR_RUNNER
+        futex_wake(rec + T_STATE, 2147483647)
     det_wake(rec + T_STATE)
     atomic_add(global(TASKS_LIVE), -1)
     atomic_add(global(CHAN_EPOCH), 1)
@@ -654,6 +718,10 @@ fn on_trap(kind int, a int, b int, head str, op str, tail str)
     finish_task(rec, 3)
     if load64(p + P_DET + D_MODE) != 0
         det_end(p + P_DET, k + 1)
+    # A chunk of a region it joined from `spin_for_work` (`par_join`): it was counted spinning.
+    if atomic_load(p + P_JOINED).shr(k).bit_and(1) != 0
+        atomic_add(p + P_JOINED, 0 - 1.shl(k))
+        atomic_add(p + P_SPIN, -1)
     restart(stack_top(p, k), k)
 
 ## `t.wait() else ...` and `t.wait()?`: the result, or, when the task trapped,
@@ -1129,7 +1197,7 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     size := (n + chunks - 1) / chunks
     chunks = (n + size - 1) / size
     par_log(n, work, w, chunks)
-    grp := alloc(8 * chunks + 96, KIND_ENV)
+    grp := alloc(8 * chunks + 104, KIND_ENV)
     store64(grp, chunks)
     if wide
         store64(g_wide(grp), 1)
@@ -1157,10 +1225,23 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     mut runners := if worker_index() < 0 and not held then w - 1 else w
     if runners > chunks
         runners = chunks
-    for _ in 0..runners
-        r := task_new(PAR_RUNNER)
-        store64(r + T_ARGS, grp)
-        task_start(r)
+    # Workers spinning for the next region (conc.par.22) join this one from `P_JOIN` (`par_join`):
+    # runners are queued only for the rest, so a region the spinners cover takes no lock and wakes nobody.
+    mut joins := 0
+    if runners > 0
+        and not held
+        and not wide
+        and worker_index() < 0
+        and load64(p + P_DET + D_MODE) == 0
+        and not on_spare(p)
+        joins = atomic_load(p + P_SPIN)
+        if joins > runners
+            joins = runners
+        if joins > 0
+            store64(g_join(grp), joins)
+            atomic_store(p + P_JOIN, grp)
+    if runners > joins
+        par_start_runners(p, grp, runners - joins, joins)
     if wide
         # The runners are queued: wake the efficiency workers (`P_ESEQ` changes after the queue).
         store64(p + P_ESEQ, load64(p + P_ESEQ) + 1)
@@ -1297,6 +1378,10 @@ fn wide_workers(p int)
     for i in 0..k
         start_thread(p, load64(idxs + 8 * i))
 
+## The spinners that may still join the group from `P_JOIN` (`par_join`).
+fn g_join(grp int) int
+    grp + 96 + 8 * load64(grp)
+
 ## 1 when the main thread runs no chunk of the group (`par_start_held`).
 fn g_held(grp int) int
     grp + 48 + 8 * load64(grp)
@@ -1336,9 +1421,12 @@ fn chunk_end(rec int, state int)
 ## How long the caller of a region looks at the end of its chunks before it sleeps, and
 ## how long a worker looks for the next task after a region ended (conc.par.22), in
 ## nanoseconds; a worker looks only within `SPIN_AFTER_NS` of the end of a region.
+## 1.5 ms covers the main thread's work between the regions of a decode step (a norm, the
+## attention of a short context, joining packed inputs): with 200 us the workers slept in
+## about three such gaps a token and each next region waited for their wakes.
 SPIN_CALLER_NS := 100000
-SPIN_NS := 200000
-SPIN_AFTER_NS := 500000
+SPIN_NS := 1500000
+SPIN_AFTER_NS := 2000000
 
 ## A worker with nothing to do: if a region ended a moment ago, or one is still running
 ## (the worker ran one of its chunks), look at the queue for `SPIN_NS` before sleeping; it
@@ -1353,12 +1441,26 @@ fn spin_for_work(p int, idx int) bool
     # share a core with a runner, and every spinner makes a runner late.
     if idx + 1 >= load64(p + P_TARGET)
         return false
-    t0 := time_mono_ns()
+    mut t0 := time_mono_ns()
     if t0 - last > SPIN_AFTER_NS and not busy
         return false
     mut i := 0
     atomic_add(p + P_SPIN, 1)
+    is_e := load64(p + P_EMASK).shr(idx).bit_and(1) != 0
+    # The region this worker last looked at: it looks at a group once, so the spinners do not
+    # load the line its runners count chunks on while they run.
+    mut seen := 0
     while atomic_load(p + P_HEAD) == 0 and atomic_load(global(GC_REQ)) == 0
+        j := atomic_load(p + P_JOIN)
+        if j != seen and not is_e
+            seen = j
+            if j != 0 and par_join(p, idx, j)
+                # It ran chunks of a region: look for the next one for a full spin again. The next
+                # group may have the address of this one (the collector freed it), so forget it.
+                seen = 0
+                t0 = time_mono_ns()
+                i = 0
+                continue
         # A spin-wait hint: on a core with two threads the looker leaves the other its share.
         cpu_pause()
         i += 1
@@ -1366,6 +1468,40 @@ fn spin_for_work(p int, idx int) bool
             atomic_add(p + P_SPIN, -1)
             return false
     # It saw a task: it stays counted until it takes the lock (`worker_main`).
+    true
+
+## A spinning worker joins the region `grp` from `P_JOIN` when the group still has a place for
+## a spinner: it takes chunks as a runner does (`par_run`), with no runner record, queue, lock or
+## wake. It counts as a live task while it runs them, as a runner does: a trap in a chunk takes it
+## off (`chunk_end`) and restarts the worker. A group that has ended is no harm: its chunks are all
+## taken, and the collector waits for this worker (not at a safe point) before it could free the
+## group. Whether it joined.
+fn par_join(p int, idx int, grp int) bool
+    if atomic_add(g_join(grp), -1) <= 0
+        return false
+    # It stays counted in `P_SPIN` while it runs chunks: it spins again the moment they end, and the
+    # main thread, which may start the next region before then, counts on it to join that one too.
+    atomic_add(global(TASKS_LIVE), 1)
+    bit := 1.shl(idx)
+    atomic_add(p + P_JOINED, bit)
+    n := load64(grp)
+    while true
+        c := atomic_add(g_next(grp), 1)
+        if c >= n
+            break
+        if atomic_load(global(GC_REQ)) != 0
+            gc_park()
+        crec := load64(grp + 8 + 8 * c)
+        store64(p + P_CUR + 8 * idx, crec)
+        dispatch(load64(crec + T_ID), crec)
+        store64(p + P_CUR + 8 * idx, 0)
+        chunk_end(crec, 2)
+    held_release(idx + 1)
+    # A failure a chunk left (conc.task.6) is a runner's result, which nothing reads.
+    if failed()
+        _ := err_take()
+    atomic_add(p + P_JOINED, 0 - bit)
+    atomic_add(global(TASKS_LIVE), -1)
     true
 
 ## Wait for every chunk; whether none trapped. The main thread runs chunks itself
@@ -1387,6 +1523,8 @@ fn par_wait(grp int) bool
             dispatch(load64(crec + T_ID), crec)
             store64(p + P_MCHUNK, 0)
             chunk_end(crec, 2)
+    if atomic_load(p + P_JOIN) == grp
+        atomic_store(p + P_JOIN, 0)
     if atomic_load(g_fin(grp)) == 0
         if k < 0
             t0 := time_mono_ns()
