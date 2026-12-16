@@ -1,6 +1,6 @@
 # ADR 0842: Gate on the designer's Mac, no Linux VM
 
-- Status: Accepted (amends [ADR 0085](0085-interim-local-testing-gate.md)); amended by [ADR 0865](0865-no-double-work.md) and [ADR 0925](0925-windows-release-gate.md)
+- Status: Accepted (amends [ADR 0085](0085-interim-local-testing-gate.md)); amended by [ADR 0865](0865-no-double-work.md), [ADR 0925](0925-windows-release-gate.md) and [ADR 1577](1577-short-mac-final-gate.md) (the Mac runs a short final gate after full Linux and Windows gates)
 - Decided by: Designer (2026-10-21 18:43 and 2026-10-22 13:10: "default to testing on my mac and not Linux", "no more in your VM with Linux")
 - Date: 2026-10-22
 

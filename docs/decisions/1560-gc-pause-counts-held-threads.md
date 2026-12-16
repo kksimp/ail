@@ -57,7 +57,9 @@ numbers (Evas-PC) are to come.
 - **ail-llm calling `gc.tune`:** fixes one program; others with the same shape still collect every
   few milliseconds on many threads.
 
-## Amendment 2026-12-12: the floor bounds the heap (draft, for the designer)
+## Amendment 2026-12-12: the floor bounds the heap (opt-in, mem.gc.5)
+
+**Decided by:** Kaleb, 2026-12-16: opt-in only, so the default memory use does not change. `AIL_GC_BOUND=1` turns it on; the text below describes that opt-in policy.
 
 With threads the adaptive floor less the live bytes, and at least half the floor, is the least goal
 (`hg_goal_after`). A program whose live set is a large share of the floor no longer stacks a whole
@@ -69,7 +71,7 @@ token ids in every run): prefill of 228 tokens, default collector, 74 to 92 coll
 span 176 to 143 MB, instructions +0.10% (callgrind); peak RSS 0 to 40 MB lower over 4 runs of both
 collectors; decode unchanged within noise. Collections cost almost no instructions (all policies
 within 0.6%); their cost is the wall time of stopping and waking the pool, which this box cannot
-measure, so the designer decides whether +24% collections in prefill is worth the memory.
+measure, which is why it is opt-in.
 
 Rejected: a lower thread cap for the floor (64 MiB on 4 threads: prefill collections +78% for about
 60 MB of RSS), and needing two shares over 6% in a row before widening (did not remove the start-up

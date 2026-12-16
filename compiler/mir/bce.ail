@@ -12,13 +12,15 @@
 ## native.bce.7-9 (computed starts and steps, and index arithmetic bounded by a
 ## constant; ADR 0622). native.bce.5-6 are cited where they are tested below.
 ## native.bce.21: the tests of `bytes` reads (`AIL_OPT_OFF=bytesbce`).
+## The busy tests of `ref` cells read in a loop with no call (own.ref.7, `AIL_OPT_OFF=refbce`).
 ## native.bce.16: loops that also leave from blocks other than the header,
 ## and `xs[a + i]` with `a` fixed (`AIL_OPT_OFF=mexit` keeps the first out).
 ##
 ## What may change a list's length or elements inside the loop is a call
-## that gets the list (or one that holds it: a list of lists), a `push`, and
-## a `set` on it. A value fetched from a list is treated as a part of that
-## list, so changing the part changes the whole.
+## that gets the list (or one that holds it: a list of lists, or a struct
+## that keeps its header in place, mem.layout.7), a `push`, a `set` on it,
+## and a store into a struct that holds it. A value fetched from a list is
+## treated as a part of that list, so changing the part changes the whole.
 
 ## What a loop needs for one list access to be in bounds.
 struct Need
@@ -159,14 +161,51 @@ fn taint(f Func, defs List[Def], v int, mut marks List[bool])
         marks[x] = true
         x = parent(f, defs, x)
 
-## Whether neither `v` nor a list it is part of is marked.
+## Whether neither `v` nor a list it is part of is marked, nor a value that
+## holds it (`held_marked`).
 fn clean(f Func, defs List[Def], v int, marks List[bool]) bool
     mut x := v
     while x >= 0
-        if marks[x]
+        if marks[x] or held_marked(f, defs, x, marks)
             return false
         x = parent(f, defs, x)
     true
+
+## Whether a value that holds the list `v` is marked (native.bce.6): the
+## struct its header is kept in place in (mem.layout.7), the object it was
+## loaded from, or a list that holds either. A call that gets that struct
+## can push to the list, and a store into it can replace the list's header.
+fn held_marked(f Func, defs List[Def], v int, marks List[bool]) bool
+    i := inst_of(f, defs, v) else return false
+    if i.op != "copy" and i.op != "load"
+        return false
+    mut x := i.arg(0)
+    for _ in 0..16
+        if x < 0
+            return false
+        if is_list(f.vals[x])
+            return not clean(f, defs, x, marks)
+        if marks[x]
+            return true
+        j := inst_of(f, defs, x) else return false
+        if j.op == "copy" or j.op == "load" or j.op == "get"
+            x = j.arg(0)
+        elif j.op == "add"
+            x = j.arg(0)
+            if k := cst(f, defs, x)
+                x = j.arg(1)
+        else
+            return false
+    true
+
+## Mark what a call or a store may change through a value that holds a
+## list (`held_marked`): every operand of a call, the base of a store.
+fn mark_holders(i Inst, mut marks List[bool])
+    if i.op == "call" or i.op == "prim"
+        for a in i.operands()
+            marks[a] = true
+    elif i.op == "store"
+        marks[i.arg(0)] = true
 
 fn is_push(i Inst) bool
     i.op == "call" and is_push_name(i.name)
@@ -592,6 +631,44 @@ fn Guard.emit_need(mut self, nd Need, x int, idx int, hi int, hi_is_len bool)
             self.check(self.emit("le", [hi, room], Ty.Bool))
         _ => self.in_bounds(x, idx, none)
 
+## The cell is not in use: bit 9 of its header word is clear (own.ref.7, `Lower.deref_use`).
+fn Guard.idle(mut self, cell int)
+    hdr := self.value(Ty.Int)
+    mut ld := inst(hdr, "load", [cell])
+    ld.imm = -8
+    self.cur.push(ld)
+    bit := self.emit("band", [hdr, self.konst(512)], Ty.Int)
+    self.check(self.emit("eq", [bit, self.konst(0)], Ty.Bool))
+
+## How many times `v` is read, by instructions and block ends.
+fn uses_of(f Func, v int) int
+    mut n := 0
+    for blk in f.blocks
+        for i in blk.insts
+            for a in i.operands()
+                if a == v
+                    n += 1
+        for a in blk.term.uses()
+            if a == v
+                n += 1
+    n
+
+## The cell whose busy mark `cond`, a value block `b` computes, tests (`Lower.deref_use`: `hdr & 512 == 0` with `hdr`
+## the header word), else none.
+fn busy_test(f Func, defs List[Def], cond int, b int) int?
+    if defs[cond].block != b
+        return none
+    eq := inst_of(f, defs, cond)?
+    if eq.op != "eq" or (const_of(f, defs, eq.arg(1)) else -1) != 0
+        return none
+    bit := inst_of(f, defs, eq.arg(0))?
+    if bit.op != "band" or (const_of(f, defs, bit.arg(1)) else -1) != 512
+        return none
+    hdr := inst_of(f, defs, bit.arg(0))?
+    if hdr.op != "load" or hdr.imm != -8 or not f.vals[hdr.arg(0)].is_ref()
+        return none
+    hdr.arg(0)
+
 ## A value's range from the loops around it, when the loops are counted from
 ## and to constants (or values with such ranges): `ok` says whether it is known.
 struct Iv
@@ -707,6 +784,7 @@ fn floor_loop(f Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, b int) 
         mut marks := [false for _ in 0..f.vals.len()]
         for blk in o.blocks
             for i in f.blocks[blk].insts
+                mark_holders(i, mut marks)
                 if i.op == "call" or i.op == "prim"
                     for a in i.operands()
                         if is_list(f.vals[a])
@@ -828,11 +906,14 @@ fn data_loop(f Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, r int, d
                         or i.name == "rt.datarange_work"
                         or i.name == "rt.list_rows_min"
                         continue
+                    mark_holders(i, mut marks)
                     for a in i.operands()
                         if is_list(f.vals[a])
                             taint(f, defs, a, mut marks)
                 elif i.op == "set"
                     taint(f, defs, i.arg(0), mut marks)
+                elif i.op == "store"
+                    mark_holders(i, mut marks)
                 elif i.op == "stx"
                     # A store through a list's element address, from a loop
                     # versioned earlier.
@@ -866,6 +947,8 @@ fn version(
     mut et := [false for _ in 0..nv]
     for b in lp.blocks
         for i in f.blocks[b].insts
+            mark_holders(i, mut lt)
+            mark_holders(i, mut et)
             if i.op == "call" or i.op == "prim"
                 for a in i.operands()
                     if is_list(f.vals[a])
@@ -887,6 +970,8 @@ fn version(
         mut bad := Set[int]()
         for b in lp.blocks
             for i in f.blocks[b].insts
+                if not is_push(i)
+                    mark_holders(i, mut nl)
                 if (i.op == "call" or i.op == "prim") and not is_push(i)
                     for a in i.operands()
                         if is_list(f.vals[a])
@@ -1189,6 +1274,38 @@ fn version(
             for b in lp.blocks
                 if byte_drop.contains(b) and f.blocks[b].term.targets[1] == fail
                     byte_drop.add(lows[fail])
+    # A read through a `ref` cell made before the loop tests the cell's busy mark (own.ref.7) on every pass. Only a
+    # call sets the mark (a `push` doesn't), so in a loop with none the guard tests it once and the copy jumps past the test, which keeps
+    # the copy's body one block for the lanes (native.bce.1, kksimp/ail#2592).
+    mut idle := List[int]()
+    mut busy_dead := Set[int]()
+    if not opt_off("refbce")
+        mut calls := false
+        for b in lp.blocks
+            for i in f.blocks[b].insts
+                if (i.op == "call" and not is_push(i)) or i.op == "icall"
+                    calls = true
+        for b in lp.blocks
+            if calls
+                break
+            t := f.blocks[b].term
+            if t.kind != "branch"
+                or inl[t.targets[1]]
+                or f.blocks[t.targets[1]].term.kind != "unreachable"
+                continue
+            cell := busy_test(f, defs, t.cond, b) else continue
+            if inl[defs[cell].block]
+                continue
+            if not idle.contains(cell)
+                idle.push(cell)
+            byte_drop.add(b)
+            # The test's own values go too when nothing else reads them.
+            bit := (inst_of(f, defs, t.cond) else continue).arg(0)
+            hdr := (inst_of(f, defs, bit) else continue).arg(0)
+            if uses_of(f, t.cond) == 1 and uses_of(f, bit) == 1 and uses_of(f, hdr) == 1
+                busy_dead.add(t.cond)
+                busy_dead.add(bit)
+                busy_dead.add(hdr)
     # `xs[y]` and `xs[y + k]` with `y` fixed here but bounded by the counted loops around
     # it: one test of the highest index per list, with the arithmetic bounds'
     # (native.bce.10).
@@ -1206,7 +1323,7 @@ fn version(
         needs.push(Need(kind: "const", x: x, arg: reach[x], off: 0, mul: 0))
     # Worth the guard on the operands: two checks, or one in a loop that is
     # versioned anyway.
-    versioned := needs.len() > 0 or hoists.len() > 0 or roomy.len() > 0
+    versioned := needs.len() > 0 or hoists.len() > 0 or roomy.len() > 0 or idle.len() > 0
     # Sites the needs above already make safe don't need the operand tests.
     mut more_sites := 0
     for key in pr.sites
@@ -1293,6 +1410,8 @@ fn version(
         gd.in_bounds(y, ci, cst(f, defs, hoists[h].c))
         d := gd.emit("get", [y, ci], f.vals[hoists[h].dst])
         hoists[h].fresh = d
+    for cell in idle
+        gd.idle(cell)
     if use_ranges
         if pr.limited.len() > 8
             return none
@@ -1540,7 +1659,7 @@ fn version(
         mut insts := List[Inst]()
         for k in 0..blk.insts.len()
             i := blk.insts[k]
-            if i.dst >= 0 and hidx.contains(i.dst)
+            if i.dst >= 0 and (hidx.contains(i.dst) or busy_dead.contains(i.dst))
                 continue
             if i.op == "bounds" and relax.contains("{b}:{k}") and flat_checks.contains("{b}:{k}")
                 continue
@@ -1602,6 +1721,7 @@ fn room_loop(f Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, x int, a
         mut marks := [false for _ in 0..f.vals.len()]
         for blk in o.blocks
             for i in f.blocks[blk].insts
+                mark_holders(i, mut marks)
                 if i.op == "call" or i.op == "prim"
                     for v in i.operands()
                         if is_list(f.vals[v])

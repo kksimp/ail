@@ -36,7 +36,7 @@ pub enum syntax.Part  ## A piece of an interpolated string: literal text, or the
 pub struct syntax.Token
     pub tok syntax.Tok
     pub pos ast.Pos
-pub struct syntax.FormatSpec  ## `[[fill]align][+][0][width][,][.precision][x|b|e]` after the `:` in `{expression:spec}`
+pub struct syntax.FormatSpec  ## `[[fill]align][+][0][width][,][.precision][x|b|e|g]` after the `:` in `{expression:spec}`
     pub fill char?
     pub align char?  ## `<`, `>` or `^`.
     pub width int?
@@ -68,4 +68,4 @@ pub fn syntax.parse_with(tokens List[syntax.Token], extra Set[str]) syntax.Parse
 pub fn syntax.parse_with_aliases(tokens List[syntax.Token], extra Set[str], aliases Set[str]) syntax.Parsed  ## `parse_with` of a file that names modules it has no `use` for: `aliases` are the
 ```
 
-trimmed to fit 2000 tokens (~1345); dropped: private items
+trimmed to fit 2000 tokens (~1347); dropped: private items

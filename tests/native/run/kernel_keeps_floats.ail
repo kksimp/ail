@@ -101,20 +101,20 @@ fn call(
         ys.clear()
         cx := if x.len() == 256 * nb then sx else []
         ys.rows_q6_k(w, x, sx, cx, nb, 0, 4)
-    elif op == 47
+    elif op == 49
         # Two or three tokens in lanes, four rows: `rt.vec_rows4qt_2` and `rt.vec_rows4qt_3` (their `a` forms with
         # AIL_VNNI=0).
         ys.clear()
         ys.rows_q4_k(w, xt, sx, [], nb, 0, 4)
-    elif op == 48
+    elif op == 50
         # The same for Q6_K: `rt.vec_rows4q6t_2` and `rt.vec_rows4q6t_3`, `sx` and `cx` one number a group a token.
         ys.clear()
         ys.rows_q6_k(w, xt, sx, sx, nb, 0, 4)
-    elif op == 49
+    elif op == 51
         # type.bytes.80: `rows_q6_k_sb`, four rows of one token (`rt.vec_rows4q6f`, `rt.vec_rows4q6d`) or lanes (`rt.vec_rq6s`).
         ys.clear()
         ys.rows_q6_k_sb(w, xt, sx, nb, 0, 4)
-    elif op == 50
+    elif op == 52
         # type.bytes.81: `rows_q3_k_sb`, four rows of one token (`rt.vec_rows4q3s`) or lanes (`rt.vec_rq3s`).
         ys.clear()
         ys.rows_q3_k_sb(w, xt, sx, nb, 0, 4)
@@ -134,10 +134,10 @@ fn call(
         # One query head against `g` keys of 16 by `rt.vec_dots16h` (kksimp/ail#1964), two at a time and a tail.
         ys.clear()
         ys.scores_f16(sx, 0, 1, w, 0, 32, 16, g, 0.5)
-    elif op == 51
+    elif op == 47
         # type.coll.38: `dot_rows` two rows at a time by `rt.vec_dot16x2`: four rows of `g` doubles (`sx`).
         ys = sx[0..g].dot_rows(sx, g / 4, 4)
-    elif op == 52
+    elif op == 48
         # Rows of 16 for two heads at once through `rt.vec_mix16h2`: `g` rows, four at a time and a tail.
         ys.clear()
         for _i in 0..2 * g
@@ -269,14 +269,14 @@ fn main()
         nb := 2
         xt := noise(k * nb * 256, 5).block_i8(nb * 256)
         sx := [0.25 * i.to_float() for i in 0..nb * k]
-        r := run(47, noise(4 * nb * 144, 3), b"", xt, b"", sx, nb, 0, 1.5, 2.5)
+        r := run(49, noise(4 * nb * 144, 3), b"", xt, b"", sx, nb, 0, 1.5, 2.5)
         if r != want()
             print("changed: rows_q4_k four rows k {k}: {r}")
     for k in [2, 3]
         nb := 2
         xt := noise(k * nb * 256, 5).block_i8(nb * 256)
         sx := [0.25 * i.to_float() for i in 0..16 * nb * k]
-        r := run(48, noise(4 * nb * 210, 3), b"", xt, b"", sx, nb, 0, 1.5, 2.5)
+        r := run(50, noise(4 * nb * 210, 3), b"", xt, b"", sx, nb, 0, 1.5, 2.5)
         if r != want()
             print("changed: rows_q6_k four rows k {k}: {r}")
     for op in [44, 45, 46]
@@ -291,10 +291,10 @@ fn main()
         nb := 2
         xt := if k == 0 then noise(256 * nb, 5) else noise(k * 256 * nb, 5).block_i8(256 * nb)
         sx := [0.25 * i.to_float() for i in 0..nb * k.max(1)]
-        r := run(49, noise(4 * nb * 210, 3), b"", xt, b"", sx, nb, 0, 1.5, 2.5)
+        r := run(51, noise(4 * nb * 210, 3), b"", xt, b"", sx, nb, 0, 1.5, 2.5)
         if r != want()
             print("changed: rows_q6_k_sb k {k}: {r}")
-        r3 := run(50, noise(4 * nb * 110, 3), b"", xt, b"", sx, nb, 0, 1.5, 2.5)
+        r3 := run(52, noise(4 * nb * 110, 3), b"", xt, b"", sx, nb, 0, 1.5, 2.5)
         if r3 != want()
             print("changed: rows_q3_k_sb k {k}: {r3}")
     for op in [40, 41]
@@ -313,12 +313,12 @@ fn main()
             print("changed: dots16h keys {g}: {r2}")
     for g in [16, 32, 64]
         sx := [0.25 * i.to_float() for i in 0..2 * g]
-        r := run(51, b"", b"", b"", b"", sx, 0, g, 1.5, 2.5)
+        r := run(47, b"", b"", b"", b"", sx, 0, g, 1.5, 2.5)
         if r != want()
             print("changed: dot_rows g {g}: {r}")
     for g in [4, 8, 13]
         sx := [0.25 * i.to_float() for i in 0..32]
-        r := run(52, halves(32 * g), b"", b"", b"", sx, 0, g, 1.5, 2.5)
+        r := run(48, halves(32 * g), b"", b"", b"", sx, 0, g, 1.5, 2.5)
         if r != want()
             print("changed: mix16h2 rows {g}: {r}")
     print("ok")
