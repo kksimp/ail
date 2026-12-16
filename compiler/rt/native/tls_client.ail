@@ -49,7 +49,10 @@ TS_KEY := 400
 # The write lock word (ADR 1342): a record is sealed with the write key and sequence number and
 # written under it, and a KeyUpdate answer switches the key under it, so tasks never interleave.
 TS_WLK := 440
-TS_BYTES := 448
+# The transcript's running SHA-384 state (`tc_tr_hash`), or 0. Past the server's fields too (tls_server.ail),
+# so both layouts have it at the same place.
+TS_TRH := 536
+TS_BYTES := 544
 
 # Global slot 71: the cache of session tickets (tr_cache, ADR 1339).
 TLS_TICKETS := 71
@@ -554,8 +557,54 @@ fn tc_tr_add(st int, p int, n int) int
     store64(st + TS_TRN, t + n)
     0
 
+## The transcript hash into `out`. For SHA-384 the state over the transcript's whole blocks is kept at
+## TS_TRH, so each call hashes only what was added since the last one and the tail (#2428: a handshake
+## hashes its growing transcript four or five times, and the client's and server's certificates make
+## it kilobytes long). A block of TRH_N (bytes hashed), TRH_S (the state after them), TRH_H (a working
+## copy), TRH_K (SHA-512's constants), TRH_W (the schedule) and TRH_T (the padded tail).
 fn tc_tr_hash(st int, out int)
-    kdh_hash(load64(st + TS_HL), load64(st + TS_TR), load64(st + TS_TRN), out)
+    hl := load64(st + TS_HL)
+    tr := load64(st + TS_TR)
+    n := load64(st + TS_TRN)
+    if hl != 48
+        kdh_hash(hl, tr, n, out)
+        return
+    mut c := load64(st + TS_TRH)
+    if c == 0
+        c = alloc_raw(TRH_SIZE, KIND_BYTES)
+        hash_sha512_kfill(c + TRH_K)
+        store64(c + TRH_N, 0)
+        hash_sha512_iv(c + TRH_S, false)
+        store_wb_put(st + TS_TRH, c)
+    mut done := load64(c + TRH_N)
+    if done > n
+        done = 0
+        hash_sha512_iv(c + TRH_S, false)
+    kp := c + TRH_K
+    full := n - n % 128
+    while done < full
+        hash_sha512_block(c + TRH_S, tr + done, c + TRH_W, kp)
+        done += 128
+    store64(c + TRH_N, done)
+    copy_bytes(c + TRH_H, c + TRH_S, 64)
+    hash_sha512_fin(c + TRH_H, tr + done, n - done, n, kp, c + TRH_W, c + TRH_T)
+    hash_sha512_out(c + TRH_H, out, 6)
+
+TRH_N := 0
+TRH_S := 8
+TRH_H := 72
+TRH_K := 136
+TRH_W := 776
+TRH_T := 1416
+TRH_SIZE := 1672
+
+## Empty the transcript (a HelloRetryRequest starts it again from a message_hash) and its running hash.
+fn tc_tr_reset(st int)
+    store64(st + TS_TRN, 0)
+    c := load64(st + TS_TRH)
+    if c != 0
+        store64(c + TRH_N, 0)
+        hash_sha512_iv(c + TRH_S, false)
 
 ## `expect`: the message at `TS_HS` must have type `ty`.
 fn tc_expect(st int, ty int, what str) int
@@ -1084,7 +1133,7 @@ fn tc_connect_full(o int, host str, alpn int, copt int) int
         store8(th1 + 1, 0)
         store8(th1 + 2, 0)
         store8(th1 + 3, hl)
-        store64(st + TS_TRN, 0)
+        tc_tr_reset(st)
         e = tc_tr_add(st, th1, 4 + hl)
         if e != 0
             return e
