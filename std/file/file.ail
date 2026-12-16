@@ -173,7 +173,32 @@ pub fn Reader.read_line(mut self) str? ! fs.IoError
 pub fn Reader.read_complete_line(mut self) str? ! fs.IoError
     self.line(true)?
 
+## The index of the first `\n` of `buf` at or after `from`, or `buf.len()`. Eight bytes at a time: a word
+## xor `\n` repeated has a zero byte where a newline is (the test of `bytes_find`); its lowest flagged
+## byte is the first newline.
+fn find_nl(buf bytes, from int) int
+    size := buf.len()
+    mut i := from
+    while i + 8 <= size
+        x := buf.i64_le(i) ^ 723401728380766730
+        t := x.wrapping_sub(72340172838076673) & ~x & -9187201950435737472
+        if t != 0
+            return i + t.trailing_zeros() / 8
+        i += 8
+    while i < size and buf[i] != 10
+        i += 1
+    i
+
 fn Reader.line(mut self, complete bool) str? ! fs.IoError
+    # A line inside the buffer held (the usual case): one slice, no list of parts.
+    if self.at < self.buf.len()
+        buf := self.buf
+        i := find_nl(buf, self.at)
+        if i < buf.len()
+            end := if i > self.at and buf[i - 1] == 13 then i - 1 else i
+            line := buf[self.at..end].text()
+            self.at = i + 1
+            return line
     start := self.base + self.at
     mut parts := List[bytes]()
     while true
@@ -183,18 +208,7 @@ fn Reader.line(mut self, complete bool) str? ! fs.IoError
                 break
         buf := self.buf
         size := buf.len()
-        mut i := self.at
-        # Eight bytes at a time: a word xor `\n` repeated has a zero byte where a newline is
-        # (the test of `bytes_find`); its lowest flagged byte is the first newline.
-        while i + 8 <= size
-            x := buf.i64_le(i) ^ 723401728380766730
-            t := x.wrapping_sub(72340172838076673) & ~x & -9187201950435737472
-            if t != 0
-                i += t.trailing_zeros() / 8
-                break
-            i += 8
-        while i < size and buf[i] != 10
-            i += 1
+        i := find_nl(buf, self.at)
         if i < size
             # A line inside one chunk (the usual case) is one slice, with no list of parts.
             if parts.len() == 0
