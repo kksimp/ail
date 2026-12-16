@@ -91,6 +91,10 @@ pub fn inline_module(mut out Module)
                 fills and not opt_off("fill"),
             ))))
             f = late_checks(f)
+            # A guard test the versioned copy jumps past leaves an empty block in its body (bce.ail); joined, the
+            # body is one block again for the lanes below.
+            if has_empty_jump(f)
+                merge_blocks_in(mut f)
             if not opt_off("fold")
                 fold_addresses(mut f)
             lane_fuse(mut f)
@@ -476,3 +480,12 @@ fn kept_lengths(f Func, on bool, grow_only bool) Func
     if not grow_only and opt_off("keepplain")
         return f
     keep_lengths(f, grow_only)
+
+## Whether a block other than the entry has no instructions and only jumps on.
+fn has_empty_jump(f Func) bool
+    for b in 1..f.blocks.len()
+        if f.blocks[b].insts.len() == 0
+            and f.blocks[b].term.kind == "jump"
+            and f.blocks[b].params.len() == 0
+            return true
+    false
