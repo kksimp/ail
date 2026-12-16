@@ -1,0 +1,79 @@
+## A SHA-512 kernel (#2428): the ARM64 twin of compiler/x64/kernels_sha512.ail, for
+## `rt.hash_sha512_block` of compiler/rt/native/hash.ail. The FIPS 180-4 block on general registers,
+## written out: the schedule into `w`, then 80 rounds with the working words in x4..x11 (renamed each
+## round, not moved). It uses x0..x17, which calls don't preserve (native-abi.md §1). x0 = h, x1 = the
+## block, x2 = w (640 bytes), x3 = the 80 round constants.
+
+pub fn is_sha512_kernel(name str) bool
+    name == "rt.hash_sha512_block"
+
+pub fn gen_sha512_kernel(mut a Asm)
+    for t in 0..16
+        a.ldr(12, 1, 8 * t)
+        a.rev_x(12, 12)
+        a.str(12, 2, 8 * t)
+    for t in 16..80
+        # s0 = ror(x, 1) ^ ror(x, 8) ^ (x >> 7), x = w[t - 15]; s1 = ror(y, 19) ^ ror(y, 61) ^ (y >> 6).
+        a.ldr(12, 2, 8 * (t - 15))
+        a.ror_ri(13, 12, 1)
+        a.ror_ri(14, 12, 8)
+        a.alu_rr("eor", 13, 13, 14)
+        a.shift_ri("lsr", 14, 12, 7)
+        a.alu_rr("eor", 13, 13, 14)
+        a.ldr(12, 2, 8 * (t - 2))
+        a.ror_ri(15, 12, 19)
+        a.ror_ri(14, 12, 61)
+        a.alu_rr("eor", 15, 15, 14)
+        a.shift_ri("lsr", 14, 12, 6)
+        a.alu_rr("eor", 15, 15, 14)
+        a.alu_rr("add", 13, 13, 15)
+        a.ldr(14, 2, 8 * (t - 16))
+        a.alu_rr("add", 13, 13, 14)
+        a.ldr(14, 2, 8 * (t - 7))
+        a.alu_rr("add", 13, 13, 14)
+        a.str(13, 2, 8 * t)
+    mut st := [4, 5, 6, 7, 8, 9, 10, 11]
+    for i in 0..8
+        a.ldr(st[i], 0, 8 * i)
+    for t in 0..80
+        ra := st[0]
+        rb := st[1]
+        rc := st[2]
+        rd := st[3]
+        re := st[4]
+        rf := st[5]
+        rg := st[6]
+        rh := st[7]
+        # h += Sigma1(e) + Ch(e, f, g) + K[t] + W[t]; d += h; h += Sigma0(a) + Maj(a, b, c).
+        sigma(mut a, re, 14, 18, 41)
+        a.alu_rr("add", rh, rh, 12)
+        a.alu_rr("eor", 12, rf, rg)
+        a.alu_rr("and", 12, 12, re)
+        a.alu_rr("eor", 12, 12, rg)
+        a.alu_rr("add", rh, rh, 12)
+        a.ldr(12, 3, 8 * t)
+        a.ldr(13, 2, 8 * t)
+        a.alu_rr("add", rh, rh, 12)
+        a.alu_rr("add", rh, rh, 13)
+        a.alu_rr("add", rd, rd, rh)
+        sigma(mut a, ra, 28, 34, 39)
+        a.alu_rr("add", rh, rh, 12)
+        a.alu_rr("orr", 12, ra, rb)
+        a.alu_rr("and", 12, 12, rc)
+        a.alu_rr("and", 13, ra, rb)
+        a.alu_rr("orr", 12, 12, 13)
+        a.alu_rr("add", rh, rh, 12)
+        st = [rh, ra, rb, rc, rd, re, rf, rg]
+    for i in 0..8
+        a.ldr(12, 0, 8 * i)
+        a.alu_rr("add", 12, 12, st[i])
+        a.str(12, 0, 8 * i)
+    a.ret()
+
+## x12 = ror(x, p) ^ ror(x, q) ^ ror(x, r) (x13 is scratch).
+fn sigma(mut a Asm, x int, p int, q int, r int)
+    a.ror_ri(12, x, p)
+    a.ror_ri(13, x, q)
+    a.alu_rr("eor", 12, 12, 13)
+    a.ror_ri(13, x, r)
+    a.alu_rr("eor", 12, 12, 13)

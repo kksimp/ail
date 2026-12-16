@@ -1,0 +1,88 @@
+## A SHA-512 kernel (#2428): `rt.hash_sha512_block` of compiler/rt/native/hash.ail, whose AIL body is
+## the reference and the fallback. x86-64-v3 has no SHA-512 instructions, so this is the FIPS 180-4
+## block on general registers, written out: the message schedule into `w`, then 80 rounds with the
+## eight working words in r8..r15 (renamed each round, not moved). Each Sigma is three `ror`s:
+## ror(ror(ror(x, p) ^ x, q) ^ x, r). rdi = h (eight words), rsi = the 128-byte block, rdx = w (640
+## bytes of scratch), rcx = the 80 round constants. rbx, rbp and r12..r15 are saved and restored.
+use codegen
+
+pub fn is_sha512_kernel(name str) bool
+    name == "rt.hash_sha512_block"
+
+pub fn gen_sha512_kernel(mut a Asm)
+    for r in [RBX, RBP, 12, 13, 14, 15]
+        a.push(r)
+    a.push(RDI)
+    # The schedule: words 0..15 from the block, big-endian; then 16..79.
+    for t in 0..16
+        a.mov_rm(RAX, at(RSI, 8 * t))
+        a.bswap(RAX)
+        a.mov_mr(at(RDX, 8 * t), RAX)
+    for t in 16..80
+        # s0 = ror(x, 1) ^ ror(x, 8) ^ (x >> 7), x = w[t - 15]; s1 = ror(y, 19) ^ ror(y, 61) ^ (y >> 6).
+        a.mov_rm(RAX, at(RDX, 8 * (t - 15)))
+        a.mov_rr(RBX, RAX)
+        a.shift_ri("ror", RBX, 7)
+        a.alu_rr("xor", RBX, RAX)
+        a.shift_ri("ror", RBX, 1)
+        a.shift_ri("shr", RAX, 7)
+        a.alu_rr("xor", RBX, RAX)
+        a.mov_rm(RAX, at(RDX, 8 * (t - 2)))
+        a.mov_rr(RBP, RAX)
+        a.shift_ri("ror", RBP, 42)
+        a.alu_rr("xor", RBP, RAX)
+        a.shift_ri("ror", RBP, 19)
+        a.shift_ri("shr", RAX, 6)
+        a.alu_rr("xor", RBP, RAX)
+        a.alu_rr("add", RBX, RBP)
+        a.alu_rm("add", RBX, at(RDX, 8 * (t - 16)))
+        a.alu_rm("add", RBX, at(RDX, 8 * (t - 7)))
+        a.mov_mr(at(RDX, 8 * t), RBX)
+    mut st := [8, 9, 10, 11, 12, 13, 14, 15]
+    for i in 0..8
+        a.mov_rm(st[i], at(RDI, 8 * i))
+    for t in 0..80
+        ra := st[0]
+        rb := st[1]
+        rc := st[2]
+        rd := st[3]
+        re := st[4]
+        rf := st[5]
+        rg := st[6]
+        rh := st[7]
+        # h += Sigma1(e) + Ch(e, f, g) + K[t] + W[t]; d += h; h += Sigma0(a) + Maj(a, b, c).
+        sigma(mut a, re, 23, 4, 14)
+        a.alu_rr("add", rh, RAX)
+        a.mov_rr(RAX, rf)
+        a.alu_rr("xor", RAX, rg)
+        a.alu_rr("and", RAX, re)
+        a.alu_rr("xor", RAX, rg)
+        a.alu_rr("add", rh, RAX)
+        a.alu_rm("add", rh, at(RCX, 8 * t))
+        a.alu_rm("add", rh, at(RDX, 8 * t))
+        a.alu_rr("add", rd, rh)
+        sigma(mut a, ra, 5, 6, 28)
+        a.alu_rr("add", rh, RAX)
+        a.mov_rr(RAX, ra)
+        a.alu_rr("or", RAX, rb)
+        a.alu_rr("and", RAX, rc)
+        a.mov_rr(RBX, ra)
+        a.alu_rr("and", RBX, rb)
+        a.alu_rr("or", RAX, RBX)
+        a.alu_rr("add", rh, RAX)
+        st = [rh, ra, rb, rc, rd, re, rf, rg]
+    a.pop(RDI)
+    for i in 0..8
+        a.alu_mr_add(at(RDI, 8 * i), st[i])
+    for r in [15, 14, 13, 12, RBP, RBX]
+        a.pop(r)
+    a.ret()
+
+## rax = ror(ror(ror(x, p) ^ x, q) ^ x, r): a SHA-512 Sigma (rotations p + q + r, q + r and r).
+fn sigma(mut a Asm, x int, p int, q int, r int)
+    a.mov_rr(RAX, x)
+    a.shift_ri("ror", RAX, p)
+    a.alu_rr("xor", RAX, x)
+    a.shift_ri("ror", RAX, q)
+    a.alu_rr("xor", RAX, x)
+    a.shift_ri("ror", RAX, r)
