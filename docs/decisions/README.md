@@ -1344,5 +1344,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1565](1565-format-spec-g.md) | Format specification `g`: `.N` significant digits, fixed or exponent form, exponent written as `e` writes it (`e6`, not `e+06`) *(delegated)* | Accepted | 2026-12-12 |
 | [1576](1576-os-memory.md) | `os.memory()`: the machine's physical memory in bytes *(delegated)* | Accepted | 2026-12-13 |
 | [1577](1577-short-mac-final-gate.md) | The Mac runs a short final gate (`mac-gate.sh --final`, `tools/gate/mac-final.txt`) after the full suites are green on the same head on Linux and Windows; tags still run the full Mac gate *(designer)* | Accepted | 2026-12-13 |
-| [1590](1590-rows-q6k-sb.md) | `ys.rows_q6_k_sb(...)`: Q6_K prompt blocks with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.80) *(delegated)* | Accepted | 2026-12-13 |
-| [1591](1591-attend-f16-keys-in-lanes-soft-cap.md) | `attend_f16` scores fused in order with keys across lanes (no reductions), and a soft cap argument (type.bytes.65) *(delegated)* | Accepted | 2026-12-13 |
+| [1582](1582-rows-q6k-sb.md) | `ys.rows_q6_k_sb(...)`: Q6_K prompt blocks with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.80) *(delegated)* | Accepted | 2026-12-13 |
+| [1583](1583-attend-f16-keys-in-lanes-soft-cap.md) | `attend_f16` scores fused in order with keys across lanes (no reductions), and a soft cap argument (type.bytes.65) *(delegated)* | Accepted | 2026-12-13 |

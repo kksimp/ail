@@ -2009,7 +2009,7 @@ super-blocks in order as `acc = acc + (d * sx) * isum`, every multiply and add r
 `sum(scale * v)` of `type.bytes.55`. It pushes `(r1 - r0) * k` floats, element `row * k + token`. The results are the same
 bits on every target, and a token gives the same float alone or in lanes. A trap unless `nb` is 1 to 1048576, the rows lie
 inside `w`, `sx` is a non-empty multiple of `nb` long, and `xt` is one token's bytes with `k` 1 or lanes holding `k` tokens at
-least. *(ADR 1590)*
+least. *(ADR 1582)*
 
 ```ail rules=type.bytes.80
 fn main()
@@ -2227,7 +2227,7 @@ and each `o` are multiplied by `exp32(m - m')` and `m` becomes `m'`; the weights
 0.0 for a position the row does not reach), `l` adds their sum by that tree, and `o[i] = fma(e[t], v[t][i], o[i])` for the
 positions the row reaches in order. The outputs are `o / l`. With finite numbers the results are the same bits on every
 target, and a row does not depend on the other rows of the call. Out-of-range arguments, a missing block, or a key or value
-row outside its bytes trap. *(ADR 1564, ADR 1591)*
+row outside its bytes trap. *(ADR 1564, ADR 1583)*
 
 ```ail rules=type.bytes.65
 fn main()
