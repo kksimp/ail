@@ -1,0 +1,120 @@
+## X25519 field kernels (#2428): `rt.x5_mul` and `rt.x5_sq` of compiler/rt/native/tls_x25519_x5.ail,
+## whose AIL bodies are the reference and the fallback. Each output limb's products are summed in 128
+## bits (`mul`, then `add` and `adc`), split at bit 51, and carried as `x5_store` does, so the limbs
+## are the ones the AIL body gives. No branch and no memory index depends on the values. They use
+## rax, rcx..r11 and the stack below rsp's frame, which calls don't preserve (native-abi.md §1).
+## rdi = o, rsi = a, rdx = b (`x5_mul`); rdi = o, rsi = a (`x5_sq`).
+use codegen
+
+pub fn is_x25519_kernel(name str) bool
+    name == "rt.x5_mul" or name == "rt.x5_sq"
+
+pub fn gen_x25519_kernel(mut a Asm, name str)
+    kernel_x5(mut a, name == "rt.x5_sq")
+
+## The products of output limb `i`: [j, kind, k] for a_j times the second operand, which is b_k
+## (kind 0), 19 b_k (kind 1) for `x5_mul`; a_k (0), 19 a_k (1), 2 a_k (2) or 38 a_k (3) for `x5_sq`.
+pub fn x5_terms(i int, sq bool) List[List[int]]
+    mut ts := List[List[int]]()
+    for j in 0..5
+        if not sq
+            k := (i - j + 5) % 5
+            ts.push([j, if j + k < 5 then 0 else 1, k])
+            continue
+        for k in j..5
+            if (j + k) % 5 == i
+                wrap := j + k >= 5
+                kind := if j == k then (if wrap then 1 else 0) else (if wrap then 3 else 2)
+                ts.push([j, kind, k])
+    ts
+
+# The frame: 12 multiples of the second operand's limbs (slot 4 * (kind - 1) + k - 1), then the
+# low 51 bits and the rest of each output limb's sum.
+X5_LOW := 96
+X5_REST := 136
+X5_FRAME := 176
+X5_MASK := 2251799813685247
+
+fn kernel_x5(mut a Asm, sq bool)
+    a.alu_ri("sub", RSP, X5_FRAME)
+    src := if sq then RSI else RDX
+    a.mov_rr(RCX, src)
+    kinds := if sq then [1, 2, 3] else [1]
+    for kind in kinds
+        f := match kind
+            1 => 19
+            2 => 2
+            _ => 38
+        for k in 1..5
+            a.mov_rm(RAX, at(RCX, 8 * k))
+            a.imul_rri(RAX, RAX, f)
+            a.mov_mr(at(RSP, 32 * (kind - 1) + 8 * (k - 1)), RAX)
+    a.mov_ri(R10, X5_MASK)
+    for i in 0..5
+        ts := x5_terms(i, sq)
+        for n in 0..ts.len()
+            t := ts[n]
+            a.mov_rm(RAX, at(RSI, 8 * t[0]))
+            y := if t[1] == 0 then at(RCX, 8 * t[2]) else at(RSP, 32 * (t[1] - 1) + 8 * (t[2] - 1))
+            a.mul_m(y)
+            if n == 0
+                a.mov_rr(R8, RAX)
+                a.mov_rr(R9, RDX)
+            else
+                a.alu_rr("add", R8, RAX)
+                a.alu_rr("adc", R9, RDX)
+        a.mov_rr(RAX, R8)
+        a.alu_rr("and", RAX, R10)
+        a.mov_mr(at(RSP, X5_LOW + 8 * i), RAX)
+        a.shrd_ri(R8, R9, 51)
+        a.mov_mr(at(RSP, X5_REST + 8 * i), R8)
+    # r0 = low0 + 19 (rest4 & M), r1 = low1 + rest0 + 19 (rest4 >> 51), r_i = low_i + rest_(i-1): then
+    # `x5_store`'s carry (r0..r4 in r8, r9, r11, rcx, rdx).
+    a.mov_rm(RAX, at(RSP, X5_REST + 32))
+    a.mov_rr(R8, RAX)
+    a.alu_rr("and", R8, R10)
+    a.imul_rri(R8, R8, 19)
+    a.alu_rm("add", R8, at(RSP, X5_LOW))
+    a.shift_ri("shr", RAX, 51)
+    a.imul_rri(R9, RAX, 19)
+    a.alu_rm("add", R9, at(RSP, X5_LOW + 8))
+    a.alu_rm("add", R9, at(RSP, X5_REST))
+    a.mov_rm(R11, at(RSP, X5_LOW + 16))
+    a.alu_rm("add", R11, at(RSP, X5_REST + 8))
+    a.mov_rm(RCX, at(RSP, X5_LOW + 24))
+    a.alu_rm("add", RCX, at(RSP, X5_REST + 16))
+    a.mov_rm(RDX, at(RSP, X5_LOW + 32))
+    a.alu_rm("add", RDX, at(RSP, X5_REST + 24))
+    # c0 = r0 >> 51; s1 = r1 + c0; ... s4 = r4 + c3; c4 = s4 >> 51.
+    carry(mut a, R8, R9)
+    carry(mut a, R9, R11)
+    carry(mut a, R11, RCX)
+    carry(mut a, RCX, RDX)
+    a.mov_rr(RAX, RDX)
+    a.shift_ri("shr", RAX, 51)
+    a.imul_rri(RAX, RAX, 19)
+    # s0 = (r0 & M) + 19 c4; o0 = s0 & M; o1 = (s1 & M) + (s0 >> 51).
+    a.mov_rr(RSI, R8)
+    a.alu_rr("and", RSI, R10)
+    a.alu_rr("add", RSI, RAX)
+    a.mov_rr(RAX, RSI)
+    a.alu_rr("and", RAX, R10)
+    a.mov_mr(at(RDI, 0), RAX)
+    a.shift_ri("shr", RSI, 51)
+    a.alu_rr("and", R9, R10)
+    a.alu_rr("add", R9, RSI)
+    a.mov_mr(at(RDI, 8), R9)
+    a.alu_rr("and", R11, R10)
+    a.mov_mr(at(RDI, 16), R11)
+    a.alu_rr("and", RCX, R10)
+    a.mov_mr(at(RDI, 24), RCX)
+    a.alu_rr("and", RDX, R10)
+    a.mov_mr(at(RDI, 32), RDX)
+    a.alu_ri("add", RSP, X5_FRAME)
+    a.ret()
+
+## `next += cur >> 51`, keeping `cur` (its low bits are taken at the end).
+fn carry(mut a Asm, cur int, next int)
+    a.mov_rr(RAX, cur)
+    a.shift_ri("shr", RAX, 51)
+    a.alu_rr("add", next, RAX)

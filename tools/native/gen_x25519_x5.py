@@ -66,14 +66,19 @@ fn x5_store(o int, r0 int, r1 int, r2 int, r3 int, r4 int)
 
 REST = """
 fn x5_add(o int, a int, b int)
-    for i in 0..5
-        store64(o + 8 * i, load64(a + 8 * i) + load64(b + 8 * i))
+    store64(o + 0, load64(a + 0) + load64(b + 0))
+    store64(o + 8, load64(a + 8) + load64(b + 8))
+    store64(o + 16, load64(a + 16) + load64(b + 16))
+    store64(o + 24, load64(a + 24) + load64(b + 24))
+    store64(o + 32, load64(a + 32) + load64(b + 32))
 
 ## o = a - b + 2p, so no limb is negative (`b`'s limbs are carried, under 2p's).
 fn x5_sub(o int, a int, b int)
     store64(o, load64(a) + 4503599627370458 - load64(b))
-    for i in 1..5
-        store64(o + 8 * i, load64(a + 8 * i) + 4503599627370494 - load64(b + 8 * i))
+    store64(o + 8, load64(a + 8) + 4503599627370494 - load64(b + 8))
+    store64(o + 16, load64(a + 16) + 4503599627370494 - load64(b + 16))
+    store64(o + 24, load64(a + 24) + 4503599627370494 - load64(b + 24))
+    store64(o + 32, load64(a + 32) + 4503599627370494 - load64(b + 32))
 
 ## o = a * 121665, the ladder's (A - 2) / 4: each limb's product split at bit 51 as in `x5_mul`.
 fn x5_mul_a24(o int, a int)
@@ -92,10 +97,31 @@ fn x5_mul_a24(o int, a int)
 ## Swap `p` and `q` when `b` is 1, by masks.
 fn x5_sel(p int, q int, b int)
     c := 0 - b
-    for i in 0..5
-        t := c.bit_and(load64(p + 8 * i).bit_xor(load64(q + 8 * i)))
-        store64(p + 8 * i, load64(p + 8 * i).bit_xor(t))
-        store64(q + 8 * i, load64(q + 8 * i).bit_xor(t))
+    p0 := load64(p + 0)
+    q0 := load64(q + 0)
+    t0 := c.bit_and(p0.bit_xor(q0))
+    store64(p + 0, p0.bit_xor(t0))
+    store64(q + 0, q0.bit_xor(t0))
+    p1 := load64(p + 8)
+    q1 := load64(q + 8)
+    t1 := c.bit_and(p1.bit_xor(q1))
+    store64(p + 8, p1.bit_xor(t1))
+    store64(q + 8, q1.bit_xor(t1))
+    p2 := load64(p + 16)
+    q2 := load64(q + 16)
+    t2 := c.bit_and(p2.bit_xor(q2))
+    store64(p + 16, p2.bit_xor(t2))
+    store64(q + 16, q2.bit_xor(t2))
+    p3 := load64(p + 24)
+    q3 := load64(q + 24)
+    t3 := c.bit_and(p3.bit_xor(q3))
+    store64(p + 24, p3.bit_xor(t3))
+    store64(q + 24, q3.bit_xor(t3))
+    p4 := load64(p + 32)
+    q4 := load64(q + 32)
+    t4 := c.bit_and(p4.bit_xor(q4))
+    store64(p + 32, p4.bit_xor(t4))
+    store64(q + 32, q4.bit_xor(t4))
 
 fn x5_sqn(o int, a int, n int)
     x5_sq(o, a)
