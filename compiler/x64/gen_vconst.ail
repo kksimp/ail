@@ -1,0 +1,77 @@
+## Vector constants from the read-only data on x86-64 (native.vec.5): a `vsplat` of a constant whose every use reads it as
+## an operand becomes a `vconst`. One that gets a register is loaded there with one instruction from its 32 bytes
+## (`codegen.add_v32`); one the allocator spills is not stored but rebuilt at each use (`REMAT`, the cheapest value to
+## spill): `Gen.vreg` loads it and `vfma` takes it as its memory operand. A vector loop with many constants (the `exp` of
+## vecexp.ail has about 40) then no longer builds and stores the ones that do not fit on every entry (kksimp/ail#2608).
+## The lanes are the same bits. ARM64 keeps its `vsplat`s (32 vector registers).
+use mir
+use codegen
+
+## `f` with each such `vsplat` replaced: the 64 bits of its constant (an `int`, or a `float` that is not a NaN) in `imm`.
+fn vconsts(f0 mir.Func) mir.Func
+    mut f := f0
+    n := f.vals.len()
+    mut bits := [0 for _ in 0..n]
+    mut known := [false for _ in 0..n]
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "const"
+                bits[i.dst] = i.imm
+                known[i.dst] = true
+            elif i.op == "fconst" and i.fimm == i.fimm
+                bits[i.dst] = codegen.f64_bits(i.fimm)
+                known[i.dst] = true
+    mut cand := [false for _ in 0..n]
+    mut found := false
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "vsplat" and i.dst >= 0 and f.vals[i.dst].is_vec() and known[i.arg(0)]
+                cand[i.dst] = true
+                found = true
+    if not found
+        return f
+    # A use other than an operand `Gen.vreg` reads (or `vfma`'s addend) keeps the `vsplat`.
+    for blk in f.blocks
+        for i in blk.insts
+            ops := i.operands()
+            for k in 0..ops.len()
+                if cand[ops[k]] and not vconst_reads(i, k)
+                    cand[ops[k]] = false
+        for u in blk.term.uses()
+            cand[u] = false
+        for args in blk.term.args
+            for u in args
+                cand[u] = false
+    for b in 0..f.blocks.len()
+        for k in 0..f.blocks[b].insts.len()
+            i := f.blocks[b].insts[k]
+            if i.op == "vsplat" and i.dst >= 0 and cand[i.dst]
+                mut c := mir.inst(i.dst, "vconst", [])
+                c.imm = bits[i.arg(0)]
+                f.blocks[b].insts[k] = c
+    f
+
+## Whether operand `k` of `i` is read through `Gen.vreg` (or is `vfma`'s addend): the vector operations of gen_vec.ail.
+fn vconst_reads(i mir.Inst, k int) bool
+    match i.op
+        "vfadd" | "vfsub" | "vfmul" | "vfdiv" | "viadd" | "visub" | "vand" | "vor" | "vxor" | "vfcmp" => k < 2
+        "vround" | "vsqrt" | "vshl" | "vsign" | "vlane" | "vhadd" => k == 0
+        "vfma" => k < 3
+        "vstx" => k == 2
+        _ => false
+
+## The symbol of the vector constant `bits` (added to the image with the function).
+fn Gen.v32_const(mut self, bits int) str
+    self.v32s.push(bits)
+    "d:v{bits}"
+
+## A `vconst` that has a register: its 32 bytes (or 16 for a `Vec2`) loaded there; a spilled one emits nothing.
+fn Gen.vconst_inst(mut self, i mir.Inst)
+    l := loc[i.dst]
+    if not is_reg(l)
+        return
+    mem := at_sym(self.v32_const(i.imm), 0)
+    if f.vals[i.dst].is_vec4()
+        a.vmovupd_rm(l - codegen.FLOAT_BASE, mem)
+    else
+        a.vmovupd_rm128(l - codegen.FLOAT_BASE, mem)

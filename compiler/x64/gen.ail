@@ -92,6 +92,8 @@ struct Gen
     nglobals int
     calls List[codegen.CallRow]
     f64s List[float]
+    ## The vector constants of `vconst` values (gen_vconst.ail), added to the image as `f64s` are.
+    v32s List[int]
     f mir.Func
     loc List[int]
     blabels List[int]
@@ -157,15 +159,15 @@ pub fn generate(m mir.Module) codegen.Image
 ## `win` is set for the Windows target: `target()` is then 3 (ADR 0608).
 fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir.Func, win bool)
     ft := mir.fold_target(f0, if win then 3 else 0)
-    f := codegen.split_for_calls(codegen.split_edges(
+    f := vconsts(codegen.split_for_calls(codegen.split_edges(
         mir.remat_branch_compares(mir.hold_consts(ft, [])),
-    ))
+    )))
     al := codegen.allocate(f, registers())
     mut remat := [mir.inst(-1, "", []) for _ in 0..f.vals.len()]
     mut uses := [0 for _ in 0..f.vals.len()]
     for blk in f.blocks
         for i in blk.insts
-            if codegen.is_remat(i)
+            if codegen.is_remat(i) or i.op == "vconst"
                 remat[i.dst] = i
             for u in i.operands()
                 uses[u] += 1
@@ -190,6 +192,7 @@ fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir
         nglobals: img.globals,
         calls: [],
         f64s: [],
+        v32s: [],
         f: f,
         loc: al.loc,
         blabels: [],
@@ -242,6 +245,8 @@ fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir
         codegen.import_slot(mut img, sym)
     for x in g.f64s
         codegen.add_f64(mut img, x)
+    for x in g.v32s
+        codegen.add_v32(mut img, x)
     for s in g.stubs
         codegen.add_trap_texts(mut img, m, s.site, s.op)
     base := img.code.len()
@@ -1064,6 +1069,12 @@ fn Gen.gen_inst(mut self, i mir.Inst)
         "add" | "sub" | "mul" => self.arith(i)
         "div" | "rem" => self.divide(i)
         "umulh" => self.umulh_inst(i)
+        "lsr" | "ror" =>
+            # A logical shift or rotation by a constant (mir/rotate.ail).
+            d := self.out_gpr(i.dst, S1)
+            self.a.mov_rr(d, self.gpr(i.arg(0), d))
+            self.a.shift_ri(if i.op == "lsr" then "shr" else "ror", d, self.imm(i.arg(1)) else 0)
+            self.put_gpr(i.dst, d)
         "band" | "bor" | "bxor" =>
             alu := match i.op
                 "band" => "and"
@@ -1144,9 +1155,10 @@ fn Gen.gen_inst(mut self, i mir.Inst)
             self.put_xmm(i.dst, d)
         "vldx" | "vstx" | "vfadd" | "vfsub" | "vfmul" | "vfdiv" => vec_inst(i)
         "vsplat" | "vpack" | "vlane" | "vhadd" | "vend" => vec_inst(i)
+        "vconst" => vconst_inst(i)
         "viadd" | "visub" | "vand" | "vor" | "vxor" | "vsign" => vec_inst(i)
         "vfma" => vec_inst(i)
-        "vfcmp" | "vround" | "vshl" | "vsqrt" => vec_inst(i)
+        "vfcmp" | "vround" | "vshl" | "vshr" | "vsqrt" => vec_inst(i)
         "lpack" | "lext" | "lwiden" | "lmaddubs" | "lmaddwd" | "ldot4" | "lhsum" | "lhsum8" => self.lane_wide_inst(i)
         "lshl" | "lshr" | "lashr" | "ladd" | "lsatadd" | "lalu" | "ltbl" | "lload" | "lstore" | "lbcast16" => self.lane_alu_inst(i)
         "sqrt" | "floor" | "ceil" =>
@@ -1887,6 +1899,8 @@ fn Gen.prim(mut self, i mir.Inst)
             self.put_gpr(i.dst, d)
         # Threads and atomics (ADRs 0599, 0600). The atomic operations are
         # sequentially consistent: x86-64 loads are acquire, stores are `xchg`.
+        # `prefetch(a)`: a hint that the line at `a` is wanted soon; never faults (`prefetcht0`).
+        "prefetch" => self.a.prefetch(at(self.gpr(i.arg(0), S0), 0), 1)
         "atomic_load" =>
             r := self.gpr(i.arg(0), S0)
             d := self.out_gpr(i.dst, S1)

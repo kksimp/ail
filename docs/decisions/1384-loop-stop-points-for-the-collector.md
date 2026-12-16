@@ -55,6 +55,22 @@ bound.
 Rejected: **a stop point every 4,096 turns** (`test counter, 4095` before the compare of the request word). No wall-time
 gain, and the extra live value cost collatz 4.7% and matmul 5.5%.
 
+### Amended 2026-12-16: one stop point per four turns of a small loop (decided by AI, delegated)
+
+A loop with no counter still paid one look at the request word on every turn (`while n != 1` in collatz, `while r != 1`
+in fannkuch). `compiler/mir/gcpoll_short.ail` (`poll_unroll`) now copies an innermost loop that would keep a stop point
+on every turn four times in a row: each copy keeps its own exit test and checks, in order, and only the last copy's back
+edges carry the stop point. The wait a collection sees grows from one turn to four of a body of at most 16 instructions
+(constants not counted) in at most 10 blocks, far below the 4,096 turns a counted loop already has. Only a function of at
+most 80 instructions is taken (the exits pass the loop's values to the code after it, and in fannkuch's large main
+function that cost spills: +3% instructions, +5% time), and a loop with a call, a stack object or a vector operation is
+left alone. `AIL_OPT_OFF=pollunroll` turns it off. Test `tests/cases/gc_loop_poll_unroll.ail`.
+
+Measured (Linux x86-64 cloud container, collatz 3,000,000): 0.225 s to 0.208 s, the build with no stop points at all
+0.189 s; instructions for 300,000: 781 M to 630 M. fannkuch, sieve and spectralnorm unchanged (their loops that keep a
+stop point have a counter, a call or a body too large). Rejected: **eight copies** (0.203 s, 2% more for twice the code)
+and **unrolling in every function** (fannkuch +5%).
+
 ## Measured (Linux x86-64, 4 vCPU cloud container, noisy)
 
 | | before (main + #1731) | after | v0.2.0 |
