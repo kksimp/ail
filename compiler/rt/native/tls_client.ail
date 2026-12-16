@@ -246,8 +246,9 @@ fn tc_set_keys(st int, read bool, secret int)
     klen := if suite == 4865 then 16 else 32
     if sec != secret
         copy_bytes(sec, secret, hl)
-    kdh_expand_label(hl, sec, "key", 0, 0, klen, key)
-    kdh_expand_label(hl, sec, "iv", 0, 0, 12, iv)
+    sk := kdh_key(hl, sec, hl)
+    kdh_expand_label_k(sk, "key", 0, 0, klen, key)
+    kdh_expand_label_k(sk, "iv", 0, 0, 12, iv)
     if qt_of(st) != 0
         qt_keys(qt_of(st), hl, read, sec)
     if suite != 4867
@@ -1177,8 +1178,10 @@ fn tc_connect_full(o int, host str, alpn int, copt int) int
     tc_tr_hash(st, th)
     c_hs := sec + 192
     s_hs := sec + 256
-    kdh_derive_secret(hl, hsec, "c hs traffic", th, c_hs)
-    kdh_derive_secret(hl, hsec, "s hs traffic", th, s_hs)
+    # One HMAC key per secret expanded more than once (#2428).
+    hk := kdh_key(hl, hsec, hl)
+    kdh_derive_secret_k(hk, "c hs traffic", th, c_hs)
+    kdh_derive_secret_k(hk, "s hs traffic", th, s_hs)
     tc_set_keys(st, true, s_hs)
 
     e = tc_msg(o, true)
@@ -1344,8 +1347,9 @@ fn tc_connect_full(o int, host str, alpn int, copt int) int
     kdh_extract(hl, derived2, hl, zeros, hl, master)
     c_ap := alloc_raw(64, KIND_BYTES)
     s_ap := alloc_raw(64, KIND_BYTES)
-    kdh_derive_secret(hl, master, "c ap traffic", th, c_ap)
-    kdh_derive_secret(hl, master, "s ap traffic", th, s_ap)
+    mk := kdh_key(hl, master, hl)
+    kdh_derive_secret_k(mk, "c ap traffic", th, c_ap)
+    kdh_derive_secret_k(mk, "s ap traffic", th, s_ap)
 
     # Our flight: change_cipher_spec for middleboxes, then Finished.
     ccs := alloc_raw(8, KIND_BYTES)

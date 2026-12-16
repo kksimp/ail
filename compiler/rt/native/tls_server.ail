@@ -754,8 +754,10 @@ fn ts_flight(o int, st int, info int) int
     tc_tr_hash(st, th)
     c_hs := sec + 192
     s_hs := sec + 256
-    kdh_derive_secret(hl, hsec, "c hs traffic", th, c_hs)
-    kdh_derive_secret(hl, hsec, "s hs traffic", th, s_hs)
+    # One HMAC key per secret expanded more than once (#2428).
+    hk := kdh_key(hl, hsec, hl)
+    kdh_derive_secret_k(hk, "c hs traffic", th, c_hs)
+    kdh_derive_secret_k(hk, "s hs traffic", th, s_hs)
     tc_set_keys(st, false, s_hs)
     tc_set_keys(st, true, c_hs)
 
@@ -801,13 +803,14 @@ fn ts_flight(o int, st int, info int) int
     # transcript through the server's Finished.
     tc_tr_hash(st, th)
     derived2 := sec + 384
-    kdh_derive_secret(hl, hsec, "derived", eh, derived2)
+    kdh_derive_secret_k(hk, "derived", eh, derived2)
     master := alloc_raw(72, KIND_BYTES)
     kdh_extract(hl, derived2, hl, zeros, hl, master)
     keep := load64(st + TSS_SEC)
     s_ap := alloc_raw(72, KIND_BYTES)
-    kdh_derive_secret(hl, master, "c ap traffic", th, keep)
-    kdh_derive_secret(hl, master, "s ap traffic", th, s_ap)
+    mk := kdh_key(hl, master, hl)
+    kdh_derive_secret_k(mk, "c ap traffic", th, keep)
+    kdh_derive_secret_k(mk, "s ap traffic", th, s_ap)
     tc_finished(hl, c_hs, th, keep + 64)
     # The client handshake secret, for its Finished after its certificate.
     copy_bytes(keep + 192, c_hs, hl)
