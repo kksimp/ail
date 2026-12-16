@@ -68,6 +68,30 @@ pub fn codegen.push64(mut bytes List[u8], v int) [mutates]
 pub fn codegen.utf8(s str) List[u8]  ## The UTF-8 bytes of a string.
 pub fn codegen.add_trap_texts(mut img codegen.Image, m mir.Module, k int, op str) [mutates]  ## The constant texts a trap stub passes to `rt.trap` (native-abi.md §7):
 pub fn codegen.add_call_table(mut img codegen.Image, m mir.Module) [mutates]  ## Append the call table the runtime reads to print a trap's stack
+pub codegen.IQ2_GRID_XXS := ...
+pub codegen.IQ2_GRID_XS := ...
+pub codegen.IQ2_GRID_S := ...
+pub codegen.IQ2_TAB_XXS := 0
+pub codegen.IQ2_TAB_XS := 2048
+pub codegen.IQ2_TAB_S := 6144
+pub codegen.IQ2_TAB_SIGN := 14336
+pub codegen.IQ2_TAB_KSIGN := 16384
+pub codegen.IQ2_TAB_SCALE := 17408
+pub codegen.IQ2_TAB_BYTES := 25600
+pub fn codegen.iq2_table() List[int]  ## The table's bytes, in order.
+pub codegen.IQ3_GRID_XXS := ...
+pub codegen.IQ3_GRID_S := ...
+pub codegen.IQ1_GRID_S := ...
+pub codegen.IQ3_TAB_XXS := 0
+pub codegen.IQ3_TAB_S := 1024
+pub codegen.IQ1_TAB_S := 3072
+pub codegen.IQ1_TAB_DELTA := 19456
+pub codegen.IQ3_TAB_SPREAD := 19472
+pub codegen.IQ3_TAB_BITS := 19504
+pub codegen.IQ3_TAB_QH := 19536
+pub codegen.IQ1_TAB_SH := 19600
+pub codegen.IQ3_TAB_BYTES := 19664
+pub fn codegen.iq3_table() List[int]  ## The table's bytes, in order.
 pub fn codegen.split_edges(f mir.Func) mir.Func  ## Split each branch or switch edge that passes arguments: the new block
 pub fn codegen.block_order(f mir.Func) List[int]  ## The blocks in reverse postorder from the entry.
 pub fn codegen.f64_bits(x float) int  ## Float constants in a 64-bit pattern, computed with exact float scaling
@@ -76,4 +100,4 @@ pub fn codegen.wrap_block(f mir.Func, order List[int], dom mir.Doms, blocks List
 pub fn codegen.div_magic(d int) List[int]  ## Division by the constant `d` (3 <= d < 2^31) with a multiply, after
 ```
 
-trimmed to fit 2000 tokens (~1594); dropped: private items
+trimmed to fit 2000 tokens (~1889); dropped: private items
