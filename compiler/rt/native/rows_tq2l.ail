@@ -1,0 +1,87 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## TQ2_0 (`kind` 11, type.bytes.75) in several token lanes, from `rows_q` when `xt` has more than one lane: a chunk of rows'
+## block sums by the lanes kernel (`bmq_tq2`), three planes joined in place (`vec_join3`), and the fold in token lanes by
+## `vec_fold_qx` (rows_qx.ail) with each block's half `d` (at byte 64 of its 66) as a double: the terms of `rows_q`'s
+## general loop in its order, `acc = acc + d * (sx * v + cx)` for one plane and `acc = acc + d * sx * v` for three, so every
+## token gets the floats it gets alone. The general loop folded these one number at a time in AIL.
+
+## `rows_q` for `kind` 11 and lanes `tw > 1`: pushes `(r1 - r0) * k` floats, the token the faster index. The scratch holds
+## `vec_fold_qx`'s words, the `vec_join3` block at 112, the padded `sx` and `cx`, a chunk's rows out, sums and scales.
+fn rows_tq2_lanes(
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    rows := r1 - r0
+    k := load64(list_addr(sx)) / nb
+    tw := load64(str_addr(xt)) / (256 * nb)
+    three := load64(list_addr(cx)) == 0
+    rb := 66 * nb
+    kp := (k + 3) / 4 * 4
+    step := (ROWS_CHUNK / (tw * nb)).max(1).min(rows)
+    sxo := 160
+    cxo := sxo + 8 * kp * nb
+    oo := cxo + 8 * kp * nb
+    so := oo + 8 * kp * step
+    sco := so + 8 * tw * nb * step
+    need := sco + 8 * nb * step
+    mut blk := rows_scratch(need)
+    if blk == 0
+        blk = alloc_raw(need, KIND_ATOMIC)
+    sa := load64(list_addr(sx) + 16)
+    ca := if three then 0 else load64(list_addr(cx) + 16)
+    for b in 0..nb
+        for t in 0..kp
+            store64(blk + sxo + 8 * (b * kp + t), if t < k then load64(sa + 8 * (b * k + t)) else 0)
+            store64(
+                blk + cxo + 8 * (b * kp + t),
+                if t < k and not three then load64(ca + 8 * (b * k + t)) else 0,
+            )
+    store64(blk + 8, nb)
+    store64(blk + 24, 8 * tw)
+    store64(blk + 48, 8 * nb)
+    store64(blk + 64, 8 * tw * nb)
+    store64(blk + 88, 8 * kp)
+    store64(blk + 96, kp / 4)
+    store64(blk + 104, if three then 3 else 1)
+    x := str_addr(xt) + 16
+    wp := str_addr(w) + 16 + wo
+    yq := list_addr(ys)
+    mut y := load64(yq + 16) + 8 * load64(yq)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        n := b - a
+        sums := blk + so
+        bmq_tq2(wp + a * rb, x, sums, nb, n, tw)
+        # The scales after the sums: the kernel has brought the blocks into the cache.
+        for i in 0..n
+            for h in 0..nb
+                storef(blk + sco + 8 * (nb * i + h), rows_f16(wp + (a + i) * rb + 66 * h + 64))
+        if three
+            store64(blk + 112, sums)
+            store64(blk + 120, k)
+            store64(blk + 128, n * nb)
+            store64(blk + 136, 8 * tw)
+            vec_join3(blk + 112)
+        store64(blk, sums)
+        store64(blk + 16, n)
+        store64(blk + 40, blk + sco)
+        store64(blk + 56, blk + sxo)
+        store64(blk + 72, blk + cxo)
+        store64(blk + 80, blk + oo)
+        vec_fold_qx(blk)
+        for r in 0..n
+            for t in 0..k
+                store64(y + 8 * (r * k + t), load64(blk + oo + 8 * (r * kp + t)))
+        y += 8 * k * n
+        a = b
+    store64(yq, load64(yq) + rows * k)

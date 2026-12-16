@@ -25,6 +25,22 @@ pub fn alias_root(f Func, defs List[Def], v0 int) int
         v = i.arg(0)
     v
 
+## `alias_root`, or when that is not a list (the list read through a `ref` cell is a copy of the cell), the last
+## list on the way to it (kksimp/ail#2592).
+fn alias_list_root(f Func, defs List[Def], v0 int) int
+    r := alias_root(f, defs, v0)
+    if alias_is_list(f.vals[r])
+        return r
+    mut v := v0
+    mut hops := 0
+    while hops < 16
+        hops += 1
+        i := inst_of(f, defs, v) else return v
+        if (i.op != "copy" and i.op != "data") or not alias_is_list(f.vals[i.arg(0)])
+            return v
+        v = i.arg(0)
+    v
+
 ## The list whose elements start at `base`, when `base` is a list's `data` (through copies); else -1.
 pub fn alias_list(f Func, defs List[Def], base int) int
     mut v := base
@@ -59,8 +75,8 @@ fn alias_param(f Func, v int) bool
 pub fn alias_apart(f Func, defs List[Def], x int, y int) bool
     if f.name.starts_with("rt.")
         return false
-    lx := alias_root(f, defs, x)
-    ly := alias_root(f, defs, y)
+    lx := alias_list_root(f, defs, x)
+    ly := alias_list_root(f, defs, y)
     if lx == ly or not alias_is_list(f.vals[lx]) or not alias_is_list(f.vals[ly])
         return false
     fx := alias_fresh(f, defs, lx)
