@@ -1,0 +1,101 @@
+## Two to six tokens of one plane of `rows_q8_0`, `rows_q4_0`, `rows_q5_0`, `rows_iq4_nl` and `rows_iq4_xs` (type.bytes.33,
+## type.bytes.67, type.bytes.69): each token by the one-token fused kernels, four rows at a time, instead of four token
+## lanes of which one or two are padding. The lanes kernels read a row's blocks once for the lanes but pay their fold for
+## every lane, so two tokens cost what four do; one token at a time costs two or three one-token calls. On the cloud x86
+## box (1 thread, 8960 rows of 1536 columns) Q4_0 took 1890 us for two tokens in lanes and 1121 one at a time, 1919 and 1651
+## for three, against 521 for one; with AVX2 only (`vpmaddwd`) the lanes cost 3343 us for four tokens, 4671 for five and
+## 4660 for six against 755 a token one at a time, so there it takes up to six. A row's number is
+## the same either way (the same terms in the same order), so this is a choice of speed only (`AIL_CPU_GEMM=0` keeps the
+## lanes). The rows past the last four take the lanes path.
+
+## Whether `rows_q8s` takes `k` tokens of `kind`: two or three, up to six on x86-64 without AVX-VNNI.
+fn rows_q8s_ok(kind int, k int, rows int) bool
+    (kind == 0 or kind == 1 or kind == 7 or kind == 9 or kind == 10)
+        and k >= 2
+        and k <= (if rows4_a2() then 6 else 3)
+        and rows >= 4
+        and rows4q8_ok()
+        and rq4k_on()
+
+## `k` tokens (`xt` in `tw` lanes, `block_i8`'s layout of type.bytes.24) of rows `r0..r1` of `w`, room made by `rows_q`:
+## each token's columns, scales and offsets copied out of the lanes, its rows by the one-token kernel into the scratch, then
+## put at `row * k + token`.
+fn rows_q8s(
+    kind int,
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+    k int,
+    tw int,
+)
+    quads := (r1 - r0) / 4
+    n := 4 * quads
+    rb := bq_stride(kind) * nb
+    cols := 32 * nb
+    # blk (128), the token's columns, its scales and offsets, its rows.
+    xo := 128
+    so := xo + (cols + 63) / 64 * 64
+    co := so + 8 * nb
+    yo := co + 8 * nb
+    need := yo + 8 * n
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    yq := list_addr(ys)
+    y := load64(yq + 16) + 8 * load64(yq)
+    x := str_addr(xt) + 16
+    sxa := load64(list_addr(sx) + 16)
+    cxa := load64(list_addr(cx) + 16)
+    a2 := rows4_a2()
+    for t in 0..k
+        # Column `c` of token `t` is byte `c % 4` of lane `t` of column group `c / 4`.
+        for g in 0..cols / 4
+            src := x + (g * tw + t) * 4
+            dst := base + xo + 4 * g
+            store8(dst, load8(src))
+            store8(dst + 1, load8(src + 1))
+            store8(dst + 2, load8(src + 2))
+            store8(dst + 3, load8(src + 3))
+        for b in 0..nb
+            storef(base + so + 8 * b, loadf(sxa + 8 * (b * k + t)))
+            storef(base + co + 8 * b, loadf(cxa + 8 * (b * k + t)))
+        blk := base
+        store64(blk, str_addr(w) + 16 + wo + r0 * rb)
+        store64(blk + 8, base + xo)
+        store64(blk + 16, quads)
+        store64(blk + 24, nb)
+        store64(blk + 32, base + so)
+        store64(blk + 40, base + yo)
+        store64(blk + 56, rb)
+        store64(blk + 72, base + co)
+        if kind == 1 and a2
+            vec_rows4q8_1a(blk)
+        elif kind == 1
+            vec_rows4q8_1(blk)
+        elif kind == 0 and a2
+            vec_rows4q8_q4a(blk)
+        elif kind == 0
+            vec_rows4q8_q4(blk)
+        elif kind == 7 and a2
+            vec_rows4q8_q5a(blk)
+        elif kind == 7
+            vec_rows4q8_q5(blk)
+        elif kind == 9 and a2
+            vec_rows4q8_nla(blk)
+        elif kind == 9
+            vec_rows4q8_nl(blk)
+        elif a2
+            vec_rows4q8_xsa(blk)
+        else
+            vec_rows4q8_xs(blk)
+        for r in 0..n
+            storef(y + 8 * (r * k + t), loadf(base + yo + 8 * r))
+    store64(yq, load64(yq) + n * k)
+    if r0 + n < r1
+        rows_q(kind, ys, w, wo, xt, sx, cx, nb, (r0 + n).shl(32).bit_or(r1))

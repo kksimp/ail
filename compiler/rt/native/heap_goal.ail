@@ -47,6 +47,8 @@ HG_WCOLL := 3
 ## between collections, and the growth in percent of the live bytes.
 HG_UFLOOR := 485
 HG_UGROW := 486
+## 1 when the program asked the floor to bound the heap (mem.gc.5): `AIL_GC_BOUND=1`.
+HG_BOUND := 489
 ## The buffer `heap_avail.ail` reads the system's free memory into, mapped at
 ## its first check, and 1 once the system gave no reading (ADR 1464).
 HA_BUF := 487
@@ -171,7 +173,11 @@ fn hg_pause()
     hset(HG_TEND, now)
 
 ## The first stop of a low-pause collection (gc_inc.ail), from `HG_T0`: counted
-## in the pauses and in the time spent collecting, not as a collection.
+## in the pauses and in the time spent collecting, not as a collection. Like
+## `hg_pause`, it counts once for every thread the stop holds (mem.gc.5): counted
+## once, the stops of a low-pause build looked cheap, its goal stayed near the
+## live bytes, and it collected about nine times as often as the default
+## (kksimp/ail#2474).
 fn hg_pause_part()
     mut took := hg_now() - hs(HG_T0)
     if took < 0
@@ -179,7 +185,7 @@ fn hg_pause_part()
     hset(HG_PAUSE, hs(HG_PAUSE) + took)
     if took > hs(HG_PMAX)
         hset(HG_PMAX, took)
-    hset(HG_GC, hs(HG_GC) + took)
+    hset(HG_GC, hs(HG_GC) + took * gc_held_threads())
 
 ## The goal after the pause `hg_pause` counted: the slack follows the share of
 ## time spent collecting.
@@ -256,6 +262,11 @@ fn hg_goal_after(live int) int
         goal = live / 100 * hs(HG_UGROW)
     if hs(HG_UFLOOR) > 0
         floor = hs(HG_UFLOOR)
+    elif held > 1 and hs(HG_BOUND) == 1
+        # Opt-in (mem.gc.5, `AIL_GC_BOUND=1`): with threads the floor bounds the
+        # heap, live bytes and allocation together, down to half of it. A large
+        # live set no longer stacks a whole floor on top.
+        floor = (floor - hs(H_LIVE)).max(floor / 2)
     if goal < floor
         goal = floor
     goal = ha_cap(goal, live / 4 * HG_SLACK_MIN, floor)
