@@ -977,9 +977,12 @@ fn vmap_fixed(mut g Func, bb Block, v int, mut out List[Inst]) int
             return d
     v
 
-## The calls whose lanes the pass builds: `exp` (vecexp.ail), `tanh` and `erf` (vecmath.ail).
+## The calls whose lanes the pass builds: `exp` (vecexp.ail), `tanh` and `erf` (vecmath.ail), `ln` (veclog.ail).
 fn vmap_math(name str) bool
-    name == "rt.float_exp" or name == "rt.float_tanh" or name == "rt.float_erf"
+    name == "rt.float_exp"
+        or name == "rt.float_tanh"
+        or name == "rt.float_erf"
+        or name == "rt.float_ln"
 
 ## The lanes of that call of `x` and the mask of the lanes not computed.
 fn vmap_math_lanes(
@@ -994,16 +997,20 @@ fn vmap_math_lanes(
     if name == "rt.float_exp"
         return vexp_lanes(mut g, vt, x, mut pre, mut out, mut consts)
     mut l := VL(g: g, vt: vt, pre: pre, out: out, consts: consts)
-    r := if name == "rt.float_tanh" then vm_tanh(mut l, x) else vm_erf(mut l, x)
+    r := if name == "rt.float_tanh" then vm_tanh(
+        mut l,
+        x,
+    ) elif name == "rt.float_ln" then vm_ln(mut l, x) else vm_erf(mut l, x)
     g = l.g
     pre = l.pre
     out = l.out
     consts = l.consts
     r
 
-## Whether the loop body calls `tanh` or `erf`, whose lanes only pay on x86-64 (ADR 1432).
+## Whether the loop body calls `tanh`, `erf` or `ln`, whose lanes are only measured to pay on x86-64 (ADR 1432).
 fn vmap_has_hard_math(bb Block) bool
     for i in bb.insts
-        if i.op == "call" and (i.name == "rt.float_tanh" or i.name == "rt.float_erf")
+        if i.op == "call"
+            and (i.name == "rt.float_tanh" or i.name == "rt.float_erf" or i.name == "rt.float_ln")
             return true
     false

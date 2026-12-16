@@ -1,0 +1,55 @@
+## `ln` in vector lanes (native.vec.11): the operations of `float_ln` (fdlibm e_log.c, rt/native/math.ail) one for
+## one on every lane of a `Vec2` or `Vec4`, so a lane has the bits of the scalar function, as `tanh` and `erf` do
+## (vecmath.ail). A lane whose `x` is not a normal positive finite number (zero, negative, subnormal, infinite or a
+## NaN) is not computed: its bit is set in the `bad` mask, and the vector pass leaves the vector loops so the scalar
+## loop does that iteration with `float_ln`'s other paths. The exponent is read with `vshr`, a logical right shift
+## of each lane by `imm` bits; `k` becomes a double through the sum with 1.5 * 2^52 (exact for `|k| < 2^51`).
+
+## The smallest normal double, infinity, the mantissa bits, and 1 with the mantissa of `float_ln`'s split
+## (434332 in the high 20 mantissa bits): a mantissa at or above it is taken from 0.5, below it from 1.
+VL_NORM := 4503599627370496
+VL_INF := 9218868437227405312
+VL_MANT := 4503599627370495
+VL_SPLIT := 4609047860535623680
+## fdlibm's Lg1 to Lg7.
+VL_LG1 := 4604180019048437139
+VL_LG2 := 4600877379321592324
+VL_LG3 := 4598818590951641945
+VL_LG4 := 4597174411056806063
+VL_LG5 := 4595719342595441630
+VL_LG6 := 4594685411790997151
+VL_LG7 := 4594499633228436036
+
+## The lanes of `ln(x)` and the mask of the lanes it did not compute.
+fn vm_ln(mut l VL, x int) VExp
+    zero := l.k(0)
+    one := l.k(VM_ONE)
+    good := l.o("vand", l.not(l.cmp(x, l.k(VL_NORM), VE_LT)), l.cmp(x, l.k(VL_INF), VE_LT))
+    bad := l.not(good)
+    # k = the unbiased exponent, plus 1 when the mantissa is at or above the split; f = the mantissa from 0.5 or 1,
+    # less 1.
+    m := l.o("vand", x, l.k(VL_MANT))
+    up := l.not(l.cmp(l.o("vor", m, one), l.k(VL_SPLIT), VE_LT))
+    ki := l.o("viadd", l.o("visub", l.o1("vshr", x, 52), l.k(1023)), l.o("vand", up, l.k(1)))
+    f := l.sub(l.o("vor", m, l.sel(up, l.k(VM_HALF), one)), one)
+    hfsq := l.mul(l.mul(l.k(VM_HALF), f), f)
+    s := l.div(f, l.add(l.k(VM_TWO), f))
+    z := l.mul(s, s)
+    w := l.mul(z, z)
+    t1 := l.mul(w, l.add(l.k(VL_LG2), l.mul(w, l.add(l.k(VL_LG4), l.mul(w, l.k(VL_LG6))))))
+    t2 := l.mul(z, l.add(l.k(VL_LG1), l.mul(w, l.add(l.k(VL_LG3), l.mul(w, l.add(
+        l.k(VL_LG5),
+        l.mul(w, l.k(VL_LG7)),
+    ))))))
+    rr := l.add(t1, t2)
+    magic := l.k(VM_MAGIC)
+    dk := l.sub(l.o("viadd", ki, magic), magic)
+    shr := l.mul(s, l.add(hfsq, rr))
+    # k == 0: f - (hfsq - s (hfsq + rr)); else dk ln2hi - ((hfsq - (s (hfsq + rr) + dk ln2lo)) - f).
+    r0 := l.sub(f, l.sub(hfsq, shr))
+    rk := l.sub(l.mul(dk, l.k(VM_LN2HI)), l.sub(
+        l.sub(hfsq, l.add(shr, l.mul(dk, l.k(VM_LN2LO)))),
+        f,
+    ))
+    kz := l.o("vand", l.not(l.cmp(dk, zero, VE_LT)), l.not(l.cmp(dk, zero, VE_GT)))
+    VExp(value: l.sel(kz, r0, rk), bad: bad)
