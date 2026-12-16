@@ -77,6 +77,18 @@ fn value_mode(v Ty) List[int]
         t = t.elem() else Ty.Unknown
     [1, depth * 256 + t.elem_bytes()]
 
+## Whether a value of type `t` is one word that is never a pointer: a table whose keys and values
+## all are such keeps its entries in a block the collector does not read (native.map.2).
+fn plain_word(t Ty) bool
+    k := scalar_kind(t)
+    k == 0 or k == 2 or k == 3 or k == 4
+
+## `value_mode` of a table of `k` to `v`: `[0, 1]` when no word of its entries can be a pointer.
+fn table_mode(k Ty, v Ty) List[int]
+    if plain_word(k) and plain_word(v) and is_key_ty(k)
+        return [0, 1]
+    value_mode(v)
+
 # ---- building blocks ----
 
 ## A runtime primitive (native-abi.md §6) used by the lowering itself.
@@ -193,9 +205,17 @@ fn Lower.word_call(mut self, name str, args List[int], t Ty) int
 fn Lower.new_table(mut self, ty Ty) int
     match ty
         Map(k, v) =>
-            m := value_mode(v)
+            m := table_mode(k, v)
             call("rt.map_new", [kind_val(k), konst(m[0], Ty.Int), konst(m[1], Ty.Int)], ty)
-        Set(e) => call("rt.map_new", [kind_val(e), konst(0, Ty.Int), konst(0, Ty.Int)], ty)
+        Set(e) =>
+            call(
+                "rt.map_new",
+                [kind_val(e), konst(0, Ty.Int), konst(
+                    if plain_word(e) and is_key_ty(e) then 1 else 0,
+                    Ty.Int,
+                )],
+                ty,
+            )
         _ => -1
 
 ## A copy of the table `v` (own.val.1).

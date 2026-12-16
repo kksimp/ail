@@ -1,0 +1,38 @@
+# mem.gc.2: a tiny loop with no counter (`while n != 1`) is unrolled, with one stop point per four turns. A
+# pooled iteration that allocates must still collect promptly while the others run such loops, and the values
+# the loops carry across their stop points must come out intact.
+fn steps(start int) int
+    mut n := start
+    mut k := 0
+    while n != 1
+        if n % 2 == 0
+            n = n / 2
+        else
+            n = 3 * n + 1
+        k += 1
+    k
+
+fn spin(seed int, count int) int
+    mut total := 0
+    for i in 0..count
+        total += steps(seed + i)
+    total
+
+fn churn(rounds int) int
+    mut keep := List[str]()
+    mut kept := 0
+    for r in 0..rounds
+        s := "row {r}"
+        kept += s.len()
+        if r % 1000 == 0
+            keep.push(s)
+    kept + keep.len()
+
+fn main()
+    mut out := [0, 0, 0, 0]
+    par for k in 0..4
+        if k == 0
+            out[k] = churn(400000)
+        else
+            out[k] = spin(k * 1000 + 2, 600000)
+    print(out)
