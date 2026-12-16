@@ -1,4 +1,4 @@
-# 1591. Single-precision scores for half-precision and bfloat16 rows
+# 1584. Single-precision scores for half-precision and bfloat16 rows
 
 - **Status:** Accepted
 - **Date:** 2026-12-13
