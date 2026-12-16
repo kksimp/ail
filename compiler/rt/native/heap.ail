@@ -74,12 +74,15 @@ HE_ATOMIC := 496
 # up to 6 apart, either way round, at least 512 bytes from each other there.
 PAGE := 16960
 MAX_SMALL := 8192
-## Blocks above `MAX_SMALL` up to this are mid-size: classes 37-39 (10240,
-## 12288, 14336 bytes), packed in spans of several pages (`mid_pages`) so a
+## Blocks above `MAX_SMALL` up to this are mid-size: classes 37-40 (10240,
+## 12288, 14336 and 16944 bytes), packed in spans of several pages (`mid_pages`) so a
 ## block above half a page does not take a whole page. Larger ones are large
 ## spans. With threads, mid-size blocks come from the running thread's cache as
 ## smaller ones do (conc.par.24): a refill takes a whole span or several free blocks.
-MID_MAX := 14336
+## Class 40 (slot `LEAF`, which no leaf class uses) is a page less 16 bytes, so a list
+## of 2,048 numbers (16,400 bytes with its header) is mid-size: a large span takes the
+## shared lock, which threads making such lists at once queued on.
+MID_MAX := 16944
 MIN_THRESH := 33554432
 ## A thread's allocation cache: words laid out as the state block's
 ## `H_HEADS`, `H_BUMP`, `H_BEND`, `H_DIRTY` (and
@@ -221,6 +224,8 @@ fn heap_init(top int)
 fn class_size(idx int) int
     if idx > LEAF
         return (idx - LEAF) * 16
+    if idx == LEAF
+        return MID_MAX
     if idx <= 16
         return idx * 16
     g := (idx - 17) / 4
@@ -230,17 +235,22 @@ fn class_size(idx int) int
     base + (j + 1) * (base / 4)
 
 ## Pages in one span of mid-size class `idx`: the blocks per span waste under
-## 4% of it (8 of 10240 in 5 pages, 4 of 12288 in 3, 8 of 14336 in 7).
+## 4% of it (8 of 10240 in 5 pages, 4 of 12288 in 3, 8 of 14336 in 7, 4 of 16944
+## in 4).
 fn mid_pages(idx int) int
     if idx == 37
         return 5
     if idx == 38
         return 3
+    if idx == LEAF
+        return 4
     7
 
 fn class_of(need int) int
     if need <= 256
         return need / 16
+    if need > 14336
+        return LEAF
     mut base := 256
     mut g := 0
     while need > base * 2
@@ -700,7 +710,7 @@ fn alloc_locked_in(n int, kind int, zero int, leaf int) int
                 return b + 8
             # The page is not zeroed here; blocks carved from a reused page
             # are zeroed one by one when a zeroed block is asked for.
-            if idx > 36 and idx <= 39
+            if idx > 36 and idx <= LEAF
                 b = mid_span(idx, csz)
                 hset(H_DIRTY + idx, hs(H_REUSED))
                 hset(H_BEND + idx, b + mid_pages(idx) * PAGE / csz * csz)
@@ -900,7 +910,7 @@ fn tb_refill(m int, s int, idx int, csz int)
         # The pages the last sweep owed gave this class free blocks.
         tb_refill(m, s, idx, csz)
         return
-    if idx > 36 and idx <= 39
+    if idx > 36 and idx <= LEAF
         sb := mid_span(idx, csz)
         se := sb + mid_pages(idx) * PAGE / csz * csz
         store64(s + 8 * H_DIRTY, hs(H_REUSED))

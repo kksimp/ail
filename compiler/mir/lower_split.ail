@@ -10,8 +10,12 @@
 ## the sequential ones (conc.par.1, conc.par.11).
 use ast
 
-## Iterations of one block: bounds the head values kept at once.
+## Iterations of one block at most: bounds the head values kept at once.
 SPLIT_BLOCK := 4096
+
+## Iterations of the first block. Each later block is sized by the bytes the
+## head values of the one before held (`rt.split_next`, rt/native/split_block.ail).
+SPLIT_FIRST := 64
 
 ## The length of the head of the loop at `pos`, or 0 when it isn't split.
 fn Lower.split_count(self, pos ast.Pos, n int) int
@@ -188,9 +192,11 @@ fn Lower.lower_split(mut self, var str, iter ast.Expr, body List[ast.Stmt], pos 
     tk.pars.push(plan)
     declare("#sb{tag}", Ty.Int, lo)
     declare("#se{tag}", Ty.Int, lo)
+    declare("#sn{tag}", Ty.Int, konst(SPLIT_FIRST, Ty.Int))
     sb_key := lookup("#sb{tag}") else return true
     se_key := lookup("#se{tag}") else return true
-    # while #sb < hi: the block is #sb .. min(#sb + SPLIT_BLOCK, hi).
+    sn_key := lookup("#sn{tag}") else return true
+    # while #sb < hi: the block is #sb .. min(#sb + #sn, hi).
     blk_top := new_block()
     jump(blk_top, [])
     cur = blk_top
@@ -201,18 +207,20 @@ fn Lower.lower_split(mut self, var str, iter ast.Expr, body List[ast.Stmt], pos 
     seal(inner)
     cur = inner
     write_var(se_key, cur, hi)
+    n0 := read_var(sn_key, cur)
     big := new_block()
     sized := new_block()
     left := op("sub", [hi, s0], Ty.Int)
-    branch(op("gt", [left, konst(SPLIT_BLOCK, Ty.Int)], Ty.Bool), big, [], sized, [])
+    branch(op("gt", [left, n0], Ty.Bool), big, [], sized, [])
     seal(big)
     cur = big
-    write_var(se_key, cur, op("add", [s0, konst(SPLIT_BLOCK, Ty.Int)], Ty.Int))
+    write_var(se_key, cur, op("add", [s0, n0], Ty.Int))
     jump(sized, [])
     seal(sized)
     cur = sized
     blo := read_var(sb_key, cur)
     bhi := read_var(se_key, cur)
+    blen := op("sub", [bhi, blo], Ty.Int)
     for j in 0..keep.len()
         vkey := lookup("#sv{tag}_{j}") else continue
         write_var(vkey, cur, call("rt.list_new", [konst(0, Ty.Int)], var_ty[vkey]))
@@ -271,6 +279,12 @@ fn Lower.lower_split(mut self, var str, iter ast.Expr, body List[ast.Stmt], pos 
     seal(join)
     cur = join
     write_var(sb_key, cur, read_var(se_key, cur))
+    mut kept := konst(0, Ty.Int)
+    for j in 0..keep.len()
+        vkey := lookup("#sv{tag}_{j}") else continue
+        b := call("rt.split_kept", [read_var(vkey, cur)], Ty.Int)
+        kept = op("add", [kept, b], Ty.Int)
+    write_var(sn_key, cur, call("rt.split_next", [blen, kept, konst(SPLIT_BLOCK, Ty.Int)], Ty.Int))
     jump(blk_top, [])
     seal(blk_top)
     seal(exit)
