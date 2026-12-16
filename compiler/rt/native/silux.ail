@@ -1,0 +1,25 @@
+## `silu_mul` on x86-64 in one pass (nn.ail): `vec_silux` is assembled there (compiler/x64/kernels_silu.ail); this body is
+## its definition. Each element takes the operations of the separate passes it replaced, in their order: `t = x * -1.0`,
+## `e = exp(t)` (`float_exp`), `e + 1.0`, `x / (e + 1.0)`, then `* u`.
+
+## `o[i]` for the leading quads of the `n` doubles at `p` (and `q`) whose four `|p[i] * -1.0|` are below 700; how many it
+## did (a multiple of 4).
+fn vec_silux(o int, p int, q int, n int) int
+    mut i := 0
+    while i + 4 <= n and silux_in(p + 8 * i)
+        for k in i..i + 4
+            silux_one(o + 8 * k, p + 8 * k, q + 8 * k)
+        i += 4
+    i
+
+## Whether the four doubles at `p` negated are all within `rt.vec_exp`'s range.
+fn silux_in(p int) bool
+    for k in 0..4
+        if not ((loadf(p + 8 * k) * -1.0).abs() < 700.0)
+            return false
+    true
+
+## One element: `x / (exp(x * -1.0) + 1.0) * u`.
+fn silux_one(o int, p int, q int)
+    x := loadf(p)
+    storef(o, x / (float_exp(x * -1.0) + 1.0) * loadf(q))
