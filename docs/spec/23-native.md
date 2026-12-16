@@ -1525,6 +1525,25 @@ fn main()
     print("{m.len()} {copy.len()} {s.len()} {m.contains(1000)} {copy.contains(1000)}")
 ```
 
+**native.map.3** — A `Map` or `Set` with `str` or `bytes` keys makes its key cache
+(native.map.1) on the first lookup that finds a key, not when it is created: an empty
+table is a small object, and a table that is only filled or counted through its keys
+allocates the cache once. A rebuild, `clear` or copy empties the cache and results
+are those of every other table. *(ADR 1581)*
+
+```ail rules=native.map.3
+fn main()
+    mut empty := 0
+    for i in 0..100
+        e := Map[str, int]()
+        empty += e.len() + i % 2
+    mut m := Map[str, int]()
+    m["a"] = 1
+    copy := m
+    m["b"] = 2
+    print("{empty} {m.len()} {copy.len()} {m.get("a") else 0}")
+```
+
 **native.flat.1** — A `List[S]` keeps its elements in place, not as one
 object each, when `S` is a struct of one to 16 fields that are each an
 `int`, `float`, `bool` or `char`, and every use of a `List[S]` in the program
