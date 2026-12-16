@@ -282,7 +282,9 @@ fn chan_sleep(ch int, line int, what str) bool
         # instructions away. Look for it without the lock before sleeping.
         chan_unlock(ch)
         mut looks := 0
-        limit := chan_look_limit()
+        # A task that would park at once spins not at all: its worker has other
+        # tasks to run, and spinning only delays them (#2560).
+        limit := if park_at_once() then 0 else chan_look_limit()
         while looks < limit and chan_waits(ch, line) and atomic_load(global(GC_REQ)) == 0
             looks += 1
         lock(ch + C_LOCK)
