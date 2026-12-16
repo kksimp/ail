@@ -1344,3 +1344,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1565](1565-format-spec-g.md) | Format specification `g`: `.N` significant digits, fixed or exponent form, exponent written as `e` writes it (`e6`, not `e+06`) *(delegated)* | Accepted | 2026-12-12 |
 | [1576](1576-os-memory.md) | `os.memory()`: the machine's physical memory in bytes *(delegated)* | Accepted | 2026-12-13 |
 | [1577](1577-short-mac-final-gate.md) | The Mac runs a short final gate (`mac-gate.sh --final`, `tools/gate/mac-final.txt`) after the full suites are green on the same head on Linux and Windows; tags still run the full Mac gate *(designer)* | Accepted | 2026-12-13 |
+| [1579](1579-free-dead-temporary-strings.md) | Proven-dead temporary strings go back to the free list after their last use, when at least 1 MB is live (native.scopefree.1) *(delegated)* | Proposed | 2026-12-16 |

@@ -1,4 +1,4 @@
-## Free dead temporaries where their last use is (beat-c plan S1, sub-PR (a): strings). A string made by
+## Free dead temporaries where their last use is (native.scopefree.1, ADR 1579; beat-c plan S1, sub-PR (a): strings). A string made by
 ## a runtime function that always returns a new block (`SF_FRESH`), whose every use only reads it and
 ## lies in the straight run of blocks that starts where it is made (`sf_chain`), and which no
 ## terminator, store or other instruction sees, gets `rt.free_str` after its last use: the block goes
@@ -86,7 +86,7 @@ fn sf_summaries(m Module) Map[str, List[bool]]
     sum
 
 ## Every use of each value of a function: `b.shl(32) + k.shl(8) + j` for operand `j` of instruction `k`
-## of block `b`; -1 for a terminator's use.
+## of block `b`; -1 for a terminator's use or an operand past 255.
 fn sf_uses(f Func) Map[int, List[int]]
     mut uses := Map[int, List[int]]()
     for b in 0..f.blocks.len()
@@ -95,9 +95,10 @@ fn sf_uses(f Func) Map[int, List[int]]
             i := blk.insts[k]
             for j in 0..i.argc()
                 v := i.arg(j)
-                if v >= 0 and j < 256
+                if v >= 0
                     mut us := uses.get(v) else List[int]()
-                    us.push(b.shl(32) + k.shl(8) + j)
+                    ## An operand past 255 does not fit the encoding: count it as a use that keeps `v`.
+                    us.push(if j < 256 then b.shl(32) + k.shl(8) + j else -1)
                     uses[v] = us
         for v in blk.term.uses()
             mut us := uses.get(v) else List[int]()
@@ -240,6 +241,8 @@ fn sf_func(mut f Func, sum Map[str, List[bool]])
                     out.push(call)
         f.blocks[b].insts = out
 
+## Runs after inlining and every pass that moves code: a later pass must not move a read of a string past
+## its free or copy the blocks of a run (true of alloc_fast, drop_unused, fuse_bounds, gc_polls, gc_barriers).
 pub fn scope_free(mut m Module)
     if opt_off("scopefree") or gc_lowpause_module(m)
         return
