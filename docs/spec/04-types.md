@@ -1953,7 +1953,7 @@ lanes of `k` tokens (`planes * k` lanes at most), `sx` is `16 * nb * k` long and
 
 ```ail rules=type.bytes.54
 fn main()
-    # One Q6_K super-block: every 6-bit weight 33 (`q - 32` = 1), the sixteen scales 1, 2, ..., 16, `d` = 0.5.
+    # One Q6_K super-block: weights 33 (`q - 32` = 1), scales 1..16, `d` = 0.5.
     mut blk := List[u8]()
     for _i in 0..128
         blk.push_u8(0x11)
@@ -1984,7 +1984,7 @@ least) are the implementation's, so the results may differ between targets and f
 
 ```ail rules=type.bytes.55
 fn main()
-    # One Q6_K super-block: every 6-bit weight 33 (`q - 32` = 1), the sixteen scales 1, 2, ..., 16, `d` = 0.5.
+    # One Q6_K super-block: weights 33 (`q - 32` = 1), scales 1..16, `d` = 0.5.
     mut blk := List[u8]()
     for _i in 0..128
         blk.push_u8(0x11)
@@ -2013,7 +2013,7 @@ least. *(ADR 1582)*
 
 ```ail rules=type.bytes.80
 fn main()
-    # One Q6_K super-block: every 6-bit weight 33 (`q - 32` = 1), the sixteen scales 1, 2, ..., 16, `d` = 0.5.
+    # One Q6_K super-block: weights 33 (`q - 32` = 1), scales 1..16, `d` = 0.5.
     mut blk := List[u8]()
     for _i in 0..128
         blk.push_u8(0x11)
