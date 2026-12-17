@@ -529,6 +529,22 @@ fn cz_insert(data int, n int, head int, prev int, i int)
         cz_wr(prev, i.bit_and(32767), cz_rd(head, h))
         cz_wr(head, h, i + 1)
 
+## `cz_insert` for every position from `from` up to `to` (not included): the
+## three bytes hashed slide along by one load a position, with no call each.
+fn cz_insert_run(data int, n int, head int, prev int, from int, to int)
+    end := if to + 2 <= n then to else n - 2
+    if from >= end
+        return
+    mut v := load8(data + from).bit_or(load8(data + from + 1).shl(8))
+    mut k := from
+    while k < end
+        v = v.bit_or(load8(data + k + 2).shl(16))
+        h := (v * 2654435761).bit_and(4294967295).shr(17)
+        store64(prev + 8 * k.bit_and(32767), load64(head + 8 * h))
+        store64(head + 8 * h, k + 1)
+        v = v.shr(8)
+        k += 1
+
 # ---- DEFLATE ----
 
 ## A raw DEFLATE stream of the `n` bytes at `data` (std.compress.1), as a
@@ -560,8 +576,7 @@ fn cz_deflate_core(data int, n int, start int, final bool) str
     # The chain links of the last 32 KiB of positions (zlib's window): a
     # search stops at that distance, so an older link is never read.
     prev := cz_words(32768)
-    for k in 0..start
-        cz_insert(data, n, head, prev, k)
+    cz_insert_run(data, n, head, prev, 0, start)
     mut ntok := 0
     mut block_start := start
     mut i := start
@@ -594,15 +609,13 @@ fn cz_deflate_core(data int, n int, start int, final bool) str
                 cz_wr(tl, ntok, len)
                 cz_wr(td, ntok, dist)
                 ntok += 1
-                for k in i + 1..i + len
-                    cz_insert(data, n, head, prev, k)
+                cz_insert_run(data, n, head, prev, i + 1, i + len)
                 i += len
         elif len >= 3
             cz_wr(tl, ntok, len)
             cz_wr(td, ntok, dist)
             ntok += 1
-            for k in i..i + len
-                cz_insert(data, n, head, prev, k)
+            cz_insert_run(data, n, head, prev, i, i + len)
             i += len
         else
             cz_insert(data, n, head, prev, i)
@@ -631,8 +644,11 @@ fn cz_finish(os int, w int) str
 
 # ---- checksums ----
 
-## The CRC-32 of gzip (RFC 1952), by the byte-wise table.
+## The CRC-32 of gzip (RFC 1952): 1024 bytes or more eight at a time, as
+## `hash.crc32` does (`crc32_sliced`, hash.ail); a shorter run by the byte-wise table.
 fn cz_crc32(data int, n int) int
+    if n >= 1024
+        return crc32_sliced(data, n)
     table := cz_words(256)
     for i in 0..256
         mut c := i
