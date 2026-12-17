@@ -23,7 +23,7 @@ A MIR pass (`mir/scopefree.ail`) finds strings returned by runtime functions tha
 use only reads them (a borrowing runtime call, a user function whose parameter is only read, an address load) inside
 the straight run of blocks where they are made, and puts a copy of `rt.free_str`
 (`rt/native/heap_free.ail`) after the last use. The copy is a few instructions: one load of a gate word the collector
-sets (`H_FREEOK`: at least 1 MB live, the lazy sweep done, no low-pause marking, heap checks, leak report or limit
+sets (`H_FREEOK`: at least 1 MB live in blocks a collection reads, the lazy sweep done, no low-pause marking, heap checks, leak report or limit
 countdown, not Windows), the size, and a push on the running thread's free list for the string's leaf class.
 - **Pros:** gcchurn 0.84 s to 0.47 s and 94 MB to 27 MB; gcints 0.66 s to 0.48 s, 446 MB to 381 MB (cloud x86-64,
   one thread). Every other measured program inserts no free or moves by under 0.2% of instructions.
@@ -38,6 +38,10 @@ countdown, not Windows), the size, and a push on the running thread's free list 
 ### Option B2 — a runtime call per free
 - **Cons:** about 80 instructions a free, more than the collections it saves on fast hardware (M2: +20% on one
   thread). Replaced by the copy at the site.
+
+### Option B3 — gate on all live bytes
+- **Cons:** gcints keeps 400 MB in one pointer-free list the collector never reads; its collections cost nothing,
+  so freeing there was pure cost (M2 one thread +6%). The gate counts only bytes a collection reads.
 
 ### Option C — lists, objects and callee-owned values too (plan sub-PRs b-d)
 - **Cons:** the ceiling test finds nothing more to free on the real programs. Rejected until new evidence.

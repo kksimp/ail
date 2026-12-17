@@ -11,8 +11,8 @@
 ## report (they count every block), or while a page is still owed to the lazy sweep (ADR 1540), which
 ## would chain the block a second time.
 
-## The live bytes below which `free_str` leaves blocks to the collector (measured: 30M temporary
-## strings, 0 live: freeing +13%; 2 MB live: freeing -20 to -40%).
+## The live bytes a collection reads below which `free_str` leaves blocks to the collector (measured:
+## 30M temporary strings, 0 live: freeing +13%; 2 MB live: freeing -20 to -40%).
 FREE_LIVE_MIN := 1048576
 
 ## Whether a fresh string may be freed now (`free_str`), one word so the free copied into each call site
@@ -20,14 +20,16 @@ FREE_LIVE_MIN := 1048576
 ## lazy sweep is done. Not in 300-443 or 450 (see `H_COMMIT`).
 H_FREEOK := 498
 
-## Sets `H_FREEOK` after a collection: 1 when at least `FREE_LIVE_MIN` bytes are live (with little live
-## data a collection costs next to nothing, its pages go back unread, and a free would only add work), the
+## Sets `H_FREEOK` after a collection: 1 when at least `FREE_LIVE_MIN` live bytes are in small blocks or
+## scanned large ones (`scanned`: the live bytes less the large strings, bytes and pointer-free lists the
+## collector never reads). With fewer, a collection costs next to nothing (its pages go back unread, a
+## large pointer-free block is one mark) and a free would only add work. Also the
 ## sweep owes no page, and nothing counts every block (low-pause marking, heap checks, the leak report).
 ## Every small string then comes from a leaf class: no limit countdown (`LIM_TICK`) and not Windows send
 ## `alloc_str` to `alloc_raw`, so `free_str` needs no page test.
-fn free_gate()
+fn free_gate(scanned int)
     ok := target() != 3
-        and hs(H_LIVE) >= FREE_LIVE_MIN
+        and scanned >= FREE_LIVE_MIN
         and hs(H_SWTOP) == 0
         and hs(H_GCMODE) + hs(26) + hs(LK_STATE) == 0
         and load64(global(LIM_TICK)) == 0
@@ -71,4 +73,4 @@ fn free_str(s str)
 ## (`scopefree.ail`) runs after the runtime is lowered.
 fn free_roots()
     free_str("")
-    free_gate()
+    free_gate(0)
