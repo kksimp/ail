@@ -1,0 +1,23 @@
+# A string's bytes may share its block (`s.to_bytes()` of ASCII text is the string itself), so a
+# string lent to `to_bytes` must not be freed while the bytes are kept (native.scopefree.1, ADR 1579).
+# The ballast keeps over a megabyte live, so the runtime frees what the pass lets it.
+struct Rec
+    raw bytes
+
+fn main()
+    mut ballast := List[str]()
+    for i in 0..100000
+        ballast.push("ballast {i}")
+    mut recs := List[Rec]()
+    for i in 0..200000
+        s := "rec-{i}"
+        recs.push(Rec(raw: s.to_bytes()))
+        junk := "{i * 7}"
+        if junk.len() == 0
+            print("never")
+    mut bad := 0
+    for i in 0..recs.len()
+        t := recs[i].raw.to_str() else ""
+        if t != "rec-{i}"
+            bad += 1
+    print("recs {recs.len()} bad {bad} ballast {ballast.len()}")
