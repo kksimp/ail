@@ -209,6 +209,10 @@ fn gc_mark_loop(c int, from int, to int, mode int)
     pages := load64(h + 8 * H_PAGES)
     mut p := from
     mut end := to
+    # The ring's next slot (GCM_RING).
+    mut rh := 0
+    # The last block popped that was already marked.
+    mut seen := 0
     while true
         while p < end
             w := load64(p)
@@ -232,6 +236,8 @@ fn gc_mark_loop(c int, from int, to int, mode int)
                             # A leaf block (mem.gc.7): a byte of the side map, the block unread.
                             store8(load64(h + 8 * H_LMAP) + pi * LMAP_STRIDE + k, 1)
                         elif mode != GCM_SCAN
+                            if bs == seen
+                                continue
                             # The header is read when the block is popped, after
                             # the prefetch has brought it in (GCM_DEFER).
                             prefetch(bs)
@@ -264,31 +270,41 @@ fn gc_mark_loop(c int, from int, to int, mode int)
         if mode == GCM_HELP and n >= GCP_SHARE and atomic_load(g + 16) == 0
             gc_par_spill(c)
             n = load64(c + 16)
-        # The next object comes through the ring of `GCM_RING` entries before
-        # the stack's base: each is prefetched when it enters, so its line has
-        # arrived when it leaves.
-        st := load64(c)
-        ring := st - 8 * GCM_RING_WORDS
-        mut rh := load64(ring + 8 * GCM_RING)
-        mut rc := load64(ring + 8 * GCM_RING + 8)
-        while rc < GCM_RING and n > 0
-            n -= 1
-            e := load64(st + 8 * n)
-            prefetch(e.bit_and(-4))
-            store64(ring + 8 * (rh + rc).bit_and(GCM_RING - 1), e)
-            rc += 1
-        store64(c + 16, n)
-        if rc == 0
-            return
+        # The next object comes through the ring of `GCM_RING` slots before the
+        # stack's base: an entry is prefetched when it goes in, and the one it
+        # replaces, put in `GCM_RING` pops earlier, comes out. Empty slots are 0,
+        # and every slot is empty when the loop returns.
+        ring := load64(c) - 8 * GCM_RING_WORDS
         mut bs := load64(ring + 8 * rh)
-        store64(ring + 8 * GCM_RING, (rh + 1).bit_and(GCM_RING - 1))
-        store64(ring + 8 * GCM_RING + 8, rc - 1)
+        if n > 0
+            n -= 1
+            store64(c + 16, n)
+            e := load64(load64(c) + 8 * n)
+            prefetch(e.bit_and(-4))
+            store64(ring + 8 * rh, e)
+            rh = (rh + 1).bit_and(GCM_RING - 1)
+            if bs == 0
+                continue
+        else
+            # The stack is empty: take what is left in the ring.
+            mut k := 0
+            while bs == 0 and k < GCM_RING
+                rh = (rh + 1).bit_and(GCM_RING - 1)
+                bs = load64(ring + 8 * rh)
+                k += 1
+            if bs == 0
+                return
+            store64(ring + 8 * rh, 0)
+            rh = (rh + 1).bit_and(GCM_RING - 1)
         if bs.bit_and(GCM_DEFER) != 0
             # Found by the loop, not yet marked: mark it now, scan it unless a leaf.
             bs -= GCM_DEFER
             hd0 := load64(bs)
             kind0 := hd0.bit_and(255)
             if kind0 == 0 or hd0.bit_and(256) != 0
+                # Found again, often one shared object: the next find of it is
+                # dropped before it is queued.
+                seen = bs
                 continue
             store64(bs, hd0.bit_or(256))
             if kind0 == KIND_STR or kind0 == KIND_BYTES or kind0 == KIND_ATOMIC
