@@ -1,6 +1,6 @@
 # 1579. Free dead temporary strings where their last use is
 
-- **Status:** Proposed (merges once the Mac wall-time A/B shows gains and no loss)
+- **Status:** Accepted
 - **Date:** 2026-12-16
 - **Decided by:** AI (delegated, ADR 0076; the coordinator's call, as no syntax changes)
 - **Topic:** Native code generation, runtime (heap)
@@ -53,6 +53,12 @@ Option A. The pass runs after `scalar_lists` and before `alloc_fast`. A `--gc lo
 this change (coordinator), provided the real-host A/B shows no program slower.
 
 ## Rationale
+
+Mac M2, base ab96d679 against the final head, medians of 7, an A/A pair within 1% (s1/base wall): one thread gcchurn
+1.005 (RSS 83 to 29 MB), churnk with 2 MB live 1.015 (21 to 6 MB), gcints 1.023, churnk with nothing live 1.043 (the gate
+test), jsonparse, regex_scan and objs_par 1.00; default threads gcchurn 0.770 (159 to 29 MB), churnk 2 MB 0.782 (133 to
+7 MB), gcints 1.013, churnk with nothing live 1.028, the others flat. The coordinator accepted the empty-loop cost for
+these gains.
 
 Speed and memory for string-heavy code with a large live heap; nothing observable changes, no syntax. AI understanding
 and readability are untouched.
