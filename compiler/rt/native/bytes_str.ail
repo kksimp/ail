@@ -6,9 +6,11 @@
 ## type.bytes.11) give the same `str?` with one copy instead of two.
 
 ## How many characters the `n` bytes at `d` hold, or -1 when they are not UTF-8
-## (type.bytes.11). `utf8_step` reads `p + 16 + i`, so `p` is `d - 16`. Nothing is
-## allocated here; the caller reads its source again after allocating the string.
-fn bytes_str_chars(d int, n int) int
+## (type.bytes.11). `utf8_step` reads `p + 16 + i`, so `p` is `d - 16`. `avail` bytes
+## (at least `n`) may be read from `d`: a tail of under eight bytes is tested in one word
+## when a word fits, the bytes past `n` masked off. Nothing is allocated here; the caller
+## reads its source again after allocating the string.
+fn bytes_str_chars(d int, n int, avail int) int
     p := d - 16
     mut i := 0
     mut chars := 0
@@ -19,6 +21,18 @@ fn bytes_str_chars(d int, n int) int
             chars += 8
         if i >= n
             break
+        r := n - i
+        if r < 8
+            # The rest in one word: all ASCII ends the count. A word from `i` when it can be
+            # read, else the last eight bytes, shifted down past those already counted.
+            low := 1.shl(8 * r) - 1
+            if i + 8 <= avail
+                if load64(d + i).bit_and(low).bit_and(-9187201950435737472) == 0
+                    return chars + r
+            elif n >= 8
+                if load64(d + n - 8).shr(8 * (8 - r)).bit_and(low).bit_and(-9187201950435737472)
+                    == 0
+                    return chars + r
         if load8(d + i) < 128
             i += 1
             chars += 1
@@ -33,7 +47,7 @@ fn bytes_str_chars(d int, n int) int
 ## `b[lo..hi].to_str()`, the bounds already checked: the address of a new string, or 0.
 fn bytes_str_slice(b str, lo int, hi int) str
     n := hi - lo
-    chars := bytes_str_chars(str_addr(b) + 16 + lo, n)
+    chars := bytes_str_chars(str_addr(b) + 16 + lo, n, load64(str_addr(b)) - lo)
     if chars < 0
         return str_at(0)
     s := str_new(n, chars)
@@ -43,7 +57,7 @@ fn bytes_str_slice(b str, lo int, hi int) str
 ## `bytes.from_list(xs).to_str()` for a `List[u8]`.
 fn bytes_str_list(xs List[int]) str
     n := load64(list_addr(xs))
-    chars := bytes_str_chars(load64(list_addr(xs) + 16), n)
+    chars := bytes_str_chars(load64(list_addr(xs) + 16), n, n)
     if chars < 0
         return str_at(0)
     s := str_new(n, chars)

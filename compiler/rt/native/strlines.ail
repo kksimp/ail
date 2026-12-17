@@ -1,0 +1,30 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `for line in s.lines()` walked in place (mir/lower_linesfor.ail): one line at a time, the same
+## pieces `str_lines` gives (type.str.7), with no list of every line.
+
+## The byte offset of the first `\n` at or after `i` in `s`, else its byte length.
+fn strlines_end(s str, i int) int
+    p := str_addr(s)
+    n := load64(p)
+    mut k := i
+    while k < n
+        # Eight bytes at a time, as `str_lines` scans.
+        if k + 8 <= n
+            x := load64(p + 16 + k).bit_xor(723401728380766730)
+            if (x - 72340172838076673).bit_and(x.bit_xor(-1)).bit_and(-9187201950435737472) == 0
+                k += 8
+                continue
+        if load8(p + 16 + k) == 10
+            return k
+        k += 1
+    n
+
+## The line from byte `i` to `e` (a `\n`, or the end of `s`): a `\r` before a `\n` is left out.
+fn strlines_piece(s str, i int, e int) str
+    p := str_addr(s)
+    mut end := e
+    if end < load64(p) and end > i and load8(p + 16 + end - 1) == 13
+        end -= 1
+    str_sub(p, i, end)
