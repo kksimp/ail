@@ -1348,6 +1348,29 @@ fn main()
     print(xs)
 ```
 
+**native.vec.14** — The loops of native.vec.4 and native.vec.5 may also be loops over `List[f32]` elements (four bytes
+each, ADR 1592) whose body is `f32` arithmetic: each `+ - * /` of `f32` is the `float` operation and a rounding to
+`f32`, so a lane is a double, loaded widened from a single, rounded to `f32` after each operation as the scalar
+loop rounds, and stored narrowed. Every element gets the bits of the scalar loop. Every list the body reads or
+writes is a `List[f32]`. When every `+ - * /` of the body is read only by its rounding and each operand is a lane or
+a value that holds an `f32` number (of type `f32`, a rounding to `f32`, or a constant that is one), the lanes stay
+singles and each operation is the single-precision one: the double result of two singles' sum, difference or
+product is exact and their quotient is rounded more finely than the single, so the rounding after it gives the same
+bits. `AIL_OPT_OFF=vsingle` keeps such a loop scalar, `AIL_OPT_OFF=vps` keeps its lanes doubles.
+*(ADR 1593, provisional)*
+
+```ail rules=native.vec.14
+fn step(mut st List[f32], dt List[f32], a f32)
+    for i in 0..st.len()
+        st[i] = st[i] * a + dt[i]
+
+fn main()
+    mut st := [(x.to_float() * 0.1).to_f32() for x in 0..13]
+    dt := [(x.to_float() * 0.01).to_f32() for x in 0..13]
+    step(mut st, dt, 0.9.to_f32())
+    print(st)
+```
+
 **native.vec.10** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `k` of a
 `bytes` `w` as `u8`, and adds to a carried `int` sum the product of its low nibble (`& 15`) and byte `k` of a `bytes` `x`
 read as `i8`, plus the product of its high nibble (`>> 4`) and byte `h + k` of `x` read as `i8`, with `h` fixed in the
@@ -1865,6 +1888,23 @@ fn main()
         xs := [i, 2]
         p := P(x: xs[0], y: xs.len())
         total += p.x + p.y
+    print(total)
+```
+
+**native.scopefree.1** — A string made by a runtime operation that always
+returns a new block, whose every use only reads it and lies in the straight
+run of blocks where it is made, may be returned to the running thread's free
+list after its last use. It is freed only when the last collection found at
+least 1 MB live in blocks it reads and its lazy sweep is done, and never under
+the heap checks, the leak report or a time limit. Nothing observable changes.
+A `--gc low-pause` build keeps no free. `AIL_OPT_OFF=scopefree` turns it off. *(ADR 1579)*
+
+```ail rules=native.scopefree.1
+fn main()
+    mut total := 0
+    for i in 0..1000
+        s := "item {i}"
+        total += s.len()
     print(total)
 ```
 

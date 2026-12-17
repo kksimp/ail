@@ -51,8 +51,11 @@ fn elem_bytes(e Ty) int
     e.elem_bytes()
 
 ## The list `r` of `e` as 8-byte words, for a runtime function that reads them
-## so: a `List[u8]`, `List[u16]` or `List[u32]` is widened into a copy (ADRs 0907, 0912).
+## so: a `List[u8]`, `List[u16]` or `List[u32]` is widened into a copy (ADRs 0907, 0912),
+## and a `List[f32]` into a copy holding each single as a double (ADR 1592).
 fn Lower.words_of(mut self, r Val, e Ty) int
+    if e == Ty.F32
+        return call("rt.list_f32_widen", [r.id], Ty.List(Ty.Float))
     if e.elem_bytes() < 8
         # An `i32`'s elements are sign-extended: its size is passed negative.
         size := if e.is_i32() then 0 - e.elem_bytes() else e.elem_bytes()
@@ -175,9 +178,12 @@ fn Lower.lower_list_edit(
         finish(unreachable_term())
         cur = good
         mut w := x
-        if e.is_float()
-            w = self.list_prim("float_bits", [x], Ty.Int)
-        call("rt.list_insert", [r.id, i, w, size], Ty.Unit)
+        if e == Ty.F32
+            call("rt.list_f32_insert", [r.id, i, x], Ty.Unit)
+        else
+            if e.is_float()
+                w = self.list_prim("float_bits", [x], Ty.Int)
+            call("rt.list_insert", [r.id, i, w, size], Ty.Unit)
         watch_note(npos, r, "insert", Val(id: x, ty: e), "index", vs[0])
         return unit
     if name == "pop" and vs.len() == 0
@@ -214,8 +220,11 @@ fn Lower.lower_list_edit(
             w = self.list_prim("float_bits", [w], Ty.Int)
         if e.is_i32()
             w = op("band", [w, konst(4294967295, Ty.Int)], Ty.Int)
+        # A `List[f32]` is searched widened, as doubles (ADR 1592).
+        wl := if e == Ty.F32 then self.words_of(r, e) else r.id
+        wsize := if e == Ty.F32 then konst(8, Ty.Int) else size
         return Val(
-            id: call("rt.list_contains", [r.id, w, konst(k, Ty.Int), size], Ty.Bool),
+            id: call("rt.list_contains", [wl, w, konst(k, Ty.Int), wsize], Ty.Bool),
             ty: Ty.Bool,
         )
     if (name == "sort" or name == "sorted") and vs.len() == 0
@@ -228,7 +237,10 @@ fn Lower.lower_list_edit(
         if e.elem_bytes() < 8
             wide := self.words_of(Val(id: target, ty: r.ty), e)
             call("rt.list_sort", [wide, konst(k, Ty.Int)], Ty.Unit)
-            call("rt.list_narrow_into", [target, wide, size], Ty.Unit)
+            if e == Ty.F32
+                call("rt.list_f32_narrow_into", [target, wide], Ty.Unit)
+            else
+                call("rt.list_narrow_into", [target, wide, size], Ty.Unit)
         else
             call("rt.list_sort", [target, konst(k, Ty.Int)], Ty.Unit)
         if name == "sorted"
@@ -303,7 +315,9 @@ fn Lower.lower_list_edit(
             w = self.list_prim("float_bits", [w], Ty.Int)
         if e.is_i32()
             w = op("band", [w, konst(4294967295, Ty.Int)], Ty.Int)
-        idx := call("rt.list_index_of", [r.id, w, konst(k, Ty.Int), size], Ty.Int)
+        wl := if e == Ty.F32 then self.words_of(r, e) else r.id
+        wsize := if e == Ty.F32 then konst(8, Ty.Int) else size
+        idx := call("rt.list_index_of", [wl, w, konst(k, Ty.Int), wsize], Ty.Int)
         found := op("le", [konst(0, Ty.Int), idx], Ty.Bool)
         return self.opt_at(r, found, idx, Ty.Int, true, npos)
     unsupported(npos, "`.{name}()` with these arguments")
@@ -424,9 +438,16 @@ fn Lower.list_equal(mut self, o ast.BinOp, a Val, b Val) Val?
     k := eq_kind(e)
     if k < 0 or not (op_name(o) == "eq" or op_name(o) == "ne")
         return none
+    # A `List[f32]` is compared widened, as doubles (ADR 1592).
+    wide := e == Ty.F32
     same := call(
         "rt.list_eq",
-        [a.id, b.id, konst(k, Ty.Int), konst(elem_bytes(e), Ty.Int)],
+        [
+            if wide then self.words_of(a, e) else a.id,
+            if wide then self.words_of(b, e) else b.id,
+            konst(k, Ty.Int),
+            konst(if wide then 8 else elem_bytes(e), Ty.Int),
+        ],
         Ty.Bool,
     )
     if op_name(o) == "ne"

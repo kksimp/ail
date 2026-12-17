@@ -1,0 +1,42 @@
+# `sorted(by:)` and `sort(by:)` with key tuples of ints and strings (lower_sortcols.ail): the same order
+# as the generic tuple compare (a float part, the same everywhere, keeps the old path), equal keys in
+# their first order, negative and narrow numbers, chars, keys made in the call that only the key list holds.
+
+struct Rec
+    id int
+    key int
+    small i32
+    name str
+    c char
+
+fn main()
+    mut seed := 7
+    mut recs := List[Rec]()
+    for i in 0..3000
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        recs.push(Rec(
+            id: i,
+            key: seed % 13 - 6,
+            small: (seed % 7 - 3).to_i32(),
+            name: "n{(seed >> 8) % 40}",
+            c: if seed % 2 == 0 then 'a' else 'é',
+        ))
+    a := recs.sorted(by: |r| (r.key, r.name))
+    b := recs.sorted(by: |r| (r.key, r.name, 0.0))
+    print("int,str same: {a.map(|r| r.id) == b.map(|r| r.id)}")
+    c := recs.sorted(by: |r| (r.name, r.small))
+    d := recs.sorted(by: |r| (r.name, r.small, 0.0))
+    print("str,i32 same: {c.map(|r| r.id) == d.map(|r| r.id)}")
+    e := recs.sorted(by: |r| (r.c, r.key, "{r.name}-{r.id % 3}".to_upper()))
+    f := recs.sorted(by: |r| (r.c, r.key, "{r.name}-{r.id % 3}".to_upper(), 0.0))
+    print("char,int,made str same: {e.map(|r| r.id) == f.map(|r| r.id)}")
+    g := recs.sorted(by: |r| (r.key, r.small))
+    h := recs.sorted(by: |r| (r.key, r.small, 0.0))
+    print("int,i32 same: {g.map(|r| r.id) == h.map(|r| r.id)}")
+    mut m := recs
+    m.sort(by: |r| (r.name, r.key))
+    print("sort in place same: {m.map(|r| r.id) == recs.sorted(by: |r| (r.name, r.key, 0.0)).map(|r| r.id)}")
+    print("first {a[0].key} {a[0].name} {a[0].id}, last {a[a.len() - 1].key} {a[a.len() - 1].name}")
+    print("{c[0].name} {c[0].small} {c[0].id}")
+    empty := List[Rec]()
+    print("{empty.sorted(by: |r| (r.key, r.name)).len()} {recs[0..1].sorted(by: |r| (r.key, r.name))[0].id}")

@@ -1,0 +1,33 @@
+# native.vec.14 (provisional): loops over `List[f32]` in lanes of doubles, loaded widened and rounded to `f32`
+# after each operation; every length and offset gives the scalar loop's bits.
+fn col(mut c List[f32], mut old List[f32], mut acc List[f32], xdt List[f32], b int, da f32, bj f32, cj f32)
+    for p in 0..acc.len()
+        v := old[b + p] * da + bj * xdt[p]
+        c[p] = v
+        acc[p] = acc[p] + v * cj
+
+fn scale(xs List[f32], k f32) List[f32]
+    [x * k - 0.5.to_f32() for x in xs]
+
+fn div(mut ys List[f32], xs List[f32])
+    for i in 0..ys.len()
+        ys[i] = (ys[i] + 1.0.to_f32()) / (xs[i] * xs[i] + 3.0.to_f32())
+
+fn main()
+    mut total := 0.0
+    for n in 0..41
+        mut c := [0.0.to_f32() for _i in 0..n]
+        mut old := [((i * 37) % 101).to_f32() * 0.013.to_f32() for i in 0..n * 3 + 2]
+        mut acc := [(i % 7).to_f32() * 0.1.to_f32() for i in 0..n]
+        xdt := [((i * 11) % 23).to_f32() * 0.07.to_f32() for i in 0..n]
+        for h in 0..3
+            col(mut c, mut old, mut acc, xdt, h * n + h % 2, 0.97.to_f32(), 0.31.to_f32(), 0.77.to_f32())
+        s := scale(acc, 1.7.to_f32())
+        mut d := s.slice(0, n)
+        div(mut d, xdt)
+        for i in 0..n
+            total += c[i].to_float() + acc[i].to_float() + s[i].to_float() + d[i].to_float()
+        if n == 13 or n == 40
+            print(acc)
+            print(d)
+    print(total)

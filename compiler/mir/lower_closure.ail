@@ -78,6 +78,10 @@ fn Lower.lower_sorted(mut self, r Val, name str, args List[ast.Arg], npos ast.Po
         if kv := k
             if word_key(kv.ty)
                 call(push_fn(Ty.Int), [keys, op("copy", [kv.id], Ty.Int)], Ty.Unit)
+            elif col_mask(kv.ty) != none
+                # lower_sortcols.ail: the parts as words, no tuple kept.
+                kt = kv.ty
+                self.push_key_cols(keys, kv)
             elif orderable_key(kv.ty)
                 kt = kv.ty
                 call(push_fn(kt), [keys, kv.id], Ty.Unit)
@@ -87,11 +91,10 @@ fn Lower.lower_sorted(mut self, r Val, name str, args List[ast.Arg], npos ast.Po
                     "not in the native subset yet: a key of type `{kv.ty.name()}`",
                 )
         self.count_close(c)
-    perm := if kt == Ty.Int then call(
-        "rt.sort_perm",
-        [keys],
-        Ty.List(Ty.Int),
-    ) else if kt == Ty.Float
+    perm := if col_mask(kt)
+        != none then self.cols_sort_perm(keys, kt) else if kt
+        == Ty.Int then call("rt.sort_perm", [keys], Ty.List(Ty.Int)) else if kt
+        == Ty.Float
         or kt == Ty.Str then call(
             "rt.sort_perm_by",
             [keys, compare_fn(if kt == Ty.Str then "rt.word_lt_str" else "rt.word_lt_float")],
