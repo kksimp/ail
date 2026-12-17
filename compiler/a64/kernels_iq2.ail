@@ -44,9 +44,12 @@ pub fn gen_iq2_kernel(mut a Asm, name str)
         return
     riq2_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
 
-## `ldur wt, [xn, #off]` (-256 to 255) and `mul vd.16b, vn.16b, vm.16b`.
+## `ldur wt, [xn, #off]` and `ldur xt, [xn, #off]` (-256 to 255), and `mul vd.16b, vn.16b, vm.16b`.
 fn Asm.iq2_ldur_w(mut self, t int, n int, off int)
     self.word(3091202048 + off.bit_and(511) * 4096 + n * 32 + t)
+
+fn Asm.iq2_ldur_x(mut self, t int, n int, off int)
+    self.word(4164943872 + off.bit_and(511) * 4096 + n * 32 + t)
 
 fn Asm.iq2_mul16b(mut self, d int, n int, m int)
     self.word(rrr(1310759936, d, n, m))
@@ -64,13 +67,14 @@ fn iq2_entry(mut a Asm, lo int, hi int, l int, base int)
 ## lane 1 the second).
 fn iq2_block(mut a Asm, fmt int, ib int)
     if fmt == 0
-        a.iq2_ldur_w(9, 1, 6 + 8 * ib)
+        # The block's eight bytes in one load: four indices, then the word of signs and scale.
+        a.iq2_ldur_x(9, 1, 2 + 8 * ib)
         for l in 0..4
-            a.ldrb_off(10, 1, 2 + 8 * ib + l)
+            a.lubfx(10, 9, 8 * l, 8)
             iq2_entry(mut a, 16, 17, l, 12)
-            a.lubfx(10, 9, 7 * l, 7)
+            a.lubfx(10, 9, 32 + 7 * l, 7)
             iq2_entry(mut a, 18, 19, l, 13)
-        a.shift_ri("lsr", 10, 9, 28)
+        a.shift_ri("lsr", 10, 9, 60)
         iq2_scale(mut a, 0)
         a.vins_s(7, 1, 10)
     elif fmt == 1
