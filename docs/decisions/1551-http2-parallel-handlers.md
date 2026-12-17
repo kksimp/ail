@@ -53,6 +53,21 @@ leaves `opened` and `streams`, and no more than 100 handler tasks ever run.
 Rejected: a higher cap on running handlers (200) with refusal past it: a refusal of a stream the protocol allows
 would come back under load, only later.
 
+## Amendment 2026-12-16: `respond` and `finish` do not wait for the connection's task
+
+Each `Stream` call in parallel mode was a request and a reply between the handler's task and the connection's task,
+so a short answer (`respond`, `write`, `finish`) cost three round trips, each two task wakes. Now `respond` and
+`finish` check what they can in the handler's task (the order of calls, the status, the header and trailer names and
+values), encode the header block there, and send it without waiting; the connection's task writes it in its turn,
+before anything the handler sends later. A stream the client reset meanwhile fails the handler's next call with
+`Closed`, as it would have if the reset had come just after. `read` on a request that ended with its HEADERS (no
+body) gives the end at once. Allium's HTTP/2 bench row (h2load, 64 connections x 100 streams, 1 KB file, 2 cloud
+cores): server CPU per request about 225 -> 160 µs.
+
+Rejected: a quiet `write` as well: it must wait for the send windows (std.net.http2.19), which only the connection's
+task knows. A single "answer" call (headers, body and end in one command): a new API for a gain the quiet calls
+mostly give already.
+
 ## Rejected alternatives
 
 - **Parallel by default.** Handlers that share state without a `Mutex` would start to race; a server opts in.

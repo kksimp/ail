@@ -1288,12 +1288,13 @@ fn main()
     print(dot(a, b))
 ```
 
-**native.vec.11** — A loop of native.vec.7 may also call `tanh` and `erf` (type.num.21) on a `float` computed in
-the body. A lane runs the operations of the scalar function (`float_tanh` over `float_expm1`, and `float_erf`, the
-fdlibm functions of the runtime), in the same order and without fused multiply-add, every branch computed and
-picked by a mask, and the two `exp` of `erf` are the lanes of native.vec.7; so every lane has the bits of the
-scalar function. A pass in which a lane has a NaN writes nothing and leaves the vector loops, as for `exp`, and
-the remaining iterations run one at a time. A body with `tanh` or `erf` may not store before it.
+**native.vec.11** — A loop of native.vec.7 may also call `tanh`, `erf` and `ln` (type.num.21) on a `float` computed
+in the body. A lane runs the operations of the scalar function (`float_tanh` over `float_expm1`, `float_erf` and
+`float_ln`, the fdlibm functions of the runtime), in the same order and without fused multiply-add, every branch
+computed and picked by a mask, and the two `exp` of `erf` are the lanes of native.vec.7; so every lane has the bits
+of the scalar function. A pass in which a lane has a NaN writes nothing and leaves the vector loops, as for `exp`, and
+the remaining iterations run one at a time; for `ln` so does a lane whose argument is not a normal positive finite
+number. A body with `tanh`, `erf` or `ln` may not store before it.
 `AIL_OPT_OFF=vexp` keeps such a loop scalar, and on ARM64 it stays scalar always, where the lanes measured slower. *(ADR 1432)*
 
 ```ail rules=native.vec.11
@@ -1304,6 +1305,7 @@ fn main()
     g := [x.to_float() * 0.5 - 2.0 for x in 0..9]
     print(gelu(g))
     print([g[i].tanh() for i in 0..9])
+    print([(1.0 + x.exp()).ln() for x in g])
 ```
 
 **native.vec.12** — A loop of native.vec.4 may also call `max`, `min` and `sqrt` on `float`s computed in the body
@@ -1344,6 +1346,29 @@ fn main()
     b := [(100 - x).to_i32() for x in 0..13]
     bump(mut xs, b)
     print(xs)
+```
+
+**native.vec.14** — The loops of native.vec.4 and native.vec.5 may also be loops over `List[f32]` elements (four bytes
+each, ADR 1592) whose body is `f32` arithmetic: each `+ - * /` of `f32` is the `float` operation and a rounding to
+`f32`, so a lane is a double, loaded widened from a single, rounded to `f32` after each operation as the scalar
+loop rounds, and stored narrowed. Every element gets the bits of the scalar loop. Every list the body reads or
+writes is a `List[f32]`. When every `+ - * /` of the body is read only by its rounding and each operand is a lane or
+a value that holds an `f32` number (of type `f32`, a rounding to `f32`, or a constant that is one), the lanes stay
+singles and each operation is the single-precision one: the double result of two singles' sum, difference or
+product is exact and their quotient is rounded more finely than the single, so the rounding after it gives the same
+bits. `AIL_OPT_OFF=vsingle` keeps such a loop scalar, `AIL_OPT_OFF=vps` keeps its lanes doubles.
+*(ADR 1593, provisional)*
+
+```ail rules=native.vec.14
+fn step(mut st List[f32], dt List[f32], a f32)
+    for i in 0..st.len()
+        st[i] = st[i] * a + dt[i]
+
+fn main()
+    mut st := [(x.to_float() * 0.1).to_f32() for x in 0..13]
+    dt := [(x.to_float() * 0.01).to_f32() for x in 0..13]
+    step(mut st, dt, 0.9.to_f32())
+    print(st)
 ```
 
 **native.vec.10** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `k` of a
@@ -1504,6 +1529,46 @@ fn main()
     print(counts.contains(3))
 ```
 
+**native.map.2** — A `Map` or `Set` whose keys are `int`, a sized integer, `bool` or `char`
+and whose values (a set has none) are one of those or `float` keeps its entries in a
+block the collector does not read, since no word in it can be a pointer. For a key of
+those types, `m[k] = v`, `s.add(k)` and a runtime lookup hash the key once, probe the
+index in one loop and, for a new key, append the entry at the empty slot the probe ended
+at, with no call between. Results, iteration order (type.map.1), copies and traps are
+those of every other table. *(ADR 1578)*
+
+```ail rules=native.map.2
+fn main()
+    mut m := Map[int, int]()
+    mut s := Set[char]()
+    for i in 0..1000
+        m[i * 7 % 101] = i
+        s.add(char.from_code(97 + i % 5) else 'a')
+    m.remove(0)
+    copy := m
+    m[1000] = 1
+    print("{m.len()} {copy.len()} {s.len()} {m.contains(1000)} {copy.contains(1000)}")
+```
+
+**native.map.3** — A `Map` or `Set` with `str` or `bytes` keys makes its key cache
+(native.map.1) on the first lookup that finds a key, not when it is created: an empty
+table is a small object, and a table that is only filled or counted through its keys
+allocates the cache once. A rebuild, `clear` or copy empties the cache and results
+are those of every other table. *(ADR 1581)*
+
+```ail rules=native.map.3
+fn main()
+    mut empty := 0
+    for i in 0..100
+        e := Map[str, int]()
+        empty += e.len() + i % 2
+    mut m := Map[str, int]()
+    m["a"] = 1
+    copy := m
+    m["b"] = 2
+    print("{empty} {m.len()} {copy.len()} {m.get("a") else 0}")
+```
+
 **native.flat.1** — A `List[S]` keeps its elements in place, not as one
 object each, when `S` is a struct of one to 16 fields that are each an
 `int`, `float`, `bool` or `char`, and every use of a `List[S]` in the program
@@ -1580,13 +1645,18 @@ fn main()
 **native.jump.1** — In x86-64 code no jump, call or return crosses a 32-byte
 line of the code or ends on one, nor does a comparison together with the
 conditional jump right after it: such an instruction starts on the next
-line, after instructions that do nothing. Lines are counted from the first
+line. The gap before it is not made of instructions that run: it is bytes
+of a redundant `cs` segment prefix (ignored in 64-bit mode, at most five on an
+instruction and never past 15 bytes) put on the instructions just before, back
+to the last call, return, indirect or short jump, so that the code is the same
+size and every other jump stays inside its line; only where those cannot hold
+the gap is it instructions that do nothing. Lines are counted from the first
 byte of the code, which is loaded at a multiple of 64, and each function
 starts on a line. The stubs that report a trap are left as they fall. No
 result changes: processors that decode a jump on a line's edge slowly (Intel,
 2015 to 2019) no longer run a loop slower or faster by where an edit
 elsewhere happened to put it. ARM64 code is not changed.
-`AIL_OPT_OFF=jumpline` turns it off. *(ADR 1096)*
+`AIL_OPT_OFF=jumpline` turns it off. *(ADR 1096, amended 2026-12-16)*
 
 ```ail rules=native.jump.1
 fn count(xs List[int], want int) int
@@ -1818,6 +1888,23 @@ fn main()
         xs := [i, 2]
         p := P(x: xs[0], y: xs.len())
         total += p.x + p.y
+    print(total)
+```
+
+**native.scopefree.1** — A string made by a runtime operation that always
+returns a new block, whose every use only reads it and lies in the straight
+run of blocks where it is made, may be returned to the running thread's free
+list after its last use. It is freed only when the last collection found at
+least 1 MB live in blocks it reads and its lazy sweep is done, and never under
+the heap checks, the leak report or a time limit. Nothing observable changes.
+A `--gc low-pause` build keeps no free. `AIL_OPT_OFF=scopefree` turns it off. *(ADR 1579)*
+
+```ail rules=native.scopefree.1
+fn main()
+    mut total := 0
+    for i in 0..1000
+        s := "item {i}"
+        total += s.len()
     print(total)
 ```
 

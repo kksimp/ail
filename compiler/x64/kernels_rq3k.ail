@@ -15,51 +15,163 @@ RQ3K_C := 1472
 RQ3K_STAGE := 1600
 RQ3K_FRAME := 1632
 
+## `rt.vec_rq3s` keeps `rt.vec_rq6s`'s frame up to `RQ6S_XW + 512` (the scales as doublewords at `RQ6K_S`, or as words
+## and the `-sum(x)` words without VNNI), so its constants and staging come after.
+RQ3S_C := 1984
+RQ3S_STAGE := 2112
+RQ3S_W2 := 2144
+RQ3S_S2 := 2400
+RQ3S_SN2 := 2464
+RQ3S_FRAME := 2496
+
 fn is_rq3k_kernel(name str) bool
     name == "rt.vec_rq3k"
+        or name == "rt.vec_rq3s"
+        or name == "rt.vec_rows4q3s"
+        or name == "rt.vec_rows4q3s_ok"
 
 ## The unsigned weights of the 256 columns of the Q3_K super-block at r10 as bytes at rsp + 0 .. 255 in column order: pair
 ## `t = 4h + j` of groups (columns `32t` to `32t + 31`) is the 32 bytes of `qs` at `32 + 32h` shifted right by `2j` and
 ## masked with 3, with bit `t` of the 32 bytes of `hmask` (at 0) moved to bit 2. Uses ymm7 and ymm8.
 fn rq3k_row(mut a Asm)
+    rq3k_row_at(mut a, R10, 0)
+
+## `rq3k_row` for the super-block at `base`, the bytes to rsp + `dst`.
+fn rq3k_row_at(mut a Asm, base int, dst int)
     for t in 0..8
         h := t / 4
         j := t % 4
-        a.vmovdqu_rm(1, 7, at(R10, 32 + 32 * h))
+        a.vmovdqu_rm(1, 7, at(base, 32 + 32 * h))
         if j > 0
             a.vpsrlw_i(1, 7, 7, 2 * j)
         a.vpand(1, 7, 7, 14)
-        a.vmovdqu_rm(1, 8, at(R10, 0))
+        a.vmovdqu_rm(1, 8, at(base, 0))
         if t < 2
             a.vpsllw_i(1, 8, 8, 2 - t)
         elif t > 2
             a.vpsrlw_i(1, 8, 8, t - 2)
         a.vpand(1, 8, 8, 15)
         a.vpor(1, 7, 7, 8)
-        a.vmovdqu_mr(1, at(RSP, 32 * t), 7)
+        a.vmovdqu_mr(1, at(RSP, dst + 32 * t), 7)
 
-## The row's sixteen `s = d * scale` at rsp + `RQ6K_S` (`d` in the low double of ymm7): the signed scales unpacked as
-## `q3r_unpack` does (low nibbles of bytes 96 to 103, then their high nibbles; the bit pairs of the word at 104 shifted by
-## 0, 2, 4, 6 a doubleword; minus 32) into the staging, then four at a time sign-extended (`vpmovsxbd`), made doubles
-## (exact) and multiplied by `d`. Uses xmm0 and xmm1.
-fn rq3k_scales(mut a Asm)
-    a.vbroadcastsd(7, 7)
-    a.vmovsd_rm(0, at(R10, 96))
+## The row's sixteen signed scales unpacked as `q3r_unpack` does (low nibbles of bytes 96 to 103, then their high nibbles;
+## the bit pairs of the word at 104 shifted by 0, 2, 4, 6 a doubleword; minus 32) as bytes in xmm0 and at rsp + `stage`
+## (`c` the constants). Uses xmm0 and xmm1.
+fn rq3k_unpack(mut a Asm, c int, stage int)
+    rq3k_unpack_at(mut a, R10, c, stage)
+
+## `rq3k_unpack` for the super-block at `base`.
+fn rq3k_unpack_at(mut a Asm, base int, c int, stage int)
+    a.vmovsd_rm(0, at(base, 96))
     a.vpsrlw_i(0, 1, 0, 4)
     a.vpunpcklqdq(0, 0, 0, 1)
-    a.vpand_m(0, 0, 0, at(RSP, RQ3K_C))
-    a.vpbroadcastd_m(0, 1, at(R10, 104))
-    a.vpsrlvd_m(0, 1, 1, at(RSP, RQ3K_C + 96))
-    a.vpand_m(0, 1, 1, at(RSP, RQ3K_C + 32))
+    a.vpand_m(0, 0, 0, at(RSP, c))
+    a.vpbroadcastd_m(0, 1, at(base, 104))
+    a.vpsrlvd_m(0, 1, 1, at(RSP, c + 96))
+    a.vpand_m(0, 1, 1, at(RSP, c + 32))
     a.vpsllw_i(0, 1, 1, 4)
     a.vpor(0, 0, 0, 1)
-    a.vpsubb_m(0, 0, 0, at(RSP, RQ3K_C + 64))
-    a.vmovdqu_mr(0, at(RSP, RQ3K_STAGE), 0)
+    a.vpsubb_m(0, 0, 0, at(RSP, c + 64))
+    a.vmovdqu_mr(0, at(RSP, stage), 0)
+
+## The row's sixteen `s = d * scale` at rsp + `RQ6K_S` (`d` in the low double of ymm7): the scales (`rq3k_unpack`) four at
+## a time sign-extended (`vpmovsxbd`), made doubles (exact) and multiplied by `d`. Uses xmm0 and xmm1.
+fn rq3k_scales(mut a Asm)
+    a.vbroadcastsd(7, 7)
+    rq3k_unpack(mut a, RQ3K_C, RQ3K_STAGE)
     for i in 0..4
         a.vint_rm(0, 2, 33, 0, 0, at(RSP, RQ3K_STAGE + 4 * i))
         a.vcvtdq2pd_y(0, 0)
         a.vpd256_rrr("fmul", 0, 7, 0)
         a.vmovupd_mr(at(RSP, RQ6K_S + 32 * i), 0)
+
+## `rt.vec_rq3s`: the row's sixteen scales at rsp + `RQ6K_S` as doublewords whose low word is the scale and high word 0
+## (`vpmovsxbw`, `vpmovzxwd`), for `rq3s_group`'s `vpmaddwd`. Uses ymm0 and the 32 bytes at `RQ6S_XW`.
+fn rq3s_scales(mut a Asm)
+    rq3s_scales_at(mut a, R10, RQ6K_S)
+
+## `rq3s_scales` for the super-block at `base`, the doublewords to rsp + `dst`.
+fn rq3s_scales_at(mut a Asm, base int, dst int)
+    rq3k_unpack_at(mut a, base, RQ3S_C, RQ3S_STAGE)
+    a.vint_rm(1, 2, 32, 0, 0, at(RSP, RQ3S_STAGE))
+    a.vmovdqu_mr(1, at(RSP, RQ6S_XW), 0)
+    for i in 0..2
+        a.vpmovzxwd_m(1, 0, at(RSP, RQ6S_XW + 16 * i))
+        a.vmovdqu_mr(1, at(RSP, dst + 32 * i), 0)
+
+## Group `g` of the row with VNNI (`rq6k_group`'s `sb` form): the sums `v = sum((q - 4) * x)` of every token by `vpdpbusd`
+## from the negated `4 * sum(x)`, then `isum = isum + scale * v` by one `vpmaddwd` against the scale's doubleword (low word
+## the scale, high word 0): `|v|` is at most 16 * 4 * 128, so its low word is `v` and the product is exact.
+fn rq3s_group(mut a Asm, l int, nch int, tw int, g int)
+    for tc in 0..nch
+        a.vmovdqu_rm(l, 2 + tc, at(RSP, 256 + 64 * g + 32 * tc))
+    for k in 0..4
+        a.vpbroadcastd_m(l, 4, at(RSP, 4 * (4 * g + k)))
+        for tc in 0..nch
+            a.vpdpbusd_m(l, 2 + tc, 4, at(RSI, (4 * g + k) * tw * 4 + 32 * tc))
+    a.vpbroadcastd_m(l, 5, at(RSP, RQ6K_S + 4 * g))
+    for tc in 0..nch
+        a.vpmaddwd(l, 0, 2 + tc, 5)
+        a.vpaddd(l, 6 + tc, 6 + tc, 0)
+
+## `rt.vec_rq3s` without VNNI, once a row (as `rq6s_scales_a2`): each scale twice as words at rsp + `RQ6S_SW + 4 g`,
+## `4 * scale` as words at rsp + `RQ6S_SN + 2 g`, and `isum` started at `sum(scale * -4 * sum(x))` by `vpmaddwd` of two
+## groups' `4 * scale` against their `-sum(x)` words (`RQ6S_XW`, `rq3s_xw`).
+fn rq3s_scales_a2(mut a Asm, l int, nch int)
+    rq3s_scales_a2_at(mut a, l, nch, R10, RQ6S_SW, RQ6S_SN, 6)
+
+## `rq3s_scales_a2` for the super-block at `base`: the scale words to rsp + `sw` and rsp + `sn`, `isum` in ymm`is` (and
+## the next register for a second chunk).
+fn rq3s_scales_a2_at(mut a Asm, l int, nch int, base int, sw int, sn int, is int)
+    rq3k_unpack_at(mut a, base, RQ3S_C, RQ3S_STAGE)
+    for i in 0..2
+        a.vint_rm(0, 2, 32, 0, 0, at(RSP, RQ3S_STAGE + 8 * i))
+        a.vint_rr(0, 1, 97, 1, 0, 0)
+        a.vmovups_mr128(at(RSP, sw + 32 * i), 1)
+        a.vint_rr(0, 1, 105, 1, 0, 0)
+        a.vmovups_mr128(at(RSP, sw + 32 * i + 16), 1)
+        a.vpsllw_i(0, 0, 0, 2)
+        a.vmovups_mr128(at(RSP, sn + 16 * i), 0)
+    for tc in 0..nch
+        a.vpxor(l, is + tc, is + tc, is + tc)
+    for p in 0..8
+        a.vpbroadcastd_m(l, 5, at(RSP, sn + 4 * p))
+        for tc in 0..nch
+            a.vpmaddwd_m(l, 0, 5, at(RSP, RQ6S_XW + 64 * p + 32 * tc))
+            a.vpaddd(l, is + tc, is + tc, 0)
+
+## `RQ6S_XW` from the groups' `-4 * sum(x)` at rsp + 256, once a super-block (as `rq6s_xw`): `-sum(x)` (`vpsrad` by 2,
+## exact) of groups `2 p` and `2 p + 1` as the low and high word of each token's doubleword.
+fn rq3s_xw(mut a Asm, l int, nch int)
+    for p in 0..8
+        for tc in 0..nch
+            a.vmovdqu_rm(l, 0, at(RSP, 256 + 64 * (2 * p) + 32 * tc))
+            a.vpsrad_i(l, 0, 0, 2)
+            a.vmovdqu_rm(l, 1, at(RSP, 256 + 64 * (2 * p + 1) + 32 * tc))
+            a.vpsrad_i(l, 1, 1, 2)
+            a.vpslld_i(l, 1, 1, 16)
+            a.vpblendw(l, 0, 0, 1, 170)
+            a.vmovdqu_mr(l, at(RSP, RQ6S_XW + 64 * p + 32 * tc), 0)
+
+## The fold of `rt.vec_rq3s` once a super-block (as `rq6s_fold`, `d` the half at byte 108): for each four tokens
+## `acc = acc + (d * sx) * isum`.
+fn rq3s_fold(mut a Asm, l int, nch int)
+    a.movzx16_rm(RAX, at(R10, 108))
+    a.vmovd_xr(5, RAX)
+    a.vcvtph2ps_y(5, 5)
+    a.vcvtps2pd(5, 5)
+    a.vbroadcastsd(5, 5)
+    for tc in 0..nch
+        for half in 0..(if l == 1 then 2 else 1)
+            q := 2 * tc + half
+            if half == 0
+                a.vcvtdq2pd_y(0, 6 + tc)
+            else
+                a.vextracti128_i(1, 6 + tc, 1)
+                a.vcvtdq2pd_y(0, 1)
+            a.vpd256_rrm("fmul", 1, 5, at(RDX, 32 * q))
+            a.vpd256_rrr("fmul", 0, 1, 0)
+            a.vpd256_rrr("fadd", 8 + q, 8 + q, 0)
 
 ## A constant of eight bytes repeated through the 32 bytes at rsp + `off`.
 fn rq3k_const(mut a Asm, v int, off int)
@@ -68,15 +180,27 @@ fn rq3k_const(mut a Asm, v int, off int)
     a.vpbroadcastq(0, 0)
     a.vmovdqu_mr(1, at(RSP, off), 0)
 
-fn gen_rq3k_kernel(mut a Asm)
-    a.alu_ri("sub", RSP, RQ3K_FRAME)
-    rq3k_const(mut a, 1085102592571150095, RQ3K_C)
-    rq3k_const(mut a, 217020518514230019, RQ3K_C + 32)
-    rq3k_const(mut a, 2314885530818453536, RQ3K_C + 64)
+## `rt.vec_rq3s` (type.bytes.81, `rows_q3_k_sb`: one activation scale a super-block) is this kernel with `sb`: as
+## `rt.vec_rq6s`, each group's sums times its scale go into the row's integer sums `isum` (ymm6, ymm7; below 2^24 in
+## magnitude, exact) and once a super-block `acc = acc + (d * sx) * isum` in double: the bits of `vec_rq3s`
+## (compiler/rt/native/rows_q3ksb.ail).
+fn gen_rq3k_kernel(mut a Asm, name str)
+    if name == "rt.vec_rows4q3s_ok"
+        rows4_yes(mut a)
+        return
+    if name == "rt.vec_rows4q3s"
+        gen_rows4q3s_kernel(mut a)
+        return
+    sb := name == "rt.vec_rq3s"
+    c := if sb then RQ3S_C else RQ3K_C
+    a.alu_ri("sub", RSP, if sb then RQ3S_FRAME else RQ3K_FRAME)
+    rq3k_const(mut a, 1085102592571150095, c)
+    rq3k_const(mut a, 217020518514230019, c + 32)
+    rq3k_const(mut a, 2314885530818453536, c + 64)
     a.mov_ri(RAX, 8589934592)
-    a.mov_mr(at(RSP, RQ3K_C + 96), RAX)
+    a.mov_mr(at(RSP, c + 96), RAX)
     a.mov_ri(RAX, 25769803780)
-    a.mov_mr(at(RSP, RQ3K_C + 104), RAX)
+    a.mov_mr(at(RSP, c + 104), RAX)
     a.mov_rm(RAX, at(RDI, 8))
     a.mov_mr(at(RSP, 1288), RAX)
     a.imul_rri(RAX, RAX, 110)
@@ -102,14 +226,14 @@ fn gen_rq3k_kernel(mut a Asm)
     a.jcc(CC_E, l16)
     a.alu_mi("cmp", at(RDI, 56), 8)
     a.jcc(CC_E, l8)
-    rq3k_body(mut a, 0, 1, 4)
+    rq3k_body(mut a, 0, 1, 4, sb)
     a.bind(l8)
-    rq3k_body(mut a, 1, 1, 8)
+    rq3k_body(mut a, 1, 1, 8, sb)
     a.bind(l16)
-    rq3k_body(mut a, 1, 2, 16)
+    rq3k_body(mut a, 1, 2, 16, sb)
 
 ## `rq6k_body` on Q3_K super-blocks; ends in `ret`.
-fn rq3k_body(mut a Asm, l int, nch int, tw int)
+fn rq3k_body(mut a Asm, l int, nch int, tw int, sbs bool)
     nacc := tw / 4
     sb := a.label()
     row := a.label()
@@ -132,32 +256,328 @@ fn rq3k_body(mut a Asm, l int, nch int, tw int)
             a.vpxor(l, 1, 1, 1)
             a.vpsubd(l, 0, 1, 0)
             a.vmovdqu_mr(l, at(RSP, 256 + 64 * g + 32 * tc), 0)
+    if sbs and a.novnni
+        rq3s_xw(mut a, l, nch)
     a.mov_rr(R10, R9)
     a.mov_rm(R11, at(RDI, 48))
     a.mov_rm(R8, at(RDI, 16))
+    done := a.label()
+    if sbs
+        # Two rows a pass while two are left, then the last one, if any, on its own.
+        pair := a.label()
+        one := a.label()
+        a.bind(pair)
+        a.alu_ri("cmp", R8, 2)
+        a.jcc(CC_L, one)
+        if a.novnni
+            rq3s_pair_a2(mut a, l, nch, tw)
+        else
+            rq3s_pair(mut a, l, nch, tw)
+        a.alu_rm("add", R10, at(RSP, 1280))
+        a.alu_rm("add", R10, at(RSP, 1280))
+        a.alu_ri("add", R11, 16 * tw)
+        a.alu_ri("sub", R8, 2)
+        a.jmp(pair)
+        a.bind(one)
+        a.alu_ri("cmp", R8, 0)
+        a.jcc(CC_E, done)
     a.bind(row)
     rq3k_row(mut a)
     for q in 0..nacc
         a.vmovupd_rm(8 + q, at(R11, 32 * q))
-    a.movzx16_rm(RAX, at(R10, 108))
-    a.vmovd_xr(7, RAX)
-    a.vcvtph2ps_y(7, 7)
-    a.vcvtps2pd(7, 7)
-    rq3k_scales(mut a)
+    if sbs and a.novnni
+        rq3s_scales_a2(mut a, l, nch)
+    elif sbs
+        rq3s_scales(mut a)
+        for tc in 0..nch
+            a.vpxor(l, 6 + tc, 6 + tc, 6 + tc)
+    else
+        a.movzx16_rm(RAX, at(R10, 108))
+        a.vmovd_xr(7, RAX)
+        a.vcvtph2ps_y(7, 7)
+        a.vcvtps2pd(7, 7)
+        rq3k_scales(mut a)
     for g in 0..16
-        rq6k_group(mut a, l, nch, tw, g)
+        if sbs and not a.novnni
+            rq3s_group(mut a, l, nch, tw, g)
+        else
+            rq6k_group(mut a, l, nch, tw, g, sbs)
+    if sbs
+        rq3s_fold(mut a, l, nch)
     for q in 0..nacc
         a.vmovupd_mr(at(R11, 32 * q), 8 + q)
     a.alu_rm("add", R10, at(RSP, 1280))
     a.alu_ri("add", R11, 8 * tw)
     a.alu_ri("sub", R8, 1)
     a.jcc(CC_NE, row)
+    a.bind(done)
     a.alu_ri("add", R9, 110)
     a.alu_ri("add", RSI, 256 * tw)
-    a.alu_ri("add", RDX, 128 * tw)
-    a.alu_ri("add", RCX, 128 * tw)
+    if sbs
+        a.alu_ri("add", RDX, 8 * tw)
+    else
+        a.alu_ri("add", RDX, 128 * tw)
+        a.alu_ri("add", RCX, 128 * tw)
     a.alu_mi("sub", at(RSP, 1288), 1)
     a.jcc(CC_NE, sb)
-    a.alu_ri("add", RSP, RQ3K_FRAME)
+    a.alu_ri("add", RSP, if sbs then RQ3S_FRAME else RQ3K_FRAME)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_rq3s` with VNNI, two rows a pass (`rq3s_pair`): each activation register is loaded once for both rows'
+## `vpdpbusd`, which halves the loads that bound the one-row form. The second row's weights go to rsp + `RQ3S_W2` and its
+## scales to `RQ3S_S2`; rcx (no `cx` in this form) is its super-block. ymm0 to ymm3 the two rows' group sums, ymm4 and ymm5
+## their broadcast quads, ymm12 the activations, ymm6 a scale, ymm7 a product, ymm8 to ymm11 the two rows' `isum`. The
+## rows' sums stay in `out` (`rq3s_fold_mem`).
+fn rq3s_pair(mut a Asm, l int, nch int, tw int)
+    a.mov_rr(RCX, R10)
+    a.alu_rm("add", RCX, at(RSP, 1280))
+    rq3k_row_at(mut a, R10, 0)
+    rq3k_row_at(mut a, RCX, RQ3S_W2)
+    rq3s_scales_at(mut a, R10, RQ6K_S)
+    rq3s_scales_at(mut a, RCX, RQ3S_S2)
+    for r in 0..2
+        for tc in 0..nch
+            a.vpxor(l, 8 + 2 * r + tc, 8 + 2 * r + tc, 8 + 2 * r + tc)
+    for g in 0..16
+        for tc in 0..nch
+            a.vmovdqu_rm(l, tc, at(RSP, 256 + 64 * g + 32 * tc))
+            a.vmovdqa_rr(l, 2 + tc, tc)
+        for k in 0..4
+            a.vpbroadcastd_m(l, 4, at(RSP, 4 * (4 * g + k)))
+            a.vpbroadcastd_m(l, 5, at(RSP, RQ3S_W2 + 4 * (4 * g + k)))
+            for tc in 0..nch
+                a.vmovdqu_rm(l, 12, at(RSI, (4 * g + k) * tw * 4 + 32 * tc))
+                a.vpdpbusd(l, tc, 4, 12)
+                a.vpdpbusd(l, 2 + tc, 5, 12)
+        for r in 0..2
+            a.vpbroadcastd_m(l, 6, at(RSP, (if r == 0 then RQ6K_S else RQ3S_S2) + 4 * g))
+            for tc in 0..nch
+                a.vpmaddwd(l, 7, 2 * r + tc, 6)
+                a.vpaddd(l, 8 + 2 * r + tc, 8 + 2 * r + tc, 7)
+    rq3s_fold_mem(mut a, l, nch, tw, R10, 8, 0)
+    rq3s_fold_mem(mut a, l, nch, tw, RCX, 10, 8 * tw)
+
+## `rt.vec_rq3s` without VNNI, two rows a pass (as `rq3s_pair`): the second row's weights at rsp + `RQ3S_W2`, its scale
+## words at `RQ3S_S2` (taking the VNNI form's doublewords' place) and `RQ3S_SN2`. Each pair of activation registers (ymm0,
+## ymm1) is loaded once for both rows' `vpmaddubsw` (weights ymm2, ymm3 and ymm4, ymm5; a word sum is at most
+## 2 * 2 * 7 * 128 in magnitude, exact), `vpmaddwd` by the row's scale words (ymm6, ymm7) into `isum` (ymm8 to ymm11). The
+## products take ymm12 and ymm13, so the words of 1 and the 4 bytes are put back after.
+fn rq3s_pair_a2(mut a Asm, l int, nch int, tw int)
+    a.mov_rr(RCX, R10)
+    a.alu_rm("add", RCX, at(RSP, 1280))
+    rq3k_row_at(mut a, R10, 0)
+    rq3k_row_at(mut a, RCX, RQ3S_W2)
+    rq3s_scales_a2_at(mut a, l, nch, R10, RQ6S_SW, RQ6S_SN, 8)
+    rq3s_scales_a2_at(mut a, l, nch, RCX, RQ3S_S2, RQ3S_SN2, 10)
+    for g in 0..16
+        a.vpbroadcastd_m(l, 6, at(RSP, RQ6S_SW + 4 * g))
+        a.vpbroadcastd_m(l, 7, at(RSP, RQ3S_S2 + 4 * g))
+        for kp in 0..2
+            k := 4 * g + 2 * kp
+            a.vpbroadcastd_m(l, 2, at(RSP, 4 * k))
+            a.vpbroadcastd_m(l, 3, at(RSP, 4 * (k + 1)))
+            a.vpbroadcastd_m(l, 4, at(RSP, RQ3S_W2 + 4 * k))
+            a.vpbroadcastd_m(l, 5, at(RSP, RQ3S_W2 + 4 * (k + 1)))
+            for tc in 0..nch
+                a.vmovdqu_rm(l, 0, at(RSI, k * tw * 4 + 32 * tc))
+                a.vmovdqu_rm(l, 1, at(RSI, (k + 1) * tw * 4 + 32 * tc))
+                for r in 0..2
+                    a.vpmaddubsw(l, 12, 2 + 2 * r, 0)
+                    a.vpmaddubsw(l, 13, 3 + 2 * r, 1)
+                    a.vpaddw(l, 12, 12, 13)
+                    a.vpmaddwd(l, 12, 12, 6 + r)
+                    a.vpaddd(l, 8 + 2 * r + tc, 8 + 2 * r + tc, 12)
+    a.mov_ri(RAX, 281479271743489)
+    a.vmovq_xr(12, RAX)
+    a.vpbroadcastq(12, 12)
+    a.vmovdqa_rr(1, 13, 15)
+    rq3s_fold_mem(mut a, l, nch, tw, R10, 8, 0)
+    rq3s_fold_mem(mut a, l, nch, tw, RCX, 10, 8 * tw)
+
+## `acc = acc + (d * sx) * isum` for the row whose super-block is at `base` (`isum` from ymm`is`), the row's `tw` sums at
+## r11 + `o` in memory.
+fn rq3s_fold_mem(mut a Asm, l int, nch int, tw int, base int, is int, o int)
+    a.movzx16_rm(RAX, at(base, 108))
+    a.vmovd_xr(5, RAX)
+    a.vcvtph2ps_y(5, 5)
+    a.vcvtps2pd(5, 5)
+    a.vbroadcastsd(5, 5)
+    for tc in 0..nch
+        for half in 0..(if l == 1 then 2 else 1)
+            q := 2 * tc + half
+            if half == 0
+                a.vcvtdq2pd_y(0, is + tc)
+            else
+                a.vextracti128_i(1, is + tc, 1)
+                a.vcvtdq2pd_y(0, 1)
+            a.vpd256_rrm("fmul", 1, 5, at(RDX, 32 * q))
+            a.vpd256_rrr("fmul", 0, 1, 0)
+            a.vmovupd_rm(1, at(R11, o + 32 * q))
+            a.vpd256_rrr("fadd", 0, 1, 0)
+            a.vmovupd_mr(at(R11, o + 32 * q), 0)
+
+## `rt.vec_rows4q3s(blk)` (type.bytes.81, `rows_q3_k_sb` for one token; definition `vec_rows4q3s` in
+## compiler/rt/native/rows_q3ksb.ail, words of `blk` there): `rt.vec_rows4q6f` (compiler/x64/kernels_rows4q6f.ail) on the
+## Q3_K super-block. The scratch holds -4 times the quad sums of every 32 activations, so a `vpdpbusd` of the unsigned
+## weights `q` (0 to 7, `rq3k_row`'s pairs) starting from it gives `sum((q - 4) * x)` a quad exactly; per half three
+## `vphaddd` give the group sums in the lane order 0, 2, 4, 6 | 1, 3, 5, 7, times the scales (`rq3k_unpack` at the row's
+## start, `vpmovsxbd`, `vpermd` into that order, `vpmulld`); `vphaddd` gathers the four rows' integer sums, `vcvtdq2pd`
+## (exact), `vmulpd` by `d * sx` and `vaddpd` into the rows' sums: the bits of the definition. `_dz` takes EVEX encodings,
+## `_a2` (`Asm.novnni`) `vpmaddubsw` and `vpmaddwd` by words of 1 (`dpbusd_k`; a weight is at most 7, so every word sum is
+## exact). Registers as `rt.vec_rows4q6f`; ymm14 = 3 bytes, ymm15 = 4 bytes, ymm4 a half's `qs`, ymm6 `hmask`. Frame: the
+## four rows' `d * sx` (32 bytes), the `vpermd` indices (32), words of 1 (32), the unpacking's constants at `R3S_C` and
+## its staging at `R3S_STAGE`.
+R3S_C := 96
+R3S_STAGE := 208
+R3S_FRAME := 224
+
+## The 32 weights of pair `t` (groups `2t`, `2t + 1`) of the row at r10 as bytes in ymm7 (ymm4 the half's `qs`, ymm6 `hmask`).
+fn r3s_pair(mut a Asm, t int)
+    j := t % 4
+    if j > 0
+        a.vpsrlw_i(1, 7, 4, 2 * j)
+        a.vpand(1, 7, 7, 14)
+    else
+        a.vpand(1, 7, 4, 14)
+    if t < 2
+        a.vpsllw_i(1, 8, 6, 2 - t)
+        a.vpand(1, 8, 8, 15)
+    elif t == 2
+        a.vpand(1, 8, 6, 15)
+    else
+        a.vpsrlw_i(1, 8, 6, t - 2)
+        a.vpand(1, 8, 8, 15)
+    a.vpor(1, 7, 7, 8)
+
+## The integer sum of row `r` of the four (as `rq6f_row`), gathered into ymm10.
+fn r3s_row(mut a Asm, r int)
+    for k in 0..2
+        a.prefetch(at(R10, Q4R_PF + 64 * k), 1)
+    rq3k_unpack(mut a, R3S_C, R3S_STAGE)
+    a.movzx16_rm(RAX, at(R10, 108))
+    a.vmovd_xr(8, RAX)
+    a.vcvtph2ps_y(8, 8)
+    a.vcvtps2pd(8, 8)
+    a.vsd_rrm("fmul", 8, 8, at(RDX, 0))
+    a.vmovsd_mr(at(RSP, 8 * r), 8)
+    a.vmovdqu_rm(1, 6, at(R10, 0))
+    for h in 0..2
+        a.vmovdqu_rm(1, 4, at(R10, 32 + 32 * h))
+        for qt in 0..4
+            r3s_pair(mut a, 4 * h + qt)
+            acc := if h == 0 then qt elif qt == 3 then 9 else qt + 1
+            p := 4 * h + qt
+            if a.novnni
+                a.vpmaddubsw_m(1, 7, 7, at(RSI, 32 * p))
+                a.vpmaddwd_m(1, 7, 7, at(RSP, 64))
+                a.vpaddd_m(1, acc, 7, at(RCX, 32 * p))
+            else
+                a.vmovdqu_rm(1, acc, at(RCX, 32 * p))
+                a.vpdpbusd_m(1, acc, 7, at(RSI, 32 * p))
+        if h == 0
+            a.vphaddd(1, 0, 0, 1)
+            a.vphaddd(1, 2, 2, 3)
+            a.vphaddd(1, 0, 0, 2)
+        else
+            a.vphaddd(1, 1, 1, 2)
+            a.vphaddd(1, 3, 3, 9)
+            a.vphaddd(1, 1, 1, 3)
+    a.vpmovsxbd_m(1, 2, at(RSP, R3S_STAGE))
+    a.vpermd(2, 13, 2)
+    a.vpmovsxbd_m(1, 3, at(RSP, R3S_STAGE + 8))
+    a.vpermd(3, 13, 3)
+    a.vpmulld(1, 0, 0, 2)
+    a.vpmulld(1, 1, 1, 3)
+    if r == 0
+        a.vpaddd(1, 10, 0, 1)
+    elif r == 1
+        a.vpaddd(1, 11, 0, 1)
+        a.vphaddd(1, 10, 10, 11)
+    elif r == 2
+        a.vpaddd(1, 11, 0, 1)
+    else
+        a.vpaddd(1, 0, 0, 1)
+        a.vphaddd(1, 11, 11, 0)
+        a.vphaddd(1, 10, 10, 11)
+
+fn gen_rows4q3s_kernel(mut a Asm)
+    a.alu_ri("sub", RSP, R3S_FRAME)
+    q4r_const(mut a, 281479271743489, 64)
+    rq3k_const(mut a, 1085102592571150095, R3S_C)
+    rq3k_const(mut a, 217020518514230019, R3S_C + 32)
+    rq3k_const(mut a, 2314885530818453536, R3S_C + 64)
+    a.mov_ri(RAX, 8589934592)
+    a.mov_mr(at(RSP, R3S_C + 96), RAX)
+    a.mov_ri(RAX, 25769803780)
+    a.mov_mr(at(RSP, R3S_C + 104), RAX)
+    a.mov_ri(RAX, 217020518514230019)
+    a.vmovq_xr(14, RAX)
+    a.vpbroadcastq(14, 14)
+    a.mov_ri(RAX, 289360691352306692)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    # the scratch: -4 times the quad sums of every 32 activations
+    a.mov_rm(RSI, at(RDI, 8))
+    a.mov_rm(RCX, at(RDI, 56))
+    a.mov_rm(RAX, at(RDI, 24))
+    a.shift_ri("shl", RAX, 3)
+    lp := a.label()
+    a.bind(lp)
+    a.vpxor(1, 0, 0, 0)
+    a.dpbusd_k(1, 0, 15, at(RSI, 0), 1, at(RSP, 64))
+    a.vpxor(1, 1, 1, 1)
+    a.vpsubd(1, 0, 1, 0)
+    a.vmovdqu_mr(1, at(RCX, 0), 0)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("sub", RAX, 1)
+    a.jcc(CC_NE, lp)
+    # the `vpermd` indices 0, 2, 4, 6, 1, 3, 5, 7
+    a.mov_ri(RAX, 8589934592)
+    a.mov_mr(at(RSP, 32), RAX)
+    a.mov_ri(RAX, 25769803780)
+    a.mov_mr(at(RSP, 40), RAX)
+    a.mov_ri(RAX, 12884901889)
+    a.mov_mr(at(RSP, 48), RAX)
+    a.mov_ri(RAX, 30064771077)
+    a.mov_mr(at(RSP, 56), RAX)
+    a.vmovdqu_rm(1, 13, at(RSP, 32))
+    a.mov_rm(R11, at(RDI, 48))
+    quad := a.label()
+    sb := a.label()
+    a.bind(quad)
+    a.mov_rm(R9, at(RDI, 0))
+    a.mov_rm(RSI, at(RDI, 8))
+    a.mov_rm(RCX, at(RDI, 56))
+    a.mov_rm(RDX, at(RDI, 32))
+    a.mov_rm(R8, at(RDI, 24))
+    a.vpxor(1, 12, 12, 12)
+    a.bind(sb)
+    a.mov_rr(R10, R9)
+    for r in 0..4
+        if r > 0
+            a.alu_rr("add", R10, R11)
+        r3s_row(mut a, r)
+    a.vextracti128_i(0, 10, 1)
+    a.vpaddd(0, 0, 0, 10)
+    a.vcvtdq2pd_y(0, 0)
+    a.vpd256_rrm("fmul", 0, 0, at(RSP, 0))
+    a.vpd256_rrr("fadd", 12, 12, 0)
+    a.alu_ri("add", R9, 110)
+    a.alu_ri("add", RSI, 256)
+    a.alu_ri("add", RCX, 256)
+    a.alu_ri("add", RDX, 8)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, sb)
+    a.mov_rm(RAX, at(RDI, 40))
+    a.vmovupd_mr(at(RAX, 0), 12)
+    a.alu_mi("add", at(RDI, 40), 32)
+    for i in 0..3
+        a.alu_rr("add", R9, R11)
+    a.mov_mr(at(RDI, 0), R9)
+    a.alu_mi("sub", at(RDI, 16), 1)
+    a.jcc(CC_NE, quad)
+    a.alu_ri("add", RSP, R3S_FRAME)
     a.vzeroupper()
     a.ret()

@@ -1,0 +1,110 @@
+## Text and bytes without the copies in between (ADR 1580; type.bytes.4, 7, 10, 11, 18).
+## A `str` and a `bytes` have the same layout (`+0` byte length, `+16` the data; rt/native/bytes.ail), and
+## both are immutable, so:
+##   - `v := s.to_bytes()` (`rt.str_to_bytes`) whose every use reads bytes by that layout (`len`, `v[i]`,
+##     `v[a..b]`, `xs.push_bytes(v)`) reads `s` itself: the call and its copy go;
+##   - `b[lo..hi].to_str()` whose slice has no other use becomes `rt.bytes_str_slice(b, lo, hi)`: one copy
+##     instead of the slice's copy and the text's copy, and the same `str?` (type.bytes.11);
+##   - `bytes.from_list(xs).to_str()` whose bytes have no other use becomes `rt.bytes_str_list(xs)`.
+## The slice's bounds were checked before it was made, and those checks stay.
+##
+## `AIL_OPT_OFF=strbytes` turns the pass off.
+
+## The operand positions of call `name` that read a `bytes` operand by its layout only.
+fn strbytes_reads(name str) List[int]
+    match name
+        "rt.bytes_at" | "rt.bytes_slice" | "rt.bytes_str_slice" | "rt.bytes_to_str" => [0]
+        "rt.bytes_conv_push_bytes" => [1]
+        _ => []
+
+## The fused runtime functions this pass may switch a call of `name` to, so the lowering reaches them (ADR 1543).
+pub fn str_bytes_names(name str) List[str]
+    if name == "rt.bytes_to_str"
+        return ["rt.bytes_str_slice", "rt.bytes_str_list"]
+    []
+
+## Whether operand `k` of `i` reads its object only through the shared layout: its length (`len`), or its
+## address, which a call of `rt.bytes_at` inlined earlier reads the bytes at (`prim str_addr`).
+fn layout_read(i Inst, k int) bool
+    k == 0 and (i.op == "len" or i.op == "prim" and i.name == "str_addr")
+
+pub fn str_bytes(f Func) Func
+    if opt_off("strbytes") or f.name.starts_with("rt.")
+        return f
+    # The values made by the calls this pass rewrites.
+    mut to_bytes := Map[int, int]()
+    mut slices := Map[int, Inst]()
+    mut from_list := Map[int, int]()
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op != "call" or i.dst < 0
+                continue
+            if i.name == "rt.str_to_bytes" and i.argc() == 1
+                to_bytes[i.dst] = i.arg(0)
+            elif i.name == "rt.bytes_slice" and i.argc() == 3
+                slices[i.dst] = i
+            elif i.name == "rt.bytes_from_list" and i.argc() == 1
+                from_list[i.dst] = i.arg(0)
+    if to_bytes.len() == 0 and slices.len() == 0 and from_list.len() == 0
+        return f
+    # `uses[v]`: how many operands read `v`; `texts[v]`: how many of them are a `rt.bytes_to_str`.
+    mut uses := Map[int, int]()
+    mut texts := Map[int, int]()
+    mut keep := Set[int]()
+    for blk in f.blocks
+        for i in blk.insts
+            reads := if i.op == "call" then strbytes_reads(i.name) else List[int]()
+            for k in 0..i.argc()
+                v := i.arg(k)
+                uses[v] = (uses.get(v) else 0) + 1
+                if i.op == "call" and i.name == "rt.bytes_to_str"
+                    texts[v] = (texts.get(v) else 0) + 1
+                if to_bytes.contains(v) and not layout_read(i, k) and not reads.contains(k)
+                    keep.add(v)
+        for v in blk.term.uses()
+            keep.add(v)
+    mut g := f
+    for b in 0..f.blocks.len()
+        mut out := List[Inst]()
+        for i in f.blocks[b].insts
+            if i.op == "call" and i.dst >= 0
+                if to_bytes.contains(i.dst) and not keep.contains(i.dst)
+                    continue
+                if fused(i.dst, slices, from_list, uses, texts, keep)
+                    continue
+            mut j := i
+            for k in 0..i.argc()
+                s := to_bytes.get(i.arg(k)) else continue
+                if not keep.contains(i.arg(k))
+                    j = j.with_arg(k, s)
+            if j.op == "call" and j.name == "rt.bytes_to_str" and j.argc() == 1
+                x := j.arg(0)
+                if fused(x, slices, from_list, uses, texts, keep)
+                    if sl := slices.get(x)
+                        mut src := sl.arg(0)
+                        if not keep.contains(src)
+                            src = to_bytes.get(src) else src
+                        j = j.with_args([src, sl.arg(1), sl.arg(2)])
+                        j.name = "rt.bytes_str_slice"
+                    else
+                        j = j.with_args([from_list[x]])
+                        j.name = "rt.bytes_str_list"
+            out.push(j)
+        g.blocks[b].insts = out
+    g
+
+## Whether `v` is a slice or a `bytes.from_list` read only by one `to_str`, which takes its place.
+fn fused(
+    v int,
+    slices Map[int, Inst],
+    from_list Map[int, int],
+    uses Map[int, int],
+    texts Map[int, int],
+    keep Set[int],
+) bool
+    if not slices.contains(v) and not from_list.contains(v)
+        return false
+    if keep.contains(v)
+        return false
+    n := uses.get(v) else 0
+    n == 1 and (texts.get(v) else 0) == 1

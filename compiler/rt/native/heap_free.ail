@@ -1,0 +1,76 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Freeing a block the compiler proved dead (native.scopefree.1, ADR 1579, `compiler/mir/scopefree.ail`, beat-c plan S1): the block goes
+## straight back to the running thread's free list for its class, so the next allocation of that size
+## reuses it while it is still in the cache, and the collector never sees it. The allocated-bytes count
+## drops by the block's size, so a freed block does not bring the next collection closer.
+##
+## Only a small string (232 payload bytes or fewer, a leaf class) is freed, and only while `H_FREEOK` is
+## set (`free_gate`): never while a low-pause mark could see the block, under the heap checks or the leak
+## report (they count every block), or while a page is still owed to the lazy sweep (ADR 1540), which
+## would chain the block a second time.
+
+## The live bytes a collection reads below which `free_str` leaves blocks to the collector (measured:
+## 30M temporary strings, 0 live: freeing +13%; 2 MB live: freeing -20 to -40%).
+FREE_LIVE_MIN := 1048576
+
+## Whether a fresh string may be freed now (`free_str`), one word so the free copied into each call site
+## tests it with one load: set at the end of a collection (`free_gate`), 0 while one runs and until the
+## lazy sweep is done. Not in 300-443 or 450 (see `H_COMMIT`).
+H_FREEOK := 498
+
+## Sets `H_FREEOK` after a collection: 1 when at least `FREE_LIVE_MIN` live bytes are in small blocks or
+## scanned large ones (`scanned`: the live bytes less the large strings, bytes and pointer-free lists the
+## collector never reads). With fewer, a collection costs next to nothing (its pages go back unread, a
+## large pointer-free block is one mark) and a free would only add work. Also the
+## sweep owes no page, and nothing counts every block (low-pause marking, heap checks, the leak report).
+## Every small string then comes from a leaf class: no limit countdown (`LIM_TICK`) and not Windows send
+## `alloc_str` to `alloc_raw`, so `free_str` needs no page test.
+fn free_gate(scanned int)
+    ok := target() != 3
+        and scanned >= FREE_LIVE_MIN
+        and hs(H_SWTOP) == 0
+        and hs(H_GCMODE) + hs(26) + hs(LK_STATE) == 0
+        and load64(global(LIM_TICK)) == 0
+    hset(H_FREEOK, if ok then 1 else 0)
+
+## Gives back the block of a fresh string (made by `str_new`, so a heap block of kind `KIND_STR`) while
+## `H_FREEOK` is set and it is small. scopefree.ail copies this into each call site, so it stays a leaf
+## of a few instructions: one gate load, the size, the class (a leaf class, see `free_gate`), the push.
+fn free_str(s str)
+    if target() == 3
+        return
+    m := load64(global(HEAP))
+    if load64(m + 8 * H_FREEOK) == 0
+        return
+    bs := str_addr(s) - 8
+    n := load64(bs).shr(16)
+    if n > 232
+        return
+    idx := (n + 23).shr(4) + LEAF
+    # Free blocks have a zero header (the sweep and `tb_flush` rely on it).
+    store64(bs, 0)
+    if load64(global(MULTI)) == 0
+        # The single-thread fast path keeps no free-list batches: `tb_init` cuts them afresh.
+        sl := m + 8 * idx
+        store64(bs + 8, load64(sl + 8 * H_HEADS))
+        store64(sl + 8 * H_HEADS, bs)
+        a := load64(m + 8 * H_ALLOCD) - (n + 23).shr(4).shl(4)
+        store64(m + 8 * H_ALLOCD, if a < 0 then 0 else a)
+        return
+    # With threads the block joins the running thread's own cache, which a refill already counted; the
+    # slot is worked out as the allocation fast path does (`alloc_z`).
+    d := sp() - load64(global(STACKS))
+    mut k := 0
+    if d >= 0 and d < MAXW * STACK_SZ
+        k = d.shr(23) + 1
+    sl := load64(m + 8 * H_TBLK) + k * TB_SIZE + 8 * idx
+    store64(bs + 8, load64(sl + 8 * H_HEADS))
+    store64(sl + 8 * H_HEADS, bs)
+
+## Keeps the functions above in every build (mir/lower.ail `RT_ROOTS`): the pass that calls them
+## (`scopefree.ail`) runs after the runtime is lowered.
+fn free_roots()
+    free_str("")
+    free_gate(0)

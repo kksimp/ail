@@ -30,6 +30,9 @@ OS_TMP := 8192
 OS_DENTS := 12288
 OS_DENTS_SIZE := 32768
 OS_AREA_SIZE := 65536
+# The single-precision scores' scratch (nn32.ail): its address and size, after win_net.ail's `WSADATA` and before
+# the status words (the vDSO call frame at `OS_VFRAME` runs on into its stack words).
+OS_S32 := 64960
 # The status words of `os_ok` and `os_kind`, after win.ail's offsets.
 OS_ST_OK := 65024
 OS_ST_ERR := 65032
@@ -317,11 +320,22 @@ fn os_str_cmp(a int, b int) int
     na := load64(a)
     nb := load64(b)
     n := if na < nb then na else nb
-    for i in 0..n
+    mut i := 0
+    # Equal words are skipped eight bytes at a time; in the first word that differs, the lowest
+    # differing byte (the first, as the words are little-endian) decides.
+    while i + 8 <= n
+        wa := load64(a + 16 + i)
+        wb := load64(b + 16 + i)
+        if wa != wb
+            sh := wa.bit_xor(wb).trailing_zeros().shr(3) * 8
+            return if wa.shr(sh).bit_and(255) < wb.shr(sh).bit_and(255) then -1 else 1
+        i += 8
+    while i < n
         x := load8(a + 16 + i)
         y := load8(b + 16 + i)
         if x != y
             return if x < y then -1 else 1
+        i += 1
     if na == nb
         return 0
     if na < nb then -1 else 1
@@ -464,11 +478,54 @@ fn os_fs_write_text(path str, text str)
 fn os_fs_append_text(path str, text str)
     os_write_file(path, text, 2)
 
+## The next larger gap of the Ciura sequence.
+fn os_gap_up(g int) int
+    if g < 4
+        return 4
+    if g < 10
+        return 10
+    if g < 23
+        return 23
+    if g < 57
+        return 57
+    if g < 132
+        return 132
+    if g < 301
+        return 301
+    if g < 701
+        return 701
+    g * 9 / 4
+
+## The next smaller gap of the Ciura sequence, 0 after 1.
+fn os_gap_down(g int) int
+    if g > 701
+        h := g * 4 / 9
+        return if h < 701 then 701 else h
+    if g > 301
+        return 301
+    if g > 132
+        return 132
+    if g > 57
+        return 57
+    if g > 23
+        return 23
+    if g > 10
+        return 10
+    if g > 4
+        return 4
+    if g > 1
+        return 1
+    0
+
 ## Shell sort of the string pointers in `data[0..n]` by bytes.
 fn os_sort_names(data int, n int)
     # The names move in place (ADR 1541).
     store_wb_words(data, n)
-    mut gap := n / 2
+    # Shell sort with the Ciura gaps (1 4 10 23 57 132 301 701, then times 2.25): far fewer compares
+    # than halving the gap on a directory of tens of thousands of names.
+    mut gap := 1
+    while os_gap_up(gap) < n
+        gap = os_gap_up(gap)
     while gap > 0
         for i in gap..n
             v := load64(data + 8 * i)
@@ -477,7 +534,7 @@ fn os_sort_names(data int, n int)
                 store64(data + 8 * j, load64(data + 8 * (j - gap)))
                 j -= gap
             store64(data + 8 * j, v)
-        gap = gap / 2
+        gap = os_gap_down(gap)
 
 ## `fs.list_dir(path)` (std.fs.5): the entry names, sorted by their bytes.
 fn os_fs_list_dir(path str) List[int]

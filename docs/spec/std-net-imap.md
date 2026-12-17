@@ -155,7 +155,25 @@ decoded), `content_id` (without angle brackets), `disposition` (`attachment`,
 use std.net.imap
 
 fn main() !
-    raw := "From: =?UTF-8?B?R3LDvMOfZQ==?= <g@example.com>\r\nSubject: Hi\r\nContent-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncaf=E9\r\n--B\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=utf-8''%C3%A9.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nAAEC/w==\r\n--B--\r\n"
+    raw := [
+        "From: =?UTF-8?B?R3LDvMOfZQ==?= <g@example.com>",
+        "Subject: Hi",
+        "Content-Type: multipart/mixed; boundary=\"B\"",
+        "",
+        "--B",
+        "Content-Type: text/plain; charset=iso-8859-1",
+        "Content-Transfer-Encoding: quoted-printable",
+        "",
+        "caf=E9",
+        "--B",
+        "Content-Type: application/octet-stream",
+        "Content-Disposition: attachment; filename*=utf-8''%C3%A9.bin",
+        "Content-Transfer-Encoding: base64",
+        "",
+        "AAEC/w==",
+        "--B--",
+        "",
+    ].join("\r\n")
     m := imap.parse_mail(raw.to_bytes())
     print(m.header("from"))                  # Grüße <g@example.com>
     print(m.addresses("from")[0].addr)       # g@example.com

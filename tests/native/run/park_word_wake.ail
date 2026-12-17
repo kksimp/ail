@@ -1,0 +1,53 @@
+# conc.task.12: many tasks parked on words (channel, select and mutex waits) at once are
+# found by the wake that names their word, not by a look through every parked task: each
+# round trip below parks a task and wakes it, thousands at a time (#2560). The timed
+# receives end by their time, which only the look through the word list sees.
+HUBS := 16
+PER := 200
+ROUNDS := 20
+
+## One hub: answers each handler's request on that handler's channel.
+fn hub(reqs Channel[int], backs List[Channel[int]], n int) int
+    mut done := 0
+    while done < n
+        select
+            r := reqs.recv() =>
+                backs[r].send(r + 1)
+                done += 1
+            closed =>
+                break
+    0
+
+fn handler(reqs Channel[int], back Channel[int], id int, total Mutex[int]) int
+    mut sum := 0
+    for _ in 0..ROUNDS
+        reqs.send(id)
+        sum += back.recv() else 0
+        with total as mut t
+            t += 1
+    sum
+
+## A receive that nothing answers: it ends when its time is up.
+fn waits_out(ch Channel[int]) int
+    got := ch.recv_for(5) else -1
+    got
+
+fn main() !
+    total := Mutex(0)
+    mut g := TaskGroup[int]()
+    for _ in 0..HUBS
+        reqs := Channel[int](64)
+        mut backs := List[Channel[int]]()
+        for _ in 0..PER
+            backs.push(Channel[int](1))
+        g.add(spawn hub(reqs, backs, PER * ROUNDS))
+        for i in 0..PER
+            g.add(spawn handler(reqs, backs[i], i, total))
+    quiet := Channel[int](1)
+    for _ in 0..50
+        g.add(spawn waits_out(quiet))
+    mut sum := 0
+    for r in g.wait_all()?
+        sum += r
+    print(sum)
+    print(total.get())

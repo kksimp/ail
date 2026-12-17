@@ -1,0 +1,65 @@
+## `for line in e.lines()` over a `str` walks the text in place (ADR 1597): no list of every line is built
+## (expr.loop.3, type.str.7). Each turn finds the next `\n` from a byte offset and makes that one
+## line (rt/native/strlines.ail), so a loop over a large text holds one line at a time, not all of
+## them. The text is evaluated once and is an immutable value, so the loop sees it as it was even
+## when the body assigns to the variable it came from. `AIL_OPT_OFF=lineswalk` keeps the list.
+use ast
+
+## Lower the loop when `iter` is `.lines()` on a `str` and the loop variable is not `mut`; false
+## (nothing emitted) otherwise.
+fn Lower.lower_lines_for(
+    mut self,
+    var str,
+    iter ast.Expr,
+    body List[ast.Stmt],
+    mutable bool,
+    fpos ast.Pos,
+) bool
+    if mutable or opt_off("lineswalk")
+        return false
+    match iter
+        Method(r, name, _, args) =>
+            if name != "lines" or args.len() != 0
+                return false
+            return self.lines_walk(var, r, body, fpos)
+        _ => return false
+
+fn Lower.lines_walk(mut self, var str, recv ast.Expr, body List[ast.Stmt], fpos ast.Pos) bool
+    t := self.recv_ty(recv) else return false
+    if t != Ty.Str
+        return false
+    s := self.lower_value(recv, none) else return true
+    self.scopes.push(Map[str, str]())
+    n := self.call("rt.str_byte_len", [s.id], Ty.Int)
+    self.nvars += 1
+    ikey := "#i{self.nvars}"
+    self.var_ty[ikey] = Ty.Int
+    self.write_var(ikey, self.cur, self.konst(0, Ty.Int))
+    head := self.new_block()
+    self.jump(head, [])
+    self.cur = head
+    i := self.read_var(ikey, head)
+    c := self.op("lt", [i, n], Ty.Bool)
+    inner := self.new_block()
+    exit := self.new_block()
+    latch := self.new_block()
+    self.branch(c, inner, [], exit, [])
+    self.seal(inner)
+    self.cur = inner
+    e := self.call("rt.strlines_end", [s.id, i], Ty.Int)
+    line := self.call("rt.strlines_piece", [s.id, i, e], Ty.Str)
+    nx := self.op("add", [e, self.konst(1, Ty.Int)], Ty.Int)
+    self.declare(var, Ty.Str, line)
+    self.loops.push(Loop(cont: latch, exit: exit, at: fpos))
+    self.lower_block(body, false)
+    self.loops.pop()
+    self.jump(latch, [])
+    self.seal(latch)
+    self.cur = latch
+    self.write_var(ikey, self.cur, nx)
+    self.jump(head, [])
+    self.seal(head)
+    self.seal(exit)
+    self.cur = exit
+    self.scopes.pop()
+    true

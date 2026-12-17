@@ -71,7 +71,7 @@ pub fn inline_module(mut out Module)
             # `ail perf --explain FN` keeps what the passes decided for FN's loops (ADR 1021).
             want := perf != "" and rk_matches(f.name, perf)
             orig := f
-            vf := vec_loops(slice_views(f))
+            vf := vec_loops(slice_views(str_bytes(f)))
             xf := interchange(vf)
             mut loop_notes := List[RkNote]()
             # Field loads a loop repeats move out first, so a list field of a parameter is fixed for the guards (native.bce.20).
@@ -91,6 +91,10 @@ pub fn inline_module(mut out Module)
                 fills and not opt_off("fill"),
             ))))
             f = late_checks(f)
+            # A guard test the versioned copy jumps past leaves an empty block in its body (bce.ail); joined, the
+            # body is one block again for the lanes below.
+            if has_empty_jump(f)
+                merge_blocks_in(mut f)
             if not opt_off("fold")
                 fold_addresses(mut f)
             lane_fuse(mut f)
@@ -114,6 +118,7 @@ pub fn inline_module(mut out Module)
                 out.notes.extend(lines)
         if not opt_off("fold")
             fold_prim_addresses(mut f)
+            rotate_shifts(mut f)
         out.funcs[k] = f
         if not f.name.starts_with("rt.")
             out.funcs[k] = rewrite_nonneg(out.funcs[k])
@@ -127,6 +132,7 @@ pub fn inline_module(mut out Module)
         reuse_lists(mut out)
     vec4_late(mut out)
     scalar_lists(mut out)
+    scope_free(mut out)
     alloc_fast(mut out)
     drop_unused(mut out, wide.sizes)
     fuse_bounds(mut out)
@@ -476,3 +482,12 @@ fn kept_lengths(f Func, on bool, grow_only bool) Func
     if not grow_only and opt_off("keepplain")
         return f
     keep_lengths(f, grow_only)
+
+## Whether a block other than the entry has no instructions and only jumps on.
+fn has_empty_jump(f Func) bool
+    for b in 1..f.blocks.len()
+        if f.blocks[b].insts.len() == 0
+            and f.blocks[b].term.kind == "jump"
+            and f.blocks[b].params.len() == 0
+            return true
+    false

@@ -207,6 +207,7 @@ fn bytes_text(b str) str
     mut out := 0
     mut chars := 0
     mut i := 0
+    mut bad := false
     while i < n
         while i + 8 <= n and load64(p + 16 + i).bit_and(-9187201950435737472) == 0
             i += 8
@@ -221,8 +222,13 @@ fn bytes_text(b str) str
         else
             out += 3
             i -= k
+            bad = true
         chars += 1
     s := str_new(out, chars)
+    if not bad
+        # Valid UTF-8 is its own text: one copy, no second walk.
+        copy_bytes(s + 16, p + 16, n)
+        return str_at(s)
     mut o := s + 16
     i = 0
     while i < n
@@ -302,3 +308,25 @@ fn bytes_show_escape(c int) int
 ## `a < b` on `bytes` (type.bytes.2), for sorting and `min`.
 fn bytes_lt(a str, b str) bool
     bytes_cmp(a, b) < 0
+
+## How many bytes of `b` are `k` (0 to 255): the loop `for x in b` with only
+## `if x == k` around `n += 1` (lower_bytewalk.ail). Eight bytes a step: the
+## exact test of `str_split1` marks each byte that is `k` with 128, and the
+## marks of a word are added up by one multiply. The last word is read whole
+## (the block ends on a word, ADR 0766) and the bytes past the end masked off.
+fn bytes_count_eq(b str, k int) int
+    p := str_addr(b)
+    n := load64(p)
+    d := p + 16
+    pat := k * 72340172838076673
+    mut count := 0
+    mut i := 0
+    while i < n
+        x := load64(d + i).bit_xor(pat)
+        y := x.bit_and(9187201950435737471) + 9187201950435737471
+        mut t := y.bit_or(x).bit_xor(-1).bit_and(-9187201950435737472)
+        if n - i < 8
+            t = t.bit_and(1.shl(8 * (n - i)) - 1)
+        count += (t.shr(7).bit_and(72340172838076673) * 72340172838076673).shr(56)
+        i += 8
+    count
