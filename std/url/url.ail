@@ -57,7 +57,7 @@ pub fn parse(s str) Url ! UrlError
     mut pos := 0
     mut scheme := ""
     if k := scheme_end(cs)
-        scheme = join_chars(cs, 0, k).to_lower()
+        scheme = cut(s, 0, k).to_lower()
         pos = k + 1
     else
         first_stop := part_end(cs, 0, "/?#")
@@ -75,12 +75,12 @@ pub fn parse(s str) Url ! UrlError
             if cs[i] == '@'
                 hp = i + 1
         if hp > start
-            user = join_chars(cs, start, hp - 1)
+            user = cut(s, start, hp - 1)
         mut port_at := -1
         if hp < stop and cs[hp] == '['
             close := find_char(cs, hp, stop, ']') else
                 return UrlError(kind: BadHost, why: WHY_CLOSE, text: s, at: hp)
-            host = join_chars(cs, hp + 1, close).to_lower()
+            host = cut(s, hp + 1, close).to_lower()
             if not ipv6_like(host)
                 return UrlError(kind: BadHost, why: WHY_IPV6, text: s, at: hp + 1)
             if close + 1 < stop
@@ -89,23 +89,23 @@ pub fn parse(s str) Url ! UrlError
                 port_at = close + 2
         else
             colon := find_char(cs, hp, stop, ':') else stop
-            host = join_chars(cs, hp, colon).to_lower()
+            host = cut(s, hp, colon).to_lower()
             if colon < stop
                 port_at = colon + 1
         if port_at >= 0 and port_at < stop
             port = read_port(s, cs, port_at, stop)?
         pos = stop
     p_end := part_end(cs, pos, "?#")
-    url_path := join_chars(cs, pos, p_end)
+    url_path := cut(s, pos, p_end)
     pos = p_end
     mut query := ""
     if pos < n and cs[pos] == '?'
         q_end := part_end(cs, pos + 1, "#")
-        query = join_chars(cs, pos + 1, q_end)
+        query = cut(s, pos + 1, q_end)
         pos = q_end
     mut fragment := ""
     if pos < n and cs[pos] == '#'
-        fragment = join_chars(cs, pos + 1, n)
+        fragment = cut(s, pos + 1, n)
     Url(
         scheme: scheme,
         user: user,
@@ -377,16 +377,22 @@ fn unescape(s str, plus bool) str?
 
 # ---- reading ----
 
-fn join_chars(cs List[char], a int, b int) str
+## Characters `a` up to `b` of `s` ("" when `b` is not past `a`).
+fn cut(s str, a int, b int) str
     if a >= b
         return ""
-    cs[a..b].join("")
+    s.slice(a, b)
 
 ## The index of the first of `stops` at or after `start`, or the end.
+## `stops` is `"/?#"`, `"?#"` or `"#"`: the characters are compared, no text
+## is searched for each one.
 fn part_end(cs List[char], start int, stops str) int
+    slash := stops.starts_with("/")
+    query := stops != "#"
     mut i := start
     while i < cs.len()
-        if stops.contains(cs[i])
+        c := cs[i]
+        if c == '#' or (query and c == '?') or (slash and c == '/')
             return i
         i += 1
     cs.len()
@@ -443,11 +449,13 @@ fn ipv6_like(h str) bool
 
 ## The port in `cs[start..stop]`, which is not empty (std.url.2).
 fn read_port(s str, cs List[char], start int, stop int) int ! UrlError
+    mut pn := 0
     for i in start..stop
         k := cs[i].code()
         if k < 48 or k > 57
             return UrlError(kind: BadPort, why: "a port is digits", text: s, at: i)
-    pn := join_chars(cs, start, stop).to_int() else 65536
+        if pn <= 65535
+            pn = pn * 10 + k - 48
     if pn > 65535
         return UrlError(kind: BadPort, why: "a port is at most 65535", text: s, at: start)
     pn

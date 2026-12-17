@@ -4,7 +4,7 @@
 ## `Vec2`) and a new `Vec2` for the high half (lanes 2 and 3):
 ##
 ## - `vldx`/`vstx` (index in bytes, `imm` 1): the same access for the low half, and one at `index + 16` for the
-##   high half. The sum is made once per index and block, so both halves keep the register-offset form that the
+##   high half (`index + 8` for singles, `imm` 2). The sum is made once per index and block, so both halves keep the register-offset form that the
 ##   two-lane loop uses (ADR 1142);
 ## - `vfadd vfsub vfmul vfdiv`: one operation per half, operands in the same order, so each lane has the bits of
 ##   the scalar operation;
@@ -78,16 +78,20 @@ pub fn split_vec4(f0 Func) Func
                 split_lane(was, mut g, mut out, mut upper, i)
             elif i.op == "vldx" or i.op == "vstx"
                 idx := i.arg(1)
-                mut far := plus16.get(idx) else -1
+                # Singles (`imm` 2 and 3, native.vec.14): the high half's two elements are 8 bytes on.
+                singles := i.imm == 2 or i.imm == 3
+                step := if singles then 8 else 16
+                key := if singles then 0 - 1 - idx else idx
+                mut far := plus16.get(key) else -1
                 if far < 0
                     k := vec4_val(mut g, Ty.Int)
                     mut kc := inst(k, "const", [])
-                    kc.imm = 16
+                    kc.imm = step
                     out.push(kc)
                     far = vec4_val(mut g, Ty.Int)
                     # No overflow: the index is a byte offset into a list's elements.
                     out.push(inst(far, "add", [idx, k]))
-                    plus16[idx] = far
+                    plus16[key] = far
                 if i.op == "vldx"
                     g.vals[i.dst] = Ty.Vec2
                     out.push(i)

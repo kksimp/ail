@@ -1597,13 +1597,14 @@ fn Gen.push(mut self, i mir.Inst)
         self.a.jcc(CC_E, slow)
     v := i.arg(1)
     fl := self.f.vals[v].is_float()
-    w := if fl then 8 else mir.push_bytes(i.name)
+    # A float is 8 bytes, or 4 pushed by `rt.list_pushs` onto a `List[f32]` (ADR 1592).
+    w := if fl and i.name != "rt.list_pushs" then 8 else mir.push_bytes(i.name)
     if fl or not self.needs_reg(v, w)
         # The elements' address in r10, then the new length from rax; a
         # list held in r10 itself is loaded again for that store.
         self.a.mov_rm(S0, at(l, 16))
         if fl
-            self.a.vmovsd_mr(at_index(S0, RAX, 8, 0), self.xmm(v, X0))
+            self.store_float(at_index(S0, RAX, w, 0), v, w)
         else
             self.store_w(at_index(S0, RAX, w, 0), v, w)
         self.a.alu_ri("add", RAX, 1)
@@ -2088,9 +2089,10 @@ fn Gen.bounds(mut self, i mir.Inst)
 fn Gen.list_get(mut self, i mir.Inst)
     t := self.f.vals[i.dst]
     if t.is_float()
-        mem := self.list_index(i, 8)
+        w := mir.slot_bytes(self.f.vals[i.arg(0)], t)
+        mem := self.list_index(i, w)
         d := self.out_xmm(i.dst, X0)
-        self.a.vmovsd_rm(d, mem)
+        self.load_float(d, mem, w)
         self.put_xmm(i.dst, d)
     else
         w := t.elem_bytes()
@@ -2103,8 +2105,8 @@ fn Gen.list_set(mut self, i mir.Inst)
     v := i.arg(2)
     t := self.f.vals[v]
     if t.is_float()
-        x := self.xmm(v, X0)
-        self.a.vmovsd_mr(self.list_index(i, 8), x)
+        w := mir.slot_bytes(self.f.vals[i.arg(0)], t)
+        self.store_float(self.list_index(i, w), v, w)
     else
         w := t.elem_bytes()
         self.store_at(self.list_index(i, w), v, w)
@@ -2120,7 +2122,7 @@ fn Gen.indexed_load(mut self, i mir.Inst)
     mem := self.indexed_mem(i)
     if self.f.vals[i.dst].is_float()
         d := self.out_xmm(i.dst, X0)
-        self.a.vmovsd_rm(d, mem)
+        self.load_float(d, mem, i.imm)
         self.put_xmm(i.dst, d)
     else
         d := self.out_gpr(i.dst, S1)
@@ -2131,9 +2133,28 @@ fn Gen.indexed_store(mut self, i mir.Inst)
     v := i.arg(2)
     mem := self.indexed_mem(i)
     if self.f.vals[v].is_float()
-        self.a.vmovsd_mr(mem, self.xmm(v, X0))
+        self.store_float(mem, v, i.imm)
     else
         self.store_at(mem, v, i.imm)
+
+## A list element of `w` bytes read into the float register `d`: 8 a double, 4 a `List[f32]`'s
+## single, widened exactly (ADR 1592).
+fn Gen.load_float(mut self, d int, mem Mem, w int)
+    if w == 4
+        self.a.vmovss_rm(d, mem)
+        self.a.vcvtss2sd(d, d, d)
+    else
+        self.a.vmovsd_rm(d, mem)
+
+## The float `v` stored as a list element of `w` bytes: 4 is a single (an `f32` value, so the
+## conversion is exact), 8 a double.
+fn Gen.store_float(mut self, mem Mem, v int, w int)
+    x := self.xmm(v, X0)
+    if w == 4
+        self.a.vcvtsd2ss(X1, x, x)
+        self.a.vmovss_mr(mem, X1)
+    else
+        self.a.vmovsd_mr(mem, x)
 
 ## An element of `w` bytes (1, 2, 4 or 8): a load zero-extends it, except an
 ## `i32`'s (`signed`), which sign-extends.

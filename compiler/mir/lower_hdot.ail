@@ -45,7 +45,10 @@ fn Lower.hdot_sum(mut self, name str, a DotSide, b DotSide, e Ty, npos ast.Pos) 
     na := op("sub", [a.to, a.from], Ty.Int)
     nb := op("sub", [b.to, b.from], Ty.Int)
     n := call("{rt}_len", [na, nb, texts[0], texts[1]], Ty.Int)
-    s := call(rt, [a.list, a.from, b.list, b.from, n], Ty.Float)
     if e == Ty.F32
+        # A `List[f32]` holds singles (ADR 1592): the kernel reads the window widened.
+        w := call("rt.list_f32_widen_r", [a.list, a.from, a.to], Ty.List(Ty.Float))
+        s := call(rt, [w, konst(0, Ty.Int), b.list, b.from, n], Ty.Float)
         return Val(id: self.f32_round(s), ty: Ty.F32)
+    s := call(rt, [a.list, a.from, b.list, b.from, n], Ty.Float)
     Val(id: s, ty: Ty.Float)
