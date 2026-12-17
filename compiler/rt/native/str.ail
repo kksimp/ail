@@ -334,25 +334,21 @@ fn str_cmp(a str, b str) int
     qn := load64(q)
     n := if pn < qn then pn else qn
     mut i := 0
-    # Equal words are skipped eight bytes at a time; the lowest differing byte of the first
-    # word that differs (the first, the words being little-endian) decides.
-    while i + 8 <= n
-        wa := load64(p + 16 + i)
-        wb := load64(q + 16 + i)
-        if wa != wb
-            sh := wa.bit_xor(wb).trailing_zeros().shr(3) * 8
-            if wa.shr(sh).bit_and(255) < wb.shr(sh).bit_and(255)
+    # Eight bytes at a time, the last word read whole (a string's block ends
+    # on a word, ADR 0766): the lowest set byte of the words' xor is the
+    # first byte that differs, and only one before `n` decides.
+    while i < n
+        x := load64(p + 16 + i)
+        y := load64(q + 16 + i)
+        d := x.bit_xor(y)
+        if d != 0
+            at := d.trailing_zeros().shr(3)
+            if i + at >= n
+                break
+            if x.shr(8 * at).bit_and(255) < y.shr(8 * at).bit_and(255)
                 return -1
             return 1
         i += 8
-    while i < n
-        x := load8(p + 16 + i)
-        y := load8(q + 16 + i)
-        if x != y
-            if x < y
-                return -1
-            return 1
-        i += 1
     if pn == qn
         return 0
     if pn < qn
