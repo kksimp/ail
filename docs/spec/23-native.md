@@ -1852,10 +1852,10 @@ fn main()
 **native.scopefree.1** — A string made by a runtime operation that always
 returns a new block, whose every use only reads it and lies in the straight
 run of blocks where it is made, may be returned to the running thread's free
-list after its last use. The runtime does so only when at least 1 MB is live
-and no collection, lazy-sweep debt for the block's page or verification is in
-progress. Nothing observable changes. A `--gc low-pause` build keeps no free.
-`AIL_OPT_OFF=scopefree` turns it off. *(ADR 1579)*
+list after its last use. It is freed only when the last collection found at
+least 1 MB live and its lazy sweep is done, and never under the heap checks,
+the leak report or a time limit. Nothing observable changes. A `--gc
+low-pause` build keeps no free. `AIL_OPT_OFF=scopefree` turns it off. *(ADR 1579)*
 
 ```ail rules=native.scopefree.1
 fn main()

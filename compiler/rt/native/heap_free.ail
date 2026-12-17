@@ -6,75 +6,69 @@
 ## reuses it while it is still in the cache, and the collector never sees it. The allocated-bytes count
 ## drops by the block's size, so a freed block does not bring the next collection closer.
 ##
-## Only a small block (232 payload bytes or fewer, a page of tag 1 or a leaf page of tag 6) is freed; any
-## other address is left to the collector. Nothing is freed while a low-pause mark could see the block
-## (`H_GCMODE` 1), under the heap checks or the leak report (they count every block, `hs(26)`,
-## `LK_STATE`), or while the block's page is still owed to the lazy sweep (ADR 1540): that sweep would
-## chain the block a second time.
+## Only a small string (232 payload bytes or fewer, a leaf class) is freed, and only while `H_FREEOK` is
+## set (`free_gate`): never while a low-pause mark could see the block, under the heap checks or the leak
+## report (they count every block), or while a page is still owed to the lazy sweep (ADR 1540), which
+## would chain the block a second time.
 
 ## The live bytes below which `free_str` leaves blocks to the collector (measured: 30M temporary
 ## strings, 0 live: freeing +13%; 2 MB live: freeing -20 to -40%).
 FREE_LIVE_MIN := 1048576
 
-## Give back the block whose payload starts at `p`, of kind `kind`, if it is a small block of that kind
-## in a page already swept; otherwise do nothing. A block of 232 payload bytes or fewer is always in a
-## page of small blocks (`alloc_z`, `alloc_str`): its class follows from its size, and the page table
-## says only whether it is a leaf page.
-fn free_small(p int, kind int)
+## Whether a fresh string may be freed now (`free_str`), one word so the free copied into each call site
+## tests it with one load: set at the end of a collection (`free_gate`), 0 while one runs and until the
+## lazy sweep is done. Not in 300-443 or 450 (see `H_COMMIT`).
+H_FREEOK := 498
+
+## Sets `H_FREEOK` after a collection: 1 when at least `FREE_LIVE_MIN` bytes are live (with little live
+## data a collection costs next to nothing, its pages go back unread, and a free would only add work), the
+## sweep owes no page, and nothing counts every block (low-pause marking, heap checks, the leak report).
+## Every small string then comes from a leaf class: no limit countdown (`LIM_TICK`) and not Windows send
+## `alloc_str` to `alloc_raw`, so `free_str` needs no page test.
+fn free_gate()
+    ok := target() != 3
+        and hs(H_LIVE) >= FREE_LIVE_MIN
+        and hs(H_SWTOP) == 0
+        and hs(H_GCMODE) + hs(26) + hs(LK_STATE) == 0
+        and load64(global(LIM_TICK)) == 0
+    hset(H_FREEOK, if ok then 1 else 0)
+
+## Gives back the block of a fresh string (made by `str_new`, so a heap block of kind `KIND_STR`) while
+## `H_FREEOK` is set and it is small. scopefree.ail copies this into each call site, so it stays a leaf
+## of a few instructions: one gate load, the size, the class (a leaf class, see `free_gate`), the push.
+fn free_str(s str)
+    if target() == 3
+        return
     m := load64(global(HEAP))
-    base := load64(m + 8 * H_BASE)
-    if p < base + 8 or p >= load64(m + 8 * H_TOP)
+    if load64(m + 8 * H_FREEOK) == 0
         return
-    bs := p - 8
-    hd := load64(bs)
-    n := hd.shr(16)
-    if hd.bit_and(255) != kind or n > 232
+    bs := str_addr(s) - 8
+    n := load64(bs).shr(16)
+    if n > 232
         return
-    # The flags are 0 or positive: one sum tests all three.
-    if load64(m + 8 * H_GCMODE) + load64(m + 8 * 26) + load64(m + 8 * LK_STATE) != 0
-        return
-    pi := ((bs - base).shr(6) * PAGE_RECIP).shr(38)
-    # A page the lazy sweep has not reached yet. `H_SWCUR` only grows during a sweep, so a stale read
-    # with threads only skips more.
-    top := load64(m + 8 * H_SWTOP)
-    if top != 0 and pi >= load64(m + 8 * H_SWCUR) and pi < top
-        return
-    mut idx := (n + 23).shr(4)
-    if load8(load64(m + 8 * H_PAGES) + 8 * pi) == 6
-        idx += LEAF
+    idx := (n + 23).shr(4) + LEAF
     # Free blocks have a zero header (the sweep and `tb_flush` rely on it).
     store64(bs, 0)
     if load64(global(MULTI)) == 0
-        # The single-thread fast path keeps no free-list batches either: `tb_init` cuts them afresh.
-        s := m + 8 * idx
-        store64(bs + 8, load64(s + 8 * H_HEADS))
-        store64(s + 8 * H_HEADS, bs)
+        # The single-thread fast path keeps no free-list batches: `tb_init` cuts them afresh.
+        sl := m + 8 * idx
+        store64(bs + 8, load64(sl + 8 * H_HEADS))
+        store64(sl + 8 * H_HEADS, bs)
         a := load64(m + 8 * H_ALLOCD) - (n + 23).shr(4).shl(4)
         store64(m + 8 * H_ALLOCD, if a < 0 then 0 else a)
         return
-    # With threads the block joins the running thread's own cache, which a refill already counted. The
-    # slot is worked out as the allocation fast path does (`alloc_z`); Windows asks `heap_tb`.
-    mut t := 0
-    if target() == 3
-        t = heap_tb(m)
-    else
-        d := sp() - load64(global(STACKS))
-        mut k := 0
-        if d >= 0 and d < MAXW * STACK_SZ
-            k = d.shr(23) + 1
-        t = load64(m + 8 * H_TBLK) + k * TB_SIZE
-    s := t + 8 * idx
-    store64(bs + 8, load64(s + 8 * H_HEADS))
-    store64(s + 8 * H_HEADS, bs)
-
-## `free_small` for a string (kind `KIND_STR`), the call `scopefree.ail` makes. With little live data a
-## collection costs next to nothing (its pages go back unread) and a free would only add work, so blocks
-## are freed only once the last collection found `FREE_LIVE_MIN` bytes live.
-fn free_str(s str)
-    if load64(load64(global(HEAP)) + 8 * H_LIVE) >= FREE_LIVE_MIN
-        free_small(str_addr(s), KIND_STR)
+    # With threads the block joins the running thread's own cache, which a refill already counted; the
+    # slot is worked out as the allocation fast path does (`alloc_z`).
+    d := sp() - load64(global(STACKS))
+    mut k := 0
+    if d >= 0 and d < MAXW * STACK_SZ
+        k = d.shr(23) + 1
+    sl := load64(m + 8 * H_TBLK) + k * TB_SIZE + 8 * idx
+    store64(bs + 8, load64(sl + 8 * H_HEADS))
+    store64(sl + 8 * H_HEADS, bs)
 
 ## Keeps the functions above in every build (mir/lower.ail `RT_ROOTS`): the pass that calls them
 ## (`scopefree.ail`) runs after the runtime is lowered.
 fn free_roots()
     free_str("")
+    free_gate()

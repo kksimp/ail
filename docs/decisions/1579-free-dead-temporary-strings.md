@@ -21,16 +21,23 @@ two real programs), so only strings are done; lists, objects and callee-owned va
 ### Option A — free proven-dead fresh strings, only when the live heap is large (chosen)
 A MIR pass (`mir/scopefree.ail`) finds strings returned by runtime functions that always make a new block, whose every
 use only reads them (a borrowing runtime call, a user function whose parameter is only read, an address load) inside
-the straight run of blocks where they are made, and inserts `rt.free_str` after the last use. The runtime
-(`rt/native/heap_free.ail`) chains the block on the running thread's free list, and does nothing while a collection,
-the lazy sweep's debt for that page, or verification is in progress, or when less than 1 MB is live.
+the straight run of blocks where they are made, and puts a copy of `rt.free_str`
+(`rt/native/heap_free.ail`) after the last use. The copy is a few instructions: one load of a gate word the collector
+sets (`H_FREEOK`: at least 1 MB live, the lazy sweep done, no low-pause marking, heap checks, leak report or limit
+countdown, not Windows), the size, and a push on the running thread's free list for the string's leaf class.
 - **Pros:** gcchurn 0.84 s to 0.47 s and 94 MB to 27 MB; gcints 0.66 s to 0.48 s, 446 MB to 381 MB (cloud x86-64,
   one thread). Every other measured program inserts no free or moves by under 0.2% of instructions.
-- **Cons:** about 60 instructions a free: gcchurn +13% and gcints +29% instructions, though faster in time and memory.
+- **Cons:** larger code at each site (about 30 instructions). A first version called the runtime (about 80
+  instructions a free): on the Mac M2, whose collections are cheap, that was about 20% slower on one thread
+  (gcchurn, gcints); the copy at the site brings gcchurn to +0.6% instructions over no frees.
 
 ### Option B — free unconditionally
 - **Cons:** with little live data a collection is nearly free, so freeing loses: splitline +40% time, a churn loop
   with nothing live +13 to +38%. Rejected.
+
+### Option B2 — a runtime call per free
+- **Cons:** about 80 instructions a free, more than the collections it saves on fast hardware (M2: +20% on one
+  thread). Replaced by the copy at the site.
 
 ### Option C — lists, objects and callee-owned values too (plan sub-PRs b-d)
 - **Cons:** the ceiling test finds nothing more to free on the real programs. Rejected until new evidence.
