@@ -1,0 +1,53 @@
+# conc.task.12 (ADR 1516), kksimp/ail#2428: a worker keeps the block of a task that went on
+# and parks the next task in it. Tasks sleep at stack depths that change every round, deep
+# then shallow then deep, so a kept block is reused by a smaller stack and replaced by a
+# larger one, while each parked stack holds the only reference to lists and strings and
+# other tasks allocate enough to collect many times. Every value comes back intact.
+use std.time
+
+fn row(seed int) List[str]
+    ["a{seed}", "b{seed * 3}", "c{seed + 7}"]
+
+fn ok(r List[str], seed int) bool
+    r.len() == 3 and r[0] == "a{seed}" and r[1] == "b{seed * 3}" and r[2] == "c{seed + 7}"
+
+## Sleep `depth` frames down, each frame holding a row only its stack points to.
+fn deep(depth int, seed int) int
+    r := row(seed)
+    if depth == 0
+        time.sleep_ms(1)
+        return if ok(r, seed) then 0 else 1
+    bad := deep(depth - 1, seed + 1)
+    bad + (if ok(r, seed) then 0 else 1)
+
+fn sleeper(i int) int
+    mut bad := 0
+    for round in 0..40
+        depth := if (round + i) % 3 == 0 then 40 else (round + i) % 4
+        bad += deep(depth, i * 1000 + round * 50)
+    bad
+
+## Garbage, so collections run while the sleepers are parked.
+fn churn(n int) int
+    mut keep := [row(j) for j in 0..500]
+    for r in 0..n
+        keep[(r * 31) % 500] = row(r)
+    mut s := 0
+    for v in keep
+        s += v[0].len()
+    s
+
+fn main()
+    mut g := TaskGroup[int]()
+    for i in 0..64
+        g.add(spawn sleeper(i))
+    mut c := TaskGroup[int]()
+    for i in 0..2
+        c.add(spawn churn(400000))
+    rs := g.wait_all() else return
+    mut bad := 0
+    for r in rs
+        bad += r
+    cs := c.wait_all() else return
+    print("damaged {bad}")
+    print("churn {cs[0] > 0} {cs[1] > 0}")
