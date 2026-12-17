@@ -1,0 +1,125 @@
+# ADR 1592 (provisional): a `List[f32]` holds four bytes an element. Every list
+# method, loop, comprehension and kernel gives what it gave when the elements
+# were doubles.
+struct P
+    x f32
+    ys List[f32]
+
+fn mk() List[f32]
+    [0.1.to_f32(), -2.5.to_f32(), 16777217.to_f32(), 3.0e-40.to_f32(), 1.0e30.to_f32(), -0.0.to_f32(), 7.25.to_f32(), 0.3.to_f32()]
+
+fn wide(xs List[f32]) List[float]
+    mut out := List[float]()
+    for x in xs
+        out.push(x.to_float())
+    out
+
+fn axpy(mut ys List[f32], a f32, xs List[f32])
+    for i in 0..ys.len()
+        ys[i] = ys[i] + a * xs[i]
+
+fn scaled(xs List[f32], a f32) List[f32]
+    [x * a for x in xs]
+
+fn bump(mut xs List[f32])
+    xs[0] = xs[0] + 1.0.to_f32()
+
+fn main()
+    xs := mk()
+    print(xs)
+    print("{xs}")
+    print([xs, xs.reversed()])
+    print(xs[2])
+    print(xs[3] * 2.0.to_f32())
+    print(wide(xs))
+    print("sorted {xs.sorted()}")
+    print("min {xs.min()} max {xs.max()}")
+    print("sum {xs.sum()} {xs.slice(0, 3).sum()}")
+    print("contains {xs.contains(0.1.to_f32())} {xs.contains(0.2.to_f32())}")
+    print("index_of {xs.index_of(7.25.to_f32())} {xs.index_of(9.0.to_f32())}")
+    print("first {xs.first()} last {xs.last()}")
+    print("eq {xs == mk()} {xs == xs.reversed()} {xs < xs.reversed()} {xs.reversed() < xs}")
+    mut ys := mk()
+    ys[1] = -9.5.to_f32()
+    ys.push(1.0e-3.to_f32())
+    ys.insert(0, 0.7.to_f32())
+    ys.extend(mk())
+    print(ys)
+    ys.remove_at(0)
+    ys.reverse()
+    ys.swap(0, 1)
+    print("{ys.len()} {ys[0]} {ys[1]} {ys[ys.len() - 1]}")
+    if p := ys.pop()
+        print("pop {p}")
+    print(ys.take(3))
+    print(xs.slice(1, 4))
+    print(xs[2..5])
+    print(xs.concat(xs.reversed()).len())
+    print(scaled(xs, 3.0.to_f32()))
+    print([x + 1.0.to_f32() for x in xs if x > 0.0.to_f32()])
+    for w in xs.windows(3).slice(0, 2)
+        print(w)
+    for c in xs.chunks(3)
+        print(c)
+    mut z := [0.0.to_f32() for _i in 0..5]
+    z[2] = 0.1.to_f32()
+    print(z)
+    mut a := [i.to_f32() * 0.1.to_f32() for i in 0..37]
+    b := [(37 - i).to_f32() * 0.01.to_f32() for i in 0..37]
+    axpy(mut a, 0.5.to_f32(), b)
+    print(a)
+    bump(mut a)
+    print(a[0])
+    print(a.dot(b))
+    print(a[3..20].dot(b[3..20]))
+    print(a[0..8].dot_rows(b, 4, 3))
+    mut s := 0.0.to_f32()
+    for i in 0..a.len()
+        s = s + a[i] * b[i]
+    print(s)
+    mut big := List[f32]()
+    for i in 0..10000
+        big.push((i % 97).to_f32() / 7.0.to_f32())
+    print("{big.len()} {big[0]} {big[5000]} {big[9999]} {big.sum()} {big.max()}")
+    mut acc := [0.0.to_f32() for _l in 0..16]
+    for i in 0..big.len()
+        acc[i % 16] = acc[i % 16] + big[i]
+    print(acc)
+    mut dbl := big.slice(0, 64)
+    for i in 0..dbl.len()
+        dbl[i] = dbl[i] * 2.0.to_f32()
+    print(dbl.slice(0, 8))
+    sq := [big[i] * big[i] for i in 0..32]
+    print(sq)
+    pr := [big[i] + 1.0.to_f32() par for i in 0..64]
+    print(pr.slice(60, 64))
+    p := P(x: xs[0], ys: xs.slice(0, 3))
+    print("{p.x} {p.ys}")
+    mut m := Map[str, f32]()
+    m["a"] = xs[0]
+    m["b"] = xs[6]
+    print(m.values().sorted())
+    mut lm := Map[str, List[f32]]()
+    lm["k"] = xs.slice(5, 8)
+    print(lm["k"])
+    t := (xs.slice(0, 2), 5)
+    print(t)
+    o := xs.slice(0, 2).first()
+    print(o)
+    mut l := List[u8]()
+    l.push_f32s_le(xs)
+    bs := bytes.from_list(l)
+    back := bs.f32s_le(0, xs.len())
+    print(back == xs)
+    print(back)
+    mut e := xs
+    e.clear()
+    print(e)
+    e.push(2.0.to_f32())
+    print(e)
+    mut st := mk()
+    st.sort()
+    print(st)
+    nested := [[1.5.to_f32(), 2.5.to_f32()], [3.5.to_f32()]]
+    print(nested)
+    print(nested[0][1] + nested[1][0])

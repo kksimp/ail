@@ -1,0 +1,35 @@
+## `sorted(by: |x| (a, b))`, `sort(by:)` with a key tuple whose parts are all
+## `int`-like or `str` (expr.key.4, type.tuple.7): each key's parts go into
+## the key list as words, `k` to a key, and `rt.sort_perm_cols` compares them
+## in place, part by part as `lt.T` does. The tuple is only read, so SROA
+## leaves no object of it, and no comparer is called through a function value.
+## The key list stays a scanned list (`Ty.List(Ty.Unknown)`): its string words
+## keep the strings alive.
+
+## The string mask of a key tuple of 2 to 8 parts, each `int`, a word-sized
+## number or `char` (bit clear), or `str` (bit set); none for any other key.
+fn col_mask(t Ty) int?
+    xs := tuple_elems(t) else return none
+    if xs.len() < 2 or xs.len() > 8
+        return none
+    mut m := 0
+    for j in 0..xs.len()
+        x := xs[j]
+        if x == Ty.Str
+            m = m.bit_or(1.shl(j))
+        elif not (x == Ty.Int or word_key(x))
+            return none
+    m
+
+## Push the parts of the key `kv` onto `keys`, one word each.
+fn Lower.push_key_cols(mut self, keys int, kv Val)
+    xs := tuple_elems(kv.ty) else return
+    for j in 0..xs.len()
+        w := self.load(kv.id, j, xs[j])
+        call(push_fn(Ty.Int), [keys, op("copy", [w], Ty.Int)], Ty.Unit)
+
+## The order of the `k`-word keys in `keys`.
+fn Lower.cols_sort_perm(mut self, keys int, kt Ty) int
+    xs := tuple_elems(kt) else return -1
+    m := col_mask(kt) else return -1
+    call("rt.sort_perm_cols", [keys, konst(xs.len(), Ty.Int), konst(m, Ty.Int)], Ty.List(Ty.Int))

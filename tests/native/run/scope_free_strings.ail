@@ -1,0 +1,77 @@
+# Strings proved dead at their last use go straight back to the free list (beat-c plan S1,
+# compiler/mir/scopefree.ail): temporaries that are only read, lent to a function that only reads
+# them, or joined into a longer string. Strings that are kept (pushed, map keys and values, returned,
+# carried round a loop) must read back whole after many collections, while the freed blocks are reused.
+# The ballast keeps over a megabyte live, so the runtime frees (heap_free.ail `FREE_LIVE_MIN`); the
+# same churn then runs in `par for` workers, which free into their own caches.
+fn width(s str) int
+    s.len() * 2
+
+fn shout(s str) str
+    "{s}!"
+
+fn tag(i int) str
+    t := "t{i}"
+    if i % 3 == 0
+        return t
+    "{t}/{i}"
+
+fn churn(w int, n int) int
+    mut total := 0
+    mut kept := List[str]()
+    for i in 0..n
+        s := "{w}-{i}"
+        total += s.len() + width("{i}")
+        if i % 997 == 0
+            kept.push("w{w}-{i}")
+    for k in 0..kept.len()
+        if kept[k] != "w{w}-{k * 997}"
+            return -1
+    total
+
+fn main()
+    mut ballast := List[str]()
+    for i in 0..200000
+        ballast.push("ballast row {i}")
+    mut keep := List[str]()
+    mut by := Map[str, int]()
+    mut total := 0
+    mut carried := "start"
+    for i in 0..400000
+        # Freed: read, lent, joined, compared.
+        s := "{i}"
+        total += s.len()
+        total += width("w{i}")
+        j := "{s}:{s}"
+        if j == "7:7"
+            total += 1000
+        print_if(i, "{j}")
+        # Kept: each must survive.
+        if i % 1000 == 0
+            keep.push("k{i}")
+            by["m{i}"] = i
+        # A value made in the loop, carried to the next turn.
+        if i % 50000 == 0
+            carried = shout(tag(i))
+        total += tag(i).len()
+    mut bad := 0
+    for k in 0..keep.len()
+        if keep[k] != "k{k * 1000}"
+            bad += 1
+    for k, v in by
+        if k != "m{v}"
+            bad += 1
+    print("total {total} kept {keep.len()} map {by.len()} carried {carried} bad {bad}")
+    mut sums := [0 for _ in 0..8]
+    par for w in 0..8
+        sums[w] = churn(w, 300000)
+    for w in 0..8
+        print("{w}: {sums[w]}")
+    for i in 0..ballast.len()
+        if ballast[i] != "ballast row {i}"
+            bad += 1
+    print("ballast {ballast.len()} bad {bad}")
+
+fn print_if(i int, s str)
+    if i % 100000 == 0
+        print(s)

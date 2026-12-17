@@ -4209,7 +4209,20 @@ comments and blank lines may follow `...`. *(ADR 1090)*
 use std.yaml
 
 fn main() !
-    src := "---\nname: demo   # a comment\nport: 8080\nflag: no\ntags: [a, \"b c\"]\nbuild:\n  - name: test\n    run: |\n      make\n      make test\n...\n"
+    src := [
+        "---",
+        "name: demo   # a comment",
+        "port: 8080",
+        "flag: no",
+        "tags: [a, \"b c\"]",
+        "build:",
+        "  - name: test",
+        "    run: |",
+        "      make",
+        "      make test",
+        "...",
+        "",
+    ].join("\n")
     doc := yaml.parse(src)?
     print(doc.str("name") else "")
     print(doc.num("port") else 0.0)

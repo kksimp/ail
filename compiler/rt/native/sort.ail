@@ -157,3 +157,83 @@ fn word_lt_str(a int, b int) bool
 
 fn word_lt_float(a int, b int) bool
     list_word_lt(2, a, b)
+
+## `sorted(by:)` and `sort(by:)` with a key tuple of `int`-like and `str` parts
+## (lower_sortcols.ail): the keys are `k` words each in `keys`, part `j` a
+## string when bit `j` of `smask` is set. The order is `sort_perm_by`'s with
+## `lt.T` (type.tuple.7): part by part, the left run winning a tie, but no tuple
+## is built and no comparer is called through a function value.
+fn sort_perm_cols(keys List[int], k int, smask int) List[int]
+    kp := list_addr(keys)
+    n := load64(kp) / k
+    kd := load64(kp + 16)
+    out := list_news(n)
+    q := list_addr(out)
+    store64(q, n)
+    if n < 2
+        if n == 1
+            store64(load64(q + 16), 0)
+        return out
+    mut src := load64(q + 16)
+    mut dst := alloc(8 * n, KIND_ATOMIC)
+    for i in 0..n
+        store64(src + 8 * i, i)
+    step := 8 * k
+    first_int := smask.bit_and(1) == 0
+    mut width := 1
+    while width < n
+        mut lo := 0
+        while lo < n
+            mid := if lo + width < n then lo + width else n
+            hi := if lo + 2 * width < n then lo + 2 * width else n
+            mut a := lo
+            mut b := mid
+            mut o := lo
+            while a < mid and b < hi
+                ia := load64(src + 8 * a)
+                ib := load64(src + 8 * b)
+                px := kd + step * ib
+                py := kd + step * ia
+                # A first part that is a number and differs settles it here.
+                x0 := load64(px)
+                y0 := load64(py)
+                before := if first_int and x0 != y0 then x0 < y0 else cols_lt(px, py, k, smask)
+                if before
+                    store64(dst + 8 * o, ib)
+                    b += 1
+                else
+                    store64(dst + 8 * o, ia)
+                    a += 1
+                o += 1
+            while a < mid
+                store64(dst + 8 * o, load64(src + 8 * a))
+                a += 1
+                o += 1
+            while b < hi
+                store64(dst + 8 * o, load64(src + 8 * b))
+                b += 1
+                o += 1
+            lo += 2 * width
+        t := src
+        src = dst
+        dst = t
+        width *= 2
+    data := load64(q + 16)
+    if src != data
+        copy_bytes(data, src, 8 * n)
+    out
+
+## Whether the key of `k` words at `x` sorts before the one at `y`
+## (`sort_perm_cols`): the first part that differs decides.
+fn cols_lt(x int, y int, k int, smask int) bool
+    for j in 0..k
+        a := load64(x + 8 * j)
+        b := load64(y + 8 * j)
+        # The same word is the same part: the same number or the same string.
+        if a != b
+            if smask.shr(j).bit_and(1) == 0
+                return a < b
+            c := str_cmp(str_at(a), str_at(b))
+            if c != 0
+                return c < 0
+    false
