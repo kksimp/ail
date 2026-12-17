@@ -500,26 +500,24 @@ fn serve_ready(o int) bool
 ## Close the connections parked on server `h` that have no request under
 ## way (all of them when `all`, for `close`).
 fn serve_idle_drop(h int, all bool)
-    t := load64(global(NET_TAB))
-    if t == 0
-        return
-    for i in 1..load64(t)
-        o := net_obj(i)
+    snap := net_open_snap()
+    for k in 0..load64(snap)
+        o := net_obj(load64(snap + 8 + 8 * k))
         if o != 0 and load64(o + NET_KIND) == NET_CONN and load64(o + NET_STREAM) == h
             if all or (load64(o + NET_FLAGS).bit_and(SERVE_PENDING) == 0 and not serve_ready(o))
                 if atomic_cas(o + NET_STREAM, h, 0) == h
                     serve_end(o)
 
-## The handles of the connections parked on server `h` into `out` (a count,
-## then the handles). One past its deadline is closed, with a 408 when a
-## request was under way (std.net.10).
-fn serve_idle_scan(h int, out int)
+## The handles of the connections parked on server `h` (a count, then the
+## handles). One past its deadline is closed, with a 408 when a request was
+## under way (std.net.10). The open handles are copied, then kept in place.
+fn serve_idle_scan(h int) int
+    out := net_open_snap()
+    all := load64(out)
     store64(out, 0)
-    t := load64(global(NET_TAB))
-    if t == 0
-        return
     now := time_mono_ms()
-    for i in 1..load64(t)
+    for k in 0..all
+        i := load64(out + 8 + 8 * k)
         o := net_obj(i)
         if o != 0 and load64(o + NET_KIND) == NET_CONN and load64(o + NET_STREAM) == h
             if load64(o + NET_TIMEOUT) <= now
@@ -533,6 +531,7 @@ fn serve_idle_scan(h int, out int)
             n := load64(out)
             store64(out + 8 + 8 * n, i)
             store64(out, n + 1)
+    out
 
 ## Wait up to `ms` for any of the `n` poll entries at `pf`.
 fn serve_poll(pf int, n int, ms int) int
@@ -625,8 +624,9 @@ fn serve_poller(h int, o int, fd int) int
         rdy_close(n)
         ep2 := load64(o + NET_POLLER)
         return if ep2 > 0 then ep2 else 0
-    t := load64(global(NET_TAB))
-    for i in 1..load64(t)
+    snap := net_open_snap()
+    for k in 0..load64(snap)
+        i := load64(snap + 8 + 8 * k)
         co := net_obj(i)
         if co != 0 and load64(co + NET_KIND) == NET_CONN and load64(co + NET_STREAM) == h
             rdy_arm(n, load64(co + NET_FD), i)
@@ -722,7 +722,7 @@ fn serve_accept(h int, at str) int
             now := time_mono_ms()
             if now - scan_at >= SERVE_SCAN_MS
                 scan_at = now
-                serve_idle_scan(h, alloc_raw(16 + 8 * load64(load64(global(NET_TAB))), KIND_BYTES))
+                serve_idle_scan(h)
             tags := alloc_raw(8 * RDY_MAX, KIND_BYTES)
             w := rdy_wait(ep, tags, SERVE_SCAN_MS)
             if w < 0
@@ -742,9 +742,7 @@ fn serve_accept(h int, at str) int
                                 serve_arm(h, rj)
                         return ex
             continue
-        t := load64(global(NET_TAB))
-        ids := alloc_raw(16 + 8 * load64(t), KIND_BYTES)
-        serve_idle_scan(h, ids)
+        ids := serve_idle_scan(h)
         n := load64(ids)
         if shut and n == 0
             net_close(h)

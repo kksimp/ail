@@ -38,13 +38,15 @@ NET_TLS := 80
 NET_STREAM := 88
 NET_DEADLINE := 96
 NET_H2 := 128
-NET_BYTES := 136
+NET_BYTES := 144
 # The handle of the object itself, and (a listener's) its readiness set
 # (ready.ail, std.net.32): 0 none, negative unavailable.
 NET_HANDLE := 104
 NET_POLLER := 112
 # A TLS listener's set of certificate and key pairs (tls_server.ail TKS_*, std.net.46, std.net.97), else 0.
 NET_TLS_CFG := 120
+# Where the handle sits in the table's list of open handles (`net_open_add`), or -1.
+NET_OPOS := 136
 
 # `NET_FLAGS` bits.
 NET_EOF := 1
@@ -387,14 +389,13 @@ fn net_add(fd int, kind int, peer str, addr str) int
     store64(o + NET_POLLER, 0)
     store64(o + NET_TLS_CFG, 0)
     store64(o + NET_H2, 0)
+    store64(o + NET_OPOS, -1)
     # The table is shared by every thread: entry 0 holds the lock word that
-    # serialises additions.
+    # serialises additions, then the list of open handles (`NET_OPEN`).
     mut t := load64(global(NET_TAB))
     if t == 0
         xs := list_new(8)
-        # `alloc_raw` reuses freed blocks without clearing them: zero the lock.
-        lw := alloc_raw(8, KIND_BYTES)
-        store64(lw, 0)
+        lw := obj_new(16, 4)
         list_push(xs, lw)
         atomic_cas(global(NET_TAB), 0, list_addr(xs))
         t = load64(global(NET_TAB))
@@ -403,8 +404,66 @@ fn net_add(fd int, kind int, peer str, addr str) int
     list_push(list_at(t), o)
     n := load64(t) - 1
     store64(o + NET_HANDLE, n)
+    net_open_add(lk, o, n)
     unlock(lk)
     n
+
+# The open handles, in the table's entry 0 after the lock word: a bytes block
+# of a count, a capacity, then the handles. A scan for a server's connections
+# walks these, not every handle ever issued (#2428).
+NET_OPEN := 8
+
+## Put handle `h` of `o` on the open list; the table lock `lk` is held.
+fn net_open_add(lk int, o int, h int)
+    mut a := load64(lk + NET_OPEN)
+    n := if a == 0 then 0 else load64(a)
+    if a == 0 or n == load64(a + 8)
+        cap := if a == 0 then 16 else 2 * load64(a + 8)
+        b := alloc_raw(16 + 8 * cap, KIND_BYTES)
+        store64(b, n)
+        store64(b + 8, cap)
+        for i in 0..n
+            store64(b + 16 + 8 * i, load64(a + 16 + 8 * i))
+        store_wb_put(lk + NET_OPEN, b)
+        a = b
+    store64(a + 16 + 8 * n, h)
+    store64(a, n + 1)
+    store64(o + NET_OPOS, n)
+
+## Take `o` off the open list; the table lock `lk` is held. The last handle
+## moves into its place.
+fn net_open_drop(lk int, o int)
+    i := load64(o + NET_OPOS)
+    a := load64(lk + NET_OPEN)
+    if i < 0 or a == 0 or i >= load64(a)
+        return
+    t := load64(global(NET_TAB))
+    last := load64(a) - 1
+    if i != last
+        h := load64(a + 16 + 8 * last)
+        store64(a + 16 + 8 * i, h)
+        store64(load64(load64(t + 16) + 8 * h) + NET_OPOS, i)
+    store64(a, last)
+    store64(o + NET_OPOS, -1)
+
+## A copy of the open handles, taken under the table lock: a count, then the
+## handles. Some may have closed since; `net_obj` gives 0 for them.
+fn net_open_snap() int
+    t := load64(global(NET_TAB))
+    if t == 0
+        out := alloc_raw(8, KIND_BYTES)
+        store64(out, 0)
+        return out
+    lk := load64(load64(t + 16))
+    lock(lk)
+    a := load64(lk + NET_OPEN)
+    n := if a == 0 then 0 else load64(a)
+    out := alloc_raw(8 + 8 * n, KIND_BYTES)
+    store64(out, n)
+    for i in 0..n
+        store64(out + 8 + 8 * i, load64(a + 16 + 8 * i))
+    unlock(lk)
+    out
 
 ## Take the closed socket object `o` out of the table, so its buffers and TLS
 ## state go with the next collection: a server that a million connections
@@ -421,6 +480,7 @@ fn net_untab(o int)
         at := load64(t + 16) + 8 * h
         if load64(at) == o
             store_wb_put(at, 0)
+            net_open_drop(lk, o)
     unlock(lk)
 
 ## The socket object of a handle, or 0 when it is closed or not a handle.
