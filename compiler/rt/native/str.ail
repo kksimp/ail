@@ -428,6 +428,28 @@ fn bytes_find(p int, q int, from int) int
 fn str_contains(s str, sub str) bool
     bytes_find(str_addr(s), str_addr(sub), 0) >= 0
 
+## `s.contains(c)` for a `char` `c` (type.str.6) with no one-character string
+## made for it: an ASCII `c` is looked for eight bytes at a time, as in
+## `str_split1`; a longer one as the text of its UTF-8 bytes.
+fn str_contains_char(s str, c int) bool
+    if c >= 128
+        return str_contains(s, str_char(c))
+    p := str_addr(s)
+    n := load64(p)
+    d := p + 16
+    pat := c * 72340172838076673
+    mut i := 0
+    while i < n
+        x := load64(d + i).bit_xor(pat)
+        y := x.bit_and(9187201950435737471) + 9187201950435737471
+        mut t := y.bit_or(x).bit_xor(-1).bit_and(-9187201950435737472)
+        if n - i < 8
+            t = t.bit_and(1.shl(8 * (n - i)) - 1)
+        if t != 0
+            return true
+        i += 8
+    false
+
 fn str_starts_with(s str, pre str) bool
     p := str_addr(s)
     q := str_addr(pre)
