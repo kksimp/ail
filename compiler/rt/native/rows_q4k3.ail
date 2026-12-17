@@ -80,7 +80,10 @@ fn rows_q4k_lanes(
     pad := 160
     so := pad + (8 * kp * (nb + 1) + 63) / 64 * 64
     xo := so + 16 * tw * nb * step
-    need := xo + (if mm then mq4k_mm_bytes(nb, tw) elif mode == 2 then mq4k_xs_bytes(nb, tw) else 0)
+    # Three planes in 16 lanes on x86-64: the activations in plane order at `xo`, the join in the kernel's store
+    # (bmq4kj.ail).
+    kj := planes == 3 and mq4kj_ok(tw)
+    need := xo + (if mm then mq4k_mm_bytes(nb, tw) elif mode == 2 then mq4k_xs_bytes(nb, tw) elif kj then 4096 * nb else 0)
     mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
@@ -96,12 +99,16 @@ fn rows_q4k_lanes(
         vec_mq4k_mmx(x, xr, nb, tw)
     elif mode == 2
         vec_mq4k_xs(x, xr, nb, tw)
+    if kj
+        vec_lanes3(x, xr, 64 * nb)
     mut a := r0
     while a < r1
         b := r1.min(a + step)
         p := wp + 144 * nb * a
         # `block_q4_k`'s kernel of the CPU (bmq_run, kind 2, two or more lanes) into the scratch.
-        if mm
+        if kj
+            mq4kj_run(p, xr, sums, nb, b - a)
+        elif mm
             vec_mq4k_mm(p, xr, sums, nb, b - a, tw)
         elif mode == 2
             vec_mq4k_d2(p, x, xr, sums, nb, b - a, tw)
@@ -112,7 +119,7 @@ fn rows_q4k_lanes(
         else
             vec_mq4k(p, x, sums, nb, b - a, tw)
         # Two groups of `tw` lanes a super-block (`sumi`, then `summs`), each token's three lanes joined into lane `j`.
-        if planes == 3
+        if planes == 3 and not kj
             store64(blkj, sums)
             store64(blkj + 16, 2 * (b - a) * nb)
             vec_join3(blkj)
