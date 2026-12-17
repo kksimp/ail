@@ -1,0 +1,229 @@
+## `rt.vec_s32x4(blk)` (type.bytes.77): twelve single-precision scores a group, four heads against three keys,
+## `groups` times, on ARM64 with NEON, each times `scale` and stored as a double. The AIL body of `s32_def`
+## (compiler/rt/native/nn32.ail) is the definition, which this equals bit for bit, and so the x86-64 kernel
+## (compiler/x64/kernels_s32.ail):
+## - a sum's 16 partials are four registers (numbers `16 i + 4 q + l`, `l < 4`), each number fused in (`fmla`); the
+##   halves of every block of 16 run as two passes over the numbers, each with 24 accumulators in v0 to v23 (part `q`
+##   of sum `3 a + b`, head `a`, key `b`, in v(12 (q % 2) + 3 a + b));
+## - the numbers go in chunks of `S32_CHUNK_BYTES`, each pass of a chunk loading its accumulators from the group's 768
+##   bytes of partial sums (`acc`, sum `s`'s 16 at `64 s`) and storing them back, so the second pass reads the seven
+##   rows from the first level of the cache; `mode` bit 1 starts from those partial sums (else zero), bit 2 keeps them
+##   (no tree, no outputs);
+## - the tree is `att32_tree`: `s[l] + s[l + 8]`, then `+ s[l + 4]`, then `ext` and `fadd` (`s0 + s2`, `s1 + s3`)
+##   and `faddp`.
+## It works in v8 to v15, so its entry keeps d8 to d15 (kernels_save.ail). x0 = blk; x1 to x4 the heads, x5 the
+## group's first key, x6 the bytes from one key to the next, x7 the groups left, x8 the bytes of `body`, x9 the
+## group's offset in the outputs, x10 and x11 the chunk's start and end, x12 to x14 the keys, x15 and x16 the
+## position and the position 16 bytes on, x17 the pass's end, x19 (kept on the stack) the group's partial sums.
+## v24 to v26 the keys' four singles, v27 and v28 a head's.
+use codegen
+
+pub fn is_s32_kernel(name str) bool
+    name == "rt.vec_s32x4" or name == "rt.vec_s32h"
+
+## Bytes of a row of singles a chunk holds.
+S32_CHUNK_BYTES := 1024
+
+## `fmla vd.4s, vn.4s, vm.4s` and `fadd`.
+fn fmla_s32(mut a Asm, d int, n int, m int)
+    a.word(1310772224 + m * 65536 + n * 32 + d)
+
+fn fadd_s32(mut a Asm, d int, n int, m int)
+    a.word(1310774272 + m * 65536 + n * 32 + d)
+
+pub fn gen_s32_kernel(mut a Asm)
+    a.alu_ri("sub", SP, SP, 16)
+    a.str(19, SP, 0)
+    for i in 0..4
+        a.ldr(1 + i, 0, 8 * i)
+    a.ldr(5, 0, 32)
+    a.ldr(6, 0, 40)
+    a.ldr(7, 0, 48)
+    a.ldr(8, 0, 56)
+    a.shift_ri("lsl", 8, 8, 2)
+    a.mov_ri(9, 0)
+    a.ldr(19, 0, 104)
+    a.ldr_s(31, 0, 96)
+    l_group := a.label()
+    a.bind(l_group)
+    a.mov_rr(12, 5)
+    a.alu_rr("add", 13, 12, 6)
+    a.alu_rr("add", 14, 13, 6)
+    # The group's partial sums start at zero unless `mode` bit 1 says they go on from the buffer.
+    l_kept := a.label()
+    a.ldr(10, 0, 112)
+    a.tst_ri(10, 1)
+    a.b_cond(NE, l_kept)
+    a.vzero(0)
+    for k in 0..24
+        a.str_q(0, 19, 32 * k)
+        a.str_q(0, 19, 32 * k + 16)
+    a.bind(l_kept)
+    a.mov_ri(10, 0)
+    l_chunk := a.label()
+    a.bind(l_chunk)
+    a.alu_ri("add", 11, 10, S32_CHUNK_BYTES)
+    a.cmp_rr(11, 8)
+    a.csel(11, 8, 11, GT)
+    for h in 0..2
+        for q in 0..2
+            for s in 0..12
+                a.ldr_q(12 * q + s, 19, 64 * s + 32 * h + 16 * q)
+        a.alu_ri("add", 15, 10, 32 * h)
+        a.alu_ri("add", 17, 11, 32 * h)
+        l_in := a.label()
+        a.bind(l_in)
+        a.alu_ri("add", 16, 15, 16)
+        for q in 0..2
+            p := 15 + q
+            for b in 0..3
+                a.ldr_q_reg(24 + b, 12 + b, p)
+            for i in 0..4
+                t := 27 + i % 2
+                a.ldr_q_reg(t, 1 + i, p)
+                for b in 0..3
+                    fmla_s32(mut a, 12 * q + 3 * i + b, t, 24 + b)
+        a.alu_ri("add", 15, 15, 64)
+        a.cmp_rr(15, 17)
+        a.b_cond(LO, l_in)
+        for q in 0..2
+            for s in 0..12
+                a.str_q(12 * q + s, 19, 64 * s + 32 * h + 16 * q)
+    a.mov_rr(10, 11)
+    a.cmp_rr(11, 8)
+    a.b_cond(LO, l_chunk)
+    # Unless `mode` bit 2 keeps the partial sums, the tree of each: partials `4 j` to `4 j + 3` of sum `s` at
+    # [x19 + 64 s + 16 j].
+    l_next := a.label()
+    a.ldr(10, 0, 112)
+    a.tst_ri(10, 2)
+    a.b_cond(NE, l_next)
+    for s in 0..12
+        a.ldr_q(0, 19, 64 * s)
+        a.ldr_q(1, 19, 64 * s + 16)
+        a.ldr_q(2, 19, 64 * s + 32)
+        a.ldr_q(3, 19, 64 * s + 48)
+        fadd_s32(mut a, 0, 0, 2)
+        fadd_s32(mut a, 1, 1, 3)
+        fadd_s32(mut a, 0, 0, 1)
+        a.vext(1, 0, 0, 8)
+        fadd_s32(mut a, 0, 0, 1)
+        # faddp s0, v0.2s; times `scale`, rounded to a single, stored as a double: head `s / 3`, key `s % 3`.
+        a.word(2117130240)
+        a.fop_s("fmul", 0, 0, 31)
+        a.fcvt_ds(0, 0)
+        a.ldr(16, 0, 64 + 8 * (s / 3))
+        a.alu_rr("add", 16, 16, 9)
+        a.str_d(0, 16, 8 * (s % 3))
+    a.bind(l_next)
+    a.alu_ri("add", 9, 9, 24)
+    a.alu_rr("add", 5, 14, 6)
+    a.alu_ri("add", 19, 19, 768)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, l_group)
+    a.ldr(19, SP, 0)
+    a.alu_ri("add", SP, SP, 16)
+    a.ret()
+
+## `rt.vec_s32h(blk)` (type.bytes.77): one head against `count` keys as they are, half precision, bfloat16 or `f32` (`bf` 0, 1, 2),
+## each number a single-precision score times `scale` stored as a double. The AIL body of `s32h_def`
+## (compiler/rt/native/nn32.ail) is the definition, which this equals bit for bit: four keys at a time (then one),
+## each key's 16 partials in four registers as `vec_s32x4`'s (numbers `16 i + 4 q + l`, `l < 4`), its sixteen numbers
+## of a step loaded as they are and widened exactly (`fcvtl` and `fcvtl2`, or `shll` and `shll2` 16; `f32` loaded at twice the position, x11 to x14) and fused in
+## (`fmla`); then the tree of `vec_s32x4`. It works in v8 to v15, so its entry keeps d8 to d15 (kernels_save.ail).
+## x0 = blk; x7 the head and x1 its position, x2 to x5 the keys, x6 the bytes from one key to the next, x8 the keys
+## left, x9 the bytes of `body` in the keys, x10 the outputs, x15 and x16 the position in the keys and 16 bytes on.
+## v0 to v15 the accumulators (part `q` of key `b` in v`4 b + q`), v16 to v19 the head's sixteen singles, v20 and v21
+## a key's sixteen numbers as they are, v22 to v25 widened, v26 the tree's, v31 `scale`.
+pub fn gen_s32h_kernel(mut a Asm)
+    a.ldr(7, 0, 0)
+    a.ldr(2, 0, 8)
+    a.ldr(6, 0, 16)
+    a.ldr(8, 0, 24)
+    a.ldr(9, 0, 32)
+    a.shift_ri("lsl", 9, 9, 1)
+    a.ldr(10, 0, 40)
+    a.ldr_s(31, 0, 48)
+    l_bf := a.label()
+    l_f32 := a.label()
+    l_end := a.label()
+    a.ldr(11, 0, 56)
+    a.tst_ri(11, 1)
+    a.b_cond(NE, l_bf)
+    a.tst_ri(11, 2)
+    a.b_cond(NE, l_f32)
+    s32h_keys(mut a, 0, l_end)
+    a.bind(l_bf)
+    s32h_keys(mut a, 1, l_end)
+    a.bind(l_f32)
+    s32h_keys(mut a, 2, l_end)
+    a.bind(l_end)
+    a.ret()
+
+## The keys of `vec_s32h`, four at a time while four are left, then one at a time; then a branch to `l_end`.
+fn s32h_keys(mut a Asm, bf int, l_end int)
+    for nk in [4, 1]
+        l_top := a.label()
+        l_done := a.label()
+        a.bind(l_top)
+        a.cmp_ri(8, nk)
+        a.b_cond(LT, l_done)
+        for b in 1..nk
+            a.alu_rr("add", 2 + b, 1 + b, 6)
+        for k in 0..4 * nk
+            a.vzero(k)
+        a.mov_rr(1, 7)
+        a.mov_ri(15, 0)
+        l_in := a.label()
+        a.bind(l_in)
+        a.alu_ri("add", 16, 15, 16)
+        # `f32` keys (`bf` 2): four loads at twice the position (x12, x13, x14, x11).
+        fx := [12, 13, 14, 11]
+        if bf == 2
+            a.alu_rr("add", 12, 15, 15)
+            for q in 1..4
+                a.alu_ri("add", fx[q], 12, 16 * q)
+        for q in 0..4
+            a.ldr_q(16 + q, 1, 16 * q)
+        for b in 0..nk
+            if bf == 2
+                for q in 0..4
+                    a.ldr_q_reg(22 + q, 2 + b, fx[q])
+                    fmla_s32(mut a, 4 * b + q, 16 + q, 22 + q)
+                continue
+            a.ldr_q_reg(20, 2 + b, 15)
+            a.ldr_q_reg(21, 2 + b, 16)
+            for q in 0..4
+                src := 20 + q / 2
+                if bf == 1
+                    if q % 2 == 0
+                        a.vshll16(22 + q, src)
+                    else
+                        a.vshll16_hi(22 + q, src)
+                elif q % 2 == 0
+                    a.vcvtl_h(22 + q, src)
+                else
+                    a.vcvtl2_h(22 + q, src)
+                fmla_s32(mut a, 4 * b + q, 16 + q, 22 + q)
+        a.alu_ri("add", 1, 1, 64)
+        a.alu_ri("add", 15, 15, 32)
+        a.cmp_rr(15, 9)
+        a.b_cond(LO, l_in)
+        for b in 0..nk
+            k := 4 * b
+            fadd_s32(mut a, k, k, k + 2)
+            fadd_s32(mut a, k + 1, k + 1, k + 3)
+            fadd_s32(mut a, k, k, k + 1)
+            a.vext(26, k, k, 8)
+            fadd_s32(mut a, k, k, 26)
+            # faddp s`k`, v`k`.2s; times `scale`, rounded to a single, stored as a double.
+            a.word(2117130240 + 33 * k)
+            a.fop_s("fmul", k, k, 31)
+            a.fcvt_ds(k, k)
+            a.str_d(k, 10, 8 * b)
+        a.alu_ri("add", 10, 10, 8 * nk)
+        a.alu_rr("add", 2, 1 + nk, 6)
+        a.alu_ri("sub", 8, 8, nk)
+        a.b(l_top)
+        a.bind(l_done)
+    a.b(l_end)

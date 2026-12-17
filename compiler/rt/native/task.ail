@@ -94,6 +94,9 @@ P_JOIN := 840
 # The workers running chunks of a region they joined (a bit each): a trap there restarts the
 # worker outside `spin_for_work`, which must give back its `P_SPIN` count (`on_trap`).
 P_JOINED := 848
+# `AIL_POOL=step` (conc.par.22): how long a worker and the caller of a region look for the next
+# region before they sleep, in nanoseconds; 0 when unset. 856, not 840: ail#2613 takes 840 and 848.
+P_STEP := 856
 # macOS: each worker's restart stack pointer (workers run on pthreads there).
 P_TOP := 1024
 # A thread parked for the collector publishes its stack pointer here, with
@@ -106,9 +109,10 @@ P_REGS := 4096
 # between; each holds 24 bytes per slot (ADR 0946: the layout fits 64 workers).
 P_HELD := 12544
 POOL_SZ := 32768
-# Heap kind of a task record: every word may be a pointer, except an atomic
-# cell, which is `KIND_ATOMIC` (heap.ail). `KIND_ENV` is in heap.ail.
+# Heap kinds of the blocks tasks use: every word may be a pointer, except an
+# atomic cell, which is `KIND_ATOMIC` (heap.ail).
 KIND_TASK := 12
+KIND_ENV := 13
 
 T_STATE := 0
 T_ID := 8
@@ -128,6 +132,8 @@ T_PAR := 200
 T_BLK := 208
 T_KIDS := 216
 T_SIB := 224
+# `T_SIB` of a child `kids_prune` took off its parent's list (not an address).
+SIB_GONE := 1
 # The race detector's id for the task (race.ail); 0 when it is off.
 T_RACE := 232
 # While the task sleeps in `prog_wait`: the word it sleeps on (0 when it
@@ -237,6 +243,8 @@ fn pool() int
     if q < 0
         fail(1, 0, 0)
     store64(q + P_TARGET, cores())
+    if os_env_get("AIL_POOL") == "step"
+        store64(q + P_STEP, STEP_NS)
     if os_env_get("AIL_PAR_LOG") != ""
         store64(q + P_LOG, 1)
     store64(q + P_PCORES, perf_cores())
@@ -364,8 +372,10 @@ fn task_new(id int) int
 ## Take the finished children of `rec` off its `T_KIDS` list, with none of their own
 ## left (a finished child's list is pruned first), and give how many stay. Only the
 ## thread running `rec` adds to its list, and it calls this; a finished child adds to
-## its list no more. A `task_cancel` walking the list meanwhile still reaches every
-## child that stays: a child taken off keeps its `T_SIB`.
+## its list no more. A child taken off gets `T_SIB` 1 (`SIB_GONE`): a `task_cancel`
+## walking the list meanwhile that reaches it starts again from `T_KIDS`, so it still
+## reaches every child that stays. Its old link would keep the siblings started before
+## it alive, and through theirs every task the parent ever started.
 fn kids_prune(rec int) int
     mut kept := 0
     mut last := 0
@@ -384,6 +394,8 @@ fn kids_prune(rec int) int
                 atomic_store(last + T_SIB, kid)
             last = kid
             kept += 1
+        else
+            atomic_store(kid + T_SIB, SIB_GONE)
         kid = next
     if last == 0
         atomic_store(rec + T_KIDS, 0)
@@ -673,12 +685,6 @@ fn finish_task(rec int, state int)
     if load64(rec + T_GRP) != 0
         chunk_end(rec, state)
         return
-    # Its arguments (the task's own copies, conc.task.1) are not read again. A finished task
-    # waits in its `TaskGroup` until `wait_all`, which for a server's accept loop is never:
-    # the record must not keep them alive (#2428).
-    for i in 0..14
-        task_wb(rec + T_ARGS + 8 * i)
-        store64(rec + T_ARGS + 8 * i, 0)
     atomic_xchg(rec + T_STATE, state)
     # Nothing waits for a region's runner: its end needs no wake (a system call a runner, conc.par.22).
     if load64(rec + T_ID) != PAR_RUNNER
@@ -1439,6 +1445,9 @@ fn chunk_end(rec int, state int)
 SPIN_CALLER_NS := 100000
 SPIN_NS := 1500000
 SPIN_AFTER_NS := 2000000
+## With `AIL_POOL=step`: both looks last this long, and a worker looks within it of the end of a
+## region, so the workers stay awake through the serial gaps between the regions of a step.
+STEP_NS := 3000000
 
 ## A worker with nothing to do: if a region ended a moment ago, or one is still running
 ## (the worker ran one of its chunks), look at the queue for `SPIN_NS` before sleeping; it
@@ -1454,8 +1463,10 @@ fn spin_for_work(p int, idx int) bool
     if idx + 1 >= load64(p + P_TARGET)
         return false
     mut t0 := time_mono_ns()
-    if t0 - last > SPIN_AFTER_NS and not busy
+    step := load64(p + P_STEP)
+    if t0 - last > (if step > 0 then step else SPIN_AFTER_NS) and not busy
         return false
+    lim := if step > 0 then step else SPIN_NS
     mut i := 0
     atomic_add(p + P_SPIN, 1)
     is_e := load64(p + P_EMASK).shr(idx).bit_and(1) != 0
@@ -1476,9 +1487,13 @@ fn spin_for_work(p int, idx int) bool
         # A spin-wait hint: on a core with two threads the looker leaves the other its share.
         cpu_pause()
         i += 1
-        if i % 256 == 0 and time_mono_ns() - t0 > SPIN_NS
-            atomic_add(p + P_SPIN, -1)
-            return false
+        if i % 256 == 0
+            if time_mono_ns() - t0 > lim
+                atomic_add(p + P_SPIN, -1)
+                return false
+            # A long look gives its core to any thread waiting to run on it.
+            if step > 0
+                yield_cpu()
     # It saw a task: it stays counted until it takes the lock (`worker_main`).
     true
 
@@ -1540,13 +1555,15 @@ fn par_wait(grp int) bool
     if atomic_load(g_fin(grp)) == 0
         if k < 0
             t0 := time_mono_ns()
+            step := load64(p + P_STEP)
             mut i := 0
             while atomic_load(g_fin(grp)) == 0
                 if atomic_load(global(GC_REQ)) != 0
                     gc_park()
                 cpu_pause()
                 i += 1
-                if i % 256 == 0 and time_mono_ns() - t0 > SPIN_CALLER_NS
+                if i % 256 == 0
+                    and time_mono_ns() - t0 > (if step > 0 then step else SPIN_CALLER_NS)
                     break
         if atomic_load(g_fin(grp)) == 0
             if k >= 0
@@ -2414,25 +2431,22 @@ fn mutex_unlock(m int, v int) int
     0
 
 ## A group record: the task count, whether `wait_all` reported, the tasks,
-## whether it was cancelled, its owner (`G_OWNER`), whether its tasks return
-## nothing (`G_UNIT`), the room in its task block, and the count at which
-## `group_prune` next runs.
-fn group_new() int
-    alloc(64, KIND_ENV)
-
-## `TaskGroup()`: a group of tasks that return nothing (conc.task.8).
-fn group_new_unit() int
-    g := group_new()
-    store64(g + G_UNIT, 1)
+## whether it was cancelled, its owner (`G_OWNER`), whether its tasks give
+## no results (`G_UNIT`), the room in its task array (`G_CAP`) and the count
+## at which finished tasks are taken out (`G_PRUNE`). `unit` is 1 for a
+## `TaskGroup()`, 0 for a `TaskGroup[T]`.
+fn group_new(unit int) int
+    g := alloc(64, KIND_ENV)
+    store64(g + G_UNIT, unit)
+    store64(g + G_PRUNE, 64)
     g
-
-G_UNIT := 40
-G_CAP := 48
-G_PRUNE := 56
 
 ## Who waits for a group's tasks (conc.task.10, ADR 0996): 0 the block that made
 ## it, 1 the `unique` struct whose field holds it, 2 nobody any more (released).
 G_OWNER := 32
+G_UNIT := 40
+G_CAP := 48
+G_PRUNE := 56
 
 ## The group became a field of a `unique` struct: the struct's release waits
 ## for its tasks, not the block that made the group.
@@ -2453,46 +2467,46 @@ fn group_add(g int, rec int)
         return
     mut n := load64(g)
     if load64(g + G_UNIT) != 0 and n >= load64(g + G_PRUNE)
-        n = group_prune(g)
-        store64(g + G_PRUNE, 2 * n + 64)
-    if n >= load64(g + G_CAP)
-        # Doubling, so adding n tasks copies O(n) words.
+        n = group_prune(g, n)
+    cap := load64(g + G_CAP)
+    if n == cap
+        # The array doubles, so a group of n tasks copies O(n) words in all.
+        ncap := if cap == 0 then 8 else 2 * cap
         arr := load64(g + 16)
-        cap := if n < 8 then 8 else 2 * n
-        bigger := alloc(8 * cap, KIND_ENV)
+        bigger := alloc(8 * ncap, KIND_ENV)
         for i in 0..n
             store64(bigger + 8 * i, load64(arr + 8 * i))
         task_wb(g + 16)
         store64(g + 16, bigger)
-        store64(g + G_CAP, cap)
+        store64(g + G_CAP, ncap)
     store64(load64(g + 16) + 8 * n, rec)
     store64(g, n + 1)
     if load64(g + 24) != 0
         task_cancel(rec)
 
-## Take the tasks of `TaskGroup()` `g` that finished without a trap out of it: `wait_all`
-## has nothing to report of them, so a group that is never waited (a server's accept loop)
-## keeps only the tasks still running. Gives how many stay. Not with the race detector on,
-## which joins each task at the wait (race.ail).
-fn group_prune(g int) int
-    n := load64(g)
-    if load64(global(RACE)) != 0
-        return n
+## Take the tasks of the `TaskGroup()` `g` (its first `n`) that ended without
+## a trap or an error out of it, and give the new count. They have nothing
+## left for `wait_all` or the block's end to report, and a group that a server
+## adds each connection to would otherwise keep every finished task and its
+## arguments alive until the group ends (conc.task.8). The tasks left keep
+## their order, so the first failure in add order is still the one reported.
+## Done again once the count has doubled, so the work is O(1) a task.
+fn group_prune(g int, n int) int
     arr := load64(g + 16)
-    mut k := 0
+    mut j := 0
     for i in 0..n
-        rec := load64(arr + 8 * i)
-        if atomic_load(rec + T_STATE) == 2
-            continue
-        if k != i
-            task_wb(arr + 8 * k)
-            store64(arr + 8 * k, rec)
-        k += 1
-    for i in k..n
+        r := load64(arr + 8 * i)
+        if atomic_load(r + T_STATE) != 2
+            if j != i
+                task_wb(arr + 8 * j)
+                store64(arr + 8 * j, r)
+            j += 1
+    for i in j..n
         task_wb(arr + 8 * i)
         store64(arr + 8 * i, 0)
-    store64(g, k)
-    k
+    store64(g, j)
+    store64(g + G_PRUNE, 2 * j + 64)
+    j
 
 ## `g.wait_all()` on a `TaskGroup[T]`: how many results there are to collect
 ## after `group_wait`: none when a task trapped or failed.
@@ -2691,7 +2705,11 @@ fn task_cancel(rec int)
     mut kid := atomic_load(rec + T_KIDS)
     while kid != 0
         task_cancel(kid)
-        kid = load64(kid + T_SIB)
+        kid = atomic_load(kid + T_SIB)
+        if kid == SIB_GONE
+            # Taken off by `kids_prune` while this walk stood on it: start again.
+            # The tasks already cancelled are cancelled again, which changes nothing.
+            kid = atomic_load(rec + T_KIDS)
 
 ## The running task is about to sleep in `prog_wait` while the word at `a`
 ## holds `v` (`a` 0: it has woken), so the deadlock check can tell a task the
