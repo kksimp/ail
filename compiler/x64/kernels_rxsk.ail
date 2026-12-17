@@ -1,0 +1,184 @@
+## `rt.vec_rq8xk` and `rt.vec_rq8xka` (type.bytes.69, `rows_iq4_xs_k`; definition `rxsk_def` in
+## compiler/rt/native/rows_xsk.ail, words of `blk` there): two rows a pass, so every activation load feeds both rows, then
+## the last row, if any, on its own. Per block `k` of a super-block the two rows' 32 weights are looked up
+## (`kvalues_iq4nl` by `vpshufb`) into the frame at `RXSK_W` and their `ls - 32` made in rax and rbx (`rxsk_scale`); the
+## rows' `sumi` (ymm8 to ymm11, `8 + 2 r + c`) are exact integers and once a super-block
+## `acc = acc + sx * (d * sumi)` runs in the rows' doubles at r11 (`rxsk_fold_mem`), which start at 0.0.
+## With AVX-VNNI the weights are biased by 128 and `vpdpbusd` from the lanes started at `-128 * sum(x)` (`rq80_neg`)
+## gives each block's exact `v` (ymm0 to ymm3), `vpmulld` by the scale adds it to `sumi`. The AVX2 form keeps the
+## activations as bytes: the scratch holds `|x|` (`vpabsb`, 128 for -128 as an unsigned byte) and `vpsignb` puts `x`'s
+## sign on the weight (never -128, so exact), so `vpmaddubsw` of `|x|` by it is `w * x` in pairs (at most
+## 2 * 128 * 127 in size, a word) and `vpmaddwd` by the scale's words adds `(ls - 32) * w * x` to `sumi` (at most
+## 64 * 2 * 32 * 32,512 in size over a super-block). Half the activation bytes of `vpmaddwd` on words (`rq80_wide`), read
+## once for two rows: the AVX2 prompt was bound by them.
+## Registers: ymm4, ymm7, ymm12 and ymm15 the constants of `rq80_consts`; ymm5 and ymm6 the rows' broadcast weights,
+## ymm13 the activations, ymm14 `|x|` or the scale; ymm2 and ymm3 the AVX2 scale words. rdi the first row, r10 and rcx
+## the two rows' super-block, rsi the activations, rdx `sx`, r9 the scratch, r11 the rows' doubles, r8 the rows left.
+use codegen
+
+## The frame (`RQ80_FRAME`): the two rows' weights, their scales (8 bytes each), the bytes of a row.
+RXSK_W := 96
+RXSK_S := 160
+RXSK_RB := 176
+
+## `vec_rq8xk` for `tw` lanes (`l`, `nch` as `rq80_body`); ends in `ret`.
+fn rxsk_body(mut a Asm, a2 bool, l int, nch int, tw int)
+    if a2
+        rxsk_abs(mut a, tw)
+    else
+        rq80_neg(mut a, l, nch, tw)
+    a.mov_rm(R8, at(RDI, 16))
+    a.mov_rm(R11, at(RDI, 48))
+    a.mov_rm(RAX, at(RDI, 64))
+    a.mov_mr(at(RSP, RXSK_RB), RAX)
+    a.mov_rm(RDI, at(RDI, 0))
+    pair := a.label()
+    one := a.label()
+    done := a.label()
+    a.bind(pair)
+    a.alu_ri("cmp", R8, 2)
+    a.jcc(CC_L, one)
+    rxsk_rows(mut a, a2, l, nch, tw, 2)
+    a.alu_ri("sub", R8, 2)
+    a.jmp(pair)
+    a.bind(one)
+    a.alu_ri("cmp", R8, 0)
+    a.jcc(CC_E, done)
+    rxsk_rows(mut a, a2, l, nch, tw, 1)
+    a.bind(done)
+    a.mov_rm(RBX, at(RSP, 80))
+    a.alu_ri("add", RSP, RQ80_FRAME)
+    a.vzeroupper()
+    a.ret()
+
+## `|x|` of every block's `32 * tw` activation bytes into the scratch, in the same layout; rdi = blk.
+fn rxsk_abs(mut a Asm, tw int)
+    a.mov_rm(RSI, at(RDI, 24))
+    a.mov_rm(R9, at(RDI, 88))
+    a.mov_rm(RAX, at(RSP, 32))
+    top := a.label()
+    a.bind(top)
+    for j in 0..tw
+        a.vint_rm(1, 2, 28, 0, 0, at(RSI, 32 * j))
+        a.vmovdqu_mr(1, at(R9, 32 * j), 0)
+    a.alu_ri("add", RSI, 32 * tw)
+    a.alu_ri("add", R9, 32 * tw)
+    a.alu_ri("sub", RAX, 1)
+    a.jcc(CC_NE, top)
+
+## `nr` rows (1 or 2) from rdi into their doubles at r11; rdi and r11 move past them.
+fn rxsk_rows(mut a Asm, a2 bool, l int, nch int, tw int, nr int)
+    a.mov_rm(RAX, at(RSP, 48))
+    a.mov_rm(RSI, at(RAX, 24))
+    a.mov_rm(RDX, at(RAX, 32))
+    a.mov_rm(R9, at(RAX, 88))
+    a.mov_rm(RAX, at(RSP, 32))
+    a.mov_mr(at(RSP, 40), RAX)
+    a.mov_rr(R10, RDI)
+    a.mov_rr(RCX, RDI)
+    a.alu_rm("add", RCX, at(RSP, RXSK_RB))
+    a.vpxor(1, 6, 6, 6)
+    for i in 0..nr * tw / 4
+        a.vmovdqu_mr(1, at(R11, 32 * i), 6)
+    top := a.label()
+    a.bind(top)
+    a.prefetch(at(R10, 2048), 1)
+    if nr == 2
+        a.prefetch(at(RCX, 2048), 1)
+    for r in 0..nr
+        for c in 0..nch
+            a.vpxor(l, 8 + 2 * r + c, 8 + 2 * r + c, 8 + 2 * r + c)
+    for k in 0..8
+        rxsk_block(mut a, a2, l, nch, tw, nr, k)
+    for r in 0..nr
+        rxsk_fold_mem(mut a, l, tw, r)
+    a.alu_ri("add", R10, 136)
+    a.alu_ri("add", RCX, 136)
+    a.alu_ri("add", RDX, 8 * tw)
+    a.alu_mi("sub", at(RSP, 40), 8)
+    a.jcc(CC_NE, top)
+    for r in 0..nr
+        a.alu_rm("add", RDI, at(RSP, RXSK_RB))
+    a.alu_ri("add", R11, nr * 8 * tw)
+
+## Block `k` of the `nr` rows' super-blocks (r10, rcx) into their `sumi`; rsi and r9 move to the next block.
+fn rxsk_block(mut a Asm, a2 bool, l int, nch int, tw int, nr int, k int)
+    for r in 0..nr
+        base := if r == 0 then R10 else RCX
+        a.vbroadcasti128_rm(2, at(base, 8 + 16 * k))
+        a.vpsrlvd256(2, 2, 7)
+        a.vint_rr(1, 1, 219, 2, 2, 4)
+        a.vint_rr(1, 2, 0, 2, 12, 2)
+        if not a2
+            a.vpxor(1, 2, 2, 15)
+        a.vmovdqu_mr(1, at(RSP, RXSK_W + 32 * r), 2)
+        rxsk_scale(mut a, base, k)
+        if a2
+            # The scale as both words of a doubleword.
+            a.alu_ri("and", RAX, 65535)
+            a.imul_rri(RAX, RAX, 65537)
+        a.mov_mr(at(RSP, RXSK_S + 8 * r), RAX)
+    if a2
+        for r in 0..nr
+            a.vpbroadcastd_m(l, 2 + r, at(RSP, RXSK_S + 8 * r))
+        for m in 0..8
+            for r in 0..nr
+                a.vpbroadcastd_m(l, 5 + r, at(RSP, RXSK_W + 32 * r + 4 * m))
+            for c in 0..nch
+                a.vmovdqu_rm(l, 13, rq80_x(RSI, m, tw, c))
+                a.vmovdqu_rm(l, 14, rq80_x(R9, m, tw, c))
+                for r in 0..nr
+                    a.vint_rr(l, 2, 8, 0, 5 + r, 13)
+                    a.vpmaddubsw(l, 0, 14, 0)
+                    a.vpmaddwd(l, 0, 0, 2 + r)
+                    a.vpaddd(l, 8 + 2 * r + c, 8 + 2 * r + c, 0)
+        a.alu_ri("add", RSI, 32 * tw)
+        a.alu_ri("add", R9, 32 * tw)
+        return
+    for r in 0..nr
+        for c in 0..nch
+            a.vmovdqu_rm(l, 2 * r + c, at(R9, 32 * c))
+    for m in 0..8
+        for r in 0..nr
+            a.vpbroadcastd_m(l, 5 + r, at(RSP, RXSK_W + 32 * r + 4 * m))
+        for c in 0..nch
+            a.vmovdqu_rm(l, 13, rq80_x(RSI, m, tw, c))
+            for r in 0..nr
+                a.vpdpbusd(l, 2 * r + c, 5 + r, 13)
+    for r in 0..nr
+        a.vpbroadcastd_m(l, 14, at(RSP, RXSK_S + 8 * r))
+        for c in 0..nch
+            a.vpmulld(l, 2 * r + c, 2 * r + c, 14)
+            a.vpaddd(l, 8 + 2 * r + c, 8 + 2 * r + c, 2 * r + c)
+    a.alu_ri("add", RSI, 32 * tw)
+    a.alu_ri("add", R9, 4 * tw)
+
+## `ls - 32` of block `k` of the super-block at `base` into rax (`rxsk_ls`: the low 4 bits of byte `4 + k / 2`, the high 2
+## of byte `2 + k / 4`), as `rq80_block`; uses rbx.
+fn rxsk_scale(mut a Asm, base int, k int)
+    a.movzx8_rm(RAX, at(base, 4 + k / 2))
+    if k % 2 == 1
+        a.shift_ri("shr", RAX, 4)
+    a.alu_ri("and", RAX, 15)
+    a.movzx8_rm(RBX, at(base, 2 + k / 4))
+    if k % 4 > 0
+        a.shift_ri("shr", RBX, 2 * (k % 4))
+    a.alu_ri("and", RBX, 3)
+    a.shift_ri("shl", RBX, 4)
+    a.alu_rr("add", RAX, RBX)
+    a.alu_ri("sub", RAX, 32)
+
+## Row `r`'s `acc = acc + sx * (d * sumi)` for the `tw` tokens, four a ymm of doubles, `acc` at r11 + `8 * tw * r`.
+fn rxsk_fold_mem(mut a Asm, l int, tw int, r int)
+    rq4k_half(mut a, 5, at(if r == 0 then R10 else RCX, 0))
+    for q in 0..tw / 4
+        s := 8 + 2 * r + q / 2
+        if l == 0 or q % 2 == 0
+            a.vcvtdq2pd_y(6, s)
+        else
+            a.vextracti128_i(6, s, 1)
+            a.vcvtdq2pd_y(6, 6)
+        a.vpd256_rrr("fmul", 6, 5, 6)
+        a.vpd256_rrm("fmul", 6, 6, at(RDX, 32 * q))
+        a.vpd256_rrm("fadd", 6, 6, at(R11, 8 * tw * r + 32 * q))
+        a.vmovupd_mr(at(R11, 8 * tw * r + 32 * q), 6)
