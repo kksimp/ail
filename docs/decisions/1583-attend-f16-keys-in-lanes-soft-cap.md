@@ -44,3 +44,27 @@ the exact `float` path (11.5% of a Gemma 2 2B prompt on cloud x86).
 - tests/native/run/att32.ail checks capped and uncapped cases; x86-64, x86-64 with `AIL_VNNI=0` and ARM64 under qemu
   give the same digest.
 - Callers add `, 0.0` for no cap.
+
+## Amendment 2026-12-13: a window (`win`) and `attend_q8_0`
+
+Both on the same kernel, so the signature changes once with the cap:
+
+- `win`, after `grp`: a row reaches positions from `n0 + r / grp - win` (at least 0); 0 is no window. Sliding-window
+  layers (Gemma 2 and 3, Mistral's, gpt-oss's) used to take the per-block `float` path, which scores every position
+  and then masks those before the window (at 19,000 positions and a window of 512, about 37 times the keys a row
+  needs). The kernel starts at the first block row 0 reaches, a row's softmax and outputs skip a block wholly below its
+  window, and the scores below it are minus infinity, as those past the count are.
+- `out.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap)`: the same over an 8-bit
+  cache in Q8_0 blocks (type.bytes.57), keys and values position by position. Only the widening differs: a block's
+  numbers become singles as `d * w` (exact), then the kernel runs on as for `attend_f16` (`blk[168]` names the form).
+  ail-llm's 8-bit cache ran `scores_q8_0` and `mix_q8_0` (a call 16 positions, `float` arithmetic, allocations each
+  call), 3 to 4 times slower than its half-precision cache in prompts; with this, at 4,519 positions on cloud x86-64
+  (4 threads, 1.5B), prompt 19 to 68 tokens/s and decode 10.3 to 16.2 (llama.cpp's q8_0 cache: 30.3 and 13.9).
+
+Rejected: slicing the block lists in the caller for a window (it rarely starts on a block of 16); integer dots of a
+query rounded to Q8_0 for `attend_q8_0` (llama.cpp's form: a second rounding and a second scoring path); separate
+kernels (the widening and one mask are the only differences).
+
+- tests/native/run/att32.ail draws a window in half its cases; tests/native/run/att32q8.ail checks `attend_q8_0` the
+  same way (capped, windowed, tiles against tokens).
+
