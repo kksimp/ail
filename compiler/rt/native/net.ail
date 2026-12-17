@@ -406,6 +406,23 @@ fn net_add(fd int, kind int, peer str, addr str) int
     unlock(lk)
     n
 
+## Take the closed socket object `o` out of the table, so its buffers and TLS
+## state go with the next collection: a server that a million connections
+## have passed through keeps a word for each, not the connection. Its handle
+## is not reused, so a stale `Conn` still fails with kind `closed` (std.net.12).
+fn net_untab(o int)
+    t := load64(global(NET_TAB))
+    h := load64(o + NET_HANDLE)
+    if t == 0 or h < 1
+        return
+    lk := load64(load64(t + 16))
+    lock(lk)
+    if h < load64(t)
+        at := load64(t + 16) + 8 * h
+        if load64(at) == o
+            store_wb_put(at, 0)
+    unlock(lk)
+
 ## The socket object of a handle, or 0 when it is closed or not a handle.
 fn net_obj(h int) int
     t := load64(global(NET_TAB))
@@ -845,6 +862,7 @@ fn net_close(h int)
         ep := load64(o + NET_POLLER)
         if ep > 0 and atomic_cas(o + NET_POLLER, ep, -1) == ep
             rdy_close(ep)
+        net_untab(o)
 
 ## Wait, up to about 200 ms, until no task is parked on `fd` (`park_fd_waited`): each was
 ## woken by its shutdown and resumes on its own worker.

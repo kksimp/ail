@@ -1,0 +1,137 @@
+## X25519's field product and square on five 51-bit limbs as kernels (#2428): `rt.x5_mul(o, a, b)` and
+## `rt.x5_sq(o, a)` of compiler/rt/native/tls_x25519_51.ail, whose AIL bodies are the reference. Each of the
+## 25 (15) products is one `mul`; its low 51 bits are summed into the limb and `shrd` by 51 gives the part
+## for the next limb, so no sum needs a carry. The ten sums go to the stack, then the fold and carries of
+## the reference. Straight-line code with no data-dependent branches or addresses.
+## rdi = o, rsi = a, rdx = b (moved to rcx: `mul` writes rdx); r13 = 2^51 - 1, r12 a scratch, rbx and rbp
+## the running sums; rbx, rbp and r12..r15 (numbered 12..15 below) are saved.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_x5_kernel(name str) bool
+    name == "rt.x5_mul" or name == "rt.x5_sq"
+
+## An operand: a register (0 or more), or the word at byte `-v - 1` from `base`.
+fn x5_get(mut a Asm, dst int, v int, base int)
+    if v >= 0
+        a.mov_rr(dst, v)
+    else
+        a.mov_rm(dst, at(base, -v - 1))
+
+## Add the product x * y to the running sums (or start them).
+fn x5_term(mut a Asm, first bool, x int, y int, ybase int)
+    x5_get(mut a, RAX, x, RSI)
+    if y >= 0
+        a.mul1(y)
+    else
+        a.mov_rm(12, at(ybase, -y - 1))
+        a.mul1(12)
+    if first
+        a.mov_rr(RBX, RAX)
+        a.alu_rr("and", RBX, 13)
+        a.shrd(RAX, RDX, 51)
+        a.mov_rr(RBP, RAX)
+    else
+        a.mov_rr(12, RAX)
+        a.alu_rr("and", 12, 13)
+        a.alu_rr("add", RBX, 12)
+        a.shrd(RAX, RDX, 51)
+        a.alu_rr("add", RBP, RAX)
+
+## r = r >> 51 added to `to`, r = r's low 51 bits (`mul19`: the carry times 19).
+fn x5_carry(mut a Asm, r int, to int, mul19 bool)
+    a.mov_rr(RAX, r)
+    a.shift_ri("shr", RAX, 51)
+    if mul19
+        a.imul_rri(RAX, RAX, 19)
+    a.alu_rr("add", to, RAX)
+    a.alu_rr("and", r, 13)
+
+pub fn gen_x5_kernel(mut a Asm, name str)
+    sq := name == "rt.x5_sq"
+    a.push(RBX)
+    a.push(RBP)
+    a.push(12)
+    a.push(13)
+    a.push(14)
+    a.push(15)
+    a.push(RDI)
+    a.alu_ri("sub", RSP, 80)
+    a.mov_ri(13, 2251799813685247)
+    mut terms := List[List[int]]()
+    mut ybase := RCX
+    if sq
+        # d0..d3 = 2 a0..2 a3 in r8..r11, 19 a3 in r14, 19 a4 in r15.
+        for i in 0..4
+            a.mov_rm(8 + i, at(RSI, 8 * i))
+            a.alu_rr("add", 8 + i, 8 + i)
+        a.mov_rm(14, at(RSI, 24))
+        a.imul_rri(14, 14, 19)
+        a.mov_rm(15, at(RSI, 32))
+        a.imul_rri(15, 15, 19)
+        ybase = RSI
+        terms = [
+            [-1, -1, 9, 15, 10, 14],
+            [8, -9, 10, 15, -25, 14],
+            [8, -17, -9, -9, 11, 15],
+            [8, -25, 9, -17, -33, 15],
+            [8, -33, 9, -25, -17, -17],
+        ]
+    else
+        a.mov_rr(RCX, RDX)
+        # 19 b1..19 b4 in r8..r11.
+        for j in 1..5
+            a.mov_rm(7 + j, at(RCX, 8 * j))
+            a.imul_rri(7 + j, 7 + j, 19)
+        for k in 0..5
+            mut row := List[int]()
+            for i in 0..5
+                row.push(-(8 * i) - 1)
+                row.push(if i <= k then -(8 * (k - i)) - 1 else 7 + (k - i + 5))
+            terms.push(row)
+    for k in 0..5
+        row := terms[k]
+        mut t := 0
+        while t < row.len()
+            x5_term(mut a, t == 0, row[t], row[t + 1], ybase)
+            t += 2
+        a.mov_mr(at(RSP, 16 * k), RBX)
+        a.mov_mr(at(RSP, 16 * k + 8), RBP)
+    # The fold: r0 = l0 + 19 (h4 mod 2^51), r1 = l1 + h0 + 19 (h4 >> 51), rk = lk + h(k-1); in r8..r11, r14.
+    a.mov_rm(8, at(RSP, 0))
+    a.mov_rm(9, at(RSP, 16))
+    a.mov_rm(10, at(RSP, 32))
+    a.mov_rm(11, at(RSP, 48))
+    a.mov_rm(14, at(RSP, 64))
+    a.mov_rm(RAX, at(RSP, 72))
+    a.mov_rr(RDX, RAX)
+    a.alu_rr("and", RDX, 13)
+    a.imul_rri(RDX, RDX, 19)
+    a.alu_rr("add", 8, RDX)
+    a.shift_ri("shr", RAX, 51)
+    a.imul_rri(RAX, RAX, 19)
+    a.alu_rr("add", 9, RAX)
+    a.alu_rm("add", 9, at(RSP, 8))
+    a.alu_rm("add", 10, at(RSP, 24))
+    a.alu_rm("add", 11, at(RSP, 40))
+    a.alu_rm("add", 14, at(RSP, 56))
+    x5_carry(mut a, 8, 9, false)
+    x5_carry(mut a, 9, 10, false)
+    x5_carry(mut a, 10, 11, false)
+    x5_carry(mut a, 11, 14, false)
+    x5_carry(mut a, 14, 8, true)
+    x5_carry(mut a, 8, 9, false)
+    a.alu_ri("add", RSP, 80)
+    a.pop(RDI)
+    a.mov_mr(at(RDI, 0), 8)
+    a.mov_mr(at(RDI, 8), 9)
+    a.mov_mr(at(RDI, 16), 10)
+    a.mov_mr(at(RDI, 24), 11)
+    a.mov_mr(at(RDI, 32), 14)
+    a.pop(15)
+    a.pop(14)
+    a.pop(13)
+    a.pop(12)
+    a.pop(RBP)
+    a.pop(RBX)
+    a.ret()
