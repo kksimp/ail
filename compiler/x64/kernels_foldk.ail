@@ -11,15 +11,18 @@
 use codegen
 
 pub fn is_foldk_kernel(name str) bool
-    name == "rt.vec_fold_q4kk" or name == "rt.vec_fold_q6kk"
+    name == "rt.vec_fold_q4kk" or name == "rt.vec_fold_q5kk" or name == "rt.vec_fold_q6kk"
 
 pub fn gen_foldk_kernel(mut a Asm, name str)
     if name == "rt.vec_fold_q6kk"
         fold_q6kk(mut a)
+    elif name == "rt.vec_fold_q5kk"
+        fold_q4kk(mut a, 176)
     else
-        fold_q4kk(mut a)
+        fold_q4kk(mut a, 144)
 
-fn fold_q4kk(mut a Asm)
+## `sbytes` the bytes of a super-block: 144 for Q4_K, 176 for Q5_K (`rt.vec_fold_q5kk`, rt/native/rows_q5kk.ail).
+fn fold_q4kk(mut a Asm, sbytes int)
     a.mov_ri(RAX, 4843621399236968448)
     a.vmovq_xr(15, RAX)
     a.vpbroadcastq(15, 15)
@@ -58,7 +61,7 @@ fn fold_q4kk(mut a Asm)
     a.bind(endsb)
     a.alu_rm("add", RSI, at(RDI, 24))
     a.alu_rm("add", R8, at(RDI, 88))
-    a.alu_ri("add", RCX, 144)
+    a.alu_ri("add", RCX, sbytes)
     a.alu_ri("sub", RDX, 1)
     a.jcc(CC_NE, sb)
     a.mov_rm(RAX, at(RDI, 80))
