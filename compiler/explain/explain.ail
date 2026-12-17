@@ -20,6 +20,11 @@ TEXT_CHARS := 380
 ## Longest example printed in the text form (explain.cover.4).
 EXAMPLE_LINES := 4
 
+## The text form stops a plain example's lines where the entry would pass this many characters; its
+## first line is always printed (explain.cover.4, ADR 1588). The mean then stays under 400 as rules are
+## added, with no example trimmed by hand.
+ENTRY_CHARS := 450
+
 struct Chapter
     name str
     text str
@@ -474,9 +479,13 @@ fn to_text(e Explanation) str
         s = cat(s, "\n{labels[k]}:\n")
         keep := if k == 0 then EXAMPLE_LINES else 1000000000
         ls := code.lines()
+        mut shown := 0
         for l in ls.take(keep)
+            if k == 0 and shown > 0 and clen(s) + clen(l) + 3 > ENTRY_CHARS
+                break
             s = cat(s, "  {l}\n")
-        if ls.len() > keep
+            shown += 1
+        if ls.len() > shown
             s = "{s}  ...\n"
     s
 
