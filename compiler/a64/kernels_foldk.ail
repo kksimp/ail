@@ -9,7 +9,7 @@
 use codegen
 
 pub fn is_foldk_kernel(name str) bool
-    name == "rt.vec_fold_q4kk" or name == "rt.vec_fold_q6kk"
+    name == "rt.vec_fold_q4kk" or name == "rt.vec_fold_q5kk" or name == "rt.vec_fold_q6kk"
 
 ## `scvtf vd.2d, vn.2d`, `ldr h<t>, [x<n>, #off]` and `fcvt d<d>, h<n>`.
 fn fk_scvtf(mut a Asm, d int, n int)
@@ -24,10 +24,13 @@ fn fk_fcvt_dh(mut a Asm, d int, n int)
 pub fn gen_foldk_kernel(mut a Asm, name str)
     if name == "rt.vec_fold_q6kk"
         fold_q6kk(mut a)
+    elif name == "rt.vec_fold_q5kk"
+        fold_q4kk(mut a, 176)
     else
-        fold_q4kk(mut a)
+        fold_q4kk(mut a, 144)
 
-fn fold_q4kk(mut a Asm)
+## `sbytes` the bytes of a super-block: 144 for Q4_K, 176 for Q5_K (`rt.vec_fold_q5kk`, rt/native/rows_q5kk.ail).
+fn fold_q4kk(mut a Asm, sbytes int)
     row := a.label()
     sb := a.label()
     endsb := a.label()
@@ -68,7 +71,7 @@ fn fold_q4kk(mut a Asm)
     a.bind(endsb)
     a.alu_rr("add", 1, 1, 9)
     a.alu_rr("add", 2, 2, 11)
-    a.alu_ri("add", 5, 5, 144)
+    a.alu_ri("add", 5, 5, sbytes)
     a.alu_ri("sub", 7, 7, 1)
     a.cbnz(7, sb)
     a.ldr(8, 0, 80)
