@@ -17,6 +17,9 @@ fn Lower.lower_bytes_for(
 ) bool
     if mutable or l.ty != Ty.Bytes or opt_off("bytewalk")
         return false
+    if self.bytes_count(var, l, body)
+        self.scopes.pop()
+        return true
     n := self.op("len", [l.id], Ty.Int)
     base := self.op("add", [self.rawop("str_addr", [l.id], Ty.Int), self.konst(16, Ty.Int)], Ty.Int)
     self.nvars += 1
@@ -49,3 +52,79 @@ fn Lower.lower_bytes_for(
     self.cur = exit
     self.scopes.pop()
     true
+
+## `for x in bs` whose body is only `if x == K` (or `K == x`) around `n += 1`,
+## `K` a literal 0 to 255 and `n` a local `int`: `n += rt.bytes_count_eq(bs, K)`
+## in place of the loop, eight bytes a step. The add is the source's own
+## `+=` (a hidden name holds the count), so it checks as written.
+fn Lower.bytes_count(mut self, var str, l Val, body List[ast.Stmt]) bool
+    if body.len() != 1
+        return false
+    test := match body[0]
+        Eval(e) => e
+        _ => return false
+    match test
+        If(branches, els, _, _) =>
+            if els != none or branches.len() != 1 or branches[0].body.len() != 1
+                return false
+            k := byte_literal_test(var, branches[0].cond) else return false
+            match branches[0].body[0]
+                Assign(target, op, value, apos) =>
+                    if op != ast.BinOp.Add or not is_int_one(value)
+                        return false
+                    n := match target
+                        Name(name, _) => name
+                        _ => return false
+                    if n == var
+                        return false
+                    key := self.lookup(n) else return false
+                    t := self.var_ty.get(key) else return false
+                    if t != Ty.Int
+                        return false
+                    cnt := self.call("rt.bytes_count_eq", [l.id, self.konst(k, Ty.Int)], Ty.Int)
+                    self.nvars += 1
+                    hidden := "#count{self.nvars}"
+                    self.declare(hidden, Ty.Int, cnt)
+                    add := ast.Stmt.Assign(
+                        target: ast.Expr.Name(n, apos),
+                        op: op,
+                        value: ast.Expr.Name(hidden, apos),
+                        pos: apos,
+                    )
+                    self.lower_block([add], false)
+                    return true
+                _ => return false
+        _ => return false
+
+## The byte `K` of a condition `x == K` or `K == x`, `K` a literal 0 to 255.
+fn byte_literal_test(var str, c ast.Cond) int?
+    v := match c
+        Test(e) => e
+        _ => return none
+    match v
+        Binary(op, lhs, rhs, _) =>
+            if op != ast.BinOp.Eq
+                return none
+            if is_name(lhs, var)
+                return byte_literal(rhs)
+            if is_name(rhs, var)
+                return byte_literal(lhs)
+            none
+        _ => none
+
+fn is_name(e ast.Expr, name str) bool
+    match e
+        Name(n, _) => n == name
+        _ => false
+
+fn byte_literal(e ast.Expr) int?
+    match e
+        Int(text, _) =>
+            k := text.to_int() else return none
+            if k >= 0 and k <= 255 then k else none
+        _ => none
+
+fn is_int_one(e ast.Expr) bool
+    match e
+        Int(text, _) => text == "1"
+        _ => false
