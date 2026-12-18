@@ -97,6 +97,8 @@ P_JOINED := 848
 # `AIL_POOL=step` (conc.par.22): how long a worker and the caller of a region look for the next
 # region before they sleep, in nanoseconds; 0 when unset. 856, not 840: ail#2613 takes 840 and 848.
 P_STEP := 856
+# Windows: the table of where the pool's threads run (`win_pin_table`, win_pin.ail), 0 for none.
+P_WPIN := 864
 # macOS: each worker's restart stack pointer (workers run on pthreads there).
 P_TOP := 1024
 # A thread parked for the collector publishes its stack pointer here, with
@@ -248,6 +250,10 @@ fn pool() int
     if os_env_get("AIL_PAR_LOG") != ""
         store64(q + P_LOG, 1)
     store64(q + P_PCORES, perf_cores())
+    if target() == 3
+        wp := win_pin_table()
+        store64(q + P_WPIN, wp)
+        win_pin_main(wp)
     if os_env_get("AIL_PAR_CLASSES") == "1"
         wt := sys_mmap(64 * SITE_TBL)
         if wt < 0
@@ -2762,6 +2768,7 @@ fn win_start_thread(p int, idx int)
         out_byte(10)
         err_end()
         fail(1, 0, 0)
+    win_pin_worker(load64(p + P_WPIN), h, idx)
     import_call("CloseHandle", h, 0, 0, 0)
 
 ## The start routine of a worker thread. Win64 hands it one argument in rcx,

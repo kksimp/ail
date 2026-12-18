@@ -1,0 +1,112 @@
+## Windows: where the pool's threads run (ail#2724). The scheduler puts several workers on the
+## two logical CPUs of one core (SMT siblings), which on a Ryzen 9 5900X made region-bound
+## products 1.2-1.6x slower than the same build under WSL2. Each worker is therefore bound to
+## one logical CPU of its own core, the first core left to the main thread (its ideal
+## processor), and a second worker on a core only once every core has one. Scheduling stays
+## the implementation's choice (conc.par.7): only the time changes. `AIL_POOL_PIN=0` turns it off.
+
+## The table's slots: slot 0 the main thread, slot `i + 1` worker `i`, each a `GROUP_AFFINITY`
+## (a 64-bit mask, then the 16-bit group, then 6 reserved bytes); a zero mask means no binding.
+WIN_PIN_SLOTS := 65
+## Where the cores go while the table is made: (group, mask, efficiency class) a core.
+WIN_PIN_CORES := 2048
+## `GetLogicalProcessorInformationEx`'s buffer and its length.
+WIN_PIN_BUF := 65536
+WIN_PIN_BUFSZ := 262144
+
+## The table of `WIN_PIN_SLOTS` slots for this machine, or 0 when nothing is to be bound (one
+## core, the call failed, or `AIL_POOL_PIN=0`). Made once, in `pool()`, before any worker.
+fn win_pin_table() int
+    if target() != 3 or os_env_get("AIL_POOL_PIN") == "0"
+        return 0
+    t := sys_mmap(WIN_PIN_BUF + WIN_PIN_BUFSZ + 8)
+    if t < 0
+        return 0
+    buf := t + WIN_PIN_BUF
+    store64(buf + WIN_PIN_BUFSZ, WIN_PIN_BUFSZ)
+    # RelationProcessorCore (0): one record a physical core.
+    if import_call("GetLogicalProcessorInformationEx", 0, buf, buf + WIN_PIN_BUFSZ, 0) == 0
+        return 0
+    len := load64(buf + WIN_PIN_BUFSZ).bit_and(4294967295)
+    # The process's own mask (group 0): a thread can be bound only inside it.
+    pm := t + 1600
+    store64(pm, 0)
+    store64(pm + 8, 0)
+    if import_call("GetProcessAffinityMask", -1, pm, pm + 8, 0) == 0
+        store64(pm, -1)
+    cores := t + WIN_PIN_CORES
+    mut n := 0
+    mut top := 0
+    mut off := 0
+    while off + 8 <= len and n < 1024
+        rec := buf + off
+        size := load64(rec + 4).bit_and(4294967295)
+        if size < 8
+            break
+        # PROCESSOR_RELATIONSHIP: flags at 8, efficiency class at 9, group count at 30, the
+        # groups' GROUP_AFFINITY records from 32. A core lies in one group.
+        if load64(rec).bit_and(4294967295) == 0 and size >= 48
+            eff := load8(rec + 9)
+            grp := load64(rec + 40).bit_and(65535)
+            mut mask := load64(rec + 32)
+            if grp == 0
+                mask = mask.bit_and(load64(pm))
+            if mask != 0
+                store64(cores + 24 * n, grp)
+                store64(cores + 24 * n + 8, mask)
+                store64(cores + 24 * n + 16, eff)
+                if eff > top
+                    top = eff
+                n += 1
+        off += size
+    if n < 2
+        return 0
+    # The fastest cores first (the highest efficiency class), each class in the system's order.
+    ord := t + WIN_PIN_CORES + 24 * 1024
+    mut k := 0
+    for pass in 0..2
+        for c in 0..n
+            e := load64(cores + 24 * c + 16)
+            if (pass == 0) == (e == top)
+                store64(ord + 8 * k, c)
+                k += 1
+    # Slot `s`: core `s % n` of that order, its `s / n`-th logical CPU (round the core's CPUs).
+    for s in 0..WIN_PIN_SLOTS
+        c := load64(ord + 8 * (s % n))
+        mask := load64(cores + 24 * c + 8)
+        store64(t + 16 * s, win_pin_bit(mask, s / n))
+        store64(t + 16 * s + 8, load64(cores + 24 * c))
+    t
+
+## The `k`-th set bit of `mask` (counted round its set bits), as a mask of that bit alone.
+fn win_pin_bit(mask int, k int) int
+    mut bits := 0
+    for i in 0..64
+        if mask.shr(i).bit_and(1) != 0
+            bits += 1
+    mut want := k % bits
+    for i in 0..64
+        if mask.shr(i).bit_and(1) != 0
+            if want == 0
+                return 1.shl(i)
+            want -= 1
+    0
+
+## The main thread: slot 0's CPU as its ideal processor, a hint the scheduler may overrule.
+fn win_pin_main(t int)
+    if t == 0
+        return
+    mask := load64(t)
+    mut bit := 0
+    while bit < 63 and mask.shr(bit).bit_and(1) == 0
+        bit += 1
+    # PROCESSOR_NUMBER: the 16-bit group, the 8-bit number, a reserved byte.
+    pn := t + 1616
+    store64(pn, load64(t + 8).bit_and(65535).bit_or(bit.shl(16)))
+    import_call("SetThreadIdealProcessorEx", -2, pn, 0, 0)
+
+## Worker `idx`'s thread `h`: bound to slot `idx + 1`'s logical CPU. Allocates nothing.
+fn win_pin_worker(t int, h int, idx int)
+    if t == 0 or idx + 1 >= WIN_PIN_SLOTS
+        return
+    import_call("SetThreadGroupAffinity", h, t + 16 * (idx + 1), 0, 0)
