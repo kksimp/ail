@@ -1,0 +1,195 @@
+## The I-quant run kernels on ARM64 (type.bytes.73 and .74, provisional ADR): `rt.vec_iqrun{2_xxs,2_xs,2_s,3_xxs,3_s,
+## 3_1s,3_1m}`, whose definition is `iqrun_def` in compiler/rt/native/rows_iqrun.ail (the words of the block are
+## described there). A call takes `blk[104]` runs of sixteen tokens straight from the lanes of `block_i8` (`blk[96]`):
+## a block's group of four columns is 64 bytes, the sixteen tokens' four bytes in order, so four `q` registers of four
+## tokens each meet the row's four weights by `sdot` by element (exact). One row at a time: for each super-block its
+## eight blocks are made once (`iq2_block` and `iq3_block` of kernels_iq2.ail and kernels_iq3.ail) into the tile at
+## `blk[88]` (v16, v17, v7 a block, 48 bytes), then every run meets the tile: each block's (or half block's) products
+## are added into the run's sixteen token sums (v28 to v31) times its `2s + 1` (`mla` by element of v7), so each lane
+## ends as one token's integer sum. Each run's sums are folded into the row's doubles out, which start at 0.0, as the
+## one-token kernels fold, in super-block order (`acc + (d * f * v) * sx`, separate `fmul` and `fadd` on `.2d`, the same
+## operands in the same order, so the same bits), two tokens a register.
+##
+## x0 = blk, x1 the super-block, x2 the run's activations of the super-block, x3 the runs left, x4 the super-blocks
+## left, x5 the super-block's `sx` of the first run, x6 the rows left, x7 the row's doubles out, x8 the table, x12 and
+## x13 the codebook and sign (or delta) entries, x14 the run's `sx`, x15 the tile, x16 a run's bytes (`16 * cols`), x17
+## the run's doubles out; x9 to x11 scratch (x14 too while a super-block is made). v6 `d * f` in both lanes, v20 to v23
+## a block's products, v24 to v27 the activations of a column group, v0 to v5 the fold. v8 to v15 are not used.
+use codegen
+
+## The tile's bytes: eight blocks of 48, then the super-block's activations in the first run (`IQRUN_XS`).
+IQRUN_XS := 384
+
+pub fn is_iqrun_kernel(name str) bool
+    name.starts_with("rt.vec_iqrun") or name == "rt.vec_rxskr"
+
+pub fn gen_iqrun_kernel(mut a Asm, name str)
+    if name == "rt.vec_rxskr"
+        iqrun_kernel(mut a, false, 4)
+        return
+    iq2 := name.starts_with("rt.vec_iqrun2_")
+    fmt := if iq2 then (if name.ends_with("_xxs") then 0 elif name.ends_with("_xs") then 1 else 2) else (if name.ends_with("_xxs") then 0 elif name.ends_with("_s") then 1 elif name.ends_with("_1s") then 2 else 3)
+    iqrun_kernel(mut a, iq2, fmt)
+
+## `fmt` 4 with `iq2` false is IQ4_XS-K (`rt.vec_rxskr`, `rows_iq4_xs_k` in runs, compiler/rt/native/rows_xskr.ail): each
+## block's weights made by `rq80_weights` (the table in v3, 0x0f bytes in v2, made again each super-block since the fold
+## takes v2 and v3), its scale `ls - 32` in lane 0 of v7, and `d` the super-block's half (no `f`).
+fn iqrun_kernel(mut a Asm, iq2 bool, fmt int)
+    xsk := not iq2 and fmt == 4
+    a.ldr(1, 0, 0)
+    a.ldr(6, 0, 16)
+    a.ldr(7, 0, 40)
+    a.ldr(8, 0, 64)
+    a.ldr(15, 0, 88)
+    a.ldr(16, 0, 48)
+    a.shift_ri("lsl", 16, 16, 4)
+    if iq2
+        a.alu_ri("add", 12, 8, [codegen.IQ2_TAB_XXS, codegen.IQ2_TAB_XS, codegen.IQ2_TAB_S][fmt])
+        a.alu_ri("add", 13, 8, if fmt == 2 then codegen.IQ2_TAB_SIGN else codegen.IQ2_TAB_KSIGN)
+    elif xsk
+        a.ldr(8, 0, 56)
+    elif fmt <= 1
+        a.alu_ri("add", 12, 8, [codegen.IQ3_TAB_XXS, codegen.IQ3_TAB_S][fmt])
+        a.ldr(13, 0, 72)
+        a.alu_ri("add", 13, 13, if fmt == 0 then codegen.IQ2_TAB_KSIGN else codegen.IQ2_TAB_SIGN)
+    else
+        a.mov_ri(12, codegen.IQ1_TAB_S)
+        a.alu_rr("add", 12, 8, 12)
+        a.mov_ri(13, codegen.IQ1_TAB_DELTA)
+        a.alu_rr("add", 13, 8, 13)
+    bs := if iq2 then 66 + 8 * fmt else [98, 110, 50, 56, 136][fmt]
+    f := if iq2 then 4593671619917905920 else [
+        4598175219545276416,
+        4607182418800017408,
+        4593671619917905920,
+        4593671619917905920,
+        4607182418800017408,
+    ][fmt]
+    # Half-block scales: IQ2_XS, IQ2_S and IQ1_M.
+    halves := if iq2 then fmt >= 1 else fmt == 3
+    row := a.label()
+    zr := a.label()
+    sb := a.label()
+    run := a.label()
+    a.bind(row)
+    # The row's doubles out of every run start at 0.0.
+    a.vzero(0)
+    a.mov_rr(17, 7)
+    a.ldr(3, 0, 104)
+    a.bind(zr)
+    for q in 0..4
+        a.stp_q(0, 0, 17, 32 * q)
+    a.alu_ri("add", 17, 17, 128)
+    a.alu_ri("sub", 3, 3, 1)
+    a.cbnz(3, zr)
+    a.ldr(5, 0, 32)
+    a.ldr(9, 0, 96)
+    a.str(9, 15, IQRUN_XS)
+    a.ldr(4, 0, 24)
+    a.bind(sb)
+    a.lprfm(1, 1024, 0)
+    if xsk
+        rq80_consts(mut a, 12)
+        a.mov_rr(12, 1)
+    for ib in 0..8
+        if xsk
+            rxskr_block(mut a, ib)
+        elif iq2
+            iq2_block(mut a, fmt, ib)
+        else
+            iq3_block(mut a, fmt, ib)
+        a.str_q(if xsk then 0 else 16, 15, 48 * ib)
+        a.str_q(if xsk then 1 else 17, 15, 48 * ib + 16)
+        a.str_q(7, 15, 48 * ib + 32)
+    # `d * f` in both lanes of v6 (IQ1_M: `d` from the top 4 bits of its four scale words, low word first).
+    if not iq2 and fmt == 3
+        a.ldrh_off(11, 1, 24)
+        a.lubfx(10, 11, 12, 4)
+        for k in 1..4
+            a.ldrh_off(11, 1, 24 + k)
+            a.lubfx(11, 11, 12, 4)
+            a.add_lsl(10, 10, 11, 4 * k)
+    else
+        a.ldrh_off(10, 1, 0)
+    a.fmov_dx(1, 10)
+    a.fcvt_dh(1, 1)
+    if xsk
+        a.vdup(6, 1)
+    else
+        a.mov_ri(10, f)
+        a.fmov_dx(6, 10)
+        a.fop("fmul", 6, 1, 6)
+        a.vdup(6, 6)
+    a.ldr(2, 15, IQRUN_XS)
+    a.mov_rr(14, 5)
+    a.mov_rr(17, 7)
+    a.ldr(3, 0, 104)
+    a.bind(run)
+    for j in 0..4
+        a.vzero(28 + j)
+    for ib in 0..8
+        a.ldr_q(16, 15, 48 * ib)
+        a.ldr_q(17, 15, 48 * ib + 16)
+        a.ldr_q(7, 15, 48 * ib + 32)
+        for h in 0..(if halves then 2 else 1)
+            for j in 0..4
+                a.vzero(20 + j)
+            for q in (if halves then 4 * h else 0)..(if halves then 4 * h + 4 else 8)
+                o := 512 * ib + 64 * q
+                # `ldp q` reaches only 1008 bytes on; `ldr q` 65520.
+                for j in 0..4
+                    a.ldr_q(24 + j, 2, o + 16 * j)
+                for j in 0..4
+                    a.vsdot_elem(20 + j, 24 + j, 16 + q / 4, q % 4)
+            for j in 0..4
+                a.vmla_elem(28 + j, 20 + j, 7, h)
+    # The run's sums folded into the row: `acc + (d * f * v) * sx`, two tokens a register.
+    for j in 0..4
+        a.vsshll2d(0, 28 + j, 0)
+        a.vsshll2d_hi(1, 28 + j, 0)
+        a.vscvtf2d(0, 0)
+        a.vscvtf2d(1, 1)
+        a.vop("fmul", 0, 6, 0)
+        a.vop("fmul", 1, 6, 1)
+        a.ldp_q(2, 3, 14, 32 * j)
+        a.vop("fmul", 0, 0, 2)
+        a.vop("fmul", 1, 1, 3)
+        a.ldp_q(4, 5, 17, 32 * j)
+        a.vop("fadd", 4, 4, 0)
+        a.vop("fadd", 5, 5, 1)
+        a.stp_q(4, 5, 17, 32 * j)
+    a.alu_rr("add", 2, 2, 16)
+    a.alu_ri("add", 14, 14, 128)
+    a.alu_ri("add", 17, 17, 128)
+    a.alu_ri("sub", 3, 3, 1)
+    a.cbnz(3, run)
+    # The next super-block: its weights, its activations 4096 bytes on in every run, its `sx` a row of doubles out on.
+    a.alu_ri("add", 1, 1, bs)
+    a.ldr(9, 15, IQRUN_XS)
+    a.alu_ri("add", 9, 9, 4096)
+    a.str(9, 15, IQRUN_XS)
+    a.ldr(9, 0, 112)
+    a.alu_rr("add", 5, 5, 9)
+    a.alu_ri("sub", 4, 4, 1)
+    a.cbnz(4, sb)
+    # The next row: its weights follow (x1; IQ4_XS-K rows `blk[56]` bytes apart, x8 kept for it), its doubles out `8 * k`
+    # bytes on.
+    a.ldr(9, 0, 112)
+    a.alu_rr("add", 7, 7, 9)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, row)
+    a.ret()
+
+## Block `ib` of the IQ4_XS super-block at x12: its 32 weights in v0 and v1 (`rq80_weights`), `ls - 32` (`rxsk_ls`) in lane
+## 0 of v7, made in x13 and x14 as `rq80_block` makes it.
+fn rxskr_block(mut a Asm, ib int)
+    rq80_weights(mut a, 12, ib)
+    a.ldrb_off(14, 12, 4 + ib / 2)
+    a.shift_ri("lsl", 14, 14, 60 - 4 * (ib % 2))
+    a.shift_ri("lsr", 14, 14, 60)
+    a.ldrb_off(13, 12, 2 + ib / 4)
+    a.shift_ri("lsl", 13, 13, 62 - 2 * (ib % 4))
+    a.shift_ri("lsr", 13, 13, 62)
+    a.add_lsl(14, 14, 13, 4)
+    a.alu_ri("sub", 14, 14, 32)
+    a.vins_s(7, 0, 14)
