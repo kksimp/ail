@@ -1113,6 +1113,7 @@ fn Lower.end_fn(mut self, name str, pos ast.Pos)
         self.facts.moves = []
         return
     instr_end()
+    self.settle_call_copies()
     self.flat_scan()
     mut func := elide_moves(
         Func(
@@ -1619,6 +1620,7 @@ fn Lower.lower_for(
             if shared and l.id == l0.id and not mutable and not self.fixed_place(iter)
                 list = self.copy_list(l)
                 copied = true
+                self.note_call_copy(iter, l.id, list, body)
             lo = self.konst(0, Ty.Int)
             hi = self.op("len", [list], Ty.Int)
     self.nvars += 1
@@ -2070,8 +2072,9 @@ fn Lower.lower_list(mut self, items List[ast.Expr], pos ast.Pos, want Ty?) Val?
             return self.unsupported(pos, "a list of `{elem.name()}`")
         vs.push(self.convert(Val(id: self.copy_if_place(x, v), ty: v.ty), elem, pos))
     l := self.call("rt.list_new", [n], Ty.List(elem))
-    for v in vs
-        self.push_with_room(l, v, elem)
+    if not self.flat_fill_lit(l, vs, elem)
+        for v in vs
+            self.push_with_room(l, v, elem)
     Val(id: l, ty: Ty.List(elem))
 
 fn push_fn(elem Ty) str

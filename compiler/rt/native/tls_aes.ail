@@ -161,8 +161,17 @@ fn aes_unpack(s int, n int, dst int)
 ## Encrypt the `n` (at most 64) bytes at `src` as independent blocks into
 ## `dst`. `sc` is scratch of at least AS_SIZE + 288 bytes.
 fn aes_blocks(ak int, src int, n int, dst int, sc int)
-    if load64(ak + AK_HWF) != 0 and n % 16 == 0
-        aes_hw_blocks(ak + AK_HW, load64(ak + AK_NR), src, n / 16, dst)
+    if load64(ak + AK_HWF) != 0
+        # Whole blocks only: a part block goes through a padded copy (the bit-sliced keys aren't made).
+        if n % 16 == 0
+            aes_hw_blocks(ak + AK_HW, load64(ak + AK_NR), src, n / 16, dst)
+            return
+        pad := alloc_raw(128, KIND_BYTES)
+        for i in 0..16
+            store64(pad + 8 * i, 0)
+        copy_bytes(pad, src, n)
+        aes_hw_blocks(ak + AK_HW, load64(ak + AK_NR), pad, (n + 15) / 16, pad + 64)
+        copy_bytes(dst, pad + 64, n)
         return
     s := sc + AS_SIZE
     u := s + 64
