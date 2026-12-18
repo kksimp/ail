@@ -127,6 +127,16 @@ fn rows_q_check(
     # Q8_0 takes them too, `cx` empty (rt/native/rows_q8.ail).
     if kind == 1 and n == 3 * xk and load64(list_addr(sx)) == nb and load64(list_addr(cx)) == 0
         return 0
+    # IQ4_XS-K also takes more than 16 tokens in runs of 16 (rt/native/rows_xskr.ail).
+    if kind == 12 and load64(list_addr(sx)) > 16 * nb and load64(list_addr(sx)) % nb == 0 and load64(list_addr(cx)) == 0
+        kr := load64(list_addr(sx)) / nb
+        if kr > 1048576
+            return 5
+        if not xskr_bytes_ok(n, xk, kr)
+            return 3
+        if (r1 - r0) * kr > 134217728
+            return 6
+        return 0
     if n != xk and n != 4 * xk and n != 8 * xk and n != 16 * xk and not raw3
         return 3
     cn := load64(list_addr(cx))
@@ -691,6 +701,9 @@ fn rows_q(
         rows_q41(kind, ys, w, wo, xt, sx, cx, nb, k, tw, r0, r1)
         return
     # IQ4_XS with one activation scale a super-block (rt/native/rows_xsk.ail).
+    if kind == 12 and k > 16
+        rows_xskr(ys, w, wo, xt, sx, nb, k, r0, r1)
+        return
     if kind == 12
         rows_xsk(ys, w, wo, xt, sx, nb, k, tw, r0, r1)
         return
