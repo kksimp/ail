@@ -7,6 +7,7 @@ explain.UNSUPPORTED_TEXT := ...
 explain.SUBSET_RULE := "native.subset.1"  ## The rule whose explanation lists the constructs outside the native subset (ADR 0746).
 explain.TEXT_CHARS := 380  ## Longest rule text printed in the text form, in characters.
 explain.EXAMPLE_LINES := 4  ## Longest example printed in the text form (explain.cover.4).
+explain.ENTRY_CHARS := 450  ## The text form stops a plain example's lines where the entry would pass this many characters; its
 struct explain.Chapter
     name str
     text str

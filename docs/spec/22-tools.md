@@ -566,7 +566,10 @@ suite fails when they differ.
 
 **explain.cover.4** — An entry is short enough to read in one step: the mean
 `ail explain RULE` output stays under 120 tokens
-([ADR 0336](../decisions/0336-explain-listing-and-length.md)).
+([ADR 0336](../decisions/0336-explain-listing-and-length.md)). The text form
+prints a plain example's lines, at most four, only while the entry stays
+within 450 characters, and always its first line
+([ADR 1588](../decisions/1588-explain-entry-budget.md)).
 
 ## Token budgets
 

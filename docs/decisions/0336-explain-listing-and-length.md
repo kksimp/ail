@@ -54,3 +54,8 @@ Rejected: shortening the longest entries' spec text by hand (each new rule's tex
 so trimming it saves nothing until it is under the cut; reaching a margin would mean rewording dozens of rules during a
 release freeze); raising the 400 limit (it is the token budget of ADR 0336); cutting worked examples (they are whole
 programs whose repair must stay readable).
+
+## Amendment (2026-12-17): example budget
+
+[ADR 1588](1588-explain-entry-budget.md): the text form prints a plain example's lines only while the entry
+stays within 450 characters, so new examples no longer push the mean past 400.
