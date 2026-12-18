@@ -1,0 +1,116 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `rows_q6_k_sb` for more than 16 tokens (type.bytes.80): `xt` is the tokens in runs of 16 one after the other, each run
+## `block_i8(256 * nb)` of its own tokens, the last run's lanes those of its count (1, 4, 8 or 16), as `rows_q4_k` takes
+## them (rows_q4kr.ail). On x86-64 the full runs of an even number of rows go to `vec_rq6s` in its run mode
+## (compiler/x64/kernels_rq6k.ail `rq6s_runs`: each row pair's super-block decoded once for up to eight runs); the last run
+## when it is short, the odd last row, and every run elsewhere go a run at a time to `rows_q6sb` as a call of their own.
+## Every float is the one its token gives alone.
+
+## Run `t0..t0 + c` of rows `ra..rb` by `rows_q6sb` on its own `xt` (from byte `xo`) and `sx`, into `ys` from float `y0`
+## (`k` floats a row from `r0`).
+fn q6sbr_one(
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    xo int,
+    sx List[float],
+    nb int,
+    k int,
+    t0 int,
+    c int,
+    r0 int,
+    ra int,
+    rb int,
+    y0 int,
+)
+    xs := bytes_slice(xt, xo, xo + q4kr_lanes(c) * 256 * nb)
+    sxr := [sx[b * k + t0 + j] for b in 0..nb for j in 0..c]
+    mut part := List[float]()
+    rows_q6sb(part, w, wo, xs, sxr, nb, ra.shl(32).bit_or(rb))
+    yd := load64(list_addr(ys) + 16)
+    for r in ra..rb
+        for j in 0..c
+            storef(yd + 8 * (y0 + (r - r0) * k + t0 + j), part[(r - ra) * c + j])
+
+## Pushes rows `r0..r1` of `w` (from byte `wo`) against `k` tokens in runs, `(r1 - r0) * k` floats, element
+## `row * k + token` (room made by the caller).
+fn rows_q6sbr(ys List[float], w str, wo int, xt str, sx List[float], nb int, k int, r0 int, r1 int)
+    full := k / 16
+    tail := k % 16
+    xk := 256 * nb
+    y0 := load64(list_addr(ys))
+    rows := r1 - r0
+    kern := rows_q6sb_x64()
+    # The rows the run kernel takes (an even number), the rest a run at a time first: they allocate.
+    kr := if kern then rows / 2 * 2 else 0
+    if kr < rows
+        for g in 0..full
+            q6sbr_one(ys, w, wo, xt, 16 * g * xk, sx, nb, k, 16 * g, 16, r0, r0 + kr, r1, y0)
+    if tail > 0
+        q6sbr_one(ys, w, wo, xt, 16 * full * xk, sx, nb, k, 16 * full, tail, r0, r0, r1, y0)
+    if kr > 0
+        q6sbr_kernel(
+            ys,
+            str_addr(w) + 16 + wo,
+            str_addr(xt) + 16,
+            load64(list_addr(sx) + 16),
+            nb,
+            k,
+            full,
+            r0,
+            kr,
+            y0,
+        )
+    store64(list_addr(ys), y0 + rows * k)
+
+## The full runs of `kr` rows from `r0` by `vec_rq6s`'s run mode: rows in chunks whose sums stay in cache, up to eight
+## runs a call. No allocation once `rows_scratch` is taken.
+fn q6sbr_kernel(
+    ys List[float],
+    wp int,
+    xa int,
+    sxa int,
+    nb int,
+    k int,
+    full int,
+    r0 int,
+    kr int,
+    y0 int,
+)
+    # The call's words, then each run's activation sums of a super-block (8 KiB, word 80).
+    mut blk := rows_scratch(128 + 8192)
+    if blk == 0
+        blk = alloc_raw(128 + 8192, KIND_ATOMIC)
+    yd := load64(list_addr(ys) + 16) + 8 * y0
+    # Rows in chunks of about 32 KiB of sums, each row's sums of the full runs set to +0.0 just before the chunk's calls
+    # (in cache when the kernel adds to them; zeroing every row first cost as much as the decode it saved).
+    step := ((4096 / k) / 2 * 2).max(2)
+    mut a := 0
+    while a < kr
+        b := kr.min(a + step)
+        for r in a..b
+            fill(yd + 8 * r * k, 16 * full, 0, 8)
+        mut g := 0
+        while g < full
+            n := (full - g).min(8)
+            store64(blk, wp + 210 * nb * (r0 + a))
+            store64(blk + 8, nb)
+            store64(blk + 16, b - a)
+            store64(blk + 24, xa + 4096 * nb * g)
+            store64(blk + 32, sxa + 128 * g)
+            store64(blk + 48, yd + 8 * a * k + 128 * g)
+            store64(blk + 56, 32)
+            store64(blk + 64, n)
+            store64(blk + 72, 8 * k)
+            store64(blk + 80, blk + 128)
+            if dp_z()
+                vec_rq6s_dz(blk)
+            elif dp_ok()
+                vec_rq6s(blk)
+            else
+                vec_rq6s_a2(blk)
+            g += n
+        a = b
