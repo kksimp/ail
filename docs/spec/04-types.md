@@ -1741,7 +1741,9 @@ fn main()
 **type.bytes.27** — *(experimental)* `out.push_f64s_le(xs)`, `out.push_f32s_le(xs)` and `out.push_i64s_le(xs)`
 on a `List[u8]` add the little-endian bytes of every element of a `List[float]`, a `List[f32]` and a `List[int]`:
 8, 4 and 8 bytes each, so `xs.len() * 8` (or `* 4`) bytes in all, the same as `push_f64_le` (`push_f32_le`,
-`push_i64_le`) of each element in order. `xs` is not changed. *(ADR 1337)*
+`push_i64_le`) of each element in order. `xs` is not changed. `out.push_f16s_le(xs)` adds the 2 bytes of each
+number of a `List[float]` as `push_f16_le` (`type.bytes.21`) would, in order: each rounded once to the nearest
+half-precision number, ties to even. *(ADR 1337)*
 
 ```ail rules=type.bytes.27
 fn main()
