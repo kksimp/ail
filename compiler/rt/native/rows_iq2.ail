@@ -84,6 +84,10 @@ fn riq2_fast() bool
     t := target()
     rows4_on() and vec_riq2_ok() == 1 and (t == 0 or t == 3 or arm_dp())
 
+## Whether sixteen tokens go to the `smmla` kernels (`vec_iq2mm_*`, ARM64 with FEAT_I8MM; `AIL_I8MM=0` turns them off).
+fn riq2_mm() bool
+    riq2_fast() and mm_ok()
+
 ## The control words of a call: 0 the weights of the first row, 8 the activations (plane `p` at `+ p * blk[48]`), 16 the
 ## rows, 24 `nb`, 32 `sx` (one double a super-block), 40 the doubles out (one a row, in order), 48 the columns
 ## (`256 * nb`), 56 the bytes of a row, 64 the table, 88 the sixteen-token kernels' 512-byte tile, 96 to 120 the
@@ -138,21 +142,28 @@ fn rows_iq2(
     xs := blk + RIQ2_BLK
     ss := xs + 16 * cols
     os := ss + 128 * nb
-    # The sixteen-token kernels' tile: a super-block's blocks made once (`blk[88]`, 640 + 256 * nb bytes; `riq_t16`).
+    # The sixteen-token kernels' tile: a super-block's blocks made once (`blk[88]`, 640 + 256 * nb bytes; `riq_t16`); the
+    # `smmla` kernels put an odd last row's partner sums there (128 bytes).
     store64(blk + 88, os + 128 * rows)
     most := if riq2_fast() then 16 else 1
+    mm := riq2_mm()
     mut t0 := 0
     while t0 < k
         g := if k - t0 >= 16
             and most == 16 then 16 elif k - t0 >= 8
             and most >= 8 then 8 else (k - t0).min(most.min(4))
-        riq2_take_at(blk, xa, xs, nb, tw, t0, g)
+        if g == 16 and mm
+            riq2_take_in(xa, xs, nb, tw, t0, g, true)
+        else
+            riq2_take_at(blk, xa, xs, nb, tw, t0, g)
         for j in 0..g
             tk := t0 + j
             for b in 0..nb
                 store64(ss + 8 * (b * g + j), load64(sa + 8 * (b * k + tk)))
         if g == 1
             riq2_run(fmt, blk, wa, xs, ss, os, rows, 1)
+        elif g == 16 and mm
+            riq2_run_mm(fmt, blk, wa, xs, ss, os, rows)
         else
             riq2_run_t(fmt, blk, wa, xs, ss, os, rows, g)
         for r in 0..rows
@@ -200,28 +211,63 @@ fn vec_riq2_take16(blk int)
         16,
     )
 
+## With `pk` (sixteen tokens for `vec_iq2mm_*`) the tokens go in pairs instead: 8-byte chunk `c` (0 to 31) of super-block
+## `b` of token `j` at `xs + 4096 * b + 512 * (c / 4) + 64 * (j / 2) + 16 * (c % 4) + 8 * (j % 2)` (the paired layout).
 fn riq2_take(xa int, xs int, nb int, tw int, t0 int, g int)
+    riq2_take_in(xa, xs, nb, tw, t0, g, false)
+
+## `riq2_take`, the tokens paired where `pk` (above).
+fn riq2_take_in(xa int, xs int, nb int, tw int, t0 int, g int, pk bool)
+    # Chunk `l` of block `ib` of super-block `b` of token `j` at `xs + bs * b + jo + is * ib + ls * l`, the next token's
+    # `nx` further.
+    bs := if pk then 4096 else 256 * g
+    is := if pk then 512 else 32
+    ls := if pk then 16 else 8
+    nx := if pk then 8 else 256
     mut j := 0
     while j < g
         tk := t0 + j
+        jo := if pk then 64 * (j / 2) + 8 * (j % 2) else 256 * j
         if tw % 2 == 0 and tk % 2 == 0 and j + 1 < g
-            for h in 0..32 * nb
-                i0 := 2 * h * tw + tk
-                w0 := load64(xa + 4 * i0)
-                w1 := load64(xa + 4 * (i0 + tw))
-                dst := xs + 256 * ((h / 32) * g + j) + 8 * (h % 32)
-                store64(dst, w0.bit_and(4294967295).bit_or(w1.shl(32)))
-                store64(dst + 256, w0.shr(32).bit_and(4294967295).bit_or(w1.bit_and(-4294967296)))
+            for b in 0..nb
+                for ib in 0..8
+                    for l in 0..4
+                        i0 := 2 * (32 * b + 4 * ib + l) * tw + tk
+                        w0 := load64(xa + 4 * i0)
+                        w1 := load64(xa + 4 * (i0 + tw))
+                        dst := xs + bs * b + jo + is * ib + ls * l
+                        store64(dst, w0.bit_and(4294967295).bit_or(w1.shl(32)))
+                        store64(
+                            dst + nx,
+                            w0.shr(32).bit_and(4294967295).bit_or(w1.bit_and(-4294967296)),
+                        )
             j += 2
         else
-            for h in 0..32 * nb
-                i0 := 2 * h * tw + tk
-                i1 := i0 + tw
-                lo := if i0
-                    == 0 then load64(xa).bit_and(4294967295) else load64(xa + 4 * i0 - 4).shr(32).bit_and(4294967295)
-                hi := load64(xa + 4 * i1 - 4).shr(32).bit_and(4294967295)
-                store64(xs + 256 * ((h / 32) * g + j) + 8 * (h % 32), lo.bit_or(hi.shl(32)))
+            for b in 0..nb
+                for ib in 0..8
+                    for l in 0..4
+                        i0 := 2 * (32 * b + 4 * ib + l) * tw + tk
+                        i1 := i0 + tw
+                        lo := if i0
+                            == 0 then load64(xa).bit_and(4294967295) else load64(xa + 4 * i0 - 4).shr(32).bit_and(4294967295)
+                        hi := load64(xa + 4 * i1 - 4).shr(32).bit_and(4294967295)
+                        store64(xs + bs * b + jo + is * ib + ls * l, lo.bit_or(hi.shl(32)))
             j += 1
+
+## Sixteen tokens' `rows` rows by the `smmla` kernels: activations paired at `xa` (`riq2_take` with `pk`), `sx` at `sp`
+## (16 a super-block), the 16 sums of a row stored in order at `y`.
+fn riq2_run_mm(fmt int, blk int, wa int, xa int, sp int, y int, rows int)
+    store64(blk, wa)
+    store64(blk + 8, xa)
+    store64(blk + 16, rows)
+    store64(blk + 32, sp)
+    store64(blk + 40, y)
+    if fmt == 0
+        vec_iq2mm_xxs(blk)
+    elif fmt == 1
+        vec_iq2mm_xs(blk)
+    else
+        vec_iq2mm_s(blk)
 
 ## `g` (2, 3, 4 or 8) tokens' `rows` rows at once: activations at `xa` (super-block `b` of token `j` at
 ## `xa + 256 * (b * g + j)`), `sx` at `sp` (`g` a super-block), the `g` sums of a row stored in order at `y`.
@@ -353,6 +399,15 @@ fn vec_riq2_s_t8(blk int)
 fn vec_riq2_s_t16(blk int)
     riq2_tdef(blk, 2, 16)
 
+fn vec_iq2mm_xxs(blk int)
+    riq2_mdef(blk, 0)
+
+fn vec_iq2mm_xs(blk int)
+    riq2_mdef(blk, 1)
+
+fn vec_iq2mm_s(blk int)
+    riq2_mdef(blk, 2)
+
 ## The definition of the tokens form: `g` tokens' one plane each (super-block `b` of token `j` at
 ## `blk[8] + 256 * (b * g + j)`, its `sx` at
 ## `blk[32] + 8 * (b * g + j)`), each token's row folded as `riq2_def` folds one plane, the `g` sums of a row in order.
@@ -373,6 +428,26 @@ fn riq2_tdef(blk int, fmt int, g int)
                 acc = acc + loadf(sxd + 8 * (b * g + j)) * (rows_f16(bp) * 0.125 * v.to_float())
             storef(out + 8 * j, acc)
         out += 8 * g
+        w += bs * nb
+
+## The definition of the `smmla` form: as `riq2_tdef` with sixteen tokens, the activations paired (`riq2_take` with `pk`).
+fn riq2_mdef(blk int, fmt int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    tab := load64(blk + 64)
+    bs := riq2_bytes(fmt)
+    for _r in 0..load64(blk + 16)
+        for j in 0..16
+            mut acc := 0.0
+            for b in 0..nb
+                bp := w + bs * b
+                v := riq2_sum_at(fmt, tab, bp, x + 4096 * b + 64 * (j / 2) + 8 * (j % 2), 512, 16)
+                acc = acc + loadf(sxd + 8 * (b * 16 + j)) * (rows_f16(bp) * 0.125 * v.to_float())
+            storef(out + 8 * j, acc)
+        out += 128
         w += bs * nb
 
 ## The definition: `blk[16]` rows of `fmt` from `blk[0]`, each super-block's planes joined as `s0 + 256 * s1 + 65536 * s2`
@@ -402,6 +477,10 @@ fn riq2_def(blk int, fmt int, planes int)
 
 ## The integer sum of the super-block at `bp` against the 256 `i8` activations at `xa`.
 fn riq2_sum(fmt int, tab int, bp int, xa int) int
+    riq2_sum_at(fmt, tab, bp, xa, 32, 8)
+
+## As `riq2_sum` with the 8 activations of entry `l` of block `ib` at `xa + bstep * ib + lstep * l`.
+fn riq2_sum_at(fmt int, tab int, bp int, xa int, bstep int, lstep int) int
     mut s := 0
     for ib in 0..8
         for l in 0..4
@@ -423,7 +502,7 @@ fn riq2_sum(fmt int, tab int, bp int, xa int) int
                 sg = load8(bp + 34 + 4 * ib + l)
                 sc = load8(bp + 74 + ib).shr(4 * (l / 2)).bit_and(15)
             gp := tab + 2048 * fmt * (fmt + 1) / 2 + 8 * g
-            xp := xa + 32 * ib + 8 * l
+            xp := xa + bstep * ib + lstep * l
             mut t := 0
             for j in 0..8
                 xv := load8(xp + j)
