@@ -3,8 +3,8 @@
 ##
 ## The I-quant runs (type.bytes.73 and .74, provisional ADR): a call of `rows_iq2_*`, `rows_iq3_*` or `rows_iq1_*` with
 ## more than 16 tokens has them in runs of sixteen, each run `block_i8(256 * nb)` of its tokens (16 lanes; the last run
-## its own lanes), end to end. On x86-64 a call's full runs go to the run kernels (`rt.vec_iqrun*`,
-## compiler/x64/kernels_iqrun.ail) a few runs at a time (`iqrun_most`), so each super-block of a row is made once for
+## its own lanes), end to end. Where the kernels run (x86-64, ARM64 with `sdot`) a call's full runs go to the run kernels
+## (`rt.vec_iqrun*`, compiler/x64/kernels_iqrun.ail and compiler/a64/kernels_iqrun.ail) a few runs at a time (`iqrun_most`), so each super-block of a row is made once for
 ## those runs, not once a sixteen; the others take each run as a call of up to 16 tokens.
 
 ## The control words of a run call, past those of `rows_iq2` and `rows_iq3` (0 the weights of the first row, 16 the rows,
@@ -13,9 +13,10 @@
 ## token at `block * k + token`), 40 the first run's doubles out (element `row * k + token`), 96 the runs in the lanes,
 ## 104 the runs, 112 a row's doubles out in bytes (`8 * k`).
 
-## Whether a call's full runs go to the run kernels: x86-64 with the kernels assembled.
+## Whether a call's full runs go to the run kernels: where the kernels are assembled (x86-64, and ARM64 with `sdot`;
+## `riq2_fast` and `riq3_fast`).
 fn iqrun_on(iq2 bool) bool
-    riq3_x64() and (if iq2 then riq2_fast() else riq3_fast())
+    if iq2 then riq2_fast() else riq3_fast()
 
 ## The runs a run call takes at once: as many as keep their activations within 512 KiB (an L2), 1 to 8.
 fn iqrun_most(cols int) int
