@@ -263,7 +263,11 @@ fn rxsk_runs(mut a Asm, a2 bool)
     nch := 2
     tw := 16
     xs := if a2 then 32 * tw else 4 * tw
-    # Each run's scratch (`blk[24]` and `blk[88]` moved a run on at a time, then put back).
+    # Each run's scratch (`blk[24]` and `blk[88]` moved a run on at a time, then put back), unless `blk[136]` says the
+    # caller's earlier call over the same runs and super-blocks made it.
+    made := a.label()
+    a.alu_mi("cmp", at(RDI, 136), 0)
+    a.jcc(CC_NE, made)
     a.mov_rm(RAX, at(RDI, 96))
     a.mov_mr(at(RSP, 240), RAX)
     a.mov_rm(RAX, at(RDI, 24))
@@ -289,6 +293,7 @@ fn rxsk_runs(mut a Asm, a2 bool)
     a.mov_mr(at(RDI, 24), RAX)
     a.mov_rm(RAX, at(RSP, 208))
     a.mov_mr(at(RDI, 88), RAX)
+    a.bind(made)
     a.mov_rm(RAX, at(RDI, 64))
     a.mov_mr(at(RSP, RXSK_RB), RAX)
     a.mov_mr(at(RSP, 192), RXSK_BUF)
