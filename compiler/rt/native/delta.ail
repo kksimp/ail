@@ -75,7 +75,10 @@ fn list_f32_delta_rule(
     if m == 0 or n == 0
         return
     base := load64(list_addr(s) + 16)
-    blk := alloc_raw(104, KIND_ATOMIC)
+    # The thread's scratch (rows.ail): a heap block a call took the heap's lock (a call a head and token).
+    mut blk := rows_scratch(104)
+    if blk == 0
+        blk = alloc_raw(104, KIND_ATOMIC)
     store64(blk, base + 4 * at)
     store64(blk + 8, base + 4 * ou)
     store64(blk + 16, if dn != 0 then load64(list_addr(d) + 16) else 0)
@@ -92,7 +95,8 @@ fn list_f32_delta_rule(
     # The columns of whole blocks of 16 in the kernel where one is assembled for this form, the rest here, first (each
     # column's numbers depend on that column alone; the kernel moves the block's words on).
     j0 := if delta_fast(blk) then n / 16 * 16 else 0
-    delta_cols(blk, j0, n)
+    if j0 < n
+        delta_cols(blk, j0, n)
     if j0 > 0
         store64(blk + 72, j0)
         vec_delta(blk)
