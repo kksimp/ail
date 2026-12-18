@@ -2100,7 +2100,8 @@ they are (`3 * 256 * nb` bytes, the sums joined as `s0 + 256 * s1 + 65536 * s2`)
 lanes of `block_i8`; `cx` is empty. Each row and token adds its super-blocks in order as `acc = acc + sx * (d * sumi - dmin *
 summs)`, every multiply and add rounded on its own, so the result is that of `sums_q5_k` and that fold written out, on every
 target. It pushes `(r1 - r0) * k` floats, element `row * k + token`, `sx` at `block * k + token`, and traps as `rows_q4_k`
-does. *(ADR 1514)*
+does. More than 16 tokens (up to 2^20) come in runs of 16 as `rows_q4_k` takes them (`type.bytes.33`), each float the one its
+token gives alone. *(ADR 1514; runs of 16: provisional ADR, number from the integrator)*
 
 ```ail rules=type.bytes.62
 fn main()

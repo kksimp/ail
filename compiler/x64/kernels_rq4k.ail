@@ -20,7 +20,7 @@ use codegen
 RQ4K_W := 640
 RQ4K_FRAME := 6048
 
-## Runs of 16 tokens (`rq4k_runs`, `tw` word `RQ4K_RUNMODE`): each run's joined activation sums of the super-block at
+## Runs of 16 tokens (`rq4k_runs_of`, `tw` word `RQ4K_RUNMODE`): each run's joined activation sums of the super-block at
 ## `RQ4K_XSR + 256 r` (up to eight runs), and the call's words: runs (`RQ4K_RUNS`), the bytes from a row's sums to the
 ## next row's and from a super-block's `sx` to the next one's (`RQ4K_OSTR`, `8 k`), the bytes from a run's activations to
 ## the next run's (`RQ4K_ASTR`), and the super-block's activations, `sx` and the row pair's sums saved over the runs.
@@ -96,18 +96,7 @@ fn gen_rq4k_kernel(mut a Asm)
     a.mov_mr(at(RSP, 592), RAX)
     a.mov_rm(RAX, at(RDI, 56))
     a.mov_mr(at(RSP, 600), RAX)
-    # The run mode's words (`rq4k_runs`): runs, then `8 k`; a run's activations are `4096 nb` bytes on.
-    l_nr := a.label()
-    a.alu_ri("cmp", RAX, RQ4K_RUNMODE)
-    a.jcc(CC_NE, l_nr)
-    a.mov_rm(RAX, at(RDI, 64))
-    a.mov_mr(at(RSP, RQ4K_RUNS), RAX)
-    a.mov_rm(RAX, at(RDI, 72))
-    a.mov_mr(at(RSP, RQ4K_OSTR), RAX)
-    a.mov_rm(RAX, at(RDI, 8))
-    a.imul_rri(RAX, RAX, 4096)
-    a.mov_mr(at(RSP, RQ4K_ASTR), RAX)
-    a.bind(l_nr)
+    rq4k_run_words(mut a)
     a.mov_ri(RAX, 1085102592571150095)
     a.vmovq_xr(15, RAX)
     a.vpbroadcastq(15, 15)
@@ -132,7 +121,22 @@ fn gen_rq4k_kernel(mut a Asm)
     a.bind(l16)
     rq4k_body(mut a, 1, 2, 16)
     a.bind(lr)
-    rq4k_runs(mut a)
+    rq4k_runs_of(mut a, false)
+
+## The run mode's words (`rq4k_runs_of`) where `tw` (in rax) is `RQ4K_RUNMODE`: runs, then `8 k`; a run's activations are
+## `4096 nb` bytes on. rdi the call's words.
+fn rq4k_run_words(mut a Asm)
+    l_nr := a.label()
+    a.alu_ri("cmp", RAX, RQ4K_RUNMODE)
+    a.jcc(CC_NE, l_nr)
+    a.mov_rm(RAX, at(RDI, 64))
+    a.mov_mr(at(RSP, RQ4K_RUNS), RAX)
+    a.mov_rm(RAX, at(RDI, 72))
+    a.mov_mr(at(RSP, RQ4K_OSTR), RAX)
+    a.mov_rm(RAX, at(RDI, 8))
+    a.imul_rri(RAX, RAX, 4096)
+    a.mov_mr(at(RSP, RQ4K_ASTR), RAX)
+    a.bind(l_nr)
 
 ## The activation sums of the super-block's eight sub-blocks, the same for every row, at rsp + 64 + 64 j + 32 tc: words
 ## (pairs of columns, `vpmaddubsw` by one bytes) in the AVX2 form, doublewords (`vpdpbusd`) with VNNI.
@@ -658,8 +662,9 @@ fn rq4k_body(mut a Asm, l int, nch int, tw int)
 ## other (`RQ4K_ASTR` bytes apart), `sx` and the sums `8 k` bytes a super-block and a row (`RQ4K_OSTR`), run `r`'s at
 ## `128 r` on; an even number of rows. A super-block's joined activation sums are made for every run first (`RQ4K_XSR`),
 ## then each row pair is decoded once (`rq4k_dec2`) and its sums made and folded for each run in turn (`rq4k_dot2`,
-## `rq4k_fold_r`): the operations of `rq4k_rows2` for each run's 16 tokens, so the same bits. Ends in `ret`.
-fn rq4k_runs(mut a Asm)
+## `rq4k_fold_r`): the operations of `rq4k_rows2` for each run's 16 tokens, so the same bits. `q5`: the Q5_K kernel's
+## (`rt.vec_rq5k`, compiler/x64/kernels_rq5k.ail: `rq5k_dec2` and `rq5k_dot2`, 176-byte super-blocks). Ends in `ret`.
+fn rq4k_runs_of(mut a Asm, q5 bool)
     top := a.label()
     xtop := a.label()
     rowtop := a.label()
@@ -683,13 +688,19 @@ fn rq4k_runs(mut a Asm)
     a.mov_rm(R11, at(RSP, 592))
     a.mov_rm(R8, at(RSP, 576))
     a.bind(rowtop)
-    rq4k_dec2(mut a)
+    if q5
+        rq5k_dec2(mut a)
+    else
+        rq4k_dec2(mut a)
     a.mov_mr(at(RSP, RQ4K_SRDX), RDX)
     a.mov_mr(at(RSP, RQ4K_SR11), R11)
     a.lea(RCX, at(RSP, RQ4K_XSR))
     a.mov_rm(R9, at(RSP, RQ4K_RUNS))
     a.bind(runtop)
-    rq4k_dot2(mut a, 1, 2, 16, RCX, 0)
+    if q5
+        rq5k_dot2(mut a, 2, 16, RCX, 0)
+    else
+        rq4k_dot2(mut a, 1, 2, 16, RCX, 0)
     rq4k_fold_r(mut a, 1, 2, 8, 2)
     a.alu_rm("add", R10, at(RSP, 584))
     a.alu_rm("add", R11, at(RSP, RQ4K_OSTR))
@@ -711,7 +722,7 @@ fn rq4k_runs(mut a Asm)
     a.alu_rm("add", R11, at(RSP, RQ4K_OSTR))
     a.alu_ri("sub", R8, 2)
     a.jcc(CC_NE, rowtop)
-    a.alu_ri("add", RDI, 144)
+    a.alu_ri("add", RDI, if q5 then 176 else 144)
     a.alu_ri("add", RSI, 4096)
     a.alu_rm("add", RDX, at(RSP, RQ4K_OSTR))
     a.alu_mi("sub", at(RSP, 608), 1)

@@ -84,6 +84,7 @@ fn gen_rq5k_kernel(mut a Asm)
     a.mov_mr(at(RSP, 592), RAX)
     a.mov_rm(RAX, at(RDI, 56))
     a.mov_mr(at(RSP, 600), RAX)
+    rq4k_run_words(mut a)
     a.mov_ri(RAX, 1085102592571150095)
     a.vmovq_xr(15, RAX)
     a.vpbroadcastq(15, 15)
@@ -95,6 +96,9 @@ fn gen_rq5k_kernel(mut a Asm)
     a.mov_rm(RDI, at(RDI, 0))
     l16 := a.label()
     l8 := a.label()
+    lr := a.label()
+    a.alu_mi("cmp", at(RSP, 600), RQ4K_RUNMODE)
+    a.jcc(CC_E, lr)
     a.alu_mi("cmp", at(RSP, 600), 16)
     a.jcc(CC_E, l16)
     a.alu_mi("cmp", at(RSP, 600), 8)
@@ -104,6 +108,8 @@ fn gen_rq5k_kernel(mut a Asm)
     rq5k_body(mut a, 1, 1, 8)
     a.bind(l16)
     rq5k_body(mut a, 1, 2, 16)
+    a.bind(lr)
+    rq4k_runs_of(mut a, true)
 
 ## `rq4k_body` on Q5_K super-blocks: `rq5k_unpack`, `rq5k_pair_a2` in the AVX2 form, 176 bytes a super-block.
 fn rq5k_body(mut a Asm, l int, nch int, tw int)
@@ -152,13 +158,23 @@ fn rq5k_body(mut a Asm, l int, nch int, tw int)
     a.ret()
 
 ## `rq4k_rows2` on Q5_K super-blocks, for eight or sixteen tokens (ymm): rows r10 (A) and the next (B) at once, each load
-## of the activations (ymm6) feeding both rows. `rq5k_unpack_at` makes the bytes (0 to 31), B's at `RQ4K_WB`, its scales
-## at `RQ4K_SB` and mins at `RQ4K_MB`. With VNNI a sub-block's eight column groups go into doublewords (`vpdpbusd`, exact);
-## without, into words in two halves of four as `rq5k_pair_a2` (eight `vpmaddubsw` pairs of up to 7936 would overflow a
-## word), each half weighed by the scale (`vpmaddwd`). The same integer sums as `rq5k_body`'s one row at a time, so the same
-## bits. Leaves r10 and r11 at the row after B.
+## of the activations (ymm6) feeding both rows (`rq5k_dec2`, then `rq5k_dot2` and the two folds). The same integer sums as
+## `rq5k_body`'s one row at a time, so the same bits. Leaves r10 and r11 at the row after B.
 fn rq5k_rows2(mut a Asm, nch int, tw int)
     l := 1
+    rq5k_dec2(mut a)
+    rq5k_dot2(mut a, nch, tw, RSP, RQ4K_XS2)
+    sb := 2 + nch
+    rq4k_fold_r(mut a, l, nch, 8, 2)
+    a.alu_rm("add", R10, at(RSP, 584))
+    a.alu_ri("add", R11, 8 * tw)
+    rq4k_fold_r(mut a, l, nch, 10, sb)
+    a.alu_rm("add", R10, at(RSP, 584))
+    a.alu_ri("add", R11, 8 * tw)
+
+## The decoding half of `rq5k_rows2`: `rq5k_unpack_at` makes both rows' bytes (0 to 31), B's at `RQ4K_WB`, its scales at
+## `RQ4K_SB` and mins at `RQ4K_MB` (r10 at A again after).
+fn rq5k_dec2(mut a Asm)
     a.mov_rm(RAX, at(RSP, 584))
     a.alu_rr("add", R10, RAX)
     for o in [0, 64, 128]
@@ -171,6 +187,13 @@ fn rq5k_rows2(mut a Asm, nch int, tw int)
         a.prefetch(at_index(R10, RAX, 8, o), 1)
     rq4k_scales(mut a)
     rq5k_unpack(mut a)
+
+## The sums half of `rq5k_rows2` against the activations at rsi, the joined activation sums at `xr` + `xo` (`RQ4K_XS2`'s
+## layout). With VNNI a sub-block's eight column groups go into doublewords (`vpdpbusd`, exact); without, into words in
+## two halves of four as `rq5k_pair_a2` (eight `vpmaddubsw` pairs of up to 7936 would overflow a word), each half weighed
+## by the scale (`vpmaddwd`). `sumi` A ymm8 up, B ymm10 up; `summs` A ymm2 up, B `2 + nch` up, as `rq4k_dot2`.
+fn rq5k_dot2(mut a Asm, nch int, tw int, xr int, xo int)
+    l := 1
     for tc in 0..nch
         a.vpxor(l, 8 + tc, 8 + tc, 8 + tc)
         a.vpxor(l, 10 + tc, 10 + tc, 10 + tc)
@@ -220,7 +243,7 @@ fn rq5k_rows2(mut a Asm, nch int, tw int)
         a.vpbroadcastd_m(l, 6, at(RSP, RQ4K_MP + 4 * p))
         a.vpbroadcastd_m(l, 7, at(RSP, RQ4K_MB + 4 * p))
         for tc in 0..nch
-            x := at(RSP, RQ4K_XS2 + 64 * p + 32 * tc)
+            x := at(xr, xo + 64 * p + 32 * tc)
             if a.novnni or a.evex
                 a.vpmaddwd_m(l, 0, 6, x)
                 a.vpaddd(l, 2 + tc, 2 + tc, 0)
@@ -229,9 +252,3 @@ fn rq5k_rows2(mut a Asm, nch int, tw int)
             else
                 a.vpdpwssd_m(l, 2 + tc, 6, x)
                 a.vpdpwssd_m(l, sb + tc, 7, x)
-    rq4k_fold_r(mut a, l, nch, 8, 2)
-    a.alu_rm("add", R10, at(RSP, 584))
-    a.alu_ri("add", R11, 8 * tw)
-    rq4k_fold_r(mut a, l, nch, 10, sb)
-    a.alu_rm("add", R10, at(RSP, 584))
-    a.alu_ri("add", R11, 8 * tw)
