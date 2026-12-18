@@ -42,8 +42,11 @@ fn rows_iq2_check(
     k := sn / nb
     if k == 1
         return if n == xk or n == 3 * xk then 0 else 3
-    # 2 to 16 tokens of one plane in the lanes of `block_i8` (type.bytes.24).
-    if k > 16 or (n != 4 * xk and n != 8 * xk and n != 16 * xk) or n / xk < k
+    # 2 to 16 tokens of one plane in the lanes of `block_i8` (type.bytes.24), or more in runs of 16 (`rows_iqrun.ail`).
+    if k > 16
+        if k > 1048576 or not iqrun_bytes_ok(n, xk, k)
+            return 3
+    elif (n != 4 * xk and n != 8 * xk and n != 16 * xk) or n / xk < k
         return 3
     if (r1 - r0) * k > 134217728
         return 6
@@ -59,7 +62,7 @@ fn rows_iq2_trap(code int, name str, head str, tail str)
     elif code == 2
         out_str("` needs rows `r0 <= r1` inside the weights (`nb` super-blocks a row)\n")
     elif code == 3
-        out_str("` needs `xt` from `block_i8(256 * nb)` (one token's one plane, or its three planes as they are, or 2 to 16 tokens in lanes)\n")
+        out_str("` needs `xt` from `block_i8(256 * nb)` (one token's one plane, or its three planes as they are, or 2 to 16 tokens in lanes, or more in lanes 16 at a time)\n")
     elif code == 4
         out_str("` needs `sx` to hold one number a super-block for each token\n")
     elif code == 5
@@ -118,7 +121,10 @@ fn rows_iq2(
     wa := str_addr(w) + 16 + wo + r0 * rb
     xa := str_addr(xt) + 16
     sa := load64(list_addr(sx) + 16)
-    need := RIQ2_BLK + (if k == 1 then 0 else 16 * cols + 384 * nb + 128 * rows + 640)
+    # Past the words: the activations taken out of the lanes or made unsigned (`xsz`), the gathered `sx`, the rows' sums,
+    # then the kernels' scratch (`blk[88]`; `riq_t16`, the run kernels and `iqrun_def`).
+    xsz := if k > 16 and iqrun_on(true) then iqrun_need(cols) else 16 * cols
+    need := RIQ2_BLK + (if k == 1 then 0 else xsz + 384 * nb + 256 * rows + 2304 + 128 * nb)
     mut blk := rows_scratch(need)
     if blk == 0
         blk = alloc_raw(need, KIND_ATOMIC)
@@ -134,31 +140,44 @@ fn rows_iq2(
     # (super-block `b` of the group's token `j` at `xs + 256 * (b * g + j)`; one token: its plane) and its `sx` gathered (`g` doubles a super-block), the group's rows run
     # at once, then spread to element `row * k + token`. Two 4-byte groups a word, each read as the high half of the
     # word before it (`t` or the group past 0) so nothing is read past `xt`.
-    tw := n / cols
     xs := blk + RIQ2_BLK
-    ss := xs + 16 * cols
+    ss := xs + xsz
     os := ss + 128 * nb
-    # The sixteen-token kernels' tile: a super-block's blocks made once (`blk[88]`, 640 + 256 * nb bytes; `riq_t16`).
-    store64(blk + 88, os + 128 * rows)
     most := if riq2_fast() then 16 else 1
-    mut t0 := 0
-    while t0 < k
-        g := if k - t0 >= 16
-            and most == 16 then 16 elif k - t0 >= 8
-            and most >= 8 then 8 else (k - t0).min(most.min(4))
-        riq2_take_at(blk, xa, xs, nb, tw, t0, g)
-        for j in 0..g
-            tk := t0 + j
-            for b in 0..nb
-                store64(ss + 8 * (b * g + j), load64(sa + 8 * (b * k + tk)))
-        if g == 1
-            riq2_run(fmt, blk, wa, xs, ss, os, rows, 1)
-        else
-            riq2_run_t(fmt, blk, wa, xs, ss, os, rows, g)
-        for r in 0..rows
+    # The sixteen-token kernels' tile: a super-block's blocks made once (`blk[88]`, past the call's sums).
+    tile := os + 128 * rows
+    # A call of more than 16 tokens has them in runs of sixteen (`rows_iqrun.ail`): its full runs on the run kernels where
+    # they are assembled, every other run as a call of its own tokens and lanes.
+    full := k / 16
+    mut done := 0
+    if k > 16 and full >= 1 and iqrun_on(true)
+        iqrun_full(true, fmt, blk, wa, xa, xs, tile, sa, y, rows, k, full)
+        done = 16 * full
+    while done < k
+        base := done / 16 * 16
+        c := (k - base).min(16)
+        tw := if k <= 16 then n / cols else iqrun_lanes(c)
+        xag := xa + cols * base
+        store64(blk + 88, tile)
+        mut t0 := 0
+        while t0 < c
+            g := if c - t0 >= 16
+                and most == 16 then 16 elif c - t0 >= 8
+                and most >= 8 then 8 else (c - t0).min(most.min(4))
+            riq2_take_at(blk, xag, xs, nb, tw, t0, g)
             for j in 0..g
-                store64(y + 8 * (r * k + t0 + j), load64(os + 8 * (r * g + j)))
-        t0 += g
+                tk := base + t0 + j
+                for b in 0..nb
+                    store64(ss + 8 * (b * g + j), load64(sa + 8 * (b * k + tk)))
+            if g == 1
+                riq2_run(fmt, blk, wa, xs, ss, os, rows, 1)
+            else
+                riq2_run_t(fmt, blk, wa, xs, ss, os, rows, g)
+            for r in 0..rows
+                for j in 0..g
+                    store64(y + 8 * (r * k + base + t0 + j), load64(os + 8 * (r * g + j)))
+            t0 += g
+        done = base + c
     store64(yq, load64(yq) + rows * k)
 
 ## Tokens `t0` to `t0 + g - 1` of `tw` in the lanes at `xa` (4-byte groups, group `i` of token `t` at `2 * h * tw + t`

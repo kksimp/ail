@@ -1,0 +1,102 @@
+# type.bytes.73 and .74: `rows_iq2_*`, `rows_iq3_*` and `rows_iq1_*` with more than 16 tokens in runs of 16 (each run
+# `block_i8` of its tokens; x86-64's run kernels, compiler/x64/kernels_iqrun.ail) against each token alone, every format,
+# 17 to 160 tokens, 1 to 40 super-blocks (several run calls a row at 40), 3 to 15 rows from row 1: every float the same.
+struct Rng
+    s int
+
+fn Rng.next(mut self, n int) int
+    self.s = self.s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    ((self.s >> 33) & 2147483647) % n
+
+## A super-block of format `f` (0-2 IQ2_XXS/XS/S, 3-6 IQ3_XXS/IQ3_S/IQ1_S/IQ1_M): random bytes, a finite `d`.
+fn block(mut g Rng, f int) List[u8]
+    bs := [66, 74, 82, 98, 110, 50, 56][f]
+    mut b := List[u8]()
+    if f != 6
+        b.push_f16_le(0.01)
+    for _i in b.len()..bs
+        b.push_u8(g.next(256))
+    if f == 6
+        # IQ1_M's d is the top nibble of each of its four scale words: 0x211f.
+        nib := [15, 1, 1, 2]
+        for i in 0..4
+            o := 48 + 2 * i + 1
+            b[o] = ((b[o].to_int() & 15) | (nib[i] << 4)).to_u8()
+    b
+
+fn call(f int, mut ys List[float], w bytes, xt bytes, sx List[float], nb int, r0 int, r1 int)
+    if f == 0
+        ys.rows_iq2_xxs(w, xt, sx, [], nb, r0, r1)
+    elif f == 1
+        ys.rows_iq2_xs(w, xt, sx, [], nb, r0, r1)
+    elif f == 2
+        ys.rows_iq2_s(w, xt, sx, [], nb, r0, r1)
+    elif f == 3
+        ys.rows_iq3_xxs(w, xt, sx, [], nb, r0, r1)
+    elif f == 4
+        ys.rows_iq3_s(w, xt, sx, [], nb, r0, r1)
+    elif f == 5
+        ys.rows_iq1_s(w, xt, sx, [], nb, r0, r1)
+    else
+        ys.rows_iq1_m(w, xt, sx, [], nb, r0, r1)
+
+fn main()
+    mut g := Rng(s: 11)
+    mut bad := 0
+    mut cases := 0
+    shapes := [
+        [1, 17, 1],
+        [2, 31, 5],
+        [1, 32, 4],
+        [3, 33, 3],
+        [1, 40, 9],
+        [2, 100, 6],
+        [40, 100, 5],
+        [1, 160, 2],
+        [2, 48, 13],
+    ]
+    for f in 0..7
+        for sh in shapes
+            nb := sh[0]
+            k := sh[1]
+            rows := sh[2] + 2
+            mut wl := List[u8]()
+            for _sb in 0..rows * nb
+                wl.extend(block(mut g, f))
+            w := bytes.from_list(wl)
+            cols := 256 * nb
+            xs := [[g.next(256) - 128 for _c in 0..cols] for _t in 0..k]
+            sx := [0.001 * (1 + g.next(1000)).to_float() for _i in 0..nb * k]
+            # The tokens in runs of 16, each its own block_i8.
+            mut runs := List[u8]()
+            mut t := 0
+            while t < k
+                c := (k - t).min(16)
+                mut one := List[u8]()
+                for j in t..t + c
+                    for v in xs[j]
+                        one.push_i8(v)
+                runs.extend(bytes.from_list(one).block_i8(cols).to_list())
+                t += c
+            mut ys := List[float]()
+            call(f, mut ys, w, bytes.from_list(runs), sx, nb, 1, rows - 1)
+            for tk in 0..k
+                mut one := List[u8]()
+                for v in xs[tk]
+                    one.push_i8(v)
+                mut y1 := List[float]()
+                call(
+                    f,
+                    mut y1,
+                    w,
+                    bytes.from_list(one).block_i8(cols),
+                    [sx[b * k + tk] for b in 0..nb],
+                    nb,
+                    1,
+                    rows - 1,
+                )
+                for r in 0..rows - 2
+                    cases += 1
+                    if ys[r * k + tk] != y1[r] and not (ys[r * k + tk].is_nan() and y1[r].is_nan())
+                        bad += 1
+    print("runs: {cases} sums, {bad} differ")
