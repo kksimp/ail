@@ -177,33 +177,69 @@ fn rq4k_scales_a2(mut a Asm)
 
 ## Sub-blocks `2c` and `2c + 1` of the row at r10 into `sumi` (ymm8 up) and `summs` (ymm10 up), as `mq4k_body` (AVX2) and
 ## `mq4k_dp_body` (VNNI) make them.
-fn rq4k_pair(mut a Asm, l int, nch int, tw int, c int)
-    if a.novnni
-        for m in 0..8
-            a.vpbroadcastd_m(l, 3, at(RSP, RQ4K_W + 64 * c + 4 * m))
-            a.vpbroadcastd_m(l, 6, at(RSP, RQ4K_W + 64 * c + 32 + 4 * m))
-            for tc in 0..nch
-                lo := at(RSI, (8 * (2 * c) + m) * tw * 4 + 32 * tc)
-                hi := at(RSI, (8 * (2 * c + 1) + m) * tw * 4 + 32 * tc)
-                if m == 0
-                    a.vpmaddubsw_m(l, tc, 3, lo)
-                    a.vpmaddubsw_m(l, 4 + tc, 6, hi)
-                else
-                    a.vpmaddubsw_m(l, 7, 3, lo)
-                    a.vpaddw(l, tc, tc, 7)
-                    a.vpmaddubsw_m(l, 7, 6, hi)
-                    a.vpaddw(l, 4 + tc, 4 + tc, 7)
-        for h in 0..2
-            j := 2 * c + h
-            a.vpbroadcastd_m(l, 12, at(RSP, 4 * j))
-            for tc in 0..nch
-                a.vpmaddwd(l, 7, 4 * h + tc, 12)
-                a.vpaddd(l, 8 + tc, 8 + tc, 7)
-        # `summs` of the pair: one `vpmaddwd` of the joined sums by the two mins.
-        a.vpbroadcastd_m(l, 13, at(RSP, RQ4K_MP + 4 * c))
+fn rq4k_pair_m8(mut a Asm, l int, nch int, tw int, c int)
+    for m in 0..8
+        a.vpbroadcastd_m(l, 3, at(RSP, RQ4K_W + 64 * c + 4 * m))
+        a.vpbroadcastd_m(l, 6, at(RSP, RQ4K_W + 64 * c + 32 + 4 * m))
         for tc in 0..nch
-            a.vpmaddwd_m(l, 7, 13, at(RSP, RQ4K_XS2 + 64 * c + 32 * tc))
-            a.vpaddd(l, 10 + tc, 10 + tc, 7)
+            lo := at(RSI, (8 * (2 * c) + m) * tw * 4 + 32 * tc)
+            hi := at(RSI, (8 * (2 * c + 1) + m) * tw * 4 + 32 * tc)
+            if m == 0
+                a.vpmaddubsw_m(l, tc, 3, lo)
+                a.vpmaddubsw_m(l, 4 + tc, 6, hi)
+            else
+                a.vpmaddubsw_m(l, 7, 3, lo)
+                a.vpaddw(l, tc, tc, 7)
+                a.vpmaddubsw_m(l, 7, 6, hi)
+                a.vpaddw(l, 4 + tc, 4 + tc, 7)
+
+fn rq4k_pair_tail(mut a Asm, l int, nch int, c int)
+    for h in 0..2
+        j := 2 * c + h
+        a.vpbroadcastd_m(l, 12, at(RSP, 4 * j))
+        for tc in 0..nch
+            a.vpmaddwd(l, 7, 4 * h + tc, 12)
+            a.vpaddd(l, 8 + tc, 8 + tc, 7)
+    # `summs` of the pair: one `vpmaddwd` of the joined sums by the two mins.
+    a.vpbroadcastd_m(l, 13, at(RSP, RQ4K_MP + 4 * c))
+    for tc in 0..nch
+        a.vpmaddwd_m(l, 7, 13, at(RSP, RQ4K_XS2 + 64 * c + 32 * tc))
+        a.vpaddd(l, 10 + tc, 10 + tc, 7)
+
+## Experiment (Zen 3 prompt probe): the AVX2 column-group loop rolled.
+RQ4K_ROLL := true
+
+fn rq4k_pair(mut a Asm, l int, nch int, tw int, c int)
+    if a.novnni and RQ4K_ROLL
+        # Column groups 1 to 7 as a loop (rax the weights in the frame, r9 the activations, rcx the count): a seventh of
+        # the code bytes, for cores that decode 16 bytes a clock when the loop is not in the op cache.
+        a.vpbroadcastd_m(l, 3, at(RSP, RQ4K_W + 64 * c))
+        a.vpbroadcastd_m(l, 6, at(RSP, RQ4K_W + 64 * c + 32))
+        for tc in 0..nch
+            a.vpmaddubsw_m(l, tc, 3, at(RSI, 8 * (2 * c) * tw * 4 + 32 * tc))
+            a.vpmaddubsw_m(l, 4 + tc, 6, at(RSI, 8 * (2 * c + 1) * tw * 4 + 32 * tc))
+        a.mov_rr(RAX, RSP)
+        a.alu_ri("add", RAX, RQ4K_W + 64 * c + 4)
+        a.mov_rr(R9, RSI)
+        a.alu_ri("add", R9, (16 * c + 1) * tw * 4)
+        a.mov_ri(RCX, 7)
+        mt := a.label()
+        a.bind(mt)
+        a.vpbroadcastd_m(l, 3, at(RAX, 0))
+        a.vpbroadcastd_m(l, 6, at(RAX, 32))
+        for tc in 0..nch
+            a.vpmaddubsw_m(l, 7, 3, at(R9, 32 * tc))
+            a.vpaddw(l, tc, tc, 7)
+            a.vpmaddubsw_m(l, 7, 6, at(R9, 8 * tw * 4 + 32 * tc))
+            a.vpaddw(l, 4 + tc, 4 + tc, 7)
+        a.alu_ri("add", RAX, 4)
+        a.alu_ri("add", R9, tw * 4)
+        a.alu_ri("sub", RCX, 1)
+        a.jcc(CC_NE, mt)
+    if a.novnni and not RQ4K_ROLL
+        rq4k_pair_m8(mut a, l, nch, tw, c)
+    if a.novnni
+        rq4k_pair_tail(mut a, l, nch, c)
         return
     for tc in 0..nch
         a.vpxor(l, tc, tc, tc)
