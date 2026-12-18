@@ -2260,7 +2260,9 @@ the same over a cache in Q8_0 blocks (`type.bytes.57`), keys and values alike po
 has its key at `ks[j][kb + t * step..]` and its value at `vs[j][vb + t * vstep..]`, each `hd / 32` blocks of 34 bytes,
 and number `i` of either is `d * w`, `d` the half-precision scale of its block and `w` its `i8` weight (exact in an
 `f32`); the rest is `attend_f16`'s, the same bits on every target. `hd` must be a multiple of 32 and `vstep` not
-negative, else it traps. *(ADR 1564, ADR 1583)*
+negative, else it traps. `out.attend_f16_ml(..)` and `out.attend_q8_0_ml(..)` take the same arguments as `attend_f16` and
+`attend_q8_0` and push the same `rows * hd` outputs, then `m` and `l` of each row in turn (`2 * rows` numbers, each an
+`f32` widened exactly), so a caller can merge rows computed over disjoint position ranges. *(ADR 1564, ADR 1583)*
 
 ```ail rules=type.bytes.65
 fn main()
