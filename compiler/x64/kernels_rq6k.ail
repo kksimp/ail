@@ -142,6 +142,30 @@ fn rq6s_group_a2(mut a Asm, l int, nch int, tw int, g int)
             a.vpmaddwd(l, 0, 0, 3)
             a.vpaddd(l, 6 + tc, 6 + tc, 0)
 
+## Experiment (Zen 3 prompt probe): the sixteen groups of `rq6s_group_a2` as a loop, rax = 4 g (the frame's scales and
+## weights by index), rcx the group's activations (rcx, `cx`, is unused in `sb`).
+RQ6S_ROLL := true
+
+fn rq6s_groups_rolled(mut a Asm, l int, nch int, tw int)
+    a.alu_rr("xor", RAX, RAX)
+    a.mov_rr(RCX, RSI)
+    gt := a.label()
+    a.bind(gt)
+    a.vpbroadcastd_m(l, 3, at_index(RSP, RAX, 1, RQ6S_SW))
+    for kp in 0..2
+        a.vpbroadcastd_m(l, 4, at_index(RSP, RAX, 4, 8 * kp))
+        a.vpbroadcastd_m(l, 5, at_index(RSP, RAX, 4, 8 * kp + 4))
+        for tc in 0..nch
+            a.vpmaddubsw_m(l, 0, 4, at(RCX, 2 * kp * tw * 4 + 32 * tc))
+            a.vpmaddubsw_m(l, 1, 5, at(RCX, (2 * kp + 1) * tw * 4 + 32 * tc))
+            a.vpaddw(l, 0, 0, 1)
+            a.vpmaddwd(l, 0, 0, 3)
+            a.vpaddd(l, 6 + tc, 6 + tc, 0)
+    a.alu_ri("add", RCX, 16 * tw)
+    a.alu_ri("add", RAX, 4)
+    a.alu_ri("cmp", RAX, 64)
+    a.jcc(CC_NE, gt)
+
 ## For `rq6s_group_a2`, once a row: each group's scale twice as words at rsp + `RQ6S_SW + 4 g` (`vpmovsxbw`, `vpunpcklwd`,
 ## `vpunpckhwd`), `32 * scale` as words at rsp + `RQ6S_SN + 2 g` (at most 4,096 in magnitude), and `isum` started at
 ## `sum(scale * -32 * sum(x))`: `vpmaddwd` of two groups' `32 * scale` against their `-sum(x)` as words (`RQ6S_XW`, made
@@ -251,8 +275,11 @@ fn rq6k_body(mut a Asm, l int, nch int, tw int, sbs bool)
         a.vcvtph2ps_y(7, 7)
         a.vcvtps2pd(7, 7)
         rq6k_scales(mut a)
-    for g in 0..16
-        rq6k_group(mut a, l, nch, tw, g, sbs)
+    if sbs and a.novnni and RQ6S_ROLL
+        rq6s_groups_rolled(mut a, l, nch, tw)
+    else
+        for g in 0..16
+            rq6k_group(mut a, l, nch, tw, g, sbs)
     if sbs
         rq6s_fold(mut a, l, nch)
     for q in 0..nacc
