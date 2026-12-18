@@ -1165,6 +1165,30 @@ fn main() ! Trapped
     print(h.wait()?)         # 2997
 ```
 
+**conc.par.29** — *(experimental)* `task.hold(true)` called on the main thread keeps the workers of the
+default pool with that thread's parallel regions until `task.hold(false)`. A region started meanwhile is not
+queued: its chunks (four per thread, `conc.par.17`'s split) are shared out in fixed blocks, the first to the main
+thread and the next to each held worker in turn, so a worker runs the same part of a loop each time; a thread
+that ends its block takes, in order from there, the chunks no thread has started. Between regions a held
+worker looks for the next one with a spin-wait hint, gives its core away once in 256 looks after 50
+microseconds, and sleeps after 1 millisecond; a task queued meanwhile, a collection and a lowered cap
+(`conc.par.18`) are served as without the hold. `task.hold` does nothing on a worker, in the spare pool,
+with one thread, under `--deterministic`, and with `AIL_HOLD=0` in the environment; a second `true` or
+`false` in a row does nothing. Only where and when chunks run changes: results, traps (the first trapping
+iteration in order) and effects are those of `conc.par.1`. `task.hold` has the `io` effect.
+*(ADR 1606)*
+
+```ail rules=conc.par.29
+fn main()
+    mut out := [0 for _ in 0..64]
+    task.hold(true)
+    for k in 0..100
+        par for i in 0..64
+            out[i] = i * k
+    task.hold(false)
+    print(out[63])   # 6237
+```
+
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).
 `task.set_threads(n)` sets the cap to `n`, clamped to 1 to 64, from the next
