@@ -2585,10 +2585,12 @@ Weight `j` is `d / 8 * (2s + 1) * size * sign`, as ggml's `dequantize_row_iq2_*`
 `sum((2s + 1) * size * sign * x)` of a super-block (three planes: `s0 + 256 * s1 + 65536 * s2`), and each row adds its
 super-blocks in order as `acc = acc + sx * (d * 0.125 * v)`, every multiply and add rounded on its own, so the bits are
 the same on every target. `xt` is one token's plane (`block_i8(256 * nb)`) or its three digit planes as they are
-(`3 * 256 * nb` bytes), or 2 to 16 tokens of one plane in the lanes of `block_i8` (`type.bytes.24`); `sx` holds one number
+(`3 * 256 * nb` bytes), or 2 to 16 tokens of one plane in the lanes of `block_i8` (`type.bytes.24`), or more tokens
+in runs of 16, one after the other, each run `block_i8(256 * nb)` of its own tokens (the last run's lanes those of its
+count: 1, 4, 8 or 16); `sx` holds one number
 a super-block and token at `block * k + token` (`k = sx.len() / nb`), and `(r1 - r0) * k` floats are pushed, element
-`row * k + token`, each the float that token alone gives. `cx` must be empty. Another shape, rows outside `w` or more
-than 2^27 floats trap. *(ADR 1573)*
+`row * k + token`, each the float that token alone gives. `cx` must be empty. Another shape, more than 2^20 tokens, rows
+outside `w` or more than 2^27 floats trap. *(ADR 1573; runs of 16: provisional ADR, number from the integrator)*
 
 ```ail rules=type.bytes.73
 fn main()
