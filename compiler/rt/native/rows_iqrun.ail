@@ -1,0 +1,143 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The I-quant runs (type.bytes.73 and .74, provisional ADR): a call of `rows_iq2_*`, `rows_iq3_*` or `rows_iq1_*` with
+## more than 16 tokens has them in runs of sixteen, each run `block_i8(256 * nb)` of its tokens (16 lanes; the last run
+## its own lanes), end to end. On x86-64 a call's full runs go to the run kernels (`rt.vec_iqrun*`,
+## compiler/x64/kernels_iqrun.ail) a few runs at a time (`iqrun_most`), so each super-block of a row is made once for
+## those runs, not once a sixteen; the others take each run as a call of up to 16 tokens.
+
+## The control words of a run call, past those of `rows_iq2` and `rows_iq3` (0 the weights of the first row, 16 the rows,
+## 24 `nb`, 48 the columns, 56 the bytes of a row, 64 and 72 the tables, 88 the scratch of `IQRUN_END` bytes): 8 the
+## runs made unsigned (`16 * cols * runs` bytes), 32 the first run's `sx` (`sx` of the call, one double a super-block and
+## token at `block * k + token`), 40 the first run's doubles out (element `row * k + token`), 96 the runs in the lanes,
+## 104 the runs, 112 a row's doubles out in bytes (`8 * k`).
+
+## Whether a call's full runs go to the run kernels: x86-64 with the kernels assembled.
+fn iqrun_on(iq2 bool) bool
+    riq3_x64() and (if iq2 then riq2_fast() else riq3_fast())
+
+## The runs a run call takes at once: as many as keep their activations within 512 KiB (an L2), 1 to 8.
+fn iqrun_most(cols int) int
+    (524288 / (16 * cols)).max(1).min(8)
+
+## The scratch a run call needs past the control words: its runs made unsigned and the kernel's tiles and words.
+fn iqrun_need(cols int) int
+    16 * cols * iqrun_most(cols) + 2304
+
+## The lanes of a run of `c` tokens (`type.bytes.24`): 1, 4, 8 or 16.
+fn iqrun_lanes(c int) int
+    if c == 1 then 1 elif c <= 4 then 4 elif c <= 8 then 8 else 16
+
+## The bytes of `k` tokens' activations of `cols` columns in runs: whether `n` is that.
+fn iqrun_bytes_ok(n int, cols int, k int) bool
+    full := k / 16
+    left := k - 16 * full
+    n == cols * (16 * full + (if left == 0 then 0 else iqrun_lanes(left)))
+
+## Runs `0` to `full - 1` of the call (`xa` its lanes, `sa` its `sx`, `y` its doubles out, `k` its tokens), `most` at a
+## time, on the run kernels. `blk` holds the call's words; `xs` is the scratch for the runs made unsigned and `tile` the
+## kernel's.
+fn iqrun_full(
+    iq2 bool,
+    fmt int,
+    blk int,
+    wa int,
+    xa int,
+    xs int,
+    tile int,
+    sa int,
+    y int,
+    rows int,
+    k int,
+    full int,
+)
+    cols := load64(blk + 48)
+    most := iqrun_most(cols)
+    mut g0 := 0
+    while g0 < full
+        gn := (full - g0).min(most)
+        store64(blk, wa)
+        store64(blk + 8, xs)
+        store64(blk + 16, rows)
+        store64(blk + 32, sa + 128 * g0)
+        store64(blk + 40, y + 128 * g0)
+        store64(blk + 88, tile)
+        store64(blk + 96, xa + 16 * cols * g0)
+        store64(blk + 104, gn)
+        store64(blk + 112, 8 * k)
+        iqrun_call(iq2, fmt, blk)
+        g0 += gn
+
+fn iqrun_call(iq2 bool, fmt int, blk int)
+    if iq2
+        if fmt == 0
+            vec_iqrun2_xxs(blk)
+        elif fmt == 1
+            vec_iqrun2_xs(blk)
+        else
+            vec_iqrun2_s(blk)
+    elif fmt == 0
+        vec_iqrun3_xxs(blk)
+    elif fmt == 1
+        vec_iqrun3_s(blk)
+    elif fmt == 2
+        vec_iqrun3_1s(blk)
+    else
+        vec_iqrun3_1m(blk)
+
+## The kernels' definitions.
+fn vec_iqrun2_xxs(blk int)
+    iqrun_def(blk, true, 0)
+
+fn vec_iqrun2_xs(blk int)
+    iqrun_def(blk, true, 1)
+
+fn vec_iqrun2_s(blk int)
+    iqrun_def(blk, true, 2)
+
+fn vec_iqrun3_xxs(blk int)
+    iqrun_def(blk, false, 0)
+
+fn vec_iqrun3_s(blk int)
+    iqrun_def(blk, false, 1)
+
+fn vec_iqrun3_1s(blk int)
+    iqrun_def(blk, false, 2)
+
+fn vec_iqrun3_1m(blk int)
+    iqrun_def(blk, false, 3)
+
+## What a run kernel does: each run of sixteen tokens taken out of the lanes, its `sx` gathered, its rows run by the
+## sixteen-token definition and its sums put at element `row * k + token` (the scratch past `blk[88]` holds the run's
+## `sx`, then its rows' sums).
+fn iqrun_def(blk int, iq2 bool, fmt int)
+    wa := load64(blk)
+    xs := load64(blk + 8)
+    rows := load64(blk + 16)
+    nb := load64(blk + 24)
+    sa := load64(blk + 32)
+    y := load64(blk + 40)
+    cols := load64(blk + 48)
+    xa := load64(blk + 96)
+    gn := load64(blk + 104)
+    k := load64(blk + 112) / 8
+    ss := load64(blk + 88) + 2304
+    os := ss + 128 * nb
+    for g in 0..gn
+        riq2_take(xa + 16 * cols * g, xs, nb, 16, 0, 16)
+        for j in 0..16
+            for b in 0..nb
+                store64(ss + 8 * (b * 16 + j), load64(sa + 8 * (b * k + 16 * g + j)))
+        store64(blk, wa)
+        store64(blk + 8, xs)
+        store64(blk + 16, rows)
+        store64(blk + 32, ss)
+        store64(blk + 40, os)
+        if iq2
+            riq2_tdef(blk, fmt, 16)
+        else
+            riq3_tdef(blk, fmt, 16)
+        for r in 0..rows
+            for j in 0..16
+                store64(y + 8 * (r * k + 16 * g + j), load64(os + 8 * (r * 16 + j)))
