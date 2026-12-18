@@ -170,10 +170,14 @@ fn rows_q6kfs(ys List[float], wa int, xt str, sd int, cd int, nb int, k int, tw 
     ps := base + 64
     pc := ps + 4 * tw * groups
     sc := pc + 4 * tw * groups
-    for g in 0..groups
-        for j in 0..tw
-            storef32(ps + 4 * (g * tw + j), if j < k then loadf(sd + 8 * (g * k + j)) else 0.0)
-            storef32(pc + 4 * (g * tw + j), if j < k then loadf(cd + 8 * (g * k + j)) else 0.0)
+    if k == tw
+        vec_narrow(ps, sd, groups * tw)
+        vec_narrow(pc, cd, groups * tw)
+    else
+        for g in 0..groups
+            for j in 0..tw
+                storef32(ps + 4 * (g * tw + j), if j < k then loadf(sd + 8 * (g * k + j)) else 0.0)
+                storef32(pc + 4 * (g * tw + j), if j < k then loadf(cd + 8 * (g * k + j)) else 0.0)
     store64(blk + 8, nb)
     store64(blk + 24, str_addr(xt) + 16)
     store64(blk + 32, ps)
@@ -194,8 +198,11 @@ fn rows_q6kfs(ys List[float], wa int, xt str, sd int, cd int, nb int, k int, tw 
             vec_rq6ks(blk)
         else
             vec_rq6ks_a2(blk)
-        for r in 0..b - a
-            for j in 0..k
-                storef(yo + 8 * (r * k + j), loadf32(sc + 4 * (r * tw + j)))
+        # The singles out as doubles (`rt.vec_widen`, exact), a chunk at once when every lane is a token.
+        if k == tw
+            vec_widen(yo, sc, (b - a) * tw)
+        else
+            for r in 0..b - a
+                vec_widen(yo + 8 * r * k, sc + 4 * r * tw, k)
         store64(yq, load64(yq) + (b - a) * k)
         a = b

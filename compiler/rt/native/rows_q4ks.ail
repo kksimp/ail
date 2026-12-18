@@ -195,9 +195,12 @@ fn rows_q4kfs(ys List[float], wa int, xt str, sd int, nb int, k int, tw int, row
     blk := base
     pp := base + 64
     sc := pp + 4 * tw * nb
-    for h in 0..nb
-        for j in 0..tw
-            storef32(pp + 4 * (h * tw + j), if j < k then loadf(sd + 8 * (h * k + j)) else 0.0)
+    if k == tw
+        vec_narrow(pp, sd, nb * tw)
+    else
+        for h in 0..nb
+            for j in 0..tw
+                storef32(pp + 4 * (h * tw + j), if j < k then loadf(sd + 8 * (h * k + j)) else 0.0)
     store64(blk + 8, nb)
     store64(blk + 24, str_addr(xt) + 16)
     store64(blk + 32, pp)
@@ -217,8 +220,11 @@ fn rows_q4kfs(ys List[float], wa int, xt str, sd int, nb int, k int, tw int, row
             vec_rq4ks(blk)
         else
             vec_rq4ks_a2(blk)
-        for r in 0..b - a
-            for j in 0..k
-                storef(yo + 8 * (r * k + j), loadf32(sc + 4 * (r * tw + j)))
+        # The singles out as doubles (`rt.vec_widen`, exact), a chunk at once when every lane is a token.
+        if k == tw
+            vec_widen(yo, sc, (b - a) * tw)
+        else
+            for r in 0..b - a
+                vec_widen(yo + 8 * r * k, sc + 4 * r * tw, k)
         store64(yq, load64(yq) + (b - a) * k)
         a = b
