@@ -27,6 +27,9 @@ fn rows_qk2(
     r0 int,
     r1 int,
 )
+    if q6 and r1 - r0 >= 4 and vec_rows4q62_ok() == 1
+        rows_q6k2(ys, w, wo, xt, sx, cx, nb, r0, r1)
+        return
     k := 2
     rows := r1 - r0
     cols := 256 * nb
@@ -208,3 +211,112 @@ fn vec_rows4q_2(blk int)
         store64(b + 32, load64(blk + 32) + 8 * t * load64(blk + 24))
         store64(b + 40, load64(blk + 40) + t * load64(blk + 80))
         rows4q_def(b, 1)
+
+## 1 where `rt.vec_rows4q6_2` is assembled (ARM64); this body (0) is what other targets run.
+fn vec_rows4q62_ok() int
+    0
+
+## `rows_qk2` for Q6_K with both tokens in one pass of `rt.vec_rows4q6_2` over each group of four rows: both tokens'
+## columns copied out of the lanes one after the other, their scales and offsets likewise, token `t`'s rows at
+## `t * rows + row` of the scratch, then put at `row * 2 + token` at the end of `ys`.
+fn rows_q6k2(
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    k := 2
+    rows := r1 - r0
+    cols := 256 * nb
+    per := 16 * nb
+    rb := 210 * nb
+    tw := load64(str_addr(xt)) / cols
+    xa := str_addr(xt) + 16
+    sxa := load64(list_addr(sx) + 16)
+    cxa := load64(list_addr(cx) + 16)
+    ko := 128
+    xo := (ko + 512 * nb + 63) / 64 * 64
+    so := xo + k * cols
+    co := so + 8 * k * per
+    yo := co + 8 * k * per
+    need := yo + 8 * k * rows
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    yq := list_addr(ys)
+    y := load64(yq + 16) + 8 * load64(yq)
+    blk := base
+    rows_qk_cols(base + xo, xa, cols, tw, k)
+    for t in 0..k
+        for i in 0..per
+            storef(base + so + 8 * (t * per + i), loadf(sxa + 8 * (i * k + t)))
+            storef(base + co + 8 * (t * per + i), loadf(cxa + 8 * (i * k + t)))
+    quads := rows / 4
+    store64(blk, str_addr(w) + 16 + wo + r0 * rb)
+    store64(blk + 8, base + xo)
+    store64(blk + 16, quads)
+    store64(blk + 24, nb)
+    store64(blk + 32, base + so)
+    store64(blk + 40, base + yo)
+    store64(blk + 48, cols)
+    store64(blk + 56, rb)
+    store64(blk + 64, base + ko)
+    store64(blk + 72, base + co)
+    store64(blk + 80, 8 * rows)
+    vec_rows4q6_2(blk)
+    done := 4 * quads
+    if done < rows
+        for t in 0..k
+            store64(blk, str_addr(w) + 16 + wo + (r0 + done) * rb)
+            store64(blk + 8, base + xo + t * cols)
+            store64(blk + 16, rows - done)
+            store64(blk + 32, base + so + 8 * t * per)
+            store64(blk + 40, base + yo + 8 * (t * rows + done))
+            store64(blk + 72, base + co + 8 * t * per)
+            rows4q6_def(blk, 1)
+    for t in 0..k
+        for r in 0..rows
+            storef(y + 8 * (r * k + t), loadf(base + yo + 8 * (t * rows + r)))
+    store64(yq, load64(yq) + k * rows)
+
+## The columns of `k` tokens out of the lanes at `xa` (`tw` of them, `block_i8`'s layout) to `dst`, one token after the
+## other: column `c` of token `t` is byte `c % 4` of lane `t` of column group `c / 4`. With two tokens in two lanes, groups
+## `g` and `g + 1` are 16 bytes, token 0's halves at 0 and 8, token 1's at 4 and 12.
+fn rows_qk_cols(dst int, xa int, cols int, tw int, k int)
+    if tw == 2 and k == 2
+        lo := 4294967295
+        for g in 0..cols / 8
+            a := load64(xa + 16 * g)
+            b := load64(xa + 16 * g + 8)
+            store64(dst + 8 * g, (a & lo) | (b << 32))
+            store64(dst + cols + 8 * g, ((a >> 32) & lo) | (b & (lo << 32)))
+    else
+        for t in 0..k
+            for g in 0..cols / 4
+                src := xa + (g * tw + t) * 4
+                d := dst + t * cols + 4 * g
+                store8(d, load8(src))
+                store8(d + 1, load8(src + 1))
+                store8(d + 2, load8(src + 2))
+                store8(d + 3, load8(src + 3))
+
+## The kernel (assembled on ARM64, compiler/a64/kernels_rows4q62.ail; this body is its definition): `rt.vec_rows4q6_1`'s
+## `blk` for two tokens, token 1's activations at `+ blk[48]`, its `sx` and `cx` at `+ 128 nb` and its rows at `+ blk[80]`
+## from token 0's; each token's rows are `rows4q6_def`'s for it alone.
+fn vec_rows4q6_2(blk int)
+    b := alloc_raw(88, KIND_ATOMIC)
+    for t in 0..2
+        for i in 0..11
+            store64(b + 8 * i, load64(blk + 8 * i))
+        nb := load64(blk + 24)
+        store64(b + 8, load64(blk + 8) + t * load64(blk + 48))
+        store64(b + 16, 4 * load64(blk + 16))
+        store64(b + 32, load64(blk + 32) + 128 * t * nb)
+        store64(b + 40, load64(blk + 40) + t * load64(blk + 80))
+        store64(b + 72, load64(blk + 72) + 128 * t * nb)
+        rows4q6_def(b, 1)
