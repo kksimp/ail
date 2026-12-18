@@ -153,7 +153,7 @@ fn rows_iq2(
             and most == 16 then 16 elif k - t0 >= 8
             and most >= 8 then 8 else (k - t0).min(most.min(4))
         if g == 16 and mm
-            riq2_take(xa, xs, nb, tw, t0, g, true)
+            riq2_take_in(xa, xs, nb, tw, t0, g, true)
         else
             riq2_take_at(blk, xa, xs, nb, tw, t0, g)
         for j in 0..g
@@ -188,7 +188,7 @@ fn riq2_take_at(blk int, xa int, xs int, nb int, tw int, t0 int, g int)
         else
             vec_riq2_take16(blk)
     else
-        riq2_take(xa, xs, nb, tw, t0, g, false)
+        riq2_take(xa, xs, nb, tw, t0, g)
 
 ## The kernels' definitions (`blk[24]` is `nb`).
 fn vec_riq2_take8(blk int)
@@ -199,7 +199,6 @@ fn vec_riq2_take8(blk int)
         load64(blk + 112),
         load64(blk + 120),
         8,
-        false,
     )
 
 fn vec_riq2_take16(blk int)
@@ -210,12 +209,15 @@ fn vec_riq2_take16(blk int)
         load64(blk + 112),
         load64(blk + 120),
         16,
-        false,
     )
 
 ## With `pk` (sixteen tokens for `vec_iq2mm_*`) the tokens go in pairs instead: 8-byte chunk `c` (0 to 31) of super-block
 ## `b` of token `j` at `xs + 4096 * b + 512 * (c / 4) + 64 * (j / 2) + 16 * (c % 4) + 8 * (j % 2)` (the paired layout).
-fn riq2_take(xa int, xs int, nb int, tw int, t0 int, g int, pk bool)
+fn riq2_take(xa int, xs int, nb int, tw int, t0 int, g int)
+    riq2_take_in(xa, xs, nb, tw, t0, g, false)
+
+## `riq2_take`, the tokens paired where `pk` (above).
+fn riq2_take_in(xa int, xs int, nb int, tw int, t0 int, g int, pk bool)
     # Chunk `l` of block `ib` of super-block `b` of token `j` at `xs + bs * b + jo + is * ib + ls * l`, the next token's
     # `nx` further.
     bs := if pk then 4096 else 256 * g
