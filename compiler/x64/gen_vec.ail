@@ -51,12 +51,16 @@ fn Gen.put_vec(mut self, v int, x int)
 
 ## `base[index + fimm]` and the element after it, 8 bytes each.
 fn Gen.vec_mem(mut self, i mir.Inst) Mem
+    self.vec_mem_at(i, 0)
+
+## `vec_mem`'s address `extra` bytes on.
+fn Gen.vec_mem_at(mut self, i mir.Inst, extra int) Mem
     b := gpr(i.arg(0), S0)
-    # `imm` 1: the index is a byte offset (vecmap.ail); `imm` 2 too, of singles (native.vec.14).
-    scale := if i.imm == 1 or i.imm == 2 or i.imm == 3 then 1 else 8
+    # `imm` 1: the index is a byte offset (vecmap.ail); `imm` 2, 3 and 4 too, of singles (native.vec.14).
+    scale := if i.imm >= 1 and i.imm <= 4 then 1 else 8
     if k := imm32(i.arg(1))
-        return at(b, scale * k + 8 * i.elem_off())
-    at_index(b, gpr(i.arg(1), S1), scale, 8 * i.elem_off())
+        return at(b, scale * k + 8 * i.elem_off() + extra)
+    at_index(b, gpr(i.arg(1), S1), scale, 8 * i.elem_off() + extra)
 
 ## The `Vec4` forms (native.vec.5): the same operations on a ymm register's four doubles.
 fn Gen.vec4_inst(mut self, i mir.Inst)
@@ -70,6 +74,11 @@ fn Gen.vec4_inst(mut self, i mir.Inst)
             elif i.imm == 3
                 # Eight singles as they are (native.vec.14).
                 a.vmovups_rm(d, mem)
+            elif i.imm == 4
+                # Eight doubles narrowed to singles, each an `f32` number (native.vec.14).
+                a.vcvtpd2ps_rm(X1, self.vec_mem_at(i, 32))
+                a.vcvtpd2ps_rm(d, self.vec_mem(i))
+                a.vinsertf128_hi(d, d, X1)
             else
                 a.vmovupd_rm(d, mem)
             self.put_vec(i.dst, d)
@@ -81,6 +90,13 @@ fn Gen.vec4_inst(mut self, i mir.Inst)
                 a.vmovups_mr128(self.vec_mem(i), X1)
             elif i.imm == 3
                 a.vmovups_mr(self.vec_mem(i), x)
+            elif i.imm == 4
+                # Eight singles widened to doubles (exact).
+                a.vcvtps2pd(X1, x)
+                a.vmovupd_mr(self.vec_mem(i), X1)
+                a.vextractf128_hi(X1, x)
+                a.vcvtps2pd(X1, X1)
+                a.vmovupd_mr(self.vec_mem_at(i, 32), X1)
             else
                 a.vmovupd_mr(self.vec_mem(i), x)
         "vsplat" =>
@@ -115,7 +131,11 @@ fn Gen.vec4_inst(mut self, i mir.Inst)
             xa := self.vreg(i.arg(0), X0)
             xb := self.vreg(i.arg(1), X1)
             d := out_xmm(i.dst, X0)
-            a.vcmppd_rrr(d, xa, xb, cmp_predicate(i.imm))
+            if i.imm >= 16
+                # Singles (`imm` 16 + the predicate, vecexp32.ail).
+                a.vcmpps_rrr(d, xa, xb, cmp_predicate(i.imm - 16))
+            else
+                a.vcmppd_rrr(d, xa, xb, cmp_predicate(i.imm))
             self.put_vec(i.dst, d)
         "vround" =>
             xa := self.vreg(i.arg(0), X0)
@@ -124,6 +144,9 @@ fn Gen.vec4_inst(mut self, i mir.Inst)
                 # Each lane rounded to `f32` and widened back (native.vec.14).
                 a.vcvtpd2ps(d, xa)
                 a.vcvtps2pd(d, d)
+            elif i.imm == 4
+                # The floor of singles (vecexp32.ail).
+                a.vroundps(d, xa, 9)
             else
                 a.vroundpd(d, xa, if i.imm == 0 then 9 else 10)
             self.put_vec(i.dst, d)
@@ -135,7 +158,11 @@ fn Gen.vec4_inst(mut self, i mir.Inst)
         "vshl" =>
             xa := self.vreg(i.arg(0), X0)
             d := out_xmm(i.dst, X0)
-            a.vpsllq(d, xa, i.imm)
+            if i.imm >= 64
+                # 32-bit lanes shifted by `imm - 64` (vecexp32.ail).
+                a.vpslld(d, xa, i.imm - 64)
+            else
+                a.vpsllq(d, xa, i.imm)
             self.put_vec(i.dst, d)
         "vshr" =>
             xa := self.vreg(i.arg(0), X0)
@@ -205,6 +232,9 @@ fn Gen.vec_inst(mut self, i mir.Inst)
             elif i.imm == 3
                 # Four singles as they are (native.vec.14).
                 a.vmovups_rm128(d, mem)
+            elif i.imm == 4
+                # Four doubles narrowed to singles.
+                a.vcvtpd2ps_rm(d, mem)
             else
                 a.vmovupd_rm128(d, mem)
             self.put_vec(i.dst, d)
@@ -215,6 +245,9 @@ fn Gen.vec_inst(mut self, i mir.Inst)
                 a.vmovsd_mr(self.vec_mem(i), X1)
             elif i.imm == 3
                 a.vmovups_mr128(self.vec_mem(i), x)
+            elif i.imm == 4
+                a.vcvtps2pd(X1, x)
+                a.vmovupd_mr(self.vec_mem(i), X1)
             else
                 a.vmovupd_mr128(self.vec_mem(i), x)
         "vfadd" | "vfsub" | "vfmul" | "vfdiv" =>
@@ -249,7 +282,10 @@ fn Gen.vec_inst(mut self, i mir.Inst)
             xa := self.vreg(i.arg(0), X0)
             xb := self.vreg(i.arg(1), X1)
             d := out_xmm(i.dst, X0)
-            a.vcmppd128(d, xa, xb, cmp_predicate(i.imm))
+            if i.imm >= 16
+                a.vcmpps128(d, xa, xb, cmp_predicate(i.imm - 16))
+            else
+                a.vcmppd128(d, xa, xb, cmp_predicate(i.imm))
             self.put_vec(i.dst, d)
         "vround" =>
             xa := self.vreg(i.arg(0), X0)
@@ -257,6 +293,8 @@ fn Gen.vec_inst(mut self, i mir.Inst)
             if i.imm == 2
                 a.vcvtpd2ps128(d, xa)
                 a.vcvtps2pd128(d, d)
+            elif i.imm == 4
+                a.vroundps128(d, xa, 9)
             else
                 a.vroundpd128(d, xa, if i.imm == 0 then 9 else 10)
             self.put_vec(i.dst, d)
@@ -268,7 +306,10 @@ fn Gen.vec_inst(mut self, i mir.Inst)
         "vshl" =>
             xa := self.vreg(i.arg(0), X0)
             d := out_xmm(i.dst, X0)
-            a.vpsllq128(d, xa, i.imm)
+            if i.imm >= 64
+                a.vpslld128(d, xa, i.imm - 64)
+            else
+                a.vpsllq128(d, xa, i.imm)
             self.put_vec(i.dst, d)
         "vshr" =>
             xa := self.vreg(i.arg(0), X0)

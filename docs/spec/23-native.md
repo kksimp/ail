@@ -1356,8 +1356,11 @@ writes is a `List[f32]`. When every `+ - * /` of the body is read only by its ro
 a value that holds an `f32` number (of type `f32`, a rounding to `f32`, or a constant that is one), the lanes stay
 singles and each operation is the single-precision one: the double result of two singles' sum, difference or
 product is exact and their quotient is rounded more finely than the single, so the rounding after it gives the same
-bits. `AIL_OPT_OFF=vsingle` keeps such a loop scalar, `AIL_OPT_OFF=vps` keeps its lanes doubles.
-*(ADR 1593, provisional)*
+bits. `AIL_OPT_OFF=vsingle` keeps such a loop scalar, `AIL_OPT_OFF=vps` keeps its lanes doubles. In single lanes
+`exp` of an `f32` (type.num.20) is its operations on every lane, with the scalar bits. A loop over `List[float]` whose
+every loaded element is read only by `to_f32()` and whose every stored value is an `f32` number runs in single lanes
+too: a load narrows the doubles (the rounding `to_f32()` does), a store widens them (exactly).
+`AIL_OPT_OFF=vwideps` keeps such a loop in double lanes. *(ADR 1593, ADR 1599, provisional)*
 
 ```ail rules=native.vec.14
 fn step(mut st List[f32], dt List[f32], a f32)
