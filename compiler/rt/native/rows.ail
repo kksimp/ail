@@ -96,9 +96,12 @@ fn rows_q_check(
     r0 int,
     r1 int,
 ) int
-    # Kinds 64 and up (type.bytes.98) take their format's checks for one plane: `cx` as long as `sx`.
+    # Kinds 64 and up (type.bytes.98) take their format's checks for one plane: `cx` as long as `sx`, or empty for Q4_K.
     if kind >= 64
-        if load64(list_addr(cx)) != load64(list_addr(sx))
+        if kind == 66
+            if nb >= 1 and load64(str_addr(xt)) == 768 * nb
+                return 3
+        elif load64(list_addr(cx)) != load64(list_addr(sx))
             return 4
         return rows_q_check(kind - 64, wn, xt, sx, cx, nb, r0, r1)
     if nb < 1 or nb > 1048576
@@ -688,7 +691,9 @@ fn rows_q(
         tw1 := load64(str_addr(xt)) / (nb * bq_xstride(kind - 64))
         k1 := load64(list_addr(sx)) / nb
         rows_room(ys, rows * k1)
-        if rows > 0
+        if rows > 0 and kind == 66
+            rows_q4ks(ys, w, wo, xt, sx, nb, r0, r1, k1, tw1)
+        elif rows > 0
             rows_qs(kind - 64, ys, w, wo, xt, sx, cx, nb, r0, r1, k1, tw1)
         return
     stride := bq_stride(kind)
@@ -755,7 +760,7 @@ fn rows_q(
     # Q4_K, two or more tokens: the sums of a chunk's rows and their fold in token lanes, with no heap block a call
     # (`rows_q4k_lanes`, rt/native/rows_q4k3.ail).
     if kind == 2 and k >= 2
-        rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 1)
+        rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 1, false)
         return
     # Q5_K, two or more tokens, the same way with its fold (rt/native/rows_q5kk.ail).
     if kind == 4 and k >= 2
