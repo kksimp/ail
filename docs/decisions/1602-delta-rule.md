@@ -40,6 +40,15 @@ The scan as an AIL loop already shared the loads of `o` over four state columns 
 is smaller than for the delta rule. A separate name rather than a flag on `delta_rule`: the two orders of operations
 give different bits.
 
+### Amendment (2026-12-18): `wkv7`
+
+RWKV-7's token step over a head's state has the same shape with two sweeps: `sa`, each column's sum of `nk[j] * x`
+down the rows, then each element `e = x * w[j] + v[i] * k[j] + sa[i] * b[j]` with `y` adding `e * r[j]` down the rows
+(ggml's `rwkv_wkv7` in f32). As AIL loops (ail-llm's `wkv_sa32` and `wkv_col32`), `sa` and `y` were loaded and stored
+every row; `s.wkv7(at, n, w, k, b, r, nk, v, ou)` (type.coll.42) keeps 16 columns of `sa`, `y` and `v` in registers
+through both sweeps. Its outputs are overwritten rather than added to, since both sums start from 0 each token. The
+order of operations is the loop's, so the bits are the same.
+
 ## Rejected alternatives
 
 - **A dot product in eight lanes with a fixed tree order, the state by rows:** llama.cpp's shape, but it changes the
