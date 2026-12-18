@@ -1915,8 +1915,10 @@ Q4_0 and Q8_0 with `cx` empty (three lanes a token): `term = d * sx * v`; with `
 and `dmin` the first two half-precision numbers of the super-block and `sumi`, `summs` the two sums of `type.bytes.30`.
 Every row and token adds its blocks in order as `acc = acc + term`, unfused. For one token `rows_q4_k` and `rows_q8_0` also take
 the three digit planes as they are (`xt` of `3 * 256 * nb` bytes for Q4_K and `3 * 32 * nb` for Q8_0, `sx` one number a
-block or super-block, `cx` empty), `v = s0 + 256 * s1 + 65536 * s2`. Traps as for `type.bytes.32`. *(ADR 1346, ADR 1452,
-ADR 1586)*
+block or super-block, `cx` empty), `v = s0 + 256 * s1 + 65536 * s2`. `rows_q4_k` also takes more than 16 tokens (up to
+2^20, `cx` empty) in runs of 16, one after the other, each run `block_i8(256 * nb)` of its own tokens (the last run's lanes
+those of its count: 1, 4, 8 or 16), each float the one its token gives alone. Traps as for `type.bytes.32`. *(ADR 1346,
+ADR 1452, ADR 1586; runs of 16: provisional ADR, number from the integrator)*
 
 ```ail rules=type.bytes.32,type.bytes.33
 fn main()
@@ -2010,7 +2012,8 @@ super-blocks in order as `acc = acc + (d * sx) * isum`, every multiply and add r
 `sum(scale * v)` of `type.bytes.55`. It pushes `(r1 - r0) * k` floats, element `row * k + token`. The results are the same
 bits on every target, and a token gives the same float alone or in lanes. A trap unless `nb` is 1 to 1048576, the rows lie
 inside `w`, `sx` is a non-empty multiple of `nb` long, and `xt` is one token's bytes with `k` 1 or lanes holding `k` tokens at
-least. *(ADR 1582)*
+least. More than 16 tokens (up to 2^20) come in runs of 16 as `rows_q4_k` takes them (`type.bytes.33`), each float the one
+its token gives alone. *(ADR 1582; runs of 16: provisional ADR, number from the integrator)*
 
 ```ail rules=type.bytes.80
 fn main()
@@ -2097,7 +2100,8 @@ they are (`3 * 256 * nb` bytes, the sums joined as `s0 + 256 * s1 + 65536 * s2`)
 lanes of `block_i8`; `cx` is empty. Each row and token adds its super-blocks in order as `acc = acc + sx * (d * sumi - dmin *
 summs)`, every multiply and add rounded on its own, so the result is that of `sums_q5_k` and that fold written out, on every
 target. It pushes `(r1 - r0) * k` floats, element `row * k + token`, `sx` at `block * k + token`, and traps as `rows_q4_k`
-does. *(ADR 1514)*
+does. More than 16 tokens (up to 2^20) come in runs of 16 as `rows_q4_k` takes them (`type.bytes.33`), each float the one its
+token gives alone. *(ADR 1514; runs of 16: provisional ADR, number from the integrator)*
 
 ```ail rules=type.bytes.62
 fn main()
