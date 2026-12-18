@@ -13,7 +13,7 @@ derive  45 items
 doc  18 items
 doctor  25 items
 edit  100 items
-explain  53 items
+explain  54 items
 fix  129 items
 fixrun  18 items
 fmt  72 items
