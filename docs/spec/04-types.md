@@ -3143,6 +3143,22 @@ fn main()
     print(s)                        # [0.75, 1.5, 3.0, 6.0, 3.0, 6.0]
 ```
 
+**type.coll.41** — *(experimental)* `s.selective_scan(at, n, stride, a, x, b, c, ou)` on a `List[f32]`, with `a`,
+`x`, `b` and `c` `List[f32]`s, is one step of a selective scan over the `m = b.len()` rows of `n` elements, row `i`
+from `s[at + i * stride]`, in place. For each row `i` in order and each column `j`: `e = s * a[j] + b[i] * x[j]` (`s` the
+element; the two products, then their sum), `o[j] = o[j] + e * c[i]`, and the element becomes `e`; `o` is
+`s[ou..ou + n]`. Every operation is an `f32` one, rounded on its own (no fused multiply-add), so the results are those
+of the loop written out, on every target. `a` or `x` not `n` long, `c` not as long as `b`, `n` or `m` past 65536, a
+`stride` below `n` or past 2^24, rows or outputs outside `s`, or outputs inside the rows' span trap. *(ADR 1602)*
+
+```ail rules=type.coll.41
+fn main()
+    mut s := [x.to_f32() for x in [1.0, 2.0, 0.5, 0.5]]
+    two := [x.to_f32() for x in [2.0, 0.5]]
+    s.selective_scan(0, 2, 2, two, two, [1.0.to_f32()], [3.0.to_f32()], 2)
+    print(s)                        # [4.0, 1.5, 12.5, 5.0]
+```
+
 The diagnostics for `m.get(k, d)`, `contains_key` and `items()` suggest
 `m.get_or(k, d)`, `contains`, and iterating `keys()` and indexing.
 
