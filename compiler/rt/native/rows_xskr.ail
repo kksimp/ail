@@ -84,9 +84,9 @@ fn rows_xskr(ys List[float], w str, wo int, xt str, sx List[float], nb int, k in
 ## `vec_rq80`'s (rows_q8f.ail; `tw` 32, the run mode; `nb` the chunk's blocks), then 96 the runs, 104 `8 k` (the bytes
 ## from a row's sums to the next row's and from a super-block's `sx` to the next one's), 112 the bytes from a run's
 ## activations to the next run's, 120 the same for the scratch, 128 the decoding buffer (640 bytes), 136 whether the
-## scratch is made already; the scratch of every full run follows it, made by the first chunk of rows. Each
-## super-block's `acc` is added in order (chunk after chunk), so the floats are those of one call. No allocation once
-## `rows_scratch` is taken.
+## scratch is made already, 144 whether the sums start at +0.0 (the first super-blocks); the scratch of every full run
+## follows it, made by the first chunk of rows. Each super-block's `acc` is added in order (chunk after chunk), so the
+## floats are those of one call. No allocation once `rows_scratch` is taken.
 fn xskr_kernel(
     ys List[float],
     wp int,
@@ -116,13 +116,12 @@ fn xskr_kernel(
     store64(blk + 128, blk + 192)
     store64(blk + 120, xs * 8 * nb)
     sb0 := blk + 192 + 640
-    # Rows in chunks of about 32 KiB of sums, each row's sums of the full runs set to +0.0 just before the chunk's calls.
+    # Rows in chunks of about 32 KiB of sums; the first chunk of super-blocks starts each row's sums of the full runs at
+    # +0.0 (`blk[144]`) instead of reading them.
     step := ((4096 / k) / 2 * 2).max(2)
     mut a := 0
     while a < kr
         b := kr.min(a + step)
-        for r in a..b
-            fill(yd + 8 * r * k, 16 * full, 0, 8)
         mut g := 0
         while g < full
             n := (full - g).min(8)
@@ -138,6 +137,7 @@ fn xskr_kernel(
                 store64(blk + 96, n)
                 store64(blk + 88, sb0 + xs * 8 * nb * g + xs * 8 * c0)
                 store64(blk + 136, if a > 0 then 1 else 0)
+                store64(blk + 144, if c0 == 0 then 1 else 0)
                 if a2
                     vec_rq8xka(blk)
                 elif dp_z()
