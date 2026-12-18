@@ -339,7 +339,7 @@ fn scores_pass(mut a Asm)
 
 ## Rows x7..x7 + n against the 16 positions of block x6: row `i`'s scores in v(16 + 4i)..v(19 + 4i), each a fused
 ## multiply-add a feature in order (`fmla` by the query number's lane), then times `k`; with a soft cap (blk[160])
-## `c * tanh32` of that (`tanh32`); masked past the row's count with minus infinity, and stored at x5 + 64 * row.
+## `c * tanh32` of that (`tanh32`); with an ALiBi slope (blk[200]) plus slope times position, fused; masked past the row's count with minus infinity, and stored at x5 + 64 * row.
 fn scores_group(mut a Asm, n int)
     a.ldr(12, 0, 88)
     a.mul(13, 7, 2)
@@ -371,6 +371,23 @@ fn scores_group(mut a Asm, n int)
     for k in 0..4 * n
         tanh32(mut a, 16 + k)
     a.bind(l_nocap)
+    # With an ALiBi slope (blk[200]): each score `fmla` by the slope (v0) and its position 16 * x6 + lane as a single
+    # (v2 to v5), rounded once.
+    l_na := a.label()
+    a.ldr(12, 0, 200)
+    a.cbz(12, l_na)
+    kq(mut a, 0, 19)
+    a.shift_ri("lsl", 15, 6, 4)
+    w2(mut a, 2653028352, 1, 15)
+    a.vdup4(1, 1)
+    a.ldp_q(2, 3, 1, 32 * 14)
+    a.ldp_q(4, 5, 1, 32 * 14 + 32)
+    for p in 0..4
+        fadd4(mut a, 2 + p, 2 + p, 1)
+    for i in 0..n
+        for p in 0..4
+            fmla4(mut a, 16 + 4 * i + p, 0, 2 + p)
+    a.bind(l_na)
     # Masked past each row's count: lanes whose number is not below the count take minus infinity.
     kq(mut a, 1, 13)
     a.ldp_q(2, 3, 1, 32 * 14)

@@ -2239,7 +2239,7 @@ fn main()
     print([0.0, 1.0].silu_mul([2.0, 2.0], 0, 2)[0])   # 0.0
 ```
 
-**type.bytes.65** — *(experimental)* `out.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap)` on
+**type.bytes.65** — *(experimental)* `out.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap, alibi)` on
 a `List[float]`
 pushes the attention outputs of `rows` query rows of `hd` numbers (row `r` is `q[qb + r * hd..][..hd]`) over a
 half-precision cache in blocks of 16 positions, computed in `f32`: `rows * hd` numbers, row `r`'s before row `r + 1`'s, each an
@@ -2249,18 +2249,18 @@ window `win` above 0, else 0; the blocks no row reaches are not read. Position `
 16 positions a row); `ks` and `vs` are `List[bytes]`. Every operation is one correctly rounded `f32` operation, the query
 numbers, `scale` and `cap` first rounded to `f32`; `fma(a, b, c)` is `a * b + c` rounded once. `dot` fuses the `hd` products in
 order from 0.0 (`d = fma(q[i], k[i], d)`). With `cap` 0.0 a score is `dot * scale`; otherwise it is `cap * tanh32(dot * k)`
-with `k = scale / cap` (a soft cap), `tanh32(y) = (1 - t) / (1 + t)` with the sign of `y`, `t = exp32(-(|y| + |y|))`. Each row keeps `m` (from minus infinity), `l` (from 0.0) and its
+with `k = scale / cap` (a soft cap), `tanh32(y) = (1 - t) / (1 + t)` with the sign of `y`, `t = exp32(-(|y| + |y|))`. With `alibi` not 0.0 (an ALiBi slope, rounded to `f32`) the score of position `p` then becomes `fma(alibi, p, score)`, `p` rounded to `f32`. Each row keeps `m` (from minus infinity), `l` (from 0.0) and its
 outputs `o` (from 0.0), block by block: when the block's largest score `m'` (of the positions the row reaches) is above `m`, `l`
 and each `o` are multiplied by `exp32(m - m')` and `m` becomes `m'`; the weights are `e[t] = exp32(s[t] - m)` (`std.gpu.26`;
 0.0 for a position the row does not reach), `l` adds their sum by that tree, and `o[i] = fma(e[t], v[t][i], o[i])` for the
 positions the row reaches in order. The outputs are `o / l`. With finite numbers the results are the same bits on every
 target, and a row does not depend on the other rows of the call. Out-of-range arguments, a missing block, or a key or value
-row outside its bytes trap. `out.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap)` is
+row outside its bytes trap. `out.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap, alibi)` is
 the same over a cache in Q8_0 blocks (`type.bytes.57`), keys and values alike position by position: position `16 * j + t`
 has its key at `ks[j][kb + t * step..]` and its value at `vs[j][vb + t * vstep..]`, each `hd / 32` blocks of 34 bytes,
 and number `i` of either is `d * w`, `d` the half-precision scale of its block and `w` its `i8` weight (exact in an
 `f32`); the rest is `attend_f16`'s, the same bits on every target. `hd` must be a multiple of 32 and `vstep` not
-negative, else it traps. *(ADR 1564, ADR 1583)*
+negative, else it traps. *(ADR 1564, ADR 1583, ADR 1598)*
 
 ```ail rules=type.bytes.65
 fn main()
@@ -2273,7 +2273,7 @@ fn main()
             vb.push_f16_le(if t == 0 then 2.0 else if t == 1 then 4.0 else 0.0)
     mut out := List[float]()
     # One row against two positions with equal scores: the mean of the two values, 3.0, for both numbers.
-    out.attend_f16([1.0, 1.0], 0, 1, 2, 2, 1, 0, [bytes.from_list(kb)], 0, 4, [bytes.from_list(vb)], 0, 1.0, 0.0)
+    out.attend_f16([1.0, 1.0], 0, 1, 2, 2, 1, 0, [bytes.from_list(kb)], 0, 4, [bytes.from_list(vb)], 0, 1.0, 0.0, 0.0)
     print(out)                           # [3.0, 3.0]
 ```
 

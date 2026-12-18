@@ -1,6 +1,6 @@
-## `out.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap)` on a `List[float]` (type.bytes.65): the
+## `out.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap, alibi)` on a `List[float]` (type.bytes.65): the
 ## checks (`rt.att32_check`, a failure `rt.att32_trap` in a cold block), then `rt.nn_attend_f16` (rt/native/att32.ail).
-## `out.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap)` the same over a Q8_0 cache,
+## `out.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap, alibi)` the same over a Q8_0 cache,
 ## then `rt.nn_attend_q8_0`.
 use ast
 
@@ -33,6 +33,9 @@ fn Lower.att32_call(mut self, xs Val, args List[ast.Arg], npos ast.Pos, q8 bool)
         return none
     cap := self.lower_value(args[si + 1].value, Ty.Float)?
     if cap.ty != Ty.Float
+        return none
+    alibi := self.lower_value(args[si + 2].value, Ty.Float)?
+    if alibi.ty != Ty.Float
         return none
     code := call(
         "rt.att32_check",
@@ -82,6 +85,7 @@ fn Lower.att32_call(mut self, xs Val, args List[ast.Arg], npos ast.Pos, q8 bool)
                 vstep,
                 scale.id,
                 cap.id,
+                alibi.id,
             ],
             Ty.Unit,
         )
@@ -104,6 +108,7 @@ fn Lower.att32_call(mut self, xs Val, args List[ast.Arg], npos ast.Pos, q8 bool)
             vb.id,
             scale.id,
             cap.id,
+            alibi.id,
         ],
         Ty.Unit,
     )
