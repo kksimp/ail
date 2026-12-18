@@ -1,0 +1,130 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `s.wkv7(at, n, w, k, b, r, nk, v, ou)` on a `List[f32]` (type.coll.42, ADR 1602): one token of RWKV-7's state
+## update over the `m = w.len()` rows of `n` singles from `s[at]` (row `j` at `at + j * n`), with `sa` written to
+## `s[ou..ou + n]` and `y` to `s[ou + n..ou + 2 * n]`. Column `i`, every operation rounded to `f32`:
+##   sa[i] = sum over the rows j in row order of nk[j] * x    (from 0)
+##   e = x * w[j] + v[i] * k[j] + sa[i] * b[j]               (the three products, then left to right)
+##   y[i] = y[i] + e * r[j]                                  (from 0, in row order)
+##   x = e
+## The assembled kernel (`vec_wkv7`, compiler/x64 and compiler/a64 kernels_wkv7.ail) keeps 16 columns of `sa`, `y` and
+## `v` in registers across the rows; the columns past the last 16 are this file's loop. The numbers are the same.
+
+## Why a call does not run: 0 for none, else a code of `wkv7_trap`.
+fn wkv7_check(
+    s List[int],
+    at int,
+    n int,
+    w List[int],
+    k List[int],
+    b List[int],
+    r List[int],
+    nk List[int],
+    v List[int],
+    ou int,
+) int
+    m := load64(list_addr(w))
+    if n < 0 or n > 65536 or m > 65536
+        return 1
+    if load64(list_addr(k)) != m or load64(list_addr(b)) != m or load64(list_addr(r)) != m or load64(list_addr(nk)) != m
+        return 2
+    if load64(list_addr(v)) != n
+        return 2
+    sn := load64(list_addr(s))
+    end := at + m * n
+    if at < 0 or ou < 0 or end > sn or ou > sn - 2 * n
+        return 3
+    if ou < end and at < ou + 2 * n and m > 0 and n > 0
+        return 4
+    0
+
+fn wkv7_trap(code int, head str, tail str)
+    flush()
+    out_str(head)
+    if code == 1
+        out_str("`wkv7` takes at most 65536 columns and rows\n")
+    elif code == 2
+        out_str("`wkv7` needs `k`, `b`, `r` and `nk` as long as `w`, and `v` `n` long\n")
+    elif code == 3
+        out_str("`wkv7` needs the rows from `at` and the outputs from `ou` inside the list\n")
+    else
+        out_str("`wkv7` needs the outputs apart from the rows\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)
+
+## The call, after `wkv7_check`.
+fn list_f32_wkv7(
+    s List[int],
+    at int,
+    n int,
+    w List[int],
+    k List[int],
+    b List[int],
+    r List[int],
+    nk List[int],
+    v List[int],
+    ou int,
+)
+    m := load64(list_addr(w))
+    if n == 0
+        return
+    base := load64(list_addr(s) + 16)
+    # The thread's scratch (rows.ail): a heap block a call took the heap's lock (a call a head and token).
+    mut blk := rows_scratch(104)
+    if blk == 0
+        blk = alloc_raw(104, KIND_ATOMIC)
+    store64(blk + 8, base + 4 * ou)
+    store64(blk + 16, load64(list_addr(v) + 16))
+    store64(blk + 24, load64(list_addr(w) + 16))
+    store64(blk + 32, load64(list_addr(k) + 16))
+    store64(blk + 40, load64(list_addr(b) + 16))
+    store64(blk + 48, load64(list_addr(r) + 16))
+    store64(blk + 56, load64(list_addr(nk) + 16))
+    store64(blk + 72, base + 4 * at)
+    store64(blk + 80, 4 * n)
+    store64(blk + 88, 4 * m)
+    store64(blk + 96, m)
+    # The columns past the last whole block of 16 first, then the blocks in the kernel (each column's numbers depend on
+    # that column alone; the kernel moves the block's words on).
+    j0 := if m == 0 then 0 else n / 16 * 16
+    if j0 < n
+        wkv7_cols(blk, j0, n)
+    if j0 > 0
+        store64(blk + 64, j0)
+        vec_wkv7(blk)
+
+## Columns `j0` to `j1 - 1` of the step (the block's first row at `blk[72]`, its outputs from `blk[8]` and `blk[16]`
+## its `v`): each column's sums in row order.
+fn wkv7_cols(blk int, j0 int, j1 int)
+    op := load64(blk + 8)
+    vp := load64(blk + 16)
+    wp := load64(blk + 24)
+    kp := load64(blk + 32)
+    bp := load64(blk + 40)
+    rp := load64(blk + 48)
+    np := load64(blk + 56)
+    sp := load64(blk + 72)
+    st := load64(blk + 80)
+    m := load64(blk + 96)
+    for i in j0..j1
+        mut sa := f32_round(0.0)
+        for j in 0..m
+            sa = f32_round(sa + f32_round(loadf32(np + 4 * j) * loadf32(sp + st * j + 4 * i)))
+        vi := loadf32(vp + 4 * i)
+        mut y := f32_round(0.0)
+        for j in 0..m
+            q := sp + st * j + 4 * i
+            e0 := f32_round(f32_round(loadf32(q) * loadf32(wp + 4 * j)) + f32_round(vi * loadf32(kp + 4 * j)))
+            e := f32_round(e0 + f32_round(sa * loadf32(bp + 4 * j)))
+            storef32(q, e)
+            y = f32_round(y + f32_round(e * loadf32(rp + 4 * j)))
+        storef32(op + 4 * i, sa)
+        storef32(op + st + 4 * i, y)
+
+## The kernel: columns 0 to `blk[64] - 1` (a multiple of 16, not 0) of `wkv7_cols` (compiler/x64/kernels_wkv7.ail,
+## compiler/a64/kernels_wkv7.ail); this body is its definition.
+fn vec_wkv7(blk int)
+    wkv7_cols(blk, 0, load64(blk + 64))

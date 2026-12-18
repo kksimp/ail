@@ -3144,6 +3144,25 @@ fn main()
     print(s)                        # [4.0, 1.5, 12.5, 5.0]
 ```
 
+**type.coll.42** — *(experimental)* `s.wkv7(at, n, w, k, b, r, nk, v, ou)` on a `List[f32]`, with `w`, `k`, `b`,
+`r`, `nk` and `v` `List[f32]`s, is one token of RWKV-7's state update over the `m = w.len()` rows of `n` elements, row
+`j` from `s[at + j * n]`, in place. `sa` is `s[ou..ou + n]` and `y` is `s[ou + n..ou + 2 * n]`, both overwritten. For
+each column `i`: `sa[i]` is the sum from 0, over the rows in order, of `nk[j] * x` (`x` the element); then for each row
+`j` in order, `e = x * w[j] + v[i] * k[j] + sa[i] * b[j]` (the three products, then their sums left to right), `y[i]`
+(from 0) `= y[i] + e * r[j]`, and the element becomes `e`. Every operation is an `f32` one, rounded on its own (no
+fused multiply-add), so the results are those of the loop written out, on every target. `k`, `b`, `r` or `nk` not as
+long as `w`, `v` not `n` long, `n` or `m` past 65536, rows or outputs outside `s`, or outputs inside the rows' span
+trap. *(ADR 1602)*
+
+```ail rules=type.coll.42
+fn main()
+    mut s := [x.to_f32() for x in [1.0, 2.0, 9.0, 9.0, 9.0, 9.0]]
+    one := [1.0.to_f32()]
+    two := [2.0.to_f32()]
+    s.wkv7(0, 2, two, one, one, two, two, [x.to_f32() for x in [0.5, 0.25]], 2)
+    print(s)                        # [4.5, 8.25, 2.0, 4.0, 9.0, 16.5]
+```
+
 The diagnostics for `m.get(k, d)`, `contains_key` and `items()` suggest
 `m.get_or(k, d)`, `contains`, and iterating `keys()` and indexing.
 

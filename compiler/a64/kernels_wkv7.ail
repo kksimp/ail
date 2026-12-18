@@ -1,0 +1,88 @@
+## `rt.vec_wkv7(blk)` (type.coll.42, ADR 1602) on ARM64: `wkv7`'s step, columns 0 to `blk[64] - 1` (a multiple of 16),
+## four singles a q register (compiler/rt/native/wkv7.ail's `wkv7_cols` is the definition). Sixteen columns at a time:
+## `sa` (v16 to v19) summed down the rows, then with `y` (v20 to v23) and `v` (v24 to v27) in registers the rows
+## updated; per row the four quarters of the row are loaded (v0 to v3), each row's number loaded and spread to v4, and
+## every product and sum is its own `fmul` or `fadd` (no fused multiply-add), in the definition's order. Only v0 to v7
+## and v16 to v31 are used (v8 to v15 are kept by AIL callers).
+## x0 = blk (words: 8 the block's `sa`, 16 its `v`, 24 `w`, 32 `k`, 40 `b`, 48 `r`, 56 `nk`, 64 columns left, 72 the
+## block's first row, 80 4 n, 96 m); x1 the row, x2 the block's `sa`, x3 its `v`, x4 j, x5 `w`, x6 `k`, x7 `b`, x9 `r`,
+## x10 m, x11 the block's first row, x12 `nk`, x13 the columns left, x14 4 n, x15 the block's `y`.
+use codegen
+
+pub fn is_wkv7_kernel(name str) bool
+    name == "rt.vec_wkv7"
+
+pub fn gen_wkv7_kernel(mut a Asm)
+    a.ldr(2, 0, 8)
+    a.ldr(3, 0, 16)
+    a.ldr(5, 0, 24)
+    a.ldr(6, 0, 32)
+    a.ldr(7, 0, 40)
+    a.ldr(9, 0, 48)
+    a.ldr(12, 0, 56)
+    a.ldr(13, 0, 64)
+    a.ldr(11, 0, 72)
+    a.ldr(14, 0, 80)
+    a.ldr(10, 0, 96)
+    blocks := a.label()
+    a.bind(blocks)
+    # sa = the sum of nk[j] * x down the rows
+    for c in 0..4
+        a.vzero(16 + c)
+        a.vzero(20 + c)
+        a.ldr_q(24 + c, 3, 16 * c)
+    a.mov_rr(1, 11)
+    a.mov_ri(4, 0)
+    sums := a.label()
+    a.bind(sums)
+    a.ldr_s_idx(4, 12, 4)
+    a.vdup4(4, 4)
+    for c in 0..4
+        a.ldr_q(c, 1, 16 * c)
+        a.vop4("fmul", c, 4, c)
+        a.vop4("fadd", 16 + c, 16 + c, c)
+    a.alu_rr("add", 1, 1, 14)
+    a.alu_ri("add", 4, 4, 1)
+    a.cmp_rr(4, 10)
+    a.b_cond(NE, sums)
+    # e = x * w[j] + v * k[j] + sa * b[j], y = y + e * r[j]
+    a.mov_rr(1, 11)
+    a.mov_ri(4, 0)
+    rows := a.label()
+    a.bind(rows)
+    a.ldr_s_idx(4, 5, 4)
+    a.vdup4(4, 4)
+    for c in 0..4
+        a.ldr_q(c, 1, 16 * c)
+        a.vop4("fmul", c, c, 4)
+    a.ldr_s_idx(4, 6, 4)
+    a.vdup4(4, 4)
+    for c in 0..4
+        a.vop4("fmul", 5, 24 + c, 4)
+        a.vop4("fadd", c, c, 5)
+    a.ldr_s_idx(4, 7, 4)
+    a.vdup4(4, 4)
+    for c in 0..4
+        a.vop4("fmul", 5, 16 + c, 4)
+        a.vop4("fadd", c, c, 5)
+        a.str_q(c, 1, 16 * c)
+    a.ldr_s_idx(4, 9, 4)
+    a.vdup4(4, 4)
+    for c in 0..4
+        a.vop4("fmul", 5, c, 4)
+        a.vop4("fadd", 20 + c, 20 + c, 5)
+    a.alu_rr("add", 1, 1, 14)
+    a.alu_ri("add", 4, 4, 1)
+    a.cmp_rr(4, 10)
+    a.b_cond(NE, rows)
+    # sa to the block's place, y `n` after it
+    a.alu_rr("add", 15, 2, 14)
+    for c in 0..4
+        a.str_q(16 + c, 2, 16 * c)
+        a.str_q(20 + c, 15, 16 * c)
+    a.alu_ri("add", 2, 2, 64)
+    a.alu_ri("add", 3, 3, 64)
+    a.alu_ri("add", 11, 11, 64)
+    a.alu_ri("subs", 13, 13, 16)
+    a.b_cond(NE, blocks)
+    a.ret()
