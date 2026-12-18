@@ -3125,6 +3125,24 @@ fn main()
     print(q.dot_rows(m, 2, 0))      # []
 ```
 
+**type.coll.40** — *(experimental)* `s.delta_rule(at, n, d, k, q, g, k2, ou)` on a `List[f32]`, with `d`, `k`, `q`,
+`g` and `k2` `List[f32]`s, is one sweep of a gated delta rule over the `m = k.len()` rows of `n` elements from `s[at]`,
+in place. For each row `i` in order and each column `j`: `f = x + d[j] * k[i]` (`x`, the element, when `d` is empty);
+when `q` is not empty, `o[j] = o[j] + f * q[i]`; `e = f * g[i]` (`f` when `g` is empty); when `g` is not empty,
+`u[j] = u[j] + e * k2[i]`; the element becomes `e`. `o` is `s[ou..ou + n]` and `u` is `s[ou + n..ou + 2 * n]`. Every
+operation is an `f32` one, rounded on its own (no fused multiply-add), so the results are those of the loop written
+out, on every target. `d` neither empty nor `n` long, `q` or `g` neither empty nor `m` long, `k2` not as long as `g`,
+`n` or `m` past 65536, rows or outputs outside `s`, or outputs that overlap the rows trap. *(ADR 1602)*
+
+```ail rules=type.coll.40
+fn main()
+    mut s := [x.to_f32() for x in [1.0, 2.0, 0.0, 0.0, 0.0, 0.0]]
+    one := [1.0.to_f32()]
+    d := [x.to_f32() for x in [0.5, 1.0]]
+    s.delta_rule(0, 2, d, one, [2.0.to_f32()], [0.5.to_f32()], [4.0.to_f32()], 2)
+    print(s)                        # [0.75, 1.5, 3.0, 6.0, 3.0, 6.0]
+```
+
 The diagnostics for `m.get(k, d)`, `contains_key` and `items()` suggest
 `m.get_or(k, d)`, `contains`, and iterating `keys()` and indexing.
 

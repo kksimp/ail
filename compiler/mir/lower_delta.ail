@@ -1,0 +1,36 @@
+## `s.delta_rule(at, n, d, k, q, g, k2, ou)` on a `List[f32]` (type.coll.40, ADR 1602): by `rt.list_f32_delta_rule`
+## (rt/native/delta.ail), after `rt.delta_check`; a failure is a call of `rt.delta_trap` in a cold block.
+use ast
+
+## The call; none (not this call) for a receiver or arguments it does not take.
+fn Lower.delta_call(mut self, recv ast.Expr, args List[ast.Arg], npos ast.Pos) Val?
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    s := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if s.ty != Ty.List(Ty.F32)
+        return none
+    mut ids := List[int]()
+    for i in 0..8
+        want := if i < 2 or i == 7 then Ty.Int else Ty.List(Ty.F32)
+        v := if want == Ty.Int then self.lower_value(args[i].value, Ty.Int)? else deref_use(
+            self.lower_value(args[i].value, none)?,
+            expr_pos(args[i].value),
+        )
+        if v.ty != want
+            return self.unsupported(npos, "`.delta_rule()` with these arguments")
+        ids.push(v.id)
+    mut cargs := [s.id]
+    cargs.extend(ids)
+    code := call("rt.delta_check", cargs, Ty.Int)
+    fail := new_block()
+    self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts("type.coll.40", npos)
+    call("rt.delta_trap", [code, texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+    call("rt.list_f32_delta_rule", cargs, Ty.Unit)
+    Val(id: -1, ty: Ty.Unit)

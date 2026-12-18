@@ -1,0 +1,100 @@
+## `rt.vec_delta(blk)` (type.coll.40, ADR 1602): columns 0 to `blk[72] - 1` (a multiple of 16) of `delta_rule`'s sweep
+## (compiler/rt/native/delta.ail, whose `delta_cols` is the definition) on x86-64 with AVX2, eight singles a ymm register.
+## Sixteen columns at a time: their `o` (ymm0, ymm1), `u` (ymm2, ymm3) and `d` (ymm4, ymm5) stay in registers while the
+## rows go by; per row the two halves of the row are loaded (ymm6, ymm7), each of `k[i]`, `q[i]`, `g[i]` and `k2[i]`
+## is broadcast to ymm14 in turn, and every product and sum is its own `vmulps` or `vaddps` (no fused multiply-add), in
+## the order of the definition, so each column's sums are added in row order and the numbers are the definition's. The
+## state is stored once a row. Three forms, picked at the entry: `d`, `q` and `g`; `d` and `q`; `g` alone.
+## rdi = blk (words: 0 rows, 8 `o`, 16 `d`, 24 `k`, 32 `q`, 40 `g`, 48 `k2`, 56 n, 64 m, 72 columns left, 80 the
+## block's first row, 88 4 n, 96 4 m); rsi the row, r8 the block's `o`, r9 its `u`, r10 4 i, r11 `k`, rdx `q`, rcx `g`,
+## rax `k2`. Only ymm0 to ymm7, ymm14 and ymm15, which no AIL caller keeps, are used.
+use codegen
+
+pub fn is_delta_kernel(name str) bool
+    name == "rt.vec_delta"
+
+fn dps(mut a Asm, op str, d int, x int, y int)
+    a.vps256_rrr(op, d, x, y)
+
+pub fn gen_delta_kernel(mut a Asm)
+    a.mov_rm(R8, at(RDI, 8))
+    a.mov_rm(RAX, at(RDI, 88))
+    a.lea(R9, at_index(R8, RAX, 1, 0))
+    a.mov_rm(R11, at(RDI, 24))
+    a.mov_rm(RDX, at(RDI, 32))
+    a.mov_rm(RCX, at(RDI, 40))
+    a.mov_rm(RAX, at(RDI, 48))
+    two := a.label()
+    three := a.label()
+    a.alu_mi("cmp", at(RDI, 16), 0)
+    a.jcc(CC_E, three)
+    a.alu_mi("cmp", at(RDI, 40), 0)
+    a.jcc(CC_E, two)
+    delta_form(mut a, true, true)
+    a.bind(two)
+    delta_form(mut a, true, false)
+    a.bind(three)
+    delta_form(mut a, false, true)
+
+## One form's loops, then `ret`: `upd` for `d` and `q`, `gate` for `g` and `k2`.
+fn delta_form(mut a Asm, upd bool, gate bool)
+    blocks := a.label()
+    a.bind(blocks)
+    a.mov_rm(RSI, at(RDI, 80))
+    if upd
+        a.vmovups_rm(0, at(R8, 0))
+        a.vmovups_rm(1, at(R8, 32))
+        a.mov_rm(R10, at(RDI, 16))
+        a.vmovups_rm(4, at(R10, 0))
+        a.vmovups_rm(5, at(R10, 32))
+    if gate
+        a.vmovups_rm(2, at(R9, 0))
+        a.vmovups_rm(3, at(R9, 32))
+    a.alu_rr("xor", R10, R10)
+    rows := a.label()
+    a.bind(rows)
+    a.vmovups_rm(6, at(RSI, 0))
+    a.vmovups_rm(7, at(RSI, 32))
+    if upd
+        # f = x + d * k[i]; o = o + f * q[i]
+        a.vbroadcastss_rm(14, at_index(R11, R10, 1, 0))
+        dps(mut a, "fmul", 15, 4, 14)
+        dps(mut a, "fadd", 6, 6, 15)
+        dps(mut a, "fmul", 15, 5, 14)
+        dps(mut a, "fadd", 7, 7, 15)
+        a.vbroadcastss_rm(14, at_index(RDX, R10, 1, 0))
+        dps(mut a, "fmul", 15, 6, 14)
+        dps(mut a, "fadd", 0, 0, 15)
+        dps(mut a, "fmul", 15, 7, 14)
+        dps(mut a, "fadd", 1, 1, 15)
+    if gate
+        # e = f * g[i]; u = u + e * k2[i]
+        a.vbroadcastss_rm(14, at_index(RCX, R10, 1, 0))
+        dps(mut a, "fmul", 6, 6, 14)
+        dps(mut a, "fmul", 7, 7, 14)
+    a.vmovups_mr(at(RSI, 0), 6)
+    a.vmovups_mr(at(RSI, 32), 7)
+    if gate
+        a.vbroadcastss_rm(14, at_index(RAX, R10, 1, 0))
+        dps(mut a, "fmul", 15, 6, 14)
+        dps(mut a, "fadd", 2, 2, 15)
+        dps(mut a, "fmul", 15, 7, 14)
+        dps(mut a, "fadd", 3, 3, 15)
+    a.alu_rm("add", RSI, at(RDI, 88))
+    a.alu_ri("add", R10, 4)
+    a.alu_rm("cmp", R10, at(RDI, 96))
+    a.jcc(CC_NE, rows)
+    if upd
+        a.vmovups_mr(at(R8, 0), 0)
+        a.vmovups_mr(at(R8, 32), 1)
+        a.alu_mi("add", at(RDI, 16), 64)
+    if gate
+        a.vmovups_mr(at(R9, 0), 2)
+        a.vmovups_mr(at(R9, 32), 3)
+    a.alu_ri("add", R8, 64)
+    a.alu_ri("add", R9, 64)
+    a.alu_mi("add", at(RDI, 80), 64)
+    a.alu_mi("sub", at(RDI, 72), 16)
+    a.jcc(CC_NE, blocks)
+    a.vzeroupper()
+    a.ret()
