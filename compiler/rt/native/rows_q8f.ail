@@ -48,6 +48,9 @@ fn rq8x_def(kind int, blk int)
     if kind == 13 or kind == 14
         rq41_def(kind, blk)
         return
+    if kind == 11
+        rqt2_def(blk)
+        return
     w := load64(blk)
     nb := load64(blk + 8)
     x := load64(blk + 24)
@@ -181,6 +184,13 @@ fn rq80_call(kind int, blk int)
             vec_rq51_dz(blk)
         else
             vec_rq51(blk)
+    elif kind == 11
+        if a2
+            vec_rqt2a(blk)
+        elif z
+            vec_rqt2_dz(blk)
+        else
+            vec_rqt2(blk)
     elif a2
         vec_rq80a(blk)
     elif z
@@ -198,7 +208,7 @@ fn rq80_need(nb int, tw int) int
     96 + 16 * tw * nb + rq80_nsb(tw) * nb + 8 * tw * RQ80_ROWS
 
 ## `k` tokens of one plane in `tw` lanes (4 to 16) by `vec_rq80` (`kind` 1; 0 `vec_rq84`, 7 `vec_rq85`, 9 `vec_rq8n`, 10
-## `vec_rq8x`, 12 `vec_rq8xk`, 13 `vec_rq41`, 14 `vec_rq51`), the activations at `xa`: `rows` rows of blocks from `wp` (`rb` bytes a row), their scales `sc` (0: the halves; else `nb` doubles a row, `scb` bytes apart), `sx` and `cx` (lists' data, `k` a
+## `vec_rq8x`, 11 `vec_rqt2`, 12 `vec_rq8xk`, 13 `vec_rq41`, 14 `vec_rq51`), the activations at `xa`: `rows` rows of blocks from `wp` (`rb` bytes a row), their scales `sc` (0: the halves; else `nb` doubles a row, `scb` bytes apart), `sx` and `cx` (lists' data, `k` a
 ## block, padded to `tw` here), `rows * k` floats at the end of `ys` (room made by the caller), the token the faster index.
 ## `blk` is a scratch of `rq80_need(nb, tw)` bytes.
 fn rows_q8f(
@@ -231,8 +241,8 @@ fn rows_q8f(
     store64(blk + 80, scb)
     store64(blk + 88, blk + nso)
     if not direct
-        # Kind 12 has one `sx` a super-block of eight blocks and no `cx` (`cx` is given as `sx`).
-        ng := if kind == 12 then nb / 8 else nb
+        # Kinds 11 and 12 have one `sx` a super-block of eight blocks (kind 12 no `cx`: `cx` is given as `sx`).
+        ng := if kind == 11 or kind == 12 then nb / 8 else nb
         rows_pad(sx, blk + sxo, ng, k, tw)
         rows_pad(cx, blk + cxo, ng, k, tw)
         store64(blk + 32, blk + sxo)
