@@ -18,7 +18,20 @@ use codegen
 
 ## The frame past `rt.vec_mq4k`'s: the row's 256 weights of the super-block as bytes at `RQ4K_W` (`rq4k_unpack`).
 RQ4K_W := 640
-RQ4K_FRAME := 3936
+RQ4K_FRAME := 6048
+
+## Runs of 16 tokens (`rq4k_runs_of`, `tw` word `RQ4K_RUNMODE`): each run's joined activation sums of the super-block at
+## `RQ4K_XSR + 256 r` (up to eight runs), and the call's words: runs (`RQ4K_RUNS`), the bytes from a row's sums to the
+## next row's and from a super-block's `sx` to the next one's (`RQ4K_OSTR`, `8 k`), the bytes from a run's activations to
+## the next run's (`RQ4K_ASTR`), and the super-block's activations, `sx` and the row pair's sums saved over the runs.
+RQ4K_XSR := 3936
+RQ4K_RUNS := 5984
+RQ4K_OSTR := 5992
+RQ4K_ASTR := 6000
+RQ4K_SRSI := 6008
+RQ4K_SRDX := 6016
+RQ4K_SR11 := 6024
+RQ4K_RUNMODE := 32
 
 ## Four tokens (`rq4k_body4`) take two rows at a time in ymm, row A in the even doublewords and row B in the odd ones, so no
 ## half of a register sits idle. Once a super-block each group of four columns' activations is stored with every token's
@@ -46,17 +59,27 @@ fn rq4k_qm(m int) int
 RQ4K_XS2 := 896
 RQ4K_MP := 624
 
+## Eight and sixteen tokens take two rows at a time (`rq4k_rows2`): the second row's scales at `RQ4K_SB`, its mins at
+## `RQ4K_MB` and its unpacked weights at `RQ4K_WB`, past `RQ4K_XS2` (the four-token kernel's `RQ4K_XD` on is not used there).
+RQ4K_SB := 1152
+RQ4K_MB := 1184
+RQ4K_WB := 1216
+
 ## The super-block at r10 unpacked to bytes at rsp + `RQ4K_W`, sub-block `j` at `32 j` (the low nibbles of bytes `32 c` to
 ## `32 c + 31` are sub-block `2 c`, the high ones `2 c + 1`): two `vpand` and a `vpsrlw` a 32 bytes, so the column groups of a
 ## row are broadcast from the frame with no unpacking of their own (as `mq6k_row` does for Q6_K).
 fn rq4k_unpack(mut a Asm)
+    rq4k_unpack_at(mut a, RQ4K_W)
+
+## `rq4k_unpack` into rsp + `fo`.
+fn rq4k_unpack_at(mut a Asm, fo int)
     for c in 0..4
         a.vmovdqu_rm(1, 2, at(R10, 16 + 32 * c))
         a.vpand(1, 3, 2, 15)
-        a.vmovdqu_mr(1, at(RSP, RQ4K_W + 64 * c), 3)
+        a.vmovdqu_mr(1, at(RSP, fo + 64 * c), 3)
         a.vpsrlw_i(1, 2, 2, 4)
         a.vpand(1, 2, 2, 15)
-        a.vmovdqu_mr(1, at(RSP, RQ4K_W + 64 * c + 32), 2)
+        a.vmovdqu_mr(1, at(RSP, fo + 64 * c + 32), 2)
 
 fn is_rq4k_kernel(name str) bool
     name == "rt.vec_rq4k"
@@ -73,6 +96,7 @@ fn gen_rq4k_kernel(mut a Asm)
     a.mov_mr(at(RSP, 592), RAX)
     a.mov_rm(RAX, at(RDI, 56))
     a.mov_mr(at(RSP, 600), RAX)
+    rq4k_run_words(mut a)
     a.mov_ri(RAX, 1085102592571150095)
     a.vmovq_xr(15, RAX)
     a.vpbroadcastq(15, 15)
@@ -84,6 +108,9 @@ fn gen_rq4k_kernel(mut a Asm)
     a.mov_rm(RDI, at(RDI, 0))
     l16 := a.label()
     l8 := a.label()
+    lr := a.label()
+    a.alu_mi("cmp", at(RSP, 600), RQ4K_RUNMODE)
+    a.jcc(CC_E, lr)
     a.alu_mi("cmp", at(RSP, 600), 16)
     a.jcc(CC_E, l16)
     a.alu_mi("cmp", at(RSP, 600), 8)
@@ -93,6 +120,23 @@ fn gen_rq4k_kernel(mut a Asm)
     rq4k_body(mut a, 1, 1, 8)
     a.bind(l16)
     rq4k_body(mut a, 1, 2, 16)
+    a.bind(lr)
+    rq4k_runs_of(mut a, false)
+
+## The run mode's words (`rq4k_runs_of`) where `tw` (in rax) is `RQ4K_RUNMODE`: runs, then `8 k`; a run's activations are
+## `4096 nb` bytes on. rdi the call's words.
+fn rq4k_run_words(mut a Asm)
+    l_nr := a.label()
+    a.alu_ri("cmp", RAX, RQ4K_RUNMODE)
+    a.jcc(CC_NE, l_nr)
+    a.mov_rm(RAX, at(RDI, 64))
+    a.mov_mr(at(RSP, RQ4K_RUNS), RAX)
+    a.mov_rm(RAX, at(RDI, 72))
+    a.mov_mr(at(RSP, RQ4K_OSTR), RAX)
+    a.mov_rm(RAX, at(RDI, 8))
+    a.imul_rri(RAX, RAX, 4096)
+    a.mov_mr(at(RSP, RQ4K_ASTR), RAX)
+    a.bind(l_nr)
 
 ## The activation sums of the super-block's eight sub-blocks, the same for every row, at rsp + 64 + 64 j + 32 tc: words
 ## (pairs of columns, `vpmaddubsw` by one bytes) in the AVX2 form, doublewords (`vpdpbusd`) with VNNI.
@@ -130,19 +174,19 @@ fn rq4k_xs2_dp(mut a Asm, l int, nch int)
 
 ## The scales of `mq4k_dp_scales` at rsp + 0 (doublewords) and the eight mins as words at rsp + `RQ4K_MP` (`vpmovzxbw`),
 ## for the VNNI form (uses rax, rcx, r9, xmm6).
-fn rq4k_scales_dp(mut a Asm)
+fn rq4k_scales_dp(mut a Asm, so int, mo int)
     a.mov32_rm(R9, at(R10, 4))
     a.mov32_rm(RCX, at(R10, 12))
     mq4k_unpack(mut a, R9, RCX, false)
     a.mov_mr(at(RSP, 616), RAX)
     a.vint_rm(1, 2, 49, 6, 0, at(RSP, 616))
-    a.vmovdqu_mr(1, at(RSP, 0), 6)
+    a.vmovdqu_mr(1, at(RSP, so), 6)
     a.mov32_rm(R9, at(R10, 8))
     a.mov32_rm(RCX, at(R10, 12))
     mq4k_unpack(mut a, R9, RCX, true)
     a.mov_mr(at(RSP, 616), RAX)
     a.vint_rm(0, 2, 48, 6, 0, at(RSP, 616))
-    a.vmovups_mr128(at(RSP, RQ4K_MP), 6)
+    a.vmovups_mr128(at(RSP, mo), 6)
 
 ## `RQ4K_XS2` from the word sums at rsp + 64: each sub-block's sum a doubleword (`vpmaddwd` by words of 1, made in ymm12
 ## from the one bytes), the odd sub-block's moved to the high word (`vpslld`) and the two joined (`vpblendw`).
@@ -158,7 +202,7 @@ fn rq4k_xs2(mut a Asm, l int, nch int)
 
 ## The scales of `mq4k_scales` at rsp + 0 and the eight mins as words at rsp + `RQ4K_MP` (`vpmovzxbw`: sub-blocks `2 p` and
 ## `2 p + 1` in doubleword `p`), for the AVX2 form (uses rax, rcx, r9, xmm6 to xmm8).
-fn rq4k_scales_a2(mut a Asm)
+fn rq4k_scales_a2(mut a Asm, so int, mo int)
     a.mov32_rm(R9, at(R10, 4))
     a.mov32_rm(RCX, at(R10, 12))
     mq4k_unpack(mut a, R9, RCX, false)
@@ -170,10 +214,10 @@ fn rq4k_scales_a2(mut a Asm)
     a.vint_rr(0, 2, 48, 6, 0, 6)
     a.vint_rr(0, 1, 97, 7, 6, 6)
     a.vint_rr(0, 1, 105, 6, 6, 6)
-    a.vmovups_mr128(at(RSP, 0), 7)
-    a.vmovups_mr128(at(RSP, 16), 6)
+    a.vmovups_mr128(at(RSP, so), 7)
+    a.vmovups_mr128(at(RSP, so + 16), 6)
     a.vint_rr(0, 2, 48, 8, 0, 8)
-    a.vmovups_mr128(at(RSP, RQ4K_MP), 8)
+    a.vmovups_mr128(at(RSP, mo), 8)
 
 ## Sub-blocks `2c` and `2c + 1` of the row at r10 into `sumi` (ymm8 up) and `summs` (ymm10 up), as `mq4k_body` (AVX2) and
 ## `mq4k_dp_body` (VNNI) make them.
@@ -240,18 +284,22 @@ fn rq4k_half(mut a Asm, dst int, m Mem)
 
 ## The fold of the row's sums into its `tw` doubles at r11, four tokens at a time.
 fn rq4k_fold(mut a Asm, l int, nch int)
+    rq4k_fold_r(mut a, l, nch, 8, 10)
+
+## `rq4k_fold` with `sumi` in ymm `si` up and `summs` in ymm `sm` up.
+fn rq4k_fold_r(mut a Asm, l int, nch int, si int, sm int)
     rq4k_half(mut a, 12, at(R10, 0))
     rq4k_half(mut a, 13, at(R10, 2))
     for tc in 0..nch
         for half in 0..(if l == 1 then 2 else 1)
             q := 2 * tc + half
             if half == 0
-                a.vcvtdq2pd_y(0, 8 + tc)
-                a.vcvtdq2pd_y(1, 10 + tc)
+                a.vcvtdq2pd_y(0, si + tc)
+                a.vcvtdq2pd_y(1, sm + tc)
             else
-                a.vextracti128_i(0, 8 + tc, 1)
+                a.vextracti128_i(0, si + tc, 1)
                 a.vcvtdq2pd_y(0, 0)
-                a.vextracti128_i(1, 10 + tc, 1)
+                a.vextracti128_i(1, sm + tc, 1)
                 a.vcvtdq2pd_y(1, 1)
             a.vpd256_rrr("fmul", 0, 12, 0)
             a.vpd256_rrr("fmul", 1, 13, 1)
@@ -276,11 +324,105 @@ fn rq4k_row(mut a Asm, l int, nch int, tw int)
         rq4k_pair(mut a, l, nch, tw, c)
     rq4k_fold(mut a, l, nch)
 
+## Rows r10 (A) and the next (B) at once, for eight or sixteen tokens: each load of the activations (ymm6) feeds both rows,
+## so a super-block's activations are read once a pair of rows in place of once a row. Sub-block `j` at a time: A's sums in
+## ymm0 up and B's in ymm2 up (words by `vpmaddubsw` without VNNI, doublewords by `vpdpbusd` with), the column groups
+## broadcast to ymm4 (A) and ymm5 (B), then each sub-block's scale into `sumi` (A ymm8 up, B ymm10 up); `summs` last (A
+## ymm2 up, B `2 + nch` up) and the two folds. The same sums as `rq4k_row` twice, so the same bits. Leaves r10 and r11 at
+## the row after B.
+fn rq4k_rows2(mut a Asm, l int, nch int, tw int)
+    rq4k_dec2(mut a)
+    rq4k_dot2(mut a, l, nch, tw, RSP, RQ4K_XS2)
+    sb := 2 + nch
+    rq4k_fold_r(mut a, l, nch, 8, 2)
+    a.alu_rm("add", R10, at(RSP, 584))
+    a.alu_ri("add", R11, 8 * tw)
+    rq4k_fold_r(mut a, l, nch, 10, sb)
+    a.alu_rm("add", R10, at(RSP, 584))
+    a.alu_ri("add", R11, 8 * tw)
+
+## The decoding half of `rq4k_rows2`: both rows' scales, mins and unpacked weights in the frame (r10 at A again after).
+fn rq4k_dec2(mut a Asm)
+    a.mov_rm(RAX, at(RSP, 584))
+    a.alu_rr("add", R10, RAX)
+    for o in [0, 64, 128]
+        a.prefetch(at_index(R10, RAX, 8, o), 1)
+    rq4k_scales_at(mut a, RQ4K_SB, RQ4K_MB)
+    rq4k_unpack_at(mut a, RQ4K_WB)
+    a.mov_rm(RAX, at(RSP, 584))
+    a.alu_rr("sub", R10, RAX)
+    for o in [0, 64, 128]
+        a.prefetch(at_index(R10, RAX, 8, o), 1)
+    rq4k_scales(mut a)
+    rq4k_unpack(mut a)
+
+## The sums half of `rq4k_rows2` against the activations at rsi, the joined activation sums at `xr` + `xo` (`RQ4K_XS2`'s
+## layout): `sumi` A ymm8 up, B ymm10 up; `summs` A ymm2 up, B `2 + nch` up.
+fn rq4k_dot2(mut a Asm, l int, nch int, tw int, xr int, xo int)
+    for tc in 0..nch
+        a.vpxor(l, 8 + tc, 8 + tc, 8 + tc)
+        a.vpxor(l, 10 + tc, 10 + tc, 10 + tc)
+    for j in 0..8
+        if not a.novnni
+            for tc in 0..nch
+                a.vpxor(l, tc, tc, tc)
+                a.vpxor(l, 2 + tc, 2 + tc, 2 + tc)
+        for m in 0..8
+            a.vpbroadcastd_m(l, 4, at(RSP, RQ4K_W + 32 * j + 4 * m))
+            a.vpbroadcastd_m(l, 5, at(RSP, RQ4K_WB + 32 * j + 4 * m))
+            for tc in 0..nch
+                a.vmovdqu_rm(l, 6, at(RSI, (8 * j + m) * tw * 4 + 32 * tc))
+                if not a.novnni
+                    a.vpdpbusd(l, tc, 4, 6)
+                    a.vpdpbusd(l, 2 + tc, 5, 6)
+                elif m == 0
+                    a.vpmaddubsw(l, tc, 4, 6)
+                    a.vpmaddubsw(l, 2 + tc, 5, 6)
+                else
+                    a.vpmaddubsw(l, 7, 4, 6)
+                    a.vpaddw(l, tc, tc, 7)
+                    a.vpmaddubsw(l, 7, 5, 6)
+                    a.vpaddw(l, 2 + tc, 2 + tc, 7)
+        a.vpbroadcastd_m(l, 4, at(RSP, 4 * j))
+        a.vpbroadcastd_m(l, 5, at(RSP, RQ4K_SB + 4 * j))
+        for tc in 0..nch
+            if a.novnni
+                a.vpmaddwd(l, 7, tc, 4)
+                a.vpaddd(l, 8 + tc, 8 + tc, 7)
+                a.vpmaddwd(l, 7, 2 + tc, 5)
+                a.vpaddd(l, 10 + tc, 10 + tc, 7)
+            else
+                a.vpmulld(l, 7, tc, 4)
+                a.vpaddd(l, 8 + tc, 8 + tc, 7)
+                a.vpmulld(l, 7, 2 + tc, 5)
+                a.vpaddd(l, 10 + tc, 10 + tc, 7)
+    sb := 2 + nch
+    for tc in 0..nch
+        a.vpxor(l, 2 + tc, 2 + tc, 2 + tc)
+        a.vpxor(l, sb + tc, sb + tc, sb + tc)
+    for p in 0..4
+        a.vpbroadcastd_m(l, 6, at(RSP, RQ4K_MP + 4 * p))
+        a.vpbroadcastd_m(l, 7, at(RSP, RQ4K_MB + 4 * p))
+        for tc in 0..nch
+            x := at(xr, xo + 64 * p + 32 * tc)
+            if a.novnni or a.evex
+                a.vpmaddwd_m(l, 0, 6, x)
+                a.vpaddd(l, 2 + tc, 2 + tc, 0)
+                a.vpmaddwd_m(l, 0, 7, x)
+                a.vpaddd(l, sb + tc, sb + tc, 0)
+            else
+                a.vpdpwssd_m(l, 2 + tc, 6, x)
+                a.vpdpwssd_m(l, sb + tc, 7, x)
+
 fn rq4k_scales(mut a Asm)
+    rq4k_scales_at(mut a, 0, RQ4K_MP)
+
+## `rq4k_scales` with the scales at rsp + `so` and the mins at rsp + `mo`.
+fn rq4k_scales_at(mut a Asm, so int, mo int)
     if a.novnni
-        rq4k_scales_a2(mut a)
+        rq4k_scales_a2(mut a, so, mo)
     else
-        rq4k_scales_dp(mut a)
+        rq4k_scales_dp(mut a, so, mo)
 
 ## The kernel for four lanes: a super-block's activations doubled (`rq4k_dup`), then pairs of rows (`rq4k_row2`), and the
 ## odd row last as `rq4k_body` takes it; ends in `ret`.
@@ -491,14 +633,98 @@ fn rq4k_body(mut a Asm, l int, nch int, tw int)
     a.mov_rm(R11, at(RSP, 592))
     a.mov_rm(R8, at(RSP, 576))
     a.bind(rowtop)
+    # Two rows at a time while two are left (`rq4k_rows2`), the last odd row alone.
+    one := a.label()
+    rows_done := a.label()
+    a.alu_ri("cmp", R8, 1)
+    a.jcc(CC_E, one)
+    rq4k_rows2(mut a, l, nch, tw)
+    a.alu_ri("sub", R8, 2)
+    a.jcc(CC_NE, rowtop)
+    a.jmp(rows_done)
+    a.bind(one)
     rq4k_row(mut a, l, nch, tw)
     a.alu_rm("add", R10, at(RSP, 584))
     a.alu_ri("add", R11, 8 * tw)
     a.alu_ri("sub", R8, 1)
     a.jcc(CC_NE, rowtop)
+    a.bind(rows_done)
     a.alu_ri("add", RDI, 144)
     a.alu_ri("add", RSI, 256 * tw)
     a.alu_ri("add", RDX, 8 * tw)
+    a.alu_mi("sub", at(RSP, 608), 1)
+    a.jcc(CC_NE, top)
+    a.alu_ri("add", RSP, RQ4K_FRAME)
+    a.vzeroupper()
+    a.ret()
+
+## The run mode (`tw` word `RQ4K_RUNMODE`, compiler/rt/native/rows_q4kr.ail): `runs` runs of 16 tokens one after the
+## other (`RQ4K_ASTR` bytes apart), `sx` and the sums `8 k` bytes a super-block and a row (`RQ4K_OSTR`), run `r`'s at
+## `128 r` on; an even number of rows. A super-block's joined activation sums are made for every run first (`RQ4K_XSR`),
+## then each row pair is decoded once (`rq4k_dec2`) and its sums made and folded for each run in turn (`rq4k_dot2`,
+## `rq4k_fold_r`): the operations of `rq4k_rows2` for each run's 16 tokens, so the same bits. `q5`: the Q5_K kernel's
+## (`rt.vec_rq5k`, compiler/x64/kernels_rq5k.ail: `rq5k_dec2` and `rq5k_dot2`, 176-byte super-blocks). Ends in `ret`.
+fn rq4k_runs_of(mut a Asm, q5 bool)
+    top := a.label()
+    xtop := a.label()
+    rowtop := a.label()
+    runtop := a.label()
+    a.bind(top)
+    # Each run's joined activation sums of the super-block: `rq4k_xsums` at rsi, copied to `RQ4K_XSR + 256 r`.
+    a.mov_mr(at(RSP, RQ4K_SRSI), RSI)
+    a.lea(RCX, at(RSP, RQ4K_XSR))
+    a.mov_rm(R9, at(RSP, RQ4K_RUNS))
+    a.bind(xtop)
+    rq4k_xsums(mut a, 1, 2, 16)
+    for q in 0..8
+        a.vmovdqu_rm(1, 0, at(RSP, RQ4K_XS2 + 32 * q))
+        a.vmovdqu_mr(1, at(RCX, 32 * q), 0)
+    a.alu_ri("add", RCX, 256)
+    a.alu_rm("add", RSI, at(RSP, RQ4K_ASTR))
+    a.alu_ri("sub", R9, 1)
+    a.jcc(CC_NE, xtop)
+    a.mov_rm(RSI, at(RSP, RQ4K_SRSI))
+    a.mov_rr(R10, RDI)
+    a.mov_rm(R11, at(RSP, 592))
+    a.mov_rm(R8, at(RSP, 576))
+    a.bind(rowtop)
+    if q5
+        rq5k_dec2(mut a)
+    else
+        rq4k_dec2(mut a)
+    a.mov_mr(at(RSP, RQ4K_SRDX), RDX)
+    a.mov_mr(at(RSP, RQ4K_SR11), R11)
+    a.lea(RCX, at(RSP, RQ4K_XSR))
+    a.mov_rm(R9, at(RSP, RQ4K_RUNS))
+    a.bind(runtop)
+    if q5
+        rq5k_dot2(mut a, 2, 16, RCX, 0)
+    else
+        rq4k_dot2(mut a, 1, 2, 16, RCX, 0)
+    rq4k_fold_r(mut a, 1, 2, 8, 2)
+    a.alu_rm("add", R10, at(RSP, 584))
+    a.alu_rm("add", R11, at(RSP, RQ4K_OSTR))
+    rq4k_fold_r(mut a, 1, 2, 10, 4)
+    a.alu_rm("sub", R10, at(RSP, 584))
+    a.alu_rm("sub", R11, at(RSP, RQ4K_OSTR))
+    a.alu_ri("add", R11, 128)
+    a.alu_ri("add", RDX, 128)
+    a.alu_ri("add", RCX, 256)
+    a.alu_rm("add", RSI, at(RSP, RQ4K_ASTR))
+    a.alu_ri("sub", R9, 1)
+    a.jcc(CC_NE, runtop)
+    a.mov_rm(RSI, at(RSP, RQ4K_SRSI))
+    a.mov_rm(RDX, at(RSP, RQ4K_SRDX))
+    a.mov_rm(R11, at(RSP, RQ4K_SR11))
+    a.alu_rm("add", R10, at(RSP, 584))
+    a.alu_rm("add", R10, at(RSP, 584))
+    a.alu_rm("add", R11, at(RSP, RQ4K_OSTR))
+    a.alu_rm("add", R11, at(RSP, RQ4K_OSTR))
+    a.alu_ri("sub", R8, 2)
+    a.jcc(CC_NE, rowtop)
+    a.alu_ri("add", RDI, if q5 then 176 else 144)
+    a.alu_ri("add", RSI, 4096)
+    a.alu_rm("add", RDX, at(RSP, RQ4K_OSTR))
     a.alu_mi("sub", at(RSP, 608), 1)
     a.jcc(CC_NE, top)
     a.alu_ri("add", RSP, RQ4K_FRAME)
