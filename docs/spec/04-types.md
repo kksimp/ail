@@ -1442,6 +1442,8 @@ for each byte. *(ADR 0414)*
 - `bytes.from_base64(s)` is a `bytes?`: `none` unless `s` is standard base64
   with its padding and no other character.
 - `bytes.zeros(n)` is `n` zero bytes; it traps if `n` is negative or above 2^32.
+- `bytes.concat(parts)` is the `bytes` of a `List[bytes]` joined in order, built
+  with one copy of each part; an empty list gives empty bytes. *(ADR NNNN, provisional; kksimp/ail#2741)*
 
 **type.bytes.14** — `b.hex(sep)` is `b.hex()` with the `str` `sep` between the byte
 pairs: `b"\x00\x0f".hex(" ")` is `"00 0f"`. An empty `sep` gives `b.hex()`, and
