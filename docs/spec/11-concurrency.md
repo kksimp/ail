@@ -951,7 +951,7 @@ that qualify. *(ADR 0914)*
 number: up to 64 threads, one per hardware thread. A parallel loop or tensor
 kernel uses one worker per 65536 operations of its work (the cost model of
 `conc.par.14`), at least 2 and at most the pool's size, split into four
-chunks per worker, so a loop that scales runs on 16 cores rather than 8 and a
+chunks per worker (no more chunks than iterations; their sizes differ by at most one), so a loop that scales runs on 16 cores rather than 8 and a
 small one stays on few. A body with a loop, or a call of a function that has one
 or reaches itself, has work the count only bounds from below: such a region uses
 the whole pool, as does a written `par for` whose body calls a method or a
