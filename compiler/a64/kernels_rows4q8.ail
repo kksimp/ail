@@ -21,6 +21,11 @@ pub fn is_rows4q8_kernel(name str) bool
         or name == "rt.vec_rows4q8_q51"
         or name == "rt.vec_rows4q8_xs"
         or name == "rt.vec_rows4q8_xk"
+        or name == "rt.vec_rows4q8_1s"
+        or name == "rt.vec_rows4q8_q4s"
+        or name == "rt.vec_rows4q8_q5s"
+        or name == "rt.vec_rows4q8_nls"
+        or name == "rt.vec_rows4q8_mxs"
         or name == "rt.vec_fold_q8kk"
         or name == "rt.vec_rows4q8_3"
 
@@ -34,21 +39,25 @@ pub fn gen_rows4q8_kernel(mut a Asm, name str)
     if name == "rt.vec_rows4q8_3"
         rows4q83_kernel(mut a)
         return
+    # The forms with the fold in singles (type.bytes.98) end in `s` (not `_xs`).
+    sf := name.ends_with("s") and not name.ends_with("_xs")
     kind := match name
-        "rt.vec_rows4q8_q5" => 7
-        "rt.vec_rows4q8_nl" => 9
-        "rt.vec_rows4q8_q4" => 0
+        "rt.vec_rows4q8_q5" | "rt.vec_rows4q8_q5s" => 7
+        "rt.vec_rows4q8_nl" | "rt.vec_rows4q8_nls" => 9
+        "rt.vec_rows4q8_q4" | "rt.vec_rows4q8_q4s" => 0
+        "rt.vec_rows4q8_mxs" => 8
         "rt.vec_rows4q8_q41" => 13
         "rt.vec_rows4q8_q51" => 14
         "rt.vec_rows4q8_xs" => 10
         "rt.vec_rows4q8_xk" => 12
         _ => 1
-    rows4q8_kernel(mut a, kind)
+    rows4q8_kernel(mut a, kind, sf)
 
-fn rows4q8_kernel(mut a Asm, kind int)
+fn rows4q8_kernel(mut a Asm, kind int, sf bool)
     q41 := kind == 13 or kind == 14
     bs := match kind
         7 => 22
+        8 => 17
         9 | 0 => 18
         13 => 20
         14 => 24
@@ -80,7 +89,7 @@ fn rows4q8_kernel(mut a Asm, kind int)
     if kind == 12
         a.vzero(19)
     for k in 0..nk
-        q8a_block(mut a, kind, k)
+        q8a_block(mut a, kind, k, sf)
     if kind == 12
         # `acc = acc + sx * (d * sumi)` once a super-block, `sumi` in v19 made doubles (exact).
         a.vsxtl2d(4, 19)
@@ -97,6 +106,10 @@ fn rows4q8_kernel(mut a Asm, kind int)
     a.alu_ri("add", 5, 5, 32 * nk)
     a.alu_ri("subs", 12, 12, nk)
     a.b_cond(NE, blk)
+    if sf
+        # The four rows' single `acc` (v28) made doubles (exact): rows 2 and 3 to v29, then 0 and 1 to v28.
+        a.vcvtl2(29, 28)
+        a.vcvtl(28, 28)
     a.ldr(11, 0, 40)
     a.stp_q(28, 29, 11, 0)
     a.alu_ri("add", 11, 11, 32)
@@ -114,7 +127,7 @@ fn rows4q8_kernel(mut a Asm, kind int)
 ## One block of the four rows (block `k` of an IQ4_XS super-block): the sums against the activations at `[x5 + 32 * k]`
 ## made doubles (v4 rows 0 and 1, v5 rows 2 and 3) and `acc = acc + d * (sx * v + cx)` into v28 and v29, `d` the block's
 ## half (v17, v18) or, for IQ4_XS, the super-block's half (v25, v26) times `ls - 32` (v24 = 32.0; exact).
-fn q8a_block(mut a Asm, kind int, k int)
+fn q8a_block(mut a Asm, kind int, k int, sf bool)
     a.ldp_q(20, 21, 5, 32 * k)
     for r in 0..4
         if kind == 1
@@ -138,6 +151,9 @@ fn q8a_block(mut a Asm, kind int, k int)
         a.vins_hi(27, 30)
         a.vint("visub32", 27, 27, 24)
         a.vmla4s(19, 0, 27)
+        return
+    if sf
+        q8a_fold_s(mut a, kind)
         return
     a.vsxtl2d(4, 0)
     a.vsxtl2d_hi(5, 0)
@@ -168,6 +184,35 @@ fn q8a_block(mut a Asm, kind int, k int)
         a.vop("fadd", 4 + h, 4 + h, 7)
         a.vop("fmul", 4 + h, 17 + h, 4 + h)
         a.vop("fadd", 28 + h, 28 + h, 4 + h)
+
+## The fold in singles (type.bytes.98) of the four rows' sums in v0: `t = fma(sx, v, cx)` (v7) and `acc = fma(d, t, acc)`
+## into v28, each rounded once, `v` made singles (exact: `|v| < 2^24`), `sx` and `cx` the doubles at x13 and x14 rounded
+## to singles (`fcvtn`) and `d` the rows' halves as singles (exact), or for MXFP4 (`kind` 8) each row's `2^(e - 128)` made a
+## double from its exponent byte (`bq_moe_scale`), then a single (exact). The order of the x86-64 kernel. x15, x16, v19
+## scratch.
+fn q8a_fold_s(mut a Asm, kind int)
+    a.vscvtf4s(4, 0)
+    a.ld1r2d_post(6, 13)
+    a.vcvtn(6, 6)
+    a.vdup4s_s0(6, 6)
+    a.ld1r2d_post(7, 14)
+    a.vcvtn(7, 7)
+    a.vdup4s_s0(7, 7)
+    a.vfmla4s(7, 4, 6)
+    if kind == 8
+        for h in 0..2
+            for e in 0..2
+                a.ldrb_off(15 + e, 1 + 2 * h + e, 0)
+                a.alu_ri("add", 15 + e, 15 + e, 895)
+                a.shift_ri("lsl", 15 + e, 15 + e, 52)
+            a.fmov_dx(17 + h, 15)
+            a.fmov_dx(19, 16)
+            a.vins_hi(17 + h, 19)
+        a.vcvtn(17, 17)
+        a.vcvtn2(17, 18)
+    else
+        q3a_halves(mut a, 0, 17)
+    a.vfmla4s(28, 7, 17)
 
 ## Q4_1's and Q5_1's fold of the four rows' `v = sum((2 * q - K) * x)` (doubles in v4 and v5, exact): `d` (v17, v18) and
 ## `m` (v30, v31) from the halves at bytes 0 and 2, `h = 0.5 * d` (v16), `c = 7.5 * d + m` (15.5 for Q5_1; v27), then
@@ -200,6 +245,7 @@ fn q41a_fold(mut a Asm, kind int)
 fn q8xa_qs(kind int, k int) int
     match kind
         7 => 6
+        8 => 1
         13 => 4
         14 => 8
         10 | 12 => 8 + 16 * k
@@ -233,6 +279,9 @@ fn q8xa_consts(mut a Asm, kind int)
     elif kind == 0
         # Q4_0's nibble less 8: -8 to 7.
         qmoe_const(mut a, 23, -283686952306184, 506097522914230528)
+    elif kind == 8
+        # MXFP4's `kvalues`: 0, 1, 2, 3, 4, 6, 8, 12 and their negatives.
+        qmoe_const(mut a, 23, 866949542568919296, -794609369730842880)
     elif kind == 13
         # Q4_1's `2 * q - 15`: -15 to 15.
         qmoe_const(mut a, 23, -567373904612367, 1084535218666537729)
