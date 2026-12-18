@@ -446,8 +446,10 @@ fn vmap_build(
     pt_term := Term(
         kind: "branch",
         cond: pt_cond,
-        targets: [if narrow then pb else pa, vj],
-        args: [if narrow then tparams else [], tparams],
+        # 32-bit lanes and every single-precision loop (lanes `ps` or widened) peel nothing: an unaligned
+        # access costs less than up to seven scalar iterations.
+        targets: [if narrow or single then pb else pa, vj],
+        args: [if narrow or single then tparams else [], tparams],
         value: -1,
     )
     mut store := bb.insts[0]
@@ -540,8 +542,8 @@ fn vmap_build(
     bm3 := new_val(mut g, Ty.Int)
     top := new_val(mut g, Ty.Int)
     fits := new_val(mut g, Ty.Bool)
-    # Elements a four-lane pass does: 4 (8 in 32-bit lanes).
-    per4 := if single then 4 else 32 / esz
+    # Elements a four-lane pass does: 4 (8 in 32-bit lanes and in single-precision lanes, native.vec.14).
+    per4 := if ps then 8 elif single then 4 else 32 / esz
     pb_insts := [
         vmap_const(one, per4 / 2 - 1),
         inst(bm1, "sub", [c.bound, one]),
@@ -927,9 +929,13 @@ fn vmap_body(
                         guard = both
             lanes[i.dst] = d
     inc := new_val(mut g, Ty.Int)
-    out.push(vmap_const(inc, if lanes2 then (if single then width else width * 8 / esz) else 1))
+    # Single-precision lanes hold two elements a lane's 8 bytes: `2 * width` elements, `8 * width` bytes a pass.
+    out.push(vmap_const(
+        inc,
+        if lanes2 then (if ps then 2 * width elif single then width else width * 8 / esz) else 1,
+    ))
     inc16 := new_val(mut g, Ty.Int)
-    out.push(vmap_const(inc16, if single then 4 * width else 8 * width))
+    out.push(vmap_const(inc16, if single and not ps then 4 * width else 8 * width))
     mut nexts := List[int]()
     for j in 0..params.len()
         if steps[j] == 0
