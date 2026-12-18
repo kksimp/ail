@@ -1,8 +1,8 @@
 ## Windows: where the pool's threads run (ail#2724). The scheduler puts several workers on the
 ## two logical CPUs of one core (SMT siblings), which on a Ryzen 9 5900X made region-bound
 ## products 1.2-1.6x slower than the same build under WSL2. Each worker is therefore bound to
-## one logical CPU of its own core, the first core left to the main thread (its ideal
-## processor), and a second worker on a core only once every core has one. Scheduling stays
+## one logical CPU of its own core, the first core left to the main thread (bound there
+## too), and a second worker on a core only once every core has one. Scheduling stays
 ## the implementation's choice (conc.par.7): only the time changes. `AIL_POOL_PIN=0` turns it off.
 
 ## The table's slots: slot 0 the main thread, slot `i + 1` worker `i`, each a `GROUP_AFFINITY`
@@ -92,7 +92,9 @@ fn win_pin_bit(mask int, k int) int
             want -= 1
     0
 
-## The main thread: slot 0's CPU as its ideal processor, a hint the scheduler may overrule.
+## The main thread: bound to slot 0's CPU, as the workers are (with only an ideal-processor
+## hint Windows still put it on a worker core's sibling: 4 threads on a 5900X, prompt 176 tok/s
+## against 227 with every thread bound), and that CPU its ideal processor too.
 fn win_pin_main(t int)
     if t == 0
         return
@@ -104,6 +106,7 @@ fn win_pin_main(t int)
     pn := t + 1616
     store64(pn, load64(t + 8).bit_and(65535).bit_or(bit.shl(16)))
     import_call("SetThreadIdealProcessorEx", -2, pn, 0, 0)
+    import_call("SetThreadGroupAffinity", -2, t, 0, 0)
 
 ## Worker `idx`'s thread `h`: bound to slot `idx + 1`'s logical CPU. Allocates nothing.
 fn win_pin_worker(t int, h int, idx int)
