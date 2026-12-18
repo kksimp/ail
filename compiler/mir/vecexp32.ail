@@ -51,7 +51,14 @@ fn vexp32_lanes(
     cm87 := vexp_const(mut g, vt, E32_CM87, mut pre, mut consts)
     # fx = floor(x * log2e + 0.5).
     t0 := e32_f(mut g, vt, "vfmul", x, vexp_const(mut g, vt, E32_L2E, mut pre, mut consts), mut out)
-    t1 := e32_f(mut g, vt, "vfadd", t0, vexp_const(mut g, vt, E32_HALF, mut pre, mut consts), mut out)
+    t1 := e32_f(
+        mut g,
+        vt,
+        "vfadd",
+        t0,
+        vexp_const(mut g, vt, E32_HALF, mut pre, mut consts),
+        mut out,
+    )
     fx := e32_op(mut g, vt, "vround", [t1], 4, mut out)
     # r = (x - fx C1) - fx C2, z = r r.
     a1 := e32_f(mut g, vt, "vfmul", fx, vexp_const(mut g, vt, E32_C1, mut pre, mut consts), mut out)
@@ -66,10 +73,31 @@ fn vexp32_lanes(
         y = e32_f(mut g, vt, "vfadd", m, vexp_const(mut g, vt, p, mut pre, mut consts), mut out)
     yz := e32_f(mut g, vt, "vfmul", y, z, mut out)
     y1 := e32_f(mut g, vt, "vfadd", yz, r, mut out)
-    y2 := e32_f(mut g, vt, "vfadd", y1, vexp_const(mut g, vt, E32_ONE, mut pre, mut consts), mut out)
+    y2 := e32_f(
+        mut g,
+        vt,
+        "vfadd",
+        y1,
+        vexp_const(mut g, vt, E32_ONE, mut pre, mut consts),
+        mut out,
+    )
     # 2^k from the bits of fx + 1.5 * 2^23, then y 2^k.
-    ks := e32_f(mut g, vt, "vfadd", fx, vexp_const(mut g, vt, E32_MAGIC, mut pre, mut consts), mut out)
-    kb := e32_op(mut g, vt, "visub", [ks, vexp_const(mut g, vt, E32_KOFF, mut pre, mut consts)], 32, mut out)
+    ks := e32_f(
+        mut g,
+        vt,
+        "vfadd",
+        fx,
+        vexp_const(mut g, vt, E32_MAGIC, mut pre, mut consts),
+        mut out,
+    )
+    kb := e32_op(
+        mut g,
+        vt,
+        "visub",
+        [ks, vexp_const(mut g, vt, E32_KOFF, mut pre, mut consts)],
+        32,
+        mut out,
+    )
     e := e32_op(mut g, vt, "vshl", [kb], 64 + 23, mut out)
     yy := e32_f(mut g, vt, "vfmul", y2, e, mut out)
     # -87 <= x < 88: the formula; x >= 88: infinity; x < -87: 0; a NaN: x.
@@ -78,6 +106,13 @@ fn vexp32_lanes(
     inr := e32_op(mut g, vt, "vand", [ge, lt], 0, mut out)
     big := e32_op(mut g, vt, "vfcmp", [c88, x], 16 + VE_LE, mut out)
     small := e32_op(mut g, vt, "vfcmp", [x, cm87], 16 + VE_LT, mut out)
-    s1 := vexp_select(mut g, vt, big, vexp_const(mut g, vt, E32_INF, mut pre, mut consts), x, mut out)
+    s1 := vexp_select(
+        mut g,
+        vt,
+        big,
+        vexp_const(mut g, vt, E32_INF, mut pre, mut consts),
+        x,
+        mut out,
+    )
     s2 := vexp_select(mut g, vt, small, vexp_const(mut g, vt, 0, mut pre, mut consts), s1, mut out)
     vexp_select(mut g, vt, inr, yy, s2, mut out)
