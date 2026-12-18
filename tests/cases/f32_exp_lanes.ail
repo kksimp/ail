@@ -1,0 +1,58 @@
+## type.num.20 and native.vec.14: `exp` of an `f32` in single-precision lanes, over `List[f32]` and over `List[float]`
+## (`to_f32()` loads), each element the scalar loop's bits: NaN, the infinities, the limits -87 and 88, -0.0 and a sweep.
+
+fn silu_rows(g List[float], u List[float]) List[float]
+    one := 1.0.to_f32()
+    [(g[i].to_f32() / (one + (-g[i].to_f32()).exp()) * u[i].to_f32()).to_float() for i in 0..g.len()]
+
+fn exps(xs List[f32]) List[f32]
+    [xs[i].exp() for i in 0..xs.len()]
+
+fn exps_at(xs List[float], o int) List[float]
+    [xs[o + i].to_f32().exp().to_float() for i in 0..xs.len() - o]
+
+## The same, one element at a time: a branch keeps the loop scalar.
+fn scalar_silu(g List[float], u List[float]) List[float]
+    one := 1.0.to_f32()
+    mut out := List[float]()
+    for i in 0..g.len()
+        x := g[i].to_f32()
+        if x.to_float() == 12345.0
+            print("never")
+        out.push((x / (one + (-x).exp()) * u[i].to_f32()).to_float())
+    out
+
+fn scalar_exp(x float) float
+    if x == 12345.0
+        print("never")
+    x.to_f32().exp().to_float()
+
+fn same(a float, b float) bool
+    a == b or (a != a and b != b)
+
+fn main()
+    n := 40003
+    mut g := [((i % 9973).to_float() * 0.0213 - 106.0) for i in 0..n]
+    g[5] = 0.0 / 0.0
+    g[6] = 1.0 / 0.0
+    g[7] = -1.0 / 0.0
+    g[8] = 88.0
+    g[9] = -87.0
+    g[10] = 87.99
+    g[11] = -0.0
+    g[12] = -87.01
+    u := [((i % 31).to_float() * 0.07 - 1.0) for i in 0..n]
+    a := silu_rows(g, u)
+    r := scalar_silu(g, u)
+    e1 := exps([x.to_f32() for x in g])
+    e2 := exps_at(g, 3)
+    mut bad := 0
+    for i in 0..n
+        d := scalar_exp(g[i])
+        if not same(a[i], r[i]) or not same(e1[i].to_float(), d)
+            bad += 1
+        if i >= 3 and not same(e2[i - 3], d)
+            bad += 1
+    print("differ: {bad}")
+    print([e1[i] for i in 5..13])
+    print(1.0.to_f32().exp())

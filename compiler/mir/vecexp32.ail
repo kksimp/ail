@@ -1,0 +1,83 @@
+## `x.exp()` of an `f32` (type.num.20) in single-precision lanes (`imm` 3, native.vec.14): the operations of
+## `rt.f32_exp` (rt/native/exp32.ail) one for one on every lane, each a single-precision operation, so a lane has the
+## bits the scalar function gives. Its branches become compares and selects (`b ^ ((a ^ b) & mask)`): a lane in
+## `[-87, 88)` gets the formula, one from 88 on infinity, one below -87 zero, a NaN itself; no lane leaves the pass.
+## `2^k` is built from the exponent bits: `fx + 1.5 * 2^23` is exact for the integral `|fx| <= 128`, so its bits
+## minus those of `1.5 * 2^23` are `k`, and `(k + 127) << 23` are the bits of `2^k`, in 32-bit lanes.
+##
+## The lane forms this needs: `vfcmp` with `imm` 16 + the predicate compares singles, `vround` `imm` 4 is the floor
+## of singles, `vshl` `imm` 64 + n shifts 32-bit lanes by n, `viadd`/`visub` `imm` 32 add 32-bit lanes.
+
+## Each constant twice, in both 32-bit halves of a 64-bit word: the bits of `x.to_f32()` of `rt.f32_exp`'s literals.
+E32_L2E := 4591606991553079867
+E32_HALF := 4539628425446424576
+E32_C1 := 4553561436796846080
+E32_C2 := -5089489225643032445
+E32_P0 := 4129916750362863975
+E32_P1 := 4230924927965283278
+E32_P2 := 4325858110549297416
+E32_P3 := 4407521832755440065
+E32_P4 := 4479580427537525418
+E32_P5 := 4539628425446424576
+E32_ONE := 4575657222473777152
+E32_C88 := 4805340803523149824
+E32_CM87 := -4418594181137694720
+## 1.5 * 2^23.
+E32_MAGIC := 5422333952616562688
+E32_INF := 9187343241974906880
+## The bits of 1.5 * 2^23 less 127: `bits(fx + magic) - E32_KOFF` is `k + 127`.
+E32_KOFF := 5422333407155715969
+## The sign bit of each single (`fneg`), and the other bits (`abs`).
+E32_SIGN := -9223372034707292160
+E32_ABS := 9223372034707292159
+
+fn e32_op(mut g Func, vt Ty, op str, args List[int], imm int, mut out List[Inst]) int
+    vexp_op(mut g, vt, op, args, imm, mut out)
+
+## `a op b` on singles (`imm` 3).
+fn e32_f(mut g Func, vt Ty, op str, a int, b int, mut out List[Inst]) int
+    vexp_op(mut g, vt, op, [a, b], 3, mut out)
+
+## The lanes of `exp32(x)` for the vector `x` of singles of type `vt` (`Vec2` or `Vec4`).
+fn vexp32_lanes(
+    mut g Func,
+    vt Ty,
+    x int,
+    mut pre List[Inst],
+    mut out List[Inst],
+    mut consts Map[int, int],
+) int
+    c88 := vexp_const(mut g, vt, E32_C88, mut pre, mut consts)
+    cm87 := vexp_const(mut g, vt, E32_CM87, mut pre, mut consts)
+    # fx = floor(x * log2e + 0.5).
+    t0 := e32_f(mut g, vt, "vfmul", x, vexp_const(mut g, vt, E32_L2E, mut pre, mut consts), mut out)
+    t1 := e32_f(mut g, vt, "vfadd", t0, vexp_const(mut g, vt, E32_HALF, mut pre, mut consts), mut out)
+    fx := e32_op(mut g, vt, "vround", [t1], 4, mut out)
+    # r = (x - fx C1) - fx C2, z = r r.
+    a1 := e32_f(mut g, vt, "vfmul", fx, vexp_const(mut g, vt, E32_C1, mut pre, mut consts), mut out)
+    r1 := e32_f(mut g, vt, "vfsub", x, a1, mut out)
+    a2 := e32_f(mut g, vt, "vfmul", fx, vexp_const(mut g, vt, E32_C2, mut pre, mut consts), mut out)
+    r := e32_f(mut g, vt, "vfsub", r1, a2, mut out)
+    z := e32_f(mut g, vt, "vfmul", r, r, mut out)
+    # y = ((((P0 r + P1) r + P2) r + P3) r + P4) r + P5, then (y z + r) + 1.
+    mut y := vexp_const(mut g, vt, E32_P0, mut pre, mut consts)
+    for p in [E32_P1, E32_P2, E32_P3, E32_P4, E32_P5]
+        m := e32_f(mut g, vt, "vfmul", y, r, mut out)
+        y = e32_f(mut g, vt, "vfadd", m, vexp_const(mut g, vt, p, mut pre, mut consts), mut out)
+    yz := e32_f(mut g, vt, "vfmul", y, z, mut out)
+    y1 := e32_f(mut g, vt, "vfadd", yz, r, mut out)
+    y2 := e32_f(mut g, vt, "vfadd", y1, vexp_const(mut g, vt, E32_ONE, mut pre, mut consts), mut out)
+    # 2^k from the bits of fx + 1.5 * 2^23, then y 2^k.
+    ks := e32_f(mut g, vt, "vfadd", fx, vexp_const(mut g, vt, E32_MAGIC, mut pre, mut consts), mut out)
+    kb := e32_op(mut g, vt, "visub", [ks, vexp_const(mut g, vt, E32_KOFF, mut pre, mut consts)], 32, mut out)
+    e := e32_op(mut g, vt, "vshl", [kb], 64 + 23, mut out)
+    yy := e32_f(mut g, vt, "vfmul", y2, e, mut out)
+    # -87 <= x < 88: the formula; x >= 88: infinity; x < -87: 0; a NaN: x.
+    ge := e32_op(mut g, vt, "vfcmp", [cm87, x], 16 + VE_LE, mut out)
+    lt := e32_op(mut g, vt, "vfcmp", [x, c88], 16 + VE_LT, mut out)
+    inr := e32_op(mut g, vt, "vand", [ge, lt], 0, mut out)
+    big := e32_op(mut g, vt, "vfcmp", [c88, x], 16 + VE_LE, mut out)
+    small := e32_op(mut g, vt, "vfcmp", [x, cm87], 16 + VE_LT, mut out)
+    s1 := vexp_select(mut g, vt, big, vexp_const(mut g, vt, E32_INF, mut pre, mut consts), x, mut out)
+    s2 := vexp_select(mut g, vt, small, vexp_const(mut g, vt, 0, mut pre, mut consts), s1, mut out)
+    vexp_select(mut g, vt, inr, yy, s2, mut out)

@@ -189,7 +189,7 @@ does (`type.num.5`), and a result outside the type traps (`expr.arith.1`,
 `Ord`; every one but `f32` is `Hash`. A sized integer has the methods of
 `type.num.12` (`checked_*`, `wrapping_*`, `saturating_*`, `abs`, `to_hex`,
 computed in the type; `checked_neg`, `wrapping_neg` and `abs` for the signed
-types only), and `f32` has `abs`, `floor`, `ceil`, `round` and `sqrt` in
+types only), and `f32` has `abs`, `floor`, `ceil`, `round`, `sqrt` and `exp` (`type.num.20`) in
 single precision. Text forms follow `type.num.7` (an `f32` uses the shortest
 digits that read back as an `f32`). *(ADR 0194)*
 
@@ -205,6 +205,17 @@ float conversion rounds to nearest, ties to even, and never traps, except
 a := 300.to_u16()       # a u16
 b := a.to_u32() * 2     # a u32: 600
 c := 0.5.to_f32() + 1   # an f32: 1 is a float literal
+```
+
+**type.num.20** — `x.exp()` of an `f32` is an `f32`: `exp32` of `std.gpu.26`, 0 below -87, infinity from 88 on, a
+NaN as it is, otherwise Cephes' `expf` with each operation rounded to `f32` (within about 2 units of the last place of
+the true value; `x.to_float().exp().to_f32()` is the correctly rounded one more often, at about twice the cost).
+*(ADR 1599, provisional)*
+
+```ail rules=type.num.20
+fn main()
+    print(1.0.to_f32().exp())
+    print((-100.0).to_f32().exp())
 ```
 
 ## Structs
