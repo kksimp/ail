@@ -250,6 +250,32 @@ fn rxsk_fold_at(mut a Asm, l int, tw int, si int, db int, oo int)
         a.vpd256_rrm("fadd", 6, 6, at(R11, oo + 32 * q))
         a.vmovupd_mr(at(R11, oo + 32 * q), 6)
 
+## `rxsk_fold_at` for the run mode: the sums at r11 when the frame's 256 is 0, else +0.0 (the call's first super-block
+## with `blk[144]` set: the sums are not read, so the caller need not zero them first; `+0.0 + t` as `fill` then the add).
+fn rxsk_fold_runs(mut a Asm, l int, tw int, si int, db int)
+    z := a.label()
+    e := a.label()
+    a.alu_mi("cmp", at(RSP, 256), 0)
+    a.jcc(CC_NE, z)
+    rxsk_fold_at(mut a, l, tw, si, db, 0)
+    a.jmp(e)
+    a.bind(z)
+    rq4k_half(mut a, 5, at(db, 0))
+    # ymm1: free between the dots (ymm7 holds the decoding's shifts).
+    a.vpd_rrr(87, 1, 1, 1)
+    for q in 0..tw / 4
+        s := si + q / 2
+        if l == 0 or q % 2 == 0
+            a.vcvtdq2pd_y(6, s)
+        else
+            a.vextracti128_i(6, s, 1)
+            a.vcvtdq2pd_y(6, 6)
+        a.vpd256_rrr("fmul", 6, 5, 6)
+        a.vpd256_rrm("fmul", 6, 6, at(RDX, 32 * q))
+        a.vpd256_rrr("fadd", 6, 1, 6)
+        a.vmovupd_mr(at(R11, 32 * q), 6)
+    a.bind(e)
+
 ## The run mode (`tw` word `RXSK_RUNMODE`, compiler/rt/native/rows_xskr.ail): `runs` runs of 16 tokens one after the
 ## other (`blk[112]` bytes apart; their scratch `blk[120]` apart), `sx` and the sums `8 k` bytes a super-block and a row
 ## (`blk[104]`), run `r`'s at `128 r` on; an even number of rows; `nb` (`blk[8]`) may be a chunk of a row's super-blocks
@@ -315,6 +341,17 @@ fn rxsk_runs(mut a Asm, a2 bool)
     a.mov_rm(RAX, at(RSP, 32))
     a.mov_mr(at(RSP, 248), RAX)
     a.bind(sbtop)
+    # The frame's 256: 1 when this is the call's first super-block and `blk[144]` says the sums start at +0.0 here
+    # (`rxsk_fold_runs` adds to +0.0 instead of reading them).
+    first := a.label()
+    a.mov_rm(RAX, at(RSP, 48))
+    a.mov_rm(RAX, at(RAX, 144))
+    a.mov_rm(RBX, at(RSP, 248))
+    a.alu_rm("cmp", RBX, at(RSP, 32))
+    a.jcc(CC_E, first)
+    a.mov_ri(RAX, 0)
+    a.bind(first)
+    a.mov_mr(at(RSP, 256), RAX)
     a.prefetch(at(R10, 2048), 1)
     a.prefetch(at(RCX, 2048), 1)
     for k in 0..8
@@ -341,10 +378,10 @@ fn rxsk_runs(mut a Asm, a2 bool)
     for k in 0..8
         rxsk_dot(mut a, a2, l, nch, tw, 2, RXSK_BUF, 32 * k, 256, 512 + 8 * k, 64)
     # `rxsk_fold_at` takes rax: the words of `blk` are read again after each.
-    rxsk_fold_at(mut a, l, tw, 8, R10, 0)
+    rxsk_fold_runs(mut a, l, tw, 8, R10)
     a.mov_rm(RAX, at(RSP, 48))
     a.alu_rm("add", R11, at(RAX, 104))
-    rxsk_fold_at(mut a, l, tw, 10, RCX, 0)
+    rxsk_fold_runs(mut a, l, tw, 10, RCX)
     a.mov_rm(RAX, at(RSP, 48))
     a.alu_rm("sub", R11, at(RAX, 104))
     # The next run: its activations and scratch (`rxsk_dot` moved them a super-block on), `sx` and sums 16 tokens on.
