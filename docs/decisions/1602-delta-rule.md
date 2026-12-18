@@ -5,7 +5,7 @@
 - **Decided by:** AI (delegated, ADR 0076), requested through the coordinator (ail-llm parity push); the number is
   provisional until the integrator assigns one
 - **Topic:** 23 — Compiler architecture
-- **Spec rules:** type.coll.40 (provisional)
+- **Spec rules:** type.coll.40, type.coll.41 (provisional)
 
 ## Context
 
@@ -29,6 +29,16 @@ The numbers are those of the loop over the rows and then the columns, every oper
 sums are added in row order, as the loop adds them. The x86-64 (AVX2) and ARM64 kernels take sixteen columns at a time
 and keep their `o`, `u` and `d` in registers across the rows, with no fused multiply-add, so they give the loop's bits;
 the last columns past a multiple of 16, and the forms the kernels do not take, run the definition in the runtime.
+
+### Amendment (2026-12-18): `selective_scan`
+
+A Mamba-2 step has the same shape with another order of operations: each state element `s` of head row `p` and state
+column `j` becomes `e = s * a[p] + b[j] * x[p]` (the decay, then the input), and the output adds `e * c[j]` down the
+state columns. `s.selective_scan(at, n, stride, a, x, b, c, ou)` (type.coll.41) is that step, `stride` apart so that one
+call can take the heads of one group out of a wider state; its kernels keep 16 columns of `o`, `a` and `x` in registers.
+The scan as an AIL loop already shared the loads of `o` over four state columns (ail-llm's `ssm_colg4_32`), so the gain
+is smaller than for the delta rule. A separate name rather than a flag on `delta_rule`: the two orders of operations
+give different bits.
 
 ## Rejected alternatives
 
