@@ -16,6 +16,8 @@
 ##   to `l`.
 ## - each output is fused in position order: `o = fma32(e[t], v[t], o)` for the positions the row reaches.
 ## - at the end each output is `o / l`.
+## - with an ALiBi slope `a` (`alibi` not 0.0) a score then becomes `fma32(a, p, s)`, `p` the key's position (exact in an
+##   `f32` below 2^24; `n0` is at most 2^27, so positions above 2^24 round as `to_f32` does).
 ## - a window (`win` above 0): row `r` reaches positions from `n0 + r / grp - win` on; those below are minus infinity, a
 ##   row skips a block wholly below its window, and the blocks below row 0's window are not read.
 ## `out.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap)` is the same call over a cache
@@ -32,16 +34,16 @@
 ## constants (`ATT32_K` entries of eight equal singles each), 152 the block's keys by feature (number `i` of position `t`
 ## at `64 * i + 4 * t`, for the kernels), 160 1 with a soft cap, else 0, 168 the cache's form (0 half precision, 1 Q8_0),
 ## 176 the bytes from a value row to the next (Q8_0), 184 the window (`ATT32_NO_WIN` for none), 192 the first block any
-## row reaches.
-ATT32_BLK := 200
+## row reaches, 200 1 with an ALiBi slope, else 0.
+ATT32_BLK := 208
 
 ## The window word of a call with none: past every position a call can have (`n0` is at most 2^27).
 ATT32_NO_WIN := 1099511627776
 
 ## The constants of the table (`blk[144]`), entry by entry: log2(e), 0.5, ln 2 high, ln 2 low, the six coefficients of
 ## `exp32`'s polynomial, 1.0, -87.0, 127 (an integer), minus infinity, the lane numbers 0 to 7 and 8 to 15, `k`, `c`,
-## the sign bit.
-ATT32_K := 19
+## the sign bit, the ALiBi slope `a`.
+ATT32_K := 20
 
 ## The bits of the `f32` constants of `exp32` (std/gpu/decode.ail), from `x.to_f32()` of its literals.
 fn att32_consts() List[int]
@@ -181,6 +183,7 @@ fn nn_attend_f16(
     vb int,
     scale float,
     cap float,
+    alibi float,
     ml int,
 )
     name := if ml == 1 then "attend_f16_ml" else "attend_f16"
@@ -188,7 +191,7 @@ fn nn_attend_f16(
     code := att32_bytes_check(ks, vs, hd, last, kb, step, vb)
     if code != 0
         att32_trap(code, name, "trap: ", "")
-    att32_run(out, q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, 0, 0, scale, cap, ml)
+    att32_run(out, q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, 0, 0, scale, cap, alibi, ml)
 
 ## `out.attend_q8_0(...)`: `attend_f16` over a Q8_0 cache (`blk[168]` is 1).
 fn nn_attend_q8_0(
@@ -208,6 +211,7 @@ fn nn_attend_q8_0(
     vstep int,
     scale float,
     cap float,
+    alibi float,
     ml int,
 )
     name := if ml == 1 then "attend_q8_0_ml" else "attend_q8_0"
@@ -217,7 +221,27 @@ fn nn_attend_q8_0(
     code := att32_bytes_check_q8(ks, vs, hd, last, kb, step, vb, vstep)
     if code != 0
         att32_trap(code, name, "trap: ", "")
-    att32_run(out, q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, 1, vstep, scale, cap, ml)
+    att32_run(
+        out,
+        q,
+        qb,
+        rows,
+        hd,
+        n0,
+        grp,
+        win,
+        ks,
+        kb,
+        step,
+        vs,
+        vb,
+        1,
+        vstep,
+        scale,
+        cap,
+        alibi,
+        ml,
+    )
 
 ## A checked call of either form (`form` 0 half precision, 1 Q8_0): the block filled, then the kernel or the definition.
 ## With `ml` 1 (`attend_f16_ml`, `attend_q8_0_ml`) each row's final `m` and `l` follow the outputs, read from the
@@ -240,6 +264,7 @@ fn att32_run(
     vstep int,
     scale float,
     cap float,
+    alibi float,
     ml int,
 )
     last := n0 + (rows - 1) / grp
@@ -276,6 +301,10 @@ fn att32_run(
     att32_splat(tb + 32 * 17, 4 * 8)
     store64(tb + 32 * 18, 2147483648)
     att32_splat(tb + 32 * 18, 4 * 8)
+    # ALiBi: a score adds `alibi * p`, `p` the key's position (`blk[200]` 1 when `alibi` is not 0.0).
+    store64(blk + 200, if alibi != 0.0 then 1 else 0)
+    storef32(tb + 32 * 19, alibi)
+    att32_splat(tb + 32 * 19, 4 * 8)
     if hd % 16 == 0 and hd <= 1024
         vec_att32(blk)
     else
@@ -439,6 +468,7 @@ fn att32_def(blk int)
     cnt := load64(blk + 24)
     scale := ld32(tb + 32 * 16)
     cap := if load64(blk + 160) == 1 then ld32(tb + 32 * 17) else 0.0
+    alibi := if load64(blk + 200) == 1 then ld32(tb + 32 * 19) else 0.0
     for i in 0..rows * hd
         st32(qs + 4 * i, loadf(load64(blk) + 8 * i))
         st32(os + 4 * i, 0.0)
@@ -474,6 +504,8 @@ fn att32_def(blk int)
                     lo,
                     scale,
                     cap,
+                    alibi,
+                    16 * j,
                 )
     for r in 0..rows
         l := ld32(ls + 4 * r)
@@ -525,6 +557,8 @@ fn att32_row(
     lo int,
     scale float,
     cap float,
+    alibi float,
+    p0 int,
 )
     sp := ep + 64
     mut mb := 0.0 - fm_inf()
@@ -534,6 +568,8 @@ fn att32_row(
             s = r32(att32_dot(qp, kf + 4 * t * hd, hd) * scale)
             if cap != 0.0
                 s = r32(cap * att32_tanh(s, tb))
+            if alibi != 0.0
+                s = fma32(alibi, r32((p0 + t).to_float()), s)
         if t < lo
             s = 0.0 - fm_inf()
         st32(sp + 4 * t, s)

@@ -447,7 +447,8 @@ fn scores_pass(mut a Asm)
 
 ## Rows r9..r9 + n (n at most 6) against the 16 positions of block r8: row `i`'s scores in ymm`2i` (positions 0 to 7)
 ## and ymm`2i + 1` (8 to 15), each a fused multiply-add a feature in order (`vfmadd231ps` by the query number, loaded
-## to all lanes), then times `k`; with a soft cap (`capped`, n at most 4) `c * tanh32` of that (`tanh32`); masked past
+## to all lanes), then times `k`; with a soft cap (`capped`, n at most 4) `c * tanh32` of that (`tanh32`); with an ALiBi
+## slope plus slope times position, fused; masked past
 ## the row's count with minus infinity, and stored at r15 + 64 * row.
 fn scores_group(mut a Asm, n int, capped bool)
     for k in 0..2 * n
@@ -490,6 +491,22 @@ fn scores_group(mut a Asm, n int, capped bool)
         a.vmovups_rm(12, kt(18))
         for r in 0..2 * n
             tanh32(mut a, r)
+    # With an ALiBi slope (blk[200]): each score `fma(a, p, s)`, `p` the position 16 * r8 + lane as a single (ymm13
+    # lanes 0 to 7, ymm12 8 to 15), `a` in ymm14.
+    l_na := a.label()
+    a.alu_mi("cmp", at(RDI, 200), 0)
+    a.jcc(CC_E, l_na)
+    a.mov_rr(RCX, 8)
+    a.shift_ri("shl", RCX, 4)
+    a.vex_rr(2, 1, 1, 42, 12, 12, RCX)
+    a.vbroadcastss(12, 12)
+    ps_m(mut a, 88, 13, 12, kt(14))
+    ps_m(mut a, 88, 12, 12, kt(15))
+    a.vmovups_rm(14, kt(19))
+    for i in 0..n
+        a.vex256_rr(1, 2, 184, 2 * i, 14, 13)
+        a.vex256_rr(1, 2, 184, 2 * i + 1, 14, 12)
+    a.bind(l_na)
     # Masked past each row's count: lanes whose number is not below the count take minus infinity.
     a.vmovups_rm(12, kt(13))
     a.mov_rm(RDX, at(RDI, 24))

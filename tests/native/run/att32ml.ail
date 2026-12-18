@@ -1,6 +1,7 @@
 # type.bytes.65: `attend_f16_ml` pushes the outputs `attend_f16` pushes, bit for bit, then each row's `m` and `l`; the rows
 # of two calls over disjoint position ranges, merged with their `m` and `l`, give the rows of one call over all of them
-# (to rounding). `hd` of 32 to 128, 1 to 8 rows of one token, 40 to 257 positions split at a block.
+# (to rounding). `hd` of 32 to 128, 1 to 8 rows of one token, 40 to 257 positions split at a block, without and with an
+# ALiBi slope (the second range's positions count from its first block, so its `m` is moved by `alibi` times the offset).
 
 fn step(x int) int
     x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
@@ -18,57 +19,123 @@ fn main()
     mut s := 12345
     mut good := 0
     mut total := 0
-    for hd in [32, 64, 128]
-        for rows in [1, 4, 8]
-            for n in [40, 100, 257]
-                total += 1
-                nb := (n + 15) / 16
-                mut ks := List[bytes]()
-                mut vs := List[bytes]()
-                for _j in 0..nb
-                    mut kb := List[u8]()
-                    for _i in 0..16 * hd
+    for alibi in [0.0, -0.0625]
+        for hd in [32, 64, 128]
+            for rows in [1, 4, 8]
+                for n in [40, 100, 257]
+                    total += 1
+                    nb := (n + 15) / 16
+                    mut ks := List[bytes]()
+                    mut vs := List[bytes]()
+                    for _j in 0..nb
+                        mut kb := List[u8]()
+                        for _i in 0..16 * hd
+                            s = step(s)
+                            kb.push_f16_le(num(s))
+                        mut vb := List[u8]()
+                        for _i in 0..16 * hd
+                            s = step(s)
+                            vb.push_f16_le(num(s))
+                        ks.push(bytes.from_list(kb))
+                        vs.push(bytes.from_list(vb))
+                    mut q := List[float]()
+                    for _i in 0..rows * hd
                         s = step(s)
-                        kb.push_f16_le(num(s))
-                    mut vb := List[u8]()
-                    for _i in 0..16 * hd
-                        s = step(s)
-                        vb.push_f16_le(num(s))
-                    ks.push(bytes.from_list(kb))
-                    vs.push(bytes.from_list(vb))
-                mut q := List[float]()
-                for _i in 0..rows * hd
-                    s = step(s)
-                    q.push(num(s) * 2.0)
-                scale := 1.0 / hd.to_float().sqrt()
-                mut whole := List[float]()
-                whole.attend_f16(q, 0, rows, hd, n, rows, 0, ks, 0, 2 * hd, vs, 0, scale, 0.0)
-                mut wml := List[float]()
-                wml.attend_f16_ml(q, 0, rows, hd, n, rows, 0, ks, 0, 2 * hd, vs, 0, scale, 0.0)
-                mut ok := wml.len() == rows * hd + 2 * rows
-                for i in 0..rows * hd
-                    if bits(wml[i]) != bits(whole[i])
-                        ok = false
-                h := nb / 2
-                mut a := List[float]()
-                a.attend_f16_ml(q, 0, rows, hd, 16 * h, rows, 0, ks[0..h], 0, 2 * hd, vs[0..h], 0, scale, 0.0)
-                mut b := List[float]()
-                b.attend_f16_ml(q, 0, rows, hd, n - 16 * h, rows, 0, ks[h..nb], 0, 2 * hd, vs[h..nb], 0, scale, 0.0)
-                for r in 0..rows
-                    ma := a[rows * hd + 2 * r]
-                    la := a[rows * hd + 2 * r + 1]
-                    mb := b[rows * hd + 2 * r]
-                    lb := b[rows * hd + 2 * r + 1]
-                    if not (la > 0.0 and lb > 0.0)
-                        ok = false
-                        continue
-                    m := ma.max(mb)
-                    wa := la * (ma - m).exp()
-                    wb := lb * (mb - m).exp()
-                    for i in 0..hd
-                        o := (a[r * hd + i] * wa + b[r * hd + i] * wb) / (wa + wb)
-                        if (o - whole[r * hd + i]).abs() > 2.0e-5 * (1.0 + whole[r * hd + i].abs())
+                        q.push(num(s) * 2.0)
+                    scale := 1.0 / hd.to_float().sqrt()
+                    mut whole := List[float]()
+                    whole.attend_f16(
+                        q,
+                        0,
+                        rows,
+                        hd,
+                        n,
+                        rows,
+                        0,
+                        ks,
+                        0,
+                        2 * hd,
+                        vs,
+                        0,
+                        scale,
+                        0.0,
+                        alibi,
+                    )
+                    mut wml := List[float]()
+                    wml.attend_f16_ml(
+                        q,
+                        0,
+                        rows,
+                        hd,
+                        n,
+                        rows,
+                        0,
+                        ks,
+                        0,
+                        2 * hd,
+                        vs,
+                        0,
+                        scale,
+                        0.0,
+                        alibi,
+                    )
+                    mut ok := wml.len() == rows * hd + 2 * rows
+                    for i in 0..rows * hd
+                        if bits(wml[i]) != bits(whole[i])
                             ok = false
-                if ok
-                    good += 1
+                    h := nb / 2
+                    mut a := List[float]()
+                    a.attend_f16_ml(
+                        q,
+                        0,
+                        rows,
+                        hd,
+                        16 * h,
+                        rows,
+                        0,
+                        ks[0..h],
+                        0,
+                        2 * hd,
+                        vs[0..h],
+                        0,
+                        scale,
+                        0.0,
+                        alibi,
+                    )
+                    mut b := List[float]()
+                    b.attend_f16_ml(
+                        q,
+                        0,
+                        rows,
+                        hd,
+                        n - 16 * h,
+                        rows,
+                        0,
+                        ks[h..nb],
+                        0,
+                        2 * hd,
+                        vs[h..nb],
+                        0,
+                        scale,
+                        0.0,
+                        alibi,
+                    )
+                    for r in 0..rows
+                        ma := a[rows * hd + 2 * r]
+                        la := a[rows * hd + 2 * r + 1]
+                        mb := b[rows * hd + 2 * r] + alibi * (16 * h).to_float()
+                        lb := b[rows * hd + 2 * r + 1]
+                        if not (la > 0.0 and lb > 0.0)
+                            ok = false
+                            continue
+                        m := ma.max(mb)
+                        wa := la * (ma - m).exp()
+                        wb := lb * (mb - m).exp()
+                        for i in 0..hd
+                            o := (a[r * hd + i] * wa + b[r * hd + i] * wb) / (wa + wb)
+                            if (o - whole[r * hd + i]).abs() > 2.0e-5
+                                * (1.0 + whole[r * hd + i].abs())
+                                ok = false
+                    if ok
+                        good += 1
     print("{good} of {total} cases: the ml outputs are attend_f16's, and two halves merge to the whole")
