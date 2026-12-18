@@ -96,6 +96,10 @@ fn riq3_fast() bool
     t := target()
     rows4_on() and vec_riq3_ok() == 1 and (t == 0 or t == 3 or arm_dp())
 
+## Whether sixteen tokens go to the `smmla` kernels (`vec_iq3mm_*`, ARM64 with FEAT_I8MM; `AIL_I8MM=0` turns them off).
+fn riq3_mm() bool
+    riq3_fast() and mm_ok()
+
 ## The control words of a call: 0 the weights of the first row, 8 the activations (plane `p` at `+ p * blk[48]`), 16 the
 ## rows, 24 `nb`, 32 `sx` (one double a super-block), 40 the doubles out (one a row, in order), 48 the columns
 ## (`256 * nb`), 56 the bytes of a row, 64 the codebook table (`rt.vec_iq3_tab`), 72 the sign and scale table
@@ -153,9 +157,11 @@ fn rows_iq3(
     xs := blk + RIQ3_BLK
     ss := xs + 16 * cols
     os := ss + 128 * nb
-    # The sixteen-token kernels' tile: a super-block's blocks made once (`blk[88]`, 640 + 256 * nb bytes; `riq_t16`).
+    # The sixteen-token kernels' tile: a super-block's blocks made once (`blk[88]`, 640 + 256 * nb bytes; `riq_t16`); the
+    # `smmla` kernels put an odd last row's partner sums there (128 bytes).
     store64(blk + 88, os + 128 * rows)
     fast := riq3_fast()
+    mm := riq3_mm()
     mut t0 := 0
     while t0 < k
         left := k - t0
@@ -164,13 +170,18 @@ fn rows_iq3(
             >= 8 then 8 elif left
             >= 4 then 4 elif left
             >= 2 then 2 else 1
-        riq2_take_at(blk, xa, xs, nb, tw, t0, g)
+        if g == 16 and mm
+            riq2_take_in(xa, xs, nb, tw, t0, g, true)
+        else
+            riq2_take_at(blk, xa, xs, nb, tw, t0, g)
         for j in 0..g
             tk := t0 + j
             for b in 0..nb
                 store64(ss + 8 * (b * g + j), load64(sa + 8 * (b * k + tk)))
         if g == 1
             riq3_run(fmt, blk, wa, xs, ss, os, rows, 1)
+        elif g == 16 and mm
+            riq3_run_mm(fmt, blk, wa, xs, ss, os, rows)
         else
             riq3_run_t(fmt, blk, wa, xs, ss, os, rows, g)
         for r in 0..rows
@@ -178,6 +189,23 @@ fn rows_iq3(
                 store64(y + 8 * (r * k + t0 + j), load64(os + 8 * (r * g + j)))
         t0 += g
     store64(yq, load64(yq) + rows * k)
+
+## Sixteen tokens' `rows` rows by the `smmla` kernels: activations paired at `xa` (`riq2_take` with `pk`), `sx` at `sp`
+## (16 a super-block), the 16 sums of a row stored in order at `y`.
+fn riq3_run_mm(fmt int, blk int, wa int, xa int, sp int, y int, rows int)
+    store64(blk, wa)
+    store64(blk + 8, xa)
+    store64(blk + 16, rows)
+    store64(blk + 32, sp)
+    store64(blk + 40, y)
+    if fmt == 0
+        vec_iq3mm_xxs(blk)
+    elif fmt == 1
+        vec_iq3mm_s(blk)
+    elif fmt == 2
+        vec_iq3mm_1s(blk)
+    else
+        vec_iq3mm_1m(blk)
 
 ## `g` (2, 4, 8 or 16) tokens' `rows` rows at once: activations at `xa` (super-block `b` of token `j` at
 ## `xa + 256 * (b * g + j)`), `sx` at `sp` (`g` a super-block), the `g` sums of a row stored in order at `y`.
@@ -326,6 +354,48 @@ fn vec_riq3_1m_t8(blk int)
 fn vec_riq3_1m_t16(blk int)
     riq3_tdef(blk, 3, 16)
 
+fn vec_iq3mm_xxs(blk int)
+    riq3_mdef(blk, 0)
+
+fn vec_iq3mm_s(blk int)
+    riq3_mdef(blk, 1)
+
+fn vec_iq3mm_1s(blk int)
+    riq3_mdef(blk, 2)
+
+fn vec_iq3mm_1m(blk int)
+    riq3_mdef(blk, 3)
+
+## The definition of the `smmla` form: as `riq3_tdef` with sixteen tokens, the activations paired (`riq2_take` with `pk`).
+fn riq3_mdef(blk int, fmt int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    tab := load64(blk + 64)
+    t2 := load64(blk + 72)
+    bs := riq3_bytes(fmt)
+    f := riq3_f(fmt)
+    for _r in 0..load64(blk + 16)
+        for j in 0..16
+            mut acc := 0.0
+            for b in 0..nb
+                bp := w + bs * b
+                v := riq3_sum_at(
+                    fmt,
+                    tab,
+                    t2,
+                    bp,
+                    x + 4096 * b + 64 * (j / 2) + 8 * (j % 2),
+                    512,
+                    16,
+                )
+                acc = acc + loadf(sxd + 8 * (b * 16 + j)) * (riq3_d(fmt, bp) * f * v.to_float())
+            storef(out + 8 * j, acc)
+        out += 128
+        w += bs * nb
+
 ## The definition of the tokens form: `g` tokens' one plane each (super-block `b` of token `j` at
 ## `blk[8] + 256 * (b * g + j)`, its `sx` at `blk[32] + 8 * (b * g + j)`), each token's row folded as `riq3_def` folds
 ## one plane, the `g` sums of a row in order.
@@ -395,12 +465,16 @@ fn riq3_d(fmt int, bp int) float
 ## The integer sum of the super-block at `bp` against the 256 `i8` activations at `xa`: weight `8 * e + j` of block `ib` is
 ## byte `j` of its group `e`'s entry (`riq3_group`) times `2s + 1`.
 fn riq3_sum(fmt int, tab int, t2 int, bp int, xa int) int
+    riq3_sum_at(fmt, tab, t2, bp, xa, 32, 8)
+
+## As `riq3_sum` with the 8 activations of group `e` of block `ib` at `xa + bstep * ib + lstep * e`.
+fn riq3_sum_at(fmt int, tab int, t2 int, bp int, xa int, bstep int, lstep int) int
     mut s := 0
     for ib in 0..8
         for e in 0..4
             mut t := 0
             for j in 0..8
-                xv := load8(xa + 32 * ib + 8 * e + j)
+                xv := load8(xa + bstep * ib + lstep * e + j)
                 t += riq3_q(fmt, tab, t2, bp, ib, e, j) * (if xv >= 128 then xv - 256 else xv)
             s += (2 * riq3_scale(fmt, bp, ib, e) + 1) * t
     s
