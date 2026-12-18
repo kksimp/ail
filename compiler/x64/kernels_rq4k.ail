@@ -140,19 +140,19 @@ fn rq4k_xs2_dp(mut a Asm, l int, nch int)
 
 ## The scales of `mq4k_dp_scales` at rsp + 0 (doublewords) and the eight mins as words at rsp + `RQ4K_MP` (`vpmovzxbw`),
 ## for the VNNI form (uses rax, rcx, r9, xmm6).
-fn rq4k_scales_dp(mut a Asm)
+fn rq4k_scales_dp(mut a Asm, so int, mo int)
     a.mov32_rm(R9, at(R10, 4))
     a.mov32_rm(RCX, at(R10, 12))
     mq4k_unpack(mut a, R9, RCX, false)
     a.mov_mr(at(RSP, 616), RAX)
     a.vint_rm(1, 2, 49, 6, 0, at(RSP, 616))
-    a.vmovdqu_mr(1, at(RSP, 0), 6)
+    a.vmovdqu_mr(1, at(RSP, so), 6)
     a.mov32_rm(R9, at(R10, 8))
     a.mov32_rm(RCX, at(R10, 12))
     mq4k_unpack(mut a, R9, RCX, true)
     a.mov_mr(at(RSP, 616), RAX)
     a.vint_rm(0, 2, 48, 6, 0, at(RSP, 616))
-    a.vmovups_mr128(at(RSP, RQ4K_MP), 6)
+    a.vmovups_mr128(at(RSP, mo), 6)
 
 ## `RQ4K_XS2` from the word sums at rsp + 64: each sub-block's sum a doubleword (`vpmaddwd` by words of 1, made in ymm12
 ## from the one bytes), the odd sub-block's moved to the high word (`vpslld`) and the two joined (`vpblendw`).
@@ -168,7 +168,7 @@ fn rq4k_xs2(mut a Asm, l int, nch int)
 
 ## The scales of `mq4k_scales` at rsp + 0 and the eight mins as words at rsp + `RQ4K_MP` (`vpmovzxbw`: sub-blocks `2 p` and
 ## `2 p + 1` in doubleword `p`), for the AVX2 form (uses rax, rcx, r9, xmm6 to xmm8).
-fn rq4k_scales_a2(mut a Asm)
+fn rq4k_scales_a2(mut a Asm, so int, mo int)
     a.mov32_rm(R9, at(R10, 4))
     a.mov32_rm(RCX, at(R10, 12))
     mq4k_unpack(mut a, R9, RCX, false)
@@ -180,10 +180,10 @@ fn rq4k_scales_a2(mut a Asm)
     a.vint_rr(0, 2, 48, 6, 0, 6)
     a.vint_rr(0, 1, 97, 7, 6, 6)
     a.vint_rr(0, 1, 105, 6, 6, 6)
-    a.vmovups_mr128(at(RSP, 0), 7)
-    a.vmovups_mr128(at(RSP, 16), 6)
+    a.vmovups_mr128(at(RSP, so), 7)
+    a.vmovups_mr128(at(RSP, so + 16), 6)
     a.vint_rr(0, 2, 48, 8, 0, 8)
-    a.vmovups_mr128(at(RSP, RQ4K_MP), 8)
+    a.vmovups_mr128(at(RSP, mo), 8)
 
 ## Sub-blocks `2c` and `2c + 1` of the row at r10 into `sumi` (ymm8 up) and `summs` (ymm10 up), as `mq4k_body` (AVX2) and
 ## `mq4k_dp_body` (VNNI) make them.
@@ -301,11 +301,7 @@ fn rq4k_rows2(mut a Asm, l int, nch int, tw int)
     a.alu_rr("add", R10, RAX)
     for o in [0, 64, 128]
         a.prefetch(at_index(R10, RAX, 8, o), 1)
-    rq4k_scales(mut a)
-    a.vmovdqu_rm(1, 0, at(RSP, 0))
-    a.vmovdqu_mr(1, at(RSP, RQ4K_SB), 0)
-    a.vmovdqu_rm(0, 0, at(RSP, RQ4K_MP))
-    a.vmovdqu_mr(0, at(RSP, RQ4K_MB), 0)
+    rq4k_scales_at(mut a, RQ4K_SB, RQ4K_MB)
     rq4k_unpack_at(mut a, RQ4K_WB)
     a.mov_rm(RAX, at(RSP, 584))
     a.alu_rr("sub", R10, RAX)
@@ -375,10 +371,14 @@ fn rq4k_rows2(mut a Asm, l int, nch int, tw int)
     a.alu_ri("add", R11, 8 * tw)
 
 fn rq4k_scales(mut a Asm)
+    rq4k_scales_at(mut a, 0, RQ4K_MP)
+
+## `rq4k_scales` with the scales at rsp + `so` and the mins at rsp + `mo`.
+fn rq4k_scales_at(mut a Asm, so int, mo int)
     if a.novnni
-        rq4k_scales_a2(mut a)
+        rq4k_scales_a2(mut a, so, mo)
     else
-        rq4k_scales_dp(mut a)
+        rq4k_scales_dp(mut a, so, mo)
 
 ## The kernel for four lanes: a super-block's activations doubled (`rq4k_dup`), then pairs of rows (`rq4k_row2`), and the
 ## odd row last as `rq4k_body` takes it; ends in `ret`.
