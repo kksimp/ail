@@ -262,6 +262,15 @@ fn vec_f16w(src int, dst int, n int)
     for i in 0..n
         storef(dst + 8 * i, bytes_conv_f16_bits(load8(src + 2 * i) + load8(src + 2 * i + 1) * 256))
 
+## The `n` (a multiple of 8, not 0) doubles at `src` to half-precision numbers at `dst`, each `bytes_conv_f16_pack`:
+## an assembled kernel on x86-64 (`vcvtpd2ps` rounding to odd, then `vcvtps2ph`) and ARM64 (`fcvtxn`, `fcvtn`); this
+## body is its definition.
+fn vec_f16n(src int, dst int, n int)
+    for i in 0..n
+        h := bytes_conv_f16_pack(load64(src + 8 * i))
+        store8(dst + 2 * i, h.bit_and(255))
+        store8(dst + 2 * i + 1, h.shr(8))
+
 fn vec_bf16w(src int, dst int, n int)
     for i in 0..n
         storef(dst + 8 * i, bytes_conv_bf16_bits(load8(src + 2 * i) + load8(src + 2 * i + 1) * 256))

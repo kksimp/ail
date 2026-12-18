@@ -33,6 +33,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_dot16s"
         or name == "rt.vec_dot16b"
         or name == "rt.vec_f16w"
+        or name == "rt.vec_f16n"
         or name == "rt.vec_bf16w"
         or name == "rt.vec_dot_i8"
         or name == "rt.vec_dot_u8i8"
@@ -119,6 +120,7 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_dot16s" => kernel_dot16(mut a, 2)
         "rt.vec_dot16b" => kernel_dot16(mut a, 3)
         "rt.vec_f16w" => kernel_halfw(mut a, false)
+        "rt.vec_f16n" => kernel_halfn(mut a)
         "rt.vec_bf16w" => kernel_halfw(mut a, true)
         "rt.vec_dot16x2" => kernel_dot16x2(mut a)
         "rt.vec_dot16hx2" | "rt.vec_mix16h" | "rt.vec_dots16h" | "rt.vec_dot16bx2" | "rt.vec_dots16b" => gen_nn_kernel(
@@ -966,6 +968,27 @@ fn kernel_halfw(mut a Asm, brain bool)
     a.vcvtl2(22, 18)
     for k in 0..4
         a.str_q_post(19 + k, 1)
+    a.alu_ri("sub", 2, 2, 8)
+    a.cbnz(2, top)
+    a.ret()
+
+## `rt.vec_f16n(src, dst, n)` (type.bytes.27): the `n` (a multiple of 8, not 0) doubles at `src` to the nearest
+## half-precision numbers at `dst`, ties to even, rounded once (`bytes_conv_f16_pack`'s bits). Eight at a time:
+## `fcvtxn` and `fcvtxn2` to singles rounded to odd (24 bits keep the half's 11 and two more, so the singles then
+## round to the same half as the doubles), then `fcvtn` and `fcvtn2` to nearest, ties to even, and one store.
+## x0 = src, x1 = dst, x2 = n; v16..v22 are used.
+fn kernel_halfn(mut a Asm)
+    top := a.label()
+    a.bind(top)
+    for k in 0..4
+        a.ldr_q_post(16 + k, 0)
+    a.vcvtxn(20, 16)
+    a.vcvtxn2(20, 17)
+    a.vcvtxn(21, 18)
+    a.vcvtxn2(21, 19)
+    a.vcvtn_h(22, 20)
+    a.vcvtn2_h(22, 21)
+    a.str_q_post(22, 1)
     a.alu_ri("sub", 2, 2, 8)
     a.cbnz(2, top)
     a.ret()

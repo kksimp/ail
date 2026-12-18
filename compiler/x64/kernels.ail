@@ -33,6 +33,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_dot16s"
         or name == "rt.vec_dot16b"
         or name == "rt.vec_f16w"
+        or name == "rt.vec_f16n"
         or name == "rt.vec_bf16w"
         or name == "rt.vec_dot_i8"
         or name == "rt.vec_dot_u8i8"
@@ -202,6 +203,7 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_dot16s" => kernel_dot16(mut a, 2)
         "rt.vec_dot16b" => kernel_dot16(mut a, 3)
         "rt.vec_f16w" => kernel_halfw(mut a, false)
+        "rt.vec_f16n" => kernel_halfn(mut a)
         "rt.vec_bf16w" => kernel_halfw(mut a, true)
         "rt.vec_dot16x2" => kernel_dot16x2(mut a)
         "rt.vec_dot16hx2" | "rt.vec_mix16h" | "rt.vec_dots16h" | "rt.vec_dot16bx2" | "rt.vec_dots16b" => gen_nn_kernel(
@@ -1151,6 +1153,45 @@ fn kernel_halfw(mut a Asm, brain bool)
     a.alu_ri("add", RSI, 64)
     a.alu_ri("sub", RDX, 8)
     a.jcc(CC_NE, top)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_f16n(src, dst, n)` (type.bytes.27): the `n` (a multiple of 8, not 0) doubles at `src` to the nearest
+## half-precision numbers at `dst`, ties to even, rounded once (`bytes_conv_f16_pack`'s bits). Four at a time: with
+## MXCSR rounding toward zero, `vcvtpd2ps` to singles, and the last bit of each single set where the double was not
+## exact (rounding to odd: 24 bits keep the half's 11 and two more, so the singles then round to the same half as
+## the doubles), then `vcvtps2ph` to nearest, ties to even. A NaN converts in neither step's compare, so it keeps
+## the bits a lone `vcvtpd2ps` and `vcvtps2ph` give: a quiet NaN, its sign and its payload's top nine bits, as the
+## definition. The inexact test is `vcmppd` not-equal, ordered; its lane masks (all ones or zero) narrow to the
+## singles' through `vcvtpd2ps` too (an all-ones double is a NaN, its payload kept). MXCSR is saved on the stack
+## and put back. rdi = src, rsi = dst, rdx = n; xmm0..xmm4 are used.
+fn kernel_halfn(mut a Asm)
+    a.alu_ri("sub", RSP, 8)
+    a.vstmxcsr(at(RSP, 0))
+    a.mov32_rm(RAX, at(RSP, 0))
+    a.alu_ri("or", RAX, 24576)
+    a.mov32_mr(at(RSP, 4), RAX)
+    a.vldmxcsr(at(RSP, 4))
+    a.mov_ri(RAX, 1)
+    a.vmovq_xr(4, RAX)
+    a.vbroadcastss128(4, 4)
+    top := a.label()
+    a.bind(top)
+    for k in 0..2
+        a.vmovupd_rm(0, at(RDI, 32 * k))
+        a.vcvtpd2ps(1, 0)
+        a.vcvtps2pd(2, 1)
+        a.vcmppd_rrr(3, 2, 0, 12)
+        a.vcvtpd2ps(3, 3)
+        a.vps128_logic(84, 3, 3, 4)
+        a.vps128_logic(86, 1, 1, 3)
+        a.vcvtps2ph_mr(at(RSI, 8 * k), 1, 0)
+    a.alu_ri("add", RDI, 64)
+    a.alu_ri("add", RSI, 16)
+    a.alu_ri("sub", RDX, 8)
+    a.jcc(CC_NE, top)
+    a.vldmxcsr(at(RSP, 0))
+    a.alu_ri("add", RSP, 8)
     a.vzeroupper()
     a.ret()
 
