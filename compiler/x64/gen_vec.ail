@@ -68,8 +68,8 @@ fn Gen.vec4_inst(mut self, i mir.Inst)
                 # Four singles widened (native.vec.14).
                 a.vcvtps2pd_rm(d, mem)
             elif i.imm == 3
-                # Four singles as they are (native.vec.14).
-                a.vmovupd_rm128(d, mem)
+                # Eight singles as they are (native.vec.14).
+                a.vmovups_rm(d, mem)
             else
                 a.vmovupd_rm(d, mem)
             self.put_vec(i.dst, d)
@@ -80,13 +80,14 @@ fn Gen.vec4_inst(mut self, i mir.Inst)
                 a.vcvtpd2ps(X1, x)
                 a.vmovups_mr128(self.vec_mem(i), X1)
             elif i.imm == 3
-                a.vmovups_mr128(self.vec_mem(i), x)
+                a.vmovups_mr(self.vec_mem(i), x)
             else
                 a.vmovupd_mr(self.vec_mem(i), x)
         "vsplat" =>
             d := out_xmm(i.dst, X0)
             if i.imm == 3
                 self.splat_single(i, d)
+                a.vbroadcastss(d, d)
             elif f.vals[i.arg(0)].in_float_reg()
                 xa := xmm(i.arg(0), X0)
                 a.vbroadcastsd(d, xa)
@@ -106,7 +107,7 @@ fn Gen.vec4_inst(mut self, i mir.Inst)
             xb := self.vreg(i.arg(1), X1)
             d := out_xmm(i.dst, X0)
             if i.imm == 3
-                a.vps128_rrr(i.op.slice(1, i.op.len()), d, xa, xb)
+                a.vps256_rrr(i.op.slice(1, i.op.len()), d, xa, xb)
             else
                 a.vpd256_rrr(i.op.slice(1, i.op.len()), d, xa, xb)
             self.put_vec(i.dst, d)
@@ -202,7 +203,8 @@ fn Gen.vec_inst(mut self, i mir.Inst)
             if i.imm == 2
                 a.vcvtps2pd_rm128(d, mem)
             elif i.imm == 3
-                a.vmovsd_rm(d, mem)
+                # Four singles as they are (native.vec.14).
+                a.vmovups_rm128(d, mem)
             else
                 a.vmovupd_rm128(d, mem)
             self.put_vec(i.dst, d)
@@ -212,7 +214,7 @@ fn Gen.vec_inst(mut self, i mir.Inst)
                 a.vcvtpd2ps128(X1, x)
                 a.vmovsd_mr(self.vec_mem(i), X1)
             elif i.imm == 3
-                a.vmovsd_mr(self.vec_mem(i), x)
+                a.vmovups_mr128(self.vec_mem(i), x)
             else
                 a.vmovupd_mr128(self.vec_mem(i), x)
         "vfadd" | "vfsub" | "vfmul" | "vfdiv" =>
