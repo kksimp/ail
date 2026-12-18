@@ -184,12 +184,14 @@ fn nn_attend_f16(
     scale float,
     cap float,
     alibi float,
+    ml int,
 )
+    name := if ml == 1 then "attend_f16_ml" else "attend_f16"
     last := n0 + (rows - 1) / grp
     code := att32_bytes_check(ks, vs, hd, last, kb, step, vb)
     if code != 0
-        att32_trap(code, "attend_f16", "trap: ", "")
-    att32_run(out, q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, 0, 0, scale, cap, alibi)
+        att32_trap(code, name, "trap: ", "")
+    att32_run(out, q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, 0, 0, scale, cap, alibi, ml)
 
 ## `out.attend_q8_0(...)`: `attend_f16` over a Q8_0 cache (`blk[168]` is 1).
 fn nn_attend_q8_0(
@@ -210,16 +212,20 @@ fn nn_attend_q8_0(
     scale float,
     cap float,
     alibi float,
+    ml int,
 )
+    name := if ml == 1 then "attend_q8_0_ml" else "attend_q8_0"
     if hd % 32 != 0 or vstep < 0 or vstep > 1099511627776
-        att32_trap(6, "attend_q8_0", "trap: ", "")
+        att32_trap(6, name, "trap: ", "")
     last := n0 + (rows - 1) / grp
     code := att32_bytes_check_q8(ks, vs, hd, last, kb, step, vb, vstep)
     if code != 0
-        att32_trap(code, "attend_q8_0", "trap: ", "")
-    att32_run(out, q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, 1, vstep, scale, cap, alibi)
+        att32_trap(code, name, "trap: ", "")
+    att32_run(out, q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, 1, vstep, scale, cap, alibi, ml)
 
 ## A checked call of either form (`form` 0 half precision, 1 Q8_0): the block filled, then the kernel or the definition.
+## With `ml` 1 (`attend_f16_ml`, `attend_q8_0_ml`) each row's final `m` and `l` follow the outputs, read from the
+## block's scratch (blk[120], blk[128]), where the kernel and the definition leave them.
 fn att32_run(
     out List[int],
     q List[int],
@@ -239,9 +245,10 @@ fn att32_run(
     scale float,
     cap float,
     alibi float,
+    ml int,
 )
     last := n0 + (rows - 1) / grp
-    list_room(out, rows * hd, 8)
+    list_room(out, rows * hd + 2 * rows * ml, 8)
     p := list_addr(out)
     len := load64(p)
     blk := att32_block(rows, hd)
@@ -282,7 +289,14 @@ fn att32_run(
         vec_att32(blk)
     else
         att32_def(blk)
-    store64(p, len + rows * hd)
+    if ml == 1
+        ms := load64(blk + 120)
+        ls := load64(blk + 128)
+        at := load64(p + 16) + 8 * (len + rows * hd)
+        for r in 0..rows
+            storef(at + 16 * r, ld32(ms + 4 * r))
+            storef(at + 16 * r + 8, ld32(ls + 4 * r))
+    store64(p, len + rows * hd + 2 * rows * ml)
 
 ## A call's block and scratch (one piece of memory, the vectors 32-byte aligned), the counts' words and the constants
 ## filled. The piece is the thread's `rows_scratch` (rows.ail): a new heap block every call took the heap's lock and
