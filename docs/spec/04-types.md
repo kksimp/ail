@@ -2397,7 +2397,9 @@ fn main()
 `x` is `tokens` tokens (1 to 16) one after the other, `x.len() / tokens` inputs each (a multiple of 4 and of `group`), each
 packed as `type.bytes.58` packs one. The result is their planes in the lanes of `block_i8` (`type.bytes.24`), the `xt` of
 `type.bytes.33` and `type.bytes.54` for `tokens` tokens; `sx` holds the scales at `group_index * tokens + token`, then the
-corrections at the same places, the `sx` and `cx` of those rules. Other shapes trap. *(ADR 1484)*
+corrections at the same places, the `sx` and `cx` of those rules. Other shapes trap.
+`sx.pack_i8_rows_block_of(xs, t0, group, mid, tokens)` on a `List[List[float]]` `xs` is `pack_i8_rows_block` of the rows
+`xs[t0..t0 + tokens]` joined, read where they are; rows outside `xs` or of different lengths trap. *(ADR 1484)*
 
 ```ail rules=type.bytes.59
 fn main()
@@ -2406,6 +2408,8 @@ fn main()
     print(d.len())                      # 16: four lanes of 4 columns
     print(d.i8(4))                      # -127: token 1's first input, in lane 1
     print(sx.len())                     # 4: two scales, two corrections
+    xs := [[1.0, 2.0, 3.0, 4.0], [-4.0, 0.0, 2.0, 1.0]]
+    print(sx.pack_i8_rows_block_of(xs, 0, 4, -0.5, 2).i8(4))  # -127: the same block
 ```
 
 **type.bytes.60** — *(experimental)* `sc.scores_q8_0(q, qb, rep, kc, kb, step, hd, n, scale)` on a `List[float]` is

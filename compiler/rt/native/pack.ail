@@ -22,6 +22,8 @@ fn pack_trap(code int, head str, tail str)
         out_str("`pack_planes`, `pack_i8` and `pack_i8_rows` need the length of `x` (of each token's inputs) to be a multiple of `group`\n")
     elif code == 4
         out_str("`pack_i8_rows_block` needs `tokens` from 1 to 16 that divides the length of `x`, each token's inputs a multiple of 4\n")
+    elif code == 5
+        out_str("`pack_i8_rows_block_of` needs the rows `t0` to `t0 + tokens` inside `xs`, all of one length\n")
     else
         out_str("`pack_planes`, `pack_i8` and `pack_i8_rows` take at most 134217728 numbers; take fewer\n")
     trap_tail(tail)
@@ -70,8 +72,25 @@ fn pack_i8_rows(sx List[float], x List[float], group int, mid float) str
 ## `pack_i8_rows` packs one; the result is their planes as `block_i8` lays them out (`rt.bblock_pack`, rt/native/bblock.ail),
 ## and `sx` holds the scales at `group * tokens + token`, then the corrections at the same places.
 fn pack_i8_rows_block(sx List[float], x List[float], group int, mid float, tokens int) str
-    n := load64(list_addr(x))
-    cols := n / tokens
+    cols := load64(list_addr(x)) / tokens
+    at := alloc_raw(8 * tokens + 8, KIND_ATOMIC)
+    for t in 0..tokens
+        store64(at + 8 * t, load64(list_addr(x) + 16) + 8 * t * cols)
+    pack_rows_from(sx, at, cols, group, mid, tokens)
+
+## `sx.pack_i8_rows_block_of(xs, t0, group, mid, tokens)` (type.bytes.59): `pack_i8_rows_block` of the rows
+## `xs[t0..t0 + tokens]` joined, read where they are. `xs` is a `List[List[float]]`.
+fn pack_i8_rows_block_of(sx List[float], xs List[int], t0 int, group int, mid float, tokens int) str
+    data := load64(list_addr(xs) + 16)
+    cols := load64(load64(data + 8 * t0))
+    at := alloc_raw(8 * tokens + 8, KIND_ATOMIC)
+    for t in 0..tokens
+        store64(at + 8 * t, load64(load64(data + 8 * (t0 + t)) + 16))
+    pack_rows_from(sx, at, cols, group, mid, tokens)
+
+## The body of both: token `t`'s `cols` inputs start at the address `at[t]`.
+fn pack_rows_from(sx List[float], at int, cols int, group int, mid float, tokens int) str
+    n := cols * tokens
     gs := cols / group
     store64(list_addr(sx), 0)
     rows_room(sx, 2 * gs * tokens)
@@ -81,7 +100,7 @@ fn pack_i8_rows_block(sx List[float], x List[float], group int, mid float, token
     tmp := alloc_raw(16 * gs * tokens + 8, KIND_ATOMIC)
     blk := alloc_raw(56, KIND_ATOMIC)
     for t in 0..tokens
-        store64(blk, load64(list_addr(x) + 16) + 8 * t * cols)
+        store64(blk, load64(at + 8 * t))
         store64(blk + 8, r + 16 + t * cols)
         store64(blk + 16, cols)
         store64(blk + 24, group)
@@ -120,6 +139,28 @@ fn pack_block_check(x List[float], group int, tokens int) int
         return c
     if cols % group != 0
         return 2
+    0
+
+## Why `pack_i8_rows_block_of` does not run: 0 for none, else a code of `pack_trap` (5: rows `t0` to `t0 + tokens` not
+## all in `xs` or not all one length; 4: `tokens` outside 1 to 16 or the length not a multiple of 4).
+fn pack_rows_of_check(xs List[int], t0 int, group int, tokens int) int
+    if tokens < 1 or tokens > 16
+        return 4
+    if t0 < 0 or t0 > load64(list_addr(xs)) - tokens
+        return 5
+    data := load64(list_addr(xs) + 16)
+    cols := load64(load64(data + 8 * t0))
+    for t in 1..tokens
+        if load64(load64(data + 8 * (t0 + t))) != cols
+            return 5
+    if cols % 4 != 0
+        return 4
+    if group < 2 or group > 65536 or (group & 1) != 0
+        return 1
+    if cols % group != 0
+        return 2
+    if cols * tokens > 134217728
+        return 3
     0
 
 ## The kernel (compiler/x64/kernels_pack.ail, compiler/a64/kernels_pack.ail); this body is its definition. It returns the
