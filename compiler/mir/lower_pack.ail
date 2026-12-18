@@ -9,6 +9,8 @@ fn Lower.pack_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos a
     for a in args
         if a.label != none or a.mutable
             return none
+    if name == "pack_i8_rows_block_of"
+        return self.pack_rows_of_call(recv, args, npos)
     sx := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
     if sx.ty != Ty.List(Ty.Float)
         return none
@@ -51,3 +53,33 @@ fn Lower.pack_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos a
     mut cargs := [sx.id, x.id, g.id]
     cargs.extend(extra)
     Val(id: call("rt.{name}", cargs, Ty.Bytes), ty: Ty.Bytes)
+
+## `sx.pack_i8_rows_block_of(xs, t0, group, mid, tokens)` (type.bytes.59): by `rt.pack_i8_rows_block_of`, after
+## `rt.pack_rows_of_check`; a failure is a call of `rt.pack_trap` in a cold block.
+fn Lower.pack_rows_of_call(mut self, recv ast.Expr, args List[ast.Arg], npos ast.Pos) Val?
+    sx := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if sx.ty != Ty.List(Ty.Float)
+        return none
+    xs := deref_use(self.lower_value(args[0].value, none)?, expr_pos(args[0].value))
+    if xs.ty != Ty.List(Ty.List(Ty.Float))
+        return none
+    t0 := self.lower_value(args[1].value, Ty.Int)?
+    g := self.lower_value(args[2].value, Ty.Int)?
+    m := self.lower_value(args[3].value, Ty.Float)?
+    t := self.lower_value(args[4].value, Ty.Int)?
+    if t0.ty != Ty.Int or g.ty != Ty.Int or m.ty != Ty.Float or t.ty != Ty.Int
+        return self.unsupported(npos, "`.pack_i8_rows_block_of()` with these arguments")
+    code := call("rt.pack_rows_of_check", [xs.id, t0.id, g.id, t.id], Ty.Int)
+    fail := new_block()
+    self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts("type.bytes.59", npos)
+    call("rt.pack_trap", [code, texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+    Val(
+        id: call("rt.pack_i8_rows_block_of", [sx.id, xs.id, t0.id, g.id, m.id, t.id], Ty.Bytes),
+        ty: Ty.Bytes,
+    )
