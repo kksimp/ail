@@ -2523,7 +2523,9 @@ lanes, `sx`, `cx`, the shapes and the traps are those of `type.bytes.33` and `ty
 activations with one scale a super-block, as `rows_q4_k` takes them: one lane a token (1, 4, 8 or 16 lanes of `256 * nb`
 bytes), `sx` one number a super-block and token, `cx` empty. Each row and token adds `acc = acc + sx * (d * sumi)` over
 the super-blocks in order from 0.0, `d` the super-block's half and `sumi` the exact integer sum over its eight blocks of
-`(ls - 32) * sum(weight * x)`; the shapes and traps are those of `rows_q4_k`. *(ADR 1569)*
+`(ls - 32) * sum(weight * x)`; the shapes and traps are those of `rows_q4_k`. More than 16 tokens (up to 2^20) come in
+runs of 16 as `rows_q4_k` takes them (`type.bytes.33`), each float the one its token gives alone. *(ADR 1569; runs of 16:
+provisional ADR, number from the integrator)*
 
 ```ail rules=type.bytes.69
 fn main()
