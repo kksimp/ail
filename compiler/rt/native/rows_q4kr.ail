@@ -95,13 +95,14 @@ fn q4kr_kernel(
     if blk == 0
         blk = alloc_raw(128, KIND_ATOMIC)
     yd := load64(list_addr(ys) + 16) + 8 * y0
-    # Each row's sums of the full runs start at +0.0.
-    for r in 0..kr
-        fill(yd + 8 * r * k, 16 * full, 0, 8)
-    step := ((32768 / k) / 2 * 2).max(2)
+    # Rows in chunks of about 32 KiB of sums, each row's sums of the full runs set to +0.0 just before the chunk's calls
+    # (in cache when the kernel adds to them; zeroing every row first cost as much as the decode it saved).
+    step := ((4096 / k) / 2 * 2).max(2)
     mut a := 0
     while a < kr
         b := kr.min(a + step)
+        for r in a..b
+            fill(yd + 8 * r * k, 16 * full, 0, 8)
         mut g := 0
         while g < full
             n := (full - g).min(8)

@@ -19,22 +19,23 @@ use codegen
 
 ## The frame: as described above, then the row's sixteen `s = d * scale` as doubles at `RQ6K_S` (`rq6k_scales`).
 RQ6K_S := 1344
-RQ6K_FRAME := 10592
+RQ6K_FRAME := 2400
 
-## Runs of 16 tokens (`rq6s_runs`, `tw` word `RQ6S_RUNMODE`, `sb` only): each run's activation sums of the super-block at
-## `RQ6S_XR + 1024 r` (the groups' `-32 * sum(x)` with VNNI; `RQ6S_XW`'s words, 512 bytes a run, without), up to eight
-## runs, then the call's words: runs (`RQ6S_RUNS`), the bytes from a row's sums to the next row's and from a super-block's
-## `sx` to the next one's (`RQ6S_OSTR`, `8 k`), the bytes from a run's activations to the next run's (`RQ6S_ASTR`), the
-## super-block's activations, `sx` and the row pair's sums saved over the runs, rbx saved, and the runs left.
-RQ6S_XR := 2336
-RQ6S_RUNS := 10528
-RQ6S_OSTR := 10536
-RQ6S_ASTR := 10544
-RQ6S_SRSI := 10552
-RQ6S_SRDX := 10560
-RQ6S_SR11 := 10568
-RQ6S_SRBX := 10576
-RQ6S_LEFT := 10584
+## Runs of 16 tokens (`rq6s_runs`, `tw` word `RQ6S_RUNMODE`, `sb` only): each run's activation sums of the super-block in
+## the buffer at word 80 of `blk`, 1024 bytes a run (the groups' `-32 * sum(x)` with VNNI; `RQ6S_XW`'s words, 512 bytes a
+## run, without), up to eight runs (kept off the stack: a deep frame slowed the pool's tasks), then the call's words in
+## the frame: runs (`RQ6S_RUNS`), the bytes from a row's sums to the next row's and from a super-block's `sx` to the next
+## one's (`RQ6S_OSTR`, `8 k`), the bytes from a run's activations to the next run's (`RQ6S_ASTR`), the super-block's
+## activations, `sx` and the row pair's sums saved over the runs, rbx saved, the runs left, and the buffer.
+RQ6S_RUNS := 2336
+RQ6S_OSTR := 2344
+RQ6S_ASTR := 2352
+RQ6S_SRSI := 2360
+RQ6S_SRDX := 2368
+RQ6S_SR11 := 2376
+RQ6S_SRBX := 2384
+RQ6S_LEFT := 2392
+RQ6S_XBUF := 80
 RQ6S_RUNMODE := 32
 
 ## `sb` without VNNI (`rq6s_group_a2`): the scales twice as words (64 bytes) and `32 * scale` as words (32) where
@@ -508,7 +509,7 @@ fn rq6k_body(mut a Asm, l int, nch int, tw int, sbs bool)
 
 ## The run mode of `rt.vec_rq6s` (`tw` word `RQ6S_RUNMODE`, compiler/rt/native/rows_q6ksbr.ail): `runs` runs of 16 tokens one
 ## after the other (`RQ6S_ASTR` bytes apart), `sx` and the sums `8 k` bytes a super-block and a row (`RQ6S_OSTR`), run `r`'s
-## at `128 r` on; an even number of rows. A super-block's activation sums are made for every run first (`RQ6S_XR`), then
+## at `128 r` on; an even number of rows. A super-block's activation sums are made for every run first (the buffer at word `RQ6S_XBUF`), then
 ## each row pair is decoded once (`rq6s_dec2`, `rq6s_dec2_a2`) and its sums made and folded for each run in turn
 ## (`rq6s_dot2`, `rq6s_dot2_a2`, `rq6s_fold_mem`): the operations of `rq6s_rows2` for each run's 16 tokens, so the same
 ## bits. rbx walks the runs' sums. Ends in `ret`.
@@ -520,7 +521,7 @@ fn rq6s_runs(mut a Asm)
     runtop := a.label()
     a.bind(top)
     a.mov_mr(at(RSP, RQ6S_SRSI), RSI)
-    a.lea(RBX, at(RSP, RQ6S_XR))
+    a.mov_rm(RBX, at(RDI, RQ6S_XBUF))
     a.mov_rm(RAX, at(RSP, RQ6S_RUNS))
     a.mov_mr(at(RSP, RQ6S_LEFT), RAX)
     a.bind(xtop)
@@ -546,7 +547,7 @@ fn rq6s_runs(mut a Asm)
         rq6s_dec2(mut a)
     a.mov_mr(at(RSP, RQ6S_SRDX), RDX)
     a.mov_mr(at(RSP, RQ6S_SR11), R11)
-    a.lea(RBX, at(RSP, RQ6S_XR))
+    a.mov_rm(RBX, at(RDI, RQ6S_XBUF))
     a.mov_rm(RAX, at(RSP, RQ6S_RUNS))
     a.mov_mr(at(RSP, RQ6S_LEFT), RAX)
     a.bind(runtop)
