@@ -2012,7 +2012,8 @@ super-blocks in order as `acc = acc + (d * sx) * isum`, every multiply and add r
 `sum(scale * v)` of `type.bytes.55`. It pushes `(r1 - r0) * k` floats, element `row * k + token`. The results are the same
 bits on every target, and a token gives the same float alone or in lanes. A trap unless `nb` is 1 to 1048576, the rows lie
 inside `w`, `sx` is a non-empty multiple of `nb` long, and `xt` is one token's bytes with `k` 1 or lanes holding `k` tokens at
-least. *(ADR 1582)*
+least. More than 16 tokens (up to 2^20) come in runs of 16 as `rows_q4_k` takes them (`type.bytes.33`), each float the one
+its token gives alone. *(ADR 1582; runs of 16: provisional ADR, number from the integrator)*
 
 ```ail rules=type.bytes.80
 fn main()
