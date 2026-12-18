@@ -1163,8 +1163,8 @@ fn par_log(n int, work int, w int, chunks int)
     flush_to(2)
     out_unlock()
 
-## Split `lo..hi` into chunks, four per worker the region uses (`par_width`),
-## and give back the group: word 0 the chunk count, then the task records in
+## Split `lo..hi` into chunks, four per worker the region uses (`par_width`) and
+## at most one an iteration, their sizes differing by at most one, and give back the group: word 0 the chunk count, then the task records in
 ## order, one word for Windows (conc.par.19) and three of the region's own
 ## (`G_NEXT`, `G_DONE`, `G_FIN`). `work` is the operations of one iteration.
 ## The chunks are not queued: one runner per worker the region uses, less the
@@ -1209,11 +1209,14 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
                 ent = site
                 kc = 16 + code
                 t0 = time_mono_ns()
+    # Four chunks a worker (no more than the iterations), their sizes differing by at most one: with
+    # chunks of the rounded-up size a region of 42 iterations on 4 workers had 14 chunks of 3 (the
+    # last round half idle) and one of 18 had 9 of 2 (a fifth chunk for one worker).
     mut chunks := 4 * w
     if chunks > n
         chunks = n
-    size := (n + chunks - 1) / chunks
-    chunks = (n + size - 1) / size
+    size := n / chunks
+    big := n % chunks
     par_log(n, work, w, chunks)
     grp := alloc(8 * chunks + 104, KIND_ENV)
     store64(grp, chunks)
@@ -1230,8 +1233,9 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     if target() == 3
         store64(grp + 8 + 8 * chunks, win_tick())
     for c in 0..chunks
-        off := c * size
-        len := if size < n - off then size else n - off
+        # The first `big` chunks take one iteration more.
+        off := c * size + (if c < big then c else big)
+        len := if c < big then size + 1 else size
         rec := task_new(id)
         store64(rec + T_ARGS, env)
         store64(rec + T_ARGS + 8, lo + off)
