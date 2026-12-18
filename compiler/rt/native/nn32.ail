@@ -19,9 +19,9 @@ S32_CHUNK := 98304
 ## keys once (1-thread prompt 7-16% faster than with 1 MiB on a 2 MiB second level).
 S32_HEADS := 1638400
 
-## Bytes of heads a call takes at a time on this machine (`S32_HEADS` at most): `AIL_S32_HEADS` when set (64 KiB or
-## more), else on Linux three quarters of the second level of the cache that `cpu0` reports (256 KiB at least: a
-## 512 KiB second level takes 384 KiB, 64 heads of 1,536 numbers), else `S32_HEADS`. Found once a thread and kept
+## Bytes of heads a call takes at a time on this machine: `AIL_S32_HEADS` when set (64 KiB or more), else on Linux
+## three quarters of the second level of the cache that `cpu0` reports, at least 256 KiB and at most `S32_HEADS_L2`
+## (a 512 KiB second level takes 384 KiB, 64 heads of 1,536 numbers), else `S32_HEADS`. Found once a thread and kept
 ## in its scratch words (`OS_S32` + 16). It changes which keys are widened when, never a number.
 fn s32_heads() int
     cell := os_scratch(OS_S32)
@@ -39,7 +39,7 @@ fn s32_heads() int
     if not set and (target() == 0 or target() == 1)
         l2 := s32_l2()
         if l2 > 0
-            h = (l2 / 4 * 3).max(262144).min(S32_HEADS)
+            h = (l2 / 4 * 3).max(262144).min(S32_HEADS_L2)
     store64(cell + 16, h)
     h
 
@@ -77,6 +77,11 @@ fn s32_l2() int
     if m < 1
         return 0
     s32_digits(b + 256, m)
+
+## The most `s32_heads` takes from the second level of the cache: on a 4-core x86-64 VM with 2 MiB a core, a 1.5B
+## F16 model's 401-token prompt at 4 threads ran fastest at 768 KiB (87.3 tok/s, 1.5 MiB 77.0, 384 KiB 83.2; best of
+## 4), and at 1 thread 768 KiB was within 1% of the best.
+S32_HEADS_L2 := 786432
 
 ## Numbers a slice of `s32_slices` holds at least: with fewer, the groups' partial sums would be read and written
 ## about as often as the numbers.
