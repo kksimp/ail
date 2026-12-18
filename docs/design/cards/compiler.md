@@ -4,7 +4,7 @@ tests: 13 (`ail test` lists them)
 
 ## (root) (90 items)
 
-## a64 (511 items)
+## a64 (516 items)
 
 ## api (346 items)
 
@@ -62,6 +62,6 @@ tests: 13 (`ail test` lists them)
 
 ## watch (5 items)
 
-## x64 (785 items)
+## x64 (801 items)
 
 trimmed to fit 4000 tokens (~318); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)
