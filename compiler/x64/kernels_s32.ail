@@ -13,23 +13,35 @@
 ## rdi = blk. r8 to r11 the heads, r12 the group's first key, r13 and r14 its other keys, rcx the bytes from one key to
 ## the next, rdx the bytes of `body`, rax the groups left, rsi the group's offset in the outputs, rbp the group's partial
 ## sums (its address also at [rsp + 200]), r15 the position, rbx the chunk's end (and a head's outputs) and [rsp + 192]
-## its start. ymm12 to ymm14 the keys' eight singles, ymm15 a head's. The callee-saved ymm8 to ymm13 are kept at [rsp].
+## its start, [rsp + 208] its end less 64. ymm12 to ymm14 the keys' eight singles, ymm15 a head's. The callee-saved ymm8 to ymm13 are kept at [rsp].
 use codegen
 
 pub fn is_s32_kernel(name str) bool
     name == "rt.vec_s32x4" or name == "rt.vec_s32h"
 
-## Bytes of a row of singles a chunk holds.
-S32_CHUNK_BYTES := 1024
+## Bytes of a row of singles a chunk holds: seven rows of it stay in the first level of the cache, and the group's
+## partial sums are loaded and stored once a chunk.
+S32_CHUNK_BYTES := 2048
 
 ## `vfmadd231ps d, x, y`: `d = x * y + d` on eight singles, rounded once.
 fn fma_rrr(mut a Asm, d int, x int, y int)
     a.vex256_rr(1, 2, 184, d, x, y)
 
+## One block of 16 numbers' half at `off` bytes past the position (r15): the three keys' eight singles, then each
+## head's, fused into ymm`3 i + b` (head `i`, key `b`).
+fn s32_block(mut a Asm, heads List[int], off int)
+    a.vmovups_rm(12, at_index(12, 15, 1, off))
+    a.vmovups_rm(13, at_index(13, 15, 1, off))
+    a.vmovups_rm(14, at_index(14, 15, 1, off))
+    for i in 0..4
+        a.vmovups_rm(15, at_index(heads[i], 15, 1, off))
+        for b in 0..3
+            fma_rrr(mut a, 3 * i + b, 15, 12 + b)
+
 pub fn gen_s32_kernel(mut a Asm)
     for r in [RBX, RBP, 12, 13, 14, 15]
         a.push(r)
-    a.alu_ri("sub", RSP, 208)
+    a.alu_ri("sub", RSP, 216)
     for k in 0..6
         a.vmovups_mr(at(RSP, 32 * k), 8 + k)
     heads := [R8, R9, R10, R11]
@@ -64,22 +76,30 @@ pub fn gen_s32_kernel(mut a Asm)
     a.alu_ri("add", RBX, S32_CHUNK_BYTES)
     a.alu_rr("cmp", RBX, RDX)
     a.cmov_rr(CC_G, RBX, RDX)
+    # The chunk's end less one block, for the two-block turns.
+    a.lea(15, at(RBX, -64))
+    a.mov_mr(at(RSP, 208), 15)
     for h in 0..2
         for k in 0..12
             a.vmovups_rm(k, at(RBP, 64 * k + 32 * h))
         a.mov_rm(15, at(RSP, 192))
+        # Two blocks of 16 numbers a turn while two are left, then the last one: the same fused steps in the same
+        # order for each accumulator, half the loop's own instructions.
         l_in := a.label()
+        l_one := a.label()
+        l_done := a.label()
         a.bind(l_in)
-        a.vmovups_rm(12, at_index(12, 15, 1, 32 * h))
-        a.vmovups_rm(13, at_index(13, 15, 1, 32 * h))
-        a.vmovups_rm(14, at_index(14, 15, 1, 32 * h))
-        for i in 0..4
-            a.vmovups_rm(15, at_index(heads[i], 15, 1, 32 * h))
-            for b in 0..3
-                fma_rrr(mut a, 3 * i + b, 15, 12 + b)
-        a.alu_ri("add", 15, 64)
+        a.alu_rm("cmp", 15, at(RSP, 208))
+        a.jcc(CC_AE, l_one)
+        for u in 0..2
+            s32_block(mut a, heads, 32 * h + 64 * u)
+        a.alu_ri("add", 15, 128)
+        a.jmp(l_in)
+        a.bind(l_one)
         a.alu_rr("cmp", 15, RBX)
-        a.jcc(CC_B, l_in)
+        a.jcc(CC_AE, l_done)
+        s32_block(mut a, heads, 32 * h)
+        a.bind(l_done)
         for k in 0..12
             a.vmovups_mr(at(RBP, 64 * k + 32 * h), k)
     a.alu_rr("cmp", RBX, RDX)
@@ -111,7 +131,7 @@ pub fn gen_s32_kernel(mut a Asm)
     a.jcc(CC_NE, l_group)
     for k in 0..6
         a.vmovups_rm(8 + k, at(RSP, 32 * k))
-    a.alu_ri("add", RSP, 208)
+    a.alu_ri("add", RSP, 216)
     for r in [15, 14, 13, 12, RBP, RBX]
         a.pop(r)
     a.vzeroupper()
