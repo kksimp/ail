@@ -128,23 +128,16 @@ fn rows_q_check(
     if kind == 1 and n == 3 * xk and load64(list_addr(sx)) == nb and load64(list_addr(cx)) == 0
         return 0
     # IQ4_XS-K also takes more than 16 tokens in runs of 16 (rt/native/rows_xskr.ail).
-    if kind == 12 and load64(list_addr(sx)) > 16 * nb and load64(list_addr(sx)) % nb == 0 and load64(list_addr(cx)) == 0
+    if kind == 12
+        and load64(list_addr(sx)) > 16 * nb
+        and load64(list_addr(sx)) % nb == 0
+        and load64(list_addr(cx)) == 0
         kr := load64(list_addr(sx)) / nb
         if kr > 1048576
             return 5
         if not xskr_bytes_ok(n, xk, kr)
             return 3
         if (r1 - r0) * kr > 134217728
-            return 6
-        return 0
-    # Q4_K and Q5_K also take more than 16 tokens in runs of 16 (rt/native/rows_q4kr.ail).
-    sk := load64(list_addr(sx))
-    if (kind == 2 or kind == 4) and sk > 16 * nb and sk % nb == 0 and load64(list_addr(cx)) == 0
-        if sk / nb > 1048576
-            return 5
-        if not q4kr_bytes_ok(n, xk, sk / nb)
-            return 3
-        if (r1 - r0) * (sk / nb) > 134217728
             return 6
         return 0
     if n != xk and n != 4 * xk and n != 8 * xk and n != 16 * xk and not raw3
@@ -199,7 +192,7 @@ fn rows_trap(code int, name str, head str, tail str)
     elif code == 4
         out_str("` needs `sx` (and `cx`, `xs` where it reads them) to hold a number for each token of each group, in groups of tokens\n")
     elif code == 5
-        out_str("` needs at most 16 tokens (`rows_q4_k`, `rows_q6_k_sb`: 2^20 in runs of 16), and with `cx` empty three lanes of `xt` a token, one lane with `cx` set\n")
+        out_str("` needs at most 16 tokens, and with `cx` empty three lanes of `xt` a token, one lane with `cx` set\n")
     elif code == 6
         out_str("` would push more than 134217728 numbers; take fewer rows\n")
     elif code == 8
@@ -705,10 +698,6 @@ fn rows_q(
     per := bq_per(kind)
     rows_room(ys, rows * k)
     if rows == 0
-        return
-    # Q4_K and Q5_K, more than 16 tokens in runs of 16 (rt/native/rows_q4kr.ail).
-    if (kind == 2 or kind == 4) and k > 16
-        rows_q4kr(kind, ys, w, wo, xt, sx, nb, k, r0, r1)
         return
     # Q4_1 and Q5_1 against the block sums of the inputs (rt/native/rows_q41.ail).
     if kind == 13 or kind == 14

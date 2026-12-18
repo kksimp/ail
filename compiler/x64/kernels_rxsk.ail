@@ -168,7 +168,19 @@ fn rxsk_dec(mut a Asm, a2 bool, base int, k int, wd Mem, sd Mem)
 ## One block of the `nr` rows against the activations at rsi (and the scratch at r9) into their `sumi`: row `r`'s
 ## decoded weights at `wb` + `w0 + wrs * r`, its scale at `wb` + `s0 + srs * r` (`rxsk_dec`); rsi and r9 move to the
 ## next block.
-fn rxsk_dot(mut a Asm, a2 bool, l int, nch int, tw int, nr int, wb int, w0 int, wrs int, s0 int, srs int)
+fn rxsk_dot(
+    mut a Asm,
+    a2 bool,
+    l int,
+    nch int,
+    tw int,
+    nr int,
+    wb int,
+    w0 int,
+    wrs int,
+    s0 int,
+    srs int,
+)
     if a2
         for r in 0..nr
             a.vpbroadcastd_m(l, 2 + r, at(wb, s0 + srs * r))
@@ -240,8 +252,9 @@ fn rxsk_fold_at(mut a Asm, l int, tw int, si int, db int, oo int)
 
 ## The run mode (`tw` word `RXSK_RUNMODE`, compiler/rt/native/rows_xskr.ail): `runs` runs of 16 tokens one after the
 ## other (`blk[112]` bytes apart; their scratch `blk[120]` apart), `sx` and the sums `8 k` bytes a super-block and a row
-## (`blk[104]`), run `r`'s at `128 r` on; an even number of rows. First `|x|` (AVX2) or `-128 * sum(x)` (VNNI) of every
-## run's blocks into the scratch, as one call of all the runs' blocks. Then each row pair's super-block is decoded once
+## (`blk[104]`), run `r`'s at `128 r` on; an even number of rows; `nb` (`blk[8]`) may be a chunk of a row's super-blocks
+## (the rows `blk[64]` bytes apart, the runs' activations `blk[112]`). First `|x|` (AVX2) or `-128 * sum(x)` (VNNI) of
+## every run's blocks into its scratch. Then each row pair's super-block is decoded once
 ## (`rxsk_dec`, to the buffer at `blk[128]`: row `r`'s weights at `256 r`, its scales at `512 + 64 r`) and its sums made
 ## (`rxsk_dot`) and folded (`rxsk_fold_at`) for each run in turn: the operations of `rxsk_rows` for each run's 16
 ## tokens, so the same bits. r12 (`RXSK_BUF`) the buffer, kept at the frame's 192. Ends in `ret`.
@@ -250,17 +263,32 @@ fn rxsk_runs(mut a Asm, a2 bool)
     nch := 2
     tw := 16
     xs := if a2 then 32 * tw else 4 * tw
-    # The scratch of every run at once: the runs' blocks are one after the other in the same layout.
+    # Each run's scratch (`blk[24]` and `blk[88]` moved a run on at a time, then put back).
     a.mov_rm(RAX, at(RDI, 96))
-    a.imul_rm(RAX, at(RSP, 32))
-    a.mov_mr(at(RSP, 32), RAX)
+    a.mov_mr(at(RSP, 240), RAX)
+    a.mov_rm(RAX, at(RDI, 24))
+    a.mov_mr(at(RSP, 200), RAX)
+    a.mov_rm(RAX, at(RDI, 88))
+    a.mov_mr(at(RSP, 208), RAX)
+    pre := a.label()
+    a.bind(pre)
     if a2
         rxsk_abs(mut a, tw)
     else
         rq80_neg(mut a, l, nch, tw)
     a.mov_rm(RDI, at(RSP, 48))
-    a.mov_rm(RAX, at(RDI, 8))
-    a.mov_mr(at(RSP, 32), RAX)
+    a.mov_rm(RAX, at(RDI, 24))
+    a.alu_rm("add", RAX, at(RDI, 112))
+    a.mov_mr(at(RDI, 24), RAX)
+    a.mov_rm(RAX, at(RDI, 88))
+    a.alu_rm("add", RAX, at(RDI, 120))
+    a.mov_mr(at(RDI, 88), RAX)
+    a.alu_mi("sub", at(RSP, 240), 1)
+    a.jcc(CC_NE, pre)
+    a.mov_rm(RAX, at(RSP, 200))
+    a.mov_mr(at(RDI, 24), RAX)
+    a.mov_rm(RAX, at(RSP, 208))
+    a.mov_mr(at(RDI, 88), RAX)
     a.mov_rm(RAX, at(RDI, 64))
     a.mov_mr(at(RSP, RXSK_RB), RAX)
     a.mov_mr(at(RSP, 192), RXSK_BUF)
@@ -286,7 +314,14 @@ fn rxsk_runs(mut a Asm, a2 bool)
     a.prefetch(at(RCX, 2048), 1)
     for k in 0..8
         for r in 0..2
-            rxsk_dec(mut a, a2, if r == 0 then R10 else RCX, k, at(RXSK_BUF, 256 * r + 32 * k), at(RXSK_BUF, 512 + 64 * r + 8 * k))
+            rxsk_dec(
+                mut a,
+                a2,
+                if r == 0 then R10 else RCX,
+                k,
+                at(RXSK_BUF, 256 * r + 32 * k),
+                at(RXSK_BUF, 512 + 64 * r + 8 * k),
+            )
     a.mov_mr(at(RSP, 184), R11)
     a.mov_mr(at(RSP, 200), RSI)
     a.mov_mr(at(RSP, 208), R9)

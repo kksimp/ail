@@ -79,11 +79,13 @@ fn rows_xskr(ys List[float], w str, wo int, xt str, sx List[float], nb int, k in
         )
     store64(list_addr(ys), y0 + rows * k)
 
-## The full runs of `kr` rows from `r0` by the run mode: rows in chunks whose sums stay in cache, up to eight runs a call.
-## The words of `blk` are `vec_rq80`'s (rows_q8f.ail; `tw` 32, the run mode), then 96 the runs, 104 `8 k` (the bytes from a
-## row's sums to the next row's and from a super-block's `sx` to the next one's), 112 the bytes from a run's activations
-## to the next run's, 120 the same for the scratch, 128 the decoding buffer (640 bytes); the scratch follows it. No
-## allocation once `rows_scratch` is taken.
+## The full runs of `kr` rows from `r0` by the run mode: rows in chunks whose sums stay in cache, up to eight runs a call,
+## and a call's super-blocks in chunks whose activations (of every run) stay in L2 (`xskr_kc`). The words of `blk` are
+## `vec_rq80`'s (rows_q8f.ail; `tw` 32, the run mode; `nb` the chunk's blocks), then 96 the runs, 104 `8 k` (the bytes
+## from a row's sums to the next row's and from a super-block's `sx` to the next one's), 112 the bytes from a run's
+## activations to the next run's, 120 the same for the scratch, 128 the decoding buffer (640 bytes); the scratch follows
+## it. Each super-block's `acc` is added in order (chunk after chunk), so the floats are those of one call. No allocation
+## once `rows_scratch` is taken.
 fn xskr_kernel(
     ys List[float],
     wp int,
@@ -99,17 +101,16 @@ fn xskr_kernel(
     a2 := rq80_a2()
     xs := if a2 then 512 else 64
     gs := full.min(8)
-    need := 192 + 640 + gs * xs * 8 * nb
+    kc := xskr_kc(gs, xs, nb)
+    need := 192 + 640 + gs * xs * 8 * kc
     mut blk := rows_scratch(need)
     if blk == 0
         blk = alloc_raw(need, KIND_ATOMIC)
     yd := load64(list_addr(ys) + 16) + 8 * y0
-    store64(blk + 8, 8 * nb)
     store64(blk + 56, 32)
     store64(blk + 64, 136 * nb)
     store64(blk + 104, 8 * k)
     store64(blk + 112, 4096 * nb)
-    store64(blk + 120, xs * 8 * nb)
     store64(blk + 128, blk + 192)
     store64(blk + 88, blk + 192 + 640)
     # Rows in chunks of about 32 KiB of sums, each row's sums of the full runs set to +0.0 just before the chunk's calls.
@@ -122,17 +123,29 @@ fn xskr_kernel(
         mut g := 0
         while g < full
             n := (full - g).min(8)
-            store64(blk, wp + 136 * nb * (r0 + a))
-            store64(blk + 16, b - a)
-            store64(blk + 24, xa + 4096 * nb * g)
-            store64(blk + 32, sxa + 128 * g)
-            store64(blk + 48, yd + 8 * a * k + 128 * g)
-            store64(blk + 96, n)
-            if a2
-                vec_rq8xka(blk)
-            elif dp_z()
-                vec_rq8xk_dz(blk)
-            else
-                vec_rq8xk(blk)
+            mut c0 := 0
+            while c0 < nb
+                c1 := nb.min(c0 + kc)
+                store64(blk, wp + 136 * nb * (r0 + a) + 136 * c0)
+                store64(blk + 8, 8 * (c1 - c0))
+                store64(blk + 16, b - a)
+                store64(blk + 24, xa + 4096 * nb * g + 4096 * c0)
+                store64(blk + 32, sxa + 128 * g + 8 * k * c0)
+                store64(blk + 48, yd + 8 * a * k + 128 * g)
+                store64(blk + 96, n)
+                store64(blk + 120, xs * 8 * (c1 - c0))
+                if a2
+                    vec_rq8xka(blk)
+                elif dp_z()
+                    vec_rq8xk_dz(blk)
+                else
+                    vec_rq8xk(blk)
+                c0 = c1
             g += n
         a = b
+
+## The super-blocks a call of `xskr_kernel` takes (`gs` runs, `xs` scratch bytes a block and token lane group): every
+## run's activations and scratch of the chunk in about 192 KiB.
+fn xskr_kc(gs int, xs int, nb int) int
+    per := gs * (4096 + 8 * xs)
+    (196608 / per).max(1).min(nb)
