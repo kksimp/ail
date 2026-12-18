@@ -83,7 +83,7 @@ fn rows_xskr(ys List[float], w str, wo int, xt str, sx List[float], nb int, k in
 ## and a call's super-blocks in chunks whose activations (of every run) stay in L2 (`xskr_kc`). The words of `blk` are
 ## `vec_rq80`'s (rows_q8f.ail; `tw` 32, the run mode; `nb` the chunk's blocks), then 96 the runs, 104 `8 k` (the bytes
 ## from a row's sums to the next row's and from a super-block's `sx` to the next one's), 112 the bytes from a run's
-## activations to the next run's, 120 the same for the scratch, 128 the decoding buffer (640 bytes); the scratch follows
+## activations to the next run's, 120 the same for the scratch, 128 the decoding buffer (1024 bytes); the scratch follows
 ## it. Each super-block's `acc` is added in order (chunk after chunk), so the floats are those of one call. No allocation
 ## once `rows_scratch` is taken.
 fn xskr_kernel(
@@ -99,10 +99,10 @@ fn xskr_kernel(
     y0 int,
 )
     a2 := rq80_a2()
-    xs := if a2 then 512 else 64
+    xs := if a2 then 1024 else 64
     gs := full.min(8)
     kc := xskr_kc(gs, xs, nb)
-    need := 192 + 640 + gs * xs * 8 * kc
+    need := 192 + 1024 + gs * xs * 8 * kc
     mut blk := rows_scratch(need)
     if blk == 0
         blk = alloc_raw(need, KIND_ATOMIC)
@@ -112,7 +112,7 @@ fn xskr_kernel(
     store64(blk + 104, 8 * k)
     store64(blk + 112, 4096 * nb)
     store64(blk + 128, blk + 192)
-    store64(blk + 88, blk + 192 + 640)
+    store64(blk + 88, blk + 192 + 1024)
     # Rows in chunks of about 32 KiB of sums, each row's sums of the full runs set to +0.0 just before the chunk's calls.
     step := ((4096 / k) / 2 * 2).max(2)
     mut a := 0
@@ -144,7 +144,7 @@ fn xskr_kernel(
             g += n
         a = b
 
-## The super-blocks a call of `xskr_kernel` takes (`gs` runs, `xs` scratch bytes a block and token lane group): every
+## The super-blocks a call of `xskr_kernel` takes (`gs` runs, `xs` scratch bytes a block of a run): every
 ## run's activations and scratch of the chunk in about 192 KiB.
 fn xskr_kc(gs int, xs int, nb int) int
     per := gs * (4096 + 8 * xs)

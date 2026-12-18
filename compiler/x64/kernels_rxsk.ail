@@ -255,14 +255,18 @@ fn rxsk_fold_at(mut a Asm, l int, tw int, si int, db int, oo int)
 ## (`blk[104]`), run `r`'s at `128 r` on; an even number of rows; `nb` (`blk[8]`) may be a chunk of a row's super-blocks
 ## (the rows `blk[64]` bytes apart, the runs' activations `blk[112]`). First `|x|` (AVX2) or `-128 * sum(x)` (VNNI) of
 ## every run's blocks into its scratch. Then each row pair's super-block is decoded once
-## (`rxsk_dec`, to the buffer at `blk[128]`: row `r`'s weights at `256 r`, its scales at `512 + 64 r`) and its sums made
-## (`rxsk_dot`) and folded (`rxsk_fold_at`) for each run in turn: the operations of `rxsk_rows` for each run's 16
-## tokens, so the same bits. r12 (`RXSK_BUF`) the buffer, kept at the frame's 192. Ends in `ret`.
+## (to the buffer at `blk[128]`; VNNI `rxsk_dec`: row `r`'s weights at `256 r`, its scales at `512 + 64 r`; AVX2
+## `rxsk_dec_w`: row `r`'s weights times their scale as words at `512 r`) and its sums made (`rxsk_dot`, `rxsk_dot_w`)
+## and folded (`rxsk_fold_at`) for each run in turn. The AVX2 form takes the activations as words (`rq80_wide`, the
+## scratch) and `vpmaddwd` of them by the weights times the scale (at most 127 * 32 in size, a word) is the block's
+## `(ls - 32) * w * x` in pairs, exact: two `vpmaddwd` and two `vpaddd` per four columns, where `rxsk_dot` takes a
+## `vpsignb`, a `vpmaddubsw`, a `vpmaddwd` and a `vpaddd` per four. Each `sumi` is the same integer as `rxsk_rows`'s and
+## the fold the same, so the same bits. r12 (`RXSK_BUF`) the buffer, kept at the frame's 192. Ends in `ret`.
 fn rxsk_runs(mut a Asm, a2 bool)
     l := 1
     nch := 2
     tw := 16
-    xs := if a2 then 32 * tw else 4 * tw
+    xs := if a2 then 64 * tw else 4 * tw
     # Each run's scratch (`blk[24]` and `blk[88]` moved a run on at a time, then put back).
     a.mov_rm(RAX, at(RDI, 96))
     a.mov_mr(at(RSP, 240), RAX)
@@ -273,7 +277,7 @@ fn rxsk_runs(mut a Asm, a2 bool)
     pre := a.label()
     a.bind(pre)
     if a2
-        rxsk_abs(mut a, tw)
+        rq80_wide(mut a, tw)
     else
         rq80_neg(mut a, l, nch, tw)
     a.mov_rm(RDI, at(RSP, 48))
@@ -314,14 +318,24 @@ fn rxsk_runs(mut a Asm, a2 bool)
     a.prefetch(at(RCX, 2048), 1)
     for k in 0..8
         for r in 0..2
-            rxsk_dec(
-                mut a,
-                a2,
-                if r == 0 then R10 else RCX,
-                k,
-                at(RXSK_BUF, 256 * r + 32 * k),
-                at(RXSK_BUF, 512 + 64 * r + 8 * k),
-            )
+            base := if r == 0 then R10 else RCX
+            if a2
+                rxsk_dec_w(
+                    mut a,
+                    base,
+                    k,
+                    at(RXSK_BUF, 512 * r + 64 * k),
+                    at(RXSK_BUF, 512 * r + 64 * k + 32),
+                )
+            else
+                rxsk_dec(
+                    mut a,
+                    a2,
+                    base,
+                    k,
+                    at(RXSK_BUF, 256 * r + 32 * k),
+                    at(RXSK_BUF, 512 + 64 * r + 8 * k),
+                )
     a.mov_mr(at(RSP, 184), R11)
     a.mov_mr(at(RSP, 200), RSI)
     a.mov_mr(at(RSP, 208), R9)
@@ -334,7 +348,10 @@ fn rxsk_runs(mut a Asm, a2 bool)
         for c in 0..nch
             a.vpxor(l, 8 + 2 * r + c, 8 + 2 * r + c, 8 + 2 * r + c)
     for k in 0..8
-        rxsk_dot(mut a, a2, l, nch, tw, 2, RXSK_BUF, 32 * k, 256, 512 + 8 * k, 64)
+        if a2
+            rxsk_dot_w(mut a, nch, tw, 64 * k)
+        else
+            rxsk_dot(mut a, a2, l, nch, tw, 2, RXSK_BUF, 32 * k, 256, 512 + 8 * k, 64)
     # `rxsk_fold_at` takes rax: the words of `blk` are read again after each.
     rxsk_fold_at(mut a, l, tw, 8, R10, 0)
     a.mov_rm(RAX, at(RSP, 48))
@@ -376,6 +393,45 @@ fn rxsk_runs(mut a Asm, a2 bool)
     a.alu_ri("add", RSP, RQ80_FRAME)
     a.vzeroupper()
     a.ret()
+
+## Block `k` of the super-block at `base` for `rxsk_runs`' AVX2 form: its 32 weights (`kvalues_iq4nl` by `vpshufb`)
+## times `ls - 32` as words, the even-numbered ones to `ed` and the odd ones to `od` (the order of `rq80_wide`'s
+## activations). Uses ymm2, ymm3, ymm6, rax and rbx.
+fn rxsk_dec_w(mut a Asm, base int, k int, ed Mem, od Mem)
+    a.vbroadcasti128_rm(2, at(base, 8 + 16 * k))
+    a.vpsrlvd256(2, 2, 7)
+    a.vint_rr(1, 1, 219, 2, 2, 4)
+    a.vint_rr(1, 2, 0, 2, 12, 2)
+    rxsk_scale(mut a, base, k)
+    a.vmovd_xr(6, RAX)
+    a.vpbroadcastw_r(1, 6, 6)
+    a.vpsllw_i(1, 3, 2, 8)
+    a.vpsraw_i(1, 3, 3, 8)
+    a.vpmullw(1, 3, 3, 6)
+    a.vmovdqu_mr(1, ed, 3)
+    a.vpsraw_i(1, 2, 2, 8)
+    a.vpmullw(1, 2, 2, 6)
+    a.vmovdqu_mr(1, od, 2)
+
+## One block of `rxsk_runs`' AVX2 form for both rows: the activations as words at r9 (`rq80_x` even, `rq80_xo` odd), row
+## `r`'s weights times the scale at the buffer + `512 r + wo` (`rxsk_dec_w`); rsi and r9 move to the next block.
+fn rxsk_dot_w(mut a Asm, nch int, tw int, wo int)
+    l := 1
+    for m in 0..8
+        for r in 0..2
+            a.vpbroadcastd_m(l, 2 + 3 * r, at(RXSK_BUF, 512 * r + wo + 4 * m))
+            a.vpbroadcastd_m(l, 3 + 3 * r, at(RXSK_BUF, 512 * r + wo + 32 + 4 * m))
+        for c in 0..nch
+            a.vmovdqu_rm(l, 13, rq80_x(R9, m, tw, c))
+            a.vmovdqu_rm(l, 14, rq80_xo(m, tw, c))
+            for r in 0..2
+                acc := 8 + 2 * r + c
+                a.vpmaddwd(l, 0, 13, 2 + 3 * r)
+                a.vpaddd(l, acc, acc, 0)
+                a.vpmaddwd(l, 1, 14, 3 + 3 * r)
+                a.vpaddd(l, acc, acc, 1)
+    a.alu_ri("add", RSI, 32 * tw)
+    a.alu_ri("add", R9, 64 * tw)
 
 ## The run mode's `tw` word (`rxsk_runs`).
 RXSK_RUNMODE := 32
