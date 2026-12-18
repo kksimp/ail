@@ -57,14 +57,27 @@ fn rows_xskr(ys List[float], w str, wo int, xt str, sx List[float], nb int, k in
     y0 := load64(list_addr(ys))
     rows := r1 - r0
     kern := (target() == 0 or target() == 3) and rq80_ok(16)
-    # The rows the run kernel takes (an even number), the rest a run at a time first: they allocate.
-    kr := if kern then rows / 2 * 2 else 0
+    # ARM64 with `sdot`: every row on `vec_rxskr` (compiler/a64/kernels_iqrun.ail).
+    arm := arm_dp() and rq80_ok(16)
+    # The rows the run kernel takes (x86-64 an even number), the rest a run at a time first: they allocate.
+    kr := if kern then rows / 2 * 2 elif arm then rows else 0
     if kr < rows
         for g in 0..full
             xskr_one(ys, w, wo, xt, 16 * g * xk, sx, nb, k, 16 * g, 16, r0, r0 + kr, r1, y0)
     if tail > 0
         xskr_one(ys, w, wo, xt, 16 * full * xk, sx, nb, k, 16 * full, tail, r0, r0, r1, y0)
-    if kr > 0
+    if kr > 0 and arm
+        xskr_arm(
+            str_addr(w) + 16 + wo + 136 * nb * r0,
+            str_addr(xt) + 16,
+            load64(list_addr(sx) + 16),
+            nb,
+            k,
+            full,
+            kr,
+            load64(list_addr(ys) + 16) + 8 * y0,
+        )
+    elif kr > 0
         xskr_kernel(
             ys,
             str_addr(w) + 16 + wo,
@@ -153,3 +166,61 @@ fn xskr_kernel(
 fn xskr_kc(gs int, xs int, nb int) int
     per := gs * (4096 + 8 * xs)
     (196608 / per).max(1).min(nb)
+
+## ARM64's run mode: the full runs of `rows` rows (weights from `wp`) by `vec_rxskr`, up to eight runs a call, each row's
+## super-block made once for them. The words of `blk` are `iqrun_def`'s (compiler/rt/native/rows_iqrun.ail): 0 the
+## weights, 16 the rows, 24 `nb`, 32 the first run's `sx`, 40 its doubles out (`yd` from the first row), 48 the columns,
+## 56 a row's bytes, 88 the kernel's tile, 96 the first run's activations, 104 the runs, 112 `8 k`.
+fn xskr_arm(wp int, xa int, sxa int, nb int, k int, full int, rows int, yd int)
+    need := 1024
+    mut blk := rows_scratch(need)
+    if blk == 0
+        blk = alloc_raw(need, KIND_ATOMIC)
+    store64(blk, wp)
+    store64(blk + 16, rows)
+    store64(blk + 24, nb)
+    store64(blk + 48, 256 * nb)
+    store64(blk + 56, 136 * nb)
+    store64(blk + 88, blk + 512)
+    store64(blk + 112, 8 * k)
+    mut g := 0
+    while g < full
+        n := (full - g).min(8)
+        store64(blk, wp)
+        store64(blk + 32, sxa + 128 * g)
+        store64(blk + 40, yd + 128 * g)
+        store64(blk + 96, xa + 4096 * nb * g)
+        store64(blk + 104, n)
+        vec_rxskr(blk)
+        g += n
+
+## `vec_rxskr`'s definition: each row's full runs, each token's super-blocks folded in order as one token alone folds
+## them (`rxsk_def`).
+fn vec_rxskr(blk int)
+    w := load64(blk)
+    nb := load64(blk + 24)
+    rb := load64(blk + 56)
+    sx := load64(blk + 32)
+    y := load64(blk + 40)
+    x := load64(blk + 96)
+    k8 := load64(blk + 112)
+    for r in 0..load64(blk + 16)
+        for g in 0..load64(blk + 104)
+            for l in 0..16
+                mut acc := 0.0
+                for b in 0..nb
+                    bp := w + rb * r + 136 * b
+                    mut sumi := 0
+                    for j in 0..8
+                        mut dot := 0
+                        for i in 0..32
+                            dot = dot + bq_iq4_w(10, bp, j, i) * bmq_x(
+                                x + 4096 * nb * g,
+                                16,
+                                l,
+                                256 * b + 32 * j + i,
+                            )
+                        sumi = sumi + (rxsk_ls(bp, j) - 32) * dot
+                    acc = acc
+                        + loadf(sx + 128 * g + k8 * b + 8 * l) * (rows_f16(bp) * sumi.to_float())
+                storef(y + k8 * r + 128 * g + 8 * l, acc)
