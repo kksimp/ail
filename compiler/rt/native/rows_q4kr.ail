@@ -63,23 +63,46 @@ fn rows_q4kr(ys List[float], w str, wo int, xt str, sx List[float], nb int, k in
     if tail > 0
         q4kr_one(ys, w, wo, xt, 16 * full * xk, sx, nb, k, 16 * full, tail, r0, r0, r1, y0)
     if kr > 0
-        q4kr_kernel(ys, str_addr(w) + 16 + wo, str_addr(xt) + 16, load64(list_addr(sx) + 16), nb, k, full, r0, kr, y0)
+        q4kr_kernel(
+            ys,
+            str_addr(w) + 16 + wo,
+            str_addr(xt) + 16,
+            load64(list_addr(sx) + 16),
+            nb,
+            k,
+            full,
+            r0,
+            kr,
+            y0,
+        )
     store64(list_addr(ys), y0 + rows * k)
 
 ## The full runs of `kr` rows from `r0` by `vec_rq4k`'s run mode: rows in chunks whose sums stay in cache, up to eight
 ## runs a call. No allocation once `rows_scratch` is taken.
-fn q4kr_kernel(ys List[float], wp int, xa int, sxa int, nb int, k int, full int, r0 int, kr int, y0 int)
+fn q4kr_kernel(
+    ys List[float],
+    wp int,
+    xa int,
+    sxa int,
+    nb int,
+    k int,
+    full int,
+    r0 int,
+    kr int,
+    y0 int,
+)
     mut blk := rows_scratch(128)
     if blk == 0
         blk = alloc_raw(128, KIND_ATOMIC)
     yd := load64(list_addr(ys) + 16) + 8 * y0
-    # Each row's sums of the full runs start at +0.0.
-    for r in 0..kr
-        fill(yd + 8 * r * k, 16 * full, 0, 8)
-    step := ((32768 / k) / 2 * 2).max(2)
+    # Rows in chunks of about 32 KiB of sums, each row's sums of the full runs set to +0.0 just before the chunk's calls
+    # (in cache when the kernel adds to them; zeroing every row first cost as much as the decode it saved).
+    step := ((4096 / k) / 2 * 2).max(2)
     mut a := 0
     while a < kr
         b := kr.min(a + step)
+        for r in a..b
+            fill(yd + 8 * r * k, 16 * full, 0, 8)
         mut g := 0
         while g < full
             n := (full - g).min(8)
