@@ -1,13 +1,16 @@
 ## Windows: where the pool's threads run (ail#2724). The scheduler puts several workers on the
 ## two logical CPUs of one core (SMT siblings), which on a Ryzen 9 5900X made region-bound
 ## products 1.2-1.6x slower than the same build under WSL2. Each worker is therefore bound to
-## one logical CPU of its own core, the first core left to the main thread (bound there
-## too), and a second worker on a core only once every core has one. Scheduling stays
+## one logical CPU a core (the first of each, as an affinity of 0x555555 on a 5900X) with its
+## own core as its ideal processor, the first core the main thread's, and a core's second CPU
+## only once every core has a thread. Scheduling stays
 ## the implementation's choice (conc.par.7): only the time changes. `AIL_POOL_PIN=0` turns it off.
 
 ## The table's slots: slot 0 the main thread, slot `i + 1` worker `i`, each a `GROUP_AFFINITY`
 ## (a 64-bit mask, then the 16-bit group, then 6 reserved bytes); a zero mask means no binding.
 WIN_PIN_SLOTS := 65
+## Each slot's ideal processor (a `PROCESSOR_NUMBER` in a word), after the slots.
+WIN_PIN_IDEAL := 1040
 ## Where the cores go while the table is made: (group, mask, efficiency class) a core.
 WIN_PIN_CORES := 2048
 ## `GetLogicalProcessorInformationEx`'s buffer and its length.
@@ -70,12 +73,27 @@ fn win_pin_table() int
             if (pass == 0) == (e == top)
                 store64(ord + 8 * k, c)
                 k += 1
-    # Slot `s`: core `s % n` of that order, its `s / n`-th logical CPU (round the core's CPUs).
+    # Slot `s`: core `s % n` of that order, at level `s / n` (the core's first logical CPU, then
+    # its next one round its CPUs). The thread is bound to that level's CPU of every core in the
+    # core's group (one CPU a core, as an affinity of 0x555555 on a 5900X), so the scheduler still
+    # spreads threads, of this process and of others, over the cores; its own core is only its
+    # ideal processor. A binding to one CPU each stacked every AIL process's main thread on one CPU.
     for s in 0..WIN_PIN_SLOTS
         c := load64(ord + 8 * (s % n))
-        mask := load64(cores + 24 * c + 8)
-        store64(t + 16 * s, win_pin_bit(mask, s / n))
-        store64(t + 16 * s + 8, load64(cores + 24 * c))
+        lv := s / n
+        grp := load64(cores + 24 * c)
+        mut m := 0
+        for j in 0..n
+            if load64(cores + 24 * j) == grp
+                m = m.bit_or(win_pin_bit(load64(cores + 24 * j + 8), lv))
+        store64(t + 16 * s, m)
+        store64(t + 16 * s + 8, grp)
+        # PROCESSOR_NUMBER (the 16-bit group, the 8-bit number, a reserved byte): the ideal processor.
+        own := win_pin_bit(load64(cores + 24 * c + 8), lv)
+        mut bit := 0
+        while bit < 63 and own.shr(bit).bit_and(1) == 0
+            bit += 1
+        store64(t + WIN_PIN_IDEAL + 8 * s, grp.bit_and(65535).bit_or(bit.shl(16)))
     t
 
 ## The `k`-th set bit of `mask` (counted round its set bits), as a mask of that bit alone.
@@ -92,24 +110,20 @@ fn win_pin_bit(mask int, k int) int
             want -= 1
     0
 
-## The main thread: bound to slot 0's CPU, as the workers are (with only an ideal-processor
-## hint Windows still put it on a worker core's sibling: 4 threads on a 5900X, prompt 176 tok/s
-## against 227 with every thread bound), and that CPU its ideal processor too.
+## The main thread: bound as a worker is (slot 0), its ideal processor the first core. With only
+## the ideal-processor hint Windows still ran it on a worker core's sibling (4 threads on a 5900X:
+## prompt 176 tok/s against 227 with every thread bound by hand). A call that fails leaves the
+## thread where it was.
 fn win_pin_main(t int)
     if t == 0
         return
-    mask := load64(t)
-    mut bit := 0
-    while bit < 63 and mask.shr(bit).bit_and(1) == 0
-        bit += 1
-    # PROCESSOR_NUMBER: the 16-bit group, the 8-bit number, a reserved byte.
-    pn := t + 1616
-    store64(pn, load64(t + 8).bit_and(65535).bit_or(bit.shl(16)))
-    import_call("SetThreadIdealProcessorEx", -2, pn, 0, 0)
     import_call("SetThreadGroupAffinity", -2, t, 0, 0)
+    import_call("SetThreadIdealProcessorEx", -2, t + WIN_PIN_IDEAL, 0, 0)
 
-## Worker `idx`'s thread `h`: bound to slot `idx + 1`'s logical CPU. Allocates nothing.
+## Worker `idx`'s thread `h`: bound as slot `idx + 1` says, its own core its ideal processor.
+## Allocates nothing; a call that fails leaves the thread unbound.
 fn win_pin_worker(t int, h int, idx int)
     if t == 0 or idx + 1 >= WIN_PIN_SLOTS
         return
     import_call("SetThreadGroupAffinity", h, t + 16 * (idx + 1), 0, 0)
+    import_call("SetThreadIdealProcessorEx", h, t + WIN_PIN_IDEAL + 8 * (idx + 1), 0, 0)
