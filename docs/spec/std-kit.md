@@ -2,7 +2,7 @@
 
 Chapter key: `std`
 
-> **Status:** Drafted (ADR 1632). Written in AIL (`std/kit/*.ail`).
+> **Status:** Drafted (ADR 1636). Written in AIL (`std/kit/*.ail`).
 
 A widget kit drawn on `std.app` canvases, with the look of macOS 14's system
 controls in light and dark. A screen draws a frame into a `Canvas` (ops for
@@ -24,14 +24,14 @@ estimated). `Canvas.new()` is empty. Its drawing methods push one op each
 (`fill`, `round`, `round_a`, `outline`, `outline_a`, `label`, `label_u`, `line`,
 `poly`, `poly_a`, `clip`, `clip_round`, `unclip`, `cursor`, `tip`, `caret`);
 `hit` adds a region, `hit_in` the part of one inside a viewport, and
-`hit_at`, `at` and `rect_of` find the topmost region at a point or by id. *(ADR 1632)*
+`hit_at`, `at` and `rect_of` find the topmost region at a point or by id. *(ADR 1636)*
 
 **std.kit.2** — `Palette` is the colors of one appearance (window, sidebar,
 text, secondary, tertiary, separator, card, card line and the system
 colors); `Palette.light()`, `Palette.dark()` and `Palette.for_appearance(name)`
 give macOS's. `blend(c, bg, alpha)` is `c` over `bg`. `SANS`, `ROUNDED` and
 `MONO` are CSS font lists and `BODY` to `TITLE` SwiftUI's text sizes on macOS;
-`bezier`, `ease_out` and `ease_in_out` are SwiftUI's timing curves. *(ADR 1632)*
+`bezier`, `ease_out` and `ease_in_out` are SwiftUI's timing curves. *(ADR 1636)*
 
 **std.kit.3** — `Ui.handle(ev, hits)` answers a host event with `Act`s: a hit
 fires when the button is released over the hit it was pressed on (`Press`, or
@@ -40,13 +40,13 @@ fires on `click`; a `slider` hit sends `Value` while it is dragged and
 `Value` with `done` on release (`slider_value`); a `popup` hit opens
 `Ui.popup` (`popup_of`: `-` a divider, `✓ ` a check mark) and the host's
 answer is `Pick` by index; `appearance` switches the palette; `move` and
-`leave` keep `hover`. *(ADR 1632)*
+`leave` keep `hover`. *(ADR 1636)*
 
 **std.kit.4** — `Ui.text_w(c, text, size, weight)` is a width the host measured
 (std.app.13), or an estimate whose key goes in `c.miss`; `Ui.measures(c)` are
 the runs to ask for and `Ui.measured(runs, widths)` keeps the answers.
 `Ui.line(size)` and `Ui.text_top(y, h, size)` place text of a size from the
-host's `sans_line` (std.app.34). *(ADR 1632)*
+host's `sans_line` (std.app.34). *(ADR 1636)*
 
 ## Widgets
 
@@ -55,14 +55,14 @@ host's `sans_line` (std.app.34). *(ADR 1632)*
 `toggle_button`, `slider`, `stepper`, `segmented`, `popup`, `progress_bar`,
 `spinner` and `divider`, in four `ControlSize`s. Each draws at (x, y), adds
 its hits and returns its frame; `*_size` give the frame before drawing; a
-disabled control adds no hit. *(ADR 1632)*
+disabled control adds no hit. *(ADR 1636)*
 
 **std.kit.6** — `std.kit.panels`: `card` (with `card_inner` and `card_around`),
 `section_title`, `badge`, `badge_plain`, `group_box`, `shadow`,
 `diagonal_gradient`, `cover_thumb`, `empty_hero` and `clock_string`.
 `std.kit.icons`: `draw_icon(c, name, x, y, s, color)` draws a line icon in
 an `s`-point square and is false, drawing nothing, for a name it does not
-know. *(ADR 1632)*
+know. *(ADR 1636)*
 
 **std.kit.7** — `std.kit.scroll`: `Scroll` keeps an offset clamped to
 `max_y()`, follows the wheel and animates `scroll_to` over time (the app
@@ -72,7 +72,7 @@ pad)` lays rows out lazily: `visible` and `index_at` give the rows in a
 viewport. `std.kit.list`: `ListState` (`list_state(style)`, `Sidebar` or `Inset`)
 lays rows and section headers out (`layout`), draws the chrome
 (`draw_back`, `draw_front`), selects by click and arrow keys, and folds
-sections. *(ADR 1632)*
+sections. *(ADR 1636)*
 
 **std.kit.8** — `std.kit.menu`: a `Menu` of items (`menu_item`,
 `menu_checked`, `menu_disabled`, `menu_destructive`, `menu_heading`,
@@ -82,12 +82,12 @@ over the window and back over time and takes every click while open; an
 `Alert` has a title, a message and buttons by `Role`, Escape is its cancel
 and Return its default button. `std.kit.drag`: a `Drag` starts once the
 pointer moves `min` points from the press (`moved`), gives `dx`, `dy` and a
-`value` from its base, and `moved(xs, from, to)` reorders a list. *(ADR 1632)*
+`value` from its base, and `moved(xs, from, to)` reorders a list. *(ADR 1636)*
 
 **std.kit.9** — `std.kit.chips`: `flow(sizes, width, spacing)` places boxes in
 rows that wrap; `Chip` is a `Toggle` (a check when on, a plus when off) or
 `Plain` capsule with an optional tooltip; `lay_out` and `ChipFlow.draw`
-draw a flow of them with hits `ID:INDEX`. *(ADR 1632)*
+draw a flow of them with hits `ID:INDEX`. *(ADR 1636)*
 
 ## Text
 
@@ -99,7 +99,7 @@ keep the selection in step and group typing into undo steps (`undo`,
 `word_right`, `is_word`) and line. `wrap_line` wraps a line as AppKit does
 (after the last space or hyphen that fits; a longer word breaks between
 graphemes) into `Row`s that map columns to x (`x_of`, `col_at`). `Widths`
-caches the host's measured runs and lists the ones to ask for. *(ADR 1632)*
+caches the host's measured runs and lists the ones to ask for. *(ADR 1636)*
 
 **std.kit.11** — `std.kit.field`: a `Field` (`new_field(id, text,
 max_lines)`) is one line that scrolls across, or a box that grows to
@@ -110,7 +110,7 @@ in a box. It takes the macOS and Emacs keys, selects by drag and by double
 and triple click, copies through the host (`take_lines`) and has a context
 menu (`popup`). `text_field` draws it in a rounded border with a focus ring.
 A focused field draws a `Caret` op and the I-beam `Cursor` (std.app.41,
-std.app.44), and draws `compose` text underlined at the caret. *(ADR 1632)*
+std.app.44), and draws `compose` text underlined at the caret. *(ADR 1636)*
 
 **std.kit.12** — `std.kit.editor`: an `Editor` (`new_editor(id, text,
 palette)`) is a plain-text editor filling its own canvas: monospaced text
@@ -120,7 +120,7 @@ through the host, and input methods as `Field`. `set_gutter(w)` adds a
 gutter `w` points wide and `set_marks(marks)` marks lines by index with a
 `LineMark`: a label right-aligned in the gutter in same-width digits, a bar
 beside the line and its wrapped rows, and a text color and weight. The app
-calls `set_marks` again when the text changes. *(ADR 1632)*
+calls `set_marks` again when the text changes. *(ADR 1636)*
 
 ## Examples
 
