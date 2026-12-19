@@ -1,0 +1,33 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `fs.write_atomic(path, text)` (std.fs.57, ADR 1634): the new contents go to a
+## file beside `path` first and are renamed over it, so a reader, or the next
+## run after a crash, finds the old file or the new one and never a part.
+
+## Writes `text` to `path` + ".tmp-" + 12 random hex digits, then renames that
+## file over `path` (std.fs.11 replaces a file there, on every platform). On a
+## failure the new file is removed and the error names `path`. It does not
+## flush to the disk: `fs.sync(path)` does that.
+fn fsatomic_write(path str, text str, at str)
+    pol_fs(path, true, "fs.write_atomic")
+    buf := os_scratch(OS_TMP)
+    mut bits := time_mono_ns() * 2862933555777941757 + proc_pid()
+    if tc_random(buf, 8) == 0
+        bits = load64(buf)
+    sb_reset()
+    sb_text(path)
+    sb_text(".tmp-")
+    for i in 0..12
+        d := bits.shr(4 * i).bit_and(15)
+        sb_byte(if d < 10 then 48 + d else 87 + d)
+    tmp := sb_str()
+    os_fs_write_text(tmp, text)
+    if os_ok()
+        os_fs_rename(tmp, path)
+        if os_ok()
+            return
+    k := os_kind()
+    os_fs_remove(tmp)
+    os_fail_kind(k)
+    os_error(path, k, at)
