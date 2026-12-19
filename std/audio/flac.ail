@@ -101,7 +101,7 @@ fn bit_len(v int) int
     64 - v.leading_zeros()
 
 ## A subframe ready to write.
-struct Sub
+struct FlacSub
     kind int
     order int
     shift int
@@ -188,8 +188,8 @@ fn rice_cost(sum int, n int, k int) int
     n * (k + 1) + q
 
 ## A subframe of `n` copies of one value or of the raw samples.
-fn plain_sub(kind int, bits int, x List[int], wasted int, cost int) Sub
-    Sub(
+fn plain_sub(kind int, bits int, x List[int], wasted int, cost int) FlacSub
+    FlacSub(
         kind: kind,
         order: 0,
         shift: 0,
@@ -319,7 +319,7 @@ fn quantize(lp List[float], precision int)(List[int], int)?
     (out, shift)
 
 ## The best subframe for the `bps`-bit samples `x`.
-fn plan(x List[int], bps int, window List[float]) Sub
+fn plan(x List[int], bps int, window List[float]) FlacSub
     n := x.len()
     ## constant
     mut same := true
@@ -363,7 +363,7 @@ fn plan(x List[int], bps int, window List[float]) Sub
         p, params, method, rbits := rice_plan(res, n, forder)
         cost := head + forder * b + rbits
         if cost < best.bits
-            best = Sub(
+            best = FlacSub(
                 kind: 2,
                 order: forder,
                 shift: 0,
@@ -404,7 +404,7 @@ fn plan(x List[int], bps int, window List[float]) Sub
                     p, params, method, rbits := rice_plan(res, n, order)
                     cost := head + order * b + 4 + 5 + order * precision + rbits
                     if cost < best.bits
-                        best = Sub(
+                        best = FlacSub(
                             kind: 3,
                             order: order,
                             shift: shift,
@@ -421,7 +421,7 @@ fn plan(x List[int], bps int, window List[float]) Sub
     best
 
 ## Writes subframe `s` of `bps` bits.
-fn write_sub(mut w BitW, s Sub, bps int)
+fn write_sub(mut w BitW, s FlacSub, bps int)
     w.put(0, 1)
     b := bps - s.wasted
     if s.kind == 0
@@ -494,12 +494,12 @@ fn put_utf8(mut w BitW, v int)
     if v < 128
         w.put(v, 8)
         return
-    mut bytes := 2
-    while v >= 1.shl(5 * bytes + 1)
-        bytes += 1
-    lead := (255 - (1.shl(8 - bytes) - 1)).bit_or(v.shr(6 * (bytes - 1)))
+    mut count := 2
+    while v >= 1.shl(5 * count + 1)
+        count += 1
+    lead := (255 - (1.shl(8 - count) - 1)).bit_or(v.shr(6 * (count - 1)))
     w.put(lead.bit_and(255), 8)
-    mut i := bytes - 2
+    mut i := count - 2
     while i >= 0
         w.put(128 + v.shr(6 * i).bit_and(63), 8)
         i -= 1
@@ -540,7 +540,7 @@ fn order2_sum(x List[int]) int
 fn frame(index int, chans List[List[int]], bps int, rate int, window List[float]) bytes
     n := chans[0].len()
     nc := chans.len()
-    mut subs := List[Sub]()
+    mut subs := List[FlacSub]()
     mut assign := nc - 1
     if nc == 2
         l := chans[0]
