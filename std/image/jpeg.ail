@@ -1499,7 +1499,8 @@ fn quantize(x float) int
 
 # Quantizes one `fdct` block and writes it in zigzag order; gives its DC value for the
 # next difference. A Huffman code and the value's bits go out as one write; `acc` keeps
-# under 32 bits between writes, so a write of up to 27 bits fits in 64.
+# under 32 bits between writes (the DC write and each ZRL drain too), so a write of up to
+# 27 bits fits in 64.
 fn put_block(
     mut w BitOut,
     d List[float],
@@ -1517,6 +1518,12 @@ fn put_block(
     n0 := (e & 31) + s
     acc = acc.shl(n0) | e.shr(5).shl(s) | ((if diff < 0 then diff - 1 else diff) & ((1).shl(s) - 1))
     nb += n0
+    if nb >= 32
+        w.acc = acc
+        w.nb = nb
+        w.drain(32)
+        acc = w.acc
+        nb = w.nb
     mut run := 0
     for k in 1..64
         x := d[ZZ[k]] * recip[k]
@@ -1529,6 +1536,12 @@ fn put_block(
             acc = acc.shl(z & 31) | z.shr(5)
             nb += z & 31
             run -= 16
+            if nb >= 32
+                w.acc = acc
+                w.nb = nb
+                w.drain(32)
+                acc = w.acc
+                nb = w.nb
         m := magnitude(v)
         c := ac[run.shl(4) | m]
         n := (c & 31) + m
