@@ -239,6 +239,10 @@ for silence. `rms_db(x)` is `20 log10(rms + 1e-9)`.
 a Kaiser-windowed sinc (32 zero crossings a side at the lower rate, beta 9) that
 cuts at 97% of the lower Nyquist frequency; the result has
 `ceil(frames * rate / c.rate)` frames and its sample 0 is at the same instant.
+`frac(c, rate) Clip` is PyTorch julius's `resample_frac`: a Hann-windowed sinc
+(24 zero crossings a side) cutting at 94.5% of the lower Nyquist frequency, each
+phase normalised to sum 1, the edge frames repeated outward; the result has
+`floor(frames * rate / c.rate)` frames.
 `stretch(x, channels, ratio)` is NumPy's
 `interp(linspace(0, n - 1, m), arange(n), x)` per channel, with
 `m = round(n / ratio)` (halves to even, at least 1); `linear(x, m)` the same for a
