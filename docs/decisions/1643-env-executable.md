@@ -1,12 +1,10 @@
-# 9001. `env.executable()`: the full path of the running program
+# 1643. `env.executable()`: the full path of the running program
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); not syntax
 - **Topic:** 17 — Standard library
 - **Spec rules:** [std.env.9](../spec/17-std.md)
-
-The ADR and rule numbers are provisional. The integrator assigns the real ones.
 
 ## Context
 

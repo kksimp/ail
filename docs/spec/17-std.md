@@ -907,7 +907,7 @@ fn main()
 system is running, whatever name or path started it, or `none` when the system
 won't say. Under `ail run` it is the built program. Starting it runs another
 copy of the program (`env.program()` is the path as it was given, which may be
-a bare name found on `PATH`). It needs the `env` capability. *(ADR 9001)*
+a bare name found on `PATH`). It needs the `env` capability. *(ADR 1643)*
 
 ```ail rules=std.env.9
 use std.env
