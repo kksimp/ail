@@ -383,8 +383,8 @@ itself, in **launcher mode**: the bundle's `Info.plist` names the program in
 `AILProgramArguments` and, optionally, a file under the home folder for its
 standard error in `AILProgramLog`. Started by the system (its standard input
 is not a pipe), the host starts the program with `AIL_APP_HOST` set to the
-relay `ail-app-relay` beside it and `AIL_APP_RELAY` to a socket only the user
-can reach; `run` starts the relay as its host, and the relay carries the lines
+relay `ail-app-relay` beside it, `AIL_APP_RELAY` to a socket only the user
+can reach and `AIL_APP_BUNDLE` to the bundle's path; `run` starts the relay as its host, and the relay carries the lines
 of std.app.6-8 unchanged. So the Dock icon, the application menu's name, the
 document events and the microphone prompt belong to the bundle. A host a
 program starts itself behaves as before, and other hosts send no `open`.

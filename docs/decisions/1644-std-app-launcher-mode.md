@@ -43,8 +43,8 @@ open `.lyric` files from Finder.
 `EventKind.Open` (`open`, `text` = path). The macOS host enters launcher mode
 when its bundle's `Info.plist` has `AILProgram` and its standard input is not a
 pipe: it listens on a per-user Unix socket, starts the program with
-`AIL_APP_HOST` = `ail-app-relay` beside it and `AIL_APP_RELAY` = the socket,
-and takes the relay's connection as its standard input and output. `open`
+`AIL_APP_HOST` = `ail-app-relay` beside it, `AIL_APP_RELAY` = the socket and
+`AIL_APP_BUNDLE` = the bundle's path, and takes the relay's connection as its standard input and output. `open`
 events wait until `start` has gone out.
 
 ## Rationale

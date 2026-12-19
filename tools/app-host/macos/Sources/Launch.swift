@@ -58,6 +58,8 @@ enum Launcher {
         var env = ProcessInfo.processInfo.environment
         env["AIL_APP_HOST"] = relay.path
         env["AIL_APP_RELAY"] = sockPath
+        // The bundle's path, so the program finds its other files (helpers, resources).
+        env["AIL_APP_BUNDLE"] = Bundle.main.bundlePath
         p.environment = env
         p.standardInput = FileHandle.nullDevice
         // `AILProgramLog`: a file under the home folder that gets the program's standard error
