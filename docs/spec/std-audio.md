@@ -106,6 +106,20 @@ lines, with a bit reservoir of up to 511 bytes. Everything but the bit
 budgets and the frame layout runs on all cores; the output does not depend
 on the number of cores. *(ADR 1628)*
 
+**std.audio.37** — `decode(b bytes) Clip ! AudioError` (in `std.audio.mp3`) reads
+an MPEG-1, 2 or 2.5 Layer III file: 8 to 48 kHz, mono or stereo (mid/side
+and intensity stereo), constant, variable or free-format bit rate. An ID3v2
+tag at the start, bytes before the first frame and an ID3v1 tag at the end
+are skipped. The gapless numbers of a LAME tag (in the first frame's Xing or
+`Info` header, as FFmpeg reads them: delay + 529 samples skipped, the length
+from the frame count less delay and padding), else of an `iTunSMPB` comment
+(std.audio.28), trim the clip; without either every decoded sample is kept.
+A frame whose bit reservoir lies before the stream (a cut file) decodes as
+silence; a cut last frame decodes with zeros for its missing bytes. A frame
+in another channel mode than the first is doubled (mono) or averaged
+(stereo) to the first frame's channel count. No Layer III frame is an
+`AudioError`; Layers I and II are not read. *(ADR 1645)*
+
 ## Devices
 
 **std.audio.9** — `use std.audio.device` plays and records through a host
@@ -479,6 +493,20 @@ fn main() !
         print("error: {err}")
         return
     print(bad.len())
+```
+
+```ail rules=std.audio.37
+use std.audio
+use std.audio.mp3
+
+fn main() !
+    t := audio.tone(440.0, 500, 44100, 0.5)
+    back := mp3.decode(mp3.encode(t, 192)?)?
+    print("{back.rate} {back.channels} {audio.frames(back)}")
+    bad := mp3.decode(b"not audio") else err
+        print("error: {err}")
+        return
+    print(bad.rate)
 ```
 
 ```ail norun rules=std.audio.12
