@@ -24,6 +24,8 @@ fn nn_arity(name str) int
         return 9
     if name == "scores32_f16" or name == "scores32_bf16" or name == "scores32_f32"
         return 9
+    if name == "scores32_f16_lists" or name == "scores32_bf16_lists" or name == "scores32_f32_lists"
+        return 9
     if name == "attend_f16"
         return 12
     -1
@@ -46,6 +48,13 @@ fn Lower.nn_guard(mut self, code int, name str, rule str, npos ast.Pos)
 fn Lower.nn_floats(mut self, e ast.Expr) Val?
     v := deref_use(self.lower_value(e, Ty.List(Ty.Float))?, expr_pos(e))
     if v.ty != Ty.List(Ty.Float)
+        return none
+    v
+
+## The heads argument `e` of the `_lists` forms of `scores32_f16` (type.bytes.77): a `List[List[float]]`.
+fn Lower.nn_lists(mut self, e ast.Expr) Val?
+    v := deref_use(self.lower_value(e, Ty.List(Ty.List(Ty.Float)))?, expr_pos(e))
+    if v.ty != Ty.List(Ty.List(Ty.Float))
         return none
     v
 
@@ -90,6 +99,8 @@ fn Lower.nn_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast
     if name == "attend_f16"
         return self.att32_call(xs, args, npos)
     if name == "scores32_f16" or name == "scores32_bf16" or name == "scores32_f32"
+        return self.nn_scores32(xs, name, args, npos)
+    if name == "scores32_f16_lists" or name == "scores32_bf16_lists" or name == "scores32_f32_lists"
         return self.nn_scores32(xs, name, args, npos)
     if name == "scores_f16" or name == "scores_bf16"
         q := self.nn_floats(args[0].value)?
@@ -182,9 +193,11 @@ fn Lower.nn_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast
 
 ## `sc.scores32_f16(...)`, `sc.scores32_bf16(...)` and `sc.scores32_f32(...)` (type.bytes.77): the checks of
 ## `scores_f16` (`f32` keys 4 bytes a number, `rt.nn_s32_check`), then `rt.nn_scores32` (rt/native/nn32.ail) with 0 for
-## half-precision keys, 1 for bfloat16 and 2 for `f32`.
+## half-precision keys, 1 for bfloat16 and 2 for `f32`. The `_lists` forms take the heads as a `List[List[float]]`
+## (`rt.nn_s32_lists_check` also checks each head's list, and `rt.nn_scores32` reads them where they are).
 fn Lower.nn_scores32(mut self, xs Val, name str, args List[ast.Arg], npos ast.Pos) Val?
-    q := self.nn_floats(args[0].value)?
+    lists := name.ends_with("_lists")
+    q := if lists then self.nn_lists(args[0].value)? else self.nn_floats(args[0].value)?
     qb := self.nn_int(args[1].value)?
     rep := self.nn_int(args[2].value)?
     kc := self.nn_cache(args[3].value)?
@@ -195,8 +208,11 @@ fn Lower.nn_scores32(mut self, xs Val, name str, args List[ast.Arg], npos ast.Po
     scale := self.lower_value(args[8].value, Ty.Float)?
     if scale.ty != Ty.Float
         return none
-    bf := konst(if name == "scores32_bf16" then 1 elif name == "scores32_f32" then 2 else 0, Ty.Int)
-    code := call(
+    bf := konst(
+        if name.starts_with("scores32_bf16") then 1 elif name.starts_with("scores32_f32") then 2 else 0,
+        Ty.Int,
+    )
+    code := if lists then call("rt.nn_s32_lists_check", [q.id, qb.id, rep.id, kc[0].id, kb.id, step.id, hd.id, n.id, bf], Ty.Int) else call(
         "rt.nn_s32_check",
         [self.nn_len(q).id, qb.id, rep.id, kc[0].id, kb.id, step.id, hd.id, n.id, bf],
         Ty.Int,
@@ -204,7 +220,20 @@ fn Lower.nn_scores32(mut self, xs Val, name str, args List[ast.Arg], npos ast.Po
     self.nn_guard(code, name, "type.bytes.77", npos)
     call(
         "rt.nn_scores32",
-        [xs.id, q.id, qb.id, rep.id, kc[1].id, kb.id, step.id, hd.id, n.id, scale.id, bf],
+        [
+            xs.id,
+            q.id,
+            qb.id,
+            rep.id,
+            kc[1].id,
+            kb.id,
+            step.id,
+            hd.id,
+            n.id,
+            scale.id,
+            bf,
+            konst(if lists then 1 else 0, Ty.Int),
+        ],
         Ty.Unit,
     )
     Val(id: -1, ty: Ty.Unit)
