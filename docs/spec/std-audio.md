@@ -303,13 +303,13 @@ zero crossings, peaks and dips interpolated to the frame times, their mean the b
 candidate and their spread its score; per frame the best-scored candidate, then WORLD's
 four clean-up passes. `Track` holds `f0` (Hz, 0.0 where unvoiced) and `times` (s), one
 frame every `frame_ms`, `1000 * frames / rate / frame_ms + 1` of them. The results equal
-WORLD's to rounding. *(ADR XXXX, provisional)*
+WORLD's to rounding. *(ADR 1641)*
 
 **std.audio.36** — `stonemask(x, channels, rate, t Track) List[float]` refines each
 frame of `t` by WORLD's StoneMask: the instantaneous frequency of the first 2, then 6,
 harmonics in a Blackman window three periods long, weighted by their amplitudes; a frame
 whose F0 is at most 40 Hz or above `rate / 12` gives 0.0, and a correction of more than
-20% keeps the frame's F0 from `t`. *(ADR XXXX, provisional)*
+20% keeps the frame's F0 from `t`. *(ADR 1641)*
 
 **std.audio.33** — `use std.audio.mel`: mel scales and filter banks, as librosa.
 `hz_to_mel(f, htk: false)` is the Slaney scale (`3f / 200` under 1 kHz, `15 +
