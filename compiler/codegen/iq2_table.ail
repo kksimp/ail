@@ -6,7 +6,12 @@
 ## - `IQ2_TAB_KSIGN`: for each 7-bit sign group `i`, the eight bytes of `IQ2_TAB_SIGN` of `i` with its parity as bit 7
 ##   (ggml's `ksigns_iq2xs`);
 ## - `IQ2_TAB_SCALE`: for each scale byte `b`, sixteen 16-bit words, eight of `2 * (b & 15) + 1` then eight of
-##   `2 * (b >> 4) + 1`.
+##   `2 * (b >> 4) + 1`;
+## - `IQ2_TAB_SBYTE`: 32 bytes, eight of each of 0, 1, 2, 3 (a `vpshufb` spreading four sign bytes over their weights);
+##   `IQ2_TAB_SBIT`: 32 bytes, 1, 2, 4, ..., 128 four times (each weight's sign bit); `IQ2_TAB_ONE`: 32 bytes of 1;
+## - `IQ2_TAB_HSHUF`: two 32-byte `vpshufb` controls putting byte `4h + 2 * lane + w / 4` of an 8-byte `qh` in word `w`
+##   of each 128-bit lane (high bytes zero), `h` 0 then 1; `IQ2_TAB_HMUL`: sixteen words 256, 64, 16, 4, ... (word
+##   `4b + l` shifted left by `8 - 2l`); `IQ2_TAB_HMASK`: sixteen words 0x300. IQ2_S's codebook indices, 32 at once.
 
 pub IQ2_TAB_XXS := 0
 pub IQ2_TAB_XS := 2048
@@ -14,7 +19,13 @@ pub IQ2_TAB_S := 6144
 pub IQ2_TAB_SIGN := 14336
 pub IQ2_TAB_KSIGN := 16384
 pub IQ2_TAB_SCALE := 17408
-pub IQ2_TAB_BYTES := 25600
+pub IQ2_TAB_SBYTE := 25600
+pub IQ2_TAB_SBIT := 25632
+pub IQ2_TAB_ONE := 25664
+pub IQ2_TAB_HSHUF := 25696
+pub IQ2_TAB_HMUL := 25760
+pub IQ2_TAB_HMASK := 25792
+pub IQ2_TAB_BYTES := 25824
 
 ## The table's bytes, in order.
 pub fn iq2_table() List[int]
@@ -36,6 +47,24 @@ pub fn iq2_table() List[int]
             for _w in 0..8
                 t.push(v)
                 t.push(0)
+    for k in 0..32
+        t.push(k / 8)
+    for k in 0..32
+        t.push(1 << (k % 8))
+    for _k in 0..32
+        t.push(1)
+    for h in 0..2
+        for lane in 0..2
+            for w in 0..8
+                t.push(4 * h + 2 * lane + w / 4)
+                t.push(128)
+    for k in 0..16
+        m := 1 << (8 - 2 * (k % 4))
+        t.push(m & 255)
+        t.push(m >> 8)
+    for _k in 0..16
+        t.push(0)
+        t.push(3)
     t
 
 ## The eight sign bytes of the sign bits `s`.
