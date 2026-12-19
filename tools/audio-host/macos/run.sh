@@ -12,7 +12,7 @@ command -v swiftc >/dev/null 2>&1 || { echo "audio-host: install the Xcode comma
 if [ ! -x "$exe" ] || [ -n "$(find "$here/Sources" "$here/run.sh" -newer "$exe" 2>/dev/null | head -n 1)" ]; then
     echo "audio-host: building $exe" >&2
     mkdir -p "$here/build"
-    swiftc -O -target arm64-apple-macos13 -framework AVFoundation "$here"/Sources/*.swift -o "$exe"
+    swiftc -O -target arm64-apple-macos13 -framework AVFoundation -framework CoreAudio "$here"/Sources/*.swift -o "$exe"
 fi
 if [ "${1:-}" = "--beep" ]; then
     root="$(cd "$here/../../.." && pwd)"
