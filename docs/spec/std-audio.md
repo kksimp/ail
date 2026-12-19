@@ -159,8 +159,8 @@ channels; every module is imported with `use`.
 length `n >= 1`, with NumPy's sign and scale (forward `sum x[j] e^(-2 pi i jk/n)`,
 the inverse divided by `n`). A `Spectrum` holds `re` and `im`. `plan(n)` makes
 a `Plan` once per length; `forward(p, mut s)` and `inverse(p, mut s)` transform in
-place. Lengths whose prime factors are 2, 3, 5, 7, 11 and 13 run a mixed-radix
-Stockham transform; any other length runs Bluestein's algorithm on a power of two.
+place. Lengths whose prime factors are all 61 or less run a mixed-radix Stockham
+transform; any other length runs Bluestein's algorithm on a power of two.
 
 **std.audio.17** — `rfft(x, n) Spectrum` is NumPy's `rfft(x, n)`: `x` cut or
 padded with zeros to `n`, `n / 2 + 1` bins. `irfft(s, n) List[float]` is NumPy's
