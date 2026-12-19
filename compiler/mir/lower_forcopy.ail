@@ -32,37 +32,49 @@ fn Lower.note_open_params(mut self, f ast.FnDecl, params List[Ty])
 ## `ref_free`, with a closure and a synchronised object of `ref`-free contents allowed: a
 ## closure can reach a `ref` only when it is called.
 fn Lower.ref_free_fn(self, t Ty, depth int) bool
-    if depth > 6
+    self.ref_free_fn_on(t, depth, [])
+
+## `ref_free_fn` with `on` the structs and enums further up (`ref_free_on`).
+fn Lower.ref_free_fn_on(self, t Ty, depth int, on List[str]) bool
+    if depth > 12
         return false
     match t
         Fn => true
         # A synchronised object's contents hold no `ref` either when its element type holds none.
-        Mutex(e) => self.ref_free_fn(e, depth + 1)
-        Atomic(e) => self.ref_free_fn(e, depth + 1)
-        Chan(e) => self.ref_free_fn(e, depth + 1)
-        List(e) => self.ref_free_fn(e, depth + 1)
-        Set(e) => self.ref_free_fn(e, depth + 1)
-        Opt(e) => self.ref_free_fn(e, depth + 1)
-        Map(a, b) => self.ref_free_fn(a, depth + 1) and self.ref_free_fn(b, depth + 1)
+        Mutex(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Atomic(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Chan(e) => self.ref_free_fn_on(e, depth + 1, on)
+        List(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Set(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Opt(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Map(a, b) => self.ref_free_fn_on(a, depth + 1, on) and self.ref_free_fn_on(b, depth + 1, on)
         Tuple(es) =>
             for e in es
-                if not self.ref_free_fn(e, depth + 1)
+                if not self.ref_free_fn_on(e, depth + 1, on)
                     return false
             true
         Struct(n) =>
+            if on.contains(n)
+                return true
             slots := structs.get(n) else return false
+            mut deeper := on
+            deeper.push(n)
             for s in slots
-                if not self.ref_free_fn(s.ty, depth + 1)
+                if not self.ref_free_fn_on(s.ty, depth + 1, deeper)
                     return false
             true
         Enum(n) =>
+            if on.contains(n)
+                return true
             cases := enums.get(n) else return false
+            mut deeper := on
+            deeper.push(n)
             for c in cases
                 for s in c.fields
-                    if not self.ref_free_fn(s.ty, depth + 1)
+                    if not self.ref_free_fn_on(s.ty, depth + 1, deeper)
                         return false
             true
-        _ => self.ref_free(t, depth)
+        _ => self.ref_free_on(t, depth, on)
 
 ## The loop over `iter` just took the copy `list` of `l`: note it when the only reason was a
 ## call in `body` and `iter` lies in an open parameter, along no `ref` (`rooted_in`).
