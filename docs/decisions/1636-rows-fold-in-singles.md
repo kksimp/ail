@@ -1,4 +1,4 @@
-# 1631. Q8_0-block rows with the fold in singles (`rows_q8_0_s` and its kin)
+# 1636. Q8_0-block rows with the fold in singles (`rows_q8_0_s` and its kin)
 
 - **Status:** Accepted
 - **Date:** 2026-12-18

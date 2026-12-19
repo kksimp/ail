@@ -1378,4 +1378,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1633](1633-std-stats-signal-helpers.md) | `std.stats`: `interp`, `gradient`, `argmax`, `nanmedian` (std.stats.13-16) *(delegated)* | Accepted | 2026-12-19 |
 | [1634](1634-fs-write-atomic.md) | `fs.write_atomic`: replace a file through a temporary file and a rename (`std.fs.57`) *(delegated)* | Accepted | 2026-12-19 |
 | [1635](1635-json-with-opt-strs.md) | `Json.with_opt` (leave out a missing optional) and `Json.strs` (`json.query.7`) *(delegated)* | Accepted | 2026-12-19 |
-| [1631](1631-rows-fold-in-singles.md) | `rows_q8_0_s`, `rows_q4_0_s`, `rows_q5_0_s`, `rows_mxfp4_s`, `rows_iq4_nl_s`: one plane with the fold in singles, `acc = fma(d, fma(sx, v, cx), acc)`, x86-64 and ARM64 kernels (type.bytes.98) *(delegated; number provisional)* | Accepted | 2026-12-18 |
+| [1636](1636-rows-fold-in-singles.md) | `rows_q8_0_s`, `rows_q4_0_s`, `rows_q5_0_s`, `rows_mxfp4_s`, `rows_iq4_nl_s`: one plane with the fold in singles, `acc = fma(d, fma(sx, v, cx), acc)`, x86-64 and ARM64 kernels (type.bytes.98) *(delegated)* | Accepted | 2026-12-18 |

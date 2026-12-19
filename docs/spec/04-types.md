@@ -2084,7 +2084,7 @@ it starts from 0.0 and adds its blocks in order as `acc = fma(d, fma(sx, v, cx),
 (`f32`), `sx` and `cx` the given floats rounded to singles, and `d` the block's scale as a single (the half, or MXFP4's
 `2^(e - 128)`: exact). It pushes `(r1 - r0) * k` floats (the singles, exactly), element `row * k + token`. The results are the
 same bits on every target, and a token gives the same float alone or in lanes. A trap unless `cx` is as long as `sx`, and as
-the method without `_s` traps. *(ADR 1631)*
+the method without `_s` traps. *(ADR 1636)*
 
 ```ail rules=type.bytes.98
 fn main()
