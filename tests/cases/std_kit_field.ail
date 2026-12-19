@@ -1,0 +1,181 @@
+## std.kit.11: the field module of the widget kit, driven with no host.
+use std.app
+use std.unicode
+use std.kit
+use std.kit.field
+
+# ---- Tests ----
+
+fn key_ev(name str) app.Event
+    mut e := app.event(Key)
+    e.text = name
+    e
+
+fn down_at(x float, y float, clicks int) app.Event
+    mut e := app.event(Down)
+    e.text = "left"
+    e.x = x
+    e.y = y
+    e.clicks = clicks
+    e
+
+fn typing(mut f field.Field, ui kit.Ui, r kit.Rect, text str)
+    for g in unicode.graphemes(text)
+        _ := f.handle(key_ev(g), r, ui)
+
+fn area() kit.Rect
+    kit.Rect(x: 10.0, y: 20.0, w: 200.0, h: 16.0)
+
+fn the_caret_goes_anywhere()
+    ui := kit.Ui.new(false)
+    mut f := field.new_field("f", "hello world", 1)
+    f.focused = true
+    assert_eq(f.doc.caret.col, 11)
+    _ := f.handle(key_ev("left"), area(), ui)
+    _ := f.handle(key_ev("left"), area(), ui)
+    assert_eq(f.handle(key_ev("X"), area(), ui), field.FieldAct.Changed)
+    assert_eq(f.text(), "hello worXld")
+    mut home := key_ev("a")
+    home.ctrl = true
+    _ := f.handle(home, area(), ui)
+    typing(mut f, ui, area(), ">")
+    assert_eq(f.text(), ">hello worXld")
+    mut undo := key_ev("z")
+    undo.meta = true
+    _ := f.handle(undo, area(), ui)
+    assert_eq(f.text(), "hello worXld")
+
+fn clicks_place_the_caret_and_pick_words()
+    ui := kit.Ui.new(false)
+    mut f := field.new_field("f", "abc def", 1)
+    # Every grapheme is 13 * 0.55 wide until the host measures; a space 13 * 0.27.
+    assert_eq(
+        f.handle(down_at(10.0 + 7.15 * 2.0 + 1.0, 24.0, 1), area(), ui),
+        field.FieldAct.Focus(on: true),
+    )
+    assert_eq(f.doc.caret.col, 2)
+    _ := f.handle(down_at(10.0 + 7.15 * 4.0 + 4.0, 24.0, 2), area(), ui)
+    assert_eq(f.doc.selected_text(), "def")
+    assert_eq(f.handle(down_at(300.0, 24.0, 1), area(), ui), field.FieldAct.Focus(on: false))
+    assert(not f.focused)
+    # Keys go nowhere without the focus.
+    assert_eq(f.handle(key_ev("q"), area(), ui), field.FieldAct.Idle)
+    assert_eq(f.text(), "abc def")
+
+fn one_line_scrolls_and_keeps_one_line()
+    ui := kit.Ui.new(false)
+    mut f := field.new_field("f", "", 1)
+    f.focused = true
+    mut p := app.event(Paste)
+    p.text = "one\ntwo"
+    assert_eq(f.handle(p, area(), ui), field.FieldAct.Changed)
+    assert_eq(f.text(), "one two")
+    typing(mut f, ui, area(), " three four five six seven eight nine ten")
+    assert_eq(f.doc.lines.len(), 1)
+    assert(f.scroll > 0.0)
+    assert_eq(f.height(ui, 200.0), 16.0)
+    assert_eq(f.handle(key_ev("enter"), area(), ui), field.FieldAct.Submit)
+    assert_eq(f.handle(key_ev("escape"), area(), ui), field.FieldAct.Cancel)
+    mut back := key_ev("tab")
+    back.shift = true
+    assert_eq(f.handle(back, area(), ui), field.FieldAct.Next(back: true))
+
+fn a_box_grows_to_its_rows_then_scrolls()
+    ui := kit.Ui.new(false)
+    mut f := field.new_field("f", "", 3)
+    f.focused = true
+    assert_eq(f.height(ui, 60.0), 16.0)
+    r := kit.Rect(x: 0.0, y: 0.0, w: 60.0, h: 48.0)
+    typing(mut f, ui, r, "one two three")
+    assert_eq(f.height(ui, 60.0), 32.0)
+    mut nl := key_ev("enter")
+    nl.shift = true
+    assert_eq(f.handle(nl, r, ui), field.FieldAct.Changed)
+    typing(mut f, ui, r, "four five six seven")
+    assert_eq(f.height(ui, 60.0), 48.0)
+    assert(f.scroll > 0.0)
+    assert_eq(f.text(), "one two three\nfour five six seven")
+    # Up from the last row lands on the row above, not at the start.
+    _ := f.handle(key_ev("up"), r, ui)
+    assert_eq(f.doc.caret.line, 1)
+    assert_eq(f.handle(key_ev("enter"), r, ui), field.FieldAct.Submit)
+
+fn kerning_from_the_host_moves_the_caret()
+    ui := kit.Ui.new(false)
+    mut f := field.new_field("f", "AV", 1)
+    f.focused = true
+    _ := f.handle(key_ev("end"), area(), ui)
+    ws := f.wants()
+    assert_eq(ws.map(|m| m.text), ["A", "V", "AV"])
+    f.measured(ws, [8.0, 8.0, 14.0])
+    rows := f.rows(200.0)
+    assert_eq(rows[0].x_of(1), 7.0)
+    assert_eq(rows[0].x_of(2), 14.0)
+    assert(f.wants().is_empty())
+
+fn the_field_draws_its_caret_and_hit()
+    ui := kit.Ui.new(false)
+    mut c := kit.Canvas.new()
+    mut f := field.new_field("chat", "", 1)
+    f.placeholder = "Ask for changes…"
+    f.focused = true
+    out := field.text_field(mut c, ui, f, 0.0, 0.0, 200.0)
+    assert_eq(out.h, 22.0)
+    r := c.rect_of("chat") else kit.Rect(x: 0.0, y: 0.0, w: 0.0, h: 0.0)
+    assert_eq([r.x, r.y, r.w, r.h], [6.0, 3.0, 188.0, 16.0])
+    assert(c.ops.len() >= 5)
+
+## Which of the input-method ops a frame holds: "cursor", "caret" and
+## "compose" (underlined text).
+@allow("expr.match.3") fn ime_ops(c kit.Canvas) List[str]
+    mut out := List[str]()
+    for o in c.ops
+        match o
+            Cursor(_, _, _, _, shape) => out.push("cursor {shape}")
+            Caret(_, _, _) => out.push("caret")
+            StrStyled(_, _, t, _, _, _, _, u, _, _, _) =>
+                if u
+                    out.push("compose {t}")
+            _ => out = out
+    out
+
+fn a_focused_field_is_a_text_field_for_input_methods()
+    ui := kit.Ui.new(false)
+    mut f := field.new_field("chat", "ab", 1)
+    mut idle := kit.Canvas.new()
+    f.draw(mut idle, ui, area())
+    assert_eq(ime_ops(idle), ["cursor text"])
+    f.focused = true
+    _ := f.handle(key_ev("end"), area(), ui)
+    mut ev := app.event(Compose)
+    ev.id = "screen"
+    ev.text = "にほ"
+    ev.x = 2.0
+    assert_eq(f.handle(ev, area(), ui), field.FieldAct.Idle)
+    assert_eq(f.text(), "ab")
+    mut c := kit.Canvas.new()
+    f.draw(mut c, ui, area())
+    assert_eq(ime_ops(c), ["compose にほ", "caret", "cursor text"])
+    # The input method commits: the composition ends and the text arrives as keys.
+    ev.text = ""
+    _ := f.handle(ev, area(), ui)
+    typing(mut f, ui, area(), "日本")
+    assert_eq(f.text(), "ab日本")
+    f.set_focused(false)
+    assert_eq(f.composing, "")
+
+fn main()
+    the_caret_goes_anywhere()
+    print("the_caret_goes_anywhere")
+    clicks_place_the_caret_and_pick_words()
+    print("clicks_place_the_caret_and_pick_words")
+    one_line_scrolls_and_keeps_one_line()
+    print("one_line_scrolls_and_keeps_one_line")
+    a_box_grows_to_its_rows_then_scrolls()
+    print("a_box_grows_to_its_rows_then_scrolls")
+    kerning_from_the_host_moves_the_caret()
+    print("kerning_from_the_host_moves_the_caret")
+    the_field_draws_its_caret_and_hit()
+    print("the_field_draws_its_caret_and_hit")
+    a_focused_field_is_a_text_field_for_input_methods()
+    print("a_focused_field_is_a_text_field_for_input_methods")
