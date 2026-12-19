@@ -68,3 +68,39 @@ kernels (the widening and one mask are the only differences).
 - tests/native/run/att32.ail draws a window in half its cases; tests/native/run/att32q8.ail checks `attend_q8_0` the
   same way (capped, windowed, tiles against tokens).
 
+
+## Amendment (2026-12-16): each row's maximum and sum
+
+Decided by: AI (delegated, ADR 0076).
+
+`out.attend_f16_ml(...)` and `out.attend_q8_0_ml(...)` take the same arguments and push the same `rows * hd` numbers,
+bit for bit, then each row's running maximum `m` and sum of weights `l` (`2 * rows` numbers). The kernel already
+leaves both in the block's scratch (`blk[120]`, `blk[128]`), so the runtime only copies them out: no assembly change,
+and x86-64 and ARM64 give the same bits. A caller splits one query's positions into fixed ranges, runs a range a task
+and merges them as `sum(o_p * l_p * e^(m_p - M)) / sum(l_p * e^(m_p - M))`; at long contexts with few key heads
+(grouped-query attention at 4 or more threads) a token's attention then uses every thread.
+
+Rejected: a flag argument on `attend_f16` (every caller would pass it, and the output length would depend on a value);
+merging inside the runtime (the caller owns the tasks); returning only `m` (`l` is needed to weight the parts).
+
+- tests/native/run/att32ml.ail checks the outputs against `attend_f16` bit for bit and two halves merged against the
+  whole call.
+
+## Amendment 2026-12-19: `attend_f32`
+
+Decided by: AI (delegated, ADR 0076).
+
+`out.attend_f32(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap, alibi)` takes `attend_q8_0`'s
+arguments (the ALiBi slope included) over a cache of little-endian singles, keys and values position by position (`hd` of each from `kb + t * step`
+and `vb + t * vstep`). The widening is a copy (`blk[168]` 2); the kernel and the definition are otherwise
+`attend_f16`'s, the same bits on every target. Non-causal attention over activations (audio models: band and time
+transformers, cross-domain attention) holds its keys and values in singles; packing them to halves cost precision (a
+dereverberation network at 60 dB SNR against onnxruntime with halves, 112 dB in singles) and the `scores32_f32`,
+`softmax_rows`, `scores32_f32` route took 2.5 times as long. On cloud x86-64, one core, one head: 751 positions of
+`hd` 16 in 1.8 ms, 1,344 of `hd` 64 in 7.8 ms, the same as `attend_f16`.
+
+Rejected: a separate kernel (only the widening differs); keys by feature in the caller's bytes (the kernel transposes
+a block itself, and position-major rows are how a projection writes them).
+
+- tests/native/run/att32f32.ail checks `attend_f32` against the definition (`hd` 16 to 128 on the kernel, 24 and 40 on
+  the definition; capped, windowed, tiles against tokens).

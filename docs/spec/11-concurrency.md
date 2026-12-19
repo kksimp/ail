@@ -951,13 +951,19 @@ that qualify. *(ADR 0914)*
 number: up to 64 threads, one per hardware thread. A parallel loop or tensor
 kernel uses one worker per 65536 operations of its work (the cost model of
 `conc.par.14`), at least 2 and at most the pool's size, split into four
-chunks per worker, so a loop that scales runs on 16 cores rather than 8 and a
+chunks per worker (no more chunks than iterations; their sizes differ by at most one), so a loop that scales runs on 16 cores rather than 8 and a
 small one stays on few. A body with a loop, or a call of a function that has one
 or reaches itself, has work the count only bounds from below: such a region uses
 the whole pool, as does a written `par for` whose body calls a method or a
 function the count can't price (one of another module). `AIL_THREADS` still sets the pool's size. With
 `AIL_PAR_LOG` set, each region prints `par: N iterations of about W operations
--> K of T workers, C chunks (conc.par.17)` on standard error. Results never
+-> K of T workers, C chunks (conc.par.17)` on standard error. With
+`AIL_PAR_LOG=time` each region instead prints, as it ends, `par time: site S, N
+iterations, K of T workers, C chunks: wall A ns, chunks B ns, caller alone before G ns
+(conc.par.17)`: S is the region's site (one number for each `par for` or chosen loop in
+the program), A its wall time, B the time its chunks ran summed over the threads (B / (A K)
+is how much of its workers the region used), and G the time the main thread ran alone
+since the region before ended (0 for a region a worker starts). Results never
 depend on the number of workers (`conc.par.1`). *(ADR 0946)*
 
 **conc.par.21** — A region of a written `par for`, or of a loop the compiler chose that no
@@ -1035,10 +1041,13 @@ others at a lower one. Only the time of a region changes: results, traps and eff
 
 **conc.par.24** — A block of 232 to 16944 bytes (a list of 30 to 2,116 numbers, a task record) a
 task allocates comes from the running thread's own cache, as a small block does (ADR 0943),
-and no lock is taken once a refill has put blocks in it; a refill takes up to 16 KiB of such blocks
-at a time, and at least four free blocks or a whole new span of the larger sizes. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
+and no lock is taken once a refill has put blocks in it; a refill takes up to 32 KiB of such blocks
+at a time: whole batches of free blocks, at least four, several new pages for a size of a few blocks
+a page, or a whole new span of the larger sizes. A larger block of up to six pages (101,752 bytes, a
+list of about 12,700 numbers) is cut from the running thread's own run of 16 pages, taken under one
+lock and counted when taken; a collection hands back the part not yet cut. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
 is as large as the performance cores, and its workers ask for the interactive quality of service.
-This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348, ADR 1488)*
+This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348, ADR 1488, amended by issue 2727)*
 
 ```ail rules=conc.par.24
 fn row(i int, n int) float
@@ -1163,6 +1172,47 @@ fn main() ! Trapped
     h := spawn work(1000)    # in the spare pool when there is one
     task.spare(false)
     print(h.wait()?)         # 2997
+```
+
+
+**conc.par.29** — *(experimental)* `task.whole_rounds(n int) int` is the iteration count nearest `n` that a
+`par for` on all `task.threads()` workers splits (`conc.par.17`: at most four chunks a worker, each of
+`ceil(n / chunks)` iterations) into chunks of one size, as many as a multiple of the workers, so no worker idles while
+the last round runs. At each distance the larger count is tried first. It is `n` when `n` is no more than the workers or
+the pool has one thread. A program that cuts work into tasks of its own choosing (rows of a matrix product, say) asks it
+for the count; the result depends on `task.threads()`, so a program whose output depends on it is not deterministic
+across machines (`conc.par.1` holds only for results that do not). *(ADR 1650, provisional)*
+
+```ail rules=conc.par.29
+fn main()
+    task.set_threads(4)
+    print(task.whole_rounds(18))   # 16: four rounds of one iteration a worker
+    print(task.whole_rounds(11))   # 12
+    print(task.whole_rounds(3))    # 3: fewer than the workers
+```
+
+**conc.par.30** — *(experimental)* `task.hold(true)` called on the main thread keeps the workers of the
+default pool with that thread's parallel regions until `task.hold(false)`. A region started meanwhile is not
+queued: its chunks (four per thread, `conc.par.17`'s split) are shared out in fixed blocks, the first to the main
+thread and the next to each held worker in turn, so a worker runs the same part of a loop each time; a thread
+that ends its block takes, in order from there, the chunks no thread has started. Between regions a held
+worker looks for the next one with a spin-wait hint, gives its core away once in 256 looks after 50
+microseconds, and sleeps after 1 millisecond; a task queued meanwhile, a collection and a lowered cap
+(`conc.par.18`) are served as without the hold. `task.hold` does nothing on a worker, in the spare pool,
+with one thread, under `--deterministic`, and with `AIL_HOLD=0` in the environment; a second `true` or
+`false` in a row does nothing. Only where and when chunks run changes: results, traps (the first trapping
+iteration in order) and effects are those of `conc.par.1`. `task.hold` has the `io` effect.
+*(ADR 1606)*
+
+```ail rules=conc.par.30
+fn main()
+    mut out := [0 for _ in 0..64]
+    task.hold(true)
+    for k in 0..100
+        par for i in 0..64
+            out[i] = i * k
+    task.hold(false)
+    print(out[63])   # 6237
 ```
 
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start

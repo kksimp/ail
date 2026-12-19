@@ -1,0 +1,246 @@
+## std.gpu.dit (spec std.gpu.66, provisional number, experimental): the pieces of a diffusion transformer's block on the
+## GPU beside std.gpu's products (`quant.gemm_f_job_threads`) and flash attention (`quant.attn_flash_mx_pipeline`): layer
+## norm with an adaptive scale and shift, each head's RMS norm then a rotation of interleaved pairs, a gated residual, SwiGLU
+## and column copies between token-major buffers. f32 numbers in the GPU's order, not the CPU's bits. Every kernel is plain
+## threadgroup code, so it runs on Metal and on Vulkan through the SPIR-V translation (std.gpu.61).
+use std.gpu
+
+## A pipeline for each kernel (std.gpu.66).
+pub struct DitKernels
+    pub ln_mod_p gpu.Pipeline
+    pub norm_rope_p gpu.Pipeline
+    pub add_gated_p gpu.Pipeline
+    pub swiglu_p gpu.Pipeline
+    pub cols_p gpu.Pipeline
+    pub half_p gpu.Pipeline
+
+## Compiles the kernels (std.gpu.66). Fails with `GpuError` where MSL kernels do not run (std.gpu.61).
+pub fn open(dev gpu.Device) DitKernels ! gpu.GpuError
+    lib := dev.library(DIT_MSL)?
+    DitKernels(
+        ln_mod_p: lib.pipeline(dev, "dit_ln_mod")?,
+        norm_rope_p: lib.pipeline(dev, "dit_norm_rope")?,
+        add_gated_p: lib.pipeline(dev, "dit_add_gated")?,
+        swiglu_p: lib.pipeline(dev, "dit_swiglu")?,
+        cols_p: lib.pipeline(dev, "dit_cols")?,
+        half_p: lib.pipeline(dev, "dit_half")?,
+    )
+
+fn bits32(x float) int
+    mut l := List[u8]()
+    l.push_f32_le(x)
+    bytes.from_list(l).i32_le(0)
+
+## Layer norm (no weight) of each of `ntok` tokens of `c` numbers of `x` into `out`, then `y * (1 + md[sc + i]) + md[sh + i]`
+## (`sc`, `sh` offsets into the modulation vector `md`) (std.gpu.66). `offs` as `Job.offs` for `x`, `md`, `out`.
+pub fn DitKernels.ln_mod(
+    self,
+    x gpu.Buffer,
+    md gpu.Buffer,
+    out gpu.Buffer,
+    c int,
+    eps float,
+    sc int,
+    sh int,
+    ntok int,
+    offs List[int],
+) gpu.Job
+    gpu.Job(
+        p: self.ln_mod_p,
+        bufs: [x, md, out],
+        consts: [c, bits32(eps), sc, sh],
+        n: ntok * 256,
+        tg: 256,
+        offs: offs,
+    )
+
+## For each of `ntok` tokens (rows of `c` numbers of `x`) and each of its `nh` heads of `hd` numbers from column `c0`: the RMS
+## norm with weight `w` and `eps`, then each pair `(2k, 2k + 1)` turned by the angle of row `p0 + t` of the tables `cs`, `sn`
+## (`hd / 2` a row), into `out` (`nh * hd` a token) (std.gpu.66). `hd` is even, `hd / 2` a power of two up to 256. `offs` as
+## `Job.offs` for `x`, `w`, `cs`, `sn`, `out`.
+pub fn DitKernels.norm_rope(
+    self,
+    x gpu.Buffer,
+    w gpu.Buffer,
+    cs gpu.Buffer,
+    sn gpu.Buffer,
+    out gpu.Buffer,
+    c int,
+    c0 int,
+    nh int,
+    hd int,
+    eps float,
+    p0 int,
+    ntok int,
+    offs List[int],
+) gpu.Job
+    half := hd / 2
+    assert(
+        hd % 2 == 0 and half <= 256 and (half & (half - 1)) == 0,
+        "std.gpu.66: hd / 2 a power of two up to 256",
+    )
+    gpu.Job(
+        p: self.norm_rope_p,
+        bufs: [x, w, cs, sn, out],
+        consts: [c, c0, nh, hd, bits32(eps), p0],
+        n: ntok * nh * half,
+        tg: half,
+        offs: offs,
+    )
+
+## `x[i] += md[go + i % c] * y[i]` over `ntok` tokens of `c` numbers (std.gpu.66). `offs` as `Job.offs` for `x`, `y`, `md`.
+pub fn DitKernels.add_gated(
+    self,
+    x gpu.Buffer,
+    y gpu.Buffer,
+    md gpu.Buffer,
+    c int,
+    go int,
+    ntok int,
+    offs List[int],
+) gpu.Job
+    gpu.Job(
+        p: self.add_gated_p,
+        bufs: [x, y, md],
+        consts: [c, go, ntok * c],
+        n: ntok * c,
+        offs: offs,
+    )
+
+## `out[t * os + ob + i] = silu(a) * b` with `a = x[t * c + c0 + i]`, `b = x[t * c + c0 + hw + i]`, `i < hw`, for `ntok`
+## tokens (std.gpu.66).
+pub fn DitKernels.swiglu(
+    self,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    c int,
+    c0 int,
+    hw int,
+    os int,
+    ob int,
+    ntok int,
+) gpu.Job
+    gpu.Job(p: self.swiglu_p, bufs: [x, out], consts: [c, c0, hw, os, ob, ntok * hw], n: ntok * hw)
+
+## `out[t * os + ob + i] = x[t * c + c0 + i]`, `i < w`, for `ntok` tokens (std.gpu.66).
+pub fn DitKernels.cols(
+    self,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    c int,
+    c0 int,
+    w int,
+    os int,
+    ob int,
+    ntok int,
+) gpu.Job
+    gpu.Job(p: self.cols_p, bufs: [x, out], consts: [c, c0, w, os, ob, ntok * w], n: ntok * w)
+
+## `out[t * w + i]` (half precision, rounded to nearest) `= x[t * c + c0 + i]`, `i < w`, for `ntok` tokens (std.gpu.66): keys
+## and values in the layout the flash attention reads.
+pub fn DitKernels.half(self, x gpu.Buffer, out gpu.Buffer, c int, c0 int, w int, ntok int) gpu.Job
+    gpu.Job(p: self.half_p, bufs: [x, out], consts: [c, c0, w, ntok * w], n: ntok * w)
+
+pub DIT_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // std.gpu.66: layer norm of one token (a threadgroup of 256), then * (1 + md[sc + i]) + md[sh + i].
+    kernel void dit_ln_mod(device const float *x [[buffer(0)]], device const float *md [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &c [[buffer(3)]], constant int &epsb [[buffer(4)]], constant int &sc [[buffer(5)]], constant int &sh [[buffer(6)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float red[256];
+        x += long(g) * long(c);
+        out += long(g) * long(c);
+        float s = 0.0f;
+        for (int i = int(t); i < c; i += 256) s += x[i];
+        red[t] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (t < k) red[t] += red[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float mean = red[0] / float(c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float v = 0.0f;
+        for (int i = int(t); i < c; i += 256) \{ float d = x[i] - mean; v += d * d; }
+        red[t] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (t < k) red[t] += red[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float r = 1.0f / sqrt(red[0] / float(c) + as_type<float>(epsb));
+        for (int i = int(t); i < c; i += 256) out[i] = (x[i] - mean) * r * (1.0f + md[sc + i]) + md[sh + i];
+    }
+
+    // std.gpu.66: one head of one token (a threadgroup of hd / 2, a pair a thread): RMS norm with w, then the rotation of
+    // row p0 + t of the tables; heads of hd at columns c0 + hd h of rows of c, out rows of hd nh.
+    kernel void dit_norm_rope(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *cs [[buffer(2)]],
+        device const float *sn [[buffer(3)]], device float *out [[buffer(4)]], constant int &c [[buffer(5)]], constant int &c0 [[buffer(6)]],
+        constant int &nh [[buffer(7)]], constant int &hd [[buffer(8)]], constant int &epsb [[buffer(9)]], constant int &p0 [[buffer(10)]],
+        uint k [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float red[256];
+        int half_ = hd / 2;
+        int t = int(g) / nh;
+        int h = int(g) % nh;
+        device const float *xp = x + long(t) * long(c) + long(c0 + hd * h);
+        float a = xp[2 * k];
+        float b = xp[2 * k + 1];
+        red[k] = a * a + b * b;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint q = uint(half_) / 2; q > 0; q >>= 1) \{
+            if (k < q) red[k] += red[k + q];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float r = 1.0f / sqrt(red[0] / float(hd) + as_type<float>(epsb));
+        float x0 = (a * r) * w[2 * k];
+        float x1 = (b * r) * w[2 * k + 1];
+        int rt = (p0 + t) * half_ + int(k);
+        float co = cs[rt];
+        float si = sn[rt];
+        device float *op = out + long(t) * long(hd * nh) + long(hd * h + 2 * int(k));
+        op[0] = x0 * co - x1 * si;
+        op[1] = x1 * co + x0 * si;
+    }
+
+    // std.gpu.66: x[i] += md[go + i % c] * y[i].
+    kernel void dit_add_gated(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *md [[buffer(2)]],
+        constant int &c [[buffer(3)]], constant int &go [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        x[i] += md[go + int(i) % c] * y[i];
+    }
+
+    // std.gpu.66: out[t * os + ob + i] = silu(a) * b.
+    kernel void dit_swiglu(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant int &c [[buffer(2)]],
+        constant int &c0 [[buffer(3)]], constant int &hw [[buffer(4)]], constant int &os [[buffer(5)]], constant int &ob [[buffer(6)]],
+        constant int &n [[buffer(7)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int t = int(i) / hw;
+        int j = int(i) % hw;
+        long b = long(t) * long(c) + long(c0 + j);
+        float a = x[b];
+        out[long(t) * long(os) + long(ob + j)] = a / (1.0f + exp(-a)) * x[b + hw];
+    }
+
+    // std.gpu.66: out[t * os + ob + i] = x[t * c + c0 + i].
+    kernel void dit_cols(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant int &c [[buffer(2)]],
+        constant int &c0 [[buffer(3)]], constant int &w [[buffer(4)]], constant int &os [[buffer(5)]], constant int &ob [[buffer(6)]],
+        constant int &n [[buffer(7)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int t = int(i) / w;
+        int j = int(i) % w;
+        out[long(t) * long(os) + long(ob + j)] = x[long(t) * long(c) + long(c0 + j)];
+    }
+
+    // std.gpu.66: out[t * w + i] = half(x[t * c + c0 + i]).
+    kernel void dit_half(device const float *x [[buffer(0)]], device half *out [[buffer(1)]], constant int &c [[buffer(2)]],
+        constant int &c0 [[buffer(3)]], constant int &w [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int t = int(i) / w;
+        int j = int(i) % w;
+        out[i] = half(x[long(t) * long(c) + long(c0 + j)]);
+    }
+"""

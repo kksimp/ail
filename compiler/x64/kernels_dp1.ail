@@ -28,6 +28,7 @@ pub fn is_dp1_kernel(name str) bool
         or name == "rt.vec_q40_dp"
         or name == "rt.vec_q4k_dp"
         or name == "rt.vnni_ok"
+        or name == "rt.cpu_amd"
 
 pub fn gen_dp1_kernel(mut a Asm, name str)
     match name
@@ -43,7 +44,28 @@ pub fn gen_dp1_kernel(mut a Asm, name str)
         "rt.vec_q80_dp" => dp1_q80(mut a)
         "rt.vec_q40_dp" => gen_q40_kernel(mut a, "rt.vec_q40")
         "rt.vec_q4k_dp" => gen_q4k_kernel(mut a, "rt.vec_q4k")
+        "rt.cpu_amd" => dp1_amd(mut a)
         _ => dp1_ok(mut a)
+
+## `rt.cpu_amd() int`: 1 when CPUID leaf 0 names the vendor "AuthenticAMD" (ebx "Auth", edx "enti", ecx "cAMD"), else 0.
+## rbx is callee-saved, so cpuid's use of it is bracketed.
+fn dp1_amd(mut a Asm)
+    no := a.label()
+    a.push(RBX)
+    a.mov_ri(R8, 0)
+    a.mov_ri(RAX, 0)
+    a.cpuid()
+    a.alu_ri("cmp", RBX, 1752462657)
+    a.jcc(CC_NE, no)
+    a.alu_ri("cmp", RDX, 1769238117)
+    a.jcc(CC_NE, no)
+    a.alu_ri("cmp", RCX, 1145913699)
+    a.jcc(CC_NE, no)
+    a.mov_ri(R8, 1)
+    a.bind(no)
+    a.mov_rr(RAX, R8)
+    a.pop(RBX)
+    a.ret()
 
 ## `rt.vnni_ok() int`: 1 when the CPU has AVX-VNNI (CPUID leaf 7, sub-leaf 1, eax bit 4; the leaf and the sub-leaf are checked
 ## to exist first), else 3 when it has AVX512-VNNI on 256-bit vectors (leaf 7 sub-leaf 0: ebx bit 16 AVX512F and bit 31

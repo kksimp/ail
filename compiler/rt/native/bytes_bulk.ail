@@ -58,6 +58,23 @@ fn bytes_bulk_push_words(out List[int], xs List[int])
     d := bytes_conv_room(out, 8 * n)
     copy_list(d, load64(p + 16), 8 * n)
 
+## `out.push_f16s_le(xs)`: the doubles of `xs` as half-precision numbers, 2 bytes an element, each rounded once
+## to nearest, ties to even (`push_f16_le`'s bits); runs of 8 through `vec_f16n`.
+fn bytes_bulk_push_f16s(out List[int], xs List[int])
+    p := list_addr(xs)
+    n := load64(p)
+    if n == 0
+        return
+    d := bytes_conv_room(out, 2 * n)
+    s := load64(p + 16)
+    body := n / 8 * 8
+    if body > 0
+        vec_f16n(s, d, body)
+    for i in body..n
+        h := bytes_conv_f16_pack(load64(s + 8 * i))
+        store8(d + 2 * i, h.bit_and(255))
+        store8(d + 2 * i + 1, h.shr(8))
+
 ## `out.push_f32s_le(xs)`: the singles of the `List[f32]` `xs`, 4 bytes an element (ADR 1592).
 fn bytes_bulk_push_f32s(out List[int], xs List[int])
     p := list_addr(xs)

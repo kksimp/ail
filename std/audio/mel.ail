@@ -1,0 +1,82 @@
+## std.audio.mel: mel scales, mel filter banks and mel spectrograms (spec
+## std.audio.33): librosa's `mel_frequencies` and `filters.mel`, the front
+## end of speech recognizers, audio taggers and vocoders.
+
+use std.audio.fft
+
+## `f` hertz in mels: the Slaney scale (librosa's default, linear below
+## 1 kHz, logarithmic above), or with `htk` `2595 log10(1 + f / 700)`.
+pub fn hz_to_mel(f float, htk bool = false) float
+    if htk
+        return 2595.0 * (1.0 + f / 700.0).log10()
+    if f < 1000.0
+        return f * 3.0 / 200.0
+    15.0 + (f / 1000.0).ln() / (6.4.ln() / 27.0)
+
+## `m` mels in hertz: the inverse of `hz_to_mel`.
+pub fn mel_to_hz(m float, htk bool = false) float
+    if htk
+        return 700.0 * (10.0.pow(m / 2595.0) - 1.0)
+    if m < 15.0
+        return m * 200.0 / 3.0
+    1000.0 * ((m - 15.0) * (6.4.ln() / 27.0)).exp()
+
+## The filter bank of `n_mels` triangles over the `n_fft / 2 + 1` bins of an
+## `n_fft`-point transform at `rate`, row-major `[mel][bin]`: librosa's
+## `filters.mel(sr=rate, n_fft=n_fft, n_mels=n_mels, fmin=fmin, fmax=fmax,
+## htk=htk, norm="slaney" or None)` in double precision. `fmax` 0.0 or less
+## means `rate / 2`. With `slaney` each triangle is scaled by
+## `2 / (its upper edge - its lower edge)` in hertz (equal area).
+pub fn filters(
+    rate int,
+    n_fft int,
+    n_mels int,
+    fmin float = 0.0,
+    fmax float = 0.0,
+    htk bool = false,
+    slaney bool = true,
+) List[float]
+    requires rate > 0 and n_fft > 0 and n_mels > 0
+    nb := n_fft / 2 + 1
+    top := if fmax > 0.0 then fmax else rate.to_float() / 2.0
+    fft_f := [i.to_float() * rate.to_float() / n_fft.to_float() for i in 0..nb]
+    lo := hz_to_mel(fmin, htk: htk)
+    hi := hz_to_mel(top, htk: htk)
+    mel_f := [
+        mel_to_hz(lo + (hi - lo) * i.to_float() / (n_mels + 1).to_float(), htk: htk)
+        for i in 0..n_mels + 2
+    ]
+    mut out := List[float]()
+    out.reserve(n_mels * nb)
+    for i in 0..n_mels
+        enorm := if slaney then 2.0 / (mel_f[i + 2] - mel_f[i]) else 1.0
+        for k in 0..nb
+            lower := (fft_f[k] - mel_f[i]) / (mel_f[i + 1] - mel_f[i])
+            upper := (mel_f[i + 2] - fft_f[k]) / (mel_f[i + 2] - mel_f[i + 1])
+            out.push(0.0.max(lower.min(upper)) * enorm)
+    out
+
+## The mel spectrogram of `s` through `bank` (from `filters`, `n_mels` rows of
+## `s.bins`): frame-major `[frame][mel]`, each the sum over bins of the bank's
+## weight times the bin's magnitude raised to `power` (2.0: `re^2 + im^2`, the
+## power spectrum; 1.0: the magnitude). `s` may be `stft` or, with `power` 1.0
+## only, `stft_mag`.
+pub fn spectrogram(s fft.Stft, bank List[float], n_mels int, power float = 2.0) List[float]
+    requires n_mels > 0 and bank.len() == n_mels * s.bins
+    requires power == 1.0 or not s.im.is_empty()
+    rows := [frame_mels(s, bank, n_mels, power, f) par for f in 0..s.frames]
+    rows.flatten()
+
+fn frame_mels(s fft.Stft, bank List[float], n_mels int, power float, f int) List[float]
+    nb := s.bins
+    mut mag := List[float]()
+    mag.reserve(nb)
+    for k in 0..nb
+        re := s.re[f * nb + k]
+        if s.im.is_empty()
+            mag.push(re)
+        else
+            im := s.im[f * nb + k]
+            p := re * re + im * im
+            mag.push(if power == 2.0 then p elif power == 1.0 then p.sqrt() else p.pow(power / 2.0))
+    [bank[m * nb..(m + 1) * nb].dot(mag) for m in 0..n_mels]

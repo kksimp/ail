@@ -1,0 +1,80 @@
+## std.audio.30-32: the snake, convs (stride, padding, dilation) and transposed convs against plain loops.
+use std.audio.conv
+
+fn vals(n int, seed int) List[float]
+    [((i * seed + 3) % 23).to_float() * 0.0625 - 0.6875 for i in 0..n]
+
+fn rows(n int, seed int) List[f32]
+    [v.to_f32() for v in vals(n, seed)]
+
+fn sn(s conv.Snake, i int, v float) float
+    q := (s.a[i] * v).sin()
+    v + s.ib[i] * q * q
+
+fn pre(s conv.Snake, i int, v float) float
+    if s.a.len() == 0 then v else sn(s, i, v)
+
+## The largest difference from a plain conv (PyTorch's definition, f64).
+fn conv_err(ic int, oc int, k int, st int, pad int, dil int, nt int, s conv.Snake) float
+    w := vals(oc * ic * k, 7)
+    b := vals(oc, 5)
+    x := rows(nt * ic, 11)
+    c := conv.conv1d(w, b, ic, oc, k, st, pad, dil) else unreachable("sizes")
+    y := c.run_snake(x, nt, s) else unreachable("input")
+    n := c.out_len(nt)
+    mut worst := if y.len() == n * oc then 0.0 else 1.0
+    for t in 0..n
+        for o in 0..oc
+            mut acc := b[o]
+            for j in 0..k
+                u := t * st - pad + j * dil
+                if u >= 0 and u < nt
+                    for i in 0..ic
+                        acc += w[(o * ic + i) * k + j] * pre(s, i, x[u * ic + i].to_float())
+            worst = worst.max((y[t * oc + o].to_float() - acc).abs())
+    worst
+
+fn convt_err(ic int, oc int, k int, st int, pad int, nt int) float
+    w := vals(ic * oc * k, 13)
+    b := vals(oc, 3)
+    x := rows(nt * ic, 17)
+    c := conv.conv_transpose1d(w, b, ic, oc, k, st, pad) else unreachable("sizes")
+    y := c.run(x, nt) else unreachable("input")
+    n := c.out_len(nt)
+    mut acc := [0.0 for _ in 0..n * oc]
+    for t in 0..nt
+        for j in 0..k
+            o := t * st + j - pad
+            if o >= 0 and o < n
+                for ch in 0..oc
+                    for i in 0..ic
+                        acc[o * oc + ch] += w[(i * oc + ch) * k + j] * x[t * ic + i].to_float()
+    mut worst := if y.len() == n * oc then 0.0 else 1.0
+    for o in 0..n
+        for ch in 0..oc
+            worst = worst.max((y[o * oc + ch].to_float() - (acc[o * oc + ch] + b[ch])).abs())
+    worst
+
+fn main() ! conv.ConvError
+    s := conv.snake([0.1, -0.2, 0.3], [0.0, 0.5, -0.5], true)
+    print("snake {s.apply([0.5.to_f32(), (-1.0).to_f32(), 2.0.to_f32()])}")
+    mut e := 0.0
+    for i in 0..2001
+        v := (i - 1000).to_float() * 0.0371
+        q := v.sin()
+        e = e.max((conv.sin2(v) - q * q).abs())
+    print("sin2 within 2e-9: {e < 0.000000002}")
+    plain := conv.Snake(a: [], ib: [])
+    print("conv k7 pad3: {conv_err(3, 5, 7, 1, 3, 1, 40, plain) < 0.0001}")
+    print("conv k7 dil 3 snake: {conv_err(3, 4, 7, 1, 9, 3, 50, s) < 0.0001}")
+    print("conv k8 stride 4: {conv_err(3, 6, 8, 4, 2, 1, 37, s) < 0.0001}")
+    print("conv k3 stride 2 dil 2: {conv_err(2, 3, 3, 2, 1, 2, 29, plain) < 0.0001}")
+    print("conv k1: {conv_err(4, 4, 1, 1, 0, 1, 2000, plain) < 0.0001}")
+    print("convT k8 stride 4: {convt_err(4, 6, 8, 4, 2, 9) < 0.0001}")
+    print("convT k3 stride 2: {convt_err(3, 2, 3, 2, 0, 11) < 0.0001}")
+    print("convT k5 stride 1: {convt_err(2, 3, 5, 1, 2, 13) < 0.0001}")
+    wn := conv.weight_norm([2.0, 1.0], [3.0, 4.0, 0.0, 5.0], 2)
+    print("weight_norm {wn}")
+    _ := conv.conv1d([1.0], [], 2, 1, 1, 1, 0, 1) else err
+        print("bad weight: {err}")
+        return
