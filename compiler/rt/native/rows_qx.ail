@@ -283,9 +283,13 @@ fn rows_qx_one(
 )
     quads := (r1 - r0) / 4
     rb := bq_stride(kind) * nb
-    mut blk := rows_scratch(128)
+    a2 := rows4_a2()
+    # Q4_1 and Q5_1 on AVX2 (`vec_rows4q8_q41a`, `_q51a`): each block's `K * sum(x)` (`K` 15 or 31) in four doublewords
+    # from byte 128 of `blk` (the kernel makes them, `q41_xsums`), so it takes `v = 2 * sum(q * x) - K * sum(x)` with the weights unsigned.
+    tb := if a2 and (kind == 13 or kind == 14) then 16 * nb else 0
+    mut blk := rows_scratch(128 + tb)
     if blk == 0
-        blk = alloc_raw(128, KIND_ATOMIC)
+        blk = alloc_raw(128 + tb, KIND_ATOMIC)
     yq := list_addr(ys)
     store64(blk, str_addr(w) + 16 + wo + r0 * rb)
     store64(blk + 8, str_addr(xt) + 16)
@@ -295,7 +299,8 @@ fn rows_qx_one(
     store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
     store64(blk + 56, rb)
     store64(blk + 72, load64(list_addr(cx) + 16))
-    a2 := rows4_a2()
+    if tb > 0
+        store64(blk + 80, blk + 128)
     if kind == 13 and a2
         vec_rows4q8_q41a(blk)
     elif kind == 13
