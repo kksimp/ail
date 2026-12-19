@@ -261,6 +261,39 @@ is 0.0). `shift(x, channels, rate, semitones)` keeps the length: `stretch` by
 each read from its place scaled to the stretched length, divided by the sum of
 the windows (at least 1e-3).
 
+## Network layers
+
+The 1-D layers of audio networks (the Oobleck VAE of the music model, DAC,
+BigVGAN, Demucs), written in AIL over time-major rows of `f32`: row `t` of a
+signal with `c` channels is `x[t * c..(t + 1) * c]`. Each conv is one product of
+`scores32_f32` (type.bytes.77): the weights are the heads and the keys are input
+rows side by side, read in place.
+
+**std.audio.30** — `use std.audio.conv`. `snake(alpha, beta, log_scale)` is the
+snake activation `x + ib * sin(a x)^2` per channel, with `a = exp(alpha)` and
+`ib = 1 / (exp(beta) + 1e-9)` when `log_scale`, else `a = alpha` and
+`ib = 1 / (beta + 1e-9)`. `Snake.apply(x)` computes each value in `float` and
+rounds it to `f32`; `sin2(x)` is the `sin(x)^2` it uses, within 2e-9 of the exact
+value (x less the nearest multiple of pi, then the Taylor sine to degree 13).
+
+**std.audio.31** — `conv1d(weight, bias, ic, oc, k, stride, pad, dil)` makes a
+`Conv1d` from PyTorch's `[oc, ic, k]` weight layout and `oc` biases (or none);
+sizes that do not fit fail with `ConvError`. `out_len(nt)` is
+`(nt + 2 pad - dil (k - 1) - 1) / stride + 1` (at least 0). `run(x, nt)` is
+PyTorch's `conv1d` over `nt` rows of `ic` channels, zeros outside the rows: each
+output is a sum of f32 products of the weights and inputs rounded to `f32`
+(the order of the sum is not specified), plus the bias, rounded to `f32`.
+`run_snake(x, nt, s)` applies the snake `s` to each input value first (no snake
+when `s` has no channels). `weight_norm(g, v, rows)` is PyTorch's weight norm
+over dimension 0 in `float`: row `i` of `v` scaled to length `g[i]`.
+
+**std.audio.32** — `conv_transpose1d(weight, bias, ic, oc, k, stride, pad)` makes
+a `ConvT1d` from PyTorch's `[ic, oc, k]` layout (no output padding, no
+dilation). `out_len(nt)` is `(nt - 1) stride - 2 pad + k`; `run` and
+`run_snake` are PyTorch's `conv_transpose1d` with the sums and roundings of
+std.audio.31. Inside, output `o` is phase `(o + pad) % stride` of input row
+`(o + pad) / stride`, so the layer is `stride` plain convs of `ceil(k / stride)` taps.
+
 ## Rejected alternatives
 
 - Callbacks from the audio thread into AIL: break `ffi.decl.3` and risk GC pauses in real time.
@@ -274,6 +307,11 @@ the windows (at least 1e-3).
 - A `WavFormat` struct with free bit depth and tag: four kinds cover every file the app and the stores use (ADR 1623).
 - libFLAC's Tukey(0.5) window for FLAC LPC: 3 to 10% larger files than Welch on lowpassed music (ADR 1623).
 - Planning all four stereo modes per frame: 0.2% smaller, twice the work (ADR 1623).
+- Layers on `Tensor[f32]` with im2col and `matmul`: the copy of every window costs
+  `k` times the input and `matmul` reaches about half the dot-product kernel's speed;
+  keys read in place need no copy.
+- Half-precision im2col (ggml's conv): about 25 dB on the music VAE's encoder
+  against single precision; std.audio.conv stays above 100 dB.
 - An MP3 encoder by porting LAME: LGPL, not Apache-compatible (ADR 1628).
 - A LAME tag naming LAME or Lavc so FFmpeg trims the delay: it would claim another encoder made the file (ADR 1628).
 - Stopping the MP3 outer loop once every band is under its allowed noise: 1 to 4 dB worse noise-to-mask than lowering the worst band further (ADR 1628).
@@ -480,6 +518,19 @@ fn main()
     print(audio.frames(down))
     f0 := pitch.yin(t.samples, 1, 44100)
     print("{f0[50]:.0} Hz")
+```
+
+```ail rules=std.audio.30,std.audio.31,std.audio.32
+use std.audio.conv
+fn main() !
+    s := conv.snake([0.0, 0.0], [0.0, 0.0], true)
+    print(s.apply([0.5.to_f32(), 1.0.to_f32()]))    # x + sin(x)^2
+    w := conv.weight_norm([1.0, 1.0], [3.0, 4.0, 0.0, 2.0], 2)
+    c := conv.conv1d(w, [0.0], 2, 1, 2, 1, 0, 1)? "weights"
+    x := [1.0.to_f32(), 0.0.to_f32(), 0.0.to_f32(), 1.0.to_f32()]
+    print(c.run(x, 2)? "input")                       # [1.6]: 0.6 * 1 + 1 * 1
+    up := conv.conv_transpose1d([1.0, 2.0], [], 1, 1, 2, 2, 0)? "weights"
+    print(up.run([1.0.to_f32(), 3.0.to_f32()], 2)? "input")   # [1.0, 2.0, 3.0, 6.0]
 ```
 
 ## Open
