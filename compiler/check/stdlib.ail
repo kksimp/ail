@@ -75,6 +75,7 @@ STD_FUNCTIONS := [
         "fd_close",
         "write_bytes",
         "write_text",
+        "write_atomic",
     ],
     [
         "hash",
@@ -202,8 +203,11 @@ STD_FUNCTIONS := [
     ],
     [
         "proc",
+        "alive",
         "drop_privileges",
         "kill",
+        "kill_pid",
+        "memory",
         "options",
         "pid",
         "run",
@@ -213,6 +217,7 @@ STD_FUNCTIONS := [
         "start",
         "start_detached",
         "start_with",
+        "terminate",
         "wait",
         "which",
     ],
@@ -404,7 +409,7 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [Ty.ListOf(Ty.Int)], ret: self.tensor_ty(Ty.Unknown))
     if key == "fs.read_text"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", text))
-    if key == "fs.write_text" or key == "fs.append_text"
+    if key == "fs.write_text" or key == "fs.append_text" or key == "fs.write_atomic"
         return StdSig(params: [text, text], ret: self.fails_with("fs.IoError", Ty.Unit))
     if key == "fs.read_bytes"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Bytes))
@@ -439,7 +444,7 @@ fn Checker.std_signature(self, module str, f str) StdSig
     # std.fs.42 (ADR 1331): a paging hint on a view, no result.
     if key == "fs.will_need"
         return StdSig(params: [Ty.Bytes, Ty.Int, Ty.Int], ret: Ty.Unit)
-    # std.fs.57: pages a range of a view in now; the bytes it covered.
+    # std.fs.58: pages a range of a view in now; the bytes it covered.
     if key == "fs.prefault"
         return StdSig(params: [Ty.Bytes, Ty.Int, Ty.Int], ret: Ty.Int)
     # std.fs.44 (ADR 1331): releases a view.
@@ -668,6 +673,11 @@ fn Checker.std_signature(self, module str, f str) StdSig
     # std.proc.15 (ADR 1213): the program's own process id.
     if key == "proc.pid"
         return StdSig(params: [], ret: Ty.Int)
+    # std.proc.18-21 (ADR 1632): another process by its id.
+    if key == "proc.terminate" or key == "proc.kill_pid" or key == "proc.alive"
+        return StdSig(params: [Ty.Int], ret: Ty.Bool)
+    if key == "proc.memory"
+        return StdSig(params: [Ty.Int], ret: Ty.Opt(Ty.Int))
     if ["net.get", "net.get_bytes"].contains(key)
         return StdSig(params: [text], ret: self.fails_with(
             "net.NetError",

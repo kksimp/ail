@@ -4,8 +4,8 @@ Chapter key: `std`
 
 > **Status:** Draft (ADR 0949). Part 1 (clips,
 > mixing, WAV) is written in AIL in `std/audio/audio.ail` and tested by
-> `tests/cases/std_audio.ail`; the file writers are `std/audio/wav.ail` and
-> `std/audio/flac.ail` (tests `std_audio_wav`, `std_audio_flac_encode`). Part 2 (devices) is built for macOS.
+> `tests/cases/std_audio.ail`; the file writers are `std/audio/wav.ail`,
+> `std/audio/flac.ail` and `std/audio/mp3.ail` (tests `std_audio_wav`, `std_audio_flac_encode`, `std_audio_mp3`). Part 2 (devices) is built for macOS.
 
 **std.audio.1** — `use std.audio` imports a standard module written in AIL.
 A `Clip` has `rate` (Hz), `channels` and `samples`: interleaved floats in
@@ -76,6 +76,35 @@ residuals are Rice coded in up to 2^8 partitions (parameter by the sum
 estimate). A stereo frame is left/right, left/side, side/right or mid/side,
 picked by the order-2 residual sums as FFmpeg picks it. Frames are encoded
 on all cores; the output does not depend on the number of cores. *(ADR 1623)*
+
+**std.audio.27** — `use std.audio.mp3`. `encode(c Clip, kbps int) bytes ! AudioError`
+writes an MPEG-1 Layer III file at a constant `kbps` of 32, 40, 48, 56, 64,
+80, 96, 112, 128, 160, 192, 224, 256 or 320, from a mono or stereo clip at
+32, 44.1 or 48 kHz; any other rate, channel count or bit rate is an
+`AudioError` (resample first). Stereo is joint stereo: each frame is
+left/right or mid/side, whichever needs fewer bits for the same allowed
+noise. Lines above a cutoff that rises with the bit rate (11 kHz at 64k
+stereo, 20.1 kHz at 320k) are not coded. *(ADR 1628)*
+
+**std.audio.28** — The file is an ID3v2.3 tag holding one `COMM` frame
+`iTunSMPB` (priming samples, padding samples and the clip's frame count, as
+iTunes writes them), then an `Info` frame (a Xing header: frame count, file
+bytes, a 100-entry seek table), then the audio frames. A decoder outputs
+1057 samples of delay before the clip (528 in the encoder, 529 in the
+decoder's filterbank) and pads the end to whole frames of 1152; players
+that read `iTunSMPB` trim both. *(ADR 1628)*
+
+**std.audio.29** — The encoder: the standard's polyphase filterbank and MDCT
+with long, start, short and stop blocks (short on an attack, a 12x jump in
+the energy of a 96-sample piece); a masking model per scalefactor band
+(Bark spreading, tonality from spectral peaks, the threshold of hearing);
+an outer loop that raises the scalefactors of bands whose noise passes the
+allowed noise, and once none passes, of the bands within 3 dB of the worst,
+while the inner loop finds the global gain that fits the granule's bits;
+the bits of a frame shared by perceptual entropy and the leftover by coded
+lines, with a bit reservoir of up to 511 bytes. Everything but the bit
+budgets and the frame layout runs on all cores; the output does not depend
+on the number of cores. *(ADR 1628)*
 
 ## Devices
 
@@ -159,8 +188,8 @@ channels; every module is imported with `use`.
 length `n >= 1`, with NumPy's sign and scale (forward `sum x[j] e^(-2 pi i jk/n)`,
 the inverse divided by `n`). A `Spectrum` holds `re` and `im`. `plan(n)` makes
 a `Plan` once per length; `forward(p, mut s)` and `inverse(p, mut s)` transform in
-place. Lengths whose prime factors are 2, 3, 5, 7, 11 and 13 run a mixed-radix
-Stockham transform; any other length runs Bluestein's algorithm on a power of two.
+place. Lengths whose prime factors are all 61 or less run a mixed-radix Stockham
+transform; any other length runs Bluestein's algorithm on a power of two.
 
 **std.audio.17** — `rfft(x, n) Spectrum` is NumPy's `rfft(x, n)`: `x` cut or
 padded with zeros to `n`, `n / 2 + 1` bins. `irfft(s, n) List[float]` is NumPy's
@@ -241,6 +270,9 @@ the windows (at least 1e-3).
 - A `WavFormat` struct with free bit depth and tag: four kinds cover every file the app and the stores use (ADR 1623).
 - libFLAC's Tukey(0.5) window for FLAC LPC: 3 to 10% larger files than Welch on lowpassed music (ADR 1623).
 - Planning all four stereo modes per frame: 0.2% smaller, twice the work (ADR 1623).
+- An MP3 encoder by porting LAME: LGPL, not Apache-compatible (ADR 1628).
+- A LAME tag naming LAME or Lavc so FFmpeg trims the delay: it would claim another encoder made the file (ADR 1628).
+- Stopping the MP3 outer loop once every band is under its allowed noise: 1 to 4 dB worse noise-to-mask than lowering the worst band further (ADR 1628).
 
 ## Examples
 
@@ -344,6 +376,21 @@ fn main() !
     print(bad.len())
 ```
 
+```ail rules=std.audio.27,std.audio.28,std.audio.29
+use std.audio
+use std.audio.mp3
+
+fn main() !
+    t := audio.tone(440.0, 500, 44100, 0.5)
+    f := mp3.encode(t, 192)?
+    print(f[0..3].text())
+    print(f.len() < audio.frames(t) * 2)
+    bad := mp3.encode(t, 100) else err
+        print("error: {err}")
+        return
+    print(bad.len())
+```
+
 ```ail norun rules=std.audio.12
 use std.audio
 use std.audio.device
@@ -433,5 +480,5 @@ fn main()
 
 ## Open
 
-Vorbis and MP3 decoders (FLAC is done, ADR 0974); the MP3 encoder (next); spatial audio; f32 sample storage for tokens and speed
+Vorbis and MP3 decoders (FLAC is done, ADR 0974); MPEG-2 (22.05 kHz and below) and variable bit rate MP3; spatial audio; f32 sample storage for tokens and speed
 once `List[f32]` is native-fast.

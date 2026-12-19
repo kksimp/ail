@@ -4,7 +4,7 @@
 - **Date:** 2026-12-19
 - **Decided by:** AI (delegated, ADR 0076); number to be given by the integrator
 - **Topic:** 17 — Standard library; files
-- **Spec rules:** `std.fs.57` ([17-std.md](../spec/17-std.md))
+- **Spec rules:** `std.fs.58` ([17-std.md](../spec/17-std.md))
 
 ## Context
 
@@ -18,7 +18,7 @@ Linux has a primitive for it that a loop in a program can't reach.
 
 ## Decision
 
-`fs.prefault(view bytes, at int, n int) int` (`std.fs.57`, experimental) pages in the range before it returns and
+`fs.prefault(view bytes, at int, n int) int` (`std.fs.58`, experimental) pages in the range before it returns and
 answers the bytes the range covers. Linux: `madvise(MADV_POPULATE_READ)` over the pages (one call; the kernel
 reads ahead). Where that fails (kernels before 5.14), macOS and Windows: one byte of each page in order. The range
 is clipped as in `std.fs.42`. The caller chooses `n`, so a program caps it at the memory it can spare (ail-llm:
