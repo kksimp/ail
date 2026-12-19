@@ -92,10 +92,13 @@ TB_LCUR := 28
 TB_LEND := 29
 TB_LDIRTY := 30
 ## Pages a thread takes for large blocks under one lock, and the most pages a block
-## cut from the run has (4 pages: a list of about 8,400 numbers). Each thread holds at
-## most `LR_PAGES` pages (543 KB) not handed out; a collection takes them back.
-LR_PAGES := 32
-LR_MAXP := 4
+## cut from the run has (6 pages: a list of about 12,700 numbers, so a model's
+## per-token rows of 4,000 to 12,000 numbers fit). Each thread holds at most
+## `LR_PAGES` pages (271 KB) not handed out; a collection takes them back.
+LR_PAGES := 16
+LR_MAXP := 6
+## The most pages one refill of a mid class with few blocks a page takes.
+MP_MAXP := 4
 ## A thread's allocation cache: words laid out as the state block's
 ## `H_HEADS`, `H_BUMP`, `H_BEND`, `H_DIRTY` (and
 ## `H_MARKS` for its mark stack), so the fast path reads either one. 24 cache
@@ -105,7 +108,7 @@ TB_SIZE := 2048
 ## cache at a time.
 TB_TAKE := 4096
 ## The same for a class of more than 256 bytes: a refill takes the lock once for more blocks.
-TB_TAKE_MID := 65536
+TB_TAKE_MID := 32768
 ## The fewest blocks of a class above 256 bytes a refill from the free list takes.
 TB_TAKE_MIN := 4
 
@@ -247,17 +250,16 @@ fn class_size(idx int) int
     base + (j + 1) * (base / 4)
 
 ## Pages in one span of mid-size class `idx`: the blocks per span waste under
-## 4% of it (33 of 10240 in 20 pages, 16 of 12288 in 12, 33 of 14336 in 28, 16 of
-## 16944 in 16). A thread's refill takes a whole span: spans of 3 to 7 pages gave it
-## 4 or 5 blocks a lock (#2727).
+## 4% of it (8 of 10240 in 5 pages, 4 of 12288 in 3, 8 of 14336 in 7, 4 of 16944
+## in 4).
 fn mid_pages(idx int) int
     if idx == 37
-        return 20
+        return 5
     if idx == 38
-        return 12
+        return 3
     if idx == LEAF
-        return 16
-    28
+        return 4
+    7
 
 fn class_of(need int) int
     if need <= 256
@@ -959,7 +961,7 @@ fn tb_refill(m int, s int, idx int, csz int)
         # chained into the cache's free list as a sweep chains free blocks (header 0,
         # next in the second word). One page a refill took the lock for every second
         # block of a 7 KB class.
-        np := ((fl_want(csz) + per - 1) / per).min(LR_MAXP * 2)
+        np := ((fl_want(csz) + per - 1) / per).min(MP_MAXP)
         p := heap_pages(np, 0)
         f0 := (p - hs(H_BASE)) / PAGE
         mut head := 0
