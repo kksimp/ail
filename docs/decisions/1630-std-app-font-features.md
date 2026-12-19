@@ -1,8 +1,8 @@
-# 1599. `std.app` OpenType features on a text run
+# 1630. `std.app` OpenType features on a text run
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
-- **Decided by:** AI (delegated, ADR 0076); number provisional, to be confirmed by the integrator
+- **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 17 — Standard library; GUI
 - **Spec rules:** `std.app.43` ([std-app.md](../spec/std-app.md))
 - **Amends:** [ADR 1440](1440-std-app-font-weight-variations-presented.md)

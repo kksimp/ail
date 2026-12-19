@@ -327,14 +327,14 @@ op draws nothing. Where two `Cursor` rectangles overlap, the later op wins;
 outside every one the pointer is the arrow. The host updates the pointer when
 it moves and when a new `view` line changes the ops under it, with no event
 to the program. `outline` prints `cursor X,Y WxH SHAPE`. A host that does not
-know the op skips it (std.app.19). *(ADR 1598, provisional)*
+know the op skips it (std.app.19). *(ADR 1629)*
 
 **std.app.42** — `Op.Tip(x, y, w, h, text)` gives a rectangle of the canvas a
 tooltip: when the pointer rests there the host shows `text` the way it shows
 its own controls' tooltips, and hides it when the pointer leaves the
 rectangle. The op draws nothing; where two `Tip` rectangles overlap, the later
 op wins. `outline` prints `tip X,Y WxH "TEXT"`. A host that does not know the
-op skips it (std.app.19). *(ADR 1598, provisional)*
+op skips it (std.app.19). *(ADR 1629)*
 
 **std.app.43** — `Op.StrFeatures(x, y, text, font, size, fg, italic,
 underline, spacing, weight, variations, features)` is `StrStyled` with
@@ -350,7 +350,7 @@ face's default features. The Linux host passes the text to Pango
 (`pango_attr_font_features_new`), the macOS host sets Core Text feature
 settings by tag; the Windows host (GDI+) has no OpenType features and ignores
 it. `outline` prints the `StrStyled` line followed by `features "TEXT"`.
-*(ADR 1599, provisional)*
+*(ADR 1630)*
 
 **std.app.44** — `Op.Caret(x, y, h)` says where the canvas's text caret is: a
 caret `h` points high with its top at `(x, y)`. It draws nothing; it makes the
@@ -370,7 +370,7 @@ composed and not yet committed the host sends `compose` (the canvas's `id`,
 caret, usually underlined. A host whose input methods draw the composition
 themselves (Windows) sends no `compose`. A canvas with no `Caret` gets its keys
 as before, so games keep key repeat and see no input method. `outline` prints
-`caret X,Y hH`. *(ADR 1600, provisional)*
+`caret X,Y hH`. *(ADR 1631)*
 
 ## Examples
 

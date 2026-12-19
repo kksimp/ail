@@ -1,8 +1,8 @@
-# 1598. `std.app` pointer shapes and tooltips over canvas regions
+# 1629. `std.app` pointer shapes and tooltips over canvas regions
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
-- **Decided by:** AI (delegated, ADR 0076); number provisional, to be confirmed by the integrator
+- **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 17 — Standard library; GUI
 - **Spec rules:** `std.app.41`, `std.app.42` ([std-app.md](../spec/std-app.md))
 - **Amends:** [ADR 0838](0838-std-app-native-windows.md)

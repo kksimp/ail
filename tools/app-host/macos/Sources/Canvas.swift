@@ -401,7 +401,7 @@ final class CanvasView: NSView {
             Outbox.shared.send("paste", ["id": canvasId, "text": s])
             return
         }
-        // std.app.44 (ADR 1600): a text field's keys go through the input methods, which call
+        // std.app.44 (ADR 1631): a text field's keys go through the input methods, which call
         // insertText, setMarkedText or doCommand below. Command shortcuts and other canvases keep the old path.
         if caret != nil && !e.modifierFlags.contains(.command) {
             keyEvent = e
@@ -529,7 +529,7 @@ final class CanvasView: NSView {
     }
 }
 
-// std.app.44 (ADR 1600): the canvas as a text input client, so input methods, dead keys, press-and-hold
+// std.app.44 (ADR 1631): the canvas as a text input client, so input methods, dead keys, press-and-hold
 // accents, the emoji picker and dictation reach a drawn text field. Committed text becomes `key` events,
 // composed text `compose` events; the candidate windows sit by the Caret op.
 extension CanvasView: NSTextInputClient {
@@ -590,7 +590,7 @@ extension CanvasView: NSTextInputClient {
     func characterIndex(for point: NSPoint) -> Int { NSNotFound }
 }
 
-// std.app.41-42 (ADR 1598): pointer shapes and tooltips over rectangles of the canvas.
+// std.app.41-42 (ADR 1629): pointer shapes and tooltips over rectangles of the canvas.
 extension CanvasView: NSViewToolTipOwner {
     /// Reads the `Cursor` and `Tip` ops after a new view; tool tip rects are set again only when they changed,
     /// so a tooltip that is showing stays while the program redraws.

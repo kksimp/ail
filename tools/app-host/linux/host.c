@@ -931,7 +931,7 @@ static void mods(Ev *e, guint state) {
 
 static const char *cid(GtkWidget *w) { return g_object_get_data(G_OBJECT(w), "ail-id"); }
 
-/* std.app.41-42 (ADR 1598): the last op of kind `k` (O_CURSOR or O_TIP) of the canvas `w` shows whose
+/* std.app.41-42 (ADR 1629): the last op of kind `k` (O_CURSOR or O_TIP) of the canvas `w` shows whose
    rectangle holds (x, y), or NULL. */
 static const Op *region_at(GtkWidget *w, OpKind k, double x, double y) {
     const Node *n = g_object_get_data(G_OBJECT(w), "ail-node");
@@ -971,7 +971,7 @@ static void cursor_recheck(GtkWidget *w) {
     if (x >= 0 && y >= 0 && x < gtk_widget_get_allocated_width(w) && y < gtk_widget_get_allocated_height(w)) cursor_at(w, x, y);
 }
 
-/* std.app.44 (ADR 1600): the canvas's Caret op, or NULL when it is not a text field. */
+/* std.app.44 (ADR 1631): the canvas's Caret op, or NULL when it is not a text field. */
 static const Op *caret_of(GtkWidget *w) {
     const Node *n = g_object_get_data(G_OBJECT(w), "ail-node");
     const Op *hit = NULL;

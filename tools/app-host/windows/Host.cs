@@ -1196,7 +1196,7 @@ class CanvasView : Control
         Outbox.Send("move", "id", CanvasId, "x", p.X / Dpi.Scale, "y", p.Y / Dpi.Scale);
     }
 
-    // std.app.41-42 (ADR 1598): the pointer's shape and the tooltip of the last Cursor and Tip ops under it.
+    // std.app.41-42 (ADR 1629): the pointer's shape and the tooltip of the last Cursor and Tip ops under it.
     ToolTip tips;
     string tipShown;
 
@@ -1375,7 +1375,7 @@ class CanvasView : Control
         Outbox.Send("key", ModArgs("id", CanvasId, "text", text, "repeat", lastRepeat, "code", lastCode));
     }
 
-    // std.app.44 (ADR 1600): the input method's composition window opens at the canvas's Caret op. Windows
+    // std.app.44 (ADR 1631): the input method's composition window opens at the canvas's Caret op. Windows
     // input methods draw the composition themselves and commit through WM_CHAR, so no `compose` is sent.
     [DllImport("imm32.dll")] static extern IntPtr ImmGetContext(IntPtr hWnd);
     [DllImport("imm32.dll")] static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hIMC);
