@@ -101,6 +101,9 @@ fn rows4q8_kernel(mut a Asm, vnni bool, kind int)
         a.vpbroadcastq(10, 10)
     if kind != 1
         q8x_consts(mut a, kind)
+    if not vnni and kind != 1
+        # 1 in every word (`q8r_block`'s sign trick).
+        qmoe_splat(mut a, 10, 281479271743489)
     # IQ4_XS without VNNI (`xs2`): the four rows' scales made once a super-block into a table on the stack (`q8r_ls_table`).
     xs2 := kind == 12 and not vnni
     if xs2
@@ -254,11 +257,9 @@ fn q8r_halves(mut a Asm, dst int)
 ## The four rows' halves at byte `o` of their blocks, as `q8r_halves`.
 fn q8r_halves_at(mut a Asm, dst int, o int)
     a.movzx16_rm(RAX, q4r_row(0, o))
-    for r in 1..4
-        a.movzx16_rm(RDX, q4r_row(r, o))
-        a.shift_ri("shl", RDX, 16 * r)
-        a.alu_rr("or", RAX, RDX)
     a.vmovq_xr(dst, RAX)
+    for r in 1..4
+        a.q8r_pinsrw(dst, q4r_row(r, o), r)
     a.q8r_cvtph2ps(dst, dst)
     a.vcvtps2pd(dst, dst)
 
@@ -317,6 +318,17 @@ fn q8r_block(mut a Asm, vnni bool, kind int, k int)
                 a.vpxor(1, 14, 14, 10)
             a.vmovdqa_rr(1, r, 12)
             a.vpdpbusd(1, r, 14, 13)
+    elif kind != 1
+        # The weights (at most 127 in size; Q8_0's -128 is not, so it keeps words) take the activations' signs
+        # (`vpsignb`) and meet their sizes (`vpabsb`; -128 is 128) by `vpmaddubsw` (at most 2 * 128 * 127 a word: no
+        # saturation), then `vpmaddwd` by 1 (ymm10): the same exact sums as the words.
+        a.vmovdqu_rm(1, 13, at(RCX, 32 * k))
+        a.vpabsb_r(1, 12, 13)
+        for r in 0..4
+            q8x_weights(mut a, kind, r, qs)
+            a.vpsignb(1, 14, 14, 13)
+            a.vpmaddubsw(1, 14, 12, 14)
+            a.vpmaddwd(1, r, 14, 10)
     else
         # The activations as words: the even bytes (`vpsllw` 8, `vpsraw` 8) and the odd ones (`vpsraw` 8).
         a.vmovdqu_rm(1, 13, at(RCX, 32 * k))
