@@ -1,0 +1,73 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+
+## The memory limit of `RunOptions` (std.proc.22, ADR 1637): while the program waits for
+## a child or reads its output, the child's memory (`proc_mem_of`) is read every
+## `MW_STEP` milliseconds; past the limit the child is asked to end (`SIGTERM`), and
+## ended at once `MW_GRACE` milliseconds later if it still runs. A watch is four words:
+## the limit in bytes (-1 for none), when to read next, when the child was asked to end
+## (0 before), and whether it has been ended at once.
+
+MW_STEP := 250
+MW_GRACE := 5000
+
+## Fill the watch at `w` from `opts` (a `proc.RunOptions` or 0).
+fn mw_init(w int, opts int)
+    store64(w, -1)
+    store64(w + 8, 0)
+    store64(w + 16, 0)
+    store64(w + 24, 0)
+    if opts == 0
+        return
+    v := load64(opts + PO_MEM)
+    if v == 0
+        return
+    lim := unbox(v)
+    if lim <= 0
+        os_usage_trap("std.proc.22", str_cat(
+            str_cat("a memory limit of ", fmt_int(lim)),
+            " bytes; give a positive number",
+        ))
+    store64(w, lim)
+
+## Whether the child `id` (a process id; a handle on Windows) has gone past its limit;
+## reads its memory when it is time, and sends the signals.
+fn mw_check(w int, id int) bool
+    lim := load64(w)
+    if lim < 0
+        return false
+    now := time_now_ms()
+    asked := load64(w + 16)
+    if asked != 0
+        if load64(w + 24) == 0 and now >= asked + MW_GRACE
+            store64(w + 24, 1)
+            proc_kill9(id)
+        return true
+    if now < load64(w + 8)
+        return false
+    store64(w + 8, now + MW_STEP)
+    if proc_mem_of(id) <= lim
+        return false
+    store64(w + 16, now)
+    if target() == 3
+        win_kill(id)
+    else
+        syscall(os_pick(62, 129, 37), id, 15, 0, 0, 0, 0)
+    true
+
+## Whether the watch stopped its child.
+fn mw_over(w int) bool
+    load64(w) >= 0 and load64(w + 16) != 0
+
+## `proc_wait` that keeps reading the child's memory while it waits (Linux, macOS).
+fn mw_wait(w int, pid int, st int, deadline int) int
+    if load64(w) < 0
+        return proc_wait(pid, st, deadline)
+    while true
+        mw_check(w, pid)
+        step := time_now_ms() + MW_STEP
+        until := if deadline >= 0 and deadline < step then deadline else step
+        s := proc_wait(pid, st, until)
+        if s >= 0 or (deadline >= 0 and time_now_ms() >= deadline)
+            return s
+    -1
