@@ -1656,6 +1656,27 @@ fn par_win_note(grp int)
         if took <= WIN_SHORT_MS + WIN_TICK_MS then load64(p + P_WSHORT) + 1 else 0,
     )
 
+## Pool threads above which `lock` looks longer before it sleeps (`lock_spin_wide`).
+LOCK_WIDE_MIN := 4
+## The further looks, each after a spin-wait hint.
+LOCK_LOOKS_WIDE := 16384
+
+## `lock`'s further looks at a held lock `a` when the pool runs more than `LOCK_WIDE_MIN`
+## threads: 0 once taken, else the lock is held. Sleeping costs a system call here and
+## one in `unlock`, and under a hypervisor a wake-up between cores too: on a 12-core
+## guest (WSL2, Ryzen 9 5900X) looking longer halved the time the allocation lock was
+## held. With four threads or fewer a long look would only take a core from the holder.
+fn lock_spin_wide(a int) int
+    if load64(global(MULTI)) == 0 or task_threads() <= LOCK_WIDE_MIN
+        return 1
+    mut looks := 0
+    while looks < LOCK_LOOKS_WIDE
+        looks += 1
+        cpu_pause()
+        if atomic_load(a) == 0 and atomic_cas(a, 0, 1) == 0
+            return 0
+    1
+
 ## `task.threads()` (conc.par.18, ADR 1018): the pool's cap now, `AIL_THREADS`
 ## or the cores at the start, then what `set_threads` last set.
 fn task_threads() int
