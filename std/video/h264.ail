@@ -2284,6 +2284,33 @@ fn Slice.clear_coded(mut self, m int)
 
 ## Tries the macroblock as P_Skip or P_L0_16x16; writes it and returns true, or returns
 ## false to leave it to intra coding.
+## True when the residual against self.pred surely codes: some 4x4 block's DC (the sum of its
+## differences) quantises to a nonzero level, so a skip needs no trial coding.
+fn Slice.dc_sure(self, x int, gy int) bool
+    qp := self.qp
+    bits := 15 + qp / 6
+    f := (1 << bits) / 6
+    mf := QUANT_MF[(qp % 6) * 3]
+    w := self.w
+    for r in 0..16
+        bx := (r % 4) * 4
+        by := (r / 4) * 4
+        mut sum := 0
+        for y in 0..4
+            so := (gy + by + y) * w + x + bx
+            po := (by + y) * 16 + bx
+            sum += self.src_y[so].to_int() -
+                self.pred[po]
+                + self.src_y[so + 1].to_int() -
+                self.pred[po + 1]
+                + self.src_y[so + 2].to_int() -
+                self.pred[po + 2]
+                + self.src_y[so + 3].to_int() -
+                self.pred[po + 3]
+        if ((sum.abs() * mf + f) >> bits) != 0
+            return true
+    false
+
 fn Slice.try_inter(mut self, m int, mbx int, ly int) bool
     x := mbx * 16
     gy := (self.r0 + ly) * 16
@@ -2291,6 +2318,7 @@ fn Slice.try_inter(mut self, m int, mbx int, ly int) bool
     self.skip_mv(m, mbx, ly)
     if self.mv_ok(x, gy, self.skx, self.sky)
         self.mc_luma(0, x, gy, self.skx, self.sky, 0, 0, 16, 16, 0)
+    if self.mv_ok(x, gy, self.skx, self.sky) and not self.dc_sure(x, gy)
         self.mc_chroma(0, mbx, gy8, self.skx, self.sky, 0, 0, 16, 16, 0)
         self.mbt[m] = MB_P16
         self.code_inter(m, mbx, ly)
@@ -2495,16 +2523,19 @@ fn Slice.try_b(mut self, m int, mbx int, ly int) bool
     self.direct(m, mbx, ly)
     dok := self.direct_ok(x, gy)
     mut dcost := 1 << 40
+    mut dcoded := false
     if dok
         self.direct_pred(mbx, ly)
-        self.mbt[m] = MB_BDIRECT
-        self.set_direct_motion(m)
-        self.code_inter(m, mbx, ly)
-        if self.cbp[m] == 0
-            self.mbt[m] = MB_BSKIP
-            self.clear_coded(m)
-            self.cab.bin(24 + self.skip_inc(m, mbx, ly), 1)
-            return true
+        if not self.dc_sure(x, gy)
+            self.mbt[m] = MB_BDIRECT
+            self.set_direct_motion(m)
+            self.code_inter(m, mbx, ly)
+            dcoded = true
+            if self.cbp[m] == 0
+                self.mbt[m] = MB_BSKIP
+                self.clear_coded(m)
+                self.cab.bin(24 + self.skip_inc(m, mbx, ly), 1)
+                return true
         dcost = self.satd_pred(x, gy) + self.lam
     # list 0 and list 1 searches
     self.mvp16(m, mbx, ly, 0)
@@ -2546,9 +2577,13 @@ fn Slice.try_b(mut self, m int, mbx int, ly int) bool
     if best > INTRA_TRY and self.intra_estimate(mbx, ly) < best
         return false
     if kind == 0
-        # the direct macroblock was coded above, and nothing since writes its levels or samples
+        # the direct macroblock was coded above (unless it surely had levels), and nothing since
+        # writes its levels or samples
         self.mbt[m] = MB_BDIRECT
         self.set_direct_motion(m)
+        if not dcoded
+            self.direct_pred(mbx, ly)
+            self.code_inter(m, mbx, ly)
         self.cab.bin(24 + self.skip_inc(m, mbx, ly), 0)
         self.cab.bin(27 + self.btype_inc(m, mbx, ly), 0)
         self.write_tail(m, mbx, ly)
