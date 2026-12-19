@@ -1,0 +1,95 @@
+# type.bytes.99: `attend_f16_t` (`rt.vec_att32` where it is assembled: x86-64 AVX2 and FMA, ARM64 NEON; the definition
+# where `hd` is not a multiple of 16) over a cache with keys by feature and values by position is bit for bit
+# `attend_f16` over the same half-precision numbers in its layout (keys by position, values by feature). 1 to 13 rows,
+# `hd` of 16 to 128 (24 and 40 on the definition), 1 to 90 positions, offsets and strides, soft caps, windows and ALiBi
+# slopes. Keys past the last block's count are NaN in the new layout: they are masked like the scores. The digest of
+# every output's bits is the same on every target.
+
+fn step(x int) int
+    x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+
+fn bits(x float) int
+    mut l := List[u8]()
+    l.push_f64_le(x)
+    bytes.from_list(l).i64_le(0)
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if bits(a[i]) != bits(b[i])
+            return false
+    true
+
+fn put16(mut b List[u8], at int, h int)
+    b[at] = (h & 255).to_u8()
+    b[at + 1] = (h >> 8).to_u8()
+
+fn main()
+    mut x := 97531
+    mut cases := 0
+    mut good := 0
+    mut digest := 0
+    for hd in [16, 32, 64, 128, 24, 40]
+        for trial in 0..6
+            x = step(x)
+            rows := 1 + ((x >> 33) & 65535) % 13
+            grp := 1 + ((x >> 40) & 65535) % 7
+            n0 := 1 + ((x >> 20) & 65535) % 70
+            last := n0 + (rows - 1) / grp
+            nb := (last + 15) / 16
+            # `attend_f16`'s layout: keys by position, values by feature (16 positions a feature).
+            kb := 2 * (((x >> 45) & 65535) % 3)
+            kstep := kb + 2 * hd + 2 * (((x >> 50) & 65535) % 2)
+            vb := 2 * (((x >> 55) & 65535) % 2)
+            # The new layout: keys by feature (`tstep` from a feature to the next), values by position.
+            tb := 2 * (((x >> 47) & 65535) % 2)
+            tstep := 32 + 2 * (((x >> 52) & 65535) % 2)
+            ub := 2 * (((x >> 57) & 65535) % 3)
+            ustep := ub + 2 * hd + 2 * (((x >> 59) & 65535) % 2)
+            mut ks := List[bytes]()
+            mut vs := List[bytes]()
+            mut kt := List[bytes]()
+            mut vt := List[bytes]()
+            for j in 0..nb
+                c := (last - 16 * j).min(16)
+                mut k0 := [0.to_u8() for _i in 0..kb + 16 * kstep]
+                mut v0 := [0.to_u8() for _i in 0..vb + 32 * hd]
+                mut k1 := [0.to_u8() for _i in 0..tb + (hd - 1) * tstep + 32]
+                mut v1 := [0.to_u8() for _i in 0..ub + 16 * ustep]
+                for t in 0..16
+                    for i in 0..hd
+                        x = step(x)
+                        kh := (((x >> 20) & 1) << 15) | ((10 + ((x >> 24) & 65535) % 8) << 10) | ((x >> 40) & 1023)
+                        x = step(x)
+                        vh := (((x >> 20) & 1) << 15) | ((10 + ((x >> 24) & 65535) % 8) << 10) | ((x >> 40) & 1023)
+                        put16(mut k0, kb + t * kstep + 2 * i, kh)
+                        put16(mut v0, vb + 32 * i + 2 * t, vh)
+                        put16(mut k1, tb + i * tstep + 2 * t, if t < c then kh else 32256)
+                        put16(mut v1, ub + t * ustep + 2 * i, vh)
+                ks.push(bytes.from_list(k0))
+                vs.push(bytes.from_list(v0))
+                kt.push(bytes.from_list(k1))
+                vt.push(bytes.from_list(v1))
+            qb := ((x >> 10) & 65535) % 5
+            mut q := List[float]()
+            for _i in 0..qb + rows * hd
+                x = step(x)
+                q.push((((x >> 11) & 4194303) % 2000001 - 1000000).to_float() * 0.0000025)
+            win := if ((x >> 61) & 1) == 0 then 0 else 1 + ((x >> 3) & 65535) % 40
+            scale := 1.0 / hd.to_float().sqrt()
+            cap := if trial % 2 == 1 then 0.75 + 0.5 * trial.to_float() else 0.0
+            alibi := if trial % 3 == 2 then -0.0625 * trial.to_float() else 0.0
+            mut want := [0.5]
+            want.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, kstep, vs, vb, scale, cap, alibi)
+            mut got := [0.5]
+            got.attend_f16_t(q, qb, rows, hd, n0, grp, win, kt, tb, tstep, vt, ub, ustep, scale, cap, alibi)
+            cases += 1
+            if same(got, want)
+                good += 1
+            else
+                print("differs: hd {hd} trial {trial} rows {rows} grp {grp} n0 {n0} win {win}")
+            for v in got
+                digest = (digest * 31 + (bits(v) & 1073741823)) % 1000000007
+    print("{good} of {cases} cases match attend_f16")
+    print("digest {digest}")
