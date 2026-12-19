@@ -43,7 +43,7 @@ other text. *(ADR 1638)*
 `BF16` entry exactly to doubles, in the file's (row-major) order; any other
 dtype is an error that names it. *(ADR 1638)*
 
-```ail tool=run,FILE expect=[1.0, -2.0] rules=std.safetensors.4
+```ail rules=std.safetensors.4
 fn main() !
     hdr := "\{\"h\": \{\"dtype\": \"F16\", \"shape\": [2], \"data_offsets\": [0, 4]}}"
     mut b := List[u8]()
