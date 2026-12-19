@@ -1372,3 +1372,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1629](1629-std-jpeg-encode.md) | `jpeg.encode`: baseline 4:2:0 JPEG with the Annex K tables scaled by quality (std.jpeg.8) *(delegated; number from the integrator)* | Accepted | 2026-12-19 |
 | [1630](1630-std-font-outlines.md) | `std.font`: TrueType outlines, text masks, strokes and painting *(delegated)* | Accepted | 2026-12-19 |
 | [1624](1624-std-h264-mp4-aac-writers.md) | `std.video.h264`, `std.media.mp4`, `std.audio.aac`: H.264 High + AAC-LC MP4 writing in AIL *(delegated)* | Accepted | 2026-12-19 |
+| [1631](1631-rows-fold-in-singles.md) | `rows_q8_0_s`, `rows_q4_0_s`, `rows_q5_0_s`, `rows_mxfp4_s`, `rows_iq4_nl_s`: one plane with the fold in singles, `acc = fma(d, fma(sx, v, cx), acc)`, x86-64 and ARM64 kernels (type.bytes.98) *(delegated; number provisional)* | Accepted | 2026-12-18 |
