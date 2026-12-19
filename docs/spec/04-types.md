@@ -2308,7 +2308,8 @@ and number `i` of either is `d * w`, `d` the half-precision scale of its block a
 negative, else it traps. `out.attend_f16_ml(..)` and `out.attend_q8_0_ml(..)` take the same arguments as `attend_f16` and
 `attend_q8_0` (the ALiBi slope included) and push the same `rows * hd` outputs, then `m` and `l` of each row in turn
 (`2 * rows` numbers, each an `f32` widened exactly), so a caller can merge rows computed over disjoint position ranges.
-*(ADR 1564, ADR 1583, ADR 1598)*
+
+`out.attend_f32(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap, alibi)` is the same as `attend_q8_0` over a cache of little-endian `f32` numbers, keys and values position by position: position `16 * j + t` has its key at `ks[j][kb + t * step..][..4 * hd]` and its value at `vs[j][vb + t * vstep..][..4 * hd]`; the rest is `attend_f16`'s, the same bits on every target. `vstep` must not be negative, else it traps. *(ADR 1564, ADR 1583, ADR 1598)*
 
 ```ail rules=type.bytes.65
 fn main()
