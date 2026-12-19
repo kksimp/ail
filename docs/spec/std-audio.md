@@ -120,6 +120,27 @@ in another channel mode than the first is doubled (mono) or averaged
 (stereo) to the first frame's channel count. No Layer III frame is an
 `AudioError`; Layers I and II are not read. *(ADR 1645)*
 
+**std.audio.38** — `use std.audio.aac`: `decode_m4a(b bytes) Clip ! AudioError`
+decodes the first AAC track of an MP4 or M4A file and `decode_adts(b bytes)
+Clip ! AudioError` an ADTS stream (`.aac`; an ID3v2 tag before it is
+skipped). AAC-LC only (object type 2, 1024-sample frames), mono or stereo,
+8 to 96 kHz: long and short windows, sine and KBD shapes, mid/side and
+intensity stereo, noise substitution (a fixed generator, so the noise is not
+FFmpeg's but has its band energy), pulse data and TNS. HE-AAC (SBR, PS), LTP,
+main and SSR profiles and more than two channels are an `AudioError`. In an
+M4A the first edit of the edit list skips its start (the encoder's priming)
+and keeps its duration; without an edit list an `iTunSMPB` tag does; ADTS
+keeps every sample. `use std.media.mp4`: `read(b bytes) Movie ! ReadError`
+lists a file's tracks: handler, sample entry, timescales, audio rate and
+channels, the esds object type and decoder configuration (or the avcC box),
+every sample's offset and size, and the first edit; fragmented files are a
+`ReadError`. `use std.audio.tags`: `read(b) Tags` (ID3 for MP3, the iTunes
+item list for MP4), `id3(b)` (ID3v2.2-2.4 and ID3v1; text in ISO-8859-1,
+UTF-16 or UTF-8; unsynchronisation undone; compressed and encrypted frames
+skipped) and `mp4(b)` give title, artist, album, album artist, genre, year,
+track number, comment, lyrics, the cover picture and every text field by
+key; reading never fails. *(ADR 1646)*
+
 ## Devices
 
 **std.audio.9** — `use std.audio.device` plays and records through a host
@@ -507,6 +528,35 @@ fn main() !
         print("error: {err}")
         return
     print(bad.rate)
+```
+
+```ail rules=std.audio.38
+use std.audio
+use std.audio.aac
+use std.audio.tags
+use std.media.mp4
+
+fn main() !
+    tone := audio.tone(440.0, 500, 44100, 0.5)
+    mut e := aac.encoder(44100, 1, 96000)
+    mut w := mp4.writer(16, 16, 30)
+    w.set_audio(44100, 1, 96000)
+    w.audio_delay = e.delay()
+    w.audio_length = tone.samples.len()
+    for au in e.encode(tone.samples)
+        w.add_audio(au)
+    for au in e.flush()
+        w.add_audio(au)
+    file := bytes.from_list(w.finish())
+    m := mp4.read(file)?
+    print("{m.tracks[0].codec} {m.tracks[0].rate} {m.tracks[0].channels}")
+    c := aac.decode_m4a(file)?
+    print("{c.rate} {c.channels}")
+    print(tags.read(file).title.len())
+    r := aac.decode_adts(b"") else err
+        print("error: {err}")
+        return
+    print(r.rate)
 ```
 
 ```ail norun rules=std.audio.12

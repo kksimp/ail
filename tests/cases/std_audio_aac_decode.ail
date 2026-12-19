@@ -1,0 +1,92 @@
+## std.audio.38: AAC decoding, the MP4 reader and tag reading. The files in tests/data/aac were
+## made with FFmpeg's AAC encoder: stereo 44.1 kHz with mid/side, intensity stereo, TNS and
+## short windows; mono 22.05 kHz; ADTS at 48 kHz; noise substitution; a tagged file with a
+## cover. Off the test, the decoder matches FFmpeg's to within 2e-7 on all but the noise
+## (whose band energies match within 0.1 dB).
+use std.audio
+use std.audio.aac
+use std.audio.tags
+use std.media.mp4
+
+## A checksum of the samples as 16-bit values, with the peak and the middle sample.
+fn show(name str, c audio.Clip)
+    mut sum := 0
+    mut peak := 0.0
+    for x in c.samples
+        q := (x * 32768.0).round().to_int()
+        sum = (sum * 31 + q + 65536) % 1000000007
+        peak = peak.max(x.abs())
+    n := c.samples.len() / c.channels.max(1)
+    mid := c.samples[(n / 2) * c.channels]
+    print("{name}: {c.rate} Hz, {c.channels} ch, {n} frames, sum {sum}, peak {peak:.4}, middle {mid:.4}")
+
+fn data(name str) bytes
+    fs.read_bytes("tests/data/{name}") else b""
+
+fn show_tags(name str, t tags.Tags)
+    print("{name}: {t.title} / {t.artist} / {t.album} / {t.album_artist} / {t.genre} / {t.year} / {t.track} / {t.comment} / {t.lyrics} / cover {t.cover.len()} bytes {t.cover[0..t.cover.len().min(4)].hex()}")
+    print("  {t.fields.keys().sorted()}")
+
+fn main() !
+    for name in ["lc_stereo", "mono_22k", "pns_stereo"]
+        show(name, aac.decode_m4a(data("aac/{name}.m4a"))?)
+    show("adts_48k", aac.decode_adts(data("aac/adts_48k.aac"))?)
+    ## the reader: the audio track and its edit list
+    m := mp4.read(data("aac/lc_stereo.m4a"))?
+    for t in m.tracks
+        print("track {t.kind} {t.codec} {t.rate} Hz {t.channels} ch, object {t.object_type}, config {t.config.hex()}, {t.sizes.len()} samples, edit {t.edit_start} for {t.edit_length} of {m.timescale}")
+    ## our own encoder and writer: the edit list trims the priming
+    mut s := List[float]()
+    for i in 0..20000
+        t := i.to_float() / 44100.0
+        s.push(0.5 * (6.283185307179586 * 440.0 * t).sin())
+        s.push(0.3 * (6.283185307179586 * 660.0 * t).sin())
+    mut e := aac.encoder(44100, 2, 128000)
+    mut w := mp4.writer(16, 16, 30)
+    w.set_audio(44100, 2, 128000)
+    w.audio_delay = e.delay()
+    w.audio_length = 20000
+    for au in e.encode(s)
+        w.add_audio(au)
+    for au in e.flush()
+        w.add_audio(au)
+    back := aac.decode_m4a(bytes.from_list(w.finish()))?
+    mut num := 0.0
+    mut den := 0.0
+    for i in 0..back.samples.len()
+        x := back.samples[i] - s[i]
+        num += s[i] * s[i]
+        den += x * x
+    print("round trip: {back.samples.len() / 2} frames (the writer's millisecond edit), snr above 20 dB: {10.0 * (num / den).log10() > 20.0}")
+    ## tags
+    show_tags("m4a", tags.read(data("aac/tagged.m4a")))
+    show_tags("id3v2.4", tags.read(data("mp3/tagged_v24.mp3")))
+    show_tags("id3v2.3", tags.id3(data("mp3/tagged_v23.mp3")))
+    mut v1 := List[u8]()
+    v1.push_bytes(b"TAG")
+    for f in ["Old Title", "Old Artist", "Old Album"]
+        v1.push_bytes(f.to_bytes())
+        for _ in f.len()..30
+            v1.push_u8(0)
+    v1.push_bytes(b"1999")
+    v1.push_bytes(b"a comment")
+    for _ in 9..28
+        v1.push_u8(0)
+    v1.push_u8(0)
+    v1.push_u8(7)
+    v1.push_u8(17)
+    show_tags("id3v1", tags.id3(bytes.from_list(v1)))
+    show_tags("none", tags.read(b"nothing"))
+    print(tags.id3_size(data("mp3/tagged_v24.mp3")))
+    print(tags.box_size(b"\x00\x00\x00\x08free", 0, 8))
+    print(tags.find_box(b"\x00\x00\x00\x08free\x00\x00\x00\x0cmoov1234", 0, 20, "moov"))
+    ## errors
+    for bad in [b"", b"not an mp4 at all"]
+        r := aac.decode_m4a(bad) else err
+            print("error: {err}")
+            continue
+        print("no error: {r.samples.len()}")
+    r := aac.decode_adts(b"\xff\xf1junk") else err
+        print("error: {err}")
+        return
+    print(r.samples.len())

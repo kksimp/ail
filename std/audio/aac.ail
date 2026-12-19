@@ -3,6 +3,10 @@
 ## transients), M/S stereo by band, scale factors from a simple masking estimate, and a rate
 ## loop that fills the frame's share of the bit rate with a bit reservoir. Written from the
 ## standard's bitstream syntax; the Huffman codebooks come from the VisualOn encoder (Apache-2.0).
+## The decoder (`decode_m4a`, `decode_adts`; std.audio.38, ADR 1646) is at the end of this file.
+
+use std.audio
+use std.media.mp4
 
 pub struct Encoder
     pub rate int
@@ -3469,3 +3473,1195 @@ SWB_LONG_44 := [
 ]
 
 SWB_SHORT_44 := [0, 4, 8, 12, 16, 20, 28, 36, 44, 56, 68, 80, 96, 112, 128]
+
+# ---------------------------------------------------------------- decoding (std.audio.38, ADR 1646)
+## AAC-LC decoding from the standard's syntax (ISO/IEC 14496-3, 4.4 and 4.6): long and short
+## windows, sine and KBD shapes, mid/side, intensity stereo, noise substitution, pulse data and
+## TNS. Mono and stereo only; HE-AAC (SBR, PS), LTP and main profile prediction are refused.
+
+## The sampling rates by index.
+AAC_RATES := [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000]
+
+## Long scale factor band offsets by rate table (96/88.2, 64, 48/44.1, 32, 24/22.05, 16-11.025,
+## 8 kHz), each ending at 1024; short offsets ending at 128. From the VisualOn encoder (Apache-2.0).
+SWB_L := [
+    [
+        0,
+        4,
+        8,
+        12,
+        16,
+        20,
+        24,
+        28,
+        32,
+        36,
+        40,
+        44,
+        48,
+        52,
+        56,
+        64,
+        72,
+        80,
+        88,
+        96,
+        108,
+        120,
+        132,
+        144,
+        156,
+        172,
+        188,
+        212,
+        240,
+        276,
+        320,
+        384,
+        448,
+        512,
+        576,
+        640,
+        704,
+        768,
+        832,
+        896,
+        960,
+        1024,
+    ],
+    [
+        0,
+        4,
+        8,
+        12,
+        16,
+        20,
+        24,
+        28,
+        32,
+        36,
+        40,
+        44,
+        48,
+        52,
+        56,
+        64,
+        72,
+        80,
+        88,
+        100,
+        112,
+        124,
+        140,
+        156,
+        172,
+        192,
+        216,
+        240,
+        268,
+        304,
+        344,
+        384,
+        424,
+        464,
+        504,
+        544,
+        584,
+        624,
+        664,
+        704,
+        744,
+        784,
+        824,
+        864,
+        904,
+        944,
+        984,
+        1024,
+    ],
+    [
+        0,
+        4,
+        8,
+        12,
+        16,
+        20,
+        24,
+        28,
+        32,
+        36,
+        40,
+        48,
+        56,
+        64,
+        72,
+        80,
+        88,
+        96,
+        108,
+        120,
+        132,
+        144,
+        160,
+        176,
+        196,
+        216,
+        240,
+        264,
+        292,
+        320,
+        352,
+        384,
+        416,
+        448,
+        480,
+        512,
+        544,
+        576,
+        608,
+        640,
+        672,
+        704,
+        736,
+        768,
+        800,
+        832,
+        864,
+        896,
+        928,
+        1024,
+    ],
+    [
+        0,
+        4,
+        8,
+        12,
+        16,
+        20,
+        24,
+        28,
+        32,
+        36,
+        40,
+        48,
+        56,
+        64,
+        72,
+        80,
+        88,
+        96,
+        108,
+        120,
+        132,
+        144,
+        160,
+        176,
+        196,
+        216,
+        240,
+        264,
+        292,
+        320,
+        352,
+        384,
+        416,
+        448,
+        480,
+        512,
+        544,
+        576,
+        608,
+        640,
+        672,
+        704,
+        736,
+        768,
+        800,
+        832,
+        864,
+        896,
+        928,
+        960,
+        992,
+        1024,
+    ],
+    [
+        0,
+        4,
+        8,
+        12,
+        16,
+        20,
+        24,
+        28,
+        32,
+        36,
+        40,
+        44,
+        52,
+        60,
+        68,
+        76,
+        84,
+        92,
+        100,
+        108,
+        116,
+        124,
+        136,
+        148,
+        160,
+        172,
+        188,
+        204,
+        220,
+        240,
+        260,
+        284,
+        308,
+        336,
+        364,
+        396,
+        432,
+        468,
+        508,
+        552,
+        600,
+        652,
+        704,
+        768,
+        832,
+        896,
+        960,
+        1024,
+    ],
+    [
+        0,
+        8,
+        16,
+        24,
+        32,
+        40,
+        48,
+        56,
+        64,
+        72,
+        80,
+        88,
+        100,
+        112,
+        124,
+        136,
+        148,
+        160,
+        172,
+        184,
+        196,
+        212,
+        228,
+        244,
+        260,
+        280,
+        300,
+        320,
+        344,
+        368,
+        396,
+        424,
+        456,
+        492,
+        532,
+        572,
+        616,
+        664,
+        716,
+        772,
+        832,
+        896,
+        960,
+        1024,
+    ],
+    [
+        0,
+        12,
+        24,
+        36,
+        48,
+        60,
+        72,
+        84,
+        96,
+        108,
+        120,
+        132,
+        144,
+        156,
+        172,
+        188,
+        204,
+        220,
+        236,
+        252,
+        268,
+        288,
+        308,
+        328,
+        348,
+        372,
+        396,
+        420,
+        448,
+        476,
+        508,
+        544,
+        580,
+        620,
+        664,
+        712,
+        764,
+        820,
+        880,
+        944,
+        1024,
+    ],
+]
+
+SWB_S := [
+    [0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 92, 128],
+    [0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 92, 128],
+    [0, 4, 8, 12, 16, 20, 28, 36, 44, 56, 68, 80, 96, 112, 128],
+    [0, 4, 8, 12, 16, 20, 28, 36, 44, 56, 68, 80, 96, 112, 128],
+    [0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 64, 76, 92, 108, 128],
+    [0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 60, 72, 88, 108, 128],
+    [0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 60, 72, 88, 108, 128],
+]
+
+## The band table of each rate index.
+SWB_OF := [0, 0, 1, 2, 2, 3, 4, 4, 5, 5, 5, 6]
+
+## TNS bands of the low complexity profile by rate index: long windows, short windows.
+TNS_MAX_L := [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39]
+TNS_MAX_S := [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14]
+
+## The decoder's view of a stream: the rate, the channels and the band tables.
+struct Cfg
+    rate_index int
+    rate int
+    channels int
+    swb_l List[int]
+    swb_s List[int]
+
+## The AudioSpecificConfig of an MP4 track (ISO/IEC 14496-3, 1.6.2.1).
+fn parse_config(c bytes) Cfg ! audio.AudioError
+    mut br := Abr(data: c, pos: 0)
+    mut ot := br.bits(5)
+    if ot == 31
+        ot = 32 + br.bits(6)
+    mut ri := br.bits(4)
+    mut rate := 0
+    if ri == 15
+        rate = br.bits(24)
+        ri = rate_index_of(rate)
+    else
+        if ri >= 12
+            return audio.AudioError(why: "aac: bad sampling rate index {ri}")
+        rate = AAC_RATES[ri]
+    ch := br.bits(4)
+    if ot == 5 or ot == 29
+        return audio.AudioError(why: "aac: HE-AAC (SBR or PS) is not supported, only AAC-LC")
+    if ot != 2
+        return audio.AudioError(why: "aac: audio object type {ot} is not supported, only AAC-LC (2)")
+    if br.bit() == 1
+        return audio.AudioError(why: "aac: 960-sample frames are not supported")
+    cfg_of(ri, rate, ch)
+
+## The rate index nearest `rate` (ISO/IEC 14496-3, Table 4.82).
+fn rate_index_of(rate int) int
+    mut best := 0
+    for i in 0..12
+        if (AAC_RATES[i] - rate).abs() < (AAC_RATES[best] - rate).abs()
+            best = i
+    best
+
+fn cfg_of(ri int, rate int, ch int) Cfg ! audio.AudioError
+    if ch < 1 or ch > 2
+        return audio.AudioError(why: "aac: {ch} channels (configuration {ch}); mono and stereo are supported")
+    Cfg(
+        rate_index: ri,
+        rate: rate,
+        channels: ch,
+        swb_l: SWB_L[SWB_OF[ri]],
+        swb_s: SWB_S[SWB_OF[ri]],
+    )
+
+## Reads bits from `data`, most significant first; past the end it reads zeros.
+struct Abr
+    data bytes
+    pos int
+
+fn Abr.byte(self, i int) int
+    if i < self.data.len() then self.data[i].to_int() else 0
+
+fn Abr.bit(mut self) int
+    v := self.byte(self.pos.shr(3)).shr(7 - self.pos.bit_and(7)).bit_and(1)
+    self.pos += 1
+    v
+
+## The next `n` bits (at most 24).
+fn Abr.bits(mut self, n int) int
+    if n == 0
+        return 0
+    i := self.pos.shr(3)
+    w := self.byte(i).shl(24)
+        + self.byte(i + 1).shl(16)
+        + self.byte(i + 2).shl(8)
+        + self.byte(i + 3)
+    v := w.shr(32 - self.pos.bit_and(7) - n).bit_and(1.shl(n) - 1)
+    self.pos += n
+    v
+
+fn Abr.peek8(self) int
+    i := self.pos.shr(3)
+    w := self.byte(i) * 256 + self.byte(i + 1)
+    w.shr(8 - self.pos.bit_and(7)).bit_and(255)
+
+## One codeword of tree `t` (0 the scale factors, 1-11 the spectral books).
+fn Abr.huff(mut self, t int) int
+    e := AAC_TREES.first[t * 256 + self.peek8()]
+    if e > 0
+        self.pos += e / 4096
+        return e % 4096
+    self.pos += 8
+    mut n := -e - 1
+    while true
+        c := AAC_TREES.nodes[2 * n + self.bit()]
+        if c < 0
+            return -c - 1
+        if c == 0
+            return 0
+        n = c
+    0
+
+## The codebooks as binary trees with an 8-bit first lookup (as in std.audio.mp3).
+struct ATrees
+    nodes List[int]
+    roots List[int]
+    first List[int]
+
+fn atree_add(mut nodes List[int], root int, code int, len int, value int)
+    mut n := root
+    for k in 0..len
+        bit := code.shr(len - 1 - k).bit_and(1)
+        if k == len - 1
+            nodes[2 * n + bit] = -value - 1
+        else
+            mut c := nodes[2 * n + bit]
+            if c <= 0
+                c = nodes.len() / 2
+                nodes.push(0)
+                nodes.push(0)
+                nodes[2 * n + bit] = c
+            n = c
+
+fn build_atrees() ATrees
+    mut nodes := [0, 0]
+    mut roots := List[int]()
+    for t in 0..12
+        root := nodes.len() / 2
+        nodes.push(0)
+        nodes.push(0)
+        roots.push(root)
+        if t == 0
+            for v in 0..121
+                atree_add(mut nodes, root, SCF_CODE[v], SCF_LEN[v], v)
+        else
+            a := HUFF_OFF[t - 1]
+            e := HUFF_OFF[t]
+            for v in 0..e - a
+                atree_add(mut nodes, root, HUFF_CODE[a + v], HUFF_LEN[a + v], v)
+    mut first := List[int]()
+    for t in 0..12
+        for byte in 0..256
+            mut n := roots[t]
+            mut e := 0
+            for k in 0..8
+                c := nodes[2 * n + byte.shr(7 - k).bit_and(1)]
+                if c < 0
+                    e = (k + 1) * 4096 + (-c - 1)
+                    break
+                if c == 0
+                    e = 4096
+                    break
+                n = c
+            first.push(if e == 0 then -n - 1 else e)
+    ATrees(nodes: nodes, roots: roots, first: first)
+
+AAC_TREES := build_atrees()
+
+## |q|^(4/3) for the magnitudes below 8192 (the largest an escape codes).
+AAC_POW43 := [i.to_float().pow(4.0 / 3.0) for i in 0..8192]
+
+## One channel of one frame: the window, the dequantized spectrum (1024 lines; eight windows
+## of 128 for short) and the bands' books and scale factors for the stereo tools.
+struct Chan
+    seq int
+    shape int
+    max_sfb int
+    groups List[int]
+    books List[int]
+    sfs List[int]
+    spec List[float]
+    tns List[int]
+
+fn empty_chan() Chan
+    Chan(
+        seq: 0,
+        shape: 0,
+        max_sfb: 0,
+        groups: [1],
+        books: [],
+        sfs: [],
+        spec: [0.0 for _ in 0..1024],
+        tns: [],
+    )
+
+## ics_info: window sequence and shape, the bands, the grouping of short windows.
+fn ics_info(mut br Abr, mut c Chan) ! audio.AudioError
+    br.bit()
+    c.seq = br.bits(2)
+    c.shape = br.bit()
+    if c.seq == 2
+        c.max_sfb = br.bits(4)
+        grouping := br.bits(7)
+        mut groups := [1]
+        for w in 0..7
+            if grouping.shr(6 - w).bit_and(1) == 1
+                groups[groups.len() - 1] += 1
+            else
+                groups.push(1)
+        c.groups = groups
+    else
+        c.max_sfb = br.bits(6)
+        c.groups = [1]
+        if br.bit() == 1
+            return audio.AudioError(why: "aac: prediction (main or LTP profile) is not supported")
+
+## An individual_channel_stream into `c` (ISO/IEC 14496-3, 4.4.2.7).
+fn ics(mut br Abr, cfg Cfg, common bool, mut c Chan) ! audio.AudioError
+    gain := br.bits(8)
+    if not common
+        ics_info(mut br, mut c)?
+    short := c.seq == 2
+    swb := if short then cfg.swb_s else cfg.swb_l
+    nswb := swb.len() - 1
+    if c.max_sfb > nswb
+        return audio.AudioError(why: "aac: max_sfb {c.max_sfb} past the {nswb} bands")
+    ng := c.groups.len()
+    msfb := c.max_sfb
+    ## section data: a book for every band of every group
+    mut books := [0 for _ in 0..ng * msfb]
+    sbits := if short then 3 else 5
+    esc := 1.shl(sbits) - 1
+    for g in 0..ng
+        mut k := 0
+        while k < msfb
+            cb := br.bits(4)
+            if cb == 12
+                return audio.AudioError(why: "aac: reserved codebook 12")
+            mut len := 0
+            mut inc := br.bits(sbits)
+            while inc == esc
+                len += esc
+                inc = br.bits(sbits)
+                if br.pos > br.data.len() * 8
+                    return audio.AudioError(why: "aac: the frame ends early")
+            len += inc
+            if k + len > msfb
+                return audio.AudioError(why: "aac: a section runs past max_sfb")
+            for j in k..k + len
+                books[g * msfb + j] = cb
+            k += len
+    ## scale factors, intensity positions and noise energies
+    mut sfs := [0 for _ in 0..ng * msfb]
+    mut sf := gain
+    mut is_pos := 0
+    mut noise := gain - 90
+    mut first_noise := true
+    for i in 0..ng * msfb
+        cb := books[i]
+        if cb == 0
+            continue
+        if cb == 14 or cb == 15
+            is_pos += br.huff(0) - 60
+            sfs[i] = is_pos
+        elif cb == 13
+            if first_noise
+                noise += br.bits(9) - 256
+                first_noise = false
+            else
+                noise += br.huff(0) - 60
+            sfs[i] = noise
+        else
+            sf += br.huff(0) - 60
+            sfs[i] = sf
+    ## pulse data (long windows only)
+    mut pulses := List[int]()
+    if br.bit() == 1
+        if short
+            return audio.AudioError(why: "aac: pulse data in a short window")
+        np := br.bits(2) + 1
+        mut k := swb[br.bits(6).min(nswb)]
+        for _ in 0..np
+            k += br.bits(5)
+            pulses.push(k)
+            pulses.push(br.bits(4))
+    ## TNS: per window, the filters as [window, length, order, direction, coef_res, compress, coefs...]
+    mut tns := List[int]()
+    if br.bit() == 1
+        nw := if short then 8 else 1
+        for w in 0..nw
+            nf := br.bits(if short then 1 else 2)
+            if nf == 0
+                continue
+            res := br.bit()
+            for _ in 0..nf
+                length := br.bits(if short then 4 else 6)
+                order := br.bits(if short then 3 else 5)
+                tns.push(w)
+                tns.push(length)
+                tns.push(order)
+                if order > 0
+                    dir := br.bit()
+                    compress := br.bit()
+                    tns.push(dir)
+                    tns.push(res)
+                    tns.push(compress)
+                    cbits := res + 3 - compress
+                    for _ in 0..order
+                        tns.push(br.bits(cbits))
+                else
+                    tns.push(0)
+                    tns.push(res)
+                    tns.push(0)
+    if br.bit() == 1
+        return audio.AudioError(why: "aac: gain control (SSR profile) is not supported")
+    ## spectral data, dequantized
+    mut spec := [0.0 for _ in 0..1024]
+    mut q := [0 for _ in 0..1024]
+    mut win := 0
+    for g in 0..ng
+        glen := c.groups[g]
+        for i in 0..msfb
+            cb := books[g * msfb + i]
+            if cb == 0 or cb >= 13
+                continue
+            a := swb[i]
+            e := swb[i + 1]
+            for w in win..win + glen
+                base := w * 128
+                mut k := a
+                while k < e
+                    read_values(mut br, cb, mut q, base + k)
+                    k += if cb <= 4 then 4 else 2
+        win += glen
+    if br.pos > br.data.len() * 8
+        return audio.AudioError(why: "aac: the frame ends early")
+    ## pulses add to the magnitudes
+    mut p := 0
+    while p < pulses.len()
+        k := pulses[p]
+        if k < 1024
+            q[k] = if q[k] > 0 then q[k] + pulses[p + 1] else q[k] - pulses[p + 1]
+        p += 2
+    win = 0
+    mut seed := 0
+    for g in 0..ng
+        glen := c.groups[g]
+        for i in 0..msfb
+            cb := books[g * msfb + i]
+            if cb == 0 or cb == 14 or cb == 15
+                continue
+            a := swb[i]
+            e := swb[i + 1]
+            if cb == 13
+                ## noise substitution: random lines with the band energy 2^(nrg / 2)
+                scale := 2.0.pow(sfs[g * msfb + i].to_float() / 4.0)
+                for w in win..win + glen
+                    mut energy := 0.0
+                    for k in a..e
+                        seed = (seed * 1664525 + 1013904223).bit_and(4294967295)
+                        r := (seed - 2147483648).to_float()
+                        spec[w * 128 + k] = r
+                        energy += r * r
+                    f := scale / energy.max(1.0).sqrt()
+                    for k in a..e
+                        spec[w * 128 + k] *= f
+                continue
+            gain2 := 2.0.pow((sfs[g * msfb + i] - 100).to_float() / 4.0)
+            for w in win..win + glen
+                for k in a..e
+                    v := q[w * 128 + k]
+                    if v != 0
+                        m := AAC_POW43[v.abs().min(8191)] * gain2
+                        spec[w * 128 + k] = if v < 0 then 0.0 - m else m
+        win += glen
+    c.books = books
+    c.sfs = sfs
+    c.spec = spec
+    c.tns = tns
+
+## The values of one codeword of book `cb` into `q[at..]`, with signs and escapes.
+fn read_values(mut br Abr, cb int, mut q List[int], at int)
+    idx := br.huff(cb)
+    if cb <= 4
+        mut v := [idx / 27, idx / 9 % 3, idx / 3 % 3, idx % 3]
+        for j in 0..4
+            mut x := v[j]
+            if cb <= 2
+                x -= 1
+            elif x != 0 and br.bit() == 1
+                x = 0 - x
+            q[at + j] = x
+        return
+    mod := if cb <= 6 then 9 elif cb <= 8 then 8 elif cb <= 10 then 13 else 17
+    for j in 0..2
+        mut x := if j == 0 then idx / mod else idx % mod
+        if cb <= 6
+            x -= 4
+            q[at + j] = x
+            continue
+        if x != 0 and br.bit() == 1
+            x = 0 - x
+        q[at + j] = x
+    if cb == 11
+        for j in 0..2
+            if q[at + j].abs() == 16
+                mut n := 4
+                while br.bit() == 1 and n < 13
+                    n += 1
+                v := 1.shl(n) + br.bits(n)
+                q[at + j] = if q[at + j] < 0 then 0 - v else v
+
+## Mid/side and intensity stereo of a channel pair (ISO/IEC 14496-3, 4.6.8.1, 4.6.8.2).
+fn joint(mut l Chan, mut r Chan, ms_mode int, ms List[bool], cfg Cfg)
+    short := l.seq == 2
+    swb := if short then cfg.swb_s else cfg.swb_l
+    msfb := l.max_sfb
+    mut win := 0
+    for g in 0..l.groups.len()
+        glen := l.groups[g]
+        for i in 0..msfb
+            idx := g * msfb + i
+            used := ms_mode == 2 or (ms_mode == 1 and ms[idx])
+            rb := r.books[idx]
+            a := swb[i]
+            e := swb[i + 1]
+            if rb == 14 or rb == 15
+                mut s := 2.0.pow(-r.sfs[idx].to_float() / 4.0)
+                ## book 15 keeps the sign, 14 flips it; a band with mid/side on flips it again
+                if (rb == 14) != used
+                    s = 0.0 - s
+                for w in win..win + glen
+                    for k in a..e
+                        r.spec[w * 128 + k] = l.spec[w * 128 + k] * s
+            elif used and l.books[idx] != 13 and rb != 13
+                for w in win..win + glen
+                    for k in a..e
+                        m := l.spec[w * 128 + k]
+                        d := r.spec[w * 128 + k]
+                        l.spec[w * 128 + k] = m + d
+                        r.spec[w * 128 + k] = m - d
+        win += glen
+
+## The TNS filters of a channel over its spectrum (ISO/IEC 14496-3, 4.6.9).
+fn tns_apply(mut c Chan, cfg Cfg)
+    if c.tns.len() == 0
+        return
+    short := c.seq == 2
+    swb := if short then cfg.swb_s else cfg.swb_l
+    nswb := swb.len() - 1
+    tmax := if short then TNS_MAX_S[cfg.rate_index] else TNS_MAX_L[cfg.rate_index]
+    mut p := 0
+    mut last_w := -1
+    mut top := nswb
+    while p < c.tns.len()
+        w := c.tns[p]
+        length := c.tns[p + 1]
+        order := c.tns[p + 2]
+        dir := c.tns[p + 3]
+        res := c.tns[p + 4]
+        compress := c.tns[p + 5]
+        p += 6
+        if w != last_w
+            top = nswb
+            last_w = w
+        bottom := (top - length).max(0)
+        lim := tmax.min(c.max_sfb)
+        start := swb[bottom.min(lim)]
+        end := swb[top.min(lim)]
+        top = bottom
+        if order == 0
+            continue
+        ## the coefficients: signed in res + 3 - compress bits, then sin of the angle
+        cbits := res + 3 - compress
+        iq := (1.shl(res + 2).to_float() - 0.5) / (PI_A / 2.0)
+        iqm := (1.shl(res + 2).to_float() + 0.5) / (PI_A / 2.0)
+        mut lpc := [1.0]
+        for i in 0..order
+            mut v := c.tns[p + i]
+            if v >= 1.shl(cbits - 1)
+                v -= 1.shl(cbits)
+            k := (v.to_float() / (if v >= 0 then iq else iqm)).sin()
+            mut b := [1.0]
+            for j in 1..i + 1
+                b.push(lpc[j] + k * lpc[i + 1 - j])
+            b.push(k)
+            lpc = b
+        p += order
+        size := end - start
+        if size <= 0
+            continue
+        base := w * 128
+        inc := if dir == 1 then -1 else 1
+        first := if dir == 1 then end - 1 else start
+        for m in 0..size
+            at := base + first + m * inc
+            mut y := c.spec[at]
+            for i in 1..order.min(m) + 1
+                y -= lpc[i] * c.spec[at - i * inc]
+            c.spec[at] = y
+
+PI_A := 3.141592653589793
+
+## The window halves: sine and KBD (alpha 4) of 2048, sine and KBD (alpha 6) of 256, rising.
+fn kbd(n int, alpha float) List[float]
+    ## w[k] = sqrt(sum_{j<=k} K[j] / sum_{j<=n/2} K[j]), K the Kaiser-Bessel kernel
+    half := n / 2
+    mut kern := List[float]()
+    for j in 0..half + 1
+        x := 4.0 * j.to_float() / n.to_float() - 1.0
+        kern.push(bessel_i0(PI_A * alpha * (1.0 - x * x).max(0.0).sqrt()))
+    mut total := 0.0
+    for v in kern
+        total += v
+    mut out := List[float]()
+    mut acc := 0.0
+    for k in 0..half
+        acc += kern[k]
+        out.push((acc / total).sqrt())
+    out
+
+fn bessel_i0(x float) float
+    mut sum := 1.0
+    mut term := 1.0
+    for k in 1..60
+        term *= (x / (2.0 * k.to_float())) * (x / (2.0 * k.to_float()))
+        sum += term
+    sum
+
+WIN_SINE_L := [(PI_A / 2048.0 * (i.to_float() + 0.5)).sin() for i in 0..1024]
+WIN_KBD_L := kbd(2048, 4.0)
+WIN_SINE_S := [(PI_A / 256.0 * (i.to_float() + 0.5)).sin() for i in 0..128]
+WIN_KBD_S := kbd(256, 6.0)
+
+## The IMDCT of N/2 lines to N samples, scaled by `scale`: x[n] = scale * sum X[k] cos(2pi/N
+## (n + n0)(k + 1/2)), through an N/4-point complex FFT.
+struct Imdct
+    n int
+    f Fft
+    tw_re List[float]
+    tw_im List[float]
+
+fn imdct_plan(n int) Imdct
+    n4 := n / 4
+    Imdct(
+        n: n,
+        f: fft(n4),
+        tw_re: [(-2.0 * PI_A * (k.to_float() + 0.125) / n.to_float()).cos() for k in 0..n4],
+        tw_im: [(-2.0 * PI_A * (k.to_float() + 0.125) / n.to_float()).sin() for k in 0..n4],
+    )
+
+IMDCT_LONG := imdct_plan(2048)
+IMDCT_SHORT := imdct_plan(256)
+
+fn Imdct.run(self, x List[float], at int, scale float) List[float]
+    n := self.n
+    n2 := n / 2
+    n4 := n / 4
+    n8 := n / 8
+    mut re := List[float]()
+    mut im := List[float]()
+    for k in 0..n4
+        a := x[at + 2 * k]
+        b := x[at + n2 - 1 - 2 * k]
+        re.push(a * self.tw_re[k] - b * self.tw_im[k])
+        im.push(a * self.tw_im[k] + b * self.tw_re[k])
+    self.f.run(mut re, mut im)
+    for k in 0..n4
+        a := re[k]
+        b := im[k]
+        re[k] = (a * self.tw_re[k] - b * self.tw_im[k]) * scale
+        im[k] = (a * self.tw_im[k] + b * self.tw_re[k]) * scale
+    mut out := [0.0 for _ in 0..n]
+    for m in 0..n8
+        out[2 * m] = re[n8 + m]
+        out[2 * m + 1] = 0.0 - im[n8 - 1 - m]
+        out[n4 + 2 * m] = im[m]
+        out[n4 + 2 * m + 1] = 0.0 - re[n4 - 1 - m]
+        out[n2 + 2 * m] = im[n8 + m]
+        out[n2 + 2 * m + 1] = 0.0 - re[n8 - 1 - m]
+        out[3 * n4 + 2 * m] = 0.0 - re[m]
+        out[3 * n4 + 2 * m + 1] = im[n4 - 1 - m]
+    out
+
+## The output scale: the standard's 2/N and the 16-bit sample unit of the spectra.
+SCALE_L := 2.0 / 2048.0 / 32768.0
+SCALE_S := 2.0 / 256.0 / 32768.0
+
+## The windowed 2048 samples of one channel of one frame; `prev` is the previous frame's
+## window shape (the left half's).
+fn filterbank(c Chan, prev int) List[float]
+    long_l := if prev == 1 then WIN_KBD_L else WIN_SINE_L
+    long_r := if c.shape == 1 then WIN_KBD_L else WIN_SINE_L
+    short_l := if prev == 1 then WIN_KBD_S else WIN_SINE_S
+    short_r := if c.shape == 1 then WIN_KBD_S else WIN_SINE_S
+    if c.seq == 2
+        mut out := [0.0 for _ in 0..2048]
+        for w in 0..8
+            y := IMDCT_SHORT.run(c.spec, w * 128, SCALE_S)
+            left := if w == 0 then short_l else short_r
+            o := 448 + 128 * w
+            for i in 0..128
+                out[o + i] += y[i] * left[i]
+                out[o + 128 + i] += y[128 + i] * short_r[127 - i]
+        return out
+    mut y := IMDCT_LONG.run(c.spec, 0, SCALE_L)
+    if c.seq == 3
+        for i in 0..448
+            y[i] = 0.0
+        for i in 0..128
+            y[448 + i] *= short_l[i]
+    else
+        for i in 0..1024
+            y[i] *= long_l[i]
+    if c.seq == 1
+        for i in 0..128
+            y[1472 + i] *= short_r[127 - i]
+        for i in 1600..2048
+            y[i] = 0.0
+    else
+        for i in 0..1024
+            y[1024 + i] *= long_r[1023 - i]
+    y
+
+## One frame (a raw_data_block) to its channels; DSE and FIL elements are skipped.
+fn raw_block(data bytes, cfg Cfg) List[Chan] ! audio.AudioError
+    mut br := Abr(data: data, pos: 0)
+    mut out := List[Chan]()
+    while br.pos + 3 <= data.len() * 8
+        id := br.bits(3)
+        if id == 7
+            break
+        if id == 0 or id == 3
+            br.bits(4)
+            mut c := empty_chan()
+            ics(mut br, cfg, false, mut c)?
+            tns_apply(mut c, cfg)
+            out.push(c)
+        elif id == 1
+            br.bits(4)
+            mut l := empty_chan()
+            mut r := empty_chan()
+            common := br.bit() == 1
+            mut ms_mode := 0
+            mut ms := List[bool]()
+            if common
+                ics_info(mut br, mut l)?
+                r.seq = l.seq
+                r.shape = l.shape
+                r.max_sfb = l.max_sfb
+                r.groups = l.groups
+                ms_mode = br.bits(2)
+                if ms_mode == 1
+                    for _ in 0..l.groups.len() * l.max_sfb
+                        ms.push(br.bit() == 1)
+            ics(mut br, cfg, common, mut l)?
+            ics(mut br, cfg, common, mut r)?
+            if common
+                joint(mut l, mut r, ms_mode, ms, cfg)
+            tns_apply(mut l, cfg)
+            tns_apply(mut r, cfg)
+            out.push(l)
+            out.push(r)
+        elif id == 4
+            br.bits(4)
+            align := br.bit()
+            mut n := br.bits(8)
+            if n == 255
+                n += br.bits(8)
+            if align == 1
+                br.pos = (br.pos + 7) / 8 * 8
+            br.pos += 8 * n
+        elif id == 6
+            mut n := br.bits(4)
+            if n == 15
+                n += br.bits(8) - 1
+            br.pos += 8 * n
+        else
+            return audio.AudioError(why: "aac: unsupported element {id} (only mono and stereo AAC-LC)")
+    if out.len() == 0
+        return audio.AudioError(why: "aac: a frame with no channels")
+    out
+
+## Frames `f0..f1` of `aus` as interleaved samples. The frame before `f0` is decoded first
+## for its overlap, so a run gives exactly the samples a decode from the start gives.
+fn render_aac(aus List[bytes], cfg Cfg, f0 int, f1 int) List[float] ! audio.AudioError
+    nch := cfg.channels
+    mut ov := [0.0 for _ in 0..1024 * nch]
+    mut shapes := [0 for _ in 0..nch]
+    mut out := List[float]()
+    for f in (f0 - 1).max(0)..f1
+        chans := raw_block(aus[f], cfg)?
+        mut blocks := List[List[float]]()
+        for ch in 0..nch
+            c := if ch < chans.len() then chans[ch] else chans[0]
+            blocks.push(filterbank(c, shapes[ch]))
+            shapes[ch] = c.shape
+        if f >= f0
+            for i in 0..1024
+                for ch in 0..nch
+                    out.push(blocks[ch][i] + ov[ch * 1024 + i])
+        for ch in 0..nch
+            blk := blocks[ch]
+            for i in 0..1024
+                ov[ch * 1024 + i] = blk[1024 + i]
+    out
+
+## `render_aac` with its error as text, for a parallel loop.
+fn render_run(aus List[bytes], cfg Cfg, f0 int, f1 int)(List[float], str)
+    out := render_aac(aus, cfg, f0, f1) else err
+        return (List[float](), "{err}")
+    (out, "")
+
+## Frames a task decodes.
+AAC_RUN := 32
+
+## Access units as a clip: every core takes runs of frames; `skip` samples are dropped from
+## the start and `keep` (when not negative) samples a channel are kept.
+fn decode_units(aus List[bytes], cfg Cfg, skip int, keep int) audio.Clip ! audio.AudioError
+    n := aus.len()
+    runs := (n + AAC_RUN - 1) / AAC_RUN
+    parts := [
+        render_run(aus, cfg, r * AAC_RUN, (r * AAC_RUN + AAC_RUN).min(n)) par
+        for r in 0..runs
+    ]
+    nch := cfg.channels
+    mut total := n * 1024
+    lo := skip.min(total)
+    count := if keep >= 0 then (total - lo).min(keep) else total - lo
+    mut out := List[float]()
+    mut at := 0
+    for p in parts
+        pp, why := p
+        if why.len() > 0
+            return audio.AudioError(why: why)
+        a := (lo * nch - at).max(0)
+        e := ((lo + count) * nch - at).min(pp.len())
+        if a < e
+            out.extend(pp.slice(a, e))
+        at += pp.len()
+    audio.Clip(rate: cfg.rate, channels: nch, samples: out)
+
+## An ADTS stream (.aac) of AAC-LC as a clip (std.audio.38). Every frame is kept: ADTS has no
+## gapless numbers.
+pub fn decode_adts(b bytes) audio.Clip ! audio.AudioError
+    mut pos := 0
+    mut aus := List[bytes]()
+    mut cfg := none
+    pos = id3_end(b)
+    while pos + 7 <= b.len()
+        if b[pos].to_int() != 255 or b[pos + 1].to_int().bit_and(246) != 240
+            pos += 1
+            continue
+        mut h := Abr(data: b[pos..pos + 7], pos: 12)
+        h.bits(3)
+        absent := h.bit()
+        profile := h.bits(2)
+        ri := h.bits(4)
+        h.bit()
+        ch := h.bits(3)
+        h.bits(4)
+        len := h.bits(13)
+        h.bits(11)
+        blocks := h.bits(2) + 1
+        if len < 7 or pos + len > b.len() or ri >= 12
+            pos += 1
+            continue
+        if profile != 1
+            return audio.AudioError(why: "aac: ADTS profile {profile + 1} is not supported, only AAC-LC (2)")
+        if blocks != 1
+            return audio.AudioError(why: "aac: ADTS frames of {blocks} blocks are not supported")
+        if cfg == none
+            cfg = cfg_of(ri, AAC_RATES[ri], ch)?
+        head := if absent == 1 then 7 else 9
+        aus.push(b[pos + head..pos + len])
+        pos += len
+    c := cfg else
+        return audio.AudioError(why: "aac: no ADTS frames")
+    decode_units(aus, c, 0, -1)
+
+## Where an ID3v2 tag at the start ends.
+fn id3_end(b bytes) int
+    if b.len() < 10 or not b[0..3].starts_with(b"ID3")
+        return 0
+    mut size := 0
+    for i in 0..4
+        size = size * 128 + b[6 + i].to_int().bit_and(127)
+    (10 + size + (if b[5].to_int().bit_and(16) != 0 then 10 else 0)).min(b.len())
+
+## The first AAC track of an MP4 or M4A file as a clip (std.audio.38). The edit list trims the
+## encoder's priming and padding as FFmpeg does; without one, an iTunSMPB tag does; without
+## either every decoded sample is kept.
+pub fn decode_m4a(b bytes) audio.Clip ! audio.AudioError
+    movie := mp4.read(b) else err
+        return audio.AudioError(why: "aac: {err}")
+    for t in movie.tracks
+        if t.codec != "mp4a"
+            continue
+        if t.object_type != 64
+            and t.object_type != 102
+            and t.object_type != 103
+            and t.object_type != 104
+            return audio.AudioError(why: "aac: the audio track is not AAC (object type {t.object_type})")
+        cfg := parse_config(t.config)?
+        aus := [b[t.offsets[i]..t.offsets[i] + t.sizes[i]] for i in 0..t.sizes.len()]
+        mut skip := 0
+        mut keep := -1
+        if t.edit_start >= 0
+            skip = t.edit_start * cfg.rate / t.timescale.max(1)
+            if t.edit_length >= 0
+                keep = t.edit_length * cfg.rate / movie.timescale.max(1)
+        elif sm := smpb(b)
+            skip = sm.0
+            keep = sm.1
+        return decode_units(aus, cfg, skip, keep)
+    audio.AudioError(why: "aac: no AAC track")
+
+## The iTunSMPB gapless numbers of an MP4 file's tags: (priming, samples).
+fn smpb(b bytes)(int, int)?
+    at := b.find(b"iTunSMPB") else return none
+    tail := b[at..(at + 200).min(b.len())]
+    d := tail.find(b"data") else return none
+    words := tail[(d + 12).min(tail.len())..].text().words()
+    if words.len() < 4
+        return none
+    delay := hex_num(words[1]) else return none
+    total := hex_num(words[3]) else return none
+    (delay, total)
+
+fn hex_num(s str) int?
+    mut v := 0
+    for c in s.chars()
+        d := c.to_digit(16) else return none
+        v = v * 16 + d
+    v
