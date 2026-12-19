@@ -71,7 +71,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The program's first view must not wait for a window: on some systems (macOS 27) the
         // SwiftUI scene opens none, and the reader would never start. Read now, and open a window
         // ourselves if SwiftUI has not shown one after a moment.
-        startReader()
+        // Launcher mode (std.app.46): a bundle's own executable starts its program first and
+        // reads once the program's relay has connected.
+        if !Launcher.start(ready: { startReader() }) {
+            startReader()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             if !NSApp.windows.contains(where: { $0.isVisible && $0.contentView != nil }) {
                 openFallbackWindow()
@@ -85,6 +89,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+    /// std.app.46: files Finder (or `open`) gives the app, one `open` event each, its `text` the path.
+    func application(_ app: NSApplication, open urls: [URL]) {
+        for u in urls where u.isFileURL {
+            Outbox.shared.send("open", ["text": u.path])
+        }
+    }
     func applicationWillTerminate(_ n: Notification) {
         Outbox.shared.send("close")
         Thread.sleep(forTimeInterval: 0.05)
@@ -93,7 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 /// Starts the stdin reader once, whichever comes first: the delegate or a window's root.
 func startReader() {
-    if Reader.started { return }
+    if Reader.started || Launcher.waiting { return }
     Reader.started = true
     readViews(onView: { Model.shared.show(title: $0, focus: $1, tree: $2) },
               onEnd: { NSApp.terminate(nil) })

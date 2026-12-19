@@ -11,6 +11,8 @@ enum AppName {
     static func relaunchIfNeeded() {
         let env = ProcessInfo.processInfo.environment
         guard let raw = env["AIL_APP_NAME"], env["AIL_APP_HOST_NAMED"] == nil else { return }
+        // Launcher mode (std.app.46): the host is already the app's own bundle; a copy would leave it.
+        if Bundle.main.object(forInfoDictionaryKey: "AILProgram") != nil { return }
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         // The bundle's file name: no '/' or ':', no leading '.', at most 64 characters.
         var file = String(String(name.map { $0 == "/" || $0 == ":" ? "-" : $0 }).prefix(64))

@@ -41,6 +41,13 @@ PLIST
         "$here"/Sources/*.swift -o "$exe"
 fi
 
+# The relay for launcher mode (std.app.46): an app bundle whose executable is this host copies
+# Contents/MacOS/ail-app-relay beside it (Sources/Launch.swift).
+relay="$app/Contents/MacOS/ail-app-relay"
+if [ ! -x "$relay" ] || [ -n "$(find "$here/Relay" -newer "$relay" 2>/dev/null | head -n 1)" ]; then
+    swiftc -O -target arm64-apple-macos13 "$here"/Relay/main.swift -o "$relay"
+fi
+
 # Garlic's Dock icon (../garlic/icon) and name; the host reads AIL_APP_ICON and AIL_APP_NAME.
 for a in "$@"; do
     case "$a" in

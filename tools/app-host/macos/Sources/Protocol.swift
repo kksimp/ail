@@ -154,19 +154,32 @@ final class Outbox {
     static let shared = Outbox()
     private let queue = DispatchQueue(label: "std.app.outbox")
     private var greeted = false
+    /// std.app.46: `open` events that came before the first event wait for it, so the program
+    /// always hears `start` first (Finder opens a file as the app launches).
+    private var early: [[String: Any]] = []
 
     func send(_ kind: String, _ fields: [String: Any] = [:]) {
         queue.async {
             var e = fields
             e["kind"] = kind
             if !self.greeted {
+                if kind == "open" {
+                    self.early.append(e)
+                    return
+                }
                 e["v"] = 1
                 self.greeted = true
             }
-            guard let data = try? JSONSerialization.data(withJSONObject: e, options: [.sortedKeys]) else { return }
-            FileHandle.standardOutput.write(data)
-            FileHandle.standardOutput.write(Data([0x0a]))
+            self.write(e)
+            for o in self.early { self.write(o) }
+            self.early.removeAll()
         }
+    }
+
+    private func write(_ e: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: e, options: [.sortedKeys]) else { return }
+        FileHandle.standardOutput.write(data)
+        FileHandle.standardOutput.write(Data([0x0a]))
     }
 }
 

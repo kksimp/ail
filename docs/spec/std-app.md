@@ -372,6 +372,24 @@ themselves (Windows) sends no `compose`. A canvas with no `Caret` gets its keys
 as before, so games keep key repeat and see no input method. `outline` prints
 `caret X,Y hH`. *(ADR 1631)*
 
+**std.app.46** — `EventKind.Open` (`open` on the wire) is a file the system
+asks the app to open: `text` is its absolute path, one event per file. On macOS
+the host sends it for Finder's open-document requests (a double-click on a
+document type the app's bundle claims, a drop on its Dock icon, `open -a`). An
+`open` that comes before the first event waits for it, so `start` still comes
+first. To get them the app is a bundle whose `CFBundleExecutable` is the host
+itself, in **launcher mode**: the bundle's `Info.plist` names the program in
+`AILProgram` (a path relative to `Contents/MacOS`), its arguments in
+`AILProgramArguments` and, optionally, a file under the home folder for its
+standard error in `AILProgramLog`. Started by the system (its standard input
+is not a pipe), the host starts the program with `AIL_APP_HOST` set to the
+relay `ail-app-relay` beside it and `AIL_APP_RELAY` to a socket only the user
+can reach; `run` starts the relay as its host, and the relay carries the lines
+of std.app.6-8 unchanged. So the Dock icon, the application menu's name, the
+document events and the microphone prompt belong to the bundle. A host a
+program starts itself behaves as before, and other hosts send no `open`.
+*(ADR 1644)*
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11
