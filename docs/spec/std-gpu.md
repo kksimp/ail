@@ -1030,6 +1030,16 @@ of the key at position `t` for the query at `p` gains `slope * (t - p)` after th
 window, in `Decoder.step` and `Prefiller.run` (`attn_scores_opt_tok_f32`). A model with it is not `plain()`.
 tests/cases/std_gpu_token_ln.ail covers it. *(ADR pending)*
 
+**std.gpu.66** — *(experimental; number provisional)* `std.gpu.dit`: the pieces of a diffusion transformer block beside
+the products (`quant.gemm_f_job_threads`) and the flash attention. `dit.open(dev)` compiles `DitKernels`; its jobs are
+`ln_mod` (layer norm with no weight, then `* (1 + scale) + shift` read from a modulation vector at two offsets),
+`norm_rope` (each head's RMS norm with a weight, then each interleaved pair turned by a row of cos and sin tables;
+`hd / 2` a power of two up to 256), `add_gated` (`x += gate * y`, the gate a row of the modulation vector), `swiglu`,
+`cols` (a column range of token-major rows into another's) and `half` (to half precision, the layout the flash attention
+reads). f32 in the GPU's order, not the CPU's bits. Plain threadgroup kernels: Metal and Vulkan (std.gpu.61).
+`attn_flash_mx` attends every query to every key when the batch sits past the keys: `pos0 = n - 1`, `ntok = n`, one part
+of `span = n`. tests/cases/std_gpu_dit.ail checks each job against the same arithmetic on the CPU. *(ADR 1637, provisional)*
+
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
