@@ -1,0 +1,141 @@
+## std.audio.limiter: a clean look-ahead peak limiter (spec std.audio.16).
+## Instead of rounding off each sample that would clip, it turns the gain down
+## smoothly a few milliseconds before a peak and lets it back up over the
+## release time. Where the sound never nears the ceiling the gain is exactly 1,
+## so those samples are returned unchanged, bit for bit.
+
+use std.audio
+
+## Gain ramps run on a 32-sample grid.
+HOP := 32
+
+## `x` (interleaved, `channels` per frame, `rate` Hz) with every frame's peak
+## held at or under `ceiling` (std.audio.16). Returns `x` itself when no sample
+## is over the ceiling.
+pub fn limit(
+    x List[float],
+    channels int,
+    rate int,
+    ceiling float = 0.94,
+    lookahead_ms float = 5.0,
+    release_ms float = 80.0,
+) List[float]
+    requires channels >= 1 and rate >= 1 and ceiling > 0.0
+    n := x.len() / channels
+    if n == 0
+        return x
+    # the gain each frame needs on its own
+    mut need := [1.0 for _ in 0..n]
+    mut over := false
+    for i in 0..n
+        mut pk := 0.0
+        for c in 0..channels
+            a := x[i * channels + c].abs()
+            if a > pk
+                pk = a
+        if pk > ceiling
+            over = true
+            need[i] = ceiling / pk
+    if not over
+        return x
+    env := envelope(need, rate, ceiling, lookahead_ms, release_ms)
+    mut out := x
+    for i in 0..n
+        e := env[i]
+        if e != 1.0
+            for c in 0..channels
+                out[i * channels + c] = x[i * channels + c] * e
+    out
+
+## `limit` on a clip (std.audio.16).
+pub fn limit_clip(
+    c audio.Clip,
+    ceiling float = 0.94,
+    lookahead_ms float = 5.0,
+    release_ms float = 80.0,
+) audio.Clip
+    audio.Clip(rate: c.rate, channels: c.channels, samples: limit(
+        c.samples,
+        c.channels,
+        c.rate,
+        ceiling: ceiling,
+        lookahead_ms: lookahead_ms,
+        release_ms: release_ms,
+    ))
+
+## The gain per frame for the per-frame needs `need`.
+fn envelope(
+    need List[float],
+    rate int,
+    ceiling float,
+    lookahead_ms float,
+    release_ms float,
+) List[float]
+    n := need.len()
+    la0 := (lookahead_ms / 1000.0 * rate.to_float()).to_int()
+    la := if la0 > 1 then la0 else 1
+    # each frame takes the least gain within `la` frames either side
+    held := min_filter(need, la)
+    # attack: a box average of `la` frames (frames outside count as 1), never above `held`
+    c0 := (la - 1) / 2
+    mut pre := [0.0 for _ in 0..n + 1]
+    for i in 0..n
+        pre[i + 1] = pre[i] + held[i]
+    mut g := [1.0 for _ in 0..n]
+    for i in 0..n
+        lo := i + c0 - la + 1
+        hi := i + c0
+        a := if lo < 0 then 0 else lo
+        b := if hi > n - 1 then n - 1 else hi
+        ones := (la - (b - a + 1)).to_float()
+        avg := (pre[b + 1] - pre[a] + ones) / la.to_float()
+        g[i] = if avg < held[i] then avg else held[i]
+    # release: back toward 1 along an exponential, on a 32-frame grid
+    m := n / HOP + 1
+    mut gd := [1.0 for _ in 0..m]
+    for j in 0..m
+        start := j * HOP
+        if start < n
+            end := if start + HOP < n then start + HOP else n
+            mut lo2 := g[start]
+            for i in start + 1..end
+                if g[i] < lo2
+                    lo2 = g[i]
+            gd[j] = lo2
+    a2 := (0.0 - HOP.to_float() / (release_ms / 1000.0 * rate.to_float())).exp()
+    mut cur := 1.0
+    mut env := [1.0 for _ in 0..n]
+    for j in 0..m
+        cur = if gd[j] <= cur then gd[j] else 1.0 - (1.0 - cur) * a2
+        start := j * HOP
+        end := if start + HOP < n then start + HOP else n
+        for i in start..end
+            e := if cur < g[i] then cur else g[i]
+            env[i] = if (e - 1.0).abs() < 0.0000001 then 1.0 else e
+    env
+
+## For each `i`, the least of `r[i - h ..= i + h]` (the part inside `r`), by
+## van Herk / Gil-Werman blocks: O(n) for any `h`.
+fn min_filter(r List[float], h int) List[float]
+    n := r.len()
+    w := 2 * h + 1
+    # padded with ones (no limit) to whole blocks; x[t] = r[t - h]
+    total := ((n + 2 * h + w - 1) / w) * w
+    mut xs := [1.0 for _ in 0..total]
+    for i in 0..n
+        xs[i + h] = r[i]
+    mut pre := [0.0 for _ in 0..total]
+    mut suf := [0.0 for _ in 0..total]
+    mut b := 0
+    while b < total
+        pre[b] = xs[b]
+        for t in b + 1..b + w
+            pre[t] = if xs[t] < pre[t - 1] then xs[t] else pre[t - 1]
+        suf[b + w - 1] = xs[b + w - 1]
+        mut t2 := b + w - 2
+        while t2 >= b
+            suf[t2] = if xs[t2] < suf[t2 + 1] then xs[t2] else suf[t2 + 1]
+            t2 -= 1
+        b += w
+    # min over xs[i ..= i + w - 1] = min(suf[i], pre[i + w - 1])
+    [(if suf[i] < pre[i + w - 1] then suf[i] else pre[i + w - 1]) for i in 0..n]

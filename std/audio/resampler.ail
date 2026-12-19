@@ -1,0 +1,168 @@
+## std.audio.resampler: changing a signal's sample rate or length (spec
+## std.audio.18). `to_rate` is band-limited, for converting between rates;
+## `stretch` and `linear` are the plain linear interpolation of NumPy's
+## `interp`, for effects that want exactly that.
+
+use std.audio
+
+## `x` (interleaved, `channels` per frame) squeezed or stretched to
+## `round(frames / ratio)` frames (at least 1, halves to even) by linear
+## interpolation over evenly spaced points from the first frame to the last:
+## NumPy's `interp(linspace(0, n - 1, m), arange(n), x)` per channel
+## (std.audio.18). A ratio over 1 raises the pitch when played at the old rate.
+pub fn stretch(x List[float], channels int, ratio float) List[float]
+    requires channels >= 1 and ratio > 0.0
+    n := x.len() / channels
+    if n == 0
+        return List[float]()
+    m := round_half_even(n.to_float() / ratio)
+    interp_frames(x, channels, n, if m > 1 then m else 1)
+
+## Mono `x` linearly interpolated to `m` samples spaced evenly from its
+## first sample to its last (std.audio.18).
+pub fn linear(x List[float], m int) List[float]
+    requires m >= 0
+    if x.len() == 0 or m == 0
+        return List[float]()
+    interp_frames(x, 1, x.len(), m)
+
+fn round_half_even(v float) int
+    f := v.floor()
+    d := v - f
+    i := f.to_int()
+    if d > 0.5 or (d == 0.5 and i % 2 == 1)
+        return i + 1
+    i
+
+fn interp_frames(x List[float], ch int, n int, m int) List[float]
+    mut out := [0.0 for _ in 0..m * ch]
+    if n == 1 or m == 1
+        for j in 0..m
+            for c in 0..ch
+                out[j * ch + c] = x[c]
+        return out
+    step := (n - 1).to_float() / (m - 1).to_float()
+    for j in 0..m
+        pos := if j == m - 1 then (n - 1).to_float() else j.to_float() * step
+        i := pos.to_int()
+        if i >= n - 1
+            for c in 0..ch
+                out[j * ch + c] = x[(n - 1) * ch + c]
+        else
+            t := pos - i.to_float()
+            for c in 0..ch
+                a := x[i * ch + c]
+                b := x[(i + 1) * ch + c]
+                out[j * ch + c] = (b - a) * t + a
+    out
+
+## Zero crossings of the sinc kept on each side, at the narrower of the two rates.
+ZEROS := 32
+## Phases kept in the table when the rates' ratio needs more.
+MAX_PHASES := 4096
+
+## `c` at `rate` Hz by band-limited interpolation (std.audio.18): a
+## Kaiser-windowed sinc (32 zero crossings a side, beta 9) cutting at 97% of
+## the lower Nyquist frequency, so nothing above it folds back. The result has
+## `ceil(frames * rate / c.rate)` frames, sample 0 at the same instant.
+pub fn to_rate(c audio.Clip, rate int) audio.Clip
+    requires rate >= 1
+    if rate == c.rate
+        return c
+    n := audio.frames(c)
+    ch := c.channels
+    g := c.rate.gcd(rate)
+    up := rate / g
+    down := c.rate / g
+    m := (n * up + down - 1) / down
+    fc := if up < down then 0.97 * up.to_float() / down.to_float() else 0.97
+    half := (ZEROS.to_float() / fc).ceil().to_int()
+    phases := if up <= MAX_PHASES then up else MAX_PHASES
+    table := filter_table(phases, half, fc)
+    width := 2 * half
+    pieces := if m < 1024 then 1 else 64
+    parts := [
+        convert(
+            c.samples,
+            ch,
+            n,
+            up,
+            down,
+            phases,
+            half,
+            width,
+            table,
+            q * m / pieces,
+            (q + 1) * m / pieces,
+        ) par
+        for q in 0..pieces
+    ]
+    mut out := List[float]()
+    out.reserve(m * ch)
+    for part in parts
+        out.extend(part)
+    audio.Clip(rate: rate, channels: ch, samples: out)
+
+## Phase `p` (output time `k0 + p / phases` in input frames) weighs input
+## `k0 - half + 1 + u` by `table[p * width + u]`; each phase sums to 1.
+fn filter_table(phases int, half int, fc float) List[float]
+    width := 2 * half
+    beta := 9.0
+    i0b := bessel_i0(beta)
+    mut t := [0.0 for _ in 0..phases * width]
+    for p in 0..phases
+        mut sum := 0.0
+        for u in 0..width
+            tau := p.to_float() / phases.to_float() + (half - 1 - u).to_float()
+            r := tau / half.to_float()
+            w := if r.abs() >= 1.0 then 0.0 else bessel_i0(beta * (1.0 - r * r).sqrt()) / i0b
+            x := 3.141592653589793 * fc * tau
+            s := if x.abs() < 0.000000001 then 1.0 else x.sin() / x
+            t[p * width + u] = fc * s * w
+            sum += t[p * width + u]
+        for u in 0..width
+            t[p * width + u] = t[p * width + u] / sum
+    t
+
+fn bessel_i0(x float) float
+    mut sum := 1.0
+    mut term := 1.0
+    for k in 1..40
+        f := x / (2.0 * k.to_float())
+        term = term * f * f
+        sum += term
+    sum
+
+## Output frames `from..to`.
+fn convert(
+    x List[float],
+    ch int,
+    n int,
+    up int,
+    down int,
+    phases int,
+    half int,
+    width int,
+    table List[float],
+    from int,
+    to int,
+) List[float]
+    mut out := [0.0 for _ in 0..(to - from) * ch]
+    for j in from..to
+        num := j * down
+        k0 := num / up
+        p := if phases == up then num % up else (num % up) * phases / up
+        first := k0 - half + 1
+        row := p * width
+        for c in 0..ch
+            mut acc := 0.0
+            if first >= 0 and first + width <= n
+                for u in 0..width
+                    acc += x[(first + u) * ch + c] * table[row + u]
+            else
+                for u in 0..width
+                    k := first + u
+                    if k >= 0 and k < n
+                        acc += x[k * ch + c] * table[row + u]
+            out[(j - from) * ch + c] = acc
+    out
