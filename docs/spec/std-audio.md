@@ -257,7 +257,7 @@ is 0.0). `shift(x, channels, rate, semitones)` keeps the length: `stretch` by
 each read from its place scaled to the stretched length, divided by the sum of
 the windows (at least 1e-3).
 
-**std.audio.30** — `use std.audio.mel`: mel scales and filter banks, as librosa.
+**std.audio.33** — `use std.audio.mel`: mel scales and filter banks, as librosa.
 `hz_to_mel(f, htk: false)` is the Slaney scale (`3f / 200` under 1 kHz, `15 +
 ln(f / 1000) / (ln 6.4 / 27)` above), or with `htk` `2595 log10(1 + f / 700)`;
 `mel_to_hz` inverts it. `filters(rate, n_fft, n_mels, fmin: 0.0, fmax: 0.0, htk: false,
