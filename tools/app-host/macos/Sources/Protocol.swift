@@ -4,6 +4,7 @@
 
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// A drawing step of a canvas (std.app.3).
 enum Op {
@@ -216,7 +217,8 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
             if kind == "pick" {
                 // std.app.22: a native chooser; answered with `picked`.
                 let id = text(obj, "id"), prompt = text(obj, "prompt"), folders = flag(obj, "folders"), start = text(obj, "start")
-                DispatchQueue.main.async { showPick(id: id, prompt: prompt, folders: folders, start: start) }
+                let types = obj["types"] as? [String] ?? []
+                DispatchQueue.main.async { showPick(id: id, prompt: prompt, folders: folders, start: start, types: types) }
                 continue
             }
             if kind == "clipboard" {
@@ -398,10 +400,13 @@ final class MenuPicker: NSObject {
 
 /// std.app.22: shows an open panel for a folder or a file and answers with a `picked` event
 /// whose `text` is the chosen path, empty if the user cancelled.
-func showPick(id: String, prompt: String, folders: Bool, start: String) {
+func showPick(id: String, prompt: String, folders: Bool, start: String, types: [String] = []) {
     let panel = NSOpenPanel()
     panel.canChooseDirectories = folders
     panel.canChooseFiles = !folders
+    // `types` (ADR XXXX): only files with these extensions.
+    let allowed = types.compactMap { UTType(filenameExtension: $0) }
+    if !folders && !allowed.isEmpty { panel.allowedContentTypes = allowed }
     panel.allowsMultipleSelection = false
     panel.prompt = "Choose"
     panel.message = prompt

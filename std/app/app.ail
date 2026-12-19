@@ -358,12 +358,15 @@ pub struct Popup
     pub items List[str]
 
 ## A native file or folder chooser the app asks for (std.app.22). `start` is
-## the folder it opens in ("" for the host's choice).
+## the folder it opens in ("" for the host's choice). `types` limits a file
+## chooser to these extensions, without the dot and in any case ("mp3", "wav");
+## empty allows every file, and a folder chooser ignores it.
 pub struct Picker
     pub id str
     pub prompt str
     pub folders bool
     pub start str
+    pub types List[str] = []
 
 ## The window size an app asks for at start, in points (std.app.35, kksimp/ail#1752).
 pub struct WindowSize
@@ -991,17 +994,36 @@ fn measure_line(runs List[Measure]) str
     ]
     "\{\"v\":1,\"t\":\"measure\",\"runs\":{Json.Arr(items).to_text()}}"
 
-## The request for a native chooser (std.app.22).
-fn pick_line(k Picker) str
-    j := Json.Obj([
+## The request for a native chooser (std.app.22): the line `run` sends. A
+## file chooser with `types` carries them lower-cased, without dots; with none
+## the line is the same as before they existed.
+pub fn pick_line(k Picker) str
+    mut members := [
         member("v", num(1.0)),
         member("t", txt("pick")),
         member("id", txt(k.id)),
         member("prompt", txt(k.prompt)),
         member("folders", Json.Bool(k.folders)),
         member("start", txt(k.start)),
-    ])
-    j.to_text()
+    ]
+    types := pick_types(k)
+    if not types.is_empty()
+        members.push(member("types", Json.Arr([txt(t) for t in types])))
+    Json.Obj(members).to_text()
+
+## The extensions a file chooser sends: lower case, no leading dot, no blanks
+## or repeats; none for a folder chooser (std.app.22).
+fn pick_types(k Picker) List[str]
+    mut out := List[str]()
+    if k.folders
+        return out
+    for t in k.types
+        mut e := t.trim().to_lower()
+        while e.starts_with(".")
+            e = e.slice(1, e.len())
+        if e != "" and not out.contains(e)
+            out.push(e)
+    out
 
 ## The request for a native menu (std.app.18).
 fn popup_line(p Popup) str
