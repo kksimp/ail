@@ -1,0 +1,59 @@
+# conc.par.29: regions run while `task.hold(true)` holds the workers give the results of the
+# default pool: a list written by index, an `int` sum, a loop inside a chunk, a task started
+# and waited while held, a cap lowered between holds, and a hold turned off twice.
+
+fn weigh(i int, k int) int
+    mut s := 0
+    for j in 0..300
+        s += (i * j + k + j) % 17
+    s
+
+fn step(n int, k int) int
+    mut out := [0 for _ in 0..n]
+    par for i in 0..n
+        out[i] = weigh(i, k)
+    mut total := 0
+    par for i in 0..n
+        total += out[i] * (i % 5 + 1)
+    total
+
+fn inner(i int) int
+    mut out := [0 for _ in 0..64]
+    par for j in 0..64
+        out[j] = weigh(i, j)
+    mut s := 0
+    for v in out
+        s += v
+    s
+
+fn nested(n int) int
+    mut out := [0 for _ in 0..n]
+    par for i in 0..n
+        out[i] = inner(i)
+    mut s := 0
+    for v in out
+        s += v
+    s
+
+fn run(steps int) int
+    mut acc := 0
+    for k in 0..steps
+        acc += step(40 + k % 9, k)
+    acc
+
+fn main() ! Trapped
+    want := run(200)
+    want_nested := nested(16)
+    task.hold(true)
+    print("held {run(200) == want}")
+    print("nested {nested(16) == want_nested}")
+    h := spawn run(50)
+    print("task {h.wait()? == run(50)}")
+    task.hold(false)
+    task.hold(false)
+    task.set_threads(2)
+    task.hold(true)
+    task.hold(true)
+    print("two threads {run(200) == want}")
+    task.hold(false)
+    print("after {run(200) == want}")
