@@ -1,0 +1,48 @@
+# expr.loop.3, own.ref.4: the `for` copy rule of for_field_in_place.ail on a type that holds itself
+# (a tree's children). The tree adds nothing a field of it does not already hold, so a loop in a
+# function that reaches no `ref` reads the list in place, and one whose calls can reach the
+# caller's cell still keeps its own copy.
+struct H
+    name str
+
+struct Tree
+    name str
+    kids List[Tree] = []
+    items List[H] = []
+    cb fn() int
+
+fn grow(c ref Tree) int
+    c.items.push(H(name: "x"))
+    1
+
+fn lens(t Tree) int
+    mut n := 0
+    for h in t.items
+        n += h.name.len() + "{h.name}!".len()
+    for k in t.kids
+        n += lens(k)
+    n
+
+fn via_closure(t Tree) int
+    mut n := 0
+    for h in t.items
+        f := t.cb
+        n += f()
+    n
+
+fn first_with(t Tree, p str) int
+    for i in 0..t.kids.len()
+        if t.kids[i].name.starts_with(p)
+            return i
+    -1
+
+fn main()
+    leaf := Tree(name: "leaf", items: [H(name: "q")], cb: || 0)
+    c := ref Tree(name: "root", kids: [leaf, leaf], items: [H(name: "a"), H(name: "bc")], cb: || 0)
+    c.cb = || grow(c)
+    print(lens(c))
+    print(via_closure(c))
+    print(c.items.len())
+    print(lens(c))
+    print(first_with(c, "le"))
+    print(first_with(c, "zz"))

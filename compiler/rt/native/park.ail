@@ -317,10 +317,13 @@ fn park_poll_with(pf int, n int, ms int, flags int) int
     w := park_here()
     if w == 0 or not park_set(w)
         return PARK_NO
-    due := if ms < 0 then 0 else time_mono_ns() + ms * 1000000
+    # One clock read serves the deadline, the spin window and the first look at the time.
+    t0 := time_mono_ns()
+    due := if ms < 0 then 0 else t0 + ms * 1000000
     ts := alloc(16, KIND_BYTES)
     mut nap := 1
-    spin := time_mono_ns() + PARK_SPIN_NS
+    spin := t0 + PARK_SPIN_NS
+    mut first := true
     rec := load64(w + PW_REC)
     # A cancel of this task pokes the worker, which readies the task (`park_cancel_scan`, #2525).
     if rec != 0
@@ -339,7 +342,8 @@ fn park_poll_with(pf int, n int, ms int, flags int) int
         if task_cancelled()
             park_unblock(rec)
             return PARK_CANCELLED
-        now := time_mono_ns()
+        now := if first then t0 else time_mono_ns()
+        first = false
         if due != 0 and now >= due
             park_unblock(rec)
             return 0
