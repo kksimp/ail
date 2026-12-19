@@ -284,6 +284,20 @@ fn Gen.prologue(mut self)
     if 8 * (self.saved.len() + self.slots) > 32760
         unreachable("a64: frame of {self.frame} bytes is too large")
     self.adjust_sp("sub", self.frame)
+    # The frame starts zeroed (mem.gc.12): a slot not yet written would
+    # otherwise hold a word an earlier call left there, which the
+    # collector's conservative scan of the stack takes for a root.
+    # From the top down, the order the stack grows in; `stp` reaches 504
+    # bytes up.
+    if not mir.opt_off("framezero")
+        mut k := self.frame - 16
+        while k >= 0
+            if k <= 504
+                self.a.stp_off(XZR, XZR, SP, k)
+            else
+                self.a.str(XZR, SP, k + 8)
+                self.a.str(XZR, SP, k)
+            k -= 16
     if self.wrap < 0
         self.save_saved(true)
 

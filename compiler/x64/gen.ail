@@ -287,6 +287,16 @@ fn Gen.prologue(mut self, slots int)
         size += ints
     if size > 0
         self.a.alu_ri("sub", RSP, size)
+        # The frame starts zeroed (mem.gc.12): a slot not yet written would
+        # otherwise hold a word an earlier call left there, which the
+        # collector's conservative scan of the stack takes for a root.
+        # From the top down, the order the stack grows in (a Windows guard
+        # page is met first).
+        if not mir.opt_off("framezero")
+            mut k := size - 8
+            while k >= 0
+                self.a.mov_mi(at(RSP, k), 0)
+                k -= 8
     if self.wrap < 0
         self.save_registers(true)
 

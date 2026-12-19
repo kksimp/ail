@@ -1375,3 +1375,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1633](1633-std-stats-signal-helpers.md) | `std.stats`: `interp`, `gradient`, `argmax`, `nanmedian` (std.stats.13-16) *(delegated)* | Accepted | 2026-12-19 |
 | [1634](1634-fs-write-atomic.md) | `fs.write_atomic`: replace a file through a temporary file and a rename (`std.fs.57`) *(delegated)* | Accepted | 2026-12-19 |
 | [1635](1635-json-with-opt-strs.md) | `Json.with_opt` (leave out a missing optional) and `Json.strs` (`json.query.7`) *(delegated)* | Accepted | 2026-12-19 |
+| [1652](1652-frames-start-zeroed.md) | Native stack frames start zeroed, so the conservative stack scan does not keep a returned call's garbage (`mem.gc.12`) *(delegated)* | Accepted | 2026-12-19 |
