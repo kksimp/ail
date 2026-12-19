@@ -1029,6 +1029,43 @@ of the key at position `t` for the query at `p` gains `slope * (t - p)` after th
 window, in `Decoder.step` and `Prefiller.run` (`attn_scores_opt_tok_f32`). A model with it is not `plain()`.
 tests/cases/std_gpu_token_ln.ail covers it. *(ADR pending)*
 
+## 1-D convolutions (`std.gpu.conv`)
+
+**std.gpu.66** — *(experimental)* `use std.gpu.conv`: `conv.open(dev)?` compiles `conv_win_f32`, the product of f32
+weights (`heads` rows of `k` numbers) with f32 activations read as overlapping windows, so a 1-D conv needs no im2col copy
+(kksimp/ail#2814). `cv.job(w, x, b, sa, sib, res, out, s)` is one dispatch for `run_all`, sized by a `conv.Shape`: key `t`
+(of `n`) is `k` numbers of `x` from element `xbase + t * step`, read `ch` at a time from rows `rj` elements apart, so with
+time-major rows of `ch` channels and tap-major weights (`std.audio.conv`'s layout) `step = stride * ch` and `rj = dil * ch`
+make a conv of any stride and dilation. With `snake` each number `v` is read as `v + sib[c] * sin(sa[c] * v)^2`, `c` its
+place modulo `ch`; then `bias` adds `b[h]` and `res` adds `res` at the output's place. Output `(t, h)` goes to row
+`t * om + oa + h / pw`, column `h % pw` (`ostride` numbers a row), and rows outside `0..orows` are dropped: a plain conv has
+`pw = heads`, `om = 1`, `oa = 0`, and a transposed conv by `s` with kernel `2 s` is one job of `s * oc` heads (phase `r`,
+channel `o` at head `r * oc + o`) over keys of two input rows with `pw = oc`, `om = s`, `oa = -s / 2`. Every element read
+must lie inside `x` (pad with zero rows; the snake of 0 is 0). Tiles of 64 keys by 64 heads, 256 threads of 4 x 4 f32
+sums, fused multiply-adds in the order of the `k` numbers; no bit promise against the CPU. It runs on Metal, and where
+`dev.msl()` on Vulkan and CUDA through `std.gpu.msl`. `tools/gpu/test_convwin.sh` runs the kernel as C++ against convs in
+double; tests/cases/std_gpu_conv.ail checks its translation on every host and, where a device runs it, plain, strided,
+dilated and transposed convs within `1e-3` of convs computed in AIL. *(ADR pending)*
+
+```ail rules=std.gpu.66 norun
+use std.gpu
+use std.gpu.conv
+
+fn main() ! gpu.GpuError
+    dev := gpu.open()?
+    cv := conv.open(dev)?
+    # a k3 conv of 2 channels to 1 over 4 rows, padding 1: rows 0 and 5 of x are zero
+    x := dev.buffer(12 * 4)?
+    x.write_f32([0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.0, 0.0])
+    w := dev.buffer(6 * 4)?
+    w.write_f32([1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
+    out := dev.buffer(4 * 4)?
+    s := conv.Shape(n: 4, heads: 1, k: 6, step: 2, xbase: 0, ch: 2, rj: 2, ostride: 1, om: 1, oa: 0, orows: 4, pw: 1,
+        snake: false, res: false, bias: false)
+    dev.run_all([cv.job(w, x, w, w, w, w, out, s)])?
+    print(out.read_f32(4))
+```
+
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,

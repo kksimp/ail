@@ -1,0 +1,178 @@
+## std.gpu.66: the windowed product of 1-D convs (`std.gpu.conv`, `tools/gpu/msl/convwin.h`). On every host its MSL
+## translates to SPIR-V and PTX; where a device runs std.gpu's MSL, convs of several strides and dilations, with and
+## without the snake, bias and residual, and transposed convs with their phases in their rows, are within `1e-3` of the
+## convs computed here. Prints `gpu conv ok` on every host.
+use std.gpu
+use std.gpu.conv
+use std.gpu.msl
+use std.gpu.ptx
+
+## A test number: a multiple of 1/16 in [-0.6875, 0.6875].
+fn val(i int, seed int) float
+    ((i * seed + 3) % 23).to_float() * 0.0625 - 0.6875
+
+## `n` test numbers.
+fn vals(n int, seed int) List[float]
+    mut out := List[float]()
+    for i in 0..n
+        out.push(val(i, seed))
+    out
+
+## `n` numbers `a + d * i`.
+fn ramp(n int, a float, d float) List[float]
+    mut out := List[float]()
+    for i in 0..n
+        out.push(a + d * i.to_float())
+    out
+
+fn snake(v float, a float, ib float) float
+    q := (a * v).sin()
+    v + ib * q * q
+
+fn buf(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
+    b := dev.buffer(xs.len().max(1) * 4)?
+    if xs.len() > 0
+        b.write_f32(xs)
+    b
+
+## The largest difference of a conv of `ic` -> `oc` channels, `kt` taps, stride `st`, padding `pad` and dilation `dl` over
+## `nt` rows from the one computed here.
+fn conv_case(dev gpu.Device, cv conv.Conv, ic int, oc int, kt int, st int, pad int, dl int, nt int, sn bool, rs bool) float ! gpu.GpuError
+    prow := pad + dl * kt + st
+    rows := nt + 2 * prow
+    mut x := List[float]()
+    for i in 0..rows * ic
+        r := i / ic
+        x.push(if r >= prow and r < prow + nt then val((r - prow) * ic + i % ic, 11) else 0.0)
+    w := vals(oc * kt * ic, 7)
+    b := vals(oc, 5)
+    sa := ramp(ic, 0.5, 0.25)
+    sib := ramp(ic, 1.5, -0.125)
+    n := (nt + 2 * pad - dl * (kt - 1) - 1) / st + 1
+    res := vals(n * oc, 13)
+    out := dev.buffer(n * oc * 4)?
+    s := conv.Shape(
+        n: n,
+        heads: oc,
+        k: kt * ic,
+        step: st * ic,
+        xbase: (prow - pad) * ic,
+        ch: ic,
+        rj: dl * ic,
+        ostride: oc,
+        om: 1,
+        oa: 0,
+        orows: n,
+        pw: oc,
+        snake: sn,
+        res: rs,
+        bias: true,
+    )
+    rb := buf(dev, res)?
+    dev.run_all([cv.job(buf(dev, w)?, buf(dev, x)?, buf(dev, b)?, buf(dev, sa)?, buf(dev, sib)?, rb, out, s)])?
+    got := out.read_f32(n * oc)
+    mut worst := 0.0
+    for t in 0..n
+        for o in 0..oc
+            mut acc := b[o]
+            for j in 0..kt
+                u := t * st - pad + j * dl
+                if u < 0 or u >= nt
+                    continue
+                for c in 0..ic
+                    v := val(u * ic + c, 11)
+                    acc += w[o * kt * ic + j * ic + c] * (if sn then snake(v, sa[c], sib[c]) else v)
+            if rs
+                acc += res[t * oc + o]
+            worst = worst.max((acc - got[t * oc + o]).abs())
+    worst
+
+## The largest difference of a transposed conv by `st` (kernel `2 st`, padding `st / 2`, snake'd input) of `ic` -> `oc`
+## over `nt` rows, made as one job of `st * oc` heads over keys of two rows, from the one computed here.
+fn convt_case(dev gpu.Device, cv conv.Conv, ic int, oc int, st int, nt int) float ! gpu.GpuError
+    k := 2 * st
+    pad := st / 2
+    wt := vals(ic * oc * k, 17)
+    mut w := List[float]()
+    for r in 0..st
+        for o in 0..oc
+            for i in 0..ic
+                w.push(wt[(i * oc + o) * k + r + st])
+            for i in 0..ic
+                w.push(wt[(i * oc + o) * k + r])
+    bo := vals(oc, 3)
+    mut b := List[float]()
+    for r in 0..st
+        b.extend(bo)
+    sa := ramp(ic, 0.75, 0.25)
+    sib := ramp(ic, 1.25, 0.0)
+    mut x := List[float]()
+    for i in 0..(nt + 2) * ic
+        r := i / ic
+        x.push(if r >= 1 and r <= nt then val((r - 1) * ic + i % ic, 19) else 0.0)
+    orows := nt * st
+    out := dev.buffer(orows * oc * 4)?
+    s := conv.Shape(
+        n: nt + 1,
+        heads: st * oc,
+        k: 2 * ic,
+        step: ic,
+        xbase: 0,
+        ch: ic,
+        rj: ic,
+        ostride: oc,
+        om: st,
+        oa: -pad,
+        orows: orows,
+        pw: oc,
+        snake: true,
+        res: false,
+        bias: true,
+    )
+    dev.run_all([cv.job(buf(dev, w)?, buf(dev, x)?, buf(dev, b)?, buf(dev, sa)?, buf(dev, sib)?, out, out, s)])?
+    got := out.read_f32(orows * oc)
+    mut worst := 0.0
+    for o in 0..orows
+        for c in 0..oc
+            mut acc := bo[c]
+            for t in 0..nt
+                kk := o + pad - t * st
+                if kk < 0 or kk >= k
+                    continue
+                for i in 0..ic
+                    acc += wt[(i * oc + c) * k + kk] * snake(val(t * ic + i, 19), sa[i], sib[i])
+            worst = worst.max((acc - got[o * oc + c]).abs())
+    worst
+
+fn main() ! gpu.GpuError
+    lib := msl.compile(conv.CONV_MSL) else e
+        assert(false, "{e.why}")
+        return
+    kn := lib.kernel("conv_win_f32") else e
+        assert(false, "{e.why}")
+        return
+    assert(kn.nbufs == 7 and kn.nconsts == 13, "conv_win_f32: 7 buffers, 13 constants")
+    _ := ptx.from_spirv(kn.words) else e
+        assert(false, "{e.why}")
+        ""
+    dev := gpu.open() else
+        print("gpu conv ok")
+        return
+    if not dev.msl()
+        print("gpu conv ok")
+        return
+    cv := conv.open(dev)?
+    for c in [
+        [3, 5, 7, 1, 3, 1, 40, 0, 0],
+        [8, 70, 7, 1, 9, 3, 130, 1, 1],
+        [4, 6, 8, 4, 2, 1, 150, 1, 0],
+        [5, 3, 3, 2, 1, 2, 77, 0, 1],
+        [16, 66, 1, 1, 0, 1, 200, 1, 1],
+        [64, 128, 7, 1, 3, 1, 70, 1, 0],
+    ]
+        err := conv_case(dev, cv, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7] == 1, c[8] == 1)?
+        assert(err <= 0.001, "conv {c}: off by {err}")
+    for c in [[4, 6, 4, 9], [20, 33, 10, 7], [17, 5, 2, 70]]
+        err := convt_case(dev, cv, c[0], c[1], c[2], c[3])?
+        assert(err <= 0.001, "convT {c}: off by {err}")
+    print("gpu conv ok")
