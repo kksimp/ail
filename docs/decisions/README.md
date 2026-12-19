@@ -1355,6 +1355,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1581](1581-lazy-key-cache-block.md) | A `str`-keyed table's key cache is a block of its own, shared and empty until a lookup first finds a key: an empty `Map[str, _]` goes from 523 to about 205 instructions (native.map.3; amends native.map.1 and ADR 0936) *(delegated)* | Accepted | 2026-12-16 |
 | [1597](1597-lines-walk-in-place.md) | `for line in s.lines()` walks the text in place, one line a turn (`AIL_OPT_OFF=lineswalk`) *(delegated)* | Accepted | 2026-12-16 |
 | [1620](1620-audio-float-routes-and-input-stream.md) | The audio host takes float stream writes, counts output changes on the stream status, and records continuously (`input_open`, `input_read`) *(delegated)* | Accepted | 2026-12-19 |
+| [1623](1623-audio-file-writers.md) | WAV writers of every kind in FFmpeg's layout (`std.audio.wav`), every kind read by `decode_wav`, and a FLAC encoder at FFmpeg's default level on all cores (`std.audio.flac`) *(delegated)* | Accepted | 2026-12-19 |
 | [1650](1650-task-whole-rounds.md) | `task.whole_rounds(n)`: the task count nearest `n` that the pool runs in whole rounds of equal chunks (conc.par.29) *(delegated)* | Accepted | 2026-12-19 |
 | [1588](1588-explain-entry-budget.md) | `ail explain` prints a plain example only while the entry stays within 450 characters (explain.cover.4 mean stays under 400; amends ADR 0336 and ADR 1314) *(delegated)* | Accepted | 2026-12-17 |
 | [1585](1585-rows-q3k-sb.md) | `ys.rows_q3_k_sb(...)`: Q3_K rows with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.81) *(delegated)* | Accepted | 2026-12-13 |
@@ -1362,3 +1363,11 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1579](1579-free-dead-temporary-strings.md) | Proven-dead temporary strings go back to the free list after their last use, when at least 1 MB is live (native.scopefree.1) *(delegated)* | Accepted | 2026-12-16 |
 | [1592](1592-list-f32-four-bytes.md) | Native `List[f32]` holds four bytes per element: loads widen, stores narrow, word-reading operations read a widened copy (#2644) *(delegated; number provisional)* | Accepted | 2026-12-13 |
 | [1593](1593-f32-list-lanes.md) | Loops over `List[f32]` in lanes: single-precision lanes when every operation is an `f32` one, else doubles loaded widened and stored narrowed (native.vec.14, #2644) *(delegated; number provisional)* | Accepted | 2026-12-13 |
+| [1622](1622-std-audio-sound-toolkit.md) | `std.audio` sound toolkit: FFT and STFT, limiter, loudness, resampler, pitch (std.audio.16-22) *(delegated)* | Accepted | 2026-12-19 |
+| [1624](1624-std-h264-mp4-aac-writers.md) | `std.video.h264`, `std.media.mp4`, `std.audio.aac`: H.264 High + AAC-LC MP4 writing in AIL *(delegated)* | Accepted | 2026-12-19 |
+| [1625](1625-std-app-pick-types.md) | `std.app` file chooser limited to file types: `Picker.types` (std.app.22) *(delegated)* | Accepted | 2026-12-19 |
+| [1626](1626-std-jpeg-encode.md) | `jpeg.encode`: baseline 4:2:0 JPEG with the Annex K tables scaled by quality (std.jpeg.8) *(delegated)* | Accepted | 2026-12-19 |
+| [1627](1627-std-font-outlines.md) | `std.font`: TrueType outlines, text masks, strokes and painting *(delegated)* | Accepted | 2026-12-19 |
+| [1629](1629-std-app-cursor-and-tooltip.md) | `std.app`: `Cursor` (pointer shape) and `Tip` (tooltip) ops over canvas rectangles (std.app.41-42) *(delegated)* | Accepted | 2026-12-19 |
+| [1630](1630-std-app-font-features.md) | `std.app`: `StrFeatures` and `Measure.features`, CSS `font-feature-settings` on a text run (std.app.43) *(delegated)* | Accepted | 2026-12-19 |
+| [1631](1631-std-app-input-methods.md) | `std.app`: `Caret` op makes a canvas a text field; input methods commit `key` events per grapheme and report composition as `compose` (std.app.44) *(delegated)* | Accepted | 2026-12-19 |
