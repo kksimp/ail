@@ -228,6 +228,18 @@ is 0.0). `shift(x, channels, rate, semitones)` keeps the length: `stretch` by
 each read from its place scaled to the stretched length, divided by the sum of
 the windows (at least 1e-3).
 
+**std.audio.28** — `use std.audio.align`: `dtw(cost, n, m, single: false)` is the
+cheapest monotone path through an `n` by `m` row-major cost matrix from (0, 0) to
+(n - 1, m - 1), each step one row, one column or both: the path's row indices and
+column indices in order. Running costs start at 0.0 in the corner and infinity on
+the edges; a cell takes the least of its three predecessors, ties to the diagonal,
+then the row step, then the column step, and the trace back from the far corner
+follows the column edge to the start: openai-whisper's `dtw_cpu`. With `single`
+each running cost is rounded to `f32`. `median_filter(x, rows, width)` replaces each
+of a row's numbers by the median of the `width` (odd) numbers centred on it, the row
+reflected at its ends without repeating the edge; a row of at most `width / 2`
+numbers is unchanged.
+
 ## Rejected alternatives
 
 - Callbacks from the audio thread into AIL: break `ffi.decl.3` and risk GC pauses in real time.
