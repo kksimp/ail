@@ -1,9 +1,10 @@
 ## `rt.vec_att32(blk)` (type.bytes.65): `attend_f16`'s whole call on x86-64 with AVX2 and FMA, eight singles a ymm
 ## register. The AIL body of `att32_def` (compiler/rt/native/att32.ail) is the definition, which this equals bit for bit:
-## - each key is widened (`vcvtph2ps`) once a block into a scratch of singles, position by position, and the values are
-##   widened and turned to position by position (8 x 8 transposes: `vunpcklps`, `vshufps`, `vperm2f128`), once a block
-##   for every row;
-## - each block's keys are also turned to feature by position (8 x 8 transposes) at blk[152], and `scores_pass` computes the
+## - each block's keys are widened (`vcvtph2ps`) and turned to feature by position (8 x 8 transposes: `vunpcklps`,
+##   `vshufps`, `vperm2f128`) at blk[152], a whole block straight from the cache (`keys_by_feature_f16`), the last block
+##   through a scratch of singles position by position; the values are widened and turned to position by position
+##   (8 x 8 transposes) once a block for every row, after the scores (`values_f16`), so that a one-row call's chain of
+##   score fused multiply-adds runs beside that work; `scores_pass` computes the
 ##   scores of 6, 4, 2 or 1 rows at a time (4, 2, 1 with a soft cap): two ymm registers the 16 positions of a row, each
 ##   feature fused in in order against a broadcast query number, so no sums across lanes; times `k`, `c * tanh32` with a
 ##   soft cap, masked and stored at r15 + 64 * row;
@@ -199,6 +200,15 @@ fn block_body(mut a Asm)
     a.mov_rm(R10x(), at_index(R10x(), 8, 8, 0))
     a.alu_ri("add", R10x(), 16)
     a.alu_rm("add", R10x(), at(RDI, 40))
+    # A whole block (16 positions any row reaches) is widened straight into the feature-by-position scratch
+    # (`keys_by_feature_f16`), with no scratch of singles position by position between.
+    l_keys := a.label()
+    a.mov_ri(RAX, 16)
+    a.alu_rr("cmp", RCX, RAX)
+    a.jcc(CC_NE, l_keys)
+    keys_by_feature_f16(mut a)
+    a.jmp(l_wide)
+    a.bind(l_keys)
     a.mov_rr(RDX, 13)
     a.mov_rr(RBP, RCX)
     l_key := a.label()
@@ -216,38 +226,7 @@ fn block_body(mut a Asm)
     a.alu_rm("add", R10x(), at(RDI, 48))
     a.alu_ri("sub", RBP, 1)
     a.jcc(CC_NE, l_key)
-    # Values: rax the 8 features' rows, rdx their column in the scratch, rbp the features left.
-    a.mov_rm(RAX, at(RDI, 56))
-    a.mov_rm(RAX, at_index(RAX, 8, 8, 0))
-    a.alu_ri("add", RAX, 16)
-    a.alu_rm("add", RAX, at(RDI, 64))
-    a.mov_rr(RDX, 14)
-    a.mov_rm(RBP, at(RDI, 16))
-    l_v := a.label()
-    a.bind(l_v)
-    for h in 0..2
-        for f in 0..8
-            a.vex256_rm(1, 2, 19, f, 0, at(RAX, 32 * f + 16 * h))
-        for p in 0..4
-            a.vex256_rr(0, 1, 20, 8 + 2 * p, 2 * p, 2 * p + 1)
-            a.vex256_rr(0, 1, 21, 9 + 2 * p, 2 * p, 2 * p + 1)
-        for p in 0..2
-            for s in 0..2
-                for hi in 0..2
-                    a.vex256_rr(0, 1, 198, 4 * p + 2 * s + hi, 8 + 4 * p + s, 10 + 4 * p + s)
-                    a.byte(if hi == 0 then 68 else 238)
-        # ymm(2s + hi) of the first four features and ymm(4 + 2s + hi) of the last four: position 2s + hi (+ 4).
-        a.mov_rr(RCX, RSI)
-        a.imul_rri(RCX, RCX, 8 * h)
-        a.alu_rr("add", RCX, RDX)
-        for k in 0..8
-            a.vperm2f128(8, k % 4, 4 + k % 4, if k < 4 then 32 else 49)
-            a.vmovups_mr(at(RCX, 0), 8)
-            a.alu_rr("add", RCX, RSI)
-    a.alu_ri("add", RAX, 256)
-    a.alu_ri("add", RDX, 32)
-    a.alu_ri("sub", RBP, 8)
-    a.jcc(CC_NE, l_v)
+    keys_by_feature(mut a)
     a.jmp(l_wide)
     a.bind(l_q8)
     l_f32 := a.label()
@@ -255,16 +234,26 @@ fn block_body(mut a Asm)
     a.jcc(CC_E, l_f32)
     widen_q8(mut a, 32, 40, 48, 13)
     widen_q8(mut a, 56, 64, 176, 14)
-    a.jmp(l_wide)
+    l_kbf := a.label()
+    a.jmp(l_kbf)
     a.bind(l_f32)
     copy_f32(mut a, 32, 40, 48, 13)
     copy_f32(mut a, 56, 64, 176, 14)
-    a.bind(l_wide)
+    a.bind(l_kbf)
     keys_by_feature(mut a)
+    a.bind(l_wide)
     prefetch_ahead(mut a)
     # The rows: their scores six rows at a time, then their softmax and their outputs a row at a time, each a pass over
     # the rows so that one row's chains run beside the next's.
     scores_pass(mut a)
+    # A half-precision cache's values widened after the scores, which they do not touch: with one or two rows the
+    # scores are a chain of fused multiply-adds a feature long, and the widening's work runs beside its tail.
+    l_vdone := a.label()
+    a.mov_rm(RAX, at(RDI, 168))
+    a.alu_ri("cmp", RAX, 0)
+    a.jcc(CC_NE, l_vdone)
+    values_f16(mut a)
+    a.bind(l_vdone)
     for phase in 1..3
         rows_pass(mut a, phase)
 
@@ -439,6 +428,79 @@ fn keys_by_feature(mut a Asm)
             a.vperm2f128(8, k % 4, 4 + k % 4, if k < 4 then 32 else 49)
             a.vmovups_mr(at(R10x(), 64 * k + 32 * h), 8)
     a.alu_ri("add", RAX, 32)
+    a.alu_ri("add", R10x(), 512)
+    a.alu_ri("sub", RBP, 1)
+    a.jcc(CC_NE, l_t)
+
+## A half-precision block's values (feature by feature, 16 positions a row) widened and turned to position by position
+## into the scratch at r14 (8 x 8 transposes). rax, rcx, rdx and rbp are free.
+fn values_f16(mut a Asm)
+    # Values: rax the 8 features' rows, rdx their column in the scratch, rbp the features left.
+    a.mov_rm(RAX, at(RDI, 56))
+    a.mov_rm(RAX, at_index(RAX, 8, 8, 0))
+    a.alu_ri("add", RAX, 16)
+    a.alu_rm("add", RAX, at(RDI, 64))
+    a.mov_rr(RDX, 14)
+    a.mov_rm(RBP, at(RDI, 16))
+    l_v := a.label()
+    a.bind(l_v)
+    for h in 0..2
+        for f in 0..8
+            a.vex256_rm(1, 2, 19, f, 0, at(RAX, 32 * f + 16 * h))
+        for p in 0..4
+            a.vex256_rr(0, 1, 20, 8 + 2 * p, 2 * p, 2 * p + 1)
+            a.vex256_rr(0, 1, 21, 9 + 2 * p, 2 * p, 2 * p + 1)
+        for p in 0..2
+            for s in 0..2
+                for hi in 0..2
+                    a.vex256_rr(0, 1, 198, 4 * p + 2 * s + hi, 8 + 4 * p + s, 10 + 4 * p + s)
+                    a.byte(if hi == 0 then 68 else 238)
+        # ymm(2s + hi) of the first four features and ymm(4 + 2s + hi) of the last four: position 2s + hi (+ 4).
+        a.mov_rr(RCX, RSI)
+        a.imul_rri(RCX, RCX, 8 * h)
+        a.alu_rr("add", RCX, RDX)
+        for k in 0..8
+            a.vperm2f128(8, k % 4, 4 + k % 4, if k < 4 then 32 else 49)
+            a.vmovups_mr(at(RCX, 0), 8)
+            a.alu_rr("add", RCX, RSI)
+    a.alu_ri("add", RAX, 256)
+    a.alu_ri("add", RDX, 32)
+    a.alu_ri("sub", RBP, 8)
+    a.jcc(CC_NE, l_v)
+
+## `keys_by_feature` of a whole block of a half-precision cache read from the cache itself: the 8 positions of each
+## 8 x 8 tile widened (`vcvtph2ps`) from their keys' bytes (r10 the first key's, `[rdi + 48]` apart) into the registers
+## the transpose takes, so the singles are those the scratch held. rax, rcx, rdx, rbp and r11 are free; r10 is used up.
+fn keys_by_feature_f16(mut a Asm)
+    a.mov_rr(RAX, R10x())
+    a.mov_rm(R10x(), at(RDI, 152))
+    a.mov_rm(R11x(), at(RDI, 48))
+    a.mov_rm(RBP, at(RDI, 16))
+    a.shift_ri("shr", RBP, 3)
+    l_t := a.label()
+    a.bind(l_t)
+    for h in 0..2
+        a.mov_rr(RCX, RAX)
+        if h == 1
+            a.mov_rr(RDX, R11x())
+            a.shift_ri("shl", RDX, 3)
+            a.alu_rr("add", RCX, RDX)
+        for f in 0..8
+            a.vex256_rm(1, 2, 19, f, 0, at(RCX, 0))
+            if f < 7
+                a.alu_rr("add", RCX, R11x())
+        for p in 0..4
+            a.vex256_rr(0, 1, 20, 8 + 2 * p, 2 * p, 2 * p + 1)
+            a.vex256_rr(0, 1, 21, 9 + 2 * p, 2 * p, 2 * p + 1)
+        for p in 0..2
+            for s in 0..2
+                for hi in 0..2
+                    a.vex256_rr(0, 1, 198, 4 * p + 2 * s + hi, 8 + 4 * p + s, 10 + 4 * p + s)
+                    a.byte(if hi == 0 then 68 else 238)
+        for k in 0..8
+            a.vperm2f128(8, k % 4, 4 + k % 4, if k < 4 then 32 else 49)
+            a.vmovups_mr(at(R10x(), 64 * k + 32 * h), 8)
+    a.alu_ri("add", RAX, 16)
     a.alu_ri("add", R10x(), 512)
     a.alu_ri("sub", RBP, 1)
     a.jcc(CC_NE, l_t)
