@@ -1,0 +1,203 @@
+## std.kit.scroll: scroll views with an overlay scroller, and lazy stacks of rows (std.kit.7, ADR 1632).
+## Scroll views: SwiftUI's ScrollView, ScrollViewReader.scrollTo and LazyVStack,
+## drawn on a canvas. Ported from the Swift app (claude/project-thread-iqdd3z,
+## 84610786, 2026-12-19): Chat.swift, EditPieces.swift, LineEditorView.swift.
+##
+## Animations are a function of time: the app passes `now` (ms, any monotonic
+## clock) and keeps asking for frames while `moving(now)` is true.
+use std.app
+use std.kit
+
+## How long the overlay scroller stays after the last scroll, then fades (ms).
+pub SCROLLER_HOLD := 800.0
+pub SCROLLER_FADE := 300.0
+
+## A vertical scroll position over content taller than its viewport.
+pub struct Scroll
+    ## The offset: how far the content is scrolled up, in points.
+    pub y float = 0.0
+    ## The content's height and the viewport's.
+    pub content float = 0.0
+    pub view float = 0.0
+    from_y float = 0.0
+    to_y float = 0.0
+    ## When the running `scroll_to` animation started (ms), negative when none.
+    anim_at float = -1.0
+    anim_ms float = 0.0
+    ## When the user last scrolled (ms), for the overlay scroller.
+    touched_at float = -1000000000.0
+
+pub fn Scroll.new() Scroll
+    Scroll()
+
+## The largest offset: the content's bottom at the viewport's bottom.
+pub fn Scroll.max_y(self) float
+    (self.content - self.view).max(0.0)
+
+## Sets the sizes (after a layout or a window resize) and keeps the offset inside them.
+pub fn Scroll.resize(mut self, view float, content float)
+    self.view = view
+    self.content = content
+    self.y = self.y.min(self.max_y()).max(0.0)
+    self.to_y = self.to_y.min(self.max_y()).max(0.0)
+
+## A wheel or trackpad `scroll` event's `dy`: stops any animation and moves.
+pub fn Scroll.wheel(mut self, dy float, now float)
+    self.anim_at = -1.0
+    self.y = (self.y + dy).min(self.max_y()).max(0.0)
+    self.touched_at = now
+
+## Scrolls so that the item at `top` with `height` (content coordinates) sits
+## with its `anchor` point (0 top, 0.5 centre, 1 bottom) at the viewport's
+## same point: `proxy.scrollTo(id, anchor:)`. `ms` 0 jumps.
+pub fn Scroll.scroll_to(mut self, top float, height float, anchor float, now float, ms float)
+    target := top + height * anchor - self.view * anchor
+    self.animate(target, now, ms)
+
+## Scrolls as little as needed to show the item: `proxy.scrollTo(id)` with no anchor.
+pub fn Scroll.reveal(mut self, top float, height float, now float, ms float)
+    cur := self.at(now)
+    if top < cur
+        self.animate(top, now, ms)
+    elif top + height > cur + self.view
+        self.animate(top + height - self.view, now, ms)
+
+## Scrolls to the bottom (a chat's newest message).
+pub fn Scroll.to_end(mut self, now float, ms float)
+    self.animate(self.max_y(), now, ms)
+
+fn Scroll.animate(mut self, target float, now float, ms float)
+    to := target.min(self.max_y()).max(0.0)
+    if ms <= 0.0
+        self.y = to
+        self.anim_at = -1.0
+        return
+    self.from_y = self.at(now)
+    self.to_y = to
+    self.anim_at = now
+    self.anim_ms = ms
+
+## The offset at time `now`, with any running animation.
+pub fn Scroll.at(self, now float) float
+    if self.anim_at < 0.0
+        return self.y
+    t := ((now - self.anim_at) / self.anim_ms).min(1.0).max(0.0)
+    self.from_y + (self.to_y - self.from_y) * kit.ease_out(t)
+
+## Commits the offset at `now`; true while an animation still runs.
+pub fn Scroll.tick(mut self, now float) bool
+    if self.anim_at < 0.0
+        return false
+    self.y = self.at(now)
+    if now - self.anim_at >= self.anim_ms
+        self.y = self.to_y
+        self.anim_at = -1.0
+        return false
+    true
+
+## Whether the app should keep drawing frames: an animation runs or the scroller fades.
+pub fn Scroll.moving(self, now float) bool
+    if self.anim_at >= 0.0
+        return true
+    age := now - self.touched_at
+    age >= 0.0 and age < SCROLLER_HOLD + SCROLLER_FADE
+
+## The overlay scroller's opacity, 0 to 1.
+pub fn Scroll.scroller_alpha(self, now float) float
+    if self.max_y() <= 0.0
+        return 0.0
+    if self.anim_at >= 0.0
+        return 1.0
+    age := now - self.touched_at
+    if age < 0.0 or age >= SCROLLER_HOLD + SCROLLER_FADE
+        return 0.0
+    if age <= SCROLLER_HOLD
+        return 1.0
+    1.0 - (age - SCROLLER_HOLD) / SCROLLER_FADE
+
+## The scroller knob's top and length inside a track of `track` points.
+pub fn Scroll.knob(self, now float, track float)(float, float)
+    if self.content <= 0.0
+        return (0.0, track)
+    len := (track * self.view / self.content).max(KNOB_MIN).min(track)
+    span := self.max_y()
+    top := if span <= 0.0 then 0.0 else (track - len) * self.at(now) / span
+    (top, len)
+
+## macOS overlay scroller: a 7-point knob, 2 points in from the edge, 20 at the shortest.
+pub KNOB_W := 7.0
+pub KNOB_INSET := 2.0
+pub KNOB_MIN := 20.0
+
+## Draws the overlay scroller at the right edge of the viewport at (x, y, w, h).
+pub fn Scroll.draw_scroller(
+    self,
+    mut c kit.Canvas,
+    x float,
+    y float,
+    w float,
+    h float,
+    dark bool,
+    now float,
+)
+    a := self.scroller_alpha(now)
+    if a <= 0.0
+        return
+    top, len := self.knob(now, h - 2.0 * KNOB_INSET)
+    color := if dark then 0xffffff else 0x000000
+    c.round_a(
+        x + w - KNOB_W - KNOB_INSET,
+        y + KNOB_INSET + top,
+        KNOB_W,
+        len,
+        KNOB_W / 2.0,
+        color,
+        a * 0.45,
+    )
+
+## Starts drawing scrolled content: clips to the viewport. Content drawn
+## between this and `end_view` goes at `y - scroll.at(now)`.
+pub fn begin_view(mut c kit.Canvas, x float, y float, w float, h float)
+    c.clip(x, y, w, h)
+
+pub fn end_view(mut c kit.Canvas)
+    c.unclip()
+
+## Item tops for a stack of items: LazyVStack's layout, so only the items in
+## view are drawn.
+pub struct Stack
+    pub tops List[float]
+    pub heights List[float]
+    pub total float
+
+## Items of `heights` from the top with `spacing` between them and `pad` above and below.
+pub fn Stack.of(heights List[float], spacing float, pad float) Stack
+    mut tops := List[float]()
+    tops.reserve(heights.len())
+    mut y := pad
+    for i, h in heights.enumerate()
+        if i > 0
+            y += spacing
+        tops.push(y)
+        y += h
+    Stack(tops: tops, heights: heights, total: y + pad)
+
+## The first item whose bottom is below `y`, or the count when none is.
+pub fn Stack.index_at(self, y float) int
+    mut lo := 0
+    mut hi := self.tops.len()
+    while lo < hi
+        mid := (lo + hi) / 2
+        if self.tops[mid] + self.heights[mid] <= y
+            lo = mid + 1
+        else
+            hi = mid
+    lo
+
+## The items (from, to) that show in a viewport of `view` points at offset `off`; `to` excluded.
+pub fn Stack.visible(self, off float, view float)(int, int)
+    a := self.index_at(off)
+    mut b := a
+    while b < self.tops.len() and self.tops[b] < off + view
+        b += 1
+    (a, b)

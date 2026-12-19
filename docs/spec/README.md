@@ -162,6 +162,7 @@ aren't run.
 | std | [Standard library: HTTP/2 server](std-net-http2.md) | `std` | Drafted |
 | std | [Standard library: IMAP client and MIME parser](std-net-imap.md) | `imap` | Drafted |
 | std | [Standard library: native windows](std-app.md) | `std` | Drafted |
+| std | [Standard library: widget kit on canvases](std-kit.md) | `std` | Drafted |
 | std | [Standard library: real-time frame loop](std-gfx.md) | `std` | Drafted |
 | std | [Standard library: WebM demuxing](std-webm.md) | `std` | Drafted |
 | std | [Standard library: Opus decoding](std-opus.md) | `std` | Drafted |

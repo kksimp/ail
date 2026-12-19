@@ -1,0 +1,61 @@
+## std.kit.8: the menu module of the widget kit, driven with no host.
+use std.app
+use std.kit
+use std.kit.menu
+
+fn take_menu() menu.Menu
+    menu.menu_at("beat", 40.0, 80.0, [
+        menu.menu_item("edit", "Edit mix…"),
+        menu.menu_item("sound", "Add sound…"),
+        menu.menu_divider(),
+        menu.menu_heading("Speed"),
+        menu.menu_checked("1x", "1×", true),
+        menu.menu_checked("1.5x", "1.5×", false),
+        menu.menu_disabled("voice", "My voice…"),
+        menu.menu_divider(),
+        menu.menu_destructive("trash", "Move Take to Trash…"),
+    ])
+
+fn popup_sends_every_line()
+    p := take_menu().popup()
+    assert_eq(p.id, "beat")
+    assert_eq(p.entries.len(), 9)
+    assert_eq(p.entries[2].kind, app.MenuKind.Separator)
+    assert_eq(p.entries[3], app.menu_heading("Speed"))
+    assert(p.entries[4].checked, "1x is checked")
+    assert(not p.entries[6].enabled, "My voice is disabled")
+
+fn answers_map_back_to_ids()
+    m := take_menu()
+    assert_eq(m.chosen("1x"), "1x")
+    assert_eq(m.chosen("trash"), "trash")
+    assert_eq(m.chosen(""), none)
+    assert_eq(m.chosen("voice"), none)
+
+fn caption_menus_keep_their_answers()
+    p := kit.popup_of("tracks_menu", 0.0, 0.0, ["✓ Words", "    Bass", "-", "Show in Finder"])
+    assert_eq(p.items, ["✓ Words", "    Bass", "-", "Show in Finder"])
+    assert_eq(p.entries[0].label, "Words")
+    assert(p.entries[0].checked, "checked")
+    assert_eq(p.entries[0].id, "✓ Words")
+    assert_eq(p.entries[1].label, "Bass")
+    assert_eq(p.entries[2].kind, app.MenuKind.Separator)
+
+fn context_clicks()
+    mut ev := app.event(app.EventKind.Click)
+    ev.text = "right"
+    assert(menu.is_context_click(ev), "right click")
+    ev.text = "left"
+    assert(not menu.is_context_click(ev), "left click")
+    ev.ctrl = true
+    assert(menu.is_context_click(ev), "control-click")
+
+fn main()
+    popup_sends_every_line()
+    print("popup_sends_every_line")
+    answers_map_back_to_ids()
+    print("answers_map_back_to_ids")
+    caption_menus_keep_their_answers()
+    print("caption_menus_keep_their_answers")
+    context_clicks()
+    print("context_clicks")

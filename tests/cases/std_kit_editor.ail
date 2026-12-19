@@ -1,0 +1,187 @@
+## std.kit.12: the editor module of the widget kit, driven with no host.
+use std.app
+use std.kit
+use std.kit.textedit
+use std.kit.editor
+
+fn sized(text str) editor.Editor
+    mut e := editor.new_editor("lyrics", text, kit.Palette.light())
+    mut ev := app.event(app.EventKind.Resize)
+    ev.id = "lyrics"
+    ev.dx = 400.0
+    ev.dy = 300.0
+    e.handle(ev)
+    e
+
+fn key(name str) app.Event
+    mut ev := app.key(name)
+    ev.id = "lyrics"
+    ev
+
+fn cmd(name str) app.Event
+    mut ev := key(name)
+    ev.meta = true
+    ev
+
+fn down(x float, y float, clicks int) app.Event
+    mut ev := app.event(app.EventKind.Down)
+    ev.id = "lyrics"
+    ev.x = x
+    ev.y = y
+    ev.text = "left"
+    ev.clicks = clicks
+    ev
+
+fn typing_changes_the_text()
+    mut e := sized("")
+    assert(e.focused)
+    for k in ["h", "i", "enter", "y", "o"]
+        assert(e.handle(key(k)))
+    assert_eq(e.text(), "hi\nyo")
+    assert(not e.handle(key("left")))
+    assert(e.handle(key("backspace")))
+    assert_eq(e.text(), "hi\no")
+    e.handle(cmd("z"))
+    assert_eq(e.text(), "hi\nyo")
+
+fn other_canvases_are_ignored()
+    mut e := sized("x")
+    mut ev := key("a")
+    ev.id = "other"
+    assert(not e.handle(ev))
+    assert_eq(e.text(), "x")
+
+fn copy_and_paste_go_through_the_host()
+    mut e := sized("hold up")
+    e.handle(cmd("a"))
+    e.handle(cmd("c"))
+    assert_eq(e.take_lines(), [app.clipboard("hold up")])
+    mut p := app.event(app.EventKind.Paste)
+    p.id = "lyrics"
+    p.text = "one\r\ntwo"
+    assert(e.handle(p))
+    assert_eq(e.text(), "one\ntwo")
+
+fn clicks_place_the_caret_and_pick_words()
+    mut e := sized("hold up\nwait now")
+    cell := 0.602 * editor.FONT_SIZE
+    y2 := 8.0 + e.row_h() * 1.5
+    e.handle(down(e.text_x() + cell * 5.2, y2, 1))
+    assert_eq(e.doc.caret, textedit.Pos(line: 1, col: 5))
+    e.handle(down(e.text_x() + cell * 1.2, y2, 2))
+    assert_eq(e.doc.selected_text(), "wait")
+    e.handle(down(e.text_x(), 9.0, 3))
+    assert_eq(e.doc.selected_text(), "hold up\n")
+
+fn up_and_down_keep_the_column()
+    mut e := sized("abcdef\nab\nabcdef")
+    e.doc.move_to(textedit.Pos(line: 0, col: 5), false)
+    e.handle(key("down"))
+    assert_eq(e.doc.caret, textedit.Pos(line: 1, col: 2))
+    e.handle(key("down"))
+    assert_eq(e.doc.caret, textedit.Pos(line: 2, col: 5))
+    e.handle(key("up"))
+    e.handle(key("up"))
+    e.handle(key("up"))
+    assert_eq(e.doc.caret, textedit.Pos(line: 0, col: 0))
+
+## Marks as a lyric app gives them: numbers on lyric lines, a bar per
+## section, and `[Section]` tags bold in the section's color.
+fn marks_of(text str, p kit.Palette) List[editor.LineMark]
+    mut out := List[editor.LineMark]()
+    mut n := 0
+    mut bar := -1
+    for l in text.split("\n")
+        if l.starts_with("[")
+            bar = if l.contains("Chorus") then p.orange else p.blue
+            out.push(editor.LineMark(color: bar, bold: true))
+        elif l.trim() == ""
+            out.push(editor.LineMark())
+        else
+            n += 1
+            out.push(editor.LineMark(label: "{n}", bar: bar))
+    out
+
+@allow("expr.match.3") fn marks_draw_labels_bars_and_bold_lines()
+    p := kit.Palette.light()
+    text := "[Chorus]\nla la\n\nhey"
+    mut e := sized(text)
+    assert_eq(e.text_x(), 9.0)
+    e.set_gutter(42.0)
+    assert_eq(e.text_x(), 51.0)
+    e.set_marks(marks_of(text, p))
+    mut bold_tag := false
+    mut labels := List[str]()
+    mut bars := 0
+    for op in e.draw_ops()
+        match op
+            Str(_, _, t, _, _, fg, bold, _, _) =>
+                if t == "[Chorus]" and bold and fg == p.orange
+                    bold_tag = true
+            StrFeatures(_, _, t, _, _, _, _, _, _, _, _, _) => labels.push(t)
+            Fill(x, _, w, _, color) =>
+                if x == 3.0 and w == 3.0 and color == p.orange
+                    bars += 1
+            _ => continue
+    assert(bold_tag)
+    assert_eq(labels, ["1", "2"])
+    assert_eq(bars, 2)
+
+fn long_lines_wrap_inside_the_editor()
+    e := sized("word ".repeat(30))
+    assert(e.row_count() > 1)
+
+## The input-method ops of the editor's frame: "cursor SHAPE", "caret",
+## "compose TEXT" and "tnum LABEL" for same-width digits.
+@allow("expr.match.3") fn ime_ops(e editor.Editor) List[str]
+    mut out := List[str]()
+    for o in e.draw_ops()
+        match o
+            Cursor(_, _, _, _, shape) => out.push("cursor {shape}")
+            Caret(_, _, _) => out.push("caret")
+            StrStyled(_, _, t, _, _, _, _, u, _, _, _) =>
+                if u
+                    out.push("compose {t}")
+            StrFeatures(_, _, t, _, _, _, _, _, _, _, _, f) => out.push("{f} {t}")
+            _ => out = out
+    out
+
+fn the_editor_is_a_text_field_for_input_methods()
+    mut e := sized("ab\ncd")
+    e.set_gutter(42.0)
+    e.set_marks([editor.LineMark(label: "1"), editor.LineMark(label: "2")])
+    e.set_focused(false)
+    e.render()
+    assert_eq(ime_ops(e), ["\"tnum\" 1 1", "\"tnum\" 1 2", "cursor text"])
+    _ := e.handle(down(80.0, 12.0, 1))
+    _ := e.handle(cmd("right"))
+    mut c := app.event(app.EventKind.Compose)
+    c.id = e.id
+    c.text = "にほ"
+    c.x = 2.0
+    assert(not e.handle(c))
+    assert_eq(e.text(), "ab\ncd")
+    assert_eq(ime_ops(e), ["compose にほ", "caret", "\"tnum\" 1 1", "\"tnum\" 1 2", "cursor text"])
+    c.text = ""
+    _ := e.handle(c)
+    _ := e.handle(key("日"))
+    assert_eq(e.text(), "ab日\ncd")
+    assert_eq(ime_ops(e), ["caret", "\"tnum\" 1 1", "\"tnum\" 1 2", "cursor text"])
+
+fn main()
+    typing_changes_the_text()
+    print("typing_changes_the_text")
+    other_canvases_are_ignored()
+    print("other_canvases_are_ignored")
+    copy_and_paste_go_through_the_host()
+    print("copy_and_paste_go_through_the_host")
+    clicks_place_the_caret_and_pick_words()
+    print("clicks_place_the_caret_and_pick_words")
+    up_and_down_keep_the_column()
+    print("up_and_down_keep_the_column")
+    marks_draw_labels_bars_and_bold_lines()
+    print("marks_draw_labels_bars_and_bold_lines")
+    long_lines_wrap_inside_the_editor()
+    print("long_lines_wrap_inside_the_editor")
+    the_editor_is_a_text_field_for_input_methods()
+    print("the_editor_is_a_text_field_for_input_methods")
