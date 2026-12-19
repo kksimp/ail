@@ -531,6 +531,23 @@ fn main() !
     fs.remove(root)?
 ```
 
+**std.fs.57** — `write_atomic(path str, text str) ! IoError` replaces the file's contents
+as one step: `text` goes to a new file in the same directory (`path` + `.tmp-` + 12 hex
+digits), which is then renamed over `path` (std.fs.11). A reader, or a run after a crash,
+finds the old contents or the new ones and never a part. A failure removes the new file,
+leaves `path` as it was and names `path`. It makes no missing directory (`make_dir`,
+std.fs.7) and does not flush to the disk (`sync`, std.fs.38). It needs `fs` or `fs.write`.
+*([ADR XXXX](../decisions/XXXX-fs-write-atomic.md))*
+
+```ail rules=std.fs.57
+fn main() !
+    dir := fs.make_temp_dir("atomic")?
+    fs.write_atomic("{dir}/prefs.json", "\{\"a\":1}")?
+    print(fs.read_text("{dir}/prefs.json")?)               # {"a":1}
+    fs.remove("{dir}/prefs.json")?
+    fs.remove(dir)?
+```
+
 **std.fs.35** — `temp_dir() str` returns the directory for temporary files: the
 value of `TMPDIR` when it is set and not empty, else `TEMP` when it is set and
 not empty, else `/tmp`. It does not check that the directory exists and never
