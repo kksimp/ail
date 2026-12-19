@@ -318,6 +318,60 @@ answer to anything: the host sends it after each `view` line, and `update`
 that changes nothing sends no new line and so gets no event. The headless
 `script` never sends it. *(ADR 1440, kksimp/ail#1976)*
 
+**std.app.41** — `Op.Cursor(x, y, w, h, shape)` sets the pointer's shape
+over a rectangle of the canvas. `shape` is a CSS `cursor` name: `default`,
+`text`, `pointer`, `crosshair`, `move`, `grab`, `grabbing`, `not-allowed`,
+`col-resize`, `row-resize`, `ew-resize`, `ns-resize`, `help` or `wait`; a host
+shows the nearest shape it has and the arrow for a name it does not know. The
+op draws nothing. Where two `Cursor` rectangles overlap, the later op wins;
+outside every one the pointer is the arrow. The host updates the pointer when
+it moves and when a new `view` line changes the ops under it, with no event
+to the program. `outline` prints `cursor X,Y WxH SHAPE`. A host that does not
+know the op skips it (std.app.19). *(ADR 1598, provisional)*
+
+**std.app.42** — `Op.Tip(x, y, w, h, text)` gives a rectangle of the canvas a
+tooltip: when the pointer rests there the host shows `text` the way it shows
+its own controls' tooltips, and hides it when the pointer leaves the
+rectangle. The op draws nothing; where two `Tip` rectangles overlap, the later
+op wins. `outline` prints `tip X,Y WxH "TEXT"`. A host that does not know the
+op skips it (std.app.19). *(ADR 1598, provisional)*
+
+**std.app.43** — `Op.StrFeatures(x, y, text, font, size, fg, italic,
+underline, spacing, weight, variations, features)` is `StrStyled` with
+`features`, CSS `font-feature-settings` text: comma-separated OpenType tags in
+quotes, each optionally followed by a value or `on`/`off` (`"tnum" 1, "liga"
+0`; a bare tag is 1; empty for none). The host turns those features of the
+face on or off for the run, so `"tnum"` gives digits of one width.
+`struct Measure` has `features` (default empty), and the host measures in the
+same features, so measured and drawn widths agree; a `measure` run carries
+`features` only when it is not empty. On the wire the op is `{"kind":"Str",
+..., "features":"..."}`, so a host that does not know the member draws the
+face's default features. The Linux host passes the text to Pango
+(`pango_attr_font_features_new`), the macOS host sets Core Text feature
+settings by tag; the Windows host (GDI+) has no OpenType features and ignores
+it. `outline` prints the `StrStyled` line followed by `features "TEXT"`.
+*(ADR 1599, provisional)*
+
+**std.app.44** — `Op.Caret(x, y, h)` says where the canvas's text caret is: a
+caret `h` points high with its top at `(x, y)`. It draws nothing; it makes the
+canvas a text field. While a canvas's ops hold a `Caret` (the last one
+counts), the host sends that canvas's keys through the platform's input
+methods (macOS `interpretKeyEvents` with `NSTextInputClient`, GTK
+`GtkIMContext`, Windows IMM) and opens their windows (candidates, the emoji
+picker) by the caret. Text they commit (a composed word, a dead-key or
+press-and-hold accent, an emoji, dictated words, plain typing) arrives as one
+`key` event per grapheme (std.ui.7), with the modifiers of the key that
+committed it, if any; keys they do not use arrive as before. When an input
+method replaces graphemes this canvas just committed (macOS press-and-hold),
+the host sends one `backspace` key per grapheme first. While text is being
+composed and not yet committed the host sends `compose` (the canvas's `id`,
+`text` the composed text, `x` the caret's place in it in characters), and
+`compose` with empty `text` when the composition ends; the app draws it at its
+caret, usually underlined. A host whose input methods draw the composition
+themselves (Windows) sends no `compose`. A canvas with no `Caret` gets its keys
+as before, so games keep key repeat and see no input method. `outline` prints
+`caret X,Y hH`. *(ADR 1600, provisional)*
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11
