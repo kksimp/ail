@@ -128,6 +128,7 @@ aren't run.
 | std | [Standard library: qr](std-qr.md) | `std` | Drafted |
 | std | [Standard library: protobuf](std-protobuf.md) | `std` | Drafted |
 | std | [Standard library: semver](std-semver.md) | `std` | Drafted |
+| std | [Standard library: safetensors](std-safetensors.md) | `std` | Experimental |
 | std | [Standard library: lru caches](std-lru.md) | `std` | Drafted |
 | std | [Standard library: tar](std-tar.md) | `std` | Drafted |
 | std | [Standard library: humanize](std-humanize.md) | `std` | Drafted |
