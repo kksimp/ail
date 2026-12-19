@@ -1370,3 +1370,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1629](1629-std-app-cursor-and-tooltip.md) | `std.app`: `Cursor` (pointer shape) and `Tip` (tooltip) ops over canvas rectangles (std.app.41-42) *(delegated)* | Accepted | 2026-12-19 |
 | [1630](1630-std-app-font-features.md) | `std.app`: `StrFeatures` and `Measure.features`, CSS `font-feature-settings` on a text run (std.app.43) *(delegated)* | Accepted | 2026-12-19 |
 | [1631](1631-std-app-input-methods.md) | `std.app`: `Caret` op makes a canvas a text field; input methods commit `key` events per grapheme and report composition as `compose` (std.app.44) *(delegated)* | Accepted | 2026-12-19 |
+| [XXXX](XXXX-fs-write-atomic.md) | `fs.write_atomic`: replace a file through a temporary file and a rename (`std.fs.57`) *(delegated)* | Accepted | 2026-12-19 |
