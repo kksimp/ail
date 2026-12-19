@@ -1,0 +1,178 @@
+## std.audio.pitch: the pitch of a voice over time, and shifting pitch while
+## keeping the length (spec std.audio.19).
+
+use std.audio.fft
+use std.audio.resampler
+
+## The rate `yin` analyses at.
+YIN_RATE := 16000
+## The analysis window, in samples at `YIN_RATE`.
+YIN_WINDOW := 1024
+
+## The pitch in Hz every `hop_s` seconds of `x` (interleaved, `channels` per
+## frame, `rate` Hz), 0.0 where nothing is sung, by YIN (std.audio.19): the
+## channels are averaged, the sound linearly resampled to 16 kHz and cut into
+## 1024-sample windows every `hop_s`; a window quieter than 0.15 of the 60th
+## percentile of the windows' RMS (or than 1e-4) is unvoiced; otherwise the
+## first lag in `rate / fmax .. rate / fmin` whose cumulative-mean-normalised
+## difference dips under 0.15, followed to the bottom of the dip and refined
+## by a parabola, is the period. The result has one more value than there
+## are whole windows, the last always 0.0, as the music app's `track_f0`.
+pub fn yin(
+    x List[float],
+    channels int,
+    rate int,
+    hop_s float = 0.01,
+    fmin float = 70.0,
+    fmax float = 900.0,
+) List[float]
+    requires channels >= 1 and rate >= 1 and hop_s > 0.0 and fmin > 0.0 and fmax > fmin
+    frames := x.len() / channels
+    mut mono := [0.0 for _ in 0..frames]
+    for i in 0..frames
+        mut s := 0.0
+        for c in 0..channels
+            s += x[i * channels + c]
+        mono[i] = s / channels.to_float()
+    n_out := (frames.to_float() * YIN_RATE.to_float() / rate.to_float()).to_int()
+    m := resampler.linear(mono, n_out)
+    w := YIN_WINDOW
+    hop := (hop_s * YIN_RATE.to_float()).to_int()
+    tmin := (YIN_RATE.to_float() / fmax).to_int()
+    tmax := (YIN_RATE.to_float() / fmin).to_int()
+    n0 := if hop > 0 then (m.len() - w) / hop else 0
+    n := if m.len() > w and n0 > 0 then n0 else 0
+    mut f0 := [0.0 for _ in 0..n + 1]
+    if n == 0
+        return f0
+    energy := [window_rms(m, k * hop, w) par for k in 0..n]
+    gate := percentile(energy, 60.0) * 0.15
+    floor := if gate > 0.0001 then gate else 0.0001
+    p := fft.real_plan(2 * w)
+    pieces := if n < 64 then n else 64
+    parts := [
+        yin_frames(m, p, energy, floor, q * n / pieces, (q + 1) * n / pieces, hop, tmin, tmax) par
+        for q in 0..pieces
+    ]
+    mut k := 0
+    for part in parts
+        for v in part
+            f0[k] = v
+            k += 1
+    f0
+
+fn window_rms(m List[float], at int, w int) float
+    mut s := 0.0
+    for j in 0..w
+        s += m[at + j] * m[at + j]
+    (s / w.to_float()).sqrt()
+
+## NumPy's `percentile(xs, q)` with linear interpolation.
+fn percentile(xs List[float], q float) float
+    s := xs.sorted()
+    pos := q / 100.0 * (s.len() - 1).to_float()
+    lo := pos.floor().to_int()
+    hi := if lo + 1 < s.len() then lo + 1 else lo
+    s[lo] + (s[hi] - s[lo]) * (pos - lo.to_float())
+
+fn yin_frames(
+    m List[float],
+    p fft.RealPlan,
+    energy List[float],
+    floor float,
+    from int,
+    to int,
+    hop int,
+    tmin int,
+    tmax int,
+) List[float]
+    w := YIN_WINDOW
+    half := w / 2
+    mut out := [0.0 for _ in 0..to - from]
+    mut seg := [0.0 for _ in 0..2 * w]
+    mut e := [0.0 for _ in 0..w]
+    mut cm := [0.0 for _ in 0..half]
+    for k in from..to
+        if energy[k] <= floor
+            continue
+        at := k * hop
+        mut run := 0.0
+        for j in 0..w
+            v := m[at + j]
+            seg[j] = v
+            run += v * v
+            e[j] = run
+        spec := fft.rfft_at(p, seg, 0)
+        mut pw := fft.Spectrum(
+            re: [0.0 for _ in 0..spec.re.len()],
+            im: [0.0 for _ in 0..spec.re.len()],
+        )
+        for b in 0..spec.re.len()
+            pw.re[b] = spec.re[b] * spec.re[b] + spec.im[b] * spec.im[b]
+        ac := fft.irfft_with(p, pw)
+        e0 := e[w - 1]
+        # d(tau) = r(0) + r_tau(0) - 2 r(tau), then its cumulative-mean normalisation
+        cm[0] = 1.0
+        mut csum := 0.0
+        for tau in 1..half
+            d := e0 + (e0 - e[tau - 1]) - 2.0 * ac[tau]
+            csum += d
+            cm[tau] = d * tau.to_float() / (if csum > 0.000000001 then csum else 0.000000001)
+        hi := if tmax < half then tmax else half
+        mut t := tmin
+        while t < hi and cm[t] >= 0.15
+            t += 1
+        if t >= hi
+            continue
+        while t + 1 < hi and cm[t + 1] < cm[t]
+            t += 1
+        mut tf := t.to_float()
+        if t >= 1 and t < half - 1
+            a := cm[t - 1]
+            b := cm[t]
+            c := cm[t + 1]
+            den := a - 2.0 * b + c
+            if den.abs() > 0.000000001
+                tf = tf + 0.5 * (a - c) / den
+        out[k - from] = YIN_RATE.to_float() / tf
+    out
+
+## `x` (interleaved, `channels` per frame, `rate` Hz) `semitones` higher
+## (lower when negative), the same length (std.audio.19): resampled by
+## `resampler.stretch` with ratio `2^(semitones / 12)`, then put back to the
+## original length by overlap-adding 40 ms Hann-windowed pieces every 20 ms,
+## each read from its place scaled to the resampled length, divided by the
+## sum of the windows (at least 1e-3), as the music app's `_pitch_shift`.
+pub fn shift(x List[float], channels int, rate int, semitones float) List[float]
+    requires channels >= 1 and rate >= 1
+    n := x.len() / channels
+    if n == 0
+        return List[float]()
+    ratio := (2.0).pow(semitones / 12.0)
+    y := resampler.stretch(x, channels, ratio)
+    ny := y.len() / channels
+    win := (0.04 * rate.to_float()).to_int()
+    if win < 2
+        return x
+    hop_out := win / 2
+    hop_in := hop_out.to_float() * ny.to_float() / n.to_float()
+    wnd := fft.hanning(win)
+    mut out := [0.0 for _ in 0..(n + win) * channels]
+    mut norm := [0.0 for _ in 0..n + win]
+    mut k := 0
+    while k * hop_out < n
+        a := (k.to_float() * hop_in).to_int()
+        o := k * hop_out
+        for j in 0..win
+            wj := wnd[j]
+            norm[o + j] += wj
+            if a + j < ny
+                for c in 0..channels
+                    out[(o + j) * channels + c] += y[(a + j) * channels + c] * wj
+        k += 1
+    mut res := [0.0 for _ in 0..n * channels]
+    for i in 0..n
+        d := if norm[i] > 0.001 then norm[i] else 0.001
+        for c in 0..channels
+            res[i * channels + c] = out[i * channels + c] / d
+    res

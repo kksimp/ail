@@ -1,0 +1,219 @@
+## std.audio.loudness: loudness and peaks as the stores measure them (spec
+## std.audio.17): integrated loudness in LUFS by ITU-R BS.1770-4 and EBU R128
+## (K-weighting, 400 ms blocks every 100 ms, the -70 LUFS and -10 LU gates),
+## and the true peak, the peak of the signal 4x oversampled.
+
+use std.audio
+
+## Integrated loudness of `c` in LUFS (std.audio.17). The surrounds weigh 1.41
+## (channels 3 and 4 of five; 4 and 5 of six, where channel 3, the LFE, is
+## left out), the rest 1. A clip shorter than one 400 ms block, or one quieter than the
+## gate everywhere, is -70.0, as ffmpeg's `ebur128` prints.
+pub fn lufs(c audio.Clip) float
+    n := audio.frames(c)
+    ch := c.channels
+    step := c.rate / 10
+    if step == 0 or n < 4 * step
+        return -70.0
+    segs := n / step
+    # mean square of each K-weighted channel over each 100 ms segment
+    per := [segment_powers(c, k, step, segs) par for k in 0..ch]
+    blocks := segs - 3
+    mut z := [0.0 for _ in 0..blocks]
+    for k in 0..ch
+        wt := channel_weight(k, ch)
+        if wt > 0.0
+            p := per[k]
+            for j in 0..blocks
+                z[j] += wt * 0.25 * (p[j] + p[j + 1] + p[j + 2] + p[j + 3])
+    # absolute gate, then the relative gate 10 LU under the mean of what passed
+    abs_gate := block_power(-70.0)
+    mut sum := 0.0
+    mut cnt := 0
+    for v in z
+        if v > abs_gate
+            sum += v
+            cnt += 1
+    if cnt == 0
+        return -70.0
+    rel_gate := sum / cnt.to_float() * 0.1
+    mut sum2 := 0.0
+    mut cnt2 := 0
+    for v in z
+        if v > abs_gate and v > rel_gate
+            sum2 += v
+            cnt2 += 1
+    if cnt2 == 0
+        return -70.0
+    -0.691 + 10.0 * (sum2 / cnt2.to_float()).log10()
+
+## The mean square a block of loudness `l` LUFS has.
+fn block_power(l float) float
+    (10.0).pow((l + 0.691) / 10.0)
+
+fn channel_weight(k int, ch int) float
+    if ch >= 6 and k == 3
+        return 0.0
+    if ch >= 5 and k >= 3 and k <= 5
+        return 1.41
+    1.0
+
+## Mean squares of channel `k` of `c`, K-weighted, over `segs` segments of `step` frames.
+fn segment_powers(c audio.Clip, k int, step int, segs int) List[float]
+    ch := c.channels
+    fs := c.rate.to_float()
+    # stage 1: the high shelf (head effects); stage 2: the RLB high-pass
+    k1 := (3.141592653589793 * 1681.974450955533 / fs).tan()
+    q1 := 0.7071752369554196
+    vh := (10.0).pow(3.999843853973347 / 20.0)
+    vb := vh.pow(0.4996667741545416)
+    d1 := 1.0 + k1 / q1 + k1 * k1
+    b0 := (vh + vb * k1 / q1 + k1 * k1) / d1
+    b1 := 2.0 * (k1 * k1 - vh) / d1
+    b2 := (vh - vb * k1 / q1 + k1 * k1) / d1
+    a1 := 2.0 * (k1 * k1 - 1.0) / d1
+    a2 := (1.0 - k1 / q1 + k1 * k1) / d1
+    k2 := (3.141592653589793 * 38.13547087602444 / fs).tan()
+    q2 := 0.5003270373238773
+    d2 := 1.0 + k2 / q2 + k2 * k2
+    c1 := 2.0 * (k2 * k2 - 1.0) / d2
+    c2 := (1.0 - k2 / q2 + k2 * k2) / d2
+    mut out := [0.0 for _ in 0..segs]
+    mut s1 := 0.0
+    mut s2 := 0.0
+    mut t1 := 0.0
+    mut t2 := 0.0
+    for j in 0..segs
+        mut acc := 0.0
+        for i in j * step..(j + 1) * step
+            x := c.samples[i * ch + k]
+            # transposed direct form II
+            y := b0 * x + s1
+            s1 = b1 * x - a1 * y + s2
+            s2 = b2 * x - a2 * y
+            v := y + t1
+            t1 = -2.0 * y - c1 * v + t2
+            t2 = y - c2 * v
+            acc += v * v
+        out[j] = acc / step.to_float()
+    out
+
+## The true peak of `c`: the largest absolute value of each channel 4x
+## oversampled (2x at 96 kHz and up, none at 192 kHz and up) by a 129-tap
+## Kaiser-windowed sinc, never less than the sample peak (std.audio.17).
+## Only the stretches that could hold a new largest value are oversampled.
+pub fn true_peak(c audio.Clip) float
+    n := audio.frames(c)
+    mut sp := 0.0
+    for v in c.samples
+        if v.abs() > sp
+            sp = v.abs()
+    factor := if c.rate < 96000 then 4 elif c.rate < 192000 then 2 else 1
+    if factor == 1 or n == 0
+        return sp
+    h := interp_filter(factor)
+    per := h.len() / factor
+    mut l1 := 0.0
+    for p in 0..factor
+        mut s := 0.0
+        for t in 0..per
+            s += h[t * factor + p].abs()
+        if s > l1
+            l1 = s
+    blocks := (n + BLOCK - 1) / BLOCK
+    jobs := c.channels * blocks
+    pieces := if jobs < 256 then jobs else 256
+    found := [
+        piece_peak(c, h, factor, l1, sp, q * jobs / pieces, (q + 1) * jobs / pieces, blocks) par
+        for q in 0..pieces
+    ]
+    mut m := sp
+    for v in found
+        if v > m
+            m = v
+    m
+
+## `true_peak` in dBTP: `20 log10(peak)`, minus infinity for silence (std.audio.17).
+pub fn true_peak_db(c audio.Clip) float
+    p := true_peak(c)
+    if p <= 0.0
+        return 0.0 - float.INF
+    20.0 * p.log10()
+
+TAPS := 129
+BLOCK := 512
+
+## The oversampling filter, phases interleaved: output phase `p` of frame `i`
+## weighs input frame `i - t` by `h[t * factor + p]`.
+fn interp_filter(factor int) List[float]
+    per := (TAPS + factor - 1) / factor
+    mut h := [0.0 for _ in 0..per * factor]
+    half := (TAPS - 1).to_float() / 2.0
+    beta := 8.0
+    i0b := bessel_i0(beta)
+    for j in 0..TAPS
+        mm := j.to_float() - half
+        x := mm * 3.141592653589793 / factor.to_float()
+        s := if mm.abs() < 0.000001 then 1.0 else x.sin() / x
+        r := mm / half
+        h[j] = s * bessel_i0(beta * (1.0 - r * r).sqrt()) / i0b
+    h
+
+fn bessel_i0(x float) float
+    mut sum := 1.0
+    mut term := 1.0
+    for k in 1..40
+        f := x / (2.0 * k.to_float())
+        term = term * f * f
+        sum += term
+    sum
+
+## The largest oversampled value in jobs `from..to` (job = channel * blocks +
+## block), skipping blocks whose samples near them are too small to beat `best`.
+fn piece_peak(
+    c audio.Clip,
+    h List[float],
+    factor int,
+    l1 float,
+    best0 float,
+    from int,
+    to int,
+    blocks int,
+) float
+    ch := c.channels
+    n := audio.frames(c)
+    per := h.len() / factor
+    mut best := best0
+    for job in from..to
+        k := job / blocks
+        b := job % blocks
+        lo := b * BLOCK
+        hi := if lo + BLOCK < n then lo + BLOCK else n
+        start := if lo - per + 1 > 0 then lo - per + 1 else 0
+        mut near := 0.0
+        for i in start..hi
+            a := c.samples[i * ch + k].abs()
+            if a > near
+                near = a
+        if near * l1 <= best
+            continue
+        for i in lo..hi
+            base := i * ch + k
+            reach := if i + 1 < per then i + 1 else per
+            for p in 0..factor
+                mut acc := 0.0
+                for t in 0..reach
+                    acc += c.samples[base - t * ch] * h[t * factor + p]
+                if acc.abs() > best
+                    best = acc.abs()
+    best
+
+## `20 log10` of the root mean square of `x`, plus 1e-9 inside the log so
+## silence is about -180 dB (std.audio.17).
+pub fn rms_db(x List[float]) float
+    if x.len() == 0
+        return 20.0 * (0.000000001).log10()
+    mut s := 0.0
+    for v in x
+        s += v * v
+    20.0 * ((s / x.len().to_float()).sqrt() + 0.000000001).log10()
