@@ -65,17 +65,25 @@ pub fn is_rows4q_kernel(name str) bool
         or name == "rt.vec_rows4q_ok"
         or name == "rt.vec_rows4q_1a"
         or name == "rt.vec_rows4q_3a"
+        or name == "rt.vec_rows4q_1s"
+        or name == "rt.vec_rows4q_1sa"
         or is_rows4qt_kernel(name)
+        or is_rows4q6st_kernel(name)
 
 pub fn gen_rows4q_kernel(mut a Asm, name str)
     if is_rows4qt_kernel(name)
         gen_rows4qt_kernel(mut a, name)
         return
+    if is_rows4q6st_kernel(name)
+        gen_rows4q6st_kernel(mut a, name)
+        return
     match name
-        "rt.vec_rows4q_1" => rows4q_kernel(mut a, 1, true)
-        "rt.vec_rows4q_3" => rows4q_kernel(mut a, 3, true)
-        "rt.vec_rows4q_1a" => rows4q_kernel(mut a, 1, false)
-        "rt.vec_rows4q_3a" => rows4q_kernel(mut a, 3, false)
+        "rt.vec_rows4q_1" => rows4q_kernel(mut a, 1, true, false)
+        "rt.vec_rows4q_3" => rows4q_kernel(mut a, 3, true, false)
+        "rt.vec_rows4q_1a" => rows4q_kernel(mut a, 1, false, false)
+        "rt.vec_rows4q_3a" => rows4q_kernel(mut a, 3, false, false)
+        "rt.vec_rows4q_1s" => rows4q_kernel(mut a, 1, true, true)
+        "rt.vec_rows4q_1sa" => rows4q_kernel(mut a, 1, false, true)
         _ => rows4_yes(mut a)
 
 ## Row `r` of the quad at `disp` bytes into its super-block.
@@ -195,6 +203,12 @@ fn q4r_unpack(mut a Asm)
 ## `d` and `dmin` (the half-precision numbers at 0 and 2) of the four rows' super-blocks as four doubles in ymm2 and ymm3
 ## (ymm4 scratch): the four pairs in one register, `vcvtph2ps`, `vpermd` to all `d` then all `dmin`, `vcvtps2pd`.
 fn q4r_halves(mut a Asm)
+    q4r_halves_s(mut a)
+    a.vcvtps2pd(2, 2)
+    a.vcvtps2pd(3, 3)
+
+## `q4r_halves` as singles: `d` of the four rows in xmm2, `dmin` in xmm3.
+fn q4r_halves_s(mut a Asm)
     for k in 0..2
         a.mov32_rm(RAX, q4r_row(2 * k, 0))
         a.mov32_rm(RDX, q4r_row(2 * k + 1, 0))
@@ -208,10 +222,9 @@ fn q4r_halves(mut a Asm)
     a.vmovdqu_rm(1, 4, at(RSP, Q4R_PERM))
     a.vpermd(2, 4, 2)
     a.vextracti128_hi(3, 2)
-    a.vcvtps2pd(2, 2)
-    a.vcvtps2pd(3, 3)
 
-fn rows4q_kernel(mut a Asm, planes int, vnni bool)
+## `sf` (type.bytes.98, one plane): the fold in singles, `acc` four singles in xmm10 (`q4r_fold_s`), widened at the end.
+fn rows4q_kernel(mut a Asm, planes int, vnni bool, sf bool)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
     a.alu_ri("sub", RSP, Q4R_FRAME)
@@ -289,7 +302,9 @@ fn rows4q_kernel(mut a Asm, planes int, vnni bool)
         a.vphaddd(0, 12, 12, 13)
         a.vphaddd(0, 14, 14, 15)
         a.vphaddd(0, 4 * p + 1, 12, 14)
-    if planes == 1
+    if sf
+        q4r_fold_s(mut a)
+    elif planes == 1
         a.vcvtdq2pd_y(0, 0)
         a.vcvtdq2pd_y(1, 1)
     else
@@ -302,16 +317,17 @@ fn rows4q_kernel(mut a Asm, planes int, vnni bool)
             a.vpaddq_rrr(b, b, b + 8)
             a.vpaddq_m(1, b, b, at(RSP, Q4R_MAGIC))
             a.vpd256_rrm("fsub", b, b, at(RSP, Q4R_MAGIC))
-    q4r_halves(mut a)
-    a.vpd256_rrr("fmul", 0, 2, 0)
-    a.vpd256_rrr("fmul", 1, 3, 1)
-    a.vpd256_rrr("fsub", 0, 0, 1)
-    a.mov_rm(RAX, at(RSP, Q4R_SXC))
-    a.vbroadcastsd_m(1, at(RAX, 0))
-    a.vpd256_rrr("fmul", 0, 1, 0)
-    if one
+    if not sf
+        q4r_halves(mut a)
+        a.vpd256_rrr("fmul", 0, 2, 0)
+        a.vpd256_rrr("fmul", 1, 3, 1)
+        a.vpd256_rrr("fsub", 0, 0, 1)
+        a.mov_rm(RAX, at(RSP, Q4R_SXC))
+        a.vbroadcastsd_m(1, at(RAX, 0))
+        a.vpd256_rrr("fmul", 0, 1, 0)
+    if one and not sf
         a.vpd256_rrr("fadd", 10, 10, 0)
-    else
+    elif not one
         a.vmovupd_rm(1, at(RSP, Q4R_ACC))
         a.vpd256_rrr("fadd", 1, 1, 0)
         a.vmovupd_mr(at(RSP, Q4R_ACC), 1)
@@ -321,6 +337,8 @@ fn rows4q_kernel(mut a Asm, planes int, vnni bool)
     a.alu_ri("add", RBX, 16)
     a.alu_ri("sub", F12, 1)
     a.jcc(CC_NE, sb)
+    if sf
+        a.vcvtps2pd(10, 10)
     a.mov_rm(RAX, at(RDI, 40))
     a.vmovupd_mr(at(RAX, 0), if one then 10 else 1)
     a.alu_ri("add", RAX, 32)
@@ -333,3 +351,16 @@ fn rows4q_kernel(mut a Asm, planes int, vnni bool)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()
+
+## The fold in singles of the four rows' `sumi` (xmm0) and `summs` (xmm1), doublewords (type.bytes.98): `t = fma(d, f32(sumi),
+## -f32(dmin * summs))`, `acc = fma(sx, t, acc)` in xmm10, `sx` the super-block's double at [rsp + `Q4R_SXC`] made a single.
+fn q4r_fold_s(mut a Asm)
+    a.rqf_cvtdq2ps(0, 0, 0)
+    a.rqf_cvtdq2ps(0, 1, 1)
+    q4r_halves_s(mut a)
+    a.vps128_rrr("fmul", 1, 3, 1)
+    a.rqf_fmsub213ps_rr(0, 0, 2, 1)
+    a.mov_rm(RAX, at(RSP, Q4R_SXC))
+    a.vbroadcastsd_m(1, at(RAX, 0))
+    a.vcvtpd2ps(1, 1)
+    a.rqf_fmadd231ps_rr(0, 10, 1, 0)

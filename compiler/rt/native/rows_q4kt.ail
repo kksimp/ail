@@ -19,6 +19,20 @@ fn vec_rows4qt_ok() int
 ## (room made by the caller), the token the faster index. False (nothing done) where the kernels are not assembled or there
 ## are fewer than four rows. Nothing here allocates once `rows_scratch` is taken.
 fn rows_q4k_few(ys List[float], w str, wo int, xt str, sx List[float], nb int, r0 int, r1 int) bool
+    rows_q4k_few_f(ys, w, wo, xt, sx, nb, r0, r1, false)
+
+## `rows_q4k_few` with the fold of `rows_q4_k_s` (type.bytes.98) where `sf`: `rt.vec_rows4qt_2s` and `rt.vec_rows4qt_3s`.
+fn rows_q4k_few_f(
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+    sf bool,
+) bool
     rows := r1 - r0
     k := load64(list_addr(sx)) / nb
     tw := load64(str_addr(xt)) / (256 * nb)
@@ -47,7 +61,17 @@ fn rows_q4k_few(ys List[float], w str, wo int, xt str, sx List[float], nb int, r
     quads := rows / 4
     store64(blk + 16, quads)
     a2 := rows4_a2()
-    if k == 2
+    if sf
+        if k == 2
+            if a2
+                vec_rows4qt_2sa(blk)
+            else
+                vec_rows4qt_2s(blk)
+        elif a2
+            vec_rows4qt_3sa(blk)
+        else
+            vec_rows4qt_3s(blk)
+    elif k == 2
         if a2
             vec_rows4qt_2a(blk)
         else
@@ -61,7 +85,10 @@ fn rows_q4k_few(ys List[float], w str, wo int, xt str, sx List[float], nb int, r
         store64(blk, str_addr(w) + 16 + wo + (r0 + done) * rb)
         store64(blk + 40, load64(yq + 16) + 8 * (load64(yq) + done * k))
         store64(blk + 16, rows - done)
-        rows4qt_def(blk, k)
+        if sf
+            rows4qts_def(blk, k)
+        else
+            rows4qt_def(blk, k)
     store64(yq, load64(yq) + rows * k)
     true
 
@@ -96,6 +123,51 @@ fn vec_rows4qt_2a(blk int)
 
 fn vec_rows4qt_3a(blk int)
     vec_rows4qt_3(blk)
+
+## The forms with the fold in singles of `rows_q4_k_s` (type.bytes.98); `sa` the AVX2 ones.
+fn vec_rows4qt_2s(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4qts_def(blk, 2)
+
+fn vec_rows4qt_3s(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4qts_def(blk, 3)
+
+fn vec_rows4qt_2sa(blk int)
+    vec_rows4qt_2s(blk)
+
+fn vec_rows4qt_3sa(blk int)
+    vec_rows4qt_3s(blk)
+
+## `rows4qt_def` with each super-block's term `q4ks_term` (rows_q4ks.ail), the sums the same.
+fn rows4qts_def(blk int, k int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    cols := load64(blk + 48)
+    rb := load64(blk + 56)
+    sums := load64(blk + 64)
+    for _r in 0..load64(blk + 16)
+        for t in 0..k
+            bq_run_at(2, w, x + t * cols, nb, sums + 16 * nb * t)
+        for t in 0..k
+            mut acc := 0.0
+            for sb in 0..nb
+                s := sums + 16 * (nb * t + sb)
+                bp := w + 144 * sb
+                acc = q4ks_term(
+                    acc,
+                    loadf(sxd + 8 * (sb * k + t)),
+                    rows_f16(bp),
+                    rows_f16(bp + 2),
+                    load64(s),
+                    load64(s + 8),
+                )
+            storef(out, acc)
+            out += 8
+        w += rb
 
 ## `blk[16]` rows from `blk[0]` against `k` tokens: each token's sums by `bq_run_at` (those of `sums_q4_k`, type.bytes.25)
 ## into the scratch, then its fold.

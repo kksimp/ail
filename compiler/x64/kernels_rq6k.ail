@@ -61,14 +61,16 @@ fn rq6k_scales(mut a Asm)
         a.vmovupd_mr(at(RSP, RQ6K_S + 32 * i), 0)
 
 fn is_rq6k_kernel(name str) bool
-    name == "rt.vec_rq6k" or name == "rt.vec_rq6s"
+    name == "rt.vec_rq6k" or name == "rt.vec_rq6s" or name == "rt.vec_rq6ks"
 
 ## `rt.vec_rq6s` (type.bytes.80, `rows_q6_k_sb`: one activation scale a super-block) is this kernel with `sb`: per group
 ## the sums times the group's `i8` scale (`vpmulld`) are added into the row's integer sums `isum` (ymm6, ymm7; below 2^28 in
 ## magnitude, exact), and once a super-block `acc = acc + (d * sx) * isum` in double (`vcvtdq2pd`, two `vmulpd`, `vaddpd`):
 ## the bits of `vec_rq6s` (compiler/rt/native/rows_q6ksb.ail). One fold a super-block instead of one a group of 16.
+## `rt.vec_rq6ks` (`sf`, type.bytes.98): the fold in singles (`rq6k_fold_s`), `sx`, `cx` and the sums out singles.
 fn gen_rq6k_kernel(mut a Asm, name str)
     sb := name == "rt.vec_rq6s"
+    sf := name == "rt.vec_rq6ks"
     a.alu_ri("sub", RSP, RQ6K_FRAME)
     a.mov_rm(RAX, at(RDI, 8))
     a.mov_mr(at(RSP, 1288), RAX)
@@ -112,14 +114,14 @@ fn gen_rq6k_kernel(mut a Asm, name str)
     a.jcc(CC_E, l16)
     a.alu_mi("cmp", at(RDI, 56), 8)
     a.jcc(CC_E, l8)
-    rq6k_body(mut a, 0, 1, 4, sb)
+    rq6k_body(mut a, 0, 1, 4, sb, sf)
     a.bind(l8)
-    rq6k_body(mut a, 1, 1, 8, sb)
+    rq6k_body(mut a, 1, 1, 8, sb, sf)
     a.bind(l16)
-    rq6k_body(mut a, 1, 2, 16, sb)
+    rq6k_body(mut a, 1, 2, 16, sb, sf)
 
 ## Group `g` of the row: its sums for every token (`l`, `nch` as `mq6k_dp_body`), then the fold into ymm8 up.
-fn rq6k_group(mut a Asm, l int, nch int, tw int, g int, sb bool)
+fn rq6k_group(mut a Asm, l int, nch int, tw int, g int, sb bool, sf bool)
     if sb and a.novnni
         rq6s_group_a2(mut a, l, nch, tw, g)
         return
@@ -147,6 +149,9 @@ fn rq6k_group(mut a Asm, l int, nch int, tw int, g int, sb bool)
         for tc in 0..nch
             a.vpmulld(l, 0, 2 + tc, 5)
             a.vpaddd(l, 6 + tc, 6 + tc, 0)
+        return
+    if sf
+        rq6k_fold_s(mut a, l, nch, tw, g)
         return
     # `s = d * scale` of the group, made for the row by `rq6k_scales`.
     a.vbroadcastsd_m(6, at(RSP, RQ6K_S + 8 * g))
@@ -438,8 +443,9 @@ fn rq6k_xsums(mut a Asm, l int, nch int, tw int)
             a.vmovdqu_mr(l, at(RSP, 256 + 64 * g + 32 * tc), 0)
 
 ## The kernel for `tw` lanes; ends in `ret`.
-fn rq6k_body(mut a Asm, l int, nch int, tw int, sbs bool)
-    nacc := tw / 4
+fn rq6k_body(mut a Asm, l int, nch int, tw int, sbs bool, sf bool)
+    nacc := if sf then nch else tw / 4
+    ob := if sf then 4 else 8
     sb := a.label()
     row := a.label()
     rows_done := a.label()
@@ -470,7 +476,10 @@ fn rq6k_body(mut a Asm, l int, nch int, tw int, sbs bool)
         a.prefetch(at_index(R10, RAX, 8, o), 1)
     mq6k_row(mut a)
     for q in 0..nacc
-        a.vmovupd_rm(8 + q, at(R11, 32 * q))
+        if sf
+            a.vmovdqu_rm(l, 8 + q, at(R11, 32 * q))
+        else
+            a.vmovupd_rm(8 + q, at(R11, 32 * q))
     if sbs and a.novnni
         rq6s_scales_a2(mut a, l, nch)
     elif sbs
@@ -481,16 +490,22 @@ fn rq6k_body(mut a Asm, l int, nch int, tw int, sbs bool)
         a.movzx16_rm(RAX, at(R10, 208))
         a.vmovd_xr(7, RAX)
         a.vcvtph2ps_y(7, 7)
-        a.vcvtps2pd(7, 7)
-        rq6k_scales(mut a)
+        if sf
+            rq6k_scales_s(mut a)
+        else
+            a.vcvtps2pd(7, 7)
+            rq6k_scales(mut a)
     for g in 0..16
-        rq6k_group(mut a, l, nch, tw, g, sbs)
+        rq6k_group(mut a, l, nch, tw, g, sbs, sf)
     if sbs
         rq6s_fold(mut a, l, nch)
     for q in 0..nacc
-        a.vmovupd_mr(at(R11, 32 * q), 8 + q)
+        if sf
+            a.vmovdqu_mr(l, at(R11, 32 * q), 8 + q)
+        else
+            a.vmovupd_mr(at(R11, 32 * q), 8 + q)
     a.alu_rm("add", R10, at(RSP, 1280))
-    a.alu_ri("add", R11, 8 * tw)
+    a.alu_ri("add", R11, ob * tw)
     a.alu_ri("sub", R8, 1)
     a.jcc(CC_NE, row)
     a.bind(rows_done)
@@ -499,8 +514,8 @@ fn rq6k_body(mut a Asm, l int, nch int, tw int, sbs bool)
     if sbs
         a.alu_ri("add", RDX, 8 * tw)
     else
-        a.alu_ri("add", RDX, 128 * tw)
-        a.alu_ri("add", RCX, 128 * tw)
+        a.alu_ri("add", RDX, 16 * ob * tw)
+        a.alu_ri("add", RCX, 16 * ob * tw)
     a.alu_mi("sub", at(RSP, 1288), 1)
     a.jcc(CC_NE, sb)
     a.alu_ri("add", RSP, RQ6K_FRAME)
@@ -584,3 +599,24 @@ fn rq6s_runs(mut a Asm)
     a.alu_ri("add", RSP, RQ6K_FRAME)
     a.vzeroupper()
     a.ret()
+
+## The row's sixteen `s = d * scale` as singles at rsp + `RQ6K_S` (`d` the low single of xmm7): eight `i8` scales at a time
+## sign-extended (`vpmovsxbd`), made singles (`vcvtdq2ps`, exact) and multiplied by `d` (`vmulps`, exact: 11 bits by 8).
+fn rq6k_scales_s(mut a Asm)
+    a.rqf_bcast(1, 7, 7)
+    for i in 0..2
+        a.vint_rm(1, 2, 33, 0, 0, at(R10, 192 + 8 * i))
+        a.rqf_cvtdq2ps(1, 0, 0)
+        a.vps256_rrr("fmul", 0, 7, 0)
+        a.vmovdqu_mr(1, at(RSP, RQ6K_S + 32 * i), 0)
+
+## Group `g`'s fold in singles (type.bytes.98): its sums (ymm2 up) made singles, `t = fma(sx, v, cx)` and
+## `acc = fma(s, t, acc)` into ymm8 up, `sx` and cx singles at rdx and rcx (`4 * tw` bytes a group), ymm0, ymm1 and ymm6
+## scratch.
+fn rq6k_fold_s(mut a Asm, l int, nch int, tw int, g int)
+    a.vbroadcastss_m(l, 6, at(RSP, RQ6K_S + 4 * g))
+    for tc in 0..nch
+        a.rqf_cvtdq2ps(l, 0, 2 + tc)
+        a.vmovdqu_rm(l, 1, at(RDX, 4 * tw * g + 32 * tc))
+        a.rqf_fmadd213ps_rm(l, 0, 1, at(RCX, 4 * tw * g + 32 * tc))
+        a.rqf_fmadd231ps_rr(l, 8 + tc, 6, 0)

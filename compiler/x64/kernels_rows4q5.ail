@@ -13,16 +13,22 @@ pub fn is_rows4q5_kernel(name str) bool
         or name == "rt.vec_rows4q5_ok"
         or name == "rt.vec_rows4q5_1a"
         or name == "rt.vec_rows4q5_3a"
+        or name == "rt.vec_rows4q5_1s"
+        or name == "rt.vec_rows4q5_1sa"
 
 pub fn gen_rows4q5_kernel(mut a Asm, name str)
     match name
-        "rt.vec_rows4q5_1" => rows4q5_kernel(mut a, 1, true)
-        "rt.vec_rows4q5_3" => rows4q5_kernel(mut a, 3, true)
-        "rt.vec_rows4q5_1a" => rows4q5_kernel(mut a, 1, false)
-        "rt.vec_rows4q5_3a" => rows4q5_kernel(mut a, 3, false)
+        "rt.vec_rows4q5_1" => rows4q5_kernel(mut a, 1, true, false)
+        "rt.vec_rows4q5_3" => rows4q5_kernel(mut a, 3, true, false)
+        "rt.vec_rows4q5_1a" => rows4q5_kernel(mut a, 1, false, false)
+        "rt.vec_rows4q5_3a" => rows4q5_kernel(mut a, 3, false, false)
+        "rt.vec_rows4q5_1s" => rows4q5_kernel(mut a, 1, true, true)
+        "rt.vec_rows4q5_1sa" => rows4q5_kernel(mut a, 1, false, true)
         _ => rows4_yes(mut a)
 
-fn rows4q5_kernel(mut a Asm, planes int, vnni bool)
+## `sf` (type.bytes.98, one plane): the fold in singles of `rows4q_kernel`'s (`q4r_fold_s`, `acc` in xmm10), widened at
+## the end.
+fn rows4q5_kernel(mut a Asm, planes int, vnni bool, sf bool)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
     a.alu_ri("sub", RSP, Q4R_FRAME)
@@ -45,8 +51,11 @@ fn rows4q5_kernel(mut a Asm, planes int, vnni bool)
     a.mov_rm(RAX, at(RDI, 32))
     a.mov_mr(at(RSP, Q4R_SXC), RAX)
     a.mov_rm(F12, at(RDI, 24))
-    a.vpd_rrr(87, 0, 0, 0)
-    a.vmovupd_mr(at(RSP, Q4R_ACC), 0)
+    if sf
+        a.vpd_rrr(87, 10, 10, 10)
+    else
+        a.vpd_rrr(87, 0, 0, 0)
+        a.vmovupd_mr(at(RSP, Q4R_ACC), 0)
     a.bind(sb)
     for r in 0..4
         for k in 0..3
@@ -101,7 +110,9 @@ fn rows4q5_kernel(mut a Asm, planes int, vnni bool)
         a.vphaddd(0, 12, 12, 13)
         a.vphaddd(0, 14, 14, 15)
         a.vphaddd(0, 4 * p + 1, 12, 14)
-    if planes == 1
+    if sf
+        q4r_fold_s(mut a)
+    elif planes == 1
         a.vcvtdq2pd_y(0, 0)
         a.vcvtdq2pd_y(1, 1)
     else
@@ -114,24 +125,27 @@ fn rows4q5_kernel(mut a Asm, planes int, vnni bool)
             a.vpaddq_rrr(b, b, b + 8)
             a.vpaddq_m(1, b, b, at(RSP, Q4R_MAGIC))
             a.vpd256_rrm("fsub", b, b, at(RSP, Q4R_MAGIC))
-    q4r_halves(mut a)
-    a.vpd256_rrr("fmul", 0, 2, 0)
-    a.vpd256_rrr("fmul", 1, 3, 1)
-    a.vpd256_rrr("fsub", 0, 0, 1)
-    a.mov_rm(RAX, at(RSP, Q4R_SXC))
-    a.vbroadcastsd_m(1, at(RAX, 0))
-    a.vpd256_rrr("fmul", 0, 1, 0)
-    a.vmovupd_rm(1, at(RSP, Q4R_ACC))
-    a.vpd256_rrr("fadd", 1, 1, 0)
-    a.vmovupd_mr(at(RSP, Q4R_ACC), 1)
+    if not sf
+        q4r_halves(mut a)
+        a.vpd256_rrr("fmul", 0, 2, 0)
+        a.vpd256_rrr("fmul", 1, 3, 1)
+        a.vpd256_rrr("fsub", 0, 0, 1)
+        a.mov_rm(RAX, at(RSP, Q4R_SXC))
+        a.vbroadcastsd_m(1, at(RAX, 0))
+        a.vpd256_rrr("fmul", 0, 1, 0)
+        a.vmovupd_rm(1, at(RSP, Q4R_ACC))
+        a.vpd256_rrr("fadd", 1, 1, 0)
+        a.vmovupd_mr(at(RSP, Q4R_ACC), 1)
     a.alu_mi("add", at(RSP, Q4R_SXC), 8)
     a.alu_ri("add", RSI, 176)
     a.alu_ri("add", RCX, 256)
     a.alu_ri("add", RBX, 16)
     a.alu_ri("sub", F12, 1)
     a.jcc(CC_NE, sb)
+    if sf
+        a.vcvtps2pd(10, 10)
     a.mov_rm(RAX, at(RDI, 40))
-    a.vmovupd_mr(at(RAX, 0), 1)
+    a.vmovupd_mr(at(RAX, 0), if sf then 10 else 1)
     a.alu_ri("add", RAX, 32)
     a.mov_mr(at(RDI, 40), RAX)
     a.alu_rr("add", RSI, R10)

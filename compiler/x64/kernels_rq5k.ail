@@ -8,7 +8,7 @@
 use codegen
 
 fn is_rq5k_kernel(name str) bool
-    name == "rt.vec_rq5k"
+    name == "rt.vec_rq5k" or name == "rt.vec_rq5ks"
 
 ## The Q5_K super-block at r10 unpacked to bytes at rsp + `RQ4K_W` as `rq4k_unpack` does, plus 16 where the sub-block's bit
 ## of `qh` is set: bit `j` of byte `t` of `qh` (at 16) is the fifth bit of column `t` of sub-block `j` (ggml's
@@ -72,7 +72,10 @@ fn rq5k_pair_a2(mut a Asm, l int, nch int, tw int, c int)
         a.vpmaddwd_m(l, 7, 13, at(RSP, RQ4K_XS2 + 64 * c + 32 * tc))
         a.vpaddd(l, 10 + tc, 10 + tc, 7)
 
-fn gen_rq5k_kernel(mut a Asm)
+## `rt.vec_rq5ks` (`sf`, type.bytes.98): the fold in singles of `rt.vec_rq4ks` (`rq4k_fold_s`), `sx` and the sums out
+## singles.
+fn gen_rq5k_kernel(mut a Asm, name str)
+    sf := name == "rt.vec_rq5ks"
     a.alu_ri("sub", RSP, RQ4K_FRAME)
     a.mov_rm(RAX, at(RDI, 8))
     a.mov_mr(at(RSP, 608), RAX)
@@ -103,16 +106,16 @@ fn gen_rq5k_kernel(mut a Asm)
     a.jcc(CC_E, l16)
     a.alu_mi("cmp", at(RSP, 600), 8)
     a.jcc(CC_E, l8)
-    rq5k_body(mut a, 0, 1, 4)
+    rq5k_body(mut a, 0, 1, 4, sf)
     a.bind(l8)
-    rq5k_body(mut a, 1, 1, 8)
+    rq5k_body(mut a, 1, 1, 8, sf)
     a.bind(l16)
-    rq5k_body(mut a, 1, 2, 16)
+    rq5k_body(mut a, 1, 2, 16, sf)
     a.bind(lr)
     rq4k_runs_of(mut a, true)
 
 ## `rq4k_body` on Q5_K super-blocks: `rq5k_unpack`, `rq5k_pair_a2` in the AVX2 form, 176 bytes a super-block.
-fn rq5k_body(mut a Asm, l int, nch int, tw int)
+fn rq5k_body(mut a Asm, l int, nch int, tw int, sf bool)
     top := a.label()
     rowtop := a.label()
     a.bind(top)
@@ -127,7 +130,7 @@ fn rq5k_body(mut a Asm, l int, nch int, tw int)
     if l == 1
         a.alu_ri("cmp", R8, 1)
         a.jcc(CC_E, one)
-        rq5k_rows2(mut a, nch, tw)
+        rq5k_rows2(mut a, nch, tw, sf)
         a.alu_ri("sub", R8, 2)
         a.jcc(CC_NE, rowtop)
         a.jmp(rows_done)
@@ -142,15 +145,15 @@ fn rq5k_body(mut a Asm, l int, nch int, tw int)
             rq5k_pair_a2(mut a, l, nch, tw, c)
         else
             rq4k_pair(mut a, l, nch, tw, c)
-    rq4k_fold(mut a, l, nch)
+    rq4k_fold(mut a, l, nch, sf)
     a.alu_rm("add", R10, at(RSP, 584))
-    a.alu_ri("add", R11, 8 * tw)
+    a.alu_ri("add", R11, rq4k_ob(sf) * tw)
     a.alu_ri("sub", R8, 1)
     a.jcc(CC_NE, rowtop)
     a.bind(rows_done)
     a.alu_ri("add", RDI, 176)
     a.alu_ri("add", RSI, 256 * tw)
-    a.alu_ri("add", RDX, 8 * tw)
+    a.alu_ri("add", RDX, rq4k_ob(sf) * tw)
     a.alu_mi("sub", at(RSP, 608), 1)
     a.jcc(CC_NE, top)
     a.alu_ri("add", RSP, RQ4K_FRAME)
@@ -160,17 +163,17 @@ fn rq5k_body(mut a Asm, l int, nch int, tw int)
 ## `rq4k_rows2` on Q5_K super-blocks, for eight or sixteen tokens (ymm): rows r10 (A) and the next (B) at once, each load
 ## of the activations (ymm6) feeding both rows (`rq5k_dec2`, then `rq5k_dot2` and the two folds). The same integer sums as
 ## `rq5k_body`'s one row at a time, so the same bits. Leaves r10 and r11 at the row after B.
-fn rq5k_rows2(mut a Asm, nch int, tw int)
+fn rq5k_rows2(mut a Asm, nch int, tw int, sf bool)
     l := 1
     rq5k_dec2(mut a)
     rq5k_dot2(mut a, nch, tw, RSP, RQ4K_XS2)
     sb := 2 + nch
-    rq4k_fold_r(mut a, l, nch, 8, 2)
+    rq4k_fold_r(mut a, l, nch, 8, 2, sf)
     a.alu_rm("add", R10, at(RSP, 584))
-    a.alu_ri("add", R11, 8 * tw)
-    rq4k_fold_r(mut a, l, nch, 10, sb)
+    a.alu_ri("add", R11, rq4k_ob(sf) * tw)
+    rq4k_fold_r(mut a, l, nch, 10, sb, sf)
     a.alu_rm("add", R10, at(RSP, 584))
-    a.alu_ri("add", R11, 8 * tw)
+    a.alu_ri("add", R11, rq4k_ob(sf) * tw)
 
 ## The decoding half of `rq5k_rows2`: `rq5k_unpack_at` makes both rows' bytes (0 to 31), B's at `RQ4K_WB`, its scales at
 ## `RQ4K_SB` and mins at `RQ4K_MB` (r10 at A again after).
