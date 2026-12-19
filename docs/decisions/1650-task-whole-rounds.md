@@ -1,4 +1,4 @@
-# 1622. `task.whole_rounds(n)`: task counts the pool runs in whole rounds
+# 1650. `task.whole_rounds(n)`: task counts the pool runs in whole rounds
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
