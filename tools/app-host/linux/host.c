@@ -264,7 +264,7 @@ static void send_id(const char *kind, const char *id) { Ev e = ev_new(kind); ev_
 
 /* ---- The view tree (std.app.2-3) ---- */
 
-typedef enum { O_STR, O_FILL, O_SHADE, O_STROKE, O_PIC, O_BITMAP, O_CLIP, O_UNCLIP, O_ROUND, O_POLY, O_LINE } OpKind;
+typedef enum { O_STR, O_FILL, O_SHADE, O_STROKE, O_PIC, O_BITMAP, O_CLIP, O_UNCLIP, O_ROUND, O_POLY, O_LINE, O_CURSOR, O_TIP } OpKind;
 typedef struct {
     OpKind kind;
     double x, y, w, h, x2, y2, size, width, alpha;
@@ -273,7 +273,7 @@ typedef struct {
     double radii[4];         /* O_CLIP: corner radii tl, tr, br, bl (std.app.37); all 0 is a plain rectangle */
     double *pts; int npts;   /* O_POLY, O_LINE: x0, y0, x1, y1, ...; npts is the number of points */
     int color;
-    char *text, *font;   /* O_STR: text, font; O_PIC: text is src; O_BITMAP: text is the id */
+    char *text, *font;   /* O_STR: text, font; O_PIC: text is src; O_BITMAP: text is the id; O_CURSOR: the shape; O_TIP: the tooltip */
     gboolean bold, italic, underline;
     int weight;              /* O_STR: CSS weight 1-1000, 0 when only `bold` is given (std.app.39) */
     char *vars;              /* O_STR: font-variation-settings, "" for none (std.app.39) */
@@ -458,6 +458,11 @@ static Node *decode_node(const JVal *d) {
                         for (int k = 0; k < 4; k++) op.radii[k] = ra->vals[k]->kind == J_NUM && ra->vals[k]->num > 0 ? ra->vals[k]->num : 0;
                 } else if (!strcmp(ok, "Unclip")) {
                     op.kind = O_UNCLIP;
+                } else if (!strcmp(ok, "Cursor") || !strcmp(ok, "Tip")) {
+                    /* std.app.41-42: a pointer shape or a tooltip over a rectangle; drawn as nothing. */
+                    op.kind = ok[0] == 'C' ? O_CURSOR : O_TIP;
+                    op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.w = jnum(o, "w"); op.h = jnum(o, "h");
+                    free(op.text); op.text = strdup(jstr(o, ok[0] == 'C' ? "shape" : "text"));
                 } else { free(op.text); free(op.font); free(op.vars); continue; }
                 n->ops[n->nops++] = op;
             }
@@ -889,6 +894,9 @@ static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
         case O_UNCLIP:
             if (depth > 0) { cairo_restore(cr); depth--; }
             break;
+        case O_CURSOR:
+        case O_TIP:
+            break;
         }
     }
     while (depth-- > 0) cairo_restore(cr);
@@ -904,6 +912,58 @@ static void mods(Ev *e, guint state) {
 }
 
 static const char *cid(GtkWidget *w) { return g_object_get_data(G_OBJECT(w), "ail-id"); }
+
+/* std.app.41-42 (ADR 1598): the last op of kind `k` (O_CURSOR or O_TIP) of the canvas `w` shows whose
+   rectangle holds (x, y), or NULL. */
+static const Op *region_at(GtkWidget *w, OpKind k, double x, double y) {
+    const Node *n = g_object_get_data(G_OBJECT(w), "ail-node");
+    const Op *hit = NULL;
+    if (!n) return NULL;
+    for (int i = 0; i < n->nops; i++) {
+        const Op *o = &n->ops[i];
+        if (o->kind == k && x >= o->x && x < o->x + o->w && y >= o->y && y < o->y + o->h) hit = o;
+    }
+    return hit;
+}
+
+/* std.app.41: the pointer over (x, y) of canvas `w` takes the shape of the Cursor op there, by its CSS
+   name (GDK's named cursors use the same names); the arrow outside every one. */
+static void cursor_at(GtkWidget *w, double x, double y) {
+    GdkWindow *win = gtk_widget_get_window(w);
+    if (!win) return;
+    const Op *o = region_at(w, O_CURSOR, x, y);
+    const char *want = o && *o->text ? o->text : "default";
+    const char *have = g_object_get_data(G_OBJECT(w), "ail-cursor");
+    if (have && !strcmp(have, want)) return;
+    g_object_set_data_full(G_OBJECT(w), "ail-cursor", g_strdup(want), g_free);
+    GdkCursor *c = strcmp(want, "default") ? gdk_cursor_new_from_name(gdk_window_get_display(win), want) : NULL;
+    gdk_window_set_cursor(win, c);
+    if (c) g_object_unref(c);
+}
+
+/* After a new view: the shape under a pointer that has not moved. */
+static void cursor_recheck(GtkWidget *w) {
+    GdkWindow *win = gtk_widget_get_window(w);
+    if (!win) return;
+    GdkSeat *seat = gdk_display_get_default_seat(gdk_window_get_display(win));
+    GdkDevice *dev = seat ? gdk_seat_get_pointer(seat) : NULL;
+    if (!dev) return;
+    int x = -1, y = -1;
+    gdk_window_get_device_position(win, dev, &x, &y, NULL);
+    if (x >= 0 && y >= 0 && x < gtk_widget_get_allocated_width(w) && y < gtk_widget_get_allocated_height(w)) cursor_at(w, x, y);
+}
+
+/* std.app.42: GTK asks for the tooltip at (x, y); the Tip op there answers, its rectangle bounding it. */
+static gboolean canvas_tip(GtkWidget *w, gint x, gint y, gboolean keyboard, GtkTooltip *t, gpointer d) {
+    (void)d;
+    if (keyboard) return FALSE;
+    const Op *o = region_at(w, O_TIP, x, y);
+    if (!o || !*o->text) return FALSE;
+    gtk_tooltip_set_text(t, o->text);
+    GdkRectangle r = { (int)floor(o->x), (int)floor(o->y), (int)ceil(o->w), (int)ceil(o->h) };
+    gtk_tooltip_set_tip_area(t, &r);
+    return TRUE;
+}
 
 /* A pointer event of `kind` for the button event `e` on canvas `w`. */
 static void pointer_ev(const char *kind, GtkWidget *w, GdkEventButton *e) {
@@ -966,6 +1026,7 @@ static gboolean mv_fire(gpointer d) { (void)d; mv_timer = 0; mv_send(); return G
 
 static gboolean canvas_drag(GtkWidget *w, GdkEventMotion *e, gpointer d) {
     (void)d;
+    cursor_at(w, e->x, e->y);
     gboolean held = (e->state & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK)) != 0;
     if (!held && !hover_on) return FALSE;
     g_free(mv_id);
@@ -1294,6 +1355,9 @@ static GtkWidget *build(Node *n) {
         gtk_style_context_add_class(gtk_widget_get_style_context(w), "view");
         canvas_size(w, n);
         g_signal_connect(w, "draw", G_CALLBACK(canvas_draw), n);
+        g_object_set_data(G_OBJECT(w), "ail-node", n);
+        gtk_widget_set_has_tooltip(w, TRUE);
+        g_signal_connect(w, "query-tooltip", G_CALLBACK(canvas_tip), NULL);
         g_signal_connect(w, "button-press-event", G_CALLBACK(canvas_press), NULL);
         g_signal_connect(w, "button-release-event", G_CALLBACK(canvas_release), NULL);
         g_signal_connect(w, "motion-notify-event", G_CALLBACK(canvas_drag), NULL);
@@ -1343,8 +1407,10 @@ static void update_in_place(Node *a, Node *b) {
     case N_CANVAS:
         g_signal_handlers_disconnect_by_func(w, G_CALLBACK(canvas_draw), a);
         g_signal_connect(w, "draw", G_CALLBACK(canvas_draw), b);
+        g_object_set_data(G_OBJECT(w), "ail-node", b);
         canvas_size(w, b);
         gtk_widget_queue_draw(w);
+        cursor_recheck(w);
         break;
     default: break;
     }

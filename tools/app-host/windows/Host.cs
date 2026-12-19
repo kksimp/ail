@@ -189,6 +189,8 @@ class PicOp : Op { public double X, Y, W, H; public string Src; }
 class BitmapOp : Op { public double X, Y, W, H; public string Id; }
 class ClipOp : Op { public double X, Y, W, H; public double[] Radii; } // Radii: tl, tr, br, bl (std.app.37), or null
 class UnclipOp : Op { }
+class CursorOp : Op { public double X, Y, W, H; public string Shape; } // std.app.41
+class TipOp : Op { public double X, Y, W, H; public string Text; } // std.app.42
 
 class Node
 {
@@ -291,6 +293,8 @@ class Node
                 }
                 return new ClipOp { X = X, Y = Y, W = W, H = H, Radii = radii };
             case "Unclip": return new UnclipOp();
+            case "Cursor": return new CursorOp { X = X, Y = Y, W = W, H = H, Shape = Json.Text(Json.Get(d, "shape")) };
+            case "Tip": return new TipOp { X = X, Y = Y, W = W, H = H, Text = Json.Text(Json.Get(d, "text")) };
         }
         return null;
     }
@@ -1190,9 +1194,62 @@ class CanvasView : Control
         Outbox.Send("move", "id", CanvasId, "x", p.X / Dpi.Scale, "y", p.Y / Dpi.Scale);
     }
 
+    // std.app.41-42 (ADR 1598): the pointer's shape and the tooltip of the last Cursor and Tip ops under it.
+    ToolTip tips;
+    string tipShown;
+
+    void UpdatePointer(Point p)
+    {
+        double x = p.X / Dpi.Scale, y = p.Y / Dpi.Scale;
+        string shape = "default", tip = null;
+        foreach (Op op in Ops)
+        {
+            var c = op as CursorOp;
+            if (c != null && x >= c.X && x < c.X + c.W && y >= c.Y && y < c.Y + c.H) shape = c.Shape;
+            var t = op as TipOp;
+            if (t != null && x >= t.X && x < t.X + t.W && y >= t.Y && y < t.Y + t.H) tip = t.Text;
+        }
+        Cursor want = CursorFor(shape);
+        if (Cursor != want) Cursor = want;
+        if (tip != tipShown)
+        {
+            if (tips == null) tips = new ToolTip();
+            tips.SetToolTip(this, tip ?? "");
+            tipShown = tip;
+        }
+    }
+
+    /// After a new view: the shape and tooltip under a pointer that has not moved.
+    public void RecheckPointer()
+    {
+        Point p = PointToClient(Control.MousePosition);
+        if (ClientRectangle.Contains(p)) UpdatePointer(p);
+    }
+
+    /// The WinForms cursor nearest a CSS `cursor` name; the arrow for one it does not have.
+    static Cursor CursorFor(string shape)
+    {
+        switch (shape)
+        {
+            case "text": return Cursors.IBeam;
+            case "pointer": case "grab": case "grabbing": return Cursors.Hand;
+            case "crosshair": return Cursors.Cross;
+            case "move": return Cursors.SizeAll;
+            case "not-allowed": return Cursors.No;
+            case "col-resize": return Cursors.VSplit;
+            case "row-resize": return Cursors.HSplit;
+            case "ew-resize": return Cursors.SizeWE;
+            case "ns-resize": return Cursors.SizeNS;
+            case "help": return Cursors.Help;
+            case "wait": return Cursors.WaitCursor;
+            default: return Cursors.Default;
+        }
+    }
+
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        UpdatePointer(e.Location);
         if (e.Button == MouseButtons.None && !Dpi.Hover) return;
         if ((DateTime.Now - lastMove).TotalMilliseconds >= 16) { SendMove(e.Location); return; }
         pending = e.Location;
@@ -2088,6 +2145,7 @@ class HostForm : Form
                 var cv = (CanvasView)leaves[idx++];
                 cv.Ops = n.Ops;
                 cv.Invalidate();
+                cv.RecheckPointer();
                 break;
             case "Spacer": break;
             default: foreach (Node k in n.Kids) Apply(k, ref idx); break;

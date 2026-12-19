@@ -20,6 +20,10 @@ enum Op {
     /// `radii` are the corner radii tl, tr, br, bl (std.app.37); empty or all 0 is a rectangle.
     case clip(x: Double, y: Double, w: Double, h: Double, radii: [Double])
     case unclip
+    /// std.app.41: the pointer's shape over a rectangle, a CSS `cursor` name; draws nothing.
+    case cursor(x: Double, y: Double, w: Double, h: Double, shape: String)
+    /// std.app.42: a tooltip over a rectangle; draws nothing.
+    case tip(x: Double, y: Double, w: Double, h: Double, text: String)
 }
 
 /// A node of the view tree (std.app.2), with its path in the tree as identity.
@@ -85,6 +89,8 @@ func decodeOp(_ any: Any) -> Op? {
         let radii = (d["radii"] as? [Any] ?? []).map { max(0, (($0 as? NSNumber)?.doubleValue ?? 0)) }
         return .clip(x: num(d, "x"), y: num(d, "y"), w: num(d, "w"), h: num(d, "h"), radii: radii.count == 4 ? radii : [])
     case "Unclip": return .unclip
+    case "Cursor": return .cursor(x: num(d, "x"), y: num(d, "y"), w: num(d, "w"), h: num(d, "h"), shape: text(d, "shape"))
+    case "Tip": return .tip(x: num(d, "x"), y: num(d, "y"), w: num(d, "w"), h: num(d, "h"), text: text(d, "text"))
     default: return nil
     }
 }

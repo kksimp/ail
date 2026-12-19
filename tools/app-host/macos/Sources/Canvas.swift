@@ -144,8 +144,11 @@ final class CanvasView: NSView {
     static var registry: [String: CanvasView] = [:]
     var canvasId = "" { didSet { CanvasView.registry[canvasId] = self } }
     private var lastMove = Date.distantPast
-    var ops: [Op] = []
+    var ops: [Op] = [] { didSet { regionsChanged() } }
     private var reported = CGSize.zero
+    /// std.app.41-42: the `Cursor` and `Tip` rectangles of `ops`, in order (the later wins).
+    private var cursors: [(NSRect, String)] = []
+    private var tips: [(NSRect, String)] = []
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -268,7 +271,7 @@ final class CanvasView: NSView {
                 }
             case .unclip:
                 g.restoreGState()
-            case .font:
+            case .font, .cursor, .tip:
                 break
             }
         }
@@ -325,11 +328,17 @@ final class CanvasView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for t in trackingAreas { removeTrackingArea(t) }
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
                                        owner: self, userInfo: nil))
     }
 
+    /// std.app.41: the shape under the pointer when it enters the canvas.
+    override func cursorUpdate(with e: NSEvent) {
+        cursorAt(convert(e.locationInWindow, from: nil)).set()
+    }
+
     override func mouseMoved(with e: NSEvent) {
+        if !cursors.isEmpty { cursorAt(convert(e.locationInWindow, from: nil)).set() }
         guard Hover.enabled, Date().timeIntervalSince(lastMove) >= 0.016 else { return }
         lastMove = Date()
         let p = convert(e.locationInWindow, from: nil)
@@ -409,6 +418,61 @@ final class CanvasView: NSView {
         }
         let chord = e.modifierFlags.contains(.control) || e.modifierFlags.contains(.command)
         return (chord ? e.charactersIgnoringModifiers : e.characters) ?? ""
+    }
+}
+
+// std.app.41-42 (ADR 1598): pointer shapes and tooltips over rectangles of the canvas.
+extension CanvasView: NSViewToolTipOwner {
+    /// Reads the `Cursor` and `Tip` ops after a new view; tool tip rects are set again only when they changed,
+    /// so a tooltip that is showing stays while the program redraws.
+    func regionsChanged() {
+        var cs: [(NSRect, String)] = []
+        var ts: [(NSRect, String)] = []
+        for op in ops {
+            switch op {
+            case let .cursor(x, y, w, h, shape): cs.append((NSRect(x: x, y: y, width: w, height: h), shape))
+            case let .tip(x, y, w, h, text): ts.append((NSRect(x: x, y: y, width: w, height: h), text))
+            default: break
+            }
+        }
+        let tipsSame = ts.count == tips.count && zip(ts, tips).allSatisfy { p in p.0.0 == p.1.0 && p.0.1 == p.1.1 }
+        cursors = cs
+        if !tipsSame {
+            tips = ts
+            removeAllToolTips()
+            for (r, _) in ts { addToolTip(r, owner: self, userData: nil) }
+        }
+        // The pointer may now be over a different shape without having moved.
+        if let w = window, w.isKeyWindow {
+            let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
+            if bounds.contains(p) { cursorAt(p).set() }
+        }
+    }
+
+    /// The cursor of the last `Cursor` rectangle that holds `p`, else the arrow.
+    func cursorAt(_ p: NSPoint) -> NSCursor {
+        for (r, shape) in cursors.reversed() where r.contains(p) { return nsCursor(shape) }
+        return .arrow
+    }
+
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        for (r, text) in tips.reversed() where r.contains(point) { return text }
+        return ""
+    }
+}
+
+/// std.app.41: the AppKit cursor nearest a CSS `cursor` name; the arrow for one it does not have.
+func nsCursor(_ shape: String) -> NSCursor {
+    switch shape {
+    case "text": return .iBeam
+    case "pointer": return .pointingHand
+    case "crosshair": return .crosshair
+    case "grab", "move": return .openHand
+    case "grabbing": return .closedHand
+    case "not-allowed": return .operationNotAllowed
+    case "col-resize", "ew-resize": return .resizeLeftRight
+    case "row-resize", "ns-resize": return .resizeUpDown
+    default: return .arrow
     }
 }
 

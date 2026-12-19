@@ -318,6 +318,24 @@ answer to anything: the host sends it after each `view` line, and `update`
 that changes nothing sends no new line and so gets no event. The headless
 `script` never sends it. *(ADR 1440, kksimp/ail#1976)*
 
+**std.app.41** — `Op.Cursor(x, y, w, h, shape)` sets the pointer's shape
+over a rectangle of the canvas. `shape` is a CSS `cursor` name: `default`,
+`text`, `pointer`, `crosshair`, `move`, `grab`, `grabbing`, `not-allowed`,
+`col-resize`, `row-resize`, `ew-resize`, `ns-resize`, `help` or `wait`; a host
+shows the nearest shape it has and the arrow for a name it does not know. The
+op draws nothing. Where two `Cursor` rectangles overlap, the later op wins;
+outside every one the pointer is the arrow. The host updates the pointer when
+it moves and when a new `view` line changes the ops under it, with no event
+to the program. `outline` prints `cursor X,Y WxH SHAPE`. A host that does not
+know the op skips it (std.app.19). *(ADR 1598, provisional)*
+
+**std.app.42** — `Op.Tip(x, y, w, h, text)` gives a rectangle of the canvas a
+tooltip: when the pointer rests there the host shows `text` the way it shows
+its own controls' tooltips, and hides it when the pointer leaves the
+rectangle. The op draws nothing; where two `Tip` rectangles overlap, the later
+op wins. `outline` prints `tip X,Y WxH "TEXT"`. A host that does not know the
+op skips it (std.app.19). *(ADR 1598, provisional)*
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11
