@@ -1,4 +1,4 @@
-# 1632. `std.kit`: a widget kit drawn on `std.app` canvases
+# 1636. `std.kit`: a widget kit drawn on `std.app` canvases
 
 - **Status:** Accepted
 - **Date:** 2026-12-19

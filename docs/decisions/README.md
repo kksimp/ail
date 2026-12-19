@@ -1356,6 +1356,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1597](1597-lines-walk-in-place.md) | `for line in s.lines()` walks the text in place, one line a turn (`AIL_OPT_OFF=lineswalk`) *(delegated)* | Accepted | 2026-12-16 |
 | [1620](1620-audio-float-routes-and-input-stream.md) | The audio host takes float stream writes, counts output changes on the stream status, and records continuously (`input_open`, `input_read`) *(delegated)* | Accepted | 2026-12-19 |
 | [1623](1623-audio-file-writers.md) | WAV writers of every kind in FFmpeg's layout (`std.audio.wav`), every kind read by `decode_wav`, and a FLAC encoder at FFmpeg's default level on all cores (`std.audio.flac`) *(delegated)* | Accepted | 2026-12-19 |
+| [1628](1628-mp3-encoder.md) | An MPEG-1 Layer III encoder (`std.audio.mp3`): constant bit rate, joint stereo, gapless tag, on all cores; noise-to-mask at or below LAME's on the test songs *(delegated)* | Accepted | 2026-12-19 |
 | [1588](1588-explain-entry-budget.md) | `ail explain` prints a plain example only while the entry stays within 450 characters (explain.cover.4 mean stays under 400; amends ADR 0336 and ADR 1314) *(delegated)* | Accepted | 2026-12-17 |
 | [1585](1585-rows-q3k-sb.md) | `ys.rows_q3_k_sb(...)`: Q3_K rows with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.81) *(delegated)* | Accepted | 2026-12-13 |
 | [1586](1586-rows-q8-raw-planes.md) | One-token `ys.rows_q8_0(...)` takes the three raw digit planes (`3 * 32 * nb` bytes, `cx` empty) in one fused kernel, the bits of the three-lane form (type.bytes.33) *(delegated)* | Accepted | 2026-12-13 |
@@ -1370,4 +1371,8 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1629](1629-std-app-cursor-and-tooltip.md) | `std.app`: `Cursor` (pointer shape) and `Tip` (tooltip) ops over canvas rectangles (std.app.41-42) *(delegated)* | Accepted | 2026-12-19 |
 | [1630](1630-std-app-font-features.md) | `std.app`: `StrFeatures` and `Measure.features`, CSS `font-feature-settings` on a text run (std.app.43) *(delegated)* | Accepted | 2026-12-19 |
 | [1631](1631-std-app-input-methods.md) | `std.app`: `Caret` op makes a canvas a text field; input methods commit `key` events per grapheme and report composition as `compose` (std.app.44) *(delegated)* | Accepted | 2026-12-19 |
-| [1632](1632-std-kit-widget-kit.md) | `std.kit`: a widget kit drawn on `std.app` canvases, in thirteen modules (std.kit.1-12) *(delegated)* | Accepted | 2026-12-19 |
+| [1632](1632-std-proc-by-pid.md) | `std.proc`: `terminate`, `kill_pid`, `alive` and `memory` of a process by its id (std.proc.18-21) *(delegated)* | Accepted | 2026-12-19 |
+| [1633](1633-std-stats-signal-helpers.md) | `std.stats`: `interp`, `gradient`, `argmax`, `nanmedian` (std.stats.13-16) *(delegated)* | Accepted | 2026-12-19 |
+| [1634](1634-fs-write-atomic.md) | `fs.write_atomic`: replace a file through a temporary file and a rename (`std.fs.57`) *(delegated)* | Accepted | 2026-12-19 |
+| [1635](1635-json-with-opt-strs.md) | `Json.with_opt` (leave out a missing optional) and `Json.strs` (`json.query.7`) *(delegated)* | Accepted | 2026-12-19 |
+| [1636](1636-std-kit-widget-kit.md) | `std.kit`: a widget kit drawn on `std.app` canvases, in thirteen modules (std.kit.1-12) *(delegated)* | Accepted | 2026-12-19 |
