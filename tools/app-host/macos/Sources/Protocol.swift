@@ -242,6 +242,14 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 }
                 continue
             }
+            if kind == "notify" || kind == "notify_ask" {
+                // std.app.45: a system notification, or the permission prompt for them.
+                let title = text(obj, "title"), body = text(obj, "body")
+                DispatchQueue.main.async {
+                    if kind == "notify" { Notify.post(title: title, body: body) } else { Notify.ask() }
+                }
+                continue
+            }
             if kind == "drag" || kind == "zoom" {
                 // std.app.25: in edge mode the app says when its strip is dragged or double-clicked.
                 DispatchQueue.main.async { Edge.act(kind) }

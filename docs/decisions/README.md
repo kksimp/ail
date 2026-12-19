@@ -1385,3 +1385,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1638](1638-std-safetensors.md) | `std.safetensors`: the weight file read in place, header checked against shape and dtype, `floats` widens F64/F32/F16/BF16 (std.safetensors.1-6) *(delegated)* | Accepted | 2026-12-19 |
 | [1639](1639-std-gpu-dit.md) | `std.gpu.dit`: adaptive layer norm, per-head RMS norm with rotation, gated residual, SwiGLU, column copies and half packing for diffusion transformers; non-causal attention through `attn_flash_mx` (std.gpu.66) *(delegated)* | Accepted | 2026-12-19 |
 | [1637](1637-std-kit-widget-kit.md) | `std.kit`: a widget kit drawn on `std.app` canvases, in thirteen modules (std.kit.1-12) *(delegated)* | Accepted | 2026-12-19 |
+| [1642](1642-std-app-notify.md) | `std.app` notifications: `app.notify`, `app.notify_ask` lines and `start`'s `notify` flag (std.app.45) *(delegated)* | Accepted | 2026-12-19 |

@@ -372,6 +372,18 @@ themselves (Windows) sends no `compose`. A canvas with no `Caret` gets its keys
 as before, so games keep key repeat and see no input method. `outline` prints
 `caret X,Y hH`. *(ADR 1631)*
 
+**std.app.45** — An app posts a system notification by sending the line
+`{"v":1,"t":"notify","title":T,"body":B}` through `lines()` (std.app.21);
+`app.notify(title, body)` is that line. The host shows it the platform's way,
+even while another app is in front: `UNUserNotificationCenter` on macOS (only
+when the host runs from its `.app` bundle; otherwise it beeps), `notify-send`
+on Linux, a tray balloon on Windows. `{"v":1,"t":"notify_ask"}`
+(`app.notify_ask()`) asks the system for permission to notify; a host whose
+system needs none ignores it. `start` carries `"notify":true` when the host can
+post notifications (`Event.notify`, `false` for every other kind and from a host
+that omits it), so an app can disable its own "Allow Notifications" control. A
+host that cannot notify ignores both lines. *([ADR 1642](../decisions/1642-std-app-notify.md))*
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11

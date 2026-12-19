@@ -31,6 +31,7 @@ final class Model: ObservableObject {
             WindowSize.applyRequest()
             var f = Edge.insets(Edge.window(nil))
             f["sans_line"] = sansLine()
+            f["notify"] = Notify.available
             Outbox.shared.send("start", f)
             Appearance.begin()
         }
