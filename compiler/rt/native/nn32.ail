@@ -214,12 +214,35 @@ fn s32_short(blk int, w int, hd int, o int, n int, hn int, m int)
         for b in 0..m
             storef(o + 8 * (n * a + b), loadf(tmp + 24 * a + 8 * b))
 
-## `vec_s32x4(blk)` when `hd` is a whole number of 16s, else its definition with the numbers after the last 16.
+## `vec_s32x4(blk)` when `hd` is a whole number of 16s. Otherwise `vec_s32x4` keeps the partial sums of the first
+## `body` numbers (`mode` bit 2) and `s32_tail` adds the numbers after them: the same bits as `s32_def(blk, hd)`, with
+## the body in lanes (rows of 1,500 numbers ran 70 times slower all in the definition).
 fn s32_run(blk int, hd int)
     if hd % 16 == 0
         vec_s32x4(blk)
-    else
+    elif load64(blk + 56) == 0
         s32_def(blk, hd)
+    else
+        store64(blk + 112, 2)
+        vec_s32x4(blk)
+        store64(blk + 112, 0)
+        s32_tail(blk, hd)
+
+## The numbers of `s32_run`'s groups from the partial sums `vec_s32x4` kept: `att32_tree` of each, the numbers after
+## `body` fused in order, times `scale`, rounded to a single (`s32_def`'s last steps).
+fn s32_tail(blk int, hd int)
+    rs := load64(blk + 40)
+    body := load64(blk + 56)
+    sc32 := loadf32(blk + 96)
+    for g in 0..load64(blk + 48)
+        for a in 0..4
+            qa := load64(blk + 8 * a)
+            for b in 0..3
+                w := load64(blk + 32) + rs * (3 * g + b)
+                mut s := att32_tree(load64(blk + 104) + 768 * g + 64 * (3 * a + b))
+                for e in body..hd
+                    s = fma32(loadf32(qa + 4 * e), loadf32(w + 4 * e), s)
+                storef(load64(blk + 64 + 8 * a) + 8 * (3 * g + b), f32_round(s * sc32))
 
 ## `need` bytes of this thread's scratch for `nn_scores32`, mapped outside the heap and kept (a larger call maps a
 ## larger one): a prompt's calls would otherwise allocate and sweep megabytes each. A call does not yield, so no other
