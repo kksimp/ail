@@ -18,6 +18,18 @@ fn max_diff(a List[float], b List[float]) float
             m = d
     m
 
+## A plan made once: rfft_at reads n samples from an offset, irfft_with undoes it, magnitudes is hypot. Apart from
+## `main` so its locals stay clear of the nested loops there (#2767).
+fn plan_checks()
+    rp := fft.real_plan(16)
+    at := fft.rfft_at(rp, sig(40, 3), 5)
+    piece := sig(40, 3).slice(5, 21)
+    cut := fft.rfft(piece, 16)
+    print("rfft_at equals rfft of the cut: {max_diff(at.re, cut.re) < 0.000000000001 and max_diff(at.im, cut.im) < 0.000000000001}")
+    print("irfft_with round trip under 1e-12: {max_diff(fft.irfft_with(rp, at), piece) < 0.000000000001}")
+    mags := fft.magnitudes(at)
+    print("magnitudes: {mags.len()} bins, bin 3 is hypot {(mags[3] - at.re[3].hypot(at.im[3])).abs() < 0.000000000001}")
+
 fn main()
     # radix 2, mixed 2*2*3, prime (Bluestein), 7*7, prime 97
     for n in [8, 12, 13, 49, 97]
@@ -44,3 +56,4 @@ fn main()
     full := fft.stft(sig(1000, 5), w, 64, fft.Pad.Reflect)
     y := fft.istft(full, w, 1000)
     print("istft round trip under 1e-12: {max_diff(y, sig(1000, 5)) < 0.000000000001}")
+    plan_checks()
