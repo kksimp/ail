@@ -13,6 +13,10 @@ IQT16_RB := 4
 fn riq_t16(mut a Asm, iq2 bool, fmt int)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
+    if iq2
+        iq2s_stack(mut a, fmt, true)
+    else
+        iq1_stack(mut a, fmt, true)
     a.mov_rm(RSI, at(RDI, 0))
     a.mov_rm(F14, at(RDI, 16))
     a.mov_rm(RBX, at(RDI, 40))
@@ -56,11 +60,15 @@ fn riq_t16(mut a Asm, iq2 bool, fmt int)
     a.mov_mr(at(R11, 560), RAX)
     a.bind(rw)
     a.prefetch(at(RSI, 1024), 1)
+    if iq2
+        iq2s_idx(mut a, fmt)
+    else
+        iq1_idx(mut a, fmt)
     for ib in 0..8
         if iq2
-            iq2_block(mut a, fmt, ib)
+            iq2_block(mut a, fmt, ib, false)
         else
-            iq3_block(mut a, fmt, ib)
+            iq3_block(mut a, fmt, ib, false)
         iq3_tile16(mut a, ib)
     for h in 0..2
         for t in 0..8
@@ -142,6 +150,10 @@ fn riq_t16(mut a Asm, iq2 bool, fmt int)
     a.alu_rm("sub", F14, at(R11, 568))
     a.jcc(CC_NE, blk)
     a.vzeroupper()
+    if iq2
+        iq2s_stack(mut a, fmt, false)
+    else
+        iq1_stack(mut a, fmt, false)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()

@@ -13,15 +13,18 @@
 use codegen
 
 fn is_rq6k_kernel(name str) bool
-    name == "rt.vec_rq6k" or name == "rt.vec_rq6s"
+    name == "rt.vec_rq6k" or name == "rt.vec_rq6s" or name == "rt.vec_rq6ks"
 
 ## `rt.vec_rq6s` (type.bytes.80, `rows_q6_k_sb`: one activation scale a super-block) is this kernel with `sbs`: the row's
 ## sixteen scales are widened to words in v12 to v15 (`sxtl`), each group's sums are added times its scale into the row's
 ## integer sums `isum` in v8 up (`mla` by element; below 2^28 in magnitude, exact), and once a super-block
 ## `acc = acc + (d * sx) * isum` in double (`sshll` to doublewords, `scvtf .2d`, two `fmul`, `fadd`) into the row's sums in
 ## `out`: the bits of `vec_rq6s` (compiler/rt/native/rows_q6ksb.ail).
+## `rt.vec_rq6ks` (`sf`, type.bytes.98): the fold in singles (`rq6k_fold_s`), four tokens a `v.4s`; `sx`, `cx` and the sums
+## out are singles.
 fn gen_rq6k_kernel(mut a Asm, name str)
     sbs := name == "rt.vec_rq6s"
+    sf := name == "rt.vec_rq6ks"
     l8 := a.label()
     l16 := a.label()
     a.vmovi_0f(28)
@@ -35,11 +38,11 @@ fn gen_rq6k_kernel(mut a Asm, name str)
     a.b_cond(EQ, l16)
     a.cmp_ri(13, 8)
     a.b_cond(EQ, l8)
-    rq6k_body(mut a, 4, sbs)
+    rq6k_body(mut a, 4, sbs, sf)
     a.bind(l8)
-    rq6k_body(mut a, 8, sbs)
+    rq6k_body(mut a, 8, sbs, sf)
     a.bind(l16)
-    rq6k_body(mut a, 16, sbs)
+    rq6k_body(mut a, 16, sbs, sf)
 
 ## The signed weights of the eight groups of half `h` of the super-block at x6 as bytes in v0 to v7 (group `8h + i` in v`i`),
 ## as `mq6k_dp_row` (compiler/a64/kernels_q6k.ail) makes them; uses v16 to v23.
@@ -73,7 +76,7 @@ fn rq6k_half(mut a Asm, h int)
             a.vsub16b(2 * qt + half, 22, 30)
 
 ## Group `g` (weights in v`g % 8`) of the row: its sums for every lane, then the fold into v8 up.
-fn rq6k_group(mut a Asm, tw int, g int, sbs bool)
+fn rq6k_group(mut a Asm, tw int, g int, sbs bool, sf bool)
     nq := tw / 4
     for t in 0..nq
         a.vzero(16 + t)
@@ -83,6 +86,9 @@ fn rq6k_group(mut a Asm, tw int, g int, sbs bool)
     if sbs
         for t in 0..nq
             a.vmla_elem(8 + t, 16 + t, 12 + g / 4, g % 4)
+        return
+    if sf
+        rq6k_fold_s(mut a, tw, g)
         return
     fk_ldrsb(mut a, 13, 6, 192 + g)
     a.scvtf(24, 13)
@@ -133,8 +139,9 @@ fn rq6s_fold(mut a Asm, tw int)
             a.str_q(27, 8, 16 * u)
 
 ## The kernel for `tw` lanes; ends in `ret`.
-fn rq6k_body(mut a Asm, tw int, sbs bool)
-    nacc := tw / 2
+fn rq6k_body(mut a Asm, tw int, sbs bool, sf bool)
+    nacc := if sf then tw / 4 else tw / 2
+    ob := if sf then 4 else 8
     sb := a.label()
     row := a.label()
     a.ldr(1, 0, 24)
@@ -142,7 +149,7 @@ fn rq6k_body(mut a Asm, tw int, sbs bool)
     a.ldr(3, 0, 40)
     a.ldr(4, 0, 0)
     a.mov_ri(14, 256 * tw)
-    a.mov_ri(15, if sbs then 8 * tw else 128 * tw)
+    a.mov_ri(15, if sbs then 8 * tw else 16 * ob * tw)
     a.bind(sb)
     a.mov_rr(6, 4)
     a.ldr(7, 0, 16)
@@ -154,18 +161,21 @@ fn rq6k_body(mut a Asm, tw int, sbs bool)
         for u in 0..nacc
             a.ldr_q(8 + u, 8, 16 * u)
     fk_ldr_h(mut a, 25, 6, 208)
-    fk_fcvt_dh(mut a, 25, 25)
+    if sf
+        a.fcvt_sh(25, 25)
+    else
+        fk_fcvt_dh(mut a, 25, 25)
     for h in 0..2
         rq6k_half(mut a, h)
         for i in 0..8
-            rq6k_group(mut a, tw, 8 * h + i, sbs)
+            rq6k_group(mut a, tw, 8 * h + i, sbs, sf)
     if sbs
         rq6s_fold(mut a, tw)
     else
         for u in 0..nacc
             a.str_q(8 + u, 8, 16 * u)
     a.alu_rr("add", 6, 6, 9)
-    a.alu_ri("add", 8, 8, 8 * tw)
+    a.alu_ri("add", 8, 8, ob * tw)
     a.alu_ri("sub", 7, 7, 1)
     a.cbnz(7, row)
     a.alu_rr("add", 1, 1, 14)
@@ -175,3 +185,18 @@ fn rq6k_body(mut a Asm, tw int, sbs bool)
     a.alu_ri("sub", 5, 5, 1)
     a.cbnz(5, sb)
     a.ret()
+
+## Group `g`'s fold in singles (type.bytes.98): `s = d * scale` (`scvtf s`, `fmul s`: exact) in every lane of v24, then per
+## four tokens the sums made singles, `t = fma(sx, v, cx)` and `acc = fma(s, t, acc)` into v8 up (`fmla .4s`), `sx` and `cx`
+## singles at x2 and x3 (`4 * tw` bytes a group). d25 holds `d` as a single.
+fn rq6k_fold_s(mut a Asm, tw int, g int)
+    fk_ldrsb(mut a, 13, 6, 192 + g)
+    a.scvtf_sw(24, 13)
+    a.fmul_s(24, 25, 24)
+    a.vdup4s_s0(24, 24)
+    for t in 0..tw / 4
+        a.vscvtf4s(16 + t, 16 + t)
+        a.ldr_q(26, 2, 4 * tw * g + 16 * t)
+        a.ldr_q(27, 3, 4 * tw * g + 16 * t)
+        a.vfmla4s(27, 26, 16 + t)
+        a.vfmla4s(8 + t, 24, 27)

@@ -78,10 +78,12 @@ pub fn split_vec4(f0 Func) Func
                 split_lane(was, mut g, mut out, mut upper, i)
             elif i.op == "vldx" or i.op == "vstx"
                 idx := i.arg(1)
-                # Singles (`imm` 2 and 3, native.vec.14): the high half's two elements are 8 bytes on.
-                singles := i.imm == 2 or i.imm == 3
-                step := if singles then 8 else 16
-                key := if singles then 0 - 1 - idx else idx
+                # Singles widened (`imm` 2, native.vec.14): the high half's two elements are 8 bytes on; single
+                # lanes (`imm` 3) hold four a half, 16 bytes like the others.
+                # Doubles narrowed to singles (`imm` 4): four doubles a half, 32 bytes.
+                step := if i.imm == 2 then 8 elif i.imm == 4 then 32 else 16
+                # One sum per index and step.
+                key := 4 * idx + step / 8 % 4
                 mut far := plus16.get(key) else -1
                 if far < 0
                     k := vec4_val(mut g, Ty.Int)

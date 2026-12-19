@@ -25,6 +25,14 @@ RDY_MAX := 64
 PARK_NO := -1000
 ## `park_poll`: the task was cancelled while it waited (#2525); an `ECANCELED`.
 PARK_CANCELLED := -125
+## `park_poll_with` flags (park.ail). `PARK_UNREADY`: the caller has just found the
+## descriptors not ready (a read or write said `EAGAIN`), so the look before parking is left
+## out; arming them in the readiness set reports a readiness that came meanwhile (Linux and
+## macOS). `PARK_TRUST`: one descriptor, and the caller reads no `revents` and tries again
+## on `EAGAIN`, so the set reporting it is the answer, with no look after the wake. Each
+## saves a system call per wait (`net_wait_again`).
+PARK_UNREADY := 1
+PARK_TRUST := 2
 
 ## A new readiness set: its descriptor, or a negative `errno`.
 fn rdy_new() int
@@ -128,12 +136,23 @@ fn rdy_wait_blocked(ep int, out int, ms int) int
     r
 
 fn rdy_wait_raw(ep int, out int, ms int) int
+    if target() == 3
+        return wrdy_wait(ep, out, ms)
+    rdy_wait_into(ep, out, ms, alloc_raw(RDY_SCRATCH, KIND_BYTES))
+
+## The scratch `rdy_wait_into` needs: the kernel's event records and a timespec.
+RDY_SCRATCH := RDY_MAX * 32 + 16
+
+## `rdy_wait_raw` with the kernel's events read into `scratch` (`RDY_SCRATCH` bytes),
+## so a pool worker that looks at its readiness set many times a millisecond
+## allocates nothing (park.ail `park_out`).
+fn rdy_wait_into(ep int, out int, ms int, scratch int) int
     t := target()
     if t == 3
         return wrdy_wait(ep, out, ms)
     stride := if t == 0 then 12 else 16
-    buf := alloc_raw(RDY_MAX * 32, KIND_BYTES)
-    ts := alloc_raw(16, KIND_BYTES)
+    buf := scratch
+    ts := scratch + RDY_MAX * 32
     park := net_park_wait(ms)
     while true
         mut r := 0

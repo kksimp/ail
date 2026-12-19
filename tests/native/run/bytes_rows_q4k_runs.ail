@@ -1,0 +1,77 @@
+# type.bytes.33: `rows_q4_k` with more than 16 tokens in runs of 16 (each run `block_i8` of its tokens; x86-64's run mode
+# of `vec_rq4k`, compiler/x64/kernels_rq4k.ail `rq4k_runs`) against each token alone: 17 to 200 tokens (more than eight
+# runs a call at 200), 1 to 9 super-blocks, odd and even row counts from row 1: every float the same.
+struct Rng
+    s int
+
+fn Rng.next(mut self, n int) int
+    self.s = self.s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    ((self.s >> 33) & 2147483647) % n
+
+## A Q4_K super-block: finite `d` and `dmin`, random scales and nibbles.
+fn block(mut g Rng) List[u8]
+    mut b := List[u8]()
+    b.push_f16_le(0.001 * (1 + g.next(100)).to_float())
+    b.push_f16_le(0.0005 * (1 + g.next(100)).to_float())
+    for _i in 4..144
+        b.push_u8(g.next(256))
+    b
+
+fn main()
+    mut g := Rng(s: 5)
+    mut bad := 0
+    mut cases := 0
+    shapes := [
+        [1, 17, 1],
+        [2, 31, 5],
+        [1, 32, 4],
+        [3, 33, 3],
+        [1, 40, 9],
+        [2, 100, 6],
+        [9, 100, 5],
+        [1, 200, 2],
+        [2, 48, 13],
+        [4, 129, 8],
+    ]
+    for sh in shapes
+        nb := sh[0]
+        k := sh[1]
+        rows := sh[2] + 2
+        mut wl := List[u8]()
+        for _sb in 0..rows * nb
+            wl.extend(block(mut g))
+        w := bytes.from_list(wl)
+        cols := 256 * nb
+        xs := [[g.next(256) - 128 for _c in 0..cols] for _t in 0..k]
+        sx := [0.001 * (1 + g.next(1000)).to_float() for _i in 0..nb * k]
+        mut runs := List[u8]()
+        mut t := 0
+        while t < k
+            c := (k - t).min(16)
+            mut one := List[u8]()
+            for j in t..t + c
+                for v in xs[j]
+                    one.push_i8(v)
+            runs.extend(bytes.from_list(one).block_i8(cols).to_list())
+            t += c
+        mut ys := List[float]()
+        ys.rows_q4_k(w, bytes.from_list(runs), sx, [], nb, 1, rows - 1)
+        for tk in 0..k
+            mut one := List[u8]()
+            for v in xs[tk]
+                one.push_i8(v)
+            mut y1 := List[float]()
+            y1.rows_q4_k(
+                w,
+                bytes.from_list(one).block_i8(cols),
+                [sx[b * k + tk] for b in 0..nb],
+                [],
+                nb,
+                1,
+                rows - 1,
+            )
+            for r in 0..rows - 2
+                cases += 1
+                if ys[r * k + tk] != y1[r] and not (ys[r * k + tk].is_nan() and y1[r].is_nan())
+                    bad += 1
+    print("runs: {cases} sums, {bad} differ")

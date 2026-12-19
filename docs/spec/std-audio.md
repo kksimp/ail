@@ -239,6 +239,10 @@ for silence. `rms_db(x)` is `20 log10(rms + 1e-9)`.
 a Kaiser-windowed sinc (32 zero crossings a side at the lower rate, beta 9) that
 cuts at 97% of the lower Nyquist frequency; the result has
 `ceil(frames * rate / c.rate)` frames and its sample 0 is at the same instant.
+`frac(c, rate) Clip` is PyTorch julius's `resample_frac`: a Hann-windowed sinc
+(24 zero crossings a side) cutting at 94.5% of the lower Nyquist frequency, each
+phase normalised to sum 1, the edge frames repeated outward; the result has
+`floor(frames * rate / c.rate)` frames.
 `stretch(x, channels, ratio)` is NumPy's
 `interp(linspace(0, n - 1, m), arange(n), x)` per channel, with
 `m = round(n / ratio)` (halves to even, at least 1); `linear(x, m)` the same for a
@@ -257,7 +261,40 @@ is 0.0). `shift(x, channels, rate, semitones)` keeps the length: `stretch` by
 each read from its place scaled to the stretched length, divided by the sum of
 the windows (at least 1e-3).
 
-**std.audio.30** — `use std.audio.pitch`: `dio(x, channels, rate, f0_floor: 71.0,
+## Network layers
+
+The 1-D layers of audio networks (the Oobleck VAE of the music model, DAC,
+BigVGAN, Demucs), written in AIL over time-major rows of `f32`: row `t` of a
+signal with `c` channels is `x[t * c..(t + 1) * c]`. Each conv is one product of
+`scores32_f32` (type.bytes.77): the weights are the heads and the keys are input
+rows side by side, read in place.
+
+**std.audio.30** — `use std.audio.conv`. `snake(alpha, beta, log_scale)` is the
+snake activation `x + ib * sin(a x)^2` per channel, with `a = exp(alpha)` and
+`ib = 1 / (exp(beta) + 1e-9)` when `log_scale`, else `a = alpha` and
+`ib = 1 / (beta + 1e-9)`. `Snake.apply(x)` computes each value in `float` and
+rounds it to `f32`; `sin2(x)` is the `sin(x)^2` it uses, within 2e-9 of the exact
+value (x less the nearest multiple of pi, then the Taylor sine to degree 13).
+
+**std.audio.31** — `conv1d(weight, bias, ic, oc, k, stride, pad, dil)` makes a
+`Conv1d` from PyTorch's `[oc, ic, k]` weight layout and `oc` biases (or none);
+sizes that do not fit fail with `ConvError`. `out_len(nt)` is
+`(nt + 2 pad - dil (k - 1) - 1) / stride + 1` (at least 0). `run(x, nt)` is
+PyTorch's `conv1d` over `nt` rows of `ic` channels, zeros outside the rows: each
+output is a sum of f32 products of the weights and inputs rounded to `f32`
+(the order of the sum is not specified), plus the bias, rounded to `f32`.
+`run_snake(x, nt, s)` applies the snake `s` to each input value first (no snake
+when `s` has no channels). `weight_norm(g, v, rows)` is PyTorch's weight norm
+over dimension 0 in `float`: row `i` of `v` scaled to length `g[i]`.
+
+**std.audio.32** — `conv_transpose1d(weight, bias, ic, oc, k, stride, pad)` makes
+a `ConvT1d` from PyTorch's `[ic, oc, k]` layout (no output padding, no
+dilation). `out_len(nt)` is `(nt - 1) stride - 2 pad + k`; `run` and
+`run_snake` are PyTorch's `conv_transpose1d` with the sums and roundings of
+std.audio.31. Inside, output `o` is phase `(o + pad) % stride` of input row
+`(o + pad) / stride`, so the layer is `stride` plain convs of `ceil(k / stride)` taps.
+
+**std.audio.35** — `use std.audio.pitch`: `dio(x, channels, rate, f0_floor: 71.0,
 f0_ceil: 800.0, frame_ms: 5.0) Track` is WORLD's DIO pitch tracker with WORLD's defaults
 (two bands per octave, no downsampling, allowed range 0.1): the channels averaged, the DC
 removed and a 50 Hz low cut applied; in each band (boundaries `f0_floor * 2^(k/2)`) the
@@ -266,17 +303,42 @@ zero crossings, peaks and dips interpolated to the frame times, their mean the b
 candidate and their spread its score; per frame the best-scored candidate, then WORLD's
 four clean-up passes. `Track` holds `f0` (Hz, 0.0 where unvoiced) and `times` (s), one
 frame every `frame_ms`, `1000 * frames / rate / frame_ms + 1` of them. The results equal
-WORLD's to rounding. *(ADR XXXX, provisional)*
+WORLD's to rounding. *(ADR XXXX)*
 
-**std.audio.31** — `stonemask(x, channels, rate, t Track) List[float]` refines each
+**std.audio.36** — `stonemask(x, channels, rate, t Track) List[float]` refines each
 frame of `t` by WORLD's StoneMask: the instantaneous frequency of the first 2, then 6,
 harmonics in a Blackman window three periods long, weighted by their amplitudes; a frame
 whose F0 is at most 40 Hz or above `rate / 12` gives 0.0, and a correction of more than
-20% keeps the frame's F0 from `t`. *(ADR XXXX, provisional)*
+20% keeps the frame's F0 from `t`. *(ADR XXXX)*
+
+**std.audio.33** — `use std.audio.mel`: mel scales and filter banks, as librosa.
+`hz_to_mel(f, htk: false)` is the Slaney scale (`3f / 200` under 1 kHz, `15 +
+ln(f / 1000) / (ln 6.4 / 27)` above), or with `htk` `2595 log10(1 + f / 700)`;
+`mel_to_hz` inverts it. `filters(rate, n_fft, n_mels, fmin: 0.0, fmax: 0.0, htk: false,
+slaney: true) List[float]` is librosa's `filters.mel` in double precision, row-major
+`[mel][bin]` over the `n_fft / 2 + 1` bins: `n_mels + 2` edges evenly spaced in mels
+from `fmin` to `fmax` (0.0 or less: `rate / 2`), triangle `i` rising from edge `i` to
+`i + 1` and falling to `i + 2`, scaled by `2 / (edge i+2 - edge i)` (hertz) with
+`slaney`. `spectrogram(s Stft, bank, n_mels, power: 2.0)` is frame-major `[frame][mel]`:
+each mel the dot of its bank row with the frame's bins raised to `power` (`re^2 +
+im^2` at 2.0, the magnitude at 1.0; an `stft_mag` input only with 1.0). Frames run
+on all cores; the result does not depend on how many.
+
+**std.audio.34** — `use std.audio.align`: `dtw(cost, n, m, single: false)` is the
+cheapest monotone path through an `n` by `m` row-major cost matrix from (0, 0) to
+(n - 1, m - 1), each step one row, one column or both: the path's row indices and
+column indices in order. Running costs start at 0.0 in the corner and infinity on
+the edges; a cell takes the least of its three predecessors, ties to the diagonal,
+then the row step, then the column step, and the trace back from the far corner
+follows the column edge to the start: openai-whisper's `dtw_cpu`. With `single`
+each running cost is rounded to `f32`. `median_filter(x, rows, width)` replaces each
+of a row's numbers by the median of the `width` (odd) numbers centred on it, the row
+reflected at its ends without repeating the edge; a row of at most `width / 2`
+numbers is unchanged.
 
 ## Rejected alternatives
 
-- **YIN alone for singing (std.audio.30)**: `yin` (std.audio.22) is the music app's quick
+- **YIN alone for singing (std.audio.35)**: `yin` (std.audio.22) is the music app's quick
   tracker; its auto-tune and voice tools use WORLD's DIO + StoneMask, whose voicing and
   pitch differ from YIN's. A port of WORLD keeps those results identical.
 - **WORLD's Harvest**: more robust on breathy voices but about ten times slower; nothing
@@ -293,6 +355,11 @@ whose F0 is at most 40 Hz or above `rate / 12` gives 0.0, and a correction of mo
 - A `WavFormat` struct with free bit depth and tag: four kinds cover every file the app and the stores use (ADR 1623).
 - libFLAC's Tukey(0.5) window for FLAC LPC: 3 to 10% larger files than Welch on lowpassed music (ADR 1623).
 - Planning all four stereo modes per frame: 0.2% smaller, twice the work (ADR 1623).
+- Layers on `Tensor[f32]` with im2col and `matmul`: the copy of every window costs
+  `k` times the input and `matmul` reaches about half the dot-product kernel's speed;
+  keys read in place need no copy.
+- Half-precision im2col (ggml's conv): about 25 dB on the music VAE's encoder
+  against single precision; std.audio.conv stays above 100 dB.
 - An MP3 encoder by porting LAME: LGPL, not Apache-compatible (ADR 1628).
 - A LAME tag naming LAME or Lavc so FFmpeg trims the delay: it would claim another encoder made the file (ADR 1628).
 - Stopping the MP3 outer loop once every band is under its allowed noise: 1 to 4 dB worse noise-to-mask than lowering the worst band further (ADR 1628).
@@ -499,6 +566,19 @@ fn main()
     print(audio.frames(down))
     f0 := pitch.yin(t.samples, 1, 44100)
     print("{f0[50]:.0} Hz")
+```
+
+```ail rules=std.audio.30,std.audio.31,std.audio.32
+use std.audio.conv
+fn main() !
+    s := conv.snake([0.0, 0.0], [0.0, 0.0], true)
+    print(s.apply([0.5.to_f32(), 1.0.to_f32()]))    # x + sin(x)^2
+    w := conv.weight_norm([1.0, 1.0], [3.0, 4.0, 0.0, 2.0], 2)
+    c := conv.conv1d(w, [0.0], 2, 1, 2, 1, 0, 1)? "weights"
+    x := [1.0.to_f32(), 0.0.to_f32(), 0.0.to_f32(), 1.0.to_f32()]
+    print(c.run(x, 2)? "input")                       # [1.6]: 0.6 * 1 + 1 * 1
+    up := conv.conv_transpose1d([1.0, 2.0], [], 1, 1, 2, 2, 0)? "weights"
+    print(up.run([1.0.to_f32(), 3.0.to_f32()], 2)? "input")   # [1.0, 2.0, 3.0, 6.0]
 ```
 
 ## Open

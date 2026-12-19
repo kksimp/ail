@@ -71,3 +71,19 @@ The checksum of every result matches the base build's. ARM64 is checked for bits
   no gain, since the chains of different elements already fill the pipeline.
 - **A cache block over `p` now.** At ail-llm's shapes the strip of `b` (1536 x 64 bytes) stays in L2 and the kernel
   already meets the C reference; it is added only with packing.
+
+## Amendment 2026-12-19: packed panels for wide products
+
+- **`rt.vec_mm32t(blk)`** (`compiler/x64/kernels_mm32t.ail`) runs a 6 x 16 tile of `c` in `ymm0..ymm11` over packed
+  operands: `mm32_blocked` (`compiler/rt/native/tensor.ail`) copies `b` into 16-column panels (zero padded) for
+  each block of 256 `p` and `a` into tiles of six rows, in blocks of 96 rows, then calls the kernel once per panel.
+  Each later `p` block loads the partial sums from `c` and adds on, so every element still gets one rounded multiply
+  and one rounded add per `p`, in order: the bits are std.tensor.7's (`tests/native/run/tensor_matmul_f32_packed.ail`).
+  Packing fixes the 4,096-byte stride above. The AIL body of `vec_mm32t` is the same loop on the packed layouts.
+- **Gate.** Packing costs a copy of both operands, which only pays with 256+ columns, 24+ rows per task chunk and
+  depth 64+; anything smaller (ail-llm's 128-token blocks among them) keeps `vec_mm32b`. ARM64 is unchanged.
+- **Measured** (cloud Xeon 2.1 GHz, 4 cores, AVX2, GMAC/s, two runs each, main 80078fc9 vs this change): the
+  `matmul32.ail` shapes under the gate are unchanged within noise (1536x1536 * 1536x128: 65-69 vs 72-75);
+  1024x1024 * 1024x1024: 25-30 vs 45-47; 1024x768 * 768x2304: 32 vs 63; 3444x768 * 768x768: 47 vs 76;
+  512x2048 * 2048x768: 39 vs 61. Same checksums. Fused multiply-add in the kernel measured no faster on this box
+  and changes bits, so it stays out.

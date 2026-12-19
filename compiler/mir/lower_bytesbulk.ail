@@ -24,7 +24,7 @@ fn bytesbulk_width(k str) int
 
 ## The list type a bulk read of kind `k` gives: `List[float]`, `List[f32]` or `List[int]`.
 fn bytesbulk_ty(k str) Ty
-    if k == "f64" or k == "q80"
+    if k == "f64" or k == "q80" or k == "f16"
         return Ty.List(Ty.Float)
     if k == "f32"
         return Ty.List(Ty.F32)
@@ -32,7 +32,7 @@ fn bytesbulk_ty(k str) Ty
 
 ## The kind of the bulk push `name` without its `push_`: `f64s_le`, `i64s_le` or `f32s_le`.
 fn bytesbulk_push_kind(rest str) str?
-    if rest == "f64s_le" or rest == "i64s_le" or rest == "f32s_le"
+    if rest == "f64s_le" or rest == "i64s_le" or rest == "f32s_le" or rest == "f16s_le"
         return rest.slice(0, 3)
     # type.bytes.57: Q8_0 blocks of a `List[float]` (lower_kvq.ail).
     if rest == "q8_0"
@@ -80,7 +80,7 @@ fn Lower.bytesbulk_read(mut self, r Val, name str, vs List[Val], npos ast.Pos) V
     ty := bytesbulk_ty(k)
     Val(id: self.call(fname, [r.id, at, cnt], ty), ty: ty)
 
-## `out.push_f64s_le(xs)`, `out.push_i64s_le(xs)` and `out.push_f32s_le(xs)` (type.bytes.27).
+## `out.push_f64s_le(xs)`, `out.push_i64s_le(xs)`, `out.push_f32s_le(xs)` and `out.push_f16s_le(xs)` (type.bytes.27).
 fn Lower.bytesbulk_push(mut self, r Val, rest str, vs List[Val], npos ast.Pos) Val?
     unit := Val(id: -1, ty: Ty.Unit)
     k := bytesbulk_push_kind(rest) else return self.unsupported(
@@ -91,6 +91,8 @@ fn Lower.bytesbulk_push(mut self, r Val, rest str, vs List[Val], npos ast.Pos) V
         return self.unsupported(npos, "`.push_{rest}()` with these arguments")
     if k == "q80"
         return self.kvq_push(r, vs[0], npos)
-    fname := if k == "f32" then "rt.bytes_bulk_push_f32s" else "rt.bytes_bulk_push_words"
+    fname := if k
+        == "f32" then "rt.bytes_bulk_push_f32s" else if k
+        == "f16" then "rt.bytes_bulk_push_f16s" else "rt.bytes_bulk_push_words"
     self.call(fname, [r.id, vs[0].id], Ty.Unit)
     unit

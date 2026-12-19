@@ -1,0 +1,143 @@
+## std.kit.chips: chips in rows that wrap (std.kit.9, ADR 1637), as a SwiftUI flow
+## layout of capsules: toggle chips with a plus or a check (tap to add a word
+## to a list or take it out), and plain word chips. A chip's `tip` is its
+## tooltip (std.app.42).
+use std.app
+use std.kit
+use std.kit.icons
+
+## Places boxes of `sizes` (width, height) in rows `width` wide, `spacing`
+## apart across and down: each box's top-left from the flow's, and the flow's
+## width and height.
+pub fn flow(
+    sizes List[(float, float)],
+    width float,
+    spacing float,
+)(List[(float, float)], float, float)
+    mut pts := List[(float, float)]()
+    mut x := 0.0
+    mut y := 0.0
+    mut row_h := 0.0
+    mut max_w := 0.0
+    for w, h in sizes
+        if x > 0.0 and x + w > width
+            x = 0.0
+            y += row_h + spacing
+            row_h = 0.0
+        pts.push((x, y))
+        x += w + spacing
+        row_h = row_h.max(h)
+        max_w = max_w.max(x - spacing)
+    (pts, max_w, y + row_h)
+
+pub enum Look
+    ## A toggle chip: a check and the accent when on, a plus when off, in the
+    ## caption size.
+    Toggle(on bool)
+    ## A plain word in a capsule, in the body size.
+    Plain
+
+pub struct Chip
+    pub text str
+    pub look Look
+    ## Its tooltip; empty for none.
+    pub tip str = ""
+
+## The icon's side and the gap after it on a toggle chip.
+ICON_W := 9.0
+ICON_GAP := 3.0
+
+fn size_of(c Chip) float
+    match c.look
+        Toggle => kit.CAPTION
+        Plain => kit.BODY
+
+## Padding around the text: a toggle chip 9 by 4, a plain chip 8 by 3.
+fn padding(c Chip)(float, float)
+    match c.look
+        Toggle => (9.0, 4.0)
+        Plain => (8.0, 3.0)
+
+## The chip's width and height; its text width comes from `ui` (an estimate,
+## put in the frame's list to measure, until the host has measured it).
+pub fn chip_size(mut canvas kit.Canvas, ui kit.Ui, c Chip)(float, float)
+    px, py := padding(c)
+    tw := ui.text_w(mut canvas, c.text, size_of(c), 400)
+    icon := match c.look
+        Toggle => ICON_W + ICON_GAP
+        Plain => 0.0
+    ((px * 2.0 + icon + tw).ceil(), py * 2.0 + ui.line(size_of(c)))
+
+## Draws the chip `w` by `h` at (x, y), with its hit `id` and its tooltip.
+pub fn draw_chip(
+    mut canvas kit.Canvas,
+    ui kit.Ui,
+    c Chip,
+    id str,
+    x float,
+    y float,
+    w float,
+    h float,
+)
+    px, _ := padding(c)
+    size := size_of(c)
+    ty := ui.text_top(y, h, size)
+    match c.look
+        Toggle(on) =>
+            if on
+                canvas.round_a(x, y, w, h, h / 2.0, ui.accent, 0.22)
+                canvas.outline_a(x, y, w, h, h / 2.0, ui.accent, 0.6, 1.0)
+            else
+                canvas.round_a(x, y, w, h, h / 2.0, ui.p.text, 0.06)
+            fg := if on then ui.p.text else ui.p.secondary
+            _ := icons.draw_icon(
+                mut canvas,
+                if on then "checkmark" else "plus",
+                x + px,
+                y + (h - ICON_W) / 2.0,
+                ICON_W,
+                fg,
+            )
+            ui.text(mut canvas, x + px + ICON_W + ICON_GAP, ty, c.text, size, fg, 400)
+        Plain =>
+            canvas.round_a(x, y, w, h, h / 2.0, ui.p.text, 0.1)
+            ui.text(mut canvas, x + px, ty, c.text, size, ui.p.text, 400)
+    if c.tip != ""
+        canvas.tip(x, y, w, h, c.tip)
+    canvas.hit(id, x, y, w, h)
+
+## Chips laid out in a flow: each chip's box (x, y, w, h) on the canvas.
+pub struct ChipFlow
+    pub chips List[Chip]
+    pub boxes List[(float, float, float, float)]
+    pub w float
+    pub h float
+
+## Lays `chips` out in rows `width` wide from (x, y), `spacing` apart.
+pub fn lay_out(
+    mut canvas kit.Canvas,
+    ui kit.Ui,
+    chips List[Chip],
+    x float,
+    y float,
+    width float,
+    spacing float,
+) ChipFlow
+    sizes := [chip_size(mut canvas, ui, c) for c in chips]
+    pts, w, h := flow(sizes, width, spacing)
+    boxes := [(x + pts[i].0, y + pts[i].1, sizes[i].0, sizes[i].1) for i in 0..chips.len()]
+    ChipFlow(chips: chips, boxes: boxes, w: w, h: h)
+
+## Draws every chip; chip `i`'s hit id is `id` followed by `:` and `i`.
+pub fn ChipFlow.draw(self, mut canvas kit.Canvas, ui kit.Ui, id str)
+    for i, c in self.chips.enumerate()
+        bx, by, bw, bh := self.boxes[i]
+        draw_chip(mut canvas, ui, c, "{id}:{i}", bx, by, bw, bh)
+
+## The index of the chip under (x, y), or `none`.
+pub fn ChipFlow.hit(self, x float, y float) int?
+    for i, b in self.boxes.enumerate()
+        bx, by, bw, bh := b
+        if x >= bx and x < bx + bw and y >= by and y < by + bh
+            return i
+    none

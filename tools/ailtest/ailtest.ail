@@ -428,6 +428,28 @@ fn lead_attr(text str, name str) Attr?
         return none
     Attr(rest: rest.trim_start(), arg: arg)
 
+## Any other leading attribute, `@allow("expr.match.3")`, `@pure`, `@inline` (test.attr.1),
+## taken off so the `@test` or `@needs` after it on the same line is still seen; none when
+## `text` doesn't start with one, or starts with `@test`, `@needs` or `@fixture`.
+fn lead_other_attr(text str) Attr?
+    t := text.trim_start()
+    if not t.starts_with("@")
+        return none
+    mut n := 1
+    chars := t.chars()
+    while n < chars.len() and (chars[n].is_alpha() or chars[n].is_digit() or chars[n] == '_')
+        n += 1
+    name := t.slice(1, n)
+    if name.is_empty() or name == "test" or name == "needs" or name == "fixture"
+        return none
+    mut rest := t.slice(n, t.len())
+    if rest.starts_with("(")
+        close := rest.find(")") else return none
+        rest = rest.slice(close + 1, rest.len())
+    elif not rest.is_empty() and not rest.starts_with(" ")
+        return none
+    Attr(rest: rest.trim_start(), arg: "")
+
 ## `text` with its leading `@NAME` attribute taken off (`@fixture`, `@needs("x")`); unchanged otherwise.
 fn strip_attr(text str, name str) str
     a := lead_attr(text, name) else return text
@@ -472,7 +494,10 @@ fn find_tests(lines List[str]) Found
                         head: text,
                         can_fail: sig.slice(close, sig.len()).contains("!"),
                     ))
-        if lead_attr(l, "test") != none or lead_attr(l, "needs") != none
+        if lead_attr(l, "test") != none or lead_attr(
+            l,
+            "needs",
+        ) != none or lead_other_attr(l) != none
             mut cur := i
             mut text := l
             mut names := List[str]()
@@ -487,6 +512,9 @@ fn find_tests(lines List[str]) Found
                         caps = "{caps},{a.arg.slice(4, a.arg.len())}"
                     else
                         names.push(a.arg)
+                    text = a.rest
+                elif a := lead_other_attr(text)
+                    # `@allow("expr.match.3") @test fn x()`, as `ail fmt` writes it (#2759).
                     text = a.rest
                 elif text.trim().is_empty()
                     mut nxt := -1

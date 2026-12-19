@@ -1,0 +1,285 @@
+## `rt.vec_rows4q6st_2` and `_3`, and `_4a` (type.bytes.80): `rows_q6_k_sb` for two to four tokens, four rows side by side, each
+## 32 weights unpacked once for every token. The definition is `rows4q6st_def` in compiler/rt/native/rows_q6ksbt.ail. The
+## lanes kernel `vec_rq6s` reads four lanes whatever the tokens and spends a `vpdpbusd` on four weights, so two tokens cost
+## 2.1 one-token calls there; here they share the unpacking of `rows4q6f_kernel` (compiler/x64/kernels_rows4q6f.ail).
+##
+## The tokens are first taken out of their four lanes, one 32-byte chunk at a time (chunk `c` of token `t` at
+## `32 * (c * k + t)`, `q6st_split`). The weights are taken as they
+## are (0 to 63) and the 32 comes off once a row: `sum((q - 32) * x) * s = sum(q * x) * s - 32 * s * sum(x)`, each group's
+## `sum(x)` made first (16 words a token and super-block, even groups then odd, as `vphaddd` and `vpackssdw` leave them)
+## and `-32 * s` per row in the same order, so one `vpmaddwd` a row and token starts its integer sums. Per row the scales
+## go to the frame as words in the order the products come in (`vpshufb`, `vpmovsxbw`). VNNI: per two quarters of 32
+## weights and token, two `vpdpbusd` from zero give the quads' `sum(q * x)` (at most 32256 in magnitude), `vpackssdw`
+## makes them words and one `vpdpwssd` adds them times their groups' scales: a pass over a scale per two quarters where
+## a `vpdpwssd` per quarter cost two tokens 1.85 one-token calls. The `a` forms (AVX2, `rows4_a2`): per quarter and token
+## `vpmaddubsw` (each pair, at most 16128), `vpmaddwd` by the scale (words `(s, s)`) and `vpaddd`. Integers throughout,
+## below 2^28 in magnitude, so exact. After four rows each token's four sums are gathered (`vphaddd`), made doubles
+## (exact) and `acc = acc + (d * sx) * isum` in double per row, super-block after super-block from 0.0: the bits of
+## `vec_rq6s`, so a token gets the same floats alone, in lanes or here. After a quad the sums are stored row by row, the
+## token the faster index.
+## rdi = blk, rsi the super-block's tokens, rcx their group sums, rdx their `sx`, r9 row 0's super-block, r10 a row's, r11
+## the bytes of a row, r8 the super-blocks left, rax scratch. ymm0 and ymm1 a token's products, ymm2 a scale vector,
+## ymm3 the row's scales, ymm4 to ymm8 and ymm13 the unpacking, ymm9 to ymm12 the tokens' integer sums (ymm8 to ymm13
+## callee-saved: `kernel_keeps_xmm`), ymm14 = 48 bytes, ymm15 = 15 bytes.
+use codegen
+
+## The frame: the four rows' `d` (32 bytes), the scale vectors of a row (eight), the `vpshufb` controls (the order of the
+## group sums, then the eight vectors'), bytes of 1, words of 1, words of -32, each token's four rows of integer sums,
+## each token's four doubles.
+Q6ST_D := 0
+Q6ST_SC := 32
+Q6ST_CTRL := 288
+Q6ST_ONEB := 432
+Q6ST_ONEW := 464
+Q6ST_M32 := 496
+Q6ST_S := 528
+Q6ST_ACC := 1040
+Q6ST_FRAME := 1168
+
+pub fn is_rows4q6st_kernel(name str) bool
+    name == "rt.vec_rows4q6st_2"
+        or name == "rt.vec_rows4q6st_3"
+        or name == "rt.vec_rows4q6st_2a"
+        or name == "rt.vec_rows4q6st_3a"
+        or name == "rt.vec_rows4q6st_4a"
+        or name == "rt.vec_rows4q6st_ok"
+
+pub fn gen_rows4q6st_kernel(mut a Asm, name str)
+    match name
+        "rt.vec_rows4q6st_2" => rows4q6st_kernel(mut a, 2, true)
+        "rt.vec_rows4q6st_3" => rows4q6st_kernel(mut a, 3, true)
+        "rt.vec_rows4q6st_2a" => rows4q6st_kernel(mut a, 2, false)
+        "rt.vec_rows4q6st_3a" => rows4q6st_kernel(mut a, 3, false)
+        "rt.vec_rows4q6st_4a" => rows4q6st_kernel(mut a, 4, false)
+        _ => rows4_yes(mut a)
+
+## The 32 weights of quarter `qt` of the half (ymm4 to ymm6 loaded) as bytes in `dst`, `tmp` scratch (as `rq6f_quarter`).
+fn q6st_quarter(mut a Asm, qt int, dst int, tmp int)
+    src := if qt % 2 == 0 then 4 else 5
+    if qt < 2
+        a.vpand(1, dst, src, 15)
+    else
+        a.vpsrlw_i(1, dst, src, 4)
+        a.vpand(1, dst, dst, 15)
+    if qt == 0
+        a.vpsllw_i(1, tmp, 6, 4)
+    elif qt == 1
+        a.vpsllw_i(1, tmp, 6, 2)
+    elif qt == 2
+        a.vmovdqa_rr(1, tmp, 6)
+    else
+        a.vpsrlw_i(1, tmp, 6, 2)
+    a.vpand(1, tmp, tmp, 14)
+    a.vpor(1, dst, dst, tmp)
+
+## Row `r` of the quad (at r10) against the `toks` tokens: its `d`, its scale vectors, then its integer sums per token
+## into the frame.
+fn q6st_row(mut a Asm, toks int, vnni bool, r int)
+    for k in 0..4
+        a.prefetch(at(R10, Q4R_PF + 64 * k), 1)
+    a.movzx16_rm(RAX, at(R10, 208))
+    a.vmovd_xr(8, RAX)
+    a.vcvtph2ps_y(8, 8)
+    a.vcvtps2pd(8, 8)
+    a.vmovsd_mr(at(RSP, Q6ST_D + 8 * r), 8)
+    a.vmovdqu_rm(0, 3, at(R10, 192))
+    nv := if vnni then 4 else 8
+    for i in 0..nv
+        a.vpshufb_m(0, 2, 3, at(RSP, Q6ST_CTRL + 16 + 16 * i))
+        a.vpmovsxbw_r(1, 2, 2)
+        a.vmovdqu_mr(1, at(RSP, Q6ST_SC + 32 * i), 2)
+    # `-32 * s` in the order of the group sums, then each token's `-32 * sum(s * sum(x))`
+    a.vpshufb_m(0, 2, 3, at(RSP, Q6ST_CTRL))
+    a.vpmovsxbw_r(1, 2, 2)
+    a.vpmullw_m(1, 2, 2, at(RSP, Q6ST_M32))
+    for t in 0..toks
+        a.vpmaddwd_m(1, 9 + t, 2, at(RCX, 32 * t))
+    for h in 0..2
+        a.vmovdqu_rm(1, 4, at(R10, 64 * h))
+        a.vmovdqu_rm(1, 5, at(R10, 64 * h + 32))
+        a.vmovdqu_rm(1, 6, at(R10, 128 + 32 * h))
+        if vnni
+            for j in 0..2
+                q6st_quarter(mut a, 2 * j, 7, 13)
+                q6st_quarter(mut a, 2 * j + 1, 8, 13)
+                a.vmovdqu_rm(1, 2, at(RSP, Q6ST_SC + 32 * (2 * h + j)))
+                pa := 4 * h + 2 * j
+                for t in 0..toks
+                    a.vpxor(1, 0, 0, 0)
+                    a.vpdpbusd_m(1, 0, 7, at(RSI, 32 * (pa * toks + t)))
+                    a.vpxor(1, 1, 1, 1)
+                    a.vpdpbusd_m(1, 1, 8, at(RSI, 32 * ((pa + 1) * toks + t)))
+                    a.vpackssdw(1, 0, 0, 1)
+                    a.vpdpwssd(1, 9 + t, 0, 2)
+        else
+            for qt in 0..4
+                q6st_quarter(mut a, qt, 7, 13)
+                p := 4 * h + qt
+                a.vmovdqu_rm(1, 2, at(RSP, Q6ST_SC + 32 * p))
+                for t in 0..toks
+                    a.vpmaddubsw_m(1, 0, 7, at(RSI, 32 * (p * toks + t)))
+                    a.vpmaddwd(1, 0, 0, 2)
+                    a.vpaddd(1, 9 + t, 9 + t, 0)
+    for t in 0..toks
+        a.vmovdqu_mr(1, at(RSP, Q6ST_S + 32 * (4 * t + r)), 9 + t)
+
+## The bytes `bs` (a multiple of 8, each below 128) at `rsp + off`.
+fn q6st_bytes(mut a Asm, bs List[int], off int)
+    for q in 0..bs.len() / 8
+        mut v := 0
+        for i in 0..8
+            v = v + bs[8 * q + i].shl(8 * i)
+        a.mov_ri(RAX, v)
+        a.mov_mr(at(RSP, off + 8 * q), RAX)
+
+## The quadword `v` four times (32 bytes) at `rsp + off`.
+fn q6st_const(mut a Asm, v int, off int)
+    a.mov_ri(RAX, v)
+    for i in 0..4
+        a.mov_mr(at(RSP, off + 8 * i), RAX)
+
+## The tokens out of their four lanes (`blk[72]`, `block_i8`: the four bytes of group `g` of lane `l` at `4 * (4 * g + l)`)
+## into chunks at `blk[8]`: per eight groups, `vpermd` puts each lane's two groups of a load side by side, then a 4 by 4
+## transpose of quadwords (`vpunpcklqdq`, `vpunpckhqdq`, `vperm2i128`) gives each token's 32 bytes.
+fn q6st_split(mut a Asm, toks int)
+    a.mov_rm(RSI, at(RDI, 72))
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(R8, at(RDI, 24))
+    a.shift_ri("shl", R8, 3)
+    # the `vpermd` indices 0, 4, 1, 5, 2, 6, 3, 7
+    a.mov_ri(RAX, 17179869184)
+    a.mov_mr(at(RSP, Q6ST_S), RAX)
+    a.mov_ri(RAX, 21474836481)
+    a.mov_mr(at(RSP, Q6ST_S + 8), RAX)
+    a.mov_ri(RAX, 25769803778)
+    a.mov_mr(at(RSP, Q6ST_S + 16), RAX)
+    a.mov_ri(RAX, 30064771075)
+    a.mov_mr(at(RSP, Q6ST_S + 24), RAX)
+    a.vmovdqu_rm(1, 13, at(RSP, Q6ST_S))
+    lp := a.label()
+    a.bind(lp)
+    for v in 0..4
+        a.vpermd_m(v, 13, at(RSI, 32 * v))
+    a.vpunpcklqdq(1, 4, 0, 1)
+    a.vpunpckhqdq(1, 5, 0, 1)
+    a.vpunpcklqdq(1, 6, 2, 3)
+    a.vpunpckhqdq(1, 7, 2, 3)
+    a.vperm2i128(0, 4, 6, 32)
+    a.vmovdqu_mr(1, at(RCX, 0), 0)
+    a.vperm2i128(1, 5, 7, 32)
+    a.vmovdqu_mr(1, at(RCX, 32), 1)
+    if toks > 2
+        a.vperm2i128(2, 4, 6, 49)
+        a.vmovdqu_mr(1, at(RCX, 64), 2)
+    if toks > 3
+        a.vperm2i128(3, 5, 7, 49)
+        a.vmovdqu_mr(1, at(RCX, 96), 3)
+    a.alu_ri("add", RSI, 128)
+    a.alu_ri("add", RCX, 32 * toks)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, lp)
+
+## Each group's `sum(x)` of every token and super-block, 16 words (even groups, then odd), at `blk[64]`: per token the
+## eight chunks' quad sums (`vpmaddubsw` by bytes of 1, `vpmaddwd` by words of 1), gathered by `vphaddd` and `vpackssdw`.
+fn q6st_xsums(mut a Asm, toks int)
+    a.mov_rm(RSI, at(RDI, 8))
+    a.mov_rm(RCX, at(RDI, 64))
+    a.mov_rm(R8, at(RDI, 24))
+    a.vmovdqu_rm(1, 13, at(RSP, Q6ST_ONEB))
+    lp := a.label()
+    a.bind(lp)
+    for t in 0..toks
+        for half in 0..2
+            for c in 0..4
+                p := 4 * half + c
+                a.vpmaddubsw_m(1, c, 13, at(RSI, 32 * (p * toks + t)))
+                a.vpmaddwd_m(1, c, c, at(RSP, Q6ST_ONEW))
+            a.vphaddd(1, 0, 0, 1)
+            a.vphaddd(1, 2, 2, 3)
+            a.vphaddd(1, 4 + half, 0, 2)
+        a.vpackssdw(1, 4, 4, 5)
+        a.vmovdqu_mr(1, at(RCX, 32 * t), 4)
+    a.alu_ri("add", RSI, 256 * toks)
+    a.alu_ri("add", RCX, 32 * toks)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, lp)
+
+fn rows4q6st_kernel(mut a Asm, toks int, vnni bool)
+    a.alu_ri("sub", RSP, Q6ST_FRAME)
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    a.mov_ri(RAX, 3472328296227680304)
+    a.vmovq_xr(14, RAX)
+    a.vpbroadcastq(14, 14)
+    q6st_const(mut a, 72340172838076673, Q6ST_ONEB)
+    q6st_const(mut a, 281479271743489, Q6ST_ONEW)
+    q6st_const(mut a, -8725857424048160, Q6ST_M32)
+    # the group sums' order (even groups, then odd), then per scale vector: VNNI, the two quarters `2i`, `2i + 1` packed
+    # (groups 4i, 4i + 2, 4i + 1, 4i + 3, four words each); AVX2, quarter `i` (groups 2i and 2i + 1, eight words each)
+    mut cs := [2 * i for i in 0..8]
+    cs.extend([2 * i + 1 for i in 0..8])
+    for i in 0..8
+        for j in 0..16
+            if vnni
+                g := 4 * (i % 4) + [0, 2, 1, 3][j / 4]
+                cs.push(g)
+            else
+                cs.push(2 * i + j / 8)
+    q6st_bytes(mut a, cs, Q6ST_CTRL)
+    q6st_split(mut a, toks)
+    q6st_xsums(mut a, toks)
+    a.mov_rm(R11, at(RDI, 56))
+    quad := a.label()
+    sb := a.label()
+    a.bind(quad)
+    a.mov_rm(R9, at(RDI, 0))
+    a.mov_rm(RSI, at(RDI, 8))
+    a.mov_rm(RCX, at(RDI, 64))
+    a.mov_rm(RDX, at(RDI, 32))
+    a.mov_rm(R8, at(RDI, 24))
+    a.vpxor(1, 0, 0, 0)
+    for t in 0..toks
+        a.vmovupd_mr(at(RSP, Q6ST_ACC + 32 * t), 0)
+    a.bind(sb)
+    a.mov_rr(R10, R9)
+    for r in 0..4
+        if r > 0
+            a.alu_rr("add", R10, R11)
+        q6st_row(mut a, toks, vnni, r)
+    for t in 0..toks
+        for r in 0..4
+            a.vmovdqu_rm(1, 4 + r, at(RSP, Q6ST_S + 32 * (4 * t + r)))
+        a.vphaddd(1, 4, 4, 5)
+        a.vphaddd(1, 6, 6, 7)
+        a.vphaddd(1, 4, 4, 6)
+        a.vextracti128_i(5, 4, 1)
+        a.vpaddd(0, 4, 4, 5)
+        a.vcvtdq2pd_y(4, 4)
+        a.vbroadcastsd_m(5, at(RDX, 8 * t))
+        a.vpd256_rrm("fmul", 5, 5, at(RSP, Q6ST_D))
+        a.vpd256_rrr("fmul", 4, 5, 4)
+        a.vpd256_rrm("fadd", 4, 4, at(RSP, Q6ST_ACC + 32 * t))
+        a.vmovupd_mr(at(RSP, Q6ST_ACC + 32 * t), 4)
+    a.alu_ri("add", R9, 210)
+    a.alu_ri("add", RSI, 256 * toks)
+    a.alu_ri("add", RCX, 32 * toks)
+    a.alu_ri("add", RDX, 8 * toks)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, sb)
+    # the quad's sums, row by row, the token the faster index
+    a.mov_rm(RAX, at(RDI, 40))
+    for r in 0..4
+        for t in 0..toks
+            a.vmovsd_rm(0, at(RSP, Q6ST_ACC + 32 * t + 8 * r))
+            a.vmovsd_mr(at(RAX, 8 * (r * toks + t)), 0)
+    a.alu_mi("add", at(RDI, 40), 32 * toks)
+    a.mov_rm(RAX, at(RDI, 0))
+    for _ in 0..4
+        a.alu_rr("add", RAX, R11)
+    a.mov_mr(at(RDI, 0), RAX)
+    a.alu_mi("sub", at(RDI, 16), 1)
+    a.jcc(CC_NE, quad)
+    a.alu_ri("add", RSP, Q6ST_FRAME)
+    a.vzeroupper()
+    a.ret()

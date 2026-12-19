@@ -1,0 +1,49 @@
+# std.tensor.7, std.tensor.21 (ADR 1328): the packed 6x16 `f32` kernel (256+ columns, 24+ rows, depth 64+) gives the
+# plain triple loop's bits for row counts mod 6, column tails, depth past one 256-deep panel, and special values.
+fn r32(x float) float
+    x.to_f32().to_float()
+
+fn value(i int, salt int) float
+    h := (i * 7919 + salt * 104729) % 1009
+    if h == 3
+        return 0.0 - 0.0
+    if h == 5
+        return 1.0 / 0.0
+    if h == 7
+        return 0.0 / 0.0
+    if h == 11
+        return 0.0
+    (h - 500).to_float() * 0.0371
+
+fn same(x float, y float) bool
+    if x != x
+        return y != y
+    x == y and 1.0 / x == 1.0 / y
+
+## The mismatching elements of an `m` x `k` times `k` x `n` product against the plain loop.
+fn check(m int, n int, k int) int
+    xs := [r32(value(i, 1)) for i in 0..m * k]
+    ys := [r32(value(i, 2)) for i in 0..k * n]
+    z := tensor
+        .from(xs, [m, k])
+        .to_f32()
+        .matmul(tensor.from(ys, [k, n]).to_f32())
+        .to_float()
+        .to_list()
+    mut bad := 0
+    for i in 0..m
+        for j in 0..n
+            mut s := 0.0
+            for p in 0..k
+                s = r32(s + r32(xs[i * k + p] * ys[p * n + j]))
+            if not same(s, z[i * n + j])
+                bad += 1
+    bad
+
+fn main()
+    mut bad := 0
+    mut shapes := 0
+    for shape in [[24, 256, 64], [29, 257, 65], [31, 271, 300], [97, 300, 130], [200, 263, 513]]
+        bad += check(shape[0], shape[1], shape[2])
+        shapes += 1
+    print("shapes {shapes}, mismatches {bad}")

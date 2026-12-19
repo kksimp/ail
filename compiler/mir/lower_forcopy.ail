@@ -1,0 +1,122 @@
+## `for x in p.field` over a list inside a parameter `p` without `mut` (expr.loop.3, own.ref.4).
+## The loop must see the list as it was. A parameter may be the contents of a caller's `ref`
+## cell, which a call changes through another copy of the reference, so a loop whose body
+## calls anything takes its own copy of the list first (`mutates`, "#call").
+##
+## A function whose parameters hold no `ref` or pointer, however deep, can reach such a cell
+## only through a closure that one of them holds (`ref_free_fn`). When the finished
+## function calls no closure and passes nothing to a call that could hold a `ref`, a pointer,
+## a closure or a synchronised object (`ref_free`), no call it makes can reach the caller's
+## cell: the copies taken only for the calls are dropped, and the loops read the list in
+## place (`settle_call_copies`). A function whose parameters hold no closure either needs no
+## look at its calls: its parameters are fixed from the start (`note_mut_roots`).
+
+use ast
+
+## Note the parameters without `mut` of `f` when its parameters hold no `ref` or pointer,
+## however deep (a closure or a synchronised object may be among them: `ref_free` failed for one).
+fn Lower.note_open_params(mut self, f ast.FnDecl, params List[Ty])
+    for t in params
+        if not self.ref_free_fn(t, 0)
+            return
+    if f.owner != none
+        if recv := f.receiver
+            if not recv.mutable
+                if key := lookup("self")
+                    facts.open_params.add("{fname}|{key}")
+    for p in f.params
+        if not p.mutable
+            if key := lookup(p.name)
+                facts.open_params.add("{fname}|{key}")
+
+## `ref_free`, with a closure and a synchronised object of `ref`-free contents allowed: a
+## closure can reach a `ref` only when it is called.
+fn Lower.ref_free_fn(self, t Ty, depth int) bool
+    self.ref_free_fn_on(t, depth, [])
+
+## `ref_free_fn` with `on` the structs and enums further up (`ref_free_on`).
+fn Lower.ref_free_fn_on(self, t Ty, depth int, on List[str]) bool
+    if depth > 12
+        return false
+    match t
+        Fn => true
+        # A synchronised object's contents hold no `ref` either when its element type holds none.
+        Mutex(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Atomic(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Chan(e) => self.ref_free_fn_on(e, depth + 1, on)
+        List(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Set(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Opt(e) => self.ref_free_fn_on(e, depth + 1, on)
+        Map(a, b) => self.ref_free_fn_on(a, depth + 1, on) and self.ref_free_fn_on(b, depth + 1, on)
+        Tuple(es) =>
+            for e in es
+                if not self.ref_free_fn_on(e, depth + 1, on)
+                    return false
+            true
+        Struct(n) =>
+            if on.contains(n)
+                return true
+            slots := structs.get(n) else return false
+            mut deeper := on
+            deeper.push(n)
+            for s in slots
+                if not self.ref_free_fn_on(s.ty, depth + 1, deeper)
+                    return false
+            true
+        Enum(n) =>
+            if on.contains(n)
+                return true
+            cases := enums.get(n) else return false
+            mut deeper := on
+            deeper.push(n)
+            for c in cases
+                for s in c.fields
+                    if not self.ref_free_fn_on(s.ty, depth + 1, deeper)
+                        return false
+            true
+        _ => self.ref_free_on(t, depth, on)
+
+## The loop over `iter` just took the copy `list` of `l`: note it when the only reason was a
+## call in `body` and `iter` lies in an open parameter, along no `ref` (`rooted_in`).
+fn Lower.note_call_copy(mut self, iter ast.Expr, l int, list int, body List[ast.Stmt])
+    if facts.open_params.len() == 0 or list == l
+        return
+    if not is_path_step(iter)
+        return
+    root := path_root(iter) else return
+    if not self.rooted_in(iter, facts.open_params)
+        return
+    if block_mutates(body, root) or self.header_shared(l, body)
+        return
+    facts.spec.push(list)
+
+## At the end of a function: when it calls no closure and gives every call only values that
+## hold no `ref`, pointer, closure or synchronised object, the copies noted by
+## `note_call_copy` become the lists themselves.
+fn Lower.settle_call_copies(mut self)
+    if facts.spec.len() == 0
+        return
+    mut spec := Set[int]()
+    for v in facts.spec
+        spec.add(v)
+    facts.spec = []
+    for b in self.blocks
+        for i in b.insts
+            if i.op == "icall"
+                return
+            if i.op == "call" and not spec.contains(i.dst)
+                for k in 0..i.n
+                    v := i.arg(k)
+                    if v >= 0 and not self.ref_free(self.vals[v], 0)
+                        return
+    for bi in 0..self.blocks.len()
+        for ii in 0..self.blocks[bi].insts.len()
+            i := self.blocks[bi].insts[ii]
+            if i.op == "call" and spec.contains(i.dst)
+                self.blocks[bi].insts[ii] = inst(i.dst, "copy", [i.arg(0)])
+
+## Whether `e` is a field or element of a place, not a name.
+fn is_path_step(e ast.Expr) bool
+    match e
+        Index | Member => true
+        _ => false
