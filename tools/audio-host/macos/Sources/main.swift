@@ -3,7 +3,10 @@
 // one line out: `play RATE CH BASE64` -> `done`, `rec MS RATE CH` ->
 // `data RATE CH BASE64`; streaming (std.audio.12): `open_stream RATE CH` -> `ok`,
 // `write BASE64`, `clock`, `pause`, `resume`, `flush` -> `played N buffered M`,
-// `close_stream` -> `ok`. Audio is little-endian 16-bit PCM, interleaved.
+// `close_stream` -> `ok`. Audio is little-endian 16-bit PCM, interleaved;
+// `writef BASE64` queues 32-bit floats (std.audio.13). The status line ends
+// `routes R`, the output changes so far (std.audio.14). Input (std.audio.15)
+// is in Input.swift.
 
 import AVFoundation
 import Foundation
@@ -12,15 +15,26 @@ setvbuf(stdout, nil, _IOLBF, 0)
 
 func reply(_ s: String) { print(s) }
 
-func makeBuffer(fmt: AVAudioFormat, ch: Int, data: Data) -> AVAudioPCMBuffer? {
-    let frames = data.count / (2 * ch)
+/// `data` as a buffer: interleaved 16-bit PCM, or 32-bit floats when `f32`.
+func makeBuffer(fmt: AVAudioFormat, ch: Int, data: Data, f32: Bool = false) -> AVAudioPCMBuffer? {
+    let frames = data.count / ((f32 ? 4 : 2) * ch)
     guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(frames)) else { return nil }
     buf.frameLength = AVAudioFrameCount(frames)
     data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-        let s = raw.bindMemory(to: Int16.self)
-        for c in 0..<ch {
-            let dst = buf.floatChannelData![c]
-            for i in 0..<frames { dst[i] = Float(Int16(littleEndian: s[i * ch + c])) / 32768.0 }
+        if f32 {
+            for c in 0..<ch {
+                let dst = buf.floatChannelData![c]
+                for i in 0..<frames {
+                    let bits = raw.loadUnaligned(fromByteOffset: (i * ch + c) * 4, as: UInt32.self)
+                    dst[i] = Float(bitPattern: UInt32(littleEndian: bits))
+                }
+            }
+        } else {
+            let s = raw.bindMemory(to: Int16.self)
+            for c in 0..<ch {
+                let dst = buf.floatChannelData![c]
+                for i in 0..<frames { dst[i] = Float(Int16(littleEndian: s[i * ch + c])) / 32768.0 }
+            }
         }
     }
     return buf
@@ -97,6 +111,9 @@ final class OutStream {
     var paused = false
     var nplayed = 0.0
     var last = Date()
+    /// Output changes so far (std.audio.14).
+    var routes = 0
+    var observer: NSObjectProtocol?
 
     init?(rate: Double, ch: Int) {
         guard let f = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: AVAudioChannelCount(ch), interleaved: false) else { return nil }
@@ -108,10 +125,24 @@ final class OutStream {
         engine.connect(node, to: engine.mainMixerNode, format: f)
         do { try engine.start() } catch { return nil }
         node.play()
+        // Headphones in or out, Bluetooth connected, the sample rate changed: the
+        // engine stops itself and drops what was queued. Carry on, on the new
+        // output, and count it, so the program can write again from where it is.
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self] _ in self?.outputChanged() }
     }
 
-    func write(_ data: Data) {
-        guard let buf = makeBuffer(fmt: fmt, ch: ch, data: data) else { return }
+    func outputChanged() {
+        node.stop()
+        lock.lock(); generation += 1; scheduled = 0; played = 0; routes += 1; let wasPaused = paused; lock.unlock()
+        engine.connect(node, to: engine.mainMixerNode, format: fmt)
+        try? engine.start()
+        if !wasPaused { node.play() }
+    }
+
+    func write(_ data: Data, f32: Bool = false) {
+        guard let buf = makeBuffer(fmt: fmt, ch: ch, data: data, f32: f32) else { return }
         let frames = Int(buf.frameLength)
         lock.lock(); scheduled += frames; let gen = generation; lock.unlock()
         if silent { return }
@@ -146,13 +177,17 @@ final class OutStream {
             tick()
             played = Int(nplayed)
         }
-        return "played \(played) buffered \(scheduled - played)"
+        return "played \(played) buffered \(scheduled - played) routes \(routes)"
     }
 
-    func close() { if !silent { node.stop(); engine.stop() } }
+    func close() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        if !silent { node.stop(); engine.stop() }
+    }
 }
 
 var stream: OutStream? = nil
+var input: InStream? = nil
 
 reply("ready")
 while let line = readLine() {
@@ -170,6 +205,21 @@ while let line = readLine() {
     case "write" where stream != nil:
         if p.count > 1 { stream!.write(Data(base64Encoded: p[1]) ?? Data()) }
         reply(stream!.status())
+    case "writef" where stream != nil:
+        if p.count > 1 { stream!.write(Data(base64Encoded: p[1]) ?? Data(), f32: true) }
+        reply(stream!.status())
+    case "open_input" where p.count >= 3:
+        input?.close()
+        input = InStream(rate: Double(p[1]) ?? 48000, ch: max(1, Int(p[2]) ?? 1))
+        reply(input?.info() ?? "error no input device")
+    case "read" where input != nil:
+        reply(input!.read())
+    case "close_input" where input != nil:
+        input!.close()
+        input = nil
+        reply("ok")
+    case "read", "close_input":
+        reply("error no input open")
     case "clock" where stream != nil:
         reply(stream!.status())
     case "pause" where stream != nil:
@@ -185,7 +235,7 @@ while let line = readLine() {
         stream!.close()
         stream = nil
         reply("ok")
-    case "write", "clock", "pause", "resume", "flush", "close_stream":
+    case "write", "writef", "clock", "pause", "resume", "flush", "close_stream":
         reply("error no stream open")
     default:
         reply("error unknown request")

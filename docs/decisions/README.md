@@ -1217,6 +1217,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1432](1432-vector-tanh-erf.md) | `tanh` and `erf` in vector lanes, bit-exact (native.vec.11) *(delegated)* | Accepted | 2026-12-01 |
 | [1437](1437-fused-rows-and-token-lanes.md) | Fused `rows_u4i8` kernels, the lanes of several tokens, assembled packing (type.bytes.51-52; amends 1389) *(delegated)* | Accepted | 2026-12-01 |
 | [1440](1440-std-app-font-weight-variations-presented.md) | `std.app`: numeric weight and `font-variation-settings` on text (`StrStyled`, `Measure`) and the `presented` event *(delegated)* | Accepted | 2026-12-01 |
+| [1621](1621-std-app-menu-entries.md) | `std.app`: structured menus, with separators, headings, check marks and disabled items (`Popup.entries`) *(delegated)* | Accepted | 2026-12-19 |
 | [1439](1439-attention-kernels-and-fused-prefetch.md) | `mix_f16` and `scores_f16` kernels (`rt.vec_mix16h`, `rt.vec_dots16h`, same bits) and a 16 K prefetch in the fused rows kernels on x86-64 *(delegated)* | Accepted | 2026-12-01 |
 | [1442](1442-list-u8-in-place-stores.md) | In-place stores on a `List[u8]`: `xs.set_u16_le(at, v)` and its kin (type.bytes.53) *(delegated)* | Accepted | 2026-12-01 |
 | [1443](1443-to-float-sign-and-bare-point.md) | `to_float` reads a leading `+` and a bare point (amends `type.num.8`, ADR 0130) *(delegated)* | Accepted | 2026-12-01 |
@@ -1355,6 +1356,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1597](1597-lines-walk-in-place.md) | `for line in s.lines()` walks the text in place, one line a turn (`AIL_OPT_OFF=lineswalk`) *(delegated)* | Accepted | 2026-12-16 |
 | [1599](1599-f32-exp-lanes.md) | `exp` of an `f32` (std.gpu.26's `exp32`) and its single-precision lanes; `f32` math over `List[float]` in single-precision lanes (type.num.20, native.vec.14) *(delegated; number provisional)* | Accepted | 2026-12-18 |
 | [1598](1598-attend-f16-alibi.md) | `attend_f16` and `attend_q8_0` take an ALiBi slope (type.bytes.65) *(delegated)* | Accepted | 2026-12-18 |
+| [1620](1620-audio-float-routes-and-input-stream.md) | The audio host takes float stream writes, counts output changes on the stream status, and records continuously (`input_open`, `input_read`) *(delegated)* | Accepted | 2026-12-19 |
 | [1588](1588-explain-entry-budget.md) | `ail explain` prints a plain example only while the entry stays within 450 characters (explain.cover.4 mean stays under 400; amends ADR 0336 and ADR 1314) *(delegated)* | Accepted | 2026-12-17 |
 | [1585](1585-rows-q3k-sb.md) | `ys.rows_q3_k_sb(...)`: Q3_K rows with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.81) *(delegated)* | Accepted | 2026-12-13 |
 | [1586](1586-rows-q8-raw-planes.md) | One-token `ys.rows_q8_0(...)` takes the three raw digit planes (`3 * 32 * nb` bytes, `cx` empty) in one fused kernel, the bits of the three-lane form (type.bytes.33) *(delegated)* | Accepted | 2026-12-13 |
