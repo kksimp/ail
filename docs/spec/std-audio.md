@@ -311,6 +311,16 @@ harmonics in a Blackman window three periods long, weighted by their amplitudes;
 whose F0 is at most 40 Hz or above `rate / 12` gives 0.0, and a correction of more than
 20% keeps the frame's F0 from `t`. *(ADR XXXX)*
 
+**std.audio.39** — `stretch(x, channels, rate, frames) List[float]` makes `x` exactly
+`frames` frames long with its pitch kept (WSOLA): Hann windows of `round(rate / 20)`
+frames (made even) every half window on the output, each read from within a quarter
+window of its place scaled by `n / frames`, at the start whose channel mean has the
+highest correlation (every second sample, over the root of the candidate's energy) with
+the input just after the previous window's start plus half a window; the sum is divided
+by the sum of the windows (0 where under 1e-4). Fewer frames than a window, or a ratio
+within 1e-6 of 1, are linearly interpolated (`stretch` of std.audio.21 to `frames`).
+*(ADR 1647)*
+
 **std.audio.33** — `use std.audio.mel`: mel scales and filter banks, as librosa.
 `hz_to_mel(f, htk: false)` is the Slaney scale (`3f / 200` under 1 kHz, `15 +
 ln(f / 1000) / (ln 6.4 / 27)` above), or with `htk` `2595 log10(1 + f / 700)`;
@@ -341,6 +351,9 @@ numbers is unchanged.
 - **YIN alone for singing (std.audio.35)**: `yin` (std.audio.22) is the music app's quick
   tracker; its auto-tune and voice tools use WORLD's DIO + StoneMask, whose voicing and
   pitch differ from YIN's. A port of WORLD keeps those results identical.
+- **A phase vocoder for `stretch` (std.audio.39)**: smears transients and makes voices
+  phasey at the small ratios word edits use; WSOLA keeps each window's own waveform (ADR 1647).
+- **`resampler.stretch` for word edits**: changes the pitch with the length (ADR 1647).
 - **WORLD's Harvest**: more robust on breathy voices but about ten times slower; nothing
   needs it yet.
 

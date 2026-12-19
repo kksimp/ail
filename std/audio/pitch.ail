@@ -178,6 +178,102 @@ pub fn shift(x List[float], channels int, rate int, semitones float) List[float]
             res[i * channels + c] = out[i * channels + c] / d
     res
 
+## `x` (interleaved, `channels` per frame, `rate` Hz) made exactly `frames`
+## frames long with its pitch kept (std.audio.39), by WSOLA: Hann windows of
+## 50 ms (rounded down to even) laid every half window on the output, each read
+## from within a quarter window of its place scaled to the input length, at
+## the start whose channel mean correlates best (every second sample, divided
+## by the root of the candidate's energy) with the input just after the
+## previous window; the sum divided by the sum of the windows (0 where under
+## 1e-4). Inputs shorter than one window, or ratios within 1e-6 of 1, are
+## linearly interpolated instead. FFmpeg's `atempo` for the music app's word
+## edits.
+pub fn stretch(x List[float], channels int, rate int, frames int) List[float]
+    requires channels >= 1 and rate >= 1 and frames >= 0
+    n := x.len() / channels
+    if n == 0 or frames == 0
+        return [0.0 for _ in 0..frames * channels]
+    ratio := frames.to_float() / n.to_float()
+    mut win := (rate.to_float() * 0.05).round().to_int()
+    win = win - win % 2
+    if win < 4 or n < win or (ratio - 1.0).abs() < 0.000001
+        return linear_frames(x, channels, n, frames)
+    hop := win / 2
+    reach := win / 4
+    w := [0.5 - 0.5 * (2.0 * float.PI * i.to_float() / win.to_float()).cos() for i in 0..win]
+    mut mono := List[float]()
+    mono.reserve(n)
+    for i in 0..n
+        mut s := 0.0
+        for c in 0..channels
+            s += x[i * channels + c]
+        mono.push(s / channels.to_float())
+    total := frames + win
+    mut out := [0.0 for _ in 0..total * channels]
+    mut norm := [0.0 for _ in 0..total]
+    mut prev := 0
+    mut k := 0
+    while k * hop < frames
+        at_out := k * hop
+        nominal := (at_out.to_float() / ratio).round().to_int()
+        src := if k == 0 then nominal else best_start(mono, prev + hop, nominal, reach, win, n)
+        for i in 0..win
+            j := src + i
+            o := at_out + i
+            if o < total
+                norm[o] += w[i]
+                if j >= 0 and j < n
+                    for c in 0..channels
+                        out[o * channels + c] += x[j * channels + c] * w[i]
+        prev = src
+        k += 1
+    mut res := List[float]()
+    res.reserve(frames * channels)
+    for o in 0..frames
+        g := if norm[o] > 0.0001 then 1.0 / norm[o] else 0.0
+        for c in 0..channels
+            res.push(out[o * channels + c] * g)
+    res
+
+## The start within `nominal ± reach` whose window best matches the one at `natural`.
+fn best_start(mono List[float], natural int, nominal int, reach int, win int, n int) int
+    clamp := nominal.max(0).min((n - win).max(0))
+    if natural < 0 or natural + win > n
+        return clamp
+    lo := (nominal - reach).max(0)
+    hi := (nominal + reach).min(n - win)
+    if hi < lo
+        return clamp
+    mut best := lo
+    mut best_v := 0.0 - float.INF
+    for s in lo..hi + 1
+        mut dot := 0.0
+        mut e := 0.0
+        mut i := 0
+        while i < win
+            a := mono[s + i]
+            dot += a * mono[natural + i]
+            e += a * a
+            i += 2
+        v := if e > 0.0 then dot / e.sqrt() else 0.0
+        if v > best_v
+            best_v = v
+            best = s
+    best
+
+fn linear_frames(x List[float], ch int, n int, m int) List[float]
+    mut out := List[float]()
+    out.reserve(m * ch)
+    for j in 0..m
+        pos := if m == 1 then 0.0 else j.to_float() * (n - 1).to_float() / (m - 1).to_float()
+        i := pos.to_int().min(n - 1)
+        t := pos - i.to_float()
+        for c in 0..ch
+            a := x[i * ch + c]
+            b := if i + 1 < n then x[(i + 1) * ch + c] else a
+            out.push(a + (b - a) * t)
+    out
+
 # ---------------------------------------------------------------- WORLD: DIO and StoneMask
 #
 # Ported from WORLD (github.com/mmorise/World: src/dio.cpp, stonemask.cpp, common.cpp,
