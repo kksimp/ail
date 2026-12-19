@@ -1,0 +1,33 @@
+## std.audio.27: mel scales and filter banks against librosa's filters.mel
+## (as shipped, in single precision, by a speech recognizer: 16 kHz, 400-point
+## transform, 80 and 128 mels), and a mel spectrogram of a pure tone.
+use std.audio.fft
+use std.audio.mel
+
+fn main()
+    print("{mel.hz_to_mel(600.0)} {mel.hz_to_mel(2000.0):.6} {mel.mel_to_hz(mel.hz_to_mel(4000.0)):.6}")
+    print("htk {mel.hz_to_mel(1000.0, htk: true):.6} {mel.mel_to_hz(mel.hz_to_mel(440.0, htk: true), htk: true):.6}")
+    for n in [80, 128]
+        fb := mel.filters(16000, 400, n)
+        mut s := 0.0
+        for x in fb
+            s += x
+        mut last := 0.0
+        for x in fb[(n - 1) * 201..]
+            last += x
+        mut best := 0
+        for k in 0..201
+            if fb[5 * 201 + k] > fb[5 * 201 + best]
+                best = k
+        print("{n} mels: {fb[1]:.6} {fb[10 * 201 + 12]:.6} last row {last:.6} total {s:.6} peak of row 5 at bin {best}")
+    x := [(2.0 * 3.141592653589793 * 1000.0 * i.to_float() / 16000.0).sin() for i in 0..1600]
+    st := fft.stft(x, fft.hann(400), 160, fft.Pad.Reflect)
+    fb := mel.filters(16000, 400, 80)
+    sp := mel.spectrogram(st, fb, 80)
+    mut top := 0
+    for m in 0..80
+        if sp[5 * 80 + m] > sp[5 * 80 + top]
+            top = m
+    print("frames {st.frames}, a 1 kHz tone peaks at mel {top} (centre {mel.mel_to_hz(mel.hz_to_mel(8000.0) * (top + 1).to_float() / 81.0):.1} Hz)")
+    mag := mel.spectrogram(fft.stft_mag(x, fft.hann(400), 160, fft.Pad.Reflect), fb, 80, power: 1.0)
+    print("magnitude mel spectrogram: {mag.len()} numbers")

@@ -228,6 +228,19 @@ is 0.0). `shift(x, channels, rate, semitones)` keeps the length: `stretch` by
 each read from its place scaled to the stretched length, divided by the sum of
 the windows (at least 1e-3).
 
+**std.audio.27** — `use std.audio.mel`: mel scales and filter banks, as librosa.
+`hz_to_mel(f, htk: false)` is the Slaney scale (`3f / 200` under 1 kHz, `15 +
+ln(f / 1000) / (ln 6.4 / 27)` above), or with `htk` `2595 log10(1 + f / 700)`;
+`mel_to_hz` inverts it. `filters(rate, n_fft, n_mels, fmin: 0.0, fmax: 0.0, htk: false,
+slaney: true) List[float]` is librosa's `filters.mel` in double precision, row-major
+`[mel][bin]` over the `n_fft / 2 + 1` bins: `n_mels + 2` edges evenly spaced in mels
+from `fmin` to `fmax` (0.0 or less: `rate / 2`), triangle `i` rising from edge `i` to
+`i + 1` and falling to `i + 2`, scaled by `2 / (edge i+2 - edge i)` (hertz) with
+`slaney`. `spectrogram(s Stft, bank, n_mels, power: 2.0)` is frame-major `[frame][mel]`:
+each mel the dot of its bank row with the frame's bins raised to `power` (`re^2 +
+im^2` at 2.0, the magnitude at 1.0; an `stft_mag` input only with 1.0). Frames run
+on all cores; the result does not depend on how many.
+
 ## Rejected alternatives
 
 - Callbacks from the audio thread into AIL: break `ffi.decl.3` and risk GC pauses in real time.
