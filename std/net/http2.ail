@@ -466,6 +466,33 @@ fn Session.send(mut self, data bytes) ! H2Error
     if self.wbuf.len() >= 65536
         self.push_out()?
 
+## A frame of `payload[from..to]` added to the write buffer: its header and the
+## bytes go straight in, with no frame built on its own, and a whole payload is
+## not sliced.
+fn Session.send_frame(
+    mut self,
+    ty int,
+    flags int,
+    sid int,
+    payload bytes,
+    from int,
+    to int,
+) ! H2Error
+    n := to - from
+    self.wbuf.push_u8((n >> 16).bit_and(255))
+    self.wbuf.push_u8((n >> 8).bit_and(255))
+    self.wbuf.push_u8(n.bit_and(255))
+    self.wbuf.push_u8(ty)
+    self.wbuf.push_u8(flags)
+    self.wbuf.push_u32_be(sid)
+    if n > 0
+        if from == 0 and to == payload.len()
+            self.wbuf.push_bytes(payload)
+        else
+            self.wbuf.push_bytes(payload[from..to])
+    if self.wbuf.len() >= 65536
+        self.push_out()?
+
 ## Writes the buffered frames.
 fn Session.push_out(mut self) ! H2Error
     if self.wbuf.len() == 0
@@ -952,7 +979,7 @@ fn Session.send_block(mut self, sid int, block bytes, end_stream bool) ! H2Error
         mut flags := if last then F_END_HEADERS else 0
         if first and end_stream
             flags += F_END_STREAM
-        self.send(frame_bytes(if first then T_HEADERS else T_CONT, flags, sid, block[at..end]))?
+        self.send_frame(if first then T_HEADERS else T_CONT, flags, sid, block, at, end)?
         at = end
         first = false
 
@@ -1004,8 +1031,14 @@ fn Session.send_round(mut self) bool ! H2Error
         if n <= 0
             continue
         done := n == left
-        piece := st.out[st.sent..st.sent + n]
-        self.send(frame_bytes(T_DATA, if done then F_END_STREAM else 0, sid, piece))?
+        self.send_frame(
+            T_DATA,
+            if done then F_END_STREAM else 0,
+            sid,
+            st.out,
+            st.sent,
+            st.sent + n,
+        )?
         self.win -= n
         moved = true
         if done
@@ -1202,7 +1235,7 @@ fn Session.write_data(mut self, sid int, data bytes) ! H2Error
                 return fail(H2Kind.Closed, "the client went away during a response")
             self.handle(f)?
             continue
-        self.send(frame_bytes(T_DATA, 0, sid, data[at..at + n]))?
+        self.send_frame(T_DATA, 0, sid, data, at, at + n)?
         self.win -= n
         self.streams[sid].win -= n
         at += n
@@ -1213,7 +1246,7 @@ fn Session.finish_stream(mut self, sid int, trailers Map[str, str]) ! H2Error
     if not self.streams[sid].answering
         return usage("finish before respond on stream {sid}")
     if trailers.len() == 0
-        self.send(frame_bytes(T_DATA, F_END_STREAM, sid, b""))?
+        self.send_frame(T_DATA, F_END_STREAM, sid, b"", 0, 0)?
     else
         fields := checked_fields(List[Field](), trailers) else
             return usage("a trailer is not a token or has CR, LF or NUL")
@@ -1761,7 +1794,7 @@ fn Session.par_act(mut self, c Cmd) ! H2Error
         if not self.streams[c.sid].answering
             return usage("finish before respond on stream {c.sid}")
         if c.data.len() == 0
-            self.send(frame_bytes(T_DATA, F_END_STREAM, c.sid, b""))?
+            self.send_frame(T_DATA, F_END_STREAM, c.sid, b"", 0, 0)?
         else
             self.send_block(c.sid, c.data, true)?
         self.forget(c.sid)
@@ -1821,7 +1854,7 @@ fn Session.par_waits(mut self, mut waits List[Wait]) ! H2Error
             if n > self.win
                 n = self.win
             if n > 0
-                self.send(frame_bytes(T_DATA, 0, w.sid, w.data[w.at..w.at + n]))?
+                self.send_frame(T_DATA, 0, w.sid, w.data, w.at, w.at + n)?
                 self.win -= n
                 self.streams[w.sid].win -= n
                 waits[i].at += n
@@ -2089,7 +2122,7 @@ fn Session.end_tunnel(mut self, sid int, clean bool) ! H2Error
         self.drop_tunnel(sid)
         return
     if clean
-        self.send(frame_bytes(T_DATA, F_END_STREAM, sid, b""))?
+        self.send_frame(T_DATA, F_END_STREAM, sid, b"", 0, 0)?
         self.forget(sid)
     else
         self.reset(sid, 8)?
@@ -2127,7 +2160,7 @@ fn Session.tunnel_flush(mut self) ! H2Error
             if n > self.win
                 n = self.win
             if n > 0
-                self.send(frame_bytes(T_DATA, 0, t.sid, t.out[0..n]))?
+                self.send_frame(T_DATA, 0, t.sid, t.out, 0, n)?
                 self.win -= n
                 self.streams[t.sid].win -= n
                 self.tunnels[i].out = t.out[n..t.out.len()]
