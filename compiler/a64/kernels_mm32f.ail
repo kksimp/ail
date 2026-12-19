@@ -2,7 +2,8 @@
 ## over a run of `p`, for `nn_mm32p` (compiler/rt/native/nn_mm32p.ail, whose AIL body of `vec_mm32f` is the
 ## definition this equals bit for bit, as the x86-64 kernel does, compiler/x64/kernels_mm32f.ail). The block's words:
 ## 0 `c`, 1 `a` (tiles of six heads, `[p][r]`), 2 `b` (the panel's run, sixteen singles a number), 3 the heads `m`,
-## 4 the run `kc`, 7 `c`'s row stride in bytes, 9 1 to go on from `c` or 0 to start from 0.0. Six heads by sixteen sums
+## 4 the run `kc`, 7 `c`'s row stride in bytes, 9 1 to go on from `c`, 0 to start from 0.0, 2 to start from 0.0 and
+## store the sums widened to doubles. Six heads by sixteen sums
 ## stay in v0 to v23 across the run (head `r`, numbers `4 q` to `4 q + 3`, in v(4 r + q)); each step loads the panel's
 ## sixteen numbers (v24 to v27) and the tile's six head numbers (v28: heads 0 to 3, v29: heads 4 and 5; a step of a
 ## short tile may load numbers past it, which nothing uses: `nn_mm32p` leaves 32 bytes after its tiles), and fuses
@@ -56,7 +57,8 @@ fn mm32f_tile(mut a Asm, rows int)
     a.mov_rr(12, 5)
     l_zero := a.label()
     l_started := a.label()
-    a.cbz(7, l_zero)
+    a.cmp_ri(7, 1)
+    a.b_cond(NE, l_zero)
     a.mov_rr(13, 9)
     for r in 0..rows
         for q in 0..4
@@ -85,7 +87,22 @@ fn mm32f_tile(mut a Asm, rows int)
     a.cbnz(12, l_in)
     a.bind(l_store)
     a.mov_rr(13, 9)
+    l_wide := a.label()
+    l_end := a.label()
+    a.cmp_ri(7, 2)
+    a.b_cond(EQ, l_wide)
     for r in 0..rows
         for q in 0..4
             a.str_q(4 * r + q, 13, 16 * q)
         a.alu_rr("add", 13, 13, 6)
+    a.b(l_end)
+    # Word 9 = 2: each head's sixteen singles as sixteen doubles (`fcvtl`, `fcvtl2`, exact), two to a register.
+    a.bind(l_wide)
+    for r in 0..rows
+        for q in 0..4
+            a.vcvtl(24, 4 * r + q)
+            a.str_q(24, 13, 32 * q)
+            a.vcvtl2(25, 4 * r + q)
+            a.str_q(25, 13, 32 * q + 16)
+        a.alu_rr("add", 13, 13, 6)
+    a.bind(l_end)

@@ -2,7 +2,7 @@
 ## for `nn_mm32p` (compiler/rt/native/nn_mm32p.ail, whose AIL body of `vec_mm32f` is the definition this equals bit
 ## for bit). The block's words are those of `vec_mm32t` (kernels_mm32t.ail): 0 `c`, 1 `a` (tiles of six heads, `[p][r]`),
 ## 2 `b` (the panel's run, sixteen singles a number), 3 the heads `m`, 4 the run `kc`, 7 `c`'s row stride in bytes,
-## 9 1 to go on from `c` or 0 to start from 0.0. Six heads by sixteen sums stay in ymm0 to ymm11 across the run (head
+## 9 1 to go on from `c`, 0 to start from 0.0, 2 to start from 0.0 and store the sums widened to doubles. Six heads by sixteen sums stay in ymm0 to ymm11 across the run (head
 ## `r`: ymm(2r), ymm(2r + 1)); each step loads the panel's sixteen numbers once (ymm12, ymm13), broadcasts `a(i, p)`
 ## (ymm14 and ymm15 in turn) and fuses it into both halves (`vfmadd231ps`, one rounding: the chain of `fma32`). Panels
 ## are always sixteen rows wide, so there are no masks. rdi = blk. The kernel keeps xmm8 to xmm13 itself
@@ -73,8 +73,8 @@ fn mm32f_tile(mut a Asm, rows int)
     a.alu_rr("add", R8, RSI)
     zero := a.label()
     started := a.label()
-    a.alu_ri("cmp", RCX, 0)
-    a.jcc(CC_E, zero)
+    a.alu_ri("cmp", RCX, 1)
+    a.jcc(CC_NE, zero)
     for r in 0..rows
         for h in 0..2
             a.vmovups_rm(2 * r + h, mt_row(r, RDI, R8, RSI, 32 * h))
@@ -100,6 +100,22 @@ fn mm32f_tile(mut a Asm, rows int)
     a.alu_ri("sub", RDX, 1)
     a.jcc(CC_NE, top)
     a.bind(store)
+    wide := a.label()
+    end := a.label()
+    a.alu_ri("cmp", RCX, 2)
+    a.jcc(CC_E, wide)
     for r in 0..rows
         for h in 0..2
             a.vmovups_mr(mt_row(r, RDI, R8, RSI, 32 * h), 2 * r + h)
+    a.jmp(end)
+    # Word 9 = 2: each head's sixteen singles as sixteen doubles (`vcvtps2pd`, exact), low and high four of each half.
+    a.bind(wide)
+    for r in 0..rows
+        for h in 0..2
+            acc := 2 * r + h
+            a.vcvtps2pd(12, acc)
+            a.vmovupd_mr(mt_row(r, RDI, R8, RSI, 64 * h), 12)
+            a.vextractf128_hi(13, acc)
+            a.vcvtps2pd(13, 13)
+            a.vmovupd_mr(mt_row(r, RDI, R8, RSI, 64 * h + 32), 13)
+    a.bind(end)

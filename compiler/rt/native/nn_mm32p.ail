@@ -44,6 +44,22 @@ fn nn_mm32p(out List[int], q List[int], qb int, rep int, k int, w int, n int)
     store64(blk + 56, 4 * n)
     np := n / 16
     mut i0 := 0
+    if kc == k
+        # One run: the tiles start from 0.0 and store their sums widened, straight into the outputs (word 9 = 2).
+        store64(blk + 56, 8 * n)
+        store64(blk + 72, 2)
+        store64(blk + 32, k)
+        while i0 < rep
+            mb := mc.min(rep - i0)
+            mm32p_pack(pa, qd + 8 * i0 * k, mb, k, k)
+            store64(blk + 24, mb)
+            for jp in 0..np
+                store64(blk, d + 8 * (i0 * n + 16 * jp))
+                store64(blk + 8, pa)
+                store64(blk + 16, w + 64 * k * jp)
+                vec_mm32f(blk)
+            i0 += mb
+        return
     while i0 < rep
         mb := mc.min(rep - i0)
         mut p0 := 0
@@ -77,8 +93,8 @@ fn mm32p_pack(dst int, src int, mb int, kb int, k int)
 
 ## One panel of `nn_mm32p` (words of `blk`: 0 `c`, the panel's first sum; 1 `a`, the packed tiles; 2 `b`, the panel's
 ## run, sixteen singles a number; 3 the heads `m`; 4 the run `kc`; 7 `c`'s row stride in bytes; 9 1 to go on from the
-## sums at `c`, 0 to start from 0.0): sum `(i, j)` fuses `a(i, p) * b(p, j)` for the run's `p` in order, rounded once
-## each (`fma32`). x86-64 and ARM64 assemble it (compiler/x64/kernels_mm32f.ail, compiler/a64/kernels_mm32f.ail);
+## sums at `c`, 0 to start from 0.0, 2 to start from 0.0 and store each sum widened, a double at `c + 8 j` of the
+## row): sum `(i, j)` fuses `a(i, p) * b(p, j)` for the run's `p` in order, rounded once each (`fma32`). x86-64 and ARM64 assemble it (compiler/x64/kernels_mm32f.ail, compiler/a64/kernels_mm32f.ail);
 ## this body is the definition they equal bit for bit.
 fn vec_mm32f(blk int)
     c := load64(blk)
@@ -92,7 +108,10 @@ fn vec_mm32f(blk int)
         tile := a + 4 * (i / 6 * 6) * kc
         for j in 0..16
             at := c + i * ldc + 4 * j
-            mut s := if load64(blk + 72) != 0 then loadf32(at) else 0.0
+            mut s := if load64(blk + 72) == 1 then loadf32(at) else 0.0
             for p in 0..kc
                 s = fma32(loadf32(tile + 4 * (p * h + i % 6)), loadf32(b + 64 * p + 4 * j), s)
-            storef32(at, s)
+            if load64(blk + 72) == 2
+                storef(c + i * ldc + 8 * j, s)
+            else
+                storef32(at, s)
