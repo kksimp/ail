@@ -1,0 +1,174 @@
+## std.kit.10: the textedit module of the widget kit, driven with no host.
+use std.app
+use std.unicode
+use std.kit.textedit
+
+# ---- Tests ----
+
+fn text_round_trips()
+    for t in ["", "a", "one\ntwo", "\n\n", "go 😀 now\n[Chorus]\n"]
+        assert_eq(textedit.from_text(t).text(), t)
+    assert_eq(textedit.from_text("a\r\nb").text(), "a\nb")
+
+fn typing_and_backspace()
+    mut d := textedit.from_text("")
+    for g in ["h", "i", " ", "y", "o"]
+        d.insert(g)
+    assert_eq(d.text(), "hi yo")
+    d.backspace(false, false)
+    assert_eq(d.text(), "hi y")
+    d.backspace(true, false)
+    assert_eq(d.text(), "hi ")
+    d.insert("\n")
+    d.insert("x")
+    assert_eq(d.text(), "hi \nx")
+    assert_eq(d.caret, textedit.Pos(line: 1, col: 1))
+    d.move_to(textedit.Pos(line: 1, col: 0), false)
+    d.backspace(false, false)
+    assert_eq(d.text(), "hi x")
+    assert_eq(d.caret, textedit.Pos(line: 0, col: 3))
+
+fn emoji_is_one_step()
+    mut d := textedit.from_text("a👍🏽b")
+    d.move_to(textedit.Pos(line: 0, col: 2), false)
+    d.backspace(false, false)
+    assert_eq(d.text(), "ab")
+
+fn selection_replace_and_slice()
+    mut d := textedit.from_text("one\ntwo\nthree")
+    d.select(textedit.Pos(line: 0, col: 1), textedit.Pos(line: 2, col: 2))
+    assert_eq(d.selected_text(), "ne\ntwo\nth")
+    d.insert("X")
+    assert_eq(d.text(), "oXree")
+    d.select_all()
+    d.insert("a\nb")
+    assert_eq(d.text(), "a\nb")
+    assert_eq(d.caret, textedit.Pos(line: 1, col: 1))
+
+fn undo_groups_words()
+    mut d := textedit.from_text("")
+    for g in ["w", "e", " ", "g", "o"]
+        d.insert(g)
+    d.undo()
+    assert_eq(d.text(), "we ")
+    d.undo()
+    assert_eq(d.text(), "")
+    d.redo()
+    assert_eq(d.text(), "we ")
+    d.redo()
+    assert_eq(d.text(), "we go")
+    assert(not d.can_redo())
+
+fn moving_breaks_the_typing_group()
+    mut d := textedit.from_text("")
+    d.insert("a")
+    d.move_to(textedit.Pos(line: 0, col: 0), false)
+    d.insert("b")
+    assert_eq(d.text(), "ba")
+    d.undo()
+    assert_eq(d.text(), "a")
+
+fn word_moves()
+    d := textedit.from_text("hold up, don't stop")
+    p := textedit.Pos(line: 0, col: 19)
+    assert_eq(d.word_left(p), textedit.Pos(line: 0, col: 15))
+    assert_eq(d.word_left(textedit.Pos(line: 0, col: 15)), textedit.Pos(line: 0, col: 9))
+    assert_eq(d.word_right(textedit.Pos(line: 0, col: 4)), textedit.Pos(line: 0, col: 7))
+    a, b := d.word_at(textedit.Pos(line: 0, col: 10))
+    assert_eq(d.slice(a, b), "don't")
+
+fn set_text_keeps_the_caret()
+    mut d := textedit.from_text("one\ntwo\nthree")
+    d.move_to(textedit.Pos(line: 2, col: 3), false)
+    d.set_text("one\ntwo\nTWO AND A HALF\nthree")
+    assert_eq(d.caret, textedit.Pos(line: 3, col: 3))
+    d.undo()
+    assert_eq(d.text(), "one\ntwo\nthree")
+
+fn common_ends_round_trip()
+    cases := [
+        ("", "abc"),
+        ("abc", ""),
+        ("abc", "abc"),
+        ("a\nb\nc", "a\nX\nb\nc"),
+        ("hello", "help"),
+        ("aa", "aaa"),
+        ("go 😀 now", "go 😁 now"),
+        ("[x2]", "line\nline"),
+    ]
+    for a, b in cases
+        ga := unicode.graphemes(a)
+        gb := unicode.graphemes(b)
+        p, s := textedit.common_ends(ga, gb)
+        out := "{ga[..p].join("")}{gb[p..gb.len() - s].join("")}{ga[ga.len() - s..].join("")}"
+        assert_eq(out, b)
+    p, s := textedit.common_ends(
+        unicode.graphemes("one\ntwo\nthree"),
+        unicode.graphemes("one\ntwo\nTWO AND A HALF\nthree"),
+    )
+    assert_eq(p, 8)
+    assert_eq(p + s, 13)
+
+fn wraps_after_the_last_space_that_fits()
+    gs := "one two three".chars().map(|c| "{c}")
+    adv := [1.0 for _ in gs]
+    assert_eq(textedit.wrap_line(gs, adv, 9.0), [(0, 8), (8, 13)])
+    assert_eq(textedit.wrap_line(gs, adv, 20.0), [(0, 13)])
+    # Spaces hang: "one " fits a row 3 wide.
+    assert_eq(textedit.wrap_line(gs, adv, 3.0), [(0, 4), (4, 8), (8, 11), (11, 13)])
+
+fn long_words_break_between_graphemes()
+    gs := "abcdefg".chars().map(|c| "{c}")
+    adv := [1.0 for _ in gs]
+    assert_eq(textedit.wrap_line(gs, adv, 3.0), [(0, 3), (3, 6), (6, 7)])
+    assert_eq(textedit.wrap_line(List[str](), List[float](), 3.0), [(0, 0)])
+
+fn hit_testing_picks_the_nearer_side()
+    r := textedit.Row(
+        line: 0,
+        start: 2,
+        end: 5,
+        xs: textedit.edges([2.0, 2.0, 2.0, 2.0, 2.0], 2, 5),
+    )
+    assert_eq(r.col_at(0.9), 2)
+    assert_eq(r.col_at(1.1), 3)
+    assert_eq(r.col_at(99.0), 5)
+    assert_eq(r.x_of(4), 4.0)
+
+fn widths_ask_once_then_remember()
+    mut w := textedit.new_widths()
+    m := app.Measure(text: "é", font: "mono", size: 14.0, bold: false, italic: false)
+    assert_eq(w.get(m), none)
+    assert_eq(w.get(m), none)
+    assert_eq(w.wants().len(), 1)
+    w.store(w.wants(), [8.5])
+    assert_eq(w.get(m), 8.5)
+    assert(not w.has_wants())
+
+fn main()
+    text_round_trips()
+    print("text_round_trips")
+    typing_and_backspace()
+    print("typing_and_backspace")
+    emoji_is_one_step()
+    print("emoji_is_one_step")
+    selection_replace_and_slice()
+    print("selection_replace_and_slice")
+    undo_groups_words()
+    print("undo_groups_words")
+    moving_breaks_the_typing_group()
+    print("moving_breaks_the_typing_group")
+    word_moves()
+    print("word_moves")
+    set_text_keeps_the_caret()
+    print("set_text_keeps_the_caret")
+    common_ends_round_trip()
+    print("common_ends_round_trip")
+    wraps_after_the_last_space_that_fits()
+    print("wraps_after_the_last_space_that_fits")
+    long_words_break_between_graphemes()
+    print("long_words_break_between_graphemes")
+    hit_testing_picks_the_nearer_side()
+    print("hit_testing_picks_the_nearer_side")
+    widths_ask_once_then_remember()
+    print("widths_ask_once_then_remember")

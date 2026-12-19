@@ -1,0 +1,292 @@
+## std.audio.conv: the 1-D convolutions of audio networks (spec std.audio.30-32), over time-major rows
+## of `f32` (row `t` holds a frame's channels: `x[t * channels + c]`). A conv is one product of f32 dot
+## products (`scores32_f32`, type.bytes.77): the weights are the heads, one per output channel laid out
+## in key order, and the keys are `k` input rows side by side, so a key is read in place from a buffer of
+## rows and the next key starts `stride` rows later. A dilated conv takes its outputs a residue class at
+## a time, so that its taps are adjacent rows too. A transposed conv by `s` is `s` plain convs over the
+## input rows, one per output phase. Output rows are split across tasks.
+
+## Weights or input whose sizes do not fit the conv (std.audio.31).
+pub error struct ConvError "{self.msg}"
+    pub msg str
+
+## The snake activation `x + ib * sin(a x)^2` per channel (std.audio.30).
+pub struct Snake
+    pub a List[float]
+    pub ib List[float]
+
+## A conv of `k` taps by `stride`, `pad` zeros a side and dilation `dil`, from `ic` to `oc` channels
+## (std.audio.31). `w` holds the heads: output channel `o`'s tap `j` of input channel `i` at
+## `o * k * ic + j * ic + i`.
+pub struct Conv1d
+    pub w List[float]
+    pub b List[float]
+    pub ic int
+    pub oc int
+    pub k int
+    pub stride int
+    pub pad int
+    pub dil int
+
+## A transposed conv (std.audio.32): `s * oc` heads of `m * ic` numbers, `m = ceil(k / s)`; head
+## `r * oc + o` is output phase `r` of channel `o` over input rows `q - m + 1..q`.
+pub struct ConvT1d
+    pub w List[float]
+    pub b List[float]
+    pub ic int
+    pub oc int
+    pub k int
+    pub stride int
+    pub pad int
+    pub m int
+
+## The snake of channels with parameters `alpha` and `beta`; with `log_scale` (as the Oobleck and
+## BigVGAN models store them) the frequency is `exp(alpha)` and the scale `1 / (exp(beta) + 1e-9)`,
+## else `alpha` and `1 / (beta + 1e-9)` (std.audio.30).
+pub fn snake(alpha List[float], beta List[float], log_scale bool) Snake
+    requires alpha.len() == beta.len()
+    if log_scale
+        return Snake(a: [x.exp() for x in alpha], ib: [1.0 / (x.exp() + 0.000000001) for x in beta])
+    Snake(a: alpha, ib: [1.0 / (x + 0.000000001) for x in beta])
+
+INV_PI := 0.3183098861837907
+PI_HI := 3.141592653589793
+PI_LO := 1.2246467991473532e-16
+ROUND := 6755399441055744.0
+
+## sin(x)^2 to within 2e-9: x less the nearest multiple of pi (pi in two parts), then the Taylor sine to
+## degree 13 (std.audio.30).
+pub fn sin2(x float) float
+    q := (x * INV_PI + ROUND) - ROUND
+    r := (x - q * PI_HI) - q * PI_LO
+    r2 := r * r
+    s := r
+        * (1.0 + r2 * (-0.16666666666666666 + r2 * (0.008333333333333333 + r2 * (-0.0001984126984126984 + r2 * (0.0000027557319223985893 + r2 * (-0.00000002505210838544172 + r2 * 0.00000000016059043836821613))))))
+    s * s
+
+## `x` (rows of `s.a.len()` channels) through the snake, each value rounded to f32 (std.audio.30).
+pub fn Snake.apply(self, x List[f32]) List[f32]
+    requires self.a.len() > 0 and x.len() % self.a.len() == 0
+    c := self.a.len()
+    [snake_one(self, i % c, x[i].to_float()).to_f32() for i in 0..x.len()]
+
+fn snake_one(s Snake, i int, v float) float
+    v + s.ib[i] * sin2(s.a[i] * v)
+
+## Weight normalisation: `v` as `rows` rows, row `i` scaled to length `g[i]` (PyTorch's `weight_norm`
+## over dimension 0), in f64 (std.audio.31).
+pub fn weight_norm(g List[float], v List[float], rows int) List[float]
+    requires rows > 0 and g.len() == rows and v.len() % rows == 0
+    n := v.len() / rows
+    mut out := List[float]()
+    out.reserve(v.len())
+    for r in 0..rows
+        row := v[r * n..(r + 1) * n]
+        sc := g[r] / row.dot(row).sqrt()
+        for x in row
+            out.push(x * sc)
+    out
+
+## A conv from PyTorch's weight layout `[oc, ic, k]` and a bias of `oc` numbers (or none) (std.audio.31).
+pub fn conv1d(
+    weight List[float],
+    bias List[float],
+    ic int,
+    oc int,
+    k int,
+    stride int,
+    pad int,
+    dil int,
+) Conv1d ! ConvError
+    if ic < 1 or oc < 1 or k < 1 or stride < 1 or pad < 0 or dil < 1
+        return ConvError(msg: "conv1d: sizes must be positive (pad at least 0)")
+    if weight.len() != oc * ic * k
+        return ConvError(msg: "conv1d: weight has {weight.len()} numbers, not oc * ic * k = {oc * ic * k}")
+    if bias.len() != 0 and bias.len() != oc
+        return ConvError(msg: "conv1d: bias has {bias.len()} numbers, not 0 or {oc}")
+    mut w := List[float]()
+    w.reserve(weight.len())
+    for o in 0..oc
+        for j in 0..k
+            for i in 0..ic
+                w.push(weight[(o * ic + i) * k + j])
+    b := if bias.len() == 0 then [0.0 for _ in 0..oc] else bias
+    Conv1d(w: w, b: b, ic: ic, oc: oc, k: k, stride: stride, pad: pad, dil: dil)
+
+## Output rows of `c` over `nt` input rows: `(nt + 2 pad - dil (k - 1) - 1) / stride + 1`, at least 0.
+pub fn Conv1d.out_len(self, nt int) int
+    span := self.dil * (self.k - 1) + 1
+    if nt + 2 * self.pad < span
+        return 0
+    (nt + 2 * self.pad - span) / self.stride + 1
+
+## `c` over `nt` rows of `x` (std.audio.31).
+pub fn Conv1d.run(self, x List[f32], nt int) List[f32] ! ConvError
+    self.run_snake(x, nt, Snake(a: [], ib: []))
+
+## `c` over the snake `s` of `nt` rows of `x`, the snake applied as the keys are built (no snake when `s`
+## has no channels) (std.audio.31).
+pub fn Conv1d.run_snake(self, x List[f32], nt int, s Snake) List[f32] ! ConvError
+    if x.len() != nt * self.ic
+        return ConvError(msg: "conv1d: input has {x.len()} numbers, not {nt} rows of {self.ic}")
+    if s.a.len() != 0 and s.a.len() != self.ic
+        return ConvError(msg: "conv1d: snake has {s.a.len()} channels, not {self.ic}")
+    n := self.out_len(nt)
+    if n == 0
+        return List[f32]()
+    rows := task_rows(n, self.oc.max(self.ic * self.k), self.dil)
+    per := (n + rows - 1) / rows
+    parts := [conv_task(self, x, nt, s, p * rows, (p * rows + rows).min(n)) par for p in 0..per]
+    mut out := List[f32]()
+    out.reserve(n * self.oc)
+    for p in parts
+        out.extend(p)
+    out
+
+## Output rows a task takes: about 147,456 numbers of products a call, a multiple of `dil`, at least 4
+## tasks where there are rows for them.
+fn task_rows(n int, width int, dil int) int
+    by_size := (147456 / width).max(16)
+    by_tasks := ((n + 3) / 4).max(1)
+    r := by_size.min(by_tasks)
+    ((r + dil - 1) / dil) * dil
+
+## Pushes row `t` of `x` (`c` channels) through `s` as f32 bytes, or zeros outside 0..nt.
+fn push_row(mut keys List[u8], x List[f32], nt int, c int, t int, s Snake)
+    if t < 0 or t >= nt
+        for _ in 0..c
+            keys.push_f32_le(0.0)
+        return
+    b := t * c
+    if s.a.len() == 0
+        for i in 0..c
+            keys.push_f32_le(x[b + i].to_float())
+        return
+    for i in 0..c
+        keys.push_f32_le(snake_one(s, i, x[b + i].to_float()))
+
+## Products of `rep` heads of `hd` numbers with `n` keys from byte 0, `step` bytes apart, head-major, at
+## most 1,024 heads a call.
+fn products(
+    mut out List[float],
+    w List[float],
+    h0 int,
+    rep int,
+    hd int,
+    keys List[u8],
+    step int,
+    n int,
+)
+    mut h := 0
+    while h < rep
+        m := (rep - h).min(1024)
+        out.scores32_f32(w, (h0 + h) * hd, m, keys, 0, step, hd, n, 1.0)
+        h += m
+
+## Output rows `lo..hi`: one residue class modulo `dil` at a time. Outputs `t0 + j dil` read input rows
+## `t0 stride - pad + (j stride + tap) dil`, so with rows `t0 stride - pad + u dil` side by side key `j`
+## starts at row `j stride` of that list.
+fn conv_task(c Conv1d, x List[f32], nt int, s Snake, lo int, hi int) List[f32]
+    n := hi - lo
+    mut ys := List[List[float]]()
+    mut counts := List[int]()
+    for r0 in 0..c.dil
+        nj := ((n - r0 + c.dil - 1) / c.dil).max(0)
+        mut y := List[float]()
+        if nj > 0
+            t0 := lo + r0
+            nr := (nj - 1) * c.stride + c.k
+            mut keys := List[u8]()
+            keys.reserve(nr * c.ic * 4)
+            for u in 0..nr
+                push_row(mut keys, x, nt, c.ic, t0 * c.stride - c.pad + u * c.dil, s)
+            products(mut y, c.w, 0, c.oc, c.k * c.ic, keys, 4 * c.ic * c.stride, nj)
+        ys.push(y)
+        counts.push(nj)
+    mut out := List[f32]()
+    out.reserve(n * c.oc)
+    for i in 0..n
+        r0 := i % c.dil
+        j := i / c.dil
+        nj := counts[r0]
+        for o in 0..c.oc
+            out.push((ys[r0][o * nj + j] + c.b[o]).to_f32())
+    out
+
+## A transposed conv from PyTorch's weight layout `[ic, oc, k]` (std.audio.32).
+pub fn conv_transpose1d(
+    weight List[float],
+    bias List[float],
+    ic int,
+    oc int,
+    k int,
+    stride int,
+    pad int,
+) ConvT1d ! ConvError
+    if ic < 1 or oc < 1 or k < 1 or stride < 1 or pad < 0
+        return ConvError(msg: "conv_transpose1d: sizes must be positive (pad at least 0)")
+    if weight.len() != ic * oc * k
+        return ConvError(msg: "conv_transpose1d: weight has {weight.len()} numbers, not ic * oc * k = {ic * oc * k}")
+    if bias.len() != 0 and bias.len() != oc
+        return ConvError(msg: "conv_transpose1d: bias has {bias.len()} numbers, not 0 or {oc}")
+    m := (k + stride - 1) / stride
+    mut w := [0.0 for _ in 0..stride * oc * m * ic]
+    for r in 0..stride
+        for o in 0..oc
+            h := (r * oc + o) * m * ic
+            for j in 0..m
+                tap := r + (m - 1 - j) * stride
+                if tap < k
+                    for i in 0..ic
+                        w[h + j * ic + i] = weight[(i * oc + o) * k + tap]
+    b := if bias.len() == 0 then [0.0 for _ in 0..oc] else bias
+    ConvT1d(w: w, b: b, ic: ic, oc: oc, k: k, stride: stride, pad: pad, m: m)
+
+## Output rows of `c` over `nt` input rows: `(nt - 1) stride - 2 pad + k`, at least 0.
+pub fn ConvT1d.out_len(self, nt int) int
+    if nt == 0
+        return 0
+    ((nt - 1) * self.stride - 2 * self.pad + self.k).max(0)
+
+## `c` over `nt` rows of `x` (std.audio.32).
+pub fn ConvT1d.run(self, x List[f32], nt int) List[f32] ! ConvError
+    self.run_snake(x, nt, Snake(a: [], ib: []))
+
+## `c` over the snake `s` of `nt` rows of `x` (std.audio.32).
+pub fn ConvT1d.run_snake(self, x List[f32], nt int, s Snake) List[f32] ! ConvError
+    if x.len() != nt * self.ic
+        return ConvError(msg: "conv_transpose1d: input has {x.len()} numbers, not {nt} rows of {self.ic}")
+    if s.a.len() != 0 and s.a.len() != self.ic
+        return ConvError(msg: "conv_transpose1d: snake has {s.a.len()} channels, not {self.ic}")
+    n := self.out_len(nt)
+    if n == 0
+        return List[f32]()
+    rows := task_rows(n, self.oc.max(self.m * self.ic), self.stride)
+    per := (n + rows - 1) / rows
+    parts := [convt_task(self, x, nt, s, p * rows, (p * rows + rows).min(n)) par for p in 0..per]
+    mut out := List[f32]()
+    out.reserve(n * self.oc)
+    for p in parts
+        out.extend(p)
+    out
+
+## Output rows `lo..hi`: output `o` is phase `(o + pad) % s` of key `q = (o + pad) / s`, the input rows
+## `q - m + 1..q` side by side.
+fn convt_task(c ConvT1d, x List[f32], nt int, s Snake, lo int, hi int) List[f32]
+    q0 := (lo + c.pad) / c.stride
+    q1 := (hi - 1 + c.pad) / c.stride
+    nk := q1 - q0 + 1
+    mut keys := List[u8]()
+    keys.reserve((nk + c.m - 1) * c.ic * 4)
+    for u in 0..nk + c.m - 1
+        push_row(mut keys, x, nt, c.ic, q0 - c.m + 1 + u, s)
+    mut y := List[float]()
+    products(mut y, c.w, 0, c.stride * c.oc, c.m * c.ic, keys, 4 * c.ic, nk)
+    mut out := List[f32]()
+    out.reserve((hi - lo) * c.oc)
+    for o in lo..hi
+        q := (o + c.pad) / c.stride - q0
+        r := (o + c.pad) % c.stride
+        for ch in 0..c.oc
+            out.push((y[(r * c.oc + ch) * nk + q] + c.b[ch]).to_f32())
+    out

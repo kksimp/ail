@@ -1,0 +1,118 @@
+## std.safetensors (spec std.safetensors.1-6, ADR 1638, experimental): the safetensors weight file read in place.
+## A file is an 8-byte little-endian header length, a JSON header naming each tensor's dtype, shape and byte range,
+## then the data. `read` checks the header against the file and returns where every tensor lies; the bytes stay the
+## caller's (typically `fs.map(path)`), so a large file is never copied. `floats` widens one tensor exactly.
+
+## Why a file is not a safetensors file this reader takes (std.safetensors.5).
+pub error struct SafetensorsError "{self.why}"
+    pub why str
+
+## One tensor of the file (an entry of the header): `start` is its first byte from the start of the file, `len` its bytes (std.safetensors.2).
+pub struct Entry
+    pub name str
+    pub dtype str
+    pub shape List[int]
+    pub start int
+    pub len int
+
+## The tensors in the header's order and the `__metadata__` strings (std.safetensors.1).
+pub struct Header
+    pub tensors List[Entry]
+    pub metadata List[(str, str)]
+    at Map[str, int]
+
+## The bytes one number of `dtype` takes, 0 for a dtype the format does not name (std.safetensors.3).
+pub fn dtype_size(dtype str) int
+    if dtype == "F64" or dtype == "I64" or dtype == "U64"
+        return 8
+    if dtype == "F32" or dtype == "I32" or dtype == "U32"
+        return 4
+    if dtype == "F16" or dtype == "BF16" or dtype == "I16" or dtype == "U16"
+        return 2
+    if dtype == "BOOL" or dtype == "U8" or dtype == "I8" or dtype == "F8_E4M3" or dtype == "F8_E5M2"
+        return 1
+    0
+
+fn fail(why str) SafetensorsError
+    SafetensorsError(why: why)
+
+## The header of the safetensors file `file` (std.safetensors.1, std.safetensors.5).
+pub fn read(file bytes) Header ! SafetensorsError
+    if file.len() < 8
+        return fail("shorter than the 8-byte header length")
+    n := file.u64_le(0).to_int()
+    if n < 2 or n > file.len() - 8
+        return fail("header length {n} does not fit a file of {file.len()} bytes")
+    text := file[8..8 + n].to_str() else return fail("the header is not UTF-8")
+    j := parse_json(text) else err
+        return fail("the header is not JSON: {err.message} at {err.at}")
+    members := j.as_obj() else return fail("the header is not a JSON object")
+    base := 8 + n
+    room := file.len() - base
+    mut h := Header(tensors: [], metadata: [], at: Map[str, int]())
+    for m in members
+        if m.key == "__metadata__"
+            meta := m.value.as_obj() else return fail("__metadata__ is not an object")
+            for e in meta
+                v := e.value.as_str() else return fail("__metadata__ value of {e.key} is not a string")
+                h.metadata.push((e.key, v))
+            continue
+        if h.at.contains(m.key)
+            return fail("{m.key} is named twice")
+        h.at[m.key] = h.tensors.len()
+        h.tensors.push(tensor_of(m.key, m.value, base, room)?)
+    h
+
+fn tensor_of(name str, v Json, base int, room int) Entry ! SafetensorsError
+    dtype := v.str("dtype") else return fail("{name} has no dtype")
+    size := dtype_size(dtype)
+    if size == 0
+        return fail("{name} has the unknown dtype {dtype}")
+    dims := v.arr("shape") else return fail("{name} has no shape")
+    mut shape := List[int]()
+    mut count := 1
+    for d in dims
+        x := d.as_num() else return fail("{name} has a shape that is not numbers")
+        if x < 0.0 or x != x.floor() or x > 1e15
+            return fail("{name} has the dimension {x}")
+        shape.push(x.to_int())
+        count = count * x.to_int()
+    offs := v.arr("data_offsets") else return fail("{name} has no data_offsets")
+    if offs.len() != 2
+        return fail("{name} needs two data_offsets")
+    a := (offs[0].as_num() else -1.0).to_int()
+    b := (offs[1].as_num() else -1.0).to_int()
+    if a < 0 or b < a or b > room
+        return fail("{name} lies at {a}..{b}, outside the {room} data bytes")
+    if b - a != count * size
+        return fail("{name} is {b - a} bytes, its shape and dtype need {count * size}")
+    Entry(name: name, dtype: dtype, shape: shape, start: base + a, len: b - a)
+
+## The tensor named `name`, or none (std.safetensors.2).
+pub fn Header.get(self, name str) Entry?
+    i := self.at.get(name) else return none
+    self.tensors[i]
+
+## The numbers of the tensor: its shape's product (1 for a scalar) (std.safetensors.2).
+pub fn Entry.count(self) int
+    mut c := 1
+    for d in self.shape
+        c = c * d
+    c
+
+## The tensor's bytes in `file` (std.safetensors.4).
+pub fn Entry.data(self, file bytes) bytes
+    file[self.start..self.start + self.len]
+
+## The tensor's numbers as doubles, each widened exactly from F64, F32, F16 or BF16 (std.safetensors.4).
+pub fn Entry.floats(self, file bytes) List[float] ! SafetensorsError
+    n := self.count()
+    if self.dtype == "F64"
+        return file.f64s_le(self.start, n)
+    if self.dtype == "F32"
+        return [x.to_float() for x in file.f32s_le(self.start, n)]
+    if self.dtype == "F16"
+        return file.f16s_le(self.start, n)
+    if self.dtype == "BF16"
+        return file.bf16s_le(self.start, n)
+    fail("{self.name} is {self.dtype}; floats reads F64, F32, F16 and BF16")
