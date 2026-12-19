@@ -447,6 +447,25 @@ fn main() !
     print(w[4096])
 ```
 
+
+**std.fs.58** — *(experimental)* `prefault(view bytes, at int, n int) int` pages in the `n` bytes of `view` from
+index `at` now, before it returns, and answers how many bytes of `view` the range covers (clipped to the view as in
+`std.fs.42`; 0 for an empty range). Where `will_need` (`std.fs.42`) only asks, `prefault` waits: Linux has the kernel
+read and map every page (`madvise` with `MADV_POPULATE_READ`, Linux 5.14 and later), which reads ahead as it goes;
+where that is refused, and on macOS and Windows, one byte of each page is read in order. Pages already in the page
+cache are only mapped. A program whose first use of a large file touches it at random (a mixture model's experts)
+calls it at load so the work after it never waits on a fault; to stay within memory it passes `n` no larger than the
+memory it can spare. It never changes what the view holds; on bytes that are not a view it reads them and does
+nothing else. *(ADR 1651, provisional)*
+
+```ail norun rules=std.fs.58
+use std.fs
+
+fn main() !
+    w := fs.map("model.bin")?
+    fs.will_need(w, 0, w.len())
+    print(fs.prefault(w, 0, w.len()))         # the whole file is in memory now
+```
 **std.fs.45** — `fd_open(path str, mode int) int ! IoError` opens `path` and returns a descriptor the program
 must `fd_close`; it is the primitive under `std.file`, which a program normally uses instead. `mode` 0 opens for
 reading, 1 creates the file or empties it, 2 creates it if missing and writes in place (nothing is emptied), 3 creates
