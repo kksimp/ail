@@ -743,6 +743,9 @@ struct Slice
     ## Levels and residuals of `lane_fq` and `lane_dqi`.
     lev List[i32]
     res List[i32]
+    ## For each sample of a macroblock (raster), its byte in `sb` and its number in `res`.
+    km List[int]
+    rm List[int]
     dmv List[int]
 
 ## A reference picture: padded planes (stride w + 2 pad), half-sample planes, and its
@@ -872,6 +875,12 @@ fn new_slice(
         qb: [0.to_u8() for _ in 0..544],
         lev: [0.to_i32() for _ in 0..256],
         res: [0.to_i32() for _ in 0..256],
+        km: [((((i / 16) % 4) * 4 + i % 4) * 16 + (i / 64) * 4 + (i % 16) / 4) * 2 for i in 0..256],
+        rm: [
+            ((((i / 16) % 4) * 4 + i % 4) * 2 + ((i / 64) * 4 + (i % 16) / 4) % 2) * 8
+                + ((i / 64) * 4 + (i % 16) / 4) / 2
+            for i in 0..256
+        ],
         dmv: [0 for _ in 0..18],
     )
 
@@ -2397,52 +2406,48 @@ fn Slice.code_inter(mut self, m int, mbx int, ly int)
     gy := (self.r0 + ly) * 16
     qp := self.qp
     # source and prediction by sample and block, for the vector transform
-    for r in 0..16
-        bx := r % 4
-        by := r / 4
-        for y in 0..4
-            so := (gy + by * 4 + y) * w + x0 + bx * 4
-            po := (by * 4 + y) * 16 + bx * 4
-            for x in 0..4
-                k := ((y * 4 + x) * 16 + r) * 2
-                self.sb[k] = self.src_y[so + x]
-                self.qb[k] = self.pred[po + x].to_u8()
+    for yy in 0..16
+        so := (gy + yy) * w + x0
+        for xx in 0..16
+            k := self.km[yy * 16 + xx]
+            self.sb[k] = self.src_y[so + xx]
+            self.qb[k] = self.pred[yy * 16 + xx].to_u8()
     q6 := (qp % 6) * 3
     mf := [QUANT_MF[q6 + POS_CLASS[i]] for i in 0..16]
     k := qp / 6
     dq := [DEQ_V[q6 + POS_CLASS[i]] << k for i in 0..16]
     lane_fq(self.sb, self.qb, mf, (1 << (15 + k)) / 6, mut self.lev)
+    # the last shift of the levels (in `lev`'s order: sample, then parity, then block / 2)
+    mut cnt := [0 for _ in 0..16]
+    mut at := 0
+    for i in 0..16
+        for pr in 0..2
+            for hb in 0..8
+                r := 2 * hb + pr
+                w15 := self.lev[at].to_int()
+                if w15 == 0
+                    self.lv[r * 16 + i] = 0
+                else
+                    v := if w15 < 0 then 0 - ((0 - w15) >> k) else w15 >> k
+                    self.lev[at] = v.to_i32()
+                    self.lv[r * 16 + i] = v
+                    if v != 0
+                        cnt[r] += 1
+                at += 1
     mut cbp := 0
     for r in 0..16
-        mut n := 0
-        for i in 0..16
-            at := (i * 2 + r % 2) * 8 + r / 2
-            w15 := self.lev[at].to_int()
-            v := if w15 < 0 then 0 - ((0 - w15) >> k) else w15 >> k
-            self.lev[at] = v.to_i32()
-            self.lv[r * 16 + i] = v
-            if v != 0
-                n += 1
+        n := cnt[r]
         self.nz[m * 16 + r] = if n > 0 then 1 else 0
         if n > 0
             cbp = cbp | (1 << ((r / 4 / 2) * 2 + (r % 4) / 2))
+    # (an 8x8 group with no levels has none to clear: its blocks all quantised to zero)
     self.cbp[m] = cbp
-    for r in 0..16
-        bx := r % 4
-        by := r / 4
-        if ((cbp >> ((by / 2) * 2 + bx / 2)) & 1) == 0
-            self.nz[m * 16 + r] = 0
-            for i in 0..16
-                self.lev[(i * 2 + r % 2) * 8 + r / 2] = 0.to_i32()
     lane_dqi(self.lev, dq, mut self.res)
-    for r in 0..16
-        bx := r % 4
-        by := r / 4
-        for y in 0..4
-            for x in 0..4
-                v := self.pred[(by * 4 + y) * 16 + bx * 4 + x]
-                    + self.res[((y * 4 + x) * 2 + r % 2) * 8 + r / 2].to_int()
-                self.rec_y[(ly * 16 + by * 4 + y) * w + x0 + bx * 4 + x] = v.max(0).min(255).to_u8()
+    for yy in 0..16
+        ro := (ly * 16 + yy) * w + x0
+        for xx in 0..16
+            v := self.pred[yy * 16 + xx] + self.res[self.rm[yy * 16 + xx]].to_int()
+            self.rec_y[ro + xx] = v.max(0).min(255).to_u8()
     self.code_chroma(m, mbx, ly, false)
 
 ## mvd_lX (UEG3, signed, uCoff 9; 9.3.2.3 and 9.3.3.1.1.7).
