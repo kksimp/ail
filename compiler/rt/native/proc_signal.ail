@@ -67,36 +67,44 @@ fn proc_alive(pid int) bool
     r == 0 or r == -1
 
 ## `proc.memory(pid)` (std.proc.21): the bytes of memory the process holds, boxed, or 0
-## (`none`) when there is no such process or the system won't say. Linux: `VmRSS` plus
-## `VmSwap` of /proc/PID/status; macOS: `ri_phys_footprint` (byte 72 of
-## `rusage_info_v2`, from `proc_pid_rusage`), the figure Activity Monitor shows; Windows:
-## `PrivateUsage` (byte 72 of `PROCESS_MEMORY_COUNTERS_EX`).
+## (`none`) when there is no such process or the system won't say.
 fn proc_memory(pid int) int
     if pid <= 0
         return 0
     proc_pid_policy("memory", pid)
-    buf := alloc_raw(4096, KIND_BYTES)
+    mut m := -1
     if target() == 3
         h := proc_win_open(pid, 4096)
         if h == 0
             return 0
-        store64(buf, 80)
-        ok := import_call("K32GetProcessMemoryInfo", h, buf, 80, 0)
+        m = proc_mem_of(h)
         import_call("CloseHandle", h, 0, 0, 0)
-        if ok == 0
-            return 0
-        return box(load64(buf + 72).max(0))
+    else
+        m = proc_mem_of(pid)
+    if m < 0 then 0 else box(m)
+
+## The bytes of memory process `id` holds (a process handle on Windows), or -1. Linux:
+## `VmRSS` plus `VmSwap` of /proc/PID/status; macOS: `ri_phys_footprint` (byte 72 of
+## `rusage_info_v2`, from `proc_pid_rusage`), the figure Activity Monitor shows; Windows:
+## `PrivateUsage` (byte 72 of `PROCESS_MEMORY_COUNTERS_EX`).
+fn proc_mem_of(id int) int
+    buf := alloc_raw(4096, KIND_BYTES)
+    if target() == 3
+        store64(buf, 80)
+        if import_call("K32GetProcessMemoryInfo", id, buf, 80, 0) == 0
+            return -1
+        return load64(buf + 72).max(0)
     if target() == 2
         # RUSAGE_INFO_V2
-        if import_call("_proc_pid_rusage", pid, 2, buf, 0) != 0
-            return 0
-        return box(load64(buf + 72).max(0))
-    p := os_cstr(OS_PATH_A, "/proc/{pid}/status")
+        if import_call("_proc_pid_rusage", id, 2, buf, 0) != 0
+            return -1
+        return load64(buf + 72).max(0)
+    p := os_cstr(OS_PATH_A, "/proc/{id}/status")
     if p == 0
-        return 0
+        return -1
     fd := os_open(p, 0, 0)
     if fd < 0
-        return 0
+        return -1
     mut n := 0
     while n < 4095
         r := os_read(fd, buf + n, 4095 - n)
@@ -105,10 +113,10 @@ fn proc_memory(pid int) int
         n += r
     os_close(fd)
     if n == 0
-        return 0
+        return -1
     rss := proc_status_kb(buf, n, "VmRSS:")
     swap := proc_status_kb(buf, n, "VmSwap:")
-    box((rss.max(0) + swap.max(0)) * 1024)
+    (rss.max(0) + swap.max(0)) * 1024
 
 ## The number of kB on the line of /proc/PID/status that starts with `key`, or -1.
 fn proc_status_kb(buf int, n int, key str) int
