@@ -71,7 +71,7 @@ rounded after quantization. Alpha is not written: the color is kept as it is. A 
 mean of each 2x2, edge blocks repeat the last row and column, and the forward DCT is the Arai-Agui-Nakajima flow in
 floating point (libjpeg's float DCT), rounded half up after quantization. MCU rows are encoded on all cores
 (`conc.par.8`); the bytes do not depend on how many. Alpha is not written: the color is kept as it is. A side over 65535 pixels fails with
-`Unsupported`. `decode` reads the result back. *([ADR XXXX](../decisions/XXXX-std-jpeg-encode.md))*
+`Unsupported`. `decode` reads the result back. *([ADR 1626](../decisions/1626-std-jpeg-encode.md))*
 
 ```ail tool=run,FILE expect=2x2 rules=std.jpeg.8
 use std.image
