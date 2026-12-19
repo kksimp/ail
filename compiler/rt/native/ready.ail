@@ -128,12 +128,23 @@ fn rdy_wait_blocked(ep int, out int, ms int) int
     r
 
 fn rdy_wait_raw(ep int, out int, ms int) int
+    if target() == 3
+        return wrdy_wait(ep, out, ms)
+    rdy_wait_into(ep, out, ms, alloc_raw(RDY_SCRATCH, KIND_BYTES))
+
+## The scratch `rdy_wait_into` needs: the kernel's event records and a timespec.
+RDY_SCRATCH := RDY_MAX * 32 + 16
+
+## `rdy_wait_raw` with the kernel's events read into `scratch` (`RDY_SCRATCH` bytes),
+## so a pool worker that looks at its readiness set many times a millisecond
+## allocates nothing (park.ail `park_out`).
+fn rdy_wait_into(ep int, out int, ms int, scratch int) int
     t := target()
     if t == 3
         return wrdy_wait(ep, out, ms)
     stride := if t == 0 then 12 else 16
-    buf := alloc_raw(RDY_MAX * 32, KIND_BYTES)
-    ts := alloc_raw(16, KIND_BYTES)
+    buf := scratch
+    ts := scratch + RDY_MAX * 32
     park := net_park_wait(ms)
     while true
         mut r := 0
