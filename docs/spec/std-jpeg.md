@@ -7,11 +7,11 @@ Chapter key: `std`
 
 JPEG decoding (ITU-T T.81, JFIF, Adobe and EXIF markers) into the `image.Image` of [std-image](std-image.md). Every
 function is pure (`eff.infer.1`); the module is in scope without `use` and is named `jpeg`. It reads no files: pass it
-`fs.read_bytes(path)?`. There is no encoder yet.
+`fs.read_bytes(path)?`. `encode` writes a baseline JPEG (`std.jpeg.8`).
 
 ## The module
 
-**std.jpeg.1** — `jpeg` provides `decode`, `decode_scaled`, `decode_upright`, `info` and `orient`, and the types `JpegError`,
+**std.jpeg.1** — `jpeg` provides `decode`, `decode_scaled`, `decode_upright`, `encode`, `info` and `orient`, and the types `JpegError`,
 `JpegKind` and `Info`. It reads baseline and extended Huffman frames (SOF0, SOF1) and progressive frames (SOF2) with
 8-bit samples: 1 component (gray), 3 (YCbCr or RGB) or 4 (CMYK or YCCK), each sampled by whole factors 1 to 4 of the
 largest, with restart intervals. Markers it does not use (comments, other APP segments) are skipped. *(ADR 1301)*
@@ -57,6 +57,24 @@ equal libjpeg-turbo's with `scale_num = 1`, `scale_denom = denom` byte for byte:
 DCTs (`jidctred.c`), subsampled components decoded at a larger DCT size where the sampling allows so they need no upsampling
 (`jdmaster.c`), and fancy upsampling only when the scale is above 1/8. `denom` 1 is `decode`. The orientation is not applied;
 turn the result with `orient`. *(ADR 1407)*
+
+**std.jpeg.8** — `encode(img image.Image, quality int = 90) bytes ! JpegError` writes a baseline JFIF file: an APP0
+JFIF segment, two quantization tables, a SOF0 frame of three components (Y sampled 2x2, Cb and Cr 1x1, that is 4:2:0),
+the four Huffman tables of T.81 Annex K.3 and one interleaved scan. The tables are those of Annex K.1 scaled by
+`quality` as libjpeg scales them (`quality` is clamped to 1 to 100; below 50 the scale is `5000 / quality`, else
+`200 - 2 * quality` percent, each entry clamped to 1 to 255). Colors go to YCbCr by JFIF's matrix, chroma is the mean of
+each 2x2, edge blocks repeat the last row and column, and the forward DCT is the exact separable one in floating point,
+rounded after quantization. Alpha is not written: the color is kept as it is. A side over 65535 pixels fails with
+`Unsupported`. `decode` reads the result back. *([ADR XXXX](../decisions/XXXX-std-jpeg-encode.md))*
+
+```ail tool=run,FILE expect=2x2 rules=std.jpeg.8
+use std.image
+
+fn main() !
+    img := image.solid(2, 2, 0x336699FF)?
+    back := jpeg.decode(jpeg.encode(img)?)?
+    print("{back.width}x{back.height}")
+```
 
 **std.jpeg.4** — `decode_upright(data bytes) image.Image ! JpegError` decodes like `decode` and then applies the EXIF
 orientation with `orient`, giving the picture as a photo viewer shows it. *(ADR 1301)*
