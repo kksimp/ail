@@ -1370,3 +1370,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1600](1600-std-app-input-methods.md) | `std.app`: `Caret` op makes a canvas a text field; input methods commit `key` events per grapheme and report composition as `compose` (std.app.44) *(delegated; number provisional)* | Accepted | 2026-12-19 |
 | [XXXX](XXXX-std-app-pick-types.md) | `std.app` file chooser limited to file types: `Picker.types` (std.app.22) *(delegated; number from the integrator)* | Accepted | 2026-12-19 |
 | [XXXX](XXXX-std-jpeg-encode.md) | `jpeg.encode`: baseline 4:2:0 JPEG with the Annex K tables scaled by quality (std.jpeg.8) *(delegated; number from the integrator)* | Accepted | 2026-12-19 |
+| [XXXX](XXXX-std-font-outlines.md) | `std.font`: TrueType outlines, text masks, strokes and painting *(delegated)* | Accepted | 2026-12-19 |

@@ -4,8 +4,8 @@ Chapter key: `std`
 
 > **Status:** Drafted (ADR 1434). Written in AIL (`std/font/font.ail`). Experimental in 0.3.
 
-Fonts read from the OpenType specification (ISO/IEC 14496-22), in AIL, with no outlines: what a
-layout needs. The module reads the glyph of a character, advances, line metrics, names, pair
+Fonts read from the OpenType specification (ISO/IEC 14496-22), in AIL: what a layout needs, and
+TrueType outlines drawn as anti-aliased text on a `std.image` image (`std.font.12`-`15`). The module reads the glyph of a character, advances, line metrics, names, pair
 kerning and the advances of a variable font. `measure` adds up advances and kerning, left to
 right; it is not a shaper (`std.font.8`). It reads the bytes of the file the program gives it, so
 it works without a window or a host (`#1813`, `#1751`).
@@ -145,8 +145,57 @@ fn main()
     print(font.measure_runs(["web:lora"], [lora], [run]))   # [65.088]
 ```
 
+**std.font.12** — `f.outline(gid) Outline` is the TrueType `glyf` shape of glyph `gid` in font
+units, y up: `xs`, `ys` and `on` per point and `ends`, the last point of each closed contour. An
+off point (`on` false) is a quadratic control point, and two in a row have an on point halfway
+between them. A composite glyph is resolved: each part through its offset and its scale, `x`/`y`
+scale or 2x2 transform, nested up to 8 deep (a deeper part is left out); a part placed by point
+matching is placed with no offset. The outline is empty for a glyph with no shape, a glyph id
+outside the font, a CFF font (`f.cff`) and a damaged glyph; it never traps. `gvar` variations
+are not applied. *(ADR XXXX)*
+
+```ail norun rules=std.font.12
+fn main() ! font.FontError
+    f := font.parse(fs.read_bytes("tests/fonts/lora-ascii.ttf") else b"")?
+    o := f.outline(f.glyph('A'))
+    print("{o.xs.len()} points, {o.ends.len()} contours")   # 42 points, 2 contours
+```
+
+**std.font.13** — `f.mask(text, size) Mask` is `text` at `size` pixels to the em as coverage:
+`width` x `height` values from 0 to 1 in `cover`, rows from the top. Glyphs are placed as
+`width` places them (advances and kerning, `std.font.8`) and filled by the nonzero rule, each
+pixel covered by the exact area of the shape in it (curves cut into lines within a third of a
+pixel). The pen origin, the left end of the baseline, is at column `-left`, row `-top`; `top` is
+negative for text above the baseline. `f.mask_at(text, size, x)` starts the pen `x` (0 to 1) into
+the first pixel. Text with no shape gives a 0 x 0 mask. *(ADR XXXX)*
+
+**std.font.14** — `font.stroke(m, width) Mask` is the shapes of `m` grown by `width` pixels, round
+at every corner: what a text stroke of that width draws under the text. A pixel's coverage is
+`width + 1 - d`, clamped to 0 to 1, where `d` is the distance from its center to the nearest pixel
+at least half covered in `m` (an exact Euclidean distance transform), and never less than its
+coverage in `m`. The mask grows by `ceil(width) + 1` on every side and keeps the same pen origin.
+A `width` of 0 or less gives `m`. *(ADR XXXX)*
+
+**std.font.15** — `font.paint(img, m, x, y, color) image.Image` is `img` with `color`
+(`0xRRGGBBAA`) painted through `m` with the pen origin at column `x`, row `y`: each pixel is the
+source-over blend, straight alpha, of the color with its alpha times the pixel's coverage. The part
+outside the image is dropped; the result has the size of `img`. A stroke is painted first and the
+text over it. *(ADR XXXX)*
+
+```ail norun rules=std.font.13,std.font.14,std.font.15
+use std.image
+
+fn main() ! font.FontError
+    f := font.parse(fs.read_bytes("tests/fonts/lora-ascii.ttf") else b"")?
+    m := f.mask("Hi", 40.0)
+    print("{m.width}x{m.height} at {m.left},{m.top}")   # 41x32 at 1,-31
+    img := image.solid(80, 60, 0x000000ff) else return font.FontError(kind: font.FontKind.Corrupt, why: "image")
+    out := font.paint(font.paint(img, font.stroke(m, 3.0), 10, 45, 0x000000ff), m, 10, 45, 0xffffffff)
+    print(out.width)   # 80
+```
+
 ## Not in this module
 
-Outlines and rasterizing (`std.ui` has a TrueType rasterizer), WOFF 2, `gvar` (a variable font
-without `HVAR` keeps its default advances), GSUB, mark positioning, system-font discovery, and a
-text shaper. *(ADR 1434)*
+CFF outlines, hinting, `gvar` (a variable font without `HVAR` keeps its default advances and
+outlines), WOFF 2, GSUB, mark positioning, system-font discovery, and a text shaper. *(ADR 1434,
+ADR XXXX)*
