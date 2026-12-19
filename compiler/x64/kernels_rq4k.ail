@@ -133,7 +133,7 @@ fn gen_rq4k_kernel(mut a Asm, name str)
     a.bind(l16)
     rq4k_body(mut a, 1, 2, 16, sf)
     a.bind(lr)
-    rq4k_runs_of(mut a, false)
+    rq4k_runs_of(mut a, false, sf)
 
 ## The run mode's words (`rq4k_runs_of`) where `tw` (in rax) is `RQ4K_RUNMODE`: runs, then `8 k`; a run's activations are
 ## `4096 nb` bytes on. rdi the call's words.
@@ -681,8 +681,10 @@ fn rq4k_body(mut a Asm, l int, nch int, tw int, sf bool)
 ## `128 r` on; an even number of rows. A super-block's joined activation sums are made for every run first (`RQ4K_XSR`),
 ## then each row pair is decoded once (`rq4k_dec2`) and its sums made and folded for each run in turn (`rq4k_dot2`,
 ## `rq4k_fold_r`): the operations of `rq4k_rows2` for each run's 16 tokens, so the same bits. `q5`: the Q5_K kernel's
-## (`rt.vec_rq5k`, compiler/x64/kernels_rq5k.ail: `rq5k_dec2` and `rq5k_dot2`, 176-byte super-blocks). Ends in `ret`.
-fn rq4k_runs_of(mut a Asm, q5 bool)
+## (`rt.vec_rq5k`, compiler/x64/kernels_rq5k.ail: `rq5k_dec2` and `rq5k_dot2`, 176-byte super-blocks). `sf`: the singles
+## fold (`rt.vec_rq4ks`, `rt.vec_rq5ks`, type.bytes.98): `sx` and the sums singles, `4 k` bytes a super-block and a row, run
+## `r`'s at `64 r` on. Ends in `ret`.
+fn rq4k_runs_of(mut a Asm, q5 bool, sf bool)
     top := a.label()
     xtop := a.label()
     rowtop := a.label()
@@ -719,14 +721,14 @@ fn rq4k_runs_of(mut a Asm, q5 bool)
         rq5k_dot2(mut a, 2, 16, RCX, 0)
     else
         rq4k_dot2(mut a, 1, 2, 16, RCX, 0)
-    rq4k_fold_r(mut a, 1, 2, 8, 2, false)
+    rq4k_fold_r(mut a, 1, 2, 8, 2, sf)
     a.alu_rm("add", R10, at(RSP, 584))
     a.alu_rm("add", R11, at(RSP, RQ4K_OSTR))
-    rq4k_fold_r(mut a, 1, 2, 10, 4, false)
+    rq4k_fold_r(mut a, 1, 2, 10, 4, sf)
     a.alu_rm("sub", R10, at(RSP, 584))
     a.alu_rm("sub", R11, at(RSP, RQ4K_OSTR))
-    a.alu_ri("add", R11, 128)
-    a.alu_ri("add", RDX, 128)
+    a.alu_ri("add", R11, 16 * rq4k_ob(sf))
+    a.alu_ri("add", RDX, 16 * rq4k_ob(sf))
     a.alu_ri("add", RCX, 256)
     a.alu_rm("add", RSI, at(RSP, RQ4K_ASTR))
     a.alu_ri("sub", R9, 1)
