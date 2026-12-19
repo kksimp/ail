@@ -1,4 +1,4 @@
-# XXXX. `std.app` structured menus: separators, headings, check marks, disabled items
+# 1621. `std.app` structured menus: separators, headings, check marks, disabled items
 
 - **Status:** Accepted
 - **Date:** 2026-12-19

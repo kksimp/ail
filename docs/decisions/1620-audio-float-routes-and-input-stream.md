@@ -1,6 +1,6 @@
 # 1620. Float stream writes, output changes and a continuous input on the audio host
 
-- **Status:** Accepted (number provisional)
+- **Status:** Accepted
 - **Date:** 2026-12-19
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** standard library: sound (`std.audio`, ADR 0949, ADR 0993)
