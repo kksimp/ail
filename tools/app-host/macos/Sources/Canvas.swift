@@ -61,6 +61,38 @@ func applyVariations(_ f: NSFont, weight: Int, variations: String) -> NSFont {
     return NSFont(descriptor: d, size: f.pointSize) ?? f
 }
 
+/// std.app.43: the OpenType features of CSS `font-feature-settings` (`"tnum" 1, "liga" 0`, `"smcp"` for 1,
+/// `on` and `off` for 1 and 0), as Core Text's feature settings by tag.
+func featureSettings(_ css: String) -> [[String: Any]] {
+    var out: [[String: Any]] = []
+    for part in css.split(separator: ",") {
+        let bits = part.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard let first = bits.first else { continue }
+        var tag = String(first)
+        guard let q = tag.first, q == "\"" || q == "'", tag.last == q, tag.count == 6 else { continue }
+        tag = String(tag.dropFirst().dropLast())
+        var value = 1
+        if bits.count > 1 {
+            switch bits[1] {
+            case "on": value = 1
+            case "off": value = 0
+            default: guard let v = Int(bits[1]) else { continue }; value = v
+            }
+        }
+        out.append([kCTFontOpenTypeFeatureTag as String: tag, kCTFontOpenTypeFeatureValue as String: value])
+    }
+    return out
+}
+
+/// std.app.43: `f` with the features of `css` set; `f` itself when there are none.
+func applyFeatures(_ f: NSFont, _ css: String) -> NSFont {
+    if css.isEmpty { return f }
+    let settings = featureSettings(css)
+    if settings.isEmpty { return f }
+    let d = f.fontDescriptor.addingAttributes([.featureSettings: settings])
+    return NSFont(descriptor: d, size: f.pointSize) ?? f
+}
+
 /// The installed font families, lower-cased, for std.app.28.
 private let installedFamilies: Set<String> = Set(NSFontManager.shared.availableFontFamilies.map { $0.lowercased() })
 
@@ -193,8 +225,9 @@ final class CanvasView: NSView {
             case let .fill(x, y, w, h, c):
                 color(c).setFill()
                 NSRect(x: x, y: y, width: w, height: h).fill()
-            case let .str(x, y, s, family, size, fg, bold, italic, underline, spacing, weight, variations):
-                var attrs: [NSAttributedString.Key: Any] = [.font: font(family, size, bold: bold, italic: italic, weight: weight, variations: variations),
+            case let .str(x, y, s, family, size, fg, bold, italic, underline, spacing, weight, variations, features):
+                let f = applyFeatures(font(family, size, bold: bold, italic: italic, weight: weight, variations: variations), features)
+                var attrs: [NSAttributedString.Key: Any] = [.font: f,
                                                             .foregroundColor: color(fg)]
                 if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
                 // std.app.36: letter-spacing is Core Text's kern, added after each character.

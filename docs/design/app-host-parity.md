@@ -15,6 +15,7 @@ Conformance: `tests/ui/host_conformance.txt` is the script every host must pass 
 | Cursor (pointer shape over a rectangle) | std.app.41 | yes | yes (GDK named cursors) | yes |
 | Tip (tooltip over a rectangle) | std.app.42 | yes (tool tip rects) | yes (query-tooltip) | yes (ToolTip) |
 | Str `underline`, `bold`, `italic` | std.app.3 | yes | yes | yes |
+| Str `features` (OpenType features), in `measure` too | std.app.43 | yes (Core Text feature settings) | yes (Pango font features) | no (GDI+ has none; ignored) |
 
 ## Lines the program sends
 

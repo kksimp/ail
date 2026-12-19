@@ -336,6 +336,22 @@ rectangle. The op draws nothing; where two `Tip` rectangles overlap, the later
 op wins. `outline` prints `tip X,Y WxH "TEXT"`. A host that does not know the
 op skips it (std.app.19). *(ADR 1598, provisional)*
 
+**std.app.43** — `Op.StrFeatures(x, y, text, font, size, fg, italic,
+underline, spacing, weight, variations, features)` is `StrStyled` with
+`features`, CSS `font-feature-settings` text: comma-separated OpenType tags in
+quotes, each optionally followed by a value or `on`/`off` (`"tnum" 1, "liga"
+0`; a bare tag is 1; empty for none). The host turns those features of the
+face on or off for the run, so `"tnum"` gives digits of one width.
+`struct Measure` has `features` (default empty), and the host measures in the
+same features, so measured and drawn widths agree; a `measure` run carries
+`features` only when it is not empty. On the wire the op is `{"kind":"Str",
+..., "features":"..."}`, so a host that does not know the member draws the
+face's default features. The Linux host passes the text to Pango
+(`pango_attr_font_features_new`), the macOS host sets Core Text feature
+settings by tag; the Windows host (GDI+) has no OpenType features and ignores
+it. `outline` prints the `StrStyled` line followed by `features "TEXT"`.
+*(ADR 1599, provisional)*
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11

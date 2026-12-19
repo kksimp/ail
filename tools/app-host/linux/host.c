@@ -277,6 +277,7 @@ typedef struct {
     gboolean bold, italic, underline;
     int weight;              /* O_STR: CSS weight 1-1000, 0 when only `bold` is given (std.app.39) */
     char *vars;              /* O_STR: font-variation-settings, "" for none (std.app.39) */
+    char *feats;             /* O_STR: font-feature-settings, "" for none (std.app.43) */
 } Op;
 
 typedef enum { N_LABEL, N_BUTTON, N_FIELD, N_TOGGLE, N_COLUMN, N_ROW, N_SPACER, N_CANVAS } NodeKind;
@@ -296,7 +297,7 @@ struct Node {
 static void node_free(Node *n) {
     if (!n) return;
     free(n->id); free(n->text); free(n->hint);
-    for (int i = 0; i < n->nops; i++) { free(n->ops[i].text); free(n->ops[i].font); free(n->ops[i].vars); free(n->ops[i].pts); }
+    for (int i = 0; i < n->nops; i++) { free(n->ops[i].text); free(n->ops[i].font); free(n->ops[i].vars); free(n->ops[i].feats); free(n->ops[i].pts); }
     free(n->ops);
     for (int i = 0; i < n->nkids; i++) node_free(n->kids[i]);
     free(n->kids);
@@ -409,7 +410,7 @@ static Node *decode_node(const JVal *d) {
                 const JVal *o = ops->vals[i];
                 const char *ok = jstr(o, "kind");
                 Op op = { 0 };
-                op.text = strdup(""); op.font = strdup(""); op.vars = strdup("");
+                op.text = strdup(""); op.font = strdup(""); op.vars = strdup(""); op.feats = strdup("");
                 if (!strcmp(ok, "Str")) {
                     op.kind = O_STR; op.x = jnum(o, "x"); op.y = jnum(o, "y");
                     free(op.text); op.text = strdup(jstr(o, "text"));
@@ -419,6 +420,7 @@ static Node *decode_node(const JVal *d) {
                     op.spacing = jnum(o, "spacing");
                     op.weight = (int)jnum(o, "weight");
                     free(op.vars); op.vars = strdup(jstr(o, "variations"));
+                    free(op.feats); op.feats = strdup(jstr(o, "features"));
                 } else if (!strcmp(ok, "Fill")) {
                     op.kind = O_FILL; op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.w = jnum(o, "w"); op.h = jnum(o, "h"); op.color = (int)jnum(o, "color");
                 } else if (!strcmp(ok, "Shade")) {
@@ -449,7 +451,7 @@ static Node *decode_node(const JVal *d) {
                     }
                 } else if (!strcmp(ok, "Font")) {
                     webfont_store(jstr(o, "id"), jstr(o, "data"));
-                    free(op.text); free(op.font); free(op.vars);
+                    free(op.text); free(op.font); free(op.vars); free(op.feats);
                     continue;
                 } else if (!strcmp(ok, "Clip")) {
                     op.kind = O_CLIP; op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.w = jnum(o, "w"); op.h = jnum(o, "h");
@@ -463,7 +465,7 @@ static Node *decode_node(const JVal *d) {
                     op.kind = ok[0] == 'C' ? O_CURSOR : O_TIP;
                     op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.w = jnum(o, "w"); op.h = jnum(o, "h");
                     free(op.text); op.text = strdup(jstr(o, ok[0] == 'C' ? "shape" : "text"));
-                } else { free(op.text); free(op.font); free(op.vars); continue; }
+                } else { free(op.text); free(op.font); free(op.vars); free(op.feats); continue; }
                 n->ops[n->nops++] = op;
             }
         }
@@ -615,6 +617,15 @@ static void cell_size(PangoContext *pc, double *w, double *h) {
     pango_font_description_free(d);
 }
 
+/* std.app.43: a measured run's OpenType features, the same attribute a drawn `Str` gets. */
+static void set_features(PangoLayout *l, const char *css) {
+    if (!css || !*css) return;
+    PangoAttrList *al = pango_attr_list_new();
+    pango_attr_list_insert(al, pango_attr_font_features_new(css));
+    pango_layout_set_attributes(l, al);
+    pango_attr_list_unref(al);
+}
+
 /* std.app.13: the advance width of each requested run, sent back as one `measured` event. */
 static void answer_measure(const JVal *runs) {
     GtkWidget *w = gtk_label_new("");
@@ -633,6 +644,7 @@ static void answer_measure(const JVal *runs) {
         PangoLayout *l = pango_layout_new(pc);
         pango_layout_set_font_description(l, d);
         pango_layout_set_text(l, jstr(r, "text"), -1);
+        set_features(l, jstr(r, "features"));
         PangoRectangle ink, logical;
         pango_layout_get_extents(l, &ink, &logical);
         if (i) g_string_append_c(out, ',');
@@ -777,8 +789,10 @@ static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
             PangoLayout *l = pango_layout_new(pc);
             pango_layout_set_font_description(l, d);
             pango_layout_set_text(l, op->text, -1);
-            if (op->underline || op->spacing != 0) {
+            if (op->underline || op->spacing != 0 || *op->feats) {
                 PangoAttrList *al = pango_attr_list_new();
+                /* std.app.43: OpenType features in CSS form, which HarfBuzz reads as it is. */
+                if (*op->feats) pango_attr_list_insert(al, pango_attr_font_features_new(op->feats));
                 if (op->underline) pango_attr_list_insert(al, pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
                 /* std.app.36: letter-spacing is added after each grapheme by Pango's layout, so shaping holds. */
                 if (op->spacing != 0) pango_attr_list_insert(al, pango_attr_letter_spacing_new((int)lround(op->spacing * PANGO_SCALE)));

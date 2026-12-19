@@ -7,7 +7,7 @@ import SwiftUI
 
 /// A drawing step of a canvas (std.app.3).
 enum Op {
-    case str(x: Double, y: Double, text: String, font: String, size: Double, fg: Int, bold: Bool, italic: Bool, underline: Bool, spacing: Double, weight: Int, variations: String)
+    case str(x: Double, y: Double, text: String, font: String, size: Double, fg: Int, bold: Bool, italic: Bool, underline: Bool, spacing: Double, weight: Int, variations: String, features: String)
     case fill(x: Double, y: Double, w: Double, h: Double, color: Int)
     case stroke(x1: Double, y1: Double, x2: Double, y2: Double, color: Int, width: Double)
     case pic(x: Double, y: Double, w: Double, h: Double, src: String)
@@ -67,7 +67,8 @@ func decodeOp(_ any: Any) -> Op? {
     case "Str":
         return .str(x: num(d, "x"), y: num(d, "y"), text: text(d, "text"), font: text(d, "font"), size: num(d, "size"),
                     fg: int(d, "fg"), bold: flag(d, "bold"), italic: flag(d, "italic"), underline: flag(d, "underline"),
-                    spacing: num(d, "spacing"), weight: int(d, "weight"), variations: text(d, "variations"))
+                    spacing: num(d, "spacing"), weight: int(d, "weight"), variations: text(d, "variations"),
+                    features: text(d, "features"))
     case "Fill": return .fill(x: num(d, "x"), y: num(d, "y"), w: num(d, "w"), h: num(d, "h"), color: int(d, "color"))
     case "Stroke":
         return .stroke(x1: num(d, "x1"), y1: num(d, "y1"), x2: num(d, "x2"), y2: num(d, "y2"), color: int(d, "color"), width: num(d, "width"))
@@ -171,8 +172,9 @@ final class Outbox {
 func answerMeasure(_ runs: [[String: Any]]) {
     var fonts: [String] = []
     let widths = runs.map { r -> String in
-        let (f, used) = fontUsed(text(r, "font"), num(r, "size"), bold: flag(r, "bold"), italic: flag(r, "italic"),
-                                weight: int(r, "weight"), variations: text(r, "variations"))
+        let (f0, used) = fontUsed(text(r, "font"), num(r, "size"), bold: flag(r, "bold"), italic: flag(r, "italic"),
+                                 weight: int(r, "weight"), variations: text(r, "variations"))
+        let f = applyFeatures(f0, text(r, "features")) // std.app.43
         fonts.append(used.replacingOccurrences(of: ",", with: " "))
         let w = (text(r, "text") as NSString).size(withAttributes: [.font: f]).width
         return String(format: "%.3f", Double(w))

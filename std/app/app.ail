@@ -50,6 +50,23 @@ pub enum Op
         weight int,
         variations str,
     )
+    ## As `StrStyled`, with `features`, CSS `font-feature-settings` text
+    ## (`"tnum" 1, "liga" 0`; empty for none): OpenType features of the face
+    ## turned on or off for this run, such as same-width digits (std.app.43).
+    StrFeatures(
+        x float,
+        y float,
+        text str,
+        font str,
+        size float,
+        fg int,
+        italic bool,
+        underline bool,
+        spacing float,
+        weight int,
+        variations str,
+        features str,
+    )
     ## A filled rectangle.
     Fill(x float, y float, w float, h float, color int)
     ## A line of the given width.
@@ -177,6 +194,24 @@ impl ToJson for Op
                     member("spacing", num(spacing)),
                     member("weight", Json.Num(weight.to_float())),
                     member("variations", txt(variations)),
+                ])
+            StrFeatures(x, y, s, font, size, fg, italic, underline, spacing, weight, variations, features) =>
+                # The wire kind is `Str` plus `features`, so a host that does not know the member
+                # draws the face's default features (std.app.43).
+                tagged("Str", [
+                    member("x", num(x)),
+                    member("y", num(y)),
+                    member("text", txt(s)),
+                    member("font", txt(font)),
+                    member("size", num(size)),
+                    member("fg", Json.Num(fg.to_float())),
+                    member("bold", Json.Bool(weight >= 600)),
+                    member("italic", Json.Bool(italic)),
+                    member("underline", Json.Bool(underline)),
+                    member("spacing", num(spacing)),
+                    member("weight", Json.Num(weight.to_float())),
+                    member("variations", txt(variations)),
+                    member("features", txt(features)),
                 ])
             Fill(x, y, w, h, color) =>
                 tagged("Fill", [
@@ -375,6 +410,8 @@ pub struct Measure
     pub weight int = 0
     ## CSS `font-variation-settings` text; empty for none (std.app.39).
     pub variations str = ""
+    ## CSS `font-feature-settings` text; empty for none (std.app.43).
+    pub features str = ""
 
 ## A native menu the app asks for at a point of a canvas (std.app.18).
 pub struct Popup
@@ -789,6 +826,20 @@ fn op_text(op Op) str
             weight,
             variations,
         ) => "str {x},{y} \"{s}\" {font} {size} {fg.to_hex()} spacing {spacing} weight {weight} variations \"{variations}\""
+        StrFeatures(
+            x,
+            y,
+            s,
+            font,
+            size,
+            fg,
+            _,
+            _,
+            spacing,
+            weight,
+            variations,
+            features,
+        ) => "str {x},{y} \"{s}\" {font} {size} {fg.to_hex()} spacing {spacing} weight {weight} variations \"{variations}\" features \"{features}\""
         Fill(x, y, w, h, color) => "fill {x},{y} {w}x{h} {color.to_hex()}"
         Stroke(x1, y1, x2, y2, color, width) => "stroke {x1},{y1} {x2},{y2} {width}"
         Pic(x, y, w, h, src) => "pic {x},{y} {w}x{h} {src}"
@@ -1005,19 +1056,23 @@ fn pump(out Channel[str], inbox Inbox)
 
 ## The request for the widths of `runs` (std.app.13).
 fn measure_line(runs List[Measure]) str
-    items := [
-        Json.Obj([
-            member("text", txt(r.text)),
-            member("font", txt(r.font)),
-            member("size", num(r.size)),
-            member("bold", Json.Bool(r.bold)),
-            member("italic", Json.Bool(r.italic)),
-            member("weight", Json.Num(r.weight.to_float())),
-            member("variations", txt(r.variations)),
-        ])
-        for r in runs
-    ]
+    items := [run_json(r) for r in runs]
     "\{\"v\":1,\"t\":\"measure\",\"runs\":{Json.Arr(items).to_text()}}"
+
+## One run of a `measure` request; `features` only when set (std.app.43).
+fn run_json(r Measure) Json
+    mut members := [
+        member("text", txt(r.text)),
+        member("font", txt(r.font)),
+        member("size", num(r.size)),
+        member("bold", Json.Bool(r.bold)),
+        member("italic", Json.Bool(r.italic)),
+        member("weight", Json.Num(r.weight.to_float())),
+        member("variations", txt(r.variations)),
+    ]
+    if r.features != ""
+        members.push(member("features", txt(r.features)))
+    Json.Obj(members)
 
 ## The request for a native chooser (std.app.22).
 fn pick_line(k Picker) str
