@@ -30,11 +30,15 @@ Q4A_ACC := 192
 Q4A_FRAME := 224
 
 pub fn is_rows4q_kernel(name str) bool
-    name == "rt.vec_rows4q_1" or name == "rt.vec_rows4q_3" or name == "rt.vec_rows4q_ok"
+    name == "rt.vec_rows4q_1"
+        or name == "rt.vec_rows4q_3"
+        or name == "rt.vec_rows4q_ok"
+        or name == "rt.vec_rows4q_1s"
 
 pub fn gen_rows4q_kernel(mut a Asm, name str)
     match name
-        "rt.vec_rows4q_1" => rows4q1_kernel(mut a)
+        "rt.vec_rows4q_1" => rows4q1_kernel(mut a, false)
+        "rt.vec_rows4q_1s" => rows4q1_kernel(mut a, true)
         "rt.vec_rows4q_3" => rows4q_kernel(mut a, 3)
         _ => rows4_yes(mut a)
 
@@ -252,7 +256,9 @@ fn Asm.q4a_sub_lsr(mut self, d int, n int, m int, k int)
 ## v0 to v3 `P` and v4 to v7 `Q` of rows 0 to 3, v8 to v11 the rows' integer sums, v12 a row's `s'` for the half, v13 and
 ## v14 the rows' sums (doubles: rows 0 and 1, rows 2 and 3), v15 the nibble mask, v16 to v19 a row's weights (high
 ## nibbles after `ushr`), v28 to v31 their low nibbles, v20 to v27 the activations of the half.
-fn rows4q1_kernel(mut a Asm)
+## `sf` (`rt.vec_rows4q_1s`, type.bytes.98): the fold in singles, `acc` the four rows' singles in v13 (`q4a_fold_s`),
+## widened to v13 and v14 at the end.
+fn rows4q1_kernel(mut a Asm, sf bool)
     a.push_pair(19, 20)
     a.push_pair(21, 22)
     a.alu_ri("sub", SP, SP, Q4A_FRAME)
@@ -314,17 +320,20 @@ fn rows4q1_kernel(mut a Asm)
     a.vaddp4s(16, 16, 17)
     a.vaddp4s(18, 18, 19)
     a.vaddp4s(9, 16, 18)
+    if sf
+        q4a_fold_s(mut a)
     # As doubles: sumi in v28 (rows 0, 1) and v29 (rows 2, 3), summs in v30 and v31.
-    for b in [0, 1]
+    for b in 0..(if sf then 0 else 2)
         lo := 28 + 2 * b
         a.vsxtl2d(lo, 8 + b)
         a.vsxtl2d_hi(lo + 1, 8 + b)
         a.vscvtf2d(lo, lo)
         a.vscvtf2d(lo + 1, lo + 1)
-    q4a_halves(mut a, 0, 24, 25)
-    q4a_halves(mut a, 1, 22, 23)
-    a.ld1r2d_post(21, 13)
-    for k in 0..2
+    if not sf
+        q4a_halves(mut a, 0, 24, 25)
+        q4a_halves(mut a, 1, 22, 23)
+        a.ld1r2d_post(21, 13)
+    for k in 0..(if sf then 0 else 2)
         a.vop("fmul", 24 + k, 24 + k, 28 + k)
         a.vop("fmul", 22 + k, 22 + k, 30 + k)
         a.vop("fsub", 24 + k, 24 + k, 22 + k)
@@ -336,6 +345,9 @@ fn rows4q1_kernel(mut a Asm)
     a.alu_ri("add", 8, 8, 16)
     a.alu_ri("subs", 12, 12, 1)
     a.b_cond(NE, sb)
+    if sf
+        a.vcvtl2(14, 13)
+        a.vcvtl(13, 13)
     a.ldr(11, 0, 40)
     a.stp_q(13, 14, 11, 0)
     a.alu_ri("add", 11, 11, 32)
@@ -384,3 +396,19 @@ fn q4a_unpack1(mut a Asm)
         a.stp_q(18, 19, SP, Q4A_TBL + 32 * r)
         a.vushll(17, 17)
         a.str_q(17, SP, Q4A_MTB + 16 * r)
+
+## The fold in singles of the four rows' `sumi` (v8) and `summs` (v9), words: `t = fma(d, f32(sumi), -f32(dmin * summs))`
+## (`scvtf`, `fmul`, `fneg`, `fmla`), then `acc = fma(sx, t, acc)` in v13, `sx` the super-block's double at x13 (moved on)
+## made a single in every lane. `d` in v24, `dmin` in v22 (`q3a_halves`), v21 scratch.
+fn q4a_fold_s(mut a Asm)
+    a.vscvtf4s(8, 8)
+    a.vscvtf4s(9, 9)
+    q3a_halves(mut a, 0, 24)
+    q3a_halves(mut a, 1, 22)
+    a.vfmul4s(9, 22, 9)
+    a.vfneg4s(9, 9)
+    a.vfmla4s(9, 24, 8)
+    a.ld1r2d_post(21, 13)
+    a.vcvtn(21, 21)
+    a.vdup4s_s0(21, 21)
+    a.vfmla4s(13, 21, 9)

@@ -37,6 +37,17 @@ Separate methods rather than a mode bit: the fold is part of what the call means
 Ail-LLM measured (cloud x86-64, prompt, against the double fold): Qwen2.5 0.5B Q8_0 1 thread 110 to 134 tok/s, 4
 threads 317 to 345; the Q5_0 file 101 to 121 and 320 to 366; nemotron-H MoE Q8_0 537 to 594 and 1373 to 1509.
 
+## K-quants (2026-12-18)
+
+`rows_q4_k_s`, `rows_q5_k_s` and `rows_q6_k_s` extend the rule to the K-quants (requested by the same lane lead: the
+per-super-block double fold is about 15% of the Q4_K prompt kernel, and Q4_K is 30-57% of a dense prompt). Q4_K and Q5_K
+fold `acc = fma(sx, fma(d, f32(sumi), -f32(dmin * summs)), acc)`: `sumi` can pass 2^24 so it is rounded to a single once
+(`vcvtdq2ps`, `scvtf`), as llama.cpp does; `summs` is below 2^24 and `dmin * summs` is one rounded product. Q6_K folds as
+the Q8_0 blocks do, a group of 16 at a time with `s = d * scale` exact. Kernels: x86-64 `rt.vec_rows4q_1s`,
+`rt.vec_rows4q6_1s`, `rt.vec_rows4q5_1s` (one token; `a` forms AVX2) and `rt.vec_rq4ks`, `rt.vec_rq6ks`, `rt.vec_rq5ks`
+(4 to 16 tokens; `_dz`, `_a2`); ARM64 the same one-token kernels, `rt.vec_rq6ks` and `rt.vec_rq5ks` (`fmla .4s`) and, for
+Q4_K with several tokens, the existing sums with `rt.vec_fold_q4kks` (`fmla .2s`).
+
 ## Rejected alternatives
 
 - **An environment bit that changes `rows_q8_0`'s fold.** The prototype did this: one program's numbers would then

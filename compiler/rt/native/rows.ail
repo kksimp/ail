@@ -96,9 +96,13 @@ fn rows_q_check(
     r0 int,
     r1 int,
 ) int
-    # Kinds 64 and up (type.bytes.98) take their format's checks for one plane: `cx` as long as `sx`.
+    # Kinds 64 and up (type.bytes.98) take their format's checks for one plane: `cx` as long as `sx`, or not read for Q4_K
+    # and Q5_K.
     if kind >= 64
-        if load64(list_addr(cx)) != load64(list_addr(sx))
+        if kind == 66 or kind == 68
+            if nb >= 1 and load64(str_addr(xt)) == 768 * nb
+                return 3
+        elif load64(list_addr(cx)) != load64(list_addr(sx))
             return 4
         return rows_q_check(kind - 64, wn, xt, sx, cx, nb, r0, r1)
     if nb < 1 or nb > 1048576
@@ -708,13 +712,20 @@ fn rows_q(
     r0 := span.shr(32)
     r1 := span.bit_and(4294967295)
     rows := r1 - r0
-    # Kinds 64 and up: Q4_0, Q8_0, Q5_0, MXFP4 or IQ4_NL (the kind less 64) of one plane with the fold in singles
+    # Kinds 64 and up: Q4_0, Q8_0, Q4_K, Q6_K, Q5_K, Q5_0, MXFP4 or IQ4_NL (the kind less 64) of one plane with the fold in singles
     # (type.bytes.98, rt/native/rows_q8sg.ail).
     if kind >= 64
         tw1 := load64(str_addr(xt)) / (nb * bq_xstride(kind - 64))
-        k1 := load64(list_addr(sx)) / nb
+        # Q6_K's `sx` has one number a group of 16 (sixteen a super-block).
+        k1 := load64(list_addr(sx)) / (if kind == 67 then 16 * nb else nb)
         rows_room(ys, rows * k1)
-        if rows > 0
+        if rows > 0 and kind == 66
+            rows_q4ks(ys, w, wo, xt, sx, nb, r0, r1, k1, tw1)
+        elif rows > 0 and kind == 67
+            rows_q6ks(ys, w, wo, xt, sx, cx, nb, r0, r1, k1, tw1)
+        elif rows > 0 and kind == 68
+            rows_q5ks(ys, w, wo, xt, sx, nb, r0, r1, k1, tw1)
+        elif rows > 0
             rows_qs(kind - 64, ys, w, wo, xt, sx, cx, nb, r0, r1, k1, tw1)
         return
     stride := bq_stride(kind)
@@ -788,7 +799,7 @@ fn rows_q(
     # Q4_K, two or more tokens: the sums of a chunk's rows and their fold in token lanes, with no heap block a call
     # (`rows_q4k_lanes`, rt/native/rows_q4k3.ail).
     if kind == 2 and k >= 2
-        rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 1)
+        rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 1, false)
         return
     # Q5_K, two or more tokens, the same way with its fold (rt/native/rows_q5kk.ail).
     if kind == 4 and k >= 2
