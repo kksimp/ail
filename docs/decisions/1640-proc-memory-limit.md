@@ -1,4 +1,4 @@
-# XXXX. A memory limit on a child process
+# 1640. A memory limit on a child process
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
