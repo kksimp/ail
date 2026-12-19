@@ -1,0 +1,142 @@
+## std.kit.1,std.kit.2,std.kit.3,std.kit.4: the kit module of the widget kit, driven with no host.
+use std.app
+use std.kit
+
+fn text_widths_come_from_the_host()
+    mut ui := kit.Ui.new(true)
+    mut c := kit.Canvas.new()
+    est := ui.text_w(mut c, "Auto", 13.0, 400)
+    assert(est > 0.0)
+    assert_eq(c.miss.len(), 1)
+    ms := ui.measures(c)
+    assert_eq(ms[0].text, "Auto")
+    assert_eq(ms[0].weight, 400)
+    ui.measured(ms, [29.5])
+    mut c2 := kit.Canvas.new()
+    assert_eq(ui.text_w(mut c2, "Auto", 13.0, 400), 29.5)
+    assert_eq(c2.miss.len(), 0)
+
+fn a_press_fires_on_release_over_the_same_hit()
+    mut ui := kit.Ui.new(false)
+    hits := [kit.Hit(id: "go", x: 0.0, y: 0.0, w: 50.0, h: 20.0, part: "button")]
+    mut d := app.event(Down)
+    d.x = 10.0
+    d.y = 10.0
+    d.text = "left"
+    assert_eq(ui.handle(d, hits).len(), 0)
+    assert(ui.is_pressed("go", "button", 0.0))
+    mut u := app.event(Up)
+    u.x = 12.0
+    u.y = 10.0
+    assert_eq(ui.handle(u, hits), [kit.Act.Press(id: "go")])
+    mut c := app.event(Click)
+    c.x = 12.0
+    c.y = 10.0
+    c.text = "left"
+    assert_eq(ui.handle(c, hits).len(), 0)
+
+fn a_release_elsewhere_cancels()
+    mut ui := kit.Ui.new(false)
+    hits := [kit.Hit(id: "go", x: 0.0, y: 0.0, w: 50.0, h: 20.0, part: "button")]
+    mut d := app.event(Down)
+    d.x = 10.0
+    d.y = 10.0
+    d.text = "left"
+    ui.handle(d, hits)
+    mut u := app.event(Up)
+    u.x = 80.0
+    u.y = 10.0
+    assert_eq(ui.handle(u, hits).len(), 0)
+
+fn a_click_fires_when_the_host_sends_no_downs()
+    mut ui := kit.Ui.new(false)
+    hits := [kit.Hit(id: "dark", x: 0.0, y: 0.0, w: 50.0, h: 20.0, part: "toggle", v: 1.0)]
+    mut c := app.event(Click)
+    c.x = 5.0
+    c.y = 5.0
+    c.text = "left"
+    assert_eq(ui.handle(c, hits), [kit.Act.Toggle(id: "dark", on: false)])
+
+fn a_slider_drags_and_snaps()
+    mut ui := kit.Ui.new(false)
+    hits := [kit.Hit(
+        id: "zoom",
+        x: 0.0,
+        y: 0.0,
+        w: 120.0,
+        h: 20.0,
+        part: "slider",
+        v: 20.0,
+        lo: 0.0,
+        hi: 10.0,
+        step: 1.0,
+    )]
+    mut d := app.event(Down)
+    d.x = 10.0
+    d.y = 10.0
+    d.text = "left"
+    assert_eq(ui.handle(d, hits), [kit.Act.Value(id: "zoom", v: 0.0, done: false)])
+    mut m := app.event(Move)
+    m.x = 64.0
+    m.y = 300.0
+    assert_eq(ui.handle(m, hits), [kit.Act.Value(id: "zoom", v: 5.0, done: false)])
+    mut u := app.event(Up)
+    u.x = 500.0
+    assert_eq(ui.handle(u, hits), [kit.Act.Value(id: "zoom", v: 10.0, done: true)])
+    assert(ui.drag == none)
+
+fn a_popup_picks_by_label()
+    mut ui := kit.Ui.new(false)
+    hits := [kit.Hit(
+        id: "key",
+        x: 0.0,
+        y: 0.0,
+        w: 80.0,
+        h: 20.0,
+        part: "popup",
+        items: ["Auto", "C major", "A minor"],
+    )]
+    mut c := app.event(Click)
+    c.x = 5.0
+    c.y = 5.0
+    c.text = "left"
+    ui.handle(c, hits)
+    assert(ui.popup != none)
+    mut p := app.event(Popup)
+    p.id = "key"
+    p.text = "A minor"
+    assert_eq(ui.handle(p, hits), [kit.Act.Pick(id: "key", index: 2)])
+    assert(ui.popup == none)
+
+fn appearance_switches_the_palette()
+    mut ui := kit.Ui.new(false)
+    mut a := app.event(Appearance)
+    a.text = "dark"
+    ui.handle(a, [])
+    assert(ui.p.dark)
+
+fn the_top_hit_wins()
+    mut c := kit.Canvas.new()
+    c.hit("under", 0.0, 0.0, 100.0, 100.0)
+    c.hit("over", 10.0, 10.0, 20.0, 20.0)
+    assert_eq(c.at(15.0, 15.0), "over")
+    assert_eq(c.at(50.0, 50.0), "under")
+    assert_eq(c.at(150.0, 50.0), "")
+
+fn main()
+    text_widths_come_from_the_host()
+    print("text_widths_come_from_the_host")
+    a_press_fires_on_release_over_the_same_hit()
+    print("a_press_fires_on_release_over_the_same_hit")
+    a_release_elsewhere_cancels()
+    print("a_release_elsewhere_cancels")
+    a_click_fires_when_the_host_sends_no_downs()
+    print("a_click_fires_when_the_host_sends_no_downs")
+    a_slider_drags_and_snaps()
+    print("a_slider_drags_and_snaps")
+    a_popup_picks_by_label()
+    print("a_popup_picks_by_label")
+    appearance_switches_the_palette()
+    print("appearance_switches_the_palette")
+    the_top_hit_wins()
+    print("the_top_hit_wins")

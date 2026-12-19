@@ -96,6 +96,15 @@ fn rows_q_check(
     r0 int,
     r1 int,
 ) int
+    # Kinds 64 and up (type.bytes.98) take their format's checks for one plane: `cx` as long as `sx`, or not read for Q4_K
+    # and Q5_K.
+    if kind >= 64
+        if kind == 66 or kind == 68
+            if nb >= 1 and load64(str_addr(xt)) == 768 * nb
+                return 3
+        elif load64(list_addr(cx)) != load64(list_addr(sx))
+            return 4
+        return rows_q_check(kind - 64, wn, xt, sx, cx, nb, r0, r1)
     if nb < 1 or nb > 1048576
         return 1
     if kind == 10 and nb % 8 != 0
@@ -124,8 +133,34 @@ fn rows_q_check(
     # rows_q5k.ail).
     kk := kind == 2 or kind == 4 or kind == 12
     raw3 := (kind == 2 or kind == 4) and n == 3 * xk and load64(list_addr(sx)) == nb
-    # Q8_0 takes them too, `cx` empty (rt/native/rows_q8.ail).
-    if kind == 1 and n == 3 * xk and load64(list_addr(sx)) == nb and load64(list_addr(cx)) == 0
+    # Q8_0 and Q4_0 take them too, `cx` empty (rt/native/rows_q8.ail).
+    if (kind == 1 or kind == 0)
+        and n == 3 * xk
+        and load64(list_addr(sx)) == nb
+        and load64(list_addr(cx)) == 0
+        return 0
+    # Q4_K and Q5_K also take more than 16 tokens in runs of 16 (rt/native/rows_q4kr.ail).
+    sk := load64(list_addr(sx))
+    if (kind == 2 or kind == 4) and sk > 16 * nb and sk % nb == 0 and load64(list_addr(cx)) == 0
+        if sk / nb > 1048576
+            return 5
+        if not q4kr_bytes_ok(n, xk, sk / nb)
+            return 3
+        if (r1 - r0) * (sk / nb) > 134217728
+            return 6
+        return 0
+    # IQ4_XS-K also takes more than 16 tokens in runs of 16 (rt/native/rows_xskr.ail).
+    if kind == 12
+        and load64(list_addr(sx)) > 16 * nb
+        and load64(list_addr(sx)) % nb == 0
+        and load64(list_addr(cx)) == 0
+        kr := load64(list_addr(sx)) / nb
+        if kr > 1048576
+            return 5
+        if not xskr_bytes_ok(n, xk, kr)
+            return 3
+        if (r1 - r0) * kr > 134217728
+            return 6
         return 0
     if n != xk and n != 4 * xk and n != 8 * xk and n != 16 * xk and not raw3
         return 3
@@ -179,7 +214,7 @@ fn rows_trap(code int, name str, head str, tail str)
     elif code == 4
         out_str("` needs `sx` (and `cx`, `xs` where it reads them) to hold a number for each token of each group, in groups of tokens\n")
     elif code == 5
-        out_str("` needs at most 16 tokens, and with `cx` empty three lanes of `xt` a token, one lane with `cx` set\n")
+        out_str("` needs at most 16 tokens (`rows_q4_k`, `rows_q6_k_sb`: 2^20 in runs of 16), and with `cx` empty three lanes of `xt` a token, one lane with `cx` set\n")
     elif code == 6
         out_str("` would push more than 134217728 numbers; take fewer rows\n")
     elif code == 8
@@ -677,6 +712,22 @@ fn rows_q(
     r0 := span.shr(32)
     r1 := span.bit_and(4294967295)
     rows := r1 - r0
+    # Kinds 64 and up: Q4_0, Q8_0, Q4_K, Q6_K, Q5_K, Q5_0, MXFP4 or IQ4_NL (the kind less 64) of one plane with the fold in singles
+    # (type.bytes.98, rt/native/rows_q8sg.ail).
+    if kind >= 64
+        tw1 := load64(str_addr(xt)) / (nb * bq_xstride(kind - 64))
+        # Q6_K's `sx` has one number a group of 16 (sixteen a super-block).
+        k1 := load64(list_addr(sx)) / (if kind == 67 then 16 * nb else nb)
+        rows_room(ys, rows * k1)
+        if rows > 0 and kind == 66
+            rows_q4ks(ys, w, wo, xt, sx, nb, r0, r1, k1, tw1)
+        elif rows > 0 and kind == 67
+            rows_q6ks(ys, w, wo, xt, sx, cx, nb, r0, r1, k1, tw1)
+        elif rows > 0 and kind == 68
+            rows_q5ks(ys, w, wo, xt, sx, nb, r0, r1, k1, tw1)
+        elif rows > 0
+            rows_qs(kind - 64, ys, w, wo, xt, sx, cx, nb, r0, r1, k1, tw1)
+        return
     stride := bq_stride(kind)
     tw := load64(str_addr(xt)) / (nb * bq_xstride(kind))
     # Q6_K's `sx` has one number a group of 16 (sixteen a super-block).
@@ -686,11 +737,18 @@ fn rows_q(
     rows_room(ys, rows * k)
     if rows == 0
         return
+    # Q4_K and Q5_K, more than 16 tokens in runs of 16 (rt/native/rows_q4kr.ail).
+    if (kind == 2 or kind == 4) and k > 16
+        rows_q4kr(kind, ys, w, wo, xt, sx, nb, k, r0, r1)
+        return
     # Q4_1 and Q5_1 against the block sums of the inputs (rt/native/rows_q41.ail).
     if kind == 13 or kind == 14
         rows_q41(kind, ys, w, wo, xt, sx, cx, nb, k, tw, r0, r1)
         return
     # IQ4_XS with one activation scale a super-block (rt/native/rows_xsk.ail).
+    if kind == 12 and k > 16
+        rows_xskr(ys, w, wo, xt, sx, nb, k, r0, r1)
+        return
     if kind == 12
         rows_xsk(ys, w, wo, xt, sx, nb, k, tw, r0, r1)
         return
@@ -713,9 +771,9 @@ fn rows_q(
     if one and rows_q8s_ok(kind, k, rows)
         rows_q8s(kind, ys, w, wo, xt, sx, cx, nb, r0, r1, k, tw)
         return
-    # One Q8_0 token as its three raw digit planes (exact mode), fused (rt/native/rows_q8.ail).
-    if kind == 1 and rows_q8_raw3(xt, sx, cx, nb)
-        rows_q8_one3(ys, w, wo, xt, sx, nb, r0, r1)
+    # One Q8_0 or Q4_0 token as its three raw digit planes (exact mode), fused (rt/native/rows_q8.ail).
+    if (kind == 1 or kind == 0) and rows_q8_raw3(xt, sx, cx, nb)
+        rows_q8_one3(kind == 0, ys, w, wo, xt, sx, nb, r0, r1)
         return
     # One Q8_0 token of one plane, fused (rt/native/rows_q8.ail).
     if kind == 1 and k == 1 and tw == 1 and one and rows4q8_ok()
@@ -741,7 +799,7 @@ fn rows_q(
     # Q4_K, two or more tokens: the sums of a chunk's rows and their fold in token lanes, with no heap block a call
     # (`rows_q4k_lanes`, rt/native/rows_q4k3.ail).
     if kind == 2 and k >= 2
-        rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 1)
+        rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 1, false)
         return
     # Q5_K, two or more tokens, the same way with its fold (rt/native/rows_q5kk.ail).
     if kind == 4 and k >= 2
@@ -755,6 +813,12 @@ fn rows_q(
         and rows >= 4
         and rows4q8_ok()
         rows_qx_one(kind, ys, w, wo, xt, sx, cx, nb, r0, r1)
+        return
+    # TQ2_0 in 8 or 16 lanes, at least 8 tokens: the super-block sums and the fold in one pass (`vec_rqt2`,
+    # rt/native/bq_tq2.ail). Fewer tokens (a mixture's experts) take the lanes kernel below: padded lanes cost the pass
+    # more than they cost it (OLMoE about 9% slower on the pass).
+    if kind == 11 and one and k >= 8 and rq80_ok(tw)
+        rows_tq2_pass(ys, w, wo, xt, sx, cx, nb, k, tw, r0, r1)
         return
     # Q5_0, MXFP4, IQ4_NL and IQ4_XS in several lanes: on the Q8_0 lanes kernels (rt/native/rows_qx.ail).
     if kind >= 7 and kind <= 10 and tw > 1

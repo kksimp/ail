@@ -18,7 +18,9 @@
 use codegen
 
 pub fn is_iq3_kernel(name str) bool
-    name == "rt.vec_iq3_tab" or name.starts_with("rt.vec_riq3_")
+    name == "rt.vec_iq3_tab"
+        or name.starts_with("rt.vec_riq3_")
+        or name.starts_with("rt.vec_iq3mm_")
 
 pub fn gen_iq3_kernel(mut a Asm, name str)
     if name == "rt.vec_riq3_ok"
@@ -33,6 +35,13 @@ pub fn gen_iq3_kernel(mut a Asm, name str)
         for i in 0..t.len() / 4
             a.word(t[4 * i] + 256 * t[4 * i + 1] + 65536 * t[4 * i + 2] + 16777216 * t[4 * i + 3])
         return
+    if name.starts_with("rt.vec_iq3mm_")
+        riq_kernel_mm(
+            mut a,
+            3,
+            if name.ends_with("_xxs") then 0 elif name.ends_with("_1s") then 2 elif name.ends_with("_1m") then 3 else 1,
+        )
+        return
     fmt := if name.contains("_xxs_") then 0 elif name.contains("_s_") then 1 elif name.contains("_1s_") then 2 else 3
     if name.ends_with("_t2")
         or name.ends_with("_t4")
@@ -46,12 +55,13 @@ pub fn gen_iq3_kernel(mut a Asm, name str)
         return
     riq3_kernel(mut a, fmt, if name.ends_with("_3") then 3 else 1)
 
-## The IQ3 codebook entries x10 and x11 (indices) as one word, put as entry `l` (0 to 3) into v16 (0 and 1) or v17.
-fn iq3_pair(mut a Asm, l int)
+## The IQ3 codebook entries x10 and x11 (indices) as one word, put as entry `l` (0 to 3) into v`w0` (0 and 1) or
+## v`w1`.
+fn iq3_pair(mut a Asm, l int, w0 int, w1 int)
     a.ldr_w_idx(10, 12, 10)
     a.ldr_w_idx(11, 12, 11)
     a.add_lsl(10, 10, 11, 32)
-    dst := if l < 2 then 16 else 17
+    dst := if l < 2 then w0 else w1
     if l % 2 == 0
         a.fmov_dx(dst, 10)
     else
@@ -61,62 +71,69 @@ fn iq3_pair(mut a Asm, l int)
 ## Block `ib` of the super-block at x1: its `q` in v16 and v17, its scales in v7 (IQ1_M: lane 0 the first half, lane 1
 ## the second).
 fn iq3_block(mut a Asm, fmt int, ib int)
+    iq3_block_at(mut a, fmt, ib, 1, 16, 17, 7)
+
+## Block `ib` of the super-block at x`bx`: its `q` in v`w0` and v`w1`, its scales in v`sc` (x9 to x11, x14, v18, v19 and
+## v24 scratch).
+fn iq3_block_at(mut a Asm, fmt int, ib int, bx int, w0 int, w1 int, sc int)
     if fmt == 0
-        a.iq2_ldur_w(9, 1, 66 + 4 * ib)
+        a.iq2_ldur_w(9, bx, 66 + 4 * ib)
+        # The block's eight indices in one load (x14).
+        a.iq2_ldur_x(14, bx, 2 + 8 * ib)
         for l in 0..4
-            a.ldrb_off(10, 1, 2 + 8 * ib + 2 * l)
-            a.ldrb_off(11, 1, 3 + 8 * ib + 2 * l)
-            iq3_pair(mut a, l)
+            a.lubfx(10, 14, 16 * l, 8)
+            a.lubfx(11, 14, 16 * l + 8, 8)
+            iq3_pair(mut a, l, w0, w1)
             a.lubfx(10, 9, 7 * l, 7)
             iq2_entry(mut a, 18, 19, l, 13)
         a.shift_ri("lsr", 10, 9, 28)
-        iq2_scale(mut a, 0)
+        iq2_scale(mut a, sc, 0)
     elif fmt == 1
-        a.ldrb_off(9, 1, 66 + ib)
+        a.ldrb_off(9, bx, 66 + ib)
         for l in 0..4
             for h in 0..2
                 k := 2 * l + h
-                a.ldrb_off(10 + h, 1, 2 + 8 * ib + k)
+                a.ldrb_off(10 + h, bx, 2 + 8 * ib + k)
                 a.lubfx(14, 9, k, 1)
                 a.add_lsl(10 + h, 10 + h, 14, 8)
-            iq3_pair(mut a, l)
-            a.ldrb_off(10, 1, 74 + 4 * ib + l)
+            iq3_pair(mut a, l, w0, w1)
+            a.ldrb_off(10, bx, 74 + 4 * ib + l)
             iq2_entry(mut a, 18, 19, l, 13)
-        a.ldrb_off(11, 1, 106 + ib / 2)
+        a.ldrb_off(11, bx, 106 + ib / 2)
         a.lubfx(10, 11, 4 * (ib % 2), 4)
-        iq2_scale(mut a, 0)
+        iq2_scale(mut a, sc, 0)
     elif fmt == 2
-        a.ldrh_off(9, 1, 17 + ib)
+        a.ldrh_off(9, bx, 17 + ib)
         for l in 0..4
-            a.ldrb_off(10, 1, 2 + 4 * ib + l)
+            a.ldrb_off(10, bx, 2 + 4 * ib + l)
             a.lubfx(11, 9, 3 * l, 3)
             a.add_lsl(10, 10, 11, 8)
-            iq2_entry(mut a, 16, 17, l, 12)
+            iq2_entry(mut a, w0, w1, l, 12)
         a.lubfx(10, 9, 15, 1)
         for l in 0..4
             iq2_entry(mut a, 18, 19, l, 13)
         a.lubfx(10, 9, 12, 3)
-        iq2_scale(mut a, 0)
+        iq2_scale(mut a, sc, 0)
     else
         for l in 0..4
-            a.ldrb_off(9, 1, 32 + 2 * ib + l / 2)
-            a.ldrb_off(10, 1, 4 * ib + l)
+            a.ldrb_off(9, bx, 32 + 2 * ib + l / 2)
+            a.ldrb_off(10, bx, 4 * ib + l)
             a.lubfx(11, 9, 4 * (l % 2), 3)
             a.add_lsl(10, 10, 11, 8)
-            iq2_entry(mut a, 16, 17, l, 12)
+            iq2_entry(mut a, w0, w1, l, 12)
             a.lubfx(10, 9, 4 * (l % 2) + 3, 1)
             iq2_entry(mut a, 18, 19, l, 13)
-        a.ldrh_off(11, 1, 24 + ib / 2)
+        a.ldrh_off(11, bx, 24 + ib / 2)
         a.lubfx(10, 11, 6 * (ib % 2), 3)
-        iq2_scale(mut a, 0)
+        iq2_scale(mut a, sc, 0)
         a.lubfx(10, 11, 6 * (ib % 2) + 3, 3)
-        iq2_scale(mut a, 1)
+        iq2_scale(mut a, sc, 1)
     if fmt <= 1
-        a.iq2_mul16b(16, 16, 18)
-        a.iq2_mul16b(17, 17, 19)
+        a.iq2_mul16b(w0, w0, 18)
+        a.iq2_mul16b(w1, w1, 19)
     else
-        a.ladd16b(16, 16, 18)
-        a.ladd16b(17, 17, 19)
+        a.ladd16b(w0, w0, 18)
+        a.ladd16b(w1, w1, 19)
 
 fn riq3_kernel(mut a Asm, fmt int, planes int)
     a.ldr(1, 0, 0)

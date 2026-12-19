@@ -1,0 +1,49 @@
+# expr.loop.3, own.ref.4: `for x in p.field` sees the list as it was when the loop began. A loop in a
+# function that can reach no `ref` reads the list in place; one whose calls can reach the caller's
+# cell (a closure called, a `ref` passed) keeps its own copy, so a change made meanwhile is not seen.
+struct H
+    name str
+
+struct R
+    headers List[H]
+    cb fn() int
+
+fn grow(c ref R) int
+    c.headers.push(H(name: "x"))
+    1
+
+fn lens(r R) int
+    mut n := 0
+    for h in r.headers
+        n += h.name.len() + "{h.name}!".len()
+    n
+
+fn via_closure(r R) int
+    mut n := 0
+    for h in r.headers
+        f := r.cb
+        n += f()
+    n
+
+fn via_arg(r R, g fn(R) int) int
+    mut n := 0
+    for h in r.headers
+        n += g(r)
+    n
+
+fn via_ref(r R, c ref R) int
+    mut n := 0
+    for h in r.headers
+        n += grow(c)
+    n
+
+fn main()
+    c := ref R(headers: [H(name: "a"), H(name: "bc")], cb: || 0)
+    c.cb = || grow(c)
+    print(lens(c))
+    print(via_closure(c))
+    print(c.headers.len())
+    print(via_arg(c, |x| 1 + x.headers.len() * 0))
+    print(via_ref(c, c))
+    print(c.headers.len())
+    print(lens(c))

@@ -1,0 +1,44 @@
+## std.kit.8: the drag module of the widget kit, driven with no host.
+use std.app
+use std.kit.scroll as scrolling
+use std.kit.drag
+
+fn drag_waits_for_min_distance()
+    mut d := drag.Drag.new()
+    d.press("word:3", 100.0, 10.0, 3.0, 1.5)
+    assert(not d.moved(101.0, 11.0), "under 3 points")
+    assert(d.moved(103.0, 10.0), "3 points")
+    assert_near(d.value(20.0), 1.65, 0.000001)
+    assert_eq(d.release(), ("word:3", false))
+    assert_eq(d.id, "")
+
+fn a_release_without_moving_is_a_tap()
+    mut d := drag.Drag.new()
+    d.press("row:a", 5.0, 5.0, 3.0, 0.0)
+    assert_eq(d.release(), ("row:a", true))
+    assert_eq(d.release(), ("", false))
+
+fn zero_distance_starts_at_once()
+    mut d := drag.Drag.new()
+    d.press("scrub", 5.0, 5.0, 0.0, 0.0)
+    assert(d.active, "minimumDistance 0")
+    assert(d.moved(5.0, 5.0), "follows")
+
+fn rows_reorder_like_swiftui()
+    assert_eq(drag.moved(["a", "b", "c", "d"], 0, 2), ["b", "a", "c", "d"])
+    assert_eq(drag.moved(["a", "b", "c", "d"], 3, 0), ["d", "a", "b", "c"])
+    assert_eq(drag.moved(["a", "b", "c", "d"], 1, 4), ["a", "c", "d", "b"])
+    st := scrolling.Stack.of([10.0, 10.0, 10.0], 0.0, 0.0)
+    assert_eq(drag.drop_index(st, 4.0), 0)
+    assert_eq(drag.drop_index(st, 6.0), 1)
+    assert_eq(drag.drop_index(st, 29.0), 3)
+
+fn main()
+    drag_waits_for_min_distance()
+    print("drag_waits_for_min_distance")
+    a_release_without_moving_is_a_tap()
+    print("a_release_without_moving_is_a_tap")
+    zero_distance_starts_at_once()
+    print("zero_distance_starts_at_once")
+    rows_reorder_like_swiftui()
+    print("rows_reorder_like_swiftui")

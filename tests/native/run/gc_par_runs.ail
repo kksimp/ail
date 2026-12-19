@@ -1,0 +1,47 @@
+## Threads making lists of 4 to 70 KB at once (conc.par.24, #2727): a large list of up to
+## four pages is cut from the running thread's run of pages with no lock, and a refill of a
+## class of a few blocks a page takes several pages or free batches at once. The lists are
+## kept, dropped and made again through many collections; every element must be whole, so
+## a block handed out twice, lost to the sweep or found at the wrong address shows in the sums.
+use std.task
+
+fn row(len int, seed int) List[int]
+    mut r := List[int]()
+    r.reserve(len)
+    for j in 0..len
+        r.push(seed * 7 + j)
+    r
+
+fn bad_of(r List[int], len int, seed int) int
+    if r.len() != len or r[0] != seed * 7 or r[len - 1] != seed * 7 + len - 1 or r[len / 2] != seed * 7 + len / 2
+        1
+    else
+        0
+
+## Task `k`'s share: lists of every size from 500 to 8,800 numbers, half dropped and made again.
+fn churn(k int, rounds int) int
+    mut bad := 0
+    for round in 0..rounds
+        mut rows := List[List[int]]()
+        mut lens := List[int]()
+        for i in 0..120
+            n := 500 + (i * 977 + k * 131 + round * 53) % 8300
+            rows.push(row(n, k * 1000 + i))
+            lens.push(n)
+        for i in 0..120
+            if i % 2 == 0
+                n := 500 + (i * 389 + round) % 8300
+                rows[i] = row(n, k * 1000 + i)
+                lens[i] = n
+        for i in 0..120
+            bad += bad_of(rows[i], lens[i], k * 1000 + i)
+    bad
+
+fn main()
+    task.set_threads(4)
+    for pass in 0..3
+        bads := [churn(k, 6) par for k in 0..16]
+        mut bad := 0
+        for b in bads
+            bad += b
+        print("pass {pass} bad {bad}")

@@ -39,10 +39,10 @@ fn rows_q4k3(ys List[float], w str, wo int, xt str, sx List[float], nb int, span
     if k == 1 and rows_q4k_raw3(xt, nb)
         rows_q4k_one(ys, w, wo, xt, sx, nb, r0, r1)
         return
-    rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 3)
+    rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 3, false)
 
 ## Rows `r0..r1` of the Q4_K matrix `w` (from byte `wo`) against `k = sx.len() / nb` tokens in the lanes of `xt`, one lane a
-## token (`planes` 1, `rows_q4_k`) or three (`rows_q4_k_planes`), `(r1 - r0) * k` floats at the end of `ys` (room made by the
+## token (`planes` 1, `rows_q4_k`, or `rows_q4_k_s` with `sf`) or three (`rows_q4_k_planes`), `(r1 - r0) * k` floats at the end of `ys` (room made by the
 ## caller). After `rows_room` nothing here allocates: the control words, the padded scales and the sums are in
 ## `rows_scratch`, so no safe point lies between taking it and the last use (no other task runs on this thread in between).
 fn rows_q4k_lanes(
@@ -55,15 +55,21 @@ fn rows_q4k_lanes(
     r0 int,
     r1 int,
     planes int,
+    sf bool,
 )
     rows := r1 - r0
     k := load64(list_addr(sx)) / nb
     tw := load64(str_addr(xt)) / (256 * nb)
     # Two or three tokens of one plane: four rows at a time, each super-block unpacked once (rows_q4kt.ail).
-    if planes == 1 and rows_q4k_few(ys, w, wo, xt, sx, nb, r0, r1)
+    if planes == 1 and not sf and rows_q4k_few(ys, w, wo, xt, sx, nb, r0, r1)
+        return
+    # Two to four tokens of one plane on ARM64: on the one-token and two-token kernels (rows_qk2.ail), whose fold is in doubles,
+    # so not `rows_q4_k_s`'s (type.bytes.98).
+    if planes == 1 and not sf and rows_q4k_pairs_ok(k, rows)
+        rows_q4k_pairs(ys, w, wo, xt, sx, nb, k, r0, r1)
         return
     # One plane on x86-64: the sums and the fold in one pass (rows_q4kf.ail; `AIL_CPU_GEMM=0` keeps this path).
-    if rq4k_ok(planes, tw)
+    if not sf and rq4k_ok(planes, tw)
         rows_q4kf(ys, str_addr(w) + 16 + wo, xt, load64(list_addr(sx) + 16), nb, k, tw, r0, r1)
         return
     # ARM64: `smmla` (mode 1) or two-row `sdot` (mode 2) on the activations laid out once for the call (rows_q4kmm.ail),
@@ -89,6 +95,9 @@ fn rows_q4k_lanes(
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
     kk := rows_q4kk_blk_at(base, load64(list_addr(sx) + 16), nb, k, tw, base + pad)
+    # `rows_q4_k_s` (type.bytes.98): the same sums, folded in singles.
+    if sf
+        store64(kk + 120, 1)
     blkj := base + 128
     store64(blkj + 8, k)
     store64(blkj + 24, 8 * tw)

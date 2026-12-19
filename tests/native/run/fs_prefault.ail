@@ -1,0 +1,24 @@
+# std.fs.58: `fs.prefault(view, at, n)` pages in a range of a view now and answers the bytes it covered (the range
+# clipped to the view); it never changes what the view holds, and an empty range or a copy (not a view) is harmless.
+fn main()
+    base := env.get("AIL_TEST_DIR") else
+        print("AIL_TEST_DIR is not set (the gate sets it)")
+        return
+    root := "{base}/prefault"
+    if not fs.exists(root)
+        fs.make_dir(root) else err
+            print("make_dir failed {err.kind}")
+            return
+    f := "{root}/p.bin"
+    fs.write_text(f, "ab".repeat(50000)) else return
+    b := fs.map(f) else err
+        print("failed {err.kind}")
+        return
+    print("all {fs.prefault(b, 0, b.len())}")
+    print("part {fs.prefault(b, 12345, 4096)}")
+    print("clipped {fs.prefault(b, -5, 10)} {fs.prefault(b, 99990, 1000000)}")
+    print("empty {fs.prefault(b, 200000, 5)} {fs.prefault(b, 3, -1)} {fs.prefault(b, 7, 0)}")
+    print("copy {fs.prefault(b"copy", 0, 4)}")
+    print("len {b.len()} first {b[0] == 97} last {b[99999] == 98}")
+    again := fs.read_bytes(f) else return
+    print("same {again == b}")

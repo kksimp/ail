@@ -1,0 +1,25 @@
+## `x.exp()` of an `f32` (type.num.20): the operations of `exp32` (std.gpu.26, std/gpu/decode.ail) one by one, each
+## rounded to `f32`, so it has that function's bits: 0 below -87, infinity from 88 on, a NaN as it is, otherwise
+## Cephes' `expf`, `x = k ln2 + r` with `k = floor(x * log2e + 0.5)`, `r = (x - k * C1) - k * C2`, a polynomial in `r`
+## and `2^k` (within about 2 units of the last place). The vector loops do the same operations on single-precision
+## lanes (vecexp32.ail); `x` and the result are `f32` numbers held in a `float`.
+fn f32_exp(x float) float
+    if x != x
+        return x
+    if x >= 88.0
+        return 1.0 / 0.0
+    if x < -87.0
+        return 0.0
+    fx := f32_round(f32_round(x * f32_round(1.44269504088896341)) + 0.5).floor()
+    mut r := f32_round(x - f32_round(fx * 0.693359375))
+    r = f32_round(r - f32_round(fx * f32_round(-2.12194440e-4)))
+    z := f32_round(r * r)
+    mut y := f32_round(1.9875691500E-4)
+    y = f32_round(f32_round(y * r) + f32_round(1.3981999507E-3))
+    y = f32_round(f32_round(y * r) + f32_round(8.3334519073E-3))
+    y = f32_round(f32_round(y * r) + f32_round(4.1665795894E-2))
+    y = f32_round(f32_round(y * r) + f32_round(1.6666665459E-1))
+    y = f32_round(f32_round(y * r) + f32_round(5.0000001201E-1))
+    y = f32_round(f32_round(f32_round(y * z) + r) + 1.0)
+    # `2^k` is exact in a `float`, so the product is too, and one rounding to `f32` is the `f32` product's.
+    f32_round(y * bits_float((fx.to_int() + 1023).shl(52)))

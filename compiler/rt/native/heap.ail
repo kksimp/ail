@@ -84,6 +84,21 @@ MAX_SMALL := 8192
 ## shared lock, which threads making such lists at once queued on.
 MID_MAX := 16944
 MIN_THRESH := 33554432
+## A thread's run of pages for large blocks (#2727, conc.par.24): words of its cache
+## (`heap_tb`; words 1-7 and 11-31 of a cache are free). `TB_LCUR` to `TB_LEND` is the
+## part not handed out yet, tagged as one large span; `TB_LDIRTY` is 1 when the run's
+## pages were reused (`H_REUSED`), so a zeroed block is cleared by hand.
+TB_LCUR := 28
+TB_LEND := 29
+TB_LDIRTY := 30
+## Pages a thread takes for large blocks under one lock, and the most pages a block
+## cut from the run has (6 pages: a list of about 12,700 numbers, so a model's
+## per-token rows of 4,000 to 12,000 numbers fit). Each thread holds at most
+## `LR_PAGES` pages (271 KB) not handed out; a collection takes them back.
+LR_PAGES := 16
+LR_MAXP := 6
+## The most pages one refill of a mid class with few blocks a page takes.
+MP_MAXP := 4
 ## A thread's allocation cache: words laid out as the state block's
 ## `H_HEADS`, `H_BUMP`, `H_BEND`, `H_DIRTY` (and
 ## `H_MARKS` for its mark stack), so the fast path reads either one. 24 cache
@@ -93,7 +108,7 @@ TB_SIZE := 2048
 ## cache at a time.
 TB_TAKE := 4096
 ## The same for a class of more than 256 bytes: a refill takes the lock once for more blocks.
-TB_TAKE_MID := 16384
+TB_TAKE_MID := 32768
 ## The fewest blocks of a class above 256 bytes a refill from the free list takes.
 TB_TAKE_MIN := 4
 
@@ -576,6 +591,13 @@ fn alloc_slow(n int, kind int, zero int) int
         b := tb_mid(n, kind, zero)
         if b != 0
             return b
+    # A large block of a few pages comes from the thread's run with no lock (#2727).
+    big := (n + 23) / 16 * 16 > MID_MAX
+    lr := big and (n + 8 + PAGE - 1) / PAGE <= LR_MAXP and tb_lr_ok()
+    if lr
+        b := tb_large(n, kind, zero)
+        if b != 0
+            return b
     # While a low-pause mark runs, a thread's black cache serves (gc_inc.ail).
     if hs(H_MARKING) != 0 and (n + 23) / 16 * 16 <= MID_MAX and hs(26) == 0
         b := gc_inc_alloc(n, kind, zero, 0)
@@ -585,7 +607,13 @@ fn alloc_slow(n int, kind int, zero int) int
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
     mut p := 0
-    if (n + 23) / 16 * 16 > MID_MAX or hs(26) != 0 or hs(H_MARKING) != 0
+    if lr and tb_large_take()
+        p = tb_large(n, kind, zero)
+    if p != 0
+        atomic_store(global(ALLOC_OWNER), 0)
+        unlock(global(ALLOC_LOCK))
+        return p
+    if big or hs(26) != 0 or hs(H_MARKING) != 0
         p = alloc_locked(n, kind, zero)
     else
         p = tb_alloc(n, kind, zero)
@@ -875,12 +903,21 @@ fn tb_refill(m int, s int, idx int, csz int)
     g := m + 8 * idx
     head := load64(g + 8 * H_HEADS)
     if head != 0 and fl_batched(idx)
-        # The first batch, as a whole, with no walk (`fl_tag`).
-        last := load64(head + 16)
-        store64(g + 8 * H_HEADS, load64(last + 8))
+        # Whole batches (`fl_tag`) until `fl_want` blocks, stepping batch to batch with
+        # no walk over their blocks: a page's batch of a mid-size class has only a
+        # block or two, so one batch a refill took the lock for every second block.
+        want := fl_want(csz)
+        mut last := load64(head + 16)
+        mut k := load64(head + 24)
+        mut next := load64(last + 8)
+        while k < want and next != 0
+            last = load64(next + 16)
+            k += load64(next + 24)
+            next = load64(last + 8)
+        store64(g + 8 * H_HEADS, next)
         store64(last + 8, 0)
         store64(s + 8 * H_HEADS, head)
-        heap_account(load64(head + 24) * csz)
+        heap_account(k * csz)
         return
     if head != 0
         want := fl_want(csz)
@@ -917,6 +954,34 @@ fn tb_refill(m int, s int, idx int, csz int)
         store64(s + 8 * H_BUMP, sb)
         store64(s + 8 * H_BEND, se)
         heap_account(se - sb)
+        return
+    per := PAGE / csz
+    if csz > 256 and idx < LEAF and per < fl_want(csz)
+        # A class of a few blocks a page: several new pages at once, their blocks
+        # chained into the cache's free list as a sweep chains free blocks (header 0,
+        # next in the second word). One page a refill took the lock for every second
+        # block of a 7 KB class.
+        np := ((fl_want(csz) + per - 1) / per).min(MP_MAXP)
+        p := heap_pages(np, 0)
+        f0 := (p - hs(H_BASE)) / PAGE
+        mut head := 0
+        mut pg := np - 1
+        while pg >= 0
+            pb := p + pg * PAGE
+            store64(
+                hs(H_PAGES) + 8 * (f0 + pg),
+                1 + idx * 256 + csz * 65536 + (4294967296 / csz + 1) * 4294967296,
+            )
+            mut k := per - 1
+            while k >= 0
+                bs := pb + k * csz
+                store64(bs, 0)
+                store64(bs + 8, head)
+                head = bs
+                k -= 1
+            pg -= 1
+        store64(s + 8 * H_HEADS, head)
+        heap_account(np * per * csz)
         return
     b := heap_pages(1, 0)
     first := (b - hs(H_BASE)) / PAGE
@@ -1004,6 +1069,8 @@ fn tb_flush()
 ## `tb_flush` for the cache at `s`. Only words that hold something are
 ## written: a stop reads every cache, most of them unused.
 fn tb_flush_slot(t int)
+    if load64(t + 8 * TB_LCUR) != 0
+        tb_large_retire(t)
     for c in 1..56
         s := t + 8 * c
         mut b := load64(s + 8 * H_BUMP)
@@ -1017,3 +1084,76 @@ fn tb_flush_slot(t int)
             store64(s + 8 * H_BEND, 0)
         if load64(s + 8 * H_HEADS) != 0
             store64(s + 8 * H_HEADS, 0)
+
+# ---- large blocks from a thread's run of pages (#2727) ----
+
+## Whether a large block may come from the running thread's run: threads, no limit
+## check or heap count due, no low-pause mark running (its blocks are born marked) and
+## no leak report (it reads every header). Like `tb_mid` it has no safe point.
+fn tb_lr_ok() bool
+    load64(global(MULTI)) != 0
+        and load64(global(LIM_TICK)) == 0
+        and hs(26) == 0
+        and hs(H_MARKING) == 0
+        and hs(LK_STATE) == 0
+
+## Tag the `np` pages at `p` as one large span: the first page's count, then
+## each later page's first page (as `alloc_large`).
+fn lr_tag(p int, np int)
+    pt := hs(H_PAGES)
+    first := (p - hs(H_BASE)) / PAGE
+    store64(pt + 8 * first, 2 + np * 256)
+    for k in 1..np
+        store64(pt + 8 * (first + k), 3 + first * 256)
+
+## A large block of `n` payload bytes cut from the running thread's run, or 0 when the
+## run has too little left. The pages it covers are tagged as a large span of their
+## own and the rest of the run as another, so the collector and `heap_pages` read
+## both as ordinary large spans. The run was counted when it was taken.
+fn tb_large(n int, kind int, zero int) int
+    s := heap_tb(load64(global(HEAP)))
+    c := load64(s + 8 * TB_LCUR)
+    e := load64(s + 8 * TB_LEND)
+    np := (n + 8 + PAGE - 1) / PAGE
+    if c == 0 or c + np * PAGE > e
+        return 0
+    lr_tag(c, np)
+    r := c + np * PAGE
+    if r < e
+        lr_tag(r, (e - r) / PAGE)
+        store64(s + 8 * TB_LCUR, r)
+    else
+        store64(s + 8 * TB_LCUR, 0)
+        store64(s + 8 * TB_LEND, 0)
+    if zero != 0 and load64(s + 8 * TB_LDIRTY) != 0
+        zero_words(c + 8, np * PAGE - 8)
+    store64(c, kind + n * 65536)
+    c + 8
+
+## Give the running thread a new run of `LR_PAGES` pages, the rest of its old run
+## handed back first; the caller holds the allocation lock. False when counting the
+## run started a low-pause mark: the block then comes from `alloc_locked`.
+fn tb_large_take() bool
+    s := heap_tb(heap_state())
+    if load64(s + 8 * TB_LCUR) != 0
+        tb_large_retire(s)
+    # The count may collect, which hands every run back (`tb_flush`).
+    heap_account(LR_PAGES * PAGE)
+    if hs(H_MARKING) != 0
+        return false
+    p := heap_pages(LR_PAGES, 0)
+    lr_tag(p, LR_PAGES)
+    store64(s + 8 * TB_LDIRTY, hs(H_REUSED))
+    store64(s + 8 * TB_LEND, p + LR_PAGES * PAGE)
+    store64(s + 8 * TB_LCUR, p)
+    true
+
+## The rest of the run of the cache at `s` becomes a large span no one holds: its
+## header unmarked, the next sweep frees it. A fresh run's pages are still zero, so
+## the header is written only on reused pages (writing it would fault the page in).
+fn tb_large_retire(s int)
+    c := load64(s + 8 * TB_LCUR)
+    if load64(s + 8 * TB_LDIRTY) != 0
+        store64(c, 0)
+    store64(s + 8 * TB_LCUR, 0)
+    store64(s + 8 * TB_LEND, 0)

@@ -15,9 +15,12 @@
 use codegen
 
 fn is_rq5k_kernel(name str) bool
-    name == "rt.vec_rq5k"
+    name == "rt.vec_rq5k" or name == "rt.vec_rq5ks"
 
-fn gen_rq5k_kernel(mut a Asm)
+## `rt.vec_rq5ks` (`sf`, type.bytes.98): `sx` and the sums out singles (`4 tw` bytes), the fold per four tokens in singles:
+## `t = fma(d, f32(sumi), -f32(dmin * summs))` (`scvtf`, `fmul`, `fneg`, `fmla`), `acc = fma(sx, t, acc)`.
+fn gen_rq5k_kernel(mut a Asm, name str)
+    sf := name == "rt.vec_rq5ks"
     l8 := a.label()
     l16 := a.label()
     a.vmovi_0f(4)
@@ -33,11 +36,11 @@ fn gen_rq5k_kernel(mut a Asm)
     a.b_cond(EQ, l16)
     a.cmp_ri(13, 8)
     a.b_cond(EQ, l8)
-    rq5k_body(mut a, 4)
+    rq5k_body(mut a, 4, sf)
     a.bind(l8)
-    rq5k_body(mut a, 8)
+    rq5k_body(mut a, 8, sf)
     a.bind(l16)
-    rq5k_body(mut a, 16)
+    rq5k_body(mut a, 16, sf)
 
 ## The weights of sub-block `j` of the row at x6 as bytes in v5 (columns 0 to 15) and v6 (16 to 31): the low (`j` even)
 ## or high nibbles of the chunk's 32 bytes of `qs` (at 48, loaded into v2 and v3 for even `j`), plus bit `j` of the
@@ -66,16 +69,17 @@ fn rq5k_weights(mut a Asm, j int)
         a.vorr(w, w, 31)
 
 ## The kernel for `tw` lanes; ends in `ret`.
-fn rq5k_body(mut a Asm, tw int)
+fn rq5k_body(mut a Asm, tw int, sf bool)
     nq := tw / 4
-    nacc := tw / 2
+    nacc := if sf then nq else tw / 2
+    ob := if sf then 4 else 8
     sb := a.label()
     row := a.label()
     a.ldr(1, 0, 24)
     a.ldr(2, 0, 32)
     a.ldr(4, 0, 0)
     a.mov_ri(10, 256 * tw)
-    a.mov_ri(11, 8 * tw)
+    a.mov_ri(11, ob * tw)
     a.bind(sb)
     a.mov_rr(6, 4)
     a.ldr(7, 0, 16)
@@ -109,7 +113,25 @@ fn rq5k_body(mut a Asm, tw int)
         sc := if j < 4 then 1 else 0
         for t in 0..nq
             a.vmla_elem(16 + t, 24 + t, sc, j % 4)
-    # The fold: `d` in v24 and `dmin` in v25 (both lanes), then per two tokens in the definition's order.
+    if sf
+        rq5k_fold_s(mut a, nq)
+    else
+        rq5k_fold_d(mut a, nq)
+    for u in 0..nacc
+        a.str_q(8 + u, 8, 16 * u)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_ri("add", 8, 8, ob * tw)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, row)
+    a.alu_rr("add", 1, 1, 10)
+    a.alu_rr("add", 2, 2, 11)
+    a.alu_ri("add", 4, 4, 176)
+    a.alu_ri("sub", 3, 3, 1)
+    a.cbnz(3, sb)
+    a.ret()
+
+## The fold in doubles: `d` in v24 and `dmin` in v25 (both lanes), then per two tokens in the definition's order.
+fn rq5k_fold_d(mut a Asm, nq int)
     fk_ldr_h(mut a, 24, 6, 0)
     fk_fcvt_dh(mut a, 24, 24)
     a.vdup(24, 24)
@@ -131,15 +153,21 @@ fn rq5k_body(mut a Asm, tw int)
             a.ldr_q(27, 2, 16 * u)
             a.vop("fmul", 26, 27, 26)
             a.vop("fadd", 8 + u, 8 + u, 26)
-    for u in 0..nacc
-        a.str_q(8 + u, 8, 16 * u)
-    a.alu_rr("add", 6, 6, 9)
-    a.alu_ri("add", 8, 8, 8 * tw)
-    a.alu_ri("sub", 7, 7, 1)
-    a.cbnz(7, row)
-    a.alu_rr("add", 1, 1, 10)
-    a.alu_rr("add", 2, 2, 11)
-    a.alu_ri("add", 4, 4, 176)
-    a.alu_ri("sub", 3, 3, 1)
-    a.cbnz(3, sb)
-    a.ret()
+
+## The fold in singles (`sf`): `d` in v24 and `dmin` in v25 (all four lanes), the four tokens of `t` at once, the row's
+## singles in v8 up, `sx` singles at x2.
+fn rq5k_fold_s(mut a Asm, nq int)
+    fk_ldr_h(mut a, 24, 6, 0)
+    a.fcvt_sh(24, 24)
+    a.vdup4s_s0(24, 24)
+    fk_ldr_h(mut a, 25, 6, 2)
+    a.fcvt_sh(25, 25)
+    a.vdup4s_s0(25, 25)
+    for t in 0..nq
+        a.vscvtf4s(2, 16 + t)
+        a.vscvtf4s(3, 20 + t)
+        a.vfmul4s(3, 25, 3)
+        a.vfneg4s(3, 3)
+        a.vfmla4s(3, 24, 2)
+        a.ldr_q(27, 2, 16 * t)
+        a.vfmla4s(8 + t, 27, 3)
