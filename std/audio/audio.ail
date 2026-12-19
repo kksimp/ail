@@ -107,9 +107,6 @@ pub fn resample(c Clip, rate int) Clip
 fn u16le(b bytes, i int) int
     b[i].to_int() + b[i + 1].to_int() * 256
 
-fn u32le(b bytes, i int) int
-    u16le(b, i) + u16le(b, i + 2) * 65536
-
 fn put16(mut out List[u8], v int)
     out.push((v % 256).to_u8())
     out.push((v / 256 % 256).to_u8())
@@ -118,47 +115,67 @@ fn put32(mut out List[u8], v int)
     put16(mut out, v % 65536)
     put16(mut out, v / 65536)
 
-## A RIFF/WAVE file holding 16-bit PCM or 32-bit float samples as a clip
-## (std.audio.7). Chunks other than `fmt ` and `data` are skipped.
+## A WAV file as a clip (std.audio.7): integer PCM of 8 to 32 bits and float
+## of 32 or 64 bits, plain or WAVE_FORMAT_EXTENSIBLE. Chunks other than `fmt `
+## and `data` are skipped. Integers are divided by 2^(bits-1) (8-bit is
+## unsigned, centred on 128).
 pub fn decode_wav(b bytes) Clip ! AudioError
     if b.len() < 12 or not b[0..4].starts_with(b"RIFF") or not b[8..12].starts_with(b"WAVE")
         return AudioError(why: "not a WAV file")
     mut pos := 12
-    mut fmt := 0
+    mut tag := 0
     mut channels := 0
     mut rate := 0
     mut bits := 0
     mut have_fmt := false
     while pos + 8 <= b.len()
-        id := b[pos..pos + 4]
-        size := u32le(b, pos + 4)
+        size := b.u32_le(pos + 4)
         body := pos + 8
-        if id.starts_with(b"fmt ")
+        if b[pos..pos + 4].starts_with(b"fmt ")
             if size < 16 or body + 16 > b.len()
                 return AudioError(why: "short fmt chunk")
-            fmt = u16le(b, body)
-            channels = u16le(b, body + 2)
-            rate = u32le(b, body + 4)
-            bits = u16le(b, body + 14)
+            tag = b.u16_le(body)
+            channels = b.u16_le(body + 2)
+            rate = b.u32_le(body + 4)
+            bits = b.u16_le(body + 14)
+            if tag == 65534
+                if size < 40 or body + 26 > b.len()
+                    return AudioError(why: "short extensible fmt chunk")
+                tag = b.u16_le(body + 24)
             have_fmt = true
-        elif id.starts_with(b"data")
+        elif b[pos..pos + 4].starts_with(b"data")
             if not have_fmt
                 return AudioError(why: "data before fmt")
             end := if body + size > b.len() then b.len() else body + size
-            ok16 := fmt == 1 and bits == 16
-            okf32 := fmt == 3 and bits == 32
-            if channels < 1 or rate < 1 or not (ok16 or okf32)
-                return AudioError(why: "unsupported format {fmt}/{bits} bit")
+            ok_int := tag == 1 and (bits == 8 or bits == 16 or bits == 24 or bits == 32)
+            ok_float := tag == 3 and (bits == 32 or bits == 64)
+            if channels < 1 or rate < 1 or not (ok_int or ok_float)
+                return AudioError(why: "unsupported WAV format {tag}/{bits} bit")
+            w := bits / 8
+            count := (end - body) / w
             mut out := List[float]()
-            if ok16
-                mut i := body
-                while i + 2 <= end
-                    v := u16le(b, i)
-                    s := if v >= 32768 then v - 65536 else v
-                    out.push(s.to_float() / 32768.0)
-                    i += 2
+            if ok_float and bits == 32
+                for x in b.f32s_le(body, count)
+                    out.push(x.to_float())
+            elif ok_float
+                out = b.f64s_le(body, count)
+            elif bits == 8
+                for i in 0..count
+                    out.push((b[body + i].to_int() - 128).to_float() / 128.0)
+            elif bits == 16
+                for i in 0..count
+                    out.push(b.i16_le(body + i * 2).to_float() / 32768.0)
+            elif bits == 24
+                for i in 0..count
+                    at := body + i * 3
+                    v := b.u16_le(at) + b.i8(at + 2) * 65536
+                    out.push(v.to_float() / 8388608.0)
             else
-                return AudioError(why: "32-bit float WAV not supported yet")
+                for x in b.i32s_le(body, count)
+                    out.push(x.to_float() / 2147483648.0)
+            n := out.len() - out.len() % channels
+            if n < out.len()
+                out = out[0..n]
             return Clip(rate: rate, channels: channels, samples: out)
         pos = body + size + size % 2
     AudioError(why: "no data chunk")

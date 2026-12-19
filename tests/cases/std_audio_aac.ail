@@ -1,0 +1,27 @@
+## std.aac.1-4: a stereo tone with a click (so one block switches to short windows), coded at
+## 128 kbit/s. Prints counts and the rate bound rather than bytes: the encoder works in
+## floating point. ffmpeg decoded the units (in std.media.mp4) without errors when this was made.
+use std.audio.aac
+
+fn main()
+    mut xs := List[float]()
+    for i in 0..22050
+        t := i.to_float() / 44100.0
+        mut v := 0.3 * (6.283185307179586 * 440.0 * t).sin()
+        if i >= 11000 and i < 11040
+            v += 0.6
+        xs.push(v)
+        xs.push(v * 0.5)
+    mut e := aac.encoder(44100, 2, 128000)
+    mut units := e.encode(xs)
+    units.extend(e.flush())
+    mut total := 0
+    mut ok := true
+    for u in units
+        total += u.len() * 8
+        if u.len() * 8 > 6144 * 2
+            ok = false
+        if (u[0].to_int() >> 5) != 1
+            ok = false
+    print("{units.len()} units, delay {e.delay()}, each a CPE within the buffer: {ok}")
+    print("average under the rate: {total * 44100 / (units.len() * 1024) <= 128000}")
