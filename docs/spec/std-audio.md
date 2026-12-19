@@ -294,7 +294,30 @@ dilation). `out_len(nt)` is `(nt - 1) stride - 2 pad + k`; `run` and
 std.audio.31. Inside, output `o` is phase `(o + pad) % stride` of input row
 `(o + pad) / stride`, so the layer is `stride` plain convs of `ceil(k / stride)` taps.
 
+**std.audio.35** — `use std.audio.pitch`: `dio(x, channels, rate, f0_floor: 71.0,
+f0_ceil: 800.0, frame_ms: 5.0) Track` is WORLD's DIO pitch tracker with WORLD's defaults
+(two bands per octave, no downsampling, allowed range 0.1): the channels averaged, the DC
+removed and a 50 Hz low cut applied; in each band (boundaries `f0_floor * 2^(k/2)`) the
+signal low-passed by a Nuttall window, the intervals between its rising and falling
+zero crossings, peaks and dips interpolated to the frame times, their mean the band's
+candidate and their spread its score; per frame the best-scored candidate, then WORLD's
+four clean-up passes. `Track` holds `f0` (Hz, 0.0 where unvoiced) and `times` (s), one
+frame every `frame_ms`, `1000 * frames / rate / frame_ms + 1` of them. The results equal
+WORLD's to rounding. *(ADR XXXX)*
+
+**std.audio.36** — `stonemask(x, channels, rate, t Track) List[float]` refines each
+frame of `t` by WORLD's StoneMask: the instantaneous frequency of the first 2, then 6,
+harmonics in a Blackman window three periods long, weighted by their amplitudes; a frame
+whose F0 is at most 40 Hz or above `rate / 12` gives 0.0, and a correction of more than
+20% keeps the frame's F0 from `t`. *(ADR XXXX)*
+
 ## Rejected alternatives
+
+- **YIN alone for singing (std.audio.35)**: `yin` (std.audio.22) is the music app's quick
+  tracker; its auto-tune and voice tools use WORLD's DIO + StoneMask, whose voicing and
+  pitch differ from YIN's. A port of WORLD keeps those results identical.
+- **WORLD's Harvest**: more robust on breathy voices but about ten times slower; nothing
+  needs it yet.
 
 - Callbacks from the audio thread into AIL: break `ffi.decl.3` and risk GC pauses in real time.
 - Linking SDL, miniaudio or PortAudio: custom tooling by default (ADR 0009).
