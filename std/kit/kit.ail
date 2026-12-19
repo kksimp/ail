@@ -1,0 +1,555 @@
+## std.kit: a widget kit drawn on `std.app` canvases (spec std.kit.1-12, ADR 1637).
+## A screen draws into one `Canvas` per frame (its ops and its clickable
+## `Hit`s), keeps one `Ui` (palette, text widths, hover, press, slider drag,
+## the pop-up a picker opened) and passes every host event to `Ui.handle`,
+## which answers with the `Act`s the user did. The look follows macOS 14's
+## system controls in light and dark. The widgets are in std.kit.controls,
+## std.kit.panels, std.kit.list, std.kit.scroll, std.kit.menu, std.kit.sheet,
+## std.kit.drag and std.kit.icons; text fields and the text editor in
+## std.kit.field and std.kit.editor, over std.kit.text.
+use std.app
+
+## macOS's accent blue, the default tint of controls (`Ui.accent`).
+pub ACCENT := 0x007aff
+## A card's corner radius and inner padding (macOS 14 grouped content).
+pub CARD_RADIUS := 12.0
+pub CARD_PADDING := 14.0
+
+## Fonts, as CSS family lists (std.app.28): SF Pro on the Mac, like SwiftUI.
+pub SANS := "\"SF Pro Text\", system-ui, Inter, \"Segoe UI\", sans-serif"
+pub ROUNDED := "\"SF Pro Rounded\", \"SF Pro Text\", system-ui, sans-serif"
+pub MONO := "\"SF Mono\", Menlo, \"JetBrains Mono\", Consolas, monospace"
+
+## SwiftUI text styles on macOS, in points.
+pub BODY := 13.0
+pub HEADLINE := 13.0
+pub CALLOUT := 12.0
+pub CAPTION := 10.0
+pub CAPTION2 := 10.0
+pub TITLE := 22.0
+pub TITLE2 := 17.0
+pub TITLE3 := 15.0
+
+## The colors of one appearance.
+pub struct Palette
+    pub dark bool
+    pub window int
+    pub sidebar int
+    pub text int
+    pub secondary int
+    pub tertiary int
+    pub separator int
+    ## The card fill: `.quaternary` at 35% over the window.
+    pub card int
+    ## The card border: primary at 6%.
+    pub card_line int
+    pub blue int
+    pub orange int
+    pub purple int
+    pub teal int
+    pub gray int
+    pub pink int
+    pub mint int
+    pub red int
+    pub green int
+
+pub fn Palette.light() Palette
+    Palette(
+        dark: false,
+        window: 0xececec,
+        sidebar: 0xe3e3e3,
+        text: 0x1d1d1f,
+        secondary: 0x737373,
+        tertiary: 0xa6a6a6,
+        separator: 0xd4d4d4,
+        card: 0xe3e3e3,
+        card_line: 0xdedede,
+        blue: 0x007aff,
+        orange: 0xff9500,
+        purple: 0xaf52de,
+        teal: 0x30b0c7,
+        gray: 0x8e8e93,
+        pink: 0xff2d55,
+        mint: 0x00c7be,
+        red: 0xff3b30,
+        green: 0x28cd41,
+    )
+
+pub fn Palette.dark() Palette
+    Palette(
+        dark: true,
+        window: 0x1e1e1e,
+        sidebar: 0x262626,
+        text: 0xf5f5f7,
+        secondary: 0x9a9a9a,
+        tertiary: 0x6b6b6b,
+        separator: 0x3a3a3a,
+        card: 0x2a2a2a,
+        card_line: 0x2e2e2e,
+        blue: 0x0a84ff,
+        orange: 0xff9f0a,
+        purple: 0xbf5af2,
+        teal: 0x40c8e0,
+        gray: 0x98989d,
+        pink: 0xff375f,
+        mint: 0x63e6e2,
+        red: 0xff453a,
+        green: 0x32d74b,
+    )
+
+## The palette for std.app's `appearance` event text ("dark" or "light").
+pub fn Palette.for_appearance(name str) Palette
+    if name == "dark" then Palette.dark() else Palette.light()
+
+## `c` over `bg` at `alpha` (0..1): SwiftUI's `.opacity` on a solid background.
+pub fn blend(c int, bg int, alpha float) int
+    mut out := 0
+    for shift in [16, 8, 0]
+        a := ((c >> shift) & 0xff).to_float()
+        b := ((bg >> shift) & 0xff).to_float()
+        v := (b + (a - b) * alpha).round().to_int()
+        out = out | (v << shift)
+    out
+
+## The size of a control, as SwiftUI's `.controlSize`.
+pub enum ControlSize
+    Mini
+    Small
+    Regular
+    Large
+
+## What the user did to a widget.
+pub enum Act
+    ## A button, link or row was clicked.
+    Press(id str)
+    ## A checkbox or switch was flipped to `on`.
+    Toggle(id str, on bool)
+    ## A slider moved to `v`; `done` on the release.
+    Value(id str, v float, done bool)
+    ## A stepper's up (+1) or down (-1) arrow.
+    Step(id str, by int)
+    ## A segmented control's segment or a pop-up's choice, by index.
+    Pick(id str, index int)
+
+## A rectangle in canvas points.
+pub struct Rect
+    pub x float
+    pub y float
+    pub w float
+    pub h float
+
+pub fn Rect.right(self) float
+    self.x + self.w
+
+pub fn Rect.bottom(self) float
+    self.y + self.h
+
+pub struct Ui
+    pub p Palette
+    ## The tint of controls: `ACCENT` unless the app sets its own (SwiftUI `.tint`).
+    pub accent int = 0x007aff
+    ## Advance widths the host measured, by `text_key`.
+    pub widths Map[str, float] = {}
+    ## The host's `sans` line height at 13 points (std.app.34).
+    pub sans_line float = 16.0
+    ## The hit under the pointer and the one pressed, as `hit_key`s.
+    pub hover str = ""
+    pub pressed str = ""
+    ## The slider being dragged.
+    pub drag Hit? = none
+    ## The pop-up menu a picker opened, until the host answers.
+    pub popup app.Popup? = none
+    ## Whether the host sends `down` and `up` (std.app.27); until it does,
+    ## a `click` fires the hit.
+    pub downs bool = false
+
+pub fn Ui.new(dark bool) Ui
+    Ui(p: if dark then Palette.dark() else Palette.light())
+
+## The key of one hit: its id, part and value (segments share an id).
+pub fn hit_key(h Hit) str
+    "{h.id}/{h.part}/{h.v}"
+
+pub fn Ui.is_hover(self, id str, part str, v float) bool
+    self.hover == "{id}/{part}/{v}"
+
+pub fn Ui.is_pressed(self, id str, part str, v float) bool
+    self.pressed == "{id}/{part}/{v}" and self.hover == self.pressed
+
+# Text.
+
+## SwiftUI's line height for a size of the system font: 16 at 13 points, 15 at 12, 13 at 10
+## (the host's `sans_line` when it says), in proportion otherwise.
+pub fn Ui.line(self, size float) float
+    (self.sans_line * size / 13.0).ceil()
+
+## The top of a line of text of `size` centred in a row of height `h` at `y`
+## (std.app.34).
+pub fn Ui.text_top(self, y float, h float, size float) float
+    y + (h - self.sans_line * size / 13.0) / 2.0
+
+pub fn text_key(text str, size float, weight int) str
+    "{size}|{weight}|{text}"
+
+## The width of `text` in the system font: measured, or estimated and its key
+## put in the frame's `miss` list for the host to measure (std.app.13).
+pub fn Ui.text_w(self, mut c Canvas, text str, size float, weight int) float
+    k := text_key(text, size, weight)
+    if w := self.widths.get(k)
+        return w
+    if not c.miss.contains(k)
+        c.miss.push(k)
+    factor := if weight >= 600 then 0.58 else 0.55
+    text.chars().len().to_float() * size * factor
+
+## What the frame needs measured: `measures()` of a screen's `App`.
+pub fn Ui.measures(self, c Canvas) List[app.Measure]
+    mut out := List[app.Measure]()
+    for k in c.miss
+        if self.widths.contains(k)
+            continue
+        parts := k.split("|", 3)
+        out.push(app.Measure(
+            text: parts[2],
+            font: SANS,
+            size: parts[0].to_float() else 13.0,
+            bold: false,
+            italic: false,
+            weight: parts[1].to_int() else 400,
+        ))
+    out
+
+## Keep the host's widths: `measured()` of a screen's `App`.
+pub fn Ui.measured(mut self, runs List[app.Measure], ws List[float])
+    for i in 0..runs.len().min(ws.len())
+        r := runs[i]
+        self.widths[text_key(r.text, r.size, r.weight)] = ws[i]
+
+## The system font in a size and CSS weight.
+pub fn Ui.text(self, mut c Canvas, x float, y float, t str, size float, fg int, weight int)
+    c.label(x, y, t, SANS, size, fg, weight)
+
+# Events.
+
+## Pass an event; get what the user did to a widget. `hits` are the frame's.
+pub fn Ui.handle(mut self, ev app.Event, hits List[Hit]) List[Act]
+    mut out := List[Act]()
+    match ev.kind
+        Start | Resize =>
+            if ev.sans_line > 0.0
+                self.sans_line = ev.sans_line
+        Appearance =>
+            dark := ev.text == "dark"
+            if dark != self.p.dark
+                self.p = Palette.for_appearance(ev.text)
+        Move =>
+            h := top_hit(hits, ev.x, ev.y)
+            self.hover = if hk := h then hit_key(hk) else ""
+            if d := self.drag
+                out.push(Act.Value(id: d.id, v: slider_value(d, ev.x), done: false))
+        Leave =>
+            if self.drag == none
+                self.hover = ""
+        Down =>
+            self.downs = true
+            if ev.text == "left"
+                if h := top_hit(hits, ev.x, ev.y)
+                    self.hover = hit_key(h)
+                    self.pressed = hit_key(h)
+                    if h.part == "slider"
+                        self.drag = h
+                        out.push(Act.Value(id: h.id, v: slider_value(h, ev.x), done: false))
+        Up =>
+            if d := self.drag
+                out.push(Act.Value(id: d.id, v: slider_value(d, ev.x), done: true))
+                self.drag = none
+            elif h := top_hit(hits, ev.x, ev.y)
+                if hit_key(h) == self.pressed
+                    self.fire(h, mut out)
+            self.pressed = ""
+        Click =>
+            if not self.downs and ev.text == "left"
+                if h := top_hit(hits, ev.x, ev.y)
+                    if h.part == "slider"
+                        out.push(Act.Value(id: h.id, v: slider_value(h, ev.x), done: true))
+                    else
+                        self.fire(h, mut out)
+        Popup =>
+            if p := self.popup
+                if p.id == ev.id
+                    self.popup = none
+                    for i in 0..p.items.len()
+                        if p.items[i] == ev.text
+                            out.push(Act.Pick(id: ev.id, index: i))
+                            break
+        _ =>
+            return out
+    out
+
+fn Ui.fire(mut self, h Hit, mut out List[Act])
+    match h.part
+        "toggle" => out.push(Act.Toggle(id: h.id, on: h.v == 0.0))
+        "inc" => out.push(Act.Step(id: h.id, by: 1))
+        "dec" => out.push(Act.Step(id: h.id, by: -1))
+        "seg" => out.push(Act.Pick(id: h.id, index: h.v.to_int()))
+        "popup" => self.popup = popup_of(h.id, h.x, h.y + h.h, h.items)
+        _ => out.push(Act.Press(id: h.id))
+
+fn top_hit(hits List[Hit], x float, y float) Hit?
+    mut i := hits.len() - 1
+    while i >= 0
+        if hits[i].has(x, y)
+            return hits[i]
+        i -= 1
+    none
+
+## A slider hit's value at `x`: its knob (diameter `v`) travels the hit's
+## width less one knob; `step` above 0 rounds to steps from `lo`.
+pub fn slider_value(h Hit, x float) float
+    travel := (h.w - h.v).max(1.0)
+    f := ((x - h.x - h.v / 2.0) / travel).max(0.0).min(1.0)
+    mut v := h.lo + (h.hi - h.lo) * f
+    if h.step > 0.0
+        v = h.lo + ((v - h.lo) / h.step).round() * h.step
+    v.max(h.lo.min(h.hi)).min(h.hi.max(h.lo))
+
+## A clickable region and the action id it fires. `part` names the piece of a
+## widget that was hit ("inc", "seg", "knob"); `v`, `lo`, `hi` and `step`
+## carry what the widget needs to answer the hit (a toggle's state, a
+## segment's index, a slider's range).
+pub struct Hit
+    pub id str
+    pub x float
+    pub y float
+    pub w float
+    pub h float
+    pub part str = ""
+    pub v float = 0.0
+    pub lo float = 0.0
+    pub hi float = 0.0
+    pub step float = 0.0
+    ## A pop-up's choices, shown in the host's menu when the hit fires.
+    pub items List[str] = []
+
+pub fn Hit.has(self, px float, py float) bool
+    px >= self.x and px < self.x + self.w and py >= self.y and py < self.y + self.h
+
+## Ops and hits of one frame, built in order (later is on top). `miss` holds
+## the text-width keys the frame estimated (style.ail), for the host to measure.
+pub struct Canvas
+    pub ops List[app.Op]
+    pub hits List[Hit]
+    pub miss List[str] = []
+
+pub fn Canvas.new() Canvas
+    Canvas(ops: [], hits: [])
+
+pub fn Canvas.fill(mut self, x float, y float, w float, h float, color int)
+    self.ops.push(app.Op.Fill(x: x, y: y, w: w, h: h, color: color))
+
+## A filled rounded rectangle (r = h / 2 is a capsule).
+pub fn Canvas.round(mut self, x float, y float, w float, h float, r float, color int)
+    self.ops.push(app.Op.Round(x: x, y: y, w: w, h: h, r: r, color: color, alpha: 1.0, stroke: 0.0))
+
+## A rounded rectangle at opacity `alpha` (0..1) over what is drawn.
+pub fn Canvas.round_a(mut self, x float, y float, w float, h float, r float, color int, alpha float)
+    self.ops.push(app.Op.Round(
+        x: x,
+        y: y,
+        w: w,
+        h: h,
+        r: r,
+        color: color,
+        alpha: alpha,
+        stroke: 0.0,
+    ))
+
+## A one-point border inside the rectangle (SwiftUI's strokeBorder).
+pub fn Canvas.outline(mut self, x float, y float, w float, h float, r float, color int)
+    self.outline_a(x, y, w, h, r, color, 1.0, 1.0)
+
+## A border of `width` points inside the rectangle, at opacity `alpha`.
+pub fn Canvas.outline_a(
+    mut self,
+    x float,
+    y float,
+    w float,
+    h float,
+    r float,
+    color int,
+    alpha float,
+    width float,
+)
+    half := width / 2.0
+    self.ops.push(app.Op.Round(
+        x: x + half,
+        y: y + half,
+        w: w - width,
+        h: h - width,
+        r: (r - half).max(0.0),
+        color: color,
+        alpha: alpha,
+        stroke: width,
+    ))
+
+## Text with its top-left at (x, y), in a family list, size and CSS weight.
+pub fn Canvas.label(mut self, x float, y float, t str, font str, size float, fg int, weight int)
+    self.ops.push(app.Op.StrStyled(
+        x: x,
+        y: y,
+        text: t,
+        font: font,
+        size: size,
+        fg: fg,
+        italic: false,
+        underline: false,
+        spacing: 0.0,
+        weight: weight,
+        variations: "",
+    ))
+
+## As `label`, underlined: text an input method is still composing.
+pub fn Canvas.label_u(mut self, x float, y float, t str, font str, size float, fg int, weight int)
+    self.ops.push(app.Op.StrStyled(
+        x: x,
+        y: y,
+        text: t,
+        font: font,
+        size: size,
+        fg: fg,
+        italic: false,
+        underline: true,
+        spacing: 0.0,
+        weight: weight,
+        variations: "",
+    ))
+
+## The pointer's shape over a rectangle (std.app.41): a CSS cursor name such
+## as `text` (the I-beam), `pointer`, `col-resize` or `ew-resize`.
+pub fn Canvas.cursor(mut self, x float, y float, w float, h float, shape str)
+    self.ops.push(app.Op.Cursor(x: x, y: y, w: w, h: h, shape: shape))
+
+## A tooltip over a rectangle (std.app.42), SwiftUI's `.help`.
+pub fn Canvas.tip(mut self, x float, y float, w float, h float, text str)
+    self.ops.push(app.Op.Tip(x: x, y: y, w: w, h: h, text: text))
+
+## Where the text caret is (std.app.44): makes the canvas a text field, so
+## keys go through the platform's input methods and their windows open here.
+pub fn Canvas.caret(mut self, x float, y float, h float)
+    self.ops.push(app.Op.Caret(x: x, y: y, h: h))
+
+## An open polyline with round caps and joins.
+pub fn Canvas.line(mut self, pts List[float], color int, width float)
+    self.ops.push(app.Op.Line(points: pts, color: color, width: width))
+
+pub fn Canvas.poly(mut self, pts List[float], color int)
+    self.ops.push(app.Op.Poly(points: pts, color: color, alpha: 1.0))
+
+pub fn Canvas.poly_a(mut self, pts List[float], color int, alpha float)
+    self.ops.push(app.Op.Poly(points: pts, color: color, alpha: alpha))
+
+pub fn Canvas.clip(mut self, x float, y float, w float, h float)
+    self.ops.push(app.Op.Clip(x: x, y: y, w: w, h: h))
+
+## A clip with rounded corners: the same radius at all four.
+pub fn Canvas.clip_round(mut self, x float, y float, w float, h float, r float)
+    self.ops.push(app.Op.ClipRound(x: x, y: y, w: w, h: h, tl: r, tr: r, br: r, bl: r))
+
+pub fn Canvas.unclip(mut self)
+    self.ops.push(app.Op.Unclip)
+
+pub fn Canvas.hit(mut self, id str, x float, y float, w float, h float)
+    self.hits.push(Hit(id: id, x: x, y: y, w: w, h: h))
+
+## The topmost region at a point, if any.
+pub fn Canvas.hit_at(self, x float, y float) Hit?
+    mut i := self.hits.len() - 1
+    while i >= 0
+        if self.hits[i].has(x, y)
+            return self.hits[i]
+        i -= 1
+    none
+
+## The id of the topmost region at a point, or "".
+pub fn Canvas.at(self, x float, y float) str
+    if h := self.hit_at(x, y)
+        return h.id
+    ""
+
+## A hit for a region of scrolled content, cut to the viewport (clips don't
+## cut hits); nothing when it is out of view.
+pub fn Canvas.hit_in(
+    mut self,
+    id str,
+    x float,
+    y float,
+    w float,
+    h float,
+    vx float,
+    vy float,
+    vw float,
+    vh float,
+)
+    x0 := x.max(vx)
+    y0 := y.max(vy)
+    x1 := (x + w).min(vx + vw)
+    y1 := (y + h).min(vy + vh)
+    if x1 > x0 and y1 > y0
+        self.hit(id, x0, y0, x1 - x0, y1 - y0)
+
+## The rectangle of the region `id` in a frame, to pass to `Field.handle`.
+pub fn Canvas.rect_of(self, id str) Rect?
+    for h in self.hits
+        if h.id == id
+            return Rect(x: h.x, y: h.y, w: h.w, h: h.h)
+    none
+
+## A menu of plain caption strings, as the kit's pickers and older screens
+## build them: "-" is a divider, "✓ " before a caption checks it and leading
+## spaces are dropped. Each item's id is its caption string as given, so the
+## host answers with the same text `items` holds.
+pub fn popup_of(canvas str, x float, y float, captions List[str]) app.Popup
+    mut entries := List[app.MenuEntry]()
+    for s in captions
+        if s == "-"
+            entries.push(app.menu_separator())
+            continue
+        mut e := app.menu_item(s, s.trim())
+        if rest := s.strip_prefix("✓ ")
+            e.label = rest.trim()
+            e.checked = true
+        entries.push(e)
+    app.Popup(id: canvas, x: x, y: y, items: captions, entries: entries)
+
+## SwiftUI's `.easeOut` timing curve, cubic-bezier(0, 0, 0.58, 1), at `t` in 0..1.
+pub fn ease_out(t float) float
+    bezier(t, 0.0, 0.0, 0.58, 1.0)
+
+## SwiftUI's `.easeInOut`, cubic-bezier(0.42, 0, 0.58, 1).
+pub fn ease_in_out(t float) float
+    bezier(t, 0.42, 0.0, 0.58, 1.0)
+
+## The CSS cubic-bezier(x1, y1, x2, y2) curve's y where its x is `t`.
+pub fn bezier(t float, x1 float, y1 float, x2 float, y2 float) float
+    if t <= 0.0
+        return 0.0
+    if t >= 1.0
+        return 1.0
+    # Bisect for the curve parameter whose x is `t` (x is monotonic on 0..1).
+    mut lo := 0.0
+    mut hi := 1.0
+    mut s := t
+    for _ in 0..30
+        x := cubic(s, x1, x2)
+        if (x - t).abs() < 0.00001
+            break
+        if x < t
+            lo = s
+        else
+            hi = s
+        s = (lo + hi) / 2.0
+    cubic(s, y1, y2)
+
+fn cubic(s float, p1 float, p2 float) float
+    u := 1.0 - s
+    3.0 * u * u * s * p1 + 3.0 * u * s * s * p2 + s * s * s

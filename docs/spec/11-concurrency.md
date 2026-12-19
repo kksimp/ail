@@ -1174,7 +1174,24 @@ fn main() ! Trapped
     print(h.wait()?)         # 2997
 ```
 
-**conc.par.29** — *(experimental)* `task.hold(true)` called on the main thread keeps the workers of the
+
+**conc.par.29** — *(experimental)* `task.whole_rounds(n int) int` is the iteration count nearest `n` that a
+`par for` on all `task.threads()` workers splits (`conc.par.17`: at most four chunks a worker, each of
+`ceil(n / chunks)` iterations) into chunks of one size, as many as a multiple of the workers, so no worker idles while
+the last round runs. At each distance the larger count is tried first. It is `n` when `n` is no more than the workers or
+the pool has one thread. A program that cuts work into tasks of its own choosing (rows of a matrix product, say) asks it
+for the count; the result depends on `task.threads()`, so a program whose output depends on it is not deterministic
+across machines (`conc.par.1` holds only for results that do not). *(ADR 1650, provisional)*
+
+```ail rules=conc.par.29
+fn main()
+    task.set_threads(4)
+    print(task.whole_rounds(18))   # 16: four rounds of one iteration a worker
+    print(task.whole_rounds(11))   # 12
+    print(task.whole_rounds(3))    # 3: fewer than the workers
+```
+
+**conc.par.30** — *(experimental)* `task.hold(true)` called on the main thread keeps the workers of the
 default pool with that thread's parallel regions until `task.hold(false)`. A region started meanwhile is not
 queued: its chunks (four per thread, `conc.par.17`'s split) are shared out in fixed blocks, the first to the main
 thread and the next to each held worker in turn, so a worker runs the same part of a loop each time; a thread
@@ -1187,7 +1204,7 @@ with one thread, under `--deterministic`, and with `AIL_HOLD=0` in the environme
 iteration in order) and effects are those of `conc.par.1`. `task.hold` has the `io` effect.
 *(ADR 1606)*
 
-```ail rules=conc.par.29
+```ail rules=conc.par.30
 fn main()
     mut out := [0 for _ in 0..64]
     task.hold(true)

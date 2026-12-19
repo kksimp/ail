@@ -4,7 +4,7 @@
 - **Date:** 2026-12-18
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** Concurrency runtime
-- **Spec rules:** conc.par.29
+- **Spec rules:** conc.par.30
 
 ## Context
 
@@ -23,7 +23,7 @@ arithmetic on this box scales 3.4-3.7x.
 ## Decision
 
 `task.hold(true)`, called on the main thread, keeps the default pool's workers with that thread's regions
-until `task.hold(false)` (conc.par.29). A region started meanwhile is not queued: its chunks (four a
+until `task.hold(false)` (conc.par.30). A region started meanwhile is not queued: its chunks (four a
 thread) go out in fixed blocks, the first to the main thread and block `k + 1` to worker `k`, so worker `k`
 runs the same rows every token; a thread that ends its block takes the chunks no thread has started (a
 claim word per chunk), the main thread in order, so a trap is still reported as the first in order. No

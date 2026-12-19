@@ -99,7 +99,7 @@ P_JOINED := 848
 P_STEP := 856
 # Windows: the table of where the pool's threads run (`win_pin_table`, win_pin.ail), 0 for none.
 P_WPIN := 864
-# `task.hold(true)` (conc.par.29): 1 while the main thread holds the pool's workers, else 0; the word
+# `task.hold(true)` (conc.par.30): 1 while the main thread holds the pool's workers, else 0; the word
 # the held workers watch (it changes when a held region starts and when the hold ends); the region
 # they take part in now (0 when none); and how many of them sleep on that word.
 P_HOLD := 872
@@ -417,6 +417,15 @@ fn kids_prune(rec int) int
         atomic_store(last + T_SIB, 0)
     kept
 
+## A task taken off the run queue lets go of the one queued after it. Its `T_NEXT`
+## would keep that task alive, and that one the next, so a task that stays alive
+## (parked on a socket, or a long one) kept every task queued after it, all
+## finished, until it was queued again (mem.gc.1).
+fn queue_unlink(rec int, next int)
+    if next != 0
+        task_wb(rec + T_NEXT)
+        store64(rec + T_NEXT, 0)
+
 ## Queue the task and make sure a worker will take it: wake an idle one, or
 ## start one while fewer than the target are running.
 fn task_start(rec int)
@@ -626,6 +635,7 @@ fn worker_main(idx int)
         if rec != 0 and running <= limit and (wact > 0 or not is_e)
             next := load64(rec + T_NEXT)
             store64(p + P_HEAD, next)
+            queue_unlink(rec, next)
             store64(p + P_QLEN, load64(p + P_QLEN) - 1)
             if next == 0
                 store64(p + P_TAIL, 0)
@@ -642,7 +652,7 @@ fn worker_main(idx int)
                 continue
             task_ran(p, idx, rec)
         elif rec == 0 and hold_ok(p, idx)
-            # The main thread holds the workers (conc.par.29): wait for its regions on `P_HGEN`.
+            # The main thread holds the workers (conc.par.30): wait for its regions on `P_HGEN`.
             unlock(p + P_LOCK)
             hold_spin(p, idx)
             spun = false
@@ -1493,7 +1503,7 @@ fn g_join(grp int) int
 fn g_held(grp int) int
     grp + 48 + 8 * load64(grp)
 
-## A held region (conc.par.29): the threads its chunks are shared out to, the main thread and the
+## A held region (conc.par.30): the threads its chunks are shared out to, the main thread and the
 ## held workers; 0 for any other region.
 fn g_hw(grp int) int
     grp + 104 + 8 * load64(grp)
@@ -1625,7 +1635,7 @@ fn par_join(p int, idx int, grp int) bool
     atomic_add(global(TASKS_LIVE), -1)
     true
 
-## `task.hold(on)` (conc.par.29): from `true` to `false` the workers of the default pool stay with the
+## `task.hold(on)` (conc.par.30): from `true` to `false` the workers of the default pool stay with the
 ## main thread's parallel regions. Each region's chunks are shared out in fixed blocks, the first to the
 ## main thread and block `k + 1` to worker `k`, so a worker runs the same part of a loop every time;
 ## a thread that ends its block takes the chunks no one has started. Between regions a held worker
@@ -1675,7 +1685,7 @@ fn hold_ok(p int, idx int) bool
         and load64(p + P_EMASK).shr(idx).bit_and(1) == 0
         and load64(p + P_SMASK).shr(idx).bit_and(1) == 0
 
-## A held region (conc.par.29): four chunks a thread of the hold, no runner, no queue, no lock; the
+## A held region (conc.par.30): four chunks a thread of the hold, no runner, no queue, no lock; the
 ## held workers see it on `P_HGEN`, and the sleeping ones are woken.
 fn hold_start(p int, id int, env int, lo int, hi int) int
     n := hi - lo
@@ -2145,6 +2155,7 @@ fn spare_main(idx int)
         if rec != 0
             next := load64(rec + T_NEXT)
             store64(p + P_SHEAD, next)
+            queue_unlink(rec, next)
             if next == 0
                 store64(p + P_STAIL, 0)
             unlock(p + P_LOCK)

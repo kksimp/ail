@@ -1,0 +1,92 @@
+## std.gpu.66: the diffusion transformer kernels against the same arithmetic on the CPU (to f32 rounding). Prints
+## `gpu dit ok` on every host: where the MSL kernels don't run (std.gpu.61) it stops there.
+use std.gpu
+use std.gpu.dit
+
+fn near(a List[float], b List[float], what str)
+    near_tol(a, b, what, 0.0001)
+
+fn near_tol(a List[float], b List[float], what str, tol float)
+    assert(a.len() == b.len(), "{what}: {a.len()} numbers against {b.len()}")
+    for i in 0..a.len()
+        assert((a[i] - b[i]).abs() <= tol * (1.0 + b[i].abs()), "{what} at {i}: {a[i]} against {b[i]}")
+
+fn buf(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
+    b := dev.buffer(4 * xs.len())?
+    b.write_f32(xs)
+    b
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu dit ok")
+        return
+    if not dev.msl()
+        print("gpu dit ok")
+        return
+    k := dit.open(dev)?
+    nt := 3
+    c := 16
+    x := [((i * 37) % 23).to_float() / 7.0 - 1.5 for i in 0..nt * c]
+    md := [((i * 11) % 13).to_float() / 20.0 - 0.3 for i in 0..3 * c]
+    bx := buf(dev, x)?
+    bm := buf(dev, md)?
+    bo := buf(dev, [0.0 for _i in 0..nt * c])?
+    # layer norm with modulation: scale chunk 1, shift chunk 0
+    dev.run_all([k.ln_mod(bx, bm, bo, c, 0.000001, c, 0, nt, [])])?
+    mut want := List[float]()
+    for t in 0..nt
+        row := x[t * c..(t + 1) * c]
+        m := row.sum() / c.to_float()
+        v := [(e - m) * (e - m) for e in row].sum() / c.to_float()
+        r := 1.0 / (v + 0.000001).sqrt()
+        for i in 0..c
+            want.push((row[i] - m) * r * (1.0 + md[c + i]) + md[i])
+    near(bo.read_f32(nt * c), want, "ln_mod")
+    # two heads of 8 from column 0 of rows of 16, tables of 4 pairs a position, positions from 1
+    nh := 2
+    hd := 8
+    w := [0.5 + i.to_float() / 8.0 for i in 0..hd]
+    cs := [(p.to_float() * 0.3 + q.to_float()).cos() for p in 0..nt + 1 for q in 0..4]
+    sn := [(p.to_float() * 0.3 + q.to_float()).sin() for p in 0..nt + 1 for q in 0..4]
+    bq := buf(dev, [0.0 for _i in 0..nt * nh * hd])?
+    dev.run_all([k.norm_rope(bx, buf(dev, w)?, buf(dev, cs)?, buf(dev, sn)?, bq, c, 0, nh, hd, 0.00001, 1, nt, [])])?
+    mut wq := List[float]()
+    for t in 0..nt
+        for h in 0..nh
+            hv := x[t * c + h * hd..t * c + h * hd + hd]
+            r := 1.0 / ([e * e for e in hv].sum() / hd.to_float() + 0.00001).sqrt()
+            for p in 0..4
+                x0 := hv[2 * p] * r * w[2 * p]
+                x1 := hv[2 * p + 1] * r * w[2 * p + 1]
+                co := cs[(1 + t) * 4 + p]
+                si := sn[(1 + t) * 4 + p]
+                wq.push(x0 * co - x1 * si)
+                wq.push(x1 * co + x0 * si)
+    near(bq.read_f32(nt * nh * hd), wq, "norm_rope")
+    # SwiGLU of columns 4..12 (halves of 4) into columns 2..6 of rows of 8
+    bs := buf(dev, [0.0 for _i in 0..nt * 8])?
+    dev.run_all([k.swiglu(bx, bs, c, 4, 4, 8, 2, nt)])?
+    mut ws := List[float]()
+    for t in 0..nt
+        for i in 0..8
+            if i >= 2 and i < 6
+                a := x[t * c + 4 + i - 2]
+                ws.push(a / (1.0 + (-a).exp()) * x[t * c + 8 + i - 2])
+            else
+                ws.push(0.0)
+    near(bs.read_f32(nt * 8), ws, "swiglu")
+    # columns 3..8 into columns 1..6 of rows of 8, then the gated residual with chunk 2 of md
+    dev.run_all([k.cols(bx, bs, c, 3, 5, 8, 1, nt)])?
+    got := bs.read_f32(nt * 8)
+    for t in 0..nt
+        for i in 0..5
+            ws[t * 8 + 1 + i] = x[t * c + 3 + i]
+    near(got, ws, "cols")
+    dev.run_all([k.add_gated(bx, bo, bm, c, 2 * c, nt, [])])?
+    near(bx.read_f32(nt * c), [x[i] + md[2 * c + i % c] * want[i] for i in 0..nt * c], "add_gated")
+    # halves: columns 0..4 of each row, read back through the bytes
+    bh := dev.buffer(2 * nt * 4)?
+    dev.run_all([k.half(bq, bh, nh * hd, 0, 4, nt)])?
+    hb := bh.take(2 * nt * 4)
+    near_tol([hb.f16_le(2 * i) for i in 0..nt * 4], [wq[t * nh * hd + i] for t in 0..nt for i in 0..4], "half", 0.001)
+    print("gpu dit ok")

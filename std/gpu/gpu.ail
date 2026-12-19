@@ -632,6 +632,8 @@ pub fn Device.run_chunks_with(self, chunks List[List[Job]], opts int) ! GpuError
 pub struct Prepared
     cmds List[int]
     cbuf int
+    ## CUDA: 1 while launched kernels may still run (`submit_chunks`), waited by `wait_prepared`.
+    cu int = 0
 
 ## Encodes `chunks` (as `run_chunks_with`, one command buffer a chunk, the encoding `opts`) and returns them not committed.
 pub fn Device.prepare(self, chunks List[List[Job]], opts int) Prepared ! GpuError
@@ -647,9 +649,16 @@ pub fn Device.prepare(self, chunks List[List[Job]], opts int) Prepared ! GpuErro
     Prepared(cmds: cmds, cbuf: consts.0)
 
 ## `run_chunks_with` without the wait (std.gpu.50): each chunk is committed as soon as it is encoded, and the call returns
-## once the last is committed; `Device.wait_prepared` waits for them. Metal only.
+## once the last is committed; `Device.wait_prepared` waits for them. On CUDA the jobs are launched and the call returns
+## without waiting; on Vulkan it waits (the returned `Prepared` has nothing left to wait for). Until `wait_prepared`, the
+## program writes no buffer the jobs read and runs nothing else on the device.
 pub fn Device.submit_chunks(self, chunks List[List[Job]], opts int) Prepared ! GpuError
-    assert(self.vk == 0 and self.cu == 0, "std.gpu.50: submitted command buffers are Metal only")
+    if self.cu != 0
+        self.cu_run_with(chunks.flatten(), false)?
+        return Prepared(cmds: [], cbuf: 0, cu: 1)
+    if self.vk != 0
+        self.vk_run(chunks.flatten())?
+        return Prepared(cmds: [], cbuf: 0)
     consts := self.const_slots(chunks)
     if consts.0 == 0
         return GpuError(why: "std.gpu.7: cannot make the buffer of the constants")
@@ -669,8 +678,17 @@ pub fn Device.commit_prepared(self, p Prepared)
             msg0(cmd, "commit")
 
 ## Waits for the command buffers of `p` (with `ENC_SPIN` in `opts`, the last by reading its status), releases its constants
-## and reports the first failure.
+## and reports the first failure. On CUDA it waits for the kernels `submit_chunks` launched; on Vulkan there is nothing to
+## wait for.
 pub fn Device.wait_prepared(self, p Prepared, opts int) ! GpuError
+    if self.cu != 0
+        if p.cu != 0
+            unsafe
+                cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
+                cu_check(cuCtxSynchronize(), "the kernels")?
+        return
+    if self.vk != 0
+        return
     unsafe
         s_status := sel("status")
         for i in 0..p.cmds.len()
@@ -688,7 +706,7 @@ pub fn Device.wait_prepared(self, p Prepared, opts int) ! GpuError
 ## `GPUStartTime` (std.gpu.50), so a caller that splits work between the CPU and the GPU sees the GPU's own finish; 0 when
 ## the device reports no times.
 pub fn Device.prepared_ns(self, p Prepared) int
-    if p.cmds.len() == 0
+    if p.cmds.len() == 0 or self.cu != 0 or self.vk != 0
         return 0
     unsafe
         gs := kvc_seconds(p.cmds[0], "GPUStartTime")
@@ -5455,7 +5473,7 @@ fn cu_shape(live List[Job], arena int) List[int]
 ## Windows, which left the device idle: kksimp/ail#2166). False when the run is not replayed: a job outside std.gpu.61,
 ## a new shape (remembered for the next run), `AIL_CUDA_GRAPH=0`, or a capture the driver refused (graphs are then off
 ## for the device).
-fn Device.cu_replay(self, live List[Job], arena int) bool ! GpuError
+fn Device.cu_replay(self, live List[Job], arena int, wait bool) bool ! GpuError
     if self.libs.cu_graph_off or (env.get("AIL_CUDA_GRAPH") else "") == "0"
         return false
     for j in live
@@ -5520,7 +5538,8 @@ fn Device.cu_replay(self, live List[Job], arena int) bool ! GpuError
             cu_check(cuStreamWaitEvent(stream, self.libs.cu_ev, 0), "cuStreamWaitEvent")?
         mem.free(cell)
         cu_check(cuGraphLaunch(self.libs.cu_exec, stream), "cuGraphLaunch")?
-        cu_check(cuStreamSynchronize(stream), "the kernels")?
+        if wait
+            cu_check(cuStreamSynchronize(stream), "the kernels")?
     true
 
 ## Frees the graph of the last run's shape, if any (std.gpu.58).
@@ -5653,6 +5672,10 @@ fn cu_msl_args(blk int, j Job)
             word.write(keep.bit_or(j.consts[k].bit_and(4294967295).shl(sh)))
 
 fn Device.cu_run(self, jobs List[Job]) ! GpuError
+    self.cu_run_with(jobs, true)?
+
+## `cu_run`, returning once the kernels are launched when `wait` is false (`submit_chunks`); timing runs always wait.
+fn Device.cu_run_with(self, jobs List[Job], wait bool) ! GpuError
     mut live := List[Job]()
     for j in jobs
         if j.n > 0
@@ -5687,7 +5710,7 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
             r := cuMemcpyHtoD_v2(arena, host, arena_bytes)
             if r != 0
                 return GpuError(why: "std.gpu.58: cuMemcpyHtoD_v2 failed (CUresult {r})")
-        if timing == 0 and self.cu_replay(live, arena)?
+        if timing == 0 and self.cu_replay(live, arena, wait)?
             return
         if timing > 0
             evs.push(cu_event())
@@ -5737,6 +5760,8 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
         if timing > 0
             evs.push(cu_event())
         t1 := time.mono_ns()
+        if not wait and timing == 0
+            return
         cu_check(cuCtxSynchronize(), "the kernels")?
         if timing > 0
             t2 := time.mono_ns()

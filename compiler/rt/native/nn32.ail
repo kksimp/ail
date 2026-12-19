@@ -177,8 +177,47 @@ fn nn_s32_check(qn int, qb int, rep int, kn int, kb int, step int, hd int, n int
         return 3
     c
 
+## `nn_s32_check` for the `_lists` forms: heads `qb` to `qb + rep - 1` of the list of lists `q` must be there and hold
+## `hd` numbers or more each (else 2, the code of a short query).
+fn nn_s32_lists_check(
+    q List[int],
+    qb int,
+    rep int,
+    kn int,
+    kb int,
+    step int,
+    hd int,
+    n int,
+    bf int,
+) int
+    p := list_addr(q)
+    if qb < 0 or rep < 1 or qb > load64(p) or rep > load64(p) - qb
+        return if rep < 1 or rep > 1024 then 10 else 2
+    data := load64(p + 16)
+    for j in qb..qb + rep
+        if load64(load64(data + 8 * j)) < hd
+            return 2
+    nn_s32_check(rep * hd, 0, rep, kn, kb, step, hd, n, bf)
+
+## The address of head `j`'s first number: `qd + 8 j hd` in one list (`ls` 0), else the numbers of list `j` of the
+## lists whose addresses are at `qd` (`ls` 1, the `_lists` forms).
+fn s32_q(qd int, ls int, j int, hd int) int
+    if ls == 0 then qd + 8 * j * hd else load64(load64(qd + 8 * j) + 16)
+
+## `qd` for the heads from `h0` on.
+fn s32_qsub(qd int, ls int, h0 int, hd int) int
+    if ls == 0 then qd + 8 * h0 * hd else qd + 8 * h0
+
+## Heads `j0` to `j0 + cnt - 1` rounded to singles, side by side from `dst` (`4 hd` bytes each).
+fn s32_qnarrow(dst int, qd int, ls int, j0 int, cnt int, hd int)
+    if ls == 0
+        vec_narrow(dst, qd + 8 * j0 * hd, cnt * hd)
+        return
+    for k in 0..cnt
+        vec_narrow(dst + 4 * hd * k, s32_q(qd, ls, j0 + k, hd), hd)
+
 ## `sc.scores32_f16(...)` (`bf` 0), `sc.scores32_bf16(...)` (`bf` 1) and `sc.scores32_f32(...)` (`bf` 2), after
-## `nn_s32_check`.
+## `nn_s32_check`; `ls` 1 for their `_lists` forms (heads in a `List[List[float]]`, after `nn_s32_lists_check`).
 fn nn_scores32(
     sc List[int],
     q List[int],
@@ -191,6 +230,7 @@ fn nn_scores32(
     n int,
     scale float,
     bf int,
+    ls int,
 )
     list_room(sc, rep * n, 8)
     p := list_addr(sc)
@@ -204,7 +244,7 @@ fn nn_scores32(
     # One to three heads (one token, or a few, against weight rows): each head on its own against the keys as they
     # are (`vec_s32h`).
     if rep <= S32_ONE_MAX
-        s32_one(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf)
+        s32_one(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf, ls)
         return
     # Rows too wide for all the heads to stay in the second level of the cache go in slices (`s32_slices`).
     ks := s32_heads() / (4 * rep) / 16 * 16
@@ -214,23 +254,23 @@ fn nn_scores32(
         while h0 < rep
             hn := (rep - h0).min(hb)
             out := d + 8 * (len + h0 * n)
-            q0 := qd + 8 * h0 * hd
+            q0 := s32_qsub(qd, ls, h0, hd)
             if hn <= S32_ONE_MAX
-                s32_one(out, q0, hn, kd, step, hd, n, scale, bf)
+                s32_one(out, q0, hn, kd, step, hd, n, scale, bf, ls)
             else
                 kb2 := s32_heads() / (4 * hn) / 16 * 16
                 if kb2 < hd
-                    s32_slices(out, q0, hn, kd, step, hd, n, scale, bf, kb2)
+                    s32_slices(out, q0, hn, kd, step, hd, n, scale, bf, kb2, ls)
                 else
-                    s32_block(out, q0, hn, kd, step, hd, n, scale, bf)
+                    s32_block(out, q0, hn, kd, step, hd, n, scale, bf, ls)
             h0 += hn
         return
-    s32_block(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf)
+    s32_block(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf, ls)
 
 ## `rep` heads (at least four) against `n` keys whose rows fit `s32_heads()` with four heads or more: blocks of heads
 ## rounded to singles, chunks of keys widened, four heads and three keys at a time (`vec_s32x4`). Numbers to `out`,
 ## head-major (`out + 8 (j n + t)`).
-fn s32_block(out int, qd int, rep int, kd int, step int, hd int, n int, scale float, bf int)
+fn s32_block(out int, qd int, rep int, kd int, step int, hd int, n int, scale float, bf int, ls int)
     body := hd / 16 * 16
     rs := 4 * hd
     mut chunk := (S32_CHUNK / rs / 3 * 3).max(3)
@@ -250,7 +290,7 @@ fn s32_block(out int, qd int, rep int, kd int, step int, hd int, n int, scale fl
     mut h0 := 0
     while h0 < rep
         hn := (rep - h0).min(hb)
-        vec_narrow(qs, qd + 8 * h0 * hd, hn * hd)
+        s32_qnarrow(qs, qd, ls, h0, hn, hd)
         mut t0 := 0
         while t0 < n
             cnt := (n - t0).min(chunk)
@@ -300,6 +340,7 @@ fn s32_slices(
     scale float,
     bf int,
     ks int,
+    ls int,
 )
     nsl := (hd + ks - 1) / ks
     mut chunk := (S32_CHUNK / (4 * ks) / 3 * 3).max(3)
@@ -314,7 +355,7 @@ fn s32_slices(
         for s in 0..nsl
             s0 := s * ks
             ln := ks.min(hd - s0)
-            vec_narrow(qs + 4 * rep * s0 + 4 * ln * j, qd + 8 * (j * hd + s0), ln)
+            vec_narrow(qs + 4 * rep * s0 + 4 * ln * j, s32_q(qd, ls, j, hd) + 8 * s0, ln)
     storef32(blk + 96, scale)
     mut t0 := 0
     while t0 < n
@@ -373,12 +414,35 @@ fn s32_short(blk int, w int, hd int, o int, n int, hn int, m int)
         for b in 0..m
             storef(o + 8 * (n * a + b), loadf(tmp + 24 * a + 8 * b))
 
-## `vec_s32x4(blk)` when `hd` is a whole number of 16s, else its definition with the numbers after the last 16.
+## `vec_s32x4(blk)` when `hd` is a whole number of 16s. Otherwise `vec_s32x4` keeps the partial sums of the first
+## `body` numbers (`mode` bit 2) and `s32_tail` adds the numbers after them: the same bits as `s32_def(blk, hd)`, with
+## the body in lanes (rows of 1,500 numbers ran 70 times slower all in the definition).
 fn s32_run(blk int, hd int)
     if hd % 16 == 0
         vec_s32x4(blk)
-    else
+    elif load64(blk + 56) == 0
         s32_def(blk, hd)
+    else
+        store64(blk + 112, 2)
+        vec_s32x4(blk)
+        store64(blk + 112, 0)
+        s32_tail(blk, hd)
+
+## The numbers of `s32_run`'s groups from the partial sums `vec_s32x4` kept: `att32_tree` of each, the numbers after
+## `body` fused in order, times `scale`, rounded to a single (`s32_def`'s last steps).
+fn s32_tail(blk int, hd int)
+    rs := load64(blk + 40)
+    body := load64(blk + 56)
+    sc32 := loadf32(blk + 96)
+    for g in 0..load64(blk + 48)
+        for a in 0..4
+            qa := load64(blk + 8 * a)
+            for b in 0..3
+                w := load64(blk + 32) + rs * (3 * g + b)
+                mut s := att32_tree(load64(blk + 104) + 768 * g + 64 * (3 * a + b))
+                for e in body..hd
+                    s = fma32(loadf32(qa + 4 * e), loadf32(w + 4 * e), s)
+                storef(load64(blk + 64 + 8 * a) + 8 * (3 * g + b), f32_round(s * sc32))
 
 ## `need` bytes of this thread's scratch for `nn_scores32`, mapped outside the heap and kept (a larger call maps a
 ## larger one): a prompt's calls would otherwise allocate and sweep megabytes each. A call does not yield, so no other
@@ -458,11 +522,11 @@ fn s32_def(blk int, hd int)
 ## One to three heads (`rep`) against `n` keys: each head rounded to singles, then against the keys as they are, a
 ## chunk of `S32_ONE_KEYS` bytes at a time (all of them for one head), with `vec_s32h`; its definition when `hd` is not
 ## a whole number of 16s.
-fn s32_one(out int, qd int, rep int, kd int, step int, hd int, n int, scale float, bf int)
+fn s32_one(out int, qd int, rep int, kd int, step int, hd int, n int, scale float, bf int, ls int)
     hb := (4 * rep * hd + 15) / 16 * 16
     qs := s32_scratch(hb + 128)
     blk := qs + hb
-    vec_narrow(qs, qd, rep * hd)
+    s32_qnarrow(qs, qd, ls, 0, rep, hd)
     ck := if rep == 1 then n else (S32_ONE_KEYS / ((if bf == 2 then 4 else 2) * hd)).max(6)
     store64(blk + 16, step)
     store64(blk + 32, hd / 16 * 16)
