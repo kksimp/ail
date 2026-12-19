@@ -94,7 +94,7 @@ bytes, a 100-entry seek table), then the audio frames. A decoder outputs
 decoder's filterbank) and pads the end to whole frames of 1152; players
 that read `iTunSMPB` trim both. *(ADR 1628)*
 
-**std.audio.29** — The encoder: the standard's polyphase filterbank and MDCT
+**std.audio.35** — The encoder: the standard's polyphase filterbank and MDCT
 with long, start, short and stop blocks (short on an attack, a 12x jump in
 the energy of a 96-sample piece); a masking model per scalefactor band
 (Bark spreading, tonality from spectral peaks, the threshold of hearing);
@@ -257,7 +257,7 @@ is 0.0). `shift(x, channels, rate, semitones)` keeps the length: `stretch` by
 each read from its place scaled to the stretched length, divided by the sum of
 the windows (at least 1e-3).
 
-**std.audio.30** — `use std.audio.pitch`: `dio(x, channels, rate, f0_floor: 71.0,
+**std.audio.36** — `use std.audio.pitch`: `dio(x, channels, rate, f0_floor: 71.0,
 f0_ceil: 800.0, frame_ms: 5.0) Track` is WORLD's DIO pitch tracker with WORLD's defaults
 (two bands per octave, no downsampling, allowed range 0.1): the channels averaged, the DC
 removed and a 50 Hz low cut applied; in each band (boundaries `f0_floor * 2^(k/2)`) the
@@ -276,7 +276,7 @@ whose F0 is at most 40 Hz or above `rate / 12` gives 0.0, and a correction of mo
 
 ## Rejected alternatives
 
-- **YIN alone for singing (std.audio.30)**: `yin` (std.audio.22) is the music app's quick
+- **YIN alone for singing (std.audio.36)**: `yin` (std.audio.22) is the music app's quick
   tracker; its auto-tune and voice tools use WORLD's DIO + StoneMask, whose voicing and
   pitch differ from YIN's. A port of WORLD keeps those results identical.
 - **WORLD's Harvest**: more robust on breathy voices but about ten times slower; nothing
@@ -399,7 +399,7 @@ fn main() !
     print(bad.len())
 ```
 
-```ail rules=std.audio.27,std.audio.28,std.audio.29
+```ail rules=std.audio.27,std.audio.28,std.audio.35
 use std.audio
 use std.audio.mp3
 
