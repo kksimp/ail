@@ -1,0 +1,48 @@
+## std.h264.1-6: a 48x40 clip of 8 frames (a moving gradient with a square, fading in) coded
+## with two slices, a B pyramid, adaptive quantisation and the VBV cap. The stream and the
+## reconstruction were checked against ffmpeg's decoder (bit for bit) when this golden was made.
+use std.video.h264
+
+fn frame(t int, w int, h int)(bytes, bytes, bytes)
+    mut y := List[u8]()
+    for r in 0..h
+        for c in 0..w
+            mut v := (c * 4 + r * 2 + t * 3) % 200 + 20
+            if c >= 10 + 2 * t and c < 22 + 2 * t and r >= 8 and r < 20
+                v = 230 - r
+            y.push((v * (t + 2) / 9).min(255).to_u8())
+    mut u := List[u8]()
+    mut v := List[u8]()
+    for r in 0..(h / 2)
+        for c in 0..(w / 2)
+            u.push((128 + (c - r) % 40).to_u8())
+            v.push((100 + (c + r + t) % 50).to_u8())
+    (bytes.from_list(y), bytes.from_list(u), bytes.from_list(v))
+
+fn digest(b List[u8]) int
+    mut h := 0
+    for x in b
+        h = (h * 31 + x.to_int()) % 1000000007
+    h
+
+fn main()
+    mut e := h264.encoder(48, 40, 30)
+    e.slices = 2
+    e.qp = 24.5
+    e.maxrate = 2000000
+    e.bufsize = 3000000
+    print("coded {e.w}x{e.h}, {e.slices} slices, {e.bframes} B pictures")
+    mut all := List[u8]()
+    mut order := List[int]()
+    for t in 0..9
+        got := if t < 8 then e.encode(
+            frame(t, 48, 40).0,
+            frame(t, 48, 40).1,
+            frame(t, 48, 40).2,
+        ) else e.flush()
+        for c in got
+            order.push(c.index)
+            all.extend(c.data)
+            print("picture {c.index} key {c.key}: {c.data.len()} bytes, {digest(c.data)}, recon {digest(c.rec_y.to_list())}")
+    print("decoding order {order}")
+    print("stream {all.len()} bytes, {digest(all)}")

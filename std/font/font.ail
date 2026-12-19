@@ -1,15 +1,18 @@
-## std.font (spec std.font.1-20, ADR 1434): font files read in AIL from the OpenType
-## specification: TrueType and OpenType (`OTTO`, metrics only), collections (`ttcf`) and
-## WOFF 1. The module reads metrics, not outlines: the glyph of a character, its advance,
-## the line metrics, the names, pair kerning (`kern` and GPOS `kern`) and the advances of a
-## variable font (`fvar`, `avar`, `HVAR`). `measure` adds up advances and kerning, left to
-## right, and is not a shaper.
+## std.font (spec std.font.1-15, ADRs 1434 and 1627): font files read in AIL from the
+## OpenType specification: TrueType and OpenType (`OTTO`, metrics only), collections (`ttcf`)
+## and WOFF 1. The module reads the glyph of a character, its advance, the line metrics, the
+## names, pair kerning (`kern` and GPOS `kern`) and the advances of a variable font (`fvar`,
+## `avar`, `HVAR`); `measure` adds up advances and kerning, left to right, and is not a
+## shaper. TrueType outlines draw text as an anti-aliased mask, with a stroke, onto an image.
 ##
 ##     f := font.parse(fs.read_bytes("Inter.ttf")?)?
 ##     print(f.advance(f.glyph('A')))
 ##     print(f.measure("AV kerning", 16.0))
+##     m := f.mask("NIGHT DRIVE", 120.0)
+##     out := font.paint(font.paint(img, font.stroke(m, 7.0), 100, 900, 0x000000ff), m, 100, 900, 0xffffffff)
 
 use std.app
+use std.image
 
 ## Why a font could not be read (std.font.1).
 pub error struct FontError "font: {self.why}"
@@ -747,3 +750,519 @@ pub fn measure_runs(names List[str], files List[bytes], runs List[app.Measure]) 
                 break
         out.push(width)
     out
+
+# ---- outlines (std.font.12) ----
+
+## A glyph's shape (std.font.12): contour `k` is points `ends[k-1] + 1` to `ends[k]` (from 0
+## for the first), closed. `on` is false for a quadratic control point; two control points
+## in a row have an on point halfway between them, as TrueType says.
+pub struct Outline
+    pub xs List[float]
+    pub ys List[float]
+    pub on List[bool]
+    pub ends List[int]
+
+## The deepest a composite glyph may nest: past it, the part is left out.
+MAX_DEPTH := 8
+
+## Glyph `gid`'s outline in font units (std.font.12). Empty for a glyph with no shape (a
+## space), a glyph id outside the font, a CFF font (no `glyf`), or a damaged glyph.
+pub fn Font.outline(self, gid int) Outline
+    mut o := Outline(xs: [], ys: [], on: [], ends: [])
+    if self.cff or not self.tables.contains("glyf") or not self.tables.contains("loca")
+        return o
+    self.add_glyph(mut o, gid, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0)
+    o
+
+## Where glyph `gid` starts in `glyf`, and its length (0 for no shape).
+fn Font.glyph_span(self, gid int)(int, int)
+    if gid < 0 or gid >= self.glyphs
+        return (0, 0)
+    d := self.data
+    loca := self.tables["loca"]
+    long := i16_at(d, self.tables["head"] + 50) == 1
+    a := if long then u32_at(d, loca + gid * 4) else u16_at(d, loca + gid * 2) * 2
+    b := if long then u32_at(d, loca + gid * 4 + 4) else u16_at(d, loca + gid * 2 + 2) * 2
+    if b <= a or b > self.sizes["glyf"]
+        return (0, 0)
+    (self.tables["glyf"] + a, b - a)
+
+## Adds glyph `gid` to `o`, each point (x, y) placed at (a x + c y + dx, b x + d y + dy).
+fn Font.add_glyph(
+    self,
+    mut o Outline,
+    gid int,
+    a float,
+    b float,
+    c float,
+    d float,
+    dx float,
+    dy float,
+    depth int,
+)
+    at, len := self.glyph_span(gid)
+    if len < 10 or depth > MAX_DEPTH
+        return
+    data := self.data
+    contours := i16_at(data, at)
+    if contours >= 0
+        self.add_simple(mut o, at, at + len, contours, a, b, c, d, dx, dy)
+        return
+    # composite: parts until MORE_COMPONENTS (0x20) is clear
+    mut p := at + 10
+    mut more := true
+    while more and p + 4 <= at + len
+        flags := u16_at(data, p)
+        part := u16_at(data, p + 2)
+        p += 4
+        mut e := 0.0
+        mut f := 0.0
+        if (flags & 1) != 0
+            e = i16_at(data, p).to_float()
+            f = i16_at(data, p + 2).to_float()
+            p += 4
+        else
+            e = i8(u8_at(data, p)).to_float()
+            f = i8(u8_at(data, p + 1)).to_float()
+            p += 2
+        # ARGS_ARE_XY_VALUES (0x2) clear: points to match, read as no offset
+        if (flags & 2) == 0
+            e = 0.0
+            f = 0.0
+        mut pa := 1.0
+        mut pb := 0.0
+        mut pc := 0.0
+        mut pd := 1.0
+        if (flags & 8) != 0
+            pa = f2dot14(u16_at(data, p))
+            pd = pa
+            p += 2
+        elif (flags & 0x40) != 0
+            pa = f2dot14(u16_at(data, p))
+            pd = f2dot14(u16_at(data, p + 2))
+            p += 4
+        elif (flags & 0x80) != 0
+            pa = f2dot14(u16_at(data, p))
+            pb = f2dot14(u16_at(data, p + 2))
+            pc = f2dot14(u16_at(data, p + 4))
+            pd = f2dot14(u16_at(data, p + 6))
+            p += 8
+        # the part's transform, then this glyph's
+        self.add_glyph(
+            mut o,
+            part,
+            a * pa + c * pb,
+            b * pa + d * pb,
+            a * pc + c * pd,
+            b * pc + d * pd,
+            a * e + c * f + dx,
+            b * e + d * f + dy,
+            depth + 1,
+        )
+        more = (flags & 0x20) != 0
+
+fn i8(v int) int
+    if v >= 128 then v - 256 else v
+
+fn f2dot14(v int) float
+    (if v >= 32768 then v - 65536 else v).to_float() / 16384.0
+
+fn Font.add_simple(
+    self,
+    mut o Outline,
+    at int,
+    end int,
+    contours int,
+    a float,
+    b float,
+    c float,
+    d float,
+    dx float,
+    dy float,
+)
+    data := self.data
+    if contours == 0
+        return
+    mut ends := List[int]()
+    for k in 0..contours
+        ends.push(u16_at(data, at + 10 + k * 2))
+    n := ends[contours - 1] + 1
+    for k in 1..contours
+        if ends[k] < ends[k - 1]
+            return
+    mut p := at + 10 + contours * 2
+    p += 2 + u16_at(data, p)
+    # flags, with repeats
+    mut flags := List[int]()
+    while flags.len() < n and p < end
+        fl := u8_at(data, p)
+        p += 1
+        flags.push(fl)
+        if (fl & 8) != 0 and p < end
+            r := u8_at(data, p)
+            p += 1
+            for _ in 0..r
+                if flags.len() < n
+                    flags.push(fl)
+    if flags.len() < n
+        return
+    mut xs := List[float]()
+    mut v := 0
+    for fl in flags
+        if (fl & 2) != 0
+            dv := u8_at(data, p)
+            p += 1
+            v += if (fl & 16) != 0 then dv else -dv
+        elif (fl & 16) == 0
+            v += i16_at(data, p)
+            p += 2
+        xs.push(v.to_float())
+    mut ys := List[float]()
+    v = 0
+    for fl in flags
+        if (fl & 4) != 0
+            dv := u8_at(data, p)
+            p += 1
+            v += if (fl & 32) != 0 then dv else -dv
+        elif (fl & 32) == 0
+            v += i16_at(data, p)
+            p += 2
+        ys.push(v.to_float())
+    if p > end
+        return
+    base := o.xs.len()
+    for i in 0..n
+        o.xs.push(a * xs[i] + c * ys[i] + dx)
+        o.ys.push(b * xs[i] + d * ys[i] + dy)
+        o.on.push((flags[i] & 1) != 0)
+    for e in ends
+        o.ends.push(base + e)
+
+# ---- rasterizing (std.font.13-15) ----
+
+# The area rasterizer is after Raph Levien's font-rs (Apache-2.0): each line adds its exact
+# signed area to an accumulation buffer, and a running sum along each row gives coverage.
+
+## Text coverage (std.font.13): `width` x `height` values from 0 (none) to 1 (full), rows
+## from the top. The pen origin (left end of the baseline) is at column `-left`, row `-top`
+## of the mask, so painting at (x, y) puts the mask's top left pixel at (x + left, y + top).
+pub struct Mask
+    pub width int
+    pub height int
+    pub left int
+    pub top int
+    pub cover List[float]
+
+## The mask of `text` at `size` pixels to the em (std.font.13): glyphs placed along the
+## advances and kerning of `width` (std.font.8), outlines from `outline` (std.font.12),
+## filled by the nonzero rule. `x` is where the pen starts in the first pixel, from 0 to 1,
+## for text placed between pixels. Empty (0 x 0) when nothing has a shape.
+pub fn Font.mask_at(self, text str, size float, x float) Mask
+    s := size / self.units.to_float()
+    # each glyph's outline in pixels (y down), and the bounds of all of them
+    mut xs := List[float]()
+    mut ys := List[float]()
+    mut on := List[bool]()
+    mut ends := List[int]()
+    mut pen := x
+    mut prev := -1
+    for ch in text.chars()
+        g := self.glyph(ch)
+        if prev >= 0
+            pen += self.kern(prev, g).to_float() * s
+        o := self.outline(g)
+        base := xs.len()
+        for i in 0..o.xs.len()
+            xs.push(pen + o.xs[i] * s)
+            ys.push(-o.ys[i] * s)
+            on.push(o.on[i])
+        for e in o.ends
+            ends.push(base + e)
+        pen += self.advance(g).to_float() * s
+        prev = g
+    if xs.is_empty()
+        return Mask(width: 0, height: 0, left: 0, top: 0, cover: [])
+    x0 := (xs.min() else 0.0).floor().to_int() - 1
+    y0 := (ys.min() else 0.0).floor().to_int() - 1
+    x1 := (xs.max() else 0.0).ceil().to_int() + 1
+    y1 := (ys.max() else 0.0).ceil().to_int() + 1
+    w := x1 - x0
+    h := y1 - y0
+    mut acc := Acc(w: w, h: h, a: [0.0 for _ in 0..((w + 2) * h)])
+    mut start := 0
+    for e in ends
+        acc.contour(xs, ys, on, start, e, x0.to_float(), y0.to_float())
+        start = e + 1
+    Mask(width: w, height: h, left: x0, top: y0, cover: acc.coverage())
+
+## `mask_at` with the pen at the start of a pixel (std.font.13).
+pub fn Font.mask(self, text str, size float) Mask
+    self.mask_at(text, size, 0.0)
+
+# ---- the accumulation rasterizer ----
+
+struct Acc
+    w int
+    h int
+    a List[float]
+
+## One closed contour of points `from` to `to`, shifted by (-ox, -oy); quadratic pieces are
+## cut into lines finer than a third of a pixel.
+fn Acc.contour(
+    mut self,
+    xs List[float],
+    ys List[float],
+    on List[bool],
+    from int,
+    to int,
+    ox float,
+    oy float,
+)
+    n := to - from + 1
+    if n < 2
+        return
+    px := |i int| xs[from + (i % n)] - ox
+    py := |i int| ys[from + (i % n)] - oy
+    po := |i int| on[from + (i % n)]
+    # start at an on point, or halfway between two control points
+    mut first := -1
+    for i in 0..n
+        if po(i)
+            first = i
+            break
+    mut sx := 0.0
+    mut sy := 0.0
+    if first < 0
+        sx = (px(0) + px(1)) / 2.0
+        sy = (py(0) + py(1)) / 2.0
+        first = 0
+    else
+        sx = px(first)
+        sy = py(first)
+    mut cx := sx
+    mut cy := sy
+    mut has_ctrl := false
+    mut qx := 0.0
+    mut qy := 0.0
+    for k in 1..(n + 1)
+        i := first + k
+        x := px(i)
+        y := py(i)
+        if po(i)
+            if has_ctrl
+                self.quad(cx, cy, qx, qy, x, y)
+                has_ctrl = false
+            else
+                self.line(cx, cy, x, y)
+            cx = x
+            cy = y
+        elif has_ctrl
+            mx := (qx + x) / 2.0
+            my := (qy + y) / 2.0
+            self.quad(cx, cy, qx, qy, mx, my)
+            cx = mx
+            cy = my
+            qx = x
+            qy = y
+        else
+            has_ctrl = true
+            qx = x
+            qy = y
+    if has_ctrl
+        self.quad(cx, cy, qx, qy, sx, sy)
+    elif cx != sx or cy != sy
+        self.line(cx, cy, sx, sy)
+
+fn Acc.quad(mut self, x0 float, y0 float, x1 float, y1 float, x2 float, y2 float)
+    ddx := x0 - 2.0 * x1 + x2
+    ddy := y0 - 2.0 * y1 + y2
+    dev := ddx * ddx + ddy * ddy
+    if dev < 0.333
+        self.line(x0, y0, x2, y2)
+        return
+    n := 1 + (3.0 * dev).sqrt().sqrt().floor().to_int()
+    mut lx := x0
+    mut ly := y0
+    for i in 1..(n + 1)
+        t := i.to_float() / n.to_float()
+        u := 1.0 - t
+        x := u * u * x0 + 2.0 * u * t * x1 + t * t * x2
+        y := u * u * y0 + 2.0 * u * t * y1 + t * t * y2
+        self.line(lx, ly, x, y)
+        lx = x
+        ly = y
+
+fn Acc.add(mut self, row int, col int, v float)
+    if col < 0
+        return
+    i := row * (self.w + 2) + col.min(self.w + 1)
+    self.a[i] = self.a[i] + v
+
+## The signed area of a line in each pixel it crosses (font-rs `draw_line`).
+fn Acc.line(mut self, ax float, ay float, bx float, by float)
+    if (ay - by).abs() < 1e-9
+        return
+    dir := if ay < by then 1.0 else -1.0
+    x0p := if ay < by then ax else bx
+    y0p := if ay < by then ay else by
+    y1p := if ay < by then by else ay
+    x1p := if ay < by then bx else ax
+    dxdy := (x1p - x0p) / (y1p - y0p)
+    mut x := x0p
+    mut ys := y0p.floor().to_int()
+    if ys < 0
+        x -= y0p * dxdy
+        ys = 0
+    ye := self.h.min(y1p.ceil().to_int())
+    for y in ys..ye
+        dy := (y + 1).to_float().min(y1p) - y.to_float().max(y0p)
+        xnext := x + dxdy * dy
+        d := dy * dir
+        lo := x.min(xnext)
+        hi := x.max(xnext)
+        lof := lo.floor()
+        loi := lof.to_int()
+        hic := hi.ceil()
+        hii := hic.to_int()
+        if hii <= loi + 1
+            xmf := 0.5 * (x + xnext) - lof
+            self.add(y, loi, d - d * xmf)
+            self.add(y, loi + 1, d * xmf)
+        else
+            s := 1.0 / (hi - lo)
+            x0f := lo - lof
+            a0 := 0.5 * s * (1.0 - x0f) * (1.0 - x0f)
+            x1f := hi - hic + 1.0
+            am := 0.5 * s * x1f * x1f
+            self.add(y, loi, d * a0)
+            if hii == loi + 2
+                self.add(y, loi + 1, d * (1.0 - a0 - am))
+            else
+                a1 := s * (1.5 - x0f)
+                self.add(y, loi + 1, d * (a1 - a0))
+                for xi in (loi + 2)..(hii - 1)
+                    self.add(y, xi, d * s)
+                a2 := a1 + (hii - loi - 3).to_float() * s
+                self.add(y, hii - 1, d * (1.0 - a2 - am))
+            self.add(y, hii, d * am)
+        x = xnext
+
+## Running sums along each row: the winding area, as coverage from 0 to 1.
+fn Acc.coverage(self) List[float]
+    stride := self.w + 2
+    mut out := [0.0 for _ in 0..(self.w * self.h)]
+    for y in 0..self.h
+        mut sum := 0.0
+        for x in 0..self.w
+            sum += self.a[y * stride + x]
+            out[y * self.w + x] = sum.abs().min(1.0)
+    out
+
+# ---- stroke (std.font.14) ----
+
+## A stroke `width` pixels wide around the shapes of `m`, round at corners, the shapes
+## included (std.font.14): what a text stroke of that width draws under the text. Each pixel's
+## coverage comes from its distance to the nearest pixel at least half covered (an exact
+## Euclidean distance transform), so the edge is anti-aliased. The mask grows by
+## `ceil(width) + 1` on every side.
+pub fn stroke(m Mask, width float) Mask
+    if m.width == 0 or width <= 0.0
+        return m
+    pad := width.ceil().to_int() + 1
+    w := m.width + 2 * pad
+    h := m.height + 2 * pad
+    big := 1.0e12
+    # squared distance to an inside pixel: 0 inside, `big` elsewhere, then the transform
+    mut f := [big for _ in 0..(w * h)]
+    for y in 0..m.height
+        for x in 0..m.width
+            if m.cover[y * m.width + x] >= 0.5
+                f[(y + pad) * w + x + pad] = 0.0
+    cols := [edt_line([f[y * w + x] for y in 0..h]) par for x in 0..w]
+    rows := [edt_line([cols[x][y] for x in 0..w]) par for y in 0..h]
+    mut cover := [0.0 for _ in 0..(w * h)]
+    for y in 0..h
+        for x in 0..w
+            dist := rows[y][x].sqrt()
+            mut c := (width + 1.0 - dist).max(0.0).min(1.0)
+            mx := x - pad
+            my := y - pad
+            if mx >= 0 and my >= 0 and mx < m.width and my < m.height
+                c = c.max(m.cover[my * m.width + mx])
+            cover[y * w + x] = c
+    Mask(width: w, height: h, left: m.left - pad, top: m.top - pad, cover: cover)
+
+## One pass of Felzenszwalb and Huttenlocher's squared distance transform: the lower
+## envelope of the parabolas (q - i)^2 + f[i].
+fn edt_line(f List[float]) List[float]
+    n := f.len()
+    mut v := [0 for _ in 0..n]
+    mut z := [0.0 for _ in 0..(n + 1)]
+    mut k := 0
+    z[0] = -1.0e30
+    z[1] = 1.0e30
+    sep := |q int, p int| ((f[q] + (q * q).to_float()) - (f[p] + (p * p).to_float())) / (2.0 * (q - p).to_float())
+    for q in 1..n
+        mut s := sep(q, v[k])
+        while s <= z[k]
+            k -= 1
+            s = sep(q, v[k])
+        k += 1
+        v[k] = q
+        z[k] = s
+        z[k + 1] = 1.0e30
+    mut out := [0.0 for _ in 0..n]
+    k = 0
+    for q in 0..n
+        while z[k + 1] < q.to_float()
+            k += 1
+        dq := (q - v[k]).to_float()
+        out[q] = dq * dq + f[v[k]]
+    out
+
+# ---- painting (std.font.15) ----
+
+## `img` with `color` (`0xRRGGBBAA`) painted through `m`, its pen origin at column `x`, row `y`
+## (std.font.15): each pixel is the source-over blend (straight alpha) of the color, its alpha
+## times the coverage, over the pixel. The part outside the image is dropped.
+pub fn paint(img image.Image, m Mask, x int, y int, color int) image.Image
+    if m.width == 0
+        return img
+    ox := x + m.left
+    oy := y + m.top
+    rows := [paint_row(img, m, ox, oy, color, r) par for r in 0..img.height]
+    mut out := List[u8]()
+    for r in rows
+        out.push_bytes(r)
+    image.Image(width: img.width, height: img.height, pixels: bytes.from_list(out))
+
+fn paint_row(img image.Image, m Mask, ox int, oy int, color int, row int) bytes
+    at := row * img.width * 4
+    line := img.pixels[at..at + img.width * 4]
+    my := row - oy
+    if my < 0 or my >= m.height
+        return line
+    mut px := line.to_list()
+    cr := ((color >> 24) & 255).to_float()
+    cg := ((color >> 16) & 255).to_float()
+    cb := ((color >> 8) & 255).to_float()
+    ca := (color & 255).to_float() / 255.0
+    for mx in 0..m.width
+        col := ox + mx
+        if col < 0 or col >= img.width
+            continue
+        sa := ca * m.cover[my * m.width + mx]
+        if sa <= 0.0
+            continue
+        i := col * 4
+        da := px[i + 3].to_float() / 255.0
+        oa := sa + da * (1.0 - sa)
+        mix := |s float, dch u8| if oa <= 0.0 then 0.0 else (s * sa + dch.to_float() * da * (1.0 - sa)) / oa
+        r := mix(cr, px[i])
+        g := mix(cg, px[i + 1])
+        b := mix(cb, px[i + 2])
+        px[i] = r.round().max(0.0).min(255.0).to_int().to_u8()
+        px[i + 1] = g.round().max(0.0).min(255.0).to_int().to_u8()
+        px[i + 2] = b.round().max(0.0).min(255.0).to_int().to_u8()
+        px[i + 3] = (oa * 255.0).round().max(0.0).min(255.0).to_int().to_u8()
+    bytes.from_list(px)

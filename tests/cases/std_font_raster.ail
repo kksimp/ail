@@ -1,0 +1,43 @@
+## std.font.12-15: a glyph's outline, text as a coverage mask, a stroke around it, and the
+## mask painted on an image.
+use std.image
+
+fn total(m font.Mask) float
+    mut s := 0.0
+    for c in m.cover
+        s += c
+    s
+
+fn main() ! font.FontError
+    f := font.parse(fs.read_bytes("tests/fonts/lora-ascii.ttf") else b"")?
+    a := f.outline(f.glyph('A'))
+    print("A: {a.xs.len()} points, {a.ends.len()} contours, last end {a.ends[a.ends.len() - 1]}")
+    # composite glyphs: "i" is a dotless i and a dot, ":" one dot placed twice
+    print("i: {f.outline(f.glyph('i')).xs.len()} points, colon: {f.outline(f.glyph(':')).ends.len()} contours")
+    print("space: {f.outline(f.glyph(' ')).xs.len()} points")
+    print("cff: {(font.parse(fs.read_bytes("tests/fonts/lora-cff.otf") else b"")?).outline(5).xs.len()} points")
+    m := f.mask("Hi", 40.0)
+    print("mask {m.width}x{m.height} at {m.left},{m.top}")
+    # the inked area in square pixels: Lora's "Hi" at 40 px
+    print("ink {(total(m) * 10.0).round() / 10.0}")
+    mut full := 0
+    for c in m.cover
+        if c > 0.999
+            full += 1
+    print("full pixels {full}")
+    s := font.stroke(m, 3.0)
+    print("stroke {s.width}x{s.height} at {s.left},{s.top}, more ink: {total(s) > total(m)}")
+    print("empty: {f.mask("   ", 40.0).width}")
+    print("mask_at 0 same as mask: {f.mask_at("Hi", 40.0, 0.0).cover == m.cover}")
+    img := image.solid(80, 60, 0x000000ff) else return font.FontError(
+        kind: font.FontKind.Corrupt,
+        why: "image",
+    )
+    out := font.paint(img, m, 10, 45, 0xffffffff)
+    # a fully covered pixel turns white; one far from the text stays black
+    mut at := 0
+    while m.cover[at] < 0.999
+        at += 1
+    x := 10 + m.left + at % m.width
+    y := 45 + m.top + at / m.width
+    print("{out.pixel(x, y) == 0xffffffff} {out.pixel(75, 5) == 0x000000ff}")

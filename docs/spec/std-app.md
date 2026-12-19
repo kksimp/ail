@@ -154,7 +154,7 @@ with `HostExited`. Headless `script` has no inbox. *(ADR 0861)*
 
 **std.app.17** — `Event` has `clicks int`: 1, 2 or 3 for a `click`, `0` for other kinds, from the platform's multi-click timing. *(ADR 0932)*
 
-**std.app.18** — `trait App` has `popup(self) Popup?` (default `none`); `struct Popup` is `id`, `x`, `y` and `items List[str]`. When it differs from the last one sent, `run` sends `{"v":1,"t":"popup","id":I,"x":X,"y":Y,"items":[...]}`; the host shows its native menu there and answers `{"kind":"popup","id":I,"text":LABEL}`, `text` empty if dismissed. A host with no menu answers dismissed. *(ADR 0932)*
+**std.app.18** — `trait App` has `popup(self) Popup?` (default `none`); `struct Popup` is `id`, `x`, `y` and `items List[str]`. When it differs from the last one sent, `run` sends `{"v":1,"t":"popup","id":I,"x":X,"y":Y,"items":[...]}`; the host shows its native menu there and answers `{"kind":"popup","id":I,"text":LABEL}`, `text` empty if dismissed. A host with no menu answers dismissed. `Popup` also has `entries List[MenuEntry]` (default empty): when it is not empty, the line carries `"entries":[{"kind":K,"id":I,"label":L,"checked":C,"enabled":E},...]` with `K` one of `item`, `separator` and `heading`, and the host shows the entries in place of `items`: a separator line, a heading the user can't choose, a check mark on a `checked` item, a dimmed item that can't be chosen when `enabled` is false; the answer's `text` is the chosen item's `id`. `menu_item(id, label)`, `menu_separator()` and `menu_heading(label)` build entries, and `popup_line(p) str` is the line `run` sends. *(ADR 0932, ADR 1621)*
 
 **std.app.19** — `Op.Shade(x, y, w, h, color, alpha float)` fills a rectangle with opacity `alpha` (0 to 1, clamped) over what is drawn. A host skips an op it doesn't know. *(ADR 0933)*
 
@@ -166,7 +166,7 @@ the app's next call returns only new ones; it is how an app sends protocol
 lines the tree cannot express, such as `surface` and `present`
 (`std.gfx.6`). A host skips a line it doesn't know. *(ADR 0957)*
 
-**std.app.22** — `trait App` has `pick(self) Picker?` (default `none`); `struct Picker` is `id`, `prompt`, `folders bool` (a folder, else a file) and `start` (the folder to open in, `""` for the host's choice). When it differs from the last one sent, `run` sends `{"v":1,"t":"pick","id":I,"prompt":P,"folders":F,"start":S}`; the host shows its native open dialog and answers `{"kind":"picked","id":I,"text":PATH}`, `text` empty if the user cancelled. A host with no native dialog answers `{"kind":"pick_error","id":I,"text":WHY}` at once, so an app can fall back to a text field. The app clears its `Picker` when it sees either event. *(ADR 0971)*
+**std.app.22** — `trait App` has `pick(self) Picker?` (default `none`); `struct Picker` is `id`, `prompt`, `folders bool` (a folder, else a file), `start` (the folder to open in, `""` for the host's choice) and `types List[str]` (default empty: file extensions without the dot, in any case; empty allows every file). When it differs from the last one sent, `run` sends `{"v":1,"t":"pick","id":I,"prompt":P,"folders":F,"start":S}`, with `"types":[...]` added when a file chooser has types (lower-cased, without dots or repeats; `pick_line(k)` is that line). The host's file chooser then offers only files with one of those extensions. The host shows its native open dialog and answers `{"kind":"picked","id":I,"text":PATH}`, `text` empty if the user cancelled. A host with no native dialog answers `{"kind":"pick_error","id":I,"text":WHY}` at once, so an app can fall back to a text field. The app clears its `Picker` when it sees either event. *(ADR 0971, [ADR 1625](../decisions/1625-std-app-pick-types.md))*
 
 **std.app.25** — `trait App` has `edge(self) bool` (default `false`). While
 it is `true` (the `view` line carries `"edge":true`), a host shows no title
@@ -317,6 +317,60 @@ was drawn, so the difference of two is a duration on that host. It is not an
 answer to anything: the host sends it after each `view` line, and `update`
 that changes nothing sends no new line and so gets no event. The headless
 `script` never sends it. *(ADR 1440, kksimp/ail#1976)*
+
+**std.app.41** — `Op.Cursor(x, y, w, h, shape)` sets the pointer's shape
+over a rectangle of the canvas. `shape` is a CSS `cursor` name: `default`,
+`text`, `pointer`, `crosshair`, `move`, `grab`, `grabbing`, `not-allowed`,
+`col-resize`, `row-resize`, `ew-resize`, `ns-resize`, `help` or `wait`; a host
+shows the nearest shape it has and the arrow for a name it does not know. The
+op draws nothing. Where two `Cursor` rectangles overlap, the later op wins;
+outside every one the pointer is the arrow. The host updates the pointer when
+it moves and when a new `view` line changes the ops under it, with no event
+to the program. `outline` prints `cursor X,Y WxH SHAPE`. A host that does not
+know the op skips it (std.app.19). *(ADR 1629)*
+
+**std.app.42** — `Op.Tip(x, y, w, h, text)` gives a rectangle of the canvas a
+tooltip: when the pointer rests there the host shows `text` the way it shows
+its own controls' tooltips, and hides it when the pointer leaves the
+rectangle. The op draws nothing; where two `Tip` rectangles overlap, the later
+op wins. `outline` prints `tip X,Y WxH "TEXT"`. A host that does not know the
+op skips it (std.app.19). *(ADR 1629)*
+
+**std.app.43** — `Op.StrFeatures(x, y, text, font, size, fg, italic,
+underline, spacing, weight, variations, features)` is `StrStyled` with
+`features`, CSS `font-feature-settings` text: comma-separated OpenType tags in
+quotes, each optionally followed by a value or `on`/`off` (`"tnum" 1, "liga"
+0`; a bare tag is 1; empty for none). The host turns those features of the
+face on or off for the run, so `"tnum"` gives digits of one width.
+`struct Measure` has `features` (default empty), and the host measures in the
+same features, so measured and drawn widths agree; a `measure` run carries
+`features` only when it is not empty. On the wire the op is `{"kind":"Str",
+..., "features":"..."}`, so a host that does not know the member draws the
+face's default features. The Linux host passes the text to Pango
+(`pango_attr_font_features_new`), the macOS host sets Core Text feature
+settings by tag; the Windows host (GDI+) has no OpenType features and ignores
+it. `outline` prints the `StrStyled` line followed by `features "TEXT"`.
+*(ADR 1630)*
+
+**std.app.44** — `Op.Caret(x, y, h)` says where the canvas's text caret is: a
+caret `h` points high with its top at `(x, y)`. It draws nothing; it makes the
+canvas a text field. While a canvas's ops hold a `Caret` (the last one
+counts), the host sends that canvas's keys through the platform's input
+methods (macOS `interpretKeyEvents` with `NSTextInputClient`, GTK
+`GtkIMContext`, Windows IMM) and opens their windows (candidates, the emoji
+picker) by the caret. Text they commit (a composed word, a dead-key or
+press-and-hold accent, an emoji, dictated words, plain typing) arrives as one
+`key` event per grapheme (std.ui.7), with the modifiers of the key that
+committed it, if any; keys they do not use arrive as before. When an input
+method replaces graphemes this canvas just committed (macOS press-and-hold),
+the host sends one `backspace` key per grapheme first. While text is being
+composed and not yet committed the host sends `compose` (the canvas's `id`,
+`text` the composed text, `x` the caret's place in it in characters), and
+`compose` with empty `text` when the composition ends; the app draws it at its
+caret, usually underlined. A host whose input methods draw the composition
+themselves (Windows) sends no `compose`. A canvas with no `Caret` gets its keys
+as before, so games keep key repeat and see no input method. `outline` prints
+`caret X,Y hH`. *(ADR 1631)*
 
 ## Examples
 

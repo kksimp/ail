@@ -1217,6 +1217,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1432](1432-vector-tanh-erf.md) | `tanh` and `erf` in vector lanes, bit-exact (native.vec.11) *(delegated)* | Accepted | 2026-12-01 |
 | [1437](1437-fused-rows-and-token-lanes.md) | Fused `rows_u4i8` kernels, the lanes of several tokens, assembled packing (type.bytes.51-52; amends 1389) *(delegated)* | Accepted | 2026-12-01 |
 | [1440](1440-std-app-font-weight-variations-presented.md) | `std.app`: numeric weight and `font-variation-settings` on text (`StrStyled`, `Measure`) and the `presented` event *(delegated)* | Accepted | 2026-12-01 |
+| [1621](1621-std-app-menu-entries.md) | `std.app`: structured menus, with separators, headings, check marks and disabled items (`Popup.entries`) *(delegated)* | Accepted | 2026-12-19 |
 | [1439](1439-attention-kernels-and-fused-prefetch.md) | `mix_f16` and `scores_f16` kernels (`rt.vec_mix16h`, `rt.vec_dots16h`, same bits) and a 16 K prefetch in the fused rows kernels on x86-64 *(delegated)* | Accepted | 2026-12-01 |
 | [1442](1442-list-u8-in-place-stores.md) | In-place stores on a `List[u8]`: `xs.set_u16_le(at, v)` and its kin (type.bytes.53) *(delegated)* | Accepted | 2026-12-01 |
 | [1443](1443-to-float-sign-and-bare-point.md) | `to_float` reads a leading `+` and a bare point (amends `type.num.8`, ADR 0130) *(delegated)* | Accepted | 2026-12-01 |
@@ -1355,6 +1356,9 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1597](1597-lines-walk-in-place.md) | `for line in s.lines()` walks the text in place, one line a turn (`AIL_OPT_OFF=lineswalk`) *(delegated)* | Accepted | 2026-12-16 |
 | [1599](1599-f32-exp-lanes.md) | `exp` of an `f32` (std.gpu.26's `exp32`) and its single-precision lanes; `f32` math over `List[float]` in single-precision lanes (type.num.20, native.vec.14) *(delegated; number provisional)* | Accepted | 2026-12-18 |
 | [1598](1598-attend-f16-alibi.md) | `attend_f16` and `attend_q8_0` take an ALiBi slope (type.bytes.65) *(delegated)* | Accepted | 2026-12-18 |
+| [1620](1620-audio-float-routes-and-input-stream.md) | The audio host takes float stream writes, counts output changes on the stream status, and records continuously (`input_open`, `input_read`) *(delegated)* | Accepted | 2026-12-19 |
+| [1623](1623-audio-file-writers.md) | WAV writers of every kind in FFmpeg's layout (`std.audio.wav`), every kind read by `decode_wav`, and a FLAC encoder at FFmpeg's default level on all cores (`std.audio.flac`) *(delegated)* | Accepted | 2026-12-19 |
+| [1628](1628-mp3-encoder.md) | An MPEG-1 Layer III encoder (`std.audio.mp3`): constant bit rate, joint stereo, gapless tag, on all cores; noise-to-mask at or below LAME's on the test songs *(delegated)* | Accepted | 2026-12-19 |
 | [1588](1588-explain-entry-budget.md) | `ail explain` prints a plain example only while the entry stays within 450 characters (explain.cover.4 mean stays under 400; amends ADR 0336 and ADR 1314) *(delegated)* | Accepted | 2026-12-17 |
 | [1585](1585-rows-q3k-sb.md) | `ys.rows_q3_k_sb(...)`: Q3_K rows with one activation scale a super-block, folded in double, the same bits everywhere (type.bytes.81) *(delegated)* | Accepted | 2026-12-13 |
 | [1586](1586-rows-q8-raw-planes.md) | One-token `ys.rows_q8_0(...)` takes the three raw digit planes (`3 * 32 * nb` bytes, `cx` empty) in one fused kernel, the bits of the three-lane form (type.bytes.33) *(delegated)* | Accepted | 2026-12-13 |
@@ -1362,3 +1366,15 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1592](1592-list-f32-four-bytes.md) | Native `List[f32]` holds four bytes per element: loads widen, stores narrow, word-reading operations read a widened copy (#2644) *(delegated; number provisional)* | Accepted | 2026-12-13 |
 | [1602](1602-delta-rule.md) | `s.delta_rule(at, n, d, k, q, g, k2, ou)`: a gated delta rule's sweep over rows of singles with the outputs in registers, the loop's bits (type.coll.40) *(delegated; number provisional)* | Accepted | 2026-12-18 |
 | [1593](1593-f32-list-lanes.md) | Loops over `List[f32]` in lanes: single-precision lanes when every operation is an `f32` one, else doubles loaded widened and stored narrowed (native.vec.14, #2644) *(delegated; number provisional)* | Accepted | 2026-12-13 |
+| [1622](1622-std-audio-sound-toolkit.md) | `std.audio` sound toolkit: FFT and STFT, limiter, loudness, resampler, pitch (std.audio.16-22) *(delegated)* | Accepted | 2026-12-19 |
+| [1624](1624-std-h264-mp4-aac-writers.md) | `std.video.h264`, `std.media.mp4`, `std.audio.aac`: H.264 High + AAC-LC MP4 writing in AIL *(delegated)* | Accepted | 2026-12-19 |
+| [1625](1625-std-app-pick-types.md) | `std.app` file chooser limited to file types: `Picker.types` (std.app.22) *(delegated)* | Accepted | 2026-12-19 |
+| [1626](1626-std-jpeg-encode.md) | `jpeg.encode`: baseline 4:2:0 JPEG with the Annex K tables scaled by quality (std.jpeg.8) *(delegated)* | Accepted | 2026-12-19 |
+| [1627](1627-std-font-outlines.md) | `std.font`: TrueType outlines, text masks, strokes and painting *(delegated)* | Accepted | 2026-12-19 |
+| [1629](1629-std-app-cursor-and-tooltip.md) | `std.app`: `Cursor` (pointer shape) and `Tip` (tooltip) ops over canvas rectangles (std.app.41-42) *(delegated)* | Accepted | 2026-12-19 |
+| [1630](1630-std-app-font-features.md) | `std.app`: `StrFeatures` and `Measure.features`, CSS `font-feature-settings` on a text run (std.app.43) *(delegated)* | Accepted | 2026-12-19 |
+| [1631](1631-std-app-input-methods.md) | `std.app`: `Caret` op makes a canvas a text field; input methods commit `key` events per grapheme and report composition as `compose` (std.app.44) *(delegated)* | Accepted | 2026-12-19 |
+| [1632](1632-std-proc-by-pid.md) | `std.proc`: `terminate`, `kill_pid`, `alive` and `memory` of a process by its id (std.proc.18-21) *(delegated)* | Accepted | 2026-12-19 |
+| [1633](1633-std-stats-signal-helpers.md) | `std.stats`: `interp`, `gradient`, `argmax`, `nanmedian` (std.stats.13-16) *(delegated)* | Accepted | 2026-12-19 |
+| [1634](1634-fs-write-atomic.md) | `fs.write_atomic`: replace a file through a temporary file and a rename (`std.fs.57`) *(delegated)* | Accepted | 2026-12-19 |
+| [1635](1635-json-with-opt-strs.md) | `Json.with_opt` (leave out a missing optional) and `Json.strs` (`json.query.7`) *(delegated)* | Accepted | 2026-12-19 |

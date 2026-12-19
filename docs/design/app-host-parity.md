@@ -12,7 +12,10 @@ Conformance: `tests/ui/host_conformance.txt` is the script every host must pass 
 | Str, Fill, Stroke, Clip, Unclip | std.app.3 | yes | yes | yes |
 | Pic, Bitmap | std.app.3 | yes | yes | yes |
 | Shade | std.app.19 | yes | yes | yes |
+| Cursor (pointer shape over a rectangle) | std.app.41 | yes | yes (GDK named cursors) | yes |
+| Tip (tooltip over a rectangle) | std.app.42 | yes (tool tip rects) | yes (query-tooltip) | yes (ToolTip) |
 | Str `underline`, `bold`, `italic` | std.app.3 | yes | yes | yes |
+| Str `features` (OpenType features), in `measure` too | std.app.43 | yes (Core Text feature settings) | yes (Pango font features) | no (GDI+ has none; ignored) |
 
 ## Lines the program sends
 
@@ -42,6 +45,7 @@ Conformance: `tests/ui/host_conformance.txt` is the script every host must pass 
 | `down`, `up`, pointer capture | std.app.27 | yes | yes (GTK implicit grab) | yes |
 | `move`, `leave` | std.app.16 | yes | yes | yes |
 | `scroll` | std.app.8 | yes | yes | yes |
+| input methods for a canvas with `Caret`; `compose` | std.app.44 | yes (NSTextInputClient) | yes (GtkIMContext) | committed text and window placement (IMM); no `compose` |
 | `key` with `repeat` and `code` | std.app.20 | yes | yes | yes |
 | `keyup` | std.app.20 | yes | yes | yes |
 | `paste` | std.app.23 | yes | yes | yes |
