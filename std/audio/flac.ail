@@ -55,7 +55,10 @@ fn crc8(xs List[u8], from int, to int) int
     for i in from..to
         c = c.bit_xor(xs[i].to_int())
         for _ in 0..8
-            c = if c.bit_and(128) != 0 then c.shl(1).bit_xor(7).bit_and(255) else c.shl(1).bit_and(255)
+            top := c.bit_and(128) != 0
+            c = c.shl(1).bit_and(255)
+            if top
+                c = c.bit_xor(7)
     c
 
 ## The CRC-16 table (polynomial 0x8005), one entry a byte.
@@ -64,7 +67,10 @@ fn crc16_table() List[int]
     for b in 0..256
         mut c := b.shl(8)
         for _ in 0..8
-            c = if c.bit_and(32768) != 0 then c.shl(1).bit_xor(32773).bit_and(65535) else c.shl(1).bit_and(65535)
+            top := c.bit_and(32768) != 0
+            c = c.shl(1).bit_and(65535)
+            if top
+                c = c.bit_xor(32773)
         table.push(c)
     table
 
@@ -111,9 +117,11 @@ struct Sub
 
 ## The Rice partition order and parameters for `res` (predictor `order`) that
 ## cost the fewest bits by the sum estimate, and the bits they take.
-fn rice_plan(res List[int], block int, order int) (int, List[int], int, int)
+fn rice_plan(res List[int], block int, order int)(int, List[int], int, int)
     mut maxp := 0
-    while maxp < MAX_PART and block.shr(maxp + 1).shl(maxp + 1) == block and block.shr(maxp + 1) > order
+    while maxp < MAX_PART
+        and block.shr(maxp + 1).shl(maxp + 1) == block
+        and block.shr(maxp + 1) > order
         maxp += 1
     ## sums of the folded residuals over the finest partitions, merged upward
     parts := 1.shl(maxp)
@@ -181,8 +189,20 @@ fn rice_cost(sum int, n int, k int) int
 
 ## A subframe of `n` copies of one value or of the raw samples.
 fn plain_sub(kind int, bits int, x List[int], wasted int, cost int) Sub
-    Sub(kind: kind, order: 0, shift: 0, precision: 0, coefs: List[int](), wasted: wasted, bits: cost,
-        warm: x, residual: List[int](), porder: 0, params: List[int](), method: 0)
+    Sub(
+        kind: kind,
+        order: 0,
+        shift: 0,
+        precision: 0,
+        coefs: List[int](),
+        wasted: wasted,
+        bits: cost,
+        warm: x,
+        residual: List[int](),
+        porder: 0,
+        params: List[int](),
+        method: 0,
+    )
 
 ## The fixed predictor of `order` over `x`: its residual from sample `order`.
 fn fixed_residual(x List[int], order int) List[int]
@@ -224,13 +244,20 @@ fn lpc_residual(x List[int], coefs List[int], shift int) List[int]
     c6 := c[6]
     c7 := c[7]
     for i in edge..n
-        acc := c0 * x[i - 1] + c1 * x[i - 2] + c2 * x[i - 3] + c3 * x[i - 4] + c4 * x[i - 5] + c5 * x[i - 6] + c6 * x[i - 7] + c7 * x[i - 8]
+        acc := c0 * x[i - 1]
+            + c1 * x[i - 2]
+            + c2 * x[i - 3]
+            + c3 * x[i - 4]
+            + c4 * x[i - 5]
+            + c5 * x[i - 6]
+            + c6 * x[i - 7]
+            + c7 * x[i - 8]
         out.push(x[i] - acc.shr(shift))
     out
 
 ## LPC coefficients for orders 1..max from autocorrelation `r` (Levinson-Durbin),
 ## with the prediction error of each order.
-fn levinson(r List[float], max int) (List[List[float]], List[float])
+fn levinson(r List[float], max int)(List[List[float]], List[float])
     mut coefs := List[List[float]]()
     mut errs := List[float]()
     mut a := [0.0 for _ in 0..max]
@@ -254,7 +281,7 @@ fn levinson(r List[float], max int) (List[List[float]], List[float])
 
 ## `lp` quantized to `precision` bits: the integer coefficients and the shift,
 ## rounding with error feedback as libFLAC does. None when they do not fit.
-fn quantize(lp List[float], precision int) (List[int], int)?
+fn quantize(lp List[float], precision int)(List[int], int)?
     mut cmax := 0.0
     for c in lp
         a := c.abs()
@@ -336,8 +363,20 @@ fn plan(x List[int], bps int, window List[float]) Sub
         p, params, method, rbits := rice_plan(res, n, forder)
         cost := head + forder * b + rbits
         if cost < best.bits
-            best = Sub(kind: 2, order: forder, shift: 0, precision: 0, coefs: List[int](), wasted: wasted,
-                bits: cost, warm: xs[0..forder], residual: res, porder: p, params: params, method: method)
+            best = Sub(
+                kind: 2,
+                order: forder,
+                shift: 0,
+                precision: 0,
+                coefs: List[int](),
+                wasted: wasted,
+                bits: cost,
+                warm: xs[0..forder],
+                residual: res,
+                porder: p,
+                params: params,
+                method: method,
+            )
     ## LPC: Tukey-windowed autocorrelation, Levinson-Durbin, order by estimate
     if n > MAX_LPC * 2
         w := [xs[i].to_float() * window[i] for i in 0..n]
@@ -365,9 +404,20 @@ fn plan(x List[int], bps int, window List[float]) Sub
                     p, params, method, rbits := rice_plan(res, n, order)
                     cost := head + order * b + 4 + 5 + order * precision + rbits
                     if cost < best.bits
-                        best = Sub(kind: 3, order: order, shift: shift, precision: precision, coefs: coefs,
-                            wasted: wasted, bits: cost, warm: xs[0..order], residual: res, porder: p,
-                            params: params, method: method)
+                        best = Sub(
+                            kind: 3,
+                            order: order,
+                            shift: shift,
+                            precision: precision,
+                            coefs: coefs,
+                            wasted: wasted,
+                            bits: cost,
+                            warm: xs[0..order],
+                            residual: res,
+                            porder: p,
+                            params: params,
+                            method: method,
+                        )
     best
 
 ## Writes subframe `s` of `bps` bits.
@@ -613,7 +663,15 @@ pub fn encode(c audio.Clip, bits int) bytes ! audio.AudioError
     bytes.from_list(out)
 
 ## Frame `f` of the interleaved samples `ints`.
-fn encode_frame(ints List[int], nc int, total int, f int, bits int, rate int, full List[float]) bytes
+fn encode_frame(
+    ints List[int],
+    nc int,
+    total int,
+    f int,
+    bits int,
+    rate int,
+    full List[float],
+) bytes
     start := f * BLOCK
     n := if start + BLOCK <= total then BLOCK else total - start
     mut chans := List[List[int]]()
