@@ -21,7 +21,7 @@ struct Shape { int n, heads, k, step, xbase, ch, rj, ostride, om, oa, orows, fla
 
 static void run(const std::vector<float> &w, const std::vector<float> &x, const std::vector<float> &b, const std::vector<float> &sa,
                 const std::vector<float> &sib, const std::vector<float> &res, std::vector<float> &out, Shape s) {
-    int tiles = ((s.n + 63) / 64) * ((s.heads + 63) / 64);
+    int tiles = ((s.n + CV_TM - 1) / CV_TM) * ((s.heads + CV_TN - 1) / CV_TN);
     for (int g = 0; g < tiles; g++) {
         std::barrier bar(256);
         tg_bar = &bar;
@@ -127,6 +127,7 @@ int main() {
     conv_case(5, 3, 3, 2, 1, 2, 77, false, true);
     conv_case(16, 66, 1, 1, 0, 1, 200, true, true);
     conv_case(64, 128, 7, 1, 3, 1, 70, true, false);
+    conv_case(32, 260, 3, 1, 1, 1, 300, true, true);
     convt_case(4, 6, 4, 9);
     convt_case(20, 33, 10, 7);
     convt_case(17, 5, 2, 70);

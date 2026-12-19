@@ -1,12 +1,25 @@
 // std.gpu.67 (std.gpu.conv): the windowed f32 product of 1-D convs; std/gpu/conv.ail holds it as CONV_MSL
 // (tools/gpu/gen_conv_msl.py). Tested as C++ by tools/gpu/test_convwin.sh.
+// A threadgroup of 256 threads (16 x 16) makes a tile of CV_TM keys by CV_TN heads, each thread CV_TM / 16 keys by
+// CV_TN / 16 heads, CV_TK numbers a step through threadgroup memory. The includer may define the tile first:
+// std.gpu.conv compiles 128 x 128 (8 x 8 a thread) for wide convs and 256 x 16 for convs of at most 16 heads.
 #include <metal_stdlib>
 using namespace metal;
-#define CV_TM 64
-#define CV_TN 64
-#define CV_TK 16
+#ifndef CV_TM
+#define CV_TM 128
+#endif
+#ifndef CV_TN
+#define CV_TN 128
+#endif
+#ifndef CV_TK
+#define CV_TK 8
+#endif
+#define CV_RM (CV_TM / 16)
+#define CV_RN (CV_TN / 16)
 #define CV_PX (CV_TM + 4)
 #define CV_PW (CV_TN + 4)
+#define CV_LX ((CV_TK * CV_TM + 255) / 256)
+#define CV_LW ((CV_TK * CV_TN + 255) / 256)
 kernel void conv_win_f32(
     device const float *w [[buffer(0)]],
     device const float *x [[buffer(1)]],
@@ -39,60 +52,62 @@ kernel void conv_win_f32(
     int li = int(lid);
     int tx = li % 16;
     int ty = li / 16;
-    float acc[16];
-    for (int i = 0; i < 16; i++) acc[i] = 0.0f;
+    float acc[CV_RM * CV_RN];
+    for (int j = 0; j < CV_RM; j++) {
+        for (int l = 0; l < CV_RN; l++) acc[j * CV_RN + l] = 0.0f;
+    }
     for (int k0 = 0; k0 < kk; k0 += CV_TK) {
-        for (int r = 0; r < 4; r++) {
+        for (int r = 0; r < CV_LX; r++) {
             int e = li + 256 * r;
             int i = e / CV_TK;
             int c = e % CV_TK;
             int k = k0 + c;
             int t = t0 + i;
             float v = 0.0f;
-            if (t < n && k < kk) {
+            if (i < CV_TM && t < n && k < kk) {
                 int kc = k % ch;
-                int at = xbase + t * step + (k / ch) * rj + kc;
-                v = x[at];
+                v = x[xbase + t * step + (k / ch) * rj + kc];
                 if ((flags & 1) != 0) {
                     float q = sin(sa[kc] * v);
                     v = v + sib[kc] * (q * q);
                 }
             }
-            xs[c * CV_PX + i] = v;
+            if (i < CV_TM) xs[c * CV_PX + i] = v;
+        }
+        for (int r = 0; r < CV_LW; r++) {
+            int e = li + 256 * r;
+            int i = e / CV_TK;
+            int c = e % CV_TK;
+            int k = k0 + c;
             int h = h0 + i;
             float u = 0.0f;
-            if (h < heads && k < kk) u = w[h * kk + k];
-            ws[c * CV_PW + i] = u;
+            if (i < CV_TN && h < heads && k < kk) u = w[h * kk + k];
+            if (i < CV_TN) ws[c * CV_PW + i] = u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int c = 0; c < CV_TK; c++) {
-            float a0 = xs[c * CV_PX + ty];
-            float a1 = xs[c * CV_PX + ty + 16];
-            float a2 = xs[c * CV_PX + ty + 32];
-            float a3 = xs[c * CV_PX + ty + 48];
-            float b0 = ws[c * CV_PW + tx];
-            float b1 = ws[c * CV_PW + tx + 16];
-            float b2 = ws[c * CV_PW + tx + 32];
-            float b3 = ws[c * CV_PW + tx + 48];
-            acc[0] = fma(a0, b0, acc[0]); acc[1] = fma(a0, b1, acc[1]); acc[2] = fma(a0, b2, acc[2]); acc[3] = fma(a0, b3, acc[3]);
-            acc[4] = fma(a1, b0, acc[4]); acc[5] = fma(a1, b1, acc[5]); acc[6] = fma(a1, b2, acc[6]); acc[7] = fma(a1, b3, acc[7]);
-            acc[8] = fma(a2, b0, acc[8]); acc[9] = fma(a2, b1, acc[9]); acc[10] = fma(a2, b2, acc[10]); acc[11] = fma(a2, b3, acc[11]);
-            acc[12] = fma(a3, b0, acc[12]); acc[13] = fma(a3, b1, acc[13]); acc[14] = fma(a3, b2, acc[14]); acc[15] = fma(a3, b3, acc[15]);
+            float a[CV_RM];
+            float b[CV_RN];
+            for (int j = 0; j < CV_RM; j++) a[j] = xs[c * CV_PX + ty + 16 * j];
+            for (int l = 0; l < CV_RN; l++) b[l] = ws[c * CV_PW + tx + 16 * l];
+            for (int j = 0; j < CV_RM; j++) {
+                for (int l = 0; l < CV_RN; l++) acc[j * CV_RN + l] = fma(a[j], b[l], acc[j * CV_RN + l]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (int j = 0; j < 4; j++) {
+    for (int j = 0; j < CV_RM; j++) {
         int t = t0 + ty + 16 * j;
-        if (t >= n) continue;
-        for (int l = 0; l < 4; l++) {
+        for (int l = 0; l < CV_RN; l++) {
             int h = h0 + tx + 16 * l;
             int row = t * om + oa + h / pw;
-            if (h >= heads || row < 0 || row >= orows) continue;
-            float v = acc[j * 4 + l];
-            if ((flags & 4) != 0) v = v + bias[h];
-            int o = row * ostride + h % pw;
-            if ((flags & 2) != 0) v = res[o] + v;
-            out[o] = v;
+            if (t < n && h < heads && row >= 0 && row < orows) {
+                float v = acc[j * CV_RN + l];
+                if ((flags & 4) != 0) v = v + bias[h];
+                int o = row * ostride + h % pw;
+                if ((flags & 2) != 0) v = res[o] + v;
+                out[o] = v;
+            }
         }
     }
 }
