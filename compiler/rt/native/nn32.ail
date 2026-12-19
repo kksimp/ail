@@ -123,6 +123,14 @@ S32_HEADS_L2 := 786432
 ## about as often as the numbers.
 S32_SLICE_MIN := 256
 
+## Bytes of heads, rounded to singles, a call of `s32_slices` holds at most when the pool has more than one thread:
+## more heads go in blocks of this many bytes, one `s32_slices` each. Each thread of a pool that splits one product
+## by rows holds its own copy of the heads, so on the Ryzen 9 5900X (32 MiB third-level cache for six cores) 256
+## tokens of 8,960 numbers (9 MiB a copy) went to memory at 12 threads; blocks of 64 tokens (2.2 MiB) made the F16
+## 1.5B prompt 11% faster at 12 threads and 5-7% at 8 (same bits). With one thread the copy stays in the cache and
+## the blocks only widen each key once more a block (6% slower), so one thread keeps a single block.
+S32_SLICE_QS := 2359296
+
 ## Heads a call takes one at a time against the keys as they are (`s32_one`): with four heads or more, widening each
 ## key once for four heads costs less than widening it in the kernel once for each.
 S32_ONE_MAX := 3
@@ -170,8 +178,28 @@ fn nn_scores32(
     # Rows too wide for all the heads to stay in the second level of the cache go in slices (`s32_slices`).
     ks := s32_heads() / (4 * rep) / 16 * 16
     if hd % 16 == 0 and ks >= S32_SLICE_MIN and ks < hd
-        s32_slices(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf, ks)
+        hb := if task_threads() > 1 then (S32_SLICE_QS / (4 * hd) / 4 * 4).max(4) else rep
+        mut h0 := 0
+        while h0 < rep
+            hn := (rep - h0).min(hb)
+            out := d + 8 * (len + h0 * n)
+            q0 := qd + 8 * h0 * hd
+            if hn <= S32_ONE_MAX
+                s32_one(out, q0, hn, kd, step, hd, n, scale, bf)
+            else
+                kb2 := s32_heads() / (4 * hn) / 16 * 16
+                if kb2 < hd
+                    s32_slices(out, q0, hn, kd, step, hd, n, scale, bf, kb2)
+                else
+                    s32_block(out, q0, hn, kd, step, hd, n, scale, bf)
+            h0 += hn
         return
+    s32_block(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf)
+
+## `rep` heads (at least four) against `n` keys whose rows fit `s32_heads()` with four heads or more: blocks of heads
+## rounded to singles, chunks of keys widened, four heads and three keys at a time (`vec_s32x4`). Numbers to `out`,
+## head-major (`out + 8 (j n + t)`).
+fn s32_block(out int, qd int, rep int, kd int, step int, hd int, n int, scale float, bf int)
     body := hd / 16 * 16
     rs := 4 * hd
     mut chunk := (S32_CHUNK / rs / 3 * 3).max(3)
@@ -204,7 +232,7 @@ fn nn_scores32(
                 for a in 0..4
                     jj := (j + a).min(hn - 1)
                     store64(blk + 8 * a, qs + rs * jj)
-                    store64(blk + 64 + 8 * a, d + 8 * (len + (h0 + jj) * n + t0))
+                    store64(blk + 64 + 8 * a, out + 8 * ((h0 + jj) * n + t0))
                 if full > 0
                     store64(blk + 32, ws)
                     store64(blk + 48, full)
@@ -214,7 +242,7 @@ fn nn_scores32(
                         blk,
                         ws + rs * 3 * full,
                         hd,
-                        d + 8 * (len + (h0 + j) * n + t0 + 3 * full),
+                        out + 8 * ((h0 + j) * n + t0 + 3 * full),
                         n,
                         hn - j,
                         cnt - 3 * full,
