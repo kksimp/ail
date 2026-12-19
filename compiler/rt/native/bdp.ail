@@ -13,7 +13,7 @@
 ## 8 is added where the environment has `AIL_ROWS4=0` (`rows4_ok` is then false: a switch for timing the fused `rows_u4i8`
 ## kernels against the two-step path, rt/native/rows.ail); `dp_level` is the value without it. Bits 4 and 5 belong to
 ## `sha_hw_on` (hash_sha_hw.ail) and bits 6 and 7 to `aes_hw_on` (tls_aes_hw.ail): the dot product answer is the low
-## four bits, and each side keeps the others' bits.
+## four bits, and each side keeps the others' bits. Bits 12 and 13 belong to `pf_nta`.
 DOTPROD_OK := 72
 
 ## True when the dot product kernels may run. `dotprod_ok` (bmq.ail) walks the process's auxiliary vector on Linux, so
@@ -112,6 +112,36 @@ fn vnni_ok() int
     while load64(e) != 0
         e += 8
     0
+
+## 1 when the CPU is AMD's (CPUID vendor "AuthenticAMD"), else 0: assembled on x86-64 (compiler/x64/kernels_dp1.ail); the
+## other targets do not call it. A loop, as `vnni_ok`, so that the call is not folded to a constant.
+fn cpu_amd() int
+    mut e := os_envp()
+    while load64(e) != 0
+        e += 8
+    0
+
+## Whether the one-token K-quant kernels (`vec_rows4q_*`, `vec_rows4q6f*`) prefetch weights with `prefetchnta` rather
+## than `prefetcht0` (compiler/x64/kernels_rows4q.ail, `pf_lines`): on x86-64 AMD CPUs, where decode streaming weights
+## from memory measured 2-5% faster at 8 and 12 threads (Zen 3), and not on Intel's, where it was 45% slower (a 4-core
+## server part). `AIL_PF_NTA=1` or `0` sets it, for timing. Bits 12 and 13 of `DOTPROD_OK` keep the answer: 0 not asked
+## yet, 1 `prefetchnta`, 2 `prefetcht0`. Only the time changes: the sums are the same.
+fn pf_nta() bool
+    p := global(DOTPROD_OK)
+    mut v := load64(p).shr(12).bit_and(3)
+    if v == 0
+        t := target()
+        mut on := (t == 0 or t == 3) and cpu_amd() == 1
+        e := env_raw("AIL_PF_NTA")
+        if str_addr(e) != 0 and load64(str_addr(e)) == 1
+            c := load8(str_addr(e) + 16)
+            if c == 49
+                on = true
+            elif c == 48
+                on = false
+        v = if on then 1 else 2
+        store64(p, load64(p).bit_and(-12289).bit_or(v.shl(12)))
+    v == 1
 
 fn vec_blk_u4i8_1_dp(blk int)
     bblock_loops(blk, 1)
