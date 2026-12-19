@@ -1364,3 +1364,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1624](1624-std-h264-mp4-aac-writers.md) | `std.video.h264`, `std.media.mp4`, `std.audio.aac`: H.264 High + AAC-LC MP4 writing in AIL *(delegated)* | Accepted | 2026-12-19 |
 | [XXXX](XXXX-std-app-pick-types.md) | `std.app` file chooser limited to file types: `Picker.types` (std.app.22) *(delegated; number from the integrator)* | Accepted | 2026-12-19 |
 | [XXXX](XXXX-std-jpeg-encode.md) | `jpeg.encode`: baseline 4:2:0 JPEG with the Annex K tables scaled by quality (std.jpeg.8) *(delegated; number from the integrator)* | Accepted | 2026-12-19 |
+| [XXXX](XXXX-std-font-outlines.md) | `std.font`: TrueType outlines, text masks, strokes and painting *(delegated)* | Accepted | 2026-12-19 |
