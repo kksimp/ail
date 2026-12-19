@@ -1,0 +1,33 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `fs.prefault(view, at, n)` (std.fs.57, ADR 1651): pages in a range of a view now. Names here start with
+## `prefault_`.
+
+## The bytes of the range (clipped to the view) now in memory, 0 for an empty range. Linux asks the kernel to
+## read and map every page (`madvise` with `MADV_POPULATE_READ`, 22, Linux 5.14 and later), which reads ahead as
+## it goes; where that is refused (an older kernel), and on macOS and Windows, one byte of each page is read in
+## order. Pages already in the page cache are only mapped. It never changes what the view holds.
+fn fs_prefault(b str, at int, n int) int
+    first := fs_pages(b, at, n, 0)
+    if first == 0
+        return 0
+    span := fs_pages(b, at, n, 1)
+    len := load64(str_addr(b))
+    lo := if at < 0 then 0 else at
+    hi := if at + n > len then len else at + n
+    if target() != 2 and target() != 3
+        if syscall(os_pick(28, 233, 75), first, span, 22, 0, 0, 0) == 0
+            return hi - lo
+    prefault_touch(str_addr(b) + 16 + lo, str_addr(b) + 16 + hi)
+    hi - lo
+
+## One byte of each page from `a` to `e` read; the sum keeps the reads.
+fn prefault_touch(a int, e int) int
+    page := os_pick(4096, 16384, 16384)
+    mut s := 0
+    mut p := a
+    while p < e
+        s += load8(p)
+        p += page
+    s
