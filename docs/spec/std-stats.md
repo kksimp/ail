@@ -66,6 +66,23 @@ empty list, an `n` below 1 or an `n` above the length. *(ADR 1224)*
 checks for it. Results are computed in `float` arithmetic, so they can differ
 from exact decimal answers in the last digits. *(ADR 1224)*
 
+**std.stats.13** — `interp(xs, xp, fp) List[float]?` is NumPy's `interp`: for each
+value of `xs`, the straight line between the two neighbouring points `(xp[i], fp[i])`,
+`fp[0]` at or below `xp[0]` and the last `fp` at or above the last `xp`. `xp` must be
+increasing (otherwise the result is unspecified); `none` when `xp` is empty or `xp` and
+`fp` differ in length. *(ADR 1633)*
+
+**std.stats.14** — `gradient(xs) List[float]?` is NumPy's `gradient` with unit
+spacing: `(xs[i + 1] - xs[i - 1]) / 2` inside, `xs[1] - xs[0]` and
+`xs[n - 1] - xs[n - 2]` at the ends; `none` for fewer than two values. *(ADR 1633)*
+
+**std.stats.15** — `argmax(xs) int?` is the index of the first largest value; `none`
+for an empty list. *(ADR 1633)*
+
+**std.stats.16** — `nanmedian(xs) float?` is the median (std.stats.3) of the values
+that are not `nan`; `none` when there are none. It is the one function that std.stats.12
+does not cover. *(ADR 1633)*
+
 ```ail rules=std.stats.1,std.stats.2,std.stats.3,std.stats.4,std.stats.5
 fn main()
     xs := [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]
@@ -92,3 +109,22 @@ fn main()
     print(stats.correlation([1.0, 2.0, 3.0], [6.0, 4.0, 2.0]) else 0.0)  # -1.0
     print(stats.moving_average([1.0, 2.0, 3.0, 4.0], 2) else [])         # [1.5, 2.5, 3.5]
 ```
+
+```ail rules=std.stats.13,std.stats.14,std.stats.15,std.stats.16
+fn main()
+    print(stats.interp([0.5, 2.0, 4.0], [0.0, 1.0, 3.0], [10.0, 20.0, 0.0]) else [])  # [15.0, 10.0, 0.0]
+    print(stats.gradient([1.0, 2.0, 4.0, 7.0]) else [])     # [1.0, 1.5, 2.5, 3.0]
+    print(stats.argmax([3.0, 9.0, 1.0, 9.0]) else -1)       # 1
+    print(stats.nanmedian([3.0, float.NAN, 1.0]) else 0.0)  # 2.0
+```
+
+## Rejected alternatives (std.stats.13-16)
+
+- **A separate `std.signal` module** for `interp` and `gradient`: they are small,
+  list-in list-out numeric helpers with the same never-trap contract as the rest of
+  std.stats; a second module for four functions costs an import and a name to learn.
+- **A trap on a bad `xp`** (empty, mismatched): every other std.stats function answers
+  `none` for input it has no answer for (std.stats.1); `interp` follows it.
+- **`nan` handling in every function** (NumPy's `nan*` family): it doubles the names;
+  only `nanmedian` is needed so far (pitch tracks mark unvoiced frames with `nan`).
+
