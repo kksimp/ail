@@ -1,0 +1,91 @@
+## `rt.vec_mm32f(blk)` (type.bytes.100) on ARM64 with NEON: one panel of sixteen weight rows of `out.mm32_panels(...)`
+## over a run of `p`, for `nn_mm32p` (compiler/rt/native/nn_mm32p.ail, whose AIL body of `vec_mm32f` is the
+## definition this equals bit for bit, as the x86-64 kernel does, compiler/x64/kernels_mm32f.ail). The block's words:
+## 0 `c`, 1 `a` (tiles of six heads, `[p][r]`), 2 `b` (the panel's run, sixteen singles a number), 3 the heads `m`,
+## 4 the run `kc`, 7 `c`'s row stride in bytes, 9 1 to go on from `c` or 0 to start from 0.0. Six heads by sixteen sums
+## stay in v0 to v23 across the run (head `r`, numbers `4 q` to `4 q + 3`, in v(4 r + q)); each step loads the panel's
+## sixteen numbers (v24 to v27) and the tile's six head numbers (v28: heads 0 to 3, v29: heads 4 and 5; a step of a
+## short tile may load numbers past it, which nothing uses: `nn_mm32p` leaves 32 bytes after its tiles), and fuses
+## each (`fmla` by element, one rounding: the chain of `fma32`). It works in v8 to v15, so its entry keeps d8 to d15
+## (kernels_save.ail). x0 = blk; x1 `c`, x2 the tile, x3 the panel, x4 the heads left, x5 `kc`, x6 the stride, x7
+## word 9; in a tile x9 `c`, x10 the tile's numbers, x11 the panel's, x12 the steps left, x13 a row of `c`.
+use codegen
+
+## `fmla vd.4s, vn.4s, vm.s[i]`.
+fn fmla_elem(mut a Asm, d int, n int, m int, i int)
+    a.word(1333792768 + (i % 2) * 2097152 + m * 65536 + (i / 2) * 2048 + n * 32 + d)
+
+pub fn gen_mm32f_kernel(mut a Asm)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 8)
+    a.ldr(3, 0, 16)
+    a.ldr(4, 0, 24)
+    a.ldr(5, 0, 32)
+    a.ldr(6, 0, 56)
+    a.ldr(7, 0, 72)
+    l_done := a.label()
+    l_top := a.label()
+    l_rest := a.label()
+    # Tiles of six heads while that many are left, then one tile of the rest (1 to 5).
+    a.bind(l_top)
+    a.cmp_ri(4, 6)
+    a.b_cond(LT, l_rest)
+    mm32f_tile(mut a, 6)
+    for _r in 0..6
+        a.alu_rr("add", 1, 1, 6)
+    a.mov_ri(9, 24)
+    a.madd(2, 5, 9, 2)
+    a.alu_ri("sub", 4, 4, 6)
+    a.b(l_top)
+    a.bind(l_rest)
+    for r in 1..6
+        l_next := a.label()
+        a.cmp_ri(4, r)
+        a.b_cond(NE, l_next)
+        mm32f_tile(mut a, r)
+        a.b(l_done)
+        a.bind(l_next)
+    a.bind(l_done)
+    a.ret()
+
+## One tile: `rows` heads of the panel at x1 / x2 over the whole run.
+fn mm32f_tile(mut a Asm, rows int)
+    a.mov_rr(9, 1)
+    a.mov_rr(10, 2)
+    a.mov_rr(11, 3)
+    a.mov_rr(12, 5)
+    l_zero := a.label()
+    l_started := a.label()
+    a.cbz(7, l_zero)
+    a.mov_rr(13, 9)
+    for r in 0..rows
+        for q in 0..4
+            a.ldr_q(4 * r + q, 13, 16 * q)
+        a.alu_rr("add", 13, 13, 6)
+    a.b(l_started)
+    a.bind(l_zero)
+    for r in 0..4 * rows
+        a.vzero(r)
+    a.bind(l_started)
+    l_store := a.label()
+    l_in := a.label()
+    a.cbz(12, l_store)
+    a.bind(l_in)
+    for q in 0..4
+        a.ldr_q(24 + q, 11, 16 * q)
+    a.alu_ri("add", 11, 11, 64)
+    a.ldr_q(28, 10, 0)
+    if rows > 4
+        a.ldr_d(29, 10, 16)
+    for r in 0..rows
+        for q in 0..4
+            fmla_elem(mut a, 4 * r + q, 24 + q, if r < 4 then 28 else 29, r % 4)
+    a.alu_ri("add", 10, 10, 4 * rows)
+    a.alu_ri("sub", 12, 12, 1)
+    a.cbnz(12, l_in)
+    a.bind(l_store)
+    a.mov_rr(13, 9)
+    for r in 0..rows
+        for q in 0..4
+            a.str_q(4 * r + q, 13, 16 * q)
+        a.alu_rr("add", 13, 13, 6)

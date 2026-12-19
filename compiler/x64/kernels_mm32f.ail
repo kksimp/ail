@@ -1,0 +1,105 @@
+## `rt.vec_mm32f(blk)` (type.bytes.100): one panel of sixteen weight rows of `out.mm32_panels(...)` over a run of `p`,
+## for `nn_mm32p` (compiler/rt/native/nn_mm32p.ail, whose AIL body of `vec_mm32f` is the definition this equals bit
+## for bit). The block's words are those of `vec_mm32t` (kernels_mm32t.ail): 0 `c`, 1 `a` (tiles of six heads, `[p][r]`),
+## 2 `b` (the panel's run, sixteen singles a number), 3 the heads `m`, 4 the run `kc`, 7 `c`'s row stride in bytes,
+## 9 1 to go on from `c` or 0 to start from 0.0. Six heads by sixteen sums stay in ymm0 to ymm11 across the run (head
+## `r`: ymm(2r), ymm(2r + 1)); each step loads the panel's sixteen numbers once (ymm12, ymm13), broadcasts `a(i, p)`
+## (ymm14 and ymm15 in turn) and fuses it into both halves (`vfmadd231ps`, one rounding: the chain of `fma32`). Panels
+## are always sixteen rows wide, so there are no masks. rdi = blk. The kernel keeps xmm8 to xmm13 itself
+## (native-abi.md section 1).
+use codegen
+
+MF_BLK := 96
+MF_C := 104
+MF_A := 112
+MF_M := 120
+MF_FRAME := 136
+
+pub fn kernel_mm32f(mut a Asm)
+    a.alu_ri("sub", RSP, MF_FRAME)
+    for r in 0..6
+        a.vmovups_mr128(at(RSP, 16 * r), 8 + r)
+    a.mov_mr(at(RSP, MF_BLK), RDI)
+    a.mov_rm(RAX, at(RDI, 0))
+    a.mov_mr(at(RSP, MF_C), RAX)
+    a.mov_rm(RAX, at(RDI, 8))
+    a.mov_mr(at(RSP, MF_A), RAX)
+    a.mov_rm(RAX, at(RDI, 24))
+    a.mov_mr(at(RSP, MF_M), RAX)
+    done := a.label()
+    top := a.label()
+    rest := a.label()
+    # Tiles of six heads while that many are left, then one tile of the rest (1 to 5).
+    a.bind(top)
+    a.mov_rm(RAX, at(RSP, MF_M))
+    a.alu_ri("cmp", RAX, 6)
+    a.jcc(CC_L, rest)
+    mm32f_tile(mut a, 6)
+    a.mov_rm(RDI, at(RSP, MF_BLK))
+    a.mov_rm(RAX, at(RDI, 56))
+    a.imul_rri(RAX, RAX, 6)
+    a.alu_mr_add(at(RSP, MF_C), RAX)
+    a.mov_rm(RAX, at(RDI, 32))
+    a.imul_rri(RAX, RAX, 24)
+    a.alu_mr_add(at(RSP, MF_A), RAX)
+    a.alu_mi("sub", at(RSP, MF_M), 6)
+    a.jmp(top)
+    a.bind(rest)
+    for r in 1..6
+        next := a.label()
+        a.alu_ri("cmp", RAX, r)
+        a.jcc(CC_NE, next)
+        mm32f_tile(mut a, r)
+        a.jmp(done)
+        a.bind(next)
+    a.bind(done)
+    for r in 0..6
+        a.vmovups_rm128(8 + r, at(RSP, 16 * r))
+    a.alu_ri("add", RSP, MF_FRAME)
+    a.vzeroupper()
+    a.ret()
+
+## One tile: `rows` heads of the panel at MF_C / MF_A over the whole run. rdi = c, rsi = c's stride, r8 = c's row 3;
+## rax = the packed tile; r10 = the panel's run; rdx = the steps left.
+fn mm32f_tile(mut a Asm, rows int)
+    a.mov_rm(RDX, at(RSP, MF_BLK))
+    a.mov_rm(R10, at(RDX, 16))
+    a.mov_rm(RSI, at(RDX, 56))
+    a.mov_rm(RCX, at(RDX, 72))
+    a.mov_rm(RDX, at(RDX, 32))
+    a.mov_rm(RDI, at(RSP, MF_C))
+    a.mov_rm(RAX, at(RSP, MF_A))
+    a.lea(R8, at_index(RDI, RSI, 2, 0))
+    a.alu_rr("add", R8, RSI)
+    zero := a.label()
+    started := a.label()
+    a.alu_ri("cmp", RCX, 0)
+    a.jcc(CC_E, zero)
+    for r in 0..rows
+        for h in 0..2
+            a.vmovups_rm(2 * r + h, mt_row(r, RDI, R8, RSI, 32 * h))
+    a.jmp(started)
+    a.bind(zero)
+    for r in 0..2 * rows
+        a.vpd_rrr(87, r, r, r)
+    a.bind(started)
+    store := a.label()
+    top := a.label()
+    a.alu_ri("cmp", RDX, 0)
+    a.jcc(CC_E, store)
+    a.bind(top)
+    a.vmovups_rm(12, at(R10, 0))
+    a.vmovups_rm(13, at(R10, 32))
+    a.alu_ri("add", R10, 64)
+    for r in 0..rows
+        bc := 14 + r % 2
+        a.vbroadcastss_rm(bc, at(RAX, 4 * r))
+        fma_rrr(mut a, 2 * r, 12, bc)
+        fma_rrr(mut a, 2 * r + 1, 13, bc)
+    a.alu_ri("add", RAX, 4 * rows)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+    a.bind(store)
+    for r in 0..rows
+        for h in 0..2
+            a.vmovups_mr(mt_row(r, RDI, R8, RSI, 32 * h), 2 * r + h)
