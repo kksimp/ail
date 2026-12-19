@@ -1,4 +1,4 @@
-# 1637. `std.gpu.dit`: diffusion transformer pieces on the GPU
+# 1639. `std.gpu.dit`: diffusion transformer pieces on the GPU
 
 - **Status:** Accepted (experimental; number provisional until the integrator assigns one)
 - **Date:** 2026-12-19
