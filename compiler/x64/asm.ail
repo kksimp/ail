@@ -701,6 +701,12 @@ pub fn Asm.mul1(mut self, r int)
     self.byte(247)
     self.modrm_reg(4, r)
 
+## `add qword [m], src`.
+pub fn Asm.alu_mr_add(mut self, m Mem, src int)
+    self.rex(1, src, index_of(m), base_of(m), false)
+    self.byte(1)
+    self.modrm_mem(src, m, 0)
+
 ## `shrd dst, src, imm`: dst = the low 64 bits of (src:dst) >> imm.
 pub fn Asm.shrd(mut self, dst int, src int, n int)
     self.rex(1, src, 0, dst, false)
@@ -1340,6 +1346,23 @@ pub fn Asm.vcvtps2pd128(mut self, dst int, src int)
 pub fn Asm.vcvtph2ps_rm(mut self, dst int, m Mem)
     self.vex_rm(1, 2, 0, 19, dst, 0, m, 0)
 
+## `vcvtps2ph m64, xmm, imm` (F16C, in x86-64-v3): four singles to four half-precision numbers in memory, rounded
+## as `imm` says (0: to nearest, ties to even, whatever MXCSR holds).
+pub fn Asm.vcvtps2ph_mr(mut self, m Mem, src int, imm int)
+    self.vex_rm(1, 3, 0, 29, src, 0, m, 1)
+    self.byte(imm)
+
+## `vandps` (84) and `vorps` (86) on xmm registers: `dst = a op b`, bit by bit.
+pub fn Asm.vps128_logic(mut self, op int, dst int, a int, b int)
+    self.vex_rr(0, 1, 0, op, dst, a, b)
+
+## `vstmxcsr m32` and `vldmxcsr m32`: the SSE control and status word to and from memory.
+pub fn Asm.vstmxcsr(mut self, m Mem)
+    self.vex_rm(0, 1, 0, 174, 3, 0, m, 0)
+
+pub fn Asm.vldmxcsr(mut self, m Mem)
+    self.vex_rm(0, 1, 0, 174, 2, 0, m, 0)
+
 ## `vpmovzxwd xmm, m64` (four words from memory to four doublewords) and `vpslld xmm, xmm, imm`: a bfloat16 is the
 ## high half of a single, so zero-extended and shifted left 16 it is the single.
 pub fn Asm.vpmovzxwd_rm128(mut self, dst int, m Mem)
@@ -1444,3 +1467,39 @@ pub fn Asm.sse_shift(mut self, kind str, r int, n int)
 pub fn Asm.cpuid(mut self)
     self.byte(15)
     self.byte(162)
+
+## Single-lane forms (native.vec.14, vecexp32.ail): `vcvtpd2ps xmm, m256` (four doubles from memory narrowed),
+## `vinsertf128 ymm dst, ymm a, xmm b, 1` (`b` into the high half), `vcmpps` and `vroundps` on ymm and xmm
+## registers, and `vpslld` (each 32-bit lane shifted left by `imm`).
+pub fn Asm.vcvtpd2ps_rm(mut self, dst int, m Mem)
+    self.vex256_rm(1, 1, 90, dst, 0, m)
+
+pub fn Asm.vinsertf128_hi(mut self, dst int, a int, b int)
+    self.vex_prefix_l(1, 3, 0, dst, 0, b, a, 1)
+    self.byte(24)
+    self.modrm_reg(dst, b)
+    self.byte(1)
+
+pub fn Asm.vcmpps_rrr(mut self, dst int, a int, b int, pred int)
+    self.vex256_rr(0, 1, 194, dst, a, b)
+    self.byte(pred)
+
+pub fn Asm.vcmpps128(mut self, dst int, a int, b int, pred int)
+    self.vex_rr(0, 1, 0, 194, dst, a, b)
+    self.byte(pred)
+
+pub fn Asm.vroundps(mut self, dst int, src int, mode int)
+    self.vex256_rr(1, 3, 8, dst, 0, src)
+    self.byte(mode)
+
+pub fn Asm.vroundps128(mut self, dst int, src int, mode int)
+    self.vex_rr(1, 3, 0, 8, dst, 0, src)
+    self.byte(mode)
+
+pub fn Asm.vpslld(mut self, dst int, src int, imm int)
+    self.vex256_rr(1, 1, 114, 6, dst, src)
+    self.byte(imm)
+
+pub fn Asm.vpslld128(mut self, dst int, src int, imm int)
+    self.vex_rr(1, 1, 0, 114, 6, dst, src)
+    self.byte(imm)

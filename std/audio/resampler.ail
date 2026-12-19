@@ -1,5 +1,6 @@
 ## std.audio.resampler: changing a signal's sample rate or length (spec
 ## std.audio.21). `to_rate` is band-limited, for converting between rates;
+## `frac` is PyTorch julius's `resample_frac`, for models trained on it;
 ## `stretch` and `linear` are the plain linear interpolation of NumPy's
 ## `interp`, for effects that want exactly that.
 
@@ -102,6 +103,93 @@ pub fn to_rate(c audio.Clip, rate int) audio.Clip
     for part in parts
         out.extend(part)
     audio.Clip(rate: rate, channels: ch, samples: out)
+
+## `c` at `rate` Hz the way PyTorch's julius `resample_frac` does it
+## (std.audio.21): a Hann-windowed sinc with 24 zero crossings a side, cutting
+## at 94.5% of the lower Nyquist frequency, each phase summing to 1, the edge
+## frames repeated outward. The result has `floor(frames * rate / c.rate)`
+## frames, sample 0 at the same instant. Models trained on julius-resampled
+## audio (Demucs) want exactly this.
+pub fn frac(c audio.Clip, rate int) audio.Clip
+    requires rate >= 1
+    if rate == c.rate
+        return c
+    g := c.rate.gcd(rate)
+    o := c.rate / g
+    w := rate / g
+    sr := o.min(w).to_float() * 0.945
+    zeros := 24.0
+    width := (zeros * o.to_float() / sr).ceil().to_int()
+    taps := 2 * width + o
+    mut ks := [0.0 for _ in 0..w * taps]
+    for i in 0..w
+        mut sum := 0.0
+        for k in 0..taps
+            idx := (k - width).to_float()
+            t0 := (idx / o.to_float() - i.to_float() / w.to_float()) * sr
+            t := t0.max(-zeros).min(zeros) * 3.141592653589793
+            win := (t / zeros / 2.0).cos()
+            v := (if t == 0.0 then 1.0 else t.sin() / t) * win * win
+            ks[i * taps + k] = v
+            sum += v
+        for k in 0..taps
+            ks[i * taps + k] = ks[i * taps + k] / sum
+    n := audio.frames(c)
+    ch := c.channels
+    m := w * n / o
+    blocks := (m + w - 1) / w
+    pieces := if blocks < 64 then 1 else 64
+    parts := [
+        frac_blocks(
+            c.samples,
+            ch,
+            n,
+            o,
+            w,
+            width,
+            taps,
+            ks,
+            q * blocks / pieces,
+            (q + 1) * blocks / pieces,
+        ) par
+        for q in 0..pieces
+    ]
+    mut out := List[float]()
+    out.reserve(blocks * w * ch)
+    for part in parts
+        out.extend(part)
+    audio.Clip(rate: rate, channels: ch, samples: out[0..m * ch])
+
+## Output blocks `from..to` of `frac`: block `f` is `w` output frames that
+## start at input frame `f * o`; tap `k` of phase `i` reads frame
+## `f * o - width + k`, clamped to the clip.
+fn frac_blocks(
+    x List[float],
+    ch int,
+    n int,
+    o int,
+    w int,
+    width int,
+    taps int,
+    ks List[float],
+    from int,
+    to int,
+) List[float]
+    mut out := [0.0 for _ in 0..(to - from) * w * ch]
+    for f in from..to
+        first := f * o - width
+        for i in 0..w
+            row := i * taps
+            for c in 0..ch
+                mut acc := 0.0
+                if first >= 0 and first + taps <= n
+                    for k in 0..taps
+                        acc += x[(first + k) * ch + c] * ks[row + k]
+                else
+                    for k in 0..taps
+                        acc += x[(first + k).max(0).min(n - 1) * ch + c] * ks[row + k]
+                out[((f - from) * w + i) * ch + c] = acc
+    out
 
 ## Phase `p` (output time `k0 + p / phases` in input frames) weighs input
 ## `k0 - half + 1 + u` by `table[p * width + u]`; each phase sums to 1.

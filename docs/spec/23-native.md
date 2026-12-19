@@ -1356,8 +1356,11 @@ writes is a `List[f32]`. When every `+ - * /` of the body is read only by its ro
 a value that holds an `f32` number (of type `f32`, a rounding to `f32`, or a constant that is one), the lanes stay
 singles and each operation is the single-precision one: the double result of two singles' sum, difference or
 product is exact and their quotient is rounded more finely than the single, so the rounding after it gives the same
-bits. `AIL_OPT_OFF=vsingle` keeps such a loop scalar, `AIL_OPT_OFF=vps` keeps its lanes doubles.
-*(ADR 1593, provisional)*
+bits. `AIL_OPT_OFF=vsingle` keeps such a loop scalar, `AIL_OPT_OFF=vps` keeps its lanes doubles. In single lanes
+`exp` of an `f32` (type.num.20) is its operations on every lane, with the scalar bits. A loop over `List[float]` whose
+every loaded element is read only by `to_f32()` and whose every stored value is an `f32` number runs in single lanes
+too: a load narrows the doubles (the rounding `to_f32()` does), a store widens them (exactly).
+`AIL_OPT_OFF=vwideps` keeps such a loop in double lanes. *(ADR 1593, ADR 1599, provisional)*
 
 ```ail rules=native.vec.14
 fn step(mut st List[f32], dt List[f32], a f32)
@@ -1573,14 +1576,16 @@ fn main()
 object each, when `S` is a struct of one to 16 fields that are each an
 `int`, `float`, `bool` or `char`, and every use of a `List[S]` in the program
 is one the in-place layout serves: `xs[i]`, `xs[i] = s`, `xs.push(s)`,
-`xs.len()`, `for` and `for mut`, a copy of the list, and passing, returning
-or storing the list itself. Element `i` is then the `8 * fields` bytes at
+`xs.len()`, `for` and `for mut`, a list literal, `filter`, `find`, `extend`
+and `concat`, a copy of the list, and passing, returning or storing the list
+itself, also inside a table's value, a `Mutex` or a channel, which hold it as
+one word. Element `i` is then the `8 * fields` bytes at
 `data + i * 8 * fields` of the list's block, and `xs[i]` is that address
 after the bounds check (type.coll.4); a field of it is read and written as a
 field of any struct. Any other use of a `List[S]` anywhere in the program (a
-list method not named here, a list literal, a comparison, text) keeps every
-`List[S]` as a list of objects. Values, copies (own.val.1), order and traps
-are the same either way. `AIL_OPT_OFF=flat` keeps every list a list of
+list method not named here, a comparison, text) keeps every `List[S]` as a
+list of objects. Values, copies (own.val.1), order and traps are the same
+either way. `AIL_OPT_OFF=flat` keeps every list a list of
 objects. *(ADR 1149; 16 fields by ADR 1161)*
 
 ```ail rules=native.flat.1

@@ -20,14 +20,22 @@ pub fn is_rows4qt_kernel(name str) bool
         or name == "rt.vec_rows4qt_3"
         or name == "rt.vec_rows4qt_2a"
         or name == "rt.vec_rows4qt_3a"
+        or name == "rt.vec_rows4qt_2s"
+        or name == "rt.vec_rows4qt_3s"
+        or name == "rt.vec_rows4qt_2sa"
+        or name == "rt.vec_rows4qt_3sa"
         or name == "rt.vec_rows4qt_ok"
 
 pub fn gen_rows4qt_kernel(mut a Asm, name str)
     match name
-        "rt.vec_rows4qt_2" => rows4qt_kernel(mut a, 2, true)
-        "rt.vec_rows4qt_3" => rows4qt_kernel(mut a, 3, true)
-        "rt.vec_rows4qt_2a" => rows4qt_kernel(mut a, 2, false)
-        "rt.vec_rows4qt_3a" => rows4qt_kernel(mut a, 3, false)
+        "rt.vec_rows4qt_2" => rows4qt_kernel(mut a, 2, true, false)
+        "rt.vec_rows4qt_3" => rows4qt_kernel(mut a, 3, true, false)
+        "rt.vec_rows4qt_2a" => rows4qt_kernel(mut a, 2, false, false)
+        "rt.vec_rows4qt_3a" => rows4qt_kernel(mut a, 3, false, false)
+        "rt.vec_rows4qt_2s" => rows4qt_kernel(mut a, 2, true, true)
+        "rt.vec_rows4qt_3s" => rows4qt_kernel(mut a, 3, true, true)
+        "rt.vec_rows4qt_2sa" => rows4qt_kernel(mut a, 2, false, true)
+        "rt.vec_rows4qt_3sa" => rows4qt_kernel(mut a, 3, false, true)
         _ => rows4_yes(mut a)
 
 ## The activation sums of the `toks` tokens (`blk[48]` bytes apart from `blk[8]`), as `q4r_xsums`.
@@ -59,6 +67,12 @@ fn q4t_xsums(mut a Asm, toks int)
 
 ## `d` and `dmin` of the four rows as four doubles in ymm12 and ymm13 (ymm14 scratch), as `q4r_halves`.
 fn q4t_halves(mut a Asm)
+    q4t_halves_s(mut a)
+    a.vcvtps2pd(12, 12)
+    a.vcvtps2pd(13, 13)
+
+## `q4t_halves` as singles: `d` of the four rows in xmm12, `dmin` in xmm13.
+fn q4t_halves_s(mut a Asm)
     for k in 0..2
         a.mov32_rm(RAX, q4r_row(2 * k, 0))
         a.mov32_rm(RDX, q4r_row(2 * k + 1, 0))
@@ -72,10 +86,11 @@ fn q4t_halves(mut a Asm)
     a.vmovdqu_rm(1, 14, at(RSP, Q4R_PERM))
     a.vpermd(12, 14, 12)
     a.vextracti128_hi(13, 12)
-    a.vcvtps2pd(12, 12)
-    a.vcvtps2pd(13, 13)
 
-fn rows4qt_kernel(mut a Asm, toks int, vnni bool)
+## `sf` (`rt.vec_rows4qt_2s`, `rt.vec_rows4qt_3s`, type.bytes.98): the fold in singles of `rows_q4_k_s`, as `q4r_fold_s` a
+## token: `t = fma(d, f32(sumi), -f32(dmin * summs))`, `acc = fma(sx, t, acc)`, each token's four singles on the stack at
+## `q4t_acc`, widened in place to doubles after the quad's last super-block.
+fn rows4qt_kernel(mut a Asm, toks int, vnni bool, sf bool)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
     a.alu_ri("sub", RSP, Q4T_FRAME)
@@ -142,27 +157,47 @@ fn rows4qt_kernel(mut a Asm, toks int, vnni bool)
         a.vphaddd(0, 12, 12, 13)
         a.vphaddd(0, 14, 14, 15)
         a.vphaddd(0, 4 * p + 1, 12, 14)
-    for p in 0..toks
-        a.vcvtdq2pd_y(4 * p, 4 * p)
-        a.vcvtdq2pd_y(4 * p + 1, 4 * p + 1)
-    q4t_halves(mut a)
-    a.mov_rm(RAX, at(RSP, Q4R_SXC))
-    for p in 0..toks
-        b := 4 * p
-        a.vpd256_rrr("fmul", 14, 12, b)
-        a.vpd256_rrr("fmul", 15, 13, b + 1)
-        a.vpd256_rrr("fsub", 14, 14, 15)
-        a.vbroadcastsd_m(15, at(RAX, 8 * p))
-        a.vpd256_rrr("fmul", 14, 15, 14)
-        a.vmovupd_rm(15, at(RSP, q4t_acc(p)))
-        a.vpd256_rrr("fadd", 15, 15, 14)
-        a.vmovupd_mr(at(RSP, q4t_acc(p)), 15)
+    if sf
+        q4t_halves_s(mut a)
+        a.mov_rm(RAX, at(RSP, Q4R_SXC))
+        for p in 0..toks
+            b := 4 * p
+            a.rqf_cvtdq2ps(0, b, b)
+            a.rqf_cvtdq2ps(0, b + 1, b + 1)
+            a.vps128_rrr("fmul", b + 1, 13, b + 1)
+            a.rqf_fmsub213ps_rr(0, b, 12, b + 1)
+            a.vbroadcastsd_m(14, at(RAX, 8 * p))
+            a.vcvtpd2ps(14, 14)
+            a.vmovdqu_rm(0, 15, at(RSP, q4t_acc(p)))
+            a.rqf_fmadd231ps_rr(0, 15, 14, b)
+            a.vmovdqu_mr(0, at(RSP, q4t_acc(p)), 15)
+    else
+        for p in 0..toks
+            a.vcvtdq2pd_y(4 * p, 4 * p)
+            a.vcvtdq2pd_y(4 * p + 1, 4 * p + 1)
+        q4t_halves(mut a)
+        a.mov_rm(RAX, at(RSP, Q4R_SXC))
+        for p in 0..toks
+            b := 4 * p
+            a.vpd256_rrr("fmul", 14, 12, b)
+            a.vpd256_rrr("fmul", 15, 13, b + 1)
+            a.vpd256_rrr("fsub", 14, 14, 15)
+            a.vbroadcastsd_m(15, at(RAX, 8 * p))
+            a.vpd256_rrr("fmul", 14, 15, 14)
+            a.vmovupd_rm(15, at(RSP, q4t_acc(p)))
+            a.vpd256_rrr("fadd", 15, 15, 14)
+            a.vmovupd_mr(at(RSP, q4t_acc(p)), 15)
     a.alu_mi("add", at(RSP, Q4R_SXC), 8 * toks)
     a.alu_ri("add", RSI, 144)
     a.alu_ri("add", RCX, 256)
     a.alu_ri("add", RBX, 16)
     a.alu_ri("sub", F12, 1)
     a.jcc(CC_NE, sb)
+    if sf
+        for p in 0..toks
+            a.vmovdqu_rm(0, 15, at(RSP, q4t_acc(p)))
+            a.vcvtps2pd(15, 15)
+            a.vmovupd_mr(at(RSP, q4t_acc(p)), 15)
     # The quad's sums, row by row, the token the faster index.
     a.mov_rm(RCX, at(RDI, 40))
     for r in 0..4

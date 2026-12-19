@@ -1,0 +1,62 @@
+## `rt.vec_sscan(blk)` (type.coll.41, ADR 1602) on ARM64: `selective_scan`'s step, columns 0 to `blk[64] - 1` (a
+## multiple of 16), four singles a q register (compiler/rt/native/sscan.ail's `sscan_cols` is the definition). Sixteen
+## columns at a time: their `o` (v16 to v19), `x` (v20 to v23) and `a` (v24 to v27) stay in registers while the rows go
+## by; per row the four quarters of the row are loaded (v0 to v3), `b[i]` and then `c[i]` loaded and spread to v4, and
+## every product and sum is its own `fmul` or `fadd` (no fused multiply-add), in the definition's order. The state is
+## stored once a row. Only v0 to v7 and v16 to v31 are used (v8 to v15 are kept by AIL callers).
+## x0 = blk (words: 8 `o`, 16 `a`, 24 `x`, 32 `b`, 40 `c`, 56 m, 64 columns left, 72 the block's first row, 80 4
+## stride); x1 the row, x2 the block's `o`, x3 its `a`, x4 i, x5 its `x`, x6 `b`, x7 `c`, x9 4 stride, x10 m, x11 the
+## block's first row, x13 the columns left.
+use codegen
+
+pub fn is_sscan_kernel(name str) bool
+    name == "rt.vec_sscan"
+
+pub fn gen_sscan_kernel(mut a Asm)
+    a.ldr(2, 0, 8)
+    a.ldr(3, 0, 16)
+    a.ldr(5, 0, 24)
+    a.ldr(6, 0, 32)
+    a.ldr(7, 0, 40)
+    a.ldr(10, 0, 56)
+    a.ldr(13, 0, 64)
+    a.ldr(11, 0, 72)
+    a.ldr(9, 0, 80)
+    blocks := a.label()
+    a.bind(blocks)
+    a.mov_rr(1, 11)
+    for c in 0..4
+        a.ldr_q(16 + c, 2, 16 * c)
+        a.ldr_q(20 + c, 5, 16 * c)
+        a.ldr_q(24 + c, 3, 16 * c)
+    a.mov_ri(4, 0)
+    rows := a.label()
+    a.bind(rows)
+    # e = x * a + b[i] * x[j]
+    a.ldr_s_idx(4, 6, 4)
+    a.vdup4(4, 4)
+    for c in 0..4
+        a.ldr_q(c, 1, 16 * c)
+        a.vop4("fmul", c, c, 24 + c)
+        a.vop4("fmul", 5, 20 + c, 4)
+        a.vop4("fadd", c, c, 5)
+        a.str_q(c, 1, 16 * c)
+    # o = o + e * c[i]
+    a.ldr_s_idx(4, 7, 4)
+    a.vdup4(4, 4)
+    for c in 0..4
+        a.vop4("fmul", 5, c, 4)
+        a.vop4("fadd", 16 + c, 16 + c, 5)
+    a.alu_rr("add", 1, 1, 9)
+    a.alu_ri("add", 4, 4, 1)
+    a.cmp_rr(4, 10)
+    a.b_cond(NE, rows)
+    for c in 0..4
+        a.str_q(16 + c, 2, 16 * c)
+    a.alu_ri("add", 2, 2, 64)
+    a.alu_ri("add", 3, 3, 64)
+    a.alu_ri("add", 5, 5, 64)
+    a.alu_ri("add", 11, 11, 64)
+    a.alu_ri("subs", 13, 13, 16)
+    a.b_cond(NE, blocks)
+    a.ret()

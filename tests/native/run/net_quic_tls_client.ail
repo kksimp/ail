@@ -1,7 +1,8 @@
 # `net.quic_tls_client` (std.net.122-124) against `net.quic_tls` in the same
 # program: CRYPTO bytes pumped by level between the two, the same secrets on
 # both sides, the transport parameters each way, and the client's refusals
-# and failures. aioquic's server is tools/native-tls/quic-check.sh.
+# and failures, with a SHA-256 and a SHA-384 suite. aioquic's server is
+# tools/native-tls/quic-check.sh.
 use std.net
 
 ## Move CRYPTO bytes between the two until neither has more; false after a failure.
@@ -100,6 +101,14 @@ fn main() !
         print("wrong level: {err.kind} alert {c6.alert()}")
     c6.feed(0, b"\x02") else err
         print("after a failure: {err.message}")
+    # A SHA-384 suite: the transcript's running hash has its own word, apart from the client's fields.
+    l384 := net.listen_tls_certs("127.0.0.1:0", certs, ["http/1.1"])?
+    l384.tls_suites(["TLS_AES_256_GCM_SHA384"])?
+    s6 := net.quic_tls(l384, ["h3"], b"")?
+    c8 := net.quic_tls_client("a.test", options(ca_pem(), ["h3"]), b"")?
+    ok4 := pump(c8, s6)
+    print("{c8.suite()}: pumped {ok4}, done {c8.done()}, secrets {c8.secret(3, true) == s6.secret(3, false)}")
+    l384.close()
     # Refusals at the call.
     for alpn in [List[str](), [""]]
         if _ := net.quic_tls_client("a.test", options("", alpn), b"")

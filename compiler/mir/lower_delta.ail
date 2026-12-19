@@ -1,0 +1,46 @@
+## `s.delta_rule(at, n, d, k, q, g, k2, ou)` (type.coll.40), `s.selective_scan(at, n, stride, a, x, b, c, ou)`
+## (type.coll.41) and `s.wkv7(at, n, w, k, b, r, nk, v, ou)` (type.coll.42) on a `List[f32]` (ADR 1602): by
+## `rt.list_f32_delta_rule` (rt/native/delta.ail) after `rt.delta_check`, `rt.list_f32_selective_scan`
+## (rt/native/sscan.ail) after `rt.sscan_check` and `rt.list_f32_wkv7` (rt/native/wkv7.ail) after `rt.wkv7_check`; a
+## failure is a call of the file's trap function in a cold block.
+use ast
+
+## The call; none (not this call) for a receiver or arguments it does not take.
+fn Lower.delta_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast.Pos) Val?
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    s := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if s.ty != Ty.List(Ty.F32)
+        return none
+    scan := name == "selective_scan"
+    wkv := name == "wkv7"
+    na := if wkv then 9 else 8
+    mut ids := List[int]()
+    for i in 0..na
+        want := if i < 2 or i == na - 1 or (scan and i == 2) then Ty.Int else Ty.List(Ty.F32)
+        v := if want == Ty.Int then self.lower_value(args[i].value, Ty.Int)? else deref_use(
+            self.lower_value(args[i].value, none)?,
+            expr_pos(args[i].value),
+        )
+        if v.ty != want
+            return self.unsupported(npos, "`.{name}()` with these arguments")
+        ids.push(v.id)
+    mut cargs := [s.id]
+    cargs.extend(ids)
+    file := if wkv then "wkv7" elif scan then "sscan" else "delta"
+    code := call("rt.{file}_check", cargs, Ty.Int)
+    fail := new_block()
+    self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts(
+        if wkv then "type.coll.42" elif scan then "type.coll.41" else "type.coll.40",
+        npos,
+    )
+    call("rt.{file}_trap", [code, texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+    call("rt.list_f32_{name}", cargs, Ty.Unit)
+    Val(id: -1, ty: Ty.Unit)

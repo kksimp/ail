@@ -24,6 +24,11 @@ inputs in their own order and want `mid * (sum - s * k)` with `mid` -0.5 (0 for 
   as above, returned in `block_i8`'s lanes with `sx` and `cx` interleaved (`group_index * tokens + token`), which is what the
   rows calls take for a prefill block. It replaces the caller's per-token concatenation, `block_i8` call and interleaving
   loops. A separate name, not a fourth argument to `pack_i8_rows`: the built-in method table has one signature a name.
+- `sx.pack_i8_rows_block_of(xs, t0, group, mid, tokens)` (amendment, 2026-12-18): the same block from the rows
+  `xs[t0..t0 + tokens]` of a `List[List[float]]`, read in place. ail-llm keeps a prompt's activations one list a token and
+  joined each block into one list first; on a 4-thread Granite H prompt that copy was 2.2% of the CPU. A new name, for the
+  same reason as above; rejected: a `List[float]` view of several rows (no such type), and packing token by token into the
+  block's lanes from the caller (the interleave needs every token's planes first).
 - On a 2.3 GHz x86-64 container, one thread, groups of 32: 17 us for 8,960 inputs against 30 us for the plain AIL loop
   (ail-llm's loop with pushes is slower still); 1,536 inputs about 3 us for both. The in-order `sum` of each group is a chain
   of dependent adds and bounds both; M2 numbers are not measured.

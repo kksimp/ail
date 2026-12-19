@@ -1,0 +1,67 @@
+## `rt.vec_sscan(blk)` (type.coll.41, ADR 1602): columns 0 to `blk[64] - 1` (a multiple of 16) of `selective_scan`'s
+## step (compiler/rt/native/sscan.ail, whose `sscan_cols` is the definition) on x86-64 with AVX2, eight singles a ymm
+## register. Sixteen columns at a time: their `o` (ymm0, ymm1), `x` (ymm2, ymm3) and `a` (ymm4, ymm5) stay in registers
+## while the rows go by; per row the two halves of the row are loaded (ymm6, ymm7), `b[i]` and then `c[i]` broadcast to
+## ymm14, and every product and sum is its own `vmulps` or `vaddps` (no fused multiply-add), in the definition's order,
+## so each column's sum is added in row order and the numbers are the definition's. The state is stored once a row.
+## rdi = blk (words: 8 `o`, 16 `a`, 24 `x`, 32 `b`, 40 `c`, 64 columns left, 72 the block's first row, 80 4 stride,
+## 88 4 m); rsi the row, r8 the block's `o`, r9 its `a`, r11 its `x`, r10 4 i, rdx `b`, rcx `c`. Only ymm0 to ymm7, ymm14
+## and ymm15, which no AIL caller keeps, are used.
+use codegen
+
+pub fn is_sscan_kernel(name str) bool
+    name == "rt.vec_sscan"
+
+fn sps(mut a Asm, op str, d int, x int, y int)
+    a.vps256_rrr(op, d, x, y)
+
+pub fn gen_sscan_kernel(mut a Asm)
+    a.mov_rm(R8, at(RDI, 8))
+    a.mov_rm(R9, at(RDI, 16))
+    a.mov_rm(R11, at(RDI, 24))
+    a.mov_rm(RDX, at(RDI, 32))
+    a.mov_rm(RCX, at(RDI, 40))
+    blocks := a.label()
+    a.bind(blocks)
+    a.mov_rm(RSI, at(RDI, 72))
+    a.vmovups_rm(0, at(R8, 0))
+    a.vmovups_rm(1, at(R8, 32))
+    a.vmovups_rm(2, at(R11, 0))
+    a.vmovups_rm(3, at(R11, 32))
+    a.vmovups_rm(4, at(R9, 0))
+    a.vmovups_rm(5, at(R9, 32))
+    a.alu_rr("xor", R10, R10)
+    rows := a.label()
+    a.bind(rows)
+    # e = x * a + b[i] * x[j]
+    a.vbroadcastss_rm(14, at_index(RDX, R10, 1, 0))
+    a.vmovups_rm(6, at(RSI, 0))
+    a.vmovups_rm(7, at(RSI, 32))
+    sps(mut a, "fmul", 6, 6, 4)
+    sps(mut a, "fmul", 7, 7, 5)
+    sps(mut a, "fmul", 15, 2, 14)
+    sps(mut a, "fadd", 6, 6, 15)
+    sps(mut a, "fmul", 15, 3, 14)
+    sps(mut a, "fadd", 7, 7, 15)
+    a.vmovups_mr(at(RSI, 0), 6)
+    a.vmovups_mr(at(RSI, 32), 7)
+    # o = o + e * c[i]
+    a.vbroadcastss_rm(14, at_index(RCX, R10, 1, 0))
+    sps(mut a, "fmul", 15, 6, 14)
+    sps(mut a, "fadd", 0, 0, 15)
+    sps(mut a, "fmul", 15, 7, 14)
+    sps(mut a, "fadd", 1, 1, 15)
+    a.alu_rm("add", RSI, at(RDI, 80))
+    a.alu_ri("add", R10, 4)
+    a.alu_rm("cmp", R10, at(RDI, 88))
+    a.jcc(CC_NE, rows)
+    a.vmovups_mr(at(R8, 0), 0)
+    a.vmovups_mr(at(R8, 32), 1)
+    a.alu_ri("add", R8, 64)
+    a.alu_ri("add", R9, 64)
+    a.alu_ri("add", R11, 64)
+    a.alu_mi("add", at(RDI, 72), 64)
+    a.alu_mi("sub", at(RDI, 64), 16)
+    a.jcc(CC_NE, blocks)
+    a.vzeroupper()
+    a.ret()

@@ -1,0 +1,116 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `s.selective_scan(at, n, stride, a, x, b, c, ou)` on a `List[f32]` (type.coll.41, ADR 1602): one step of a
+## selective scan (Mamba-2) over the `m = b.len()` rows of `n` singles from `s[at]`, `stride` apart, with the outputs
+## `o` (`s[ou..ou + n]`) added down the rows in row order. Row `i`, column `j`, every operation rounded to `f32`:
+##   e = x * a[j] + b[i] * x[j]    (x the element; the two products, then their sum)
+##   o[j] = o[j] + e * c[i]
+##   x = e
+## The assembled kernel (`vec_sscan`, compiler/x64 and compiler/a64 kernels_sscan.ail) keeps 16 columns of `o`, `a` and
+## `x` in registers across the rows; the columns past the last 16 are this file's loop. The numbers are the same.
+
+## Why a call does not run: 0 for none, else a code of `sscan_trap`.
+fn sscan_check(
+    s List[int],
+    at int,
+    n int,
+    stride int,
+    a List[int],
+    x List[int],
+    b List[int],
+    c List[int],
+    ou int,
+) int
+    m := load64(list_addr(b))
+    if n < 0 or n > 65536 or m > 65536 or stride < n or stride > 16777216
+        return 1
+    if load64(list_addr(a)) != n or load64(list_addr(x)) != n or load64(list_addr(c)) != m
+        return 2
+    sn := load64(list_addr(s))
+    end := if m == 0 then at else at + (m - 1) * stride + n
+    if at < 0 or ou < 0 or end > sn or ou > sn - n
+        return 3
+    if ou < end and at < ou + n and m > 0 and n > 0
+        return 4
+    0
+
+fn sscan_trap(code int, head str, tail str)
+    flush()
+    out_str(head)
+    if code == 1
+        out_str("`selective_scan` takes at most 65536 columns and rows, and a `stride` from `n` to 16777216\n")
+    elif code == 2
+        out_str("`selective_scan` needs `a` and `x` `n` long and `c` as long as `b`\n")
+    elif code == 3
+        out_str("`selective_scan` needs the rows from `at` and the outputs from `ou` inside the list\n")
+    else
+        out_str("`selective_scan` needs the outputs apart from the rows\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)
+
+## The call, after `sscan_check`.
+fn list_f32_selective_scan(
+    s List[int],
+    at int,
+    n int,
+    stride int,
+    a List[int],
+    x List[int],
+    b List[int],
+    c List[int],
+    ou int,
+)
+    m := load64(list_addr(b))
+    if m == 0 or n == 0
+        return
+    base := load64(list_addr(s) + 16)
+    # The thread's scratch (rows.ail): a heap block a call took the heap's lock (a call a head and token).
+    mut blk := rows_scratch(96)
+    if blk == 0
+        blk = alloc_raw(96, KIND_ATOMIC)
+    store64(blk, base + 4 * at)
+    store64(blk + 8, base + 4 * ou)
+    store64(blk + 16, load64(list_addr(a) + 16))
+    store64(blk + 24, load64(list_addr(x) + 16))
+    store64(blk + 32, load64(list_addr(b) + 16))
+    store64(blk + 40, load64(list_addr(c) + 16))
+    store64(blk + 48, n)
+    store64(blk + 56, m)
+    store64(blk + 72, base + 4 * at)
+    store64(blk + 80, 4 * stride)
+    store64(blk + 88, 4 * m)
+    # The columns past the last whole block of 16 first, then the blocks in the kernel (each column's numbers depend on
+    # that column alone; the kernel moves the block's words on).
+    j0 := n / 16 * 16
+    if j0 < n
+        sscan_cols(blk, j0, n)
+    if j0 > 0
+        store64(blk + 64, j0)
+        vec_sscan(blk)
+
+## Columns `j0` to `j1 - 1` of the step, row after row; each column's sum in row order.
+fn sscan_cols(blk int, j0 int, j1 int)
+    sp := load64(blk)
+    op := load64(blk + 8)
+    ap := load64(blk + 16)
+    xp := load64(blk + 24)
+    bp := load64(blk + 32)
+    cp := load64(blk + 40)
+    m := load64(blk + 56)
+    st := load64(blk + 80)
+    for i in 0..m
+        r := sp + st * i
+        bi := loadf32(bp + 4 * i)
+        ci := loadf32(cp + 4 * i)
+        for j in j0..j1
+            e := f32_round(f32_round(loadf32(r + 4 * j) * loadf32(ap + 4 * j)) + f32_round(bi * loadf32(xp + 4 * j)))
+            storef32(r + 4 * j, e)
+            storef32(op + 4 * j, f32_round(loadf32(op + 4 * j) + f32_round(e * ci)))
+
+## The kernel: columns 0 to `blk[64] - 1` (a multiple of 16, not 0) of `sscan_cols` (compiler/x64/kernels_sscan.ail,
+## compiler/a64/kernels_sscan.ail); this body is its definition.
+fn vec_sscan(blk int)
+    sscan_cols(blk, 0, load64(blk + 64))

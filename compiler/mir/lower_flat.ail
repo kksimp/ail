@@ -29,6 +29,10 @@
 ## nothing changes the list meanwhile, so no kept value is such an address.
 use ast
 
+## The name of a `copy` that moves an address between the types of a value
+## and the word it starts at (`addr_copy`); `flat_scan` passes over it.
+FLAT_ADDR := "flat.addr"
+
 ## The most fields a struct kept in place may have.
 FLAT_MAX_FIELDS := 16
 
@@ -258,6 +262,24 @@ fn Lower.elem_get(mut self, l int, i int, elem Ty) int
         return self.flat_at(l, i, n, 0 - 1)
     op("get", [l, i], elem)
 
+## Element `i` (below the length) of list `l` as a value of its own: an element kept in
+## place is copied out of the list into an object, as a list of objects would give one.
+fn Lower.flat_elem_value(mut self, l int, i int, elem Ty) int
+    if n := self.flat_struct(elem)
+        return self.copy_value(Val(id: self.flat_at(l, i, n, 0 - 1), ty: elem))
+    op("get", [l, i], elem)
+
+## `xs.extend(ys)` on an in-place list of `elem`: each element of `ys` (a list of its own,
+## copied when it was read from a place) pushed onto `xs` field by field; false when `xs`
+## keeps objects. The length of `ys` is read once, so `ys` may be `xs`.
+fn Lower.flat_extend(mut self, xs int, ys int, elem Ty) bool
+    n := self.flat_struct(elem) else return false
+    c := self.count_open(op("len", [ys], Ty.Int))
+    room := call(self.flat_push_fn(n), [xs, konst(self.flat_bytes(n), Ty.Int)], elem)
+    self.flat_fill(room, self.flat_at(ys, c.i, n, 0 - 1), n)
+    self.count_close(c)
+    true
+
 ## Copy the fields of the struct at `src` to the element at `dst`.
 fn Lower.flat_fill(mut self, dst int, src int, n str)
     slots := structs[n]
@@ -313,6 +335,16 @@ fn Lower.flat_push(mut self, r Val, n str, v Val, arg ast.Expr, npos ast.Pos) Va
             Val(id: last, ty: Ty.Int),
         )
     Val(id: 0 - 1, ty: Ty.Unit)
+
+## The items `vs` of a list literal into `l`, a new list of `elem`, when it keeps its
+## elements in place; false otherwise. Each item is already its own value (a copy when it
+## was read from a place), so its fields are moved into the element as they are.
+fn Lower.flat_fill_lit(mut self, l int, vs List[int], elem Ty) bool
+    n := self.flat_struct(elem) else return false
+    for v in vs
+        room := call(self.flat_push_fn(n), [l, konst(self.flat_bytes(n), Ty.Int)], elem)
+        self.flat_fill(room, v, n)
+    true
 
 ## A copy of the in-place list `v` (own.val.1), or none when it is not one.
 fn Lower.flat_copy(mut self, v Val) int?
@@ -414,8 +446,11 @@ fn flat_plain(t Ty) bool
         _ => false
 
 ## Add to `found` the in-place structs `t` holds a list of, through
-## collections, optionals, tuples and the fields of structs and enums.
-fn Lower.flat_walk(self, t Ty, mut seen Set[str], mut found List[str])
+## collections, optionals, tuples and the fields of structs and enums. With
+## `words`, a table whose values hold a struct is passed over: the runtime
+## keeps such values as words it never reads into (`value_mode` 0, the copy
+## is `copy.Map[...]`), so the lists inside them are the compiler's alone.
+fn Lower.flat_walk(self, t Ty, mut seen Set[str], mut found List[str], words bool)
     if flat_plain(t)
         return
     match t
@@ -424,27 +459,39 @@ fn Lower.flat_walk(self, t Ty, mut seen Set[str], mut found List[str])
                 Struct(n) =>
                     if self.flat_shape(n) and not found.contains(n)
                         found.push(n)
-                _ => self.flat_walk(e, mut seen, mut found)
+                _ => self.flat_walk(e, mut seen, mut found, words)
         Map(k, v) =>
-            self.flat_walk(k, mut seen, mut found)
-            self.flat_walk(v, mut seen, mut found)
-        Set(e) => self.flat_walk(e, mut seen, mut found)
-        Opt(e) => self.flat_walk(e, mut seen, mut found)
-        Ref(e) => self.flat_walk(e, mut seen, mut found)
-        Ptr(e) => self.flat_walk(e, mut seen, mut found)
-        Atomic(e) => self.flat_walk(e, mut seen, mut found)
-        Chan(e) => self.flat_walk(e, mut seen, mut found)
-        Mutex(e) => self.flat_walk(e, mut seen, mut found)
+            self.flat_walk(k, mut seen, mut found, words)
+            if words and value_mode(v)[0] == 0 and holds_struct(v)
+                return
+            self.flat_walk(v, mut seen, mut found, words)
+        Set(e) => self.flat_walk(e, mut seen, mut found, words)
+        Opt(e) => self.flat_walk(e, mut seen, mut found, words)
+        Ptr(e) => self.flat_walk(e, mut seen, mut found, words)
+        # A handle is one word to the runtime's other code: what it holds is read only by the
+        # compiler's code and its own calls (`flat_scan_values`).
+        Ref(e) =>
+            if not words
+                self.flat_walk(e, mut seen, mut found, words)
+        Atomic(e) =>
+            if not words
+                self.flat_walk(e, mut seen, mut found, words)
+        Chan(e) =>
+            if not words
+                self.flat_walk(e, mut seen, mut found, words)
+        Mutex(e) =>
+            if not words
+                self.flat_walk(e, mut seen, mut found, words)
         Tuple(es) =>
             for e in es
-                self.flat_walk(e, mut seen, mut found)
+                self.flat_walk(e, mut seen, mut found, words)
         Struct(n) =>
             if seen.contains(n)
                 return
             seen.add(n)
             slots := structs.get(n) else return
             for s in slots
-                self.flat_walk(s.ty, mut seen, mut found)
+                self.flat_walk(s.ty, mut seen, mut found, words)
         Enum(n) =>
             if seen.contains("enum {n}")
                 return
@@ -452,18 +499,22 @@ fn Lower.flat_walk(self, t Ty, mut seen Set[str], mut found List[str])
             cases := enums.get(n) else return
             for c in cases
                 for s in c.fields
-                    self.flat_walk(s.ty, mut seen, mut found)
+                    self.flat_walk(s.ty, mut seen, mut found, words)
         _ => return
 
 ## Box every in-place struct that `t` holds a list of.
 fn Lower.flat_box_held(mut self, t Ty)
+    self.flat_box_held_by(t, false)
+
+## `flat_box_held` for a value handed to the runtime's own code (`words`, `flat_walk`).
+fn Lower.flat_box_held_by(mut self, t Ty, words bool)
     if flat_plain(t)
         return
-    key := t.name()
+    key := if words then "rt {t.name()}" else t.name()
     if not flat.held.contains(key)
         mut seen := Set[str]()
         mut found := List[str]()
-        self.flat_walk(t, mut seen, mut found)
+        self.flat_walk(t, mut seen, mut found, words)
         flat.held[key] = found
     names_held := flat.held[key]
     for n in names_held
@@ -507,24 +558,56 @@ fn Lower.flat_scan(mut self)
                 if flat.report
                     flat.cause = "`{fname}` reads the memory of a value that holds such a list"
                 self.flat_box_held(addr_ty)
-            elif i.op == "copy" and i.dst >= 0
+            elif i.op == "copy" and i.dst >= 0 and i.name != FLAT_ADDR
                 # A value given another type is read as that type from here on.
                 from_ty := vals[i.arg(0)]
                 to_ty := vals[i.dst]
                 if not (flat_plain(from_ty) and flat_plain(to_ty))
                     and from_ty.name() != to_ty.name()
+                    and not flat_opt_of(from_ty, to_ty)
+                    and not flat_opt_of(to_ty, from_ty)
                     if flat.report
                         flat.cause = "`{fname}` uses a value that holds such a list as another type"
                     self.flat_box_held(from_ty)
                     self.flat_box_held(to_ty)
 
+## Whether `b` is `a?`: an optional holds its value as the same word, so the
+## lists in it keep their layout.
+fn flat_opt_of(a Ty, b Ty) bool
+    match b
+        Opt(e) => e.name() == a.name()
+        _ => false
+
 fn Lower.flat_scan_values(mut self, i Inst)
+    # A `Mutex`, a channel and a `select` keep each value as one word, which the compiler's own code
+    # copies in (`copy_if_place`) and reads.
+    if i.name.starts_with("rt.mutex_")
+        or i.name.starts_with("rt.chan_")
+        or i.name.starts_with("rt.sel_")
+        return
+    # A table's and a list's own calls move a struct as one word and never read into it
+    # (a table copies such values with `copy.Map[...]`, a list with `copy.List[...]`): only
+    # a list of structs they make or fill themselves must hold objects.
+    words := i.name.starts_with("rt.map_") or i.name.starts_with("rt.list_")
     for a in i.operands()
-        arg_ty := vals[a]
-        self.flat_box_held(arg_ty)
+        self.flat_scan_word(vals[a], words)
     if i.dst >= 0
-        dst_ty := vals[i.dst]
-        self.flat_box_held(dst_ty)
+        self.flat_scan_word(vals[i.dst], words)
+
+## `flat_scan_values` for one value of type `t`.
+fn Lower.flat_scan_word(mut self, t Ty, words bool)
+    if not words
+        self.flat_box_held_by(t, true)
+        return
+    if is_struct_ty(t)
+        return
+    match t
+        List(e) =>
+            if is_struct_ty(e)
+                self.flat_box_elems(t)
+            else
+                self.flat_box_held_by(t, true)
+        _ => self.flat_box_held_by(t, true)
 
 # ---- the report of `ail perf --explain` (tool.perf.1) ----
 

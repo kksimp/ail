@@ -1,0 +1,58 @@
+# type.bytes.59 (ADR 1484): `sx.pack_i8_rows_block_of(xs, t0, group, mid, tokens)` against `pack_i8_rows_block` of the
+# rows `xs[t0..t0 + tokens]` joined: the same bytes and the same scales and corrections.
+
+fn noise(n int, seed int, scale float) List[float]
+    mut x := seed
+    mut xs := List[float]()
+    for i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        v := (((x >> 33) & 65535) - 32768).to_float() / 32768.0 * scale
+        xs.push(if i % 37 == 5 then 0.0 else v)
+    xs
+
+fn check(xs List[List[float]], t0 int, group int, mid float, tokens int) int
+    mut run := List[float]()
+    for t in t0..t0 + tokens
+        run.extend(xs[t])
+    mut want_sx := List[float]()
+    want := want_sx.pack_i8_rows_block(run, group, mid, tokens)
+    mut got_sx := [9.0, 9.0]
+    got := got_sx.pack_i8_rows_block_of(xs, t0, group, mid, tokens)
+    if got.len() != want.len() or got_sx.len() != want_sx.len()
+        return 1
+    mut bad := 0
+    for i in 0..got.len()
+        if got.u8(i) != want.u8(i)
+            bad += 1
+    for i in 0..got_sx.len()
+        if got_sx[i] != want_sx[i]
+            bad += 1
+    bad
+
+fn main()
+    mut bad := 0
+    mut runs := 0
+    for tokens in [1, 2, 3, 4, 5, 8, 9, 16]
+        for group in [2, 16, 32, 256]
+            for groups in [1, 2, 7]
+                cols := group * groups
+                if cols % 4 != 0
+                    continue
+                mut xs := List[List[float]]()
+                for r in 0..tokens + 3
+                    xs.push(noise(cols, r * 131 + group + groups, if r == 1 then 0.0 else 3.0))
+                for t0 in [0, 3]
+                    bad += check(xs, t0, group, -0.5, tokens)
+                    bad += check(xs, t0, group, 0.0, tokens)
+                    runs += 2
+    mut sx := List[float]()
+    xs := [[1.0, 2.0, 3.0, 4.0], [-4.0, 0.0, 2.0, 1.0]]
+    d := sx.pack_i8_rows_block_of(xs, 0, 4, -0.5, 2)
+    print(d.len())
+    print([d.i8(k) for k in 0..8])
+    print(sx.len())
+    # One row, from the second.
+    print(sx.pack_i8_rows_block_of(xs, 1, 4, 0.0, 1).i8(0))
+    # Empty rows: no bytes.
+    print(sx.pack_i8_rows_block_of([List[float](), List[float]()], 0, 4, -0.5, 2).len())
+    print("runs {runs} bad {bad}")

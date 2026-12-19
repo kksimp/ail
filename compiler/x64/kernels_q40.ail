@@ -48,7 +48,8 @@ pub fn gen_q40_kernel(mut a Asm, name str)
     a.alu_ri("cmp", RDX, 4)
     a.jcc(CC_B, tail)
     # The weights 1 KiB ahead: the loads stalled here (exact-mode Q4_0 decode +10-20% on the cloud box).
-    a.prefetch(at(RDI, 1024), 1)
+    for d in pf_span(72)
+        a.prefetch(at(RDI, 1024 + d), 1)
     for k in 0..4
         q40_block(mut a, 18 * k + 2, 32 * k, 8 + k)
     a.vphaddd256(8, 8, 9)
@@ -83,3 +84,14 @@ pub fn gen_q40_kernel(mut a Asm, name str)
     a.bind(done)
     a.vzeroupper()
     a.ret()
+
+## The offsets to prefetch so that a step of `bs` bytes through one stream asks for every cache line it reads: points 64
+## bytes apart and its last byte (one prefetch a step left out a line of each IQ4_XS super-block, ~1 in 3 of IQ3_XXS's).
+fn pf_span(bs int) List[int]
+    mut ds := List[int]()
+    mut d := 0
+    while d < bs - 1
+        ds.push(d)
+        d += 64
+    ds.push(bs - 1)
+    ds
