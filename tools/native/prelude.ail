@@ -757,6 +757,16 @@ fn Json.set(mut self, key str, value Json)
         members.push(JsonMember(key: key, value: value))
     self = Json.Obj(members)
 
+## The string items of the array member `key`, other items skipped; `none` when
+## the member is missing or not an array (json.query.7).
+fn Json.strs(self, key str) List[str]?
+    items := self.arr(key)?
+    mut out := List[str]()
+    for x in items
+        if s := x.as_str()
+            out.push(s)
+    out
+
 ## The value at a JSON Pointer (RFC 6901), or `none` (json.pointer.1).
 fn Json.pointer(self, path str) Json?
     if path == ""
@@ -937,6 +947,18 @@ fn json_of_opt[T ToJson](v T?) Json
     if x := v
         return x.to_json()
     Json.Null
+
+## A copy with member `key` set to the JSON of `value` when it is present, and
+## left out, removed if there, when it is `none`, as an encoder leaves out a
+## missing optional; traps unless this is an object (json.query.7). It is in
+## this part, read when a program names `with_opt` too (json.prelude.1).
+fn Json.with_opt[T ToJson](self, key str, value T?) Json
+    if x := value
+        mut o := self
+        o.set(key, x.to_json())
+        return o
+    members := self.as_obj() else unreachable("json.query.7: `with_opt` needs a JSON object")
+    Json.Obj([m for m in members if m.key != key])
 
 ## A type that can be read from JSON. `impl FromJson for T` with no
 ## functions derives `from_json` with `derive_from_json` (ct.derive.2,

@@ -1,4 +1,4 @@
-# 1632. `std.safetensors`: the safetensors weight file read in place
+# 1636. `std.safetensors`: the safetensors weight file read in place
 
 - **Status:** Accepted (experimental; number provisional until the integrator assigns one)
 - **Date:** 2026-12-19

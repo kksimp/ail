@@ -1037,7 +1037,7 @@ the products (`quant.gemm_f_job_threads`) and the flash attention. `dit.open(dev
 `cols` (a column range of token-major rows into another's) and `half` (to half precision, the layout the flash attention
 reads). f32 in the GPU's order, not the CPU's bits. Plain threadgroup kernels: Metal and Vulkan (std.gpu.61).
 `attn_flash_mx` attends every query to every key when the batch sits past the keys: `pos0 = n - 1`, `ntok = n`, one part
-of `span = n`. tests/cases/std_gpu_dit.ail checks each job against the same arithmetic on the CPU. *(ADR 1633, provisional)*
+of `span = n`. tests/cases/std_gpu_dit.ail checks each job against the same arithmetic on the CPU. *(ADR 1637, provisional)*
 
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 

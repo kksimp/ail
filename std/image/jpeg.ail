@@ -117,18 +117,15 @@ struct Dec
     eobrun int
     adobe int
     orientation int
-    # progressive coefficients, biased by 32768
+    # the coefficients of every block, biased by 32768: the scans fill them, then `finish`
+    # runs the IDCT over block rows in parallel
     coef List[u16]
-    # sample planes: (bw * ss) x (bh * ss) bytes per component
+    # sample planes: (bw * ss) x (bh * ss) bytes per component, made by `finish`
     plane List[u8]
     # sizes of coef and plane, which are allocated at the first scan, not at the frame header (info reads no scan)
     coef_n int
     plane_n int
     planes bool
-    blk List[int]
-    wpos List[int]
-    nac int
-    ws List[int]
     fail str
 
 impl Default for Dec
@@ -147,9 +144,6 @@ fn new_dec(data bytes) Dec
     s.mincode = [0 for _ in 0..(8 * 17)]
     s.syms = bytes.zeros(8 * 256).to_list()
     s.hset = [false for _ in 0..8]
-    s.blk = [0 for _ in 0..64]
-    s.wpos = [0 for _ in 0..64]
-    s.ws = [0 for _ in 0..64]
     s.adobe = -1
     s.scale = 8
     s.orientation = 1
@@ -469,8 +463,7 @@ fn Dec.sof(mut self, seg int, end int, progressive bool) ! JpegError
         c.sh = (self.height * c.vs * ss + 8 * self.vmax - 1) / (8 * self.vmax)
         c.coff = coff
         c.poff = poff
-        if progressive
-            coff += c.bw * c.bh * 64
+        coff += c.bw * c.bh * 64
         poff += c.bw * c.bh * ss * ss
         self.comps[i] = c
     self.frame = true
@@ -482,9 +475,7 @@ fn Dec.alloc(mut self)
     if self.planes
         return
     self.planes = true
-    if self.prog
-        self.coef = [(32768).to_u16() for _ in 0..self.coef_n]
-    self.plane = bytes.zeros(self.plane_n).to_list()
+    self.coef = [(32768).to_u16() for _ in 0..self.coef_n]
 
 ## Reads the orientation tag (0x0112) from the first IFD of an EXIF block.
 fn Dec.exif(mut self, t int, end int)
@@ -691,20 +682,11 @@ fn Dec.next_restart(mut self, sc List[int])
     for ci in sc
         self.comps[ci].pred = 0
 
-## One data unit: a baseline block goes through the IDCT at once; a
-## progressive one adds to the stored coefficients.
+## One data unit: a baseline block's coefficients are stored; a progressive one adds
+## to them.
 fn Dec.unit(mut self, ci int, b int, bx int, by int, ss int, se int, ah int, al int)
     if not self.prog
-        c := self.comps[ci]
-        self.baseline(ci, c.tq * 64)
-        stride := c.bw * c.ss
-        at := c.poff + by * c.ss * stride + bx * c.ss
-        if self.nac == 0
-            self.dc_block(at, stride, c.ss)
-        else
-            self.idct_to(at, stride, c.ss)
-            for i in 0..self.nac
-                self.blk[self.wpos[i]] = 0
+        self.baseline(ci, self.comps[ci].coff + b * 64)
         return
     o := self.comps[ci].coff + b * 64
     if ss == 0
@@ -725,15 +707,12 @@ fn Dec.unit(mut self, ci int, b int, bx int, by int, ss int, se int, ah int, al 
 fn clamp16(v int) int
     if v < -32768 then -32768 elif v > 32767 then 32767 else v
 
-## A baseline block (T.81 F.2.2) into `blk`, in natural order.
-## The block is dequantized by the table at `q`; `wpos` lists the `nac` AC
-## positions written, so the caller can clear them after the IDCT.
-fn Dec.baseline(mut self, ci int, q int)
-    self.nac = 0
+## A baseline block (T.81 F.2.2) into the coefficients at `o`, in natural order.
+fn Dec.baseline(mut self, ci int, o int)
     t := self.huff(self.comps[ci].td)
     pred := clamp16(self.comps[ci].pred + self.extend(t))
     self.comps[ci].pred = pred
-    self.blk[0] = pred * self.qt[q]
+    self.coef[o] = (pred + 32768).to_u16()
     ac := 4 + self.comps[ci].ta
     mut k := 1
     while k < 64
@@ -749,10 +728,7 @@ fn Dec.baseline(mut self, ci int, q int)
         if k > 63
             self.fail = "bad coefficient run"
             return
-        z := ZZ[k]
-        self.blk[z] = self.extend(s) * self.qt[q + z]
-        self.wpos[self.nac] = z
-        self.nac += 1
+        self.coef[o + ZZ[k]] = (self.extend(s) + 32768).to_u16()
         k += 1
 
 ## The first AC scan of a band (T.81 G.1.2.2).
@@ -836,7 +812,7 @@ fn range8(v int) int
 ## factorization with 13-bit constants, as libjpeg's islow method; its output
 ## is the same bit for bit). Columns whose AC terms are all zero take a
 ## shortcut that gives the same result.
-fn Dec.idct(mut self, at int, stride int)
+fn Idct.idct(mut self, at int, stride int)
     for x in 0..8
         if self.blk[8 + x] == 0
             and self.blk[16 + x] == 0
@@ -949,7 +925,7 @@ fn Dec.idct(mut self, at int, stride int)
 ## The IDCT of `blk` to a `ss` x `ss` block of the plane at `at`: the full
 ## transform for 8, libjpeg's reduced-size 4x4 and 2x2 transforms for 4 and 2
 ## (jidctred.c, same fixed-point constants and rounding), the DC term for 1.
-fn Dec.idct_to(mut self, at int, stride int, ss int)
+fn Idct.idct_to(mut self, at int, stride int, ss int)
     if ss == 8
         self.idct(at, stride)
     elif ss == 4
@@ -959,7 +935,7 @@ fn Dec.idct_to(mut self, at int, stride int, ss int)
     else
         self.dc_block(at, stride, 1)
 
-fn Dec.idct4(mut self, at int, stride int)
+fn Idct.idct4(mut self, at int, stride int)
     for x in 0..8
         if x == 4
             continue
@@ -1015,7 +991,7 @@ fn Dec.idct4(mut self, at int, stride int)
         self.plane[dst + 1] = range8((t12 + o0 + 262144).shr(19) + 128).to_u8()
         self.plane[dst + 2] = range8((t12 - o0 + 262144).shr(19) + 128).to_u8()
 
-fn Dec.idct2(mut self, at int, stride int)
+fn Idct.idct2(mut self, at int, stride int)
     for x in 0..8
         if x == 2 or x == 4 or x == 6
             continue
@@ -1055,33 +1031,59 @@ fn Dec.idct2(mut self, at int, stride int)
 
 ## A block with only a DC term: the IDCT gives one value, the same one the
 ## full transform gives.
-fn Dec.dc_block(mut self, at int, stride int, ss int)
+fn Idct.dc_block(mut self, at int, stride int, ss int)
     v := range8((self.blk[0] + 4).shr(3) + 128).to_u8()
     for y in 0..ss
         d := at + y * stride
         for x in 0..ss
             self.plane[d + x] = v
 
-## Runs the IDCT over every stored progressive block.
-fn Dec.finish_progressive(mut self)
+## Runs the IDCT over every stored block into the sample planes, a block row of a
+## component per task.
+fn Dec.finish(mut self)
+    mut jobs := List[int]()
     for ci in 0..self.comps.len()
-        c := self.comps[ci]
-        stride := c.bw * c.ss
-        for by in 0..c.bh
-            for bx in 0..c.bw
-                o := c.coff + (by * c.bw + bx) * 64
-                q := c.tq * 64
-                mut ac := false
-                for i in 0..64
-                    v := self.coef[o + i].to_int() - 32768
-                    self.blk[i] = v * self.qt[q + i]
-                    if i > 0 and v != 0
-                        ac = true
-                at := c.poff + by * c.ss * stride + bx * c.ss
-                if ac
-                    self.idct_to(at, stride, c.ss)
-                else
-                    self.dc_block(at, stride, c.ss)
+        for by in 0..self.comps[ci].bh
+            jobs.push(ci * 65536 + by)
+    dec := self
+    mut rows := List[bytes]()
+    par for j in jobs
+        rows.push(block_row(dec, j / 65536, j % 65536))
+    mut out := List[u8]()
+    for r in rows
+        out.push_bytes(r)
+    self.plane = out
+
+# The IDCT's working state for one block row: the dequantized block, the pass between
+# columns and rows, and the row's samples.
+struct Idct
+    blk List[int]
+    ws List[int]
+    plane List[u8]
+
+## Block row `by` of component `ci` as samples: `ss` rows of the plane.
+fn block_row(d Dec, ci int, by int) bytes
+    c := d.comps[ci]
+    stride := c.bw * c.ss
+    mut k := Idct(
+        blk: [0 for _ in 0..64],
+        ws: [0 for _ in 0..64],
+        plane: bytes.zeros(stride * c.ss).to_list(),
+    )
+    q := c.tq * 64
+    for bx in 0..c.bw
+        o := c.coff + (by * c.bw + bx) * 64
+        mut ac := false
+        for i in 0..64
+            v := d.coef[o + i].to_int() - 32768
+            k.blk[i] = v * d.qt[q + i]
+            if i > 0 and v != 0
+                ac = true
+        if ac
+            k.idct_to(bx * c.ss, stride, c.ss)
+        else
+            k.dc_block(bx * c.ss, stride, c.ss)
+    bytes.from_list(k.plane)
 
 # ---------------------------------------------------------------- output
 
@@ -1157,16 +1159,10 @@ fn md255(a int, b int) int
 ## says RGB or the components are named R, G, B; CMYK and YCCK are inverted
 ## when an Adobe marker is present, as Adobe writes them, then multiplied by K.
 fn Dec.pixels(mut self) image.Image ! JpegError
-    if self.prog
-        self.finish_progressive()
+    self.finish()
     w := self.ow
     h := self.oh
     nc := self.comps.len()
-    mut out := bytes.zeros(w * h * 4).to_list()
-    mut r0 := [0 for _ in 0..(w + 1)]
-    mut r1 := [0 for _ in 0..(w + 1)]
-    mut r2 := [0 for _ in 0..(w + 1)]
-    mut r3 := [0 for _ in 0..(w + 1)]
     named_rgb := nc == 3
         and self.comps[0].id == 82
         and self.comps[1].id == 71
@@ -1174,65 +1170,79 @@ fn Dec.pixels(mut self) image.Image ! JpegError
     ycc := if self.adobe >= 0 then self.adobe != 0 else not named_rgb
     # 0 gray, 1 YCbCr, 2 RGB, 3 CMYK or YCCK: one loop each
     mode := if nc == 1 then 0 elif nc == 4 then 3 elif ycc then 1 else 2
+    # bands of rows are converted at once, each on its own
+    dec := self
+    mut parts := List[bytes]()
+    par for b in 0..(h + BAND - 1) / BAND
+        parts.push(band_of(dec, b * BAND, (b * BAND + BAND).min(h), mode))
+    mut out := List[u8]()
+    for p in parts
+        out.push_bytes(p)
+    image.Image(width: w, height: h, pixels: bytes.from_list(out))
+
+# Rows a `pixels` band converts.
+BAND := 32
+
+## Rows `y0` to `y1` as RGBA, by `mode` (see `pixels`).
+fn band_of(d Dec, y0 int, y1 int, mode int) bytes
+    w := d.ow
+    nc := d.comps.len()
+    mut out := List[u8]()
+    mut r0 := [0 for _ in 0..(w + 1)]
+    mut r1 := [0 for _ in 0..(w + 1)]
+    mut r2 := [0 for _ in 0..(w + 1)]
+    mut r3 := [0 for _ in 0..(w + 1)]
     a255 := (255).to_u8()
     # the first component at full size is read from its plane, not copied
-    c0 := self.comps[0]
-    direct := self.hmax * self.scale == c0.hs * c0.ss
-        and self.vmax * self.scale == c0.vs * c0.ss
-        and mode <= 1
-    mut o := 0
-    for y in 0..h
+    c0 := d.comps[0]
+    direct := d.hmax * d.scale == c0.hs * c0.ss and d.vmax * d.scale == c0.vs * c0.ss and mode <= 1
+    for y in y0..y1
         yb := c0.poff + y * c0.bw * c0.ss
         if not direct
-            self.row(0, y, mut r0)
+            d.row(0, y, mut r0)
         if nc >= 3
-            self.row(1, y, mut r1)
-            self.row(2, y, mut r2)
+            d.row(1, y, mut r1)
+            d.row(2, y, mut r2)
         if nc == 4
-            self.row(3, y, mut r3)
+            d.row(3, y, mut r3)
         if direct and mode == 0
             for x in 0..w
-                v := self.plane[yb + x]
-                out[o] = v
-                out[o + 1] = v
-                out[o + 2] = v
-                out[o + 3] = a255
-                o += 4
+                v := d.plane[yb + x]
+                out.push(v)
+                out.push(v)
+                out.push(v)
+                out.push(a255)
         elif direct
             for x in 0..w
-                l := self.plane[yb + x].to_int()
+                l := d.plane[yb + x].to_int()
                 cb := r1[x]
                 cr := r2[x]
-                out[o] = range8(l + CR_R[cr]).to_u8()
-                out[o + 1] = range8(l + (CB_G[cb] + CR_G[cr]).shr(16)).to_u8()
-                out[o + 2] = range8(l + CB_B[cb]).to_u8()
-                out[o + 3] = a255
-                o += 4
+                out.push(range8(l + CR_R[cr]).to_u8())
+                out.push(range8(l + (CB_G[cb] + CR_G[cr]).shr(16)).to_u8())
+                out.push(range8(l + CB_B[cb]).to_u8())
+                out.push(a255)
         elif mode == 0
             for x in 0..w
                 v := r0[x].to_u8()
-                out[o] = v
-                out[o + 1] = v
-                out[o + 2] = v
-                out[o + 3] = a255
-                o += 4
+                out.push(v)
+                out.push(v)
+                out.push(v)
+                out.push(a255)
         elif mode == 1
             for x in 0..w
                 l := r0[x]
                 cb := r1[x]
                 cr := r2[x]
-                out[o] = range8(l + CR_R[cr]).to_u8()
-                out[o + 1] = range8(l + (CB_G[cb] + CR_G[cr]).shr(16)).to_u8()
-                out[o + 2] = range8(l + CB_B[cb]).to_u8()
-                out[o + 3] = a255
-                o += 4
+                out.push(range8(l + CR_R[cr]).to_u8())
+                out.push(range8(l + (CB_G[cb] + CR_G[cr]).shr(16)).to_u8())
+                out.push(range8(l + CB_B[cb]).to_u8())
+                out.push(a255)
         elif mode == 2
             for x in 0..w
-                out[o] = r0[x].to_u8()
-                out[o + 1] = r1[x].to_u8()
-                out[o + 2] = r2[x].to_u8()
-                out[o + 3] = a255
-                o += 4
+                out.push(r0[x].to_u8())
+                out.push(r1[x].to_u8())
+                out.push(r2[x].to_u8())
+                out.push(a255)
         else
             for x in 0..w
                 l := r0[x]
@@ -1241,22 +1251,21 @@ fn Dec.pixels(mut self) image.Image ! JpegError
                 mut oc := l
                 mut om := cb
                 mut oy := cr
-                if self.adobe == 2
+                if d.adobe == 2
                     oc = 255 - range8(l + CR_R[cr])
                     om = 255 - range8(l + (CB_G[cb] + CR_G[cr]).shr(16))
                     oy = 255 - range8(l + CB_B[cb])
                 k := r3[x]
-                if self.adobe >= 0
-                    out[o] = (k - md255(255 - oc, k)).to_u8()
-                    out[o + 1] = (k - md255(255 - om, k)).to_u8()
-                    out[o + 2] = (k - md255(255 - oy, k)).to_u8()
+                if d.adobe >= 0
+                    out.push((k - md255(255 - oc, k)).to_u8())
+                    out.push((k - md255(255 - om, k)).to_u8())
+                    out.push((k - md255(255 - oy, k)).to_u8())
                 else
-                    out[o] = (255 - k - md255(oc, 255 - k)).to_u8()
-                    out[o + 1] = (255 - k - md255(om, 255 - k)).to_u8()
-                    out[o + 2] = (255 - k - md255(oy, 255 - k)).to_u8()
-                out[o + 3] = a255
-                o += 4
-    image.Image(width: w, height: h, pixels: bytes.from_list(out))
+                    out.push((255 - k - md255(oc, 255 - k)).to_u8())
+                    out.push((255 - k - md255(om, 255 - k)).to_u8())
+                    out.push((255 - k - md255(oy, 255 - k)).to_u8())
+                out.push(a255)
+    bytes.from_list(out)
 
 # ---- Encoding (std.jpeg.8) ---------------------------------------------------------
 
@@ -1499,7 +1508,8 @@ fn quantize(x float) int
 
 # Quantizes one `fdct` block and writes it in zigzag order; gives its DC value for the
 # next difference. A Huffman code and the value's bits go out as one write; `acc` keeps
-# under 32 bits between writes, so a write of up to 27 bits fits in 64.
+# under 32 bits between writes (the DC write and each ZRL drain too), so a write of up to
+# 27 bits fits in 64.
 fn put_block(
     mut w BitOut,
     d List[float],
@@ -1517,6 +1527,12 @@ fn put_block(
     n0 := (e & 31) + s
     acc = acc.shl(n0) | e.shr(5).shl(s) | ((if diff < 0 then diff - 1 else diff) & ((1).shl(s) - 1))
     nb += n0
+    if nb >= 32
+        w.acc = acc
+        w.nb = nb
+        w.drain(32)
+        acc = w.acc
+        nb = w.nb
     mut run := 0
     for k in 1..64
         x := d[ZZ[k]] * recip[k]
@@ -1529,6 +1545,12 @@ fn put_block(
             acc = acc.shl(z & 31) | z.shr(5)
             nb += z & 31
             run -= 16
+            if nb >= 32
+                w.acc = acc
+                w.nb = nb
+                w.drain(32)
+                acc = w.acc
+                nb = w.nb
         m := magnitude(v)
         c := ac[run.shl(4) | m]
         n := (c & 31) + m
