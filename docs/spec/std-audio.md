@@ -324,6 +324,18 @@ each mel the dot of its bank row with the frame's bins raised to `power` (`re^2 
 im^2` at 2.0, the magnitude at 1.0; an `stft_mag` input only with 1.0). Frames run
 on all cores; the result does not depend on how many.
 
+**std.audio.34** — `use std.audio.align`: `dtw(cost, n, m, single: false)` is the
+cheapest monotone path through an `n` by `m` row-major cost matrix from (0, 0) to
+(n - 1, m - 1), each step one row, one column or both: the path's row indices and
+column indices in order. Running costs start at 0.0 in the corner and infinity on
+the edges; a cell takes the least of its three predecessors, ties to the diagonal,
+then the row step, then the column step, and the trace back from the far corner
+follows the column edge to the start: openai-whisper's `dtw_cpu`. With `single`
+each running cost is rounded to `f32`. `median_filter(x, rows, width)` replaces each
+of a row's numbers by the median of the `width` (odd) numbers centred on it, the row
+reflected at its ends without repeating the edge; a row of at most `width / 2`
+numbers is unchanged.
+
 ## Rejected alternatives
 
 - **YIN alone for singing (std.audio.35)**: `yin` (std.audio.22) is the music app's quick
