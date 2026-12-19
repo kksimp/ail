@@ -61,6 +61,38 @@ func applyVariations(_ f: NSFont, weight: Int, variations: String) -> NSFont {
     return NSFont(descriptor: d, size: f.pointSize) ?? f
 }
 
+/// std.app.43: the OpenType features of CSS `font-feature-settings` (`"tnum" 1, "liga" 0`, `"smcp"` for 1,
+/// `on` and `off` for 1 and 0), as Core Text's feature settings by tag.
+func featureSettings(_ css: String) -> [[String: Any]] {
+    var out: [[String: Any]] = []
+    for part in css.split(separator: ",") {
+        let bits = part.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard let first = bits.first else { continue }
+        var tag = String(first)
+        guard let q = tag.first, q == "\"" || q == "'", tag.last == q, tag.count == 6 else { continue }
+        tag = String(tag.dropFirst().dropLast())
+        var value = 1
+        if bits.count > 1 {
+            switch bits[1] {
+            case "on": value = 1
+            case "off": value = 0
+            default: guard let v = Int(bits[1]) else { continue }; value = v
+            }
+        }
+        out.append([kCTFontOpenTypeFeatureTag as String: tag, kCTFontOpenTypeFeatureValue as String: value])
+    }
+    return out
+}
+
+/// std.app.43: `f` with the features of `css` set; `f` itself when there are none.
+func applyFeatures(_ f: NSFont, _ css: String) -> NSFont {
+    if css.isEmpty { return f }
+    let settings = featureSettings(css)
+    if settings.isEmpty { return f }
+    let d = f.fontDescriptor.addingAttributes([.featureSettings: settings])
+    return NSFont(descriptor: d, size: f.pointSize) ?? f
+}
+
 /// The installed font families, lower-cased, for std.app.28.
 private let installedFamilies: Set<String> = Set(NSFontManager.shared.availableFontFamilies.map { $0.lowercased() })
 
@@ -144,8 +176,11 @@ final class CanvasView: NSView {
     static var registry: [String: CanvasView] = [:]
     var canvasId = "" { didSet { CanvasView.registry[canvasId] = self } }
     private var lastMove = Date.distantPast
-    var ops: [Op] = []
+    var ops: [Op] = [] { didSet { regionsChanged() } }
     private var reported = CGSize.zero
+    /// std.app.41-42: the `Cursor` and `Tip` rectangles of `ops`, in order (the later wins).
+    private var cursors: [(NSRect, String)] = []
+    private var tips: [(NSRect, String)] = []
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -190,8 +225,9 @@ final class CanvasView: NSView {
             case let .fill(x, y, w, h, c):
                 color(c).setFill()
                 NSRect(x: x, y: y, width: w, height: h).fill()
-            case let .str(x, y, s, family, size, fg, bold, italic, underline, spacing, weight, variations):
-                var attrs: [NSAttributedString.Key: Any] = [.font: font(family, size, bold: bold, italic: italic, weight: weight, variations: variations),
+            case let .str(x, y, s, family, size, fg, bold, italic, underline, spacing, weight, variations, features):
+                let f = applyFeatures(font(family, size, bold: bold, italic: italic, weight: weight, variations: variations), features)
+                var attrs: [NSAttributedString.Key: Any] = [.font: f,
                                                             .foregroundColor: color(fg)]
                 if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
                 // std.app.36: letter-spacing is Core Text's kern, added after each character.
@@ -268,7 +304,7 @@ final class CanvasView: NSView {
                 }
             case .unclip:
                 g.restoreGState()
-            case .font:
+            case .font, .cursor, .tip, .caret:
                 break
             }
         }
@@ -282,6 +318,8 @@ final class CanvasView: NSView {
 
     override func mouseDown(with e: NSEvent) {
         window?.makeFirstResponder(self)
+        if !marked.isEmpty { inputContext?.discardMarkedText(); setComposing("", at: 0) }
+        typed = ""
         Edge.lastEvent = e
         // A drag moves the window only once the app asks (std.app.25).
         if Edge.applied { window?.isMovable = false }
@@ -325,11 +363,17 @@ final class CanvasView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for t in trackingAreas { removeTrackingArea(t) }
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
                                        owner: self, userInfo: nil))
     }
 
+    /// std.app.41: the shape under the pointer when it enters the canvas.
+    override func cursorUpdate(with e: NSEvent) {
+        cursorAt(convert(e.locationInWindow, from: nil)).set()
+    }
+
     override func mouseMoved(with e: NSEvent) {
+        if !cursors.isEmpty { cursorAt(convert(e.locationInWindow, from: nil)).set() }
         guard Hover.enabled, Date().timeIntervalSince(lastMove) >= 0.016 else { return }
         lastMove = Date()
         let p = convert(e.locationInWindow, from: nil)
@@ -357,6 +401,19 @@ final class CanvasView: NSView {
             Outbox.shared.send("paste", ["id": canvasId, "text": s])
             return
         }
+        // std.app.44 (ADR 1631): a text field's keys go through the input methods, which call
+        // insertText, setMarkedText or doCommand below. Command shortcuts and other canvases keep the old path.
+        if caret != nil && !e.modifierFlags.contains(.command) {
+            keyEvent = e
+            interpretKeyEvents([e])
+            keyEvent = nil
+            return
+        }
+        sendKey(e)
+    }
+
+    /// The `key` event for `e` (std.app.5, std.ui.7).
+    func sendKey(_ e: NSEvent) {
         var f = mods(e)
         f["id"] = canvasId
         f["text"] = keyName(e)
@@ -364,6 +421,66 @@ final class CanvasView: NSView {
         f["repeat"] = e.isARepeat
         f["code"] = e.keyCode
         Outbox.shared.send("key", f)
+    }
+
+    // ---- std.app.44: input methods ----
+
+    /// The text an input method is composing (marked text), "" when none.
+    var marked = ""
+    /// Text this canvas committed since the caret last moved by a click or a named key, so press-and-hold
+    /// and other input methods that replace what was just typed can say which graphemes to take back.
+    var typed = ""
+    /// The key being interpreted, for doCommand and for the modifiers of committed text.
+    var keyEvent: NSEvent?
+
+    /// The last Caret op: (x, y, h), or nil when the canvas is not a text field.
+    var caret: (Double, Double, Double)? {
+        var c: (Double, Double, Double)? = nil
+        for op in ops { if case let .caret(x, y, h) = op { c = (x, y, h) } }
+        return c
+    }
+
+    /// A key the input methods did not use (an arrow, Return, Backspace, Control-A): its old `key` event.
+    override func doCommand(by selector: Selector) {
+        typed = ""
+        if let e = keyEvent { sendKey(e) }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        if !marked.isEmpty {
+            inputContext?.discardMarkedText()
+            setComposing("", at: 0)
+        }
+        typed = ""
+        return super.resignFirstResponder()
+    }
+
+    /// One `key` event per grapheme of committed text, with the modifiers of the key that committed it.
+    func sendText(_ s: String) {
+        for ch in s {
+            var f: [String: Any] = keyEvent.map { mods($0) } ?? [:]
+            f["id"] = canvasId
+            f["text"] = String(ch)
+            Outbox.shared.send("key", f)
+        }
+    }
+
+    /// `compose` with the marked text and the caret in it, in characters (unicode scalars).
+    func setComposing(_ s: String, at utf16: Int) {
+        if s == marked && !s.isEmpty { return }
+        marked = s
+        let prefix = String(s.utf16.prefix(max(0, min(utf16, s.utf16.count)))) ?? s
+        Outbox.shared.send("compose", ["id": canvasId, "text": s, "x": prefix.unicodeScalars.count])
+    }
+
+    /// Takes back committed graphemes an input method replaces (`range` is in `typed`, UTF-16): one
+    /// `backspace` each.
+    func takeBack(_ range: NSRange) {
+        guard range.location != NSNotFound, range.length > 0, range.location <= typed.utf16.count else { return }
+        let ns = typed as NSString
+        let gone = ns.substring(from: range.location)
+        for _ in gone { Outbox.shared.send("key", ["id": canvasId, "text": "backspace"]) }
+        typed = ns.substring(to: range.location)
     }
 
     // std.app.20 (ADR 0956): key release, with the same name and hardware code.
@@ -409,6 +526,124 @@ final class CanvasView: NSView {
         }
         let chord = e.modifierFlags.contains(.control) || e.modifierFlags.contains(.command)
         return (chord ? e.charactersIgnoringModifiers : e.characters) ?? ""
+    }
+}
+
+// std.app.44 (ADR 1631): the canvas as a text input client, so input methods, dead keys, press-and-hold
+// accents, the emoji picker and dictation reach a drawn text field. Committed text becomes `key` events,
+// composed text `compose` events; the candidate windows sit by the Caret op.
+extension CanvasView: NSTextInputClient {
+    private func string(_ any: Any) -> String {
+        (any as? NSAttributedString)?.string ?? (any as? String) ?? ""
+    }
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        let s = self.string(string)
+        if marked.isEmpty { takeBack(replacementRange) } else { setComposing("", at: 0) }
+        sendText(s)
+        typed += s
+        if typed.count > 64 { typed = String(typed.suffix(32)) }
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let s = self.string(string)
+        if marked.isEmpty { takeBack(replacementRange) }
+        if s.isEmpty && marked.isEmpty { return }
+        setComposing(s, at: selectedRange.location)
+    }
+
+    func unmarkText() {
+        if marked.isEmpty { return }
+        let s = marked
+        setComposing("", at: 0)
+        sendText(s)
+        typed += s
+    }
+
+    func selectedRange() -> NSRange {
+        NSRange(location: typed.utf16.count + marked.utf16.count, length: 0)
+    }
+
+    func markedRange() -> NSRange {
+        marked.isEmpty ? NSRange(location: NSNotFound, length: 0) : NSRange(location: typed.utf16.count, length: marked.utf16.count)
+    }
+
+    func hasMarkedText() -> Bool { !marked.isEmpty }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        let all = (typed + marked) as NSString
+        guard range.location != NSNotFound, range.location <= all.length else { return nil }
+        let r = NSRange(location: range.location, length: min(range.length, all.length - range.location))
+        actualRange?.pointee = r
+        return NSAttributedString(string: all.substring(with: r))
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+
+    /// The caret's rectangle on the screen: where candidate windows and the emoji picker open.
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        guard let c = caret, let w = window else { return .zero }
+        let r = convert(NSRect(x: c.0, y: c.1, width: 1, height: max(c.2, 1)), to: nil)
+        return w.convertToScreen(r)
+    }
+
+    func characterIndex(for point: NSPoint) -> Int { NSNotFound }
+}
+
+// std.app.41-42 (ADR 1629): pointer shapes and tooltips over rectangles of the canvas.
+extension CanvasView: NSViewToolTipOwner {
+    /// Reads the `Cursor` and `Tip` ops after a new view; tool tip rects are set again only when they changed,
+    /// so a tooltip that is showing stays while the program redraws.
+    func regionsChanged() {
+        var cs: [(NSRect, String)] = []
+        var ts: [(NSRect, String)] = []
+        for op in ops {
+            switch op {
+            case let .cursor(x, y, w, h, shape): cs.append((NSRect(x: x, y: y, width: w, height: h), shape))
+            case let .tip(x, y, w, h, text): ts.append((NSRect(x: x, y: y, width: w, height: h), text))
+            default: break
+            }
+        }
+        let tipsSame = ts.count == tips.count && zip(ts, tips).allSatisfy { p in p.0.0 == p.1.0 && p.0.1 == p.1.1 }
+        cursors = cs
+        if !tipsSame {
+            tips = ts
+            removeAllToolTips()
+            for (r, _) in ts { addToolTip(r, owner: self, userData: nil) }
+        }
+        // std.app.44: the caret may have moved; input methods ask for its rectangle again.
+        if caret != nil { inputContext?.invalidateCharacterCoordinates() }
+        // The pointer may now be over a different shape without having moved.
+        if let w = window, w.isKeyWindow {
+            let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
+            if bounds.contains(p) { cursorAt(p).set() }
+        }
+    }
+
+    /// The cursor of the last `Cursor` rectangle that holds `p`, else the arrow.
+    func cursorAt(_ p: NSPoint) -> NSCursor {
+        for (r, shape) in cursors.reversed() where r.contains(p) { return nsCursor(shape) }
+        return .arrow
+    }
+
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        for (r, text) in tips.reversed() where r.contains(point) { return text }
+        return ""
+    }
+}
+
+/// std.app.41: the AppKit cursor nearest a CSS `cursor` name; the arrow for one it does not have.
+func nsCursor(_ shape: String) -> NSCursor {
+    switch shape {
+    case "text": return .iBeam
+    case "pointer": return .pointingHand
+    case "crosshair": return .crosshair
+    case "grab", "move": return .openHand
+    case "grabbing": return .closedHand
+    case "not-allowed": return .operationNotAllowed
+    case "col-resize", "ew-resize": return .resizeLeftRight
+    case "row-resize", "ns-resize": return .resizeUpDown
+    default: return .arrow
     }
 }
 

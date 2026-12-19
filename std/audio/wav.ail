@@ -1,0 +1,141 @@
+## std.audio.wav: WAV files of every common sample kind (spec std.audio.23-24).
+## `encode` writes 16-, 24- and 32-bit integer PCM and 32-bit float, laid out
+## as FFmpeg lays them out (WAVE_FORMAT_EXTENSIBLE past 16 bits, two channels
+## or 48 kHz, and a `fact` chunk for float), so files match it byte for byte.
+## Samples are rounded to the nearest step and clamped. `std.audio.decode_wav`
+## reads every kind back.
+use std.audio
+
+## The sample kind of a WAV file (std.audio.23).
+pub enum Kind
+    Int16
+    Int24
+    Int32
+    Float32
+
+## Bits a sample of `k` takes (std.audio.23).
+pub fn bits(k Kind) int
+    match k
+        Int16 => 16
+        Int24 => 24
+        Int32 => 32
+        Float32 => 32
+
+fn is_float(k Kind) bool
+    match k
+        Float32 => true
+        _ => false
+
+## The speaker mask of FFmpeg's default layout of `n` channels (mono, stereo,
+## 2.1, 4.0, 5.0, 5.1, 6.1, 7.1); 0 (no mapping) past eight.
+fn channel_mask(n int) int
+    masks := [4, 3, 11, 263, 55, 63, 1807, 1599]
+    if n >= 1 and n <= 8 then masks[n - 1] else 0
+
+fn push_tag(mut out List[u8], tag str)
+    for ch in tag.to_bytes()
+        out.push(ch)
+
+## The header of a WAV file of `frames` frames (std.audio.23).
+fn header(rate int, channels int, k Kind, frames int) List[u8]
+    b := bits(k)
+    block := channels * b / 8
+    data := frames * block
+    ext := b > 16 or channels > 2 or rate > 48000
+    fact := is_float(k)
+    fmt_size := if ext then 40 else 16
+    riff := 4 + 8 + fmt_size + (if fact then 12 else 0) + 8 + data + data % 2
+    mut out := List[u8]()
+    push_tag(mut out, "RIFF")
+    out.push_u32_le(riff)
+    push_tag(mut out, "WAVEfmt ")
+    out.push_u32_le(fmt_size)
+    tag := if is_float(k) then 3 else 1
+    out.push_u16_le(if ext then 65534 else tag)
+    out.push_u16_le(channels)
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * block)
+    out.push_u16_le(block)
+    out.push_u16_le(b)
+    if ext
+        out.push_u16_le(22)
+        out.push_u16_le(b)
+        out.push_u32_le(channel_mask(channels))
+        ## KSDATAFORMAT_SUBTYPE_PCM or _IEEE_FLOAT: the tag, then the fixed GUID tail.
+        out.push_u32_le(tag)
+        for x in [0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+            out.push(x.to_u8())
+    if fact
+        push_tag(mut out, "fact")
+        out.push_u32_le(4)
+        out.push_u32_le(frames)
+    push_tag(mut out, "data")
+    out.push_u32_le(data)
+    out
+
+## `x` rounded to the nearest integer, ties to even (as C's lrint).
+fn rint(x float) int
+    f := x.floor()
+    d := x - f
+    i := f.to_int()
+    if d > 0.5
+        return i + 1
+    if d < 0.5
+        return i
+    if i % 2 == 0 then i else i + 1
+
+## `s` as an integer of `scale` steps per unit, clamped to the kind's range.
+fn quant(s float, scale float, lo int, hi int) int
+    v := rint(s * scale)
+    if v > hi
+        return hi
+    if v < lo
+        return lo
+    v
+
+## `c` as a WAV file of kind `k` (std.audio.23). Integer kinds scale by
+## 2^(bits-1), round to nearest and clamp; `Float32` stores each sample as an
+## `f32`, unclamped.
+pub fn encode(c audio.Clip, k Kind) bytes
+    n := c.samples.len()
+    frames := n / c.channels
+    mut out := header(c.rate, c.channels, k, frames)
+    match k
+        Int16 =>
+            for s in c.samples
+                out.push_i16_le(quant(s, 32768.0, -32768, 32767))
+        Int24 =>
+            for s in c.samples
+                v := quant(s, 8388608.0, -8388608, 8388607)
+                u := if v < 0 then v + 16777216 else v
+                out.push_u16_le(u.bit_and(65535))
+                out.push(u.shr(16).to_u8())
+        Int32 =>
+            for s in c.samples
+                out.push_i32_le(quant(s, 2147483648.0, -2147483648, 2147483647))
+        Float32 =>
+            for s in c.samples
+                out.push_f32_le(s)
+    if (frames * c.channels * bits(k) / 8) % 2 == 1
+        out.push(0)
+    bytes.from_list(out)
+
+## `c` as a 16-bit WAV file with high-passed triangular dither of one step
+## peak (std.audio.24): the difference of two successive uniform values per
+## channel, from a linear congruential generator seeded by `seed`, so a seed gives the same file.
+pub fn encode16_dither(c audio.Clip, seed int) bytes
+    n := c.samples.len()
+    frames := n / c.channels
+    mut out := header(c.rate, c.channels, Kind.Int16, frames)
+    mut state := seed.abs() % 2147483648
+    mut prev := [0.0 for _ in 0..c.channels]
+    for f in 0..frames
+        for ch in 0..c.channels
+            ## a 31-bit linear congruential generator, as a value in -0.5..0.5
+            state = (state * 1103515245 + 12345) % 2147483648
+            r := state.to_float() / 2147483648.0 - 0.5
+            d := r - prev[ch]
+            prev[ch] = r
+            s := c.samples[f * c.channels + ch]
+            out.push_i16_le(quant(s + d / 32768.0, 32768.0, -32768, 32767))
+    bytes.from_list(out)

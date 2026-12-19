@@ -1,0 +1,896 @@
+## std.audio.fft: discrete Fourier transforms of any length, and short-time
+## transforms of sound (spec std.audio.16-18). Complex values are kept as two
+## lists, real parts and imaginary parts. Sign and scale follow NumPy's
+## `numpy.fft`: the forward transform is X[k] = sum x[j] e^(-2 pi i jk/n), the
+## inverse divides by n.
+##
+## A `Plan` holds the factors and twiddles of one length; making one costs about
+## as much as one transform, so code that transforms many blocks of one size
+## makes the plan once. Lengths whose prime factors are 2, 3, 5, 7, 11 and 13
+## run as a mixed-radix Stockham transform; other lengths run Bluestein's
+## algorithm on a power-of-two transform.
+
+PI2 := 6.283185307179586
+
+## A complex spectrum or signal: `re[k] + i im[k]`.
+pub struct Spectrum
+    pub re List[float]
+    pub im List[float]
+
+## How to transform one length (std.audio.16).
+pub struct Plan
+    pub n int
+    radices List[int]
+    tw_re List[float]
+    tw_im List[float]
+    tw_at List[int]
+    blue_m int
+    chirp_re List[float]
+    chirp_im List[float]
+    kern_re List[float]
+    kern_im List[float]
+    sub List[Plan]
+
+fn factor(n int) List[int]
+    mut out := List[int]()
+    mut r := n
+    while r % 4 == 0
+        out.push(4)
+        r = r / 4
+    for p in [2, 3, 5, 7, 11, 13]
+        while r % p == 0
+            out.push(p)
+            r = r / p
+    if r != 1
+        return List[int]()
+    out
+
+fn empty_plan(n int) Plan
+    Plan(
+        n: n,
+        radices: List[int](),
+        tw_re: List[float](),
+        tw_im: List[float](),
+        tw_at: List[int](),
+        blue_m: 0,
+        chirp_re: List[float](),
+        chirp_im: List[float](),
+        kern_re: List[float](),
+        kern_im: List[float](),
+        sub: List[Plan](),
+    )
+
+## The plan for transforms of `n` points, `n` at least 1 (std.audio.16).
+pub fn plan(n int) Plan
+    requires n >= 1
+    mut p := empty_plan(n)
+    rs := factor(n)
+    if n == 1 or rs.len() > 0
+        p.radices = rs
+        mut len := n
+        for r in rs
+            m := len / r
+            p.tw_at.push(p.tw_re.len())
+            for q in 0..m
+                for k in 1..r
+                    a := PI2 * (q * k).to_float() / len.to_float()
+                    p.tw_re.push(a.cos())
+                    p.tw_im.push(0.0 - a.sin())
+            len = m
+        return p
+    # Bluestein: x[j] w[j] convolved with conj(w), w[j] = e^(-i pi j^2 / n)
+    mut m := 1
+    while m < 2 * n - 1
+        m = m * 2
+    p.blue_m = m
+    for j in 0..n
+        jj := (j * j) % (2 * n)
+        a := 3.141592653589793 * jj.to_float() / n.to_float()
+        p.chirp_re.push(a.cos())
+        p.chirp_im.push(0.0 - a.sin())
+    sp := plan(m)
+    mut kr := [0.0 for _ in 0..m]
+    mut ki := [0.0 for _ in 0..m]
+    for j in 0..n
+        kr[j] = p.chirp_re[j]
+        ki[j] = 0.0 - p.chirp_im[j]
+        if j > 0
+            kr[m - j] = p.chirp_re[j]
+            ki[m - j] = 0.0 - p.chirp_im[j]
+    run(sp, mut kr, mut ki)
+    p.kern_re = kr
+    p.kern_im = ki
+    p.sub.push(sp)
+    p
+
+## The forward transform of `x`, in place; both lists have `p.n` values
+## (std.audio.16).
+pub fn forward(p Plan, mut x Spectrum)
+    requires x.re.len() == p.n and x.im.len() == p.n
+    run(p, mut x.re, mut x.im)
+
+## The inverse transform of `x`, in place, divided by `n` (std.audio.16).
+pub fn inverse(p Plan, mut x Spectrum)
+    requires x.re.len() == p.n and x.im.len() == p.n
+    run(p, mut x.im, mut x.re)
+    s := 1.0 / p.n.to_float()
+    for k in 0..p.n
+        x.re[k] = x.re[k] * s
+        x.im[k] = x.im[k] * s
+
+## The transform of `re + i im`, in place (the inverse without the 1/n comes
+## from swapping the two lists).
+fn run(p Plan, mut re List[float], mut im List[float])
+    if p.blue_m > 0
+        bluestein(p, mut re, mut im)
+        return
+    if p.n == 1
+        return
+    mut yr := [0.0 for _ in 0..p.n]
+    mut yi := [0.0 for _ in 0..p.n]
+    run_in(p, mut re, mut im, mut yr, mut yi)
+
+## `run` with scratch lists `yr`, `yi` of at least `p.n` values.
+fn run_in(p Plan, mut re List[float], mut im List[float], mut yr List[float], mut yi List[float])
+    if p.blue_m > 0
+        bluestein(p, mut re, mut im)
+        return
+    n := p.n
+    if n == 1
+        return
+    mut s := 1
+    mut len := n
+    mut in_x := true
+    for i in 0..p.radices.len()
+        r := p.radices[i]
+        m := len / r
+        at := p.tw_at[i]
+        if in_x
+            pass(r, m, s, at, p.tw_re, p.tw_im, re, im, mut yr, mut yi)
+        else
+            pass(r, m, s, at, p.tw_re, p.tw_im, yr, yi, mut re, mut im)
+        in_x = not in_x
+        s = s * r
+        len = m
+    if not in_x
+        for k in 0..n
+            re[k] = yr[k]
+            im[k] = yi[k]
+
+## One Stockham pass of radix `r`: `m` groups, stride `s`.
+fn pass(
+    r int,
+    m int,
+    s int,
+    at int,
+    twr List[float],
+    twi List[float],
+    xr List[float],
+    xi List[float],
+    mut yr List[float],
+    mut yi List[float],
+)
+    if r == 4 and s == 1
+        pass4_first(m, at, twr, twi, xr, xi, mut yr, mut yi)
+    elif r == 4
+        pass4(m, s, at, twr, twi, xr, xi, mut yr, mut yi)
+    elif r == 2
+        pass2(m, s, at, twr, twi, xr, xi, mut yr, mut yi)
+    elif r == 3
+        pass3(m, s, at, twr, twi, xr, xi, mut yr, mut yi)
+    elif r == 5
+        pass5(m, s, at, twr, twi, xr, xi, mut yr, mut yi)
+    elif r == 7
+        pass7(m, s, at, twr, twi, xr, xi, mut yr, mut yi)
+    else
+        passg(r, m, s, at, twr, twi, xr, xi, mut yr, mut yi)
+
+fn pass2(
+    m int,
+    s int,
+    at int,
+    twr List[float],
+    twi List[float],
+    xr List[float],
+    xi List[float],
+    mut yr List[float],
+    mut yi List[float],
+)
+    sm := s * m
+    for q in 0..m
+        wr := twr[at + q]
+        wi := twi[at + q]
+        i0 := s * q
+        o0 := s * 2 * q
+        for k in 0..s
+            ar := xr[i0 + k]
+            ai := xi[i0 + k]
+            br := xr[i0 + sm + k]
+            bi := xi[i0 + sm + k]
+            yr[o0 + k] = ar + br
+            yi[o0 + k] = ai + bi
+            dr := ar - br
+            di := ai - bi
+            yr[o0 + s + k] = dr * wr - di * wi
+            yi[o0 + s + k] = dr * wi + di * wr
+
+fn pass4(
+    m int,
+    s int,
+    at int,
+    twr List[float],
+    twi List[float],
+    xr List[float],
+    xi List[float],
+    mut yr List[float],
+    mut yi List[float],
+)
+    sm := s * m
+    for q in 0..m
+        t := at + 3 * q
+        w1r := twr[t]
+        w1i := twi[t]
+        w2r := twr[t + 1]
+        w2i := twi[t + 1]
+        w3r := twr[t + 2]
+        w3i := twi[t + 2]
+        i0 := s * q
+        o0 := s * 4 * q
+        for k in 0..s
+            a0r := xr[i0 + k]
+            a0i := xi[i0 + k]
+            a1r := xr[i0 + sm + k]
+            a1i := xi[i0 + sm + k]
+            a2r := xr[i0 + 2 * sm + k]
+            a2i := xi[i0 + 2 * sm + k]
+            a3r := xr[i0 + 3 * sm + k]
+            a3i := xi[i0 + 3 * sm + k]
+            t0r := a0r + a2r
+            t0i := a0i + a2i
+            t1r := a0r - a2r
+            t1i := a0i - a2i
+            t2r := a1r + a3r
+            t2i := a1i + a3i
+            t3r := a1i - a3i
+            t3i := a3r - a1r
+            yr[o0 + k] = t0r + t2r
+            yi[o0 + k] = t0i + t2i
+            b1r := t1r + t3r
+            b1i := t1i + t3i
+            yr[o0 + s + k] = b1r * w1r - b1i * w1i
+            yi[o0 + s + k] = b1r * w1i + b1i * w1r
+            b2r := t0r - t2r
+            b2i := t0i - t2i
+            yr[o0 + 2 * s + k] = b2r * w2r - b2i * w2i
+            yi[o0 + 2 * s + k] = b2r * w2i + b2i * w2r
+            b3r := t1r - t3r
+            b3i := t1i - t3i
+            yr[o0 + 3 * s + k] = b3r * w3r - b3i * w3i
+            yi[o0 + 3 * s + k] = b3r * w3i + b3i * w3r
+
+fn pass3(
+    m int,
+    s int,
+    at int,
+    twr List[float],
+    twi List[float],
+    xr List[float],
+    xi List[float],
+    mut yr List[float],
+    mut yi List[float],
+)
+    sm := s * m
+    c := -0.5
+    d := -0.8660254037844386
+    for q in 0..m
+        t := at + 2 * q
+        w1r := twr[t]
+        w1i := twi[t]
+        w2r := twr[t + 1]
+        w2i := twi[t + 1]
+        i0 := s * q
+        o0 := s * 3 * q
+        for k in 0..s
+            a0r := xr[i0 + k]
+            a0i := xi[i0 + k]
+            a1r := xr[i0 + sm + k]
+            a1i := xi[i0 + sm + k]
+            a2r := xr[i0 + 2 * sm + k]
+            a2i := xi[i0 + 2 * sm + k]
+            sr := a1r + a2r
+            si := a1i + a2i
+            mr := a0r + c * sr
+            mi := a0i + c * si
+            nr := 0.0 - d * (a1i - a2i)
+            ni := d * (a1r - a2r)
+            yr[o0 + k] = a0r + sr
+            yi[o0 + k] = a0i + si
+            b1r := mr + nr
+            b1i := mi + ni
+            yr[o0 + s + k] = b1r * w1r - b1i * w1i
+            yi[o0 + s + k] = b1r * w1i + b1i * w1r
+            b2r := mr - nr
+            b2i := mi - ni
+            yr[o0 + 2 * s + k] = b2r * w2r - b2i * w2i
+            yi[o0 + 2 * s + k] = b2r * w2i + b2i * w2r
+
+fn pass5(
+    m int,
+    s int,
+    at int,
+    twr List[float],
+    twi List[float],
+    xr List[float],
+    xi List[float],
+    mut yr List[float],
+    mut yi List[float],
+)
+    sm := s * m
+    c1 := 0.30901699437494745
+    c2 := -0.8090169943749475
+    s1 := -0.9510565162951535
+    s2 := -0.5877852522924731
+    for q in 0..m
+        t := at + 4 * q
+        i0 := s * q
+        o0 := s * 5 * q
+        for k in 0..s
+            a0r := xr[i0 + k]
+            a0i := xi[i0 + k]
+            a1r := xr[i0 + sm + k]
+            a1i := xi[i0 + sm + k]
+            a2r := xr[i0 + 2 * sm + k]
+            a2i := xi[i0 + 2 * sm + k]
+            a3r := xr[i0 + 3 * sm + k]
+            a3i := xi[i0 + 3 * sm + k]
+            a4r := xr[i0 + 4 * sm + k]
+            a4i := xi[i0 + 4 * sm + k]
+            p1r := a1r + a4r
+            p1i := a1i + a4i
+            m1r := a1r - a4r
+            m1i := a1i - a4i
+            p2r := a2r + a3r
+            p2i := a2i + a3i
+            m2r := a2r - a3r
+            m2i := a2i - a3i
+            yr[o0 + k] = a0r + p1r + p2r
+            yi[o0 + k] = a0i + p1i + p2i
+            u1r := a0r + c1 * p1r + c2 * p2r
+            u1i := a0i + c1 * p1i + c2 * p2i
+            u2r := a0r + c2 * p1r + c1 * p2r
+            u2i := a0i + c2 * p1i + c1 * p2i
+            # i * (s1 m1 + s2 m2) and i * (s2 m1 - s1 m2)
+            v1r := 0.0 - (s1 * m1i + s2 * m2i)
+            v1i := s1 * m1r + s2 * m2r
+            v2r := 0.0 - (s2 * m1i - s1 * m2i)
+            v2i := s2 * m1r - s1 * m2r
+            twist(u1r + v1r, u1i + v1i, twr[t], twi[t], o0 + s + k, mut yr, mut yi)
+            twist(u2r + v2r, u2i + v2i, twr[t + 1], twi[t + 1], o0 + 2 * s + k, mut yr, mut yi)
+            twist(u2r - v2r, u2i - v2i, twr[t + 2], twi[t + 2], o0 + 3 * s + k, mut yr, mut yi)
+            twist(u1r - v1r, u1i - v1i, twr[t + 3], twi[t + 3], o0 + 4 * s + k, mut yr, mut yi)
+
+@inline
+fn twist(br float, bi float, wr float, wi float, o int, mut yr List[float], mut yi List[float])
+    yr[o] = br * wr - bi * wi
+    yi[o] = br * wi + bi * wr
+
+fn pass7(
+    m int,
+    s int,
+    at int,
+    twr List[float],
+    twi List[float],
+    xr List[float],
+    xi List[float],
+    mut yr List[float],
+    mut yi List[float],
+)
+    sm := s * m
+    c1 := 0.6234898018587336
+    c2 := -0.22252093395631434
+    c3 := -0.900968867902419
+    s1 := 0.7818314824680298
+    s2 := 0.9749279121818236
+    s3 := 0.43388373911755823
+    for q in 0..m
+        t := at + 6 * q
+        i0 := s * q
+        o0 := s * 7 * q
+        for k in 0..s
+            a0r := xr[i0 + k]
+            a0i := xi[i0 + k]
+            b1r := xr[i0 + sm + k]
+            b1i := xi[i0 + sm + k]
+            b2r := xr[i0 + 2 * sm + k]
+            b2i := xi[i0 + 2 * sm + k]
+            b3r := xr[i0 + 3 * sm + k]
+            b3i := xi[i0 + 3 * sm + k]
+            b4r := xr[i0 + 4 * sm + k]
+            b4i := xi[i0 + 4 * sm + k]
+            b5r := xr[i0 + 5 * sm + k]
+            b5i := xi[i0 + 5 * sm + k]
+            b6r := xr[i0 + 6 * sm + k]
+            b6i := xi[i0 + 6 * sm + k]
+            p1r := b1r + b6r
+            p1i := b1i + b6i
+            m1r := b1r - b6r
+            m1i := b1i - b6i
+            p2r := b2r + b5r
+            p2i := b2i + b5i
+            m2r := b2r - b5r
+            m2i := b2i - b5i
+            p3r := b3r + b4r
+            p3i := b3i + b4i
+            m3r := b3r - b4r
+            m3i := b3i - b4i
+            yr[o0 + k] = a0r + p1r + p2r + p3r
+            yi[o0 + k] = a0i + p1i + p2i + p3i
+            u1r := a0r + c1 * p1r + c2 * p2r + c3 * p3r
+            u1i := a0i + c1 * p1i + c2 * p2i + c3 * p3i
+            v1r := s1 * m1i + s2 * m2i + s3 * m3i
+            v1i := 0.0 - (s1 * m1r + s2 * m2r + s3 * m3r)
+            u2r := a0r + c2 * p1r + c3 * p2r + c1 * p3r
+            u2i := a0i + c2 * p1i + c3 * p2i + c1 * p3i
+            v2r := s2 * m1i - s3 * m2i - s1 * m3i
+            v2i := 0.0 - (s2 * m1r - s3 * m2r - s1 * m3r)
+            u3r := a0r + c3 * p1r + c1 * p2r + c2 * p3r
+            u3i := a0i + c3 * p1i + c1 * p2i + c2 * p3i
+            v3r := s3 * m1i - s1 * m2i + s2 * m3i
+            v3i := 0.0 - (s3 * m1r - s1 * m2r + s2 * m3r)
+            twist(u1r + v1r, u1i + v1i, twr[t], twi[t], o0 + s + k, mut yr, mut yi)
+            twist(u2r + v2r, u2i + v2i, twr[t + 1], twi[t + 1], o0 + 2 * s + k, mut yr, mut yi)
+            twist(u3r + v3r, u3i + v3i, twr[t + 2], twi[t + 2], o0 + 3 * s + k, mut yr, mut yi)
+            twist(u3r - v3r, u3i - v3i, twr[t + 3], twi[t + 3], o0 + 4 * s + k, mut yr, mut yi)
+            twist(u2r - v2r, u2i - v2i, twr[t + 4], twi[t + 4], o0 + 5 * s + k, mut yr, mut yi)
+            twist(u1r - v1r, u1i - v1i, twr[t + 5], twi[t + 5], o0 + 6 * s + k, mut yr, mut yi)
+
+## The first radix-4 pass (stride 1): no inner loop.
+fn pass4_first(
+    m int,
+    at int,
+    twr List[float],
+    twi List[float],
+    xr List[float],
+    xi List[float],
+    mut yr List[float],
+    mut yi List[float],
+)
+    for q in 0..m
+        t := at + 3 * q
+        a0r := xr[q]
+        a0i := xi[q]
+        a1r := xr[m + q]
+        a1i := xi[m + q]
+        a2r := xr[2 * m + q]
+        a2i := xi[2 * m + q]
+        a3r := xr[3 * m + q]
+        a3i := xi[3 * m + q]
+        t0r := a0r + a2r
+        t0i := a0i + a2i
+        t1r := a0r - a2r
+        t1i := a0i - a2i
+        t2r := a1r + a3r
+        t2i := a1i + a3i
+        t3r := a1i - a3i
+        t3i := a3r - a1r
+        o0 := 4 * q
+        yr[o0] = t0r + t2r
+        yi[o0] = t0i + t2i
+        twist(t1r + t3r, t1i + t3i, twr[t], twi[t], o0 + 1, mut yr, mut yi)
+        twist(t0r - t2r, t0i - t2i, twr[t + 1], twi[t + 1], o0 + 2, mut yr, mut yi)
+        twist(t1r - t3r, t1i - t3i, twr[t + 2], twi[t + 2], o0 + 3, mut yr, mut yi)
+
+## Radix 11 or 13: a direct DFT of `r` points per butterfly.
+fn passg(
+    r int,
+    m int,
+    s int,
+    at int,
+    twr List[float],
+    twi List[float],
+    xr List[float],
+    xi List[float],
+    mut yr List[float],
+    mut yi List[float],
+)
+    sm := s * m
+    cr := [(PI2 * j.to_float() / r.to_float()).cos() for j in 0..r]
+    ci := [0.0 - (PI2 * j.to_float() / r.to_float()).sin() for j in 0..r]
+    mut ar := [0.0 for _ in 0..r]
+    mut ai := [0.0 for _ in 0..r]
+    for q in 0..m
+        t := at + (r - 1) * q
+        i0 := s * q
+        o0 := s * r * q
+        for k in 0..s
+            for j in 0..r
+                ar[j] = xr[i0 + j * sm + k]
+                ai[j] = xi[i0 + j * sm + k]
+            for u in 0..r
+                mut br := 0.0
+                mut bi := 0.0
+                mut e := 0
+                for j in 0..r
+                    br += ar[j] * cr[e] - ai[j] * ci[e]
+                    bi += ar[j] * ci[e] + ai[j] * cr[e]
+                    e += u
+                    if e >= r
+                        e -= r
+                if u == 0
+                    yr[o0 + k] = br
+                    yi[o0 + k] = bi
+                else
+                    wr := twr[t + u - 1]
+                    wi := twi[t + u - 1]
+                    yr[o0 + u * s + k] = br * wr - bi * wi
+                    yi[o0 + u * s + k] = br * wi + bi * wr
+
+fn bluestein(p Plan, mut re List[float], mut im List[float])
+    n := p.n
+    m := p.blue_m
+    mut ar := [0.0 for _ in 0..m]
+    mut ai := [0.0 for _ in 0..m]
+    for j in 0..n
+        ar[j] = re[j] * p.chirp_re[j] - im[j] * p.chirp_im[j]
+        ai[j] = re[j] * p.chirp_im[j] + im[j] * p.chirp_re[j]
+    sp := p.sub[0]
+    run(sp, mut ar, mut ai)
+    for k in 0..m
+        xr := ar[k] * p.kern_re[k] - ai[k] * p.kern_im[k]
+        xi := ar[k] * p.kern_im[k] + ai[k] * p.kern_re[k]
+        ar[k] = xr
+        ai[k] = xi
+    run(sp, mut ai, mut ar)
+    s := 1.0 / m.to_float()
+    for k in 0..n
+        br := ar[k] * s
+        bi := ai[k] * s
+        re[k] = br * p.chirp_re[k] - bi * p.chirp_im[k]
+        im[k] = br * p.chirp_im[k] + bi * p.chirp_re[k]
+
+## The plan for real transforms of `n` points (std.audio.17).
+pub struct RealPlan
+    pub n int
+    half Plan
+    full Plan
+    w_re List[float]
+    w_im List[float]
+
+## The plan for `rfft` and `irfft` of `n` points (std.audio.17).
+pub fn real_plan(n int) RealPlan
+    requires n >= 1
+    if n % 2 == 1 or n == 2
+        return RealPlan(
+            n: n,
+            half: plan(1),
+            full: plan(n),
+            w_re: List[float](),
+            w_im: List[float](),
+        )
+    h := n / 2
+    RealPlan(
+        n: n,
+        half: plan(h),
+        full: plan(1),
+        w_re: [(PI2 * k.to_float() / n.to_float()).cos() for k in 0..h / 2 + 1],
+        w_im: [0.0 - (PI2 * k.to_float() / n.to_float()).sin() for k in 0..h / 2 + 1],
+    )
+
+## An even length of 4 or more runs as a complex transform of half the length.
+fn packed(p RealPlan) bool
+    p.n % 2 == 0 and p.n >= 4
+
+## Scratch for one real transform: `zr`, `zi`, `yr`, `yi` hold the complex
+## transform, `outr`, `outi` the `n / 2 + 1` bins and `sig` the `n` samples.
+struct Work
+    zr List[float]
+    zi List[float]
+    yr List[float]
+    yi List[float]
+    outr List[float]
+    outi List[float]
+    sig List[float]
+
+fn work_for(p RealPlan, inverse bool) Work
+    m := if packed(p) then p.n / 2 else p.n
+    nb := p.n / 2 + 1
+    ns := if inverse then p.n else 0
+    Work(
+        zr: [0.0 for _ in 0..m],
+        zi: [0.0 for _ in 0..m],
+        yr: [0.0 for _ in 0..m],
+        yi: [0.0 for _ in 0..m],
+        outr: [0.0 for _ in 0..nb],
+        outi: [0.0 for _ in 0..nb],
+        sig: [0.0 for _ in 0..ns],
+    )
+
+## Loads `x[from + j] * window[j]` for `j` in `0..n` (no window when it is
+## empty); places before 0 or past the end of `x` are zeros.
+fn load(p RealPlan, x List[float], from int, window List[float], mut w Work)
+    n := p.n
+    win := window.len() > 0
+    if packed(p)
+        h := n / 2
+        if from >= 0 and from + n <= x.len()
+            if win
+                for j in 0..h
+                    w.zr[j] = x[from + 2 * j] * window[2 * j]
+                    w.zi[j] = x[from + 2 * j + 1] * window[2 * j + 1]
+            else
+                for j in 0..h
+                    w.zr[j] = x[from + 2 * j]
+                    w.zi[j] = x[from + 2 * j + 1]
+            return
+        for j in 0..h
+            w.zr[j] = edge(x, from + 2 * j, window, 2 * j, win)
+            w.zi[j] = edge(x, from + 2 * j + 1, window, 2 * j + 1, win)
+        return
+    for j in 0..n
+        w.zr[j] = edge(x, from + j, window, j, win)
+        w.zi[j] = 0.0
+
+fn edge(x List[float], i int, window List[float], j int, win bool) float
+    if i < 0 or i >= x.len()
+        return 0.0
+    if win then x[i] * window[j] else x[i]
+
+## The bins of the loaded frame into `outr`, `outi`.
+fn transform(p RealPlan, mut w Work)
+    if not packed(p)
+        run_in(p.full, mut w.zr, mut w.zi, mut w.yr, mut w.yi)
+        for k in 0..p.n / 2 + 1
+            w.outr[k] = w.zr[k]
+            w.outi[k] = w.zi[k]
+        return
+    h := p.n / 2
+    run_in(p.half, mut w.zr, mut w.zi, mut w.yr, mut w.yi)
+    w.outr[0] = w.zr[0] + w.zi[0]
+    w.outi[0] = 0.0
+    w.outr[h] = w.zr[0] - w.zi[0]
+    w.outi[h] = 0.0
+    for k in 1..h / 2 + 1
+        j := h - k
+        # E = (Z[k] + conj Z[j]) / 2, O = (Z[k] - conj Z[j]) / (2i); X[k] = E + O w^k, X[j] = conj(E - O w^k)
+        er := 0.5 * (w.zr[k] + w.zr[j])
+        ei := 0.5 * (w.zi[k] - w.zi[j])
+        o_r := 0.5 * (w.zi[k] + w.zi[j])
+        o_i := 0.5 * (w.zr[j] - w.zr[k])
+        wr := p.w_re[k]
+        wi := p.w_im[k]
+        tr := o_r * wr - o_i * wi
+        ti := o_r * wi + o_i * wr
+        w.outr[k] = er + tr
+        w.outi[k] = ei + ti
+        w.outr[j] = er - tr
+        w.outi[j] = ti - ei
+
+## The `n` samples of the bins in `outr`, `outi` into `sig`: the imaginary
+## parts of bin 0, and of bin `n / 2` when `n` is even, are ignored.
+fn untransform(p RealPlan, mut w Work)
+    n := p.n
+    if not packed(p)
+        nb := n / 2 + 1
+        for k in 0..n
+            w.zr[k] = 0.0
+            w.zi[k] = 0.0
+        w.zr[0] = w.outr[0]
+        for k in 1..nb
+            if 2 * k == n
+                w.zr[k] = w.outr[k]
+            else
+                w.zr[k] = w.outr[k]
+                w.zi[k] = w.outi[k]
+                w.zr[n - k] = w.outr[k]
+                w.zi[n - k] = 0.0 - w.outi[k]
+        run_in(p.full, mut w.zi, mut w.zr, mut w.yi, mut w.yr)
+        s := 1.0 / n.to_float()
+        for j in 0..n
+            w.sig[j] = w.zr[j] * s
+        return
+    h := n / 2
+    for k in 0..h / 2 + 1
+        j := h - k
+        xir := if k == 0 then 0.0 else w.outi[k]
+        xij := if j == h then 0.0 else w.outi[j]
+        # E = (X[k] + conj X[j]) / 2, O = (X[k] - conj X[j]) conj(w^k) / 2; Z[k] = E + i O
+        er := 0.5 * (w.outr[k] + w.outr[j])
+        ei := 0.5 * (xir - xij)
+        dr := 0.5 * (w.outr[k] - w.outr[j])
+        di := 0.5 * (xir + xij)
+        wr := p.w_re[k]
+        wi := 0.0 - p.w_im[k]
+        o_r := dr * wr - di * wi
+        o_i := dr * wi + di * wr
+        w.zr[k] = er - o_i
+        w.zi[k] = ei + o_r
+        if j != k and j < h
+            w.zr[j] = er + o_i
+            w.zi[j] = o_r - ei
+    run_in(p.half, mut w.zi, mut w.zr, mut w.yi, mut w.yr)
+    s := 1.0 / h.to_float()
+    for j in 0..h
+        w.sig[2 * j] = w.zr[j] * s
+        w.sig[2 * j + 1] = w.zi[j] * s
+
+## The `n / 2 + 1` bins of the transform of real `x`, as NumPy's
+## `rfft(x, n)`: `x` is cut or padded with zeros to `n` (std.audio.17).
+pub fn rfft(x List[float], n int) Spectrum
+    rfft_at(real_plan(n), x, 0)
+
+## `rfft` with a plan made once, of the `p.n` samples from `x[from]` (zeros
+## past the end) (std.audio.17).
+pub fn rfft_at(p RealPlan, x List[float], from int) Spectrum
+    mut w := work_for(p, false)
+    load(p, x, from, List[float](), mut w)
+    transform(p, mut w)
+    Spectrum(re: w.outr, im: w.outi)
+
+## `n` real samples whose transform is `x`, as NumPy's `irfft(x, n)`: bins past
+## `n / 2` are dropped, missing ones are zero, and the imaginary parts of bin 0
+## (and of bin `n / 2` when `n` is even) are ignored (std.audio.17).
+pub fn irfft(x Spectrum, n int) List[float]
+    irfft_with(real_plan(n), x)
+
+## `irfft` with a plan made once (std.audio.17).
+pub fn irfft_with(p RealPlan, x Spectrum) List[float]
+    mut w := work_for(p, true)
+    nb := p.n / 2 + 1
+    have := if x.re.len() < nb then x.re.len() else nb
+    for k in 0..have
+        w.outr[k] = x.re[k]
+        w.outi[k] = x.im[k]
+    untransform(p, mut w)
+    w.sig
+
+## The frequency of each of the `n / 2 + 1` bins of an `n`-point real
+## transform with samples `d` apart, as NumPy's `rfftfreq(n, d)`: `k / (n d)`.
+pub fn rfftfreq(n int, d float) List[float]
+    [k.to_float() / (n.to_float() * d) for k in 0..n / 2 + 1]
+
+## The magnitude of each bin: `hypot(re, im)`.
+pub fn magnitudes(x Spectrum) List[float]
+    [x.re[k].hypot(x.im[k]) for k in 0..x.re.len()]
+
+## NumPy's `hanning(n)`: the symmetric Hann window, both ends zero
+## (std.audio.18).
+pub fn hanning(n int) List[float]
+    if n == 1
+        return [1.0]
+    [0.5 - 0.5 * (PI2 * k.to_float() / (n - 1).to_float()).cos() for k in 0..n]
+
+## The periodic Hann window, `0.5 - 0.5 cos(2 pi k / n)`, as PyTorch's
+## `hann_window(n)` (std.audio.18).
+pub fn hann(n int) List[float]
+    [0.5 - 0.5 * (PI2 * k.to_float() / n.to_float()).cos() for k in 0..n]
+
+## How `stft` pads the signal before cutting frames (std.audio.18).
+pub enum Pad
+    ## Frames straight from the signal; a signal shorter than one frame is
+    ## padded with zeros at the end.
+    Off
+    ## `n / 2` zeros before the signal and `n` after.
+    Zeros
+    ## `n / 2` samples mirrored at each end (NumPy's `pad(..., "reflect")`),
+    ## as PyTorch's `stft(center=True)`.
+    Reflect
+
+## A short-time transform: `frames` frames of `bins` bins, frame-major: bin
+## `k` of frame `f` is at `f * bins + k` (std.audio.18).
+pub struct Stft
+    pub n int
+    pub hop int
+    pub frames int
+    pub bins int
+    pub pad Pad
+    pub re List[float]
+    pub im List[float]
+
+fn padded(x List[float], n int) List[float]
+    h := n / 2
+    len := x.len()
+    mut out := [0.0 for _ in 0..len + 2 * h]
+    for i in 0..len
+        out[h + i] = x[i]
+    for i in 0..h
+        out[h - 1 - i] = x[mirror(i + 1, len)]
+        out[h + len + i] = x[mirror(len - 2 - i, len)]
+    out
+
+## Index `i` reflected into `0..len` (NumPy's "reflect": the edge is not repeated).
+fn mirror(i int, len int) int
+    if len == 1
+        return 0
+    period := 2 * (len - 1)
+    mut j := i % period
+    if j < 0
+        j += period
+    if j >= len then period - j else j
+
+## Frames in a padded signal of `len` samples.
+fn frame_count(len int, n int, hop int, pad Pad) int
+    total := match pad
+        Off => if len > n then len else n
+        Zeros => len + n / 2 + n
+        Reflect => len + 2 * (n / 2)
+    1 + (total - n) / hop
+
+## Pieces the frames are cut into for the cores.
+fn pieces(frames int) int
+    if frames < 64 then frames else 64
+
+## The transform of each windowed frame of `x`, every `hop` samples, the
+## frame as long as `window`: NumPy's `rfft(frames * window, axis=1)` over
+## the padded signal (std.audio.18). Frames run on all cores.
+pub fn stft(x List[float], window List[float], hop int, pad Pad) Stft
+    requires window.len() >= 1 and hop >= 1
+    cut(x, window, hop, pad, false)
+
+## `stft` with each bin's magnitude in `re` and `im` empty (std.audio.18).
+pub fn stft_mag(x List[float], window List[float], hop int, pad Pad) Stft
+    requires window.len() >= 1 and hop >= 1
+    cut(x, window, hop, pad, true)
+
+fn cut(x List[float], window List[float], hop int, pad Pad, mag bool) Stft
+    n := window.len()
+    src := if pad == Pad.Reflect then padded(x, n) else x
+    shift := if pad == Pad.Zeros then n / 2 else 0
+    frames := frame_count(x.len(), n, hop, pad)
+    rp := real_plan(n)
+    bins := n / 2 + 1
+    mut re := [0.0 for _ in 0..frames * bins]
+    mut im := [0.0 for _ in 0..(if mag then 0 else frames * bins)]
+    np := pieces(frames)
+    par for c in 0..np
+        mut w := work_for(rp, false)
+        for f in c * frames / np..(c + 1) * frames / np
+            load(rp, src, f * hop - shift, window, mut w)
+            transform(rp, mut w)
+            base := f * bins
+            if mag
+                for k in 0..bins
+                    re[base + k] = (w.outr[k] * w.outr[k] + w.outi[k] * w.outi[k]).sqrt()
+            else
+                for k in 0..bins
+                    re[base + k] = w.outr[k]
+                    im[base + k] = w.outi[k]
+    Stft(n: n, hop: hop, frames: frames, bins: bins, pad: pad, re: re, im: im)
+
+## The signal back from `s`: each frame's `irfft` times `window`, added at
+## its place, divided by the sum of the squared windows there (at least
+## `floor`), with the padding removed; `length` samples (std.audio.18).
+## Frames run on all cores.
+pub fn istft(s Stft, window List[float], length int, floor float = 0.00000001) List[float]
+    requires window.len() == s.n and s.im.len() == s.re.len()
+    n := s.n
+    hop := s.hop
+    bins := s.bins
+    rp := real_plan(n)
+    total := n + hop * (s.frames - 1)
+    mut out := [0.0 for _ in 0..total]
+    mut norm := [0.0 for _ in 0..total]
+    # groups of frames that reach past each other's ends only into the next group
+    g0 := (n + hop - 1) / hop
+    g := if s.frames / 128 > g0 then s.frames / 128 else g0
+    groups := (s.frames + g - 1) / g
+    for phase in 0..2
+        par for c in 0..(groups + 1 - phase) / 2
+            mut w := work_for(rp, true)
+            gi := 2 * c + phase
+            last := if (gi + 1) * g < s.frames then (gi + 1) * g else s.frames
+            for f in gi * g..last
+                for k in 0..bins
+                    w.outr[k] = s.re[f * bins + k]
+                    w.outi[k] = s.im[f * bins + k]
+                untransform(rp, mut w)
+                at := f * hop
+                for j in 0..n
+                    out[at + j] += w.sig[j] * window[j]
+                    norm[at + j] += window[j] * window[j]
+    start := if s.pad == Pad.Off then 0 else n / 2
+    mut res := [0.0 for _ in 0..length]
+    for i in 0..length
+        if start + i < total
+            d := if norm[start + i] > floor then norm[start + i] else floor
+            res[i] = out[start + i] / d
+    res
