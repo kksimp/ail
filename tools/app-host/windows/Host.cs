@@ -1985,18 +1985,37 @@ class HostForm : Form
 
     /// std.app.18: the app's menu at (x, y) of canvas `id`, answered with a `popup` event whose `text` is
     /// the chosen label, empty if dismissed (or if the canvas does not exist).
-    public void ShowPopup(string id, double x, double y, List<object> items)
+    public void ShowPopup(string id, double x, double y, List<object> items, List<object> entries)
     {
         CanvasView v = CanvasById(id);
         if (v == null) { Outbox.Send("popup", "id", id, "text", ""); return; }
         var menu = new ContextMenuStrip { Font = Font, BackColor = look.FieldBg, ForeColor = look.Fg };
         string chosen = "";
-        foreach (object o in items)
+        if (entries.Count == 0)
         {
-            string label = o as string ?? "";
-            var mi = new ToolStripMenuItem(label);
-            mi.Click += delegate { chosen = label; };
-            menu.Items.Add(mi);
+            foreach (object o in items)
+            {
+                string label = o as string ?? "";
+                var mi = new ToolStripMenuItem(label);
+                mi.Click += delegate { chosen = label; };
+                menu.Items.Add(mi);
+            }
+        }
+        // std.app.18: entries with separators, headings, check marks and disabled items; the answer is the id.
+        foreach (object e in entries)
+        {
+            string kind = Json.Text(Json.Get(e, "kind")), label = Json.Text(Json.Get(e, "label"));
+            if (kind == "separator") { menu.Items.Add(new ToolStripSeparator()); continue; }
+            if (kind == "heading")
+            {
+                menu.Items.Add(new ToolStripMenuItem(label) { Enabled = false, Font = new Font(Font, FontStyle.Bold) });
+                continue;
+            }
+            string eid = Json.Text(Json.Get(e, "id"));
+            object en = Json.Get(e, "enabled");
+            var item = new ToolStripMenuItem(label) { Checked = Json.Flag(Json.Get(e, "checked")), Enabled = en == null || Json.Flag(en) };
+            item.Click += delegate { chosen = eid; };
+            menu.Items.Add(item);
         }
         // `Closed` can come before the item's click; answer once both have run.
         menu.Closed += delegate
@@ -2302,7 +2321,8 @@ static class Program
                     string uid = Json.Text(Json.Get(obj, "id"));
                     double ux = Json.Num(Json.Get(obj, "x")), uy = Json.Num(Json.Get(obj, "y"));
                     List<object> items = Json.Get(obj, "items") as List<object> ?? new List<object>();
-                    form.BeginInvoke((Action)delegate { form.ShowPopup(uid, ux, uy, items); });
+                    List<object> entries = Json.Get(obj, "entries") as List<object> ?? new List<object>();
+                    form.BeginInvoke((Action)delegate { form.ShowPopup(uid, ux, uy, items, entries); });
                     continue;
                 }
                 if (kind == "surface")

@@ -351,11 +351,45 @@ pub struct Measure
     pub variations str = ""
 
 ## A native menu the app asks for at a point of a canvas (std.app.18).
+## `entries`, when not empty, is shown in place of `items`: separators,
+## section headings, check marks and disabled lines, and the answer is the
+## chosen entry's `id`.
 pub struct Popup
     pub id str
     pub x float
     pub y float
     pub items List[str]
+    pub entries List[MenuEntry] = []
+
+## The kinds of line of a structured menu (std.app.18).
+pub enum MenuKind
+    Item
+    Separator
+    Heading
+
+## One line of a structured menu (std.app.18): build it with `menu_item`,
+## `menu_separator` or `menu_heading`.
+pub struct MenuEntry
+    pub kind MenuKind
+    ## What the `popup` answer's `text` is when this item is chosen.
+    pub id str
+    pub label str
+    ## A check mark before the label.
+    pub checked bool = false
+    ## A disabled item is shown dimmed and can't be chosen.
+    pub enabled bool = true
+
+## An item the user can choose; the answer's `text` is `id`.
+pub fn menu_item(id str, label str) MenuEntry
+    MenuEntry(kind: MenuKind.Item, id: id, label: label)
+
+## A line between groups of items.
+pub fn menu_separator() MenuEntry
+    MenuEntry(kind: MenuKind.Separator, id: "", label: "")
+
+## A section's heading: dim text that can't be chosen.
+pub fn menu_heading(label str) MenuEntry
+    MenuEntry(kind: MenuKind.Heading, id: "", label: label)
 
 ## A native file or folder chooser the app asks for (std.app.22). `start` is
 ## the folder it opens in ("" for the host's choice).
@@ -1003,17 +1037,32 @@ fn pick_line(k Picker) str
     ])
     j.to_text()
 
-## The request for a native menu (std.app.18).
-fn popup_line(p Popup) str
-    j := Json.Obj([
+## The line `run` sends to show `p` (std.app.18).
+pub fn popup_line(p Popup) str
+    mut members := [
         member("v", num(1.0)),
         member("t", txt("popup")),
         member("id", txt(p.id)),
         member("x", num(p.x)),
         member("y", num(p.y)),
         member("items", Json.Arr([txt(i) for i in p.items])),
+    ]
+    if not p.entries.is_empty()
+        members.push(member("entries", Json.Arr([entry_json(e) for e in p.entries])))
+    Json.Obj(members).to_text()
+
+fn entry_json(e MenuEntry) Json
+    kind := match e.kind
+        MenuKind.Item => "item"
+        MenuKind.Separator => "separator"
+        MenuKind.Heading => "heading"
+    Json.Obj([
+        member("kind", txt(kind)),
+        member("id", txt(e.id)),
+        member("label", txt(e.label)),
+        member("checked", Json.Bool(e.checked)),
+        member("enabled", Json.Bool(e.enabled)),
     ])
-    j.to_text()
 
 fn gone(move c proc.Child) ! AppError
     status := proc.kill(move c)
