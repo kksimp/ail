@@ -1,0 +1,39 @@
+## std.audio.N-RETUNE: PSOLA retune. A map of zeros gives the input back; a semitone up
+## on a three-harmonic tone gives a tone a semitone up (DIO + StoneMask on the result);
+## stereo channels are moved alike.
+use std.audio.pitch
+
+fn tone(rate int, n int, f float) List[float]
+    mut x := [0.0 for _ in 0..n]
+    mut ph := 0.0
+    for i in 0..n
+        ph += 2.0 * float.PI * f / rate.to_float()
+        x[i] = 0.3 * ph.sin() + 0.15 * (2.0 * ph).sin() + 0.05 * (3.0 * ph).sin()
+    x
+
+fn median(xs List[float]) float
+    s := xs.sorted()
+    s[s.len() / 2]
+
+fn main()
+    rate := 16000
+    x := tone(rate, rate, 220.0)
+    tr := pitch.dio(x, 1, rate, f0_floor: 60.0, f0_ceil: 1000.0)
+    tr2 := pitch.Track(f0: pitch.stonemask(x, 1, rate, tr), times: tr.times)
+    same := pitch.retune(x, 1, rate, tr2, [0.0 for _ in 0..tr.f0.len()])
+    mut worst := 0.0
+    for i in 0..x.len()
+        worst = worst.max((same[i] - x[i]).abs())
+    print("identity {worst < 0.000000001} length {same.len() == x.len()}")
+    up := pitch.retune(x, 1, rate, tr2, [1.0 for _ in 0..tr.f0.len()])
+    ut := pitch.dio(up, 1, rate, f0_floor: 60.0, f0_ceil: 1000.0)
+    f := pitch.stonemask(up, 1, rate, ut)
+    mid := median(f[40..160].filter(|v| v > 0.0))
+    print("up {(mid * 10.0).round() / 10.0} (want {(220.0 * (2.0).pow(1.0 / 12.0) * 10.0).round() / 10.0})")
+    st := [x[i / 2] for i in 0..2 * x.len()]
+    upst := pitch.retune(st, 2, rate, tr2, [1.0 for _ in 0..tr.f0.len()])
+    mut ok := upst.len() == st.len()
+    for i in 0..x.len()
+        if upst[2 * i] != up[i] or upst[2 * i + 1] != up[i]
+            ok = false
+    print("stereo {ok}")

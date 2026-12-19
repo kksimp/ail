@@ -242,6 +242,29 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 }
                 continue
             }
+            if kind == "open" {
+                // std.app.N-OPEN: a URL, or a file path, the way the system opens it.
+                let t = text(obj, "url")
+                DispatchQueue.main.async {
+                    let u = t.hasPrefix("/") ? URL(fileURLWithPath: t) : URL(string: t)
+                    if let u = u { NSWorkspace.shared.open(u) }
+                }
+                continue
+            }
+            if kind == "reveal" {
+                // std.app.N-REVEAL: the file selected in Finder.
+                let p = text(obj, "path")
+                DispatchQueue.main.async {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)])
+                }
+                continue
+            }
+            if kind == "awake" {
+                // std.app.N-AWAKE: no idle system sleep while on (the display may sleep).
+                let on = flag(obj, "on"), why = text(obj, "reason")
+                DispatchQueue.main.async { Awake.set(on, why) }
+                continue
+            }
             if kind == "drag" || kind == "zoom" {
                 // std.app.25: in edge mode the app says when its strip is dragged or double-clicked.
                 DispatchQueue.main.async { Edge.act(kind) }
@@ -457,5 +480,18 @@ func showPick(id: String, prompt: String, folders: Bool, start: String, types: [
         panel.beginSheetModal(for: w, completionHandler: finish)
     } else {
         panel.begin(completionHandler: finish)
+    }
+}
+
+/// std.app.N-AWAKE: the one activity that keeps the Mac from idle sleep, while the app asks.
+enum Awake {
+    static var token: NSObjectProtocol?
+    static func set(_ on: Bool, _ reason: String) {
+        if on, token == nil {
+            token = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated], reason: reason.isEmpty ? "AIL app" : reason)
+        } else if !on, let t = token {
+            ProcessInfo.processInfo.endActivity(t)
+            token = nil
+        }
     }
 }

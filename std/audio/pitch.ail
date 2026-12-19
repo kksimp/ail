@@ -178,6 +178,138 @@ pub fn shift(x List[float], channels int, rate int, semitones float) List[float]
             res[i * channels + c] = out[i * channels + c] / d
     res
 
+# ---------------------------------------------------------------- PSOLA retune
+
+## `x` (interleaved, `channels` per frame, `rate` Hz) with its pitch moved by
+## `semitones` (one value per frame of `t`, the voice's pitch track from `dio` and
+## `stonemask`; frames past the end count as 0), formants kept, the same length
+## (std.audio.N-RETUNE). Pitch-synchronous overlap-add: pitch marks on the channels'
+## mean, low-passed by two 1 ms boxes, one per period at the highest point, each
+## found within a quarter period of where the last mark and the period put it (one
+## every 5 ms where `t` is unvoiced). From the first mark, each output mark follows
+## the last by the input marks' spacing there divided by `2^(semitones / 12)` (by
+## the spacing alone at unvoiced marks), and takes the grain of the nearest input
+## mark: a Hann window as wide as the larger spacing on either side of that mark,
+## each way. Output is the windowed grains' sum divided by the windows' sum (the
+## input where that is under 1e-3), so where `semitones` is 0 the output is the
+## input. For a monophonic voice; a chord or a mix comes out rough.
+pub fn retune(x List[float], channels int, rate int, t Track, semitones List[float]) List[float]
+    requires channels >= 1 and rate >= 1 and t.f0.len() == t.times.len()
+    n := x.len() / channels
+    if n == 0 or t.f0.len() < 2
+        return x
+    hop := (t.times[1] - t.times[0]) * rate.to_float()
+    if hop <= 0.0
+        return x
+    m := retune_marks(dio_mono_of(x, channels), rate, t.f0, hop)
+    nm := m.len()
+    unv := 1.max(rate / 200)
+    mut gap := [0 for _ in 0..nm]
+    for i in 0..nm
+        gap[i] = if i + 1 < nm then m[i + 1].at - m[i].at elif i > 0 then m[i].at - m[i - 1].at else unv
+    mut out := [0.0 for _ in 0..n * channels]
+    mut norm := [0.0 for _ in 0..n]
+    mut pos := 0.0
+    mut j := 0
+    while pos < n.to_float()
+        while j + 1 < nm and (m[j + 1].at.to_float() - pos).abs() <= (m[j].at.to_float() - pos).abs()
+            j += 1
+        a := m[j].at
+        i0 := if m[j].at.to_float() > pos and j > 0 then j - 1 else j
+        k := (pos / hop).to_int()
+        st := if m[j].voiced and k < semitones.len() then semitones[k] else 0.0
+        beta := (2.0).pow(st / 12.0)
+        s := (pos + 0.5).to_int()
+        before := if j > 0 then m[j].at - m[j - 1].at else gap[j]
+        w := 1.max(if before > gap[j] then before else gap[j])
+        for d in -w..w + 1
+            o := s + d
+            src := a + d
+            if o < 0 or o >= n or src < 0 or src >= n
+                continue
+            wt := 0.5 + 0.5 * (PI_RETUNE * d.to_float() / w.to_float()).cos()
+            norm[o] += wt
+            for c in 0..channels
+                out[o * channels + c] += wt * x[src * channels + c]
+        step := gap[i0].to_float() / beta
+        pos += if step > 1.0 then step else 1.0
+    for i in 0..n
+        if norm[i] > 0.001
+            for c in 0..channels
+                out[i * channels + c] = out[i * channels + c] / norm[i]
+        else
+            for c in 0..channels
+                out[i * channels + c] = x[i * channels + c]
+    out
+
+PI_RETUNE := 3.141592653589793
+
+struct RetuneMark
+    at int
+    voiced bool
+
+# the period (samples) at sample `i`, 0 where the track is unvoiced
+fn retune_period(f0 List[float], hop float, rate int, i int) int
+    k := (i.to_float() / hop + 0.5).to_int()
+    if k < 0 or k >= f0.len() or f0[k] <= 0.0
+        return 0
+    p := (rate.to_float() / f0[k] + 0.5).to_int()
+    lo := rate / 1200
+    hi := rate / 40
+    if p < lo then lo elif p > hi then hi else p
+
+fn retune_box(x List[float], k int) List[float]
+    n := x.len()
+    mut acc := [0.0 for _ in 0..n + 1]
+    for i in 0..n
+        acc[i + 1] = acc[i] + x[i]
+    h := k / 2
+    mut out := [0.0 for _ in 0..n]
+    for i in 0..n
+        a := if i - h < 0 then 0 else i - h
+        b := if i - h + k > n then n else i - h + k
+        out[i] = (acc[b] - acc[a]) / k.to_float()
+    out
+
+fn retune_marks(mono List[float], rate int, f0 List[float], hop float) List[RetuneMark]
+    n := mono.len()
+    unv := 1.max(rate / 200)
+    k := 1.max(rate / 1000)
+    s := retune_box(retune_box(mono, k), k)
+    mut out := [RetuneMark(at: 0, voiced: false)]
+    mut p := 0
+    mut in_voice := false
+    while p < n
+        per := retune_period(f0, hop, rate, p)
+        if per == 0
+            if p > 0
+                out.push(RetuneMark(at: p, voiced: false))
+            p += unv
+            in_voice = false
+            continue
+        lo0 := if in_voice then p - per / 4 else p
+        lo := if lo0 < 0 then 0 else lo0
+        hi0 := if in_voice then p + per / 4 + 1 else p + per
+        hi := if hi0 > n then n else hi0
+        mut best := lo
+        for i in lo..hi
+            if s[i] > s[best]
+                best = i
+        prev := out[out.len() - 1].at
+        if best <= prev
+            best = prev + 1
+        if best >= n
+            break
+        out.push(RetuneMark(at: best, voiced: true))
+        nxt := retune_period(f0, hop, rate, best)
+        if nxt == 0
+            in_voice = false
+            p = best + unv
+        else
+            in_voice = true
+            p = best + nxt
+    out
+
 # ---------------------------------------------------------------- WORLD: DIO and StoneMask
 #
 # Ported from WORLD (github.com/mmorise/World: src/dio.cpp, stonemask.cpp, common.cpp,

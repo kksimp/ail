@@ -21,6 +21,14 @@ using System.Windows.Forms;
 
 // ---- JSON ----------------------------------------------------------------
 
+/// std.app.N-AWAKE: ES_CONTINUOUS | ES_SYSTEM_REQUIRED while the app asks, ES_CONTINUOUS to let go.
+static class Awake
+{
+    [DllImport("kernel32.dll")]
+    static extern uint SetThreadExecutionState(uint flags);
+    public static void Set(bool on) { SetThreadExecutionState(on ? 0x80000001u : 0x80000000u); }
+}
+
 static class Json
 {
     public static object Parse(string s)
@@ -2459,6 +2467,27 @@ static class Program
                     // std.app.26 (ADR 0982): the app puts text on the system clipboard (an STA call, so on the form's thread).
                     string t = Json.Text(Json.Get(obj, "text"));
                     form.BeginInvoke((Action)delegate { try { if (t.Length > 0) Clipboard.SetText(t); else Clipboard.Clear(); } catch (Exception) { } });
+                    continue;
+                }
+                if (kind == "open")
+                {
+                    // std.app.N-OPEN: a URL, or a file path, the way the shell opens it.
+                    string openTarget = Json.Text(Json.Get(obj, "url"));
+                    try { if (openTarget.Length > 0) Process.Start(new ProcessStartInfo(openTarget) { UseShellExecute = true }); } catch (Exception) { }
+                    continue;
+                }
+                if (kind == "reveal")
+                {
+                    // std.app.N-REVEAL: the file selected in Explorer.
+                    string revealPath = Json.Text(Json.Get(obj, "path"));
+                    try { if (revealPath.Length > 0) Process.Start("explorer.exe", "/select,\"" + revealPath.Replace('/', '\\') + "\""); } catch (Exception) { }
+                    continue;
+                }
+                if (kind == "awake")
+                {
+                    // std.app.N-AWAKE: no idle sleep while on (SetThreadExecutionState on the form's thread).
+                    bool awakeOn = Json.Flag(Json.Get(obj, "on"));
+                    form.BeginInvoke((Action)delegate { Awake.Set(awakeOn); });
                     continue;
                 }
                 if (kind == "drag") { form.BeginInvoke((Action)form.BeginDrag); continue; }

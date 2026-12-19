@@ -196,6 +196,23 @@ line `{"v":1,"t":"clipboard","text":T}` through `lines()` (std.app.21);
 ignores the line, as any unknown line, so a program must not depend on it.
 *(ADR 0982)*
 
+**std.app.N-OPEN** — `app.open_url(target)` is the line
+`{"v":1,"t":"open","url":T}`: the host opens `T` as the system does, a URL in its
+default app (browser, mail) and a path (starting with `/`, or a drive on Windows) in
+the file's default app. The macOS host uses `NSWorkspace.open`, Linux
+`g_app_info_launch_default_for_uri`, Windows the shell. *(ADR XXXX)*
+
+**std.app.N-REVEAL** — `app.reveal(path)` is the line `{"v":1,"t":"reveal","path":P}`:
+the host shows `P` selected in the file manager (Finder; Explorer; on Linux
+`org.freedesktop.FileManager1.ShowItems`, else its folder opened). *(ADR XXXX)*
+
+**std.app.N-AWAKE** — `app.keep_awake(on, reason)` is the line
+`{"v":1,"t":"awake","on":B,"reason":R}`: while on, the host keeps the computer from idle
+sleep (the display may still sleep), as one activity however often it is sent; off ends
+it, and so does the host ending. macOS `beginActivity(.idleSystemSleepDisabled)`, Linux a
+logind `sleep:idle` inhibitor, Windows `SetThreadExecutionState`. Like every line a host
+does not support, it is ignored where it cannot be done. *(ADR XXXX)*
+
 **std.app.27** — A host sends `down` when a mouse button is pressed in a
 canvas and `up` when it is released, each with the canvas's `id`, `x`, `y`,
 `text` (the button, as `click`), the modifiers and `clicks` (std.app.17;
