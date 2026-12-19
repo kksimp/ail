@@ -74,8 +74,38 @@ answered by `played N buffered M` (`ok` for open and close). All three hosts
 and stops while paused; `open_null()` starts it that way, so a test or a
 machine with no sound card can still stream. *(ADR 0993)*
 
+**std.audio.13** — `stream_write_f32(mut d, clip) StreamStatus ! DeviceError` is
+`stream_write` with the samples sent as little-endian 32-bit floats (protocol
+`writef BASE64`), so a host whose output is float (macOS) plays them without
+rounding to 16 bits; a 16-bit output (the Linux and Windows streams) rounds and
+clamps them. Everything else is `stream_write`'s. *(ADR 1620)*
+
+**std.audio.14** — `StreamStatus` also has `routes`, how many times the output
+device changed under the stream (headphones plugged in or out, Bluetooth
+connected, the default output switched). On a change the host carries on on
+the new output, drops what was queued and zeroes `played` and `buffered`, as
+`stream_flush` does; a program that sees `routes` rise writes again from where
+its own clock had got to. The status line is `played N buffered M routes R`.
+The Linux host reports 0: ALSA's `default` follows the user's output itself.
+*(ADR 1620)*
+
+**std.audio.15** — Continuous input, for live meters and pitch: `input_open(mut d,
+rate, channels) InputInfo ! DeviceError` starts recording from the default
+input and gives `struct InputInfo { rate int, channels int, bluetooth bool,
+name str }`: the rate and channels the device records at (near those asked
+for), whether it is Bluetooth, and its name (`""` where the platform gives
+none; Windows for now). `input_read(mut d) audio.Clip ! DeviceError` returns
+at once with everything recorded since the last read, as 32-bit floats, so a
+24-bit microphone keeps its bits; the clip is empty when nothing new arrived,
+and its rate and channels are the device's (they change if the input does).
+The host keeps at most 60 seconds unread and drops the oldest. `input_close(mut
+d)` stops it; `input_read` after it fails with kind `Device`. The protocol adds
+`open_input RATE CH` -> `input RATE CH BT NAME`, `read` -> `dataf RATE CH
+[BASE64]` and `close_input` -> `ok`. On the silent device (`open_null`) the
+input is silence, as many frames as real time has passed. *(ADR 1620)*
+
 **Planned (no rule ID yet):** a PipeWire host; mixing several
-plays in a task off the audio thread.
+plays in a task off the audio thread; the output's own delay as a number.
 
 ## Sound toolkit
 
@@ -84,14 +114,14 @@ against NumPy and ffmpeg (see `tests/cases/std_audio_fft.ail` and the other
 `std_audio_*` cases). Signals are `List[float]`, interleaved when they have
 channels; every module is imported with `use`.
 
-**std.audio.13** — `use std.audio.fft`: discrete Fourier transforms of any
+**std.audio.16** — `use std.audio.fft`: discrete Fourier transforms of any
 length `n >= 1`, with NumPy's sign and scale (forward `sum x[j] e^(-2 pi i jk/n)`,
 the inverse divided by `n`). A `Spectrum` holds `re` and `im`. `plan(n)` makes
 a `Plan` once per length; `forward(p, mut s)` and `inverse(p, mut s)` transform in
 place. Lengths whose prime factors are 2, 3, 5, 7, 11 and 13 run a mixed-radix
 Stockham transform; any other length runs Bluestein's algorithm on a power of two.
 
-**std.audio.14** — `rfft(x, n) Spectrum` is NumPy's `rfft(x, n)`: `x` cut or
+**std.audio.17** — `rfft(x, n) Spectrum` is NumPy's `rfft(x, n)`: `x` cut or
 padded with zeros to `n`, `n / 2 + 1` bins. `irfft(s, n) List[float]` is NumPy's
 `irfft(s, n)`: bins past `n / 2` are dropped, missing ones are zero, and the
 imaginary parts of bin 0 and, for even `n`, bin `n / 2` are ignored.
@@ -100,7 +130,7 @@ transforms the `n` samples from `x[from]` (zeros past the end) and
 `irfft_with(p, s)` inverts. `rfftfreq(n, d)` is `k / (n d)` for each bin and
 `magnitudes(s)` each bin's absolute value.
 
-**std.audio.15** — Short-time transforms. `hanning(n)` is NumPy's symmetric Hann
+**std.audio.18** — Short-time transforms. `hanning(n)` is NumPy's symmetric Hann
 window and `hann(n)` the periodic one, `0.5 - 0.5 cos(2 pi k / n)`.
 `stft(x, window, hop, pad) Stft` cuts frames as long as `window` every `hop`
 samples, multiplies each by the window and transforms it; `pad` is `Pad.Off`
@@ -114,7 +144,7 @@ inverts: each frame's `irfft` times the window, added at its place, divided by
 the sum of the squared windows there (at least `floor`), the padding removed,
 `length` samples. Frames run on all cores; the result does not depend on how many.
 
-**std.audio.16** — `use std.audio.limiter`: `limit(x, channels, rate, ceiling: 0.94,
+**std.audio.19** — `use std.audio.limiter`: `limit(x, channels, rate, ceiling: 0.94,
 lookahead_ms: 5.0, release_ms: 80.0)` holds every frame's peak at or under the
 ceiling. Each frame needs gain `min(1, ceiling / peak)`; the gain is the least
 need within the look-ahead either side (cut at the ends of `x`), smoothed by a
@@ -124,7 +154,7 @@ frames, holding while the block's least gain is at or under the current one.
 Frames whose gain is 1 are returned unchanged, bit for bit; when no sample is
 over the ceiling the result is `x`. `limit_clip(c, ...)` limits a `Clip`.
 
-**std.audio.17** — `use std.audio.loudness`: `lufs(c) float` is the integrated
+**std.audio.20** — `use std.audio.loudness`: `lufs(c) float` is the integrated
 loudness of ITU-R BS.1770-4 and EBU R128: K-weighting, the mean square of 400 ms
 blocks every 100 ms, channel weights 1 (and 1.41 for channels 3 and 4 of five,
 or 4 and 5 of six, where channel 3 is the LFE and left out), the absolute gate at
@@ -135,7 +165,7 @@ A clip shorter than a block, or under the gate everywhere, is `-70.0`.
 less than the sample peak; `true_peak_db(c)` is `20 log10` of it, minus infinity
 for silence. `rms_db(x)` is `20 log10(rms + 1e-9)`.
 
-**std.audio.18** — `use std.audio.resampler`: `to_rate(c, rate) Clip` resamples by
+**std.audio.21** — `use std.audio.resampler`: `to_rate(c, rate) Clip` resamples by
 a Kaiser-windowed sinc (32 zero crossings a side at the lower rate, beta 9) that
 cuts at 97% of the lower Nyquist frequency; the result has
 `ceil(frames * rate / c.rate)` frames and its sample 0 is at the same instant.
@@ -144,7 +174,7 @@ cuts at 97% of the lower Nyquist frequency; the result has
 `m = round(n / ratio)` (halves to even, at least 1); `linear(x, m)` the same for a
 mono `x` and a given `m`.
 
-**std.audio.19** — `use std.audio.pitch`: `yin(x, channels, rate, hop_s: 0.01,
+**std.audio.22** — `use std.audio.pitch`: `yin(x, channels, rate, hop_s: 0.01,
 fmin: 70.0, fmax: 900.0) List[float]` is the pitch in Hz every `hop_s` seconds, 0.0
 where unvoiced: the channels averaged, resampled by `resampler.linear` to 16 kHz,
 1024-sample windows; a window whose RMS is at most `max(1e-4, 0.15 *` the 60th
@@ -270,7 +300,39 @@ fn main() !
     device.close(move c)
 ```
 
-```ail rules=std.audio.13,std.audio.14,std.audio.15,std.audio.16,std.audio.17,std.audio.18,std.audio.19
+```ail norun rules=std.audio.13,std.audio.14,std.audio.15
+use std.audio
+use std.audio.device
+
+fn main() !
+    mut d := device.open()?
+    device.stream_open(mut d, 48000, 2)?
+    st := device.stream_write_f32(mut d, audio.tone(440.0, 20, 48000, 0.3))?
+    print("{st.played} played, {st.routes} output changes")
+    device.stream_close(mut d)?
+    mic := device.input_open(mut d, 48000, 1)?
+    print("recording from {mic.name} at {mic.rate} Hz")
+    heard := device.input_read(mut d)?
+    print(audio.peak(heard))
+    device.input_close(mut d)?
+    device.close(move d)
+```
+
+```ail rules=std.audio.13,std.audio.14,std.audio.15
+use std.audio.device
+
+fn main() !
+    st := device.StreamStatus(played: 960, buffered: 4800)
+    print(st.routes)                       # 0: no output change yet
+    mic := device.InputInfo(rate: 48000, channels: 1, bluetooth: false, name: "MacBook Air Microphone")
+    print("{mic.name} at {mic.rate} Hz")
+    c := device.open_at("/nonexistent/ail-audio-host") else err
+        print("no audio device: {err.kind}")
+        return
+    device.close(move c)
+```
+
+```ail rules=std.audio.16,std.audio.17,std.audio.18,std.audio.19,std.audio.20,std.audio.21,std.audio.22
 use std.audio
 use std.audio.fft
 use std.audio.limiter

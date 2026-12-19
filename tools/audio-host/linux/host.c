@@ -4,6 +4,10 @@
 // `rec MS RATE CH` -> `data RATE CH BASE64`, anything wrong -> `error TEXT`.
 // Streaming output (std.audio.12): `open_stream RATE CH` -> `ok`, `write BASE64`,
 // `clock`, `pause`, `resume`, `flush` -> `played N buffered M`, `close_stream` -> `ok`.
+// `writef BASE64` queues 32-bit float samples (std.audio.13); the status adds
+// `routes 0` (std.audio.14: ALSA's "default" follows the user's output itself).
+// Streaming input (std.audio.15): `open_input RATE CH` -> `input RATE CH BT NAME`,
+// `read` -> `dataf RATE CH [BASE64]` (32-bit floats), `close_input` -> `ok`.
 // Audio is little-endian 16-bit PCM, interleaved. The device is "default",
 // or $AIL_ALSA_DEVICE (for example "null" on a machine with no sound card).
 // `--null` (or $AIL_AUDIO_NULL=1) makes streaming use a silent device whose
@@ -16,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 static const char *dev_name(void) {
     const char *d = getenv("AIL_ALSA_DEVICE");
@@ -73,7 +78,7 @@ static void b64write(const uint8_t *p, size_t n) {
 
 // Opens the device with 16-bit interleaved samples; `*rate` and `*ch` are
 // what was asked for and become what the device gave.
-static snd_pcm_t *open_pcm(snd_pcm_stream_t dir, unsigned *rate, unsigned *ch, int *err_out) {
+static snd_pcm_t *open_pcm_fmt(snd_pcm_stream_t dir, snd_pcm_format_t fmt, unsigned *rate, unsigned *ch, int *err_out) {
     snd_pcm_t *pcm = NULL;
     snd_pcm_hw_params_t *hw;
     int e = snd_pcm_open(&pcm, dev_name(), dir, 0);
@@ -81,7 +86,7 @@ static snd_pcm_t *open_pcm(snd_pcm_stream_t dir, unsigned *rate, unsigned *ch, i
     snd_pcm_hw_params_alloca(&hw);
     snd_pcm_hw_params_any(pcm, hw);
     if ((e = snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
-        (e = snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S16_LE)) < 0 ||
+        (e = snd_pcm_hw_params_set_format(pcm, hw, fmt)) < 0 ||
         (e = snd_pcm_hw_params_set_rate_resample(pcm, hw, 1)) < 0 ||
         (e = snd_pcm_hw_params_set_channels_near(pcm, hw, ch)) < 0 ||
         (e = snd_pcm_hw_params_set_rate_near(pcm, hw, rate, NULL)) < 0) {
@@ -97,6 +102,10 @@ static snd_pcm_t *open_pcm(snd_pcm_stream_t dir, unsigned *rate, unsigned *ch, i
         return NULL;
     }
     return pcm;
+}
+
+static snd_pcm_t *open_pcm(snd_pcm_stream_t dir, unsigned *rate, unsigned *ch, int *err_out) {
+    return open_pcm_fmt(dir, SND_PCM_FORMAT_S16_LE, rate, ch, err_out);
 }
 
 // Writes `frames` frames of `ch`-channel audio; if the device has a different
@@ -253,7 +262,7 @@ static void print_status(void) {
         if (played < 0) played = 0;
         if (played > S.written) played = S.written;
     }
-    printf("played %ld buffered %ld\n", played, S.total - played);
+    printf("played %ld buffered %ld routes 0\n", played, S.total - played);
     fflush(stdout);
 }
 
@@ -301,29 +310,52 @@ static void stream_open(unsigned rate, unsigned ch) {
     fflush(stdout);
 }
 
-static int stream_write(const char *b64) {
+// Queues `frames` frames of `S.ch`-channel samples, mixed to the device's channels.
+static int enqueue(const int16_t *src, long frames) {
+    if (frames <= 0) return 1;
+    int16_t *d = malloc((size_t)frames * S.dc * 2);
+    chunk *c = malloc(sizeof *c);
+    if (!d || !c) { free(d); free(c); puts("error out of memory"); fflush(stdout); return 0; }
+    for (long i = 0; i < frames; i++)
+        for (unsigned k = 0; k < S.dc; k++)
+            d[i * S.dc + k] = src[i * S.ch + (k < S.ch ? k : S.ch - 1)];
+    c->next = NULL; c->d = d; c->frames = frames; c->off = 0;
+    pthread_mutex_lock(&S.mu);
+    if (S.tail) S.tail->next = c; else S.head = c;
+    S.tail = c;
+    S.total += frames;
+    pthread_cond_signal(&S.cv);
+    pthread_mutex_unlock(&S.mu);
+    return 1;
+}
+
+// `write BASE64` (16-bit) or, with `f32`, `writef BASE64` (std.audio.13): the
+// device here is opened 16-bit, so floats are rounded and clamped to it.
+static int stream_write(const char *b64, int f32) {
     uint8_t *raw = malloc(strlen(b64) / 4 * 3 + 3);
     long n = raw ? b64decode(b64, raw) : -1;
     if (n < 0) { free(raw); puts("error bad audio data"); fflush(stdout); return 0; }
-    long frames = n / (2 * (long)S.ch);
-    if (frames > 0) {
-        const int16_t *src = (const int16_t *)raw;
-        int16_t *d = malloc((size_t)frames * S.dc * 2);
-        chunk *c = malloc(sizeof *c);
-        if (!d || !c) { free(d); free(c); free(raw); puts("error out of memory"); fflush(stdout); return 0; }
-        for (long i = 0; i < frames; i++)
-            for (unsigned k = 0; k < S.dc; k++)
-                d[i * S.dc + k] = src[i * S.ch + (k < S.ch ? k : S.ch - 1)];
-        c->next = NULL; c->d = d; c->frames = frames; c->off = 0;
-        pthread_mutex_lock(&S.mu);
-        if (S.tail) S.tail->next = c; else S.head = c;
-        S.tail = c;
-        S.total += frames;
-        pthread_cond_signal(&S.cv);
-        pthread_mutex_unlock(&S.mu);
+    int ok;
+    if (!f32) {
+        ok = enqueue((const int16_t *)raw, n / (2 * (long)S.ch));
+    } else {
+        long samples = n / 4;
+        int16_t *s16 = malloc((size_t)(samples > 0 ? samples : 1) * 2);
+        if (!s16) { free(raw); puts("error out of memory"); fflush(stdout); return 0; }
+        for (long i = 0; i < samples; i++) {
+            float v;
+            memcpy(&v, raw + i * 4, 4);
+            if (!(v == v)) v = 0;
+            if (v > 1) v = 1;
+            if (v < -1) v = -1;
+            long q = (long)(v * 32767.0f + (v >= 0 ? 0.5f : -0.5f));
+            s16[i] = (int16_t)q;
+        }
+        ok = enqueue(s16, samples / (long)S.ch);
+        free(s16);
     }
     free(raw);
-    return 1;
+    return ok;
 }
 
 static void stream_cmd(const char *verb) {
@@ -348,6 +380,141 @@ static void stream_cmd(const char *verb) {
     }
     print_status();
     pthread_mutex_unlock(&S.mu);
+}
+
+// ---- Streaming input (std.audio.15) ----
+// A reader thread records 32-bit floats into a buffer that `read` empties.
+// At most a minute is kept: older sound is dropped if nobody reads. With
+// `--null` no device is opened and `read` gives silence at the real-time rate.
+#define IN_MAX_SECONDS 60
+static struct {
+    pthread_mutex_t mu;
+    int open, null, quit;
+    snd_pcm_t *pcm;
+    pthread_t th;
+    unsigned rate, ch;
+    float *buf;
+    long frames, cap;
+    struct timespec last;
+} I = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static void *in_reader(void *arg) {
+    (void)arg;
+    float tmp[4096];
+    long per = (long)(sizeof tmp / sizeof tmp[0]) / (long)I.ch;
+    for (;;) {
+        pthread_mutex_lock(&I.mu);
+        int q = I.quit;
+        pthread_mutex_unlock(&I.mu);
+        if (q) break;
+        snd_pcm_sframes_t n = snd_pcm_readi(I.pcm, tmp, (snd_pcm_uframes_t)per);
+        if (n < 0) {
+            if (snd_pcm_recover(I.pcm, (int)n, 1) < 0) usleep(5000);
+            continue;
+        }
+        pthread_mutex_lock(&I.mu);
+        if (I.frames + n > I.cap) {  // full: drop the oldest
+            long drop = I.frames + n - I.cap;
+            if (drop > I.frames) drop = I.frames;
+            memmove(I.buf, I.buf + drop * I.ch, (size_t)(I.frames - drop) * I.ch * sizeof(float));
+            I.frames -= drop;
+        }
+        if (n > I.cap) n = I.cap;
+        memcpy(I.buf + I.frames * I.ch, tmp, (size_t)n * I.ch * sizeof(float));
+        I.frames += n;
+        pthread_mutex_unlock(&I.mu);
+    }
+    return NULL;
+}
+
+static void input_close(void) {
+    if (!I.open) return;
+    pthread_mutex_lock(&I.mu);
+    I.quit = 1;
+    pthread_mutex_unlock(&I.mu);
+    if (I.pcm) snd_pcm_drop(I.pcm);
+    if (!I.null) pthread_join(I.th, NULL);
+    if (I.pcm) { snd_pcm_close(I.pcm); I.pcm = NULL; }
+    free(I.buf);
+    I.buf = NULL;
+    I.frames = 0;
+    I.open = 0;
+}
+
+static int has_blue(const char *s) {
+    for (; *s; s++)
+        if (strncasecmp(s, "blue", 4) == 0) return 1;
+    return 0;
+}
+
+static void input_open(unsigned rate, unsigned ch) {
+    input_close();
+    I.null = null_mode;
+    I.quit = 0;
+    I.frames = 0;
+    const char *name = I.null ? "silent" : dev_name();
+    char card[128] = "";
+    if (!I.null) {
+        int e = 0;
+        I.pcm = open_pcm_fmt(SND_PCM_STREAM_CAPTURE, SND_PCM_FORMAT_FLOAT_LE, &rate, &ch, &e);
+        if (!I.pcm) { fail("open input", e); return; }
+        snd_pcm_info_t *info;
+        snd_pcm_info_alloca(&info);
+        if (snd_pcm_info(I.pcm, info) == 0) {
+            snprintf(card, sizeof card, "%s", snd_pcm_info_get_name(info));
+            if (card[0]) name = card;
+        }
+    }
+    I.rate = rate;
+    I.ch = ch;
+    I.cap = (long)rate * IN_MAX_SECONDS;
+    I.buf = malloc((size_t)I.cap * ch * sizeof(float));
+    if (!I.buf) {
+        if (I.pcm) { snd_pcm_close(I.pcm); I.pcm = NULL; }
+        puts("error out of memory");
+        return;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &I.last);
+    if (!I.null) {
+        snd_pcm_prepare(I.pcm);
+        snd_pcm_start(I.pcm);
+        if (pthread_create(&I.th, NULL, in_reader, NULL) != 0) {
+            snd_pcm_close(I.pcm);
+            I.pcm = NULL;
+            free(I.buf);
+            I.buf = NULL;
+            puts("error cannot start the input thread");
+            return;
+        }
+    }
+    I.open = 1;
+    printf("input %u %u %d %s\n", rate, ch, has_blue(name), name);
+}
+
+static void input_read(void) {
+    pthread_mutex_lock(&I.mu);
+    if (I.null) {  // silence, as much as real time has passed
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double el = (double)(now.tv_sec - I.last.tv_sec) + (double)(now.tv_nsec - I.last.tv_nsec) / 1e9;
+        long n = (long)(el * (double)I.rate);
+        if (n > I.cap) n = I.cap;
+        if (n > 0) {
+            memset(I.buf, 0, (size_t)n * I.ch * sizeof(float));
+            I.frames = n;
+            I.last = now;
+        }
+    }
+    long n = I.frames;
+    printf("dataf %u %u", I.rate, I.ch);
+    if (n > 0) {
+        putchar(' ');
+        b64write((const uint8_t *)I.buf, (size_t)n * I.ch * sizeof(float));
+    }
+    putchar('\n');
+    fflush(stdout);
+    I.frames = 0;
+    pthread_mutex_unlock(&I.mu);
 }
 
 int main(int argc, char **argv) {
@@ -380,11 +547,23 @@ int main(int argc, char **argv) {
             puts("ok");
         } else if (S.open && strcmp(verb, "write") == 0) {
             sscanf(line, "write %n", &off);
-            if (stream_write(line + off)) stream_cmd("clock");
+            if (stream_write(line + off, 0)) stream_cmd("clock");
+        } else if (S.open && strcmp(verb, "writef") == 0) {
+            sscanf(line, "writef %n", &off);
+            if (stream_write(line + off, 1)) stream_cmd("clock");
         } else if (S.open && (strcmp(verb, "clock") == 0 || strcmp(verb, "pause") == 0 ||
                               strcmp(verb, "resume") == 0 || strcmp(verb, "flush") == 0)) {
             stream_cmd(verb);
-        } else if (strncmp(verb, "close_stream", 12) == 0 || strcmp(verb, "write") == 0 ||
+        } else if (strcmp(verb, "open_input") == 0 && sscanf(line, "open_input %ld %ld", &a, &b) == 2 && a > 0 && b > 0) {
+            input_open((unsigned)a, (unsigned)b);
+        } else if (strcmp(verb, "read") == 0 && I.open) {
+            input_read();
+        } else if (strcmp(verb, "close_input") == 0 && I.open) {
+            input_close();
+            puts("ok");
+        } else if (strcmp(verb, "read") == 0 || strcmp(verb, "close_input") == 0) {
+            puts("error no input open");
+        } else if (strncmp(verb, "close_stream", 12) == 0 || strcmp(verb, "write") == 0 || strcmp(verb, "writef") == 0 ||
                    strcmp(verb, "clock") == 0 || strcmp(verb, "pause") == 0 ||
                    strcmp(verb, "resume") == 0 || strcmp(verb, "flush") == 0) {
             puts("error no stream open");
@@ -393,6 +572,7 @@ int main(int argc, char **argv) {
         }
     }
     stream_close();
+    input_close();
     free(line);
     return 0;
 }
