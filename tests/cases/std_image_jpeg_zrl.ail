@@ -1,0 +1,33 @@
+## std.jpeg.8: a block whose one AC value follows 62 zeros (three ZRL codes right after a
+## big DC step) still writes a file that decodes; the bit writer drains before it overflows.
+use std.image
+
+fn main() !
+    # Grey 8x8 blocks alternately dark and light (a big DC step every block), each with
+    # only the highest frequency (7, 7) in it: its one AC value comes after a run of 62
+    # zeros, three ZRL codes straight after the DC write.
+    w := 512
+    h := 64
+    mut px := List[u8]()
+    for y in 0..h
+        for x in 0..w
+            base := if (x / 8 + y / 8) % 2 == 0 then 40.0 else 215.0
+            c := ((2 * (x % 8) + 1).to_float() * 7.0 * 3.141592653589793 / 16.0).cos()
+                * ((2 * (y % 8) + 1).to_float() * 7.0 * 3.141592653589793 / 16.0).cos()
+            v := (base + 38.0 * c).round().to_int().to_u8()
+            for _ in 0..3
+                px.push(v)
+            px.push((255).to_u8())
+    img := image.image(w, h, bytes.from_list(px))?
+    for q in [75, 85, 90, 95]
+        j := jpeg.encode(img, quality: q)?
+        back := jpeg.decode(j)?
+        print("q{q} {back.width}x{back.height} close {mse(img, back) < 40.0}")
+
+fn mse(a image.Image, b image.Image) float
+    mut e := 0.0
+    for k in 0..(a.width * a.height * 4)
+        if k % 4 != 3
+            d := a.pixels[k].to_int() - b.pixels[k].to_int()
+            e += (d * d).to_float()
+    e / (a.width * a.height * 3).to_float()
