@@ -13,7 +13,7 @@
 ## - a window (`blk[184]`): blocks before `blk[192]` are skipped, a row's softmax and outputs skip a block wholly below
 ##   its window's start, and the scores below it are minus infinity like those past the count;
 ## - a Q8_0 cache (`attend_q8_0`, `blk[168]` 1) widens its keys and values alike, row by row (`widen_q8`), and the rest
-##   is the same;
+##   is the same; a cache of singles (`attend_f32`, `blk[168]` 2) copies its rows (`copy_f32`);
 ## - two blocks ahead, the keys and values are prefetched into L2 (`prefetch_ahead`), which only changes the timing;
 ## - a block's rows go in passes: the scores of every row, then their softmax, then their outputs, so that one row's
 ##   chains (`exp32`, the outputs) run beside the next row's; the order of each row's operations is the definition's.
@@ -250,8 +250,15 @@ fn block_body(mut a Asm)
     a.jcc(CC_NE, l_v)
     a.jmp(l_wide)
     a.bind(l_q8)
+    l_f32 := a.label()
+    a.alu_ri("cmp", RAX, 2)
+    a.jcc(CC_E, l_f32)
     widen_q8(mut a, 32, 40, 48, 13)
     widen_q8(mut a, 56, 64, 176, 14)
+    a.jmp(l_wide)
+    a.bind(l_f32)
+    copy_f32(mut a, 32, 40, 48, 13)
+    copy_f32(mut a, 56, 64, 176, 14)
     a.bind(l_wide)
     keys_by_feature(mut a)
     prefetch_ahead(mut a)
@@ -283,6 +290,9 @@ fn prefetch_ahead(mut a Asm)
     a.mov_rr(R11x(), RSI)
     a.shift_ri("shr", R11x(), 7)
     a.imul_rri(R11x(), R11x(), 34)
+    # Singles (`blk[168]` 2): a row is `4 * hd` bytes, rsi.
+    a.alu_ri("cmp", RCX, 2)
+    a.cmov_rr(CC_E, R11x(), RSI)
     a.bind(l_kf)
     a.mov_rm(R10x(), at(RDI, 32))
     a.mov_rm(R10x(), at_index(R10x(), RAX, 8, 0))
@@ -333,6 +343,34 @@ fn prefetch_ahead(mut a Asm)
     a.alu_ri("sub", RBP, 1)
     a.jcc(CC_NE, l_vr)
     a.bind(l_done)
+
+## The first rcx (cmax) rows of block r8 of a cache of singles copied to register `dst`, position by position: the
+## blocks' data at `[rdi + data]`, the first row at `[rdi + off]`, rows `[rdi + stp]` bytes apart, each rsi (`4 * hd`, a
+## multiple of 64) bytes. rax, rdx, rbp, r10 and r11 are free; rcx is kept.
+fn copy_f32(mut a Asm, data int, off int, stp int, dst int)
+    a.mov_rm(R10x(), at(RDI, data))
+    a.mov_rm(R10x(), at_index(R10x(), 8, 8, 0))
+    a.alu_ri("add", R10x(), 16)
+    a.alu_rm("add", R10x(), at(RDI, off))
+    a.mov_rr(RDX, dst)
+    a.mov_rr(RBP, RCX)
+    l_row := a.label()
+    a.bind(l_row)
+    a.mov_rr(RAX, R10x())
+    a.mov_rr(R11x(), RSI)
+    l_b := a.label()
+    a.bind(l_b)
+    a.vmovups_rm(2, at(RAX, 0))
+    a.vmovups_rm(3, at(RAX, 32))
+    a.vmovups_mr(at(RDX, 0), 2)
+    a.vmovups_mr(at(RDX, 32), 3)
+    a.alu_ri("add", RAX, 64)
+    a.alu_ri("add", RDX, 64)
+    a.alu_ri("sub", R11x(), 64)
+    a.jcc(CC_NE, l_b)
+    a.alu_rm("add", R10x(), at(RDI, stp))
+    a.alu_ri("sub", RBP, 1)
+    a.jcc(CC_NE, l_row)
 
 ## The first rcx (cmax) rows of block r8 of a Q8_0 cache widened to singles at register `dst`, position by position: the
 ## blocks' data at `[rdi + data]`, the first row at `[rdi + off]`, rows `[rdi + stp]` bytes apart. Each 34-byte block:
