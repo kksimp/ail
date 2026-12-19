@@ -1,0 +1,81 @@
+## A list of structs that holds lists of structs holding lists, deep-copied (the shape of the checker's diagnostics):
+## the layout's own address copies must not hide the nested lists from `flat_scan` (#2831).
+## It fails only under a small heap goal (AIL_GC_GOAL_MB=4); the output is the same either way.
+struct Edit
+    pos int
+    end int
+    old int
+    anchor int
+    text int
+
+struct Fix
+    title str
+    edits List[Edit]
+    sure bool
+
+struct Note
+    pos int
+    pos2 int
+    message str
+
+struct Diag
+    rule str
+    pos int
+    message str
+    help str?
+    notes List[Note]
+    fixes List[Fix]
+    warning bool
+
+fn new_diag(rule str, pos int, message str) Diag
+    Diag(rule: rule, pos: pos, message: message, help: none, notes: [], fixes: [], warning: false)
+
+fn Diag.with_fix(self, title str, edits List[Edit]) Diag
+    mut d := self
+    d.fixes.push(Fix(title: title, edits: edits, sure: false))
+    d
+
+fn Diag.with_help(self, text str) Diag
+    mut d := self
+    d.help = text
+    d
+
+fn mk(i int) Diag
+    p := i
+    new_diag("expr.bind.14", p, "unused {i}")
+        .with_help("remove it {i}")
+        .with_fix("write _", [Edit(pos: p, end: p, old: 1, anchor: 2, text: 3)])
+
+fn quiet(ds List[Diag]) List[Diag]
+    mut out := List[Diag]()
+    for d in ds
+        if d.rule != "zzz"
+            out.push(d)
+    out
+
+
+fn verify(ds List[Diag], what str)
+    mut bad := 0
+    mut idx := 0
+    for d in ds
+        if d.fixes.len() != 1
+            bad += 1
+        else
+            for f in d.fixes
+                if f.edits.len() != 1
+                    bad += 1
+                else
+                    for e in f.edits
+                        if e.pos != idx
+                            bad += 1
+        idx += 1
+    print("{what} bad {bad}")
+
+fn main()
+    mut ds := List[Diag]()
+    for i in 0..60000
+        ds.push(mk(i))
+    verify(ds, "ds before")
+    q := quiet(ds)
+    verify(q, "q")
+    verify(ds, "ds after")

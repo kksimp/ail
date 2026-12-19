@@ -392,13 +392,15 @@ fn Lower.kept_in_place(self, n str, k int) bool
 
 ## The address of the struct kept in place at word `w` of `obj`, as a value of type `t`.
 fn Lower.inline_addr(mut self, obj int, w int, t Ty) int
-    base := self.addr_copy(obj, Ty.Int)
+    base := op("copy", [obj], Ty.Int)
     at := if w == 0 then base else op("add", [base, konst(8 * w, Ty.Int)], Ty.Int)
-    self.addr_copy(at, t)
+    op("copy", [at], t)
 
-## `op("copy", [v], t)` for an address the layout computes (`FLAT_ADDR`): the
+## `op("copy", [v], t)` for the address of a table block (`FLAT_ADDR`): the
 ## words there are read as the layout of their own type, so `flat_scan` need
-## not box the lists they hold.
+## not box the lists they hold. Not for the address of a struct kept in place
+## inside another (`inline_addr`): a list in that struct is read as the layout
+## of its own element type, and boxing it must still follow the retype (#2831).
 fn Lower.addr_copy(mut self, v int, t Ty) int
     mut i := inst(-1, "copy", [v])
     i.name = FLAT_ADDR
