@@ -253,6 +253,25 @@ fn main() !
     print(doc.flag("active", false))      # false
 ```
 
+**json.query.7** — `j.with_opt(key str, value T?) Json`, for `T` that is `ToJson`, is a copy
+of `j` with member `key` set to `value.to_json()` as `set` sets it when `value` is present, and
+with no member `key` (every one removed) when it is `none`: an object written from a struct leaves
+out its missing optionals, as Swift's and serde's encoders do by default. It traps (`err.model.2`)
+unless `j` is an object. `j.strs(key str) List[str]?` is the string items of the array member
+`key`, other items skipped, and `none` when the member is missing or not an array.
+*([ADR 1635](../decisions/1635-json-with-opt-strs.md))*
+
+```ail rules=json.query.7
+fn bpm_of(found bool) float?
+    if found then 92.5 else none
+
+fn main() !
+    base := Json.Obj([JsonMember("title", Json.Str("Drive"))])
+    print(base.with_opt("bpm", bpm_of(true)).to_text())    # {"title":"Drive","bpm":92.5}
+    print(base.with_opt("bpm", bpm_of(false)).to_text())   # {"title":"Drive"}
+    print(parse_json("\{\"tags\": [\"a\", 1, \"b\"]}")?.strs("tags"))  # ["a", "b"]
+```
+
 **json.pointer.1** — `j.pointer(path str) Json?` reads a JSON Pointer
 (RFC 6901). `""` is `j` itself. Details: [below](#more-on-jsonpointer1). *(ADR 1232)*
 
@@ -408,7 +427,7 @@ fn main()
 
 **json.prelude.1** — The items above are read only when the program mentions
 `Json`, `JsonMember`, `JsonError`, `parse_json`, `ToJson` or `FromJson`, in code or
-inside a string's `{...}`. A
+inside a string's `{...}`; `with_opt` (json.query.7) reads the `ToJson` part too. A
 program that declares one of those names itself gets its own and none of the
 module's. The other prelude modules work the same way, one at a time: a
 program with its own `struct Heap` gets no prelude `Heap` but still gets
