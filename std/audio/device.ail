@@ -5,7 +5,8 @@
 ##
 ## To the host: `play RATE CHANNELS BASE64` and `rec MS RATE CHANNELS`.
 ## From the host: `ready`, `done`, `data RATE CHANNELS BASE64` and `error TEXT`.
-## The audio is little-endian 16-bit PCM, interleaved.
+## The audio is little-endian 16-bit PCM, interleaved; `writef` and `dataf`
+## carry little-endian 32-bit floats (std.audio.13, std.audio.15).
 use std.audio
 
 ## Why a device could not be used (std.audio.9).
@@ -112,18 +113,25 @@ pub fn close(move c proc.Child)
     c.stdin.close()
 
 ## What a stream has done so far (std.audio.12): frames the device has played
-## and frames still queued.
+## and frames still queued; `routes`, how many times the output device changed
+## under the stream (std.audio.14).
 pub struct StreamStatus
     pub played int
     pub buffered int
+    pub routes int = 0
 
 fn status_of(line str) StreamStatus ! DeviceError
     parts := line.split(" ")
-    if parts.len() != 4 or parts[0] != "played" or parts[2] != "buffered"
+    if (parts.len() != 4 and parts.len() != 6) or parts[0] != "played" or parts[2] != "buffered"
         return DeviceError(kind: Protocol, message: "expected played, got: {line}")
     p := parts[1].to_int() else return DeviceError(kind: Protocol, message: "bad played")
     q := parts[3].to_int() else return DeviceError(kind: Protocol, message: "bad buffered")
-    StreamStatus(played: p, buffered: q)
+    mut r := 0
+    if parts.len() == 6
+        if parts[4] != "routes"
+            return DeviceError(kind: Protocol, message: "expected routes, got: {line}")
+        r = parts[5].to_int() else return DeviceError(kind: Protocol, message: "bad routes")
+    StreamStatus(played: p, buffered: q, routes: r)
 
 fn ask(mut c proc.Child, line str) StreamStatus ! DeviceError
     c.stdin.send("{line}\n")
@@ -140,6 +148,17 @@ pub fn stream_open(mut c proc.Child, rate int, channels int) ! DeviceError
 ## returns the stream's status (std.audio.12). It does not wait for the audio to play.
 pub fn stream_write(mut c proc.Child, clip audio.Clip) StreamStatus ! DeviceError
     ask(mut c, "write {audio.to_pcm16(clip).base64()}")?
+
+## Queues `clip` as 32-bit float samples, so nothing is lost to 16 bits on a
+## host whose output is float (std.audio.13). Otherwise as `stream_write`.
+pub fn stream_write_f32(mut c proc.Child, clip audio.Clip) StreamStatus ! DeviceError
+    ask(mut c, "writef {f32_bytes(clip.samples).base64()}")?
+
+fn f32_bytes(xs List[float]) bytes
+    mut b := List[u8]()
+    b.reserve(xs.len() * 4)
+    b.push_f32s_le([x.to_f32() for x in xs])
+    bytes.from_list(b)
 
 ## The frames played and queued so far (std.audio.12): the stream's clock.
 pub fn stream_status(mut c proc.Child) StreamStatus ! DeviceError
@@ -160,6 +179,56 @@ pub fn stream_flush(mut c proc.Child) StreamStatus ! DeviceError
 ## Ends the stream (std.audio.12).
 pub fn stream_close(mut c proc.Child) ! DeviceError
     c.stdin.send("close_stream\n")
+    r := answer(mut c)?
+    if r != "ok"
+        return DeviceError(kind: Protocol, message: "expected ok, got: {r}")
+
+## The default input as `input_open` found it (std.audio.15): the rate and
+## channels it records at, whether it is Bluetooth, and its name ("" where the
+## platform gives none).
+pub struct InputInfo
+    pub rate int
+    pub channels int
+    pub bluetooth bool
+    pub name str
+
+## Starts recording continuously from the default input, near `rate` and
+## `channels` (std.audio.15). Sound gathers on the host until `input_read`
+## takes it.
+pub fn input_open(mut c proc.Child, rate int, channels int) InputInfo ! DeviceError
+    c.stdin.send("open_input {rate} {channels}\n")
+    r := answer(mut c)?
+    parts := r.split(" ", 5)
+    if parts.len() < 4 or parts[0] != "input"
+        return DeviceError(kind: Protocol, message: "expected input, got: {r}")
+    r2 := parts[1].to_int() else return DeviceError(kind: Protocol, message: "bad rate")
+    c2 := parts[2].to_int() else return DeviceError(kind: Protocol, message: "bad channels")
+    name := if parts.len() == 5 then parts[4] else ""
+    InputInfo(rate: r2, channels: c2, bluetooth: parts[3] == "1", name: name)
+
+## Everything recorded since the last read, as 32-bit float samples, so a
+## 24-bit microphone keeps its bits (std.audio.15). Empty when nothing new has
+## arrived; it never waits.
+pub fn input_read(mut c proc.Child) audio.Clip ! DeviceError
+    c.stdin.send("read\n")
+    r := answer(mut c)?
+    parts := r.split(" ")
+    if (parts.len() != 3 and parts.len() != 4) or parts[0] != "dataf"
+        return DeviceError(kind: Protocol, message: "expected dataf, got: {r}")
+    rate := parts[1].to_int() else return DeviceError(kind: Protocol, message: "bad rate")
+    ch := parts[2].to_int() else return DeviceError(kind: Protocol, message: "bad channels")
+    if parts.len() == 3
+        return audio.Clip(rate: rate, channels: ch, samples: [])
+    b := bytes.from_base64(parts[3]) else return DeviceError(
+        kind: Protocol,
+        message: "bad audio data",
+    )
+    xs := b.f32s_le(0, b.len() / 4)
+    audio.Clip(rate: rate, channels: ch, samples: [x.to_float() for x in xs])
+
+## Stops recording (std.audio.15).
+pub fn input_close(mut c proc.Child) ! DeviceError
+    c.stdin.send("close_input\n")
     r := answer(mut c)?
     if r != "ok"
         return DeviceError(kind: Protocol, message: "expected ok, got: {r}")
