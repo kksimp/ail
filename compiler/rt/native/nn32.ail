@@ -64,23 +64,33 @@ fn s32_digits(p int, n int) int
             return v * 1048576
     v
 
-## The bytes of a core's second level of the cache, 0 when the system does not say: Linux `cpu0`'s `cache/index2`
-## (when its `level` says 2), Windows the first level-2 record of `GetLogicalProcessorInformationEx(RelationCache)`,
-## macOS `hw.perflevel0.l2cachesize` (the fastest cores' level), else `hw.l2cachesize`.
+## The bytes of a core's second level of the cache, 0 when the system does not say (`s32_cache`).
 fn s32_l2() int
+    s32_cache(2)
+
+## The bytes of one cache of `level` (2 or 3), 0 when the system does not say: Linux `cpu0`'s `cache/index<level>`
+## (when its `level` says so), Windows the first record of that level of
+## `GetLogicalProcessorInformationEx(RelationCache)`, macOS `hw.perflevel0.l<level>cachesize` (the fastest cores'
+## level), else `hw.l<level>cachesize`.
+fn s32_cache(level int) int
     if target() == 3
-        return s32_l2_win()
+        return s32_cache_win(level)
     if target() == 2
-        n := s32_sysctl("hw.perflevel0.l2cachesize")
-        return if n > 0 then n else s32_sysctl("hw.l2cachesize")
+        n := s32_sysctl(if level == 2 then "hw.perflevel0.l2cachesize" else "hw.perflevel0.l3cachesize")
+        return if n > 0 then n else s32_sysctl(if level == 2 then "hw.l2cachesize" else "hw.l3cachesize")
     b := alloc_raw(512, KIND_BYTES)
     r := cores_root(b)
-    r1 := cores_put(b, r, "/system/cpu/cpu0/cache/index2/level")
+    mut lp := "/system/cpu/cpu0/cache/index2/level"
+    mut sp := "/system/cpu/cpu0/cache/index2/size"
+    if level == 3
+        lp = "/system/cpu/cpu0/cache/index3/level"
+        sp = "/system/cpu/cpu0/cache/index3/size"
+    r1 := cores_put(b, r, lp)
     store8(b + r1, 0)
     n := cores_read(b, b + 256, 16)
-    if n < 1 or load8(b + 256) != 50
+    if n < 1 or load8(b + 256) != 48 + level
         return 0
-    r2 := cores_put(b, r, "/system/cpu/cpu0/cache/index2/size")
+    r2 := cores_put(b, r, sp)
     store8(b + r2, 0)
     m := cores_read(b, b + 256, 32)
     if m < 1
@@ -97,7 +107,7 @@ fn s32_sysctl(name str) int
 
 ## Windows: `GetLogicalProcessorInformationEx(RelationCache)` gives one record a cache (its size the second 32-bit
 ## word); a record's `Level` is its byte 8 and its `CacheSize` the 32-bit word at byte 12.
-fn s32_l2_win() int
+fn s32_cache_win(level int) int
     cap := 65536
     buf := alloc_raw(cap + 8, KIND_BYTES)
     store64(buf + cap, cap)
@@ -109,7 +119,7 @@ fn s32_l2_win() int
         size := load64(buf + off + 4).bit_and(4294967295)
         if size < 16
             break
-        if load64(buf + off).bit_and(4294967295) == 2 and load8(buf + off + 8) == 2
+        if load64(buf + off).bit_and(4294967295) == 2 and load8(buf + off + 8) == level
             return load64(buf + off + 12).bit_and(4294967295)
         off += size
     0
@@ -127,9 +137,30 @@ S32_SLICE_MIN := 256
 ## more heads go in blocks of this many bytes, one `s32_slices` each. Each thread of a pool that splits one product
 ## by rows holds its own copy of the heads, so on the Ryzen 9 5900X (32 MiB third-level cache for six cores) 256
 ## tokens of 8,960 numbers (9 MiB a copy) went to memory at 12 threads; blocks of 64 tokens (2.2 MiB) made the F16
-## 1.5B prompt 11% faster at 12 threads and 5-7% at 8 (same bits). With one thread the copy stays in the cache and
-## the blocks only widen each key once more a block (6% slower), so one thread keeps a single block.
+## 1.5B prompt 11% faster at 12 threads and 5-7% at 8 (same bits). The blocks widen each key once more a block: with
+## one thread (6% slower on the Ryzen) or room in the third level for every copy (a 4-core VM with 504 MiB: no gain)
+## a call keeps a single block (`s32_share`).
 S32_SLICE_QS := 2359296
+
+## Whether a call's heads, `bytes` of singles, go in blocks of `S32_SLICE_QS` (`s32_slices`): when the pool has more
+## than one thread and a copy for each of them is more than three quarters of one third-level cache, or the system
+## does not say its size (Apple M-series has none: its cores share their second level). `AIL_S32_L3` sets the size
+## (`0` blocks whenever the pool has threads). Found once a thread and kept in its scratch words (`OS_S32` + 24, plus
+## one so that 0 means not found yet).
+fn s32_share(bytes int) bool
+    t := task_threads()
+    if t <= 1 or bytes <= S32_SLICE_QS
+        return false
+    cell := os_scratch(OS_S32)
+    mut v := load64(cell + 24)
+    if v == 0
+        e := os_env_get("AIL_S32_L3")
+        if os_ok() and str_addr(e) != 0 and load64(str_addr(e)) > 0
+            v = s32_digits(str_addr(e) + 16, load64(str_addr(e))) + 1
+        else
+            v = s32_cache(3) + 1
+        store64(cell + 24, v)
+    v == 1 or t * bytes > (v - 1) / 4 * 3
 
 ## Heads a call takes one at a time against the keys as they are (`s32_one`): with four heads or more, widening each
 ## key once for four heads costs less than widening it in the kernel once for each.
@@ -178,7 +209,7 @@ fn nn_scores32(
     # Rows too wide for all the heads to stay in the second level of the cache go in slices (`s32_slices`).
     ks := s32_heads() / (4 * rep) / 16 * 16
     if hd % 16 == 0 and ks >= S32_SLICE_MIN and ks < hd
-        hb := if task_threads() > 1 then (S32_SLICE_QS / (4 * hd) / 4 * 4).max(4) else rep
+        hb := if s32_share(4 * rep * hd) then (S32_SLICE_QS / (4 * hd) / 4 * 4).max(4) else rep
         mut h0 := 0
         while h0 < rep
             hn := (rep - h0).min(hb)
