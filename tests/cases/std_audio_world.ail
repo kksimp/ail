@@ -1,0 +1,29 @@
+## std.audio.29 and std.audio.30: WORLD's DIO and StoneMask on a sung-like tone (vibrato,
+## three harmonics, a gap). The expected values are pyworld's dio + stonemask on the same
+## samples (frame count, voiced frames, F0 to 1e-6 Hz at a few frames).
+use std.audio.pitch
+
+fn main()
+    rate := 16000
+    n := rate * 2
+    mut x := [0.0 for _ in 0..n]
+    mut ph := 0.0
+    for i in 0..n
+        t := i.to_float() / rate.to_float()
+        f := 220.0 * (1.0 + 0.02 * (2.0 * float.PI * 5.0 * t).sin())
+        ph += 2.0 * float.PI * f / rate.to_float()
+        on := t < 0.8 or t > 1.1
+        if on
+            x[i] = 0.3 * ph.sin() + 0.15 * (2.0 * ph).sin() + 0.05 * (3.0 * ph).sin()
+    tr := pitch.dio(x, 1, rate, f0_floor: 60.0, f0_ceil: 1000.0)
+    f0 := pitch.stonemask(x, 1, rate, tr)
+    mut voiced := 0
+    for v in f0
+        if v > 0.0
+            voiced += 1
+    print("frames {f0.len()} voiced {voiced}")
+    for i in [20, 60, 100, 150, 250, 350]
+        print("{tr.times[i]:.3} {tr.f0[i]:.6} {f0[i]:.6}")
+    # stereo: the channels are averaged
+    st := [x[i / 2] for i in 0..2 * n]
+    print(pitch.dio(st, 2, rate, f0_floor: 60.0, f0_ceil: 1000.0).f0 == tr.f0)
