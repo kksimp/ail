@@ -101,13 +101,16 @@ fn win_pin_table() int
     # core's group (one CPU a core, as an affinity of 0x555555 on a 5900X), so the scheduler still
     # spreads threads, of this process and of others, over the cores; its own core is only its
     # ideal processor. A binding to one CPU each stacked every AIL process's main thread on one CPU.
+    # `AIL_POOL_PIN=cache` (a trial, W5): only the cores of the slot's own class and cache, as on Linux.
+    by_key := os_env_get("AIL_POOL_PIN") == "cache"
     for s in 0..WIN_PIN_SLOTS
         c := load64(ord + 8 * (s % n))
         lv := s / n
         grp := load64(cores + 24 * c)
+        key := load64(cores + 24 * c + 16)
         mut m := 0
         for j in 0..n
-            if load64(cores + 24 * j) == grp
+            if load64(cores + 24 * j) == grp and (not by_key or load64(cores + 24 * j + 16) == key)
                 m = m.bit_or(win_pin_bit(load64(cores + 24 * j + 8), lv))
         store64(t + 16 * s, m)
         store64(t + 16 * s + 8, grp)
