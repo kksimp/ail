@@ -246,7 +246,8 @@ fn pool() int
     if os_env_get("AIL_POOL") == "step"
         store64(q + P_STEP, STEP_NS)
     if os_env_get("AIL_PAR_LOG") != ""
-        store64(q + P_LOG, 1)
+        # conc.par.17: `time` also times each region at its end (`par_time_log`).
+        store64(q + P_LOG, if os_env_get("AIL_PAR_LOG") == "time" then 2 else 1)
     store64(q + P_PCORES, perf_cores())
     if os_env_get("AIL_PAR_CLASSES") == "1"
         wt := sys_mmap(64 * SITE_TBL)
@@ -1163,6 +1164,65 @@ fn par_log(n int, work int, w int, chunks int)
     flush_to(2)
     out_unlock()
 
+# `AIL_PAR_LOG=time` (conc.par.17): words of a region's group past `g_join` (offsets after its task records):
+# the start time, the chunks' summed time, the site, the iterations, the workers and the caller's
+# time alone before the region. `PT_END` is the group's size past its task records.
+PT_T0 := 104
+PT_BUSY := 112
+PT_SITE := 120
+PT_N := 128
+PT_W := 136
+PT_GAP := 144
+PT_END := 152
+
+fn pt_at(grp int, off int) int
+    grp + 8 * load64(grp) + off
+
+## A region starts under `AIL_PAR_LOG=time`: what `par_time_log` prints at its end.
+fn par_time_start(p int, grp int, id int, n int, w int)
+    t0 := time_mono_ns()
+    last := load64(p + P_LASTREG)
+    store64(pt_at(grp, PT_T0), t0)
+    store64(pt_at(grp, PT_BUSY), 0)
+    store64(pt_at(grp, PT_SITE), id)
+    store64(pt_at(grp, PT_N), n)
+    store64(pt_at(grp, PT_W), w)
+    # Only the main thread's gap: a worker's region nests in a chunk.
+    store64(pt_at(grp, PT_GAP), if worker_index() < 0 and last > 0 and t0 > last then t0 - last else 0)
+
+## Runs chunk `crec` of the region `grp`; under `AIL_PAR_LOG=time` its time is added to the region's.
+fn par_chunk(grp int, crec int)
+    if load64(pool() + P_LOG) != 2
+        dispatch(load64(crec + T_ID), crec)
+        return
+    t := time_mono_ns()
+    dispatch(load64(crec + T_ID), crec)
+    atomic_add(pt_at(grp, PT_BUSY), time_mono_ns() - t)
+
+## `AIL_PAR_LOG=time` (conc.par.17): one line on standard error as a region ends.
+fn par_time_log(p int, grp int, now int)
+    out_lock()
+    flush()
+    out_str("par time: site ")
+    out_int(load64(pt_at(grp, PT_SITE)))
+    out_str(", ")
+    out_int(load64(pt_at(grp, PT_N)))
+    out_str(" iterations, ")
+    out_int(load64(pt_at(grp, PT_W)))
+    out_str(" of ")
+    out_int(load64(p + P_TARGET))
+    out_str(" workers, ")
+    out_int(load64(grp))
+    out_str(" chunks: wall ")
+    out_int(now - load64(pt_at(grp, PT_T0)))
+    out_str(" ns, chunks ")
+    out_int(atomic_load(pt_at(grp, PT_BUSY)))
+    out_str(" ns, caller alone before ")
+    out_int(load64(pt_at(grp, PT_GAP)))
+    out_str(" ns (conc.par.17)\n")
+    flush_to(2)
+    out_unlock()
+
 ## Split `lo..hi` into chunks, four per worker the region uses (`par_width`),
 ## and give back the group: word 0 the chunk count, then the task records in
 ## order, one word for Windows (conc.par.19) and three of the region's own
@@ -1215,13 +1275,15 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     size := (n + chunks - 1) / chunks
     chunks = (n + size - 1) / size
     par_log(n, work, w, chunks)
-    grp := alloc(8 * chunks + 104, KIND_ENV)
+    grp := alloc(8 * chunks + PT_END, KIND_ENV)
     store64(grp, chunks)
     if wide
         store64(g_wide(grp), 1)
         atomic_add(p + P_WACT, 1)
         wide_workers(p)
     store64(g_ent(grp), ent)
+    if load64(p + P_LOG) == 2
+        par_time_start(p, grp, id, n, w)
     store64(g_ent(grp) + 8, kc)
     store64(g_ent(grp) + 16, n)
     store64(g_ent(grp) + 24, t0)
@@ -1419,7 +1481,7 @@ fn par_run(rec int, idx int)
             gc_park()
         crec := load64(grp + 8 + 8 * c)
         store64(p + P_CUR + 8 * idx, crec)
-        dispatch(load64(crec + T_ID), crec)
+        par_chunk(grp, crec)
         store64(p + P_CUR + 8 * idx, rec)
         chunk_end(crec, 2)
 
@@ -1520,7 +1582,7 @@ fn par_join(p int, idx int, grp int) bool
             gc_park()
         crec := load64(grp + 8 + 8 * c)
         store64(p + P_CUR + 8 * idx, crec)
-        dispatch(load64(crec + T_ID), crec)
+        par_chunk(grp, crec)
         store64(p + P_CUR + 8 * idx, 0)
         chunk_end(crec, 2)
     held_release(idx + 1)
@@ -1547,7 +1609,7 @@ fn par_wait(grp int) bool
                 gc_park()
             crec := load64(grp + 8 + 8 * c)
             store64(p + P_MCHUNK, crec)
-            dispatch(load64(crec + T_ID), crec)
+            par_chunk(grp, crec)
             store64(p + P_MCHUNK, 0)
             chunk_end(crec, 2)
     if atomic_load(p + P_JOIN) == grp
@@ -1581,6 +1643,8 @@ fn par_wait(grp int) bool
             ok = false
     atomic_add(p + P_REGION, -1)
     now := time_mono_ns()
+    if load64(p + P_LOG) == 2
+        par_time_log(p, grp, now)
     store64(p + P_LASTREG, now)
     ent := load64(g_ent(grp))
     if load64(g_wide(grp)) != 0

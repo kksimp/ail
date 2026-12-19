@@ -957,7 +957,13 @@ or reaches itself, has work the count only bounds from below: such a region uses
 the whole pool, as does a written `par for` whose body calls a method or a
 function the count can't price (one of another module). `AIL_THREADS` still sets the pool's size. With
 `AIL_PAR_LOG` set, each region prints `par: N iterations of about W operations
--> K of T workers, C chunks (conc.par.17)` on standard error. Results never
+-> K of T workers, C chunks (conc.par.17)` on standard error. With
+`AIL_PAR_LOG=time` each region instead prints, as it ends, `par time: site S, N
+iterations, K of T workers, C chunks: wall A ns, chunks B ns, caller alone before G ns
+(conc.par.17)`: S is the region's site (one number for each `par for` or chosen loop in
+the program), A its wall time, B the time its chunks ran summed over the threads (B / (A K)
+is how much of its workers the region used), and G the time the main thread ran alone
+since the region before ended (0 for a region a worker starts). Results never
 depend on the number of workers (`conc.par.1`). *(ADR 0946)*
 
 **conc.par.21** — A region of a written `par for`, or of a loop the compiler chose that no
