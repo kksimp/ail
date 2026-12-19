@@ -1,9 +1,10 @@
 ## `rt.vec_att32(blk)` (type.bytes.65): `attend_f16`'s whole call on x86-64 with AVX2 and FMA, eight singles a ymm
 ## register. The AIL body of `att32_def` (compiler/rt/native/att32.ail) is the definition, which this equals bit for bit:
-## - each key is widened (`vcvtph2ps`) once a block into a scratch of singles, position by position, and the values are
-##   widened and turned to position by position (8 x 8 transposes: `vunpcklps`, `vshufps`, `vperm2f128`), once a block
-##   for every row;
-## - each block's keys are also turned to feature by position (8 x 8 transposes) at blk[152], and `scores_pass` computes the
+## - each block's keys are widened (`vcvtph2ps`) and turned to feature by position (8 x 8 transposes: `vunpcklps`,
+##   `vshufps`, `vperm2f128`) at blk[152], a whole block straight from the cache (`keys_by_feature_f16`), the last block
+##   through a scratch of singles position by position; the values are widened and turned to position by position
+##   (8 x 8 transposes) once a block for every row, after the scores (`values_f16`), so that a one-row call's chain of
+##   score fused multiply-adds runs beside that work; `scores_pass` computes the
 ##   scores of 6, 4, 2 or 1 rows at a time (4, 2, 1 with a soft cap): two ymm registers the 16 positions of a row, each
 ##   feature fused in in order against a broadcast query number, so no sums across lanes; times `k`, `c * tanh32` with a
 ##   soft cap, masked and stored at r15 + 64 * row;
