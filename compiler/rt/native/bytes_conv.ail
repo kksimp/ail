@@ -297,6 +297,13 @@ fn vec_bf16w(src int, dst int, n int)
 ## rounded once from the double (`xs.push_f16_le(x)`, type.bytes.21): overflow gives an infinity, a result
 ## under the smallest subnormal gives a signed zero, and NaN stays a quiet NaN of the same sign.
 fn bytes_conv_f16_pack(b int) int
+    # A normal half (2^-14 <= |x| < 2^16) without a branch on the rounding: the carry of `rem + 2^41 - 1 + (h & 1)`
+    # into bit 42 is the round up, ties to even, and a carry out of the top makes the infinity, as below.
+    ab := b.bit_and(9223372036854775807)
+    if ab >= 4544132024016830464 and ab < 4679240012837945344
+        h := ab.shr(42) - 1032192
+        up := (ab.bit_and(4398046511103) + h.bit_and(1) + 2199023255551).shr(42)
+        return b.shr(63).bit_and(1).shl(15).bit_or(h + up)
     sign := b.shr(63).bit_and(1).shl(15)
     e := b.shr(52).bit_and(2047)
     m := b.bit_and(4503599627370495)
