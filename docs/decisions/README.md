@@ -1370,3 +1370,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1629](1629-std-app-cursor-and-tooltip.md) | `std.app`: `Cursor` (pointer shape) and `Tip` (tooltip) ops over canvas rectangles (std.app.41-42) *(delegated)* | Accepted | 2026-12-19 |
 | [1630](1630-std-app-font-features.md) | `std.app`: `StrFeatures` and `Measure.features`, CSS `font-feature-settings` on a text run (std.app.43) *(delegated)* | Accepted | 2026-12-19 |
 | [1631](1631-std-app-input-methods.md) | `std.app`: `Caret` op makes a canvas a text field; input methods commit `key` events per grapheme and report composition as `compose` (std.app.44) *(delegated)* | Accepted | 2026-12-19 |
+| [1633](1633-std-gpu-dit.md) | `std.gpu.dit`: adaptive layer norm, per-head RMS norm with rotation, gated residual, SwiGLU, column copies and half packing for diffusion transformers; non-causal attention through `attn_flash_mx` (std.gpu.66) *(delegated)* | Accepted | 2026-12-19 |
