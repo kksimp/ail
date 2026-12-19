@@ -97,6 +97,8 @@ fn rows4q8_kernel(mut a Asm, vnni bool, kind int, sf bool)
         1 => 34
         _ => 136
     q41 := kind == 13 or kind == 14
+    # Q4_0, Q5_0, Q4_1 and Q5_1 on AVX2: the unsigned form (`q8r_block`, `q41_xsums`).
+    uk := not vnni and (kind == 0 or kind == 7 or q41)
     for r in [RBX, F12, F14, F15]
         a.push(r)
     if q41
@@ -125,14 +127,19 @@ fn rows4q8_kernel(mut a Asm, vnni bool, kind int, sf bool)
         a.vmovq_xr(10, RAX)
         a.vpbroadcastq(10, 10)
     if kind != 1
-        q8x_consts(mut a, kind)
-    if not vnni and kind != 1
+        q8x_consts(mut a, kind, uk)
+    if q41 and not vnni
+        # 2 in every word: `vpmaddwd` doubles the sums of `q * x` (`q8r_block`'s unsigned form).
+        qmoe_splat(mut a, 10, 562958543486978)
+    elif not vnni and kind != 1
         # 1 in every word (`q8r_block`'s sign trick).
         qmoe_splat(mut a, 10, 281479271743489)
     # IQ4_XS without VNNI (`xs2`): the four rows' scales made once a super-block into a table on the stack (`q8r_ls_table`).
     xs2 := kind == 12 and not vnni
     if xs2
         q8r_ls_consts(mut a)
+    if uk
+        q41_xsums(mut a, kind)
     quad := a.label()
     blk := a.label()
     a.bind(quad)
@@ -140,6 +147,9 @@ fn rows4q8_kernel(mut a Asm, vnni bool, kind int, sf bool)
     a.mov_rm(F14, at(RDI, 32))
     a.mov_rm(F15, at(RDI, 72))
     a.mov_rm(F12, at(RDI, 24))
+    if uk
+        # The blocks' `K * sum(x)` (`rows_qx_one`), 16 bytes a block.
+        a.mov_rm(RBX, at(RDI, 80))
     a.vpd_rrr(87, 11, 11, 11)
     a.mov_rr(R11, RSI)
     a.alu_rr("add", R11, R10)
@@ -270,7 +280,7 @@ fn q8r_block_xs2(mut a Asm, k int)
     a.vmovdqu_rm(1, 13, at(RCX, 32 * k))
     a.vpabsb_r(1, 12, 13)
     for r in 0..4
-        q8x_weights(mut a, 12, r, 8 + 16 * k)
+        q8x_weights(mut a, 12, r, 8 + 16 * k, false)
         a.vpsignb(1, 14, 14, 13)
         a.vpbroadcastd_m(1, 15, at(RSP, 192 + 32 * r + 4 * k))
         a.vpmaddubsw(1, 14, 12, 14)
@@ -343,10 +353,20 @@ fn q8r_block(mut a Asm, vnni bool, kind int, k int, sf bool)
             if kind == 1
                 a.vpxor_m(1, 14, 10, q4r_row(r, 2))
             else
-                q8x_weights(mut a, kind, r, qs)
+                q8x_weights(mut a, kind, r, qs, false)
                 a.vpxor(1, 14, 14, 10)
             a.vmovdqa_rr(1, r, 12)
             a.vpdpbusd(1, r, 14, 13)
+    elif kind == 0 or kind == 7 or kind == 13 or kind == 14
+        # Q4_0, Q5_0, Q4_1 and Q5_1: the unsigned `q` (0 to 15, 0 to 31) against the signed activations by `vpmaddubsw`
+        # (at most 2 * 31 * 128 a word: no saturation), `vpmaddwd` by 1 (2 for Q4_1 and Q5_1; ymm10); once the rows' sums
+        # are reduced, the block's `K * sum(x)` (rbx) comes off: the same exact `v`, `sum((q - 8) * x)` (Q4_0),
+        # `sum((q - 16) * x)` (Q5_0) or `sum((2 * q - K) * x)`.
+        a.vmovdqu_rm(1, 13, at(RCX, 32 * k))
+        for r in 0..4
+            q8x_weights(mut a, kind, r, qs, true)
+            a.vpmaddubsw(1, 14, 14, 13)
+            a.vpmaddwd(1, r, 14, 10)
     elif kind != 1
         # The weights (at most 127 in size; Q8_0's -128 is not, so it keeps words) take the activations' signs
         # (`vpsignb`) and meet their sizes (`vpabsb`; -128 is 128) by `vpmaddubsw` (at most 2 * 128 * 127 a word: no
@@ -354,7 +374,7 @@ fn q8r_block(mut a Asm, vnni bool, kind int, k int, sf bool)
         a.vmovdqu_rm(1, 13, at(RCX, 32 * k))
         a.vpabsb_r(1, 12, 13)
         for r in 0..4
-            q8x_weights(mut a, kind, r, qs)
+            q8x_weights(mut a, kind, r, qs, false)
             a.vpsignb(1, 14, 14, 13)
             a.vpmaddubsw(1, 14, 12, 14)
             a.vpmaddwd(1, r, 14, 10)
@@ -368,7 +388,7 @@ fn q8r_block(mut a Asm, vnni bool, kind int, k int, sf bool)
             if kind == 1
                 a.vmovdqu_rm(1, 14, q4r_row(r, 2))
             else
-                q8x_weights(mut a, kind, r, qs)
+                q8x_weights(mut a, kind, r, qs, false)
             a.vpsraw_i(1, 15, 14, 8)
             a.vpsllw_i(1, 14, 14, 8)
             a.vpsraw_i(1, 14, 14, 8)
@@ -380,6 +400,9 @@ fn q8r_block(mut a Asm, vnni bool, kind int, k int, sf bool)
     a.vphaddd(1, 0, 0, 2)
     a.vextracti128_hi(1, 0)
     a.vpaddd(0, 0, 0, 1)
+    if (kind == 0 or kind == 7 or kind == 13 or kind == 14) and not vnni
+        a.vpsubd_m(0, 0, 0, at(RBX, 0))
+        a.alu_ri("add", RBX, 16)
     if kind == 12
         # `sumi = sumi + (ls - 32) * v` per row in xmm8 (exact): the four rows' `ls` in xmm2, less 32 (xmm7).
         q8r_ls4(mut a, k)
@@ -440,6 +463,36 @@ fn q8r_fold_s(mut a Asm, kind int, k int)
         a.q8r_cvtph2ps(2, 2)
     a.rqf_fmadd231ps_rr(0, 11, 2, 0)
 
+## The table of the unsigned form (AVX2, Q4_0, Q5_0, Q4_1, Q5_1): each block's `K * sum(x)` (`K` 8, 16, 15 or 31, exact) in the four
+## doublewords at `blk[80] + 16 * b`, made once a call: `vpmaddubsw` of 1 in every byte against the activations, `vpmaddwd`
+## by `K`, then the eight doublewords added across. rax, rcx, rdx, r11 and ymm0 to ymm3 scratch.
+fn q41_xsums(mut a Asm, kind int)
+    qmoe_splat(mut a, 0, 72340172838076673)
+    k := match kind
+        0 => 8
+        7 => 16
+        13 => 15
+        _ => 31
+    qmoe_splat(mut a, 1, k * 281479271743489)
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(RDX, at(RDI, 80))
+    a.mov_rm(R11, at(RDI, 24))
+    top := a.label()
+    a.bind(top)
+    a.vmovdqu_rm(1, 2, at(RCX, 0))
+    a.vpmaddubsw(1, 2, 0, 2)
+    a.vpmaddwd(1, 2, 2, 1)
+    a.vextracti128_hi(3, 2)
+    a.vpaddd(0, 2, 2, 3)
+    a.vpshufd(0, 3, 2, 78)
+    a.vpaddd(0, 2, 2, 3)
+    a.vpshufd(0, 3, 2, 177)
+    a.vpaddd(0, 2, 2, 3)
+    a.vmovdqu_mr(0, at(RDX, 0), 2)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("add", RDX, 16)
+    a.alu_ri("sub", R11, 1)
+    a.jcc(CC_NE, top)
 ## Q4_1's and Q5_1's four rows' `d` (ymm2) and `m` (ymm1) as doubles, as `q8r_halves` and `q8r_halves_at(.., 2)` make
 ## them: each row's two halves read as one doubleword, the eight halves put in order `d` then `m` (`vpshufb` by the bytes at [rsp + 16]),
 ## made singles at once and the two halves of the register made doubles.
@@ -481,7 +534,7 @@ fn q41r_fold(mut a Asm)
 ## lane, 4 in the high), ymm6 the table `kvalues_iq4nl` (IQ4_NL), the nibble less 8 (Q4_0) or the index `i / 8` of byte
 ## `i` (Q5_0), ymm7 the bits `1 << (i % 8)` and ymm8 16 in every byte (Q5_0). Q4_1: ymm6 `2 * q - 15`; Q5_1: ymm6, ymm7
 ## as Q5_0's, ymm8 32 in every byte and ymm9 `2 * n - 31` of the nibble.
-fn q8x_consts(mut a Asm, kind int)
+fn q8x_consts(mut a Asm, kind int, uns bool)
     qmoe_splat(mut a, 4, 1085102592571150095)
     a.alu_ri("sub", RSP, 32)
     qmoe_quads(mut a, 5, 0, 0, 17179869188, 17179869188)
@@ -535,7 +588,11 @@ fn q8x_consts(mut a Asm, kind int)
     if kind == 7 or kind == 14
         qmoe_splat(mut a, 7, -9205322385119247871)
         # 16 in every byte (Q5_1: 32, the fifth bit doubled).
-        qmoe_splat(mut a, 8, if kind == 14 then 2314885530818453536 else 1157442765409226768)
+        qmoe_splat(
+            mut a,
+            8,
+            if kind == 14 and not uns then 2314885530818453536 else 1157442765409226768,
+        )
     if kind == 10
         # 32.0 in every lane.
         qmoe_splat(mut a, 7, 4629700416936869888)
@@ -546,27 +603,30 @@ fn q8x_consts(mut a Asm, kind int)
 ## Row `r`'s 32 weights of the block at rsi as signed bytes in ymm14, made as `rt.vec_qx8q5` and `rt.vec_qx8nl` make them
 ## (kernels_qx8.ail): the 16 nibble bytes broadcast to both lanes, the high lane shifted right by 4 and masked with 15;
 ## IQ4_NL looks them up in the table, Q5_0 takes 16 where the fifth bit (`qh` at byte 2) is clear (ymm15 scratch).
-fn q8x_weights(mut a Asm, kind int, r int, qs int)
+fn q8x_weights(mut a Asm, kind int, r int, qs int, uns bool)
     a.vbroadcasti128_rm(14, q4r_row(r, qs))
     a.vpsrlvd256(14, 14, 5)
     a.vint_rr(1, 1, 219, 14, 14, 4)
     if kind == 7
+        # Q5_0: the nibble less 16 where the fifth bit is clear; `uns`: plus 16 where it is set, `q`.
         a.vint_rm(1, 2, 88, 15, 0, q4r_row(r, 2))
         a.vint_rr(1, 2, 0, 15, 15, 6)
         a.vint_rr(1, 1, 219, 15, 15, 7)
         a.vint_rr(1, 1, 116, 15, 15, 7)
-        a.vint_rr(1, 1, 223, 15, 15, 8)
-        a.vint_rr(1, 1, 248, 14, 14, 15)
+        a.vint_rr(1, 1, if uns then 219 else 223, 15, 15, 8)
+        a.vint_rr(1, 1, if uns then 252 else 248, 14, 14, 15)
     elif kind == 14
-        # Q5_1: `2 * n - 31` by the table, plus 32 where the fifth bit (`qh` at byte 4) is set: `2 * q - 31`.
-        a.vint_rr(1, 2, 0, 14, 9, 14)
+        # Q5_1: `2 * n - 31` by the table, plus 32 where the fifth bit (`qh` at byte 4) is set: `2 * q - 31`; `uns`: `n`
+        # plus 16 (ymm8), `q`.
+        if not uns
+            a.vint_rr(1, 2, 0, 14, 9, 14)
         a.vint_rm(1, 2, 88, 15, 0, q4r_row(r, 4))
         a.vint_rr(1, 2, 0, 15, 15, 6)
         a.vint_rr(1, 1, 219, 15, 15, 7)
         a.vint_rr(1, 1, 116, 15, 15, 7)
         a.vint_rr(1, 1, 219, 15, 15, 8)
         a.vint_rr(1, 1, 252, 14, 14, 15)
-    else
+    elif not (uns and (kind == 13 or kind == 0))
         a.vint_rr(1, 2, 0, 14, 6, 14)
 
 ## `rt.vec_fold_q8kk(blk)`: the fold of `rows_q8_lanes` (compiler/rt/native/rows_q8.ail, which lists the words of `blk` and
