@@ -96,6 +96,11 @@ fn rows_q_check(
     r0 int,
     r1 int,
 ) int
+    # Kinds 64 and up (type.bytes.98) take their format's checks for one plane: `cx` as long as `sx`.
+    if kind >= 64
+        if load64(list_addr(cx)) != load64(list_addr(sx))
+            return 4
+        return rows_q_check(kind - 64, wn, xt, sx, cx, nb, r0, r1)
     if nb < 1 or nb > 1048576
         return 1
     if kind == 10 and nb % 8 != 0
@@ -700,6 +705,15 @@ fn rows_q(
     r0 := span.shr(32)
     r1 := span.bit_and(4294967295)
     rows := r1 - r0
+    # Kinds 64 and up: Q4_0, Q8_0, Q5_0, MXFP4 or IQ4_NL (the kind less 64) of one plane with the fold in singles
+    # (type.bytes.98, rt/native/rows_q8sg.ail).
+    if kind >= 64
+        tw1 := load64(str_addr(xt)) / (nb * bq_xstride(kind - 64))
+        k1 := load64(list_addr(sx)) / nb
+        rows_room(ys, rows * k1)
+        if rows > 0
+            rows_qs(kind - 64, ys, w, wo, xt, sx, cx, nb, r0, r1, k1, tw1)
+        return
     stride := bq_stride(kind)
     tw := load64(str_addr(xt)) / (nb * bq_xstride(kind))
     # Q6_K's `sx` has one number a group of 16 (sixteen a super-block).

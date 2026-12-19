@@ -1,0 +1,101 @@
+## `rt.vec_rq80f(blk)` on x86-64 (`_dz` AVX512-VNNI, `a` AVX2 only) and `rt.vec_rq84f`, `_rq85f`, `_rq8nf` (type.bytes.98):
+## `vec_rq80`'s kernels (compiler/x64/kernels_rq80.ail, `sf` there) with the fold in singles, eight tokens a ymm:
+## `t = fma(sx, v, cx)` and `acc = fma(d, t, acc)`, each rounded once, `sx` and `cx` singles (`rows_q8f` writes them,
+## `4 * tw` bytes a block) and `d` the block's half or scale as a single. The sums `v` are the exact ones of `vec_rq80`.
+## `acc` lives in ymm8 and ymm9 (xmm8 for four tokens) and goes to the row's doubles at r11 between chunks of blocks as
+## doubles (exact both ways). Scratch ymm6 and ymm10 (ymm7 holds the other formats' shift counts). Definition `rq8x_def_s` in compiler/rt/native/rows_q8f.ail.
+use codegen
+
+## `vcvtdq2ps` (`l` 1 ymm, 0 xmm): doublewords to singles.
+fn Asm.rqf_cvtdq2ps(mut self, l int, dst int, src int)
+    self.vex_prefix_l(0, 1, 0, dst, 0, src, 0, l)
+    self.byte(91)
+    self.modrm_reg(dst, src)
+
+## `vmovups dst, [m]` (`l` 1 ymm, 0 xmm).
+fn Asm.rqf_movups_rm(mut self, l int, dst int, m Mem)
+    self.vex_prefix_l(0, 1, 0, dst, index_of(m), base_of(m), 0, l)
+    self.byte(16)
+    self.modrm_mem(dst, m, 0)
+
+## `vfmadd213ps dst, b, [m]`: `dst = b * dst + [m]`, rounded once.
+fn Asm.rqf_fmadd213ps_rm(mut self, l int, dst int, b int, m Mem)
+    self.vex_prefix_l(1, 2, 0, dst, index_of(m), base_of(m), b, l)
+    self.byte(168)
+    self.modrm_mem(dst, m, 0)
+
+## `vfmadd213ps dst, b, c`: `dst = b * dst + c`, rounded once.
+fn Asm.rqf_fmadd213ps_rr(mut self, l int, dst int, b int, c int)
+    self.vex_prefix_l(1, 2, 0, dst, 0, c, b, l)
+    self.byte(168)
+    self.modrm_reg(dst, c)
+
+## `vfmadd231ps dst, b, c`: `dst = b * c + dst`, rounded once.
+fn Asm.rqf_fmadd231ps_rr(mut self, l int, dst int, b int, c int)
+    self.vex_prefix_l(1, 2, 0, dst, 0, c, b, l)
+    self.byte(184)
+    self.modrm_reg(dst, c)
+
+## `vinsertf128 dst, a, xmm b, 1`: `a` with its high half `b`.
+fn Asm.rqf_insert_hi(mut self, dst int, a int, b int)
+    self.vex_prefix_l(1, 3, 0, dst, 0, b, a, 1)
+    self.byte(24)
+    self.modrm_reg(dst, b)
+    self.byte(1)
+
+## `vbroadcastss dst, xmm src` (`l` 1 ymm, 0 xmm).
+fn Asm.rqf_bcast(mut self, l int, dst int, src int)
+    self.vex_prefix_l(1, 2, 0, dst, 0, src, 0, l)
+    self.byte(24)
+    self.modrm_reg(dst, src)
+
+## The row's `acc` from its doubles at r11 (`nch` registers of eight singles, or xmm8 of four for `l` 0).
+fn rq80f_load(mut a Asm, l int, nch int)
+    if l == 0
+        a.vmovupd_rm(6, at(R11, 0))
+        a.vcvtpd2ps(8, 6)
+        return
+    for c in 0..nch
+        a.vmovupd_rm(6, at(R11, 64 * c))
+        a.vcvtpd2ps(6, 6)
+        a.vmovupd_rm(10, at(R11, 64 * c + 32))
+        a.vcvtpd2ps(10, 10)
+        a.rqf_insert_hi(8 + c, 6, 10)
+
+## The row's `acc` to its doubles at r11.
+fn rq80f_store(mut a Asm, l int, nch int)
+    if l == 0
+        a.vcvtps2pd(6, 8)
+        a.vmovupd_mr(at(R11, 0), 6)
+        return
+    for c in 0..nch
+        a.vcvtps2pd(6, 8 + c)
+        a.vmovupd_mr(at(R11, 64 * c), 6)
+        a.vextractf128_hi(6, 8 + c)
+        a.vcvtps2pd(6, 6)
+        a.vmovupd_mr(at(R11, 64 * c + 32), 6)
+
+## The block's `d` as a single in every lane of ymm5: the row's scale (a double at rax, rounded) or the block's half.
+fn rq80f_d(mut a Asm, l int)
+    half := a.label()
+    done := a.label()
+    a.alu_mi("cmp", at(RSP, 72), 0)
+    a.jcc(CC_E, half)
+    a.vbroadcastsd_m(5, at(RAX, 0))
+    a.vcvtpd2ps(5, 5)
+    a.alu_ri("add", RAX, 8)
+    a.jmp(done)
+    a.bind(half)
+    a.movzx16_rm(RAX, at(R10, 0))
+    a.vmovd_xr(5, RAX)
+    a.vcvtph2ps_y(5, 5)
+    a.bind(done)
+    a.rqf_bcast(l, 5, 5)
+
+## The fold of one block in singles: chunk `c`'s sums (ymm `c`) against its `sx` (rdx) and `cx` (rcx).
+fn rq80f_fold(mut a Asm, l int, nch int)
+    for c in 0..nch
+        a.rqf_cvtdq2ps(l, 6, c)
+        a.rqf_movups_rm(l, 10, at(RDX, 32 * c))
+        a.rqf_fmadd213ps_rm(l, 6, 10, at(RCX, 32 * c))
+        a.rqf_fmadd231ps_rr(l, 8 + c, 5, 6)
