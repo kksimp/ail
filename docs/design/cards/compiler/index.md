@@ -8,7 +8,7 @@ budget  28 items
 cheader  55 items
 check  688 items
 checktests  30 items
-codegen  88 items
+codegen  97 items
 derive  45 items
 doc  18 items
 doctor  25 items
@@ -29,4 +29,4 @@ spirv  16 items
 std.args  40 items
 syntax  156 items
 watch  5 items
-x64  816 items
+x64  821 items
