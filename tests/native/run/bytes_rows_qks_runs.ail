@@ -1,0 +1,88 @@
+# type.bytes.98: `rows_q4_k_s` and `rows_q5_k_s` (the fold in singles) with more than 16 tokens in runs of 16 (x86-64's
+# run mode of `vec_rq4ks` and `vec_rq5ks`, compiler/x64/kernels_rq4k.ail `rq4k_runs_of`) against each token alone: 17 to
+# 200 tokens (more than eight runs a call at 200), 1 to 9 super-blocks, odd and even row counts from row 1: every float the
+# same.
+struct Rng
+    s int
+
+fn Rng.next(mut self, n int) int
+    self.s = self.s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    ((self.s >> 33) & 2147483647) % n
+
+## A Q4_K (144 bytes) or Q5_K (176) super-block: finite `d` and `dmin`, random scales and digits.
+fn block(mut g Rng, size int) List[u8]
+    mut b := List[u8]()
+    b.push_f16_le(0.001 * (1 + g.next(100)).to_float())
+    b.push_f16_le(0.0005 * (1 + g.next(100)).to_float())
+    for _i in 4..size
+        b.push_u8(g.next(256))
+    b
+
+## `rows_q4_k_s` (`q5` false) or `rows_q5_k_s` of `xt` into `ys`.
+fn rows_s(mut ys List[float], q5 bool, w bytes, xt bytes, sx List[float], nb int, r0 int, r1 int)
+    if q5
+        ys.rows_q5_k_s(w, xt, sx, [], nb, r0, r1)
+    else
+        ys.rows_q4_k_s(w, xt, sx, [], nb, r0, r1)
+
+fn main()
+    mut g := Rng(s: 5)
+    shapes := [
+        [1, 17, 1],
+        [2, 31, 5],
+        [1, 32, 4],
+        [3, 33, 3],
+        [1, 40, 9],
+        [2, 100, 6],
+        [9, 100, 5],
+        [1, 200, 2],
+        [2, 48, 13],
+        [4, 129, 8],
+    ]
+    for q5 in [false, true]
+        mut bad := 0
+        mut cases := 0
+        for sh in shapes
+            nb := sh[0]
+            k := sh[1]
+            rows := sh[2] + 2
+            mut wl := List[u8]()
+            for _sb in 0..rows * nb
+                wl.extend(block(mut g, if q5 then 176 else 144))
+            w := bytes.from_list(wl)
+            cols := 256 * nb
+            xs := [[g.next(256) - 128 for _c in 0..cols] for _t in 0..k]
+            sx := [0.001 * (1 + g.next(1000)).to_float() for _i in 0..nb * k]
+            mut runs := List[u8]()
+            mut t := 0
+            while t < k
+                c := (k - t).min(16)
+                mut one := List[u8]()
+                for j in t..t + c
+                    for v in xs[j]
+                        one.push_i8(v)
+                runs.extend(bytes.from_list(one).block_i8(cols).to_list())
+                t += c
+            mut ys := List[float]()
+            rows_s(mut ys, q5, w, bytes.from_list(runs), sx, nb, 1, rows - 1)
+            for tk in 0..k
+                mut one := List[u8]()
+                for v in xs[tk]
+                    one.push_i8(v)
+                mut y1 := List[float]()
+                rows_s(
+                    mut y1,
+                    q5,
+                    w,
+                    bytes.from_list(one).block_i8(cols),
+                    [sx[b * k + tk] for b in 0..nb],
+                    nb,
+                    1,
+                    rows - 1,
+                )
+                for r in 0..rows - 2
+                    cases += 1
+                    if ys[r * k + tk] != y1[r] and not (ys[r * k + tk].is_nan() and y1[r].is_nan())
+                        bad += 1
+        name := if q5 then "q5_k_s" else "q4_k_s"
+        print("{name} runs: {cases} sums, {bad} differ")

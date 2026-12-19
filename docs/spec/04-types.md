@@ -2090,7 +2090,9 @@ the method without `_s` traps. `ys.rows_q4_k_s`, `ys.rows_q5_k_s` and `ys.rows_q
 super-block as `acc = fma(sx, fma(d, f32(sumi), -f32(dmin * summs)), acc)`, `d` and `dmin` the super-block's halves (singles
 exactly) and `f32(x)` `x` rounded once to a single; Q6_K (`sx` and `cx` one number a group of 16, `cx` as long as `sx`) adds
 each group as `acc = fma(s, fma(sx, v, cx), acc)`, `s = d * scale` the half times the group's `i8` (a single exactly).
-*(ADR 1636)*
+`rows_q4_k_s` and `rows_q5_k_s` also take more than 16 tokens (up to 2^20) in runs of 16 as `rows_q4_k` takes them
+(`type.bytes.33`), each float the one its token gives alone. *(ADR 1636; runs of 16: provisional ADR, number from the
+integrator)*
 
 ```ail rules=type.bytes.98
 fn main()
