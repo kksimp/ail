@@ -532,6 +532,23 @@ fn main() !
     fs.remove(root)?
 ```
 
+**std.fs.57** — `write_atomic(path str, text str) ! IoError` replaces the file's contents
+as one step: `text` goes to a new file in the same directory (`path` + `.tmp-` + 12 hex
+digits), which is then renamed over `path` (std.fs.11). A reader, or a run after a crash,
+finds the old contents or the new ones and never a part. A failure removes the new file,
+leaves `path` as it was and names `path`. It makes no missing directory (`make_dir`,
+std.fs.7) and does not flush to the disk (`sync`, std.fs.38). It needs `fs` or `fs.write`.
+*([ADR 1634](../decisions/1634-fs-write-atomic.md))*
+
+```ail rules=std.fs.57
+fn main() !
+    dir := fs.make_temp_dir("atomic")?
+    fs.write_atomic("{dir}/prefs.json", "\{\"a\":1}")?
+    print(fs.read_text("{dir}/prefs.json")?)               # {"a":1}
+    fs.remove("{dir}/prefs.json")?
+    fs.remove(dir)?
+```
+
 **std.fs.35** — `temp_dir() str` returns the directory for temporary files: the
 value of `TMPDIR` when it is set and not empty, else `TEMP` when it is set and
 not empty, else `/tmp`. It does not check that the directory exists and never
@@ -1796,6 +1813,46 @@ fn main() !
     l := net.listen_with("0.0.0.0:8080", net.listen_options())?
     pid := proc.start_detached(env.program(), ["--listener-fd", "{l.fd()}"], proc.options())?
     print("new server: process {pid}")
+```
+
+**std.proc.18** — `terminate(pid int) bool` asks the process `pid` to end
+(`SIGTERM`), so a program that cleans up on that signal (stops its own
+children, removes its temporary files) can. It returns whether the request
+was delivered: `false` for no such process or one this program may not
+signal. On Windows no signal asks a process without a console to end, so it
+ends at once as `kill_pid` does. The process is not waited: a `Child` is
+still waited with `wait`. Needs the `proc` and `io` capabilities. *(ADR 1632)*
+
+**std.proc.19** — `kill_pid(pid int) bool` ends the process `pid` at once
+(`SIGKILL`; `TerminateProcess` on Windows) and returns whether it was
+signalled. `kill(move c)` (`std.proc.7`) is the call for a `Child` this task
+holds; `kill_pid` is for a process known by its id, such as a child another
+task waits for. Needs the `proc` and `io` capabilities. *(ADR 1632)*
+
+**std.proc.20** — `alive(pid int) bool` is whether a process with the id
+`pid` exists (one that has exited but is not yet waited counts until it is).
+Needs the `proc` and `io` capabilities. *(ADR 1632)*
+
+**std.proc.21** — `memory(pid int) int?` is how many bytes of memory the
+process `pid` holds, or `none` when there is no such process or the system
+won't say: on Linux its resident memory plus its swap (`VmRSS` and `VmSwap`),
+on macOS its physical footprint (the figure Activity Monitor shows), on
+Windows its private bytes. A supervisor polls it to stop a tool that grows
+past a limit. Needs the `proc` and `io` capabilities. *(ADR 1632)*
+
+Under `--allow` (`eff.allow.5`) these four name no program, so only an
+unscoped `proc` permits them.
+
+```ail rules=std.proc.18,std.proc.19,std.proc.20,std.proc.21
+use std.proc
+
+fn main() !
+    mut c := proc.start("sleep", ["30"])?
+    print(proc.alive(c.pid))                 # true
+    print(proc.memory(c.pid) != none)        # true
+    print(proc.terminate(c.pid))             # true
+    print(proc.wait(move c)?)                # 143: ended by SIGTERM
+    print(proc.memory(-1) == none)           # true
 ```
 
 ## Signals: `std.os`
