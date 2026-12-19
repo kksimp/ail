@@ -512,56 +512,78 @@ fn ref_band(
     rows := h + 2 * pad
     ya := (a - 2).max(0)
     yb := (b + 3).min(rows)
-    f := bytes.from_list(pad_rows(ry, w, h, pad, ya, yb))
-    n := s * (yb - ya)
-    # b1: the unclipped horizontal 6-tap of every local sample, kept for j
-    mut b1 := List[int]()
-    b1.reserve(n)
-    mut hb := List[u8]()
-    mut vb := List[u8]()
-    mut cb := List[u8]()
-    hb.reserve(s * (b - a))
-    vb.reserve(s * (b - a))
-    cb.reserve(s * (b - a))
+    f := pad_rows(ry, w, h, pad, ya, yb)
+    nb := b - a
+    # runs of 32 on vectors: horizontal and centre from x = 2, vertical from x = 0; the rest scalar
+    nr := (s - 5) / 32
+    nv := s / 32
+    xe := 2 + 32 * nr
+    mut hb := [0.to_u8() for _ in 0..(s * nb)]
+    mut vb := [0.to_u8() for _ in 0..(s * nb)]
+    mut cb := [0.to_u8() for _ in 0..(s * nb)]
+    mut b1 := [0.to_u8() for _ in 0..((yb - ya) * nr * 64)]
+    mut junk := [0.to_u8() for _ in 0..s]
+    mut cw := [0.to_i32() for _ in 0..(nr * 8)]
     for y in ya..yb
         r := (y - ya) * s
-        for x in 0..s
-            if x >= 2 and x + 3 < s
-                v := f[r + x - 2].to_int() -
-                    5 * f[r + x - 1].to_int()
-                    + 20 * f[r + x].to_int()
-                    + 20 * f[r + x + 1].to_int() -
-                    5 * f[r + x + 2].to_int()
-                    + f[r + x + 3].to_int()
-                b1.push(v)
-                if y >= a and y < b
-                    hb.push(((v + 16) >> 5).max(0).min(255).to_u8())
-            else
-                b1.push(f[r + x].to_int() * 32)
-                if y >= a and y < b
-                    hb.push(f[r + x])
+        if y >= a and y < b
+            o := (y - a) * s
+            lane_hpel_h(f, r + 2, nr, mut hb, o + 2, mut b1, (y - ya) * nr * 64)
+            for x in 0..s
+                if x < 2 or x >= xe
+                    if x >= 2 and x + 3 < s
+                        hb[o + x] = ((hpel_b1(f, r, x, s) + 16) >> 5).max(0).min(255).to_u8()
+                    else
+                        hb[o + x] = f[r + x]
+        else
+            lane_hpel_h(f, r + 2, nr, mut junk, 0, mut b1, (y - ya) * nr * 64)
     for y in a..b
         r := (y - ya) * s
-        for x in 0..s
-            if y >= 2 and y + 3 < rows
+        o := (y - a) * s
+        if y >= 2 and y + 3 < rows
+            lane_hpel_v(f, r, s, nv, mut vb, o)
+            for x in (32 * nv)..s
                 v := f[r - 2 * s + x].to_int() -
                     5 * f[r - s + x].to_int()
                     + 20 * f[r + x].to_int()
                     + 20 * f[r + s + x].to_int() -
                     5 * f[r + 2 * s + x].to_int()
                     + f[r + 3 * s + x].to_int()
-                vb.push(((v + 16) >> 5).max(0).min(255).to_u8())
-                j := b1[r - 2 * s + x] -
-                    5 * b1[r - s + x]
-                    + 20 * b1[r + x]
-                    + 20 * b1[r + s + x] -
-                    5 * b1[r + 2 * s + x]
-                    + b1[r + 3 * s + x]
-                cb.push(((j + 512) >> 10).max(0).min(255).to_u8())
-            else
-                vb.push(f[r + x])
-                cb.push(f[r + x])
-    (f[((a - ya) * s)..((b - ya) * s)].to_list(), hb, vb, cb)
+                vb[o + x] = ((v + 16) >> 5).max(0).min(255).to_u8()
+            lane_hpel_c(b1, (y - ya) * nr * 64, nr * 64, nr, mut cw, 0)
+            for i in 0..(nr * 8)
+                q := cw[i].to_int()
+                at := o + 2 + i * 4
+                cb[at] = (q & 255).to_u8()
+                cb[at + 1] = ((q >> 8) & 255).to_u8()
+                cb[at + 2] = ((q >> 16) & 255).to_u8()
+                cb[at + 3] = ((q >> 24) & 255).to_u8()
+            for x in 0..s
+                if x < 2 or x >= xe
+                    j := hpel_b1(f, r - 2 * s, x, s) -
+                        5 * hpel_b1(f, r - s, x, s)
+                        + 20 * hpel_b1(f, r, x, s)
+                        + 20 * hpel_b1(f, r + s, x, s) -
+                        5 * hpel_b1(f, r + 2 * s, x, s)
+                        + hpel_b1(f, r + 3 * s, x, s)
+                    cb[o + x] = ((j + 512) >> 10).max(0).min(255).to_u8()
+        else
+            for x in 0..s
+                vb[o + x] = f[r + x]
+                cb[o + x] = f[r + x]
+    (f[((a - ya) * s)..((b - ya) * s)], hb, vb, cb)
+
+## The unclipped horizontal 6-tap at `x` of the row of `f` from `r` (32 times the sample at the
+## two columns each side where the taps do not fit).
+fn hpel_b1(f List[u8], r int, x int, s int) int
+    if x >= 2 and x + 3 < s
+        return f[r + x - 2].to_int() -
+            5 * f[r + x - 1].to_int()
+            + 20 * f[r + x].to_int()
+            + 20 * f[r + x + 1].to_int() -
+            5 * f[r + x + 2].to_int()
+            + f[r + x + 3].to_int()
+    f[r + x].to_int() * 32
 
 ## Adaptive quantisation: a QP offset for each macroblock from its luma activity, the log of its
 ## variance against the frame's mean, so flat areas (where blocking shows) get finer steps.
@@ -2524,15 +2546,9 @@ fn Slice.try_b(mut self, m int, mbx int, ly int) bool
     if best > INTRA_TRY and self.intra_estimate(mbx, ly) < best
         return false
     if kind == 0
-        self.direct_pred(mbx, ly)
+        # the direct macroblock was coded above, and nothing since writes its levels or samples
         self.mbt[m] = MB_BDIRECT
         self.set_direct_motion(m)
-        self.code_inter(m, mbx, ly)
-        if self.cbp[m] == 0
-            self.mbt[m] = MB_BSKIP
-            self.clear_coded(m)
-            self.cab.bin(24 + self.skip_inc(m, mbx, ly), 1)
-            return true
         self.cab.bin(24 + self.skip_inc(m, mbx, ly), 0)
         self.cab.bin(27 + self.btype_inc(m, mbx, ly), 0)
         self.write_tail(m, mbx, ly)
@@ -3445,6 +3461,285 @@ fn satd9(src List[int], p9 List[u8], mut out List[i32])
         .wrapping_add(c3.madd_i16(odds))
     e.wrapping_add(one).shr(1).store_i32(mut out, 0)
     o.wrapping_add(one).shr(1).store_i32(mut out, 8)
+
+## The horizontal 6-tap (8.4.2.2.1) of `n` runs of 32 samples of `f` from `at` on std.lane vectors:
+## the rounded, clipped half-samples to `hb` from `ho`, and the unclipped sums to `b1` from `bo`
+## (per run, the 16 even then the 16 odd positions as 16-bit numbers). Lanes split a 16-bit load
+## into its even and odd bytes, so the taps need no shuffles.
+fn lane_hpel_h(f List[u8], at int, n int, mut hb List[u8], ho int, mut b1 List[u8], bo int)
+    for k in 0..n
+        x := at + k * 32
+        five := lane.I16x16.splat(5)
+        twenty := lane.I16x16.splat(20)
+        r16 := lane.I16x16.splat(16)
+        lo := lane.I16x16.splat(0)
+        hi := lane.I16x16.splat(255)
+        ml := lane.I16x16.load_u8(f, x - 2)
+        ma := ml.shl(8).shr(8)
+        me := ma.wrapping_sub(ma.shr(15).shl(8))
+        mb := ml.shr(8)
+        mo := mb.wrapping_sub(mb.shr(15).shl(8))
+        zl := lane.I16x16.load_u8(f, x + 0)
+        za := zl.shl(8).shr(8)
+        ze := za.wrapping_sub(za.shr(15).shl(8))
+        zb := zl.shr(8)
+        zo := zb.wrapping_sub(zb.shr(15).shl(8))
+        pl := lane.I16x16.load_u8(f, x + 2)
+        pa := pl.shl(8).shr(8)
+        pe := pa.wrapping_sub(pa.shr(15).shl(8))
+        pb := pl.shr(8)
+        po := pb.wrapping_sub(pb.shr(15).shl(8))
+        ql := lane.I16x16.load_u8(f, x + 4)
+        qa := ql.shl(8).shr(8)
+        qe := qa.wrapping_sub(qa.shr(15).shl(8))
+        qb := ql.shr(8)
+        qo := qb.wrapping_sub(qb.shr(15).shl(8))
+        ve := me
+            .wrapping_add(po)
+            .wrapping_sub(mo.wrapping_add(pe).wrapping_mul(five))
+            .wrapping_add(ze.wrapping_add(zo).wrapping_mul(twenty))
+        vo := mo
+            .wrapping_add(qe)
+            .wrapping_sub(ze.wrapping_add(po).wrapping_mul(five))
+            .wrapping_add(zo.wrapping_add(pe).wrapping_mul(twenty))
+        ve.store_u8(mut b1, bo + k * 64)
+        vo.store_u8(mut b1, bo + k * 64 + 32)
+        ce := ve.wrapping_add(r16).shr(5).max(lo).min(hi)
+        co := vo.wrapping_add(r16).shr(5).max(lo).min(hi)
+        ce.wrapping_add(co.shl(8)).store_u8(mut hb, ho + k * 32)
+
+## The vertical 6-tap of `n` runs of 32 samples of `f` from `at` (rows `s` apart), rounded and
+## clipped, to `vb` from `vo`.
+fn lane_hpel_v(f List[u8], at int, s int, n int, mut vb List[u8], vo int)
+    for k in 0..n
+        x := at + k * 32
+        five := lane.I16x16.splat(5)
+        twenty := lane.I16x16.splat(20)
+        r16 := lane.I16x16.splat(16)
+        lo := lane.I16x16.splat(0)
+        hi := lane.I16x16.splat(255)
+        al := lane.I16x16.load_u8(f, x - 2 * s)
+        aa := al.shl(8).shr(8)
+        ae := aa.wrapping_sub(aa.shr(15).shl(8))
+        ab := al.shr(8)
+        ao := ab.wrapping_sub(ab.shr(15).shl(8))
+        bl := lane.I16x16.load_u8(f, x - s)
+        ba := bl.shl(8).shr(8)
+        be := ba.wrapping_sub(ba.shr(15).shl(8))
+        bb := bl.shr(8)
+        bo := bb.wrapping_sub(bb.shr(15).shl(8))
+        cl := lane.I16x16.load_u8(f, x)
+        ca := cl.shl(8).shr(8)
+        ce := ca.wrapping_sub(ca.shr(15).shl(8))
+        cb := cl.shr(8)
+        co := cb.wrapping_sub(cb.shr(15).shl(8))
+        dl := lane.I16x16.load_u8(f, x + s)
+        da := dl.shl(8).shr(8)
+        de := da.wrapping_sub(da.shr(15).shl(8))
+        db := dl.shr(8)
+        do := db.wrapping_sub(db.shr(15).shl(8))
+        el := lane.I16x16.load_u8(f, x + 2 * s)
+        ea := el.shl(8).shr(8)
+        ee := ea.wrapping_sub(ea.shr(15).shl(8))
+        eb := el.shr(8)
+        eo := eb.wrapping_sub(eb.shr(15).shl(8))
+        gl := lane.I16x16.load_u8(f, x + 3 * s)
+        ga := gl.shl(8).shr(8)
+        ge := ga.wrapping_sub(ga.shr(15).shl(8))
+        gb := gl.shr(8)
+        go := gb.wrapping_sub(gb.shr(15).shl(8))
+        ve := ae
+            .wrapping_add(ge)
+            .wrapping_sub(be.wrapping_add(ee).wrapping_mul(five))
+            .wrapping_add(ce.wrapping_add(de).wrapping_mul(twenty))
+        vv := ao
+            .wrapping_add(go)
+            .wrapping_sub(bo.wrapping_add(eo).wrapping_mul(five))
+            .wrapping_add(co.wrapping_add(do).wrapping_mul(twenty))
+        ke := ve.wrapping_add(r16).shr(5).max(lo).min(hi)
+        ko := vv.wrapping_add(r16).shr(5).max(lo).min(hi)
+        ke.wrapping_add(ko.shl(8)).store_u8(mut vb, vo + k * 32)
+
+## The centre half-samples (j) of `n` runs of 32 from the horizontal sums `b1` (the layout of
+## `lane_hpel_h`) at `at`, rows `rs` apart: the vertical 6-tap in 32 bits, rounded and clipped,
+## four samples to a lane, to `cw` from `cw_at`.
+fn lane_hpel_c(b1 List[u8], at int, rs int, n int, mut cw List[i32], cw_at int)
+    for k in 0..n
+        x := at + k * 64
+        r512 := lane.I32x8.splat(512)
+        lo := lane.I32x8.splat(0)
+        hi := lane.I32x8.splat(255)
+        e0 := lane.I16x16.load_u8(b1, x - 2 * rs)
+        o0 := lane.I16x16.load_u8(b1, x - 2 * rs + 32)
+        e1 := lane.I16x16.load_u8(b1, x - rs)
+        o1 := lane.I16x16.load_u8(b1, x - rs + 32)
+        e2 := lane.I16x16.load_u8(b1, x)
+        o2 := lane.I16x16.load_u8(b1, x + 32)
+        e3 := lane.I16x16.load_u8(b1, x + rs)
+        o3 := lane.I16x16.load_u8(b1, x + rs + 32)
+        e4 := lane.I16x16.load_u8(b1, x + 2 * rs)
+        o4 := lane.I16x16.load_u8(b1, x + 2 * rs + 32)
+        e5 := lane.I16x16.load_u8(b1, x + 3 * rs)
+        o5 := lane.I16x16.load_u8(b1, x + 3 * rs + 32)
+        j0 := e0
+            .madd_i16(lane.I16x16.from_words(4294967297, 4294967297, 4294967297, 4294967297))
+            .wrapping_add(e1.madd_i16(lane.I16x16.from_words(
+                281453501939707,
+                281453501939707,
+                281453501939707,
+                281453501939707,
+            )))
+            .wrapping_add(e2.madd_i16(lane.I16x16.from_words(
+                85899345940,
+                85899345940,
+                85899345940,
+                85899345940,
+            )))
+            .wrapping_add(e3.madd_i16(lane.I16x16.from_words(
+                85899345940,
+                85899345940,
+                85899345940,
+                85899345940,
+            )))
+            .wrapping_add(e4.madd_i16(lane.I16x16.from_words(
+                281453501939707,
+                281453501939707,
+                281453501939707,
+                281453501939707,
+            )))
+            .wrapping_add(e5.madd_i16(lane.I16x16.from_words(
+                4294967297,
+                4294967297,
+                4294967297,
+                4294967297,
+            )))
+            .wrapping_add(r512)
+            .shr(10)
+            .max(lo)
+            .min(hi)
+        j1 := o0
+            .madd_i16(lane.I16x16.from_words(4294967297, 4294967297, 4294967297, 4294967297))
+            .wrapping_add(o1.madd_i16(lane.I16x16.from_words(
+                281453501939707,
+                281453501939707,
+                281453501939707,
+                281453501939707,
+            )))
+            .wrapping_add(o2.madd_i16(lane.I16x16.from_words(
+                85899345940,
+                85899345940,
+                85899345940,
+                85899345940,
+            )))
+            .wrapping_add(o3.madd_i16(lane.I16x16.from_words(
+                85899345940,
+                85899345940,
+                85899345940,
+                85899345940,
+            )))
+            .wrapping_add(o4.madd_i16(lane.I16x16.from_words(
+                281453501939707,
+                281453501939707,
+                281453501939707,
+                281453501939707,
+            )))
+            .wrapping_add(o5.madd_i16(lane.I16x16.from_words(
+                4294967297,
+                4294967297,
+                4294967297,
+                4294967297,
+            )))
+            .wrapping_add(r512)
+            .shr(10)
+            .max(lo)
+            .min(hi)
+        j2 := e0
+            .madd_i16(lane.I16x16.from_words(
+                281474976776192,
+                281474976776192,
+                281474976776192,
+                281474976776192,
+            ))
+            .wrapping_add(e1.madd_i16(lane.I16x16.from_words(
+                -1407370588913664,
+                -1407370588913664,
+                -1407370588913664,
+                -1407370588913664,
+            )))
+            .wrapping_add(e2.madd_i16(lane.I16x16.from_words(
+                5629499535523840,
+                5629499535523840,
+                5629499535523840,
+                5629499535523840,
+            )))
+            .wrapping_add(e3.madd_i16(lane.I16x16.from_words(
+                5629499535523840,
+                5629499535523840,
+                5629499535523840,
+                5629499535523840,
+            )))
+            .wrapping_add(e4.madd_i16(lane.I16x16.from_words(
+                -1407370588913664,
+                -1407370588913664,
+                -1407370588913664,
+                -1407370588913664,
+            )))
+            .wrapping_add(e5.madd_i16(lane.I16x16.from_words(
+                281474976776192,
+                281474976776192,
+                281474976776192,
+                281474976776192,
+            )))
+            .wrapping_add(r512)
+            .shr(10)
+            .max(lo)
+            .min(hi)
+        j3 := o0
+            .madd_i16(lane.I16x16.from_words(
+                281474976776192,
+                281474976776192,
+                281474976776192,
+                281474976776192,
+            ))
+            .wrapping_add(o1.madd_i16(lane.I16x16.from_words(
+                -1407370588913664,
+                -1407370588913664,
+                -1407370588913664,
+                -1407370588913664,
+            )))
+            .wrapping_add(o2.madd_i16(lane.I16x16.from_words(
+                5629499535523840,
+                5629499535523840,
+                5629499535523840,
+                5629499535523840,
+            )))
+            .wrapping_add(o3.madd_i16(lane.I16x16.from_words(
+                5629499535523840,
+                5629499535523840,
+                5629499535523840,
+                5629499535523840,
+            )))
+            .wrapping_add(o4.madd_i16(lane.I16x16.from_words(
+                -1407370588913664,
+                -1407370588913664,
+                -1407370588913664,
+                -1407370588913664,
+            )))
+            .wrapping_add(o5.madd_i16(lane.I16x16.from_words(
+                281474976776192,
+                281474976776192,
+                281474976776192,
+                281474976776192,
+            )))
+            .wrapping_add(r512)
+            .shr(10)
+            .max(lo)
+            .min(hi)
+        j0
+            .wrapping_add(j1.shl(8))
+            .wrapping_add(j2.shl(16))
+            .wrapping_add(j3.shl(24))
+            .store_i32(mut cw, cw_at + k * 8)
 
 ## The forward 4x4 transform and quantisation (inter rounding) of a macroblock's 16 luma blocks
 ## on std.lane vectors: lane b is block b, vector p is sample p of every block (source in `sb`,
