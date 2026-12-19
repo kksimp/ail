@@ -9,7 +9,10 @@ fn near(a List[float], b List[float], what str)
 fn near_tol(a List[float], b List[float], what str, tol float)
     assert(a.len() == b.len(), "{what}: {a.len()} numbers against {b.len()}")
     for i in 0..a.len()
-        assert((a[i] - b[i]).abs() <= tol * (1.0 + b[i].abs()), "{what} at {i}: {a[i]} against {b[i]}")
+        assert(
+            (a[i] - b[i]).abs() <= tol * (1.0 + b[i].abs()),
+            "{what} at {i}: {a[i]} against {b[i]}",
+        )
 
 fn buf(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
     b := dev.buffer(4 * xs.len())?
@@ -49,7 +52,21 @@ fn main() ! gpu.GpuError
     cs := [(p.to_float() * 0.3 + q.to_float()).cos() for p in 0..nt + 1 for q in 0..4]
     sn := [(p.to_float() * 0.3 + q.to_float()).sin() for p in 0..nt + 1 for q in 0..4]
     bq := buf(dev, [0.0 for _i in 0..nt * nh * hd])?
-    dev.run_all([k.norm_rope(bx, buf(dev, w)?, buf(dev, cs)?, buf(dev, sn)?, bq, c, 0, nh, hd, 0.00001, 1, nt, [])])?
+    dev.run_all([k.norm_rope(
+        bx,
+        buf(dev, w)?,
+        buf(dev, cs)?,
+        buf(dev, sn)?,
+        bq,
+        c,
+        0,
+        nh,
+        hd,
+        0.00001,
+        1,
+        nt,
+        [],
+    )])?
     mut wq := List[float]()
     for t in 0..nt
         for h in 0..nh
@@ -88,5 +105,10 @@ fn main() ! gpu.GpuError
     bh := dev.buffer(2 * nt * 4)?
     dev.run_all([k.half(bq, bh, nh * hd, 0, 4, nt)])?
     hb := bh.take(2 * nt * 4)
-    near_tol([hb.f16_le(2 * i) for i in 0..nt * 4], [wq[t * nh * hd + i] for t in 0..nt for i in 0..4], "half", 0.001)
+    near_tol(
+        [hb.f16_le(2 * i) for i in 0..nt * 4],
+        [wq[t * nh * hd + i] for t in 0..nt for i in 0..4],
+        "half",
+        0.001,
+    )
     print("gpu dit ok")

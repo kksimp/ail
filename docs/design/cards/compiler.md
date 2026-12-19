@@ -4,11 +4,11 @@ tests: 13 (`ail test` lists them)
 
 ## (root) (90 items)
 
-## a64 (516 items)
+## a64 (525 items)
 
 ## api (346 items)
 
-## ast (200 items)
+## ast (201 items)
 
 ## attachcli (25 items)
 
@@ -20,7 +20,7 @@ tests: 13 (`ail test` lists them)
 
 ## checktests (30 items)
 
-## codegen (87 items)
+## codegen (97 items)
 
 ## derive (45 items)
 
@@ -42,7 +42,7 @@ tests: 13 (`ail test` lists them)
 
 ## load (186 items)
 
-## mir (1611 items)
+## mir (1613 items)
 
 ## msl (55 items)
 
@@ -62,6 +62,6 @@ tests: 13 (`ail test` lists them)
 
 ## watch (5 items)
 
-## x64 (801 items)
+## x64 (872 items)
 
 trimmed to fit 4000 tokens (~318); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)
