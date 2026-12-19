@@ -1,4 +1,4 @@
-# XXXX. `jpeg.encode`: a baseline JPEG writer
+# 1629. `jpeg.encode`: a baseline JPEG writer
 
 - **Status:** Accepted
 - **Date:** 2026-12-19

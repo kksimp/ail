@@ -1,4 +1,4 @@
-# 1599. `std.app` OpenType features on a text run
+# 1626. `std.app` OpenType features on a text run
 
 - **Status:** Accepted
 - **Date:** 2026-12-19

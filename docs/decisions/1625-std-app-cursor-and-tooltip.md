@@ -1,4 +1,4 @@
-# 1598. `std.app` pointer shapes and tooltips over canvas regions
+# 1625. `std.app` pointer shapes and tooltips over canvas regions
 
 - **Status:** Accepted
 - **Date:** 2026-12-19

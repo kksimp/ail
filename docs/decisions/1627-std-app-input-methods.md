@@ -1,4 +1,4 @@
-# 1600. `std.app` input methods for drawn text fields
+# 1627. `std.app` input methods for drawn text fields
 
 - **Status:** Accepted
 - **Date:** 2026-12-19

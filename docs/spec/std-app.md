@@ -166,7 +166,7 @@ the app's next call returns only new ones; it is how an app sends protocol
 lines the tree cannot express, such as `surface` and `present`
 (`std.gfx.6`). A host skips a line it doesn't know. *(ADR 0957)*
 
-**std.app.22** — `trait App` has `pick(self) Picker?` (default `none`); `struct Picker` is `id`, `prompt`, `folders bool` (a folder, else a file), `start` (the folder to open in, `""` for the host's choice) and `types List[str]` (default empty: file extensions without the dot, in any case; empty allows every file). When it differs from the last one sent, `run` sends `{"v":1,"t":"pick","id":I,"prompt":P,"folders":F,"start":S}`, with `"types":[...]` added when a file chooser has types (lower-cased, without dots or repeats; `pick_line(k)` is that line). The host's file chooser then offers only files with one of those extensions. The host shows its native open dialog and answers `{"kind":"picked","id":I,"text":PATH}`, `text` empty if the user cancelled. A host with no native dialog answers `{"kind":"pick_error","id":I,"text":WHY}` at once, so an app can fall back to a text field. The app clears its `Picker` when it sees either event. *(ADR 0971, [ADR XXXX](../decisions/XXXX-std-app-pick-types.md))*
+**std.app.22** — `trait App` has `pick(self) Picker?` (default `none`); `struct Picker` is `id`, `prompt`, `folders bool` (a folder, else a file), `start` (the folder to open in, `""` for the host's choice) and `types List[str]` (default empty: file extensions without the dot, in any case; empty allows every file). When it differs from the last one sent, `run` sends `{"v":1,"t":"pick","id":I,"prompt":P,"folders":F,"start":S}`, with `"types":[...]` added when a file chooser has types (lower-cased, without dots or repeats; `pick_line(k)` is that line). The host's file chooser then offers only files with one of those extensions. The host shows its native open dialog and answers `{"kind":"picked","id":I,"text":PATH}`, `text` empty if the user cancelled. A host with no native dialog answers `{"kind":"pick_error","id":I,"text":WHY}` at once, so an app can fall back to a text field. The app clears its `Picker` when it sees either event. *(ADR 0971, [ADR 1628](../decisions/1628-std-app-pick-types.md))*
 
 **std.app.25** — `trait App` has `edge(self) bool` (default `false`). While
 it is `true` (the `view` line carries `"edge":true`), a host shows no title
@@ -327,14 +327,14 @@ op draws nothing. Where two `Cursor` rectangles overlap, the later op wins;
 outside every one the pointer is the arrow. The host updates the pointer when
 it moves and when a new `view` line changes the ops under it, with no event
 to the program. `outline` prints `cursor X,Y WxH SHAPE`. A host that does not
-know the op skips it (std.app.19). *(ADR 1598, provisional)*
+know the op skips it (std.app.19). *(ADR 1625, provisional)*
 
 **std.app.42** — `Op.Tip(x, y, w, h, text)` gives a rectangle of the canvas a
 tooltip: when the pointer rests there the host shows `text` the way it shows
 its own controls' tooltips, and hides it when the pointer leaves the
 rectangle. The op draws nothing; where two `Tip` rectangles overlap, the later
 op wins. `outline` prints `tip X,Y WxH "TEXT"`. A host that does not know the
-op skips it (std.app.19). *(ADR 1598, provisional)*
+op skips it (std.app.19). *(ADR 1625, provisional)*
 
 **std.app.43** — `Op.StrFeatures(x, y, text, font, size, fg, italic,
 underline, spacing, weight, variations, features)` is `StrStyled` with
@@ -350,7 +350,7 @@ face's default features. The Linux host passes the text to Pango
 (`pango_attr_font_features_new`), the macOS host sets Core Text feature
 settings by tag; the Windows host (GDI+) has no OpenType features and ignores
 it. `outline` prints the `StrStyled` line followed by `features "TEXT"`.
-*(ADR 1599, provisional)*
+*(ADR 1626, provisional)*
 
 **std.app.44** — `Op.Caret(x, y, h)` says where the canvas's text caret is: a
 caret `h` points high with its top at `(x, y)`. It draws nothing; it makes the
@@ -370,7 +370,7 @@ composed and not yet committed the host sends `compose` (the canvas's `id`,
 caret, usually underlined. A host whose input methods draw the composition
 themselves (Windows) sends no `compose`. A canvas with no `Caret` gets its keys
 as before, so games keep key repeat and see no input method. `outline` prints
-`caret X,Y hH`. *(ADR 1600, provisional)*
+`caret X,Y hH`. *(ADR 1627, provisional)*
 
 ## Examples
 

@@ -1,4 +1,4 @@
-# XXXX. `std.app` file chooser limited to file types
+# 1628. `std.app` file chooser limited to file types
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
