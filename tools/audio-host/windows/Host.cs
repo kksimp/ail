@@ -8,7 +8,13 @@
 // test needs no sound card. Audio is little-endian 16-bit PCM,
 // interleaved. The stream is opened as 16-bit PCM with the engine's
 // converter (AUTOCONVERTPCM) so the clip's own rate and channel count work
-// on any device. C# 5 only: the .NET Framework's csc.exe builds it.
+// on any device. `writef BASE64` queues 32-bit floats (std.audio.13; the
+// stream is 16-bit, so they are rounded to it). The status ends `routes R`,
+// the output changes so far (std.audio.14): when the default output changes
+// the stream moves to the new one and drops what was queued. Streaming input
+// (std.audio.15): `open_input RATE CH` -> `input RATE CH 0 ` (no name here),
+// `read` -> `dataf RATE CH [BASE64]` (32-bit floats), `close_input` -> `ok`.
+// C# 5 only: the .NET Framework's csc.exe builds it.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -77,7 +83,11 @@ interface IAudioCaptureClient
 
 class HostError : Exception
 {
+    public int Hr;
+    public HostError(string m, int hr) : base(m) { Hr = hr; }
     public HostError(string m) : base(m) { }
+    // AUDCLNT_E_DEVICE_INVALIDATED: the endpoint went away (headphones out, a new default).
+    public bool Invalidated { get { return Hr == unchecked((int)0x88890004); } }
 }
 
 // A running output stream (spec std.audio.12): a writer thread feeds the
@@ -100,6 +110,7 @@ static class Out
     static DateTime last;
     static Thread th;
     static string failure;
+    static int routes, channels;
 
     public static bool Open { get { return open; } }
 
@@ -108,23 +119,39 @@ static class Out
         Close();
         lock (mu)
         {
-            isNull = silent; rate = r; block = ch * 2;
+            isNull = silent; rate = r; block = ch * 2; channels = ch; routes = 0;
             paused = quit = started = false;
             q.Clear(); total = written = 0; nplayed = 0; failure = null;
             last = DateTime.UtcNow;
         }
         if (!silent)
         {
-            ac = Host.OpenClient(Com.EDataFlowRender, r, ch);
-            object o;
-            Host.Check(ac.GetService(ref Com.IID_RenderClient, out o), "render service");
-            rc = (IAudioRenderClient)o;
-            Host.Check(ac.GetBufferSize(out size), "buffer size");
+            Connect();
             th = new Thread(Writer);
             th.IsBackground = true;
             th.Start();
         }
         open = true;
+    }
+
+    // The default output's client and render service. Caller holds mu or no thread runs.
+    static void Connect()
+    {
+        ac = Host.OpenClient(Com.EDataFlowRender, rate, channels);
+        object o;
+        Host.Check(ac.GetService(ref Com.IID_RenderClient, out o), "render service");
+        rc = (IAudioRenderClient)o;
+        Host.Check(ac.GetBufferSize(out size), "buffer size");
+    }
+
+    // The output went away (std.audio.14): move to the new default output, drop
+    // what was queued and zero the clock, as a flush does. Caller holds mu.
+    static void Reconnect()
+    {
+        if (ac != null) { try { ac.Stop(); } catch (COMException) { } Marshal.ReleaseComObject(ac); ac = null; rc = null; }
+        q.Clear(); total = written = 0; started = false;
+        routes++;
+        Connect();
     }
 
     static void Writer()
@@ -151,7 +178,12 @@ static class Out
                     if (c.Off >= c.Data.Length) q.Dequeue();
                     if (!started) { Host.Check(ac.Start(), "start"); started = true; }
                 }
-                catch (HostError e) { failure = e.Message; return; }
+                catch (HostError e)
+                {
+                    if (!e.Invalidated) { failure = e.Message; return; }
+                    try { Reconnect(); }
+                    catch (HostError e2) { failure = e2.Message; return; }
+                }
             }
         }
     }
@@ -179,12 +211,14 @@ static class Out
             else
             {
                 uint pad;
-                Host.Check(ac.GetCurrentPadding(out pad), "padding");
+                int hr = ac.GetCurrentPadding(out pad);
+                if (hr == unchecked((int)0x88890004)) { Reconnect(); pad = 0; }
+                else Host.Check(hr, "padding");
                 played = written - pad;
                 if (played < 0) played = 0;
                 if (played > written) played = written;
             }
-            return "played " + played + " buffered " + (total - played);
+            return "played " + played + " buffered " + (total - played) + " routes " + routes;
         }
     }
 
@@ -203,6 +237,24 @@ static class Out
                 Monitor.PulseAll(mu);
             }
         }
+    }
+
+    // `writef` (std.audio.13): 32-bit floats, rounded and clamped to the 16-bit stream.
+    public static void WriteF32(byte[] data)
+    {
+        int n = data.Length / 4;
+        byte[] s16 = new byte[n * 2];
+        for (int i = 0; i < n; i++)
+        {
+            float v = BitConverter.ToSingle(data, i * 4);
+            if (float.IsNaN(v)) v = 0;
+            if (v > 1) v = 1;
+            if (v < -1) v = -1;
+            short q = (short)Math.Round(v * 32767.0f);
+            s16[i * 2] = (byte)q;
+            s16[i * 2 + 1] = (byte)(q >> 8);
+        }
+        Write(s16);
     }
 
     public static void Pause()
@@ -248,6 +300,106 @@ static class Out
     }
 }
 
+// Streaming input (spec std.audio.15): a reader thread takes 32-bit float
+// packets from WASAPI's capture client (the engine converts to the asked rate
+// and channels) into a buffer that `Read` empties. At most a minute is kept.
+// With `--null` no device is opened and `Read` gives silence in real time.
+static class In
+{
+    static readonly object mu = new object();
+    static IAudioClient ac;
+    static IAudioCaptureClient cc;
+    static bool isNull, quit, open;
+    static int rate, ch;
+    static MemoryStream buf = new MemoryStream();
+    static DateTime last;
+    static Thread th;
+    static string failure;
+
+    public static bool Open { get { return open; } }
+
+    public static string Start(int r, int c, bool silent)
+    {
+        Close();
+        lock (mu) { isNull = silent; rate = r; ch = c; quit = false; failure = null; buf.SetLength(0); last = DateTime.UtcNow; }
+        if (!silent)
+        {
+            ac = Host.OpenClient(Com.EDataFlowCapture, r, c, true);
+            object o;
+            Host.Check(ac.GetService(ref Com.IID_CaptureClient, out o), "capture service");
+            cc = (IAudioCaptureClient)o;
+            Host.Check(ac.Start(), "start");
+            th = new Thread(Reader);
+            th.IsBackground = true;
+            th.Start();
+        }
+        open = true;
+        return "input " + r + " " + c + " 0 " + (silent ? "silent" : "");
+    }
+
+    static void Reader()
+    {
+        int block = ch * 4;
+        long cap = (long)rate * 60 * block;
+        while (true)
+        {
+            lock (mu) { if (quit) return; }
+            try
+            {
+                uint n;
+                Host.Check(cc.GetNextPacketSize(out n), "packet size");
+                if (n == 0) { Thread.Sleep(5); continue; }
+                IntPtr src; uint frames, flags; ulong dpos, qpc;
+                Host.Check(cc.GetBuffer(out src, out frames, out flags, out dpos, out qpc), "get buffer");
+                byte[] chunk = new byte[frames * block];
+                if ((flags & 2) == 0) Marshal.Copy(src, chunk, 0, chunk.Length); // 2 = silent
+                Host.Check(cc.ReleaseBuffer(frames), "release buffer");
+                lock (mu)
+                {
+                    if (buf.Length + chunk.Length > cap)
+                    {
+                        byte[] old = buf.ToArray();
+                        long keep = Math.Max(0, cap - chunk.Length);
+                        buf.SetLength(0);
+                        buf.Write(old, (int)(old.Length - Math.Min(keep, old.Length)), (int)Math.Min(keep, old.Length));
+                    }
+                    buf.Write(chunk, 0, chunk.Length);
+                }
+            }
+            catch (HostError e) { lock (mu) { failure = e.Message; } return; }
+        }
+    }
+
+    public static string Read()
+    {
+        lock (mu)
+        {
+            if (failure != null) return "error " + failure;
+            if (isNull)
+            {
+                DateTime now = DateTime.UtcNow;
+                long n = Math.Min((long)((now - last).TotalSeconds * rate), (long)rate * 60);
+                if (n > 0) { buf.SetLength(0); buf.Write(new byte[n * ch * 4], 0, (int)(n * ch * 4)); last = now; }
+            }
+            string head = "dataf " + rate + " " + ch;
+            if (buf.Length == 0) return head;
+            string b64 = Convert.ToBase64String(buf.ToArray());
+            buf.SetLength(0);
+            return head + " " + b64;
+        }
+    }
+
+    public static void Close()
+    {
+        if (!open) return;
+        lock (mu) { quit = true; }
+        if (th != null) { th.Join(); th = null; }
+        if (ac != null) { ac.Stop(); Marshal.ReleaseComObject(ac); ac = null; cc = null; }
+        lock (mu) { buf.SetLength(0); }
+        open = false;
+    }
+}
+
 static class Host
 {
     static TextWriter outp;
@@ -257,20 +409,22 @@ static class Host
     public static void Check(int hr, string what)
     {
         if (hr < 0)
-            throw new HostError(what + " failed (0x" + hr.ToString("X8") + ")" + (hr == unchecked((int)0x80070490) ? ": no device" : ""));
+            throw new HostError(what + " failed (0x" + hr.ToString("X8") + ")" + (hr == unchecked((int)0x80070490) ? ": no device" : ""), hr);
     }
 
-    // A WAVEFORMATEX for 16-bit PCM, in unmanaged memory (the caller frees it).
-    static IntPtr Format(int rate, int ch)
+    // A WAVEFORMATEX for 16-bit PCM, or 32-bit float with `f32`, in unmanaged
+    // memory (the caller frees it).
+    static IntPtr Format(int rate, int ch, bool f32)
     {
         IntPtr p = Marshal.AllocHGlobal(18);
-        int block = ch * 2;
-        Marshal.WriteInt16(p, 0, 1);                 // WAVE_FORMAT_PCM
+        int width = f32 ? 4 : 2;
+        int block = ch * width;
+        Marshal.WriteInt16(p, 0, (short)(f32 ? 3 : 1));  // WAVE_FORMAT_IEEE_FLOAT or WAVE_FORMAT_PCM
         Marshal.WriteInt16(p, 2, (short)ch);
         Marshal.WriteInt32(p, 4, rate);
         Marshal.WriteInt32(p, 8, rate * block);
         Marshal.WriteInt16(p, 12, (short)block);
-        Marshal.WriteInt16(p, 14, 16);
+        Marshal.WriteInt16(p, 14, (short)(width * 8));
         Marshal.WriteInt16(p, 16, 0);
         return p;
     }
@@ -278,13 +432,18 @@ static class Host
     // The default endpoint's audio client, started in shared mode with a one-second buffer.
     public static IAudioClient OpenClient(int flow, int rate, int ch)
     {
+        return OpenClient(flow, rate, ch, false);
+    }
+
+    public static IAudioClient OpenClient(int flow, int rate, int ch, bool f32)
+    {
         IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumeratorObject();
         IMMDevice dev;
         Check(en.GetDefaultAudioEndpoint(flow, Com.ERoleConsole, out dev), flow == Com.EDataFlowRender ? "no output device" : "no input device");
         object o;
         Check(dev.Activate(ref Com.IID_AudioClient, Com.CLSCTX_ALL, IntPtr.Zero, out o), "activate");
         IAudioClient ac = (IAudioClient)o;
-        IntPtr fmt = Format(rate, ch);
+        IntPtr fmt = Format(rate, ch, f32);
         try { Check(ac.Initialize(0, Com.FLAGS_CONVERT, 10000000L, 0, fmt, IntPtr.Zero), "initialize"); }
         finally { Marshal.FreeHGlobal(fmt); }
         return ac;
@@ -398,11 +557,21 @@ static class Host
                     Out.Write(p.Length > 1 ? Convert.FromBase64String(p[1]) : new byte[0]);
                     Reply(Out.Status());
                 }
+                else if (p.Length >= 1 && Out.Open && p[0] == "writef")
+                {
+                    Out.WriteF32(p.Length > 1 ? Convert.FromBase64String(p[1]) : new byte[0]);
+                    Reply(Out.Status());
+                }
+                else if (p.Length >= 3 && p[0] == "open_input")
+                    Reply(In.Start(Int(p[1], 48000), Math.Max(1, Int(p[2], 1)), silent));
+                else if (p.Length >= 1 && p[0] == "read" && In.Open) Reply(In.Read());
+                else if (p.Length >= 1 && p[0] == "close_input" && In.Open) { In.Close(); Reply("ok"); }
+                else if (p.Length >= 1 && (p[0] == "read" || p[0] == "close_input")) Reply("error no input open");
                 else if (p.Length >= 1 && Out.Open && p[0] == "clock") Reply(Out.Status());
                 else if (p.Length >= 1 && Out.Open && p[0] == "pause") { Out.Pause(); Reply(Out.Status()); }
                 else if (p.Length >= 1 && Out.Open && p[0] == "resume") { Out.Resume(); Reply(Out.Status()); }
                 else if (p.Length >= 1 && Out.Open && p[0] == "flush") { Out.Flush(); Reply(Out.Status()); }
-                else if (p.Length >= 1 && (p[0] == "close_stream" || p[0] == "write" || p[0] == "clock" || p[0] == "pause" || p[0] == "resume" || p[0] == "flush"))
+                else if (p.Length >= 1 && (p[0] == "close_stream" || p[0] == "write" || p[0] == "writef" || p[0] == "clock" || p[0] == "pause" || p[0] == "resume" || p[0] == "flush"))
                     Reply("error no stream open");
                 else
                     Reply("error unknown request");
@@ -412,6 +581,7 @@ static class Host
             catch (FormatException) { Reply("error bad audio data"); }
         }
         Out.Close();
+        In.Close();
         return 0;
     }
 }

@@ -1,0 +1,46 @@
+## std.audio.13-15 on the host's silent device: float writes keep the stream's
+## clock, the status carries `routes` (0 on the silent device), and a
+## continuous input gives float silence as fast as real time. With no audio host
+## built the case has nothing to check and passes.
+use std.audio
+use std.audio.device
+use std.time
+
+fn main() !
+    ok := run() else err
+        print(err.message)
+        return
+    print(ok)
+
+fn run() bool ! device.DeviceError
+    mut c := device.open_null() else err
+        if err.kind == NoHost
+            return true
+        return err
+    device.stream_open(mut c, 8000, 1)?
+    tone := audio.tone(440.0, 20, 8000, 0.25)
+    mut sent := 0
+    mut sane := true
+    for _ in 0..10
+        st := device.stream_write_f32(mut c, tone)?
+        sent += audio.frames(tone)
+        if st.played > sent or st.buffered != sent - st.played or st.routes != 0
+            sane = false
+    device.stream_close(mut c)?
+    info := device.input_open(mut c, 8000, 1)?
+    named := info.rate == 8000
+        and info.channels == 1
+        and not info.bluetooth
+        and info.name == "silent"
+    time.sleep_ms(250)
+    got := device.input_read(mut c)?
+    frames := audio.frames(got)
+    timely := frames >= 1600 and frames <= 8000 and audio.peak(got) == 0.0 and got.rate == 8000
+    again := device.input_read(mut c)?
+    drained := audio.frames(again) < 1600
+    device.input_close(mut c)?
+    _ := device.input_read(mut c) else err
+        device.close(move c)
+        return sane and named and timely and drained and err.kind == Device
+    device.close(move c)
+    false

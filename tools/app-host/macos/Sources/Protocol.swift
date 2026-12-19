@@ -210,7 +210,8 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 // std.app.18: a native menu at (x, y) of the canvas `id`.
                 let id = text(obj, "id"), x = num(obj, "x"), y = num(obj, "y")
                 let items = obj["items"] as? [String] ?? []
-                DispatchQueue.main.async { showPopup(id: id, x: x, y: y, items: items) }
+                let entries = obj["entries"] as? [[String: Any]] ?? []
+                DispatchQueue.main.async { showPopup(id: id, x: x, y: y, items: items, entries: entries) }
                 continue
             }
             if kind == "pick" {
@@ -373,19 +374,45 @@ enum Edge {
     }
 }
 
-/// std.app.18: shows `items` as a menu and answers with a `popup` event whose `text` is the
-/// chosen label, or empty if the menu was dismissed.
-func showPopup(id: String, x: Double, y: Double, items: [String]) {
+/// std.app.18: shows `items` (or `entries`, when there are any) as a menu and answers with a
+/// `popup` event whose `text` is the chosen label (an entry's `id`), or empty if dismissed.
+func showPopup(id: String, x: Double, y: Double, items: [String], entries: [[String: Any]]) {
     guard let view = CanvasView.registry[id] else {
         Outbox.shared.send("popup", ["id": id, "text": ""])
         return
     }
     let picker = MenuPicker()
     let menu = NSMenu()
-    for label in items {
-        let item = NSMenuItem(title: label, action: #selector(MenuPicker.pick(_:)), keyEquivalent: "")
-        item.target = picker
-        menu.addItem(item)
+    menu.autoenablesItems = false
+    if entries.isEmpty {
+        for label in items {
+            let item = NSMenuItem(title: label, action: #selector(MenuPicker.pick(_:)), keyEquivalent: "")
+            item.target = picker
+            item.representedObject = label
+            menu.addItem(item)
+        }
+    }
+    for e in entries {
+        let label = text(e, "label")
+        switch text(e, "kind") {
+        case "separator":
+            menu.addItem(NSMenuItem.separator())
+        case "heading":
+            if #available(macOS 14.0, *) {
+                menu.addItem(NSMenuItem.sectionHeader(title: label))
+            } else {
+                let h = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+                h.isEnabled = false
+                menu.addItem(h)
+            }
+        default:
+            let item = NSMenuItem(title: label, action: #selector(MenuPicker.pick(_:)), keyEquivalent: "")
+            item.target = picker
+            item.representedObject = text(e, "id")
+            item.state = flag(e, "checked") ? .on : .off
+            item.isEnabled = (e["enabled"] as? Bool) ?? true
+            menu.addItem(item)
+        }
     }
     menu.popUp(positioning: nil, at: NSPoint(x: x, y: y), in: view)
     Outbox.shared.send("popup", ["id": id, "text": picker.chosen])
@@ -393,7 +420,7 @@ func showPopup(id: String, x: Double, y: Double, items: [String]) {
 
 final class MenuPicker: NSObject {
     var chosen = ""
-    @objc func pick(_ sender: NSMenuItem) { chosen = sender.title }
+    @objc func pick(_ sender: NSMenuItem) { chosen = sender.representedObject as? String ?? sender.title }
 }
 
 /// std.app.22: shows an open panel for a folder or a file and answers with a `picked` event
