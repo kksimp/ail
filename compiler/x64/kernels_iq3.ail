@@ -78,8 +78,9 @@ fn iq1_gather(mut a Asm, qs Mem, qh Mem, sh int)
 ## on AMD's Zen 3.
 IQ1_SCALAR := true
 
-## `iq1_gather` without the gather: each group's index `qs[g] | ((qh >> s_g) & 7) << 8` made in rdx and its entry
-## loaded into its lane (`iq2_entry`); IQ1_M's shifted `qh` words in xmm6 as the gather form leaves them.
+## `iq1_gather` without the gather: each group's index `qs[g] | ((qh >> s_g) & 7) << 8`, made in rdx as
+## `qs[g] | (qh << (8 - s_g)) & 0x700`, and its entry loaded into its lane (`iq2_entry`). IQ1_M's delta bits are
+## `iq1m_delta`'s (xmm6 is not set).
 fn iq1_loads(mut a Asm, qs Mem, qh Mem, sh int)
     shifts := if sh == codegen.IQ1_TAB_SH then [0, 4, 8, 12] else [0, 3, 6, 9]
     a.movzx16_rm(R8, qh)
@@ -92,15 +93,23 @@ fn iq1_loads(mut a Asm, qs Mem, qh Mem, sh int)
             sym: qs.sym,
         ))
         a.mov_rr(RAX, R8)
-        iq3_bits(mut a, RAX, shifts[g], 7)
-        a.shift_ri("shl", RAX, 8)
+        up := 8 - shifts[g]
+        if up > 0
+            a.shift_ri("shl", RAX, up)
+        elif up < 0
+            a.shift_ri("shr", RAX, -up)
+        a.alu_ri("and", RAX, 1792)
         a.alu_rr("or", RDX, RAX)
         iq2_entry(mut a, 0, 1, g, at_index(F15, RDX, 8, codegen.IQ1_TAB_S))
     iq2_join(mut a, 0, 1)
-    if sh == codegen.IQ1_TAB_SH
-        a.vpbroadcastw_m(0, 6, qh)
-        a.vpslld_i(0, 6, 6, 8)
-        a.vpsrlvd_m(0, 6, 6, at(F15, sh))
+
+## IQ1_M's four groups' deltas into ymm2: bytes of 1 (the table's 32 after `IQ1_TAB_DBIT`), or of -1 where the group's delta bit of the `qh` word at
+## `qh` (bit `4 l + 3`) is set: the word broadcast, each qword's bit kept and compared into an all-ones qword.
+fn iq1m_delta(mut a Asm, qh Mem)
+    a.vpbroadcastw_m(1, 6, qh)
+    a.vpand_m(1, 6, 6, at(F15, codegen.IQ1_TAB_DBIT))
+    a.vint_rm(1, 2, 41, 2, 6, at(F15, codegen.IQ1_TAB_DBIT))
+    a.vint_rm(1, 1, 235, 2, 2, at(F15, codegen.IQ1_TAB_DBIT + 32))
 
 ## `(reg >> sh) & mask` in place.
 fn iq3_bits(mut a Asm, reg int, sh int, mask int)
@@ -157,12 +166,7 @@ fn iq3_block(mut a Asm, fmt int, ib int)
         a.imul_rri(RAX, RAX, 544)
     else
         iq1_gather(mut a, at(RSI, 4 * ib), at(RSI, 32 + 2 * ib), codegen.IQ1_TAB_SH)
-        # Each group's delta bit (bit 11 of xmm6) as a qword mask, or-ed with bytes of 1: 1, or -1 where set.
-        a.vpand_m(0, 6, 6, at(F15, codegen.IQ1_TAB_SH + 48))
-        a.vpcmpeqd_m(0, 6, 6, at(F15, codegen.IQ1_TAB_SH + 48))
-        a.vpmovsxdq_r(1, 2, 6)
-        a.vpbroadcastq_m(1, 5, at(F15, codegen.IQ1_TAB_DELTA))
-        a.vpor(1, 2, 2, 5)
+        iq1m_delta(mut a, at(RSI, 32 + 2 * ib))
         a.movzx16_rm(RAX, at(RSI, 48 + 2 * (ib / 2)))
         if ib % 2 == 1
             a.shift_ri("shr", RAX, 6)
