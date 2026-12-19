@@ -715,6 +715,12 @@ struct Slice
     p9 List[u8]
     ## Their SATDs: even modes in 0..8, odd modes in 8..16.
     c9 List[i32]
+    ## A macroblock's source and prediction by sample (vector) and block (lane), 16-bit.
+    sb List[u8]
+    qb List[u8]
+    ## Levels and residuals of `lane_fq` and `lane_dqi`.
+    lev List[i32]
+    res List[i32]
     dmv List[int]
 
 ## A reference picture: padded planes (stride w + 2 pad), half-sample planes, and its
@@ -840,6 +846,10 @@ fn new_slice(
         pb: [0.to_u8() for _ in 0..544],
         p9: [0.to_u8() for _ in 0..544],
         c9: [0.to_i32() for _ in 0..16],
+        sb: [0.to_u8() for _ in 0..544],
+        qb: [0.to_u8() for _ in 0..544],
+        lev: [0.to_i32() for _ in 0..256],
+        res: [0.to_i32() for _ in 0..256],
         dmv: [0 for _ in 0..18],
     )
 
@@ -2320,41 +2330,52 @@ fn Slice.code_inter(mut self, m int, mbx int, ly int)
     x0 := mbx * 16
     gy := (self.r0 + ly) * 16
     qp := self.qp
-    mut cbp := 0
+    # source and prediction by sample and block, for the vector transform
     for r in 0..16
         bx := r % 4
         by := r / 4
-        o := r * 16
         for y in 0..4
+            so := (gy + by * 4 + y) * w + x0 + bx * 4
+            po := (by * 4 + y) * 16 + bx * 4
             for x in 0..4
-                self.lv[o + y * 4 + x] = self.src_y[(gy + by * 4 + y) * w + x0 + bx * 4 + x].to_int() -
-                    self.pred[(by * 4 + y) * 16 + bx * 4 + x]
-        fdct4(mut self.lv, o)
-        n := quant4(mut self.lv, o, qp, false, 0)
+                k := ((y * 4 + x) * 16 + r) * 2
+                self.sb[k] = self.src_y[so + x]
+                self.qb[k] = self.pred[po + x].to_u8()
+    q6 := (qp % 6) * 3
+    mf := [QUANT_MF[q6 + POS_CLASS[i]] for i in 0..16]
+    k := qp / 6
+    dq := [DEQ_V[q6 + POS_CLASS[i]] << k for i in 0..16]
+    lane_fq(self.sb, self.qb, mf, (1 << (15 + k)) / 6, mut self.lev)
+    mut cbp := 0
+    for r in 0..16
+        mut n := 0
+        for i in 0..16
+            at := (i * 2 + r % 2) * 8 + r / 2
+            w15 := self.lev[at].to_int()
+            v := if w15 < 0 then 0 - ((0 - w15) >> k) else w15 >> k
+            self.lev[at] = v.to_i32()
+            self.lv[r * 16 + i] = v
+            if v != 0
+                n += 1
         self.nz[m * 16 + r] = if n > 0 then 1 else 0
         if n > 0
-            cbp = cbp | (1 << ((by / 2) * 2 + bx / 2))
+            cbp = cbp | (1 << ((r / 4 / 2) * 2 + (r % 4) / 2))
     self.cbp[m] = cbp
     for r in 0..16
         bx := r % 4
         by := r / 4
-        coded := ((cbp >> ((by / 2) * 2 + bx / 2)) & 1) != 0
-        if not coded
+        if ((cbp >> ((by / 2) * 2 + bx / 2)) & 1) == 0
             self.nz[m * 16 + r] = 0
-        if self.nz[m * 16 + r] == 0
-            # no levels: the residual is zero, the reconstruction is the prediction
-            for y in 0..4
-                for x in 0..4
-                    self.rec_y[(ly * 16 + by * 4 + y) * w + x0 + bx * 4 + x] = self.pred[(by * 4 + y) * 16 + bx * 4 + x].to_u8()
-            continue
-        o := r * 16
-        for i in 0..16
-            self.blk[i] = self.lv[o + i]
-        dequant4(mut self.blk, 0, qp, 0)
-        idct4(mut self.blk, 0)
+            for i in 0..16
+                self.lev[(i * 2 + r % 2) * 8 + r / 2] = 0.to_i32()
+    lane_dqi(self.lev, dq, mut self.res)
+    for r in 0..16
+        bx := r % 4
+        by := r / 4
         for y in 0..4
             for x in 0..4
-                v := self.pred[(by * 4 + y) * 16 + bx * 4 + x] + self.blk[y * 4 + x]
+                v := self.pred[(by * 4 + y) * 16 + bx * 4 + x]
+                    + self.res[((y * 4 + x) * 2 + r % 2) * 8 + r / 2].to_int()
                 self.rec_y[(ly * 16 + by * 4 + y) * w + x0 + bx * 4 + x] = v.max(0).min(255).to_u8()
     self.code_chroma(m, mbx, ly, false)
 
@@ -3424,6 +3445,588 @@ fn satd9(src List[int], p9 List[u8], mut out List[i32])
         .wrapping_add(c3.madd_i16(odds))
     e.wrapping_add(one).shr(1).store_i32(mut out, 0)
     o.wrapping_add(one).shr(1).store_i32(mut out, 8)
+
+## The forward 4x4 transform and quantisation (inter rounding) of a macroblock's 16 luma blocks
+## on std.lane vectors: lane b is block b, vector p is sample p of every block (source in `sb`,
+## prediction in `qb`, 16-bit lanes). The same arithmetic as fdct4 and quant4. Writes the levels
+## of block b, sample p, to `lev[(p * 2 + b % 2) * 8 + b / 2]`, still to be shifted right by
+## `qp / 6` (lane shifts take constant counts; floor of a floor is the same floor).
+fn lane_fq(sb List[u8], qb List[u8], mf List[int], f int, mut lev List[i32])
+    r0 := lane.I16x16.load_u8(sb, 0).wrapping_sub(lane.I16x16.load_u8(qb, 0))
+    r1 := lane.I16x16.load_u8(sb, 32).wrapping_sub(lane.I16x16.load_u8(qb, 32))
+    r2 := lane.I16x16.load_u8(sb, 64).wrapping_sub(lane.I16x16.load_u8(qb, 64))
+    r3 := lane.I16x16.load_u8(sb, 96).wrapping_sub(lane.I16x16.load_u8(qb, 96))
+    r4 := lane.I16x16.load_u8(sb, 128).wrapping_sub(lane.I16x16.load_u8(qb, 128))
+    r5 := lane.I16x16.load_u8(sb, 160).wrapping_sub(lane.I16x16.load_u8(qb, 160))
+    r6 := lane.I16x16.load_u8(sb, 192).wrapping_sub(lane.I16x16.load_u8(qb, 192))
+    r7 := lane.I16x16.load_u8(sb, 224).wrapping_sub(lane.I16x16.load_u8(qb, 224))
+    r8 := lane.I16x16.load_u8(sb, 256).wrapping_sub(lane.I16x16.load_u8(qb, 256))
+    r9 := lane.I16x16.load_u8(sb, 288).wrapping_sub(lane.I16x16.load_u8(qb, 288))
+    r10 := lane.I16x16.load_u8(sb, 320).wrapping_sub(lane.I16x16.load_u8(qb, 320))
+    r11 := lane.I16x16.load_u8(sb, 352).wrapping_sub(lane.I16x16.load_u8(qb, 352))
+    r12 := lane.I16x16.load_u8(sb, 384).wrapping_sub(lane.I16x16.load_u8(qb, 384))
+    r13 := lane.I16x16.load_u8(sb, 416).wrapping_sub(lane.I16x16.load_u8(qb, 416))
+    r14 := lane.I16x16.load_u8(sb, 448).wrapping_sub(lane.I16x16.load_u8(qb, 448))
+    r15 := lane.I16x16.load_u8(sb, 480).wrapping_sub(lane.I16x16.load_u8(qb, 480))
+    s03_0 := r0.wrapping_add(r3)
+    d03_0 := r0.wrapping_sub(r3)
+    s12_0 := r1.wrapping_add(r2)
+    d12_0 := r1.wrapping_sub(r2)
+    t0 := s03_0.wrapping_add(s12_0)
+    t1 := d03_0.shl(1).wrapping_add(d12_0)
+    t2 := s03_0.wrapping_sub(s12_0)
+    t3 := d03_0.wrapping_sub(d12_0.shl(1))
+    s03_1 := r4.wrapping_add(r7)
+    d03_1 := r4.wrapping_sub(r7)
+    s12_1 := r5.wrapping_add(r6)
+    d12_1 := r5.wrapping_sub(r6)
+    t4 := s03_1.wrapping_add(s12_1)
+    t5 := d03_1.shl(1).wrapping_add(d12_1)
+    t6 := s03_1.wrapping_sub(s12_1)
+    t7 := d03_1.wrapping_sub(d12_1.shl(1))
+    s03_2 := r8.wrapping_add(r11)
+    d03_2 := r8.wrapping_sub(r11)
+    s12_2 := r9.wrapping_add(r10)
+    d12_2 := r9.wrapping_sub(r10)
+    t8 := s03_2.wrapping_add(s12_2)
+    t9 := d03_2.shl(1).wrapping_add(d12_2)
+    t10 := s03_2.wrapping_sub(s12_2)
+    t11 := d03_2.wrapping_sub(d12_2.shl(1))
+    s03_3 := r12.wrapping_add(r15)
+    d03_3 := r12.wrapping_sub(r15)
+    s12_3 := r13.wrapping_add(r14)
+    d12_3 := r13.wrapping_sub(r14)
+    t12 := s03_3.wrapping_add(s12_3)
+    t13 := d03_3.shl(1).wrapping_add(d12_3)
+    t14 := s03_3.wrapping_sub(s12_3)
+    t15 := d03_3.wrapping_sub(d12_3.shl(1))
+    u03_0 := t0.wrapping_add(t12)
+    e03_0 := t0.wrapping_sub(t12)
+    u12_0 := t4.wrapping_add(t8)
+    e12_0 := t4.wrapping_sub(t8)
+    c0 := u03_0.wrapping_add(u12_0)
+    c4 := e03_0.shl(1).wrapping_add(e12_0)
+    c8 := u03_0.wrapping_sub(u12_0)
+    c12 := e03_0.wrapping_sub(e12_0.shl(1))
+    u03_1 := t1.wrapping_add(t13)
+    e03_1 := t1.wrapping_sub(t13)
+    u12_1 := t5.wrapping_add(t9)
+    e12_1 := t5.wrapping_sub(t9)
+    c1 := u03_1.wrapping_add(u12_1)
+    c5 := e03_1.shl(1).wrapping_add(e12_1)
+    c9 := u03_1.wrapping_sub(u12_1)
+    c13 := e03_1.wrapping_sub(e12_1.shl(1))
+    u03_2 := t2.wrapping_add(t14)
+    e03_2 := t2.wrapping_sub(t14)
+    u12_2 := t6.wrapping_add(t10)
+    e12_2 := t6.wrapping_sub(t10)
+    c2 := u03_2.wrapping_add(u12_2)
+    c6 := e03_2.shl(1).wrapping_add(e12_2)
+    c10 := u03_2.wrapping_sub(u12_2)
+    c14 := e03_2.wrapping_sub(e12_2.shl(1))
+    u03_3 := t3.wrapping_add(t15)
+    e03_3 := t3.wrapping_sub(t15)
+    u12_3 := t7.wrapping_add(t11)
+    e12_3 := t7.wrapping_sub(t11)
+    c3 := u03_3.wrapping_add(u12_3)
+    c7 := e03_3.shl(1).wrapping_add(e12_3)
+    c11 := u03_3.wrapping_sub(u12_3)
+    c15 := e03_3.wrapping_sub(e12_3.shl(1))
+    evens := lane.I16x16.from_words(4294967297, 4294967297, 4294967297, 4294967297)
+    odds := lane.I16x16.from_words(
+        281474976776192,
+        281474976776192,
+        281474976776192,
+        281474976776192,
+    )
+    fv := lane.I32x8.splat(f)
+    one := lane.I16x16.splat(1)
+    m0 := mf[0]
+    a0 := c0.abs()
+    g0 := c0.shr(15).shl(1).wrapping_add(one)
+    a0
+        .madd_i16(lane.I16x16.from_words(
+            m0 + (m0 << 32),
+            m0 + (m0 << 32),
+            m0 + (m0 << 32),
+            m0 + (m0 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g0.madd_i16(evens))
+        .store_i32(mut lev, 0)
+    a0
+        .madd_i16(lane.I16x16.from_words(
+            (m0 << 16) + (m0 << 48),
+            (m0 << 16) + (m0 << 48),
+            (m0 << 16) + (m0 << 48),
+            (m0 << 16) + (m0 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g0.madd_i16(odds))
+        .store_i32(mut lev, 8)
+    m1 := mf[1]
+    a1 := c1.abs()
+    g1 := c1.shr(15).shl(1).wrapping_add(one)
+    a1
+        .madd_i16(lane.I16x16.from_words(
+            m1 + (m1 << 32),
+            m1 + (m1 << 32),
+            m1 + (m1 << 32),
+            m1 + (m1 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g1.madd_i16(evens))
+        .store_i32(mut lev, 16)
+    a1
+        .madd_i16(lane.I16x16.from_words(
+            (m1 << 16) + (m1 << 48),
+            (m1 << 16) + (m1 << 48),
+            (m1 << 16) + (m1 << 48),
+            (m1 << 16) + (m1 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g1.madd_i16(odds))
+        .store_i32(mut lev, 24)
+    m2 := mf[2]
+    a2 := c2.abs()
+    g2 := c2.shr(15).shl(1).wrapping_add(one)
+    a2
+        .madd_i16(lane.I16x16.from_words(
+            m2 + (m2 << 32),
+            m2 + (m2 << 32),
+            m2 + (m2 << 32),
+            m2 + (m2 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g2.madd_i16(evens))
+        .store_i32(mut lev, 32)
+    a2
+        .madd_i16(lane.I16x16.from_words(
+            (m2 << 16) + (m2 << 48),
+            (m2 << 16) + (m2 << 48),
+            (m2 << 16) + (m2 << 48),
+            (m2 << 16) + (m2 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g2.madd_i16(odds))
+        .store_i32(mut lev, 40)
+    m3 := mf[3]
+    a3 := c3.abs()
+    g3 := c3.shr(15).shl(1).wrapping_add(one)
+    a3
+        .madd_i16(lane.I16x16.from_words(
+            m3 + (m3 << 32),
+            m3 + (m3 << 32),
+            m3 + (m3 << 32),
+            m3 + (m3 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g3.madd_i16(evens))
+        .store_i32(mut lev, 48)
+    a3
+        .madd_i16(lane.I16x16.from_words(
+            (m3 << 16) + (m3 << 48),
+            (m3 << 16) + (m3 << 48),
+            (m3 << 16) + (m3 << 48),
+            (m3 << 16) + (m3 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g3.madd_i16(odds))
+        .store_i32(mut lev, 56)
+    m4 := mf[4]
+    a4 := c4.abs()
+    g4 := c4.shr(15).shl(1).wrapping_add(one)
+    a4
+        .madd_i16(lane.I16x16.from_words(
+            m4 + (m4 << 32),
+            m4 + (m4 << 32),
+            m4 + (m4 << 32),
+            m4 + (m4 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g4.madd_i16(evens))
+        .store_i32(mut lev, 64)
+    a4
+        .madd_i16(lane.I16x16.from_words(
+            (m4 << 16) + (m4 << 48),
+            (m4 << 16) + (m4 << 48),
+            (m4 << 16) + (m4 << 48),
+            (m4 << 16) + (m4 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g4.madd_i16(odds))
+        .store_i32(mut lev, 72)
+    m5 := mf[5]
+    a5 := c5.abs()
+    g5 := c5.shr(15).shl(1).wrapping_add(one)
+    a5
+        .madd_i16(lane.I16x16.from_words(
+            m5 + (m5 << 32),
+            m5 + (m5 << 32),
+            m5 + (m5 << 32),
+            m5 + (m5 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g5.madd_i16(evens))
+        .store_i32(mut lev, 80)
+    a5
+        .madd_i16(lane.I16x16.from_words(
+            (m5 << 16) + (m5 << 48),
+            (m5 << 16) + (m5 << 48),
+            (m5 << 16) + (m5 << 48),
+            (m5 << 16) + (m5 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g5.madd_i16(odds))
+        .store_i32(mut lev, 88)
+    m6 := mf[6]
+    a6 := c6.abs()
+    g6 := c6.shr(15).shl(1).wrapping_add(one)
+    a6
+        .madd_i16(lane.I16x16.from_words(
+            m6 + (m6 << 32),
+            m6 + (m6 << 32),
+            m6 + (m6 << 32),
+            m6 + (m6 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g6.madd_i16(evens))
+        .store_i32(mut lev, 96)
+    a6
+        .madd_i16(lane.I16x16.from_words(
+            (m6 << 16) + (m6 << 48),
+            (m6 << 16) + (m6 << 48),
+            (m6 << 16) + (m6 << 48),
+            (m6 << 16) + (m6 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g6.madd_i16(odds))
+        .store_i32(mut lev, 104)
+    m7 := mf[7]
+    a7 := c7.abs()
+    g7 := c7.shr(15).shl(1).wrapping_add(one)
+    a7
+        .madd_i16(lane.I16x16.from_words(
+            m7 + (m7 << 32),
+            m7 + (m7 << 32),
+            m7 + (m7 << 32),
+            m7 + (m7 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g7.madd_i16(evens))
+        .store_i32(mut lev, 112)
+    a7
+        .madd_i16(lane.I16x16.from_words(
+            (m7 << 16) + (m7 << 48),
+            (m7 << 16) + (m7 << 48),
+            (m7 << 16) + (m7 << 48),
+            (m7 << 16) + (m7 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g7.madd_i16(odds))
+        .store_i32(mut lev, 120)
+    m8 := mf[8]
+    a8 := c8.abs()
+    g8 := c8.shr(15).shl(1).wrapping_add(one)
+    a8
+        .madd_i16(lane.I16x16.from_words(
+            m8 + (m8 << 32),
+            m8 + (m8 << 32),
+            m8 + (m8 << 32),
+            m8 + (m8 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g8.madd_i16(evens))
+        .store_i32(mut lev, 128)
+    a8
+        .madd_i16(lane.I16x16.from_words(
+            (m8 << 16) + (m8 << 48),
+            (m8 << 16) + (m8 << 48),
+            (m8 << 16) + (m8 << 48),
+            (m8 << 16) + (m8 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g8.madd_i16(odds))
+        .store_i32(mut lev, 136)
+    m9 := mf[9]
+    a9 := c9.abs()
+    g9 := c9.shr(15).shl(1).wrapping_add(one)
+    a9
+        .madd_i16(lane.I16x16.from_words(
+            m9 + (m9 << 32),
+            m9 + (m9 << 32),
+            m9 + (m9 << 32),
+            m9 + (m9 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g9.madd_i16(evens))
+        .store_i32(mut lev, 144)
+    a9
+        .madd_i16(lane.I16x16.from_words(
+            (m9 << 16) + (m9 << 48),
+            (m9 << 16) + (m9 << 48),
+            (m9 << 16) + (m9 << 48),
+            (m9 << 16) + (m9 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g9.madd_i16(odds))
+        .store_i32(mut lev, 152)
+    m10 := mf[10]
+    a10 := c10.abs()
+    g10 := c10.shr(15).shl(1).wrapping_add(one)
+    a10
+        .madd_i16(lane.I16x16.from_words(
+            m10 + (m10 << 32),
+            m10 + (m10 << 32),
+            m10 + (m10 << 32),
+            m10 + (m10 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g10.madd_i16(evens))
+        .store_i32(mut lev, 160)
+    a10
+        .madd_i16(lane.I16x16.from_words(
+            (m10 << 16) + (m10 << 48),
+            (m10 << 16) + (m10 << 48),
+            (m10 << 16) + (m10 << 48),
+            (m10 << 16) + (m10 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g10.madd_i16(odds))
+        .store_i32(mut lev, 168)
+    m11 := mf[11]
+    a11 := c11.abs()
+    g11 := c11.shr(15).shl(1).wrapping_add(one)
+    a11
+        .madd_i16(lane.I16x16.from_words(
+            m11 + (m11 << 32),
+            m11 + (m11 << 32),
+            m11 + (m11 << 32),
+            m11 + (m11 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g11.madd_i16(evens))
+        .store_i32(mut lev, 176)
+    a11
+        .madd_i16(lane.I16x16.from_words(
+            (m11 << 16) + (m11 << 48),
+            (m11 << 16) + (m11 << 48),
+            (m11 << 16) + (m11 << 48),
+            (m11 << 16) + (m11 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g11.madd_i16(odds))
+        .store_i32(mut lev, 184)
+    m12 := mf[12]
+    a12 := c12.abs()
+    g12 := c12.shr(15).shl(1).wrapping_add(one)
+    a12
+        .madd_i16(lane.I16x16.from_words(
+            m12 + (m12 << 32),
+            m12 + (m12 << 32),
+            m12 + (m12 << 32),
+            m12 + (m12 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g12.madd_i16(evens))
+        .store_i32(mut lev, 192)
+    a12
+        .madd_i16(lane.I16x16.from_words(
+            (m12 << 16) + (m12 << 48),
+            (m12 << 16) + (m12 << 48),
+            (m12 << 16) + (m12 << 48),
+            (m12 << 16) + (m12 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g12.madd_i16(odds))
+        .store_i32(mut lev, 200)
+    m13 := mf[13]
+    a13 := c13.abs()
+    g13 := c13.shr(15).shl(1).wrapping_add(one)
+    a13
+        .madd_i16(lane.I16x16.from_words(
+            m13 + (m13 << 32),
+            m13 + (m13 << 32),
+            m13 + (m13 << 32),
+            m13 + (m13 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g13.madd_i16(evens))
+        .store_i32(mut lev, 208)
+    a13
+        .madd_i16(lane.I16x16.from_words(
+            (m13 << 16) + (m13 << 48),
+            (m13 << 16) + (m13 << 48),
+            (m13 << 16) + (m13 << 48),
+            (m13 << 16) + (m13 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g13.madd_i16(odds))
+        .store_i32(mut lev, 216)
+    m14 := mf[14]
+    a14 := c14.abs()
+    g14 := c14.shr(15).shl(1).wrapping_add(one)
+    a14
+        .madd_i16(lane.I16x16.from_words(
+            m14 + (m14 << 32),
+            m14 + (m14 << 32),
+            m14 + (m14 << 32),
+            m14 + (m14 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g14.madd_i16(evens))
+        .store_i32(mut lev, 224)
+    a14
+        .madd_i16(lane.I16x16.from_words(
+            (m14 << 16) + (m14 << 48),
+            (m14 << 16) + (m14 << 48),
+            (m14 << 16) + (m14 << 48),
+            (m14 << 16) + (m14 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g14.madd_i16(odds))
+        .store_i32(mut lev, 232)
+    m15 := mf[15]
+    a15 := c15.abs()
+    g15 := c15.shr(15).shl(1).wrapping_add(one)
+    a15
+        .madd_i16(lane.I16x16.from_words(
+            m15 + (m15 << 32),
+            m15 + (m15 << 32),
+            m15 + (m15 << 32),
+            m15 + (m15 << 32),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g15.madd_i16(evens))
+        .store_i32(mut lev, 240)
+    a15
+        .madd_i16(lane.I16x16.from_words(
+            (m15 << 16) + (m15 << 48),
+            (m15 << 16) + (m15 << 48),
+            (m15 << 16) + (m15 << 48),
+            (m15 << 16) + (m15 << 48),
+        ))
+        .wrapping_add(fv)
+        .shr(15)
+        .wrapping_mul(g15.madd_i16(odds))
+        .store_i32(mut lev, 248)
+
+## Dequantisation and the inverse 4x4 transform of `lane_fq`'s levels, the same arithmetic as
+## dequant4 and idct4: writes the residual in the same layout.
+fn lane_dqi(lev List[i32], dq List[int], mut res List[i32])
+    for pt in 0..2
+        b0 := lane.I32x8.load_i32(lev, 0 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[0]))
+        b1 := lane.I32x8.load_i32(lev, 16 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[1]))
+        b2 := lane.I32x8.load_i32(lev, 32 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[2]))
+        b3 := lane.I32x8.load_i32(lev, 48 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[3]))
+        b4 := lane.I32x8.load_i32(lev, 64 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[4]))
+        b5 := lane.I32x8.load_i32(lev, 80 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[5]))
+        b6 := lane.I32x8.load_i32(lev, 96 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[6]))
+        b7 := lane.I32x8.load_i32(lev, 112 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[7]))
+        b8 := lane.I32x8.load_i32(lev, 128 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[8]))
+        b9 := lane.I32x8.load_i32(lev, 144 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[9]))
+        b10 := lane.I32x8.load_i32(lev, 160 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[10]))
+        b11 := lane.I32x8.load_i32(lev, 176 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[11]))
+        b12 := lane.I32x8.load_i32(lev, 192 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[12]))
+        b13 := lane.I32x8.load_i32(lev, 208 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[13]))
+        b14 := lane.I32x8.load_i32(lev, 224 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[14]))
+        b15 := lane.I32x8.load_i32(lev, 240 + pt * 8).wrapping_mul(lane.I32x8.splat(dq[15]))
+        e0 := b0.wrapping_add(b2)
+        f0 := b0.wrapping_sub(b2)
+        g0 := b1.shr(1).wrapping_sub(b3)
+        h0 := b1.wrapping_add(b3.shr(1))
+        t0 := e0.wrapping_add(h0)
+        t1 := f0.wrapping_add(g0)
+        t2 := f0.wrapping_sub(g0)
+        t3 := e0.wrapping_sub(h0)
+        e1 := b4.wrapping_add(b6)
+        f1 := b4.wrapping_sub(b6)
+        g1 := b5.shr(1).wrapping_sub(b7)
+        h1 := b5.wrapping_add(b7.shr(1))
+        t4 := e1.wrapping_add(h1)
+        t5 := f1.wrapping_add(g1)
+        t6 := f1.wrapping_sub(g1)
+        t7 := e1.wrapping_sub(h1)
+        e2 := b8.wrapping_add(b10)
+        f2 := b8.wrapping_sub(b10)
+        g2 := b9.shr(1).wrapping_sub(b11)
+        h2 := b9.wrapping_add(b11.shr(1))
+        t8 := e2.wrapping_add(h2)
+        t9 := f2.wrapping_add(g2)
+        t10 := f2.wrapping_sub(g2)
+        t11 := e2.wrapping_sub(h2)
+        e3 := b12.wrapping_add(b14)
+        f3 := b12.wrapping_sub(b14)
+        g3 := b13.shr(1).wrapping_sub(b15)
+        h3 := b13.wrapping_add(b15.shr(1))
+        t12 := e3.wrapping_add(h3)
+        t13 := f3.wrapping_add(g3)
+        t14 := f3.wrapping_sub(g3)
+        t15 := e3.wrapping_sub(h3)
+        half := lane.I32x8.splat(32)
+        ee0 := t0.wrapping_add(t8)
+        ff0 := t0.wrapping_sub(t8)
+        gg0 := t4.shr(1).wrapping_sub(t12)
+        hh0 := t4.wrapping_add(t12.shr(1))
+        ee0.wrapping_add(hh0).wrapping_add(half).shr(6).store_i32(mut res, 0 + pt * 8)
+        ff0.wrapping_add(gg0).wrapping_add(half).shr(6).store_i32(mut res, 64 + pt * 8)
+        ff0.wrapping_sub(gg0).wrapping_add(half).shr(6).store_i32(mut res, 128 + pt * 8)
+        ee0.wrapping_sub(hh0).wrapping_add(half).shr(6).store_i32(mut res, 192 + pt * 8)
+        ee1 := t1.wrapping_add(t9)
+        ff1 := t1.wrapping_sub(t9)
+        gg1 := t5.shr(1).wrapping_sub(t13)
+        hh1 := t5.wrapping_add(t13.shr(1))
+        ee1.wrapping_add(hh1).wrapping_add(half).shr(6).store_i32(mut res, 16 + pt * 8)
+        ff1.wrapping_add(gg1).wrapping_add(half).shr(6).store_i32(mut res, 80 + pt * 8)
+        ff1.wrapping_sub(gg1).wrapping_add(half).shr(6).store_i32(mut res, 144 + pt * 8)
+        ee1.wrapping_sub(hh1).wrapping_add(half).shr(6).store_i32(mut res, 208 + pt * 8)
+        ee2 := t2.wrapping_add(t10)
+        ff2 := t2.wrapping_sub(t10)
+        gg2 := t6.shr(1).wrapping_sub(t14)
+        hh2 := t6.wrapping_add(t14.shr(1))
+        ee2.wrapping_add(hh2).wrapping_add(half).shr(6).store_i32(mut res, 32 + pt * 8)
+        ff2.wrapping_add(gg2).wrapping_add(half).shr(6).store_i32(mut res, 96 + pt * 8)
+        ff2.wrapping_sub(gg2).wrapping_add(half).shr(6).store_i32(mut res, 160 + pt * 8)
+        ee2.wrapping_sub(hh2).wrapping_add(half).shr(6).store_i32(mut res, 224 + pt * 8)
+        ee3 := t3.wrapping_add(t11)
+        ff3 := t3.wrapping_sub(t11)
+        gg3 := t7.shr(1).wrapping_sub(t15)
+        hh3 := t7.wrapping_add(t15.shr(1))
+        ee3.wrapping_add(hh3).wrapping_add(half).shr(6).store_i32(mut res, 48 + pt * 8)
+        ff3.wrapping_add(gg3).wrapping_add(half).shr(6).store_i32(mut res, 112 + pt * 8)
+        ff3.wrapping_sub(gg3).wrapping_add(half).shr(6).store_i32(mut res, 176 + pt * 8)
+        ee3.wrapping_sub(hh3).wrapping_add(half).shr(6).store_i32(mut res, 240 + pt * 8)
 
 ## SATD of a 4x4 difference block (sum of absolute Hadamard coefficients, halved).
 fn satd4(d List[int], o int) int
