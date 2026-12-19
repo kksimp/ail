@@ -812,8 +812,6 @@ fn Session.handle(mut self, f Frame) ! H2Error
 
 # ---- requests and responses ----
 
-## The request pseudo-header fields (RFC 9113 8.3.1).
-PSEUDO := [":method", ":scheme", ":path", ":authority"]
 ## Connection-specific fields, which HTTP/2 forbids (RFC 9113 8.2.2).
 HOP := ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"]
 
@@ -822,26 +820,43 @@ HOP := ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "up
 ## has `:authority` too (RFC 8441 4, std.net.http2.17).
 fn malformed(fields List[Field], ext bool) bool
     mut regular := false
-    mut seen := Set[str]()
+    # The pseudo-header fields seen, one bit each (`pseudo_bit`): no set per request.
+    mut seen := 0
     mut method := ""
     for f in fields
         if f.name == "" or f.name != f.name.to_lower()
             return true
         if f.name.starts_with(":")
-            if regular or seen.contains(f.name)
+            mut bit := pseudo_bit(f.name)
+            if bit == 16 and not ext
+                bit = 0
+            if regular or bit == 0 or seen.bit_and(bit) != 0
                 return true
-            if not PSEUDO.contains(f.name) and not (ext and f.name == ":protocol")
-                return true
-            if f.name == ":method"
+            if bit == 1
                 method = f.value
-            seen.add(f.name)
+            seen = seen.bit_or(bit)
         else
             regular = true
             if HOP.contains(f.name) or (f.name == "te" and f.value != "trailers")
                 return true
-    if seen.contains(":protocol") and (method != "CONNECT" or not seen.contains(":authority"))
+    if seen.bit_and(16) != 0 and (method != "CONNECT" or seen.bit_and(8) == 0)
         return true
-    not seen.contains(":method") or not seen.contains(":scheme") or not seen.contains(":path")
+    seen.bit_and(7) != 7
+
+## The bit of a request pseudo-header field in `malformed`'s mask: `:method` 1,
+## `:scheme` 2, `:path` 4, `:authority` 8, `:protocol` 16; 0 for any other name.
+fn pseudo_bit(name str) int
+    if name == ":method"
+        return 1
+    if name == ":scheme"
+        return 2
+    if name == ":path"
+        return 4
+    if name == ":authority"
+        return 8
+    if name == ":protocol"
+        return 16
+    0
 
 fn hex_val(c int) int
     if c >= 48 and c <= 57
