@@ -905,8 +905,8 @@ precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/ca
 float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps and batches of 2, 4 and 8
 with steps.
 `quant.gemm_k_pipeline(dev, fmt, bt, halfw)` and `quant.gemm_k_job(p, w, x, bias, out, rows, cols, ntok, hasb, bt, ostride,
-obase, offs)` are the same product of a GGUF K-quant matrix in the file's blocks (`fmt` 4 Q4_K, 6 Q6_K, `cols` a multiple of
-256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
+obase, offs)` are the same product of a GGUF K-quant or Q8_0 matrix in the file's blocks (`fmt` 4 Q4_K, 6 Q6_K, 8 Q8_0, `cols` a
+multiple of 256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
 matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one), except
 with `AIL_GPU_KQ_SMALL` N a batch of up to N tokens (at most 8; 0, the default, never), which takes the decode step's
 K-quant product with `f32` activations once a token, the bias added as its residual (kksimp/ail#2508).

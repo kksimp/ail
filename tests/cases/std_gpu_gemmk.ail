@@ -1,4 +1,4 @@
-## std.gpu.55: the float batched product of a GGUF Q4_K or Q6_K matrix (`quant.gemm_k_pipeline`, `quant.gemm_k_job`) against the
+## std.gpu.55: the float batched product of a GGUF Q4_K, Q6_K or Q8_0 matrix (`quant.gemm_k_pipeline`, `quant.gemm_k_job`) against the
 ## product of the dequantised weights computed here, for tiles of 8, 16 and 32 tokens, partial tiles of rows and tokens, a bias
 ## and both weight precisions. Weights and activations are exact in half precision and every sum is exact in f32, so the
 ## SIMD-group products, their shuffles and the tensor cores of CUDA (std.gpu.61, `AIL_GPU_CUDA_MMA`) all give the same numbers;
@@ -67,6 +67,20 @@ fn q6_k(rows int, cols int)(bytes, List[float])
                     / 128.0
     (bytes.from_list(b), w)
 
+## A Q8_0 matrix: d 1/64 (0x2400) and weights in -127 .. 127, so every weight is a multiple of 1/64 below 2 in magnitude.
+fn q8_0(rows int, cols int)(bytes, List[float])
+    mut b := List[u8]()
+    mut w := [0.0 for _ in 0..rows * cols]
+    for r in 0..rows
+        for blk in 0..cols / 32
+            b.push(0x00.to_u8())
+            b.push(0x24.to_u8())
+            for i in 0..32
+                q := (r * 19 + blk * 7 + i * 31 + 5) % 255 - 127
+                b.push((if q < 0 then q + 256 else q).to_u8())
+                w[r * cols + blk * 32 + i] = q.to_float() / 64.0
+    (bytes.from_list(b), w)
+
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu gemmk ok")
@@ -84,8 +98,8 @@ fn main() ! gpu.GpuError
         x.write_f32(xs)
         bias := dev.buffer(4 * rows)?
         bias.write_f32(bv)
-        for fmt in [4, 6]
-            m := if fmt == 4 then q4_k(rows, cols) else q6_k(rows, cols)
+        for fmt in [4, 6, 8]
+            m := if fmt == 4 then q4_k(rows, cols) else if fmt == 6 then q6_k(rows, cols) else q8_0(rows, cols)
             w := dev.upload(m.0)?
             mut want := List[float]()
             mut mag := List[float]()
@@ -122,6 +136,6 @@ fn main() ! gpu.GpuError
                     for i in 0..ntok * rows
                         assert(
                             (got[i] - want[i]).abs() <= 0.001 * mag[i] + 0.000001,
-                            "std.gpu.55: Q{fmt}_K shape {shape} tile {bt} halfw {halfw} element {i}: {got[i]}, want {want[i]}",
+                            "std.gpu.55: format {fmt} shape {shape} tile {bt} halfw {halfw} element {i}: {got[i]}, want {want[i]}",
                         )
     print("gpu gemmk ok")
