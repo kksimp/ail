@@ -1395,24 +1395,37 @@ fn Slice.code_chroma(mut self, m int, mbx int, ly int, intra bool)
     bits := 15 + qpc / 6
     f := if intra then (1 << bits) / 3 else (1 << bits) / 6
     mf := QUANT_MF[(qpc % 6) * 3]
-    mut anydc := 0
-    mut anyac := 0
+    # the 8 blocks (Cb then Cr) by sample and block for the vector transform (lanes 8-15 unused),
+    # and each block's DC, the sum of its differences
+    mut dcs := [0, 0, 0, 0, 0, 0, 0, 0]
     for pl in 0..2
         for b in 0..4
             bx := b % 2
             by := b / 2
-            o := (pl * 4 + b) * 16
+            lb := pl * 4 + b
+            mut dc := 0
             for y in 0..4
+                so := (gy + by * 4 + y) * cw + x0 + bx * 4
+                po := pl * 64 + (by * 4 + y) * 8 + bx * 4
                 for x in 0..4
-                    sv := if pl
-                        == 0 then self.src_u[(gy + by * 4 + y) * cw + x0 + bx * 4 + x] else self.src_v[(gy + by * 4 + y) * cw + x0 + bx * 4 + x]
-                    self.clv[o + y * 4 + x] = sv.to_int() -
-                        self.predc[pl * 64 + (by * 4 + y) * 8 + bx * 4 + x]
-            fdct4(mut self.clv, o)
-        d0 := self.clv[(pl * 4) * 16]
-        d1 := self.clv[(pl * 4 + 1) * 16]
-        d2 := self.clv[(pl * 4 + 2) * 16]
-        d3 := self.clv[(pl * 4 + 3) * 16]
+                    sv := if pl == 0 then self.src_u[so + x] else self.src_v[so + x]
+                    pv := self.predc[po + x]
+                    k := ((y * 4 + x) * 16 + lb) * 2
+                    self.sb[k] = sv
+                    self.qb[k] = pv.to_u8()
+                    dc += sv.to_int() - pv
+            dcs[lb] = dc
+    k6 := qpc / 6
+    q6 := (qpc % 6) * 3
+    mfl := [QUANT_MF[q6 + POS_CLASS[i]] for i in 0..16]
+    lane_fq(self.sb, self.qb, mfl, f, mut self.lev)
+    mut anydc := 0
+    mut anyac := 0
+    for pl in 0..2
+        d0 := dcs[pl * 4]
+        d1 := dcs[pl * 4 + 1]
+        d2 := dcs[pl * 4 + 2]
+        d3 := dcs[pl * 4 + 3]
         self.cdc[pl * 4] = quant1(d0 + d1 + d2 + d3, mf, 2 * f, bits + 1)
         self.cdc[pl * 4 + 1] = quant1(d0 - d1 + d2 - d3, mf, 2 * f, bits + 1)
         self.cdc[pl * 4 + 2] = quant1(d0 + d1 - d2 - d3, mf, 2 * f, bits + 1)
@@ -1424,9 +1437,18 @@ fn Slice.code_chroma(mut self, m int, mbx int, ly int, intra bool)
         self.cdcf[m * 2 + pl] = if dcn > 0 then 1 else 0
         anydc += dcn
         for b in 0..4
-            n := quant4(mut self.clv, (pl * 4 + b) * 16, qpc, intra, 1)
-            self.clv[(pl * 4 + b) * 16] = 0
-            self.nzc[m * 8 + pl * 4 + b] = if n > 0 then 1 else 0
+            lb := pl * 4 + b
+            mut n := 0
+            self.clv[lb * 16] = 0
+            for i in 1..16
+                at := (i * 2 + lb % 2) * 8 + lb / 2
+                w15 := self.lev[at].to_int()
+                v := if w15 < 0 then 0 - ((0 - w15) >> k6) else w15 >> k6
+                self.lev[at] = v.to_i32()
+                self.clv[lb * 16 + i] = v
+                if v != 0
+                    n += 1
+            self.nzc[m * 8 + lb] = if n > 0 then 1 else 0
             anyac += n
     cc := if anyac > 0 then 2 elif anydc > 0 then 1 else 0
     self.cbp[m] = (self.cbp[m] & 15) | (cc << 4)
@@ -1436,34 +1458,28 @@ fn Slice.code_chroma(mut self, m int, mbx int, ly int, intra bool)
     if cc == 0
         self.cdcf[m * 2] = 0
         self.cdcf[m * 2 + 1] = 0
-    # reconstruct
+    # reconstruct: the scaled DC goes in at sample 0 (scaled by 1), the AC levels only with cc 2
     for pl in 0..2
         for i in 0..4
             self.tmp[i] = if cc > 0 then self.cdc[pl * 4 + i] else 0
         dequant_dc2(mut self.tmp, 0, qpc)
         for b in 0..4
+            lb := pl * 4 + b
+            self.lev[lb % 2 * 8 + lb / 2] = self.tmp[b].to_i32()
+            if cc != 2
+                for i in 1..16
+                    self.lev[(i * 2 + lb % 2) * 8 + lb / 2] = 0.to_i32()
+    mut dq := [DEQ_V[q6 + POS_CLASS[i]] << k6 for i in 0..16]
+    dq[0] = 1
+    lane_dqi(self.lev, dq, mut self.res)
+    for pl in 0..2
+        for b in 0..4
             bx := b % 2
             by := b / 2
-            o := (pl * 4 + b) * 16
-            if self.tmp[b] == 0 and (cc != 2 or self.nzc[m * 8 + pl * 4 + b] == 0)
-                # no levels and no DC: the reconstruction is the prediction
-                for y in 0..4
-                    for x in 0..4
-                        v := self.predc[pl * 64 + (by * 4 + y) * 8 + bx * 4 + x].to_u8()
-                        i := (ly * 8 + by * 4 + y) * cw + x0 + bx * 4 + x
-                        if pl == 0
-                            self.rec_u[i] = v
-                        else
-                            self.rec_v[i] = v
-                continue
-            for i in 0..16
-                self.blk[i] = if cc == 2 then self.clv[o + i] else 0
-            dequant4(mut self.blk, 0, qpc, 1)
-            self.blk[0] = self.tmp[b]
-            idct4(mut self.blk, 0)
+            lb := pl * 4 + b
             for y in 0..4
                 for x in 0..4
-                    v := (self.predc[pl * 64 + (by * 4 + y) * 8 + bx * 4 + x] + self.blk[y * 4 + x])
+                    v := (self.predc[pl * 64 + (by * 4 + y) * 8 + bx * 4 + x] + self.res[((y * 4 + x) * 2 + lb % 2) * 8 + lb / 2].to_int())
                         .max(0)
                         .min(255)
                         .to_u8()
