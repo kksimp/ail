@@ -36,6 +36,10 @@ fn iqrun_kernel(mut a Asm, iq2 bool, fmt int)
     w := IQRUN_W
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
+    if iq2
+        iq2s_stack(mut a, fmt, true)
+    else
+        iq1_stack(mut a, fmt, true)
     a.mov_rm(RSI, at(RDI, 0))
     a.mov_rm(F14, at(RDI, 16))
     a.mov_rm(RBX, at(RDI, 40))
@@ -104,11 +108,15 @@ fn iqrun_kernel(mut a Asm, iq2 bool, fmt int)
             a.jcc(CC_GE, dec_end)
             a.alu_rm("add", RSI, at(RDI, 56))
         a.prefetch(at(RSI, 1024), 1)
+        if iq2
+            iq2s_idx(mut a, fmt)
+        else
+            iq1_idx(mut a, fmt)
         for ib in 0..8
             if iq2
-                iq2_block(mut a, fmt, ib)
+                iq2_block(mut a, fmt, ib, false)
             else
-                iq3_block(mut a, fmt, ib)
+                iq3_block(mut a, fmt, ib, false)
             iqrun_tile(mut a, r, ib)
         if not iq2 and fmt == 3
             iq1m_d(mut a)
@@ -205,6 +213,10 @@ fn iqrun_kernel(mut a Asm, iq2 bool, fmt int)
     a.alu_rm("sub", F14, at(R11, w + 24))
     a.jcc(CC_NE, blk)
     a.vzeroupper()
+    if iq2
+        iq2s_stack(mut a, fmt, false)
+    else
+        iq1_stack(mut a, fmt, false)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()

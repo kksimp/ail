@@ -62,9 +62,6 @@ fn Asm.iq1_vpgatherdq(mut self, dst int, m Mem, mask int)
 ## The four IQ1 codebook entries of a block (the four `qs` bytes at `qs`, three high bits each from the `qh` word at
 ## `qh` by the shifts at `sh`) gathered into ymm0; xmm6 keeps the shifted `qh` word for the delta bits.
 fn iq1_gather(mut a Asm, qs Mem, qh Mem, sh int)
-    if IQ1_SCALAR
-        iq1_loads(mut a, qs, qh, sh)
-        return
     a.vpmovzxbd_m(0, 7, qs)
     a.vpbroadcastw_m(0, 6, qh)
     a.vpslld_i(0, 6, 6, 8)
@@ -74,42 +71,70 @@ fn iq1_gather(mut a Asm, qs Mem, qh Mem, sh int)
     a.vpcmpeqb(1, 1, 1, 1)
     a.iq1_vpgatherdq(0, at_index(F15, 7, 8, codegen.IQ1_TAB_S), 1)
 
-## Whether `iq1_gather` loads its four entries one by one (`iq1_loads`) rather than with `vpgatherdq`, which is slow
+## Whether IQ1's four entries of a block are loaded one by one (`iq1_idx`, `iq1_entries`) rather than with `vpgatherdq`, which is slow
 ## on AMD's Zen 3.
 IQ1_SCALAR := true
 
-## `iq1_gather` without the gather: each group's index `qs[g] | ((qh >> s_g) & 7) << 8`, made in rdx as
-## `qs[g] | (qh << (8 - s_g)) & 0x700`, and its entry loaded into its lane (`iq2_entry`). IQ1_M's delta bits are
-## `iq1m_delta`'s (xmm6 is not set).
-fn iq1_loads(mut a Asm, qs Mem, qh Mem, sh int)
-    shifts := if sh == codegen.IQ1_TAB_SH then [0, 4, 8, 12] else [0, 3, 6, 9]
-    a.movzx16_rm(R8, qh)
-    for g in 0..4
-        a.movzx8_rm(RDX, Mem(
-            base: qs.base,
-            index: qs.index,
-            scale: qs.scale,
-            disp: qs.disp + g,
-            sym: qs.sym,
-        ))
-        a.mov_rr(RAX, R8)
-        up := 8 - shifts[g]
-        if up > 0
-            a.shift_ri("shl", RAX, up)
-        elif up < 0
-            a.shift_ri("shr", RAX, -up)
-        a.alu_ri("and", RAX, 1792)
-        a.alu_rr("or", RDX, RAX)
-        iq2_entry(mut a, 0, 1, g, at_index(F15, RDX, 8, codegen.IQ1_TAB_S))
+## The four codebook entries of block `ib` into ymm0 from the indices `iq1_idx` left on the stack (one qword a block,
+## taken apart in registers).
+fn iq1_entries(mut a Asm, ib int)
+    a.mov_rm(RAX, at(RSP, 8 * ib))
+    a.iq2_movzx16_rr(RDX, RAX)
+    iq2_entry(mut a, 0, 1, 0, at_index(F15, RDX, 8, codegen.IQ1_TAB_S))
+    a.iq2_mov32_rr(R8, RAX)
+    a.shift_ri("shr", R8, 16)
+    iq2_entry(mut a, 0, 1, 1, at_index(F15, R8, 8, codegen.IQ1_TAB_S))
+    a.shift_ri("shr", RAX, 32)
+    a.iq2_movzx16_rr(RDX, RAX)
+    iq2_entry(mut a, 0, 1, 2, at_index(F15, RDX, 8, codegen.IQ1_TAB_S))
+    a.shift_ri("shr", RAX, 16)
+    iq2_entry(mut a, 0, 1, 3, at_index(F15, RAX, 8, codegen.IQ1_TAB_S))
     iq2_join(mut a, 0, 1)
+
+## IQ1_S and IQ1_M (`fmt` 2, 3), with `IQ1_SCALAR`: the 32 codebook indices of the super-block at rsi,
+## `qs[j] | ((qh[j / 4] >> s(j % 4)) & 7) << 8` (`s` 3l for IQ1_S, 4l for IQ1_M), as 32 words at rsp (64 bytes the
+## kernel keeps below its saved registers): the `qs` bytes widened (`vpmovzxbw`), each word's `qh` word by `vpshufb`,
+## moved to bits 8 to 10 by `vpmullw` (groups 0 to 2) or `vpmulhuw` (group 3) and masked. ymm1, ymm2, ymm5, ymm6
+## scratch.
+fn iq1_idx(mut a Asm, fmt int)
+    if not iq1_stacked(fmt)
+        return
+    qs := if fmt == 2 then 2 else 0
+    qh := if fmt == 2 then 34 else 32
+    mul := codegen.IQ1_TAB_QMUL + (if fmt == 2 then 0 else 64)
+    for h in 0..2
+        a.vpbroadcastq_m(1, 5, at(RSI, qh + 8 * h))
+        a.vpshufb_m(1, 5, 5, at(F15, codegen.IQ1_TAB_QSHUF))
+        a.vpmullw_m(1, 2, 5, at(F15, mul))
+        a.vint_rm(1, 1, 228, 6, 5, at(F15, mul + 32)) # vpmulhuw
+        a.vpor(1, 2, 2, 6)
+        a.vpand_m(1, 2, 2, at(F15, codegen.IQ1_TAB_QMASK))
+        a.vpmovzxbw_m(1, 1, at(RSI, qs + 16 * h))
+        a.vpor(1, 1, 1, 2)
+        a.vmovdqu_mr(1, at(RSP, 32 * h), 1)
+
+## Whether the kernel keeps `iq1_idx`'s 64 bytes of stack.
+fn iq1_stacked(fmt int) bool
+    IQ1_SCALAR and fmt >= 2
+
+## The stack of `iq1_idx` (`grow` true at entry, false before the saved registers are popped).
+fn iq1_stack(mut a Asm, fmt int, grow bool)
+    if iq1_stacked(fmt)
+        a.alu_ri(if grow then "sub" else "add", RSP, 64)
 
 ## IQ1_M's four groups' deltas into ymm2: bytes of 1 (the table's 32 after `IQ1_TAB_DBIT`), or of -1 where the group's delta bit of the `qh` word at
 ## `qh` (bit `4 l + 3`) is set: the word broadcast, each qword's bit kept and compared into an all-ones qword.
-fn iq1m_delta(mut a Asm, qh Mem)
+## With `regs` (the one-token kernel) the two constants are in ymm11 and ymm12.
+fn iq1m_delta(mut a Asm, qh Mem, regs bool)
     a.vpbroadcastw_m(1, 6, qh)
-    a.vpand_m(1, 6, 6, at(F15, codegen.IQ1_TAB_DBIT))
-    a.vint_rm(1, 2, 41, 2, 6, at(F15, codegen.IQ1_TAB_DBIT))
-    a.vint_rm(1, 1, 235, 2, 2, at(F15, codegen.IQ1_TAB_DBIT + 32))
+    if regs
+        a.vpand(1, 6, 6, 11)
+        a.vint_rr(1, 2, 41, 2, 6, 11) # vpcmpeqq
+        a.vpor(1, 2, 2, 12)
+    else
+        a.vpand_m(1, 6, 6, at(F15, codegen.IQ1_TAB_DBIT))
+        a.vint_rm(1, 2, 41, 2, 6, at(F15, codegen.IQ1_TAB_DBIT))
+        a.vint_rm(1, 1, 235, 2, 2, at(F15, codegen.IQ1_TAB_DBIT + 32))
 
 ## `(reg >> sh) & mask` in place.
 fn iq3_bits(mut a Asm, reg int, sh int, mask int)
@@ -118,7 +143,7 @@ fn iq3_bits(mut a Asm, reg int, sh int, mask int)
     a.alu_ri("and", reg, mask)
 
 ## Block `ib` of the super-block at rsi: its 32 `q` in ymm0, its scale words in ymm3.
-fn iq3_block(mut a Asm, fmt int, ib int)
+fn iq3_block(mut a Asm, fmt int, ib int, regs bool)
     if fmt == 0
         # The sign and scale word read once (rax); the eight codebook words loaded straight into their lanes
         # (`vmovss`, `vpinsrd`), four in xmm0 and four in xmm1.
@@ -156,7 +181,10 @@ fn iq3_block(mut a Asm, fmt int, ib int)
         iq3_bits(mut a, RAX, 4 * (ib % 2), 15)
         a.imul_rri(RAX, RAX, 544)
     elif fmt == 2
-        iq1_gather(mut a, at(RSI, 2 + 4 * ib), at(RSI, 34 + 2 * ib), codegen.IQ1_TAB_SH + 16)
+        if IQ1_SCALAR
+            iq1_entries(mut a, ib)
+        else
+            iq1_gather(mut a, at(RSI, 2 + 4 * ib), at(RSI, 34 + 2 * ib), codegen.IQ1_TAB_SH + 16)
         a.movzx16_rm(R8, at(RSI, 34 + 2 * ib))
         a.mov_rr(RAX, R8)
         a.shift_ri("shr", RAX, 15)
@@ -165,8 +193,11 @@ fn iq3_block(mut a Asm, fmt int, ib int)
         iq3_bits(mut a, RAX, 12, 7)
         a.imul_rri(RAX, RAX, 544)
     else
-        iq1_gather(mut a, at(RSI, 4 * ib), at(RSI, 32 + 2 * ib), codegen.IQ1_TAB_SH)
-        iq1m_delta(mut a, at(RSI, 32 + 2 * ib))
+        if IQ1_SCALAR
+            iq1_entries(mut a, ib)
+        else
+            iq1_gather(mut a, at(RSI, 4 * ib), at(RSI, 32 + 2 * ib), codegen.IQ1_TAB_SH)
+        iq1m_delta(mut a, at(RSI, 32 + 2 * ib), regs)
         a.movzx16_rm(RAX, at(RSI, 48 + 2 * (ib / 2)))
         if ib % 2 == 1
             a.shift_ri("shr", RAX, 6)
@@ -210,6 +241,7 @@ fn Asm.iq1_vcvtph2ps_x(mut self, dst int, src int)
 fn riq3_kernel(mut a Asm, fmt int, planes int)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
+    iq1_stack(mut a, fmt, true)
     a.mov_rm(RSI, at(RDI, 0))
     a.mov_rm(R11, at(RDI, 48))
     a.mov_rm(F14, at(RDI, 16))
@@ -222,6 +254,9 @@ fn riq3_kernel(mut a Asm, fmt int, planes int)
         [4598175219545276416, 4607182418800017408, 4593671619917905920, 4593671619917905920][fmt],
     )
     a.vmovq_xr(14, RAX)
+    if fmt == 3
+        a.vmovdqu_rm(1, 11, at(F15, codegen.IQ1_TAB_DBIT))
+        a.vmovdqu_rm(1, 12, at(F15, codegen.IQ1_TAB_DBIT + 32))
     row := a.label()
     sb := a.label()
     a.bind(row)
@@ -234,8 +269,9 @@ fn riq3_kernel(mut a Asm, fmt int, planes int)
         a.prefetch(at(RSI, 1024 + d), 1)
     for p in 0..planes
         a.vpxor(1, 8 + p, 8 + p, 8 + p)
+    iq1_idx(mut a, fmt)
     for ib in 0..8
-        iq3_block(mut a, fmt, ib)
+        iq3_block(mut a, fmt, ib, true)
         for p in 0..planes
             a.vmovdqu_rm(1, 4, iq2_x(p, 32 * ib))
             a.vpabsb_r(1, 5, 4)
@@ -273,6 +309,7 @@ fn riq3_kernel(mut a Asm, fmt int, planes int)
     a.alu_ri("sub", F14, 1)
     a.jcc(CC_NE, row)
     a.vzeroupper()
+    iq1_stack(mut a, fmt, false)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()
@@ -288,6 +325,7 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
         return
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
+    iq1_stack(mut a, fmt, true)
     a.mov_rm(RSI, at(RDI, 0))
     a.mov_rm(F14, at(RDI, 16))
     a.mov_rm(RBX, at(RDI, 40))
@@ -306,8 +344,9 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
         a.prefetch(at(RSI, 1024 + d), 1)
     for t in 0..tw
         a.vpxor(1, 8 + t, 8 + t, 8 + t)
+    iq1_idx(mut a, fmt)
     for ib in 0..8
-        iq3_block(mut a, fmt, ib)
+        iq3_block(mut a, fmt, ib, false)
         for t in 0..tw
             iq3_dot(mut a, t, 256 * t + 32 * ib)
     if tw == 4 or tw == 8
@@ -348,6 +387,7 @@ fn riq3_kernel_t(mut a Asm, fmt int, tw int)
     a.alu_ri("sub", F14, 1)
     a.jcc(CC_NE, row)
     a.vzeroupper()
+    iq1_stack(mut a, fmt, false)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()
