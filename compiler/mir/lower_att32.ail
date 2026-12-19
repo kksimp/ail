@@ -1,7 +1,7 @@
 ## `out.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap)` on a `List[float]` (type.bytes.65): the
 ## checks (`rt.att32_check`, a failure `rt.att32_trap` in a cold block), then `rt.nn_attend_f16` (rt/native/att32.ail).
 ## `out.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap)` the same over a Q8_0 cache,
-## then `rt.nn_attend_q8_0`.
+## then `rt.nn_attend_q8_0`; `out.attend_f32(...)` (the same arguments) over a single-precision cache, `rt.nn_attend_f32`.
 use ast
 
 ## The `List[bytes]` the expression `e` gives, or none.
@@ -11,7 +11,9 @@ fn Lower.att32_blocks(mut self, e ast.Expr) Val?
         return none
     v
 
-fn Lower.att32_call(mut self, xs Val, args List[ast.Arg], npos ast.Pos, q8 bool) Val?
+## `form`: 0 half precision, 1 Q8_0, 2 single precision (the last two take `vstep`).
+fn Lower.att32_call(mut self, xs Val, args List[ast.Arg], npos ast.Pos, form int) Val?
+    q8 := form != 0
     q := self.nn_floats(args[0].value)?
     qb := self.nn_int(args[1].value)?
     rows := self.nn_int(args[2].value)?
@@ -58,13 +60,13 @@ fn Lower.att32_call(mut self, xs Val, args List[ast.Arg], npos ast.Pos, q8 bool)
     seal(fail)
     cur = fail
     texts := trap_texts("type.bytes.65", npos)
-    name := if q8 then "attend_q8_0" else "attend_f16"
+    name := if form == 2 then "attend_f32" else if q8 then "attend_q8_0" else "attend_f16"
     call("rt.att32_trap", [code, self.str_value(name), texts[0], texts[1]], Ty.Unit)
     finish(unreachable_term())
     cur = good
     if q8
         call(
-            "rt.nn_attend_q8_0",
+            if form == 2 then "rt.nn_attend_f32" else "rt.nn_attend_q8_0",
             [
                 xs.id,
                 q.id,

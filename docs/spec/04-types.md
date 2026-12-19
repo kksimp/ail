@@ -2260,7 +2260,10 @@ the same over a cache in Q8_0 blocks (`type.bytes.57`), keys and values alike po
 has its key at `ks[j][kb + t * step..]` and its value at `vs[j][vb + t * vstep..]`, each `hd / 32` blocks of 34 bytes,
 and number `i` of either is `d * w`, `d` the half-precision scale of its block and `w` its `i8` weight (exact in an
 `f32`); the rest is `attend_f16`'s, the same bits on every target. `hd` must be a multiple of 32 and `vstep` not
-negative, else it traps. *(ADR 1564, ADR 1583)*
+negative, else it traps. `out.attend_f32(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap)` is the
+same over a cache of little-endian `f32` numbers, keys and values position by position: position `16 * j + t` has its
+key at `ks[j][kb + t * step..][..4 * hd]` and its value at `vs[j][vb + t * vstep..][..4 * hd]`; the rest is
+`attend_f16`'s, the same bits on every target. `vstep` must not be negative, else it traps. *(ADR 1564, ADR 1583)*
 
 ```ail rules=type.bytes.65
 fn main()
