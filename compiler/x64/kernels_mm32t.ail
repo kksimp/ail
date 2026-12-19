@@ -1,0 +1,158 @@
+## `rt.vec_mm32t(blk)` (std.tensor.7): one panel of up to sixteen columns of an `f32` matrix product, over a run of `p`,
+## for the cache-blocked `a.matmul(b)` of `compiler/rt/native/tensor.ail` (`mm32_blocked`). Both factors come packed:
+## `b`'s panel is the run's rows of sixteen singles one after another (zeros past the last column), and `a`'s rows are
+## in tiles of six (the last tile has the rows left), each tile the run's columns one after another with the tile's
+## rows side by side (`[p][r]`). The block `blk` holds, in words: 0 `c` (the panel's first element), 1 `a` (the first
+## tile), 2 `b` (the panel), 3 the rows `m`, 4 the run `kc`, 6 unused, 7 `c`'s row stride in bytes, 8 the panel's
+## columns (1 to 16), 9 1 to add to `c` (a later run of `p`) or 0 to start from 0.0; bytes 96 to 159 are the panel's lane masks (all ones for a column in the panel, zero past it).
+## Element `(i, j)` adds `a(i, p) * b(p, j)` for `p` in order, each product and sum rounded to single (no fused
+## multiply-add), so a run continued from `c` gives the sums of the plain triple loop. Six rows by sixteen
+## columns stay in ymm0 to ymm11 across the run (row `r`: ymm(2r), ymm(2r + 1)); each pass loads `b`'s row once
+## (ymm12, ymm13), broadcasts `a(i, p)` once a row (ymm14) and multiplies into ymm15 and ymm14 before the adds. A
+## narrow panel loads and stores `c` through `vmaskmovps` with the masks in ymm12 and ymm13. rdi = blk. The kernel
+## keeps xmm8 to xmm13 itself (native-abi.md section 1).
+use codegen
+
+MT_BLK := 96
+MT_C := 104
+MT_A := 112
+MT_M := 120
+MT_FRAME := 136
+
+pub fn kernel_mm32t(mut a Asm)
+    a.alu_ri("sub", RSP, MT_FRAME)
+    for r in 0..6
+        a.vmovups_mr128(at(RSP, 16 * r), 8 + r)
+    a.mov_mr(at(RSP, MT_BLK), RDI)
+    a.mov_rm(RAX, at(RDI, 0))
+    a.mov_mr(at(RSP, MT_C), RAX)
+    a.mov_rm(RAX, at(RDI, 8))
+    a.mov_mr(at(RSP, MT_A), RAX)
+    a.mov_rm(RAX, at(RDI, 24))
+    a.mov_mr(at(RSP, MT_M), RAX)
+    done := a.label()
+    masked := a.label()
+    a.mov_rm(RAX, at(RDI, 64))
+    a.alu_ri("cmp", RAX, 16)
+    a.jcc(CC_L, masked)
+    mm32t_rows(mut a, false, done)
+    a.bind(masked)
+    mm32t_rows(mut a, true, done)
+    a.bind(done)
+    for r in 0..6
+        a.vmovups_rm128(8 + r, at(RSP, 16 * r))
+    a.alu_ri("add", RSP, MT_FRAME)
+    a.vzeroupper()
+    a.ret()
+
+## Tiles of six rows while that many are left, then one tile of the rest (1 to 5), then a jump to `done`.
+fn mm32t_rows(mut a Asm, masked bool, done int)
+    top := a.label()
+    rest := a.label()
+    a.bind(top)
+    a.mov_rm(RAX, at(RSP, MT_M))
+    a.alu_ri("cmp", RAX, 6)
+    a.jcc(CC_L, rest)
+    mm32t_tile(mut a, 6, masked)
+    a.mov_rm(RDI, at(RSP, MT_BLK))
+    a.mov_rm(RAX, at(RDI, 56))
+    a.imul_rri(RAX, RAX, 6)
+    a.alu_mr_add(at(RSP, MT_C), RAX)
+    a.mov_rm(RAX, at(RDI, 32))
+    a.imul_rri(RAX, RAX, 24)
+    a.alu_mr_add(at(RSP, MT_A), RAX)
+    a.alu_mi("sub", at(RSP, MT_M), 6)
+    a.jmp(top)
+    a.bind(rest)
+    for r in 1..6
+        next := a.label()
+        a.alu_ri("cmp", RAX, r)
+        a.jcc(CC_NE, next)
+        mm32t_tile(mut a, r, masked)
+        a.jmp(done)
+        a.bind(next)
+    a.jmp(done)
+
+## Row `r` of `c`: rows 0 to 2 from `p0` (index `step` scaled 1 and 2), rows 3 to 5 from `p3`.
+fn mt_row(r int, p0 int, p3 int, step int, disp int) Mem
+    match r
+        0 => at(p0, disp)
+        1 => at_index(p0, step, 1, disp)
+        2 => at_index(p0, step, 2, disp)
+        3 => at(p3, disp)
+        4 => at_index(p3, step, 1, disp)
+        _ => at_index(p3, step, 2, disp)
+
+## The panel's masks into ymm12 and ymm13.
+fn mt_masks(mut a Asm)
+    a.mov_rm(RCX, at(RSP, MT_BLK))
+    a.vmovups_rm(12, at(RCX, 96))
+    a.vmovups_rm(13, at(RCX, 128))
+
+## One tile: `rows` rows of the panel at MT_C / MT_A, the whole run of `p`.
+## rdi = c, rsi = c's stride, r8 = c's row 3; rax = the packed tile of `a`; r10 = the packed panel of `b`; rdx = the
+## passes left.
+fn mm32t_tile(mut a Asm, rows int, masked bool)
+    bc := 14
+    tmp := 15
+    a.mov_rm(RDX, at(RSP, MT_BLK))
+    a.mov_rm(R10, at(RDX, 16))
+    a.mov_rm(RSI, at(RDX, 56))
+    a.mov_rm(RCX, at(RDX, 72))
+    a.mov_rm(RDX, at(RDX, 32))
+    a.mov_rm(RDI, at(RSP, MT_C))
+    a.mov_rm(RAX, at(RSP, MT_A))
+    a.lea(R8, at_index(RDI, RSI, 2, 0))
+    a.alu_rr("add", R8, RSI)
+    # Start from c (rcx != 0) or from 0.0.
+    zero := a.label()
+    started := a.label()
+    a.alu_ri("cmp", RCX, 0)
+    a.jcc(CC_E, zero)
+    if masked
+        mt_masks(mut a)
+    for r in 0..rows
+        for h in 0..2
+            m := mt_row(r, RDI, R8, RSI, 32 * h)
+            if masked
+                a.vmaskmovps_rm(2 * r + h, 12 + h, m)
+            else
+                a.vmovups_rm(2 * r + h, m)
+    a.jmp(started)
+    a.bind(zero)
+    for r in 0..2 * rows
+        a.vpd_rrr(87, r, r, r)
+    a.bind(started)
+    store := a.label()
+    top := a.label()
+    a.alu_ri("cmp", RDX, 0)
+    a.jcc(CC_E, store)
+    a.bind(top)
+    a.vmovups_rm(12, at(R10, 0))
+    a.vmovups_rm(13, at(R10, 32))
+    a.alu_ri("add", R10, 64)
+    for r in 0..rows
+        a.vbroadcastss_rm(bc, at(RAX, 4 * r))
+        a.vps256_rrr("fmul", tmp, 12, bc)
+        a.vps256_rrr("fmul", bc, 13, bc)
+        a.vps256_rrr("fadd", 2 * r, 2 * r, tmp)
+        a.vps256_rrr("fadd", 2 * r + 1, 2 * r + 1, bc)
+    a.alu_ri("add", RAX, 4 * rows)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+    a.bind(store)
+    if masked
+        mt_masks(mut a)
+    for r in 0..rows
+        for h in 0..2
+            m := mt_row(r, RDI, R8, RSI, 32 * h)
+            if masked
+                a.vmaskmovps_mr(m, 12 + h, 2 * r + h)
+            else
+                a.vmovups_mr(m, 2 * r + h)
+
+## `add [m], r`.
+pub fn Asm.alu_mr_add(mut self, m Mem, r int)
+    start := self.code.len()
+    self.op_rm(false, 1, r, m)
+    self.flags_from(start)
