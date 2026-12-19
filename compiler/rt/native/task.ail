@@ -106,6 +106,11 @@ P_HOLD := 872
 P_HGEN := 880
 P_HGRP := 888
 P_HPARK := 896
+# The main thread's chunk record of the regions it starts: made once, used by every chunk
+# the main thread runs of such a region; 0 until then, or after a chunk gave it to its group.
+P_MREC := 904
+# Each worker's chunk record of those regions, one word a worker (P_TOP's 64 words end at 1536).
+P_FREC := 1536
 # macOS: each worker's restart stack pointer (workers run on pthreads there).
 P_TOP := 1024
 # A thread parked for the collector publishes its stack pointer here, with
@@ -1195,13 +1200,13 @@ fn par_log(n int, work int, w int, chunks int)
 # `AIL_PAR_LOG=time` (conc.par.17): words of a region's group past `g_join` (offsets after its task records):
 # the start time, the chunks' summed time, the site, the iterations, the workers and the caller's
 # time alone before the region. `PT_END` is the group's size past its task records.
-PT_T0 := 104
-PT_BUSY := 112
-PT_SITE := 120
-PT_N := 128
-PT_W := 136
-PT_GAP := 144
-PT_END := 152
+PT_T0 := 168
+PT_BUSY := 176
+PT_SITE := 184
+PT_N := 192
+PT_W := 200
+PT_GAP := 208
+PT_END := 216
 
 fn pt_at(grp int, off int) int
     grp + 8 * load64(grp) + off
@@ -1224,10 +1229,10 @@ fn par_time_start(p int, grp int, id int, n int, w int)
 ## Runs chunk `crec` of the region `grp`; under `AIL_PAR_LOG=time` its time is added to the region's.
 fn par_chunk(grp int, crec int)
     if load64(pool() + P_LOG) != 2
-        dispatch(load64(crec + T_ID), crec)
+        dispatch(chunk_id(grp, crec), crec)
         return
     t := time_mono_ns()
-    dispatch(load64(crec + T_ID), crec)
+    dispatch(chunk_id(grp, crec), crec)
     atomic_add(pt_at(grp, PT_BUSY), time_mono_ns() - t)
 
 ## `AIL_PAR_LOG=time` (conc.par.17): one line on standard error as a region ends.
@@ -1327,17 +1332,33 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
         store64(g_held(grp), 1)
     if target() == 3
         store64(grp + 8 + 8 * chunks, win_tick())
-    for c in 0..chunks
-        # The first `big` chunks take one iteration more.
-        off := c * size + (if c < big then c else big)
-        len := if c < big then size + 1 else size
-        rec := task_new(id)
-        store64(rec + T_ARGS, env)
-        store64(rec + T_ARGS + 8, lo + off)
-        store64(rec + T_ARGS + 16, lo + off + len)
-        store64(rec + T_GRP, grp)
-        store64(rec + T_IDX, c)
-        store64(grp + 8 + 8 * c, rec)
+    # A region the main thread starts outside a chunk has no records of its own. The
+    # thread that takes a chunk fills its own record (`par_frec`): the start writes no record, and
+    # every record stays in the cache of the core that uses it. Its chunks have no parent task to
+    # cancel them, which is why the main thread's regions only; a race check or a deterministic run
+    # keeps one record per chunk.
+    if worker_index() < 0
+        and load64(p + P_MCHUNK) == 0
+        and load64(global(RACE)) == 0
+        and load64(p + P_DET + D_MODE) == 0
+        store64(g_fast(grp), id + 1)
+        store64(g_fast(grp) + 16, env)
+        store64(g_fast(grp) + 24, lo)
+        store64(g_fast(grp) + 32, hi)
+        store64(g_fast(grp) + 40, size)
+        store64(g_fast(grp) + 48, big)
+    else
+        for c in 0..chunks
+            # The first `big` chunks take one iteration more.
+            off := c * size + (if c < big then c else big)
+            len := if c < big then size + 1 else size
+            rec := task_new(id)
+            store64(rec + T_ARGS, env)
+            store64(rec + T_ARGS + 8, lo + off)
+            store64(rec + T_ARGS + 16, lo + off + len)
+            store64(rec + T_GRP, grp)
+            store64(rec + T_IDX, c)
+            store64(grp + 8 + 8 * c, rec)
     # The main thread runs chunks in `par_wait`; a worker that waits for the region sleeps.
     mut runners := if worker_index() < 0 and not held then w - 1 else w
     if runners > chunks
@@ -1508,6 +1529,54 @@ fn g_held(grp int) int
 fn g_hw(grp int) int
     grp + 104 + 8 * load64(grp)
 
+## The site's id + 1 when the threads that take the chunks fill their own records
+## (else 0), then the chunks that trapped, the environment, the bounds, the chunk size and `big` (how many
+## chunks take one iteration more).
+## A chunk's word in such a group is 0 until it ends, 1 when it ended with nothing to keep, else
+## the record it gave the group (a trap, or results `par_combine` and `par_gather` read).
+fn g_fast(grp int) int
+    grp + 112 + 8 * load64(grp)
+
+## The record chunk `c` of `grp` runs with on this thread (`k`, -1 the main thread).
+fn chunk_rec(p int, grp int, c int, k int) int
+    if load64(g_fast(grp)) == 0
+        return load64(grp + 8 + 8 * c)
+    par_frec(if k < 0 then p + P_MREC else p + P_FREC + 8 * k, grp, c)
+
+## The id a chunk of `grp` dispatches to.
+fn chunk_id(grp int, crec int) int
+    f := load64(g_fast(grp))
+    if f != 0 then f - 1 else load64(crec + T_ID)
+
+## This thread's record (word `at`), filled for chunk `c` of `grp`; made when it has none.
+## Only this thread writes it. The words a chunk leaves results in (arguments 3 on) are 0: a chunk
+## that left any gives its record away (`chunk_end`).
+fn par_frec(at int, grp int, c int) int
+    mut rec := load64(at)
+    if rec == 0
+        rec = alloc(T_SIZE, KIND_TASK)
+        store_wb_put(at, rec)
+    g := g_fast(grp)
+    size := load64(g + 40)
+    big := load64(g + 48)
+    a := load64(g + 24) + c * size + (if c < big then c else big)
+    b := a + size + (if c < big then 1 else 0)
+    task_wb(rec + T_ARGS)
+    store64(rec + T_ARGS, load64(g + 16))
+    store64(rec + T_ARGS + 8, a)
+    store64(rec + T_ARGS + 16, b)
+    task_wb(rec + T_GRP)
+    store64(rec + T_GRP, grp)
+    store64(rec + T_IDX, c)
+    store64(rec + T_BUDGET, 0)
+    store64(rec + T_LIMIT, 0)
+    rec
+
+## The record of chunk `c` of `grp` once it ended, or 0 when it kept nothing (`g_fast`).
+fn chunk_done(grp int, c int) int
+    r := load64(grp + 8 + 8 * c)
+    if r < 2 then 0 else r
+
 ## A runner (`PAR_RUNNER`) on worker `idx`: take chunks of the group in its first
 ## argument and run each as a task of its own, until none is left. A trap in a chunk
 ## ends the runner (`on_trap` ends the chunk, which is `P_CUR` while it runs).
@@ -1521,7 +1590,7 @@ fn par_run(rec int, idx int)
             return
         if atomic_load(global(GC_REQ)) != 0
             gc_park()
-        crec := load64(grp + 8 + 8 * c)
+        crec := chunk_rec(p, grp, c, idx)
         store64(p + P_CUR + 8 * idx, crec)
         par_chunk(grp, crec)
         store64(p + P_CUR + 8 * idx, rec)
@@ -1531,14 +1600,37 @@ fn par_run(rec int, idx int)
 ## the last of the group wake the caller, if it sleeps. A trapped chunk ends its runner,
 ## which was counted as a live task.
 fn chunk_end(rec int, state int)
-    atomic_xchg(rec + T_STATE, state)
     grp := load64(rec + T_GRP)
+    if load64(g_fast(grp)) != 0
+        chunk_keep(rec, grp, state)
+    else
+        atomic_xchg(rec + T_STATE, state)
     if state == 3 and worker_index() >= 0
         atomic_add(global(TASKS_LIVE), -1)
     if atomic_add(g_done(grp), 1) + 1 == load64(grp)
         atomic_xchg(g_fin(grp), 1)
         if atomic_load(g_sleep(grp)) != 0
             futex_wake(g_fin(grp), 2147483647)
+
+## Publish the end of a chunk that ran with this thread's record. A chunk that trapped
+## or left results gives the record to its group (this thread makes another next time); else its
+## word in the group is 1.
+fn chunk_keep(rec int, grp int, state int)
+    slot := grp + 8 + 8 * load64(rec + T_IDX)
+    mut keep := state != 2
+    for a in 3..14
+        if load64(rec + T_ARGS + 8 * a) != 0
+            keep = true
+    if not keep
+        atomic_store(slot, 1)
+        return
+    p := load64(global(TASKS))
+    k := worker_index()
+    atomic_xchg(rec + T_STATE, state)
+    if state == 3
+        atomic_add(g_fast(grp) + 8, 1)
+    store_wb_put(if k < 0 then p + P_MREC else p + P_FREC + 8 * k, 0)
+    atomic_store(slot, rec)
 
 ## How long the caller of a region looks at the end of its chunks before it sleeps, and
 ## how long a worker looks for the next task after a region ended (conc.par.22), in
@@ -1622,7 +1714,7 @@ fn par_join(p int, idx int, grp int) bool
             break
         if atomic_load(global(GC_REQ)) != 0
             gc_park()
-        crec := load64(grp + 8 + 8 * c)
+        crec := chunk_rec(p, grp, c, idx)
         store64(p + P_CUR + 8 * idx, crec)
         par_chunk(grp, crec)
         store64(p + P_CUR + 8 * idx, 0)
@@ -1814,7 +1906,7 @@ fn par_wait(grp int) bool
                 break
             if atomic_load(global(GC_REQ)) != 0
                 gc_park()
-            crec := load64(grp + 8 + 8 * c)
+            crec := chunk_rec(p, grp, c, -1)
             store64(p + P_MCHUNK, crec)
             par_chunk(grp, crec)
             store64(p + P_MCHUNK, 0)
@@ -1843,11 +1935,14 @@ fn par_wait(grp int) bool
             if k >= 0
                 wait_leave()
     mut ok := true
-    for c in 0..n
-        crec := load64(grp + 8 + 8 * c)
-        race_join(load64(crec + T_RACE))
-        if atomic_load(crec + T_STATE) != 2
-            ok = false
+    if load64(g_fast(grp)) != 0
+        ok = atomic_load(g_fast(grp) + 8) == 0
+    else
+        for c in 0..n
+            crec := load64(grp + 8 + 8 * c)
+            race_join(load64(crec + T_RACE))
+            if atomic_load(crec + T_STATE) != 2
+                ok = false
     atomic_add(p + P_REGION, -1)
     now := time_mono_ns()
     if load64(p + P_LOG) == 2
@@ -1894,10 +1989,19 @@ fn main_chunk_trap(p int, kind int, a int, b int, head str, op str, tail str)
     store64(rec + T_TAIL, str_addr(tail))
     grp := load64(rec + T_GRP)
     idx := load64(rec + T_IDX)
+    fast := load64(g_fast(grp)) != 0
     for c in 0..idx
-        wait_done(load64(grp + 8 + 8 * c))
+        if fast
+            # The chunks before this one were all taken: each ends, and sets its word.
+            while atomic_load(grp + 8 + 8 * c) == 0
+                if atomic_load(global(GC_REQ)) != 0
+                    gc_park()
+                yield_cpu()
+        else
+            wait_done(load64(grp + 8 + 8 * c))
     for c in 0..idx
-        if atomic_load(load64(grp + 8 + 8 * c) + T_STATE) == 3
+        r := chunk_done(grp, c)
+        if r != 0 and atomic_load(r + T_STATE) == 3
             unwind_run()
             # `par_fail` reports the lowest trapped chunk.
             par_fail(grp)
@@ -2185,8 +2289,8 @@ fn spare_main(idx int)
 ## such trap as `trap` does, and end the process (conc.atomic.6).
 fn par_fail(grp int)
     for c in 0..load64(grp)
-        rec := load64(grp + 8 + 8 * c)
-        if atomic_load(rec + T_STATE) == 3
+        rec := chunk_done(grp, c)
+        if rec != 0 and atomic_load(rec + T_STATE) == 3
             flush()
             out_str(str_at(load64(rec + T_HEAD)))
             trap_body(
@@ -2209,7 +2313,9 @@ fn par_combine(grp int, env int, nacc int, first int) bool
     for a in 0..nacc
         mut total := load64(env + 8 * (first + a))
         for c in 0..load64(grp)
-            rec := load64(grp + 8 + 8 * c)
+            rec := chunk_done(grp, c)
+            if rec == 0
+                continue
             w := rec + T_ARGS + 8 * (3 + 3 * a)
             if total < least - load64(w + 8) or total > most - load64(w + 16)
                 return false
@@ -2224,14 +2330,17 @@ fn par_gather(grp int, word int, out List[int], size int)
     p := list_addr(out)
     mut total := load64(p)
     for c in 0..load64(grp)
-        rec := load64(grp + 8 + 8 * c)
-        total += load64(list_addr(list_at(load64(rec + T_ARGS + 8 * word))))
+        rec := chunk_done(grp, c)
+        if rec != 0
+            total += load64(list_addr(list_at(load64(rec + T_ARGS + 8 * word))))
     # The block's own size is the room: a list made before its elements were
     # known to sit in place (flat.ail) has a block of 8-byte elements.
     while total > load64(p + 8) or total * size > flat_room(load64(p + 16))
         list_grow(p, size)
     for c in 0..load64(grp)
-        rec := load64(grp + 8 + 8 * c)
+        rec := chunk_done(grp, c)
+        if rec == 0
+            continue
         q := list_addr(list_at(load64(rec + T_ARGS + 8 * word)))
         n := load64(p)
         k := load64(q)
