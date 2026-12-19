@@ -203,7 +203,11 @@ pub fn dio(
     f0_ceil float = 800.0,
     frame_ms float = 5.0,
 ) Track
-    requires channels >= 1 and rate >= 1 and f0_floor > 0.0 and f0_ceil > f0_floor and frame_ms > 0.0
+    requires channels >= 1
+        and rate >= 1
+        and f0_floor > 0.0
+        and f0_ceil > f0_floor
+        and frame_ms > 0.0
     m := dio_mono_of(x, channels)
     f0, t := dio_mono(m, rate, f0_floor, f0_ceil, frame_ms)
     Track(f0: f0, times: t)
@@ -240,7 +244,13 @@ fn dio_suitable_fft(n int) int
     (2.0).pow(((n.to_float()).ln() / (2.0).ln()).to_int().to_float() + 1.0).to_int()
 
 # DIO on one channel: F0 per frame and the frames' times
-fn dio_mono(x List[float], fs int, f0_floor float, f0_ceil float, frame_period float) (List[float], List[float])
+fn dio_mono(
+    x List[float],
+    fs int,
+    f0_floor float,
+    f0_ceil float,
+    frame_period float,
+)(List[float], List[float])
     bands := 1 + ((f0_ceil / f0_floor).ln() / (2.0).ln() * 2.0).to_int()
     boundary := [f0_floor * (2.0).pow((i + 1).to_float() / 2.0) for i in 0..bands]
     y_length := 1 + x.len()
@@ -253,7 +263,17 @@ fn dio_mono(x List[float], fs int, f0_floor float, f0_ceil float, frame_period f
     mut cands := [List[float]() for _ in 0..bands]
     mut scores := [List[float]() for _ in 0..bands]
     par for b in 0..bands
-        cand, score := dio_band_candidates(boundary[b], afs, ys, y_length, fft_size, p, f0_floor, f0_ceil, times)
+        cand, score := dio_band_candidates(
+            boundary[b],
+            afs,
+            ys,
+            y_length,
+            fft_size,
+            p,
+            f0_floor,
+            f0_ceil,
+            times,
+        )
         cands[b] = cand
         scores[b] = score
     # the candidate with the lowest score per frame
@@ -267,7 +287,13 @@ fn dio_mono(x List[float], fs int, f0_floor float, f0_ceil float, frame_period f
                 best[i] = cands[j][i]
     (dio_fix_contour(frame_period, cands, best, f0_floor, 0.1), times)
 
-fn dio_spectrum_for_estimation(x List[float], y_length int, afs float, fft_size int, p fft.RealPlan) fft.Spectrum
+fn dio_spectrum_for_estimation(
+    x List[float],
+    y_length int,
+    afs float,
+    fft_size int,
+    p fft.RealPlan,
+) fft.Spectrum
     mut y := [0.0 for _ in 0..fft_size]
     for i in 0..x.len()
         y[i] = x[i]
@@ -304,8 +330,17 @@ fn dio_spectrum_for_estimation(x List[float], y_length int, afs float, fft_size 
     fft.Spectrum(re: re, im: im)
 
 ## One band's F0 candidate per frame and its score (lower is better).
-fn dio_band_candidates(boundary float, afs float, ys fft.Spectrum, y_length int, fft_size int, p fft.RealPlan,
-    f0_floor float, f0_ceil float, times List[float]) (List[float], List[float])
+fn dio_band_candidates(
+    boundary float,
+    afs float,
+    ys fft.Spectrum,
+    y_length int,
+    fft_size int,
+    p fft.RealPlan,
+    f0_floor float,
+    f0_ceil float,
+    times List[float],
+)(List[float], List[float])
     half := dio_mround(afs / boundary / 2.0)
     mut sig := dio_band_filtered(half, fft_size, ys, y_length, p)
     neg_at, neg := dio_zero_crossings(sig, y_length, afs)
@@ -339,12 +374,21 @@ fn dio_band_candidates(boundary float, afs float, ys fft.Spectrum, y_length int,
     (cand, score)
 
 ## The estimation signal low-passed by a Nuttall window 4*half long, delay removed.
-fn dio_band_filtered(half int, fft_size int, ys fft.Spectrum, y_length int, p fft.RealPlan) List[float]
+fn dio_band_filtered(
+    half int,
+    fft_size int,
+    ys fft.Spectrum,
+    y_length int,
+    p fft.RealPlan,
+) List[float]
     w := 4 * half
     mut lp := [0.0 for _ in 0..fft_size]
     for i in 0..w
         t := i.to_float() / (w.to_float() - 1.0)
-        lp[i] = 0.355768 - 0.487396 * (2.0 * float.PI * t).cos() + 0.144232 * (4.0 * float.PI * t).cos() - 0.012604 * (6.0 * float.PI * t).cos()
+        lp[i] = 0.355768 -
+            0.487396 * (2.0 * float.PI * t).cos()
+            + 0.144232 * (4.0 * float.PI * t).cos() -
+            0.012604 * (6.0 * float.PI * t).cos()
     ls := fft.rfft_at(p, lp, 0)
     mut re := ls.re
     mut im := ls.im
@@ -361,7 +405,7 @@ fn dio_band_filtered(half int, fft_size int, ys fft.Spectrum, y_length int, p ff
 
 ## Locations (s) and rates (Hz) of the intervals between positive-to-negative crossings of
 ## sig[0..len].
-fn dio_zero_crossings(sig List[float], len int, fs float) (List[float], List[float])
+fn dio_zero_crossings(sig List[float], len int, fs float)(List[float], List[float])
     mut edges := List[int]()
     for i in 0..(len - 1)
         if 0.0 < sig[i] and sig[i + 1] <= 0.0
@@ -417,7 +461,13 @@ fn dio_histc(x List[float], edges List[float]) List[int]
 
 # ---------------------------------------------------------------- post-processing
 
-fn dio_fix_contour(frame_period float, cands List[List[float]], best List[float], f0_floor float, allowed float) List[float]
+fn dio_fix_contour(
+    frame_period float,
+    cands List[List[float]],
+    best List[float],
+    f0_floor float,
+    allowed float,
+) List[float]
     n := best.len()
     vrm := (0.5 + 1000.0 / frame_period / f0_floor).to_int() * 2 + 1
     if n <= vrm
@@ -516,7 +566,9 @@ fn dio_refined(x List[float], fs int, at float, f0 float, p fft.RealPlan) float
     mut main := [0.0 for _ in 0..len]
     for i in 0..len
         t := (raw[i].to_float() - 1.0) / ffs - at
-        main[i] = 0.42 + 0.5 * (2.0 * float.PI * t / win_t).cos() + 0.08 * (4.0 * float.PI * t / win_t).cos()
+        main[i] = 0.42
+            + 0.5 * (2.0 * float.PI * t / win_t).cos()
+            + 0.08 * (4.0 * float.PI * t / win_t).cos()
     mut diff := [0.0 for _ in 0..len]
     diff[0] = -main[1] / 2.0
     for i in 1..(len - 1)
@@ -548,12 +600,20 @@ fn dio_tentative(power List[float], num List[float], fft_size int, fs float, f0 
         return 0.0
     dio_fix_f0(power, num, fft_size, fs, t, 6)
 
-fn dio_fix_f0(power List[float], num List[float], fft_size int, fs float, f0 float, harmonics int) float
+fn dio_fix_f0(
+    power List[float],
+    num List[float],
+    fft_size int,
+    fs float,
+    f0 float,
+    harmonics int,
+) float
     mut numer := 0.0
     mut denom := 0.0
     for i in 0..harmonics
         index := dio_mround(f0 * fft_size.to_float() / fs * (i + 1).to_float()).min(fft_size / 2)
-        inst := if power[index] == 0.0 then 0.0 else index.to_float() * fs / fft_size.to_float() + num[index] / power[index] * fs / 2.0 / float.PI
+        inst := if power[index]
+            == 0.0 then 0.0 else index.to_float() * fs / fft_size.to_float() + num[index] / power[index] * fs / 2.0 / float.PI
         amp := power[index].sqrt()
         numer += amp * inst
         denom += amp * (i + 1).to_float()
