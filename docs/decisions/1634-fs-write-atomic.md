@@ -1,8 +1,8 @@
-# XXXX. `fs.write_atomic`: replace a file through a rename
+# 1634. `fs.write_atomic`: replace a file through a rename
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
-- **Decided by:** AI (delegated, ADR 0076); number to be given by the integrator
+- **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 17 — Standard library; files
 - **Spec rules:** `std.fs.57` ([17-std.md](../spec/17-std.md))
 

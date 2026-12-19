@@ -259,7 +259,7 @@ with no member `key` (every one removed) when it is `none`: an object written fr
 out its missing optionals, as Swift's and serde's encoders do by default. It traps (`err.model.2`)
 unless `j` is an object. `j.strs(key str) List[str]?` is the string items of the array member
 `key`, other items skipped, and `none` when the member is missing or not an array.
-*([ADR XXXX](../decisions/XXXX-json-with-opt-strs.md))*
+*([ADR 1635](../decisions/1635-json-with-opt-strs.md))*
 
 ```ail rules=json.query.7
 fn bpm_of(found bool) float?

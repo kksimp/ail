@@ -537,7 +537,7 @@ digits), which is then renamed over `path` (std.fs.11). A reader, or a run after
 finds the old contents or the new ones and never a part. A failure removes the new file,
 leaves `path` as it was and names `path`. It makes no missing directory (`make_dir`,
 std.fs.7) and does not flush to the disk (`sync`, std.fs.38). It needs `fs` or `fs.write`.
-*([ADR XXXX](../decisions/XXXX-fs-write-atomic.md))*
+*([ADR 1634](../decisions/1634-fs-write-atomic.md))*
 
 ```ail rules=std.fs.57
 fn main() !

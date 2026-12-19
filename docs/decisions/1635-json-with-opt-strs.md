@@ -1,8 +1,8 @@
-# XXXX. `Json.with_opt` and `Json.strs`
+# 1635. `Json.with_opt` and `Json.strs`
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
-- **Decided by:** AI (delegated, ADR 0076); number to be given by the integrator
+- **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 17 — Standard library; JSON
 - **Spec rules:** `json.query.7`; amends `json.prelude.1` ([std-json.md](../spec/std-json.md))
 
