@@ -118,11 +118,13 @@ fn rows4q8_kernel(mut a Asm, vnni bool, kind int)
     a.alu_rr("add", R11, R10)
     a.alu_rr("add", R11, R9)
     a.bind(blk)
-    # The next four rows' weights at the same block.
-    a.prefetch(at(R11, 0), 1)
-    a.prefetch(at_index(R11, R8, 1, 0), 1)
-    a.prefetch(at_index(R11, R9, 1, 0), 1)
-    a.prefetch(at_index(R11, R10, 1, 0), 1)
+    # The four rows two quads on, at the same block: every cache line of it (an IQ4_XS super-block of 136 bytes spans
+    # three lines; points 64 bytes apart and its last byte hit each).
+    for d in (if bs > 64 then [0, 64, 128, bs - 1] else [0])
+        a.prefetch(at(R11, d), 1)
+        a.prefetch(at_index(R11, R8, 1, d), 1)
+        a.prefetch(at_index(R11, R9, 1, d), 1)
+        a.prefetch(at_index(R11, R10, 1, d), 1)
     if kind >= 10 and not q41
         # The super-block's four halves `d`, once for its eight blocks.
         q8r_halves(mut a, 9)
