@@ -6,9 +6,9 @@
 ##
 ## A `Plan` holds the factors and twiddles of one length; making one costs about
 ## as much as one transform, so code that transforms many blocks of one size
-## makes the plan once. Lengths whose prime factors are 2, 3, 5, 7, 11 and 13
-## run as a mixed-radix Stockham transform; other lengths run Bluestein's
-## algorithm on a power-of-two transform.
+## makes the plan once. Lengths whose prime factors are all 61 or less run as a
+## mixed-radix Stockham transform; other lengths run Bluestein's algorithm on a
+## power-of-two transform.
 
 PI2 := 6.283185307179586
 
@@ -37,10 +37,17 @@ fn factor(n int) List[int]
     while r % 4 == 0
         out.push(4)
         r = r / 4
-    for p in [2, 3, 5, 7, 11, 13]
+    for p in [2, 3, 5, 7]
         while r % p == 0
             out.push(p)
             r = r / p
+    # other odd factors up to 61 run as direct butterflies, cheaper than Bluestein
+    mut q := 11
+    while q <= 61 and r > 1
+        while r % q == 0
+            out.push(q)
+            r = r / q
+        q += 2
     if r != 1
         return List[int]()
     out
@@ -480,7 +487,7 @@ fn pass4_first(
         twist(t0r - t2r, t0i - t2i, twr[t + 1], twi[t + 1], o0 + 2, mut yr, mut yi)
         twist(t1r - t3r, t1i - t3i, twr[t + 2], twi[t + 2], o0 + 3, mut yr, mut yi)
 
-## Radix 11 or 13: a direct DFT of `r` points per butterfly.
+## Radix 11 to 61: a direct DFT of `r` points per butterfly.
 fn passg(
     r int,
     m int,
@@ -494,36 +501,64 @@ fn passg(
     mut yi List[float],
 )
     sm := s * m
-    cr := [(PI2 * j.to_float() / r.to_float()).cos() for j in 0..r]
-    ci := [0.0 - (PI2 * j.to_float() / r.to_float()).sin() for j in 0..r]
-    mut ar := [0.0 for _ in 0..r]
-    mut ai := [0.0 for _ in 0..r]
+    h := (r - 1) / 2
+    # cs[u * h + j - 1] = cos(2 pi j u / r), sn likewise, for u and j in 1..=h
+    mut cs := [0.0 for _ in 0..(h + 1) * h]
+    mut sn := [0.0 for _ in 0..(h + 1) * h]
+    for u in 1..h + 1
+        for j in 1..h + 1
+            e := (j * u) % r
+            cs[u * h + j - 1] = (PI2 * e.to_float() / r.to_float()).cos()
+            sn[u * h + j - 1] = (PI2 * e.to_float() / r.to_float()).sin()
+    # pairs a[j] + a[r - j] and a[j] - a[r - j]
+    mut pr := [0.0 for _ in 0..h]
+    mut pi := [0.0 for _ in 0..h]
+    mut mr := [0.0 for _ in 0..h]
+    mut mi := [0.0 for _ in 0..h]
     for q in 0..m
         t := at + (r - 1) * q
         i0 := s * q
         o0 := s * r * q
         for k in 0..s
-            for j in 0..r
-                ar[j] = xr[i0 + j * sm + k]
-                ai[j] = xi[i0 + j * sm + k]
-            for u in 0..r
-                mut br := 0.0
-                mut bi := 0.0
-                mut e := 0
-                for j in 0..r
-                    br += ar[j] * cr[e] - ai[j] * ci[e]
-                    bi += ar[j] * ci[e] + ai[j] * cr[e]
-                    e += u
-                    if e >= r
-                        e -= r
-                if u == 0
-                    yr[o0 + k] = br
-                    yi[o0 + k] = bi
-                else
-                    wr := twr[t + u - 1]
-                    wi := twi[t + u - 1]
-                    yr[o0 + u * s + k] = br * wr - bi * wi
-                    yi[o0 + u * s + k] = br * wi + bi * wr
+            a0r := xr[i0 + k]
+            a0i := xi[i0 + k]
+            mut sr := a0r
+            mut si := a0i
+            for j in 1..h + 1
+                br := xr[i0 + j * sm + k]
+                bi := xi[i0 + j * sm + k]
+                cr := xr[i0 + (r - j) * sm + k]
+                ci := xi[i0 + (r - j) * sm + k]
+                pr[j - 1] = br + cr
+                pi[j - 1] = bi + ci
+                mr[j - 1] = br - cr
+                mi[j - 1] = bi - ci
+                sr += br + cr
+                si += bi + ci
+            yr[o0 + k] = sr
+            yi[o0 + k] = si
+            for u in 1..h + 1
+                row := u * h
+                mut ur := a0r
+                mut ui := a0i
+                mut vr := 0.0
+                mut vi := 0.0
+                for j in 0..h
+                    c := cs[row + j]
+                    d := sn[row + j]
+                    ur += c * pr[j]
+                    ui += c * pi[j]
+                    vr += d * mi[j]
+                    vi -= d * mr[j]
+                # y[u] = U + V, y[r - u] = U - V, each times its twiddle
+                w1r := twr[t + u - 1]
+                w1i := twi[t + u - 1]
+                yr[o0 + u * s + k] = (ur + vr) * w1r - (ui + vi) * w1i
+                yi[o0 + u * s + k] = (ur + vr) * w1i + (ui + vi) * w1r
+                w2r := twr[t + r - u - 1]
+                w2i := twi[t + r - u - 1]
+                yr[o0 + (r - u) * s + k] = (ur - vr) * w2r - (ui - vi) * w2i
+                yi[o0 + (r - u) * s + k] = (ur - vr) * w2i + (ui - vi) * w2r
 
 fn bluestein(p Plan, mut re List[float], mut im List[float])
     n := p.n

@@ -1,8 +1,9 @@
-## std.stats (spec std.stats.1-12, ADR 1224): descriptive statistics over a
+## std.stats (spec std.stats.1-16, ADR 1224): descriptive statistics over a
 ## `List[float]`. Every function is pure and never traps: input it has no
 ## answer for (an empty list, a `p` outside 0 to 100, lists of different
 ## lengths) gives `none`. A list of `int` goes through `floats` first.
-## NaN is not handled: a list holding one gives unspecified results.
+## NaN is not handled (a list holding one gives unspecified results), except by
+## `nanmedian`, which leaves it out.
 
 ## `xs` as floats, so the functions below take a `List[int]` too (std.stats.1).
 pub fn floats(xs List[int]) List[float]
@@ -167,3 +168,60 @@ pub fn moving_average(xs List[float], n int) List[float]?
         if i >= n - 1
             out.push(total / n.to_float())
     out
+
+## The value of the piecewise-linear function through the points `(xp[i],
+## fp[i])` at each of `xs`, as NumPy's `interp`: `xp` increasing, the end
+## values held beyond the ends. `none` when `xp` is empty or `xp` and `fp`
+## differ in length (std.stats.13).
+pub fn interp(xs List[float], xp List[float], fp List[float]) List[float]?
+    n := xp.len()
+    if n == 0 or fp.len() != n
+        return none
+    mut out := [0.0 for _ in 0..xs.len()]
+    mut j := 0
+    for i in 0..xs.len()
+        v := xs[i]
+        if v <= xp[0]
+            out[i] = fp[0]
+        elif v >= xp[n - 1]
+            out[i] = fp[n - 1]
+        else
+            # xs is usually increasing: walk on from the last place, else search from the start
+            if xp[j] > v
+                j = 0
+            while xp[j + 1] < v
+                j += 1
+            x0 := xp[j]
+            x1 := xp[j + 1]
+            out[i] = if x1 == x0 then fp[j] else fp[j] + (fp[j + 1] - fp[j]) * (v - x0) / (x1 - x0)
+    out
+
+## The slope at each value, as NumPy's `gradient` with unit spacing: the
+## central difference inside, the one-sided difference at both ends. `none`
+## for fewer than two values (std.stats.14).
+pub fn gradient(xs List[float]) List[float]?
+    n := xs.len()
+    if n < 2
+        return none
+    mut g := [0.0 for _ in 0..n]
+    g[0] = xs[1] - xs[0]
+    g[n - 1] = xs[n - 1] - xs[n - 2]
+    for i in 1..n - 1
+        g[i] = (xs[i + 1] - xs[i - 1]) / 2.0
+    g
+
+## The index of the first largest value, as NumPy's `argmax`; `none` for an
+## empty list (std.stats.15).
+pub fn argmax(xs List[float]) int?
+    if xs.len() == 0
+        return none
+    mut best := 0
+    for i in 1..xs.len()
+        if xs[i] > xs[best]
+            best = i
+    best
+
+## The median of the values that are not NaN, as NumPy's `nanmedian`; `none`
+## when every value is NaN or the list is empty (std.stats.16).
+pub fn nanmedian(xs List[float]) float?
+    median([x for x in xs if not x.is_nan()])
