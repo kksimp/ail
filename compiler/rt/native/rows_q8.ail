@@ -240,8 +240,8 @@ fn vec_fold_q8kk(blk int)
         w += load64(blk + 48)
         out += kb
 
-## Whether `xt` is the three raw digit planes of one token (`pa ++ pb ++ pc`, `3 * 32 * nb` bytes) for Q8_0 rows of `nb`
-## blocks: `rows_q8_0` with `cx` empty and one number of `sx` a block (type.bytes.33).
+## Whether `xt` is the three raw digit planes of one token (`pa ++ pb ++ pc`, `3 * 32 * nb` bytes) for Q8_0 or Q4_0 rows of
+## `nb` blocks: `rows_q8_0` or `rows_q4_0` with `cx` empty and one number of `sx` a block (type.bytes.33).
 fn rows_q8_raw3(xt str, sx List[float], cx List[float], nb int) bool
     load64(str_addr(xt)) == 96 * nb and load64(list_addr(sx)) == nb and load64(list_addr(cx)) == 0
 
@@ -249,10 +249,21 @@ fn rows_q8_raw3(xt str, sx List[float], cx List[float], nb int) bool
 ## planes' exact sums `s0`, `s1`, `s2` joined as `v = s0 + 256 * s1 + 65536 * s2` (an integer), and each row adds its blocks
 ## in order as `acc = acc + d * sx * v`, the bits of the three-lane path. Four rows at a time in one kernel where it is
 ## assembled (`rt.vec_rows4q8_3`, `rt.vec_rows4q8_3a`), the rest by `rows4q83_def`. The words of `blk` are those of
-## `rows_q8_one` (8 the first plane, 72 unused) and 80 the bytes of a plane.
-fn rows_q8_one3(ys List[float], w str, wo int, xt str, sx List[float], nb int, r0 int, r1 int)
+## `rows_q8_one` (8 the first plane, 72 unused) and 80 the bytes of a plane. `q4`: the rows are Q4_0 (blocks of 18 bytes,
+## weights the nibble less 8), the same way by `rt.vec_rows4q8_3q4` and `_3q4a`, the rest by `rows4q43_def`.
+fn rows_q8_one3(
+    q4 bool,
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
     rows := r1 - r0
-    rb := 34 * nb
+    rb := (if q4 then 18 else 34) * nb
     mut blk := rows_scratch(128)
     if blk == 0
         blk = alloc_raw(128, KIND_ATOMIC)
@@ -270,10 +281,7 @@ fn rows_q8_one3(ys List[float], w str, wo int, xt str, sx List[float], nb int, r
     if rows >= 4 and rows4q8_ok()
         quads := rows / 4
         store64(blk + 16, quads)
-        if rows4_a2()
-            vec_rows4q8_3a(blk)
-        else
-            vec_rows4q8_3(blk)
+        rows4q83_run(blk, q4)
         done = 4 * quads
     if done < rows and done >= 4
         # The last one to three rows by one more pass of the kernel over the last four: the rows it computes again are
@@ -283,19 +291,31 @@ fn rows_q8_one3(ys List[float], w str, wo int, xt str, sx List[float], nb int, r
         store64(blk + 32, load64(list_addr(sx) + 16))
         store64(blk + 40, y + 8 * (rows - 4))
         store64(blk + 16, 1)
-        if rows4_a2()
-            vec_rows4q8_3a(blk)
-        else
-            vec_rows4q8_3(blk)
+        rows4q83_run(blk, q4)
         done = rows
-    if rows < 4 and rows4q8_ok() and rows_q8_few(blk, w, wo, rb, r0, r1, y, true)
+    if rows < 4 and not q4 and rows4q8_ok() and rows_q8_few(blk, w, wo, rb, r0, r1, y, true)
         done = rows
     if done < rows
         store64(blk, wa + done * rb)
         store64(blk + 40, y + 8 * done)
         store64(blk + 16, rows - done)
-        rows4q83_def(blk)
+        if q4
+            rows4q43_def(blk)
+        else
+            rows4q83_def(blk)
     store64(yq, load64(yq) + rows)
+
+## `blk[16]` groups of four rows by the three-plane kernel of Q8_0 or (`q4`) Q4_0 (the AVX2 form where `rows4_a2`).
+fn rows4q83_run(blk int, q4 bool)
+    if q4
+        if rows4_a2()
+            vec_rows4q8_3q4a(blk)
+        else
+            vec_rows4q8_3q4(blk)
+    elif rows4_a2()
+        vec_rows4q8_3a(blk)
+    else
+        vec_rows4q8_3(blk)
 
 ## The fused three-plane kernels (these bodies are their definitions): `blk[16]` groups of four rows.
 fn vec_rows4q8_3(blk int)
@@ -304,6 +324,41 @@ fn vec_rows4q8_3(blk int)
 
 fn vec_rows4q8_3a(blk int)
     vec_rows4q8_3(blk)
+
+## The Q4_0 three-plane kernels (these bodies are their definitions): `blk[16]` groups of four rows.
+fn vec_rows4q8_3q4(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q43_def(blk)
+
+fn vec_rows4q8_3q4a(blk int)
+    vec_rows4q8_3q4(blk)
+
+## `blk[16]` Q4_0 rows against the three planes, one at a time: weight `i` of a block is the low nibble of byte `2 + i`
+## (`i < 16`) or the high nibble of byte `2 + i - 16`, less 8.
+fn rows4q43_def(blk int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    rb := load64(blk + 56)
+    ps := load64(blk + 80)
+    for _r in 0..load64(blk + 16)
+        mut acc := 0.0
+        for b in 0..nb
+            bp := w + 18 * b
+            mut v := 0
+            for p in 0..3
+                mut s := 0
+                for i in 0..16
+                    q := load8(bp + 2 + i)
+                    s += (q.bit_and(15) - 8) * rows_q8_i8(load8(x + p * ps + 32 * b + i))
+                    s += (q.shr(4) - 8) * rows_q8_i8(load8(x + p * ps + 32 * b + 16 + i))
+                v += s.shl(8 * p)
+            acc = acc + rows_f16(bp) * loadf(sxd + 8 * b) * v.to_float()
+        storef(out, acc)
+        out += 8
+        w += rb
 
 ## `blk[16]` rows against the three planes, one at a time.
 fn rows4q83_def(blk int)
