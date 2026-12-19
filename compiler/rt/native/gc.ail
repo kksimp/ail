@@ -184,6 +184,13 @@ GCM_SCAN := 0
 GCM_ALONE := 1
 GCM_HELP := 2
 
+## A stack entry with this bit is a block of a small page the loop found and
+## did not mark yet. Each mark stack has a ring of `GCM_RING` entries, its
+## head and its count in the `GCM_RING_WORDS` words before its base.
+GCM_DEFER := 2
+GCM_RING := 8
+GCM_RING_WORDS := 10
+
 ## The marking loop (#1974): scan the words from `from` to `to`, then, with
 ## `mode` not `GCM_SCAN`, pop the queued objects and scan each until the stack is empty.
 ## One loop for both, with the state block's words read once, so an object
@@ -202,6 +209,10 @@ fn gc_mark_loop(c int, from int, to int, mode int)
     pages := load64(h + 8 * H_PAGES)
     mut p := from
     mut end := to
+    # The ring's next slot (GCM_RING).
+    mut rh := 0
+    # The last block popped that was already marked.
+    mut seen := 0
     while true
         while p < end
             w := load64(p)
@@ -224,7 +235,21 @@ fn gc_mark_loop(c int, from int, to int, mode int)
                         if tag == 6
                             # A leaf block (mem.gc.7): a byte of the side map, the block unread.
                             store8(load64(h + 8 * H_LMAP) + pi * LMAP_STRIDE + k, 1)
+                        elif mode != GCM_SCAN
+                            if bs == seen
+                                continue
+                            # The header is read when the block is popped, after
+                            # the prefetch has brought it in (GCM_DEFER).
+                            prefetch(bs)
+                            mut n := load64(c + 16)
+                            if n >= load64(c + 8)
+                                gc_stack_full(c)
+                                n = load64(c + 16)
+                            store64(load64(c) + 8 * n, bs + GCM_DEFER)
+                            store64(c + 16, n + 1)
                         else
+                            # A root scan marks at once: the low-pause marker
+                            # reads its stacks too (gc_inc.ail).
                             hd := load64(bs)
                             kind := hd.bit_and(255)
                             if kind != 0 and hd.bit_and(256) == 0
@@ -245,11 +270,45 @@ fn gc_mark_loop(c int, from int, to int, mode int)
         if mode == GCM_HELP and n >= GCP_SHARE and atomic_load(g + 16) == 0
             gc_par_spill(c)
             n = load64(c + 16)
-        if n == 0
-            return
-        n -= 1
-        store64(c + 16, n)
-        bs := load64(load64(c) + 8 * n)
+        # The next object comes through the ring of `GCM_RING` slots before the
+        # stack's base: an entry is prefetched when it goes in, and the one it
+        # replaces, put in `GCM_RING` pops earlier, comes out. Empty slots are 0,
+        # and every slot is empty when the loop returns.
+        ring := load64(c) - 8 * GCM_RING_WORDS
+        mut bs := load64(ring + 8 * rh)
+        if n > 0
+            n -= 1
+            store64(c + 16, n)
+            e := load64(load64(c) + 8 * n)
+            prefetch(e.bit_and(-4))
+            store64(ring + 8 * rh, e)
+            rh = (rh + 1).bit_and(GCM_RING - 1)
+            if bs == 0
+                continue
+        else
+            # The stack is empty: take what is left in the ring.
+            mut k := 0
+            while bs == 0 and k < GCM_RING
+                rh = (rh + 1).bit_and(GCM_RING - 1)
+                bs = load64(ring + 8 * rh)
+                k += 1
+            if bs == 0
+                return
+            store64(ring + 8 * rh, 0)
+            rh = (rh + 1).bit_and(GCM_RING - 1)
+        if bs.bit_and(GCM_DEFER) != 0
+            # Found by the loop, not yet marked: mark it now, scan it unless a leaf.
+            bs -= GCM_DEFER
+            hd0 := load64(bs)
+            kind0 := hd0.bit_and(255)
+            if kind0 == 0 or hd0.bit_and(256) != 0
+                # Found again, often one shared object: the next find of it is
+                # dropped before it is queued.
+                seen = bs
+                continue
+            store64(bs, hd0.bit_or(256))
+            if kind0 == KIND_STR or kind0 == KIND_BYTES or kind0 == KIND_ATOMIC
+                continue
         hd := load64(bs)
         p = bs + 8
         end = p + hd.shr(16) / 8 * 8
