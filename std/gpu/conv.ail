@@ -53,13 +53,37 @@ pub CONV_TN := 64
 ## parameters `sa` and `sib` (`ch` each; `exp(alpha)` and `1 / (exp(beta) + 1e-9)`), residual `res` (read at the output's
 ## place when `s.res`), output `out`. Unused buffers may be any buffer. Elements read must lie inside `x`: pad the rows
 ## with zero rows (the snake of 0 is 0).
-pub fn Conv.job(self, w gpu.Buffer, x gpu.Buffer, b gpu.Buffer, sa gpu.Buffer, sib gpu.Buffer, res gpu.Buffer, out gpu.Buffer, s Shape) gpu.Job
+pub fn Conv.job(
+    self,
+    w gpu.Buffer,
+    x gpu.Buffer,
+    b gpu.Buffer,
+    sa gpu.Buffer,
+    sib gpu.Buffer,
+    res gpu.Buffer,
+    out gpu.Buffer,
+    s Shape,
+) gpu.Job
     tiles := ((s.n + CONV_TM - 1) / CONV_TM) * ((s.heads + CONV_TN - 1) / CONV_TN)
     flags := (if s.snake then 1 else 0) + (if s.res then 2 else 0) + (if s.bias then 4 else 0)
     gpu.Job(
         p: self.p,
         bufs: [w, x, b, sa, sib, res, out],
-        consts: [s.n, s.heads, s.k, s.step, s.xbase, s.ch, s.rj, s.ostride, s.om, s.oa, s.orows, flags, s.pw],
+        consts: [
+            s.n,
+            s.heads,
+            s.k,
+            s.step,
+            s.xbase,
+            s.ch,
+            s.rj,
+            s.ostride,
+            s.om,
+            s.oa,
+            s.orows,
+            flags,
+            s.pw,
+        ],
         n: tiles * 256,
         tg: 256,
     )
