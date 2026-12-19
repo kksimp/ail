@@ -4,7 +4,8 @@ Chapter key: `std`
 
 > **Status:** Draft (ADR 0949). Part 1 (clips,
 > mixing, WAV) is written in AIL in `std/audio/audio.ail` and tested by
-> `tests/cases/std_audio.ail`. Part 2 (devices) is built for macOS.
+> `tests/cases/std_audio.ail`; the file writers are `std/audio/wav.ail` and
+> `std/audio/flac.ail` (tests `std_audio_wav`, `std_audio_flac_encode`). Part 2 (devices) is built for macOS.
 
 **std.audio.1** — `use std.audio` imports a standard module written in AIL.
 A `Clip` has `rate` (Hz), `channels` and `samples`: interleaved floats in
@@ -24,9 +25,12 @@ else `AudioError`. `mix` sums, clamps to `-1.0..1.0`, and lasts as long as the l
 
 **std.audio.6** — `to_mono(c)` averages channels; `resample(c, rate)` is linear.
 
-**std.audio.7** — `decode_wav(b bytes) Clip ! AudioError` reads RIFF/WAVE 16-bit
-PCM; other chunks are skipped; 32-bit float is refused for now.
-`encode_wav(c) bytes` writes 16-bit PCM, clamping.
+**std.audio.7** — `decode_wav(b bytes) Clip ! AudioError` reads RIFF/WAVE
+integer PCM of 8, 16, 24 or 32 bits and IEEE float of 32 or 64 bits, with a
+plain or a `WAVE_FORMAT_EXTENSIBLE` format chunk; other chunks are skipped.
+An integer is divided by 2^(bits-1) (8-bit is unsigned around 128).
+`encode_wav(c) bytes` writes 16-bit PCM, clamping; `std.audio.wav` writes the
+other kinds (std.audio.23). *(ADR 1623)*
 
 **std.audio.8** — `to_pcm16(c) bytes` is the clip as raw little-endian 16-bit
 PCM, interleaved, clamped; `from_pcm16(b, rate, channels) Clip` is the reverse.
@@ -35,6 +39,43 @@ PCM, interleaved, clamped; `from_pcm16(b, rate, channels) Clip` is the reverse.
 of 8 to 24 bits per sample: constant, verbatim, fixed and LPC subframes,
 rice residuals, and the stereo modes (left/side, side/right, mid/side). The
 CRCs and the MD5 are not checked. Other data fails with `AudioError`. *(ADR 0974)*
+
+## Files
+
+**std.audio.23** — `use std.audio.wav`. `encode(c Clip, k Kind) bytes` writes
+a WAV file of `enum Kind` `Int16`, `Int24`, `Int32` or `Float32` (`bits(k)` is
+16, 24, 32, 32). An integer sample is `c` times 2^(bits-1), rounded to the
+nearest integer (ties to even) and clamped to the kind's range; a `Float32`
+sample is the `f32` nearest `c`, unclamped. The layout is FFmpeg's: a 16-byte
+`fmt ` chunk for 16-bit PCM of at most two channels and 48 kHz, otherwise
+`WAVE_FORMAT_EXTENSIBLE` with FFmpeg's default speaker mask for 1 to 8
+channels (0 above), a `fact` chunk for float, and a pad byte after odd data.
+So a file is byte for byte the one `ffmpeg -c:a pcm_s16le|pcm_s24le|pcm_s32le|pcm_f32le
+-bitexact` writes from the same samples on the grid. *(ADR 1623)*
+
+**std.audio.24** — `encode16_dither(c, seed int) bytes` is `encode(c, Int16)`
+with high-passed triangular dither added before rounding: per channel, the
+difference of two successive uniform values in -0.5..0.5 steps from a 31-bit
+linear congruential generator started at `seed`, so a seed always gives the
+same file. *(ADR 1623)*
+
+**std.audio.25** — `use std.audio.flac`. `encode(c Clip, bits int) bytes ! AudioError`
+writes a FLAC file of 8 to 24 bits per sample, 1 to 8 channels and rates up
+to 655350 Hz; anything else is an `AudioError`. Samples are quantized as
+std.audio.23 does. The stream is STREAMINFO (with the MD5 of the samples) and
+frames of 4096 samples (the last shorter), each with its CRC-8 and CRC-16.
+`decode_flac` (std.audio.11) and every FLAC decoder read it back to the same
+integers. *(ADR 1623)*
+
+**std.audio.26** — The encoder's choices match libFLAC and FFmpeg at their
+default level: per subframe the smallest of constant, verbatim, the best fixed
+predictor (by the sum of absolute residuals) and LPC up to order 8 from the
+Welch-windowed autocorrelation (Levinson-Durbin, order chosen by the
+predicted error, 15-bit coefficients); shared low zero bits are removed;
+residuals are Rice coded in up to 2^8 partitions (parameter by the sum
+estimate). A stereo frame is left/right, left/side, side/right or mid/side,
+picked by the order-2 residual sums as FFmpeg picks it. Frames are encoded
+on all cores; the output does not depend on the number of cores. *(ADR 1623)*
 
 ## Devices
 
@@ -82,6 +123,9 @@ plays in a task off the audio thread.
 - Callbacks from the audio thread into AIL: break `ffi.decl.3` and risk GC pauses in real time.
 - Linking SDL, miniaudio or PortAudio: custom tooling by default (ADR 0009).
 - Integer sample clips: float keeps mixing and DSP simple; WAV encode converts.
+- A `WavFormat` struct with free bit depth and tag: four kinds cover every file the app and the stores use (ADR 1623).
+- libFLAC's Tukey(0.5) window for FLAC LPC: 3 to 10% larger files than Welch on lowpassed music (ADR 1623).
+- Planning all four stereo modes per frame: 0.2% smaller, twice the work (ADR 1623).
 
 ## Examples
 
@@ -156,6 +200,35 @@ fn main() !
     print(audio.frames(c))
 ```
 
+```ail rules=std.audio.7,std.audio.23,std.audio.24
+use std.audio
+use std.audio.wav
+
+fn main() !
+    t := audio.tone(440.0, 10, 48000, 0.5)
+    b := wav.encode(t, wav.Kind.Int24)
+    print(b.len())
+    back := audio.decode_wav(b)?
+    print(audio.frames(back) == audio.frames(t))
+    print(wav.encode16_dither(t, 1) == wav.encode16_dither(t, 1))
+```
+
+```ail rules=std.audio.25,std.audio.26
+use std.audio
+use std.audio.flac
+
+fn main() !
+    t := audio.tone(440.0, 100, 44100, 0.5)
+    f := flac.encode(t, 16)?
+    print(f.len() < audio.frames(t) * 2)
+    back := audio.decode_flac(f)?
+    print(audio.frames(back))
+    bad := flac.encode(t, 32) else err
+        print("error: {err}")
+        return
+    print(bad.len())
+```
+
 ```ail norun rules=std.audio.12
 use std.audio
 use std.audio.device
@@ -187,5 +260,5 @@ fn main() !
 
 ## Open
 
-Vorbis and MP3 decoders (FLAC is done, ADR 0974); spatial audio; f32 sample storage for tokens and speed
+Vorbis and MP3 decoders (FLAC is done, ADR 0974); the MP3 encoder (next); spatial audio; f32 sample storage for tokens and speed
 once `List[f32]` is native-fast.
