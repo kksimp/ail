@@ -89,6 +89,11 @@ fn rows4q8_kernel(mut a Asm, vnni bool, kind int)
         a.mov_mr(at(RSP, 0), RAX)
         a.mov_ri(RAX, if kind == 14 then 4624915342332788736 else 4620130267728707584)
         a.mov_mr(at(RSP, 8), RAX)
+        # At [rsp + 16]: the bytes that put the four rows' `d` halves before their `m` halves (`q41r_halves`).
+        a.mov_ri(RAX, 940136352262127872)
+        a.mov_mr(at(RSP, 16), RAX)
+        a.mov_ri(RAX, 1084816697938281218)
+        a.mov_mr(at(RSP, 24), RAX)
     a.mov_rm(R8, at(RDI, 56))
     a.mov_rr(R9, R8)
     a.alu_rr("add", R9, R8)
@@ -378,12 +383,30 @@ fn q8r_block(mut a Asm, vnni bool, kind int, k int)
     a.vpd256_rrr("fmul", 0, 2, 0)
     a.vpd256_rrr("fadd", 11, 11, 0)
 
+## Q4_1's and Q5_1's four rows' `d` (ymm2) and `m` (ymm1) as doubles, as `q8r_halves` and `q8r_halves_at(.., 2)` make
+## them: each row's two halves read as one doubleword, the eight halves put in order `d` then `m` (`vpshufb` by the bytes at [rsp + 16]),
+## made singles at once and the two halves of the register made doubles.
+fn q41r_halves(mut a Asm)
+    a.vmovss_rm(2, q4r_row(0, 0))
+    for r in 1..4
+        a.iq3_vpinsrd_m(2, 2, q4r_row(r, 0), r)
+    a.vpshufb_m(0, 2, 2, at(RSP, 16))
+    a.q41r_cvtph2ps_y(2, 2)
+    a.vextractf128_hi(1, 2)
+    a.vcvtps2pd(2, 2)
+    a.vcvtps2pd(1, 1)
+
+## `vcvtph2ps ymm, xmm`.
+fn Asm.q41r_cvtph2ps_y(mut self, dst int, src int)
+    self.vex_prefix_l(1, 2, 0, dst, 0, src, 0, 1)
+    self.byte(19)
+    self.modrm_reg(dst, src)
+
 ## Q4_1's and Q5_1's fold of the four rows' `v = sum((2 * q - K) * x)` (doubles in ymm0, exact): `h = 0.5 * d` and
 ## `c = 7.5 * d + m` (15.5 for Q5_1; the doubles at [rsp] and [rsp + 8]), then `acc = acc + (h * (sx * v) + c * cx)`,
 ## each multiply and add one `vmulpd` or `vaddpd` as `rq41_def` has them. ymm1, ymm2, ymm14 and ymm15 scratch.
 fn q41r_fold(mut a Asm)
-    q8r_halves(mut a, 2)
-    q8r_halves_at(mut a, 1, 2)
+    q41r_halves(mut a)
     a.vbroadcastsd_m(15, at(RSP, 8))
     a.vpd256_rrr("fmul", 15, 15, 2)
     a.vpd256_rrr("fadd", 15, 15, 1)
