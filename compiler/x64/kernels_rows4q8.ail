@@ -39,6 +39,8 @@ pub fn is_rows4q8_kernel(name str) bool
         or name == "rt.vec_fold_q8kk"
         or name == "rt.vec_rows4q8_3"
         or name == "rt.vec_rows4q8_3a"
+        or name == "rt.vec_rows4q8_3q4"
+        or name == "rt.vec_rows4q8_3q4a"
 
 pub fn gen_rows4q8_kernel(mut a Asm, name str)
     if name == "rt.vec_rows4q8_ok"
@@ -48,7 +50,8 @@ pub fn gen_rows4q8_kernel(mut a Asm, name str)
         fold_q8kk(mut a)
         return
     if name.starts_with("rt.vec_rows4q8_3")
-        rows4q83_kernel(mut a, name == "rt.vec_rows4q8_3")
+        q4 := name.starts_with("rt.vec_rows4q8_3q4")
+        rows4q83_kernel(mut a, not name.ends_with("a"), if q4 then 0 else 1)
         return
     vnni := not name.ends_with("a")
     q5 := name.starts_with("rt.vec_rows4q8_q5") and not name.starts_with("rt.vec_rows4q8_q51")
@@ -539,9 +542,26 @@ fn fold_q8kk(mut a Asm)
 ## by `vphaddd` and made doubles (exact) in ymm4, ymm5 and ymm6; `v = s0 + 256 * s1 + 65536 * s2` in doubles is the exact
 ## integer (under 2^34), and `acc = acc + d * sx * v` is `vmulpd` of `d` (the rows' halves) by `sx`, of that by `v`, and
 ## `vaddpd`. rbx the bytes of a plane, ymm7 256.0, ymm8 65536.0; the rest as `vec_rows4q8_1`.
-fn rows4q83_kernel(mut a Asm, vnni bool)
+## `rt.vec_rows4q8_3q4` and `_3q4a` (`kind` 0) are the same loop over Q4_0 blocks of 18 bytes (`rows_q4_0`, definition
+## `rows4q43_def`): each block's four rows' weights are made once by `q8x_weights` (the nibble less 8) into the stack at
+## `[rsp + 96 + 32 r]` and the three planes meet them there; `q8x_consts`' ymm4 to ymm6 are kept at `[rsp]` to `[rsp + 64]`.
+fn rows4q83_kernel(mut a Asm, vnni bool, kind int)
+    q4 := kind == 0
+    bs := if q4 then 18 else 34
     for r in [RBX, F12, F14, F15]
         a.push(r)
+    if q4
+        a.alu_ri("sub", RSP, Q4R3_BYTES)
+        q8x_consts(mut a, 0)
+        for c in 0..3
+            a.vmovdqu_mr(1, at(RSP, 32 * c), 4 + c)
+        if not vnni
+            # 1 and 256 in every word (`q43_planes_a2`).
+            for c in 0..4
+                a.mov_ri(RAX, 281479271743489)
+                a.mov_mr(at(RSP, 224 + 8 * c), RAX)
+                a.mov_ri(RAX, 72058693566333184)
+                a.mov_mr(at(RSP, 256 + 8 * c), RAX)
     a.mov_rm(R8, at(RDI, 56))
     a.mov_rr(R9, R8)
     a.alu_rr("add", R9, R8)
@@ -571,21 +591,30 @@ fn rows4q83_kernel(mut a Asm, vnni bool)
     a.prefetch(at_index(R11, R8, 1, 0), 1)
     a.prefetch(at_index(R11, R9, 1, 0), 1)
     a.prefetch(at_index(R11, R10, 1, 0), 1)
-    for p in 0..3
-        m := if p == 0 then at(RCX, 0) else at_index(RCX, RBX, p, 0)
-        q8r_plane(mut a, vnni, m)
-        a.vcvtdq2pd_y(4 + p, 0)
-    a.vpd256_rrr("fmul", 5, 5, 7)
+    if q4
+        for c in 0..3
+            a.vmovdqu_rm(1, 4 + c, at(RSP, 32 * c))
+        for r in 0..4
+            q8x_weights(mut a, 0, r, 2)
+            a.vmovdqu_mr(1, at(RSP, 96 + 32 * r), 14)
+    if q4 and not vnni
+        q43_planes_a2(mut a)
+    else
+        for p in 0..3
+            m := if p == 0 then at(RCX, 0) else at_index(RCX, RBX, p, 0)
+            q8r_plane(mut a, vnni, m, q4)
+            a.vcvtdq2pd_y(4 + p, 0)
+        a.vpd256_rrr("fmul", 5, 5, 7)
+        a.vpd256_rrr("fadd", 4, 4, 5)
     a.vpd256_rrr("fmul", 6, 6, 8)
-    a.vpd256_rrr("fadd", 4, 4, 5)
     a.vpd256_rrr("fadd", 4, 4, 6)
     q8r_halves(mut a, 2)
     a.vbroadcastsd_m(1, at(F14, 0))
     a.vpd256_rrr("fmul", 2, 2, 1)
     a.vpd256_rrr("fmul", 4, 2, 4)
     a.vpd256_rrr("fadd", 11, 11, 4)
-    a.alu_ri("add", RSI, 34)
-    a.alu_ri("add", R11, 34)
+    a.alu_ri("add", RSI, bs)
+    a.alu_ri("add", R11, bs)
     a.alu_ri("add", RCX, 32)
     a.alu_ri("add", F14, 8)
     a.alu_ri("sub", F12, 1)
@@ -598,13 +627,59 @@ fn rows4q83_kernel(mut a Asm, vnni bool)
     a.alu_mi("sub", at(RDI, 16), 1)
     a.jcc(CC_NE, quad)
     a.vzeroupper()
+    if q4
+        a.alu_ri("add", RSP, Q4R3_BYTES)
     for r in [F15, F14, F12, RBX]
         a.pop(r)
     a.ret()
 
-## The four rows' exact sums of the Q8_0 block at rsi against the 32 activation bytes at `m`, gathered in xmm0 (lane `r`
-## row `r`), as `q8r_block` makes them for kind 1.
-fn q8r_plane(mut a Asm, vnni bool, m Mem)
+## The stack of `rt.vec_rows4q8_3q4`: `q8x_consts`' three registers, the four rows' weights of the block, then 1 and 256
+## in every word (224, 256; the AVX2 form).
+Q4R3_BYTES := 288
+
+## The three planes of a Q4_0 block against the four rows' weights on the stack without VNNI: per plane the activations'
+## sizes (`vpabsb`; -128 is 128) meet each row's weights with the activations' signs (`vpsignb`) by `vpmaddubsw` (at most
+## 2 * 128 * 8 a word), then `vpmaddwd` by 1 (planes 0 and 2) or 256 (plane 1). Row `r`'s `s0 + 256 * s1` gathers in ymm`r`
+## and its `s2` in ymm4, ymm5, ymm6, ymm9; both are exact (a block's `s0 + 256 * s1` is under 2^24). They leave as doubles,
+## `s0 + 256 * s1` in ymm4 and `s2` in ymm6 (lane `r` row `r`), which the caller joins as `v`: every value is an exact
+## integer, so `v` is the one `q8r_plane`'s three planes give.
+fn q43_planes_a2(mut a Asm)
+    s2 := [4, 5, 6, 9]
+    for p in 0..3
+        m := if p == 0 then at(RCX, 0) else at_index(RCX, RBX, p, 0)
+        a.vmovdqu_rm(1, 13, m)
+        a.vpabsb_r(1, 12, 13)
+        for r in 0..4
+            a.vmovdqu_rm(1, 14, at(RSP, 96 + 32 * r))
+            a.vpsignb(1, 14, 14, 13)
+            a.vpmaddubsw(1, 14, 12, 14)
+            if p == 0
+                a.vpmaddwd_m(1, r, 14, at(RSP, 224))
+            elif p == 1
+                a.vpmaddwd_m(1, 14, 14, at(RSP, 256))
+                a.vpaddd(1, r, r, 14)
+            else
+                a.vpmaddwd_m(1, s2[r], 14, at(RSP, 224))
+    a.vphaddd(1, 0, 0, 1)
+    a.vphaddd(1, 2, 2, 3)
+    a.vphaddd(1, 0, 0, 2)
+    a.vextracti128_hi(1, 0)
+    a.vpaddd(0, 0, 0, 1)
+    a.vphaddd(1, 4, 4, 5)
+    a.vphaddd(1, 6, 6, 9)
+    a.vphaddd(1, 4, 4, 6)
+    a.vextracti128_hi(5, 4)
+    a.vpaddd(0, 4, 4, 5)
+    a.vcvtdq2pd_y(6, 4)
+    a.vcvtdq2pd_y(4, 0)
+
+## Row `r`'s 32 weights for `q8r_plane`: the Q8_0 block's at rsi, or the Q4_0 weights made on the stack (`st`).
+fn q8r_wrow(r int, st bool) Mem
+    if st then at(RSP, 96 + 32 * r) else q4r_row(r, 2)
+
+## The four rows' exact sums of the Q8_0 block at rsi (or of the weights on the stack, `st`) against the 32 activation bytes
+## at `m`, gathered in xmm0 (lane `r` row `r`), as `q8r_block` makes them for kind 1.
+fn q8r_plane(mut a Asm, vnni bool, m Mem, st bool)
     if vnni
         a.vmovdqu_rm(1, 13, m)
         a.vpxor(1, 12, 12, 12)
@@ -612,7 +687,7 @@ fn q8r_plane(mut a Asm, vnni bool, m Mem)
         a.vpxor(1, 14, 14, 14)
         a.vpsubd(1, 12, 14, 12)
         for r in 0..4
-            a.vpxor_m(1, 14, 10, q4r_row(r, 2))
+            a.vpxor_m(1, 14, 10, q8r_wrow(r, st))
             a.vmovdqa_rr(1, r, 12)
             a.vpdpbusd(1, r, 14, 13)
     else
@@ -621,7 +696,7 @@ fn q8r_plane(mut a Asm, vnni bool, m Mem)
         a.vpsraw_i(1, 12, 12, 8)
         a.vpsraw_i(1, 13, 13, 8)
         for r in 0..4
-            a.vmovdqu_rm(1, 14, q4r_row(r, 2))
+            a.vmovdqu_rm(1, 14, q8r_wrow(r, st))
             a.vpsraw_i(1, 15, 14, 8)
             a.vpsllw_i(1, 14, 14, 8)
             a.vpsraw_i(1, 14, 14, 8)

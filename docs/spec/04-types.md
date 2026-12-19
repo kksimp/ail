@@ -1913,10 +1913,10 @@ fn main()
 Q4_0 and Q8_0 with `cx` empty (three lanes a token): `term = d * sx * v`; with `cx` as long as `sx` (one lane a token):
 `term = d * (sx * v + cx)`. Q4_K, one lane a token and `cx` empty (else a trap): `term = sx * (d * sumi - dmin * summs)`, `d`
 and `dmin` the first two half-precision numbers of the super-block and `sumi`, `summs` the two sums of `type.bytes.30`.
-Every row and token adds its blocks in order as `acc = acc + term`, unfused. For one token `rows_q4_k` and `rows_q8_0` also take
-the three digit planes as they are (`xt` of `3 * 256 * nb` bytes for Q4_K and `3 * 32 * nb` for Q8_0, `sx` one number a
-block or super-block, `cx` empty), `v = s0 + 256 * s1 + 65536 * s2`. Traps as for `type.bytes.32`. *(ADR 1346, ADR 1452,
-ADR 1586)*
+Every row and token adds its blocks in order as `acc = acc + term`, unfused. For one token `rows_q4_k`, `rows_q8_0` and
+`rows_q4_0` also take the three digit planes as they are (`xt` of `3 * 256 * nb` bytes for Q4_K and `3 * 32 * nb` for Q8_0
+and Q4_0, `sx` one number a block or super-block, `cx` empty), `v = s0 + 256 * s1 + 65536 * s2`. Traps as for
+`type.bytes.32`. *(ADR 1346, ADR 1452, ADR 1586, ADR NNNN provisional)*
 
 ```ail rules=type.bytes.32,type.bytes.33
 fn main()

@@ -23,6 +23,7 @@ pub fn is_rows4q8_kernel(name str) bool
         or name == "rt.vec_rows4q8_xk"
         or name == "rt.vec_fold_q8kk"
         or name == "rt.vec_rows4q8_3"
+        or name == "rt.vec_rows4q8_3q4"
 
 pub fn gen_rows4q8_kernel(mut a Asm, name str)
     if name == "rt.vec_rows4q8_ok"
@@ -31,8 +32,8 @@ pub fn gen_rows4q8_kernel(mut a Asm, name str)
     if name == "rt.vec_fold_q8kk"
         fold_q8kk(mut a)
         return
-    if name == "rt.vec_rows4q8_3"
-        rows4q83_kernel(mut a)
+    if name == "rt.vec_rows4q8_3" or name == "rt.vec_rows4q8_3q4"
+        rows4q83_kernel(mut a, if name == "rt.vec_rows4q8_3q4" then 0 else 1)
         return
     kind := match name
         "rt.vec_rows4q8_q5" => 7
@@ -362,8 +363,17 @@ fn fold_q8kk(mut a Asm)
 ## the `sdot` form of the x86-64 kernel (compiler/x64/kernels_rows4q8.ail) with the same order of every multiply and add:
 ## per block and plane the rows' sums as `q8a_block`'s, made doubles (v22 to v27, a pair of registers a plane), `v = s0 +
 ## 256 * s1 + 65536 * s2` (exact), then `acc = acc + d * sx * v`. x7 the bytes of a plane, x8 a plane's activations, v30
-## 256.0 and v31 65536.0; the rest as `vec_rows4q8_1`.
-fn rows4q83_kernel(mut a Asm)
+## 256.0 and v31 65536.0; the rest as `vec_rows4q8_1`. `rt.vec_rows4q8_3q4` (`kind` 0) is the same loop over Q4_0 blocks
+## of 18 bytes (definition `rows4q43_def`): each block's four rows' weights are made once (the nibbles by `and` with v19,
+## 15 in every byte, and `ushr`; less 8 by the table v7, `tbl`) into v8 to v15, row `r` in v`8 + 2 r` and v`9 + 2 r`, and
+## the three planes meet them there (v27 scratch).
+fn rows4q83_kernel(mut a Asm, kind int)
+    q4 := kind == 0
+    bs := if q4 then 18 else 34
+    if q4
+        a.vmovi_0f(19)
+        # Q4_0's nibble less 8: -8 to 7.
+        qmoe_const(mut a, 7, -283686952306184, 506097522914230528)
     a.ldr(7, 0, 80)
     a.mov_ri(9, 4643211215818981376)
     a.vdup_x(30, 9)
@@ -384,16 +394,24 @@ fn rows4q83_kernel(mut a Asm)
     a.vzero(29)
     a.bind(blk)
     a.alu_rr("add", 8, 5, 7)
+    if q4
+        for r in 0..4
+            a.ldur_q(27, 1 + r, 2)
+            a.vand(8 + 2 * r, 27, 19)
+            a.vushr16b(9 + 2 * r, 27, 4)
+            a.ltbl(8 + 2 * r, 7, 8 + 2 * r, 1)
+            a.ltbl(9 + 2 * r, 7, 9 + 2 * r, 1)
     for p in 0..3
         a.ldp_q(20, 21, if p == 0 then 5 else 8, 0)
         if p == 1
             a.alu_rr("add", 8, 8, 7)
         for r in 0..4
-            a.ldur_q(14, 1 + r, 2)
-            a.ldur_q(15, 1 + r, 18)
+            if not q4
+                a.ldur_q(14, 1 + r, 2)
+                a.ldur_q(15, 1 + r, 18)
             a.vzero(r)
-            a.lsdot(r, 14, 20)
-            a.lsdot(r, 15, 21)
+            a.lsdot(r, if q4 then 8 + 2 * r else 14, 20)
+            a.lsdot(r, if q4 then 9 + 2 * r else 15, 21)
         a.vaddp4s(0, 0, 1)
         a.vaddp4s(2, 2, 3)
         a.vaddp4s(0, 0, 2)
@@ -414,7 +432,7 @@ fn rows4q83_kernel(mut a Asm)
         a.vop("fmul", 4 + h, 4 + h, 22 + h)
         a.vop("fadd", 28 + h, 28 + h, 4 + h)
     for r in 0..4
-        a.alu_ri("add", 1 + r, 1 + r, 34)
+        a.alu_ri("add", 1 + r, 1 + r, bs)
     a.alu_ri("add", 5, 5, 32)
     a.alu_ri("subs", 12, 12, 1)
     a.b_cond(NE, blk)
