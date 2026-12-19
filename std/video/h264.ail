@@ -717,10 +717,12 @@ struct Slice
     mvdx1 List[int]
     mvdy1 List[int]
     # scratch
-    pred List[int]
-    pred1 List[int]
-    predc List[int]
-    predc1 List[int]
+    ## the luma predictions, 16-bit little-endian numbers (the layout `std.lane` loads), 32 bytes of slack
+    pred List[u8]
+    pred1 List[u8]
+    ## the chroma predictions (Cb then Cr, 8x8 each), laid out like `pred`, 16 numbers of slack
+    predc List[u8]
+    predc1 List[u8]
     blk List[int]
     lv List[int]
     dcl List[int]
@@ -857,10 +859,10 @@ fn new_slice(
         mvdy: [0 for _ in 0..(16 * n)],
         mvdx1: [0 for _ in 0..(16 * n)],
         mvdy1: [0 for _ in 0..(16 * n)],
-        pred: [0 for _ in 0..256],
-        pred1: [0 for _ in 0..256],
-        predc: [0 for _ in 0..128],
-        predc1: [0 for _ in 0..128],
+        pred: [0.to_u8() for _ in 0..544],
+        pred1: [0.to_u8() for _ in 0..544],
+        predc: [0.to_u8() for _ in 0..288],
+        predc1: [0.to_u8() for _ in 0..288],
         blk: [0 for _ in 0..256],
         lv: [0 for _ in 0..256],
         dcl: [0 for _ in 0..16],
@@ -1151,7 +1153,7 @@ fn Slice.satd16(mut self, mbx int, ly int) int
             for y in 0..4
                 for x in 0..4
                     self.tmp[y * 4 + x] = self.src_y[(gy + by * 4 + y) * self.w + x0 + bx * 4 + x].to_int() -
-                        self.pred[(by * 4 + y) * 16 + bx * 4 + x]
+                        self.pred[2 * ((by * 4 + y) * 16 + bx * 4 + x)].to_int()
             s += satd4(self.tmp, 0)
     s
 
@@ -1209,7 +1211,7 @@ fn Slice.code_i16(mut self, m int, mbx int, ly int)
         for y in 0..4
             for x in 0..4
                 self.lv[o + y * 4 + x] = self.src_y[(gy + by * 4 + y) * w + x0 + bx * 4 + x].to_int() -
-                    self.pred[(by * 4 + y) * 16 + bx * 4 + x]
+                    self.pred[2 * ((by * 4 + y) * 16 + bx * 4 + x)].to_int()
         fdct4(mut self.lv, o)
         self.dcl[r] = self.lv[o]
     hadamard4(mut self.dcl, 0)
@@ -1250,7 +1252,7 @@ fn Slice.code_i16(mut self, m int, mbx int, ly int)
         by := r / 4
         for y in 0..4
             for x in 0..4
-                v := self.pred[(by * 4 + y) * 16 + bx * 4 + x] + self.blk[y * 4 + x]
+                v := self.pred[2 * ((by * 4 + y) * 16 + bx * 4 + x)].to_int() + self.blk[y * 4 + x]
                 self.rec_y[(ly * 16 + by * 4 + y) * w + x0 + bx * 4 + x] = v.max(0).min(255).to_u8()
 
 ## The predicted Intra 4x4 mode of 4x4 block (bx, by) (8.3.1.1).
@@ -1399,7 +1401,7 @@ fn Slice.satd_c(mut self, pl int, mbx int, ly int) int
                     sv := if pl
                         == 0 then self.src_u[(gy + by * 4 + y) * cw + x0 + bx * 4 + x] else self.src_v[(gy + by * 4 + y) * cw + x0 + bx * 4 + x]
                     self.tmp[y * 4 + x] = sv.to_int() -
-                        self.predc[pl * 64 + (by * 4 + y) * 8 + bx * 4 + x]
+                        self.predc[2 * (pl * 64 + (by * 4 + y) * 8 + bx * 4 + x)].to_int()
             s += satd4(self.tmp, 0)
     s
 
@@ -1423,12 +1425,12 @@ fn Slice.code_chroma(mut self, m int, mbx int, ly int, intra bool)
             lb := (yy / 4) * 2 + xx / 4
             k := self.kmc[t]
             su := self.src_u[so + xx]
-            pu := self.predc[t]
+            pu := self.predc[2 * (t)].to_int()
             self.sb[k] = su
             self.qb[k] = pu.to_u8()
             dcs[lb] += su.to_int() - pu
             sv := self.src_v[so + xx]
-            pv := self.predc[64 + t]
+            pv := self.predc[2 * (64 + t)].to_int()
             self.sb[k + 8] = sv
             self.qb[k + 8] = pv.to_u8()
             dcs[lb + 4] += sv.to_int() - pv
@@ -1494,8 +1496,11 @@ fn Slice.code_chroma(mut self, m int, mbx int, ly int, intra bool)
         for xx in 0..8
             t := yy * 8 + xx
             r := self.rmc[t]
-            self.rec_u[ro + xx] = (self.predc[t] + self.res[r].to_int()).max(0).min(255).to_u8()
-            self.rec_v[ro + xx] = (self.predc[64 + t] + self.res[r + 2].to_int())
+            self.rec_u[ro + xx] = (self.predc[2 * (t)].to_int() + self.res[r].to_int())
+                .max(0)
+                .min(255)
+                .to_u8()
+            self.rec_v[ro + xx] = (self.predc[2 * (64 + t)].to_int() + self.res[r + 2].to_int())
                 .max(0)
                 .min(255)
                 .to_u8()
@@ -1791,15 +1796,48 @@ fn Slice.mc_luma(
     pb := PLANE_B[i]
     pla := self.plane(l, pa)
     oa := base + (if i == 15 then 1 else 0)
+    if bw == 16 and oa + (bh - 1) * s + 32 <= pla.len()
+        d0 := oy * 32
+        if pa == pb
+            if dst == 0
+                for r in 0..bh
+                    lane.U8x32.load(pla, oa + r * s).widen(0).store_u8(mut self.pred, d0 + r * 32)
+            else
+                for r in 0..bh
+                    lane.U8x32.load(pla, oa + r * s).widen(0).store_u8(mut self.pred1, d0 + r * 32)
+            return
+        plb := self.plane(l, pb)
+        ob := base + (if OFF_B[i] == 2 then s else OFF_B[i])
+        if ob + (bh - 1) * s + 32 <= plb.len()
+            # the rounded average of two half-sample planes, 16 samples a row
+            if dst == 0
+                for r in 0..bh
+                    lane.U8x32
+                        .load(pla, oa + r * s)
+                        .widen(0)
+                        .wrapping_add(lane.U8x32.load(plb, ob + r * s).widen(0))
+                        .wrapping_add(lane.I16x16.splat(1))
+                        .shr(1)
+                        .store_u8(mut self.pred, d0 + r * 32)
+            else
+                for r in 0..bh
+                    lane.U8x32
+                        .load(pla, oa + r * s)
+                        .widen(0)
+                        .wrapping_add(lane.U8x32.load(plb, ob + r * s).widen(0))
+                        .wrapping_add(lane.I16x16.splat(1))
+                        .shr(1)
+                        .store_u8(mut self.pred1, d0 + r * 32)
+            return
     if pa == pb
         for r in 0..bh
             ra := oa + r * s
             d := (oy + r) * 16 + ox
             for c in 0..bw
                 if dst == 0
-                    self.pred[d + c] = pla[ra + c].to_int()
+                    self.pred[2 * (d + c)] = (pla[ra + c].to_int()).to_u8()
                 else
-                    self.pred1[d + c] = pla[ra + c].to_int()
+                    self.pred1[2 * (d + c)] = (pla[ra + c].to_int()).to_u8()
     else
         plb := self.plane(l, pb)
         ob := base + (if OFF_B[i] == 2 then s else OFF_B[i])
@@ -1810,9 +1848,9 @@ fn Slice.mc_luma(
             for c in 0..bw
                 v := (pla[ra + c].to_int() + plb[rb + c].to_int() + 1) >> 1
                 if dst == 0
-                    self.pred[d + c] = v
+                    self.pred[2 * (d + c)] = (v).to_u8()
                 else
-                    self.pred1[d + c] = v
+                    self.pred1[2 * (d + c)] = (v).to_u8()
 
 fn Slice.plane(self, l int, p int) bytes
     if l == 0
@@ -1870,6 +1908,19 @@ fn Slice.mc_chroma(
     w11 := xf * yf
     pu := if l == 0 then self.p0.u else self.p1.u
     pv := if l == 0 then self.p0.v else self.p1.v
+    if bw == 16
+        and bh == 16
+        and base + 7 * s + s + 33 <= pu.len()
+        and base + 7 * s + s + 33 <= pv.len()
+        # 8 samples a row in the low lanes of a 16-lane vector; the high lanes spill into the next
+        # row (written after) or the slack past the 64 Cr samples
+        if dst == 0
+            self.mc_chroma8(pu, base, s, w00, w01, w10, w11, 0)
+            self.mc_chroma8(pv, base, s, w00, w01, w10, w11, 128)
+        else
+            self.mc_chroma8_1(pu, base, s, w00, w01, w10, w11, 0)
+            self.mc_chroma8_1(pv, base, s, w00, w01, w10, w11, 128)
+        return
     for r in 0..(bh / 2)
         for c in 0..(bw / 2)
             i := base + r * s + c
@@ -1877,20 +1928,103 @@ fn Slice.mc_chroma(
             u := (w00 * pu[i].to_int() + w01 * pu[i + 1].to_int() + w10 * pu[i + s].to_int() + w11 * pu[i + s + 1].to_int() + 32) >> 6
             v := (w00 * pv[i].to_int() + w01 * pv[i + 1].to_int() + w10 * pv[i + s].to_int() + w11 * pv[i + s + 1].to_int() + 32) >> 6
             if dst == 0
-                self.predc[d] = u
-                self.predc[64 + d] = v
+                self.predc[2 * (d)] = (u).to_u8()
+                self.predc[2 * (64 + d)] = (v).to_u8()
             else
-                self.predc1[d] = u
-                self.predc1[64 + d] = v
+                self.predc1[2 * (d)] = (u).to_u8()
+                self.predc1[2 * (64 + d)] = (v).to_u8()
+
+## One 8x8 chroma block of `p` at `base` (rows `s` apart), bilinear (8.4.2.2.2), into self.predc
+## from byte `at` (mc_chroma8) or self.predc1 (mc_chroma8_1).
+fn Slice.mc_chroma8(mut self, p bytes, base int, s int, w00 int, w01 int, w10 int, w11 int, at int)
+    for r in 0..8
+        i := base + r * s
+        lane.U8x32
+            .load(p, i)
+            .widen(0)
+            .wrapping_mul(lane.I16x16.splat(w00))
+            .wrapping_add(lane.U8x32.load(p, i + 1).widen(0).wrapping_mul(lane.I16x16.splat(w01)))
+            .wrapping_add(lane.U8x32.load(p, i + s).widen(0).wrapping_mul(lane.I16x16.splat(w10)))
+            .wrapping_add(
+                lane.U8x32.load(p, i + s + 1).widen(0).wrapping_mul(lane.I16x16.splat(w11)),
+            )
+            .wrapping_add(lane.I16x16.splat(32))
+            .shr(6)
+            .store_u8(mut self.predc, at + r * 16)
+
+fn Slice.mc_chroma8_1(
+    mut self,
+    p bytes,
+    base int,
+    s int,
+    w00 int,
+    w01 int,
+    w10 int,
+    w11 int,
+    at int,
+)
+    for r in 0..8
+        i := base + r * s
+        lane.U8x32
+            .load(p, i)
+            .widen(0)
+            .wrapping_mul(lane.I16x16.splat(w00))
+            .wrapping_add(lane.U8x32.load(p, i + 1).widen(0).wrapping_mul(lane.I16x16.splat(w01)))
+            .wrapping_add(lane.U8x32.load(p, i + s).widen(0).wrapping_mul(lane.I16x16.splat(w10)))
+            .wrapping_add(
+                lane.U8x32.load(p, i + s + 1).widen(0).wrapping_mul(lane.I16x16.splat(w11)),
+            )
+            .wrapping_add(lane.I16x16.splat(32))
+            .shr(6)
+            .store_u8(mut self.predc1, at + r * 16)
+
+## self.pred = the weighted average of self.pred and self.pred1 (8.4.2.3.2). Implicit weights
+## stay in -64..128, so the sums fit 16-bit lanes.
+fn Slice.average_luma(mut self, w0 int, w1 int)
+    if w0 >= -64 and w0 <= 128 and w1 >= -64 and w1 <= 128
+        for r in 0..16
+            lane.I16x16
+                .load_u8(self.pred, r * 32)
+                .wrapping_mul(lane.I16x16.splat(w0))
+                .wrapping_add(
+                    lane.I16x16.load_u8(self.pred1, r * 32).wrapping_mul(lane.I16x16.splat(w1)),
+                )
+                .wrapping_add(lane.I16x16.splat(32))
+                .shr(6)
+                .max(lane.I16x16.splat(0))
+                .min(lane.I16x16.splat(255))
+                .store_u8(mut self.pred, r * 32)
+        return
+    for i in 0..256
+        self.pred[2 * i] = ((self.pred[2 * i].to_int() * w0 + self.pred1[2 * i].to_int() * w1 + 32) >> 6)
+            .max(0)
+            .min(255)
+            .to_u8()
 
 ## self.pred = the weighted average of self.pred and self.pred1, and the same for chroma (implicit weights, 8.4.2.3.2).
 fn Slice.average_preds(mut self)
     w0 := self.bw0
     w1 := self.bw1
-    for i in 0..256
-        self.pred[i] = ((self.pred[i] * w0 + self.pred1[i] * w1 + 32) >> 6).max(0).min(255)
+    self.average_luma(w0, w1)
+    if w0 >= -64 and w0 <= 128 and w1 >= -64 and w1 <= 128
+        for r in 0..8
+            lane.I16x16
+                .load_u8(self.predc, r * 32)
+                .wrapping_mul(lane.I16x16.splat(w0))
+                .wrapping_add(
+                    lane.I16x16.load_u8(self.predc1, r * 32).wrapping_mul(lane.I16x16.splat(w1)),
+                )
+                .wrapping_add(lane.I16x16.splat(32))
+                .shr(6)
+                .max(lane.I16x16.splat(0))
+                .min(lane.I16x16.splat(255))
+                .store_u8(mut self.predc, r * 32)
+        return
     for i in 0..128
-        self.predc[i] = ((self.predc[i] * w0 + self.predc1[i] * w1 + 32) >> 6).max(0).min(255)
+        self.predc[2 * i] = ((self.predc[2 * i].to_int() * w0 + self.predc1[2 * i].to_int() * w1 + 32) >> 6)
+            .max(0)
+            .min(255)
+            .to_u8()
 
 # ---------------------------------------------------------------- motion vector prediction
 
@@ -2165,16 +2299,14 @@ fn lane_satd16_pb(src bytes, sbase int, w int, pb List[u8]) int
 fn Slice.satd_pred(mut self, x int, gy int) int
     so := gy * self.w + x
     if so + 15 * self.w + 35 <= self.src_y.len()
-        for i in 0..256
-            self.pb[2 * i] = self.pred[i].to_u8()
-        return lane_satd16_pb(self.src_y, so, self.w, self.pb)
+        return lane_satd16_pb(self.src_y, so, self.w, self.pred)
     mut s := 0
     for by in 0..4
         for bx in 0..4
             for r in 0..4
                 for c in 0..4
                     self.tmp[r * 4 + c] = self.src_y[(gy + by * 4 + r) * self.w + x + bx * 4 + c].to_int() -
-                        self.pred[(by * 4 + r) * 16 + bx * 4 + c]
+                        self.pred[2 * ((by * 4 + r) * 16 + bx * 4 + c)].to_int()
             s += satd4(self.tmp, 0)
     s
 
@@ -2327,13 +2459,13 @@ fn Slice.dc_sure(self, x int, gy int) bool
             so := (gy + by + y) * w + x + bx
             po := (by + y) * 16 + bx
             sum += self.src_y[so].to_int() -
-                self.pred[po]
+                self.pred[2 * (po)].to_int()
                 + self.src_y[so + 1].to_int() -
-                self.pred[po + 1]
+                self.pred[2 * (po + 1)].to_int()
                 + self.src_y[so + 2].to_int() -
-                self.pred[po + 2]
+                self.pred[2 * (po + 2)].to_int()
                 + self.src_y[so + 3].to_int() -
-                self.pred[po + 3]
+                self.pred[2 * (po + 3)].to_int()
         if ((sum.abs() * mf + f) >> bits) != 0
             return true
     false
@@ -2413,7 +2545,7 @@ fn Slice.code_inter(mut self, m int, mbx int, ly int)
         for xx in 0..16
             k := self.km[yy * 16 + xx]
             self.sb[k] = self.src_y[so + xx]
-            self.qb[k] = self.pred[yy * 16 + xx].to_u8()
+            self.qb[k] = self.pred[2 * (yy * 16 + xx)]
     q6 := (qp % 6) * 3
     mf := [QUANT_MF[q6 + POS_CLASS[i]] for i in 0..16]
     k := qp / 6
@@ -2448,7 +2580,7 @@ fn Slice.code_inter(mut self, m int, mbx int, ly int)
     for yy in 0..16
         ro := (ly * 16 + yy) * w + x0
         for xx in 0..16
-            v := self.pred[yy * 16 + xx] + self.res[self.rm[yy * 16 + xx]].to_int()
+            v := self.pred[2 * (yy * 16 + xx)].to_int() + self.res[self.rm[yy * 16 + xx]].to_int()
             self.rec_y[ro + xx] = v.max(0).min(255).to_u8()
     self.code_chroma(m, mbx, ly, false)
 
@@ -2479,6 +2611,23 @@ fn Slice.direct_pred(mut self, mbx int, ly int)
     gy8 := (self.r0 + ly) * 8
     r0 := self.dmv[16]
     r1 := self.dmv[17]
+    # one motion for the whole macroblock (the usual case): predict it as one 16x16 block
+    mut same := true
+    for q in 1..4
+        for k in 0..4
+            if self.dmv[q * 4 + k] != self.dmv[k]
+                same = false
+    if same
+        if r0 >= 0
+            self.mc_luma(0, x, gy, self.dmv[0], self.dmv[1], 0, 0, 16, 16, 0)
+            self.mc_chroma(0, mbx, gy8, self.dmv[0], self.dmv[1], 0, 0, 16, 16, 0)
+        if r1 >= 0
+            d := if r0 >= 0 then 1 else 0
+            self.mc_luma(1, x, gy, self.dmv[2], self.dmv[3], 0, 0, 16, 16, d)
+            self.mc_chroma(1, mbx, gy8, self.dmv[2], self.dmv[3], 0, 0, 16, 16, d)
+        if r0 >= 0 and r1 >= 0
+            self.average_preds()
+        return
     for q in 0..4
         ox := (q % 2) * 8
         oy := (q / 2) * 8
@@ -2578,8 +2727,7 @@ fn Slice.try_b(mut self, m int, mbx int, ly int) bool
     self.mc_luma(1, x, gy, m1x, m1y, 0, 0, 16, 16, 1)
     w0 := self.bw0
     w1 := self.bw1
-    for i in 0..256
-        self.pred[i] = ((self.pred[i] * w0 + self.pred1[i] * w1 + 32) >> 6).max(0).min(255)
+    self.average_luma(w0, w1)
     self.mvpx = p0x
     self.mvpy = p0y
     mut cb := self.satd_pred(x, gy) + self.mv_cost(m0x, m0y) + 5 * self.lam
@@ -3221,7 +3369,7 @@ fn Slice.pred_big(mut self, mode int, n int, have_left bool, have_top bool, o in
                         s += self.top[1 + i]
                     dc = (s + 8) >> 4
                 for i in 0..256
-                    self.pred[i] = dc
+                    self.pred[2 * (i)] = (dc).to_u8()
             else
                 self.chroma_dc(have_left, have_top, o)
         _ =>
@@ -3271,13 +3419,13 @@ fn Slice.chroma_dc(mut self, have_left bool, have_top bool, o int)
                 128
             for y in 0..4
                 for x in 0..4
-                    self.predc[o + (by * 4 + y) * 8 + bx * 4 + x] = dc
+                    self.predc[2 * (o + (by * 4 + y) * 8 + bx * 4 + x)] = (dc).to_u8()
 
 fn Slice.put_pred(mut self, n int, i int, v int)
     if n == 16
-        self.pred[i] = v
+        self.pred[2 * (i)] = (v).to_u8()
     else
-        self.predc[i] = v
+        self.predc[2 * (i)] = (v).to_u8()
 
 ## Transforms and quantisation (Rec. ITU-T H.264 clause 8.5.12 and its encoder-side
 ## inverse). Blocks are 16 ints in raster order at an offset of a list.
