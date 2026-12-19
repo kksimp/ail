@@ -2,8 +2,9 @@
 ## for as many leading quads as have all four `|p[i] * -1.0| < 700`; the count done comes back and the caller does the rest
 ## one at a time (compiler/rt/native/nn.ail). Each operation is the one of the separate passes it replaces (`vec_scal` by
 ## -1.0, `exp_quad` as `rt.vec_exp`, `vec_scal` + 1.0, `vec_zip` / and *), so the bits are theirs; the exponentials no
-## longer go through memory. rdi = o, rsi = p, rdx = q, rcx = n, r9 the count; ymm0 to ymm7 work (xmm6 and xmm7 saved), the
-## constants of `rt.vec_exp` on the stack.
+## longer go through memory. rdi = o, rsi = p, rdx = q, rcx = n, r9 the count; ymm0 to ymm15 work (xmm6 to xmm15 saved), the
+## constants of `rt.vec_exp` on the stack. Two quads in range go together (`silux_pair`), their operations interleaved, so
+## one quad's long chain of latencies runs beside the other's; a quad alone takes the single loop.
 use codegen
 
 pub fn is_silu_kernel(name str) bool
@@ -12,9 +13,9 @@ pub fn is_silu_kernel(name str) bool
 pub fn gen_silu_kernel(mut a Asm, name str)
     if not is_silu_kernel(name)
         unreachable("x64: no kernel {name}")
-    a.alu_ri("sub", RSP, 608)
-    a.vmovups_mr128(at(RSP, 576), 6)
-    a.vmovups_mr128(at(RSP, 592), 7)
+    a.alu_ri("sub", RSP, 736)
+    for r in 6..16
+        a.vmovups_mr128(at(RSP, 576 + 16 * (r - 6)), r)
     for i in 0..18
         a.mov_ri(RAX, VX_CONSTS[i])
         for j in 0..4
@@ -23,6 +24,9 @@ pub fn gen_silu_kernel(mut a Asm, name str)
     loop := a.label()
     cont := a.label()
     end := a.label()
+    pair := a.label()
+    a.bind(pair)
+    silux_pair(mut a, loop, pair)
     a.bind(loop)
     a.alu_ri("cmp", RCX, 4)
     a.jcc(CC_B, end)
@@ -46,11 +50,96 @@ pub fn gen_silu_kernel(mut a Asm, name str)
     a.alu_ri("add", RDX, 32)
     a.alu_ri("add", R9, 4)
     a.alu_ri("sub", RCX, 4)
-    a.jmp(loop)
+    a.jmp(pair)
     a.bind(end)
     a.mov_rr(RAX, R9)
-    a.vmovups_rm128(6, at(RSP, 576))
-    a.vmovups_rm128(7, at(RSP, 592))
-    a.alu_ri("add", RSP, 608)
+    for r in 6..16
+        a.vmovups_rm128(r, at(RSP, 576 + 16 * (r - 6)))
+    a.alu_ri("add", RSP, 736)
     a.vzeroupper()
     a.ret()
+
+## Two quads at once, when at least eight are left and all eight `|p[i] * -1.0|` are below 700, else on to `single`:
+## quad one in ymm0 to ymm7, quad two in ymm8 to ymm15, each operation of `silux_step` for the first then the second.
+## The operations and their order for each element are the single loop's, so the bits are the same.
+fn silux_pair(mut a Asm, single int, pair int)
+    a.alu_ri("cmp", RCX, 8)
+    a.jcc(CC_B, single)
+    for b in [0, 8]
+        a.vmovupd_rm(b, at(RSI, 4 * b))
+        a.vpd256_rrm("fmul", b, b, vx(VX_NEG1))
+        a.vlogic256_rrm(84, b + 1, b, vx(VX_ABS))
+        a.vcmppd_rrm(b + 2, b + 1, vx(VX_C700), 17)
+    a.vlogic256_rrr(84, 2, 2, 10)
+    a.vmovmskpd(R8, 2)
+    a.alu_ri("cmp", R8, 15)
+    a.jcc(CC_NE, single)
+    mut s := 0
+    while silux_step(mut a, s, 0)
+        silux_step(mut a, s, 8)
+        s += 1
+    a.alu_ri("add", RDI, 64)
+    a.alu_ri("add", RSI, 64)
+    a.alu_ri("add", RDX, 64)
+    a.alu_ri("add", R9, 8)
+    a.alu_ri("sub", RCX, 8)
+    a.jmp(pair)
+
+## Operation `s` of one quad with its registers from `b` (ymm b to b + 7) and its doubles at `4 * b` bytes on: `exp_quad`
+## (compiler/x64/kernels.ail) instruction for instruction, then `+ 1.0`, `x /` and `* u` and the store. False past the end.
+fn silux_step(mut a Asm, s int, b int) bool
+    match s
+        0 => a.vpd_rrr(87, b + 3, b + 3, b + 3)
+        1 => a.vcmppd_rrr(b + 2, b, b + 3, 30)
+        2 => a.vmovupd_rm(b + 5, vx(VX_NEG1))
+        3 => a.vmovupd_rm(b + 6, vx(VX_ONE))
+        4 => a.vblendvpd(b + 5, b + 5, b + 6, b + 2)
+        5 => a.vpd256_rrm("fmul", b + 3, b, vx(VX_INVLN2))
+        6 => a.vpd256_rrm("fadd", b + 4, b + 3, vx(VX_HALF))
+        7 => a.vroundpd(b + 4, b + 4, 9)
+        8 => a.vpd256_rrm("fsub", b + 3, b + 3, vx(VX_HALF))
+        9 => a.vroundpd(b + 3, b + 3, 10)
+        10 => a.vblendvpd(b + 2, b + 3, b + 4, b + 2)
+        11 => a.vcmppd_rrm(b + 3, b + 1, vx(VX_LN2X1P5), 17)
+        12 => a.vblendvpd(b + 3, b + 2, b + 5, b + 3)
+        13 => a.vcmppd_rrm(b + 4, b + 1, vx(VX_HALFLN2), 18)
+        14 => a.vlogic256_rrr(85, b + 3, b + 4, b + 3)
+        15 => a.vpd256_rrm("fmul", b + 4, b + 3, vx(VX_LN2HI))
+        16 => a.vpd256_rrr("fsub", b + 4, b, b + 4)
+        17 => a.vpd256_rrm("fmul", b + 5, b + 3, vx(VX_LN2LO))
+        18 => a.vpd256_rrr("fsub", b + 6, b + 4, b + 5)
+        19 => a.vpd256_rrr("fmul", b + 7, b + 6, b + 6)
+        20 => a.vpd256_rrm("fmul", b + 1, b + 7, vx(VX_P5))
+        21 => a.vpd256_rrm("fadd", b + 1, b + 1, vx(VX_P4))
+        22 => a.vpd256_rrr("fmul", b + 1, b + 7, b + 1)
+        23 => a.vpd256_rrm("fadd", b + 1, b + 1, vx(VX_P3))
+        24 => a.vpd256_rrr("fmul", b + 1, b + 7, b + 1)
+        25 => a.vpd256_rrm("fadd", b + 1, b + 1, vx(VX_P2))
+        26 => a.vpd256_rrr("fmul", b + 1, b + 7, b + 1)
+        27 => a.vpd256_rrm("fadd", b + 1, b + 1, vx(VX_P1))
+        28 => a.vpd256_rrr("fmul", b + 1, b + 7, b + 1)
+        29 => a.vpd256_rrr("fsub", b + 1, b + 6, b + 1)
+        30 => a.vpd256_rrr("fmul", b + 2, b + 6, b + 1)
+        31 => a.vmovupd_rm(b + 7, vx(VX_TWO))
+        32 => a.vpd256_rrr("fsub", b + 7, b + 7, b + 1)
+        33 => a.vpd256_rrr("fdiv", b + 2, b + 2, b + 7)
+        34 => a.vpd256_rrr("fsub", b + 2, b + 5, b + 2)
+        35 => a.vpd256_rrr("fsub", b + 2, b + 2, b + 4)
+        36 => a.vmovupd_rm(b + 7, vx(VX_ONE))
+        37 => a.vpd256_rrr("fsub", b + 2, b + 7, b + 2)
+        38 => a.vcvtpd2dq(b + 4, b + 3)
+        39 => a.vpmovsxdq(b + 4, b + 4)
+        40 => a.vpaddq_rrm(b + 4, b + 4, vx(VX_K1023))
+        41 => a.vpsllq(b + 4, b + 4, 52)
+        42 => a.vpd256_rrr("fmul", b + 2, b + 2, b + 4)
+        43 => a.vlogic256_rrm(84, b + 1, b, vx(VX_ABS))
+        44 => a.vcmppd_rrm(b + 3, b + 1, vx(VX_TINY), 17)
+        45 => a.vpd256_rrm("fadd", b + 5, b, vx(VX_ONE))
+        46 => a.vblendvpd(b + 3, b + 2, b + 5, b + 3)
+        47 => a.vpd256_rrm("fadd", b + 3, b + 3, vx(VX_ONE))
+        48 => a.vmovupd_rm(b + 4, at(RSI, 4 * b))
+        49 => a.vpd256_rrr("fdiv", b + 4, b + 4, b + 3)
+        50 => a.vpd256_rrm("fmul", b + 4, b + 4, at(RDX, 4 * b))
+        51 => a.vmovupd_mr(at(RDI, 4 * b), b + 4)
+        _ => return false
+    true

@@ -317,10 +317,13 @@ fn park_poll_with(pf int, n int, ms int, flags int) int
     w := park_here()
     if w == 0 or not park_set(w)
         return PARK_NO
-    due := if ms < 0 then 0 else time_mono_ns() + ms * 1000000
+    # One clock read serves the deadline, the spin window and the first look at the time.
+    t0 := time_mono_ns()
+    due := if ms < 0 then 0 else t0 + ms * 1000000
     ts := alloc(16, KIND_BYTES)
     mut nap := 1
-    spin := time_mono_ns() + PARK_SPIN_NS
+    spin := t0 + PARK_SPIN_NS
+    mut first := true
     rec := load64(w + PW_REC)
     # A cancel of this task pokes the worker, which readies the task (`park_cancel_scan`, #2525).
     if rec != 0
@@ -339,7 +342,8 @@ fn park_poll_with(pf int, n int, ms int, flags int) int
         if task_cancelled()
             park_unblock(rec)
             return PARK_CANCELLED
-        now := time_mono_ns()
+        now := if first then t0 else time_mono_ns()
+        first = false
         if due != 0 and now >= due
             park_unblock(rec)
             return 0
@@ -594,7 +598,8 @@ fn park_out(w int) int
     out := load64(w + PW_OUT)
     if out != 0
         return out
-    made := alloc_raw(8 * RDY_MAX, KIND_BYTES)
+    # The tags, then the scratch the wait reads the kernel's events into (`rdy_wait_into`).
+    made := alloc_raw(8 * RDY_MAX + RDY_SCRATCH, KIND_BYTES)
     store_wb_put(w + PW_OUT, made)
     made
 
@@ -862,7 +867,7 @@ fn park_idle(idx int, a int, v int)
             atomic_store(w + PW_WAIT, 1)
             atomic_add(pb + PK_IDLE, 1)
             if atomic_load(a).bit_and(4294967295) == v
-                park_events(w, out, rdy_wait_raw(load64(w + PW_EP) - 1, out, ms))
+                park_events(w, out, rdy_wait_into(load64(w + PW_EP) - 1, out, ms, out + 8 * RDY_MAX))
             atomic_add(pb + PK_IDLE, -1)
             atomic_store(w + PW_WAIT, 0)
             return
@@ -917,7 +922,7 @@ fn park_words_wake(a int)
 ## descriptors are ready to its ready list.
 fn park_collect(w int, ms int)
     out := park_out(w)
-    park_events(w, out, rdy_wait_raw(load64(w + PW_EP) - 1, out, ms))
+    park_events(w, out, rdy_wait_into(load64(w + PW_EP) - 1, out, ms, out + 8 * RDY_MAX))
 
 ## The `n` tags at `out` from worker part `w`'s readiness set: a kick is drained; a task
 ## still waiting on descriptors goes to the ready list (a tag of a task that went on

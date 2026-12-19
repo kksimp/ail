@@ -285,17 +285,16 @@ fn aes_ghash_block(ak int, yp int, b int)
 ## `y` through the hardware kernel over the `n` blocks at `p`; `y` is two
 ## big-endian words at `yp`.
 fn aes_ghash_hw(ak int, yp int, p int, n int)
-    yb := alloc_raw(16, KIND_BYTES)
-    hash_put_be(yb, load64(yp), 8)
-    hash_put_be(yb + 8, load64(yp + 8), 8)
-    aes_hw_ghash(ak + AK_HWH, yb, p, n)
-    store64(yp, hash_be(yb, 8))
-    store64(yp + 8, hash_be(yb + 8, 8))
+    # The kernel takes the hash as 16 big-endian bytes: turned so in place, and back.
+    hash_put_be(yp, load64(yp), 8)
+    hash_put_be(yp + 8, load64(yp + 8), 8)
+    aes_hw_ghash(ak + AK_HWH, yp, p, n)
+    store64(yp, hash_be(yp, 8))
+    store64(yp + 8, hash_be(yp + 8, 8))
 
 ## GHASH of the `n` bytes at `p`, zero-padded to blocks, into `yp`.
 fn aes_ghash_data(ak int, yp int, p int, n int)
     mut i := 0
-    pad := alloc_raw(24, KIND_BYTES)
     if load64(ak + AK_HWF) != 0
         aes_ghash_hw(ak, yp, p, n / 16)
         i = n - n % 16
@@ -303,6 +302,7 @@ fn aes_ghash_data(ak int, yp int, p int, n int)
         aes_ghash_block(ak, yp, p + i)
         i += 16
     if i < n
+        pad := alloc_raw(24, KIND_BYTES)
         store64(pad, 0)
         store64(pad + 8, 0)
         copy_bytes(pad, p + i, n - i)
@@ -311,46 +311,64 @@ fn aes_ghash_data(ak int, yp int, p int, n int)
 ## CTR keystream from counter `ctr0` for the 12-byte `nonce`, XORed over
 ## `n` bytes of `src` into `dst`.
 fn aes_ctr(ak int, nonce int, ctr0 int, src int, n int, dst int, sc int)
-    ks := alloc_raw(128, KIND_BYTES)
-    cb := ks + 64
+    # With the AES instructions the key stream is made 256 bytes a call; `aes_blocks`
+    # takes at most 64 bytes without them. `src` may be `dst` (sealing in place).
+    mut span := if load64(ak + AK_HWF) != 0 then 256 else 64
+    if n < span
+        span = (n + 15) / 16 * 16
+    ks := alloc_raw(2 * span, KIND_BYTES)
+    cb := ks + span
     mut done := 0
     mut ctr := ctr0
     while done < n
-        k := if n - done > 64 then 64 else n - done
+        k := if n - done > span then span else n - done
         blocks := (k + 15) / 16
         for b in 0..blocks
             copy_bytes(cb + 16 * b, nonce, 12)
             hash_put_be(cb + 16 * b + 12, ctr.bit_and(4294967295), 4)
             ctr += 1
         aes_blocks(ak, cb, 16 * blocks, ks, sc)
-        for i in 0..k
+        mut i := 0
+        while i + 8 <= k
+            store64(dst + done + i, load64(src + done + i).bit_xor(load64(ks + i)))
+            i += 8
+        while i < k
             store8(dst + done + i, load8(src + done + i).bit_xor(load8(ks + i)))
+            i += 1
         done += k
 
 ## The GCM tag over `aad` and the ciphertext `ct` into `out` (16 bytes).
 fn aes_gcm_tag(ak int, nonce int, aad int, an int, ct int, cn int, out int, sc int)
-    yp := alloc_raw(16, KIND_BYTES)
+    # One block: the hash (16 bytes), the lengths, the first counter block and its mask.
+    t := alloc_raw(64, KIND_BYTES)
+    yp := t
+    lens := t + 16
+    cb := t + 32
+    mask := t + 48
     store64(yp, 0)
     store64(yp + 8, 0)
     aes_ghash_data(ak, yp, aad, an)
     aes_ghash_data(ak, yp, ct, cn)
-    lens := alloc_raw(16, KIND_BYTES)
     hash_put_be(lens, an * 8, 8)
     hash_put_be(lens + 8, cn * 8, 8)
     aes_ghash_block(ak, yp, lens)
-    mask := alloc_raw(16, KIND_BYTES)
-    zero := alloc_raw(16, KIND_BYTES)
-    store64(zero, 0)
-    store64(zero + 8, 0)
-    aes_ctr(ak, nonce, 1, zero, 16, mask, sc)
+    copy_bytes(cb, nonce, 12)
+    hash_put_be(cb + 12, 1, 4)
+    aes_blocks(ak, cb, 16, mask, sc)
     hash_put_be(out, load64(yp), 8)
     hash_put_be(out + 8, load64(yp + 8), 8)
-    for i in 0..16
-        store8(out + i, load8(out + i).bit_xor(load8(mask + i)))
+    store64(out, load64(out).bit_xor(load64(mask)))
+    store64(out + 8, load64(out + 8).bit_xor(load64(mask + 8)))
+
+## Scratch for `aes_blocks`' software path; with the AES instructions it is not read.
+fn aes_scratch(ak int) int
+    if load64(ak + AK_HWF) != 0
+        return 0
+    alloc_raw(AS_SIZE + 288, KIND_BYTES)
 
 ## Encrypt the `n` bytes at `pt` to `out` (`n + 16` bytes: ciphertext, tag).
 fn aes_gcm_seal(ak int, nonce int, aad int, an int, pt int, n int, out int)
-    sc := alloc_raw(AS_SIZE + 288, KIND_BYTES)
+    sc := aes_scratch(ak)
     aes_ctr(ak, nonce, 2, pt, n, out, sc)
     aes_gcm_tag(ak, nonce, aad, an, out, n, out + n, sc)
 
@@ -360,7 +378,7 @@ fn aes_gcm_open(ak int, nonce int, aad int, an int, sealed int, n int, out int) 
     if n < 16
         return -1
     cn := n - 16
-    sc := alloc_raw(AS_SIZE + 288, KIND_BYTES)
+    sc := aes_scratch(ak)
     want := alloc_raw(16, KIND_BYTES)
     aes_gcm_tag(ak, nonce, aad, an, sealed, cn, want, sc)
     if not tls_ct_eq(want, sealed + cn, 16)

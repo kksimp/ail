@@ -68,6 +68,20 @@ Rejected: a quiet `write` as well: it must wait for the send windows (std.net.ht
 task knows. A single "answer" call (headers, body and end in one command): a new API for a gain the quiet calls
 mostly give already.
 
+## Amendment 2026-12-19: a small `write` does not wait either
+
+`write` waited for the connection's task to send its bytes, so a short answer still cost one round trip, two task
+wakes and a saved stack per request. Now a `write` that leaves no more than 64 KiB of the stream's bytes unsent
+(`QUIET_WRITE`, counted in `Link.queued`) is handed over without waiting; past that it waits as before, so a handler
+that writes faster than the client reads still waits on the send windows, with at most 64 KiB of its bytes buffered.
+The connection's task sends from one write per stream at a time: a write that comes while another of its stream waits
+is kept behind it, so the stream's bytes keep their order, and a quiet `finish` or the handler's end waits behind them. A reset stream drops the
+bytes; their count stays, so the handler's next writes wait and fail with `Closed`. Allium's HTTP/2 bench row
+(1 KB file, 2 cloud cores): server CPU per request 13-33% lower in three alternating runs.
+
+Rejected: an unbounded quiet `write`: a handler streaming a large body to a slow client would buffer all of it.
+Asking for the windows first (`window`) and writing quietly within them: two round trips where one did.
+
 ## Rejected alternatives
 
 - **Parallel by default.** Handlers that share state without a `Mutex` would start to race; a server opts in.

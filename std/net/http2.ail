@@ -401,6 +401,9 @@ struct StreamState
     sent int
     ## The stream is a tunnel's (std.net.http2.18).
     tunnel bool = false
+    ## Parallel mode: the handler's writes in `waits`. Only the first is sent
+    ## from; the others are `behind` it, so the stream's bytes keep their order.
+    wq int = 0
 
 struct Session
     conn net.Conn
@@ -463,6 +466,33 @@ fn new_session(conn net.Conn) Session
 
 fn Session.send(mut self, data bytes) ! H2Error
     self.wbuf.push_bytes(data)
+    if self.wbuf.len() >= 65536
+        self.push_out()?
+
+## A frame of `payload[from..to]` added to the write buffer: its header and the
+## bytes go straight in, with no frame built on its own, and a whole payload is
+## not sliced.
+fn Session.send_frame(
+    mut self,
+    ty int,
+    flags int,
+    sid int,
+    payload bytes,
+    from int,
+    to int,
+) ! H2Error
+    n := to - from
+    self.wbuf.push_u8((n >> 16).bit_and(255))
+    self.wbuf.push_u8((n >> 8).bit_and(255))
+    self.wbuf.push_u8(n.bit_and(255))
+    self.wbuf.push_u8(ty)
+    self.wbuf.push_u8(flags)
+    self.wbuf.push_u32_be(sid)
+    if n > 0
+        if from == 0 and to == payload.len()
+            self.wbuf.push_bytes(payload)
+        else
+            self.wbuf.push_bytes(payload[from..to])
     if self.wbuf.len() >= 65536
         self.push_out()?
 
@@ -785,8 +815,6 @@ fn Session.handle(mut self, f Frame) ! H2Error
 
 # ---- requests and responses ----
 
-## The request pseudo-header fields (RFC 9113 8.3.1).
-PSEUDO := [":method", ":scheme", ":path", ":authority"]
 ## Connection-specific fields, which HTTP/2 forbids (RFC 9113 8.2.2).
 HOP := ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"]
 
@@ -795,26 +823,43 @@ HOP := ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "up
 ## has `:authority` too (RFC 8441 4, std.net.http2.17).
 fn malformed(fields List[Field], ext bool) bool
     mut regular := false
-    mut seen := Set[str]()
+    # The pseudo-header fields seen, one bit each (`pseudo_bit`): no set per request.
+    mut seen := 0
     mut method := ""
     for f in fields
         if f.name == "" or f.name != f.name.to_lower()
             return true
         if f.name.starts_with(":")
-            if regular or seen.contains(f.name)
+            mut bit := pseudo_bit(f.name)
+            if bit == 16 and not ext
+                bit = 0
+            if regular or bit == 0 or seen.bit_and(bit) != 0
                 return true
-            if not PSEUDO.contains(f.name) and not (ext and f.name == ":protocol")
-                return true
-            if f.name == ":method"
+            if bit == 1
                 method = f.value
-            seen.add(f.name)
+            seen = seen.bit_or(bit)
         else
             regular = true
             if HOP.contains(f.name) or (f.name == "te" and f.value != "trailers")
                 return true
-    if seen.contains(":protocol") and (method != "CONNECT" or not seen.contains(":authority"))
+    if seen.bit_and(16) != 0 and (method != "CONNECT" or seen.bit_and(8) == 0)
         return true
-    not seen.contains(":method") or not seen.contains(":scheme") or not seen.contains(":path")
+    seen.bit_and(7) != 7
+
+## The bit of a request pseudo-header field in `malformed`'s mask: `:method` 1,
+## `:scheme` 2, `:path` 4, `:authority` 8, `:protocol` 16; 0 for any other name.
+fn pseudo_bit(name str) int
+    if name == ":method"
+        return 1
+    if name == ":scheme"
+        return 2
+    if name == ":path"
+        return 4
+    if name == ":authority"
+        return 8
+    if name == ":protocol"
+        return 16
+    0
 
 fn hex_val(c int) int
     if c >= 48 and c <= 57
@@ -952,7 +997,7 @@ fn Session.send_block(mut self, sid int, block bytes, end_stream bool) ! H2Error
         mut flags := if last then F_END_HEADERS else 0
         if first and end_stream
             flags += F_END_STREAM
-        self.send(frame_bytes(if first then T_HEADERS else T_CONT, flags, sid, block[at..end]))?
+        self.send_frame(if first then T_HEADERS else T_CONT, flags, sid, block, at, end)?
         at = end
         first = false
 
@@ -1004,8 +1049,14 @@ fn Session.send_round(mut self) bool ! H2Error
         if n <= 0
             continue
         done := n == left
-        piece := st.out[st.sent..st.sent + n]
-        self.send(frame_bytes(T_DATA, if done then F_END_STREAM else 0, sid, piece))?
+        self.send_frame(
+            T_DATA,
+            if done then F_END_STREAM else 0,
+            sid,
+            st.out,
+            st.sent,
+            st.sent + n,
+        )?
         self.win -= n
         moved = true
         if done
@@ -1202,7 +1253,7 @@ fn Session.write_data(mut self, sid int, data bytes) ! H2Error
                 return fail(H2Kind.Closed, "the client went away during a response")
             self.handle(f)?
             continue
-        self.send(frame_bytes(T_DATA, 0, sid, data[at..at + n]))?
+        self.send_frame(T_DATA, 0, sid, data, at, at + n)?
         self.win -= n
         self.streams[sid].win -= n
         at += n
@@ -1213,7 +1264,7 @@ fn Session.finish_stream(mut self, sid int, trailers Map[str, str]) ! H2Error
     if not self.streams[sid].answering
         return usage("finish before respond on stream {sid}")
     if trailers.len() == 0
-        self.send(frame_bytes(T_DATA, F_END_STREAM, sid, b""))?
+        self.send_frame(T_DATA, F_END_STREAM, sid, b"", 0, 0)?
     else
         fields := checked_fields(List[Field](), trailers) else
             return usage("a trailer is not a token or has CR, LF or NUL")
@@ -1296,7 +1347,7 @@ pub fn Stream.read(self) bytes ! H2Error
     if l := self.link
         if l.bare
             return b""
-        r := l.call(cmd_of(C_READ, self.id, l.back))
+        r := l.call(cmd_of(C_READ, self.id, l))
         if e := r.err
             return e
         return r.data
@@ -1332,7 +1383,7 @@ pub fn Stream.respond(self, status int, headers Map[str, str]) ! H2Error
             return usage("a response header is not a token or has CR, LF or NUL")
         # The header block is made here, beside the other handlers, not in the
         # connection's task.
-        mut c := cmd_of(C_RESPOND, self.id, l.back)
+        mut c := cmd_of(C_RESPOND, self.id, l)
         c.status = status
         c.data = encode(fields)
         c.quiet = true
@@ -1347,8 +1398,21 @@ pub fn Stream.respond(self, status int, headers Map[str, str]) ! H2Error
 ## client's frames) while the stream's or the connection's window is shut.
 pub fn Stream.write(self, data bytes) ! H2Error
     if l := self.link
-        mut c := cmd_of(C_WRITE, self.id, l.back)
+        mut c := cmd_of(C_WRITE, self.id, l)
         c.data = data
+        n := data.len()
+        if n > 0 and l.queued.load() + n <= QUIET_WRITE
+            # Under `QUIET_WRITE` bytes not yet sent, the write is handed over and not
+            # waited for (std.net.http2.19): the connection's task sends it in turn.
+            st := l.state.load()
+            if st == 2
+                return fail(H2Kind.Closed, "stream {self.id} was reset or has finished")
+            if st == 0
+                return usage("write before respond on stream {self.id}")
+            _ := l.queued.add(n)
+            c.quiet = true
+            l.cmds.send(c)
+            return
         l.check(c)?
         return
     self.sess.c_write(self.id, data)
@@ -1364,7 +1428,7 @@ pub fn Stream.finish(self, trailers Map[str, str]) ! H2Error
             return fail(H2Kind.Closed, "stream {self.id} was reset or has finished")
         if st == 0
             return usage("finish before respond on stream {self.id}")
-        mut c := cmd_of(C_FINISH, self.id, l.back)
+        mut c := cmd_of(C_FINISH, self.id, l)
         if trailers.len() > 0
             fields := checked_fields(List[Field](), trailers) else
                 return usage("a trailer is not a token or has CR, LF or NUL")
@@ -1381,7 +1445,7 @@ pub fn Stream.finish(self, trailers Map[str, str]) ! H2Error
 ## (RFC 9113 7: 0 `NO_ERROR`, 8 `CANCEL`, ...).
 pub fn Stream.reset(self, code int) ! H2Error
     if l := self.link
-        mut c := cmd_of(C_RESET, self.id, l.back)
+        mut c := cmd_of(C_RESET, self.id, l)
         c.code = code
         l.check(c)?
         l.state.store(2)
@@ -1395,7 +1459,7 @@ pub fn Stream.reset(self, code int) ! H2Error
 ## stream has ended.
 pub fn Stream.window(self) int
     if l := self.link
-        return l.call(cmd_of(C_WINDOW, self.id, l.back)).n
+        return l.call(cmd_of(C_WINDOW, self.id, l)).n
     if not self.sess.streams.contains(self.id)
         return 0
     w := self.sess.streams[self.id].win
@@ -1574,12 +1638,14 @@ struct Cmd
     sid int
     back Channel[Reply]
     status int
-    headers Map[str, str]
     data bytes
     code int
-    ## `respond` and `finish`: no `Reply` comes back. They are checked in the
-    ## handler's task, and a stream gone meanwhile fails the handler's next call.
+    ## `respond`, `finish` and a `write` that fits under `QUIET_WRITE`: no `Reply`
+    ## comes back. They are checked in the handler's task, and a stream gone
+    ## meanwhile fails the handler's next call.
     quiet bool = false
+    ## The stream's `Link.queued`.
+    held Atomic[int]
 
 struct Reply
     data bytes
@@ -1592,6 +1658,8 @@ struct Link
     back Channel[Reply]
     ## The answer so far, as the handler sent it: 0 none, 1 responded, 2 finished.
     state Atomic[int]
+    ## Bytes of quiet writes the connection's task has not sent yet.
+    queued Atomic[int]
     ## The request had no body (END_STREAM on its HEADERS): `read` gives the end
     ## without asking the connection's task.
     bare bool = false
@@ -1612,9 +1680,34 @@ struct Wait
     back Channel[Reply]
     data bytes
     at int
+    ## A quiet write (no `Reply`; `held` goes down as it is sent), or a quiet
+    ## `finish` or a handler's end kept until the stream's writes before it are sent.
+    quiet bool = false
+    held Atomic[int]
+    ## The bytes of quiet writes in `data`: taken off `held` once sent.
+    heldn int = 0
+    code int = 0
+    ## A write that waits for an earlier write of its stream to be sent.
+    behind bool = false
 
-fn cmd_of(kind int, sid int, back Channel[Reply]) Cmd
-    Cmd(kind: kind, sid: sid, back: back, status: 0, headers: Map[str, str](), data: b"", code: 0)
+## Parallel mode: the bytes of a stream's writes that may wait in the connection's
+## task, not yet sent, before `write` waits for them (std.net.http2.19).
+QUIET_WRITE := 65536
+
+fn cmd_of_kept(w Wait) Cmd
+    Cmd(
+        kind: w.kind,
+        sid: w.sid,
+        back: w.back,
+        status: 0,
+        data: w.data,
+        code: w.code,
+        quiet: true,
+        held: w.held,
+    )
+
+fn cmd_of(kind int, sid int, l Link) Cmd
+    Cmd(kind: kind, sid: sid, back: l.back, status: 0, data: b"", code: 0, held: l.queued)
 
 fn ok_reply() Reply
     Reply(data: b"", n: 0, err: none)
@@ -1701,7 +1794,7 @@ fn par_call(conn net.Conn, peer str, sid int, fields List[Field], link Link, han
 
 fn par_stream(conn net.Conn, peer str, sid int, fields List[Field], link Link, handler fn(Stream))
     t := spawn par_call(conn, peer, sid, fields, link, handler)
-    mut c := cmd_of(C_DONE, sid, link.back)
+    mut c := cmd_of(C_DONE, sid, link)
     t.wait() else err
         c.code = 1
     link.cmds.send(c)
@@ -1718,7 +1811,7 @@ fn Session.par_frames(mut self) ! H2Error
 ## A handler's request: answered at once, or kept in `waits`.
 fn Session.par_cmd(mut self, c Cmd, mut waits List[Wait]) ! H2Error
     if c.kind == C_READ
-        waits.push(Wait(kind: C_READ, sid: c.sid, back: c.back, data: b"", at: 0))
+        waits.push(Wait(kind: C_READ, sid: c.sid, back: c.back, data: b"", at: 0, held: c.held))
         return
     if c.kind == C_WINDOW
         mut n := 0
@@ -1733,11 +1826,25 @@ fn Session.par_cmd(mut self, c Cmd, mut waits List[Wait]) ! H2Error
         return
     if c.kind == C_WRITE
         if not self.streams[c.sid].answering
-            c.back.send(err_reply(usage("write before respond on stream {c.sid}")))
+            if not c.quiet
+                c.back.send(err_reply(usage("write before respond on stream {c.sid}")))
         elif c.data.len() == 0
-            c.back.send(ok_reply())
+            if not c.quiet
+                c.back.send(ok_reply())
         else
-            waits.push(Wait(kind: C_WRITE, sid: c.sid, back: c.back, data: c.data, at: 0))
+            self.par_write(c, mut waits)
+        return
+    if c.kind == C_FINISH and c.quiet and self.streams[c.sid].wq > 0
+        # After the stream's writes: kept until they are sent.
+        waits.push(Wait(
+            kind: C_FINISH,
+            sid: c.sid,
+            back: c.back,
+            data: c.data,
+            at: 0,
+            quiet: true,
+            held: c.held,
+        ))
         return
     self.par_act(c) else err
         if not c.quiet
@@ -1748,6 +1855,38 @@ fn Session.par_cmd(mut self, c Cmd, mut waits List[Wait]) ! H2Error
     if not c.quiet
         c.back.send(ok_reply())
 
+## A write of the handler's into `waits`, behind the stream's earlier one if
+## that is still there.
+fn Session.par_write(mut self, c Cmd, mut waits List[Wait])
+    waits.push(Wait(
+        kind: C_WRITE,
+        sid: c.sid,
+        back: c.back,
+        data: c.data,
+        at: 0,
+        quiet: c.quiet,
+        held: c.held,
+        heldn: if c.quiet then c.data.len() else 0,
+        behind: self.streams[c.sid].wq > 0,
+    ))
+    self.streams[c.sid].wq += 1
+
+## A handler's end (`C_DONE`): kept in `waits` while the stream has a write there.
+fn Session.par_end(mut self, c Cmd, mut waits List[Wait]) ! H2Error
+    if self.streams.contains(c.sid) and self.streams[c.sid].wq > 0
+        waits.push(Wait(
+            kind: C_DONE,
+            sid: c.sid,
+            back: c.back,
+            data: b"",
+            at: 0,
+            quiet: true,
+            held: c.held,
+            code: c.code,
+        ))
+        return
+    self.par_done(c.sid, c.code != 0)?
+
 fn Session.par_act(mut self, c Cmd) ! H2Error
     if c.kind == C_RESPOND and c.quiet
         # Checked and encoded in the handler's task (`Stream.respond`).
@@ -1756,17 +1895,17 @@ fn Session.par_act(mut self, c Cmd) ! H2Error
         self.send_block(c.sid, c.data, false)?
         self.streams[c.sid].answering = true
     elif c.kind == C_RESPOND
-        self.open_response(c.sid, c.status, c.headers)?
+        self.open_response(c.sid, c.status, Map[str, str]())?
     elif c.kind == C_FINISH and c.quiet
         if not self.streams[c.sid].answering
             return usage("finish before respond on stream {c.sid}")
         if c.data.len() == 0
-            self.send(frame_bytes(T_DATA, F_END_STREAM, c.sid, b""))?
+            self.send_frame(T_DATA, F_END_STREAM, c.sid, b"", 0, 0)?
         else
             self.send_block(c.sid, c.data, true)?
         self.forget(c.sid)
     elif c.kind == C_FINISH
-        self.finish_stream(c.sid, c.headers)?
+        self.finish_stream(c.sid, Map[str, str]())?
     elif c.kind == C_RESET
         self.reset(c.sid, c.code)?
     elif c.kind == C_TUNNEL
@@ -1810,8 +1949,14 @@ fn Session.par_waits(mut self, mut waits List[Wait]) ! H2Error
                 i += 1
                 continue
             if not self.streams.contains(w.sid)
-                w.back.send(gone_reply(w.sid))
+                # A quiet write's bytes stay counted: the handler's next writes wait
+                # and hear that the stream has gone.
+                if not w.quiet
+                    w.back.send(gone_reply(w.sid))
                 _ := waits.remove_at(i)
+                continue
+            if w.behind
+                i += 1
                 continue
             mut n := w.data.len() - w.at
             if n > self.max_frame
@@ -1821,18 +1966,52 @@ fn Session.par_waits(mut self, mut waits List[Wait]) ! H2Error
             if n > self.win
                 n = self.win
             if n > 0
-                self.send(frame_bytes(T_DATA, 0, w.sid, w.data[w.at..w.at + n]))?
+                self.send_frame(T_DATA, 0, w.sid, w.data, w.at, w.at + n)?
                 self.win -= n
                 self.streams[w.sid].win -= n
                 waits[i].at += n
                 moved = true
                 if w.at + n == w.data.len()
-                    w.back.send(ok_reply())
+                    if w.heldn > 0
+                        _ := w.held.add(-w.heldn)
+                    if not w.quiet
+                        w.back.send(ok_reply())
+                    self.streams[w.sid].wq -= 1
+                    if self.streams[w.sid].wq > 0
+                        # The stream's next write is sent from now on.
+                        mut j := i + 1
+                        while j < waits.len()
+                            if waits[j].kind == C_WRITE and waits[j].sid == w.sid
+                                waits[j].behind = false
+                                break
+                            j += 1
                     _ := waits.remove_at(i)
                     continue
             i += 1
         if self.send_round()?
             moved = true
+    self.par_kept(mut waits)?
+
+## The quiet finishes and handler ends kept behind writes: done once the
+## stream's write has gone out (or the stream has).
+fn Session.par_kept(mut self, mut waits List[Wait]) ! H2Error
+    mut i := 0
+    while i < waits.len()
+        w := waits[i]
+        if w.kind != C_FINISH and w.kind != C_DONE
+            i += 1
+            continue
+        if self.streams.contains(w.sid) and self.streams[w.sid].wq > 0
+            i += 1
+            continue
+        _ := waits.remove_at(i)
+        if w.kind == C_DONE
+            self.par_done(w.sid, w.code != 0)?
+        elif self.streams.contains(w.sid)
+            mut c := cmd_of_kept(w)
+            self.par_act(c) else err
+                if not stream_level(err.kind)
+                    return err
 
 ## A handler has returned (or trapped): the stream is ended as
 ## `after_handler` does, or reset with INTERNAL_ERROR after a trap mid-answer.
@@ -1873,7 +2052,8 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
                 gone = true
         if gone
             for w in waits
-                w.back.send(ended_reply())
+                if not w.quiet
+                    w.back.send(ended_reply())
             waits = List[Wait]()
         while s.opened.len() > 0 and s.busy < MAX_STREAMS
             sid := s.opened[0]
@@ -1885,6 +2065,7 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
                 cmds: cmds,
                 back: Channel[Reply](1),
                 state: Atomic(0),
+                queued: Atomic(0),
                 bare: st.ended and st.data.len() == 0,
             )
             s.busy += 1
@@ -1893,14 +2074,14 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
             s.push_out() else err
                 failure = err
                 gone = true
-        if s.busy == 0 and (gone or (s.goaway and s.blk_sid == 0))
+        if s.busy == 0 and waits.len() == 0 and (gone or (s.goaway and s.blk_sid == 0))
             break
         select
             c := cmds.recv() =>
                 if c.kind == C_DONE
                     s.busy -= 1
                     if not gone
-                        s.par_done(c.sid, c.code != 0) else err
+                        s.par_end(c, mut waits) else err
                             failure = err
                             gone = true
                 elif gone
@@ -1917,7 +2098,7 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
                         failure = fail(H2Kind.Closed, "the connection closed inside a frame")
                     gone = true
                 elif r.idle
-                    if s.busy == 0 and s.buf.len() == 0
+                    if s.busy == 0 and waits.len() == 0 and s.buf.len() == 0
                         gone = true
                 elif not gone
                     s.buf = s.buf + r.data
@@ -1944,14 +2125,14 @@ fn no_error() H2Error?
 fn par_tunnel(l Link, sid int, conn net.Conn, idle_ms int, done fn(int, int)) ! H2Error
     if idle_ms < 1
         return usage("a tunnel's idle time is at least 1 millisecond, not {idle_ms}")
-    l.check(cmd_of(C_TUNNEL, sid, l.back))?
+    l.check(cmd_of(C_TUNNEL, sid, l))?
     # 2: the client's side failed, the stream ends with RST_STREAM CANCEL.
     flag := Atomic(0)
     up := Atomic(0)
     last := Atomic(mono_ms())
     g := TaskGroup()
     g.add(spawn tunnel_up(
-        Link(cmds: l.cmds, back: Channel[Reply](1), state: Atomic(1)),
+        Link(cmds: l.cmds, back: Channel[Reply](1), state: Atomic(1), queued: Atomic(0)),
         sid,
         conn,
         flag,
@@ -1979,16 +2160,16 @@ fn par_tunnel(l Link, sid int, conn net.Conn, idle_ms int, done fn(int, int)) ! 
         last.store(mono_ms())
         if piece.len() == 0
             break
-        mut c := cmd_of(C_WRITE, sid, l.back)
+        mut c := cmd_of(C_WRITE, sid, l)
         c.data = piece
         r := l.call(c)
         if _ := r.err
             break
         down += piece.len()
     if clean
-        _ := l.call(cmd_of(C_FINISH, sid, l.back))
+        _ := l.call(cmd_of(C_FINISH, sid, l))
     else
-        mut c := cmd_of(C_RESET, sid, l.back)
+        mut c := cmd_of(C_RESET, sid, l)
         c.code = 8
         _ := l.call(c)
     conn.close()
@@ -2000,7 +2181,7 @@ fn par_tunnel(l Link, sid int, conn net.Conn, idle_ms int, done fn(int, int)) ! 
 ## side (END_STREAM), resets the stream, or a write fails.
 fn tunnel_up(l Link, sid int, conn net.Conn, flag Atomic[int], up Atomic[int], last Atomic[int])
     while true
-        r := l.call(cmd_of(C_READ, sid, l.back))
+        r := l.call(cmd_of(C_READ, sid, l))
         if _ := r.err
             flag.store(2)
             return
@@ -2089,7 +2270,7 @@ fn Session.end_tunnel(mut self, sid int, clean bool) ! H2Error
         self.drop_tunnel(sid)
         return
     if clean
-        self.send(frame_bytes(T_DATA, F_END_STREAM, sid, b""))?
+        self.send_frame(T_DATA, F_END_STREAM, sid, b"", 0, 0)?
         self.forget(sid)
     else
         self.reset(sid, 8)?
@@ -2127,7 +2308,7 @@ fn Session.tunnel_flush(mut self) ! H2Error
             if n > self.win
                 n = self.win
             if n > 0
-                self.send(frame_bytes(T_DATA, 0, t.sid, t.out[0..n]))?
+                self.send_frame(T_DATA, 0, t.sid, t.out, 0, n)?
                 self.win -= n
                 self.streams[t.sid].win -= n
                 self.tunnels[i].out = t.out[n..t.out.len()]

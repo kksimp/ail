@@ -1,5 +1,6 @@
 ## std.audio.pitch: the pitch of a voice over time, and shifting pitch while
-## keeping the length (spec std.audio.22).
+## keeping the length (spec std.audio.22); WORLD's DIO and StoneMask pitch trackers
+## (std.audio.35-30).
 
 use std.audio.fft
 use std.audio.resampler
@@ -176,3 +177,444 @@ pub fn shift(x List[float], channels int, rate int, semitones float) List[float]
         for c in 0..channels
             res[i * channels + c] = out[i * channels + c] / d
     res
+
+# ---------------------------------------------------------------- WORLD: DIO and StoneMask
+#
+# Ported from WORLD (github.com/mmorise/World: src/dio.cpp, stonemask.cpp, common.cpp,
+# matlabfunctions.cpp), Copyright (c) 2010 M. Morise, modified BSD licence; the licence is in
+# NOTICE. The results match WORLD's (and pyworld's) to rounding.
+
+## A pitch track: F0 in Hz per frame (0.0 where unvoiced) and each frame's time in seconds.
+pub struct Track
+    pub f0 List[float]
+    pub times List[float]
+
+## WORLD's DIO pitch tracker (std.audio.35): the channels of `x` (interleaved,
+## `channels` per frame, `rate` Hz) averaged; F0 candidates from the zero-crossing
+## intervals of the signal low-passed in bands two per octave from `f0_floor`; the
+## steadiest candidate per frame, then WORLD's four clean-up passes (allowed range
+## 0.1). One frame every `frame_ms`, `1000 * frames / rate / frame_ms + 1` of them.
+## WORLD's defaults: no downsampling, 2 bands per octave. Bands run on all cores.
+pub fn dio(
+    x List[float],
+    channels int,
+    rate int,
+    f0_floor float = 71.0,
+    f0_ceil float = 800.0,
+    frame_ms float = 5.0,
+) Track
+    requires channels >= 1
+        and rate >= 1
+        and f0_floor > 0.0
+        and f0_ceil > f0_floor
+        and frame_ms > 0.0
+    m := dio_mono_of(x, channels)
+    f0, t := dio_mono(m, rate, f0_floor, f0_ceil, frame_ms)
+    Track(f0: f0, times: t)
+
+## WORLD's StoneMask (std.audio.36): each voiced frame of `t` refined from the
+## instantaneous frequency of its first harmonics (2, then 6), in a Blackman window
+## three periods long; a frame whose F0 is at most 40 Hz or above `rate / 12` becomes
+## 0.0, and a correction of more than 20% keeps the first F0. Frames run on all cores.
+pub fn stonemask(x List[float], channels int, rate int, t Track) List[float]
+    requires channels >= 1 and rate >= 1 and t.f0.len() == t.times.len()
+    stonemask_mono(dio_mono_of(x, channels), rate, t.times, t.f0)
+
+fn dio_mono_of(x List[float], channels int) List[float]
+    if channels == 1
+        return x
+    frames := x.len() / channels
+    mut m := [0.0 for _ in 0..frames]
+    for i in 0..frames
+        mut s := 0.0
+        for c in 0..channels
+            s += x[i * channels + c]
+        m[i] = s / channels.to_float()
+    m
+
+DIO_CUTOFF := 50.0
+DIO_SAFE := 0.000000000001
+DIO_MAX_SCORE := 100000.0
+STONEMASK_FLOOR := 40.0
+
+fn dio_mround(x float) int
+    if x > 0.0 then (x + 0.5).to_int() else (x - 0.5).to_int()
+
+fn dio_suitable_fft(n int) int
+    (2.0).pow(((n.to_float()).ln() / (2.0).ln()).to_int().to_float() + 1.0).to_int()
+
+# DIO on one channel: F0 per frame and the frames' times
+fn dio_mono(
+    x List[float],
+    fs int,
+    f0_floor float,
+    f0_ceil float,
+    frame_period float,
+)(List[float], List[float])
+    bands := 1 + ((f0_ceil / f0_floor).ln() / (2.0).ln() * 2.0).to_int()
+    boundary := [f0_floor * (2.0).pow((i + 1).to_float() / 2.0) for i in 0..bands]
+    y_length := 1 + x.len()
+    afs := fs.to_float()
+    fft_size := dio_suitable_fft(y_length + dio_mround(afs / DIO_CUTOFF) * 2 + 1 + 4 * (1.0 + afs / boundary[0] / 2.0).to_int())
+    p := fft.real_plan(fft_size)
+    ys := dio_spectrum_for_estimation(x, y_length, afs, fft_size, p)
+    f0_length := (1000.0 * x.len().to_float() / afs / frame_period).to_int() + 1
+    times := [i.to_float() * frame_period / 1000.0 for i in 0..f0_length]
+    mut cands := [List[float]() for _ in 0..bands]
+    mut scores := [List[float]() for _ in 0..bands]
+    par for b in 0..bands
+        cand, score := dio_band_candidates(
+            boundary[b],
+            afs,
+            ys,
+            y_length,
+            fft_size,
+            p,
+            f0_floor,
+            f0_ceil,
+            times,
+        )
+        cands[b] = cand
+        scores[b] = score
+    # the candidate with the lowest score per frame
+    mut best := [0.0 for _ in 0..f0_length]
+    for i in 0..f0_length
+        mut s := scores[0][i]
+        best[i] = cands[0][i]
+        for j in 1..bands
+            if s > scores[j][i]
+                s = scores[j][i]
+                best[i] = cands[j][i]
+    (dio_fix_contour(frame_period, cands, best, f0_floor, 0.1), times)
+
+fn dio_spectrum_for_estimation(
+    x List[float],
+    y_length int,
+    afs float,
+    fft_size int,
+    p fft.RealPlan,
+) fft.Spectrum
+    mut y := [0.0 for _ in 0..fft_size]
+    for i in 0..x.len()
+        y[i] = x[i]
+    mut mean := 0.0
+    for i in 0..y_length
+        mean += y[i]
+    mean = mean / y_length.to_float()
+    for i in 0..y_length
+        y[i] -= mean
+    ys := fft.rfft_at(p, y, 0)
+    # low cut at 50 Hz
+    n := dio_mround(afs / DIO_CUTOFF) * 2 + 1
+    mut f := [0.0 for _ in 0..fft_size]
+    for i in 1..(n + 1)
+        f[i - 1] = 0.5 - 0.5 * (i.to_float() * 2.0 * float.PI / (n + 1).to_float()).cos()
+    mut total := 0.0
+    for i in 0..n
+        total += f[i]
+    for i in 0..n
+        f[i] = -f[i] / total
+    h := (n - 1) / 2
+    for i in 0..h
+        f[fft_size - h + i] = f[i]
+    for i in 0..n
+        f[i] = f[i + h]
+    f[0] += 1.0
+    fs := fft.rfft_at(p, f, 0)
+    mut re := ys.re
+    mut im := ys.im
+    for i in 0..re.len()
+        r := ys.re[i] * fs.re[i] - ys.im[i] * fs.im[i]
+        im[i] = ys.re[i] * fs.im[i] + ys.im[i] * fs.re[i]
+        re[i] = r
+    fft.Spectrum(re: re, im: im)
+
+## One band's F0 candidate per frame and its score (lower is better).
+fn dio_band_candidates(
+    boundary float,
+    afs float,
+    ys fft.Spectrum,
+    y_length int,
+    fft_size int,
+    p fft.RealPlan,
+    f0_floor float,
+    f0_ceil float,
+    times List[float],
+)(List[float], List[float])
+    half := dio_mround(afs / boundary / 2.0)
+    mut sig := dio_band_filtered(half, fft_size, ys, y_length, p)
+    neg_at, neg := dio_zero_crossings(sig, y_length, afs)
+    for i in 0..y_length
+        sig[i] = -sig[i]
+    pos_at, pos := dio_zero_crossings(sig, y_length, afs)
+    for i in 0..(y_length - 1)
+        sig[i] = sig[i] - sig[i + 1]
+    peak_at, peak := dio_zero_crossings(sig, y_length - 1, afs)
+    for i in 0..(y_length - 1)
+        sig[i] = -sig[i]
+    dip_at, dip := dio_zero_crossings(sig, y_length - 1, afs)
+    n := times.len()
+    if neg.len() < 3 or pos.len() < 3 or peak.len() < 3 or dip.len() < 3
+        return ([0.0 for _ in 0..n], [DIO_MAX_SCORE / DIO_SAFE for _ in 0..n])
+    a := dio_interp1(neg_at, neg, times)
+    b := dio_interp1(pos_at, pos, times)
+    c := dio_interp1(peak_at, peak, times)
+    d := dio_interp1(dip_at, dip, times)
+    mut cand := [0.0 for _ in 0..n]
+    mut score := [0.0 for _ in 0..n]
+    for i in 0..n
+        m := (a[i] + b[i] + c[i] + d[i]) / 4.0
+        s := (((a[i] - m) * (a[i] - m) + (b[i] - m) * (b[i] - m) + (c[i] - m) * (c[i] - m) + (d[i] - m) * (d[i] - m)) / 3.0).sqrt()
+        if m > boundary or m < boundary / 2.0 or m > f0_ceil or m < f0_floor
+            cand[i] = 0.0
+            score[i] = DIO_MAX_SCORE / DIO_SAFE
+        else
+            cand[i] = m
+            score[i] = s / (m + DIO_SAFE)
+    (cand, score)
+
+## The estimation signal low-passed by a Nuttall window 4*half long, delay removed.
+fn dio_band_filtered(
+    half int,
+    fft_size int,
+    ys fft.Spectrum,
+    y_length int,
+    p fft.RealPlan,
+) List[float]
+    w := 4 * half
+    mut lp := [0.0 for _ in 0..fft_size]
+    for i in 0..w
+        t := i.to_float() / (w.to_float() - 1.0)
+        lp[i] = 0.355768 -
+            0.487396 * (2.0 * float.PI * t).cos()
+            + 0.144232 * (4.0 * float.PI * t).cos() -
+            0.012604 * (6.0 * float.PI * t).cos()
+    ls := fft.rfft_at(p, lp, 0)
+    mut re := ls.re
+    mut im := ls.im
+    for i in 0..re.len()
+        r := ys.re[i] * ls.re[i] - ys.im[i] * ls.im[i]
+        im[i] = ys.re[i] * ls.im[i] + ys.im[i] * ls.re[i]
+        re[i] = r
+    out := fft.irfft_with(p, fft.Spectrum(re: re, im: im))
+    bias := 2 * half
+    mut sig := [0.0 for _ in 0..y_length]
+    for i in 0..y_length
+        sig[i] = out[i + bias]
+    sig
+
+## Locations (s) and rates (Hz) of the intervals between positive-to-negative crossings of
+## sig[0..len].
+fn dio_zero_crossings(sig List[float], len int, fs float)(List[float], List[float])
+    mut edges := List[int]()
+    for i in 0..(len - 1)
+        if 0.0 < sig[i] and sig[i + 1] <= 0.0
+            edges.push(i + 1)
+    mut at := List[float]()
+    mut rate := List[float]()
+    if edges.len() < 2
+        return (at, rate)
+    fine := [e.to_float() - sig[e - 1] / (sig[e] - sig[e - 1]) for e in edges]
+    for i in 0..(fine.len() - 1)
+        rate.push(fs / (fine[i + 1] - fine[i]))
+        at.push((fine[i] + fine[i + 1]) / 2.0 / fs)
+    (at, rate)
+
+## MATLAB's interp1 through histc, as WORLD has it: linear, and outside x it extends the
+## first or last segment.
+fn dio_interp1(x List[float], y List[float], xi List[float]) List[float]
+    k := dio_histc(x, xi)
+    mut out := [0.0 for _ in 0..xi.len()]
+    for i in 0..xi.len()
+        j := k[i]
+        s := (xi[i] - x[j - 1]) / (x[j] - x[j - 1])
+        out[i] = y[j - 1] + s * (y[j] - y[j - 1])
+    out
+
+fn dio_histc(x List[float], edges List[float]) List[int]
+    n := x.len()
+    m := edges.len()
+    mut index := [0 for _ in 0..m]
+    mut count := 1
+    mut i := 0
+    while i < m
+        index[i] = 1
+        if edges[i] >= x[0]
+            break
+        i += 1
+    while i < m
+        if edges[i] < x[count]
+            index[i] = count
+        else
+            index[i] = count
+            count += 1
+            i -= 1
+        if count == n
+            break
+        i += 1
+    count -= 1
+    i += 1
+    while i < m
+        index[i] = count
+        i += 1
+    index
+
+# ---------------------------------------------------------------- post-processing
+
+fn dio_fix_contour(
+    frame_period float,
+    cands List[List[float]],
+    best List[float],
+    f0_floor float,
+    allowed float,
+) List[float]
+    n := best.len()
+    vrm := (0.5 + 1000.0 / frame_period / f0_floor).to_int() * 2 + 1
+    if n <= vrm
+        return [0.0 for _ in 0..n]
+    # step 1: no jumps
+    mut base := [0.0 for _ in 0..n]
+    for i in vrm..(n - vrm)
+        base[i] = best[i]
+    mut s1 := [0.0 for _ in 0..n]
+    for i in vrm..n
+        s1[i] = if ((base[i] - base[i - 1]) / (DIO_SAFE + base[i])).abs() < allowed then base[i] else 0.0
+    # step 2: nothing voiced near an unvoiced frame at a section's edges
+    mut s2 := s1
+    c := (vrm - 1) / 2
+    for i in c..(n - c)
+        for j in -c..(c + 1)
+            if s1[i + j] == 0.0
+                s2[i] = 0.0
+                break
+    mut pos := List[int]()
+    mut neg := List[int]()
+    for i in 1..n
+        if s2[i] == 0.0 and s2[i - 1] != 0.0
+            neg.push(i - 1)
+        elif s2[i - 1] == 0.0 and s2[i] != 0.0
+            pos.push(i)
+    # step 3: extend each voiced section forward
+    mut s3 := s2
+    for i in 0..neg.len()
+        limit := if i == neg.len() - 1 then n - 1 else neg[i + 1]
+        mut j := neg[i]
+        while j < limit
+            s3[j + 1] = dio_best_near(s3[j], s3[j - 1], cands, j + 1, allowed)
+            if s3[j + 1] == 0.0
+                break
+            j += 1
+    # step 4: and backward
+    mut s4 := s3
+    mut i := pos.len() - 1
+    while i >= 0
+        limit := if i == 0 then 1 else pos[i - 1]
+        mut j := pos[i]
+        while j > limit
+            s4[j - 1] = dio_best_near(s4[j], s4[j + 1], cands, j - 1, allowed)
+            if s4[j - 1] == 0.0
+                break
+            j -= 1
+        i -= 1
+    s4
+
+fn dio_best_near(current float, past float, cands List[List[float]], at int, allowed float) float
+    reference := (current * 3.0 - past) / 2.0
+    mut err := (reference - cands[0][at]).abs()
+    mut best := cands[0][at]
+    for i in 1..cands.len()
+        e := (reference - cands[i][at]).abs()
+        if e < err
+            err = e
+            best = cands[i][at]
+    if (1.0 - best / reference).abs() > allowed then 0.0 else best
+
+# ---------------------------------------------------------------- StoneMask
+
+# StoneMask on one channel
+fn stonemask_mono(x List[float], fs int, times List[float], f0 List[float]) List[float]
+    # one FFT plan per size, made before the frames run on all cores
+    mut sizes := List[int]()
+    for v in f0
+        n := dio_frame_fft(fs.to_float(), v)
+        if n > 0 and not sizes.contains(n)
+            sizes.push(n)
+    plans := [fft.real_plan(n) for n in sizes]
+    mut out := [0.0 for _ in 0..f0.len()]
+    par for i in 0..f0.len()
+        n := dio_frame_fft(fs.to_float(), f0[i])
+        if n > 0
+            out[i] = dio_refined(x, fs, times[i], f0[i], plans[(sizes.index_of(n) else 0)])
+    out
+
+# the frame's FFT size, 0 when StoneMask leaves the frame unvoiced
+fn dio_frame_fft(ffs float, f0 float) int
+    if f0 <= STONEMASK_FLOOR or f0 > ffs / 12.0
+        return 0
+    len := 2 * (1.5 * ffs / f0 + 1.0).to_int() + 1
+    (2.0).pow(2.0 + ((len.to_float()).ln() / (2.0).ln()).to_int().to_float()).to_int()
+
+fn dio_refined(x List[float], fs int, at float, f0 float, p fft.RealPlan) float
+    ffs := fs.to_float()
+    half := (1.5 * ffs / f0 + 1.0).to_int()
+    len := 2 * half + 1
+    win_t := (2.0 * half.to_float() + 1.0) / ffs
+    fft_size := p.n
+    mut raw := [0 for _ in 0..len]
+    for i in 0..len
+        raw[i] = dio_mround((at + (i - half).to_float() / ffs) * ffs)
+    mut main := [0.0 for _ in 0..len]
+    for i in 0..len
+        t := (raw[i].to_float() - 1.0) / ffs - at
+        main[i] = 0.42
+            + 0.5 * (2.0 * float.PI * t / win_t).cos()
+            + 0.08 * (4.0 * float.PI * t / win_t).cos()
+    mut diff := [0.0 for _ in 0..len]
+    diff[0] = -main[1] / 2.0
+    for i in 1..(len - 1)
+        diff[i] = -(main[i + 1] - main[i - 1]) / 2.0
+    diff[len - 1] = main[len - 2] / 2.0
+    mut a := [0.0 for _ in 0..fft_size]
+    mut b := [0.0 for _ in 0..fft_size]
+    last := x.len() - 1
+    for i in 0..len
+        v := x[0.max(last.min(raw[i] - 1))]
+        a[i] = v * main[i]
+        b[i] = v * diff[i]
+    ms := fft.rfft_at(p, a, 0)
+    ds := fft.rfft_at(p, b, 0)
+    nb := fft_size / 2 + 1
+    mut power := [0.0 for _ in 0..nb]
+    mut num := [0.0 for _ in 0..nb]
+    for j in 0..nb
+        num[j] = ms.re[j] * ds.im[j] - ms.im[j] * ds.re[j]
+        power[j] = ms.re[j] * ms.re[j] + ms.im[j] * ms.im[j]
+    mut mean := dio_tentative(power, num, fft_size, ffs, f0)
+    if (mean - f0).abs() > f0 * 0.2
+        mean = f0
+    mean
+
+fn dio_tentative(power List[float], num List[float], fft_size int, fs float, f0 float) float
+    t := dio_fix_f0(power, num, fft_size, fs, f0, 2)
+    if t <= 0.0 or t > f0 * 2.0
+        return 0.0
+    dio_fix_f0(power, num, fft_size, fs, t, 6)
+
+fn dio_fix_f0(
+    power List[float],
+    num List[float],
+    fft_size int,
+    fs float,
+    f0 float,
+    harmonics int,
+) float
+    mut numer := 0.0
+    mut denom := 0.0
+    for i in 0..harmonics
+        index := dio_mround(f0 * fft_size.to_float() / fs * (i + 1).to_float()).min(fft_size / 2)
+        inst := if power[index]
+            == 0.0 then 0.0 else index.to_float() * fs / fft_size.to_float() + num[index] / power[index] * fs / 2.0 / float.PI
+        amp := power[index].sqrt()
+        numer += amp * inst
+        denom += amp * (i + 1).to_float()
+    numer / (denom + DIO_SAFE)

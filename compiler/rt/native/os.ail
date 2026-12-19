@@ -789,10 +789,10 @@ fn time_now_ms() int
         return stubbed
     if target() == 3
         return win_now_ms()
-    # The thread's own two words: the scratch area is shared by every
-    # thread, and a deadline clock that read another thread's wall-clock
-    # answer there saw every parked connection as expired.
-    ts := alloc_raw(16, KIND_BYTES)
+    # This thread's own scratch area (`os_scratch`): no allocation per call. A
+    # deadline clock that read another thread's wall-clock answer saw every parked
+    # connection as expired, so the two words must not be shared.
+    ts := os_scratch(OS_TS)
     if target() == 2
         # `gettimeofday`: seconds, then microseconds in 32 bits.
         syscall(116, ts, 0, 0, 0, 0, 0)
@@ -2070,7 +2070,9 @@ fn fs_map_with(path str, at str, shared int, want int) str
     # inside a block that has that much to spare, so a hint on the first page
     # never reaches the head block that holds the length (ail#1763).
     slack := os_pick(0, 16384, 0)
-    raw := sys_mmap(head + span + slack)
+    # Reserved with no commit (`MAP_NORESERVE`, `sys_mmap_lazy`): the file is mapped over it, and a committed
+    # block as large as the file failed under Linux's default overcommit for a file larger than memory and swap.
+    raw := sys_mmap_lazy(head + span + slack)
     mut base := raw
     if raw >= 0 and slack > 0
         base = (raw + head + slack - 1) / slack * slack - head
