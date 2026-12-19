@@ -2083,6 +2083,25 @@ static void show_pick(const JVal *obj) {
         folders ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN,
         "_Cancel", GTK_RESPONSE_CANCEL, "_Choose", GTK_RESPONSE_ACCEPT, NULL);
     if (*start) gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), start);
+    /* `types` (ADR XXXX): only files with these extensions, matched in either case. */
+    JVal *types = jget(obj, "types");
+    if (!folders && types && types->kind == J_ARR && types->n > 0) {
+        GtkFileFilter *f = gtk_file_filter_new();
+        GString *name = g_string_new("");
+        for (int i = 0; i < types->n; i++) {
+            const JVal *t = types->vals[i];
+            if (!t || t->kind != J_STR || !*t->str) continue;
+            gchar *lo = g_ascii_strdown(t->str, -1), *up = g_ascii_strup(t->str, -1);
+            gchar *pl = g_strconcat("*.", lo, NULL), *pu = g_strconcat("*.", up, NULL);
+            gtk_file_filter_add_pattern(f, pl);
+            gtk_file_filter_add_pattern(f, pu);
+            g_string_append_printf(name, "%s%s", name->len ? ", " : "", pl);
+            g_free(lo); g_free(up); g_free(pl); g_free(pu);
+        }
+        gtk_file_filter_set_name(f, name->str);
+        g_string_free(name, TRUE);
+        gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), f);
+    }
     g_signal_connect(dlg, "response", G_CALLBACK(pick_response), g_strdup(jstr(obj, "id")));
     gtk_window_set_modal(GTK_WINDOW(dlg), TRUE);
     gtk_widget_show(dlg);

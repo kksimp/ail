@@ -2026,7 +2026,7 @@ class HostForm : Form
     }
 
     /// std.app.22: a native chooser for a folder or a file, answered with `picked` (`text` empty if cancelled).
-    public void ShowPick(string id, string prompt, bool folders, string start)
+    public void ShowPick(string id, string prompt, bool folders, string start, string[] types)
     {
         string path = "";
         try
@@ -2046,6 +2046,12 @@ class HostForm : Form
                 {
                     d.Title = prompt;
                     if (start.Length > 0 && Directory.Exists(start)) d.InitialDirectory = start;
+                    // `types` (ADR XXXX): only files with these extensions.
+                    if (types.Length > 0)
+                    {
+                        string pat = string.Join(";", Array.ConvertAll(types, t => "*." + t));
+                        d.Filter = pat + "|" + pat;
+                    }
                     if (d.ShowDialog(this) == DialogResult.OK) path = d.FileName;
                 }
             }
@@ -2313,7 +2319,11 @@ static class Program
                 {
                     string pid = Json.Text(Json.Get(obj, "id")), prompt = Json.Text(Json.Get(obj, "prompt")), pstart = Json.Text(Json.Get(obj, "start"));
                     bool folders = Json.Flag(Json.Get(obj, "folders"));
-                    form.BeginInvoke((Action)delegate { form.ShowPick(pid, prompt, folders, pstart); });
+                    var ptypes = new List<string>();
+                    var tarr = Json.Get(obj, "types") as List<object>;
+                    if (tarr != null) foreach (object t in tarr) { string s = Json.Text(t); if (s.Length > 0) ptypes.Add(s); }
+                    string[] pt = ptypes.ToArray();
+                    form.BeginInvoke((Action)delegate { form.ShowPick(pid, prompt, folders, pstart, pt); });
                     continue;
                 }
                 if (kind == "popup")
