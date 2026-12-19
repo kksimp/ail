@@ -228,7 +228,7 @@ is 0.0). `shift(x, channels, rate, semitones)` keeps the length: `stretch` by
 each read from its place scaled to the stretched length, divided by the sum of
 the windows (at least 1e-3).
 
-**std.audio.29** — `use std.audio.pitch`: `dio(x, channels, rate, f0_floor: 71.0,
+**std.audio.35** — `use std.audio.pitch`: `dio(x, channels, rate, f0_floor: 71.0,
 f0_ceil: 800.0, frame_ms: 5.0) Track` is WORLD's DIO pitch tracker with WORLD's defaults
 (two bands per octave, no downsampling, allowed range 0.1): the channels averaged, the DC
 removed and a 50 Hz low cut applied; in each band (boundaries `f0_floor * 2^(k/2)`) the
@@ -239,7 +239,7 @@ four clean-up passes. `Track` holds `f0` (Hz, 0.0 where unvoiced) and `times` (s
 frame every `frame_ms`, `1000 * frames / rate / frame_ms + 1` of them. The results equal
 WORLD's to rounding. *(ADR XXXX)*
 
-**std.audio.30** — `stonemask(x, channels, rate, t Track) List[float]` refines each
+**std.audio.36** — `stonemask(x, channels, rate, t Track) List[float]` refines each
 frame of `t` by WORLD's StoneMask: the instantaneous frequency of the first 2, then 6,
 harmonics in a Blackman window three periods long, weighted by their amplitudes; a frame
 whose F0 is at most 40 Hz or above `rate / 12` gives 0.0, and a correction of more than
@@ -247,7 +247,7 @@ whose F0 is at most 40 Hz or above `rate / 12` gives 0.0, and a correction of mo
 
 ## Rejected alternatives
 
-- **YIN alone for singing (std.audio.29)**: `yin` (std.audio.22) is the music app's quick
+- **YIN alone for singing (std.audio.35)**: `yin` (std.audio.22) is the music app's quick
   tracker; its auto-tune and voice tools use WORLD's DIO + StoneMask, whose voicing and
   pitch differ from YIN's. A port of WORLD keeps those results identical.
 - **WORLD's Harvest**: more robust on breathy voices but about ten times slower; nothing
