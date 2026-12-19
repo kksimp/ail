@@ -407,15 +407,18 @@ fn Encoder.add_ref(
         self.dpb.remove_at(j.drop)
     elif self.dpb.len() >= self.max_refs()
         self.dpb.remove_at(0)
+    mut col := List[u8]()
+    col.reserve(frf.len())
+    for i in 0..frf.len()
+        z := frf[i] == 0 and fmx[i] >= -1 and fmx[i] <= 1 and fmy[i] >= -1 and fmy[i] <= 1
+        col.push(if z then 1.to_u8() else 0.to_u8())
     hp := Hpel(h: bytes.from_list(fh), v: bytes.from_list(fv), c: bytes.from_list(fc))
     self.dpb.push(RefPic(
         y: bytes.from_list(fy),
         u: bytes.from_list(got[nb].0),
         v: bytes.from_list(got[nb + 1].0),
         hp: hp,
-        mvx: fmx,
-        mvy: fmy,
-        rf: frf,
+        col: bytes.from_list(col),
         poc: j.poc,
         fnum: j.fnum,
         bref: j.stype == 1,
@@ -738,6 +741,12 @@ struct Slice
     ## Intra 4x4 predictions of one block, mode m in lane m of each of the 16 samples (16-bit).
     p9 List[u8]
     s16 List[int]
+    tq int
+    tmf List[int]
+    tdq List[int]
+    tmfc List[int]
+    tdqc List[int]
+    cnt List[int]
     vis List[int]
     vgen int
     ln List[u8]
@@ -758,15 +767,15 @@ struct Slice
     dmv List[int]
 
 ## A reference picture: padded planes (stride w + 2 pad), half-sample planes, and its
-## own motion (L0) per 4x4 block in frame raster order, for direct prediction in B slices.
+## colZeroFlag's test of its own motion per 4x4 block in frame raster order (1 where the
+## block uses reference 0 with both motion components in -1..1, 8.4.1.2.2), for direct prediction
+## in B slices. Bytes, so the copy every band's slice takes is cheap.
 struct RefPic
     y bytes
     u bytes
     v bytes
     hp Hpel
-    mvx List[int]
-    mvy List[int]
-    rf List[int]
+    col bytes
     poc int
     fnum int
     bref bool
@@ -777,9 +786,7 @@ fn no_ref() RefPic
         u: b"",
         v: b"",
         hp: Hpel(h: b"", v: b"", c: b""),
-        mvx: [],
-        mvy: [],
-        rf: [],
+        col: b"",
         poc: 0,
         fnum: 0,
         bref: false,
@@ -880,6 +887,12 @@ fn new_slice(
         pb: [0.to_u8() for _ in 0..544],
         p9: [0.to_u8() for _ in 0..544],
         s16: [0 for _ in 0..16],
+        tq: -1,
+        tmf: [0 for _ in 0..16],
+        tdq: [0 for _ in 0..16],
+        tmfc: [0 for _ in 0..16],
+        tdqc: [0 for _ in 0..16],
+        cnt: [0 for _ in 0..16],
         vis: [0 for _ in 0..1225],
         vgen: 0,
         ln: [0.to_u8() for _ in 0..32],
@@ -1440,8 +1453,8 @@ fn Slice.code_chroma(mut self, m int, mbx int, ly int, intra bool)
             dcs[lb + 4] += sv.to_int() - pv
     k6 := qpc / 6
     q6 := (qpc % 6) * 3
-    mfl := [QUANT_MF[q6 + POS_CLASS[i]] for i in 0..16]
-    lane_fq(self.sb, self.qb, mfl, f, mut self.lev)
+    self.quant_tables()
+    lane_fq(self.sb, self.qb, self.tmfc, f, mut self.lev)
     mut anydc := 0
     mut anyac := 0
     for pl in 0..2
@@ -1492,9 +1505,7 @@ fn Slice.code_chroma(mut self, m int, mbx int, ly int, intra bool)
             if cc != 2
                 for i in 1..16
                     self.lev[(i * 2 + lb % 2) * 8 + lb / 2] = 0.to_i32()
-    mut dq := [DEQ_V[q6 + POS_CLASS[i]] << k6 for i in 0..16]
-    dq[0] = 1
-    lane_dqi(self.lev, dq, mut self.res)
+    lane_dqi(self.lev, self.tdqc, mut self.res)
     for yy in 0..8
         ro := (ly * 8 + yy) * cw + x0
         for xx in 0..8
@@ -2148,11 +2159,7 @@ fn Slice.direct(mut self, m int, mbx int, ly int)
         cx := mbx * 4 + (q % 2) * 3
         cy := (self.r0 + ly) * 4 + (q / 2) * 3
         ci := cy * fw + cx
-        col0 := self.p1.rf[ci] == 0
-            and self.p1.mvx[ci] >= -1
-            and self.p1.mvx[ci] <= 1
-            and self.p1.mvy[ci] >= -1
-            and self.p1.mvy[ci] <= 1
+        col0 := self.p1.col[ci] == 1.to_u8()
         self.dmv[q * 4] = if r0 == 0 and col0 then 0 else m0x
         self.dmv[q * 4 + 1] = if r0 == 0 and col0 then 0 else m0y
         self.dmv[q * 4 + 2] = if r1 == 0 and col0 then 0 else m1x
@@ -2560,6 +2567,23 @@ fn Slice.write_mvds(mut self, m int, mbx int, ly int, l int, dx int, dy int)
     self.write_mvd(47, ay + by, dy)
 
 ## Transforms, quantises and reconstructs the inter residual against self.pred / self.predc.
+## The vector quantiser's and dequantiser's per-sample tables for self.qp (luma) and its
+## chroma QP (chroma's DC is scaled apart, so its dq[0] is 1), made again only when QP changes.
+fn Slice.quant_tables(mut self)
+    if self.tq == self.qp
+        return
+    self.tq = self.qp
+    q6 := (self.qp % 6) * 3
+    k := self.qp / 6
+    qpc := QPC[self.qp]
+    c6 := (qpc % 6) * 3
+    kc := qpc / 6
+    for i in 0..16
+        self.tmf[i] = QUANT_MF[q6 + POS_CLASS[i]]
+        self.tdq[i] = DEQ_V[q6 + POS_CLASS[i]] << k
+        self.tmfc[i] = QUANT_MF[c6 + POS_CLASS[i]]
+        self.tdqc[i] = if i == 0 then 1 else DEQ_V[c6 + POS_CLASS[i]] << kc
+
 fn Slice.code_inter(mut self, m int, mbx int, ly int)
     w := self.w
     x0 := mbx * 16
@@ -2572,13 +2596,12 @@ fn Slice.code_inter(mut self, m int, mbx int, ly int)
             k := self.km[yy * 16 + xx]
             self.sb[k] = self.src_y[so + xx]
             self.qb[k] = self.pred[2 * (yy * 16 + xx)]
-    q6 := (qp % 6) * 3
-    mf := [QUANT_MF[q6 + POS_CLASS[i]] for i in 0..16]
+    self.quant_tables()
     k := qp / 6
-    dq := [DEQ_V[q6 + POS_CLASS[i]] << k for i in 0..16]
-    lane_fq(self.sb, self.qb, mf, (1 << (15 + k)) / 6, mut self.lev)
+    lane_fq(self.sb, self.qb, self.tmf, (1 << (15 + k)) / 6, mut self.lev)
     # the last shift of the levels (in `lev`'s order: sample, then parity, then block / 2)
-    mut cnt := [0 for _ in 0..16]
+    for r in 0..16
+        self.cnt[r] = 0
     mut at := 0
     for i in 0..16
         for pr in 0..2
@@ -2592,17 +2615,25 @@ fn Slice.code_inter(mut self, m int, mbx int, ly int)
                     self.lev[at] = v.to_i32()
                     self.lv[r * 16 + i] = v
                     if v != 0
-                        cnt[r] += 1
+                        self.cnt[r] += 1
                 at += 1
     mut cbp := 0
     for r in 0..16
-        n := cnt[r]
+        n := self.cnt[r]
         self.nz[m * 16 + r] = if n > 0 then 1 else 0
         if n > 0
             cbp = cbp | (1 << ((r / 4 / 2) * 2 + (r % 4) / 2))
     # (an 8x8 group with no levels has none to clear: its blocks all quantised to zero)
     self.cbp[m] = cbp
-    lane_dqi(self.lev, dq, mut self.res)
+    if cbp == 0
+        # no levels: the reconstruction is the prediction
+        for yy in 0..16
+            ro := (ly * 16 + yy) * w + x0
+            for xx in 0..16
+                self.rec_y[ro + xx] = self.pred[2 * (yy * 16 + xx)]
+        self.code_chroma(m, mbx, ly, false)
+        return
+    lane_dqi(self.lev, self.tdq, mut self.res)
     for yy in 0..16
         ro := (ly * 16 + yy) * w + x0
         for xx in 0..16
