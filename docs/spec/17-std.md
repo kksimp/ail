@@ -1726,8 +1726,9 @@ fn main() !
 `start_with(cmd, args, opts) Child ! ProcError` and `options() RunOptions`
 run a command in a directory or with a child environment: `options()` gives
 `struct RunOptions { cwd str?, env Map[str, str], clear_env bool, input str?,
-data bytes?, timeout_ms int? }` with no directory, no variables, `clear_env`
-false, no input and no time limit. Each `_with` form is its plain form with
+data bytes?, timeout_ms int?, memory_limit int? }` with no directory, no
+variables, `clear_env` false, no input, no time limit and no memory limit
+(`std.proc.22`). Each `_with` form is its plain form with
 those options and everything else unchanged. The input is `input` or `data`,
 whichever is set (either works with both `run` forms); a call with both set
 traps. `timeout_ms` is the time limit of `std.proc.2` and `std.proc.4`; a
@@ -1873,6 +1874,31 @@ fn main() !
     print(proc.terminate(c.pid))             # true
     print(proc.wait(move c)?)                # 143: ended by SIGTERM
     print(proc.memory(-1) == none)           # true
+```
+
+**std.proc.22** — With `memory_limit` (bytes) set, the `_with` forms watch the
+child's memory as `memory` (`std.proc.21`) reads it, about every 250
+milliseconds while the program waits for the child or reads its output (for
+`start_with`, in `recv`, `for line in c.out` and `wait`). Past the limit the
+child is asked to end (`terminate`, `std.proc.18`), and ended at once five
+seconds later if it still runs, so a tool that cleans up on `SIGTERM` (stops
+its own children) can. The call then fails with `ProcError` of kind
+`over_memory`: `run_with` and `run_bytes_with` after the child has exited,
+`wait` for a `start_with` child; what the child wrote before stays readable from
+`out` and `err`. Only the child itself is measured, not processes it starts. A
+limit of 0 or less traps. Needs the `proc` and `io` capabilities. *(ADR 1640)*
+
+```ail rules=std.proc.22
+use std.proc
+
+fn main() !
+    mut opts := proc.options()
+    opts.memory_limit = 50000000           # 50 MB
+    # `tail` keeps the line it reads, and /dev/zero has no line end: it grows.
+    r := proc.run_with("tail", ["/dev/zero"], opts) else err
+        print(err.kind)                    # proc.ProcKind.OverMemory
+        return
+    print(r.status)
 ```
 
 ## Signals: `std.os`
