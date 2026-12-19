@@ -5,7 +5,7 @@
 - **Decided by:** AI (delegated, ADR 0076); number to be given by the integrator
 - **Topic:** 17 — Standard library; GUI
 - **Spec rules:** `std.app.18` ([std-app.md](../spec/std-app.md))
-- **Amends:** [ADR 0932](0932-std-app-hover-clicks-popup.md)
+- **Amends:** [ADR 0932](0932-std-app-click-count-and-menus.md)
 
 ## Context
 
