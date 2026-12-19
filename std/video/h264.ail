@@ -6,6 +6,8 @@
 ## CABAC context initialisation values (Tables 9-12 to 9-33) were extracted from OpenH264
 ## (BSD-2-Clause, see NOTICE) by tools/media/gen_h264_cabac.py; they are the standard's numbers.
 
+use std.lane
+
 ## The frame-level encoder: parameter sets, slices on all cores, the reference frame.
 
 pub struct Encoder
@@ -1936,14 +1938,24 @@ fn se_bits(v int) int
 fn Slice.mv_cost(self, mx int, my int) int
     self.lam * (se_bits(mx - self.mvpx) + se_bits(my - self.mvpy))
 
-## SAD of the 16x16 source against list l's full-sample reference at integer offset (dx, dy).
+## SAD of the 16x16 source against list l's full-sample reference at integer offset (dx, dy):
+## one row of 16 in a vector at a time (std.lane), bytes at a time where a 32-byte read
+## would pass the end of a plane.
 fn Slice.sad_int(self, l int, x int, gy int, dx int, dy int) int
     s := self.rs
     rp := if l == 0 then self.p0.y else self.p1.y
     base := (gy + self.pad + dy) * s + x + self.pad + dx
+    so0 := gy * self.w + x
+    if so0 + 15 * self.w + 32 <= self.src_y.len() and base + 15 * s + 32 <= rp.len()
+        mut acc := lane.I16x16.splat(0)
+        for r in 0..16
+            a := lane.U8x32.load(self.src_y, so0 + r * self.w).widen(0)
+            b := lane.U8x32.load(rp, base + r * s).widen(0)
+            acc = acc.wrapping_add(a.wrapping_sub(b).abs())
+        return acc.madd_i16(lane.I16x16.splat(1)).sum()
     mut t := 0
     for r in 0..16
-        so := (gy + r) * self.w + x
+        so := so0 + r * self.w
         ro := base + r * s
         for c in 0..16
             t += (self.src_y[so + c].to_int() - rp[ro + c].to_int()).abs()
@@ -2401,6 +2413,304 @@ fn Slice.try_b(mut self, m int, mbx int, ly int) bool
     self.write_tail(m, mbx, ly)
     true
 
+## The SATD of `satd_mv` with vectors (std.lane), the same number: lane c of a row holds
+## src[c + k] - pred[c + k] for k 0 to 3, so the 4-point Hadamard across is adds of four
+## loads; lanes 4b then hold block b, summed down and halved with rounding per block.
+fn lane_satd16_one(src bytes, sbase int, w int, pa bytes, pbase int, s int) int
+    mut t := 0
+    for g in 0..4
+        so0 := sbase + (4 * g + 0) * w
+        ra0 := pbase + (4 * g + 0) * s
+        a00 := lane.U8x32.load(src, so0 + 0).widen(0)
+        p00 := lane.U8x32.load(pa, ra0 + 0).widen(0)
+        d00 := a00.wrapping_sub(p00)
+        a01 := lane.U8x32.load(src, so0 + 1).widen(0)
+        p01 := lane.U8x32.load(pa, ra0 + 1).widen(0)
+        d01 := a01.wrapping_sub(p01)
+        a02 := lane.U8x32.load(src, so0 + 2).widen(0)
+        p02 := lane.U8x32.load(pa, ra0 + 2).widen(0)
+        d02 := a02.wrapping_sub(p02)
+        a03 := lane.U8x32.load(src, so0 + 3).widen(0)
+        p03 := lane.U8x32.load(pa, ra0 + 3).widen(0)
+        d03 := a03.wrapping_sub(p03)
+        s0a := d00.wrapping_add(d01)
+        m0a := d00.wrapping_sub(d01)
+        s0b := d02.wrapping_add(d03)
+        m0b := d02.wrapping_sub(d03)
+        h00 := s0a.wrapping_add(s0b)
+        h01 := s0a.wrapping_sub(s0b)
+        h02 := m0a.wrapping_sub(m0b)
+        h03 := m0a.wrapping_add(m0b)
+        so1 := sbase + (4 * g + 1) * w
+        ra1 := pbase + (4 * g + 1) * s
+        a10 := lane.U8x32.load(src, so1 + 0).widen(0)
+        p10 := lane.U8x32.load(pa, ra1 + 0).widen(0)
+        d10 := a10.wrapping_sub(p10)
+        a11 := lane.U8x32.load(src, so1 + 1).widen(0)
+        p11 := lane.U8x32.load(pa, ra1 + 1).widen(0)
+        d11 := a11.wrapping_sub(p11)
+        a12 := lane.U8x32.load(src, so1 + 2).widen(0)
+        p12 := lane.U8x32.load(pa, ra1 + 2).widen(0)
+        d12 := a12.wrapping_sub(p12)
+        a13 := lane.U8x32.load(src, so1 + 3).widen(0)
+        p13 := lane.U8x32.load(pa, ra1 + 3).widen(0)
+        d13 := a13.wrapping_sub(p13)
+        s1a := d10.wrapping_add(d11)
+        m1a := d10.wrapping_sub(d11)
+        s1b := d12.wrapping_add(d13)
+        m1b := d12.wrapping_sub(d13)
+        h10 := s1a.wrapping_add(s1b)
+        h11 := s1a.wrapping_sub(s1b)
+        h12 := m1a.wrapping_sub(m1b)
+        h13 := m1a.wrapping_add(m1b)
+        so2 := sbase + (4 * g + 2) * w
+        ra2 := pbase + (4 * g + 2) * s
+        a20 := lane.U8x32.load(src, so2 + 0).widen(0)
+        p20 := lane.U8x32.load(pa, ra2 + 0).widen(0)
+        d20 := a20.wrapping_sub(p20)
+        a21 := lane.U8x32.load(src, so2 + 1).widen(0)
+        p21 := lane.U8x32.load(pa, ra2 + 1).widen(0)
+        d21 := a21.wrapping_sub(p21)
+        a22 := lane.U8x32.load(src, so2 + 2).widen(0)
+        p22 := lane.U8x32.load(pa, ra2 + 2).widen(0)
+        d22 := a22.wrapping_sub(p22)
+        a23 := lane.U8x32.load(src, so2 + 3).widen(0)
+        p23 := lane.U8x32.load(pa, ra2 + 3).widen(0)
+        d23 := a23.wrapping_sub(p23)
+        s2a := d20.wrapping_add(d21)
+        m2a := d20.wrapping_sub(d21)
+        s2b := d22.wrapping_add(d23)
+        m2b := d22.wrapping_sub(d23)
+        h20 := s2a.wrapping_add(s2b)
+        h21 := s2a.wrapping_sub(s2b)
+        h22 := m2a.wrapping_sub(m2b)
+        h23 := m2a.wrapping_add(m2b)
+        so3 := sbase + (4 * g + 3) * w
+        ra3 := pbase + (4 * g + 3) * s
+        a30 := lane.U8x32.load(src, so3 + 0).widen(0)
+        p30 := lane.U8x32.load(pa, ra3 + 0).widen(0)
+        d30 := a30.wrapping_sub(p30)
+        a31 := lane.U8x32.load(src, so3 + 1).widen(0)
+        p31 := lane.U8x32.load(pa, ra3 + 1).widen(0)
+        d31 := a31.wrapping_sub(p31)
+        a32 := lane.U8x32.load(src, so3 + 2).widen(0)
+        p32 := lane.U8x32.load(pa, ra3 + 2).widen(0)
+        d32 := a32.wrapping_sub(p32)
+        a33 := lane.U8x32.load(src, so3 + 3).widen(0)
+        p33 := lane.U8x32.load(pa, ra3 + 3).widen(0)
+        d33 := a33.wrapping_sub(p33)
+        s3a := d30.wrapping_add(d31)
+        m3a := d30.wrapping_sub(d31)
+        s3b := d32.wrapping_add(d33)
+        m3b := d32.wrapping_sub(d33)
+        h30 := s3a.wrapping_add(s3b)
+        h31 := s3a.wrapping_sub(s3b)
+        h32 := m3a.wrapping_sub(m3b)
+        h33 := m3a.wrapping_add(m3b)
+        u0 := h00.wrapping_add(h10)
+        v0 := h00.wrapping_sub(h10)
+        x0 := h20.wrapping_add(h30)
+        y0 := h20.wrapping_sub(h30)
+        c0 := u0
+            .wrapping_add(x0)
+            .abs()
+            .wrapping_add(u0.wrapping_sub(x0).abs())
+            .wrapping_add(v0.wrapping_sub(y0).abs())
+            .wrapping_add(v0.wrapping_add(y0).abs())
+        u1 := h01.wrapping_add(h11)
+        v1 := h01.wrapping_sub(h11)
+        x1 := h21.wrapping_add(h31)
+        y1 := h21.wrapping_sub(h31)
+        c1 := u1
+            .wrapping_add(x1)
+            .abs()
+            .wrapping_add(u1.wrapping_sub(x1).abs())
+            .wrapping_add(v1.wrapping_sub(y1).abs())
+            .wrapping_add(v1.wrapping_add(y1).abs())
+        u2 := h02.wrapping_add(h12)
+        v2 := h02.wrapping_sub(h12)
+        x2 := h22.wrapping_add(h32)
+        y2 := h22.wrapping_sub(h32)
+        c2 := u2
+            .wrapping_add(x2)
+            .abs()
+            .wrapping_add(u2.wrapping_sub(x2).abs())
+            .wrapping_add(v2.wrapping_sub(y2).abs())
+            .wrapping_add(v2.wrapping_add(y2).abs())
+        u3 := h03.wrapping_add(h13)
+        v3 := h03.wrapping_sub(h13)
+        x3 := h23.wrapping_add(h33)
+        y3 := h23.wrapping_sub(h33)
+        c3 := u3
+            .wrapping_add(x3)
+            .abs()
+            .wrapping_add(u3.wrapping_sub(x3).abs())
+            .wrapping_add(v3.wrapping_sub(y3).abs())
+            .wrapping_add(v3.wrapping_add(y3).abs())
+        pick := lane.I16x16.from_words(1, 1, 1, 1)
+        e0 := c0.madd_i16(pick).wrapping_add(c1.madd_i16(pick))
+        e1 := c2.madd_i16(pick).wrapping_add(c3.madd_i16(pick))
+        t += e0.wrapping_add(e1).wrapping_add(lane.I32x8.splat(1)).shr(1).sum()
+    t
+
+## `lane_satd16_one` against the rounded average of two planes.
+fn lane_satd16_two(src bytes, sbase int, w int, pa bytes, pbase int, pb bytes, qbase int, s int) int
+    mut t := 0
+    for g in 0..4
+        so0 := sbase + (4 * g + 0) * w
+        ra0 := pbase + (4 * g + 0) * s
+        rb0 := qbase + (4 * g + 0) * s
+        a00 := lane.U8x32.load(src, so0 + 0).widen(0)
+        p00 := lane.U8x32.load(pa, ra0 + 0).widen(0)
+        q00 := lane.U8x32.load(pb, rb0 + 0).widen(0)
+        d00 := a00.wrapping_sub(p00.wrapping_add(q00).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        a01 := lane.U8x32.load(src, so0 + 1).widen(0)
+        p01 := lane.U8x32.load(pa, ra0 + 1).widen(0)
+        q01 := lane.U8x32.load(pb, rb0 + 1).widen(0)
+        d01 := a01.wrapping_sub(p01.wrapping_add(q01).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        a02 := lane.U8x32.load(src, so0 + 2).widen(0)
+        p02 := lane.U8x32.load(pa, ra0 + 2).widen(0)
+        q02 := lane.U8x32.load(pb, rb0 + 2).widen(0)
+        d02 := a02.wrapping_sub(p02.wrapping_add(q02).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        a03 := lane.U8x32.load(src, so0 + 3).widen(0)
+        p03 := lane.U8x32.load(pa, ra0 + 3).widen(0)
+        q03 := lane.U8x32.load(pb, rb0 + 3).widen(0)
+        d03 := a03.wrapping_sub(p03.wrapping_add(q03).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        s0a := d00.wrapping_add(d01)
+        m0a := d00.wrapping_sub(d01)
+        s0b := d02.wrapping_add(d03)
+        m0b := d02.wrapping_sub(d03)
+        h00 := s0a.wrapping_add(s0b)
+        h01 := s0a.wrapping_sub(s0b)
+        h02 := m0a.wrapping_sub(m0b)
+        h03 := m0a.wrapping_add(m0b)
+        so1 := sbase + (4 * g + 1) * w
+        ra1 := pbase + (4 * g + 1) * s
+        rb1 := qbase + (4 * g + 1) * s
+        a10 := lane.U8x32.load(src, so1 + 0).widen(0)
+        p10 := lane.U8x32.load(pa, ra1 + 0).widen(0)
+        q10 := lane.U8x32.load(pb, rb1 + 0).widen(0)
+        d10 := a10.wrapping_sub(p10.wrapping_add(q10).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        a11 := lane.U8x32.load(src, so1 + 1).widen(0)
+        p11 := lane.U8x32.load(pa, ra1 + 1).widen(0)
+        q11 := lane.U8x32.load(pb, rb1 + 1).widen(0)
+        d11 := a11.wrapping_sub(p11.wrapping_add(q11).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        a12 := lane.U8x32.load(src, so1 + 2).widen(0)
+        p12 := lane.U8x32.load(pa, ra1 + 2).widen(0)
+        q12 := lane.U8x32.load(pb, rb1 + 2).widen(0)
+        d12 := a12.wrapping_sub(p12.wrapping_add(q12).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        a13 := lane.U8x32.load(src, so1 + 3).widen(0)
+        p13 := lane.U8x32.load(pa, ra1 + 3).widen(0)
+        q13 := lane.U8x32.load(pb, rb1 + 3).widen(0)
+        d13 := a13.wrapping_sub(p13.wrapping_add(q13).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        s1a := d10.wrapping_add(d11)
+        m1a := d10.wrapping_sub(d11)
+        s1b := d12.wrapping_add(d13)
+        m1b := d12.wrapping_sub(d13)
+        h10 := s1a.wrapping_add(s1b)
+        h11 := s1a.wrapping_sub(s1b)
+        h12 := m1a.wrapping_sub(m1b)
+        h13 := m1a.wrapping_add(m1b)
+        so2 := sbase + (4 * g + 2) * w
+        ra2 := pbase + (4 * g + 2) * s
+        rb2 := qbase + (4 * g + 2) * s
+        a20 := lane.U8x32.load(src, so2 + 0).widen(0)
+        p20 := lane.U8x32.load(pa, ra2 + 0).widen(0)
+        q20 := lane.U8x32.load(pb, rb2 + 0).widen(0)
+        d20 := a20.wrapping_sub(p20.wrapping_add(q20).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        a21 := lane.U8x32.load(src, so2 + 1).widen(0)
+        p21 := lane.U8x32.load(pa, ra2 + 1).widen(0)
+        q21 := lane.U8x32.load(pb, rb2 + 1).widen(0)
+        d21 := a21.wrapping_sub(p21.wrapping_add(q21).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        a22 := lane.U8x32.load(src, so2 + 2).widen(0)
+        p22 := lane.U8x32.load(pa, ra2 + 2).widen(0)
+        q22 := lane.U8x32.load(pb, rb2 + 2).widen(0)
+        d22 := a22.wrapping_sub(p22.wrapping_add(q22).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        a23 := lane.U8x32.load(src, so2 + 3).widen(0)
+        p23 := lane.U8x32.load(pa, ra2 + 3).widen(0)
+        q23 := lane.U8x32.load(pb, rb2 + 3).widen(0)
+        d23 := a23.wrapping_sub(p23.wrapping_add(q23).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        s2a := d20.wrapping_add(d21)
+        m2a := d20.wrapping_sub(d21)
+        s2b := d22.wrapping_add(d23)
+        m2b := d22.wrapping_sub(d23)
+        h20 := s2a.wrapping_add(s2b)
+        h21 := s2a.wrapping_sub(s2b)
+        h22 := m2a.wrapping_sub(m2b)
+        h23 := m2a.wrapping_add(m2b)
+        so3 := sbase + (4 * g + 3) * w
+        ra3 := pbase + (4 * g + 3) * s
+        rb3 := qbase + (4 * g + 3) * s
+        a30 := lane.U8x32.load(src, so3 + 0).widen(0)
+        p30 := lane.U8x32.load(pa, ra3 + 0).widen(0)
+        q30 := lane.U8x32.load(pb, rb3 + 0).widen(0)
+        d30 := a30.wrapping_sub(p30.wrapping_add(q30).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        a31 := lane.U8x32.load(src, so3 + 1).widen(0)
+        p31 := lane.U8x32.load(pa, ra3 + 1).widen(0)
+        q31 := lane.U8x32.load(pb, rb3 + 1).widen(0)
+        d31 := a31.wrapping_sub(p31.wrapping_add(q31).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        a32 := lane.U8x32.load(src, so3 + 2).widen(0)
+        p32 := lane.U8x32.load(pa, ra3 + 2).widen(0)
+        q32 := lane.U8x32.load(pb, rb3 + 2).widen(0)
+        d32 := a32.wrapping_sub(p32.wrapping_add(q32).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        a33 := lane.U8x32.load(src, so3 + 3).widen(0)
+        p33 := lane.U8x32.load(pa, ra3 + 3).widen(0)
+        q33 := lane.U8x32.load(pb, rb3 + 3).widen(0)
+        d33 := a33.wrapping_sub(p33.wrapping_add(q33).wrapping_add(lane.I16x16.splat(1)).shr(1))
+        s3a := d30.wrapping_add(d31)
+        m3a := d30.wrapping_sub(d31)
+        s3b := d32.wrapping_add(d33)
+        m3b := d32.wrapping_sub(d33)
+        h30 := s3a.wrapping_add(s3b)
+        h31 := s3a.wrapping_sub(s3b)
+        h32 := m3a.wrapping_sub(m3b)
+        h33 := m3a.wrapping_add(m3b)
+        u0 := h00.wrapping_add(h10)
+        v0 := h00.wrapping_sub(h10)
+        x0 := h20.wrapping_add(h30)
+        y0 := h20.wrapping_sub(h30)
+        c0 := u0
+            .wrapping_add(x0)
+            .abs()
+            .wrapping_add(u0.wrapping_sub(x0).abs())
+            .wrapping_add(v0.wrapping_sub(y0).abs())
+            .wrapping_add(v0.wrapping_add(y0).abs())
+        u1 := h01.wrapping_add(h11)
+        v1 := h01.wrapping_sub(h11)
+        x1 := h21.wrapping_add(h31)
+        y1 := h21.wrapping_sub(h31)
+        c1 := u1
+            .wrapping_add(x1)
+            .abs()
+            .wrapping_add(u1.wrapping_sub(x1).abs())
+            .wrapping_add(v1.wrapping_sub(y1).abs())
+            .wrapping_add(v1.wrapping_add(y1).abs())
+        u2 := h02.wrapping_add(h12)
+        v2 := h02.wrapping_sub(h12)
+        x2 := h22.wrapping_add(h32)
+        y2 := h22.wrapping_sub(h32)
+        c2 := u2
+            .wrapping_add(x2)
+            .abs()
+            .wrapping_add(u2.wrapping_sub(x2).abs())
+            .wrapping_add(v2.wrapping_sub(y2).abs())
+            .wrapping_add(v2.wrapping_add(y2).abs())
+        u3 := h03.wrapping_add(h13)
+        v3 := h03.wrapping_sub(h13)
+        x3 := h23.wrapping_add(h33)
+        y3 := h23.wrapping_sub(h33)
+        c3 := u3
+            .wrapping_add(x3)
+            .abs()
+            .wrapping_add(u3.wrapping_sub(x3).abs())
+            .wrapping_add(v3.wrapping_sub(y3).abs())
+            .wrapping_add(v3.wrapping_add(y3).abs())
+        pick := lane.I16x16.from_words(1, 1, 1, 1)
+        e0 := c0.madd_i16(pick).wrapping_add(c1.madd_i16(pick))
+        e1 := c2.madd_i16(pick).wrapping_add(c3.madd_i16(pick))
+        t += e0.wrapping_add(e1).wrapping_add(lane.I32x8.splat(1)).shr(1).sum()
+    t
+
 ## SATD of the 16x16 source block against the list l prediction at quarter-sample motion (mx, my):
 ## mc_luma and satd_pred in one pass, with no stores.
 fn Slice.satd_mv(self, l int, x int, gy int, mx int, my int) int
@@ -2413,6 +2723,15 @@ fn Slice.satd_mv(self, l int, x int, gy int, mx int, my int) int
     pla := self.plane(l, pa)
     oa := base + (if i == 15 then 1 else 0)
     src := self.src_y
+    so0 := gy * w + x
+    obl := base + (if OFF_B[i] == 2 then s else OFF_B[i])
+    plb0 := self.plane(l, pb)
+    if so0 + 15 * w + 35 <= src.len()
+        and oa + 15 * s + 35 <= pla.len()
+        and obl + 15 * s + 35 <= plb0.len()
+        if pa == pb
+            return lane_satd16_one(src, so0, w, pla, oa, s)
+        return lane_satd16_two(src, so0, w, pla, oa, plb0, obl, s)
     mut t := 0
     if pa == pb
         for k in 0..16
