@@ -234,6 +234,20 @@ fn main() !
     device.close(move d)
 ```
 
+```ail rules=std.audio.13,std.audio.14,std.audio.15
+use std.audio.device
+
+fn main() !
+    st := device.StreamStatus(played: 960, buffered: 4800)
+    print(st.routes)                       # 0: no output change yet
+    mic := device.InputInfo(rate: 48000, channels: 1, bluetooth: false, name: "MacBook Air Microphone")
+    print("{mic.name} at {mic.rate} Hz")
+    c := device.open_at("/nonexistent/ail-audio-host") else err
+        print("no audio device: {err.kind}")
+        return
+    device.close(move c)
+```
+
 ## Open
 
 Vorbis and MP3 decoders (FLAC is done, ADR 0974); spatial audio; f32 sample storage for tokens and speed
