@@ -1,0 +1,147 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `s.delta_rule(at, n, d, k, q, g, k2, ou)` on a `List[f32]` (type.coll.40, ADR 1602): one sweep of a gated
+## delta rule over the `m` rows of `n` singles from `s[at]`, with the outputs `o` (`s[ou..ou + n]`) and `u`
+## (`s[ou + n..ou + 2 * n]`) added down the rows in row order. Row `i`, column `j`, every operation rounded to `f32`:
+##   f = x + d[j] * k[i]       (x when `d` is empty)
+##   o[j] = o[j] + f * q[i]    (when `q` is not empty)
+##   e = f * g[i]              (f when `g` is empty)
+##   u[j] = u[j] + e * k2[i]   (when `g` is not empty)
+##   x = e
+## `m` is `k.len()` (`k` is read only with `d`). The assembled kernel (`vec_delta`, compiler/x64 and
+## compiler/a64 kernels_delta.ail) keeps 16 columns of `o` and `u` in registers across the rows; the columns past the
+## last 16 are this file's loop. The numbers are the same.
+
+## Why a call does not run: 0 for none, else a code of `delta_trap`.
+fn delta_check(
+    s List[int],
+    at int,
+    n int,
+    d List[int],
+    k List[int],
+    q List[int],
+    g List[int],
+    k2 List[int],
+    ou int,
+) int
+    dn := load64(list_addr(d))
+    kn := load64(list_addr(k))
+    qn := load64(list_addr(q))
+    gn := load64(list_addr(g))
+    k2n := load64(list_addr(k2))
+    m := kn
+    if n < 0 or n > 65536 or m > 65536
+        return 1
+    if (dn != 0 and dn != n) or (qn != 0 and qn != m) or (gn != 0 and gn != m) or k2n != gn
+        return 2
+    sn := load64(list_addr(s))
+    if at < 0 or ou < 0 or at > sn - m * n or ou > sn - 2 * n
+        return 3
+    if ou < at + m * n and at < ou + 2 * n and m * n > 0 and n > 0
+        return 4
+    0
+
+fn delta_trap(code int, head str, tail str)
+    flush()
+    out_str(head)
+    if code == 1
+        out_str("`delta_rule` takes at most 65536 columns and 65536 rows\n")
+    elif code == 2
+        out_str("`delta_rule` needs `d` empty or `n` long, `q` and `g` empty or as long as `k` (one a row), and `k2` as long as `g`\n")
+    elif code == 3
+        out_str("`delta_rule` needs the rows from `at` and the outputs from `ou` inside the list\n")
+    else
+        out_str("`delta_rule` needs the outputs apart from the rows\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)
+
+## The call, after `delta_check`.
+fn list_f32_delta_rule(
+    s List[int],
+    at int,
+    n int,
+    d List[int],
+    k List[int],
+    q List[int],
+    g List[int],
+    k2 List[int],
+    ou int,
+)
+    dn := load64(list_addr(d))
+    m := load64(list_addr(k))
+    if m == 0 or n == 0
+        return
+    base := load64(list_addr(s) + 16)
+    # The thread's scratch (rows.ail): a heap block a call took the heap's lock (a call a head and token).
+    mut blk := rows_scratch(104)
+    if blk == 0
+        blk = alloc_raw(104, KIND_ATOMIC)
+    store64(blk, base + 4 * at)
+    store64(blk + 8, base + 4 * ou)
+    store64(blk + 16, if dn != 0 then load64(list_addr(d) + 16) else 0)
+    store64(blk + 24, load64(list_addr(k) + 16))
+    store64(blk + 32, if load64(list_addr(q)) != 0 then load64(list_addr(q) + 16) else 0)
+    store64(blk + 40, if load64(list_addr(g)) != 0 then load64(list_addr(g) + 16) else 0)
+    store64(blk + 48, load64(list_addr(k2) + 16))
+    store64(blk + 56, n)
+    store64(blk + 64, m)
+    # For the kernels: the block's first row (moved on 16 columns a block), 4 n and 4 m.
+    store64(blk + 80, base + 4 * at)
+    store64(blk + 88, 4 * n)
+    store64(blk + 96, 4 * m)
+    # The columns of whole blocks of 16 in the kernel where one is assembled for this form, the rest here, first (each
+    # column's numbers depend on that column alone; the kernel moves the block's words on).
+    j0 := if delta_fast(blk) then n / 16 * 16 else 0
+    if j0 < n
+        delta_cols(blk, j0, n)
+    if j0 > 0
+        store64(blk + 72, j0)
+        vec_delta(blk)
+
+## Whether the kernel takes this call's form: rows with `d`, `q` and `g` (a step and the next token's `u`), with `d` and
+## `q` only, or with `g` only. On other forms, and where no kernel is assembled, the definition runs.
+fn delta_fast(blk int) bool
+    d := load64(blk + 16) != 0
+    q := load64(blk + 32) != 0
+    g := load64(blk + 40) != 0
+    (d and q) or (not d and not q and g)
+
+## Columns `j0` to `j1 - 1` of the sweep, row after row; each column's numbers in row order.
+fn delta_cols(blk int, j0 int, j1 int)
+    sp := load64(blk)
+    op := load64(blk + 8)
+    dp := load64(blk + 16)
+    kp := load64(blk + 24)
+    qp := load64(blk + 32)
+    gp := load64(blk + 40)
+    k2p := load64(blk + 48)
+    n := load64(blk + 56)
+    m := load64(blk + 64)
+    up := op + 4 * n
+    for i in 0..m
+        r := sp + 4 * i * n
+        for j in j0..j1
+            mut f := loadf32(r + 4 * j)
+            if dp != 0
+                f = f32_round(f + f32_round(loadf32(dp + 4 * j) * loadf32(kp + 4 * i)))
+            if qp != 0
+                storef32(
+                    op + 4 * j,
+                    f32_round(loadf32(op + 4 * j) + f32_round(f * loadf32(qp + 4 * i))),
+                )
+            mut e := f
+            if gp != 0
+                e = f32_round(f * loadf32(gp + 4 * i))
+                storef32(
+                    up + 4 * j,
+                    f32_round(loadf32(up + 4 * j) + f32_round(e * loadf32(k2p + 4 * i))),
+                )
+            storef32(r + 4 * j, e)
+
+## The kernel: columns 0 to `blk[72] - 1` (a multiple of 16, not 0) of `delta_cols`, in the forms `delta_fast` takes
+## (compiler/x64/kernels_delta.ail, compiler/a64/kernels_delta.ail); this body is its definition.
+fn vec_delta(blk int)
+    delta_cols(blk, 0, load64(blk + 72))

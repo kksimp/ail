@@ -373,6 +373,94 @@ fn vec_mm32b(c int, a int, b int, n int, k int, m int)
         vec_mm32(c + 4 * i * n, a + 4 * i * k, b, n, k)
         i += 1
 
+## Cache blocks of `mm32_blocked` (ADR 1328 amended): a run of `MM_KC` passes packs that many rows of `b` (panels of
+## sixteen columns, 16 KiB each at 256) and, for each block of `MM_MC` rows of `a` (a multiple of six), that block's
+## columns of the run in tiles of six rows (96 KiB at 96 by 256), so the micro-kernel reads both factors in order.
+MM_MC := 96
+MM_KC := 256
+
+## `m` rows of an `f32` matrix product, the sums of `vec_mm32b` element by element, in cache blocks: for each run of
+## `MM_KC` passes, each block of `MM_MC` rows and each panel of sixteen columns, one `vec_mm32t` call (a later run adds
+## to the sums the earlier ones stored, which is the same chain of rounded adds). x86-64 assembles `vec_mm32t`; ARM64
+## keeps `vec_mm32b` until it has the kernel.
+fn mm32_blocked(c int, a int, b int, n int, k int, m int)
+    t := target()
+    # Packing pays only with 256+ columns, 24+ rows and depth 64+; smaller products keep the row kernel (measured, ADR 1328).
+    if t == 1 or t == 2 or n < 256 or m < 24 or k < 64
+        vec_mm32b(c, a, b, n, k, m)
+        return
+    mc := MM_MC
+    kc := MM_KC
+    blk := alloc(160, KIND_ATOMIC)
+    store64(blk + 56, 4 * n)
+    np := (n + 15) / 16
+    kmax := kc.min(k).max(1)
+    pb := alloc(64 * kmax * np, KIND_ATOMIC)
+    pa := alloc(4 * kmax * mc.min(m), KIND_ATOMIC)
+    mut p0 := 0
+    while p0 < k or (k == 0 and p0 == 0)
+        kb := kc.min(k - p0)
+        # The run's rows of `b`, panel by panel: panel `jp` is `kb` rows of sixteen singles (zeros past `n`).
+        for jp in 0..np
+            j0 := 16 * jp
+            cols := 16.min(n - j0)
+            dst := pb + 64 * kb * jp
+            for p in 0..kb
+                copy_bytes(dst + 64 * p, b + 4 * ((p0 + p) * n + j0), 4 * cols)
+                for l in cols..16
+                    storef32(dst + 64 * p + 4 * l, 0.0)
+        mut i0 := 0
+        while i0 < m
+            mb := mc.min(m - i0)
+            # The block's rows of `a` over the run, in tiles of six rows (the last has the rest), `[p][r]` in a tile.
+            mut r0 := 0
+            while r0 < mb
+                h := 6.min(mb - r0)
+                dst := pa + 4 * r0 * kb
+                src := a + 4 * ((i0 + r0) * k + p0)
+                for r in 0..h
+                    for p in 0..kb
+                        storef32(dst + 4 * (p * h + r), loadf32(src + 4 * (r * k + p)))
+                r0 += 6
+            for jp in 0..np
+                j0 := 16 * jp
+                cols := 16.min(n - j0)
+                store64(blk, c + 4 * (i0 * n + j0))
+                store64(blk + 8, pa)
+                store64(blk + 16, pb + 64 * kb * jp)
+                store64(blk + 24, mb)
+                store64(blk + 32, kb)
+                store64(blk + 64, cols)
+                store64(blk + 72, if p0 > 0 then 1 else 0)
+                if cols < 16
+                    for l in 0..16
+                        storef32(blk + 96 + 4 * l, if l < cols then -1.0 else 0.0)
+                vec_mm32t(blk)
+            i0 += mb
+        p0 += kc
+
+## One panel of `mm32_blocked` (the block's words are described in compiler/x64/kernels_mm32t.ail): element `(i, j)`
+## starts from `c` (word 9 is 1) or 0.0 and adds `a(i, p) * b(p, j)` for the run's `p` in order, each product and sum
+## rounded to `f32`; `a` and `b` are packed as the kernel takes them. This body is the definition the assembled kernel is checked against.
+fn vec_mm32t(blk int)
+    c := load64(blk)
+    a := load64(blk + 8)
+    b := load64(blk + 16)
+    m := load64(blk + 24)
+    kc := load64(blk + 32)
+    ldc := load64(blk + 56)
+    for i in 0..m
+        h := 6.min(m - i / 6 * 6)
+        tile := a + 4 * (i / 6 * 6) * kc
+        for j in 0..load64(blk + 64)
+            at := c + i * ldc + 4 * j
+            mut s := if load64(blk + 72) != 0 then loadf32(at) else 0.0
+            for p in 0..kc
+                x := loadf32(tile + 4 * (p * h + i % 6))
+                y := loadf32(b + 64 * p + 4 * j)
+                s = f32_round(s + f32_round(x * y))
+            storef32(at, s)
+
 ## Four rows of an `f32` matrix product, each as `vec_mm32` makes it.
 fn vec_mm32q(c int, a int, b int, n int, k int)
     for i in 0..4
@@ -869,7 +957,7 @@ fn tensor_matmul(a int, b int) int
             if tensor_par(env, 0, m, m * n * k)
                 return t
         if kind == 2
-            vec_mm32b(out, da, db, n, k, m)
+            mm32_blocked(out, da, db, n, k, m)
             return t
         for i in 0..m
             vec_mm(out + 8 * i * n, da + 8 * i * k, db, n, k, 0)

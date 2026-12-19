@@ -1,0 +1,97 @@
+## `rt.vec_delta(blk)` (type.coll.40, ADR 1602) on ARM64: `delta_rule`'s sweep, columns 0 to `blk[72] - 1` (a multiple
+## of 16), four singles a q register (compiler/rt/native/delta.ail's `delta_cols` is the definition). Sixteen columns at a
+## time: their `o` (v16 to v19), `u` (v20 to v23) and `d` (v24 to v27) stay in registers while the rows go by; per row the
+## four quarters of the row are loaded (v0 to v3), each of `k[i]`, `q[i]`, `g[i]` and `k2[i]` is loaded and spread to
+## v4 in turn, and every product and sum is its own `fmul` or `fadd` (no fused multiply-add), in the definition's order,
+## so the numbers are the definition's. The state is stored once a row. Three forms, as on x86-64: `d`, `q` and `g`;
+## `d` and `q`; `g` alone. Only v0 to v7 and v16 to v31 are used (v8 to v15 are kept by AIL callers).
+## x0 = blk (words: 8 `o`, 16 `d`, 24 `k`, 32 `q`, 40 `g`, 48 `k2`, 56 n, 64 m, 72 columns left, 80 the block's first
+## row, 88 4 n); x1 the row, x2 the block's `o`, x3 its `u`, x4 i, x5 `k`, x6 `q`, x7 `g`, x8 `k2`, x9 4 n, x10 m, x11 the
+## block's first row, x12 the block's `d`, x13 the columns left.
+use codegen
+
+pub fn is_delta_kernel(name str) bool
+    name == "rt.vec_delta"
+
+pub fn gen_delta_kernel(mut a Asm)
+    a.ldr(2, 0, 8)
+    a.ldr(9, 0, 88)
+    a.alu_rr("add", 3, 2, 9)
+    a.ldr(5, 0, 24)
+    a.ldr(6, 0, 32)
+    a.ldr(7, 0, 40)
+    a.ldr(8, 0, 48)
+    a.ldr(10, 0, 64)
+    a.ldr(11, 0, 80)
+    a.ldr(12, 0, 16)
+    a.ldr(13, 0, 72)
+    two := a.label()
+    three := a.label()
+    a.cbz(12, three)
+    a.cbz(7, two)
+    delta_form(mut a, true, true)
+    a.bind(two)
+    delta_form(mut a, true, false)
+    a.bind(three)
+    delta_form(mut a, false, true)
+
+## A single at `[base, x4, lsl #2]` in all four lanes of v4.
+fn spread(mut a Asm, base int)
+    a.ldr_s_idx(4, base, 4)
+    a.vdup4(4, 4)
+
+## One form's loops, then `ret`: `upd` for `d` and `q`, `gate` for `g` and `k2`.
+fn delta_form(mut a Asm, upd bool, gate bool)
+    blocks := a.label()
+    a.bind(blocks)
+    a.mov_rr(1, 11)
+    for c in 0..4
+        if upd
+            a.ldr_q(16 + c, 2, 16 * c)
+            a.ldr_q(24 + c, 12, 16 * c)
+        if gate
+            a.ldr_q(20 + c, 3, 16 * c)
+    a.mov_ri(4, 0)
+    rows := a.label()
+    a.bind(rows)
+    for c in 0..4
+        a.ldr_q(c, 1, 16 * c)
+    if upd
+        # f = x + d * k[i]; o = o + f * q[i]
+        spread(mut a, 5)
+        for c in 0..4
+            a.vop4("fmul", 5, 24 + c, 4)
+            a.vop4("fadd", c, c, 5)
+        spread(mut a, 6)
+        for c in 0..4
+            a.vop4("fmul", 5, c, 4)
+            a.vop4("fadd", 16 + c, 16 + c, 5)
+    if gate
+        # e = f * g[i]; u = u + e * k2[i]
+        spread(mut a, 7)
+        for c in 0..4
+            a.vop4("fmul", c, c, 4)
+    for c in 0..4
+        a.str_q(c, 1, 16 * c)
+    if gate
+        spread(mut a, 8)
+        for c in 0..4
+            a.vop4("fmul", 5, c, 4)
+            a.vop4("fadd", 20 + c, 20 + c, 5)
+    a.alu_rr("add", 1, 1, 9)
+    a.alu_ri("add", 4, 4, 1)
+    a.cmp_rr(4, 10)
+    a.b_cond(NE, rows)
+    for c in 0..4
+        if upd
+            a.str_q(16 + c, 2, 16 * c)
+        if gate
+            a.str_q(20 + c, 3, 16 * c)
+    a.alu_ri("add", 2, 2, 64)
+    a.alu_ri("add", 3, 3, 64)
+    a.alu_ri("add", 11, 11, 64)
+    if upd
+        a.alu_ri("add", 12, 12, 64)
+    a.alu_ri("subs", 13, 13, 16)
+    a.b_cond(NE, blocks)
+    a.ret()

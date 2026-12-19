@@ -30,13 +30,13 @@ Q6A_HIDX := 576
 Q6A_HFRAME := 832
 
 pub fn is_rows4q6_kernel(name str) bool
-    name == "rt.vec_rows4q6_1" or name == "rt.vec_rows4q6_3"
+    name == "rt.vec_rows4q6_1" or name == "rt.vec_rows4q6_3" or name == "rt.vec_rows4q6_1s"
 
 pub fn gen_rows4q6_kernel(mut a Asm, name str)
     if name == "rt.vec_rows4q6_3"
         rows4q6_kernel(mut a, 3)
     else
-        rows4q6_1_kernel(mut a)
+        rows4q6_1_kernel(mut a, name == "rt.vec_rows4q6_1s")
 
 ## `uzp1 vd.4s, vn.4s, vm.4s` and `uzp2`: the even (odd) words of `n` then of `m`.
 fn Asm.q6a_uzp1(mut self, d int, n int, m int)
@@ -110,7 +110,7 @@ fn Asm.q6a_scvtf24(mut self, d int, n int)
 ## `s = d * scale` for the sixteen groups of the four rows' super-blocks onto the stack (rows 0 and 1, then 2 and 3, as
 ## doubles): `tbl` puts a group's four scales in the high bytes of four words, `scvtf` by 24 fraction bits makes them
 ## `f32`, `fmul` by `d` (exact: 11 bits times 8 bits), `fcvtl` and `fcvtl2`. x15, x16 and v16 to v24 are scratch.
-fn q6a_scales(mut a Asm)
+fn q6a_scales(mut a Asm, sf bool)
     a.ldrh_off(15, 4, 104)
     for i in 1..4
         a.ldrh_off(16, 4 - i, 104)
@@ -124,9 +124,13 @@ fn q6a_scales(mut a Asm)
         a.ltbl(16, 20, 16, 4)
         a.q6a_scvtf24(19, 16)
         a.q6a_fmul4s(19, 24, 19)
-        a.vcvtl(17, 19)
-        a.vcvtl2(18, 19)
-        a.stp_q(17, 18, SP, Q6A_STAB + 32 * g)
+        if sf
+            # Singles (type.bytes.98): the four rows' `s`, 16 bytes a group.
+            a.str_q(19, SP, Q6A_STAB + 16 * g)
+        else
+            a.vcvtl(17, 19)
+            a.vcvtl2(18, 19)
+            a.stp_q(17, 18, SP, Q6A_STAB + 32 * g)
 
 ## The 6-bit weights of pair `t` (groups `2t` and `2t + 1`) of row `r` (x`1 + r`) into v14 and v15 (v16 and v17 scratch),
 ## with the 0x33 mask in v26. The two high bits of group `j = t % 4` are bits `2j` and `2j + 1` of `qh`. For `j` 0 and 1
@@ -203,7 +207,7 @@ fn rows4q6_kernel(mut a Asm, planes int)
     a.vzero(28)
     a.vzero(29)
     a.bind(sb)
-    q6a_scales(mut a)
+    q6a_scales(mut a, false)
     a.lmovi16b(26, 51)
     for t in 0..8
         for p in 0..planes
@@ -298,7 +302,9 @@ fn rows4q6_kernel(mut a Asm, planes int)
 ## super-blocks left, x13 `sx`, x14 `cx`, x15 to x17 scratch. v0 to v7 the rows' dot products (row `r`'s group `2t` in
 ## v`r`, group `2t + 1` in v`4 + r`), v12 to v15 the pair as doubles, v14 and v15 a row's weights, v16 to v19 their high
 ## bits and the fold's operands, v20 and v21 the pair's activations, v26 the 0x33 mask, v28 and v29 the rows' sums.
-fn rows4q6_1_kernel(mut a Asm)
+## `sf` (`rt.vec_rows4q6_1s`, type.bytes.98): the fold in singles (`q6a_fold_s`), the quad's four singles in v28, widened to
+## v28 and v29 at the end.
+fn rows4q6_1_kernel(mut a Asm, sf bool)
     a.alu_ri("sub", SP, SP, Q6A_HFRAME)
     q6a_hidx(mut a)
     q6f_xinit(mut a, 64)
@@ -318,7 +324,7 @@ fn rows4q6_1_kernel(mut a Asm)
     a.vzero(28)
     a.vzero(29)
     a.bind(sb)
-    q6a_scales(mut a)
+    q6a_scales(mut a, sf)
     a.lmovi16b(26, 51)
     for t in 0..8
         a.ldp_q(20, 21, 5, 32 * t)
@@ -332,6 +338,9 @@ fn rows4q6_1_kernel(mut a Asm)
         q6a_join(mut a)
         a.vscvtf4s(1, 1)
         a.vscvtf4s(3, 3)
+        if sf
+            q6a_fold_s(mut a, t)
+            continue
         a.vcvtl(12, 1)
         a.vcvtl2(13, 1)
         a.vcvtl(14, 3)
@@ -352,6 +361,9 @@ fn rows4q6_1_kernel(mut a Asm)
     a.alu_ri("add", 8, 8, 256)
     a.alu_ri("subs", 12, 12, 1)
     a.b_cond(NE, sb)
+    if sf
+        a.vcvtl2(29, 28)
+        a.vcvtl(28, 28)
     a.ldr(11, 0, 40)
     a.stp_q(28, 29, 11, 0)
     a.alu_ri("add", 11, 11, 32)
@@ -366,3 +378,18 @@ fn rows4q6_1_kernel(mut a Asm)
     a.b_cond(NE, quad)
     a.alu_ri("add", SP, SP, Q6A_HFRAME)
     a.ret()
+
+## Pair `t`'s fold in singles: groups `2t` (v1) and `2t + 1` (v3) as singles, lane `r` row `r`; `sx` and `cx` (doubles at
+## x13 and x14, moved on) made singles in every lane, `t = fma(sx, v, cx)` and `acc = fma(s, t, acc)` into v28 with the four
+## rows' `s` at `Q6A_STAB + 16 g`. v16, v18 and v19 scratch.
+fn q6a_fold_s(mut a Asm, t int)
+    for o in [0, 1]
+        a.ldr_q(16, SP, Q6A_STAB + 16 * (2 * t + o))
+        a.ld1r2d_post(18, 13)
+        a.vcvtn(18, 18)
+        a.vdup4s_s0(18, 18)
+        a.ld1r2d_post(19, 14)
+        a.vcvtn(19, 19)
+        a.vdup4s_s0(19, 19)
+        a.vfmla4s(19, 18, 1 + 2 * o)
+        a.vfmla4s(28, 16, 19)

@@ -27,6 +27,7 @@ fn rows_q4k_one(ys List[float], w str, wo int, xt str, sx List[float], nb int, r
     rb := 144 * nb
     blk := alloc_raw(80, KIND_ATOMIC)
     yq := list_addr(ys)
+    store64(blk + 72, if pf_nta() then 1 else 0)
     store64(blk, str_addr(w) + 16 + wo + r0 * rb)
     store64(blk + 8, str_addr(xt) + 16)
     store64(blk + 24, nb)
@@ -61,7 +62,7 @@ fn rows_q4k_one(ys List[float], w str, wo int, xt str, sx List[float], nb int, r
 ## The fused kernels (assembled on x86-64 and ARM64, compiler/x64/kernels_rows4q.ail and compiler/a64/kernels_rows4q.ail;
 ## these bodies are their definitions). The words of `blk`: 0 the weights of the first row, 8 the activations (plane `p`
 ## at `+ p * blk[48]`), 16 the groups of four rows (for `rows4q_def`, the rows), 24 `nb`, 32 `sx`, 40 the doubles out,
-## 48 the columns (`256 * nb`), 56 the bytes of a row (`144 * nb`), 64 the kernel's scratch. Rows are stored in order, one
+## 48 the columns (`256 * nb`), 56 the bytes of a row (`144 * nb`), 64 the kernel's scratch, 72 1 for `prefetchnta` (`pf_nta`). Rows are stored in order, one
 ## double each.
 fn vec_rows4q_1(blk int)
     store64(blk + 16, 4 * load64(blk + 16))

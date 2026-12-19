@@ -2,7 +2,7 @@
 # the definition written here: `attend_f16`'s, each key and value number `d * w` of its Q8_0 block (the half-precision
 # scale times the `i8` weight, exact in an `f32`). 1 to 13 rows, `hd` of 32 to 256, 1 to 90 positions, offsets and
 # strides, rows of one token or a tile of tokens. A tile's rows equal the rows of each token alone. Every other case has
-# a soft cap, and half have a window. The digest of every output's bits is the same on every target.
+# a soft cap, a third an ALiBi slope, and half have a window. The digest of every output's bits is the same on every target.
 
 fn step(x int) int
     x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
@@ -92,6 +92,7 @@ fn reference(
     vstep int,
     scale float,
     cap float,
+    alibi float,
 ) List[float]
     sc := r32(if cap != 0.0 then scale / cap else scale)
     c32 := r32(cap)
@@ -114,6 +115,8 @@ fn reference(
                 s[t] = r32(dot(qr, k) * sc)
                 if cap != 0.0
                     s[t] = r32(c32 * tanh32(s[t]))
+                if alibi != 0.0
+                    s[t] = fma32(r32(alibi), r32((16 * j + t).to_float()), s[t])
                 if 16 * j + t < lo
                     s[t] = -float.INF
                 if s[t] > mb
@@ -187,8 +190,27 @@ fn main()
                 q.push((((x >> 11) & 4194303) % 2000001 - 1000000).to_float() * 0.0000025)
             scale := 1.0 / hd.to_float().sqrt()
             cap := if trial % 2 == 1 then 0.75 + 0.5 * trial.to_float() else 0.0
+            # An ALiBi slope a third of the time.
+            alibi := if trial % 3 == 2 then -0.0625 * (trial + 1).to_float() else 0.0
             mut got := [0.5]
-            got.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step_, vs, vb, vstep, scale, cap)
+            got.attend_q8_0(
+                q,
+                qb,
+                rows,
+                hd,
+                n0,
+                grp,
+                win,
+                ks,
+                kb,
+                step_,
+                vs,
+                vb,
+                vstep,
+                scale,
+                cap,
+                alibi,
+            )
             want := reference(
                 q,
                 qb,
@@ -205,6 +227,7 @@ fn main()
                 vstep,
                 scale,
                 cap,
+                alibi,
             )
             cases += 1
             if got[0] == 0.5 and same(got[1..], want)
@@ -233,6 +256,7 @@ fn main()
                     vstep,
                     scale,
                     cap,
+                    alibi,
                 )
             if not same(alone, got[1..])
                 print("a tile differs from its tokens: hd {hd} trial {trial}")

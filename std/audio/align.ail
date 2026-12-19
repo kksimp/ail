@@ -1,0 +1,81 @@
+## std.audio.align: aligning sequences in time (spec std.audio.34): dynamic
+## time warping over a cost matrix and a median filter along rows, the steps
+## speech recognizers use to time words from attention weights.
+
+## The cheapest monotone path through `cost` (`n` rows by `m` columns,
+## row-major) from (0, 0) to (n - 1, m - 1), each step one row down, one column
+## right, or both: the path's row indices and its column indices, in order
+## (std.audio.34). Ties go to the diagonal, then the row step, then the column
+## step, as openai-whisper's `dtw_cpu`; with `single` the running costs are
+## rounded to `f32` as that code keeps them.
+pub fn dtw(cost List[float], n int, m int, single bool = false)(List[int], List[int])
+    requires n >= 1 and m >= 1 and cost.len() == n * m
+    w := m + 1
+    mut acc := [float.INF for _i in 0..(n + 1) * w]
+    mut trace := [-1 for _i in 0..(n + 1) * w]
+    acc[0] = 0.0
+    for j in 1..=m
+        for i in 1..=n
+            c0 := acc[(i - 1) * w + j - 1]
+            c1 := acc[(i - 1) * w + j]
+            c2 := acc[i * w + j - 1]
+            mut c := c2
+            mut t := 2
+            if c0 < c1 and c0 < c2
+                c = c0
+                t = 0
+            elif c1 < c0 and c1 < c2
+                c = c1
+                t = 1
+            v := cost[(i - 1) * m + j - 1] + c
+            acc[i * w + j] = if single then v.to_f32().to_float() else v
+            trace[i * w + j] = t
+    for j in 0..w
+        trace[j] = 2
+    for i in 0..n + 1
+        trace[i * w] = 1
+    mut i := n
+    mut j := m
+    mut ri := List[int]()
+    mut rj := List[int]()
+    while i > 0 or j > 0
+        ri.push(i - 1)
+        rj.push(j - 1)
+        t := trace[i * w + j]
+        if t == 0
+            i -= 1
+            j -= 1
+        elif t == 1
+            i -= 1
+        else
+            j -= 1
+    ri.reverse()
+    rj.reverse()
+    (ri, rj)
+
+## Each of the `rows` rows of `x` (row-major) median-filtered over `width`
+## (odd) samples, the row mirrored at its ends without repeating the edge
+## (std.audio.34): PyTorch's `pad(..., mode="reflect")` then the median of each
+## window. A row no longer than `width / 2` is returned as it is.
+pub fn median_filter(x List[float], rows int, width int) List[float]
+    requires rows >= 1 and width >= 1 and width % 2 == 1 and x.len() % rows == 0
+    n := x.len() / rows
+    h := width / 2
+    if n <= h
+        return x
+    mut out := List[float]()
+    out.reserve(x.len())
+    for r in 0..rows
+        for f in 0..n
+            mut win := List[float]()
+            win.reserve(width)
+            for k in -h..=h
+                mut g := f + k
+                if g < 0
+                    g = -g
+                if g >= n
+                    g = 2 * (n - 1) - g
+                win.push(x[r * n + g])
+            win.sort()
+            out.push(win[h])
+    out

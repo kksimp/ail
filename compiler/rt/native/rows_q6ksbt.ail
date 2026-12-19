@@ -1,0 +1,137 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `rows_q6_k_sb` (type.bytes.80) for two to four tokens in four lanes (a short pass of the 8-bit mode: drafts or the
+## last tokens of a prompt): `rt.vec_rows4q6st_2`, `_3` and `_4a` (compiler/x64/kernels_rows4q6st.ail) copy the tokens out of
+## their lanes a 32-byte chunk at a time, then take four weight rows at a time and unpack each 32 weights once for every
+## token. The lanes kernel `vec_rq6s` reads all of its four lanes whatever the tokens, and spends a `vpdpbusd` on four
+## weights where the one-token kernel spends one on 32, so two tokens cost 2.4 one-token calls there. Each token's sum is
+## `rows_q6_k_sb`'s definition, super-block after super-block from 0.0, so its bits are those of the token alone.
+
+## 1 where the kernels are assembled (x86-64); this body (0) is what other targets run.
+fn vec_rows4q6st_ok() int
+    0
+
+## Rows `r0..r1` of the Q6_K matrix at `wp` against `k` (2 to 4) tokens in the first `k` of the four lanes of `xt`
+## (`block_i8`), `(r1 - r0) * k` floats at the end of `ys` (room made by the caller), the token the faster index. `sx` is a
+## list's data, `k` doubles a super-block. False (nothing done) where the kernels are not assembled, the lanes are not
+## four or there are fewer than four rows. With VNNI four tokens stay on `vec_rq6s`, whose lanes they fill (1.0 of this
+## kernel's 1.25 there, 4 cores x86); without it `vec_rq6s_a2` is the slower (1.25 of 1.0). Nothing here allocates once
+## `rows_scratch` is taken.
+fn rows_q6sb_few(ys List[float], wp int, xt str, sx int, nb int, k int, tw int, r0 int, r1 int) bool
+    rows := r1 - r0
+    a2 := rows4_a2()
+    if k < 2
+        or k > 4
+        or (k == 4 and not a2)
+        or tw != 4
+        or rows < 4
+        or not rows4_ok()
+        or vec_rows4q6st_ok() != 1
+        return false
+    cols := 256 * nb
+    # `blk`, the tokens' chunks, then each group's sum of activations (16 words a token and super-block).
+    need := 128 + k * cols + 32 * k * nb
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    blk := base
+    yq := list_addr(ys)
+    rb := 210 * nb
+    store64(blk, wp + r0 * rb)
+    store64(blk + 8, base + 128)
+    store64(blk + 24, nb)
+    store64(blk + 32, sx)
+    store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
+    store64(blk + 56, rb)
+    store64(blk + 64, base + 128 + k * cols)
+    store64(blk + 72, str_addr(xt) + 16)
+    quads := rows / 4
+    store64(blk + 16, quads)
+    if k == 4
+        vec_rows4q6st_4a(blk)
+    elif k == 2
+        if a2
+            vec_rows4q6st_2a(blk)
+        else
+            vec_rows4q6st_2(blk)
+    elif a2
+        vec_rows4q6st_3a(blk)
+    else
+        vec_rows4q6st_3(blk)
+    done := 4 * quads
+    if done < rows
+        store64(blk, wp + (r0 + done) * rb)
+        store64(blk + 40, load64(yq + 16) + 8 * (load64(yq) + done * k))
+        store64(blk + 16, rows - done)
+        rows4q6st_def(blk, k)
+    store64(yq, load64(yq) + rows * k)
+    true
+
+## The first `k` of the four token lanes at `src` (`block_i8` of `cols` columns, lane `l` of the four bytes of group `g`
+## at `4 * (4 * g + l)`) at `x`, a 32-byte chunk at a time: chunk
+## `c` of token `t` at `32 * (c * k + t)`.
+fn rows_chunks_split(src int, k int, cols int, x int)
+    for c in 0..cols / 32
+        for t in 0..k
+            for j in 0..4
+                g := 8 * c + 2 * j
+                lo := load64(src + 4 * (4 * g + t)).bit_and(4294967295)
+                hi := load64(src + 4 * (4 * g + 3 + t)).shr(32).shl(32)
+                store64(x + 32 * (c * k + t) + 8 * j, lo.bit_or(hi))
+
+## The kernels (assembled on x86-64; these bodies are their definitions). The words of `blk`: 0 the weights of the first
+## row, 8 the tokens' chunks (written by the kernel, `k * cols` bytes, as `rows_chunks_split` leaves them), 16 the groups
+## of four rows (for `rows4q6st_def`, the rows), 24 `nb`, 32 `sx` (`k` doubles a super-block), 40 the doubles out (`k` a
+## row, the token the faster index), 56 the bytes of a row (`210 * nb`), 64 the kernel's group sums (`32 * k * nb`
+## bytes), 72 the tokens in their four lanes.
+fn vec_rows4q6st_2(blk int)
+    rows4q6st_body(blk, 2)
+
+fn vec_rows4q6st_3(blk int)
+    rows4q6st_body(blk, 3)
+
+## The AVX2 forms (x86-64 without AVX-VNNI, `rows4_a2`): `vpmaddubsw`, `vpmaddwd` and `vpaddd`, the same integers.
+fn vec_rows4q6st_2a(blk int)
+    vec_rows4q6st_2(blk)
+
+fn vec_rows4q6st_3a(blk int)
+    vec_rows4q6st_3(blk)
+
+fn vec_rows4q6st_4a(blk int)
+    rows4q6st_body(blk, 4)
+
+fn rows4q6st_body(blk int, k int)
+    rows_chunks_split(load64(blk + 72), k, 256 * load64(blk + 24), load64(blk + 8))
+    q := load64(blk + 16)
+    store64(blk + 16, 4 * q)
+    rows4q6st_def(blk, k)
+    store64(blk, load64(blk) + 4 * q * load64(blk + 56))
+    store64(blk + 40, load64(blk + 40) + 32 * k * q)
+    store64(blk + 16, 0)
+
+## `blk[16]` rows from `blk[0]` against `k` tokens: per super-block the group sums `v` (exact), `isum = sum(scale * v)`,
+## and `acc = acc + (d * sx) * isum` in double, as `vec_rq6s`.
+fn rows4q6st_def(blk int, k int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    rb := load64(blk + 56)
+    for _r in 0..load64(blk + 16)
+        for t in 0..k
+            mut acc := 0.0
+            for b in 0..nb
+                bp := w + 210 * b
+                mut isum := 0
+                for g in 0..16
+                    mut s := 0
+                    for i in 0..16
+                        j := 16 * (16 * b + g) + i
+                        s += bk_q6(bp, g, i) * bq_i8(x + 32 * (j / 32 * k + t) + j % 32)
+                    isum += bq_i8(bp + 192 + g) * s
+                acc = acc + rows_f16(bp + 208) * loadf(sxd + 8 * (b * k + t)) * isum.to_float()
+            storef(out, acc)
+            out += 8
+        w += rb
