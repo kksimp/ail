@@ -191,6 +191,7 @@ class ClipOp : Op { public double X, Y, W, H; public double[] Radii; } // Radii:
 class UnclipOp : Op { }
 class CursorOp : Op { public double X, Y, W, H; public string Shape; } // std.app.41
 class TipOp : Op { public double X, Y, W, H; public string Text; } // std.app.42
+class CaretOp : Op { public double X, Y, H; } // std.app.44
 
 class Node
 {
@@ -294,6 +295,7 @@ class Node
                 return new ClipOp { X = X, Y = Y, W = W, H = H, Radii = radii };
             case "Unclip": return new UnclipOp();
             case "Cursor": return new CursorOp { X = X, Y = Y, W = W, H = H, Shape = Json.Text(Json.Get(d, "shape")) };
+            case "Caret": return new CaretOp { X = X, Y = Y, H = Json.Num(Json.Get(d, "h")) };
             case "Tip": return new TipOp { X = X, Y = Y, W = W, H = H, Text = Json.Text(Json.Get(d, "text")) };
         }
         return null;
@@ -1354,12 +1356,49 @@ class CanvasView : Control
         Outbox.Send("key", ModArgs("id", CanvasId, "text", name, "repeat", lastRepeat, "code", lastCode));
     }
 
+    /// The first half of a surrogate pair (an emoji from Win+. or an input method), until the second comes.
+    char highHalf;
+
     protected override void OnKeyPress(KeyPressEventArgs e)
     {
         base.OnKeyPress(e);
         if (e.KeyChar < ' ' || e.KeyChar == 0x7f) return;
         e.Handled = true;
-        Outbox.Send("key", ModArgs("id", CanvasId, "text", e.KeyChar.ToString(), "repeat", lastRepeat, "code", lastCode));
+        if (char.IsHighSurrogate(e.KeyChar)) { highHalf = e.KeyChar; return; }
+        string text = e.KeyChar.ToString();
+        if (char.IsLowSurrogate(e.KeyChar))
+        {
+            if (highHalf == 0) return;
+            text = new string(new[] { highHalf, e.KeyChar });
+        }
+        highHalf = (char)0;
+        Outbox.Send("key", ModArgs("id", CanvasId, "text", text, "repeat", lastRepeat, "code", lastCode));
+    }
+
+    // std.app.44 (ADR 1600): the input method's composition window opens at the canvas's Caret op. Windows
+    // input methods draw the composition themselves and commit through WM_CHAR, so no `compose` is sent.
+    [DllImport("imm32.dll")] static extern IntPtr ImmGetContext(IntPtr hWnd);
+    [DllImport("imm32.dll")] static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hIMC);
+    [DllImport("imm32.dll")] static extern bool ImmSetCompositionWindow(IntPtr hIMC, ref CompositionForm form);
+    [StructLayout(LayoutKind.Sequential)]
+    struct CompositionForm { public int Style; public int X, Y; public int Left, Top, Right, Bottom; }
+
+    public void PlaceIme()
+    {
+        CaretOp c = null;
+        foreach (Op op in Ops) { var k = op as CaretOp; if (k != null) c = k; }
+        if (c == null || !IsHandleCreated || !Focused) return;
+        IntPtr imc = ImmGetContext(Handle);
+        if (imc == IntPtr.Zero) return;
+        var f = new CompositionForm { Style = 2 /* CFS_POINT */, X = (int)(c.X * Dpi.Scale), Y = (int)(c.Y * Dpi.Scale) };
+        ImmSetCompositionWindow(imc, ref f);
+        ImmReleaseContext(Handle, imc);
+    }
+
+    protected override void OnGotFocus(EventArgs e)
+    {
+        base.OnGotFocus(e);
+        PlaceIme();
     }
 }
 
@@ -2146,6 +2185,7 @@ class HostForm : Form
                 cv.Ops = n.Ops;
                 cv.Invalidate();
                 cv.RecheckPointer();
+                cv.PlaceIme();
                 break;
             case "Spacer": break;
             default: foreach (Node k in n.Kids) Apply(k, ref idx); break;

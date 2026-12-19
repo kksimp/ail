@@ -352,6 +352,26 @@ settings by tag; the Windows host (GDI+) has no OpenType features and ignores
 it. `outline` prints the `StrStyled` line followed by `features "TEXT"`.
 *(ADR 1599, provisional)*
 
+**std.app.44** — `Op.Caret(x, y, h)` says where the canvas's text caret is: a
+caret `h` points high with its top at `(x, y)`. It draws nothing; it makes the
+canvas a text field. While a canvas's ops hold a `Caret` (the last one
+counts), the host sends that canvas's keys through the platform's input
+methods (macOS `interpretKeyEvents` with `NSTextInputClient`, GTK
+`GtkIMContext`, Windows IMM) and opens their windows (candidates, the emoji
+picker) by the caret. Text they commit (a composed word, a dead-key or
+press-and-hold accent, an emoji, dictated words, plain typing) arrives as one
+`key` event per grapheme (std.ui.7), with the modifiers of the key that
+committed it, if any; keys they do not use arrive as before. When an input
+method replaces graphemes this canvas just committed (macOS press-and-hold),
+the host sends one `backspace` key per grapheme first. While text is being
+composed and not yet committed the host sends `compose` (the canvas's `id`,
+`text` the composed text, `x` the caret's place in it in characters), and
+`compose` with empty `text` when the composition ends; the app draws it at its
+caret, usually underlined. A host whose input methods draw the composition
+themselves (Windows) sends no `compose`. A canvas with no `Caret` gets its keys
+as before, so games keep key repeat and see no input method. `outline` prints
+`caret X,Y hH`. *(ADR 1600, provisional)*
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11

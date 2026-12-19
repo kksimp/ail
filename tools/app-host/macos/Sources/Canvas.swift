@@ -304,7 +304,7 @@ final class CanvasView: NSView {
                 }
             case .unclip:
                 g.restoreGState()
-            case .font, .cursor, .tip:
+            case .font, .cursor, .tip, .caret:
                 break
             }
         }
@@ -318,6 +318,8 @@ final class CanvasView: NSView {
 
     override func mouseDown(with e: NSEvent) {
         window?.makeFirstResponder(self)
+        if !marked.isEmpty { inputContext?.discardMarkedText(); setComposing("", at: 0) }
+        typed = ""
         Edge.lastEvent = e
         // A drag moves the window only once the app asks (std.app.25).
         if Edge.applied { window?.isMovable = false }
@@ -399,6 +401,19 @@ final class CanvasView: NSView {
             Outbox.shared.send("paste", ["id": canvasId, "text": s])
             return
         }
+        // std.app.44 (ADR 1600): a text field's keys go through the input methods, which call
+        // insertText, setMarkedText or doCommand below. Command shortcuts and other canvases keep the old path.
+        if caret != nil && !e.modifierFlags.contains(.command) {
+            keyEvent = e
+            interpretKeyEvents([e])
+            keyEvent = nil
+            return
+        }
+        sendKey(e)
+    }
+
+    /// The `key` event for `e` (std.app.5, std.ui.7).
+    func sendKey(_ e: NSEvent) {
         var f = mods(e)
         f["id"] = canvasId
         f["text"] = keyName(e)
@@ -406,6 +421,66 @@ final class CanvasView: NSView {
         f["repeat"] = e.isARepeat
         f["code"] = e.keyCode
         Outbox.shared.send("key", f)
+    }
+
+    // ---- std.app.44: input methods ----
+
+    /// The text an input method is composing (marked text), "" when none.
+    var marked = ""
+    /// Text this canvas committed since the caret last moved by a click or a named key, so press-and-hold
+    /// and other input methods that replace what was just typed can say which graphemes to take back.
+    var typed = ""
+    /// The key being interpreted, for doCommand and for the modifiers of committed text.
+    var keyEvent: NSEvent?
+
+    /// The last Caret op: (x, y, h), or nil when the canvas is not a text field.
+    var caret: (Double, Double, Double)? {
+        var c: (Double, Double, Double)? = nil
+        for op in ops { if case let .caret(x, y, h) = op { c = (x, y, h) } }
+        return c
+    }
+
+    /// A key the input methods did not use (an arrow, Return, Backspace, Control-A): its old `key` event.
+    override func doCommand(by selector: Selector) {
+        typed = ""
+        if let e = keyEvent { sendKey(e) }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        if !marked.isEmpty {
+            inputContext?.discardMarkedText()
+            setComposing("", at: 0)
+        }
+        typed = ""
+        return super.resignFirstResponder()
+    }
+
+    /// One `key` event per grapheme of committed text, with the modifiers of the key that committed it.
+    func sendText(_ s: String) {
+        for ch in s {
+            var f: [String: Any] = keyEvent.map { mods($0) } ?? [:]
+            f["id"] = canvasId
+            f["text"] = String(ch)
+            Outbox.shared.send("key", f)
+        }
+    }
+
+    /// `compose` with the marked text and the caret in it, in characters (unicode scalars).
+    func setComposing(_ s: String, at utf16: Int) {
+        if s == marked && !s.isEmpty { return }
+        marked = s
+        let prefix = String(s.utf16.prefix(max(0, min(utf16, s.utf16.count)))) ?? s
+        Outbox.shared.send("compose", ["id": canvasId, "text": s, "x": prefix.unicodeScalars.count])
+    }
+
+    /// Takes back committed graphemes an input method replaces (`range` is in `typed`, UTF-16): one
+    /// `backspace` each.
+    func takeBack(_ range: NSRange) {
+        guard range.location != NSNotFound, range.length > 0, range.location <= typed.utf16.count else { return }
+        let ns = typed as NSString
+        let gone = ns.substring(from: range.location)
+        for _ in gone { Outbox.shared.send("key", ["id": canvasId, "text": "backspace"]) }
+        typed = ns.substring(to: range.location)
     }
 
     // std.app.20 (ADR 0956): key release, with the same name and hardware code.
@@ -454,6 +529,67 @@ final class CanvasView: NSView {
     }
 }
 
+// std.app.44 (ADR 1600): the canvas as a text input client, so input methods, dead keys, press-and-hold
+// accents, the emoji picker and dictation reach a drawn text field. Committed text becomes `key` events,
+// composed text `compose` events; the candidate windows sit by the Caret op.
+extension CanvasView: NSTextInputClient {
+    private func string(_ any: Any) -> String {
+        (any as? NSAttributedString)?.string ?? (any as? String) ?? ""
+    }
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        let s = self.string(string)
+        if marked.isEmpty { takeBack(replacementRange) } else { setComposing("", at: 0) }
+        sendText(s)
+        typed += s
+        if typed.count > 64 { typed = String(typed.suffix(32)) }
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let s = self.string(string)
+        if marked.isEmpty { takeBack(replacementRange) }
+        if s.isEmpty && marked.isEmpty { return }
+        setComposing(s, at: selectedRange.location)
+    }
+
+    func unmarkText() {
+        if marked.isEmpty { return }
+        let s = marked
+        setComposing("", at: 0)
+        sendText(s)
+        typed += s
+    }
+
+    func selectedRange() -> NSRange {
+        NSRange(location: typed.utf16.count + marked.utf16.count, length: 0)
+    }
+
+    func markedRange() -> NSRange {
+        marked.isEmpty ? NSRange(location: NSNotFound, length: 0) : NSRange(location: typed.utf16.count, length: marked.utf16.count)
+    }
+
+    func hasMarkedText() -> Bool { !marked.isEmpty }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        let all = (typed + marked) as NSString
+        guard range.location != NSNotFound, range.location <= all.length else { return nil }
+        let r = NSRange(location: range.location, length: min(range.length, all.length - range.location))
+        actualRange?.pointee = r
+        return NSAttributedString(string: all.substring(with: r))
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+
+    /// The caret's rectangle on the screen: where candidate windows and the emoji picker open.
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        guard let c = caret, let w = window else { return .zero }
+        let r = convert(NSRect(x: c.0, y: c.1, width: 1, height: max(c.2, 1)), to: nil)
+        return w.convertToScreen(r)
+    }
+
+    func characterIndex(for point: NSPoint) -> Int { NSNotFound }
+}
+
 // std.app.41-42 (ADR 1598): pointer shapes and tooltips over rectangles of the canvas.
 extension CanvasView: NSViewToolTipOwner {
     /// Reads the `Cursor` and `Tip` ops after a new view; tool tip rects are set again only when they changed,
@@ -475,6 +611,8 @@ extension CanvasView: NSViewToolTipOwner {
             removeAllToolTips()
             for (r, _) in ts { addToolTip(r, owner: self, userData: nil) }
         }
+        // std.app.44: the caret may have moved; input methods ask for its rectangle again.
+        if caret != nil { inputContext?.invalidateCharacterCoordinates() }
         // The pointer may now be over a different shape without having moved.
         if let w = window, w.isKeyWindow {
             let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)

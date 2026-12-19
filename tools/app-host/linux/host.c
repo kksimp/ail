@@ -264,7 +264,7 @@ static void send_id(const char *kind, const char *id) { Ev e = ev_new(kind); ev_
 
 /* ---- The view tree (std.app.2-3) ---- */
 
-typedef enum { O_STR, O_FILL, O_SHADE, O_STROKE, O_PIC, O_BITMAP, O_CLIP, O_UNCLIP, O_ROUND, O_POLY, O_LINE, O_CURSOR, O_TIP } OpKind;
+typedef enum { O_STR, O_FILL, O_SHADE, O_STROKE, O_PIC, O_BITMAP, O_CLIP, O_UNCLIP, O_ROUND, O_POLY, O_LINE, O_CURSOR, O_TIP, O_CARET } OpKind;
 typedef struct {
     OpKind kind;
     double x, y, w, h, x2, y2, size, width, alpha;
@@ -460,6 +460,9 @@ static Node *decode_node(const JVal *d) {
                         for (int k = 0; k < 4; k++) op.radii[k] = ra->vals[k]->kind == J_NUM && ra->vals[k]->num > 0 ? ra->vals[k]->num : 0;
                 } else if (!strcmp(ok, "Unclip")) {
                     op.kind = O_UNCLIP;
+                } else if (!strcmp(ok, "Caret")) {
+                    /* std.app.44: where the text caret is; the canvas is a text field. */
+                    op.kind = O_CARET; op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.h = jnum(o, "h");
                 } else if (!strcmp(ok, "Cursor") || !strcmp(ok, "Tip")) {
                     /* std.app.41-42: a pointer shape or a tooltip over a rectangle; drawn as nothing. */
                     op.kind = ok[0] == 'C' ? O_CURSOR : O_TIP;
@@ -910,6 +913,7 @@ static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
             break;
         case O_CURSOR:
         case O_TIP:
+        case O_CARET:
             break;
         }
     }
@@ -965,6 +969,85 @@ static void cursor_recheck(GtkWidget *w) {
     int x = -1, y = -1;
     gdk_window_get_device_position(win, dev, &x, &y, NULL);
     if (x >= 0 && y >= 0 && x < gtk_widget_get_allocated_width(w) && y < gtk_widget_get_allocated_height(w)) cursor_at(w, x, y);
+}
+
+/* std.app.44 (ADR 1600): the canvas's Caret op, or NULL when it is not a text field. */
+static const Op *caret_of(GtkWidget *w) {
+    const Node *n = g_object_get_data(G_OBJECT(w), "ail-node");
+    const Op *hit = NULL;
+    for (int i = 0; n && i < n->nops; i++) if (n->ops[i].kind == O_CARET) hit = &n->ops[i];
+    return hit;
+}
+
+/* Puts the input method's windows by the caret. */
+static void im_place(GtkWidget *w) {
+    GtkIMContext *im = g_object_get_data(G_OBJECT(w), "ail-im");
+    const Op *c = caret_of(w);
+    if (!im || !c) return;
+    GdkRectangle r = { (int)floor(c->x), (int)floor(c->y), 1, (int)ceil(c->h > 0 ? c->h : 1) };
+    gtk_im_context_set_cursor_location(im, &r);
+}
+
+/* Committed text (a composed word, an emoji, a dead-key accent): one `key` event per grapheme (std.ui.7). */
+static void im_commit(GtkIMContext *im, const char *s, gpointer d) {
+    (void)im;
+    GtkWidget *w = d;
+    int n = g_utf8_strlen(s, -1);
+    if (n <= 0) return;
+    PangoLogAttr *a = g_new0(PangoLogAttr, n + 1);
+    pango_get_log_attrs(s, -1, -1, pango_language_get_default(), a, n + 1);
+    const char *p = s, *start = s;
+    for (int i = 1; i <= n; i++) {
+        p = g_utf8_next_char(p);
+        if (i < n && !a[i].is_cursor_position) continue;
+        char *g = g_strndup(start, p - start);
+        Ev ev = ev_new("key");
+        ev_str(&ev, "id", cid(w));
+        ev_str(&ev, "text", g);
+        ev_send(&ev);
+        g_free(g);
+        start = p;
+    }
+    g_free(a);
+}
+
+/* `compose`: the text being composed and the caret in it, in characters; empty when it ends. */
+static void im_preedit(GtkIMContext *im, gpointer d) {
+    GtkWidget *w = d;
+    gchar *s = NULL;
+    gint at = 0;
+    gtk_im_context_get_preedit_string(im, &s, NULL, &at);
+    const char *was = g_object_get_data(G_OBJECT(w), "ail-preedit");
+    if (!(was ? !strcmp(was, s) : !*s)) {
+        Ev ev = ev_new("compose");
+        ev_str(&ev, "id", cid(w));
+        ev_str(&ev, "text", s);
+        ev_num(&ev, "x", at);
+        ev_send(&ev);
+        g_object_set_data_full(G_OBJECT(w), "ail-preedit", g_strdup(s), g_free);
+    }
+    g_free(s);
+}
+
+static void im_realize(GtkWidget *w, gpointer d) {
+    (void)d;
+    GtkIMContext *im = g_object_get_data(G_OBJECT(w), "ail-im");
+    if (im) gtk_im_context_set_client_window(im, gtk_widget_get_window(w));
+    im_place(w);
+}
+
+static gboolean im_focus(GtkWidget *w, GdkEventFocus *e, gpointer d) {
+    (void)d;
+    GtkIMContext *im = g_object_get_data(G_OBJECT(w), "ail-im");
+    if (im) { if (e->in) gtk_im_context_focus_in(im); else gtk_im_context_focus_out(im); }
+    return FALSE;
+}
+
+/* A key for a text field goes to the input method first, shortcuts too (it passes on what it does not
+   use, and Control-Shift-U starts a code point); TRUE when it took it. */
+static gboolean im_filter(GtkWidget *w, GdkEventKey *e) {
+    GtkIMContext *im = g_object_get_data(G_OBJECT(w), "ail-im");
+    return im && caret_of(w) && gtk_im_context_filter_keypress(im, e);
 }
 
 /* std.app.42: GTK asks for the tooltip at (x, y); the Tip op there answers, its rectangle bounding it. */
@@ -1112,6 +1195,7 @@ static GHashTable *keys_down;
 static gboolean canvas_key_release(GtkWidget *w, GdkEventKey *e, gpointer d) {
     (void)d;
     g_hash_table_remove(keys_down, GUINT_TO_POINTER((guint)e->hardware_keycode));
+    im_filter(w, e); /* input methods see releases too; `keyup` is sent either way */
     const char *name = key_name(e->keyval);
     char buf[8] = { 0 };
     if (!name) {
@@ -1146,6 +1230,8 @@ static gboolean canvas_key(GtkWidget *w, GdkEventKey *e, gpointer d) {
             return TRUE;
         }
     }
+    /* std.app.44: a text field's keys go through the input method, which commits text as `key` events. */
+    if (im_filter(w, e)) return TRUE;
     const char *name = key_name(e->keyval);
     char buf[8] = { 0 };
     if (!name) {
@@ -1372,6 +1458,18 @@ static GtkWidget *build(Node *n) {
         g_object_set_data(G_OBJECT(w), "ail-node", n);
         gtk_widget_set_has_tooltip(w, TRUE);
         g_signal_connect(w, "query-tooltip", G_CALLBACK(canvas_tip), NULL);
+        {
+            /* std.app.44: an input method for when the canvas is a text field (it has a Caret op). */
+            GtkIMContext *im = gtk_im_multicontext_new();
+            g_object_set_data_full(G_OBJECT(w), "ail-im", im, g_object_unref);
+            g_signal_connect(im, "commit", G_CALLBACK(im_commit), w);
+            g_signal_connect(im, "preedit-changed", G_CALLBACK(im_preedit), w);
+            g_signal_connect(im, "preedit-end", G_CALLBACK(im_preedit), w);
+            g_signal_connect(w, "realize", G_CALLBACK(im_realize), NULL);
+            g_signal_connect(w, "focus-in-event", G_CALLBACK(im_focus), NULL);
+            g_signal_connect(w, "focus-out-event", G_CALLBACK(im_focus), NULL);
+            gtk_widget_add_events(w, GDK_FOCUS_CHANGE_MASK);
+        }
         g_signal_connect(w, "button-press-event", G_CALLBACK(canvas_press), NULL);
         g_signal_connect(w, "button-release-event", G_CALLBACK(canvas_release), NULL);
         g_signal_connect(w, "motion-notify-event", G_CALLBACK(canvas_drag), NULL);
@@ -1425,6 +1523,7 @@ static void update_in_place(Node *a, Node *b) {
         canvas_size(w, b);
         gtk_widget_queue_draw(w);
         cursor_recheck(w);
+        im_place(w);
         break;
     default: break;
     }

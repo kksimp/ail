@@ -24,6 +24,8 @@ enum Op {
     case cursor(x: Double, y: Double, w: Double, h: Double, shape: String)
     /// std.app.42: a tooltip over a rectangle; draws nothing.
     case tip(x: Double, y: Double, w: Double, h: Double, text: String)
+    /// std.app.44: where the canvas's text caret is; makes the canvas a text field. Draws nothing.
+    case caret(x: Double, y: Double, h: Double)
 }
 
 /// A node of the view tree (std.app.2), with its path in the tree as identity.
@@ -91,6 +93,7 @@ func decodeOp(_ any: Any) -> Op? {
         return .clip(x: num(d, "x"), y: num(d, "y"), w: num(d, "w"), h: num(d, "h"), radii: radii.count == 4 ? radii : [])
     case "Unclip": return .unclip
     case "Cursor": return .cursor(x: num(d, "x"), y: num(d, "y"), w: num(d, "w"), h: num(d, "h"), shape: text(d, "shape"))
+    case "Caret": return .caret(x: num(d, "x"), y: num(d, "y"), h: num(d, "h"))
     case "Tip": return .tip(x: num(d, "x"), y: num(d, "y"), w: num(d, "w"), h: num(d, "h"), text: text(d, "text"))
     default: return nil
     }

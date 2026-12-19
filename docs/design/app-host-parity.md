@@ -45,6 +45,7 @@ Conformance: `tests/ui/host_conformance.txt` is the script every host must pass 
 | `down`, `up`, pointer capture | std.app.27 | yes | yes (GTK implicit grab) | yes |
 | `move`, `leave` | std.app.16 | yes | yes | yes |
 | `scroll` | std.app.8 | yes | yes | yes |
+| input methods for a canvas with `Caret`; `compose` | std.app.44 | yes (NSTextInputClient) | yes (GtkIMContext) | committed text and window placement (IMM); no `compose` |
 | `key` with `repeat` and `code` | std.app.20 | yes | yes | yes |
 | `keyup` | std.app.20 | yes | yes | yes |
 | `paste` | std.app.23 | yes | yes | yes |

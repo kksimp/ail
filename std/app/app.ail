@@ -111,6 +111,11 @@ pub enum Op
     ## pointer rests there, as it does for its own controls. Draws nothing;
     ## where regions overlap the last one wins.
     Tip(x float, y float, w float, h float, text str)
+    ## Where the canvas's text caret is, `h` high with its top at (x, y)
+    ## (std.app.44). It makes the canvas a text field: the host sends its keys
+    ## through the platform's input methods and puts their windows (candidates,
+    ## the emoji picker) by the caret. Draws nothing.
+    Caret(x float, y float, h float)
 
 ## A piece of the screen.
 pub enum Node
@@ -308,6 +313,7 @@ impl ToJson for Op
                     member("h", num(h)),
                     member("shape", txt(shape)),
                 ])
+            Caret(x, y, h) => tagged("Caret", [member("x", num(x)), member("y", num(y)), member("h", num(h))])
             Tip(x, y, w, h, text) =>
                 tagged("Tip", [
                     member("x", num(x)),
@@ -483,6 +489,7 @@ pub enum EventKind
     Vsync
     Measured
     Presented
+    Compose
     Exited
     Other
 
@@ -514,6 +521,7 @@ pub fn kind_of(name str) EventKind
         "vsync" => EventKind.Vsync
         "measured" => EventKind.Measured
         "presented" => EventKind.Presented
+        "compose" => EventKind.Compose
         "exited" => EventKind.Exited
         _ => EventKind.Other
 
@@ -545,6 +553,7 @@ pub fn kind_name(kind EventKind) str
         EventKind.Vsync => "vsync"
         EventKind.Measured => "measured"
         EventKind.Presented => "presented"
+        EventKind.Compose => "compose"
         EventKind.Exited => "exited"
         EventKind.Other => ""
 
@@ -863,6 +872,7 @@ fn op_text(op Op) str
         ClipRound(x, y, w, h, tl, tr, br, bl) => "clip {x},{y} {w}x{h} round {tl},{tr},{br},{bl}"
         Cursor(x, y, w, h, shape) => "cursor {x},{y} {w}x{h} {shape}"
         Tip(x, y, w, h, text) => "tip {x},{y} {w}x{h} \"{text}\""
+        Caret(x, y, h) => "caret {x},{y} h{h}"
 
 ## Feeds `ev` to `app` and returns the new outline: one step of a test.
 pub fn step[T App](mut a T, ev Event) str
