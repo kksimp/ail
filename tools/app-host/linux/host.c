@@ -2001,7 +2001,8 @@ static gboolean popup_finish(gpointer d) {
 static void popup_picked(GtkMenuItem *it, gpointer d) {
     Popup *p = d;
     g_free(p->chosen);
-    p->chosen = g_strdup(gtk_menu_item_get_label(it));
+    const char *id = g_object_get_data(G_OBJECT(it), "ail-id");
+    p->chosen = g_strdup(id ? id : gtk_menu_item_get_label(it));
 }
 
 /* The menu's selection is done before the item's own `activate` runs, so the answer waits for an idle turn. */
@@ -2017,11 +2018,39 @@ static void show_popup(const JVal *obj) {
     GtkWidget *cv = g_hash_table_lookup(by_id, id);
     Popup *p = g_new0(Popup, 1);
     p->id = g_strdup(id);
-    if (!cv || !items || items->kind != J_ARR || items->n == 0) { popup_finish(p); return; }
+    JVal *entries = jget(obj, "entries");
+    gboolean structured = entries && entries->kind == J_ARR && entries->n > 0;
+    if (!cv || (!structured && (!items || items->kind != J_ARR || items->n == 0))) { popup_finish(p); return; }
     GtkWidget *menu = gtk_menu_new();
-    for (int i = 0; i < items->n; i++) {
-        GtkWidget *mi = gtk_menu_item_new_with_label(items->vals[i]->kind == J_STR ? items->vals[i]->str : "");
-        g_signal_connect(mi, "activate", G_CALLBACK(popup_picked), p);
+    if (!structured) {
+        for (int i = 0; i < items->n; i++) {
+            GtkWidget *mi = gtk_menu_item_new_with_label(items->vals[i]->kind == J_STR ? items->vals[i]->str : "");
+            g_signal_connect(mi, "activate", G_CALLBACK(popup_picked), p);
+            gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+        }
+    }
+    /* std.app.18: entries with separators, headings, check marks and disabled items; the answer is the id. */
+    for (int i = 0; structured && i < entries->n; i++) {
+        const JVal *e = entries->vals[i];
+        const char *kind = jstr(e, "kind");
+        GtkWidget *mi;
+        if (!strcmp(kind, "separator")) {
+            mi = gtk_separator_menu_item_new();
+        } else if (!strcmp(kind, "heading")) {
+            mi = gtk_menu_item_new_with_label(jstr(e, "label"));
+            gtk_widget_set_sensitive(mi, FALSE);
+        } else {
+            if (jflag(e, "checked")) {
+                mi = gtk_check_menu_item_new_with_label(jstr(e, "label"));
+                gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(mi), TRUE);
+            } else {
+                mi = gtk_menu_item_new_with_label(jstr(e, "label"));
+            }
+            g_object_set_data_full(G_OBJECT(mi), "ail-id", g_strdup(jstr(e, "id")), g_free);
+            JVal *en = jget(e, "enabled");
+            gtk_widget_set_sensitive(mi, !en || en->num != 0);
+            g_signal_connect(mi, "activate", G_CALLBACK(popup_picked), p);
+        }
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
     }
     gtk_widget_show_all(menu);
