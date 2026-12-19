@@ -1,0 +1,53 @@
+## std.audio.19-22: the limiter, loudness, resampler and pitch tools, against
+## the music app's NumPy code and ffmpeg's ebur128 for the same signals.
+use std.audio
+use std.audio.limiter
+use std.audio.loudness
+use std.audio.pitch
+use std.audio.resampler
+
+fn sig(n int, seed int) List[float]
+    mut st := seed
+    mut out := List[float]()
+    for _ in 0..n
+        st = (st * 1103515245 + 12345) % 2147483648
+        out.push(st.to_float() / 2147483648.0 - 0.5)
+    out
+
+fn main()
+    # limiter: a stereo signal with peaks over the ceiling, one in the first look-ahead
+    mut x := [v * 2.4 for v in sig(4000, 11)]
+    x[10] = 1.25
+    y := limiter.limit(x, 2, 8000)
+    print("limited peak {audio.peak(audio.Clip(rate: 8000, channels: 2, samples: y)):.6}")
+    print("y[10] {y[10]:.9} y[3001] {y[3001]:.9}")
+    quiet := [v * 0.5 for v in sig(100, 3)]
+    print("untouched {limiter.limit(quiet, 1, 8000) == quiet}")
+    # loudness: a 1 kHz sine at half scale, stereo, 48 kHz
+    t := audio.tone(1000.0, 3000, 48000, 0.5)
+    st := audio.Clip(rate: 48000, channels: 2, samples: [
+        t.samples[i / 2]
+        for i in 0..t.samples.len() * 2
+    ])
+    print("{loudness.lufs(st):.2} LUFS, true peak {loudness.true_peak_db(st):.2} dBTP")
+    print("true peak linear {(20.0 * loudness.true_peak(st).log10() - loudness.true_peak_db(st)).abs() < 0.000001}")
+    lc := limiter.limit_clip(audio.Clip(rate: 8000, channels: 2, samples: x))
+    print("limit_clip same as limit {lc.samples == y}")
+    print("short clip {loudness.lufs(audio.silence(48000, 1, 100))}")
+    print("rms {loudness.rms_db([0.5, -0.5, 0.5, -0.5]):.4} dB")
+    # resampler
+    print(resampler.stretch([0.0, 1.0, 0.0, 1.0, 0.0, 1.0], 2, 1.5))
+    print(resampler.linear([0.0, 2.0, 4.0], 5))
+    up := resampler.to_rate(audio.tone(1000.0, 100, 8000, 0.5), 44100)
+    print("{audio.frames(up)} frames, sample 445 {up.samples[445]:.6} (sine {(0.5 * (6.283185307179586 * 1000.0 * 445.0 / 44100.0).sin()):.6})")
+    # pitch: a 220 Hz tone with two harmonics, then shifted up a fifth
+    v := [
+        0.3 * (6.283185307179586 * 220.0 * i.to_float() / 16000.0).sin()
+            + 0.1 * (6.283185307179586 * 440.0 * i.to_float() / 16000.0).sin()
+        for i in 0..16000
+    ]
+    f0 := pitch.yin(v, 1, 16000)
+    print("{f0.len()} values, f0[40] {f0[40]:.3} Hz, last {f0[f0.len() - 1]}")
+    up5 := pitch.shift(v, 1, 16000, 7.0)
+    g0 := pitch.yin(up5, 1, 16000)
+    print("{up5.len()} samples, shifted f0[40] {g0[40]:.1} Hz")
