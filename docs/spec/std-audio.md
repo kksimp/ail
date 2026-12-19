@@ -257,7 +257,7 @@ is 0.0). `shift(x, channels, rate, semitones)` keeps the length: `stretch` by
 each read from its place scaled to the stretched length, divided by the sum of
 the windows (at least 1e-3).
 
-**std.audio.28** — `use std.audio.align`: `dtw(cost, n, m, single: false)` is the
+**std.audio.31** — `use std.audio.align`: `dtw(cost, n, m, single: false)` is the
 cheapest monotone path through an `n` by `m` row-major cost matrix from (0, 0) to
 (n - 1, m - 1), each step one row, one column or both: the path's row indices and
 column indices in order. Running costs start at 0.0 in the corner and infinity on
