@@ -21,7 +21,7 @@
 ## cloud x86) went from 57 to 70 tok/s on 4 threads and 19 to 26 on 1 (Q5_0 56 to 75, 20 to 25).
 use codegen
 
-RQ80_FRAME := 224
+RQ80_FRAME := 288
 
 fn is_rq80_kernel(name str) bool
     name == "rt.vec_rq80"
@@ -292,22 +292,62 @@ fn rq80_body(mut a Asm, kind int, a2 bool, l int, nch int, tw int)
         rq80_wide(mut a, tw)
     else
         rq80_neg(mut a, l, nch, tw)
-    a.mov_rm(R8, at(RDI, 16))
-    a.mov_rm(R11, at(RDI, 48))
-    a.mov_rm(RAX, at(RDI, 72))
-    a.mov_mr(at(RSP, 56), RAX)
-    a.mov_rm(RDI, at(RDI, 0))
+    # The blocks in chunks of `kt` (`rq80_ktile`): every row of the call over one chunk, then the next, each row's `acc`
+    # stored to its doubles out between chunks and loaded back (the same adds in the same order), so the chunk's
+    # activations, sums and scales stay in L1 across the rows instead of a whole row's (Zen 3: 32 KiB L1).
+    kt := rq80_ktile(kind, a2, tw)
+    xs := rq80_xstride(kind, a2, tw)
+    ws := if kind == 10 then 17 else rq80_stride(kind)
+    a.mov_mi(at(RSP, 224), 0)
+    a.mov_rm(RAX, at(RSP, 32))
+    a.mov_mr(at(RSP, 232), RAX)
+    chunk := a.label()
+    zero := a.label()
+    a.bind(chunk)
+    # This chunk's blocks: `min(kt, left)`.
+    a.mov_rm(RAX, at(RSP, 232))
+    a.mov_ri(RDX, kt)
+    a.alu_rr("cmp", RAX, RDX)
+    a.cmov_rr(CC_G, RAX, RDX)
+    a.mov_mr(at(RSP, 280), RAX)
+    a.mov_rm(RAX, at(RSP, 48))
+    a.mov_rm(R8, at(RAX, 16))
+    a.mov_rm(R11, at(RAX, 48))
+    a.mov_rm(RDX, at(RSP, 224))
+    a.mov_rm(RCX, at(RAX, 72))
+    a.alu_ri("cmp", RCX, 0)
+    a.jcc(CC_E, zero)
+    a.imul_rri(RCX, RDX, 8)
+    a.alu_rm("add", RCX, at(RAX, 72))
+    a.bind(zero)
+    a.mov_mr(at(RSP, 56), RCX)
+    a.imul_rri(RDI, RDX, ws)
+    a.alu_rm("add", RDI, at(RAX, 0))
     row := a.label()
     top := a.label()
     a.bind(row)
+    fresh := a.label()
+    loaded := a.label()
+    a.alu_mi("cmp", at(RSP, 224), 0)
+    a.jcc(CC_E, fresh)
+    for q in 0..nq
+        a.vmovupd_rm(8 + q, at(R11, 32 * q))
+    a.jmp(loaded)
+    a.bind(fresh)
     for q in 0..nq
         a.vpd_rrr(87, 8 + q, 8 + q, 8 + q)
+    a.bind(loaded)
     a.mov_rm(RAX, at(RSP, 48))
-    a.mov_rm(RSI, at(RAX, 24))
-    a.mov_rm(RDX, at(RAX, 32))
-    a.mov_rm(RCX, at(RAX, 40))
-    a.mov_rm(R9, at(RAX, 88))
-    a.mov_rm(RAX, at(RSP, 32))
+    a.mov_rm(RDX, at(RSP, 224))
+    a.imul_rri(RSI, RDX, 32 * tw)
+    a.alu_rm("add", RSI, at(RAX, 24))
+    a.imul_rri(R9, RDX, xs)
+    a.alu_rm("add", R9, at(RAX, 88))
+    a.imul_rri(RCX, RDX, 8 * tw)
+    a.mov_rr(RDX, RCX)
+    a.alu_rm("add", RDX, at(RAX, 32))
+    a.alu_rm("add", RCX, at(RAX, 40))
+    a.mov_rm(RAX, at(RSP, 280))
     a.mov_mr(at(RSP, 40), RAX)
     a.mov_rr(R10, RDI)
     a.mov_rm(RAX, at(RSP, 56))
@@ -334,11 +374,33 @@ fn rq80_body(mut a Asm, kind int, a2 bool, l int, nch int, tw int)
     a.mov_mr(at(RSP, 56), RAX)
     a.alu_ri("sub", R8, 1)
     a.jcc(CC_NE, row)
+    a.mov_rm(RAX, at(RSP, 280))
+    a.mov_rm(RDX, at(RSP, 224))
+    a.alu_rr("add", RDX, RAX)
+    a.mov_mr(at(RSP, 224), RDX)
+    a.mov_rm(RDX, at(RSP, 232))
+    a.alu_rr("sub", RDX, RAX)
+    a.mov_mr(at(RSP, 232), RDX)
+    a.jcc(CC_NE, chunk)
     if kind >= 10
         a.mov_rm(RBX, at(RSP, 80))
     a.alu_ri("add", RSP, RQ80_FRAME)
     a.vzeroupper()
     a.ret()
+
+## Blocks a chunk of `rq80_body` (a multiple of 8 for IQ4_XS's super-blocks): about `RQ80_TILE` bytes of the chunk's
+## activations, `sx` and `cx` a pass over the rows.
+fn rq80_ktile(kind int, a2 bool, tw int) int
+    per := rq80_xstride(kind, a2, tw) + 32 * tw + 16 * tw
+    k := (RQ80_TILE / per).max(1)
+    if kind == 10 then (k / 8 * 8).max(8) else k
+
+## The bytes of the scratch at r9 a block: the AVX2 forms' activations as words (`rq80_wide`), else the block sums.
+fn rq80_xstride(kind int, a2 bool, tw int) int
+    if a2 and not rq80_ub(kind) then 64 * tw else 4 * tw
+
+## The bytes of a chunk's activations `rq80_ktile` aims at: half of a 32 KiB L1.
+RQ80_TILE := 16384
 
 ## One block (block `k` of the super-block at r10 for IQ4_XS): its sums into ymm0 and ymm1, `d` into ymm5 and the fold;
 ## rsi, rdx, rcx and r9 move to the next block. IQ4_XS's `d` is the super-block's half times `ls - 32` (`bq_iq4_scale`:
