@@ -1373,3 +1373,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1631](1631-std-app-input-methods.md) | `std.app`: `Caret` op makes a canvas a text field; input methods commit `key` events per grapheme and report composition as `compose` (std.app.44) *(delegated)* | Accepted | 2026-12-19 |
 | [1632](1632-std-proc-by-pid.md) | `std.proc`: `terminate`, `kill_pid`, `alive` and `memory` of a process by its id (std.proc.18-21) *(delegated)* | Accepted | 2026-12-19 |
 | [XXXX](XXXX-fs-write-atomic.md) | `fs.write_atomic`: replace a file through a temporary file and a rename (`std.fs.57`) *(delegated)* | Accepted | 2026-12-19 |
+| [XXXX](XXXX-json-with-opt-strs.md) | `Json.with_opt` (leave out a missing optional) and `Json.strs` (`json.query.7`) *(delegated)* | Accepted | 2026-12-19 |
