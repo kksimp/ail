@@ -1,0 +1,265 @@
+## std.bpe (spec std.bpe.1-6): byte-level byte-pair encoding, the tokenizer
+## of GPT-2 and of most later language models. Text is split by a
+## pre-tokenizer pattern, each piece's UTF-8 bytes are mapped to printable
+## characters (GPT-2's byte map) and merged pair by pair, lowest rank first.
+## The vocabulary and merges come from the model (a GGUF file's
+## `tokenizer.ggml.tokens` and `tokenizer.ggml.merges`, or a tokenizer.json).
+## Pure text, no effects.
+
+use std.unicode
+
+## The pre-tokenizer pattern (std.bpe.2).
+pub enum Split
+    ## GPT-2's: `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
+    Gpt2
+    ## Qwen2's (also Qwen3's): `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|
+    ## ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`.
+    Qwen2
+    ## Llama 3's: Qwen2's with `\p{N}{1,3}`.
+    Llama3
+
+## A tokenizer (std.bpe.3).
+pub struct Bpe
+    tokens List[str]
+    vocab Map[str, int]
+    ranks Map[str, int]
+    specials List[(str, int)]
+    split Split
+    bytemap List[str]
+    unbyte Map[str, int]
+
+## GPT-2's map of each byte to one printable character: the bytes 33-126,
+## 161-172 and 174-255 are themselves, the rest are 256, 257, ... in order
+## (std.bpe.1).
+pub fn byte_chars() List[str]
+    mut out := ["" for _i in 0..256]
+    mut n := 0
+    for b in 0..256
+        if (b >= 33 and b <= 126) or (b >= 161 and b <= 172) or b >= 174
+            out[b] = chr(b)
+        else
+            out[b] = chr(256 + n)
+            n += 1
+    out
+
+fn chr(c int) str
+    (char.from_code(c) else ' ').to_str()
+
+## A tokenizer from the vocabulary (a token's id is its index), the merges
+## (`"a b"`, rank = index) and the pattern (std.bpe.3).
+pub fn new(tokens List[str], merges List[str], split Split) Bpe
+    mut vocab := Map[str, int]()
+    for i in 0..tokens.len()
+        vocab[tokens[i]] = i
+    mut ranks := Map[str, int]()
+    for i in 0..merges.len()
+        ranks[merges[i]] = i
+    bm := byte_chars()
+    mut unbyte := Map[str, int]()
+    for b in 0..256
+        unbyte[bm[b]] = b
+    Bpe(tokens: tokens, vocab: vocab, ranks: ranks, specials: List[(str, int)](), split: split, bytemap: bm, unbyte: unbyte)
+
+## `b` with a special token: `text` in the input is `id`, never split or
+## merged (std.bpe.4).
+pub fn Bpe.with_special(self, text str, id int) Bpe
+    mut out := self
+    out.specials.push((text, id))
+    out
+
+## `\s`: Unicode White_Space.
+fn is_ws(c int) bool
+    (c >= 9 and c <= 13) or c == 32 or c == 133 or c == 160 or c == 5760 or (c >= 8192 and c <= 8202) or c == 8232 or c == 8233 or c == 8239 or c == 8287 or c == 12288
+
+fn is_nl(c int) bool
+    c == 10 or c == 13
+
+fn is_l(cs List[char], i int) bool
+    i < cs.len() and unicode.is_letter(cs[i])
+
+fn is_n(cs List[char], i int) bool
+    i < cs.len() and unicode.is_number(cs[i])
+
+## `[^\s\p{L}\p{N}]` at `i`.
+fn is_other(cs List[char], i int) bool
+    i < cs.len() and not is_ws(cs[i].code()) and not unicode.is_letter(cs[i]) and not unicode.is_number(cs[i])
+
+fn letters(cs List[char], i int) int
+    mut j := i
+    while is_l(cs, j)
+        j += 1
+    j
+
+## The end of a contraction at `i`, or `i`.
+fn contraction(cs List[char], i int, fold bool) int
+    if cs[i] != '\'' or i + 1 >= cs.len()
+        return i
+    mut a := cs[i + 1]
+    mut b := if i + 2 < cs.len() then cs[i + 2] else ' '
+    if fold
+        a = a.to_lower()
+        b = b.to_lower()
+    if a == 's' or a == 't' or a == 'm' or a == 'd'
+        return i + 2
+    if (a == 'r' and b == 'e') or (a == 'v' and b == 'e') or (a == 'l' and b == 'l')
+        return i + 3
+    i
+
+## The end of `\s+(?!\S)|\s+` at `i` (a white space character).
+fn spaces(cs List[char], i int) int
+    mut j := i
+    while j < cs.len() and is_ws(cs[j].code())
+        j += 1
+    if j < cs.len() and j - i > 1
+        return j - 1
+    j
+
+## The end of the pattern's match at `i` (std.bpe.2).
+fn match_at(cs List[char], i int, split Split) int
+    n := cs.len()
+    c := cs[i].code()
+    if split == Gpt2
+        e := contraction(cs, i, false)
+        if e > i
+            return e
+        s := if c == 32 and i + 1 < n then i + 1 else i
+        if is_l(cs, s)
+            return letters(cs, s)
+        if is_n(cs, s)
+            mut j := s
+            while is_n(cs, j)
+                j += 1
+            return j
+        if is_other(cs, s)
+            mut j := s
+            while is_other(cs, j)
+                j += 1
+            return j
+        return spaces(cs, i)
+    e := contraction(cs, i, true)
+    if e > i
+        return e
+    if is_l(cs, i)
+        return letters(cs, i)
+    if not is_nl(c) and not is_n(cs, i) and is_l(cs, i + 1)
+        return letters(cs, i + 1)
+    if is_n(cs, i)
+        if split == Llama3
+            mut j := i + 1
+            while j < i + 3 and is_n(cs, j)
+                j += 1
+            return j
+        return i + 1
+    s := if c == 32 and is_other(cs, i + 1) then i + 1 else i
+    if is_other(cs, s)
+        mut j := s
+        while is_other(cs, j)
+            j += 1
+        while j < n and is_nl(cs[j].code())
+            j += 1
+        return j
+    # \s*[\r\n]+ : the white space run up to its last line break.
+    mut j := i
+    mut last := -1
+    while j < n and is_ws(cs[j].code())
+        if is_nl(cs[j].code())
+            last = j
+        j += 1
+    if last >= 0
+        return last + 1
+    spaces(cs, i)
+
+## `text` split by the pattern, the pieces in order; joined they are `text`
+## (std.bpe.2).
+pub fn pre_tokenize(text str, split Split) List[str]
+    cs := text.chars()
+    mut out := List[str]()
+    mut i := 0
+    while i < cs.len()
+        e := match_at(cs, i, split)
+        out.push(cs[i..e].join(""))
+        i = e
+    out
+
+## One piece's ids: its bytes as characters, merged by rank, lowest first.
+fn Bpe.piece(self, p str, mut ids List[int])
+    mut work := [self.bytemap[b.to_int()] for b in p.to_bytes()]
+    while work.len() > 1
+        mut best := -1
+        mut at := -1
+        for i in 0..work.len() - 1
+            if r := self.ranks.get("{work[i]} {work[i + 1]}")
+                if best < 0 or r < best
+                    best = r
+                    at = i
+        if at < 0
+            break
+        work[at] = "{work[at]}{work[at + 1]}"
+        work.remove_at(at + 1)
+    for w in work
+        if id := self.vocab.get(w)
+            ids.push(id)
+        else
+            for c in w.chars()
+                if id2 := self.vocab.get(c.to_str())
+                    ids.push(id2)
+
+fn Bpe.plain(self, text str, mut ids List[int])
+    for p in pre_tokenize(text, self.split)
+        self.piece(p, mut ids)
+
+## The ids of `text` (std.bpe.4): special tokens first (the earliest, the
+## longest at a tie), the text between them pre-tokenized and merged. A
+## merged piece not in the vocabulary gives its characters' ids.
+pub fn Bpe.encode(self, text str) List[int]
+    mut ids := List[int]()
+    mut rest := text
+    while rest != ""
+        mut at := -1
+        mut len := 0
+        mut id := 0
+        for sp in self.specials
+            if k := rest.find(sp.0)
+                if at < 0 or k < at or (k == at and sp.0.len() > len)
+                    at = k
+                    len = sp.0.len()
+                    id = sp.1
+        if at < 0
+            self.plain(rest, mut ids)
+            break
+        if at > 0
+            self.plain(rest.slice(0, at), mut ids)
+        ids.push(id)
+        rest = rest.slice(at + len, rest.len())
+    ids
+
+## The text of `ids` (std.bpe.5): each token's characters mapped back to
+## bytes, a special token as its text; bytes that are not UTF-8 read as
+## U+FFFD. An id out of range is skipped.
+pub fn Bpe.decode(self, ids List[int]) str
+    mut out := List[u8]()
+    for id in ids
+        mut special := ""
+        for sp in self.specials
+            if sp.1 == id
+                special = sp.0
+        if special != ""
+            out.push_bytes(special.to_bytes())
+            continue
+        if id < 0 or id >= self.tokens.len()
+            continue
+        t := self.tokens[id]
+        for c in t.chars()
+            if b := self.unbyte.get(c.to_str())
+                out.push(b.to_u8())
+            else
+                out.push_bytes(c.to_str().to_bytes())
+    bytes.from_list(out).text()
+
+## The number of tokens (std.bpe.6).
+pub fn Bpe.size(self) int
+    self.tokens.len()
+
+## The id of a token's text, or `none` (std.bpe.6).
+pub fn Bpe.id(self, token str) int?
+    self.vocab.get(token)
