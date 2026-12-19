@@ -352,6 +352,10 @@ pub fn Asm.negs(mut self, d int, m int)
 pub fn Asm.rev_x(mut self, d int, n int)
     self.word(3670019072 + n * 32 + d)
 
+## `ror d, n, #k` (`extr d, n, n, #k`): `n` rotated right by the constant 0-63.
+pub fn Asm.ror_ri(mut self, d int, n int, k int)
+    self.word(2478833664 + n * 65536 + k * 1024 + n * 32 + d)
+
 ## `clz d, n` and `rbit d, n` on 64 bits (type.num.17).
 pub fn Asm.clz_x(mut self, d int, n int)
     self.word(3670020096 + n * 32 + d)
@@ -674,6 +678,19 @@ pub fn Asm.vop_s(mut self, op str, d int, n int, m int)
 pub fn Asm.vdup_s(mut self, d int, n int)
     self.word(235144192 + n * 32 + d)
 
+## `dup vd.4s, vn.s[0]`: four singles a register (native.vec.14).
+pub fn Asm.vdup4s(mut self, d int, n int)
+    self.word(1308886016 + n * 32 + d)
+
+## `fadd`, `fsub`, `fmul`, `fdiv` on `vd.4s, vn.4s, vm.4s`: four singles (native.vec.14).
+pub fn Asm.vop4s(mut self, op str, d int, n int, m int)
+    base := match op
+        "fadd" => 1310774272
+        "fsub" => 1319162880
+        "fmul" => 1847647232
+        _ => 1847655424
+    self.word(rrr(base, d, n, m))
+
 ## `fmla vd.2d, vn.2d, vm.2d`: `d = d + n * m` on both lanes, rounded once (native.vec.8).
 pub fn Asm.vfmla(mut self, d int, n int, m int)
     self.word(rrr(1314966528, d, n, m))
@@ -750,6 +767,21 @@ pub fn Asm.vcvtl_h(mut self, d int, n int)
 
 pub fn Asm.vcvtl2_h(mut self, d int, n int)
     self.word(1310816256 + n * 32 + d)
+
+## `fcvtxn vd.2s, vn.2d` and `fcvtxn2 vd.4s, vn.2d`: two doubles to two singles rounded to odd (into the low or the
+## high half of `vd`); `fcvtn vd.4h, vn.4s` and `fcvtn2 vd.8h, vn.4s`: four singles to four half-precision numbers,
+## rounded as FPCR says (to nearest, ties to even).
+pub fn Asm.vcvtxn(mut self, d int, n int)
+    self.word(778135552 + n * 32 + d)
+
+pub fn Asm.vcvtxn2(mut self, d int, n int)
+    self.word(1851877376 + n * 32 + d)
+
+pub fn Asm.vcvtn_h(mut self, d int, n int)
+    self.word(237070336 + n * 32 + d)
+
+pub fn Asm.vcvtn2_h(mut self, d int, n int)
+    self.word(1310812160 + n * 32 + d)
 
 ## `shll vd.4s, vn.4h, #16` and `shll2 vd.4s, vn.8h, #16`: four bfloat16 numbers (the low or the high half of
 ## `vn`) shifted into the high half of a single, which is the single.
@@ -1030,3 +1062,13 @@ pub fn Asm.vfcvtzs2d(mut self, d int, n int)
 ## `bif vd, vn, vm`: the bits of `vn` where `vm` is zero, else `vd`'s own.
 pub fn Asm.vbif(mut self, d int, n int, m int)
     self.word(rrr(1860180992, d, n, m))
+
+## `fcmgt`, `fcmge` and `frintm` on `.4s`: four singles (native.vec.14, vecexp32.ail).
+pub fn Asm.vfcmgt4s(mut self, d int, n int, m int)
+    self.word(rrr(1856037888, d, n, m))
+
+pub fn Asm.vfcmge4s(mut self, d int, n int, m int)
+    self.word(rrr(1847649280, d, n, m))
+
+pub fn Asm.vfrintm4s(mut self, d int, n int)
+    self.word(1310824448 + n * 32 + d)

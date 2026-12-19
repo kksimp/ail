@@ -486,48 +486,73 @@ fn is_branchy(e ast.Expr) bool
 
 ## Record the `mut` parameters of `f` (the receiver included) as roots a
 ## binding may read in place, when no parameter's type can hold a `ref`, a
-## pointer or a closure (`ref_free`).
+## pointer or a closure (`ref_free`). The parameters without `mut` are fixed
+## then: one may be the contents of a caller's `ref` cell (own.ref.4), but
+## nothing this function reaches holds that cell, so no call it makes can
+## change the parameter, and a `for` over a list inside it needs no copy of
+## its own (`fixed_place`).
 fn Lower.note_mut_roots(mut self, f ast.FnDecl, params List[Ty])
     for t in params
         if not self.ref_free(t, 0)
+            self.note_open_params(f, params)
             return
     if f.owner != none
         if recv := f.receiver
-            if recv.mutable
-                if key := lookup("self")
-                    facts.mut_roots.add("{fname}|{key}")
+            if key := lookup("self")
+                facts.add_root(fname, key, recv.mutable)
     for p in f.params
-        if p.mutable
-            if key := lookup(p.name)
-                facts.mut_roots.add("{fname}|{key}")
+        if key := lookup(p.name)
+            facts.add_root(fname, key, p.mutable)
+
+## A parameter of a function whose parameters hold no shared object: a `mut` one is a root a
+## binding may read in place, one without `mut` is fixed (`note_mut_roots`).
+fn Facts.add_root(mut self, fname str, key str, mutable bool)
+    if mutable
+        self.mut_roots.add("{fname}|{key}")
+    else
+        self.fixed.add("{fname}|{key}")
 
 ## Whether a value of type `t` holds no `ref`, pointer, closure or other
 ## shared object, however deep.
 fn Lower.ref_free(self, t Ty, depth int) bool
-    if depth > 6
+    self.ref_free_on(t, depth, [])
+
+## `ref_free` with `on` the structs and enums being looked at further up: a type that holds
+## itself again (a tree's children) adds nothing new there, so it counts as free, and its
+## other fields decide.
+fn Lower.ref_free_on(self, t Ty, depth int, on List[str]) bool
+    if depth > 12
         return false
     match t
         Int | Float | Bool | Str | Bytes | Byte | Char | F32 | Unit => true
-        List(e) => self.ref_free(e, depth + 1)
-        Set(e) => self.ref_free(e, depth + 1)
-        Opt(e) => self.ref_free(e, depth + 1)
-        Map(a, b) => self.ref_free(a, depth + 1) and self.ref_free(b, depth + 1)
+        List(e) => self.ref_free_on(e, depth + 1, on)
+        Set(e) => self.ref_free_on(e, depth + 1, on)
+        Opt(e) => self.ref_free_on(e, depth + 1, on)
+        Map(a, b) => self.ref_free_on(a, depth + 1, on) and self.ref_free_on(b, depth + 1, on)
         Tuple(es) =>
             for e in es
-                if not self.ref_free(e, depth + 1)
+                if not self.ref_free_on(e, depth + 1, on)
                     return false
             true
         Struct(n) =>
+            if on.contains(n)
+                return true
             slots := structs.get(n) else return false
+            mut deeper := on
+            deeper.push(n)
             for s in slots
-                if not self.ref_free(s.ty, depth + 1)
+                if not self.ref_free_on(s.ty, depth + 1, deeper)
                     return false
             true
         Enum(n) =>
+            if on.contains(n)
+                return true
             cases := enums.get(n) else return false
+            mut deeper := on
+            deeper.push(n)
             for c in cases
                 for s in c.fields
-                    if not self.ref_free(s.ty, depth + 1)
+                    if not self.ref_free_on(s.ty, depth + 1, deeper)
                         return false
             true
         _ => false

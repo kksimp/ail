@@ -4,14 +4,14 @@
 - **Date:** 2026-12-19
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); number provisional
 - **Topic:** concurrency, the default pool
-- **Spec rules:** conc.par.30 (new, number provisional)
-- **Relates to:** ADR 1466 (core counts, conc.par.28), PR #2725 (Windows binding, #2724), conc.par.29 (held regions, PR #2749)
+- **Spec rules:** conc.par.31 (new, number provisional; was 30 before chain175 took 29 and 30)
+- **Relates to:** ADR 1466 (core counts, conc.par.28), PR #2725 (Windows binding, #2724), conc.par.30 (held regions, ADR 1606)
 
 ## Context
 
 A prompt in ail-llm on a Ryzen 9 5900X (two CCDs of six cores, each with its own 32 MB L3) loses 7-8% when six
 threads span both CCDs, compared with six on one CCD. Above six threads, CPU time over one thread jumps from 1.20x to
-1.49x. A held region (conc.par.29) gives worker `k` the same block in every region, so a program can keep a token
+1.49x. A held region (conc.par.30) gives worker `k` the same block in every region, so a program can keep a token
 slab on one thread layer after layer. It still cannot tell which blocks share a cache, or which run on slow cores
 (an M2's four efficiency cores).
 

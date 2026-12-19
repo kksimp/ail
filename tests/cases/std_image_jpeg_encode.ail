@@ -1,0 +1,33 @@
+## std.jpeg.8: encode writes a baseline 4:2:0 JFIF file that decode reads back closely.
+use std.image
+
+fn main() !
+    w := 37
+    h := 21
+    mut px := List[u8]()
+    for y in 0..h
+        for x in 0..w
+            px.push((x * 7 % 256).to_u8())
+            px.push((y * 12 % 256).to_u8())
+            px.push(((x + y) * 5 % 256).to_u8())
+            px.push((255).to_u8())
+    img := image.image(w, h, bytes.from_list(px))?
+    j := jpeg.encode(img)?
+    print("{j.u16_be(0)} {j.u16_be(2)} {j[6..10].to_str() else ""} {j.u16_be(j.len() - 2)}")
+    i := jpeg.info(j)?
+    print("{i.width}x{i.height} {i.components} {i.progressive}")
+    hi := jpeg.decode(j)?
+    lo := jpeg.decode(jpeg.encode(img, quality: 10)?)?
+    print("q90 close {mse(img, hi) < 60.0}, q10 worse {mse(img, lo) > mse(img, hi)}, smaller {jpeg.encode(img, quality: 10)?.len() < j.len()}")
+    big := jpeg.encode(image.solid(70000, 1, 0xFF0000FF)?) else err
+        print(err.kind.name())
+        return
+    print(big.len())
+
+fn mse(a image.Image, b image.Image) float
+    mut e := 0.0
+    for k in 0..(a.width * a.height * 4)
+        if k % 4 != 3
+            d := a.pixels[k].to_int() - b.pixels[k].to_int()
+            e += (d * d).to_float()
+    e / (a.width * a.height * 3).to_float()

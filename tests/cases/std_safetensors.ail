@@ -1,0 +1,57 @@
+## std.safetensors.1-6: a small file written here, read back; every refused shape.
+fn file_of(header str, data bytes) bytes
+    mut b := List[u8]()
+    b.push_u64_le(header.len().to_u64())
+    b.push_bytes(header.to_bytes())
+    b.push_bytes(data)
+    bytes.from_list(b)
+
+fn main()
+    mut d := List[u8]()
+    d.push_f32_le(1.5)
+    d.push_f32_le(-2.0)
+    d.push_u16_le(0x3c00)
+    d.push_u16_le(0xc000)
+    d.push_u16_le(0x3f80)
+    d.push_u8(7)
+    hdr := "\{\"__metadata__\": \{\"format\": \"pt\"}, \"a\": \{\"dtype\": \"F32\", \"shape\": [2], \"data_offsets\": [0, 8]}, \"h\": \{\"dtype\": \"F16\", \"shape\": [1, 2], \"data_offsets\": [8, 12]}, \"b\": \{\"dtype\": \"BF16\", \"shape\": [], \"data_offsets\": [12, 14]}, \"u\": \{\"dtype\": \"U8\", \"shape\": [1], \"data_offsets\": [14, 15]}}"
+    f := file_of(hdr, bytes.from_list(d))
+    h := safetensors.read(f) else err
+        print("read failed: {err.why}")
+        return
+    print([t.name for t in h.tensors])
+    print(h.metadata)
+    a := h.get("a") else return
+    print("{a.dtype} {a.shape} {a.start} {a.len} {a.count()}")
+    hh := h.get("h") else return
+    bb := h.get("b") else return
+    u := h.get("u") else return
+    for t in [a, hh, bb]
+        xs := t.floats(f) else err
+            print(err.why)
+            return
+        print("{t.name} {t.shape} {xs}")
+    print(u.data(f).hex())
+    print(floats_why(u, f))
+    print(h.get("none") == none)
+    print(safetensors.dtype_size("BF16"))
+    bad := [
+        "\{\"a\": \{\"dtype\": \"F32\", \"shape\": [3], \"data_offsets\": [0, 8]}}",
+        "\{\"a\": \{\"dtype\": \"F32\", \"shape\": [2], \"data_offsets\": [0, 80]}}",
+        "\{\"a\": \{\"dtype\": \"Q4\", \"shape\": [2], \"data_offsets\": [0, 8]}}",
+        "[1]",
+        "\{\"a\": \{\"dtype\": \"F32\", \"shape\": [2], \"data_offsets\": [0, 8]}, \"a\": \{\"dtype\": \"F32\", \"shape\": [2], \"data_offsets\": [0, 8]}}",
+    ]
+    for t in bad
+        print(why_not(file_of(t, bytes.from_list(d))))
+    print(why_not(b"\x01\x02"))
+
+fn why_not(f bytes) str
+    _ := safetensors.read(f) else err
+        return err.why
+    "read"
+
+fn floats_why(t safetensors.Entry, f bytes) str
+    _ := t.floats(f) else err
+        return err.why
+    "read"

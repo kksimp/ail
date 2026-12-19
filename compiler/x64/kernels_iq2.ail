@@ -97,6 +97,18 @@ fn Asm.iq2_vmovhpd_mr(mut self, m Mem, src int)
     self.byte(23)
     self.modrm_mem(src, m, 0)
 
+## `movzx r32, r16` and `mov r32, r32` (both zero the upper half).
+fn Asm.iq2_movzx16_rr(mut self, dst int, src int)
+    self.rex(0, dst, 0, src, false)
+    self.byte(15)
+    self.byte(183)
+    self.modrm_reg(dst, src)
+
+fn Asm.iq2_mov32_rr(mut self, dst int, src int)
+    self.rex(0, dst, 0, src, false)
+    self.byte(139)
+    self.modrm_reg(dst, src)
+
 ## `vpinsrq xmm, a, [m], imm`.
 fn Asm.iq2_vpinsrq_m(mut self, dst int, a int, m Mem, imm int)
     self.vex_rm(1, 3, 1, 34, dst, a, m, 1)
@@ -118,8 +130,7 @@ fn iq2_join(mut a Asm, dst int, tmp int)
     a.vinserti128(dst, dst, tmp, 1)
 
 ## Block `ib` of the super-block at rsi: its 32 signed weights in ymm0, its scale words in ymm3.
-fn iq2_block(mut a Asm, fmt int, ib int)
-    sign := codegen.IQ2_TAB_SIGN
+fn iq2_block(mut a Asm, fmt int, ib int, regs bool)
     ks := codegen.IQ2_TAB_KSIGN
     if fmt == 0
         a.mov32_rm(RAX, at(RSI, 6 + 8 * ib))
@@ -144,24 +155,59 @@ fn iq2_block(mut a Asm, fmt int, ib int)
         a.movzx8_rm(RAX, at(RSI, 66 + ib))
         a.shift_ri("shl", RAX, 5)
     else
-        a.movzx8_rm(R8, at(RSI, 66 + ib))
-        for l in 0..4
-            a.movzx8_rm(RDX, at(RSI, 2 + 4 * ib + l))
-            a.mov_rr(RAX, R8)
-            if l > 0
-                a.shift_ri("shr", RAX, 2 * l)
-            a.alu_ri("and", RAX, 3)
-            a.shift_ri("shl", RAX, 8)
-            a.alu_rr("or", RDX, RAX)
-            iq2_entry(mut a, 0, 1, l, at_index(F15, RDX, 8, codegen.IQ2_TAB_S))
-            a.movzx8_rm(RAX, at(RSI, 34 + 4 * ib + l))
-            iq2_entry(mut a, 2, 5, l, at_index(F15, RAX, 8, sign))
+        # The block's four codebook indices are one qword on the stack (`iq2s_idx`), taken apart in registers.
+        a.mov_rm(RAX, at(RSP, 8 * ib))
+        a.iq2_movzx16_rr(RDX, RAX)
+        iq2_entry(mut a, 0, 1, 0, at_index(F15, RDX, 8, codegen.IQ2_TAB_S))
+        a.iq2_mov32_rr(R8, RAX)
+        a.shift_ri("shr", R8, 16)
+        iq2_entry(mut a, 0, 1, 1, at_index(F15, R8, 8, codegen.IQ2_TAB_S))
+        a.shift_ri("shr", RAX, 32)
+        a.iq2_movzx16_rr(RDX, RAX)
+        iq2_entry(mut a, 0, 1, 2, at_index(F15, RDX, 8, codegen.IQ2_TAB_S))
+        a.shift_ri("shr", RAX, 16)
+        iq2_entry(mut a, 0, 1, 3, at_index(F15, RAX, 8, codegen.IQ2_TAB_S))
+        # The 32 sign bits in vector form: each sign byte over its eight weights, the weight's bit picked and
+        # compared (0xff when set), or 1: -1 or 1 a weight, as `IQ2_TAB_SIGN` gives them.
+        # With `regs` the three constants are in ymm11 to ymm13 (`iq2s_consts`), else read from the table.
+        a.vpbroadcastd_m(1, 2, at(RSI, 34 + 4 * ib))
+        if regs
+            a.vpshufb(1, 2, 2, 11)
+            a.vpand(1, 2, 2, 12)
+            a.vpcmpeqb(1, 2, 2, 12)
+            a.vpor(1, 2, 2, 13)
+        else
+            a.vint_rm(1, 2, 0, 2, 2, at(F15, codegen.IQ2_TAB_SBYTE)) # vpshufb
+            a.vint_rm(1, 1, 219, 2, 2, at(F15, codegen.IQ2_TAB_SBIT)) # vpand
+            a.vint_rm(1, 1, 116, 2, 2, at(F15, codegen.IQ2_TAB_SBIT)) # vpcmpeqb
+            a.vint_rm(1, 1, 235, 2, 2, at(F15, codegen.IQ2_TAB_ONE)) # vpor
         a.movzx8_rm(RAX, at(RSI, 74 + ib))
         a.shift_ri("shl", RAX, 5)
     a.vmovdqu_rm(1, 3, at_index(F15, RAX, 1, codegen.IQ2_TAB_SCALE))
     iq2_join(mut a, 0, 1)
-    iq2_join(mut a, 2, 5)
+    if fmt != 2
+        iq2_join(mut a, 2, 5)
     a.vpsignb(1, 0, 0, 2)
+
+## IQ2_S (`fmt` 2): the 32 codebook indices of the super-block at rsi, `qs[j] | ((qh[j / 4] >> 2 (j % 4)) & 3) << 8`,
+## as 32 words at rsp (64 bytes the kernel keeps below its saved registers), in vector form: the `qs` bytes widened
+## (`vpmovzxbw`), each word's `qh` byte by `vpshufb`, shifted by `vpmullw` and masked. ymm1, ymm2 and ymm5 scratch.
+fn iq2s_idx(mut a Asm, fmt int)
+    if fmt != 2
+        return
+    a.vpbroadcastq_m(1, 5, at(RSI, 66))
+    for h in 0..2
+        a.vpmovzxbw_m(1, 1, at(RSI, 2 + 16 * h))
+        a.vpshufb_m(1, 2, 5, at(F15, codegen.IQ2_TAB_HSHUF + 32 * h))
+        a.vpmullw_m(1, 2, 2, at(F15, codegen.IQ2_TAB_HMUL))
+        a.vpand_m(1, 2, 2, at(F15, codegen.IQ2_TAB_HMASK))
+        a.vpor(1, 1, 1, 2)
+        a.vmovdqu_mr(1, at(RSP, 32 * h), 1)
+
+## The stack the IQ2_S kernels keep for `iq2s_idx` (`grow` true at entry, false before the saved registers are popped).
+fn iq2s_stack(mut a Asm, fmt int, grow bool)
+    if fmt == 2
+        a.alu_ri(if grow then "sub" else "add", RSP, 64)
 
 ## The activations of plane `p` at `disp`.
 fn iq2_x(p int, disp int) Mem
@@ -184,6 +230,7 @@ fn iq2_hsum(mut a Asm, r int, dst int)
 fn riq2_kernel(mut a Asm, fmt int, planes int)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
+    iq2s_stack(mut a, fmt, true)
     a.mov_rm(RSI, at(RDI, 0))
     a.mov_rm(R11, at(RDI, 48))
     a.mov_rm(F14, at(RDI, 16))
@@ -191,6 +238,10 @@ fn riq2_kernel(mut a Asm, fmt int, planes int)
     a.mov_rm(F15, at(RDI, 64))
     a.mov_ri(RAX, 4593671619917905920)
     a.vmovq_xr(14, RAX)
+    if fmt == 2
+        a.vmovdqu_rm(1, 11, at(F15, codegen.IQ2_TAB_SBYTE))
+        a.vmovdqu_rm(1, 12, at(F15, codegen.IQ2_TAB_SBIT))
+        a.vmovdqu_rm(1, 13, at(F15, codegen.IQ2_TAB_ONE))
     row := a.label()
     sb := a.label()
     a.bind(row)
@@ -199,11 +250,13 @@ fn riq2_kernel(mut a Asm, fmt int, planes int)
     a.mov_rm(F12, at(RDI, 24))
     a.vpxor(0, 15, 15, 15)
     a.bind(sb)
-    a.prefetch(at(RSI, 1024), 1)
+    for d in pf_span(66 + 8 * fmt)
+        a.prefetch(at(RSI, 1024 + d), 1)
+    iq2s_idx(mut a, fmt)
     for p in 0..planes
         a.vpxor(1, 8 + p, 8 + p, 8 + p)
     for ib in 0..8
-        iq2_block(mut a, fmt, ib)
+        iq2_block(mut a, fmt, ib, true)
         for p in 0..planes
             a.vmovdqu_rm(1, 4, iq2_x(p, 32 * ib))
             a.vpabsb_r(1, 5, 4)
@@ -237,6 +290,7 @@ fn riq2_kernel(mut a Asm, fmt int, planes int)
     a.alu_ri("sub", F14, 1)
     a.jcc(CC_NE, row)
     a.vzeroupper()
+    iq2s_stack(mut a, fmt, false)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()
@@ -259,6 +313,7 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
         return
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
+    iq2s_stack(mut a, fmt, true)
     a.mov_rm(RSI, at(RDI, 0))
     a.mov_rm(F14, at(RDI, 16))
     a.mov_rm(RBX, at(RDI, 40))
@@ -278,11 +333,13 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
             else
                 a.vpxor(0, 12 + t, 12 + t, 12 + t)
     a.bind(sb)
-    a.prefetch(at(RSI, 1024), 1)
+    for d in pf_span(66 + 8 * fmt)
+        a.prefetch(at(RSI, 1024 + d), 1)
+    iq2s_idx(mut a, fmt)
     for t in 0..tw
         a.vpxor(1, 8 + t, 8 + t, 8 + t)
     for ib in 0..8
-        iq2_block(mut a, fmt, ib)
+        iq2_block(mut a, fmt, ib, false)
         for t in 0..tw
             iq3_dot(mut a, t, 256 * t + 32 * ib)
     if tw == 4 or tw == 8
@@ -315,6 +372,7 @@ fn riq2_kernel_t(mut a Asm, fmt int, tw int)
     a.alu_ri("sub", F14, 1)
     a.jcc(CC_NE, row)
     a.vzeroupper()
+    iq2s_stack(mut a, fmt, false)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()

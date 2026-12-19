@@ -264,7 +264,7 @@ static void send_id(const char *kind, const char *id) { Ev e = ev_new(kind); ev_
 
 /* ---- The view tree (std.app.2-3) ---- */
 
-typedef enum { O_STR, O_FILL, O_SHADE, O_STROKE, O_PIC, O_BITMAP, O_CLIP, O_UNCLIP, O_ROUND, O_POLY, O_LINE } OpKind;
+typedef enum { O_STR, O_FILL, O_SHADE, O_STROKE, O_PIC, O_BITMAP, O_CLIP, O_UNCLIP, O_ROUND, O_POLY, O_LINE, O_CURSOR, O_TIP, O_CARET } OpKind;
 typedef struct {
     OpKind kind;
     double x, y, w, h, x2, y2, size, width, alpha;
@@ -273,10 +273,11 @@ typedef struct {
     double radii[4];         /* O_CLIP: corner radii tl, tr, br, bl (std.app.37); all 0 is a plain rectangle */
     double *pts; int npts;   /* O_POLY, O_LINE: x0, y0, x1, y1, ...; npts is the number of points */
     int color;
-    char *text, *font;   /* O_STR: text, font; O_PIC: text is src; O_BITMAP: text is the id */
+    char *text, *font;   /* O_STR: text, font; O_PIC: text is src; O_BITMAP: text is the id; O_CURSOR: the shape; O_TIP: the tooltip */
     gboolean bold, italic, underline;
     int weight;              /* O_STR: CSS weight 1-1000, 0 when only `bold` is given (std.app.39) */
     char *vars;              /* O_STR: font-variation-settings, "" for none (std.app.39) */
+    char *feats;             /* O_STR: font-feature-settings, "" for none (std.app.43) */
 } Op;
 
 typedef enum { N_LABEL, N_BUTTON, N_FIELD, N_TOGGLE, N_COLUMN, N_ROW, N_SPACER, N_CANVAS } NodeKind;
@@ -296,7 +297,7 @@ struct Node {
 static void node_free(Node *n) {
     if (!n) return;
     free(n->id); free(n->text); free(n->hint);
-    for (int i = 0; i < n->nops; i++) { free(n->ops[i].text); free(n->ops[i].font); free(n->ops[i].vars); free(n->ops[i].pts); }
+    for (int i = 0; i < n->nops; i++) { free(n->ops[i].text); free(n->ops[i].font); free(n->ops[i].vars); free(n->ops[i].feats); free(n->ops[i].pts); }
     free(n->ops);
     for (int i = 0; i < n->nkids; i++) node_free(n->kids[i]);
     free(n->kids);
@@ -409,7 +410,7 @@ static Node *decode_node(const JVal *d) {
                 const JVal *o = ops->vals[i];
                 const char *ok = jstr(o, "kind");
                 Op op = { 0 };
-                op.text = strdup(""); op.font = strdup(""); op.vars = strdup("");
+                op.text = strdup(""); op.font = strdup(""); op.vars = strdup(""); op.feats = strdup("");
                 if (!strcmp(ok, "Str")) {
                     op.kind = O_STR; op.x = jnum(o, "x"); op.y = jnum(o, "y");
                     free(op.text); op.text = strdup(jstr(o, "text"));
@@ -419,6 +420,7 @@ static Node *decode_node(const JVal *d) {
                     op.spacing = jnum(o, "spacing");
                     op.weight = (int)jnum(o, "weight");
                     free(op.vars); op.vars = strdup(jstr(o, "variations"));
+                    free(op.feats); op.feats = strdup(jstr(o, "features"));
                 } else if (!strcmp(ok, "Fill")) {
                     op.kind = O_FILL; op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.w = jnum(o, "w"); op.h = jnum(o, "h"); op.color = (int)jnum(o, "color");
                 } else if (!strcmp(ok, "Shade")) {
@@ -449,7 +451,7 @@ static Node *decode_node(const JVal *d) {
                     }
                 } else if (!strcmp(ok, "Font")) {
                     webfont_store(jstr(o, "id"), jstr(o, "data"));
-                    free(op.text); free(op.font); free(op.vars);
+                    free(op.text); free(op.font); free(op.vars); free(op.feats);
                     continue;
                 } else if (!strcmp(ok, "Clip")) {
                     op.kind = O_CLIP; op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.w = jnum(o, "w"); op.h = jnum(o, "h");
@@ -458,7 +460,15 @@ static Node *decode_node(const JVal *d) {
                         for (int k = 0; k < 4; k++) op.radii[k] = ra->vals[k]->kind == J_NUM && ra->vals[k]->num > 0 ? ra->vals[k]->num : 0;
                 } else if (!strcmp(ok, "Unclip")) {
                     op.kind = O_UNCLIP;
-                } else { free(op.text); free(op.font); free(op.vars); continue; }
+                } else if (!strcmp(ok, "Caret")) {
+                    /* std.app.44: where the text caret is; the canvas is a text field. */
+                    op.kind = O_CARET; op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.h = jnum(o, "h");
+                } else if (!strcmp(ok, "Cursor") || !strcmp(ok, "Tip")) {
+                    /* std.app.41-42: a pointer shape or a tooltip over a rectangle; drawn as nothing. */
+                    op.kind = ok[0] == 'C' ? O_CURSOR : O_TIP;
+                    op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.w = jnum(o, "w"); op.h = jnum(o, "h");
+                    free(op.text); op.text = strdup(jstr(o, ok[0] == 'C' ? "shape" : "text"));
+                } else { free(op.text); free(op.font); free(op.vars); free(op.feats); continue; }
                 n->ops[n->nops++] = op;
             }
         }
@@ -610,6 +620,15 @@ static void cell_size(PangoContext *pc, double *w, double *h) {
     pango_font_description_free(d);
 }
 
+/* std.app.43: a measured run's OpenType features, the same attribute a drawn `Str` gets. */
+static void set_features(PangoLayout *l, const char *css) {
+    if (!css || !*css) return;
+    PangoAttrList *al = pango_attr_list_new();
+    pango_attr_list_insert(al, pango_attr_font_features_new(css));
+    pango_layout_set_attributes(l, al);
+    pango_attr_list_unref(al);
+}
+
 /* std.app.13: the advance width of each requested run, sent back as one `measured` event. */
 static void answer_measure(const JVal *runs) {
     GtkWidget *w = gtk_label_new("");
@@ -628,6 +647,7 @@ static void answer_measure(const JVal *runs) {
         PangoLayout *l = pango_layout_new(pc);
         pango_layout_set_font_description(l, d);
         pango_layout_set_text(l, jstr(r, "text"), -1);
+        set_features(l, jstr(r, "features"));
         PangoRectangle ink, logical;
         pango_layout_get_extents(l, &ink, &logical);
         if (i) g_string_append_c(out, ',');
@@ -772,8 +792,10 @@ static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
             PangoLayout *l = pango_layout_new(pc);
             pango_layout_set_font_description(l, d);
             pango_layout_set_text(l, op->text, -1);
-            if (op->underline || op->spacing != 0) {
+            if (op->underline || op->spacing != 0 || *op->feats) {
                 PangoAttrList *al = pango_attr_list_new();
+                /* std.app.43: OpenType features in CSS form, which HarfBuzz reads as it is. */
+                if (*op->feats) pango_attr_list_insert(al, pango_attr_font_features_new(op->feats));
                 if (op->underline) pango_attr_list_insert(al, pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
                 /* std.app.36: letter-spacing is added after each grapheme by Pango's layout, so shaping holds. */
                 if (op->spacing != 0) pango_attr_list_insert(al, pango_attr_letter_spacing_new((int)lround(op->spacing * PANGO_SCALE)));
@@ -889,6 +911,10 @@ static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
         case O_UNCLIP:
             if (depth > 0) { cairo_restore(cr); depth--; }
             break;
+        case O_CURSOR:
+        case O_TIP:
+        case O_CARET:
+            break;
         }
     }
     while (depth-- > 0) cairo_restore(cr);
@@ -904,6 +930,137 @@ static void mods(Ev *e, guint state) {
 }
 
 static const char *cid(GtkWidget *w) { return g_object_get_data(G_OBJECT(w), "ail-id"); }
+
+/* std.app.41-42 (ADR 1629): the last op of kind `k` (O_CURSOR or O_TIP) of the canvas `w` shows whose
+   rectangle holds (x, y), or NULL. */
+static const Op *region_at(GtkWidget *w, OpKind k, double x, double y) {
+    const Node *n = g_object_get_data(G_OBJECT(w), "ail-node");
+    const Op *hit = NULL;
+    if (!n) return NULL;
+    for (int i = 0; i < n->nops; i++) {
+        const Op *o = &n->ops[i];
+        if (o->kind == k && x >= o->x && x < o->x + o->w && y >= o->y && y < o->y + o->h) hit = o;
+    }
+    return hit;
+}
+
+/* std.app.41: the pointer over (x, y) of canvas `w` takes the shape of the Cursor op there, by its CSS
+   name (GDK's named cursors use the same names); the arrow outside every one. */
+static void cursor_at(GtkWidget *w, double x, double y) {
+    GdkWindow *win = gtk_widget_get_window(w);
+    if (!win) return;
+    const Op *o = region_at(w, O_CURSOR, x, y);
+    const char *want = o && *o->text ? o->text : "default";
+    const char *have = g_object_get_data(G_OBJECT(w), "ail-cursor");
+    if (have && !strcmp(have, want)) return;
+    g_object_set_data_full(G_OBJECT(w), "ail-cursor", g_strdup(want), g_free);
+    GdkCursor *c = strcmp(want, "default") ? gdk_cursor_new_from_name(gdk_window_get_display(win), want) : NULL;
+    gdk_window_set_cursor(win, c);
+    if (c) g_object_unref(c);
+}
+
+/* After a new view: the shape under a pointer that has not moved. */
+static void cursor_recheck(GtkWidget *w) {
+    GdkWindow *win = gtk_widget_get_window(w);
+    if (!win) return;
+    GdkSeat *seat = gdk_display_get_default_seat(gdk_window_get_display(win));
+    GdkDevice *dev = seat ? gdk_seat_get_pointer(seat) : NULL;
+    if (!dev) return;
+    int x = -1, y = -1;
+    gdk_window_get_device_position(win, dev, &x, &y, NULL);
+    if (x >= 0 && y >= 0 && x < gtk_widget_get_allocated_width(w) && y < gtk_widget_get_allocated_height(w)) cursor_at(w, x, y);
+}
+
+/* std.app.44 (ADR 1631): the canvas's Caret op, or NULL when it is not a text field. */
+static const Op *caret_of(GtkWidget *w) {
+    const Node *n = g_object_get_data(G_OBJECT(w), "ail-node");
+    const Op *hit = NULL;
+    for (int i = 0; n && i < n->nops; i++) if (n->ops[i].kind == O_CARET) hit = &n->ops[i];
+    return hit;
+}
+
+/* Puts the input method's windows by the caret. */
+static void im_place(GtkWidget *w) {
+    GtkIMContext *im = g_object_get_data(G_OBJECT(w), "ail-im");
+    const Op *c = caret_of(w);
+    if (!im || !c) return;
+    GdkRectangle r = { (int)floor(c->x), (int)floor(c->y), 1, (int)ceil(c->h > 0 ? c->h : 1) };
+    gtk_im_context_set_cursor_location(im, &r);
+}
+
+/* Committed text (a composed word, an emoji, a dead-key accent): one `key` event per grapheme (std.ui.7). */
+static void im_commit(GtkIMContext *im, const char *s, gpointer d) {
+    (void)im;
+    GtkWidget *w = d;
+    int n = g_utf8_strlen(s, -1);
+    if (n <= 0) return;
+    PangoLogAttr *a = g_new0(PangoLogAttr, n + 1);
+    pango_get_log_attrs(s, -1, -1, pango_language_get_default(), a, n + 1);
+    const char *p = s, *start = s;
+    for (int i = 1; i <= n; i++) {
+        p = g_utf8_next_char(p);
+        if (i < n && !a[i].is_cursor_position) continue;
+        char *g = g_strndup(start, p - start);
+        Ev ev = ev_new("key");
+        ev_str(&ev, "id", cid(w));
+        ev_str(&ev, "text", g);
+        ev_send(&ev);
+        g_free(g);
+        start = p;
+    }
+    g_free(a);
+}
+
+/* `compose`: the text being composed and the caret in it, in characters; empty when it ends. */
+static void im_preedit(GtkIMContext *im, gpointer d) {
+    GtkWidget *w = d;
+    gchar *s = NULL;
+    gint at = 0;
+    gtk_im_context_get_preedit_string(im, &s, NULL, &at);
+    const char *was = g_object_get_data(G_OBJECT(w), "ail-preedit");
+    if (!(was ? !strcmp(was, s) : !*s)) {
+        Ev ev = ev_new("compose");
+        ev_str(&ev, "id", cid(w));
+        ev_str(&ev, "text", s);
+        ev_num(&ev, "x", at);
+        ev_send(&ev);
+        g_object_set_data_full(G_OBJECT(w), "ail-preedit", g_strdup(s), g_free);
+    }
+    g_free(s);
+}
+
+static void im_realize(GtkWidget *w, gpointer d) {
+    (void)d;
+    GtkIMContext *im = g_object_get_data(G_OBJECT(w), "ail-im");
+    if (im) gtk_im_context_set_client_window(im, gtk_widget_get_window(w));
+    im_place(w);
+}
+
+static gboolean im_focus(GtkWidget *w, GdkEventFocus *e, gpointer d) {
+    (void)d;
+    GtkIMContext *im = g_object_get_data(G_OBJECT(w), "ail-im");
+    if (im) { if (e->in) gtk_im_context_focus_in(im); else gtk_im_context_focus_out(im); }
+    return FALSE;
+}
+
+/* A key for a text field goes to the input method first, shortcuts too (it passes on what it does not
+   use, and Control-Shift-U starts a code point); TRUE when it took it. */
+static gboolean im_filter(GtkWidget *w, GdkEventKey *e) {
+    GtkIMContext *im = g_object_get_data(G_OBJECT(w), "ail-im");
+    return im && caret_of(w) && gtk_im_context_filter_keypress(im, e);
+}
+
+/* std.app.42: GTK asks for the tooltip at (x, y); the Tip op there answers, its rectangle bounding it. */
+static gboolean canvas_tip(GtkWidget *w, gint x, gint y, gboolean keyboard, GtkTooltip *t, gpointer d) {
+    (void)d;
+    if (keyboard) return FALSE;
+    const Op *o = region_at(w, O_TIP, x, y);
+    if (!o || !*o->text) return FALSE;
+    gtk_tooltip_set_text(t, o->text);
+    GdkRectangle r = { (int)floor(o->x), (int)floor(o->y), (int)ceil(o->w), (int)ceil(o->h) };
+    gtk_tooltip_set_tip_area(t, &r);
+    return TRUE;
+}
 
 /* A pointer event of `kind` for the button event `e` on canvas `w`. */
 static void pointer_ev(const char *kind, GtkWidget *w, GdkEventButton *e) {
@@ -966,6 +1123,7 @@ static gboolean mv_fire(gpointer d) { (void)d; mv_timer = 0; mv_send(); return G
 
 static gboolean canvas_drag(GtkWidget *w, GdkEventMotion *e, gpointer d) {
     (void)d;
+    cursor_at(w, e->x, e->y);
     gboolean held = (e->state & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK)) != 0;
     if (!held && !hover_on) return FALSE;
     g_free(mv_id);
@@ -1037,6 +1195,7 @@ static GHashTable *keys_down;
 static gboolean canvas_key_release(GtkWidget *w, GdkEventKey *e, gpointer d) {
     (void)d;
     g_hash_table_remove(keys_down, GUINT_TO_POINTER((guint)e->hardware_keycode));
+    im_filter(w, e); /* input methods see releases too; `keyup` is sent either way */
     const char *name = key_name(e->keyval);
     char buf[8] = { 0 };
     if (!name) {
@@ -1071,6 +1230,8 @@ static gboolean canvas_key(GtkWidget *w, GdkEventKey *e, gpointer d) {
             return TRUE;
         }
     }
+    /* std.app.44: a text field's keys go through the input method, which commits text as `key` events. */
+    if (im_filter(w, e)) return TRUE;
     const char *name = key_name(e->keyval);
     char buf[8] = { 0 };
     if (!name) {
@@ -1294,6 +1455,21 @@ static GtkWidget *build(Node *n) {
         gtk_style_context_add_class(gtk_widget_get_style_context(w), "view");
         canvas_size(w, n);
         g_signal_connect(w, "draw", G_CALLBACK(canvas_draw), n);
+        g_object_set_data(G_OBJECT(w), "ail-node", n);
+        gtk_widget_set_has_tooltip(w, TRUE);
+        g_signal_connect(w, "query-tooltip", G_CALLBACK(canvas_tip), NULL);
+        {
+            /* std.app.44: an input method for when the canvas is a text field (it has a Caret op). */
+            GtkIMContext *im = gtk_im_multicontext_new();
+            g_object_set_data_full(G_OBJECT(w), "ail-im", im, g_object_unref);
+            g_signal_connect(im, "commit", G_CALLBACK(im_commit), w);
+            g_signal_connect(im, "preedit-changed", G_CALLBACK(im_preedit), w);
+            g_signal_connect(im, "preedit-end", G_CALLBACK(im_preedit), w);
+            g_signal_connect(w, "realize", G_CALLBACK(im_realize), NULL);
+            g_signal_connect(w, "focus-in-event", G_CALLBACK(im_focus), NULL);
+            g_signal_connect(w, "focus-out-event", G_CALLBACK(im_focus), NULL);
+            gtk_widget_add_events(w, GDK_FOCUS_CHANGE_MASK);
+        }
         g_signal_connect(w, "button-press-event", G_CALLBACK(canvas_press), NULL);
         g_signal_connect(w, "button-release-event", G_CALLBACK(canvas_release), NULL);
         g_signal_connect(w, "motion-notify-event", G_CALLBACK(canvas_drag), NULL);
@@ -1343,8 +1519,11 @@ static void update_in_place(Node *a, Node *b) {
     case N_CANVAS:
         g_signal_handlers_disconnect_by_func(w, G_CALLBACK(canvas_draw), a);
         g_signal_connect(w, "draw", G_CALLBACK(canvas_draw), b);
+        g_object_set_data(G_OBJECT(w), "ail-node", b);
         canvas_size(w, b);
         gtk_widget_queue_draw(w);
+        cursor_recheck(w);
+        im_place(w);
         break;
     default: break;
     }
@@ -2001,7 +2180,8 @@ static gboolean popup_finish(gpointer d) {
 static void popup_picked(GtkMenuItem *it, gpointer d) {
     Popup *p = d;
     g_free(p->chosen);
-    p->chosen = g_strdup(gtk_menu_item_get_label(it));
+    const char *id = g_object_get_data(G_OBJECT(it), "ail-id");
+    p->chosen = g_strdup(id ? id : gtk_menu_item_get_label(it));
 }
 
 /* The menu's selection is done before the item's own `activate` runs, so the answer waits for an idle turn. */
@@ -2017,11 +2197,39 @@ static void show_popup(const JVal *obj) {
     GtkWidget *cv = g_hash_table_lookup(by_id, id);
     Popup *p = g_new0(Popup, 1);
     p->id = g_strdup(id);
-    if (!cv || !items || items->kind != J_ARR || items->n == 0) { popup_finish(p); return; }
+    JVal *entries = jget(obj, "entries");
+    gboolean structured = entries && entries->kind == J_ARR && entries->n > 0;
+    if (!cv || (!structured && (!items || items->kind != J_ARR || items->n == 0))) { popup_finish(p); return; }
     GtkWidget *menu = gtk_menu_new();
-    for (int i = 0; i < items->n; i++) {
-        GtkWidget *mi = gtk_menu_item_new_with_label(items->vals[i]->kind == J_STR ? items->vals[i]->str : "");
-        g_signal_connect(mi, "activate", G_CALLBACK(popup_picked), p);
+    if (!structured) {
+        for (int i = 0; i < items->n; i++) {
+            GtkWidget *mi = gtk_menu_item_new_with_label(items->vals[i]->kind == J_STR ? items->vals[i]->str : "");
+            g_signal_connect(mi, "activate", G_CALLBACK(popup_picked), p);
+            gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+        }
+    }
+    /* std.app.18: entries with separators, headings, check marks and disabled items; the answer is the id. */
+    for (int i = 0; structured && i < entries->n; i++) {
+        const JVal *e = entries->vals[i];
+        const char *kind = jstr(e, "kind");
+        GtkWidget *mi;
+        if (!strcmp(kind, "separator")) {
+            mi = gtk_separator_menu_item_new();
+        } else if (!strcmp(kind, "heading")) {
+            mi = gtk_menu_item_new_with_label(jstr(e, "label"));
+            gtk_widget_set_sensitive(mi, FALSE);
+        } else {
+            if (jflag(e, "checked")) {
+                mi = gtk_check_menu_item_new_with_label(jstr(e, "label"));
+                gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(mi), TRUE);
+            } else {
+                mi = gtk_menu_item_new_with_label(jstr(e, "label"));
+            }
+            g_object_set_data_full(G_OBJECT(mi), "ail-id", g_strdup(jstr(e, "id")), g_free);
+            JVal *en = jget(e, "enabled");
+            gtk_widget_set_sensitive(mi, !en || en->num != 0);
+            g_signal_connect(mi, "activate", G_CALLBACK(popup_picked), p);
+        }
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
     }
     gtk_widget_show_all(menu);
@@ -2054,6 +2262,25 @@ static void show_pick(const JVal *obj) {
         folders ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN,
         "_Cancel", GTK_RESPONSE_CANCEL, "_Choose", GTK_RESPONSE_ACCEPT, NULL);
     if (*start) gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), start);
+    /* `types` (ADR 1625): only files with these extensions, matched in either case. */
+    JVal *types = jget(obj, "types");
+    if (!folders && types && types->kind == J_ARR && types->n > 0) {
+        GtkFileFilter *f = gtk_file_filter_new();
+        GString *name = g_string_new("");
+        for (int i = 0; i < types->n; i++) {
+            const JVal *t = types->vals[i];
+            if (!t || t->kind != J_STR || !*t->str) continue;
+            gchar *lo = g_ascii_strdown(t->str, -1), *up = g_ascii_strup(t->str, -1);
+            gchar *pl = g_strconcat("*.", lo, NULL), *pu = g_strconcat("*.", up, NULL);
+            gtk_file_filter_add_pattern(f, pl);
+            gtk_file_filter_add_pattern(f, pu);
+            g_string_append_printf(name, "%s%s", name->len ? ", " : "", pl);
+            g_free(lo); g_free(up); g_free(pl); g_free(pu);
+        }
+        gtk_file_filter_set_name(f, name->str);
+        g_string_free(name, TRUE);
+        gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), f);
+    }
     g_signal_connect(dlg, "response", G_CALLBACK(pick_response), g_strdup(jstr(obj, "id")));
     gtk_window_set_modal(GTK_WINDOW(dlg), TRUE);
     gtk_widget_show(dlg);

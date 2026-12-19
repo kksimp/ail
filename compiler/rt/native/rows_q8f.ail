@@ -48,6 +48,9 @@ fn rq8x_def(kind int, blk int)
     if kind == 13 or kind == 14
         rq41_def(kind, blk)
         return
+    if kind == 11
+        rqt2_def(blk)
+        return
     w := load64(blk)
     nb := load64(blk + 8)
     x := load64(blk + 24)
@@ -84,6 +87,75 @@ fn rq8x_def(kind int, blk int)
                 at := 8 * (b * tw + l)
                 acc = acc + d * (loadf(sx + at) * v.to_float() + loadf(cx + at))
             storef(out + 8 * (r * tw + l), acc)
+
+## `vec_rq80`, `vec_rq84`, `vec_rq85` and `vec_rq8n` for `rows_q8_0_s` and its kin (type.bytes.98, `rows_q8f` with the
+## kind plus 64): `sx` and `cx` singles (`4 * tw` bytes a block, made by `rows_q8f`), `acc = fma(d, fma(sx, v, cx), acc)`
+## each rounded once to a single (`fma32`, att32.ail), `d` the block's half or its scale (`blk[72]`) as a single. Assembled
+## on x86-64 (compiler/x64/kernels_rq80.ail with kernels_rq80f.ail).
+fn rq8x_def_s(kind int, blk int)
+    w := load64(blk)
+    nb := load64(blk + 8)
+    x := load64(blk + 24)
+    sx := load64(blk + 32)
+    cx := load64(blk + 40)
+    out := load64(blk + 48)
+    tw := load64(blk + 56)
+    rb := load64(blk + 64)
+    sc := load64(blk + 72)
+    for r in 0..load64(blk + 16)
+        rp := w + rb * r
+        for l in 0..tw
+            mut acc := 0.0
+            for b in 0..nb
+                mut v := 0
+                for i in 0..32
+                    v = v + rows_qs_w(kind, rp, b, i) * bmq_x(x, tw, l, 32 * b + i)
+                mut d := rows_f16(rp + bq_stride(kind) * b)
+                if sc != 0
+                    d = loadf(sc + load64(blk + 80) * r + 8 * b)
+                at := 4 * (b * tw + l)
+                acc = fma32(
+                    f32_round(d),
+                    fma32(loadf32(sx + at), v.to_float(), loadf32(cx + at)),
+                    acc,
+                )
+            storef(out + 8 * (r * tw + l), acc)
+
+fn vec_rq80f(blk int)
+    rq8x_def_s(1, blk)
+
+fn vec_rq84f(blk int)
+    rq8x_def_s(0, blk)
+
+fn vec_rq85f(blk int)
+    rq8x_def_s(7, blk)
+
+fn vec_rq8nf(blk int)
+    rq8x_def_s(9, blk)
+
+fn vec_rq80f_dz(blk int)
+    vec_rq80f(blk)
+
+fn vec_rq84f_dz(blk int)
+    vec_rq84f(blk)
+
+fn vec_rq85f_dz(blk int)
+    vec_rq85f(blk)
+
+fn vec_rq8nf_dz(blk int)
+    vec_rq8nf(blk)
+
+fn vec_rq80fa(blk int)
+    vec_rq80f(blk)
+
+fn vec_rq84fa(blk int)
+    vec_rq84f(blk)
+
+fn vec_rq85fa(blk int)
+    vec_rq85f(blk)
+
+fn vec_rq8nfa(blk int)
+    vec_rq8nf(blk)
 
 ## `vec_rq80` with AVX512-VNNI (x86-64; the kernel is `vec_rq80`'s with EVEX encodings).
 fn vec_rq80_dz(blk int)
@@ -181,6 +253,41 @@ fn rq80_call(kind int, blk int)
             vec_rq51_dz(blk)
         else
             vec_rq51(blk)
+    elif kind == 11
+        if a2
+            vec_rqt2a(blk)
+        elif z
+            vec_rqt2_dz(blk)
+        else
+            vec_rqt2(blk)
+    elif kind == 65
+        if a2
+            vec_rq80fa(blk)
+        elif z
+            vec_rq80f_dz(blk)
+        else
+            vec_rq80f(blk)
+    elif kind == 64
+        if a2
+            vec_rq84fa(blk)
+        elif z
+            vec_rq84f_dz(blk)
+        else
+            vec_rq84f(blk)
+    elif kind == 71
+        if a2
+            vec_rq85fa(blk)
+        elif z
+            vec_rq85f_dz(blk)
+        else
+            vec_rq85f(blk)
+    elif kind == 73
+        if a2
+            vec_rq8nfa(blk)
+        elif z
+            vec_rq8nf_dz(blk)
+        else
+            vec_rq8nf(blk)
     elif a2
         vec_rq80a(blk)
     elif z
@@ -195,10 +302,10 @@ fn rq80_ok(tw int) bool
 
 ## The bytes of `rows_q8f`'s scratch.
 fn rq80_need(nb int, tw int) int
-    96 + 16 * tw * nb + rq80_nsb(tw) * nb + 8 * tw * RQ80_ROWS
+    96 + 24 * tw * nb + rq80_nsb(tw) * nb + 8 * tw * RQ80_ROWS
 
 ## `k` tokens of one plane in `tw` lanes (4 to 16) by `vec_rq80` (`kind` 1; 0 `vec_rq84`, 7 `vec_rq85`, 9 `vec_rq8n`, 10
-## `vec_rq8x`, 12 `vec_rq8xk`, 13 `vec_rq41`, 14 `vec_rq51`), the activations at `xa`: `rows` rows of blocks from `wp` (`rb` bytes a row), their scales `sc` (0: the halves; else `nb` doubles a row, `scb` bytes apart), `sx` and `cx` (lists' data, `k` a
+## `vec_rq8x`, 11 `vec_rqt2`, 12 `vec_rq8xk`, 13 `vec_rq41`, 14 `vec_rq51`), the activations at `xa`: `rows` rows of blocks from `wp` (`rb` bytes a row), their scales `sc` (0: the halves; else `nb` doubles a row, `scb` bytes apart), `sx` and `cx` (lists' data, `k` a
 ## block, padded to `tw` here), `rows * k` floats at the end of `ys` (room made by the caller), the token the faster index.
 ## `blk` is a scratch of `rq80_need(nb, tw)` bytes.
 fn rows_q8f(
@@ -231,12 +338,22 @@ fn rows_q8f(
     store64(blk + 80, scb)
     store64(blk + 88, blk + nso)
     if not direct
-        # Kind 12 has one `sx` a super-block of eight blocks and no `cx` (`cx` is given as `sx`).
-        ng := if kind == 12 then nb / 8 else nb
+        # Kinds 11 and 12 have one `sx` a super-block of eight blocks (kind 12 no `cx`: `cx` is given as `sx`).
+        ng := if kind == 11 or kind == 12 then nb / 8 else nb
         rows_pad(sx, blk + sxo, ng, k, tw)
         rows_pad(cx, blk + cxo, ng, k, tw)
         store64(blk + 32, blk + sxo)
         store64(blk + 40, blk + cxo)
+    if kind >= 64
+        # `vec_rq80f`'s `sx` and `cx` as singles (rounded to nearest) after the doubles out.
+        fo := oo + 8 * tw * RQ80_ROWS
+        sp := load64(blk + 32)
+        cp := load64(blk + 40)
+        for i in 0..nb * tw
+            storef32(blk + fo + 4 * i, loadf(sp + 8 * i))
+            storef32(blk + fo + 4 * (nb * tw + i), loadf(cp + 8 * i))
+        store64(blk + 32, blk + fo)
+        store64(blk + 40, blk + fo + 4 * nb * tw)
     yq := list_addr(ys)
     mut a := 0
     while a < rows

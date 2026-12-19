@@ -25,6 +25,11 @@ fn rows_q6sb_check(wn int, xt str, sx List[float], nb int, r0 int, r1 int) int
     k := sn / nb
     if (r1 - r0) * k > 134217728
         return 6
+    if k > 16
+        # Runs of 16 (rows_q6ksbr.ail).
+        if k > 1048576
+            return 5
+        return if q4kr_bytes_ok(n, xk, k) then 0 else 3
     if k == 1 and n == xk
         return 0
     if n != 4 * xk and n != 8 * xk and n != 16 * xk
@@ -42,11 +47,16 @@ fn rows_q6sb(ys List[float], w str, wo int, xt str, sx List[float], nb int, span
     rows_room(ys, rows * k)
     if rows == 0
         return
+    if k > 16
+        rows_q6sbr(ys, w, wo, xt, sx, nb, k, r0, r1)
+        return
     wp := str_addr(w) + 16 + wo
     if load64(str_addr(xt)) == 256 * nb
         rows_q6sb_one(ys, wp, xt, sx, nb, r0, r1)
         return
     tw := load64(str_addr(xt)) / (256 * nb)
+    if rows_q6sb_few(ys, wp, xt, load64(list_addr(sx) + 16), nb, k, tw, r0, r1)
+        return
     rows_q6sb_lanes(ys, wp, xt, load64(list_addr(sx) + 16), nb, k, tw, r0, r1)
 
 ## True where the x86-64 kernels of this file run: x86-64 and not `AIL_ROWS4=0`.
@@ -60,8 +70,9 @@ fn rows_q6sb_one(ys List[float], wp int, xt str, sx List[float], nb int, r0 int,
     rows := r1 - r0
     rb := 210 * nb
     yq := list_addr(ys)
-    blk := alloc_raw(64, KIND_ATOMIC)
+    blk := alloc_raw(72, KIND_ATOMIC)
     store64(blk, wp + r0 * rb)
+    store64(blk + 64, if pf_nta() then 1 else 0)
     store64(blk + 8, str_addr(xt) + 16)
     store64(blk + 24, nb)
     store64(blk + 32, load64(list_addr(sx) + 16))

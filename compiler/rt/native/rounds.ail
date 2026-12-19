@@ -1,0 +1,29 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `task.whole_rounds(n)` (conc.par.29): a task count the pool runs in whole rounds. Names here start
+## with `rounds_`.
+
+## The count nearest `n` (the larger first at each distance) whose loop `conc.par.17` splits on all
+## `task.threads()` workers into chunks of one size, as many as a multiple of the workers; `n` itself
+## when it is below 2, no more than the workers, or the pool has one thread.
+fn task_whole_rounds(n int) int
+    th := task_threads()
+    if th < 2 or n <= th
+        return n
+    mut d := 0
+    while d < n
+        if rounds_whole(n + d, th)
+            return n + d
+        if rounds_whole(n - d, th)
+            return n - d
+        d += 1
+    n
+
+## Whether `n` iterations make chunks of one size (at most `4 * th` of them, the size rounded up, as
+## `par_start_in` cuts them) in a multiple of `th`.
+fn rounds_whole(n int, th int) bool
+    c0 := if n < 4 * th then n else 4 * th
+    size := (n + c0 - 1) / c0
+    c := (n + size - 1) / size
+    c * size == n and c % th == 0

@@ -189,6 +189,9 @@ class PicOp : Op { public double X, Y, W, H; public string Src; }
 class BitmapOp : Op { public double X, Y, W, H; public string Id; }
 class ClipOp : Op { public double X, Y, W, H; public double[] Radii; } // Radii: tl, tr, br, bl (std.app.37), or null
 class UnclipOp : Op { }
+class CursorOp : Op { public double X, Y, W, H; public string Shape; } // std.app.41
+class TipOp : Op { public double X, Y, W, H; public string Text; } // std.app.42
+class CaretOp : Op { public double X, Y, H; } // std.app.44
 
 class Node
 {
@@ -291,6 +294,9 @@ class Node
                 }
                 return new ClipOp { X = X, Y = Y, W = W, H = H, Radii = radii };
             case "Unclip": return new UnclipOp();
+            case "Cursor": return new CursorOp { X = X, Y = Y, W = W, H = H, Shape = Json.Text(Json.Get(d, "shape")) };
+            case "Caret": return new CaretOp { X = X, Y = Y, H = Json.Num(Json.Get(d, "h")) };
+            case "Tip": return new TipOp { X = X, Y = Y, W = W, H = H, Text = Json.Text(Json.Get(d, "text")) };
         }
         return null;
     }
@@ -1190,9 +1196,62 @@ class CanvasView : Control
         Outbox.Send("move", "id", CanvasId, "x", p.X / Dpi.Scale, "y", p.Y / Dpi.Scale);
     }
 
+    // std.app.41-42 (ADR 1629): the pointer's shape and the tooltip of the last Cursor and Tip ops under it.
+    ToolTip tips;
+    string tipShown;
+
+    void UpdatePointer(Point p)
+    {
+        double x = p.X / Dpi.Scale, y = p.Y / Dpi.Scale;
+        string shape = "default", tip = null;
+        foreach (Op op in Ops)
+        {
+            var c = op as CursorOp;
+            if (c != null && x >= c.X && x < c.X + c.W && y >= c.Y && y < c.Y + c.H) shape = c.Shape;
+            var t = op as TipOp;
+            if (t != null && x >= t.X && x < t.X + t.W && y >= t.Y && y < t.Y + t.H) tip = t.Text;
+        }
+        Cursor want = CursorFor(shape);
+        if (Cursor != want) Cursor = want;
+        if (tip != tipShown)
+        {
+            if (tips == null) tips = new ToolTip();
+            tips.SetToolTip(this, tip ?? "");
+            tipShown = tip;
+        }
+    }
+
+    /// After a new view: the shape and tooltip under a pointer that has not moved.
+    public void RecheckPointer()
+    {
+        Point p = PointToClient(Control.MousePosition);
+        if (ClientRectangle.Contains(p)) UpdatePointer(p);
+    }
+
+    /// The WinForms cursor nearest a CSS `cursor` name; the arrow for one it does not have.
+    static Cursor CursorFor(string shape)
+    {
+        switch (shape)
+        {
+            case "text": return Cursors.IBeam;
+            case "pointer": case "grab": case "grabbing": return Cursors.Hand;
+            case "crosshair": return Cursors.Cross;
+            case "move": return Cursors.SizeAll;
+            case "not-allowed": return Cursors.No;
+            case "col-resize": return Cursors.VSplit;
+            case "row-resize": return Cursors.HSplit;
+            case "ew-resize": return Cursors.SizeWE;
+            case "ns-resize": return Cursors.SizeNS;
+            case "help": return Cursors.Help;
+            case "wait": return Cursors.WaitCursor;
+            default: return Cursors.Default;
+        }
+    }
+
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        UpdatePointer(e.Location);
         if (e.Button == MouseButtons.None && !Dpi.Hover) return;
         if ((DateTime.Now - lastMove).TotalMilliseconds >= 16) { SendMove(e.Location); return; }
         pending = e.Location;
@@ -1297,12 +1356,49 @@ class CanvasView : Control
         Outbox.Send("key", ModArgs("id", CanvasId, "text", name, "repeat", lastRepeat, "code", lastCode));
     }
 
+    /// The first half of a surrogate pair (an emoji from Win+. or an input method), until the second comes.
+    char highHalf;
+
     protected override void OnKeyPress(KeyPressEventArgs e)
     {
         base.OnKeyPress(e);
         if (e.KeyChar < ' ' || e.KeyChar == 0x7f) return;
         e.Handled = true;
-        Outbox.Send("key", ModArgs("id", CanvasId, "text", e.KeyChar.ToString(), "repeat", lastRepeat, "code", lastCode));
+        if (char.IsHighSurrogate(e.KeyChar)) { highHalf = e.KeyChar; return; }
+        string text = e.KeyChar.ToString();
+        if (char.IsLowSurrogate(e.KeyChar))
+        {
+            if (highHalf == 0) return;
+            text = new string(new[] { highHalf, e.KeyChar });
+        }
+        highHalf = (char)0;
+        Outbox.Send("key", ModArgs("id", CanvasId, "text", text, "repeat", lastRepeat, "code", lastCode));
+    }
+
+    // std.app.44 (ADR 1631): the input method's composition window opens at the canvas's Caret op. Windows
+    // input methods draw the composition themselves and commit through WM_CHAR, so no `compose` is sent.
+    [DllImport("imm32.dll")] static extern IntPtr ImmGetContext(IntPtr hWnd);
+    [DllImport("imm32.dll")] static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hIMC);
+    [DllImport("imm32.dll")] static extern bool ImmSetCompositionWindow(IntPtr hIMC, ref CompositionForm form);
+    [StructLayout(LayoutKind.Sequential)]
+    struct CompositionForm { public int Style; public int X, Y; public int Left, Top, Right, Bottom; }
+
+    public void PlaceIme()
+    {
+        CaretOp c = null;
+        foreach (Op op in Ops) { var k = op as CaretOp; if (k != null) c = k; }
+        if (c == null || !IsHandleCreated || !Focused) return;
+        IntPtr imc = ImmGetContext(Handle);
+        if (imc == IntPtr.Zero) return;
+        var f = new CompositionForm { Style = 2 /* CFS_POINT */, X = (int)(c.X * Dpi.Scale), Y = (int)(c.Y * Dpi.Scale) };
+        ImmSetCompositionWindow(imc, ref f);
+        ImmReleaseContext(Handle, imc);
+    }
+
+    protected override void OnGotFocus(EventArgs e)
+    {
+        base.OnGotFocus(e);
+        PlaceIme();
     }
 }
 
@@ -1985,18 +2081,37 @@ class HostForm : Form
 
     /// std.app.18: the app's menu at (x, y) of canvas `id`, answered with a `popup` event whose `text` is
     /// the chosen label, empty if dismissed (or if the canvas does not exist).
-    public void ShowPopup(string id, double x, double y, List<object> items)
+    public void ShowPopup(string id, double x, double y, List<object> items, List<object> entries)
     {
         CanvasView v = CanvasById(id);
         if (v == null) { Outbox.Send("popup", "id", id, "text", ""); return; }
         var menu = new ContextMenuStrip { Font = Font, BackColor = look.FieldBg, ForeColor = look.Fg };
         string chosen = "";
-        foreach (object o in items)
+        if (entries.Count == 0)
         {
-            string label = o as string ?? "";
-            var mi = new ToolStripMenuItem(label);
-            mi.Click += delegate { chosen = label; };
-            menu.Items.Add(mi);
+            foreach (object o in items)
+            {
+                string label = o as string ?? "";
+                var mi = new ToolStripMenuItem(label);
+                mi.Click += delegate { chosen = label; };
+                menu.Items.Add(mi);
+            }
+        }
+        // std.app.18: entries with separators, headings, check marks and disabled items; the answer is the id.
+        foreach (object e in entries)
+        {
+            string kind = Json.Text(Json.Get(e, "kind")), label = Json.Text(Json.Get(e, "label"));
+            if (kind == "separator") { menu.Items.Add(new ToolStripSeparator()); continue; }
+            if (kind == "heading")
+            {
+                menu.Items.Add(new ToolStripMenuItem(label) { Enabled = false, Font = new Font(Font, FontStyle.Bold) });
+                continue;
+            }
+            string eid = Json.Text(Json.Get(e, "id"));
+            object en = Json.Get(e, "enabled");
+            var item = new ToolStripMenuItem(label) { Checked = Json.Flag(Json.Get(e, "checked")), Enabled = en == null || Json.Flag(en) };
+            item.Click += delegate { chosen = eid; };
+            menu.Items.Add(item);
         }
         // `Closed` can come before the item's click; answer once both have run.
         menu.Closed += delegate
@@ -2007,7 +2122,7 @@ class HostForm : Form
     }
 
     /// std.app.22: a native chooser for a folder or a file, answered with `picked` (`text` empty if cancelled).
-    public void ShowPick(string id, string prompt, bool folders, string start)
+    public void ShowPick(string id, string prompt, bool folders, string start, string[] types)
     {
         string path = "";
         try
@@ -2027,6 +2142,12 @@ class HostForm : Form
                 {
                     d.Title = prompt;
                     if (start.Length > 0 && Directory.Exists(start)) d.InitialDirectory = start;
+                    // `types` (ADR 1625): only files with these extensions.
+                    if (types.Length > 0)
+                    {
+                        string pat = string.Join(";", Array.ConvertAll(types, t => "*." + t));
+                        d.Filter = pat + "|" + pat;
+                    }
                     if (d.ShowDialog(this) == DialogResult.OK) path = d.FileName;
                 }
             }
@@ -2088,6 +2209,8 @@ class HostForm : Form
                 var cv = (CanvasView)leaves[idx++];
                 cv.Ops = n.Ops;
                 cv.Invalidate();
+                cv.RecheckPointer();
+                cv.PlaceIme();
                 break;
             case "Spacer": break;
             default: foreach (Node k in n.Kids) Apply(k, ref idx); break;
@@ -2294,7 +2417,11 @@ static class Program
                 {
                     string pid = Json.Text(Json.Get(obj, "id")), prompt = Json.Text(Json.Get(obj, "prompt")), pstart = Json.Text(Json.Get(obj, "start"));
                     bool folders = Json.Flag(Json.Get(obj, "folders"));
-                    form.BeginInvoke((Action)delegate { form.ShowPick(pid, prompt, folders, pstart); });
+                    var ptypes = new List<string>();
+                    var tarr = Json.Get(obj, "types") as List<object>;
+                    if (tarr != null) foreach (object t in tarr) { string s = Json.Text(t); if (s.Length > 0) ptypes.Add(s); }
+                    string[] pt = ptypes.ToArray();
+                    form.BeginInvoke((Action)delegate { form.ShowPick(pid, prompt, folders, pstart, pt); });
                     continue;
                 }
                 if (kind == "popup")
@@ -2302,7 +2429,8 @@ static class Program
                     string uid = Json.Text(Json.Get(obj, "id"));
                     double ux = Json.Num(Json.Get(obj, "x")), uy = Json.Num(Json.Get(obj, "y"));
                     List<object> items = Json.Get(obj, "items") as List<object> ?? new List<object>();
-                    form.BeginInvoke((Action)delegate { form.ShowPopup(uid, ux, uy, items); });
+                    List<object> entries = Json.Get(obj, "entries") as List<object> ?? new List<object>();
+                    form.BeginInvoke((Action)delegate { form.ShowPopup(uid, ux, uy, items, entries); });
                     continue;
                 }
                 if (kind == "surface")

@@ -51,6 +51,9 @@ NET_OPOS := 136
 # `NET_FLAGS` bits.
 NET_EOF := 1
 NET_SHUT := 2
+# The last read on a plain socket filled less than the room it had, so the kernel's receive
+# buffer was empty then: the next fill waits for readiness before it reads (`net_fill`).
+NET_DRAINED := 512
 
 # `NET_KIND`: 0 a connection, 1 a listener, 2 a UDP socket (`NET_UDP`, net_udp.ail).
 NET_CONN := 0
@@ -306,6 +309,18 @@ fn net_wait(fd int, events int, ms int) int
         if r2 != 0
             return r2
     0
+
+## `net_wait` right after a read or write on `fd` said `EAGAIN`, by a caller that tries it
+## again whenever this says ready: a parked task skips the look before it parks and the one
+## after its readiness set reports `fd` (`PARK_UNREADY`, `PARK_TRUST`), two system calls
+## per wait.
+fn net_wait_again(fd int, events int, ms int) int
+    if det_on() or ms == 0 or load64(global(MULTI)) == 0 or worker_index() < 0
+        return net_wait(fd, events, ms)
+    pr := park_wait_one(fd, events, ms, PARK_UNREADY.bit_or(PARK_TRUST))
+    if pr != PARK_NO
+        return pr
+    net_poll_blocked(fd, events, ms)
 
 ## `net_poll` on a pool worker (native.task.2): a worker asleep in `poll` stops
 ## counting as running, so a task queued meanwhile gets a thread even when
@@ -973,16 +988,32 @@ fn net_room(o int)
 
 ## Read once into the buffer: at least a byte, or the end of the stream
 ## (the `NET_EOF` flag). 0, or a negative `errno` (-110 for a timeout).
+##
+## A read that came back short emptied the socket, so the next fill would most often only
+## hear `EAGAIN`: it waits first instead (`NET_DRAINED`), one system call less for each
+## request on a kept-alive connection. The wait reports at once if bytes came meanwhile.
 fn net_fill(o int) int
     net_room(o)
     fd := load64(o + NET_FD)
+    flags := load64(o + NET_FLAGS)
+    mut drained := flags.bit_and(NET_DRAINED) != 0
+    if drained
+        store64(o + NET_FLAGS, flags.bit_and(-1 - NET_DRAINED))
     while true
         len := load64(o + NET_LEN)
         dst := load64(o + NET_BUF) + len
         room := load64(o + NET_CAP) - len
-        r := if load64(o + NET_TLS) != 0 then tc_read(o, dst, room) else net_sys_recv(fd, dst, room)
+        tls := load64(o + NET_TLS) != 0
+        r := if drained then -11 else if tls then tc_read(o, dst, room) else net_sys_recv(
+            fd,
+            dst,
+            room,
+        )
+        drained = false
         if r > 0
             store64(o + NET_LEN, len + r)
+            if r < room and not tls
+                store64(o + NET_FLAGS, load64(o + NET_FLAGS).bit_or(NET_DRAINED))
             return 0
         if r == 0
             store64(o + NET_FLAGS, load64(o + NET_FLAGS).bit_or(NET_EOF))
@@ -991,7 +1022,7 @@ fn net_fill(o int) int
             continue
         if r != -11 and r != -35
             return r
-        w := net_wait(fd, 1, net_budget(o))
+        w := net_wait_again(fd, 1, net_budget(o))
         if load64(o + NET_FD) != fd
             return -9
         if w == 0
@@ -1235,7 +1266,7 @@ fn net_write(h int, text str, at str)
         if r != -11 and r != -35 and r != 0
             net_io_fail(o, r, at)
             return
-        w := net_wait(fd, 4, load64(o + NET_TIMEOUT))
+        w := net_wait_again(fd, 4, load64(o + NET_TIMEOUT))
         if load64(o + NET_FD) != fd
             net_io_fail(o, -9, at)
             return

@@ -17,6 +17,11 @@ pub struct ParScan
     pub other Set[str]
     ## Names whose value a method call or `mut` argument may change.
     pub mutated Set[str]
+    ## Of those, the lists changed only by `mut` arguments `r[i]` with one
+    ## index name `i` each (`at_mut[r]` is `i`), which a chunk writes in
+    ## place as it does `r[i] = e` (conc.par.3); `mut_whole` the others.
+    pub at_mut Map[str, str]
+    pub mut_whole Set[str]
     ## Operations one iteration costs: nested loops count 16 times, a `/` or
     ## `%` 16, or 4 and 6 by an integer literal (conc.par.14, ADR 1157).
     pub work int
@@ -50,6 +55,8 @@ pub fn new_scan() ParScan
         adds: {},
         other: Set[str](),
         mutated: Set[str](),
+        at_mut: {},
+        mut_whole: Set[str](),
         work: 0,
         mult: 1,
         looped: false,
@@ -161,6 +168,18 @@ fn root_name(e Expr) str?
         Name(n, _) => n
         Index(r, _, _) => root_name(r)
         _ => none
+
+## `i` where `e` is `r[i]` for names `r` and `i`, else "".
+fn elem_index(e Expr) str
+    match e
+        Index(r, i, _) =>
+            match r
+                Name(_, _) =>
+                    match i
+                        Name(n, _) => n
+                        _ => ""
+                _ => ""
+        _ => ""
 
 ## The variable a place with a field in its path (`p.x`, `ps[i].xs`) belongs to.
 fn field_root(e Expr) str?
@@ -348,6 +367,7 @@ fn scan_expr(mut sc ParScan, e Expr)
                 sc.calls = true
                 if r := root_name(recv)
                     sc.mutated.add(r)
+                    sc.mut_whole.add(r)
                 elif fr := field_root(recv)
                     # A method that may change a field of `p` changes `p`.
                     if fr == "self"
@@ -455,6 +475,12 @@ fn scan_args(mut sc ParScan, args List[Arg])
         if a.mutable
             if r := root_name(a.value)
                 sc.mutated.add(r)
+                i := elem_index(a.value)
+                prev := sc.at_mut.get(r) else i
+                if i == "" or prev != i
+                    sc.mut_whole.add(r)
+                else
+                    sc.at_mut[r] = i
             else
                 fr := field_root(a.value) else
                     refuse(mut sc, "a `mut` argument that is not a named place")

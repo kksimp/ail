@@ -1,0 +1,59 @@
+## A task taken off the run queue keeps no hold on the tasks queued after it
+## (mem.gc.1). Each waiter below is queued just before a batch of work tasks
+## and then parks on a channel. Its old queue link kept the first task of the
+## batch, that task the next, and so on: every finished task of the batch and
+## its arguments stayed alive while the waiter did. The live bytes after the
+## batches stay near those before them.
+use std.gc
+
+fn waiter(ch Channel[int]) int
+    ch.recv() else 0
+
+## Enough work that the tasks queue up behind the ones running.
+fn work(payload List[int], out Atomic[int])
+    mut sum := 0
+    for _ in 0..20
+        for x in payload
+            sum += x % 7
+    _ := out.add(payload.len() + sum - sum)
+
+## A batch of work tasks; their group goes when this returns.
+fn batch(b int, out Atomic[int]) !
+    g := TaskGroup()
+    for i in 0..1000
+        mut payload := List[int]()
+        for j in 0..256
+            payload.push(b * 1000 + i + j)
+        g.add(spawn work(payload, out))
+    g.wait_all()?
+
+## Live bytes after eight more collections: allocate garbage until they run.
+fn settle() int
+    start := gc.stats().get("collections") else 0
+    mut keep := List[str]()
+    mut n := 0
+    while (gc.stats().get("collections") else 0) < start + 8
+        keep.push("junk {n}")
+        n += 1
+        if keep.len() == 1000
+            keep = List[str]()
+    gc.stats().get("live_bytes") else 0
+
+fn main() !
+    ch := Channel[int](1)
+    out := Atomic(0)
+    before := settle()
+    waiters := TaskGroup[int]()
+    for b in 0..20
+        waiters.add(spawn waiter(ch))
+        batch(b, out)?
+    after := settle()
+    for _ in 0..20
+        ch.send(1)
+    _ := waiters.wait_all()?
+    print(out.load())
+    grew := after - before
+    if grew < 8 * 1048576
+        print("live bytes stay flat")
+    else
+        print("live bytes grew by {grew / 1048576} MB")

@@ -1,0 +1,197 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `ys.rows_q8_0_s(w, xt, sx, cx, nb, r0, r1)` and `rows_q4_0_s`, `rows_q5_0_s`, `rows_mxfp4_s`, `rows_iq4_nl_s`
+## (type.bytes.98): `rows_q8_0` (type.bytes.33) and its kin (type.bytes.61, type.bytes.69) for one plane with the fold in
+## singles. `v` is the same exact sum of a block's 32 weights against its activations; each row and token then adds its
+## blocks in order as `acc = fma(d, fma(sx, v, cx), acc)`, every `fma` rounded once to a single, `d` the block's scale
+## (`rows_q_scale`: a half, or MXFP4's `2^(e - 128)`, a single exactly) and `sx`, `cx` the given floats rounded to
+## singles, `acc` from 0 and given back as a float (exact). One token runs four rows at a time in `rt.vec_rows4q8_1s`,
+## `_q4s`, `_q5s`, `_nls` and `_mxs` (`a` with AVX2 only: compiler/x64/kernels_rows4q8.ail), 2 to 16 tokens in
+## `rt.vec_rq80f`, `_rq84f`, `_rq85f` and `_rq8nf` (compiler/x64/kernels_rq80.ail, `rows_q8f` with the kind plus 64; MXFP4
+## rewritten as Q8_0 blocks with their scales, as `rows_qx_lanes` does); `rows_qs_def` is their definition and runs where
+## they are not assembled.
+
+## Rows `r0..r1` of `w` (from byte `wo`, `nb` blocks a row) of `kind` (1 Q8_0, 0 Q4_0, 7 Q5_0, 8 MXFP4, 9 IQ4_NL) against
+## `k` tokens of one plane in `tw` lanes of `xt`; `ys` has room for `(r1 - r0) * k` more (`rows_q` made it).
+fn rows_qs(
+    kind int,
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+    k int,
+    tw int,
+)
+    rows := r1 - r0
+    rb := bq_stride(kind) * nb
+    yq := list_addr(ys)
+    y := load64(yq + 16) + 8 * load64(yq)
+    wa := str_addr(w) + 16 + wo + r0 * rb
+    x := str_addr(xt) + 16
+    sd := load64(list_addr(sx) + 16)
+    cd := load64(list_addr(cx) + 16)
+    if k == 1 and tw == 1 and rows >= 4 and rows4q8_ok()
+        mut blk := rows_scratch(128)
+        if blk == 0
+            blk = alloc_raw(128, KIND_ATOMIC)
+        quads := rows / 4
+        rows_qs4(kind, blk, wa, x, nb, sd, cd, y, rb, quads)
+        if 4 * quads < rows
+            # The last one to three rows by one more pass over the last four: the rows it computes again get the same bits.
+            rows_qs4(kind, blk, wa + (rows - 4) * rb, x, nb, sd, cd, y + 8 * (rows - 4), rb, 1)
+        store64(yq, load64(yq) + rows)
+        return
+    if k >= 2 and rq80_ok(tw)
+        base := rq80_need(nb, tw)
+        if kind == 8
+            # MXFP4: chunks of rows rewritten as Q8_0 blocks with their scales (`vec_qx8`), then `vec_rq80f` with them.
+            need := base + 42 * nb * RQ80_ROWS
+            mut fb := rows_scratch(need)
+            if fb == 0
+                fb = alloc_raw(need, KIND_ATOMIC)
+            q := fb + base
+            scs := q + 34 * nb * RQ80_ROWS
+            mut a := 0
+            while a < rows
+                b := rows.min(a + RQ80_ROWS)
+                for i in 0..b - a
+                    vec_qx8(8, wa + (a + i) * rb, q + 34 * nb * i, nb, scs + 8 * nb * i)
+                rows_q8f(65, ys, q, 34 * nb, scs, 8 * nb, x, sd, cd, nb, k, tw, b - a, fb)
+                a = b
+            return
+        mut fb := rows_scratch(base)
+        if fb == 0
+            fb = alloc_raw(base, KIND_ATOMIC)
+        rows_q8f(64 + kind, ys, wa, rb, 0, 0, x, sd, cd, nb, k, tw, rows, fb)
+        return
+    rows_qs_def(kind, wa, rb, x, sd, cd, nb, k, tw, rows, y)
+    store64(yq, load64(yq) + rows * k)
+
+## `quads` groups of four rows from `wa` by the one-token kernel of `kind` (the words of `blk` as `rows_q8_one`'s).
+fn rows_qs4(kind int, blk int, wa int, x int, nb int, sd int, cd int, y int, rb int, quads int)
+    store64(blk, wa)
+    store64(blk + 8, x)
+    store64(blk + 16, quads)
+    store64(blk + 24, nb)
+    store64(blk + 32, sd)
+    store64(blk + 40, y)
+    store64(blk + 56, rb)
+    store64(blk + 72, cd)
+    a2 := rows4_a2()
+    if kind == 1
+        if a2
+            vec_rows4q8_1sa(blk)
+        else
+            vec_rows4q8_1s(blk)
+    elif kind == 0
+        if a2
+            vec_rows4q8_q4sa(blk)
+        else
+            vec_rows4q8_q4s(blk)
+    elif kind == 7
+        if a2
+            vec_rows4q8_q5sa(blk)
+        else
+            vec_rows4q8_q5s(blk)
+    elif kind == 8
+        if a2
+            vec_rows4q8_mxsa(blk)
+        else
+            vec_rows4q8_mxs(blk)
+    elif a2
+        vec_rows4q8_nlsa(blk)
+    else
+        vec_rows4q8_nls(blk)
+
+## The one-token kernels (these bodies are their definition): `blk[16]` groups of four rows.
+fn vec_rows4q8_1s(blk int)
+    rows4qs_def(1, blk)
+
+fn vec_rows4q8_1sa(blk int)
+    rows4qs_def(1, blk)
+
+fn vec_rows4q8_q4s(blk int)
+    rows4qs_def(0, blk)
+
+fn vec_rows4q8_q4sa(blk int)
+    rows4qs_def(0, blk)
+
+fn vec_rows4q8_q5s(blk int)
+    rows4qs_def(7, blk)
+
+fn vec_rows4q8_q5sa(blk int)
+    rows4qs_def(7, blk)
+
+fn vec_rows4q8_mxs(blk int)
+    rows4qs_def(8, blk)
+
+fn vec_rows4q8_mxsa(blk int)
+    rows4qs_def(8, blk)
+
+fn vec_rows4q8_nls(blk int)
+    rows4qs_def(9, blk)
+
+fn vec_rows4q8_nlsa(blk int)
+    rows4qs_def(9, blk)
+
+fn rows4qs_def(kind int, blk int)
+    rows_qs_def(
+        kind,
+        load64(blk),
+        load64(blk + 56),
+        load64(blk + 8),
+        load64(blk + 32),
+        load64(blk + 72),
+        load64(blk + 24),
+        1,
+        1,
+        4 * load64(blk + 16),
+        load64(blk + 40),
+    )
+
+## Weight `i` of block `b` of the row at `rp` of `kind` (1, 0, 7, 8 or 9).
+fn rows_qs_w(kind int, rp int, b int, i int) int
+    st := bq_stride(kind)
+    if kind == 1
+        return rows_q8_i8(load8(rp + 34 * b + 2 + i))
+    if kind == 0
+        return ((load8(rp + st * b + 2 + i % 16) >> (4 * (i / 16))) & 15) - 8
+    if kind == 9
+        return bq_iq4_w(9, rp, b, i)
+    bq_moe_w(kind, rp + st * b, i)
+
+## The definition: `rows` rows of `nb` blocks of `kind` from `w` (`rb` bytes a row) against `k` tokens in `tw` lanes at `x`
+## (`bmq_x`), `sx` and `cx` doubles at `sd` and `cd` (`k` a block, token the faster index), out at `y` (`row * k + token`).
+fn rows_qs_def(
+    kind int,
+    w int,
+    rb int,
+    x int,
+    sd int,
+    cd int,
+    nb int,
+    k int,
+    tw int,
+    rows int,
+    y int,
+)
+    st := bq_stride(kind)
+    for r in 0..rows
+        rp := w + rb * r
+        for l in 0..k
+            mut acc := 0.0
+            for b in 0..nb
+                mut v := 0
+                for i in 0..32
+                    v += rows_qs_w(kind, rp, b, i) * bmq_x(x, tw, l, 32 * b + i)
+                s := f32_round(loadf(sd + 8 * (b * k + l)))
+                c := f32_round(loadf(cd + 8 * (b * k + l)))
+                d := f32_round(rows_q_scale(kind, rp, b, st))
+                acc = fma32(d, fma32(s, v.to_float(), c), acc)
+            storef(y + 8 * (r * k + l), acc)

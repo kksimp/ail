@@ -17,10 +17,10 @@ The modules built into the compiler are `compress`, `crypto`, `env`, `fs`,
 `hash`, `hw`, `io`, `mem`, `net`, `os`, `path`, `proc`, `random`, `regex`,
 `task`, `tensor`, `time`, `tz` and `ui`.
 The modules written in AIL are `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`,
-`std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`,
+`std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.bpe`, `std.cbor`, `std.cron`,
 `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`,
 `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`,
-`std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.net.http`, `std.neural`, `std.oauth2`, `std.ordcoll`,
+`std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.net.http`, `std.neural`, `std.oauth2`, `std.onnx`, `std.ordcoll`,
 `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`,
 `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`,
 `std.time.date`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`,
@@ -32,10 +32,12 @@ The full set of import paths, which the compiler's module list
 
 | Import path | Used as |
 |---|---|
-| `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.neural`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
+| `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.bpe`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.neural`, `std.oauth2`, `std.onnx`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
 | `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.jxl`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `avif`, `gif`, `jpeg`, `jxl`, `imageops`, `png`, `webp` |
-| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
+| `std.attach.serve`, `std.audio.conv`, `std.audio.device`, `std.audio.fft`, `std.audio.limiter`, `std.audio.loudness`, `std.audio.pitch`, `std.audio.resampler`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.conv`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
+| `std.media.webm`, `std.media.mp4`, `std.video.vp9`, `std.video.h264`, `std.audio.opus`, `std.audio.aac`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.jxl`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `mp4`, `vp9`, `h264`, `opus`, `aac`, `image`, `avif`, `gif`, `jpeg`, `jxl`, `imageops`, `png`, `webp` |
+| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.conv`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
 
 `use std` itself, or any `std.NAME` that is not in the index, is a
 compile-time error that lists the modules. *(ADR 0157, ADR 1126)*
@@ -48,12 +50,12 @@ its signatures.
 
 **Experimental modules.** A module first released after 0.2.0 is *experimental* in 0.3: its names, signatures
 and behaviour may change in a minor release. Each is tested like the others. The experimental modules are
-`std.barcode`, `std.base32`, `std.base58`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cloud.s3`, `std.cron`,
-`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
+`std.barcode`, `std.base32`, `std.base58`, `std.bitset`, `std.bloom`, `std.bpe`, `std.cbor`, `std.cloud.s3`, `std.cron`,
+`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.conv`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
 `std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
 `std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
 `std.net.acme`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
-`std.net.web`, `std.net.websocket`, `std.neural`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`,
+`std.net.web`, `std.net.websocket`, `std.neural`, `std.oauth2`, `std.onnx`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`,
 `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.textdiff`, `std.textwrap`,
 `std.throttle`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm` and `std.xml`. The signing,
 key exchange and authenticated encryption of `std.crypto` (`std.crypto.5` to `std.crypto.11`) and the TLS
@@ -95,12 +97,14 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 | `wasm` | WebAssembly binary modules: read, check, write | [std-wasm.md](std-wasm.md) |
 | `neural` | the Apple Neural Engine through Core ML: write a model, compile, load and run it (experimental) | [std-neural.md](std-neural.md) |
 | `protobuf` | Protocol Buffers wire format, `.proto` schemas, typed messages as `Json` | [std-protobuf.md](std-protobuf.md) |
+| `onnx` | read ONNX model files: nodes with attributes, initializers as little-endian bytes, inputs and outputs | [std-onnx.md](std-onnx.md) |
 | `stats` | mean, median, stdev, percentile, histogram | [std-stats.md](std-stats.md) |
 | `throttle` | token bucket, sliding-window limiter, paced channels | [std-throttle.md](std-throttle.md) |
 | `pick` | run the fastest of several equal forms, timed per site | [std-pick.md](std-pick.md) |
 | `sched` | the machine's compute units and a learned split of a site's rows between them (experimental) | [std-sched.md](std-sched.md) |
-| `font` | read fonts (TrueType, OpenType metrics, collections, WOFF 1): cmap, advances, kerning, names, variable axes | [std-font.md](std-font.md) |
+| `font` | read fonts (TrueType, OpenType metrics, collections, WOFF 1): cmap, advances, kerning, names, variable axes; TrueType outlines, text masks, strokes, painting on an image | [std-font.md](std-font.md) |
 | `bitset`, `bloom` | dense bit sets, Bloom filters | [std-bitset.md](std-bitset.md), [std-bloom.md](std-bloom.md) |
+| `bpe` | byte-level BPE tokenizers (GPT-2, Qwen2, Llama 3 patterns) | [std-bpe.md](std-bpe.md) |
 | `encoding` | WHATWG text encodings: decode and encode Shift_JIS, GBK, Big5, EUC-JP, EUC-KR, ISO-8859-x, windows-125x, UTF-16; streaming decoder | [std-encoding.md](std-encoding.md) |
 | `jobs` | background job queue: workers, priorities, delays, retries, recurring jobs | [std-jobs.md](std-jobs.md) |
 | `sqlite` | rows of SQLite 3 database files: tables, rowids, indexes (no SQL) | [std-sqlite.md](std-sqlite.md) |
@@ -115,8 +119,9 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 | `once` | process-wide `int` constants set once and readable inside `par` | `once.set(name, v)`, `once.get(name)` ([11](11-concurrency.md), `conc.par.25`) |
 | `gc` | a collector hint and the collector's pause counts | `gc.hint()`, `gc.stats()`, `gc.tune(goal_mb, growth)` ([06](06-memory.md), `mem.gc.8`, `mem.gc.9`) |
 | `tensor`, `mem`, `hw` | arrays of numbers, memory for C, fences | `std.tensor`, `std.mem`, [13](13-unsafe.md), [14](14-ffi.md) |
-| `ui`, `app`, `gfx`, `screen`, `audio`, `attach` | windows, apps, graphics, sound, agent control | `std.ui`, [std-app.md](std-app.md), [std-gfx.md](std-gfx.md), [std-screen.md](std-screen.md), [std-audio.md](std-audio.md), [std-attach.md](std-attach.md) |
+| `ui`, `app`, `kit`, `gfx`, `screen`, `audio`, `attach` | windows, apps, drawn widgets, graphics, sound, agent control | `std.ui`, [std-app.md](std-app.md), [std-kit.md](std-kit.md), [std-gfx.md](std-gfx.md), [std-screen.md](std-screen.md), [std-audio.md](std-audio.md), [std-attach.md](std-attach.md) |
 | `webm`, `vp9`, `opus` | media formats | [std-webm.md](std-webm.md), [std-vp9.md](std-vp9.md), [std-opus.md](std-opus.md) |
+| `h264`, `mp4`, `aac` | H.264 and AAC-LC encoding, MP4 writing | [std-h264.md](std-h264.md), [std-mp4.md](std-mp4.md), [std-aac.md](std-aac.md) |
 | `image`, `imageops`, `png` | an RGBA8 image; resize, crop, rotate, composite and draw on it; PNG decode and encode, APNG animation | [std-image.md](std-image.md), [std-imageops.md](std-imageops.md), [std-png.md](std-png.md) |
 | `jpeg` | JPEG decode (baseline, progressive) and EXIF orientation | [std-jpeg.md](std-jpeg.md) |
 | `Heap`, `Deque`, `Grid` | collections in the prelude, no `use` | `type.heap`, `type.deque` ([04](04-types.md)) |
@@ -148,8 +153,9 @@ declares a type, trait, function or constant with its name, or the file
 imports something else under it. A local with the name hides the module to
 the end of the local's block: calling a built-in module's function through it
 is a compile-time error that says so. The parts of another module that are
-not in the index (`std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`,
-`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`,
+not in the index (`std.attach.serve`, `std.audio.conv`, `std.audio.device`, `std.audio.fft`, `std.audio.limiter`,
+`std.audio.loudness`, `std.audio.pitch`, `std.audio.resampler`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`,
+`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.conv`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`,
 `std.net.acme`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`,
 `std.ui.widgets`) still need `use`. `use std.NAME` stays valid and behaves as `std.use.1`.
@@ -443,6 +449,25 @@ fn main() !
     print(w[4096])
 ```
 
+
+**std.fs.58** — *(experimental)* `prefault(view bytes, at int, n int) int` pages in the `n` bytes of `view` from
+index `at` now, before it returns, and answers how many bytes of `view` the range covers (clipped to the view as in
+`std.fs.42`; 0 for an empty range). Where `will_need` (`std.fs.42`) only asks, `prefault` waits: Linux has the kernel
+read and map every page (`madvise` with `MADV_POPULATE_READ`, Linux 5.14 and later), which reads ahead as it goes;
+where that is refused, and on macOS and Windows, one byte of each page is read in order. Pages already in the page
+cache are only mapped. A program whose first use of a large file touches it at random (a mixture model's experts)
+calls it at load so the work after it never waits on a fault; to stay within memory it passes `n` no larger than the
+memory it can spare. It never changes what the view holds; on bytes that are not a view it reads them and does
+nothing else. *(ADR 1651, provisional)*
+
+```ail norun rules=std.fs.58
+use std.fs
+
+fn main() !
+    w := fs.map("model.bin")?
+    fs.will_need(w, 0, w.len())
+    print(fs.prefault(w, 0, w.len()))         # the whole file is in memory now
+```
 **std.fs.45** — `fd_open(path str, mode int) int ! IoError` opens `path` and returns a descriptor the program
 must `fd_close`; it is the primitive under `std.file`, which a program normally uses instead. `mode` 0 opens for
 reading, 1 creates the file or empties it, 2 creates it if missing and writes in place (nothing is emptied), 3 creates
@@ -525,6 +550,23 @@ fn main() !
     fs.remove("{root}/a/f.txt")?
     fs.remove("{root}/a")?
     fs.remove(root)?
+```
+
+**std.fs.57** — `write_atomic(path str, text str) ! IoError` replaces the file's contents
+as one step: `text` goes to a new file in the same directory (`path` + `.tmp-` + 12 hex
+digits), which is then renamed over `path` (std.fs.11). A reader, or a run after a crash,
+finds the old contents or the new ones and never a part. A failure removes the new file,
+leaves `path` as it was and names `path`. It makes no missing directory (`make_dir`,
+std.fs.7) and does not flush to the disk (`sync`, std.fs.38). It needs `fs` or `fs.write`.
+*([ADR 1634](../decisions/1634-fs-write-atomic.md))*
+
+```ail rules=std.fs.57
+fn main() !
+    dir := fs.make_temp_dir("atomic")?
+    fs.write_atomic("{dir}/prefs.json", "\{\"a\":1}")?
+    print(fs.read_text("{dir}/prefs.json")?)               # {"a":1}
+    fs.remove("{dir}/prefs.json")?
+    fs.remove(dir)?
 ```
 
 **std.fs.35** — `temp_dir() str` returns the directory for temporary files: the
@@ -1791,6 +1833,46 @@ fn main() !
     l := net.listen_with("0.0.0.0:8080", net.listen_options())?
     pid := proc.start_detached(env.program(), ["--listener-fd", "{l.fd()}"], proc.options())?
     print("new server: process {pid}")
+```
+
+**std.proc.18** — `terminate(pid int) bool` asks the process `pid` to end
+(`SIGTERM`), so a program that cleans up on that signal (stops its own
+children, removes its temporary files) can. It returns whether the request
+was delivered: `false` for no such process or one this program may not
+signal. On Windows no signal asks a process without a console to end, so it
+ends at once as `kill_pid` does. The process is not waited: a `Child` is
+still waited with `wait`. Needs the `proc` and `io` capabilities. *(ADR 1632)*
+
+**std.proc.19** — `kill_pid(pid int) bool` ends the process `pid` at once
+(`SIGKILL`; `TerminateProcess` on Windows) and returns whether it was
+signalled. `kill(move c)` (`std.proc.7`) is the call for a `Child` this task
+holds; `kill_pid` is for a process known by its id, such as a child another
+task waits for. Needs the `proc` and `io` capabilities. *(ADR 1632)*
+
+**std.proc.20** — `alive(pid int) bool` is whether a process with the id
+`pid` exists (one that has exited but is not yet waited counts until it is).
+Needs the `proc` and `io` capabilities. *(ADR 1632)*
+
+**std.proc.21** — `memory(pid int) int?` is how many bytes of memory the
+process `pid` holds, or `none` when there is no such process or the system
+won't say: on Linux its resident memory plus its swap (`VmRSS` and `VmSwap`),
+on macOS its physical footprint (the figure Activity Monitor shows), on
+Windows its private bytes. A supervisor polls it to stop a tool that grows
+past a limit. Needs the `proc` and `io` capabilities. *(ADR 1632)*
+
+Under `--allow` (`eff.allow.5`) these four name no program, so only an
+unscoped `proc` permits them.
+
+```ail rules=std.proc.18,std.proc.19,std.proc.20,std.proc.21
+use std.proc
+
+fn main() !
+    mut c := proc.start("sleep", ["30"])?
+    print(proc.alive(c.pid))                 # true
+    print(proc.memory(c.pid) != none)        # true
+    print(proc.terminate(c.pid))             # true
+    print(proc.wait(move c)?)                # 143: ended by SIGTERM
+    print(proc.memory(-1) == none)           # true
 ```
 
 ## Signals: `std.os`

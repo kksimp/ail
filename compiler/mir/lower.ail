@@ -1113,6 +1113,7 @@ fn Lower.end_fn(mut self, name str, pos ast.Pos)
         self.facts.moves = []
         return
     instr_end()
+    self.settle_call_copies()
     self.flat_scan()
     mut func := elide_moves(
         Func(
@@ -1619,6 +1620,7 @@ fn Lower.lower_for(
             if shared and l.id == l0.id and not mutable and not self.fixed_place(iter)
                 list = self.copy_list(l)
                 copied = true
+                self.note_call_copy(iter, l.id, list, body)
             lo = self.konst(0, Ty.Int)
             hi = self.op("len", [list], Ty.Int)
     self.nvars += 1
@@ -2070,8 +2072,9 @@ fn Lower.lower_list(mut self, items List[ast.Expr], pos ast.Pos, want Ty?) Val?
             return self.unsupported(pos, "a list of `{elem.name()}`")
         vs.push(self.convert(Val(id: self.copy_if_place(x, v), ty: v.ty), elem, pos))
     l := self.call("rt.list_new", [n], Ty.List(elem))
-    for v in vs
-        self.push_with_room(l, v, elem)
+    if not self.flat_fill_lit(l, vs, elem)
+        for v in vs
+            self.push_with_room(l, v, elem)
     Val(id: l, ty: Ty.List(elem))
 
 fn push_fn(elem Ty) str
@@ -2394,12 +2397,17 @@ fn Lower.lower_method(
     if is_nn_name(name)
         if d := self.nn_call(recv, name, args, npos)
             return d
+    if ((name == "delta_rule" or name == "selective_scan") and args.len() == 8)
+        or (name == "wkv7" and args.len() == 9)
+        if d := self.delta_call(recv, name, args, npos)
+            return d
     if name == "fold_planes" and args.len() == 4
         if d := self.fold_call(recv, args, npos)
             return d
     if ((name == "pack_planes" or name == "pack_i8") and args.len() == 2)
         or (name == "pack_i8_rows" and args.len() == 3)
         or (name == "pack_i8_rows_block" and args.len() == 4)
+        or (name == "pack_i8_rows_block_of" and args.len() == 5)
         if d := self.pack_call(recv, name, args, npos)
             return d
     if is_bmq_name(name) and args.len() == 5

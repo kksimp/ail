@@ -19,9 +19,148 @@ S32_CHUNK := 98304
 ## keys once (1-thread prompt 7-16% faster than with 1 MiB on a 2 MiB second level).
 S32_HEADS := 1638400
 
+## Bytes of heads a call takes at a time on this machine: `AIL_S32_HEADS` when set (64 KiB or more), else three
+## quarters of a core's second level of the cache (`s32_l2`), at least 256 KiB and at most `S32_HEADS_L2` (`S32_HEADS`
+## on macOS, whose second level is shared by a cluster of cores and was not timed with less), else `S32_HEADS`. A
+## 512 KiB second level (Zen 3) takes 384 KiB, 64 heads of 1,536 numbers: a 1.5B F16 model's 425-token prompt there
+## ran 30.3 tok/s at 1 thread with 1.5 MiB and 35.2 with 384 KiB (12 threads 108 and 136). Found once a thread and
+## kept in its scratch words (`OS_S32` + 16). It changes which keys are widened when, never a number.
+fn s32_heads() int
+    cell := os_scratch(OS_S32)
+    v := load64(cell + 16)
+    if v > 0
+        return v
+    mut h := S32_HEADS
+    e := os_env_get("AIL_S32_HEADS")
+    mut set := false
+    if os_ok() and str_addr(e) != 0 and load64(str_addr(e)) > 0
+        n := s32_digits(str_addr(e) + 16, load64(str_addr(e)))
+        if n >= 65536
+            h = n
+            set = true
+    if not set
+        l2 := s32_l2()
+        if l2 > 0
+            h = (l2 / 4 * 3).max(262144).min(if target() == 2 then S32_HEADS else S32_HEADS_L2)
+    store64(cell + 16, h)
+    h
+
+## The whole number in the leading digits of the `n` bytes at `p`, times 1,024 for a `K` after them and 1,048,576 for
+## an `M`; 0 when none.
+fn s32_digits(p int, n int) int
+    mut v := 0
+    mut k := 0
+    while k < n
+        c := load8(p + k)
+        if c < 48 or c > 57
+            break
+        v = v * 10 + c - 48
+        k += 1
+    if k < n
+        c := load8(p + k)
+        if c == 75
+            return v * 1024
+        if c == 77
+            return v * 1048576
+    v
+
+## The bytes of a core's second level of the cache, 0 when the system does not say (`s32_cache`).
+fn s32_l2() int
+    s32_cache(2)
+
+## The bytes of one cache of `level` (2 or 3), 0 when the system does not say: Linux `cpu0`'s `cache/index<level>`
+## (when its `level` says so), Windows the first record of that level of
+## `GetLogicalProcessorInformationEx(RelationCache)`, macOS `hw.perflevel0.l<level>cachesize` (the fastest cores'
+## level), else `hw.l<level>cachesize`.
+fn s32_cache(level int) int
+    if target() == 3
+        return s32_cache_win(level)
+    if target() == 2
+        n := s32_sysctl(if level == 2 then "hw.perflevel0.l2cachesize" else "hw.perflevel0.l3cachesize")
+        return if n > 0 then n else s32_sysctl(if level == 2 then "hw.l2cachesize" else "hw.l3cachesize")
+    b := alloc_raw(512, KIND_BYTES)
+    r := cores_root(b)
+    mut lp := "/system/cpu/cpu0/cache/index2/level"
+    mut sp := "/system/cpu/cpu0/cache/index2/size"
+    if level == 3
+        lp = "/system/cpu/cpu0/cache/index3/level"
+        sp = "/system/cpu/cpu0/cache/index3/size"
+    r1 := cores_put(b, r, lp)
+    store8(b + r1, 0)
+    n := cores_read(b, b + 256, 16)
+    if n < 1 or load8(b + 256) != 48 + level
+        return 0
+    r2 := cores_put(b, r, sp)
+    store8(b + r2, 0)
+    m := cores_read(b, b + 256, 32)
+    if m < 1
+        return 0
+    s32_digits(b + 256, m)
+
+## macOS: the whole number `sysctlbyname` gives for `name`, 0 when it fails.
+fn s32_sysctl(name str) int
+    buf := alloc_raw(16, KIND_BYTES)
+    store64(buf, 0)
+    store64(buf + 8, 8)
+    r := import_call("_sysctlbyname", os_cstr(OS_PATH_A, name), buf, buf + 8, 0, 0)
+    if r != 0 then 0 else load64(buf).max(0)
+
+## Windows: `GetLogicalProcessorInformationEx(RelationCache)` gives one record a cache (its size the second 32-bit
+## word); a record's `Level` is its byte 8 and its `CacheSize` the 32-bit word at byte 12.
+fn s32_cache_win(level int) int
+    cap := 65536
+    buf := alloc_raw(cap + 8, KIND_BYTES)
+    store64(buf + cap, cap)
+    if import_call("GetLogicalProcessorInformationEx", 2, buf, buf + cap, 0) == 0
+        return 0
+    len := load64(buf + cap).bit_and(4294967295)
+    mut off := 0
+    while off + 16 <= len
+        size := load64(buf + off + 4).bit_and(4294967295)
+        if size < 16
+            break
+        if load64(buf + off).bit_and(4294967295) == 2 and load8(buf + off + 8) == level
+            return load64(buf + off + 12).bit_and(4294967295)
+        off += size
+    0
+
+## The most `s32_heads` takes from the second level of the cache: on a 4-core x86-64 VM with 2 MiB a core, a 1.5B
+## F16 model's 401-token prompt at 4 threads ran fastest at 768 KiB (87.3 tok/s, 1.5 MiB 77.0, 384 KiB 83.2; best of
+## 4), and at 1 thread 768 KiB was within 1% of the best.
+S32_HEADS_L2 := 786432
+
 ## Numbers a slice of `s32_slices` holds at least: with fewer, the groups' partial sums would be read and written
 ## about as often as the numbers.
 S32_SLICE_MIN := 256
+
+## Bytes of heads, rounded to singles, a call of `s32_slices` holds at most when the pool has more than one thread:
+## more heads go in blocks of this many bytes, one `s32_slices` each. Each thread of a pool that splits one product
+## by rows holds its own copy of the heads, so on the Ryzen 9 5900X (32 MiB third-level cache for six cores) 256
+## tokens of 8,960 numbers (9 MiB a copy) went to memory at 12 threads; blocks of 64 tokens (2.2 MiB) made the F16
+## 1.5B prompt 11% faster at 12 threads and 5-7% at 8 (same bits). The blocks widen each key once more a block: with
+## one thread (6% slower on the Ryzen) or room in the third level for every copy (a 4-core VM with 504 MiB: no gain)
+## a call keeps a single block (`s32_share`).
+S32_SLICE_QS := 2359296
+
+## Whether a call's heads, `bytes` of singles, go in blocks of `S32_SLICE_QS` (`s32_slices`): when the pool has more
+## than one thread and a copy for each of them is more than three quarters of one third-level cache, or the system
+## does not say its size (Apple M-series has none: its cores share their second level). `AIL_S32_L3` sets the size
+## (`0` blocks whenever the pool has threads). Found once a thread and kept in its scratch words (`OS_S32` + 24, plus
+## one so that 0 means not found yet).
+fn s32_share(bytes int) bool
+    t := task_threads()
+    if t <= 1 or bytes <= S32_SLICE_QS
+        return false
+    cell := os_scratch(OS_S32)
+    mut v := load64(cell + 24)
+    if v == 0
+        e := os_env_get("AIL_S32_L3")
+        if os_ok() and str_addr(e) != 0 and load64(str_addr(e)) > 0
+            v = s32_digits(str_addr(e) + 16, load64(str_addr(e))) + 1
+        else
+            v = s32_cache(3) + 1
+        store64(cell + 24, v)
+    v == 1 or t * bytes > (v - 1) / 4 * 3
 
 ## Heads a call takes one at a time against the keys as they are (`s32_one`): with four heads or more, widening each
 ## key once for four heads costs less than widening it in the kernel once for each.
@@ -38,8 +177,47 @@ fn nn_s32_check(qn int, qb int, rep int, kn int, kb int, step int, hd int, n int
         return 3
     c
 
+## `nn_s32_check` for the `_lists` forms: heads `qb` to `qb + rep - 1` of the list of lists `q` must be there and hold
+## `hd` numbers or more each (else 2, the code of a short query).
+fn nn_s32_lists_check(
+    q List[int],
+    qb int,
+    rep int,
+    kn int,
+    kb int,
+    step int,
+    hd int,
+    n int,
+    bf int,
+) int
+    p := list_addr(q)
+    if qb < 0 or rep < 1 or qb > load64(p) or rep > load64(p) - qb
+        return if rep < 1 or rep > 1024 then 10 else 2
+    data := load64(p + 16)
+    for j in qb..qb + rep
+        if load64(load64(data + 8 * j)) < hd
+            return 2
+    nn_s32_check(rep * hd, 0, rep, kn, kb, step, hd, n, bf)
+
+## The address of head `j`'s first number: `qd + 8 j hd` in one list (`ls` 0), else the numbers of list `j` of the
+## lists whose addresses are at `qd` (`ls` 1, the `_lists` forms).
+fn s32_q(qd int, ls int, j int, hd int) int
+    if ls == 0 then qd + 8 * j * hd else load64(load64(qd + 8 * j) + 16)
+
+## `qd` for the heads from `h0` on.
+fn s32_qsub(qd int, ls int, h0 int, hd int) int
+    if ls == 0 then qd + 8 * h0 * hd else qd + 8 * h0
+
+## Heads `j0` to `j0 + cnt - 1` rounded to singles, side by side from `dst` (`4 hd` bytes each).
+fn s32_qnarrow(dst int, qd int, ls int, j0 int, cnt int, hd int)
+    if ls == 0
+        vec_narrow(dst, qd + 8 * j0 * hd, cnt * hd)
+        return
+    for k in 0..cnt
+        vec_narrow(dst + 4 * hd * k, s32_q(qd, ls, j0 + k, hd), hd)
+
 ## `sc.scores32_f16(...)` (`bf` 0), `sc.scores32_bf16(...)` (`bf` 1) and `sc.scores32_f32(...)` (`bf` 2), after
-## `nn_s32_check`.
+## `nn_s32_check`; `ls` 1 for their `_lists` forms (heads in a `List[List[float]]`, after `nn_s32_lists_check`).
 fn nn_scores32(
     sc List[int],
     q List[int],
@@ -52,6 +230,7 @@ fn nn_scores32(
     n int,
     scale float,
     bf int,
+    ls int,
 )
     list_room(sc, rep * n, 8)
     p := list_addr(sc)
@@ -65,18 +244,38 @@ fn nn_scores32(
     # One to three heads (one token, or a few, against weight rows): each head on its own against the keys as they
     # are (`vec_s32h`).
     if rep <= S32_ONE_MAX
-        s32_one(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf)
+        s32_one(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf, ls)
         return
     # Rows too wide for all the heads to stay in the second level of the cache go in slices (`s32_slices`).
-    ks := S32_HEADS / (4 * rep) / 16 * 16
+    ks := s32_heads() / (4 * rep) / 16 * 16
     if hd % 16 == 0 and ks >= S32_SLICE_MIN and ks < hd
-        s32_slices(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf, ks)
+        hb := if s32_share(4 * rep * hd) then (S32_SLICE_QS / (4 * hd) / 4 * 4).max(4) else rep
+        mut h0 := 0
+        while h0 < rep
+            hn := (rep - h0).min(hb)
+            out := d + 8 * (len + h0 * n)
+            q0 := s32_qsub(qd, ls, h0, hd)
+            if hn <= S32_ONE_MAX
+                s32_one(out, q0, hn, kd, step, hd, n, scale, bf, ls)
+            else
+                kb2 := s32_heads() / (4 * hn) / 16 * 16
+                if kb2 < hd
+                    s32_slices(out, q0, hn, kd, step, hd, n, scale, bf, kb2, ls)
+                else
+                    s32_block(out, q0, hn, kd, step, hd, n, scale, bf, ls)
+            h0 += hn
         return
+    s32_block(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf, ls)
+
+## `rep` heads (at least four) against `n` keys whose rows fit `s32_heads()` with four heads or more: blocks of heads
+## rounded to singles, chunks of keys widened, four heads and three keys at a time (`vec_s32x4`). Numbers to `out`,
+## head-major (`out + 8 (j n + t)`).
+fn s32_block(out int, qd int, rep int, kd int, step int, hd int, n int, scale float, bf int, ls int)
     body := hd / 16 * 16
     rs := 4 * hd
     mut chunk := (S32_CHUNK / rs / 3 * 3).max(3)
     chunk = chunk.min((n + 2) / 3 * 3)
-    hb := (S32_HEADS / rs / 4 * 4).max(4).min(rep)
+    hb := (s32_heads() / rs / 4 * 4).max(4).min(rep)
     # A block of heads rounded to singles (row `j - h0` at `qs + rs * (j - h0)`), the chunk's keys, the block, `tmp`
     # and the groups' partial sums in this thread's scratch (`s32_scratch`): no allocation a call.
     qs := s32_scratch(rs * (hb + chunk) + 256 + 768 * (chunk / 3))
@@ -91,7 +290,7 @@ fn nn_scores32(
     mut h0 := 0
     while h0 < rep
         hn := (rep - h0).min(hb)
-        vec_narrow(qs, qd + 8 * h0 * hd, hn * hd)
+        s32_qnarrow(qs, qd, ls, h0, hn, hd)
         mut t0 := 0
         while t0 < n
             cnt := (n - t0).min(chunk)
@@ -104,7 +303,7 @@ fn nn_scores32(
                 for a in 0..4
                     jj := (j + a).min(hn - 1)
                     store64(blk + 8 * a, qs + rs * jj)
-                    store64(blk + 64 + 8 * a, d + 8 * (len + (h0 + jj) * n + t0))
+                    store64(blk + 64 + 8 * a, out + 8 * ((h0 + jj) * n + t0))
                 if full > 0
                     store64(blk + 32, ws)
                     store64(blk + 48, full)
@@ -114,7 +313,7 @@ fn nn_scores32(
                         blk,
                         ws + rs * 3 * full,
                         hd,
-                        d + 8 * (len + (h0 + j) * n + t0 + 3 * full),
+                        out + 8 * ((h0 + j) * n + t0 + 3 * full),
                         n,
                         hn - j,
                         cnt - 3 * full,
@@ -141,6 +340,7 @@ fn s32_slices(
     scale float,
     bf int,
     ks int,
+    ls int,
 )
     nsl := (hd + ks - 1) / ks
     mut chunk := (S32_CHUNK / (4 * ks) / 3 * 3).max(3)
@@ -155,7 +355,7 @@ fn s32_slices(
         for s in 0..nsl
             s0 := s * ks
             ln := ks.min(hd - s0)
-            vec_narrow(qs + 4 * rep * s0 + 4 * ln * j, qd + 8 * (j * hd + s0), ln)
+            vec_narrow(qs + 4 * rep * s0 + 4 * ln * j, s32_q(qd, ls, j, hd) + 8 * s0, ln)
     storef32(blk + 96, scale)
     mut t0 := 0
     while t0 < n
@@ -214,12 +414,35 @@ fn s32_short(blk int, w int, hd int, o int, n int, hn int, m int)
         for b in 0..m
             storef(o + 8 * (n * a + b), loadf(tmp + 24 * a + 8 * b))
 
-## `vec_s32x4(blk)` when `hd` is a whole number of 16s, else its definition with the numbers after the last 16.
+## `vec_s32x4(blk)` when `hd` is a whole number of 16s. Otherwise `vec_s32x4` keeps the partial sums of the first
+## `body` numbers (`mode` bit 2) and `s32_tail` adds the numbers after them: the same bits as `s32_def(blk, hd)`, with
+## the body in lanes (rows of 1,500 numbers ran 70 times slower all in the definition).
 fn s32_run(blk int, hd int)
     if hd % 16 == 0
         vec_s32x4(blk)
-    else
+    elif load64(blk + 56) == 0
         s32_def(blk, hd)
+    else
+        store64(blk + 112, 2)
+        vec_s32x4(blk)
+        store64(blk + 112, 0)
+        s32_tail(blk, hd)
+
+## The numbers of `s32_run`'s groups from the partial sums `vec_s32x4` kept: `att32_tree` of each, the numbers after
+## `body` fused in order, times `scale`, rounded to a single (`s32_def`'s last steps).
+fn s32_tail(blk int, hd int)
+    rs := load64(blk + 40)
+    body := load64(blk + 56)
+    sc32 := loadf32(blk + 96)
+    for g in 0..load64(blk + 48)
+        for a in 0..4
+            qa := load64(blk + 8 * a)
+            for b in 0..3
+                w := load64(blk + 32) + rs * (3 * g + b)
+                mut s := att32_tree(load64(blk + 104) + 768 * g + 64 * (3 * a + b))
+                for e in body..hd
+                    s = fma32(loadf32(qa + 4 * e), loadf32(w + 4 * e), s)
+                storef(load64(blk + 64 + 8 * a) + 8 * (3 * g + b), f32_round(s * sc32))
 
 ## `need` bytes of this thread's scratch for `nn_scores32`, mapped outside the heap and kept (a larger call maps a
 ## larger one): a prompt's calls would otherwise allocate and sweep megabytes each. A call does not yield, so no other
@@ -299,11 +522,11 @@ fn s32_def(blk int, hd int)
 ## One to three heads (`rep`) against `n` keys: each head rounded to singles, then against the keys as they are, a
 ## chunk of `S32_ONE_KEYS` bytes at a time (all of them for one head), with `vec_s32h`; its definition when `hd` is not
 ## a whole number of 16s.
-fn s32_one(out int, qd int, rep int, kd int, step int, hd int, n int, scale float, bf int)
+fn s32_one(out int, qd int, rep int, kd int, step int, hd int, n int, scale float, bf int, ls int)
     hb := (4 * rep * hd + 15) / 16 * 16
     qs := s32_scratch(hb + 128)
     blk := qs + hb
-    vec_narrow(qs, qd, rep * hd)
+    s32_qnarrow(qs, qd, ls, 0, rep, hd)
     ck := if rep == 1 then n else (S32_ONE_KEYS / ((if bf == 2 then 4 else 2) * hd)).max(6)
     store64(blk + 16, step)
     store64(blk + 32, hd / 16 * 16)

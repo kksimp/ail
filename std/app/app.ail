@@ -50,6 +50,23 @@ pub enum Op
         weight int,
         variations str,
     )
+    ## As `StrStyled`, with `features`, CSS `font-feature-settings` text
+    ## (`"tnum" 1, "liga" 0`; empty for none): OpenType features of the face
+    ## turned on or off for this run, such as same-width digits (std.app.43).
+    StrFeatures(
+        x float,
+        y float,
+        text str,
+        font str,
+        size float,
+        fg int,
+        italic bool,
+        underline bool,
+        spacing float,
+        weight int,
+        variations str,
+        features str,
+    )
     ## A filled rectangle.
     Fill(x float, y float, w float, h float, color int)
     ## A line of the given width.
@@ -84,6 +101,21 @@ pub enum Op
     ## top left (std.app.37); a radius is at least 0 and the four are scaled
     ## down together when two on one side would overlap. Ended by `Unclip`.
     ClipRound(x float, y float, w float, h float, tl float, tr float, br float, bl float)
+    ## The pointer's shape over a rectangle (std.app.41): `shape` is a CSS
+    ## `cursor` name (`text`, `pointer`, `crosshair`, `grab`, `grabbing`,
+    ## `not-allowed`, `col-resize`, `row-resize`, `ew-resize`, `ns-resize`,
+    ## `move`, `help`, `wait` or `default`). Draws nothing; where regions
+    ## overlap the last one wins, and outside them the pointer is the arrow.
+    Cursor(x float, y float, w float, h float, shape str)
+    ## A tooltip over a rectangle (std.app.42): the host shows `text` when the
+    ## pointer rests there, as it does for its own controls. Draws nothing;
+    ## where regions overlap the last one wins.
+    Tip(x float, y float, w float, h float, text str)
+    ## Where the canvas's text caret is, `h` high with its top at (x, y)
+    ## (std.app.44). It makes the canvas a text field: the host sends its keys
+    ## through the platform's input methods and puts their windows (candidates,
+    ## the emoji picker) by the caret. Draws nothing.
+    Caret(x float, y float, h float)
 
 ## A piece of the screen.
 pub enum Node
@@ -167,6 +199,37 @@ impl ToJson for Op
                     member("spacing", num(spacing)),
                     member("weight", Json.Num(weight.to_float())),
                     member("variations", txt(variations)),
+                ])
+            StrFeatures(
+                x,
+                y,
+                s,
+                font,
+                size,
+                fg,
+                italic,
+                underline,
+                spacing,
+                weight,
+                variations,
+                features,
+            ) =>
+                # The wire kind is `Str` plus `features`, so a host that does not know the member
+                # draws the face's default features (std.app.43).
+                tagged("Str", [
+                    member("x", num(x)),
+                    member("y", num(y)),
+                    member("text", txt(s)),
+                    member("font", txt(font)),
+                    member("size", num(size)),
+                    member("fg", Json.Num(fg.to_float())),
+                    member("bold", Json.Bool(weight >= 600)),
+                    member("italic", Json.Bool(italic)),
+                    member("underline", Json.Bool(underline)),
+                    member("spacing", num(spacing)),
+                    member("weight", Json.Num(weight.to_float())),
+                    member("variations", txt(variations)),
+                    member("features", txt(features)),
                 ])
             Fill(x, y, w, h, color) =>
                 tagged("Fill", [
@@ -254,6 +317,27 @@ impl ToJson for Op
                     member("w", num(w)),
                     member("h", num(h)),
                     member("radii", Json.Arr([num(tl), num(tr), num(br), num(bl)])),
+                ])
+            Cursor(x, y, w, h, shape) =>
+                tagged("Cursor", [
+                    member("x", num(x)),
+                    member("y", num(y)),
+                    member("w", num(w)),
+                    member("h", num(h)),
+                    member("shape", txt(shape)),
+                ])
+            Caret(x, y, h) => tagged("Caret", [
+                member("x", num(x)),
+                member("y", num(y)),
+                member("h", num(h)),
+            ])
+            Tip(x, y, w, h, text) =>
+                tagged("Tip", [
+                    member("x", num(x)),
+                    member("y", num(y)),
+                    member("w", num(w)),
+                    member("h", num(h)),
+                    member("text", txt(text)),
                 ])
 
 impl ToJson for Node
@@ -349,21 +433,60 @@ pub struct Measure
     pub weight int = 0
     ## CSS `font-variation-settings` text; empty for none (std.app.39).
     pub variations str = ""
+    ## CSS `font-feature-settings` text; empty for none (std.app.43).
+    pub features str = ""
 
 ## A native menu the app asks for at a point of a canvas (std.app.18).
+## `entries`, when not empty, is shown in place of `items`: separators,
+## section headings, check marks and disabled lines, and the answer is the
+## chosen entry's `id`.
 pub struct Popup
     pub id str
     pub x float
     pub y float
     pub items List[str]
+    pub entries List[MenuEntry] = []
+
+## The kinds of line of a structured menu (std.app.18).
+pub enum MenuKind
+    Item
+    Separator
+    Heading
+
+## One line of a structured menu (std.app.18): build it with `menu_item`,
+## `menu_separator` or `menu_heading`.
+pub struct MenuEntry
+    pub kind MenuKind
+    ## What the `popup` answer's `text` is when this item is chosen.
+    pub id str
+    pub label str
+    ## A check mark before the label.
+    pub checked bool = false
+    ## A disabled item is shown dimmed and can't be chosen.
+    pub enabled bool = true
+
+## An item the user can choose; the answer's `text` is `id`.
+pub fn menu_item(id str, label str) MenuEntry
+    MenuEntry(kind: MenuKind.Item, id: id, label: label)
+
+## A line between groups of items.
+pub fn menu_separator() MenuEntry
+    MenuEntry(kind: MenuKind.Separator, id: "", label: "")
+
+## A section's heading: dim text that can't be chosen.
+pub fn menu_heading(label str) MenuEntry
+    MenuEntry(kind: MenuKind.Heading, id: "", label: label)
 
 ## A native file or folder chooser the app asks for (std.app.22). `start` is
-## the folder it opens in ("" for the host's choice).
+## the folder it opens in ("" for the host's choice). `types` limits a file
+## chooser to these extensions, without the dot and in any case ("mp3", "wav");
+## empty allows every file, and a folder chooser ignores it.
 pub struct Picker
     pub id str
     pub prompt str
     pub folders bool
     pub start str
+    pub types List[str] = []
 
 ## The window size an app asks for at start, in points (std.app.35, kksimp/ail#1752).
 pub struct WindowSize
@@ -420,6 +543,7 @@ pub enum EventKind
     Vsync
     Measured
     Presented
+    Compose
     Exited
     Other
 
@@ -451,6 +575,7 @@ pub fn kind_of(name str) EventKind
         "vsync" => EventKind.Vsync
         "measured" => EventKind.Measured
         "presented" => EventKind.Presented
+        "compose" => EventKind.Compose
         "exited" => EventKind.Exited
         _ => EventKind.Other
 
@@ -482,6 +607,7 @@ pub fn kind_name(kind EventKind) str
         EventKind.Vsync => "vsync"
         EventKind.Measured => "measured"
         EventKind.Presented => "presented"
+        EventKind.Compose => "compose"
         EventKind.Exited => "exited"
         EventKind.Other => ""
 
@@ -763,6 +889,20 @@ fn op_text(op Op) str
             weight,
             variations,
         ) => "str {x},{y} \"{s}\" {font} {size} {fg.to_hex()} spacing {spacing} weight {weight} variations \"{variations}\""
+        StrFeatures(
+            x,
+            y,
+            s,
+            font,
+            size,
+            fg,
+            _,
+            _,
+            spacing,
+            weight,
+            variations,
+            features,
+        ) => "str {x},{y} \"{s}\" {font} {size} {fg.to_hex()} spacing {spacing} weight {weight} variations \"{variations}\" features \"{features}\""
         Fill(x, y, w, h, color) => "fill {x},{y} {w}x{h} {color.to_hex()}"
         Stroke(x1, y1, x2, y2, color, width) => "stroke {x1},{y1} {x2},{y2} {width}"
         Pic(x, y, w, h, src) => "pic {x},{y} {w}x{h} {src}"
@@ -784,6 +924,9 @@ fn op_text(op Op) str
         Clip(x, y, w, h) => "clip {x},{y} {w}x{h}"
         Unclip => "unclip"
         ClipRound(x, y, w, h, tl, tr, br, bl) => "clip {x},{y} {w}x{h} round {tl},{tr},{br},{bl}"
+        Cursor(x, y, w, h, shape) => "cursor {x},{y} {w}x{h} {shape}"
+        Tip(x, y, w, h, text) => "tip {x},{y} {w}x{h} \"{text}\""
+        Caret(x, y, h) => "caret {x},{y} h{h}"
 
 ## Feeds `ev` to `app` and returns the new outline: one step of a test.
 pub fn step[T App](mut a T, ev Event) str
@@ -977,43 +1120,81 @@ fn pump(out Channel[str], inbox Inbox)
 
 ## The request for the widths of `runs` (std.app.13).
 fn measure_line(runs List[Measure]) str
-    items := [
-        Json.Obj([
-            member("text", txt(r.text)),
-            member("font", txt(r.font)),
-            member("size", num(r.size)),
-            member("bold", Json.Bool(r.bold)),
-            member("italic", Json.Bool(r.italic)),
-            member("weight", Json.Num(r.weight.to_float())),
-            member("variations", txt(r.variations)),
-        ])
-        for r in runs
-    ]
+    items := [run_json(r) for r in runs]
     "\{\"v\":1,\"t\":\"measure\",\"runs\":{Json.Arr(items).to_text()}}"
 
-## The request for a native chooser (std.app.22).
-fn pick_line(k Picker) str
-    j := Json.Obj([
+## One run of a `measure` request; `features` only when set (std.app.43).
+fn run_json(r Measure) Json
+    mut members := [
+        member("text", txt(r.text)),
+        member("font", txt(r.font)),
+        member("size", num(r.size)),
+        member("bold", Json.Bool(r.bold)),
+        member("italic", Json.Bool(r.italic)),
+        member("weight", Json.Num(r.weight.to_float())),
+        member("variations", txt(r.variations)),
+    ]
+    if r.features != ""
+        members.push(member("features", txt(r.features)))
+    Json.Obj(members)
+
+## The request for a native chooser (std.app.22): the line `run` sends. A
+## file chooser with `types` carries them lower-cased, without dots; with none
+## the line is the same as before they existed.
+pub fn pick_line(k Picker) str
+    mut members := [
         member("v", num(1.0)),
         member("t", txt("pick")),
         member("id", txt(k.id)),
         member("prompt", txt(k.prompt)),
         member("folders", Json.Bool(k.folders)),
         member("start", txt(k.start)),
-    ])
-    j.to_text()
+    ]
+    types := pick_types(k)
+    if not types.is_empty()
+        members.push(member("types", Json.Arr([txt(t) for t in types])))
+    Json.Obj(members).to_text()
 
-## The request for a native menu (std.app.18).
-fn popup_line(p Popup) str
-    j := Json.Obj([
+## The extensions a file chooser sends: lower case, no leading dot, no blanks
+## or repeats; none for a folder chooser (std.app.22).
+fn pick_types(k Picker) List[str]
+    mut out := List[str]()
+    if k.folders
+        return out
+    for t in k.types
+        mut e := t.trim().to_lower()
+        while e.starts_with(".")
+            e = e.slice(1, e.len())
+        if e != "" and not out.contains(e)
+            out.push(e)
+    out
+
+## The line `run` sends to show `p` (std.app.18).
+pub fn popup_line(p Popup) str
+    mut members := [
         member("v", num(1.0)),
         member("t", txt("popup")),
         member("id", txt(p.id)),
         member("x", num(p.x)),
         member("y", num(p.y)),
         member("items", Json.Arr([txt(i) for i in p.items])),
+    ]
+    if not p.entries.is_empty()
+        members.push(member("entries", Json.Arr([entry_json(e) for e in p.entries])))
+    Json.Obj(members).to_text()
+
+fn entry_json(e MenuEntry) Json
+    kind := match e.kind
+        MenuKind.Item => "item"
+        MenuKind.Separator => "separator"
+        MenuKind.Heading => "heading"
+    Json.Obj([
+        member("kind", txt(kind)),
+        member("id", txt(e.id)),
+        member("label", txt(e.label)),
+        member("checked", Json.Bool(e.checked)),
+        member("enabled", Json.Bool(e.enabled)),
     ])
-    j.to_text()
 
 fn gone(move c proc.Child) ! AppError
     status := proc.kill(move c)

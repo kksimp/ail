@@ -104,8 +104,15 @@ fn Gen.vec_inst(mut self, i mir.Inst)
                 a.ldr_d_reg(d, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
                 a.vcvtl(d, d)
             elif i.imm == 3
-                # Two singles as they are (native.vec.14).
-                a.ldr_d_reg(d, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
+                # Four singles as they are (native.vec.14).
+                a.ldr_q_reg(d, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
+            elif i.imm == 4
+                # Four doubles at a byte offset narrowed to four singles, each an `f32` number (native.vec.14).
+                a.alu_rr("add", S2, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
+                a.ldr_q(X1, S2, 16)
+                a.ldr_q(d, S2, 0)
+                a.vcvtn(d, d)
+                a.vcvtn2(d, X1)
             else
                 self.vec_elems(true, d, i)
             self.put_vec(i.dst, d)
@@ -116,7 +123,14 @@ fn Gen.vec_inst(mut self, i mir.Inst)
                 a.vcvtn(X1, x)
                 a.str_d_reg(X1, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
             elif i.imm == 3
-                a.str_d_reg(x, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
+                a.str_q_reg(x, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
+            elif i.imm == 4
+                # Four singles widened to doubles (exact).
+                a.alu_rr("add", S2, gpr(i.arg(0), S0), gpr(i.arg(1), S1))
+                a.vcvtl(X1, x)
+                a.str_q(X1, S2, 0)
+                a.vcvtl2(X1, x)
+                a.str_q(X1, S2, 16)
             else
                 self.vec_elems(false, x, i)
         "vsplat" =>
@@ -128,7 +142,7 @@ fn Gen.vec_inst(mut self, i mir.Inst)
                 else
                     a.fmov_dx(d, gpr(i.arg(0), S0))
                     a.fop1("fcvt_sd", d, d)
-                a.vdup_s(d, d)
+                a.vdup4s(d, d)
             elif f.vals[i.arg(0)].in_float_reg()
                 xa := fpr(i.arg(0), X0)
                 a.vdup(d, xa)
@@ -151,7 +165,11 @@ fn Gen.vec_inst(mut self, i mir.Inst)
             match i.imm
                 0 => a.vfcmgt(d, xb, xa)
                 1 => a.vfcmge(d, xb, xa)
-                _ => a.vfcmgt(d, xa, xb)
+                2 => a.vfcmgt(d, xa, xb)
+                # Singles (`imm` 16 + the predicate, vecexp32.ail).
+                16 => a.vfcmgt4s(d, xb, xa)
+                17 => a.vfcmge4s(d, xb, xa)
+                _ => a.vfcmgt4s(d, xa, xb)
             self.put_vec(i.dst, d)
         "vround" =>
             xa := self.vpr(i.arg(0), X0)
@@ -162,6 +180,9 @@ fn Gen.vec_inst(mut self, i mir.Inst)
                 a.vcvtl(d, d)
             elif i.imm == 0
                 a.vfrintm(d, xa)
+            elif i.imm == 4
+                # The floor of singles (vecexp32.ail).
+                a.vfrintm4s(d, xa)
             else
                 a.vfrintp(d, xa)
             self.put_vec(i.dst, d)
@@ -173,7 +194,11 @@ fn Gen.vec_inst(mut self, i mir.Inst)
         "vshl" =>
             xa := self.vpr(i.arg(0), X0)
             d := out_fpr(i.dst, X0)
-            a.vshl2d(d, xa, i.imm)
+            if i.imm >= 64
+                # 32-bit lanes shifted by `imm - 64` (vecexp32.ail).
+                a.vshl4(d, xa, i.imm - 64)
+            else
+                a.vshl2d(d, xa, i.imm)
             self.put_vec(i.dst, d)
         "vshr" =>
             xa := self.vpr(i.arg(0), X0)
@@ -226,7 +251,7 @@ fn Gen.vec_inst(mut self, i mir.Inst)
                 "vfmul" => "fmul"
                 _ => "fdiv"
             if i.imm == 3
-                a.vop_s(name, d, xa, xb)
+                a.vop4s(name, d, xa, xb)
             else
                 a.vop(name, d, xa, xb)
             self.put_vec(i.dst, d)
