@@ -1,8 +1,8 @@
-# XXXX. `std.app` file chooser limited to file types
+# 1625. `std.app` file chooser limited to file types
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
-- **Decided by:** AI (delegated, ADR 0076); number to be given by the integrator
+- **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 17 — Standard library; GUI
 - **Spec rules:** `std.app.22` ([std-app.md](../spec/std-app.md))
 - **Amends:** [ADR 0971](0971-std-app-file-chooser.md)

@@ -152,7 +152,7 @@ between them. A composite glyph is resolved: each part through its offset and it
 scale or 2x2 transform, nested up to 8 deep (a deeper part is left out); a part placed by point
 matching is placed with no offset. The outline is empty for a glyph with no shape, a glyph id
 outside the font, a CFF font (`f.cff`) and a damaged glyph; it never traps. `gvar` variations
-are not applied. *(ADR XXXX)*
+are not applied. *(ADR 1627)*
 
 ```ail norun rules=std.font.12
 fn main() ! font.FontError
@@ -167,20 +167,20 @@ fn main() ! font.FontError
 pixel covered by the exact area of the shape in it (curves cut into lines within a third of a
 pixel). The pen origin, the left end of the baseline, is at column `-left`, row `-top`; `top` is
 negative for text above the baseline. `f.mask_at(text, size, x)` starts the pen `x` (0 to 1) into
-the first pixel. Text with no shape gives a 0 x 0 mask. *(ADR XXXX)*
+the first pixel. Text with no shape gives a 0 x 0 mask. *(ADR 1627)*
 
 **std.font.14** — `font.stroke(m, width) Mask` is the shapes of `m` grown by `width` pixels, round
 at every corner: what a text stroke of that width draws under the text. A pixel's coverage is
 `width + 1 - d`, clamped to 0 to 1, where `d` is the distance from its center to the nearest pixel
 at least half covered in `m` (an exact Euclidean distance transform), and never less than its
 coverage in `m`. The mask grows by `ceil(width) + 1` on every side and keeps the same pen origin.
-A `width` of 0 or less gives `m`. *(ADR XXXX)*
+A `width` of 0 or less gives `m`. *(ADR 1627)*
 
 **std.font.15** — `font.paint(img, m, x, y, color) image.Image` is `img` with `color`
 (`0xRRGGBBAA`) painted through `m` with the pen origin at column `x`, row `y`: each pixel is the
 source-over blend, straight alpha, of the color with its alpha times the pixel's coverage. The part
 outside the image is dropped; the result has the size of `img`. A stroke is painted first and the
-text over it. *(ADR XXXX)*
+text over it. *(ADR 1627)*
 
 ```ail norun rules=std.font.13,std.font.14,std.font.15
 use std.image
@@ -198,4 +198,4 @@ fn main() ! font.FontError
 
 CFF outlines, hinting, `gvar` (a variable font without `HVAR` keeps its default advances and
 outlines), WOFF 2, GSUB, mark positioning, system-font discovery, and a text shaper. *(ADR 1434,
-ADR XXXX)*
+ADR 1627)*

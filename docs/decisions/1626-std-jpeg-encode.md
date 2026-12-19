@@ -1,8 +1,8 @@
-# XXXX. `jpeg.encode`: a baseline JPEG writer
+# 1626. `jpeg.encode`: a baseline JPEG writer
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
-- **Decided by:** AI (delegated, ADR 0076); number to be given by the integrator
+- **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 17 — Standard library; images
 - **Spec rules:** `std.jpeg.1`, `std.jpeg.8` ([std-jpeg.md](../spec/std-jpeg.md))
 - **Extends:** [ADR 1301](1301-std-image-jpeg.md)

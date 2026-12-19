@@ -65,7 +65,7 @@ the four Huffman tables of T.81 Annex K.3 and one interleaved scan. The tables a
 `200 - 2 * quality` percent, each entry clamped to 1 to 255). Colors go to YCbCr by JFIF's matrix, chroma is the mean of
 each 2x2, edge blocks repeat the last row and column, and the forward DCT is the exact separable one in floating point,
 rounded after quantization. Alpha is not written: the color is kept as it is. A side over 65535 pixels fails with
-`Unsupported`. `decode` reads the result back. *([ADR XXXX](../decisions/XXXX-std-jpeg-encode.md))*
+`Unsupported`. `decode` reads the result back. *([ADR 1626](../decisions/1626-std-jpeg-encode.md))*
 
 ```ail tool=run,FILE expect=2x2 rules=std.jpeg.8
 use std.image

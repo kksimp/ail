@@ -1,4 +1,4 @@
-# XXXX. `std.font`: TrueType outlines, text masks, strokes and painting
+# 1627. `std.font`: TrueType outlines, text masks, strokes and painting
 
 - **Status:** Accepted
 - **Date:** 2026-12-19

@@ -2046,7 +2046,7 @@ class HostForm : Form
                 {
                     d.Title = prompt;
                     if (start.Length > 0 && Directory.Exists(start)) d.InitialDirectory = start;
-                    // `types` (ADR XXXX): only files with these extensions.
+                    // `types` (ADR 1625): only files with these extensions.
                     if (types.Length > 0)
                     {
                         string pat = string.Join(";", Array.ConvertAll(types, t => "*." + t));

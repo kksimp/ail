@@ -1,5 +1,5 @@
 ## std.audio.fft: discrete Fourier transforms of any length, and short-time
-## transforms of sound (spec std.audio.13-15). Complex values are kept as two
+## transforms of sound (spec std.audio.16-18). Complex values are kept as two
 ## lists, real parts and imaginary parts. Sign and scale follow NumPy's
 ## `numpy.fft`: the forward transform is X[k] = sum x[j] e^(-2 pi i jk/n), the
 ## inverse divides by n.
@@ -17,7 +17,7 @@ pub struct Spectrum
     pub re List[float]
     pub im List[float]
 
-## How to transform one length (std.audio.13).
+## How to transform one length (std.audio.16).
 pub struct Plan
     pub n int
     radices List[int]
@@ -60,7 +60,7 @@ fn empty_plan(n int) Plan
         sub: List[Plan](),
     )
 
-## The plan for transforms of `n` points, `n` at least 1 (std.audio.13).
+## The plan for transforms of `n` points, `n` at least 1 (std.audio.16).
 pub fn plan(n int) Plan
     requires n >= 1
     mut p := empty_plan(n)
@@ -104,12 +104,12 @@ pub fn plan(n int) Plan
     p
 
 ## The forward transform of `x`, in place; both lists have `p.n` values
-## (std.audio.13).
+## (std.audio.16).
 pub fn forward(p Plan, mut x Spectrum)
     requires x.re.len() == p.n and x.im.len() == p.n
     run(p, mut x.re, mut x.im)
 
-## The inverse transform of `x`, in place, divided by `n` (std.audio.13).
+## The inverse transform of `x`, in place, divided by `n` (std.audio.16).
 pub fn inverse(p Plan, mut x Spectrum)
     requires x.re.len() == p.n and x.im.len() == p.n
     run(p, mut x.im, mut x.re)
@@ -548,7 +548,7 @@ fn bluestein(p Plan, mut re List[float], mut im List[float])
         re[k] = br * p.chirp_re[k] - bi * p.chirp_im[k]
         im[k] = br * p.chirp_im[k] + bi * p.chirp_re[k]
 
-## The plan for real transforms of `n` points (std.audio.14).
+## The plan for real transforms of `n` points (std.audio.17).
 pub struct RealPlan
     pub n int
     half Plan
@@ -556,7 +556,7 @@ pub struct RealPlan
     w_re List[float]
     w_im List[float]
 
-## The plan for `rfft` and `irfft` of `n` points (std.audio.14).
+## The plan for `rfft` and `irfft` of `n` points (std.audio.17).
 pub fn real_plan(n int) RealPlan
     requires n >= 1
     if n % 2 == 1 or n == 2
@@ -714,12 +714,12 @@ fn untransform(p RealPlan, mut w Work)
         w.sig[2 * j + 1] = w.zi[j] * s
 
 ## The `n / 2 + 1` bins of the transform of real `x`, as NumPy's
-## `rfft(x, n)`: `x` is cut or padded with zeros to `n` (std.audio.14).
+## `rfft(x, n)`: `x` is cut or padded with zeros to `n` (std.audio.17).
 pub fn rfft(x List[float], n int) Spectrum
     rfft_at(real_plan(n), x, 0)
 
 ## `rfft` with a plan made once, of the `p.n` samples from `x[from]` (zeros
-## past the end) (std.audio.14).
+## past the end) (std.audio.17).
 pub fn rfft_at(p RealPlan, x List[float], from int) Spectrum
     mut w := work_for(p, false)
     load(p, x, from, List[float](), mut w)
@@ -728,11 +728,11 @@ pub fn rfft_at(p RealPlan, x List[float], from int) Spectrum
 
 ## `n` real samples whose transform is `x`, as NumPy's `irfft(x, n)`: bins past
 ## `n / 2` are dropped, missing ones are zero, and the imaginary parts of bin 0
-## (and of bin `n / 2` when `n` is even) are ignored (std.audio.14).
+## (and of bin `n / 2` when `n` is even) are ignored (std.audio.17).
 pub fn irfft(x Spectrum, n int) List[float]
     irfft_with(real_plan(n), x)
 
-## `irfft` with a plan made once (std.audio.14).
+## `irfft` with a plan made once (std.audio.17).
 pub fn irfft_with(p RealPlan, x Spectrum) List[float]
     mut w := work_for(p, true)
     nb := p.n / 2 + 1
@@ -753,18 +753,18 @@ pub fn magnitudes(x Spectrum) List[float]
     [x.re[k].hypot(x.im[k]) for k in 0..x.re.len()]
 
 ## NumPy's `hanning(n)`: the symmetric Hann window, both ends zero
-## (std.audio.15).
+## (std.audio.18).
 pub fn hanning(n int) List[float]
     if n == 1
         return [1.0]
     [0.5 - 0.5 * (PI2 * k.to_float() / (n - 1).to_float()).cos() for k in 0..n]
 
 ## The periodic Hann window, `0.5 - 0.5 cos(2 pi k / n)`, as PyTorch's
-## `hann_window(n)` (std.audio.15).
+## `hann_window(n)` (std.audio.18).
 pub fn hann(n int) List[float]
     [0.5 - 0.5 * (PI2 * k.to_float() / n.to_float()).cos() for k in 0..n]
 
-## How `stft` pads the signal before cutting frames (std.audio.15).
+## How `stft` pads the signal before cutting frames (std.audio.18).
 pub enum Pad
     ## Frames straight from the signal; a signal shorter than one frame is
     ## padded with zeros at the end.
@@ -776,7 +776,7 @@ pub enum Pad
     Reflect
 
 ## A short-time transform: `frames` frames of `bins` bins, frame-major: bin
-## `k` of frame `f` is at `f * bins + k` (std.audio.15).
+## `k` of frame `f` is at `f * bins + k` (std.audio.18).
 pub struct Stft
     pub n int
     pub hop int
@@ -821,12 +821,12 @@ fn pieces(frames int) int
 
 ## The transform of each windowed frame of `x`, every `hop` samples, the
 ## frame as long as `window`: NumPy's `rfft(frames * window, axis=1)` over
-## the padded signal (std.audio.15). Frames run on all cores.
+## the padded signal (std.audio.18). Frames run on all cores.
 pub fn stft(x List[float], window List[float], hop int, pad Pad) Stft
     requires window.len() >= 1 and hop >= 1
     cut(x, window, hop, pad, false)
 
-## `stft` with each bin's magnitude in `re` and `im` empty (std.audio.15).
+## `stft` with each bin's magnitude in `re` and `im` empty (std.audio.18).
 pub fn stft_mag(x List[float], window List[float], hop int, pad Pad) Stft
     requires window.len() >= 1 and hop >= 1
     cut(x, window, hop, pad, true)
@@ -858,7 +858,7 @@ fn cut(x List[float], window List[float], hop int, pad Pad, mag bool) Stft
 
 ## The signal back from `s`: each frame's `irfft` times `window`, added at
 ## its place, divided by the sum of the squared windows there (at least
-## `floor`), with the padding removed; `length` samples (std.audio.15).
+## `floor`), with the padding removed; `length` samples (std.audio.18).
 ## Frames run on all cores.
 pub fn istft(s Stft, window List[float], length int, floor float = 0.00000001) List[float]
     requires window.len() == s.n and s.im.len() == s.re.len()

@@ -431,7 +431,7 @@ func showPick(id: String, prompt: String, folders: Bool, start: String, types: [
     let panel = NSOpenPanel()
     panel.canChooseDirectories = folders
     panel.canChooseFiles = !folders
-    // `types` (ADR XXXX): only files with these extensions.
+    // `types` (ADR 1625): only files with these extensions.
     let allowed = types.compactMap { UTType(filenameExtension: $0) }
     if !folders && !allowed.isEmpty { panel.allowedContentTypes = allowed }
     panel.allowsMultipleSelection = false

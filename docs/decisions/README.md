@@ -1361,7 +1361,8 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1579](1579-free-dead-temporary-strings.md) | Proven-dead temporary strings go back to the free list after their last use, when at least 1 MB is live (native.scopefree.1) *(delegated)* | Accepted | 2026-12-16 |
 | [1592](1592-list-f32-four-bytes.md) | Native `List[f32]` holds four bytes per element: loads widen, stores narrow, word-reading operations read a widened copy (#2644) *(delegated; number provisional)* | Accepted | 2026-12-13 |
 | [1593](1593-f32-list-lanes.md) | Loops over `List[f32]` in lanes: single-precision lanes when every operation is an `f32` one, else doubles loaded widened and stored narrowed (native.vec.14, #2644) *(delegated; number provisional)* | Accepted | 2026-12-13 |
+| [1622](1622-std-audio-sound-toolkit.md) | `std.audio` sound toolkit: FFT and STFT, limiter, loudness, resampler, pitch (std.audio.16-22) *(delegated)* | Accepted | 2026-12-19 |
 | [1624](1624-std-h264-mp4-aac-writers.md) | `std.video.h264`, `std.media.mp4`, `std.audio.aac`: H.264 High + AAC-LC MP4 writing in AIL *(delegated)* | Accepted | 2026-12-19 |
-| [XXXX](XXXX-std-app-pick-types.md) | `std.app` file chooser limited to file types: `Picker.types` (std.app.22) *(delegated; number from the integrator)* | Accepted | 2026-12-19 |
-| [XXXX](XXXX-std-jpeg-encode.md) | `jpeg.encode`: baseline 4:2:0 JPEG with the Annex K tables scaled by quality (std.jpeg.8) *(delegated; number from the integrator)* | Accepted | 2026-12-19 |
-| [XXXX](XXXX-std-font-outlines.md) | `std.font`: TrueType outlines, text masks, strokes and painting *(delegated)* | Accepted | 2026-12-19 |
+| [1625](1625-std-app-pick-types.md) | `std.app` file chooser limited to file types: `Picker.types` (std.app.22) *(delegated)* | Accepted | 2026-12-19 |
+| [1626](1626-std-jpeg-encode.md) | `jpeg.encode`: baseline 4:2:0 JPEG with the Annex K tables scaled by quality (std.jpeg.8) *(delegated)* | Accepted | 2026-12-19 |
+| [1627](1627-std-font-outlines.md) | `std.font`: TrueType outlines, text masks, strokes and painting *(delegated)* | Accepted | 2026-12-19 |

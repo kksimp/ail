@@ -2083,7 +2083,7 @@ static void show_pick(const JVal *obj) {
         folders ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN,
         "_Cancel", GTK_RESPONSE_CANCEL, "_Choose", GTK_RESPONSE_ACCEPT, NULL);
     if (*start) gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), start);
-    /* `types` (ADR XXXX): only files with these extensions, matched in either case. */
+    /* `types` (ADR 1625): only files with these extensions, matched in either case. */
     JVal *types = jget(obj, "types");
     if (!folders && types && types->kind == J_ARR && types->n > 0) {
         GtkFileFilter *f = gtk_file_filter_new();
