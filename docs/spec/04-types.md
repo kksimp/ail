@@ -2075,6 +2075,32 @@ fn main()
     print(ys)                            # [2176.0]
 ```
 
+**type.bytes.98** — *(experimental)* `ys.rows_q8_0_s(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_q4_0_s`, `ys.rows_q5_0_s`,
+`ys.rows_mxfp4_s` and `ys.rows_iq4_nl_s` (the same arguments) on a `List[float]` are `rows_q8_0`, `rows_q4_0` (`type.bytes.33`),
+`rows_q5_0`, `rows_mxfp4` (`type.bytes.61`) and `rows_iq4_nl` (`type.bytes.69`) for one plane, with the fold in singles: `xt`
+is one token's plane (`block_i8(32 * nb)`) or 2 to 16 tokens in the lanes of `block_i8` (`type.bytes.24`), and `sx` and `cx`
+hold `k = sx.len() / nb` numbers a block at `block * k + token`. `v` is the same exact block sum. For each row `r0..r1` and token
+it starts from 0.0 and adds its blocks in order as `acc = fma(d, fma(sx, v, cx), acc)`, each `fma` rounded once to a single
+(`f32`), `sx` and `cx` the given floats rounded to singles, and `d` the block's scale as a single (the half, or MXFP4's
+`2^(e - 128)`: exact). It pushes `(r1 - r0) * k` floats (the singles, exactly), element `row * k + token`. The results are the
+same bits on every target, and a token gives the same float alone or in lanes. A trap unless `cx` is as long as `sx`, and as
+the method without `_s` traps. *(ADR 1631)*
+
+```ail rules=type.bytes.98
+fn main()
+    # One Q8_0 block: `d` = 0.5, every weight 3; every activation 2, so `v` = 192.
+    mut blk := List[u8]()
+    blk.push_f16_le(0.5)
+    for _i in 0..32
+        blk.push_u8(3)
+    w := bytes.from_list(blk)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..32]).block_i8(32)
+    mut ys := List[float]()
+    # fma(0.5, fma(0.1 as a single, 192.0, 0.25), 0.0)
+    ys.rows_q8_0_s(w, xt, [0.1], [0.25], 1, 0, 1)
+    print(ys)                            # [9.725000381469727]
+```
+
 **type.bytes.56** — *(experimental)* `ys.rows_q4_k_planes(w, xt, sx, nb, r0, r1)` on a `List[float]` is `rows_q4_k`
 (`type.bytes.33`) for `k = sx.len() / nb` tokens (1 to 5) of three `i8` digit planes each, the exact form of a prompt block:
 `xt` holds them in the lanes of `block_i8(256 * nb)` (`type.bytes.24`), lanes `3j..3j + 2` the planes of token `j`, or one
