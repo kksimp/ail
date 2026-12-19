@@ -21,8 +21,12 @@ slab on one thread layer after layer. It still cannot tell which blocks share a 
 threads bound to one core class and one last-level cache. The result is a list of counts that add up to
 `task.threads()`. On Windows the binding table of #2724 orders its cores by class (fastest first), then by
 last-level cache (`GetLogicalProcessorInformationEx(RelationCache)`, level 3), then in the system's order, so each
-group's threads are contiguous. Where threads are not bound (Linux and macOS today, `AIL_POOL_PIN=0`, more threads
-than places), the answer is `[task.threads()]`.
+group's threads are contiguous. Linux binds nothing until a program calls `task.groups()`: the first call from the
+main thread reads sysfs (`topology/physical_package_id`, `core_id`, the highest `cache/indexN/level` and its
+`shared_cpu_list`, the slow cores of conc.par.28), orders the cores the same way, and binds each thread with
+`sched_setaffinity` to one CPU of every core of its own group at its level (the main thread at once, each worker at its
+next task). A machine whose cores are all one class on one cache binds nothing. Where threads are not bound (macOS,
+`AIL_POOL_PIN=0`, one group, more threads than places), the answer is `[task.threads()]`.
 
 ## Rejected alternatives
 
@@ -32,8 +36,12 @@ than places), the answer is `[task.threads()]`.
   blocks are already stable, and the program maps blocks to groups by index.
 - **Groups from the hardware alone, with threads unbound**: the program would size work for a placement the
   scheduler does not keep.
+- **Binding on Linux from the start, as on Windows**: Linux's scheduler already spreads the workers (WSL2 on a 5900X
+  matched the bound Windows build), so a program that never asks keeps today's placement and timing.
+- **Binding each Linux thread to its own core's CPU**: one CPU a thread stacks threads of other processes and loses
+  the scheduler's balancing inside a cache; a mask of the group's cores keeps both.
 
 ## Consequences
 
-Linux binding with the same table (sched_setaffinity, first-sibling masks) and per-group speeds for E-cores are
-follow-ups. Results never depend on `task.groups()` (conc.par.1).
+On Linux `task.groups()` has an effect: the first call binds the pool. Per-group speeds for E-cores and a macOS
+class hint are follow-ups. Results never depend on `task.groups()` (conc.par.1).

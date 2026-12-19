@@ -95,22 +95,7 @@ fn win_pin_table() int
                 and load64(l3 + 16 * j + 8).bit_and(load64(cores + 24 * c + 8)) != 0
                 li = j + 1
         store64(cores + 24 * c + 16, (top - load64(cores + 24 * c + 16)) * 4096 + li)
-    # The cores by key, each key's in the system's order.
-    ord := t + WIN_PIN_CORES + 24 * 1024
-    mut k := 0
-    mut last := -1
-    while k < n
-        mut best := -1
-        for c in 0..n
-            e := load64(cores + 24 * c + 16)
-            if e > last and (best < 0 or e < load64(cores + 24 * best + 16))
-                best = c
-        bk := load64(cores + 24 * best + 16)
-        for c in 0..n
-            if load64(cores + 24 * c + 16) == bk
-                store64(ord + 8 * k, c)
-                k += 1
-        last = bk
+    ord := win_pin_order(t, n)
     # Slot `s`: core `s % n` of that order, at level `s / n` (the core's first logical CPU, then
     # its next one round its CPUs). The thread is bound to that level's CPU of every core in the
     # core's group (one CPU a core, as an affinity of 0x555555 on a 5900X), so the scheduler still
@@ -134,6 +119,27 @@ fn win_pin_table() int
         store64(t + WIN_PIN_IDEAL + 8 * s, grp.bit_and(65535).bit_or(bit.shl(16)))
         store64(t + WIN_PIN_KEY + 8 * s, grp * 1048576 + load64(cores + 24 * c + 16))
     t
+
+## The `n` cores at `t + WIN_PIN_CORES` (group, mask, key) by key, each key's in the system's
+## order, as core indexes from `t + WIN_PIN_CORES + 24 * 1024`; that address.
+fn win_pin_order(t int, n int) int
+    cores := t + WIN_PIN_CORES
+    ord := t + WIN_PIN_CORES + 24 * 1024
+    mut k := 0
+    mut last := -1
+    while k < n
+        mut best := -1
+        for c in 0..n
+            e := load64(cores + 24 * c + 16)
+            if e > last and (best < 0 or e < load64(cores + 24 * best + 16))
+                best = c
+        bk := load64(cores + 24 * best + 16)
+        for c in 0..n
+            if load64(cores + 24 * c + 16) == bk
+                store64(ord + 8 * k, c)
+                k += 1
+        last = bk
+    ord
 
 ## The `k`-th set bit of `mask` (counted round its set bits), as a mask of that bit alone.
 fn win_pin_bit(mask int, k int) int
@@ -170,13 +176,19 @@ fn win_pin_worker(t int, h int, idx int)
 ## `task.groups()` (conc.par.30): the pool's threads, the main thread first and then the workers in
 ## order, cut into runs on cores of one class and one last-level cache, as counts that add up to
 ## `task.threads()`. One run of all of them where the threads are not bound (no table, more threads
-## than slots, or not Windows).
+## than slots, or macOS). On Linux the first call from the main thread makes the table (lin_pin.ail),
+## 1 when there is none, binds the main thread, and each worker binds itself at its next task.
 fn task_groups() List[int]
     p := pool()
     n := load64(p + P_TARGET)
     out := list_new(4)
-    t := load64(p + P_WPIN)
-    if t == 0 or n > WIN_PIN_SLOTS
+    mut t := load64(p + P_WPIN)
+    if (target() == 0 or target() == 1) and t == 0 and worker_index() < 0
+        made := if os_env_get("AIL_POOL_PIN") == "0" then 0 else lin_pin_table()
+        t = if made == 0 then 1 else made
+        atomic_store(p + P_WPIN, t)
+        lin_pin_self(t, 0)
+    if t <= 1 or n > WIN_PIN_SLOTS
         list_push(out, n)
         return out
     mut run := 1

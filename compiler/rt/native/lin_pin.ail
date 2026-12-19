@@ -1,0 +1,114 @@
+## Linux: where the pool's threads run once a program asks for `task.groups()` (conc.par.30).
+## The scheduler already spreads the workers over the cores (WSL2 on a Ryzen 9 5900X matched a
+## Windows build bound by hand), so nothing is bound until a program asks how the threads are
+## grouped: then each thread is bound to the CPUs of its own group (its class and last-level
+## cache, one CPU a core at its level), so the work a program sizes by group stays on that cache.
+## A machine whose cores are all of one class on one cache binds nothing. Names start with `lin_pin_`.
+## The table is win_pin.ail's layout: a 64-bit CPU mask a slot (slot 0 the main thread, slot
+## `i + 1` worker `i`), and each slot's group key at `WIN_PIN_KEY`.
+
+## The table for this machine, 0 when nothing is to be bound: more than 64 CPUs, a missing sysfs
+## file, a single core, or every core of one class on one cache.
+fn lin_pin_table() int
+    mask := alloc_raw(128, KIND_BYTES)
+    r := syscall(if target() == 0 then 204 else 123, 0, 128, mask, 0, 0, 0)
+    if r <= 0
+        return 0
+    for i in 8..r
+        if load8(mask + i) != 0
+            return 0
+    aff := load64(mask)
+    slow := cores_slow_mask()
+    b := alloc_raw(512, KIND_BYTES)
+    root := cores_root(b)
+    r1 := cores_put(b, root, "/system/cpu/cpu")
+    t := sys_mmap(WIN_PIN_BUF)
+    if t < 0
+        return 0
+    cores := t + WIN_PIN_CORES
+    mut n := 0
+    for cpu in 0..64
+        if aff.shr(cpu).bit_and(1) == 0
+            continue
+        o := cores_put_int(b, r1, cpu)
+        o1 := cores_put(b, o, "/topology/physical_package_id")
+        store8(b + o1, 0)
+        pkg := cores_read_int(b, b + 400)
+        o2 := cores_put(b, o, "/topology/core_id")
+        store8(b + o2, 0)
+        core := cores_read_int(b, b + 400)
+        if pkg < 0 or core < 0
+            return 0
+        id := pkg * 1048576 + core
+        mut c := -1
+        for j in 0..n
+            if load64(cores + 24 * j) == id
+                c = j
+        if c >= 0
+            store64(cores + 24 * c + 8, load64(cores + 24 * c + 8).bit_or(1.shl(cpu)))
+            continue
+        # A new core: its class (the slow ones after the fast, conc.par.26), then its last-level
+        # cache, named by the lowest CPU that shares it (0 when sysfs does not say).
+        llc := lin_pin_llc(b, o)
+        cls := if slow.shr(cpu).bit_and(1) != 0 then 1 else 0
+        store64(cores + 24 * n, id)
+        store64(cores + 24 * n + 8, 1.shl(cpu))
+        store64(cores + 24 * n + 16, cls * 4096 + llc)
+        n += 1
+    if n < 2
+        return 0
+    mut groups := false
+    for c in 1..n
+        if load64(cores + 24 * c + 16) != load64(cores + 16)
+            groups = true
+    if not groups
+        return 0
+    ord := win_pin_order(t, n)
+    # Slot `s`: core `s % n` of that order, at level `s / n`; bound to that level's CPU of every
+    # core of its group, so the scheduler still spreads the group's threads over its cores.
+    for s in 0..WIN_PIN_SLOTS
+        c := load64(ord + 8 * (s % n))
+        lv := s / n
+        key := load64(cores + 24 * c + 16)
+        mut m := 0
+        for j in 0..n
+            if load64(cores + 24 * j + 16) == key
+                m = m.bit_or(win_pin_bit(load64(cores + 24 * j + 8), lv))
+        store64(t + 16 * s, m)
+        store64(t + 16 * s + 8, 0)
+        store64(t + WIN_PIN_KEY + 8 * s, key)
+    t
+
+## The last-level cache of the CPU whose sysfs directory is `b` up to `o`: 1 + the lowest CPU in
+## the `shared_cpu_list` of its highest-level cache, 0 when there is none.
+fn lin_pin_llc(b int, o int) int
+    mut top := 0
+    mut low := 0
+    for i in 0..8
+        o1 := cores_put(b, o, "/cache/index")
+        o2 := cores_put_int(b, o1, i)
+        o3 := cores_put(b, o2, "/level")
+        store8(b + o3, 0)
+        lv := cores_read_int(b, b + 400)
+        if lv < 0
+            continue
+        if lv > top
+            o4 := cores_put(b, o2, "/shared_cpu_list")
+            store8(b + o4, 0)
+            k := cores_read(b, b + 400, 100)
+            if k > 0
+                m := cores_list_mask(b + 400, k)
+                if m != 0
+                    top = lv
+                    mut bit := 0
+                    while m.shr(bit).bit_and(1) == 0
+                        bit += 1
+                    low = bit + 1
+    low
+
+## Bind the calling thread to slot `s` of the table `t` (more than 1). A call that fails leaves
+## the thread where it was.
+fn lin_pin_self(t int, s int)
+    if t <= 1 or s >= WIN_PIN_SLOTS
+        return
+    syscall(if target() == 0 then 203 else 122, 0, 8, t + 16 * s, 0, 0, 0)
