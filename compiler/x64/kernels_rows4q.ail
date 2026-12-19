@@ -13,7 +13,7 @@
 ## (`vcvtph2ps`, `vcvtps2pd`), the term `sx * (d * sumi - dmin * summs)` is formed with separate `vmulpd` and `vsubpd` in the
 ## AIL order and added to each row's sum (one plane: in ymm10, with each pair of sub-blocks' activations loaded once into ymm4
 ## and ymm5 for the four rows; three planes: on the stack): each row's chain is the scalar one, bit for bit.
-## rdi = blk, rsi = the super-block of row 0 (row `r` at `+ r * rb`: r8, r9, r10 = rb, 2 rb, 3 rb), rcx the super-block's
+## `blk[72]` picks the prefetch (`pf_lines`). rdi = blk, rsi = the super-block of row 0 (row `r` at `+ r * rb`: r8, r9, r10 = rb, 2 rb, 3 rb), rcx the super-block's
 ## activations of plane 0 (plane `p` at `+ p * r11`, r11 = the columns), rbx its activation sums (plane `p` at `+ p * r13`,
 ## r13 = 16 nb), r12 the super-blocks left, rax, rdx, r14, r15 scratch. ymm0 to ymm11 the accumulators (plane `p`, row `r`
 ## in ymm `4p + r`), ymm12 a row's 32 weight bytes and then its high nibbles, ymm13 the low nibbles, ymm14 a product, ymm15
@@ -41,6 +41,23 @@ Q4R_FRAME := 560
 
 ## How far ahead each row's weights are fetched (as `R4_PF` of the 4-bit kernels).
 Q4R_PF := 16384
+
+## The prefetches of `lines`, `prefetcht0` or, where the word at `flag` is not 0, `prefetchnta` (the caller sets it from
+## `pf_nta`, rows_q4k.ail): on Zen 3, eight and twelve threads streaming weights from memory decode 2-5% faster with the
+## lines kept out of L2, one thread 0-2%; on Intel server cores `prefetchnta` halves the rate, so it is not the default
+## there. One predictable branch a super-block.
+pub fn pf_lines(mut a Asm, flag Mem, lines List[Mem])
+    nta := a.label()
+    done := a.label()
+    a.alu_mi("cmp", flag, 0)
+    a.jcc(CC_NE, nta)
+    for m in lines
+        a.prefetch(m, 1)
+    a.jmp(done)
+    a.bind(nta)
+    for m in lines
+        a.prefetch(m, 0)
+    a.bind(done)
 
 pub fn is_rows4q_kernel(name str) bool
     name == "rt.vec_rows4q_1"
@@ -233,9 +250,11 @@ fn rows4q_kernel(mut a Asm, planes int, vnni bool, sf bool)
         a.vpd_rrr(87, 0, 0, 0)
         a.vmovupd_mr(at(RSP, Q4R_ACC), 0)
     a.bind(sb)
+    mut pf := List[Mem]()
     for r in 0..4
         for k in 0..3
-            a.prefetch(q4r_row(r, Q4R_PF + 64 * k), 1)
+            pf.push(q4r_row(r, Q4R_PF + 64 * k))
+    pf_lines(mut a, at(RDI, 72), pf)
     q4r_unpack(mut a)
     for q in 0..4 * planes
         a.vpd_rrr(87, q, q, q)

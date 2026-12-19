@@ -1886,7 +1886,8 @@ fn main()
 the raw three planes of `type.bytes.51`) and the lanes of `block_i8_lanes` run in assembled kernels (several tokens): x86-64
 (with AVX-VNNI, or without it in AVX2 forms of the same kernels, kksimp/ail#2370), and ARM64 with the dot product instructions
 (`sdot`); it is `false` elsewhere, and where the environment variable `AIL_ROWS4` is `0` (for timing the two paths against each
-other). `AIL_VNNI=0` makes an x86-64 CPU with AVX-VNNI run the AVX2 forms, for tests and timing. It says only which kernels run: every result of
+other). `AIL_VNNI=0` makes an x86-64 CPU with AVX-VNNI run the AVX2 forms, for tests and timing. On AMD x86-64 CPUs the one-token Q4_K and
+Q6_K kernels prefetch weights non-temporally (`prefetchnta`; elsewhere `prefetcht0`); `AIL_PF_NTA=0` or `1` sets it, for timing. It says only which kernels run: every result of
 `type.bytes.32` and `type.bytes.51` has the same bits either way, and a program that ignores it gets the same floats. Where it is
 `false`, `block_i8_lanes` runs in AIL and is much slower than the same tokens as separate one-token calls (about 100 times on
 x86-64, measured with `AIL_ROWS4=0`), so a program that can take either route asks it first. The packing
@@ -2339,7 +2340,10 @@ numbers and `scale` rounded to `f32`, each key number widened exactly, `dot` wit
 order), and the number `dot * scale` rounded to `f32`, pushed as a `float`. With finite numbers the results are the same
 bits on every target, and a number does not depend on the other heads or keys of the call. The traps are those of
 `scores_f16`. `sc.scores32_f32(q, qb, rep, kc, kb, step, hd, n, scale)` is the same with keys of little-endian `f32`
-numbers (4 bytes each, so the last key ends at `kb + (n - 1) * step + 4 * hd`). *(ADR 1584)*
+numbers (4 bytes each, so the last key ends at `kb + (n - 1) * step + 4 * hd`). `sc.scores32_f16_lists(qs, qb, rep, kc, kb,
+step, hd, n, scale)`, `scores32_bf16_lists` and `scores32_f32_lists` take the heads as a `List[List[float]]`: head `j` is
+`qs[qb + j][..hd]`, read where it is (no list of all the heads is made), and the numbers are those of the form above with
+the heads end to end; they trap as it does when a head is missing or has fewer than `hd` numbers. *(ADR 1584)*
 
 ```ail rules=type.bytes.77
 fn main()

@@ -1,0 +1,215 @@
+## std.kit.1,std.kit.2,std.kit.5,std.kit.6,std.kit.7,std.kit.8,std.kit.9,std.kit.10: every widget of the kit drawn once with no host, with the
+## frames, hits and acts they give.
+use std.app
+use std.kit
+use std.kit.chips
+use std.kit.controls
+use std.kit.drag
+use std.kit.editor
+use std.kit.field
+use std.kit.list
+use std.kit.menu
+use std.kit.panels
+use std.kit.scroll
+use std.kit.sheet
+use std.kit.textedit
+
+fn show(name str, r kit.Rect)
+    print("{name} {r.x},{r.y} {r.w}x{r.h} right {r.right()} bottom {r.bottom()}")
+
+fn click_at(mut ui kit.Ui, c kit.Canvas, x float, y float) List[kit.Act]
+    mut d := app.event(app.EventKind.Down)
+    d.x = x
+    d.y = y
+    d.text = "left"
+    _ := ui.handle(d, c.hits)
+    mut u := app.event(app.EventKind.Up)
+    u.x = x
+    u.y = y
+    ui.handle(u, c.hits)
+
+fn kit_base()
+    p := kit.Palette.for_appearance("dark")
+    print("dark {p.dark} blend {kit.blend(0xffffff, 0x000000, 0.5)}")
+    print("ease {kit.bezier(0.5, 0.0, 0.0, 1.0, 1.0)} {kit.ease_out(1.0)}")
+    print("keys {kit.text_key("Go", 13.0, 400)}")
+    h := kit.Hit(
+        id: "s",
+        x: 0.0,
+        y: 0.0,
+        w: 120.0,
+        h: 20.0,
+        part: "slider",
+        v: 20.0,
+        lo: 0.0,
+        hi: 10.0,
+    )
+    print("hit {kit.hit_key(h)} slider {kit.slider_value(h, 60.0)}")
+    mut ui := kit.Ui.new(false)
+    print("text top {ui.text_top(0.0, 20.0, 13.0)} hover {ui.is_hover("s", "slider", 20.0)}")
+    mut c := kit.Canvas.new()
+    c.round_a(0.0, 0.0, 10.0, 10.0, 2.0, 0x112233, 0.5)
+    c.outline_a(0.0, 0.0, 10.0, 10.0, 2.0, 0x112233, 0.5, 1.0)
+    c.label_u(0.0, 0.0, "にほ", kit.SANS, 13.0, 0, 400)
+    c.tip(0.0, 0.0, 10.0, 10.0, "Help")
+    c.caret(4.0, 0.0, 16.0)
+    c.poly([0.0, 0.0, 4.0, 0.0, 2.0, 3.0], 0)
+    c.poly_a([0.0, 0.0, 4.0, 0.0, 2.0, 3.0], 0, 0.5)
+    c.clip(0.0, 0.0, 5.0, 5.0)
+    c.clip_round(0.0, 0.0, 5.0, 5.0, 2.0)
+    c.unclip()
+    c.unclip()
+    c.hit("a", 0.0, 0.0, 10.0, 10.0)
+    print("ops {c.ops.len()} hit at {(c.hit_at(5.0, 5.0) else h).id}")
+
+fn controls_all()
+    mut ui := kit.Ui.new(false)
+    mut c := kit.Canvas.new()
+    size := kit.ControlSize.Regular
+    print("link {controls.link_color(ui.p)} font {controls.font_of(size)} bezel {controls.bezel_h(size)} icon {controls.icon_box(13.0)}")
+    controls.bezel(mut c, ui, 0.0, 0.0, 60.0, 20.0, 5.0, false, true)
+    bw, bh := controls.button_size(ui, mut c, size, "Go", controls.Look.Bordered)
+    print("button size {bw}x{bh}")
+    show("button", controls.button(
+        mut c,
+        ui,
+        size,
+        "go",
+        0.0,
+        30.0,
+        "Go",
+        controls.Look.Prominent,
+        icon: "play.fill",
+    ))
+    show("checkbox", controls.checkbox(mut c, ui, size, "check", 0.0, 60.0, true, "Loop"))
+    sw, sh := controls.switch_size(size)
+    print("switch size {sw}x{sh}")
+    show("switch", controls.switch(mut c, ui, size, "dark", 0.0, 90.0, false, text: "Dark"))
+    show("toggle button", controls.toggle_button(mut c, ui, size, "solo", 0.0, 120.0, true, "Solo"))
+    show("slider", controls.slider(mut c, ui, size, "vol", 0.0, 150.0, 120.0, 0.5, 0.0, 1.0))
+    tw, th := controls.stepper_size(size)
+    print("stepper size {tw}x{th}")
+    show("stepper", controls.stepper(mut c, ui, size, "bpm", 0.0, 180.0, text: "120 BPM"))
+    show("segmented", controls.segmented(mut c, ui, size, "mode", 0.0, 210.0, ["One", "Two"], 0))
+    print("popup w {controls.popup_w(ui, mut c, size, ["Auto", "C major"]) > 0.0}")
+    show("popup", controls.popup(mut c, ui, size, "key", 0.0, 240.0, ["Auto", "C major"], 1))
+    show("progress", controls.progress_bar(mut c, ui, size, 0.0, 270.0, 100.0, 0.5))
+    print("spinner d {controls.spinner_d(size)}")
+    show("spinner", controls.spinner(mut c, ui, size, 0.0, 300.0, 3))
+    controls.divider(mut c, ui, 0.0, 330.0, 100.0)
+    print("miss {c.miss.len() > 0}")
+    print("toggle {click_at(mut ui, c, 5.0, 65.0)}")
+    print("segment {click_at(mut ui, c, 90.0, 215.0)}")
+
+fn panels_all()
+    ui := kit.Ui.new(true)
+    mut c := kit.Canvas.new()
+    r := panels.card_around(0.0, 0.0, 100.0, 40.0, kit.CARD_PADDING)
+    panels.card(mut c, ui, r, true)
+    show("card inner", panels.card_inner(r, kit.CARD_PADDING))
+    show("section", panels.section_title(mut c, ui, 0.0, 80.0, "Lyrics", "Write or paste"))
+    bw, bh := panels.badge_size(ui, mut c, "Final", "checkmark")
+    print("badge size {bw > 0.0} {bh}")
+    show("badge plain", panels.badge_plain(mut c, ui, 0.0, 120.0, "v2"))
+    panels.diagonal_gradient(mut c, 0.0, 0.0, 40.0, 40.0, 8.0, 0x5e5ce6, 0xbf5af2)
+    panels.shadow(mut c, 0.0, 0.0, 40.0, 40.0, 8.0, 10.0, 4.0, 0.18)
+    panels.cover_thumb(mut c, 0.0, 0.0, 40.0, 0x5e5ce6, 0xbf5af2)
+    show("group", panels.group_box(mut c, ui, kit.Rect(x: 0.0, y: 0.0, w: 200.0, h: 100.0), "Mix"))
+    print("clock {panels.clock_string(75.0)}")
+
+fn lists_all()
+    p := kit.Palette.light()
+    print("selection {list.selection_color(p, true)} {list.selected_text(p, true)}")
+    pl := list.Placed(
+        id: "a",
+        index: 0,
+        x: 0.0,
+        y: 0.0,
+        w: 200.0,
+        h: 28.0,
+        selected: true,
+        header: "",
+    )
+    x, w := list.content_x(pl)
+    print("content {x} {w}")
+    mut c := kit.Canvas.new()
+    list.chevron(mut c, 0.0, 0.0, true, p.secondary)
+    print("disclosure {list.disclosure(mut c, "more", 0.0, 0.0, 200.0, "More", false, p)} {c.at(5.0, 5.0)}")
+    tw := menu.draw_trigger(mut c, "speed", 0.0, 40.0, "1x", 14.0, p, true)
+    print("trigger {tw}")
+
+fn scrolling_all()
+    mut s := scroll.Scroll.new()
+    s.content = 400.0
+    s.view = 100.0
+    print("max {s.max_y()}")
+    s.wheel(50.0, 0.0)
+    mut c := kit.Canvas.new()
+    scroll.begin_view(mut c, 0.0, 0.0, 100.0, 100.0)
+    scroll.end_view(mut c)
+    s.draw_scroller(mut c, 0.0, 0.0, 100.0, 100.0, false, 10.0)
+    st := scroll.Stack.of([20.0, 30.0, 40.0], 0.0, 0.0)
+    print("index {st.index_at(25.0)} ops {c.ops.len()}")
+    mut d := drag.Drag.new()
+    d.press("w", 10.0, 10.0, 3.0, 0.0)
+    _ := d.moved(20.0, 14.0)
+    print("drag {d.dx()} {d.dy()}")
+    drag.draw_drop_line(mut c, 0.0, 10.0, 100.0, 0x007aff)
+    sheet.sheet_shadow(mut c, 0.0, 0.0, 200.0, 100.0, 10.0, false)
+
+fn text_all()
+    mut d := textedit.from_text("one two\nthree")
+    print("lines {d.line_count()} end {d.end().line}:{d.end().col} at {d.pos_at(5).line}:{d.pos_at(5).col}")
+    d.move_to(textedit.Pos(line: 0, col: 0), false)
+    d.move_to(d.right(d.caret), true)
+    print("selection {d.has_selection()} word {textedit.is_word("a")} {textedit.is_word(" ")}")
+    d.break_group()
+    d.delete_forward(false, false)
+    print("deleted {d.text()} undo {d.can_undo()}")
+    a, b := d.line_range(1)
+    print("line {a.line}:{a.col} {b.line}:{b.col}")
+    mut w := textedit.new_widths()
+    m := app.Measure(text: "x", font: kit.MONO, size: 14.0, bold: false, italic: false)
+    print("guess {w.or(m, 8.0)}")
+    print("caret color {textedit.colors_for(kit.Palette.light()).caret}")
+    mut e := editor.new_editor("ed", "hi", kit.Palette.light())
+    e.set_palette(kit.Palette.dark())
+    e.blink()
+    print("node {app.outline(e.node(200.0, 100.0)).split("\n")[0]}")
+    mut f := field.new_field("f", "x", 1)
+    f.blink()
+    print("field {f.text()}")
+
+fn chips_all()
+    ui := kit.Ui.new(false)
+    mut c := kit.Canvas.new()
+    pts, fw, fh := chips.flow([(50.0, 20.0), (60.0, 20.0), (40.0, 20.0)], 120.0, 5.0)
+    print("flow {pts} {fw} {fh}")
+    one := chips.Chip(
+        text: "trap",
+        look: chips.Look.Toggle(on: true),
+        tip: "Tap to take “trap” out",
+    )
+    cw, ch := chips.chip_size(mut c, ui, one)
+    print("chip {cw > 0.0} {ch}")
+    chips.draw_chip(mut c, ui, one, "chip", 0.0, 0.0, cw, ch)
+    fl := chips.lay_out(
+        mut c,
+        ui,
+        [one, chips.Chip(text: "808s", look: chips.Look.Plain)],
+        0.0,
+        40.0,
+        300.0,
+        5.0,
+    )
+    fl.draw(mut c, ui, "style")
+    print("hit {fl.hit(2.0, 42.0)} {c.at(2.0, 42.0)}")
+
+fn main()
+    kit_base()
+    controls_all()
+    panels_all()
+    lists_all()
+    scrolling_all()
+    text_all()
+    chips_all()

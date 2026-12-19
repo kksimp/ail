@@ -154,6 +154,7 @@ pub fn uses_tasks(text str) bool
         or text.contains("resilience.")
         or text.contains("TaskGroup")
         or text.contains("task.threads")
+        or text.contains("task.whole_rounds")
         or text.contains("task.set_threads")
         or text.contains("task.cores")
         or text.contains("task.spare")
@@ -538,7 +539,7 @@ fn Lower.par_plan(mut self, var str, iter ast.Expr, body List[ast.Stmt], pos ast
             return self.decline("the body uses `{n}`, whose type or kind a chunk can't capture")
         if field and (sc.adds.contains(n) or sc.other.contains(n))
             return self.decline("the body assigns the field `{n}` of `self`")
-        if sc.mutated.contains(n) and ty.elem() != none
+        if sc.mutated.contains(n) and ty.elem() != none and not elem_only(sc, n, var, by_list)
             return self.decline("the body changes the captured list `{n}` (`push` or a `mut` argument)")
         n_adds := sc.adds.get(n) else 0
         n_reads := sc.reads.get(n) else 0
@@ -580,6 +581,11 @@ fn Lower.par_plan(mut self, var str, iter ast.Expr, body List[ast.Stmt], pos ast
         calls: sc.calls and (sc.callees.len() > 0 or builds.len() == 0),
         builds: builds,
     )
+
+## Whether the body changes list `n` only through `mut` arguments `n[var]`
+## of a loop over a range, each iteration its own element (conc.par.3).
+fn elem_only(sc ast.ParScan, n str, var str, by_list bool) bool
+    not by_list and not sc.mut_whole.contains(n) and (sc.at_mut.get(n) else "") == var
 
 fn root_of(e ast.Expr) str
     match e

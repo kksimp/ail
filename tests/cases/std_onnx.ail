@@ -1,0 +1,153 @@
+use std.onnx
+use std.protobuf
+
+# std.onnx.1-8: a model built with std.protobuf field by field, read back.
+
+fn attr_int(name str, n int) protobuf.Message
+    mut a := protobuf.new_message()
+    a.add_str(1, name)
+    a.add_varint(3, n)
+    a.add_varint(20, 2)
+    a
+
+fn attr_ints(name str, xs List[int]) protobuf.Message
+    mut a := protobuf.new_message()
+    a.add_str(1, name)
+    a.add_packed_ints(8, xs)
+    a.add_varint(20, 7)
+    a
+
+fn attr_float(name str, x float) protobuf.Message
+    mut a := protobuf.new_message()
+    a.add_str(1, name)
+    a.add_float(2, x)
+    a.add_varint(20, 1)
+    a
+
+fn attr_str(name str, s str) protobuf.Message
+    mut a := protobuf.new_message()
+    a.add_str(1, name)
+    a.add_bytes(4, s.to_bytes())
+    a.add_varint(20, 3)
+    a
+
+fn node(op str, ins List[str], outs List[str], attrs List[protobuf.Message]) protobuf.Message
+    mut n := protobuf.new_message()
+    for i in ins
+        n.add_str(1, i)
+    for o in outs
+        n.add_str(2, o)
+    n.add_str(3, "{op}_0")
+    n.add_str(4, op)
+    for a in attrs
+        n.add_message(5, a)
+    n
+
+fn tensor_head(name str, dims List[int], dtype int) protobuf.Message
+    mut t := protobuf.new_message()
+    t.add_packed_ints(1, dims)
+    t.add_varint(2, dtype)
+    t.add_str(8, name)
+    t
+
+fn value_info(name str) protobuf.Message
+    mut v := protobuf.new_message()
+    v.add_str(1, name)
+    v
+
+fn model(g protobuf.Message) bytes
+    mut op := protobuf.new_message()
+    op.add_str(1, "")
+    op.add_varint(2, 17)
+    mut m := protobuf.new_message()
+    m.add_varint(1, 8)
+    m.add_message(7, g)
+    m.add_message(8, op)
+    protobuf.encode(m)
+
+fn graph() protobuf.Message
+    mut g := protobuf.new_message()
+    g.add_message(1, node("Cast", ["w16"], ["w32"], [attr_int("to", 1)]))
+    g.add_message(1, node("Conv", ["x", "w32", ""], ["y"], [
+        attr_ints("pads", [1, 1, 1, 1]),
+        attr_ints("strides", [2, 2]),
+    ]))
+    g.add_message(1, node("LeakyRelu", ["y"], ["z"], [
+        attr_float("alpha", 0.25),
+        attr_str("note", "hi"),
+    ]))
+    g.add_str(2, "tiny")
+    # raw f16: 1.0, -2.0
+    mut w16 := tensor_head("w16", [2], 10)
+    w16.add_bytes(9, bytes.from_list([0x00.to_u8(), 0x3c.to_u8(), 0x00.to_u8(), 0xc0.to_u8()]))
+    g.add_message(5, w16)
+    # f32 in float_data
+    mut fd := tensor_head("fd", [2, 2], 1)
+    fd.add_packed_floats(4, [0.5, 1.5, -3.0, 8.0])
+    g.add_message(5, fd)
+    # int64 in int64_data, negative values
+    mut sh := tensor_head("shape", [3], 7)
+    sh.add_packed_ints(7, [1, -1, 64])
+    g.add_message(5, sh)
+    # f16 kept as int32_data bit patterns: 0.5, 65504
+    mut hd := tensor_head("h", [2], 10)
+    hd.add_packed_ints(5, [0x3800, 0x7bff])
+    g.add_message(5, hd)
+    # bf16 raw: 1.0; int8 raw: -1, 5
+    mut bf := tensor_head("bf", [], 16)
+    bf.add_bytes(9, bytes.from_list([0x80.to_u8(), 0x3f.to_u8()]))
+    g.add_message(5, bf)
+    mut t8 := tensor_head("i8", [2], 3)
+    t8.add_bytes(9, bytes.from_list([0xff.to_u8(), 0x05.to_u8()]))
+    g.add_message(5, t8)
+    g.add_message(11, value_info("x"))
+    g.add_message(11, value_info("fd"))
+    g.add_message(12, value_info("z"))
+    g
+
+fn main() !
+    g := onnx.decode(model(graph()))?
+    print("{g.name} opset {g.opset} inputs {g.inputs} outputs {g.outputs}")
+    for n in g.nodes
+        print("{n.name}: {n.op} {n.ins} -> {n.outs}")
+    conv := g.producer("y") else return
+    print("pads {conv.attr_ints("pads")} strides {conv.attr_ints("strides")} group {conv.attr_int("group")}")
+    lr := g.nodes[2]
+    print("alpha {lr.attr_float("alpha")} note {lr.attr_str("note")} to {g.nodes[0].attr_int("to")}")
+    w := g.init("w32") else return
+    print("{w.name} {w.dims} type {w.dtype} {w.floats()?}")
+    for name in ["fd", "shape", "h", "bf", "i8"]
+        t := g.inits.get(name) else return
+        print("{name} {t.dims} count {t.count()} bytes {t.raw.len()} {t.floats()?}")
+    shape := g.inits.get("shape") else return
+    print("shape ints {shape.ints()?}")
+    fd := g.inits.get("fd") else return
+    fdi := fd.ints() else err
+        print("f32 ints: {err.why}")
+        []
+    print(fdi.len())
+    print("elem sizes {[onnx.elem_size(k) for k in [1, 7, 10, 16, 8]]}")
+    # external data
+    mut ex := tensor_head("big", [4], 1)
+    ex.add_varint(14, 1)
+    mut g2 := protobuf.new_message()
+    g2.add_message(5, ex)
+    show(model(g2))
+    # a size that does not fit the dims
+    mut bad := tensor_head("bad", [3], 1)
+    bad.add_bytes(9, bytes.from_list([0.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8()]))
+    mut g3 := protobuf.new_message()
+    g3.add_message(5, bad)
+    show(model(g3))
+    show(protobuf.encode(protobuf.new_message()))
+    show(b"\xff\xff")
+    lg := onnx.load("/no/such/file.onnx") else err
+        print("{err.kind}: {err.why.starts_with("/no/such/file.onnx: ")}")
+        return
+    print(lg.nodes.len())
+
+fn show(b bytes)
+    g := onnx.decode(b) else err
+        print("{err.kind}: {err.why}")
+        return
+    print("ok {g.nodes.len()}")

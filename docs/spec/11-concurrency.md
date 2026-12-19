@@ -1174,6 +1174,22 @@ fn main() ! Trapped
     print(h.wait()?)         # 2997
 ```
 
+
+**conc.par.29** — *(experimental)* `task.whole_rounds(n int) int` is the iteration count nearest `n` that a
+`par for` on all `task.threads()` workers splits (`conc.par.17`: at most four chunks a worker, each of
+`ceil(n / chunks)` iterations) into chunks of one size, as many as a multiple of the workers, so no worker idles while
+the last round runs. At each distance the larger count is tried first. It is `n` when `n` is no more than the workers or
+the pool has one thread. A program that cuts work into tasks of its own choosing (rows of a matrix product, say) asks it
+for the count; the result depends on `task.threads()`, so a program whose output depends on it is not deterministic
+across machines (`conc.par.1` holds only for results that do not). *(ADR 1650, provisional)*
+
+```ail rules=conc.par.29
+fn main()
+    task.set_threads(4)
+    print(task.whole_rounds(18))   # 16: four rounds of one iteration a worker
+    print(task.whole_rounds(11))   # 12
+    print(task.whole_rounds(3))    # 3: fewer than the workers
+```
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).
 `task.set_threads(n)` sets the cap to `n`, clamped to 1 to 64, from the next
