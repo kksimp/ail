@@ -3263,13 +3263,19 @@ fn Gate.std(mut self, tmp str)
         if not r.out.is_empty()
             self.red("std native-only {n}", r.out)
     mut uses := ""
+    mut names := Set[str]()
     for f in files
         if f == "types.ail" or STD_NATIVE_ONLY.contains(f)
             continue
         parts := f.slice(0, f.len() - 4).split("/")
         stem := parts[parts.len() - 1]
         dotted := if parts.len() == 2 and parts[0] == stem then stem else parts.join(".")
-        uses = "{uses}use std.{dotted}\n"
+        # Two modules with one last name (std.audio.conv, std.gpu.conv) import here under the dotted name with `_` (mod.use.6).
+        if names.contains(stem)
+            uses = "{uses}use std.{dotted} as {parts.join("_")}\n"
+        else
+            names.add(stem)
+            uses = "{uses}use std.{dotted}\n"
     dir := "{tmp}/std"
     fs.make_dir(dir) else return
     fs.write_text("{dir}/all_std.ail", "{uses}\nfn main()\n    print(1)\n") else return
