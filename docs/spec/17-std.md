@@ -1886,7 +1886,7 @@ its own children) can. The call then fails with `ProcError` of kind
 `over_memory`: `run_with` and `run_bytes_with` after the child has exited,
 `wait` for a `start_with` child; what the child wrote before stays readable from
 `out` and `err`. Only the child itself is measured, not processes it starts. A
-limit of 0 or less traps. Needs the `proc` and `io` capabilities. *(ADR XXXX)*
+limit of 0 or less traps. Needs the `proc` and `io` capabilities. *(ADR 1640)*
 
 ```ail rules=std.proc.22
 use std.proc
