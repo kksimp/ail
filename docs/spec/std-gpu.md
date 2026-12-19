@@ -645,7 +645,8 @@ buffer, and after committing it `step` encodes the next token's buffer while the
 the next call with the same options writes its inputs and commits that buffer at once). `Device.prepare(chunks, opts)` encodes
 chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
 as `run_chunks_with` does (`Device.submit_chunks(chunks, opts)` commits each chunk as it is encoded, as `run_chunks_with`, and
-returns the `Prepared` without waiting); after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
+returns the `Prepared` without waiting; on CUDA it launches the jobs and returns, and `wait_prepared` waits for them; on Vulkan
+it waits before returning; until `wait_prepared` the program writes no buffer the jobs read and runs nothing else on the device); after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
 the first's start (0 when the device reports none). `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
