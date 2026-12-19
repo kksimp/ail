@@ -903,6 +903,21 @@ fn main()
     print(env.get("AIL_SPEC_UNSET") else "unset")   # unset
 ```
 
+**std.env.9** — `executable() str?` returns the full path of the file the
+system is running, whatever name or path started it, or `none` when the system
+won't say. Under `ail run` it is the built program. Starting it runs another
+copy of the program (`env.program()` is the path as it was given, which may be
+a bare name found on `PATH`). It needs the `env` capability. *(ADR 9001)*
+
+```ail rules=std.env.9
+use std.env
+use std.path
+
+fn main()
+    exe := env.executable() else "/"
+    print(path.is_abs(exe))   # true
+```
+
 ## Paths: `std.path`
 
 **std.path.1** — `std.path` works on path text only: it never touches the
