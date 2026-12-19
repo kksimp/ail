@@ -34,6 +34,24 @@ fn bytes_concat(a str, b str) str
     copy_bytes(r + 16 + n, q + 16, m)
     str_at(r)
 
+## `bytes.concat(parts)` (type.bytes.13): the parts in order, copied once
+## into one allocation (kksimp/ail#2741).
+fn bytes_concat_list(xs List[int]) str
+    q := list_addr(xs)
+    k := load64(q)
+    items := load64(q + 16)
+    mut n := 0
+    for i in 0..k
+        n += load64(load64(items + 8 * i))
+    r := bytes_new(n)
+    mut at := r + 16
+    for i in 0..k
+        e := load64(items + 8 * i)
+        m := load64(e)
+        copy_bytes(at, e + 16, m)
+        at += m
+    str_at(r)
+
 ## Whether `sub` occurs in `b` at `at` (it fits).
 fn bytes_has_at(p int, q int, at int, m int) bool
     mut i := 0
@@ -262,6 +280,15 @@ fn vec_f16w(src int, dst int, n int)
     for i in 0..n
         storef(dst + 8 * i, bytes_conv_f16_bits(load8(src + 2 * i) + load8(src + 2 * i + 1) * 256))
 
+## The `n` (a multiple of 8, not 0) doubles at `src` to half-precision numbers at `dst`, each `bytes_conv_f16_pack`:
+## an assembled kernel on x86-64 (`vcvtpd2ps` rounding to odd, then `vcvtps2ph`) and ARM64 (`fcvtxn`, `fcvtn`); this
+## body is its definition.
+fn vec_f16n(src int, dst int, n int)
+    for i in 0..n
+        h := bytes_conv_f16_pack(load64(src + 8 * i))
+        store8(dst + 2 * i, h.bit_and(255))
+        store8(dst + 2 * i + 1, h.shr(8))
+
 fn vec_bf16w(src int, dst int, n int)
     for i in 0..n
         storef(dst + 8 * i, bytes_conv_bf16_bits(load8(src + 2 * i) + load8(src + 2 * i + 1) * 256))
@@ -270,6 +297,13 @@ fn vec_bf16w(src int, dst int, n int)
 ## rounded once from the double (`xs.push_f16_le(x)`, type.bytes.21): overflow gives an infinity, a result
 ## under the smallest subnormal gives a signed zero, and NaN stays a quiet NaN of the same sign.
 fn bytes_conv_f16_pack(b int) int
+    # A normal half (2^-14 <= |x| < 2^16) without a branch on the rounding: the carry of `rem + 2^41 - 1 + (h & 1)`
+    # into bit 42 is the round up, ties to even, and a carry out of the top makes the infinity, as below.
+    ab := b.bit_and(9223372036854775807)
+    if ab >= 4544132024016830464 and ab < 4679240012837945344
+        h := ab.shr(42) - 1032192
+        up := (ab.bit_and(4398046511103) + h.bit_and(1) + 2199023255551).shr(42)
+        return b.shr(63).bit_and(1).shl(15).bit_or(h + up)
     sign := b.shr(63).bit_and(1).shl(15)
     e := b.shr(52).bit_and(2047)
     m := b.bit_and(4503599627370495)

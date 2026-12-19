@@ -1,0 +1,44 @@
+# conc.task.1, conc.task.8: a task's arguments are its own copies, and a finished task in a
+# `TaskGroup` keeps its result until `wait_all` but not its arguments. An accept loop that
+# adds every connection's task to one group, and never waits, must not grow by them: the
+# group lets go of the tasks that finished without a trap.
+use std.gc
+
+N := 3000
+
+fn work(rows List[int], i int)
+    if rows.len() + i < 0
+        print("never")
+
+fn bad(xs List[int], i int)
+    print(xs[i])
+
+fn live() int
+    gc.stats().get("live_bytes") else -1
+
+fn main()
+    g := TaskGroup()
+    for i in 0..N
+        # 64 KiB of arguments a task.
+        g.add(spawn work([i for _ in 0..8192], i))
+    # Let them finish, then churn so that collections run with them finished.
+    time.sleep_ms(200)
+    mut keep := 0
+    for r in 0..4000
+        row := [r for _ in 0..1024]
+        keep += row.len()
+    # Kept, the arguments would be N * 64 KiB = 192 MiB.
+    print("arguments released: {live() < 64 * 1024 * 1024}, {keep}")
+    g.wait_all() else return
+    # The tasks that finished are let go; one that trapped is still reported.
+    h := TaskGroup()
+    for i in 0..300
+        h.add(spawn work([i], i))
+    h.add(spawn bad([1, 2], 5))
+    time.sleep_ms(50)
+    for i in 0..300
+        h.add(spawn work([i], i))
+    h.wait_all() else err
+        print("trap reported: {err.rule}")
+        return
+    print("trap lost")

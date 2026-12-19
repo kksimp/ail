@@ -274,6 +274,35 @@ fn main()
             if not ok
                 bad += 1
                 print("differs: {NAMES[fmt]} {k} tokens nb {nb} rows {rows}")
+    # Sixteen tokens (the `smmla` kernels on ARM64 with FEAT_I8MM: two rows at a time, an odd last row paired with
+    # itself), every row count from 1 to 9.
+    mut g2 := Rng(s: 9071)
+    mut cases16 := 0
+    mut bad16 := 0
+    for fmt in 0..3
+        k := 16
+        for rows in 1..10
+            nb := 1 + g2.next(3)
+            r0 := g2.next(2)
+            w := weights(mut g2, fmt, r0 + rows, nb, 0)
+            xs := [[act(mut g2) for _c in 0..256 * nb] for _t in 0..k]
+            mut all := List[u8]()
+            for x in xs
+                all.push_bytes(i8s(x))
+            sx := [(g2.next(2001) - 1000).to_float() / 64.0 for _i in 0..nb * k]
+            mut ys := List[float]()
+            call(fmt, mut ys, w, bytes.from_list(all).block_i8(256 * nb), sx, nb, r0, r0 + rows)
+            cases16 += 1
+            mut ok := ys.len() == rows * k
+            for t in 0..k
+                st := [sx[b * k + t] for b in 0..nb]
+                for r in 0..rows
+                    if ok and ys[r * k + t] != ref_row(gr, fmt, w, 0, r0 + r, nb, [xs[t]], st)
+                        ok = false
+            if not ok
+                bad16 += 1
+                print("differs: {NAMES[fmt]} {k} tokens nb {nb} rows {rows}")
+    print("sixteen tokens: cases {cases16}, differ {bad16}")
     # No rows: nothing pushed.
     mut ys := List[float]()
     ys.rows_iq2_s(

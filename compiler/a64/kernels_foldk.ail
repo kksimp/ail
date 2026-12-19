@@ -9,7 +9,10 @@
 use codegen
 
 pub fn is_foldk_kernel(name str) bool
-    name == "rt.vec_fold_q4kk" or name == "rt.vec_fold_q5kk" or name == "rt.vec_fold_q6kk"
+    name == "rt.vec_fold_q4kk"
+        or name == "rt.vec_fold_q5kk"
+        or name == "rt.vec_fold_q6kk"
+        or name == "rt.vec_fold_q4kks"
 
 ## `scvtf vd.2d, vn.2d`, `ldr h<t>, [x<n>, #off]` and `fcvt d<d>, h<n>`.
 fn fk_scvtf(mut a Asm, d int, n int)
@@ -25,12 +28,16 @@ pub fn gen_foldk_kernel(mut a Asm, name str)
     if name == "rt.vec_fold_q6kk"
         fold_q6kk(mut a)
     elif name == "rt.vec_fold_q5kk"
-        fold_q4kk(mut a, 176)
+        fold_q4kk(mut a, 176, false)
+    elif name == "rt.vec_fold_q4kks"
+        fold_q4kk(mut a, 144, true)
     else
-        fold_q4kk(mut a, 144)
+        fold_q4kk(mut a, 144, false)
 
-## `sbytes` the bytes of a super-block: 144 for Q4_K, 176 for Q5_K (`rt.vec_fold_q5kk`, rt/native/rows_q5kk.ail).
-fn fold_q4kk(mut a Asm, sbytes int)
+## `sbytes` the bytes of a super-block: 144 for Q4_K, 176 for Q5_K (`rt.vec_fold_q5kk`, rt/native/rows_q5kk.ail). `sf`
+## (`rt.vec_fold_q4kks`, type.bytes.98): the fold in singles, two tokens in the low half of each of v0 to v7
+## (`fold_q4kk_s`), widened to doubles when stored.
+fn fold_q4kk(mut a Asm, sbytes int, sf bool)
     row := a.label()
     sb := a.label()
     endsb := a.label()
@@ -46,18 +53,23 @@ fn fold_q4kk(mut a Asm, sbytes int)
     for u in 0..8
         a.scvtf(u, 31)
     a.bind(sb)
-    fk_ldr_h(mut a, 30, 5, 0)
-    fk_fcvt_dh(mut a, 30, 30)
-    a.vdup(30, 30)
-    fk_ldr_h(mut a, 31, 5, 2)
-    fk_fcvt_dh(mut a, 31, 31)
-    a.vdup(31, 31)
+    for e in [(30, 0), (31, 2)]
+        fk_ldr_h(mut a, e.0, 5, e.1)
+        if sf
+            a.fcvt_sh(e.0, e.0)
+            a.vdup2s_s0(e.0, e.0)
+        else
+            fk_fcvt_dh(mut a, e.0, e.0)
+            a.vdup(e.0, e.0)
     a.alu_rr("add", 12, 1, 10)
     for u in 0..8
         if u > 0 and u % 2 == 0
             a.ldr(13, 0, 96)
             a.cmp_ri(13, u / 2)
             a.b_cond(LS, endsb)
+        if sf
+            fold_q4kk_s(mut a, u)
+            continue
         a.ldr_q(16, 1, 16 * u)
         fk_scvtf(mut a, 16, 16)
         a.vop("fmul", 16, 30, 16)
@@ -80,7 +92,11 @@ fn fold_q4kk(mut a Asm, sbytes int)
             a.ldr(13, 0, 96)
             a.cmp_ri(13, u / 2)
             a.b_cond(LS, done)
-        a.str_q(u, 8, 16 * u)
+        if sf
+            a.vcvtl(16, u)
+            a.str_q(16, 8, 16 * u)
+        else
+            a.str_q(u, 8, 16 * u)
     a.bind(done)
     a.alu_rr("add", 8, 8, 11)
     a.str(8, 0, 80)
@@ -97,6 +113,23 @@ fn fold_q4kk(mut a Asm, sbytes int)
     a.str(12, 0, 16)
     a.cbnz(12, row)
     a.ret()
+
+## Tokens `2u` and `2u + 1` in singles: `sumi` and `summs` (64-bit, exact in 32) narrowed (`xtn`) and made singles (`scvtf`),
+## `t = fma(d, sumi, -(dmin * summs))` (`fmul`, `fneg`, `fmla`), `sx` made singles (`fcvtn`) and `acc = fma(sx, t, acc)` in
+## v`u`; `d` and `dmin` singles in v30 and v31.
+fn fold_q4kk_s(mut a Asm, u int)
+    a.ldr_q(16, 1, 16 * u)
+    a.vxtn2s(16, 16)
+    a.vscvtf2s(16, 16)
+    a.ldr_q(17, 12, 16 * u)
+    a.vxtn2s(17, 17)
+    a.vscvtf2s(17, 17)
+    a.vfmul2s(17, 31, 17)
+    a.vfneg2s(17, 17)
+    a.vfmla2s(17, 30, 16)
+    a.ldr_q(18, 2, 16 * u)
+    a.vcvtn(18, 18)
+    a.vfmla2s(u, 18, 17)
 
 ## `ldrsb x<t>, [x<n>, #off]`: a signed byte.
 fn fk_ldrsb(mut a Asm, t int, n int, off int)

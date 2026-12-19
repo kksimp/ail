@@ -91,13 +91,20 @@ static inline float mf_scale(ushort h, int sfmt) {
 // nibbles and 2c + 1 in its high ones), weight = d * sc[j] * q - dmin * m[j]. 6 GGUF Q6_K: blocks of 210 bytes (ql 128, qh 64,
 // 16 i8 scales, d), weight `i` of a block (half n = i / 128, k = i % 128 / 32, l = i % 32) = d * sc[8n + l / 16 + 2k] * (q - 32)
 // with q the low (k < 2) or high nibble of ql[64n + 32 (k % 2) + l] and bits 2k, 2k + 1 of qh[32n + l] on top. A step of 32
-// columns is one sub-block (Q4_K) or one k of a half (Q6_K); a thread unpacks 16 of its weights.
+// columns is one sub-block (Q4_K) or one k of a half (Q6_K); a thread unpacks 16 of its weights. 8 GGUF Q8_0: rows of
+// `cols / 32` blocks of 34 bytes (d, a half; 32 i8 weights), weight = d * q; a step of 32 columns is one block.
 #ifndef MF_FMT
 #define MF_FMT 0
 #endif
 
 // The 16 weights of columns `k0 + 16 hh ..` of the row at `rp` (its first byte) in a K format, into `v`.
 static inline void mf_kweights(device const uchar *rp, int k0, int hh, thread float *v) {
+#if MF_FMT == 8
+    device const uchar *bp = rp + ulong(k0 / 32) * 34ul;
+    float d = float(as_type<half>(ushort(uint(bp[0]) | (uint(bp[1]) << 8))));
+    device const uchar *q = bp + 2 + 16 * hh;
+    for (int e = 0; e < 16; e++) v[e] = d * float(as_type<char>(q[e]));
+#else
     int blk = k0 / 256;
     int i = k0 % 256;
 #if MF_FMT == 4
@@ -134,6 +141,7 @@ static inline void mf_kweights(device const uchar *rp, int k0, int hh, thread fl
         int q = ((ql[e] >> qs) & 15) | (((qh[e] >> (2 * k)) & 3) << 4);
         v[e] = sc * float(q - 32);
     }
+#endif
 #endif
 }
 
@@ -188,7 +196,7 @@ kernel void MF_NAME(
 #if MF_FMT == 0
     device const uchar *wp = w + ulong(row) * ulong(rb) + ulong(lb);
 #else
-    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210));
+    device const uchar *wp = w + ulong(row) * ulong(MF_FMT == 8 ? cols / 32 * 34 : cols / 256 * (MF_FMT == 4 ? 144 : 210));
 #endif
     int st = int(sg) % MF_NT * (8 * MF_SGT);
     int sr = int(sg) / MF_NT * (8 * MF_SGR);
@@ -308,7 +316,7 @@ kernel void gemm_c16(
 #if MF_FMT == 0
     device const uchar *wp = w + ulong(row) * ulong(rb) + ulong(lb);
 #else
-    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210));
+    device const uchar *wp = w + ulong(row) * ulong(MF_FMT == 8 ? cols / 32 * 34 : cols / 256 * (MF_FMT == 4 ? 144 : 210));
 #endif
     int st = int(sg) % 2 * (MF_BT / 2);
     int sr = int(sg) / 2 * 32;

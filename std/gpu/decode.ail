@@ -223,34 +223,12 @@ pub fn Ops.fold(
 ## type on the CPU, Metal's `float` with fast math off and contraction off on the GPU), `exp` is `exp32`, a dot is the
 ## 16-lane order of std.tensor.5 with each product and sum rounded to `f32` (`dot32`), so CPU and GPU give the same bits.
 
-## 2^k as `f32`, for -126 <= k <= 127.
-fn pow2_32(k int) f32
-    mut l := List[u8]()
-    l.push_u32_le((k + 127) << 23)
-    bytes.from_list(l).f32_le(0).to_f32()
-
 ## `x.exp()` of the f32 profile (std.gpu.26): 0 below -87, infinity from 88 on (a NaN stays), otherwise Cephes' `expf`:
 ## `x = k ln2 + r` with `k = floor(x * log2e + 0.5)`, `r = (x - k * C1) - k * C2`, `e^r = (((((P0 r + P1) r + P2) r + P3) r + P4)
 ## r + P5) r r + r + 1`, times `2^k`. Within about 2 units of the last place of the true value.
 pub fn exp32(x f32) f32
-    if x != x
-        return x
-    if x >= 88.0.to_f32()
-        return 1.0.to_f32() / 0.0.to_f32()
-    if x < (-87.0).to_f32()
-        return 0.0.to_f32()
-    fx := (x * 1.44269504088896341.to_f32() + 0.5.to_f32()).floor()
-    mut r := x - fx * 0.693359375.to_f32()
-    r = r - fx * (-2.12194440e-4).to_f32()
-    z := r * r
-    mut y := 1.9875691500E-4.to_f32()
-    y = y * r + 1.3981999507E-3.to_f32()
-    y = y * r + 8.3334519073E-3.to_f32()
-    y = y * r + 4.1665795894E-2.to_f32()
-    y = y * r + 1.6666665459E-1.to_f32()
-    y = y * r + 5.0000001201E-1.to_f32()
-    y = y * z + r + 1.0.to_f32()
-    y * pow2_32(fx.to_float().to_int())
+    # type.num.20: `exp` of an `f32` has these operations (rt/native/exp32.ail), on vector lanes in a loop.
+    x.exp()
 
 ## `xs.dot(ys)` of the f32 profile (std.gpu.26): product `i` is rounded to `f32` and added to partial sum `i % 16` for the first
 ## `16 * (n / 16)`, the sums halve (`s[i] += s[i + h]`, h = 8, 4, then `(s0 + s2) + (s1 + s3)`), the other products are added to

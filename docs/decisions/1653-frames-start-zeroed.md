@@ -1,4 +1,4 @@
-# 1652. Native stack frames start zeroed
+# 1653. Native stack frames start zeroed
 
 - **Status:** Accepted
 - **Date:** 2026-12-19

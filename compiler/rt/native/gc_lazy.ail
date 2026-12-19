@@ -31,6 +31,10 @@ SW_GROW := 32
 fn gc_lazy_start(top_i int) bool
     if hs(26) != 0 or hs(LK_STATE) != 0 or hs(H_SWEAGER) != 0 or top_i == 0
         return false
+    # With threads the collection sweeps at once: a lazy batch is paid under the
+    # allocation lock, so every other thread that allocates waits for it (#2727).
+    if load64(global(MULTI)) != 0
+        return false
     # Block 0 counts the live and unscanned bytes of the whole sweep.
     r := gc_sweep_block(0)
     store64(r + 8 * 112, 0)

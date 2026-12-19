@@ -1,0 +1,60 @@
+# native.flat.2: a struct of texts keeps its lists in place when the program also holds
+# such lists in a table's values, a `Mutex`, a channel or a `select`, builds them from a
+# literal, and reads them with `filter`, `find`, `extend` and `concat`. Values stay
+# independent (own.val.1); the golden is what lists of objects give (AIL_OPT_OFF=flat).
+struct Pair
+    name str
+    value str
+
+struct Entry
+    pairs List[Pair]
+    hits int
+
+fn names(ps List[Pair]) str
+    mut out := ""
+    for p in ps
+        out = "{out}{p.name}={p.value};"
+    out
+
+fn main()
+    lit := [Pair(name: "a", value: "1"), Pair(name: "b", value: "2"), Pair(name: "c", value: "3")]
+    print(names(lit))
+    # A table whose values hold such lists: copies of the table and of an entry are their own.
+    mut tab := Map[str, Entry]()
+    tab["x"] = Entry(pairs: lit, hits: 0)
+    mut copy := tab
+    copy["x"].pairs.push(Pair(name: "d", value: "4"))
+    if e := tab.get("x")
+        print(names(e.pairs))
+    print(names(copy["x"].pairs))
+    for v in copy.values()
+        print(v.pairs.len())
+    # A Mutex and a channel hold the list as one value.
+    cell := Mutex(lit)
+    with cell as mut ps
+        ps.push(Pair(name: "m", value: "9"))
+    print(names(cell.get()))
+    print(names(lit))
+    ch := Channel[List[Pair]](2)
+    ch.send(lit)
+    ch.close()
+    other := Channel[List[Pair]](1)
+    other.close()
+    while true
+        select
+            got := ch.recv() => print(names(got))
+            got := other.recv() => print("other {got.len()}")
+            closed => break
+    # filter, find, extend (also onto itself) and concat.
+    kept := lit.filter(|p| p.name != "b")
+    print(names(kept))
+    if f := lit.find(|p| p.value == "3")
+        print(f.name)
+    mut grown := kept
+    grown.extend(lit)
+    print(names(grown))
+    grown.extend(grown)
+    print(grown.len())
+    both := kept.concat(lit)
+    print(names(both))
+    print(names(kept))

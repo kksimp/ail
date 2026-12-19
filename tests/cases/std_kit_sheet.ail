@@ -1,0 +1,97 @@
+## std.kit.8: the sheet module of the widget kit, driven with no host.
+use std.app
+use std.kit
+use std.kit.sheet
+
+fn trash_alert() sheet.Alert
+    sheet.Alert(
+        title: "Move this take to the Trash?",
+        message: "“Take 3” and its plan, words and layers go to the Trash. You can put them back from there.",
+        buttons: [
+            sheet.alert_button("trash", "Move to Trash", sheet.Role.Destructive),
+            sheet.alert_button("cancel", "Cancel", sheet.Role.Cancel),
+        ],
+    )
+
+fn sheet_slides_in_and_out()
+    mut s := sheet.Sheet.new()
+    s.open("disk", 600.0, 560.0, 1000.0)
+    _, y0, _, _ := s.rect(900.0, 52.0, 1000.0)
+    assert_eq(y0, 52.0 - 560.0)
+    x, y1, _, _ := s.rect(900.0, 52.0, 1000.0 + sheet.SHEET_IN)
+    assert_eq((x, y1), (150.0, 52.0))
+    assert(s.moving(1100.0), "sliding")
+    assert(not s.moving(1300.0), "in place")
+    s.close(2000.0)
+    assert(not s.is_open(), "shut")
+    assert(s.moving(2100.0), "sliding out")
+    s.tick(2000.0 + sheet.SHEET_OUT)
+    assert_eq(s.leaving, "")
+
+fn sheet_blocks_the_window()
+    mut s := sheet.Sheet.new()
+    s.open("history", 460.0, 400.0, 0.0)
+    mut c := kit.Canvas.new()
+    c.hit("under", 0.0, 0.0, 900.0, 600.0)
+    assert(s.begin(mut c, 900.0, 600.0, 52.0, kit.Palette.dark(), 1000.0), "drawn")
+    sheet.end_sheet(mut c)
+    assert_eq(c.at(10.0, 10.0), "sheet:block")
+
+fn wrap_fills_lines()
+    u := kit.Ui.new(false)
+    mut c := kit.Canvas.new()
+    # Estimated 11-point text: 6.05 points a character.
+    assert_eq(sheet.wrap(u, mut c, "aa bb cc dd", 31.0, 11.0), ["aa bb", "cc dd"])
+    assert_eq(
+        sheet.wrap(u, mut c, "averyveryverylongword b", 31.0, 11.0),
+        ["averyveryverylongword", "b"],
+    )
+    assert_eq(sheet.wrap(u, mut c, "", 31.0, 11.0), List[str]())
+    assert(c.miss.len() > 0, "asks the host for the widths")
+
+fn alert_keys_and_layout()
+    a := trash_alert()
+    u := kit.Ui.new(false)
+    assert_eq(a.key("escape"), "cancel")
+    assert_eq(a.key("return"), none)
+    mut c := kit.Canvas.new()
+    assert(not a.side_by_side(u, mut c), "Move to Trash is too wide to share a row")
+    a.draw(u, mut c, 0.0, 0.0)
+    h := a.height(u, mut c)
+    assert_eq(c.at(130.0, h - sheet.ALERT_PAD - 5.0), "alert:cancel")
+    assert_eq(
+        c.at(130.0, h - sheet.ALERT_PAD - sheet.BUTTON_H - sheet.BUTTON_GAP - 5.0),
+        "alert:trash",
+    )
+
+fn measured_widths_decide_the_layout()
+    a := trash_alert()
+    mut u := kit.Ui.new(false)
+    u.widths["13.0|400|Move to Trash"] = 70.0
+    mut c := kit.Canvas.new()
+    assert(a.side_by_side(u, mut c), "measured narrow enough")
+
+fn two_short_buttons_share_a_row()
+    a := sheet.Alert(title: "Restore this version?", message: "", buttons: [
+        sheet.alert_button("cancel", "Cancel", sheet.Role.Cancel),
+        sheet.alert_button("ok", "Restore", sheet.Role.Default),
+    ])
+    u := kit.Ui.new(true)
+    mut c := kit.Canvas.new()
+    assert(a.side_by_side(u, mut c), "side by side")
+    assert_eq(a.key("return"), "ok")
+    assert_eq(a.height(u, mut c), sheet.ALERT_PAD + 17.0 + 18.0 + sheet.BUTTON_H + sheet.ALERT_PAD)
+
+fn main()
+    sheet_slides_in_and_out()
+    print("sheet_slides_in_and_out")
+    sheet_blocks_the_window()
+    print("sheet_blocks_the_window")
+    wrap_fills_lines()
+    print("wrap_fills_lines")
+    alert_keys_and_layout()
+    print("alert_keys_and_layout")
+    measured_widths_decide_the_layout()
+    print("measured_widths_decide_the_layout")
+    two_short_buttons_share_a_row()
+    print("two_short_buttons_share_a_row")

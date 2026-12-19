@@ -495,7 +495,7 @@ earlier call left at that depth, so the conservative scan of `mem.gc.2` does not
 object of a returned call for a root. A slot keeps its value after its last use, so a frame
 still running can keep a dead object alive until the slot is written again or the function
 returns (`mem.gc.3`). `AIL_OPT_OFF=framezero` at build time leaves frames as the stack had
-them (for measurement). Output does not change. *(ADR 1652)*
+them (for measurement). Output does not change. *(ADR 1653)*
 
 ```ail rules=mem.gc.12
 fn total(n int) int
