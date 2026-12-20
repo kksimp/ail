@@ -124,7 +124,21 @@ fn main() ! gpu.GpuError
     near(br.read_f32(nt * c), wrm, "rms_mod")
     # the halves paired: List.rope's rotation of the normed heads
     bqh := buf(dev, [0.0 for _i in 0..nt * nh * hd])?
-    dev.run_all([k.norm_rope_h(buf(dev, x)?, buf(dev, w)?, buf(dev, cs)?, buf(dev, sn)?, bqh, c, 0, nh, hd, 0.00001, 1, nt, [])])?
+    dev.run_all([k.norm_rope_h(
+        buf(dev, x)?,
+        buf(dev, w)?,
+        buf(dev, cs)?,
+        buf(dev, sn)?,
+        bqh,
+        c,
+        0,
+        nh,
+        hd,
+        0.00001,
+        1,
+        nt,
+        [],
+    )])?
     mut wqh := List[float]()
     for t in 0..nt
         mut hv := List[float]()
@@ -141,7 +155,25 @@ fn main() ! gpu.GpuError
     akv := [((i * 17) % 37).to_float() / 37.0 - 0.5 for i in 0..na * 90]
     bao := buf(dev, [0.0 for _i in 0..na * 4 * ahd])?
     for win in [0, 5]
-        dev.run_all([k.attn(buf(dev, aq)?, buf(dev, akv)?, buf(dev, akv)?, bao, na, na, 2, 2, ahd, 0.3, win, 170, 3, 90, 5, 90, 7)])?
+        dev.run_all([k.attn(
+            buf(dev, aq)?,
+            buf(dev, akv)?,
+            buf(dev, akv)?,
+            bao,
+            na,
+            na,
+            2,
+            2,
+            ahd,
+            0.3,
+            win,
+            170,
+            3,
+            90,
+            5,
+            90,
+            7,
+        )])?
         mut wa := List[float]()
         for t in 0..na
             for h in 0..4
@@ -149,7 +181,10 @@ fn main() ! gpu.GpuError
                 lo := if win > 0 then (t - win).max(0) else 0
                 hi := if win > 0 then (t + win + 1).min(na) else na
                 qv := aq[t * 170 + 3 + h * ahd..t * 170 + 3 + (h + 1) * ahd]
-                sc := [qv.dot(akv[p * 90 + 5 + g * ahd..p * 90 + 5 + (g + 1) * ahd]) * 0.3 for p in lo..hi]
+                sc := [
+                    qv.dot(akv[p * 90 + 5 + g * ahd..p * 90 + 5 + (g + 1) * ahd]) * 0.3
+                    for p in lo..hi
+                ]
                 mx := sc.max() else 0.0
                 e := [(z - mx).exp() for z in sc]
                 tot := e.sum()
