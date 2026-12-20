@@ -28,6 +28,12 @@ pub struct Conv1d
     pub stride int
     pub pad int
     pub dil int
+    ## With `oc` a multiple of 16 and `k` at most `4 stride`: `w` again in panels of 16 output channels
+    ## for `mm32_panels` (type.bytes.100), number `p` of channel `16 j + r` at byte
+    ## `4 (16 k ic j + 16 p + r)`; else empty. The tiles take each output's `k` input rows as a copy, so
+    ## a conv with many taps a step (a positional conv's 128) stays on `scores32_f32_singles`, which
+    ## reads its windows in place.
+    pan List[u8]
 
 ## A transposed conv (std.audio.32): `s * oc` heads of `m * ic` numbers, `m = ceil(k / s)`; head
 ## `r * oc + o` is output phase `r` of channel `o` over input rows `q - m + 1..q`, in singles as
@@ -113,7 +119,29 @@ pub fn conv1d(
             for i in 0..ic
                 w.push(weight[(o * ic + i) * k + j].to_f32())
     b := if bias.len() == 0 then [0.0 for _ in 0..oc] else bias
-    Conv1d(w: w, b: b, ic: ic, oc: oc, k: k, stride: stride, pad: pad, dil: dil)
+    Conv1d(
+        w: w,
+        b: b,
+        ic: ic,
+        oc: oc,
+        k: k,
+        stride: stride,
+        pad: pad,
+        dil: dil,
+        pan: if k <= 4 * stride then conv_panels(w, oc, k * ic) else List[u8](),
+    )
+
+## `w` (`oc` rows of `hd`) in panels of 16 rows for `mm32_panels`, or empty when `oc` is not a multiple of 16.
+fn conv_panels(w List[f32], oc int, hd int) List[u8]
+    mut o := List[u8]()
+    if oc % 16 != 0
+        return o
+    o.reserve(4 * oc * hd)
+    for j in 0..oc / 16
+        for p in 0..hd
+            for r in 0..16
+                o.push_f32_le(w[(16 * j + r) * hd + p].to_float())
+    o
 
 ## Output rows of `c` over `nt` input rows: `(nt + 2 pad - dil (k - 1) - 1) / stride + 1`, at least 0.
 pub fn Conv1d.out_len(self, nt int) int
@@ -167,6 +195,20 @@ fn push_row(mut keys List[u8], x List[f32], nt int, c int, t int, s Snake)
     for i in 0..c
         keys.push_f32_le(snake_one(s, i, x[b + i].to_float()))
 
+## `push_row` as `float`s (each the `f32` it would push).
+fn push_row_f(mut rs List[float], x List[f32], nt int, c int, t int, s Snake)
+    if t < 0 or t >= nt
+        for _ in 0..c
+            rs.push(0.0)
+        return
+    b := t * c
+    if s.a.len() == 0
+        for i in 0..c
+            rs.push(x[b + i].to_float())
+        return
+    for i in 0..c
+        rs.push(snake_one(s, i, x[b + i].to_float()).to_f32().to_float())
+
 ## Products of `rep` heads of `hd` numbers with `n` keys from byte 0, `step` bytes apart, head-major, at
 ## most 1,024 heads a call.
 fn products(
@@ -198,11 +240,25 @@ fn conv_task(c Conv1d, x List[f32], nt int, s Snake, lo int, hi int) List[f32]
         if nj > 0
             t0 := lo + r0
             nr := (nj - 1) * c.stride + c.k
-            mut keys := List[u8]()
-            keys.reserve(nr * c.ic * 4)
-            for u in 0..nr
-                push_row(mut keys, x, nt, c.ic, t0 * c.stride - c.pad + u * c.dil, s)
-            products(mut y, c.w, 0, c.oc, c.k * c.ic, keys, 4 * c.ic * c.stride, nj)
+            if c.pan.len() > 0
+                # Register tiles (`mm32_panels`): output `j`'s window, `k` rows from row `j stride`, as its head;
+                # the numbers come key-major, `[j][o]`.
+                mut rs := List[float]()
+                rs.reserve(nr * c.ic)
+                for u in 0..nr
+                    push_row_f(mut rs, x, nt, c.ic, t0 * c.stride - c.pad + u * c.dil, s)
+                hd := c.k * c.ic
+                mut hs := List[float]()
+                hs.reserve(nj * hd)
+                for j in 0..nj
+                    hs.extend(rs[j * c.stride * c.ic..j * c.stride * c.ic + hd])
+                y.mm32_panels(hs, 0, nj, hd, c.pan, 0, c.oc)
+            else
+                mut keys := List[u8]()
+                keys.reserve(nr * c.ic * 4)
+                for u in 0..nr
+                    push_row(mut keys, x, nt, c.ic, t0 * c.stride - c.pad + u * c.dil, s)
+                products(mut y, c.w, 0, c.oc, c.k * c.ic, keys, 4 * c.ic * c.stride, nj)
         ys.push(y)
         counts.push(nj)
     mut out := List[f32]()
@@ -212,7 +268,8 @@ fn conv_task(c Conv1d, x List[f32], nt int, s Snake, lo int, hi int) List[f32]
         j := i / c.dil
         nj := counts[r0]
         for o in 0..c.oc
-            out.push((ys[r0][o * nj + j] + c.b[o]).to_f32())
+            v := if c.pan.len() > 0 then ys[r0][j * c.oc + o] else ys[r0][o * nj + j]
+            out.push((v + c.b[o]).to_f32())
     out
 
 ## A transposed conv from PyTorch's weight layout `[ic, oc, k]` (std.audio.32).
