@@ -46,3 +46,15 @@ loop stayed scalar. `exp` already runs in lanes with the scalar function's bits 
 Measured on x86-64 (AVX2, two lanes), 4096 elements, cloud container: `tanh` 127-147 ms against 182-186 ms scalar,
 `erf` 212-218 ms against 233-259 ms (3000 passes). The gain is modest because every branch of the scalar function is
 computed in every lane and the divides do not shrink; four lanes and fewer divides are the next lever.
+
+## Amendment (2026-12-20, provisional: number from the integrator): `erf` stays scalar
+
+Measured on the cloud x86-64 container (Vec4 lanes, one thread, 8M numbers a pass): the lanes of `erf` took 12.5-14.5 ns a
+number against 12.0-12.1 ns for the scalar call on arguments spread over [-2.8, 2.8], and 14.6-15.1 ns against 4.8-6.2 ns on GELU-sized
+arguments (|x| < 1.13), where the scalar function takes its cheap first ranges. The lanes compute all four ranges with
+seven divides (three quotients, `1 / x^2`, `r / x` and one in each `exp`); one division for the three quotients made no
+measurable difference. Ail-LLM's Demucs port (GELU over the transformer's activations, 4 threads, 20 s song) ran
+12.4-12.6 s with `erf` scalar against 12.9-13.1 s with it in lanes, the stems bit-identical. So compiler/mir/vecmap.ail
+no longer takes `rt.float_erf`, and vecmath.ail's `erf` expansion is removed; `tanh` and `ln` keep their lanes.
+Rejected: a branch in the vector body that skips the ranges no lane needs (the lane pass is one block); measured
+first with only the two cheap ranges in lanes, 6.6 ns against the scalar 4.8 ns, so it would not pay either.

@@ -1288,14 +1288,15 @@ fn main()
     print(dot(a, b))
 ```
 
-**native.vec.11** — A loop of native.vec.7 may also call `tanh`, `erf` and `ln` (type.num.21) on a `float` computed
-in the body. A lane runs the operations of the scalar function (`float_tanh` over `float_expm1`, `float_erf` and
-`float_ln`, the fdlibm functions of the runtime), in the same order and without fused multiply-add, every branch
-computed and picked by a mask, and the two `exp` of `erf` are the lanes of native.vec.7; so every lane has the bits
-of the scalar function. A pass in which a lane has a NaN writes nothing and leaves the vector loops, as for `exp`, and
-the remaining iterations run one at a time; for `ln` so does a lane whose argument is not a normal positive finite
-number. A body with `tanh`, `erf` or `ln` may not store before it.
-`AIL_OPT_OFF=vexp` keeps such a loop scalar, and on ARM64 it stays scalar always, where the lanes measured slower. *(ADR 1432)*
+**native.vec.11** — A loop of native.vec.7 may also call `tanh` and `ln` (type.num.21) on a `float` computed in the
+body. A lane runs the operations of the scalar function (`float_tanh` over `float_expm1` and `float_ln`, the fdlibm
+functions of the runtime), in the same order and without fused multiply-add, every branch computed and picked by a
+mask; so every lane has the bits of the scalar function. A pass in which a lane has a NaN writes nothing and leaves the
+vector loops, as for `exp`, and the remaining iterations run one at a time; for `ln` so does a lane whose argument is
+not a normal positive finite number. A body with `tanh` or `ln` may not store before it. A loop that calls `erf` stays
+scalar: its lanes measured slower than the scalar function. `AIL_OPT_OFF=vexp` keeps such a loop scalar, and on ARM64
+it stays scalar always, where the lanes measured slower. *(ADR 1432; erf scalar: provisional ADR, number from the
+integrator)*
 
 ```ail rules=native.vec.11
 fn gelu(g List[float]) List[float]

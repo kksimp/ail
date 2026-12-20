@@ -678,6 +678,26 @@ static class TextMode
 
 /// What the host tells the app about its window controls while the app asks for edge mode:
 /// three 46 x 32 point buttons at the top-right, so 138 points of room on the right.
+// std.app.45: system notifications as a tray balloon (Windows 10 and 11 show it as a toast), from one
+// NotifyIcon made on the form's thread the first time; it goes when the host exits.
+static class Notify
+{
+    static NotifyIcon tray;
+
+    public static void Post(Form form, string title, string body)
+    {
+        if (tray == null)
+        {
+            tray = new NotifyIcon();
+            tray.Icon = form.Icon ?? SystemIcons.Application;
+            tray.Text = form.Text.Length > 63 ? form.Text.Substring(0, 63) : form.Text;
+            tray.Visible = true;
+            Application.ApplicationExit += delegate { tray.Visible = false; tray.Dispose(); };
+        }
+        tray.ShowBalloonTip(5000, title.Length > 0 ? title : form.Text, body.Length > 0 ? body : " ", ToolTipIcon.None);
+    }
+}
+
 static class EdgeMode
 {
     public static bool On;
@@ -2031,7 +2051,7 @@ class HostForm : Form
         if (!started)
         {
             started = true;
-            Outbox.Send("start", EdgeMode.Cat(new object[] { "screen_w", ScreenInfo.W, "screen_h", ScreenInfo.H, "scale", ScreenInfo.Scale, "sans_line", Fonts.SansLine() }, EdgeMode.Insets()));
+            Outbox.Send("start", EdgeMode.Cat(new object[] { "screen_w", ScreenInfo.W, "screen_h", ScreenInfo.H, "scale", ScreenInfo.Scale, "sans_line", Fonts.SansLine(), "notify", true }, EdgeMode.Insets()));
             SendAppearance();
             Microsoft.Win32.SystemEvents.UserPreferenceChanged += delegate { SendAppearance(); };
         }
@@ -2488,6 +2508,13 @@ static class Program
                     // std.app.49: no idle sleep while on (SetThreadExecutionState on the form's thread).
                     bool awakeOn = Json.Flag(Json.Get(obj, "on"));
                     form.BeginInvoke((Action)delegate { Awake.Set(awakeOn); });
+                    continue;
+                }
+                if (kind == "notify")
+                {
+                    // std.app.45: a system notification; `notify_ask` needs nothing on Windows.
+                    string nt = Json.Text(Json.Get(obj, "title")), nb = Json.Text(Json.Get(obj, "body"));
+                    form.BeginInvoke((Action)delegate { try { Notify.Post(form, nt, nb); } catch (Exception) { } });
                     continue;
                 }
                 if (kind == "drag") { form.BeginInvoke((Action)form.BeginDrag); continue; }

@@ -1036,7 +1036,11 @@ the products (`quant.gemm_f_job_threads`) and the flash attention. `dit.open(dev
 `norm_rope` (each head's RMS norm with a weight, then each interleaved pair turned by a row of cos and sin tables;
 `hd / 2` a power of two up to 256), `add_gated` (`x += gate * y`, the gate a row of the modulation vector), `swiglu`,
 `cols` (a column range of token-major rows into another's) and `half` (to half precision, the layout the flash attention
-reads). f32 in the GPU's order, not the CPU's bits. Plain threadgroup kernels: Metal and Vulkan (std.gpu.61).
+reads), and for the music DiT `rms_mod` (RMS norm with a weight, then the same modulation; zeros give the plain norm),
+`norm_rope_h` (`norm_rope` with the halves of a head paired, `List.rope`'s rotation) and `attn` (f32 attention of query
+heads over key heads in place in token-major rows, every position or a symmetric window of `win` either side when the
+keys outnumber it; one threadgroup of 32 a query head). f32 in the GPU's order, not the CPU's bits. Plain threadgroup
+kernels: Metal and Vulkan (std.gpu.61).
 `attn_flash_mx` attends every query to every key when the batch sits past the keys: `pos0 = n - 1`, `ntok = n`, one part
 of `span = n`. tests/cases/std_gpu_dit.ail checks each job against the same arithmetic on the CPU. *(ADR 1639)*
 
@@ -1052,8 +1056,10 @@ place modulo `ch`; then `bias` adds `b[h]` and `res` adds `res` at the output's 
 `t * om + oa + h / pw`, column `h % pw` (`ostride` numbers a row), and rows outside `0..orows` are dropped: a plain conv has
 `pw = heads`, `om = 1`, `oa = 0`, and a transposed conv by `s` with kernel `2 s` is one job of `s * oc` heads (phase `r`,
 channel `o` at head `r * oc + o`) over keys of two input rows with `pw = oc`, `om = s`, `oa = -s / 2`. Every element read
-must lie inside `x` (pad with zero rows; the snake of 0 is 0). Tiles of 64 keys by 64 heads, 256 threads of 4 x 4 f32
-sums, fused multiply-adds in the order of the `k` numbers; no bit promise against the CPU. It runs on Metal, and where
+must lie inside `x` (pad with zero rows; the snake of 0 is 0). Threadgroups of 256 threads make tiles of 128 keys by 128
+heads (8 x 8 f32 sums a thread, 8 numbers a step), and convs of at most 16 heads tiles of 256 keys by 16 heads;
+`AIL_GPU_CONV_TILE=64` takes 64 x 64 tiles (4 x 4 a thread) for every conv. Sums are fused multiply-adds in the order of
+the `k` numbers, the same in every tile; no bit promise against the CPU. It runs on Metal, and where
 `dev.msl()` on Vulkan and CUDA through `std.gpu.msl`. `tools/gpu/test_convwin.sh` runs the kernel as C++ against convs in
 double; tests/cases/std_gpu_conv.ail checks its translation on every host and, where a device runs it, plain, strided,
 dilated and transposed convs within `1e-3` of convs computed in AIL. *(ADR pending)*

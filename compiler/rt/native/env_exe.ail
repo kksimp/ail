@@ -1,0 +1,38 @@
+## `env.executable()` (std.env.9, ADR 1643): the full path of the file the
+## system is running, whatever name or relative path started it, so a program
+## can start another copy of itself (`env.program()` is the path as it was
+## given, which a search of PATH or a later `cd` makes useless). Linux reads
+## the /proc/self/exe link, macOS asks `proc_pidpath` (libproc), Windows
+## `GetModuleFileNameW`. `none` when the system won't say (no /proc).
+
+fn env_executable() str
+    buf := os_scratch(OS_TMP)
+    mut n := 0
+    if target() == 3
+        w := os_scratch(OS_WIN_A)
+        units := import_call("GetModuleFileNameW", 0, w, 1360, 0)
+        # 1360 units fit OS_TMP as UTF-8.
+        if units > 0 and units < 1360
+            n = win_narrow(w, buf)
+    elif target() == 2
+        # PROC_PIDPATHINFO_MAXSIZE is 4 * MAXPATHLEN.
+        r := import_call("_proc_pidpath", proc_pid(), buf, 4096, 0)
+        if r > 0
+            n = os_c_len(buf)
+    else
+        p := os_cstr(OS_PATH_A, "/proc/self/exe")
+        if p != 0
+            # readlinkat(AT_FDCWD, ...): aarch64 has no readlink.
+            r := syscall(os_pick(267, 78, 0), -100, p, buf, OS_PATH_MAX, 0, 0)
+            if r > 0 and r < OS_PATH_MAX
+                n = r
+    if n <= 0
+        return str_at(0)
+    os_str_from(buf, n)
+
+fn rec_env_executable() str
+    if rec_mode() == 2
+        return rec_r_opt("env.executable")
+    r := env_executable()
+    rec_w_opt("env.executable", r)
+    r
