@@ -1,0 +1,56 @@
+# type.bytes.101 (ADR 1660 amendment): `mm32_panels_at` reads head `j` at `q[qb + j * qs]` (overlapping heads when `qs`
+# is below `k`, as a convolution's windows), and both forms take any `n`; each number is the in-order fused chain written
+# out, for strides below and equal to `k`, ragged `n`, offsets, and depths past one run of the kernel.
+fn value(i int, salt int) float
+    h := (i * 7919 + salt * 104729) % 1009
+    if h == 3
+        return 0.0 - 0.0
+    (h - 500).to_float() * 0.0371
+
+fn same(x float, y float) bool
+    x == y and (x != 0.0 or 1.0 / x == 1.0 / y)
+
+fn fma32(a float, b float, c float) float
+    a.to_f32().to_float().mul_add(b, c).to_f32().to_float()
+
+fn main()
+    mut bad := 0
+    mut shapes := 0
+    for shape in [
+        (1, 1, 1, 1),
+        (5, 2, 6, 24),
+        (9, 24, 72, 48),
+        (13, 1, 600, 17),
+        (100, 48, 528, 40),
+        (7, 300, 300, 16),
+        (3, 5, 9, 0),
+    ]
+        rep, qs, k, n := shape
+        q := [value(i, 1) for i in 0..(rep - 1) * qs + k + 4]
+        np := (n + 15) / 16
+        mut wb := [7.to_u8(), 9.to_u8()]
+        for jp in 0..np
+            for p in 0..k
+                for l in 0..16
+                    r := 16 * jp + l
+                    wb.push_f32_le(if r < n then value(r * k + p, 2) else 0.0)
+        w := bytes.from_list(wb)
+        mut out := [42.0]
+        out.mm32_panels_at(q, 4, rep, qs, k, w, 2, n)
+        if out.len() != 1 + rep * n
+            bad += 1
+        for j in 0..rep
+            for r in 0..n
+                mut s := 0.0
+                for p in 0..k
+                    s = fma32(q[4 + j * qs + p], value(r * k + p, 2).to_f32().to_float(), s)
+                if not same(out[1 + j * n + r], s)
+                    bad += 1
+        # With `qs == k` and `n` a multiple of 16 it is `mm32_panels`.
+        if qs == k and n % 16 == 0
+            mut o2 := [42.0]
+            o2.mm32_panels(q, 4, rep, k, w, 2, n)
+            if o2 != out
+                bad += 1
+        shapes += 1
+    print("shapes {shapes}, mismatches {bad}")

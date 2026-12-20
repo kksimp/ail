@@ -4,7 +4,7 @@
 - **Date:** 2026-12-19
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer asked for the music engine's models at PyTorch speed or better (ail-llm parity push, 2026-12-19). Number provisional until the integrator assigns one.
 - **Topic:** 04 — Types (bytes)
-- **Spec rules:** [type.bytes.100](../spec/04-types.md)
+- **Spec rules:** [type.bytes.100](../spec/04-types.md), [type.bytes.101](../spec/04-types.md) (amendment 2026-12-20)
 - **Relates to:** [ADR 1584](1584-scores32-half-weights.md) (`scores32_f32`, type.bytes.77), [ADR 1328](1328-tensor-f32-matmul-register-blocked.md) (the 6x16 `Tensor[f32]` kernel), [ADR 0008](0008-isa-priority-policy.md)
 
 ## Context
@@ -42,3 +42,22 @@ and it builds tensors from lists. PyTorch's AVX2 `f32` GEMM reaches about 100 GF
 - **A fused `Tensor[f32]` product.** Needs tensors built from lists on every call and a second order for
   std.tensor.7; the list form is what model runners hold.
 - **Packing inside the call.** Weights are constant; packing them once at load costs nothing a pass.
+
+## Amendment 2026-12-20: heads a stride apart, any `n`
+
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); for the voice converter's vocoder in the
+  same music push. Rule number provisional until the integrator assigns one.
+- **`out.mm32_panels_at(q, qb, rep, qs, k, w, wb, n)`** (type.bytes.101): head `j` at `q[qb + j * qs]`. A 1-D
+  convolution over time-major rows takes `taps * c` inputs per output; with `qs = c` the heads are overlapping windows
+  of the rows, read in place, where `mm32_panels` needs them gathered (`taps` copies of every row). The runtime already
+  narrowed heads through a stride (`mm32p_pack`), so the kernels are unchanged. A separate name keeps
+  `mm32_panels`' arity, which other open work builds on.
+- **Any `n`** for both forms: the last panel is computed whole into the block's sums and only its first `n % 16` rows
+  are widened, so `w` holds whole panels. A vocoder's last stage has 24 output channels.
+- **Measured** (ail-llm Seed-VC vocoder, 10 s clip, 4-core cloud Xeon, interleaved): its convolutions on
+  `mm32_panels` over gathered taps, then on `mm32_panels_at` with no taps, then with 24-channel convs too: in the
+  engine's 96-frame pieces 30 -> 27-29 -> 23.4-24.2 -> 21-23 s; whole clip 24-25 -> 22-24 -> 18.3 -> 17.5-18.8 s.
+- **Rejected:** an eighth argument on `mm32_panels` (changes its arity under work stacked on it); weights as the heads
+  and the windows as `scores32_f32`'s keys (in place already, but the dot form's per-number sum across lanes made
+  24-channel convs 5x slower); padding `n` up to 16 in the caller and dropping columns (one more pass over the output).
+

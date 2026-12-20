@@ -29,8 +29,10 @@
 ## pass with an overflow writes nothing and leaves the vector loops, and the original loop runs from that
 ## iteration and traps where the scalar loop would, with the same message.
 
-## The most instructions in a body that is paired.
-VMAP_LIMIT := 64
+## The most instructions in a body that is paired. 64 left a six-tap convolution with `snake` scalar (kksimp/ail#2846):
+## with 160 it runs in lanes, spills and all, 3-3.5x faster on one x86-64 core (5.25 -> 1.75 ns a number; ten taps and
+## two `snake`s 9.9 -> 2.8).
+VMAP_LIMIT := 160
 
 ## Pair every loop of `g` that has the shape, each once.
 pub fn vec_maps(mut g Func)
@@ -225,8 +227,8 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
                 return false
             lane.add(i.dst)
         elif i.op == "call" and vmap_math(i.name) and not opt_off("vexp")
-            # `exp` in lanes (native.vec.7), `tanh` and `erf` (native.vec.11): the lanes they can't do leave the
-            # pass like an overflow does, so they come before the first store.
+            # `exp` in lanes (native.vec.7), `tanh` and `ln` (native.vec.11; `erf` stays scalar): the lanes they can't
+            # do leave the pass like an overflow does, so they come before the first store.
             if kind != Ty.Float or i.argc() != 1 or not lane.contains(i.arg(0)) or stores > 0
                 return false
             lane.add(i.dst)
@@ -453,7 +455,7 @@ fn vmap_build(
     mut pt_insts := List[Inst]()
     mut blim := c.bound
     if vmap_has_hard_math(bb)
-        # `tanh` and `erf` in lanes are slower than the scalar calls on ARM64 (measured, ADR 1432): only the
+        # `tanh` in lanes are slower than the scalar calls on ARM64 (measured, ADR 1432): only the
         # x86-64 targets (0 and 3, so `target % 3 == 0`) enter the vector loops, the others find `tp < tp` false.
         # The target is a constant of the backend.
         tg := new_val(mut g, Ty.Int)
@@ -1028,12 +1030,12 @@ fn vmap_fixed(mut g Func, bb Block, v int, mut out List[Inst]) int
             return d
     v
 
-## The calls whose lanes the pass builds: `exp` (vecexp.ail), `tanh` and `erf` (vecmath.ail), `ln` (veclog.ail).
+## The calls whose lanes the pass builds: `exp` (vecexp.ail), `tanh` (vecmath.ail), `ln` (veclog.ail). `erf` stays scalar
+## (ADR NNNN).
 fn vmap_math(name str) bool
     name == "rt.float_exp"
         or name == "rt.f32_exp"
         or name == "rt.float_tanh"
-        or name == "rt.float_erf"
         or name == "rt.float_ln"
 
 ## The lanes of that call of `x` and the mask of the lanes not computed.
@@ -1049,20 +1051,16 @@ fn vmap_math_lanes(
     if name == "rt.float_exp"
         return vexp_lanes(mut g, vt, x, mut pre, mut out, mut consts)
     mut l := VL(g: g, vt: vt, pre: pre, out: out, consts: consts)
-    r := if name == "rt.float_tanh" then vm_tanh(
-        mut l,
-        x,
-    ) elif name == "rt.float_ln" then vm_ln(mut l, x) else vm_erf(mut l, x)
+    r := if name == "rt.float_tanh" then vm_tanh(mut l, x) else vm_ln(mut l, x)
     g = l.g
     pre = l.pre
     out = l.out
     consts = l.consts
     r
 
-## Whether the loop body calls `tanh`, `erf` or `ln`, whose lanes are only measured to pay on x86-64 (ADR 1432).
+## Whether the loop body calls `tanh` or `ln`, whose lanes are only measured to pay on x86-64 (ADR 1432).
 fn vmap_has_hard_math(bb Block) bool
     for i in bb.insts
-        if i.op == "call"
-            and (i.name == "rt.float_tanh" or i.name == "rt.float_erf" or i.name == "rt.float_ln")
+        if i.op == "call" and (i.name == "rt.float_tanh" or i.name == "rt.float_ln")
             return true
     false
