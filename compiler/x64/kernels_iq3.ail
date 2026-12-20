@@ -136,6 +136,36 @@ fn iq1m_delta(mut a Asm, qh Mem, regs bool)
         a.vint_rm(1, 2, 41, 2, 6, at(F15, codegen.IQ1_TAB_DBIT))
         a.vint_rm(1, 1, 235, 2, 2, at(F15, codegen.IQ1_TAB_DBIT + 32))
 
+## Whether IQ3_S's eight codebook words a block are loaded one by one (`iq3s_entries`) rather than with `vpgatherdd`,
+## which is slow on AMD's Zen 3 (as `IQ1_SCALAR`).
+IQ3S_SCALAR := true
+
+## The eight codebook words of IQ3_S block `ib` of the super-block at rsi into ymm0: the eight 9-bit indices made in
+## ymm7 as for the gather, taken out two at a time (`vmovq`, `vpextrq`) and each word loaded straight into its lane
+## (`vmovss`, `vpinsrd`), four in xmm0 and four in xmm1, then joined. ymm6, rdx and r8 scratch.
+fn iq3s_entries(mut a Asm, ib int)
+    a.vpmovzxbd_m(1, 7, at(RSI, 2 + 8 * ib))
+    a.vpbroadcastb_m(1, 6, at(RSI, 66 + ib))
+    a.vpsllvd_m(1, 6, 6, at(F15, codegen.IQ3_TAB_QH))
+    a.vpand_m(1, 6, 6, at(F15, codegen.IQ3_TAB_QH + 32))
+    a.vpor(1, 7, 7, 6)
+    a.vextracti128_hi(6, 7)
+    for q in 0..4
+        src := if q < 2 then 7 else 6
+        if q % 2 == 0
+            a.vmovq_rx(RDX, src)
+        else
+            a.vpextrq(RDX, src, 1)
+        a.iq2_mov32_rr(R8, RDX)
+        a.shift_ri("shr", RDX, 32)
+        d := if q < 2 then 0 else 1
+        if q % 2 == 0
+            a.vmovss_rm(d, at_index(F15, R8, 4, codegen.IQ3_TAB_S))
+        else
+            a.iq3_vpinsrd_m(d, d, at_index(F15, R8, 4, codegen.IQ3_TAB_S), 2)
+        a.iq3_vpinsrd_m(d, d, at_index(F15, RDX, 4, codegen.IQ3_TAB_S), 2 * (q % 2) + 1)
+    a.vinserti128(0, 0, 1, 1)
+
 ## `(reg >> sh) & mask` in place.
 fn iq3_bits(mut a Asm, reg int, sh int, mask int)
     if sh > 0
@@ -163,15 +193,18 @@ fn iq3_block(mut a Asm, fmt int, ib int, regs bool)
         a.shift_ri("shr", RAX, 28)
         a.imul_rri(RAX, RAX, 544)
     elif fmt == 1
-        # The eight 9-bit indices (the `qs` bytes, bit `k` of `qh` as bit 8) in ymm7, their codebook words gathered
-        # into ymm0 under the all-ones mask in ymm1.
-        a.vpmovzxbd_m(1, 7, at(RSI, 2 + 8 * ib))
-        a.vpbroadcastb_m(1, 6, at(RSI, 66 + ib))
-        a.vpsllvd_m(1, 6, 6, at(F15, codegen.IQ3_TAB_QH))
-        a.vpand_m(1, 6, 6, at(F15, codegen.IQ3_TAB_QH + 32))
-        a.vpor(1, 7, 7, 6)
-        a.vpcmpeqb(1, 1, 1, 1)
-        a.iq3_vpgatherdd(0, at_index(F15, 7, 4, codegen.IQ3_TAB_S), 1)
+        if IQ3S_SCALAR
+            iq3s_entries(mut a, ib)
+        else
+            # The eight 9-bit indices (the `qs` bytes, bit `k` of `qh` as bit 8) in ymm7, their codebook words
+            # gathered into ymm0 under the all-ones mask in ymm1.
+            a.vpmovzxbd_m(1, 7, at(RSI, 2 + 8 * ib))
+            a.vpbroadcastb_m(1, 6, at(RSI, 66 + ib))
+            a.vpsllvd_m(1, 6, 6, at(F15, codegen.IQ3_TAB_QH))
+            a.vpand_m(1, 6, 6, at(F15, codegen.IQ3_TAB_QH + 32))
+            a.vpor(1, 7, 7, 6)
+            a.vpcmpeqb(1, 1, 1, 1)
+            a.iq3_vpgatherdd(0, at_index(F15, 7, 4, codegen.IQ3_TAB_S), 1)
         # The four sign bytes spread under their weights and compared with each weight's bit: 0xff where negative.
         a.vpbroadcastd_m(1, 2, at(RSI, 74 + 4 * ib))
         a.vpshufb_m(1, 2, 2, at(F15, codegen.IQ3_TAB_SPREAD))
