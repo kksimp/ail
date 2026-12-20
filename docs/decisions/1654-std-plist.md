@@ -1,4 +1,4 @@
-# 1650. `std.plist`: binary and XML property lists read as Json
+# 1654. `std.plist`: binary and XML property lists read as Json
 
 - **Status:** Accepted
 - **Date:** 2026-12-19

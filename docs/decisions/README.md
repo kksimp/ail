@@ -1361,7 +1361,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1651](1651-fs-prefault.md) | `fs.prefault(view, at, n)` pages a range of a view in before it returns (`MADV_POPULATE_READ` on Linux, a page-by-page read elsewhere) and answers the bytes it covered (std.fs.58) *(delegated)* | Accepted | 2026-12-19 |
 | [1648](1648-pitch-retune.md) | `pitch.retune`: PSOLA pitch map on the `dio` + `stonemask` track, formants kept, zeros give the input back (std.audio.40) *(delegated)* | Accepted | 2026-12-19 |
 | [1649](1649-app-open-reveal-awake-swap.md) | `app.open_url`, `app.reveal`, `app.keep_awake` host lines (std.app.47-49) and `os.swap_used()` (std.os.9) *(delegated)* | Accepted | 2026-12-19 |
-| [1650](1650-std-plist.md) | `std.plist`: binary and XML property lists read as `Json` (std.plist.1-2) *(delegated)* | Accepted | 2026-12-19 |
+| [1654](1654-std-plist.md) | `std.plist`: binary and XML property lists read as `Json` (std.plist.1-2) *(delegated)* | Accepted | 2026-12-19 |
 | [1652](1652-attend-f16-keys-by-feature.md) | `attend_f16_t`: `attend_f16` over a cache with keys by feature and values by position, the kernel's own layouts, so no block is transposed; same bits (type.bytes.99) *(delegated)* | Accepted | 2026-12-19 |
 | [1623](1623-audio-file-writers.md) | WAV writers of every kind in FFmpeg's layout (`std.audio.wav`), every kind read by `decode_wav`, and a FLAC encoder at FFmpeg's default level on all cores (`std.audio.flac`) *(delegated)* | Accepted | 2026-12-19 |
 | [1628](1628-mp3-encoder.md) | An MPEG-1 Layer III encoder (`std.audio.mp3`): constant bit rate, joint stereo, gapless tag, on all cores; noise-to-mask at or below LAME's on the test songs *(delegated)* | Accepted | 2026-12-19 |

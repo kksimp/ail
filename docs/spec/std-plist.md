@@ -2,7 +2,7 @@
 
 Chapter key: `std.plist`
 
-> **Status:** Drafted (ADR 1650). Reading is built; writing is not.
+> **Status:** Drafted (ADR 1654). Reading is built; writing is not.
 
 `use std.plist` reads Apple property lists, the settings and metadata files of macOS
 (`~/Library/Preferences/*.plist`, `Info.plist`), as `Json`.
@@ -16,14 +16,14 @@ integers by their low 8 bytes), true and false booleans, a date its seconds sinc
 2001-01-01 UTC as a number, data its base64 text, a UID its number. A trailer, offset,
 reference or length outside the file, a non-string dictionary key, an unknown object
 type or nesting past 512 levels (a cycle) fails with `PlistError` and its `why`.
-*(ADR 1650)*
+*(ADR 1654)*
 
 **std.plist.2** — `parse_xml(text str) Json ! PlistError` reads the XML form, as
 `defaults export` and Xcode write it: the `DOCTYPE` is dropped, the root is `<plist>`
 with one value, and `dict`, `array`, `string`, `integer`, `real`, `true`, `false`,
 `date` (its text) and `data` (its base64 text, whitespace removed) map as in
 std.plist.1. A `dict` key without a value, a non-`key` where a key goes, a bad number
-or an unknown element fails with `PlistError`. *(ADR 1650)*
+or an unknown element fails with `PlistError`. *(ADR 1654)*
 
 ```ail rules=std.plist.1,std.plist.2
 use std.plist
