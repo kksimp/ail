@@ -295,9 +295,16 @@ fn s32_block(out int, qd int, rep int, kd int, step int, hd int, n int, scale fl
         while t0 < n
             cnt := (n - t0).min(chunk)
             full := cnt / 3
-            # The chunk's keys widened; a short last group repeats its last key (its extra sums go to `tmp`).
-            for i in 0..(cnt + 2) / 3 * 3
-                s32_widen(kd + (t0 + i.min(cnt - 1)) * step, ws + rs * i, hd, bf)
+            # The chunk's keys widened; a short last group repeats its last key (its extra sums go to `tmp`). `f32`
+            # keys are already singles: the full groups read them where they are, `step` bytes apart (block word 5),
+            # and only a short last group's are copied.
+            kw := if bf == 2 then kd + t0 * step else ws
+            if bf == 2
+                for i in 3 * full..(cnt + 2) / 3 * 3
+                    s32_widen(kd + (t0 + i.min(cnt - 1)) * step, ws + rs * i, hd, bf)
+            else
+                for i in 0..(cnt + 2) / 3 * 3
+                    s32_widen(kd + (t0 + i.min(cnt - 1)) * step, ws + rs * i, hd, bf)
             mut j := 0
             while j < hn
                 for a in 0..4
@@ -305,10 +312,12 @@ fn s32_block(out int, qd int, rep int, kd int, step int, hd int, n int, scale fl
                     store64(blk + 8 * a, qs + rs * jj)
                     store64(blk + 64 + 8 * a, out + 8 * ((h0 + jj) * n + t0))
                 if full > 0
-                    store64(blk + 32, ws)
+                    store64(blk + 32, kw)
+                    store64(blk + 40, if bf == 2 then step else rs)
                     store64(blk + 48, full)
                     s32_run(blk, hd)
                 if cnt > 3 * full
+                    store64(blk + 40, rs)
                     s32_short(
                         blk,
                         ws + rs * 3 * full,
@@ -366,14 +375,17 @@ fn s32_slices(
             s0 := s * ks
             ln := ks.min(hd - s0)
             last := s == nsl - 1
-            for i in 0..3 * groups
+            # `f32` keys: the full groups read them where they are (`step` apart), and only the keys of a short
+            # last group (all of them but on the last slice, whose short group goes through `s32_short`) are copied.
+            n_run := if last then full else groups
+            kin := bf == 2 and n_run == full
+            for i in (if kin then 3 * full else 0)..3 * groups
                 s32_widen(
                     kd + (t0 + i.min(cnt - 1)) * step + (if bf == 2 then 4 else 2) * s0,
                     ws + 4 * ln * i,
                     ln,
                     bf,
                 )
-            store64(blk + 40, 4 * ln)
             store64(blk + 56, ln)
             store64(blk + 112, (if s > 0 then 1 else 0) + (if last then 0 else 2))
             for g4 in 0..hg
@@ -382,12 +394,13 @@ fn s32_slices(
                     store64(blk + 8 * a, qs + 4 * rep * s0 + 4 * ln * jj)
                     store64(blk + 64 + 8 * a, out + 8 * (jj * n + t0))
                 store64(blk + 104, acc + 768 * kg * g4)
-                n_run := if last then full else groups
                 if n_run > 0
-                    store64(blk + 32, ws)
+                    store64(blk + 32, if kin then kd + t0 * step + 4 * s0 else ws)
+                    store64(blk + 40, if kin then step else 4 * ln)
                     store64(blk + 48, n_run)
                     s32_run(blk, ln)
                 if last and cnt > 3 * full
+                    store64(blk + 40, 4 * ln)
                     store64(blk + 104, acc + 768 * (kg * g4 + full))
                     s32_short(
                         blk,
