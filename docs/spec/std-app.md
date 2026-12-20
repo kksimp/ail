@@ -403,6 +403,23 @@ document events and the microphone prompt belong to the bundle. A host a
 program starts itself behaves as before, and other hosts send no `open`.
 *(ADR 1644)*
 
+**std.app.47** — `app.open_url(target)` is the line
+`{"v":1,"t":"open","url":T}`: the host opens `T` as the system does, a URL in its
+default app (browser, mail) and a path (starting with `/`, or a drive on Windows) in
+the file's default app. The macOS host uses `NSWorkspace.open`, Linux
+`g_app_info_launch_default_for_uri`, Windows the shell. *(ADR 1649)*
+
+**std.app.48** — `app.reveal(path)` is the line `{"v":1,"t":"reveal","path":P}`:
+the host shows `P` selected in the file manager (Finder; Explorer; on Linux
+`org.freedesktop.FileManager1.ShowItems`, else its folder opened). *(ADR 1649)*
+
+**std.app.49** — `app.keep_awake(on, reason)` is the line
+`{"v":1,"t":"awake","on":B,"reason":R}`: while on, the host keeps the computer from idle
+sleep (the display may still sleep), as one activity however often it is sent; off ends
+it, and so does the host ending. macOS `beginActivity(.idleSystemSleepDisabled)`, Linux a
+logind `sleep:idle` inhibitor, Windows `SetThreadExecutionState`. Like every line a host
+does not support, it is ignored where it cannot be done. *(ADR 1649)*
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11

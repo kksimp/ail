@@ -255,6 +255,29 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 }
                 continue
             }
+            if kind == "open" {
+                // std.app.47: a URL, or a file path, the way the system opens it.
+                let t = text(obj, "url")
+                DispatchQueue.main.async {
+                    let u = t.hasPrefix("/") ? URL(fileURLWithPath: t) : URL(string: t)
+                    if let u = u { NSWorkspace.shared.open(u) }
+                }
+                continue
+            }
+            if kind == "reveal" {
+                // std.app.48: the file selected in Finder.
+                let p = text(obj, "path")
+                DispatchQueue.main.async {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)])
+                }
+                continue
+            }
+            if kind == "awake" {
+                // std.app.49: no idle system sleep while on (the display may sleep).
+                let on = flag(obj, "on"), why = text(obj, "reason")
+                DispatchQueue.main.async { Awake.set(on, why) }
+                continue
+            }
             if kind == "notify" || kind == "notify_ask" {
                 // std.app.45: a system notification, or the permission prompt for them.
                 let title = text(obj, "title"), body = text(obj, "body")
@@ -478,5 +501,18 @@ func showPick(id: String, prompt: String, folders: Bool, start: String, types: [
         panel.beginSheetModal(for: w, completionHandler: finish)
     } else {
         panel.begin(completionHandler: finish)
+    }
+}
+
+/// std.app.49: the one activity that keeps the Mac from idle sleep, while the app asks.
+enum Awake {
+    static var token: NSObjectProtocol?
+    static func set(_ on: Bool, _ reason: String) {
+        if on, token == nil {
+            token = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated], reason: reason.isEmpty ? "AIL app" : reason)
+        } else if !on, let t = token {
+            ProcessInfo.processInfo.endActivity(t)
+            token = nil
+        }
     }
 }

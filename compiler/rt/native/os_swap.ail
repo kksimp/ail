@@ -1,0 +1,21 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+
+## `os.swap_used()` (std.os.9, ADR 1649): the swap (page file) in use in bytes, 0 when there is none or the
+## system does not say. Linux `sysinfo` (`totalswap` at byte 64 minus `freeswap` at byte 72, times `mem_unit` at
+## byte 104), macOS `vm.swapusage` (`sysctlbyname`: an `xsw_usage`, `xsu_used` at byte 16), Windows
+## `GlobalMemoryStatusEx` (page file in use, bytes 24 - 32, less physical memory in use, bytes 8 - 16).
+fn os_swap_used() int
+    buf := alloc_raw(128, KIND_BYTES)
+    if target() == 3
+        store64(buf, 64)
+        if import_call("GlobalMemoryStatusEx", buf, 0, 0, 0) == 0
+            return 0
+        return ((load64(buf + 24) - load64(buf + 32)) - (load64(buf + 8) - load64(buf + 16))).max(0)
+    if target() == 2
+        store64(buf + 96, 32)
+        r := import_call("_sysctlbyname", os_cstr(OS_PATH_A, "vm.swapusage"), buf, buf + 96, 0, 0)
+        return if r != 0 then 0 else load64(buf + 16).max(0)
+    if syscall(os_pick(99, 179, 0), buf, 0, 0, 0, 0, 0) < 0
+        return 0
+    ((load64(buf + 64) - load64(buf + 72)) * load64(buf + 104).bit_and(4294967295)).max(0)

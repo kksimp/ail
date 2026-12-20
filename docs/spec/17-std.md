@@ -2006,6 +2006,18 @@ fn main()
     print(os.memory() > 0)                 # true
 ```
 
+**std.os.9** — `swap_used() int` is the swap in use in bytes as the system reports
+it (`sysinfo` `totalswap - freeswap` on Linux, `vm.swapusage` on macOS, page file in use
+less physical memory in use from `GlobalMemoryStatusEx` on Windows), or 0 when there is
+none or it gives none. Needs the `env` capability. *(ADR 1649)*
+
+```ail rules=std.os.9
+use std.os
+
+fn main()
+    print(os.swap_used() >= 0)             # true
+```
+
 ## Counting: `Map[K, int]`
 
 **std.count.1** — `m[k] += 1` adds one to the count at `k`, and starts the count
