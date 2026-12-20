@@ -68,10 +68,16 @@ pub fn sin2(x float) float
 pub fn Snake.apply(self, x List[f32]) List[f32]
     requires self.a.len() > 0 and x.len() % self.a.len() == 0
     c := self.a.len()
-    [snake_one(self, i % c, x[i].to_float()).to_f32() for i in 0..x.len()]
+    mut out := List[f32]()
+    out.reserve(x.len())
+    for t in 0..x.len() / c
+        out.extend(snake_row(self.a, self.ib, x, t * c, c))
+    out
 
-fn snake_one(s Snake, i int, v float) float
-    v + s.ib[i] * sin2(s.a[i] * v)
+## Row `x[b..b + c]` through the snake of `a` and `ib`, each value rounded to f32: one loop in vector lanes, each
+## element with the scalar loop's bits (native.vec.14).
+fn snake_row(a List[float], ib List[float], x List[f32], b int, c int) List[f32]
+    [(x[b + i].to_float() + ib[i] * sin2(a[i] * x[b + i].to_float())).to_f32() for i in 0..c]
 
 ## Weight normalisation: `v` as `rows` rows, row `i` scaled to length `g[i]` (PyTorch's `weight_norm`
 ## over dimension 0), in f64 (std.audio.31).
@@ -162,8 +168,7 @@ fn push_row(mut keys List[u8], x List[f32], nt int, c int, t int, s Snake)
         for i in 0..c
             keys.push_f32_le(x[b + i].to_float())
         return
-    for i in 0..c
-        keys.push_f32_le(snake_one(s, i, x[b + i].to_float()))
+    keys.push_f32s_le(snake_row(s.a, s.ib, x, b, c))
 
 ## Products of `rep` heads of `hd` numbers with `n` keys from byte 0, `step` bytes apart, head-major, at
 ## most 1,024 heads a call.
