@@ -64,6 +64,8 @@ final class Model: ObservableObject {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.regular)
+        // SwiftUI may install its own open-documents handler while launching: take it back.
+        applicationWillFinishLaunching(n)
         // AIL_APP_ICON names a PNG for the Dock icon (run.sh sets it for Garlic).
         if let path = ProcessInfo.processInfo.environment["AIL_APP_ICON"], let img = NSImage(contentsOfFile: path) {
             NSApp.applicationIconImage = img
@@ -72,7 +74,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The program's first view must not wait for a window: on some systems (macOS 27) the
         // SwiftUI scene opens none, and the reader would never start. Read now, and open a window
         // ourselves if SwiftUI has not shown one after a moment.
-        startReader()
+        // Launcher mode (std.app.46): a bundle's own executable starts its program first and
+        // reads once the program's relay has connected.
+        if !Launcher.start(ready: { startReader() }) {
+            startReader()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             if !NSApp.windows.contains(where: { $0.isVisible && $0.contentView != nil }) {
                 openFallbackWindow()
@@ -86,6 +92,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+    /// std.app.46: files Finder (or `open`, or a drop on the Dock icon) gives the app, one `open`
+    /// event each, its `text` the path. The open-documents Apple Event is taken here, before
+    /// AppKit hands it to SwiftUI, which would open a second window for it.
+    func applicationWillFinishLaunching(_ n: Notification) {
+        NSAppleEventManager.shared().setEventHandler(
+            self, andSelector: #selector(openDocuments(_:reply:)),
+            forEventClass: AEEventClass(kCoreEventClass), andEventID: AEEventID(kAEOpenDocuments))
+    }
+    /// A file that comes while AppKit's own handler is still installed (a cold launch: AppKit
+    /// installs it after `applicationWillFinishLaunching`, and the launch's file arrives before
+    /// `applicationDidFinishLaunching` takes the event back).
+    func application(_ app: NSApplication, open urls: [URL]) {
+        for u in urls where u.isFileURL {
+            Outbox.shared.send("open", ["text": u.path])
+        }
+    }
+    @objc func openDocuments(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
+        guard let direct = event.paramDescriptor(forKeyword: keyDirectObject) else { return }
+        // A list of files, or one file on its own.
+        let items = direct.numberOfItems > 0 ? (1...direct.numberOfItems).compactMap { direct.atIndex($0) } : [direct]
+        for d in items {
+            // An alias, a bookmark or a file URL: AppKit's own coercion reads every form.
+            guard let u = d.fileURLValue ?? d.coerce(toDescriptorType: typeFileURL)?.fileURLValue,
+                  u.isFileURL else { continue }
+            Outbox.shared.send("open", ["text": u.path])
+        }
+    }
     func applicationWillTerminate(_ n: Notification) {
         Outbox.shared.send("close")
         Thread.sleep(forTimeInterval: 0.05)
@@ -94,7 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 /// Starts the stdin reader once, whichever comes first: the delegate or a window's root.
 func startReader() {
-    if Reader.started { return }
+    if Reader.started || Launcher.waiting { return }
     Reader.started = true
     readViews(onView: { Model.shared.show(title: $0, focus: $1, tree: $2) },
               onEnd: { NSApp.terminate(nil) })
@@ -135,6 +168,19 @@ struct HostApp: App {
                 .onAppear { startReader() }
         }
         .defaultSize(width: CGFloat(WindowSize.initial.0), height: CGFloat(WindowSize.initial.1))
+        .commands {
+            // std.app.46: `AILSettingsMenu` in the bundle's Info.plist puts Settings… (⌘,) in the
+            // application menu, as macOS apps have it; choosing it sends the app the ⌘, key.
+            CommandGroup(replacing: .appSettings) {
+                if Launcher.settingsMenu {
+                    Button("Settings…") {
+                        Outbox.shared.send("key", ["id": Model.shared.focus, "text": ",", "meta": true,
+                                                   "ctrl": false, "alt": false, "shift": false])
+                    }
+                    .keyboardShortcut(",", modifiers: .command)
+                }
+            }
+        }
     }
 }
 

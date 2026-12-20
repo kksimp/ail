@@ -384,6 +384,25 @@ post notifications (`Event.notify`, `false` for every other kind and from a host
 that omits it), so an app can disable its own "Allow Notifications" control. A
 host that cannot notify ignores both lines. *([ADR 1642](../decisions/1642-std-app-notify.md))*
 
+**std.app.46** — `EventKind.Open` (`open` on the wire) is a file the system
+asks the app to open: `text` is its absolute path, one event per file. On macOS
+the host sends it for Finder's open-document requests (a double-click on a
+document type the app's bundle claims, a drop on its Dock icon, `open -a`). An
+`open` that comes before the first event waits for it, so `start` still comes
+first. To get them the app is a bundle whose `CFBundleExecutable` is the host
+itself, in **launcher mode**: the bundle's `Info.plist` names the program in
+`AILProgram` (a path relative to `Contents/MacOS`), its arguments in
+`AILProgramArguments` and, optionally, a file under the home folder for its
+standard error in `AILProgramLog`; `AILSettingsMenu` (true) adds Settings… (⌘,) to
+the application menu, which sends the app the `key` event of ⌘,. Started by the system (its standard input
+is not a pipe), the host starts the program with `AIL_APP_HOST` set to the
+relay `ail-app-relay` beside it, `AIL_APP_RELAY` to a socket only the user
+can reach and `AIL_APP_BUNDLE` to the bundle's path; `run` starts the relay as its host, and the relay carries the lines
+of std.app.6-8 unchanged. So the Dock icon, the application menu's name, the
+document events and the microphone prompt belong to the bundle. A host a
+program starts itself behaves as before, and other hosts send no `open`.
+*(ADR 1644)*
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11
