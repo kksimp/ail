@@ -14,7 +14,9 @@
 ## - a window (`blk[184]`): blocks before `blk[192]` are skipped, a row's softmax and outputs skip a block wholly below
 ##   its window's start, and the scores below it are minus infinity like those past the count;
 ## - a Q8_0 cache (`attend_q8_0`, `blk[168]` 1) widens its keys and values alike, row by row (`widen_q8`), and the rest
-##   is the same; a cache of singles (`attend_f32`, `blk[168]` 2) copies its rows (`copy_f32`);
+##   is the same; a cache of singles (`attend_f32`, `blk[168]` 2) copies its rows (`copy_f32`); a cache with keys by
+##   feature (`attend_f16_t`, `blk[168]` 3) widens its keys straight to blk[152] (`keys_t`, no transposes) and its
+##   values row by row (`widen_f16_rows`);
 ## - two blocks ahead, the keys and values are prefetched into L2 (`prefetch_ahead`), which only changes the timing;
 ## - a block's rows go in passes: the scores of every row, then their softmax, then their outputs, so that one row's
 ##   chains (`exp32`, the outputs) run beside the next row's; the order of each row's operations is the definition's.
@@ -230,6 +232,9 @@ fn block_body(mut a Asm)
     a.jmp(l_wide)
     a.bind(l_q8)
     l_f32 := a.label()
+    l_t := a.label()
+    a.alu_ri("cmp", RAX, 3)
+    a.jcc(CC_E, l_t)
     a.alu_ri("cmp", RAX, 2)
     a.jcc(CC_E, l_f32)
     widen_q8(mut a, 32, 40, 48, 13)
@@ -241,6 +246,12 @@ fn block_body(mut a Asm)
     copy_f32(mut a, 56, 64, 176, 14)
     a.bind(l_kbf)
     keys_by_feature(mut a)
+    a.jmp(l_wide)
+    # Keys by feature in the cache (`attend_f16_t`, `blk[168]` 3): widened straight to blk[152], no transposes; the
+    # values by position into the scratch like a Q8_0 cache's.
+    a.bind(l_t)
+    keys_t(mut a)
+    widen_f16_rows(mut a, 56, 64, 176, 14)
     a.bind(l_wide)
     prefetch_ahead(mut a)
     # The rows: their scores six rows at a time, then their softmax and their outputs a row at a time, each a pass over
@@ -270,6 +281,32 @@ fn prefetch_ahead(mut a Asm)
     a.alu_ri("add", RAX, 2)
     a.alu_rm("cmp", RAX, at(RDI, 72))
     a.jcc(CC_AE, l_done)
+    # Keys by feature (`blk[168]` 3): `hd` runs of 32 bytes `[rdi + 48]` apart, taken as `32 * hd` bytes from the
+    # first (exact when they are packed); the values as 16 rows of `2 * hd` bytes, like a Q8_0 cache's.
+    l_nt := a.label()
+    a.alu_mi("cmp", at(RDI, 168), 3)
+    a.jcc(CC_NE, l_nt)
+    a.mov_rm(R10x(), at(RDI, 32))
+    a.mov_rm(R10x(), at_index(R10x(), RAX, 8, 0))
+    a.alu_ri("add", R10x(), 16)
+    a.alu_rm("add", R10x(), at(RDI, 40))
+    a.mov_rr(R11x(), RSI)
+    a.shift_ri("shl", R11x(), 3)
+    a.alu_rr("xor", RCX, RCX)
+    l_tk := a.label()
+    a.bind(l_tk)
+    a.prefetch(at_index(R10x(), RCX, 1, 0), 2)
+    a.alu_ri("add", RCX, 64)
+    a.alu_rr("cmp", RCX, R11x())
+    a.jcc(CC_B, l_tk)
+    a.mov_rm(RDX, at(RDI, 56))
+    a.mov_rm(RDX, at_index(RDX, RAX, 8, 0))
+    a.alu_ri("add", RDX, 16)
+    a.alu_rm("add", RDX, at(RDI, 64))
+    a.mov_rr(R11x(), RSI)
+    a.shift_ri("shr", R11x(), 1)
+    a.jmp(l_q8v)
+    a.bind(l_nt)
     # r11 = a key's bytes.
     a.mov_rr(R11x(), RSI)
     a.shift_ri("shr", R11x(), 1)
@@ -354,6 +391,61 @@ fn copy_f32(mut a Asm, data int, off int, stp int, dst int)
     a.vmovups_mr(at(RDX, 0), 2)
     a.vmovups_mr(at(RDX, 32), 3)
     a.alu_ri("add", RAX, 64)
+    a.alu_ri("add", RDX, 64)
+    a.alu_ri("sub", R11x(), 64)
+    a.jcc(CC_NE, l_b)
+    a.alu_rm("add", R10x(), at(RDI, stp))
+    a.alu_ri("sub", RBP, 1)
+    a.jcc(CC_NE, l_row)
+
+## A block of `attend_f16_t`'s keys (feature `i`'s 16 halves at `kb + i * step`) widened (`vcvtph2ps`) to blk[152],
+## number `i` of position `t` at `64 * i + 4 * t`: the layout the scores read, so no transposes. Lanes past the block's
+## count are widened too and masked with the scores. rax, rdx, rbp, r10 and r11 are free; rcx is kept.
+fn keys_t(mut a Asm)
+    a.mov_rm(R10x(), at(RDI, 32))
+    a.mov_rm(R10x(), at_index(R10x(), 8, 8, 0))
+    a.alu_ri("add", R10x(), 16)
+    a.alu_rm("add", R10x(), at(RDI, 40))
+    a.mov_rm(R11x(), at(RDI, 48))
+    a.mov_rm(RDX, at(RDI, 152))
+    a.mov_rm(RBP, at(RDI, 16))
+    a.shift_ri("shr", RBP, 1)
+    l_f := a.label()
+    a.bind(l_f)
+    a.vex256_rm(1, 2, 19, 0, 0, at(R10x(), 0))
+    a.vex256_rm(1, 2, 19, 1, 0, at(R10x(), 16))
+    a.vex256_rm(1, 2, 19, 2, 0, at_index(R10x(), R11x(), 1, 0))
+    a.vex256_rm(1, 2, 19, 3, 0, at_index(R10x(), R11x(), 1, 16))
+    a.vmovups_mr(at(RDX, 0), 0)
+    a.vmovups_mr(at(RDX, 32), 1)
+    a.vmovups_mr(at(RDX, 64), 2)
+    a.vmovups_mr(at(RDX, 96), 3)
+    a.lea(R10x(), at_index(R10x(), R11x(), 2, 0))
+    a.alu_ri("add", RDX, 128)
+    a.alu_ri("sub", RBP, 1)
+    a.jcc(CC_NE, l_f)
+
+## The first rcx (cmax) rows of block r8 of a half-precision cache position by position (`hd` halves a row) widened to
+## singles at register `dst`: the blocks' data at `[rdi + data]`, the first row at `[rdi + off]`, rows `[rdi + stp]`
+## bytes apart. rax, rdx, rbp, r10 and r11 are free; rcx is kept.
+fn widen_f16_rows(mut a Asm, data int, off int, stp int, dst int)
+    a.mov_rm(R10x(), at(RDI, data))
+    a.mov_rm(R10x(), at_index(R10x(), 8, 8, 0))
+    a.alu_ri("add", R10x(), 16)
+    a.alu_rm("add", R10x(), at(RDI, off))
+    a.mov_rr(RDX, dst)
+    a.mov_rr(RBP, RCX)
+    l_row := a.label()
+    a.bind(l_row)
+    a.mov_rr(RAX, R10x())
+    a.mov_rr(R11x(), RSI)
+    l_b := a.label()
+    a.bind(l_b)
+    a.vex256_rm(1, 2, 19, 2, 0, at(RAX, 0))
+    a.vex256_rm(1, 2, 19, 3, 0, at(RAX, 16))
+    a.vmovups_mr(at(RDX, 0), 2)
+    a.vmovups_mr(at(RDX, 32), 3)
+    a.alu_ri("add", RAX, 32)
     a.alu_ri("add", RDX, 64)
     a.alu_ri("sub", R11x(), 64)
     a.jcc(CC_NE, l_b)
