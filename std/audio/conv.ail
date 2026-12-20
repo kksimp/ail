@@ -243,15 +243,21 @@ fn conv_task(c Conv1d, x List[f32], nt int, s Snake, lo int, hi int) List[f32]
             if c.pan.len() > 0
                 # Register tiles (`mm32_panels`): output `j`'s window, `k` rows from row `j stride`, as its head;
                 # the numbers come key-major, `[j][o]`.
-                mut rs := List[float]()
-                rs.reserve(nr * c.ic)
-                for u in 0..nr
-                    push_row_f(mut rs, x, nt, c.ic, t0 * c.stride - c.pad + u * c.dil, s)
+                # The windows are built straight from `x` (one list a residue class: each large list is an
+                # allocation under the heap's lock, which many threads wait on).
                 hd := c.k * c.ic
                 mut hs := List[float]()
                 hs.reserve(nj * hd)
                 for j in 0..nj
-                    hs.extend(rs[j * c.stride * c.ic..j * c.stride * c.ic + hd])
+                    for tap in 0..c.k
+                        push_row_f(
+                            mut hs,
+                            x,
+                            nt,
+                            c.ic,
+                            t0 * c.stride - c.pad + (j * c.stride + tap) * c.dil,
+                            s,
+                        )
                 y.mm32_panels(hs, 0, nj, hd, c.pan, 0, c.oc)
             else
                 mut keys := List[u8]()
