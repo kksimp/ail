@@ -20,7 +20,8 @@ S32_CHUNK := 98304
 S32_HEADS := 1638400
 
 ## Bytes of heads a call takes at a time on this machine: `AIL_S32_HEADS` when set (64 KiB or more), else three
-## quarters of a core's second level of the cache (`s32_l2`), at least 256 KiB and at most `S32_HEADS_L2` (`S32_HEADS`
+## quarters of a core's second level of the cache (`s32_l2`; half of it between the pool threads that share a core,
+## `s32_smt`), at least 256 KiB (divided likewise) and at most `S32_HEADS_L2` (`S32_HEADS`
 ## on macOS, whose second level is shared by a cluster of cores and was not timed with less), else `S32_HEADS`. A
 ## 512 KiB second level (Zen 3) takes 384 KiB, 64 heads of 1,536 numbers: a 1.5B F16 model's 425-token prompt there
 ## ran 30.3 tok/s at 1 thread with 1.5 MiB and 35.2 with 384 KiB (12 threads 108 and 136). Found once a thread and
@@ -42,15 +43,16 @@ fn s32_heads() int
         l2 := s32_l2()
         if l2 > 0
             sh := s32_smt()
-            h = (l2 / 4 * 3 / sh)
+            h = (if sh > 1 then l2 / 2 / sh else l2 / 4 * 3)
                 .max(262144 / sh)
                 .min(if target() == 2 then S32_HEADS else S32_HEADS_L2)
     store64(cell + 16, h)
     h
 
 ## Threads of the pool that share a core's second level of the cache: the pool's threads over the physical cores,
-## rounded up, when there are more threads than cores (SMT), else 1. Two threads of a Zen 3 core at 24 threads encoded
-## a Whisper window in 4.26-4.32 s with 160 KiB of heads, 4.79-4.95 s with 384 KiB (#2827).
+## rounded up, when there are more threads than cores (SMT), else 1; such threads take half the second level between
+## them (`s32_heads`). Two threads of a Zen 3 core at 24 threads encoded a Whisper window in 4.27-4.33 s with 128 or
+## 160 KiB of heads, 4.42-4.50 s with 192 KiB and 4.79-4.95 s with 384 KiB (#2827).
 fn s32_smt() int
     t := task_threads()
     p := cores_physical()
