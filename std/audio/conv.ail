@@ -17,9 +17,10 @@ pub struct Snake
 
 ## A conv of `k` taps by `stride`, `pad` zeros a side and dilation `dil`, from `ic` to `oc` channels
 ## (std.audio.31). `w` holds the heads: output channel `o`'s tap `j` of input channel `i` at
-## `o * k * ic + j * ic + i`.
+## `o * k * ic + j * ic + i`, already singles, so each product reads them where they are
+## (`scores32_f32_singles`).
 pub struct Conv1d
-    pub w List[float]
+    pub w List[f32]
     pub b List[float]
     pub ic int
     pub oc int
@@ -29,9 +30,10 @@ pub struct Conv1d
     pub dil int
 
 ## A transposed conv (std.audio.32): `s * oc` heads of `m * ic` numbers, `m = ceil(k / s)`; head
-## `r * oc + o` is output phase `r` of channel `o` over input rows `q - m + 1..q`.
+## `r * oc + o` is output phase `r` of channel `o` over input rows `q - m + 1..q`, in singles as
+## `Conv1d`'s.
 pub struct ConvT1d
-    pub w List[float]
+    pub w List[f32]
     pub b List[float]
     pub ic int
     pub oc int
@@ -104,12 +106,12 @@ pub fn conv1d(
         return ConvError(msg: "conv1d: weight has {weight.len()} numbers, not oc * ic * k = {oc * ic * k}")
     if bias.len() != 0 and bias.len() != oc
         return ConvError(msg: "conv1d: bias has {bias.len()} numbers, not 0 or {oc}")
-    mut w := List[float]()
+    mut w := List[f32]()
     w.reserve(weight.len())
     for o in 0..oc
         for j in 0..k
             for i in 0..ic
-                w.push(weight[(o * ic + i) * k + j])
+                w.push(weight[(o * ic + i) * k + j].to_f32())
     b := if bias.len() == 0 then [0.0 for _ in 0..oc] else bias
     Conv1d(w: w, b: b, ic: ic, oc: oc, k: k, stride: stride, pad: pad, dil: dil)
 
@@ -169,7 +171,7 @@ fn push_row(mut keys List[u8], x List[f32], nt int, c int, t int, s Snake)
 ## most 1,024 heads a call.
 fn products(
     mut out List[float],
-    w List[float],
+    w List[f32],
     h0 int,
     rep int,
     hd int,
@@ -180,7 +182,7 @@ fn products(
     mut h := 0
     while h < rep
         m := (rep - h).min(1024)
-        out.scores32_f32(w, (h0 + h) * hd, m, keys, 0, step, hd, n, 1.0)
+        out.scores32_f32_singles(w, (h0 + h) * hd, m, keys, 0, step, hd, n, 1.0)
         h += m
 
 ## Output rows `lo..hi`: one residue class modulo `dil` at a time. Outputs `t0 + j dil` read input rows
@@ -230,7 +232,7 @@ pub fn conv_transpose1d(
     if bias.len() != 0 and bias.len() != oc
         return ConvError(msg: "conv_transpose1d: bias has {bias.len()} numbers, not 0 or {oc}")
     m := (k + stride - 1) / stride
-    mut w := [0.0 for _ in 0..stride * oc * m * ic]
+    mut w := [0.0.to_f32() for _ in 0..stride * oc * m * ic]
     for r in 0..stride
         for o in 0..oc
             h := (r * oc + o) * m * ic
@@ -238,7 +240,7 @@ pub fn conv_transpose1d(
                 tap := r + (m - 1 - j) * stride
                 if tap < k
                     for i in 0..ic
-                        w[h + j * ic + i] = weight[(i * oc + o) * k + tap]
+                        w[h + j * ic + i] = weight[(i * oc + o) * k + tap].to_f32()
     b := if bias.len() == 0 then [0.0 for _ in 0..oc] else bias
     ConvT1d(w: w, b: b, ic: ic, oc: oc, k: k, stride: stride, pad: pad, m: m)
 
