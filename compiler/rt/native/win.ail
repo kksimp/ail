@@ -940,6 +940,8 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
     proc := win_launch(cmd, args, at, st, ibuf, opts)
     if proc == 0
         return 0
+    mw := alloc(32, KIND_BYTES)
+    mw_init(mw, opts)
     mut ifd := load64(st + 32)
     mut ofd := load64(st + 40)
     mut efd := load64(st + 48)
@@ -996,8 +998,18 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
                 moved = true
         if not moved
             win_proc_wait(proc, 2)
+        mw_check(mw, proc)
     win_close_h(ofd)
     win_close_h(efd)
+    # std.proc.22: a child over its memory limit is watched until it exits.
+    while load64(mw) >= 0 and not timed_out and win_exit_raw(proc) < 0
+        mw_check(mw, proc)
+        win_proc_wait(proc, MW_STEP)
+    if mw_over(mw)
+        win_kill(proc)
+        win_proc_wait(proc, 4294967295)
+        win_close_h(proc)
+        return proc_fail(cmd, "over_memory", at)
     if timed_out
         win_kill(proc)
         win_proc_wait(proc, 4294967295)
