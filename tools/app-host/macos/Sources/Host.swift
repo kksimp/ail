@@ -89,9 +89,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
-    /// std.app.46: files Finder (or `open`) gives the app, one `open` event each, its `text` the path.
-    func application(_ app: NSApplication, open urls: [URL]) {
-        for u in urls where u.isFileURL {
+    /// std.app.46: files Finder (or `open`, or a drop on the Dock icon) gives the app, one `open`
+    /// event each, its `text` the path. The open-documents Apple Event is taken here, before
+    /// AppKit hands it to SwiftUI, which would open a second window for it.
+    func applicationWillFinishLaunching(_ n: Notification) {
+        NSAppleEventManager.shared().setEventHandler(
+            self, andSelector: #selector(openDocuments(_:reply:)),
+            forEventClass: AEEventClass(kCoreEventClass), andEventID: AEEventID(kAEOpenDocuments))
+    }
+    @objc func openDocuments(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
+        guard let direct = event.paramDescriptor(forKeyword: keyDirectObject) else { return }
+        // A list of files, or one file on its own.
+        let items = direct.numberOfItems > 0 ? (1...direct.numberOfItems).compactMap { direct.atIndex($0) } : [direct]
+        for d in items {
+            guard let s = d.coerce(toDescriptorType: typeFileURL)?.stringValue,
+                  let u = URL(string: s), u.isFileURL else { continue }
             Outbox.shared.send("open", ["text": u.path])
         }
     }

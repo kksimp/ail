@@ -18,8 +18,13 @@ import AppKit
 import Darwin
 
 enum Launcher {
+    /// Launcher mode, decided once at start: a window SwiftUI shows before the app has finished
+    /// launching (a launch that opens a file does that) must not read standard input, which is
+    /// /dev/null until the relay connects.
+    static let active: Bool = programURL() != nil
     /// True while the host waits for its program's relay; the reader starts once it is connected.
-    static var waiting = false
+    static var waiting: Bool { active && !connected }
+    static var connected = false
     static var program: Process?
 
     /// The program the bundle names, when this host was started by Launch Services (not by a program).
@@ -38,7 +43,7 @@ enum Launcher {
     /// Starts the program and waits for its relay off the main thread; returns false when this is not
     /// launcher mode. `ready` runs on the main thread once the connection is standard input and output.
     static func start(ready: @escaping () -> Void) -> Bool {
-        guard let (prog, args) = programURL() else { return false }
+        guard active, let (prog, args) = programURL() else { return false }
         guard let exe = Bundle.main.executableURL else { return false }
         let relay = exe.deletingLastPathComponent().appendingPathComponent("ail-app-relay")
         let dir = FileManager.default.temporaryDirectory // per user, mode 0700
@@ -50,7 +55,6 @@ enum Launcher {
             return true
         }
         chmod(sockPath, 0o600)
-        waiting = true
 
         let p = Process()
         p.executableURL = prog
@@ -98,7 +102,7 @@ enum Launcher {
             dup2(conn, 1)
             close(conn)
             DispatchQueue.main.async {
-                waiting = false
+                connected = true
                 ready()
             }
         }
