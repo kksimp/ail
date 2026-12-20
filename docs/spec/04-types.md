@@ -2374,7 +2374,7 @@ step, hd, n, scale)`, `scores32_bf16_lists` and `scores32_f32_lists` take the he
 the heads end to end; they trap as it does when a head is missing or has fewer than `hd` numbers.
 `sc.scores32_f16_singles(q, qb, rep, kc, kb, step, hd, n, scale)`, `scores32_bf16_singles` and `scores32_f32_singles` take
 the heads as a `List[f32]` (already singles, read where they are) and push the numbers of the form above. *(ADR 1584,
-ADR 1660)*
+ADR 1655)*
 
 ```ail rules=type.bytes.77
 fn main()

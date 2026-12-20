@@ -1,4 +1,4 @@
-# 1660. `scores32_*_singles`: heads already singles, read where they are
+# 1655. `scores32_*_singles`: heads already singles, read where they are
 
 - **Status:** Accepted
 - **Date:** 2026-12-20
