@@ -1390,3 +1390,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1640](1640-proc-memory-limit.md) | `RunOptions.memory_limit`: a child past it is asked to end, ended after 5 s, and the call fails `over_memory` (std.proc.22) *(delegated)* | Accepted | 2026-12-19 |
 | [1641](1641-world-pitch-trackers.md) | `std.audio.pitch`: WORLD's DIO and StoneMask pitch trackers, results equal to WORLD's to rounding (std.audio.35-36) *(delegated)* | Accepted | 2026-12-19 |
 | [1660](1660-mm32-panels.md) | `out.mm32_panels(...)`: heads times weight rows packed in panels of sixteen, one in-order fused chain in `f32` a number, register-blocked x86-64 and ARM64 kernels (type.bytes.100) *(delegated)* | Accepted | 2026-12-19 |
+| [1665](1665-mm32-pack.md) | `mm32_pack` and `mm32_panels_packed`: `mm32_panels` with heads packed once for several ranges of rows; same bits (type.bytes.100) *(delegated)* | Accepted | 2026-12-20 |

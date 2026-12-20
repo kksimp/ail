@@ -2395,7 +2395,12 @@ from byte `wb` packed in panels of sixteen rows: number `p` of row `r` is at `wb
 up from `d = 0.0`, widened exactly; the results are the same bits on every target, and a number does not depend on the
 other heads or rows of the call. `k` outside 1 to 1048576, `n` not a multiple of 16 or above 2^27, `rep` below 1,
 `rep * n` above 2^27, a negative `qb` or `wb`, a head past the end of `q` or a row past the end of `w` traps.
-*(ADR 1660)*
+`pk.mm32_pack(q, qb, rep, k)` on a `mut` `List[f32]` pushes the `rep` heads of `k` numbers from `q[qb]`, rounded to
+`f32`, as `rep * k + 8` singles in an order of its own, and `out.mm32_panels_packed(pk, pb, rep, k, w, wb, n)` pushes
+the numbers `mm32_panels(q, qb, rep, k, w, wb, n)` would, from the pack that starts at `pk[pb]`: a caller that runs the
+same heads against several ranges of rows packs them once. A pack is read only with the `rep` and `k` it was made with
+(another pairing gives unspecified numbers, not a trap); the traps are `mm32_panels`', with a pack past the end of `pk`
+in place of a head past the end of `q`. *(ADR 1660, ADR 1665)*
 
 ```ail rules=type.bytes.100
 fn main()
