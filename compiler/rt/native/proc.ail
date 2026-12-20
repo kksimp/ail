@@ -353,6 +353,8 @@ fn proc_run_core(cmd str, args List[int], input int, timeout int, at str, raw bo
     pid := proc_launch(cmd, args, at, st, opts)
     if pid == 0
         return 0
+    mw := alloc(32, KIND_BYTES)
+    mw_init(mw, opts)
     in_w := load64(st + 32)
     out_r := load64(st + 40)
     err_r := load64(st + 48)
@@ -394,6 +396,9 @@ fn proc_run_core(cmd str, args List[int], input int, timeout int, at str, raw bo
             if left <= 0
                 timed_out = true
                 break
+        if load64(mw) >= 0
+            mw_check(mw, pid)
+            left = if left < 0 or left > MW_STEP then MW_STEP else left
         # A task parks instead (conc.task.12, park.ail); else park for the collector
         # while waiting, so other tasks can collect.
         mut r := park_poll(pfd, 3, left)
@@ -452,7 +457,12 @@ fn proc_run_core(cmd str, args List[int], input int, timeout int, at str, raw bo
     proc_sigpipe_restore(st, old_pipe)
     mut status := 0
     if not timed_out
-        status = proc_wait(pid, st + 200, deadline)
+        status = mw_wait(mw, pid, st + 200, deadline)
+    if mw_over(mw)
+        if status < 0
+            syscall(os_pick(62, 129, 37), pid, 9, 0, 0, 0, 0)
+            proc_wait(pid, st + 200, -1)
+        return proc_fail(cmd, "over_memory", at)
     if timed_out or status < 0
         syscall(os_pick(62, 129, 37), pid, 9, 0, 0, 0, 0)
         proc_wait(pid, st + 200, -1)
@@ -502,7 +512,9 @@ PS_INLOCK := 144
 PS_RAW := 152
 ## The child's number in a recording, 0 when none is made (record.ail).
 PS_SEQ := 168
-PS_SIZE := 184
+# The memory watch of `start_with` (proc_memlimit.ail): four words.
+PS_MW := 184
+PS_SIZE := 216
 # The `source` word of a channel record (chan.ail).
 CH_SOURCE := 48
 
@@ -656,6 +668,8 @@ fn ps_check_deadline(ps int)
         if time_now_ms() >= d
             store64(ps + PS_TIMED, 1)
             proc_kill9(load64(ps + PS_PID))
+    if load64(ps + PS_DONE) == 0
+        mw_check(ps + PS_MW, load64(ps + PS_PID))
 
 ## How long one poll may last: until the time limit, and at most 100 ms so a
 ## child that exited with its pipes still held open is noticed.
@@ -819,6 +833,7 @@ fn proc_start_core(cmd str, args List[int], timeout int, at str, opts int) int
     store64(ps + PS_EBUF, str_new(4096, 0))
     store64(ps + PS_DEAD, if limit >= 0 then time_now_ms() + limit else -1)
     store64(ps + PS_CMD, str_addr(cmd))
+    mw_init(ps + PS_MW, opts)
     c := alloc(32, PROC_STRUCT)
     # The process id the program sees; on Windows `pid` is the process handle.
     store64(c, if target() == 3 then load64(st + 56) else pid)
@@ -857,6 +872,8 @@ fn proc_wait_child(c int, at str) int
         ps_check_deadline(ps)
         ps_round(ps, false, ps_poll_ms(ps))
     ps_close(ps)
+    if mw_over(ps + PS_MW)
+        return proc_fail(str_at(load64(ps + PS_CMD)), "over_memory", at)
     if load64(ps + PS_TIMED) != 0
         return proc_fail(str_at(load64(ps + PS_CMD)), "timed_out", at)
     ps_code(load64(ps + PS_STATUS))
@@ -883,11 +900,12 @@ PO_CLEAR := 16
 PO_INPUT := 24
 PO_DATA := 32
 PO_TIMEOUT := 40
+PO_MEM := 48
 
 ## `proc.options()` (std.proc.11): no directory, no added variables, the
 ## environment inherited, no input and no time limit.
 fn proc_options() int
-    o := obj_new(48, PROC_STRUCT)
+    o := obj_new(56, PROC_STRUCT)
     store64(o + PO_ENV, map_new(1, 0, 0))
     o
 

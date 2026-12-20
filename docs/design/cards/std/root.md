@@ -77,6 +77,7 @@ enum ProcKind  ## std.err.1 (ADR 1068): why a process couldn't run.
     Other
     TimedOut
     Cancelled
+    OverMemory
 unique struct Child  ## std.proc.4 (ADR 0424): a child; `stdin` takes `send` and `close`, `out` and `err` give lines.
     pid int
     stdin Channel[str]
@@ -89,6 +90,7 @@ struct RunOptions  ## std.proc.11 (ADR 1213): how `run_with`, `run_bytes_with` a
     input str?
     data bytes?
     timeout_ms int?
+    memory_limit int?
 struct Response  ## std.net (ADR 0283)
     status int
     headers Map[str, str]

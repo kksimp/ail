@@ -94,7 +94,7 @@ bytes, a 100-entry seek table), then the audio frames. A decoder outputs
 decoder's filterbank) and pads the end to whole frames of 1152; players
 that read `iTunSMPB` trim both. *(ADR 1628)*
 
-**std.audio.29** — The encoder: the standard's polyphase filterbank and MDCT
+**std.audio.35** — The encoder: the standard's polyphase filterbank and MDCT
 with long, start, short and stop blocks (short on an attack, a 12x jump in
 the energy of a 96-sample piece); a masking model per scalefactor band
 (Bark spreading, tonality from spectral peaks, the threshold of hearing);
@@ -338,13 +338,13 @@ zero crossings, peaks and dips interpolated to the frame times, their mean the b
 candidate and their spread its score; per frame the best-scored candidate, then WORLD's
 four clean-up passes. `Track` holds `f0` (Hz, 0.0 where unvoiced) and `times` (s), one
 frame every `frame_ms`, `1000 * frames / rate / frame_ms + 1` of them. The results equal
-WORLD's to rounding. *(ADR XXXX)*
+WORLD's to rounding. *(ADR 1641)*
 
 **std.audio.36** — `stonemask(x, channels, rate, t Track) List[float]` refines each
 frame of `t` by WORLD's StoneMask: the instantaneous frequency of the first 2, then 6,
 harmonics in a Blackman window three periods long, weighted by their amplitudes; a frame
 whose F0 is at most 40 Hz or above `rate / 12` gives 0.0, and a correction of more than
-20% keeps the frame's F0 from `t`. *(ADR XXXX)*
+20% keeps the frame's F0 from `t`. *(ADR 1641)*
 
 **std.audio.33** — `use std.audio.mel`: mel scales and filter banks, as librosa.
 `hz_to_mel(f, htk: false)` is the Slaney scale (`3f / 200` under 1 kHz, `15 +
@@ -501,7 +501,7 @@ fn main() !
     print(bad.len())
 ```
 
-```ail rules=std.audio.27,std.audio.28,std.audio.29
+```ail rules=std.audio.27,std.audio.28,std.audio.35
 use std.audio
 use std.audio.mp3
 

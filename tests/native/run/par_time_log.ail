@@ -1,0 +1,25 @@
+# conc.par.17: with `AIL_PAR_LOG=time` each region is also timed; it still runs each
+# iteration once (its words must not read as a held region's, conc.par.30).
+use std.env
+
+fn work(i int) int
+    mut s := i
+    for j in 0..2000
+        s = (s * 31 + j) % 1000003
+    s
+
+fn main()
+    env.set("AIL_PAR_LOG", "time")
+    total := Atomic(0)
+    mut sum := 0
+    for r in 0..40
+        mut out := List[int]()
+        for _ in 0..64
+            out.push(0)
+        par for i in 0..64
+            total.add(1)
+            out[i] = work(i + r) % 7
+        for x in out
+            sum += x
+    print(total.load())
+    print(sum)

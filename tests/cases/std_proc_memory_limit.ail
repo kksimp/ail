@@ -1,0 +1,26 @@
+## std.proc.22: a child past `memory_limit` is stopped and the call fails with
+## `over_memory`; one that stays under it runs as usual.
+use std.proc
+
+fn main() !
+    mut opts := proc.options()
+    opts.memory_limit = 50000000
+    # `tail` keeps the line it is reading, and /dev/zero has no line end.
+    r := proc.run_with("tail", ["/dev/zero"], opts) else err
+        print(err.kind)
+        proc.Output(status: -1, out: "", err: "")
+    print(r.status)
+    ok := proc.run_with("sh", ["-c", "echo fine"], opts)?
+    print(ok.out.trim())
+    c := proc.start_with("tail", ["/dev/zero"], opts)?
+    for line in c.out
+        print(line)
+    code := proc.wait(move c) else err
+        print(err.kind)
+        -1
+    print(code)
+    # A child that ignores SIGTERM is ended at once after the grace period.
+    stubborn := proc.run_with("sh", ["-c", "trap '' TERM; exec tail /dev/zero"], opts) else err
+        print(err.kind)
+        proc.Output(status: -1, out: "", err: "")
+    print(stubborn.status)
