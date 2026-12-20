@@ -2090,7 +2090,9 @@ the method without `_s` traps. `ys.rows_q4_k_s`, `ys.rows_q5_k_s` and `ys.rows_q
 super-block as `acc = fma(sx, fma(d, f32(sumi), -f32(dmin * summs)), acc)`, `d` and `dmin` the super-block's halves (singles
 exactly) and `f32(x)` `x` rounded once to a single; Q6_K (`sx` and `cx` one number a group of 16, `cx` as long as `sx`) adds
 each group as `acc = fma(s, fma(sx, v, cx), acc)`, `s = d * scale` the half times the group's `i8` (a single exactly).
-*(ADR 1636)*
+`rows_q4_k_s` and `rows_q5_k_s` also take more than 16 tokens (up to 2^20) in runs of 16 as `rows_q4_k` takes them
+(`type.bytes.33`), each float the one its token gives alone. *(ADR 1636; runs of 16: provisional ADR, number from the
+integrator)*
 
 ```ail rules=type.bytes.98
 fn main()
@@ -2329,6 +2331,32 @@ fn main()
     mut out := List[float]()
     # One row against two positions with equal scores: the mean of the two values, 3.0, for both numbers.
     out.attend_f16([1.0, 1.0], 0, 1, 2, 2, 1, 0, [bytes.from_list(kb)], 0, 4, [bytes.from_list(vb)], 0, 1.0, 0.0, 0.0)
+    print(out)                           # [3.0, 3.0]
+```
+
+**type.bytes.99** — *(experimental)* `out.attend_f16_t(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap,
+alibi)` on a `List[float]` is `attend_f16` (`type.bytes.65`) over a half-precision cache laid out the other way: in block `j`
+number `i` of the key of position `16 * j + t` is the half at `ks[j][kb + i * step + 2 * t..]` (each feature's 16 keys
+together, `step` bytes from one feature to the next) and number `i` of its value the half at `vs[j][vb + t * vstep + 2 * i..]`
+(each position's value together). Each number is widened exactly, so the results are the bits `attend_f16` gives over the
+same numbers in its layout, on every target. Every key block a row reaches must hold all 16 positions of every feature
+(`kb + (hd - 1) * step + 32` bytes), and the keys of positions no row reaches are not used, whatever they hold; the value
+rows the rows reach must be inside their blocks; `vstep` must not be negative. Otherwise the traps are `attend_f16`'s.
+*(ADR 1652)*
+
+```ail rules=type.bytes.99
+fn main()
+    # Two positions, `hd` 2: feature 0's keys then feature 1's (16 halves each), values position by position.
+    mut kb := List[u8]()
+    for i in 0..2
+        for t in 0..16
+            kb.push_f16_le(if t == i then 1.0 else 0.0)
+    mut vb := List[u8]()
+    for x in [2.0, 2.0, 4.0, 4.0]
+        vb.push_f16_le(x)
+    mut out := List[float]()
+    # One row against two positions with equal scores: the mean of the two values, 3.0, for both numbers.
+    out.attend_f16_t([1.0, 1.0], 0, 1, 2, 2, 1, 0, [bytes.from_list(kb)], 0, 32, [bytes.from_list(vb)], 0, 4, 1.0, 0.0, 0.0)
     print(out)                           # [3.0, 3.0]
 ```
 
