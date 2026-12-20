@@ -12,20 +12,24 @@ MM32P_KC := 512
 ## panel goes past it.
 MM32P_MC := 96
 
-## The checks of `mm32_panels`: 0, or the code of `nn_trap`.
-fn nn_mm32p_check(qn int, qb int, rep int, k int, wn int, wb int, n int) int
-    if k < 1 or k > 1048576 or n < 0 or n > 134217728 or n % 16 != 0 or wb < 0 or wb > 1099511627776
+## The checks of `mm32_panels` and `mm32_panels_at` (heads `qs` apart; `qs == k` for `mm32_panels`): 0, or the code
+## of `nn_trap`.
+fn nn_mm32p_check(qn int, qb int, rep int, qs int, k int, wn int, wb int, n int) int
+    if k < 1 or k > 1048576 or n < 0 or n > 134217728 or wb < 0 or wb > 1099511627776
         return 14
     if rep < 1 or rep > 134217728 or rep * n > 134217728
         return 15
-    if qb < 0 or qb > qn or rep * k > qn - qb
+    if qs < 1 or qs > k
         return 2
-    if n > 0 and wb + 4 * k * n > wn
+    if qb < 0 or qb > qn or (rep - 1) * qs + k > qn - qb
+        return 2
+    if n > 0 and wb + 4 * k * 16 * ((n + 15) / 16) > wn
         return 16
     0
 
-## `out.mm32_panels(...)` after `nn_mm32p_check`: `w` is the address of the weights' first byte (`wb` already added).
-fn nn_mm32p(out List[int], q List[int], qb int, rep int, k int, w int, n int)
+## `out.mm32_panels(...)` and `mm32_panels_at` after `nn_mm32p_check`: `w` is the address of the weights' first byte
+## (`wb` already added), head `j` at `qb + j * qs` (type.bytes.101).
+fn nn_mm32p(out List[int], q List[int], qb int, rep int, qs int, k int, w int, n int)
     list_room(out, rep * n, 8)
     p := list_addr(out)
     len := load64(p)
@@ -38,11 +42,13 @@ fn nn_mm32p(out List[int], q List[int], qb int, rep int, k int, w int, n int)
     kc := MM32P_KC.min(k)
     # The block's sums in singles, its packed run of heads (32 bytes over: ARM64 loads six numbers a step as eight),
     # and the kernel's block, in this thread's scratch (`s32_scratch`; a call does not yield).
-    cb := s32_scratch(4 * mc * n + 4 * mc * kc + 32 + 160)
-    pa := cb + 4 * mc * n
+    # `n` not a multiple of sixteen: the last panel's zero rows are computed into the block's sums and not widened.
+    np := (n + 15) / 16
+    n16 := 16 * np
+    cb := s32_scratch(4 * mc * n16 + 4 * mc * kc + 32 + 160)
+    pa := cb + 4 * mc * n16
     blk := pa + 4 * mc * kc + 32
-    store64(blk + 56, 4 * n)
-    np := n / 16
+    store64(blk + 56, 4 * n16)
     mut i0 := 0
     if kc == k
         # One run: the tiles start from 0.0 and store their sums widened, straight into the outputs (word 9 = 2).
@@ -65,7 +71,7 @@ fn nn_mm32p(out List[int], q List[int], qb int, rep int, k int, w int, n int)
         mut p0 := 0
         while p0 < k
             kb := kc.min(k - p0)
-            mm32p_pack(pa, qd + 8 * (i0 * k + p0), mb, kb, k)
+            mm32p_pack(pa, qd + 8 * (i0 * qs + p0), mb, kb, qs)
             for jp in 0..np
                 store64(blk, cb + 64 * jp)
                 store64(blk + 8, pa)
@@ -75,7 +81,11 @@ fn nn_mm32p(out List[int], q List[int], qb int, rep int, k int, w int, n int)
                 store64(blk + 72, if p0 > 0 then 1 else 0)
                 vec_mm32f(blk)
             p0 += kb
-        vec_widen(d + 8 * i0 * n, cb, mb * n)
+        if n16 == n
+            vec_widen(d + 8 * i0 * n, cb, mb * n)
+        else
+            for i in 0..mb
+                vec_widen(d + 8 * (i0 + i) * n, cb + 4 * i * n16, n)
         i0 += mb
 
 ## `mb` heads (doubles, `k` apart, from `src`) over `kb` numbers narrowed to singles at `dst`, in tiles of six heads
