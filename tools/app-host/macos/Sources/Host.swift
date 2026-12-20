@@ -99,6 +99,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self, andSelector: #selector(openDocuments(_:reply:)),
             forEventClass: AEEventClass(kCoreEventClass), andEventID: AEEventID(kAEOpenDocuments))
     }
+    /// A file that comes while AppKit's own handler is still installed (a cold launch: AppKit
+    /// installs it after `applicationWillFinishLaunching`, and the launch's file arrives before
+    /// `applicationDidFinishLaunching` takes the event back).
+    func application(_ app: NSApplication, open urls: [URL]) {
+        for u in urls where u.isFileURL {
+            Outbox.shared.send("open", ["text": u.path])
+        }
+    }
     @objc func openDocuments(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
         guard let direct = event.paramDescriptor(forKeyword: keyDirectObject) else { return }
         // A list of files, or one file on its own.
