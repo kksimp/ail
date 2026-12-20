@@ -13,6 +13,9 @@ pub struct DitKernels
     pub swiglu_p gpu.Pipeline
     pub cols_p gpu.Pipeline
     pub half_p gpu.Pipeline
+    pub rms_mod_p gpu.Pipeline
+    pub norm_rope_h_p gpu.Pipeline
+    pub attn_p gpu.Pipeline
 
 ## Compiles the kernels (std.gpu.66). Fails with `GpuError` where MSL kernels do not run (std.gpu.61).
 pub fn open(dev gpu.Device) DitKernels ! gpu.GpuError
@@ -24,6 +27,9 @@ pub fn open(dev gpu.Device) DitKernels ! gpu.GpuError
         swiglu_p: lib.pipeline(dev, "dit_swiglu")?,
         cols_p: lib.pipeline(dev, "dit_cols")?,
         half_p: lib.pipeline(dev, "dit_half")?,
+        rms_mod_p: lib.pipeline(dev, "dit_rms_mod")?,
+        norm_rope_h_p: lib.pipeline(dev, "dit_norm_rope_h")?,
+        attn_p: lib.pipeline(dev, "dit_attn")?,
     )
 
 fn bits32(x float) int
@@ -141,6 +147,99 @@ pub fn DitKernels.cols(
 pub fn DitKernels.half(self, x gpu.Buffer, out gpu.Buffer, c int, c0 int, w int, ntok int) gpu.Job
     gpu.Job(p: self.half_p, bufs: [x, out], consts: [c, c0, w, ntok * w], n: ntok * w)
 
+## RMS norm with weight `w` of each of `ntok` tokens of `c` numbers of `x` into `out`, then `y * (1 + md[sc + i]) + md[sh + i]`
+## (std.gpu.66): the adaptive RMS norm of the music DiT. A modulation of zeros (`sc` and `sh` at `c` zeros) is the plain RMS
+## norm. `offs` as `Job.offs` for `x`, `w`, `md`, `out`.
+pub fn DitKernels.rms_mod(
+    self,
+    x gpu.Buffer,
+    w gpu.Buffer,
+    md gpu.Buffer,
+    out gpu.Buffer,
+    c int,
+    eps float,
+    sc int,
+    sh int,
+    ntok int,
+    offs List[int],
+) gpu.Job
+    gpu.Job(
+        p: self.rms_mod_p,
+        bufs: [x, w, md, out],
+        consts: [c, bits32(eps), sc, sh],
+        n: ntok * 256,
+        tg: 256,
+        offs: offs,
+    )
+
+## `norm_rope` with the halves of a head paired (`k` with `k + hd / 2`, the rotation of `List.rope` and of NeoX) (std.gpu.66).
+## Tables of cosines 1 and sines 0 give the head RMS norm alone.
+pub fn DitKernels.norm_rope_h(
+    self,
+    x gpu.Buffer,
+    w gpu.Buffer,
+    cs gpu.Buffer,
+    sn gpu.Buffer,
+    out gpu.Buffer,
+    c int,
+    c0 int,
+    nh int,
+    hd int,
+    eps float,
+    p0 int,
+    ntok int,
+    offs List[int],
+) gpu.Job
+    half := hd / 2
+    assert(
+        hd % 2 == 0 and half <= 256 and (half & (half - 1)) == 0,
+        "std.gpu.66: hd / 2 a power of two up to 256",
+    )
+    gpu.Job(
+        p: self.norm_rope_h_p,
+        bufs: [x, w, cs, sn, out],
+        consts: [c, c0, nh, hd, bits32(eps), p0],
+        n: ntok * nh * half,
+        tg: half,
+        offs: offs,
+    )
+
+## The attention of each of `nq` query tokens (`nkv * rep` heads of `hd` numbers from column `qc0` of rows of `qs` floats in
+## `q`) over `nk` key positions (key head `g` at column `kc0 + g * hd` of rows of `ks` floats in `k`, value head `g` at
+## `vc0 + g * hd` of rows of `vs` floats in `v`), scores scaled by `scale`, into `out` (`nkv * rep * hd` a token) (std.gpu.66).
+## Every position is seen, or with `win` above 0 and `nk` above `win`, query `t` sees positions `t - win` to `t + win` (the
+## music DiT's symmetric window; queries and keys share positions). f32 throughout, a threadgroup of 32 a query head;
+## `hd` at most 256. Plain threadgroup code (Metal and SPIR-V); `quant.attn_flash_mx` is the fast one where every position is
+## seen on Metal.
+pub fn DitKernels.attn(
+    self,
+    q gpu.Buffer,
+    k gpu.Buffer,
+    v gpu.Buffer,
+    out gpu.Buffer,
+    nq int,
+    nk int,
+    nkv int,
+    rep int,
+    hd int,
+    scale float,
+    win int,
+    qs int,
+    qc0 int,
+    ks int,
+    kc0 int,
+    vs int,
+    vc0 int,
+) gpu.Job
+    assert(hd >= 1 and hd <= 256, "std.gpu.66: a head of at most 256 numbers")
+    gpu.Job(
+        p: self.attn_p,
+        bufs: [q, k, v, out],
+        consts: [nk, nkv, rep, hd, bits32(scale), win, qs, qc0, ks, kc0, vs, vc0],
+        n: nq * nkv * rep * 32,
+        tg: 32,
+    )
+
 pub DIT_MSL := """
     #ifdef __METAL_VERSION__
     #include <metal_stdlib>
@@ -243,4 +342,120 @@ pub DIT_MSL := """
         int j = int(i) % w;
         out[i] = half(x[long(t) * long(c) + long(c0 + j)]);
     }
+    // std.gpu.66: RMS norm with w of one token (a threadgroup of 256), then * (1 + md[sc + i]) + md[sh + i].
+    kernel void dit_rms_mod(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *md [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &c [[buffer(4)]], constant int &epsb [[buffer(5)]], constant int &sc [[buffer(6)]],
+        constant int &sh [[buffer(7)]], uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float red[256];
+        x += long(g) * long(c);
+        out += long(g) * long(c);
+        float v = 0.0f;
+        for (int i = int(t); i < c; i += 256) v += x[i] * x[i];
+        red[t] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (t < k) red[t] += red[t + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float r = 1.0f / sqrt(red[0] / float(c) + as_type<float>(epsb));
+        for (int i = int(t); i < c; i += 256) out[i] = (x[i] * r * w[i]) * (1.0f + md[sc + i]) + md[sh + i];
+    }
+
+    // std.gpu.66: dit_norm_rope with the pairs (k, k + hd / 2).
+    kernel void dit_norm_rope_h(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *cs [[buffer(2)]],
+        device const float *sn [[buffer(3)]], device float *out [[buffer(4)]], constant int &c [[buffer(5)]], constant int &c0 [[buffer(6)]],
+        constant int &nh [[buffer(7)]], constant int &hd [[buffer(8)]], constant int &epsb [[buffer(9)]], constant int &p0 [[buffer(10)]],
+        uint k [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float red[256];
+        int half_ = hd / 2;
+        int t = int(g) / nh;
+        int h = int(g) % nh;
+        device const float *xp = x + long(t) * long(c) + long(c0 + hd * h);
+        float a = xp[k];
+        float b = xp[k + half_];
+        red[k] = a * a + b * b;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint q = uint(half_) / 2; q > 0; q >>= 1) \{
+            if (k < q) red[k] += red[k + q];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float r = 1.0f / sqrt(red[0] / float(hd) + as_type<float>(epsb));
+        float x0 = (a * r) * w[k];
+        float x1 = (b * r) * w[k + half_];
+        int rt = (p0 + t) * half_ + int(k);
+        float co = cs[rt];
+        float si = sn[rt];
+        device float *op = out + long(t) * long(hd * nh) + long(hd * h);
+        op[k] = x0 * co - x1 * si;
+        op[k + half_] = x1 * co + x0 * si;
+    }
+
+    // std.gpu.66: one query head of one token (a threadgroup of 32): online softmax over blocks of 32 positions, a score a
+    // thread, then each thread's features (f, f + 32, ...) of the weighted values.
+    kernel void dit_attn(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &nk [[buffer(4)]], constant int &nkv [[buffer(5)]], constant int &rep [[buffer(6)]],
+        constant int &hd [[buffer(7)]], constant int &scb [[buffer(8)]], constant int &win [[buffer(9)]], constant int &qs [[buffer(10)]],
+        constant int &qc0 [[buffer(11)]], constant int &ks [[buffer(12)]], constant int &kc0 [[buffer(13)]], constant int &vs [[buffer(14)]],
+        constant int &vc0 [[buffer(15)]], uint l [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float qv[256];
+        threadgroup float sc[32];
+        threadgroup float red[32];
+        int nh = nkv * rep;
+        int t = int(g) / nh;
+        int h = int(g) % nh;
+        int kh = h / rep;
+        device const float *qp = q + long(t) * long(qs) + long(qc0 + h * hd);
+        for (int i = int(l); i < hd; i += 32) qv[i] = qp[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int lo = 0;
+        int hi = nk;
+        if (win > 0 && nk > win) \{ lo = max(t - win, 0); hi = min(t + win + 1, nk); }
+        float scale = as_type<float>(scb);
+        float m = -3.0e38f;
+        float sum = 0.0f;
+        float acc[8];
+        for (int j = 0; j < 8; j++) acc[j] = 0.0f;
+        for (int b = lo; b < hi; b += 32) \{
+            int p = b + int(l);
+            float s = -3.0e38f;
+            if (p < hi) \{
+                device const float *kp = k + long(p) * long(ks) + long(kc0 + kh * hd);
+                float d = 0.0f;
+                for (int i = 0; i < hd; i++) d += qv[i] * kp[i];
+                s = d * scale;
+            }
+            red[l] = s;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint r = 16; r > 0; r >>= 1) \{
+                if (l < r) red[l] = max(red[l], red[l + r]);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float nm = max(m, red[0]);
+            float e = 0.0f;
+            if (p < hi) e = exp(s - nm);
+            sc[l] = e;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float a = exp(m - nm);
+            float bs = 0.0f;
+            int nb = min(32, hi - b);
+            for (int j = 0; j < nb; j++) bs += sc[j];
+            sum = sum * a + bs;
+            for (int j = 0; j < 8; j++) \{
+                int f = int(l) + 32 * j;
+                if (f < hd) \{
+                    float o = acc[j] * a;
+                    for (int u = 0; u < nb; u++) o += sc[u] * v[long(b + u) * long(vs) + long(vc0 + kh * hd + f)];
+                    acc[j] = o;
+                }
+            }
+            m = nm;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        device float *op = out + long(t) * long(nh * hd) + long(h * hd);
+        for (int j = 0; j < 8; j++) \{
+            int f = int(l) + 32 * j;
+            if (f < hd) op[f] = acc[j] / sum;
+        }
+    }
 """
+
