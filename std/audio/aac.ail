@@ -289,7 +289,9 @@ fn mdct(z List[float], f Fft) List[float]
 # ---------------------------------------------------------------- masking
 
 ## The threshold in quiet for each band, as the energy of one coefficient (Terhardt's curve,
-## its minimum put at the 16-bit noise floor).
+## its minimum put at the 16-bit noise floor). It is capped at 25 dB over that minimum: the
+## curve's steep rise above 15 kHz otherwise dropped every band from there to the 19 kHz cutoff
+## (cymbals and air), where FFmpeg's encoder codes them.
 fn ath_table(swb List[int], nb int, rate int, n int) List[float]
     floor := n.to_float() / 6.0
     mut out := List[float]()
@@ -301,7 +303,7 @@ fn ath_table(swb List[int], nb int, rate int, n int) List[float]
                 6.5 * (-0.6 * (fk - 3.3) * (fk - 3.3)).exp()
                 + 0.001 * fk.pow(4.0)
             lo = lo.min(db)
-        out.push(floor * 10.0.pow((lo + 5.0).min(90.0) / 10.0))
+        out.push(floor * 10.0.pow((lo + 5.0).min(25.0) / 10.0))
     out
 
 ## A frame ready for quantising: the (M/S) spectra, |x|^(3/4) per coefficient, and per channel,
@@ -381,9 +383,10 @@ fn frame_plan(e Encoder, spec0 List[List[float]], ws int) Plan
                 # a tonal one needs it about 24 dB down
                 flat := (lg / width - (s / width + 1.0).ln()) * 4.342944819
                 ton := (flat / -15.0).max(0.0).min(1.0)
-                # low bands carry the pitch and the voice: ask for up to 8 dB more below 4 kHz
+                # low bands carry the pitch, the voice and most of the energy: ask for up to 12 dB
+                # more below 4 kHz
                 hz := swb[b].to_float() * e.rate.to_float() / (2.0 * wl.to_float())
-                low := (8.0 * (4000.0 - hz) / 3000.0).max(0.0).min(8.0)
+                low := (12.0 * (4000.0 - hz) / 3000.0).max(0.0).min(12.0)
                 ratio := 10.0.pow(-(6.0 + 18.0 * ton + low) / 10.0)
                 tr.push((s * ratio).max(ath[b] * width))
             # masking spreads to the bands around (about 15 dB down a band upwards, 25 dB downwards)

@@ -25,7 +25,9 @@ real audio (0: all of them); edit lists hide the rest.
 **std.mp4.4** — `w.finish() List[u8]` is the file: `ftyp`, then `moov` (so
 playback can start before the whole file arrives), then `mdat` with the
 samples in chunks of about one second, video and audio alternating. Display
-times start at 0: the B-frame reorder delay goes in `ctts` and an edit list.
+times start at 0: the B-frame reorder delay goes in `ctts` and an edit list. The
+movie timescale is the audio's sample rate (the video's timescale when there is
+no audio), so the audio's edit list ends on its last real sample.
 
 ## Rejected alternatives
 
