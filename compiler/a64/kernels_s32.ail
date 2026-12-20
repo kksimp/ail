@@ -49,6 +49,17 @@ pub fn gen_s32_kernel(mut a Asm)
     a.mov_rr(12, 5)
     a.alu_rr("add", 13, 12, 6)
     a.alu_rr("add", 14, 13, 6)
+    # A row of one chunk with `mode` 0 (narrow products: attention's 64-wide heads) goes to `s32_short_row`.
+    l_wide := a.label()
+    l_next0 := a.label()
+    a.ldr(10, 0, 112)
+    a.tst_ri(10, 3)
+    a.b_cond(NE, l_wide)
+    a.cmp_ri(8, S32_CHUNK_BYTES)
+    a.b_cond(GT, l_wide)
+    s32_short_row(mut a)
+    a.b(l_next0)
+    a.bind(l_wide)
     # The group's partial sums start at zero unless `mode` bit 1 says they go on from the buffer.
     l_kept := a.label()
     a.ldr(10, 0, 112)
@@ -116,6 +127,7 @@ pub fn gen_s32_kernel(mut a Asm)
         a.alu_rr("add", 16, 16, 9)
         a.str_d(0, 16, 8 * (s % 3))
     a.bind(l_next)
+    a.bind(l_next0)
     a.alu_ri("add", 9, 9, 24)
     a.alu_rr("add", 5, 14, 6)
     a.alu_ri("add", 19, 19, 768)
@@ -124,6 +136,51 @@ pub fn gen_s32_kernel(mut a Asm)
     a.ldr(19, SP, 0)
     a.alu_ri("add", SP, SP, 16)
     a.ret()
+
+## `vec_s32x4`'s group as one chunk (`body` at most `S32_CHUNK_BYTES`) with `mode` 0, as x86-64's `s32_short_row`: each
+## pass's 24 accumulators zeroed in their registers, the same fused steps in the same order; the first pass's sums
+## stored to the group's buffer, the second pass's kept in v0 to v23 for the tree, which adds each first-pass part to
+## its second-pass part in the definition's order (v24 to v26 its own registers, the keys' after the loop).
+fn s32_short_row(mut a Asm)
+    for h in 0..2
+        for k in 0..24
+            a.vzero(k)
+        a.mov_ri(15, 32 * h)
+        a.alu_ri("add", 17, 8, 32 * h)
+        l_in := a.label()
+        a.bind(l_in)
+        a.alu_ri("add", 16, 15, 16)
+        for q in 0..2
+            p := 15 + q
+            for b in 0..3
+                a.ldr_q_reg(24 + b, 12 + b, p)
+            for i in 0..4
+                t := 27 + i % 2
+                a.ldr_q_reg(t, 1 + i, p)
+                for b in 0..3
+                    fmla_s32(mut a, 12 * q + 3 * i + b, t, 24 + b)
+        a.alu_ri("add", 15, 15, 64)
+        a.cmp_rr(15, 17)
+        a.b_cond(LO, l_in)
+        if h == 0
+            for q in 0..2
+                for s in 0..12
+                    a.str_q(12 * q + s, 19, 64 * s + 16 * q)
+    for s in 0..12
+        a.ldr_q(24, 19, 64 * s)
+        a.ldr_q(25, 19, 64 * s + 16)
+        fadd_s32(mut a, 24, 24, s)
+        fadd_s32(mut a, 25, 25, 12 + s)
+        fadd_s32(mut a, 24, 24, 25)
+        a.vext(25, 24, 24, 8)
+        fadd_s32(mut a, 24, 24, 25)
+        # faddp s24, v24.2s; times `scale`, rounded to a single, stored as a double: head `s / 3`, key `s % 3`.
+        a.word(2117130240 + 24 * 32 + 24)
+        a.fop_s("fmul", 24, 24, 31)
+        a.fcvt_ds(24, 24)
+        a.ldr(16, 0, 64 + 8 * (s / 3))
+        a.alu_rr("add", 16, 16, 9)
+        a.str_d(24, 16, 8 * (s % 3))
 
 ## `rt.vec_s32h(blk)` (type.bytes.77): one head against `count` keys as they are, half precision, bfloat16 or `f32` (`bf` 0, 1, 2),
 ## each number a single-precision score times `scale` stored as a double. The AIL body of `s32h_def`
