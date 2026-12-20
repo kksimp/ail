@@ -15,6 +15,7 @@ enum class mem_flags { mem_threadgroup, mem_device };
 static void threadgroup_barrier(mem_flags) { tg_bar->arrive_and_wait(); }
 using std::fma;
 using std::sin;
+struct float4 { float x, y, z, w; };
 #include "convwin.cpp.h"
 
 struct Shape { int n, heads, k, step, xbase, ch, rj, ostride, om, oa, orows, flags, pw; };
