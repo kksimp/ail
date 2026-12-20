@@ -118,6 +118,10 @@ fn matrix(mut b List[u8])
     for v in [65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824]
         b.push_u32_be(v)
 
+## The movie (mvhd, tkhd, elst) timescale: the audio's sample rate, or the video's timescale.
+fn Writer.movie_scale(self) int
+    if self.has_audio() then self.rate else self.vscale()
+
 ## The video timescale: 512 ticks a frame, as common muxers use for 30 fps (15360).
 fn Writer.vscale(self) int
     self.fps * 512
@@ -185,13 +189,16 @@ fn Writer.ftyp(self) List[u8]
     box("ftyp", b)
 
 fn Writer.moov(self, chunks List[(int, int, int)], offs List[int]) List[u8]
-    vdur := self.video.len() * 1000 / self.fps.max(1)
+    # the movie timescale is the audio's sample rate (else the video's), so the edit lists
+    # end on the last audio sample instead of the millisecond (std.mp4.3)
+    ms := self.movie_scale()
+    vdur := self.video.len() * ms / self.fps.max(1)
     alen := if self.audio_length > 0 then self.audio_length else (self.audio.len() * 1024 - self.audio_delay).max(0)
-    adur := if self.has_audio() then alen * 1000 / self.rate else 0
+    adur := if self.has_audio() then alen * ms / self.rate else 0
     mut mv := List[u8]()
     mv.push_u32_be(0)
     mv.push_u32_be(0)
-    mv.push_u32_be(1000)
+    mv.push_u32_be(ms)
     mv.push_u32_be(vdur.max(adur))
     mv.push_u32_be(65536)
     mv.push_u16_be(256)
