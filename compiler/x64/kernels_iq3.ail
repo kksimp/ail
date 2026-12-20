@@ -144,26 +144,19 @@ IQ3S_SCALAR := true
 ## ymm7 as for the gather, taken out two at a time (`vmovq`, `vpextrq`) and each word loaded straight into its lane
 ## (`vmovss`, `vpinsrd`), four in xmm0 and four in xmm1, then joined. ymm6, rdx and r8 scratch.
 fn iq3s_entries(mut a Asm, ib int)
-    a.vpmovzxbd_m(1, 7, at(RSI, 2 + 8 * ib))
-    a.vpbroadcastb_m(1, 6, at(RSI, 66 + ib))
-    a.vpsllvd_m(1, 6, 6, at(F15, codegen.IQ3_TAB_QH))
-    a.vpand_m(1, 6, 6, at(F15, codegen.IQ3_TAB_QH + 32))
-    a.vpor(1, 7, 7, 6)
-    a.vextracti128_hi(6, 7)
-    for q in 0..4
-        src := if q < 2 then 7 else 6
-        if q % 2 == 0
-            a.vmovq_rx(RDX, src)
+    a.movzx8_rm(RAX, at(RSI, 66 + ib))
+    for l in 0..8
+        a.movzx8_rm(RDX, at(RSI, 2 + 8 * ib + l))
+        a.mov_rr(R8, RAX)
+        a.shift_ri("shl", R8, 8 - l)
+        a.alu_ri("and", R8, 256)
+        a.alu_rr("or", RDX, R8)
+        d := if l < 4 then 0 else 1
+        m := at_index(F15, RDX, 4, codegen.IQ3_TAB_S)
+        if l % 4 == 0
+            a.vmovss_rm(d, m)
         else
-            a.vpextrq(RDX, src, 1)
-        a.iq2_mov32_rr(R8, RDX)
-        a.shift_ri("shr", RDX, 32)
-        d := if q < 2 then 0 else 1
-        if q % 2 == 0
-            a.vmovss_rm(d, at_index(F15, R8, 4, codegen.IQ3_TAB_S))
-        else
-            a.iq3_vpinsrd_m(d, d, at_index(F15, R8, 4, codegen.IQ3_TAB_S), 2)
-        a.iq3_vpinsrd_m(d, d, at_index(F15, RDX, 4, codegen.IQ3_TAB_S), 2 * (q % 2) + 1)
+            a.iq3_vpinsrd_m(d, d, m, l % 4)
     a.vinserti128(0, 0, 1, 1)
 
 ## `(reg >> sh) & mask` in place.
