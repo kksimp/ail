@@ -25,6 +25,8 @@ enum Launcher {
     /// True while the host waits for its program's relay; the reader starts once it is connected.
     static var waiting: Bool { active && !connected }
     static var connected = false
+    /// `AILSettingsMenu`: the application menu has Settings… (⌘,), sent to the app as that key.
+    static let settingsMenu: Bool = Bundle.main.object(forInfoDictionaryKey: "AILSettingsMenu") as? Bool ?? false
     static var program: Process?
 
     /// The program the bundle names, when this host was started by Launch Services (not by a program).

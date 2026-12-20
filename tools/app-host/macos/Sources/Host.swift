@@ -167,6 +167,19 @@ struct HostApp: App {
                 .onAppear { startReader() }
         }
         .defaultSize(width: CGFloat(WindowSize.initial.0), height: CGFloat(WindowSize.initial.1))
+        .commands {
+            // std.app.46: `AILSettingsMenu` in the bundle's Info.plist puts Settings… (⌘,) in the
+            // application menu, as macOS apps have it; choosing it sends the app the ⌘, key.
+            CommandGroup(replacing: .appSettings) {
+                if Launcher.settingsMenu {
+                    Button("Settings…") {
+                        Outbox.shared.send("key", ["id": Model.shared.focus, "text": ",", "meta": true,
+                                                   "ctrl": false, "alt": false, "shift": false])
+                    }
+                    .keyboardShortcut(",", modifiers: .command)
+                }
+            }
+        }
     }
 }
 
