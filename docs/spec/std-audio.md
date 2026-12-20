@@ -311,7 +311,7 @@ harmonics in a Blackman window three periods long, weighted by their amplitudes;
 whose F0 is at most 40 Hz or above `rate / 12` gives 0.0, and a correction of more than
 20% keeps the frame's F0 from `t`. *(ADR XXXX)*
 
-**std.audio.N-RETUNE** — `retune(x, channels, rate, t Track, semitones List[float])
+**std.audio.40** — `retune(x, channels, rate, t Track, semitones List[float])
 List[float]` moves the pitch of `x` (interleaved) by `semitones`, one value per frame of
 `t` (frames past the end count as 0), with the formants kept and the length unchanged:
 pitch-synchronous overlap-add. Pitch marks fall on the channels' mean low-passed by two
@@ -322,7 +322,7 @@ spacing there divided by `2^(semitones / 12)` (by the spacing alone at an unvoic
 and takes the grain of the nearest input mark, a Hann window reaching the larger spacing
 on either side of it. The output is the grains' sum divided by the windows' sum (the input
 where that is under 1e-3), so a map of zeros gives `x` back exactly. Meant for one voice.
-*(ADR XXXX)*
+*(ADR 1648)*
 
 **std.audio.33** — `use std.audio.mel`: mel scales and filter banks, as librosa.
 `hz_to_mel(f, htk: false)` is the Slaney scale (`3f / 200` under 1 kHz, `15 +
@@ -354,7 +354,7 @@ numbers is unchanged.
 - **YIN alone for singing (std.audio.35)**: `yin` (std.audio.22) is the music app's quick
   tracker; its auto-tune and voice tools use WORLD's DIO + StoneMask, whose voicing and
   pitch differ from YIN's. A port of WORLD keeps those results identical.
-- **Rubber Band or a phase vocoder for `retune` (std.audio.N-RETUNE)**: the music app ran
+- **Rubber Band or a phase vocoder for `retune` (std.audio.40)**: the music app ran
   Rubber Band's R3 engine for auto-tune. A phase vocoder smears transients and needs a
   separate formant step; PSOLA keeps each cycle's shape (so the formants) by construction,
   leaves unshifted audio untouched, and on the app's vocal stem tuned closer and kept the

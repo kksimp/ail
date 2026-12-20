@@ -183,7 +183,7 @@ pub fn shift(x List[float], channels int, rate int, semitones float) List[float]
 ## `x` (interleaved, `channels` per frame, `rate` Hz) with its pitch moved by
 ## `semitones` (one value per frame of `t`, the voice's pitch track from `dio` and
 ## `stonemask`; frames past the end count as 0), formants kept, the same length
-## (std.audio.N-RETUNE). Pitch-synchronous overlap-add: pitch marks on the channels'
+## (std.audio.40). Pitch-synchronous overlap-add: pitch marks on the channels'
 ## mean, low-passed by two 1 ms boxes, one per period at the highest point, each
 ## found within a quarter period of where the last mark and the period put it (one
 ## every 5 ms where `t` is unvoiced). From the first mark, each output mark follows
@@ -206,13 +206,19 @@ pub fn retune(x List[float], channels int, rate int, t Track, semitones List[flo
     unv := 1.max(rate / 200)
     mut gap := [0 for _ in 0..nm]
     for i in 0..nm
-        gap[i] = if i + 1 < nm then m[i + 1].at - m[i].at elif i > 0 then m[i].at - m[i - 1].at else unv
+        if i + 1 < nm
+            gap[i] = m[i + 1].at - m[i].at
+        elif i > 0
+            gap[i] = m[i].at - m[i - 1].at
+        else
+            gap[i] = unv
     mut out := [0.0 for _ in 0..n * channels]
     mut norm := [0.0 for _ in 0..n]
     mut pos := 0.0
     mut j := 0
     while pos < n.to_float()
-        while j + 1 < nm and (m[j + 1].at.to_float() - pos).abs() <= (m[j].at.to_float() - pos).abs()
+        while j + 1 < nm
+            and (m[j + 1].at.to_float() - pos).abs() <= (m[j].at.to_float() - pos).abs()
             j += 1
         a := m[j].at
         i0 := if m[j].at.to_float() > pos and j > 0 then j - 1 else j

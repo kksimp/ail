@@ -2256,7 +2256,7 @@ static void pick_response(GtkDialog *dlg, gint resp, gpointer d) {
 }
 
 /* std.app.22 (ADR 0971): a native open dialog for a file or a folder, answered with `picked`. */
-/* std.app.N-OPEN: a URL, or a file path, in its default app. */
+/* std.app.47: a URL, or a file path, in its default app. */
 static void open_target(const char *t) {
     if (!t || !*t) return;
     gchar *uri = t[0] == '/' ? g_filename_to_uri(t, NULL, NULL) : g_strdup(t);
@@ -2264,7 +2264,7 @@ static void open_target(const char *t) {
     g_free(uri);
 }
 
-/* std.app.N-REVEAL: the file selected through org.freedesktop.FileManager1, else its folder opened. */
+/* std.app.48: the file selected through org.freedesktop.FileManager1, else its folder opened. */
 static void reveal_path(const char *p) {
     if (!p || !*p) return;
     gchar *uri = g_filename_to_uri(p, NULL, NULL);
@@ -2286,7 +2286,7 @@ static void reveal_path(const char *p) {
     g_free(uri);
 }
 
-/* std.app.N-AWAKE: a logind "sleep:idle" inhibitor held while on; closing its fd lets the system sleep. */
+/* std.app.49: a logind "sleep:idle" inhibitor held while on; closing its fd lets the system sleep. */
 static int awake_fd = -1;
 static void keep_awake(gboolean on, const char *reason) {
     if (!on) {

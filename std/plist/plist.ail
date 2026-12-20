@@ -1,5 +1,5 @@
 # std.plist: Apple property lists, binary (bplist00) and XML, read as Json
-# (std.plist.1-2, ADR XXXX).
+# (std.plist.1-2, ADR 1650).
 use std.xml
 
 ## Why a property list could not be read.
@@ -57,7 +57,7 @@ pub fn parse_binary(data bytes) Json ! PlistError
 
 # The length in a marker's low nibble, or (0xF) the integer object after it; and where the
 # contents start.
-fn Bin.length(self, at int) (int, int) ! PlistError
+fn Bin.length(self, at int)(int, int) ! PlistError
     low := self.data[at].to_int() % 16
     if low != 15
         return (low, at + 1)
@@ -101,7 +101,9 @@ fn Bin.object(self, idx int, depth int) Json ! PlistError
             if w > 16 or at + 1 + w > d.len()
                 return bad("integer out of range")
             # 16-byte integers: the low 8 bytes
-            return Json.Num(if w >= 8 then d.i64_be(at + 1 + w - 8).to_float() else uint_be(d, at + 1, w).to_float())
+            if w >= 8
+                return Json.Num(d.i64_be(at + 1 + w - 8).to_float())
+            return Json.Num(uint_be(d, at + 1, w).to_float())
         2 =>
             w := 1.shl(low)
             if at + 1 + w > d.len()
@@ -201,7 +203,10 @@ fn xml_value(n xml.Node, depth int) Json ! PlistError
             while i < kids.len()
                 if kids[i].name() != "key"
                     return bad("expected <key>, found <{kids[i].name()}>")
-                members.push(JsonMember(key: kids[i].text(), value: xml_value(kids[i + 1], depth + 1)?))
+                members.push(JsonMember(
+                    key: kids[i].text(),
+                    value: xml_value(kids[i + 1], depth + 1)?,
+                ))
                 i += 2
             return Json.Obj(members)
         "array" =>
