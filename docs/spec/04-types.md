@@ -2371,7 +2371,10 @@ bits on every target, and a number does not depend on the other heads or keys of
 numbers (4 bytes each, so the last key ends at `kb + (n - 1) * step + 4 * hd`). `sc.scores32_f16_lists(qs, qb, rep, kc, kb,
 step, hd, n, scale)`, `scores32_bf16_lists` and `scores32_f32_lists` take the heads as a `List[List[float]]`: head `j` is
 `qs[qb + j][..hd]`, read where it is (no list of all the heads is made), and the numbers are those of the form above with
-the heads end to end; they trap as it does when a head is missing or has fewer than `hd` numbers. *(ADR 1584)*
+the heads end to end; they trap as it does when a head is missing or has fewer than `hd` numbers.
+`sc.scores32_f16_singles(q, qb, rep, kc, kb, step, hd, n, scale)`, `scores32_bf16_singles` and `scores32_f32_singles` take
+the heads as a `List[f32]` (already singles, read where they are) and push the numbers of the form above. *(ADR 1584,
+ADR 1660)*
 
 ```ail rules=type.bytes.77
 fn main()
