@@ -20,7 +20,8 @@ S32_CHUNK := 98304
 S32_HEADS := 1638400
 
 ## Bytes of heads a call takes at a time on this machine: `AIL_S32_HEADS` when set (64 KiB or more), else three
-## quarters of a core's second level of the cache (`s32_l2`), at least 256 KiB and at most `S32_HEADS_L2` (`S32_HEADS`
+## quarters of a core's second level of the cache (`s32_l2`; half of it between the pool threads that share a core,
+## `s32_smt`), at least 256 KiB (divided likewise) and at most `S32_HEADS_L2` (`S32_HEADS`
 ## on macOS, whose second level is shared by a cluster of cores and was not timed with less), else `S32_HEADS`. A
 ## 512 KiB second level (Zen 3) takes 384 KiB, 64 heads of 1,536 numbers: a 1.5B F16 model's 425-token prompt there
 ## ran 30.3 tok/s at 1 thread with 1.5 MiB and 35.2 with 384 KiB (12 threads 108 and 136). Found once a thread and
@@ -41,9 +42,21 @@ fn s32_heads() int
     if not set
         l2 := s32_l2()
         if l2 > 0
-            h = (l2 / 4 * 3).max(262144).min(if target() == 2 then S32_HEADS else S32_HEADS_L2)
+            sh := s32_smt()
+            h = (if sh > 1 then l2 / 2 / sh else l2 / 4 * 3)
+                .max(262144 / sh)
+                .min(if target() == 2 then S32_HEADS else S32_HEADS_L2)
     store64(cell + 16, h)
     h
+
+## Threads of the pool that share a core's second level of the cache: the pool's threads over the physical cores,
+## rounded up, when there are more threads than cores (SMT), else 1; such threads take half the second level between
+## them (`s32_heads`). Two threads of a Zen 3 core at 24 threads encoded a Whisper window in 4.27-4.33 s with 128 or
+## 160 KiB of heads, 4.42-4.50 s with 192 KiB and 4.79-4.95 s with 384 KiB (#2827).
+fn s32_smt() int
+    t := task_threads()
+    p := cores_physical()
+    if p > 0 and t > p then (t + p - 1) / p else 1
 
 ## The whole number in the leading digits of the `n` bytes at `p`, times 1,024 for a `K` after them and 1,048,576 for
 ## an `M`; 0 when none.
@@ -162,6 +175,21 @@ fn s32_share(bytes int) bool
         store64(cell + 24, v)
     v == 1 or t * bytes > (v - 1) / 4 * 3
 
+## Blocks a call's heads may go in so that each block's rows fit `s32_heads()` whole (`s32_block`, no partial sums),
+## rather than slices of every head.
+S32_WIDE_BLOCKS := 4
+
+## The heads a block takes when `rep` heads of `hd` numbers are too wide for `s32_heads()`: on a pool of more than one
+## thread, when blocks of four heads or more that fit whole cover them in `S32_WIDE_BLOCKS` blocks or fewer; else 0
+## (slices). Each block widens every key once more, but its sums stay in the registers and the threads' shared cache
+## sees one block of heads at a time. Whisper's encoder on a Zen 3 at 12 threads, 64 tokens of 5,120 numbers a call:
+## the second MLP product took 1.35-1.47 s a window in slices and about 1.15 s in blocks of 16 tokens (#2827).
+fn s32_wide(rep int, hd int) int
+    if task_threads() <= 1
+        return 0
+    hb := s32_heads() / (4 * hd) / 4 * 4
+    if hb < 4 or (rep + hb - 1) / hb > S32_WIDE_BLOCKS then 0 else hb
+
 ## Heads a call takes one at a time against the keys as they are (`s32_one`): with four heads or more, widening each
 ## key once for four heads costs less than widening it in the kernel once for each.
 S32_ONE_MAX := 3
@@ -249,7 +277,11 @@ fn nn_scores32(
     # Rows too wide for all the heads to stay in the second level of the cache go in slices (`s32_slices`).
     ks := s32_heads() / (4 * rep) / 16 * 16
     if hd % 16 == 0 and ks >= S32_SLICE_MIN and ks < hd
-        hb := if s32_share(4 * rep * hd) then (S32_SLICE_QS / (4 * hd) / 4 * 4).max(4) else rep
+        mut hb := if s32_share(4 * rep * hd) then (S32_SLICE_QS / (4 * hd) / 4 * 4).max(4) else rep
+        # On a pool, a few blocks of heads that fit whole beat slices (`s32_wide`).
+        wb := s32_wide(rep, hd)
+        if wb > 0
+            hb = wb
         mut h0 := 0
         while h0 < rep
             hn := (rep - h0).min(hb)
