@@ -39,7 +39,7 @@ fn nn_mm32k_pack(pk List[int], q List[int], qb int, rep int, k int)
 
 ## The checks of `mm32_panels_packed`: those of `mm32_panels`, and a pack of `rep k + 8` singles from `pb` in `pk`.
 fn nn_mm32k_check(pn int, pb int, rep int, k int, wn int, wb int, n int) int
-    c := nn_mm32p_check(rep * k, 0, rep, k, wn, wb, n)
+    c := nn_mm32p_check(rep * k, 0, rep, k, k, wn, wb, n)
     if c != 0
         return c
     if pb < 0 or pb > pn or rep * k + 8 > pn - pb
@@ -58,13 +58,15 @@ fn nn_mm32k(out List[int], pk List[int], pb int, rep int, k int, w int, n int)
     pd := load64(list_addr(pk) + 16) + 4 * pb
     mc := MM32P_MC.min(rep)
     kc := MM32P_KC.min(k)
-    # The block's sums in singles and the kernel's block, in this thread's scratch (`s32_scratch`).
-    cb := s32_scratch(4 * mc * n + 160)
-    blk := cb + 4 * mc * n
-    store64(blk + 56, 4 * n)
-    np := n / 16
+    # The block's sums in singles and the kernel's block, in this thread's scratch (`s32_scratch`). `n` not a multiple
+    # of sixteen: the last panel's zero rows are computed into the block's sums and not widened (as `nn_mm32p`).
+    np := (n + 15) / 16
+    n16 := 16 * np
+    cb := s32_scratch(4 * mc * n16 + 160)
+    blk := cb + 4 * mc * n16
+    store64(blk + 56, 4 * n16)
     mut i0 := 0
-    if kc == k
+    if kc == k and n16 == n
         store64(blk + 56, 8 * n)
         store64(blk + 72, 2)
         store64(blk + 32, k)
@@ -92,5 +94,9 @@ fn nn_mm32k(out List[int], pk List[int], pb int, rep int, k int, w int, n int)
                 store64(blk + 72, if p0 > 0 then 1 else 0)
                 vec_mm32f(blk)
             p0 += kb
-        vec_widen(d + 8 * i0 * n, cb, mb * n)
+        if n16 == n
+            vec_widen(d + 8 * i0 * n, cb, mb * n)
+        else
+            for i in 0..mb
+                vec_widen(d + 8 * (i0 + i) * n, cb + 4 * i * n16, n)
         i0 += mb
