@@ -2384,6 +2384,29 @@ fn main()
     print(sc)                            # [1.5, 0.5]
 ```
 
+**type.bytes.100** — *(experimental)* `out.mm32_panels(q, qb, rep, k, w, wb, n)` on a `mut` `List[float]` pushes `rep * n`
+numbers, `[j][r]`: head `j` (number `p` of it at `q[qb + j * k + p]`, rounded to `f32`) times weight row `r`, for `j`
+below `rep` and `r` below `n`. The `bytes` (or `List[u8]`) `w` holds the `n` rows of `k` little-endian `f32` numbers
+from byte `wb` packed in panels of sixteen rows: number `p` of row `r` is at `wb + 4 * (16 * k * (r / 16) + 16 * p + r %
+16)`. Each number is one chain of fused multiply-adds in `f32` in order, `d = fma(h[p], w[r][p], d)` for `p` from 0
+up from `d = 0.0`, widened exactly; the results are the same bits on every target, and a number does not depend on the
+other heads or rows of the call. `k` outside 1 to 1048576, `n` not a multiple of 16 or above 2^27, `rep` below 1,
+`rep * n` above 2^27, a negative `qb` or `wb`, a head past the end of `q` or a row past the end of `w` traps.
+*(ADR 1660)*
+
+```ail rules=type.bytes.100
+fn main()
+    mut w := List[u8]()
+    # Sixteen rows of two numbers, packed: number 0 of every row, then number 1 of every row. Row r is (r, 1).
+    for p in 0..2
+        for r in 0..16
+            w.push_f32_le(if p == 0 then r.to_float() else 1.0)
+    mut out := List[float]()
+    # One head (2, 0.5) against the sixteen rows: 2 r + 0.5.
+    out.mm32_panels([2.0, 0.5], 0, 1, 2, bytes.from_list(w), 0, 16)
+    print(out[0..3])                     # [0.5, 2.5, 4.5]
+```
+
 **type.bytes.57** — *(experimental)* An 8-bit key and value cache in Q8_0 blocks (34 bytes: a little-endian half-precision
 scale `d`, then 32 `i8` weights, the block of `type.bytes.25`). `out.push_q8_0(xs)` on a `mut` `List[u8]` appends one block
 for each 32 numbers of the `List[float]` `xs`, in order. For a block, `h` is each number rounded to half precision

@@ -1,0 +1,21 @@
+## `out.mm32_panels(q, qb, rep, k, w, wb, n)` on a `List[float]` (type.bytes.100): the checks (`rt.nn_mm32p_check`, a
+## failure is `rt.nn_trap` in a cold block), then `rt.nn_mm32p` (rt/native/nn_mm32p.ail) with the weights' address.
+use ast
+
+fn Lower.nn_mm32p_call(mut self, xs Val, name str, args List[ast.Arg], npos ast.Pos) Val?
+    q := self.nn_floats(args[0].value)?
+    qb := self.nn_int(args[1].value)?
+    rep := self.nn_int(args[2].value)?
+    k := self.nn_int(args[3].value)?
+    w := self.nn_cache(args[4].value)?
+    wb := self.nn_int(args[5].value)?
+    n := self.nn_int(args[6].value)?
+    code := call(
+        "rt.nn_mm32p_check",
+        [self.nn_len(q).id, qb.id, rep.id, k.id, w[0].id, wb.id, n.id],
+        Ty.Int,
+    )
+    self.nn_guard(code, name, "type.bytes.100", npos)
+    at := op("add", [w[1].id, wb.id], Ty.Int)
+    call("rt.nn_mm32p", [xs.id, q.id, qb.id, rep.id, k.id, at, n.id], Ty.Unit)
+    Val(id: -1, ty: Ty.Unit)
