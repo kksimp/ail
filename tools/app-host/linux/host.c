@@ -2349,6 +2349,24 @@ static void arm_presented(void) {
     gtk_widget_queue_draw(window);
 }
 
+/* std.app.45: system notifications go through `notify-send` (libnotify), which talks to the desktop's
+   notification daemon; with no notify-send the host can't post and says so in `start`. */
+static gboolean can_notify(void) {
+    gchar *p = g_find_program_in_path("notify-send");
+    gboolean ok = p != NULL;
+    g_free(p);
+    return ok;
+}
+
+static void post_notification(const char *title, const char *body) {
+    gchar *prog = g_find_program_in_path("notify-send");
+    if (!prog) return;
+    const char *name = g_get_application_name();
+    gchar *argv[] = { prog, "-a", (gchar *)(name ? name : "AIL"), (gchar *)title, (gchar *)body, NULL };
+    g_spawn_async(NULL, argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, NULL);
+    g_free(prog);
+}
+
 static void handle_line(const char *line) {
     const char *p = line;
     JVal *obj = jparse(&p);
@@ -2360,6 +2378,9 @@ static void handle_line(const char *line) {
     } else if (!strcmp(t, "clipboard")) {
         /* std.app.26 (ADR 0982): the app puts text on the system clipboard. */
         gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), jstr(obj, "text"), -1);
+    } else if (!strcmp(t, "notify")) {
+        /* std.app.45: a system notification; `notify_ask` needs nothing here. */
+        post_notification(jstr(obj, "title"), jstr(obj, "body"));
     } else if (!strcmp(t, "drag") || !strcmp(t, "zoom")) {
         /* std.app.25: the app's own strip moves the window (a press began it) or toggles maximise. */
         if (edge_mode && !strcmp(t, "zoom")) toggle_max();
@@ -2400,7 +2421,7 @@ static void handle_line(const char *line) {
         arm_presented();
         if (!started) {
             started = TRUE;
-            { Ev se = ev_new("start"); ev_screen(&se); ev_insets(&se); ev_num(&se, "sans_line", sans_line_height(gtk_widget_get_pango_context(window))); ev_send(&se); }
+            { Ev se = ev_new("start"); ev_screen(&se); ev_insets(&se); ev_num(&se, "sans_line", sans_line_height(gtk_widget_get_pango_context(window))); ev_bool(&se, "notify", can_notify()); ev_send(&se); }
             send_appearance();
             watch_appearance();
         }
