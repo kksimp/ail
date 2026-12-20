@@ -1353,7 +1353,8 @@ fn main()
 each, ADR 1592) whose body is `f32` arithmetic: each `+ - * /` of `f32` is the `float` operation and a rounding to
 `f32`, so a lane is a double, loaded widened from a single, rounded to `f32` after each operation as the scalar
 loop rounds, and stored narrowed. Every element gets the bits of the scalar loop. Every list the body reads or
-writes is a `List[f32]`. When every `+ - * /` of the body is read only by its rounding and each operand is a lane or
+writes is a `List[f32]`, or a `List[float]` whose elements are double lanes as they are (a snake row: singles in,
+parameters in doubles, singles out); a loop with both keeps double lanes. When every `+ - * /` of the body is read only by its rounding and each operand is a lane or
 a value that holds an `f32` number (of type `f32`, a rounding to `f32`, or a constant that is one), the lanes stay
 singles and each operation is the single-precision one: the double result of two singles' sum, difference or
 product is exact and their quotient is rounded more finely than the single, so the rounding after it gives the same
@@ -1361,7 +1362,8 @@ bits. `AIL_OPT_OFF=vsingle` keeps such a loop scalar, `AIL_OPT_OFF=vps` keeps it
 `exp` of an `f32` (type.num.20) is its operations on every lane, with the scalar bits. A loop over `List[float]` whose
 every loaded element is read only by `to_f32()` and whose every stored value is an `f32` number runs in single lanes
 too: a load narrows the doubles (the rounding `to_f32()` does), a store widens them (exactly).
-`AIL_OPT_OFF=vwideps` keeps such a loop in double lanes. *(ADR 1593, ADR 1599, provisional)*
+`AIL_OPT_OFF=vwideps` keeps such a loop in double lanes. *(ADR 1593 and its 2026-12-20 amendment, ADR 1599,
+provisional)*
 
 ```ail rules=native.vec.14
 fn step(mut st List[f32], dt List[f32], a f32)

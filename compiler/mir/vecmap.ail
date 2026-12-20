@@ -66,6 +66,9 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
                     single = true
         if single
             esz = 4
+    # Doubles beside the singles (native.vec.14): a `List[float]` element is a lane as it is, at twice the singles'
+    # byte index.
+    mut mixed := false
     mut cc := counted(g, defs, lp)
     if narrow
         cc = counted_multi(g, defs, lp)
@@ -136,8 +139,11 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
     mut kind := Ty.Unit
     for i in bb.insts
         if i.op == "ldx" or i.op == "stx"
-            if i.imm != esz or ((narrow or single) and i.elem_off() != 0)
+            wide := single and i.imm == 8
+            if (i.imm != esz and not wide) or ((narrow or single) and i.elem_off() != 0)
                 return false
+            if wide
+                mixed = true
             if narrow and i.op == "stx" and g.vals[i.arg(2)] != Ty.Sized("i32")
                 return false
             if not counters.contains(i.arg(1)) and not offs.contains(i.arg(1))
@@ -150,8 +156,8 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
                     return false
                 mut et := g.vals[i.dst]
                 if single
-                    # An `f32` element is a `float` lane.
-                    if et != Ty.F32
+                    # An `f32` element is a `float` lane; a `float` element of a `List[float]` is one as it is.
+                    if et != Ty.F32 and not (i.imm == 8 and et == Ty.Float)
                         return false
                     et = Ty.Float
                 elif narrow
@@ -258,7 +264,7 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
     # `List[float]` too when every load is rounded to `f32` at once and every store is of an `f32` (`vmap_wide_ps`):
     # the loads narrow eight doubles to singles and the stores widen them back (`vldx`/`vstx` `imm` 4).
     wps := not single and not narrow and kind == Ty.Float and vmap_wide_ps(bb, uses)
-    ps := (single or wps) and vmap_ps(g, defs, bb, lane, uses)
+    ps := (single or wps) and not mixed and vmap_ps(g, defs, bb, lane, uses)
     # `exp` of an `f32` (type.num.20) has single-precision lanes only (vecexp32.ail).
     if not ps
         for i in bb.insts
@@ -729,6 +735,15 @@ fn vmap_blocks(
         Block(params: [], insts: rest, term: jump_to(head, vb.nexts)),
     ]
 
+## The byte index of a `List[float]` element in a loop over singles (native.vec.14): the lanes count the singles'
+## bytes, so a double's index is twice that (one unchecked `add`); any other index as it is.
+fn vmap_wide_index(mut g Func, idx int, wide bool, mut out List[Inst]) int
+    if not wide
+        return idx
+    d := new_val(mut g, Ty.Int)
+    out.push(inst(d, "add", [idx, idx]))
+    d
+
 fn vmap_const(d int, n int) Inst
     mut k := inst(d, "const", [])
     k.imm = n
@@ -825,21 +840,21 @@ fn vmap_body(
             continue
         elif i.op == "ldx"
             d := new_val(mut g, vmap_ty(width, g.vals[i.dst]))
-            idx := vmap_scalar(scal, i.arg(1))
+            idx := vmap_wide_index(mut g, vmap_scalar(scal, i.arg(1)), lanes2 and single and i.imm == 8, mut out)
             mut ld := inst(d, if lanes2 then "vldx" else "ldx", [i.arg(0), idx])
             ld.fimm = i.fimm
             # In lanes the index is the counter in bytes (`imm` 1).
-            ld.imm = if lanes2 then mem_imm else i.imm
+            ld.imm = if lanes2 then (if single and i.imm == 8 then 1 else mem_imm) else i.imm
             out.push(ld)
             lanes[i.dst] = d
         elif i.op == "stx"
             if lanes2 and guard >= 0 and cut < 0
                 cut = out.len()
             val := lanes.get(i.arg(2)) else -1
-            idx := vmap_scalar(scal, i.arg(1))
+            idx := vmap_wide_index(mut g, vmap_scalar(scal, i.arg(1)), lanes2 and single and i.imm == 8, mut out)
             mut st := inst(-1, if lanes2 then "vstx" else "stx", [i.arg(0), idx, val])
             st.fimm = i.fimm
-            st.imm = if lanes2 then mem_imm else i.imm
+            st.imm = if lanes2 then (if single and i.imm == 8 then 1 else mem_imm) else i.imm
             out.push(st)
         else
             vt := vmap_ty(width, g.vals[i.dst])

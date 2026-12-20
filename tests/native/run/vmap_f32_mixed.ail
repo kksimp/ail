@@ -1,0 +1,70 @@
+# native.vec.14: a loop over `List[f32]` elements may read and write `List[float]` elements too (a snake row: singles
+# in, the parameters in doubles, singles out), and every element gets the bits of the scalar loop, at lengths 1 to 103
+# and at an offset.
+fn sin2(x float) float
+    q := (x * 0.3183098861837907 + 6755399441055744.0) - 6755399441055744.0
+    r := (x - q * 3.141592653589793) - q * 1.2246467991473532e-16
+    r2 := r * r
+    s := r
+        * (1.0 + r2 * (-0.16666666666666666 + r2 * (0.008333333333333333 + r2 * (-0.0001984126984126984 + r2 * (0.0000027557319223985893 + r2 * (-0.00000002505210838544172 + r2 * 0.00000000016059043836821613))))))
+    s * s
+
+fn snake_row(a List[float], ib List[float], x List[f32], b int, c int) List[f32]
+    [(x[b + i].to_float() + ib[i] * sin2(a[i] * x[b + i].to_float())).to_f32() for i in 0..c]
+
+fn widen(x List[f32], b int, c int) List[float]
+    [x[b + i].to_float() * 0.5 for i in 0..c]
+
+fn narrow(y List[float], c int) List[f32]
+    [(y[i] * 3.0 - 1.0).to_f32() for i in 0..c]
+
+fn mix(mut out List[float], x List[f32], y List[float], b int, c int)
+    for i in 0..c
+        out[i] = out[i] * 0.25 + x[b + i].to_float() * y[i]
+
+## The snake row one element at a time.
+fn snake_one(a List[float], ib List[float], x List[f32], b int, c int) List[f32]
+    mut out := List[f32]()
+    mut i := 0
+    while i < c
+        v := x[b + i].to_float()
+        mut r := v + ib[i] * sin2(a[i] * v)
+        # A branch keeps this loop scalar: the reference.
+        if r > 1000000.0
+            r = 0.0
+        out.push(r.to_f32())
+        i += 1
+    out
+
+fn same(a float, b float) bool
+    (a.is_nan() and b.is_nan()) or (a == b and (a != 0.0 or 1.0 / a == 1.0 / b))
+
+fn main()
+    mut bad := 0
+    mut n := 0
+    for c in [1, 2, 3, 4, 5, 7, 8, 31, 64, 103]
+        b := 3
+        x := [(((i * 37) % 101).to_float() * 0.173 - 8.0).to_f32() for i in 0..c + b]
+        a := [0.5 + ((i * 13) % 17).to_float() * 0.11 for i in 0..c]
+        ib := [((i * 7) % 11).to_float() * 0.09 - 0.4 for i in 0..c]
+        s := snake_row(a, ib, x, b, c)
+        s1 := snake_one(a, ib, x, b, c)
+        w := widen(x, b, c)
+        m := narrow(a, c)
+        mut o := [((i * 5) % 9).to_float() for i in 0..c]
+        mix(mut o, x, ib, b, c)
+        mut i := 0
+        # The other three against their formulas, element by element (a loop with a branch, so scalar).
+        while i < c
+            n += 4
+            v := x[b + i].to_float()
+            if not same(s[i].to_float(), s1[i].to_float())
+                bad += 1
+            if not same(w[i], v * 0.5)
+                bad += 1
+            if not same(m[i].to_float(), (a[i] * 3.0 - 1.0).to_f32().to_float())
+                bad += 1
+            if not same(o[i], ((i * 5) % 9).to_float() * 0.25 + v * ib[i])
+                bad += 1
+            i += 1
+    print("mixed lanes: {n} elements, {bad} differ")
