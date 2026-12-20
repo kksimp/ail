@@ -1,0 +1,96 @@
+## `pk.mm32_pack(q, qb, rep, k)` and `out.mm32_panels_packed(pk, pb, rep, k, w, wb, n)` (type.bytes.100): the heads of
+## `mm32_panels` rounded to singles and laid out in its tiles once (`mm32p_pack`, rt/native/nn_mm32p.ail), so a caller
+## that runs the same heads against several ranges of weight rows packs them once. The products are `nn_mm32p`'s,
+## block for block and run for run: the same bits.
+
+## The checks of `mm32_pack`: 0, or the code of `nn_trap`.
+fn nn_mm32k_pack_check(qn int, qb int, rep int, k int) int
+    if k < 1 or k > 1048576
+        return 14
+    if rep < 1 or rep > 134217728 or rep * k > 134217728
+        return 15
+    if qb < 0 or qb > qn or rep * k > qn - qb
+        return 2
+    0
+
+## Pushes heads `qb..` of `q` packed: `rep k + 8` singles. The block of heads `i0..i0 + mb` (blocks of `MM32P_MC`) over
+## numbers `p0..p0 + kb` (runs of `MM32P_KC`) starts `i0 k + mb p0` singles in, packed as `mm32p_pack` packs it; 8
+## zero singles follow (ARM64's kernel loads past a short tile).
+fn nn_mm32k_pack(pk List[int], q List[int], qb int, rep int, k int)
+    list_room(pk, rep * k + 8, 4)
+    p := list_addr(pk)
+    len := load64(p)
+    d := load64(p + 16) + 4 * len
+    store64(p, len + rep * k + 8)
+    qd := load64(list_addr(q) + 16) + 8 * qb
+    mc := MM32P_MC.min(rep)
+    kc := MM32P_KC.min(k)
+    mut i0 := 0
+    while i0 < rep
+        mb := mc.min(rep - i0)
+        mut p0 := 0
+        while p0 < k
+            kb := kc.min(k - p0)
+            mm32p_pack(d + 4 * (i0 * k + mb * p0), qd + 8 * (i0 * k + p0), mb, kb, k)
+            p0 += kb
+        i0 += mb
+    for i in 0..8
+        storef32(d + 4 * (rep * k + i), 0.0)
+
+## The checks of `mm32_panels_packed`: those of `mm32_panels`, and a pack of `rep k + 8` singles from `pb` in `pk`.
+fn nn_mm32k_check(pn int, pb int, rep int, k int, wn int, wb int, n int) int
+    c := nn_mm32p_check(rep * k, 0, rep, k, wn, wb, n)
+    if c != 0
+        return c
+    if pb < 0 or pb > pn or rep * k + 8 > pn - pb
+        return 2
+    0
+
+## `nn_mm32p` with the heads packed at singles `pb..` of `pk` (`nn_mm32k_pack`); `w` the weights' first byte.
+fn nn_mm32k(out List[int], pk List[int], pb int, rep int, k int, w int, n int)
+    list_room(out, rep * n, 8)
+    p := list_addr(out)
+    len := load64(p)
+    d := load64(p + 16) + 8 * len
+    store64(p, len + rep * n)
+    if n == 0
+        return
+    pd := load64(list_addr(pk) + 16) + 4 * pb
+    mc := MM32P_MC.min(rep)
+    kc := MM32P_KC.min(k)
+    # The block's sums in singles and the kernel's block, in this thread's scratch (`s32_scratch`).
+    cb := s32_scratch(4 * mc * n + 160)
+    blk := cb + 4 * mc * n
+    store64(blk + 56, 4 * n)
+    np := n / 16
+    mut i0 := 0
+    if kc == k
+        store64(blk + 56, 8 * n)
+        store64(blk + 72, 2)
+        store64(blk + 32, k)
+        while i0 < rep
+            mb := mc.min(rep - i0)
+            store64(blk + 24, mb)
+            for jp in 0..np
+                store64(blk, d + 8 * (i0 * n + 16 * jp))
+                store64(blk + 8, pd + 4 * i0 * k)
+                store64(blk + 16, w + 64 * k * jp)
+                vec_mm32f(blk)
+            i0 += mb
+        return
+    while i0 < rep
+        mb := mc.min(rep - i0)
+        mut p0 := 0
+        while p0 < k
+            kb := kc.min(k - p0)
+            for jp in 0..np
+                store64(blk, cb + 64 * jp)
+                store64(blk + 8, pd + 4 * (i0 * k + mb * p0))
+                store64(blk + 16, w + 64 * (k * jp + p0))
+                store64(blk + 24, mb)
+                store64(blk + 32, kb)
+                store64(blk + 72, if p0 > 0 then 1 else 0)
+                vec_mm32f(blk)
+            p0 += kb
+        vec_widen(d + 8 * i0 * n, cb, mb * n)
+        i0 += mb

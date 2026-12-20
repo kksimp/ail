@@ -1397,3 +1397,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1645](1645-mp3-decoder.md) | An MP3 decoder in `std.audio.mp3` (MPEG-1/2/2.5 Layer III, gapless as FFmpeg, filterbanks on all cores); matches FFmpeg's float decoder to 1e-6 (std.audio.37) *(delegated)* | Accepted | 2026-12-19 |
 | [1646](1646-aac-decoder-mp4-reader-tags.md) | An AAC-LC decoder (`aac.decode_m4a`, `decode_adts`), an MP4 reader (`mp4.read`) and `std.audio.tags` (ID3, iTunes items); matches FFmpeg's decoder to 3e-7 (std.audio.38) *(delegated)* | Accepted | 2026-12-19 |
 | [1653](1653-frames-start-zeroed.md) | Native stack frames start zeroed, so the conservative stack scan does not keep a returned call's garbage (`mem.gc.12`) *(delegated)* | Accepted | 2026-12-19 |
+| [1656](1656-mm32-pack.md) | `mm32_pack` and `mm32_panels_packed`: `mm32_panels` with heads packed once for several ranges of rows; same bits (type.bytes.100) *(delegated)* | Accepted | 2026-12-20 |
