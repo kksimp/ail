@@ -50,14 +50,15 @@ fn nn_mm32p(out List[int], q List[int], qb int, rep int, qs int, k int, w int, n
     blk := pa + 4 * mc * kc + 32
     store64(blk + 56, 4 * n16)
     mut i0 := 0
-    if kc == k
-        # One run: the tiles start from 0.0 and store their sums widened, straight into the outputs (word 9 = 2).
+    if kc == k and n16 == n
+        # One run and whole panels: the tiles start from 0.0 and store their sums widened, straight into the outputs
+        # (word 9 = 2). A last part panel goes through the block's sums, so its zero rows are not stored.
         store64(blk + 56, 8 * n)
         store64(blk + 72, 2)
         store64(blk + 32, k)
         while i0 < rep
             mb := mc.min(rep - i0)
-            mm32p_pack(pa, qd + 8 * i0 * k, mb, k, k)
+            mm32p_pack(pa, qd + 8 * i0 * qs, mb, k, qs)
             store64(blk + 24, mb)
             for jp in 0..np
                 store64(blk, d + 8 * (i0 * n + 16 * jp))
