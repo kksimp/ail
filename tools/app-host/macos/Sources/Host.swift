@@ -63,6 +63,8 @@ final class Model: ObservableObject {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.regular)
+        // SwiftUI may install its own open-documents handler while launching: take it back.
+        applicationWillFinishLaunching(n)
         // AIL_APP_ICON names a PNG for the Dock icon (run.sh sets it for Garlic).
         if let path = ProcessInfo.processInfo.environment["AIL_APP_ICON"], let img = NSImage(contentsOfFile: path) {
             NSApp.applicationIconImage = img
@@ -102,8 +104,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A list of files, or one file on its own.
         let items = direct.numberOfItems > 0 ? (1...direct.numberOfItems).compactMap { direct.atIndex($0) } : [direct]
         for d in items {
-            guard let s = d.coerce(toDescriptorType: typeFileURL)?.stringValue,
-                  let u = URL(string: s), u.isFileURL else { continue }
+            // An alias, a bookmark or a file URL: AppKit's own coercion reads every form.
+            guard let u = d.fileURLValue ?? d.coerce(toDescriptorType: typeFileURL)?.fileURLValue,
+                  u.isFileURL else { continue }
             Outbox.shared.send("open", ["text": u.path])
         }
     }
