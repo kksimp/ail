@@ -489,6 +489,23 @@ fn main()
     print(1)                                  # 1: a batch program, the default collector
 ```
 
+**mem.gc.12** — [definitional] Every word of a native function's stack frame is zero before
+its code runs. A slot the function has not yet written therefore never holds a word an
+earlier call left at that depth, so the conservative scan of `mem.gc.2` does not take a dead
+object of a returned call for a root. A slot keeps its value after its last use, so a frame
+still running can keep a dead object alive until the slot is written again or the function
+returns (`mem.gc.3`). `AIL_OPT_OFF=framezero` at build time leaves frames as the stack had
+them (for measurement). Output does not change. *(ADR 1653)*
+
+```ail rules=mem.gc.12
+fn total(n int) int
+    xs := [i for i in 0..n]
+    xs.len()
+
+fn main()
+    print(total(1000))                        # 1000: the list is garbage once total returns
+```
+
 ## What a program may not rely on
 
 **mem.nospec.1** — The time of a collection is unspecified. A program MUST NOT

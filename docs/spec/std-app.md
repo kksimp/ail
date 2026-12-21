@@ -372,6 +372,54 @@ themselves (Windows) sends no `compose`. A canvas with no `Caret` gets its keys
 as before, so games keep key repeat and see no input method. `outline` prints
 `caret X,Y hH`. *(ADR 1631)*
 
+**std.app.45** — An app posts a system notification by sending the line
+`{"v":1,"t":"notify","title":T,"body":B}` through `lines()` (std.app.21);
+`app.notify(title, body)` is that line. The host shows it the platform's way,
+even while another app is in front: `UNUserNotificationCenter` on macOS (only
+when the host runs from its `.app` bundle; otherwise it beeps), `notify-send`
+on Linux, a tray balloon on Windows. `{"v":1,"t":"notify_ask"}`
+(`app.notify_ask()`) asks the system for permission to notify; a host whose
+system needs none ignores it. `start` carries `"notify":true` when the host can
+post notifications (`Event.notify`, `false` for every other kind and from a host
+that omits it), so an app can disable its own "Allow Notifications" control. A
+host that cannot notify ignores both lines. *([ADR 1642](../decisions/1642-std-app-notify.md))*
+
+**std.app.46** — `EventKind.Open` (`open` on the wire) is a file the system
+asks the app to open: `text` is its absolute path, one event per file. On macOS
+the host sends it for Finder's open-document requests (a double-click on a
+document type the app's bundle claims, a drop on its Dock icon, `open -a`). An
+`open` that comes before the first event waits for it, so `start` still comes
+first. To get them the app is a bundle whose `CFBundleExecutable` is the host
+itself, in **launcher mode**: the bundle's `Info.plist` names the program in
+`AILProgram` (a path relative to `Contents/MacOS`), its arguments in
+`AILProgramArguments` and, optionally, a file under the home folder for its
+standard error in `AILProgramLog`; `AILSettingsMenu` (true) adds Settings… (⌘,) to
+the application menu, which sends the app the `key` event of ⌘,. Started by the system (its standard input
+is not a pipe), the host starts the program with `AIL_APP_HOST` set to the
+relay `ail-app-relay` beside it, `AIL_APP_RELAY` to a socket only the user
+can reach and `AIL_APP_BUNDLE` to the bundle's path; `run` starts the relay as its host, and the relay carries the lines
+of std.app.6-8 unchanged. So the Dock icon, the application menu's name, the
+document events and the microphone prompt belong to the bundle. A host a
+program starts itself behaves as before, and other hosts send no `open`.
+*(ADR 1644)*
+
+**std.app.47** — `app.open_url(target)` is the line
+`{"v":1,"t":"open","url":T}`: the host opens `T` as the system does, a URL in its
+default app (browser, mail) and a path (starting with `/`, or a drive on Windows) in
+the file's default app. The macOS host uses `NSWorkspace.open`, Linux
+`g_app_info_launch_default_for_uri`, Windows the shell. *(ADR 1649)*
+
+**std.app.48** — `app.reveal(path)` is the line `{"v":1,"t":"reveal","path":P}`:
+the host shows `P` selected in the file manager (Finder; Explorer; on Linux
+`org.freedesktop.FileManager1.ShowItems`, else its folder opened). *(ADR 1649)*
+
+**std.app.49** — `app.keep_awake(on, reason)` is the line
+`{"v":1,"t":"awake","on":B,"reason":R}`: while on, the host keeps the computer from idle
+sleep (the display may still sleep), as one activity however often it is sent; off ends
+it, and so does the host ending. macOS `beginActivity(.idleSystemSleepDisabled)`, Linux a
+logind `sleep:idle` inhibitor, Windows `SetThreadExecutionState`. Like every line a host
+does not support, it is ignored where it cannot be done. *(ADR 1649)*
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11

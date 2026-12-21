@@ -418,6 +418,8 @@ pub struct Event
     pub frame int = 0
     ## For `presented`: the host's monotonic clock in milliseconds when the frame was drawn.
     pub at float = 0.0
+    ## For `start` (std.app.45): whether the host can post system notifications.
+    pub notify bool = false
 
 ## A run of text whose advance width the host measures (std.app.13); `font`
 ## is `mono`, `sans`, `serif`, `web:` and a `Font` id, or a CSS
@@ -545,6 +547,8 @@ pub enum EventKind
     Presented
     Compose
     Exited
+    ## A file the system asks the app to open (std.app.46): `text` is its path.
+    Open
     Other
 
 ## The kind named `name` on the wire, or `Other`.
@@ -577,6 +581,7 @@ pub fn kind_of(name str) EventKind
         "presented" => EventKind.Presented
         "compose" => EventKind.Compose
         "exited" => EventKind.Exited
+        "open" => EventKind.Open
         _ => EventKind.Other
 
 ## The wire name of `kind` (`""` for `Other`).
@@ -609,6 +614,7 @@ pub fn kind_name(kind EventKind) str
         EventKind.Presented => "presented"
         EventKind.Compose => "compose"
         EventKind.Exited => "exited"
+        EventKind.Open => "open"
         EventKind.Other => ""
 
 ## Why an app couldn't run (std.app.9, ADR 1068).
@@ -961,6 +967,7 @@ pub fn event_from_json(j Json) Event
         sans_line: j.num("sans_line") else 0.0,
         frame: (j.num("frame") else 0.0).to_int(),
         at: j.num("at") else 0.0,
+        notify: j.flag("notify", false),
     )
 
 ## The message that shows `a` (std.app.7): its title, focus and view tree.
@@ -978,6 +985,34 @@ pub fn frame[T App](a T) str
 ## `lines()`: a host that cannot write the clipboard ignores it.
 pub fn clipboard(text str) str
     "\{\"v\":1,\"t\":\"clipboard\",\"text\":{text.to_json().to_text()}}"
+
+## The line that opens `target` the way the system opens it (std.app.47), for
+## `lines()`: a URL in the default browser or app, a file path (one starting with `/`,
+## or a drive letter on Windows) in its default app. A host that cannot ignores it.
+pub fn open_url(target str) str
+    "\{\"v\":1,\"t\":\"open\",\"url\":{target.to_json().to_text()}}"
+
+## The line that shows `path` selected in the file manager (std.app.48): Finder
+## on macOS, Explorer on Windows, the folder in the default file manager on Linux.
+pub fn reveal(path str) str
+    "\{\"v\":1,\"t\":\"reveal\",\"path\":{path.to_json().to_text()}}"
+
+## The line that keeps the computer from sleeping while `on`, or lets it sleep again
+## (std.app.49): the display may still sleep. `reason` is shown where the system
+## lists what keeps it awake. The host lets it sleep when the program ends.
+pub fn keep_awake(on bool, reason str) str
+    "\{\"v\":1,\"t\":\"awake\",\"on\":{on},\"reason\":{reason.to_json().to_text()}}"
+
+## The line that posts a system notification (std.app.45), for `lines()`:
+## `title` in bold over `body`, shown even when another app is in front. A
+## host that cannot post one ignores it; `start`'s `notify` says whether it can.
+pub fn notify(title str, body str) str
+    "\{\"v\":1,\"t\":\"notify\",\"title\":{title.to_json().to_text()},\"body\":{body.to_json().to_text()}}"
+
+## The line that asks the system for permission to notify (std.app.45), for
+## `lines()`; a host whose system needs no permission ignores it.
+pub fn notify_ask() str
+    "\{\"v\":1,\"t\":\"notify_ask\"}"
 
 ## Feeds each event to `a` in order, with no host (std.app.11), and returns
 ## the outline after each one: a test of `update` and `view`.

@@ -1,0 +1,29 @@
+## std.plist.1-2: binary and XML property lists read as Json; broken ones fail.
+use std.plist
+
+fn fails(data bytes) bool
+    _ := plist.parse(data) else return true
+    false
+
+fn main()
+    # plistlib.dumps({"engineFolder": "/e", "n": 7, "on": True, "pi": 1.5,
+    # "songs": ["a", "\u00e9"]}, fmt=FMT_BINARY)
+    bin := bytes.from_hex("62706c6973743030d50102030405060708090a5c656e67696e65466f6c646572516e526f6e52706955736f6e6773522f65100709233ff8000000000000a20b0c51616100e90813202225282e3133343d40420000000000000101000000000000000d00000000000000000000000000000045") else return
+    j := plist.parse(bin) else err
+        print("binary: {err}")
+        return
+    print(j.to_text())
+    xml := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>lastSong</key><string>/s.lyric</string><key>n</key><integer>3</integer><key>r</key><real>0.25</real><key>xs</key><array><true/><false/></array><key>d</key><data>AAE=</data></dict></plist>"
+    k := plist.parse(xml.to_bytes()) else err
+        print("xml: {err}")
+        return
+    print(k.to_text())
+    # the two forms by name
+    b2 := plist.parse_binary(bin) else err
+        print("parse_binary: {err}")
+        return
+    x2 := plist.parse_xml(xml) else err
+        print("parse_xml: {err}")
+        return
+    print("{b2 == j} {x2 == k}")
+    print("{fails(b"bplist00\x00\x00")} {fails(b"<plist><dict><key>a</key></dict></plist>")} {fails(b"\xff\xfe")}")

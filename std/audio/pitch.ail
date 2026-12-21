@@ -178,6 +178,240 @@ pub fn shift(x List[float], channels int, rate int, semitones float) List[float]
             res[i * channels + c] = out[i * channels + c] / d
     res
 
+# ---------------------------------------------------------------- PSOLA retune
+
+## `x` (interleaved, `channels` per frame, `rate` Hz) with its pitch moved by
+## `semitones` (one value per frame of `t`, the voice's pitch track from `dio` and
+## `stonemask`; frames past the end count as 0), formants kept, the same length
+## (std.audio.40). Pitch-synchronous overlap-add: pitch marks on the channels'
+## mean, low-passed by two 1 ms boxes, one per period at the highest point, each
+## found within a quarter period of where the last mark and the period put it (one
+## every 5 ms where `t` is unvoiced). From the first mark, each output mark follows
+## the last by the input marks' spacing there divided by `2^(semitones / 12)` (by
+## the spacing alone at unvoiced marks), and takes the grain of the nearest input
+## mark: a Hann window as wide as the larger spacing on either side of that mark,
+## each way. Output is the windowed grains' sum divided by the windows' sum (the
+## input where that is under 1e-3), so where `semitones` is 0 the output is the
+## input. For a monophonic voice; a chord or a mix comes out rough.
+pub fn retune(x List[float], channels int, rate int, t Track, semitones List[float]) List[float]
+    requires channels >= 1 and rate >= 1 and t.f0.len() == t.times.len()
+    n := x.len() / channels
+    if n == 0 or t.f0.len() < 2
+        return x
+    hop := (t.times[1] - t.times[0]) * rate.to_float()
+    if hop <= 0.0
+        return x
+    m := retune_marks(dio_mono_of(x, channels), rate, t.f0, hop)
+    nm := m.len()
+    unv := 1.max(rate / 200)
+    mut gap := [0 for _ in 0..nm]
+    for i in 0..nm
+        if i + 1 < nm
+            gap[i] = m[i + 1].at - m[i].at
+        elif i > 0
+            gap[i] = m[i].at - m[i - 1].at
+        else
+            gap[i] = unv
+    mut out := [0.0 for _ in 0..n * channels]
+    mut norm := [0.0 for _ in 0..n]
+    mut pos := 0.0
+    mut j := 0
+    while pos < n.to_float()
+        while j + 1 < nm
+            and (m[j + 1].at.to_float() - pos).abs() <= (m[j].at.to_float() - pos).abs()
+            j += 1
+        a := m[j].at
+        i0 := if m[j].at.to_float() > pos and j > 0 then j - 1 else j
+        k := (pos / hop).to_int()
+        st := if m[j].voiced and k < semitones.len() then semitones[k] else 0.0
+        beta := (2.0).pow(st / 12.0)
+        s := (pos + 0.5).to_int()
+        before := if j > 0 then m[j].at - m[j - 1].at else gap[j]
+        w := 1.max(if before > gap[j] then before else gap[j])
+        for d in -w..w + 1
+            o := s + d
+            src := a + d
+            if o < 0 or o >= n or src < 0 or src >= n
+                continue
+            wt := 0.5 + 0.5 * (PI_RETUNE * d.to_float() / w.to_float()).cos()
+            norm[o] += wt
+            for c in 0..channels
+                out[o * channels + c] += wt * x[src * channels + c]
+        step := gap[i0].to_float() / beta
+        pos += if step > 1.0 then step else 1.0
+    for i in 0..n
+        if norm[i] > 0.001
+            for c in 0..channels
+                out[i * channels + c] = out[i * channels + c] / norm[i]
+        else
+            for c in 0..channels
+                out[i * channels + c] = x[i * channels + c]
+    out
+
+PI_RETUNE := 3.141592653589793
+
+struct RetuneMark
+    at int
+    voiced bool
+
+# the period (samples) at sample `i`, 0 where the track is unvoiced
+fn retune_period(f0 List[float], hop float, rate int, i int) int
+    k := (i.to_float() / hop + 0.5).to_int()
+    if k < 0 or k >= f0.len() or f0[k] <= 0.0
+        return 0
+    p := (rate.to_float() / f0[k] + 0.5).to_int()
+    lo := rate / 1200
+    hi := rate / 40
+    if p < lo then lo elif p > hi then hi else p
+
+fn retune_box(x List[float], k int) List[float]
+    n := x.len()
+    mut acc := [0.0 for _ in 0..n + 1]
+    for i in 0..n
+        acc[i + 1] = acc[i] + x[i]
+    h := k / 2
+    mut out := [0.0 for _ in 0..n]
+    for i in 0..n
+        a := if i - h < 0 then 0 else i - h
+        b := if i - h + k > n then n else i - h + k
+        out[i] = (acc[b] - acc[a]) / k.to_float()
+    out
+
+fn retune_marks(mono List[float], rate int, f0 List[float], hop float) List[RetuneMark]
+    n := mono.len()
+    unv := 1.max(rate / 200)
+    k := 1.max(rate / 1000)
+    s := retune_box(retune_box(mono, k), k)
+    mut out := [RetuneMark(at: 0, voiced: false)]
+    mut p := 0
+    mut in_voice := false
+    while p < n
+        per := retune_period(f0, hop, rate, p)
+        if per == 0
+            if p > 0
+                out.push(RetuneMark(at: p, voiced: false))
+            p += unv
+            in_voice = false
+            continue
+        lo0 := if in_voice then p - per / 4 else p
+        lo := if lo0 < 0 then 0 else lo0
+        hi0 := if in_voice then p + per / 4 + 1 else p + per
+        hi := if hi0 > n then n else hi0
+        mut best := lo
+        for i in lo..hi
+            if s[i] > s[best]
+                best = i
+        prev := out[out.len() - 1].at
+        if best <= prev
+            best = prev + 1
+        if best >= n
+            break
+        out.push(RetuneMark(at: best, voiced: true))
+        nxt := retune_period(f0, hop, rate, best)
+        if nxt == 0
+            in_voice = false
+            p = best + unv
+        else
+            in_voice = true
+            p = best + nxt
+    out
+
+## `x` (interleaved, `channels` per frame, `rate` Hz) made exactly `frames`
+## frames long with its pitch kept (std.audio.39), by WSOLA: Hann windows of
+## 50 ms (rounded down to even) laid every half window on the output, each read
+## from within a quarter window of its place scaled to the input length, at
+## the start whose channel mean correlates best (every second sample, divided
+## by the root of the candidate's energy) with the input just after the
+## previous window; the sum divided by the sum of the windows (0 where under
+## 1e-4). Inputs shorter than one window, or ratios within 1e-6 of 1, are
+## linearly interpolated instead. FFmpeg's `atempo` for the music app's word
+## edits.
+pub fn stretch(x List[float], channels int, rate int, frames int) List[float]
+    requires channels >= 1 and rate >= 1 and frames >= 0
+    n := x.len() / channels
+    if n == 0 or frames == 0
+        return [0.0 for _ in 0..frames * channels]
+    ratio := frames.to_float() / n.to_float()
+    mut win := (rate.to_float() * 0.05).round().to_int()
+    win = win - win % 2
+    if win < 4 or n < win or (ratio - 1.0).abs() < 0.000001
+        return linear_frames(x, channels, n, frames)
+    hop := win / 2
+    reach := win / 4
+    w := [0.5 - 0.5 * (2.0 * float.PI * i.to_float() / win.to_float()).cos() for i in 0..win]
+    mut mono := List[float]()
+    mono.reserve(n)
+    for i in 0..n
+        mut s := 0.0
+        for c in 0..channels
+            s += x[i * channels + c]
+        mono.push(s / channels.to_float())
+    total := frames + win
+    mut out := [0.0 for _ in 0..total * channels]
+    mut norm := [0.0 for _ in 0..total]
+    mut prev := 0
+    mut k := 0
+    while k * hop < frames
+        at_out := k * hop
+        nominal := (at_out.to_float() / ratio).round().to_int()
+        src := if k == 0 then nominal else best_start(mono, prev + hop, nominal, reach, win, n)
+        for i in 0..win
+            j := src + i
+            o := at_out + i
+            if o < total
+                norm[o] += w[i]
+                if j >= 0 and j < n
+                    for c in 0..channels
+                        out[o * channels + c] += x[j * channels + c] * w[i]
+        prev = src
+        k += 1
+    mut res := List[float]()
+    res.reserve(frames * channels)
+    for o in 0..frames
+        g := if norm[o] > 0.0001 then 1.0 / norm[o] else 0.0
+        for c in 0..channels
+            res.push(out[o * channels + c] * g)
+    res
+
+## The start within `nominal ± reach` whose window best matches the one at `natural`.
+fn best_start(mono List[float], natural int, nominal int, reach int, win int, n int) int
+    clamp := nominal.max(0).min((n - win).max(0))
+    if natural < 0 or natural + win > n
+        return clamp
+    lo := (nominal - reach).max(0)
+    hi := (nominal + reach).min(n - win)
+    if hi < lo
+        return clamp
+    mut best := lo
+    mut best_v := 0.0 - float.INF
+    for s in lo..hi + 1
+        mut dot := 0.0
+        mut e := 0.0
+        mut i := 0
+        while i < win
+            a := mono[s + i]
+            dot += a * mono[natural + i]
+            e += a * a
+            i += 2
+        v := if e > 0.0 then dot / e.sqrt() else 0.0
+        if v > best_v
+            best_v = v
+            best = s
+    best
+
+fn linear_frames(x List[float], ch int, n int, m int) List[float]
+    mut out := List[float]()
+    out.reserve(m * ch)
+    for j in 0..m
+        pos := if m == 1 then 0.0 else j.to_float() * (n - 1).to_float() / (m - 1).to_float()
+        i := pos.to_int().min(n - 1)
+        t := pos - i.to_float()
+        for c in 0..ch
+            a := x[i * ch + c]
+            b := if i + 1 < n then x[(i + 1) * ch + c] else a
+            out.push(a + (b - a) * t)
+    out
+
 # ---------------------------------------------------------------- WORLD: DIO and StoneMask
 #
 # Ported from WORLD (github.com/mmorise/World: src/dio.cpp, stonemask.cpp, common.cpp,

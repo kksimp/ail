@@ -1,5 +1,5 @@
 ## std.mp4.1-4: a two-picture H.264 track (from std.video.h264) and a short AAC track
-## (from std.audio.aac) written to MP4; prints the box tree and checks the chunk offsets.
+## (from std.audio.aac) written to MP4; prints the box tree, the movie timescale and the edit lists.
 ## ffprobe read the file as h264 High + aac LC, 2 frames, when this golden was made.
 use std.media.mp4
 use std.video.h264
@@ -14,6 +14,15 @@ fn boxes(f List[u8], from int, to int, depth int, mut out List[str])
         if ["moov", "trak", "mdia", "minf", "stbl", "edts", "dinf"].contains(kind)
             boxes(f, at + 8, at + size, depth + 1, mut out)
         at += size
+
+## Offsets of each `kind` box (its size field), searched as bytes.
+fn find_all(f List[u8], kind str) List[int]
+    k := kind.to_bytes().to_list()
+    mut out := List[int]()
+    for at in 4..(f.len() - 4)
+        if f[at] == k[0] and f[at + 1] == k[1] and f[at + 2] == k[2] and f[at + 3] == k[3]
+            out.push(at - 4)
+    out
 
 fn main()
     mut e := h264.encoder(32, 32, 30)
@@ -41,3 +50,7 @@ fn main()
         if not l.contains("mdat")
             print(l)
     print("audio units {units.len()}, {f.len()} bytes")
+    # the movie timescale is the audio's rate, so the audio's edit list ends on sample 2205
+    mv := find_all(f, "mvhd")[0]
+    print("movie timescale {f.u32_be(mv + 20)}, duration {f.u32_be(mv + 24)}")
+    print("edit lists {[f.u32_be(at + 16) for at in find_all(f, "elst")]}")

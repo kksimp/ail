@@ -1,0 +1,31 @@
+## std.audio.39: pitch.stretch keeps a tone's pitch and level while changing its length,
+## gives exactly the frames asked for, treats channels alike, and interpolates short inputs.
+use std.audio.pitch
+
+fn crossings(x List[float], ch int) int
+    mut n := 0
+    for i in 1..x.len() / ch
+        if (x[(i - 1) * ch] < 0.0) != (x[i * ch] < 0.0)
+            n += 1
+    n
+
+fn main()
+    rate := 48000
+    mut mono := List[float]()
+    mut st := List[float]()
+    for i in 0..rate
+        v := 0.5 * (2.0 * float.PI * 440.0 * i.to_float() / rate.to_float()).sin()
+        mono.push(v)
+        st.push(v)
+        st.push(v)
+    for want in [62400, 36000]
+        y := pitch.stretch(mono, 1, rate, want)
+        hz := crossings(y, 1).to_float() / 2.0 / (want.to_float() / rate.to_float())
+        mut pk := 0.0
+        for v in y.slice(want / 4, want * 3 / 4)
+            pk = pk.max(v.abs())
+        print("{want} frames {y.len()} hz {hz.round()} peak {pk:.2}")
+        s := pitch.stretch(st, 2, rate, want)
+        print("stereo {s.len() / 2} same {[s[2 * i] for i in 0..want] == y}")
+    print(pitch.stretch([0.0, 1.0, 2.0], 1, rate, 5))
+    print(pitch.stretch(mono, 1, rate, 0).len())

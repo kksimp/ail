@@ -60,6 +60,18 @@ pub fn gen_s32_kernel(mut a Asm)
     a.lea(13, at_index(12, RCX, 1, 0))
     a.lea(14, at_index(13, RCX, 1, 0))
     a.mov_rm(RBP, at(RSP, 200))
+    # A row of one chunk with `mode` 0 (narrow products: attention's 64-wide heads): the accumulators start at zero
+    # in their registers, the first pass's go to the buffer once and the second pass's stay for the tree (`s32_short_row`).
+    l_wide := a.label()
+    l_tree := a.label()
+    a.mov_rm(RBX, at(RDI, 112))
+    a.test_ri(RBX, 3)
+    a.jcc(CC_NE, l_wide)
+    a.alu_ri("cmp", RDX, S32_CHUNK_BYTES)
+    a.jcc(CC_G, l_wide)
+    s32_short_row(mut a, heads)
+    a.jmp(l_tree)
+    a.bind(l_wide)
     # The group's partial sums start at zero unless `mode` bit 1 says they go on from the buffer.
     l_kept := a.label()
     a.mov_rm(RBX, at(RDI, 112))
@@ -111,6 +123,8 @@ pub fn gen_s32_kernel(mut a Asm)
     a.jcc(CC_NE, l_next)
     for k in 0..12
         a.vmovups_rm(k, at(RBP, 64 * k + 32))
+    a.bind(l_tree)
+    for k in 0..12
         a.vex256_rm(0, 1, 88, k, k, at(RBP, 64 * k))
         a.vextractf128_hi(12, k)
         a.vex_rr(0, 1, 0, 88, k, k, 12)
@@ -136,6 +150,37 @@ pub fn gen_s32_kernel(mut a Asm)
         a.pop(r)
     a.vzeroupper()
     a.ret()
+
+## `vec_s32x4`'s two passes over a row of one chunk (`body` at most `S32_CHUNK_BYTES`) with `mode` 0: each pass's
+## twelve accumulators zeroed in their registers (the definition's sums from 0.0), the same fused steps in the same
+## order as the chunked passes; the first pass's sums stored to the group's buffer for the tree, the second pass's left
+## in ymm0 to ymm11, where the tree takes them. Saves the 24 zero stores, 24 loads and 12 stores of the chunked form,
+## which at 64 numbers a row cost as much as the products.
+fn s32_short_row(mut a Asm, heads List[int])
+    a.lea(15, at(RDX, -64))
+    a.mov_mr(at(RSP, 208), 15)
+    for h in 0..2
+        for k in 0..12
+            a.vpd_rrr(87, k, k, k)
+        a.alu_rr("xor", 15, 15)
+        l_in := a.label()
+        l_one := a.label()
+        l_done := a.label()
+        a.bind(l_in)
+        a.alu_rm("cmp", 15, at(RSP, 208))
+        a.jcc(CC_AE, l_one)
+        for u in 0..2
+            s32_block(mut a, heads, 32 * h + 64 * u)
+        a.alu_ri("add", 15, 128)
+        a.jmp(l_in)
+        a.bind(l_one)
+        a.alu_rr("cmp", 15, RDX)
+        a.jcc(CC_AE, l_done)
+        s32_block(mut a, heads, 32 * h)
+        a.bind(l_done)
+        if h == 0
+            for k in 0..12
+                a.vmovups_mr(at(RBP, 64 * k), k)
 
 ## How far ahead of the position each key of `vec_s32h` is prefetched, in bytes.
 S32H_PF := 16384

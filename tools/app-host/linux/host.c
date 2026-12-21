@@ -7,6 +7,7 @@
  */
 #include <gtk/gtk.h>
 #include <gdk/gdkkeysyms.h>
+#include <gio/gunixfdlist.h>
 #include <fontconfig/fontconfig.h>
 #include <pango/pangofc-fontmap.h>
 #include <dirent.h>
@@ -2255,6 +2256,62 @@ static void pick_response(GtkDialog *dlg, gint resp, gpointer d) {
 }
 
 /* std.app.22 (ADR 0971): a native open dialog for a file or a folder, answered with `picked`. */
+/* std.app.47: a URL, or a file path, in its default app. */
+static void open_target(const char *t) {
+    if (!t || !*t) return;
+    gchar *uri = t[0] == '/' ? g_filename_to_uri(t, NULL, NULL) : g_strdup(t);
+    if (uri) g_app_info_launch_default_for_uri(uri, NULL, NULL);
+    g_free(uri);
+}
+
+/* std.app.48: the file selected through org.freedesktop.FileManager1, else its folder opened. */
+static void reveal_path(const char *p) {
+    if (!p || !*p) return;
+    gchar *uri = g_filename_to_uri(p, NULL, NULL);
+    gboolean shown = FALSE;
+    GDBusConnection *bus = uri ? g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL) : NULL;
+    if (bus) {
+        const gchar *uris[] = {uri, NULL};
+        GVariant *r = g_dbus_connection_call_sync(bus, "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1", "ShowItems", g_variant_new("(^ass)", uris, ""), NULL,
+            G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+        if (r) { shown = TRUE; g_variant_unref(r); }
+        g_object_unref(bus);
+    }
+    if (!shown) {
+        gchar *dir = g_path_get_dirname(p);
+        open_target(dir);
+        g_free(dir);
+    }
+    g_free(uri);
+}
+
+/* std.app.49: a logind "sleep:idle" inhibitor held while on; closing its fd lets the system sleep. */
+static int awake_fd = -1;
+static void keep_awake(gboolean on, const char *reason) {
+    if (!on) {
+        if (awake_fd >= 0) close(awake_fd);
+        awake_fd = -1;
+        return;
+    }
+    if (awake_fd >= 0) return;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
+    if (!bus) return;
+    GUnixFDList *fds = NULL;
+    GVariant *r = g_dbus_connection_call_with_unix_fd_list_sync(bus, "org.freedesktop.login1", "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager", "Inhibit",
+        g_variant_new("(ssss)", "sleep:idle", app_name ? app_name : "AIL app", reason && *reason ? reason : "AIL app", "block"),
+        G_VARIANT_TYPE("(h)"), G_DBUS_CALL_FLAGS_NONE, 2000, NULL, &fds, NULL, NULL);
+    if (r && fds) {
+        gint32 h = 0;
+        g_variant_get(r, "(h)", &h);
+        awake_fd = g_unix_fd_list_get(fds, h, NULL);
+    }
+    if (r) g_variant_unref(r);
+    if (fds) g_object_unref(fds);
+    g_object_unref(bus);
+}
+
 static void show_pick(const JVal *obj) {
     gboolean folders = jflag(obj, "folders");
     const char *prompt = jstr(obj, "prompt"), *start = jstr(obj, "start");
@@ -2349,6 +2406,24 @@ static void arm_presented(void) {
     gtk_widget_queue_draw(window);
 }
 
+/* std.app.45: system notifications go through `notify-send` (libnotify), which talks to the desktop's
+   notification daemon; with no notify-send the host can't post and says so in `start`. */
+static gboolean can_notify(void) {
+    gchar *p = g_find_program_in_path("notify-send");
+    gboolean ok = p != NULL;
+    g_free(p);
+    return ok;
+}
+
+static void post_notification(const char *title, const char *body) {
+    gchar *prog = g_find_program_in_path("notify-send");
+    if (!prog) return;
+    const char *name = g_get_application_name();
+    gchar *argv[] = { prog, "-a", (gchar *)(name ? name : "AIL"), (gchar *)title, (gchar *)body, NULL };
+    g_spawn_async(NULL, argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, NULL);
+    g_free(prog);
+}
+
 static void handle_line(const char *line) {
     const char *p = line;
     JVal *obj = jparse(&p);
@@ -2360,6 +2435,15 @@ static void handle_line(const char *line) {
     } else if (!strcmp(t, "clipboard")) {
         /* std.app.26 (ADR 0982): the app puts text on the system clipboard. */
         gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), jstr(obj, "text"), -1);
+    } else if (!strcmp(t, "open")) {
+        open_target(jstr(obj, "url"));
+    } else if (!strcmp(t, "reveal")) {
+        reveal_path(jstr(obj, "path"));
+    } else if (!strcmp(t, "awake")) {
+        keep_awake(jflag(obj, "on"), jstr(obj, "reason"));
+    } else if (!strcmp(t, "notify")) {
+        /* std.app.45: a system notification; `notify_ask` needs nothing here. */
+        post_notification(jstr(obj, "title"), jstr(obj, "body"));
     } else if (!strcmp(t, "drag") || !strcmp(t, "zoom")) {
         /* std.app.25: the app's own strip moves the window (a press began it) or toggles maximise. */
         if (edge_mode && !strcmp(t, "zoom")) toggle_max();
@@ -2400,7 +2484,7 @@ static void handle_line(const char *line) {
         arm_presented();
         if (!started) {
             started = TRUE;
-            { Ev se = ev_new("start"); ev_screen(&se); ev_insets(&se); ev_num(&se, "sans_line", sans_line_height(gtk_widget_get_pango_context(window))); ev_send(&se); }
+            { Ev se = ev_new("start"); ev_screen(&se); ev_insets(&se); ev_num(&se, "sans_line", sans_line_height(gtk_widget_get_pango_context(window))); ev_bool(&se, "notify", can_notify()); ev_send(&se); }
             send_appearance();
             watch_appearance();
         }

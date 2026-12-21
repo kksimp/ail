@@ -2,7 +2,7 @@
 # NEON) are bit for bit the definition written here with `f32` operations and a fused multiply-add built from `float`
 # (the product exact, the sum rounded to odd, then to `f32`): 1 to 10 heads, 0 to 8 keys (groups of three and the
 # short last group), rows of 16 to 272 numbers (more than one chunk of 256) and rows with a tail past the last 16,
-# offsets and strides, any 16 bits (a NaN equal to any NaN) and a normal range, the cache as `bytes` and as a `List[u8]`. Compared by the bytes
+# offsets and strides, heads as a `List[List[float]]` (`_lists`) and as a `List[f32]` (`_singles`), any 16 bits (a NaN equal to any NaN) and a normal range, the cache as `bytes` and as a `List[u8]`. Compared by the bytes
 # of each double.
 
 fn step(x int) int
@@ -131,6 +131,9 @@ fn main()
         (2048, [290], [4]),
         (500, [1000], [2]),
         (64, [1, 2, 3], [5, 6, 7, 13]),
+        (64, [4, 9], [3, 7, 40]),
+        (512, [4], [5]),
+        (528, [4], [4]),
         (1024, [1, 2, 3], [300]),
         (1040, [1, 3], [9]),
     ]
@@ -145,7 +148,9 @@ fn main()
                     qb := seed % 3
                     kb := 2 * (seed % 5)
                     wb := if kind == 2 then 4 else 2
-                    stp := wb * hd + 2 * (seed % 4)
+                    # Every fifth `f32` call has overlapping keys (a conv's taps, read in place).
+                    stp := if kind == 2
+                        and seed % 5 == 0 then 4 * (hd / 3 + 1) else wb * hd + 2 * (seed % 4)
                     q := nums(qb + rep * hd + 2, seed, seed % 2 == 0 and hd <= 272)
                     kl := if kind
                         == 2 then singles((kb + n * stp) / 4 + hd + 3, seed * 31, harsh) else halves(
@@ -168,20 +173,29 @@ fn main()
                     mut got := [9.0]
                     mut got2 := [9.0]
                     mut got3 := [9.0]
+                    # The `_singles` forms: the heads already singles, in a `List[f32]`.
+                    q32 := [v.to_f32() for v in q]
+                    mut got4 := [9.0]
                     if kind == 2
                         got.scores32_f32(q, qb, rep, kc, kb, stp, hd, n, scale)
                         got2.scores32_f32(q, qb, rep, kl, kb, stp, hd, n, scale)
                         got3.scores32_f32_lists(qs, 1, rep, kc, kb, stp, hd, n, scale)
+                        got4.scores32_f32_singles(q32, qb, rep, kc, kb, stp, hd, n, scale)
                     elif bf
                         got.scores32_bf16(q, qb, rep, kc, kb, stp, hd, n, scale)
                         got2.scores32_bf16(q, qb, rep, kl, kb, stp, hd, n, scale)
                         got3.scores32_bf16_lists(qs, 1, rep, kc, kb, stp, hd, n, scale)
+                        got4.scores32_bf16_singles(q32, qb, rep, kc, kb, stp, hd, n, scale)
                     else
                         got.scores32_f16(q, qb, rep, kc, kb, stp, hd, n, scale)
                         got2.scores32_f16(q, qb, rep, kl, kb, stp, hd, n, scale)
                         got3.scores32_f16_lists(qs, 1, rep, kc, kb, stp, hd, n, scale)
+                        got4.scores32_f16_singles(q32, qb, rep, kc, kb, stp, hd, n, scale)
                     runs += 1
-                    if not same(want, got) or not same(want, got2) or not same(want, got3)
+                    if not same(want, got) or not same(
+                        want,
+                        got2,
+                    ) or not same(want, got3) or not same(want, got4)
                         bad += 1
                         print("differs: kind {kind} hd {hd} rep {rep} n {n} harsh {harsh}")
     print("scores32: {runs} calls, {bad} differ")

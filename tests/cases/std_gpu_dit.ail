@@ -111,4 +111,87 @@ fn main() ! gpu.GpuError
         "half",
         0.001,
     )
+    # RMS norm with weight, then the modulation (scale chunk 1, shift chunk 0)
+    wr := [0.75 + i.to_float() / 32.0 for i in 0..c]
+    br := buf(dev, [0.0 for _i in 0..nt * c])?
+    dev.run_all([k.rms_mod(buf(dev, x)?, buf(dev, wr)?, bm, br, c, 0.000001, c, 0, nt, [])])?
+    mut wrm := List[float]()
+    for t in 0..nt
+        row := x[t * c..(t + 1) * c]
+        r := 1.0 / ([e * e for e in row].sum() / c.to_float() + 0.000001).sqrt()
+        for i in 0..c
+            wrm.push(row[i] * r * wr[i] * (1.0 + md[c + i]) + md[i])
+    near(br.read_f32(nt * c), wrm, "rms_mod")
+    # the halves paired: List.rope's rotation of the normed heads
+    bqh := buf(dev, [0.0 for _i in 0..nt * nh * hd])?
+    dev.run_all([k.norm_rope_h(
+        buf(dev, x)?,
+        buf(dev, w)?,
+        buf(dev, cs)?,
+        buf(dev, sn)?,
+        bqh,
+        c,
+        0,
+        nh,
+        hd,
+        0.00001,
+        1,
+        nt,
+        [],
+    )])?
+    mut wqh := List[float]()
+    for t in 0..nt
+        mut hv := List[float]()
+        for h in 0..nh
+            hv.extend(x[t * c + h * hd..t * c + h * hd + hd].rms_norm(w, 0.00001))
+        hv.rope(nh, hd, cs[(1 + t) * 4..(2 + t) * 4], sn[(1 + t) * 4..(2 + t) * 4])
+        wqh.extend(hv)
+    near(bqh.read_f32(nt * nh * hd), wqh, "norm_rope_h")
+    # attention: 4 query heads over 2 key heads of 40 numbers, 70 positions (blocks of 32 and a part), all seen and a
+    # window of 5; queries from column 3 of rows of 170, keys and values from rows of 90 at columns 5 and 7
+    na := 70
+    ahd := 40
+    aq := [(((i * 29) % 31).to_float() / 31.0 - 0.5) * 0.7 for i in 0..na * 170]
+    akv := [((i * 17) % 37).to_float() / 37.0 - 0.5 for i in 0..na * 90]
+    bao := buf(dev, [0.0 for _i in 0..na * 4 * ahd])?
+    for win in [0, 5]
+        dev.run_all([k.attn(
+            buf(dev, aq)?,
+            buf(dev, akv)?,
+            buf(dev, akv)?,
+            bao,
+            na,
+            na,
+            2,
+            2,
+            ahd,
+            0.3,
+            win,
+            170,
+            3,
+            90,
+            5,
+            90,
+            7,
+        )])?
+        mut wa := List[float]()
+        for t in 0..na
+            for h in 0..4
+                g := h / 2
+                lo := if win > 0 then (t - win).max(0) else 0
+                hi := if win > 0 then (t + win + 1).min(na) else na
+                qv := aq[t * 170 + 3 + h * ahd..t * 170 + 3 + (h + 1) * ahd]
+                sc := [
+                    qv.dot(akv[p * 90 + 5 + g * ahd..p * 90 + 5 + (g + 1) * ahd]) * 0.3
+                    for p in lo..hi
+                ]
+                mx := sc.max() else 0.0
+                e := [(z - mx).exp() for z in sc]
+                tot := e.sum()
+                for f in 0..ahd
+                    mut o := 0.0
+                    for j in 0..e.len()
+                        o += e[j] * akv[(lo + j) * 90 + 7 + g * ahd + f]
+                    wa.push(o / tot)
+        near(bao.read_f32(na * 4 * ahd), wa, "attn window {win}")
     print("gpu dit ok")

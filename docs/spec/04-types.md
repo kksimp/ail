@@ -2371,7 +2371,10 @@ bits on every target, and a number does not depend on the other heads or keys of
 numbers (4 bytes each, so the last key ends at `kb + (n - 1) * step + 4 * hd`). `sc.scores32_f16_lists(qs, qb, rep, kc, kb,
 step, hd, n, scale)`, `scores32_bf16_lists` and `scores32_f32_lists` take the heads as a `List[List[float]]`: head `j` is
 `qs[qb + j][..hd]`, read where it is (no list of all the heads is made), and the numbers are those of the form above with
-the heads end to end; they trap as it does when a head is missing or has fewer than `hd` numbers. *(ADR 1584)*
+the heads end to end; they trap as it does when a head is missing or has fewer than `hd` numbers.
+`sc.scores32_f16_singles(q, qb, rep, kc, kb, step, hd, n, scale)`, `scores32_bf16_singles` and `scores32_f32_singles` take
+the heads as a `List[f32]` (already singles, read where they are) and push the numbers of the form above. *(ADR 1584,
+ADR 1655)*
 
 ```ail rules=type.bytes.77
 fn main()
@@ -2382,6 +2385,54 @@ fn main()
     # One head against two keys of two numbers: 1 * 1 + 1 * 2 and 1 * 0.5 + 1 * 0.5, times 0.5.
     sc.scores32_f16([1.0, 1.0], 0, 1, kc, 0, 4, 2, 2, 0.5)
     print(sc)                            # [1.5, 0.5]
+```
+
+**type.bytes.100** — *(experimental)* `out.mm32_panels(q, qb, rep, k, w, wb, n)` on a `mut` `List[float]` pushes `rep * n`
+numbers, `[j][r]`: head `j` (number `p` of it at `q[qb + j * k + p]`, rounded to `f32`) times weight row `r`, for `j`
+below `rep` and `r` below `n`. The `bytes` (or `List[u8]`) `w` holds the `n` rows of `k` little-endian `f32` numbers
+from byte `wb` packed in panels of sixteen rows: number `p` of row `r` is at `wb + 4 * (16 * k * (r / 16) + 16 * p + r %
+16)`. Each number is one chain of fused multiply-adds in `f32` in order, `d = fma(h[p], w[r][p], d)` for `p` from 0
+up from `d = 0.0`, widened exactly; the results are the same bits on every target, and a number does not depend on the
+other heads or rows of the call. `n` need not be a multiple of 16: `w` then holds whole panels (the last panel's rows
+past `n` are read, and their numbers are not pushed). `k` outside 1 to 1048576, `n` above 2^27, `rep` below 1,
+`rep * n` above 2^27, a negative `qb` or `wb`, a head past the end of `q` or a panel past the end of `w` traps. `pk.mm32_pack(q, qb, rep, k)` on a `mut` `List[f32]` pushes the `rep` heads of `k` numbers from `q[qb]`, rounded to
+`f32`, as `rep * k + 8` singles in an order of its own, and `out.mm32_panels_packed(pk, pb, rep, k, w, wb, n)` pushes
+the numbers `mm32_panels(q, qb, rep, k, w, wb, n)` would, from the pack that starts at `pk[pb]`: a caller that runs the
+same heads against several ranges of rows packs them once. A pack is read only with the `rep` and `k` it was made with
+(another pairing gives unspecified numbers, not a trap); the traps are `mm32_panels`', with a pack past the end of `pk`
+in place of a head past the end of `q`. *(ADR 1660, ADR 1656)*
+
+```ail rules=type.bytes.100
+fn main()
+    mut w := List[u8]()
+    # Sixteen rows of two numbers, packed: number 0 of every row, then number 1 of every row. Row r is (r, 1).
+    for p in 0..2
+        for r in 0..16
+            w.push_f32_le(if p == 0 then r.to_float() else 1.0)
+    mut out := List[float]()
+    # One head (2, 0.5) against the sixteen rows: 2 r + 0.5.
+    out.mm32_panels([2.0, 0.5], 0, 1, 2, bytes.from_list(w), 0, 16)
+    print(out[0..3])                     # [0.5, 2.5, 4.5]
+```
+
+**type.bytes.101** — *(experimental)* `out.mm32_panels_at(q, qb, rep, qs, k, w, wb, n)` is `mm32_panels`
+(`type.bytes.100`) with head `j` at `q[qb + j * qs]` (number `p` at `q[qb + j * qs + p]`): with `qs` below `k` the heads
+overlap, so a 1-D convolution over time-major rows of `c` channels reads each output's `taps * c` inputs in place with
+`qs = c`, and a dilated one from one copy of the rows in phase order. The numbers, their order and the traps are those
+of `mm32_panels`; `qs` outside 1 to `k`, or a last head `q[qb + (rep - 1) * qs + k - 1]` past the end of `q`, traps.
+With `qs == k` it is `mm32_panels`. *(ADR 1660)*
+
+```ail rules=type.bytes.101
+fn main()
+    mut w := List[u8]()
+    # Sixteen rows of two numbers, packed: row 0 is (1, 10), every other row (0, 0).
+    for p in 0..2
+        for r in 0..16
+            w.push_f32_le(if r > 0 then 0.0 else if p == 0 then 1.0 else 10.0)
+    mut out := List[float]()
+    # Three heads one number apart over 1, 2, 3, 4: (1, 2), (2, 3), (3, 4); one row asked for.
+    out.mm32_panels_at([1.0, 2.0, 3.0, 4.0], 0, 3, 1, 2, bytes.from_list(w), 0, 1)
+    print(out)                           # [21.0, 32.0, 43.0]
 ```
 
 **type.bytes.57** — *(experimental)* An 8-bit key and value cache in Q8_0 blocks (34 bytes: a little-endian half-precision

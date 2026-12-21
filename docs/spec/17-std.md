@@ -903,6 +903,21 @@ fn main()
     print(env.get("AIL_SPEC_UNSET") else "unset")   # unset
 ```
 
+**std.env.9** — `executable() str?` returns the full path of the file the
+system is running, whatever name or path started it, or `none` when the system
+won't say. Under `ail run` it is the built program. Starting it runs another
+copy of the program (`env.program()` is the path as it was given, which may be
+a bare name found on `PATH`). It needs the `env` capability. *(ADR 1643)*
+
+```ail rules=std.env.9
+use std.env
+use std.path
+
+fn main()
+    exe := env.executable() else "/"
+    print(path.is_abs(exe))   # true
+```
+
 ## Paths: `std.path`
 
 **std.path.1** — `std.path` works on path text only: it never touches the
@@ -1989,6 +2004,18 @@ use std.os
 
 fn main()
     print(os.memory() > 0)                 # true
+```
+
+**std.os.9** — `swap_used() int` is the swap in use in bytes as the system reports
+it (`sysinfo` `totalswap - freeswap` on Linux, `vm.swapusage` on macOS, page file in use
+less physical memory in use from `GlobalMemoryStatusEx` on Windows), or 0 when there is
+none or it gives none. Needs the `env` capability. *(ADR 1649)*
+
+```ail rules=std.os.9
+use std.os
+
+fn main()
+    print(os.swap_used() >= 0)             # true
 ```
 
 ## Counting: `Map[K, int]`

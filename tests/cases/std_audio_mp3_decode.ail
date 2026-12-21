@@ -1,0 +1,58 @@
+## std.audio.37: MP3 decoding. The files in tests/data/mp3 were made with LAME through
+## FFmpeg: a VBR stereo file with a LAME tag and short blocks, MPEG-2 mono at 22.05 kHz and
+## MPEG-2.5 stereo at 8 kHz. Off the test, the decoder matches FFmpeg's float decoder to
+## within 1e-6 on them (and on the ISO Layer III conformance streams).
+use std.audio
+use std.audio.mp3
+
+## A checksum of the samples as 16-bit values, with the peak and a few samples.
+fn show(name str, c audio.Clip)
+    mut sum := 0
+    mut peak := 0.0
+    for i in 0..c.samples.len()
+        x := c.samples[i]
+        q := (x * 32768.0).round().to_int()
+        sum = (sum * 31 + q + 65536) % 1000000007
+        peak = peak.max(x.abs())
+    n := c.samples.len() / c.channels.max(1)
+    mid := c.samples[(n / 2) * c.channels]
+    print("{name}: {c.rate} Hz, {c.channels} ch, {n} frames, sum {sum}, peak {peak:.4}, middle {mid:.4}")
+
+fn file(name str) bytes
+    fs.read_bytes("tests/data/mp3/{name}.mp3") else b""
+
+## Two tones, as `signal` in std_audio_mp3.ail.
+fn tones(frames int) audio.Clip
+    mut s := List[float]()
+    for i in 0..frames
+        t := i.to_float() / 44100.0
+        s.push(0.5 * (6.283185307179586 * 440.0 * t).sin())
+        s.push(0.3 * (6.283185307179586 * 660.0 * t).sin())
+    audio.Clip(rate: 44100, channels: 2, samples: s)
+
+fn main() !
+    for name in ["lame_vbr", "lsf22_mono", "mpeg25_8k"]
+        show(name, mp3.decode(file(name))?)
+    ## our own encoder writes the gapless numbers as iTunSMPB: the decoded clip lines up
+    ## with the input sample for sample
+    src := tones(30000)
+    d := mp3.decode(mp3.encode(src, 192)?)?
+    mut num := 0.0
+    mut den := 0.0
+    for i in 0..src.samples.len()
+        e := d.samples[i] - src.samples[i]
+        num += src.samples[i] * src.samples[i]
+        den += e * e
+    print("round trip: {d.samples.len() / 2} frames of {src.samples.len() / 2}, snr above 40 dB: {10.0 * (num / den).log10() > 40.0}")
+    ## an ID3v2 tag before the audio, junk after it and a cut last frame
+    vbr := file("lame_vbr")
+    mut tagged := List[u8]()
+    tagged.push_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x0aTIT2\x00\x00\x00\x00\x00\x00")
+    tagged.push_bytes(vbr)
+    show("after a tag", mp3.decode(bytes.from_list(tagged))?)
+    show("cut short", mp3.decode(vbr[0..vbr.len() - 300])?)
+    for bad in [b"", b"not an mp3 file at all", b"\xff\xfd\x90\x00\x00\x00\x00\x00"]
+        r := mp3.decode(bad) else err
+            print("error: {err}")
+            continue
+        print("no error: {r.samples.len()}")

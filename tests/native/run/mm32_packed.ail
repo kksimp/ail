@@ -1,0 +1,58 @@
+# type.bytes.100: `mm32_pack` then `mm32_panels_packed` gives `mm32_panels`'s numbers bit for bit, for heads mod 6 and
+# past one block (96), depths past one run (512), several panels, offsets into the heads, the pack list and the weights,
+# two packs in one list, and the same pack against two ranges of weight rows.
+fn value(i int, salt int) float
+    h := (i * 7919 + salt * 104729) % 1009
+    if h == 3
+        return 0.0 - 0.0
+    if h == 11
+        return 0.0
+    (h - 500).to_float() * 0.0371
+
+fn same(x float, y float) bool
+    if x != x
+        return y != y
+    x == y and (x != 0.0 or 1.0 / x == 1.0 / y)
+
+fn main()
+    mut bad := 0
+    mut shapes := 0
+    for shape in [
+        (1, 1, 16),
+        (5, 3, 32),
+        (7, 300, 48),
+        (13, 513, 16),
+        (6, 1030, 64),
+        (97, 70, 32),
+        (103, 600, 80),
+        (2, 4, 0),
+        (7, 40, 21),
+        (97, 600, 5),
+    ]
+        rep, k, n := shape
+        q := [value(i, 1) for i in 0..rep * k + 5]
+        mut wb := [7.to_u8(), 9.to_u8(), 1.to_u8()]
+        for jp in 0..(n + 15) / 16 + 1
+            for p in 0..k
+                for l in 0..16
+                    wb.push_f32_le(value((16 * jp + l) * k + p, 2))
+        w := bytes.from_list(wb)
+        mut pk := [1.5.to_f32(), 2.5.to_f32()]
+        pk.mm32_pack(q, 4, 1, k)
+        pb := pk.len()
+        pk.mm32_pack(q, 5, rep, k)
+        if pk.len() != pb + rep * k + 8
+            bad += 1
+        # All the rows, then the rows from the second panel on (a caller's second range).
+        for r0 in [0, 16]
+            mut want := [42.0]
+            want.mm32_panels(q, 5, rep, k, w, 3 + 4 * k * r0, n)
+            mut got := [42.0]
+            got.mm32_panels_packed(pk, pb, rep, k, w, 3 + 4 * k * r0, n)
+            if got.len() != want.len()
+                bad += 1
+            for i in 0..got.len().min(want.len())
+                if not same(got[i], want[i])
+                    bad += 1
+        shapes += 1
+    print("shapes {shapes}, mismatches {bad}")

@@ -56,3 +56,17 @@ the gated-delta-net step went from 11% to 6% of the prompt, same output.
 Tests: `tests/native/run/list_f32_lanes.ail` (every length 0 to 40, offsets, a comprehension, a division; output
 is the scalar loop's on x86-64 and ARM64) and `tests/native/run/list_f32_ps.ail` (single lanes with a quotient, a
 difference, constants and fixed operands; the same bits as the scalar and the double-lane loops, x86-64 and ARM64).
+
+## Amendment (2026-12-20, provisional): `List[float]` beside `List[f32]`
+
+Decided by: AI (delegated, ADR 0076). A loop over `List[f32]` elements may also read and write `List[float]`
+elements: a snake row (`std.audio.30`, singles in, the per-channel parameters in doubles, singles out) and the
+vocoder and VAE activations of kksimp/ail#2846 all mix the two, and stayed scalar. Such a loop keeps double lanes (no
+single-precision lanes): a double is loaded and stored as it is, at twice the singles' byte index (one `add` a
+pass), so every element still has the scalar loop's bits. Cloud x86-64, one core: `Snake.apply` and a conv's snake
+keys 5.3-5.8 -> 1.85 ns a value. Tests: `tests/native/run/vmap_f32_mixed.ail` (snake row, widen, narrow and a
+read-modify-write of a `List[float]`, lengths 1 to 103 at an offset, x86-64 and ARM64 under emulation) and
+`tests/native/run/audio_snake_lanes.ail`.
+
+Rejected: widening the row into a `List[float]` first in std (that copy is itself a mixed loop, so it is scalar), and
+single-precision lanes for mixed loops (a double operand can't be held in a single).
