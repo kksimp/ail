@@ -73,9 +73,11 @@ fn Lower.bind_let(mut self, name str, mutable bool, value ast.Expr, v Val)
             facts.fixed.add("{fname}|{key}")
         self.lend(value)
         return
-    declare(name, v.ty, copy_if_place(value, v))
+    own := copy_if_place(value, v)
+    declare(name, v.ty, own)
     self.note_owned(name, value)
     key := lookup(name) else return
+    self.note_opt_local(key, value, v, own)
     if is_uniq(v.ty)
         return
     # The local holds its own object: a copy, a new value, or one moved from
@@ -288,6 +290,9 @@ fn Lower.note_move(mut self, e ast.Expr, v Val, copied int) int
     match e
         Name(n, _) =>
             key := lookup(n) else return copied
+            # The content of a tested optional may be held by another one (lower_optcopy.ail).
+            if opt_object(var_ty.get(key) else Ty.Unknown)
+                return copied
             if not borrowed.contains(key) and facts.owned.contains("{fname}|{key}")
                 facts.moves.push(copied)
         _ => return copied
@@ -418,7 +423,8 @@ fn Lower.place_tail(self, e ast.Expr, any_name bool) bool
                 if self.body_place_tail(a.body, any_name)
                     return true
             false
-        _ => false
+        # `s.xs else []`, `m.get(k)?`: the stored value, unwrapped.
+        _ => if any_name then aliases_place(e) or unwraps_branch(e) else self.ret_aliases(e)
 
 fn Lower.body_place_tail(self, body List[ast.Stmt], any_name bool) bool
     if body.len() == 0
@@ -434,6 +440,12 @@ fn Lower.ret_aliases(self, e ast.Expr) bool
     match e
         Try(x, _, _) => self.ret_aliases(x)
         OrElse(x, _, _) => self.ret_aliases(x)
+        Member => true
+        Index(_, ix, _) => not is_range(ix)
+        Name(n, _) =>
+            key := self.lookup(n) else return true
+            self.borrowed.contains(key)
+        If | Match => self.place_tail(e, true)
         Method(recv, name, _, _) =>
             if name != "get" and name != "first" and name != "last"
                 return false
