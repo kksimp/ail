@@ -51,8 +51,8 @@ grep -q 'failed .*NotFound false' "$t/o" || { red "#2865"; cat "$t/o"; }
 # Native programs with a golden, and the one that must be refused.
 for f in $(echo "$files" | grep -E '^tests/native/run/[^/]*\.ail$') tests/native/run/atomic_optional.ail tests/native/run/mutex_with.ail; do
     g="tests/native/golden/$(basename "${f%.ail}").out"
-    ./ail run "$f" >"$t/o" 2>"$t/e"; s=$?
-    cmp -s "$t/o" "$g" && [ $s = 0 ] || { red "$f (exit $s)"; diff "$g" "$t/o" | head -20; tail -40 "$t/e"; }
+    ./ail run "$f" >"$t/o" 2>"$t/e"; s=$?; w=0; [ -f "${g%.out}.status" ] && w=$(cat "${g%.out}.status")
+    cmp -s "$t/o" "$g" && [ $s = "$w" ] || { red "$f (exit $s)"; diff "$g" "$t/o" | head -20; tail -40 "$t/e"; }
 done
 ./ail build tests/native/method_clash.ail -o "$t/clash" >"$t/o" 2>&1
 grep ': error\[native\.' "$t/o" >"$t/e"

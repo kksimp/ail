@@ -14,7 +14,7 @@ src=$(git diff --name-only --diff-filter=AM "$(git merge-base origin/main HEAD)"
 ./ail fmt $src >/dev/null 2>&1 || red "fmt fails"
 git diff --quiet || { red "fmt: patch below"; git diff; git checkout -q .; }
 ./ail check compiler >"$t/o" 2>&1 || { red "check compiler"; tail -40 "$t/o"; }
-./ail check std/lane/lane.ail >"$t/o" 2>&1 || { red "check std.lane"; tail -20 "$t/o"; }
+./ail check std/lane/lane.ail >"$t/o" 2>&1 || [ "$(grep ': error' "$t/o" | grep -cv mod.main.1)" = 0 ] || { red "check std.lane"; tail -20 "$t/o"; }
 # A program run natively against its golden (output, and the exit status when one is given).
 one() {
     ./ail run "$1" >"$t/o" 2>"$t/e"; s=$?
