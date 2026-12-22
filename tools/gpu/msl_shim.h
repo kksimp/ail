@@ -45,14 +45,25 @@ using std::exp;
 using std::fabs;
 using std::fma;
 using std::max;
+using std::min;
 namespace mem_flags { enum { mem_none, mem_threadgroup }; }
 
 static std::barrier<> *tgbar;
-static std::barrier<> *sgbar[4];
+static std::barrier<> *sgbar[8];
 static float xa[4][64], xb[4][64];
 thread_local int my_sg, my_lane;
 static void threadgroup_barrier(int) { tgbar->arrive_and_wait(); }
 [[maybe_unused]] static void simdgroup_barrier(int) { sgbar[my_sg]->arrive_and_wait(); }
+static float lanes[8][32];
+[[maybe_unused]] static float simd_sum(float v) {
+    lanes[my_sg][my_lane] = v;
+    sgbar[my_sg]->arrive_and_wait();
+    float s = 0.0f;
+    for (float l : lanes[my_sg]) s += l;
+    sgbar[my_sg]->arrive_and_wait();
+    return s;
+}
+[[maybe_unused]] static float dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 static int coord_m() { int l = my_lane, q = l / 4; return (q & 4) + (l / 2) % 4; }
 static int coord_n() { int l = my_lane, q = l / 4; return (q & 2) * 2 + (l % 2) * 2; }
 
@@ -92,14 +103,15 @@ template <class A, class B> static void simdgroup_multiply_accumulate(SgMat<floa
     d.e = float2(r[0], r[1]);
 }
 
-// Runs `groups` threadgroups of 128 threads of `f(tg, tid, sg, lane)`.
-template <class F> [[maybe_unused]] static void run_groups(int groups, F f) {
+// Runs `groups` threadgroups of `nt` threads (256 at most) of `f(tg, tid, sg, lane)`.
+template <class F> [[maybe_unused]] static void run_groups(int groups, F f, int nt = 128) {
     for (int tg = 0; tg < groups; tg++) {
-        std::barrier<> tb(128), s0(32), s1(32), s2(32), s3(32);
+        std::barrier<> tb(nt), s0(32), s1(32), s2(32), s3(32), s4(32), s5(32), s6(32), s7(32);
         tgbar = &tb;
-        sgbar[0] = &s0; sgbar[1] = &s1; sgbar[2] = &s2; sgbar[3] = &s3;
+        std::barrier<> *all[8] = {&s0, &s1, &s2, &s3, &s4, &s5, &s6, &s7};
+        for (int s = 0; s < 8; s++) sgbar[s] = all[s];
         std::vector<std::thread> th;
-        for (int tid = 0; tid < 128; tid++)
+        for (int tid = 0; tid < nt; tid++)
             th.emplace_back([&, tid] {
                 my_sg = tid / 32;
                 my_lane = tid % 32;

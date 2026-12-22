@@ -102,6 +102,65 @@ kernel void dense_gemm(
 #endif
 }
 
+// dense_gemm's product for one token, in the stream form of gemvs.h (ADR 1459): the weights are read once and memory sets the pace,
+// so there are no tiles. A threadgroup is 8 SIMD groups that share 2 rows; a lane reads 8 numbers of each at a step, a SIMD group
+// every eighth run of 256. Always in f32. Buffers and constants as dense_gemm.
+kernel void dense_gemv(
+    device const ushort *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant int &rows [[buffer(4)]],
+    constant int &cols [[buffer(5)]],
+    constant int &ntok [[buffer(6)]],
+    constant int &wat [[buffer(7)]],
+    constant int &hasb [[buffer(8)]],
+    constant int &ostride [[buffer(9)]],
+    constant int &obase [[buffer(10)]],
+    constant int &add [[buffer(11)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[16];
+    int r0 = int(tg) * 2;
+    // the last threadgroup of an odd number of rows makes its row twice
+    int r1 = min(r0 + 1, rows - 1);
+    device const ushort *w0 = w + long(wat) + long(r0) * long(cols);
+    device const ushort *w1 = w + long(wat) + long(r1) * long(cols);
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    for (int c = (int(sg) * 32 + int(lane)) * 8; c < cols; c += 2048) {
+        float4 a0 = dn_w(w0 + c, cols - c);
+        float4 a1 = float4(0.0f);
+        float4 b0 = dn_w(w1 + c, cols - c);
+        float4 b1 = float4(0.0f);
+        float4 u0 = dn_x(x + c, cols - c);
+        float4 u1 = float4(0.0f);
+        if (c + 4 < cols) {
+            a1 = dn_w(w0 + c + 4, cols - c - 4);
+            b1 = dn_w(w1 + c + 4, cols - c - 4);
+            u1 = dn_x(x + c + 4, cols - c - 4);
+        }
+        s0 += dot(a0, u0) + dot(a1, u1);
+        s1 += dot(b0, u0) + dot(b1, u1);
+    }
+    s0 = simd_sum(s0);
+    s1 = simd_sum(s1);
+    if (lane == 0) {
+        red[sg * 2] = s0;
+        red[sg * 2 + 1] = s1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < 2) {
+        int r = r0 + int(lane);
+        float s = 0.0f;
+        for (int g = 0; g < 8; g++) s += red[g * 2 + int(lane)];
+        if (r < rows && ntok > 0) {
+            DN_PUT(0, r, s);
+        }
+    }
+}
+
 // out[i] = gelu(x[i]), the erf form; `out` may be `x`.
 kernel void dense_gelu(
     device const float *x [[buffer(0)]],

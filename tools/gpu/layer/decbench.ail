@@ -1,8 +1,8 @@
 ## What one token of a speech model's decoder costs on the GPU (kksimp/ail#2784), Metal only: 4 layers of width 1280 with 20
 ## heads, a self attention over the tokens so far, a cross attention over 1500 positions, an MLP of 5120, and logits over 51866
-## tokens from f16 weights (316 MB read a token). Times `std.gpu.dense`'s product, whose tiles are for many tokens, against a
-## matrix by one vector in the stream form of ADR 1459 with f16 weights, over a sweep of its shapes, then the whole step with each.
-## The weights are made up and each run reads fresh ones, so memory's speed counts. `ail run tools/gpu/layer/decbench.ail`
+## tokens from f16 weights (316 MB read a token), with `std.gpu.dense`'s product for one token (`dense_gemv`) and beside it the
+## product of 2 tokens, whose tiles are for many. The weights are made up and each run reads fresh ones, so memory's speed counts.
+## `ail run tools/gpu/layer/decbench.ail`
 use std.gpu
 use std.gpu.decode
 use std.gpu.dense
@@ -19,98 +19,14 @@ LAYERS := 4
 ## The 16-bit numbers of a layer: six W x W, then W to H and back.
 LN := 6 * W * W + 2 * W * H
 
-## `gemv16`: rows by one vector, `G_N4` times 4 numbers a load, `G_RPS` rows a SIMD group, `G_NSG` SIMD groups a threadgroup, `G_KS`
-## of them sharing rows. `cols` is a multiple of `4 * G_N4`. `fill` makes the weights.
-GEMV := """
+## Makes the weights.
+FILL := """
     #include <metal_stdlib>
     using namespace metal;
     kernel void fill(device ushort *w [[buffer(0)]], constant int &n [[buffer(1)]], uint i [[thread_position_in_grid]]) \{
         if (int(i) < n) w[i] = as_type<ushort>(half(float(int((i * 37u + i / 11u) % 201u) - 100) / 4000.0f));
     }
-    kernel void gemv16(
-        device const half *w0 [[buffer(0)]],
-        device const float4 *x [[buffer(1)]],
-        device const float *bias [[buffer(2)]],
-        device float *out [[buffer(3)]],
-        constant int &rows [[buffer(4)]],
-        constant int &cols [[buffer(5)]],
-        constant int &wat [[buffer(6)]],
-        constant int &hasb [[buffer(7)]],
-        constant int &add [[buffer(8)]],
-        uint tg [[threadgroup_position_in_grid]],
-        uint sg [[simdgroup_index_in_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) \{
-        int set = int(sg) / G_KS;
-        int ks = int(sg) % G_KS;
-        int row0 = (int(tg) * (G_NSG / G_KS) + set) * G_RPS;
-        float part[G_RPS];
-        for (int r = 0; r < G_RPS; r++) part[r] = 0.0f;
-        if (row0 < rows) \{
-            device const half *rp[G_RPS];
-            for (int r = 0; r < G_RPS; r++) rp[r] = w0 + long(wat) + long(min(row0 + r, rows - 1)) * long(cols);
-            for (int c = (ks * 32 + int(lane)) * 4 * G_N4; c < cols; c += 128 * G_KS * G_N4) \{
-                half4 v[G_RPS][G_N4];
-                for (int r = 0; r < G_RPS; r++)
-                    for (int k = 0; k < G_N4; k++) v[r][k] = half4(*(device const packed_half4 *)(rp[r] + c + 4 * k));
-                for (int k = 0; k < G_N4; k++) \{
-                    float4 u = x[c / 4 + k];
-                    for (int r = 0; r < G_RPS; r++) part[r] += dot(float4(v[r][k]), u);
-                }
-            }
-        }
-        for (int r = 0; r < G_RPS; r++) part[r] = simd_sum(part[r]);
-    #if G_KS > 1
-        threadgroup float red[G_NSG][G_RPS];
-        if (lane == 0)
-            for (int r = 0; r < G_RPS; r++) red[sg][r] = part[r];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (ks == 0 && lane == 0)
-            for (int r = 0; r < G_RPS; r++) \{
-                part[r] = 0.0f;
-                for (int k = 0; k < G_KS; k++) part[r] += red[set * G_KS + k][r];
-            }
-    #endif
-        if (ks == 0 && lane == 0)
-            for (int r = 0; r < G_RPS; r++)
-                if (row0 + r < rows) \{
-                    float s = part[r] + (hasb != 0 ? bias[row0 + r] : 0.0f);
-                    out[row0 + r] = add != 0 ? out[row0 + r] + s : s;
-                }
-    }
     """
-
-## A shape of `gemv16`: loads of 4 numbers, rows a SIMD group, SIMD groups a threadgroup, and how many of those share rows.
-struct Form
-    n4 int
-    rps int
-    nsg int
-    ks int
-    p gpu.Pipeline
-
-fn form(dev gpu.Device, n4 int, rps int, nsg int, ks int) Form ! gpu.GpuError
-    head := "#define G_N4 {n4}\n#define G_RPS {rps}\n#define G_NSG {nsg}\n#define G_KS {ks}\n"
-    Form(n4: n4, rps: rps, nsg: nsg, ks: ks, p: dev.pipeline("{head}{GEMV}", "gemv16")?)
-
-fn Form.job(
-    self,
-    w gpu.Buffer,
-    x gpu.Buffer,
-    b gpu.Buffer,
-    out gpu.Buffer,
-    rows int,
-    cols int,
-    wat int,
-    biased bool,
-    add bool,
-) gpu.Job
-    per := self.rps * self.nsg / self.ks
-    gpu.Job(
-        p: self.p,
-        bufs: [w, x, b, out],
-        consts: [rows, cols, wat, if biased then 1 else 0, if add then 1 else 0],
-        n: (rows + per - 1) / per * 32 * self.nsg,
-        tg: 32 * self.nsg,
-    )
 
 ## The best of `reps` runs of `jobs`, in milliseconds, after one run to warm up.
 fn best(dev gpu.Device, jobs List[gpu.Job], reps int) float ! gpu.GpuError
@@ -164,24 +80,6 @@ fn attend(
         gpu.Job(p: ps[1], bufs: [s.part, s.a, posb], consts: [], n: NH * HD / 4, tg: HD / 4),
     ]
 
-## One product of a step: `f`'s form where there is one, else `std.gpu.dense`'s.
-fn product(
-    f List[Form],
-    d dense.Product,
-    s Bufs,
-    from gpu.Buffer,
-    to gpu.Buffer,
-    rows int,
-    cols int,
-    at int,
-    biased bool,
-    add bool,
-) gpu.Job
-    if f.len() > 0
-        return f[0].job(s.w, from, s.b, to, rows, cols, at, biased, add)
-    sh := dense.Shape(rows: rows, cols: cols, ntok: 1, wat: at, biased: biased, add: add)
-    d.job(s.w, from, s.b, to, sh)
-
 fn main() ! gpu.GpuError
     dev := gpu.open()?
     print("device {dev.name()}")
@@ -190,73 +88,33 @@ fn main() ! gpu.GpuError
         return
     total := LAYERS * LN + V * W
     w := dev.buffer(2 * total)?
-    fill := form(dev, 1, 1, 1, 1)?
-    fp := dev.pipeline(
-        "#define G_N4 1\n#define G_RPS 1\n#define G_NSG 1\n#define G_KS 1\n{GEMV}",
-        "fill",
-    )?
+    fp := dev.pipeline(FILL, "fill")?
     dev.run_all([gpu.Job(p: fp, bufs: [w], consts: [total], n: total)])?
-    x := dev.buffer(4 * H)?
-    x.write_f32([((i * 7) % 13 - 6).to_float() / 8.0 for i in 0..H])
+    x := dev.buffer(8 * H)?
+    x.write_f32([((i * 7) % 13 - 6).to_float() / 8.0 for i in 0..2 * H])
     b := dev.buffer(4 * H)?
     b.write_f32([0.0 for _ in 0..H])
-    out := dev.buffer(4 * V)?
+    out := dev.buffer(8 * V)?
     d := dense.open(dev, dense.Kind())?
-    # each class of product: its dense time, then the sweep; a run goes over as many matrices as the weights hold, 24 at most
-    mut pick := List[Form]()
+    # each class of product; a run goes over as many matrices as the weights hold, 24 at most
     for c in [[W, W], [H, W], [W, H], [V, W]]
         rows := c[0]
         cols := c[1]
         copies := (total / (rows * cols)).min(24)
         gb := (2 * copies * rows * cols).to_float() / 1.0e9
-        one := [
-            d.job(w, x, b, out, dense.Shape(
-                rows: rows,
-                cols: cols,
-                ntok: 1,
-                wat: i * rows * cols,
-                biased: false,
-            ))
-            for i in 0..copies
-        ]
-        t := best(dev, one, 5)?
-        print("{rows} x {cols}: dense {t / copies.to_float():.3} ms, {gb * 1000.0 / t:.1} GB/s")
-        want := out.read_f32(rows)
-        mut top := 1.0e30
-        mut keep := fill
-        for f in [
-            [1, 1, 8, 1],
-            [1, 2, 8, 1],
-            [1, 4, 4, 1],
-            [1, 4, 8, 1],
-            [1, 4, 8, 2],
-            [2, 1, 8, 1],
-            [2, 2, 8, 1],
-            [2, 2, 8, 2],
-            [2, 4, 4, 1],
-            [2, 4, 4, 4],
-            [2, 4, 8, 1],
-            [2, 2, 8, 8],
-            [2, 1, 8, 8],
-            [1, 8, 4, 1],
-        ]
-            g := form(dev, f[0], f[1], f[2], f[3])?
+        for n in [1, 2]
             js := [
-                g.job(w, x, b, out, rows, cols, i * rows * cols, false, false)
+                d.job(w, x, b, out, dense.Shape(
+                    rows: rows,
+                    cols: cols,
+                    ntok: n,
+                    wat: i * rows * cols,
+                    biased: false,
+                ))
                 for i in 0..copies
             ]
-            ms := best(dev, js, 5)?
-            got := out.read_f32(rows)
-            mut err := 0.0
-            mut big := 1.0e-9
-            for r in 0..rows
-                err = err.max((got[r] - want[r]).abs())
-                big = big.max(want[r].abs())
-            print("  {f}: {ms / copies.to_float():.3} ms, {gb * 1000.0 / ms:.1} GB/s, off by {err / big:.7}")
-            if ms < top
-                top = ms
-                keep = g
-        pick.push(keep)
+            t := best(dev, js, 5)?
+            print("{rows} x {cols}, {n} tokens: {t / copies.to_float():.3} ms, {gb * 1000.0 / t:.1} GB/s")
     k := dit.open(dev)?
     s := Bufs(
         w: w,
@@ -292,65 +150,47 @@ fn main() ! gpu.GpuError
             print("attention, {nsg} SIMD groups, {u} rows a load: over 200 positions {sm:.3} ms, over 1500 {cm:.3} ms")
     ps := quant.attn_dec_pipelines(dev, HD, 1, 4, 4, NC, 16, false)?
     n0 := 200
-    for fast in [false, true]
-        # a product of class `c` from number `at` of the weights
-        prod := |c int, from gpu.Buffer, to gpu.Buffer, rows int, cols int, at int, add bool| product(
-            if fast then [pick[c]] else [],
-            d,
-            s,
-            from,
-            to,
-            rows,
-            cols,
-            at,
-            true,
-            add,
-        )
-        norm := k.ln_mod(s.x, b, s.y, W, 0.00001, 0, W, 1, [])
-        store := |to gpu.Buffer| gpu.Job(
-            p: k.half_p,
-            bufs: [s.kv, to],
-            consts: [W, 0, W, W],
-            n: W,
-            offs: [0, 2 * W * (n0 - 1)],
-        )
-        mut js := List[gpu.Job]()
-        for l in 0..LAYERS
-            at := l * LN
-            sq := W * W
-            js.push(norm)
-            js.push(prod(0, s.y, s.q, W, W, at, false))
-            js.push(prod(0, s.y, s.kv, W, W, at + sq, false))
-            js.push(store(s.kc[l]))
-            js.push(prod(0, s.y, s.kv, W, W, at + 2 * sq, false))
-            js.push(store(s.vc[l]))
-            js.extend(attend(ps, 4, s, s.kc[l], s.vc[l], s.pos))
-            js.push(prod(0, s.a, s.x, W, W, at + 3 * sq, true))
-            js.push(norm)
-            js.push(prod(0, s.y, s.q, W, W, at + 4 * sq, false))
-            js.extend(attend(ps, 4, s, s.xk[l], s.xv[l], s.xpos))
-            js.push(prod(0, s.a, s.x, W, W, at + 5 * sq, true))
-            js.push(norm)
-            js.push(prod(1, s.y, s.h, H, W, at + 6 * sq, false))
-            js.push(prod(2, s.h, s.x, W, H, at + 6 * sq + W * H, true))
+    # one token's product from number `at` of the weights
+    prod := |from gpu.Buffer, to gpu.Buffer, rows int, cols int, at int, add bool| d.job(
+        w,
+        from,
+        b,
+        to,
+        dense.Shape(rows: rows, cols: cols, ntok: 1, wat: at, add: add),
+    )
+    norm := k.ln_mod(s.x, b, s.y, W, 0.00001, 0, W, 1, [])
+    store := |to gpu.Buffer| gpu.Job(
+        p: k.half_p,
+        bufs: [s.kv, to],
+        consts: [W, 0, W, W],
+        n: W,
+        offs: [0, 2 * W * (n0 - 1)],
+    )
+    mut js := List[gpu.Job]()
+    for l in 0..LAYERS
+        at := l * LN
+        sq := W * W
         js.push(norm)
-        body := best(dev, js, 20)?
-        js.push(product(
-            if fast then [pick[3]] else [],
-            d,
-            s,
-            s.y,
-            out,
-            V,
-            W,
-            LAYERS * LN,
-            false,
-            false,
-        ))
-        whole := best(dev, js, 20)?
-        name := if fast then "one-vector products" else "dense products"
-        print("a token, {name}: {whole:.2} ms, {body:.2} of it before the logits (no GELU, {js.len()} jobs)")
-        assert(out.read_f32(1)[0].abs() < 1.0e30, "the numbers stay finite")
+        js.push(prod(s.y, s.q, W, W, at, false))
+        js.push(prod(s.y, s.kv, W, W, at + sq, false))
+        js.push(store(s.kc[l]))
+        js.push(prod(s.y, s.kv, W, W, at + 2 * sq, false))
+        js.push(store(s.vc[l]))
+        js.extend(attend(ps, 4, s, s.kc[l], s.vc[l], s.pos))
+        js.push(prod(s.a, s.x, W, W, at + 3 * sq, true))
+        js.push(norm)
+        js.push(prod(s.y, s.q, W, W, at + 4 * sq, false))
+        js.extend(attend(ps, 4, s, s.xk[l], s.xv[l], s.xpos))
+        js.push(prod(s.a, s.x, W, W, at + 5 * sq, true))
+        js.push(norm)
+        js.push(prod(s.y, s.h, H, W, at + 6 * sq, false))
+        js.push(prod(s.h, s.x, W, H, at + 6 * sq + W * H, true))
+    js.push(norm)
+    body := best(dev, js, 20)?
+    js.push(prod(s.y, out, V, W, LAYERS * LN, false))
+    whole := best(dev, js, 20)?
+    print("a token: {whole:.2} ms, {body:.2} of it before the logits (no GELU, {js.len()} jobs)")
+    assert(out.read_f32(1)[0].abs() < 1.0e30, "the numbers stay finite")
     t0 := time.mono_ns()
     mut top := 0.0
     for _ in 0..20

@@ -10,7 +10,7 @@ trap 'rm -rf "$out"' EXIT
 # the Metal-only lines and address spaces out; threadgroup memory as static arrays shared by the group's threads
 python3 -I tools/gpu/gen_dense_msl.py --text | sed -e '/^#include/d' -e '/^using namespace metal;/d' -e '/_Pragma/s/_Pragma.*//' -e 's/<thread /</g' \
     -e 's/^    threadgroup float \([a-z]*\)\[/    static float \1[/' > "$out/dense.cpp.h"
-[ "$(grep -c '^    static float' "$out/dense.cpp.h")" = 3 ]
+[ "$(grep -c '^    static float' "$out/dense.cpp.h")" = 4 ]
 for kind in "0 0 0" "0 0 1" "1 0 0" "1 0 1" "0 1 0" "1 1 1"; do
     read -r bf16 half gelu <<<"$kind"
     for tile in "32 64 2" "8 128 1"; do
