@@ -20,7 +20,8 @@ Lossless; `std.audio` read none of them. `std.audio.opus` decodes packets but no
 - Vorbis packets and ALAC packets are independent (but for Vorbis's overlap), so runs of 32 decode on every core.
 - An Opus packet the decoder refuses (a mode change with no redundant frame) is tried once with a new
   decoder, then is silence, so the sound after it stays in time.
-- `decode_flac` returns an error for a negative predictor shift, which trapped.
+- `decode_flac` returns an error for a damaged frame (predictor shift, partitions, subframe width, sample
+  range, channel assignment), which could trap.
 
 ## Sources (ADR 0510)
 
@@ -42,7 +43,7 @@ Largest difference a sample against FFmpeg 6.1 on 20 s of made-up music (chords,
 
 - FFmpeg drops 128 samples at the end of some short or joined Vorbis files; this keeps what the pages say.
 - Speed, 200 s of 44.1 kHz stereo, cloud x86-64 with 4 cores: Vorbis 0.74 s, Opus at 128 kb/s 3.7 s (one core).
-- 1,300 damaged files (cut, changed bytes, missing bytes): an error or the rest of the sound, no trap once the FLAC shift was fixed.
+- 1,300 damaged files (cut, changed bytes, missing bytes): an error or the rest of the sound, no trap once `decode_flac` had those checks.
 - Tests: `tests/cases/std_audio_ogg`, files in `tests/data/ogg`, `aiff` and `alac`.
 
 ## Rejected alternatives

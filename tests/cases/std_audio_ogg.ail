@@ -5,6 +5,7 @@ use std.audio
 use std.audio.aiff
 use std.audio.alac
 use std.audio.ogg
+use std.audio.vorbis
 
 ## The format, the peak and three samples as 16-bit values.
 fn show(name str, c audio.Clip)
@@ -28,6 +29,16 @@ fn main() !
         show(name, aiff.decode(data("aiff/{name}.aiff"))?)
     for name in ["lossless16", "lossless24"]
         show(name, alac.decode_m4a(data("alac/{name}.m4a"))?)
+    # the parts: an AIFF's chunks, and a Vorbis stream's packets decoded without the page's trimming
+    f := data("aiff/s24be.aiff")
+    h := aiff.head(f)?
+    print("{aiff.is_aiff(f)} {aiff.is_aiff(b"RIFF")} {[c.0 for c in aiff.chunks(f)]} {h.coding} {h.bits} {h.frames} {h.start}")
+    v := ogg.streams(data("ogg/vorbis.ogg"))?[0]
+    st := vorbis.setup(v.data, v.packets[0], v.packets[2])?
+    p := v.packets[3..]
+    print("{v.codec} {p.len()} packets, blocks {st.short} {st.long}, first {st.block(v.data, p[0].0, p[0].1)}")
+    print(vorbis.decode(st, v.data, p).len() / st.channels)
+    print(ogg.comment_list(b"\x01\x00\x00\x00v\x01\x00\x00\x00\x03\x00\x00\x00a=b", 0, 16))
     # cut files give an error or what is there
     for name in ["ogg/vorbis.ogg", "ogg/opus.opus", "ogg/flac.oga"]
         b := data(name)
