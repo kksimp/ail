@@ -1,0 +1,237 @@
+## One whole forward pass of a music diffusion transformer's 24 layers on Metal (kksimp/ail#2901, #2902), the job list of
+## Ail-LLM's `adit_gforward` with made-up weights: only time counts. 2048 wide, ffn 6144, 375 tokens, 114 encoder tokens, 16
+## query heads over 8 key heads of 128; every other layer's self-attention has a window of 128. One `run_all`.
+##   before  `gemm_k_pipeline` products; `dit.attn` for the windowed layers, `attn_flash_mx` for the rest
+##   after   the MLX-shaped Q8_0 product (`64 64 32 hmma nopf q8`); `attn_flash_mx` with `win` everywhere
+## then `after` without its products, without its attention, and the norm, gate and SwiGLU kernels alone. The CPU's part
+## of a step (the timestep embedding, proj_in, the final norm, proj_out) is not here.
+## Run from the repository root: `./ail run tools/gpu/layer/ditstep.ail [REPS]`.
+use std.gpu
+use std.gpu.quant
+use std.gpu.dit
+use std.env
+use std.time
+
+fn floats(dev gpu.Device, n int) gpu.Buffer ! gpu.GpuError
+    b := dev.buffer(4 * n)?
+    b.write_f32([((i * 7) % 23).to_float() / 23.0 - 0.5 for i in 0..n])
+    b
+
+## Q8_0 blocks (a half scale of 2^-10, then 32 bytes) of `rows` x `cols`.
+fn q8(rows int, cols int) bytes
+    mut xs := List[u8]()
+    mut s := 12345
+    for _b in 0..128
+        xs.extend([0x00.to_u8(), 0x14.to_u8()])
+        for _i in 0..32
+            s = (s * 1103515245 + 12345) % 2147483648
+            xs.push((s / 65536 % 255).to_u8())
+    mut b := bytes.from_list(xs)
+    n := rows * cols / 32 * 34
+    while b.len() < n
+        b = b.concat(b)
+    b[0..n]
+
+fn fbits(x float) int
+    mut l := List[u8]()
+    l.push_f32_le(x)
+    bytes.from_list(l).i32_le(0)
+
+## A matrix on the device.
+struct Mat
+    w gpu.Buffer
+    rows int
+    cols int
+
+## What the products and the flash attention of every layer share.
+struct Ctx
+    mats List[Mat]
+    old gpu.Pipeline
+    new gpu.Pipeline
+    g quant.GemmX
+    zero gpu.Buffer
+    qf gpu.Buffer
+    att gpu.Buffer
+    zeros gpu.Buffer
+
+## The product of matrix `i` by the 375 tokens of `x`.
+fn prod(c Ctx, after bool, i int, x gpu.Buffer, out gpu.Buffer, os int, ob int) gpu.Job
+    m := c.mats[i]
+    if after
+        quant.gemm_x_job_q8(c.new, c.g, m.w, x, c.zero, out, m.rows, m.cols, 375, false, os, ob, [])
+    else
+        quant.gemm_k_job(c.old, m.w, x, c.zero, out, m.rows, m.cols, 375, false, 32, os, ob, [])
+
+## The flash attention of the 375 tokens' 16 query heads over `nk` positions, with a window of `w` where `f` takes one.
+fn flash(c Ctx, p gpu.Pipeline, f quant.FlashMx, k gpu.Buffer, v gpu.Buffer, nk int, w int) gpu.Job
+    scale := 1.0 / 128.0.sqrt()
+    mut consts := [nk - 1, 375, 8, 2, fbits(scale), 16 * 128, 1, nk]
+    if f.win
+        consts.push(w)
+    gpu.Job(
+        p: p,
+        bufs: [c.qf, k, v, c.att, c.zeros],
+        consts: consts,
+        n: quant.attn_flash_mx_tgs(f, 375, 8, 2, 1) * 32 * f.nsg,
+        tg: 32 * f.nsg,
+    )
+
+fn main() ! gpu.GpuError
+    args := env.args()
+    reps := if args.len() > 0 then (args[0].to_int() else 10) else 10
+    dev := gpu.open() else
+        print("no GPU")
+        return
+    if not dev.msl() or dev.spirv()
+        print("Metal only")
+        return
+    print("dit step: {dev.name()}")
+    s := 375
+    ne := 114
+    nl := 24
+    dim := 2048
+    ffn := 6144
+    hd := 128
+    half := hd / 2
+    nh := 16
+    nkv := 8
+    rep := nh / nkv
+    kw := nkv * hd
+    qw := (nh + 2 * nkv) * hd
+    win := 128
+    eps := 0.000001
+    scale := 1.0 / hd.to_float().sqrt()
+
+    # q k v o cq co gate up down, each layer its own
+    shapes := [
+        [2048, 2048],
+        [1024, 2048],
+        [1024, 2048],
+        [2048, 2048],
+        [2048, 2048],
+        [2048, 2048],
+        [6144, 2048],
+        [6144, 2048],
+        [2048, 6144],
+    ]
+    mats := [Mat(w: dev.upload(q8(sh[0], sh[1]))?, rows: sh[0], cols: sh[1]) for sh in shapes]
+    zero := floats(dev, 6144)?
+    h := floats(dev, s * dim)?
+    n := floats(dev, s * dim)?
+    qkv := floats(dev, s * qw)?
+    qf := floats(dev, s * nh * hd)?
+    kf := floats(dev, s * kw)?
+    kh := dev.buffer(2 * s * kw)?
+    vh := dev.buffer(2 * s * kw)?
+    ckf := floats(dev, ne * kw)?
+    cvf := floats(dev, ne * kw)?
+    ckh := dev.buffer(2 * ne * kw)?
+    cvh := dev.buffer(2 * ne * kw)?
+    att := floats(dev, s * nh * hd)?
+    y := floats(dev, s * dim)?
+    gu := floats(dev, s * 2 * ffn)?
+    f := floats(dev, s * ffn)?
+    md := floats(dev, nl * 6 * dim)?
+    norm := floats(dev, dim)?
+    cs := floats(dev, s * half)?
+    sn := floats(dev, s * half)?
+    ones := dev.buffer(4 * s * dim)?
+    ones.write_f32([1.0 for _i in 0..s * dim])
+    zeros := dev.buffer(4 * s * half.max(dim))?
+    zeros.write_f32([0.0 for _i in 0..s * half.max(dim)])
+
+    dk := dit.open(dev)?
+    dev.run_all([dk.half(ckf, ckh, kw, 0, kw, ne), dk.half(cvf, cvh, kw, 0, kw, ne)])?
+    fm := quant.flash_mx_knob(1)
+    mut fw := quant.flash_mx_knob(1)
+    fw.win = true
+    fp := quant.attn_flash_mx_pipeline(dev, hd, fm)?
+    fwp := quant.attn_flash_mx_pipeline(dev, hd, fw)?
+    old := quant.gemm_k_pipeline(dev, 8, 32, false)?
+    g := quant.gemm_x_parse("64 64 32 hmma nopf q8")
+    new := quant.gemm_x_pipeline(dev, g)?
+
+    c := Ctx(mats: mats, old: old, new: new, g: g, zero: zero, qf: qf, att: att, zeros: zeros)
+    for name, after, products, attention, rest in [
+        ("before", false, true, true, true),
+        ("after", true, true, true, true),
+        ("after, no products", true, false, true, true),
+        ("after, no attention", true, true, false, true),
+        ("norms, gates and SwiGLU alone", true, false, false, true),
+    ]
+        mut js := List[gpu.Job]()
+        for li in 0..nl
+            mo := li * 6 * dim
+            sliding := li % 2 == 1
+            js.push(dk.rms_mod(h, norm, md, n, dim, eps, mo + dim, mo, s, []))
+            if products
+                js.extend([
+                    prod(c, after, 0, n, qkv, qw, 0),
+                    prod(c, after, 1, n, qkv, qw, nh * hd),
+                    prod(c, after, 2, n, qkv, qw, nh * hd + kw),
+                ])
+            js.push(dk.norm_rope_h(qkv, norm, cs, sn, qf, qw, 0, nh, hd, eps, 0, s, []))
+            js.push(dk.norm_rope_h(qkv, norm, cs, sn, kf, qw, nh * hd, nkv, hd, eps, 0, s, []))
+            if after or not sliding
+                js.push(dk.half(kf, kh, kw, 0, kw, s))
+                js.push(dk.half(qkv, vh, qw, nh * hd + kw, kw, s))
+            if attention
+                if after
+                    js.push(flash(c, fwp, fw, kh, vh, s, if sliding then win else 0))
+                elif sliding
+                    js.push(dk.attn(
+                        qf,
+                        kf,
+                        qkv,
+                        att,
+                        s,
+                        s,
+                        nkv,
+                        rep,
+                        hd,
+                        scale,
+                        win,
+                        nh * hd,
+                        0,
+                        kw,
+                        0,
+                        qw,
+                        nh * hd + kw,
+                    ))
+                else
+                    js.push(flash(c, fp, fm, kh, vh, s, 0))
+            if products
+                js.push(prod(c, after, 3, att, y, dim, 0))
+            js.push(dk.add_gated(h, y, md, dim, mo + 2 * dim, s, []))
+            js.push(dk.rms_mod(h, norm, zeros, n, dim, eps, 0, 0, s, []))
+            if products
+                js.push(prod(c, after, 4, n, qkv, nh * hd, 0))
+            js.push(dk.norm_rope_h(qkv, norm, ones, zeros, qf, nh * hd, 0, nh, hd, eps, 0, s, []))
+            if attention
+                js.push(flash(
+                    c,
+                    if after then fwp else fp,
+                    if after then fw else fm,
+                    ckh,
+                    cvh,
+                    ne,
+                    0,
+                ))
+            if products
+                js.push(prod(c, after, 5, att, y, dim, 0))
+            js.push(dk.add_gated(h, y, ones, dim, 0, s, []))
+            js.push(dk.rms_mod(h, norm, md, n, dim, eps, mo + 4 * dim, mo + 3 * dim, s, []))
+            if products
+                js.extend([
+                    prod(c, after, 6, n, gu, 2 * ffn, 0),
+                    prod(c, after, 7, n, gu, 2 * ffn, ffn),
+                ])
+            js.push(dk.swiglu(gu, f, 2 * ffn, 0, ffn, ffn, 0, s))
+            if products
+                js.push(prod(c, after, 8, f, y, dim, 0))
+            js.push(dk.add_gated(h, y, md, dim, mo + 5 * dim, s, []))
+        dev.run_all(js)?
+        t0 := time.mono_ns()
+        for _r in 0..reps
+            dev.run_all(js)?
+        print("{name}: {(time.mono_ns() - t0).to_float() / 1000000.0 / reps.to_float():.1} ms a step, {js.len()} jobs")
