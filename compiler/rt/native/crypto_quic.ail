@@ -2,10 +2,10 @@
 ## under the Runtime Exception (see LICENSE).
 ##
 ## The packet protection pieces of QUIC (RFC 9001 section 5) in `std.crypto`
-## (std.crypto.12-14, ADR 1504), over the TLS primitives: an AEAD with the
+## (std.crypto.12-15, ADR 1504, ADR 1672), over the TLS primitives: an AEAD with the
 ## caller's nonce (`aead_seal`, `aead_open`), the header protection mask
 ## (`hp_mask`) and HKDF with the TLS 1.3 label (`hkdf_extract`,
-## `hkdf_expand_label`). A suite is named as TLS 1.3 names it; a hash is
+## `hkdf_expand_label`); `aead_key` expands an AES key once for many calls. A suite is named as TLS 1.3 names it; a hash is
 ## "sha256" or "sha384". A wrong name or length is the program's mistake and
 ## traps with the rule.
 
@@ -44,21 +44,61 @@ fn cq_need(rule str, name str, what str, b str, n int)
     if cq_len(b) != n
         cq_trap(rule, "`{name}` needs a {n}-byte {what}, not {cq_len(b)} bytes")
 
+## The length of an AES key that `aead_key` made: the schedule of tls_aes.ail, then a word
+## that holds the suite's number.
+CQ_READY := AK_SIZE + 8
+
+## std.crypto.15: `crypto.aead_key(suite, key)`, the key as `aead_seal`, `aead_open` and
+## `hp_mask` take it with the AES key schedule and the GHASH key done. ChaCha20 has no key
+## schedule, so its prepared key is the key.
+fn crypto_aead_key(suite str, key str) str
+    k := cq_suite(suite, "std.crypto.15")
+    cq_need("std.crypto.15", "aead_key", "key", key, cq_key_len(k))
+    if k == 3
+        return crypto_bytes_of(cq_data(key), 32)
+    # Zeroed: a program can read the result, and the schedule leaves gaps.
+    ak := alloc(CQ_READY, KIND_BYTES)
+    aes_setup(ak, cq_data(key), cq_key_len(k))
+    store64(ak + AK_SIZE, k)
+    crypto_bytes_of(ak, CQ_READY)
+
+## The address of what suite `k`'s cipher needs for `key`, a plain key or one `aead_key`
+## prepared: the AES key schedule, or ChaCha20's 32 key bytes. `name` is the function called,
+## with the rule `rule`. A prepared key is a value the program could have built or read from
+## a file, so what the cipher trusts in it (the round count, and that this CPU has the AES
+## instructions) is checked on every call.
+fn cq_schedule(k int, key str, rule str, name str) int
+    if k != 3 and cq_len(key) == CQ_READY
+        ak := cq_data(key)
+        hw := load64(ak + AK_HWF)
+        if load64(ak + AK_SIZE) != k
+            or load64(ak + AK_NR) != cq_key_len(k) / 4 + 6
+            or hw != 0 and (hw != 1 or not aes_hw_on())
+            cq_trap(
+                "std.crypto.15",
+                "`{name}` needs a key that `crypto.aead_key` made in this run for the same suite",
+            )
+        return ak
+    cq_need(rule, name, "key", key, cq_key_len(k))
+    if k == 3
+        return cq_data(key)
+    ak := alloc_raw(AK_SIZE, KIND_BYTES)
+    aes_setup(ak, cq_data(key), cq_key_len(k))
+    ak
+
 ## std.crypto.12: `crypto.aead_seal(suite, key, nonce, plain, aad)`, the
 ## ciphertext and the 16-byte tag; nothing else is added.
 fn crypto_aead_seal(suite str, key str, nonce str, plain str, aad str) str
     k := cq_suite(suite, "std.crypto.12")
-    cq_need("std.crypto.12", "aead_seal", "key", key, cq_key_len(k))
+    ak := cq_schedule(k, key, "std.crypto.12", "aead_seal")
     cq_need("std.crypto.12", "aead_seal", "nonce", nonce, 12)
     n := cq_len(plain)
     if n > 68719476704
         cq_trap("std.crypto.12", "`aead_seal` takes at most 68719476704 bytes of plaintext")
     out := alloc_raw(n + 32, KIND_BYTES)
     if k == 3
-        chacha_seal(cq_data(key), cq_data(nonce), cq_data(aad), cq_len(aad), cq_data(plain), n, out)
+        chacha_seal(ak, cq_data(nonce), cq_data(aad), cq_len(aad), cq_data(plain), n, out)
     else
-        ak := alloc_raw(AK_SIZE, KIND_BYTES)
-        aes_setup(ak, cq_data(key), cq_key_len(k))
         aes_gcm_seal(ak, cq_data(nonce), cq_data(aad), cq_len(aad), cq_data(plain), n, out)
     crypto_bytes_of(out, n + 16)
 
@@ -67,7 +107,7 @@ fn crypto_aead_seal(suite str, key str, nonce str, plain str, aad str) str
 ## does not match.
 fn crypto_aead_open(suite str, key str, nonce str, sealed str, aad str) str
     k := cq_suite(suite, "std.crypto.12")
-    cq_need("std.crypto.12", "aead_open", "key", key, cq_key_len(k))
+    ak := cq_schedule(k, key, "std.crypto.12", "aead_open")
     cq_need("std.crypto.12", "aead_open", "nonce", nonce, 12)
     total := cq_len(sealed)
     if total < 16
@@ -76,7 +116,7 @@ fn crypto_aead_open(suite str, key str, nonce str, sealed str, aad str) str
     mut r := 0
     if k == 3
         r = chacha_open(
-            cq_data(key),
+            ak,
             cq_data(nonce),
             cq_data(aad),
             cq_len(aad),
@@ -85,8 +125,6 @@ fn crypto_aead_open(suite str, key str, nonce str, sealed str, aad str) str
             out,
         )
     else
-        ak := alloc_raw(AK_SIZE, KIND_BYTES)
-        aes_setup(ak, cq_data(key), cq_key_len(k))
         r = aes_gcm_open(ak, cq_data(nonce), cq_data(aad), cq_len(aad), cq_data(sealed), total, out)
     if r != 0
         return str_at(0)
@@ -99,17 +137,15 @@ fn crypto_aead_open(suite str, key str, nonce str, sealed str, aad str) str
 ## of its other twelve.
 fn crypto_hp_mask(suite str, key str, sample str) str
     k := cq_suite(suite, "std.crypto.13")
-    cq_need("std.crypto.13", "hp_mask", "key", key, cq_key_len(k))
+    ak := cq_schedule(k, key, "std.crypto.13", "hp_mask")
     cq_need("std.crypto.13", "hp_mask", "sample", sample, 16)
     s := cq_data(sample)
     out := alloc_raw(64, KIND_BYTES)
     if k == 3
         st := alloc_raw(128, KIND_BYTES)
         x := alloc_raw(128, KIND_BYTES)
-        chacha_block(cq_data(key), tls_le32(s), s + 4, out, st, x)
+        chacha_block(ak, tls_le32(s), s + 4, out, st, x)
     else
-        ak := alloc_raw(AK_SIZE, KIND_BYTES)
-        aes_setup(ak, cq_data(key), cq_key_len(k))
         sc := alloc_raw(AS_SIZE + 288, KIND_BYTES)
         aes_blocks(ak, s, 16, out, sc)
     crypto_bytes_of(out, 5)
