@@ -50,6 +50,11 @@ fn place_ref(t Ty) bool
         Ref(_) => true
         _ => false
 
+fn place_float(t Ty) bool
+    match t
+        Float => true
+        _ => false
+
 ## The type of the object, without the `ref` around it.
 fn place_type(t Ty) Ty
     match t
@@ -124,6 +129,9 @@ fn mark_places(
             elif i.op == "call" or i.op == "icall" or i.op == "prim"
                 loose = loose or i.op == "icall"
                 for a in i.operands()
+                    # A float is no address: `f32_round(xs[i])` reaches no list.
+                    if place_float(f.vals[a])
+                        continue
                     if alias_is_list(f.vals[a])
                         written.push(a)
                         loose = loose or not i.name.starts_with("rt.") and holds_lists(f.vals[a])
