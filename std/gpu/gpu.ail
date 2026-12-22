@@ -68,6 +68,10 @@ struct LibCache
     cu_seen List[List[int]] = []
     ## CUDA (std.gpu.58): the event a graph's stream waits on, recorded on the legacy stream after the copies (0 none yet).
     cu_ev int = 0
+    ## CUDA (std.gpu.58): the staging state of the device's copies (`cu_put`), shared by its buffers, and the number of
+    ## pipelines made, so a graph is never replayed for a new kernel at a released one's address.
+    cu_pin int = 0
+    cu_made int = 0
     ## Vulkan (std.gpu.59): the shape of the last run of translated kernels (`vk_shape`) and the command buffer recorded
     ## for it, kept and submitted again (0 for none).
     vk_sig List[int] = []
@@ -101,6 +105,8 @@ pub struct Buffer
     ## Vulkan only (std.gpu.61): the buffer's device address, asked of the driver once when it was made (0 where the
     ## device has no buffer device addresses).
     va int = 0
+    ## CUDA only (std.gpu.58): the staging state of the device's copies (`cu_put`); 0 for mapped host memory.
+    pin int = 0
 
 ## A compiled kernel (std.gpu.4).
 pub struct Pipeline
@@ -115,7 +121,8 @@ pub struct Pipeline
     dev int = 0
     ## CUDA only (std.gpu.58): the context; `lib` is the module and `func` the kernel.
     cu int = 0
-    ## Vulkan only (std.gpu.61): a kernel translated from MSL, whose state block holds its pipeline of each threadgroup width.
+    ## Vulkan (std.gpu.61): a kernel translated from MSL, whose state block holds its pipeline of each threadgroup width.
+    ## CUDA: 0 for a kernel with by-value parameters, else the flags of one that reads an argument block (`cu_flags`).
     msl int = 0
 
 ## True for a pipeline of the Vulkan host (std.gpu.22).
@@ -127,12 +134,12 @@ pub fn Pipeline.spirv(self) bool
     self.dev != 0 or self.cu != 0
 
 ## Copies `n` bytes from the host address `src` into the buffer at byte `at`: a host copy, or on a CUDA buffer in device
-## memory one `cuMemcpyHtoD` (std.gpu.58).
+## memory a copy through its device's page-locked staging memory (`cu_put`, std.gpu.58).
 fn Buffer.copy_from(self, at int, src int, n int)
     if self.cu != 0 and self.base == 0
         unsafe
             cuCtxSetCurrent(self.cu)
-            r := cuMemcpyHtoD_v2(self.obj + at, src, n).to_int()
+            r := cu_put(self.pin, self.obj + at, src, n)
             assert(r == 0, "std.gpu.58: a copy to the device failed (CUresult {r})")
         return
     unsafe
@@ -686,6 +693,7 @@ pub fn Device.wait_prepared(self, p Prepared, opts int) ! GpuError
             unsafe
                 cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
                 cu_check(cuCtxSynchronize(), "the kernels")?
+                cu_stage_done(self.libs.cu_pin)
         return
     if self.vk != 0
         return
@@ -3304,7 +3312,7 @@ pub fn Device.coop_matrix(self) bool
 ## A pipeline of the SPIR-V `code` over `nbufs` buffers, `nconsts` constants and `local` threads a group, on Vulkan or CUDA.
 fn Device.spv_pipeline(self, code List[int], nbufs int, nconsts int, local int) Pipeline ! GpuError
     if self.cu != 0
-        return self.cu_pipeline(code, nbufs, nconsts, local)
+        return self.cu_own_pipeline(code, nbufs, nconsts, local)
     self.vk_pipeline_local(code, nbufs, nconsts, local)
 
 ## A test kernel of the arithmetic (std.gpu.22): `out[i] = op(a[i], b[i])` for the operation number in the first constant (0 add,
@@ -4840,7 +4848,7 @@ fn Device.vk_drop_cb(self)
 ## `replay_slots() - 1`), and `sig`'s is taken from there if it has one. True when the run is to be replayed or recorded;
 ## false for a shape not seen yet, which is remembered.
 fn Device.vk_pick_cb(self, sig List[int]) bool
-    slots := replay_slots()
+    slots := replay_slots(1)
     if slots == 1
         self.vk_drop_cb()
         self.libs.vk_sig = sig
@@ -5175,6 +5183,7 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuMemAlloc_v2(out int, size int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuMemFree_v2(p int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuMemsetD8_v2(p int, v int, n int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuMemcpyHtoD_v2(dst int, src int, n int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuMemcpyHtoDAsync_v2(dst int, src int, n int, stream int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuMemcpyDtoH_v2(dst int, src int, n int) i32
 
 extern c "libcuda.so.1|nvcuda.dll" fn cuModuleLoadDataEx(
@@ -5216,14 +5225,91 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuLaunchKernel(
     extra int,
 ) i32
 
-## The first `n` bytes of a CUDA buffer in device memory: one `cuMemcpyDtoH` into a new `bytes`.
+## The page-locked host memory the copies of a CUDA device go through (std.gpu.58, ADR 1661).
+CU_STAGE_BYTES := 16777216
+## The largest part of a copy started at once: the device moves one part while the host fills the next.
+CU_STAGE_PART := 4194304
+
+## A device's staging state: three words, the address of `CU_STAGE_BYTES` of page-locked memory, the bytes of it that
+## copies still in flight may read, and its size (0 not made yet, -1 none: the copies are then the driver's own).
+fn cu_stage_new() int
+    unsafe
+        st := vk_rec(3)
+        if (env.get("AIL_CUDA_STAGE") else "") == "0"
+            st.offset(2).write(-1)
+        addr_int(st)
+
+## The size of the staging memory of state `pin`, made at the first copy; at most 0 where there is none.
+fn cu_stage(pin int) int
+    if pin == 0
+        return 0
+    unsafe
+        st := vk_words(pin)
+        if st.offset(2).read() == 0
+            cell := vk_rec(1)
+            made := cuMemHostAlloc(addr_int(cell), CU_STAGE_BYTES, 0).to_int() == 0
+            st.write(cell.read())
+            st.offset(2).write(if made then CU_STAGE_BYTES else -1)
+            mem.free(cell)
+        st.offset(2).read()
+
+## The device finished every copy started before: the staging memory is free again.
+fn cu_stage_done(pin int)
+    if pin != 0
+        unsafe
+            vk_words(pin).offset(1).write(0)
+
+## Copies `n` bytes at the host address `src` to the device address `dst`, 0 or the `CUresult` of the failure: into the
+## staging memory, and from there by `cuMemcpyHtoDAsync` on the legacy stream, so the call returns once the bytes are
+## staged, `src` may change, and kernels launched later see them (std.gpu.7). A `cuMemcpyHtoD` of pageable memory waits
+## for the device first, which kept it idle between the runs of a program that uploads as it goes (kksimp/ail#2881).
+## When the staging memory is full it waits for the device. One task at a time copies on a device.
+fn cu_put(pin int, dst int, src int, n int) int
+    cap := cu_stage(pin)
+    unsafe
+        if cap <= 0
+            return cuMemcpyHtoD_v2(dst, src, n).to_int()
+        st := vk_words(pin)
+        mut done := 0
+        while done < n
+            if st.offset(1).read() >= cap
+                w := cuCtxSynchronize().to_int()
+                if w != 0
+                    return w
+                st.offset(1).write(0)
+            used := st.offset(1).read()
+            k := (n - done).min(cap - used).min(CU_STAGE_PART)
+            at := st.read() + used
+            vk_copy(at, src + done, k)
+            r := cuMemcpyHtoDAsync_v2(dst + done, at, k, 0).to_int()
+            if r != 0
+                return r
+            st.offset(1).write(used + (k + 63) / 64 * 64)
+            done += k
+    0
+
+## The first `n` bytes of a CUDA buffer in device memory, after the work before: `cuMemcpyDtoH` into the staging memory,
+## a part at a time, and from there into a new `bytes`.
 fn cu_read(b Buffer, n int) bytes
     if n <= 0
         return bytes.from_list(List[u8]())
-    out := bytes.from_list([0.to_u8() for _ in 0..n])
+    out := bytes.zeros(n)
     unsafe
         cuCtxSetCurrent(b.cu)
-        r := cuMemcpyDtoH_v2(gpu_vec_addr(out), b.obj, n).to_int()
+        cap := cu_stage(b.pin)
+        mut r := 0
+        if cap <= 0
+            r = cuMemcpyDtoH_v2(gpu_vec_addr(out), b.obj, n).to_int()
+        else
+            r = cuCtxSynchronize().to_int()
+            cu_stage_done(b.pin)
+            stage := vk_words(b.pin).read()
+            mut done := 0
+            while done < n and r == 0
+                k := (n - done).min(cap)
+                r = cuMemcpyDtoH_v2(stage, b.obj + done, k).to_int()
+                vk_copy(gpu_vec_addr(out) + done, stage, k)
+                done += k
         assert(r == 0, "std.gpu.58: a copy from the device failed (CUresult {r})")
     out
 
@@ -5296,7 +5382,7 @@ fn cu_open() Device ! GpuError
             vk: 0,
             cu: ctx,
             cc: 10 * major + minor,
-            libs: ref LibCache(srcs: [], libs: []),
+            libs: ref LibCache(srcs: [], libs: [], cu_pin: cu_stage_new()),
         )
 
 ## A buffer of device memory, zeroed: kernels read it at the card's own bandwidth, and the program's reads and writes are
@@ -5312,7 +5398,15 @@ fn Device.cu_buffer(self, size int) Buffer ! GpuError
             dptr := cell.read()
             mem.free(cell)
             cu_check(cuMemsetD8_v2(dptr, 0, words * 8), "cuMemsetD8")?
-            return Buffer(obj: dptr, base: 0, size: size, vmem: 0, dev: 0, cu: self.cu)
+            return Buffer(
+                obj: dptr,
+                base: 0,
+                size: size,
+                vmem: 0,
+                dev: 0,
+                cu: self.cu,
+                pin: self.libs.cu_pin,
+            )
         cu_check(
             cuMemHostAlloc(addr_int(cell), words * 8, CU_HOST_MAPPED),
             "cuMemHostAlloc of {size} bytes",
@@ -5327,9 +5421,50 @@ fn Device.cu_buffer(self, size int) Buffer ! GpuError
         mem.free(cell)
         Buffer(obj: dptr, base: base, size: size, vmem: 0, dev: 0, cu: self.cu)
 
-## The PTX translation of the SPIR-V `code` (std.gpu.58), loaded by the driver.
-fn Device.cu_pipeline(self, code List[int], nbufs int, nconsts int, local int) Pipeline ! GpuError
-    text := ptx.from_spirv_for(code, self.cc) else e
+## The flags of a CUDA kernel that reads an argument block (`Pipeline.msl`): 1 its threads work in groups, 2 in SIMD groups
+## (std.gpu.61), 4 always set, 8 the kernel's own threadgroup width in place of the job's.
+CU_BLOCK_KERNEL := 4
+CU_OWN_WIDTH := 8
+## The flags' room below the pipeline's number.
+CU_FLAGS := 16
+
+## A pipeline of a SPIR-V kernel of `std.gpu` on CUDA (std.gpu.58): it reads its argument block as the kernels translated
+## from MSL do, so its jobs replay as one graph too (ADR 1661). `AIL_CUDA_BLOCK=0` passes its arguments by value.
+fn Device.cu_own_pipeline(self, code List[int], nbufs int, nconsts int, local int) Pipeline ! GpuError
+    if (env.get("AIL_CUDA_BLOCK") else "") == "0"
+        return self.cu_pipeline(code, nbufs, nconsts, local, false)
+    mut p := self.cu_pipeline(code, nbufs, nconsts, local, true)?
+    p.msl = self.cu_flags(CU_OWN_WIDTH)
+    p
+
+## The `Pipeline.msl` of a new kernel with an argument block: `flags`, and above them a number no other pipeline of the
+## device has.
+fn Device.cu_flags(self, flags int) int
+    self.libs.cu_made += 1
+    self.libs.cu_made * CU_FLAGS + CU_BLOCK_KERNEL + flags
+
+## The threads of a group of `j`, a job of a kernel with an argument block.
+fn cu_width(j Job) int
+    if j.p.msl.bit_and(CU_OWN_WIDTH) != 0
+        return j.p.width
+    if j.tg > 0 then j.tg else 64
+
+fn cu_text(code List[int], cc int, block bool) str ! ptx.PtxError
+    if block
+        return ptx.from_spirv_block(code, cc)
+    ptx.from_spirv_for(code, cc)
+
+## The PTX translation of the SPIR-V `code` (std.gpu.58), loaded by the driver; with `block` the kernel's parameter is its
+## argument block (`ptx.from_spirv_block`).
+fn Device.cu_pipeline(
+    self,
+    code List[int],
+    nbufs int,
+    nconsts int,
+    local int,
+    block bool,
+) Pipeline ! GpuError
+    text := cu_text(code, self.cc, block) else e
         return GpuError(why: "{e}")
     unsafe
         cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
@@ -5405,7 +5540,7 @@ pub fn cuda_ptx(kind str) str ! GpuError
         spv_sftest(false)
     else
         return GpuError(why: "std.gpu.58: no kernel `{kind}`")
-    ptx.from_spirv(code) else e
+    ptx.from_spirv_block(code, 0) else e
         return GpuError(why: "{e}")
 
 ## A CUDA event recorded on the default stream now (timing only).
@@ -5461,16 +5596,16 @@ fn cu_launch_msl(j Job, width int, blk int, stream int) i32
 fn cu_shape(live List[Job], arena int) List[int]
     mut sig := [arena]
     for j in live
-        sig.push(j.p.func)
+        sig.push(j.p.msl)
         sig.push(j.n)
-        sig.push(j.tg)
+        sig.push(cu_width(j))
         sig.push(msl.args_bytes(j.bufs.len(), j.consts.len()))
     sig
 
 ## Runs `live` as a CUDA graph when this run has the shape of the last one (std.gpu.58): the kernels launched once on a
 ## stream under capture become one graph, and each later run of that shape is one `cuGraphLaunch` after its argument
 ## blocks were copied, in place of a launch a job (about 300 a decode token, each tens of microseconds of CPU on
-## Windows, which left the device idle: kksimp/ail#2166). False when the run is not replayed: a job outside std.gpu.61,
+## Windows, which left the device idle: kksimp/ail#2166). False when the run is not replayed: a job with by-value arguments,
 ## a new shape (remembered for the next run), `AIL_CUDA_GRAPH=0`, or a capture the driver refused (graphs are then off
 ## for the device).
 fn Device.cu_replay(self, live List[Job], arena int, wait bool) bool ! GpuError
@@ -5502,8 +5637,7 @@ fn Device.cu_replay(self, live List[Job], arena int, wait bool) bool ! GpuError
             mut at := 0
             mut ok := true
             for j in live
-                width := if j.tg > 0 then j.tg else 64
-                if cu_launch_msl(j, width, arena + at, stream).to_int() != 0
+                if cu_launch_msl(j, cu_width(j), arena + at, stream).to_int() != 0
                     ok = false
                 at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
             cell.write(0)
@@ -5523,7 +5657,8 @@ fn Device.cu_replay(self, live List[Job], arena int, wait bool) bool ! GpuError
                 return false
             self.libs.cu_graph = graph
             self.libs.cu_exec = cell.read()
-        if (env.get("AIL_GPU_CU_ORDER") else "") != "0"
+        ordered := (env.get("AIL_GPU_CU_ORDER") else "") != "0"
+        if ordered
             # The argument blocks (and any buffer written by a copy) went to the device by `cuMemcpyHtoD` on the legacy
             # stream, which returns once a pageable source is staged, before the copy lands; the graph's stream is
             # non-blocking, so nothing orders it after that copy. Without this wait a graph could read the argument
@@ -5540,6 +5675,9 @@ fn Device.cu_replay(self, live List[Job], arena int, wait bool) bool ! GpuError
         cu_check(cuGraphLaunch(self.libs.cu_exec, stream), "cuGraphLaunch")?
         if wait
             cu_check(cuStreamSynchronize(stream), "the kernels")?
+            if ordered
+                # the graph waited for the copies made before it
+                cu_stage_done(self.libs.cu_pin)
     true
 
 ## Frees the graph of the last run's shape, if any (std.gpu.58).
@@ -5552,13 +5690,17 @@ fn Device.cu_drop_graph(self)
             cuGraphDestroy(self.libs.cu_graph)
             self.libs.cu_graph = 0
 
+## The graphs a CUDA device keeps by default (ADR 1661): a mixture-of-experts layer runs as many jobs as experts are
+## picked, so its shapes take turns.
+CU_REPLAY_SLOTS := 32
+
 ## The shapes of runs a device keeps replayable on CUDA and Vulkan (std.gpu.58, std.gpu.59): with 1 a run of a new shape
 ## drops the last shape's graph or command buffer, so a decode step and a draft check or a short prompt in turn never
 ## replay (each then launches its jobs one by one); with more, the last `n` shapes run twice are kept, least recently run
-## dropped first. `AIL_GPU_REPLAY_SLOTS=N` sets it (1 to 16), 1 by default until the multi-slot CUDA path is fixed (an illegal address with 4 slots on an RTX 3070).
-fn replay_slots() int
-    n := (env.get("AIL_GPU_REPLAY_SLOTS") else "").to_int() else 1
-    n.max(1).min(16)
+## dropped first. `AIL_GPU_REPLAY_SLOTS=N` sets it (1 to 64), `most` where it is not set.
+fn replay_slots(most int) int
+    n := (env.get("AIL_GPU_REPLAY_SLOTS") else "").to_int() else most
+    n.max(1).min(64)
 
 ## Whether a run of a shape not seen yet is captured (CUDA) or recorded to keep (Vulkan) at once, rather than at its second
 ## run (std.gpu.58, std.gpu.59): `AIL_GPU_REPLAY_FIRST=1`, for a one-off pass (a prompt's batch) on a host whose launches
@@ -5571,7 +5713,7 @@ fn replay_first() bool
 ## taken from there if it has one. True when the run is to be replayed or captured: a kept shape, or one run once before;
 ## false for a shape not seen yet, which is remembered.
 fn Device.cu_pick_graph(self, sig List[int]) bool
-    slots := replay_slots()
+    slots := replay_slots(CU_REPLAY_SLOTS)
     if slots == 1
         self.cu_drop_graph()
         self.libs.cu_sig = sig
@@ -5627,10 +5769,10 @@ fn Device.cu_drop_graphs(self)
 
 ## Runs the jobs in order on the default stream and waits once.
 ## A pipeline of a kernel translated from MSL (std.gpu.61) on CUDA: its SPIR-V translated again, to PTX (std.gpu.58). The
-## block's threads are the job's, and SIMD groups are warps. `msl` holds 4 plus the kernel's flags (1 grouped, 2 SIMD).
+## block's threads are the job's, and SIMD groups are warps.
 fn Device.cu_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
-    mut p := self.cu_pipeline(k.words, k.nbufs, k.nconsts, 64)?
-    p.msl = 4 + (if k.grouped then 1 else 0) + (if k.simd then 2 else 0)
+    mut p := self.cu_pipeline(k.words, k.nbufs, k.nconsts, 64, false)?
+    p.msl = self.cu_flags((if k.grouped then 1 else 0) + (if k.simd then 2 else 0))
     p
 
 ## The device memory for `bytes` of argument blocks (std.gpu.61): one block a device, kept and grown to a power of two, with
@@ -5707,9 +5849,9 @@ fn Device.cu_run_with(self, jobs List[Job], wait bool) ! GpuError
                 if j.p.msl != 0
                     cu_msl_args(host + at, j)
                     at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
-            r := cuMemcpyHtoD_v2(arena, host, arena_bytes)
+            r := cu_put(self.libs.cu_pin, arena, host, arena_bytes)
             if r != 0
-                return GpuError(why: "std.gpu.58: cuMemcpyHtoD_v2 failed (CUresult {r})")
+                return GpuError(why: "std.gpu.58: copying the argument blocks failed (CUresult {r})")
         if timing == 0 and self.cu_replay(live, arena, wait)?
             return
         if timing > 0
@@ -5719,7 +5861,7 @@ fn Device.cu_run_with(self, jobs List[Job], wait bool) ! GpuError
             if timing > 1 and evs.len() > 0
                 evs.push(cu_event())
             if j.p.msl != 0
-                width := if j.tg > 0 then j.tg else 64
+                width := cu_width(j)
                 if j.p.msl.bit_and(1) != 0 and j.n % width != 0
                     return GpuError(why: "std.gpu.61: a kernel with barriers or SIMD-group operations runs {j.n} threads, not whole threadgroups of {width}")
                 if j.p.msl.bit_and(2) != 0 and width % 32 != 0
@@ -5763,6 +5905,7 @@ fn Device.cu_run_with(self, jobs List[Job], wait bool) ! GpuError
         if not wait and timing == 0
             return
         cu_check(cuCtxSynchronize(), "the kernels")?
+        cu_stage_done(self.libs.cu_pin)
         if timing > 0
             t2 := time.mono_ns()
             all := cu_event_ms(evs[0], evs[evs.len() - 1])

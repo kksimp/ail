@@ -38,6 +38,11 @@ fn main() ! gpu.GpuError
             text.contains(".entry ail_kernel(") and text.contains(".reqntid"),
             "{kind}: no PTX entry",
         )
+        # its one parameter is the argument block (ADR 1661)
+        assert(
+            text.contains(".param .u64 blk") and not text.contains(".param .u64 b0"),
+            "{kind}: not an argument block",
+        )
     _ := gpu.cuda_ptx("nope") else e
         assert(e.why.starts_with("std.gpu.58"), "an unknown kernel: {e.why}")
         ""
@@ -93,4 +98,29 @@ fn main() ! gpu.GpuError
     mut want := List[int]()
     want.block_u4i8(w, x, rb, g, 1, rows)
     assert(ob.read_sums(n) == want, "u4i8 sums differ on CUDA")
+    # std.gpu.58: runs of shapes taken in turn, each first launched, then captured and replayed, with new inputs and rows
+    # written between the runs by staged copies: the CPU's sums every time.
+    ob2 := dev.buffer(rows * (rb / g) * 4)?
+    for r in 0..24
+        nx := bytes.from_list([((i * 53 + 7 * r) % 256).to_u8() for i in 0..2 * rb])
+        xi := nx.block_i8(2 * rb)
+        xb.put_range(0, xi, 0, xi.len())
+        mut jobs := [
+            gpu.u4i8_job(p, wb, xb, ob, rb, g, 0, 2 + r % 3, 1),
+            gpu.u4i8_job(p, wb, xb, ob2, rb, g, 1, 3, 1),
+        ]
+        if r % 2 == 1
+            jobs.push(gpu.u4i8_job(p, wb, xb, ob2, rb, g, 1, 5, 1))
+        dev.run_all(jobs)?
+        mut a := List[int]()
+        a.block_u4i8(w, xi, rb, g, 0, 2 + r % 3)
+        assert(ob.read_sums(a.len()) == a, "run {r}: the first job's sums differ")
+        mut c := List[int]()
+        c.block_u4i8(w, xi, rb, g, 1, if r % 2 == 0 then 3 else 5)
+        assert(ob2.read_sums(c.len()) == c, "run {r}: the last job's sums differ")
+    # a copy larger than the staging memory, written and read back whole
+    big := bytes.from_list([((i * 31 + i / 4096) % 251).to_u8() for i in 0..20000003])
+    bb := dev.upload(big)?
+    assert(bb.take(big.len()) == big, "a 20 MB copy round trip")
+    bb.release()
     print("gpu cuda ok")
