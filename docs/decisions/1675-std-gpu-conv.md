@@ -25,8 +25,8 @@ makes each conv one product whose keys are overlapping windows of the input.
    residual unit needs no jobs of its own for them.
 4. Threadgroups of 256 threads make tiles of 128 keys by 128 heads, 64 sums a thread; convs of at most 16 heads take
    256 by 16, since a last conv to 2 channels would leave most of a wide tile idle. `AIL_GPU_CONV_TILE=64` keeps the
-   first kernel's 64 by 64 tiles for comparison: they load 16 shared numbers for every 16 sums a step where the wide
-   tile loads 16 for 64.
+   first kernel's 64 by 64 tiles for comparison: a thread there reads 8 shared numbers a step for 16 sums, in
+   the wide tile 16 for 64.
 5. Sums are `f32` fused multiply-adds in the order of the numbers, the same in every tile. There is no promise of the
    CPU's bits: the tests hold the result within `1e-3` of convs computed in AIL.
 6. The kernel is MSL, compiled by Metal and translated by `std.gpu.msl` for Vulkan and CUDA.
