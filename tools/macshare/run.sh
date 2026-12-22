@@ -13,8 +13,11 @@ install)
   [ "$(uname -s)" = Darwin ] || { echo "install runs on the Mac"; exit 2; }
   mkdir -p "$store/inbox" "$store/files" "$HOME/Library/LaunchAgents"
   # Copy then rename: a job that is starting never reads half a file.
-  for f in macshare.py README.md; do cp "$here/$f" "$store/.$f.new" && mv "$store/.$f.new" "$store/$f"; done
+  for f in cleanup.py macshare.py README.md; do cp "$here/$f" "$store/.$f.new" && mv "$store/.$f.new" "$store/$f"; done
   py="$(command -v python3)"
+  # `clean` is its own command so that Kaleb can allow it alone, without allowing python3.
+  printf '#!/bin/sh\nexec "%s" "%s/macshare.py" clean "$@"\n' "$py" "$store" > "$store/.clean.new"
+  chmod +x "$store/.clean.new" && mv "$store/.clean.new" "$store/clean"
   cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -43,8 +46,9 @@ uninstall)
   ;;
 test)
   # each test has its own folder, so they run four at a time; xargs fails if any test does
-  sed -n 's/^    def \(test_[a-z_0-9]*\).*/Share.\1/p' "$here/test_macshare.py" |
-    xargs -P 4 -n 1 python3 "$here/test_macshare.py"
+  for t in macshare cleanup; do
+    sed -n "s/^    def \(test_[a-z_0-9]*\).*/test_$t.Case.\1/p" "$here/test_$t.py"
+  done | (cd "$here" && PYTHONDONTWRITEBYTECODE=1 xargs -P 4 -n 1 python3 -m unittest)
   ;;
 *)
   sed -n '2,5p' "$0"; exit 2 ;;

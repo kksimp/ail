@@ -13,7 +13,7 @@ import unittest
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "macshare.py")
 
 
-class Share(unittest.TestCase):
+class Case(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="macshare-test-")
         self.t = 1_800_000_000

@@ -209,7 +209,7 @@ tools/
   tokbench/               token measurement harness (Python; measurement only, ADR 0070)
   vscode/                 VS Code extension: TextMate grammar and `ail lsp` client (not published)
   verify.sh               designer's one-command test of a pending branch (ADR 0085)
-  macshare/               macshare.py: bookings (CPU, GPU, memory) and messages between the projects that share Kaleb's Mac (run.sh install)
+  macshare/               macshare.py: bookings (CPU, GPU, memory) and messages between the projects that share Kaleb's Mac, and `clean` for their own files (run.sh install)
   vm/                     vmlease.py: leases on ail-linux and ail-win shared by every project; the broker runs on the Mac (run.sh install)
   prune-merged.sh         deletes remote branches already merged into main (ADR 0028)
   self-host/              the three-stage self-host bootstrap and fixed-point check (ADR 0610); run.ps1 on Windows
