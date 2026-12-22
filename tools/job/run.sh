@@ -3,7 +3,7 @@
 # Builds this tree's CLI, checks format and the compiler, runs the attention and mm32 programs against their goldens;
 # with `time` it then times attend_full_f32 against attend_f32 at 1 and 12 threads. Last line: JOB GREEN or JOB RED (N).
 set -u
-code=ea8e0979cdc7d36eb3630d2e5877a28aacf9ef97
+code=ff48934d87302ccb7892f274ed0c5a330fbf9d12
 cd "$(git rev-parse --show-toplevel)"
 export AIL_FIX=0 AIL_CHECK_TESTS=0
 git diff --quiet || { echo "JOB RED (the tree has local changes)"; exit 1; }
