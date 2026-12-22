@@ -151,9 +151,15 @@ fn build_hosts(root str, os str)
         if os == "linux"
             # The script would install what is missing with sudo; that is the user's to start.
             needs := if kind == "app-host" then "gtk+-3.0" else "alsa"
-            has := proc.run("pkg-config", ["--exists", needs]) else proc.Output(status: 1, out: "", err: "")
+            has := proc.run("pkg-config", [
+                "--exists",
+                needs,
+            ]) else proc.Output(status: 1, out: "", err: "")
             if has.status != 0 or proc.which("gcc") == none
-                stop(2, "the {kind} needs gcc, pkg-config and the {needs} headers; run {dir}/run.sh once, which installs them (tool.package.1)")
+                stop(
+                    2,
+                    "the {kind} needs gcc, pkg-config and the {needs} headers; run {dir}/run.sh once, which installs them (tool.package.1)",
+                )
         must("building the {kind}", "bash", ["{dir}/run.sh"], "")
 
 fn write_text(p str, text str)
@@ -167,7 +173,7 @@ fn write_bytes(p str, data bytes)
         stop(1, "{err}")
 
 ## Removes `p` and everything below it; a symbolic link goes, what it names stays.
-fn remove_tree(p str) ! IoError
+fn remove_tree(p str) ! fs.IoError
     if not fs.exists(p)
         return
     link := fs.read_link(p) else ""
@@ -275,12 +281,20 @@ fn notarize(app str, profile str, work str)
     # A refused app is still status 0.
     if not r.out.contains("status: Accepted")
         io.eprint(r.text().trim())
-        stop(1, "Apple did not accept the app; `xcrun notarytool log ID --keychain-profile {profile}` says why")
+        stop(
+            1,
+            "Apple did not accept the app; `xcrun notarytool log ID --keychain-profile {profile}` says why",
+        )
     must("attaching Apple's ticket", "xcrun", ["stapler", "staple", app], "")
 
 ## Signs the programs with the certificate `thumb` of the user's own certificate store.
 fn sign_windows(a layout.App, dir str, thumb str)
-    for name in ["{a.name}.exe", "app/{a.package}.exe", "app/AILAppHost.exe", "app/ail-audio-host.exe"]
+    for name in [
+        "{a.name}.exe",
+        "app/{a.package}.exe",
+        "app/AILAppHost.exe",
+        "app/ail-audio-host.exe",
+    ]
         file := backslashed(path.join(dir, name)).replace("'", "''")
         script := "$c = Get-Item 'Cert:\\CurrentUser\\My\\{thumb}'; $s = Set-AuthenticodeSignature -LiteralPath '{file}' -Certificate $c -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'; if ($s.Status -ne 'Valid') \{ [Console]::Error.WriteLine($s.StatusMessage); exit 1 }"
         must("signing {name}", "powershell", ["-NoProfile", "-Command", script], "")
@@ -298,19 +312,35 @@ fn check_signing(o Options, os str)
     if o.notarize != "" and o.sign == ""
         stop(2, "`--notarize` needs `--sign` with a Developer ID identity (tool.package.6)")
     if o.sign != "" and os == "linux"
-        stop(2, "a Linux tarball carries no signature; sign the finished file with your own tool (tool.package.6)")
+        stop(
+            2,
+            "a Linux tarball carries no signature; sign the finished file with your own tool (tool.package.6)",
+        )
     if o.sign != "" and os == "windows" and not is_hex(o.sign)
-        stop(2, "on Windows `--sign` takes the 40-digit thumbprint of a certificate in your own store: `Get-ChildItem Cert:\\CurrentUser\\My -CodeSigningCert` lists them (tool.package.6)")
+        stop(
+            2,
+            "on Windows `--sign` takes the 40-digit thumbprint of a certificate in your own store: `Get-ChildItem Cert:\\CurrentUser\\My -CodeSigningCert` lists them (tool.package.6)",
+        )
 
 fn make_archive(name str, out str, top str, os str) str
     match os
         "macos" =>
             file := "{out}/{name}.zip"
-            must("packing", "ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", "{out}/{top}", file], "")
+            must(
+                "packing",
+                "ditto",
+                ["-c", "-k", "--sequesterRsrc", "--keepParent", "{out}/{top}", file],
+                "",
+            )
             file
         "windows" =>
             file := "{out}/{name}.zip"
-            must("packing", "{windows_dir()}\\System32\\tar.exe", ["-a", "-c", "-f", file, "-C", out, top], "")
+            must(
+                "packing",
+                "{windows_dir()}\\System32\\tar.exe",
+                ["-a", "-c", "-f", file, "-C", out, top],
+                "",
+            )
             file
         _ =>
             file := "{out}/{name}.tar.gz"
@@ -344,7 +374,10 @@ fn main()
         show(a, os, arch)
         return
     if os != here
-        stop(2, "a package for {os} is made on {os}: its window and sound programs are compiled there; `--dry-run` shows what it would hold (tool.package.1)")
+        stop(
+            2,
+            "a package for {os} is made on {os}: its window and sound programs are compiled there; `--dry-run` shows what it would hold (tool.package.1)",
+        )
     arch := arch_of(os)
     root := toolchain()
     dir := path.abs(o.dir).replace("\\", "/")
