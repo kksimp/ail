@@ -97,7 +97,8 @@ P_JOINED := 848
 # `AIL_POOL=step` (conc.par.22): how long a worker and the caller of a region look for the next
 # region before they sleep, in nanoseconds; 0 when unset. 856, not 840: ail#2613 takes 840 and 848.
 P_STEP := 856
-# Windows: the table of where the pool's threads run (`win_pin_table`, win_pin.ail), 0 for none.
+# Where the pool's threads run (`win_pin_table`, win_pin.ail; on Linux `lin_pin_table` at the first
+# `task.groups()`, 1 for none there), 0 for none or not yet.
 P_WPIN := 864
 # `task.hold(true)` (conc.par.30): 1 while the main thread holds the pool's workers, else 0; the word
 # the held workers watch (it changes when a held region starts and when the hold ends); the region
@@ -602,7 +603,12 @@ fn worker_main(idx int)
     # A look that saw a task keeps the worker counted in `P_SPIN` until it holds the lock:
     # a task queued meanwhile then wakes no sleeper for a task this worker is about to take.
     mut claim := false
+    # Linux binds a worker once a program asked for `task.groups()` (conc.par.31, lin_pin.ail).
+    mut pinned := target() > 1
     while true
+        if not pinned and atomic_load(p + P_WPIN) != 0
+            lin_pin_self(load64(p + P_WPIN), idx + 1)
+            pinned = true
         # Between tasks is a safe point: park if a collection wants the world.
         if atomic_load(global(GC_REQ)) != 0
             gc_park()

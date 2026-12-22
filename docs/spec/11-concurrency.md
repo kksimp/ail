@@ -1215,6 +1215,27 @@ fn main()
     print(out[63])   # 6237
 ```
 
+**conc.par.31** — *(experimental)* `task.groups()` describes where the default pool's threads run: the main
+thread first, then the workers in order (the blocks of a held region, `conc.par.30`), cut into runs whose
+threads are bound to cores of one class (`conc.par.26`) that share one last-level cache, as a list of counts that
+add up to `task.threads()`. A program sizes and orders its work by it, for example so that the token slabs of one
+group stay on one cache, or a slow class gets smaller slabs. It is `[task.threads()]` where the threads are not
+bound to cores (on macOS, with `AIL_POOL_PIN=0`, where every core is of one class on one cache, or with more
+threads than the binding has places), so a program never depends on it for its results (`conc.par.1`); only the
+time changes. On Windows the pool binds its threads from the start, in the order of `task.groups()`. On Linux it
+binds nothing until the first call from the main thread, which binds each thread to its own group's cores (one CPU
+of each at its level); a program that never calls it keeps the scheduler's placement. On Linux a program started
+after that call inherits the CPUs of the thread that starts it: from the main thread, its group's cores. *(ADR 1607)*
+
+```ail rules=conc.par.31
+fn main()
+    g := task.groups()
+    mut total := 0
+    for n in g
+        total += n
+    print(total == task.threads())   # true
+```
+
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).
 `task.set_threads(n)` sets the cap to `n`, clamped to 1 to 64, from the next

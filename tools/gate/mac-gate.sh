@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # The Mac gate in one command, printing only what failed (ADR 0842).
-#   tools/gate/mac-gate.sh [SUITE...]    from the repository root, on the branch under test
-#   tools/gate/mac-gate.sh --changed [BASE]  partial gate: only the suites tools/gate/changed-suites.sh names for the diff against
-#                                        BASE (default origin/main); FULL (the gate, seed or entry points, or an unlisted path) runs everything.
-#                                        The verdict says PARTIAL. Not for a seed, a tag or the release gate (ADR 0925).
+#   tools/gate/mac-gate.sh [SUITE...]    from the repository root, on the branch under test. With no SUITE: on macOS the
+#                                        final list (--final), on any other host every suite (--full) (ADR 1658).
+#   tools/gate/mac-gate.sh --full        every suite of tools/gate/suites.txt; on the Mac for a tag or a GitHub release.
 #   tools/gate/mac-gate.sh --final       the Mac's final gate (ADR 1577): only the suites of tools/gate/mac-final.txt (macOS
 #                                        and ARM64 programs); the full suites ran green on the same head on Linux and Windows.
+#   tools/gate/mac-gate.sh --changed [BASE]  partial gate: only the suites tools/gate/changed-suites.sh names for the diff against
+#                                        BASE (default origin/main). FULL (the gate's runner, seed or entry points, or an unlisted
+#                                        path) runs everything; on macOS it runs the final list, and a partial list leaves out the
+#                                        suites that are not in it (named in the output: they run on Linux and Windows).
+#                                        The verdict says PARTIAL. Not for a seed, a tag or the release gate (ADR 0925).
 #   tools/gate/mac-gate.sh --failed      only the suites that were red in the last run (their gate_*.rc files); for a
 #                                        fix that touches nothing but what those suites read. The release gate is a full run.
+#   tools/gate/mac-gate.sh --list ...    print the suites the other arguments select, one per line, and run nothing.
 # Native only (ADR 0865): runs gate.ail's suites, which build and run everything with
 # the native compiler, and prints one line per failing test plus the first 3 lines of
 # its message. The self-host stage T runs only on request (gate.ail selfhost). Silence means green:
@@ -19,6 +24,48 @@ cd "$(git rev-parse --show-toplevel)"
 # a host path that doesn't exist makes `app.run` fail at once instead.
 export AIL_APP_HOST="${AIL_APP_HOST:-/nonexistent/ail-app-host}"
 out="${TMPDIR:-/tmp}/ail-gate"; mkdir -p "$out"; fails=0
+host=${GATE_FAKE_OS:-$(uname -s)}
+# What to run: `$@` ends up as the suite names, and mode says which list they are (names, full, final, partial, failed).
+list=""; [ "${1:-}" = --list ] && { list=1; shift; }
+say() { if [ -n "$list" ]; then echo "$*" >&2; else echo "$*"; fi; } # --list keeps stdout to the suites
+mode=names; partial=""; final=""
+case "${1:-}" in
+  "") if [ "$host" = Darwin ]; then mode=final; else mode=full; fi ;;
+  --full | --final) mode=${1#--}; shift; [ $# -eq 0 ] || { say "RED --$mode takes no suite names"; exit 1; } ;;
+  --changed)
+    shift; b=origin/main; [ $# -gt 0 ] && { b=$1; shift; }
+    want=$(tools/gate/changed-suites.sh "$b")
+    if [ "$want" != FULL ]; then mode=partial
+    elif [ "$host" = Darwin ]; then say "changed paths need the FULL gate: on the Mac that is the final list, and the full suites must be green on Linux and Windows"; mode=final
+    else say "changed paths need the FULL gate"; mode=full; fi ;;
+  # The suites whose last run was red (a missing or non-zero .rc), read before the old logs are cleared.
+  --failed)
+    mode=failed; red=""
+    for rc in "$out"/gate_*.rc; do
+      [ -f "$rc" ] || continue
+      [ "$(cat "$rc")" = 0 ] && continue
+      n=${rc##*/gate_}; n=${n%.rc}; red="$red $(cat "$out/gate_$n.name" 2>/dev/null || echo "$n")"
+    done
+    [ -n "$red" ] || { say "no red suites in the last run (logs in $out)"; exit 0; }
+    set -- $red ;;
+  -*) say "RED unknown option $1 (see the top of tools/gate/mac-gate.sh)"; exit 1 ;;
+esac
+mac_list=$(grep -v '^#' tools/gate/mac-final.txt)
+for s in $mac_list; do grep -qx "$s" tools/gate/suites.txt || { say "RED mac-final.txt names $s, which suites.txt doesn't have"; exit 1; }; done
+case $mode in
+  full) set -- $(grep -v '^#' tools/gate/suites.txt) ;;
+  final) set -- $mac_list; final=1; say "FINAL gate: the Mac half (tools/gate/mac-final.txt)" ;;
+  partial)
+    partial=1; on=""; off=""
+    for s in $want; do
+      if [ "$host" != Darwin ] || [ "$s" = selfhost1 ] || grep -qx "$s" tools/gate/mac-final.txt; then on="$on $s"; else off="$off $s"; fi
+    done
+    [ -z "$off" ] || say "NOT ON THE MAC (run on Linux and Windows):$off"
+    [ -n "$on" ] || { say "GATE GREEN (PARTIAL: no changed path has a suite that needs the Mac; nothing ran)"; exit 0; }
+    say "PARTIAL gate:$on"; set -- $on ;;
+esac
+if [ -n "$list" ]; then printf '%s\n' "$@"; exit 0; fi
+native_suites="$*"
 # Self-host stage 1: the native compiler must build from compiler/main.ail. nativex reuses it (NATIVE_COMPILER), so this is
 # not an extra build; a failure is red here and in nativex. It runs as one more job of the pool below (`selfhost1`), next
 # to the suites, and nativex starts only after it.
@@ -26,7 +73,6 @@ out="${TMPDIR:-/tmp}/ail-gate"; mkdir -p "$out"; fails=0
 # The parallel suite checked the interpreter's thread-pool log (AIL_PAR_LOG) and is dropped with the interpreter; native `par` is
 # nativex's par_basic and par_overflow.
 # D3/D5: every suite runs on ./ail; there is no Rust binary and no cargo.
-native_suites=$(grep -v '^#' tools/gate/suites.txt | tr '\n' ' ')
 # The suites, GATE_JOBS at a time (default: one per core, at most 4; GATE_JOBS=1 is one after another). Each suite is its
 # own gate.ail run with its own TMPDIR and log (gate_NAME.log), so no two share a scratch tree. The first runs alone, so
 # gate.ail is built once and the rest start from the build cache. nativex starts one process per core itself, so it runs
@@ -46,37 +92,14 @@ export AIL_FIX=0
 # check.tests.6 (ADR 1190): a suite's `ail check` checks only.
 export AIL_CHECK_TESTS=0
 # GATE_JOBS=N fixes the width. Otherwise it is dynamic (tools/gate/gate-width.sh): from free memory, the swap trend and the
-# load, between 1 and a ceiling of one per core, at most GATE_JOBS_MAX (default 6). The MLX training job is never touched.
-jobs=${GATE_JOBS:-}; dynamic=0
-case "$jobs" in '' | *[!0-9]* | 0)
-  dynamic=1; jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2); [ "$jobs" -gt "${GATE_JOBS_MAX:-6}" ] && jobs=${GATE_JOBS_MAX:-6} ;; esac
+# load, between 1 and a ceiling of one per core, at most GATE_JOBS_MAX (8 on macOS, else 6). The MLX training job is never touched.
 # shellcheck source=tools/gate/gate-width.sh
 . tools/gate/gate-width.sh
+jobs=${GATE_JOBS:-}; dynamic=0
+case "$jobs" in '' | *[!0-9]* | 0)
+  dynamic=1; jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2); [ "$jobs" -gt "$GATE_JOBS_MAX" ] && jobs=$GATE_JOBS_MAX ;; esac
 maxw=0; hold_ticks=0
 base=${TMPDIR:-/tmp}; base=${base%/}
-# `--failed`: the suites whose last run was red (a missing or non-zero .rc), before the old logs are cleared.
-if [ "${1:-}" = --changed ]; then
-  shift; b=origin/main; [ $# -gt 0 ] && { b=$1; shift; }
-  sel_list=$(tools/gate/changed-suites.sh "$b")
-  if [ "$sel_list" = FULL ]; then echo "changed paths need the FULL gate"; else set -- $sel_list; echo "PARTIAL gate: $*"; partial=1; fi
-fi
-final=""
-if [ "${1:-}" = --final ]; then
-  shift; [ $# -eq 0 ] || { echo "RED --final takes no suite names (the list is tools/gate/mac-final.txt)"; exit 1; }
-  set -- $(grep -v '^#' tools/gate/mac-final.txt); final=1
-  for s in "$@"; do grep -qx "$s" tools/gate/suites.txt || { echo "RED mac-final.txt names $s, which suites.txt doesn't have"; exit 1; }; done
-  echo "FINAL gate: the Mac half (tools/gate/mac-final.txt)"
-fi
-rerun=""
-if [ "${1:-}" = --failed ]; then
-  shift
-  for rc in "$out"/gate_*.rc; do
-    [ -f "$rc" ] || continue
-    [ "$(cat "$rc")" = 0 ] && continue
-    n=${rc##*/gate_}; n=${n%.rc}; rerun="$rerun $(cat "$out/gate_$n.name" 2>/dev/null || echo "$n")"
-  done
-  [ -n "$rerun" ] || { echo "no red suites in the last run (logs in $out)"; exit 0; }
-fi
 rm -f "$out"/gate_*.log "$out"/gate_*.rc "$out"/gate_*.name "$out/times.unsorted"
 # GATE_PREBUILT_COMPILER=PATH (tools/gate/fanout.sh): the stage-1 native compiler was built once for this head and the
 # cache holds it (its build is the `selfhost1` check, recorded green in the cache manifest). Use it instead of building
@@ -134,10 +157,7 @@ pool() { # pool WIDTH SUITE...
   done
   wait
 }
-fullrun=1; [ $# -gt 0 ] && [ -z "$final" ] && fullrun=0
-[ $# -gt 0 ] && native_suites="$*"
-[ -n "$rerun" ] && fullrun=0
-[ -n "$rerun" ] && native_suites="$rerun"
+fullrun=0; case $mode in full | final) fullrun=1 ;; esac
 # GATE_SKIP_HOSTFREE=1: leave out the suites of hostfree.txt (see there); the verdict line says so.
 skipped=""
 if [ "${GATE_SKIP_HOSTFREE:-}" = 1 ]; then
