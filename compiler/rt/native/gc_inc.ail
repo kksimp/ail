@@ -188,6 +188,7 @@ fn gc_inc_start(a int) bool
     hset(H_IOWED, 0)
     hset(H_IWORK, 0)
     hset(H_IHARD, a + 2 * room)
+    hset(HG_BLACK, 0 - a)
     hset(H_MARKING, 1)
     hset(H_FASTLIM, 0)
     hg_pause_part()
@@ -233,6 +234,8 @@ fn gc_inc_finish_stopped()
     while load64(gc_stack() + 16) != 0
         work += gc_inc_drain(1073741824)
     hset(H_IWLAST, work.max(GI_LIVE_MIN))
+    # `gc_inc_start` left the allocation at the mark's start here, negated.
+    hset(HG_BLACK, hs(HG_BLACK) + hs(H_ALLOCD))
     # `AIL_GC_VERIFY=snapshot`: no marked object may point to an unmarked one (gc_snapcheck.ail).
     if hs(H_SNAPCHECK) != 0
         gc_snapcheck(gc_regs(heap_state() + 8 * H_REGS))
@@ -496,7 +499,8 @@ fn gc_inc_find(w int) int
         # A leaf page: the mark is a byte of the side map (mem.gc.7).
         store8(hs(H_LMAP) + pi * LMAP_STRIDE + k, 1)
         return 0
-    if load64(bs).shr(16) + 8 > csz
+    n := load64(bs).shr(16)
+    if n < 0 or n + 8 > csz
         return 0
     bs
 
@@ -529,7 +533,11 @@ fn gc_inc_mark_cas(c int, w int)
             store8(hs(H_LMAP) + pi * LMAP_STRIDE + k, 1)
             return
         h = load64(bs)
-        if h.shr(16) + 8 > csz
+        # A block of a cache's page not yet handed out holds an old object's words. One read
+        # as a negative size passed for an object, and its scan took a huge number off the
+        # work done: the next mark then went too slowly to end (kksimp/ail#2969).
+        n := h.shr(16)
+        if n < 0 or n + 8 > csz
             return
     else
         bs = gc_inc_find(w)
@@ -637,13 +645,16 @@ fn gc_inc_pay()
     c := gc_inc_local()
     if c == 0
         return
-    _ := gc_inc_timed(c, budget)
+    done := gc_inc_timed(c, budget)
     # What is left goes to the shared stack, where idle workers take it.
     if load64(c + 16) != 0
         gcp_lock(m)
         gc_inc_give_back(c)
         gcp_unlock(m)
-    elif gc_inc_idle()
+    elif done == 0 and atomic_load(m + 8 * H_IBUSY) == 0 or gc_inc_idle()
+        # No thread is marking and none has work to share. Entries left on another thread's
+        # stack may be a blocked thread's (its last store's old word), and with every worker
+        # busy no idle one takes them (`gc_inc_wait_others`): the stop does (kksimp/ail#2969).
         gc_inc_end()
 
 ## No thread has mark work left: finish the mark, under the allocation lock,
