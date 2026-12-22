@@ -206,40 +206,41 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
     Thread.detachNewThread {
         var first = true
         var viewSeq = 0
-        while let line = readLine(strippingNewline: true) {
+        /// Handles one line; false stops the reader.
+        func take(_ line: String) -> Bool {
             guard let data = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let kind = obj["t"] as? String
-            else { continue }
+            else { return true }
             if kind == "measure" {
                 answerMeasure(obj["runs"] as? [[String: Any]] ?? [])
-                continue
+                return true
             }
             if kind == "surface" {
                 // std.gfx.8 (ADR 0957): map the program's shared frame buffers.
                 if !Surfaces.attach(obj) {
                     FileHandle.standardError.write("AIL App Host: cannot map the surface\n".data(using: .utf8)!)
                 }
-                continue
+                return true
             }
             if kind == "text" {
                 // std.gfx.7: text the program wants over the surface, in the host's fonts.
                 Surfaces.setText(obj)
-                continue
+                return true
             }
             if kind == "present" {
                 Surfaces.present(obj)
-                continue
+                return true
             }
             if kind == "gpuport" {
                 // std.gfx3d.9: receive the surfaces the program is about to send.
                 GpuSurfaces.listen(obj)
-                continue
+                return true
             }
             if kind == "gpu" {
                 // std.gfx3d.9: show a frame the program's GPU drew into an IOSurface.
                 GpuSurfaces.present(obj)
-                continue
+                return true
             }
             if kind == "popup" {
                 // std.app.18: a native menu at (x, y) of the canvas `id`.
@@ -247,20 +248,20 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 let items = obj["items"] as? [String] ?? []
                 let entries = obj["entries"] as? [[String: Any]] ?? []
                 DispatchQueue.main.async { showPopup(id: id, x: x, y: y, items: items, entries: entries) }
-                continue
+                return true
             }
             if kind == "menus" {
                 // std.app.50: the app's menu bar, whole each time.
                 let menus = obj["menus"] as? [[String: Any]] ?? []
                 DispatchQueue.main.async { MenuBar.shared.show(menus) }
-                continue
+                return true
             }
             if kind == "pick" {
                 // std.app.22: a native chooser; answered with `picked`.
                 let id = text(obj, "id"), prompt = text(obj, "prompt"), folders = flag(obj, "folders"), start = text(obj, "start")
                 let types = obj["types"] as? [String] ?? []
                 DispatchQueue.main.async { showPick(id: id, prompt: prompt, folders: folders, start: start, types: types) }
-                continue
+                return true
             }
             if kind == "clipboard" {
                 // std.app.26 (ADR 0982): the app puts text on the system clipboard.
@@ -269,7 +270,7 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(t, forType: .string)
                 }
-                continue
+                return true
             }
             if kind == "open" {
                 // std.app.47: a URL, or a file path, the way the system opens it.
@@ -278,7 +279,7 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                     let u = t.hasPrefix("/") ? URL(fileURLWithPath: t) : URL(string: t)
                     if let u = u { NSWorkspace.shared.open(u) }
                 }
-                continue
+                return true
             }
             if kind == "reveal" {
                 // std.app.48: the file selected in Finder.
@@ -286,13 +287,13 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 DispatchQueue.main.async {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)])
                 }
-                continue
+                return true
             }
             if kind == "awake" {
                 // std.app.49: no idle system sleep while on (the display may sleep).
                 let on = flag(obj, "on"), why = text(obj, "reason")
                 DispatchQueue.main.async { Awake.set(on, why) }
-                continue
+                return true
             }
             if kind == "notify" || kind == "notify_ask" {
                 // std.app.45: a system notification, or the permission prompt for them.
@@ -300,21 +301,21 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 DispatchQueue.main.async {
                     if kind == "notify" { Notify.post(title: title, body: body) } else { Notify.ask() }
                 }
-                continue
+                return true
             }
             if kind == "drag" || kind == "zoom" {
                 // std.app.25: in edge mode the app says when its strip is dragged or double-clicked.
                 DispatchQueue.main.async { Edge.act(kind) }
-                continue
+                return true
             }
-            if kind != "view" { continue }
+            if kind != "view" { return true }
             Hover.enabled = flag(obj, "hover")
             Edge.wanted = flag(obj, "edge")
             if first {
                 first = false
                 if (obj["v"] as? NSNumber)?.intValue != 1 {
                     FileHandle.standardError.write("AIL App Host: the program speaks another protocol version\n".data(using: .utf8)!)
-                    break
+                    return false
                 }
             }
             let title = obj["title"] as? String ?? "AIL"
@@ -338,6 +339,12 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 }
                 CATransaction.commit()
             }
+            return true
+        }
+        // One pool a line: this thread has no run loop, so without it everything Foundation autoreleases
+        // for a line, its pictures included, stays until the thread ends.
+        while let line = readLine(strippingNewline: true) {
+            if !autoreleasepool(invoking: { take(line) }) { break }
         }
         DispatchQueue.main.async { onEnd() }
     }
