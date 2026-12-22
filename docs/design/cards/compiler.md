@@ -20,7 +20,7 @@ tests: 13 (`ail test` lists them)
 
 ## checktests (30 items)
 
-## codegen (97 items)
+## codegen (98 items)
 
 ## derive (45 items)
 
@@ -42,7 +42,7 @@ tests: 13 (`ail test` lists them)
 
 ## load (197 items)
 
-## mir (1631 items)
+## mir (1640 items)
 
 ## msl (55 items)
 
