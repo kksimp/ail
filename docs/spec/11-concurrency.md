@@ -382,10 +382,11 @@ fn main() !
 **conc.task.13** — A task on a pool worker that waits for a socket (std.net and the protocols over it), for a child
 process's output or input (std.proc) or for standard input, or waits with a time limit on a channel (`recv_for`, a
 timed `select`), gives its worker back as in conc.task.12, under the same exceptions, until the descriptor is ready,
-the channel changes or the limit passes. On Windows (with `AIL_PARK=1`) only a wait for one socket to be readable,
-or for a listener's next connection, gives the worker back. Cancelling the task (`conc.cancel.1`) ends
-such a wait at once: a socket read or write fails with kind `closed`, as a channel wait does (#2525).
-*(ADR 1516, amendments 2026-12-04, 2026-12-09 and 2026-12-10)*
+the channel changes or the limit passes. On Windows (with `AIL_PARK=1`) a wait for one socket to be readable,
+or for a listener's next connection, gives the worker back; the other waits, and a wait for a connect or a signal,
+give it back only while other tasks wait on or are queued for the worker, and a read of a console never does.
+Cancelling the task (`conc.cancel.1`) ends such a wait at once: a socket read or write fails with kind `closed`, as a channel wait does (#2525).
+*(ADR 1516, amendments 2026-12-04, 2026-12-09, 2026-12-10 and 2026-12-21 (Windows))*
 
 ```ail rules=conc.task.13
 use std.net
