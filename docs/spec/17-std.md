@@ -1930,6 +1930,60 @@ fn main() !
     print(r.status)
 ```
 
+**std.proc.23** — `start_pty(cmd str, args List[str], opts RunOptions, cols
+int, rows int) Child ! ProcError` starts a program as `start_with` does
+(`std.proc.14`), on a terminal of its own (a pseudo-terminal; a pseudo console
+on Windows) of `cols` columns and `rows` rows instead of pipes. The program
+finds a terminal on its standard input, output and error, so it behaves as it
+does in a terminal window: a shell prompts and edits lines, and tools use
+colour and draw full screens. The terminal is the controlling terminal of a new
+session, and Ctrl+C typed to it reaches only the programs on it. The child gets
+`TERM=xterm-256color` whatever this program's own `TERM` is, unless `opts.env`
+sets `TERM` or `opts.clear_env` is true. `cols` and `rows` are from 1 to
+32767; any other number traps, as do options with `input` or `data` set.
+Failures are those of `start_with`, and kind `other` when the system gives no
+terminal (Windows before 10 version 1809). Needs the `proc` and `io`
+capabilities. *(ADR 1664)*
+
+**std.proc.24** — The streams of a child on a terminal are channels as in
+`std.proc.5`, but they carry what the terminal carries. `c.out` gives the
+output in pieces as it arrives, not in lines: nothing is removed, a prompt with
+no line end arrives at once, and where one piece ends and the next begins means
+nothing. A character is never split between two pieces, and bytes that aren't
+UTF-8 are U+FFFD. The output holds escape sequences, the echo of what is typed,
+and `\r\n` for a line end. A terminal has one output, so what the program
+writes to standard error is in `c.out` too and `c.err` is closed from the
+start. `c.stdin.send(text)` types `text`: Enter is `"\r"`, Ctrl+C `"\u{3}"`,
+and the other keys are the sequences a terminal sends. `c.stdin.close()` types
+the end of input (Ctrl+D; Ctrl+Z and Enter on Windows), and nothing can be sent
+after it. *(ADR 1664)*
+
+**std.proc.25** — `wait` and `kill` take a child on a terminal as any other
+(`std.proc.6`, `std.proc.7`), and `timeout_ms` and `memory_limit` apply. When
+the child ends its terminal closes: what it wrote before stays readable from
+`c.out`, which is then closed, and programs it left on the terminal lose it.
+*(ADR 1664)*
+
+**std.proc.26** — `resize(c Child, cols int, rows int)` changes the size of the
+child's terminal, and the programs on it are told (`SIGWINCH` on Linux and
+macOS). It does not consume `c`. A child that has ended is not an error. It
+traps for a child that `start_pty` did not start, and for a size outside
+`std.proc.23`'s range. Needs the `proc` and `io` capabilities. *(ADR 1664)*
+
+```ail norun rules=std.proc.23,std.proc.24,std.proc.25,std.proc.26
+use std.proc
+
+fn main() !
+    c := proc.start_pty("sh", ["-c", "stty size; read name; echo hello $name"], proc.options(), 80, 24)?
+    proc.resize(c, 120, 40)
+    c.stdin.send("ann\r")
+    mut screen := ""
+    for piece in c.out
+        screen = "{screen}{piece}"
+    print(screen.contains("hello ann"))    # true
+    print(proc.wait(move c)?)              # 0
+```
+
 ## Signals: `std.os`
 
 **std.os.1** — `signals(names List[str]) Channel[str]` returns a channel that
