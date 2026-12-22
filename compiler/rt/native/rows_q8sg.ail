@@ -37,9 +37,14 @@ fn rows_qs(
     sd := load64(list_addr(sx) + 16)
     cd := load64(list_addr(cx) + 16)
     if k == 1 and tw == 1 and rows >= 4 and rows4q8_ok()
-        mut blk := rows_scratch(128)
+        # Q4_0 and Q5_0 on AVX2 (`_q4sa`, `_q5sa`, the unsigned form): each block's `K * sum(x)` in a table the kernel
+        # makes at `blk[80]` (`q41_xsums`), 16 bytes a block, as `rows_qx_one` gives it.
+        tb := if rows4_a2() and (kind == 0 or kind == 7) then 16 * nb else 0
+        mut blk := rows_scratch(128 + tb)
         if blk == 0
-            blk = alloc_raw(128, KIND_ATOMIC)
+            blk = alloc_raw(128 + tb, KIND_ATOMIC)
+        if tb > 0
+            store64(blk + 80, blk + 128)
         quads := rows / 4
         rows_qs4(kind, blk, wa, x, nb, sd, cd, y, rb, quads)
         if 4 * quads < rows
