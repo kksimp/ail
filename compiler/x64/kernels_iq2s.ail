@@ -1,4 +1,4 @@
-## IQ2_S's rows for one token of one plane on x86-64 (`rt.vec_riq2_s_1`, type.bytes.73, ADR 1573), the loop of a call
+## The IQ2 rows for one token of one plane on x86-64 (`rt.vec_riq2_{xxs,xs,s}_1`, type.bytes.73, ADR 1573), the loop of a call
 ## whose activations hold no -128: `riq2_kernel`'s sums and fold (compiler/x64/kernels_iq2.ail) with a third fewer
 ## instructions a block, for the cores whose window holds only one super-block of the old loop (Zen 3). The codebook's
 ## bytes are above 0, so they are `vpmaddubsw`'s unsigned side as they are and the weights' signs go on the activations
@@ -6,7 +6,7 @@
 ## byte plus `IQ2_TAB_SADD` is below or above 0, never 0. The scales of a super-block are made once and spread by a
 ## `vpshufb` a block. The sum of a plane is below 2^26, so it goes to a double from its 32 bits.
 ## The registers of `riq2_kernel`, and: ymm2 the signs, ymm3 the super-block's `2s + 1` bytes, ymm7 bytes of 15, ymm9
-## bytes of 1, ymm13 `IQ2_TAB_SADD`; r10 and r11 the `bextr` controls of index 1 and 2, r9 scratch.
+## bytes of 1, ymm10 `IQ2_TAB_PAR` (IQ2_XXS and IQ2_XS), ymm13 `IQ2_TAB_SADD`; r10 and r11 the `bextr` controls of index 1 and 2, r9 scratch.
 use codegen
 
 ## `bextr dst, src, ctl` (BMI1, x86-64-v3): `ctl`'s low byte the first bit, the next one the number of bits.
@@ -24,9 +24,8 @@ fn iq2s_cvtdq2pd(mut a Asm, dst int, src int)
     a.byte(230)
     a.modrm_reg(dst, src)
 
-## Runs the call and returns, or falls through with rdi kept where an activation is -128.
-fn riq2s_one(mut a Asm)
-    old := a.label()
+## To `old` where an activation of the call (`blk[8]`, `256 * blk[24]` bytes) is -128. ymm0, ymm1, ymm5, rcx, rdx scratch.
+fn iq2s_look(mut a Asm, old int)
     a.mov_rm(RCX, at(RDI, 8))
     a.mov_rm(RDX, at(RDI, 24))
     a.vpcmpeqb(1, 5, 5, 5)
@@ -43,9 +42,33 @@ fn riq2s_one(mut a Asm)
     a.jcc(CC_NE, look)
     a.vptest(1, 0, 0)
     a.jcc(CC_NE, old)
+
+## The sum of ymm8's eight doublewords as a double in xmm5; xmm6 scratch.
+fn iq2s_sum(mut a Asm)
+    a.vextracti128_hi(5, 8)
+    a.vpaddd(0, 5, 5, 8)
+    a.vpshufd(0, 6, 5, 78)
+    a.vpaddd(0, 5, 5, 6)
+    a.vpshufd(0, 6, 5, 177)
+    a.vpaddd(0, 5, 5, 6)
+    iq2s_cvtdq2pd(mut a, 5, 5)
+
+## `acc = acc + (d * f * v) * sx`: xmm15 the row's sum, xmm6 `d` as a single, xmm14 `f`, xmm5 `v`.
+fn iq2s_fold(mut a Asm)
+    a.vcvtss2sd(6, 6, 6)
+    a.vsd_rrr("fmul", 6, 6, 14)
+    a.vsd_rrr("fmul", 6, 6, 5)
+    a.vmovsd_rm(5, at(F13, 0))
+    a.vsd_rrr("fmul", 6, 6, 5)
+    a.vsd_rrr("fadd", 15, 15, 6)
+
+## Runs the call and returns, or falls through with rdi kept where an activation is -128.
+fn riq2s_one(mut a Asm, fmt int)
+    old := a.label()
+    iq2s_look(mut a, old)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
-    iq2s_stack(mut a, 2, true)
+    a.alu_ri("sub", RSP, 96)
     a.mov_rm(RSI, at(RDI, 0))
     a.mov_rm(F14, at(RDI, 16))
     a.mov_rm(RBX, at(RDI, 40))
@@ -59,6 +82,8 @@ fn riq2s_one(mut a Asm)
     a.vmovdqu_rm(1, 13, at(F15, codegen.IQ2_TAB_SADD))
     a.vmovdqu_rm(1, 9, at(F15, codegen.IQ2_TAB_ONE))
     a.vmovdqu_rm(1, 7, at(F15, codegen.IQ2_TAB_LOW4))
+    if fmt < 2
+        a.vmovdqu_rm(1, 10, at(F15, codegen.IQ2_TAB_PAR))
     row := a.label()
     sb := a.label()
     a.bind(row)
@@ -67,34 +92,29 @@ fn riq2s_one(mut a Asm)
     a.mov_rm(F12, at(RDI, 24))
     a.vpxor(0, 15, 15, 15)
     a.bind(sb)
-    # Two lines a super-block of 82 bytes reach every line.
+    # Two lines a super-block of at most 82 bytes reach every line.
     a.prefetch(at(RSI, 1024), 1)
     a.prefetch(at(RSI, 1088), 1)
-    iq2s_idx(mut a, 2)
-    # Byte `2 ib` is `2s + 1` of block `ib`'s first half, `2 ib + 1` of its second, in both lanes.
-    a.vpbroadcastq_m(1, 3, at(RSI, 74))
-    a.vpsrlw_i(1, 4, 3, 4)
-    a.vpunpcklbw(1, 3, 3, 4)
-    a.vpand(1, 3, 3, 7)
-    a.vpaddb(1, 3, 3, 3)
-    a.vpor(1, 3, 3, 9)
+    if fmt == 0
+        iq2s_prep_xxs(mut a)
+    else
+        if fmt == 1
+            iq2s_prep_xs(mut a)
+        else
+            iq2s_idx(mut a, 2)
+        # Byte `2 ib` is `2s + 1` of block `ib`'s first half, `2 ib + 1` of its second, in both lanes.
+        a.vpbroadcastq_m(1, 3, at(RSI, 58 + 8 * fmt))
+        a.vpsrlw_i(1, 4, 3, 4)
+        a.vpunpcklbw(1, 3, 3, 4)
+        a.vpand(1, 3, 3, 7)
+        a.vpaddb(1, 3, 3, 3)
+        a.vpor(1, 3, 3, 9)
     for ib in 0..8
-        iq2s_block(mut a, ib)
-    a.vextracti128_hi(5, 8)
-    a.vpaddd(0, 5, 5, 8)
-    a.vpshufd(0, 6, 5, 78)
-    a.vpaddd(0, 5, 5, 6)
-    a.vpshufd(0, 6, 5, 177)
-    a.vpaddd(0, 5, 5, 6)
-    iq2s_cvtdq2pd(mut a, 5, 5)
+        iq2s_block(mut a, fmt, ib)
+    iq2s_sum(mut a)
     a.vcvtph2ps_rm(6, at(RSI, 0))
-    a.vcvtss2sd(6, 6, 6)
-    a.vsd_rrr("fmul", 6, 6, 14)
-    a.vsd_rrr("fmul", 6, 6, 5)
-    a.vmovsd_rm(5, at(F13, 0))
-    a.vsd_rrr("fmul", 6, 6, 5)
-    a.vsd_rrr("fadd", 15, 15, 6)
-    a.alu_ri("add", RSI, 82)
+    iq2s_fold(mut a)
+    a.alu_ri("add", RSI, 66 + 8 * fmt)
     a.alu_ri("add", RCX, 256)
     a.alu_ri("add", F13, 8)
     a.alu_ri("sub", F12, 1)
@@ -104,33 +124,110 @@ fn riq2s_one(mut a Asm)
     a.alu_ri("sub", F14, 1)
     a.jcc(CC_NE, row)
     a.vzeroupper()
-    iq2s_stack(mut a, 2, false)
+    a.alu_ri("add", RSP, 96)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()
     a.bind(old)
 
+## The place of block `ib` in the words `iq2s_prep_*` make from two registers' lanes.
+fn iq2s_at(ib int) int
+    [0, 1, 4, 5, 2, 3, 6, 7][ib]
+
+## The 32 seven-bit sign groups in ymm1's bytes to sign bytes, their parity as bit 7 (`IQ2_TAB_KSIGN`'s), at rsp + `at_sp`.
+fn iq2s_parity(mut a Asm, at_sp int)
+    a.vpsrlw_i(1, 2, 1, 4)
+    a.vpand(1, 2, 2, 7)
+    a.vpand(1, 4, 1, 7)
+    a.vpshufb(1, 2, 10, 2)
+    a.vpshufb(1, 4, 10, 4)
+    a.vpxor(1, 2, 2, 4)
+    a.vpor(1, 1, 1, 2)
+    a.vmovdqu_mr(1, at(RSP, at_sp), 1)
+
+## Eight words of scales in xmm3 to `2s + 1` in both bytes of each word, in both lanes. ymm9 bytes of 1, ymm4 scratch.
+fn iq2s_twice(mut a Asm)
+    a.vpermq(3, 3, 68)
+    a.vpaddb(1, 3, 3, 3)
+    a.vpsllw_i(1, 4, 3, 8)
+    a.vpor(1, 3, 3, 4)
+    a.vpor(1, 3, 3, 9)
+
+## The four 7-bit groups at the bottom of each doubleword of ymm1 to its four bytes; `tab` the IQ2 table's register.
+fn iq2s_sevens(mut a Asm, tab int)
+    a.vpslld_i(1, 2, 1, 2)
+    a.vpand_m(1, 1, 1, at(tab, codegen.IQ2_TAB_M14L))
+    a.vpand_m(1, 2, 2, at(tab, codegen.IQ2_TAB_M14H))
+    a.vpor(1, 1, 1, 2)
+    a.vpslld_i(1, 2, 1, 1)
+    a.vpand_m(1, 1, 1, at(tab, codegen.IQ2_TAB_M7L))
+    a.vpand_m(1, 2, 2, at(tab, codegen.IQ2_TAB_M7H))
+    a.vpor(1, 1, 1, 2)
+
+## IQ2_XXS: the blocks' sign words (four 7-bit groups and the scale) to sign bytes at rsp + 64 and the scales to ymm3,
+## `2s + 1` in bytes `2 k` and `2 k + 1` of both lanes, block `ib` at `iq2s_at(ib)`.
+fn iq2s_prep_xxs(mut a Asm)
+    a.vmovdqu_rm(1, 1, at(RSI, 2))
+    a.iq2s_odds(1, 1, at(RSI, 34))
+    a.vpsrld_i(1, 3, 1, 28)
+    a.vextracti128_hi(4, 3)
+    a.vpackusdw(0, 3, 3, 4)
+    iq2s_twice(mut a)
+    iq2s_sevens(mut a, F15)
+    iq2s_parity(mut a, 64)
+
+## IQ2_XS: the 32 words' codebook indices (the low 9 bits) at rsp and their sign groups (the high 7) to sign bytes at
+## rsp + 64, block `ib` at `iq2s_at(ib)`.
+fn iq2s_prep_xs(mut a Asm)
+    a.vmovdqu_rm(1, 1, at(RSI, 2))
+    a.vmovdqu_rm(1, 2, at(RSI, 34))
+    a.vmovdqu_rm(1, 4, at(F15, codegen.IQ2_TAB_M9))
+    a.vpand(1, 5, 1, 4)
+    a.vpand(1, 6, 2, 4)
+    a.vmovdqu_mr(1, at(RSP, 0), 5)
+    a.vmovdqu_mr(1, at(RSP, 32), 6)
+    a.vpsrlw_i(1, 1, 1, 9)
+    a.vpsrlw_i(1, 2, 2, 9)
+    a.vpackuswb(1, 1, 1, 2)
+    iq2s_parity(mut a, 64)
+
+## `vshufps ymm dst, ymm a, [m], 0xdd`: the odd doublewords of `a` and `[m]`, a lane at a time.
+fn Asm.iq2s_odds(mut self, dst int, a int, m Mem)
+    self.vex_prefix_l(0, 1, 0, dst, index_of(m), base_of(m), a, 1)
+    self.byte(198)
+    self.modrm_mem(dst, m, 1)
+    self.byte(221)
+
 ## Block `ib`'s eight sums into ymm8 (the first block starts them).
-fn iq2s_block(mut a Asm, ib int)
-    s := codegen.IQ2_TAB_S
-    a.mov_rm(RAX, at(RSP, 8 * ib))
-    a.iq2_movzx16_rr(RDX, RAX)
-    a.iq2s_bextr(R8, RAX, R10)
-    a.iq2s_bextr(R9, RAX, R11)
-    a.shift_ri("shr", RAX, 48)
+fn iq2s_block(mut a Asm, fmt int, ib int)
+    s := [codegen.IQ2_TAB_XXS, codegen.IQ2_TAB_XS, codegen.IQ2_TAB_S][fmt]
+    if fmt == 0
+        a.movzx8_rm(RDX, at(RSI, 2 + 8 * ib))
+        a.movzx8_rm(R8, at(RSI, 3 + 8 * ib))
+        a.movzx8_rm(R9, at(RSI, 4 + 8 * ib))
+        a.movzx8_rm(RAX, at(RSI, 5 + 8 * ib))
+    else
+        a.mov_rm(RAX, at(RSP, 8 * ib))
+        a.iq2_movzx16_rr(RDX, RAX)
+        a.iq2s_bextr(R8, RAX, R10)
+        a.iq2s_bextr(R9, RAX, R11)
+        a.shift_ri("shr", RAX, 48)
     a.vmovsd_rm(0, at_index(F15, RDX, 8, s))
     a.iq2s_vmovhpd_rm(0, 0, at_index(F15, R8, 8, s))
     a.vmovsd_rm(1, at_index(F15, R9, 8, s))
     a.iq2s_vmovhpd_rm(1, 1, at_index(F15, RAX, 8, s))
     iq2_join(mut a, 0, 1)
-    a.vpbroadcastd_m(1, 2, at(RSI, 34 + 4 * ib))
+    a.vpbroadcastd_m(1, 2, if fmt == 2 then at(RSI, 34 + 4 * ib) else at(RSP, 64 + 4 * iq2s_at(ib)))
     a.vpshufb(1, 2, 2, 11)
     a.vpand(1, 2, 2, 12)
     a.vpaddb(1, 2, 2, 13)
     a.vmovdqu_rm(1, 4, at(RCX, 32 * ib))
     a.vpsignb(1, 4, 4, 2)
     a.vpmaddubsw(1, 0, 0, 4)
-    a.vpshufb_m(1, 5, 3, at(F15, codegen.IQ2_TAB_SSHUF + 32 * ib))
+    a.vpshufb_m(1, 5, 3, at(
+        F15,
+        codegen.IQ2_TAB_SSHUF + 32 * (if fmt == 0 then iq2s_at(ib) else ib),
+    ))
     d := if ib == 0 then 8 else 0
     a.vpmaddwd(1, d, 0, 5)
     if ib > 0

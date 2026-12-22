@@ -14,7 +14,10 @@
 ##   `4b + l` shifted left by `8 - 2l`); `IQ2_TAB_HMASK`: sixteen words 0x300. IQ2_S's codebook indices, 32 at once;
 ## - `IQ2_TAB_SADD`: 32 bytes, 127, 126, 124, ..., 64, 1 four times: added to a weight's sign bit alone in its byte
 ##   (`IQ2_TAB_SBIT`) or 0, a byte below 0 or above it; `IQ2_TAB_LOW4`: 32 bytes of 15; `IQ2_TAB_SSHUF`: eight 32-byte
-##   `vpshufb` controls, block `ib`'s with byte `2 ib` in each word of the low lane and `2 ib + 1` in the high one's.
+##   `vpshufb` controls, block `ib`'s with byte `2 ib` in each word of the low lane and `2 ib + 1` in the high one's;
+## - `IQ2_TAB_PAR`: for each 4-bit value, 128 when an odd number of its bits are set, else 0, in both lanes;
+##   `IQ2_TAB_M9`: sixteen words 511; `IQ2_TAB_M14L`, `_M14H`, `_M7L`, `_M7H`: eight doublewords 0x3fff, 0x3fff0000,
+##   0x007f007f, 0x7f007f00 (four 7-bit groups of a word taken to bytes in two steps).
 
 pub IQ2_TAB_XXS := 0
 pub IQ2_TAB_XS := 2048
@@ -31,7 +34,13 @@ pub IQ2_TAB_HMASK := 25792
 pub IQ2_TAB_SADD := 25824
 pub IQ2_TAB_LOW4 := 25856
 pub IQ2_TAB_SSHUF := 25888
-pub IQ2_TAB_BYTES := 26144
+pub IQ2_TAB_PAR := 26144
+pub IQ2_TAB_M9 := 26176
+pub IQ2_TAB_M14L := 26208
+pub IQ2_TAB_M14H := 26240
+pub IQ2_TAB_M7L := 26272
+pub IQ2_TAB_M7H := 26304
+pub IQ2_TAB_BYTES := 26336
 
 ## The table's bytes, in order.
 pub fn iq2_table() List[int]
@@ -79,6 +88,11 @@ pub fn iq2_table() List[int]
         for w in 0..16
             t.push(2 * ib + w / 8)
             t.push(128)
+    for k in 0..32
+        t.push(((k % 16).count_ones() & 1) << 7)
+    for d in [33489407, 16383, 1073676288, 8323199, 2130738944]
+        for k in 0..32
+            t.push((d >> (8 * (k % 4))) & 255)
     t
 
 ## The eight sign bytes of the sign bits `s`.
