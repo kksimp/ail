@@ -14,6 +14,10 @@ using namespace metal;
 #ifndef CV_TK
 #define CV_TK 8
 #endif
+// before every loop over a thread's sums; empty leaves it to the compiler
+#ifndef CV_UNROLL
+#define CV_UNROLL
+#endif
 #define CV_RM (CV_TM / 16)
 #define CV_RN (CV_TN / 16)
 #define CV_PX (CV_TM + 4)
@@ -53,7 +57,9 @@ kernel void conv_win_f32(
     int tx = li % 16;
     int ty = li / 16;
     float acc[CV_RM * CV_RN];
+    CV_UNROLL
     for (int j = 0; j < CV_RM; j++) {
+        CV_UNROLL
         for (int l = 0; l < CV_RN; l++) acc[j * CV_RN + l] = 0.0f;
     }
     for (int k0 = 0; k0 < kk; k0 += CV_TK) {
@@ -88,16 +94,22 @@ kernel void conv_win_f32(
         for (int c = 0; c < CV_TK; c++) {
             float a[CV_RM];
             float b[CV_RN];
+            CV_UNROLL
             for (int j = 0; j < CV_RM; j++) a[j] = xs[c * CV_PX + ty + 16 * j];
+            CV_UNROLL
             for (int l = 0; l < CV_RN; l++) b[l] = ws[c * CV_PW + tx + 16 * l];
+            CV_UNROLL
             for (int j = 0; j < CV_RM; j++) {
+                CV_UNROLL
                 for (int l = 0; l < CV_RN; l++) acc[j * CV_RN + l] = fma(a[j], b[l], acc[j * CV_RN + l]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    CV_UNROLL
     for (int j = 0; j < CV_RM; j++) {
         int t = t0 + ty + 16 * j;
+        CV_UNROLL
         for (int l = 0; l < CV_RN; l++) {
             int h = h0 + tx + 16 * l;
             int row = t * om + oa + h / pw;
