@@ -481,3 +481,35 @@ the wait to park, as the default's always did.
 Rejected: a fixed floor for the low-pause goal (for example the default's 32 MiB per thread): it would hide the cost
 in programs it does not fit, while counting the stops the way the default does lets one rule set both goals.
 Rejected: ending a mark without the finish stop: the finish must scan what the threads' stacks still hold.
+
+## Amendment 2026-12-22: a mark ends when its work is done, and the goal follows the live bytes (kksimp/ail#2969)
+
+Decided by: AI (delegated, ADR 0076).
+
+Under HTTP/2 load Allium's heap went from 150 to 701 MB with 50 to 75 MB live. About one mark in 18 ran on to its hard
+limit (`H_IHARD`), everything allocated until then was born marked and counted as live, and the next goal, up to three
+times the live bytes, doubled. Three causes in the marker:
+
+- **A blocked thread's work with every worker busy.** The 2519 amendment lets an idle worker take it, and there was
+  none. Now a thread that pays for an allocation, finds nothing to mark and sees no other thread marking ends the mark
+  with `gc_inc_end`: its stop takes every stack, marks at most one slice, and lets the threads go on when more is left.
+- **A wrong count of the work.** A block of a cache's page not yet handed out holds an old object's words, and a stale
+  pointer can name it. When its first word read as a negative size, the block passed for an object and its scan took a
+  huge number off the work done. The next mark was then paced for the least work, 13 times too slowly, and could not end
+  in time. A negative size is now no object.
+- **The goal counted what was allocated during the mark.** Most of that is garbage by the time the mark ends. A slow
+  mark widened the goal, which gave the next mark more room to be slow in. `hg_goal_after` now takes those bytes off
+  (`HG_BLACK`); what lives on counts at the next collection. `gc.stats()` and the census still show them.
+
+Beside the marker, an ended task kept its list of finished children, so one stale word that named a server's connection
+task kept every request task of that connection, about 20,000 records in this load. `finish_task` now drops the finished
+ones (`kids_prune`), and `kids_prune` hands the links it changes to a running mark, which it did not.
+
+Allium, 2 workers, 64 connections of 100 streams, 1 KB answers, 8 rounds of 6 s, resident memory after the first and the
+last round: 336 and 699 MB before, 164 and 180 MB after. Tests: `tests/native/run/gc_lowpause_blocked.ail` (at 25 MB
+live, a collection leaves 98 to 193 MB before, 30 to 66 MB after) and `tests/native/run/task_done_drops_children.ail` (25.8 MB
+before, 0.2 MB after).
+
+Rejected: taking a share of those bytes off the goal instead of all: the share that lives on is not known at the finish,
+and the next collection counts it anyway. Rejected: a lower hard limit: a mark that is paced right ends well before it,
+and a lower one only makes the final stop longer when it does not.

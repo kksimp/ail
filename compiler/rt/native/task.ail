@@ -400,8 +400,11 @@ fn kids_prune(rec int) int
     mut kept := 0
     mut last := 0
     mut kid := load64(rec + T_KIDS)
+    task_wb(rec + T_KIDS)
     while kid != 0
         next := load64(kid + T_SIB)
+        # Every link of the old chain changes below: a running mark still gets the next child (ADR 1541).
+        task_wb(kid + T_SIB)
         mut gone := false
         if atomic_load(kid + T_STATE) != 0
             if load64(kid + T_KIDS) != 0
@@ -737,6 +740,10 @@ fn task_ran(p int, idx int, rec int)
 
 ## Publish a task's end (its result is already stored) and wake its waiters.
 fn finish_task(rec int, state int)
+    # The task lets go of its finished children: a stale word that still names this record
+    # would keep every one, and through them all they hold (mem.gc.1, kksimp/ail#2969).
+    if load64(rec + T_KIDS) != 0
+        kids_prune(rec)
     if load64(rec + T_GRP) != 0
         chunk_end(rec, state)
         return

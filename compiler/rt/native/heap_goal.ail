@@ -57,6 +57,9 @@ HA_OFF := 488
 ## cycle now being collected (`hg_grow`, ADR 1563).
 HG_PLIVE := 493
 HG_CYC := 494
+## The bytes allocated while the low-pause mark that ends now ran, all of them born
+## marked (gc_inc.ail): `hg_goal_after` takes them off the live bytes and clears it.
+HG_BLACK := 451
 ## The counters of `gc.stats()` (mem.gc.8): collections, nanoseconds paused in
 ## all and in the longest one, and the hints that started a collection.
 HG_NCOLL := 480
@@ -189,7 +192,13 @@ fn hg_pause_part()
 
 ## The goal after the pause `hg_pause` counted: the slack follows the share of
 ## time spent collecting.
-fn hg_goal_after(live int) int
+fn hg_goal_after(marked int) int
+    # What was allocated during a low-pause mark is mostly garbage already, but counted as
+    # live. A slow mark then widened the goal, which gave the next mark more room to be slow
+    # in, and the heap grew to several times the live bytes (kksimp/ail#2969). What of it
+    # lives on counts at the next collection.
+    live := (marked - hs(HG_BLACK)).max(0)
+    hset(HG_BLACK, 0)
     now := hg_now()
     gc := hs(HG_GC)
     whole := hs(HG_ALL)
