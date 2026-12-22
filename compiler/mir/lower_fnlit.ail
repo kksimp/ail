@@ -541,7 +541,8 @@ fn Lower.lower_list_fn(mut self, r Val, name str, args List[ast.Arg], npos ast.P
     else
         out = call("rt.list_new", [n], Ty.List(Ty.Unknown))
     c := count_open(n)
-    x := op("get", [r.id, c.i], e)
+    # An element kept in place is read through its address, as a `for` variable is (native.flat.1).
+    x := self.elem_get(r.id, c.i, e)
     mut vw := absent_ty()
     if tests
         vw = Ty.Bool
@@ -556,8 +557,18 @@ fn Lower.lower_list_fn(mut self, r Val, name str, args List[ast.Arg], npos ast.P
             seal(hit)
             cur = hit
             if name == "filter"
-                item := if needs_copy(e) then copy_value(Val(id: x, ty: e)) else x
-                call(push_fn(e), [out, item], Ty.Unit)
+                if fl := self.flat_struct(e)
+                    # The fields are copied; the lists and structs in them too (`flat_push`).
+                    item := if self.flat_deep(fl) then copy_value(Val(id: x, ty: e)) else x
+                    room := call(
+                        self.flat_push_fn(fl),
+                        [out, konst(self.flat_bytes(fl), Ty.Int)],
+                        e,
+                    )
+                    self.flat_fill(room, item, fl)
+                else
+                    item := if needs_copy(e) then copy_value(Val(id: x, ty: e)) else x
+                    call(push_fn(e), [out, item], Ty.Unit)
                 jump(go, [])
             else
                 if name == "find"
