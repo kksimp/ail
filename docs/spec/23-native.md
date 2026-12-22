@@ -218,7 +218,7 @@ of their own; the first to store the entry wins and the others use it.
 *(ADR 0655)*
 
 Note: `AIL_BUILD_STATS=1` makes the compiler print a line on standard error after each phase of a build: the live
-bytes after a collection, the process's memory before it, and the collections so far. It changes neither the
+bytes after a collection and the collections so far. It changes neither the
 executable nor its key; `--no-cache` makes sure there is a build to measure.
 
 ```text

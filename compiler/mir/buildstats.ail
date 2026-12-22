@@ -1,17 +1,14 @@
 ## `AIL_BUILD_STATS=1`: one line on standard error after each phase of a build, with the bytes still in use after
 ## it (kksimp/ail#2896). A collection runs at each line, so the number is live data, not garbage waiting for one:
 ##
-##     build: lowered: at 1797775524123 ms, live 412 MB, process 1890 MB before, 9 collections, 1204 ms collecting
+##     build: lowered: at 1797775524123 ms, live 412 MB, 9 collections, 1204 ms collecting
 ##
-## `at` is the wall clock and `process` is what the system counted for the process before that collection (resident
-## and swapped; the physical footprint on macOS). The extra collections change when later ones come, so measure a
-## build's peak and its time without the variable. Without it a phase costs one lookup of the variable. The
-## executable is the same either way.
+## `at` is the wall clock. The extra collections change when later ones come, so measure a build's peak and its time
+## without the variable. Without it a phase costs one lookup of the variable. The executable is the same either way.
 
 pub fn build_phase(name str)
     if (env.get("AIL_BUILD_STATS") else "") == ""
         return
-    held := proc.memory(proc.pid()) else 0
     # A goal of 1 MB makes the hint collect now; 0 hands the goal back to the collector (mem.gc.8, mem.gc.9).
     gc.tune(1, 0)
     mut forced := 0
@@ -23,4 +20,4 @@ pub fn build_phase(name str)
     runs := s.get("collections") else 0
     paused := s.get("pause_us") else 0
     stale := if forced == 0 then " (last collection)" else ""
-    io.eprint("build: {name}: at {time.now_ms()} ms, live {live / 1048576} MB{stale}, process {held / 1048576} MB before, {runs} collections, {paused / 1000} ms collecting")
+    io.eprint("build: {name}: at {time.now_ms()} ms, live {live / 1048576} MB{stale}, {runs} collections, {paused / 1000} ms collecting")
