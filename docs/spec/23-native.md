@@ -811,7 +811,11 @@ made in the function, or both are parameters (own.excl.1, own.excl.4). A list
 the function made is also different from any list value taken in the same
 block before it was made, or after it with nothing in between, that value's own
 instruction included, using it except for its length, capacity, elements
-address or a bounds check: nothing could hold it, so no load or call gives it. A
+address or a bounds check: nothing could hold it, so no load or call gives it.
+For the vector loops (native.vec.4) it is also different from any list value
+taken before it was made, on every path, and from every other list value when
+the function never puts it in a list, a field, a call or a variable that a
+branch or a loop joins. A
 write to an element of one list then leaves what is known about the other
 list's elements (native.fwd.3). A loop's first block starts with what was
 known before the loop, less what any part of the loop may write, so a value
@@ -820,8 +824,8 @@ struct or tuple field, or of a list's length or elements address, whose value
 is an object on every path (a parameter, a call's result, a field or element)
 and whose memory nothing in the loop may write (no call, no raw store, no
 write to that field) may run once before the loop. Such a read can't trap.
-`AIL_OPT_OFF=fwdalias`, `fwdloop` and `fwdhoist` turn the three parts off.
-*(ADR 1142)*
+`AIL_OPT_OFF=fwdalias`, `fwdloop` and `fwdhoist` turn the three parts off, and
+`aliasview` what only the vector loops use. *(ADR 1142)*
 
 ```ail rules=native.fwd.4
 struct Grid
@@ -1176,6 +1180,44 @@ fn main()
     axpy(mut c, a, b, 2.0)
     print(c)
     print([a[i] * 0.5 - b[i] for i in 0..a.len()])
+```
+
+Lists made in the function are known apart whatever made them, also after a
+helper is inlined, and so is a list read out of a field before the loop's own
+list is made:
+
+```ail tool=perf,--explain,rows,FILE expect=elements rules=native.vec.4,native.fwd.4
+struct Bank
+    ae List[float]
+    bi List[float]
+
+fn rows(xs List[float], f Bank, c int) List[float]
+    ae := f.ae
+    bi := f.bi
+    mut z := List[float]()
+    for m in 0..4
+        z.extend([xs[m + ch] * ae[ch] + bi[ch] for ch in 0..c])
+    z
+
+fn main()
+    xs := [0.5 for _i in 0..20]
+    print(rows(xs, Bank(ae: xs, bi: xs), 9).len())
+```
+
+```ail tool=perf,--explain,sweep,FILE expect=elements rules=native.vec.4,native.fwd.4
+fn sweep(n int, k List[float]) float
+    mut s := [1.0 for _i in 0..n * k.len()]
+    mut u := [0.0 for _i in 0..n]
+    for i in 0..k.len()
+        b := i * n
+        for j in 0..u.len()
+            e := s[b + j] * k[i]
+            s[b + j] = e
+            u[j] = u[j] + e
+    u[0]
+
+fn main()
+    print(sweep(9, [0.5, 2.0]))
 ```
 
 **native.vec.5** — A loop that native.vec.4 takes may run four iterations at

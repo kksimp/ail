@@ -254,11 +254,18 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
         if not lane.contains(x)
             return false
     # Accesses at two different counters need lists that are apart.
+    mut doubt := List[List[int]]()
     for x in access
         if x.op != "stx"
             continue
         for y in access
             if not vmap_same_index(offs, x, y) and not alias_apart(g, defs, x.arg(0), y.arg(0))
+                doubt.push([x.arg(0), y.arg(0)])
+    # The rest take a look at the whole function.
+    if doubt.len() > 0
+        view := alias_view(g)
+        for pair in doubt
+            if not alias_apart_in(g, defs, view, pair[0], pair[1])
                 return false
     # Singles in single-precision lanes (native.vec.14) when every `float` operation is an `f32` one; over
     # `List[float]` too when every load is rounded to `f32` at once and every store is of an `f32` (`vmap_wide_ps`):
