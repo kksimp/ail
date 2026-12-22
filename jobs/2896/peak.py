@@ -22,7 +22,7 @@ def held(pid):
     return kb
 
 
-with open(out, "wb") as fo, open(err, "w") as fe:
+with open(out, "wb") as fo, open(err, "w", buffering=1) as fe:
     p = subprocess.Popen(cmd, stdout=fo, stderr=subprocess.PIPE, text=True)
 
     def read():
