@@ -536,7 +536,11 @@ where the guard tests `0 <= a` and that the loop's bound is at most
 `xs.len() - a` (one less for the falling `j` of a two-pointer loop). The guard
 covers every pass the bound allows, so a loop that would leave early runs with
 its checks when the list is shorter than that, and traps where it did.
-*(ADR 1062)*
+The fixed `a` may also be a sum, difference or product that the loop computes from
+fixed values and constants, as in `xs[2 * n + i]`: the guard computes it, after
+testing that its operands are within +-2^30, so that it can't overflow there.
+Otherwise the loop runs as written, and an overflow traps on the pass it did.
+`AIL_OPT_OFF=ivoffset` turns this part off. *(ADR 1062, ADR 1684)*
 
 ```ail rules=native.bce.16
 fn count_after(xs List[int], k int) int
@@ -1310,6 +1314,28 @@ fn main()
     mut out := [1.0 for _ in 0..9]
     mix(mut out, vc, 6, 0.25)
     print(out)
+```
+
+The offset may be computed in the index itself (native.bce.16):
+
+```ail tool=perf,--explain,taps,FILE expect=elements rules=native.vec.8,native.bce.16
+fn taps(mut y List[float], w List[float])
+    n := y.len()
+    for c in 0..n
+        y[c] = w[c] + w[2 * n + c]
+
+fn main()
+    mut y := [0.0 for _ in 0..5]
+    taps(mut y, [x.to_float() for x in 0..15])
+    print(y)
+```
+
+```ail tool=perf,--explain,conv2,FILE expect=elements rules=native.vec.8,native.bce.16
+fn conv2(a List[float], b List[float], wt List[float], w int) List[float]
+    [a[i] * wt[2 * w + i] + b[i] * wt[3 * w + i] for i in 0..w]
+
+fn main()
+    print(conv2([1.0, 2.0, 3.0], [0.5, 0.5, 0.5], [x.to_float() for x in 0..12], 3))
 ```
 
 **native.vec.9** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `i` of two
