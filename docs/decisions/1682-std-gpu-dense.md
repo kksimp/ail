@@ -61,14 +61,14 @@ bad that tile is on the M2, not how fast this product is. `half` buys f16 weight
 
 The whole window of 32 such layers, with norms, residuals and `attn_flash_mx` over every position, takes 1,300 ms.
 
-One token, f16 weights, a prototype of `dense_gemv` with the same loops against the 8-token tile that `job` took before
-(`tools/gpu/layer/decbench.ail` at 94c8883f, best of 5):
+One decoder token, f16 weights, `tools/gpu/layer/decbench.ail`, best of 5. Two tokens take the 8-token tile, as one did before:
 
-| Rows x columns | `dense_gemv`, ms |
-|---|---|
-| 1280 x 1280 | 0.052 |
-| 5120 x 1280 | 0.156 |
-| 1280 x 5120 | 0.158 |
-| 51866 x 1280 | 1.545 |
+| Rows x columns | 1 token, ms | 2 tokens, ms |
+|---|---|---|
+| 1280 x 1280 | 0.060 | 0.125 |
+| 5120 x 1280 | 0.168 | 0.234 |
+| 1280 x 5120 | 0.169 | 0.424 |
+| 51866 x 1280 | 1.685 | 2.205 |
 
-A whole decoder token (4 such layers with self and cross attention, then the logits) went from 8.19 to 4.62 ms.
+A whole decoder token (4 such layers with self and cross attention, no GELU, then the logits) takes 4.75 ms; it took 8.19 ms when one
+token used the tile.
