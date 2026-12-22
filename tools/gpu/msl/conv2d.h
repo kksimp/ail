@@ -8,13 +8,17 @@
 // ceil(kh / sh) x ceil(kw / sw) steps whose windows overlap there. The filters are read where they are, never rearranged.
 #include "tile.h"
 
+// a / b for 0 <= a < 2^20 with `inv` = 1 / b: the loads divide at every step, and an integer division costs many times as much.
+// Exact: (a + 0.5) / b is at least 0.5 / b from a whole number, more than 2^20 / b times the error of a few ulps.
+static inline int c2_div(int a, float inv) { return int((float(a) + 0.5f) * inv); }
+
 // Four activations of a token from its number `k` on, of `total`: its first tap is at (hy, wx).
-static inline float4 c2_x(device const float *x, int k, int total, int cin, int jx, int hy, int wx, int dly, int dlx, int h, int w,
-                          int xs) {
+static inline float4 c2_x(device const float *x, int k, int total, int cin, int jx, float icin, float ijx, int hy, int wx, int dly,
+                          int dlx, int h, int w, int xs) {
     float4 r = float4(0.0f);
     if (cin % 4 == 0) {
-        int tap = k / cin;
-        int m = tap / jx;
+        int tap = c2_div(k, icin);
+        int m = c2_div(tap, ijx);
         int hi = hy + m * dly;
         int wi = wx + (tap - m * jx) * dlx;
         if (k < total && hi >= 0 && hi < h && wi >= 0 && wi < w)
@@ -22,8 +26,8 @@ static inline float4 c2_x(device const float *x, int k, int total, int cin, int 
     } else {
         float z[4];
         for (int c = 0; c < 4; c++) {
-            int tap = (k + c) / cin;
-            int m = tap / jx;
+            int tap = c2_div(k + c, icin);
+            int m = c2_div(tap, ijx);
             int hi = hy + m * dly;
             int wi = wx + (tap - m * jx) * dlx;
             z[c] = 0.0f;
@@ -37,20 +41,20 @@ static inline float4 c2_x(device const float *x, int k, int total, int cin, int 
 
 // Four weights of a transposed convolution's row from its number `k` on: filter `f`, output position (ry, rx) past a step, so
 // tap (m, n) is the filter's tap (ry + (jy - 1 - m) * sh, rx + (jx - 1 - n) * sw), zero where the kernel has no such tap.
-static inline float4 c2_wt(device const DN_W *f, int k, int total, int cin, int jy, int jx, int ry, int rx, int sh, int sw, int kh,
-                           int kw) {
+static inline float4 c2_wt(device const DN_W *f, int k, int total, int cin, int jy, int jx, float icin, float ijx, int ry,
+                           int rx, int sh, int sw, int kh, int kw) {
     float4 r = float4(0.0f);
     if (cin % 4 == 0) {
-        int tap = k / cin;
-        int m = tap / jx;
+        int tap = c2_div(k, icin);
+        int m = c2_div(tap, ijx);
         int ky = ry + (jy - 1 - m) * sh;
         int kx = rx + (jx - 1 - (tap - m * jx)) * sw;
         if (k < total && ky < kh && kx < kw) r = dn_w(f + long(ky * kw + kx) * long(cin) + long(k - tap * cin), 4);
     } else {
         float z[4];
         for (int c = 0; c < 4; c++) {
-            int tap = (k + c) / cin;
-            int m = tap / jx;
+            int tap = c2_div(k + c, icin);
+            int m = c2_div(tap, ijx);
             int ky = ry + (jy - 1 - m) * sh;
             int kx = rx + (jx - 1 - (tap - m * jx)) * sw;
             z[c] = 0.0f;
@@ -68,9 +72,10 @@ static inline float4 c2_wt(device const DN_W *f, int k, int total, int cin, int 
 static inline void c2_put(device float *out, device const float *bias, device const float *res, int t, int r, float s, int nkx, int oc,
                           int sy, int sx, int oy, int ox, int oh, int ow, int ostride, int obase, int flags, float slope, float scale) {
     int a = t / nkx;
-    int phase = r / oc;
+    // only a transposed convolution has more rows than filters
+    int phase = (flags & 8) != 0 ? r / oc : 0;
     int o = r - phase * oc;
-    int ry = phase / sx;
+    int ry = (flags & 8) != 0 ? phase / sx : 0;
     int y = a * sy + oy + ry;
     int x = (t - a * nkx) * sx + ox + (phase - ry * sx);
     if (y >= 0 && y < oh && x >= 0 && x < ow) {
@@ -144,30 +149,47 @@ kernel void conv2d(
     int r0 = (int(tg) % nrt) * DN_BN;
     int t0 = (int(tg) / nrt) * DN_BM;
     device const float *xp = x + long(xat);
+    float icin = 1.0f / float(cin);
+    float ijx = 1.0f / float(jx);
+    // where this thread's tokens start in the picture and its rows in the weights: the same at every step
+    int hy[DN_NX];
+    int wx[DN_NX];
+    bool xl[DN_NX];
+    for (int q = 0; q < DN_NX; q++) {
+        int e = int(tid) + 128 * q;
+        int t = t0 + e / 8;
+        int a = t / nkx;
+        hy[q] = a * sty - pady;
+        wx[q] = (t - a * nkx) * stx - padx;
+        xl[q] = e < DN_BM * 8 && t < ntok;
+    }
+    long wo[DN_NW];
+    int ry[DN_NW];
+    int rx[DN_NW];
+    bool wl[DN_NW];
+    for (int q = 0; q < DN_NW; q++) {
+        int r = r0 + (int(tid) * DN_NW + q) / 8;
+        int phase = tr ? r / oc : 0;
+        ry[q] = tr ? phase / nx : 0;
+        rx[q] = phase - ry[q] * nx;
+        wo[q] = long(wat) + long(r - phase * oc) * long(kn);
+        wl[q] = r < rows;
+    }
     for (int k0 = 0; k0 < cols; k0 += 32) {
         float4 u[DN_NX];
         float4 v[DN_NW];
         for (int q = 0; q < DN_NX; q++) {
-            int e = int(tid) + 128 * q;
-            int t = t0 + e / 8;
-            int a = t / nkx;
             u[q] = float4(0.0f);
-            if (e < DN_BM * 8 && t < ntok)
-                u[q] = c2_x(xp, k0 + e % 8 * 4, cols, cin, jx, a * sty - pady, (t - a * nkx) * stx - padx, dh, dw, ih, iw, xs_);
+            if (xl[q]) u[q] = c2_x(xp, k0 + int(tid) % 8 * 4, cols, cin, jx, icin, ijx, hy[q], wx[q], dh, dw, ih, iw, xs_);
         }
         for (int q = 0; q < DN_NW; q++) {
-            int e = int(tid) * DN_NW + q;
-            int r = r0 + e / 8;
-            int k = k0 + e % 8 * 4;
-            int phase = r / oc;
-            int ry = phase / nx;
-            device const DN_W *f = w + long(wat) + long(r - phase * oc) * long(kn);
+            int k = k0 + (int(tid) * DN_NW + q) % 8 * 4;
             v[q] = float4(0.0f);
-            if (r < rows) {
+            if (wl[q]) {
                 if (tr) {
-                    v[q] = c2_wt(f, k, cols, cin, jy, jx, ry, phase - ry * nx, sh, sw, kh, kw);
+                    v[q] = c2_wt(w + wo[q], k, cols, cin, jy, jx, icin, ijx, ry[q], rx[q], sh, sw, kh, kw);
                 } else if (k < cols) {
-                    v[q] = dn_w(f + long(k), cols - k);
+                    v[q] = dn_w(w + wo[q] + long(k), cols - k);
                 }
             }
         }
