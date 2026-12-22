@@ -874,7 +874,7 @@ thread pool. So does every loop `conc.par.2–4` prove independent, unless
 `AIL_PARALLEL=0` or the run is deterministic (`conc.par.9`). A loop on the pool
 must also write only list elements, `int` accumulators, each accumulator by
 one `+=` outside nested loops, and lists it builds (`conc.par.16`); any other loop, a loop that captures a handle
-or a `ref`, and a loop with fewer than twice as many iterations as the workers
+or a `ref`, a loop that calls a function value (a local closure), and a loop with fewer than twice as many iterations as the workers
 it would use (`conc.par.17`), runs in order, as does one `conc.par.21` has learned is too small. Its body may read fields, `match`, bind with
 `if x :=`, `x := e else ...` and `a, b := e`, and make tuples, maps, sets and comprehensions; it
 may not use `?`, read a field as `self.f`, or write a field of a variable it doesn't declare.
