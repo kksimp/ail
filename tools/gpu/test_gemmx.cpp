@@ -53,6 +53,7 @@ static uchar4 operator>>(uchar4 a, uchar4 b) { return uchar4(uchar(a.x >> b.x), 
 static float4 fma(float4 a, float4 b, float4 c) {
     return float4(std::fma(a.x, b.x, c.x), std::fma(a.y, b.y, c.y), std::fma(a.z, b.z, c.z), std::fma(a.w, b.w, c.w));
 }
+static float4 operator*(float4 a, float s) { return float4(a.x * s, a.y * s, a.z * s, a.w * s); }
 using std::fma;
 struct ulong2 {
     ulong x, y;
