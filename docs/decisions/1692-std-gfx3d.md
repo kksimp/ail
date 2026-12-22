@@ -18,7 +18,7 @@ AIL had GPU compute and 2D drawing, but no meshes, camera, depth buffer, lightin
 
 **Hardware pipelines, written in AIL.** The renderer is AIL over the platform's graphics API: Metal on macOS, Vulkan on Linux and Windows. The app host draws no 3D. A CPU rasteriser with the same rules runs where there is no supported GPU and is the reference for the GPU backends.
 
-**Frames go from the GPU to the window with no copy, on every system.** **So far only macOS does.** Windows and Linux render on the GPU and then copy each frame through the CPU into the shared mapping of ADR 0957; the direct window on both is the next change to this design, ahead of the features listed after it. The host is a separate process. On macOS the two share an IOSurface, which the host sets as a layer's contents under the canvas's ops. An IOSurface reaches the host as a Mach port, sent once over a name the host takes at the program's request. The program waits for the GPU, then names the surface by its number. Three surfaces are used in turn. The shared-memory route of ADR 0957 stays for hosts and renderers without this, and `AIL_3D_PRESENT=copy` selects it for comparison.
+**Frames go from the GPU to the window with no copy, on every system.** **So far macOS and Linux on X11 do.** Windows, and Linux under Wayland, render on the GPU and then copy each frame through the CPU into the shared mapping of ADR 0957. The Windows host has the same child window as X11, off unless `AIL_3D_PRESENT=direct`, until `tools/job3d/job.ps1` passes on a Windows GPU: it may turn out that a driver will not present to another process's window, and then the program has to make the child itself. The host is a separate process. On macOS the two share an IOSurface, which the host sets as a layer's contents under the canvas's ops. On X11 the host instead makes a child window inside the canvas, which takes no input, and the program presents its own Vulkan swapchain to it; since that window covers the canvas, the host draws the canvas's ops into shared memory and the program blends them over each frame, so only the overlay crosses the CPU, and only when it changes. A dma-buf imported by the host was rejected: GTK 3 draws with cairo and would copy it back to the CPU. Wayland gives one process no way to draw into another's window. An IOSurface reaches the host as a Mach port, sent once over a name the host takes at the program's request. The program waits for the GPU, then names the surface by its number. Three surfaces are used in turn. The shared-memory route of ADR 0957 stays for hosts and renderers without this, and `AIL_3D_PRESENT=copy` selects it for comparison.
 
 **The 3D view is a `std.app` canvas.** Panels and controls are ordinary nodes, the canvas's ops are drawn over the picture, and its mouse, wheel and key events arrive as usual.
 
@@ -28,10 +28,10 @@ AIL had GPU compute and 2D drawing, but no meshes, camera, depth buffer, lightin
 
 1. Scene, meshes (with extruded outlines), camera, one light, picking, CPU rasteriser, Metal pipeline with depth and 4x MSAA, the window view with its overlay, the macOS host.
 2. Vulkan backend for Linux and Windows (software Vulkan for tests).
-3. The direct window in the Windows and Linux hosts: the next change.
-4. Transparency (rings), particles and arcs, text labels placed from world positions.
-5. A soft shadow map, more lights, materials (roughness, metalness), textures.
-6. 3D inside `std.gfx` games; model loading; user shaders.
+3. The direct window in the Linux (X11) and Windows hosts.
+4. Transparency (rings): `Instance.alpha`, drawn after the opaque items, farthest first, front faces only. Placing labels and the pointer: `Camera.project` and `Camera.on_plane`, with the labels themselves in the 2D overlay. Lines and arcs: `gfx3d.tube` and `gfx3d.arc` build ordinary meshes, so every renderer draws them unchanged. Particles are small instances.
+5. A soft shadow map: one 2048 map fitted to the scene each frame, 3 by 3 samples, the same formula in the CPU, SPIR-V and MSL versions. In Vulkan the map is copied into a storage buffer, so the shaders need no sampler. Model files: OBJ and binary glTF read in AIL into one mesh per material (std.gfx3d.15, .16). Textures (std.gfx3d.17, .18) are sampled trilinearly from mipmaps the library makes itself, so every renderer reads the same levels; texture alpha is not used yet. Point lights (up to 32, no shadows) and a Blinn highlight per instance (std.gfx3d.21, .22) need the pixel's place in the world, so those scenes use a third shader variant; scenes without either keep the cheaper ones. Then roughness and metalness materials.
+6. 3D inside `std.gfx` games; user shaders.
 
 ## Rejected alternatives
 

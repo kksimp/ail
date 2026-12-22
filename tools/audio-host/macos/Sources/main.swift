@@ -5,8 +5,8 @@
 // `write BASE64`, `clock`, `pause`, `resume`, `flush` -> `played N buffered M`,
 // `close_stream` -> `ok`. Audio is little-endian 16-bit PCM, interleaved;
 // `writef BASE64` queues 32-bit floats (std.audio.13). The status line ends
-// `routes R`, the output changes so far (std.audio.14). Input (std.audio.15)
-// is in Input.swift.
+// `routes R delay D`, the output changes so far (std.audio.14) and the output's
+// own delay in frames (std.audio.41). Input (std.audio.15) is in Input.swift.
 
 import AVFoundation
 import Foundation
@@ -88,7 +88,7 @@ func record(ms: Int, rate: Double, ch: Int) {
 
 
 /// A running output stream (spec std.audio.12): chunks queue on one player node;
-/// `played` counts frames the device has finished, `scheduled` frames queued.
+/// `played` counts frames that have been heard, `scheduled` frames queued.
 /// With `--null` (or AIL_AUDIO_NULL=1) there is no device: the clock runs in real
 /// time, so a test needs no sound hardware.
 let nullMode: Bool = {
@@ -171,13 +171,24 @@ final class OutStream {
     func pause() { lock.lock(); if silent { tick() }; paused = true; lock.unlock(); if !silent { node.pause() } }
     func resume() { lock.lock(); if silent { tick() }; paused = false; lock.unlock(); if !silent { node.play() } }
 
+    /// The frames between the engine taking a frame and it being heard (std.audio.41):
+    /// the device's own delay, or the whole path below the player where that is longer.
+    /// `.dataPlayedBack` already waits for it, so `played` is what has been heard.
+    /// Called without `lock`: the engine calls `outputChanged`, which takes it.
+    func delay() -> Int {
+        if silent { return 0 }
+        let s = max(node.outputPresentationLatency, engine.outputNode.presentationLatency)
+        return s.isFinite && s > 0 ? Int((s * rate).rounded()) : 0
+    }
+
     func status() -> String {
+        let late = delay()
         lock.lock(); defer { lock.unlock() }
         if silent {
             tick()
             played = Int(nplayed)
         }
-        return "played \(played) buffered \(scheduled - played) routes \(routes)"
+        return "played \(played) buffered \(scheduled - played) routes \(routes) delay \(late)"
     }
 
     func close() {

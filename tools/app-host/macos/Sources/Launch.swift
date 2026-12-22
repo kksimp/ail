@@ -66,6 +66,11 @@ enum Launcher {
         env["AIL_APP_RELAY"] = sockPath
         // The bundle's path, so the program finds its other files (helpers, resources).
         env["AIL_APP_BUNDLE"] = Bundle.main.bundlePath
+        // What `ail package` puts in the bundle (tool.package.5): the sound program and the app's files.
+        let audio = exe.deletingLastPathComponent().appendingPathComponent("ail-audio-host").path
+        if FileManager.default.isExecutableFile(atPath: audio) { env["AIL_AUDIO_HOST"] = audio }
+        if let files = Bundle.main.resourceURL?.appendingPathComponent("files").path,
+           FileManager.default.fileExists(atPath: files) { env["AIL_APP_FILES"] = files }
         p.environment = env
         p.standardInput = FileHandle.nullDevice
         // `AILProgramLog`: a file under the home folder that gets the program's standard error

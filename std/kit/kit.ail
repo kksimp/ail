@@ -159,6 +159,9 @@ pub struct Ui
     pub drag Hit? = none
     ## The pop-up menu a picker opened, until the host answers.
     pub popup app.Popup? = none
+    ## The widget that opened `popup`. `Popup.id` is the canvas it is drawn on,
+    ## which is where the host shows the menu (std.app.18).
+    pub popup_for str = ""
     ## Whether the host sends `down` and `up` (std.app.27); until it does,
     ## a `click` fires the hit.
     pub downs bool = false
@@ -265,7 +268,7 @@ pub fn Ui.handle(mut self, ev app.Event, hits List[Hit]) List[Act]
                 self.drag = none
             elif h := top_hit(hits, ev.x, ev.y)
                 if hit_key(h) == self.pressed
-                    self.fire(h, mut out)
+                    self.fire(h, ev.id, mut out)
             self.pressed = ""
         Click =>
             if not self.downs and ev.text == "left"
@@ -273,26 +276,32 @@ pub fn Ui.handle(mut self, ev app.Event, hits List[Hit]) List[Act]
                     if h.part == "slider"
                         out.push(Act.Value(id: h.id, v: slider_value(h, ev.x), done: true))
                     else
-                        self.fire(h, mut out)
+                        self.fire(h, ev.id, mut out)
         Popup =>
             if p := self.popup
-                if p.id == ev.id
+                # An app that maps the answer to its widget sends the widget's id.
+                if p.id == ev.id or self.popup_for == ev.id
+                    id := self.popup_for
                     self.popup = none
+                    self.popup_for = ""
                     for i in 0..p.items.len()
                         if p.items[i] == ev.text
-                            out.push(Act.Pick(id: ev.id, index: i))
+                            out.push(Act.Pick(id: id, index: i))
                             break
         _ =>
             return out
     out
 
-fn Ui.fire(mut self, h Hit, mut out List[Act])
+## Fires `h`, a hit of canvas `canvas` (the event's `id`).
+fn Ui.fire(mut self, h Hit, canvas str, mut out List[Act])
     match h.part
         "toggle" => out.push(Act.Toggle(id: h.id, on: h.v == 0.0))
         "inc" => out.push(Act.Step(id: h.id, by: 1))
         "dec" => out.push(Act.Step(id: h.id, by: -1))
         "seg" => out.push(Act.Pick(id: h.id, index: h.v.to_int()))
-        "popup" => self.popup = popup_of(h.id, h.x, h.y + h.h, h.items)
+        "popup" =>
+            self.popup = popup_of(if canvas != "" then canvas else h.id, h.x, h.y + h.h, h.items)
+            self.popup_for = h.id
         _ => out.push(Act.Press(id: h.id))
 
 fn top_hit(hits List[Hit], x float, y float) Hit?

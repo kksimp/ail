@@ -13,6 +13,12 @@ func sansLine() -> Double {
     return Double(ceil(f.ascender - f.descender + f.leading))
 }
 
+/// Whether `s` holds one of AppKit's stand-ins for a key with no character (F13, Find, Undo; U+F700 up).
+/// They are not text, so no `key` event carries them (std.app.5). U+F8FF, the Apple logo, is text.
+func isFunctionKey(_ s: String) -> Bool {
+    s.unicodeScalars.contains { (0xF700...0xF7FF).contains($0.value) }
+}
+
 func color(_ c: Int) -> NSColor {
     NSColor(srgbRed: CGFloat((c >> 16) & 0xff) / 255, green: CGFloat((c >> 8) & 0xff) / 255,
             blue: CGFloat(c & 0xff) / 255, alpha: 1)
@@ -161,6 +167,7 @@ struct CanvasRep: NSViewRepresentable {
         let v = CanvasView()
         v.canvasId = id
         v.ops = ops
+        v.dropsChanged()
         return v
     }
 
@@ -199,6 +206,27 @@ final class CanvasView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil && reported != .zero { reportSize() }
+    }
+
+    // std.app.51: files dragged from Finder, taken only while the app wants them.
+    func dropsChanged() {
+        if Drops.enabled { registerForDraggedTypes([.fileURL]) } else { unregisterDraggedTypes() }
+    }
+
+    private func draggedFiles(_ s: NSDraggingInfo) -> [URL] {
+        let only: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        return s.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: only) as? [URL] ?? []
+    }
+
+    override func draggingEntered(_ s: NSDraggingInfo) -> NSDragOperation { draggedFiles(s).isEmpty ? [] : .copy }
+    override func draggingUpdated(_ s: NSDraggingInfo) -> NSDragOperation { .copy }
+
+    override func performDragOperation(_ s: NSDraggingInfo) -> Bool {
+        let files = draggedFiles(s)
+        if files.isEmpty { return false }
+        let p = convert(s.draggingLocation, from: nil)
+        Drops.send(files, id: canvasId, x: p.x, y: p.y)
+        return true
     }
 
     /// `resize` (std.app.5) with the edge-mode insets (std.app.25).
@@ -400,14 +428,18 @@ final class CanvasView: NSView {
     override func scrollWheel(with e: NSEvent) {
         // Points, positive when the content should move up (scrolling down).
         let k: CGFloat = e.hasPreciseScrollingDeltas ? 1 : 16
+        let p = convert(e.locationInWindow, from: nil)
         var f = mods(e)
         f["id"] = canvasId
+        f["x"] = p.x
+        f["y"] = p.y
         f["dx"] = -e.scrollingDeltaX * k
         f["dy"] = -e.scrollingDeltaY * k
         Outbox.shared.send("scroll", f)
     }
 
     override func keyDown(with e: NSEvent) {
+        if MenuBar.shared.takes(e) { return } // std.app.50: a menu's shortcut is not also a `key`
         // std.app.23 (ADR 0978): Command-V brings the clipboard's text as `paste`.
         if e.modifierFlags.contains(.command), e.keyCode == 9,
            let s = NSPasteboard.general.string(forType: .string) {
@@ -470,7 +502,11 @@ final class CanvasView: NSView {
 
     /// One `key` event per grapheme of committed text, with the modifiers of the key that committed it.
     func sendText(_ s: String) {
-        for ch in s {
+        // A Command or Control chord is a shortcut, never text (kksimp/ail#2853).
+        let now = NSApp.currentEvent
+        if let e = keyEvent ?? (now?.type == .keyDown ? now : nil),
+           e.modifierFlags.contains(.command) || e.modifierFlags.contains(.control) { return }
+        for ch in s where !isFunctionKey(String(ch)) {
             var f: [String: Any] = keyEvent.map { mods($0) } ?? [:]
             f["id"] = canvasId
             f["text"] = String(ch)
@@ -515,6 +551,7 @@ final class CanvasView: NSView {
         case 51: return "backspace"
         case 117: return "delete"
         case 53: return "escape"
+        case 114: return "insert" // the Help key, where other keyboards have Insert
         case 126: return "up"
         case 125: return "down"
         case 123: return "left"
@@ -538,7 +575,8 @@ final class CanvasView: NSView {
         default: break
         }
         let chord = e.modifierFlags.contains(.control) || e.modifierFlags.contains(.command)
-        return (chord ? e.charactersIgnoringModifiers : e.characters) ?? ""
+        let s = (chord ? e.charactersIgnoringModifiers : e.characters) ?? ""
+        return isFunctionKey(s) ? "" : s
     }
 }
 

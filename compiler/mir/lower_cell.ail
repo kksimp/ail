@@ -1,4 +1,4 @@
-## `mut` parameters of `int`, `bool` and `char` (own.param.2). The caller
+## `mut` parameters of numbers, text, enums and optionals (own.param.2). The caller
 ## passes a cell of one word holding the argument's value, the sig says
 ## `*(T)`, a one-element tuple that no program can write, and the callee binds the name to the value read from the cell and
 ## writes every assignment back to it (`assign_param`). After the call the
@@ -57,7 +57,7 @@ fn Lower.declare_param(mut self, p ast.Param, ty Ty, v int)
             return none
         place = a.value
     v := lower_value(a.value, t)?
-    cell := self.new_cell(convert(v, t, at))
+    cell := self.new_cell(convert(v, t, at), t)
     cells.push(Cell(key: key, place: place, cell: cell, ty: t, pos: at))
     cell
 
@@ -77,9 +77,15 @@ fn Lower.cells_back(mut self, cells List[Cell])
         else
             write_var(c.key, cur, assign_param(c.key, c.ty, back, c.pos))
 
-## A cell of one word holding `v`.
-fn Lower.new_cell(mut self, v int) int
-    cell := call("rt.alloc", [konst(8, Ty.Int), konst(11, Ty.Int)], Ty.Int)
+## A cell of one word holding `v`, of type `t`. The collector reads a cell that may hold an object: while the call
+## runs, it can be all that keeps the value alive (mem.gc.1, #2993).
+fn Lower.new_cell(mut self, v int, t Ty) int
+    kind := match t
+        # `KIND_ATOMIC`: no pointers inside.
+        Int | Bool | Char | Float => 11
+        # `KIND_ENV`: every word is read.
+        _ => 13
+    cell := call("rt.alloc", [konst(8, Ty.Int), konst(kind, Ty.Int)], Ty.Int)
     store(cell, 0, v)
     cell
 
@@ -123,7 +129,7 @@ fn Lower.recv_arg(
     e := self.recv_place(rcv, r, pos) else
         problem(pos, "this `mut self` receiver isn't a variable, field or element")
         return none
-    cell := self.new_cell(r.id)
+    cell := self.new_cell(r.id, ct)
     cells.push(Cell(key: "", place: e, cell: cell, ty: ct, pos: pos))
     cell
 

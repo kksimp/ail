@@ -1,0 +1,54 @@
+# type.bytes.103 (ADR 1660 amendment): `mm32_conv` gives the in-order fused chain written out over the numbers at its
+# starts, for heads mod 6, ragged `n`, several starts in any order, runs longer than one of the kernel, and a filled `out`.
+fn value(i int, salt int) float
+    h := (i * 7919 + salt * 104729) % 1009
+    if h == 3
+        return 0.0 - 0.0
+    (h - 500).to_float() * 0.0371
+
+fn same(x float, y float) bool
+    x == y and (x != 0.0 or 1.0 / x == 1.0 / y)
+
+fn fma32(a float, b float, c float) float
+    a.mul_add(b, c).to_f32().to_float()
+
+fn main()
+    mut bad := 0
+    mut shapes := 0
+    for shape in [
+        (1, 1, 1, 1, [0]),
+        (5, 2, 6, 24, [3, 0, 11]),
+        (9, 24, 72, 48, [100, 5, 200]),
+        (6, 16, 16, 16, [0, 48, 96, 144, 192, 240, 288]),
+        (13, 1, 600, 17, [2, 7]),
+        (100, 48, 144, 40, [0, 500]),
+        (7, 0, 20, 32, [9]),
+        (8, 3, 5, 0, [4]),
+    ]
+        rep, step, k, n, ts := shape
+        mut most := 0
+        for t in ts
+            most = most.max(t)
+        q := [value(i, 1).to_f32() for i in 0..most + (rep - 1) * step + k]
+        nk := ts.len() * k
+        mut wb := [7.to_u8(), 9.to_u8()]
+        for jp in 0..(n + 15) / 16
+            for p in 0..nk
+                for l in 0..16
+                    r := 16 * jp + l
+                    wb.push_f32_le(if r < n then value(r * nk + p, 2) else 0.0)
+        w := bytes.from_list(wb)
+        mut out := [42.0.to_f32()]
+        out.mm32_conv(q, ts, rep, step, k, w, 2, n)
+        if out.len() != 1 + rep * n
+            bad += 1
+        for j in 0..rep
+            for r in 0..n
+                mut s := 0.0
+                for p in 0..nk
+                    x := q[ts[p / k] + j * step + p % k].to_float()
+                    s = fma32(x, value(r * nk + p, 2).to_f32().to_float(), s)
+                if not same(out[1 + j * n + r].to_float(), s)
+                    bad += 1
+        shapes += 1
+    print("shapes {shapes}, mismatches {bad}")

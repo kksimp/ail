@@ -744,7 +744,8 @@ fn win_pipe_take(h int, buf int, cap int, n int) int
 ## Start `cmd` with `args` on three pipes: the process handle, or 0 with the
 ## error slot set. The parent's ends of the child's input, output and error
 ## are left in `st` + 32, + 40 and + 48 and its process id at `st` + 56 (`st`
-## is a block of 64 zeroed bytes). `ibuf` sizes the input pipe; -1 starts it
+## is a block of 64 zeroed bytes), and at `st` its job when it has a memory
+## limit. `ibuf` sizes the input pipe; -1 starts it
 ## detached, with no pipes (std.proc.17).
 fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     exe := win_find(proc_opt_cmd(cmd, opts))
@@ -828,7 +829,11 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     proc_flush()
     app := if script then 0 else wexe
     # CREATE_NO_WINDOW, and CREATE_UNICODE_ENVIRONMENT with a block of our own.
-    flags := if wenv != 0 then 134217728 + 1024 else 134217728
+    mut flags := if wenv != 0 then 134217728 + 1024 else 134217728
+    # CREATE_SUSPENDED: with a memory limit the child joins its job before it runs (std.proc.22).
+    limited := mw_wanted(opts)
+    if limited
+        flags += 4
     ok := import_call("CreateProcessW", app, wline, 0, 0, 1, flags, wenv, wcwd, si, pi)
     if ok == 0
         code := import_call("GetLastError", 0, 0, 0, 0)
@@ -844,6 +849,9 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
         elif code == 5
             kind = "permission"
         return proc_fail(cmd, kind, at)
+    if limited
+        store64(st, mw_job_new(load64(pi)))
+        import_call("ResumeThread", load64(pi + 8), 0, 0, 0)
     win_close_h(load64(pi + 8))
     win_close_h(in_r)
     win_close_h(out_w)
@@ -898,20 +906,30 @@ fn win_stdin_ready(ms int) bool
         return true
     if kind == 3
         start := win_tick()
-        multi := load64(global(MULTI)) != 0
-        mut parked := 0
-        if multi
-            parked = blocked_enter()
-        mut ready := true
         while not win_pipe_ready(h)
             if ms >= 0 and win_tick() - start >= ms
-                ready = false
-                break
+                return false
+            if park_turn(1)
+                continue
+            multi := load64(global(MULTI)) != 0
+            mut parked := 0
+            if multi
+                parked = blocked_enter()
             import_call("Sleep", 1, 0, 0, 0)
-        if multi
-            blocked_leave(parked)
-        return ready
+            if multi
+                blocked_leave(parked)
+        return true
     import_call("WaitForSingleObject", h, ms, 0, 0) == 0
+
+## Before a read of standard input: while it is an empty pipe and other tasks need this
+## worker, let them run. A console or a file is read at once, holding the thread.
+fn win_stdin_turns()
+    h := win_h(0)
+    if import_call("GetFileType", h, 0, 0, 0) != 3
+        return
+    while not win_pipe_ready(h)
+        if not park_turn(2)
+            return
 
 ## The exit status of process `h` once it has ended, as `ps_code` reads it;
 ## -1 while it runs.
@@ -933,15 +951,28 @@ fn win_kill(h int)
 
 ## Wait up to `ms` milliseconds for process `proc`, parked for the collector as `proc_run_core` is on the
 ## other systems: the child may be waiting for a server task of this program (net_tls_serve), whose
-## allocation can start a collection that needs this thread parked (#1711).
-fn win_proc_wait(proc int, ms int)
+## allocation can start a collection that needs this thread parked (#1711). While other tasks need this
+## worker the task parks between looks (`park_turn`). Whether the process has ended.
+fn win_proc_wait(proc int, ms int) bool
+    start := time_mono_ms()
+    while park_turn(if ms < 2 then ms else 2)
+        if import_call("WaitForSingleObject", proc, 0, 0, 0) == 0
+            return true
+        if ms != 4294967295 and time_mono_ms() - start >= ms
+            return false
+    mut left := ms
+    if ms != 4294967295
+        left = ms - (time_mono_ms() - start)
+        if left < 0
+            left = 0
     multi := load64(global(MULTI)) != 0
     mut parked := 0
     if multi
         parked = blocked_enter()
-    import_call("WaitForSingleObject", proc, ms, 0, 0)
+    r := import_call("WaitForSingleObject", proc, left, 0, 0)
     if multi
         blocked_leave(parked)
+    r == 0
 
 ## `run(cmd, args, input, timeout_ms)` on Windows: the `Output` object, or 0
 ## with the error slot set (see `proc_run_with`).
@@ -966,6 +997,7 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
         return 0
     mw := alloc(32, KIND_BYTES)
     mw_init(mw, opts)
+    mw_job_set(mw, load64(st))
     mut ifd := load64(st + 32)
     mut ofd := load64(st + 40)
     mut efd := load64(st + 48)
@@ -1021,25 +1053,28 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
                 en = n
                 moved = true
         if not moved
-            win_proc_wait(proc, 2)
+            _ := win_proc_wait(proc, 2)
         mw_check(mw, proc)
     win_close_h(ofd)
     win_close_h(efd)
     # std.proc.22: a child over its memory limit is watched until it exits.
     while load64(mw) >= 0 and not timed_out and win_exit_raw(proc) < 0
         mw_check(mw, proc)
-        win_proc_wait(proc, MW_STEP)
+        _ := win_proc_wait(proc, MW_STEP)
+    if timed_out
+        mw_job_end(mw)
+    mw_job_close(mw)
     if mw_over(mw)
         win_kill(proc)
-        win_proc_wait(proc, 4294967295)
+        _ := win_proc_wait(proc, 4294967295)
         win_close_h(proc)
         return proc_fail(cmd, "over_memory", at)
     if timed_out
         win_kill(proc)
-        win_proc_wait(proc, 4294967295)
+        _ := win_proc_wait(proc, 4294967295)
         win_close_h(proc)
         return proc_fail(cmd, "timed_out", at)
-    win_proc_wait(proc, 4294967295)
+    _ := win_proc_wait(proc, 4294967295)
     code := win_exit_raw(proc) / 256
     win_close_h(proc)
     store64(ob, on)
@@ -1084,12 +1119,9 @@ fn win_read_nb(h int, buf int, cap int) int
     win_u32(t + 16)
 
 ## `ps_round` on Windows: wait up to `ms` (negative: until something is ready)
-## for output on either stream of the child, then read each stream that has some.
+## for output on either stream of the child, then read each stream that has some. A task
+## that reads a child's output for as long as the child runs shares its worker meanwhile.
 fn win_ps_round(ps int, ms int)
-    multi := load64(global(MULTI)) != 0
-    mut parked := 0
-    if multi
-        parked = blocked_enter()
     start := win_tick()
     mut ro := false
     mut re := false
@@ -1101,12 +1133,10 @@ fn win_ps_round(ps int, ms int)
         if ms > 0 and win_tick() - start >= ms
             break
         # Wakes at once if the child exits, which `ps_reap` then notices.
-        if import_call("WaitForSingleObject", load64(ps + PS_PID), 2, 0, 0) == 0
+        if win_proc_wait(load64(ps + PS_PID), 2)
             ro = win_pipe_ready(load64(ps + PS_OUT))
             re = win_pipe_ready(load64(ps + PS_ERR))
             break
-    if multi
-        blocked_leave(parked)
     if ro or re
         lock(ps + PS_LOCK)
         if ro

@@ -7,6 +7,8 @@
 ## Coordinates are right-handed with y up. Clip space has depth 0 (near) to 1
 ## (far), as Metal and Vulkan do. Matrices are column-major.
 
+use std.image
+
 ## A point or direction in 3D.
 pub struct Vec3
     pub x float
@@ -120,22 +122,48 @@ pub fn camera(eye Vec3, target Vec3, fov float, aspect float) Camera
     view := look_at(eye, target, v3(0.0, 1.0, 0.0))
     Camera(view_proj: perspective(fov, aspect, 0.1, 1000.0).mul(view))
 
+## A camera `distance` from `target` that circles it: `yaw` radians about the y
+## axis (0 looks towards -z) and `pitch` radians above the level, kept just
+## short of straight up and down (std.gfx3d.19).
+pub fn orbit(target Vec3, distance float, yaw float, pitch float, fov float, aspect float) Camera
+    requires distance > 0.0
+    p := pitch.max(-1.55).min(1.55)
+    out := v3(p.cos() * yaw.sin(), p.sin(), p.cos() * yaw.cos())
+    camera(target.plus(out.times(distance)), target, fov, aspect)
+
+## A lamp at a place (std.gfx3d.21): `color` `0xRRGGBB` times `strength` where it
+## is, fading to nothing `reach` away. It casts no shadows.
+pub struct PointLight
+    pub at Vec3
+    pub color int = 0xffffff
+    pub strength float = 1.0
+    pub reach float = 10.0
+
+## The most point lights of a scene; more are left out.
+pub MAX_POINT_LIGHTS := 32
+
 ## One light everywhere (`ambient`) and one from a direction (`diffuse`);
 ## `dir` is the way the light travels (std.gfx3d.4).
 pub struct Light
     pub dir Vec3
     pub ambient float
     pub diffuse float
+    ## Whether solid things cast shadows (std.gfx3d.14).
+    pub shadows bool = false
+    pub points List[PointLight] = []
 
 pub fn default_light() Light
     Light(dir: v3(-0.4, -0.8, -0.45).unit(), ambient: 0.35, diffuse: 0.65)
 
 ## A triangle mesh (std.gfx3d.1): `positions` and `normals` hold x, y, z per
-## vertex, `indices` three vertex numbers per triangle.
+## vertex, `indices` three vertex numbers per triangle. `uvs` holds u, v per
+## vertex, where a texture's picture lies on the mesh: 0, 0 is the picture's top
+## left and 1, 1 its bottom right (std.gfx3d.17).
 pub struct Mesh
     pub positions List[float]
     pub normals List[float]
     pub indices List[int]
+    pub uvs List[float] = []
 
 pub fn Mesh.vertex_count(self) int
     self.positions.len() / 3
@@ -144,9 +172,13 @@ pub fn Mesh.triangle_count(self) int
     self.indices.len() / 3
 
 ## One drawing of a mesh in a frame: `mesh` is the handle the renderer gave it.
-## The mesh is scaled by `scale` (1 on each axis when `none`), turned `turn`
-## radians about the y axis, then moved to `at`. `color` is `0xRRGGBB`; `glow` adds that fraction of the color whatever
-## the light does (std.gfx3d.3).
+## The mesh is scaled by `scale` (1 on each axis when `none`), rolled `roll`
+## radians about the z axis, pitched `pitch` about x, turned `turn` about y, then
+## moved to `at`. `color` is `0xRRGGBB`; `glow` adds that fraction of the color whatever
+## the light does (std.gfx3d.3). `alpha` below 1 shows what lies behind it,
+## and 0 draws nothing (std.gfx3d.11). `texture` is the handle the renderer gave
+## a picture; the picture's colors are multiplied by `color`, so `0xffffff`
+## shows it unchanged (std.gfx3d.17).
 pub struct Instance
     pub mesh int
     pub at Vec3
@@ -154,61 +186,89 @@ pub struct Instance
     pub scale Vec3? = none
     pub turn float = 0.0
     pub glow float = 0.0
+    pub alpha float = 1.0
+    pub texture int? = none
+    pub pitch float = 0.0
+    pub roll float = 0.0
+    ## How brightly the surface mirrors lights, 0 for none, and how small the
+    ## highlight is (std.gfx3d.22).
+    pub shine float = 0.0
+    pub gloss float = 32.0
 
 fn Instance.size(self) Vec3
     self.scale else v3(1.0, 1.0, 1.0)
 
-## The model matrix of `i`: scale, then turn, then move.
-pub fn Instance.model(self) Mat4
-    c := self.turn.cos()
-    s := self.turn.sin()
-    sc := self.size()
-    Mat4(m: [
-        c * sc.x,
-        0.0,
-        0.0 - s * sc.x,
-        0.0,
-        0.0,
-        sc.y,
-        0.0,
-        0.0,
-        s * sc.z,
-        0.0,
-        c * sc.z,
-        0.0,
-        self.at.x,
-        self.at.y,
-        self.at.z,
-        1.0,
-    ])
+## Where the three axes of the mesh point once the item is rolled about z,
+## then pitched about x, then turned about y (std.gfx3d.19).
+fn Instance.axes(self)(Vec3, Vec3, Vec3)
+    ct := self.turn.cos()
+    st := self.turn.sin()
+    cp := self.pitch.cos()
+    sp := self.pitch.sin()
+    cr := self.roll.cos()
+    sr := self.roll.sin()
+    x := v3(ct * cr + st * sp * sr, cp * sr, ct * sp * sr - st * cr)
+    y := v3(st * sp * cr - ct * sr, cp * cr, st * sr + ct * sp * cr)
+    z := v3(st * cp, 0.0 - sp, ct * cp)
+    (x, y, z)
 
-## The matrix that takes the mesh's normals to world space: the turn after the
-## inverse of the scale, so that stretched faces are still lit correctly.
+## The matrix with those columns, moved to `at`.
+fn placed(x Vec3, y Vec3, z Vec3, at Vec3) Mat4
+    Mat4(m: [x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, at.x, at.y, at.z, 1.0])
+
+## The model matrix of `i`: scale, then roll, pitch and turn, then move.
+pub fn Instance.model(self) Mat4
+    x, y, z := self.axes()
+    sc := self.size()
+    placed(x.times(sc.x), y.times(sc.y), z.times(sc.z), self.at)
+
+## The matrix that takes the mesh's normals to world space: the rotation after
+## the inverse of the scale, so that stretched faces are still lit correctly.
 pub fn Instance.normal_matrix(self) Mat4
-    c := self.turn.cos()
-    s := self.turn.sin()
+    x, y, z := self.axes()
     sc := self.size()
     ix := if sc.x == 0.0 then 0.0 else 1.0 / sc.x
     iy := if sc.y == 0.0 then 0.0 else 1.0 / sc.y
     iz := if sc.z == 0.0 then 0.0 else 1.0 / sc.z
-    Mat4(m: [
-        c * ix,
-        0.0,
-        0.0 - s * ix,
-        0.0,
-        0.0,
-        iy,
-        0.0,
-        0.0,
-        s * iz,
-        0.0,
-        c * iz,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-    ])
+    placed(x.times(ix), y.times(iy), z.times(iz), v3(0.0, 0.0, 0.0))
+
+## The widest and tallest a texture is kept.
+pub TEXTURE_SIZE := 4096
+
+## A picture ready to wrap around meshes (std.gfx3d.17): itself and then each
+## copy half as wide and tall, down to one pixel, which distant surfaces use.
+pub struct Texture
+    pub levels List[image.Image]
+
+## The picture half as wide and tall: each pixel the mean of four.
+fn halved(img image.Image) image.Image
+    w := (img.width / 2).max(1)
+    h := (img.height / 2).max(1)
+    mut out := List[u8]()
+    for y in 0..h
+        upper := (y * 2).min(img.height - 1)
+        lower := (y * 2 + 1).min(img.height - 1)
+        for x in 0..w
+            left := (x * 2).min(img.width - 1)
+            right := (x * 2 + 1).min(img.width - 1)
+            for c in 0..4
+                sum := img.pixels[(upper * img.width + left) * 4 + c].to_int()
+                    + img.pixels[(upper * img.width + right) * 4 + c].to_int()
+                    + img.pixels[(lower * img.width + left) * 4 + c].to_int()
+                    + img.pixels[(lower * img.width + right) * 4 + c].to_int()
+                out.push(((sum + 2) / 4).to_u8())
+    image.Image(width: w, height: h, pixels: bytes.from_list(out))
+
+## `img` as a texture. A side longer than `TEXTURE_SIZE` is halved until it fits.
+pub fn texture(img image.Image) Texture
+    mut at := img
+    while at.width > TEXTURE_SIZE or at.height > TEXTURE_SIZE
+        at = halved(at)
+    mut levels := [at]
+    while at.width > 1 or at.height > 1
+        at = halved(at)
+        levels.push(at)
+    Texture(levels: levels)
 
 ## What one frame shows.
 pub struct Scene
@@ -220,10 +280,100 @@ pub struct Scene
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
 
+## Whether drawing the scene needs where each pixel is in the world: it has
+## point lights, or a shiny item (std.gfx3d.21, .22).
+pub fn Scene.needs_lamps(self) bool
+    self.light.points.len() > 0 or self.items.any(|i| i.shine > 0.0)
+
+## The direction towards the camera from `p`.
+pub fn Camera.towards(self, p Vec3) Vec3
+    if eye := self.eye()
+        return eye.minus(p).unit()
+    m := self.view_proj.m
+    # Parallel sight: against the direction in which w, or depth, grows.
+    v3(0.0 - m[2], 0.0 - m[6], 0.0 - m[10]).unit()
+
+## The numbers of the items to draw, in order (std.gfx3d.11): the opaque ones
+## as listed, then the see-through ones, the farthest first. Items with no
+## alpha are left out.
+pub fn Scene.draw_order(self) List[int]
+    mut solid := List[int]()
+    mut clear := List[int]()
+    for i in 0..self.items.len()
+        item := self.items[i]
+        if item.alpha >= 1.0
+            solid.push(i)
+        elif item.alpha > 0.0
+            clear.push(i)
+    clear.sort(by: |i| 0.0 - self.camera.depth_of(self.items[i].at))
+    for i in clear
+        solid.push(i)
+    solid
+
+# ---- Between the screen and the world (std.gfx3d.12) ----
+
+## Where the camera stands, or `none` for one that sees along parallel lines:
+## the point whose clip x, y and w are all zero.
+pub fn Camera.eye(self) Vec3?
+    m := self.view_proj.m
+    a := v3(m[0], m[4], m[8])
+    b := v3(m[1], m[5], m[9])
+    c := v3(m[3], m[7], m[11])
+    det := a.dot(b.cross(c))
+    if det.abs() < 1.0e-9
+        return none
+    b
+        .cross(c)
+        .times(0.0 - m[12])
+        .plus(c.cross(a).times(0.0 - m[13]))
+        .plus(a.cross(b).times(0.0 - m[15]))
+        .times(1.0 / det)
+
+## How far in front of the camera `p` is, in the units of clip space's w.
+pub fn Camera.depth_of(self, p Vec3) float
+    m := self.view_proj.m
+    m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15]
+
+## Where `p` appears in a `w` by `h` view: x and y in pixels from the top left
+## and z its depth, or `none` when it is behind the near plane.
+pub fn Camera.project(self, p Vec3, w int, h int) Vec3?
+    m := self.view_proj.m
+    iw := self.depth_of(p)
+    z := m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14]
+    if iw <= 0.0 or z < 0.0
+        return none
+    x := (m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12]) / iw
+    y := (m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13]) / iw
+    v3((x + 1.0) * 0.5 * w.to_float(), (1.0 - y) * 0.5 * h.to_float(), z / iw)
+
+## The point at height `height` that is seen at pixel position `x`, `y` of a
+## `w` by `h` view, or `none` when no such point is in front of the camera.
+pub fn Camera.on_plane(self, x float, y float, w int, h int, height float) Vec3?
+    requires w > 0 and h > 0
+    m := self.view_proj.m
+    nx := x / w.to_float() * 2.0 - 1.0
+    ny := 1.0 - y / h.to_float() * 2.0
+    # Two equations in the world's x and z: the pixel's column and row.
+    a := m[0] - nx * m[3]
+    b := m[8] - nx * m[11]
+    c := m[1] - ny * m[3]
+    d := m[9] - ny * m[11]
+    e := 0.0 - (m[4] * height + m[12] - nx * (m[7] * height + m[15]))
+    f := 0.0 - (m[5] * height + m[13] - ny * (m[7] * height + m[15]))
+    det := a * d - b * c
+    if det.abs() < 1.0e-12
+        return none
+    at := v3((e * d - b * f) / det, height, (a * f - e * c) / det)
+    if self.depth_of(at) <= 0.0
+        return none
+    at
+
 # ---- Mesh builders (std.gfx3d.5) ----
 
-fn add_vertex(mut mesh Mesh, p Vec3, n Vec3) int
+fn add_vertex(mut mesh Mesh, p Vec3, n Vec3, u float, v float) int
     at := mesh.positions.len() / 3
+    mesh.uvs.push(u)
+    mesh.uvs.push(v)
     mesh.positions.push(p.x)
     mesh.positions.push(p.y)
     mesh.positions.push(p.z)
@@ -237,12 +387,13 @@ fn add_triangle(mut mesh Mesh, a int, b int, c int)
     mesh.indices.push(b)
     mesh.indices.push(c)
 
-## A four-cornered flat face, corners in order around it.
-fn add_quad(mut mesh Mesh, a Vec3, b Vec3, c Vec3, d Vec3, n Vec3)
-    i := add_vertex(mut mesh, a, n)
-    j := add_vertex(mut mesh, b, n)
-    k := add_vertex(mut mesh, c, n)
-    l := add_vertex(mut mesh, d, n)
+## A four-cornered flat face, corners in order around it from the bottom left,
+## with a texture's picture from `u0` to `u1` across it and `tall` up to 0.
+fn add_quad(mut mesh Mesh, a Vec3, b Vec3, c Vec3, d Vec3, n Vec3, u0 float, u1 float, tall float)
+    i := add_vertex(mut mesh, a, n, u0, tall)
+    j := add_vertex(mut mesh, b, n, u1, tall)
+    k := add_vertex(mut mesh, c, n, u1, 0.0)
+    l := add_vertex(mut mesh, d, n, u0, 0.0)
     add_triangle(mut mesh, i, j, k)
     add_triangle(mut mesh, i, k, l)
 
@@ -262,6 +413,9 @@ pub fn box(sx float, sy float, sz float) Mesh
         v3(x, y, z),
         v3(0.0 - x, y, z),
         v3(0.0, 0.0, 1.0),
+        0.0,
+        1.0,
+        1.0,
     )
     add_quad(
         mut mesh,
@@ -270,6 +424,9 @@ pub fn box(sx float, sy float, sz float) Mesh
         v3(0.0 - x, y, 0.0 - z),
         v3(x, y, 0.0 - z),
         v3(0.0, 0.0, -1.0),
+        0.0,
+        1.0,
+        1.0,
     )
     add_quad(
         mut mesh,
@@ -278,6 +435,9 @@ pub fn box(sx float, sy float, sz float) Mesh
         v3(x, y, 0.0 - z),
         v3(x, y, z),
         v3(1.0, 0.0, 0.0),
+        0.0,
+        1.0,
+        1.0,
     )
     add_quad(
         mut mesh,
@@ -286,6 +446,9 @@ pub fn box(sx float, sy float, sz float) Mesh
         v3(0.0 - x, y, z),
         v3(0.0 - x, y, 0.0 - z),
         v3(-1.0, 0.0, 0.0),
+        0.0,
+        1.0,
+        1.0,
     )
     add_quad(
         mut mesh,
@@ -294,6 +457,9 @@ pub fn box(sx float, sy float, sz float) Mesh
         v3(x, y, 0.0 - z),
         v3(0.0 - x, y, 0.0 - z),
         v3(0.0, 1.0, 0.0),
+        0.0,
+        1.0,
+        1.0,
     )
     add_quad(
         mut mesh,
@@ -302,6 +468,9 @@ pub fn box(sx float, sy float, sz float) Mesh
         v3(x, 0.0 - y, z),
         v3(0.0 - x, 0.0 - y, z),
         v3(0.0, -1.0, 0.0),
+        0.0,
+        1.0,
+        1.0,
     )
     mesh
 
@@ -383,13 +552,17 @@ pub fn extrude(xz List[float], height float) Mesh
     mut mesh := empty_mesh()
     tris := triangulate(xz)
     for i in 0..n
-        _ := add_vertex(mut mesh, v3(xz[i * 2], height, xz[i * 2 + 1]), v3(0.0, 1.0, 0.0))
+        top := v3(xz[i * 2], height, xz[i * 2 + 1])
+        _ := add_vertex(mut mesh, top, v3(0.0, 1.0, 0.0), top.x, top.z)
     for i in 0..n
-        _ := add_vertex(mut mesh, v3(xz[i * 2], 0.0, xz[i * 2 + 1]), v3(0.0, -1.0, 0.0))
+        under := v3(xz[i * 2], 0.0, xz[i * 2 + 1])
+        _ := add_vertex(mut mesh, under, v3(0.0, -1.0, 0.0), under.x, under.z)
     for t in 0..tris.len() / 3
         add_triangle(mut mesh, tris[t * 3], tris[t * 3 + 1], tris[t * 3 + 2])
         add_triangle(mut mesh, n + tris[t * 3], n + tris[t * 3 + 2], n + tris[t * 3 + 1])
     way := if outline_area(xz) < 0.0 then -1.0 else 1.0
+    # How far along the outline each side starts.
+    mut run := 0.0
     for i in 0..n
         j := (i + 1) % n
         ax := xz[i * 2]
@@ -404,5 +577,156 @@ pub fn extrude(xz List[float], height float) Mesh
             v3(bx, height, bz),
             v3(ax, height, az),
             out,
+            run,
+            run + v3(bx - ax, 0.0, bz - az).length(),
+            height,
         )
+        run += v3(bx - ax, 0.0, bz - az).length()
     mesh
+
+# ---- Lines and arcs in the world (std.gfx3d.13) ----
+
+## The points of an arc from `a` to `b` that rises `height` above the straight
+## line in its middle: `steps + 1` of them.
+pub fn arc(a Vec3, b Vec3, height float, steps int) List[Vec3]
+    requires steps >= 1
+    mut out := List[Vec3]()
+    for i in 0..(steps + 1)
+        t := i.to_float() / steps.to_float()
+        lift := 4.0 * height * t * (1.0 - t)
+        out.push(a.plus(b.minus(a).times(t)).plus(v3(0.0, lift, 0.0)))
+    out
+
+## The four corners of the tube's cross-section at `p`, where it runs along
+## `along`; `wide` widens it at a bend.
+fn ring(p Vec3, along Vec3, radius float, wide float) List[Vec3]
+    mut side := along.cross(v3(0.0, 1.0, 0.0))
+    if side.length() < 1.0e-6
+        side = along.cross(v3(1.0, 0.0, 0.0))
+    side = side.unit()
+    up := side.cross(along).unit().times(radius)
+    out := side.times(radius * wide)
+    [p.minus(out).minus(up), p.plus(out).minus(up), p.plus(out).plus(up), p.minus(out).plus(up)]
+
+fn add_face(mut mesh Mesh, a Vec3, b Vec3, c Vec3, d Vec3)
+    add_quad(mut mesh, a, b, c, d, b.minus(a).cross(d.minus(a)).unit(), 0.0, 1.0, 1.0)
+
+## A solid line through `points`, square in cross-section and `2 * radius`
+## thick, with closed ends. Points that repeat the one before are skipped; with
+## fewer than two left the mesh is empty.
+pub fn tube(points List[Vec3], radius float) Mesh
+    requires radius > 0.0
+    mut path := List[Vec3]()
+    for p in points
+        if path.len() == 0 or p.minus(path[path.len() - 1]).length() > 1.0e-9
+            path.push(p)
+    mut mesh := empty_mesh()
+    n := path.len()
+    if n < 2
+        return mesh
+    mut rings := List[List[Vec3]]()
+    for i in 0..n
+        before := path[i].minus(path[(i - 1).max(0)]).unit()
+        after := path[(i + 1).min(n - 1)].minus(path[i]).unit()
+        first := if i == 0 then after else before
+        last := if i == n - 1 then before else after
+        along := first.plus(last).unit()
+        # A mitred joint: wider by one over the cosine of half the bend, at most 3.
+        turn := along.dot(first)
+        wide := if turn > 0.34 then 1.0 / turn else 1.0
+        rings.push(ring(path[i], if turn > 0.34 then along else first, radius, wide))
+    for i in 0..(n - 1)
+        a := rings[i]
+        b := rings[i + 1]
+        add_face(mut mesh, a[3], a[2], b[2], b[3])
+        add_face(mut mesh, a[2], a[1], b[1], b[2])
+        add_face(mut mesh, a[1], a[0], b[0], b[1])
+        add_face(mut mesh, a[0], a[3], b[3], b[0])
+    head := rings[0]
+    tail := rings[n - 1]
+    add_face(mut mesh, head[0], head[1], head[2], head[3])
+    add_face(mut mesh, tail[1], tail[0], tail[3], tail[2])
+    mesh
+
+# ---- Shadows (std.gfx3d.14) ----
+
+## The width and height of the shadow map in texels.
+pub SHADOW_SIZE := 2048
+
+## The smallest and largest coordinates of a mesh's vertices.
+fn bounds(mesh Mesh)(Vec3, Vec3)
+    mut low := v3(mesh.positions[0], mesh.positions[1], mesh.positions[2])
+    mut high := low
+    for i in 1..mesh.vertex_count()
+        x := mesh.positions[i * 3]
+        y := mesh.positions[i * 3 + 1]
+        z := mesh.positions[i * 3 + 2]
+        low = v3(low.x.min(x), low.y.min(y), low.z.min(z))
+        high = v3(high.x.max(x), high.y.max(y), high.z.max(z))
+    (low, high)
+
+## The matrix from world space to the light's: x and y from -1 to 1 across the
+## shadow map and z, the distance along the light, from 0 to 1. It fits every
+## drawn item of the scene closely.
+pub fn Scene.light_matrix(self, meshes List[Mesh]) Mat4
+    along := self.light.dir.unit()
+    mut side := along.cross(v3(0.0, 1.0, 0.0))
+    if side.length() < 1.0e-6
+        side = along.cross(v3(1.0, 0.0, 0.0))
+    side = side.unit()
+    up := side.cross(along)
+    mut seen := Map[int, (Vec3, Vec3)]()
+    mut low := v3(1.0e30, 1.0e30, 1.0e30)
+    mut high := v3(-1.0e30, -1.0e30, -1.0e30)
+    for item in self.items
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0
+            continue
+        if meshes[item.mesh].vertex_count() == 0
+            continue
+        if not seen.contains(item.mesh)
+            seen[item.mesh] = bounds(meshes[item.mesh])
+        a, b := seen[item.mesh]
+        m := item.model().m
+        for corner in 0..8
+            x := if corner % 2 == 0 then a.x else b.x
+            y := if corner / 2 % 2 == 0 then a.y else b.y
+            z := if corner / 4 == 0 then a.z else b.z
+            p := v3(
+                m[0] * x + m[4] * y + m[8] * z + m[12],
+                m[1] * x + m[5] * y + m[9] * z + m[13],
+                m[2] * x + m[6] * y + m[10] * z + m[14],
+            )
+            q := v3(side.dot(p), up.dot(p), along.dot(p))
+            low = v3(low.x.min(q.x), low.y.min(q.y), low.z.min(q.z))
+            high = v3(high.x.max(q.x), high.y.max(q.y), high.z.max(q.z))
+    if low.x > high.x
+        return identity()
+    # A margin keeps the map's outermost texels empty.
+    spare := 1.0 + 8.0 / SHADOW_SIZE.to_float()
+    wx := (high.x - low.x).max(1.0e-3) * spare
+    wy := (high.y - low.y).max(1.0e-3) * spare
+    wz := (high.z - low.z).max(1.0e-3) * 1.02
+    sx := 2.0 / wx
+    sy := 2.0 / wy
+    sz := 1.0 / wz
+    cx := (low.x + high.x) / 2.0
+    cy := (low.y + high.y) / 2.0
+    near := (low.z + high.z) / 2.0 - wz / 2.0
+    Mat4(m: [
+        side.x * sx,
+        up.x * sy,
+        along.x * sz,
+        0.0,
+        side.y * sx,
+        up.y * sy,
+        along.y * sz,
+        0.0,
+        side.z * sx,
+        up.z * sy,
+        along.z * sz,
+        0.0,
+        0.0 - cx * sx,
+        0.0 - cy * sy,
+        0.0 - near * sz,
+        1.0,
+    ])

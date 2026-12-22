@@ -1,17 +1,88 @@
-## A 3D map in a std.app window (std.gfx3d.9): raised regions on a plane, a
+## A 3D map in a std.app window (std.gfx3d.9): raised regions on a textured
+## ground, houses loaded from an OBJ file and wooden crates standing on them, a
 ## camera that pans with the arrow keys and zooms with the wheel, a click that
 ## picks a region, and labels drawn over the picture. Prints the frame rate.
 ##
 ##     tools/app-host/macos/run.sh --native tools/job3d/demo.ail
 use std.app
 use std.gfx3d
+use std.gfx3d.model
 use std.gfx3d.render
 use std.gfx3d.viewport
+use std.image
+
+## A house: walls of brick under a roof of tiles.
+HOUSE := """
+    v -0.5 0 0.5
+    v 0.5 0 0.5
+    v 0.5 0.6 0.5
+    v -0.5 0.6 0.5
+    v -0.5 0 -0.5
+    v 0.5 0 -0.5
+    v 0.5 0.6 -0.5
+    v -0.5 0.6 -0.5
+    v 0 1.1 0
+    vt 0 0
+    vt 1 0
+    vt 1 1
+    vt 0 1
+    vt 0.5 1
+    usemtl brick
+    f 1/1 2/2 3/3 4/4
+    f 2/1 6/2 7/3 3/4
+    f 6/1 5/2 8/3 7/4
+    f 5/1 1/2 4/3 8/4
+    usemtl roof
+    f 4/1 3/2 9/5
+    f 3/1 7/2 9/5
+    f 7/1 8/2 9/5
+    f 8/1 4/2 9/5
+    """
+
+## The pictures are drawn here, so the demo needs no files.
+enum Surface
+    Grass
+    Brick
+    Tiles
+    Wood
+
+## The color of pixel `x`, `y` of a 64 by 64 picture of `surface`.
+fn shade_of(surface Surface, x int, y int) int
+    speck := (x * 73 + y * 151 + x * y * 7) % 23
+    match surface
+        Surface.Grass => 0x3d6b2e + speck * 0x010201
+        Surface.Brick =>
+            joint := y % 16 < 2 or (x + (y / 16) % 2 * 16) % 32 < 2
+            if joint then 0xd8d0c0 else 0x9c4a32 + speck * 0x010000
+        Surface.Tiles =>
+            if y % 10 < 2 or (x + (y / 10) % 2 * 6) % 12 < 1 then 0x5a1f1a else 0xc0473a
+        Surface.Wood =>
+            frame := x < 7 or x > 56 or y < 7 or y > 56
+            seam := y % 13 < 1 or (x - y).abs() < 4
+            if frame then 0x6e4a24 else if seam then 0x8a5e30 else 0xc08c4c + speck * 0x010100
+
+fn painted(surface Surface) image.Image
+    mut out := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            out.push_u32_be(shade_of(surface, x, y) * 256 + 255)
+    image.Image(width: 64, height: 64, pixels: bytes.from_list(out))
+
+## A mesh and picture of the loaded house.
+struct Piece
+    mesh int
+    texture int
+    color int
 
 struct World
     view viewport.Viewport
     renderer render.Renderer
     region int
+    ground int
+    grass int
+    house List[Piece]
+    crate int
+    wood int
     x float
     z float
     far float
@@ -43,10 +114,51 @@ fn World.scene(self) gfx3d.Scene
             color: tint,
             scale: gfx3d.v3(1.0, lift, 1.0),
         ))
+    items.push(gfx3d.Instance(
+        mesh: self.ground,
+        at: gfx3d.v3(0.0, -0.11, 0.6),
+        color: 0xffffff,
+        texture: self.grass,
+    ))
+    for n in [11, 24, 39, 50]
+        spot := items[n].at
+        top := 0.3 * (1.0 + 0.6 * (self.spin * 2.0 + n.to_float()).sin())
+        for piece in self.house
+            items.push(gfx3d.Instance(
+                mesh: piece.mesh,
+                at: gfx3d.v3(spot.x, top, spot.z),
+                color: piece.color,
+                scale: gfx3d.v3(0.6, 0.6, 0.6),
+                turn: 0.4,
+                texture: piece.texture,
+            ))
+    for n in [13, 30, 43]
+        spot := items[n].at
+        top := 0.3 * (1.0 + 0.6 * (self.spin * 2.0 + n.to_float()).sin())
+        items.push(gfx3d.Instance(
+            mesh: self.crate,
+            at: gfx3d.v3(spot.x, top + 0.25, spot.z),
+            color: 0xffffff,
+            turn: self.spin,
+            texture: self.wood,
+            shine: 0.5,
+        ))
     eye := gfx3d.v3(self.x, 6.0 * self.far, self.z + 6.0 * self.far)
     target := gfx3d.v3(self.x, 0.0, self.z)
     cam := gfx3d.camera(eye, target, 50.0, self.view.w.to_float() / self.view.h.to_float())
-    gfx3d.scene(cam, items, 0x0a1420)
+    mut scene := gfx3d.scene(cam, items, 0x0a1420)
+    scene.light.shadows = true
+    # A lamp that wanders over the map and one over its middle.
+    scene.light.points = [
+        gfx3d.PointLight(
+            at: gfx3d.v3(3.5 * (self.spin * 0.7).cos(), 1.4, 2.5 * (self.spin * 0.7).sin()),
+            color: 0xffa040,
+            strength: 1.3,
+            reach: 4.0,
+        ),
+        gfx3d.PointLight(at: gfx3d.v3(-2.0, 1.6, -1.0), color: 0xff60c0, reach: 3.5),
+    ]
+    scene
 
 impl app.App for World
     fn update(mut self, ev app.Event)
@@ -72,6 +184,9 @@ impl app.App for World
                 self.view.w,
                 self.view.h,
             ) else -1
+            # Only the 63 regions can be chosen.
+            if self.chosen >= 63
+                self.chosen = -1
         elif ev.kind == app.EventKind.Scroll
             self.far = if ev.dy > 0.0 then self.far * 1.05 else self.far / 1.05
         elif ev.kind == app.EventKind.Key
@@ -88,7 +203,7 @@ impl app.App for World
         label := app.Op.Str(
             x: 12.0,
             y: 10.0,
-            text: "AIL 3D: arrows pan, wheel zooms, click picks",
+            text: "AIL 3D: arrows pan, wheel zooms, click picks. Picked: {self.chosen}",
             font: "sans",
             size: 14.0,
             fg: 0xffffff,
@@ -108,13 +223,41 @@ impl app.App for World
             self.told = true
         out
 
+## The house's meshes, with the pictures its materials name.
+fn load_house(mut r render.Renderer) List[Piece] ! model.ModelError
+    loaded := model.obj(
+        HOUSE,
+        materials: "newmtl brick\nmap_Kd brick.png\nnewmtl roof\nmap_Kd roof.png\n",
+    )?
+    mut out := List[Piece]()
+    for part in loaded.parts
+        surface := if part.texture_file == "roof.png" then Surface.Tiles else Surface.Brick
+        out.push(Piece(
+            mesh: r.add_mesh(part.mesh),
+            texture: r.add_texture(painted(surface)),
+            color: part.color,
+        ))
+    out
+
 fn main() ! app.AppError
     mut r := render.open()
     hex := r.add_mesh(gfx3d.extrude(hexagon(), 0.3))
+    ground := r.add_mesh(gfx3d.extrude([-7.0, -5.0, 7.0, -5.0, 7.0, 5.0, -7.0, 5.0], 0.1))
+    crate := r.add_mesh(gfx3d.box(0.5, 0.5, 0.5))
+    grass := r.add_texture(painted(Surface.Grass))
+    wood := r.add_texture(painted(Surface.Wood))
+    house := load_house(mut r) else err
+        io.eprint(err.why)
+        List[Piece]()
     mut m := World(
-        view: viewport.new("map", 1100, 700),
+        view: viewport.new("map", 1000, 700),
         renderer: r,
         region: hex,
+        ground: ground,
+        grass: grass,
+        house: house,
+        crate: crate,
+        wood: wood,
         x: 0.0,
         z: 0.0,
         far: 1.0,

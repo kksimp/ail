@@ -2,7 +2,7 @@
 
 Status: working table for v0.1.0 slice P6 (2026-11-10, ail main). One row per op, node, protocol line and event of the macOS host's `tools/app-host/macos/Sources/Protocol.swift`, with what `tools/app-host/linux/host.c` and `tools/app-host/windows/Host.cs` do. **Linux owners add the Linux column; the Windows lane owns the Windows column.** "yes" means implemented and covered by `tests/ui/host_conformance.txt` or a manual check named in the notes; "no" is a gap to fill before the tag; "not on main" means the rule is not in `docs/spec/` (std.app.28, .29, .32, .34 are 0.2 work, [ADR 1035](../decisions/1035-v0-1-0-freeze-and-release-candidate.md)).
 
-Conformance: `tests/ui/host_conformance.txt` is the script every host must pass without an AIL toolchain. `tests/ui/host_conformance.sh PLATFORM HOST...` plays it on macOS and Linux; `tools/app-host/windows/smoke.ps1` plays it on Windows and adds the Windows-only checks (surface mapping).
+Conformance: `tests/ui/host_conformance.txt` is the script every host must pass without an AIL toolchain. `tests/ui/host_conformance.sh PLATFORM HOST...` plays it on macOS and Linux; `tools/app-host/windows/smoke.ps1` plays it on Windows and adds the Windows-only checks: the menu bar and file drop from inside the window's process (`window-test.ps1`, needs no desktop) and the surface mapping (skipped, and said so, when nobody is signed in: Windows paints no window then).
 
 ## Nodes and ops (std.app.2-3, .19)
 
@@ -26,6 +26,8 @@ Conformance: `tests/ui/host_conformance.txt` is the script every host must pass 
 | `view` `edge` | std.app.25 | yes | yes (title bar hidden, ADR 1033) | yes (ADR 1033) |
 | `measure` | std.app.13 | yes | yes | yes |
 | `popup` | std.app.18 | yes | yes (GtkMenu) | yes (ContextMenuStrip) |
+| `menus` (native menu bar) | std.app.50 | yes (NSMenu) | yes (GtkMenuBar; hidden in edge mode, shortcuts kept) | yes (MenuStrip; hidden in edge mode, shortcuts kept) |
+| `view` `drops` | std.app.51 | yes | yes (GTK drag destination) | yes (OLE drop) |
 | `pick` (file and folder) | std.app.22 | yes | yes (GtkFileChooserDialog) | yes (OpenFileDialog, FolderBrowserDialog) |
 | `clipboard` | std.app.26 | yes | yes | yes |
 | `drag`, `zoom` | std.app.25 | yes | yes | yes |
@@ -51,6 +53,9 @@ Conformance: `tests/ui/host_conformance.txt` is the script every host must pass 
 | `paste` | std.app.23 | yes | yes | yes |
 | `measured` | std.app.13 | yes | yes | yes |
 | `popup` answer | std.app.18 | yes | yes (GtkMenu) | yes |
+| `popup` from the menu bar (`id` `menubar`) | std.app.50 | yes | yes | yes |
+| `open` from a file drop | std.app.51 | yes | yes | yes |
+| `start`, `resize` `menu_bar` | std.app.50 | `true` | `false` in edge mode | `false` in edge mode |
 | `picked`, `pick_error` | std.app.22 | yes | yes (`pick_error` never sent) | yes |
 | `appearance` | std.app.30 | yes | yes | yes |
 | `vsync` | std.gfx.8 | yes | yes (after each drawn frame) | yes |
@@ -78,4 +83,5 @@ std.app.28, .29, .32 and .34 are on main now. Each host got its half in the same
 - **Screenshots and size (kksimp/ail#1752).** `AIL_APP_SIZE=WxH` (points, at least 320x200) sets the initial window size. `AIL_APP_SHOT=FILE.png` writes the window as a PNG once the app has been idle for 400 ms (no protocol line, no draw), again after each later change; `AIL_APP_SHOT_EXIT=1` exits after the first write. The app asks for a size with `App.size()` (std.app.35, ADR 1405); `AIL_APP_SIZE` wins. The macOS and Windows hosts do the same (`shot-check.sh`, `shot-check.ps1`); every host writes the content (client area) only, with no title bar or window frame (kksimp/ail#2237).
 - **Web fonts (kksimp/ail#1862).** A face added with `FcConfigAppFontAddFile` is announced to Pango with `pango_fc_font_map_config_changed`, so text already drawn in the fallback face repaints in the web font.
 - **App name (kksimp/ail#2334).** `AIL_APP_NAME` sets the window class and Wayland app id (its letters and digits, lower case, as the program name; the name itself as the class), the application name, and the title until the app sends one. The macOS host copies itself once into `~/Library/Caches/us.voltare.ail.apphost/NAME.app` and runs from there, so the Dock and the application menu show the name; the Windows host sets an AppUserModelID made from the name, so the app has its own taskbar group, and uses the name as the title until the app sends one. All three read it beside `AIL_APP_ICON`.
+- **Memory.** `tests/ui/host_memory.sh HOST...` checks on macOS and Linux that memory stays level over 300 new pictures of one `Bitmap` id.
 - **Conformance.** `tools/app-host/linux/smoke.sh` builds the host, plays `tests/ui/host_conformance.txt` under `xvfb-run` when there is no display, then maps a surface and expects a `vsync`.

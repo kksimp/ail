@@ -1,0 +1,428 @@
+## `ail package` (tool.package.1-7, ADR 1691): an app people can install, from the `app` line of a package's `ail.pkg`.
+##   ail run tools/ailpackage/ailpackage.ail [DIR] [--out DIR] [--sign IDENTITY] [--notarize PROFILE]
+##       [--dry-run [--target macos|windows|linux]]
+## It builds the program and the two host programs, puts them together with the icon and the app's files, and makes
+## one archive. It runs on the system the package is for, because the hosts are compiled there. Signing names an
+## identity the user's own key store holds; this program never sees a key or a password.
+use icon
+use layout
+
+USAGE := "usage: ail package [DIR] [--out DIR] [--sign IDENTITY] [--notarize PROFILE] [--dry-run [--target macos|windows|linux]]"
+
+struct Options
+    dir str
+    out str
+    sign str
+    notarize str
+    dry bool
+    target str
+
+## Prints `error: MSG` and ends with status `code`: 2 for a wrong call or manifest, 1 for a step that failed.
+fn stop(code int, msg str)
+    io.eprint("error: {msg}")
+    io.exit(code)
+
+fn ail_path() str
+    env.get("AIL") else "./ail"
+
+fn toolchain() str
+    root := env.get("AIL_ROOT") else ""
+    if root == ""
+        stop(2, "AIL_ROOT is not set; run this as `ail package`")
+    root.replace("\\", "/")
+
+## `macos`, `windows` or `linux`: the system this runs on.
+fn host_os() str
+    if (env.get("OS") else "") == "Windows_NT"
+        return "windows"
+    if uname("-s") == "Darwin" then "macos" else "linux"
+
+fn uname(what str) str
+    r := proc.run("uname", [what]) else return ""
+    r.out.trim()
+
+fn arch_of(os str) str
+    match os
+        "macos" => "arm64"
+        "windows" => "x64"
+        _ =>
+            machine := uname("-m")
+            if machine == "aarch64" or machine == "arm64" then "arm64" else "x64"
+
+## Runs a step and ends the program, with the step's own output, when it fails.
+fn must(what str, cmd str, args List[str], dir str) proc.Output
+    mut o := proc.options()
+    if dir != ""
+        o.cwd = dir
+    r := proc.run_with(cmd, args, o) else err
+        stop(1, "{what}: can't start {cmd}: {err}")
+        return proc.Output(status: 127, out: "", err: "")
+    if r.status != 0
+        io.eprint(r.text().trim())
+        stop(1, "{what} failed (status {r.status})")
+    r
+
+fn parse_args(args List[str]) Options
+    mut o := Options(dir: ".", out: "", sign: "", notarize: "", dry: false, target: "")
+    mut named := false
+    mut i := 0
+    while i < args.len()
+        a := args[i]
+        i += 1
+        if a == "--dry-run"
+            o.dry = true
+        elif ["--out", "--sign", "--notarize", "--target"].contains(a)
+            if i >= args.len() or args[i] == "" or args[i].starts_with("--")
+                io.eprint(USAGE)
+                stop(2, "`{a}` needs a value (tool.package.1)")
+            value := args[i]
+            i += 1
+            match a
+                "--out" => o.out = value
+                "--sign" => o.sign = value
+                "--notarize" => o.notarize = value
+                _ => o.target = value
+        elif a.starts_with("-") or named
+            io.eprint(USAGE)
+            stop(2, "`{a}` is not an option of `ail package` (tool.package.1)")
+        else
+            o.dir = a
+            named = true
+    o
+
+## The `app` line, read by the compiler (mod.pkg.14).
+fn read_app(dir str) layout.App
+    mut o := proc.options()
+    o.cwd = dir
+    r := proc.run_with(ail_path(), ["pkg", "app"], o) else err
+        stop(2, "can't read {dir}/ail.pkg: {err}")
+        return no_app()
+    if r.status != 0
+        io.eprint(r.text().trim())
+        io.exit(2)
+    j := parse_json(r.out) else
+        stop(1, "`ail pkg app` did not print JSON")
+        return no_app()
+    layout.App(
+        package: j.text("package", ""),
+        program: j.text("program", ""),
+        name: j.text("name", ""),
+        id: j.text("id", ""),
+        version: j.text("version", ""),
+        icon: j.text("icon", ""),
+        files: texts(j, "files"),
+        microphone: j.text("microphone", ""),
+        documents: texts(j, "documents"),
+    )
+
+fn no_app() layout.App
+    layout.App(
+        package: "",
+        program: "",
+        name: "",
+        id: "",
+        version: "",
+        icon: "",
+        files: [],
+        microphone: "",
+        documents: [],
+    )
+
+fn texts(j Json, key str) List[str]
+    items := j.arr(key) else return []
+    mut out := List[str]()
+    for x in items
+        if s := x.as_str()
+            out.push(s)
+    out
+
+## Builds the app and audio hosts with their own scripts, which do nothing when they are up to date.
+fn build_hosts(root str, os str)
+    for kind in ["app-host", "audio-host"]
+        dir := "{root}/tools/{kind}/{os}"
+        if os == "windows"
+            must(
+                "building the {kind}",
+                "powershell",
+                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{dir}/run.ps1"],
+                "",
+            )
+            continue
+        if os == "linux"
+            # The script would install what is missing with sudo; that is the user's to start.
+            needs := if kind == "app-host" then "gtk+-3.0" else "alsa"
+            has := proc.run("pkg-config", [
+                "--exists",
+                needs,
+            ]) else proc.Output(status: 1, out: "", err: "")
+            if has.status != 0 or proc.which("gcc") == none
+                stop(
+                    2,
+                    "the {kind} needs gcc, pkg-config and the {needs} headers; run {dir}/run.sh once, which installs them (tool.package.1)",
+                )
+        must("building the {kind}", "bash", ["{dir}/run.sh"], "")
+
+fn write_text(p str, text str)
+    fs.make_dir(path.dir(p)) else err
+        stop(1, "{err}")
+    fs.write_text(p, text) else err
+        stop(1, "{err}")
+
+fn write_bytes(p str, data bytes)
+    fs.write_bytes(p, data) else err
+        stop(1, "{err}")
+
+## Removes `p` and everything below it; a symbolic link goes, what it names stays.
+fn remove_tree(p str) ! fs.IoError
+    if not fs.exists(p)
+        return
+    link := fs.read_link(p) else ""
+    if link == "" and fs.metadata(p)?.is_dir
+        for name in fs.list_dir(p)?
+            remove_tree(path.join(p, name))?
+    fs.remove(p)?
+
+fn clear(p str)
+    remove_tree(p) else err
+        stop(1, "can't remove the earlier {p}: {err}")
+
+## Puts the files of `puts` under `dir`.
+fn place(puts List[layout.Put], dir str, unix bool)
+    for p in puts
+        to := path.join(dir, p.to)
+        if p.from == ""
+            write_text(to, p.text)
+        else
+            fs.make_dir(path.dir(to)) else err
+                stop(1, "{err}")
+            fs.copy(p.from, to) else err
+                stop(1, "can't copy {p.from}: {err}")
+        if unix and p.exec
+            fs.set_mode(to, 493) else err
+                stop(1, "{err}")
+
+## The icon file of `os` in `work`, made from the manifest's PNG.
+fn make_icon(a layout.App, os str, dir str, work str)
+    if a.icon == ""
+        return
+    from := path.join(dir, a.icon)
+    data := fs.read_bytes(from) else err
+        stop(2, "can't read the icon: {err} (mod.pkg.14)")
+        return
+    img := icon.load(data) else why
+        stop(2, "can't use the icon {from}: {why} (mod.pkg.14)")
+        return
+    if os == "macos"
+        made := icon.icns(img) else why
+            stop(1, why)
+            return
+        write_bytes("{work}/app.icns", made)
+    elif os == "windows"
+        made := icon.ico(img) else why
+            stop(1, why)
+            return
+        write_bytes("{work}/app.ico", made)
+
+fn backslashed(p str) str
+    p.replace("/", "\\")
+
+fn windows_dir() str
+    env.get("SystemRoot") else "C:\\Windows"
+
+## Compiles the starting program, which carries the icon and the version (tool.package.3).
+fn build_start(a layout.App, work str)
+    write_text("{work}/start.cs", layout.windows_start(a))
+    dir := backslashed(work)
+    mut args := [
+        "/nologo",
+        "/optimize",
+        "/target:winexe",
+        "/platform:x64",
+        "/out:{dir}\\start.exe",
+        "/r:System.dll",
+        "/r:System.Windows.Forms.dll",
+    ]
+    if a.icon != ""
+        args.push("/win32icon:{dir}\\app.ico")
+    args.push("{dir}\\start.cs")
+    must(
+        "compiling the starting program",
+        "{windows_dir()}\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe",
+        args,
+        "",
+    )
+
+# Signing (tool.package.6)
+
+## Signs the bundle, inside first. With no identity the signature is ad hoc: Apple silicon runs nothing unsigned, and
+## it names nobody.
+fn sign_macos(a layout.App, app str, sign str, work str)
+    rights := "{work}/entitlements.plist"
+    write_text(rights, layout.entitlements(a))
+    mut args := ["--force", "--sign", if sign == "" then "-" else sign]
+    if sign != ""
+        args.extend(["--options", "runtime", "--timestamp", "--entitlements", rights])
+    for name in [a.package, "ail-app-relay", "ail-audio-host"]
+        must("signing {name}", "codesign", args.concat(["{app}/Contents/MacOS/{name}"]), "")
+    must("signing the app", "codesign", args.concat([app]), "")
+    must("checking the signature", "codesign", ["--verify", "--deep", "--strict", app], "")
+
+## Sends the signed app to Apple with the credentials `xcrun notarytool store-credentials PROFILE` put in the user's
+## keychain, waits for the answer and attaches the ticket.
+fn notarize(app str, profile str, work str)
+    archive := "{work}/notarize.zip"
+    must("packing for Apple", "ditto", ["-c", "-k", "--keepParent", app, archive], "")
+    r := must(
+        "asking Apple to notarize",
+        "xcrun",
+        ["notarytool", "submit", archive, "--keychain-profile", profile, "--wait"],
+        "",
+    )
+    # A refused app is still status 0.
+    if not r.out.contains("status: Accepted")
+        io.eprint(r.text().trim())
+        stop(
+            1,
+            "Apple did not accept the app; `xcrun notarytool log ID --keychain-profile {profile}` says why",
+        )
+    must("attaching Apple's ticket", "xcrun", ["stapler", "staple", app], "")
+
+## Signs the programs with the certificate `thumb` of the user's own certificate store.
+fn sign_windows(a layout.App, dir str, thumb str)
+    for name in [
+        "{a.name}.exe",
+        "app/{a.package}.exe",
+        "app/AILAppHost.exe",
+        "app/ail-audio-host.exe",
+    ]
+        file := backslashed(path.join(dir, name)).replace("'", "''")
+        script := "$c = Get-Item 'Cert:\\CurrentUser\\My\\{thumb}'; $s = Set-AuthenticodeSignature -LiteralPath '{file}' -Certificate $c -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'; if ($s.Status -ne 'Valid') \{ [Console]::Error.WriteLine($s.StatusMessage); exit 1 }"
+        must("signing {name}", "powershell", ["-NoProfile", "-Command", script], "")
+
+fn is_hex(s str) bool
+    for c in s.chars()
+        if c.to_digit(16) == none
+            return false
+    s.len() == 40
+
+## Refuses a signing option this system can't carry out, before anything is built.
+fn check_signing(o Options, os str)
+    if o.notarize != "" and os != "macos"
+        stop(2, "`--notarize` is Apple's; it works on macOS (tool.package.6)")
+    if o.notarize != "" and o.sign == ""
+        stop(2, "`--notarize` needs `--sign` with a Developer ID identity (tool.package.6)")
+    if o.sign != "" and os == "linux"
+        stop(
+            2,
+            "a Linux tarball carries no signature; sign the finished file with your own tool (tool.package.6)",
+        )
+    if o.sign != "" and os == "windows" and not is_hex(o.sign)
+        stop(
+            2,
+            "on Windows `--sign` takes the 40-digit thumbprint of a certificate in your own store: `Get-ChildItem Cert:\\CurrentUser\\My -CodeSigningCert` lists them (tool.package.6)",
+        )
+
+fn make_archive(name str, out str, top str, os str) str
+    match os
+        "macos" =>
+            file := "{out}/{name}.zip"
+            must(
+                "packing",
+                "ditto",
+                ["-c", "-k", "--sequesterRsrc", "--keepParent", "{out}/{top}", file],
+                "",
+            )
+            file
+        "windows" =>
+            file := "{out}/{name}.zip"
+            must(
+                "packing",
+                "{windows_dir()}\\System32\\tar.exe",
+                ["-a", "-c", "-f", file, "-C", out, top],
+                "",
+            )
+            file
+        _ =>
+            file := "{out}/{name}.tar.gz"
+            must("packing", "tar", ["-czf", file, "-C", out, top], "")
+            file
+
+## What a package for `os` would hold (tool.package.7): each file's path, then its text or what is copied there.
+fn show(a layout.App, os str, arch str)
+    print("{layout.full_name(a, os, arch)}: {a.name} {a.version} ({a.id})")
+    top := layout.top(a, os, arch)
+    for p in layout.plan(a, os, "BUILD", "AIL", ".")
+        if p.from != ""
+            print("== {top}/{p.to} is {p.from}")
+        else
+            print("== {top}/{p.to}")
+            print(shown(p.text))
+    if os == "windows"
+        # Not in the package: the source `start.exe` is compiled from, which holds the version and the environment.
+        print("== BUILD/start.cs")
+        print(shown(layout.windows_start(a)))
+
+## A file's text for a terminal: no byte order mark, no carriage returns.
+fn shown(text str) str
+    text.replace("\u{feff}", "").replace("\r", "").trim_end()
+
+fn main()
+    o := parse_args(env.args())
+    here := host_os()
+    os := if o.target == "" then here else o.target
+    if not ["macos", "windows", "linux"].contains(os)
+        stop(2, "`{os}` is not a target; use macos, windows or linux (tool.package.1)")
+    check_signing(o, os)
+    a := read_app(o.dir)
+    if o.dry
+        # Another system's package is shown for its usual machine.
+        mut arch := if os == "macos" then "arm64" else "x64"
+        if os == here
+            arch = arch_of(os)
+        show(a, os, arch)
+        return
+    if os != here
+        stop(
+            2,
+            "a package for {os} is made on {os}: its window and sound programs are compiled there; `--dry-run` shows what it would hold (tool.package.1)",
+        )
+    arch := arch_of(os)
+    root := toolchain()
+    dir := path.abs(o.dir).replace("\\", "/")
+    for f in a.files
+        if not fs.exists(path.join(dir, f))
+            stop(2, "`files` names {f}, which is not in {dir} (mod.pkg.14)")
+    wanted := if o.out == "" then path.join(dir, "dist") else o.out
+    out := path.abs(wanted).replace("\\", "/")
+    made := fs.make_temp_dir("ail-package-") else err
+        stop(1, "{err}")
+        return
+    work := made.replace("\\", "/")
+    fs.make_dir(out) else err
+        stop(1, "{err}")
+    make_icon(a, os, dir, work)
+    io.eprint("building {a.program}")
+    exe := if os == "windows" then "{a.package}.exe" else a.package
+    must("building {a.program}", ail_path(), ["build", a.program, "-o", "{work}/{exe}"], dir)
+    io.eprint("building the window and sound programs")
+    build_hosts(root, os)
+    if os == "windows"
+        build_start(a, work)
+    top := layout.top(a, os, arch)
+    stage := "{out}/{top}"
+    clear(stage)
+    place(layout.plan(a, os, work, root, dir), stage, os != "windows")
+    if os == "macos"
+        sign_macos(a, stage, o.sign, work)
+        if o.notarize != ""
+            io.eprint("waiting for Apple to notarize the app, often a few minutes")
+            notarize(stage, o.notarize, work)
+    elif os == "windows" and o.sign != ""
+        sign_windows(a, stage, o.sign)
+    name := layout.full_name(a, os, arch)
+    ending := if os == "linux" then "tar.gz" else "zip"
+    clear("{out}/{name}.{ending}")
+    file := make_archive(name, out, top, os)
+    clear(work)
+    print(stage)
+    print(file)

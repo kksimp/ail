@@ -400,8 +400,11 @@ fn kids_prune(rec int) int
     mut kept := 0
     mut last := 0
     mut kid := load64(rec + T_KIDS)
+    task_wb(rec + T_KIDS)
     while kid != 0
         next := load64(kid + T_SIB)
+        # Every link of the old chain changes below: a running mark still gets the next child (ADR 1541).
+        task_wb(kid + T_SIB)
         mut gone := false
         if atomic_load(kid + T_STATE) != 0
             if load64(kid + T_KIDS) != 0
@@ -452,7 +455,8 @@ fn task_start(rec int)
     store64(p + P_SEQ, load64(p + P_SEQ) + 1)
     atomic_add(global(TASKS_LIVE), 1)
     qlen := load64(p + P_QLEN) + 1
-    store64(p + P_QLEN, qlen)
+    # After `P_HEAD`: this store ends the wait of a worker in `pool_look` (ARM64).
+    atomic_store(p + P_QLEN, qlen)
     idle := load64(p + P_IDLE)
     wake := idle > 0 and qlen > atomic_load(p + P_SPIN)
     live := load64(p + P_LIVE)
@@ -500,7 +504,8 @@ fn par_start_runners(p int, grp int, count int, reserved int)
     store64(p + P_SEQ, load64(p + P_SEQ) + 1)
     atomic_add(global(TASKS_LIVE), count)
     qlen := load64(p + P_QLEN) + count
-    store64(p + P_QLEN, qlen)
+    # After `P_HEAD`, as in `task_start`.
+    atomic_store(p + P_QLEN, qlen)
     idle := load64(p + P_IDLE)
     mut wake := qlen - (atomic_load(p + P_SPIN) - reserved)
     if wake > idle
@@ -735,6 +740,10 @@ fn task_ran(p int, idx int, rec int)
 
 ## Publish a task's end (its result is already stored) and wake its waiters.
 fn finish_task(rec int, state int)
+    # The task lets go of its finished children: a stale word that still names this record
+    # would keep every one, and through them all they hold (mem.gc.1, kksimp/ail#2969).
+    if load64(rec + T_KIDS) != 0
+        kids_prune(rec)
     if load64(rec + T_GRP) != 0
         chunk_end(rec, state)
         return
@@ -1646,6 +1655,24 @@ SPIN_AFTER_NS := 2000000
 ## With `AIL_POOL=step`: both looks last this long, and a worker looks within it of the end of a
 ## region, so the workers stay awake through the serial gaps between the regions of a step.
 STEP_NS := 3000000
+## Looks with a spin-wait hint before a worker waits at low power for the next one (ARM64).
+LOOKS_AWAKE := 64
+
+## Whether a look may wait on the pool's line with `cpu_wait`: ARM64 Linux and macOS.
+fn can_wait() bool
+    target() == 1 or target() == 2
+
+## Look number `i` of a worker with nothing to do, which saw `old` in the word `a`: a spin-wait
+## hint, and on ARM64 after `LOOKS_AWAKE` of them a wait that a store to the line of `a` ends. That
+## line, words 832 to 895 of the pool, holds everything such a worker looks for: a region
+## (`P_JOIN`, `P_HGEN`), a queued task (`P_QLEN`), and a stop (`gc_stop_world` writes `P_JOINED`).
+## Whether it is time to read the clock: a wait can last as long as many looks.
+fn pool_look(p int, a int, old int, i int, lowp bool) bool
+    if lowp and i > LOOKS_AWAKE
+        cpu_wait(a, old, p + P_HEAD, global(GC_REQ))
+        return true
+    cpu_pause()
+    i % 256 == 0
 
 ## A worker with nothing to do: if a region ended a moment ago, or one is still running
 ## (the worker ran one of its chunks), look at the queue for `SPIN_NS` before sleeping; it
@@ -1671,6 +1698,7 @@ fn spin_for_work(p int, idx int) bool
     # The region this worker last looked at: it looks at a group once, so the spinners do not
     # load the line its runners count chunks on while they run.
     mut seen := 0
+    lowp := can_wait()
     while atomic_load(p + P_HEAD) == 0 and atomic_load(global(GC_REQ)) == 0
         j := atomic_load(p + P_JOIN)
         if j != seen and not is_e
@@ -1683,9 +1711,8 @@ fn spin_for_work(p int, idx int) bool
                 i = 0
                 continue
         # A spin-wait hint: on a core with two threads the looker leaves the other its share.
-        cpu_pause()
         i += 1
-        if i % 256 == 0
+        if pool_look(p, p + P_JOIN, j, i, lowp)
             if time_mono_ns() - t0 > lim
                 atomic_add(p + P_SPIN, -1)
                 return false
@@ -1859,6 +1886,7 @@ fn hold_run(p int, grp int, c int, idx int)
 fn hold_spin(p int, idx int)
     mut seen := atomic_load(p + P_HGEN)
     mut fresh := true
+    lowp := can_wait()
     mut t0 := time_mono_ns()
     mut i := 0
     while true
@@ -1876,9 +1904,8 @@ fn hold_spin(p int, idx int)
             t0 = time_mono_ns()
             i = 0
             continue
-        cpu_pause()
         i += 1
-        if i % 256 == 0
+        if pool_look(p, p + P_HGEN, seen, i, lowp)
             dt := time_mono_ns() - t0
             if dt > HOLD_PARK_NS
                 atomic_add(p + P_HPARK, 1)
@@ -2436,6 +2463,8 @@ fn gc_stop_world()
     p := load64(global(TASKS))
     me := thread_slot()
     atomic_store(global(GC_REQ), 1)
+    # Ends the wait of the workers in `pool_look`, which see the request.
+    atomic_add(p + P_JOINED, 0)
     # A thread still running can add a slot (`task_spawn`, `wait_enter`): wait
     # until the live count stops growing, so no counted slot is scanned unparked.
     mut from := 0

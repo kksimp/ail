@@ -1,6 +1,6 @@
 # Checks the Windows host's protocol with no AIL toolchain (ADR 0888, ADR 1044): plays the
 # shared conformance script tests/ui/host_conformance.txt (the `all` and `win` lines), then the
-# Windows-only checks: a shared surface made as a named file mapping is drawn and answered
+# Windows-only checks: window-test.ps1, and a shared surface made as a named file mapping is drawn and answered
 # with `vsync` (std.gfx.8), and the host exits when its input closes.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\app-host\windows\smoke.ps1
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -67,6 +67,16 @@ foreach ($o in $orders) {
         if ($ib -lt 0 -and $lines[$i].Contains($parts[1])) { $ib = $i }
     }
     if ($ib -ge 0 -and ($ia -lt 0 -or $ia -gt $ib)) { Write-Output "smoke: RED $($parts[0]) does not come before $($parts[1])"; exit 1 }
+}
+
+# ---- the menu bar and dropped files, from inside the window's process (std.app.50, std.app.51) ----
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'window-test.ps1')
+if ($LASTEXITCODE -ne 0) { Write-Output 'smoke: RED the window test'; exit 1 }
+
+# `vsync` follows a painted frame, and Windows paints no window when the session has no desktop (SSH, a service).
+if (-not [Environment]::UserInteractive) {
+    Write-Output 'smoke: GREEN except the shared surface, NOT RUN: it needs a signed-in desktop (std.gfx.8)'
+    exit 0
 }
 
 # ---- a shared surface: a named file mapping, shown and answered with vsync (std.gfx.8, ADR 1044) ----

@@ -383,10 +383,11 @@ fn main() !
 **conc.task.13** — A task on a pool worker that waits for a socket (std.net and the protocols over it), for a child
 process's output or input (std.proc) or for standard input, or waits with a time limit on a channel (`recv_for`, a
 timed `select`), gives its worker back as in conc.task.12, under the same exceptions, until the descriptor is ready,
-the channel changes or the limit passes. On Windows (with `AIL_PARK=1`) only a wait for one socket to be readable,
-or for a listener's next connection, gives the worker back. Cancelling the task (`conc.cancel.1`) ends
-such a wait at once: a socket read or write fails with kind `closed`, as a channel wait does (#2525).
-*(ADR 1516, amendments 2026-12-04, 2026-12-09 and 2026-12-10)*
+the channel changes or the limit passes. On Windows (with `AIL_PARK=1`) a wait for one socket to be readable,
+or for a listener's next connection, gives the worker back; the other waits, and a wait for a connect or a signal,
+give it back only while other tasks wait on or are queued for the worker, and a read of a console never does.
+Cancelling the task (`conc.cancel.1`) ends such a wait at once: a socket read or write fails with kind `closed`, as a channel wait does (#2525).
+*(ADR 1516, amendments 2026-12-04, 2026-12-09, 2026-12-10 and 2026-12-21 (Windows))*
 
 ```ail rules=conc.task.13
 use std.net
@@ -1006,7 +1007,7 @@ The chunks of a region are not queued one by one: a task record holds each, and 
 worker the region uses (one fewer when the main thread starts it) takes chunks from a shared
 counter. The main thread runs chunks as one more worker and waits only when none is left, and the
 last chunk to end wakes it once (a worker that starts a region sleeps, as in `conc.task.7`). A
-worker with nothing to run looks at the queue for 1.5 milliseconds, with a spin-wait hint in each look, before it sleeps, when a region
+worker with nothing to run looks at the queue for 1.5 milliseconds, with a spin-wait hint in each look (on ARM64 Linux and macOS, after the first 64 looks, a low-power wait that a new region or task ends), before it sleeps, when a region
 is still running or the previous one ended within the last 2 milliseconds (the workers of a pool
 with fewer cores than workers, the last one, sleep at once); a look that saw a task another worker
 then took starts another look. A new task wakes a sleeping worker only when the queue holds more

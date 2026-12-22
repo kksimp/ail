@@ -232,13 +232,15 @@ fn sig_pump(ch int, ms int)
     if slice <= 0
         return
     if target() == 3
-        multi := load64(global(MULTI)) != 0
-        mut parked := 0
-        if multi
-            parked = blocked_enter()
-        win_sleep_ms(if slice > 20 then 20 else slice)
-        if multi
-            blocked_leave(parked)
+        nap := if slice > 20 then 20 else slice
+        if not park_turn(nap)
+            multi := load64(global(MULTI)) != 0
+            mut parked := 0
+            if multi
+                parked = blocked_enter()
+            win_sleep_ms(nap)
+            if multi
+                blocked_leave(parked)
     else
         park_futex_for(t, seen, slice)
     sig_poll(ss, ch)

@@ -1,9 +1,26 @@
 # conc.task.13: tasks waiting to read a socket give their worker back, so more of them
 # than the pool has threads (64) wait at once and all get their line (#2423).
+use std.io
+use std.net
+use std.time
 N := 150
 
+## A connection to `port`. A failed connect must not end quietly: `accept` would wait for it forever. macOS has 16,384
+## temporary ports and keeps each for 30 s after its connection, so when repeated runs use them up (`Bind`), try again.
+fn open(port int) net.Conn
+    for _ in 0..80
+        c := net.connect("127.0.0.1", port) else err
+            if err.kind != net.NetKind.Bind
+                print("connect {err.kind}")
+                io.exit(1)
+            time.sleep_ms(500)
+            continue
+        return c
+    print("no local port for 40 s")
+    io.exit(1)
+
 fn client(port int) int
-    c := net.connect("127.0.0.1", port) else return -1
+    c := open(port)
     line := c.read_line() else return -2
     (line else "").len()
 
@@ -11,11 +28,13 @@ fn main() !
     l := net.listen("127.0.0.1:0")?
     port := (l.addr().split(":")[1].to_int()) else 0
     mut g := TaskGroup[int]()
-    for _ in 0..N
-        g.add(spawn client(port))
     mut conns := List[net.Conn]()
-    for _ in 0..N
-        conns.push(l.accept()?)
+    # 75 at a time: macOS queues at most 128 connections not yet accepted (see threads1/task_park_net.ail).
+    for _ in 0..N / 75
+        for _ in 0..75
+            g.add(spawn client(port))
+        for _ in 0..75
+            conns.push(l.accept()?)
     for c in conns
         c.write("hello\n")?
     mut sum := 0

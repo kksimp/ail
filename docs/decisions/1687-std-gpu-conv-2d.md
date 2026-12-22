@@ -57,3 +57,20 @@ M2, quiet, 2026-12-22, `tools/gpu/layer/conv2dbench.ail`, milliseconds. The last
 So this kernel is 1.1 to 2 times as fast on six of the nine shapes, within 10 % on the transposed one and on 128 to 1280, and takes
 almost twice as long with 4 input channels, where `conv_win_f32` with 64 x 64 tiles is the better choice if a convolution runs along one
 side. Use this one for the rest: two tap dimensions, padding without a copy, transposed filters as stored, f16 weights.
+
+RTX 3070 (CUDA, Windows, driver 621.47), 2026-12-22, the same benchmark at 04d847f3. The last column is `conv_win_f32` with its 128 x 128 tiles:
+
+| Shape | f32 | f16 | `half` | 1-D |
+|---|---|---|---|---|
+| 3x3, 180x180, 64 to 32 | 0.547 | 0.542 | 0.348 | 0.979 |
+| 3x3, 180x180, 192 to 64 | 3.360 | 3.344 | 2.094 | 3.019 |
+| 8x1 stride 4, 2048x336, 4 to 48 | 0.644 | 0.641 | 0.590 | 0.361 |
+| 8x1 stride 4, 32x336, 192 to 384 | 1.396 | 1.374 | 0.955 | 0.825 |
+| 3x3, 8x336, 384 to 768 | 5.919 | 5.638 | 3.636 | 3.493 |
+| 3x3, 512x336, 48 to 96 | 5.066 | 5.017 | 3.103 | 3.199 |
+| 8x1 transposed by 4, 8x336, 384 to 192 | 1.532 | 1.526 | 1.115 | 1.393 |
+| 3x1, 3000x1, 128 to 1280 | 1.291 | 1.276 | 0.894 | 0.612 |
+| 3x1 stride 2, 3000x1, 1280 to 1280 | 6.027 | 6.046 | 3.788 | 3.654 |
+
+There the 1-D kernel is faster in f32 on every shape but the first, by up to 2.1 times, and `half` (tensor cores) about catches up on the
+large ones. A convolution along one side should take `conv_win_f32` on CUDA.

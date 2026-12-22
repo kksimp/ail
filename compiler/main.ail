@@ -172,7 +172,8 @@ fn main() !
             else
                 print(mir.module_text(lower_file(args[1], none, "")?))
         "pe-mir-sample" =>
-            print(obj.hex(obj.pe_image(x64.generate_windows(x64.win_sample()))))
+            mut sample := x64.win_sample()
+            print(obj.hex(obj.pe_image(x64.generate_windows(mut sample))))
         "pe-sample" =>
             print(obj.hex(obj.pe_sample()))
         "load" =>
@@ -227,7 +228,7 @@ fn main() !
             mut m := lower_given(args[1], args[2], ms, mb, std)?
             finish_lowering(mut m)
             target := if args.len() > 3 then args[3] else "x86_64-linux"
-            print(executable_hex(m, args[1], target))
+            print(executable_hex(mut m, args[1], target))
         "build-many" =>
             # ADR 0814: `build-many RT TARGET MS MB STD FILE...` builds several programs in
             # one run, so the compiler loads and checks once. Each executable is printed
@@ -239,7 +240,7 @@ fn main() !
                 print("== {path}")
                 rt := runtime_with(args[1], path, args[3], args[4])?
                 print(build_hex(path, rt, args[5], args[2])?)
-        "test" | "task" | "try" | "mcp" | "lsp" | "sanitize" | "leak" | "infer" | "merge" | "selftest" | "version" =>
+        "test" | "task" | "try" | "mcp" | "lsp" | "sanitize" | "leak" | "infer" | "merge" | "package" | "selftest" | "version" =>
             # tool.path.2: these are programs the launcher runs; the compiler binary alone has none of them.
             io.eprint(STANDALONE_HELP.replace("CMD", args[0]))
             io.exit(2)
@@ -601,11 +602,11 @@ fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool, gc 
     finish_lowering(mut m)
     if not m.notes.contains(IMAGE_NOTE)
         # No constant for an image: `m` is the program as it always was.
-        finish_build(m, file, out, target)
+        finish_build(mut m, file, out, target)
         return
     name := file.split("/").last() else file
     ident := name.replace(".ail", "")
-    code := a64.generate(m, a64.MACOS)
+    code := a64.generate(mut m, a64.MACOS)
     image := image_make(code, ident)
     list := if image.len() > 0 then obj.macho_with(code, ident, image) else obj.macho(code, ident)
     exe := bytes.from_hex(obj.hex(list).replace("\n", "")) else
@@ -646,12 +647,12 @@ fn lower_given(file str, rt_dir str, ms str, mb str, std str) !mir.Module
 ## (ADR 1191), as `compile_fresh` makes it: `build-many` gives the bytes `ail build` gives (ADR 0814).
 fn build_hex(path str, rt ast.Program?, std str, target str) !str
     mode := if image_on(target) then mir.IMAGE_ON else ""
-    m := lower_file_mode(path, rt, std, "", mode)?
+    mut m := lower_file_mode(path, rt, std, "", mode)?
     if not m.notes.contains(IMAGE_NOTE)
-        return executable_hex(m, path, target)
+        return executable_hex(mut m, path, target)
     name := path.split("/").last() else path
     ident := name.replace(".ail", "")
-    code := a64.generate(m, a64.MACOS)
+    code := a64.generate(mut m, a64.MACOS)
     image := image_make(code, ident)
     list := if image.len() > 0 then obj.macho_with(code, ident, image) else obj.macho(code, ident)
     obj.hex(list)
@@ -724,8 +725,8 @@ fn image_list(a bytes) List[u8]
     image
 
 ## The executable of `m` for `target`, written to `out`.
-fn finish_build(m mir.Module, file str, out str, target str)
-    write_exe(executable_bytes(m, file, target), out, target)
+fn finish_build(mut m mir.Module, file str, out str, target str)
+    write_exe(executable_bytes(mut m, file, target), out, target)
 
 ## The executable `exe` for `target`, written to `out`.
 fn write_exe(exe bytes, out str, target str)
@@ -877,14 +878,14 @@ fn imported_text(file_arg str, text str, std str) str
 
 ## The executable of lowered program `m` for `target` as hex text (native.build.3).
 ## `path` names the program: the macOS target takes its name from it.
-fn executable_hex(m mir.Module, path str, target str) str
-    obj.hex(executable_list(m, path, target))
+fn executable_hex(mut m mir.Module, path str, target str) str
+    obj.hex(executable_list(mut m, path, target))
 
 ## The same executable as bytes. This goes through hex text on purpose: the
 ## seed's lowering keeps a `List[u8]` one word an element (ADR 0907), so the
 ## stage-1 compiler can't hand one to the runtime's `bytes.from_list`.
-fn executable_bytes(m mir.Module, path str, target str) bytes
-    hex := executable_hex(m, path, target)
+fn executable_bytes(mut m mir.Module, path str, target str) bytes
+    hex := executable_hex(mut m, path, target)
     mir.build_phase("linked")
     exe := bytes.from_hex(hex.replace("\n", "")) else
         io.eprint("error[native.build.3]: the native backend produced something other than hexadecimal")
@@ -892,15 +893,15 @@ fn executable_bytes(m mir.Module, path str, target str) bytes
         return b""
     exe
 
-fn executable_list(m mir.Module, path str, target str) List[u8]
+fn executable_list(mut m mir.Module, path str, target str) List[u8]
     match target
-        "x86_64-linux" => obj.elf(x64.generate(m), obj.X86_64)
-        "aarch64-linux" => obj.elf(a64.generate(m, a64.LINUX), obj.AARCH64)
-        "x86_64-windows" => obj.pe_image(x64.generate_windows(m))
-        "aarch64-windows" => obj.pe_image_for(a64.generate(m, a64.WINDOWS), obj.PE_ARM64)
+        "x86_64-linux" => obj.elf(x64.generate(mut m), obj.X86_64)
+        "aarch64-linux" => obj.elf(a64.generate(mut m, a64.LINUX), obj.AARCH64)
+        "x86_64-windows" => obj.pe_image(x64.generate_windows(mut m))
+        "aarch64-windows" => obj.pe_image_for(a64.generate(mut m, a64.WINDOWS), obj.PE_ARM64)
         "aarch64-macos" =>
             name := path.split("/").last() else path
-            obj.macho(a64.generate(m, a64.MACOS), name.replace(".ail", ""))
+            obj.macho(a64.generate(mut m, a64.MACOS), name.replace(".ail", ""))
         _ =>
             io.eprint("error[native.build.3]: unknown target `{target}`")
             io.exit(2)
@@ -1242,7 +1243,7 @@ fn run_generators(
         all.push(user_main_renamed(s))
     mut prelude := mir.prelude_text_for(mir.PRELUDE_EMBED, srcs)
     all.push(parse_text("", "<prelude>", prelude))
-    m := mir.lower_package_with(all, rt, from) else err
+    mut m := mir.lower_package_with(all, rt, from) else err
         if quiet
             # `ail check` reports the generators' own problems itself.
             return []
@@ -1251,7 +1252,7 @@ fn run_generators(
             io.eprint("{err.files[i]}:{p.pos.line}:{p.pos.col}: error[{p.rule}]: {p.message}")
         io.exit(1)
         return []
-    exe := executable_bytes(m, "derive", host_target())
+    exe := executable_bytes(mut m, "derive", host_target())
     tmp := env.get("TMPDIR") else "/tmp"
     ext := exe_ext(host_target())
     file := "{tmp}/ail-derive-{time.now_ms()}{ext}"
