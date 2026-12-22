@@ -48,5 +48,27 @@ cp tests/cases/match_growing_missing.ail "$t/m.ail"
 printf 'use std.fs\n\nfn main()\n    names := fs.list_dir("") else err\n        print("failed {err.kind} {fs.exists("")}")\n        return\n    print(names.len())\n' >"$t/p.ail"
 ./ail run --allow fs.read=. "$t/p.ail" >"$t/o" 2>&1
 grep -q 'failed .*NotFound false' "$t/o" || { red "#2865"; cat "$t/o"; }
+# Native programs with a golden, and the one that must be refused.
+for f in $(echo "$files" | grep -E '^tests/native/run/[^/]*\.ail$') tests/native/run/atomic_optional.ail tests/native/run/mutex_with.ail; do
+    g="tests/native/golden/$(basename "${f%.ail}").out"
+    ./ail run "$f" >"$t/o" 2>"$t/e"; s=$?
+    cmp -s "$t/o" "$g" && [ $s = 0 ] || { red "$f (exit $s)"; diff "$g" "$t/o" | head -20; tail -40 "$t/e"; }
+done
+./ail build tests/native/method_clash.ail -o "$t/clash" >"$t/o" 2>&1
+grep ': error\[native\.' "$t/o" >"$t/e"
+cmp -s "$t/e" tests/native/method_clash.err || { red "method_clash.err; got"; cat "$t/o"; }
+# #2762: which optimiser pass the build crash needs.
+pair=tests/native/run/closure_pair_loops.ail
+if ! ./ail build $pair -o "$t/pair" >"$t/o" 2>&1; then
+    tail -40 "$t/o"
+    for off in $(grep -rhoE 'opt_off\("[a-z0-9]+"\)' compiler/mir | sort -u | sed 's/.*"\(.*\)".*/\1/'); do
+        AIL_OPT_OFF=$off ./ail build $pair -o "$t/pair" >/dev/null 2>&1 && echo "#2762 builds with AIL_OPT_OFF=$off"
+    done
+fi
+# #2866: the formatter's own tests, then the reformat, thrown away again.
+./ail test compiler/fmt >"$t/o" 2>&1 || { red "ail test compiler/fmt"; tail -40 "$t/o"; }
+python3 tools/fmt/reformat.py >"$t/o" 2>&1 || red "reformat"
+tail -12 "$t/o"; git diff --stat | tail -1; git diff std/audio/aac.ail | head -30
+git checkout -q .
 [ $fails = 0 ] && echo "JOB GREEN" || echo "JOB RED ($fails)"
 [ $fails = 0 ]
