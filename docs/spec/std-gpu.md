@@ -781,7 +781,7 @@ multiplies with these products, one job a part, in the float modes only (`planes
 The other GGUF formats have plainer products: `kq.with_formats(dev, fmts)?` adds their kernels and `kq.block_at(fmt, w, x,
 half_x, res, has_res, out, rows, cols, obase, ntok, ostride)` multiplies by `ntok` vectors of `cols` activations one after
 another, writing row `r` of vector `t` to `out[t * ostride + obase + r]`; `fmt` is 2 (Q2_K), 3 (Q3_K), 5 (Q5_K), 8 (Q8_0), 16
-(F16), 17 (BF16), 32 (F32), 40 (Q4_0), 41 (Q4_1), 50 (Q5_0) or 51 (Q5_1), and `kquant.row_bytes(fmt, cols)` is a row's bytes, 0
+(F16), 17 (BF16), 32 (F32), 40 (Q4_0), 41 (Q4_1), 48 (MXFP4), 50 (Q5_0) or 51 (Q5_1), and `kquant.row_bytes(fmt, cols)` is a row's bytes, 0
 where `cols` is not whole blocks (256 weights of a K-quant, 32 of the others). One thread makes a row for up to 8 vectors, with
 the same bound on the sums (tests/cases/std_gpu_blocks.ail). A `KPart` takes any of these formats, in `Decoder.step` and in a
 `Prefiller`. tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. With half activations the products take
