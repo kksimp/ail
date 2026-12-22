@@ -1,0 +1,88 @@
+## Times the 2-D product of std.gpu.conv (std.gpu.69) alone at the shapes of kksimp/ail#2897, beside `conv_win_f32`
+## (std.gpu.67) on a 1-D conv with the same multiply-adds: as many keys, heads and numbers a key. Prints milliseconds and
+## billions of multiply-adds a second. Made-up weights, so only the time counts. `cuda` as an argument takes the CUDA device.
+use std.env
+use std.gpu
+use std.gpu.conv
+use std.time
+
+## The best of 10 runs of one job, in milliseconds, after one run to warm up.
+fn best(dev gpu.Device, j gpu.Job) float ! gpu.GpuError
+    dev.run_all([j])?
+    mut b := 1.0e30
+    for _ in 0..10
+        t0 := time.mono_ns()
+        dev.run_all([j])?
+        b = b.min((time.mono_ns() - t0).to_float() / 1.0e6)
+    b
+
+fn row(dev gpu.Device, cv conv.Conv, name str, s conv.Shape2) ! gpu.GpuError
+    kn := s.kh * s.kw * s.cin
+    oh := s.out_h()
+    ow := s.out_w()
+    # the multiply-adds: a window an output position, or a window an input position when transposed
+    keys := if s.transposed then s.h * s.w else oh * ow
+    gmacs := (keys * s.heads * kn).to_float() / 1.0e9
+    wf := dev.buffer(4 * s.heads * kn)?
+    wh := dev.buffer(2 * s.heads * kn)?
+    # room for the 1-D conv's input too: a key's `kn` numbers in steps of `cin`
+    x := dev.buffer(4 * (s.h * s.w * s.cin).max(keys * s.cin + kn))?
+    b := dev.buffer(4 * s.heads)?
+    out := dev.buffer(4 * (oh * ow).max(keys) * s.heads)?
+    mut line := "{name}: {gmacs:.3} G"
+    for kind in [conv.Kind2(), conv.Kind2(f16: true), conv.Kind2(f16: true, half: true)]
+        c := conv.open2(dev, kind)?
+        ms := best(dev, c.job(if kind.f16 then wh else wf, x, b, b, out, s)?)?
+        label := if kind.half then "half" elif kind.f16 then "f16" else "f32"
+        line = "{line}; {label} {ms:.3} ms ({gmacs * 1000.0 / ms:.0} G/s)"
+    j := cv.job(wf, x, b, b, b, b, out, conv.Shape(
+        n: keys,
+        heads: s.heads,
+        k: kn,
+        step: s.cin,
+        xbase: 0,
+        ch: s.cin,
+        rj: s.cin,
+        ostride: s.heads,
+        om: 1,
+        oa: 0,
+        orows: keys,
+        pw: s.heads,
+        snake: false,
+        res: false,
+        bias: true,
+    ))
+    ms := best(dev, j)?
+    print("{line}; 1-D {ms:.3} ms ({gmacs * 1000.0 / ms:.0} G/s)")
+
+fn main() ! gpu.GpuError
+    dev := if env.args().contains("cuda") then gpu.open_cuda()? else gpu.open()?
+    print("device {dev.name()}")
+    cv := conv.open(dev)?
+    for c in [[64, 32], [192, 64]]
+        row(dev, cv, "3x3 180x180 {c[0]} -> {c[1]}", conv.Shape2(
+            h: 180,
+            w: 180,
+            cin: c[0],
+            heads: c[1],
+            kh: 3,
+            kw: 3,
+            ph: 1,
+            pw: 1,
+        ))?
+    # a splitter segment: 336 frames of 2048 bins, a quarter of the bins a layer
+    row(dev, cv, "8x1 stride 4, 2048x336 4 -> 48", conv.Shape2(h: 2048, w: 336, cin: 4, heads: 48, kh: 8, kw: 1, sh: 4, ph: 2))?
+    row(dev, cv, "8x1 stride 4, 32x336 192 -> 384", conv.Shape2(h: 32, w: 336, cin: 192, heads: 384, kh: 8, kw: 1, sh: 4, ph: 2))?
+    row(dev, cv, "3x3 8x336 384 -> 768", conv.Shape2(h: 8, w: 336, cin: 384, heads: 768, kh: 3, kw: 3, ph: 1, pw: 1))?
+    row(dev, cv, "3x3 512x336 48 -> 96", conv.Shape2(h: 512, w: 336, cin: 48, heads: 96, kh: 3, kw: 3, ph: 1, pw: 1))?
+    row(dev, cv, "8x1 up 4, 8x336 384 -> 192", conv.Shape2(
+        h: 8,
+        w: 336,
+        cin: 384,
+        heads: 192,
+        kh: 8,
+        kw: 1,
+        sh: 4,
+        ph: 2,
+        transposed: true,
+    ))?

@@ -1,0 +1,110 @@
+// Enough of Metal's language to run the tile kernels of msl/tile.h as C++ (test_dense.cpp, test_conv2d.cpp). A threadgroup is
+// threads that meet at every `threadgroup_barrier`; a SIMD group is 32 of them, each lane holding two numbers of an 8 x 8
+// matrix (row `coord_m()`, columns `coord_n()` and the next), Apple's layout, as in test_gemmx.cpp.
+#include <algorithm>
+#include <barrier>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <thread>
+#include <vector>
+typedef unsigned int uint;
+typedef unsigned short ushort;
+typedef _Float16 half;
+#define kernel
+#define device
+#define constant const
+#define threadgroup
+template <class T, class U> static T as_type(U u) { T t; static_assert(sizeof(T) == sizeof(U), "size"); memcpy(&t, &u, sizeof t); return t; }
+template <class T> struct V2 {
+    T x, y;
+    V2() {}
+    V2(T a, T b) : x(a), y(b) {}
+};
+template <class T> struct V4 {
+    T x, y, z, w;
+    V4() {}
+    explicit V4(T a) : x(a), y(a), z(a), w(a) {}
+    V4(T a, T b, T c, T d) : x(a), y(b), z(c), w(d) {}
+    template <class U> explicit V4(V4<U> o) : x(T(o.x)), y(T(o.y)), z(T(o.z)), w(T(o.w)) {}
+};
+typedef V2<float> float2;
+typedef V4<float> float4;
+typedef V4<half> half4;
+typedef V4<uint> uint4;
+typedef V4<ushort> ushort4;
+typedef float4 packed_float4;
+typedef ushort4 packed_ushort4;
+static uint4 operator<<(uint4 a, uint b) { return uint4(a.x << b, a.y << b, a.z << b, a.w << b); }
+struct ulong2 {
+    unsigned long x, y;
+    ulong2(unsigned long a, unsigned long b) : x(a), y(b) {}
+};
+using std::exp;
+using std::fabs;
+using std::fma;
+using std::max;
+namespace mem_flags { enum { mem_none, mem_threadgroup }; }
+
+static std::barrier<> *tgbar;
+static std::barrier<> *sgbar[4];
+static float xa[4][64], xb[4][64];
+thread_local int my_sg, my_lane;
+static void threadgroup_barrier(int) { tgbar->arrive_and_wait(); }
+[[maybe_unused]] static void simdgroup_barrier(int) { sgbar[my_sg]->arrive_and_wait(); }
+static int coord_m() { int l = my_lane, q = l / 4; return (q & 4) + (l / 2) % 4; }
+static int coord_n() { int l = my_lane, q = l / 4; return (q & 2) * 2 + (l % 2) * 2; }
+
+template <class T> struct SgMat {
+    V2<T> e;
+    SgMat() {}
+    explicit SgMat(T d) {
+        int m = coord_m(), n = coord_n();
+        e.x = m == n ? d : T(0);
+        e.y = m == n + 1 ? d : T(0);
+    }
+    V2<T> &thread_elements() { return e; }
+};
+typedef SgMat<float> simdgroup_float8x8;
+typedef SgMat<half> simdgroup_half8x8;
+template <class T> static void simdgroup_load(SgMat<T> &m, const T *src, long ld, ulong2 o = ulong2(0, 0), bool tr = false) {
+    int r = coord_m(), c = coord_n();
+    m.e.x = tr ? src[(o.y + c) * ld + o.x + r] : src[(o.y + r) * ld + o.x + c];
+    m.e.y = tr ? src[(o.y + c + 1) * ld + o.x + r] : src[(o.y + r) * ld + o.x + c + 1];
+}
+template <class T> static void simdgroup_store(const SgMat<T> &m, T *dst, long ld) {
+    int r = coord_m(), c = coord_n();
+    dst[r * ld + c] = m.e.x;
+    dst[r * ld + c + 1] = m.e.y;
+}
+template <class A, class B> static void simdgroup_multiply_accumulate(SgMat<float> &d, const A &a, const B &b, const SgMat<float> &c) {
+    int s = my_sg, m = coord_m(), n = coord_n();
+    xa[s][m * 8 + n] = float(a.e.x);
+    xa[s][m * 8 + n + 1] = float(a.e.y);
+    xb[s][m * 8 + n] = float(b.e.x);
+    xb[s][m * 8 + n + 1] = float(b.e.y);
+    sgbar[s]->arrive_and_wait();
+    float r[2] = {c.e.x, c.e.y};
+    for (int j = 0; j < 2; j++)
+        for (int k = 0; k < 8; k++) r[j] = std::fma(xa[s][m * 8 + k], xb[s][k * 8 + n + j], r[j]);
+    sgbar[s]->arrive_and_wait();
+    d.e = float2(r[0], r[1]);
+}
+
+// Runs `groups` threadgroups of 128 threads of `f(tg, tid, sg, lane)`.
+template <class F> [[maybe_unused]] static void run_groups(int groups, F f) {
+    for (int tg = 0; tg < groups; tg++) {
+        std::barrier<> tb(128), s0(32), s1(32), s2(32), s3(32);
+        tgbar = &tb;
+        sgbar[0] = &s0; sgbar[1] = &s1; sgbar[2] = &s2; sgbar[3] = &s3;
+        std::vector<std::thread> th;
+        for (int tid = 0; tid < 128; tid++)
+            th.emplace_back([&, tid] {
+                my_sg = tid / 32;
+                my_lane = tid % 32;
+                f(uint(tg), uint(tid), uint(tid / 32), uint(tid % 32));
+            });
+        for (auto &t : th) t.join();
+    }
+}

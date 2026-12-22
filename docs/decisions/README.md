@@ -1402,3 +1402,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1653](1653-frames-start-zeroed.md) | Native stack frames start zeroed, so the conservative stack scan does not keep a returned call's garbage (`mem.gc.12`) *(delegated)* | Accepted | 2026-12-19 |
 | [1656](1656-mm32-pack.md) | `mm32_pack` and `mm32_panels_packed`: `mm32_panels` with heads packed once for several ranges of rows; same bits (type.bytes.100) *(delegated)* | Accepted | 2026-12-20 |
 | [1682](1682-std-gpu-dense.md) | `std.gpu.dense`: products over f16 and bf16 weights with f32 sums, an erf GELU, and one head's attention weights read back (std.gpu.68) *(delegated)* | Accepted | 2026-12-22 |
+| [1687](1687-std-gpu-conv-2d.md) | `std.gpu.conv`: a 2-D product (`open2`, `Shape2`) with strides, padding and dilation on both sides, transposed convolutions, f16 weights (std.gpu.69) *(delegated)* | Accepted | 2026-12-22 |
