@@ -1,0 +1,28 @@
+## Two methods of one name on a type, its own and a trait's, or two traits'
+## (trait.res.1). A method's key is `T.name`, so the second would silently take
+## the first one's place and its types (#2764); it is reported instead.
+use ast
+
+## Reports `f`, about to be declared, when its type already has a method of that
+## name and one of the two comes from an `impl`.
+fn Lower.trait_clash(mut self, f ast.FnDecl, pre str)
+    o := f.owner else return
+    key := fn_key(f, pre)
+    old := fn_decl.get(key) else return
+    if pre == "rt." or not (in_impl(f) or in_impl(old))
+        return
+    own := in_impl(f) and not in_impl(old)
+    what := if own then "one of its own and one from a trait it implements" else "from two traits"
+    # A default method's position is in the trait's file, so the type's own is the one shown.
+    at := if own and fn_file.get(key) == file then old.pos else f.pos
+    problem(
+        at,
+        "`{o.name}` has two methods named `{f.name}`, {what}; the native build can't tell them apart yet, so rename one",
+    )
+
+fn in_impl(f ast.FnDecl) bool
+    match f.within
+        InImpl => true
+        # A default method, copied to the type by `program_fns`.
+        InTrait => true
+        TopLevel => false
