@@ -1,0 +1,158 @@
+## std.lane.4, std.lane.15, std.lane.20 and std.lane.21 (ADR 1674): shifts by a count known only at run time, `mulhrs`, the narrows,
+## the word and half moves and the reinterpreting casts, each against a scalar model on edge values. Every lane value
+## here stays in a register; `kept` runs the same operations on values from a list.
+use std.lane
+
+fn wrap(v int, bits int) int
+    m := v & ((1 << bits) - 1)
+    if m >= (1 << (bits - 1)) then m - (1 << bits) else m
+
+fn clamp(v int, lo int, hi int) int
+    if v < lo then lo elif v > hi then hi else v
+
+## The bytes of `v` as unsigned lanes of `size` bytes, each shifted by `n`.
+fn shifted(v lane.U8x32, size int, n int, left bool) List[int]
+    xs := v.to_list()
+    mut out := List[int]()
+    for k in 0..32 / size
+        # Bit by bit: a 64-bit lane has no unsigned number to shift.
+        for j in 0..8 * size
+            if j % 8 == 0
+                out.push(0)
+            src := if left then j - n else j + n
+            if src >= 0 and src < 8 * size
+                bit := (xs[k * size + src / 8] >> (src % 8)) & 1
+                out[out.len() - 1] += bit << (j % 8)
+    out
+
+fn shifts(b lane.U8x32, w lane.I16x16, d lane.I32x8, counts List[int]) int
+    mut bad := 0
+    for n in counts
+        if n < 8
+            bad += if b.shl(n).to_list() == shifted(b, 1, n, true) then 0 else 1
+            bad += if b.shr(n).to_list() == shifted(b, 1, n, false) then 0 else 1
+        if n < 16
+            bad += if b.shl16(n).to_list() == shifted(b, 2, n, true) then 0 else 1
+            bad += if b.shr16(n).to_list() == shifted(b, 2, n, false) then 0 else 1
+            bad += if w.shl(n).to_list() == [wrap(x << n, 16) for x in w.to_list()] then 0 else 1
+            bad += if w.shr(n).to_list() == [x >> n for x in w.to_list()] then 0 else 1
+        if n < 32
+            bad += if b.shl32(n).to_list() == shifted(b, 4, n, true) then 0 else 1
+            bad += if b.shr32(n).to_list() == shifted(b, 4, n, false) then 0 else 1
+            bad += if d.shl(n).to_list() == [wrap(x << n, 32) for x in d.to_list()] then 0 else 1
+            bad += if d.shr(n).to_list() == [x >> n for x in d.to_list()] then 0 else 1
+        bad += if b.shl64(n).to_list() == shifted(b, 8, n, true) then 0 else 1
+        bad += if b.shr64(n).to_list() == shifted(b, 8, n, false) then 0 else 1
+    bad
+
+fn products(a lane.I16x16, b lane.I16x16) int
+    x := a.to_list()
+    y := b.to_list()
+    want := [wrap((x[i] * y[i] + 16384) >> 15, 16) for i in 0..16]
+    if a.mulhrs(b).to_list() == want then 0 else 1
+
+fn narrows(a lane.I16x16, b lane.I16x16, c lane.I32x8, d lane.I32x8) int
+    mut xs := a.to_list()
+    xs.extend(b.to_list())
+    mut ys := c.to_list()
+    ys.extend(d.to_list())
+    mut bad := 0
+    bad += if a.narrow_u8(b).to_list() == [clamp(v, 0, 255) for v in xs] then 0 else 1
+    bad += if a.narrow_i8(b).to_list() == [clamp(v, -128, 127) for v in xs] then 0 else 1
+    bad += if c.narrow_i16(d).to_list() == [clamp(v, -32768, 32767) for v in ys] then 0 else 1
+    # The same vector twice, and the second operand kept after the call.
+    ys = d.to_list()
+    ys.extend(d.to_list())
+    bad += if d.narrow_i16(d).to_list() == [clamp(v, -32768, 32767) for v in ys] then 0 else 1
+    bad
+
+fn words(v lane.U8x32, ps List[int]) List[int]
+    xs := v.to_list()
+    [xs[8 * ps[i / 8] + i % 8] for i in 0..32]
+
+fn moves(a lane.U8x32, b lane.U8x32) int
+    mut bad := 0
+    bad += if a.permute64(0, 1, 2, 3).to_list() == a.to_list() then 0 else 1
+    bad += if a.permute64(3, 2, 1, 0).to_list() == words(a, [3, 2, 1, 0]) then 0 else 1
+    bad += if a.permute64(0, 2, 1, 3).to_list() == words(a, [0, 2, 1, 3]) then 0 else 1
+    bad += if a.permute64(0, 3, 0, 0).to_list() == words(a, [0, 3, 0, 0]) then 0 else 1
+    bad += if a.permute64(1, 1, 3, 0).to_list() == words(a, [1, 1, 3, 0]) then 0 else 1
+    bad += if a.permute64(2, 3, 0, 1).to_list() == words(a, [2, 3, 0, 1]) then 0 else 1
+    x := a.to_list()
+    y := b.to_list()
+    mut all := x
+    all.extend(y)
+    got := [
+        a.pick128(b, 0, 1),
+        a.pick128(b, 1, 2),
+        a.pick128(b, 2, 0),
+        a.pick128(b, 3, 3),
+        a.pick128(b, 1, 3),
+    ]
+    want := [[0, 1], [1, 2], [2, 0], [3, 3], [1, 3]]
+    for k in 0..5
+        half := want[k]
+        w := [all[16 * half[i / 16] + i % 16] for i in 0..32]
+        bad += if got[k].to_list() == w then 0 else 1
+        # The numbers in variables: the AIL body.
+        bad += if a.pick128(b, half[0], half[1]).to_list() == w then 0 else 1
+        p := half[0]
+        q := half[1]
+        bad += if a.permute64(p, q, q, p).to_list() == words(a, [p, q, q, p]) then 0 else 1
+    bad
+
+## Every cast, there and back.
+fn casts(v lane.U8x32) int
+    mut bad := 0
+    s := v.as_i8x32()
+    w := v.as_i16x16()
+    d := v.as_i32x8()
+    xs := v.to_list()
+    bad += if s.to_list() == [wrap(x, 8) for x in xs] then 0 else 1
+    bad += if w.to_list() == [wrap(xs[2 * i] + 256 * xs[2 * i + 1], 16) for i in 0..16] then 0 else 1
+    dw := [
+        wrap(xs[4 * i] + (xs[4 * i + 1] << 8) + (xs[4 * i + 2] << 16) + (xs[4 * i + 3] << 24), 32)
+        for i in 0..8
+    ]
+    bad += if d.to_list() == dw then 0 else 1
+    bad += if s.as_u8x32().to_list() == xs and w.as_u8x32().to_list() == xs then 0 else 1
+    bad += if d.as_u8x32().to_list() == xs then 0 else 1
+    bad += if s.as_i16x16().to_list() == w.to_list() and s.as_i32x8().to_list() == dw then 0 else 1
+    bad += if w.as_i8x32().to_list() == s.to_list() and w.as_i32x8().to_list() == dw then 0 else 1
+    bad += if d.as_i8x32().to_list() == s.to_list() then 0 else 1
+    bad += if d.as_i16x16().to_list() == w.to_list() then 0 else 1
+    bad
+
+## A shift by a loop-invariant count over a list, the loop of kksimp/ail#2862.
+fn shift_rows(mut xs List[u8], s int)
+    for k in 0..xs.len() / 32
+        lane.I16x16.load_u8(xs, 32 * k).shr(s).store_u8(mut xs, 32 * k)
+
+fn main()
+    b := lane.U8x32.from_list([(i * 73 + 129) % 256 for i in 0..32])
+    w := lane.I16x16.from_list([-32768, 32767, -1, 0, 1, 255, 256, -129, -128, 127, 128, -256, 12345, -12345, 2, 16384])
+    d := lane.I32x8.from_list([-2147483648, 2147483647, -1, 0, 32767, 32768, -32769, -32768])
+    e := lane.I32x8.from_list([1, -2, 65535, 65536, -65536, 123456789, -123456789, 7])
+    top := lane.I16x16.splat(-32768)
+    counts := [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 63]
+    print("shifts {shifts(b, w, d, counts)}")
+    print("mulhrs {products(w, w) + products(w, top) + products(top, top) + products(top, lane.I16x16.splat(32767))}")
+    print("narrows {narrows(w, top, d, e) + narrows(b.widen(0), b.widen(1), e, d)}")
+    print("moves {moves(b, b.shl(1))}")
+    print("casts {casts(b)}")
+    # The same operations on values that live in a list.
+    kept8 := [b, b.bit_xor(lane.U8x32.splat(255))]
+    kept16 := [w, top]
+    kept32 := [d, e]
+    mut bad := shifts(kept8[1], kept16[1], kept32[1], counts) + products(kept16[0], kept16[1])
+    bad += narrows(kept16[1], kept16[0], kept32[1], kept32[0]) + moves(kept8[1], kept8[0]) + casts(kept8[1])
+    print("kept {bad}")
+    # A few values by hand.
+    print(w.mulhrs(top).get(0))
+    print(top.mulhrs(top).get(0))
+    print(w.narrow_u8(top).get(1))
+    print(w.shr(counts[2]).get(0))
+    print(b.widen(0).narrow_u8(b.widen(1)).to_list() == b.to_list())
+    mut xs := [(i % 2 * 128 + 16).to_u8() for i in 0..96]
+    shift_rows(mut xs, counts[2])
+    print("{xs[0]} {xs[1]} {xs[94]} {xs[95]}")

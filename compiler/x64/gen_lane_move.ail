@@ -1,0 +1,58 @@
+## Lane shifts by a register, the saturating narrows and the moves of 64-bit words and 16-byte halves on x86-64
+## (std.lane.4, std.lane.20, ADR 1674), one `Vec4` in one ymm register.
+use mir
+
+## `lshl`, `lshr` and `lashr` with the count as the second operand (`imm` = lane width * 256; 16, 32 or 64). The count
+## is in range (lower_lane_move.ail tests it); one that became a constant is the immediate form.
+fn Gen.lane_shift_by(mut self, i mir.Inst)
+    if n := self.imm(i.arg(1))
+        mut k := mir.inst(i.dst, i.op, [i.arg(0)])
+        k.imm = i.imm + n
+        self.lane_shift(k)
+        return
+    self.a.vmovq_xr(X1, self.gpr(i.arg(1), S0))
+    xa := self.vreg(i.arg(0), X0)
+    d := self.out_xmm(i.dst, X0)
+    left := i.op == "lshl"
+    match i.imm / 256
+        16 =>
+            if left
+                self.a.vpsllw(1, d, xa, X1)
+            elif i.op == "lashr"
+                self.a.vpsraw(1, d, xa, X1)
+            else
+                self.a.vpsrlw(1, d, xa, X1)
+        32 =>
+            if left
+                self.a.vpslld(1, d, xa, X1)
+            elif i.op == "lashr"
+                self.a.vpsrad(1, d, xa, X1)
+            else
+                self.a.vpsrld(1, d, xa, X1)
+        _ =>
+            if left
+                self.a.vpsllq(1, d, xa, X1)
+            else
+                self.a.vpsrlq(1, d, xa, X1)
+    self.put_vec(i.dst, d)
+
+## `lnarrow a b`: the pack instructions work on each 16-byte half, so `vpermq` (words 0, 2, 1, 3) then puts the lanes
+## of `a` before those of `b`. `lperm` is `vpermq` and `lhalf` is `vperm2i128`, with their own `imm`.
+fn Gen.lane_move_inst(mut self, i mir.Inst)
+    xa := self.vreg(i.arg(0), X0)
+    if i.op == "lperm"
+        d := self.out_xmm(i.dst, X0)
+        self.a.vpermq(d, xa, i.imm)
+        self.put_vec(i.dst, d)
+        return
+    xb := self.vreg(i.arg(1), X1)
+    d := self.out_xmm(i.dst, X0)
+    if i.op == "lhalf"
+        self.a.vperm2i128(d, xa, xb, i.imm)
+    else
+        match i.imm
+            0 => self.a.vpackuswb(1, d, xa, xb)
+            1 => self.a.vpacksswb(1, d, xa, xb)
+            _ => self.a.vpackssdw(1, d, xa, xb)
+        self.a.vpermq(d, d, 216)
+    self.put_vec(i.dst, d)

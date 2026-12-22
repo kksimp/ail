@@ -1,0 +1,83 @@
+## Lane shifts by a count known only at run time, and the moves of 64-bit words and 16-byte halves (std.lane.4,
+## std.lane.20, ADR 1674). A shift by a variable is `lshl`, `lshr` or `lashr` with the count as a second operand and
+## `imm` the lane width times 256; the range test of the count comes first, so the vector op never sees a count that
+## the two CPUs treat differently. A byte lane has no shift instruction: 16-bit lanes are shifted and the bits that
+## crossed into the neighbouring byte are cleared with a mask made from the count.
+use ast
+
+## The lane width of the shift `name` of the lane type `t`, or 0 when it is not one.
+fn lane_shift_width(t str, name str) int
+    match name
+        "shl" | "shr" => if t == "U8x32" then 8 elif t == "I16x16" then 16 elif t == "I32x8" then 32 else 0
+        "shl16" | "shr16" => if t == "U8x32" then 16 else 0
+        "shl32" | "shr32" => if t == "U8x32" then 32 else 0
+        "shl64" | "shr64" => if t == "U8x32" then 64 else 0
+        _ => 0
+
+## `r.name(a)` for a shift whose count `a` is not a literal.
+fn Lower.lane_shift_by(
+    mut self,
+    s str,
+    t str,
+    name str,
+    r Val,
+    a ast.Arg,
+    npos ast.Pos,
+) Val?
+    # With no contracts (or inside one) nothing stops a count out of range: the AIL body says what it gives.
+    if a.label != none or a.mutable or unchecked or instr.nocontracts
+        return none
+    key := "{s}.{name}"
+    if not sigs.contains(key)
+        instance_method(key)
+    if not sigs.contains(key)
+        return none
+    width := lane_shift_width(t, name)
+    x := self.lane_vec(r.id)
+    n := lower_value(a.value, Ty.Int)?
+    fail := new_block()
+    self.check(op("le", [konst(0, Ty.Int), n.id], Ty.Bool), fail)
+    self.check(op("lt", [n.id, konst(width, Ty.Int)], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    # The trap of the `requires` prints the receiver, so it gets a new object: the caller's own then never leaves its
+    # vector register.
+    self.check_requires(key, [self.lane_obj(r.ty, x), n.id], npos)
+    finish(unreachable_term())
+    cur = good
+    left := name.starts_with("shl")
+    mop := if left then "lshl" elif t == "U8x32" then "lshr" else "lashr"
+    mut i := inst(-1, mop, [x, n.id])
+    i.imm = (if width == 8 then 16 else width) * 256
+    mut y := emit(i, Ty.Vec4)
+    if width == 8
+        full := konst(255, Ty.Int)
+        mut keep := op(if left then "shl" else "shr", [full, n.id], Ty.Int)
+        if left
+            keep = op("band", [keep, full], Ty.Int)
+        w := op("mul", [keep, konst(72340172838076673, Ty.Int)], Ty.Int)
+        y = op("vand", [y, op("lpack", [w, w, w, w], Ty.Vec4)], Ty.Vec4)
+    Val(id: self.lane_obj(r.ty, y), ty: r.ty)
+
+## `a.permute64(p0, p1, p2, p3)` and `a.pick128(b, lo, hi)` with literal numbers in range (std.lane.20); any other
+## call is the AIL body, which checks them.
+fn Lower.lane_move(mut self, s str, t str, name str, r Val, args List[ast.Arg]) Val?
+    first := if name == "pick128" then 1 else 0
+    want := if name == "pick128" then 3 else 4
+    if t != "U8x32" or args.len() != want
+        return none
+    mut picks := 0
+    for k in first..want
+        n := lane_count(args[k]) else return none
+        if n < 0 or n > 3
+            return none
+        picks = picks.bit_or(n.shl(if first == 1 then 4 * (k - 1) else 2 * k))
+    mut ops := [self.lane_vec(r.id)]
+    if first == 1
+        if args[0].label != none or args[0].mutable
+            return none
+        ops.push(self.lane_vec(lower_value(args[0].value, lane_ty(s, "U8x32"))?.id))
+    mut i := inst(-1, if first == 1 then "lhalf" else "lperm", ops)
+    i.imm = picks
+    Val(id: self.lane_obj(r.ty, emit(i, Ty.Vec4)), ty: r.ty)
