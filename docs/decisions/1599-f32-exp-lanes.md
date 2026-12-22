@@ -2,10 +2,9 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-18
-- **Decided by:** AI (delegated, ADR 0076), requested through the coordinator (Ail-LLM's 8-bit activation mode); the
-  number is provisional until the integrator assigns one
+- **Decided by:** AI (delegated, ADR 0076), requested through the coordinator (Ail-LLM's 8-bit activation mode)
 - **Topic:** 23 — Compiler architecture
-- **Spec rules:** type.num.20 (provisional), native.vec.14
+- **Spec rules:** type.num.20, native.vec.14
 
 ## Context
 

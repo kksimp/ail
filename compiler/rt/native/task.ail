@@ -508,11 +508,17 @@ fn par_start_runners(p int, grp int, count int, reserved int)
     if wake > count
         wake = count
     # Workers to start while fewer than the target run and none sleeps (`task_start`, one a runner).
+    # The main thread runs chunks of its own region, so it is one of the target's threads: a worker
+    # more, started because the others were awake and not yet looking, was a thread with no core
+    # that later wakes picked, and a region then waited for its turn (#2660).
+    mut most := load64(p + P_TARGET)
+    if worker_index() < 0 and atomic_load(g_held(grp)) == 0
+        most -= 1
     mut fresh := 0
     mut live := load64(p + P_LIVE)
     if idle == 0
         while fresh < count
-            and live - load64(p + P_ECNT) - load64(p + P_SCNT) - load64(p + P_BLOCKED) < load64(p + P_TARGET)
+            and live - load64(p + P_ECNT) - load64(p + P_SCNT) - load64(p + P_BLOCKED) < most
             and live < MAXW
             live += 1
             fresh += 1
@@ -603,10 +609,10 @@ fn worker_main(idx int)
     # A look that saw a task keeps the worker counted in `P_SPIN` until it holds the lock:
     # a task queued meanwhile then wakes no sleeper for a task this worker is about to take.
     mut claim := false
-    # Parked tasks resumed since the worker last looked at the queue.
-    mut resumed := 0
     # Linux binds a worker once a program asked for `task.groups()` (conc.par.31, lin_pin.ail).
     mut pinned := target() > 1
+    # Parked tasks resumed since the worker last looked at the queue.
+    mut resumed := 0
     while true
         if not pinned and atomic_load(p + P_WPIN) != 0
             lin_pin_self(load64(p + P_WPIN), idx + 1)

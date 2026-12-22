@@ -1,0 +1,127 @@
+## A 3D map in a std.app window (std.gfx3d.9): raised regions on a plane, a
+## camera that pans with the arrow keys and zooms with the wheel, a click that
+## picks a region, and labels drawn over the picture. Prints the frame rate.
+##
+##     tools/app-host/macos/run.sh --native tools/job3d/demo.ail
+use std.app
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.viewport
+
+struct World
+    view viewport.Viewport
+    renderer render.Renderer
+    region int
+    x float
+    z float
+    far float
+    spin float
+    chosen int
+    frames int
+    seconds float
+    told bool
+
+fn hexagon() List[float]
+    mut xz := List[float]()
+    for i in 0..6
+        t := i.to_float() / 6.0 * float.TAU
+        xz.push(0.55 * t.cos())
+        xz.push(0.55 * t.sin())
+    xz
+
+fn World.scene(self) gfx3d.Scene
+    mut items := List[gfx3d.Instance]()
+    for n in 0..63
+        col := n % 9
+        row := n / 9
+        shift := if row % 2 == 0 then 0.0 else 0.5
+        lift := 1.0 + 0.6 * (self.spin * 2.0 + n.to_float()).sin()
+        tint := if n == self.chosen then 0xf2b134 else 0x2f6fb0
+        items.push(gfx3d.Instance(
+            mesh: self.region,
+            at: gfx3d.v3(col.to_float() + shift - 4.5, 0.0, row.to_float() * 0.9 - 3.0),
+            color: tint,
+            scale: gfx3d.v3(1.0, lift, 1.0),
+        ))
+    eye := gfx3d.v3(self.x, 6.0 * self.far, self.z + 6.0 * self.far)
+    target := gfx3d.v3(self.x, 0.0, self.z)
+    cam := gfx3d.camera(eye, target, 50.0, self.view.w.to_float() / self.view.h.to_float())
+    gfx3d.scene(cam, items, 0x0a1420)
+
+impl app.App for World
+    fn update(mut self, ev app.Event)
+        if dt := self.view.tick(ev)
+            self.spin += dt
+            self.frames += 1
+            self.seconds += dt
+            if self.seconds >= 1.0
+                # On stderr, which is not buffered: the job kills the demo.
+                io.eprint("{self.renderer.backend()}: {self.frames} frames a second")
+                io.eprint("{self.view.shared_frames} frames shared, {self.view.copied_frames} copied")
+                if self.view.failed != ""
+                    io.eprint(self.view.failed)
+                self.frames = 0
+                self.seconds = 0.0
+            s := self.scene()
+            self.view.show(mut self.renderer, s)
+        elif ev.kind == app.EventKind.Click
+            self.chosen = self.renderer.pick(
+                self.scene(),
+                ev.x,
+                ev.y,
+                self.view.w,
+                self.view.h,
+            ) else -1
+        elif ev.kind == app.EventKind.Scroll
+            self.far = if ev.dy > 0.0 then self.far * 1.05 else self.far / 1.05
+        elif ev.kind == app.EventKind.Key
+            if ev.text == "left"
+                self.x -= 0.3
+            elif ev.text == "right"
+                self.x += 0.3
+            elif ev.text == "up"
+                self.z -= 0.3
+            elif ev.text == "down"
+                self.z += 0.3
+
+    fn view(self) app.Node
+        label := app.Op.Str(
+            x: 12.0,
+            y: 10.0,
+            text: "AIL 3D: arrows pan, wheel zooms, click picks",
+            font: "sans",
+            size: 14.0,
+            fg: 0xffffff,
+            bold: true,
+            italic: false,
+            underline: false,
+        )
+        self.view.node([label])
+
+    fn title(self) str
+        "AIL 3D"
+
+    fn lines(mut self) List[str]
+        out := self.view.lines()
+        if out.len() > 0 and not self.told
+            io.eprint("first line to the host: {out[0]}")
+            self.told = true
+        out
+
+fn main() ! app.AppError
+    mut r := render.open()
+    hex := r.add_mesh(gfx3d.extrude(hexagon(), 0.3))
+    mut m := World(
+        view: viewport.new("map", 1100, 700),
+        renderer: r,
+        region: hex,
+        x: 0.0,
+        z: 0.0,
+        far: 1.0,
+        spin: 0.0,
+        chosen: -1,
+        frames: 0,
+        seconds: 0.0,
+        told: false,
+    )
+    app.run(mut m)?

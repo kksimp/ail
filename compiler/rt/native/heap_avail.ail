@@ -1,7 +1,7 @@
 ## Runtime: part of the AIL native runtime; linked into user executables
 ## under the Runtime Exception (see LICENSE).
 ##
-## The heap goal held to the memory the system has free (mem.gc.5, ADR 1464). A goal
+## The heap goal held to the memory the system has free (mem.gc.5, ADR 1464, ADR 1686). A goal
 ## widened for speed (`heap_goal.ail`) lets the heap grow to several times
 ## the live bytes; on a machine short of memory that growth goes to swap, a
 ## collection then reads swapped pages and takes longer, and a longer
@@ -10,8 +10,8 @@
 ## plus what the system has available. It never goes below one times the live
 ## bytes or the floor, and a program's own settings (mem.gc.9) are left as
 ## they are.
-## Linux reads `MemAvailable` from /proc/meminfo; macOS and Windows keep the
-## goal as it is for now. Names here start with `ha_`.
+## Linux reads `MemAvailable` from /proc/meminfo, macOS the kernel's page counts
+## (`host_statistics64`) and Windows `GlobalMemoryStatusEx`. Names here start with `ha_`.
 
 # Its words of the heap state block, `HA_BUF` and `HA_OFF`, are named in heap_goal.ail.
 ## Goals this small are never checked: they cannot press a machine, and a
@@ -25,8 +25,6 @@ HA_BUF_SIZE := 4096
 fn ha_cap(goal int, least int, floor int) int
     if goal <= HA_MIN or hs(HA_OFF) != 0 or hs(HG_UGROW) > 0 or hs(HG_UFLOOR) > 0
         return goal
-    if target() != 0 and target() != 1
-        return goal
     avail := ha_avail()
     if avail < 0
         return goal
@@ -39,8 +37,8 @@ fn ha_cap(goal int, least int, floor int) int
         g = floor
     if g > goal then goal else g
 
-## The bytes the system has available (`MemAvailable`), or -1 when it does
-## not say. Allocates nothing: a collection is running.
+## The bytes the system has available, or -1 when it does not say. Allocates
+## nothing: a collection is running.
 fn ha_avail() int
     mut b := hs(HA_BUF)
     if b == 0
@@ -48,6 +46,10 @@ fn ha_avail() int
         if b <= 0
             return -1
         hset(HA_BUF, b)
+    if target() == 2
+        return ha_avail_mac(b)
+    if target() == 3
+        return ha_avail_win(b)
     path := str_addr("/proc/meminfo")
     n := load64(path)
     copy_bytes(b, path + 16, n)
@@ -63,6 +65,36 @@ fn ha_avail() int
     if got <= 0
         return -1
     ha_field(b, got, str_addr("MemAvailable:"))
+
+## macOS: the pages that are free, that hold files and that are purgeable, which
+## the kernel hands out without compressing or swapping anything: the nearest to
+## `MemAvailable`. `HOST_VM_INFO64` (4) fills a `vm_statistics64` of 38 words of
+## four bytes at `b`: `free_count` at byte 0, `purgeable_count` at 88,
+## `speculative_count` at 92, `external_page_count` at 136. Speculative pages (read ahead)
+## are in both the free and the file-backed count, so they come off once. The host's port is asked for once and kept at
+## byte 2048, since each `mach_host_self` adds a reference. Pages are 16 KiB (ARM64).
+fn ha_avail_mac(b int) int
+    mut port := load64(b + 2048)
+    if port == 0
+        port = import_call("_mach_host_self", 0, 0, 0, 0).bit_and(4294967295)
+        store64(b + 2048, port)
+    store64(b + 1024, 38)
+    if import_call("_host_statistics64", port, 4, b, b + 1024).bit_and(4294967295) != 0
+        # Refused: stop asking.
+        hset(HA_OFF, 1)
+        return -1
+    (ha_u32(b) + ha_u32(b + 88) + ha_u32(b + 136) - ha_u32(b + 92)).max(0) * 16384
+
+## Windows: `ullAvailPhys`, at byte 16 of a 64-byte `MEMORYSTATUSEX` whose first word is its size.
+fn ha_avail_win(b int) int
+    store64(b, 64)
+    if import_call("GlobalMemoryStatusEx", b, 0, 0, 0) == 0
+        hset(HA_OFF, 1)
+        return -1
+    load64(b + 16)
+
+fn ha_u32(at int) int
+    load64(at).bit_and(4294967295)
 
 ## The number of kilobytes after the label at `key` (a string's address) in
 ## the `n` bytes at `b`, in bytes; -1 when the label is not there.

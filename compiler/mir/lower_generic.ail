@@ -346,7 +346,9 @@ fn Lower.lower_generic_callee(
             at = p
         _ => return unsupported(pos, "this call")
     if g := self.generic_fn_key(name)
-        return self.generic_call(g, name, targs, args, at, want)
+        # `label_ordered` sees only a bare name; `m.f(x)` gets its named arguments and defaults here (expr.call.4).
+        ordered := label_ordered_method(g, args) else args
+        return self.generic_call(g, name, targs, ordered, at, want)
     g := self.generic_type_key(name) else return unsupported(pos, "this call")
     self.generic_struct(g, targs, args, pos, want)
 
@@ -458,7 +460,7 @@ fn Lower.instance_sig(mut self, key str, f ast.FnDecl, binds Map[str, Ty], owner
         return none
     mut ps := List[Ty]()
     if owner != "" and f.receiver != none
-        ps.push(owner_ty(owner))
+        ps.push(self_param_ty(f, owner))
     no := List[str]()
     for p in f.params
         t := self.decl_type(p.ty, binds, no, k) else
@@ -546,16 +548,33 @@ fn Lower.is_generic_method(self, key str) bool
     gf := gen.fns.get("{base}.{cut[cut.len() - 1]}") else return false
     gf.decl.generics.len() > 0
 
+## Whether a bare call in a method reaches the method `key` of its own type:
+## a plain one, or one with type parameters of its own (gen.method.3).
+fn Lower.owner_has(self, key str) bool
+    if sigs.contains(key) or self.is_generic_method(key)
+        return true
+    gf := gen.fns.get(key) else return false
+    gf.decl.generics.len() > 0
+
 ## `r.m(...)` where method `m` of the instance `tkey` has its own type
 ## parameters: bind them from the arguments (gen.method.3) and call the
 ## instance of the method for those types.
-fn Lower.generic_method_call(mut self, key str, recv Val, args List[ast.Arg], pos ast.Pos) Val?
+fn Lower.generic_method_call(
+    mut self,
+    key str,
+    rcv Recv,
+    recv Val,
+    args List[ast.Arg],
+    pos ast.Pos,
+) Val?
     cut := key.split("].")
     tkey := "{cut[..cut.len() - 1].join("].")}]"
     m := cut[cut.len() - 1]
     base := gen.bases[tkey]
     gf := gen.fns["{base}.{m}"]
     f := gf.decl
+    mut on := rcv
+    on.mutable = takes_mut_self(f)
     o := f.owner else return unsupported(pos, "calling `{key}`")
     tnames := if ops := o.params then generic_names(ops) else gen.types[base].params
     tys := gen.targs[tkey]
@@ -579,14 +598,15 @@ fn Lower.generic_method_call(mut self, key str, recv Val, args List[ast.Arg], po
             aw = partial_fn_want(pt, binds, mnames, gf.file)
         v := lower_value(a.value, aw)?
         self.unify(pt, v.ty, mnames, mut binds)
-        vs.push(Val(id: shield_arg(args, k, v), ty: v.ty))
+        vs.push(Val(id: shield_arg_on(on, args, k, v), ty: v.ty))
     check_mut_overlap(args, pos)
     if not self.all_bound(mnames, binds, m, pos)
         return none
     full := "{key}[{[binds[n].name() for n in mnames].join(", ")}]"
     sig := self.instance(full, f, binds, tkey, gf.file)?
     mut cells := List[Cell]()
-    mut ids := [recv.id]
+    first := self.recv_arg(on, args, recv, sig.params[0], pos, mut cells)?
+    mut ids := [first]
     ids.extend(generic_arg_ids(args, vs, sig.params, 1, mut cells))
     res := Val(id: user_call(full, ids, sig.ret, pos, full), ty: sig.ret)
     cells_back(cells)
@@ -595,9 +615,18 @@ fn Lower.generic_method_call(mut self, key str, recv Val, args List[ast.Arg], po
 ## `r.m(...)` where `m` is a generic method of the plain struct or enum `key` names
 ## (`Box.twice[T]`): bind its type parameters from the arguments (gen.method.3)
 ## and call the instance for those types.
-fn Lower.owner_method_call(mut self, key str, recv Val, args List[ast.Arg], pos ast.Pos) Val?
+fn Lower.owner_method_call(
+    mut self,
+    key str,
+    rcv Recv,
+    recv Val,
+    args List[ast.Arg],
+    pos ast.Pos,
+) Val?
     gf := gen.fns[key]
     f := gf.decl
+    mut on := rcv
+    on.mutable = takes_mut_self(f)
     m := f.name
     owner := key.slice(0, key.len() - m.len() - 1)
     mnames := generic_names(f.generics)
@@ -618,14 +647,15 @@ fn Lower.owner_method_call(mut self, key str, recv Val, args List[ast.Arg], pos 
             aw = partial_fn_want(pt, binds, mnames, gf.file)
         v := lower_value(a.value, aw)?
         self.unify(pt, v.ty, mnames, mut binds)
-        vs.push(Val(id: shield_arg(args, k, v), ty: v.ty))
+        vs.push(Val(id: shield_arg_on(on, args, k, v), ty: v.ty))
     check_mut_overlap(args, pos)
     if not self.all_bound(mnames, binds, m, pos)
         return none
     full := "{key}[{[binds[n].name() for n in mnames].join(", ")}]"
     sig := self.instance(full, f, binds, owner, gf.file)?
     mut cells := List[Cell]()
-    mut ids := [recv.id]
+    first := self.recv_arg(on, args, recv, sig.params[0], pos, mut cells)?
+    mut ids := [first]
     ids.extend(generic_arg_ids(args, vs, sig.params, 1, mut cells))
     res := Val(id: user_call(full, ids, sig.ret, pos, full), ty: sig.ret)
     cells_back(cells)
@@ -661,7 +691,8 @@ fn Lower.generic_struct(
         v := lower_value(a.value, self.decl_type(ft, binds, gt.params, gt.file))?
         self.unify(ft, v.ty, gt.params, mut binds)
         at.push(j)
-        vs.push(Val(id: copy_if_place(a.value, v), ty: v.ty))
+        kept := self.own_slot(Slot(name: s.fields[j].name, ty: v.ty), a.value, v, expr_pos(a.value))
+        vs.push(Val(id: kept, ty: v.ty))
     if not self.all_bound(gt.params, binds, s.name, pos)
         return none
     t := self.instance_type(g, [

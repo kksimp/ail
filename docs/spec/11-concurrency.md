@@ -512,8 +512,9 @@ and receiving blocks while it's empty. *(ADR 0100)*
 `v`, and traps if the channel is closed. `ch.recv()` returns `T?`: the
 oldest value, or `none` once the channel is closed and empty. `ch.close()`
 closes it; closing it again traps. A channel, like a mutex, is a handle:
-copies of it, and copies passed to tasks, are the same channel.
-*(ADR 0188)*
+copies of it, and copies passed to tasks, are the same channel. Either may
+be optional (`Channel[str]?`, `Mutex[int]?`), as an atomic may
+(`conc.atomic.3`). *(ADR 0188)*
 
 ```ail rules=conc.share.3,conc.share.4
 fn produce(out Channel[int])
@@ -874,12 +875,15 @@ thread pool. So does every loop `conc.par.2–4` prove independent, unless
 `AIL_PARALLEL=0` or the run is deterministic (`conc.par.9`). A loop on the pool
 must also write only list elements, `int` accumulators, each accumulator by
 one `+=` outside nested loops, and lists it builds (`conc.par.16`); any other loop, a loop that captures a handle
-or a `ref`, and a loop with fewer than twice as many iterations as the workers
+or a `ref`, a loop that calls a function value (a local closure), and a loop with fewer than twice as many iterations as the workers
 it would use (`conc.par.17`), runs in order, as does one `conc.par.21` has learned is too small. Its body may read fields, `match`, bind with
 `if x :=`, `x := e else ...` and `a, b := e`, and make tuples, maps, sets and comprehensions; it
 may not use `?`, read a field as `self.f`, or write a field of a variable it doesn't declare.
+A written `par for`, or `par for` comprehension, may walk any list: a list of lists, a new list (`f(n)`, `[a, b]`,
+`xs[a..b]`, a comprehension), or a field or element (`s.rows`) that the body doesn't change. An empty
+`List[T]()`, `Set[T]()` or `Map[K, V]()` in the body belongs to the iteration, as `[]` does.
 A loop the judge keeps in order may still run its head on the pool (`conc.par.20`).
-*(ADR 0272, ADR 0275, ADR 0911, ADR 0946, ADR 1143)*
+*(ADR 0272, ADR 0275, ADR 0911, ADR 0946, ADR 1143, ADR 1668)*
 
 **conc.par.14** — A loop the compiler chose (not a written `par for`) runs
 in order unless its iterations together cost at least 65536 operations, where
@@ -930,8 +934,9 @@ fn main()
 body has a construct the chunked version doesn't take (a `?`, a constructor with a path, a method on a
 captured list, an assignment to a field of `self`, and so on), prints
 `FILE:LINE:COL: warning[conc.par.13]: `par for V` runs in order: REASON` on standard error
-when the program is built, and `ail check` warns the same way. The result is the sequential one. A loop the compiler chose
-says nothing. *(ADR 0911, ADR 1143)*
+when the program is built, and `ail check` warns the same way. A `par for` comprehension does the same; one with an `if`
+or that takes each element apart always runs in order. The result is the sequential one. A loop the compiler chose
+says nothing. *(ADR 0911, ADR 1143, ADR 1668)*
 
 **conc.par.9** — The pool has at most one thread per hardware thread, up to 64,
 unless the environment variable `AIL_THREADS` sets the number. A region
@@ -1010,7 +1015,8 @@ tasks than workers are looking at it, and a look that saw a task counts as looki
 takes the queue's lock. A worker looking when the main thread starts a region joins it from one
 shared word, with no runner record, queue, lock or wake, and counts as looking while it runs the
 region's chunks; runners are queued only for the workers the lookers do not cover, all under one
-hold of the queue's lock with one wake. An idle program sleeps at once and uses no processor time. With the
+hold of the queue's lock with one wake. A region the main thread runs chunks of starts no worker beyond
+one fewer than the pool's threads. An idle program sleeps at once and uses no processor time. With the
 environment variable `AIL_POOL` set to `step`, both looks last 3 milliseconds and a worker looks
 within 3 milliseconds of the end of a region, giving its core to any thread waiting for it once in
 256 looks: a program that runs regions with short serial work between them, such as one step of a
@@ -1051,9 +1057,11 @@ and no lock is taken once a refill has put blocks in it; a refill takes up to 32
 at a time: whole batches of free blocks, at least four, several new pages for a size of a few blocks
 a page, or a whole new span of the larger sizes. A larger block of up to six pages (101,752 bytes, a
 list of about 12,700 numbers) is cut from the running thread's own run of 16 pages, taken under one
-lock and counted when taken; a collection hands back the part not yet cut. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
+lock and counted when taken; a collection hands back the part not yet cut. Each run a thread takes
+doubles its next one, up to 64 pages and a 64th of the heap goal, and a collection halves it; from a
+run of 32 or 64 pages blocks of up to 8 or 16 pages are cut too. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
 is as large as the performance cores, and its workers ask for the interactive quality of service.
-This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348, ADR 1488, amended by issue 2727)*
+This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348, ADR 1488, amended by issues 2727 and 2640)*
 
 ```ail rules=conc.par.24
 fn row(i int, n int) float
