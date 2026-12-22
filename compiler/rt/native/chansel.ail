@@ -39,6 +39,7 @@ fn sel_wait(tab int, n int, ms int, has_after int) int
     det_yield()
     wait_ms := if ms < 0 then 0 else ms
     end := time_mono_ms() + wait_ms
+    mut round := 0
     while true
         e := atomic_load(global(CHAN_EPOCH))
         r := sel_try(tab, n)
@@ -46,6 +47,7 @@ fn sel_wait(tab int, n int, ms int, has_after int) int
             return r
         mut recvs := 0
         mut open := 0
+        mut signals := 0
         mut feeder := 0
         for k in 0..n
             if load64(tab + 24 * k) == SEL_RECV
@@ -59,9 +61,11 @@ fn sel_wait(tab int, n int, ms int, has_after int) int
                 # A value queued since the pass is taken by the next one.
                 if not closed or waiting
                     open += 1
-                    if src != 0 and feeder == 0 and not closed
+                    if chan_is_signal(ch) and not waiting
+                        signals += 1
+                    if src != 0 and not closed
                         feeder = ch
-        if recvs > 0 and open == 0
+        if recvs > 0 and (open == 0 or open == signals and mix_others(tab + 8, n, 24))
             return SEL_CLOSED
         if task_cancelled()
             if recvs > 0
@@ -76,10 +80,8 @@ fn sel_wait(tab int, n int, ms int, has_after int) int
             return SEL_AFTER
         if feeder != 0
             # A child's stream is read here, as `task.select` does.
-            if has_after != 0
-                chan_pump_ms(feeder, left)
-            else
-                chan_pump(feeder)
+            mix_wait(tab + 8, n, 24, round, if has_after != 0 and not det_on() then left else -1)
+            round += 1
         elif sel_sleep(tab, n, e, left, has_after != 0)
             # Nothing else can run: a timed wait's time is up; else a deadlock.
             if has_after != 0
@@ -156,17 +158,25 @@ fn sel_sleep(tab int, n int, e int, left int, timed bool) bool
     atomic_add(global(CHAN_SEL), -1)
     dead
 
-## Whether a row could go ahead now (a look without the locks; a change after
-## it sets the select's word).
+## Whether a row could go ahead now, or every receive row's channel is closed
+## and empty (a look without the locks; a change after it sets the select's word).
 fn sel_could_go(tab int, n int) bool
+    mut recvs := 0
+    mut spent := 0
     for k in 0..n
         ch := load64(tab + 24 * k + 8)
-        if load64(ch + C_SOURCE) != 0
+        recv := load64(tab + 24 * k) == SEL_RECV
+        look := if recv then chan_look(ch) else 0
+        if recv
+            recvs += 1
+        if look < 0
+            # Closed and empty: this row never goes ahead again (conc.select.5).
+            spent += 1
+        elif load64(ch + C_SOURCE) != 0 or look > 0
             return true
-        line := if load64(tab + 24 * k) == SEL_RECV then C_RLINE else C_SLINE
-        if not chan_waits(ch, line)
+        elif not recv and not chan_waits(ch, C_SLINE)
             return true
-    false
+    recvs > 0 and spent == recvs
 
 ## Take the select's word `s` (0: none) out of its rows' channels' watchers.
 fn sel_unwatch(tab int, n int, s int)
