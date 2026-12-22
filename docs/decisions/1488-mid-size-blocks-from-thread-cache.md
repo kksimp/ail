@@ -44,3 +44,18 @@ build spans 3.8 to 4.4 s); on the M2 the change is neutral (64 tokens, median 2,
 A thread may hold up to a span (50 to 100 KiB) of each mid-size class it uses until the next collection; with 64
 threads that is bounded by a few MiB. Allocations above 14 KiB (large spans) still take the lock. Test:
 `tests/native/run/par_alloc_span.ail`.
+
+## Amendment (2026-12-22, kksimp/ail#2640): a thread's run for large blocks grows with its use
+
+Issue 2727 gave each thread a run of 16 pages for blocks above `MID_MAX`, cut without the lock. Tasks that make many such
+blocks still queued: a run held three blocks of 5 pages, and a block over 6 pages always took the lock. A run now doubles
+each time the thread takes one, up to 64 pages (`LR_MOST`) and a 64th of the heap goal (`LR_SHARE`), and a collection halves
+it; from a grown run a block of up to a quarter of its pages is cut. Blocks are cut from the end of the run, so a cut changes
+one page tag of the rest instead of all of them.
+
+Four tasks on a 4-core cloud x86-64 host, wall time before and after: lists of 8,960 numbers 0.282 and 0.180 s, 16,384
+numbers 0.548 and 0.218 s, 32,768 numbers 0.591 and 0.338 s; peak memory the same. One task: level within noise.
+
+Rejected: a fixed run of 32 or 64 pages (a thread that makes few large blocks would hold and count them all), a larger share
+of the heap goal (a 16th and a 4th: no faster), and larger refills for the mid classes too (no faster for lists of 1,024 and
+2,048 numbers, and 30 MB more peak memory). Test: `tests/native/run/par_large_runs.ail`.
