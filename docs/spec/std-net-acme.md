@@ -167,7 +167,7 @@ server certificate (DER) for `names` (DNS names or IPv4 addresses) with the
 public key of `key`, signed by `ca_key` and naming `ca_name` as its issuer, for
 server authentication only. An empty `names`, a non-positive `days` or a bad
 key fails with `BadArgument`. Clients trust these certificates only once the
-root is added to their trust store. *(ADR to be numbered by the integrator)*
+root is added to their trust store. *(ADR 1539 and its 2026-12-22 amendment)*
 
 ```ail tool=run,FILE expect=true rules=acme.15
 use std.net.acme

@@ -29,7 +29,10 @@ that is not wholly inside `b` traps. `U8x32.bcast16(b, at)` reads 16 bytes into 
 shift each byte (`n` 0 to 7; bits shifted out are lost; `shr` is logical). `shl16`, `shr16`, `shl32`, `shr32`,
 `shl64` and `shr64` shift each little-endian 16-, 32- or 64-bit lane of the bytes (`n` below the lane width,
 logical). `shl(n)` and `shr(n)` of an `I16x16` or `I32x8` shift each lane left (high bits lost) or right
-(arithmetic); `n` is below the lane width. A shift count outside its range traps. *(ADR 1332)*
+(arithmetic); `n` is below the lane width. A shift count outside its range, negative or at least the lane width, traps at the call on every
+target (`contract.req.1`): no result is defined for it, so the CPUs' own answers, which differ, are never seen. `n` may be a literal or any
+`int`: a literal is the immediate form of the instruction, and any other count is tested and then shifts every lane with one instruction
+(`vpsllw`, `vpsraw` and the like with the count in a register; ARM64 `ushl` and `sshl`), with a mask after it for 8-bit lanes. *(ADR 1332, ADR 1674)*
 
 **std.lane.5** — `table.tbl(idx U8x32) U8x32`: byte `i` is 0 when byte `i` of `idx` is 128 or more, and otherwise
 the byte of `table` at `idx[i] & 15` within the 16-byte half that holds `i` (each half of `table` is one table).
@@ -77,7 +80,7 @@ writes them. A range not wholly inside the list traps. A weight row that is upda
 *(ADR 1387)*
 
 **std.lane.15** — *(experimental)* `a.mulhi(b)` (two `I16x16`) is the lane-wise `(a * b) >> 16`, arithmetic, the high half of
-the 32-bit product (`vpmulhw`). `a.mulhrs(b)` is `(a * b + 16384) >> 15` (`vpmulhrsw`). `wrapping_sub` keeps the low
+the 32-bit product (`vpmulhw`). `a.mulhrs(b)` is `(a * b + 16384) >> 15` (`vpmulhrsw`), its low 16 bits: -32768 by -32768 gives -32768. `wrapping_sub` keeps the low
 16 bits of each difference and `sat_sub` stops at the `i16` range (`I16x16`, and `I32x8` for the `i32` range). With
 `wrapping_add` and `sat_add` (`std.lane.6`) they give the mixer update `w += (x * err) >> 16`. *(ADR 1387)*
 
@@ -85,9 +88,8 @@ the 32-bit product (`vpmulhw`). `a.mulhrs(b)` is `(a * b + 16384) >> 15` (`vpmul
 bits of each lane's product. `I32x8.wrapping_sub` and `sat_sub` are as `std.lane.15`. No lane operation traps on
 overflow (`std.lane.6`). Like every body in `std.lane` these are definitions in AIL, and the native compiler lowers `mulhi`,
 `wrapping_sub`, `sat_sub` (`I16x16`) and `wrapping_mul` to one instruction (`vpmulhw`, `vpsubw`, `vpsubd`, `vpsubsw`, `vpmullw`,
-`vpmulld`; on ARM64 `sub`, `sqsub`, `mul` and `smull`/`smull2` with `uzp2`), and `I16x16.load_u8` and `store_u8` to one 32-byte
-load or store after a bounds test (a range not wholly inside the list traps, `std.lane.14`). The forms not listed (`mulhrs`,
-`load_ints`, `store_ints`, `I32x8.sat_sub`) stay calls of their AIL bodies and are slower (`std.lane.12`). Every result is the
+`vpmulld`; on ARM64 `sub`, `sqsub`, `mul` and `smull`/`smull2` with `uzp2`), `mulhrs` too (`vpmulhrsw`; on ARM64 `smull`/`smull2` with `rshrn`), and `I16x16.load_u8` and `store_u8` to one 32-byte
+load or store after a bounds test (a range not wholly inside the list traps, `std.lane.14`). The forms not listed (`load_ints`, `store_ints`, `I32x8.sat_sub`) stay calls of their AIL bodies and are slower (`std.lane.12`). Every result is the
 bits of the AIL body. *(ADR 1387, ADR 1403)*
 
 ```ail rules=std.lane.14,std.lane.15,std.lane.16
@@ -132,6 +134,33 @@ fn main()
     v := lane.I32x8.load_i32(xs, 0)
     v.abs().min(lane.I32x8.splat(3)).max(lane.I32x8.splat(1)).store_i32(mut xs, 0)
     print(xs[0].to_int() + xs[4].to_int())
+```
+
+**std.lane.20** — *(experimental)* Narrowing and moves across the halves. `a.narrow_u8(b)` and `a.narrow_i8(b)` of two `I16x16` are the
+`U8x32` and the `I8x32` whose lanes 0 to 15 are the lanes of `a` and 16 to 31 those of `b`, each stopped at the range of the narrower type;
+`a.narrow_i16(b)` of two `I32x8` is the `I16x16` with `a` in lanes 0 to 7 and `b` in 8 to 15. So `v.widen(0).narrow_u8(v.widen(1))` is `v`
+(`vpackuswb`, `vpacksswb`, `vpackssdw`, which work within each half, and then `vpermq`; ARM64 `sqxtun`, `sqxtn`).
+`v.permute64(p0, p1, p2, p3)` of a `U8x32` is the four 64-bit words `p0`, `p1`, `p2` and `p3` of `v` in that order (`vpermq`).
+`a.pick128(b, lo, hi)` of two `U8x32` has half `lo` as its bytes 0 to 15 and half `hi` as its bytes 16 to 31, where 0 and 1 are the low and
+high half of `a` and 2 and 3 those of `b` (`vperm2i128`). Each number is 0 to 3, else the call traps (`contract.req.1`). With literal numbers
+the native compiler makes the one or two instructions named; with any other number it calls the AIL body, which is slower. *(ADR 1674)*
+
+**std.lane.21** — *(experimental)* `as_u8x32()`, `as_i8x32()`, `as_i16x16()` and `as_i32x8()`, on each of the other three lane types, are
+the same 32 bytes as that type (`std.lane.1`): lane `i` of the result is what its bytes, little-endian, say. No lane is converted, unlike
+`widen` and the narrows, nothing traps, and in a vector register no instruction runs. *(ADR 1674)*
+
+```ail tool=run,FILE rules=std.lane.4,std.lane.20,std.lane.21
+fn half(v lane.I16x16, by int) lane.I16x16
+    v.shr(by)
+
+fn main()
+    v := lane.I16x16.splat(1000)
+    print(half(v, 2).get(0))                             # 250
+    n := v.narrow_u8(half(v, 4))
+    print("{n.get(0)} {n.get(16)}")                      # 255 62
+    w := lane.U8x32.from_words(1, 2, 3, 4).permute64(3, 2, 1, 0)
+    print("{w.get(0)} {w.pick128(w, 1, 0).get(0)}")      # 4 2
+    print(lane.U8x32.splat(1).as_i16x16().get(0))        # 257
 ```
 
 ## Examples

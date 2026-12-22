@@ -128,6 +128,24 @@ fn any_of(t Ty?) str?
         Any(n) => n
         _ => none
 
+## The trait of a wanted `any T` or `any T?`: a plain value there becomes an `any T` (trait.any.3).
+fn any_wanted(t Ty?) str?
+    w := t else return none
+    any_of(w.opt_inner() else w)
+
+## `v`, the value of `e`, as the context's type `want` holds it: boxed where that is an `any T` or `any T?`
+## and `v` is a plain value (trait.any.3).
+fn Lower.box_wanted(mut self, e ast.Expr, v Val, want Ty?) Val?
+    t := any_wanted(want) else return v
+    if v.id < 0 or v.ty.is_unknown() or v.ty.opt_inner() != none or any_of(v.ty) != none
+        return v
+    self.box_any(v, t, expr_pos(e))
+
+## The value a block ends with, for a context that expects `want`.
+fn Lower.lower_tail(mut self, e ast.Expr, want Ty?) Val?
+    v := self.lower_expr(e, want)?
+    self.box_wanted(e, v, want)
+
 ## `any T` of a trait in the program, as a MIR type.
 fn Lower.any_type(self, name str) Ty?
     key := self.trait_key(name)

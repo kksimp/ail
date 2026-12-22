@@ -91,10 +91,9 @@ fn new_flat(active bool, boxed Set[str], why Map[str, str]) FlatState
         listed: Set[str](),
     )
 
-## One round of lowering: the module, or none when the round found structs
-## to box and stopped; `boxed` is the set to lower with next.
+## What one round of lowering found out: `boxed` is the set to lower with next when the round stopped, having found
+## structs to box.
 struct FlatRound
-    m Module?
     boxed Set[str]
     ## `FlatState.why` of the round, for the next one.
     why Map[str, str]
@@ -107,25 +106,40 @@ pub fn lower_package_par(
     lazy int,
     pooled Set[str],
 ) Module ! Problems
+    mut m := lower_sources(input, rt, lazy, pooled)?
+    errs := optimize(mut m)
+    if errs.len() > 0
+        return Problems(items: errs, files: [m.path for _ in errs])
+    m
+
+## `lower_package_par` without the module passes: the caller runs `optimize` on the result, once it is done with the
+## sources.
+pub fn lower_sources(
+    input List[Source],
+    rt ast.Program?,
+    lazy int,
+    pooled Set[str],
+) Module ! Problems
     mut boxed := Set[str]()
     mut why := Map[str, str]()
-    for _ in 0..FLAT_ROUNDS
-        r := lower_round(input, rt, lazy, pooled, new_flat(true, boxed, why))?
-        if m := r.m
+    mut m := empty_module()
+    # The round after the last one that may find structs to box keeps every list boxed.
+    for round in 0..FLAT_ROUNDS + 1
+        flat0 := new_flat(round < FLAT_ROUNDS, boxed, why)
+        r := lower_unoptimized(input, rt, lazy, pooled, flat0, mut m)?
+        # A round that found structs to box fills in no functions.
+        if m.funcs.len() > 0
             return m
         boxed = r.boxed
         why = r.why
-    last := lower_round(input, rt, lazy, pooled, new_flat(false, boxed, why))?
-    whole := last.m else
-        return Problems(
-            items: [Problem(
-                rule: "native.build.2",
-                pos: ast.Pos(line: 1, col: 1),
-                message: "internal error: lowering with every list boxed did not finish",
-            )],
-            files: [input[0].path],
-        )
-    whole
+    return Problems(
+        items: [Problem(
+            rule: "native.build.2",
+            pos: ast.Pos(line: 1, col: 1),
+            message: "internal error: lowering with every list boxed did not finish",
+        )],
+        files: [input[0].path],
+    )
 
 ## Whether a field of type `t` is a number: a value that is no pointer, in
 ## one 8-byte slot (native.flat.1).
@@ -172,7 +186,7 @@ fn Lower.flat_refs(self, n str) bool
 fn Lower.flat_deep(self, n str) bool
     slots := structs.get(n) else return false
     for k in 0..slots.len()
-        if needs_copy(slots[k].ty) and not self.kept_in_place(n, k)
+        if (needs_copy(slots[k].ty) or self.taken_slot(slots[k])) and not self.kept_in_place(n, k)
             return true
     false
 
@@ -392,8 +406,8 @@ fn Lower.flat_gen_copy(mut self, name str, x int, t Ty) bool
     for k in 0..slots.len()
         st := slots[k].ty
         mut fv := self.load(src_at, k, st)
-        if needs_copy(st) and not self.kept_in_place(n, k)
-            fv = self.copy_value(Val(id: fv, ty: st))
+        if (needs_copy(st) or self.taken_slot(slots[k])) and not self.kept_in_place(n, k)
+            fv = self.own_result(Val(id: fv, ty: st)).id
         copied.push(fv)
     room := call("rt.flat_push_refs", [out, width], Ty.Struct(n))
     for k in 0..slots.len()

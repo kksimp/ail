@@ -225,3 +225,29 @@ descriptor's life; the `MOD` keeps the one-shot model and its tags unchanged.
 ## Amendment 2026-12-10: a cancel ends a parked socket wait (kksimp/ail#2525)
 
 A task parked on a descriptor records its worker in `T_BLK` (low bit set). `task_cancel` pokes that worker; the worker readies the cancelled task, and `park_poll` returns `PARK_CANCELLED`, which a socket read or write reports as kind `closed`. A thread that waits in plain `poll` (not parked: no pool worker, deterministic schedule, Windows without `AIL_PARK=1`) still waits for its time. Rejected: a slice timer that wakes every parked task to look (a wake per task per slice, for a rare event).
+
+## Amendment 2026-12-21: a wait that parks leaves the pool alone (kksimp/ail#2560)
+
+Decided by: AI (delegated, ADR 0076).
+
+A task waiting on a channel, `select`, mutex or task took the pool's one lock four times per wait: `wait_enter`
+counted its worker blocked and, with a task queued, woke or started another worker; the park took the count back,
+and the resume did both again. A worker whose task parks is not blocked: it runs the queued task itself.
+
+1. **Only a kept thread counts.** `wait_enter` and `wait_leave` now sit in `park.ail` around the sleep of a task that
+   keeps its thread (`park_keep`). A wait that parks takes no pool lock and wakes no worker. Timed waits
+   (`recv_for`, a timed `select`, HTTP/2 stream waits) follow the same rule; they used to count as blocked while
+   parked, so the pool started threads for them.
+2. **A queued task gets a turn.** The worker those waits used to wake also kept the queue moving. A worker now takes a
+   queued task after 64 parked tasks in a row (`PARK_TURNS`); without that, tasks that keep waking each other
+   would hold a queued one back for good. Test: `tests/native/threads1/task_park_queue`.
+   With `AIL_PARK=0` and one worker that can still happen, as it did before this change.
+3. **No wake is slept through.** A worker looks at its wake ring once more after it says it is about to sleep. A
+   wake in between found it awake, poked nobody, and waited for the 1 ms look.
+4. **One system call less.** A channel, `select` or mutex waiter's word has one waiter; when that task is parked its
+   worker has been told, so `futex_wake_one` skips the `futex` call.
+
+Rejected: **counting without waking** (keep the four lock holds, drop the wake), which keeps the contended lock;
+**a turn for the queue after every resumed task**, which starts new work before old work is done and grows
+the number of open tasks under load; **skipping the call in every `futex_wake(a, 1)`**, since a lock word may have a
+parked waiter and a sleeping thread, and the thread must not wait behind a busy worker.
