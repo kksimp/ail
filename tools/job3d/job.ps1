@@ -1,0 +1,66 @@
+# Checks std.gfx3d on Windows with a GPU (ADR 1692). From the repository root:
+#   powershell -ExecutionPolicy Bypass -File tools\job3d\job.ps1
+# Runs the scene case, the Vulkan picture against the CPU's, and the demo by the direct window
+# and by copied frames, checking each window's pixels and frame counts.
+$ErrorActionPreference = 'Continue'
+Set-Location (Join-Path $PSScriptRoot '..\..')
+$script:fail = 0
+function Bad($why) { Write-Output "FAILED: $why"; $script:fail = 1 }
+$out = Join-Path $env:TEMP 'gfx3d-job'
+New-Item -ItemType Directory -Force $out | Out-Null
+
+Write-Output '== case'
+$got = & .\ail.ps1 run tests\cases\std_gfx3d_scene.ail 2>&1 | Out-String
+$want = Get-Content tests\cases\std_gfx3d_scene.out -Raw
+if (($got -replace "`r", '').Trim() -ne ($want -replace "`r", '').Trim()) { Bad "the scene case"; Write-Output $got }
+Write-Output '== Vulkan'
+& .\ail.ps1 run tools\job3d\gpu.ail
+if ($LASTEXITCODE -ne 0) { Bad 'gpu.ail' }
+Write-Output '== app host'
+& .\tools\app-host\windows\run.ps1
+if ($LASTEXITCODE -ne 0) { Bad 'the app host build' }
+& .\ail.ps1 build tools\job3d\demo.ail -o "$out\demo.exe"
+if ($LASTEXITCODE -ne 0) { Bad 'the demo build' }
+
+Add-Type -AssemblyName System.Drawing
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class Win {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int L, T, R, B; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+'@
+[Win]::SetProcessDPIAware() | Out-Null
+$env:AIL_ROOT = (Get-Location).Path
+foreach ($route in 'direct', 'copy') {
+    Write-Output "== route $route"
+    $env:AIL_3D_PRESENT = $route
+    $demo = Start-Process "$out\demo.exe" -PassThru -NoNewWindow -RedirectStandardError "$out\$route.err" -RedirectStandardOutput "$out\$route.log"
+    Start-Sleep 6
+    $shown = Get-Process | Where-Object { $_.MainWindowTitle -eq 'AIL 3D' } | Select-Object -First 1
+    if ($shown) {
+        [Win]::SetForegroundWindow($shown.MainWindowHandle) | Out-Null
+        Start-Sleep 1
+        $r = New-Object Win+Rect
+        [Win]::GetWindowRect($shown.MainWindowHandle, [ref]$r) | Out-Null
+        $img = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
+        $g = [System.Drawing.Graphics]::FromImage($img)
+        $g.CopyFromScreen($r.L, $r.T, 0, 0, $img.Size)
+        $img.Save("$out\$route.png", [System.Drawing.Imaging.ImageFormat]::Png)
+        $g.Dispose(); $img.Dispose()
+        & .\ail.ps1 run tools\job3d\shot.ail "$out\$route.png"
+        if ($LASTEXITCODE -ne 0) { Bad "route ${route}: the window shows no map (is the screen unlocked?)" }
+    } else { Bad "route ${route}: no window" }
+    Start-Sleep 5
+    Stop-Process -Id $demo.Id -Force -ErrorAction SilentlyContinue
+    Start-Sleep 1
+    $lines = Get-Content "$out\$route.err" -ErrorAction SilentlyContinue
+    $lines | Select-Object -First 20
+    $counts = $lines | Where-Object { $_ -match 'frames shared,' } | Select-Object -Last 1
+    $good = if ($route -eq 'direct') { $counts -match '^[1-9]\d* frames shared, 0 copied$' } else { $counts -match '^0 frames shared, [1-9]\d* copied$' }
+    if (-not $good) { Bad "route ${route}: $counts" }
+}
+if ($script:fail) { Write-Output 'GFX3D FAILED' } else { Write-Output 'GFX3D OK' }
+exit $script:fail

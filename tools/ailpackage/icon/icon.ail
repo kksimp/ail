@@ -1,0 +1,111 @@
+## The two icon files made from one PNG: `.icns` for macOS and `.ico` for Windows (tool.package.3, .4).
+use std.image
+use std.image.ops
+use std.image.png
+
+## `src` as a `side` by `side` picture.
+fn scaled(src image.Image, side int) image.Image ! image.ImageError
+    ops.resize(src, side, side, ops.Filter.Lanczos3)?
+
+fn png_at(src image.Image, side int) bytes ! str
+    img := scaled(src, side) else err
+        return "can't scale the icon to {side} pixels: {err}"
+    data := png.encode(img) else err
+        return "can't write the icon at {side} pixels: {err}"
+    data
+
+## The picture in the PNG `data`, or why it can't be an app's icon.
+pub fn load(data bytes) image.Image ! str
+    img := png.decode(data) else err
+        return "it is not a PNG: {err}"
+    if img.width != img.height
+        return "it is {img.width}x{img.height}; an icon is square"
+    if img.width < 256
+        return "it is {img.width} pixels wide; an icon needs at least 256, and 1024 looks best on a Mac"
+    img
+
+## An `.icns` file: each size the source has the pixels for, as PNG. The type codes are Apple's; the ones marked
+## `@2x` are the picture for a Retina screen.
+pub fn icns(src image.Image) bytes ! str
+    kinds := [
+        ("ic11", 32), # 16@2x
+        ("ic12", 64), # 32@2x
+        ("ic07", 128),
+        ("ic13", 256), # 128@2x
+        ("ic08", 256),
+        ("ic14", 512), # 256@2x
+        ("ic09", 512),
+        ("ic10", 1024), # 512@2x
+    ]
+    mut body := List[u8]()
+    for k in kinds
+        if k.1 > src.width
+            continue
+        data := png_at(src, k.1)?
+        body.push_bytes(k.0.to_bytes())
+        body.push_u32_be(data.len() + 8)
+        body.push_bytes(data)
+    mut out := List[u8]()
+    out.push_bytes("icns".to_bytes())
+    out.push_u32_be(body.len() + 8)
+    out.extend(body)
+    bytes.from_list(out)
+
+## One picture of an `.ico` as a 32-bit bitmap: the rows go bottom up, blue first, and an empty mask follows,
+## because alpha says what is clear.
+fn dib(img image.Image) bytes
+    side := img.width
+    mask := (side + 31) / 32 * 4 * side
+    mut out := List[u8]()
+    out.push_u32_le(40)
+    out.push_u32_le(side)
+    out.push_u32_le(side * 2)
+    out.push_u16_le(1)
+    out.push_u16_le(32)
+    out.push_u32_le(0)
+    out.push_u32_le(side * side * 4 + mask)
+    for _ in 0..4
+        out.push_u32_le(0)
+    for row in 0..side
+        y := side - 1 - row
+        for x in 0..side
+            at := (y * side + x) * 4
+            out.push(img.pixels[at + 2])
+            out.push(img.pixels[at + 1])
+            out.push(img.pixels[at])
+            out.push(img.pixels[at + 3])
+    for _ in 0..mask
+        out.push_u8(0)
+    bytes.from_list(out)
+
+## An `.ico` file: 16, 32 and 48 pixels as bitmaps, which every reader takes, and 256 as PNG.
+pub fn ico(src image.Image) bytes ! str
+    mut parts := List[bytes]()
+    sides := [16, 32, 48, 256]
+    for side in sides
+        if side == 256
+            parts.push(png_at(src, side)?)
+            continue
+        img := scaled(src, side) else err
+            return "can't scale the icon to {side} pixels: {err}"
+        parts.push(dib(img))
+    mut out := List[u8]()
+    out.push_u16_le(0)
+    out.push_u16_le(1)
+    out.push_u16_le(sides.len())
+    mut at := 6 + 16 * sides.len()
+    for i in 0..sides.len()
+        # 0 means 256.
+        side := sides[i] % 256
+        out.push_u8(side)
+        out.push_u8(side)
+        out.push_u8(0)
+        out.push_u8(0)
+        out.push_u16_le(1)
+        out.push_u16_le(32)
+        out.push_u32_le(parts[i].len())
+        out.push_u32_le(at)
+        at += parts[i].len()
+    for p in parts
+        out.push_bytes(p)
+    bytes.from_list(out)
