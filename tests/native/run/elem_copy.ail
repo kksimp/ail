@@ -1,0 +1,222 @@
+# own.val.1 (#2886): an element that a method hands out, and the elements of a list that a method builds, are
+# copies once they are kept: changing one leaves the collection alone.
+struct P
+    v int
+
+fn low(xs List[P]) P
+    xs.min(by: |c| c.v) else P(v: 0)
+
+fn low_opt(xs List[P]) P?
+    xs.min(by: |c| c.v)
+
+fn dflt(m Map[str, P], d P) P
+    m.get_or("k", d)
+
+struct H
+    ps List[P]
+    m Map[str, P]
+
+fn vals(m Map[str, P]) List[P]
+    m.values()
+
+fn rev(xs List[P], c bool) List[P]
+    if c then xs.reversed() else [P(v: 5)]
+
+fn own_rev() List[P]
+    ys := [P(v: 1), P(v: 2)]
+    ys.reversed()
+
+fn H.last_two(self) List[P]
+    self.ps.reversed().take(2)
+
+fn handed_out()
+    mut xs := [P(v: 3), P(v: 1)]
+    mut a := xs.min(by: |c| c.v) else P(v: 0)
+    a.v = 90
+    print("min by {xs}")
+    mut b := xs.max(by: |c| c.v) else P(v: 0)
+    b.v = 91
+    print("max by {xs}")
+    mut c := xs.find(|p| p.v < 95) else P(v: 0)
+    c.v = 92
+    print("find {xs}")
+    mut d := low(xs)
+    d.v = 93
+    print("returned {xs}")
+    mut e := low_opt(xs) else P(v: 0)
+    e.v = 94
+    print("returned opt {xs}")
+    if o := xs.find(|p| p.v < 95)
+        mut p := o
+        p.v = 95
+        print("if find {xs}")
+    if o := xs.min(by: |p| p.v)
+        xs[0].v = -1
+        xs[1].v = -2
+        print("read after {o}")
+    mut ls := [[3], [1, 5]]
+    mut f := ls.min() else [0]
+    f.push(7)
+    print("min list {ls}")
+    mut g := ls.max() else [0]
+    g.push(8)
+    print("max list {ls}")
+    mut h := ls.find(|l| l.len() > 0) else [0]
+    h.push(9)
+    print("find list {ls}")
+    mut i := ls.min(by: |l| l.len()) else [0]
+    i.push(10)
+    print("min by list {ls}")
+    kept := [ls.min(by: |l| l.len())]
+    ls[0].push(11)
+    ls[1].push(11)
+    print("kept {kept}")
+    mut m := {"a": P(v: 1)}
+    mut j := m.get_or("a", P(v: 0))
+    j.v = 96
+    print("get_or {m}")
+    z := P(v: 5)
+    mut k := m.get_or("q", z)
+    k.v = 97
+    print("get_or default {z}")
+    mut l := dflt(m, z)
+    l.v = 98
+    print("get_or returned {z}")
+    mut lm := {"a": [1]}
+    mut n := lm.get_or("a", [])
+    n.push(2)
+    print("get_or list {lm}")
+    zl := [5]
+    mut q := lm.get_or("q", zl)
+    q.push(3)
+    print("get_or list default {zl}")
+
+fn built()
+    mut xs := [P(v: 1), P(v: 2)]
+    mut ls := [[1], [2]]
+    mut m := {"a": P(v: 1)}
+    mut lm := {"a": [1]}
+    mut a1 := xs.take(1)
+    a1[0].v = 90
+    print("take {xs}")
+    mut a2 := xs.skip(1)
+    a2[0].v = 91
+    print("skip {xs}")
+    mut a3 := xs.reversed()
+    a3[0].v = 92
+    print("reversed {xs}")
+    mut a4 := xs.take_while(|p| p.v < 99)
+    a4[0].v = 93
+    print("take_while {xs}")
+    mut a5 := xs.skip_while(|p| p.v < 0)
+    a5[0].v = 94
+    print("skip_while {xs}")
+    mut a6 := xs.concat([P(v: 7)])
+    a6[0].v = 95
+    print("concat {xs}")
+    mut a7 := xs.sorted(by: |p| p.v)
+    a7[0].v = 96
+    print("sorted {xs}")
+    mut a8 := xs.map(|p| p)
+    a8[0].v = 97
+    print("map {xs}")
+    mut a9 := m.values()
+    a9[0].v = 98
+    print("values {m}")
+    mut b1 := lm.values()
+    b1[0].push(9)
+    print("values list {lm}")
+    mut b2 := ls.take(1)
+    b2[0].push(9)
+    print("take list {ls}")
+    mut b3 := ls.reversed()
+    b3[0].push(9)
+    print("reversed list {ls}")
+    mut b4 := ls.map(|l| l)
+    b4[0].push(9)
+    print("map list {ls}")
+    mut b5 := ls.concat([[7]])
+    b5[0].push(9)
+    print("concat list {ls}")
+    mut b6 := m.map_values(|k, v| v)
+    print("map_values {b6.len()}")
+    mut b7 := xs.fold(P(v: 0), |_, p| p)
+    b7.v = 99
+    print("fold {xs}")
+    mut b8 := m.filter(|k, v| v.v >= 0)
+    b8["a"].v = 100
+    print("map filter {m}")
+    mut b9 := ls.flat_map(|l| [l])
+    b9[0].push(9)
+    print("flat_map {ls}")
+    mut c1 := ls.sorted()
+    c1[0].push(9)
+    print("sorted list {ls}")
+    mut c2 := ls.group_by(|l| l.len())
+    c2[c2.keys()[0]][0].push(9)
+    print("group_by {ls}")
+    for pair in ls.zip(ls)
+        mut z := pair.0
+        z.push(9)
+    print("zip {ls}")
+
+fn kept_and_returned()
+    mut m := {"a": P(v: 1)}
+    mut a := vals(m)
+    a[0].v = 90
+    print("ret values {m}")
+    mut xs := [P(v: 1), P(v: 2)]
+    mut b := rev(xs, true)
+    b[0].v = 90
+    print("ret arm {xs}")
+    print(own_rev())
+    mut c := if xs.len() > 0 then xs.reversed() else []
+    c[0].v = 91
+    print("arm {xs}")
+    mut h := H(ps: xs, m: m)
+    mut d := h.last_two()
+    d[0].v = 92
+    print("chain {h.ps}")
+    k := h.m.values()
+    h.m["a"].v = 93
+    print("kept {k}")
+    mut store := List[List[P]]()
+    store.push(xs.take(1))
+    xs[0].v = 94
+    print("stored {store}")
+    mut g := xs.reversed()
+    g = xs.take(2)
+    g[0].v = 95
+    print("assigned {xs}")
+    r := xs.reversed()
+    mut t := r
+    t[0].v = 96
+    print("in place {r} {xs}")
+    mut u := (xs.take(1)).concat(xs.take(1))
+    u[1].v = 97
+    print("concat {xs} {u}")
+    ps := [[(1, "a")], [(0, "b")]]
+    mut w := ps.sorted()
+    w[0].push((5, "c"))
+    print("deep {ps}")
+
+fn extended()
+    ls := [[1], [2]]
+    mut a := ls
+    a[0].push(3)
+    print("copy {ls}")
+    mut e := List[List[int]]()
+    e.extend(ls)
+    e[0].push(6)
+    print("extend {ls}")
+    ps := [P(v: 1)]
+    mut f := List[P]()
+    f.extend(ps)
+    f[0].v = 9
+    print("extend struct {ps}")
+
+fn main()
+    handed_out()
+    built()
+    kept_and_returned()
+    extended()

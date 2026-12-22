@@ -419,7 +419,7 @@ fn lower_unoptimized(
         fl: new_fn_lit_state(),
         map_memo: no_map_memo(),
         flat: flat0,
-        lay: new_layouts(),
+        lay: new_layouts(taken_fields(srcs)),
     )
     l.note_lazy_names(srcs)
     for src in srcs
@@ -1376,13 +1376,18 @@ fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
         return v.id
     if self.of_fresh_call(e, v.ty)
         return v.id
-    if is_branchy(e) and place_tail(e, true) and not copy_arms(e, v, true)
+    if self.opt_object(v.ty)
+        return self.keep_opt(e, v)
+    if is_branchy(e)
+        and (place_tail(e, true) or self.tail_shares(e, v.ty, false))
+        and not copy_arms(e, v, true)
         if v.ty.is_coll()
             return copy_coll(v)
         return if needs_copy(v.ty) then copy_value(v) else v.id
-    if v.ty.is_coll() and aliases_place(e)
+    place := aliases_place(e) or unwraps_branch(e) or self.shares_elems(e, v.ty, false)
+    if v.ty.is_coll() and place
         return note_move(e, v, copy_coll(v))
-    if not needs_copy(v.ty) or not aliases_place(e)
+    if not needs_copy(v.ty) or not place
         return v.id
     note_move(e, v, copy_value(v))
 
@@ -1391,6 +1396,8 @@ fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
 fn Lower.copy_if_borrowed(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
+    if self.opt_object(v.ty)
+        return self.opt_result(e, v)
     if not needs_copy(v.ty)
         return v.id
     match e
@@ -1405,13 +1412,13 @@ fn Lower.copy_if_borrowed(mut self, e ast.Expr, v Val) int
                 if local == n and tkey != "" and not self.borrowed.contains(tkey)
                     return v.id
                 return copy_value(v)
-            if self.borrowed.contains(key) then copy_value(v) else v.id
-        If | Match => if place_tail(e, false) and not copy_arms(
+            if self.opt_name_shared(key) then copy_value(v) else v.id
+        If | Match => if (place_tail(e, false) or self.tail_shares(e, v.ty, true)) and not copy_arms(
             e,
             v,
             false,
         ) then copy_value(v) else v.id
-        _ => if self.ret_aliases(e) then copy_value(v) else v.id
+        _ => if self.ret_aliases(e) or self.shares_elems(e, v.ty, true) then copy_value(v) else v.id
 
 ## Remember the local a block's tail expression `e` names, if it names one.
 fn Lower.note_tail_local(mut self, e ast.Expr)
@@ -1463,7 +1470,8 @@ fn Lower.lower_assign_body(mut self, target ast.Expr, op ast.BinOp?, value ast.E
             else
                 r := self.lower_value(value, ty) else return
                 ty2 := settle_var(target, ty, r)
-                v = self.copy_if_place(value, Val(id: self.convert(r, ty2, pos), ty: ty2))
+                v = self.own_as(value, r, ty2, pos)
+                self.note_opt_local(key, value, r, v)
             note_assigned(key, value)
             uniq_replace(key)
             self.write_var(key, self.cur, assign_param(key, ty, v, pos))
@@ -1493,7 +1501,7 @@ fn Lower.lower_assign_body(mut self, target ast.Expr, op ast.BinOp?, value ast.E
                 v = binary(o, old, r, pos).id
             else
                 r := self.lower_value(value, elem) else return
-                v = self.copy_if_place(value, Val(id: self.convert(r, elem, pos), ty: elem))
+                v = self.own_as(value, r, elem, pos)
             uniq_drop_elem(l.id, i.id, elem, ipos)
             v = slot_val(v, elem)
             mut set := inst(-1, "set", [l.id, i.id, v])
@@ -1981,13 +1989,13 @@ fn Lower.lower_if(
         self.cur = yes
         self.scopes.push(Map[str, str]())
         if bound != ""
-            u := if failable then bval else unwrap(bval)
+            u := if failable then bval else unwrap(self.opt_bound(br.cond, bval, br.body))
             self.declare(bound, u.ty, u.id)
             self.note_bound_borrowed(bound, br.cond, failable)
         self.tail_want = if value and not rty.is_unknown() then rty else none
         v := self.lower_block(br.body, value)
-        self.scopes.pop()
         rty = self.arm_end(join, value, v, pos, rty, br.body)
+        self.scopes.pop()
         self.cur = no
     if body := els
         self.scopes.push(Map[str, str]())
@@ -2036,7 +2044,7 @@ fn Lower.arm_end(
     if t.is_unknown() or is_pending_opt(t)
         t = settle_arm_ty(t, x.ty)
     self.note_arm_tail(join, body, t)
-    self.jump(join, [self.convert(x, t, pos)])
+    self.jump(join, [self.convert(self.opt_arm(join, body, x, t), t, pos)])
     t
 
 fn Lower.lower_list(mut self, items List[ast.Expr], pos ast.Pos, want Ty?) Val?
