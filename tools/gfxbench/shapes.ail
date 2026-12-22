@@ -1,0 +1,69 @@
+## 5,000 shapes: the cost of one frame, with no window.
+##   ./ail run tools/gfxbench/shapes.ail            # print the frame time
+##   ./ail run tools/gfxbench/shapes.ail window     # show it, moving
+
+use std.gfx
+use std.gfx.host
+
+W := 1280
+H := 720
+
+struct Scene
+    t float
+
+## 2,000 rects, 1,500 circles and 1,500 hexagons, spread by fixed steps.
+fn scene(mut f gfx.Frame, t float)
+    gfx.clear(mut f, 0x102030)
+    for i in 0..2000
+        x := ((i * 97 + t.to_int()) % W).to_float()
+        y := (i * 53 % H).to_float()
+        gfx.rect(mut f, x, y, 14.0, 10.0, 0x40a060 + i % 64)
+    for i in 0..1500
+        x := ((i * 131) % W).to_float()
+        y := ((i * 71 + t.to_int()) % H).to_float()
+        gfx.circle(mut f, x, y, 7.0, 0xd0a030 + i % 64)
+    gfx.alpha(mut f, 0.5)
+    for i in 0..1500
+        x := ((i * 61) % W).to_float()
+        y := ((i * 149) % H).to_float()
+        hex := [
+            x,
+            y + 5.0,
+            x + 4.0,
+            y,
+            x + 12.0,
+            y,
+            x + 16.0,
+            y + 5.0,
+            x + 12.0,
+            y + 10.0,
+            x + 4.0,
+            y + 10.0,
+        ]
+        gfx.polygon(mut f, hex, 0x5070d0)
+
+impl gfx.Game for Scene
+    fn update(mut self, input gfx.Input, dt float)
+        self.t += dt * 60.0
+
+    fn draw(self, mut f gfx.Frame)
+        scene(mut f, self.t)
+
+fn main()
+    if env.args().contains("window")
+        mut s := Scene(t: 0.0)
+        host.run(mut s, "5,000 shapes", W, H) else err
+            print(err.why)
+        return
+    start := time.mono_ns()
+    mut f := gfx.new_frame(W, H)
+    for _ in 0..30
+        f = gfx.new_frame(W, H)
+        scene(mut f, 0.0)
+    built := (time.mono_ns() - start) / 30
+    drawn := host.draw_ns(f, 30) else err
+        print(err.why)
+        return
+    print("{gfx.stats(f).fills} fills, {W}x{H}")
+    print("build the frame: {built / 1000} us")
+    print("draw it:         {drawn / 1000} us")

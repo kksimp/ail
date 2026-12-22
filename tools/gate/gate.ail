@@ -476,10 +476,15 @@ fn Gate.case_dir(mut self, dir str)
         else
             self.built += 1
 
-fn Gate.packages(mut self)
+## The packages that use compiler/guide as a dependency (ADR 1472). Each builds the whole checker, 6 GB of memory for
+## about a minute, so they are a suite of their own (`guide`, one after another) and not items of `cases`, whose shards
+## built them side by side (ADR 1658).
+fn Gate.packages(mut self, guide bool)
     root := "tests/cases/packages"
     names := self.listing(root)
     for name in names
+        if name.starts_with("guide_") != guide
+            continue
         at := "{root}/{name}"
         if not fs.exists("{at}/expected.out")
             and not fs.exists("{at}/expected.rules")
@@ -667,7 +672,7 @@ fn Gate.api_outlines(mut self)
 fn Gate.cases(mut self)
     self.case_dir("examples")
     self.case_dir("tests/cases")
-    self.packages()
+    self.packages(false)
     # The two small groups have no items of their own to split: shard 0 runs them.
     if self.part == 0
         self.cli_checks()
@@ -5611,6 +5616,7 @@ fn main() !
     all := [
         "examples",
         "cases",
+        "guide",
         "explain",
         "fix",
         "cli",
@@ -5670,6 +5676,7 @@ fn main() !
             "corpus_sets" => g.corpus_sets(tmp)
             "native_matrix" => g.native_matrix(tmp)
             "cases" => g.cases()
+            "guide" => g.packages(true)
             "explain" => g.explain_coverage()
             "fix" => g.fix(tmp)
             "cli" =>

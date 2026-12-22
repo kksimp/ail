@@ -24,7 +24,7 @@ ail card [TOPIC]                  # the core card, `full`, or one topic (`std.fs
 ./ail mcp                           # the compiler's tools as an MCP stdio server; `ail lsp` is a language server
 ```
 
-`ail help [CMD] [--json]` lists every command with its usage; `ail doctor` checks the toolchain.
+`ail help [CMD] [--json]` lists every command with its usage; `ail doctor` checks the toolchain. `ail package` makes an installable app (macOS, Windows, Linux) from the `app` line of `ail.pkg` (`mod.pkg.14`, `tool.package.1`).
 
 Options for each command are in [semantic-api.md](design/semantic-api.md) and the spec chapter for it (`ail explain` names it).
 
