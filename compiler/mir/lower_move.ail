@@ -59,19 +59,21 @@ fn Lower.note_stable_param(mut self, name str, mutable bool)
 ## the binding's block changes (`note_let_rest`). The root then lends its
 ## object: a later `b := root` is copied, not moved (`lend`).
 fn Lower.bind_let(mut self, name str, mutable bool, value ast.Expr, v Val)
+    # A list built from stored elements (lower_elemcopy.ail) is read in place on the same terms.
+    src := if self.shares_elems(value, v.ty, false) then read_source(value) else value
     if not mutable
-        and is_place(value)
+        and is_place(src)
         and (v.ty.is_coll() or needs_copy(v.ty))
         and not is_uniq(v.ty)
-        and (self.stable_place(value) or self.unchanged_rest(value))
-        fixed := self.fixed_place(value) or self.unchanged_rest(value)
+        and (self.stable_place(src) or self.unchanged_rest(value))
+        fixed := self.fixed_place(src) or self.unchanged_rest(value)
         declare(name, v.ty, v.id)
         key := lookup(name) else return
         borrowed.add(key)
         facts.stable.add("{fname}|{key}")
         if fixed
             facts.fixed.add("{fname}|{key}")
-        self.lend(value)
+        self.lend(src)
         return
     own := copy_if_place(value, v)
     declare(name, v.ty, own)
@@ -116,15 +118,16 @@ fn Lower.note_let_rest(mut self, body List[ast.Stmt], at int)
     facts.rest_ok = ""
     match body[at]
         Let(binder, _, mutable, value, other) =>
-            if mutable or other != none or not is_place(value) or self.stable_place(value)
+            src := read_source(value)
+            if mutable or other != none or not is_place(src) or self.stable_place(src)
                 return
-            root := path_root(value) else return
+            root := path_root(src) else return
             key := lookup(root) else return
             mut last := at
             for k in at + 1..body.len()
                 if stmt_reads(body[k], binder)
                     last = if stmt_defers(body[k]) then body.len() - 1 else k
-            if self.ref_path(value)
+            if self.ref_path(src)
                 # A place behind a `ref`: any call or store through another name may change it
                 # (own.ref.1), so only a binding whose uses come with neither lets it read in place.
                 for k in at + 1..last + 1
@@ -138,7 +141,7 @@ fn Lower.note_let_rest(mut self, body List[ast.Stmt], at int)
             rkey := "{fname}|{key}"
             if not (facts.locals.contains(rkey) or facts.mut_roots.contains(rkey))
                 return
-            if self.path_ty(value) == none
+            if self.path_ty(src) == none
                 return
             for k in at + 1..last + 1
                 if stmt_mutates(body[k], root)
@@ -433,7 +436,7 @@ fn Lower.body_place_tail(self, body List[ast.Stmt], any_name bool) bool
         Eval(x) => self.place_tail(x, any_name)
         _ => false
 
-## Whether a returned `e` is an element that `get`, `first` or `last` hands out (through `?` or `else`) from a
+## Whether a returned `e` is an element that a method hands out (`hands_out`, through `?` or `else`) from a
 ## list or map that outlives the call: anything but a local of this function that nobody borrows. Such an element
 ## is copied where it is returned, so a call's result is always a value of its own (own.val.1).
 fn Lower.ret_aliases(self, e ast.Expr) bool
@@ -446,15 +449,28 @@ fn Lower.ret_aliases(self, e ast.Expr) bool
             key := self.lookup(n) else return true
             self.borrowed.contains(key)
         If | Match => self.place_tail(e, true)
-        Method(recv, name, _, _) =>
-            if name != "get" and name != "first" and name != "last"
+        Method(recv, name, _, args) =>
+            if not hands_out(name)
                 return false
+            # `m.get_or(k, d)` may be `d` itself.
+            if name == "get_or" and args.len() == 2 and self.ret_aliases(args[1].value)
+                return true
             match recv
                 Name(n, _) =>
                     key := self.lookup(n) else return true
                     self.borrowed.contains(key)
                 _ => true
         _ => false
+
+## Whether the method `name` of a collection gives a stored element itself, not a copy of it (own.val.1).
+fn hands_out(name str) bool
+    name == "get"
+        or name == "get_or"
+        or name == "first"
+        or name == "last"
+        or name == "find"
+        or name == "min"
+        or name == "max"
 
 ## Whether `e` is an element of the result of a function call in the same expression (`f(x)[0]`, `f(x)[i][j]`;
 ## #2487). A call's result is a value of its own (`copy_if_borrowed`), and nothing else can hold it, so its
@@ -480,7 +496,7 @@ fn Lower.of_fresh_call(self, e ast.Expr, t Ty) bool
         _ => false
 
 ## Whether the value of `e` can be an object that something else still holds: a place, or the
-## stored element `get`, `first` or `last` hands out, through `?` or `else` (own.val.1).
+## stored element a method hands out (`hands_out`), through `?` or `else` (own.val.1).
 fn aliases_place(e ast.Expr) bool
     match e
         # `xs[a..b]` is a new list (lower_slice copies it, deep when needed): nothing to copy again (#1882).
@@ -488,7 +504,7 @@ fn aliases_place(e ast.Expr) bool
         Name | Member => true
         Try(x, _, _) => aliases_place(x)
         OrElse(x, _, _) => aliases_place(x)
-        Method(_, name, _, _) => name == "get" or name == "first" or name == "last"
+        Method(_, name, _, _) => hands_out(name)
         _ => false
 
 fn is_branchy(e ast.Expr) bool

@@ -22,11 +22,11 @@ fn Lower.own_as(mut self, e ast.Expr, v Val, t Ty, pos ast.Pos) int
         return self.convert(Val(id: self.copy_if_place(e, v), ty: v.ty), t, pos)
     self.copy_if_place(e, Val(id: self.convert(v, t, pos), ty: t))
 
-## Whether keeping the optional `e` must copy its content: the element `get`, `first` or `last` hands out, or
+## Whether keeping the optional `e` must copy its content: an element a method hands out, or
 ## a parameter or another binding whose content somebody else holds.
 fn Lower.opt_live(self, e ast.Expr) bool
     match e
-        Method(_, name, _, _) => name == "get" or name == "first" or name == "last"
+        Method(_, name, _, _) => hands_out(name)
         Member(_, f, _) => lay.taken.contains(f)
         Name(n, _) =>
             key := self.lookup(n) else return true
@@ -131,12 +131,12 @@ fn Lower.opt_bound(mut self, c ast.Cond, o Val, body List[ast.Stmt]) Val
             o
         Test => o
 
-## Whether `body` changes the variable that `x`, a `get`, `first` or `last` of a collection or a field, reads,
+## Whether `body` changes the variable that `x`, a method that hands out an element of a collection or a field, reads,
 ## and reads `n` in that statement or a later one.
 fn read_after_change(x ast.Expr, n str, body List[ast.Stmt]) bool
     root := match x
         Method(r, name, _, _) =>
-            if name != "get" and name != "first" and name != "last"
+            if not hands_out(name)
                 return false
             path_root(r) else return false
         Member => path_root(x) else return false
