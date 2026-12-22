@@ -178,20 +178,24 @@ fn pc_candidate(i Inst, fx Map[str, PcFx]) PcFx?
 
 pub fn pure_calls(mut m Module)
     fx := pc_effects(m)
-    mut found := false
+    if not pc_any(m, fx)
+        return
+    for k in 0..m.funcs.len()
+        if m.funcs[k].name.starts_with("rt.")
+            continue
+        m.funcs[k] = pc_hoist_calls(pc_cse_calls(m.funcs[k], fx), fx)
+
+## Whether any function has a call for these passes. A function of its own: a loop over `m.funcs` holds the list
+## as it was, which in the frame of `pure_calls` kept every function it replaces alive (`leaf_bodies`).
+fn pc_any(m Module, fx Map[str, PcFx]) bool
     for f in m.funcs
         if f.name.starts_with("rt.")
             continue
         for blk in f.blocks
             for i in blk.insts
                 if pc_candidate(i, fx) != none
-                    found = true
-    if not found
-        return
-    for k in 0..m.funcs.len()
-        if m.funcs[k].name.starts_with("rt.")
-            continue
-        m.funcs[k] = pc_hoist_calls(pc_cse_calls(m.funcs[k], fx), fx)
+                    return true
+    false
 
 struct PcWalk
     f Func

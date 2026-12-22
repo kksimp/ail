@@ -157,7 +157,7 @@ it holds (a generated `copy.T` function); fields change in place.
 A struct of 17 or more fields with two or more `bool` fields (not generic,
 unique, error or standard-library) keeps the other fields in their own slots,
 in order, and the `bool`s as bits of flag slots after them, 32 to a slot
-(ADR pending, `compiler/mir/lower_layout.ail`). Unused bits are zero. Code that
+(ADR 1454, `compiler/mir/lower_layout.ail`). Unused bits are zero. Code that
 reads such an object by slot, outside the compiler's own field access, must
 use that layout; `AIL_OPT_OFF=boolpack` keeps one slot per field.
 

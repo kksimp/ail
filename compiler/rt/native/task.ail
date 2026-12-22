@@ -508,11 +508,17 @@ fn par_start_runners(p int, grp int, count int, reserved int)
     if wake > count
         wake = count
     # Workers to start while fewer than the target run and none sleeps (`task_start`, one a runner).
+    # The main thread runs chunks of its own region, so it is one of the target's threads: a worker
+    # more, started because the others were awake and not yet looking, was a thread with no core
+    # that later wakes picked, and a region then waited for its turn (#2660).
+    mut most := load64(p + P_TARGET)
+    if worker_index() < 0 and atomic_load(g_held(grp)) == 0
+        most -= 1
     mut fresh := 0
     mut live := load64(p + P_LIVE)
     if idle == 0
         while fresh < count
-            and live - load64(p + P_ECNT) - load64(p + P_SCNT) - load64(p + P_BLOCKED) < load64(p + P_TARGET)
+            and live - load64(p + P_ECNT) - load64(p + P_SCNT) - load64(p + P_BLOCKED) < most
             and live < MAXW
             live += 1
             fresh += 1
@@ -605,6 +611,8 @@ fn worker_main(idx int)
     mut claim := false
     # Linux binds a worker once a program asked for `task.groups()` (conc.par.31, lin_pin.ail).
     mut pinned := target() > 1
+    # Parked tasks resumed since the worker last looked at the queue.
+    mut resumed := 0
     while true
         if not pinned and atomic_load(p + P_WPIN) != 0
             lin_pin_self(load64(p + P_WPIN), idx + 1)
@@ -615,8 +623,13 @@ fn worker_main(idx int)
         if claim and park_block() > PARK_OFF
             atomic_add(p + P_SPIN, -1)
             claim = false
-        # A parked task of this worker whose sleep is over goes first (conc.task.12).
-        done := park_due(p, idx)
+        # A parked task of this worker whose sleep is over goes first (conc.task.12), but a
+        # queued task gets a turn after `PARK_TURNS` of them: tasks that keep waking each
+        # other would hold it back for good, since a wait that parks starts no thread (#2560).
+        mut done := 0
+        if resumed < PARK_TURNS or atomic_load(p + P_HEAD) == 0
+            done = park_due(p, idx)
+        resumed = if done != 0 then resumed + 1 else 0
         if done != 0
             if done > 0
                 task_ran(p, idx, done)
@@ -846,20 +859,15 @@ fn wait_done(rec int)
 fn wait_done_dl(rec int, report bool) bool
     mut dead := false
     if atomic_load(rec + T_STATE) == 0
-        k := worker_index()
-        if k >= 0
-            wait_enter()
         while atomic_load(rec + T_STATE) == 0 and not dead
             dead = prog_wait(rec + T_STATE, 0, "a task to finish", report)
-        if k >= 0
-            wait_leave()
     race_join(load64(rec + T_RACE))
     dead
 
-## A worker is about to sleep in `wait`: it stops counting as running, so
-## queued work may now run. An idle worker is woken: it may have gone idle
-## past the cap (conc.par.18) while this one still ran, and nothing else
-## would wake it. With none idle a replacement starts. `seq` changes under
+## A worker is about to sleep in a wait holding its thread (a task that parks does not come
+## here, park.ail): it stops counting as running, so queued work may now run. An idle
+## worker is woken: it may have gone idle past the cap (conc.par.18) while this one still
+## ran, and nothing else would wake it. With none idle a replacement starts. `seq` changes under
 ## the lock, so a worker about to sleep on it sees the change.
 fn wait_enter()
     p := load64(global(TASKS))
@@ -896,18 +904,6 @@ fn wait_leave()
         store64(p + P_SBLK, load64(p + P_SBLK) - 1)
     else
         store64(p + P_BLOCKED, load64(p + P_BLOCKED) - 1)
-    unlock(p + P_LOCK)
-
-## A thread counted blocked (`wait_enter`) whose task parks stops counting while it is
-## parked (`d` -1) and counts again when the task goes on (1): the worker runs other tasks
-## meanwhile, so it is not blocked, and no thread is started for it (#2495).
-fn wait_park(d int)
-    p := load64(global(TASKS))
-    lock(p + P_LOCK)
-    if on_spare(p)
-        store64(p + P_SBLK, load64(p + P_SBLK) + d)
-    else
-        store64(p + P_BLOCKED, load64(p + P_BLOCKED) + d)
     unlock(p + P_LOCK)
 
 fn is_trap_mark(a int) bool
@@ -1937,13 +1933,9 @@ fn par_wait(grp int) bool
                     and time_mono_ns() - t0 > (if step > 0 then step else SPIN_CALLER_NS)
                     break
         if atomic_load(g_fin(grp)) == 0
-            if k >= 0
-                wait_enter()
             atomic_store(g_sleep(grp), 1)
             while atomic_load(g_fin(grp)) == 0
                 prog_wait(g_fin(grp), 0, "a parallel loop", false)
-            if k >= 0
-                wait_leave()
     mut ok := true
     if load64(g_fast(grp)) != 0
         ok = atomic_load(g_fast(grp) + 8) == 0
@@ -2627,12 +2619,7 @@ fn mutex_enter(m int, take bool) int
         spare = 0
         mutex_queue(m, node)
         unlock(m + M_LOCK)
-        k := worker_index()
-        if k >= 0
-            wait_enter()
         prog_wait(node, 0, "a mutex another task holds", false)
-        if k >= 0
-            wait_leave()
     0
 
 ## Puts waiter record `node` (word 0) last in `m`'s queue; `m`'s lock word is held.
@@ -2732,7 +2719,7 @@ fn mutex_wake(m int)
             task_wb(m + M_LAST)
             store64(m + M_LAST, 0)
         atomic_store(node, 1)
-        futex_wake(node, 1)
+        futex_wake_one(node)
         det_wake(node)
     atomic_add(global(CHAN_EPOCH), 1)
 

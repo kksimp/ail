@@ -1,0 +1,45 @@
+# conc.par.8 (#2762): a loop that calls a local closure runs in order. The compiler chose to run it on the pool, where
+# the closure is not there to call, and the build stopped with a trap in the compiler.
+pub struct Spectrum
+    pub re List[float]
+    pub im List[float]
+
+fn fft(re List[float], im List[float], sign float) Spectrum
+    Spectrum(re: re, im: im)
+
+pub fn irfft(s Spectrum, n int) List[float]
+    half := n / 2
+    bin := |k int| if k < s.re.len() then (s.re[k], s.im[k]) else (0.0, 0.0)
+    if n < 4 or n % 2 != 0
+        mut re := [0.0 for _ in 0..n]
+        mut im := [0.0 for _ in 0..n]
+        for k in 0..(half + 1)
+            r, i := bin(k)
+        out := fft(re, im, 1.0)
+        inv := 1.0 / n.to_float()
+    m := half
+    mut zr := [0.0 for _ in 0..m]
+    mut zi := [0.0 for _ in 0..m]
+    for k in 0..m
+        xr, xi0 := bin(k)
+        yr, yi0 := bin(m - k)
+        xi := if k == 0 then 0.0 else xi0
+        yi := if k == 0 then 0.0 else yi0
+        er := xr + yr
+        ei := xi - yi
+        dr := xr - yr
+        di := xi + yi
+        a := 2.0 * float.PI * k.to_float() / n.to_float()
+        c := a.cos()
+        sn := a.sin()
+        odr := dr * c - di * sn
+        oi := dr * sn + di * c
+    z := fft(zr, zi, 1.0)
+    inv := 1.0 / n.to_float()
+    mut out := [0.0 for _ in 0..n]
+    for k in 0..m
+        out[2 * k + 1] = z.im[k] * inv
+    out
+
+fn main()
+    print("{irfft(Spectrum(re: [1.0, 2.0, 3.0], im: [0.0, 0.0, 0.0]), 4).len()}")

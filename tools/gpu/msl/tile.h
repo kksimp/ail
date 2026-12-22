@@ -1,0 +1,129 @@
+// The tile that std.gpu.dense (std.gpu.68) and the 2-D product of std.gpu.conv (std.gpu.69) share, pasted into their sources by
+// tools/gpu/gen_dense_msl.py and gen_conv_msl.py where they say `#include "tile.h"`: its shape and precision, the loads of
+// 16- and 32-bit weights and the erf GELU. tile_begin.h, tile_step.h and tile_end.h are its three parts inside a kernel.
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+#ifndef DN_BF16
+#define DN_BF16 0
+#endif
+// DN_F32 1: the weights are f32 (16 bits otherwise)
+#ifndef DN_F32
+#define DN_F32 0
+#endif
+#ifndef DN_HALF
+#define DN_HALF 0
+#endif
+#ifndef DN_GELU
+#define DN_GELU 0
+#endif
+#ifndef DN_BM
+#define DN_BM 32
+#endif
+#ifndef DN_BN
+#define DN_BN 64
+#endif
+#ifndef DN_WM
+#define DN_WM 2
+#endif
+#ifndef DN_SG
+#define DN_SG 0
+#endif
+#define DN_WN (4 / DN_WM)
+// accumulators a SIMD group along the tokens and the rows
+#define DN_TM (DN_BM / (8 * DN_WM))
+#define DN_TN (DN_BN / (8 * DN_WN))
+// numbers a row of a tile: 32 columns and 8 unused
+#define DN_LD 40
+// vectors of four numbers a thread loads a step: activations (rounded up) and weights
+#define DN_NX ((DN_BM * 8 + 127) / 128)
+#define DN_NW (DN_BN * 8 / 128)
+#if DN_HALF
+#define DN_XT half
+#define DN_XT4 half4
+#else
+#define DN_XT float
+#define DN_XT4 float4
+#endif
+// the weights' tile: half where that is exact and the fragments are widened as they are loaded, or in half precision
+#if DN_HALF || (!DN_BF16 && !DN_F32 && !DN_SG)
+#define DN_WT half
+#define DN_WT4 half4
+#else
+#define DN_WT float
+#define DN_WT4 float4
+#endif
+// the fragments: float on Metal; under DN_SG the tile's own type (a half product is one tensor-core instruction on CUDA)
+#if DN_SG && DN_HALF
+#define DN_FM simdgroup_half8x8
+#else
+#define DN_FM simdgroup_float8x8
+#endif
+// threadgroup memory in floats: the tiles of a step or, under DN_SG, after the last step the tile's results
+#define DN_XOFF ((DN_BM * DN_LD * sizeof(DN_XT) + 15) / 16 * 4)
+#define DN_TILES (DN_XOFF + (DN_BN * DN_LD * sizeof(DN_WT) + 3) / 4)
+#define DN_SMEM (DN_TILES > DN_BM * DN_BN ? DN_TILES : DN_BM * DN_BN)
+#define DN_UNROLL _Pragma("clang loop unroll(full)")
+
+// gelu(x) = x Phi(x) = max(x, 0) - |x| Phi(-|x|). Phi(-a) = exp(-a a / 2) t P(t) with t = 1 / (1 + 0.19 a) and P of degree 9,
+// a relative minimax fit over 0 <= a <= 14 made for this file (relative error 6e-9 before rounding). In f32 the result is
+// within 1e-7 max(1, |x|) of the exact one when `exp` is correctly rounded.
+static inline float dn_gelu(float x) {
+    float a = fabs(x);
+    float t = 1.0f / (1.0f + 0.19f * a);
+    float p = -8.815015852e-02f;
+    p = p * t + 4.198145866e-01f;
+    p = p * t + -6.891824603e-01f;
+    p = p * t + 7.964210510e-01f;
+    p = p * t + -4.683788717e-01f;
+    p = p * t + 2.969620824e-01f;
+    p = p * t + -4.734616727e-03f;
+    p = p * t + 8.716190606e-02f;
+    p = p * t + 7.420854270e-02f;
+    p = p * t + 7.587796450e-02f;
+    float q = p * t * exp(-0.5f * a * a);
+    return (x > 0.0f ? x : 0.0f) - a * q;
+}
+
+// Four activations at `p`, of which `left` are in the row; zeros past them.
+static inline float4 dn_x(device const float *p, int left) {
+    float4 r = float4(0.0f);
+    if (left >= 4) {
+        r = *(device const packed_float4 *)p;
+    } else {
+        float z[4];
+        for (int c = 0; c < 4; c++) {
+            z[c] = 0.0f;
+            if (c < left) z[c] = p[c];
+        }
+        r = float4(z[0], z[1], z[2], z[3]);
+    }
+    return r;
+}
+
+#if DN_F32
+#define DN_W float
+static inline float4 dn_w(device const float *p, int left) { return dn_x(p, left); }
+#else
+#define DN_W ushort
+// Four weights at `p` (16-bit patterns, aligned to 2 bytes only), of which `left` are in the row, widened to f32.
+static inline float4 dn_w(device const ushort *p, int left) {
+    ushort4 h = ushort4(ushort(0));
+    if (left >= 4) {
+        h = *(device const packed_ushort4 *)p;
+    } else {
+        ushort z[4];
+        for (int c = 0; c < 4; c++) {
+            z[c] = ushort(0);
+            if (c < left) z[c] = p[c];
+        }
+        h = ushort4(z[0], z[1], z[2], z[3]);
+    }
+#if DN_BF16
+    return as_type<float4>(uint4(h) << 16u);
+#else
+    return float4(as_type<half4>(h));
+#endif
+}
+#endif
