@@ -1404,3 +1404,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1666](1666-app-event-kinds-grow.md) | `app.EventKind` may gain variants: `_` never warns on it, a `match` without `_` does, with a fix (std.app.53, expr.match.3) *(delegated)* | Accepted | 2026-12-22 |
 | [1670](1670-audio-output-delay.md) | `StreamStatus.delay`, the output's own delay in frames; `played` is what has been heard on every host (std.audio.41) *(delegated)* | Accepted | 2026-12-22 |
 | [1671](1671-enum-variant-parameter-defaults.md) | A variant without fields, `Enum.Variant`, can be a parameter default, as it can a field's (expr.call.4) *(delegated)* | Accepted | 2026-12-22 |
+| [1673](1673-formatter-fills-number-lists.md) | `ail fmt` fills a list of number literals to the line width instead of one number per line (fmt.fill, amends ADR 0169) *(delegated)* | Accepted | 2026-12-22 |

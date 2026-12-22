@@ -960,6 +960,10 @@ fn layout_lists(toks List[FTok], depth int, one str) List[str]
     mut lines := ["{indent(depth)}{flat(toks[..=group.open])}"]
     comp := comprehension(toks, group.open, group.close)
     els := elements(toks, group.open, group.close)
+    if toks[group.open].sym("[") and els.all(|e| number_element(toks, e))
+        lines.extend(filled(toks, els, depth + 1))
+        lines.push("{indent(depth)}{flat(toks[group.close..])}")
+        return lines
     for ei in 0..els.len()
         e := els[ei]
         mut rendered := layout(toks[e.from..e.to], depth + 1)
@@ -969,6 +973,33 @@ fn layout_lists(toks List[FTok], depth int, one str) List[str]
             rendered[rendered.len() - 1] = "{rendered[rendered.len() - 1]},"
         lines.extend(rendered)
     lines.push("{indent(depth)}{flat(toks[group.close..])}")
+    lines
+
+## Whether the element `e` is a number literal, with or without a sign (fmt.fill).
+fn number_element(toks List[FTok], e Span) bool
+    signed := e.to - e.from == 2 and toks[e.from].sym("-")
+    if e.to - e.from != 1 and not signed
+        return false
+    t := toks[e.to - 1]
+    first := t.text.char_at(0) else return false
+    t.kind == LIT and first.is_digit()
+
+## fmt.fill: number literals, as many to a line as fit in `WIDTH`, each with its comma.
+fn filled(toks List[FTok], els List[Span], depth int) List[str]
+    mut lines := List[str]()
+    mut line := indent(depth)
+    mut empty := true
+    for e in els
+        text := "{flat(toks[e.from..e.to])},"
+        # A number literal is ASCII, so its bytes are its columns.
+        if not empty and line.len() + 1 + text.len() > WIDTH
+            lines.push(line)
+            line = indent(depth)
+            empty = true
+        line = if empty then "{line}{text}" else "{line} {text}"
+        empty = false
+    if not empty
+        lines.push(line)
     lines
 
 ## Whether `return` appears at the top level of the element `e`.
@@ -1052,6 +1083,26 @@ fn elements(toks List[FTok], open int, close int) List[Span]
     out := format(src).text
     assert(not out.contains("tokens x\"),"))
     assert_eq(format(out).text, out)
+
+@test fn fills_a_list_of_numbers_to_the_line_width()
+    nums := [if n % 3 == 0 then "-{n}.5" else "{n * 37}" for n in 0..64]
+    src := "TABLE := [{nums.join(", ")}]\n"
+    out := format(src).text
+    lines := out.split("\n")
+    assert_eq(lines[0], "TABLE := [")
+    assert_eq(lines[lines.len() - 2], "]")
+    assert(lines.len() < 12)
+    assert(lines[1].starts_with("    -0.5, 37, 74, -3.5, "))
+    assert(lines[1].len() <= WIDTH and lines[1].len() > WIDTH - 8)
+    assert(lines[lines.len() - 3].ends_with("-63.5,"))
+    assert_eq(format(out).text, out)
+
+@test fn fills_only_lists_of_numbers()
+    names := ["word_number_{n}" for n in 0..10]
+    out := format("NAMES := [1, {names.join(", ")}]\n").text
+    assert_eq(out.split("\n").len(), 14)
+    call := format("fn main()\n    f(1000000000, {["1000000000" for _ in 0..12].join(", ")})\n").text
+    assert_eq(call.split("\n").len(), 17)
 
 @test fn keeps_the_space_before_a_variadic_dots()
     src := "extern c fn sprintf(buf *u8, fmt *u8, ...) i32\n"

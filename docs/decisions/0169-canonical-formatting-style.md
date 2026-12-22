@@ -1,6 +1,6 @@
 # 0169. One canonical layout, written by `ail fmt`, with a 100-column limit
 
-- **Status:** Accepted
+- **Status:** Accepted; point 3 amended by [ADR 1673](1673-formatter-fills-number-lists.md) (lists of numbers are filled)
 - **Date:** 2026-10-20
 - **Decided by:** AI (delegated, ADR 0076; the designer delegated tonight's serious decisions on 2026-10-20)
 - **Topic:** 2 — Core syntax (layout; roadmap refinement 4: formatter in Stage 2)
