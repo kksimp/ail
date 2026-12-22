@@ -1,0 +1,91 @@
+## `proc.start_with` given options whose `input` or `data` this block just set to
+## a literal (std.proc.14): it always traps, so the check says it first. Any
+## other way to set them is left to the trap.
+use ast
+
+## Reports `stmts[i]`, `opts.input = "..."` or `opts.data = b"..."`, when a later
+## statement of the block starts a child with `opts` and nothing between can
+## have changed the field.
+fn Checker.start_input(mut self, stmts List[ast.Stmt], i int)
+    set := input_set(stmts[i]) else return
+    if self.local("proc") != none
+        return
+    for s in stmts[i + 1..]
+        if starts_with_opts(s, set.0)
+            err_help(
+                "std.proc.14",
+                stmt_pos(stmts[i]),
+                "`proc.start_with` takes no `input` or `data`, and `{set.0}` has `{set.1}` set",
+                "send it to the child with `c.stdin.send(...)`, then `c.stdin.close()`; `proc.run_with` takes `input`",
+            )
+            return
+        if not keeps_field(s, set.0, set.1)
+            return
+
+## `x` and the field of `x.input = LITERAL` or `x.data = LITERAL`.
+@allow("expr.match.3") fn input_set(s ast.Stmt) (str, str)?
+    match s
+        Assign(target, op, value, _) =>
+            f := own_field(target) else return none
+            if op != none or (f.1 != "input" and f.1 != "data") or not is_text(value)
+                return none
+            f
+        _ => none
+
+## `x` and `f` of the place `x.f`.
+@allow("expr.match.3") fn own_field(e ast.Expr) (str, str)?
+    match e
+        Member(recv, f, _) =>
+            x := name_of(recv) else return none
+            (x, f)
+        _ => none
+
+@allow("expr.match.3") fn is_text(e ast.Expr) bool
+    match e
+        Str | Interp | Bytes => true
+        _ => false
+
+## Whether `s` is `proc.start_with(..., x)`, its result bound, returned or handled.
+@allow("expr.match.3") fn starts_with_opts(s ast.Stmt, x str) bool
+    match s
+        Let(_, _, _, e, _) => is_start(e, x)
+        Eval(e) => is_start(e, x)
+        Handle(e, _) => is_start(e, x)
+        Assign(_, _, e, _) => is_start(e, x)
+        Return(v, _) =>
+            e := v else return false
+            is_start(e, x)
+        _ => false
+
+@allow("expr.match.3") fn is_start(e ast.Expr, x str) bool
+    match e
+        Try(inner, _, _) => is_start(inner, x)
+        OrElse(inner, _, _) => is_start(inner, x)
+        Method(recv, n, _, args) =>
+            m := name_of(recv) else return false
+            m == "proc" and n == "start_with" and args.any(|a| name_of(a.value) == x)
+        _ => false
+
+## Whether field `f` of `x` is surely the same after `s`: `s` sets another
+## field of `x`, or doesn't name `x`, and runs no nested block.
+@allow("expr.match.3") fn keeps_field(s ast.Stmt, x str, f str) bool
+    match s
+        Assign(target, _, value, _) =>
+            if set := own_field(target)
+                if set.0 == x
+                    return set.1 != f and leaves_alone(value, x)
+            leaves_alone(target, x) and leaves_alone(value, x)
+        Let(_, _, _, e, otherwise) => otherwise == none and leaves_alone(e, x)
+        Eval(e) => leaves_alone(e, x)
+        _ => false
+
+fn leaves_alone(e ast.Expr, x str) bool
+    if n := name_of(e)
+        return n != x
+    for c in children(e)
+        match c
+            NExpr(sub) =>
+                if not leaves_alone(sub, x)
+                    return false
+            NBlock => return false
+    true
