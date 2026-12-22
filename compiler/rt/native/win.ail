@@ -245,13 +245,37 @@ fn win_close(fd int) int
     0
 
 fn win_read(fd int, p int, n int) int
+    win_read_ov(fd, p, n, 0)
+
+fn win_write(fd int, p int, n int) int
+    win_write_ov(fd, p, n, 0)
+
+## An OVERLAPPED in this thread's scratch that names the file offset `off`:
+## `Offset` and `OffsetHigh` are the eight bytes at 16, and the rest is zero.
+fn win_overlapped(off int) int
+    ov := win_tmp() + 16
+    store64(ov, 0)
+    store64(ov + 8, 0)
+    store64(ov + 16, off)
+    store64(ov + 24, 0)
+    ov
+
+fn win_pread(fd int, p int, n int, off int) int
+    win_read_ov(fd, p, n, win_overlapped(off))
+
+fn win_pwrite(fd int, p int, n int, off int) int
+    win_write_ov(fd, p, n, win_overlapped(off))
+
+## `ReadFile` at the handle's position, or at the offset of the OVERLAPPED `ov`
+## when `ov` is not 0.
+fn win_read_ov(fd int, p int, n int, ov int) int
     h := win_h(fd)
     t := win_tmp()
     store64(t, 0)
     want := if n > 1073741824 then 1073741824 else n
-    if import_call("ReadFile", h, p, want, t, 0) == 0
+    if import_call("ReadFile", h, p, want, t, ov) == 0
         e := import_call("GetLastError", 0, 0, 0, 0)
-        # End of a pipe.
+        # End of a pipe, or a read at an offset past the end.
         if e == 109 or e == 38
             return 0
         if win_is_dir_handle(h)
@@ -259,12 +283,12 @@ fn win_read(fd int, p int, n int) int
         return win_err()
     win_u32(t)
 
-fn win_write(fd int, p int, n int) int
+fn win_write_ov(fd int, p int, n int, ov int) int
     h := win_h(fd)
     t := win_tmp()
     store64(t, 0)
     want := if n > 1073741824 then 1073741824 else n
-    if import_call("WriteFile", h, p, want, t, 0) == 0
+    if import_call("WriteFile", h, p, want, t, ov) == 0
         return win_err()
     win_u32(t)
 
