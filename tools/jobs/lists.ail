@@ -1,0 +1,35 @@
+# ns per list of N numbers made (reserved, one element written, the last 8 kept) by TASKS tasks at once (#2640).
+use std.time
+
+fn make(k int, n int, count int) int
+    mut keep := List[List[int]]()
+    for i in 0..count
+        mut l := List[int]()
+        l.reserve(n)
+        l.push(i + k)
+        if keep.len() < 8
+            keep.push(l)
+        else
+            keep[i % 8] = l
+    mut s := 0
+    for l in keep
+        s += l[0]
+    s
+
+fn main()
+    count := 40000
+    mut sum := 0
+    for n in [1024, 2048, 4096, 8960, 12000, 16384, 32768]
+        mut line := "{n} numbers:"
+        for tasks in [2, 4, 1]
+            mut best := 1000000000000
+            for _r in 0..5
+                t0 := time.mono_ns()
+                xs := [make(k, n, count) par for k in 0..tasks]
+                dt := time.mono_ns() - t0
+                sum += xs[0]
+                if dt < best
+                    best = dt
+            line = "{line}  {tasks} tasks {best / count} ns"
+        print(line)
+    print(sum > 0)
