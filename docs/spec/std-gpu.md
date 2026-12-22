@@ -1089,6 +1089,45 @@ fn main() ! gpu.GpuError
     print(out.read_f32(4))
 ```
 
+**std.gpu.69** — *(experimental)* `conv.open2(dev, conv.Kind2(f16: false, half: false))?` compiles the 2-D product of
+`std.gpu.conv`, and `c.job(w, x, b, res, out, s)?` is one job for `run_all`, sized by a `conv.Shape2`. The input is `h` x `w`
+positions of `cin` f32 numbers, channels last: position (y, x) starts at number `xat + (y * w + x) * xs` (`xs` 0 means `cin`).
+The weights are `heads` filters of `kh * kw * cin` numbers (tap row, tap column, channel) from number `wat` of their buffer, f32
+or, with `f16`, half precision as stored. With stride `sh` x `sw`, zero padding `ph` x `pw` and dilation `dh` x `dw`, output (y, x) of
+filter `f` is the sum of tap (m, n) times input position `(y * sh - ph + m * dh, x * sw - pw + n * dw)`, zero outside the input,
+over `(h + 2 ph - dh (kh - 1) - 1) / sh + 1` rows (`s.out_h()`, and `s.out_w()` likewise). With `transposed`, input position
+(y, x) adds tap (m, n) to output `(y * sh - ph + m, x * sw - pw + n)`, overlapping windows summing, over
+`(h - 1) sh - 2 ph + kh + oph` rows; it has no dilation. Output (y, x), channel `f` goes to
+`out[(y * out_w + x) * ostride + obase + f]` (`ostride` 0 means `heads`); numbers between are not written. In order, `bias` (the
+default) adds `b[f]`, a negative result is multiplied by `slope` (default 1.0; 0.0 is ReLU), `gelu` takes std.gpu.68's erf
+GELU, and `res` gives `res + scale * v` with `res` read at the output's place.
+Weights widen exactly and sums are f32, within 4e-6 of the sum of the terms' magnitudes in the tests' shapes; `half` rounds
+the activations and f32 weights to half precision (within 2e-3; beyond 65504 a number becomes infinite) and is faster. The
+numbers are the GPU's, with no bit promise against the CPU. A size below 1, a negative padding or offset, a kernel that fits
+nowhere, or a buffer too small for the shape is a `GpuError` starting `std.gpu.69` from `job`; nothing runs. `out` may be `x` only
+where the channels written are not channels read. It needs `dev.msl_simd()`, as std.gpu.68; elsewhere `open2` is a `GpuError`.
+`conv.source2(kind, narrow, portable)` is its MSL. `tools/gpu/test_conv2d.sh` runs the kernel as C++ against double precision;
+tests/cases/std_gpu_conv2d.ail checks its translation on every host and its numbers where a device runs it;
+`tools/gpu/layer/conv2dbench.ail` times it. *(ADR 1687)*
+
+```ail rules=std.gpu.69 norun
+use std.gpu
+use std.gpu.conv
+
+fn main() ! gpu.GpuError
+    dev := gpu.open()?
+    c := conv.open2(dev, conv.Kind2())?
+    # the sum of each 3 x 3 window of a 2 x 2 picture of ones
+    x := dev.buffer(4 * 4)?
+    x.write_f32([1.0, 1.0, 1.0, 1.0])
+    w := dev.buffer(9 * 4)?
+    w.write_f32([1.0 for _ in 0..9])
+    s := conv.Shape2(h: 2, w: 2, cin: 1, heads: 1, kh: 3, kw: 3, ph: 1, pw: 1, bias: false)
+    out := dev.buffer(s.out_h() * s.out_w() * 4)?
+    dev.run_all([c.job(w, x, w, w, out, s)?])?
+    print(out.read_f32(4))              # [4.0, 4.0, 4.0, 4.0]
+```
+
 ## Products over f16 and bf16 weights (`std.gpu.dense`)
 
 **std.gpu.68** — *(experimental)* `use std.gpu.dense`: `dense.open(dev, dense.Kind(bf16: false, gelu: false, half: false))?`

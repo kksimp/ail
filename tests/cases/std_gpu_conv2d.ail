@@ -1,0 +1,244 @@
+## std.gpu.69: the 2-D product of `std.gpu.conv` (`tools/gpu/msl/conv2d.h`), plain and transposed. On every host each kind and
+## tile translates to SPIR-V and PTX. Where a device runs the kernel, convolutions match those computed here from the
+## definition (a transposed one scatters its input, so overlapping windows sum), within 4e-6 of the sum of the terms'
+## magnitudes in f32 and 2e-3 in half precision, and a shape that does not fit is an error. Prints `gpu conv2d ok`.
+use std.gpu
+use std.gpu.conv
+use std.gpu.msl
+use std.gpu.ptx
+
+fn buf(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
+    b := dev.buffer(4 * xs.len())?
+    b.write_f32(xs)
+    b
+
+fn gelu(x float) float
+    0.5 * x * (1.0 + (x * 0.7071067811865476).erf())
+
+fn check(dev gpu.Device, c conv.Conv2, s conv.Shape2, what str) ! gpu.GpuError
+    kn := s.kh * s.kw * s.cin
+    ws := [((i * 37 + i / 11) % 201 - 100).to_float() / 128.0 for i in 0..s.wat + s.heads * kn]
+    xw := if s.xs == 0 then s.cin else s.xs
+    os := if s.ostride == 0 then s.heads else s.ostride
+    xv := [((i * 29 + i / 7) % 61 - 30).to_float() / 16.0 for i in 0..s.xat + s.h * s.w * xw]
+    bv := [((i * 5) % 9 - 4).to_float() / 4.0 for i in 0..s.heads]
+    oh := s.out_h()
+    ow := s.out_w()
+    rv := [((i * 3) % 11 - 5).to_float() / 4.0 for i in 0..oh * ow * os]
+    mut hb := List[u8]()
+    if c.kind.f16
+        for v in ws
+            hb.push_f16_le(v)
+    w := if c.kind.f16 then dev.upload(bytes.from_list(hb))? else buf(dev, ws)?
+    out := buf(dev, [777.0 for _ in 0..oh * ow * os])?
+    dev.run_all([c.job(w, buf(dev, xv)?, buf(dev, bv)?, buf(dev, rv)?, out, s)?])?
+    got := out.read_f32(oh * ow * os)
+    mut sum := [0.0 for _ in 0..oh * ow * s.heads]
+    mut mag := [1.0 for _ in 0..oh * ow * s.heads]
+    for m in 0..s.kh
+        for n in 0..s.kw
+            for a in 0..(if s.transposed then s.h else oh)
+                for d in 0..(if s.transposed then s.w else ow)
+                    # input position (y, z) and output position (p, q) this tap joins
+                    y := if s.transposed then a else a * s.sh - s.ph + m * s.dh
+                    z := if s.transposed then d else d * s.sw - s.pw + n * s.dw
+                    p := if s.transposed then a * s.sh - s.ph + m else a
+                    q := if s.transposed then d * s.sw - s.pw + n else d
+                    if y < 0
+                        or y >= s.h
+                        or z < 0
+                        or z >= s.w
+                        or p < 0
+                        or p >= oh
+                        or q < 0
+                        or q >= ow
+                        continue
+                    for o in 0..s.heads
+                        for k in 0..s.cin
+                            t := ws[s.wat + o * kn + (m * s.kw + n) * s.cin + k]
+                                * xv[s.xat + (y * s.w + z) * xw + k]
+                            sum[(p * ow + q) * s.heads + o] += t
+                            mag[(p * ow + q) * s.heads + o] += t.abs()
+    tol := if c.kind.half then 0.002 else 0.000004
+    for i in 0..oh * ow
+        for j in 0..os
+            g := got[i * os + j]
+            o := j - s.obase
+            if o < 0 or o >= s.heads
+                assert(
+                    g == 777.0,
+                    "std.gpu.69: {what} wrote outside its channels: position {i}, column {j}: {g}",
+                )
+                continue
+            mut v := sum[i * s.heads + o] + (if s.bias then bv[o] else 0.0)
+            if v < 0.0
+                v = v * s.slope
+            if s.gelu
+                v = gelu(v)
+            if s.res
+                v = rv[i * os + j] + s.scale * v
+            assert(
+                (g - v).abs() <= tol * mag[i * s.heads + o],
+                "std.gpu.69: {what} {c.kind}: position {i}, channel {o}: {g}, want {v}",
+            )
+
+fn kinds() List[conv.Kind2]
+    [conv.Kind2(f16: a, half: h) for a in [false, true] for h in [false, true]]
+
+fn translate()
+    for kind in kinds()
+        for narrow in [false, true]
+            lib := msl.compile(conv.source2(kind, narrow, true)) else e
+                assert(false, "{e.why}")
+                return
+            for mode in [0, 1]
+                k := lib.with_mma(mode).kernel("conv2d") else e
+                    assert(false, "{e.why}")
+                    return
+                assert(
+                    k.nbufs == 5 and k.nconsts == 22 and k.simd,
+                    "conv2d: 5 buffers, 22 constants, SIMD-group operations",
+                )
+                _ := ptx.from_spirv(k.words) else e
+                    assert(false, "{e.why}")
+                    ""
+
+## The job of `s` must fail and say `why`.
+fn refuses(dev gpu.Device, c conv.Conv2, s conv.Shape2, why str) ! gpu.GpuError
+    b := dev.buffer(4 * 4096)?
+    _ := c.job(b, b, b, b, b, s) else e
+        assert(
+            e.why.starts_with("std.gpu.69: ") and e.why.contains(why),
+            "`{e.why}` does not say `{why}`",
+        )
+        return
+    assert(false, "std.gpu.69: a shape that does not fit was taken: {why}")
+
+fn main() ! gpu.GpuError
+    translate()
+    same := conv.Shape2(h: 9, w: 11, cin: 8, heads: 32, kh: 3, kw: 3, ph: 1, pw: 1)
+    assert(
+        same.out_h() == 9 and same.out_w() == 11,
+        "std.gpu.69: 3 x 3 with padding 1 keeps the size",
+    )
+    up := conv.Shape2(h: 6, w: 5, cin: 16, heads: 24, kh: 8, kw: 1, sh: 4, ph: 2, transposed: true)
+    assert(
+        up.out_h() == 24 and up.out_w() == 5,
+        "std.gpu.69: the splitter's upsampling makes four rows of each",
+    )
+    assert(
+        conv.Shape2(h: 2, w: 2, cin: 1, heads: 1, kh: 4, kw: 1).out_h() == 0,
+        "std.gpu.69: no window fits",
+    )
+    dev := gpu.open() else
+        print("gpu conv2d ok")
+        return
+    if not dev.msl_simd()
+        print("gpu conv2d ok")
+        return
+    for kind in kinds()
+        c := conv.open2(dev, kind)?
+        check(dev, c, same, "3 x 3")?
+        # a block that appends channels: 12 of 20 numbers a position in, 64 of 70 out, with the slope and the residual
+        check(
+            dev,
+            c,
+            conv.Shape2(
+                h: 6,
+                w: 7,
+                cin: 12,
+                heads: 64,
+                kh: 3,
+                kw: 3,
+                ph: 1,
+                pw: 1,
+                xs: 20,
+                xat: 3,
+                ostride: 70,
+                obase: 4,
+                wat: 5,
+                slope: 0.2,
+                res: true,
+                scale: 0.25,
+            ),
+            "a block's 3 x 3",
+        )?
+        check(
+            dev,
+            c,
+            conv.Shape2(h: 24, w: 5, cin: 4, heads: 48, kh: 8, kw: 1, sh: 4, ph: 2, gelu: true),
+            "8 x 1, stride 4",
+        )?
+        check(dev, c, up, "8 x 1 transposed")?
+        check(
+            dev,
+            c,
+            conv.Shape2(h: 2, w: 3, cin: 5, heads: 7, kh: 5, kw: 7, ph: 2, pw: 3, bias: false),
+            "a kernel wider than the picture",
+        )?
+        check(
+            dev,
+            c,
+            conv.Shape2(
+                h: 9,
+                w: 8,
+                cin: 3,
+                heads: 5,
+                kh: 3,
+                kw: 2,
+                sh: 2,
+                sw: 3,
+                ph: 2,
+                pw: 1,
+                dh: 2,
+                dw: 3,
+                slope: 0.0,
+            ),
+            "dilated",
+        )?
+        check(
+            dev,
+            c,
+            conv.Shape2(
+                h: 4,
+                w: 5,
+                cin: 6,
+                heads: 3,
+                kh: 5,
+                kw: 4,
+                sh: 2,
+                sw: 3,
+                ph: 1,
+                pw: 1,
+                transposed: true,
+                oph: 1,
+                opw: 2,
+                bias: false,
+            ),
+            "overlapping transposed",
+        )?
+    c := conv.open2(dev, conv.Kind2())?
+    refuses(
+        dev,
+        c,
+        conv.Shape2(h: 2, w: 2, cin: 1, heads: 1, kh: 4, kw: 1),
+        "does not fit the 2 x 2 input",
+    )?
+    refuses(dev, c, conv.Shape2(h: 64, w: 65, cin: 1, heads: 1, kh: 1, kw: 1), "input buffer")?
+    refuses(dev, c, conv.Shape2(h: 1, w: 1, cin: 4096, heads: 2, kh: 1, kw: 1), "weights' buffer")?
+    refuses(dev, c, conv.Shape2(h: 64, w: 64, cin: 1, heads: 2, kh: 1, kw: 1), "output buffer")?
+    refuses(dev, c, conv.Shape2(h: 4, w: 4, cin: 1, heads: 1, kh: 1, kw: 1, sh: 0), "at least 1")?
+    refuses(
+        dev,
+        c,
+        conv.Shape2(h: 4, w: 4, cin: 1, heads: 1, kh: 2, kw: 1, dh: 2, transposed: true),
+        "no dilation",
+    )?
+    refuses(dev, c, conv.Shape2(h: 4, w: 4, cin: 2, heads: 1, kh: 1, kw: 1, xs: 1), "`xs`")?
+    refuses(
+        dev,
+        c,
+        conv.Shape2(h: 4, w: 4, cin: 1, heads: 2, kh: 1, kw: 1, ostride: 2, obase: 1),
+        "`ostride`",
+    )?
+    print("gpu conv2d ok")

@@ -1406,3 +1406,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1669](1669-positioned-file-io.md) | File reads and writes at an offset are one positioned call on all three systems (std.fs.47) *(delegated)* | Accepted | 2026-12-22 |
 | [1688](1688-gpu-window-and-q8-mlx-product.md) | A window for `attn_flash_mx` (`FlashMx.win`) and Q8_0 weights in the MLX-shaped product (`GemmX.fmt`, `gemm_x_job_q8`) (std.gpu.55) *(delegated)* | Accepted | 2026-12-22 |
 | [1682](1682-std-gpu-dense.md) | `std.gpu.dense`: products over f16 and bf16 weights with f32 sums, an erf GELU, and one head's attention weights read back (std.gpu.68) *(delegated)* | Accepted | 2026-12-22 |
+| [1687](1687-std-gpu-conv-2d.md) | `std.gpu.conv`: a 2-D product (`open2`, `Shape2`) with strides, padding and dilation on both sides, transposed convolutions, f16 weights (std.gpu.69) *(delegated)* | Accepted | 2026-12-22 |

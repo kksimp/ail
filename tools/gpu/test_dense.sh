@@ -8,8 +8,8 @@ python3 -I tools/gpu/gen_dense_msl.py --check
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 # the Metal-only lines and address spaces out; threadgroup memory as static arrays shared by the group's threads
-sed -e '/^#include/d' -e '/^using namespace metal;/d' -e '/_Pragma/s/_Pragma.*//' -e 's/<thread /</g' \
-    -e 's/^    threadgroup float \([a-z]*\)\[/    static float \1[/' tools/gpu/msl/dense.h > "$out/dense.cpp.h"
+python3 -I tools/gpu/gen_dense_msl.py --text | sed -e '/^#include/d' -e '/^using namespace metal;/d' -e '/_Pragma/s/_Pragma.*//' -e 's/<thread /</g' \
+    -e 's/^    threadgroup float \([a-z]*\)\[/    static float \1[/' > "$out/dense.cpp.h"
 [ "$(grep -c '^    static float' "$out/dense.cpp.h")" = 3 ]
 for kind in "0 0 0" "0 0 1" "1 0 0" "1 0 1" "0 1 0" "1 1 1"; do
     read -r bf16 half gelu <<<"$kind"
@@ -17,7 +17,7 @@ for kind in "0 0 0" "0 0 1" "1 0 0" "1 0 1" "0 1 0" "1 1 1"; do
         read -r bm bn wm <<<"$tile"
         for sg in 0 1; do
             g++ -O1 -g -std=c++20 -pthread -Wno-attributes -fno-strict-aliasing -fsanitize=address,undefined -DDN_BF16=$bf16 \
-                -DDN_HALF=$half -DDN_GELU=$gelu -DDN_BM=$bm -DDN_BN=$bn -DDN_WM=$wm -DDN_SG=$sg -I"$out" -o "$out/dense" \
+                -DDN_HALF=$half -DDN_GELU=$gelu -DDN_BM=$bm -DDN_BN=$bn -DDN_WM=$wm -DDN_SG=$sg -Itools/gpu -I"$out" -o "$out/dense" \
                 tools/gpu/test_dense.cpp
             "$out/dense"
         done
