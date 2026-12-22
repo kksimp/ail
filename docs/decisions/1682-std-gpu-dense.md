@@ -50,6 +50,10 @@ M2, quiet, 2026-12-22, `tools/gpu/layer/densebench.ail`, best of 5. A layer is t
 | f16, `half` | 34.93 |
 | bf16 | 42.89 |
 | bf16, `half` | 35.91 |
-| `conv_win_f32`, weights widened to f32, no GELU | 934.02 |
+| `conv_win_f32`, weights widened to f32, no GELU, 64 x 64 tiles (`AIL_GPU_CONV_TILE=64`) | 71.55 |
+| the same with its default 128 x 128 tiles | 934.02 |
 
-So `half` buys f16 weights nothing worth its rounding on the M2.
+So the f16 product is twice as fast as the f32 one at that kernel's better tile, on half the memory; the default tile's time says how
+bad that tile is on the M2, not how fast this product is. `half` buys f16 weights nothing worth its rounding there.
+
+The whole window of 32 such layers, with norms, residuals and `attn_flash_mx` over every position, takes 1,300 ms.
