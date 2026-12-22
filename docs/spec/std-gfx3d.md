@@ -107,6 +107,13 @@ borders, routes and arcs, drawn, lit, picked and made see-through like any
 mesh. Repeated points are skipped; fewer than two give an empty mesh.
 *(ADR 1692)*
 
+**std.gfx3d.14** — With `Light.shadows` (off by default) a point that something
+opaque hides from the light gets `ambient + glow` alone. The renderers draw a
+shadow map of `SHADOW_SIZE` (2048) texels a side that
+`scene.light_matrix(meshes)` fits to every drawn item, so shadows are sharpest
+in a small scene, and average 9 texels for soft edges. See-through instances
+receive shadows and cast none. *(ADR 1692)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -145,6 +152,17 @@ fn main()
     from := gfx3d.v3(-2.0, 0.0, 0.0)
     attack := gfx3d.tube(gfx3d.arc(from, gfx3d.v3(2.0, 0.0, 1.0), 1.5, 24), 0.05)
     print(attack.triangle_count())
+```
+
+```ail rules=std.gfx3d.14
+use std.gfx3d
+
+fn main()
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 8.0, 6.0), origin, 50.0, 1.6)
+    mut scene := gfx3d.scene(cam, [gfx3d.Instance(mesh: 0, at: origin, color: 0x808080)], 0)
+    scene.light.shadows = true
+    print(scene.light_matrix([gfx3d.box(4.0, 1.0, 4.0)]).m.len())
 ```
 
 ```ail rules=std.gfx3d.5

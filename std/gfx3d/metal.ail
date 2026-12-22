@@ -36,14 +36,14 @@ extern c "/usr/lib/libSystem.B.dylib" fn mach_msg(
 pub error struct MetalError "{self.why}"
     pub why str
 
-## The vertex and fragment functions (std.gfx3d.4 in MSL). `U` is 60 floats:
-## view-projection, model and normal matrices, color, light (direction,
-## ambient) and (diffuse, glow).
+## The vertex and fragment functions (std.gfx3d.4 and .14 in MSL). `U` is 76
+## floats: view-projection, model and normal matrices, color, light (direction,
+## ambient), (diffuse, glow, 1 with shadows) and the light's matrix.
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct U \{ float4x4 vp; float4x4 model; float4x4 nm; float4 color; float4 light; float4 more; };
-    struct V \{ float4 pos [[position]]; float3 n; };
+    struct U \{ float4x4 vp; float4x4 model; float4x4 nm; float4 color; float4 light; float4 more; float4x4 lm; };
+    struct V \{ float4 pos [[position]]; float3 n; float3 s; };
     vertex V mesh_v(uint vid [[vertex_id]],
                     device const packed_float3* p [[buffer(0)]],
                     device const packed_float3* n [[buffer(1)]],
@@ -53,11 +53,31 @@ SHADERS := """
         V o;
         o.pos = u.vp * (u.model * float4(float3(p[i]), 1.0));
         o.n = (u.nm * float4(float3(n[i]), 0.0)).xyz;
+        o.s = (u.lm * (u.model * float4(float3(p[i]), 1.0))).xyz;
         return o;
     }
-    fragment float4 mesh_f(V in [[stage_in]], constant U& u [[buffer(0)]]) \{
+    vertex float4 map_v(uint vid [[vertex_id]],
+                        device const packed_float3* p [[buffer(0)]],
+                        device const uint* idx [[buffer(2)]],
+                        constant U& u [[buffer(3)]]) \{
+        return u.lm * (u.model * float4(float3(p[idx[vid]]), 1.0));
+    }
+    fragment float4 mesh_f(V in [[stage_in]], constant U& u [[buffer(0)]],
+                           depth2d<float> map [[texture(0)]]) \{
         float3 n = normalize(in.n);
-        float lit = u.light.w + u.more.x * max(0.0, -dot(n, u.light.xyz)) + u.more.y;
+        float lambert = u.more.x * max(0.0, -dot(n, u.light.xyz));
+        if (u.more.z > 0.0 && lambert > 0.0) \{
+            // The map is 2048 texels wide, its first row at y = 1.
+            int x = int((in.s.x + 1.0) * 1024.0);
+            int y = int((1.0 - in.s.y) * 1024.0);
+            float near = in.s.z - (0.0015 + 0.006 * (1.0 - lambert));
+            float seen = 0.0;
+            for (int j = -1; j <= 1; j++)
+                for (int i = -1; i <= 1; i++)
+                    seen += near <= map.read(uint2(clamp(x + i, 0, 2047), clamp(y + j, 0, 2047))) ? 1.0 : 0.0;
+            lambert *= seen / 9.0;
+        }
+        float lit = u.light.w + lambert + u.more.y;
         return float4(saturate(u.color.rgb * lit), u.color.a);
     }
     vertex float4 back_v(uint vid [[vertex_id]]) \{
@@ -69,7 +89,7 @@ SHADERS := """
     }
     """
 
-UNIFORM_FLOATS := 60
+UNIFORM_FLOATS := 76
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -83,7 +103,7 @@ struct Loaded
     indices int
     count int
 
-## The device, the three pipelines, the textures of the last size drawn and the
+## The device, the pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
 pub struct Metal
     device int
@@ -93,6 +113,10 @@ pub struct Metal
     back_pso int
     depth int
     clear_depth int
+    library int
+    ## The shadow map and its pipeline, made for the first frame with shadows.
+    map_pso int
+    map int
     color int
     resolved int
     zbuffer int
@@ -206,6 +230,31 @@ fn pipeline(device int, library int, vertex str, fragment str, blend bool) int !
             return MetalError(why: "std.gfx3d.8: {why}")
         pso
 
+## The pipeline that writes only depth, of one sample, for the shadow map.
+fn depth_pipeline(device int, library int) int ! MetalError
+    desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
+    vf := msg1(library, "newFunctionWithName:", ns_string("map_v"))
+    if desc == 0 or vf == 0
+        return MetalError(why: "std.gfx3d.14: cannot load the shader `map_v`")
+    msg1(desc, "setVertexFunction:", vf)
+    msg1(desc, "setDepthAttachmentPixelFormat:", 252)
+    unsafe
+        err := mem.alloc(1, 0)
+        err.write(0)
+        pso := msg2(
+            device,
+            "newRenderPipelineStateWithDescriptor:error:",
+            desc,
+            address(mem.cast(err, 0.to_u8())),
+        )
+        why := if pso == 0 then error_text(err.read()) else ""
+        mem.free(err)
+        msg0(desc, "release")
+        msg0(vf, "release")
+        if pso == 0
+            return MetalError(why: "std.gfx3d.14: {why}")
+        pso
+
 ## Opens the default GPU and compiles the shaders. Fails on a host with no
 ## Metal device.
 pub fn open() Metal ! MetalError
@@ -252,6 +301,9 @@ pub fn open() Metal ! MetalError
         back_pso: back_pso,
         depth: depth,
         clear_depth: clear_depth,
+        library: library,
+        map_pso: 0,
+        map: 0,
         color: 0,
         resolved: 0,
         zbuffer: 0,
@@ -453,6 +505,63 @@ fn color4(rgb int, swap bool) List[float]
     b := (rgb % 256).to_float() / 255.0
     [if swap then b else r, g, if swap then r else b, 1.0]
 
+## The `U` of `item`; `lm` is the light's matrix when there are shadows.
+fn uniforms(scene gfx3d.Scene, item gfx3d.Instance, lm gfx3d.Mat4, swap bool) List[float]
+    mut block := List[float]()
+    block.extend(scene.camera.view_proj.m)
+    block.extend(item.model().m)
+    block.extend(item.normal_matrix().m)
+    tint := color4(item.color, swap)
+    block.extend([tint[0], tint[1], tint[2], item.alpha.min(1.0)])
+    dir := scene.light.dir
+    block.extend([dir.x, dir.y, dir.z, scene.light.ambient])
+    block.extend([scene.light.diffuse, item.glow, if scene.light.shadows then 1.0 else 0.0, 0.0])
+    block.extend(lm.m)
+    block
+
+## Encodes the pass that draws the shadow map of `scene` into `command`.
+fn Metal.encode_map(mut self, command int, scene gfx3d.Scene, lm gfx3d.Mat4) ! MetalError
+    if self.map == 0
+        self.map_pso = depth_pipeline(self.device, self.library)?
+        desc := msg4(
+            class_of("MTLTextureDescriptor"),
+            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            252,
+            gfx3d.SHADOW_SIZE,
+            gfx3d.SHADOW_SIZE,
+            0,
+        )
+        # Usage: shader read 1, render target 4. MTLStorageModePrivate is 2.
+        msg1(desc, "setUsage:", 5)
+        msg1(desc, "setStorageMode:", 2)
+        self.map = msg1(self.device, "newTextureWithDescriptor:", desc)
+        if self.map == 0
+            return MetalError(why: "std.gfx3d.14: cannot make the shadow map")
+    pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+    zs := msg0(pass_desc, "depthAttachment")
+    msg1(zs, "setTexture:", self.map)
+    # Clear (2) to the default 1, and keep the result (store is 1).
+    msg1(zs, "setLoadAction:", 2)
+    msg1(zs, "setStoreAction:", 1)
+    enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
+    msg1(enc, "setRenderPipelineState:", self.map_pso)
+    msg1(enc, "setDepthStencilState:", self.depth)
+    unsafe
+        u := mem.alloc(UNIFORM_FLOATS * 4, 0.to_u8())
+        for item in scene.items
+            if item.mesh < 0 or item.mesh >= self.loaded.len() or item.alpha < 1.0
+                continue
+            mesh := self.loaded[item.mesh]
+            if mesh.count == 0
+                continue
+            put_floats(u, uniforms(scene, item, lm, false))
+            msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
+            msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
+            msg3(enc, "setVertexBytes:length:atIndex:", address(u), UNIFORM_FLOATS * 4, 3)
+            msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, mesh.count)
+        mem.free(u)
+    msg0(enc, "endEncoding")
+
 ## Writes `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
 pub fn Metal.draw(
     mut self,
@@ -515,6 +624,10 @@ fn Metal.run(
     # MTLLoadActionClear is 2; the depth clears to 1.
     msg1(zs, "setLoadAction:", 2)
     command := msg0(self.queue, "commandBuffer")
+    shadows := scene.light.shadows
+    lm := if shadows then scene.light_matrix(meshes) else gfx3d.identity()
+    if shadows
+        self.encode_map(command, scene, lm)?
     enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     unsafe
         u := mem.alloc(UNIFORM_FLOATS * 4, 0.to_u8())
@@ -526,6 +639,8 @@ fn Metal.run(
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg1(enc, "setRenderPipelineState:", self.mesh_pso)
         msg1(enc, "setDepthStencilState:", self.depth)
+        if shadows
+            msg2(enc, "setFragmentTexture:atIndex:", self.map, 0)
         mut blending := false
         for n in scene.draw_order()
             item := scene.items[n]
@@ -541,26 +656,7 @@ fn Metal.run(
                 # Front faces only: MTLWinding counter-clockwise 1, cull back 2.
                 msg1(enc, "setFrontFacingWinding:", 1)
                 msg1(enc, "setCullMode:", 2)
-            model := item.model()
-            nm := item.normal_matrix()
-            mut block := List[float]()
-            for v in scene.camera.view_proj.m
-                block.push(v)
-            for v in model.m
-                block.push(v)
-            for v in nm.m
-                block.push(v)
-            tint := color4(item.color, swap)
-            for v in [tint[0], tint[1], tint[2], item.alpha.min(1.0)]
-                block.push(v)
-            block.push(scene.light.dir.x)
-            block.push(scene.light.dir.y)
-            block.push(scene.light.dir.z)
-            block.push(scene.light.ambient)
-            block.push(scene.light.diffuse)
-            block.push(item.glow)
-            while block.len() < UNIFORM_FLOATS
-                block.push(0.0)
+            block := uniforms(scene, item, lm, swap)
             put_floats(u, block)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.normals, 0, 1)

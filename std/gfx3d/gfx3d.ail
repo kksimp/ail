@@ -126,6 +126,8 @@ pub struct Light
     pub dir Vec3
     pub ambient float
     pub diffuse float
+    ## Whether solid things cast shadows (std.gfx3d.14).
+    pub shadows bool = false
 
 pub fn default_light() Light
     Light(dir: v3(-0.4, -0.8, -0.45).unit(), ambient: 0.35, diffuse: 0.65)
@@ -530,3 +532,86 @@ pub fn tube(points List[Vec3], radius float) Mesh
     add_face(mut mesh, head[0], head[1], head[2], head[3])
     add_face(mut mesh, tail[1], tail[0], tail[3], tail[2])
     mesh
+
+# ---- Shadows (std.gfx3d.14) ----
+
+## The width and height of the shadow map in texels.
+pub SHADOW_SIZE := 2048
+
+## The smallest and largest coordinates of a mesh's vertices.
+fn bounds(mesh Mesh)(Vec3, Vec3)
+    mut low := v3(mesh.positions[0], mesh.positions[1], mesh.positions[2])
+    mut high := low
+    for i in 1..mesh.vertex_count()
+        x := mesh.positions[i * 3]
+        y := mesh.positions[i * 3 + 1]
+        z := mesh.positions[i * 3 + 2]
+        low = v3(low.x.min(x), low.y.min(y), low.z.min(z))
+        high = v3(high.x.max(x), high.y.max(y), high.z.max(z))
+    (low, high)
+
+## The matrix from world space to the light's: x and y from -1 to 1 across the
+## shadow map and z, the distance along the light, from 0 to 1. It fits every
+## drawn item of the scene closely.
+pub fn Scene.light_matrix(self, meshes List[Mesh]) Mat4
+    along := self.light.dir.unit()
+    mut side := along.cross(v3(0.0, 1.0, 0.0))
+    if side.length() < 1.0e-6
+        side = along.cross(v3(1.0, 0.0, 0.0))
+    side = side.unit()
+    up := side.cross(along)
+    mut seen := Map[int, (Vec3, Vec3)]()
+    mut low := v3(1.0e30, 1.0e30, 1.0e30)
+    mut high := v3(-1.0e30, -1.0e30, -1.0e30)
+    for item in self.items
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0
+            continue
+        if meshes[item.mesh].vertex_count() == 0
+            continue
+        if not seen.contains(item.mesh)
+            seen[item.mesh] = bounds(meshes[item.mesh])
+        a, b := seen[item.mesh]
+        m := item.model().m
+        for corner in 0..8
+            x := if corner % 2 == 0 then a.x else b.x
+            y := if corner / 2 % 2 == 0 then a.y else b.y
+            z := if corner / 4 == 0 then a.z else b.z
+            p := v3(
+                m[0] * x + m[4] * y + m[8] * z + m[12],
+                m[1] * x + m[5] * y + m[9] * z + m[13],
+                m[2] * x + m[6] * y + m[10] * z + m[14],
+            )
+            q := v3(side.dot(p), up.dot(p), along.dot(p))
+            low = v3(low.x.min(q.x), low.y.min(q.y), low.z.min(q.z))
+            high = v3(high.x.max(q.x), high.y.max(q.y), high.z.max(q.z))
+    if low.x > high.x
+        return identity()
+    # A margin keeps the map's outermost texels empty.
+    spare := 1.0 + 8.0 / SHADOW_SIZE.to_float()
+    wx := (high.x - low.x).max(1.0e-3) * spare
+    wy := (high.y - low.y).max(1.0e-3) * spare
+    wz := (high.z - low.z).max(1.0e-3) * 1.02
+    sx := 2.0 / wx
+    sy := 2.0 / wy
+    sz := 1.0 / wz
+    cx := (low.x + high.x) / 2.0
+    cy := (low.y + high.y) / 2.0
+    near := (low.z + high.z) / 2.0 - wz / 2.0
+    Mat4(m: [
+        side.x * sx,
+        up.x * sy,
+        along.x * sz,
+        0.0,
+        side.y * sx,
+        up.y * sy,
+        along.y * sz,
+        0.0,
+        side.z * sx,
+        up.z * sy,
+        along.z * sz,
+        0.0,
+        0.0 - cx * sx,
+        0.0 - cy * sy,
+        0.0 - near * sz,
+        1.0,
+    ])
