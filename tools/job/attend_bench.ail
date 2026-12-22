@@ -1,0 +1,36 @@
+# kksimp/ail#2895: `attend_full_f32` against `attend_f32` on full attention, 12 heads of 64 numbers. AIL_THREADS sets the
+# threads; best of 5 runs each. Prints one line a shape and method: GFLOP/s of the whole call over all heads.
+use std.time
+
+fn numbers(n int, seed int) bytes
+    mut x := seed
+    mut b := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        b.push_f32_le((((x >> 11) & 4194303) % 2000001 - 1000000).to_float() * 0.000001)
+    bytes.from_list(b)
+
+fn head(form int, q List[float], n int, ks List[bytes], vs List[bytes]) List[float]
+    mut out := List[float]()
+    if form == 0
+        out.attend_f32(q, 0, n, 64, n, n, 0, ks, 0, 256, vs, 0, 256, 0.125, 0.0, 0.0)
+    else
+        out.attend_full_f32(q, 0, n, 64, n, ks, 0, 256, vs, 0, 256, 0.125)
+    out
+
+fn main()
+    for n in [400, 1600, 3200]
+        ks := [[numbers(1024, 1000 * h + j) for j in 0..n / 16] for h in 0..12]
+        vs := [[numbers(1024, 500000 + 1000 * h + j) for j in 0..n / 16] for h in 0..12]
+        q := [((i * 7919) % 2001 - 1000).to_float() * 0.0025 for i in 0..n * 64]
+        for form in 0..2
+            mut best := 1e30
+            for _r in 0..5
+                t0 := time.mono_ns()
+                outs := [head(form, q, n, ks[h], vs[h]) par for h in 0..12]
+                ms := (time.mono_ns() - t0).to_float() / 1e6
+                if outs[11].len() == n * 64
+                    best = best.min(ms)
+            flops := 12.0 * 4.0 * 64.0 * n.to_float() * n.to_float()
+            name := if form == 0 then "attend_f32" else "attend_full_f32"
+            print("positions {n} {name} {best} ms {flops / best / 1e6} GFLOP/s")
