@@ -508,11 +508,17 @@ fn par_start_runners(p int, grp int, count int, reserved int)
     if wake > count
         wake = count
     # Workers to start while fewer than the target run and none sleeps (`task_start`, one a runner).
+    # The main thread runs chunks of its own region, so it is one of the target's threads: a worker
+    # more, started because the others were awake and not yet looking, was a thread with no core
+    # that later wakes picked, and a region then waited for its turn (#2660).
+    mut most := load64(p + P_TARGET)
+    if worker_index() < 0 and atomic_load(g_held(grp)) == 0
+        most -= 1
     mut fresh := 0
     mut live := load64(p + P_LIVE)
     if idle == 0
         while fresh < count
-            and live - load64(p + P_ECNT) - load64(p + P_SCNT) - load64(p + P_BLOCKED) < load64(p + P_TARGET)
+            and live - load64(p + P_ECNT) - load64(p + P_SCNT) - load64(p + P_BLOCKED) < most
             and live < MAXW
             live += 1
             fresh += 1
