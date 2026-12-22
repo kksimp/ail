@@ -1,6 +1,6 @@
 ## Descriptor handles for `std.file` (std.fs.45-48, ADR 1341): `fs.fd_open`,
 ## `fs.fd_read`, `fs.fd_write` and `fs.fd_close` over the platform arms of
-## `os.ail` (`os_open`, `os_read`, `os_write_all`, `os_lseek`, `os_close`, which
+## `os.ail` (`os_open`, `os_pread`, `os_pwrite_all`, `os_write_all`, `os_close`, which
 ## `win_*` serve on Windows). A handle holds one descriptor for its life, so a
 ## stream pays one open, not one per part. The path is passed to each call only
 ## to name it in a failure's `fs.IoError`.
@@ -109,10 +109,8 @@ fn fs_fd_read_into(fd int, path str, off int, buf List[int], n int, at str) int
     data := load64(p + 16)
     mut got := 0
     mut r := 0
-    if want > 0 or off == 0
-        r = os_lseek(fd, off, 0)
     while r >= 0 and got < want
-        r = os_read(fd, data + got, want - got)
+        r = os_pread(fd, data + got, want - got, off + got)
         if r == -4
             r = 0
             continue
@@ -130,12 +128,13 @@ fn fs_fd_read_into(fd int, path str, off int, buf List[int], n int, at str) int
 ## `off`; a negative `off` writes at the descriptor's own position, which for a
 ## handle opened to add is the end of the file.
 fn fs_fd_write(fd int, path str, off int, data str, at str)
-    mut r := 0
-    if off >= 0
-        r = os_lseek(fd, off, 0)
-    if r >= 0
-        q := str_addr(data)
-        r = os_write_all(fd, q + 16, load64(q))
+    q := str_addr(data)
+    r := if off >= 0 then os_pwrite_all(
+        fd,
+        q + 16,
+        load64(q),
+        off,
+    ) else os_write_all(fd, q + 16, load64(q))
     if r < 0
         fsattr_fail(path, r, at)
         return

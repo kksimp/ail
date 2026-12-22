@@ -46,11 +46,14 @@ typedef V2<half> half2;
 typedef V4<float> float4;
 typedef V4<half> half4;
 typedef V4<uchar> uchar4;
+typedef V4<signed char> char4;
+typedef V4<signed char> packed_char4;
 static uchar4 operator&(uchar4 a, uchar4 b) { return uchar4(uchar(a.x & b.x), uchar(a.y & b.y), uchar(a.z & b.z), uchar(a.w & b.w)); }
 static uchar4 operator>>(uchar4 a, uchar4 b) { return uchar4(uchar(a.x >> b.x), uchar(a.y >> b.y), uchar(a.z >> b.z), uchar(a.w >> b.w)); }
 static float4 fma(float4 a, float4 b, float4 c) {
     return float4(std::fma(a.x, b.x, c.x), std::fma(a.y, b.y, c.y), std::fma(a.z, b.z, c.z), std::fma(a.w, b.w, c.w));
 }
+static float4 operator*(float4 a, float s) { return float4(a.x * s, a.y * s, a.z * s, a.w * s); }
 using std::fma;
 struct ulong2 {
     ulong x, y;
@@ -115,8 +118,18 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst, const char *dum
     std::uniform_real_distribution<float> un(-1.0f, 1.0f);
     int g = cs.cols / cs.group;
     int wrows = (MX_GLU ? 2 : 1) * cs.rows;
+#if MX_FMT == 8
+    // Q8_0 blocks: a half scale, then 32 i8 weights
+    std::vector<uchar> w(size_t(wrows) * (cs.cols / 32) * 34);
+    for (auto &v : w) v = uchar(byte(rng));
+    for (size_t at = 0; at < w.size(); at += 34) {
+        ushort d = half_bits(0.001f + 0.01f * std::fabs(un(rng)));
+        memcpy(&w[at], &d, 2);
+    }
+#else
     std::vector<uchar> w(size_t(wrows) * cs.cols / 2);
     for (auto &v : w) v = uchar(byte(rng));
+#endif
     std::vector<ushort> sc(size_t(wrows) * g), bi(sc.size());
     std::vector<double> scv(sc.size()), biv(sc.size());
     for (size_t i = 0; i < sc.size(); i++) {
@@ -169,10 +182,18 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst, const char *dum
         double s = cs.hasb ? double(bias[bb]) : 0.0;
         mag = std::fabs(s);
         for (int k = 0; k < cs.cols; k++) {
+#if MX_FMT == 8
+            const uchar *blk = w.data() + (size_t(wr) * (cs.cols / 32) + k / 32) * 34;
+            ushort d;
+            memcpy(&d, blk, 2);
+            double wv = double(as_type<half>(d)) * double((signed char)blk[2 + k % 32]);
+#else
             uchar by = w[size_t(wr) * cs.cols / 2 + k / 2];
             int q = k % 2 ? by >> 4 : by & 15;
             size_t gi = size_t(wr) * g + k / cs.group;
-            double wv = scv[gi] * q + biv[gi], term = wv * double(x[size_t(t) * cs.cols + k]);
+            double wv = scv[gi] * q + biv[gi];
+#endif
+            double term = wv * double(x[size_t(t) * cs.cols + k]);
             s += term;
             mag += std::fabs(term);
         }
@@ -229,7 +250,7 @@ int main() {
         if (cs.cols % MX_BK) continue;
         bad += run(cs, rng, worst);
     }
-    printf("gemm_mx BM %d BN %d BK %d hmma %d xf %d sgl %d db %d pf %d xh %d wm %d glu %d oh %d res %d order %d: worst %.3e, %d bad\n",
-           MX_BM, MX_BN, MX_BK, MX_HMMA, MX_XF, MX_SGL, MX_DB, MX_PF, MX_XH, MX_WM, MX_GLU, MX_OH, MX_RES, MF_ORDER, worst, bad);
+    printf("gemm_mx BM %d BN %d BK %d hmma %d xf %d sgl %d db %d pf %d xh %d wm %d glu %d oh %d res %d order %d fmt %d: worst %.3e, %d bad\n",
+           MX_BM, MX_BN, MX_BK, MX_HMMA, MX_XF, MX_SGL, MX_DB, MX_PF, MX_XH, MX_WM, MX_GLU, MX_OH, MX_RES, MF_ORDER, MX_FMT, worst, bad);
     return bad ? 1 : 0;
 }
