@@ -70,3 +70,11 @@ the fold are the same, so the bits are.
 to 27.4 at 4. The table (`iq2_table`) grows by 320 bytes on every target.
 
 Rejected: dropping the old loop and clamping -128 to -127, which changes the sums the method is defined by.
+
+## Amendment 2026-12-22: the same loop for IQ2_XXS and IQ2_XS
+
+Decided by: AI (delegated, ADR 0076). `rt.vec_riq2_xxs_1` and `rt.vec_riq2_xs_1` take `riq2s_one` too. Their 32 sign
+groups of 7 bits are taken apart for a whole super-block in vector registers, the eighth sign being the parity of the
+seven (two 16-entry lookups), in place of 32 reads of the 1 KiB sign table; IQ2_XS's 32 codebook indices as well.
+`llvm-mca` for Zen 3: 85 to 54 cycles a super-block for IQ2_XXS, 84 to 41 for IQ2_XS, and a third fewer micro-operations.
+Timings are in ADR 1574's amendment of the same day. The table grows by another 192 bytes.

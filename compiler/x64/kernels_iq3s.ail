@@ -1,0 +1,268 @@
+## The IQ3 and IQ1 rows for one token of one plane on x86-64 (`rt.vec_riq3_{xxs,s,sx,1s,1m}_1`, type.bytes.74, ADR
+## 1574): `riq3_kernel`'s sums and fold (compiler/x64/kernels_iq3.ail) with fewer instructions a block, the shape of
+## `riq2s_one` (compiler/x64/kernels_iq2s.ail). A super-block's signs, scales and high index bits are made for its
+## eight blocks at once.
+## IQ3: the codebook's bytes are sizes, `vpmaddubsw`'s unsigned side as they are, and the signs go on the activations,
+## so a call with an activation of -128 keeps the old loop.
+## IQ1: a weight `8 g + delta` is -9 to 9; with 64 added it is unsigned (55 to 73), so the activations need no change
+## (-128 too: pairs stay below 2^15), and `64 * (2s + 1)` times the activations' sum over each half block (made once a call,
+## `iq1s_sums`, at `blk[80]`) is taken away once a super-block.
+## The registers of `riq3_kernel`, and: ymm3 the super-block's `2s + 1` bytes, ymm9 bytes of 1, ymm10 the parity table
+## (IQ3_XXS) or bytes of 15 (IQ3_S), ymm7 bytes of 15 (IQ3_XXS), ymm11 to ymm13 `IQ2_TAB_SBYTE`, `_SBIT` and `_SADD`;
+## r10 and r11 the `bextr` controls of index 1 and 2, rbp the half blocks' sums. The stack: the indices (128 bytes), then
+## 32 bytes of signs or deltas.
+use codegen
+
+IQ3S_STACK := 160
+
+## Runs the call and returns, or (IQ3) falls through with rdi kept where an activation is -128.
+fn riq3s_one(mut a Asm, fmt int, ext bool)
+    old := a.label()
+    size := [98, 110, 50, 56][fmt]
+    if fmt < 2
+        iq2s_look(mut a, old)
+    for r in [RBP, RBX, F12, F13, F14, F15]
+        a.push(r)
+    a.alu_ri("sub", RSP, IQ3S_STACK)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(F14, at(RDI, 16))
+    a.mov_rm(RBX, at(RDI, 40))
+    a.mov_rm(F15, at(RDI, 64))
+    a.mov_rm(RAX, at(RDI, 72))
+    a.vmovdqu_rm(1, 9, at(RAX, codegen.IQ2_TAB_ONE))
+    a.vmovdqu_rm(1, 11, at(RAX, codegen.IQ2_TAB_SBYTE))
+    if fmt < 2
+        a.vmovdqu_rm(1, 12, at(RAX, codegen.IQ2_TAB_SBIT))
+        a.vmovdqu_rm(1, 13, at(RAX, codegen.IQ2_TAB_SADD))
+    if fmt == 0
+        a.vmovdqu_rm(1, 7, at(RAX, codegen.IQ2_TAB_LOW4))
+        a.vmovdqu_rm(1, 10, at(RAX, codegen.IQ2_TAB_PAR))
+        a.mov_rr(R10, RAX)
+    else
+        a.vmovdqu_rm(1, 10, at(RAX, codegen.IQ2_TAB_LOW4))
+        a.mov_ri(R10, 16 * 256 + 16)
+        a.mov_ri(R11, 16 * 256 + 32)
+    if fmt >= 2
+        iq1s_sums(mut a)
+    a.mov_ri(
+        RAX,
+        [4598175219545276416, 4607182418800017408, 4593671619917905920, 4593671619917905920][fmt],
+    )
+    a.vmovq_xr(14, RAX)
+    row := a.label()
+    sb := a.label()
+    a.bind(row)
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(F13, at(RDI, 32))
+    a.mov_rm(F12, at(RDI, 24))
+    a.mov_rm(RBP, at(RDI, 80))
+    a.vpxor(0, 15, 15, 15)
+    a.bind(sb)
+    mut pf := 0
+    while pf < size
+        a.prefetch(at(RSI, 1024 + pf), 1)
+        pf += 64
+    if fmt == 0
+        iq3s_prep_xxs(mut a)
+    elif fmt == 1
+        iq3s_prep_s(mut a, ext)
+    else
+        iq1_idx(mut a, fmt)
+        if fmt == 2
+            iq1s_prep_s(mut a)
+        else
+            iq1s_prep_m(mut a)
+    for ib in 0..8
+        if fmt < 2
+            iq3s_block(mut a, fmt, ext, ib)
+        else
+            iq1s_block(mut a, fmt, ib)
+    if fmt >= 2
+        # The 64 added to every weight taken away: `64 * (2s + 1)` times the half blocks' sums.
+        a.vpmovzxbw_r(1, 4, 3)
+        a.vpmaddwd_m(1, 4, 4, at(RBP, 0))
+        a.vpslld_i(1, 4, 4, 6)
+        a.vpsubd(1, 8, 8, 4)
+    iq2s_sum(mut a)
+    if fmt == 3
+        iq1m_d(mut a)
+    else
+        a.vcvtph2ps_rm(6, at(RSI, 0))
+    iq2s_fold(mut a)
+    a.alu_ri("add", RSI, size)
+    a.alu_ri("add", RCX, 256)
+    a.alu_ri("add", F13, 8)
+    if fmt >= 2
+        a.alu_ri("add", RBP, 32)
+    a.alu_ri("sub", F12, 1)
+    a.jcc(CC_NE, sb)
+    a.vmovsd_mr(at(RBX, 0), 15)
+    a.alu_ri("add", RBX, 8)
+    a.alu_ri("sub", F14, 1)
+    a.jcc(CC_NE, row)
+    a.vzeroupper()
+    a.alu_ri("add", RSP, IQ3S_STACK)
+    for r in [F15, F14, F13, F12, RBX, RBP]
+        a.pop(r)
+    a.ret()
+    a.bind(old)
+
+## IQ3_XXS: the blocks' sign words (four 7-bit groups and the scale) to sign bytes at rsp + 128 and the scales to ymm3,
+## `2s + 1` in bytes `2 ib` and `2 ib + 1` of both lanes. r10 the IQ2 table.
+fn iq3s_prep_xxs(mut a Asm)
+    a.vmovdqu_rm(1, 1, at(RSI, 66))
+    a.vpsrld_i(1, 3, 1, 28)
+    a.vextracti128_hi(4, 3)
+    a.vpackusdw(0, 3, 3, 4)
+    iq2s_twice(mut a)
+    iq2s_sevens(mut a, R10)
+    iq2s_parity(mut a, 128)
+
+## IQ3_S: the 64 indices as words at rsp (`qs`, bit `k` of a block's `qh` byte as bit 8 of its index `k`) where they are
+## loaded one by one (`ext`), and the scales to ymm3 as `iq3s_prep_xxs`.
+fn iq3s_prep_s(mut a Asm, ext bool)
+    if ext
+        a.vpbroadcastq_m(1, 5, at(RSI, 66))
+        a.vmovdqu_rm(1, 6, at(F15, codegen.IQ3_TAB_Q256))
+        for h in 0..4
+            a.vpshufb_m(1, 2, 5, at(F15, codegen.IQ3_TAB_SSHUF + 32 * h))
+            a.vpmullw_m(1, 2, 2, at(F15, codegen.IQ3_TAB_QMUL))
+            a.vpand(1, 2, 2, 6)
+            a.vpmovzxbw_m(1, 1, at(RSI, 2 + 16 * h))
+            a.vpor(1, 1, 1, 2)
+            a.vmovdqu_mr(1, at(RSP, 32 * h), 1)
+    a.vpbroadcastd_m(1, 3, at(RSI, 106))
+    a.vpsrlw_i(1, 4, 3, 4)
+    a.vpunpcklbw(1, 3, 3, 4)
+    a.vpand(1, 3, 3, 10)
+    a.vpaddb(1, 3, 3, 3)
+    a.vpor(1, 3, 3, 9)
+    a.vpunpcklbw(1, 3, 3, 3)
+
+## Block `ib` of an IQ3 super-block: its eight sums into ymm8 (the first block starts them).
+fn iq3s_block(mut a Asm, fmt int, ext bool, ib int)
+    tab := if fmt == 0 then codegen.IQ3_TAB_XXS else codegen.IQ3_TAB_S
+    if fmt == 1 and not ext
+        a.vpmovzxbd_m(1, 7, at(RSI, 2 + 8 * ib))
+        a.vpbroadcastb_m(1, 6, at(RSI, 66 + ib))
+        a.vpsllvd_m(1, 6, 6, at(F15, codegen.IQ3_TAB_QH))
+        a.vpand_m(1, 6, 6, at(F15, codegen.IQ3_TAB_QH + 32))
+        a.vpor(1, 7, 7, 6)
+        a.vpcmpeqb(1, 1, 1, 1)
+        a.iq3_vpgatherdd(0, at_index(F15, 7, 4, tab), 1)
+    else
+        for q in 0..2
+            if fmt == 0
+                for k in 0..4
+                    a.movzx8_rm([RDX, R8, R9, RAX][k], at(RSI, 2 + 8 * ib + 4 * q + k))
+            else
+                a.mov_rm(RAX, at(RSP, 16 * ib + 8 * q))
+                a.iq2_movzx16_rr(RDX, RAX)
+                a.iq2s_bextr(R8, RAX, R10)
+                a.iq2s_bextr(R9, RAX, R11)
+                a.shift_ri("shr", RAX, 48)
+            a.vmovss_rm(q, at_index(F15, RDX, 4, tab))
+            a.iq3_vpinsrd_m(q, q, at_index(F15, R8, 4, tab), 1)
+            a.iq3_vpinsrd_m(q, q, at_index(F15, R9, 4, tab), 2)
+            a.iq3_vpinsrd_m(q, q, at_index(F15, RAX, 4, tab), 3)
+        iq2_join(mut a, 0, 1)
+    a.vpbroadcastd_m(1, 2, if fmt == 0 then at(RSP, 128 + 4 * ib) else at(RSI, 74 + 4 * ib))
+    a.vpshufb(1, 2, 2, 11)
+    a.vpand(1, 2, 2, 12)
+    a.vpaddb(1, 2, 2, 13)
+    a.vmovdqu_rm(1, 4, at(RCX, 32 * ib))
+    a.vpsignb(1, 4, 4, 2)
+    a.vpmaddubsw(1, 0, 0, 4)
+    iq3s_scale(mut a, ib)
+
+## The sixteen word sums in ymm0 by block `ib`'s scales, added to ymm8.
+fn iq3s_scale(mut a Asm, ib int)
+    a.vpshufb_m(1, 5, 3, at(F15, codegen.IQ3_TAB_SSHUF + 32 * ib))
+    if ib == 0
+        a.vpmaddwd(1, 8, 0, 5)
+    else
+        a.vpmaddwd(1, 0, 0, 5)
+        a.vpaddd(1, 8, 8, 0)
+
+## The sum of the activations of each half block of the call, 16 words a super-block, at `blk[80]`. ymm9 bytes of 1;
+## rax, rcx and rdx scratch.
+fn iq1s_sums(mut a Asm)
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(RDX, at(RDI, 24))
+    a.mov_rm(RAX, at(RDI, 80))
+    a.vpsrlw_i(1, 7, 9, 8)
+    top := a.label()
+    a.bind(top)
+    for q in 0..2
+        for k in 0..4
+            a.vpmaddubsw_m(1, k, 9, at(RCX, 128 * q + 32 * k))
+            a.vpmaddwd(1, k, k, 7)
+        a.vphaddd(1, 0, 0, 1)
+        a.vphaddd(1, 2, 2, 3)
+        a.vphaddd(1, 4 + q, 0, 2)
+    # Lane 0 the first halves of the eight blocks, lane 1 the second ones; then in turn.
+    a.vpackssdw(1, 4, 4, 5)
+    a.vextracti128_hi(5, 4)
+    a.vpunpcklwd(0, 0, 4, 5)
+    a.vint_rr(0, 1, 105, 1, 4, 5) # vpunpckhwd
+    a.vmovdqu_mr(0, at(RAX, 0), 0)
+    a.vmovdqu_mr(0, at(RAX, 16), 1)
+    a.alu_ri("add", RCX, 256)
+    a.alu_ri("add", RAX, 32)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+
+## IQ1_S's eight `qh` words: each block's `delta + 65 - 1` byte (65 or 63) in both bytes of its word at rsp + 128, and
+## its scale (bits 12 to 14) as `iq3s_prep_xxs`.
+fn iq1s_prep_s(mut a Asm)
+    a.vmovdqu_rm(0, 1, at(RSI, 34))
+    a.vpsllw_i(0, 3, 1, 1)
+    a.vpsraw_i(0, 1, 1, 15)
+    a.vpaddb(0, 1, 1, 1)
+    a.vpaddb_m(0, 1, 1, at(F15, codegen.IQ1_TAB_C65))
+    a.vmovdqu_mr(0, at(RSP, 128), 1)
+    a.vpsrlw_i(0, 3, 3, 13)
+    iq2s_twice(mut a)
+
+## IQ1_M: the 32 groups' bytes 65 or 63 (delta bit `4 l + 3` of a block's `qh` word set) at rsp + 128, and the sixteen half
+## blocks' 3-bit scales to ymm3, `2s + 1` of half `j` in byte `j` of both lanes.
+fn iq1s_prep_m(mut a Asm)
+    a.vbroadcasti128_m(1, at(RSI, 32))
+    a.vpshufb_m(1, 1, 1, at(F15, codegen.IQ1_TAB_DSHUF))
+    a.vmovdqu_rm(1, 2, at(F15, codegen.IQ1_TAB_DMASK))
+    a.vpand(1, 1, 1, 2)
+    a.vpcmpeqb(1, 1, 1, 2)
+    a.vpaddb(1, 1, 1, 1)
+    a.vpaddb_m(1, 1, 1, at(F15, codegen.IQ1_TAB_C65))
+    a.vmovdqu_mr(1, at(RSP, 128), 1)
+    a.vpbroadcastq_m(1, 3, at(RSI, 48))
+    a.vpshufb_m(1, 3, 3, at(F15, codegen.IQ1_TAB_MSHUF))
+    a.vpmullw_m(1, 3, 3, at(F15, codegen.IQ1_TAB_MMUL))
+    a.vpsrlw_i(1, 3, 3, 13)
+    a.vpaddb(1, 3, 3, 3)
+    a.vextracti128_hi(4, 3)
+    a.vpackuswb(0, 3, 3, 4)
+    a.vpor(0, 3, 3, 9)
+    a.vpermq(3, 3, 68)
+
+## Block `ib` of an IQ1 super-block, 64 on every weight: its eight sums into ymm8 (the first block starts them).
+fn iq1s_block(mut a Asm, fmt int, ib int)
+    s := codegen.IQ1_TAB_S
+    a.mov_rm(RAX, at(RSP, 8 * ib))
+    a.iq2_movzx16_rr(RDX, RAX)
+    a.iq2s_bextr(R8, RAX, R10)
+    a.iq2s_bextr(R9, RAX, R11)
+    a.shift_ri("shr", RAX, 48)
+    a.vmovsd_rm(0, at_index(F15, RDX, 8, s))
+    a.iq2s_vmovhpd_rm(0, 0, at_index(F15, R8, 8, s))
+    a.vmovsd_rm(1, at_index(F15, R9, 8, s))
+    a.iq2s_vmovhpd_rm(1, 1, at_index(F15, RAX, 8, s))
+    iq2_join(mut a, 0, 1)
+    if fmt == 2
+        a.vpbroadcastw_m(1, 2, at(RSP, 128 + 2 * ib))
+    else
+        a.vpbroadcastd_m(1, 2, at(RSP, 128 + 4 * ib))
+        a.vpshufb(1, 2, 2, 11)
+    a.vpaddb(1, 0, 0, 2)
+    a.vpmaddubsw_m(1, 0, 0, at(RCX, 32 * ib))
+    iq3s_scale(mut a, ib)

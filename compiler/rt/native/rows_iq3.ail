@@ -127,7 +127,7 @@ fn riq3_mm() bool
 ## The control words of a call: 0 the weights of the first row, 8 the activations (plane `p` at `+ p * blk[48]`), 16 the
 ## rows, 24 `nb`, 32 `sx` (one double a super-block), 40 the doubles out (one a row, in order), 48 the columns
 ## (`256 * nb`), 56 the bytes of a row, 64 the codebook table (`rt.vec_iq3_tab`), 72 the sign and scale table
-## (`rt.vec_iq2_tab`), 88 the sixteen-token kernels' 512-byte tile.
+## (`rt.vec_iq2_tab`), 80 the one-token kernels' scratch (32 bytes a super-block), 88 the sixteen-token kernels' 512-byte tile.
 RIQ3_BLK := 128
 
 ## `ys.rows_iq3_*` and `ys.rows_iq1_*` (lowered by compiler/mir/lower_iq3.ail after `rows_iq3_check`): `span` is
@@ -162,7 +162,7 @@ fn rows_iq3(
     # Past the words: the activations taken out of the lanes or made unsigned (`xsz`), the gathered `sx`, the rows' sums,
     # then the kernels' scratch (`blk[88]`; `riq_t16`, the run kernels and `iqrun_def`).
     xsz := if k > 16 and iqrun_on(false) then iqrun_need(cols) else 16 * cols
-    need := RIQ3_BLK + (if k == 1 then 0 else xsz + 384 * nb + 256 * rows + 2304 + 128 * nb)
+    need := RIQ3_BLK + (if k == 1 then 32 * nb else xsz + 384 * nb + 256 * rows + 2304 + 128 * nb)
     mut blk := rows_scratch(need)
     if blk == 0
         blk = alloc_raw(need, KIND_ATOMIC)
@@ -172,6 +172,7 @@ fn rows_iq3(
     store64(blk + 64, vec_iq3_tab())
     store64(blk + 72, vec_iq2_tab())
     if k == 1
+        store64(blk + 80, blk + RIQ3_BLK)
         riq3_run(fmt, blk, wa, xa, sa, y, rows, if n == cols then 1 else 3)
         store64(yq, load64(yq) + rows)
         return
@@ -217,6 +218,7 @@ fn rows_iq3(
                 for b in 0..nb
                     store64(ss + 8 * (b * g + j), load64(sa + 8 * (b * k + tk)))
             if g == 1
+                store64(blk + 80, xs + cols)
                 riq3_run(fmt, blk, wa, xs, ss, os, rows, 1)
             elif g == 16 and mm
                 riq3_run_mm(fmt, blk, wa, xs, ss, os, rows)
