@@ -89,8 +89,8 @@ pub struct MBuf
     pub sc gpu.Buffer
     pub bi gpu.Buffer
 
-## A part of a matrix in a GGUF K-quant format (std.gpu.53): `fmt` 4 (Q4_K) or 6 (Q6_K), `rows` rows of `cols / 256`
-## blocks as the file stores them, and the bias of its outputs (empty for none).
+## A part of a matrix in a GGUF format (std.gpu.53): `fmt` 4 (Q4_K), 6 (Q6_K) or another of `kquant.row_bytes`, `rows` rows
+## of whole blocks as the file stores them, and the bias of its outputs (empty for none).
 pub struct KPart
     pub fmt int
     pub rows int
@@ -141,7 +141,6 @@ pub fn upload_qmat(dev gpu.Device, cols int, parts List[QPart]) QMat ! gpu.GpuEr
 ## A matrix of `cols` columns made of K-quant `parts` stacked, each in its own format (the q, k and v of a layer of a Q4_K_M
 ## file, whose v may be Q6_K): the float modes only (`planes` 0 or -1), one product job a part (std.gpu.53).
 pub fn upload_kmat(dev gpu.Device, cols int, parts List[KPart]) QMat ! gpu.GpuError
-    assert(cols % 256 == 0, "std.gpu.53: a K-quant row is whole blocks of 256 columns")
     mut bias := List[float]()
     mut rows := 0
     mut has_b := false
@@ -152,11 +151,11 @@ pub fn upload_kmat(dev gpu.Device, cols int, parts List[KPart]) QMat ! gpu.GpuEr
     mut rs := List[int]()
     for p in parts
         assert(
-            p.fmt == 4 or p.fmt == 6,
-            "std.gpu.53: the K-quant formats are 4 (Q4_K) and 6 (Q6_K)",
+            kquant.row_bytes(p.fmt, cols) > 0,
+            "std.gpu.53: a GGUF format and rows of whole blocks",
         )
         assert(
-            p.w.len() == p.rows * cols / 256 * (if p.fmt == 4 then 144 else 210),
+            p.w.len() == p.rows * kquant.row_bytes(p.fmt, cols),
             "std.gpu.53: whole blocks for every row",
         )
         n := fmts.len()
@@ -329,15 +328,13 @@ pub fn upload_qmat_parts_at(
 ## (`Device.map_range`, no copy), adjacent parts of one format that are adjacent in the file one range and one job, the
 ## others one job each. No `bytes` are made.
 pub fn upload_kmat_at(dev gpu.Device, file bytes, cols int, parts List[KSpan]) QMat ! gpu.GpuError
-    assert(cols % 256 == 0, "std.gpu.53: a K-quant row is whole blocks of 256 columns")
     mut rows := 0
     mut fmts := List[int]()
     mut spans := List[Span]()
     mut rs := List[int]()
     for p in parts
-        ok_fmt := p.fmt == 4 or p.fmt == 6
-        assert(ok_fmt, "std.gpu.53: the K-quant formats are 4 (Q4_K) and 6 (Q6_K)")
-        blocks := p.rows * cols / 256 * (if p.fmt == 4 then 144 else 210)
+        blocks := p.rows * kquant.row_bytes(p.fmt, cols)
+        assert(blocks > 0, "std.gpu.53: a GGUF format and rows of whole blocks")
         assert(p.w.len == blocks, "std.gpu.53: whole blocks for every row")
         n := fmts.len()
         if n > 0 and fmts[n - 1] == p.fmt and spans[n - 1].off + spans[n - 1].len == p.w.off
@@ -557,7 +554,9 @@ pub fn open_decoder(
         pa: make_pack(dev, cfg.dim, cfg.group, cfg.planes)?,
         pb: make_pack(dev, cfg.ffn, cfg.group, cfg.planes)?,
         gemv: gemv_pipelines(dev, cfg, k32)?,
-        kqs: if uses_kquant(layers, head) then [kquant.open(dev)?] else [],
+        kqs: if uses_kquant(layers, head) then [
+            kquant.open(dev)?.with_formats(dev, kquant_formats(layers, head))?,
+        ] else [],
         posb: dev.buffer(8)?,
         ahead: ref Ahead(opts: [], preps: []),
         opt: if plain_of(cfg, layers) then [] else [open_opt(dev, cfg, layers, head)?],
@@ -711,20 +710,7 @@ fn Decoder.kjobs(
     mut jobs := List[gpu.Job]()
     mut at := 0
     for k in ks
-        jobs.push(
-            if k.fmt
-                == 4 then self.kqs[0].q4_k_at(k.w, x, false, res, has_res, out, k.rows, m.cols, at) else self.kqs[0].q6_k_at(
-                    k.w,
-                    x,
-                    false,
-                    res,
-                    has_res,
-                    out,
-                    k.rows,
-                    m.cols,
-                    at,
-                ),
-        )
+        jobs.push(self.kqs[0].part_at(k.fmt, k.w, x, false, res, has_res, out, k.rows, m.cols, at))
         at += k.rows
     jobs
 
@@ -908,6 +894,18 @@ fn uses_kquant(layers List[TokenLayer], head QMat) bool
             return true
     false
 
+## The GGUF formats of the model's matrices, each once (std.gpu.53).
+fn kquant_formats(layers List[TokenLayer], head QMat) List[int]
+    mut out := List[int]()
+    mut ms := [head]
+    for l in layers
+        ms.extend([l.qkv, l.o, l.gu, l.down])
+    for m in ms
+        for k in m.kparts
+            if not out.contains(k.fmt)
+                out.push(k.fmt)
+    out
+
 ## The pipelines of the float modes (std.gpu.52): for each product class (index 0 the others, 1 the stacked gate and up, 2 the down
 ## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
 ## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), `attn_sum_h4` (7), `argmax_h` (8), `attn_one_h` (9)
@@ -1038,19 +1036,18 @@ fn Decoder.products(
     mut jobs := List[gpu.Job]()
     mut at := 0
     for k in m.kparts
-        jobs.push(
-            if k.fmt == 4 then self.kqs[0].q4_k_at(
-                k.w,
-                p.xf,
-                half,
-                res,
-                has_res,
-                out,
-                k.rows,
-                m.cols,
-                at,
-            ) else self.kqs[0].q6_k_at(k.w, p.xf, half, res, has_res, out, k.rows, m.cols, at),
-        )
+        jobs.push(self.kqs[0].part_at(
+            k.fmt,
+            k.w,
+            p.xf,
+            half,
+            res,
+            has_res,
+            out,
+            k.rows,
+            m.cols,
+            at,
+        ))
         at += k.rows
     jobs
 
@@ -2104,23 +2101,31 @@ fn Prefiller.kprods(
         for t in 0..ntok
             at = 0
             for k in m.kparts
-                mut j := if k.fmt
-                    == 4 then kq.q4_k_at(k.w, x, false, res, m.has_bias, out, k.rows, m.cols, at) else kq.q6_k_at(
-                        k.w,
-                        x,
-                        false,
-                        res,
-                        m.has_bias,
-                        out,
-                        k.rows,
-                        m.cols,
-                        at,
-                    )
+                mut j := kq.part_at(k.fmt, k.w, x, false, res, m.has_bias, out, k.rows, m.cols, at)
                 j.offs = [0, 4 * cols * (tok0 + t), 0, 4 * m.rows * t]
                 jobs.push(j)
                 at += k.rows
         return jobs
     for k in m.kparts
+        if k.fmt != 4 and k.fmt != 6
+            mut j := self.dec.kqs[0].block_at(
+                k.fmt,
+                k.w,
+                x,
+                false,
+                m.bias,
+                m.has_bias,
+                out,
+                k.rows,
+                m.cols,
+                at,
+                ntok,
+                m.rows,
+            )
+            j.offs = [0, 4 * cols * tok0, 0, 0]
+            jobs.push(j)
+            at += k.rows
+            continue
         jobs.push(quant.gemm_k_job(
             if ct > 0 then self.gemm_cpipe(k.fmt, ct)? else self.gemm_kpipe(k.fmt, bt)?,
             k.w,
@@ -2785,7 +2790,26 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
             # a K-quant head is one part: its rows from `r0` are a whole number of blocks on
             assert(m.kparts.len() == 1, "std.gpu.55: a K-quant head of one part")
             k := m.kparts[0]
-            rbytes := m.cols / 256 * (if k.fmt == 4 then 144 else 210)
+            rbytes := kquant.row_bytes(k.fmt, m.cols)
+            if k.fmt != 4 and k.fmt != 6
+                mut j := d.kqs[0].block_at(
+                    k.fmt,
+                    k.w,
+                    self.h,
+                    false,
+                    m.bias,
+                    m.has_bias,
+                    self.hsb,
+                    rn,
+                    m.cols,
+                    0,
+                    ntok,
+                    rn,
+                )
+                j.offs = [r0 * rbytes, 0, (if m.has_bias then 4 * r0 else 0), 0]
+                jobs.push(j)
+                jobs.push(self.pf.argmax_part(self.hsb, self.cand, rn, r0, sl, ns, ntok))
+                continue
             ct := self.coop_tile(ntok)
             bt := if ct > 0 then ct else gemm_tile(ntok)
             jobs.push(quant.gemm_k_job(
