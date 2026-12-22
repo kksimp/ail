@@ -1785,7 +1785,9 @@ fn main() !
 **std.proc.14** — `start_with` starts a child as `start` does (`std.proc.4`)
 in `cwd` with the environment of `std.proc.13` and the time limit
 `timeout_ms`. Its input goes through `c.stdin` (`std.proc.5`), so options with
-`input` or `data` set trap. *(ADR 1213)*
+`input` or `data` set trap. Options whose `input` or `data` was set to a literal
+earlier in the same block, with nothing between that could change it, are a
+compile-time error. *(ADR 1213)*
 
 ```ail rules=std.proc.14
 use std.proc
