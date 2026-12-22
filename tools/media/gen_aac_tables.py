@@ -1,5 +1,6 @@
 """Prints the tables at the end of std/audio/aac.ail (ADR 1624) from a vo-aacenc checkout (the
-VisualOn AAC encoder, Apache-2.0): python3 tools/media/gen_aac_tables.py VO_AACENC_DIR > tables.txt"""
+VisualOn AAC encoder, Apache-2.0): python3 tools/media/gen_aac_tables.py VO_AACENC_DIR > tables.txt
+Then run `./ail fmt std/audio/aac.ail`, which lays the numbers out (fmt.fill)."""
 import re,sys
 src=open(sys.argv[1]+'/aacenc/src/aac_rom.c').read()
 def arr(name):
