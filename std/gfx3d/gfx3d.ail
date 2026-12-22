@@ -29,11 +29,7 @@ pub fn Vec3.dot(self, o Vec3) float
     self.x * o.x + self.y * o.y + self.z * o.z
 
 pub fn Vec3.cross(self, o Vec3) Vec3
-    v3(
-        self.y * o.z - self.z * o.y,
-        self.z * o.x - self.x * o.z,
-        self.x * o.y - self.y * o.x,
-    )
+    v3(self.y * o.z - self.z * o.y, self.z * o.x - self.x * o.z, self.x * o.y - self.y * o.x)
 
 pub fn Vec3.length(self) float
     self.dot(self).sqrt()
@@ -71,18 +67,48 @@ pub fn perspective(fov float, aspect float, near float, far float) Mat4
     requires aspect > 0.0 and near > 0.0 and far > near
     half := fov * float.PI / 360.0
     f := 1.0 / half.tan()
-    Mat4(
-        m: [f / aspect, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, far / (near - far), -1.0, 0.0, 0.0, near * far / (near - far), 0.0],
-    )
+    Mat4(m: [
+        f / aspect,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        f,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        far / (near - far),
+        -1.0,
+        0.0,
+        0.0,
+        near * far / (near - far),
+        0.0,
+    ])
 
 ## The view matrix of a camera at `eye` looking at `target`.
 pub fn look_at(eye Vec3, target Vec3, up Vec3) Mat4
     z := eye.minus(target).unit()
     x := up.cross(z).unit()
     y := z.cross(x)
-    Mat4(
-        m: [x.x, y.x, z.x, 0.0, x.y, y.y, z.y, 0.0, x.z, y.z, z.z, 0.0, 0.0 - x.dot(eye), 0.0 - y.dot(eye), 0.0 - z.dot(eye), 1.0],
-    )
+    Mat4(m: [
+        x.x,
+        y.x,
+        z.x,
+        0.0,
+        x.y,
+        y.y,
+        z.y,
+        0.0,
+        x.z,
+        y.z,
+        z.z,
+        0.0,
+        0.0 - x.dot(eye),
+        0.0 - y.dot(eye),
+        0.0 - z.dot(eye),
+        1.0,
+    ])
 
 ## A camera is the one matrix from world space to clip space (std.gfx3d.2), so
 ## a program may supply its own.
@@ -118,37 +144,71 @@ pub fn Mesh.triangle_count(self) int
     self.indices.len() / 3
 
 ## One drawing of a mesh in a frame: `mesh` is the handle the renderer gave it.
-## The mesh is scaled, turned `turn` radians about the y axis, then moved to
-## `at`. `color` is `0xRRGGBB`; `glow` adds that fraction of the color whatever
+## The mesh is scaled by `scale` (1 on each axis when `none`), turned `turn`
+## radians about the y axis, then moved to `at`. `color` is `0xRRGGBB`; `glow` adds that fraction of the color whatever
 ## the light does (std.gfx3d.3).
 pub struct Instance
     pub mesh int
     pub at Vec3
     pub color int
-    pub scale Vec3 = Vec3(x: 1.0, y: 1.0, z: 1.0)
+    pub scale Vec3? = none
     pub turn float = 0.0
     pub glow float = 0.0
+
+fn Instance.size(self) Vec3
+    self.scale else v3(1.0, 1.0, 1.0)
 
 ## The model matrix of `i`: scale, then turn, then move.
 pub fn Instance.model(self) Mat4
     c := self.turn.cos()
     s := self.turn.sin()
-    sc := self.scale
-    Mat4(
-        m: [c * sc.x, 0.0, 0.0 - s * sc.x, 0.0, 0.0, sc.y, 0.0, 0.0, s * sc.z, 0.0, c * sc.z, 0.0, self.at.x, self.at.y, self.at.z, 1.0],
-    )
+    sc := self.size()
+    Mat4(m: [
+        c * sc.x,
+        0.0,
+        0.0 - s * sc.x,
+        0.0,
+        0.0,
+        sc.y,
+        0.0,
+        0.0,
+        s * sc.z,
+        0.0,
+        c * sc.z,
+        0.0,
+        self.at.x,
+        self.at.y,
+        self.at.z,
+        1.0,
+    ])
 
 ## The matrix that takes the mesh's normals to world space: the turn after the
 ## inverse of the scale, so that stretched faces are still lit correctly.
 pub fn Instance.normal_matrix(self) Mat4
     c := self.turn.cos()
     s := self.turn.sin()
-    ix := if self.scale.x == 0.0 then 0.0 else 1.0 / self.scale.x
-    iy := if self.scale.y == 0.0 then 0.0 else 1.0 / self.scale.y
-    iz := if self.scale.z == 0.0 then 0.0 else 1.0 / self.scale.z
-    Mat4(
-        m: [c * ix, 0.0, 0.0 - s * ix, 0.0, 0.0, iy, 0.0, 0.0, s * iz, 0.0, c * iz, 0.0, 0.0, 0.0, 0.0, 1.0],
-    )
+    sc := self.size()
+    ix := if sc.x == 0.0 then 0.0 else 1.0 / sc.x
+    iy := if sc.y == 0.0 then 0.0 else 1.0 / sc.y
+    iz := if sc.z == 0.0 then 0.0 else 1.0 / sc.z
+    Mat4(m: [
+        c * ix,
+        0.0,
+        0.0 - s * ix,
+        0.0,
+        0.0,
+        iy,
+        0.0,
+        0.0,
+        s * iz,
+        0.0,
+        c * iz,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ])
 
 ## What one frame shows.
 pub struct Scene
@@ -195,12 +255,54 @@ pub fn box(sx float, sy float, sz float) Mesh
     y := sy / 2.0
     z := sz / 2.0
     mut mesh := empty_mesh()
-    add_quad(mut mesh, v3(0.0 - x, 0.0 - y, z), v3(x, 0.0 - y, z), v3(x, y, z), v3(0.0 - x, y, z), v3(0.0, 0.0, 1.0))
-    add_quad(mut mesh, v3(x, 0.0 - y, 0.0 - z), v3(0.0 - x, 0.0 - y, 0.0 - z), v3(0.0 - x, y, 0.0 - z), v3(x, y, 0.0 - z), v3(0.0, 0.0, -1.0))
-    add_quad(mut mesh, v3(x, 0.0 - y, z), v3(x, 0.0 - y, 0.0 - z), v3(x, y, 0.0 - z), v3(x, y, z), v3(1.0, 0.0, 0.0))
-    add_quad(mut mesh, v3(0.0 - x, 0.0 - y, 0.0 - z), v3(0.0 - x, 0.0 - y, z), v3(0.0 - x, y, z), v3(0.0 - x, y, 0.0 - z), v3(-1.0, 0.0, 0.0))
-    add_quad(mut mesh, v3(0.0 - x, y, z), v3(x, y, z), v3(x, y, 0.0 - z), v3(0.0 - x, y, 0.0 - z), v3(0.0, 1.0, 0.0))
-    add_quad(mut mesh, v3(0.0 - x, 0.0 - y, 0.0 - z), v3(x, 0.0 - y, 0.0 - z), v3(x, 0.0 - y, z), v3(0.0 - x, 0.0 - y, z), v3(0.0, -1.0, 0.0))
+    add_quad(
+        mut mesh,
+        v3(0.0 - x, 0.0 - y, z),
+        v3(x, 0.0 - y, z),
+        v3(x, y, z),
+        v3(0.0 - x, y, z),
+        v3(0.0, 0.0, 1.0),
+    )
+    add_quad(
+        mut mesh,
+        v3(x, 0.0 - y, 0.0 - z),
+        v3(0.0 - x, 0.0 - y, 0.0 - z),
+        v3(0.0 - x, y, 0.0 - z),
+        v3(x, y, 0.0 - z),
+        v3(0.0, 0.0, -1.0),
+    )
+    add_quad(
+        mut mesh,
+        v3(x, 0.0 - y, z),
+        v3(x, 0.0 - y, 0.0 - z),
+        v3(x, y, 0.0 - z),
+        v3(x, y, z),
+        v3(1.0, 0.0, 0.0),
+    )
+    add_quad(
+        mut mesh,
+        v3(0.0 - x, 0.0 - y, 0.0 - z),
+        v3(0.0 - x, 0.0 - y, z),
+        v3(0.0 - x, y, z),
+        v3(0.0 - x, y, 0.0 - z),
+        v3(-1.0, 0.0, 0.0),
+    )
+    add_quad(
+        mut mesh,
+        v3(0.0 - x, y, z),
+        v3(x, y, z),
+        v3(x, y, 0.0 - z),
+        v3(0.0 - x, y, 0.0 - z),
+        v3(0.0, 1.0, 0.0),
+    )
+    add_quad(
+        mut mesh,
+        v3(0.0 - x, 0.0 - y, 0.0 - z),
+        v3(x, 0.0 - y, 0.0 - z),
+        v3(x, 0.0 - y, z),
+        v3(0.0 - x, 0.0 - y, z),
+        v3(0.0, -1.0, 0.0),
+    )
     mesh
 
 ## Twice the signed area of the triangle `a b c` of the points of `xz`.
@@ -218,9 +320,12 @@ fn same_point(xz List[float], a int, b int) bool
 fn inside_ear(xz List[float], a int, b int, c int, p int, way float) bool
     if same_point(xz, p, a) or same_point(xz, p, b) or same_point(xz, p, c)
         return false
-    way * turn_of(xz, a, b, p) >= 0.0
-        and way * turn_of(xz, b, c, p) >= 0.0
-        and way * turn_of(xz, c, a, p) >= 0.0
+    way * turn_of(
+        xz,
+        a,
+        b,
+        p,
+    ) >= 0.0 and way * turn_of(xz, b, c, p) >= 0.0 and way * turn_of(xz, c, a, p) >= 0.0
 
 ## Twice the signed area of the outline `xz` (x, z per point).
 fn outline_area(xz List[float]) float
@@ -292,5 +397,12 @@ pub fn extrude(xz List[float], height float) Mesh
         bx := xz[j * 2]
         bz := xz[j * 2 + 1]
         out := v3(way * (bz - az), 0.0, way * (ax - bx)).unit()
-        add_quad(mut mesh, v3(ax, 0.0, az), v3(bx, 0.0, bz), v3(bx, height, bz), v3(ax, height, az), out)
+        add_quad(
+            mut mesh,
+            v3(ax, 0.0, az),
+            v3(bx, 0.0, bz),
+            v3(bx, height, bz),
+            v3(ax, height, az),
+            out,
+        )
     mesh

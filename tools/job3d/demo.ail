@@ -8,7 +8,7 @@ use std.gfx3d
 use std.gfx3d.render
 use std.gfx3d.viewport
 
-struct Map
+struct World
     view viewport.Viewport
     renderer render.Renderer
     region int
@@ -28,7 +28,7 @@ fn hexagon() List[float]
         xz.push(0.55 * t.sin())
     xz
 
-fn Map.scene(self) gfx3d.Scene
+fn World.scene(self) gfx3d.Scene
     mut items := List[gfx3d.Instance]()
     for n in 0..63
         col := n % 9
@@ -36,20 +36,18 @@ fn Map.scene(self) gfx3d.Scene
         shift := if row % 2 == 0 then 0.0 else 0.5
         lift := 1.0 + 0.6 * (self.spin * 2.0 + n.to_float()).sin()
         tint := if n == self.chosen then 0xf2b134 else 0x2f6fb0
-        items.push(
-            gfx3d.Instance(
-                mesh: self.region,
-                at: gfx3d.v3(col.to_float() + shift - 4.5, 0.0, row.to_float() * 0.9 - 3.0),
-                color: tint,
-                scale: gfx3d.v3(1.0, lift, 1.0),
-            ),
-        )
+        items.push(gfx3d.Instance(
+            mesh: self.region,
+            at: gfx3d.v3(col.to_float() + shift - 4.5, 0.0, row.to_float() * 0.9 - 3.0),
+            color: tint,
+            scale: gfx3d.v3(1.0, lift, 1.0),
+        ))
     eye := gfx3d.v3(self.x, 6.0 * self.far, self.z + 6.0 * self.far)
     target := gfx3d.v3(self.x, 0.0, self.z)
     cam := gfx3d.camera(eye, target, 50.0, self.view.w.to_float() / self.view.h.to_float())
     gfx3d.scene(cam, items, 0x0a1420)
 
-impl app.App for Map
+impl app.App for World
     fn update(mut self, ev app.Event)
         if dt := self.view.tick(ev)
             self.spin += dt
@@ -62,7 +60,13 @@ impl app.App for Map
             s := self.scene()
             self.view.show(mut self.renderer, s)
         elif ev.kind == app.EventKind.Click
-            self.chosen = self.renderer.pick(self.scene(), ev.x, ev.y, self.view.w, self.view.h) else -1
+            self.chosen = self.renderer.pick(
+                self.scene(),
+                ev.x,
+                ev.y,
+                self.view.w,
+                self.view.h,
+            ) else -1
         elif ev.kind == app.EventKind.Scroll
             self.far = if ev.dy > 0.0 then self.far * 1.05 else self.far / 1.05
         elif ev.kind == app.EventKind.Key
@@ -98,7 +102,7 @@ impl app.App for Map
 fn main() ! app.AppError
     mut r := render.open()
     hex := r.add_mesh(gfx3d.extrude(hexagon(), 0.3))
-    mut m := Map(
+    mut m := World(
         view: viewport.new("map", 1100, 700),
         renderer: r,
         region: hex,

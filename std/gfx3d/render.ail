@@ -59,7 +59,9 @@ pub fn Renderer.add_mesh(mut self, mesh gfx3d.Mesh) int
 
 ## Draws `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
 pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! RenderError
-    requires w > 0 and h > 0
+    # Not a `requires`: the native backend can't report one on a function taking a pointer.
+    if w <= 0 or h <= 0
+        return RenderError(why: "a picture needs a positive size")
     if gpu := self.gpu
         mut device := gpu
         device.draw(self.meshes, scene, w, h, dst) else err
@@ -86,7 +88,13 @@ pub fn Renderer.shared(mut self, w int, h int) metal.Shared?
     made
 
 ## Draws `scene` into `target`, with no copy through the program.
-pub fn Renderer.render_shared(mut self, scene gfx3d.Scene, w int, h int, target metal.Shared) ! RenderError
+pub fn Renderer.render_shared(
+    mut self,
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    target metal.Shared,
+) ! RenderError
     mut device := self.gpu else return RenderError(why: "std.gfx3d.9: there is no GPU")
     device.draw_shared(self.meshes, scene, w, h, target) else err
         return RenderError(why: err.why)

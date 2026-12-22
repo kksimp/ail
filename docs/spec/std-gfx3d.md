@@ -19,7 +19,7 @@ its own; `camera(eye, target, fov, aspect)` is the usual perspective camera
 with y up. *(ADR 1692)*
 
 **std.gfx3d.3** — An `Instance` draws the mesh with handle `mesh`: scaled by
-`scale`, turned `turn` radians about y, then moved to `at`, in color `color`
+`scale` (1 on each axis when `none`), turned `turn` radians about y, then moved to `at`, in color `color`
 (`0xRRGGBB`). `glow` adds that fraction of the color whatever the light does.
 A handle that names no mesh draws nothing. `model()` and `normal_matrix()` are
 its matrices. *(ADR 1692)*
