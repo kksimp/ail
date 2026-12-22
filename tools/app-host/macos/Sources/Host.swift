@@ -70,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let path = ProcessInfo.processInfo.environment["AIL_APP_ICON"], let img = NSImage(contentsOfFile: path) {
             NSApp.applicationIconImage = img
         }
+        Notify.begin()
         NSApp.activate(ignoringOtherApps: true)
         // The program's first view must not wait for a window: on some systems (macOS 27) the
         // SwiftUI scene opens none, and the reader would never start. Read now, and open a window

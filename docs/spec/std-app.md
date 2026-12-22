@@ -375,7 +375,7 @@ as before, so games keep key repeat and see no input method. `outline` prints
 **std.app.45** — An app posts a system notification by sending the line
 `{"v":1,"t":"notify","title":T,"body":B}` through `lines()` (std.app.21);
 `app.notify(title, body)` is that line. The host shows it the platform's way,
-even while another app is in front: `UNUserNotificationCenter` on macOS (only
+while another app is in front and while the app itself is: `UNUserNotificationCenter` on macOS (only
 when the host runs from its `.app` bundle; otherwise it beeps), `notify-send`
 on Linux, a tray balloon on Windows. `{"v":1,"t":"notify_ask"}`
 (`app.notify_ask()`) asks the system for permission to notify; a host whose
