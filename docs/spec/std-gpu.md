@@ -1063,9 +1063,9 @@ place modulo `ch`; then `bias` adds `b[h]` and `res` adds `res` at the output's 
 `pw = heads`, `om = 1`, `oa = 0`, and a transposed conv by `s` with kernel `2 s` is one job of `s * oc` heads (phase `r`,
 channel `o` at head `r * oc + o`) over keys of two input rows with `pw = oc`, `om = s`, `oa = -s / 2`. Every element read
 must lie inside `x` (pad with zero rows; the snake of 0 is 0). Threadgroups of 256 threads make tiles of 128 keys by 128
-heads (8 x 8 f32 sums a thread, 8 numbers a step), and convs of at most 16 heads tiles of 256 keys by 16 heads;
-on Metal every conv takes 64 x 64 tiles (4 x 4 a thread), and `AIL_GPU_CONV_TILE=64` or `128` picks the tiles on any
-device. Sums are fused multiply-adds in the order of the `k` numbers, the same in every tile; no bit promise against the CPU. It runs on Metal, and where
+heads (8 x 8 f32 sums a thread, 8 numbers a step), on Metal of 64 keys by 128 heads (4 x 8) with the sums' loops unrolled
+in full, and convs of at most 16 heads tiles of 256 keys by 16 heads; `AIL_GPU_CONV_TILE=64` takes 64 x 64 tiles (4 x 4
+a thread) for every conv and `128` the 128 x 128 ones on Metal too. Sums are fused multiply-adds in the order of the `k` numbers, the same in every tile; no bit promise against the CPU. It runs on Metal, and where
 `dev.msl()` on Vulkan and CUDA through `std.gpu.msl`. `tools/gpu/test_convwin.sh` runs the kernel as C++ against convs in
 double; tests/cases/std_gpu_conv.ail checks its translation on every host and, where a device runs it, plain, strided,
 dilated and transposed convs within `1e-3` of convs computed in AIL. *(ADR pending)*

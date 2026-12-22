@@ -9,10 +9,11 @@
 ## rows, with `pw = oc`, `om = s` and `oa = -s / 2`. A plain conv has `pw = heads`, `om = 1`, `oa = 0`.
 ##
 ## A threadgroup of 256 threads makes a tile of 128 keys by 128 heads (8 x 8 sums a thread), 8 numbers a step through
-## threadgroup memory; a conv of at most 16 heads uses tiles of 256 keys by 16 heads (16 x 1 a thread). Sums are f32 fused
-## multiply-adds in the order of the numbers. On Metal every conv takes the first kernel's 64 x 64 tiles (4 x 4 a thread, 16
-## numbers a step): 128 x 128 is 10 times slower on an M2. `AIL_GPU_CONV_TILE=64` or `128` picks the tiles on any device.
-## The MSL runs on Metal, and on Vulkan and CUDA through `std.gpu.msl`.
+## threadgroup memory, and on Metal a tile of 64 keys by 128 heads (4 x 8), the sums' loops unrolled in full; a conv of
+## at most 16 heads uses tiles of 256 keys by 16 heads (16 x 1 a thread). Sums are f32 fused multiply-adds in the order
+## of the numbers. `AIL_GPU_CONV_TILE=64` takes the first kernel's 64 x 64 tiles (4 x 4 a thread, 16 numbers a step) for
+## every conv instead, and `128` the 128 x 128 ones on Metal too. The MSL runs on Metal, and on Vulkan and CUDA through
+## `std.gpu.msl`.
 ##
 ##     dev := gpu.open()?
 ##     cv := conv.open(dev)?
@@ -51,14 +52,19 @@ pub struct Shape
 ## Compiles the kernels for `dev` (std.gpu.67).
 pub fn open(dev gpu.Device) Conv ! gpu.GpuError
     tile := env.get("AIL_GPU_CONV_TILE") else ""
-    if tile == "64" or (tile != "128" and dev.msl() and not dev.spirv())
+    metal := dev.msl() and not dev.spirv()
+    if tile == "64"
         p := dev.pipeline(
             "#define CV_TM 64\n#define CV_TN 64\n#define CV_TK 16\n{CONV_MSL}",
             "conv_win_f32",
         )?
         return Conv(wide: p, narrow: p, tm: 64, tn: 64)
+    # Metal leaves a thread's 8 x 8 loops as loops, its sums indexed in memory: 10 times slower
+    unroll := if metal then "#define CV_UNROLL _Pragma(\"clang loop unroll(full)\")\n" else ""
+    tm := if metal and tile != "128" then 64 else 128
     narrow := dev.pipeline("#define CV_TM 256\n#define CV_TN 16\n{CONV_MSL}", "conv_win_f32")?
-    Conv(wide: dev.pipeline(CONV_MSL, "conv_win_f32")?, narrow: narrow, tm: 128, tn: 128)
+    wide := dev.pipeline("{unroll}#define CV_TM {tm}\n{CONV_MSL}", "conv_win_f32")?
+    Conv(wide: wide, narrow: narrow, tm: tm, tn: 128)
 
 ## The job of one product (std.gpu.67): weights `w` (`heads * k` f32), activations `x`, bias `b` (`heads`), snake
 ## parameters `sa` and `sib` (`ch` each; `exp(alpha)` and `1 / (exp(beta) + 1e-9)`), residual `res` (read at the output's
