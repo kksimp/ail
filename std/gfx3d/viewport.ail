@@ -1,0 +1,128 @@
+## std.gfx3d.viewport (spec std.gfx3d.9; ADR 1689): a 3D view inside a
+## `std.app` window. The view is a canvas with the rendered frame under its
+## drawing ops, so panels and controls are ordinary `std.app` nodes, labels are
+## canvas ops over the 3D picture, and the mouse, wheel and keys arrive as the
+## canvas's events.
+##
+##     fn update(mut self, ev app.Event)
+##         if dt := view.tick(ev)          # a frame is due
+##             angle += dt
+##             view.show(mut renderer, scene())
+##     fn view(self) app.Node
+##         view.node(labels())
+##     fn lines(mut self) List[str]
+##         view.lines()
+
+use std.app
+use std.gfx.host
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+
+## How many shared surfaces a view draws into in turn, so that the window never
+## shows one that is being drawn.
+SURFACES := 3
+
+pub struct Viewport
+    pub id str
+    pub w int
+    pub h int
+    ## The GPU surfaces (the main path), empty where frames are copied.
+    targets List[metal.Shared]
+    next int
+    surface host.Surface?
+    out List[str]
+    ## What the `vsync` of the frame last presented reports.
+    shown str
+    waiting bool
+    started bool
+    unlinked bool
+    ## Why the last frame could not be shown, or "".
+    pub failed str
+
+## A view `w` by `h` pixels on the canvas `id`.
+pub fn new(id str, w int, h int) Viewport
+    requires w > 0 and h > 0
+    Viewport(
+        id: id,
+        w: w,
+        h: h,
+        targets: [],
+        next: 0,
+        surface: none,
+        out: [],
+        shown: "",
+        waiting: false,
+        started: false,
+        unlinked: false,
+        failed: "",
+    )
+
+## The canvas to put in the app's tree, with `ops` drawn over the 3D picture.
+pub fn Viewport.node(self, ops List[app.Op]) app.Node
+    app.canvas(self.id, self.w.to_float(), self.h.to_float(), ops)
+
+## The seconds since the last frame when `ev` asks this view for its next one
+## (0 for the first, at most 0.1); `none` for every other event.
+pub fn Viewport.tick(mut self, ev app.Event) float?
+    if ev.kind == app.EventKind.Start
+        self.started = true
+        return 0.0
+    if ev.kind != app.EventKind.Vsync or ev.id != self.id or not self.waiting
+        return none
+    # A redraw for another reason reports a frame already answered.
+    if ev.text != self.shown
+        return none
+    if not self.unlinked
+        if s := self.surface
+            host.drop_file(s)
+            self.unlinked = true
+    self.waiting = false
+    if ev.dx > 0.1 then 0.1 else ev.dx
+
+## Whether frames go from the GPU to the window with no copy. `AIL_3D_PRESENT=copy`
+## turns that off, to compare the two.
+fn shares() bool
+    (env.get("AIL_3D_PRESENT") else "") != "copy"
+
+## Renders `scene` and presents it.
+pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
+    if not self.started
+        return
+    if self.targets.len() == 0 and self.surface == none and shares()
+        for _ in 0..SURFACES
+            made := renderer.shared(self.w, self.h) else break
+            self.targets.push(made)
+    if self.targets.len() > 0
+        target := self.targets[self.next]
+        renderer.render_shared(scene, self.w, self.h, target) else err
+            self.failed = err.why
+            return
+        self.out.push("\{\"v\":1,\"t\":\"gpu\",\"id\":{Json.Str(self.id).to_text()},\"surface\":{target.id}}")
+        self.shown = "{target.id}"
+        self.next = (self.next + 1) % self.targets.len()
+        self.waiting = true
+        return
+    if self.surface == none
+        made := host.make_surface(self.w, self.h) else err
+            self.failed = "{err}"
+            return
+        self.surface = made
+        self.out.push(host.surface_line(made, self.id))
+    mut s := self.surface else return
+    unsafe
+        dst := s.base.offset(s.back * s.stride * s.h)
+        renderer.render_to(scene, s.w, s.h, dst) else err
+            self.failed = err.why
+            return
+    self.out.push(host.present_line(s.back, self.id))
+    self.shown = "{s.back}"
+    self.waiting = true
+    s.back = 1 - s.back
+    self.surface = s
+
+## The protocol lines to send (`std.app.21`).
+pub fn Viewport.lines(mut self) List[str]
+    sent := self.out
+    self.out = []
+    sent

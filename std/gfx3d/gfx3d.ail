@@ -1,0 +1,296 @@
+## std.gfx3d (spec std.gfx3d.1-6; ADR 1689): 3D scenes as plain values. A
+## program builds `Mesh`es once, hands them to a renderer
+## (`std.gfx3d.render`), and describes each frame as a `Scene`: a camera, a
+## light and a list of `Instance`s that name a mesh by its handle and give it a
+## place, a size and a color. Nothing here touches the GPU or a window.
+##
+## Coordinates are right-handed with y up. Clip space has depth 0 (near) to 1
+## (far), as Metal and Vulkan do. Matrices are column-major.
+
+## A point or direction in 3D.
+pub struct Vec3
+    pub x float
+    pub y float
+    pub z float
+
+pub fn v3(x float, y float, z float) Vec3
+    Vec3(x: x, y: y, z: z)
+
+pub fn Vec3.plus(self, o Vec3) Vec3
+    v3(self.x + o.x, self.y + o.y, self.z + o.z)
+
+pub fn Vec3.minus(self, o Vec3) Vec3
+    v3(self.x - o.x, self.y - o.y, self.z - o.z)
+
+pub fn Vec3.times(self, k float) Vec3
+    v3(self.x * k, self.y * k, self.z * k)
+
+pub fn Vec3.dot(self, o Vec3) float
+    self.x * o.x + self.y * o.y + self.z * o.z
+
+pub fn Vec3.cross(self, o Vec3) Vec3
+    v3(
+        self.y * o.z - self.z * o.y,
+        self.z * o.x - self.x * o.z,
+        self.x * o.y - self.y * o.x,
+    )
+
+pub fn Vec3.length(self) float
+    self.dot(self).sqrt()
+
+## The unit vector in this direction; the zero vector stays zero.
+pub fn Vec3.unit(self) Vec3
+    n := self.length()
+    if n == 0.0
+        return v3(0.0, 0.0, 0.0)
+    v3(self.x / n, self.y / n, self.z / n)
+
+## A 4 by 4 matrix, 16 numbers column by column (std.gfx3d.2).
+pub struct Mat4
+    pub m List[float]
+
+pub fn identity() Mat4
+    Mat4(m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+
+## `self` after `o`: the matrix that applies `o` first, then `self`.
+pub fn Mat4.mul(self, o Mat4) Mat4
+    mut out := [0.0 for _ in 0..16]
+    for c in 0..4
+        for r in 0..4
+            mut sum := 0.0
+            for k in 0..4
+                sum = sum + self.m[k * 4 + r] * o.m[c * 4 + k]
+            out[c * 4 + r] = sum
+    Mat4(m: out)
+
+## A perspective camera's projection: `fov` is the vertical field of view in
+## degrees, `aspect` width over height, `near` and `far` the distances that
+## map to depth 0 and 1.
+pub fn perspective(fov float, aspect float, near float, far float) Mat4
+    requires fov > 0.0 and fov < 180.0
+    requires aspect > 0.0 and near > 0.0 and far > near
+    half := fov * float.PI / 360.0
+    f := 1.0 / half.tan()
+    Mat4(
+        m: [f / aspect, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, far / (near - far), -1.0, 0.0, 0.0, near * far / (near - far), 0.0],
+    )
+
+## The view matrix of a camera at `eye` looking at `target`.
+pub fn look_at(eye Vec3, target Vec3, up Vec3) Mat4
+    z := eye.minus(target).unit()
+    x := up.cross(z).unit()
+    y := z.cross(x)
+    Mat4(
+        m: [x.x, y.x, z.x, 0.0, x.y, y.y, z.y, 0.0, x.z, y.z, z.z, 0.0, 0.0 - x.dot(eye), 0.0 - y.dot(eye), 0.0 - z.dot(eye), 1.0],
+    )
+
+## A camera is the one matrix from world space to clip space (std.gfx3d.2), so
+## a program may supply its own.
+pub struct Camera
+    pub view_proj Mat4
+
+## A perspective camera at `eye` looking at `target` with y up.
+pub fn camera(eye Vec3, target Vec3, fov float, aspect float) Camera
+    view := look_at(eye, target, v3(0.0, 1.0, 0.0))
+    Camera(view_proj: perspective(fov, aspect, 0.1, 1000.0).mul(view))
+
+## One light everywhere (`ambient`) and one from a direction (`diffuse`);
+## `dir` is the way the light travels (std.gfx3d.4).
+pub struct Light
+    pub dir Vec3
+    pub ambient float
+    pub diffuse float
+
+pub fn default_light() Light
+    Light(dir: v3(-0.4, -0.8, -0.45).unit(), ambient: 0.35, diffuse: 0.65)
+
+## A triangle mesh (std.gfx3d.1): `positions` and `normals` hold x, y, z per
+## vertex, `indices` three vertex numbers per triangle.
+pub struct Mesh
+    pub positions List[float]
+    pub normals List[float]
+    pub indices List[int]
+
+pub fn Mesh.vertex_count(self) int
+    self.positions.len() / 3
+
+pub fn Mesh.triangle_count(self) int
+    self.indices.len() / 3
+
+## One drawing of a mesh in a frame: `mesh` is the handle the renderer gave it.
+## The mesh is scaled, turned `turn` radians about the y axis, then moved to
+## `at`. `color` is `0xRRGGBB`; `glow` adds that fraction of the color whatever
+## the light does (std.gfx3d.3).
+pub struct Instance
+    pub mesh int
+    pub at Vec3
+    pub color int
+    pub scale Vec3 = Vec3(x: 1.0, y: 1.0, z: 1.0)
+    pub turn float = 0.0
+    pub glow float = 0.0
+
+## The model matrix of `i`: scale, then turn, then move.
+pub fn Instance.model(self) Mat4
+    c := self.turn.cos()
+    s := self.turn.sin()
+    sc := self.scale
+    Mat4(
+        m: [c * sc.x, 0.0, 0.0 - s * sc.x, 0.0, 0.0, sc.y, 0.0, 0.0, s * sc.z, 0.0, c * sc.z, 0.0, self.at.x, self.at.y, self.at.z, 1.0],
+    )
+
+## The matrix that takes the mesh's normals to world space: the turn after the
+## inverse of the scale, so that stretched faces are still lit correctly.
+pub fn Instance.normal_matrix(self) Mat4
+    c := self.turn.cos()
+    s := self.turn.sin()
+    ix := if self.scale.x == 0.0 then 0.0 else 1.0 / self.scale.x
+    iy := if self.scale.y == 0.0 then 0.0 else 1.0 / self.scale.y
+    iz := if self.scale.z == 0.0 then 0.0 else 1.0 / self.scale.z
+    Mat4(
+        m: [c * ix, 0.0, 0.0 - s * ix, 0.0, 0.0, iy, 0.0, 0.0, s * iz, 0.0, c * iz, 0.0, 0.0, 0.0, 0.0, 1.0],
+    )
+
+## What one frame shows.
+pub struct Scene
+    pub camera Camera
+    pub items List[Instance]
+    pub light Light
+    pub background int
+
+pub fn scene(cam Camera, items List[Instance], background int) Scene
+    Scene(camera: cam, items: items, light: default_light(), background: background)
+
+# ---- Mesh builders (std.gfx3d.5) ----
+
+fn add_vertex(mut mesh Mesh, p Vec3, n Vec3) int
+    at := mesh.positions.len() / 3
+    mesh.positions.push(p.x)
+    mesh.positions.push(p.y)
+    mesh.positions.push(p.z)
+    mesh.normals.push(n.x)
+    mesh.normals.push(n.y)
+    mesh.normals.push(n.z)
+    at
+
+fn add_triangle(mut mesh Mesh, a int, b int, c int)
+    mesh.indices.push(a)
+    mesh.indices.push(b)
+    mesh.indices.push(c)
+
+## A four-cornered flat face, corners in order around it.
+fn add_quad(mut mesh Mesh, a Vec3, b Vec3, c Vec3, d Vec3, n Vec3)
+    i := add_vertex(mut mesh, a, n)
+    j := add_vertex(mut mesh, b, n)
+    k := add_vertex(mut mesh, c, n)
+    l := add_vertex(mut mesh, d, n)
+    add_triangle(mut mesh, i, j, k)
+    add_triangle(mut mesh, i, k, l)
+
+pub fn empty_mesh() Mesh
+    Mesh(positions: [], normals: [], indices: [])
+
+## A box `sx` by `sy` by `sz` centred on the origin.
+pub fn box(sx float, sy float, sz float) Mesh
+    x := sx / 2.0
+    y := sy / 2.0
+    z := sz / 2.0
+    mut mesh := empty_mesh()
+    add_quad(mut mesh, v3(0.0 - x, 0.0 - y, z), v3(x, 0.0 - y, z), v3(x, y, z), v3(0.0 - x, y, z), v3(0.0, 0.0, 1.0))
+    add_quad(mut mesh, v3(x, 0.0 - y, 0.0 - z), v3(0.0 - x, 0.0 - y, 0.0 - z), v3(0.0 - x, y, 0.0 - z), v3(x, y, 0.0 - z), v3(0.0, 0.0, -1.0))
+    add_quad(mut mesh, v3(x, 0.0 - y, z), v3(x, 0.0 - y, 0.0 - z), v3(x, y, 0.0 - z), v3(x, y, z), v3(1.0, 0.0, 0.0))
+    add_quad(mut mesh, v3(0.0 - x, 0.0 - y, 0.0 - z), v3(0.0 - x, 0.0 - y, z), v3(0.0 - x, y, z), v3(0.0 - x, y, 0.0 - z), v3(-1.0, 0.0, 0.0))
+    add_quad(mut mesh, v3(0.0 - x, y, z), v3(x, y, z), v3(x, y, 0.0 - z), v3(0.0 - x, y, 0.0 - z), v3(0.0, 1.0, 0.0))
+    add_quad(mut mesh, v3(0.0 - x, 0.0 - y, 0.0 - z), v3(x, 0.0 - y, 0.0 - z), v3(x, 0.0 - y, z), v3(0.0 - x, 0.0 - y, z), v3(0.0, -1.0, 0.0))
+    mesh
+
+## Twice the signed area of the triangle `a b c` of the points of `xz`.
+fn turn_of(xz List[float], a int, b int, c int) float
+    ux := xz[b * 2] - xz[a * 2]
+    uz := xz[b * 2 + 1] - xz[a * 2 + 1]
+    wx := xz[c * 2] - xz[a * 2]
+    wz := xz[c * 2 + 1] - xz[a * 2 + 1]
+    ux * wz - uz * wx
+
+fn same_point(xz List[float], a int, b int) bool
+    xz[a * 2] == xz[b * 2] and xz[a * 2 + 1] == xz[b * 2 + 1]
+
+## True when `p` lies in the triangle `a b c`, whose turn has the sign `way`.
+fn inside_ear(xz List[float], a int, b int, c int, p int, way float) bool
+    if same_point(xz, p, a) or same_point(xz, p, b) or same_point(xz, p, c)
+        return false
+    way * turn_of(xz, a, b, p) >= 0.0
+        and way * turn_of(xz, b, c, p) >= 0.0
+        and way * turn_of(xz, c, a, p) >= 0.0
+
+## Twice the signed area of the outline `xz` (x, z per point).
+fn outline_area(xz List[float]) float
+    n := xz.len() / 2
+    mut sum := 0.0
+    for i in 0..n
+        j := (i + 1) % n
+        sum = sum + xz[i * 2] * xz[j * 2 + 1] - xz[j * 2] * xz[i * 2 + 1]
+    sum
+
+## The triangles of a simple polygon (no holes, concave allowed) by ear
+## clipping: three point numbers per triangle (std.gfx3d.5).
+pub fn triangulate(xz List[float]) List[int]
+    n := xz.len() / 2
+    mut out := List[int]()
+    if n < 3
+        return out
+    way := if outline_area(xz) < 0.0 then -1.0 else 1.0
+    mut left := [i for i in 0..n]
+    while left.len() > 3
+        m := left.len()
+        mut found := -1
+        for i in 0..m
+            a := left[(i + m - 1) % m]
+            b := left[i]
+            c := left[(i + 1) % m]
+            if way * turn_of(xz, a, b, c) <= 0.0
+                continue
+            mut blocked := false
+            for p in left
+                if p != a and p != b and p != c and inside_ear(xz, a, b, c, p, way)
+                    blocked = true
+                    break
+            if not blocked
+                found = i
+                break
+        if found < 0
+            # Only straight or crossing edges are left: drop a point and go on.
+            _ := left.remove_at(0)
+            continue
+        out.push(left[(found + m - 1) % m])
+        out.push(left[found])
+        out.push(left[(found + 1) % m])
+        _ := left.remove_at(found)
+    out.push(left[0])
+    out.push(left[1])
+    out.push(left[2])
+    out
+
+## The solid made by raising the outline `xz` (x, z per point, no holes) from
+## height 0 to `height`: a top, a bottom and one side per edge (std.gfx3d.5).
+pub fn extrude(xz List[float], height float) Mesh
+    requires xz.len() >= 6 and xz.len() % 2 == 0
+    n := xz.len() / 2
+    mut mesh := empty_mesh()
+    tris := triangulate(xz)
+    for i in 0..n
+        _ := add_vertex(mut mesh, v3(xz[i * 2], height, xz[i * 2 + 1]), v3(0.0, 1.0, 0.0))
+    for i in 0..n
+        _ := add_vertex(mut mesh, v3(xz[i * 2], 0.0, xz[i * 2 + 1]), v3(0.0, -1.0, 0.0))
+    for t in 0..tris.len() / 3
+        add_triangle(mut mesh, tris[t * 3], tris[t * 3 + 1], tris[t * 3 + 2])
+        add_triangle(mut mesh, n + tris[t * 3], n + tris[t * 3 + 2], n + tris[t * 3 + 1])
+    way := if outline_area(xz) < 0.0 then -1.0 else 1.0
+    for i in 0..n
+        j := (i + 1) % n
+        ax := xz[i * 2]
+        az := xz[i * 2 + 1]
+        bx := xz[j * 2]
+        bz := xz[j * 2 + 1]
+        out := v3(way * (bz - az), 0.0, way * (ax - bx)).unit()
+        add_quad(mut mesh, v3(ax, 0.0, az), v3(bx, 0.0, bz), v3(bx, height, bz), v3(ax, height, az), out)
+    mesh

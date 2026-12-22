@@ -1,0 +1,434 @@
+## std.gfx3d.metal (spec std.gfx3d.8; ADR 1689): a `Scene` drawn by the Mac's
+## GPU with a Metal render pipeline, a depth buffer and 4 samples a pixel. Like
+## std.gpu it is written in AIL over the Objective-C runtime; each call passes
+## at most four arguments after the receiver and selector. The frame is drawn
+## off screen and read back, so the same code serves a window and a test.
+
+use std.gfx3d
+use std.mem
+
+extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(r int, s int, a int, b int, c int, d int) int
+extern c "/usr/lib/libobjc.A.dylib" fn objc_getClass(name *u8) int
+extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
+extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPush() int
+extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPop(pool int)
+extern c "/System/Library/Frameworks/Metal.framework/Metal" fn MTLCreateSystemDefaultDevice() int
+extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceCreate(props int) int
+extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceGetID(surface int) i32
+
+## Why the GPU could not draw.
+pub error struct MetalError "{self.why}"
+    pub why str
+
+## The vertex and fragment functions (std.gfx3d.4 in MSL). `U` is 60 floats:
+## view-projection, model and normal matrices, color, light (direction,
+## ambient) and (diffuse, glow).
+SHADERS := """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct U \{ float4x4 vp; float4x4 model; float4x4 nm; float4 color; float4 light; float4 more; };
+    struct V \{ float4 pos [[position]]; float3 n; };
+    vertex V mesh_v(uint vid [[vertex_id]],
+                    device const packed_float3* p [[buffer(0)]],
+                    device const packed_float3* n [[buffer(1)]],
+                    device const uint* idx [[buffer(2)]],
+                    constant U& u [[buffer(3)]]) \{
+        uint i = idx[vid];
+        V o;
+        o.pos = u.vp * (u.model * float4(float3(p[i]), 1.0));
+        o.n = (u.nm * float4(float3(n[i]), 0.0)).xyz;
+        return o;
+    }
+    fragment float4 mesh_f(V in [[stage_in]], constant U& u [[buffer(0)]]) \{
+        float3 n = normalize(in.n);
+        float lit = u.light.w + u.more.x * max(0.0, -dot(n, u.light.xyz)) + u.more.y;
+        return float4(saturate(u.color.rgb * lit), 1.0);
+    }
+    vertex float4 back_v(uint vid [[vertex_id]]) \{
+        float2 q = float2((vid << 1) & 2, vid & 2);
+        return float4(q * 2.0 - 1.0, 0.0, 1.0);
+    }
+    fragment float4 back_f(constant float4& color [[buffer(0)]]) \{
+        return color;
+    }
+    """
+
+UNIFORM_FLOATS := 60
+
+## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
+## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
+## one factor keeps exact.
+PIXEL_FORMAT := 80
+
+## A mesh in GPU memory.
+struct Loaded
+    positions int
+    normals int
+    indices int
+    count int
+
+## The device, the two pipelines, the textures of the last size drawn and the
+## meshes uploaded so far.
+pub struct Metal
+    device int
+    queue int
+    mesh_pso int
+    back_pso int
+    depth int
+    color int
+    resolved int
+    zbuffer int
+    w int
+    h int
+    loaded List[Loaded]
+
+fn address(p *u8) int
+    unsafe
+        cell := mem.alloc(1, mem.null())
+        cell.write(p)
+        a := mem.cast(cell, 0).read()
+        mem.free(cell)
+        a
+
+fn sel(name str) int
+    unsafe
+        c := mem.cstr(name)
+        s := sel_registerName(c)
+        mem.free(c)
+        s
+
+fn class_of(name str) int
+    unsafe
+        c := mem.cstr(name)
+        k := objc_getClass(c)
+        mem.free(c)
+        k
+
+fn msg0(o int, name str) int
+    s := sel(name)
+    unsafe
+        objc_msgSend(o, s, 0, 0, 0, 0)
+
+fn msg1(o int, name str, a int) int
+    s := sel(name)
+    unsafe
+        objc_msgSend(o, s, a, 0, 0, 0)
+
+fn msg2(o int, name str, a int, b int) int
+    s := sel(name)
+    unsafe
+        objc_msgSend(o, s, a, b, 0, 0)
+
+fn msg3(o int, name str, a int, b int, c int) int
+    s := sel(name)
+    unsafe
+        objc_msgSend(o, s, a, b, c, 0)
+
+fn msg4(o int, name str, a int, b int, c int, d int) int
+    s := sel(name)
+    unsafe
+        objc_msgSend(o, s, a, b, c, d)
+
+fn ns_string(text str) int
+    unsafe
+        c := mem.cstr(text)
+        s := msg1(class_of("NSString"), "stringWithUTF8String:", address(c))
+        mem.free(c)
+        s
+
+fn error_text(err int) str
+    if err == 0
+        return "unknown error"
+    ns := msg0(err, "localizedDescription")
+    if ns == 0
+        return "unknown error"
+    utf := msg0(ns, "UTF8String")
+    unsafe
+        cell := mem.alloc(1, 0)
+        cell.write(utf)
+        p := mem.cast(cell, mem.null()).read()
+        mem.free(cell)
+        mem.from_cstr(p)
+
+fn pipeline(device int, library int, vertex str, fragment str) int ! MetalError
+    desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
+    vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
+    ff := msg1(library, "newFunctionWithName:", ns_string(fragment))
+    if desc == 0 or vf == 0 or ff == 0
+        return MetalError(why: "std.gfx3d.8: cannot load the shader `{vertex}`")
+    msg1(desc, "setVertexFunction:", vf)
+    msg1(desc, "setFragmentFunction:", ff)
+    msg1(desc, "setRasterSampleCount:", 4)
+    first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+    # MTLPixelFormatDepth32Float is 252.
+    msg1(first, "setPixelFormat:", PIXEL_FORMAT)
+    msg1(desc, "setDepthAttachmentPixelFormat:", 252)
+    unsafe
+        err := mem.alloc(1, 0)
+        err.write(0)
+        pso := msg2(device, "newRenderPipelineStateWithDescriptor:error:", desc, address(mem.cast(err, 0.to_u8())))
+        why := if pso == 0 then error_text(err.read()) else ""
+        mem.free(err)
+        msg0(desc, "release")
+        msg0(vf, "release")
+        msg0(ff, "release")
+        if pso == 0
+            return MetalError(why: "std.gfx3d.8: {why}")
+        pso
+
+## Opens the default GPU and compiles the shaders. Fails on a host with no
+## Metal device.
+pub fn open() Metal ! MetalError
+    if not fs.exists("/System/Library/CoreServices/SystemVersion.plist")
+        return MetalError(why: "std.gfx3d.8: Metal is only on macOS")
+    mut device := 0
+    unsafe
+        device = MTLCreateSystemDefaultDevice()
+    if device == 0
+        return MetalError(why: "std.gfx3d.8: no Metal device")
+    queue := msg0(device, "newCommandQueue")
+    mut library := 0
+    unsafe
+        err := mem.alloc(1, 0)
+        err.write(0)
+        library = msg3(device, "newLibraryWithSource:options:error:", ns_string(SHADERS), 0, address(mem.cast(err, 0.to_u8())))
+        why := if library == 0 then error_text(err.read()) else ""
+        mem.free(err)
+        if library == 0
+            return MetalError(why: "std.gfx3d.8: {why}")
+    mesh_pso := pipeline(device, library, "mesh_v", "mesh_f")?
+    back_pso := pipeline(device, library, "back_v", "back_f")?
+    test := msg0(class_of("MTLDepthStencilDescriptor"), "new")
+    # MTLCompareFunctionLess is 1.
+    msg1(test, "setDepthCompareFunction:", 1)
+    msg1(test, "setDepthWriteEnabled:", 1)
+    depth := msg1(device, "newDepthStencilStateWithDescriptor:", test)
+    msg0(test, "release")
+    Metal(
+        device: device,
+        queue: queue,
+        mesh_pso: mesh_pso,
+        back_pso: back_pso,
+        depth: depth,
+        color: 0,
+        resolved: 0,
+        zbuffer: 0,
+        w: 0,
+        h: 0,
+        loaded: [],
+    )
+
+## A texture of `format`: 4 samples and private to the GPU, or one sample that
+## the program can read.
+fn texture(device int, format int, w int, h int, samples int) int
+    desc := msg4(class_of("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", format, w, h, 0)
+    # MTLTextureUsageRenderTarget is 4.
+    msg1(desc, "setUsage:", 4)
+    if samples > 1
+        # MTLTextureType2DMultisample is 4, MTLStorageModePrivate is 2.
+        msg1(desc, "setTextureType:", 4)
+        msg1(desc, "setSampleCount:", samples)
+        msg1(desc, "setStorageMode:", 2)
+    msg1(device, "newTextureWithDescriptor:", desc)
+
+## A GPU surface another process can show: the IOSurface's number, by which the
+## app host finds it, and the texture the GPU draws into.
+pub struct Shared
+    pub id int
+    pub texture int
+
+fn number(n int) int
+    msg1(class_of("NSNumber"), "numberWithLongLong:", n)
+
+## A `w` by `h` BGRA surface and its texture (std.gfx3d.9). It lives until the
+## program ends.
+pub fn Metal.shared(mut self, w int, h int) Shared ! MetalError
+    requires w > 0 and h > 0
+    props := msg0(class_of("NSMutableDictionary"), "new")
+    msg2(props, "setObject:forKey:", number(w), ns_string("IOSurfaceWidth"))
+    msg2(props, "setObject:forKey:", number(h), ns_string("IOSurfaceHeight"))
+    msg2(props, "setObject:forKey:", number(4), ns_string("IOSurfaceBytesPerElement"))
+    # The four-character code 'BGRA'.
+    msg2(props, "setObject:forKey:", number(1111970369), ns_string("IOSurfacePixelFormat"))
+    # The host is another process and looks the surface up by number.
+    msg2(props, "setObject:forKey:", number(1), ns_string("IOSurfaceIsGlobal"))
+    mut surface := 0
+    unsafe
+        surface = IOSurfaceCreate(props)
+    msg0(props, "release")
+    if surface == 0
+        return MetalError(why: "std.gfx3d.9: cannot make a shared surface")
+    desc := msg4(class_of("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", PIXEL_FORMAT, w, h, 0)
+    msg1(desc, "setUsage:", 4)
+    target := msg3(self.device, "newTextureWithDescriptor:iosurface:plane:", desc, surface, 0)
+    if target == 0
+        return MetalError(why: "std.gfx3d.9: cannot draw into a shared surface")
+    mut id := 0
+    unsafe
+        id = IOSurfaceGetID(surface).to_int()
+    Shared(id: id, texture: target)
+
+fn Metal.resize(mut self, w int, h int) ! MetalError
+    if self.w == w and self.h == h
+        return
+    for old in [self.color, self.resolved, self.zbuffer]
+        if old != 0
+            msg0(old, "release")
+    self.color = texture(self.device, PIXEL_FORMAT, w, h, 4)
+    self.resolved = texture(self.device, PIXEL_FORMAT, w, h, 1)
+    self.zbuffer = texture(self.device, 252, w, h, 4)
+    self.w = w
+    self.h = h
+    if self.color == 0 or self.resolved == 0 or self.zbuffer == 0
+        self.w = 0
+        return MetalError(why: "std.gfx3d.8: cannot make a {w}x{h} frame")
+
+## A GPU buffer holding `values` as 32-bit floats.
+fn float_buffer(device int, values List[float]) int
+    n := values.len().max(1)
+    unsafe
+        block := mem.alloc(n, 0.to_f32())
+        for i in 0..values.len()
+            block.offset(i).write(values[i].to_f32())
+        # MTLResourceStorageModeShared is 0.
+        buf := msg3(device, "newBufferWithBytes:length:options:", address(mem.cast(block, 0.to_u8())), n * 4, 0)
+        mem.free(block)
+        buf
+
+fn index_buffer(device int, values List[int]) int
+    n := values.len().max(1)
+    unsafe
+        block := mem.alloc(n, 0.to_u32())
+        for i in 0..values.len()
+            block.offset(i).write(values[i].to_u32())
+        buf := msg3(device, "newBufferWithBytes:length:options:", address(mem.cast(block, 0.to_u8())), n * 4, 0)
+        mem.free(block)
+        buf
+
+## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
+fn Metal.load(mut self, meshes List[gfx3d.Mesh])
+    while self.loaded.len() < meshes.len()
+        mesh := meshes[self.loaded.len()]
+        # Indices past the vertices would read outside the buffer on the GPU.
+        limit := mesh.vertex_count()
+        inside := (mesh.indices.min() else 0) >= 0 and (mesh.indices.max() else 0) < limit
+        ok := mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
+        self.loaded.push(
+            Loaded(
+                positions: float_buffer(self.device, mesh.positions),
+                normals: float_buffer(self.device, mesh.normals),
+                indices: index_buffer(self.device, mesh.indices),
+                count: if ok then mesh.indices.len() else 0,
+            ),
+        )
+
+## Color `rgb` as three floats from `u[at]`, red and blue exchanged when `swap`.
+fn put_color(u *f32, at int, rgb int, swap bool)
+    r := (rgb / 65536 % 256).to_float() / 255.0
+    g := (rgb / 256 % 256).to_float() / 255.0
+    b := (rgb % 256).to_float() / 255.0
+    unsafe
+        u.offset(at).write((if swap then b else r).to_f32())
+        u.offset(at + 1).write(g.to_f32())
+        u.offset(at + 2).write((if swap then r else b).to_f32())
+        u.offset(at + 3).write(1.0.to_f32())
+
+## Writes `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
+pub fn Metal.draw(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, h int, dst *u8) ! MetalError
+    requires w > 0 and h > 0
+    mut frame_pool := 0
+    unsafe
+        frame_pool = objc_autoreleasePoolPush()
+    self.run(meshes, scene, w, h, 0, dst) else err
+        unsafe
+            objc_autoreleasePoolPop(frame_pool)
+        return err
+    unsafe
+        objc_autoreleasePoolPop(frame_pool)
+
+## Draws `scene` into the shared surface `target`, with no copy through the
+## program (std.gfx3d.9).
+pub fn Metal.draw_shared(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, h int, target Shared) ! MetalError
+    requires w > 0 and h > 0
+    mut frame_pool := 0
+    unsafe
+        frame_pool = objc_autoreleasePoolPush()
+    self.run(meshes, scene, w, h, target.texture, mem.null()) else err
+        unsafe
+            objc_autoreleasePoolPop(frame_pool)
+        return err
+    unsafe
+        objc_autoreleasePoolPop(frame_pool)
+
+## One frame: resolved into `target`, or, when that is 0, into the Metal's own
+## texture and read back to `dst`.
+fn Metal.run(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, h int, target int, dst *u8) ! MetalError
+    swap := target == 0
+    self.resize(w, h)?
+    self.load(meshes)
+    pass := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+    first := msg1(msg0(pass, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+    msg1(first, "setTexture:", self.color)
+    msg1(first, "setResolveTexture:", if target != 0 then target else self.resolved)
+    # MTLStoreActionMultisampleResolve is 2; the background triangle covers every sample.
+    msg1(first, "setStoreAction:", 2)
+    zs := msg0(pass, "depthAttachment")
+    msg1(zs, "setTexture:", self.zbuffer)
+    # MTLLoadActionClear is 2; the depth clears to 1.
+    msg1(zs, "setLoadAction:", 2)
+    command := msg0(self.queue, "commandBuffer")
+    enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass)
+    unsafe
+        u := mem.alloc(UNIFORM_FLOATS, 0.to_f32())
+        ptr := address(mem.cast(u, 0.to_u8()))
+        put_color(u, 0, scene.background, swap)
+        msg1(enc, "setRenderPipelineState:", self.back_pso)
+        msg3(enc, "setFragmentBytes:length:atIndex:", ptr, 16, 0)
+        # MTLPrimitiveTypeTriangle is 3.
+        msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+        msg1(enc, "setRenderPipelineState:", self.mesh_pso)
+        msg1(enc, "setDepthStencilState:", self.depth)
+        for item in scene.items
+            if item.mesh < 0 or item.mesh >= self.loaded.len()
+                continue
+            mesh := self.loaded[item.mesh]
+            if mesh.count == 0
+                continue
+            model := item.model()
+            nm := item.normal_matrix()
+            for i in 0..16
+                u.offset(i).write(scene.camera.view_proj.m[i].to_f32())
+                u.offset(16 + i).write(model.m[i].to_f32())
+                u.offset(32 + i).write(nm.m[i].to_f32())
+            put_color(u, 48, item.color, swap)
+            u.offset(52).write(scene.light.dir.x.to_f32())
+            u.offset(53).write(scene.light.dir.y.to_f32())
+            u.offset(54).write(scene.light.dir.z.to_f32())
+            u.offset(55).write(scene.light.ambient.to_f32())
+            u.offset(56).write(scene.light.diffuse.to_f32())
+            u.offset(57).write(item.glow.to_f32())
+            msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
+            msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.normals, 0, 1)
+            msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
+            msg3(enc, "setVertexBytes:length:atIndex:", ptr, UNIFORM_FLOATS * 4, 3)
+            msg3(enc, "setFragmentBytes:length:atIndex:", ptr, UNIFORM_FLOATS * 4, 0)
+            msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, mesh.count)
+        mem.free(u)
+    msg0(enc, "endEncoding")
+    msg0(command, "commit")
+    msg0(command, "waitUntilCompleted")
+    status := msg0(command, "status")
+    if status == 4 and target == 0
+        # An MTLRegion (origin x, y, z, size w, h, d) is passed by reference.
+        unsafe
+            region := mem.alloc(6, 0)
+            region.write(0)
+            region.offset(1).write(0)
+            region.offset(2).write(0)
+            region.offset(3).write(w)
+            region.offset(4).write(h)
+            region.offset(5).write(1)
+            msg4(self.resolved, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", address(dst), w * 4, address(mem.cast(region, 0.to_u8())), 0)
+            mem.free(region)
+    if status != 4
+        return MetalError(why: "std.gfx3d.8: the frame did not complete (status {status})")
