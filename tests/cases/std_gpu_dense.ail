@@ -47,27 +47,24 @@ fn product(
         v := ((i * 37 + i / 11) % 201 - 100).to_float() / 128.0
         ws.push(if exact and kind.bf16 and i % 9 == 0 then v / 1073741824.0 else v)
     wb := stored(ws, kind.bf16)
-    xs := [((i * 29 + i / 7) % 61 - 30).to_float() / 16.0 * (if exact then 1.000244140625 else 1.0) for i in 0..ntok * cols]
+    xs := [
+        ((i * 29 + i / 7) % 61 - 30).to_float() / 16.0 * (if exact then 1.000244140625 else 1.0)
+        for i in 0..ntok * cols
+    ]
     bs := [((r * 5) % 9 - 4).to_float() / 4.0 for r in 0..rows]
     out := buf(dev, [777.0 for _ in 0..ntok * ostride])?
     x := buf(dev, xs)?
     xv := x.read_f32(ntok * cols)
     p := dense.open(dev, kind)?
-    dev.run_all([p.job(
-        dev.upload(wb)?,
-        x,
-        buf(dev, bs)?,
-        out,
-        dense.Shape(
-            rows: rows,
-            cols: cols,
-            ntok: ntok,
-            wat: wat,
-            biased: biased,
-            ostride: ostride,
-            obase: obase,
-        ),
-    )])?
+    dev.run_all([p.job(dev.upload(wb)?, x, buf(dev, bs)?, out, dense.Shape(
+        rows: rows,
+        cols: cols,
+        ntok: ntok,
+        wat: wat,
+        biased: biased,
+        ostride: ostride,
+        obase: obase,
+    ))])?
     got := out.read_f32(ntok * ostride)
     w := [if kind.bf16 then wb.bf16_le(2 * i) else wb.f16_le(2 * i) for i in 0..wat + rows * cols]
     tol := if exact then 0.000004 else 0.002
@@ -76,7 +73,10 @@ fn product(
             r := c - obase
             g := got[t * ostride + c]
             if r < 0 or r >= rows
-                assert(g == 777.0, "std.gpu.68: {kind} wrote outside its rows: token {t}, column {c}: {g}")
+                assert(
+                    g == 777.0,
+                    "std.gpu.68: {kind} wrote outside its rows: token {t}, column {c}: {g}",
+                )
                 continue
             mut s := if biased then bs[r] else 0.0
             mut mag := 1.0 + s.abs()
@@ -91,7 +91,12 @@ fn product(
             )
 
 fn kinds() List[dense.Kind]
-    [dense.Kind(bf16: b, gelu: g, half: h) for b in [false, true] for g in [false, true] for h in [false, true]]
+    [
+        dense.Kind(bf16: b, gelu: g, half: h)
+        for b in [false, true]
+        for g in [false, true]
+        for h in [false, true]
+    ]
 
 ## Every kind, tile and job as SPIR-V and PTX, with CUDA's tensor cores and without.
 fn translate()
@@ -150,20 +155,7 @@ fn main() ! gpu.GpuError
     qv := [((i * 31) % 17 - 8).to_float() / 8.0 for i in 0..5 * 120]
     kv := [((i * 23) % 19 - 9).to_float() / 8.0 for i in 0..70 * 120]
     pr := dev.buffer(4 * 5 * 70)?
-    dev.run_all([o.probs(
-        buf(dev, qv)?,
-        buf(dev, kv)?,
-        pr,
-        5,
-        70,
-        40,
-        0.25,
-        120,
-        40,
-        120,
-        40,
-        [],
-    )])?
+    dev.run_all([o.probs(buf(dev, qv)?, buf(dev, kv)?, pr, 5, 70, 40, 0.25, 120, 40, 120, 40, [])])?
     ps := pr.read_f32(5 * 70)
     for t in 0..5
         mut s := List[float]()
