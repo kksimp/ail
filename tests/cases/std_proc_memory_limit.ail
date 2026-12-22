@@ -2,25 +2,30 @@
 ## `over_memory`; one that stays under it runs as usual.
 use std.proc
 
+# Grows to 128 MB of text and stops there, then ends by itself after 20 s: if the
+# limit fails, the test fails and the machine keeps its memory.
+grow := "x=0123456789abcdef; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23; do x=$x$x; done; sleep 20 >/dev/null 2>&1"
+
 fn main() !
     mut opts := proc.options()
     opts.memory_limit = 50000000
-    # `tail` keeps the line it is reading, and /dev/zero has no line end.
-    r := proc.run_with("tail", ["/dev/zero"], opts) else err
+    r := proc.run_with("sh", ["-c", grow], opts) else err
         print(err.kind)
         proc.Output(status: -1, out: "", err: "")
     print(r.status)
     ok := proc.run_with("sh", ["-c", "echo fine"], opts)?
     print(ok.out.trim())
-    c := proc.start_with("tail", ["/dev/zero"], opts)?
+    c := proc.start_with("sh", ["-c", grow], opts)?
     for line in c.out
         print(line)
     code := proc.wait(move c) else err
         print(err.kind)
         -1
     print(code)
-    # A child that ignores SIGTERM is ended at once after the grace period.
-    stubborn := proc.run_with("sh", ["-c", "trap '' TERM; exec tail /dev/zero"], opts) else err
+    # A child that ignores SIGTERM is ended at once after the grace period. On Windows
+    # Git's `sh` does `exec` by starting a second process: the limit covers that one too.
+    opts.env["GROW"] = grow
+    stubborn := proc.run_with("sh", ["-c", "trap '' TERM; exec sh -c \"$GROW\""], opts) else err
         print(err.kind)
         proc.Output(status: -1, out: "", err: "")
     print(stubborn.status)
