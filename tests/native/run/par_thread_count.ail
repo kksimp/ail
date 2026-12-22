@@ -1,7 +1,8 @@
 # conc.par.22, kksimp/ail#2660: a region the main thread runs chunks of never starts more
 # workers than the pool's threads less one, so regions alone make as many threads as
 # `set_threads` asked for. A worker more had no core of its own, and a region that woke it
-# waited for its turn. The threads are read from /proc (Linux); elsewhere the check prints true.
+# waited for its turn. The threads are read from /proc (Linux) and counted from the start of `main`,
+# since an emulator adds threads of its own; elsewhere the check prints true.
 use std.task
 
 ## This process's threads, or 0 where /proc is missing.
@@ -19,6 +20,7 @@ fn work(k int, n int) int
     s
 
 fn main()
+    before := threads()
     task.set_threads(4)
     mut sum := 0
     # Uneven parts and gaps of many lengths: a region starts while the workers of the last
@@ -28,4 +30,4 @@ fn main()
         sum += xs[7] % 2
         sum += work(r, (r % 17) * 100) % 2
     print(sum > 0)
-    print(threads() <= 4)
+    print(threads() - before <= 3)
