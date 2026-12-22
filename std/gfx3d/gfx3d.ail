@@ -122,6 +122,15 @@ pub fn camera(eye Vec3, target Vec3, fov float, aspect float) Camera
     view := look_at(eye, target, v3(0.0, 1.0, 0.0))
     Camera(view_proj: perspective(fov, aspect, 0.1, 1000.0).mul(view))
 
+## A camera `distance` from `target` that circles it: `yaw` radians about the y
+## axis (0 looks towards -z) and `pitch` radians above the level, kept just
+## short of straight up and down (std.gfx3d.19).
+pub fn orbit(target Vec3, distance float, yaw float, pitch float, fov float, aspect float) Camera
+    requires distance > 0.0
+    p := pitch.max(-1.55).min(1.55)
+    out := v3(p.cos() * yaw.sin(), p.sin(), p.cos() * yaw.cos())
+    camera(target.plus(out.times(distance)), target, fov, aspect)
+
 ## One light everywhere (`ambient`) and one from a direction (`diffuse`);
 ## `dir` is the way the light travels (std.gfx3d.4).
 pub struct Light
@@ -151,8 +160,9 @@ pub fn Mesh.triangle_count(self) int
     self.indices.len() / 3
 
 ## One drawing of a mesh in a frame: `mesh` is the handle the renderer gave it.
-## The mesh is scaled by `scale` (1 on each axis when `none`), turned `turn`
-## radians about the y axis, then moved to `at`. `color` is `0xRRGGBB`; `glow` adds that fraction of the color whatever
+## The mesh is scaled by `scale` (1 on each axis when `none`), rolled `roll`
+## radians about the z axis, pitched `pitch` about x, turned `turn` about y, then
+## moved to `at`. `color` is `0xRRGGBB`; `glow` adds that fraction of the color whatever
 ## the light does (std.gfx3d.3). `alpha` below 1 shows what lies behind it,
 ## and 0 draws nothing (std.gfx3d.11). `texture` is the handle the renderer gave
 ## a picture; the picture's colors are multiplied by `color`, so `0xffffff`
@@ -166,61 +176,45 @@ pub struct Instance
     pub glow float = 0.0
     pub alpha float = 1.0
     pub texture int? = none
+    pub pitch float = 0.0
+    pub roll float = 0.0
 
 fn Instance.size(self) Vec3
     self.scale else v3(1.0, 1.0, 1.0)
 
-## The model matrix of `i`: scale, then turn, then move.
-pub fn Instance.model(self) Mat4
-    c := self.turn.cos()
-    s := self.turn.sin()
-    sc := self.size()
-    Mat4(m: [
-        c * sc.x,
-        0.0,
-        0.0 - s * sc.x,
-        0.0,
-        0.0,
-        sc.y,
-        0.0,
-        0.0,
-        s * sc.z,
-        0.0,
-        c * sc.z,
-        0.0,
-        self.at.x,
-        self.at.y,
-        self.at.z,
-        1.0,
-    ])
+## Where the three axes of the mesh point once the item is rolled about z,
+## then pitched about x, then turned about y (std.gfx3d.19).
+fn Instance.axes(self)(Vec3, Vec3, Vec3)
+    ct := self.turn.cos()
+    st := self.turn.sin()
+    cp := self.pitch.cos()
+    sp := self.pitch.sin()
+    cr := self.roll.cos()
+    sr := self.roll.sin()
+    x := v3(ct * cr + st * sp * sr, cp * sr, ct * sp * sr - st * cr)
+    y := v3(st * sp * cr - ct * sr, cp * cr, st * sr + ct * sp * cr)
+    z := v3(st * cp, 0.0 - sp, ct * cp)
+    (x, y, z)
 
-## The matrix that takes the mesh's normals to world space: the turn after the
-## inverse of the scale, so that stretched faces are still lit correctly.
+## The matrix with those columns, moved to `at`.
+fn placed(x Vec3, y Vec3, z Vec3, at Vec3) Mat4
+    Mat4(m: [x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, at.x, at.y, at.z, 1.0])
+
+## The model matrix of `i`: scale, then roll, pitch and turn, then move.
+pub fn Instance.model(self) Mat4
+    x, y, z := self.axes()
+    sc := self.size()
+    placed(x.times(sc.x), y.times(sc.y), z.times(sc.z), self.at)
+
+## The matrix that takes the mesh's normals to world space: the rotation after
+## the inverse of the scale, so that stretched faces are still lit correctly.
 pub fn Instance.normal_matrix(self) Mat4
-    c := self.turn.cos()
-    s := self.turn.sin()
+    x, y, z := self.axes()
     sc := self.size()
     ix := if sc.x == 0.0 then 0.0 else 1.0 / sc.x
     iy := if sc.y == 0.0 then 0.0 else 1.0 / sc.y
     iz := if sc.z == 0.0 then 0.0 else 1.0 / sc.z
-    Mat4(m: [
-        c * ix,
-        0.0,
-        0.0 - s * ix,
-        0.0,
-        0.0,
-        iy,
-        0.0,
-        0.0,
-        s * iz,
-        0.0,
-        c * iz,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-    ])
+    placed(x.times(ix), y.times(iy), z.times(iz), v3(0.0, 0.0, 0.0))
 
 ## The widest and tallest a texture is kept.
 pub TEXTURE_SIZE := 4096

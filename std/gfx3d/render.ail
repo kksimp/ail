@@ -58,6 +58,25 @@ pub fn Renderer.add_mesh(mut self, mesh gfx3d.Mesh) int
     self.meshes.push(mesh)
     self.meshes.len() - 1
 
+## Replaces the mesh of `handle`, on the GPU too (std.gfx3d.20).
+pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
+    requires handle >= 0 and handle < self.meshes.len()
+    self.meshes[handle] = mesh
+    if gpu := self.gpu
+        mut device := gpu
+        device.replace(handle, mesh)
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        other.replace(handle, mesh) else err
+            return RenderError(why: err.why)
+        self.vk = other
+
+## Frees the mesh of `handle`; instances that still name it draw nothing
+## (std.gfx3d.20).
+pub fn Renderer.remove_mesh(mut self, handle int) ! RenderError
+    self.update_mesh(handle, gfx3d.empty_mesh())?
+
 ## Keeps `img` and returns the handle an `Instance.texture` names it by
 ## (std.gfx3d.17). It is uploaded to the GPU once.
 pub fn Renderer.add_texture(mut self, img image.Image) int

@@ -495,23 +495,36 @@ fn index_buffer(device int, values List[int]) int
         mem.free(block)
         buf
 
+## `mesh` in buffers the GPU reads.
+fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
+    # Indices past the vertices would read outside the buffer on the GPU.
+    limit := mesh.vertex_count()
+    inside := (mesh.indices.min() else 0) >= 0 and (mesh.indices.max() else 0) < limit
+    ok := mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
+    mapped := mesh.uvs.len() == limit * 2
+    uvs := if mapped then mesh.uvs else [0.0 for _ in 0..limit * 2]
+    Loaded(
+        positions: float_buffer(device, mesh.positions),
+        normals: float_buffer(device, mesh.normals),
+        uvs: float_buffer(device, uvs),
+        indices: index_buffer(device, mesh.indices),
+        count: if ok then mesh.indices.len() else 0,
+    )
+
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Metal.load(mut self, meshes List[gfx3d.Mesh])
     while self.loaded.len() < meshes.len()
-        mesh := meshes[self.loaded.len()]
-        # Indices past the vertices would read outside the buffer on the GPU.
-        limit := mesh.vertex_count()
-        inside := (mesh.indices.min() else 0) >= 0 and (mesh.indices.max() else 0) < limit
-        ok := mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
-        mapped := mesh.uvs.len() == limit * 2
-        uvs := if mapped then mesh.uvs else [0.0 for _ in 0..limit * 2]
-        self.loaded.push(Loaded(
-            positions: float_buffer(self.device, mesh.positions),
-            normals: float_buffer(self.device, mesh.normals),
-            uvs: float_buffer(self.device, uvs),
-            indices: index_buffer(self.device, mesh.indices),
-            count: if ok then mesh.indices.len() else 0,
-        ))
+        self.loaded.push(buffers_of(self.device, meshes[self.loaded.len()]))
+
+## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
+## not yet uploaded is left for the next frame.
+pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
+    if handle < 0 or handle >= self.loaded.len()
+        return
+    old := self.loaded[handle]
+    for buffer in [old.positions, old.normals, old.uvs, old.indices]
+        msg0(buffer, "release")
+    self.loaded[handle] = buffers_of(self.device, mesh)
 
 ## A texture holding `tex` and all its sizes.
 fn upload(device int, tex gfx3d.Texture) int

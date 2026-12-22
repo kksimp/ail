@@ -239,6 +239,8 @@ struct Loaded
     uvs int
     indices int
     count int
+    ## The memory behind the four buffers.
+    memories List[int]
 
 ## The images of one frame size.
 struct Target
@@ -1135,29 +1137,48 @@ fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
         set := self.upload(textures[self.textures.len() - 1])?
         self.textures.push(set)
 
+## `mesh` in buffers the GPU reads.
+fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
+    # Indices past the vertices would read outside the buffer on the GPU.
+    limit := mesh.vertex_count()
+    inside := (mesh.indices.min() else 0) >= 0 and (mesh.indices.max() else 0) < limit
+    ok := mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
+    positions := self.float_block(mesh.positions)?
+    normals := self.float_block(mesh.normals)?
+    mapped := mesh.uvs.len() == limit * 2
+    uvs := self.float_block(if mapped then mesh.uvs else [0.0 for _ in 0..limit * 2])?
+    # INDEX_BUFFER is 0x40.
+    indices := block(self.device, self.physical, mesh.indices.len().max(1) * 4, 0x40)?
+    for i in 0..mesh.indices.len()
+        u32_at(indices.map, i * 4, mesh.indices[i])
+    Loaded(
+        positions: positions.buffer,
+        normals: normals.buffer,
+        uvs: uvs.buffer,
+        indices: indices.buffer,
+        count: if ok then mesh.indices.len() else 0,
+        memories: [positions.memory, normals.memory, uvs.memory, indices.memory],
+    )
+
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
     while self.loaded.len() < meshes.len()
-        mesh := meshes[self.loaded.len()]
-        # Indices past the vertices would read outside the buffer on the GPU.
-        limit := mesh.vertex_count()
-        inside := (mesh.indices.min() else 0) >= 0 and (mesh.indices.max() else 0) < limit
-        ok := mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
-        positions := self.float_block(mesh.positions)?
-        normals := self.float_block(mesh.normals)?
-        mapped := mesh.uvs.len() == limit * 2
-        uvs := self.float_block(if mapped then mesh.uvs else [0.0 for _ in 0..limit * 2])?
-        # INDEX_BUFFER is 0x40.
-        indices := block(self.device, self.physical, mesh.indices.len().max(1) * 4, 0x40)?
-        for i in 0..mesh.indices.len()
-            u32_at(indices.map, i * 4, mesh.indices[i])
-        self.loaded.push(Loaded(
-            positions: positions.buffer,
-            normals: normals.buffer,
-            uvs: uvs.buffer,
-            indices: indices.buffer,
-            count: if ok then mesh.indices.len() else 0,
-        ))
+        made := self.buffers_of(meshes[self.loaded.len()])?
+        self.loaded.push(made)
+
+## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
+## not yet uploaded is left for the next frame. No frame is in flight between
+## calls, as each one waits for the queue.
+pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
+    if handle < 0 or handle >= self.loaded.len()
+        return
+    old := self.loaded[handle]
+    unsafe
+        for buffer in [old.positions, old.normals, old.uvs, old.indices]
+            vkDestroyBuffer(self.device, buffer, 0)
+        for memory in old.memories
+            vkFreeMemory(self.device, memory, 0)
+    self.loaded[handle] = self.buffers_of(mesh)?
 
 ## The 128 bytes of push constants of `item` (see std.gfx3d.spirv). Vulkan's
 ## clip space has y down, so the second row is negated.

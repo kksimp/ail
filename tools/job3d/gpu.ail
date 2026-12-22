@@ -100,6 +100,32 @@ fn alike(a int, b int) bool
             ok = false
     ok
 
+## Meshes replaced and removed on the GPU between frames, under an item turned
+## about all three axes.
+fn moved(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    light := gfx3d.Light(dir: gfx3d.v3(-0.3, -0.5, -0.8).unit(), ambient: 0.25, diffuse: 0.75)
+    bar := gpu.add_mesh(gfx3d.box(3.0, 0.6, 1.0))
+    _ := cpu.add_mesh(gfx3d.box(3.0, 0.6, 1.0))
+    cam := gfx3d.orbit(origin, 5.0, 0.4, 0.3, 60.0, 1.0)
+    item := gfx3d.Instance(mesh: bar, at: origin, color: 0x00c060, turn: 0.5, pitch: 0.7, roll: 1.1)
+    scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0x102030)
+    for step in 0..3
+        a := gpu.render(scene, 128, 128)?
+        b := cpu.render(scene, 128, 128)?
+        mut off := 0
+        for y in 0..128
+            for x in 0..128
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+        print("moved {step}: {off} of 16384 pixels differ {off < 500}")
+        if step == 0
+            gpu.update_mesh(bar, gfx3d.box(1.0, 3.0, 0.6))?
+            cpu.update_mesh(bar, gfx3d.box(1.0, 3.0, 0.6))?
+        else
+            gpu.remove_mesh(bar)?
+            cpu.remove_mesh(bar)?
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -129,6 +155,7 @@ fn main() ! render.RenderError
     print("glass: gpu {c.pixel(32, 32).to_hex()} cpu {d.pixel(32, 32).to_hex()} {near(c.pixel(32, 32), d.pixel(32, 32))}")
     shadowed(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
+    moved(mut gpu, mut cpu)?
     first := gpu.add_mesh(gfx3d.extrude(region(0), 0.2))
     mut map := List[gfx3d.Instance]()
     for n in 0..73

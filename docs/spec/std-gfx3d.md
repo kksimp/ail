@@ -147,6 +147,16 @@ copy half the one before), so distant surfaces do not sparkle. The CPU and the
 GPU renderers do this alike, to within rounding. A side longer than
 `TEXTURE_SIZE` (4096) is halved until it fits. *(ADR 1692)*
 
+**std.gfx3d.19** — An `Instance` is scaled, rolled `roll` radians about z,
+pitched `pitch` about x, turned `turn` about y and moved to `at`, which reaches
+every orientation. `gfx3d.orbit(target, distance, yaw, pitch, fov, aspect)` is
+a camera that circles `target`: `yaw` about the y axis, `pitch` above the level,
+kept within 1.55 of it. *(ADR 1692)*
+
+**std.gfx3d.20** — `renderer.update_mesh(handle, mesh)` replaces a mesh, on the
+GPU too, and `renderer.remove_mesh(handle)` frees it: instances that still name
+it draw and pick nothing. A handle is not given out again. *(ADR 1692)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -225,6 +235,22 @@ fn main() ! render.RenderError
     item := gfx3d.Instance(mesh: cube, at: origin, color: 0xffffff, texture: paint)
     img := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
     print(img.pixel(32, 32).to_hex())
+```
+
+```ail rules=std.gfx3d.19,std.gfx3d.20
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    bar := r.add_mesh(gfx3d.box(3.0, 0.4, 0.4))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.orbit(origin, 5.0, 0.4, 0.3, 60.0, 1.0)
+    item := gfx3d.Instance(mesh: bar, at: origin, color: 0x00ff00, roll: 1.2)
+    r.update_mesh(bar, gfx3d.box(1.0, 1.0, 1.0))?
+    img := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
+    print(img.pixel(32, 32) != 255)
+    r.remove_mesh(bar)?
 ```
 
 ```ail rules=std.gfx3d.5
