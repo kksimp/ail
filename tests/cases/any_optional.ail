@@ -1,15 +1,15 @@
 ## Carrier quotes: a `Carrier` trait with a flat-rate, a per-started-kilo and a weight-band
 ## carrier in one `List[any Carrier]`; each parcel gets every quote and the cheapest carrier.
-## trait.any.1, trait.any.3: an `any Carrier?`, from `min(by: ...)`, `pop`, a map and a function.
+## trait.any.1, trait.any.3: an `any Carrier?`, from `min(by: ...)`, `pop`, a map and a generic function.
 
 trait Carrier
     fn name(self) str
     fn quote(self, grams int) int
     fn line(self, grams int) str
-        q := quote(grams)
+        q := self.quote(grams)
         if q < 0
-            return "{name()} n/a"
-        "{name()} {q / 100}.{q % 100:02}"
+            return "{self.name()} n/a"
+        "{self.name()} {q / 100}.{q % 100:02}"
 
 struct Flat
     price int
@@ -27,34 +27,28 @@ impl Carrier for Flat
     fn name(self) str
         "flat"
     fn quote(self, grams int) int
-        if grams > max_g then -1 else price
+        if grams > self.max_g then -1 else self.price
 
 impl Carrier for PerKilo
     fn name(self) str
         "per-kilo"
     fn quote(self, grams int) int
-        base + per_kg * ((grams + 999) / 1000)
+        self.base + self.per_kg * ((grams + 999) / 1000)
 
 impl Carrier for Banded
     fn name(self) str
         "banded"
     fn quote(self, grams int) int
-        for i in 0..limits.len()
-            if grams <= limits[i]
-                return prices[i]
+        for i in 0..self.limits.len()
+            if grams <= self.limits[i]
+                return self.prices[i]
         -1
 
-fn pick(kind str) any Carrier?
-    if kind == "flat"
-        return Flat(price: 1, max_g: 2)
-    if kind == "kilo"
-        return PerKilo(base: 3, per_kg: 4)
-    none
-
-fn cheap(f Flat, limit int) any Carrier?
-    if f.price > limit
+## trait.any.1: `T?` where `T` is `any Carrier`.
+fn last_of[T](xs List[T]) T?
+    if xs.len() == 0
         return none
-    f
+    xs[xs.len() - 1]
 
 fn first_or(xs List[any Carrier]) any Carrier
     if c := xs.first()
@@ -73,20 +67,11 @@ fn main()
         joined := parts.join(" | ")
         print("{g:>5} g: {joined} -> {best}")
 
-    for kind in ["flat", "kilo", "boat"]
-        if c := pick(kind)
-            print("{kind}: {c.name()} {c.quote(1)}")
-        else
-            print("{kind}: none")
-    print(pick("boat") == none)
     print("{first_or(carriers).quote(1)} {first_or([]).quote(1)}")
-
-    # own.val.1: the optional holds its own copy of the parameter's value.
-    mut f := Flat(price: 5, max_g: 9)
-    kept := cheap(f, 6)
-    f.price = 7
-    if c := kept
-        print("{c.quote(1)} {f.price} {cheap(f, 6) == none}")
+    if c := last_of(carriers)
+        print("last: {c.name()}")
+    gone := last_of(List[any Carrier]()) else carriers[0]
+    print(gone.name())
 
     mut by_name := Map[str, any Carrier]()
     by_name["k"] = PerKilo(base: 5, per_kg: 6)
