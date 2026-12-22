@@ -166,14 +166,14 @@ channels)` opens one continuous output on the host; `stream_write(mut d, clip)`
 queues a chunk (the clip must have the stream's rate and channels; about 20 ms
 is a good size) and returns at once with a `StreamStatus`; `stream_status`,
 `stream_pause`, `stream_resume` and `stream_flush` do what they say and return
-the `StreamStatus` too; `stream_close` returns nothing. `StreamStatus` has `played`, the frames the device has finished, and
+the `StreamStatus` too; `stream_close` returns nothing. `StreamStatus` has `played`, the frames that have been heard, and
 `buffered`, the frames queued and not yet played: `played` is the clock to
 time video frames to, accurate to one chunk. `stream_flush` drops the queue and
 zeroes both counts, for a seek. `stream_write` does not wait for playback and
 the host's queue has no limit, so the caller applies back-pressure: write while
 `buffered` is under about 200 ms of frames and sleep otherwise. The host protocol adds `open_stream RATE CH`,
 `write BASE64`, `clock`, `pause`, `resume`, `flush` and `close_stream`, each
-answered by `played N buffered M` (`ok` for open and close). All three hosts
+answered by the status line (`std.audio.14`; `ok` for open and close). All three hosts
 (macOS, Linux, Windows) implement it. A host started with `--null` (or with
 `AIL_AUDIO_NULL=1`) streams to a silent device whose clock runs in real time
 and stops while paused; `open_null()` starts it that way, so a test or a
@@ -190,7 +190,7 @@ device changed under the stream (headphones plugged in or out, Bluetooth
 connected, the default output switched). On a change the host carries on on
 the new output, drops what was queued and zeroes `played` and `buffered`, as
 `stream_flush` does; a program that sees `routes` rise writes again from where
-its own clock had got to. The status line is `played N buffered M routes R`.
+its own clock had got to. The status line is `played N buffered M routes R delay D` (`std.audio.41`).
 The Linux host reports 0: ALSA's `default` follows the user's output itself.
 *(ADR 1620)*
 
@@ -209,8 +209,17 @@ d)` stops it; `input_read` after it fails with kind `Device`. The protocol adds
 [BASE64]` and `close_input` -> `ok`. On the silent device (`open_null`) the
 input is silence, as many frames as real time has passed. *(ADR 1620)*
 
+**std.audio.41** — `StreamStatus` also has `delay`, the frames at the stream's rate
+between the output taking a frame and it being heard: a few milliseconds for
+built-in speakers, often over a hundred for Bluetooth headphones. It is already
+counted: a frame on its way is in `buffered`, and `played` is what has been heard,
+on every host. So time pictures to `played`, and use `delay` to know how soon a
+change can be heard. It is the delay the system reports; a wireless output that
+reports less is heard later than `played` says. The silent device's is 0, and
+Linux gives the last one measured while playing. *(ADR 1670)*
+
 **Planned (no rule ID yet):** a PipeWire host; mixing several
-plays in a task off the audio thread; the output's own delay as a number.
+plays in a task off the audio thread.
 
 ## Sound toolkit
 
@@ -637,12 +646,12 @@ fn main() !
     device.close(move d)
 ```
 
-```ail rules=std.audio.13,std.audio.14,std.audio.15
+```ail rules=std.audio.13,std.audio.14,std.audio.15,std.audio.41
 use std.audio.device
 
 fn main() !
     st := device.StreamStatus(played: 960, buffered: 4800)
-    print(st.routes)                       # 0: no output change yet
+    print("{st.routes} {st.delay}")          # 0 0: no output change, no delay known
     mic := device.InputInfo(rate: 48000, channels: 1, bluetooth: false, name: "MacBook Air Microphone")
     print("{mic.name} at {mic.rate} Hz")
     c := device.open_at("/nonexistent/ail-audio-host") else err

@@ -28,8 +28,8 @@ $p = [System.Diagnostics.Process]::Start($psi)
 Expect 'ready'
 $p.StandardInput.WriteLine('open_stream 8000 1'); Expect 'ok'
 $p.StandardInput.WriteLine('write AAAAAAAAAAA='); $got = $p.StandardOutput.ReadLine()
-if ($got -notmatch '^played \d+ buffered \d+$') { [Console]::Error.WriteLine("audio-host smoke: bad write reply '$got'"); $p.Kill(); exit 1 }
-$p.StandardInput.WriteLine('flush'); Expect 'played 0 buffered 0'
+if ($got -notmatch '^played \d+ buffered \d+ routes 0 delay 0$') { [Console]::Error.WriteLine("audio-host smoke: bad write reply '$got'"); $p.Kill(); exit 1 }
+$p.StandardInput.WriteLine('flush'); Expect 'played 0 buffered 0 routes 0 delay 0'
 $p.StandardInput.WriteLine('close_stream'); Expect 'ok'
 $p.StandardInput.Close()
 if (-not $p.WaitForExit(5000)) { $p.Kill(); [Console]::Error.WriteLine('audio-host smoke: the null host did not exit'); exit 1 }
