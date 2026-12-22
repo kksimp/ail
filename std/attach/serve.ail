@@ -90,13 +90,27 @@ impl app.App for Watched[T app.App + attach.Observe]
                 self.hub.replies.send("\{\"v\":1,\"error\":\"not JSON\"}")
                 return
             mut sent := app.event_from_json(req)
-            if sent.id != ""
+            if sent.kind == app.EventKind.Popup and sent.id == ""
+                sent.id = app.MENU_BAR
+            if sent.id != "" and not (sent.kind == app.EventKind.Popup and sent.id == app.MENU_BAR)
                 # `id` is the control's own id or the `#N` that `screen` shows for it (attach.input.2).
                 found := view.control_id(self.inner.shown(), sent.id.strip_prefix("#") else sent.id)
                 if found == ""
                     self.hub.replies.send(attach.input_unknown(sent.id))
                     return
                 sent.id = found
+            bad := match sent.kind
+                app.EventKind.Popup => choice_problem(
+                    self.inner.menu_bar(),
+                    self.inner.popup(),
+                    sent.id,
+                    sent.text,
+                )
+                app.EventKind.Open => drop_problem(self.inner.drops(), sent.text)
+                _ => ""
+            if bad != ""
+                self.hub.replies.send(attach.call_failed(bad))
+                return
             self.inner.update(sent)
             self.hub.replies.send(attach.input_applied(app.kind_name(sent.kind)))
             return
@@ -129,7 +143,8 @@ impl app.App for Watched[T app.App + attach.Observe]
             return
         if ev.kind == app.EventKind.External and ev.id == "attach"
             self.tr.update(self.inner.observed())
-            sc := view.of_node(self.inner.shown(), self.w, self.h, self.inner.focus())
+            mut sc := view.of_node(self.inner.shown(), self.w, self.h, self.inner.focus())
+            sc.items.extend(view.of_menus(self.inner.menu_bar()))
             self.hub.replies.send(attach.answer(ev.text, self.token, self.tr, sc, ""))
             return
         if ev.kind == app.EventKind.Resize
@@ -154,6 +169,67 @@ impl app.App for Watched[T app.App + attach.Observe]
 
     fn measured(mut self, runs List[app.Measure], widths List[float])
         self.inner.measured(runs, widths)
+
+    fn shown(self) app.Node
+        self.inner.shown()
+
+    fn fonts_used(mut self, runs List[app.Measure], used List[str])
+        self.inner.fonts_used(runs, used)
+
+    fn hover(self) bool
+        self.inner.hover()
+
+    fn edge(self) bool
+        self.inner.edge()
+
+    fn size(self) app.WindowSize?
+        self.inner.size()
+
+    fn popup(self) app.Popup?
+        self.inner.popup()
+
+    fn pick(self) app.Picker?
+        self.inner.pick()
+
+    fn menu_bar(self) List[app.BarMenu]
+        self.inner.menu_bar()
+
+    fn drops(self) bool
+        self.inner.drops()
+
+## Why a `popup` input can't be applied, or `""` (attach.input.2): from the menu bar only an
+## entry that is there and enabled can be chosen; elsewhere only a line of the menu now open.
+fn choice_problem(bar List[app.BarMenu], menu app.Popup?, id str, text str) str
+    mut can := List[str]()
+    if id == app.MENU_BAR
+        for m in bar
+            can.extend(choices(m.entries))
+        if can.is_empty()
+            return "the menu bar has no entry to choose (std.app.50)"
+    else
+        none_open := "no menu is open on `{id}`; the menu bar is `{app.MENU_BAR}` (attach.input.2)"
+        p := menu else return none_open
+        if p.id != id
+            return none_open
+        # An empty `text` dismisses it, as Escape does.
+        if text == ""
+            return ""
+        can = if p.entries.is_empty() then p.items else choices(p.entries)
+    if can.contains(text)
+        return ""
+    "`{text}` can't be chosen; `text` is one of {can.join(", ")} (attach.input.2)"
+
+## The ids of the entries of `entries` that can be chosen.
+fn choices(entries List[app.MenuEntry]) List[str]
+    [e.id for e in entries if e.kind == app.MenuKind.Item and e.enabled]
+
+## Why an `open` input can't be applied, or `""` (attach.input.2).
+fn drop_problem(takes bool, path str) str
+    if not takes
+        return "the app takes no dropped files (std.app.51)"
+    if path == ""
+        return "`text` is the path of the dropped file (std.app.51)"
+    ""
 
 ## Reads request lines from each connection until it closes and answers each
 ## through the app (attach.wire.3). One connection at a time; a silent client

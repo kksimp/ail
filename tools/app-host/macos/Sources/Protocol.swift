@@ -239,6 +239,12 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 DispatchQueue.main.async { showPopup(id: id, x: x, y: y, items: items, entries: entries) }
                 continue
             }
+            if kind == "menus" {
+                // std.app.50: the app's menu bar, whole each time.
+                let menus = obj["menus"] as? [[String: Any]] ?? []
+                DispatchQueue.main.async { MenuBar.shared.show(menus) }
+                continue
+            }
             if kind == "pick" {
                 // std.app.22: a native chooser; answered with `picked`.
                 let id = text(obj, "id"), prompt = text(obj, "prompt"), folders = flag(obj, "folders"), start = text(obj, "start")
@@ -311,7 +317,9 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
             }
             viewSeq += 1
             let seq = viewSeq
+            let drops = flag(obj, "drops")
             DispatchQueue.main.async {
+                Drops.set(drops)
                 onView(title, focus, tree)
                 // std.app.40: tell the app when the frame of this view line has been committed to the screen.
                 CATransaction.begin()
@@ -345,6 +353,7 @@ enum Edge {
     /// The window controls' room in points: their right edge plus a gap, and the title bar's height.
     static func insets(_ w: NSWindow?) -> [String: Any] {
         var f = screen()
+        f["menu_bar"] = true // std.app.50: the screen's menu bar is there in edge mode too
         // Our own window when there is one: a canvas is sized before it joins a window,
         // and one from the closed SwiftUI window has none, so `w` alone can miss it.
         guard applied, let w = own ?? w else { f["inset_left"] = 0; f["inset_top"] = 0; return f }
@@ -450,26 +459,7 @@ func showPopup(id: String, x: Double, y: Double, items: [String], entries: [[Str
         }
     }
     for e in entries {
-        let label = text(e, "label")
-        switch text(e, "kind") {
-        case "separator":
-            menu.addItem(NSMenuItem.separator())
-        case "heading":
-            if #available(macOS 14.0, *) {
-                menu.addItem(NSMenuItem.sectionHeader(title: label))
-            } else {
-                let h = NSMenuItem(title: label, action: nil, keyEquivalent: "")
-                h.isEnabled = false
-                menu.addItem(h)
-            }
-        default:
-            let item = NSMenuItem(title: label, action: #selector(MenuPicker.pick(_:)), keyEquivalent: "")
-            item.target = picker
-            item.representedObject = text(e, "id")
-            item.state = flag(e, "checked") ? .on : .off
-            item.isEnabled = (e["enabled"] as? Bool) ?? true
-            menu.addItem(item)
-        }
+        menu.addItem(menuItem(e, target: picker, action: #selector(MenuPicker.pick(_:))))
     }
     menu.popUp(positioning: nil, at: NSPoint(x: x, y: y), in: view)
     Outbox.shared.send("popup", ["id": id, "text": picker.chosen])

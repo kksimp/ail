@@ -420,6 +420,9 @@ pub struct Event
     pub at float = 0.0
     ## For `start` (std.app.45): whether the host can post system notifications.
     pub notify bool = false
+    ## For `start` and `resize` (std.app.50): whether the host shows `App.menu_bar` as a
+    ## native menu bar; `false` when only its shortcuts work, and from a host without one.
+    pub menu_bar bool = false
 
 ## A run of text whose advance width the host measures (std.app.13); `font`
 ## is `mono`, `sans`, `serif`, `web:` and a `Font` id, or a CSS
@@ -466,10 +469,18 @@ pub struct MenuEntry
     pub checked bool = false
     ## A disabled item is shown dimmed and can't be chosen.
     pub enabled bool = true
+    ## The shortcut shown beside the label, such as `cmd+shift+p` (std.app.50); it
+    ## chooses the item only in the menu bar.
+    pub key str = ""
 
 ## An item the user can choose; the answer's `text` is `id`.
 pub fn menu_item(id str, label str) MenuEntry
     MenuEntry(kind: MenuKind.Item, id: id, label: label)
+
+## An item with a shortcut (std.app.50): `cmd+s` is Command-S on macOS and
+## Control-S on Linux and Windows.
+pub fn menu_command(id str, label str, key str) MenuEntry
+    MenuEntry(kind: MenuKind.Item, id: id, label: label, key: key)
 
 ## A line between groups of items.
 pub fn menu_separator() MenuEntry
@@ -478,6 +489,81 @@ pub fn menu_separator() MenuEntry
 ## A section's heading: dim text that can't be chosen.
 pub fn menu_heading(label str) MenuEntry
     MenuEntry(kind: MenuKind.Heading, id: "", label: label)
+
+## One menu of the window's menu bar (std.app.50): its title and its lines.
+pub struct BarMenu
+    pub title str
+    pub entries List[MenuEntry]
+
+## A menu of the menu bar, for `App.menu_bar`.
+pub fn bar_menu(title str, entries List[MenuEntry]) BarMenu
+    BarMenu(title: title, entries: entries)
+
+## The `id` of the `popup` event a menu bar choice comes back as (std.app.50);
+## its `text` is the chosen entry's `id`. No canvas may have this id.
+pub MENU_BAR := "menubar"
+
+## The modifiers of a shortcut, in the order `menu_shortcut` writes them.
+SHORTCUT_MODS := ["cmd+", "ctrl+", "alt+", "shift+"]
+
+## The named keys a shortcut may have (std.ui.7), beside a single character.
+SHORTCUT_KEYS := [
+    "enter",
+    "tab",
+    "backspace",
+    "delete",
+    "escape",
+    "up",
+    "down",
+    "left",
+    "right",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+]
+
+## The keys a shortcut may have with no modifier.
+SHORTCUT_FKEYS := [
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10",
+    "f11",
+    "f12",
+]
+
+## `key` as the host gets it (std.app.50): lower case, its modifiers in the order
+## `cmd`, `ctrl`, `alt`, `shift`, then the key. `""` when it isn't a shortcut: an
+## unknown key, or a key that types text with none of `cmd`, `ctrl` and `alt`.
+pub fn menu_shortcut(key str) str
+    mut rest := key.trim().to_lower()
+    mut held := List[str]()
+    mut more := true
+    while more
+        more = false
+        for m in SHORTCUT_MODS
+            r := rest.strip_prefix(m) else continue
+            if r != "" and not held.contains(m)
+                held.push(m)
+                rest = r
+                more = true
+    if not SHORTCUT_FKEYS.contains(rest)
+        if rest.chars().len() != 1 and not SHORTCUT_KEYS.contains(rest)
+            return ""
+        if not held.contains("cmd+") and not held.contains("ctrl+") and not held.contains("alt+")
+            return ""
+    mut out := ""
+    for m in SHORTCUT_MODS
+        if held.contains(m)
+            out = "{out}{m}"
+    "{out}{rest}"
 
 ## A native file or folder chooser the app asks for (std.app.22). `start` is
 ## the folder it opens in ("" for the host's choice). `types` limits a file
@@ -547,7 +633,8 @@ pub enum EventKind
     Presented
     Compose
     Exited
-    ## A file the system asks the app to open (std.app.46): `text` is its path.
+    ## A file the system asks the app to open (std.app.46), or one dropped on the
+    ## window (std.app.51): `text` is its path.
     Open
     Other
 
@@ -757,6 +844,22 @@ pub fn key(name str) Event
     e.text = name
     e
 
+## A choice from the menu bar (std.app.50), for tests.
+pub fn menu_chosen(id str) Event
+    mut e := event(EventKind.Popup)
+    e.id = MENU_BAR
+    e.text = id
+    e
+
+## A file dropped at a point of canvas `id` (std.app.51), for tests.
+pub fn dropped(id str, path str, x float, y float) Event
+    mut e := event(EventKind.Open)
+    e.id = id
+    e.text = path
+    e.x = x
+    e.y = y
+    e
+
 ## Where tasks post events into a running app (std.app.14): `post` queues
 ## an `external` event that `update` handles in turn with the host's.
 pub struct Inbox
@@ -826,6 +929,14 @@ pub trait App
     ## A native chooser to show; the host answers `picked` (std.app.22).
     fn pick(self) Picker?
         none
+    ## The window's native menu bar, empty for none; a choice comes back as a
+    ## `popup` event whose `id` is `MENU_BAR` (std.app.50).
+    fn menu_bar(self) List[BarMenu]
+        []
+    ## Whether files can be dropped on the window; each comes back as an `open`
+    ## event with the canvas and the point it fell on (std.app.51).
+    fn drops(self) bool
+        false
 
 fn indent(depth int) str
     "  ".repeat(depth)
@@ -968,6 +1079,7 @@ pub fn event_from_json(j Json) Event
         frame: (j.num("frame") else 0.0).to_int(),
         at: j.num("at") else 0.0,
         notify: j.flag("notify", false),
+        menu_bar: j.flag("menu_bar", false),
     )
 
 ## The message that shows `a` (std.app.7): its title, focus and view tree.
@@ -976,10 +1088,11 @@ pub fn frame[T App](a T) str
     focus := a.focus().to_json().to_text()
     hov := if a.hover() then ",\"hover\":true" else ""
     edge := if a.edge() then ",\"edge\":true" else ""
+    drops := if a.drops() then ",\"drops\":true" else ""
     mut size := ""
     if z := a.size()
         size = ",\"size\":\{\"w\":{z.w},\"h\":{z.h}}"
-    "\{\"v\":1,\"t\":\"view\",\"title\":{title},\"focus\":{focus}{hov}{edge}{size},\"tree\":{a.view().to_json().to_text()}}"
+    "\{\"v\":1,\"t\":\"view\",\"title\":{title},\"focus\":{focus}{hov}{edge}{drops}{size},\"tree\":{a.view().to_json().to_text()}}"
 
 ## The line that puts `text` on the system clipboard (std.app.26), for
 ## `lines()`: a host that cannot write the clipboard ignores it.
@@ -1068,6 +1181,10 @@ pub fn new_inbox() Inbox
 pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
     mut c := proc.start(cmd, args) else err
         return AppError(kind: Start, message: "{err}")
+    # std.app.50: the menu bar goes first, so the window opens with it.
+    mut bar := a.menu_bar()
+    if not bar.is_empty()
+        c.stdin.send("{menus_line(bar)}\n")
     mut sent := frame(a)
     mut shown := a.popup()
     mut chosen := a.pick()
@@ -1119,6 +1236,11 @@ pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
         # std.app.21: protocol lines the app asks to send as they are.
         for extra in a.lines()
             c.stdin.send("{extra}\n")
+        # std.app.50: the menu bar again, whole, when any of it changed.
+        want_bar := a.menu_bar()
+        if want_bar != bar
+            c.stdin.send("{menus_line(want_bar)}\n")
+            bar = want_bar
         # std.app.18: show a menu once per change of the app's request.
         want_menu := a.popup()
         if want_menu != shown
@@ -1218,18 +1340,34 @@ pub fn popup_line(p Popup) str
         members.push(member("entries", Json.Arr([entry_json(e) for e in p.entries])))
     Json.Obj(members).to_text()
 
+## The line `run` sends for the menu bar `menus` (std.app.50).
+pub fn menus_line(menus List[BarMenu]) str
+    mut bars := List[Json]()
+    for m in menus
+        bars.push(Json.Obj([
+            member("title", txt(m.title)),
+            member("entries", Json.Arr([entry_json(e) for e in m.entries])),
+        ]))
+    line := [member("v", num(1.0)), member("t", txt("menus")), member("menus", Json.Arr(bars))]
+    Json.Obj(line).to_text()
+
+## One line of a menu; `key` only when it is a shortcut (std.app.50).
 fn entry_json(e MenuEntry) Json
     kind := match e.kind
         MenuKind.Item => "item"
         MenuKind.Separator => "separator"
         MenuKind.Heading => "heading"
-    Json.Obj([
+    mut members := [
         member("kind", txt(kind)),
         member("id", txt(e.id)),
         member("label", txt(e.label)),
         member("checked", Json.Bool(e.checked)),
         member("enabled", Json.Bool(e.enabled)),
-    ])
+    ]
+    key := menu_shortcut(e.key)
+    if key != ""
+        members.push(member("key", txt(key)))
+    Json.Obj(members)
 
 fn gone(move c proc.Child) ! AppError
     status := proc.kill(move c)

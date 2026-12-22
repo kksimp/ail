@@ -154,7 +154,7 @@ with `HostExited`. Headless `script` has no inbox. *(ADR 0861)*
 
 **std.app.17** — `Event` has `clicks int`: 1, 2 or 3 for a `click`, `0` for other kinds, from the platform's multi-click timing. *(ADR 0932)*
 
-**std.app.18** — `trait App` has `popup(self) Popup?` (default `none`); `struct Popup` is `id`, `x`, `y` and `items List[str]`. When it differs from the last one sent, `run` sends `{"v":1,"t":"popup","id":I,"x":X,"y":Y,"items":[...]}`; the host shows its native menu there and answers `{"kind":"popup","id":I,"text":LABEL}`, `text` empty if dismissed. A host with no menu answers dismissed. `Popup` also has `entries List[MenuEntry]` (default empty): when it is not empty, the line carries `"entries":[{"kind":K,"id":I,"label":L,"checked":C,"enabled":E},...]` with `K` one of `item`, `separator` and `heading`, and the host shows the entries in place of `items`: a separator line, a heading the user can't choose, a check mark on a `checked` item, a dimmed item that can't be chosen when `enabled` is false; the answer's `text` is the chosen item's `id`. `menu_item(id, label)`, `menu_separator()` and `menu_heading(label)` build entries, and `popup_line(p) str` is the line `run` sends. *(ADR 0932, ADR 1621)*
+**std.app.18** — `trait App` has `popup(self) Popup?` (default `none`); `struct Popup` is `id`, `x`, `y` and `items List[str]`. When it differs from the last one sent, `run` sends `{"v":1,"t":"popup","id":I,"x":X,"y":Y,"items":[...]}`; the host shows its native menu there and answers `{"kind":"popup","id":I,"text":LABEL}`, `text` empty if dismissed. A host with no menu answers dismissed. `Popup` also has `entries List[MenuEntry]` (default empty): when it is not empty, the line carries `"entries":[{"kind":K,"id":I,"label":L,"checked":C,"enabled":E},...]` with `K` one of `item`, `separator` and `heading`, and the host shows the entries in place of `items`: a separator line, a heading the user can't choose, a check mark on a `checked` item, a dimmed item that can't be chosen when `enabled` is false; the answer's `text` is the chosen item's `id`. `menu_item(id, label)`, `menu_separator()` and `menu_heading(label)` build entries, and `popup_line(p) str` is the line `run` sends. An entry whose `key` is a shortcut (std.app.50) also carries `"key":S`, shown beside its label. *(ADR 0932, ADR 1621, ADR 1665)*
 
 **std.app.19** — `Op.Shade(x, y, w, h, color, alpha float)` fills a rectangle with opacity `alpha` (0 to 1, clamped) over what is drawn. A host skips an op it doesn't know. *(ADR 0933)*
 
@@ -385,7 +385,7 @@ that omits it), so an app can disable its own "Allow Notifications" control. A
 host that cannot notify ignores both lines. *([ADR 1642](../decisions/1642-std-app-notify.md))*
 
 **std.app.46** — `EventKind.Open` (`open` on the wire) is a file the system
-asks the app to open: `text` is its absolute path, one event per file. On macOS
+asks the app to open (or one dropped on the window, std.app.51): `text` is its absolute path, one event per file. On macOS
 the host sends it for Finder's open-document requests (a double-click on a
 document type the app's bundle claims, a drop on its Dock icon, `open -a`). An
 `open` that comes before the first event waits for it, so `start` still comes
@@ -419,6 +419,48 @@ sleep (the display may still sleep), as one activity however often it is sent; o
 it, and so does the host ending. macOS `beginActivity(.idleSystemSleepDisabled)`, Linux a
 logind `sleep:idle` inhibitor, Windows `SetThreadExecutionState`. Like every line a host
 does not support, it is ignored where it cannot be done. *(ADR 1649)*
+
+**std.app.50** — `trait App` has `menu_bar(self) List[BarMenu]` (default empty): the
+window's native menu bar, left to right. `BarMenu` is `title` and `entries List[MenuEntry]`
+(std.app.18); `bar_menu(title, entries)` builds one and `menu_command(id, label, key)` an item
+with a shortcut. A choice, by click or by shortcut, comes back as
+`{"kind":"popup","id":"menubar","text":ID}` with the entry's `id`; nothing is sent when a menu
+closes with no choice. `app.MENU_BAR` is `"menubar"`: the id is reserved, so no canvas may have
+it. `run` sends `{"v":1,"t":"menus","menus":[{"title":T,"entries":[...]},...]}`
+(`menus_line(menus) str`) before the first `view` when the bar is not empty, and again whole each
+time `menu_bar()` returns something else, an empty list to take the bar away.
+
+- **Shortcuts.** `MenuEntry.key` is modifiers and a key: `cmd+s`, `cmd+shift+p`, `alt+up`, `f5`.
+  `cmd` is Command on macOS and Control on Linux and Windows; `ctrl` is Control everywhere. The
+  key is one character or a name of `std.ui.7`. `menu_shortcut(key) str` is the form on the wire:
+  lower case, modifiers in the order `cmd`, `ctrl`, `alt`, `shift`; it is `""`, and the entry then
+  has no shortcut, for an unknown key and for a key other than `f1` to `f12` with none of `cmd`,
+  `ctrl` and `alt`. The shortcut of an enabled entry does not also arrive as `key` or `paste`; that
+  of a disabled one does.
+- **Text fields.** While a `Field` is being edited, entries whose shortcut is `cmd+x`, `cmd+c`,
+  `cmd+v` or `cmd+a` cut, copy, paste and select all in the field, and the app gets no event.
+- **macOS.** The screen's menu bar: the application menu (About, Services, Hide, Quit), the
+  app's menus, and a standard Edit and Window menu unless the app has one of that title. A
+  shortcut the app uses is the app's: the standard item with it goes without one.
+- **Linux and Windows.** A bar at the top of the window, above the view (`GtkMenuBar`,
+  `MenuStrip`), coloured to match it on Windows. In edge mode (std.app.25) the app owns the
+  window's top, so the bar is not shown; its shortcuts still work, and the app can draw the titles
+  and show a menu's entries with `popup` (std.app.18).
+- **`menu_bar`.** `start` and `resize` carry `"menu_bar":B` (`Event.menu_bar`, `false` when
+  omitted): whether the host shows the bar natively now. It is `true` on macOS, and on Linux and
+  Windows outside edge mode.
+
+`menu_chosen(id) Event` is a choice, for tests.
+*([ADR 1665](../decisions/1665-std-app-menu-bar-and-file-drop.md))*
+
+**std.app.51** — `trait App` has `drops(self) bool` (default `false`). While it is `true` the
+`view` line carries `"drops":true` and files dragged onto the window can be dropped; the pointer
+shows a copy. Each dropped file, in order, comes as `open` (std.app.46):
+`{"kind":"open","id":I,"text":PATH,"x":X,"y":Y}`, `I` the canvas under the pointer and `X`, `Y` the
+point in it; outside every canvas `I` is `""` and the point 0, 0. A folder is one path, and
+something dragged that is no file on this computer gives no event. The drop brings the window to
+the front. While `drops` is `false` the window refuses files. `dropped(id, path, x, y) Event` is one,
+for tests. *([ADR 1665](../decisions/1665-std-app-menu-bar-and-file-drop.md))*
 
 ## Examples
 
@@ -575,6 +617,42 @@ impl app.App for Themed
     print(app.step(mut t, ev))
     ev.text = "light"
     print(app.step(mut t, ev))
+```
+
+```ail rules=std.app.50,std.app.51
+use std.app
+
+struct Editor
+    dirty bool
+    log List[str]
+
+impl app.App for Editor
+    fn update(mut self, ev app.Event)
+        if ev.kind == app.EventKind.Popup and ev.id == app.MENU_BAR
+            log.push(ev.text)
+        if ev.kind == app.EventKind.Open
+            log.push("open {ev.text}")
+
+    fn view(self) app.Node
+        app.canvas("edit", 0.0, 0.0, [])
+
+    fn menu_bar(self) List[app.BarMenu]
+        mut save := app.menu_command("save", "Save", "cmd+s")
+        save.enabled = dirty
+        [app.bar_menu("File", [save, app.menu_separator(), app.menu_item("close", "Close")])]
+
+    fn drops(self) bool
+        true
+
+fn main()
+    mut e := Editor(dirty: true, log: [])
+    e.update(app.menu_chosen("save"))
+    e.update(app.dropped("edit", "/tmp/a.txt", 5.0, 6.0))
+    assert_eq(e.log.join(","), "save,open /tmp/a.txt")
+    assert(app.frame(e).contains("\"drops\":true"))
+    assert(app.menus_line(e.menu_bar()).contains("\"key\":\"cmd+s\""))
+    assert_eq(app.menu_shortcut("Shift+Cmd+P"), "cmd+shift+p")
+    assert_eq(app.menu_shortcut("s"), "")
 ```
 
 ```ail rules=std.app.33

@@ -25,6 +25,7 @@ final class Model: ObservableObject {
         self.tree = tree
         Edge.apply(self)
         Edge.own?.title = title
+        MenuBar.shared.keep()
         Shot.arm()
         if !started {
             started = true
@@ -201,6 +202,8 @@ struct Root: View {
             // std.app.25: in edge mode the tree reaches under the (transparent) title bar,
             // which SwiftUI otherwise keeps clear as a safe area.
             .ignoresSafeArea(.container, edges: Edge.wanted ? .top : [])
+            // std.app.51: files dropped outside every canvas; a canvas takes its own.
+            .onDrop(of: Drops.types, isTargeted: nil) { Drops.take($0) }
             .onChange(of: model.focus) { id in
                 if id.isEmpty { return }
                 // std.app.4: a canvas named by `focus` takes the keys (its view

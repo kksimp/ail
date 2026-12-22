@@ -1,0 +1,59 @@
+use std.app
+use std.attach
+use std.attach.serve as aserve
+
+## attach.input.2-3: an agent chooses from the menu bar and drops a file, as a person would.
+struct Editor
+    log List[str]
+    open_menu app.Popup?
+
+impl app.App for Editor
+    fn update(mut self, ev app.Event)
+        log.push("{app.kind_name(ev.kind)} {ev.id} {ev.text}")
+
+    fn view(self) app.Node
+        app.canvas("edit", 0.0, 0.0, [])
+
+    fn hover(self) bool
+        true
+
+    fn popup(self) app.Popup?
+        open_menu
+
+    fn menu_bar(self) List[app.BarMenu]
+        mut redo := app.menu_command("redo", "Redo", "cmd+shift+z")
+        redo.enabled = false
+        [app.bar_menu("File", [app.menu_command("save", "Save", "cmd+s"), redo])]
+
+    fn drops(self) bool
+        true
+
+impl attach.Observe for Editor
+    fn observed(self) List[attach.Observed]
+        [attach.observed("n", "int", "{log.len()}")]
+
+fn send(mut w aserve.Watched[Editor], members str) str
+    w.update(app.external("attach", "\{\"q\":\"input\",\"token\":\"{w.token}\",{members}}"))
+    w.hub.replies.recv() else ""
+
+fn main()
+    tok := aserve.make_token()
+    ed := Editor(log: [], open_menu: none)
+    mut w := aserve.Watched(inner: ed, token: tok, tr: attach.Tracker.new(), hub: aserve.Hub.new(), w: 300.0, h: 200.0, input: true)
+    # attach.wire.10: what the inner app asks of its window reaches the host.
+    assert(app.frame(w).contains("\"hover\":true"))
+    assert(app.frame(w).contains("\"drops\":true"))
+    assert_eq(w.menu_bar().len(), 1)
+    # std.screen.13: the menu bar's entries are on the screen.
+    w.update(app.external("attach", "\{\"q\":\"screen\",\"token\":\"{tok}\",\"role\":\"menuitem\"}"))
+    items := w.hub.replies.recv() else ""
+    assert(items.contains("File > Save (save)"))
+    print(send(mut w, "\"kind\":\"popup\",\"text\":\"save\""))
+    print(send(mut w, "\"kind\":\"popup\",\"id\":\"menubar\",\"text\":\"save\""))
+    print(send(mut w, "\"kind\":\"popup\",\"text\":\"redo\""))
+    print(send(mut w, "\"kind\":\"popup\",\"id\":\"edit\",\"text\":\"cut\""))
+    w.inner.open_menu = app.Popup(id: "edit", x: 1.0, y: 1.0, items: ["cut", "copy"])
+    print(send(mut w, "\"kind\":\"popup\",\"id\":\"edit\",\"text\":\"cut\""))
+    print(send(mut w, "\"kind\":\"open\",\"id\":\"edit\",\"text\":\"/tmp/a.txt\",\"x\":5,\"y\":6"))
+    print(send(mut w, "\"kind\":\"open\",\"id\":\"edit\""))
+    print(w.inner.log.join("\n"))

@@ -26,6 +26,8 @@ Conformance: `tests/ui/host_conformance.txt` is the script every host must pass 
 | `view` `edge` | std.app.25 | yes | yes (title bar hidden, ADR 1033) | yes (ADR 1033) |
 | `measure` | std.app.13 | yes | yes | yes |
 | `popup` | std.app.18 | yes | yes (GtkMenu) | yes (ContextMenuStrip) |
+| `menus` (native menu bar) | std.app.50 | yes (NSMenu) | yes (GtkMenuBar; hidden in edge mode, shortcuts kept) | yes (MenuStrip; hidden in edge mode, shortcuts kept) |
+| `view` `drops` | std.app.51 | yes | yes (GTK drag destination) | yes (OLE drop) |
 | `pick` (file and folder) | std.app.22 | yes | yes (GtkFileChooserDialog) | yes (OpenFileDialog, FolderBrowserDialog) |
 | `clipboard` | std.app.26 | yes | yes | yes |
 | `drag`, `zoom` | std.app.25 | yes | yes | yes |
@@ -51,6 +53,9 @@ Conformance: `tests/ui/host_conformance.txt` is the script every host must pass 
 | `paste` | std.app.23 | yes | yes | yes |
 | `measured` | std.app.13 | yes | yes | yes |
 | `popup` answer | std.app.18 | yes | yes (GtkMenu) | yes |
+| `popup` from the menu bar (`id` `menubar`) | std.app.50 | yes | yes | yes |
+| `open` from a file drop | std.app.51 | yes | yes | yes |
+| `start`, `resize` `menu_bar` | std.app.50 | `true` | `false` in edge mode | `false` in edge mode |
 | `picked`, `pick_error` | std.app.22 | yes | yes (`pick_error` never sent) | yes |
 | `appearance` | std.app.30 | yes | yes | yes |
 | `vsync` | std.gfx.8 | yes | yes (after each drawn frame) | yes |
