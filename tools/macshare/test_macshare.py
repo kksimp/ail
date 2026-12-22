@@ -179,6 +179,8 @@ class Share(unittest.TestCase):
         self.mac.update(free_mb=4000, disk_gb=5)
         self.tick()
         self.assertIn("disk is low", self.cli("status", b))
+        light = self.ask("ail", "--cpu", "1", "--mem", "100")
+        self.assertEqual(self.running(), [light])
 
     def test_run_passes_the_exit_code_and_frees_the_booking(self):
         self.cli("run", "--project", "ail", "--purpose", "t", "--", "sh", "-c", "exit 7", rc=7)

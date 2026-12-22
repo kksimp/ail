@@ -40,8 +40,8 @@ All of these hold; `macshare status ID` says which one does not:
 | Booked cores add up to at most the Mac's cores; booked memory to at most `mem_mb` | 5120 MB; a bigger job runs alone |
 | One `--gpu` job at a time; nothing beside a `--quiet` job | |
 | Memory that can be reclaimed is at least the job's own, or `min_free_mb` if that is less | 2048 MB |
-| Free disk is at least `min_disk_gb` | 10 GB |
-| Heavy jobs (over 2 cores or 1 GB, GPU, quiet): Discord is closed, and no busy model run without a booking | not for `kaleb` |
+| Heavy jobs (over 2 cores or 1 GB, GPU, quiet): free disk is at least `min_disk_gb` | 10 GB |
+| Heavy jobs: Discord is closed, and no busy model run without a booking | not for `kaleb` |
 | No `hold` is on | not for `kaleb` |
 
 A job that fits may pass one that does not, until the first in line has waited `pass_limit_min` (30) minutes.

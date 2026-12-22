@@ -508,9 +508,9 @@ def blocked(s, b, mac):
         return "memory: %d of %d MB booked" % (sum(r["mem"] for r in busy), p["mem_mb"])
     if mac["free_mb"] is not None and mac["free_mb"] < min(b["mem"], p["min_free_mb"]):
         return "memory is low: %d MB can be reclaimed" % mac["free_mb"]
-    if mac["disk_gb"] < p["min_disk_gb"]:
-        return "disk is low: %d GB free, floor %d" % (mac["disk_gb"], p["min_disk_gb"])
     heavy = b["gpu"] or b["quiet"] or b["cpu"] > p["heavy_cores"] or b["mem"] > p["heavy_mem_mb"]
+    if heavy and mac["disk_gb"] < p["min_disk_gb"]:
+        return "disk is low: %d GB free, floor %d for heavy jobs" % (mac["disk_gb"], p["min_disk_gb"])
     if heavy and b["project"] != "kaleb":
         if p["discord_hold"] and mac["discord"]:
             return "Discord is open: no heavy jobs"
