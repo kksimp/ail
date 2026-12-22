@@ -1,0 +1,79 @@
+# gen.method.3 with own.param.2: a generic `mut self` method of an enum changes the caller's value (#2796).
+enum Val
+    Num(n float)
+    Many(items List[Val])
+
+struct Doc
+    root Val
+    names List[str]
+
+enum Tree[T]
+    Leaf
+    Node(items List[T])
+
+fn Val.add[T ToStr](mut self, v T)
+    if items := self.many()
+        mut xs := items
+        xs.push(Val.Num("{v}".len().to_float()))
+        self = Val.Many(xs)
+
+fn Val.add_two[T ToStr](mut self, v T)
+    self.add(v)
+    add(v)
+
+fn Val.many(self) List[Val]?
+    match self
+        Many(xs) => xs
+        _ => none
+
+fn Val.size(self) int
+    (self.many() else []).len()
+
+fn Json.put3[T ToJson](mut self, key str, v T)
+    self.set(key, v.to_json())
+
+fn Tree.put(mut self, x T)
+    mut xs := self.all()
+    xs.push(x)
+    self = Tree.Node(xs)
+
+fn Tree.put_text[U ToStr](mut self, x T, note U) str
+    self.put(x)
+    "{note}"
+
+fn Tree.all(self) List[T]
+    match self
+        Leaf => []
+        Node(xs) => xs
+
+fn Doc.name_all[T ToStr](mut self, more List[str], x T)
+    for m in more
+        names.push("{m}{x}")
+
+fn main()
+    mut o := Val.Many([])
+    before := o
+    o.add(3)
+    o.add_two("abc")
+    print("{before.size()} {o.size()}")
+
+    mut d := Doc(root: Val.Many([]), names: ["a", "b"])
+    d.root.add(true)
+    print(d.root.size())
+    mut vs := [Val.Many([]), Val.Many([])]
+    vs[1].add_two(1)
+    print("{vs[0].size()} {vs[1].size()}")
+
+    mut j := Json.Obj([])
+    j.put3("count", 3)
+    j.put3("name", "x")
+    print(j.to_text())
+
+    mut t := Tree[int].Leaf
+    t.put(4)
+    print(t.put_text(5, 1.5))
+    print(t.all())
+
+    # own.excl.4: the argument is the list as it was before the call.
+    d.name_all(d.names, 1)
+    print(d.names)

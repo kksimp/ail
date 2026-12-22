@@ -101,3 +101,37 @@ fn Lower.declare_self(mut self, recv ast.Receiver, ty Ty, v int)
     if recv.mutable
         key := lookup("self") else return
         facts.mut_ptr["{fname}|{key}"] = v
+
+## Whether method `f` takes `mut self`.
+fn takes_mut_self(f ast.FnDecl) bool
+    r := f.receiver else return false
+    r.mutable
+
+## The receiver argument of a method call whose `self` parameter has sig type
+## `want`: a cell for a `mut self` that is a shared value (`self_param_ty`), read
+## back into the receiver by `cells_back`; else the receiver's value.
+fn Lower.recv_arg(
+    mut self,
+    rcv Recv,
+    args List[ast.Arg],
+    r Val,
+    want Ty,
+    pos ast.Pos,
+    mut cells List[Cell],
+) int?
+    ct := cell_ty(want) else return shield_recv(rcv, args, r)
+    e := self.recv_place(rcv, r, pos) else
+        problem(pos, "this `mut self` receiver isn't a variable, field or element")
+        return none
+    cell := new_cell(r.id)
+    cells.push(Cell(key: "", place: e, cell: cell, ty: ct, pos: pos))
+    cell
+
+## The place a `mut self` receiver is assigned back to: the receiver as written,
+## or `self` for a method called by its bare name.
+fn Lower.recv_place(mut self, rcv Recv, r Val, pos ast.Pos) ast.Expr?
+    if e := rcv.expr
+        return if rcv.path.len() == 0 then none else e
+    if lookup("self") != none and self_value() == r.id
+        return ast.Expr.Name("self", pos)
+    none
