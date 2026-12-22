@@ -1142,8 +1142,8 @@ widen to f32 exactly and every sum is f32: the error against the exact sum is at
 magnitudes in the tests' shapes, for f16 and for bf16. With `half` the activations and the bf16 weights are rounded to half precision as they are read
 (within 2e-3 of that sum; beyond 65504 a number becomes infinite; f16 weights stay exact), which is faster, and on CUDA uses
 the tensor cores. With `gelu` the result is `gelu(sum + bias)`. A product makes tiles of 32 tokens by 64 rows, or of 8 tokens
-by 128 rows for at most 8 tokens. It needs `dev.msl_simd()` (Metal, CUDA, and Vulkan where std.gpu.61's SIMD-group kernels
-run); elsewhere `open` is a `GpuError`.
+by 128 rows for 2 to 8 tokens; one token takes a kernel without tiles (`dense_gemv`), in f32 also with `half`. It needs
+`dev.msl_simd()` (Metal, CUDA, and Vulkan where std.gpu.61's SIMD-group kernels run); elsewhere `open` is a `GpuError`.
 `dense.ops(dev)?` compiles two jobs that need only `dev.msl()`. `o.gelu(x, out, n, offs)` is the erf GELU,
 `x * (1 + erf(x / sqrt(2))) / 2`, of `n` numbers, in place if `out` is `x`; it is computed as
 `max(x, 0) - |x| * exp(-x * x / 2) * t * P(t)`, `t = 1 / (1 + 0.19 |x|)`, `P` of degree 9, within `2e-6 (1 + |x|)`.

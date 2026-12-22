@@ -10,7 +10,8 @@ static double gelu(double x) { return 0.5 * x * std::erfc(-x / std::sqrt(2.0)); 
 
 struct Case { int rows, cols, ntok, wat, ostride, obase; bool hasb, add = false; };
 
-static int product(const Case &cs, std::mt19937 &rng, double &worst) {
+// `one`: `dense_gemv`, for one token.
+static int product(const Case &cs, std::mt19937 &rng, double &worst, bool one = false) {
     std::uniform_real_distribution<float> un(-1.0f, 1.0f);
     std::vector<ushort> w(size_t(cs.wat) + size_t(cs.rows) * cs.cols);  // ends with the last weight: a read past it fails
     std::vector<double> wv(w.size());
@@ -34,7 +35,12 @@ static int product(const Case &cs, std::mt19937 &rng, double &worst) {
         }
     int groups = (cs.rows + DN_BN - 1) / DN_BN * ((cs.ntok + DN_BM - 1) / DN_BM);
     int hb = cs.hasb ? 1 : 0;
-    run_groups(groups, [&](uint tg, uint tid, uint sg, uint lane) {
+    if (one)
+        run_groups((cs.rows + 1) / 2, [&](uint tg, uint, uint sg, uint lane) {
+            dense_gemv(w.data(), x.data(), bias.data(), out.data(), cs.rows, cs.cols, cs.ntok, cs.wat, hb, cs.ostride, cs.obase,
+                       cs.add ? 1 : 0, tg, sg, lane);
+        }, 256);
+    else run_groups(groups, [&](uint tg, uint tid, uint sg, uint lane) {
         dense_gemm(w.data(), x.data(), bias.data(), out.data(), cs.rows, cs.cols, cs.ntok, cs.wat, hb, cs.ostride, cs.obase,
                    cs.add ? 1 : 0, tg, tid, sg, lane);
     });
@@ -127,6 +133,15 @@ int main() {
     for (const Case &cs : cases) bad += product(cs, rng, worst);
     printf("dense_gemm bf16 %d half %d gelu %d tile %d x %d wm %d sg %d: worst %.3e, %d bad\n", DN_BF16, DN_HALF, DN_GELU, DN_BM, DN_BN,
            DN_WM, DN_SG, worst, bad);
+    const Case ones[] = {
+        {5, 2100, 1, 3, 5, 0, true},  {4, 2048, 1, 0, 9, 4, false}, {7, 4099, 1, 1, 8, 1, true, true}, {1, 1, 1, 5, 1, 0, true},
+        {3, 6, 1, 0, 3, 0, false, true}, {2, 261, 1, 2, 2, 0, true},
+    };
+    double w1 = 0.0;
+    int b1 = 0;
+    for (const Case &cs : ones) b1 += product(cs, rng, w1, true);
+    printf("dense_gemv bf16 %d half %d gelu %d: worst %.3e, %d bad\n", DN_BF16, DN_HALF, DN_GELU, w1, b1);
+    bad += b1;
     if (DN_GELU) {
         bad += gelus();
         bad += probs(3, 150, 64, 4, 2, 0.125f, rng);
