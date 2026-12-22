@@ -61,9 +61,9 @@ cmp -s "$t/e" tests/native/method_clash.err || { red "method_clash.err; got"; ca
 pair=tests/native/run/closure_pair_loops.ail
 if ! ./ail build $pair -o "$t/pair" >"$t/o" 2>&1; then
     tail -40 "$t/o"
-    for off in $(grep -rhoE 'opt_off\("[a-z0-9]+"\)' compiler/mir | sort -u | sed 's/.*"\(.*\)".*/\1/'); do
-        AIL_OPT_OFF=$off ./ail build $pair -o "$t/pair" >/dev/null 2>&1 && echo "#2762 builds with AIL_OPT_OFF=$off"
-    done
+    # About 90 small builds, four at a time; once, on Linux, is enough.
+    [ "$(uname -s)" = Linux ] && grep -rhoE 'opt_off\("[a-z0-9]+"\)' compiler/mir | sort -u | sed 's/.*"\(.*\)".*/\1/' |
+        xargs -P 4 -I{} sh -c 'AIL_OPT_OFF={} ./ail build "$1" -o "$2/pair.{}" >/dev/null 2>&1 && echo "#2762 builds with AIL_OPT_OFF={}"' _ "$pair" "$t"
 fi
 # #2866: the formatter's own tests, then the reformat, thrown away again.
 ./ail test compiler/fmt >"$t/o" 2>&1 || { red "ail test compiler/fmt"; tail -40 "$t/o"; }
