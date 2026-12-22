@@ -2,9 +2,9 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
-- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); number provisional
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** concurrency, the default pool
-- **Spec rules:** conc.par.31 (new, number provisional; was 30 before chain175 took 29 and 30)
+- **Spec rules:** conc.par.31 (new)
 - **Relates to:** ADR 1466 (core counts, conc.par.28), PR #2725 (Windows binding, #2724), conc.par.30 (held regions, ADR 1606)
 
 ## Context
@@ -43,5 +43,6 @@ next task). A machine whose cores are all one class on one cache binds nothing. 
 
 ## Consequences
 
-On Linux `task.groups()` has an effect: the first call binds the pool. Per-group speeds for E-cores and a macOS
+On Linux `task.groups()` has an effect: the first call binds the pool, and a program started after it inherits the
+CPUs of the thread that starts it (`sched_setaffinity` masks pass to children). Per-group speeds for E-cores and a macOS
 class hint are follow-ups. Results never depend on `task.groups()` (conc.par.1).

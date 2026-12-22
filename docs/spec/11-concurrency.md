@@ -1224,8 +1224,8 @@ bound to cores (on macOS, with `AIL_POOL_PIN=0`, where every core is of one clas
 threads than the binding has places), so a program never depends on it for its results (`conc.par.1`); only the
 time changes. On Windows the pool binds its threads from the start, in the order of `task.groups()`. On Linux it
 binds nothing until the first call from the main thread, which binds each thread to its own group's cores (one CPU
-of each at its level); a program that never calls it keeps the scheduler's placement. *(ADR 1607, number
-provisional)*
+of each at its level); a program that never calls it keeps the scheduler's placement. On Linux a program started
+after that call inherits the CPUs of the thread that starts it: from the main thread, its group's cores. *(ADR 1607)*
 
 ```ail rules=conc.par.31
 fn main()
