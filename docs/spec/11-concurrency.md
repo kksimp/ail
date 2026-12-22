@@ -360,10 +360,11 @@ fn main()
 `time.sleep_ms` on a pool worker gives the worker back for the sleep, so many sleeping tasks need no thread each. While its worker holds such a task, or other tasks are
 queued for the pool, a task that waits on that worker (a channel, `wait`, a mutex, a parallel loop) gives the worker
 back too, until what it waits for changes. A worker resumes the tasks waiting on it in the order they began to wait,
-and a busy worker looks for them at least every 50 microseconds. A task sleeping with a mutex held (in `with` or after `lock`) keeps its worker, as does every task
+and a busy worker looks for them at least every 50 microseconds. A task queued for the pool gets its turn
+although tasks that wait on the worker keep being resumed. A task sleeping with a mutex held (in `with` or after `lock`) keeps its worker, as does every task
 in a deterministic run (conc.sched.3) and on Windows unless `AIL_PARK=1` is in the environment. With `AIL_PARK=0` every task keeps its worker. A task that gave its worker back goes on later on the same
 worker, never on another; it waits at least as long as it asked, as before. A program cannot tell the difference
-except by time and threads used. *(ADR 1516, amendment 2026-12-09)*
+except by time and threads used. *(ADR 1516, amendments 2026-12-09 and 2026-12-21)*
 
 ```ail rules=conc.task.12
 use std.time

@@ -146,18 +146,13 @@ fn sel_sleep(tab int, n int, e int, left int, timed bool) bool
         return false
     a := if s != 0 then s else global(CHAN_EPOCH)
     v := if s != 0 then 0 else e.bit_and(4294967295)
-    k := worker_index()
-    if k >= 0
-        wait_enter()
     mut dead := false
     if timed and not det_on()
         # A timed wait is never a deadlock (conc.task.7), so it isn't counted
         # among the blocked threads, as in `recv_for`.
-        park_futex_for(a, v, left)
+        wait_futex_for(a, v, left)
     else
         dead = prog_wait(a, v, "a value from one of several channels, or room in one", true)
-    if k >= 0
-        wait_leave()
     sel_unwatch(tab, n, s)
     task_block_on(0)
     atomic_add(global(CHAN_SEL), -1)

@@ -180,6 +180,16 @@ fn futex_wait_raw_t(a int, v int, t int)
 
 fn futex_wake(a int, n int)
     park_words_wake(a)
+    futex_wake_raw(a, n)
+
+## `futex_wake(a, 1)` for a word only one task ever waits on (a channel's sleeper, a
+## `select`'s word, a mutex waiter): no system call when that task is parked, since its
+## worker was told (`park_words_wake`, #2560).
+fn futex_wake_one(a int)
+    if not park_words_wake(a)
+        futex_wake_raw(a, 1)
+
+fn futex_wake_raw(a int, n int)
     if target() == 3
         win_wake(a, n)
         return

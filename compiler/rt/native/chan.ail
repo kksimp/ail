@@ -16,9 +16,9 @@
 ## A close or a cancel wakes both lines. A `select` that must wait adds a word of its own to
 ## each of its channels' watchers, and any change of one of them sets the word and wakes it
 ## (`chan_watch_fire`), so a change wakes only the selects that wait on that channel
-## (#2419). A thread of the pool that sleeps stops counting as
-## running, as in `wait`, so a replacement starts when work is queued
-## (task.ail). A deterministic run keeps no lines: its threads wait on the
+## (#2419). A task of the pool that waits parks where it can, and then its
+## worker runs other tasks (park.ail); a thread that sleeps stops counting as running, so
+## a replacement starts when work is queued (task.ail). A deterministic run keeps no lines: its threads wait on the
 ## wake word, which every change bumps (sched.ail).
 ##
 ## A channel with a nonzero `source` is fed from outside, as a child's output
@@ -154,7 +154,7 @@ fn chan_line_take(ch int, line int) int
 fn chan_line_wake(ch int, line int)
     w := chan_line_take(ch, line)
     if w != 0
-        futex_wake(w, 1)
+        futex_wake_one(w)
 
 ## Release the channel's lock, then wake the sleeper a put or a take under
 ## this hold of the lock let go on. Every release of a channel's lock that
@@ -164,7 +164,7 @@ fn chan_unlock(ch int)
     store_wb_put(ch + C_PEND, 0)
     unlock(ch + C_LOCK)
     if w != 0
-        futex_wake(w, 1)
+        futex_wake_one(w)
 
 ## Whether a thread of the line `line` would have to wait now: no value for a
 ## receiver, no room for a sender, and the channel is open. Exact holding the
@@ -198,7 +198,7 @@ fn chan_changed(ch int, line int)
         # A second change under one hold of the lock: wake the first sleeper now.
         first := load64(ch + C_PEND)
         if first != 0
-            futex_wake(first, 1)
+            futex_wake_one(first)
         store_wb_put(ch + C_PEND, w)
     det_wake(ch + C_WAKE)
     chan_watch_fire(ch)
@@ -249,7 +249,7 @@ fn chan_watch_fire(ch int)
     while at != 0
         s := load64(at)
         if atomic_xchg(s, 1) == 0
-            futex_wake(s, 1)
+            futex_wake_one(s)
         at = load64(at + 8)
 
 ## Holding the lock: wake every sleeper of both lines (a close, a cancel).
@@ -309,12 +309,7 @@ fn chan_sleep(ch int, line int, what str) bool
     w := if turns then ch + C_WAKE else chan_line_add(ch, line)
     v := if turns then load64(ch + C_WAKE) else 0
     chan_unlock(ch)
-    k := worker_index()
-    if k >= 0
-        wait_enter()
     dead := prog_wait(w, v, what, true)
-    if k >= 0
-        wait_leave()
     task_block_on(0)
     lock(ch + C_LOCK)
     if not turns
@@ -332,7 +327,8 @@ fn prog_wait(a int, v int, what str, report bool) bool
     atomic_add(global(BLOCKED_N), 1)
     mut dead := false
     if worker_index() >= 0
-        # A task may park instead (conc.task.12, park.ail).
+        # A task may park instead (conc.task.12, park.ail); one that keeps its thread
+        # counts it as blocked there.
         park_futex(a, v)
     else
         mut idle := 0
@@ -527,12 +523,7 @@ fn chan_recv_for(ch int, ms int) int
             w := chan_line_add(ch, C_RLINE)
             task_block_on(ch)
             chan_unlock(ch)
-            k := worker_index()
-            if k >= 0
-                wait_enter()
-            park_futex_for(w, 0, left)
-            if k >= 0
-                wait_leave()
+            wait_futex_for(w, 0, left)
             task_block_on(0)
             lock(ch + C_LOCK)
             chan_line_drop(ch, C_RLINE, w)
@@ -614,17 +605,12 @@ fn chan_select_index(chans int, n int) int
             mut dead := false
             if not go
                 atomic_add(global(CHAN_SEL), 1)
-                k := worker_index()
-                if k >= 0
-                    wait_enter()
                 dead = prog_wait(
                     if s != 0 then s else global(CHAN_EPOCH),
                     if s != 0 then 0 else e.bit_and(4294967295),
                     "a value from one of several channels",
                     true,
                 )
-                if k >= 0
-                    wait_leave()
                 atomic_add(global(CHAN_SEL), -1)
             if s != 0
                 for i in 0..n
