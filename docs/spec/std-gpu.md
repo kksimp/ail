@@ -1062,7 +1062,7 @@ heads (8 x 8 f32 sums a thread, 8 numbers a step), and convs of at most 16 heads
 the `k` numbers, the same in every tile; no bit promise against the CPU. It runs on Metal, and where
 `dev.msl()` on Vulkan and CUDA through `std.gpu.msl`. `tools/gpu/test_convwin.sh` runs the kernel as C++ against convs in
 double; tests/cases/std_gpu_conv.ail checks its translation on every host and, where a device runs it, plain, strided,
-dilated and transposed convs within `1e-3` of convs computed in AIL. *(ADR pending)*
+dilated and transposed convs within `1e-3` of convs computed in AIL. *(ADR 1675)*
 
 ```ail rules=std.gpu.67 norun
 use std.gpu
