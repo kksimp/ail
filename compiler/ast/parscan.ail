@@ -48,6 +48,14 @@ pub struct ParScan
     pub why str
     ## A construct the parallel version doesn't take.
     pub bad bool
+    ## The program wrote `par` (set by the caller): the methods of `KEEPS`
+    ## leave a captured collection as it was.
+    pub asked bool
+    ## `self.x` counts as the captured field `x` (set by `ail check`; the
+    ## lowering writes it `x` first, `syntax.bare_fields`).
+    pub fields bool
+    ## The body calls a method of `KEEPS_LONG`.
+    pub long bool
 
 pub fn new_scan() ParScan
     ParScan(
@@ -70,11 +78,15 @@ pub fn new_scan() ParScan
         called: Set[str](),
         why: "",
         bad: false,
+        asked: false,
+        fields: false,
+        long: false,
     )
 
 ## Methods that only read their receiver.
 READ_ONLY := [
     "len",
+    "is_empty",
     "abs",
     "min",
     "max",
@@ -94,6 +106,44 @@ READ_ONLY := [
 
 ## Read-only methods whose cost grows with the receiver (conc.par.14).
 READ_LONG := ["join", "chars"]
+
+## Methods of a list, map, set or `bytes` that leave it as it was. Only a
+## written `par` counts on them: a loop the compiler chose keeps its old
+## limits (ADR 1696). A method missing here makes a loop run in order, never
+## wrong.
+KEEPS := ["first", "get", "get_or", "last", "u32_le", "u64_le"]
+
+## Those whose cost grows with the collection: an iteration that has one is
+## heavy, as one that calls a function is (conc.par.14).
+KEEPS_LONG := [
+    "all",
+    "any",
+    "chunks",
+    "concat",
+    "contains",
+    "count",
+    "counts",
+    "dot",
+    "dot_f32_le",
+    "dot_f16_le",
+    "dot_bf16_le",
+    "ends_with",
+    "enumerate",
+    "find",
+    "index_of",
+    "keys",
+    "reversed",
+    "skip",
+    "slice",
+    "sorted",
+    "starts_with",
+    "sum",
+    "take",
+    "to_list",
+    "values",
+    "windows",
+    "zip",
+]
 
 ## What a binary operator costs in operations (conc.par.14, ADR 1157): a
 ## division is about 16 additions, and so is a remainder. By an integer literal the backend multiplies instead, so they
@@ -184,31 +234,52 @@ fn is_add(op BinOp?) bool
         Add => true
         _ => false
 
+## The field `x` where `e` is `self.x`: a chunk captures it as it does a local.
+fn bare_field(e Expr) str?
+    match e
+        Member(recv, n, _) =>
+            match recv
+                Name(s, _) => if s == "self" then n else none
+                _ => none
+        _ => none
+
 fn root_name(e Expr) str?
     match e
         Name(n, _) => n
         Index(r, _, _) => root_name(r)
         _ => none
 
+## `root_name`, where a `self.x` may stand for the captured field `x` (`ParScan.fields`).
+fn ParScan.list_root(self, e Expr) str?
+    match e
+        Index(r, _, _) => self.list_root(r)
+        Member => if self.fields then bare_field(e) else none
+        _ => root_name(e)
+
+## `field_root`, the same way.
+fn ParScan.owner(self, e Expr) str?
+    match e
+        Index(r, _, _) => self.owner(r)
+        Member(r, _, _) =>
+            if self.fields
+                if n := bare_field(e)
+                    return n
+            self.owner(r)
+        _ => root_name(e)
+
 ## `i` where `e` is `r[i]` for names `r` and `i`, else "".
-fn elem_index(e Expr) str
+fn ParScan.elem_index(self, e Expr) str
     match e
         Index(r, i, _) =>
             match r
-                Name(_, _) =>
+                Name | Member =>
+                    if self.list_root(r) == none
+                        return ""
                     match i
                         Name(n, _) => n
                         _ => ""
                 _ => ""
         _ => ""
-
-## The variable a place with a field in its path (`p.x`, `ps[i].xs`) belongs to.
-fn field_root(e Expr) str?
-    match e
-        Name(n, _) => n
-        Index(r, _, _) => field_root(r)
-        Member(r, _, _) => field_root(r)
-        _ => none
 
 ## The names a `match` arm's pattern binds.
 fn pattern_binds(p Pattern, mut out Set[str])
@@ -274,7 +345,11 @@ fn scan_stmt(mut sc ParScan, s Stmt, depth int)
                         sc.other.add(n)
                 Index(r, i, _) =>
                     scan_expr(mut sc, i)
-                    scan_place(mut sc, r)
+                    f := bare_field(r) else ""
+                    if sc.fields and f != ""
+                        sc.names.add(f)
+                    else
+                        scan_place(mut sc, r)
                 # A field of a variable: the whole variable counts as assigned,
                 # which a chunk may do only to its own locals.
                 Member => scan_place(mut sc, target)
@@ -318,7 +393,7 @@ fn scan_place(mut sc ParScan, e Expr)
             scan_expr(mut sc, i)
             scan_place(mut sc, r)
         Member(r, _, _) =>
-            n := field_root(r) else
+            n := sc.owner(r) else
                 refuse(mut sc, "a write through a call result")
                 return
             if n == "self"
@@ -390,10 +465,14 @@ fn scan_expr(mut sc ParScan, e Expr)
                 sc.opaque = true
             if not READ_ONLY.contains(name)
                 sc.calls = true
-                if r := root_name(recv)
+            long := sc.asked and KEEPS_LONG.contains(name)
+            if long
+                sc.long = true
+            if not (long or READ_ONLY.contains(name) or sc.asked and KEEPS.contains(name))
+                if r := sc.list_root(recv)
                     sc.mutated.add(r)
                     sc.mut_whole.add(r)
-                elif fr := field_root(recv)
+                elif fr := sc.owner(recv)
                     # A method that may change a field of `p` changes `p`.
                     if fr == "self"
                         refuse(mut sc, "a method call on a field of `self`")
@@ -438,8 +517,16 @@ fn scan_expr(mut sc ParScan, e Expr)
         # A field read: of a local of the body, or of a captured value the
         # body doesn't write. `self.x` stays out: a chunk has no `self`.
         Member(recv, name, _) =>
-            if (field_root(recv) else "") == "self"
-                refuse(mut sc, "a field access `self.{name}` (name the field bare)")
+            f := bare_field(e) else ""
+            if sc.fields and f != ""
+                sc.names.add(f)
+                count_up(mut sc.reads, f)
+                return
+            if (sc.owner(recv) else "") == "self"
+                refuse(
+                    mut sc,
+                    "a field access `self.{name}` (a local hides the field, or it is a constructor's argument: copy it to a local)",
+                )
                 return
             scan_cost(mut sc, 1)
             scan_expr(mut sc, recv)
@@ -498,16 +585,16 @@ fn scan_expr(mut sc ParScan, e Expr)
 fn scan_args(mut sc ParScan, args List[Arg])
     for a in args
         if a.mutable
-            if r := root_name(a.value)
+            if r := sc.list_root(a.value)
                 sc.mutated.add(r)
-                i := elem_index(a.value)
+                i := sc.elem_index(a.value)
                 prev := sc.at_mut.get(r) else i
                 if i == "" or prev != i
                     sc.mut_whole.add(r)
                 else
                     sc.at_mut[r] = i
             else
-                fr := field_root(a.value) else
+                fr := sc.owner(a.value) else
                     refuse(mut sc, "a `mut` argument that is not a named place")
                     return
                 if fr == "self"
