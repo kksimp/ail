@@ -1,5 +1,6 @@
 """Prints the CABAC tables at the end of std/video/h264.ail (ADR 1624) from an OpenH264 checkout
-(BSD-2-Clause): python3 tools/media/gen_h264_cabac.py OPENH264_DIR > tables.txt"""
+(BSD-2-Clause): python3 tools/media/gen_h264_cabac.py OPENH264_DIR > tables.txt
+Then run `./ail fmt std/video/h264.ail`, which lays the numbers out (fmt.fill)."""
 import re, sys
 src=open(sys.argv[1]+'/codec/common/src/common_tables.cpp').read()
 def block(name):

@@ -1,6 +1,6 @@
 # compiler
 entry: main in main.ail
-tests: 13 (`ail test` lists them)
+tests: 15 (`ail test` lists them)
 
 ## (root) (93 items)
 
@@ -36,7 +36,7 @@ tests: 13 (`ail test` lists them)
 
 ## fixrun (18 items)
 
-## fmt (72 items)
+## fmt (74 items)
 
 ## help (14 items)
 

@@ -1316,7 +1316,7 @@ class CanvasView : Control
     {
         base.OnMouseWheel(e);
         // Positive when the content should move up (scrolling down); one notch is 48 px.
-        Outbox.Send("scroll", ModArgs("id", CanvasId, "dx", 0.0, "dy", -e.Delta / 120.0 * 48));
+        Outbox.Send("scroll", ModArgs("id", CanvasId, "x", e.X / Dpi.Scale, "y", e.Y / Dpi.Scale, "dx", 0.0, "dy", -e.Delta / 120.0 * 48));
     }
 
     public static string KeyName(Keys k)
@@ -1327,6 +1327,7 @@ class CanvasView : Control
             case Keys.Tab: return "tab";
             case Keys.Back: return "backspace";
             case Keys.Delete: return "delete";
+            case Keys.Insert: case Keys.Help: return "insert";
             case Keys.Escape: return "escape";
             case Keys.Up: return "up";
             case Keys.Down: return "down";
