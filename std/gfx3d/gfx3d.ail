@@ -146,7 +146,8 @@ pub fn Mesh.triangle_count(self) int
 ## One drawing of a mesh in a frame: `mesh` is the handle the renderer gave it.
 ## The mesh is scaled by `scale` (1 on each axis when `none`), turned `turn`
 ## radians about the y axis, then moved to `at`. `color` is `0xRRGGBB`; `glow` adds that fraction of the color whatever
-## the light does (std.gfx3d.3).
+## the light does (std.gfx3d.3). `alpha` below 1 shows what lies behind it,
+## and 0 draws nothing (std.gfx3d.11).
 pub struct Instance
     pub mesh int
     pub at Vec3
@@ -154,6 +155,7 @@ pub struct Instance
     pub scale Vec3? = none
     pub turn float = 0.0
     pub glow float = 0.0
+    pub alpha float = 1.0
 
 fn Instance.size(self) Vec3
     self.scale else v3(1.0, 1.0, 1.0)
@@ -219,6 +221,64 @@ pub struct Scene
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
+
+## The numbers of the items to draw, in order (std.gfx3d.11): the opaque ones
+## as listed, then the see-through ones, the farthest first. Items with no
+## alpha are left out.
+pub fn Scene.draw_order(self) List[int]
+    mut solid := List[int]()
+    mut clear := List[int]()
+    for i in 0..self.items.len()
+        item := self.items[i]
+        if item.alpha >= 1.0
+            solid.push(i)
+        elif item.alpha > 0.0
+            clear.push(i)
+    clear.sort(by: |i| 0.0 - self.camera.depth_of(self.items[i].at))
+    for i in clear
+        solid.push(i)
+    solid
+
+# ---- Between the screen and the world (std.gfx3d.12) ----
+
+## How far in front of the camera `p` is, in the units of clip space's w.
+pub fn Camera.depth_of(self, p Vec3) float
+    m := self.view_proj.m
+    m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15]
+
+## Where `p` appears in a `w` by `h` view: x and y in pixels from the top left
+## and z its depth, or `none` when it is behind the near plane.
+pub fn Camera.project(self, p Vec3, w int, h int) Vec3?
+    m := self.view_proj.m
+    iw := self.depth_of(p)
+    z := m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14]
+    if iw <= 0.0 or z < 0.0
+        return none
+    x := (m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12]) / iw
+    y := (m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13]) / iw
+    v3((x + 1.0) * 0.5 * w.to_float(), (1.0 - y) * 0.5 * h.to_float(), z / iw)
+
+## The point at height `height` that is seen at pixel position `x`, `y` of a
+## `w` by `h` view, or `none` when no such point is in front of the camera.
+pub fn Camera.on_plane(self, x float, y float, w int, h int, height float) Vec3?
+    requires w > 0 and h > 0
+    m := self.view_proj.m
+    nx := x / w.to_float() * 2.0 - 1.0
+    ny := 1.0 - y / h.to_float() * 2.0
+    # Two equations in the world's x and z: the pixel's column and row.
+    a := m[0] - nx * m[3]
+    b := m[8] - nx * m[11]
+    c := m[1] - ny * m[3]
+    d := m[9] - ny * m[11]
+    e := 0.0 - (m[4] * height + m[12] - nx * (m[7] * height + m[15]))
+    f := 0.0 - (m[5] * height + m[13] - ny * (m[7] * height + m[15]))
+    det := a * d - b * c
+    if det.abs() < 1.0e-12
+        return none
+    at := v3((e * d - b * f) / det, height, (a * f - e * c) / det)
+    if self.depth_of(at) <= 0.0
+        return none
+    at
 
 # ---- Mesh builders (std.gfx3d.5) ----
 

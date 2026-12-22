@@ -29,7 +29,7 @@ AIL had GPU compute and 2D drawing, but no meshes, camera, depth buffer, lightin
 1. Scene, meshes (with extruded outlines), camera, one light, picking, CPU rasteriser, Metal pipeline with depth and 4x MSAA, the window view with its overlay, the macOS host.
 2. Vulkan backend for Linux and Windows (software Vulkan for tests).
 3. The direct window in the Linux (X11) and Windows hosts.
-4. Transparency (rings), particles and arcs, text labels placed from world positions.
+4. Transparency (rings): `Instance.alpha`, drawn after the opaque items, farthest first, front faces only. Placing labels and the pointer: `Camera.project` and `Camera.on_plane`, with the labels themselves in the 2D overlay. Particles and arcs later.
 5. A soft shadow map, more lights, materials (roughness, metalness), textures.
 6. 3D inside `std.gfx` games; model loading; user shaders.
 

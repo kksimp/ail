@@ -83,6 +83,22 @@ its frames and says so on stderr. Windows copies them too unless
 `AIL_3D_PRESENT=direct` asks for the window: that route has not run on a Windows
 GPU yet. *(ADR 1692)*
 
+**std.gfx3d.11** — `Instance.alpha` (1 by default) below 1 lets what lies behind
+show through: the color counts `alpha` and what is behind `1 - alpha`; 0 draws
+nothing and cannot be picked. See-through instances are drawn after the opaque
+ones, the farthest `at` first (`scene.draw_order()`), are hidden by nearer
+opaque surfaces and hide nothing. Of a see-through mesh only the front faces
+show: those whose corners run anticlockwise on screen, as `box` and `extrude`
+build them. Two see-through instances that pass through each other are not
+sorted within. *(ADR 1692)*
+
+**std.gfx3d.12** — `camera.project(p, w, h)` is where the point `p` appears in a
+`w` by `h` view, x and y in pixels from the top left and z its depth, or `none`
+behind the near plane. `camera.on_plane(x, y, w, h, height)` is the point at
+height `height` seen at pixel position `x`, `y`, or `none` when there is none in
+front of the camera. `camera.depth_of(p)` grows with the distance of `p` in
+front of the camera. *(ADR 1692)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -98,6 +114,20 @@ fn main() ! render.RenderError
     img := r.render(scene, 64, 64)?
     print(img.width)
     print(r.pick(scene, 32.0, 32.0, 64, 64) else -1)
+```
+
+```ail rules=std.gfx3d.11,std.gfx3d.12
+use std.gfx3d
+
+fn main()
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 8.0, 6.0), origin, 50.0, 1.6)
+    ring := gfx3d.Instance(mesh: 0, at: origin, color: 0xffcc00, alpha: 0.4)
+    scene := gfx3d.scene(cam, [ring], 0)
+    print(scene.draw_order().len())
+    if label := cam.project(gfx3d.v3(1.0, 0.2, 0.0), 640, 400)
+        if spot := cam.on_plane(label.x, label.y, 640, 400, 0.2)
+            print((spot.x * 100.0).round())
 ```
 
 ```ail rules=std.gfx3d.5

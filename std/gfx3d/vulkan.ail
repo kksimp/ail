@@ -130,6 +130,8 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBeginRenderPass(cb int, info int,
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdEndRenderPass(cb int)
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBindPipeline(cb int, point int, pipe int)
 
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdSetBlendConstants(cb int, constants int)
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdSetViewport(
     cb int,
     first int,
@@ -246,6 +248,8 @@ pub struct Vulkan
     render_pass int
     layout int
     pipeline int
+    ## The pipeline for see-through items (std.gfx3d.11).
+    clear_pipeline int
     target Target?
     loaded List[Loaded]
     instance int
@@ -511,7 +515,7 @@ fn make_layout(device int) int ! VulkanError
         check(vkCreatePipelineLayout(device, a, 0, cell), "vkCreatePipelineLayout")?
     take(cell)
 
-fn make_pipeline(device int, layout int, render_pass int) int ! VulkanError
+fn make_pipeline(device int, layout int, render_pass int, clear bool) int ! VulkanError
     vs := shader(device, spirv.vertex_words())?
     fs_module := shader(device, spirv.fragment_words())?
     mut name := 0
@@ -546,24 +550,36 @@ fn make_pipeline(device int, layout int, render_pass int) int ! VulkanError
     u32_at(viewport, 20, 1)
     u32_at(viewport, 32, 1)
     raster := info(23, 64)
+    if clear
+        # Front faces only: cull back 2; front is counter-clockwise (0).
+        u32_at(raster, 32, 2)
     f32_at(raster, 56, 1.0)
     samples := info(24, 48)
     u32_at(samples, 20, 4)
     depth := info(25, 104)
     u32_at(depth, 20, 1)
-    u32_at(depth, 24, 1)
+    u32_at(depth, 24, if clear then 0 else 1)
     # VK_COMPARE_OP_LESS is 1.
     u32_at(depth, 28, 1)
     blend_attachment := rec(32)
+    if clear
+        # Color is weighted by the blend constant's alpha (12) and one minus it
+        # (13); the frame's alpha stays 1.
+        u32_at(blend_attachment, 0, 1)
+        u32_at(blend_attachment, 4, 12)
+        u32_at(blend_attachment, 8, 13)
+        u32_at(blend_attachment, 16, 1)
     u32_at(blend_attachment, 28, 15)
     blend := info(26, 56)
     u32_at(blend, 28, 1)
     i64_at(blend, 32, blend_attachment)
-    # Viewport 0 and scissor 1 are set per frame.
-    states := rec(8)
+    # Viewport 0, scissor 1 and, for see-through items, the blend constants 4
+    # are set per frame.
+    states := rec(12)
     u32_at(states, 4, 1)
+    u32_at(states, 8, 4)
     changing := info(27, 32)
-    u32_at(changing, 20, 2)
+    u32_at(changing, 20, if clear then 3 else 2)
     i64_at(changing, 24, states)
     a := info(28, 144)
     u32_at(a, 20, 2)
@@ -744,7 +760,8 @@ pub fn open() Vulkan ! VulkanError
     command := take(command_cell)
     render_pass := make_render_pass(device)?
     layout := make_layout(device)?
-    pipeline := make_pipeline(device, layout, render_pass)?
+    pipeline := make_pipeline(device, layout, render_pass, false)?
+    clear_pipeline := make_pipeline(device, layout, render_pass, true)?
     Vulkan(
         device: device,
         queue: queue,
@@ -755,6 +772,7 @@ pub fn open() Vulkan ! VulkanError
         render_pass: render_pass,
         layout: layout,
         pipeline: pipeline,
+        clear_pipeline: clear_pipeline,
         target: none,
         loaded: [],
         instance: instance,
@@ -939,18 +957,27 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
     buffers := rec(16)
     offsets := rec(16)
     push := rec(128)
+    constants := rec(16)
+    mut blending := false
     cb := self.command
     unsafe
         vkCmdBeginRenderPass(cb, pass_info, 0)
         vkCmdBindPipeline(cb, 0, self.pipeline)
         vkCmdSetViewport(cb, 0, 1, viewport)
         vkCmdSetScissor(cb, 0, 1, scissor)
-        for item in scene.items
+        for n in scene.draw_order()
+            item := scene.items[n]
             if item.mesh < 0 or item.mesh >= self.loaded.len()
                 continue
             mesh := self.loaded[item.mesh]
             if mesh.count == 0
                 continue
+            if item.alpha < 1.0
+                if not blending
+                    blending = true
+                    vkCmdBindPipeline(cb, 0, self.clear_pipeline)
+                f32_at(constants, 12, item.alpha)
+                vkCmdSetBlendConstants(cb, constants)
             i64_at(buffers, 0, mesh.positions)
             i64_at(buffers, 8, mesh.normals)
             vkCmdBindVertexBuffers(cb, 0, 2, buffers, offsets)
@@ -962,7 +989,7 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
         if over
             self.record_overlay(w)
         vkCmdEndRenderPass(cb)
-    for r in [clears, pass_info, viewport, scissor, buffers, offsets, push]
+    for r in [clears, pass_info, viewport, scissor, buffers, offsets, push, constants]
         release(r)
 
 ## Submits the recorded commands and waits until the device has done them.
