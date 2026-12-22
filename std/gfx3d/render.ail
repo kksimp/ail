@@ -92,6 +92,31 @@ pub fn Renderer.offer(self, name str, target metal.Shared) ! RenderError
     metal.send_surface(name, target) else err
         return RenderError(why: err.why)
 
+## Whether frames can go straight to a window of their own (std.gfx3d.9).
+pub fn Renderer.can_present(self) bool
+    device := self.vk else return false
+    device.can_present()
+
+## Presents into the native window `handle` from now on, `w` by `h` frames.
+pub fn Renderer.attach(mut self, handle int, display str, w int, h int) ! RenderError
+    mut device := self.vk else return RenderError(why: "std.gfx3d.9: there is no GPU")
+    device.attach(handle, display, w, h) else err
+        return RenderError(why: err.why)
+    self.vk = device
+
+## Replaces what lies over the window's frames with the premultiplied BGRA
+## pixels at `src`, of the frame's size.
+pub fn Renderer.set_overlay(self, src *u8)
+    device := self.vk else return
+    device.set_overlay(src)
+
+## Draws `scene` into the attached window, with no copy through the program.
+pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
+    mut device := self.vk else return RenderError(why: "std.gfx3d.9: there is no GPU")
+    device.present(self.meshes, scene) else err
+        return RenderError(why: err.why)
+    self.vk = device
+
 ## Draws `scene` into `target`, with no copy through the program.
 pub fn Renderer.render_shared(
     mut self,

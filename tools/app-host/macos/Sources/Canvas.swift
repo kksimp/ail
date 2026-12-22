@@ -161,6 +161,7 @@ struct CanvasRep: NSViewRepresentable {
         let v = CanvasView()
         v.canvasId = id
         v.ops = ops
+        v.dropsChanged()
         return v
     }
 
@@ -199,6 +200,27 @@ final class CanvasView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil && reported != .zero { reportSize() }
+    }
+
+    // std.app.51: files dragged from Finder, taken only while the app wants them.
+    func dropsChanged() {
+        if Drops.enabled { registerForDraggedTypes([.fileURL]) } else { unregisterDraggedTypes() }
+    }
+
+    private func draggedFiles(_ s: NSDraggingInfo) -> [URL] {
+        let only: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        return s.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: only) as? [URL] ?? []
+    }
+
+    override func draggingEntered(_ s: NSDraggingInfo) -> NSDragOperation { draggedFiles(s).isEmpty ? [] : .copy }
+    override func draggingUpdated(_ s: NSDraggingInfo) -> NSDragOperation { .copy }
+
+    override func performDragOperation(_ s: NSDraggingInfo) -> Bool {
+        let files = draggedFiles(s)
+        if files.isEmpty { return false }
+        let p = convert(s.draggingLocation, from: nil)
+        Drops.send(files, id: canvasId, x: p.x, y: p.y)
+        return true
     }
 
     /// `resize` (std.app.5) with the edge-mode insets (std.app.25).
@@ -408,6 +430,7 @@ final class CanvasView: NSView {
     }
 
     override func keyDown(with e: NSEvent) {
+        if MenuBar.shared.takes(e) { return } // std.app.50: a menu's shortcut is not also a `key`
         // std.app.23 (ADR 0978): Command-V brings the clipboard's text as `paste`.
         if e.modifierFlags.contains(.command), e.keyCode == 9,
            let s = NSPasteboard.general.string(forType: .string) {

@@ -1,0 +1,27 @@
+## std.app.51: an app that takes dropped files says so in its view line, and gets one `open` per file.
+use std.app
+
+struct Tray
+    takes bool
+    got List[str]
+
+impl app.App for Tray
+    fn update(mut self, ev app.Event)
+        if ev.kind == app.EventKind.Open
+            self.got.push("{ev.text} on `{ev.id}` at {ev.x},{ev.y}")
+
+    fn view(self) app.Node
+        app.label("Drop files here")
+
+    fn drops(self) bool
+        self.takes
+
+fn main()
+    mut t := Tray(takes: false, got: [])
+    assert(not app.frame(t).contains("drops"))
+    t.takes = true
+    assert(app.frame(t).contains(",\"drops\":true,\"tree\":"))
+    t.update(app.dropped("edit", "/tmp/a b.txt", 12.5, 40.0))
+    line := "\{\"kind\":\"open\",\"id\":\"edit\",\"text\":\"/tmp/c.txt\",\"x\":3,\"y\":4}"
+    t.update(app.event_from_json(parse_json(line) else Json.Null))
+    print(t.got.join("\n"))

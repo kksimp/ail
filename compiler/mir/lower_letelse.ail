@@ -1,0 +1,44 @@
+## Copies an `x := e else ...` binding does not need (own.val.1).
+##
+## `x := p.f else ...` without `mut` reads the content of the optional in place when `p` can't change while
+## `x` lives (#2596), under the rule `bind_let` has for a plain place (`stable_place`). The binding is
+## borrowed, so returning or keeping it copies; a fallback is a value of its own already.
+##
+## `x := xs.pop() else ...` holds an element that left its list, so nothing else holds it, and its last use
+## moves (#2847). The same goes for `m.remove(k) else ...`.
+
+use ast
+
+## `name := value else other` without `mut`, read in place. Whether it took the binding.
+fn Lower.lend_else(mut self, name str, value ast.Expr, other ast.Else, pos ast.Pos) bool
+    if self.is_rt or not is_place(value) or not self.stable_place(value)
+        return false
+    v := self.lower_else(value, other, pos) else
+        declare(name, Ty.Unknown, -1)
+        return true
+    if not (v.ty.is_coll() or needs_copy(v.ty)) or is_uniq(v.ty)
+        declare(name, v.ty, copy_if_place(value, v))
+        self.note_else_owned(name, value, other)
+        return true
+    fixed := self.fixed_place(value)
+    declare(name, v.ty, v.id)
+    key := lookup(name) else return true
+    borrowed.add(key)
+    facts.stable.add("{fname}|{key}")
+    if fixed
+        facts.fixed.add("{fname}|{key}")
+    self.lend(value)
+    true
+
+## The local `name` holds an element of type `t` taken out of a list or map. Only a list, a block of its own
+## that a loop over the outer list copies too: a struct element can be a place inside the list's data
+## (`of_fresh_call`).
+fn Lower.note_taken_out(mut self, name str, t Ty)
+    block := match t
+        List(_) => true
+        _ => false
+    if self.is_rt or not block or is_uniq(t)
+        return
+    key := lookup(name) else return
+    facts.owned.add("{fname}|{key}")
+    facts.locals.add("{fname}|{key}")

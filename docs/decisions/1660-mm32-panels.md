@@ -61,3 +61,17 @@ and it builds tensors from lists. PyTorch's AVX2 `f32` GEMM reaches about 100 GF
   and the windows as `scores32_f32`'s keys (in place already, but the dot form's per-number sum across lanes made
   24-channel convs 5x slower); padding `n` up to 16 in the caller and dropping columns (one more pass over the output).
 
+
+## Amendment 2026-12-22: whole tiles of heads packed by a kernel
+
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)).
+- `mm32p_pack` narrowed the heads to singles one number at a time. Its cost is per head number, whatever `n` is, so it
+  was a few percent of a wide product but half of one with sixteen rows, the shape of an image convolution's first
+  levels. A tile of six heads now goes through `rt.vec_pack6` (x86-64 AVX2: four numbers of each head a step; ARM64
+  NEON: two), and a lone head through `rt.vec_narrow`. Tiles of two to five heads and the last `k % 4` numbers keep the
+  loop. The packed layout, and so every result bit, is unchanged.
+- **Measured** (one thread, 4-core cloud Xeon, best of 7, before -> after): 128 heads of 144 numbers by 16 rows
+  28 -> 55 GF/s, 64 of 288 by 32 rows 41 -> 65, 32 of 576 by 64 rows 50 -> 68, 432 of 1536 by 512 rows 72 -> 78.
+  ail-llm's voice converter: its pitch network (3x3 image convolutions), 4 threads, 0.97 -> 0.74 s a 10 s clip.
+- **Rejected:** the image as the panels and the weights as the heads (each window still needs its own copy);
+  tiles of two to five heads in the kernel (one short tile a call, under 7% of the heads in these shapes).

@@ -6,15 +6,34 @@
 ## vsync and surface come later (ADR 0957).
 
 use std.app
+use std.font
+use std.image
 use std.ui
 
-## One draw command of a `Frame`. Coordinates are pixels from the top left,
-## colors `0xRRGGBB`.
+## Where the view looks: the point (`x`, `y`) of the game's world is drawn at
+## the frame's top left, and `scale` pixels show one world unit (std.gfx.14).
+pub struct Camera
+    pub x float = 0.0
+    pub y float = 0.0
+    pub scale float = 1.0
+
+## One draw command of a `Frame`. Coordinates are world units, which are pixels
+## from the top left until `camera` changes that; colors `0xRRGGBB`. `Alpha`,
+## `Clip`, `Unclip` and `View` change how the commands after them are drawn
+## (std.gfx.13, std.gfx.14).
 pub enum Cmd
     Clear(color int)
     Rect(x float, y float, w float, h float, color int)
     Line(x1 float, y1 float, x2 float, y2 float, color int)
     Text(x float, y float, text str, size float, color int)
+    Polygon(points List[float], color int)
+    Circle(x float, y float, r float, color int)
+    Sprite(x float, y float, w float, h float, img image.Image)
+    Alpha(a float)
+    Clip(x float, y float, w float, h float)
+    Unclip
+    View(cam Camera)
+    Typeface(face font.Font)
 
 ## Draw commands for one frame, in order.
 pub struct Frame
@@ -84,6 +103,76 @@ pub fn line(mut f Frame, x1 float, y1 float, x2 float, y2 float, color int)
 
 pub fn text(mut f Frame, x float, y float, s str, size float, color int)
     f.cmds.push(Cmd.Text(x: x, y: y, text: s, size: size, color: color))
+
+## A filled polygon through `points` (`x0, y0, x1, y1, ...`), non-zero winding;
+## fewer than 3 points draw nothing (std.gfx.12).
+pub fn polygon(mut f Frame, points List[float], color int)
+    f.cmds.push(Cmd.Polygon(points: points, color: color))
+
+## A filled circle of radius `r` about (`x`, `y`) (std.gfx.12).
+pub fn circle(mut f Frame, x float, y float, r float, color int)
+    f.cmds.push(Cmd.Circle(x: x, y: y, r: r, color: color))
+
+## `img` scaled into the rectangle, nearest pixel, its own alpha blended
+## (std.gfx.12). The pixels are not copied.
+pub fn sprite(mut f Frame, img image.Image, x float, y float, w float, h float)
+    f.cmds.push(Cmd.Sprite(x: x, y: y, w: w, h: h, img: img))
+
+## The opacity of the commands after this one, 0.0 to 1.0 (std.gfx.13).
+pub fn alpha(mut f Frame, a float)
+    f.cmds.push(Cmd.Alpha(a: a))
+
+## Draws the commands after this one only inside the rectangle, until `unclip`
+## or another `clip` (std.gfx.13). Clips do not nest.
+pub fn clip(mut f Frame, x float, y float, w float, h float)
+    f.cmds.push(Cmd.Clip(x: x, y: y, w: w, h: h))
+
+pub fn unclip(mut f Frame)
+    f.cmds.push(Cmd.Unclip)
+
+## Moves and zooms the commands after this one; `Camera()` puts
+## them back in pixels (std.gfx.14).
+pub fn camera(mut f Frame, c Camera)
+    requires c.scale > 0.0
+    f.cmds.push(Cmd.View(cam: c))
+
+## The font of the `text` commands after this one (std.gfx.13). Without one,
+## `std.gfx.host` uses the system's monospace font. A font with CFF outlines
+## has none to draw and is refused.
+pub fn use_font(mut f Frame, face font.Font)
+    requires not face.cff
+    f.cmds.push(Cmd.Typeface(face: face))
+
+## The pixel where `c` draws the world point (`x`, `y`) (std.gfx.14).
+pub fn to_screen(c Camera, x float, y float)(float, float)
+    ((x - c.x) * c.scale, (y - c.y) * c.scale)
+
+## The world point that `c` draws at the pixel (`x`, `y`), such as the pointer's
+## (std.gfx.14).
+pub fn to_world(c Camera, x float, y float)(float, float)
+    requires c.scale > 0.0
+    (x / c.scale + c.x, y / c.scale + c.y)
+
+## Whether (`x`, `y`) is inside the polygon `points`, by the rule `polygon`
+## fills it with: picking a shape under the pointer (std.gfx.15).
+pub fn inside(points List[float], x float, y float) bool
+    n := points.len() / 2
+    if n < 3
+        return false
+    mut winding := 0
+    mut ax := points[n * 2 - 2]
+    mut ay := points[n * 2 - 1]
+    for i in 0..n
+        bx := points[i * 2]
+        by := points[i * 2 + 1]
+        rising := ay <= y and by > y
+        falling := by <= y and ay > y
+        if rising or falling
+            if ax + (y - ay) / (by - ay) * (bx - ax) > x
+                winding += if rising then 1 else -1
+        ax = bx
+        ay = by
+    winding != 0
 
 ## The host event for releasing `key` (std.gfx.3).
 pub fn key_up(key ui.KeyCode) app.Event
@@ -267,6 +356,14 @@ pub fn cmd_text(c Cmd) str
         Rect(x, y, w, h, color) => "rect {x},{y} {w}x{h} {color}"
         Line(x1, y1, x2, y2, color) => "line {x1},{y1} {x2},{y2} {color}"
         Text(x, y, s, size, color) => "text {x},{y} \"{s}\" {size} {color}"
+        Polygon(points, color) => "polygon {points} {color}"
+        Circle(x, y, r, color) => "circle {x},{y} r{r} {color}"
+        Sprite(x, y, w, h, img) => "sprite {x},{y} {w}x{h} {img.width}x{img.height}"
+        Alpha(a) => "alpha {a}"
+        Clip(x, y, w, h) => "clip {x},{y} {w}x{h}"
+        Unclip => "unclip"
+        View(cam) => "camera {cam.x},{cam.y} x{cam.scale}"
+        Typeface(face) => "font {face.family()}"
 
 ## The frame as text, one command per line: how a test or an agent sees it.
 pub fn dump(f Frame) str
@@ -292,6 +389,14 @@ pub fn stats(f Frame) Stats
             Rect(_, _, _, _, _) => fills += 1
             Line(_, _, _, _, _) => lines += 1
             Text(_, _, _, _, _) => texts += 1
+            Polygon(_, _) => fills += 1
+            Circle(_, _, _, _) => fills += 1
+            Sprite(_, _, _, _, _) => fills += 1
+            Alpha(_) => continue
+            Clip(_, _, _, _) => continue
+            Unclip => continue
+            View(_) => continue
+            Typeface(_) => continue
     Stats(cmds: f.cmds.len(), fills: fills, lines: lines, texts: texts)
 
 ## Runs `g` over `steps` with no window (std.gfx.4): each is the host events

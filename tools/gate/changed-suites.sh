@@ -60,6 +60,8 @@ while IFS= read -r f; do
 done <<EOF2
 $files
 EOF2
+# `guide` is the part of the package cases that builds the whole checker (ADR 1658): it runs whenever `cases` does.
+case "|$want|" in *"|cases|"*) add guide ;; esac
 # Suite names are the exact lines of suites.txt, so shards (cases@0/4) are kept whole.
 sel=$(grep -v '^#' tools/gate/suites.txt | grep -E "^($want)(@|$)" | tr '\n' ' ')
 echo "$sel$extra"

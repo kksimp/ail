@@ -16,7 +16,7 @@ An app that runs long jobs (a render queue overnight) needs to say when they end
 
 An app sends `{"v":1,"t":"notify","title":T,"body":B}` through `lines()` (std.app.21); `app.notify(title, body)` builds it. `{"v":1,"t":"notify_ask"}` (`app.notify_ask()`) asks for permission where the system needs it. `start` carries `"notify":true` when the host can post (`Event.notify`, default `false`).
 
-- macOS: `UNUserNotificationCenter`, when the host runs from its `.app` bundle (macOS refuses otherwise); `notify_ask` is `requestAuthorization([.alert, .sound])`. The same code as Lyric Studio's Swift `Notifier`.
+- macOS: `UNUserNotificationCenter`, when the host runs from its `.app` bundle (macOS refuses otherwise); `notify_ask` is `requestAuthorization([.alert, .sound])`. The same code as Lyric Studio's Swift `Notifier`. A center delegate shows the banner while the app is in front too (added 2026-12-22; macOS hides it otherwise).
 - Linux: `notify-send` (libnotify) when it is on the `PATH`, started without waiting.
 - Windows: one `NotifyIcon` balloon, which Windows 10 and 11 show as a toast; no permission step.
 
