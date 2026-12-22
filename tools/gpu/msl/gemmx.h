@@ -30,6 +30,10 @@
 //   MX_OH 1 (with MX_GLU): `out` is half precision (the next product's tile would round it to half anyway: same bits)
 //   MX_RES 1: `out[i] = res[i] + (sum + bias)` (`Ops32.add` of the residual in the epilogue, same bits); `res` is buffer 6
 //     and the constants move up by one
+//   MX_FMT 0: MLX 4-bit (above). 8: GGUF Q8_0, rows of `cols / 32` blocks of 34 bytes (d, a half; 32 i8 weights), weight =
+//     d * q, rounded once to half; buffers 1 and 2 and the constants `group` and `sfmt` are unused (kksimp/ail#2901). The
+//     step's loops are unrolled in full (`MX_SU`): on the M2 at 64 64 32 hmma nopf the layer's products take 18.5 ms
+//     instead of 19.6, the same outputs
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -75,6 +79,12 @@ using namespace metal;
 #endif
 #ifndef MF_ORDER
 #define MF_ORDER 0
+#endif
+#ifndef MX_FMT
+#define MX_FMT 0
+#endif
+#if MX_FMT != 0 && MX_FMT != 8
+#error "MX_FMT is 0 (MLX 4-bit) or 8 (Q8_0)"
 #endif
 #define MX_WN (4 / MX_WM)
 #if MX_WM != 1 && MX_WM != 2 && MX_WM != 4
@@ -141,6 +151,12 @@ using namespace metal;
 #endif
 // a loop unrolled in full (MLX's STEEL_PRAGMA_UNROLL)
 #define MX_UNROLL _Pragma("clang loop unroll(full)")
+// the step's loops, unrolled for Q8_0 (measured there only)
+#if MX_FMT == 8
+#define MX_SU MX_UNROLL
+#else
+#define MX_SU
+#endif
 // the constants' buffer indices: after `res` with MX_RES
 #if MX_RES
 #define MX_K6 7
@@ -190,7 +206,27 @@ static inline float mx_scale(ushort h, int sfmt) {
 }
 
 // The loads of the step at column `k0` into registers: this thread's activations (`u`) and weights (`wv`, with the
-// scale `s` and bias `b` of their group; zeros for a row past `rows`).
+// scale `s` and bias `b` of their group; zeros for a row past `rows`). Q8_0: the thread's `2 * MX_WB` weights from column
+// `k0 + 2 * lb` (inside one block: that count is 8, 16 or 32 and its start a multiple of it) and their block's scale `s`.
+#if MX_FMT == 8
+#define MX_WV (MX_WB / 2)
+#define MX_WEIGHTS(k0)                                                                                                         \
+    do {                                                                                                                       \
+        int c = (k0) + 2 * lb;                                                                                                 \
+        device const uchar *blk = wp + (c / 32) * 34;                                                                          \
+        for (int k = 0; k < MX_WV; k++) wv[k] = *(device const packed_char4 *)(blk + 2 + c % 32 + 4 * k);                      \
+        s = row_in ? float(*(device const half *)blk) : 0.0f;                                                                  \
+    } while (0)
+#else
+#define MX_WV (MX_WB / 4)
+#define MX_WEIGHTS(k0)                                                                                                         \
+    do {                                                                                                                       \
+        for (int k = 0; k < MX_WV; k++) wv[k] = ((device const uint *)(wp + (k0) / 2))[k];                                     \
+        int g = ((k0) + 2 * lb) / group;                                                                                       \
+        s = row_in ? mx_scale(scp[g], sfmt) : 0.0f;                                                                            \
+        b = row_in ? mx_scale(bip[g], sfmt) : 0.0f;                                                                            \
+    } while (0)
+#endif
 #define MX_LOAD(k0)                                                                                                            \
     do {                                                                                                                       \
         for (int q = 0; q < MX_NX; q++) {                                                                                      \
@@ -199,10 +235,7 @@ static inline float mx_scale(ushort h, int sfmt) {
             u[q] = t < ntok ? float4(*(device const MX_XIN4 *)(x + ulong(t) * ulong(cols) + ulong((k0) + e % (MX_BK / 4) * 4))) \
                             : float4(0.0f);                                                                                    \
         }                                                                                                                      \
-        for (int k = 0; k < MX_WB / 4; k++) wv[k] = ((device const uint *)(wp + (k0) / 2))[k];                                 \
-        int g = ((k0) + 2 * lb) / group;                                                                                       \
-        s = row_in ? mx_scale(scp[g], sfmt) : 0.0f;                                                                            \
-        b = row_in ? mx_scale(bip[g], sfmt) : 0.0f;                                                                            \
+        MX_WEIGHTS(k0);                                                                                                        \
     } while (0)
 
 // Buffers: 0 weights, 1 scales, 2 biases, 3 x, 4 bias, 5 out (6 res with MX_RES). Constants: 6 rows, 7 cols, 8 ntok, 9 group,
@@ -258,9 +291,13 @@ kernel void gemm_mx(
     bool row_in = r0 + lr < rows;
     int row = row_in ? r0 + lr : rows - 1;
 #endif
+#if MX_FMT == 8
+    device const uchar *wp = w + ulong(row) * ulong(cols / 32 * 34);
+#else
     device const uchar *wp = w + ulong(row) * ulong(cols / 2) + ulong(lb);
     device const ushort *scp = sc + ulong(row) * ulong(groups);
     device const ushort *bip = bi + ulong(row) * ulong(groups);
+#endif
     // this lane's two numbers of an 8 x 8 fragment: row `fm`, columns `fn` and `fn + 1` (MLX `BaseMMAFrag::get_coord`)
     int qid = int(lane) / 4;
     int fm = (qid & 4) + (int(lane) / 2) % 4;
@@ -272,8 +309,13 @@ kernel void gemm_mx(
     for (int i = 0; i < MX_TM; i++)
         for (int j = 0; j < MX_TN; j++) acc[i][j] = simdgroup_float8x8(0.0f);
     float4 u[MX_NX];
-    uint wv[MX_WB / 4];
+#if MX_FMT == 8
+    char4 wv[MX_WV];
+    float s = 0.0f;
+#else
+    uint wv[MX_WV];
     float s = 0.0f, b = 0.0f;
+#endif
 #if MX_PF
     MX_LOAD(0);
 #endif
@@ -287,27 +329,35 @@ kernel void gemm_mx(
 #endif
         threadgroup MX_XT *xb = xs + buf * (MX_BM * MX_LD);
         threadgroup half *wb = ws + buf * (MX_BN * MX_LD);
+        MX_SU
         for (int q = 0; q < MX_NX; q++) {
             int e = int(tid) + 128 * q;
             *(threadgroup MX_XT4 *)(xb + e / (MX_BK / 4) * MX_LD + e % (MX_BK / 4) * 4) = MX_XT4(u[q]);
         }
-        // byte j holds column 2j in its low nibble and 2j + 1 in its high one: four bytes are eight columns in order
         threadgroup half *wr = wb + lr * MX_LD + 2 * lb;
-        for (int k = 0; k < MX_WB / 4; k++) {
+#if MX_FMT == 8
+        MX_SU
+        for (int k = 0; k < MX_WV; k++) *(threadgroup half4 *)(wr + 4 * k) = half4(float4(wv[k]) * s);
+#else
+        // byte j holds column 2j in its low nibble and 2j + 1 in its high one: four bytes are eight columns in order
+        for (int k = 0; k < MX_WV; k++) {
             uchar4 by = as_type<uchar4>(wv[k]);
             float4 lo = float4(by & uchar4(15));
             float4 hi = float4(by >> uchar4(4));
             *(threadgroup half4 *)(wr + 8 * k) = half4(fma(float4(s), float4(lo.x, hi.x, lo.y, hi.y), float4(b)));
             *(threadgroup half4 *)(wr + 8 * k + 4) = half4(fma(float4(s), float4(lo.z, hi.z, lo.w, hi.w), float4(b)));
         }
+#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #if MX_PF
         if (k0 + MX_BK < cols) MX_LOAD(k0 + MX_BK);
 #endif
+        MX_SU
         for (int kk = 0; kk < MX_BK; kk += 8) {
             MX_FM a[MX_TM];
             MX_FM bm[MX_TN];
             simdgroup_barrier(mem_flags::mem_none);
+            MX_SU
             for (int i = 0; i < MX_TM; i++) {
 #if MX_SGL
                 simdgroup_load(a[i], xb + (tm + 8 * MX_WM * i) * MX_LD + kk, MX_LD);
@@ -317,6 +367,7 @@ kernel void gemm_mx(
 #endif
             }
             simdgroup_barrier(mem_flags::mem_none);
+            MX_SU
             for (int j = 0; j < MX_TN; j++) {
 #if MX_SGL
                 simdgroup_load(bm[j], wb + (tn + 8 * MX_WN * j) * MX_LD + kk, MX_LD, ulong2(0, 0), true);
@@ -327,8 +378,9 @@ kernel void gemm_mx(
 #endif
             }
             simdgroup_barrier(mem_flags::mem_none);
+            MX_SU
             for (int i = 0; i < MX_TM; i++)
-                for (int j = 0; j < MX_TN; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+                MX_SU for (int j = 0; j < MX_TN; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
         }
 #if MX_DB
         buf = 1 - buf;

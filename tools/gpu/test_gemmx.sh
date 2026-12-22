@@ -10,10 +10,10 @@ trap 'rm -rf "$out"' EXIT
 sed -e '/^#include/d' -e '/^using namespace metal;/d' -e 's/<thread /</g' -e 's/^    threadgroup \(MX_XT\|half\) \([a-z]*\)\[/    static \1 \2[/' \
     tools/gpu/msl/gemmx.h > "$out/gemmx.cpp.h"
 grep -q 'static MX_XT xs\[' "$out/gemmx.cpp.h" && grep -q 'static half ws\[' "$out/gemmx.cpp.h"
-build() { # BM BN BK HMMA XF SGL DB PF XH ORDER WM GLU OH RES -> $out/gemmx
+build() { # BM BN BK HMMA XF SGL DB PF XH ORDER WM GLU OH RES [more g++ flags] -> $out/gemmx
     g++ -O1 -g -std=c++20 -pthread -Wno-attributes -fsanitize=address,undefined -DMX_BM=$1 -DMX_BN=$2 -DMX_BK=$3 -DMX_HMMA=$4 \
         -DMX_XF=$5 -DMX_SGL=$6 -DMX_DB=$7 -DMX_PF=$8 -DMX_XH=$9 -DMF_ORDER=${10} -DMX_WM=${11} -DMX_GLU=${12} -DMX_OH=${13} \
-        -DMX_RES=${14} -I"$out" -o "$out/gemmx" tools/gpu/test_gemmx.cpp
+        -DMX_RES=${14} "${@:15}" -I"$out" -o "$out/gemmx" tools/gpu/test_gemmx.cpp
 }
 # BM BN BK HMMA XF SGL DB PF XH ORDER WM GLU OH RES
 for cfg in "32 32 32 0 0 0 0 1 0 0 2 0 0 0" "32 32 32 0 0 0 0 0 0 0 2 0 0 0" "32 32 32 1 0 0 0 1 0 0 2 0 0 0" \
@@ -29,6 +29,13 @@ for cfg in "32 32 32 0 0 0 0 1 0 0 2 0 0 0" "32 32 32 0 0 0 0 0 0 0 2 0 0 0" "32
     "8 64 64 0 0 0 0 1 0 0 1 0 0 0" "8 64 64 0 0 0 0 1 1 0 1 1 1 0" "8 64 64 0 0 0 0 1 1 0 1 0 0 1" \
     "16 64 32 0 0 0 0 1 0 0 1 0 0 0" "16 64 32 0 0 0 0 1 1 0 1 1 1 0" "16 64 32 1 0 0 0 1 1 0 1 0 0 1"; do
     build $cfg
+    "$out/gemmx"
+done
+# Q8_0 weights (MX_FMT 8, kksimp/ail#2901): the tile shapes the benchmark times, each thread 8, 16 or 32 weights a step
+for cfg in "32 32 32 0 0 0 0 1 0 0 2 0 0 0" "32 64 32 0 0 0 0 1 0 0 2 0 0 0" "64 64 32 1 0 1 0 1 0 0 2 0 0 0" \
+    "64 64 64 0 0 0 0 1 0 3 2 0 0 0" "32 128 32 0 0 0 0 1 0 0 1 0 0 0" "64 64 32 0 1 0 0 1 0 0 2 0 0 0" \
+    "64 64 32 1 0 0 0 1 0 0 2 0 0 1" "32 64 32 0 0 0 0 1 0 0 2 1 0 0"; do
+    build $cfg -DMX_FMT=8
     "$out/gemmx"
 done
 # The fused epilogues' bits: the plain kernel's outputs followed by `swiglu_tok_f32` (in f32, no fused multiply-add) and by

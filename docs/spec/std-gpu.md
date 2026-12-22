@@ -900,7 +900,10 @@ past it is read), the scores stay in the fragments (queries times `scale * log2(
 numbers of a fragment row with `exp2`, and the weights' fragments times the values are added to the sums; the parts, where the
 batch has under 96 threadgroups, are those of the flash attention above. Each output is within `2e-5` of the exact attention
 with correctly rounded `exp2` (tools/gpu/test_flashmx.sh runs the kernel as C++ in Apple's fragment layout), `1e-4` on a GPU
-(tests/cases/std_gpu_flash_mx.ail; `2e-3` with `qh` or `qt`). The chosen tokens are those
+(tests/cases/std_gpu_flash_mx.ail; `2e-3` with `qh` or `qt`). With `FlashMx.win` (the word `win`) a job takes a ninth
+constant, `win`: above 0, query token `t` (its index in the batch) attends only to positions `t - win` to `t + win`, besides
+the causal limit; 0 is no window. Attention with no causal limit takes one part, `pos0` the key positions less 1 and `span` the key
+positions. With one part a query with no position in its window gets zeros. The chosen tokens are those
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
 precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both
 float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps and batches of 2, 4 and 8
@@ -928,7 +931,10 @@ product in the tile shape of MLX's own quantized product (`tools/gpu/msl/gemmx.h
 (`hmma`: half fragments, else float; `sgl`: `simdgroup_load`; `xf`: an f32 activations' tile; `db`: two sets of tiles, one
 barrier a step; `pf`: the next step's loads before the products; `xh`: half activations in device memory), the results
 stored from the fragments to `out` as `gemm_f_job_shape`; the tiles must fit 32 KiB, any other shape traps. Its error is
-`gemm_f_pipeline(dev, bt, true, true)`'s (`gemm_f_pipeline(dev, bt, true, false)`'s with `xf` or `xh`). On Metal (unless
+`gemm_f_pipeline(dev, bt, true, true)`'s (`gemm_f_pipeline(dev, bt, true, false)`'s with `xf` or `xh`). With `g.fmt` 8 (the
+word `q8`; 0, the default, is the MLX matrix) the pipeline multiplies a Q8_0 matrix in the file's blocks, and
+`quant.gemm_x_job_q8(p, g, w, x, bias, out, rows, cols, ntok, hasb, ostride, obase, offs)` is its job, with the arguments and
+results of `gemm_k_job`, within the same error. On Metal (unless
 `AIL_GPU_GEMM_KERNEL=u4f`) a `Prefiller` whose weights' tile is half precision runs its MLX products of more than 16 tokens
 this way, the shape from `AIL_GPU_GEMM_MX` ("BM BN BK" then any of hmma, xf, sgl, db, nopf; `quant.gemm_x_knob()`, named
 by `GemmX.name()`; default 32 64 32, the M2's fastest; also wm1, wm4, xh), or per product from `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`,
@@ -1057,9 +1063,9 @@ place modulo `ch`; then `bias` adds `b[h]` and `res` adds `res` at the output's 
 `pw = heads`, `om = 1`, `oa = 0`, and a transposed conv by `s` with kernel `2 s` is one job of `s * oc` heads (phase `r`,
 channel `o` at head `r * oc + o`) over keys of two input rows with `pw = oc`, `om = s`, `oa = -s / 2`. Every element read
 must lie inside `x` (pad with zero rows; the snake of 0 is 0). Threadgroups of 256 threads make tiles of 128 keys by 128
-heads (8 x 8 f32 sums a thread, 8 numbers a step), and convs of at most 16 heads tiles of 256 keys by 16 heads;
-`AIL_GPU_CONV_TILE=64` takes 64 x 64 tiles (4 x 4 a thread) for every conv. Sums are fused multiply-adds in the order of
-the `k` numbers, the same in every tile; no bit promise against the CPU. It runs on Metal, and where
+heads (8 x 8 f32 sums a thread, 8 numbers a step), on Metal of 64 keys by 128 heads (4 x 8) with the sums' loops unrolled
+in full, and convs of at most 16 heads tiles of 256 keys by 16 heads; `AIL_GPU_CONV_TILE=64` takes 64 x 64 tiles (4 x 4
+a thread) for every conv and `128` the 128 x 128 ones on Metal too. Sums are fused multiply-adds in the order of the `k` numbers, the same in every tile; no bit promise against the CPU. It runs on Metal, and where
 `dev.msl()` on Vulkan and CUDA through `std.gpu.msl`. `tools/gpu/test_convwin.sh` runs the kernel as C++ against convs in
 double; tests/cases/std_gpu_conv.ail checks its translation on every host and, where a device runs it, plain, strided,
 dilated and transposed convs within `1e-3` of convs computed in AIL. *(ADR pending)*
