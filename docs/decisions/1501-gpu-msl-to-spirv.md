@@ -56,6 +56,8 @@ with no port. The modules are pure words out, tested without a device.
   (lavapipe's is not). Where the source has `#pragma METAL fp contract(off)` (the bit-exact f32 profile), every float
   result gets `NoContraction`, and f32 `/` and `sqrt` are made correctly rounded: the device result, one Newton step, then
   the nearer neighbour by exact remainders from Dekker's product, which needs only correctly rounded multiplies and adds.
+  The quotient is of the significands, and the exponents are subtracted as integers: Dekker's split multiplies by 4097, so a
+  divisor from 2^116 overflowed and the quotient was NaN (a SwiGLU gate of -81 divides by 1.5e35).
   The RTX 3070 needed it: `swiglu` and the f32 packing differed from the CPU in the last bit without it.
   `precise::divide` and `precise::sqrt` get the same forms in every source, since Metal promises them correctly rounded;
   Metal's plain `/` is not (Apple GPUs differ in the last bit), so tests of exact division use `precise::divide`.
