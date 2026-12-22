@@ -23,6 +23,9 @@ pub struct RkNote
     pub rk_fast bool
     pub rk_why str
     pub rk_blockers List[RkBlocker]
+    ## Of a note of vecmap.ail (`vw_note`, `rk_key` -1): the loop's header, and the first block of its vector loops.
+    pub rk_header int = -1
+    pub rk_at int = -1
 
 struct RkShape
     rk_kind str
@@ -344,8 +347,8 @@ pub fn rk_explain(
             msg := "not analysed (AIL_OPT_OFF names bce, or this loop is a copy the optimizer made)"
             out.push(rk_line_of(files, place, "bce", msg))
         # Vector kernels (native.vec.1-2) and lanes (native.vec.3-11).
-        lanes := if inner and copies <= 1 then rk_lanes(fin, rk_sites(xf, lp)) else ""
-        if lanes != ""
+        lanes := if inner and copies <= 1 then rk_lanes(fin, rk_sites(xf, lp), rk_values(xf, lp), notes) else ""
+        if lanes != "" and (kernels.is_empty() or not lanes.starts_with("scalar:"))
             out.push(rk_line_of(files, place, "vec", lanes))
         elif inner and kernels.is_empty() and copies <= 1
             if reordered
@@ -376,6 +379,42 @@ fn rk_sites(f Func, lp LoopInfo) Set[int]
                 out.add(i.site)
     out
 
+## The values the instructions of `lp` make, and its header's parameters. The passes keep the numbers of the values of
+## the checked loop, so they name it where no check is left to do so.
+fn rk_values(f Func, lp LoopInfo) Set[int]
+    mut out := Set[int]()
+    for p in f.blocks[lp.header].params
+        out.add(p)
+    for b in lp.blocks
+        for i in f.blocks[b].insts
+            if i.dst >= 0
+                out.add(i.dst)
+    out
+
+## The innermost loop of `fin` that holds one of the sites `keys`, else the one that holds most of the values `made`,
+## else -1.
+fn rk_find(fin Func, loops List[LoopInfo], keys Set[int], made Set[int]) int
+    mut checked := -1
+    mut best := -1
+    mut most := 0
+    for k in 0..loops.len()
+        if not is_innermost(loops, loops[k])
+            continue
+        mut same := 0
+        for p in fin.blocks[loops[k].header].params
+            if made.contains(p)
+                same += 1
+        for b in loops[k].blocks
+            for i in fin.blocks[b].insts
+                if i.site >= 0 and keys.contains(i.site)
+                    checked = k
+                if i.dst >= 0 and made.contains(i.dst)
+                    same += 1
+        if same > most
+            most = same
+            best = k
+    if checked >= 0 then checked else best
+
 ## How many copies of site `key` the loop unrolling left outside every loop of `g` (native.unroll.1), or 0 when
 ## a loop of `g` still holds it.
 fn rk_unrolled(g Func, key int) int
@@ -397,19 +436,12 @@ fn rk_unrolled(g Func, key int) int
 ## function as the optimizer ends with it, or "" when they left it scalar. (A check that a later pass proves
 ## leaves the loop, so any of the loop's sites names it.) Bounds-check versioning (native.bce.1) puts guards in
 ## front of the checked loop; the check-free copy and the vector loops built in front of it (native.vec.4) are
-## what the guards' other edges reach before the loop's exits.
-fn rk_lanes(fin Func, keys Set[int]) str
-    if keys.is_empty()
-        return ""
+## what the guards' other edges reach before the loop's exits. A loop with no check to remove has no second copy: its
+## vector loops start at the block its own note names. A loop left scalar gives "scalar: " and the reason the
+## element pass noted for the check-free copy, or for the loop itself when there is none (tool.perf.1).
+fn rk_lanes(fin Func, keys Set[int], made Set[int], notes List[RkNote]) str
     loops := find_loops(fin)
-    mut checked := -1
-    for k in 0..loops.len()
-        if not is_innermost(loops, loops[k])
-            continue
-        for b in loops[k].blocks
-            for i in fin.blocks[b].insts
-                if i.site >= 0 and keys.contains(i.site)
-                    checked = k
+    checked := rk_find(fin, loops, keys, made)
     if checked < 0
         return ""
     lp := loops[checked]
@@ -429,6 +461,13 @@ fn rk_lanes(fin Func, keys Set[int]) str
         for t in ts
             if t != lp.header and not stop.contains(t)
                 pending.push(t)
+    mut own := ""
+    for nt in notes
+        if nt.rk_header == lp.header
+            own = nt.rk_why
+            if nt.rk_fast
+                pending.push(nt.rk_at)
+    mut copy_why := ""
     mut seen := Set[int]()
     mut four := false
     mut two := false
@@ -441,6 +480,9 @@ fn rk_lanes(fin Func, keys Set[int]) str
         if seen.contains(b) or stop.contains(b)
             continue
         seen.add(b)
+        for nt in notes
+            if nt.rk_header == b and not nt.rk_fast and copy_why == ""
+                copy_why = nt.rk_why
         for i in fin.blocks[b].insts
             if i.dst >= 0 and fin.vals[i.dst].is_vec4()
                 four = true
@@ -470,4 +512,5 @@ fn rk_lanes(fin Func, keys Set[int]) str
         return "2 elements a pass, then the scalar loop for what is left; each element gets the scalar loop's bits (native.vec.4)"
     if two or four
         return "pairs of the body's operations run in one vector register, each with the scalar bits (native.vec.3)"
-    ""
+    why := if copy_why != "" then copy_why else own
+    if why != "" then "scalar: {why}" else ""

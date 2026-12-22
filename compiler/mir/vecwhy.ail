@@ -1,0 +1,80 @@
+## Why the element loops of vecmap.ail left a loop scalar (ADR 1685, tool.perf.1), in the words `ail perf --explain`
+## prints after "scalar: ". `vmap_loop` gives one of these where it gives up, so a remark is the pass's own decision.
+## No text here says "elements": the examples of docs/spec find a loop that did run in lanes by that word.
+
+## Not an innermost loop: no remark.
+VW_OUTER := "an outer loop"
+VW_OFF := "AIL_OPT_OFF turned its pass off"
+VW_COUNT := "it is not a loop that counts up by 1 to a bound fixed before it (native.vec.4)"
+VW_BRANCH := "its body has a branch: an `if`, `and`, `or`, or a test that can stop the program (native.vec.4)"
+VW_STEP := "a counter in it steps by more than 1, or its step may overflow (native.vec.4)"
+VW_SIZE := "it mixes list types of different widths, or has one with no lanes; `float`, `int`, `f32` and `i32` have them (native.vec.4, native.vec.6)"
+VW_KIND := "it mixes `int` and `float` arithmetic (native.vec.6)"
+VW_INDEX := "an index is not a counter plus a value fixed in the loop (native.vec.8)"
+VW_BASE := "a list it reads or writes is fetched again on each pass; bind it to a name before the loop"
+VW_COUNTER := "it computes with its counter, not only indexes with it (native.vec.6)"
+VW_SCALAR := "it computes a value on each pass that no lane holds"
+VW_ORDER := "an operation that may overflow comes after a store (native.vec.6)"
+VW_MATH := "`exp`, `tanh`, `ln` or `erf` is called after a store, or on a value that is the same on every pass (native.vec.7)"
+VW_EXP32 := "`exp` of an `f32` runs in lanes only when every operation is one of `f32` (native.vec.14)"
+VW_STORES := "it stores to no list; a loop that only adds up keeps its order, and `xs.sum()` and `a.dot(b)` have lanes (native.vec.3)"
+
+fn vw_note(header int, at int, why str) RkNote
+    RkNote(
+        rk_key: -1,
+        rk_counted: true,
+        rk_fast: why == "",
+        rk_why: why,
+        rk_blockers: [],
+        rk_header: header,
+        rk_at: at,
+    )
+
+fn vw_long(n int) str
+    "its body has {n} operations, over the limit of {VMAP_LIMIT}; split it into two loops"
+
+fn vw_carried(g Func, p int) str
+    who := if g.names[p] != "" then "`{g.names[p]}`" else "a value"
+    "{who} carries a result from one pass to the next, so the passes can't run side by side (native.vec.4)"
+
+## The lists behind two accesses that may be one list.
+fn vw_same(g Func, defs List[Def], x int, y int) str
+    a := g.names[alias_list_root(g, defs, x)]
+    b := g.names[alias_list_root(g, defs, y)]
+    if a != "" and b != "" and a != b
+        return "`{a}` and `{b}` are used at different indexes, one of them is stored to, and they may be one list (native.fwd.4)"
+    "it stores to a list at one index and reads, at another, a list that may be the same one (native.fwd.4)"
+
+## An operation on values that are the same on every pass.
+fn vw_plain(g Func, i Inst) str
+    if i.op == "stx"
+        return "it stores a value that is the same on every pass, or one no lane holds (native.vec.4)"
+    vw_op(g, i)
+
+## The operation `i`, which has no form in lanes here.
+fn vw_op(g Func, i Inst) str
+    match i.op
+        "get" | "set" | "bounds" => "a list access in it keeps its bounds check (see the bounds remarks)"
+        "len" | "cap" | "data" => "it reads a list's length or address on each pass"
+        "load" => "it reads a field on each pass; bind it to a name before the loop"
+        "store" => "it writes a field on each pass"
+        "call" =>
+            if is_push_name(i.name)
+                "it pushes to a list whose length stays in memory (native.bce.6)"
+            else
+                "it calls `{i.name}`, which has no lanes"
+        "icall" => "it calls a function value"
+        "mul" | "div" | "rem" => "`int` `*`, `/` and `%` have no lanes (native.vec.6)"
+        "lt" | "le" | "gt" | "ge" | "eq" | "ne" | "select" => "it compares values, which has no lanes; `max` and `min` do (native.vec.12)"
+        "prim" => "it uses `{i.name}`, which has no lanes"
+        _ => "its operation `{i.op}` has no lanes, or works on values that are the same on every pass"
+
+## Why the body of `lp`, of more than one block, has no lanes: the first list access or call that keeps it so, else the branch.
+fn vw_blocks(g Func, lp LoopInfo) str
+    for b in lp.blocks
+        for i in g.blocks[b].insts
+            if i.op == "get" or i.op == "set" or i.op == "bounds" or i.op == "call" and not vmap_math(i.name)
+                if i.op == "call" and vmap_minmax(i.name)
+                    continue
+                return vw_op(g, i)
+    VW_BRANCH

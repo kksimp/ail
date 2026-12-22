@@ -1,0 +1,157 @@
+# native.vec.14, native.vec.8: a loop over eleven lists, eight of them written, runs in single-precision lanes with the bits
+# of the scalar loop (kksimp/ail#2731: it was the length of the body, not the number of lists, that kept it scalar).
+fn col8(
+    mut t0 List[f32],
+    mut t1 List[f32],
+    mut t2 List[f32],
+    mut t3 List[f32],
+    mut t4 List[f32],
+    mut t5 List[f32],
+    mut t6 List[f32],
+    mut t7 List[f32],
+    mut acc List[f32],
+    xdt List[f32],
+    dav List[f32],
+    b int,
+    n int,
+    k f32,
+)
+    for q in 0..n
+        x := xdt[q]
+        da := dav[q]
+        v0 := t0[b + q] * da + k * x
+        t0[b + q] = v0
+        v1 := t1[b + q] * da + k * x
+        t1[b + q] = v1
+        v2 := t2[b + q] * da + k * x
+        t2[b + q] = v2
+        v3 := t3[b + q] * da + k * x
+        t3[b + q] = v3
+        v4 := t4[b + q] * da + k * x
+        t4[b + q] = v4
+        v5 := t5[b + q] * da + k * x
+        t5[b + q] = v5
+        v6 := t6[b + q] * da + k * x
+        t6[b + q] = v6
+        v7 := t7[b + q] * da + k * x
+        t7[b + q] = v7
+        acc[q] = acc[q] + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7
+
+## The same with a test that leaves the loop, so it stays scalar.
+fn col8_scalar(
+    mut t0 List[f32],
+    mut t1 List[f32],
+    mut t2 List[f32],
+    mut t3 List[f32],
+    mut t4 List[f32],
+    mut t5 List[f32],
+    mut t6 List[f32],
+    mut t7 List[f32],
+    mut acc List[f32],
+    xdt List[f32],
+    dav List[f32],
+    b int,
+    n int,
+    k f32,
+)
+    for q in 0..n
+        if xdt[q] > 1.0e30
+            break
+        x := xdt[q]
+        da := dav[q]
+        v0 := t0[b + q] * da + k * x
+        t0[b + q] = v0
+        v1 := t1[b + q] * da + k * x
+        t1[b + q] = v1
+        v2 := t2[b + q] * da + k * x
+        t2[b + q] = v2
+        v3 := t3[b + q] * da + k * x
+        t3[b + q] = v3
+        v4 := t4[b + q] * da + k * x
+        t4[b + q] = v4
+        v5 := t5[b + q] * da + k * x
+        t5[b + q] = v5
+        v6 := t6[b + q] * da + k * x
+        t6[b + q] = v6
+        v7 := t7[b + q] * da + k * x
+        t7[b + q] = v7
+        acc[q] = acc[q] + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7
+
+fn row(n int, by int) List[f32]
+    [(((i * 37 + by) % 101).to_float() * 0.173 - 8.0).to_f32() for i in 0..n]
+
+fn main()
+    mut bad := 0
+    for n in [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 33, 70]
+        x := row(n, 3)
+        d := row(n, 11)
+        k := 0.37.to_f32()
+        mut s0 := row(n + 5, 0)
+        mut s1 := row(n + 5, 1)
+        mut s2 := row(n + 5, 2)
+        mut s3 := row(n + 5, 3)
+        mut s4 := row(n + 5, 4)
+        mut s5 := row(n + 5, 5)
+        mut s6 := row(n + 5, 6)
+        mut s7 := row(n + 5, 7)
+        mut sa := row(n, 9)
+        mut t0 := row(n + 5, 0)
+        mut t1 := row(n + 5, 1)
+        mut t2 := row(n + 5, 2)
+        mut t3 := row(n + 5, 3)
+        mut t4 := row(n + 5, 4)
+        mut t5 := row(n + 5, 5)
+        mut t6 := row(n + 5, 6)
+        mut t7 := row(n + 5, 7)
+        mut ta := row(n, 9)
+        col8(
+            mut s0,
+            mut s1,
+            mut s2,
+            mut s3,
+            mut s4,
+            mut s5,
+            mut s6,
+            mut s7,
+            mut sa,
+            x,
+            d,
+            5,
+            n,
+            k,
+        )
+        col8_scalar(
+            mut t0,
+            mut t1,
+            mut t2,
+            mut t3,
+            mut t4,
+            mut t5,
+            mut t6,
+            mut t7,
+            mut ta,
+            x,
+            d,
+            5,
+            n,
+            k,
+        )
+        if sa != ta
+            bad += 1
+        if s0 != t0
+            bad += 1
+        if s1 != t1
+            bad += 1
+        if s2 != t2
+            bad += 1
+        if s3 != t3
+            bad += 1
+        if s4 != t4
+            bad += 1
+        if s5 != t5
+            bad += 1
+        if s6 != t6
+            bad += 1
+        if s7 != t7
+            bad += 1
+    print("eight states: {bad} differ")

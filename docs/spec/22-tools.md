@@ -2016,7 +2016,8 @@ was unrolled ([native.unroll.1](23-native.md)); whether the loop runs in a
 vector kernel ([native.vec.1](23-native.md)), in vector lanes several elements
 a pass ([native.vec.4](23-native.md)), with pairs of its operations in one
 vector register ([native.vec.3](23-native.md)) or as one byte-dot call
-([native.vec.9](23-native.md)); whether its list
+([native.vec.9](23-native.md)), and, for a loop that runs in none of these, the first
+thing that kept it out of the lanes; whether its list
 headers are kept in registers ([native.bce.11](23-native.md)); whether the checker
 finds its iterations independent ([conc.par.6](11-concurrency.md)); and each
 call that stays in it with the reason it was not inlined. Before the loops it
@@ -2028,7 +2029,7 @@ rule. `FILE` must pass `ail check`, except that it may be a module with no
 `main` (`mod.main.1` is not held against it), so a function of a library can
 be explained. The exit status is 0, or 2 for a bad call,
 a file that does not check, or a `FN` the program does not have, which lists the
-functions it has. The wording is non-normative. *(ADR 1021)*
+functions it has. The wording is non-normative. *(ADR 1021, ADR 1685)*
 
 **tool.perf.2** — The remarks are the decisions the optimizer's own passes
 made, not a second analysis, so they cannot disagree with the executable
@@ -2094,6 +2095,29 @@ fn axpy(mut y List[float], a float, x List[float])
 fn main()
     mut y := [1.0, 2.0, 3.0, 4.0, 5.0]
     axpy(mut y, 0.5, [2.0, 2.0, 2.0, 2.0, 2.0])
+    print(y)
+```
+
+A loop with no bounds check to remove is found too, and one that stays scalar says why (here `t` carries a result):
+
+```ail tool=perf,--explain,squares,FILE expect=elements rules=tool.perf.1,tool.perf.2,native.vec.4
+fn squares(y List[float]) List[float]
+    [y[i] * y[i] for i in 0..y.len()]
+
+fn main()
+    print(squares([1.0, 2.0, 3.0, 4.0, 5.0]))
+```
+
+```ail tool=perf,--explain,decay,FILE expect=carries rules=tool.perf.1,tool.perf.2
+fn decay(mut y List[float], x List[float])
+    mut t := 0.0
+    for i in 0..y.len().min(x.len())
+        t = t * 0.5 + x[i]
+        y[i] = t
+
+fn main()
+    mut y := [0.0, 0.0, 0.0]
+    decay(mut y, [1.0, 2.0, 3.0])
     print(y)
 ```
 
