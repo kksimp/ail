@@ -289,7 +289,7 @@ collector would collect, and pays the mark while it runs.
    the block's own page, and rejects a header whose size does not fit the
    block. `gc_inc_mark_cas` does its common cases inline: a page of one small
    class or of leaf blocks.
-   Amended 2026-12-22: the rest of a large object (point 5) is looked up with
+   Amended 2026-12-22: the rest of a large object (point 4) is looked up with
    `gc_inc_find` too. It used `gc_find`, so a thread that went on with an object
    while another moved its class to a new page could find no block and read
    address 0 (`task_park_net` crashed in about 1 of 6,000 runs on 8 threads). An
