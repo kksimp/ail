@@ -1,0 +1,86 @@
+## An `any Account?` is a value: a copy that changes leaves the first one as it was.
+## trait.any.1, own.val.1: an optional trait object in a local, a field, a list, and from `get`, `min` and `find`.
+
+trait Account
+    fn pay(mut self, cents int)
+    fn show(self) str
+
+struct Till
+    cents int
+
+struct Ledger
+    entries List[int]
+
+impl Account for Till
+    fn pay(mut self, cents int)
+        self.cents += cents
+    fn show(self) str
+        "till {self.cents}"
+
+impl Account for Ledger
+    fn pay(mut self, cents int)
+        self.entries.push(cents)
+    fn show(self) str
+        "ledger {self.entries}"
+
+struct Slot[T]
+    v T?
+
+fn the[T](a T?) T
+    a else unreachable("no account")
+
+fn wrap[T](a T, yes bool) T?
+    if yes then a else none
+
+fn paid(a any Account, cents int) any Account
+    mut b := a
+    b.pay(cents)
+    b
+
+fn main()
+    for start in [0, 1]
+        mut all := List[any Account]()
+        all.push(Till(cents: 10))
+        all.push(Ledger(entries: [10]))
+        a := all.get(start)
+        mut b := a
+        if x := b
+            b = paid(x, 5)
+        print("{the(a).show()} | {the(b).show()} | {all[start].show()}")
+
+        slot := Slot[any Account](v: a)
+        mut other := slot
+        if x := other.v
+            other.v = paid(x, 7)
+        print("{the(slot.v).show()} | {the(other.v).show()}")
+
+        mut taken := slot.v else all[0]
+        taken.pay(9)
+        print("{the(slot.v).show()} | {taken.show()}")
+
+        many := [a, b]
+        mut changed := many
+        if x := changed[0]
+            changed[0] = paid(x, 1)
+        print("{the(many[0]).show()} | {the(changed[0]).show()}")
+
+        mut by_name := Map[str, any Account]()
+        by_name["x"] = all[start]
+        mut got := by_name.get("x") else all[0]
+        got.pay(3)
+        print("{by_name["x"].show()} | {got.show()}")
+
+        mut low := all.min(by: |x| x.show().len()) else all[1]
+        low.pay(2)
+        mut found := all.find(|x| x.show().len() > 7) else all[0]
+        found.pay(4)
+        mut back := all.reversed()
+        back[start].pay(6)
+        print("{all[0].show()} {all[1].show()} | {low.show()} {found.show()} {back[start].show()}")
+
+        mut mine := all[start]
+        kept := wrap(mine, true)
+        mine.pay(8)
+        mut out := kept else all[0]
+        out.pay(1)
+        print("{all[start].show()} | {mine.show()} | {the(kept).show()} | {out.show()}")
