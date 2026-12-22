@@ -1,10 +1,10 @@
 # compiler
 entry: main in main.ail
-tests: 13 (`ail test` lists them)
+tests: 15 (`ail test` lists them)
 
 ## (root) (93 items)
 
-## a64 (535 items)
+## a64 (537 items)
 
 ## api (346 items)
 
@@ -20,7 +20,7 @@ tests: 13 (`ail test` lists them)
 
 ## checktests (30 items)
 
-## codegen (97 items)
+## codegen (98 items)
 
 ## derive (45 items)
 
@@ -36,13 +36,13 @@ tests: 13 (`ail test` lists them)
 
 ## fixrun (18 items)
 
-## fmt (72 items)
+## fmt (74 items)
 
 ## help (14 items)
 
 ## load (197 items)
 
-## mir (1631 items)
+## mir (1640 items)
 
 ## msl (55 items)
 
@@ -50,7 +50,7 @@ tests: 13 (`ail test` lists them)
 
 ## pkg (76 items)
 
-## ptx (79 items)
+## ptx (81 items)
 
 ## scaffold (9 items)
 

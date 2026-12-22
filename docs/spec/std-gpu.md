@@ -1189,11 +1189,17 @@ fn main() ! gpu.GpuError
 `nvcuda.dll` on Windows, both found by one `extern c` declaration, `ffi.load.1`): device 0, or the number in `AIL_CUDA_DEVICE`.
 It fails with a `GpuError` of this rule where there is no driver or no device; off macOS, `gpu.open()` opens it where a CUDA
 driver finds a device, and the Vulkan device otherwise; `AIL_GPU=cuda` or `AIL_GPU=vulkan` picks the host. The device gives the same `buffer`, `upload`, `run` and `run_all` as the other hosts; its
-buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
-wrote. A `run_all` of translated kernels (std.gpu.61) with the same kernels, threads and argument sizes as the run before
+buffers are device memory, and its jobs run in order, each seeing what the ones before it
+wrote. The host's writes to a buffer go through 16 MiB of page-locked memory and return once the bytes are there, so
+the device copies them while the program goes on, and jobs run later see them; reads wait for the work before
+them and come back the same way (`AIL_CUDA_STAGE=0` leaves both to the driver, for timing). One task at a time writes or
+reads a device's buffers. A `run_all` with the same kernels, threads and argument sizes as a run before
 it is replayed as one CUDA graph captured from that shape (`AIL_CUDA_GRAPH=0` turns this off); the results are the same.
-The graphs of the last N shapes run twice are kept (`AIL_GPU_REPLAY_SLOTS=N`, 1 to 16, default 1 for now; 1 keeps only the last run's
-shape), so decode steps and short passes taken in turn each replay their own. A graph's stream waits for the copies made
+For that every kernel, translated from MSL (std.gpu.61) or not, reads its buffers' addresses, constants and thread count
+from an argument block in device memory (`ptx.from_spirv_block`; `AIL_CUDA_BLOCK=0` passes those of the SPIR-V kernels by
+value, and their runs are then not replayed).
+The graphs of the last N shapes run twice are kept (`AIL_GPU_REPLAY_SLOTS=N`, 1 to 64, default 32; 1 keeps only the last run's
+shape), so decode steps and short passes taken in turn, or layers with different numbers of jobs, each replay their own. A graph's stream waits for the copies made
 before it (the argument blocks and buffer writes go on the legacy stream; `AIL_GPU_CU_ORDER=0` drops the wait, for timing).
 Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`, or
 `ptx.from_spirv_for(words, cc)` for the device's compute capability, which picks its tensor-core instructions) into PTX that
@@ -1201,7 +1207,7 @@ the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` 
 sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
 no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
-tests/cases/std_gpu_cuda.ail translates every kernel and, with a device, compares `block_u4i8` with the CPU. *(ADR 1494)*
+tests/cases/std_gpu_cuda.ail translates every kernel and, with a device, compares `block_u4i8` with the CPU, launched and replayed. *(ADR 1494, ADR 1661)*
 
 ```ail rules=std.gpu.58 norun
 use std.gpu
@@ -1230,7 +1236,7 @@ argument blocks (std.gpu.61) go in one mapped buffer kept and grown between subm
 translated kernels and whose kernels, thread counts, threadgroup widths and argument block sizes match the previous
 such run (in the same order, with the same argument buffer) writes its argument blocks and submits the command buffer
 recorded for that run again; `AIL_VK_REPLAY=0` records every run. The command buffers of the last N shapes run twice
-are kept, as CUDA's graphs (`AIL_GPU_REPLAY_SLOTS`, std.gpu.58). `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
+are kept, as CUDA's graphs (`AIL_GPU_REPLAY_SLOTS`, std.gpu.58; default 1 here). `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
 record and submit times, the device time between timestamps around the jobs and the wall time; `2` also prints each
 job's device time and records every run. Neither changes a result. `dev.force_local()` makes any
 Vulkan device keep uploads in device memory and read its buffers through that copy, for testing; on Metal it does

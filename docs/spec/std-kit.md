@@ -38,8 +38,9 @@ fires when the button is released over the hit it was pressed on (`Press`, or
 `Toggle`, `Step`, `Pick` by the hit's `part`); a host that sends no `down`
 fires on `click`; a `slider` hit sends `Value` while it is dragged and
 `Value` with `done` on release (`slider_value`); a `popup` hit opens
-`Ui.popup` (`popup_of`: `-` a divider, `✓ ` a check mark) and the host's
-answer is `Pick` by index; `appearance` switches the palette; `move` and
+`Ui.popup` over the event's canvas (`popup_of`: `-` a divider, `✓ ` a check
+mark), `Ui.popup_for` is the widget it is for, and the host's answer is that
+widget's `Pick` by index; `appearance` switches the palette; `move` and
 `leave` keep `hover`. *(ADR 1637)*
 
 **std.kit.4** — `Ui.text_w(c, text, size, weight)` is a width the host measured
@@ -99,7 +100,10 @@ keep the selection in step and group typing into undo steps (`undo`,
 `word_right`, `is_word`) and line. `wrap_line` wraps a line as AppKit does
 (after the last space or hyphen that fits; a longer word breaks between
 graphemes) into `Row`s that map columns to x (`x_of`, `col_at`). `Widths`
-caches the host's measured runs and lists the ones to ask for. *(ADR 1637)*
+caches the host's measured runs and lists the ones to ask for.
+`is_typed(name)` says whether a `key` event's text is a typed character: one
+grapheme, not a named key, a control character or a macOS stand-in for a key
+with no character (U+F700 to U+F7FF). *(ADR 1637)*
 
 **std.kit.11** — `std.kit.field`: a `Field` (`new_field(id, text,
 max_lines)`) is one line that scrolls across, or a box that grows to
@@ -108,7 +112,7 @@ max_lines)`) is one line that scrolls across, or a box that grows to
 when a click gives or takes the focus; Shift- or Option-Return adds a line
 in a box. It takes the macOS and Emacs keys, selects by drag and by double
 and triple click, copies through the host (`take_lines`) and has a context
-menu (`popup`). `text_field` draws it in a rounded border with a focus ring.
+menu (`popup`), which opens over the canvas the click was in. `text_field` draws it in a rounded border with a focus ring.
 A focused field draws a `Caret` op and the I-beam `Cursor` (std.app.41,
 std.app.44), and draws `compose` text underlined at the caret. *(ADR 1637)*
 

@@ -75,3 +75,18 @@ and it builds tensors from lists. PyTorch's AVX2 `f32` GEMM reaches about 100 GF
   ail-llm's voice converter: its pitch network (3x3 image convolutions), 4 threads, 0.97 -> 0.74 s a 10 s clip.
 - **Rejected:** the image as the panels and the weights as the heads (each window still needs its own copy);
   tiles of two to five heads in the kernel (one short tile a call, under 7% of the heads in these shapes).
+
+## Amendment 2026-12-22: a convolution's windows in place, singles in and out
+
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)). Rule number provisional until the integrator
+  assigns one.
+- **`out.mm32_conv(q, at, rep, step, k, w, wb, n)`** (type.bytes.103): a head is `k` numbers at each start of `at`, heads
+  `step` apart, read where they are by the same register tiles (`rt.vec_mm32c`: broadcasts from six head addresses
+  instead of a packed tile). A 2-D convolution had to copy every input three times to line its rows up for
+  `mm32_panels_at`, then narrow, pack and widen; with few output channels that was more work than the products.
+- **Measured** (one thread, 4-core cloud Xeon, best of 9, one image row of a 3x3 convolution, gathered for
+  `mm32_panels_at` -> in place): 128 pixels of 16 channels 36 -> 77 GF/s, 64 of 32 51 -> 80, 32 of 64 60 -> 77, 16 of 128
+  66 -> 81. ail-llm's pitch network, 4 threads, 10 s clip: 0.76 -> 0.51 s on top of the amendment above.
+- **Rejected:** a start list on `mm32_panels_at` (its lists are doubles; the narrowing is half of what this removes); a 2-D
+  convolution as one call (padding, strides, dilation and strips are the caller's; the starts cover them all);
+  packing still, but from singles (the copy stays).

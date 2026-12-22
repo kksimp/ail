@@ -1,0 +1,30 @@
+## `out.mm32_conv(q, at, rep, step, k, w, wb, n)` on a `List[f32]` (type.bytes.103): the checks (`rt.nn_mm32c_check`; a
+## failure is `rt.nn_trap` in a cold block), then `rt.nn_mm32c` (rt/native/nn_mm32c.ail) with the weights' address.
+use ast
+
+fn Lower.mm32c_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast.Pos) Val?
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    xs := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if xs.ty != Ty.List(Ty.F32)
+        return none
+    q := self.nn_singles(args[0].value)?
+    ts := deref_use(self.lower_value(args[1].value, Ty.List(Ty.Int))?, expr_pos(args[1].value))
+    if ts.ty != Ty.List(Ty.Int)
+        return none
+    rep := self.nn_int(args[2].value)?
+    step := self.nn_int(args[3].value)?
+    k := self.nn_int(args[4].value)?
+    w := self.nn_cache(args[5].value)?
+    wb := self.nn_int(args[6].value)?
+    n := self.nn_int(args[7].value)?
+    code := call(
+        "rt.nn_mm32c_check",
+        [self.nn_len(q).id, ts.id, rep.id, step.id, k.id, w[0].id, wb.id, n.id],
+        Ty.Int,
+    )
+    self.nn_guard(code, name, "type.bytes.103", npos)
+    at := op("add", [w[1].id, wb.id], Ty.Int)
+    call("rt.nn_mm32c", [xs.id, q.id, ts.id, rep.id, step.id, k.id, at, n.id], Ty.Unit)
+    Val(id: -1, ty: Ty.Unit)

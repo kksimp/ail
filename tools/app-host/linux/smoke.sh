@@ -17,6 +17,7 @@ fi
 r="$("$root/tests/ui/host_conformance.sh" linux "$exe")"
 echo "$r"
 [ "$r" = "conformance: GREEN" ] || { echo "smoke: RED"; exit 1; }
+"$root/tests/ui/host_memory.sh" "$exe" || { echo "smoke: RED"; exit 1; }
 
 # std.gfx.8: a 4 by 4 surface of two buffers behind a 4096-byte guard; the host maps it, sizes the
 # canvas to it, and answers each drawn frame with `vsync`.

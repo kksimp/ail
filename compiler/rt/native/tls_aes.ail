@@ -33,6 +33,14 @@ AS_E := 256
 AS_T := 320
 AS_SIZE := 464
 
+# Scratch of one call, in this thread's `OS_AES` area: a padded last part (128 bytes), the key stream and its counter
+# blocks (512), the tag's working blocks (64), the tag expected (16) and the header protection block (64).
+AT_PAD := 0
+AT_KS := 128
+AT_TAG := 640
+AT_WANT := 704
+AT_HP := 720
+
 fn aes_rep(m int) int
     m.bit_or(m.shl(16)).bit_or(m.shl(32)).bit_or(m.shl(48))
 
@@ -166,7 +174,7 @@ fn aes_blocks(ak int, src int, n int, dst int, sc int)
         if n % 16 == 0
             aes_hw_blocks(ak + AK_HW, load64(ak + AK_NR), src, n / 16, dst)
             return
-        pad := alloc_raw(128, KIND_BYTES)
+        pad := os_scratch(OS_AES + AT_PAD)
         for i in 0..16
             store64(pad + 8 * i, 0)
         copy_bytes(pad, src, n)
@@ -302,7 +310,7 @@ fn aes_ghash_data(ak int, yp int, p int, n int)
         aes_ghash_block(ak, yp, p + i)
         i += 16
     if i < n
-        pad := alloc_raw(24, KIND_BYTES)
+        pad := os_scratch(OS_AES + AT_PAD)
         store64(pad, 0)
         store64(pad + 8, 0)
         copy_bytes(pad, p + i, n - i)
@@ -316,7 +324,7 @@ fn aes_ctr(ak int, nonce int, ctr0 int, src int, n int, dst int, sc int)
     mut span := if load64(ak + AK_HWF) != 0 then 256 else 64
     if n < span
         span = (n + 15) / 16 * 16
-    ks := alloc_raw(2 * span, KIND_BYTES)
+    ks := os_scratch(OS_AES + AT_KS)
     cb := ks + span
     mut done := 0
     mut ctr := ctr0
@@ -340,7 +348,7 @@ fn aes_ctr(ak int, nonce int, ctr0 int, src int, n int, dst int, sc int)
 ## The GCM tag over `aad` and the ciphertext `ct` into `out` (16 bytes).
 fn aes_gcm_tag(ak int, nonce int, aad int, an int, ct int, cn int, out int, sc int)
     # One block: the hash (16 bytes), the lengths, the first counter block and its mask.
-    t := alloc_raw(64, KIND_BYTES)
+    t := os_scratch(OS_AES + AT_TAG)
     yp := t
     lens := t + 16
     cb := t + 32
@@ -379,7 +387,7 @@ fn aes_gcm_open(ak int, nonce int, aad int, an int, sealed int, n int, out int) 
         return -1
     cn := n - 16
     sc := aes_scratch(ak)
-    want := alloc_raw(16, KIND_BYTES)
+    want := os_scratch(OS_AES + AT_WANT)
     aes_gcm_tag(ak, nonce, aad, an, sealed, cn, want, sc)
     if not tls_ct_eq(want, sealed + cn, 16)
         return -1

@@ -27,6 +27,9 @@ makes each conv one product whose keys are overlapping windows of the input.
    256 by 16, since a last conv to 2 channels would leave most of a wide tile idle. `AIL_GPU_CONV_TILE=64` keeps the
    first kernel's 64 by 64 tiles for comparison: a thread there reads 8 shared numbers a step for 16 sums, in
    the wide tile 16 for 64.
+   On Metal the wide tile is 64 keys by 128 heads with the loops over a thread's sums unrolled: Metal leaves the 8 by 8
+   loops as loops, and an M2 then takes 246 ms for a large shape against 22 ms (added when that change landed).
+   `AIL_GPU_CONV_TILE=128` takes the 128 by 128 tile there too.
 5. Sums are `f32` fused multiply-adds in the order of the numbers, the same in every tile. There is no promise of the
    CPU's bits: the tests hold the result within `1e-3` of convs computed in AIL.
 6. The kernel is MSL, compiled by Metal and translated by `std.gpu.msl` for Vulkan and CUDA.

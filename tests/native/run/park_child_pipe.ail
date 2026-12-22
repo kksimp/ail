@@ -1,0 +1,42 @@
+## conc.task.13 (ADR 1516): a task that reads a child's output shares its worker with a task
+## parked in `accept` on it. The child answers only what the accepted connection sends, so a
+## read that held the one worker would wait for good, as on Windows with `AIL_PARK=1`.
+use std.env
+use std.net
+use std.proc
+
+fn relay(l net.Listener, line_in Channel[str])
+    c := l.accept() else return
+    got := c.read_line() else return
+    line_in.send("{got else "nothing"}\n")
+    c.close()
+
+fn watch(out Channel[str], seen Channel[str])
+    for line in out
+        seen.send(line)
+    seen.close()
+
+fn main() !
+    if env.args() == ["child"]
+        # `ready` first: the parent then knows its reader has begun.
+        print("ready")
+        got := io.read_line() else "end"
+        print("child got {got}")
+        return
+    task.set_threads(1)
+    exe := env.executable() else
+        print("no executable path")
+        return
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":").last() else "0").to_int() else 0
+    ch := proc.start(exe, ["child"])?
+    seen := Channel[str](8)
+    g := TaskGroup()
+    g.add(spawn relay(l, ch.stdin))
+    g.add(spawn watch(ch.out, seen))
+    print(seen.recv() else "closed")
+    c := net.connect("127.0.0.1", port)?
+    c.write("hello\n")?
+    print(seen.recv() else "closed")
+    c.close()
+    l.close()
