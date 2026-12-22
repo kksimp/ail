@@ -241,6 +241,7 @@ and the resume did both again. A worker whose task parks is not blocked: it runs
 2. **A queued task gets a turn.** The worker those waits used to wake also kept the queue moving. A worker now takes a
    queued task after 64 parked tasks in a row (`PARK_TURNS`); without that, tasks that keep waking each other
    would hold a queued one back for good. Test: `tests/native/threads1/task_park_queue`.
+   With `AIL_PARK=0` and one worker that can still happen, as it did before this change.
 3. **No wake is slept through.** A worker looks at its wake ring once more after it says it is about to sleep. A
    wake in between found it awake, poked nobody, and waited for the 1 ms look.
 4. **One system call less.** A channel, `select` or mutex waiter's word has one waiter; when that task is parked its
