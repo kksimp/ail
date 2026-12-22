@@ -902,8 +902,8 @@ batch has under 96 threadgroups, are those of the flash attention above. Each ou
 with correctly rounded `exp2` (tools/gpu/test_flashmx.sh runs the kernel as C++ in Apple's fragment layout), `1e-4` on a GPU
 (tests/cases/std_gpu_flash_mx.ail; `2e-3` with `qh` or `qt`). With `FlashMx.win` (the word `win`) a job takes a ninth
 constant, `win`: above 0, query token `t` (its index in the batch) attends only to positions `t - win` to `t + win`, besides
-the causal limit; 0 is no window. Attention with no causal limit sets `pos0` to the key positions less 1 and `span` to the key
-positions. A query with no position in its window gets zeros. The chosen tokens are those
+the causal limit; 0 is no window. Attention with no causal limit takes one part, `pos0` the key positions less 1 and `span` the key
+positions. With one part a query with no position in its window gets zeros. The chosen tokens are those
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
 precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both
 float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps and batches of 2, 4 and 8

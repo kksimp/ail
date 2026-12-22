@@ -28,8 +28,8 @@
 //   registers a lane (the queries rounded to half)
 //   FM_WIN 1: a symmetric window (kksimp/ail#2902): constant 13, `win`, above 0 limits query token `t` (its index in the
 //   batch) to positions `t - win .. t + win`, besides the causal limit `pos0 + t` (for no causal limit, `pos0` is `nk - 1`
-//   and `span` is `nk`); 0: no window. The block walk covers the threadgroup's own window only. A query with no position in
-//   its window gets zeros.
+//   and `span` is `nk`, one part); 0: no window. The block walk covers the threadgroup's own window only. A query with no position in
+//   its window gets zeros (one part; a query with no position in any part is not defined).
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;

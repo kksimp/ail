@@ -24,7 +24,14 @@ VARIANTS := [
     "64 64 32 xf q8",
 ]
 
-FLASH := ["32 1 4 nopf win", "32 1 4 win", "16 1 4 nopf win", "16 1 8 kf qt win", "16 1 8 win", "32 2 4 win"]
+FLASH := [
+    "32 1 4 nopf win",
+    "32 1 4 win",
+    "16 1 4 nopf win",
+    "16 1 8 kf qt win",
+    "16 1 8 win",
+    "32 2 4 win",
+]
 
 fn floats(dev gpu.Device, n int) gpu.Buffer ! gpu.GpuError
     b := dev.buffer(4 * n)?
@@ -91,22 +98,56 @@ fn main() ! gpu.GpuError
     for bt in [32, 64]
         for halfw in [false, true]
             pipe := quant.gemm_k_pipeline(dev, 8, bt, halfw)?
-            jobs := [quant.gemm_k_job(pipe, ws[i], x, bias, base, shapes[i][0], shapes[i][1], s, false, bt, shapes[i][2], shapes[i][3], []) for i in 0..shapes.len()]
+            jobs := [
+                quant.gemm_k_job(
+                    pipe,
+                    ws[i],
+                    x,
+                    bias,
+                    base,
+                    shapes[i][0],
+                    shapes[i][1],
+                    s,
+                    false,
+                    bt,
+                    shapes[i][2],
+                    shapes[i][3],
+                    [],
+                )
+                for i in 0..shapes.len()
+            ]
             t := timed(dev, jobs, reps)?
             print("gemm_u4f tile {bt} halfw {halfw}: {t:.2} ms ({2.0 * macs / t / 1000000000.0:.2} TFLOP/s); 24 layers {24.0 * t:.0} ms")
-    ref := base.read_f32(s * 2048)
+    reference := base.read_f32(s * 2048)
     mut top := 0.0
-    for v in ref
+    for v in reference
         top = top.max(v.abs())
     for name in VARIANTS
         g := quant.gemm_x_parse(name)
         pipe := quant.gemm_x_pipeline(dev, g)?
-        jobs := [quant.gemm_x_job_q8(pipe, g, ws[i], x, bias, out, shapes[i][0], shapes[i][1], s, false, shapes[i][2], shapes[i][3], []) for i in 0..shapes.len()]
+        jobs := [
+            quant.gemm_x_job_q8(
+                pipe,
+                g,
+                ws[i],
+                x,
+                bias,
+                out,
+                shapes[i][0],
+                shapes[i][1],
+                s,
+                false,
+                shapes[i][2],
+                shapes[i][3],
+                [],
+            )
+            for i in 0..shapes.len()
+        ]
         t := timed(dev, jobs, reps)?
         got := out.read_f32(s * 2048)
         mut off := 0.0
         for i in 0..got.len()
-            off = off.max((got[i] - ref[i]).abs())
+            off = off.max((got[i] - reference[i]).abs())
         print("gemm_mx {g.name()}: {t:.2} ms ({2.0 * macs / t / 1000000000.0:.2} TFLOP/s); 24 layers {24.0 * t:.0} ms; off {off / top:.5}")
 
     # 2. Attention: queries of 16 heads, keys and values of 8

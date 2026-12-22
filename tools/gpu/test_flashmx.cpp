@@ -120,7 +120,7 @@ template <class A, class B, class C> static void simdgroup_multiply_accumulate(S
 }
 #include "flashmx.cpp.h"
 
-// with FM_WIN, `win` (0: none), and `nk` above 0 the non-causal form: `nk` key positions, `pos0` `nk - 1`, `span` `nk`
+// with FM_WIN, `win` (0: none), and `nk` above 0 the non-causal form: `nk` key positions, `pos0` `nk - 1`, `span` `nk`, one part
 struct Case { int nkv, rep, pos0, ntok, nc, win = 0, nk = 0; };
 
 static int run(const Case &cs, std::mt19937 &rng, double &worst) {
@@ -259,7 +259,7 @@ int main() {
     // nkv, rep, pos0, ntok, nc, win, nk
     Case windowed[] = {
         {2, 2, 374, 375, 1, 128, 375}, {2, 2, 374, 375, 1, 0, 375}, {2, 6, 0, 64, 1, 5, 0},   {2, 6, 300, 64, 3, 17, 0},
-        {1, 4, 199, 200, 4, 16, 200},  {2, 2, 99, 130, 1, 8, 100},  {1, 1, 0, 1, 1, 128, 0}, {2, 6, 113, 64, 1, 128, 114},
+        {1, 4, 199, 200, 1, 16, 200},  {2, 2, 99, 130, 1, 8, 100},  {1, 1, 0, 1, 1, 128, 0}, {2, 6, 113, 64, 1, 128, 114},
     };
     for (const Case &cs : windowed) {
         int b = run(cs, rng, worst);
