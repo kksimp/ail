@@ -10,8 +10,9 @@
 ##
 ## A threadgroup of 256 threads makes a tile of 128 keys by 128 heads (8 x 8 sums a thread), 8 numbers a step through
 ## threadgroup memory; a conv of at most 16 heads uses tiles of 256 keys by 16 heads (16 x 1 a thread). Sums are f32 fused
-## multiply-adds in the order of the numbers. `AIL_GPU_CONV_TILE=64` takes the first kernel's 64 x 64 tiles (4 x 4 a
-## thread, 16 numbers a step) for every conv instead. The MSL runs on Metal, and on Vulkan and CUDA through `std.gpu.msl`.
+## multiply-adds in the order of the numbers. On Metal every conv takes the first kernel's 64 x 64 tiles (4 x 4 a thread, 16
+## numbers a step): 128 x 128 is 10 times slower on an M2. `AIL_GPU_CONV_TILE=64` or `128` picks the tiles on any device.
+## The MSL runs on Metal, and on Vulkan and CUDA through `std.gpu.msl`.
 ##
 ##     dev := gpu.open()?
 ##     cv := conv.open(dev)?
@@ -49,13 +50,14 @@ pub struct Shape
 
 ## Compiles the kernels for `dev` (std.gpu.67).
 pub fn open(dev gpu.Device) Conv ! gpu.GpuError
-    narrow := dev.pipeline("#define CV_TM 256\n#define CV_TN 16\n{CONV_MSL}", "conv_win_f32")?
-    if (env.get("AIL_GPU_CONV_TILE") else "") == "64"
+    tile := env.get("AIL_GPU_CONV_TILE") else ""
+    if tile == "64" or (tile != "128" and dev.msl() and not dev.spirv())
         p := dev.pipeline(
             "#define CV_TM 64\n#define CV_TN 64\n#define CV_TK 16\n{CONV_MSL}",
             "conv_win_f32",
         )?
         return Conv(wide: p, narrow: p, tm: 64, tn: 64)
+    narrow := dev.pipeline("#define CV_TM 256\n#define CV_TN 16\n{CONV_MSL}", "conv_win_f32")?
     Conv(wide: dev.pipeline(CONV_MSL, "conv_win_f32")?, narrow: narrow, tm: 128, tn: 128)
 
 ## The job of one product (std.gpu.67): weights `w` (`heads * k` f32), activations `x`, bias `b` (`heads`), snake
