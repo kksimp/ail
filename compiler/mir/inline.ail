@@ -124,22 +124,27 @@ fn inline_calls(mut out Module) Map[str, int]
     # call gets is the original, whichever function was finished first.
     mut leaves := Set[str]()
     mut bodies := Map[str, Func]()
-    for f in out.funcs
-        if inlinable(f) and not opt_off("inline")
-            leaves.add(f.name)
-            bodies[f.name] = f
+    leaf_bodies(out, INLINE_ANY, mut leaves, mut bodies)
     wide := wide_candidates(out, leaves)
-    for f in out.funcs
-        if wide.sizes.contains(f.name)
-            bodies[f.name] = f
+    wide_bodies(out, wide.sizes, mut bodies)
     build_phase("inline: closures and small calls ready")
     if not opt_off("sroa")
         for _ in 0..2
             expand_allocating(mut out)
     build_phase("inline: allocating calls")
+    no_wide := Wide(sizes: Map[str, int](), single: Set[str](), lane: Set[str]())
     for k in 0..out.funcs.len()
         mut f := out.funcs[k]
-        budget := expand_wide(mut f, leaves, wide, bodies, mut out.sites)
+        # A runtime function (`rt.dispatch`, which calls each `spawn` site's `task.K`) takes leaves only: later passes
+        # leave runtime functions as they are, so a copied call there would miss the result object `sret_convert`
+        # gives its callee (native.stack.2), and crash.
+        budget := if f.name.starts_with("rt.") then expand_wide(
+            mut f,
+            leaves,
+            no_wide,
+            bodies,
+            mut out.sites,
+        ) else expand_wide(mut f, leaves, wide, bodies, mut out.sites)
         unrolled := unroll_self(mut f, mut out.sites)
         mut scalar := false
         if not f.name.starts_with("rt.") and not opt_off("sroa")
@@ -155,6 +160,35 @@ fn inline_calls(mut out Module) Map[str, int]
         out.funcs[k] = f
     build_phase("inline: wide calls")
     wide.sizes
+
+## Which functions `leaf_bodies` takes: those `inline_calls`, `expand_allocating` and `late_inline` copy.
+INLINE_ANY := 0
+INLINE_ALLOCS := 1
+INLINE_LATE := 2
+
+## The names and the bodies of the functions of `m` that a round of kind `which` copies into their callers. A
+## function of its own, because a loop over `m.funcs` holds the list as it was: in the frame of a pass that then
+## replaces every function, that kept all the old ones alive until the pass returned.
+fn leaf_bodies(m Module, which int, mut leaves Set[str], mut bodies Map[str, Func])
+    for f in m.funcs
+        if leaf_wanted(f, which)
+            leaves.add(f.name)
+            bodies[f.name] = f
+
+fn leaf_wanted(f Func, which int) bool
+    if which == INLINE_ANY
+        return inlinable(f) and not opt_off("inline")
+    if f.name.starts_with("rt.")
+        return false
+    if which == INLINE_ALLOCS
+        return inlinable_with(f, true)
+    f.name != "main" and takes_struct(f) and inlinable_upto(f, false, LATE_LIMIT)
+
+## The bodies of the wide candidates `sizes` names.
+fn wide_bodies(m Module, sizes Map[str, int], mut bodies Map[str, Func])
+    for f in m.funcs
+        if sizes.contains(f.name)
+            bodies[f.name] = f
 
 fn forwarded(f Func) Func
     if opt_off("forward") then f else forward_loads(f)
@@ -183,10 +217,7 @@ fn expand_calls(mut f Func, leaves Set[str], bodies Map[str, Func], mut sites Li
 fn expand_allocating(mut out Module)
     mut leaves := Set[str]()
     mut bodies := Map[str, Func]()
-    for f in out.funcs
-        if not f.name.starts_with("rt.") and inlinable_with(f, true)
-            leaves.add(f.name)
-            bodies[f.name] = f
+    leaf_bodies(out, INLINE_ALLOCS, mut leaves, mut bodies)
     for k in 0..out.funcs.len()
         mut f := out.funcs[k]
         if f.name.starts_with("rt.")
@@ -219,11 +250,7 @@ UNROLL_FRESH := 400
 fn late_inline(mut out Module)
     mut leaves := Set[str]()
     mut bodies := Map[str, Func]()
-    for f in out.funcs
-        if not f.name.starts_with("rt.") and f.name != "main"
-            if takes_struct(f) and inlinable_upto(f, false, LATE_LIMIT)
-                leaves.add(f.name)
-                bodies[f.name] = f
+    leaf_bodies(out, INLINE_LATE, mut leaves, mut bodies)
     for k in 0..out.funcs.len()
         mut f := out.funcs[k]
         if f.name.starts_with("rt.")

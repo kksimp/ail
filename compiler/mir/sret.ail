@@ -252,7 +252,9 @@ fn sret_calls(mut f Func, conv Map[str, int], sum Map[str, List[bool]])
             out.push(i.with_args(args))
         f.blocks[b].insts = out
 
-pub fn sret_convert(mut m Module)
+## The functions `sret_convert` converts, with their results' sizes. A function of its own: a loop over `m.funcs`
+## holds the list as it was, so in the frame of the pass it would keep every function the pass replaces alive.
+fn sret_wanted(m Module) Map[str, int]
     mut taken := Set[str]()
     for f in m.funcs
         for blk in f.blocks
@@ -265,6 +267,10 @@ pub fn sret_convert(mut m Module)
             size := sret_size(f)
             if size > 0
                 conv[f.name] = size
+    conv
+
+pub fn sret_convert(mut m Module)
+    conv := sret_wanted(m)
     if conv.len() == 0
         return
     sum := borrow_summaries(m)

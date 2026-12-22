@@ -121,13 +121,6 @@ fn expand_wide(
 ) int
     mut budget := INLINE_BUDGET
     mut room := CALLER_GROWTH
-    # A runtime function (`rt.dispatch`, which calls each `spawn` site's
-    # `task.K`) takes leaves only: later passes leave runtime functions as
-    # they are, so a copied call there would miss the result object
-    # `sret_convert` gives its callee (native.stack.2), and crash.
-    mut take := wide
-    if f.name.starts_with("rt.")
-        take = Wide(sizes: Map[str, int](), single: Set[str](), lane: Set[str]())
     # Only calls inside a loop gain from a copy. Copies at calls made once
     # (`size()` reading the arguments in `main`) went with slower wordfreq,
     # sieve and collatz on ail-linux, and copies at every call cost the
@@ -141,7 +134,7 @@ fn expand_wide(
     while changed and budget > 0
         changed = false
         for b in 0..f.blocks.len()
-            at := first_wide_call(f.blocks[b], leaves, take, f.name, room, warm[b], sites)
+            at := first_wide_call(f.blocks[b], leaves, wide, f.name, room, warm[b], sites)
             if at >= 0
                 name := f.blocks[b].insts[at].name
                 before := f.blocks.len()
@@ -149,8 +142,8 @@ fn expand_wide(
                 # The copy's blocks and the rest of `b` are as warm as `b`.
                 for _ in before..f.blocks.len()
                     warm.push(warm[b])
-                if n := take.sizes.get(name)
-                    if not take.single.contains(name) and not take.lane.contains(name)
+                if n := wide.sizes.get(name)
+                    if not wide.single.contains(name) and not wide.lane.contains(name)
                         room -= n
                 budget -= 1
                 changed = true
