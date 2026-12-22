@@ -114,6 +114,21 @@ shadow map of `SHADOW_SIZE` (2048) texels a side that
 in a small scene, and average 9 texels for soft edges. See-through instances
 receive shadows and cast none. *(ADR 1692)*
 
+**std.gfx3d.15** — `use std.gfx3d.model`: `model.obj(text, materials: mtl)` is
+the `Model` in a Wavefront OBJ file: one `Part` (`name`, `mesh`, `color`,
+`alpha`) per material used, with `Kd` and `d` of the MTL text, plain grey
+without one. Faces may have any number of corners (split as a fan, so they
+should be convex) and negative numbers; a face without normals is flat.
+Texture coordinates and groups are ignored. A malformed line fails with
+`ModelError` naming it. *(ADR 1692)*
+
+**std.gfx3d.16** — `model.glb(data)` is the `Model` in a binary glTF 2.0 file:
+a part per primitive of the scene's meshes, with each node's transform applied,
+the material's base color (given in sRGB), and its alpha when `alphaMode` is
+`BLEND`. A primitive without normals is flat. Textures, animation, skins,
+cameras and lights are not read; only triangle lists with their data inside the
+file are accepted, else `ModelError`. *(ADR 1692)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -163,6 +178,17 @@ fn main()
     mut scene := gfx3d.scene(cam, [gfx3d.Instance(mesh: 0, at: origin, color: 0x808080)], 0)
     scene.light.shadows = true
     print(scene.light_matrix([gfx3d.box(4.0, 1.0, 4.0)]).m.len())
+```
+
+```ail rules=std.gfx3d.15,std.gfx3d.16
+use std.gfx3d.model
+
+fn main() ! model.ModelError
+    m := model.obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")?
+    print(m.parts[0].mesh.triangle_count())
+    _ := model.glb(bytes.from_list(List[u8]())) else err
+        print(err.why)
+        return
 ```
 
 ```ail rules=std.gfx3d.5
