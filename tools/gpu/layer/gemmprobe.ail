@@ -7,8 +7,7 @@
 ##   f16 weights the weights read from a half-precision copy, so nothing is unpacked (117 MB more a layer)
 ## No build's outputs are checked: only time counts. Then the ALU's own rate: `simdgroup_multiply_accumulate`
 ## of 8 x 8 matrices with 16 accumulators a SIMD group and nothing else, with float and with half operands. Then each matrix
-## shape alone. Run from the repository root: `./ail run tools/gpu/layer/gemmprobe.ail [REPS]`. With `ideas` as a second
-## argument it times instead changed builds of the whole layer (`ideas`, below).
+## shape alone. Run from the repository root: `./ail run tools/gpu/layer/gemmprobe.ail [REPS]`.
 use std.gpu
 use std.gpu.quant
 use std.env
@@ -80,117 +79,6 @@ fn timed(dev gpu.Device, jobs List[gpu.Job], reps int) float ! gpu.GpuError
         dev.run_all(jobs)?
     (time.mono_ns() - t0).to_float() / 1000000.0 / reps.to_float()
 
-## The half-precision bits of `x`, rounded toward zero; 0 below the smallest normal half.
-fn half_bits(x float) int
-    mut a := x.abs()
-    if a < 0.00006103515625
-        return 0
-    mut e := 15
-    while a >= 2.0
-        a = a / 2.0
-        e += 1
-    while a < 1.0
-        a = a * 2.0
-        e -= 1
-    (if x < 0.0 then 0x8000 else 0) + e * 1024 + ((a - 1.0) * 1024.0).to_int()
-
-## `src` with the loops of the step unrolled in full.
-fn unrolled(src str) str
-    mut out := src
-    for head in [
-        "        for (int kk = 0; kk < MX_BK; kk += 8) \{",
-        "            for (int i = 0; i < MX_TM; i++) \{\n#if MX_SGL",
-        "            for (int j = 0; j < MX_TN; j++) \{\n#if MX_SGL",
-        "            for (int i = 0; i < MX_TM; i++)\n                for (int j = 0; j < MX_TN; j++) simdgroup_multiply_accumulate",
-        "        for (int k = 0; k < MX_WV; k++) *(threadgroup",
-        "        for (int q = 0; q < MX_NX; q++) \{\n            int e = int(tid) + 128 * q;\n            *(threadgroup",
-    ]
-        out = swap(out, head, "MX_UNROLL\n{head}")
-    out = swap(
-        out,
-        "                for (int j = 0; j < MX_TN; j++) simdgroup_multiply_accumulate",
-        "                MX_UNROLL for (int j = 0; j < MX_TN; j++) simdgroup_multiply_accumulate",
-    )
-    out
-
-## The ideas, each alone and together (`ideas`), with the largest difference of its outputs from the kernel as it is:
-##   unroll  the step's loops unrolled in full (only the epilogue's are now)
-##   whalf   the weights made in half precision, `half4(q) * half(d)`: the same bits, no float
-##   xh      the activations read as half from device memory (a producer would have to write them so)
-##   nopf    no loads ahead of the step's products
-fn ideas(
-    dev gpu.Device,
-    src str,
-    shapes List[List[int]],
-    ws List[gpu.Buffer],
-    x gpu.Buffer,
-    bias gpu.Buffer,
-    out gpu.Buffer,
-    macs float,
-    reps int,
-) ! gpu.GpuError
-    s := 375
-    mut hb := List[u8]()
-    for i in 0..s * 6144
-        h := half_bits(((i * 7) % 23).to_float() / 23.0 - 0.5)
-        hb.push((h % 256).to_u8())
-        hb.push((h / 256).to_u8())
-    xh := dev.upload(bytes.from_list(hb))?
-    whalf := swap(src, "half4(float4(wv[k]) * s)", "half4(wv[k]) * half(s)")
-    un := unrolled(src)
-    unw := swap(un, "half4(float4(wv[k]) * s)", "half4(wv[k]) * half(s)")
-    mut reference := List[float]()
-    # name, source, tile rows, tile columns a step, half fragments, loads ahead, half activations, tile order
-    for name, text, bn, bk, hmma, pf, half_x, order in [
-        ("as it is", src, 64, 32, 1, 1, 0, 0),
-        ("nopf", src, 64, 32, 1, 0, 0, 0),
-        ("unroll", un, 64, 32, 1, 1, 0, 0),
-        ("unroll nopf", un, 64, 32, 1, 0, 0, 0),
-        ("whalf", whalf, 64, 32, 1, 1, 0, 0),
-        ("whalf nopf", whalf, 64, 32, 1, 0, 0, 0),
-        ("unroll whalf nopf", unw, 64, 32, 1, 0, 0, 0),
-        ("xh nopf", src, 64, 32, 1, 0, 1, 0),
-        ("unroll whalf xh nopf", unw, 64, 32, 1, 0, 1, 0),
-        ("unroll whalf xh", unw, 64, 32, 1, 1, 1, 0),
-        ("unroll whalf nopf, 64 columns", unw, 64, 64, 1, 0, 0, 0),
-        ("unroll whalf, 64 columns", unw, 64, 64, 1, 1, 0, 0),
-        ("unroll whalf nopf, float fragments", unw, 64, 32, 0, 0, 0, 0),
-        ("unroll whalf nopf, 32 rows", unw, 32, 32, 1, 0, 0, 0),
-        ("unroll whalf nopf, order 4", unw, 64, 32, 1, 0, 0, 4),
-    ]
-        defs := "#define MX_BM 64\n#define MX_BN {bn}\n#define MX_BK {bk}\n#define MX_HMMA {hmma}\n#define MX_PF {pf}\n#define MX_XH {half_x}\n#define MF_ORDER {order}\n#define MX_FMT 8\n"
-        p := dev.pipeline("{defs}{text}", "gemm_mx")?
-        g := quant.GemmX(bm: 64, bn: bn, bk: bk, hmma: hmma == 1, fmt: 8)
-        xb := if half_x == 1 then xh else x
-        jobs := [
-            quant.gemm_x_job_q8(
-                p,
-                g,
-                ws[i],
-                xb,
-                bias,
-                out,
-                shapes[i][0],
-                shapes[i][1],
-                s,
-                false,
-                shapes[i][0],
-                0,
-                [],
-            )
-            for i in 0..shapes.len()
-        ]
-        t := timed(dev, jobs, reps)?
-        got := out.read_f32(s * 2048)
-        if reference.len() == 0
-            reference = got
-        mut top := 0.0
-        mut off := 0.0
-        for i in 0..got.len()
-            top = top.max(reference[i].abs())
-            off = off.max((got[i] - reference[i]).abs())
-        print("{name}: {t:.2} ms ({2.0 * macs / t / 1000000000.0:.2} TFLOP/s); off {off / top:.5}")
-
 fn main() ! gpu.GpuError
     args := env.args()
     reps := if args.len() > 0 then (args[0].to_int() else 10) else 10
@@ -228,9 +116,6 @@ fn main() ! gpu.GpuError
         ws.push(dev.upload(b)?)
         hs.push(dev.upload(h)?)
         macs += (sh[0] * sh[1] * s).to_float()
-    if args.len() > 1 and args[1] == "ideas"
-        ideas(dev, src, shapes, ws, x, bias, out, macs, reps)?
-        return
     g := quant.GemmX(bm: 64, bn: 64, hmma: true, fmt: 8)
     defs := "#define MX_BM 64\n#define MX_BN 64\n#define MX_HMMA 1\n#define MX_FMT 8\n"
     no_w := swap(

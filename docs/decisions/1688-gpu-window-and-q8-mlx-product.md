@@ -23,11 +23,12 @@ Measured with `tools/gpu/layer/ditbench.ail` on an M2, made-up weights, one run,
 
 | Part | Before | After |
 |---|---|---|
-| Q8_0 products | 627 ms (`gemm_u4f`, tile 32) | 510 ms (`64 64 32 hmma q8`), 519 ms (`32 64 32 q8`) |
+| Q8_0 products | 627 ms (`gemm_u4f`, tile 32) | 444 ms (`64 64 32 hmma nopf q8`, the step's loops unrolled) |
 | Attention | 12 windowed layers on `dit.attn`, 17.3 ms a layer | 39 ms in all (`16 1 8 kf qt win`, half queries), 44 ms with f32 queries |
 
-The products miss kksimp/ail#2901's 390 ms. Several other tile shapes of both kernels take 4 to 8 times as long, so a
-caller names the shape.
+The products miss kksimp/ail#2901's 390 ms. For Q8_0 the step's loops are unrolled in full: with them rolled that shape
+took 470 ms, and it was 510 ms with loads ahead of the products (`tools/gpu/layer/gemmprobe.ail` times the kernel with parts
+removed). Several other tile shapes took 4 to 8 times as long before the unrolling, so a caller names the shape.
 
 ## Rejected alternatives
 
