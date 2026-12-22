@@ -2,11 +2,13 @@
 # Job for the Lyric Studio compiler fixes (kksimp/ail #2796 #2854 #2858 #2857 #2856 #2767), on ail-linux or Evas-PC WSL2.
 #   job.sh new      each branch: its new test on main (must fail) and on the branch (must pass), then ready-check
 #   job.sh suites   the merged batch: the suites the six changes touch
+# optional-any is the trait object fix. LYRIC_ONLY="NAME ..." runs only those branches.
 # From any ail clone. Prints a summary at the end; full logs are in $W/*.log.
 set -u
 W=${W:-$HOME/ail-lyric}; mkdir -p "$W/tmp"; export TMPDIR=$W/tmp AIL_FIX=0
 MAIN=e2f012db6fb72efb8f328c5539a8079931e384f7
-B="enum-mut-self select-signals check-all-modules builtin-name-clash module-hidden local-lists"
+B="enum-mut-self select-signals check-all-modules builtin-name-clash module-hidden local-lists optional-any"
+B=${LYRIC_ONLY:-$B}
 git fetch -q origin main claude/lyric-batch $(for b in $B; do echo claude/lyric-$b; done) || exit 1
 sum=$W/summary.txt; : > "$sum"
 say() { echo "$*" | tee -a "$sum"; }
@@ -40,6 +42,7 @@ new)
         check-all-modules)  run_rules $at "$t/cases/packages/check_unimported" "$t/cases/packages/check_unimported/expected.rules" ;;
         builtin-name-clash) run_out $at "$t/cases/packages/builtin_name_in_module" "$t/cases/packages/builtin_name_in_module/expected.out" ;;
         module-hidden)      run_rules $at "$t/cases/packages/module_field_hides" "$t/cases/packages/module_field_hides/expected.rules" ;;
+        optional-any)       run_out $at "$t/cases/any_optional.ail" "$t/cases/any_optional.out" ;;
         local-lists)        run_out $at "$t/cases/fork_after_module_call.ail" "$t/cases/fork_after_module_call.out" ;;
       esac 2>&1 | tee -a "$sum"
     done
