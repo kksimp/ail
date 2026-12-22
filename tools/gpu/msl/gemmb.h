@@ -108,6 +108,41 @@ static inline void gb_w_q5_k(GbPtr r, int c, thread float *w) {
     }
 }
 
+// Q4_K, 144 bytes: d and dmin, the scales and mins as Q5_K's, then the nibbles. For the experts (experts.h): gemvk.h and
+// gemmf.h have the products of whole matrices.
+static inline void gb_w_q4_k(GbPtr r, int c, thread float *w) {
+    GbPtr b = r + 144 * (c / 8);
+    int j = c % 8;
+    float d = gb_half(b), dm = gb_half(b + 2);
+    GbPtr s = b + 4;
+    int sc, m;
+    if (j < 4) {
+        sc = int(s[j]) & 63;
+        m = int(s[j + 4]) & 63;
+    } else {
+        sc = (int(s[j + 4]) & 15) | ((int(s[j - 4]) >> 6) << 4);
+        m = (int(s[j + 4]) >> 4) | ((int(s[j]) >> 6) << 4);
+    }
+    float a = d * float(sc), z = -dm * float(m);
+    GbPtr q = b + 16 + 32 * (j / 2);
+    int sh = 4 * (j % 2);
+    for (int i = 0; i < 32; i++) w[i] = fma(a, float((int(q[i]) >> sh) & 15), z);
+}
+
+// Q6_K, 210 bytes: 128 bytes of nibbles, 64 of the 2 bits above them, 16 signed scales of 16 weights, d; less 32. Chunk c of a
+// block is 32 nibbles and bits 2 (c % 4) of the 32 bytes of half c / 4. For the experts, as Q4_K's.
+static inline void gb_w_q6_k(GbPtr r, int c, thread float *w) {
+    GbPtr b = r + 210 * (c / 8);
+    int j = c % 8;
+    float d = gb_half(b + 208);
+    device const char *s = (device const char *)(b + 192 + 2 * j);
+    GbPtr ql = b + 64 * (j / 4) + 32 * (j % 2), qh = b + 128 + 32 * (j / 4);
+    int sh = 4 * ((j % 4) / 2), hs = 2 * (j % 4);
+    float a[2];
+    for (int k = 0; k < 2; k++) a[k] = d * float(s[k]);
+    for (int i = 0; i < 32; i++) w[i] = a[i / 16] * float((((int(ql[i]) >> sh) & 15) | (((int(qh[i]) >> hs) & 3) << 4)) - 32);
+}
+
 // Q3_K, 110 bytes: 32 bytes of third bits, 64 of 2-bit parts, 12 of 6-bit scales of 16 sub-blocks of 16, d. Chunk c of a
 // block is the 2-bit parts at bits 2 (c % 4) of the 32 bytes of half c / 4, and bit c of the third bits.
 static inline void gb_w_q3_k(GbPtr r, int c, thread float *w) {
