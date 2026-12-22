@@ -72,11 +72,34 @@ SHADERS := """
     fragment float4 mesh_f(V in [[stage_in]], constant U& u [[buffer(0)]],
                            depth2d<float> map [[texture(0)]],
                            texture2d<float> picture [[texture(1)]],
-                           constant Lamp* lamps [[buffer(1)]]) \{
+                           constant Lamp* lamps [[buffer(1)]],
+                           texture2d<float> bumps [[texture(2)]],
+                           texture2d<float> rough [[texture(3)]]) \{
         constexpr sampler smooth(address::repeat, filter::linear, mip_filter::linear);
         float3 texel = picture.sample(smooth, in.uv).rgb;
         if (u.more.w > 0.5) texel = texel.bgr;
         float3 n = normalize(in.n);
+        int maps = int(u.material.w);
+        float3 bump = bumps.sample(smooth, in.uv).rgb * 2.0 - 1.0;
+        float roughness = rough.sample(smooth, in.uv).g;
+        float3 px = dfdx(in.world);
+        float3 py = dfdy(in.world);
+        float2 tx = dfdx(in.uv);
+        float2 ty = dfdy(in.uv);
+        if ((maps & 1) != 0) \{
+            // Where u and v grow across the surface, in the world.
+            float side = sign(tx.x * ty.y - ty.x * tx.y);
+            float3 across = (px * ty.y - py * tx.y) * side;
+            float3 down = (py * tx.x - px * ty.x) * side;
+            float3 t = across - n * dot(n, across);
+            float len = length(t);
+            if (len > 1.0e-20) \{
+                t /= len;
+                float3 up = cross(n, t);
+                if (dot(up, down) > 0.0) up = -up;
+                n = normalize(t * bump.x + up * bump.y + n * bump.z);
+            }
+        }
         float lambert = u.more.x * max(0.0, -dot(n, u.light.xyz));
         if (u.more.z > 0.0 && lambert > 0.0) \{
             // The map is 2048 texels wide, its first row at y = 1.
@@ -93,6 +116,11 @@ SHADERS := """
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
         float shine = u.material.x;
+        float gloss = u.material.y;
+        if ((maps & 2) != 0) \{
+            shine *= 1.0 - roughness;
+            gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
+        }
         if (u.material.z > 0.0 || shine > 0.0) \{
             float3 sight = u.eye.w > 0.0 ? normalize(u.eye.xyz - in.world) : u.eye.xyz;
             for (int k = 0; k < int(u.material.z); k++) \{
@@ -108,13 +136,13 @@ SHADERS := """
                 added += c * facing;
                 if (shine > 0.0) \{
                     float h = dot(n, normalize(l + sight));
-                    if (h > 0.0) mirrored += c * shine * pow(h, u.material.y);
+                    if (h > 0.0) mirrored += c * shine * pow(h, gloss);
                 }
             }
             if (shine > 0.0 && lambert > 0.0) \{
                 float h = dot(n, normalize(sight - u.light.xyz));
                 float facing = -dot(n, u.light.xyz);
-                if (h > 0.0 && facing > 0.0) mirrored += float3(shine * lambert / facing * pow(h, u.material.y));
+                if (h > 0.0 && facing > 0.0) mirrored += float3(shine * lambert / facing * pow(h, gloss));
             }
         }
         float3 base = u.color.rgb * texel;
@@ -587,6 +615,13 @@ fn upload(device int, tex gfx3d.Texture) int
             mem.free(block)
     made
 
+## The GPU texture a handle names, or the white one.
+fn Metal.uploaded(self, handle int?) int
+    if t := handle
+        if t >= 0 and t + 1 < self.textures.len()
+            return self.textures[t + 1]
+    self.textures[0]
+
 ## Uploads the textures not yet on the GPU, after the white one.
 fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
     if self.textures.len() == 0
@@ -653,7 +688,7 @@ fn uniforms(scene gfx3d.Scene, item gfx3d.Instance, lm gfx3d.Mat4, swap bool) Li
         item.shine.max(0.0),
         item.gloss,
         scene.light.points.len().min(gfx3d.MAX_POINT_LIGHTS).to_float(),
-        0.0,
+        (if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0),
     ])
     block.extend(sight_of(scene.camera))
     block
@@ -804,11 +839,9 @@ fn Metal.run(
                 # Front faces only: MTLWinding counter-clockwise 1, cull back 2.
                 msg1(enc, "setFrontFacingWinding:", 1)
                 msg1(enc, "setCullMode:", 2)
-            mut wanted := 0
-            if t := item.texture
-                if t >= 0 and t + 1 < self.textures.len()
-                    wanted = t + 1
-            msg2(enc, "setFragmentTexture:atIndex:", self.textures[wanted], 1)
+            msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.texture), 1)
+            msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.normals), 2)
+            msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.roughness), 3)
             block := uniforms(scene, item, lm, swap)
             put_floats(u, block)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)

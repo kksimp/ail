@@ -1340,12 +1340,15 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     push_range := rec(12)
     u32_at(push_range, 0, 0x11)
     u32_at(push_range, 8, 128)
-    both := rec(16)
-    i64_at(both, 0, self.texture_layout)
-    i64_at(both, 8, set_layout)
+    # The color picture, the frame's buffers, then the normal and roughness maps.
+    sets_of := rec(32)
+    i64_at(sets_of, 0, self.texture_layout)
+    i64_at(sets_of, 8, set_layout)
+    i64_at(sets_of, 16, self.texture_layout)
+    i64_at(sets_of, 24, self.texture_layout)
     pipeline_layout := info(30, 48)
-    u32_at(pipeline_layout, 20, 2)
-    i64_at(pipeline_layout, 24, both)
+    u32_at(pipeline_layout, 20, 4)
+    i64_at(pipeline_layout, 24, sets_of)
     u32_at(pipeline_layout, 32, 1)
     i64_at(pipeline_layout, 40, push_range)
     out := rec(8)
@@ -1445,6 +1448,8 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
             f32_at(o, i * 4, m.m[i])
         f32_at(o, 64, item.shine.max(0.0))
         f32_at(o, 68, item.gloss)
+        f32_at(o, 72, if item.normals != none then 1.0 else 0.0)
+        f32_at(o, 76, if item.roughness != none then 1.0 else 0.0)
 
 ## Records the pass that draws the shadow map of `scene` and its copy to where
 ## the fragment shader reads it, and writes each drawn item's light matrix.
@@ -1567,7 +1572,7 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
         vkCmdBindPipeline(cb, 0, solid)
         if _ := shade
             vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
-        mut bound := -1
+        mut bound := [-1, -1, -1]
         vkCmdSetViewport(cb, 0, 1, viewport)
         vkCmdSetScissor(cb, 0, 1, scissor)
         order := scene.draw_order()
@@ -1588,14 +1593,19 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
             i64_at(buffers, 8, mesh.normals)
             i64_at(buffers, 16, mesh.uvs)
             vkCmdBindVertexBuffers(cb, 0, 3, buffers, offsets)
-            mut wanted := 0
-            if t := item.texture
-                if t >= 0 and t + 1 < self.textures.len()
-                    wanted = t + 1
-            if wanted != bound
-                bound = wanted
-                i64_at(picture, 0, self.textures[wanted])
-                vkCmdBindDescriptorSets(cb, 0, layout, 0, 1, picture, 0, 0)
+            # Set 0 the color picture; with lamps, 2 and 3 the maps.
+            handles := [item.texture, item.normals, item.roughness]
+            for slot, at in [0, 2, 3].enumerate()
+                if slot > 0 and not lamps
+                    continue
+                mut wanted := 0
+                if t := handles[slot]
+                    if t >= 0 and t + 1 < self.textures.len()
+                        wanted = t + 1
+                if wanted != bound[slot]
+                    bound[slot] = wanted
+                    i64_at(picture, 0, self.textures[wanted])
+                    vkCmdBindDescriptorSets(cb, 0, layout, at, 1, picture, 0, 0)
             # VK_INDEX_TYPE_UINT32 is 1.
             vkCmdBindIndexBuffer(cb, mesh.indices, 0, 1)
             push_values(push, scene, item)

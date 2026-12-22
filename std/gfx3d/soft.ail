@@ -153,7 +153,8 @@ fn sample(tex gfx3d.Texture, u float, v float, level float) gfx3d.Vec3
 ## direction `sight`: light on it, and light it mirrors.
 fn lamps(
     points List[gfx3d.PointLight],
-    item gfx3d.Instance,
+    shine float,
+    gloss float,
     n gfx3d.Vec3,
     p gfx3d.Vec3,
     sight gfx3d.Vec3,
@@ -178,8 +179,8 @@ fn lamps(
             (lamp.color % 256).to_float() / 255.0 * k,
         )
         lit = lit.plus(color.times(facing))
-        if item.shine > 0.0
-            mirrored = mirrored.plus(color.times(item.shine * highlight(n, l, sight, item.gloss)))
+        if shine > 0.0
+            mirrored = mirrored.plus(color.times(shine * highlight(n, l, sight, gloss)))
     (lit, mirrored)
 
 ## The share of a light from `l` that a surface of that `gloss` mirrors towards
@@ -199,6 +200,8 @@ fn shade(
     tint gfx3d.Vec3,
     at gfx3d.Vec3,
     camera gfx3d.Camera,
+    shine float,
+    gloss float,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     mut lambert := light.diffuse * (if facing > 0.0 then facing else 0.0)
@@ -212,11 +215,11 @@ fn shade(
         return (byte_of(r * lit), byte_of(g * lit), byte_of(b * lit))
     unit := n.unit()
     sight := camera.towards(at)
-    added, mut mirrored := lamps(light.points, item, unit, at, sight)
-    if item.shine > 0.0 and lambert > 0.0
+    added, mut mirrored := lamps(light.points, shine, gloss, unit, at, sight)
+    if shine > 0.0 and lambert > 0.0
         # The sun's highlight is as shadowed as its light.
         sun := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
-        k := item.shine * lambert / facing * highlight(unit, sun, sight, item.gloss)
+        k := shine * lambert / facing * highlight(unit, sun, sight, gloss)
         mirrored = mirrored.plus(gfx3d.v3(k, k, k))
     (byte_of(r * (lit + added.x) + mirrored.x), byte_of(g * (lit + added.y) + mirrored.y), byte_of(b * (lit + added.z) + mirrored.z))
 
@@ -314,6 +317,7 @@ fn fill_triangle(
     item gfx3d.Instance,
     map List[float],
     tex gfx3d.Texture?,
+    maps Maps,
     camera gfx3d.Camera,
 )
     area := edge(a, b, c.x, c.y)
@@ -358,6 +362,15 @@ fn fill_triangle(
             mut tint := gfx3d.v3(1.0, 1.0, 1.0)
             if picture := tex
                 tint = textured(picture, a, b, c, area, cx, cy)
+            mut normal := n
+            if bumps := maps.normals
+                normal = bumped(maps, n.unit(), textured(bumps, a, b, c, area, cx, cy))
+            mut shine := item.shine
+            mut gloss := item.gloss
+            if rough := maps.roughness
+                smooth := 1.0 - textured(rough, a, b, c, area, cx, cy).y
+                shine = item.shine * smooth
+                gloss = 1.0 + (item.gloss - 1.0) * smooth
             mut at_world := gfx3d.v3(0.0, 0.0, 0.0)
             if light.points.len() > 0 or item.shine > 0.0
                 pa := wa * a.iw
@@ -365,7 +378,18 @@ fn fill_triangle(
                 pc := wc * c.iw
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
-            r, g, bl := shade(light, item, n, at_map, map, tint, at_world, camera)
+            r, g, bl := shade(
+                light,
+                item,
+                normal,
+                at_map,
+                map,
+                tint,
+                at_world,
+                camera,
+                shine,
+                gloss,
+            )
             if item.alpha >= 1.0
                 depth[at] = z
                 px[at * 4] = r
@@ -419,9 +443,49 @@ fn shadow_map(meshes List[gfx3d.Mesh], scene gfx3d.Scene, lm gfx3d.Mat4) List[fl
                         map[y * n + x] = z
     map
 
-## The texture `item` names, if `textures` has it.
-fn picture_of(textures List[gfx3d.Texture], item gfx3d.Instance) gfx3d.Texture?
-    t := item.texture else return none
+## The maps of a triangle and the way its texture runs across it in the world:
+## `across` is where u grows and `down` where v grows (std.gfx3d.23).
+struct Maps
+    normals gfx3d.Texture?
+    roughness gfx3d.Texture?
+    across gfx3d.Vec3
+    down gfx3d.Vec3
+
+fn surface(normals gfx3d.Texture?, roughness gfx3d.Texture?, a Corner, b Corner, c Corner) Maps
+    ab := b.p.minus(a.p)
+    ac := c.p.minus(a.p)
+    du := b.u - a.u
+    dv := b.v - a.v
+    eu := c.u - a.u
+    ev := c.v - a.v
+    side := du * ev - eu * dv
+    sign := if side < 0.0 then -1.0 elif side > 0.0 then 1.0 else 0.0
+    Maps(
+        normals: normals,
+        roughness: roughness,
+        across: ab.times(ev).minus(ac.times(dv)).times(sign),
+        down: ac.times(du).minus(ab.times(eu)).times(sign),
+    )
+
+## The normal `n` turned by the map's color `texel`: red along the texture's u,
+## green up the picture (against v), blue out of the surface.
+fn bumped(maps Maps, n gfx3d.Vec3, texel gfx3d.Vec3) gfx3d.Vec3
+    t := maps.across.minus(n.times(n.dot(maps.across)))
+    long := t.length()
+    if long <= 1.0e-20
+        return n
+    right := t.times(1.0 / long)
+    mut up := n.cross(right)
+    if up.dot(maps.down) > 0.0
+        up = up.times(-1.0)
+    x := texel.x * 2.0 - 1.0
+    y := texel.y * 2.0 - 1.0
+    z := texel.z * 2.0 - 1.0
+    right.times(x).plus(up.times(y)).plus(n.times(z)).unit()
+
+## The texture a handle names, if `textures` has it.
+fn picture_of(textures List[gfx3d.Texture], handle int?) gfx3d.Texture?
+    t := handle else return none
     if t < 0 or t >= textures.len()
         return none
     textures[t]
@@ -457,7 +521,9 @@ pub fn draw(
         nm := item.normal_matrix()
         lmm := lm.mul(item.model())
         model := item.model()
-        tex := picture_of(textures, item)
+        tex := picture_of(textures, item.texture)
+        normals := picture_of(textures, item.normals)
+        roughness := picture_of(textures, item.roughness)
         for t in 0..mesh.indices.len() / 3
             tri := [
                 corner(mvp, nm, lmm, model, mesh, mesh.indices[t * 3]),
@@ -465,6 +531,7 @@ pub fn draw(
                 corner(mvp, nm, lmm, model, mesh, mesh.indices[t * 3 + 2]),
             ]
             poly := clip_near(tri)
+            maps := surface(normals, roughness, tri[0], tri[1], tri[2])
             for k in 2..poly.len()
                 fill_triangle(
                     mut px,
@@ -478,6 +545,7 @@ pub fn draw(
                     item,
                     map,
                     tex,
+                    maps,
                     scene.camera,
                 )
     px
