@@ -91,16 +91,36 @@ fn os_lseek(fd int, off int, whence int) int
         return win_lseek(fd, off, whence)
     syscall(os_pick(8, 62, 199), fd, off, whence, 0, 0, 0)
 
-## `n` bytes at the offset `off` into `p`, the file's own position untouched:
-## one `pread` (Linux, macOS), or a seek then a read on Windows. The count, or
-## `-errno` (std.fs.25, ADR 1373).
+## `n` bytes at the offset `off` into `p`: one `pread` (Linux, macOS), or one
+## `ReadFile` with the offset in an OVERLAPPED (Windows, which moves the handle's
+## position). The count, or `-errno` (std.fs.25, ADR 1373, ADR 1669).
 fn os_pread(fd int, p int, n int, off int) int
     if target() == 3
-        r := os_lseek(fd, off, 0)
+        return win_pread(fd, p, n, off)
+    syscall(os_pick(17, 67, 153), fd, p, n, off, 0, 0)
+
+## All `n` bytes from `p` at the offset `off`, by `pwrite` or a `WriteFile` with
+## the offset, in pieces of at most 64 MiB as `os_write_all`; 0 or `-errno`
+## (std.fs.34, std.fs.47, ADR 1669).
+fn os_pwrite_all(fd int, p int, n int, off int) int
+    mut done := 0
+    while done < n
+        m := if n - done > 67108864 then 67108864 else n - done
+        r := if target() == 3 then win_pwrite(fd, p + done, m, off + done) else syscall(
+            os_pick(18, 68, 154),
+            fd,
+            p + done,
+            m,
+            off + done,
+            0,
+            0,
+        )
+        if r == -4
+            continue
         if r < 0
             return r
-        return os_read(fd, p, n)
-    syscall(os_pick(17, 67, 153), fd, p, n, off, 0, 0)
+        done += r
+    0
 
 fn os_access(path int) int
     if target() == 3

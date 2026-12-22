@@ -5,7 +5,7 @@
 #
 # First deletes remote branches that are already merged into main. Then checks
 # out BRANCH into .verify/BRANCH (a temporary git worktree), runs the
-# gate there (tools/gate/mac-gate.sh), and prints PASS or FAIL.
+# gate there (tools/gate/mac-gate.sh; on a Mac its short final list, ADR 1658), and prints PASS or FAIL.
 set -euo pipefail
 
 if [ $# -ne 1 ]; then
