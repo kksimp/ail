@@ -39,6 +39,8 @@ pub fn hoist_loads(f Func) Func
 ## value, so the reads through it see a value fixed for the loop (a list read through a `ref` cell's field,
 ## kksimp/ail#2592). So does the address of a list or struct kept in place in an object (mem.layout.7), a constant
 ## added to such a copy: the second list field of a `ref` cell is then as fixed as the first (kksimp/ail#2882).
+## The address of a struct or tuple taken as a number is such a name too, whoever holds the object: `l.w[i]` with `l` a
+## parameter reads the list through it (kksimp/ail#2733).
 fn licm_copies(mut g Func, defs List[Def], lp LoopInfo) bool
     # A value defined more than once (a variable a later pass made) stays where it is.
     mut ndef := [0 for _ in 0..g.vals.len()]
@@ -84,7 +86,7 @@ fn licm_copies(mut g Func, defs List[Def], lp LoopInfo) bool
                 and ndef[i.dst] == 1
                 and ndef[i.arg(0)] <= 1
                 and licm_name_only(g.vals[i.dst])
-                and licm_name_only(g.vals[i.arg(0)])
+                and (licm_name_only(g.vals[i.arg(0)]) or g.vals[i.dst] == Ty.Int and licm_record(g.vals[i.arg(0)]))
                 and (out.contains(i.arg(0)) or (defs[i.arg(0)].block >= 0 and not lp.member[defs[i.arg(0)].block]))
                 lifted.push(i)
                 out.add(i.dst)
