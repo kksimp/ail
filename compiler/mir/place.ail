@@ -1,0 +1,152 @@
+## Where a list's header is kept, and whether a loop may change it (native.fwd.4, native.bce.20, mem.layout.7).
+##
+## A list field is kept in its struct, so reading `m.pk` gives an address inside `m`: a `copy` of `m`, with a constant added
+## for a later field. Each read of the field makes a value of its own, and with `ref`s two objects may be one. So a store to
+## `m.pk`, or a push to it, does not name the value another `m.pk` in the loop reads, and a pass that looks only at values
+## would take that list as fixed. Two such values may be one list when they are at the same offset in objects of one type.
+
+struct ListPlace
+    ## The object the header lies in, or the list value itself.
+    root int
+    ## The offset in it, -1 when it isn't a constant.
+    off int
+    ## The value is an address inside `root` or was loaded from it, so it is not `root` itself.
+    inside bool
+    ## It was loaded: the field holds the list's address, not its header.
+    loaded bool
+    ## A `ref` cell is on the way: another `ref` may lead to the same object.
+    refy bool
+
+fn place_of(f Func, defs List[Def], v0 int) ListPlace
+    mut p := ListPlace(root: v0, off: 0, inside: false, loaded: false, refy: false)
+    for _ in 0..16
+        p.refy = p.refy or place_ref(f.vals[p.root])
+        i := inst_of(f, defs, p.root) else return p
+        if i.op == "load" or i.op == "get" or i.op == "ldx"
+            # Taken out of another object, which a `ref` may lead to.
+            p.refy = p.refy or not alias_is_list(f.vals[p.root])
+        if i.op == "copy"
+            p.root = i.arg(0)
+            p.inside = p.inside or not alias_is_list(f.vals[i.arg(0)])
+        elif i.op == "add"
+            k := const_of(f, defs, i.arg(1)) else
+                p.off = -1
+                return p
+            p.off += k
+            p.inside = true
+            p.root = i.arg(0)
+        elif i.op == "load" and not p.inside and fw_object(f.vals[i.arg(0)])
+            p.root = i.arg(0)
+            p.off = i.imm
+            p.inside = true
+            p.loaded = true
+        else
+            return p
+    p.off = -1
+    p
+
+fn place_ref(t Ty) bool
+    match t
+        Ref(_) => true
+        _ => false
+
+## The type of the object, without the `ref` around it.
+fn place_type(t Ty) Ty
+    match t
+        Ref(x) => x
+        _ => t
+
+## Whether the lists (or header addresses) `x` and `z` may be one list.
+fn place_shares(f Func, defs List[Def], x int, z int) bool
+    if x == z
+        return true
+    if alias_is_list(f.vals[x]) and alias_is_list(f.vals[z]) and alias_apart(f, defs, x, z)
+        return false
+    a := place_of(f, defs, x)
+    b := place_of(f, defs, z)
+    if a.root == b.root
+        return a.off == b.off or a.off < 0 or b.off < 0
+    if a.inside and b.inside
+        # A `mut` parameter overlaps no other argument (own.excl.1, own.excl.4).
+        if not a.refy and not b.refy and alias_param(f, a.root) and alias_param(f, b.root)
+            return f.name.starts_with("rt.")
+        if a.off < 0 or b.off < 0 or not a.refy or not b.refy
+            return true
+        return a.off == b.off or place_type(f.vals[a.root]) != place_type(f.vals[b.root])
+    if a.inside
+        return place_loose(f, defs, a, b.root)
+    if b.inside
+        return place_loose(f, defs, b, a.root)
+    true
+
+## Whether the list value `v`, not known to be in an object, may be the list at `p`. A header kept in an object is
+## not the header of a list this function made, of a list parameter (own.excl.1, own.excl.4, own.ref.7) or of a row.
+fn place_loose(f Func, defs List[Def], p ListPlace, v int) bool
+    if alias_param(f, v)
+        return false
+    if p.loaded
+        return true
+    if i := inst_of(f, defs, v)
+        return i.op != "get" and i.op != "call"
+    true
+
+## Mark in `marks` the lists read from an object that the loop `lp` may change through another value than theirs
+## (native.bce.6): a store to the header or a push. With `elems`, setting an element counts too. With `own_pushes` false,
+## a push to the marked value itself does not count (the caller counts those).
+fn mark_places(
+    f Func,
+    defs List[Def],
+    lp LoopInfo,
+    elems bool,
+    own_pushes bool,
+    mut marks List[bool],
+)
+    mut loose := false
+    # The lists and header addresses written, and those pushed to.
+    mut written := List[int]()
+    mut pushed := List[int]()
+    # The objects a call gets: every list in them.
+    mut whole := List[ListPlace]()
+    for b in lp.blocks
+        for i in f.blocks[b].insts
+            if i.op == "store"
+                if not fw_object(f.vals[i.arg(0)])
+                    written.push(i.arg(0))
+            elif i.op == "set" or i.op == "stx"
+                if elems
+                    x := if i.op == "set" then i.arg(0) else alias_list(f, defs, i.arg(0))
+                    if x >= 0
+                        written.push(x)
+            elif is_push(i)
+                pushed.push(i.arg(0))
+            elif i.op == "call" and quiet_call(i.name)
+                or i.op == "prim" and (pure_prim(i.name) or read_prim(i.name))
+                continue
+            elif i.op == "call" or i.op == "icall" or i.op == "prim"
+                loose = loose or i.op == "icall"
+                for a in i.operands()
+                    if alias_is_list(f.vals[a])
+                        written.push(a)
+                        loose = loose or not i.name.starts_with("rt.") and holds_lists(f.vals[a])
+                        continue
+                    q := place_of(f, defs, a)
+                    if q.inside or q.refy or fw_object(f.vals[q.root])
+                        whole.push(q)
+                        loose = loose or not i.name.starts_with("rt.")
+    if written.len() + pushed.len() + whole.len() == 0 and not loose
+        return
+    for x in 0..f.vals.len()
+        if marks[x] or not alias_is_list(f.vals[x])
+            continue
+        p := place_of(f, defs, x)
+        if not p.inside
+            continue
+        mut hit := loose and p.refy
+        for z in written
+            hit = hit or place_shares(f, defs, x, z)
+        for z in pushed
+            hit = hit or (own_pushes or z != x) and place_shares(f, defs, x, z)
+        for q in whole
+            hit = hit or q.root == p.root or q.refy and p.refy
+        if hit
+            marks[x] = true

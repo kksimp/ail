@@ -305,6 +305,10 @@ number of pushes the loop can make; otherwise the loop with the test runs.
 A push counts only where nothing else in the loop can push to the list: no
 call gets the list, a list that holds it, or a struct that keeps its header
 in place (mem.layout.7), and no store writes into such a struct.
+A list field read twice is one list under two names, and so is a field read
+through two `ref`s that may be one object: a push, a store or a call that
+changes it through one name counts for the other, here and in every rule of
+this section that needs a list the loop doesn't change.
 Such a loop that calls nothing else and reads the list nowhere else may keep
 the list's length in a register and store it back where the loop exits; in a
 program where some operation can shorten a list (`pop`, `clear`, a slice),
