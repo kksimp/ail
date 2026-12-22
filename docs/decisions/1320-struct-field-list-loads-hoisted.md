@@ -25,3 +25,10 @@ instructions on the ail-llm inner loop on x86-64. Test: `hoist_field_list`.
 - **Alias analysis over all stores.** Not needed: value semantics already rule out aliasing between distinct values.
 - **Ask authors to copy the field into a local.** Works today, but makes the plain form slow; AI understanding and
   readability come first.
+
+## Amendment, 2026-12-22 (kksimp/ail#2733)
+
+A comprehension pushes to the list it makes, and a push is a call, so a field read in one (`[a[i] * l.w[i] for i in ...]`)
+stayed in the loop. `licm.ail` now lets a push to a list the function made pass: that list's header is an object of its
+own, never a field, so the push writes no field. Only field loads move past it; a list's length and elements address stay,
+since the guard of `bce.ail` reads them. `AIL_OPT_OFF=fwdpush` turns it off.

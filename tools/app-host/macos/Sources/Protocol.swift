@@ -231,6 +231,16 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 Surfaces.present(obj)
                 continue
             }
+            if kind == "gpuport" {
+                // std.gfx3d.9: receive the surfaces the program is about to send.
+                GpuSurfaces.listen(obj)
+                continue
+            }
+            if kind == "gpu" {
+                // std.gfx3d.9: show a frame the program's GPU drew into an IOSurface.
+                GpuSurfaces.present(obj)
+                continue
+            }
             if kind == "popup" {
                 // std.app.18: a native menu at (x, y) of the canvas `id`.
                 let id = text(obj, "id"), x = num(obj, "x"), y = num(obj, "y")

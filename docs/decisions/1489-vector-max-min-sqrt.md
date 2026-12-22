@@ -48,3 +48,9 @@ NaN payloads, subnormals) and 1,001 random pairs against the scalar calls, for l
 - **Inlining `float_max` into scalar code instead.** Helps the scalar loop (no call), but the loop stays one element a
   time; the lanes do both, and the scalar tail still calls the runtime function, whose bits the lanes match.
 - **Leaving `sqrt` to an `rsqrt` estimate.** Faster, but not the scalar bits; the defined result comes first.
+
+## Amendment, 2026-12-22 (kksimp/ail#2733)
+
+A comprehension that called `max` or `min` twice kept its list length in memory: `pushes.ail` took any call but the math
+functions of native.vec.7 as one that might read the list. `max` and `min` of two floats allocate nothing and read no
+list, so they pass too, and `[y[i].max(0.0) * y[i].max(0.0) for i in ...]` runs on lanes as the index loop does.

@@ -48,16 +48,17 @@ pub error struct GfxError "{self.why}"
     pub why str
 
 ## The shared frame buffers: `count` of them, each `stride` bytes by `h` rows.
-struct Surface
-    base *u8
+## std.gfx3d.viewport draws into them too.
+pub struct Surface
+    pub base *u8
     mapped int
     path str
     name str
-    w int
-    h int
-    stride int
+    pub w int
+    pub h int
+    pub stride int
     count int
-    back int
+    pub back int
 
 ## On Windows: a named, pagefile-backed file mapping (`Local\ail-gfx-PID-TICK`) of two
 ## buffers of `w` by `h` pixels, held open until the process ends so the host
@@ -96,7 +97,7 @@ fn make_win_surface(w int, h int) Surface ! GfxError
 
 ## Maps two buffers of `w` by `h` pixels in a private file (mode 0600, random
 ## name) under `$TMPDIR`. The file is unlinked once the host has mapped it.
-fn make_surface(w int, h int) Surface ! GfxError
+pub fn make_surface(w int, h int) Surface ! GfxError
     if (env.get("OS") else "") == "Windows_NT"
         return make_win_surface(w, h)?
     dir := env.get("TMPDIR") else "/tmp"
@@ -132,7 +133,7 @@ fn make_surface(w int, h int) Surface ! GfxError
             back: 0,
         )
 
-fn drop_file(s Surface)
+pub fn drop_file(s Surface)
     if s.path == ""
         return
     unsafe
@@ -662,13 +663,15 @@ fn raster(s Surface, f gfx.Frame, mut ink Ink)
 ## The canvas that carries the surface, and the key for host lines about it.
 CANVAS := "gfx"
 
-fn surface_line(s Surface) str
+## The line that tells the host to map `s` under the canvas `id` (std.gfx.8).
+pub fn surface_line(s Surface, id str) str
     if s.name != ""
-        return "\{\"v\":1,\"t\":\"surface\",\"id\":\"{CANVAS}\",\"w\":{s.w},\"h\":{s.h},\"stride\":{s.stride},\"offset\":{GUARD},\"count\":{s.count},\"name\":{Json.Str(s.name).to_text()}}"
-    "\{\"v\":1,\"t\":\"surface\",\"id\":\"{CANVAS}\",\"w\":{s.w},\"h\":{s.h},\"stride\":{s.stride},\"offset\":{GUARD},\"count\":{s.count},\"path\":\"{s.path}\"}"
+        return "\{\"v\":1,\"t\":\"surface\",\"id\":{Json.Str(id).to_text()},\"w\":{s.w},\"h\":{s.h},\"stride\":{s.stride},\"offset\":{GUARD},\"count\":{s.count},\"name\":{Json.Str(s.name).to_text()}}"
+    "\{\"v\":1,\"t\":\"surface\",\"id\":{Json.Str(id).to_text()},\"w\":{s.w},\"h\":{s.h},\"stride\":{s.stride},\"offset\":{GUARD},\"count\":{s.count},\"path\":\"{s.path}\"}"
 
-fn present_line(buf int) str
-    "\{\"v\":1,\"t\":\"present\",\"id\":\"{CANVAS}\",\"buf\":{buf}}"
+## The line that shows buffer `buf` of the canvas `id` (std.gfx.8).
+pub fn present_line(buf int, id str) str
+    "\{\"v\":1,\"t\":\"present\",\"id\":{Json.Str(id).to_text()},\"buf\":{buf}}"
 
 ## The game as a `std.app` application: events collect into the next frame's
 ## `Input`, and each `vsync` runs `update` and `draw` and presents.
@@ -694,7 +697,7 @@ impl app.App for Loop[T gfx.Game]
                 self.failed = "{err}"
                 return
             self.surf = made
-            self.out.push(surface_line(made))
+            self.out.push(surface_line(made, CANVAS))
             step(mut self, 0.0)
         elif ev.kind == app.EventKind.Vsync
             if not self.unlinked
@@ -739,7 +742,7 @@ fn step[T gfx.Game](mut l Loop[T], dt float)
     if now != l.texts
         l.out.push(now)
         l.texts = now
-    l.out.push(present_line(s.back))
+    l.out.push(present_line(s.back, CANVAS))
     s.back = 1 - s.back
     l.surf = s
 

@@ -1,0 +1,204 @@
+## std.gpu.68: products over f16 and bf16 weights, the erf GELU and one head's attention weights (`std.gpu.dense`,
+## `tools/gpu/msl/dense.h`). On every host each kind and tile translates to SPIR-V and PTX; where a device runs the kernels,
+## the products match those computed here: within 4e-6 of the sum of the terms' magnitudes in f32 (weights and activations no
+## half holds among them) and 2e-3 in half precision. Prints `gpu dense ok` on every host.
+use std.gpu
+use std.gpu.dense
+use std.gpu.msl
+use std.gpu.ptx
+
+## The little-endian bytes of `xs` as f16 or, cut off below, as bf16.
+fn stored(xs List[float], bf16 bool) bytes
+    mut b := List[u8]()
+    for x in xs
+        if bf16
+            mut f := List[u8]()
+            f.push_f32_le(x)
+            b.push(f[2])
+            b.push(f[3])
+        else
+            b.push_f16_le(x)
+    bytes.from_list(b)
+
+fn buf(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
+    b := dev.buffer(4 * xs.len())?
+    b.write_f32(xs)
+    b
+
+fn gelu(x float) float
+    0.5 * x * (1.0 + (x * 0.7071067811865476).erf())
+
+## One product of `rows` x `cols` weights from number `wat` of their buffer by `ntok` tokens, into columns `obase ..` of rows
+## of `ostride`, checked with everything around it.
+fn product(
+    dev gpu.Device,
+    kind dense.Kind,
+    rows int,
+    cols int,
+    ntok int,
+    wat int,
+    ostride int,
+    obase int,
+    biased bool,
+    add bool,
+) ! gpu.GpuError
+    exact := not kind.half
+    mut ws := [0.0 for _ in 0..wat]
+    for i in 0..rows * cols
+        v := ((i * 37 + i / 11) % 201 - 100).to_float() / 128.0
+        ws.push(if exact and kind.bf16 and i % 9 == 0 then v / 1073741824.0 else v)
+    wb := stored(ws, kind.bf16)
+    xs := [
+        ((i * 29 + i / 7) % 61 - 30).to_float() / 16.0 * (if exact then 1.000244140625 else 1.0)
+        for i in 0..ntok * cols
+    ]
+    bs := [((r * 5) % 9 - 4).to_float() / 4.0 for r in 0..rows]
+    # 777 around the slice, and in it what an adding product adds to
+    before := [
+        if i % ostride < obase
+            or i % ostride >= obase + rows then 777.0 else ((i * 3) % 11 - 5).to_float() / 4.0
+        for i in 0..ntok * ostride
+    ]
+    out := buf(dev, before)?
+    x := buf(dev, xs)?
+    xv := x.read_f32(ntok * cols)
+    p := dense.open(dev, kind)?
+    dev.run_all([p.job(dev.upload(wb)?, x, buf(dev, bs)?, out, dense.Shape(
+        rows: rows,
+        cols: cols,
+        ntok: ntok,
+        wat: wat,
+        biased: biased,
+        add: add,
+        ostride: ostride,
+        obase: obase,
+    ))])?
+    got := out.read_f32(ntok * ostride)
+    w := [if kind.bf16 then wb.bf16_le(2 * i) else wb.f16_le(2 * i) for i in 0..wat + rows * cols]
+    tol := if exact then 0.000004 else 0.002
+    for t in 0..ntok
+        for c in 0..ostride
+            r := c - obase
+            g := got[t * ostride + c]
+            if r < 0 or r >= rows
+                assert(
+                    g == 777.0,
+                    "std.gpu.68: {kind} wrote outside its rows: token {t}, column {c}: {g}",
+                )
+                continue
+            mut s := if biased then bs[r] else 0.0
+            mut mag := 1.0 + s.abs()
+            for k in 0..cols
+                term := w[wat + r * cols + k] * xv[t * cols + k]
+                s += term
+                mag += term.abs()
+            mut want := if kind.gelu then gelu(s) else s
+            if add
+                want += before[t * ostride + c]
+                mag += before[t * ostride + c].abs()
+            assert(
+                (g - want).abs() <= tol * mag,
+                "std.gpu.68: {kind} {rows} x {cols} by {ntok}: token {t}, row {r}: {g}, want {want}",
+            )
+
+fn kinds() List[dense.Kind]
+    [
+        dense.Kind(bf16: b, gelu: g, half: h)
+        for b in [false, true]
+        for g in [false, true]
+        for h in [false, true]
+    ]
+
+## Every kind, tile and job as SPIR-V and PTX, with CUDA's tensor cores and without.
+fn translate()
+    for kind in kinds()
+        for few in [false, true]
+            lib := msl.compile(dense.source(kind, few, true)) else e
+                assert(false, "{e.why}")
+                return
+            for mode in [0, 1]
+                k := lib.with_mma(mode).kernel("dense_gemm") else e
+                    assert(false, "{e.why}")
+                    return
+                assert(
+                    k.nbufs == 4 and k.nconsts == 8 and k.simd,
+                    "dense_gemm: 4 buffers, 8 constants, SIMD-group operations",
+                )
+                _ := ptx.from_spirv(k.words) else e
+                    assert(false, "{e.why}")
+                    ""
+        one := msl.compile(dense.source(kind, false, true)) else e
+            assert(false, "{e.why}")
+            return
+        g := one.kernel("dense_gemv") else e
+            assert(false, "{e.why}")
+            return
+        assert(g.nbufs == 4 and g.nconsts == 8 and g.simd, "dense_gemv: the bindings of dense_gemm")
+        _ := ptx.from_spirv(g.words) else e
+            assert(false, "{e.why}")
+            ""
+    lib := msl.compile(dense.source(dense.Kind(), false, true)) else e
+        assert(false, "{e.why}")
+        return
+    for name in ["dense_gelu", "dense_probs"]
+        k := lib.kernel(name) else e
+            assert(false, "{e.why}")
+            return
+        assert(not k.simd, "{name}: no SIMD-group operations")
+        _ := ptx.from_spirv(k.words) else e
+            assert(false, "{e.why}")
+            ""
+
+fn main() ! gpu.GpuError
+    translate()
+    dev := gpu.open() else
+        print("gpu dense ok")
+        return
+    if not dev.msl()
+        print("gpu dense ok")
+        return
+    o := dense.ops(dev)?
+    # the GELU, in place and into another buffer
+    xs := [(i - 60).to_float() / 7.0 for i in 0..121]
+    x := buf(dev, xs)?
+    y := dev.buffer(4 * 121)?
+    dev.run_all([o.gelu(x, y, 121, []), o.gelu(x, x, 121, [])])?
+    a := x.read_f32(121)
+    b := y.read_f32(121)
+    for i in 0..121
+        want := gelu(xs[i])
+        assert(
+            (b[i] - want).abs() <= 0.000002 * (1.0 + xs[i].abs()),
+            "std.gpu.68: gelu({xs[i]}) is {b[i]}, want {want}",
+        )
+        assert(a[i] == b[i], "std.gpu.68: gelu({xs[i]}) in place is {a[i]}, not {b[i]}")
+    # head 1 of 3 heads of 40, 5 queries over 70 keys
+    qv := [((i * 31) % 17 - 8).to_float() / 8.0 for i in 0..5 * 120]
+    kv := [((i * 23) % 19 - 9).to_float() / 8.0 for i in 0..70 * 120]
+    pr := dev.buffer(4 * 5 * 70)?
+    dev.run_all([o.probs(buf(dev, qv)?, buf(dev, kv)?, pr, 5, 70, 40, 0.25, 120, 40, 120, 40, [])])?
+    ps := pr.read_f32(5 * 70)
+    for t in 0..5
+        mut s := List[float]()
+        for p in 0..70
+            mut d := 0.0
+            for i in 40..80
+                d += qv[t * 120 + i] * kv[p * 120 + i]
+            s.push((d * 0.25).exp())
+        sum := s.sum()
+        for p in 0..70
+            assert(
+                (ps[t * 70 + p] - s[p] / sum).abs() <= 0.00001,
+                "std.gpu.68: attention weight {t}, {p}: {ps[t * 70 + p]}, want {s[p] / sum}",
+            )
+    if not dev.msl_simd()
+        print("gpu dense ok")
+        return
+    for kind in kinds()
+        product(dev, kind, 70, 64, 37, 0, 70, 0, true, false)?
+        product(dev, kind, 130, 77, 5, 3, 140, 6, true, true)?
+        product(dev, kind, 33, 30, 9, 1, 33, 0, false, false)?
+        product(dev, kind, 33, 30, 33, 1, 40, 2, true, true)?
+        product(dev, kind, 71, 2307, 1, 3, 80, 5, true, true)?
+        product(dev, kind, 128, 256, 1, 0, 128, 0, false, false)?
+    print("gpu dense ok")

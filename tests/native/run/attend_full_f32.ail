@@ -1,0 +1,204 @@
+# type.bytes.102 (ADR 1683): `attend_full_f32` (`rt.vec_mm32f` and `rt.vec_att32s`, x86-64 AVX2 and FMA, ARM64 NEON) is
+# bit for bit the definition written here, for rows, sizes and positions that are not multiples of the tiles, one row,
+# one position, more positions than one run of the kernel, offsets and strides, and scores so large that one weight is
+# left or so small that all are equal. It agrees with `attend_f32` within 1e-5 (the values are at most 1 in magnitude),
+# every output is a number, and a call split into two ranges of rows gives the same bits.
+
+fn step(x int) int
+    x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+
+fn bits(x float) int
+    mut l := List[u8]()
+    l.push_f64_le(x)
+    bytes.from_list(l).i64_le(0)
+
+fn from_bits(n int) float
+    mut l := List[u8]()
+    l.push_i64_le(n)
+    bytes.from_list(l).f64_le(0)
+
+fn r32(x float) float
+    x.to_f32().to_float()
+
+## `a * b + c` of three `f32` numbers rounded once to `f32`.
+fn fma32(a float, b float, c float) float
+    p := a * b
+    s := p + c
+    bb := s - p
+    e := (p - (s - bb)) + (c - bb)
+    if e != 0.0 and s - s == 0.0
+        n := bits(s)
+        if (n & 1) == 0
+            up := (e > 0.0) == (s > 0.0)
+            return r32(from_bits(if up then n + 1 else n - 1))
+    r32(s)
+
+## std.gpu.26's `exp32`, step by step, for `x <= 0`.
+fn exp32(x float) float
+    if x < -87.0
+        return 0.0
+    fx := r32(r32(x * r32(1.44269504088896341)) + 0.5).floor()
+    mut r := r32(x - r32(fx * r32(0.693359375)))
+    r = r32(r - r32(fx * r32(-2.12194440e-4)))
+    z := r32(r * r)
+    mut y := r32(1.9875691500E-4)
+    for c in [1.3981999507E-3, 8.3334519073E-3, 4.1665795894E-2, 1.6666665459E-1, 5.0000001201E-1]
+        y = r32(r32(y * r) + r32(c))
+    y = r32(r32(r32(y * z) + r) + 1.0)
+    r32(y * 2.0.pow(fx))
+
+## A cache of `n` positions of `hd` singles and what the definition reads from it.
+struct Cache
+    blocks List[bytes]
+    rows List[List[float]]
+
+## Random singles from -1 to 1 in blocks of 16 rows `stride` apart from byte `at`.
+fn cache(n int, hd int, at int, stride int, seed int) Cache
+    mut x := seed
+    mut rows := List[List[float]]()
+    mut blocks := List[bytes]()
+    for j in 0..(n + 15) / 16
+        mut b := List[u8]()
+        for _i in 0..at / 4
+            b.push_f32_le(9.0)
+        for t in 0..16.min(n - 16 * j)
+            mut row := List[float]()
+            for i in 0..stride / 4
+                x = step(x)
+                v := r32((((x >> 11) & 4194303) % 2000001 - 1000000).to_float() * 0.000001)
+                b.push_f32_le(v)
+                if i < hd
+                    row.push(v)
+            rows.push(row)
+        blocks.push(bytes.from_list(b))
+    Cache(blocks: blocks, rows: rows)
+
+fn reference(q List[float], qb int, rows int, hd int, k Cache, v Cache, scale float) List[float]
+    sc := r32(scale)
+    n := k.rows.len()
+    mut out := List[float]()
+    for r in 0..rows
+        qr := [r32(q[qb + r * hd + i]) for i in 0..hd]
+        mut s := List[float]()
+        mut m := -float.INF
+        for t in 0..n
+            mut d := 0.0
+            for i in 0..hd
+                d = fma32(qr[i], k.rows[t][i], d)
+            s.push(r32(d * sc))
+            m = m.max(s[t])
+        mut l := 0.0
+        mut o := [0.0 for _i in 0..hd]
+        for t in 0..n
+            e := exp32(r32(s[t] - m))
+            l = r32(l + e)
+            for i in 0..hd
+                o[i] = fma32(e, v.rows[t][i], o[i])
+        for i in 0..hd
+            out.push(r32(o[i] / l))
+    out
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if bits(a[i]) != bits(b[i])
+            return false
+    true
+
+fn main()
+    mut x := 20261222
+    mut cases := 0
+    mut exact := 0
+    mut close := 0
+    mut split := 0
+    for shape in [
+        (1, 1, 1, 1.0),
+        (1, 64, 1, 0.125),
+        (3, 5, 2, 0.5),
+        (16, 64, 16, 0.125),
+        (17, 64, 33, 0.125),
+        (31, 24, 100, 0.2),
+        (40, 7, 50, 0.4),
+        (18, 16, 512, 0.25),
+        (19, 18, 530, 0.25),
+        (2, 70, 1030, 0.12),
+        (130, 9, 75, 0.3),
+        (66, 8, 511, 0.3),
+        (20, 32, 45, 1e30),
+        (20, 32, 45, 1e-30),
+        (20, 32, 45, -40.0),
+        (5, 12, 40, 0.0),
+    ]
+        rows, hd, n, scale := shape
+        kb := 4 * (cases % 3)
+        vb := 4 * (cases % 2)
+        kstep := 4 * hd + 4 * (cases % 2)
+        vstep := 4 * hd + 8 * (cases % 3)
+        k := cache(n, hd, kb, kstep, 77 + cases)
+        v := cache(n, hd, vb, vstep, 990 + cases)
+        qb := cases % 5
+        mut q := List[float]()
+        for _i in 0..qb + rows * hd
+            x = step(x)
+            q.push((((x >> 11) & 4194303) % 2000001 - 1000000).to_float() * 0.0000025)
+        mut got := [0.5]
+        got.attend_full_f32(q, qb, rows, hd, n, k.blocks, kb, kstep, v.blocks, vb, vstep, scale)
+        cases += 1
+        if got[0] == 0.5 and same(got[1..], reference(q, qb, rows, hd, k, v, scale))
+            exact += 1
+        else
+            print("differs from the definition: rows {rows} hd {hd} n {n} scale {scale}")
+        mut old := [0.5]
+        old.attend_f32(
+            q,
+            qb,
+            rows,
+            hd,
+            n,
+            rows,
+            0,
+            k.blocks,
+            kb,
+            kstep,
+            v.blocks,
+            vb,
+            vstep,
+            scale,
+            0.0,
+            0.0,
+        )
+        mut far := if old.len() == got.len() then 0 else 1
+        for i in 0..old.len().min(got.len())
+            # Written so that a NaN counts as far.
+            if not ((old[i] - got[i]).abs() <= 1e-5)
+                far += 1
+        if far == 0
+            close += 1
+        else
+            print("{far} numbers far from attend_f32: rows {rows} hd {hd} n {n} scale {scale}")
+        mut two := [0.5]
+        a := rows / 2
+        if a > 0
+            two.attend_full_f32(q, qb, a, hd, n, k.blocks, kb, kstep, v.blocks, vb, vstep, scale)
+        two.attend_full_f32(
+            q,
+            qb + a * hd,
+            rows - a,
+            hd,
+            n,
+            k.blocks,
+            kb,
+            kstep,
+            v.blocks,
+            vb,
+            vstep,
+            scale,
+        )
+        if same(two, got)
+            split += 1
+        else
+            print("two ranges of rows differ from one call: rows {rows} hd {hd} n {n}")
+    print("{exact} of {cases} cases match the definition")
+    print("{close} of {cases} cases are within 1e-5 of attend_f32")
+    print("{split} of {cases} cases give the same bits in two ranges of rows")
