@@ -113,7 +113,7 @@ fn xskr_kernel(
     y0 int,
 )
     a2 := rq80_a2()
-    xs := if a2 then 512 else 64
+    xs := if a2 then 1088 else 64
     gs := full.min(8)
     kc := xskr_kc(gs, xs, nb)
     # The scratch of every full run and super-block, made by the first chunk of rows and read by the rest.
@@ -161,11 +161,11 @@ fn xskr_kernel(
             g += n
         a = b
 
-## The super-blocks a call of `xskr_kernel` takes (`gs` runs, `xs` scratch bytes a block and token lane group): every
-## run's activations and scratch of the chunk in about 192 KiB.
+## The super-blocks a call of `xskr_kernel` takes (`gs` runs, `xs` scratch bytes a block and run): what the dots read of
+## every run in the chunk, the scratch alone in the AVX2 form (`xs` 1,088), else the activations too, in about 204 KiB.
 fn xskr_kc(gs int, xs int, nb int) int
-    per := gs * (4096 + 8 * xs)
-    (196608 / per).max(1).min(nb)
+    per := gs * ((if xs == 1088 then 0 else 4096) + 8 * xs)
+    (208896 / per).max(1).min(nb)
 
 ## ARM64's run mode: the full runs of `rows` rows (weights from `wp`) by `vec_rxskr`, up to eight runs a call, each row's
 ## super-block made once for them. The words of `blk` are `iqrun_def`'s (compiler/rt/native/rows_iqrun.ail): 0 the

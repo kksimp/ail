@@ -5,14 +5,15 @@
 ## rows' `sumi` (ymm8 to ymm11, `8 + 2 r + c`) are exact integers and once a super-block
 ## `acc = acc + sx * (d * sumi)` runs in the rows' doubles at r11 (`rxsk_fold_mem`), which start at 0.0.
 ## With AVX-VNNI the weights are biased by 128 and `vpdpbusd` from the lanes started at `-128 * sum(x)` (`rq80_neg`)
-## gives each block's exact `v` (ymm0 to ymm3), `vpmulld` by the scale adds it to `sumi`. The AVX2 form keeps the
-## activations as bytes: the scratch holds `|x|` (`vpabsb`, 128 for -128 as an unsigned byte) and `vpsignb` puts `x`'s
-## sign on the weight (never -128, so exact), so `vpmaddubsw` of `|x|` by it is `w * x` in pairs (at most
-## 2 * 128 * 127 in size, a word) and `vpmaddwd` by the scale's words adds `(ls - 32) * w * x` to `sumi` (at most
-## 64 * 2 * 32 * 32,512 in size over a super-block). Half the activation bytes of `vpmaddwd` on words (`rq80_wide`), read
-## once for two rows: the AVX2 prompt was bound by them.
+## gives each block's exact `v` (ymm0 to ymm3), `vpmulld` by the scale adds it to `sumi`. The AVX2 form's
+## scratch holds `|x|` (`vpabsb`, 128 for -128 as an unsigned byte) and `x`'s sign mask `s` (0 or -1): `w ^ s` is `w` or
+## `-w - 1`, so `vpmaddubsw` of `|x|` by it is `w * x - |x|` where `x` is negative, in pairs (at most 2 * 128 * 127 in
+## size, a word: `w` is -127 to 113), and `vpmaddwd` by the scale's words adds `(ls - 32)` times it to `sumi`; the
+## missing `|x|`, summed over the block's negative `x` in the scratch, comes back by one more `vpmaddwd` a block (at most
+## 64 * 2 * 32 * 32,512 in size over a super-block). The mask by `vpxor`, not `x`'s sign by `vpsignb`: that one shares
+## a port with the multiplies (Zen 3 P0; Intel P0 and P1), which bound the loop.
 ## Registers: ymm4, ymm7, ymm12 and ymm15 the constants of `rq80_consts`; ymm5 and ymm6 the rows' broadcast weights,
-## ymm13 the activations, ymm14 `|x|` or the scale; ymm2 and ymm3 the AVX2 scale words. rdi the first row, r10 and rcx
+## ymm13 the activations (AVX2: their sign mask), ymm14 `|x|` or the scale; ymm2 and ymm3 the AVX2 scale words. rdi the first row, r10 and rcx
 ## the two rows' super-block, rsi the activations, rdx `sx`, r9 the scratch, r11 the rows' doubles, r8 the rows left.
 use codegen
 
@@ -24,7 +25,7 @@ RXSK_RB := 176
 ## `vec_rq8xk` for `tw` lanes (`l`, `nch` as `rq80_body`); ends in `ret`.
 fn rxsk_body(mut a Asm, a2 bool, l int, nch int, tw int)
     if a2
-        rxsk_abs(mut a, tw)
+        rxsk_abs(mut a, l, nch, tw)
     else
         rq80_neg(mut a, l, nch, tw)
     a.mov_rm(RAX, at(RDI, 64))
@@ -76,23 +77,38 @@ fn rxsk_body(mut a Asm, a2 bool, l int, nch int, tw int)
 
 ## Blocks a chunk of `rxsk_body`, a multiple of 8 (a super-block): about `RQ80_TILE` bytes of activations (and `|x|`).
 fn rxsk_ktile(a2 bool, tw int) int
-    per := if a2 then 64 * tw else 36 * tw
+    per := if a2 then RXSK_XS * tw else 36 * tw
     ((RQ80_TILE / per) / 8 * 8).max(8)
 
-## `|x|` of every block's `32 * tw` activation bytes into the scratch, in the same layout; rdi = blk.
-fn rxsk_abs(mut a Asm, tw int)
+## The AVX2 form's scratch, `RXSK_XS` bytes a lane and block: `|x|` in the activations' layout (`rq80_x` from r9), then the
+## sign mask of `x` (0xff where negative) in the same layout (`rq80_xo`), then each lane's sum of `|x|` over its negative
+## `x`, as two words of a doubleword to be added (each at most 16 * 128). rdi = blk.
+fn rxsk_abs(mut a Asm, l int, nch int, tw int)
     a.mov_rm(RSI, at(RDI, 24))
     a.mov_rm(R9, at(RDI, 88))
     a.mov_rm(RAX, at(RSP, 32))
+    a.vpxor(1, 3, 3, 3)
     top := a.label()
     a.bind(top)
-    for j in 0..tw
-        a.vint_rm(1, 2, 28, 0, 0, at(RSI, 32 * j))
-        a.vmovdqu_mr(1, at(R9, 32 * j), 0)
+    for c in 0..nch
+        a.vpxor(l, 5, 5, 5)
+        for m in 0..8
+            a.vmovdqu_rm(l, 0, rq80_x(RSI, m, tw, c))
+            a.vint_rr(l, 1, 100, 1, 3, 0) # vpcmpgtb: 0 > x
+            a.vint_rr(l, 2, 28, 0, 0, 0) # vpabsb
+            a.vmovdqu_mr(l, rq80_x(R9, m, tw, c), 0)
+            a.vmovdqu_mr(l, rq80_xo(m, tw, c), 1)
+            # `|x| * -1` where negative, in pairs, taken away.
+            a.vpmaddubsw(l, 0, 0, 1)
+            a.vint_rr(l, 1, 249, 5, 5, 0) # vpsubw
+        a.vmovdqu_mr(l, at(R9, 64 * tw + 32 * c), 5)
     a.alu_ri("add", RSI, 32 * tw)
-    a.alu_ri("add", R9, 32 * tw)
+    a.alu_ri("add", R9, RXSK_XS * tw)
     a.alu_ri("sub", RAX, 1)
     a.jcc(CC_NE, top)
+
+## The scratch bytes a lane and block of the AVX2 form (`rxsk_abs`; `rq80_nsb` and `xskr_kernel` make the room).
+RXSK_XS := 68
 
 ## `nr` rows (1 or 2) from rdi into their doubles at r11; rdi and r11 move past them.
 fn rxsk_rows(mut a Asm, a2 bool, l int, nch int, tw int, nr int)
@@ -101,7 +117,7 @@ fn rxsk_rows(mut a Asm, a2 bool, l int, nch int, tw int, nr int)
     a.mov_rm(RCX, at(RSP, 224))
     a.imul_rri(RSI, RCX, 32 * tw)
     a.alu_rm("add", RSI, at(RAX, 24))
-    a.imul_rri(R9, RCX, if a2 then 32 * tw else 4 * tw)
+    a.imul_rri(R9, RCX, if a2 then RXSK_XS * tw else 4 * tw)
     a.alu_rm("add", R9, at(RAX, 88))
     a.imul_rri(RDX, RCX, tw)
     a.alu_rm("add", RDX, at(RAX, 32))
@@ -188,15 +204,20 @@ fn rxsk_dot(
             for r in 0..nr
                 a.vpbroadcastd_m(l, 5 + r, at(wb, w0 + wrs * r + 4 * m))
             for c in 0..nch
-                a.vmovdqu_rm(l, 13, rq80_x(RSI, m, tw, c))
+                a.vmovdqu_rm(l, 13, rq80_xo(m, tw, c))
                 a.vmovdqu_rm(l, 14, rq80_x(R9, m, tw, c))
                 for r in 0..nr
-                    a.vint_rr(l, 2, 8, 0, 5 + r, 13)
+                    a.vpxor(l, 0, 5 + r, 13)
                     a.vpmaddubsw(l, 0, 14, 0)
                     a.vpmaddwd(l, 0, 0, 2 + r)
                     a.vpaddd(l, 8 + 2 * r + c, 8 + 2 * r + c, 0)
+        # `w ^ -1` is `-w - 1`: the sum of `|x|` over the negative `x` put back, once a block.
+        for c in 0..nch
+            for r in 0..nr
+                a.vpmaddwd_m(l, 0, 2 + r, at(R9, 64 * tw + 32 * c))
+                a.vpaddd(l, 8 + 2 * r + c, 8 + 2 * r + c, 0)
         a.alu_ri("add", RSI, 32 * tw)
-        a.alu_ri("add", R9, 32 * tw)
+        a.alu_ri("add", R9, RXSK_XS * tw)
         return
     for r in 0..nr
         for c in 0..nch
@@ -279,7 +300,7 @@ fn rxsk_fold_runs(mut a Asm, l int, tw int, si int, db int)
 ## The run mode (`tw` word `RXSK_RUNMODE`, compiler/rt/native/rows_xskr.ail): `runs` runs of 16 tokens one after the
 ## other (`blk[112]` bytes apart; their scratch `blk[120]` apart), `sx` and the sums `8 k` bytes a super-block and a row
 ## (`blk[104]`), run `r`'s at `128 r` on; an even number of rows; `nb` (`blk[8]`) may be a chunk of a row's super-blocks
-## (the rows `blk[64]` bytes apart, the runs' activations `blk[112]`). First `|x|` (AVX2) or `-128 * sum(x)` (VNNI) of
+## (the rows `blk[64]` bytes apart, the runs' activations `blk[112]`). First `rxsk_abs`'s scratch (AVX2) or `-128 * sum(x)` (VNNI) of
 ## every run's blocks into its scratch. Then each row pair's super-block is decoded once
 ## (`rxsk_dec`, to the buffer at `blk[128]`: row `r`'s weights at `256 r`, its scales at `512 + 64 r`) and its sums made
 ## (`rxsk_dot`) and folded (`rxsk_fold_at`) for each run in turn: the operations of `rxsk_rows` for each run's 16
@@ -288,7 +309,7 @@ fn rxsk_runs(mut a Asm, a2 bool)
     l := 1
     nch := 2
     tw := 16
-    xs := if a2 then 32 * tw else 4 * tw
+    xs := if a2 then RXSK_XS * tw else 4 * tw
     # Each run's scratch (`blk[24]` and `blk[88]` moved a run on at a time, then put back), unless `blk[136]` says the
     # caller's earlier call over the same runs and super-blocks made it.
     made := a.label()
@@ -303,7 +324,7 @@ fn rxsk_runs(mut a Asm, a2 bool)
     pre := a.label()
     a.bind(pre)
     if a2
-        rxsk_abs(mut a, tw)
+        rxsk_abs(mut a, l, nch, tw)
     else
         rq80_neg(mut a, l, nch, tw)
     a.mov_rm(RDI, at(RSP, 48))
