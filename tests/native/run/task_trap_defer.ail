@@ -1,0 +1,81 @@
+# own.defer.1, err.trap.1: a task that traps runs its own `defer`s, last first, before
+# whoever waits for it sees it end; a trap in one of them leaves the others to run, and the
+# first trap is the one reported. Also on an exhausted stack, after a wait that parked the
+# task, and holding a mutex that a `defer` takes again: it was changed in part, so taking it
+# traps, and does not wait for ever.
+fn note(log Channel[str], text str)
+    log.send(text)
+
+fn bad(xs List[int], i int) int
+    xs[i]
+
+fn nested(log Channel[str], i int)
+    defer note(log, "outer {i}")
+    if i >= 0
+        defer note(log, "inner {i}")
+        print(bad([1], i + 5))
+    note(log, "not reached")
+
+fn in_defer(log Channel[str])
+    defer note(log, "after the second trap")
+    defer print(bad([2], 9))
+    print(bad([1], 7))
+
+fn deep(n int) int
+    1 + deep(n + 1) * 2
+
+fn exhausted(log Channel[str])
+    defer note(log, "stack")
+    print(deep(0))
+
+fn parked(log Channel[str], go Channel[int])
+    defer note(log, "parked")
+    n := go.recv() else 0
+    print(bad([1], n))
+
+fn locked(log Channel[str], m Mutex[int])
+    defer count(log, m)
+    with m as mut v
+        print(bad([1], v + 3))
+
+fn count(log Channel[str], m Mutex[int])
+    note(log, "before the mutex")
+    with m as mut v
+        note(log, "not reached {v}")
+
+fn normal(log Channel[str])
+    defer note(log, "normal end")
+    note(log, "body")
+
+fn show(log Channel[str])
+    while line := log.try_recv()
+        print("  {line}")
+
+fn main()
+    log := Channel[str](16)
+    a := spawn nested(log, 3)
+    a.wait() else err
+        print("nested: {err.message}")
+    show(log)
+    b := spawn in_defer(log)
+    b.wait() else err
+        print("in_defer: {err.message}")
+    show(log)
+    c := spawn exhausted(log)
+    c.wait() else err
+        print("exhausted: trapped")
+    show(log)
+    go := Channel[int](1)
+    d := spawn parked(log, go)
+    go.send(4)
+    d.wait() else err
+        print("parked: {err.message}")
+    show(log)
+    e := spawn locked(log, Mutex(1))
+    e.wait() else err
+        print("locked: {err.message}")
+    show(log)
+    f := spawn normal(log)
+    f.wait() else err
+        print("never")
+    show(log)

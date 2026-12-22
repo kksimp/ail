@@ -165,7 +165,11 @@ T_LIMIT := 280
 # The children in the `T_KIDS` list, and the count at which `kids_prune` next runs.
 T_KN := 288
 T_KMAX := 296
-T_SIZE := 304
+# The task's trap cleanups (unwind.ail): their stack, 0 before the first; and 1 once the
+# task has trapped, while they run.
+T_UNW := 304
+T_TRAPPED := 312
+T_SIZE := 320
 # The `T_ID` of a record that is not a task but a runner: it takes chunks of the group in
 # its first argument until none is left.
 PAR_RUNNER := 1073741826
@@ -604,6 +608,11 @@ fn stack_top(p int, k int) int
 ## none. Entered by `clone` and by `restart` after a trap.
 fn worker_main(idx int)
     p := load64(global(TASKS))
+    # A task whose stack ran out: `on_trap` left its cleanups to run here.
+    cut := load64(p + P_CUR + 8 * idx)
+    if cut != 0 and load64(cut + T_TRAPPED) != 0
+        unwind_run()
+        trapped_end(p, idx, cut)
     if load64(p + P_DET + D_MODE) != 0
         det_worker(idx)
         return
@@ -744,6 +753,8 @@ fn finish_task(rec int, state int)
     # would keep every one, and through them all they hold (mem.gc.1, kksimp/ail#2969).
     if load64(rec + T_KIDS) != 0
         kids_prune(rec)
+    if load64(rec + T_UNW) != 0
+        store_wb_put(rec + T_UNW, 0)
     if load64(rec + T_GRP) != 0
         chunk_end(rec, state)
         return
@@ -756,9 +767,21 @@ fn finish_task(rec int, state int)
     atomic_add(global(CHAN_EPOCH), 1)
     det_wake(global(CHAN_EPOCH))
 
-## Called first by `trap`: on a worker, the trap ends the task and the
-## worker goes on with the next one; on the main thread it returns and the
-## process ends as usual.
+## The word that holds the running thread's stack of trap cleanups (unwind.ail): the
+## task's own on a worker. 0 in a chunk of a parallel region, which registers none: its
+## trap is the region's, reported by the task that runs it.
+fn unwind_at() int
+    k := worker_index()
+    if k < 0
+        return global(UNWIND)
+    rec := load64(load64(global(TASKS)) + P_CUR + 8 * k)
+    if rec == 0 or load64(rec + T_GRP) != 0
+        return 0
+    rec + T_UNW
+
+## Called first by `trap`: on a worker, the trap ends the task, once its cleanups have
+## run (own.defer.1, err.trap.1), and the worker goes on with the next one; on the main
+## thread it returns and the process ends as usual.
 fn on_trap(kind int, a int, b int, head str, op str, tail str)
     k := worker_index()
     if k < 0
@@ -768,15 +791,17 @@ fn on_trap(kind int, a int, b int, head str, op str, tail str)
         return
     p := load64(global(TASKS))
     rec := load64(p + P_CUR + 8 * k)
-    store64(rec + T_KIND, kind)
-    store64(rec + T_A, a)
-    store64(rec + T_B, b)
-    task_wb(rec + T_HEAD)
-    store64(rec + T_HEAD, str_addr(head))
-    task_wb(rec + T_OP)
-    store64(rec + T_OP, str_addr(op))
-    task_wb(rec + T_TAIL)
-    store64(rec + T_TAIL, str_addr(tail))
+    # A trap in a cleanup ends that cleanup: the task's own trap is the one reported.
+    if load64(rec + T_TRAPPED) == 0
+        store64(rec + T_KIND, kind)
+        store64(rec + T_A, a)
+        store64(rec + T_B, b)
+        task_wb(rec + T_HEAD)
+        store64(rec + T_HEAD, str_addr(head))
+        task_wb(rec + T_OP)
+        store64(rec + T_OP, str_addr(op))
+        task_wb(rec + T_TAIL)
+        store64(rec + T_TAIL, str_addr(tail))
     held_release(k + 1)
     # A trap inside the allocator (a run limit) still holds its lock.
     if atomic_load(global(ALLOC_OWNER)) == k + 2
@@ -787,6 +812,19 @@ fn on_trap(kind int, a int, b int, head str, op str, tail str)
         store64(global(OUT_DEPTH), 0)
         atomic_store(global(OUT_OWNER), 0)
         unlock(global(OUT_LOCK))
+    if unwind_left(load64(rec + T_UNW))
+        store64(rec + T_TRAPPED, 1)
+        # A task that spent its allocation budget may still clean up (run.limit.7).
+        store64(rec + T_BUDGET, 0)
+        # On an exhausted stack the cleanups start from its top again (`worker_main`).
+        if kind == 11
+            restart(stack_top(p, k), k)
+        unwind_run()
+    trapped_end(p, k, rec)
+
+## Task `rec` of worker `k`, trapped, is done with its cleanups: publish its end and go
+## on with the next task on a fresh stack.
+fn trapped_end(p int, k int, rec int)
     store64(p + P_CUR + 8 * k, 0)
     finish_task(rec, 3)
     if load64(p + P_DET + D_MODE) != 0
