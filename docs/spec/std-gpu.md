@@ -1083,6 +1083,49 @@ fn main() ! gpu.GpuError
     print(out.read_f32(4))
 ```
 
+## Products over f16 and bf16 weights (`std.gpu.dense`)
+
+**std.gpu.68** — *(experimental)* `use std.gpu.dense`: `dense.open(dev, dense.Kind(bf16: false, gelu: false, half: false))?`
+compiles a product over weights stored as f16, or bf16 with `bf16`. `p.job(w, x, bias, out, s)` is one job for `run_all`,
+sized by a `dense.Shape`: row `r` (of `rows`) of token `t` (of `ntok`) is the sum over the `cols` columns of
+`w[wat + r * cols + c] * x[t * cols + c]`, plus `bias[r]` where `biased` (the default), at `out[t * ostride + obase + r]`
+(`ostride` 0 means `rows`). `x`, `bias` and `out` are f32; `wat` counts 16-bit numbers from the start of `w`'s buffer and may be
+any, so `w` can be a whole model file mapped by `dev.map_range(file, 0, file.len())`. `cols` may be any number. The weights
+widen to f32 exactly and every sum is f32: the error against the exact sum is at most 4e-6 of the sum of the terms'
+magnitudes in the tests' shapes, for f16 and for bf16. With `half` the activations and the bf16 weights are rounded to half precision as they are read
+(within 2e-3 of that sum; beyond 65504 a number becomes infinite; f16 weights stay exact), which is faster, and on CUDA uses
+the tensor cores. With `gelu` the result is `gelu(sum + bias)`. A product makes tiles of 32 tokens by 64 rows, or of 8 tokens
+by 128 rows for at most 8 tokens. It needs `dev.msl_simd()` (Metal, CUDA, and Vulkan where std.gpu.61's SIMD-group kernels
+run); elsewhere `open` is a `GpuError`.
+`dense.ops(dev)?` compiles two jobs that need only `dev.msl()`. `o.gelu(x, out, n, offs)` is the erf GELU,
+`x * (1 + erf(x / sqrt(2))) / 2`, of `n` numbers, in place if `out` is `x`; it is computed as
+`max(x, 0) - |x| * exp(-x * x / 2) * t * P(t)`, `t = 1 / (1 + 0.19 |x|)`, `P` of degree 9, within `2e-6 (1 + |x|)`.
+`o.probs(q, k, out, nq, nk, hd, scale, qs, qc, ks, kc, offs)` writes one attention head's weights, the softmax over the `nk`
+keys of `scale * (query . key)`, as `nk` f32 numbers a query: query `t` is `hd` (at most 256) f32 numbers at column `qc` of rows of
+`qs`, key `p` at column `kc` of rows of `ks`, the layout of `std.gpu.dit`'s `attn`. The numbers are the GPU's, with no bit promise
+against the CPU. `dense.source(kind, few, portable)` is a product's MSL. `tools/gpu/test_dense.sh` runs the kernels as C++
+against double precision; tests/cases/std_gpu_dense.ail checks their translation on every host and their numbers where a
+device runs them; `tools/gpu/layer/densebench.ail` times them. *(ADR 1682)*
+
+```ail rules=std.gpu.68 norun
+use std.gpu
+use std.gpu.dense
+
+fn main() ! gpu.GpuError
+    dev := gpu.open()?
+    p := dense.open(dev, dense.Kind())?
+    # a 2 x 3 f16 matrix by one token
+    mut b := List[u8]()
+    for v in [1.0, 2.0, 3.0, 0.5, 0.0, -1.0]
+        b.push_f16_le(v)
+    x := dev.buffer(3 * 4)?
+    x.write_f32([1.0, 1.0, 2.0])
+    out := dev.buffer(2 * 4)?
+    s := dense.Shape(rows: 2, cols: 3, ntok: 1, biased: false)
+    dev.run_all([p.job(dev.upload(bytes.from_list(b))?, x, x, out, s)])?
+    print(out.read_f32(2))              # [9.0, -1.5]
+```
+
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
