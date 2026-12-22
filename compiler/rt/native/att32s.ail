@@ -1,0 +1,225 @@
+## `out.attend_full_f32(q, qb, rows, hd, n, ks, kb, step, vs, vb, vstep, scale)` (type.bytes.102): the attention of
+## `rows` query rows over all `n` positions of a cache of singles, in an order of operations made for whole panels.
+## Sixteen queries go together, and every matrix holds them side by side, so nothing sums across lanes or turns a
+## matrix of weights:
+## - the keys are laid out once a call in tiles of six positions (`[i][t]`), the values in tiles of six numbers
+##   (`[t][i]`) over runs of `MM32P_KC` positions, the layout `vec_mm32f` (nn_mm32p.ail) takes its heads in;
+## - a panel of sixteen queries (`[i][r]`) times the keys gives the scores `[t][r]` (`vec_mm32f`: positions as heads);
+## - `vec_att32s` scales them, takes each query's largest, and turns them to weights in place, with their sums;
+## - the weights `[t][r]` are the panel the values are multiplied by, which gives the outputs `[i][r]`
+##   (`vec_mm32f` again), divided by the sums (`vec_att32s`) and written to `out` query by query.
+## The last panel's missing queries are zeros, computed and not written.
+
+## The checks: 0, or the code of `att32s_trap`.
+fn att32s_check(
+    qn int,
+    qb int,
+    rows int,
+    hd int,
+    n int,
+    ks List[int],
+    kb int,
+    step int,
+    vs List[int],
+    vb int,
+    vstep int,
+) int
+    big := 1099511627776
+    if rows < 1 or rows > 1048576 or hd < 1 or hd > 65536 or n < 1 or n > 16777216
+        return 1
+    if kb < 0 or kb > big or step < 0 or step > big
+        return 2
+    if vb < 0 or vb > big or vstep < 0 or vstep > big
+        return 2
+    if qb < 0 or qb > qn or rows * hd > qn - qb
+        return 3
+    nb := (n + 15) / 16
+    if nb > load64(list_addr(ks)) or nb > load64(list_addr(vs))
+        return 6
+    att32_bytes_check_f32(ks, vs, hd, n, kb, step, vb, vstep)
+
+fn att32s_trap(code int, name str, head str, tail str)
+    flush()
+    out_str(head)
+    out_str("`")
+    out_str(name)
+    if code == 1
+        out_str("` needs `rows` from 1 to 1048576, `hd` from 1 to 65536 and `n` from 1 to 16777216\n")
+    elif code == 2
+        out_str("` needs offsets and strides that are not negative\n")
+    elif code == 3
+        out_str("` needs `q[qb..qb + rows * hd]` to be inside the query list\n")
+    elif code == 4
+        out_str("` needs every key, `hd` singles from `kb + t * step`, to be inside its block's bytes\n")
+    elif code == 5
+        out_str("` needs every value row, `hd` singles from `vb + t * vstep`, to be inside its block's bytes\n")
+    else
+        out_str("` needs a block of `ks` and of `vs` for every 16 of the `n` positions\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)
+
+## The first byte of position `t`'s row: blocks of 16 positions at the list data `d`, rows `step` apart from `at`.
+fn att32s_row(d int, t int, at int, step int) int
+    load64(d + 8 * (t / 16)) + 16 + at + t % 16 * step
+
+## `out.attend_full_f32(...)` after `att32s_check`.
+fn nn_attend_full_f32(
+    out List[int],
+    q List[int],
+    qb int,
+    rows int,
+    hd int,
+    n int,
+    ks List[int],
+    kb int,
+    step int,
+    vs List[int],
+    vb int,
+    vstep int,
+    scale float,
+)
+    list_room(out, rows * hd, 8)
+    p := list_addr(out)
+    len := load64(p)
+    d := load64(p + 16) + 8 * len
+    store64(p, len + rows * hd)
+    qd := load64(list_addr(q) + 16) + 8 * qb
+    # This thread's scratch (`s32_scratch`; a call does not yield): the keys and the values in tiles (32 bytes over:
+    # ARM64 loads six numbers a step as eight), the scores, the outputs, the queries, the sums, the constants and the
+    # two kernels' blocks.
+    pack := 4 * n * hd + 32
+    ka := s32_scratch(2 * pack + 64 * n + 128 * hd + 64 + 32 * ATT32_K + 160)
+    va := ka + pack
+    sc := va + pack
+    os := sc + 64 * n
+    qp := os + 64 * hd
+    ls := qp + 64 * hd
+    tb := ls + 64
+    mb := tb + 32 * ATT32_K
+    sb := mb + 96
+    att32s_keys(ka, load64(list_addr(ks) + 16), n, hd, kb, step)
+    att32s_values(va, load64(list_addr(vs) + 16), n, hd, vb, vstep)
+    cs := att32_consts()
+    for k in 0..cs.len()
+        store64(tb + 32 * k, cs[k])
+        att32_splat(tb + 32 * k, 32)
+    storef32(tb + 32 * 16, scale)
+    att32_splat(tb + 32 * 16, 32)
+    store64(sb + 16, ls)
+    store64(sb + 24, tb)
+    store64(mb + 56, 64)
+    mut r0 := 0
+    while r0 < rows
+        b := 16.min(rows - r0)
+        for r in 0..b
+            s := qd + 8 * (r0 + r) * hd
+            for i in 0..hd
+                storef32(qp + 64 * i + 4 * r, loadf(s + 8 * i))
+        for r in b..16
+            for i in 0..hd
+                storef32(qp + 64 * i + 4 * r, 0.0)
+        # The scores: the positions as heads, the queries as the panel.
+        store64(mb, sc)
+        store64(mb + 8, ka)
+        store64(mb + 16, qp)
+        store64(mb + 24, n)
+        store64(mb + 32, hd)
+        store64(mb + 72, 0)
+        vec_mm32f(mb)
+        store64(sb, sc)
+        store64(sb + 8, n)
+        store64(sb + 32, 0)
+        vec_att32s(sb)
+        # The outputs: the values' numbers as heads, the weights as the panel, a run of positions at a time.
+        store64(mb, os)
+        store64(mb + 24, hd)
+        mut p0 := 0
+        while p0 < n
+            kc := MM32P_KC.min(n - p0)
+            store64(mb + 8, va + 4 * hd * p0)
+            store64(mb + 16, sc + 64 * p0)
+            store64(mb + 32, kc)
+            store64(mb + 72, if p0 > 0 then 1 else 0)
+            vec_mm32f(mb)
+            p0 += kc
+        store64(sb, os)
+        store64(sb + 8, hd)
+        store64(sb + 32, 1)
+        vec_att32s(sb)
+        for r in 0..b
+            to := d + 8 * (r0 + r) * hd
+            for i in 0..hd
+                storef(to + 8 * i, loadf32(os + 64 * i + 4 * r))
+        r0 += b
+
+## The `n` keys in tiles of six positions (the last has the rest, `h`) at `dst`: number `i` of the tile's position `r`
+## at `4 (t0 hd + i h + r)`.
+fn att32s_keys(dst int, kd int, n int, hd int, kb int, step int)
+    mut t0 := 0
+    while t0 < n
+        h := 6.min(n - t0)
+        tile := dst + 4 * t0 * hd
+        for r in 0..h
+            s := att32s_row(kd, t0 + r, kb, step)
+            for i in 0..hd
+                storef32(tile + 4 * (i * h + r), loadf32(s + 4 * i))
+        t0 += h
+
+## The `n` values at `dst` by runs of `MM32P_KC` positions, the run from `p0` at `4 hd p0`, each in tiles of six numbers
+## (the last has the rest, `h`): position `p0 + t`'s number `i0 + r` at `4 (i0 kc + t h + r)` of the run.
+fn att32s_values(dst int, vd int, n int, hd int, vb int, vstep int)
+    mut p0 := 0
+    while p0 < n
+        kc := MM32P_KC.min(n - p0)
+        mut i0 := 0
+        while i0 < hd
+            h := 6.min(hd - i0)
+            tile := dst + 4 * (hd * p0 + i0 * kc)
+            for t in 0..kc
+                s := att32s_row(vd, p0 + t, vb, vstep) + 4 * i0
+                to := tile + 4 * t * h
+                # Two singles a word.
+                mut r := 0
+                while r + 2 <= h
+                    store64(to + 4 * r, load64(s + 4 * r))
+                    r += 2
+                if r < h
+                    storef32(to + 4 * r, loadf32(s + 4 * r))
+            i0 += h
+        p0 += kc
+
+## The two steps on rows of sixteen singles, one a query (words of `blk`: 0 the rows, 1 how many, at least 1, 2 the
+## sixteen sums `l`, 3 the constants, the table of `att32_block` with `scale` its entry 16, 4 the step).
+## Step 0: each score `s` becomes `s * scale`, `m` is the query's largest, then each becomes `exp32(s - m)`
+## (`att32_exp`), and `l` adds them in order of position from 0.0. Step 1: each number is divided by its query's `l`.
+## Every operation is rounded once to `f32`. x86-64 and ARM64 assemble it (compiler/x64/kernels_att32s.ail,
+## compiler/a64/kernels_att32s.ail); this body is the definition they equal bit for bit.
+fn vec_att32s(blk int)
+    s := load64(blk)
+    n := load64(blk + 8)
+    ls := load64(blk + 16)
+    tb := load64(blk + 24)
+    if load64(blk + 32) == 1
+        for i in 0..n
+            for r in 0..16
+                at := s + 64 * i + 4 * r
+                storef32(at, r32(loadf32(at) / loadf32(ls + 4 * r)))
+        return
+    scale := loadf32(tb + 32 * 16)
+    for r in 0..16
+        mut m := 0.0 - fm_inf()
+        for t in 0..n
+            at := s + 64 * t + 4 * r
+            x := r32(loadf32(at) * scale)
+            storef32(at, x)
+            if x > m
+                m = x
+        mut l := 0.0
+        for t in 0..n
+            at := s + 64 * t + 4 * r
+            w := att32_exp(r32(loadf32(at) - m), tb)
+            storef32(at, w)
+            l = r32(l + w)
+        storef32(ls + 4 * r, l)

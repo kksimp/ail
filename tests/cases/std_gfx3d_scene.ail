@@ -1,0 +1,94 @@
+## std.gfx3d with the CPU rasteriser (std.gfx3d.1-7): a lit box, a nearer box
+## that hides part of it (depth), a second camera that sees a side face (lit by
+## the ambient light only), picking, and an extruded concave outline.
+use std.app
+use std.gfx.host
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.soft
+use std.gfx3d.spirv
+use std.gfx3d.viewport
+use std.image
+use std.mem
+
+fn at_pixel(img image.Image, x int, y int) str
+    img.pixel(x, y).to_hex()
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    cube := r.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    small := r.add_mesh(gfx3d.box(0.5, 0.5, 0.5))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.25, diffuse: 0.75)
+    front := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), origin, 60.0, 1.0)
+    items := [
+        gfx3d.Instance(mesh: small, at: gfx3d.v3(0.0, 0.0, 2.0), color: 0x00ff00),
+        gfx3d.Instance(mesh: cube, at: origin, color: 0xff0000),
+    ]
+    scene := gfx3d.Scene(camera: front, items: items, light: light, background: 0x102030)
+    img := r.render(scene, 64, 64)?
+    print(at_pixel(img, 32, 32))
+    print(at_pixel(img, 22, 32))
+    print(at_pixel(img, 2, 2))
+    print(r.pick(scene, 32.5, 32.5, 64, 64) else -1)
+    print(r.pick(scene, 22.5, 32.5, 64, 64) else -1)
+    print(r.pick(scene, 2.5, 2.5, 64, 64) else -1)
+    side := gfx3d.camera(gfx3d.v3(5.0, 0.0, 5.0), origin, 60.0, 1.0)
+    moved := gfx3d.Scene(camera: side, items: [items[1]], light: light, background: 0x102030)
+    img2 := r.render(moved, 64, 64)?
+    print(at_pixel(img2, 26, 32))
+    print(at_pixel(img2, 38, 32))
+    print(r.backend())
+    meshes := [gfx3d.box(2.0, 2.0, 2.0)]
+    one := gfx3d.scene(front, [gfx3d.Instance(mesh: 0, at: origin, color: 0xffffff)], 0x000000)
+    print(soft.draw(meshes, one, 8, 8).len())
+    print(soft.pick(meshes, one, 4.5, 4.5, 8, 8) else -1)
+    print(if _ := r.shared(8, 8) then "shared" else "no GPU surface")
+    unsafe
+        block := mem.alloc(8 * 8 * 4, 0.to_u8())
+        r.render_to(one, 8, 8, block)?
+        print(block.offset(3).read())
+        mem.free(block)
+    # The SPIR-V magic number.
+    print(spirv.vertex_words()[0] == 0x07230203 and spirv.fragment_words()[0] == 0x07230203)
+    ell := gfx3d.extrude([0.0, 0.0, 2.0, 0.0, 2.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 2.0], 0.5)
+    print(ell.vertex_count())
+    print(ell.triangle_count())
+    api()
+
+## The rest of the public names.
+fn api()
+    a := gfx3d.v3(1.0, 2.0, 3.0)
+    b := a.plus(a).minus(a).times(2.0)
+    print(b.dot(a) == 28.0)
+    print(a.cross(a).length() == 0.0)
+    print(b.unit().length() > 0.999)
+    first := gfx3d.identity()
+    m := first
+        .mul(gfx3d.perspective(60.0, 1.0, 0.1, 100.0))
+        .mul(gfx3d.look_at(a, b, gfx3d.v3(0.0, 1.0, 0.0)))
+    print(m.m.len())
+    item := gfx3d.Instance(mesh: 0, at: a, color: 0)
+    print(item.model().m[12] == 1.0)
+    print(item.normal_matrix().m[0] == 1.0)
+    flat := gfx3d.scene(gfx3d.Camera(view_proj: m), [item], 0)
+    print(flat.light.ambient == gfx3d.default_light().ambient)
+    print(gfx3d.empty_mesh().vertex_count())
+    print(gfx3d.triangulate([0.0, 0.0, 1.0, 0.0, 0.0, 1.0]).len())
+    mut view := viewport.new("map", 8, 8)
+    print(view.tick(app.key("a")) else -1.0)
+    mut r := render.open_gpu() else render.software()
+    view.show(mut r, flat)
+    print(view.lines().len())
+    print(view.failed == "")
+    _ := view.node([])
+    lines()
+    auto := render.open()
+    print(auto.backend() != "")
+
+## The shared mapping the copied frames go through, which needs no window.
+fn lines()
+    made := host.make_surface(2, 2) else return
+    print(host.surface_line(made, "map").contains("\"surface\""))
+    print(host.present_line(1, "map").contains("\"present\""))
+    host.drop_file(made)

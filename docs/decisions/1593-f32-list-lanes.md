@@ -2,10 +2,9 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-13
-- **Decided by:** AI (delegated, ADR 0076), requested through the coordinator (issue #2644, part B); the number is
-  provisional until the integrator assigns one
+- **Decided by:** AI (delegated, ADR 0076), requested through the coordinator (issue #2644, part B)
 - **Topic:** 23 — Compiler architecture
-- **Spec rules:** native.vec.14 (provisional)
+- **Spec rules:** native.vec.14
 
 ## Context
 
@@ -57,7 +56,7 @@ Tests: `tests/native/run/list_f32_lanes.ail` (every length 0 to 40, offsets, a c
 is the scalar loop's on x86-64 and ARM64) and `tests/native/run/list_f32_ps.ail` (single lanes with a quotient, a
 difference, constants and fixed operands; the same bits as the scalar and the double-lane loops, x86-64 and ARM64).
 
-## Amendment (2026-12-20, provisional): `List[float]` beside `List[f32]`
+## Amendment (2026-12-20): `List[float]` beside `List[f32]`
 
 Decided by: AI (delegated, ADR 0076). A loop over `List[f32]` elements may also read and write `List[float]`
 elements: a snake row (`std.audio.30`, singles in, the per-channel parameters in doubles, singles out) and the

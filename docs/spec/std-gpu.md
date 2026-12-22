@@ -666,7 +666,7 @@ stays one buffer encoded ahead at any position, past 2048 too (the sums in anoth
 `AIL_GPU_DEC_SHAPE="NC NSG U MINR"` sets the most parts, SIMD groups a query head, rows loaded at a time and fewest rows a row
 group, for tuning). tools/gpu/test_attndec.sh runs the kernels as C++ against a double-precision reference at 1 to 8000
 positions. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460,
-ADR 1462, ADR 1491; STEP_DEC: ADR pending)*
+ADR 1462, ADR 1491, ADR 1678)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most
 `token.PREFILL_MAX`, 1024) tokens over a `Decoder`'s weights and caches. Its activations' buffers are made for `nmax` tokens; its
@@ -1011,7 +1011,7 @@ All default to none. `Decoder.plain()` is whether a model has none of them and `
 with K-quant matrices only: `Decoder.step` then runs its own plan (the products with `f32` inputs, the q and k norms before
 RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the options' scores, the post norms, GeGLU),
 and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
-The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR pending)*
+The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR 1677)*
 
 **std.gpu.63** — *(experimental)* Residual scale and missing pre-norms. `TokenCfg.res_scale` (default 1) multiplies the
 attention's and the feed-forward's outputs, after their post norms, before each is added to the residual;
@@ -1019,7 +1019,7 @@ attention's and the feed-forward's outputs, after their post norms, before each 
 feed-forward: where false that product reads the residual itself and the norm's buffer is not read (models that norm only
 after). A model with any of them is not `plain()` and runs as std.gpu.62's do, in `Decoder.step` and `Prefiller.run`; the
 scaled add is one job (`add_scale_f32`). tests/cases/std_gpu_token_res.ail checks the steps' logits against a
-double-precision reference and the batch's tokens against the steps'. *(ADR pending)*
+double-precision reference and the batch's tokens against the steps'. *(ADR 1677)*
 
 **std.gpu.64** — *(experimental)* LayerNorm, parallel blocks and plain feed-forwards. With `TokenCfg.norm_ln` the norms
 before the attention and the feed-forward and the final norm are LayerNorm (the mean taken out, then the weight, then
@@ -1029,12 +1029,12 @@ the attention's normed input) and the attention's and the feed-forward's outputs
 `TokenLayer.gated` false has a plain feed-forward, `down(act(up))`: its `gu` holds the up rows only and `TokenCfg.act` is 0
 (SiLU), 1 (GELU in its tanh form) or 2 (ReLU squared) (`act_tok_f32`). A model with any of them is not `plain()` and runs
 as std.gpu.62's do. tests/cases/std_gpu_token_ln.ail checks the steps' logits against a double-precision reference and
-the batch's tokens against the steps'. *(ADR pending)*
+the batch's tokens against the steps'. *(ADR 1677)*
 
 **std.gpu.65** — *(experimental)* ALiBi. `TokenCfg.alibi` holds each query head's slope (empty for none): a head's score
 of the key at position `t` for the query at `p` gains `slope * (t - p)` after the scale and before the soft cap and the
 window, in `Decoder.step` and `Prefiller.run` (`attn_scores_opt_tok_f32`). A model with it is not `plain()`.
-tests/cases/std_gpu_token_ln.ail covers it. *(ADR pending)*
+tests/cases/std_gpu_token_ln.ail covers it. *(ADR 1677)*
 
 **std.gpu.66** — *(experimental)* `std.gpu.dit`: the pieces of a diffusion transformer block beside
 the products (`quant.gemm_f_job_threads`) and the flash attention. `dit.open(dev)` compiles `DitKernels`; its jobs are
@@ -1068,7 +1068,7 @@ in full, and convs of at most 16 heads tiles of 256 keys by 16 heads; `AIL_GPU_C
 a thread) for every conv and `128` the 128 x 128 ones on Metal too. Sums are fused multiply-adds in the order of the `k` numbers, the same in every tile; no bit promise against the CPU. It runs on Metal, and where
 `dev.msl()` on Vulkan and CUDA through `std.gpu.msl`. `tools/gpu/test_convwin.sh` runs the kernel as C++ against convs in
 double; tests/cases/std_gpu_conv.ail checks its translation on every host and, where a device runs it, plain, strided,
-dilated and transposed convs within `1e-3` of convs computed in AIL. *(ADR pending)*
+dilated and transposed convs within `1e-3` of convs computed in AIL. *(ADR 1675)*
 
 ```ail rules=std.gpu.67 norun
 use std.gpu
@@ -1087,6 +1087,90 @@ fn main() ! gpu.GpuError
         snake: false, res: false, bias: false)
     dev.run_all([cv.job(w, x, w, w, w, w, out, s)])?
     print(out.read_f32(4))
+```
+
+**std.gpu.69** — *(experimental)* `conv.open2(dev, conv.Kind2(f16: false, half: false))?` compiles the 2-D product of
+`std.gpu.conv`, and `c.job(w, x, b, res, out, s)?` is one job for `run_all`, sized by a `conv.Shape2`. The input is `h` x `w`
+positions of `cin` f32 numbers, channels last: position (y, x) starts at number `xat + (y * w + x) * xs` (`xs` 0 means `cin`).
+The weights are `heads` filters of `kh * kw * cin` numbers (tap row, tap column, channel) from number `wat` of their buffer, f32
+or, with `f16`, half precision as stored. With stride `sh` x `sw`, zero padding `ph` x `pw` and dilation `dh` x `dw`, output (y, x) of
+filter `f` is the sum of tap (m, n) times input position `(y * sh - ph + m * dh, x * sw - pw + n * dw)`, zero outside the input,
+over `(h + 2 ph - dh (kh - 1) - 1) / sh + 1` rows (`s.out_h()`, and `s.out_w()` likewise). With `transposed`, input position
+(y, x) adds tap (m, n) to output `(y * sh - ph + m, x * sw - pw + n)`, overlapping windows summing, over
+`(h - 1) sh - 2 ph + kh + oph` rows; it has no dilation. Output (y, x), channel `f` goes to
+`out[(y * out_w + x) * ostride + obase + f]` (`ostride` 0 means `heads`); numbers between are not written. In order, `bias` (the
+default) adds `b[f]`, a negative result is multiplied by `slope` (default 1.0; 0.0 is ReLU), `gelu` takes std.gpu.68's erf
+GELU, and `res` gives `res + scale * v` with `res` read at the output's place.
+Weights widen exactly and sums are f32, within 4e-6 of the sum of the terms' magnitudes in the tests' shapes; `half` rounds
+the activations and f32 weights to half precision (within 2e-3; beyond 65504 a number becomes infinite) and is faster. The
+numbers are the GPU's, with no bit promise against the CPU. A size below 1, a negative padding or offset, a kernel that fits
+nowhere, a filter of more than 2^20 numbers (`kh * kw * cin`), or a buffer too small for the shape is a `GpuError` starting `std.gpu.69` from `job`; nothing runs. `out` may be `x` only
+where the channels written are not channels read. It needs `dev.msl_simd()`, as std.gpu.68; elsewhere `open2` is a `GpuError`.
+For a convolution along one side of a few input channels, std.gpu.67's kernel is faster (ADR 1687 has the times).
+`conv.source2(kind, narrow, portable)` is its MSL. `tools/gpu/test_conv2d.sh` runs the kernel as C++ against double precision;
+tests/cases/std_gpu_conv2d.ail checks its translation on every host and its numbers where a device runs it;
+`tools/gpu/layer/conv2dbench.ail` times it. *(ADR 1687)*
+
+```ail rules=std.gpu.69 norun
+use std.gpu
+use std.gpu.conv
+
+fn main() ! gpu.GpuError
+    dev := gpu.open()?
+    c := conv.open2(dev, conv.Kind2())?
+    # the sum of each 3 x 3 window of a 2 x 2 picture of ones
+    x := dev.buffer(4 * 4)?
+    x.write_f32([1.0, 1.0, 1.0, 1.0])
+    w := dev.buffer(9 * 4)?
+    w.write_f32([1.0 for _ in 0..9])
+    s := conv.Shape2(h: 2, w: 2, cin: 1, heads: 1, kh: 3, kw: 3, ph: 1, pw: 1, bias: false)
+    out := dev.buffer(s.out_h() * s.out_w() * 4)?
+    dev.run_all([c.job(w, x, w, w, out, s)?])?
+    print(out.read_f32(4))              # [4.0, 4.0, 4.0, 4.0]
+```
+
+## Products over f16 and bf16 weights (`std.gpu.dense`)
+
+**std.gpu.68** — *(experimental)* `use std.gpu.dense`: `dense.open(dev, dense.Kind(bf16: false, gelu: false, half: false))?`
+compiles a product over weights stored as f16, or bf16 with `bf16`. `p.job(w, x, bias, out, s)` is one job for `run_all`,
+sized by a `dense.Shape`: row `r` (of `rows`) of token `t` (of `ntok`) is the sum over the `cols` columns of
+`w[wat + r * cols + c] * x[t * cols + c]`, plus `bias[r]` where `biased` (the default), at `out[t * ostride + obase + r]`
+(`ostride` 0 means `rows`). With `add` the result, after any GELU, is added to the number `out` holds there, a residual;
+otherwise it is written over it. `x`, `bias` and `out` are f32; `wat` counts 16-bit numbers from the start of `w`'s buffer and may be
+any, so `w` can be a whole model file mapped by `dev.map_range(file, 0, file.len())`. `cols` may be any number. The weights
+widen to f32 exactly and every sum is f32: the error against the exact sum is at most 4e-6 of the sum of the terms'
+magnitudes in the tests' shapes, for f16 and for bf16. With `half` the activations and the bf16 weights are rounded to half precision as they are read
+(within 2e-3 of that sum; beyond 65504 a number becomes infinite; f16 weights stay exact), which is faster, and on CUDA uses
+the tensor cores. With `gelu` the result is `gelu(sum + bias)`. A product makes tiles of 32 tokens by 64 rows, or of 8 tokens
+by 128 rows for 2 to 8 tokens; one token takes a kernel without tiles (`dense_gemv`), in f32 also with `half`. It needs
+`dev.msl_simd()` (Metal, CUDA, and Vulkan where std.gpu.61's SIMD-group kernels run); elsewhere `open` is a `GpuError`.
+`dense.ops(dev)?` compiles two jobs that need only `dev.msl()`. `o.gelu(x, out, n, offs)` is the erf GELU,
+`x * (1 + erf(x / sqrt(2))) / 2`, of `n` numbers, in place if `out` is `x`; it is computed as
+`max(x, 0) - |x| * exp(-x * x / 2) * t * P(t)`, `t = 1 / (1 + 0.19 |x|)`, `P` of degree 9, within `2e-6 (1 + |x|)`.
+`o.probs(q, k, out, nq, nk, hd, scale, qs, qc, ks, kc, offs)` writes one attention head's weights, the softmax over the `nk`
+keys of `scale * (query . key)`, as `nk` f32 numbers a query: query `t` is `hd` (at most 256) f32 numbers at column `qc` of rows of
+`qs`, key `p` at column `kc` of rows of `ks`, the layout of `std.gpu.dit`'s `attn`. The numbers are the GPU's, with no bit promise
+against the CPU. `dense.source(kind, few, portable)` is a product's MSL. `tools/gpu/test_dense.sh` runs the kernels as C++
+against double precision; tests/cases/std_gpu_dense.ail checks their translation on every host and their numbers where a
+device runs them; `tools/gpu/layer/densebench.ail` times them. *(ADR 1682)*
+
+```ail rules=std.gpu.68 norun
+use std.gpu
+use std.gpu.dense
+
+fn main() ! gpu.GpuError
+    dev := gpu.open()?
+    p := dense.open(dev, dense.Kind())?
+    # a 2 x 3 f16 matrix by one token
+    mut b := List[u8]()
+    for v in [1.0, 2.0, 3.0, 0.5, 0.0, -1.0]
+        b.push_f16_le(v)
+    x := dev.buffer(3 * 4)?
+    x.write_f32([1.0, 1.0, 2.0])
+    out := dev.buffer(2 * 4)?
+    s := dense.Shape(rows: 2, cols: 3, ntok: 1, biased: false)
+    dev.run_all([p.job(dev.upload(bytes.from_list(b))?, x, x, out, s)])?
+    print(out.read_f32(2))              # [9.0, -1.5]
 ```
 
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)

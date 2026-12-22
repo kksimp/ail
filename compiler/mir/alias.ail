@@ -5,8 +5,9 @@
 ##
 ## Two list values are known to be different lists when, with copies and `data` taken off, they are two different
 ## values each of which is a parameter of the function or a list this function made (`rt.list_new`,
-## `rt.list_news`, `rt.list_new_for`, `rt.list_copy`), and at least one is made here or both are parameters; or
-## one is made here and the other was taken in the same block where nothing could hold it (`alias_unseen`). A list made here is
+## ..., `alias_makes`), and at least one is made here or both are parameters; or
+## one is made here and the other was taken in the same block where nothing could hold it (`alias_unseen`), or where
+## the whole function shows that it can't be the same list (`alias_apart_in`). A list made here is
 ## held by nothing else until it is stored or passed on, and the function's own code is what the pass reads. Two
 ## parameters that are both read are never in question; a parameter that is written is a `mut` parameter, which
 ## no other argument of the call overlaps: another `mut` argument may not (own.excl.1), and a read-only one is
@@ -57,8 +58,15 @@ pub fn alias_list(f Func, defs List[Def], base int) int
 
 fn alias_fresh(f Func, defs List[Def], v int) bool
     i := inst_of(f, defs, v) else return false
-    i.op == "call"
-        and (i.name == "rt.list_new" or i.name == "rt.list_news" or i.name == "rt.list_new_for" or i.name == "rt.list_copy")
+    i.op == "call" and alias_makes(i.name)
+
+## Whether the runtime call `name` gives a list it has just allocated. `rt.list_zeroed` is `[0.0 for _ in 0..n]`
+## (kksimp/ail#2602).
+fn alias_makes(name str) bool
+    match name
+        "rt.list_new" | "rt.list_news" | "rt.list_new_for" | "rt.list_new_fors" => true
+        "rt.list_zeroed" | "rt.list_copy" | "rt.list_copy_deep" => true
+        _ => false
 
 ## A parameter of the function, when nothing jumps back to the entry (which would give it another value).
 fn alias_param(f Func, v int) bool
@@ -111,6 +119,72 @@ fn alias_unseen(f Func, defs List[Def], x int, y int) bool
             and i.op != "bounds"
             return false
     true
+
+## What `alias_apart_in` reads of a whole function.
+pub struct AliasView
+    dom Doms
+    ## `held[v]`: something may hold the list `v` beyond this function's own names for it (`alias_view`).
+    held List[bool]
+
+## The view of `f`. A list value is not held when all it (and every copy of it) is used for is reading and writing its
+## elements, length and capacity, pushing to it, and being returned: it is in no list, field, call or block parameter,
+## so no other value of the function can be it. Any other use counts as holding it.
+pub fn alias_view(f Func) AliasView
+    mut held := [false for _ in 0..f.vals.len()]
+    mut copies := List[Inst]()
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "copy" and i.dst >= 0
+                copies.push(i)
+                continue
+            for k in 0..i.argc()
+                if k > 0 or not alias_only_uses(i)
+                    held[i.arg(k)] = true
+        for edge in blk.term.args
+            for v in edge
+                held[v] = true
+    # A copy is another name for the list: what holds the copy holds the list.
+    mut grew := true
+    while grew
+        grew = false
+        for i in copies
+            if held[i.dst] and not held[i.arg(0)]
+                held[i.arg(0)] = true
+                grew = true
+    AliasView(dom: dominators(f), held: held)
+
+## Whether `i` keeps nothing of the list that is its first operand.
+fn alias_only_uses(i Inst) bool
+    match i.op
+        "get" | "set" | "len" | "cap" | "data" | "bounds" => true
+        # A store into the list's own header (the length a push loop kept, pushes.ail).
+        "store" => true
+        "call" => is_push_name(i.name) or i.name == "rt.list_reserve"
+        _ => false
+
+## `alias_apart`, or one of the two lists is made in this function and the other can't be it: the other was taken
+## before the list was made (its definition dominates the list's, so on every pass it was taken first), or nothing ever
+## holds the list made (`AliasView.held`). `av` may be of `f` before blocks were added to it.
+pub fn alias_apart_in(f Func, defs List[Def], av AliasView, x int, y int) bool
+    if alias_apart(f, defs, x, y)
+        return true
+    if f.name.starts_with("rt.") or opt_off("aliasview")
+        return false
+    lx := alias_list_root(f, defs, x)
+    ly := alias_list_root(f, defs, y)
+    if lx == ly or not alias_is_list(f.vals[lx]) or not alias_is_list(f.vals[ly])
+        return false
+    alias_never(f, defs, av, lx, ly) or alias_never(f, defs, av, ly, lx)
+
+## Whether the list `x` is made in this function and the value `y` is never that list.
+fn alias_never(f Func, defs List[Def], av AliasView, x int, y int) bool
+    if not alias_fresh(f, defs, x) or defs[y].block < 0
+        return false
+    if not av.held[x]
+        return true
+    if defs[x].block == defs[y].block
+        return defs[y].at < defs[x].at
+    av.dom.has(defs[x].block, defs[y].block)
 
 fn alias_is_list(t Ty) bool
     match t
