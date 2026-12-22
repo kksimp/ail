@@ -102,7 +102,6 @@ struct Stamp
     capped bool
     over bool
 fn tree_stamp(str, str, bool) str? [fs io]
-fn module_dir_name(str) bool
 fn stamp_tree(mut Stamp, str, str, int) [fs io mutates]
 fn sched_points() bool [env]
 fn exe_ext(str) str
@@ -122,4 +121,4 @@ fn api_syntax(List[str]) [clock env fs io proc]
 fn api_cmd(List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1846); dropped: private items, doc comments, parameter names
+trimmed to fit 2000 tokens (~1837); dropped: private items, doc comments, parameter names
