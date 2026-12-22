@@ -6,16 +6,21 @@
 #   inactive + speculative pages on macOS (MemAvailable on Linux). Memory the training job already holds is not
 #   reclaimable, so it is already subtracted. One worker always runs (the gate must finish); only NEW starts wait.
 #   Swap used rising by GATE_SWAP_GROW_MB (default 64) since the last sample holds new starts for GATE_HOLD_S (30) seconds.
-#   Load average (1 min) at or above GATE_LOAD_MAX (default 6) holds new starts. Tight memory (width 1) is the old floor.
-# Tests: GATE_FAKE_FREE_MB, GATE_FAKE_SWAP_MB, GATE_FAKE_LOAD replace the readings. bash 3.2 and Linux sh-compatible.
-GATE_MB_PER_JOB=${GATE_MB_PER_JOB:-1024}
-GATE_RESERVE_MB=${GATE_RESERVE_MB:-3072}
+#   Load average (1 min) at or above GATE_LOAD_MAX (default 12 on macOS, else 6) holds new starts. Tight memory (width 1) is the old floor.
+# Tests: GATE_FAKE_OS, GATE_FAKE_FREE_MB, GATE_FAKE_SWAP_MB, GATE_FAKE_LOAD replace the readings (tools/gate/test-select.sh). bash 3.2 and Linux sh-compatible.
+# Defaults per host (ADR 1658). macOS: the designer's settings for his 8 GB Mac (2026-12-19): 512 MB a job, 1 GB kept free,
+# at most 8 workers, new starts held at load 12. Others keep 1 GB a job, 3 GB free, 6 workers, load 6. A value in the environment wins.
+if [ "${GATE_FAKE_OS:-$(uname -s)}" = Darwin ]; then _gw_job=512; _gw_reserve=1024; _gw_max=8; _gw_load=12
+else _gw_job=1024; _gw_reserve=3072; _gw_max=6; _gw_load=6; fi
+GATE_MB_PER_JOB=${GATE_MB_PER_JOB:-$_gw_job}
+GATE_RESERVE_MB=${GATE_RESERVE_MB:-$_gw_reserve}
+GATE_JOBS_MAX=${GATE_JOBS_MAX:-$_gw_max}
 GATE_SWAP_GROW_MB=${GATE_SWAP_GROW_MB:-64}
 GATE_HOLD_S=${GATE_HOLD_S:-30}
-GATE_LOAD_MAX=${GATE_LOAD_MAX:-6}
-# macOS hard limit (Kaleb's cap after the 2026-11-27 crashes: our total stays under 4.5 GB): width * GATE_MB_PER_JOB <= GATE_TOTAL_CAP_MB,
-# so 4 workers at most. Set GATE_TOTAL_CAP_MB=0 to turn it off; other hosts have no cap unless it is set.
-if [ -z "${GATE_TOTAL_CAP_MB:-}" ]; then if [ "$(uname -s)" = Darwin ]; then GATE_TOTAL_CAP_MB=4608; else GATE_TOTAL_CAP_MB=0; fi; fi
+GATE_LOAD_MAX=${GATE_LOAD_MAX:-$_gw_load}
+# An optional hard limit: width * GATE_MB_PER_JOB <= GATE_TOTAL_CAP_MB. 0, the default, is no limit. The 10 GB free-disk floor
+# and the wait for other work on the Mac belong to the booking the run is started under (tools/macshare).
+GATE_TOTAL_CAP_MB=${GATE_TOTAL_CAP_MB:-0}
 _gw_prev_swap=""; _gw_hold_until=0
 
 gate_free_mb() {

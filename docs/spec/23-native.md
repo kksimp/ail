@@ -305,6 +305,10 @@ number of pushes the loop can make; otherwise the loop with the test runs.
 A push counts only where nothing else in the loop can push to the list: no
 call gets the list, a list that holds it, or a struct that keeps its header
 in place (mem.layout.7), and no store writes into such a struct.
+A list field read twice is one list under two names, and so is a field read
+through two `ref`s that may be one object: a push, a store or a call that
+changes it through one name counts for the other, here and in every rule of
+this section that needs a list the loop doesn't change.
 Such a loop that calls nothing else and reads the list nowhere else may keep
 the list's length in a register and store it back where the loop exits; in a
 program where some operation can shorten a list (`pop`, `clear`, a slice),
@@ -1579,14 +1583,16 @@ fn main()
 object each, when `S` is a struct of one to 16 fields that are each an
 `int`, `float`, `bool` or `char`, and every use of a `List[S]` in the program
 is one the in-place layout serves: `xs[i]`, `xs[i] = s`, `xs.push(s)`,
-`xs.len()`, `for` and `for mut`, a copy of the list, and passing, returning
-or storing the list itself. Element `i` is then the `8 * fields` bytes at
+`xs.len()`, `for` and `for mut`, a list literal, `filter`, `find`, `extend`
+and `concat`, a copy of the list, and passing, returning or storing the list
+itself, also inside a table's value, a `Mutex` or a channel, which hold it as
+one word. Element `i` is then the `8 * fields` bytes at
 `data + i * 8 * fields` of the list's block, and `xs[i]` is that address
 after the bounds check (type.coll.4); a field of it is read and written as a
 field of any struct. Any other use of a `List[S]` anywhere in the program (a
-list method not named here, a list literal, a comparison, text) keeps every
-`List[S]` as a list of objects. Values, copies (own.val.1), order and traps
-are the same either way. `AIL_OPT_OFF=flat` keeps every list a list of
+list method not named here, a comparison, text) keeps every `List[S]` as a
+list of objects. Values, copies (own.val.1), order and traps are the same
+either way. `AIL_OPT_OFF=flat` keeps every list a list of
 objects. *(ADR 1149; 16 fields by ADR 1161)*
 
 ```ail rules=native.flat.1
