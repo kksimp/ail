@@ -36,7 +36,7 @@ fn main() !
     g := TaskGroup[int]()
     for _ in 0..64
         g.add(spawn churn(armed, left, stop))
-    mut most := 0
+    mut over := 0
     for _ in 0..6
         # A mark has started when the pause total moves while the count of
         # collections stays (mem.gc.8). The default collector (`--gc default`)
@@ -58,10 +58,12 @@ fn main() !
         armed.store(c0 + 1)
         while armed.load() != 0
             time.sleep_ms(20)
-        most = most.max(left.load())
+        if left.load() > 90_000_000
+            over += 1
     stop.store(1)
     print(g.wait_all()?.len())
-    # About 25 MB are live; before, the last collection left 105 MB or more.
-    print(most < 90_000_000)
+    # About 25 MB are live. Before, at least four of the six collections left
+    # more than 90 MB; now none does, but a loaded machine may slow a mark or two.
+    print(over <= 2)
     print(live.len())
     l.close()

@@ -506,8 +506,8 @@ task kept every request task of that connection, about 20,000 records in this lo
 ones (`kids_prune`), and `kids_prune` hands the links it changes to a running mark, which it did not.
 
 Allium, 2 workers, 64 connections of 100 streams, 1 KB answers, 8 rounds of 6 s, resident memory after the first and the
-last round: 336 and 699 MB before, 164 and 180 MB after. Tests: `tests/native/run/gc_lowpause_blocked.ail` (the last
-collection leaves 98 to 194 MB before, 25 to 55 MB after) and `tests/native/run/task_done_drops_children.ail` (25.8 MB
+last round: 336 and 699 MB before, 164 and 180 MB after. Tests: `tests/native/run/gc_lowpause_blocked.ail` (at 25 MB
+live, a collection leaves 98 to 193 MB before, 30 to 66 MB after) and `tests/native/run/task_done_drops_children.ail` (25.8 MB
 before, 0.2 MB after).
 
 Rejected: taking a share of those bytes off the goal instead of all: the share that lives on is not known at the finish,
