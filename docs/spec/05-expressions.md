@@ -436,7 +436,10 @@ compile-time error, and the diagnostic MUST list the uncovered cases.
 **expr.match.3** — When the scrutinee has an enum type and a catch-all arm
 `_` covers one or more of its named variants, the implementation MUST warn
 and name those variants, unless the function allows it with
-`@allow("expr.match.3")` (`gram.attr.5`). *(ADR 0056, ADR 0379)*
+`@allow("expr.match.3")` (`gram.attr.5`). An enum that std says gains variants
+in new versions (`app.EventKind`, `std.app.53`) is the other way round: `_`
+doesn't warn, may follow arms for every variant (`expr.match.5`), and a `match`
+without `_` warns. *(ADR 0056, ADR 0379, ADR 1666)*
 
 **expr.match.4** — A pattern is `_`; a variant of the scrutinee's enum type,
 bare or qualified; a literal (`expr.match.7`); or an or-pattern

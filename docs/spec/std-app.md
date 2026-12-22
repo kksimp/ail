@@ -422,6 +422,11 @@ it, and so does the host ending. macOS `beginActivity(.idleSystemSleepDisabled)`
 logind `sleep:idle` inhibitor, Windows `SetThreadExecutionState`. Like every line a host
 does not support, it is ignored where it cannot be done. *(ADR 1649)*
 
+**std.app.53** — A new version of std may add variants to `EventKind`, so a
+`match` on one ends with a `_` arm: `_` there never warns, and it may follow arms
+for every variant. A `match` without `_` still builds and warns, with the arm as
+its fix (`expr.match.3`). *(ADR 1666)*
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11
