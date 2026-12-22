@@ -381,7 +381,12 @@ pub fn text_field(mut c kit.Canvas, ui kit.Ui, f Field, x float, y float, w floa
             self.focused = true
             self.menu = none
             if ev.text == "right" or (ev.ctrl and ev.text == "left")
-                self.menu = app.Popup(id: self.id, x: ev.x, y: ev.y, items: self.menu_items())
+                self.menu = app.Popup(
+                    id: if ev.id != "" then ev.id else self.id,
+                    x: ev.x,
+                    y: ev.y,
+                    items: self.menu_items(),
+                )
             else
                 self.press(self.pos_at(self.rows(r.w), ev.x - r.x, ev.y - r.y, lh), ev)
         Move =>
@@ -406,7 +411,9 @@ pub fn text_field(mut c kit.Canvas, ui kit.Ui, f Field, x float, y float, w floa
             self.doc.break_group()
             self.goal_x = -1.0
         Popup =>
-            if ev.id != self.id
+            # The answer names the canvas the menu was shown over, or the field.
+            asked := self.menu else return FieldAct.Idle
+            if ev.id != asked.id and ev.id != self.id
                 return FieldAct.Idle
             self.menu = none
             self.menu_pick(ev.text)
@@ -480,12 +487,6 @@ fn Field.cut(mut self)
         self.copy()
         self.doc.backspace(false, false)
 
-## One grapheme that is not a named key (std.ui.7).
-fn typed(name str) bool
-    name != ""
-        and unicode.graphemes(name).len() == 1
-        and not (name.len() > 1 and name.chars().all(|c| c.is_alpha() or c.is_digit()))
-
 fn Field.key(mut self, ev app.Event) FieldAct
     k := ev.text
     if ev.meta
@@ -520,7 +521,7 @@ fn Field.key(mut self, ev app.Event) FieldAct
         self.go(textedit.Pos(line: 0, col: 0), ev.shift)
     elif k == "end"
         self.go(self.doc.end(), ev.shift)
-    elif typed(k)
+    elif textedit.is_typed(k)
         self.doc.insert(k)
     self.goal_x = if k == "up" or k == "down" then self.goal_x else -1.0
     FieldAct.Idle
