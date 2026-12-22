@@ -23,7 +23,7 @@ mir  1640 items
 msl  55 items
 obj  69 items
 pkg  76 items
-ptx  79 items
+ptx  81 items
 scaffold  9 items
 spirv  16 items
 std.args  40 items
