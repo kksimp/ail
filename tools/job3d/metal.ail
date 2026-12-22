@@ -55,6 +55,51 @@ fn shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
                 off += 1
     print("shadows: {off} of 65536 pixels differ {off < 1200}")
 
+## A floor with a picture of four colored quarters, seen at a slant so that both
+## its near squares and its far, shrunken ones show.
+fn textured(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    mut out := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            dark := (x / 8 + y / 8) % 2 == 0
+            r := if x < 32 and y < 32 then 230 else 40
+            g := if x >= 32 and y < 32 then 230 else 60
+            b := if y >= 32 then 230 else 80
+            for v in [r, g, b]
+                out.push((if dark then v / 3 else v).to_u8())
+            out.push(255.to_u8())
+    picture := image.image(64, 64, bytes.from_list(out)) else err
+        return render.RenderError(why: err.why)
+    skin := gpu.add_texture(picture)
+    _ := cpu.add_texture(picture)
+    floor := gfx3d.box(12.0, 0.2, 12.0)
+    ground := gpu.add_mesh(floor)
+    _ := cpu.add_mesh(floor)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    items := [gfx3d.Instance(mesh: ground, at: origin, color: 0xffffff, texture: skin)]
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.25, diffuse: 0.75)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 3.0, 9.0), origin, 50.0, 1.0)
+    scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0x102030)
+    a := gpu.render(scene, 256, 256)?
+    b := cpu.render(scene, 256, 256)?
+    mut off := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(a.pixel(x, y), b.pixel(x, y))
+                off += 1
+    print("texture: {off} of 65536 pixels differ {off < 2000}")
+    for x, y in [(70, 200), (190, 200), (90, 110)]
+        print("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()}")
+
+## Like `near`, with room for how a GPU rounds between pixels of a texture.
+fn alike(a int, b int) bool
+    mut ok := true
+    for shift in [24, 16, 8, 0]
+        d := ((a >> shift) & 255) - ((b >> shift) & 255)
+        if d > 16 or d < -16
+            ok = false
+    ok
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     mut cpu := render.software()
@@ -82,6 +127,7 @@ fn main() ! render.RenderError
     d := cpu.render(seen, 64, 64)?
     print("glass: gpu {c.pixel(32, 32).to_hex()} cpu {d.pixel(32, 32).to_hex()} {near(c.pixel(32, 32), d.pixel(32, 32))}")
     shadowed(mut gpu, mut cpu)?
+    textured(mut gpu, mut cpu)?
     first := gpu.add_mesh(gfx3d.extrude(region(0), 0.2))
     mut map := List[gfx3d.Instance]()
     for n in 0..73

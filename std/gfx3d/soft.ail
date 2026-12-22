@@ -5,6 +5,7 @@
 ## tested against.
 
 use std.gfx3d
+use std.image
 
 ## One corner in clip space with its normal in world space.
 struct Corner
@@ -15,6 +16,9 @@ struct Corner
     n gfx3d.Vec3
     ## Where the corner lies in the shadow map (std.gfx3d.14).
     s gfx3d.Vec3
+    ## Where it lies on the texture (std.gfx3d.17).
+    u float
+    v float
 
 ## `m` applied to the point `x`, `y`, `z`, for a matrix that leaves w alone.
 fn moved(m gfx3d.Mat4, x float, y float, z float) gfx3d.Vec3
@@ -42,6 +46,8 @@ fn corner(mvp gfx3d.Mat4, nm gfx3d.Mat4, lm gfx3d.Mat4, mesh gfx3d.Mesh, i int) 
             nm.m[2] * nx + nm.m[6] * ny + nm.m[10] * nz,
         ),
         s: moved(lm, px, py, pz),
+        u: if mesh.uvs.len() == mesh.positions.len() / 3 * 2 then mesh.uvs[i * 2] else 0.0,
+        v: if mesh.uvs.len() == mesh.positions.len() / 3 * 2 then mesh.uvs[i * 2 + 1] else 0.0,
     )
 
 ## The point where the edge `a b` crosses the near plane `z = 0`.
@@ -54,6 +60,8 @@ fn cut(a Corner, b Corner) Corner
         w: a.w + (b.w - a.w) * t,
         n: a.n.plus(b.n.minus(a.n).times(t)),
         s: a.s.plus(b.s.minus(a.s).times(t)),
+        u: a.u + (b.u - a.u) * t,
+        v: a.v + (b.v - a.v) * t,
     )
 
 ## The part of a triangle in front of the near plane: 0, 3 or 4 corners.
@@ -89,23 +97,63 @@ fn visible(map List[float], s gfx3d.Vec3, lambert float) float
                 seen += 1
     seen.to_float() / 9.0
 
+## The red, green and blue of the pixel `x`, `y` of `img`, which repeats.
+fn texel(img image.Image, x int, y int) gfx3d.Vec3
+    w := img.width
+    h := img.height
+    at := ((y % h + h) % h * w + (x % w + w) % w) * 4
+    gfx3d.v3(
+        img.pixels[at].to_int().to_float() / 255.0,
+        img.pixels[at + 1].to_int().to_float() / 255.0,
+        img.pixels[at + 2].to_int().to_float() / 255.0,
+    )
+
+## `img` at `u`, `v`: the four nearest pixels, weighed by their distance.
+fn smoothed(img image.Image, u float, v float) gfx3d.Vec3
+    x := (u - u.floor()) * img.width.to_float() - 0.5
+    y := (v - v.floor()) * img.height.to_float() - 0.5
+    if x.is_nan() or y.is_nan()
+        return texel(img, 0, 0)
+    left := x.floor()
+    top := y.floor()
+    fx := x - left
+    fy := y - top
+    i := left.to_int()
+    j := top.to_int()
+    upper := texel(img, i, j).times(1.0 - fx).plus(texel(img, i + 1, j).times(fx))
+    lower := texel(img, i, j + 1).times(1.0 - fx).plus(texel(img, i + 1, j + 1).times(fx))
+    upper.times(1.0 - fy).plus(lower.times(fy))
+
+## `tex` at `u`, `v`, between the two copies nearest in size to `level`
+## (std.gfx3d.17).
+fn sample(tex gfx3d.Texture, u float, v float, level float) gfx3d.Vec3
+    last := tex.levels.len() - 1
+    at := if level > 0.0 then level.min(last.to_float()) else 0.0
+    below := at.to_int()
+    near := smoothed(tex.levels[below], u, v)
+    share := at - below.to_float()
+    if share == 0.0
+        return near
+    near.times(1.0 - share).plus(smoothed(tex.levels[below + 1], u, v).times(share))
+
 ## The color of a surface with normal `n` (std.gfx3d.4) at `s` of the shadow
-## map, which is empty when there are no shadows.
+## map, which is empty when there are no shadows; `tint` is the texture there.
 fn shade(
     light gfx3d.Light,
     item gfx3d.Instance,
     n gfx3d.Vec3,
     s gfx3d.Vec3,
     map List[float],
+    tint gfx3d.Vec3,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     mut lambert := light.diffuse * (if facing > 0.0 then facing else 0.0)
     if map.len() > 0 and lambert > 0.0
         lambert = lambert * visible(map, s, lambert)
     lit := light.ambient + lambert + item.glow
-    r := (item.color / 65536 % 256).to_float() / 255.0
-    g := (item.color / 256 % 256).to_float() / 255.0
-    b := (item.color % 256).to_float() / 255.0
+    r := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
+    g := (item.color / 256 % 256).to_float() / 255.0 * tint.y
+    b := (item.color % 256).to_float() / 255.0 * tint.z
     (byte_of(r * lit), byte_of(g * lit), byte_of(b * lit))
 
 ## A corner on the screen: pixel position, depth, and 1 / w.
@@ -116,6 +164,8 @@ struct Dot
     iw float
     n gfx3d.Vec3
     s gfx3d.Vec3
+    u float
+    v float
 
 fn on_screen(c Corner, w int, h int) Dot
     iw := 1.0 / c.w
@@ -126,6 +176,8 @@ fn on_screen(c Corner, w int, h int) Dot
         iw: iw,
         n: c.n,
         s: c.s,
+        u: c.u,
+        v: c.v,
     )
 
 fn edge(a Dot, b Dot, x float, y float) float
@@ -150,6 +202,28 @@ fn highest(a float, b float, c float) float
     high := if a > b then a else b
     if high > c then high else c
 
+## Where on the texture the triangle `a b c` is at the pixel position `x`, `y`.
+fn mapped(a Dot, b Dot, c Dot, area float, x float, y float)(float, float)
+    pa := edge(b, c, x, y) / area * a.iw
+    pb := edge(c, a, x, y) / area * b.iw
+    pc := edge(a, b, x, y) / area * c.iw
+    sum := pa + pb + pc
+    ((a.u * pa + b.u * pb + c.u * pc) / sum, (a.v * pa + b.v * pb + c.v * pc) / sum)
+
+## The texture's color at a pixel: how far its place moves to the next pixel
+## right and down says which size of copy to read.
+fn textured(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float) gfx3d.Vec3
+    u, v := mapped(a, b, c, area, x, y)
+    ur, vr := mapped(a, b, c, area, x + 1.0, y)
+    ud, vd := mapped(a, b, c, area, x, y + 1.0)
+    w := tex.levels[0].width.to_float()
+    h := tex.levels[0].height.to_float()
+    right := (ur - u) * w * ((ur - u) * w) + (vr - v) * h * ((vr - v) * h)
+    down := (ud - u) * w * ((ud - u) * w) + (vd - v) * h * ((vd - v) * h)
+    wide := right.max(down)
+    level := if wide > 1.0 then 0.5 * wide.ln() / 2.0.ln() else 0.0
+    sample(tex, u, v, level)
+
 ## `v` as a pixel column or row, kept inside `0 .. size`.
 fn pixel(v float, size int) int
     if v > 0.0
@@ -173,6 +247,7 @@ fn fill_triangle(
     light gfx3d.Light,
     item gfx3d.Instance,
     map List[float],
+    tex gfx3d.Texture?,
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -213,7 +288,10 @@ fn fill_triangle(
                 pc := wc * c.iw
                 sum := a.s.times(pa).plus(b.s.times(pb)).plus(c.s.times(pc))
                 at_map = sum.times(1.0 / (pa + pb + pc))
-            r, g, bl := shade(light, item, n, at_map, map)
+            mut tint := gfx3d.v3(1.0, 1.0, 1.0)
+            if picture := tex
+                tint = textured(picture, a, b, c, area, cx, cy)
+            r, g, bl := shade(light, item, n, at_map, map, tint)
             if item.alpha >= 1.0
                 depth[at] = z
                 px[at * 4] = r
@@ -267,9 +345,23 @@ fn shadow_map(meshes List[gfx3d.Mesh], scene gfx3d.Scene, lm gfx3d.Mat4) List[fl
                         map[y * n + x] = z
     map
 
+## The texture `item` names, if `textures` has it.
+fn picture_of(textures List[gfx3d.Texture], item gfx3d.Instance) gfx3d.Texture?
+    t := item.texture else return none
+    if t < 0 or t >= textures.len()
+        return none
+    textures[t]
+
 ## The pixels of `scene` as `w * h` RGBA bytes, rows from the top. An instance
-## whose mesh handle names no mesh is left out.
-pub fn draw(meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, h int) List[u8]
+## whose mesh handle names no mesh is left out. An instance's `texture` is a
+## place in `textures`.
+pub fn draw(
+    meshes List[gfx3d.Mesh],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    textures List[gfx3d.Texture] = [],
+) List[u8]
     requires w > 0 and h > 0
     mut px := [0.to_u8() for _ in 0..w * h * 4]
     back := scene.background
@@ -290,6 +382,7 @@ pub fn draw(meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, h int) List[u8]
         mvp := scene.camera.view_proj.mul(item.model())
         nm := item.normal_matrix()
         lmm := lm.mul(item.model())
+        tex := picture_of(textures, item)
         for t in 0..mesh.indices.len() / 3
             tri := [
                 corner(mvp, nm, lmm, mesh, mesh.indices[t * 3]),
@@ -309,6 +402,7 @@ pub fn draw(meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, h int) List[u8]
                     scene.light,
                     item,
                     map,
+                    tex,
                 )
     px
 
