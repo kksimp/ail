@@ -132,6 +132,7 @@ pub BYTE_LIST_METHODS := [
     "push_uvarint",
     "push_f64s_le",
     "push_f32s_le",
+    "push_f16s_le",
     "push_q8_0",
     "push_i64s_le",
     "copy_forward",
@@ -214,7 +215,7 @@ fn byte_push(n str) Builtin?
         if k == "bf16"
             return none
         return make(true, [binary_ty(k)], Ty.Unit, Need.NoNeed)
-    if rest == "f64s_le"
+    if rest == "f64s_le" or rest == "f16s_le"
         return make(true, [Ty.ListOf(Ty.Float)], Ty.Unit, Need.NoNeed)
     if rest == "f32s_le"
         return make(true, [Ty.ListOf(Ty.Num("f32"))], Ty.Unit, Need.NoNeed)
@@ -390,7 +391,7 @@ pub SIZED_INT_METHODS := [
     "to_f32",
 ]
 
-pub F32_METHODS := ["abs", "floor", "ceil", "round", "sqrt", "to_int", "to_float"]
+pub F32_METHODS := ["abs", "floor", "ceil", "round", "sqrt", "exp", "to_int", "to_float"]
 
 pub LIST_METHODS := [
     "len",
@@ -714,7 +715,8 @@ fn read(params List[Ty], result Ty) Builtin?
             none
         Num(k) =>
             if k == "f32"
-                if ["abs", "floor", "ceil", "round", "sqrt"].contains(n)
+                # type.num.20: `exp` in single precision.
+                if ["abs", "floor", "ceil", "round", "sqrt", "exp"].contains(n)
                     return read([], t)
                 if n == "to_int"
                     return read([], Ty.Int)
@@ -799,6 +801,38 @@ fn read(params List[Ty], result Ty) Builtin?
                     Ty.Unit,
                     Need.NoNeed,
                 )
+            # type.bytes.100: heads times weight rows in panels of sixteen, fused in single precision.
+            if e == Ty.Float and n == "mm32_panels"
+                return make(
+                    true,
+                    [Ty.ListOf(Ty.Float), Ty.Int, Ty.Int, Ty.Int, Ty.Bytes, Ty.Int, Ty.Int],
+                    Ty.Unit,
+                    Need.NoNeed,
+                )
+            # type.bytes.101: the same with heads `qs` apart.
+            if e == Ty.Float and n == "mm32_panels_at"
+                return make(
+                    true,
+                    [Ty.ListOf(Ty.Float), Ty.Int, Ty.Int, Ty.Int, Ty.Int, Ty.Bytes, Ty.Int, Ty.Int],
+                    Ty.Unit,
+                    Need.NoNeed,
+                )
+            # type.bytes.100: the same with heads packed once by `mm32_pack`.
+            if e == Ty.Float and n == "mm32_panels_packed"
+                return make(
+                    true,
+                    [Ty.ListOf(Ty.Num("f32")), Ty.Int, Ty.Int, Ty.Int, Ty.Bytes, Ty.Int, Ty.Int],
+                    Ty.Unit,
+                    Need.NoNeed,
+                )
+            # type.bytes.100: heads packed for `mm32_panels_packed`, pushed as singles.
+            if e == Ty.Num("f32") and n == "mm32_pack"
+                return make(
+                    true,
+                    [Ty.ListOf(Ty.Float), Ty.Int, Ty.Int, Ty.Int],
+                    Ty.Unit,
+                    Need.NoNeed,
+                )
             # type.bytes.77: the scores of type.bytes.38 in single precision.
             if e == Ty.Float
                 and (n == "scores32_f16" or n == "scores32_bf16" or n == "scores32_f32")
@@ -806,6 +840,44 @@ fn read(params List[Ty], result Ty) Builtin?
                     true,
                     [
                         Ty.ListOf(Ty.Float),
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Bytes,
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Float,
+                    ],
+                    Ty.Unit,
+                    Need.NoNeed,
+                )
+            # type.bytes.77: the same with the heads as singles, read where they are.
+            if e == Ty.Float
+                and (n == "scores32_f16_singles" or n == "scores32_bf16_singles" or n == "scores32_f32_singles")
+                return make(
+                    true,
+                    [
+                        Ty.ListOf(Ty.Num("f32")),
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Bytes,
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Float,
+                    ],
+                    Ty.Unit,
+                    Need.NoNeed,
+                )
+            # type.bytes.77: the same with the heads as a list of lists, each read where it is.
+            if e == Ty.Float
+                and (n == "scores32_f16_lists" or n == "scores32_bf16_lists" or n == "scores32_f32_lists")
+                return make(
+                    true,
+                    [
+                        Ty.ListOf(Ty.ListOf(Ty.Float)),
                         Ty.Int,
                         Ty.Int,
                         Ty.Bytes,
@@ -837,8 +909,8 @@ fn read(params List[Ty], result Ty) Builtin?
                     Need.NoNeed,
                 )
             # type.bytes.65: a block of query rows' attention over a half-precision cache in single precision, pushed;
-            # the last argument is the scores' soft cap (0.0 none).
-            if e == Ty.Float and n == "attend_f16"
+            # then the scores' soft cap (0.0 none) and ALiBi slope (0.0 none). `_ml` also pushes each row's `m` and `l`.
+            if e == Ty.Float and (n == "attend_f16" or n == "attend_f16_ml")
                 return make(
                     true,
                     [
@@ -854,14 +926,17 @@ fn read(params List[Ty], result Ty) Builtin?
                         Ty.Int,
                         Ty.ListOf(Ty.Bytes),
                         Ty.Int,
+                        Ty.Float,
                         Ty.Float,
                         Ty.Float,
                     ],
                     Ty.Unit,
                     Need.NoNeed,
                 )
-            # type.bytes.65: the same over a cache in Q8_0 blocks (keys and values position by position).
-            if e == Ty.Float and n == "attend_q8_0"
+            # type.bytes.65: the same over a cache in Q8_0 blocks or of singles (keys and values position by position);
+            # type.bytes.99: over a half-precision cache with keys by feature and values by position.
+            if e == Ty.Float
+                and (n == "attend_q8_0" or n == "attend_q8_0_ml" or n == "attend_f32" or n == "attend_f16_t")
                 return make(
                     true,
                     [
@@ -878,6 +953,7 @@ fn read(params List[Ty], result Ty) Builtin?
                         Ty.ListOf(Ty.Bytes),
                         Ty.Int,
                         Ty.Int,
+                        Ty.Float,
                         Ty.Float,
                         Ty.Float,
                     ],
@@ -927,6 +1003,14 @@ fn read(params List[Ty], result Ty) Builtin?
                 return make(
                     true,
                     [Ty.ListOf(Ty.Float), Ty.Int, Ty.Float, Ty.Int],
+                    Ty.Bytes,
+                    Need.NoNeed,
+                )
+            # type.bytes.59: the same for the rows `xs[t0..t0 + tokens]`, read in place.
+            if e == Ty.Float and n == "pack_i8_rows_block_of"
+                return make(
+                    true,
+                    [Ty.ListOf(Ty.ListOf(Ty.Float)), Ty.Int, Ty.Int, Ty.Float, Ty.Int],
                     Ty.Bytes,
                     Need.NoNeed,
                 )
@@ -981,7 +1065,7 @@ fn read(params List[Ty], result Ty) Builtin?
                     Need.NoNeed,
                 )
             if e == Ty.Float
-                and (n == "rows_q4_0" or n == "rows_q8_0" or n == "rows_q4_k" or n == "rows_q5_k" or n == "rows_q6_k" or n == "rows_q3_k" or n == "rows_q2_k" or n == "rows_q5_0" or n == "rows_mxfp4" or n == "rows_iq4_nl" or n == "rows_iq4_xs" or n == "rows_iq4_xs_k" or n == "rows_tq2_0" or n == "rows_iq2_xxs" or n == "rows_iq2_xs" or n == "rows_iq2_s" or n == "rows_iq3_xxs" or n == "rows_iq3_s" or n == "rows_iq1_s" or n == "rows_iq1_m" or n == "rows_q4_1" or n == "rows_q5_1")
+                and (n == "rows_q4_0" or n == "rows_q8_0" or n == "rows_q8_0_s" or n == "rows_q4_0_s" or n == "rows_q5_0_s" or n == "rows_mxfp4_s" or n == "rows_iq4_nl_s" or n == "rows_q4_k_s" or n == "rows_q6_k_s" or n == "rows_q5_k_s" or n == "rows_q4_k" or n == "rows_q5_k" or n == "rows_q6_k" or n == "rows_q3_k" or n == "rows_q2_k" or n == "rows_q5_0" or n == "rows_mxfp4" or n == "rows_iq4_nl" or n == "rows_iq4_xs" or n == "rows_iq4_xs_k" or n == "rows_tq2_0" or n == "rows_iq2_xxs" or n == "rows_iq2_xs" or n == "rows_iq2_s" or n == "rows_iq3_xxs" or n == "rows_iq3_s" or n == "rows_iq1_s" or n == "rows_iq1_m" or n == "rows_q4_1" or n == "rows_q5_1")
                 return make(
                     true,
                     [
@@ -1084,6 +1168,58 @@ fn read(params List[Ty], result Ty) Builtin?
             # type.coll.38
             if n == "dot_rows" and (e == Ty.Float or e == Ty.Num("f32"))
                 return read([Ty.ListOf(e), Ty.Int, Ty.Int], Ty.ListOf(e))
+            # type.coll.40: one sweep of a gated delta rule over rows of singles, in place.
+            if n == "delta_rule" and e == Ty.Num("f32")
+                return make(
+                    true,
+                    [
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.ListOf(e),
+                        Ty.ListOf(e),
+                        Ty.ListOf(e),
+                        Ty.ListOf(e),
+                        Ty.ListOf(e),
+                        Ty.Int,
+                    ],
+                    Ty.Unit,
+                    Need.NoNeed,
+                )
+            # type.coll.41: one step of a selective scan over rows of singles, in place.
+            if n == "selective_scan" and e == Ty.Num("f32")
+                return make(
+                    true,
+                    [
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.ListOf(e),
+                        Ty.ListOf(e),
+                        Ty.ListOf(e),
+                        Ty.ListOf(e),
+                        Ty.Int,
+                    ],
+                    Ty.Unit,
+                    Need.NoNeed,
+                )
+            # type.coll.42: one token of RWKV-7's state update over rows of singles, in place.
+            if n == "wkv7" and e == Ty.Num("f32")
+                return make(
+                    true,
+                    [
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.ListOf(e),
+                        Ty.ListOf(e),
+                        Ty.ListOf(e),
+                        Ty.ListOf(e),
+                        Ty.ListOf(e),
+                        Ty.ListOf(e),
+                        Ty.Int,
+                    ],
+                    Ty.Unit,
+                    Need.NoNeed,
+                )
             # type.bytes.22: the same sum with the other operand half-precision numbers in `bytes`.
             # type.bytes.63-64: singles or bfloat16 numbers.
             if (n == "dot_f16_le" or n == "dot_f32_le" or n == "dot_bf16_le")
@@ -1425,8 +1561,14 @@ fn nn_cache_slot(rt Ty, n str) int
         return 3
     if n == "scores32_f16" or n == "scores32_bf16" or n == "scores32_f32"
         return 3
-    if n == "mix_f16" or n == "mix_q8_0"
+    if n == "scores32_f16_lists" or n == "scores32_bf16_lists" or n == "scores32_f32_lists"
+        return 3
+    if n == "scores32_f16_singles" or n == "scores32_bf16_singles" or n == "scores32_f32_singles"
+        return 3
+    if n == "mix_f16" or n == "mix_q8_0" or n == "mm32_panels" or n == "mm32_panels_packed"
         return 4
+    if n == "mm32_panels_at"
+        return 5
     -1
 
 fn labelled(args List[ast.Arg]) bool

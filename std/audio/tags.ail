@@ -1,0 +1,548 @@
+## std.audio.tags (spec std.audio.38, ADR 1646): the tags of an audio file: ID3v2 (2.2,
+## 2.3 and 2.4) and ID3v1 in MP3 files, and the iTunes item list (moov/udta/meta/ilst) in
+## M4A and MP4 files. Reading never fails: a file without tags, or with tags it cannot
+## read, gives empty fields. Written from the ID3v2 informal standards and ISO/IEC 14496-12.
+
+pub struct Tags
+    pub title str
+    pub artist str
+    pub album str
+    pub album_artist str
+    pub genre str
+    ## The recording date as written (`2026`, `2026-12-19`).
+    pub year str
+    ## The track number, 0 when there is none.
+    pub track int
+    pub comment str
+    pub lyrics str
+    ## The front cover (or the first picture) as stored: JPEG or PNG bytes, empty when none.
+    pub cover bytes
+    ## Every text field by its key: ID3 frame ids (`TIT2`, `TXXX:desc`, `COMM:desc`; ID3v2.2
+    ## ids are given their 2.3 names) and iTunes atoms (`©nam`, `----:com.apple.iTunes:NAME`).
+    pub fields Map[str, str]
+
+## Tags with every field empty.
+pub fn empty() Tags
+    Tags(
+        title: "",
+        artist: "",
+        album: "",
+        album_artist: "",
+        genre: "",
+        year: "",
+        track: 0,
+        comment: "",
+        lyrics: "",
+        cover: b"",
+        fields: Map[str, str](),
+    )
+
+## The tags of `b`, whatever the format: ID3 for an MP3 file, the item list for an MP4 file
+## (std.audio.38).
+pub fn read(b bytes) Tags
+    if b.len() >= 8 and b[4..8].starts_with(b"ftyp")
+        return mp4(b)
+    id3(b)
+
+## The ID3v2 tag at the start of `b` and the ID3v1 tag in its last 128 bytes; a field of
+## the ID3v2 tag wins (std.audio.38).
+pub fn id3(b bytes) Tags
+    mut t := empty()
+    v1(b, mut t)
+    if b.len() >= 10 and b[0..3].starts_with(b"ID3")
+        v2(b, mut t)
+    t
+
+## The size of the ID3v2 tag at the start of `b`, header and footer included; 0 when there
+## is none.
+pub fn id3_size(b bytes) int
+    if b.len() < 10 or not b[0..3].starts_with(b"ID3")
+        return 0
+    footer := if b[5].to_int().bit_and(16) != 0 then 10 else 0
+    10 + syncsafe(b, 6) + footer
+
+fn syncsafe(b bytes, at int) int
+    mut v := 0
+    for i in 0..4
+        v = v * 128 + b[at + i].to_int().bit_and(127)
+    v
+
+fn be(b bytes, at int, n int) int
+    mut v := 0
+    for i in 0..n
+        v = v * 256 + b[at + i].to_int()
+    v
+
+## The ID3v1 tag (and its 1.1 track number).
+fn v1(b bytes, mut t Tags)
+    n := b.len()
+    if n < 128 or not b[n - 128..n - 125].starts_with(b"TAG")
+        return
+    at := n - 128
+    t.title = latin1_field(b, at + 3, 30)
+    t.artist = latin1_field(b, at + 33, 30)
+    t.album = latin1_field(b, at + 63, 30)
+    t.year = latin1_field(b, at + 93, 4)
+    t.comment = latin1_field(b, at + 97, 30)
+    if b[at + 125].to_int() == 0 and b[at + 126].to_int() != 0
+        t.comment = latin1_field(b, at + 97, 28)
+        t.track = b[at + 126].to_int()
+    g := b[at + 127].to_int()
+    if g < GENRES.len()
+        t.genre = GENRES[g]
+
+fn latin1_field(b bytes, at int, n int) str
+    mut end := at
+    while end < at + n and b[end].to_int() != 0
+        end += 1
+    latin1(b, at, end).trim()
+
+## Bytes `b[a..e]` as ISO-8859-1 text.
+fn latin1(b bytes, a int, e int) str
+    mut out := List[u8]()
+    for i in a..e
+        c := b[i].to_int()
+        if c < 128
+            out.push(c.to_u8())
+        else
+            out.push((192 + c / 64).to_u8())
+            out.push((128 + c % 64).to_u8())
+    bytes.from_list(out).text()
+
+## Code point `c` added to `out` as UTF-8.
+fn put_utf8(mut out List[u8], c int)
+    if c < 128
+        out.push(c.to_u8())
+    elif c < 2048
+        out.push((192 + c.shr(6)).to_u8())
+        out.push((128 + c.bit_and(63)).to_u8())
+    elif c < 65536
+        out.push((224 + c.shr(12)).to_u8())
+        out.push((128 + c.shr(6).bit_and(63)).to_u8())
+        out.push((128 + c.bit_and(63)).to_u8())
+    else
+        out.push((240 + c.shr(18)).to_u8())
+        out.push((128 + c.shr(12).bit_and(63)).to_u8())
+        out.push((128 + c.shr(6).bit_and(63)).to_u8())
+        out.push((128 + c.bit_and(63)).to_u8())
+
+## UTF-16 text `b[a..e]`, big-endian unless a byte order mark says otherwise.
+fn utf16(b bytes, a int, e int, big bool) str
+    mut i := a
+    mut be16 := big
+    if i + 1 < e and b[i].to_int() == 255 and b[i + 1].to_int() == 254
+        be16 = false
+        i += 2
+    elif i + 1 < e and b[i].to_int() == 254 and b[i + 1].to_int() == 255
+        be16 = true
+        i += 2
+    mut out := List[u8]()
+    while i + 1 < e
+        u := if be16 then b[i].to_int() * 256
+            + b[i + 1].to_int() else b[i + 1].to_int() * 256
+            + b[i].to_int()
+        i += 2
+        if u >= 55296 and u < 56320 and i + 1 < e
+            w := if be16 then b[i].to_int() * 256
+                + b[i + 1].to_int() else b[i + 1].to_int() * 256
+                + b[i].to_int()
+            if w >= 56320 and w < 57344
+                i += 2
+                put_utf8(mut out, 65536 + (u - 55296) * 1024 + (w - 56320))
+                continue
+        put_utf8(mut out, u)
+    bytes.from_list(out).text()
+
+## The end of the string that starts at `a` in encoding `enc`: the terminator, or `e`.
+fn text_end(b bytes, a int, e int, enc int) int
+    if enc == 1 or enc == 2
+        mut i := a
+        while i + 1 < e
+            if b[i].to_int() == 0 and b[i + 1].to_int() == 0
+                return i
+            i += 2
+        return e
+    mut i := a
+    while i < e and b[i].to_int() != 0
+        i += 1
+    i
+
+## The size of the terminator of encoding `enc`.
+fn term_size(enc int) int
+    if enc == 1 or enc == 2 then 2 else 1
+
+## Text `b[a..e]` in ID3 encoding `enc` (0 ISO-8859-1, 1 UTF-16 with BOM, 2 UTF-16BE, 3 UTF-8).
+fn decode_text(b bytes, a int, e int, enc int) str
+    if enc == 1 or enc == 2
+        return utf16(b, a, e, true)
+    if enc == 3
+        return b[a..e].text()
+    latin1(b, a, e)
+
+## The strings of a text frame body `b[a..e]` (ID3v2.4 separates a list by terminators),
+## joined by "; ".
+fn text_list(b bytes, a int, e int, enc int) str
+    mut parts := List[str]()
+    mut i := a
+    while i < e
+        z := text_end(b, i, e, enc)
+        s := decode_text(b, i, z, enc)
+        if s.len() > 0
+            parts.push(s)
+        i = z + term_size(enc)
+    parts.join("; ")
+
+## Undoes the unsynchronisation of `b[a..e]` (a 0 after every 255 is dropped).
+fn resync(b bytes, a int, e int) bytes
+    mut out := List[u8]()
+    mut i := a
+    while i < e
+        c := b[i]
+        out.push(c)
+        if c.to_int() == 255 and i + 1 < e and b[i + 1].to_int() == 0
+            i += 1
+        i += 1
+    bytes.from_list(out)
+
+## ID3v2.2 frame ids by their ID3v2.3 names.
+V22 := {
+    "TT2": "TIT2",
+    "TP1": "TPE1",
+    "TP2": "TPE2",
+    "TAL": "TALB",
+    "TCO": "TCON",
+    "TYE": "TYER",
+    "TRK": "TRCK",
+    "TPA": "TPOS",
+    "TCM": "TCOM",
+    "TEN": "TENC",
+    "TBP": "TBPM",
+    "TXX": "TXXX",
+    "COM": "COMM",
+    "ULT": "USLT",
+    "PIC": "APIC",
+}
+
+## The ID3v2 tag at the start of `b` into `t`.
+fn v2(b bytes, mut t Tags)
+    major := b[3].to_int()
+    flags := b[5].to_int()
+    size := syncsafe(b, 6)
+    if major < 2 or major > 4 or 10 + size > b.len()
+        return
+    mut body := b[10..10 + size]
+    if flags.bit_and(128) != 0 and major < 4
+        body = resync(body, 0, body.len())
+    mut pos := 0
+    if flags.bit_and(64) != 0 and major >= 3 and body.len() >= 4
+        pos = if major == 3 then be(body, 0, 4) + 4 else syncsafe(body, 0)
+    idlen := if major == 2 then 3 else 4
+    hdr := if major == 2 then 6 else 10
+    mut cover_type := -1
+    while pos + hdr <= body.len()
+        if body[pos].to_int() == 0
+            break
+        mut id := body[pos..pos + idlen].text()
+        fsize := if major == 2 then be(
+            body,
+            pos + 3,
+            3,
+        ) elif major == 3 then be(body, pos + 4, 4) else syncsafe(body, pos + 4)
+        fflags := if major == 2 then 0 else be(body, pos + 8, 2)
+        start := pos + hdr
+        end := start + fsize
+        if fsize <= 0 or end > body.len()
+            break
+        pos = end
+        if major == 2
+            id = V22.get(id) else id
+        ## Compressed or encrypted frames are skipped.
+        if (major == 3 and fflags.bit_and(192) != 0) or (major == 4 and fflags.bit_and(12) != 0)
+            continue
+        mut a := start
+        if major == 3 and fflags.bit_and(32) != 0
+            a += 1
+        if major == 4 and fflags.bit_and(64) != 0
+            a += 1
+        if major == 4 and fflags.bit_and(1) != 0
+            a += 4
+        mut fb := body
+        mut fa := a
+        mut fe := end
+        if major == 4 and fflags.bit_and(2) != 0
+            fb = resync(body, a, end)
+            fa = 0
+            fe = fb.len()
+        if fe <= fa
+            continue
+        enc := fb[fa].to_int()
+        if id == "APIC"
+            pic := picture(fb, fa, fe, major == 2)
+            kind := pic.0
+            if pic.1.len() > 0 and (cover_type != 3 and (kind == 3 or cover_type < 0))
+                t.cover = pic.1
+                cover_type = kind
+        elif id == "TXXX"
+            z := text_end(fb, fa + 1, fe, enc)
+            desc := decode_text(fb, fa + 1, z, enc)
+            t.fields["TXXX:{desc}"] = text_list(fb, z + term_size(enc), fe, enc)
+        elif id == "COMM" or id == "USLT"
+            if fa + 4 > fe
+                continue
+            z := text_end(fb, fa + 4, fe, enc)
+            desc := decode_text(fb, fa + 4, z, enc)
+            text := decode_text(
+                fb,
+                z + term_size(enc),
+                text_end(fb, z + term_size(enc), fe, enc),
+                enc,
+            )
+            key := if desc.len() > 0 then "{id}:{desc}" else id
+            t.fields[key] = text
+            if id == "USLT"
+                t.lyrics = text
+            elif desc.len() == 0
+                t.comment = text
+        elif id.starts_with("T")
+            t.fields[id] = text_list(fb, fa + 1, fe, enc)
+    apply_id3(mut t)
+
+## The picture of an APIC (or v2.2 PIC) frame: its type and its data.
+fn picture(b bytes, a int, e int, v22 bool)(int, bytes)
+    enc := b[a].to_int()
+    mut i := a + 1
+    if v22
+        i += 3
+    else
+        while i < e and b[i].to_int() != 0
+            i += 1
+        i += 1
+    if i >= e
+        return (0, b"")
+    kind := b[i].to_int()
+    z := text_end(b, i + 1, e, enc)
+    start := z + term_size(enc)
+    if start >= e
+        return (kind, b"")
+    (kind, b[start..e])
+
+## The common fields from the ID3 frames.
+fn apply_id3(mut t Tags)
+    f := t.fields
+    t.title = f.get("TIT2") else t.title
+    t.artist = f.get("TPE1") else t.artist
+    t.album = f.get("TALB") else t.album
+    t.album_artist = f.get("TPE2") else t.album_artist
+    t.year = f.get("TDRC") else (f.get("TYER") else t.year)
+    if g := f.get("TCON")
+        t.genre = genre_name(g)
+    if n := f.get("TRCK")
+        t.track = leading_int(n)
+    ## FFmpeg writes a comment and lyrics as TXXX frames
+    if t.comment.len() == 0
+        t.comment = f.get("TXXX:comment") else (f.get("TXXX:COMMENT") else "")
+    if t.lyrics.len() == 0
+        t.lyrics = f.get("TXXX:USLT") else (f.get("TXXX:lyrics") else (f.get("TXXX:LYRICS") else ""))
+
+## A TCON value with its ID3v1 genre references (`(17)`, `17`) named.
+fn genre_name(g str) str
+    s := g.trim()
+    if s.starts_with("(")
+        close := s.find(")") else return s
+        n := s.slice(1, close).to_int() else return s
+        rest := s.slice(close + 1)
+        if rest.len() > 0
+            return rest
+        return if n >= 0 and n < GENRES.len() then GENRES[n] else s
+    n := s.to_int() else return s
+    if n >= 0 and n < GENRES.len() then GENRES[n] else s
+
+## The number at the start of `s` (`3/12` gives 3), 0 when there is none.
+fn leading_int(s str) int
+    mut v := 0
+    for c in s.trim().chars()
+        d := c.to_digit(10) else break
+        v = v * 10 + d
+    v
+
+## The 80 genres of ID3v1 by number.
+GENRES := [
+    "Blues",
+    "Classic Rock",
+    "Country",
+    "Dance",
+    "Disco",
+    "Funk",
+    "Grunge",
+    "Hip-Hop",
+    "Jazz",
+    "Metal",
+    "New Age",
+    "Oldies",
+    "Other",
+    "Pop",
+    "R&B",
+    "Rap",
+    "Reggae",
+    "Rock",
+    "Techno",
+    "Industrial",
+    "Alternative",
+    "Ska",
+    "Death Metal",
+    "Pranks",
+    "Soundtrack",
+    "Euro-Techno",
+    "Ambient",
+    "Trip-Hop",
+    "Vocal",
+    "Jazz+Funk",
+    "Fusion",
+    "Trance",
+    "Classical",
+    "Instrumental",
+    "Acid",
+    "House",
+    "Game",
+    "Sound Clip",
+    "Gospel",
+    "Noise",
+    "AlternRock",
+    "Bass",
+    "Soul",
+    "Punk",
+    "Space",
+    "Meditative",
+    "Instrumental Pop",
+    "Instrumental Rock",
+    "Ethnic",
+    "Gothic",
+    "Darkwave",
+    "Techno-Industrial",
+    "Electronic",
+    "Pop-Folk",
+    "Eurodance",
+    "Dream",
+    "Southern Rock",
+    "Comedy",
+    "Cult",
+    "Gangsta",
+    "Top 40",
+    "Christian Rap",
+    "Pop/Funk",
+    "Jungle",
+    "Native American",
+    "Cabaret",
+    "New Wave",
+    "Psychadelic",
+    "Rave",
+    "Showtunes",
+    "Trailer",
+    "Lo-Fi",
+    "Tribal",
+    "Acid Punk",
+    "Acid Jazz",
+    "Polka",
+    "Retro",
+    "Musical",
+    "Rock & Roll",
+    "Hard Rock",
+]
+
+## The tags of an MP4 or M4A file: the iTunes item list in moov/udta/meta/ilst (std.audio.38).
+pub fn mp4(b bytes) Tags
+    mut t := empty()
+    moov := find_box(b, 0, b.len(), "moov")
+    if moov.0 < 0
+        return t
+    udta := find_box(b, moov.0, moov.1, "udta")
+    if udta.0 < 0
+        return t
+    meta := find_box(b, udta.0, udta.1, "meta")
+    if meta.0 < 0
+        return t
+    ## meta is a full box: 4 bytes of version and flags before its children.
+    ilst := find_box(b, meta.0 + 4, meta.1, "ilst")
+    if ilst.0 < 0
+        return t
+    mut pos := ilst.0
+    while pos + 8 <= ilst.1
+        size := box_size(b, pos, ilst.1)
+        if size < 8
+            break
+        name := b[pos + 4..pos + 8]
+        item_end := pos + size
+        mut key := latin1(name, 0, 4)
+        mut cpos := pos + 8
+        mut value := ""
+        mut data := b""
+        mut dtype := -1
+        while cpos + 8 <= item_end
+            csize := box_size(b, cpos, item_end)
+            if csize < 8
+                break
+            ctype := b[cpos + 4..cpos + 8]
+            if ctype.starts_with(b"name") and csize >= 12
+                key = "{key}:{b[cpos + 12..cpos + csize].text()}"
+            elif ctype.starts_with(b"mean") and csize >= 12
+                key = "{key}:{b[cpos + 12..cpos + csize].text()}"
+            elif ctype.starts_with(b"data") and csize >= 16 and dtype < 0
+                dtype = be(b, cpos + 8, 4).bit_and(16777215)
+                data = b[cpos + 16..cpos + csize]
+                if dtype == 1
+                    value = data.text()
+            cpos += csize
+        pos = item_end
+        if dtype < 0
+            continue
+        if key == "trkn" and data.len() >= 4
+            t.track = be(data, 2, 2)
+        elif key == "gnre" and data.len() >= 2
+            g := be(data, 0, 2) - 1
+            if g >= 0 and g < GENRES.len()
+                t.genre = GENRES[g]
+        elif key == "covr"
+            if t.cover.len() == 0
+                t.cover = data
+        elif dtype == 1
+            t.fields[key] = value
+    f := t.fields
+    t.title = f.get("\u{a9}nam") else ""
+    t.artist = f.get("\u{a9}ART") else ""
+    t.album = f.get("\u{a9}alb") else ""
+    t.album_artist = f.get("aART") else ""
+    t.genre = f.get("\u{a9}gen") else t.genre
+    t.year = f.get("\u{a9}day") else ""
+    t.comment = f.get("\u{a9}cmt") else ""
+    t.lyrics = f.get("\u{a9}lyr") else ""
+    t
+
+## The size of the box at `pos`, which must end by `end`; 0 when it is malformed. A size of
+## 0 runs to `end`; a size of 1 is a 64-bit size.
+pub fn box_size(b bytes, pos int, end int) int
+    if pos + 8 > end
+        return 0
+    mut size := be(b, pos, 4)
+    if size == 0
+        size = end - pos
+    elif size == 1
+        if pos + 16 > end
+            return 0
+        size = be(b, pos + 8, 8)
+    if size < 8 or pos + size > end
+        return 0
+    size
+
+## The contents (after the 8-byte header) of the first box named `name` among the boxes in
+## `b[a..e]`, as (start, end); (-1, -1) when there is none.
+pub fn find_box(b bytes, a int, e int, name str)(int, int)
+    mut pos := a
+    while pos + 8 <= e
+        size := box_size(b, pos, e)
+        if size < 8
+            break
+        if b[pos + 4..pos + 8].text() == name
+            head := if be(b, pos, 4) == 1 then 16 else 8
+            return (pos + head, pos + size)
+        pos += size
+    (-1, -1)

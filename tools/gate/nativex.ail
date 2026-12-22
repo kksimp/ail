@@ -330,13 +330,14 @@ fn Run.executables(mut self, target str, runner str)
             if not pending.contains(stem_of(c))
                 live.push(c)
         cases = live
-    # A program that starts itself as a child (`env.program()`) can't under qemu-user: its own path is a foreign
-    # executable the kernel won't start without binfmt (net_tls_serve). The host run covers these.
+    # A program that starts itself as a child (`env.program()`, `env.executable()`) can't under qemu-user: its own path
+    # is a foreign executable the kernel won't start without binfmt (net_tls_serve, env_executable). The host run covers
+    # these.
     if not runner.is_empty()
         mut native_only := List[str]()
         for c in cases
             text := fs.read_text(c) else ""
-            if not (text.contains("env.program()") and text.contains("proc."))
+            if not ((text.contains("env.program()") or text.contains("env.executable()")) and text.contains("proc."))
                 native_only.push(c)
         cases = native_only
     # A dynamic ELF (dlopen/dlsym of an `extern c fn` outside the libc subset, ADR 0870) under qemu-user needs the

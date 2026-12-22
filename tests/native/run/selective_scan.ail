@@ -1,0 +1,62 @@
+# type.coll.41 (ADR 1602): `s.selective_scan(at, n, stride, a, x, b, c, ou)` against the loop it is defined by, for
+# column counts below, at and past a multiple of 16, and rows packed or `stride` apart.
+
+fn noise(n int, seed int, scale float) List[f32]
+    mut x := seed
+    mut xs := List[f32]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push(((((x >> 33) & 65535) - 32768).to_float() / 32768.0 * scale).to_f32())
+    xs
+
+## The definition, written out.
+fn slow(
+    mut s List[f32],
+    at int,
+    n int,
+    stride int,
+    a List[f32],
+    x List[f32],
+    b List[f32],
+    c List[f32],
+    ou int,
+)
+    for i in 0..b.len()
+        for j in 0..n
+            e := s[at + i * stride + j] * a[j] + b[i] * x[j]
+            s[at + i * stride + j] = e
+            s[ou + j] = s[ou + j] + e * c[i]
+
+fn run(n int, m int, gap int, seed int) int
+    at := 3
+    stride := n + gap
+    ou := at + m * stride + 1
+    base := noise(ou + n + 5, seed, 2.0)
+    a := noise(n, seed + 1, 1.0)
+    x := noise(n, seed + 2, 1.0)
+    b := noise(m, seed + 3, 1.0)
+    c := noise(m, seed + 4, 1.0)
+    mut want := base
+    slow(mut want, at, n, stride, a, x, b, c, ou)
+    mut got := base
+    got.selective_scan(at, n, stride, a, x, b, c, ou)
+    mut bad := 0
+    for i in 0..got.len()
+        if got[i] != want[i]
+            bad += 1
+    bad
+
+fn main()
+    mut bad := 0
+    mut runs := 0
+    for n in [1, 7, 16, 17, 32, 40, 384]
+        for m in [1, 3, 16, 128]
+            for gap in [0, 5]
+                bad += run(n, m, gap, n * 97 + m * 13 + gap)
+                runs += 1
+    # One row of two columns by hand.
+    mut s := [x.to_f32() for x in [1.0, 2.0, 0.5, 0.5]]
+    two := [x.to_f32() for x in [2.0, 0.5]]
+    s.selective_scan(0, 2, 2, two, two, [1.0.to_f32()], [3.0.to_f32()], 2)
+    print(s)
+    print("runs {runs} bad {bad}")

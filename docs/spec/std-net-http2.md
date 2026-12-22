@@ -265,9 +265,13 @@ frames; a reader task reads the connection beside it, the one case where a
 `Conn` is read in one task and written in another (TLS records are sealed
 under the write lock, ADR 1342). The `Stream` methods behave as in
 `std.net.http2.12`-`13` and wait in the handler's task: `read` until body or
-the end arrives, `write` until the send windows have let all of `data` out.
-`respond` and `finish` are checked in the handler's task and do not wait; a
-stream the client reset meanwhile fails the handler's next call with `Closed`.
+the end arrives, `write` until the send windows have let all of `data` out,
+except that a `write` that leaves no more than 64 KiB of the stream's bytes
+unsent is handed over without waiting, and the connection's task sends them in
+turn. `respond` and `finish` are checked in the handler's task and do not wait;
+the stream ends after the bytes written before `finish`. A stream the client
+reset meanwhile fails the handler's next call that waits with `Closed`, and
+what calls that did not wait sent to it is dropped.
 A connection's streams take turns frame by frame. When the client goes away
 or breaks the protocol, every waiting and later call fails with kind
 `Closed`, and the call returns once every handler has returned. A handler

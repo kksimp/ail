@@ -25,7 +25,7 @@ STD_FUNCTIONS := [
         "zlib",
         "zstd",
     ],
-    ["env", "args", "cwd", "get", "home", "program", "set", "unset", "vars"],
+    ["env", "args", "cwd", "executable", "get", "home", "program", "set", "unset", "vars"],
     [
         "fs",
         "append_bytes",
@@ -60,6 +60,7 @@ STD_FUNCTIONS := [
         "make_dir_one",
         "will_need",
         "will_need_ranges",
+        "prefault",
         "map_shared",
         "drop",
         "unmap",
@@ -74,6 +75,7 @@ STD_FUNCTIONS := [
         "fd_close",
         "write_bytes",
         "write_text",
+        "write_atomic",
     ],
     [
         "hash",
@@ -180,7 +182,7 @@ STD_FUNCTIONS := [
         "wait_readable",
     ],
     ["once", "get", "set"],
-    ["os", "hostname", "memory", "service", "signals"],
+    ["os", "hostname", "memory", "service", "signals", "swap_used"],
     [
         "path",
         "abs",
@@ -201,8 +203,11 @@ STD_FUNCTIONS := [
     ],
     [
         "proc",
+        "alive",
         "drop_privileges",
         "kill",
+        "kill_pid",
+        "memory",
         "options",
         "pid",
         "run",
@@ -212,6 +217,7 @@ STD_FUNCTIONS := [
         "start",
         "start_detached",
         "start_with",
+        "terminate",
         "wait",
         "which",
     ],
@@ -241,6 +247,7 @@ STD_FUNCTIONS := [
         "cores_logical",
         "cores_physical",
         "cores_slow",
+        "hold",
         "limit_alloc",
         "select",
         "set_threads",
@@ -248,6 +255,7 @@ STD_FUNCTIONS := [
         "spare_threads",
         "stack_left",
         "threads",
+        "whole_rounds",
     ],
     [
         "time",
@@ -403,7 +411,7 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [Ty.ListOf(Ty.Int)], ret: self.tensor_ty(Ty.Unknown))
     if key == "fs.read_text"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", text))
-    if key == "fs.write_text" or key == "fs.append_text"
+    if key == "fs.write_text" or key == "fs.append_text" or key == "fs.write_atomic"
         return StdSig(params: [text, text], ret: self.fails_with("fs.IoError", Ty.Unit))
     if key == "fs.read_bytes"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Bytes))
@@ -438,6 +446,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
     # std.fs.42 (ADR 1331): a paging hint on a view, no result.
     if key == "fs.will_need"
         return StdSig(params: [Ty.Bytes, Ty.Int, Ty.Int], ret: Ty.Unit)
+    # std.fs.58: pages a range of a view in now; the bytes it covered.
+    if key == "fs.prefault"
+        return StdSig(params: [Ty.Bytes, Ty.Int, Ty.Int], ret: Ty.Int)
     # std.fs.44 (ADR 1331): releases a view.
     if key == "fs.unmap"
         return StdSig(params: [Ty.Bytes], ret: Ty.Unit)
@@ -541,7 +552,7 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [], ret: Ty.ListOf(text))
     if key == "env.get"
         return StdSig(params: [text], ret: Ty.Opt(text))
-    if key == "env.home"
+    if key == "env.home" or key == "env.executable"
         return StdSig(params: [], ret: Ty.Opt(text))
     if key == "env.cwd" or key == "env.program"
         return StdSig(params: [], ret: text)
@@ -664,6 +675,11 @@ fn Checker.std_signature(self, module str, f str) StdSig
     # std.proc.15 (ADR 1213): the program's own process id.
     if key == "proc.pid"
         return StdSig(params: [], ret: Ty.Int)
+    # std.proc.18-21 (ADR 1632): another process by its id.
+    if key == "proc.terminate" or key == "proc.kill_pid" or key == "proc.alive"
+        return StdSig(params: [Ty.Int], ret: Ty.Bool)
+    if key == "proc.memory"
+        return StdSig(params: [Ty.Int], ret: Ty.Opt(Ty.Int))
     if ["net.get", "net.get_bytes"].contains(key)
         return StdSig(params: [text], ret: self.fails_with(
             "net.NetError",
@@ -876,7 +892,10 @@ fn Checker.std_signature(self, module str, f str) StdSig
         or key == "task.cores_physical"
         or key == "task.spare_threads"
         return StdSig(params: [], ret: Ty.Int)
-    if key == "task.spare"
+    # conc.par.29
+    if key == "task.whole_rounds"
+        return StdSig(params: [Ty.Int], ret: Ty.Int)
+    if key == "task.spare" or key == "task.hold"
         return StdSig(params: [Ty.Bool], ret: Ty.Unit)
     if key == "task.limit_alloc"
         return StdSig(params: [Ty.Int], ret: Ty.Unit)
@@ -902,6 +921,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [], ret: text)
     # std.os.8 (ADR 1576): the machine's physical memory in bytes.
     if key == "os.memory"
+        return StdSig(params: [], ret: Ty.Int)
+    # std.os.9 (ADR 1649): the swap in use in bytes.
+    if key == "os.swap_used"
         return StdSig(params: [], ret: Ty.Int)
     if key == "tz.offset"
         return StdSig(params: [text, Ty.Int], ret: Ty.Opt(Ty.Int))

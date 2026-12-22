@@ -1,0 +1,79 @@
+# type.coll.40 (ADR 1602): `s.delta_rule(at, n, d, k, q, g, k2, ou)` against the loop it is defined by, in each form
+# the kernels take (`d`, `q` and `g`; `d` and `q`; `g` alone) and two they leave to the definition, for column counts
+# below, at and past a multiple of 16.
+
+fn noise(n int, seed int, scale float) List[f32]
+    mut x := seed
+    mut xs := List[f32]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push(((((x >> 33) & 65535) - 32768).to_float() / 32768.0 * scale).to_f32())
+    xs
+
+## The definition, written out.
+fn slow(
+    mut s List[f32],
+    at int,
+    n int,
+    d List[f32],
+    k List[f32],
+    q List[f32],
+    g List[f32],
+    k2 List[f32],
+    ou int,
+)
+    for i in 0..k.len()
+        for j in 0..n
+            mut f := s[at + i * n + j]
+            if d.len() > 0
+                f = f + d[j] * k[i]
+            if q.len() > 0
+                s[ou + j] = s[ou + j] + f * q[i]
+            mut e := f
+            if g.len() > 0
+                e = f * g[i]
+                s[ou + n + j] = s[ou + n + j] + e * k2[i]
+            s[at + i * n + j] = e
+
+fn run(n int, m int, form int, seed int) int
+    at := 5
+    ou := at + m * n + 3
+    base := noise(ou + 2 * n + 4, seed, 2.0)
+    d := if form == 0 or form == 1 or form == 3 then noise(n, seed + 1, 1.0) else List[f32]()
+    k := noise(m, seed + 2, 1.0)
+    q := if form == 0 or form == 1 then noise(m, seed + 3, 1.0) else List[f32]()
+    g := if form == 0 or form == 2 or form == 3 then noise(m, seed + 4, 1.0) else List[f32]()
+    k2 := if g.len() > 0 then noise(m, seed + 5, 1.0) else List[f32]()
+    mut want := base
+    slow(mut want, at, n, d, k, q, g, k2, ou)
+    mut got := base
+    got.delta_rule(at, n, d, k, q, g, k2, ou)
+    mut bad := 0
+    for i in 0..got.len()
+        if got[i] != want[i]
+            bad += 1
+    bad
+
+fn main()
+    mut bad := 0
+    mut runs := 0
+    for n in [1, 7, 16, 17, 32, 40, 128]
+        for m in [1, 3, 16]
+            for form in 0..4
+                bad += run(n, m, form, n * 97 + m * 13 + form)
+                runs += 1
+    # A small sweep by hand: one row of two columns, `d`, `q` and `g`.
+    mut s := [x.to_f32() for x in [1.0, 2.0, 0.0, 0.0, 0.0, 0.0]]
+    one := [1.0.to_f32()]
+    s.delta_rule(
+        0,
+        2,
+        [x.to_f32() for x in [0.5, 1.0]],
+        one,
+        [2.0.to_f32()],
+        [0.5.to_f32()],
+        [4.0.to_f32()],
+        2,
+    )
+    print(s)
+    print("runs {runs} bad {bad}")

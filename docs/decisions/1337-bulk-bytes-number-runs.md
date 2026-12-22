@@ -21,3 +21,17 @@ Loading and saving a prompt-cache file in kksimp/Ail-LLM turns `bytes` into floa
 - **Faster per-element reads only:** the loop is already inline loads; the cost is the list growth and per-element bounds tests.
 - **Big-endian forms:** no program asks; the scalar reads remain.
 - **`f16s_le`, `i16s_le`, `to_bytes_le`:** deferred until a program needs them; `f16` waits for the pushes of ADR 1331.
+
+## Amendment 2026-12-18: `push_f16s_le`
+
+- `out.push_f16s_le(xs)` (type.bytes.27): ail-llm's default half-precision key and value cache rounded every number
+  through `push_f16_le`'s scalar rounding (~4% of a GPT-2 prompt, cloud x86-64). Runs of 8 go through the kernel
+  `rt.vec_f16n`: x86-64 rounds the doubles to singles toward zero (MXCSR, saved and put back) and sets the last bit
+  where a single is inexact (rounding to odd), then `vcvtps2ph` rounds to nearest, ties to even; ARM64 does the same
+  with `fcvtxn` and `fcvtn`. Rounding to odd to 24 bits, then to the half's 11, is one rounding of the double, so the
+  bits are `push_f16_le`'s. tests/native/run/push_f16s.ail compares 20,821 numbers (ties, near-ties, subnormals,
+  overflow, NaN payloads, random bits) at every offset, natively and for ARM64 under qemu; a kernel without the
+  odd bit fails it on both.
+- GPT-2 Q4_K_M prompt, `--act 8`, 1 thread: 502 -> 542 tokens a second (4 threads 1217 -> 1246, noisy).
+- Rejected: `vcvtpd2ps` then `vcvtps2ph` alone (two roundings: a double just past a half's tie that rounds to the
+  tie as a single then rounds to even, a different half).

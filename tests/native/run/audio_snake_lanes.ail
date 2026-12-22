@@ -1,0 +1,26 @@
+# std.audio.30: `Snake.apply` runs a row at a time in vector lanes (native.vec.14) and gives every value the bits of
+# `v + ib * sin2(a * v)` rounded to f32, at 1 to 103 channels.
+use std.audio.conv
+
+fn main()
+    mut bad := 0
+    mut n := 0
+    for c in [1, 2, 3, 4, 5, 7, 8, 31, 64, 103]
+        alpha := [((i * 13) % 17).to_float() * 0.21 - 1.5 for i in 0..c]
+        beta := [((i * 7) % 11).to_float() * 0.13 - 0.6 for i in 0..c]
+        s := conv.snake(alpha, beta, true)
+        rows := 3
+        x := [(((i * 37) % 101).to_float() * 0.173 - 8.0).to_f32() for i in 0..rows * c]
+        y := s.apply(x)
+        mut i := 0
+        while i < x.len()
+            v := x[i].to_float()
+            mut r := v + s.ib[i % c] * conv.sin2(s.a[i % c] * v)
+            # A branch keeps this loop scalar: the reference.
+            if r > 1000000.0
+                r = 0.0
+            if y[i].to_float() != r.to_f32().to_float()
+                bad += 1
+            n += 1
+            i += 1
+    print("snake lanes: {n} values, {bad} differ")

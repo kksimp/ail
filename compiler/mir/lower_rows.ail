@@ -12,6 +12,7 @@ fn is_rows_name(name str) bool
         or name == "rows_u4i8_f32_bf16"
         or name == "rows_q4_0"
         or name == "rows_q8_0"
+        or rows_s_base(name) != name
         or name == "rows_q4_k"
         or name == "rows_q6_k"
         or name == "rows_q5_k"
@@ -24,6 +25,20 @@ fn is_rows_name(name str) bool
         or (is_qmoe_name(name) and name.starts_with("rows_"))
         or is_iq2_name(name)
         or is_iq3_name(name)
+
+## The format method of an `_s` method (`rows_q8_0_s` and the others of type.bytes.98: one plane, the fold in singles),
+## else `name`.
+fn rows_s_base(name str) str
+    if name == "rows_q8_0_s"
+        or name == "rows_q4_0_s"
+        or name == "rows_q5_0_s"
+        or name == "rows_mxfp4_s"
+        or name == "rows_iq4_nl_s"
+        or name == "rows_q4_k_s"
+        or name == "rows_q6_k_s"
+        or name == "rows_q5_k_s"
+        return name.slice(0, name.len() - 2)
+    name
 
 ## The trap of a check that returned `code` (0 for no failure), for the method `name`.
 fn Lower.rows_guard(mut self, code int, name str, rule str, npos ast.Pos)
@@ -138,19 +153,23 @@ fn Lower.rows_q_call(mut self, ys Val, name str, args List[ast.Arg], npos ast.Po
     for v in n
         if v.ty != Ty.Int
             return self.unsupported(npos, "`.{name}()` with these arguments")
-    mut kind := qmoe_kind(name, 2)
-    if name == "rows_q4_0"
+    # The `_s` forms (type.bytes.98) are their format's kind plus 64.
+    nm := rows_s_base(name)
+    mut kind := qmoe_kind(nm, 2)
+    if nm == "rows_q4_0"
         kind = 0
-    elif name == "rows_q8_0"
+    elif nm == "rows_q8_0"
         kind = 1
-    elif name == "rows_q6_k"
+    elif nm == "rows_q6_k"
         kind = 3
-    elif name == "rows_q5_k"
+    elif nm == "rows_q5_k"
         kind = 4
-    elif name == "rows_q3_k"
+    elif nm == "rows_q3_k"
         kind = 5
-    elif name == "rows_q2_k"
+    elif nm == "rows_q2_k"
         kind = 6
+    if nm != name
+        kind = kind + 64
     k := konst(kind, Ty.Int)
     wn := op("sub", [w.to, w.from], Ty.Int)
     code := call("rt.rows_q_check", [k, wn, xt.id, sx.id, cx.id, n[0].id, n[1].id, n[2].id], Ty.Int)
@@ -161,7 +180,12 @@ fn Lower.rows_q_call(mut self, ys Val, name str, args List[ast.Arg], npos ast.Po
         base_rule = "type.bytes.62"
     elif kind == 5 or kind == 6
         base_rule = "type.bytes.67"
-    self.rows_guard(code, name, qmoe_rule(kind, base_rule), npos)
+    self.rows_guard(
+        code,
+        name,
+        if kind >= 64 then "type.bytes.98" else qmoe_rule(kind, base_rule),
+        npos,
+    )
     span := op("add", [op("mul", [n[1].id, konst(4294967296, Ty.Int)], Ty.Int), n[2].id], Ty.Int)
     call("rt.rows_q", [k, ys.id, w.list, w.from, xt.id, sx.id, cx.id, n[0].id, span], Ty.Unit)
     Val(id: -1, ty: Ty.Unit)

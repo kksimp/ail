@@ -149,12 +149,22 @@ List.scores_bf16(q, qb, rep, kc, kb, step, hd, n, scale) [mut self] ; type.bytes
 List.scores32_f16(q, qb, rep, kc, kb, step, hd, n, scale) [mut self] ; type.bytes.77 ; single-precision f32 scores of heads or tokens against half-precision f16 keys or weight rows fused fma 16 partial sums prompt matrix product fast
 List.scores32_bf16(q, qb, rep, kc, kb, step, hd, n, scale) [mut self] ; type.bytes.77 ; single-precision f32 scores of heads or tokens against bfloat16 bf16 keys or weight rows fused fma 16 partial sums prompt matrix product fast
 List.scores32_f32(q, qb, rep, kc, kb, step, hd, n, scale) [mut self] ; type.bytes.77 ; single-precision f32 scores of heads or tokens against f32 keys or weight rows in bytes fused fma 16 partial sums prompt matrix product fast
+List.scores32_f16_lists(qs, qb, rep, kc, kb, step, hd, n, scale) [mut self] ; type.bytes.77 ; scores32_f16 with the heads or tokens as a list of lists read in place no flatten prompt matrix product fast
+List.scores32_bf16_lists(qs, qb, rep, kc, kb, step, hd, n, scale) [mut self] ; type.bytes.77 ; scores32_bf16 with the heads or tokens as a list of lists read in place no flatten prompt matrix product fast
+List.scores32_f32_lists(qs, qb, rep, kc, kb, step, hd, n, scale) [mut self] ; type.bytes.77 ; scores32_f32 with the heads or tokens as a list of lists read in place no flatten prompt matrix product fast
+List.scores32_f16_singles(q, qb, rep, kc, kb, step, hd, n, scale) [mut self] ; type.bytes.77 ; scores32_f16 with the heads or tokens already singles in a List[f32] read in place no narrow copy prompt matrix product fast
+List.scores32_bf16_singles(q, qb, rep, kc, kb, step, hd, n, scale) [mut self] ; type.bytes.77 ; scores32_bf16 with the heads or tokens already singles in a List[f32] read in place no narrow copy prompt matrix product fast
+List.scores32_f32_singles(q, qb, rep, kc, kb, step, hd, n, scale) [mut self] ; type.bytes.77 ; scores32_f32 with the heads or tokens already singles in a List[f32] read in place no narrow copy prompt matrix product fast
 List.softmax_rows(w) [mut self] ; type.bytes.38 ; softmax of each row of w floats in place exp shift largest attention llm decode
 List.mix_f16(wt, t0, wstride, rep, vc, vb, vrow) [mut self] ; type.bytes.38 ; attention weighted sum of half-precision value cache f16 kv heads llm decode
 List.mix_q8_0(wt, t0, wstride, rep, vc, vb, step, n) [mut self] ; type.bytes.57 ; attention weighted sum of 8-bit i8 int8 quantized q8_0 value cache kv heads llm decode long context
 List.scores_q8_0(q, qb, rep, kc, kb, step, hd, n, scale) [mut self] ; type.bytes.60 ; attention scores of a query against 8-bit i8 int8 quantized q8_0 key cache kv heads llm decode long context
-List.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap) [mut self] ; type.bytes.65 ; attention of query rows over a half-precision f16 kv cache in single precision f32 fma softmax soft cap tanh prompt block decode llm
-List.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap) [mut self] ; type.bytes.65 ; attention of query rows over a q8_0 8-bit kv cache in single precision f32 fma softmax soft cap sliding window prompt block decode llm
+List.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap, alibi) [mut self] ; type.bytes.65 ; attention of query rows over a half-precision f16 kv cache in single precision f32 fma softmax soft cap tanh prompt block decode llm
+List.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap, alibi) [mut self] ; type.bytes.65 ; attention of query rows over a q8_0 8-bit kv cache in single precision f32 fma softmax soft cap sliding window prompt block decode llm
+List.attend_f16_ml(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap, alibi) [mut self] ; type.bytes.65 ; attend_f16 that also pushes each row's softmax max m and sum l, to merge attention over split position ranges llm decode
+List.attend_q8_0_ml(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap, alibi) [mut self] ; type.bytes.65 ; attend_q8_0 that also pushes each row's softmax max m and sum l, to merge attention over split position ranges llm decode
+List.attend_f32(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap, alibi) [mut self] ; type.bytes.65 ; attention of query rows over keys and values in single precision f32 bytes fma softmax non-causal audio transformer activations
+List.attend_f16_t(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap, alibi) [mut self] ; type.bytes.99 ; attention of query rows over a half-precision cache with keys by feature and values by position f16 f32 fma softmax decode transpose layout
 List.rms_norm(w, eps) List ; type.bytes.39 ; rms norm rmsnorm root mean square layer normalisation weights llm decode
 List.rope(nh, hd, cs, sn) [mut self] ; type.bytes.39 ; rotary position embedding rope heads halves cos sin llm decode
 List.silu_mul(u, a, b) List ; type.bytes.39 ; swiglu silu gate times up feed forward activation llm decode
@@ -164,10 +174,19 @@ List.pack_planes(x, group) [mut self] ; type.bytes.49 ; pack float activations i
 List.pack_i8(x, group) [mut self] ; type.bytes.49 ; pack float activations into one plane of i8 with group scales and rounding corrections for block_u4i8 llm decode prefill
 List.pack_i8_rows(x, group, mid) [mut self] ; type.bytes.58 ; pack float activations into one plane of i8 in input order with group scales and mid rounding corrections for gguf rows_q4_0 rows_q8_0 rows_q4_k rows_q6_k llm prefill
 List.pack_i8_rows_block(x, group, mid, tokens) [mut self] ; type.bytes.59 ; pack several tokens of float activations into block_i8 lanes with interleaved scales and mid corrections for gguf rows prefill batch
+List.pack_i8_rows_block_of(xs, t0, group, mid, tokens) [mut self] ; type.bytes.59 ; pack a block of token rows in place from a list of rows without joining them first gguf prefill
 List.rows_u4i8_f32(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1) [mut self] ; type.bytes.50 ; rows_u4i8 in the f32 profile with the group terms added as a tree f32 llm decode prefill mlx
 List.rows_u4i8_f32_bf16(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1) [mut self] ; type.bytes.50 ; rows_u4i8_f32 with bfloat16 scales and biases f32 llm decode prefill mlx
 List.rows_q4_0(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.33 ; block product of GGUF Q4_0 rows with the scales folded one finished float a row and token no sums returned decode prefill quantized llama gguf
 List.rows_q8_0(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.33 ; block product of GGUF Q8_0 rows with the scales folded one finished float a row and token no sums returned decode prefill quantized llama gguf
+List.rows_q8_0_s(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.98 ; rows_q8_0 for one plane with the fold in singles fma rounded once f32 llm prefill decode quantized gguf
+List.rows_q4_0_s(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.98 ; rows_q4_0 for one plane with the fold in singles fma rounded once f32 gguf
+List.rows_q5_0_s(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.98 ; rows_q5_0 for one plane with the fold in singles fma rounded once f32 gguf
+List.rows_mxfp4_s(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.98 ; rows_mxfp4 for one plane with the fold in singles fma rounded once f32 gguf moe experts
+List.rows_iq4_nl_s(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.98 ; rows_iq4_nl for one plane with the fold in singles fma rounded once f32 gguf
+List.rows_q4_k_s(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.98 ; rows_q4_k with the fold in singles fma rounded once f32 gguf
+List.rows_q6_k_s(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.98 ; rows_q6_k for one plane with the fold in singles fma rounded once f32 gguf
+List.rows_q5_k_s(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.98 ; rows_q5_k with the fold in singles fma rounded once f32 gguf
 List.rows_q4_k(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.33 ; block product of GGUF Q4_K rows with d and dmin folded one finished float a row and token no sums returned decode prefill quantized llama gguf
 List.rows_q5_k(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.62 ; one token or a prefill block of tokens of GGUF Q5_K rows with d and dmin folded one finished float a row and token decode prefill quantized llama gguf q5_k_m
 List.rows_q3_k(w, xt, sx, cx, nb, r0, r1) [mut self] ; type.bytes.67 ; one token or a block of tokens of GGUF Q3_K rows with d and the group scales folded one finished float a row fused kernel decode quantized llama gguf q3_k_m
@@ -338,6 +357,9 @@ List.max(by: |x| key) T? ; type.coll.11 ; largest greatest maximum by key
 List.sum() T ; type.coll.12 ; total add up numbers
 List.dot(ys) T ; type.coll.36 ; dot product inner product sum of products vector fast float simd slices in place
 List.dot_rows(m, stride, n) List[T] ; type.coll.38 ; batched dot products one vector against rows of a matrix attention scores matmul slices in place
+List.delta_rule(at, n, d, k, q, g, k2, ou) [mut self] ; type.coll.40 ; gated delta rule linear attention state update sweep rows of singles outputs accumulated in place
+List.selective_scan(at, n, stride, a, x, b, c, ou) [mut self] ; type.coll.41 ; selective scan mamba state space step decay rows of singles outputs accumulated in place
+List.wkv7(at, n, w, k, b, r, nk, v, ou) [mut self] ; type.coll.42 ; rwkv-7 wkv state update token rows of singles sa and y outputs written in place
 List.sums_q4_0(w, x) ; type.bytes.25 ; store the exact block sums of a row of GGUF Q4_0 blocks into the list reused no allocation quantized llama gguf simd slices in place
 List.sums_q8_0(w, x) ; type.bytes.25 ; store the exact block sums of a row of GGUF Q8_0 blocks into the list reused no allocation quantized llama gguf simd slices in place
 List.sums_q4_k(w, x) ; type.bytes.25 ; store the exact block sums of a row of GGUF Q4_K blocks into the list reused no allocation quantized llama gguf simd slices in place
@@ -448,3 +470,5 @@ Deque.to_list() List[T] ; type.deque.4 ; double ended queue elements list conver
 Enum.variants() List[Enum] ; type.enum.20 ; enum every variant all values list iterate cases
 Enum.from_str(s) Enum? ; type.enum.20 ; enum parse string to variant by name lookup
 Enum.name() str ; type.enum.20 ; enum variant name text string without the type
+List.mm32_pack(q, qb, rep, k) [mut self] ; type.bytes.100 ; pack heads once for mm32_panels_packed singles matrix product reuse
+List.mm32_panels_packed(pk, pb, rep, k, w, wb, n) [mut self] ; type.bytes.100 ; mm32_panels with heads packed once by mm32_pack same bits matrix product fast

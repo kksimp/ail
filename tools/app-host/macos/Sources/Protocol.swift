@@ -4,10 +4,11 @@
 
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// A drawing step of a canvas (std.app.3).
 enum Op {
-    case str(x: Double, y: Double, text: String, font: String, size: Double, fg: Int, bold: Bool, italic: Bool, underline: Bool, spacing: Double, weight: Int, variations: String)
+    case str(x: Double, y: Double, text: String, font: String, size: Double, fg: Int, bold: Bool, italic: Bool, underline: Bool, spacing: Double, weight: Int, variations: String, features: String)
     case fill(x: Double, y: Double, w: Double, h: Double, color: Int)
     case stroke(x1: Double, y1: Double, x2: Double, y2: Double, color: Int, width: Double)
     case pic(x: Double, y: Double, w: Double, h: Double, src: String)
@@ -20,6 +21,12 @@ enum Op {
     /// `radii` are the corner radii tl, tr, br, bl (std.app.37); empty or all 0 is a rectangle.
     case clip(x: Double, y: Double, w: Double, h: Double, radii: [Double])
     case unclip
+    /// std.app.41: the pointer's shape over a rectangle, a CSS `cursor` name; draws nothing.
+    case cursor(x: Double, y: Double, w: Double, h: Double, shape: String)
+    /// std.app.42: a tooltip over a rectangle; draws nothing.
+    case tip(x: Double, y: Double, w: Double, h: Double, text: String)
+    /// std.app.44: where the canvas's text caret is; makes the canvas a text field. Draws nothing.
+    case caret(x: Double, y: Double, h: Double)
 }
 
 /// A node of the view tree (std.app.2), with its path in the tree as identity.
@@ -63,7 +70,8 @@ func decodeOp(_ any: Any) -> Op? {
     case "Str":
         return .str(x: num(d, "x"), y: num(d, "y"), text: text(d, "text"), font: text(d, "font"), size: num(d, "size"),
                     fg: int(d, "fg"), bold: flag(d, "bold"), italic: flag(d, "italic"), underline: flag(d, "underline"),
-                    spacing: num(d, "spacing"), weight: int(d, "weight"), variations: text(d, "variations"))
+                    spacing: num(d, "spacing"), weight: int(d, "weight"), variations: text(d, "variations"),
+                    features: text(d, "features"))
     case "Fill": return .fill(x: num(d, "x"), y: num(d, "y"), w: num(d, "w"), h: num(d, "h"), color: int(d, "color"))
     case "Stroke":
         return .stroke(x1: num(d, "x1"), y1: num(d, "y1"), x2: num(d, "x2"), y2: num(d, "y2"), color: int(d, "color"), width: num(d, "width"))
@@ -85,6 +93,9 @@ func decodeOp(_ any: Any) -> Op? {
         let radii = (d["radii"] as? [Any] ?? []).map { max(0, (($0 as? NSNumber)?.doubleValue ?? 0)) }
         return .clip(x: num(d, "x"), y: num(d, "y"), w: num(d, "w"), h: num(d, "h"), radii: radii.count == 4 ? radii : [])
     case "Unclip": return .unclip
+    case "Cursor": return .cursor(x: num(d, "x"), y: num(d, "y"), w: num(d, "w"), h: num(d, "h"), shape: text(d, "shape"))
+    case "Caret": return .caret(x: num(d, "x"), y: num(d, "y"), h: num(d, "h"))
+    case "Tip": return .tip(x: num(d, "x"), y: num(d, "y"), w: num(d, "w"), h: num(d, "h"), text: text(d, "text"))
     default: return nil
     }
 }
@@ -143,19 +154,32 @@ final class Outbox {
     static let shared = Outbox()
     private let queue = DispatchQueue(label: "std.app.outbox")
     private var greeted = false
+    /// std.app.46: `open` events that came before the first event wait for it, so the program
+    /// always hears `start` first (Finder opens a file as the app launches).
+    private var early: [[String: Any]] = []
 
     func send(_ kind: String, _ fields: [String: Any] = [:]) {
         queue.async {
             var e = fields
             e["kind"] = kind
             if !self.greeted {
+                if kind == "open" {
+                    self.early.append(e)
+                    return
+                }
                 e["v"] = 1
                 self.greeted = true
             }
-            guard let data = try? JSONSerialization.data(withJSONObject: e, options: [.sortedKeys]) else { return }
-            FileHandle.standardOutput.write(data)
-            FileHandle.standardOutput.write(Data([0x0a]))
+            self.write(e)
+            for o in self.early { self.write(o) }
+            self.early.removeAll()
         }
+    }
+
+    private func write(_ e: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: e, options: [.sortedKeys]) else { return }
+        FileHandle.standardOutput.write(data)
+        FileHandle.standardOutput.write(Data([0x0a]))
     }
 }
 
@@ -165,8 +189,9 @@ final class Outbox {
 func answerMeasure(_ runs: [[String: Any]]) {
     var fonts: [String] = []
     let widths = runs.map { r -> String in
-        let (f, used) = fontUsed(text(r, "font"), num(r, "size"), bold: flag(r, "bold"), italic: flag(r, "italic"),
-                                weight: int(r, "weight"), variations: text(r, "variations"))
+        let (f0, used) = fontUsed(text(r, "font"), num(r, "size"), bold: flag(r, "bold"), italic: flag(r, "italic"),
+                                 weight: int(r, "weight"), variations: text(r, "variations"))
+        let f = applyFeatures(f0, text(r, "features")) // std.app.43
         fonts.append(used.replacingOccurrences(of: ",", with: " "))
         let w = (text(r, "text") as NSString).size(withAttributes: [.font: f]).width
         return String(format: "%.3f", Double(w))
@@ -210,13 +235,15 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 // std.app.18: a native menu at (x, y) of the canvas `id`.
                 let id = text(obj, "id"), x = num(obj, "x"), y = num(obj, "y")
                 let items = obj["items"] as? [String] ?? []
-                DispatchQueue.main.async { showPopup(id: id, x: x, y: y, items: items) }
+                let entries = obj["entries"] as? [[String: Any]] ?? []
+                DispatchQueue.main.async { showPopup(id: id, x: x, y: y, items: items, entries: entries) }
                 continue
             }
             if kind == "pick" {
                 // std.app.22: a native chooser; answered with `picked`.
                 let id = text(obj, "id"), prompt = text(obj, "prompt"), folders = flag(obj, "folders"), start = text(obj, "start")
-                DispatchQueue.main.async { showPick(id: id, prompt: prompt, folders: folders, start: start) }
+                let types = obj["types"] as? [String] ?? []
+                DispatchQueue.main.async { showPick(id: id, prompt: prompt, folders: folders, start: start, types: types) }
                 continue
             }
             if kind == "clipboard" {
@@ -225,6 +252,37 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 DispatchQueue.main.async {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(t, forType: .string)
+                }
+                continue
+            }
+            if kind == "open" {
+                // std.app.47: a URL, or a file path, the way the system opens it.
+                let t = text(obj, "url")
+                DispatchQueue.main.async {
+                    let u = t.hasPrefix("/") ? URL(fileURLWithPath: t) : URL(string: t)
+                    if let u = u { NSWorkspace.shared.open(u) }
+                }
+                continue
+            }
+            if kind == "reveal" {
+                // std.app.48: the file selected in Finder.
+                let p = text(obj, "path")
+                DispatchQueue.main.async {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)])
+                }
+                continue
+            }
+            if kind == "awake" {
+                // std.app.49: no idle system sleep while on (the display may sleep).
+                let on = flag(obj, "on"), why = text(obj, "reason")
+                DispatchQueue.main.async { Awake.set(on, why) }
+                continue
+            }
+            if kind == "notify" || kind == "notify_ask" {
+                // std.app.45: a system notification, or the permission prompt for them.
+                let title = text(obj, "title"), body = text(obj, "body")
+                DispatchQueue.main.async {
+                    if kind == "notify" { Notify.post(title: title, body: body) } else { Notify.ask() }
                 }
                 continue
             }
@@ -373,19 +431,45 @@ enum Edge {
     }
 }
 
-/// std.app.18: shows `items` as a menu and answers with a `popup` event whose `text` is the
-/// chosen label, or empty if the menu was dismissed.
-func showPopup(id: String, x: Double, y: Double, items: [String]) {
+/// std.app.18: shows `items` (or `entries`, when there are any) as a menu and answers with a
+/// `popup` event whose `text` is the chosen label (an entry's `id`), or empty if dismissed.
+func showPopup(id: String, x: Double, y: Double, items: [String], entries: [[String: Any]]) {
     guard let view = CanvasView.registry[id] else {
         Outbox.shared.send("popup", ["id": id, "text": ""])
         return
     }
     let picker = MenuPicker()
     let menu = NSMenu()
-    for label in items {
-        let item = NSMenuItem(title: label, action: #selector(MenuPicker.pick(_:)), keyEquivalent: "")
-        item.target = picker
-        menu.addItem(item)
+    menu.autoenablesItems = false
+    if entries.isEmpty {
+        for label in items {
+            let item = NSMenuItem(title: label, action: #selector(MenuPicker.pick(_:)), keyEquivalent: "")
+            item.target = picker
+            item.representedObject = label
+            menu.addItem(item)
+        }
+    }
+    for e in entries {
+        let label = text(e, "label")
+        switch text(e, "kind") {
+        case "separator":
+            menu.addItem(NSMenuItem.separator())
+        case "heading":
+            if #available(macOS 14.0, *) {
+                menu.addItem(NSMenuItem.sectionHeader(title: label))
+            } else {
+                let h = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+                h.isEnabled = false
+                menu.addItem(h)
+            }
+        default:
+            let item = NSMenuItem(title: label, action: #selector(MenuPicker.pick(_:)), keyEquivalent: "")
+            item.target = picker
+            item.representedObject = text(e, "id")
+            item.state = flag(e, "checked") ? .on : .off
+            item.isEnabled = (e["enabled"] as? Bool) ?? true
+            menu.addItem(item)
+        }
     }
     menu.popUp(positioning: nil, at: NSPoint(x: x, y: y), in: view)
     Outbox.shared.send("popup", ["id": id, "text": picker.chosen])
@@ -393,15 +477,18 @@ func showPopup(id: String, x: Double, y: Double, items: [String]) {
 
 final class MenuPicker: NSObject {
     var chosen = ""
-    @objc func pick(_ sender: NSMenuItem) { chosen = sender.title }
+    @objc func pick(_ sender: NSMenuItem) { chosen = sender.representedObject as? String ?? sender.title }
 }
 
 /// std.app.22: shows an open panel for a folder or a file and answers with a `picked` event
 /// whose `text` is the chosen path, empty if the user cancelled.
-func showPick(id: String, prompt: String, folders: Bool, start: String) {
+func showPick(id: String, prompt: String, folders: Bool, start: String, types: [String] = []) {
     let panel = NSOpenPanel()
     panel.canChooseDirectories = folders
     panel.canChooseFiles = !folders
+    // `types` (ADR 1625): only files with these extensions.
+    let allowed = types.compactMap { UTType(filenameExtension: $0) }
+    if !folders && !allowed.isEmpty { panel.allowedContentTypes = allowed }
     panel.allowsMultipleSelection = false
     panel.prompt = "Choose"
     panel.message = prompt
@@ -414,5 +501,18 @@ func showPick(id: String, prompt: String, folders: Bool, start: String) {
         panel.beginSheetModal(for: w, completionHandler: finish)
     } else {
         panel.begin(completionHandler: finish)
+    }
+}
+
+/// std.app.49: the one activity that keeps the Mac from idle sleep, while the app asks.
+enum Awake {
+    static var token: NSObjectProtocol?
+    static func set(_ on: Bool, _ reason: String) {
+        if on, token == nil {
+            token = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated], reason: reason.isEmpty ? "AIL app" : reason)
+        } else if !on, let t = token {
+            ProcessInfo.processInfo.endActivity(t)
+            token = nil
+        }
     }
 }

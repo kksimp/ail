@@ -1,0 +1,2600 @@
+## std.audio.mp3: an MPEG-1 Layer III encoder (spec std.audio.27-29) and an MPEG-1/2/2.5
+## Layer III decoder (std.audio.37, ADR 1645, at the end of this file). Constant
+## bit rate, 32 to 320 kbit/s, 32, 44.1 or 48 kHz, mono or joint stereo
+## (mid/side chosen per frame). The polyphase filterbank and the MDCT are the
+## standard's, with long, start, short and stop blocks switched on attacks; a
+## masking model (spreading in Bark, tonality, the threshold of hearing,
+## pre-echo control) sets the allowed noise per scalefactor band; the
+## quantizer's outer loop amplifies bands whose noise passes it while the
+## inner loop fits the bits, and a bit reservoir gives hard granules more.
+## Analysis, masking and quantization run on every core; only the bit
+## budgets and the frame layout are sequential, so the bytes do not depend
+## on the number of cores.
+use std.audio
+
+## The sample rates of MPEG-1, in the order of the header's field.
+RATES := [44100, 48000, 32000]
+
+## The bit rates of Layer III in kbit/s, in the order of the header's field.
+KBPS := [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+
+## Long scalefactor band edges (ISO/IEC 11172-3 Table 3-B.8), 23 a rate in
+## the order of RATES, flat: reading one edge copies no list.
+SFL := hex_ints(
+    "00000400800c01001401801e02402c03403e04a05a06e0860a20c40ee1201561a224000000400800c01001401801e02402a03203c04805806a08009c0be0e611414a18024000000400800c01001401801e02402c03604205206607e09c0c20f012816c1c0226240",
+    3,
+    0,
+)
+
+## Short scalefactor band edges in lines of one window, 14 a rate.
+SFS := hex_ints(
+    "00000400800c01001601e02803404205406a0880c000000400800c01001601c02603204005006407e0c000000400800c01001601e02a03a04e06808a0b40c0",
+    3,
+    0,
+)
+
+fn el(ri int, b int) int
+    SFL[ri * 23 + b]
+
+fn es(ri int, s int) int
+    SFS[ri * 14 + s]
+
+## The long band edges of rate `ri` as a list.
+fn sfb_l(ri int) List[int]
+    [el(ri, b) for b in 0..23]
+
+## The short band edges of rate `ri` as a list.
+fn sfb_s(ri int) List[int]
+    [es(ri, s) for s in 0..14]
+
+## (slen1, slen2) of each scalefac_compress value.
+SLEN1 := [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+SLEN2 := [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3]
+
+## The aliasing butterfly coefficients c[i] of the standard.
+ALIAS_C := [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037]
+
+PI := 3.141592653589793
+
+## dB the masked threshold is lowered beyond the textbook offsets.
+OFFSET_EXTRA := 6.0
+
+## The largest quantized value: 15 plus 13 linbits.
+MAX_IX := 8206
+
+## The analysis window C (D / 32, in the order of the standard).
+fn analysis_window() List[float]
+    [v.to_float() / 2097152.0 for v in WINDOW_D]
+
+CWIN := analysis_window()
+
+## The analysis matrix M[i][k] = cos((2i + 1)(k - 16) pi / 64), 32 rows of 64.
+fn analysis_matrix() List[float]
+    mut m := List[float]()
+    for i in 0..32
+        for k in 0..64
+            m.push((((2 * i + 1) * (k - 16)).to_float() * PI / 64.0).cos())
+    m
+
+MATRIX := analysis_matrix()
+
+## The MDCT of 36 points as 18 rows of 36 cosines, scaled by 1/9 so the
+## standard's inverse gives the input back.
+fn cos_long() List[float]
+    mut m := List[float]()
+    for k in 0..18
+        for n in 0..36
+            m.push((PI / 72.0 * (2 * n + 19).to_float() * (2 * k + 1).to_float()).cos() / 9.0)
+    m
+
+## The MDCT of 12 points as 6 rows of 12 cosines, scaled by 1/3.
+fn cos_short() List[float]
+    mut m := List[float]()
+    for k in 0..6
+        for n in 0..12
+            m.push((PI / 24.0 * (2 * n + 7).to_float() * (2 * k + 1).to_float()).cos() / 3.0)
+    m
+
+COS_L := cos_long()
+COS_S := cos_short()
+
+## The 36-point windows of block types 0 (normal), 1 (start) and 3 (stop).
+fn long_window(kind int) List[float]
+    mut w := List[float]()
+    for i in 0..36
+        sine := (PI / 36.0 * (i.to_float() + 0.5)).sin()
+        v := if kind == 1
+            if i < 18
+                sine
+            elif i < 24
+                1.0
+            elif i < 30
+                (PI / 12.0 * ((i - 18).to_float() + 0.5)).sin()
+            else
+                0.0
+        elif kind == 3
+            if i < 6
+                0.0
+            elif i < 12
+                (PI / 12.0 * ((i - 6).to_float() + 0.5)).sin()
+            elif i < 18
+                1.0
+            else
+                sine
+        else
+            sine
+        w.push(v)
+    w
+
+WIN_N := long_window(0)
+WIN_START := long_window(1)
+WIN_STOP := long_window(3)
+WIN_SHORT := [(PI / 12.0 * (i.to_float() + 0.5)).sin() for i in 0..12]
+
+## 2^(k/16) for k = -1600..1599, so a step 2^(-3q/16) or 2^(q/4) = 2^(4q/16) is
+## a lookup.
+POW2_16 := [2.0.pow((k - 1600).to_float() / 16.0) for k in 0..3200]
+
+## |i|^(4/3) for every quantized value.
+POW43 := [i.to_float().pow(4.0 / 3.0) for i in 0..MAX_IX + 1]
+
+## Writes bits most significant first.
+struct BitW
+    out List[u8]
+    acc int
+    n int
+
+fn bitw() BitW
+    BitW(out: List[u8](), acc: 0, n: 0)
+
+## Appends the low `k` bits of `v` (0 <= k <= 32).
+fn BitW.put(mut self, v int, k int)
+    if k == 0
+        return
+    self.acc = self.acc.shl(k).bit_or(v.bit_and(1.shl(k) - 1))
+    self.n += k
+    while self.n >= 8
+        self.n -= 8
+        self.out.push(self.acc.shr(self.n).bit_and(255).to_u8())
+    self.acc = self.acc.bit_and(1.shl(self.n) - 1)
+
+## The number of bits written.
+fn BitW.bits(self) int
+    self.out.len() * 8 + self.n
+
+## Appends the first `nbits` bits of `data`.
+fn BitW.append(mut self, data List[u8], nbits int)
+    full := nbits / 8
+    if self.n == 0
+        for i in 0..full
+            self.out.push(data[i])
+    else
+        for i in 0..full
+            self.put(data[i].to_int(), 8)
+    rest := nbits % 8
+    if rest > 0
+        self.put(data[full].to_int().shr(8 - rest), rest)
+
+## Zero bits up to the next byte.
+fn BitW.align(mut self)
+    if self.n > 0
+        self.put(0, 8 - self.n)
+
+## The subband samples of `x` for slots `from..to` of 32: slot t is the
+## filterbank output after input samples 0..32t+31 (std.audio.29).
+fn analysis(x List[float], from int, to int) List[float]
+    slots := [slot(x, t) par for t in from..to]
+    mut out := List[float]()
+    for s in slots
+        for v in s
+            out.push(v)
+    out
+
+## One slot of the polyphase analysis filterbank.
+fn slot(x List[float], t int) List[float]
+    n := x.len()
+    newest := 32 * t + 31
+    mut y := [0.0 for _ in 0..64]
+    for k in 0..64
+        mut acc := 0.0
+        for j in 0..8
+            at := newest - k - 64 * j
+            if at >= 0 and at < n
+                acc += CWIN[k + 64 * j] * x[at]
+        y[k] = acc
+    y.dot_rows(MATRIX, 64, 32)
+
+## A granule ready to quantize: the spectrum in bitstream order, its block
+## type, the allowed noise of each band and the perceptual entropy.
+struct Gran
+    xr List[float]
+    block int
+    xmin List[float]
+    energy List[float]
+    pe float
+
+## The 576 MDCT lines of granule `g` of one channel's subband samples `sb`,
+## Subband `band` of slot `t`, or 0 outside the slots.
+fn sb_at(sb List[float], t int, band int, nslots int) float
+    if t >= 0 and t < nslots then sb[t * 32 + band] else 0.0
+
+## block type `block`, in bitstream order (std.audio.29).
+fn mdct(sb List[float], g int, block int, ri int, cutoff float) List[float]
+    nslots := sb.len() / 32
+    mut xr := [0.0 for _ in 0..576]
+    mut shorts := [0.0 for _ in 0..576]
+    win := if block == 1 then WIN_START elif block == 3 then WIN_STOP else WIN_N
+    base := 18 * (g - 1)
+    for band in 0..32
+        ## odd subbands of odd samples are negated (frequency inversion)
+        z := [
+            sb_at(sb, base + n, band, nslots) * (if band % 2 == 1 and n % 2 == 1 then -1.0 else 1.0)
+            for n in 0..36
+        ]
+        if block == 2
+            for w in 0..3
+                zw := [WIN_SHORT[i] * z[6 + 6 * w + i] for i in 0..12]
+                co := zw.dot_rows(COS_S, 12, 6)
+                for k in 0..6
+                    shorts[w * 192 + band * 6 + k] = co[k]
+        else
+            zw := [win[i] * z[i] for i in 0..36]
+            co := zw.dot_rows(COS_L, 36, 18)
+            for k in 0..18
+                xr[band * 18 + k] = co[k]
+    hz := RATES[ri].to_float() / 2.0
+    if block == 2
+        for w in 0..3
+            for f in 0..192
+                shorts[w * 192 + f] *= lowpass((f.to_float() + 0.5) * hz / 192.0, cutoff)
+        ## bitstream order: band by band, window by window
+        edges := sfb_s(ri)
+        mut j := 0
+        for s in 0..13
+            for w in 0..3
+                for f in edges[s]..edges[s + 1]
+                    xr[j] = shorts[w * 192 + f]
+                    j += 1
+        return xr
+    ## the aliasing butterflies between neighbouring subbands
+    for band in 1..32
+        for i in 0..8
+            c := ALIAS_C[i]
+            cs := 1.0 / (1.0 + c * c).sqrt()
+            ca := c * cs
+            a := xr[band * 18 - 1 - i]
+            b := xr[band * 18 + i]
+            xr[band * 18 - 1 - i] = a * cs + b * ca
+            xr[band * 18 + i] = b * cs - a * ca
+    for i in 0..576
+        xr[i] *= lowpass((i.to_float() + 0.5) * hz / 576.0, cutoff)
+    xr
+
+## The gain of the lowpass at `f` Hz: 1 below `cutoff`, 0 from 530 Hz above,
+## a cosine between.
+fn lowpass(f float, cutoff float) float
+    if f <= cutoff
+        return 1.0
+    if f >= cutoff + 530.0
+        return 0.0
+    0.5 + 0.5 * (PI * (f - cutoff) / 530.0).cos()
+
+## The lowpass for a bit rate: what the ear loses least for the bits saved,
+## by kbit/s per stereo pair (a mono stream counts double).
+fn cutoff_for(kbps int, nch int) float
+    k := if nch == 1 then kbps * 2 else kbps
+    rates := [64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+    hz := [11000.0, 13500.0, 15000.0, 15600.0, 16500.0, 17250.0, 18650.0, 19300.0, 19400.0, 20100.0]
+    if k <= rates[0]
+        return hz[0]
+    for i in 1..rates.len()
+        if k <= rates[i]
+            t := (k - rates[i - 1]).to_float() / (rates[i] - rates[i - 1]).to_float()
+            return hz[i - 1] + (hz[i] - hz[i - 1]) * t
+    20500.0
+
+## Whether each granule of `x` starts a sound sharply enough to need short
+## blocks: the energy of the high-passed signal in a 96-sample piece against
+## the loudest of the pieces before it.
+fn attacks(x List[float], ngr int) List[bool]
+    n := x.len()
+    mut pieces := List[float]()
+    count := ngr * 6 + 6
+    for p in 0..count
+        start := p * 96 - 224
+        mut e := 0.0
+        for i in start..start + 96
+            if i >= 1 and i < n
+                d := x[i] - x[i - 1]
+                e += d * d
+        pieces.push(e)
+    mut out := List[bool]()
+    for g in 0..ngr
+        mut hit := false
+        for k in 0..6
+            p := g * 6 + k
+            mut before := 0.0
+            for q in (if p >= 8 then p - 8 else 0)..p
+                if pieces[q] > before
+                    before = pieces[q]
+            if pieces[p] > 0.0005 and pieces[p] > 12.0 * before
+                hit = true
+        out.push(hit)
+    out
+
+## Block types from attack flags: short on an attack, start before it, stop
+## after it, short when a granule would have to be both.
+fn block_types(hit List[bool]) List[int]
+    n := hit.len()
+    mut out := List[int]()
+    for g in 0..n
+        prev := g > 0 and hit[g - 1]
+        next := g + 1 < n and hit[g + 1]
+        out.push(if hit[g] or (prev and next) then 2 elif next then 1 elif prev then 3 else 0)
+    out
+
+## The Bark of `f` Hz.
+fn bark(f float) float
+    13.0 * (0.00076 * f).atan() + 3.5 * ((f / 7500.0) * (f / 7500.0)).atan()
+
+## The threshold in quiet at `f` Hz, in dB SPL (Terhardt).
+fn ath_db(f float) float
+    k := (if f < 20.0 then 20.0 else f) / 1000.0
+    k.pow(-0.8) * 3.64 - 6.5 * (-0.6 * (k - 3.3) * (k - 3.3)).exp() + 0.001 * k.pow(4.0)
+
+## The energy of one MDCT line of a full-scale sine (measured), which is
+## taken as 96 dB SPL.
+FULL_SCALE := 1.0
+
+## Band edges in lines for long blocks (22 bands) or one short window (13).
+fn edges_of(short bool, ri int) List[int]
+    if short then sfb_s(ri) else sfb_l(ri)
+
+## The spreading of masking from band j to band b, linear, as a matrix.
+fn spread_matrix(short bool, ri int) List[float]
+    e := edges_of(short, ri)
+    nb := e.len() - 1
+    hz := RATES[ri].to_float() / 2.0 / (if short then 192.0 else 576.0)
+    mut z := List[float]()
+    for b in 0..nb
+        z.push(bark((e[b] + e[b + 1]).to_float() / 2.0 * hz))
+    mut m := List[float]()
+    for j in 0..nb
+        for b in 0..nb
+            dz := z[b] - z[j]
+            x := dz + 0.474
+            db := 15.81 + 7.5 * x - 17.5 * (1.0 + x * x).sqrt()
+            m.push(if db < -60.0 then 0.0 else 10.0.pow(db / 10.0))
+    m
+
+## The threshold in quiet of each band, as energy.
+fn ath_bands(short bool, ri int) List[float]
+    e := edges_of(short, ri)
+    hz := RATES[ri].to_float() / 2.0 / (if short then 192.0 else 576.0)
+    mut out := List[float]()
+    for b in 0..e.len() - 1
+        mut low := 1000.0
+        for i in e[b]..e[b + 1]
+            a := ath_db((i.to_float() + 0.5) * hz)
+            if a < low
+                low = a
+        out.push(FULL_SCALE * 10.0.pow((low - 96.0) / 10.0) * (e[b + 1] - e[b]).to_float())
+    out
+
+## The Bark of the centre of each band.
+fn bark_bands(short bool, ri int) List[float]
+    e := edges_of(short, ri)
+    hz := RATES[ri].to_float() / 2.0 / (if short then 192.0 else 576.0)
+    [bark((e[b] + e[b + 1]).to_float() / 2.0 * hz) for b in 0..e.len() - 1]
+
+## Tables of the masking model for one rate.
+struct Psy
+    spread_l List[float]
+    spread_s List[float]
+    ath_l List[float]
+    ath_s List[float]
+    bark_l List[float]
+    bark_s List[float]
+
+fn psy_tables(ri int) Psy
+    Psy(
+        spread_l: spread_matrix(false, ri),
+        spread_s: spread_matrix(true, ri),
+        ath_l: ath_bands(false, ri),
+        ath_s: ath_bands(true, ri),
+        bark_l: bark_bands(false, ri),
+        bark_s: bark_bands(true, ri),
+    )
+
+## The masked threshold of bands with energies `e` and flatness `flat`
+## (0 tonal .. 1 noisy).
+fn mask(
+    e List[float],
+    flat List[float],
+    spread List[float],
+    z List[float],
+    ath List[float],
+) List[float]
+    nb := e.len()
+    mut weighted := List[float]()
+    for j in 0..nb
+        tonal := 1.0 - flat[j]
+        low := if z[j] < 10.0 then (10.0 - z[j]) * 1.0 else 0.0
+        off := tonal * (14.5 + z[j]) + (1.0 - tonal) * 5.5 + OFFSET_EXTRA + low
+        weighted.push(e[j] * 10.0.pow(0.0 - off / 10.0))
+    mut out := List[float]()
+    for b in 0..nb
+        mut t := 0.0
+        for j in 0..nb
+            t += weighted[j] * spread[j * nb + b]
+        out.push(if t > ath[b] then t else ath[b])
+    out
+
+## Energy and flatness of the lines `xr[a..b]`: flatness is (sum |x|)^2 /
+## (n sum x^2) mapped to 0 (one line holds it all, tonal) .. 1 (all lines
+## equal, noisy), which needs no logarithms.
+fn band_stats(xr List[float], a int, b int)(float, float)
+    mut sum := 0.0
+    mut mag := 0.0
+    for i in a..b
+        x := xr[i]
+        sum += x * x
+        mag += x.abs()
+    n := (b - a).to_float()
+    if sum <= 0.0 or n <= 1.0
+        return (sum, 1.0)
+    r := mag * mag / (n * sum)
+    f := (r - 1.0 / n) / (0.6366 - 1.0 / n)
+    (sum, if f < 0.0 then 0.0 elif f > 1.0 then 1.0 else f)
+
+## The tonal energy at each line of a long-block spectrum: a line is a tone
+## when its pseudo power (the line and the slope through it, standing in for
+## the missing sine part) is a local peak 7 dB above the lines two and three
+## away; the tone holds the peak and its two neighbours.
+fn tonal_lines(xr List[float]) List[float]
+    mut p := [0.0 for _ in 0..576]
+    for k in 1..575
+        d := xr[k + 1] - xr[k - 1]
+        p[k] = xr[k] * xr[k] + 0.5 * d * d
+    mut t := [0.0 for _ in 0..576]
+    for k in 3..573
+        v := p[k]
+        if v > p[k - 1]
+            and v >= p[k + 1]
+            and v > 5.0 * p[k - 2]
+            and v > 5.0 * p[k + 2]
+            and v > 5.0 * p[k - 3]
+            and v > 5.0 * p[k + 3]
+            t[k - 1] += xr[k - 1] * xr[k - 1]
+            t[k] += xr[k] * xr[k]
+            t[k + 1] += xr[k + 1] * xr[k + 1]
+    t
+
+## The allowed noise and energy of each band of the spectrum `xr`.
+fn psy(xr List[float], block int, ri int, tab Psy) Gran
+    if block == 2
+        e := sfb_s(ri)
+        mut xmin := [0.0 for _ in 0..39]
+        mut energy := [0.0 for _ in 0..39]
+        for w in 0..3
+            mut es := List[float]()
+            mut fs := List[float]()
+            for s in 0..13
+                width := e[s + 1] - e[s]
+                start := 3 * e[s] + w * width
+                en, fl := band_stats(xr, start, start + width)
+                es.push(en)
+                fs.push(fl)
+            th := mask(es, fs, tab.spread_s, tab.bark_s, tab.ath_s)
+            for s in 0..13
+                xmin[s * 3 + w] = th[s]
+                energy[s * 3 + w] = es[s]
+        return Gran(
+            xr: xr,
+            block: block,
+            xmin: xmin,
+            energy: energy,
+            pe: pe_of(energy, xmin, true, ri),
+        )
+    e := sfb_l(ri)
+    tl := tonal_lines(xr)
+    mut es := List[float]()
+    mut fs := List[float]()
+    for b in 0..22
+        mut en := 0.0
+        mut ton := 0.0
+        for i in e[b]..e[b + 1]
+            en += xr[i] * xr[i]
+            ton += tl[i]
+        fs.push(if en <= 0.0 then 1.0 else 1.0 - (ton / en).min(1.0))
+        es.push(en)
+    th := mask(es, fs, tab.spread_l, tab.bark_l, tab.ath_l)
+    Gran(xr: xr, block: block, xmin: th, energy: es, pe: pe_of(es, th, false, ri))
+
+## The perceptual entropy: about the bits needed to code every band above
+## its allowed noise.
+fn pe_of(energy List[float], xmin List[float], short bool, ri int) float
+    mut pe := 0.0
+    for b in 0..energy.len()
+        width := if short then es(ri, b / 3 + 1) - es(ri, b / 3) else el(ri, b + 1) - el(ri, b)
+        if energy[b] > xmin[b]
+            pe += width.to_float() * 0.5 * (energy[b] / xmin[b]).log2()
+    pe
+
+## A granule coded for one channel.
+struct Coded
+    data List[u8]
+    nbits int
+    part23 int
+    big_values int
+    gain int
+    sfc int
+    block int
+    tables List[int]
+    r0 int
+    r1 int
+    c1table int
+
+## Where the big values end and where the count1 quadruples end.
+fn layout(ix List[int])(int, int)
+    mut i := 576
+    while i > 1 and ix[i - 1] == 0 and ix[i - 2] == 0
+        i -= 2
+    c1 := i
+    while i > 3 and ix[i - 1] <= 1 and ix[i - 2] <= 1 and ix[i - 3] <= 1 and ix[i - 4] <= 1
+        i -= 4
+    (i, c1)
+
+## The tables that can code values up to `mx`, cheapest first by size,
+## packed six bits each (no list to allocate on the hot path).
+fn candidates(mx int) int
+    if mx <= 1
+        return 1
+    if mx <= 2
+        return 2 + 3 * 64
+    if mx <= 3
+        return 5 + 6 * 64
+    if mx <= 5
+        return 7 + 8 * 64 + 9 * 4096
+    if mx <= 7
+        return 10 + 11 * 64 + 12 * 4096
+    if mx <= 15
+        return 13 + 15 * 64
+    mut c := 0
+    for t in 16..24
+        if 15 + 1.shl(LINBITS[t]) - 1 >= mx
+            c = t
+            break
+    for t in 24..32
+        if 15 + 1.shl(LINBITS[t]) - 1 >= mx
+            return c + t * 64
+    c
+
+## The cheapest table for `ix[a..b]` and its bits.
+fn pick_table(ix List[int], a int, b int)(int, int)
+    z := sums(ix, a, b)
+    if z.mx == 0
+        return (0, 0)
+    mut cands := candidates(z.mx)
+    mut best := -1
+    mut bits := 0
+    while cands > 0
+        t := cands % 64
+        cands = cands / 64
+        c := field(z.p0, z.p1, z.p2, base_index(t)) + z.esc * LINBITS[t]
+        if best < 0 or c < bits
+            best = t
+            bits = c
+    (best, bits)
+
+## The bits of the count1 quadruples `ix[a..b]`: table A or B, and its bits.
+fn count1_bits(ix List[int], a int, b int)(int, int)
+    mut ta := 0
+    mut signs := 0
+    off := HOFF[32]
+    mut i := a
+    while i < b
+        v := ix[i] * 8 + ix[i + 1] * 4 + ix[i + 2] * 2 + ix[i + 3]
+        ta += HUFF[off + v] % 32
+        signs += ix[i] + ix[i + 1] + ix[i + 2] + ix[i + 3]
+        i += 4
+    tb := b - a
+    if ta <= tb then (0, ta + signs) else (1, tb + signs)
+
+## A region split and table choice for the big values of a granule.
+struct Huff
+    bits int
+    big_values int
+    c1end int
+    tables List[int]
+    r0 int
+    r1 int
+    c1table int
+
+## The Huffman coding of `ix` for block type `block`: the long-block region
+## split by proportion, or (`exact`) the best of every split.
+fn huff(ix List[int], block int, ri int, exact bool) Huff
+    bv, c1 := layout(ix)
+    c1t, c1bits := count1_bits(ix, bv, c1)
+    if block != 0
+        ## window switching: region 0 is the first 36 lines, region 1 the rest
+        e0 := if bv < 36 then bv else 36
+        t0, b0 := pick_table(ix, 0, e0)
+        t1, b1 := pick_table(ix, e0, bv)
+        return Huff(
+            bits: b0 + b1 + c1bits,
+            big_values: bv / 2,
+            c1end: c1,
+            tables: [t0, t1, 0],
+            r0: 7,
+            r1: 0,
+            c1table: c1t,
+        )
+    mut nsfb := 0
+    while nsfb < 22 and el(ri, nsfb) < bv
+        nsfb += 1
+    if exact and nsfb > 2
+        return best_split(ix, bv, c1, c1t, c1bits, nsfb, ri)
+    mut a := (nsfb.to_float() * 0.31 + 0.5).to_int()
+    if a < 1
+        a = 1
+    if a > 16
+        a = 16
+    mut b := (nsfb.to_float() * 0.68 + 0.5).to_int()
+    if b <= a
+        b = a + 1
+    if b - a > 8
+        b = a + 8
+    if b > 22
+        b = 22
+    e1 := if el(ri, a) < bv then el(ri, a) else bv
+    e2 := if el(ri, b) < bv then el(ri, b) else bv
+    t0, b0 := pick_table(ix, 0, e1)
+    t1, b1 := pick_table(ix, e1, e2)
+    t2, b2 := pick_table(ix, e2, bv)
+    Huff(
+        bits: b0 + b1 + b2 + c1bits,
+        big_values: bv / 2,
+        c1end: c1,
+        tables: [t0, t1, t2],
+        r0: a - 1,
+        r1: b - a - 1,
+        c1table: c1t,
+    )
+
+## The bits of the proportional-split coding of `ix` (as `huff` without
+## `exact`), or 1000000 when it has more than 288 big value pairs.
+fn huff_fast(ix List[int], block int, ri int) int
+    bv, c1 := layout(ix)
+    if bv / 2 > 288
+        return 1000000
+    _c1t, c1bits := count1_bits(ix, bv, c1)
+    if block != 0
+        e0 := if bv < 36 then bv else 36
+        _t0, b0 := pick_table(ix, 0, e0)
+        _t1, b1 := pick_table(ix, e0, bv)
+        return b0 + b1 + c1bits
+    mut nsfb := 0
+    while nsfb < 22 and el(ri, nsfb) < bv
+        nsfb += 1
+    mut a := (nsfb.to_float() * 0.31 + 0.5).to_int()
+    if a < 1
+        a = 1
+    if a > 16
+        a = 16
+    mut b := (nsfb.to_float() * 0.68 + 0.5).to_int()
+    if b <= a
+        b = a + 1
+    if b - a > 8
+        b = a + 8
+    if b > 22
+        b = 22
+    e1 := if el(ri, a) < bv then el(ri, a) else bv
+    e2 := if el(ri, b) < bv then el(ri, b) else bv
+    _t0, b0 := pick_table(ix, 0, e1)
+    _t1, b1 := pick_table(ix, e1, e2)
+    _t2, b2 := pick_table(ix, e2, bv)
+    b0 + b1 + b2 + c1bits
+
+## The base code tables (16 and 24 stand for their linbits families).
+BASE := [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 24]
+
+## The code length plus sign bits of every pair (x, y), each 0..15, under
+## the base tables `part * 5 .. part * 5 + 5`, twelve bits a table: summing
+## one int per pair sums five tables at once (a band of 79 pairs stays under
+## 4096 a field).
+fn pack_table(part int) List[int]
+    mut out := List[int]()
+    for x in 0..16
+        for y in 0..16
+            mut v := 0
+            for j in 0..5
+                t := BASE[part * 5 + j]
+                size := SIZES[t]
+                if x < size and y < size
+                    len := HUFF[HOFF[t] + x * size + y] % 32
+                        + (if x > 0 then 1 else 0)
+                        + (if y > 0 then 1 else 0)
+                    v += len.shl(12 * j)
+            out.push(v)
+    out
+
+PK0 := pack_table(0)
+PK1 := pack_table(1)
+PK2 := pack_table(2)
+
+## Sums over the pairs of `ix[a..b]`: the three packed table costs, the
+## largest value and the count of escapes (values of 15 or more).
+struct Sums
+    p0 int
+    p1 int
+    p2 int
+    mx int
+    esc int
+
+fn sums(ix List[int], a int, b int) Sums
+    mut p0 := 0
+    mut p1 := 0
+    mut p2 := 0
+    mut mx := 0
+    mut esc := 0
+    mut i := a
+    while i < b
+        x := ix[i]
+        y := ix[i + 1]
+        mut xx := x
+        mut yy := y
+        if x >= 15
+            esc += 1
+            xx = 15
+        if y >= 15
+            esc += 1
+            yy = 15
+        if x > mx
+            mx = x
+        if y > mx
+            mx = y
+        k := xx * 16 + yy
+        p0 += PK0[k]
+        p1 += PK1[k]
+        p2 += PK2[k]
+        i += 2
+    Sums(p0: p0, p1: p1, p2: p2, mx: mx, esc: esc)
+
+## The bits under base table index `k` (linbits not counted) from packed sums.
+fn field(p0 int, p1 int, p2 int, k int) int
+    p := if k < 5 then p0 elif k < 10 then p1 else p2
+    p.shr(12 * (k % 5)) % 4096
+
+## The region split with the fewest bits: the bits of every base table over
+## each band are summed once, so every split costs a few additions.
+fn best_split(ix List[int], bv int, c1 int, c1t int, c1bits int, nsfb int, ri int) Huff
+    ## per band: its largest value, its escapes (values of 15 or more), and the
+    ## bits under each base table (linbits not counted)
+    nbase := BASE.len()
+    mut maxes := List[int]()
+    mut escapes := List[int]()
+    mut cost := List[int]()
+    for s in 0..nsfb
+        a := el(ri, s)
+        b := if el(ri, s + 1) < bv then el(ri, s + 1) else bv
+        z := sums(ix, a, b)
+        maxes.push(z.mx)
+        escapes.push(z.esc)
+        for k in 0..nbase
+            cost.push(field(z.p0, z.p1, z.p2, k))
+    mut best := Huff(
+        bits: -1,
+        big_values: bv / 2,
+        c1end: c1,
+        tables: [0, 0, 0],
+        r0: 0,
+        r1: 0,
+        c1table: c1t,
+    )
+    top0 := if nsfb - 1 < 16 then nsfb - 1 else 16
+    for a in 1..top0 + 1
+        ta, ba := best_table(cost, maxes, escapes, 0, a, nbase)
+        for b in a + 1..(if a + 8 < nsfb then a + 8 else nsfb) + 1
+            tb, bb := best_table(cost, maxes, escapes, a, b, nbase)
+            tc, bc := best_table(cost, maxes, escapes, b, nsfb, nbase)
+            total := ba + bb + bc + c1bits
+            if best.bits < 0 or total < best.bits
+                best = Huff(
+                    bits: total,
+                    big_values: bv / 2,
+                    c1end: c1,
+                    tables: [ta, tb, tc],
+                    r0: a - 1,
+                    r1: b - a - 1,
+                    c1table: c1t,
+                )
+    best
+
+## The position of table `t`'s codes in BASE.
+fn base_index(t int) int
+    if t >= 24
+        return 14
+    if t >= 16
+        return 13
+    for k in 0..13
+        if BASE[k] == t
+            return k
+    0
+
+## The best table for bands `s0..s1` from the per-band costs.
+fn best_table(
+    cost List[int],
+    maxes List[int],
+    escapes List[int],
+    s0 int,
+    s1 int,
+    nbase int,
+)(int, int)
+    mut mx := 0
+    mut esc := 0
+    for s in s0..s1
+        if maxes[s] > mx
+            mx = maxes[s]
+        esc += escapes[s]
+    if mx == 0
+        return (0, 0)
+    mut best := -1
+    mut bits := 0
+    mut cands := candidates(mx)
+    while cands > 0
+        t := cands % 64
+        cands = cands / 64
+        k := base_index(t)
+        mut sum := 0
+        for s in s0..s1
+            sum += cost[s * nbase + k]
+        sum += esc * LINBITS[t]
+        if best < 0 or sum < bits
+            best = t
+            bits = sum
+    (best, bits)
+
+## The scalefactor band of each of the 576 lines (long: 0..21; short: band * 3 + window).
+fn line_bands(short bool, ri int) List[int]
+    mut out := List[int]()
+    if short
+        e := sfb_s(ri)
+        for s in 0..13
+            for w in 0..3
+                for _ in e[s]..e[s + 1]
+                    out.push(s * 3 + w)
+    else
+        e := sfb_l(ri)
+        for b in 0..22
+            for _ in e[b]..e[b + 1]
+                out.push(b)
+    out
+
+## line_bands for the three rates, long then short, flat (576 a kind):
+## reading one copies no list.
+BANDSF := all_line_bands()
+
+fn all_line_bands() List[int]
+    mut out := List[int]()
+    for short in [false, true]
+        for ri in 0..3
+            out = out.concat(line_bands(short, ri))
+    out
+
+## The quantization step exponent q of each band: the line is |ix|^(4/3) * 2^(q/4).
+fn steps(gain int, sf List[int], short bool) List[int]
+    if short
+        return [gain - 210 - 2 * sf[b] for b in 0..39]
+    [gain - 210 - 2 * sf[b] for b in 0..22]
+
+## `xr34` quantized with per-band exponents `q` into `out`; false when a
+## value is too large.
+fn quant_into(xr34 List[float], bo int, q List[int], mut out List[int]) bool
+    kind := bo / 576
+    ri := kind % 3
+    if kind >= 3
+        for sb in 0..13
+            width := es(ri, sb + 1) - es(ri, sb)
+            for w in 0..3
+                if not quant_run(
+                    xr34,
+                    3 * es(ri, sb) + w * width,
+                    width,
+                    POW2_16[1600 - 3 * q[sb * 3 + w]],
+                    mut out,
+                )
+                    return false
+        return true
+    for b in 0..22
+        a := el(ri, b)
+        if not quant_run(xr34, a, el(ri, b + 1) - a, POW2_16[1600 - 3 * q[b]], mut out)
+            return false
+    true
+
+## The first line and width of band `b` (short: band * 3 + window).
+fn band_run(short bool, ri int, b int)(int, int)
+    if short
+        sb := b / 3
+        width := es(ri, sb + 1) - es(ri, sb)
+        return (3 * es(ri, sb) + (b % 3) * width, width)
+    (el(ri, b), el(ri, b + 1) - el(ri, b))
+
+## Lines `a..a + n` of `xr34` times `scale`, rounded as LAME does, into `out`.
+fn quant_run(xr34 List[float], a int, n int, scale float, mut out List[int]) bool
+    for i in a..a + n
+        v := xr34[i] * scale + 0.4054
+        if v > 8206.0
+            return false
+        out[i] = v.to_int()
+    true
+
+## `xr34` quantized with per-band exponents `q`; none when a value is too large.
+fn quant(xr34 List[float], bo int, q List[int]) List[int]?
+    mut out := [0 for _ in 0..576]
+    if quant_into(xr34, bo, q, mut out) then out else none
+
+## The bits of the scalefactors `sf` and their scalefac_compress.
+fn part2(sf List[int], short bool)(int, int)
+    mut m1 := 0
+    mut m2 := 0
+    if short
+        for b in 0..36
+            if b < 18
+                m1 = m1.max(sf[b])
+            else
+                m2 = m2.max(sf[b])
+    else
+        for b in 0..21
+            if b < 11
+                m1 = m1.max(sf[b])
+            else
+                m2 = m2.max(sf[b])
+    mut best := -1
+    mut bits := 0
+    for c in 0..16
+        if 1.shl(SLEN1[c]) > m1 and 1.shl(SLEN2[c]) > m2
+            n := if short then 18 * SLEN1[c] + 18 * SLEN2[c] else 11 * SLEN1[c] + 10 * SLEN2[c]
+            if best < 0 or n < bits
+                best = c
+                bits = n
+    (bits, best)
+
+## The coding of `xr34` at global gain `g`, when it fits `avail` bits.
+fn try_gain(
+    xr34 List[float],
+    bo int,
+    sf List[int],
+    short bool,
+    block int,
+    ri int,
+    avail int,
+    g int,
+    mut buf List[int],
+) bool
+    if not quant_into(xr34, bo, steps(g, sf, short), mut buf)
+        return false
+    huff_fast(buf, block, ri) <= avail
+
+## The smallest global gain whose coding fits `avail` bits, or -1: a binary
+## search, or from `start` a walk of single steps (the outer loop moves the
+## gain only a little between passes). `buf` is scratch.
+fn fit(
+    xr34 List[float],
+    bo int,
+    sf List[int],
+    short bool,
+    block int,
+    ri int,
+    avail int,
+    start int,
+    mut buf List[int],
+) int
+    if start > 0
+        if try_gain(xr34, bo, sf, short, block, ri, avail, start, mut buf)
+            mut g := start
+            while g > 0 and try_gain(xr34, bo, sf, short, block, ri, avail, g - 1, mut buf)
+                g -= 1
+            return g
+        mut g := start + 1
+        while g <= 255
+            if try_gain(xr34, bo, sf, short, block, ri, avail, g, mut buf)
+                return g
+            g += 1
+        return -1
+    mut lo := 0
+    mut hi := 255
+    mut best_g := -1
+    while lo <= hi
+        g := (lo + hi) / 2
+        if try_gain(xr34, bo, sf, short, block, ri, avail, g, mut buf)
+            best_g = g
+            hi = g - 1
+        else
+            lo = g + 1
+    best_g
+
+## Quantizes and codes one granule of one channel in at most `budget` bits
+## (std.audio.29).
+fn code_granule(gr Gran, budget int, ri int) Coded
+    short := gr.block == 2
+    bo := ((if short then 3 else 0) + ri) * 576
+    xr := gr.xr
+    xmin := gr.xmin
+    xr34 := [(x.abs() * x.abs().sqrt()).sqrt() for x in xr]
+    nb := if short then 39 else 22
+    mut sf := [0 for _ in 0..nb]
+    mut best_sf := sf
+    mut best_score := -1.0
+    mut best_gain := 255
+    mut gain_hint := 0
+    mut ix := [0 for _ in 0..576]
+    for _ in 0..24
+        p2, sfc := part2(sf, short)
+        if sfc < 0
+            break
+        g := fit(xr34, bo, sf, short, gr.block, ri, budget - p2, gain_hint, mut ix)
+        if g < 0
+            break
+        gain_hint = g
+        q := steps(g, sf, short)
+        quant_into(xr34, bo, q, mut ix)
+        ## noise against the allowed noise, band by band
+        mut noise := [0.0 for _ in 0..nb]
+        for b in 0..nb
+            a, w := band_run(short, ri, b)
+            step := POW2_16[1600 + 4 * q[b]]
+            mut acc := 0.0
+            for i in a..a + w
+                d := xr[i].abs() - POW43[ix[i]] * step
+                acc += d * d
+            noise[b] = acc
+        ## over the allowed noise: the count and how far; all under it: the
+        ## worst band, which the loop keeps lowering while bits allow
+        mut over := 0
+        mut sum_over := 0.0
+        mut worst := 0.0
+        mut ratios := [0.0 for _ in 0..nb]
+        for b in 0..nb
+            if has_scalefactor(b, short)
+                ratio := noise[b] / (xmin[b] + 0.0000000001)
+                ratios[b] = ratio
+                if ratio > worst
+                    worst = ratio
+                if ratio > 1.0
+                    over += 1
+                    sum_over += ratio.log10()
+        score := if over > 0 then 10.0 + sum_over else worst
+        if best_score < 0.0 or score < best_score
+            best_score = score
+            best_sf = sf
+            best_gain = g
+        ## amplify the bands over their allowed noise, or with none over, the
+        ## bands within 3 dB of the worst
+        bar := if over > 0 then 1.0 else worst * 0.5
+        mut stop := true
+        mut next := sf
+        for b in 0..nb
+            if ratios[b] > bar and has_scalefactor(b, short)
+                lim := limit_of(b, short)
+                if next[b] < lim
+                    next[b] += 1
+                    stop = false
+        mut all := true
+        for b in 0..nb
+            if has_scalefactor(b, short) and next[b] == 0
+                all = false
+        if stop or all
+            break
+        sf = next
+    emit(gr, best_sf, best_gain, bo, xr34, budget, ri)
+
+fn has_scalefactor(b int, short bool) bool
+    if short then b < 36 else b < 21
+
+fn limit_of(b int, short bool) int
+    if short
+        return if b < 18 then 15 else 7
+    if b < 11 then 15 else 7
+
+## The main data bits of a granule: scalefactors, then Huffman codes.
+fn emit(gr Gran, sf List[int], gain0 int, bo int, xr34 List[float], budget int, ri int) Coded
+    short := gr.block == 2
+    p2, sfc0 := part2(sf, short)
+    sfc := if sfc0 < 0 then 0 else sfc0
+    mut gain := gain0
+    mut ix := quant(xr34, bo, steps(gain, sf, short)) else [0 for _ in 0..576]
+    mut h := huff(ix, gr.block, ri, true)
+    ## the exact split may free bits for a finer step; the proportional
+    ## split's count, less what the exact split saved here, says when not
+    saved := huff_fast(ix, gr.block, ri) - h.bits
+    while gain > 0
+        if tighter := quant(xr34, bo, steps(gain - 1, sf, short))
+            if huff_fast(tighter, gr.block, ri) - saved - 8 > budget - p2
+                break
+            th := huff(tighter, gr.block, ri, true)
+            if th.bits + p2 <= budget and th.big_values <= 288
+                gain -= 1
+                ix = tighter
+                h = th
+                continue
+        break
+    if h.bits + p2 > budget or gain > 255
+        ## nothing fits: silence the granule
+        ix = [0 for _ in 0..576]
+        h = huff(ix, gr.block, ri, true)
+        gain = 210
+    mut w := bitw()
+    ## scalefactors
+    s1 := SLEN1[sfc]
+    s2 := SLEN2[sfc]
+    if short
+        for b in 0..36
+            w.put(sf[b], if b < 18 then s1 else s2)
+    else
+        for b in 0..21
+            w.put(sf[b], if b < 11 then s1 else s2)
+    ## big values, region by region
+    edges := sfb_l(ri)
+    bv := h.big_values * 2
+    e1 := if gr.block
+        != 0 then (if bv < 36 then bv else 36) else (if edges[h.r0 + 1] < bv then edges[h.r0 + 1] else bv)
+    e2 := if gr.block
+        != 0 then bv else (if edges[h.r0 + h.r1 + 2] < bv then edges[h.r0 + h.r1 + 2] else bv)
+    put_pairs(mut w, ix, gr.xr, 0, e1, h.tables[0])
+    put_pairs(mut w, ix, gr.xr, e1, e2, h.tables[1])
+    put_pairs(mut w, ix, gr.xr, e2, bv, h.tables[2])
+    ## count1 quadruples
+    mut i := bv
+    while i < h.c1end
+        v := ix[i] * 8 + ix[i + 1] * 4 + ix[i + 2] * 2 + ix[i + 3]
+        if h.c1table == 0
+            e := HUFF[HOFF[32] + v]
+            w.put(e / 32, e % 32)
+        else
+            w.put(15 - v, 4)
+        for k in 0..4
+            if ix[i + k] != 0
+                w.put(if gr.xr[i + k] < 0.0 then 1 else 0, 1)
+        i += 4
+    nbits := w.bits()
+    Coded(
+        data: w.out.concat(if w.n > 0 then [w.acc.shl(8 - w.n).to_u8()] else List[u8]()),
+        nbits: nbits,
+        part23: nbits,
+        big_values: h.big_values,
+        gain: gain,
+        sfc: sfc,
+        block: gr.block,
+        tables: h.tables,
+        r0: h.r0,
+        r1: h.r1,
+        c1table: h.c1table,
+    )
+
+## The pairs `ix[a..b]` under table `t`, with linbits and signs.
+fn put_pairs(mut w BitW, ix List[int], xr List[float], a int, b int, t int)
+    if t == 0
+        return
+    off := HOFF[t]
+    size := SIZES[t]
+    lin := LINBITS[t]
+    mut i := a
+    while i < b
+        x := ix[i]
+        y := ix[i + 1]
+        xx := if x > 15 then 15 else x
+        yy := if y > 15 then 15 else y
+        e := HUFF[off + xx * size + yy]
+        w.put(e / 32, e % 32)
+        if lin > 0 and x >= 15
+            w.put(x - 15, lin)
+        if x > 0
+            w.put(if xr[i] < 0.0 then 1 else 0, 1)
+        if lin > 0 and y >= 15
+            w.put(y - 15, lin)
+        if y > 0
+            w.put(if xr[i + 1] < 0.0 then 1 else 0, 1)
+        i += 2
+
+## `c` as an MP3 file of `kbps` kbit/s constant bit rate (std.audio.27): 32,
+## 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 or 320; the clip must
+## be mono or stereo at 32, 44.1 or 48 kHz (resample others first).
+pub fn encode(c audio.Clip, kbps int) bytes ! audio.AudioError
+    ri := RATES.index_of(c.rate) else
+        return audio.AudioError(why: "mp3: {c.rate} Hz; MPEG-1 Layer III takes 32000, 44100 or 48000 (resample first)")
+    bi := KBPS.index_of(kbps) else
+        return audio.AudioError(why: "mp3: {kbps} kbit/s is not a Layer III bit rate")
+    if bi == 0
+        return audio.AudioError(why: "mp3: free format is not supported")
+    if c.channels < 1 or c.channels > 2
+        return audio.AudioError(why: "mp3: {c.channels} channels; 1 or 2 are supported")
+    nch := c.channels
+    total := c.samples.len() / nch
+    ## granules: the audio plus one for the filterbank's delay to drain
+    ngr0 := (total + 576 - 1) / 576 + 2
+    ngr := ngr0 + ngr0 % 2
+    ## the channels as two lists (indexing a list of lists would copy one)
+    x0 := [c.samples[i * nch] for i in 0..total]
+    x1 := if nch == 2 then [c.samples[i * 2 + 1] for i in 0..total] else List[float]()
+    ## block types, shared by both channels
+    mut hit := attacks(x0, ngr)
+    if nch == 2
+        h := attacks(x1, ngr)
+        for g in 0..ngr
+            if h[g]
+                hit[g] = true
+    blocks := block_types(hit)
+    tab := psy_tables(ri)
+    cutoff := cutoff_for(kbps, nch)
+    ## in chunks of CHUNK granules, so memory stays small however long the clip
+    mut st := Budget(frac: 0, resv: 0)
+    mut sizes := List[int]()
+    mut ms := List[bool]()
+    mut out := [List[Coded]() for _ in 0..nch]
+    mut g0 := 0
+    while g0 < ngr
+        g1 := (g0 + CHUNK).min(ngr)
+        n := g1 - g0
+        ## the subband slots of granules g0 - 1 .. g1 (the MDCT overlaps one)
+        sb0 := analysis(x0, 18 * (g0 - 1), 18 * g1)
+        sb1 := if nch == 2 then analysis(x1, 18 * (g0 - 1), 18 * g1) else List[float]()
+        spectra := [
+            mdct(if k < n then sb0 else sb1, k % n + 1, blocks[g0 + k % n], ri, cutoff) par
+            for k in 0..nch * n
+        ]
+        mut grans := [psy(spectra[k], blocks[g0 + k % n], ri, tab) par for k in 0..nch * n]
+        if nch == 2
+            mids := [mid_side(grans[k], grans[n + k], ri) par for k in 0..n]
+            ## mid/side per frame, when it does not raise the perceptual entropy much
+            mut g := 0
+            while g < n
+                mut lr := 0.0
+                mut msum := 0.0
+                for k in g..g + 2
+                    mg, sg := mids[k]
+                    lr += grans[k].pe + grans[n + k].pe
+                    msum += mg.pe + sg.pe
+                on := msum < lr * 1.2
+                ms.push(on)
+                if on
+                    for k in g..g + 2
+                        mg, sg := mids[k]
+                        grans[k] = mg
+                        grans[n + k] = sg
+                g += 2
+        else
+            for _ in 0..n / 2
+                ms.push(false)
+        pes := [gr.pe for gr in grans]
+        acts := [active_lines(grans[k], ri) par for k in 0..nch * n]
+        budgets := plan_bits(mut st, mut sizes, pes, acts, blocks, g0, nch, n, kbps, ri)
+        coded := [code_granule(grans[k], budgets[k], ri) par for k in 0..nch * n]
+        for k in 0..nch * n
+            out[k / n].push(coded[k])
+        g0 = g1
+    mut all := List[Coded]()
+    for ch in 0..nch
+        all = all.concat(out[ch])
+    audio := frames(all, sizes, ms, nch, ngr, bi, ri)
+    padding := sizes.len() * 1152 - DELAY - total
+    tag := id3_smpb(DELAY, padding, total)
+    info := info_frame(
+        sizes.len(),
+        tag.len() + 144 * kbps * 1000 / c.rate + audio.len(),
+        bi,
+        ri,
+        nch,
+        144 * kbps * 1000 / c.rate,
+    )
+    mut file := tag
+    file.push_bytes(bytes.from_list(info))
+    file.push_bytes(audio)
+    bytes.from_list(file)
+
+## Samples from the input to the decoded output: 528 in the encoder's
+## filterbank and MDCT, 529 in the decoder's (std.audio.28).
+DELAY := 1057
+
+## An ID3v2.3 tag holding the gapless numbers as iTunes writes them: a
+## comment "iTunSMPB" of priming samples, padding and the clip's length.
+fn id3_smpb(delay int, padding int, samples int) List[u8]
+    text := " 00000000 {hex(delay, 8)} {hex(padding, 8)} {hex(samples, 16)} 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000"
+    ## COMM: encoding 0 (Latin-1), language, description, then the text
+    mut body := List[u8]()
+    body.push(0.to_u8())
+    body.push_bytes("engiTunSMPB".to_bytes())
+    body.push(0.to_u8())
+    body.push_bytes(text.to_bytes())
+    mut out := List[u8]()
+    out.push_bytes("ID3".to_bytes())
+    out.push(3.to_u8())
+    out.push(0.to_u8())
+    out.push(0.to_u8())
+    ## the tag size (frame header and body), seven bits a byte
+    n := 10 + body.len()
+    for k in 0..4
+        out.push(n.shr(7 * (3 - k)).bit_and(127).to_u8())
+    out.push_bytes("COMM".to_bytes())
+    out.push_u32_be(body.len())
+    out.push(0.to_u8())
+    out.push(0.to_u8())
+    out.push_bytes(bytes.from_list(body))
+    out
+
+## `v` as `digits` upper-case hexadecimal digits.
+fn hex(v int, digits int) str
+    d := "0123456789ABCDEF"
+    mut out := ""
+    for k in 0..digits
+        q := v.shr(4 * (digits - 1 - k)).bit_and(15)
+        out = "{out}{d.slice(q, q + 1)}"
+    out
+
+## The "Info" frame before the audio (a Xing header for constant bit rate):
+## a silent frame of `size` bytes holding the frame count, the file's bytes
+## and a seek table, so players know the length without reading the file.
+fn info_frame(nframes int, total int, bi int, ri int, nch int, size int) List[u8]
+    mut h := bitw()
+    h.put(4095, 12)
+    h.put(1, 1)
+    h.put(1, 2)
+    h.put(1, 1)
+    h.put(bi, 4)
+    h.put(ri, 2)
+    h.put(0, 1)
+    h.put(0, 1)
+    h.put(if nch == 1 then 3 else 1, 2)
+    h.put(0, 2)
+    h.put(0, 1)
+    h.put(1, 1)
+    h.put(0, 2)
+    mut out := h.out
+    side := if nch == 1 then 17 else 32
+    for _ in 0..side
+        out.push(0.to_u8())
+    out.push_bytes("Info".to_bytes())
+    out.push_u32_be(15)
+    out.push_u32_be(nframes)
+    out.push_u32_be(total)
+    for i in 0..100
+        out.push((i * 256 / 100).to_u8())
+    out.push_u32_be(0)
+    while out.len() < size
+        out.push(0.to_u8())
+    out
+
+## Granules of one channel coded together: enough to keep every core busy,
+## few enough that a long clip's spectra are never all in memory.
+CHUNK := 256
+
+## The reservoir and the fractional frame size carried from frame to frame.
+struct Budget
+    frac int
+    resv int
+
+## The bit budgets of the `n` granules (per channel, `n` even) with perceptual
+## entropies `pes` and active lines `acts` (channel-major) from granule `g0`
+## of `blocks`, frame by frame
+## with the reservoir; pushes each frame's size to `sizes`.
+fn plan_bits(
+    mut st Budget,
+    mut sizes List[int],
+    pes List[float],
+    acts List[int],
+    blocks List[int],
+    g0 int,
+    nch int,
+    n int,
+    kbps int,
+    ri int,
+) List[int]
+    side := if nch == 1 then 17 else 32
+    rate := RATES[ri]
+    mut budgets := [0 for _ in 0..nch * n]
+    for f in 0..n / 2
+        num := 144 * kbps * 1000
+        mut size := num / rate
+        st.frac += num % rate
+        if st.frac >= rate
+            st.frac -= rate
+            size += 1
+        sizes.push(size)
+        slot := size - 4 - side
+        mean := slot * 8 / (2 * nch)
+        avail := (st.resv + slot) * 8 - 8 * 2 * nch
+        mut sum := 0
+        for g in 2 * f..2 * f + 2
+            for ch in 0..nch
+                mut extra := (pes[ch * n + g] - 750.0) / 1.4
+                if blocks[g0 + g] == 2 and extra < mean.to_float() * 0.5
+                    extra = mean.to_float() * 0.5
+                sum += mean + extra.max(0.0).to_int()
+        ## spend at most 60% of the reservoir on one frame, and at least enough
+        ## to keep it from overflowing
+        cap := (slot * 8 + st.resv * 8 * 6 / 10).min(avail)
+        low := ((slot + st.resv - 400).max(0) * 8).min(cap)
+        target := if sum > cap then cap elif sum < low then low else sum
+        ## first the bits to reach the masked threshold, shared by perceptual
+        ## entropy (a quiet side channel leaves its bits to the mid channel);
+        ## bits left over lower the noise of every coded line alike
+        mut nsum := 0.0
+        mut asum := 0.0
+        for g in 2 * f..2 * f + 2
+            for ch in 0..nch
+                nsum += pes[ch * n + g] * 1.4 + 30.0
+                asum += acts[ch * n + g].to_float() + 1.0
+        tf := target.to_float()
+        mut used := 0
+        for g in 2 * f..2 * f + 2
+            for ch in 0..nch
+                k := ch * n + g
+                nd := pes[k] * 1.4 + 30.0
+                bf := if nsum
+                    >= tf then tf * nd / nsum else nd + (tf - nsum) * (acts[k].to_float() + 1.0) / asum
+                b := bf.to_int().min(4095)
+                budgets[k] = b
+                used += b
+        st.resv = (st.resv + slot - (used + 7) / 8).max(0).min(511)
+    budgets
+
+## Lines of `gr` within 20 dB of their band's allowed noise per line: the
+## lines that extra bits make finer.
+fn active_lines(gr Gran, ri int) int
+    short := gr.block == 2
+    bo := ((if short then 3 else 0) + ri) * 576
+    nb := gr.xmin.len()
+    lim := [
+        gr.xmin[b]
+            / ((if short then es(ri, b / 3 + 1) - es(ri, b / 3) else el(ri, b + 1) - el(ri, b)).to_float() * 100.0)
+        for b in 0..nb
+    ]
+    mut n := 0
+    for i in 0..576
+        b := BANDSF[bo + i]
+        if b < nb and gr.xr[i] * gr.xr[i] > lim[b]
+            n += 1
+    n
+
+## The mid and side granules of left `l` and right `r`, each allowed the
+## smaller of the two channels' noise.
+fn mid_side(l Gran, r Gran, ri int)(Gran, Gran)
+    k := 0.7071067811865476
+    lx := l.xr
+    rx := r.xr
+    m := [(lx[i] + rx[i]) * k for i in 0..576]
+    s := [(lx[i] - rx[i]) * k for i in 0..576]
+    lm := l.xmin
+    rm := r.xmin
+    xmin := [if lm[b] < rm[b] then lm[b] else rm[b] for b in 0..lm.len()]
+    short := l.block == 2
+    em := band_energy(m, short, ri)
+    esd := band_energy(s, short, ri)
+    (Gran(xr: m, block: l.block, xmin: xmin, energy: em, pe: pe_of(em, xmin, short, ri)), Gran(xr: s, block: l.block, xmin: xmin, energy: esd, pe: pe_of(esd, xmin, short, ri)))
+
+## The energy of each band of `xr` (39 short: band * 3 + window; 22 long).
+fn band_energy(xr List[float], short bool, ri int) List[float]
+    if short
+        mut out := [0.0 for _ in 0..39]
+        for s in 0..13
+            width := es(ri, s + 1) - es(ri, s)
+            for w in 0..3
+                start := 3 * es(ri, s) + w * width
+                mut e := 0.0
+                for i in start..start + width
+                    e += xr[i] * xr[i]
+                out[s * 3 + w] = e
+        return out
+    mut out := List[float]()
+    for b in 0..22
+        mut e := 0.0
+        for i in el(ri, b)..el(ri, b + 1)
+            e += xr[i] * xr[i]
+        out.push(e)
+    out
+
+## The frames: header, side information and the main data laid out with the
+## bit reservoir.
+fn frames(coded List[Coded], sizes List[int], ms List[bool], nch int, ngr int, bi int, ri int) bytes
+    side := if nch == 1 then 17 else 32
+    mut md := bitw()
+    mut out := List[u8]()
+    mut placed := 0
+    mut starts := List[int]()
+    ## main data stream first, with main_data_begin of each frame
+    mut slots_before := 0
+    for f in 0..sizes.len()
+        slot := sizes[f] - 4 - side
+        mut free := slots_before - md.out.len()
+        if free > 511
+            for _ in 0..free - 511
+                md.out.push(0)
+            free = 511
+        starts.push(free)
+        for g in 2 * f..2 * f + 2
+            for ch in 0..nch
+                cd := coded[ch * ngr + g]
+                md.append(cd.data, cd.nbits)
+        md.align()
+        slots_before += slot
+    for f in 0..sizes.len()
+        slot := sizes[f] - 4 - side
+        mut h := bitw()
+        h.put(4095, 12)
+        h.put(1, 1)
+        h.put(1, 2)
+        h.put(1, 1)
+        h.put(bi, 4)
+        h.put(ri, 2)
+        h.put(if sizes[f] * RATES[ri] > 144 * KBPS[bi] * 1000 then 1 else 0, 1)
+        h.put(0, 1)
+        h.put(if nch == 1 then 3 else 1, 2)
+        h.put(if ms[f] then 2 else 0, 2)
+        h.put(0, 1)
+        h.put(1, 1)
+        h.put(0, 2)
+        h.put(starts[f], 9)
+        h.put(0, if nch == 1 then 5 else 3)
+        for _ in 0..nch
+            h.put(0, 4)
+        for g in 2 * f..2 * f + 2
+            for ch in 0..nch
+                cd := coded[ch * ngr + g]
+                h.put(cd.part23, 12)
+                h.put(cd.big_values, 9)
+                h.put(cd.gain, 8)
+                h.put(cd.sfc, 4)
+                if cd.block != 0
+                    h.put(1, 1)
+                    h.put(cd.block, 2)
+                    h.put(0, 1)
+                    h.put(cd.tables[0], 5)
+                    h.put(cd.tables[1], 5)
+                    h.put(0, 9)
+                else
+                    h.put(0, 1)
+                    h.put(cd.tables[0], 5)
+                    h.put(cd.tables[1], 5)
+                    h.put(cd.tables[2], 5)
+                    h.put(cd.r0, 4)
+                    h.put(cd.r1, 3)
+                h.put(0, 1)
+                h.put(0, 1)
+                h.put(cd.c1table, 1)
+        for b in h.out
+            out.push(b)
+        for i in placed..placed + slot
+            out.push(if i < md.out.len() then md.out[i] else 0.to_u8())
+        placed += slot
+    bytes.from_list(out)
+
+## The Huffman codes of ISO/IEC 11172-3 Annex B, all tables in one list: entry
+## HOFF[t] + x * SIZES[t] + y (count1 tables 32 and 33: HOFF[t] + the quadruple's value) is
+## code * 32 + length. Tables 0, 4 and 14 are not used; 17-23 share 16's codes and 25-31
+## share 24's.
+HUFF := hex_ints(
+    "0000210000230000220000030000210000430000260000630000230000250000650000450000060000620000420000260000230000220000250000650000450000060000210000430000c60000a70000630000230000860000870000e60000a60000e70000280000c70000260000270000080000e30000630000a50000270000c30000420000640000450000a40000840000850000260000660000650000460000070000210000430001460002680002080001490000630000640000e60001470000a70000680001660000850001a70002280001080000890001870001670002480001e90001690000490000e70000c70001280001c900006900002a0000c80000880000a900006a00004a00000a0000620000830000c60002480001880000a90000a30000220000440002080001280000680000e60000640000a60001c80000e80000690002680002280001e80001a900014900008a0001a80000a70001080001690000aa00002a00018900008800008900002900002b00000b0000e30000a30001250001c60001e80000e90000c30000830000a40000a50000c60000e80000e40000c40001050001060001070000a80001e60000c50001260001470000a70000280001670000e60001270000c70000880000290001c80000870000c80000480000c90000090000210000430001460002e80004690003c900018900022a0000630000640001060001870002480002a90001880000e80001660001260001e70002a800040900050a0002690000c90001c70001a70002c80004490005ca0002ea0002490000ea0002880002680004290005ea00036a0002ca00012a00006a0003e90002c900052a00034a0002ab00028b0000aa00006b0001c80001a800014900016a00020a0000ca0000ab00002b0001290001080000e900010a00008a00008b00004b00000b0000620000830001450003070004480004290002a80001e90000a30000630000840001460004080002280001670001480001650000e50001a60002470003c80003e90002880000a800032700016600026700076900036800024a0001880000a90004680004280003e80007490003c900020a0000e90000aa00038800034800040900026a00022a0001eb00010a0001cb0001c80001870001270001a80001c900012a00008a00002a0001680000870000c80000c90000ca00006a00004a00000a0001240000c30002050004270005280004e90004c90003490000e30000a30000c40001250002e70002070003480001680002250000e40001650001c60002a70003c80001470000e80002260001450001e60001860002470003880001c80000a80004070001a60002c70002670002480002080001280000a90005080002270003e80003a80002280001a90000880000490003680001870001670001e80001480000e900008900002a0003690001880001080001890000c900006900002900000a0000210000a40001c60002a70004480006690005c90008ea00054900068a00088b00068b00086c00058c00056d00026d0000630000840001860002670003e80003480005890004290003e900030900040a00030a0003eb00046c0002cc0001cc0001e60001a60002e70004880007690006290009aa00082a0003a900050a0003ca00050b00036b00042c00054d00020d0002c70002870004a80007a90007090009ea00092a00080a00056a00098b00070b0004ab00034b0003ec00032d0001cd000468000207000789000729000c2a00096a000e4b000b6b0006ca00092b0006eb00052c00060c0006ad0002ed00030e000749000368000649000c0a00098a0008ca000bab000a8b0009ab00074b0009ec0003ab00094d00062d00052e00022e0005e90005a90009ca00094a000e6b000bcb000b4b0009eb0008ab000a6c0008ec00064c00076d0004cd00048e0001ee00090a00044900070a000beb000b8b000aab000b6c000b4c000acc00092c0009ad00082d00066d00058e0005700005500005690002880003c900058a0006ea0009cb00090b000aec0009cc0007ac0005cc0006cd0004ad0003ce00028f00020f0006aa00032900052a0004aa00058b00076b0006cb000a2d00084c00098d00072d0006ce0004ae00024e0004f000016f00046a00042a0003ea00072b00054b000a4c00090c000a0d0005ec00074d0006ee0002ad0002ce00034f0004d00002d10006ab00032a0002ea0004cb0008cc00078c00066c00048c0006ed00034d00044d0002ee00036f0001cf00012f0000f000044b00040b00038b0004ec00062c00096d0003cc00068d00060e00050e00068f00038f00024f0002300001300000b00005ac0002ab00044c00080d00070d00064d00062e0005ae0003ee00026e00018e0001ef0001500000ef0000d000007000060d0002ec00028c0004ed00048d00046d0006af0002ae00020e0002f10001af00014f0000cf00003100009000005000020c0001ec00022d00036e00032e00028e0003af00016e00022f00018f0002100001100000330000320000130000300000e30001840002450006a70005e7000988000f89000d89000b29000f6a000d8a000eeb000d6b000a2b000f4c0007ed0001a40000a30002050003660005c70004870007a80006680005480008c9000689000a6a00082a00052a00076b00048b0002650002250001e50003060005270004470007680006080005080008090006490009ca0007ca000a0b00070b00042b0003a60003860003260005670004e70007e80006e8000ba9000989000769000baa00090a0006ca00096b00064b0003ab0006870002c6000547000507000868000728000be90009e9000909000729000b2a0008aa00062a00084b0005cb00036b0009a80004a7000467000848000748000688000b690009490007c90006090009ea0007ea000b4b0007cb00050b0004cc000fa9000407000788000708000648000b890009c90008290006e9000aea0008ea00066a00092b00066b0008cc0003cc000da90006a8000628000bc9000b09000969000849000f4a000b6a00092a00070a00054a00080b00058b0002ab00032c000b490005680005280009a90009290007e9000709000b8a0009aa00084a0005ea00086b00060b0006ac00048c00028c0008e9000448000869000789000749000629000b0a00098a00086a000d4b0008eb0006cb0004cb0004ec0002ec0001ec000daa0006a90006690005e9000b4a000a4a00074a00072a00060a00090b00072b00052b0002eb00036c0007cd00012c000aca0005490005090004a90008ca00080a00068a00056a0008cb0006eb00054b00032b0003ac00024c00016c00016d000ecb00088a0003c90006ea00064a0005ca00094b00082b00062b0004eb00030b00020b0002cc0001ac0001cd0000ed000b6b00058a0004ea0004ca00044a0007eb00068b0005ab0003eb00068c00038c00026c0001cc00010c00012d00006d000f6c00078b00074b0006ab0005eb00056b00040b0002cb0004ac00030c00022c00018c0001ed00014d00004c00002d0008ec0004ab00044b0003cb00038b00028b00022b00034c0002ac00020c00014c0000cc00010d0000cd00004d00000d0000210000a40001c60005880009490007e9000dca000baa00158b0012ab00114b001e4c001c2c00186c002f0d0002290000630000840001860002870004680007c90006a90005e9000a6a00096a00088a000eeb00192c000d6b0019ec0001280001e60001a60002e70004c8000869000749000cea000b4a00142b00090a000feb000eab000dcb001a2c0019cc0002090005a80002a70004e80008a9000809000e4a000c6a000aea0013cb00118b001f8c001a8c0018ec00306d002dad00034a000969000488000889000829000e6a000caa00166b00148b00136b00210c001ecc001c4c00316d002fcd002d4d0001290008490003c8000769000709000cca00172b0015ab00212c0011cb001fac001d0c00320d00308d002f4d0037ae00020a000dea0006c9000689000c8a00170b00164b00140b0010ab00202c001e8c001c8c001b2c00302d002dcd00596e00014a000c4a000609000b6a000b0a0014ab0013ab00128b0020ac001f0c0032ed0031ad002e8d002f8d006f2f006e8f00010a000aaa000a8a000a2a0013eb00138b0011eb00208c001f2c00356d00322d00310d002fed005aee00592e00588e0000ea00134b00098a00092a0011ab00106b00200c001eac00354d0032cd00314d00300d005bee002ced0058ce002c0d00016b00116b00102b00086a000fab001eec001d2c001cac001b6c00312d005cee005c2e005a0e006eaf006e4f0036ee00008a001e6c000f0b000ecb000e6b001c6c001bec00318d005d4e005cce005c0e005a2e00590e00584e001bed00368e0000cb00194c001c0c001bcc001b4c001b0c0030ad00304d002fad002d8d006f0f00376e00586e00370e0036ae00d81000008b005d6e001a6c001a4c001a0c002e4d002f6d005bce005a6e00594e00d8f0006e6f006daf006d8f01b071006c2f00004b002f2d002e2d000ccb00176c005ace005a4e002ccd0058ee0058ae006c4f00d8d0006cef01b051006ccf00364e00000b0001890001480000e800016900014900022a00016a00012a0001ab00018b00014b0000eb0000ab00006b00002b0000680001e40001a40005c6000a070012480020c9001f0900364a00354a0053ab0051ab00512b004dab0040ab00810c000b090001c40001840002a50004c60008e7001048000f48001b09001a290018c90028ea002b2a0027ea00252a0022ea0005480005e60002c5000526000947000887001008000f08001ba90019e90018490016c9002a8a00276a0024ea0043ab000247000a270004e60009670008c70010c8000fa8000e88001b890019890017c90016490028aa0026ea0024aa0021ea0002070012680009070008a70010e8000fe8000ec8000e08001a49001909001789002c0a00286a00264a0023aa00438b0001c70020e9000847001028000fc8000ee8000e48001ac9001949001809001689002aaa0027aa0025aa00232a0020ca000187001f29000f68000f28000ea8000e28001ae90019c9001869001729002b6a00294a00268a00246a00220a00410b00014700366a000e68000de8000da8001a69001969001889001769002c2a00298a00272a00254a00236a00426b002fab00022800356a001a89001a090019a900192900182900174900162900152900280a0025ea0023ca00218a00404b002f2b0002080029ea0018e90018a90017e90017a90016a90015c90029aa00282a00262a00242a00226a00412b002f6b002e6b00016800538b0017090016e90016690015e9002b0a00296a00274a00260a00244a0022aa00424b002feb002eab002dcb00014800518b002b4a0015690015090014890027ca0026aa00256a0023ea00228a0020ea00402b002eeb002e0b002d4b0000c800510b00284a00278a00270a00266a0025ca00248a00238a0021aa0020aa00400b002f0b002e4b002d8b002ceb000088004d8b00258a00250a0024ca00240a00234a00222a00214a00406b002f8b002ecb002e2b002dab002d2b002cab00004800812c00230a0022ca00224a00216a00210a00206a002fcb002f4b002e8b002deb002d6b002d0b002ccb002c8b0000080005680002870002670002270001e70001a70001670001270000e70000c70000870000e80000a80000680000280000640000210000a40000840000a50000c40000a60000850000860000e40000650000c50000060000e50000460000660000260001e40001c40001a40001840001640001440001240001040000e40000c40000a4000084000064000044000024000004",
+    6,
+    0,
+)
+
+## Where each table starts in HUFF.
+HOFF := hex_ints(
+    "00000000400d00001602603605a07e0a20e2122162000262362362362362362362362362462462462462462462462462562572",
+    3,
+    0,
+)
+
+## The side of each table's grid (values 0 to side - 1, 15 meaning 15 or more with linbits).
+SIZES := hex_ints("00020303000404060606080808100010101010101010101010101010101010101010", 2, 0)
+
+## The linbits of each table (ISO/IEC 11172-3 Table 3-B.7).
+LINBITS := hex_ints("000000000000000000000000000000000102030406080a0d0405060708090b0d0000", 2, 0)
+
+## The synthesis window D of ISO/IEC 11172-3 Table 3-B.3 in units of 2^-16; the analysis
+## window C is D / 32.
+WINDOW_D := hex_ints(
+    "8000007fffff7fffff7fffff7fffff7fffff7fffff7ffffe7ffffe7ffffe7ffffe7ffffd7ffffd7ffffc7ffffc7ffffb7ffffb7ffffa7ffff97ffff97ffff87ffff77ffff67ffff57ffff37ffff27ffff07fffef7fffed7fffeb7fffe87fffe67fffe37fffe17fffdd7fffda7fffd77fffd37fffcf7fffcb7fffc67fffc17fffbc7fffb77fffb17fffab7fffa57fff9f7fff987fff917fff8b7fff837fff7c7fff757fff6d7fff667fff5f7fff577fff507fff497fff427fff3c7fff367fff308000d58000da8000de8000e18000e38000e48000e48000e38000e08000dd8000d78000d08000c88000bd8000b18000a380009280007f80006a80005380003980001d7ffffe7fffdc7fffb87fff917fff677fff3b7fff0c7ffeda7ffea57ffe6f7ffe357ffdf97ffdbb7ffd7b7ffd397ffcf57ffcb07ffc697ffc217ffbd87ffb8f7ffb467ffafd7ffab47ffa6c7ffa267ff9e17ff99e7ff95e7ff9217ff8e77ff8b27ff8817ff8567ff82f7ff8107ff7f77ff7e57ff7db7ff7d97ff7e07ff7f18007f58007d08007a080076580071e8006cb80066c8005ff80058680050080046b8003ca80031a80025d8001928000b97fffd37ffee07ffddf7ffcd27ffbb97ffa947ff9647ff82a7ff6e67ff5997ff4447ff2e97ff1877ff0217feeb77fed4c7febdf7fea737fe9097fe7a37fe6437fe4e97fe3997fe2537fe11a7fdfef7fded57fddcd7fdcda7fdbfd7fdb387fda8f7fda017fd9927fd9447fd9197fd9127fd9317fd9797fd9ea7fda887fdb537fdc4d7fdd787fded47fe0647fe2287fe4228019ae8017478014a88011d1800ec0800b778007f580043a8000467ffc1a7ff7b67ff31c7fee4b7fe9467fe40e7fdea47fd9097fd3417fcd4c7fc72c7fc0e57fba797fb3ea7fad3b7fa66f7f9f8a7f988e7f917f7f8a607f83357f7c017f74c87f6d8f7f66587f5f287f58027f50eb7f49e77f42fa7f3c277f35737f2ee27f28767f22367f1c237f16427f10977f0b247f05ed7f00f67efc427ef7d37ef3ac7eefd17eec427ee9047ee6177ee37d7ee1397edf4c7eddb77edc7a7edb987edb1081251e8124f08124688123868122498120b4811ec7811c838119e98116fc8113be81102f810c5481082d8103be80ff0a80fa1380f4dc80ef6980e9be80e3dd80ddca80d78a80d11e80ca8d80c3d980bd0680b61980af1580a7fe80a0d88099a8809271808b388083ff807ccb8075a0806e818067728060768059918052c5804c16804587803f1b8038d48032b4802cbf8026f780215c801bf28016ba8011b5800ce480084a8003e67fffba7ffbc67ff80b7ff4897ff1407fee2f7feb587fe8b98019ae801bde801dd8801f9c80212c8022888023b38024ad8025788026168026878026cf8026ee8026e78026bc80266e8025ff8025718024c880240380232680223380212b802011801ee6801dad801c67801b178019bd80185d8016f780158d8014218012b4801149800fdf800e79800d17800bbc800a6780091a8007d680069c80056c80044780032e80022180012080002d7fff477ffe6e7ffda37ffce67ffc367ffb957ffb007ffa7a7ffa017ff9947ff9357ff8e27ff89b7ff8607ff8308007f580080f80082080082780082580081b8008098007f08007d18007aa80077f80074e8007198006df8006a280066280061f8005da80059480054c8005038004ba8004718004288003df80039780035080030b8002c78002858002458002078001cb80019180015b8001268000f48000c580009980006f8000488000248000027fffe37fffc77fffad7fff967fff817fff6e7fff5d7fff4f7fff437fff387fff307fff297fff237fff207fff1d7fff1c7fff1c7fff1d7fff1f7fff227fff268000d58000d08000ca8000c48000be8000b78000b08000a98000a180009a80009380008b80008480007d80007580006f80006880006180005b80005580004f80004980004480003f80003a80003580003180002d80002980002680002380001f80001d80001a80001880001580001380001180001080000e80000d80000b80000a800009800008800007800007800006800005800005800004800004800003800003800002800002800002800002800001800001800001800001800001800001",
+    6,
+    8388608,
+)
+
+## The numbers in `s`, `digits` hexadecimal digits each, less `bias`: the
+## tables above are hex strings so each stays on one line.
+fn hex_ints(s str, digits int, bias int) List[int]
+    b := bytes.from_hex(if s.len() % 2 == 1 then "{s}0" else s) else
+        return List[int]()
+    mut out := List[int]()
+    mut i := 0
+    while i < s.len()
+        mut x := 0
+        for k in i..i + digits
+            c := b[k / 2].to_int()
+            x = x * 16 + (if k % 2 == 0 then c.shr(4) else c.bit_and(15))
+        out.push(x - bias)
+        i += digits
+    out
+
+## ---- Decoding (std.audio.37, ADR 1645) ----
+## The bitstream reading, the scalefactor layout and the stereo processing follow minimp3
+## (CC0, github.com/lieff/minimp3); the inverse MDCT and the synthesis filterbank are the
+## standard's formulas. Layer III only, MPEG-1, 2 and 2.5.
+
+## Long scalefactor band widths, 23 a table (the last 0) for the decoder's eight rate tables:
+## 11025/12000, 8000, 22050, 24000, 16000, 44100, 48000, 32000 Hz.
+D_LONG := hex_ints(
+    "060606060606080a0c0e1014181c20262e343c443a36000c0c0c0c0c0c1014181c20283038404c5a020202020200060606060606080a0c0e1014181c20262e343c443a3600060606060606080a0c0e1012161a20262e363e464c2400060606060606080a0c0e1014181c20262e343c443a3600040404040404060608080a0c1014181c222a32364c9e00040404040404060606080a0c1012161c22282e3636c0000404040404040606080a0c1014181e262e384454661a00",
+    2,
+    0,
+)
+
+## Short band widths, three windows a band in bitstream order, 40 a table (0 ends a table).
+D_SHORT := hex_ints(
+    "0404040404040404040606060808080a0a0a0c0c0c0e0e0e1212121818181e1e1e282828121212000808080808080808080c0c0c1010101414141818181c1c1c2424240202020202020202021a1a1a000404040404040404040606060606060808080a0a0a0e0e0e1212121a1a1a2020202a2a2a121212000404040404040404040606060808080a0a0a0c0c0c0e0e0e1212121818182020202c2c2c0c0c0c000404040404040404040606060808080a0a0a0c0c0c0e0e0e1212121818181e1e1e282828121212000404040404040404040404040606060808080a0a0a0c0c0c0e0e0e1212121616161e1e1e383838000404040404040404040404040606060606060a0a0a0c0c0c0e0e0e1010101414141a1a1a424242000404040404040404040404040606060808080c0c0c1010101414141a1a1a2222222a2a2a0c0c0c00",
+    2,
+    0,
+)
+
+## Mixed blocks: the long bands below the switch point, then the short ones; 40 a table.
+D_MIXED := hex_ints(
+    "0606060606060606060808080a0a0a0c0c0c0e0e0e1212121818181e1e1e282828121212000000000c0c0c0404040808080c0c0c1010101414141818181c1c1c2424240202020202020202021a1a1a000606060606060606060606060808080a0a0a0e0e0e1212121a1a1a2020202a2a2a121212000000000606060606060606060808080a0a0a0c0c0c0e0e0e1212121818182020202c2c2c0c0c0c000000000606060606060606060808080a0a0a0c0c0c0e0e0e1212121818181e1e1e2828281212120000000004040404040406060404040606060808080a0a0a0c0c0c0e0e0e1212121616161e1e1e383838000004040404040406060404040606060606060a0a0a0c0c0c0e0e0e1010101414141a1a1a424242000004040404040406060404040606060808080c0c0c1010101414141a1a1a2222222a2a2a0c0c0c0000",
+    2,
+    0,
+)
+
+## Scalefactor counts by part: row 0 long, 1 mixed, 2 short; 28 a row. Group 0 is MPEG-1,
+## groups 1-3 MPEG-2 by scalefac_compress range, 4-6 the same for an intensity right channel.
+SCF_PARTS := hex_ints(
+    "0605050506050505060507030b0a00000707070006060603080805000809060c0609090906090c060f120000060f0c00060c0906061209000909060c0909090909090c06121200000c0c0c000c0909060f0c0900",
+    2,
+    0,
+)
+
+## The moduli that split an MPEG-2 scalefac_compress into four scalefactor sizes.
+SCF_MOD := hex_ints("050504040505040104030101050606010404040104030101", 2, 0)
+
+## The pre-emphasis added to long bands 11-20 when preflag is set.
+PRETAB := [1, 1, 1, 1, 2, 2, 3, 3, 3, 2]
+
+## The MPEG-1 intensity positions as (left, right) gains: tan(pos pi/12) / (1 + tan) and
+## 1 / (1 + tan).
+IS_PAN := is_pan()
+
+fn is_pan() List[float]
+    mut out := List[float]()
+    for i in 0..7
+        if i == 6
+            out.push(1.0)
+            out.push(0.0)
+        else
+            r := (i.to_float() * PI / 12.0).tan()
+            out.push(r / (1.0 + r))
+            out.push(1.0 / (1.0 + r))
+    out
+
+## Layer III bit rates of MPEG-2 and 2.5 in kbit/s.
+KBPS_LSF := [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+
+## The antialias butterflies: cs[i] and -ca[i] of the standard, from ALIAS_C.
+AA_CS := [1.0 / (1.0 + c * c).sqrt() for c in ALIAS_C]
+AA_CA := [0.0 - c / (1.0 + c * c).sqrt() for c in ALIAS_C]
+
+## The inverse MDCT of 18 lines, outputs 9 to 26 (the others mirror them): 18 rows of 18
+## cosines.
+fn imdct_long_table() List[float]
+    mut m := List[float]()
+    for i in 9..27
+        for k in 0..18
+            m.push((PI / 72.0 * (2 * i + 19).to_float() * (2 * k + 1).to_float()).cos())
+    m
+
+## The inverse MDCT of 6 lines to 12 samples: 12 rows of 6 cosines.
+fn imdct_short_table() List[float]
+    mut m := List[float]()
+    for i in 0..12
+        for k in 0..6
+            m.push((PI / 24.0 * (2 * i + 7).to_float() * (2 * k + 1).to_float()).cos())
+    m
+
+IMDCT_L := imdct_long_table()
+IMDCT_S := imdct_short_table()
+
+## The factors of the fast 32-point DCT-II (minimp3's mp3d_DCT_II): for i < 8,
+## 1/(2cos((31 - 2i)pi/64)), 1/(2cos((2i + 1)pi/64)) and 1/(2cos((2i + 1)pi/32)).
+fn dct_sec() List[float]
+    mut m := List[float]()
+    for i in 0..8
+        m.push(0.5 / (((31 - 2 * i).to_float() * PI / 64.0).cos()))
+        m.push(0.5 / (((2 * i + 1).to_float() * PI / 64.0).cos()))
+        m.push(0.5 / (((2 * i + 1).to_float() * PI / 32.0).cos()))
+    m
+
+DCT_SEC := dct_sec()
+## cos(pi/4), tan(pi/16), sin(pi/8) and 1/(2cos(k pi/16)) for k = 1, 2, 3, 5, 6, 7.
+R2 := (PI / 4.0).cos()
+TAN16 := (PI / 16.0).tan()
+SIN8 := (PI / 8.0).sin()
+C16 := [0.5 / ((k.to_float() * PI / 16.0).cos()) for k in [1, 2, 3, 5, 6, 7]]
+
+## X[m] = sum of S[k] cos(m(2k + 1)pi/64), m < 32, of the 32 subband samples of slot `t`
+## (`xr[at + 18k + t]`), into `x` (minimp3's fast DCT-II).
+fn dct32(xr List[float], at int, t int, mut tt List[float], mut x List[float])
+    for i in 0..8
+        x0 := xr[at + 18 * i + t]
+        x1 := xr[at + 18 * (15 - i) + t]
+        x2 := xr[at + 18 * (16 + i) + t]
+        x3 := xr[at + 18 * (31 - i) + t]
+        t0 := x0 + x3
+        t1 := x1 + x2
+        t2 := (x1 - x2) * DCT_SEC[3 * i]
+        t3 := (x0 - x3) * DCT_SEC[3 * i + 1]
+        tt[i] = t0 + t1
+        tt[8 + i] = (t0 - t1) * DCT_SEC[3 * i + 2]
+        tt[16 + i] = t3 + t2
+        tt[24 + i] = (t3 - t2) * DCT_SEC[3 * i + 2]
+    for blk in 0..4
+        o := 8 * blk
+        mut x0 := tt[o]
+        mut x1 := tt[o + 1]
+        mut x2 := tt[o + 2]
+        mut x3 := tt[o + 3]
+        mut x4 := tt[o + 4]
+        mut x5 := tt[o + 5]
+        mut x6 := tt[o + 6]
+        mut x7 := tt[o + 7]
+        mut xt := x0 - x7
+        x0 += x7
+        x7 = x1 - x6
+        x1 += x6
+        x6 = x2 - x5
+        x2 += x5
+        x5 = x3 - x4
+        x3 += x4
+        x4 = x0 - x3
+        x0 += x3
+        x3 = x1 - x2
+        x1 += x2
+        tt[o] = x0 + x1
+        tt[o + 4] = (x0 - x1) * R2
+        x5 = x5 + x6
+        x6 = (x6 + x7) * R2
+        x7 = x7 + xt
+        x3 = (x3 + x4) * R2
+        x5 -= x7 * TAN16
+        x7 += x5 * SIN8
+        x5 -= x7 * TAN16
+        x0 = xt - x6
+        xt += x6
+        tt[o + 1] = (xt + x7) * C16[0]
+        tt[o + 2] = (x4 + x3) * C16[1]
+        tt[o + 3] = (x0 - x5) * C16[2]
+        tt[o + 5] = (x0 + x5) * C16[3]
+        tt[o + 6] = (x4 - x3) * C16[4]
+        tt[o + 7] = (xt - x7) * C16[5]
+    for i in 0..7
+        s := tt[24 + i] + tt[25 + i]
+        x[4 * i] = tt[i]
+        x[4 * i + 1] = tt[16 + i] + s
+        x[4 * i + 2] = tt[8 + i] + tt[9 + i]
+        x[4 * i + 3] = tt[17 + i] + s
+    x[28] = tt[7]
+    x[29] = tt[23] + tt[31]
+    x[30] = tt[15]
+    x[31] = tt[31]
+
+## The synthesis window D of the standard.
+SYNTH_D := [v.to_float() / 65536.0 for v in WINDOW_D]
+
+## Every Huffman table as a binary tree, all in one list: node n's children are entries 2n
+## and 2n + 1; a child c > 0 is a node, c < 0 the leaf of value -c - 1, 0 no code. `first`
+## decodes 8 bits at once from each root: 256 entries a table, length * 4096 + value for a
+## code of at most 8 bits, else -(the node 8 bits down) - 1.
+struct Trees
+    nodes List[int]
+    roots List[int]
+    first List[int]
+
+fn tree_add(mut nodes List[int], root int, code int, len int, value int)
+    mut n := root
+    for k in 0..len
+        bit := code.shr(len - 1 - k).bit_and(1)
+        if k == len - 1
+            nodes[2 * n + bit] = -value - 1
+        else
+            mut c := nodes[2 * n + bit]
+            if c <= 0
+                c = nodes.len() / 2
+                nodes.push(0)
+                nodes.push(0)
+                nodes[2 * n + bit] = c
+            n = c
+
+fn build_trees() Trees
+    mut nodes := [0, 0]
+    mut roots := [0 for _ in 0..34]
+    mut by_off := Map[int, int]()
+    for t in 1..33
+        if SIZES[t] == 0
+            continue
+        off := HOFF[t]
+        if r := by_off.get(off)
+            roots[t] = r
+            continue
+        root := nodes.len() / 2
+        nodes.push(0)
+        nodes.push(0)
+        n := if t == 32 then 16 else SIZES[t] * SIZES[t]
+        for v in 0..n
+            e := HUFF[off + v]
+            if e % 32 > 0
+                tree_add(mut nodes, root, e / 32, e % 32, v)
+        by_off[off] = root
+        roots[t] = root
+    root := nodes.len() / 2
+    nodes.push(0)
+    nodes.push(0)
+    for v in 0..16
+        tree_add(mut nodes, root, 15 - v, 4, v)
+    roots[33] = root
+    mut first := List[int]()
+    for t in 0..34
+        for byte in 0..256
+            mut n := roots[t]
+            mut e := 0
+            for k in 0..8
+                c := nodes[2 * n + byte.shr(7 - k).bit_and(1)]
+                if c < 0
+                    e = (k + 1) * 4096 + (-c - 1)
+                    break
+                if c == 0
+                    e = 4096
+                    break
+                n = c
+            first.push(if e == 0 then -n - 1 else e)
+    Trees(nodes: nodes, roots: roots, first: first)
+
+TREES := build_trees()
+
+## Reads bits from `data`, most significant first; past the end it reads zeros.
+struct Br
+    data bytes
+    pos int
+
+fn Br.byte(self, i int) int
+    if i < self.data.len() then self.data[i].to_int() else 0
+
+fn Br.bit(mut self) int
+    i := self.pos.shr(3)
+    if i >= self.data.len()
+        self.pos += 1
+        return 0
+    v := self.data[i].to_int().shr(7 - self.pos.bit_and(7)).bit_and(1)
+    self.pos += 1
+    v
+
+## The next `n` bits (at most 24).
+fn Br.bits(mut self, n int) int
+    if n == 0
+        return 0
+    i := self.pos.shr(3)
+    w := self.byte(i).shl(24)
+        + self.byte(i + 1).shl(16)
+        + self.byte(i + 2).shl(8)
+        + self.byte(i + 3)
+    v := w.shr(32 - self.pos.bit_and(7) - n).bit_and(1.shl(n) - 1)
+    self.pos += n
+    v
+
+## The next 8 bits without reading them.
+fn Br.peek8(self) int
+    i := self.pos.shr(3)
+    w := self.byte(i) * 256 + self.byte(i + 1)
+    w.shr(8 - self.pos.bit_and(7)).bit_and(255)
+
+## One value of Huffman table `t`.
+fn Br.huff(mut self, t int) int
+    e := TREES.first[t * 256 + self.peek8()]
+    if e > 0
+        self.pos += e / 4096
+        return e % 4096
+    self.pos += 8
+    mut n := -e - 1
+    while true
+        c := TREES.nodes[2 * n + self.bit()]
+        if c < 0
+            return -c - 1
+        if c == 0
+            return 0
+        n = c
+    0
+
+## The side information of one granule of one channel.
+struct Gr
+    part23 int
+    big int
+    gain int
+    sfc int
+    block int
+    mixed bool
+    tables List[int]
+    regions List[int]
+    subgain List[int]
+    preflag bool
+    sfscale int
+    c1 int
+    scfsi int
+    ## index of the band-width table: 0 long, 1 short, 2 mixed
+    layout int
+    nlong int
+    nshort int
+
+## A frame header's fields.
+struct Head
+    mpeg1 bool
+    lsf_table int
+    rate int
+    kbps int
+    nch int
+    ms bool
+    is bool
+    crc bool
+    size int
+
+## The header at `b[p..p + 4]`, or none when it is not a Layer III header. A free-format
+## frame (bit rate index 0) is `free` bytes before its padding; with `free` 0 its size is 0.
+fn head_at(b bytes, p int, free int) Head?
+    if p + 4 > b.len()
+        return none
+    h1 := b[p + 1].to_int()
+    h2 := b[p + 2].to_int()
+    h3 := b[p + 3].to_int()
+    if b[p].to_int() != 255 or h1.bit_and(224) != 224
+        return none
+    ver := h1.shr(3).bit_and(3)
+    layer := h1.shr(1).bit_and(3)
+    bi := h2.shr(4)
+    si := h2.shr(2).bit_and(3)
+    if ver == 1 or layer != 1 or bi == 15 or si == 3
+        return none
+    mpeg1 := ver == 3
+    rate := RATES[si] / (if mpeg1 then 1 elif ver == 2 then 2 else 4)
+    kbps := if mpeg1 then KBPS[bi] else KBPS_LSF[bi]
+    pad := h2.shr(1).bit_and(1)
+    size := if bi == 0
+        if free > 0 then free + pad else 0
+    else
+        (if mpeg1 then 144000 else 72000) * kbps / rate + pad
+    my := si + 3 * (h1.shr(3).bit_and(1) + h1.shr(4).bit_and(1))
+    mode := h3.shr(6)
+    Head(
+        mpeg1: mpeg1,
+        lsf_table: my - (if my != 0 then 1 else 0),
+        rate: rate,
+        kbps: kbps,
+        nch: if mode == 3 then 1 else 2,
+        ms: mode == 1 and h3.bit_and(32) != 0,
+        is: mode == 1 and h3.bit_and(16) != 0,
+        crc: h1.bit_and(1) == 0,
+        size: size,
+    )
+
+## Whether two headers belong to the same stream (the channel mode may change).
+fn same_stream(a Head, b Head) bool
+    a.mpeg1 == b.mpeg1 and a.rate == b.rate and (a.kbps == 0) == (b.kbps == 0)
+
+## The size before padding of the free-format frames that start at `p`: the distance to the
+## next matching header; 0 when there is none.
+fn free_size(b bytes, p int, h Head) int
+    pad := b[p + 2].to_int().shr(1).bit_and(1)
+    for q in p + 4..(p + 4096).min(b.len() - 4)
+        if nx := head_at(b, q, 1)
+            if nx.kbps == 0 and same_stream(h, nx)
+                return q - p - pad
+    0
+
+## The side information: main_data_begin and the granules, granule-major.
+fn side_info(mut br Br, h Head)(int, List[Gr]) ! audio.AudioError
+    nch := h.nch
+    ngr := if h.mpeg1 then 2 else 1
+    mut mdb := 0
+    mut scfsi := List[int]()
+    if h.mpeg1
+        mdb = br.bits(9)
+        br.bits(if nch == 1 then 5 else 3)
+        for _ in 0..nch
+            scfsi.push(br.bits(4))
+    else
+        mdb = br.bits(8)
+        br.bits(nch)
+    mut out := List[Gr]()
+    for g in 0..ngr
+        for ch in 0..nch
+            part23 := br.bits(12)
+            big := br.bits(9)
+            if big > 288
+                return audio.AudioError(why: "mp3: bad big_values")
+            gain := br.bits(8)
+            sfc := br.bits(if h.mpeg1 then 4 else 9)
+            mut block := 0
+            mut mixed := false
+            mut tables := [0, 0, 0]
+            mut regions := [0, 0, 255]
+            mut subgain := [0, 0, 0]
+            mut layout := 0
+            mut nlong := 22
+            mut nshort := 0
+            mut si := if g == 1 and h.mpeg1 then scfsi[ch] else 0
+            if br.bit() == 1
+                block = br.bits(2)
+                if block == 0
+                    return audio.AudioError(why: "mp3: bad block type")
+                mixed = br.bit() == 1
+                regions = [7, 255, 255]
+                if block == 2
+                    si = 0
+                    if not mixed
+                        regions[0] = 8
+                        layout = 1
+                        nlong = 0
+                        nshort = 39
+                    else
+                        layout = 2
+                        nlong = if h.mpeg1 then 8 else 6
+                        nshort = 30
+                tables[0] = br.bits(5)
+                tables[1] = br.bits(5)
+                for w in 0..3
+                    subgain[w] = br.bits(3)
+            else
+                for r in 0..3
+                    tables[r] = br.bits(5)
+                regions[0] = br.bits(4)
+                regions[1] = br.bits(3)
+            preflag := if h.mpeg1 then br.bit() == 1 else sfc >= 500
+            out.push(Gr(
+                part23: part23,
+                big: big,
+                gain: gain,
+                sfc: sfc,
+                block: block,
+                mixed: mixed,
+                tables: tables,
+                regions: regions,
+                subgain: subgain,
+                preflag: preflag,
+                sfscale: br.bit(),
+                c1: br.bit(),
+                scfsi: si,
+                layout: layout,
+                nlong: nlong,
+                nshort: nshort,
+            ))
+    (mdb, out)
+
+## The band widths of a granule (ending in 0) at entry `i`.
+fn width(gr Gr, h Head, i int) int
+    if gr.layout == 0
+        return D_LONG[h.lsf_table * 23 + i]
+    if gr.layout == 1
+        return D_SHORT[h.lsf_table * 40 + i]
+    D_MIXED[h.lsf_table * 40 + i]
+
+## Reads the scalefactors of a granule into `iscf` (one an entry of the band widths) and the
+## intensity positions into `ist` (`ist_at` onwards; 255 marks an illegal position). A band
+## whose scfsi bit is set keeps the value of the first granule, which `ist` still holds.
+fn scalefactors(mut br Br, gr Gr, h Head, ch int, mut iscf List[int], mut ist List[int], ist_at int)
+    mut sizes := [0, 0, 0, 0]
+    part := gr.layout
+    row := if part == 0 then 0 elif part == 2 then 1 else 2
+    mut k := 0
+    mut scfsi := gr.scfsi
+    mut lsf := false
+    if h.mpeg1
+        sizes = [SLEN1[gr.sfc], SLEN1[gr.sfc], SLEN2[gr.sfc], SLEN2[gr.sfc]]
+    else
+        lsf = true
+        istc := if h.is and ch == 1 then 1 else 0
+        mut sfc := gr.sfc.shr(istc)
+        k = istc * 12
+        while sfc >= 0
+            mut modprod := 1
+            mut i := 3
+            while i >= 0
+                sizes[i] = sfc / modprod % SCF_MOD[k + i]
+                modprod *= SCF_MOD[k + i]
+                i -= 1
+            sfc -= modprod
+            k += 4
+        scfsi = 0
+    mut at := 0
+    for p in 0..4
+        cnt := SCF_PARTS[row * 28 + k + p]
+        if cnt == 0
+            break
+        if scfsi.shr(3 - p).bit_and(1) == 1
+            for j in at..at + cnt
+                iscf[j] = ist[ist_at + j]
+        else
+            bits := sizes[p]
+            mx := if lsf then 1.shl(bits) - 1 else -1
+            for j in at..at + cnt
+                s := if bits == 0 then 0 else br.bits(bits)
+                iscf[j] = s
+                ist[ist_at + j] = if bits > 0 and s == mx then 255 else s
+        at += cnt
+    for j in at..at + 3
+        if j < 40
+            iscf[j] = 0
+            ist[ist_at + j] = 0
+
+## The dequantizing gain of every band entry from the scalefactors.
+fn band_gains(gr Gr, h Head, mut iscf List[int]) List[float]
+    shift := gr.sfscale + 1
+    n := gr.nlong + gr.nshort
+    if gr.nshort > 0
+        sh := 3 - shift
+        mut i := 0
+        while i < gr.nshort
+            for w in 0..3
+                iscf[gr.nlong + i + w] += gr.subgain[w].shl(sh)
+            i += 3
+    elif gr.preflag
+        for i in 0..10
+            iscf[11 + i] += PRETAB[i]
+    gexp := gr.gain - 210 - (if h.ms then 2 else 0)
+    [2.0.pow((gexp - iscf[i].shl(shift)).to_float() / 4.0) for i in 0..n]
+
+## Huffman decoding and dequantization of one granule into `xr[at..at + 576]`; reading stops
+## at bit `limit`.
+fn huffman(mut br Br, gr Gr, h Head, gains List[float], mut xr List[float], at int, limit int)
+    mut dst := at
+    mut sfb := 0
+    mut scf := 0
+    mut big := gr.big
+    mut ireg := 0
+    mut one := 0.0
+    mut np := 0
+    while big > 0 and br.pos <= limit and ireg < 3
+        t := gr.tables[ireg]
+        mut cnt := gr.regions[ireg]
+        ireg += 1
+        lin := LINBITS[t]
+        size := SIZES[t]
+        while true
+            np = width(gr, h, sfb) / 2
+            sfb += 1
+            mut pairs := big.min(np)
+            one = gains[scf]
+            scf += 1
+            while pairs > 0 and br.pos <= limit
+                v := if t == 0 then 0 else br.huff(t)
+                for j in 0..2
+                    mut q := 0
+                    if size > 0
+                        q = if j == 0 then v / size else v % size
+                    if lin > 0 and q == 15
+                        q += br.bits(lin)
+                    mut x := 0.0
+                    if q > 0
+                        x = POW43[q.min(MAX_IX)] * one
+                        if br.bit() == 1
+                            x = -x
+                    xr[dst] = x
+                    dst += 1
+                pairs -= 1
+            if pairs > 0
+                dst += pairs * 2
+            big -= np
+            cnt -= 1
+            if big <= 0 or cnt < 0
+                break
+    ## count1: quadruples of 0 or ±1 until the granule's bits end
+    np = 1 - big
+    ctab := if gr.c1 == 1 then 33 else 32
+    end := at + 576
+    outer: while dst + 4 <= end
+        v := br.huff(ctab)
+        if br.pos > limit
+            break
+        for s in 0..4
+            if s == 0 or s == 2
+                np -= 1
+                if np == 0
+                    np = width(gr, h, sfb) / 2
+                    sfb += 1
+                    if np == 0
+                        break outer
+                    one = gains[scf]
+                    scf += 1
+            if v.shr(3 - s).bit_and(1) == 1
+                xr[dst + s] = if br.bit() == 1 then -one else one
+        dst += 4
+    br.pos = limit
+
+## Mid/side over `n` lines from `a` (left) and `a + 576` (right).
+fn mid_side_lines(mut xr List[float], a int, n int)
+    for i in a..a + n
+        l := xr[i]
+        r := xr[i + 576]
+        xr[i] = l + r
+        xr[i + 576] = l - r
+
+## Intensity stereo with mid/side in the bands below it (minimp3's L3_intensity_stereo).
+fn intensity(mut xr List[float], base int, mut ist List[int], ist_at int, gr Gr, gr1 Gr, h Head)
+    n := gr.nlong + gr.nshort
+    mut maxb := [-1, -1, -1]
+    mut off := base + 576
+    for i in 0..n
+        w := width(gr, h, i)
+        for k in 0..w
+            if xr[off + k] != 0.0
+                maxb[i % 3] = i
+                break
+        off += w
+    if gr.nlong > 0
+        m := maxb[0].max(maxb[1]).max(maxb[2])
+        maxb = [m, m, m]
+    blocks := if gr.nshort > 0 then 3 else 1
+    for i in 0..blocks
+        dflt := if h.mpeg1 then 3 else 0
+        itop := n - blocks + i
+        prev := itop - blocks
+        ist[ist_at + itop] = if maxb[i] >= prev then dflt else ist[ist_at + prev]
+    maxpos := if h.mpeg1 then 7 else 64
+    sh := gr1.sfc.bit_and(1)
+    mut at := base
+    mut i := 0
+    while true
+        w := width(gr, h, i)
+        if w == 0
+            break
+        ipos := ist[ist_at + i]
+        if i > maxb[i % 3] and ipos < maxpos
+            s := if h.ms then 1.41421356 else 1.0
+            mut kl := 0.0
+            mut kr := 0.0
+            if h.mpeg1
+                kl = IS_PAN[2 * ipos]
+                kr = IS_PAN[2 * ipos + 1]
+            else
+                kl = 1.0
+                kr = 2.0.pow(-((ipos + 1).shr(1).shl(sh)).to_float() / 4.0)
+                if ipos.bit_and(1) == 1
+                    kl = kr
+                    kr = 1.0
+            for k in at..at + w
+                x := xr[k]
+                xr[k + 576] = x * kr * s
+                xr[k] = x * kl * s
+        elif h.ms
+            mid_side_lines(mut xr, at, w)
+        at += w
+        i += 1
+
+## Short blocks from bitstream order (band, window, line) to subband order (line, window).
+fn reorder(mut xr List[float], from int, gr Gr, h Head)
+    mut out := List[float]()
+    mut src := from
+    mut i := gr.nlong
+    while true
+        len := width(gr, h, i)
+        if len == 0
+            break
+        for k in 0..len
+            out.push(xr[src + k])
+            out.push(xr[src + len + k])
+            out.push(xr[src + 2 * len + k])
+        src += 3 * len
+        i += 3
+    for k in 0..out.len()
+        xr[from + k] = out[k]
+
+## The aliasing butterflies between the first `bands + 1` subbands.
+fn antialias(mut xr List[float], at int, bands int)
+    for b in 0..bands
+        base := at + 18 * b
+        for i in 0..8
+            u := xr[base + 18 + i]
+            d := xr[base + 17 - i]
+            xr[base + 18 + i] = u * AA_CS[i] - d * AA_CA[i]
+            xr[base + 17 - i] = d * AA_CS[i] + u * AA_CA[i]
+
+## The inverse MDCT, windowing and overlap of one granule of one channel: `xr[at..]` becomes
+## 32 subbands of 18 samples, with the frequency inversion of the odd subbands.
+fn imdct(mut xr List[float], at int, mut ov List[float], ov_at int, block int, nlong int)
+    mut z := [0.0 for _ in 0..36]
+    for sb in 0..32
+        base := at + 18 * sb
+        if block == 2 and sb >= nlong
+            for i in 0..36
+                z[i] = 0.0
+            for w in 0..3
+                for i in 0..12
+                    mut s := 0.0
+                    for k in 0..6
+                        s += IMDCT_S[i * 6 + k] * xr[base + 3 * k + w]
+                    z[6 + 6 * w + i] += s * WIN_SHORT[i]
+        else
+            win := if block == 2
+                or block == 0
+                or sb < nlong then WIN_N elif block == 1 then WIN_START else WIN_STOP
+            ## y[17 - i] = -y[i] and y[53 - i] = y[i]: only y[9..27] are summed
+            for r in 0..18
+                mut s := 0.0
+                row := r * 18
+                for k in 0..18
+                    s += IMDCT_L[row + k] * xr[base + k]
+                i := r + 9
+                z[i] = s * win[i]
+                if i < 18
+                    z[17 - i] = 0.0 - s * win[17 - i]
+                else
+                    z[53 - i] = s * win[53 - i]
+        o := ov_at + 18 * sb
+        for i in 0..18
+            v := z[i] + ov[o + i]
+            ov[o + i] = z[18 + i]
+            xr[base + i] = if sb % 2 == 1 and i % 2 == 1 then -v else v
+
+## The synthesis filterbank: 18 slots of 32 subband samples (`xr[at + 18 * sb + t]`) to 576
+## samples of channel `ch`, written to `pcm[ch * 576..]`.
+fn synth(xr List[float], at int, mut v List[float], mut voff List[int], ch int, mut pcm List[float])
+    vb := ch * 1024
+    mut tt := [0.0 for _ in 0..32]
+    mut xx := [0.0 for _ in 0..32]
+    for t in 0..18
+        off := (voff[ch] - 64).bit_and(1023)
+        voff[ch] = off
+        ## V[i] = X[16 + i] for i < 16, -X[48 - i] up to 48, -X[i - 48] above (X[32] = 0)
+        dct32(xr, at, t, mut tt, mut xx)
+        for m in 0..32
+            s := xx[m]
+            if m >= 16
+                v[vb + off + m - 16] = s
+            if m > 0
+                v[vb + off + 48 - m] = 0.0 - s
+            if m < 16
+                v[vb + off + 48 + m] = 0.0 - s
+        v[vb + off + 16] = 0.0
+        for j in 0..32
+            mut s := 0.0
+            for i in 0..8
+                s += SYNTH_D[64 * i + j] * v[vb + (off + 128 * i + j).bit_and(1023)]
+                s += SYNTH_D[64 * i + 32 + j] * v[vb + (off + 128 * i + 96 + j).bit_and(1023)]
+            pcm[ch * 576 + t * 32 + j] = s
+
+## The bytes of a frame's side information.
+fn side_size(h Head) int
+    if h.mpeg1 then (if h.nch == 1 then 17 else 32) else (if h.nch == 1 then 9 else 17)
+
+## The delay and padding of a LAME (or Lavf/Lavc) tag in an Info/Xing frame at `p`, and its
+## frame count: (delay, padding, frames), or none when the frame is not an Info frame.
+fn xing(b bytes, p int, h Head)(int, int, int)?
+    x := p + 4 + side_size(h)
+    if x + 8 > b.len()
+        return none
+    tag := b[x..x + 4]
+    if not (tag.starts_with(b"Xing") or tag.starts_with(b"Info"))
+        return none
+    flags := b.u32_be(x + 4)
+    mut q := x + 8
+    mut frames := -1
+    if flags.bit_and(1) != 0
+        frames = b.u32_be(q)
+        q += 4
+    if flags.bit_and(2) != 0
+        q += 4
+    if flags.bit_and(4) != 0
+        q += 100
+    if flags.bit_and(8) != 0
+        q += 4
+    if q + 24 <= b.len() and q + 24 <= p + h.size
+        enc := b[q..q + 4]
+        if enc.starts_with(b"LAME") or enc.starts_with(b"Lavf") or enc.starts_with(b"Lavc")
+            v := b[q + 21].to_int() * 65536 + b[q + 22].to_int() * 256 + b[q + 23].to_int()
+            return (v.shr(12), v.bit_and(4095), frames)
+    (-1, -1, frames)
+
+## The iTunSMPB comment of the ID3v2 tag at the start (priming samples and length), as
+## (delay, samples); none when there is none.
+fn itunsmpb(b bytes, tag_end int)(int, int)?
+    at := b[0..tag_end].find(b"iTunSMPB") else return none
+    s := b[at + 9..(at + 120).min(tag_end)].text()
+    words := s.words()
+    if words.len() < 4
+        return none
+    delay := hex_value(words[1]) else return none
+    total := hex_value(words[3]) else return none
+    (delay, total)
+
+## An MP3 file (MPEG-1, 2 or 2.5 Layer III, constant or variable bit rate) as a clip
+## (std.audio.37). An ID3v2 tag at the start and an ID3v1 tag at the end are skipped. The
+## gapless numbers of a LAME tag (as FFmpeg reads them) or of an iTunSMPB comment trim the
+## encoder's delay and padding; without them every decoded sample is kept. A frame whose bit
+## reservoir is missing (a stream cut mid-way) decodes as silence.
+pub fn decode(b bytes) audio.Clip ! audio.AudioError
+    tag_end := tags_end(b)
+    mut pos := tag_end
+    ## the first header that a second matching header follows
+    mut first := none
+    mut free := 0
+    while pos + 4 <= b.len()
+        if h1 := head_at(b, pos, 0)
+            mut hd := h1
+            if hd.kbps == 0
+                free = free_size(b, pos, hd)
+                if free > 0
+                    hd = head_at(b, pos, free) else hd
+            if hd.size > 0
+                if pos + hd.size == b.len()
+                    first = hd
+                    break
+                if nx := head_at(b, pos + hd.size, free)
+                    if same_stream(hd, nx)
+                        first = hd
+                        break
+        pos += 1
+    h0 := first else
+        return audio.AudioError(why: "mp3: no MPEG Layer III frames")
+    nch := h0.nch
+    spf := if h0.mpeg1 then 1152 else 576
+    mut skip := 0
+    mut keep := -1
+    mut lame := false
+    if x := xing(b, pos, h0)
+        delay, padding, frames := x
+        if delay >= 0
+            lame = true
+            skip = delay + 529
+            if frames > 0
+                keep = frames * spf - delay - padding
+        pos += h0.size
+    if not lame
+        if sm := itunsmpb(b, tag_end)
+            skip = sm.0
+            keep = sm.1
+    mut resv := List[u8]()
+    mut xr := [0.0 for _ in 0..1152]
+    mut iscf := [0 for _ in 0..40]
+    mut ist := [0 for _ in 0..80]
+    ## the spectra of every granule (two channels of 576 lines), then the filterbanks run
+    ## on every core over runs of granules
+    mut spec := List[float]()
+    mut kinds := List[int]()
+    end := if b.len() >= 128
+        and b[b.len() - 128..b.len() - 125].starts_with(b"TAG") then b.len() - 128 else b.len()
+    while pos + 4 <= end
+        h := head_at(b, pos, free) else
+            pos += 1
+            continue
+        if not same_stream(h, h0)
+            pos += 1
+            continue
+        side_at := pos + 4 + (if h.crc then 2 else 0)
+        ## the last frame may be cut short: its missing bytes read as zeros
+        frame_end := (pos + h.size).min(end)
+        if side_at + side_size(h) > frame_end
+            break
+        mut br := Br(data: b, pos: side_at * 8)
+        mdb, grs := side_info(mut br, h)?
+        main_at := br.pos / 8
+        main := b[main_at..frame_end]
+        ngr := if h.mpeg1 then 2 else 1
+        ## A reservoir that starts before the stream (a cut file) reads as zeros, and the
+        ## granules whose bits begin there decode as silence, as FFmpeg does.
+        missing := (mdb - resv.len()).max(0) * 8
+        mut data := [0.to_u8() for _ in 0..missing / 8]
+        data.extend(resv.slice(resv.len() - (mdb - missing / 8)))
+        data.push_bytes(main)
+        mut md := Br(data: bytes.from_list(data), pos: 0)
+        fch := h.nch
+        for g in 0..ngr
+            for i in 0..1152
+                xr[i] = 0.0
+            lost := md.pos < missing
+            for ch in 0..fch
+                gr := grs[g * fch + ch]
+                limit := md.pos + gr.part23
+                scalefactors(mut md, gr, h, ch, mut iscf, mut ist, ch * 40)
+                gains := band_gains(gr, h, mut iscf)
+                huffman(mut md, gr, h, gains, mut xr, ch * 576, limit)
+            if lost
+                for i in 0..1152
+                    xr[i] = 0.0
+            if fch == 2
+                if h.is
+                    intensity(mut xr, 0, mut ist, 40, grs[g * 2], grs[g * 2 + 1], h)
+                elif h.ms
+                    mid_side_lines(mut xr, 0, 576)
+            for ch in 0..fch
+                gr := grs[g * fch + ch]
+                nlong := (if gr.mixed then 2 else 0).shl(if h.lsf_table == 1 then 1 else 0)
+                mut aa := 31
+                if gr.nshort > 0
+                    aa = nlong - 1
+                    reorder(mut xr, ch * 576 + 18 * nlong, gr, h)
+                antialias(mut xr, ch * 576, aa)
+                kinds.push(gr.block * 8 + nlong)
+            if fch == 1
+                kinds.push(0)
+            kinds.push(fch)
+            spec.extend(xr)
+        resv.push_bytes(main)
+        if resv.len() > 1024
+            resv = resv.slice(resv.len() - 512)
+        pos += h.size
+    ngran := kinds.len() / 3
+    runs := (ngran + RUN - 1) / RUN
+    parts := [render(spec, kinds, nch, r * RUN, (r * RUN + RUN).min(ngran)) par for r in 0..runs]
+    mut total := 0
+    for p in parts
+        total += p.len() / nch
+    first_frame := skip.min(total)
+    count := if keep >= 0 then (total - first_frame).min(keep) else total - first_frame
+    ## one copy of the kept samples
+    mut out := List[float]()
+    mut at := 0
+    lo := first_frame * nch
+    hi := (first_frame + count) * nch
+    for p in parts
+        a := (lo - at).max(0)
+        e := (hi - at).min(p.len())
+        if a < e
+            out.extend(p.slice(a, e))
+        at += p.len()
+    audio.Clip(rate: h0.rate, channels: nch, samples: out)
+
+## Granules a task of the filterbanks renders.
+RUN := 48
+
+## Granules `g0..g1` of the spectra as interleaved samples of `nch` channels. The two
+## granules before `g0` run first, so the overlap and the synthesis state are exactly those
+## of a run from the start. `kinds` holds three entries a granule: block type * 8 + long
+## subbands for each channel, then the granule's channel count.
+fn render(spec List[float], kinds List[int], nch int, g0 int, g1 int) List[float]
+    mut xr := [0.0 for _ in 0..1152]
+    mut ov := [0.0 for _ in 0..1152]
+    mut vbuf := [0.0 for _ in 0..2048]
+    mut voff := [0, 0]
+    mut pcm := [0.0 for _ in 0..1152]
+    mut out := List[float]()
+    for g in (g0 - 2).max(0)..g1
+        for i in 0..1152
+            xr[i] = spec[g * 1152 + i]
+        fch := kinds[3 * g + 2]
+        for ch in 0..fch
+            k := kinds[3 * g + ch]
+            imdct(mut xr, ch * 576, mut ov, ch * 576, k / 8, k % 8)
+            synth(xr, ch * 576, mut vbuf, mut voff, ch, mut pcm)
+        if g < g0
+            continue
+        ## a frame in another channel mode than the first: mono doubled, stereo mixed
+        for i in 0..576
+            if fch == nch
+                for ch in 0..nch
+                    out.push(pcm[ch * 576 + i])
+            elif nch == 2
+                out.push(pcm[i])
+                out.push(pcm[i])
+            else
+                out.push((pcm[i] + pcm[576 + i]) * 0.5)
+    out
+
+## Where the audio starts: after an ID3v2 tag (and any tags that follow it directly).
+fn tags_end(b bytes) int
+    mut p := 0
+    while p + 10 <= b.len() and b[p..p + 3].starts_with(b"ID3")
+        footer := if b[p + 5].to_int().bit_and(16) != 0 then 10 else 0
+        mut size := 0
+        for i in 0..4
+            size = size * 128 + b[p + 6 + i].to_int().bit_and(127)
+        p += 10 + size + footer
+    p.min(b.len())
+
+## The value of hexadecimal digits `s`.
+fn hex_value(s str) int?
+    mut v := 0
+    for c in s.chars()
+        d := c.to_digit(16) else return none
+        v = v * 16 + d
+    v

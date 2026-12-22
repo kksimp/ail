@@ -645,7 +645,8 @@ buffer, and after committing it `step` encodes the next token's buffer while the
 the next call with the same options writes its inputs and commits that buffer at once). `Device.prepare(chunks, opts)` encodes
 chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
 as `run_chunks_with` does (`Device.submit_chunks(chunks, opts)` commits each chunk as it is encoded, as `run_chunks_with`, and
-returns the `Prepared` without waiting); after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
+returns the `Prepared` without waiting; on CUDA it launches the jobs and returns, and `wait_prepared` waits for them; on Vulkan
+it waits before returning; until `wait_prepared` the program writes no buffer the jobs read and runs nothing else on the device); after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
 the first's start (0 when the device reports none). `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
@@ -905,8 +906,8 @@ precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/ca
 float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps and batches of 2, 4 and 8
 with steps.
 `quant.gemm_k_pipeline(dev, fmt, bt, halfw)` and `quant.gemm_k_job(p, w, x, bias, out, rows, cols, ntok, hasb, bt, ostride,
-obase, offs)` are the same product of a GGUF K-quant matrix in the file's blocks (`fmt` 4 Q4_K, 6 Q6_K, `cols` a multiple of
-256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
+obase, offs)` are the same product of a GGUF K-quant or Q8_0 matrix in the file's blocks (`fmt` 4 Q4_K, 6 Q6_K, 8 Q8_0, `cols` a
+multiple of 256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
 matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one), except
 with `AIL_GPU_KQ_SMALL` N a batch of up to N tokens (at most 8; 0, the default, never), which takes the decode step's
 K-quant product with `f32` activations once a token, the bias added as its residual (kksimp/ail#2508).
@@ -1028,6 +1029,59 @@ the batch's tokens against the steps'. *(ADR pending)*
 of the key at position `t` for the query at `p` gains `slope * (t - p)` after the scale and before the soft cap and the
 window, in `Decoder.step` and `Prefiller.run` (`attn_scores_opt_tok_f32`). A model with it is not `plain()`.
 tests/cases/std_gpu_token_ln.ail covers it. *(ADR pending)*
+
+**std.gpu.66** — *(experimental)* `std.gpu.dit`: the pieces of a diffusion transformer block beside
+the products (`quant.gemm_f_job_threads`) and the flash attention. `dit.open(dev)` compiles `DitKernels`; its jobs are
+`ln_mod` (layer norm with no weight, then `* (1 + scale) + shift` read from a modulation vector at two offsets),
+`norm_rope` (each head's RMS norm with a weight, then each interleaved pair turned by a row of cos and sin tables;
+`hd / 2` a power of two up to 256), `add_gated` (`x += gate * y`, the gate a row of the modulation vector), `swiglu`,
+`cols` (a column range of token-major rows into another's) and `half` (to half precision, the layout the flash attention
+reads), and for the music DiT `rms_mod` (RMS norm with a weight, then the same modulation; zeros give the plain norm),
+`norm_rope_h` (`norm_rope` with the halves of a head paired, `List.rope`'s rotation) and `attn` (f32 attention of query
+heads over key heads in place in token-major rows, every position or a symmetric window of `win` either side when the
+keys outnumber it; one threadgroup of 32 a query head). f32 in the GPU's order, not the CPU's bits. Plain threadgroup
+kernels: Metal and Vulkan (std.gpu.61).
+`attn_flash_mx` attends every query to every key when the batch sits past the keys: `pos0 = n - 1`, `ntok = n`, one part
+of `span = n`. tests/cases/std_gpu_dit.ail checks each job against the same arithmetic on the CPU. *(ADR 1639)*
+
+## 1-D convolutions (`std.gpu.conv`)
+
+**std.gpu.67** — *(experimental)* `use std.gpu.conv`: `conv.open(dev)?` compiles `conv_win_f32`, the product of f32
+weights (`heads` rows of `k` numbers) with f32 activations read as overlapping windows, so a 1-D conv needs no im2col copy
+(kksimp/ail#2814). `cv.job(w, x, b, sa, sib, res, out, s)` is one dispatch for `run_all`, sized by a `conv.Shape`: key `t`
+(of `n`) is `k` numbers of `x` from element `xbase + t * step`, read `ch` at a time from rows `rj` elements apart, so with
+time-major rows of `ch` channels and tap-major weights (`std.audio.conv`'s layout) `step = stride * ch` and `rj = dil * ch`
+make a conv of any stride and dilation. With `snake` each number `v` is read as `v + sib[c] * sin(sa[c] * v)^2`, `c` its
+place modulo `ch`; then `bias` adds `b[h]` and `res` adds `res` at the output's place. Output `(t, h)` goes to row
+`t * om + oa + h / pw`, column `h % pw` (`ostride` numbers a row), and rows outside `0..orows` are dropped: a plain conv has
+`pw = heads`, `om = 1`, `oa = 0`, and a transposed conv by `s` with kernel `2 s` is one job of `s * oc` heads (phase `r`,
+channel `o` at head `r * oc + o`) over keys of two input rows with `pw = oc`, `om = s`, `oa = -s / 2`. Every element read
+must lie inside `x` (pad with zero rows; the snake of 0 is 0). Threadgroups of 256 threads make tiles of 128 keys by 128
+heads (8 x 8 f32 sums a thread, 8 numbers a step), and convs of at most 16 heads tiles of 256 keys by 16 heads;
+`AIL_GPU_CONV_TILE=64` takes 64 x 64 tiles (4 x 4 a thread) for every conv. Sums are fused multiply-adds in the order of
+the `k` numbers, the same in every tile; no bit promise against the CPU. It runs on Metal, and where
+`dev.msl()` on Vulkan and CUDA through `std.gpu.msl`. `tools/gpu/test_convwin.sh` runs the kernel as C++ against convs in
+double; tests/cases/std_gpu_conv.ail checks its translation on every host and, where a device runs it, plain, strided,
+dilated and transposed convs within `1e-3` of convs computed in AIL. *(ADR pending)*
+
+```ail rules=std.gpu.67 norun
+use std.gpu
+use std.gpu.conv
+
+fn main() ! gpu.GpuError
+    dev := gpu.open()?
+    cv := conv.open(dev)?
+    # a k3 conv of 2 channels to 1 over 4 rows, padding 1: rows 0 and 5 of x are zero
+    x := dev.buffer(12 * 4)?
+    x.write_f32([0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.0, 0.0])
+    w := dev.buffer(6 * 4)?
+    w.write_f32([1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
+    out := dev.buffer(4 * 4)?
+    s := conv.Shape(n: 4, heads: 1, k: 6, step: 2, xbase: 0, ch: 2, rj: 2, ostride: 1, om: 1, oa: 0, orows: 4, pw: 1,
+        snake: false, res: false, bias: false)
+    dev.run_all([cv.job(w, x, w, w, w, w, out, s)])?
+    print(out.read_f32(4))
+```
 
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 

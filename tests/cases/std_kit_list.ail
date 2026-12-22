@@ -1,0 +1,65 @@
+## std.kit.7: the list module of the widget kit, driven with no host.
+use std.app
+use std.kit
+use std.kit.list
+
+fn songs() List[list.Row]
+    [
+        list.header("wip", "In progress · 2"),
+        list.row("a", 44.0),
+        list.row("b", 44.0),
+        list.header("done", "Released · 1"),
+        list.row("c", 44.0),
+    ]
+
+fn layout_places_rows_in_view()
+    mut l := list.list_state(Sidebar)
+    l.selected = "b"
+    fr := l.layout(songs(), 0.0, 0.0, 260.0, 100.0, 0.0)
+    assert_eq([r.id for r in fr.rows], ["wip", "a", "b"])
+    assert_eq(fr.rows[1].y, list.LIST_PAD + list.HEADER_H)
+    assert(fr.rows[2].selected, "b is selected")
+    assert(not fr.rows[1].selected, "a is not")
+
+fn folding_hides_a_section()
+    mut l := list.list_state(Sidebar)
+    assert(l.click("head:wip"), "header click is the list's")
+    assert_eq([r.id for r in l.shown(songs())], ["wip", "done", "c"])
+    _ := l.click("head:wip")
+    assert_eq(l.shown(songs()).len(), 5)
+
+fn arrows_move_and_reveal()
+    mut l := list.list_state(Sidebar)
+    _ := l.layout(songs(), 0.0, 0.0, 260.0, 60.0, 0.0)
+    assert(l.key(songs(), "down", 0.0), "down")
+    assert_eq(l.selected, "a")
+    _ := l.key(songs(), "end", 0.0)
+    assert_eq(l.selected, "c")
+    # c's bottom: 6 + 28 + 44 + 44 + 28 + 44 = 194, in a 60-point view.
+    assert_eq(l.scroll.y, 134.0)
+    _ := l.key(songs(), "up", 0.0)
+    assert_eq(l.selected, "b")
+    assert(not l.key(songs(), "x", 0.0), "other keys pass")
+
+fn draw_adds_hits_and_selection()
+    mut l := list.list_state(Inset)
+    l.selected = "a"
+    p := kit.Palette.light()
+    mut c := kit.Canvas.new()
+    fr := l.layout(songs(), 0.0, 0.0, 260.0, 400.0, 0.0)
+    l.draw_back(mut c, fr, p)
+    l.draw_front(mut c, fr, p, 0.0)
+    assert_eq(c.at(100.0, list.LIST_PAD + list.HEADER_H + 10.0), "row:a")
+    assert_eq(c.at(100.0, list.LIST_PAD + 5.0), "head:wip")
+    assert(l.click(c.at(100.0, list.LIST_PAD + list.HEADER_H + 50.0)), "a row")
+    assert_eq(l.selected, "b")
+
+fn main()
+    layout_places_rows_in_view()
+    print("layout_places_rows_in_view")
+    folding_hides_a_section()
+    print("folding_hides_a_section")
+    arrows_move_and_reveal()
+    print("arrows_move_and_reveal")
+    draw_adds_hits_and_selection()
+    print("draw_adds_hits_and_selection")

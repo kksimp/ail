@@ -1,0 +1,56 @@
+## std.mp4.1-4: a two-picture H.264 track (from std.video.h264) and a short AAC track
+## (from std.audio.aac) written to MP4; prints the box tree, the movie timescale and the edit lists.
+## ffprobe read the file as h264 High + aac LC, 2 frames, when this golden was made.
+use std.media.mp4
+use std.video.h264
+use std.audio.aac
+
+fn boxes(f List[u8], from int, to int, depth int, mut out List[str])
+    mut at := from
+    while at + 8 <= to
+        size := f.u32_be(at)
+        kind := bytes.from_list(f[(at + 4)..(at + 8)]).to_str() else "????"
+        out.push("{"  ".repeat(depth)}{kind} {size}")
+        if ["moov", "trak", "mdia", "minf", "stbl", "edts", "dinf"].contains(kind)
+            boxes(f, at + 8, at + size, depth + 1, mut out)
+        at += size
+
+## Offsets of each `kind` box (its size field), searched as bytes.
+fn find_all(f List[u8], kind str) List[int]
+    k := kind.to_bytes().to_list()
+    mut out := List[int]()
+    for at in 4..(f.len() - 4)
+        if f[at] == k[0] and f[at + 1] == k[1] and f[at + 2] == k[2] and f[at + 3] == k[3]
+            out.push(at - 4)
+    out
+
+fn main()
+    mut e := h264.encoder(32, 32, 30)
+    e.bframes = 0
+    mut w := mp4.writer(32, 32, 30)
+    for t in 0..2
+        y := bytes.from_list([((i % 32) * 7 + t * 9).to_u8() for i in 0..1024])
+        uv := bytes.from_list([128.to_u8() for _ in 0..256])
+        for c in e.encode(y, uv, uv)
+            w.add_video(c.data, c.index, c.key)
+    for c in e.flush()
+        w.add_video(c.data, c.index, c.key)
+    mut a := aac.encoder(44100, 2, 128000)
+    w.set_audio(44100, 2, 128000)
+    w.audio_delay = a.delay()
+    w.audio_length = 2205
+    mut units := a.encode([0.0 for _ in 0..4410])
+    units.extend(a.flush())
+    for u in units
+        w.add_audio(u)
+    f := w.finish()
+    mut out := List[str]()
+    boxes(f, 0, f.len(), 0, mut out)
+    for l in out
+        if not l.contains("mdat")
+            print(l)
+    print("audio units {units.len()}, {f.len()} bytes")
+    # the movie timescale is the audio's rate, so the audio's edit list ends on sample 2205
+    mv := find_all(f, "mvhd")[0]
+    print("movie timescale {f.u32_be(mv + 20)}, duration {f.u32_be(mv + 24)}")
+    print("edit lists {[f.u32_be(at + 16) for at in find_all(f, "elst")]}")

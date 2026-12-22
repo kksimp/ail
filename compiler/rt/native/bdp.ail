@@ -13,8 +13,20 @@
 ## 8 is added where the environment has `AIL_ROWS4=0` (`rows4_ok` is then false: a switch for timing the fused `rows_u4i8`
 ## kernels against the two-step path, rt/native/rows.ail); `dp_level` is the value without it. Bits 4 and 5 belong to
 ## `sha_hw_on` (hash_sha_hw.ail) and bits 6 and 7 to `aes_hw_on` (tls_aes_hw.ail): the dot product answer is the low
-## four bits, and each side keeps the others' bits.
+## four bits, and each side keeps the others' bits. Bits 12 and 13 belong to `pf_nta`. Each stores its bits with
+## `dp_bits`, so that two threads filling different bits at the same time keep both.
 DOTPROD_OK := 72
+
+## Replaces the bits of `DOTPROD_OK` outside `keep` with `set`, in one atomic step: a load and a store could put back
+## a word read before another thread stored its own bits there (`dp_ok` and `pf_nta` are asked by the first decode
+## tasks of every thread at once), and that answer would then be asked again, or a kernel picked on a stale one.
+fn dp_bits(keep int, set int)
+    p := global(DOTPROD_OK)
+    mut old := load64(p)
+    mut got := atomic_cas(p, old, old.bit_and(keep).bit_or(set))
+    while got != old
+        old = got
+        got = atomic_cas(p, old, old.bit_and(keep).bit_or(set))
 
 ## True when the dot product kernels may run. `dotprod_ok` (bmq.ail) walks the process's auxiliary vector on Linux, so
 ## the answer is kept in a global slot: a row of `sums_q4_0` is worth less time than that walk.
@@ -40,7 +52,7 @@ fn dp_ok() bool
         r := env_raw("AIL_ROWS4")
         if str_addr(r) != 0 and load64(str_addr(r)) == 1 and load8(str_addr(r) + 16) == 48
             v += 8
-        store64(p, v.bit_or(load64(p).bit_and(-16)))
+        dp_bits(-16, v)
     v = v & 7
     v == 1 or v == 3 or v == 4
 
@@ -112,6 +124,36 @@ fn vnni_ok() int
     while load64(e) != 0
         e += 8
     0
+
+## 1 when the CPU is AMD's (CPUID vendor "AuthenticAMD"), else 0: assembled on x86-64 (compiler/x64/kernels_dp1.ail); the
+## other targets do not call it. A loop, as `vnni_ok`, so that the call is not folded to a constant.
+fn cpu_amd() int
+    mut e := os_envp()
+    while load64(e) != 0
+        e += 8
+    0
+
+## Whether the one-token K-quant kernels (`vec_rows4q_*`, `vec_rows4q6f*`) prefetch weights with `prefetchnta` rather
+## than `prefetcht0` (compiler/x64/kernels_rows4q.ail, `pf_lines`): on x86-64 AMD CPUs, where decode streaming weights
+## from memory measured 2-5% faster at 8 and 12 threads (Zen 3), and not on Intel's, where it was 45% slower (a 4-core
+## server part). `AIL_PF_NTA=1` or `0` sets it, for timing. Bits 12 and 13 of `DOTPROD_OK` keep the answer: 0 not asked
+## yet, 1 `prefetchnta`, 2 `prefetcht0`. Only the time changes: the sums are the same.
+fn pf_nta() bool
+    p := global(DOTPROD_OK)
+    mut v := load64(p).shr(12).bit_and(3)
+    if v == 0
+        t := target()
+        mut on := (t == 0 or t == 3) and cpu_amd() == 1
+        e := env_raw("AIL_PF_NTA")
+        if str_addr(e) != 0 and load64(str_addr(e)) == 1
+            c := load8(str_addr(e) + 16)
+            if c == 49
+                on = true
+            elif c == 48
+                on = false
+        v = if on then 1 else 2
+        dp_bits(-12289, v.shl(12))
+    v == 1
 
 fn vec_blk_u4i8_1_dp(blk int)
     bblock_loops(blk, 1)

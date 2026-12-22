@@ -12,8 +12,9 @@
 ## - each output is fused in position order (`fmla` by the weight, loaded to all lanes), 64 at a time (16 for the rest).
 ## - a window (`blk[184]`): blocks before `blk[192]` are skipped, a row's softmax and outputs skip a block wholly below
 ##   its window's start, and the scores below it are minus infinity like those past the count;
-## - a Q8_0 cache (`attend_q8_0`, `blk[168]` 1) widens its keys and values alike, row by row (`widen_q8`), and the rest
-##   is the same.
+## - a Q8_0 cache (`attend_q8_0`, `blk[168]` 1) widens its keys and values alike, row by row (`widen_q8`), a cache of singles (`attend_f32`, `blk[168]` 2) copies its rows (`copy_f32`), and the rest
+##   is the same; a cache with keys by feature (`attend_f16_t`, `blk[168]` 3) widens its keys straight to blk[152]
+##   (`keys_t`, no transposes) and its values row by row (`widen_f16_rows`).
 ## v0..v7 and v16..v31 only (v8..v15 are callee-saved); x0..x17 only.
 ## x0 = blk; x1 the constants, x2 4 * hd, x3 the keys, x4 the values, x5 the rows' scores and weights (64 bytes a row), x6 the block,
 ## x7 the row, x8 the row's count of positions in the block, x9 and x10 the row's queries and outputs, x11 the positions
@@ -230,10 +231,29 @@ fn block_body(mut a Asm)
     a.cbnz(16, l_v)
     a.b(l_wide)
     a.bind(l_q8)
+    l_f32 := a.label()
+    l_t := a.label()
+    l_sc := a.label()
+    a.cmp_ri(12, 3)
+    a.b_cond(EQ, l_t)
+    a.cmp_ri(12, 2)
+    a.b_cond(EQ, l_f32)
     widen_q8(mut a, 32, 40, 48, 3)
     widen_q8(mut a, 56, 64, 176, 4)
+    a.b(l_wide)
+    a.bind(l_f32)
+    copy_f32(mut a, 32, 40, 48, 3)
+    copy_f32(mut a, 56, 64, 176, 4)
+    a.b(l_wide)
+    # Keys by feature in the cache (`attend_f16_t`, `blk[168]` 3): widened straight to blk[152], no transposes; the
+    # values by position into the scratch like a Q8_0 cache's.
+    a.bind(l_t)
+    keys_t(mut a)
+    widen_f16_rows(mut a, 56, 64, 176, 4)
+    a.b(l_sc)
     a.bind(l_wide)
     keys_by_feature(mut a)
+    a.bind(l_sc)
     scores_pass(mut a)
     # The rows' softmax and outputs, x5 moved to the row's 64 bytes (its scores, then its weights in place).
     a.mov_ri(7, 0)
@@ -339,7 +359,7 @@ fn scores_pass(mut a Asm)
 
 ## Rows x7..x7 + n against the 16 positions of block x6: row `i`'s scores in v(16 + 4i)..v(19 + 4i), each a fused
 ## multiply-add a feature in order (`fmla` by the query number's lane), then times `k`; with a soft cap (blk[160])
-## `c * tanh32` of that (`tanh32`); masked past the row's count with minus infinity, and stored at x5 + 64 * row.
+## `c * tanh32` of that (`tanh32`); with an ALiBi slope (blk[200]) plus slope times position, fused; masked past the row's count with minus infinity, and stored at x5 + 64 * row.
 fn scores_group(mut a Asm, n int)
     a.ldr(12, 0, 88)
     a.mul(13, 7, 2)
@@ -371,6 +391,23 @@ fn scores_group(mut a Asm, n int)
     for k in 0..4 * n
         tanh32(mut a, 16 + k)
     a.bind(l_nocap)
+    # With an ALiBi slope (blk[200]): each score `fmla` by the slope (v0) and its position 16 * x6 + lane as a single
+    # (v2 to v5), rounded once.
+    l_na := a.label()
+    a.ldr(12, 0, 200)
+    a.cbz(12, l_na)
+    kq(mut a, 0, 19)
+    a.shift_ri("lsl", 15, 6, 4)
+    w2(mut a, 2653028352, 1, 15)
+    a.vdup4(1, 1)
+    a.ldp_q(2, 3, 1, 32 * 14)
+    a.ldp_q(4, 5, 1, 32 * 14 + 32)
+    for p in 0..4
+        fadd4(mut a, 2 + p, 2 + p, 1)
+    for i in 0..n
+        for p in 0..4
+            fmla4(mut a, 16 + 4 * i + p, 0, 2 + p)
+    a.bind(l_na)
     # Masked past each row's count: lanes whose number is not below the count take minus infinity.
     kq(mut a, 1, 13)
     a.ldp_q(2, 3, 1, 32 * 14)
@@ -416,6 +453,88 @@ fn tanh32(mut a Asm, y int)
     a.vorr(4, 4, 1)
     kq(mut a, 5, 17)
     fmul4(mut a, y, 4, 5)
+
+## A block of `attend_f16_t`'s keys (feature `i`'s 16 halves at `kb + i * step`) widened (`fcvtl`, `fcvtl2`) to
+## blk[152], number `i` of position `t` at `64 * i + 4 * t`: the layout the scores read, so no transposes. Lanes past
+## the block's count are widened too and masked with the scores. x7, x12, x13, x15, x16 and x17 are free; x14 is kept.
+fn keys_t(mut a Asm)
+    a.ldr(12, 0, 32)
+    a.ldr_idx(12, 12, 6)
+    a.alu_ri("add", 12, 12, 16)
+    a.ldr(13, 0, 40)
+    a.alu_rr("add", 12, 12, 13)
+    a.ldr(17, 0, 48)
+    a.ldr(13, 0, 152)
+    a.ldr(16, 0, 16)
+    l_f := a.label()
+    a.bind(l_f)
+    a.mov_rr(15, 12)
+    a.ldr_q_post(0, 15)
+    a.ldr_q_post(3, 15)
+    w2(mut a, 237074432, 1, 0)
+    w2(mut a, 1310816256, 2, 0)
+    w2(mut a, 237074432, 4, 3)
+    w2(mut a, 1310816256, 5, 3)
+    a.stp_q_post_att(1, 2, 13)
+    a.stp_q_post_att(4, 5, 13)
+    a.alu_rr("add", 12, 12, 17)
+    a.alu_ri("sub", 16, 16, 1)
+    a.cbnz(16, l_f)
+
+## The first x14 (cmax) rows of block x6 of a half-precision cache position by position (`hd` halves a row) widened to
+## singles at x`dst`: the blocks' data at `[x0 + data]`, the first row at `[x0 + off]`, rows `[x0 + stp]` bytes apart.
+## x7, x12, x13, x15, x16 and x17 are free here; x14 is kept.
+fn widen_f16_rows(mut a Asm, data int, off int, stp int, dst int)
+    a.ldr(12, 0, data)
+    a.ldr_idx(12, 12, 6)
+    a.alu_ri("add", 12, 12, 16)
+    a.ldr(13, 0, off)
+    a.alu_rr("add", 12, 12, 13)
+    a.ldr(17, 0, stp)
+    a.mov_rr(13, dst)
+    a.mov_rr(16, 14)
+    l_row := a.label()
+    a.bind(l_row)
+    a.mov_rr(15, 12)
+    a.ldr(7, 0, 16)
+    l_h := a.label()
+    a.bind(l_h)
+    a.ldr_q_post(0, 15)
+    w2(mut a, 237074432, 1, 0)
+    w2(mut a, 1310816256, 2, 0)
+    a.stp_q_post_att(1, 2, 13)
+    a.alu_ri("sub", 7, 7, 8)
+    a.cbnz(7, l_h)
+    a.alu_rr("add", 12, 12, 17)
+    a.alu_ri("sub", 16, 16, 1)
+    a.cbnz(16, l_row)
+
+## The first x14 (cmax) rows of block x6 of a cache of singles copied to x`dst`, position by position: the blocks' data
+## at `[x0 + data]`, the first row at `[x0 + off]`, rows `[x0 + stp]` bytes apart, `hd` (`[x0 + 16]`, a multiple of 16)
+## singles each. x7, x12, x13, x15, x16 and x17 are free here; x14 is kept.
+fn copy_f32(mut a Asm, data int, off int, stp int, dst int)
+    a.ldr(12, 0, data)
+    a.ldr_idx(12, 12, 6)
+    a.alu_ri("add", 12, 12, 16)
+    a.ldr(13, 0, off)
+    a.alu_rr("add", 12, 12, 13)
+    a.ldr(17, 0, stp)
+    a.mov_rr(13, dst)
+    a.mov_rr(16, 14)
+    l_row := a.label()
+    a.bind(l_row)
+    a.mov_rr(15, 12)
+    a.ldr(7, 0, 16)
+    l_h := a.label()
+    a.bind(l_h)
+    a.ldr_q_post(0, 15)
+    a.ldr_q_post(1, 15)
+    a.stp_q_post_att(0, 1, 13)
+    a.alu_ri("sub", 7, 7, 8)
+    a.cbnz(7, l_h)
+    a.alu_rr("add", 12, 12, 17)
+    a.alu_ri("sub", 16, 16, 1)
+    a.cbnz(16, l_row)
 
 ## The first x14 (cmax) rows of block x6 of a Q8_0 cache widened to singles at x`dst`, position by position: the blocks'
 ## data at `[x0 + data]`, the first row at `[x0 + off]`, rows `[x0 + stp]` bytes apart. Each 34-byte block: its scale

@@ -189,7 +189,7 @@ does (`type.num.5`), and a result outside the type traps (`expr.arith.1`,
 `Ord`; every one but `f32` is `Hash`. A sized integer has the methods of
 `type.num.12` (`checked_*`, `wrapping_*`, `saturating_*`, `abs`, `to_hex`,
 computed in the type; `checked_neg`, `wrapping_neg` and `abs` for the signed
-types only), and `f32` has `abs`, `floor`, `ceil`, `round` and `sqrt` in
+types only), and `f32` has `abs`, `floor`, `ceil`, `round`, `sqrt` and `exp` (`type.num.20`) in
 single precision. Text forms follow `type.num.7` (an `f32` uses the shortest
 digits that read back as an `f32`). *(ADR 0194)*
 
@@ -205,6 +205,17 @@ float conversion rounds to nearest, ties to even, and never traps, except
 a := 300.to_u16()       # a u16
 b := a.to_u32() * 2     # a u32: 600
 c := 0.5.to_f32() + 1   # an f32: 1 is a float literal
+```
+
+**type.num.20** — `x.exp()` of an `f32` is an `f32`: `exp32` of `std.gpu.26`, 0 below -87, infinity from 88 on, a
+NaN as it is, otherwise Cephes' `expf` with each operation rounded to `f32` (within about 2 units of the last place of
+the true value; `x.to_float().exp().to_f32()` is the correctly rounded one more often, at about twice the cost).
+*(ADR 1599, provisional)*
+
+```ail rules=type.num.20
+fn main()
+    print(1.0.to_f32().exp())
+    print((-100.0).to_f32().exp())
 ```
 
 ## Structs
@@ -1431,6 +1442,8 @@ for each byte. *(ADR 0414)*
 - `bytes.from_base64(s)` is a `bytes?`: `none` unless `s` is standard base64
   with its padding and no other character.
 - `bytes.zeros(n)` is `n` zero bytes; it traps if `n` is negative or above 2^32.
+- `bytes.concat(parts)` is the `bytes` of a `List[bytes]` joined in order, built
+  with one copy of each part; an empty list gives empty bytes. *(ADR NNNN, provisional; kksimp/ail#2741)*
 
 **type.bytes.14** — `b.hex(sep)` is `b.hex()` with the `str` `sep` between the byte
 pairs: `b"\x00\x0f".hex(" ")` is `"00 0f"`. An empty `sep` gives `b.hex()`, and
@@ -1741,7 +1754,9 @@ fn main()
 **type.bytes.27** — *(experimental)* `out.push_f64s_le(xs)`, `out.push_f32s_le(xs)` and `out.push_i64s_le(xs)`
 on a `List[u8]` add the little-endian bytes of every element of a `List[float]`, a `List[f32]` and a `List[int]`:
 8, 4 and 8 bytes each, so `xs.len() * 8` (or `* 4`) bytes in all, the same as `push_f64_le` (`push_f32_le`,
-`push_i64_le`) of each element in order. `xs` is not changed. *(ADR 1337)*
+`push_i64_le`) of each element in order. `xs` is not changed. `out.push_f16s_le(xs)` adds the 2 bytes of each
+number of a `List[float]` as `push_f16_le` (`type.bytes.21`) would, in order: each rounded once to the nearest
+half-precision number, ties to even. *(ADR 1337)*
 
 ```ail rules=type.bytes.27
 fn main()
@@ -1871,7 +1886,8 @@ fn main()
 the raw three planes of `type.bytes.51`) and the lanes of `block_i8_lanes` run in assembled kernels (several tokens): x86-64
 (with AVX-VNNI, or without it in AVX2 forms of the same kernels, kksimp/ail#2370), and ARM64 with the dot product instructions
 (`sdot`); it is `false` elsewhere, and where the environment variable `AIL_ROWS4` is `0` (for timing the two paths against each
-other). `AIL_VNNI=0` makes an x86-64 CPU with AVX-VNNI run the AVX2 forms, for tests and timing. It says only which kernels run: every result of
+other). `AIL_VNNI=0` makes an x86-64 CPU with AVX-VNNI run the AVX2 forms, for tests and timing. On AMD x86-64 CPUs the one-token Q4_K and
+Q6_K kernels prefetch weights non-temporally (`prefetchnta`; elsewhere `prefetcht0`); `AIL_PF_NTA=0` or `1` sets it, for timing. It says only which kernels run: every result of
 `type.bytes.32` and `type.bytes.51` has the same bits either way, and a program that ignores it gets the same floats. Where it is
 `false`, `block_i8_lanes` runs in AIL and is much slower than the same tokens as separate one-token calls (about 100 times on
 x86-64, measured with `AIL_ROWS4=0`), so a program that can take either route asks it first. The packing
@@ -1913,10 +1929,12 @@ fn main()
 Q4_0 and Q8_0 with `cx` empty (three lanes a token): `term = d * sx * v`; with `cx` as long as `sx` (one lane a token):
 `term = d * (sx * v + cx)`. Q4_K, one lane a token and `cx` empty (else a trap): `term = sx * (d * sumi - dmin * summs)`, `d`
 and `dmin` the first two half-precision numbers of the super-block and `sumi`, `summs` the two sums of `type.bytes.30`.
-Every row and token adds its blocks in order as `acc = acc + term`, unfused. For one token `rows_q4_k` and `rows_q8_0` also take
-the three digit planes as they are (`xt` of `3 * 256 * nb` bytes for Q4_K and `3 * 32 * nb` for Q8_0, `sx` one number a
-block or super-block, `cx` empty), `v = s0 + 256 * s1 + 65536 * s2`. Traps as for `type.bytes.32`. *(ADR 1346, ADR 1452,
-ADR 1586)*
+Every row and token adds its blocks in order as `acc = acc + term`, unfused. For one token `rows_q4_k`, `rows_q8_0` and
+`rows_q4_0` also take the three digit planes as they are (`xt` of `3 * 256 * nb` bytes for Q4_K and `3 * 32 * nb` for Q8_0
+and Q4_0, `sx` one number a block or super-block, `cx` empty), `v = s0 + 256 * s1 + 65536 * s2`. `rows_q4_k` also takes more
+than 16 tokens (up to 2^20, `cx` empty) in runs of 16, one after the other, each run `block_i8(256 * nb)` of its own tokens
+(the last run's lanes those of its count: 1, 4, 8 or 16), each float the one its token gives alone. Traps as for
+`type.bytes.32`. *(ADR 1346, ADR 1452, ADR 1586, ADR NNNN provisional; runs of 16: provisional ADR, number from the integrator)*
 
 ```ail rules=type.bytes.32,type.bytes.33
 fn main()
@@ -2010,7 +2028,8 @@ super-blocks in order as `acc = acc + (d * sx) * isum`, every multiply and add r
 `sum(scale * v)` of `type.bytes.55`. It pushes `(r1 - r0) * k` floats, element `row * k + token`. The results are the same
 bits on every target, and a token gives the same float alone or in lanes. A trap unless `nb` is 1 to 1048576, the rows lie
 inside `w`, `sx` is a non-empty multiple of `nb` long, and `xt` is one token's bytes with `k` 1 or lanes holding `k` tokens at
-least. *(ADR 1582)*
+least. More than 16 tokens (up to 2^20) come in runs of 16 as `rows_q4_k` takes them (`type.bytes.33`), each float the one
+its token gives alone. *(ADR 1582; runs of 16: provisional ADR, number from the integrator)*
 
 ```ail rules=type.bytes.80
 fn main()
@@ -2057,6 +2076,39 @@ fn main()
     print(ys)                            # [2176.0]
 ```
 
+**type.bytes.98** — *(experimental)* `ys.rows_q8_0_s(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_q4_0_s`, `ys.rows_q5_0_s`,
+`ys.rows_mxfp4_s` and `ys.rows_iq4_nl_s` (the same arguments) on a `List[float]` are `rows_q8_0`, `rows_q4_0` (`type.bytes.33`),
+`rows_q5_0`, `rows_mxfp4` (`type.bytes.61`) and `rows_iq4_nl` (`type.bytes.69`) for one plane, with the fold in singles: `xt`
+is one token's plane (`block_i8(32 * nb)`) or 2 to 16 tokens in the lanes of `block_i8` (`type.bytes.24`), and `sx` and `cx`
+hold `k = sx.len() / nb` numbers a block at `block * k + token`. `v` is the same exact block sum. For each row `r0..r1` and token
+it starts from 0.0 and adds its blocks in order as `acc = fma(d, fma(sx, v, cx), acc)`, each `fma` rounded once to a single
+(`f32`), `sx` and `cx` the given floats rounded to singles, and `d` the block's scale as a single (the half, or MXFP4's
+`2^(e - 128)`: exact). It pushes `(r1 - r0) * k` floats (the singles, exactly), element `row * k + token`. The results are the
+same bits on every target, and a token gives the same float alone or in lanes. A trap unless `cx` is as long as `sx`, and as
+the method without `_s` traps. `ys.rows_q4_k_s`, `ys.rows_q5_k_s` and `ys.rows_q6_k_s` are `rows_q4_k`, `rows_q5_k`
+(`type.bytes.62`) and `rows_q6_k` (`type.bytes.54`) the same way, for one plane: Q4_K and Q5_K (`cx` empty) add each
+super-block as `acc = fma(sx, fma(d, f32(sumi), -f32(dmin * summs)), acc)`, `d` and `dmin` the super-block's halves (singles
+exactly) and `f32(x)` `x` rounded once to a single; Q6_K (`sx` and `cx` one number a group of 16, `cx` as long as `sx`) adds
+each group as `acc = fma(s, fma(sx, v, cx), acc)`, `s = d * scale` the half times the group's `i8` (a single exactly).
+`rows_q4_k_s` and `rows_q5_k_s` also take more than 16 tokens (up to 2^20) in runs of 16 as `rows_q4_k` takes them
+(`type.bytes.33`), each float the one its token gives alone. *(ADR 1636; runs of 16: provisional ADR, number from the
+integrator)*
+
+```ail rules=type.bytes.98
+fn main()
+    # One Q8_0 block: `d` = 0.5, every weight 3; every activation 2, so `v` = 192.
+    mut blk := List[u8]()
+    blk.push_f16_le(0.5)
+    for _i in 0..32
+        blk.push_u8(3)
+    w := bytes.from_list(blk)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..32]).block_i8(32)
+    mut ys := List[float]()
+    # fma(0.5, fma(0.1 as a single, 192.0, 0.25), 0.0)
+    ys.rows_q8_0_s(w, xt, [0.1], [0.25], 1, 0, 1)
+    print(ys)                            # [9.725000381469727]
+```
+
 **type.bytes.56** — *(experimental)* `ys.rows_q4_k_planes(w, xt, sx, nb, r0, r1)` on a `List[float]` is `rows_q4_k`
 (`type.bytes.33`) for `k = sx.len() / nb` tokens (1 to 5) of three `i8` digit planes each, the exact form of a prompt block:
 `xt` holds them in the lanes of `block_i8(256 * nb)` (`type.bytes.24`), lanes `3j..3j + 2` the planes of token `j`, or one
@@ -2097,7 +2149,8 @@ they are (`3 * 256 * nb` bytes, the sums joined as `s0 + 256 * s1 + 65536 * s2`)
 lanes of `block_i8`; `cx` is empty. Each row and token adds its super-blocks in order as `acc = acc + sx * (d * sumi - dmin *
 summs)`, every multiply and add rounded on its own, so the result is that of `sums_q5_k` and that fold written out, on every
 target. It pushes `(r1 - r0) * k` floats, element `row * k + token`, `sx` at `block * k + token`, and traps as `rows_q4_k`
-does. *(ADR 1514)*
+does. More than 16 tokens (up to 2^20) come in runs of 16 as `rows_q4_k` takes them (`type.bytes.33`), each float the one its
+token gives alone. *(ADR 1514; runs of 16: provisional ADR, number from the integrator)*
 
 ```ail rules=type.bytes.62
 fn main()
@@ -2239,7 +2292,7 @@ fn main()
     print([0.0, 1.0].silu_mul([2.0, 2.0], 0, 2)[0])   # 0.0
 ```
 
-**type.bytes.65** — *(experimental)* `out.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap)` on
+**type.bytes.65** — *(experimental)* `out.attend_f16(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, scale, cap, alibi)` on
 a `List[float]`
 pushes the attention outputs of `rows` query rows of `hd` numbers (row `r` is `q[qb + r * hd..][..hd]`) over a
 half-precision cache in blocks of 16 positions, computed in `f32`: `rows * hd` numbers, row `r`'s before row `r + 1`'s, each an
@@ -2249,18 +2302,22 @@ window `win` above 0, else 0; the blocks no row reaches are not read. Position `
 16 positions a row); `ks` and `vs` are `List[bytes]`. Every operation is one correctly rounded `f32` operation, the query
 numbers, `scale` and `cap` first rounded to `f32`; `fma(a, b, c)` is `a * b + c` rounded once. `dot` fuses the `hd` products in
 order from 0.0 (`d = fma(q[i], k[i], d)`). With `cap` 0.0 a score is `dot * scale`; otherwise it is `cap * tanh32(dot * k)`
-with `k = scale / cap` (a soft cap), `tanh32(y) = (1 - t) / (1 + t)` with the sign of `y`, `t = exp32(-(|y| + |y|))`. Each row keeps `m` (from minus infinity), `l` (from 0.0) and its
+with `k = scale / cap` (a soft cap), `tanh32(y) = (1 - t) / (1 + t)` with the sign of `y`, `t = exp32(-(|y| + |y|))`. With `alibi` not 0.0 (an ALiBi slope, rounded to `f32`) the score of position `p` then becomes `fma(alibi, p, score)`, `p` rounded to `f32`. Each row keeps `m` (from minus infinity), `l` (from 0.0) and its
 outputs `o` (from 0.0), block by block: when the block's largest score `m'` (of the positions the row reaches) is above `m`, `l`
 and each `o` are multiplied by `exp32(m - m')` and `m` becomes `m'`; the weights are `e[t] = exp32(s[t] - m)` (`std.gpu.26`;
 0.0 for a position the row does not reach), `l` adds their sum by that tree, and `o[i] = fma(e[t], v[t][i], o[i])` for the
 positions the row reaches in order. The outputs are `o / l`. With finite numbers the results are the same bits on every
 target, and a row does not depend on the other rows of the call. Out-of-range arguments, a missing block, or a key or value
-row outside its bytes trap. `out.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap)` is
+row outside its bytes trap. `out.attend_q8_0(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap, alibi)` is
 the same over a cache in Q8_0 blocks (`type.bytes.57`), keys and values alike position by position: position `16 * j + t`
 has its key at `ks[j][kb + t * step..]` and its value at `vs[j][vb + t * vstep..]`, each `hd / 32` blocks of 34 bytes,
 and number `i` of either is `d * w`, `d` the half-precision scale of its block and `w` its `i8` weight (exact in an
 `f32`); the rest is `attend_f16`'s, the same bits on every target. `hd` must be a multiple of 32 and `vstep` not
-negative, else it traps. *(ADR 1564, ADR 1583)*
+negative, else it traps. `out.attend_f16_ml(..)` and `out.attend_q8_0_ml(..)` take the same arguments as `attend_f16` and
+`attend_q8_0` (the ALiBi slope included) and push the same `rows * hd` outputs, then `m` and `l` of each row in turn
+(`2 * rows` numbers, each an `f32` widened exactly), so a caller can merge rows computed over disjoint position ranges.
+
+`out.attend_f32(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap, alibi)` is the same as `attend_q8_0` over a cache of little-endian `f32` numbers, keys and values position by position: position `16 * j + t` has its key at `ks[j][kb + t * step..][..4 * hd]` and its value at `vs[j][vb + t * vstep..][..4 * hd]`; the rest is `attend_f16`'s, the same bits on every target. `vstep` must not be negative, else it traps. *(ADR 1564, ADR 1583, ADR 1598)*
 
 ```ail rules=type.bytes.65
 fn main()
@@ -2273,7 +2330,33 @@ fn main()
             vb.push_f16_le(if t == 0 then 2.0 else if t == 1 then 4.0 else 0.0)
     mut out := List[float]()
     # One row against two positions with equal scores: the mean of the two values, 3.0, for both numbers.
-    out.attend_f16([1.0, 1.0], 0, 1, 2, 2, 1, 0, [bytes.from_list(kb)], 0, 4, [bytes.from_list(vb)], 0, 1.0, 0.0)
+    out.attend_f16([1.0, 1.0], 0, 1, 2, 2, 1, 0, [bytes.from_list(kb)], 0, 4, [bytes.from_list(vb)], 0, 1.0, 0.0, 0.0)
+    print(out)                           # [3.0, 3.0]
+```
+
+**type.bytes.99** — *(experimental)* `out.attend_f16_t(q, qb, rows, hd, n0, grp, win, ks, kb, step, vs, vb, vstep, scale, cap,
+alibi)` on a `List[float]` is `attend_f16` (`type.bytes.65`) over a half-precision cache laid out the other way: in block `j`
+number `i` of the key of position `16 * j + t` is the half at `ks[j][kb + i * step + 2 * t..]` (each feature's 16 keys
+together, `step` bytes from one feature to the next) and number `i` of its value the half at `vs[j][vb + t * vstep + 2 * i..]`
+(each position's value together). Each number is widened exactly, so the results are the bits `attend_f16` gives over the
+same numbers in its layout, on every target. Every key block a row reaches must hold all 16 positions of every feature
+(`kb + (hd - 1) * step + 32` bytes), and the keys of positions no row reaches are not used, whatever they hold; the value
+rows the rows reach must be inside their blocks; `vstep` must not be negative. Otherwise the traps are `attend_f16`'s.
+*(ADR 1652)*
+
+```ail rules=type.bytes.99
+fn main()
+    # Two positions, `hd` 2: feature 0's keys then feature 1's (16 halves each), values position by position.
+    mut kb := List[u8]()
+    for i in 0..2
+        for t in 0..16
+            kb.push_f16_le(if t == i then 1.0 else 0.0)
+    mut vb := List[u8]()
+    for x in [2.0, 2.0, 4.0, 4.0]
+        vb.push_f16_le(x)
+    mut out := List[float]()
+    # One row against two positions with equal scores: the mean of the two values, 3.0, for both numbers.
+    out.attend_f16_t([1.0, 1.0], 0, 1, 2, 2, 1, 0, [bytes.from_list(kb)], 0, 32, [bytes.from_list(vb)], 0, 4, 1.0, 0.0, 0.0)
     print(out)                           # [3.0, 3.0]
 ```
 
@@ -2285,7 +2368,13 @@ numbers and `scale` rounded to `f32`, each key number widened exactly, `dot` wit
 order), and the number `dot * scale` rounded to `f32`, pushed as a `float`. With finite numbers the results are the same
 bits on every target, and a number does not depend on the other heads or keys of the call. The traps are those of
 `scores_f16`. `sc.scores32_f32(q, qb, rep, kc, kb, step, hd, n, scale)` is the same with keys of little-endian `f32`
-numbers (4 bytes each, so the last key ends at `kb + (n - 1) * step + 4 * hd`). *(ADR 1584)*
+numbers (4 bytes each, so the last key ends at `kb + (n - 1) * step + 4 * hd`). `sc.scores32_f16_lists(qs, qb, rep, kc, kb,
+step, hd, n, scale)`, `scores32_bf16_lists` and `scores32_f32_lists` take the heads as a `List[List[float]]`: head `j` is
+`qs[qb + j][..hd]`, read where it is (no list of all the heads is made), and the numbers are those of the form above with
+the heads end to end; they trap as it does when a head is missing or has fewer than `hd` numbers.
+`sc.scores32_f16_singles(q, qb, rep, kc, kb, step, hd, n, scale)`, `scores32_bf16_singles` and `scores32_f32_singles` take
+the heads as a `List[f32]` (already singles, read where they are) and push the numbers of the form above. *(ADR 1584,
+ADR 1655)*
 
 ```ail rules=type.bytes.77
 fn main()
@@ -2296,6 +2385,54 @@ fn main()
     # One head against two keys of two numbers: 1 * 1 + 1 * 2 and 1 * 0.5 + 1 * 0.5, times 0.5.
     sc.scores32_f16([1.0, 1.0], 0, 1, kc, 0, 4, 2, 2, 0.5)
     print(sc)                            # [1.5, 0.5]
+```
+
+**type.bytes.100** — *(experimental)* `out.mm32_panels(q, qb, rep, k, w, wb, n)` on a `mut` `List[float]` pushes `rep * n`
+numbers, `[j][r]`: head `j` (number `p` of it at `q[qb + j * k + p]`, rounded to `f32`) times weight row `r`, for `j`
+below `rep` and `r` below `n`. The `bytes` (or `List[u8]`) `w` holds the `n` rows of `k` little-endian `f32` numbers
+from byte `wb` packed in panels of sixteen rows: number `p` of row `r` is at `wb + 4 * (16 * k * (r / 16) + 16 * p + r %
+16)`. Each number is one chain of fused multiply-adds in `f32` in order, `d = fma(h[p], w[r][p], d)` for `p` from 0
+up from `d = 0.0`, widened exactly; the results are the same bits on every target, and a number does not depend on the
+other heads or rows of the call. `n` need not be a multiple of 16: `w` then holds whole panels (the last panel's rows
+past `n` are read, and their numbers are not pushed). `k` outside 1 to 1048576, `n` above 2^27, `rep` below 1,
+`rep * n` above 2^27, a negative `qb` or `wb`, a head past the end of `q` or a panel past the end of `w` traps. `pk.mm32_pack(q, qb, rep, k)` on a `mut` `List[f32]` pushes the `rep` heads of `k` numbers from `q[qb]`, rounded to
+`f32`, as `rep * k + 8` singles in an order of its own, and `out.mm32_panels_packed(pk, pb, rep, k, w, wb, n)` pushes
+the numbers `mm32_panels(q, qb, rep, k, w, wb, n)` would, from the pack that starts at `pk[pb]`: a caller that runs the
+same heads against several ranges of rows packs them once. A pack is read only with the `rep` and `k` it was made with
+(another pairing gives unspecified numbers, not a trap); the traps are `mm32_panels`', with a pack past the end of `pk`
+in place of a head past the end of `q`. *(ADR 1660, ADR 1656)*
+
+```ail rules=type.bytes.100
+fn main()
+    mut w := List[u8]()
+    # Sixteen rows of two numbers, packed: number 0 of every row, then number 1 of every row. Row r is (r, 1).
+    for p in 0..2
+        for r in 0..16
+            w.push_f32_le(if p == 0 then r.to_float() else 1.0)
+    mut out := List[float]()
+    # One head (2, 0.5) against the sixteen rows: 2 r + 0.5.
+    out.mm32_panels([2.0, 0.5], 0, 1, 2, bytes.from_list(w), 0, 16)
+    print(out[0..3])                     # [0.5, 2.5, 4.5]
+```
+
+**type.bytes.101** — *(experimental)* `out.mm32_panels_at(q, qb, rep, qs, k, w, wb, n)` is `mm32_panels`
+(`type.bytes.100`) with head `j` at `q[qb + j * qs]` (number `p` at `q[qb + j * qs + p]`): with `qs` below `k` the heads
+overlap, so a 1-D convolution over time-major rows of `c` channels reads each output's `taps * c` inputs in place with
+`qs = c`, and a dilated one from one copy of the rows in phase order. The numbers, their order and the traps are those
+of `mm32_panels`; `qs` outside 1 to `k`, or a last head `q[qb + (rep - 1) * qs + k - 1]` past the end of `q`, traps.
+With `qs == k` it is `mm32_panels`. *(ADR 1660)*
+
+```ail rules=type.bytes.101
+fn main()
+    mut w := List[u8]()
+    # Sixteen rows of two numbers, packed: row 0 is (1, 10), every other row (0, 0).
+    for p in 0..2
+        for r in 0..16
+            w.push_f32_le(if r > 0 then 0.0 else if p == 0 then 1.0 else 10.0)
+    mut out := List[float]()
+    # Three heads one number apart over 1, 2, 3, 4: (1, 2), (2, 3), (3, 4); one row asked for.
+    out.mm32_panels_at([1.0, 2.0, 3.0, 4.0], 0, 3, 1, 2, bytes.from_list(w), 0, 1)
+    print(out)                           # [21.0, 32.0, 43.0]
 ```
 
 **type.bytes.57** — *(experimental)* An 8-bit key and value cache in Q8_0 blocks (34 bytes: a little-endian half-precision
@@ -2397,7 +2534,9 @@ fn main()
 `x` is `tokens` tokens (1 to 16) one after the other, `x.len() / tokens` inputs each (a multiple of 4 and of `group`), each
 packed as `type.bytes.58` packs one. The result is their planes in the lanes of `block_i8` (`type.bytes.24`), the `xt` of
 `type.bytes.33` and `type.bytes.54` for `tokens` tokens; `sx` holds the scales at `group_index * tokens + token`, then the
-corrections at the same places, the `sx` and `cx` of those rules. Other shapes trap. *(ADR 1484)*
+corrections at the same places, the `sx` and `cx` of those rules. Other shapes trap.
+`sx.pack_i8_rows_block_of(xs, t0, group, mid, tokens)` on a `List[List[float]]` `xs` is `pack_i8_rows_block` of the rows
+`xs[t0..t0 + tokens]` joined, read where they are; rows outside `xs` or of different lengths trap. *(ADR 1484)*
 
 ```ail rules=type.bytes.59
 fn main()
@@ -2406,6 +2545,8 @@ fn main()
     print(d.len())                      # 16: four lanes of 4 columns
     print(d.i8(4))                      # -127: token 1's first input, in lane 1
     print(sx.len())                     # 4: two scales, two corrections
+    xs := [[1.0, 2.0, 3.0, 4.0], [-4.0, 0.0, 2.0, 1.0]]
+    print(sx.pack_i8_rows_block_of(xs, 0, 4, -0.5, 2).i8(4))  # -127: the same block
 ```
 
 **type.bytes.60** — *(experimental)* `sc.scores_q8_0(q, qb, rep, kc, kb, step, hd, n, scale)` on a `List[float]` is
@@ -2497,7 +2638,9 @@ lanes, `sx`, `cx`, the shapes and the traps are those of `type.bytes.33` and `ty
 activations with one scale a super-block, as `rows_q4_k` takes them: one lane a token (1, 4, 8 or 16 lanes of `256 * nb`
 bytes), `sx` one number a super-block and token, `cx` empty. Each row and token adds `acc = acc + sx * (d * sumi)` over
 the super-blocks in order from 0.0, `d` the super-block's half and `sumi` the exact integer sum over its eight blocks of
-`(ls - 32) * sum(weight * x)`; the shapes and traps are those of `rows_q4_k`. *(ADR 1569)*
+`(ls - 32) * sum(weight * x)`; the shapes and traps are those of `rows_q4_k`. More than 16 tokens (up to 2^20) come in
+runs of 16 as `rows_q4_k` takes them (`type.bytes.33`), each float the one its token gives alone. *(ADR 1569; runs of 16:
+provisional ADR, number from the integrator)*
 
 ```ail rules=type.bytes.69
 fn main()
@@ -2557,10 +2700,12 @@ Weight `j` is `d / 8 * (2s + 1) * size * sign`, as ggml's `dequantize_row_iq2_*`
 `sum((2s + 1) * size * sign * x)` of a super-block (three planes: `s0 + 256 * s1 + 65536 * s2`), and each row adds its
 super-blocks in order as `acc = acc + sx * (d * 0.125 * v)`, every multiply and add rounded on its own, so the bits are
 the same on every target. `xt` is one token's plane (`block_i8(256 * nb)`) or its three digit planes as they are
-(`3 * 256 * nb` bytes), or 2 to 16 tokens of one plane in the lanes of `block_i8` (`type.bytes.24`); `sx` holds one number
+(`3 * 256 * nb` bytes), or 2 to 16 tokens of one plane in the lanes of `block_i8` (`type.bytes.24`), or more tokens
+in runs of 16, one after the other, each run `block_i8(256 * nb)` of its own tokens (the last run's lanes those of its
+count: 1, 4, 8 or 16); `sx` holds one number
 a super-block and token at `block * k + token` (`k = sx.len() / nb`), and `(r1 - r0) * k` floats are pushed, element
-`row * k + token`, each the float that token alone gives. `cx` must be empty. Another shape, rows outside `w` or more
-than 2^27 floats trap. *(ADR 1573)*
+`row * k + token`, each the float that token alone gives. `cx` must be empty. Another shape, more than 2^20 tokens, rows
+outside `w` or more than 2^27 floats trap. *(ADR 1573; runs of 16: provisional ADR, number from the integrator)*
 
 ```ail rules=type.bytes.73
 fn main()
@@ -3108,6 +3253,59 @@ fn main()
     print(q.dot_rows(m, 2, 3))      # [3.0, 5.0, 15.0]
     print(q.dot_rows(m[1..], 3, 1)) # [5.0]
     print(q.dot_rows(m, 2, 0))      # []
+```
+
+**type.coll.40** — *(experimental)* `s.delta_rule(at, n, d, k, q, g, k2, ou)` on a `List[f32]`, with `d`, `k`, `q`,
+`g` and `k2` `List[f32]`s, is one sweep of a gated delta rule over the `m = k.len()` rows of `n` elements from `s[at]`,
+in place. For each row `i` in order and each column `j`: `f = x + d[j] * k[i]` (`x`, the element, when `d` is empty);
+when `q` is not empty, `o[j] = o[j] + f * q[i]`; `e = f * g[i]` (`f` when `g` is empty); when `g` is not empty,
+`u[j] = u[j] + e * k2[i]`; the element becomes `e`. `o` is `s[ou..ou + n]` and `u` is `s[ou + n..ou + 2 * n]`. Every
+operation is an `f32` one, rounded on its own (no fused multiply-add), so the results are those of the loop written
+out, on every target. `d` neither empty nor `n` long, `q` or `g` neither empty nor `m` long, `k2` not as long as `g`,
+`n` or `m` past 65536, rows or outputs outside `s`, or outputs that overlap the rows trap. *(ADR 1602)*
+
+```ail rules=type.coll.40
+fn main()
+    mut s := [x.to_f32() for x in [1.0, 2.0, 0.0, 0.0, 0.0, 0.0]]
+    one := [1.0.to_f32()]
+    d := [x.to_f32() for x in [0.5, 1.0]]
+    s.delta_rule(0, 2, d, one, [2.0.to_f32()], [0.5.to_f32()], [4.0.to_f32()], 2)
+    print(s)                        # [0.75, 1.5, 3.0, 6.0, 3.0, 6.0]
+```
+
+**type.coll.41** — *(experimental)* `s.selective_scan(at, n, stride, a, x, b, c, ou)` on a `List[f32]`, with `a`,
+`x`, `b` and `c` `List[f32]`s, is one step of a selective scan over the `m = b.len()` rows of `n` elements, row `i`
+from `s[at + i * stride]`, in place. For each row `i` in order and each column `j`: `e = s * a[j] + b[i] * x[j]` (`s` the
+element; the two products, then their sum), `o[j] = o[j] + e * c[i]`, and the element becomes `e`; `o` is
+`s[ou..ou + n]`. Every operation is an `f32` one, rounded on its own (no fused multiply-add), so the results are those
+of the loop written out, on every target. `a` or `x` not `n` long, `c` not as long as `b`, `n` or `m` past 65536, a
+`stride` below `n` or past 2^24, rows or outputs outside `s`, or outputs inside the rows' span trap. *(ADR 1602)*
+
+```ail rules=type.coll.41
+fn main()
+    mut s := [x.to_f32() for x in [1.0, 2.0, 0.5, 0.5]]
+    two := [x.to_f32() for x in [2.0, 0.5]]
+    s.selective_scan(0, 2, 2, two, two, [1.0.to_f32()], [3.0.to_f32()], 2)
+    print(s)                        # [4.0, 1.5, 12.5, 5.0]
+```
+
+**type.coll.42** — *(experimental)* `s.wkv7(at, n, w, k, b, r, nk, v, ou)` on a `List[f32]`, with `w`, `k`, `b`,
+`r`, `nk` and `v` `List[f32]`s, is one token of RWKV-7's state update over the `m = w.len()` rows of `n` elements, row
+`j` from `s[at + j * n]`, in place. `sa` is `s[ou..ou + n]` and `y` is `s[ou + n..ou + 2 * n]`, both overwritten. For
+each column `i`: `sa[i]` is the sum from 0, over the rows in order, of `nk[j] * x` (`x` the element); then for each row
+`j` in order, `e = x * w[j] + v[i] * k[j] + sa[i] * b[j]` (the three products, then their sums left to right), `y[i]`
+(from 0) `= y[i] + e * r[j]`, and the element becomes `e`. Every operation is an `f32` one, rounded on its own (no
+fused multiply-add), so the results are those of the loop written out, on every target. `k`, `b`, `r` or `nk` not as
+long as `w`, `v` not `n` long, `n` or `m` past 65536, rows or outputs outside `s`, or outputs inside the rows' span
+trap. *(ADR 1602)*
+
+```ail rules=type.coll.42
+fn main()
+    mut s := [x.to_f32() for x in [1.0, 2.0, 9.0, 9.0, 9.0, 9.0]]
+    one := [1.0.to_f32()]
+    two := [2.0.to_f32()]
+    s.wkv7(0, 2, two, one, one, two, two, [x.to_f32() for x in [0.5, 0.25]], 2)
+    print(s)                        # [4.5, 8.25, 2.0, 4.0, 9.0, 16.5]
 ```
 
 The diagnostics for `m.get(k, d)`, `contains_key` and `items()` suggest

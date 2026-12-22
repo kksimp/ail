@@ -1288,14 +1288,15 @@ fn main()
     print(dot(a, b))
 ```
 
-**native.vec.11** — A loop of native.vec.7 may also call `tanh`, `erf` and `ln` (type.num.21) on a `float` computed
-in the body. A lane runs the operations of the scalar function (`float_tanh` over `float_expm1`, `float_erf` and
-`float_ln`, the fdlibm functions of the runtime), in the same order and without fused multiply-add, every branch
-computed and picked by a mask, and the two `exp` of `erf` are the lanes of native.vec.7; so every lane has the bits
-of the scalar function. A pass in which a lane has a NaN writes nothing and leaves the vector loops, as for `exp`, and
-the remaining iterations run one at a time; for `ln` so does a lane whose argument is not a normal positive finite
-number. A body with `tanh`, `erf` or `ln` may not store before it.
-`AIL_OPT_OFF=vexp` keeps such a loop scalar, and on ARM64 it stays scalar always, where the lanes measured slower. *(ADR 1432)*
+**native.vec.11** — A loop of native.vec.7 may also call `tanh` and `ln` (type.num.21) on a `float` computed in the
+body. A lane runs the operations of the scalar function (`float_tanh` over `float_expm1` and `float_ln`, the fdlibm
+functions of the runtime), in the same order and without fused multiply-add, every branch computed and picked by a
+mask; so every lane has the bits of the scalar function. A pass in which a lane has a NaN writes nothing and leaves the
+vector loops, as for `exp`, and the remaining iterations run one at a time; for `ln` so does a lane whose argument is
+not a normal positive finite number. A body with `tanh` or `ln` may not store before it. A loop that calls `erf` stays
+scalar: its lanes measured slower than the scalar function. `AIL_OPT_OFF=vexp` keeps such a loop scalar, and on ARM64
+it stays scalar always, where the lanes measured slower. *(ADR 1432; erf scalar: provisional ADR, number from the
+integrator)*
 
 ```ail rules=native.vec.11
 fn gelu(g List[float]) List[float]
@@ -1352,12 +1353,17 @@ fn main()
 each, ADR 1592) whose body is `f32` arithmetic: each `+ - * /` of `f32` is the `float` operation and a rounding to
 `f32`, so a lane is a double, loaded widened from a single, rounded to `f32` after each operation as the scalar
 loop rounds, and stored narrowed. Every element gets the bits of the scalar loop. Every list the body reads or
-writes is a `List[f32]`. When every `+ - * /` of the body is read only by its rounding and each operand is a lane or
+writes is a `List[f32]`, or a `List[float]` whose elements are double lanes as they are (a snake row: singles in,
+parameters in doubles, singles out); a loop with both keeps double lanes. When every `+ - * /` of the body is read only by its rounding and each operand is a lane or
 a value that holds an `f32` number (of type `f32`, a rounding to `f32`, or a constant that is one), the lanes stay
 singles and each operation is the single-precision one: the double result of two singles' sum, difference or
 product is exact and their quotient is rounded more finely than the single, so the rounding after it gives the same
-bits. `AIL_OPT_OFF=vsingle` keeps such a loop scalar, `AIL_OPT_OFF=vps` keeps its lanes doubles.
-*(ADR 1593, provisional)*
+bits. `AIL_OPT_OFF=vsingle` keeps such a loop scalar, `AIL_OPT_OFF=vps` keeps its lanes doubles. In single lanes
+`exp` of an `f32` (type.num.20) is its operations on every lane, with the scalar bits. A loop over `List[float]` whose
+every loaded element is read only by `to_f32()` and whose every stored value is an `f32` number runs in single lanes
+too: a load narrows the doubles (the rounding `to_f32()` does), a store widens them (exactly).
+`AIL_OPT_OFF=vwideps` keeps such a loop in double lanes. *(ADR 1593 and its 2026-12-20 amendment, ADR 1599,
+provisional)*
 
 ```ail rules=native.vec.14
 fn step(mut st List[f32], dt List[f32], a f32)

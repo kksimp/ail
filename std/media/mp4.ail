@@ -1,0 +1,734 @@
+## std.media.mp4 (spec std.mp4.1-4, ADR 1624): an MP4 writer (ISO base media file format, ISO/IEC 14496-12, with the AVC file format of
+## ISO/IEC 14496-15): one H.264 video track and optionally one AAC track, the index (moov)
+## at the front so playback can start before the whole file arrives ("fast start"). `read`
+## (std.audio.38, ADR 1646, at the end of this file) lists the tracks of a file.
+
+## One coded sample: where its bytes are in the track's data, its size, and timing in the
+## track's timescale.
+struct Sample
+    at int
+    size int
+    pts int
+    key bool
+
+pub struct Writer
+    width int
+    height int
+    fps int
+    sps List[u8]
+    pps List[u8]
+    vdata List[u8]
+    video List[Sample]
+    rate int
+    channels int
+    bitrate int
+    adata List[u8]
+    audio List[Sample]
+    ## Audio samples (per channel) the encoder put in front of the signal; the edit list skips them.
+    pub audio_delay int
+    ## Samples a channel of real audio (0: every coded sample after the delay).
+    pub audio_length int
+
+## A writer for `width` x `height` video at `fps` frames a second.
+pub fn writer(width int, height int, fps int) Writer
+    Writer(
+        width: width,
+        height: height,
+        fps: fps,
+        sps: [],
+        pps: [],
+        vdata: [],
+        video: [],
+        rate: 0,
+        channels: 0,
+        bitrate: 0,
+        adata: [],
+        audio: [],
+        audio_delay: 0,
+        audio_length: 0,
+    )
+
+## Adds an AAC-LC track (raw access units of 1024 samples each, no ADTS headers).
+pub fn Writer.set_audio(mut self, rate int, channels int, bitrate int)
+    self.rate = rate
+    self.channels = channels
+    self.bitrate = bitrate
+
+## Adds one coded picture in decoding order: its Annex B NAL units (start codes), its display
+## index and whether it is a sync (IDR) picture. SPS and PPS go to the sample description.
+pub fn Writer.add_video(mut self, annexb List[u8], index int, key bool)
+    at := self.vdata.len()
+    for n in nal_units(annexb)
+        kind := annexb[n.0].to_int() & 31
+        if kind == 7
+            self.sps = annexb[n.0..n.1]
+        elif kind == 8
+            self.pps = annexb[n.0..n.1]
+        elif kind != 9
+            self.vdata.push_u32_be(n.1 - n.0)
+            self.vdata.extend(annexb[n.0..n.1])
+    self.video.push(Sample(at: at, size: self.vdata.len() - at, pts: index, key: key))
+
+## Adds one AAC access unit (1024 samples a channel).
+pub fn Writer.add_audio(mut self, au List[u8])
+    at := self.adata.len()
+    self.adata.extend(au)
+    self.audio.push(Sample(at: at, size: au.len(), pts: 0, key: true))
+
+## The (start, end) of every NAL unit's payload in an Annex B stream.
+fn nal_units(b List[u8]) List[(int, int)]
+    mut out := List[(int, int)]()
+    mut i := 0
+    mut start := -1
+    n := b.len()
+    while i + 2 < n
+        if b[i] == 0 and b[i + 1] == 0 and b[i + 2] == 1
+            if start >= 0
+                mut e := i
+                while e > start and b[e - 1] == 0
+                    e -= 1
+                out.push((start, e))
+            start = i + 3
+            i += 3
+        else
+            i += 1
+    if start >= 0 and start < n
+        out.push((start, n))
+    out
+
+# ---------------------------------------------------------------- boxes
+
+fn box(kind str, body List[u8]) List[u8]
+    mut b := List[u8]()
+    b.push_u32_be(body.len() + 8)
+    b.extend(kind.to_bytes().to_list())
+    b.extend(body)
+    b
+
+fn full(kind str, version int, flags int, body List[u8]) List[u8]
+    mut b := List[u8]()
+    b.push_u8(version)
+    b.push_u8((flags >> 16) & 255)
+    b.push_u8((flags >> 8) & 255)
+    b.push_u8(flags & 255)
+    b.extend(body)
+    box(kind, b)
+
+fn matrix(mut b List[u8])
+    for v in [65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824]
+        b.push_u32_be(v)
+
+## The movie (mvhd, tkhd, elst) timescale: the audio's sample rate, or the video's timescale.
+fn Writer.movie_scale(self) int
+    if self.has_audio() then self.rate else self.vscale()
+
+## The video timescale: 512 ticks a frame, as common muxers use for 30 fps (15360).
+fn Writer.vscale(self) int
+    self.fps * 512
+
+## Frames of delay between decoding and display (the B-frame reorder), so composition offsets stay positive.
+fn Writer.vdelay(self) int
+    mut d := 0
+    for i in 0..self.video.len()
+        d = d.max(i - self.video[i].pts)
+    d
+
+fn Writer.has_audio(self) bool
+    self.rate > 0 and self.audio.len() > 0
+
+## The whole file. The samples are interleaved in chunks of about a second.
+pub fn Writer.finish(self) List[u8]
+    ftyp := self.ftyp()
+    # chunks: (track 0 video / 1 audio, first sample, count)
+    mut chunks := List[(int, int, int)]()
+    nv := self.video.len()
+    na := if self.has_audio() then self.audio.len() else 0
+    mut vi := 0
+    mut ai := 0
+    mut sec := 1
+    while vi < nv or ai < na
+        vend := (sec * self.fps.max(1)).min(nv)
+        if vend > vi
+            chunks.push((0, vi, vend - vi))
+            vi = vend
+        aend := if na > 0 then ((sec * self.rate + 1023) / 1024).min(na) else 0
+        if aend > ai
+            chunks.push((1, ai, aend - ai))
+            ai = aend
+        sec += 1
+    # the moov size does not depend on the offsets (32-bit stco while the file stays under 4 GiB)
+    probe := self.moov(chunks, [0 for _ in 0..chunks.len()])
+    mut off := ftyp.len() + probe.len() + 8
+    mut offs := List[int]()
+    for c in chunks
+        offs.push(off)
+        for k in c.1..(c.1 + c.2)
+            off += if c.0 == 0 then self.video[k].size else self.audio[k].size
+    moov := self.moov(chunks, offs)
+    mut out := List[u8]()
+    out.extend(ftyp)
+    out.extend(moov)
+    out.push_u32_be(off - ftyp.len() - moov.len())
+    out.extend("mdat".to_bytes().to_list())
+    for c in chunks
+        for k in c.1..(c.1 + c.2)
+            if c.0 == 0
+                s := self.video[k]
+                out.extend(self.vdata[s.at..(s.at + s.size)])
+            else
+                s := self.audio[k]
+                out.extend(self.adata[s.at..(s.at + s.size)])
+    out
+
+fn Writer.ftyp(self) List[u8]
+    mut b := List[u8]()
+    b.extend("isom".to_bytes().to_list())
+    b.push_u32_be(512)
+    for k in ["isom", "iso2", "avc1", "mp41"]
+        b.extend(k.to_bytes().to_list())
+    box("ftyp", b)
+
+fn Writer.moov(self, chunks List[(int, int, int)], offs List[int]) List[u8]
+    # the movie timescale is the audio's sample rate (else the video's), so the edit lists
+    # end on the last audio sample instead of the millisecond (std.mp4.3)
+    ms := self.movie_scale()
+    vdur := self.video.len() * ms / self.fps.max(1)
+    alen := if self.audio_length > 0 then self.audio_length else (self.audio.len() * 1024 - self.audio_delay).max(0)
+    adur := if self.has_audio() then alen * ms / self.rate else 0
+    mut mv := List[u8]()
+    mv.push_u32_be(0)
+    mv.push_u32_be(0)
+    mv.push_u32_be(ms)
+    mv.push_u32_be(vdur.max(adur))
+    mv.push_u32_be(65536)
+    mv.push_u16_be(256)
+    for _ in 0..10
+        mv.push_u8(0)
+    matrix(mut mv)
+    for _ in 0..24
+        mv.push_u8(0)
+    mv.push_u32_be(if self.has_audio() then 3 else 2)
+    mut b := full("mvhd", 0, 0, mv)
+    if self.video.len() > 0
+        b.extend(self.vtrak(chunks, offs, vdur))
+    if self.has_audio()
+        b.extend(self.atrak(chunks, offs, adur))
+    box("moov", b)
+
+fn tkhd(id int, dur int, audio bool, w int, h int) List[u8]
+    mut t := List[u8]()
+    t.push_u32_be(0)
+    t.push_u32_be(0)
+    t.push_u32_be(id)
+    t.push_u32_be(0)
+    t.push_u32_be(dur)
+    for _ in 0..8
+        t.push_u8(0)
+    t.push_u16_be(0)
+    t.push_u16_be(if audio then 1 else 0)
+    t.push_u16_be(if audio then 256 else 0)
+    t.push_u16_be(0)
+    matrix(mut t)
+    t.push_u32_be(w << 16)
+    t.push_u32_be(h << 16)
+    full("tkhd", 0, 3, t)
+
+## An edit list that shows the media from `media_time` for `dur` (movie timescale).
+fn edts(dur int, media_time int) List[u8]
+    mut e := List[u8]()
+    e.push_u32_be(1)
+    e.push_u32_be(dur)
+    e.push_u32_be(media_time)
+    e.push_u32_be(65536)
+    box("edts", full("elst", 0, 0, e))
+
+fn mdhd(scale int, dur int) List[u8]
+    mut m := List[u8]()
+    m.push_u32_be(0)
+    m.push_u32_be(0)
+    m.push_u32_be(scale)
+    m.push_u32_be(dur)
+    m.push_u16_be(21956)
+    m.push_u16_be(0)
+    full("mdhd", 0, 0, m)
+
+fn hdlr(kind str, name str) List[u8]
+    mut h := List[u8]()
+    h.push_u32_be(0)
+    h.extend(kind.to_bytes().to_list())
+    for _ in 0..12
+        h.push_u8(0)
+    h.extend(name.to_bytes().to_list())
+    h.push_u8(0)
+    full("hdlr", 0, 0, h)
+
+fn dinf() List[u8]
+    mut d := List[u8]()
+    d.push_u32_be(1)
+    d.extend(full("url ", 0, 1, []))
+    box("dinf", full("dref", 0, 0, d))
+
+## stsc, stsz and stco of one track from the chunk list.
+fn sample_tables(track int, chunks List[(int, int, int)], offs List[int], sizes List[int]) List[u8]
+    mut sc := List[u8]()
+    mut co := List[u8]()
+    mut n := 0
+    mut last := -1
+    mut entries := List[(int, int)]()
+    for i in 0..chunks.len()
+        c := chunks[i]
+        if c.0 != track
+            continue
+        n += 1
+        co.push_u32_be(offs[i])
+        if c.2 != last
+            entries.push((n, c.2))
+            last = c.2
+    sc.push_u32_be(entries.len())
+    for e in entries
+        sc.push_u32_be(e.0)
+        sc.push_u32_be(e.1)
+        sc.push_u32_be(1)
+    mut sz := List[u8]()
+    sz.push_u32_be(0)
+    sz.push_u32_be(sizes.len())
+    for s in sizes
+        sz.push_u32_be(s)
+    mut cob := List[u8]()
+    cob.push_u32_be(n)
+    cob.extend(co)
+    mut out := full("stsc", 0, 0, sc)
+    out.extend(full("stsz", 0, 0, sz))
+    out.extend(full("stco", 0, 0, cob))
+    out
+
+fn Writer.vtrak(self, chunks List[(int, int, int)], offs List[int], dur int) List[u8]
+    scale := self.vscale()
+    tick := 512
+    n := self.video.len()
+    delay := self.vdelay()
+    mut trak := tkhd(1, dur, false, self.width, self.height)
+    trak.extend(edts(dur, delay * tick))
+    # sample description: avc1 with avcC and the BT.709 colour box
+    mut e := List[u8]()
+    for _ in 0..6
+        e.push_u8(0)
+    e.push_u16_be(1)
+    for _ in 0..16
+        e.push_u8(0)
+    e.push_u16_be(self.width)
+    e.push_u16_be(self.height)
+    e.push_u32_be(4718592)
+    e.push_u32_be(4718592)
+    e.push_u32_be(0)
+    e.push_u16_be(1)
+    for _ in 0..32
+        e.push_u8(0)
+    e.push_u16_be(24)
+    e.push_u16_be(65535)
+    mut c := List[u8]()
+    c.push_u8(1)
+    c.push(self.sps[1])
+    c.push(self.sps[2])
+    c.push(self.sps[3])
+    c.push_u8(255)
+    c.push_u8(225)
+    c.push_u16_be(self.sps.len())
+    c.extend(self.sps)
+    c.push_u8(1)
+    c.push_u16_be(self.pps.len())
+    c.extend(self.pps)
+    if self.sps[1].to_int() >= 100
+        c.push_u8(253)
+        c.push_u8(248)
+        c.push_u8(248)
+        c.push_u8(0)
+    e.extend(box("avcC", c))
+    mut col := List[u8]()
+    col.extend("nclx".to_bytes().to_list())
+    col.push_u16_be(1)
+    col.push_u16_be(1)
+    col.push_u16_be(1)
+    col.push_u8(0)
+    e.extend(box("colr", col))
+    mut sd := List[u8]()
+    sd.push_u32_be(1)
+    sd.extend(box("avc1", e))
+    mut stbl := full("stsd", 0, 0, sd)
+    mut tt := List[u8]()
+    tt.push_u32_be(1)
+    tt.push_u32_be(n)
+    tt.push_u32_be(tick)
+    stbl.extend(full("stts", 0, 0, tt))
+    mut ct := List[u8]()
+    mut runs := List[(int, int)]()
+    for i in 0..n
+        o := (self.video[i].pts - i + delay) * tick
+        if runs.len() > 0 and runs[runs.len() - 1].1 == o
+            runs[runs.len() - 1] = (runs[runs.len() - 1].0 + 1, o)
+        else
+            runs.push((1, o))
+    ct.push_u32_be(runs.len())
+    for r in runs
+        ct.push_u32_be(r.0)
+        ct.push_u32_be(r.1)
+    stbl.extend(full("ctts", 0, 0, ct))
+    mut ss := List[u8]()
+    mut keys := List[int]()
+    for i in 0..n
+        if self.video[i].key
+            keys.push(i + 1)
+    ss.push_u32_be(keys.len())
+    for k in keys
+        ss.push_u32_be(k)
+    stbl.extend(full("stss", 0, 0, ss))
+    stbl.extend(sample_tables(0, chunks, offs, [s.size for s in self.video]))
+    mut minf := full("vmhd", 0, 1, [0, 0, 0, 0, 0, 0, 0, 0])
+    minf.extend(dinf())
+    minf.extend(box("stbl", stbl))
+    mut mdia := mdhd(scale, n * tick)
+    mdia.extend(hdlr("vide", "VideoHandler"))
+    mdia.extend(box("minf", minf))
+    trak.extend(box("mdia", mdia))
+    box("trak", trak)
+
+## An MPEG-4 descriptor: tag, size (four 7-bit bytes) and body.
+fn desc(tag int, body List[u8]) List[u8]
+    mut b := List[u8]()
+    b.push_u8(tag)
+    n := body.len()
+    b.push_u8(128 | ((n >> 21) & 127))
+    b.push_u8(128 | ((n >> 14) & 127))
+    b.push_u8(128 | ((n >> 7) & 127))
+    b.push_u8(n & 127)
+    b.extend(body)
+    b
+
+fn Writer.atrak(self, chunks List[(int, int, int)], offs List[int], dur int) List[u8]
+    n := self.audio.len()
+    mut trak := tkhd(if self.video.len() > 0 then 2 else 1, dur, true, 0, 0)
+    trak.extend(edts(dur, self.audio_delay))
+    mut e := List[u8]()
+    for _ in 0..6
+        e.push_u8(0)
+    e.push_u16_be(1)
+    for _ in 0..8
+        e.push_u8(0)
+    e.push_u16_be(self.channels)
+    e.push_u16_be(16)
+    e.push_u32_be(0)
+    e.push_u32_be(self.rate << 16)
+    # esds: ES descriptor > decoder config (AAC, audio stream) > AudioSpecificConfig, SL config
+    freqs := [
+        96000,
+        88200,
+        64000,
+        48000,
+        44100,
+        32000,
+        24000,
+        22050,
+        16000,
+        12000,
+        11025,
+        8000,
+        7350,
+    ]
+    mut fi := 15
+    for i in 0..freqs.len()
+        if freqs[i] == self.rate
+            fi = i
+    mut asc := List[u8]()
+    asc.push_u8((2 << 3) | (fi >> 1))
+    asc.push_u8(((fi & 1) << 7) | (self.channels << 3))
+    mut maxau := 0
+    for s in self.audio
+        maxau = maxau.max(s.size)
+    mut dc := List[u8]()
+    dc.push_u8(64)
+    dc.push_u8(21)
+    dc.push_u8((maxau >> 16) & 255)
+    dc.push_u16_be(maxau & 65535)
+    dc.push_u32_be(self.bitrate)
+    dc.push_u32_be(self.bitrate)
+    dc.extend(desc(5, asc))
+    mut es := List[u8]()
+    es.push_u16_be(2)
+    es.push_u8(0)
+    es.extend(desc(4, dc))
+    es.extend(desc(6, [2]))
+    e.extend(full("esds", 0, 0, desc(3, es)))
+    mut sd := List[u8]()
+    sd.push_u32_be(1)
+    sd.extend(box("mp4a", e))
+    mut stbl := full("stsd", 0, 0, sd)
+    mut tt := List[u8]()
+    tt.push_u32_be(1)
+    tt.push_u32_be(n)
+    tt.push_u32_be(1024)
+    stbl.extend(full("stts", 0, 0, tt))
+    stbl.extend(sample_tables(1, chunks, offs, [s.size for s in self.audio]))
+    mut minf := full("smhd", 0, 0, [0, 0, 0, 0])
+    minf.extend(dinf())
+    minf.extend(box("stbl", stbl))
+    mut mdia := mdhd(self.rate, n * 1024)
+    mdia.extend(hdlr("soun", "SoundHandler"))
+    mdia.extend(box("minf", minf))
+    trak.extend(box("mdia", mdia))
+    box("trak", trak)
+
+# ---------------------------------------------------------------- reading (std.audio.38, ADR 1646)
+
+## Why a file can't be read as MP4.
+pub error struct ReadError "mp4: {self.why}"
+    pub why str
+
+## One track of a movie: what it holds and where its samples are.
+pub struct Track
+    ## The handler: "soun" for audio, "vide" for video.
+    pub kind str
+    ## The sample entry's format: "mp4a", "avc1", ...
+    pub codec str
+    ## The media's ticks a second, and its duration in them.
+    pub timescale int
+    pub duration int
+    ## Audio: the sample entry's rate and channel count.
+    pub rate int
+    pub channels int
+    ## For "mp4a": the esds object type (64 for MPEG-4 audio) and the decoder configuration
+    ## (the AudioSpecificConfig). For "avc1": the avcC box's contents.
+    pub object_type int
+    pub config bytes
+    ## Each sample's byte offset in the file and its size.
+    pub offsets List[int]
+    pub sizes List[int]
+    ## The first edit: where the presentation starts in media ticks and how long it lasts in
+    ## movie ticks; -1 when there is no edit list (or the length is not given).
+    pub edit_start int
+    pub edit_length int
+
+pub struct Movie
+    ## The movie's ticks a second (edit lengths are in them).
+    pub timescale int
+    pub tracks List[Track]
+
+fn rd_be(b bytes, at int, n int) int
+    mut v := 0
+    for i in 0..n
+        v = v * 256 + b[at + i].to_int()
+    v
+
+## The boxes in `b[a..e]`: (name, start of the contents, end).
+fn boxes_in(b bytes, a int, e int) List[(str, int, int)]
+    mut out := List[(str, int, int)]()
+    mut pos := a
+    while pos + 8 <= e
+        mut size := rd_be(b, pos, 4)
+        mut head := 8
+        if size == 1
+            if pos + 16 > e
+                break
+            size = rd_be(b, pos + 8, 8)
+            head = 16
+        elif size == 0
+            size = e - pos
+        if size < head or pos + size > e
+            break
+        out.push((b[pos + 4..pos + 8].text(), pos + head, pos + size))
+        pos += size
+    out
+
+fn child(b bytes, a int, e int, name str)(int, int)
+    for x in boxes_in(b, a, e)
+        n, s, t := x
+        if n == name
+            return (s, t)
+    (-1, -1)
+
+## An MP4 (ISO base media) file's movie: its tracks and their sample tables (std.audio.38).
+## Fragmented files (moof) are not read.
+pub fn read(b bytes) Movie ! ReadError
+    ms, me := child(b, 0, b.len(), "moov")
+    if ms < 0
+        return ReadError(why: "no moov box (not an MP4 file, or a fragmented one)")
+    mut timescale := 1000
+    mh, _ := child(b, ms, me, "mvhd")
+    if mh >= 0
+        timescale = if b[mh].to_int() == 1 then rd_be(b, mh + 20, 4) else rd_be(b, mh + 12, 4)
+    mut tracks := List[Track]()
+    for x in boxes_in(b, ms, me)
+        n, ts, te := x
+        if n == "trak"
+            tracks.push(track(b, ts, te)?)
+    Movie(timescale: timescale, tracks: tracks)
+
+fn track(b bytes, ts int, te int) Track ! ReadError
+    mut t := Track(
+        kind: "",
+        codec: "",
+        timescale: 0,
+        duration: 0,
+        rate: 0,
+        channels: 0,
+        object_type: 0,
+        config: b"",
+        offsets: [],
+        sizes: [],
+        edit_start: -1,
+        edit_length: -1,
+    )
+    es, ee := child(b, ts, te, "edts")
+    if es >= 0
+        ls, _ := child(b, es, ee, "elst")
+        if ls >= 0
+            v := b[ls].to_int()
+            count := rd_be(b, ls + 4, 4)
+            mut at := ls + 8
+            for _ in 0..count
+                sat := if v == 1 then at + 8 else at + 4
+                empty := b[sat].to_int() >= 128
+                len := if v == 1 then rd_be(b, at, 8) else rd_be(b, at, 4)
+                start := if empty then -1 elif v == 1 then rd_be(b, sat, 8) else rd_be(b, sat, 4)
+                at += if v == 1 then 20 else 12
+                ## an empty edit (start -1) delays the track; the first real one is used
+                if empty
+                    continue
+                t.edit_start = start
+                t.edit_length = len
+                break
+    ds, de := child(b, ts, te, "mdia")
+    if ds < 0
+        return ReadError(why: "a track with no mdia box")
+    hs, _ := child(b, ds, de, "mdhd")
+    if hs >= 0
+        if b[hs].to_int() == 1
+            t.timescale = rd_be(b, hs + 20, 4)
+            t.duration = rd_be(b, hs + 24, 8)
+        else
+            t.timescale = rd_be(b, hs + 12, 4)
+            t.duration = rd_be(b, hs + 16, 4)
+    hd, _ := child(b, ds, de, "hdlr")
+    if hd >= 0
+        t.kind = b[hd + 8..hd + 12].text()
+    ns, ne := child(b, ds, de, "minf")
+    if ns < 0
+        return t
+    ss, se := child(b, ns, ne, "stbl")
+    if ss < 0
+        return t
+    ## the sample description
+    ds2, de2 := child(b, ss, se, "stsd")
+    if ds2 >= 0 and ds2 + 16 <= de2
+        entry := ds2 + 8
+        esize := rd_be(b, entry, 4)
+        t.codec = b[entry + 4..entry + 8].text()
+        if t.kind == "soun" and entry + 36 <= de2
+            t.channels = rd_be(b, entry + 24, 2)
+            t.rate = rd_be(b, entry + 32, 2)
+            version := rd_be(b, entry + 16, 2)
+            inner := entry + 36 + (if version == 1 then 16 elif version == 2 then 36 else 0)
+            eb, ebe := child(b, inner, (entry + esize).min(de2), "esds")
+            if eb >= 0
+                esds(b, eb + 4, ebe, mut t)
+        elif t.codec == "avc1" and entry + 86 <= de2
+            cb, ce := child(b, entry + 86, (entry + esize).min(de2), "avcC")
+            if cb >= 0
+                t.config = b[cb..ce]
+    ## sample sizes
+    zs, _ := child(b, ss, se, "stsz")
+    mut sizes := List[int]()
+    if zs >= 0
+        fixed := rd_be(b, zs + 4, 4)
+        count := rd_be(b, zs + 8, 4)
+        for i in 0..count
+            sizes.push(if fixed != 0 then fixed else rd_be(b, zs + 12 + 4 * i, 4))
+    else
+        z2, _ := child(b, ss, se, "stz2")
+        if z2 >= 0
+            field := b[z2 + 7].to_int()
+            count := rd_be(b, z2 + 8, 4)
+            for i in 0..count
+                v := if field == 16
+                    rd_be(b, z2 + 12 + 2 * i, 2)
+                elif field == 8
+                    b[z2 + 12 + i].to_int()
+                else
+                    b[z2 + 12 + i / 2].to_int().shr(if i % 2 == 0 then 4 else 0).bit_and(15)
+                sizes.push(v)
+    ## chunk offsets
+    mut chunks := List[int]()
+    cs, _ := child(b, ss, se, "stco")
+    if cs >= 0
+        for i in 0..rd_be(b, cs + 4, 4)
+            chunks.push(rd_be(b, cs + 8 + 4 * i, 4))
+    else
+        c6, _ := child(b, ss, se, "co64")
+        if c6 >= 0
+            for i in 0..rd_be(b, c6 + 4, 4)
+                chunks.push(rd_be(b, c6 + 8 + 8 * i, 8))
+    ## samples to chunks: runs of (first chunk, samples a chunk)
+    sc, _ := child(b, ss, se, "stsc")
+    mut runs := List[(int, int)]()
+    if sc >= 0
+        for i in 0..rd_be(b, sc + 4, 4)
+            runs.push((rd_be(b, sc + 8 + 12 * i, 4) - 1, rd_be(b, sc + 12 + 12 * i, 4)))
+    mut offsets := List[int]()
+    mut si := 0
+    for r in 0..runs.len()
+        first, per := runs[r]
+        last := if r + 1 < runs.len() then runs[r + 1].0 else chunks.len()
+        for ch in first..last.min(chunks.len())
+            mut at := chunks[ch]
+            for _ in 0..per
+                if si >= sizes.len()
+                    break
+                offsets.push(at)
+                at += sizes[si]
+                si += 1
+    if offsets.len() < sizes.len()
+        return ReadError(why: "the sample table lists {sizes.len()} samples but places {offsets.len()}")
+    for i in 0..sizes.len()
+        if offsets[i] + sizes[i] > b.len()
+            return ReadError(why: "sample {i} lies past the end of the file")
+    t.offsets = offsets
+    t.sizes = sizes
+    t
+
+## The length of an MPEG-4 descriptor (7 bits a byte) at `at`: (length, bytes it took).
+fn desc_len(b bytes, at int, e int)(int, int)
+    mut v := 0
+    mut n := 0
+    while at + n < e and n < 4
+        c := b[at + n].to_int()
+        v = v * 128 + c.bit_and(127)
+        n += 1
+        if c < 128
+            break
+    (v, n)
+
+## The object type and decoder-specific info of an esds box's descriptors in `b[a..e]`.
+fn esds(b bytes, a int, e int, mut t Track)
+    mut pos := a
+    while pos + 2 <= e
+        tag := b[pos].to_int()
+        len, n := desc_len(b, pos + 1, e)
+        body := pos + 1 + n
+        if tag == 3
+            ## ES_Descriptor: id, flags, then optional fields and the inner descriptors
+            flags := b[body + 2].to_int()
+            mut p := body + 3
+            if flags.bit_and(128) != 0
+                p += 2
+            if flags.bit_and(64) != 0
+                p += 1 + b[p].to_int()
+            if flags.bit_and(32) != 0
+                p += 2
+            pos = p
+        elif tag == 4
+            t.object_type = b[body].to_int()
+            pos = body + 13
+        elif tag == 5
+            t.config = b[body..(body + len).min(e)]
+            return
+        else
+            pos = body + len

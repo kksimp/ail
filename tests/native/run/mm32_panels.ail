@@ -1,0 +1,60 @@
+# type.bytes.100 (ADR 1660): `mm32_panels` gives the in-order fused chain written out, for heads mod 6, depths past one
+# run of the kernel, several panels, an offset into the heads and the weights, and special values.
+fn value(i int, salt int) float
+    h := (i * 7919 + salt * 104729) % 1009
+    if h == 3
+        return 0.0 - 0.0
+    if h == 11
+        return 0.0
+    (h - 500).to_float() * 0.0371
+
+fn same(x float, y float) bool
+    if x != x
+        return y != y
+    x == y and (x != 0.0 or 1.0 / x == 1.0 / y)
+
+fn fma32(a float, b float, c float) float
+    a.to_f32().to_float().mul_add(b, c).to_f32().to_float()
+
+fn main()
+    mut bad := 0
+    mut shapes := 0
+    for shape in [
+        (1, 1, 16),
+        (5, 3, 32),
+        (7, 300, 48),
+        (13, 513, 16),
+        (6, 1030, 64),
+        (97, 70, 32),
+        (103, 600, 80),
+        (2, 4, 0),
+    ]
+        rep, k, n := shape
+        q := [value(i, 1) for i in 0..rep * k + 5]
+        mut wb := [7.to_u8(), 9.to_u8(), 1.to_u8()]
+        for jp in 0..n / 16
+            for p in 0..k
+                for l in 0..16
+                    wb.push_f32_le(value((16 * jp + l) * k + p, 2))
+        w := bytes.from_list(wb)
+        mut out := [42.0]
+        out.mm32_panels(q, 5, rep, k, w, 3, n)
+        if out.len() != 1 + rep * n
+            bad += 1
+        for j in 0..rep
+            for r in 0..n
+                mut s := 0.0
+                for p in 0..k
+                    s = fma32(q[5 + j * k + p], value(r * k + p, 2).to_f32().to_float(), s)
+                if not same(out[1 + j * n + r], s)
+                    bad += 1
+        shapes += 1
+    # A head with an infinity and a NaN spreads them as the chain does.
+    mut w2 := List[u8]()
+    for p in 0..2
+        for r in 0..16
+            w2.push_f32_le(if r == 0 then 0.0 else 1.0)
+    mut o2 := List[float]()
+    o2.mm32_panels([1.0 / 0.0, 1.0, 0.0 / 0.0, 2.0], 0, 2, 2, bytes.from_list(w2), 0, 16)
+    print("shapes {shapes}, mismatches {bad}")
+    print("{o2[0] != o2[0]} {o2[1]} {o2[16] != o2[16]} {o2[17] != o2[17]}")

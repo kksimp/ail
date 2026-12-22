@@ -38,6 +38,8 @@ pub fn is_rows4q6_kernel(name str) bool
         or name == "rt.vec_rows4q6_3"
         or name == "rt.vec_rows4q6_1a"
         or name == "rt.vec_rows4q6_3a"
+        or name == "rt.vec_rows4q6_1s"
+        or name == "rt.vec_rows4q6_1sa"
         or is_rows4q6t_kernel(name)
 
 pub fn gen_rows4q6_kernel(mut a Asm, name str)
@@ -45,7 +47,8 @@ pub fn gen_rows4q6_kernel(mut a Asm, name str)
         gen_rows4q6t_kernel(mut a, name)
         return
     planes := if name == "rt.vec_rows4q6_3" or name == "rt.vec_rows4q6_3a" then 3 else 1
-    rows4q6_kernel(mut a, planes, not name.ends_with("a"))
+    sf := name.ends_with("s") or name.ends_with("sa")
+    rows4q6_kernel(mut a, planes, not name.ends_with("a"), sf)
 
 ## The scratch: 32 times the sum of each group of 16 activations, in four words, a pair of groups in 32 bytes, plane after
 ## plane (`blk[8]`, `blk[64]`).
@@ -74,7 +77,7 @@ fn q6r_xsums(mut a Asm, planes int)
 
 ## `s = d * scale` for the sixteen groups of the four rows' super-blocks, four doubles a group at `Q6R_STAB`. ymm0 to ymm7
 ## and ymm15 are scratch.
-fn q6r_scales(mut a Asm)
+fn q6r_scales(mut a Asm, sf bool)
     a.alu_rr("xor", RDX, RDX)
     for k in 0..4
         a.movzx16_rm(RAX, q4r_row(3 - k, 208))
@@ -82,7 +85,8 @@ fn q6r_scales(mut a Asm)
         a.alu_rr("or", RDX, RAX)
     a.vmovq_xr(15, RDX)
     a.vcvtph2ps_y(15, 15)
-    a.vcvtps2pd(15, 15)
+    if not sf
+        a.vcvtps2pd(15, 15)
     for r in 0..4
         a.vmovdqu_rm(0, r, q4r_row(r, 192))
     a.vpunpcklbw(0, 4, 0, 1)
@@ -97,9 +101,15 @@ fn q6r_scales(mut a Asm)
         a.vmovdqu_mr(0, at(RSP, Q6R_SCB + 16 * k), k)
     for g in 0..16
         a.vpmovsxbd_m(0, 0, at(RSP, Q6R_SCB + 4 * g))
-        a.vcvtdq2pd_y(0, 0)
-        a.vpd256_rrr("fmul", 0, 15, 0)
-        a.vmovupd_mr(at(RSP, Q6R_STAB + 32 * g), 0)
+        if sf
+            # Singles (type.bytes.98): `s` of the four rows, 16 bytes a group.
+            a.rqf_cvtdq2ps(0, 0, 0)
+            a.vps128_rrr("fmul", 0, 15, 0)
+            a.vmovdqu_mr(0, at(RSP, Q6R_STAB + 16 * g), 0)
+        else
+            a.vcvtdq2pd_y(0, 0)
+            a.vpd256_rrr("fmul", 0, 15, 0)
+            a.vmovupd_mr(at(RSP, Q6R_STAB + 32 * g), 0)
 
 ## The 6-bit weights of pair `t` (groups `2t` and `2t + 1`) of row `r` into ymm12 (ymm13 scratch).
 fn q6r_weights(mut a Asm, r int, t int)
@@ -122,7 +132,8 @@ fn q6r_weights(mut a Asm, r int, t int)
     a.vpand(1, 13, 13, 15)
     a.vpor(1, 12, 12, 13)
 
-fn rows4q6_kernel(mut a Asm, planes int, vnni bool)
+## `sf` (one plane, type.bytes.98): the fold in singles (`q6r_fold_s`), the quad's four singles in xmm11, widened at the end.
+fn rows4q6_kernel(mut a Asm, planes int, vnni bool, sf bool)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
     a.alu_ri("sub", RSP, Q6R_FRAME)
@@ -160,7 +171,7 @@ fn rows4q6_kernel(mut a Asm, planes int, vnni bool)
     for r in 0..4
         for k in 0..4
             a.prefetch(q4r_row(r, Q4R_PF + 64 * k), 1)
-    q6r_scales(mut a)
+    q6r_scales(mut a, sf)
     a.vmovdqu_rm(1, 14, at(RSP, Q6R_M0F))
     a.vmovdqu_rm(1, 15, at(RSP, Q6R_M30))
     for t in 0..8
@@ -192,7 +203,9 @@ fn rows4q6_kernel(mut a Asm, planes int, vnni bool)
             a.vpsubd_m(1, b, b, m)
             a.vextracti128_hi(b + 1, b)
         # The pair's sums as doubles: the first group in ymm0, the second in ymm1.
-        if planes == 1
+        if sf
+            q6r_fold_s(mut a, t)
+        elif planes == 1
             a.vcvtdq2pd_y(0, 0)
             a.vcvtdq2pd_y(1, 1)
         else
@@ -205,7 +218,7 @@ fn rows4q6_kernel(mut a Asm, planes int, vnni bool)
                 a.vpaddq_rrr(o, o, o + 8)
                 a.vpaddq_m(1, o, o, at(RSP, Q6R_MAGIC))
                 a.vpd256_rrm("fsub", o, o, at(RSP, Q6R_MAGIC))
-        if planes == 1
+        if planes == 1 and not sf
             # One plane: the rows' sums stay in ymm11 for the quad, `sx` and `cx` in r14 and r15.
             for o in [0, 1]
                 g := 2 * t + o
@@ -215,7 +228,7 @@ fn rows4q6_kernel(mut a Asm, planes int, vnni bool)
                 a.vpd256_rrr("fadd", o, o, 2)
                 a.vpd256_rrm("fmul", o, o, at(RSP, Q6R_STAB + 32 * g))
                 a.vpd256_rrr("fadd", 11, 11, o)
-        else
+        elif planes != 1
             a.mov_rm(RAX, at(RSP, Q6R_SXC))
             a.vmovupd_rm(3, at(RSP, Q6R_ACC))
             for o in [0, 1]
@@ -236,6 +249,8 @@ fn rows4q6_kernel(mut a Asm, planes int, vnni bool)
     a.alu_ri("add", RBX, 256)
     a.alu_ri("sub", F12, 1)
     a.jcc(CC_NE, sb)
+    if sf
+        a.vcvtps2pd(11, 11)
     a.mov_rm(RAX, at(RDI, 40))
     a.vmovupd_mr(at(RAX, 0), if planes == 1 then 11 else 3)
     a.alu_ri("add", RAX, 32)
@@ -248,3 +263,18 @@ fn rows4q6_kernel(mut a Asm, planes int, vnni bool)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()
+
+## Pair `t`'s fold in singles (type.bytes.98): the sums of groups `2t` (xmm0) and `2t + 1` (xmm1), lane `r` row `r`, made
+## singles; `t = fma(sx, v, cx)` with the group's `sx` and `cx` doubles at r14 and r15 made singles in every lane, then
+## `acc = fma(s, t, acc)` into xmm11 with the four rows' `s` at `Q6R_STAB + 16 g`. xmm2 and xmm3 scratch.
+fn q6r_fold_s(mut a Asm, t int)
+    for o in [0, 1]
+        g := 2 * t + o
+        a.rqf_cvtdq2ps(0, o, o)
+        a.vbroadcastsd_m(2, at(F14, 8 * g))
+        a.vcvtpd2ps(2, 2)
+        a.vbroadcastsd_m(3, at(F15, 8 * g))
+        a.vcvtpd2ps(3, 3)
+        a.rqf_fmadd213ps_rr(0, o, 2, 3)
+        a.vmovdqu_rm(0, 2, at(RSP, Q6R_STAB + 16 * g))
+        a.rqf_fmadd231ps_rr(0, 11, 2, o)

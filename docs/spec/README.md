@@ -127,7 +127,9 @@ aren't run.
 | std | [Standard library: ordered collections](std-ordcoll.md) | `std` | Drafted |
 | std | [Standard library: qr](std-qr.md) | `std` | Drafted |
 | std | [Standard library: protobuf](std-protobuf.md) | `std` | Drafted |
+| std | [Standard library: onnx](std-onnx.md) | `std` | Drafted |
 | std | [Standard library: semver](std-semver.md) | `std` | Drafted |
+| std | [Standard library: safetensors](std-safetensors.md) | `std` | Experimental |
 | std | [Standard library: lru caches](std-lru.md) | `std` | Drafted |
 | std | [Standard library: tar](std-tar.md) | `std` | Drafted |
 | std | [Standard library: humanize](std-humanize.md) | `std` | Drafted |
@@ -142,6 +144,7 @@ aren't run.
 | std | [Standard library: stats](std-stats.md) | `std` | Drafted |
 | std | [Standard library: throttle](std-throttle.md) | `std` | Drafted |
 | std | [Standard library: pick](std-pick.md) | `std` | Drafted |
+| std | [Standard library: plist](std-plist.md) | `std.plist` | Drafted |
 | std | [Standard library: sched](std-sched.md) | `std` | Drafted |
 | std | [Standard library: font](std-font.md) | `std` | Drafted |
 | std | [Standard library: uuid](std-uuid.md) | `std` | Drafted |
@@ -149,6 +152,7 @@ aren't run.
 | std | [Standard library: base58](std-base58.md) | `std` | Drafted |
 | std | [Standard library: bitset](std-bitset.md) | `std` | Drafted |
 | std | [Standard library: bloom](std-bloom.md) | `std` | Drafted |
+| std | [Standard library: bpe](std-bpe.md) | `std` | Drafted |
 | std | [Standard library: encoding](std-encoding.md) | `std` | Drafted |
 | std | [Standard library: lane](std-lane.md) | `std` | Drafted |
 | std | [Standard library: cron](std-cron.md) | `std` | Drafted |
@@ -162,6 +166,7 @@ aren't run.
 | std | [Standard library: HTTP/2 server](std-net-http2.md) | `std` | Drafted |
 | std | [Standard library: IMAP client and MIME parser](std-net-imap.md) | `imap` | Drafted |
 | std | [Standard library: native windows](std-app.md) | `std` | Drafted |
+| std | [Standard library: widget kit on canvases](std-kit.md) | `std` | Drafted |
 | std | [Standard library: real-time frame loop](std-gfx.md) | `std` | Drafted |
 | std | [Standard library: WebM demuxing](std-webm.md) | `std` | Drafted |
 | std | [Standard library: Opus decoding](std-opus.md) | `std` | Drafted |

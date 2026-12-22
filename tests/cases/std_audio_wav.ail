@@ -1,0 +1,54 @@
+## std.audio.7, std.audio.23-24: WAV files of every sample kind, written and read back.
+use std.audio
+use std.audio.wav
+
+fn clip() audio.Clip
+    mut s := List[float]()
+    for i in 0..101
+        x := (i * 37 % 101).to_float() / 50.0 - 1.0
+        s.push(x)
+        s.push(0.0 - x * 0.5)
+    s[0] = 1.5
+    s[1] = -2.0
+    audio.Clip(rate: 44100, channels: 2, samples: s)
+
+## A position-weighted sum of the bytes, so any changed byte shows.
+fn check(b bytes) int
+    mut t := 0
+    for i in 0..b.len()
+        t = (t * 31 + b[i].to_int()) % 1000000007
+    t
+
+fn show(name str, c audio.Clip, k wav.Kind)
+    b := wav.encode(c, k)
+    back := audio.decode_wav(b) else err
+        print("{name}: {err}")
+        return
+    mut worst := 0.0
+    mut step := 0.00000012
+    if k != wav.Kind.Float32
+        step = 1.0 / 2.0.pow((wav.bits(k) - 1).to_float())
+    for i in 2..c.samples.len()
+        if c.samples[i].abs() < 1.0 - step
+            d := (back.samples[i] - c.samples[i]).abs()
+            if d > worst
+                worst = d
+    print("{name}: {b.len()} bytes, {wav.bits(k)} bits, header {b[0..16].hex()} {b[20..24].hex()}, sum {check(b)}")
+    print("  back: {back.rate} Hz, {back.channels} ch, {audio.frames(back)} frames, within half a step: {worst <= step / 2.0 + 1e-12}, clamped: {back.samples[0]} {back.samples[1]}")
+
+fn main()
+    c := clip()
+    show("int16", c, wav.Kind.Int16)
+    show("int24", c, wav.Kind.Int24)
+    show("int32", c, wav.Kind.Int32)
+    show("float32", c, wav.Kind.Float32)
+    mono := audio.Clip(rate: 96000, channels: 1, samples: [0.25, -0.25, 0.5])
+    b := wav.encode(mono, wav.Kind.Int24)
+    print("mono 24-bit at 96 kHz: {b.len()} bytes (padded to even), extensible: {b.u16_le(20) == 65534}")
+    d := wav.encode16_dither(c, 7)
+    e := wav.encode16_dither(c, 7)
+    print("dither: {d.len()} bytes, same seed same file: {d == e}, differs from plain: {d != wav.encode(c, wav.Kind.Int16)}")
+    bad := audio.decode_wav(b"RIFF\x04\x00\x00\x00WAVE") else err
+        print("error: {err}")
+        c
+    print(audio.frames(bad))

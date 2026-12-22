@@ -29,8 +29,10 @@
 ## pass with an overflow writes nothing and leaves the vector loops, and the original loop runs from that
 ## iteration and traps where the scalar loop would, with the same message.
 
-## The most instructions in a body that is paired.
-VMAP_LIMIT := 64
+## The most instructions in a body that is paired. 64 left a six-tap convolution with `snake` scalar (kksimp/ail#2846):
+## with 160 it runs in lanes, spills and all, 3-3.5x faster on one x86-64 core (5.25 -> 1.75 ns a number; ten taps and
+## two `snake`s 9.9 -> 2.8).
+VMAP_LIMIT := 160
 
 ## Pair every loop of `g` that has the shape, each once.
 pub fn vec_maps(mut g Func)
@@ -64,6 +66,9 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
                     single = true
         if single
             esz = 4
+    # Doubles beside the singles (native.vec.14): a `List[float]` element is a lane as it is, at twice the singles'
+    # byte index.
+    mut mixed := false
     mut cc := counted(g, defs, lp)
     if narrow
         cc = counted_multi(g, defs, lp)
@@ -134,8 +139,11 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
     mut kind := Ty.Unit
     for i in bb.insts
         if i.op == "ldx" or i.op == "stx"
-            if i.imm != esz or ((narrow or single) and i.elem_off() != 0)
+            wide := single and i.imm == 8
+            if (i.imm != esz and not wide) or ((narrow or single) and i.elem_off() != 0)
                 return false
+            if wide
+                mixed = true
             if narrow and i.op == "stx" and g.vals[i.arg(2)] != Ty.Sized("i32")
                 return false
             if not counters.contains(i.arg(1)) and not offs.contains(i.arg(1))
@@ -148,8 +156,8 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
                     return false
                 mut et := g.vals[i.dst]
                 if single
-                    # An `f32` element is a `float` lane.
-                    if et != Ty.F32
+                    # An `f32` element is a `float` lane; a `float` element of a `List[float]` is one as it is.
+                    if et != Ty.F32 and not (i.imm == 8 and et == Ty.Float)
                         return false
                     et = Ty.Float
                 elif narrow
@@ -225,8 +233,8 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
                 return false
             lane.add(i.dst)
         elif i.op == "call" and vmap_math(i.name) and not opt_off("vexp")
-            # `exp` in lanes (native.vec.7), `tanh` and `erf` (native.vec.11): the lanes they can't do leave the
-            # pass like an overflow does, so they come before the first store.
+            # `exp` in lanes (native.vec.7), `tanh` and `ln` (native.vec.11; `erf` stays scalar): the lanes they can't
+            # do leave the pass like an overflow does, so they come before the first store.
             if kind != Ty.Float or i.argc() != 1 or not lane.contains(i.arg(0)) or stores > 0
                 return false
             lane.add(i.dst)
@@ -252,8 +260,16 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
         for y in access
             if not vmap_same_index(offs, x, y) and not alias_apart(g, defs, x.arg(0), y.arg(0))
                 return false
-    # Singles in single-precision lanes (native.vec.14) when every `float` operation is an `f32` one.
-    ps := single and vmap_ps(g, defs, bb, lane, uses)
+    # Singles in single-precision lanes (native.vec.14) when every `float` operation is an `f32` one; over
+    # `List[float]` too when every load is rounded to `f32` at once and every store is of an `f32` (`vmap_wide_ps`):
+    # the loads narrow eight doubles to singles and the stores widen them back (`vldx`/`vstx` `imm` 4).
+    wps := not single and not narrow and kind == Ty.Float and vmap_wide_ps(bb, uses)
+    ps := (single or wps) and not mixed and vmap_ps(g, defs, bb, lane, uses)
+    # `exp` of an `f32` (type.num.20) has single-precision lanes only (vecexp32.ail).
+    if not ps
+        for i in bb.insts
+            if i.op == "call" and i.name == "rt.f32_exp"
+                return false
     vmap_build(mut g, lp, c, bb, esz, single, ps, steps, offs)
     true
 
@@ -279,7 +295,31 @@ fn vmap_ps(g Func, defs List[Def], bb Block, lane Set[int], uses Map[int, int]) 
             for u in i.operands()
                 if not lane.contains(u) and not vmap_f32_exact(g, defs, u)
                     return false
-        elif i.op == "fma" or i.op == "sqrt" or i.op == "fneg" or i.op == "abs" or i.op == "call"
+        elif i.op == "call" and i.name == "rt.f32_exp"
+            # `exp` of an `f32` (type.num.20): its lanes are single-precision operations (vecexp32.ail).
+            if not lane.contains(i.arg(0))
+                return false
+        elif i.op == "fma" or i.op == "sqrt" or i.op == "call"
+            return false
+    true
+
+## Whether a loop over `List[float]` can run in single-precision lanes (native.vec.14): each loaded element is read
+## only by roundings to `f32` (`x.to_f32()`), which the narrowing load does, and each stored value is an `f32` number
+## (a rounding or `exp` of an `f32`), which widens exactly.
+fn vmap_wide_ps(bb Block, uses Map[int, int]) bool
+    if opt_off("vwideps")
+        return false
+    mut f32s := Set[int]()
+    mut rounds := Map[int, int]()
+    for i in bb.insts
+        if (i.op == "prim" and i.name == "f32_round") or (i.op == "call" and i.name == "rt.f32_exp")
+            f32s.add(i.dst)
+        if i.op == "prim" and i.name == "f32_round"
+            rounds[i.arg(0)] = (rounds.get(i.arg(0)) else 0) + 1
+    for i in bb.insts
+        if i.op == "ldx" and (rounds.get(i.dst) else 0) != (uses.get(i.dst) else 0)
+            return false
+        if i.op == "stx" and not f32s.contains(i.arg(2))
             return false
     true
 
@@ -421,7 +461,7 @@ fn vmap_build(
     mut pt_insts := List[Inst]()
     mut blim := c.bound
     if vmap_has_hard_math(bb)
-        # `tanh` and `erf` in lanes are slower than the scalar calls on ARM64 (measured, ADR 1432): only the
+        # `tanh` in lanes are slower than the scalar calls on ARM64 (measured, ADR 1432): only the
         # x86-64 targets (0 and 3, so `target % 3 == 0`) enter the vector loops, the others find `tp < tp` false.
         # The target is a constant of the backend.
         tg := new_val(mut g, Ty.Int)
@@ -446,8 +486,10 @@ fn vmap_build(
     pt_term := Term(
         kind: "branch",
         cond: pt_cond,
-        targets: [if narrow then pb else pa, vj],
-        args: [if narrow then tparams else [], tparams],
+        # 32-bit lanes and every single-precision loop (lanes `ps` or widened) peel nothing: an unaligned
+        # access costs less than up to seven scalar iterations.
+        targets: [if narrow or single then pb else pa, vj],
+        args: [if narrow or single then tparams else [], tparams],
         value: -1,
     )
     mut store := bb.insts[0]
@@ -540,8 +582,8 @@ fn vmap_build(
     bm3 := new_val(mut g, Ty.Int)
     top := new_val(mut g, Ty.Int)
     fits := new_val(mut g, Ty.Bool)
-    # Elements a four-lane pass does: 4 (8 in 32-bit lanes).
-    per4 := if single then 4 else 32 / esz
+    # Elements a four-lane pass does: 4 (8 in 32-bit lanes and in single-precision lanes, native.vec.14).
+    per4 := if ps then 8 elif single then 4 else 32 / esz
     pb_insts := [
         vmap_const(one, per4 / 2 - 1),
         inst(bm1, "sub", [c.bound, one]),
@@ -693,6 +735,15 @@ fn vmap_blocks(
         Block(params: [], insts: rest, term: jump_to(head, vb.nexts)),
     ]
 
+## The byte index of a `List[float]` element in a loop over singles (native.vec.14): the lanes count the singles'
+## bytes, so a double's index is twice that (one unchecked `add`); any other index as it is.
+fn vmap_wide_index(mut g Func, idx int, wide bool, mut out List[Inst]) int
+    if not wide
+        return idx
+    d := new_val(mut g, Ty.Int)
+    out.push(inst(d, "add", [idx, idx]))
+    d
+
 fn vmap_const(d int, n int) Inst
     mut k := inst(d, "const", [])
     k.imm = n
@@ -736,6 +787,8 @@ fn vmap_body(
     # In lanes an index is in bytes (`imm` 1), of singles widened to doubles with `imm` 2, of singles kept
     # with `imm` 3 (`ps`, `vmap_ps`); the operations and splats of single lanes are `imm` 3 too.
     lane_imm := if ps then 3 elif single then 2 else 1
+    # Singles kept in lanes over `List[float]` (`vmap_wide_ps`): eight doubles narrowed or widened, `imm` 4.
+    mem_imm := if ps and esz == 8 then 4 else lane_imm
     mut kval := Map[int, int]()
     mut lanes := Map[int, int]()
     mut scal := Map[int, int]()
@@ -787,33 +840,40 @@ fn vmap_body(
             continue
         elif i.op == "ldx"
             d := new_val(mut g, vmap_ty(width, g.vals[i.dst]))
-            idx := vmap_scalar(scal, i.arg(1))
+            idx := vmap_wide_index(
+                mut g,
+                vmap_scalar(scal, i.arg(1)),
+                lanes2 and single and i.imm == 8,
+                mut out,
+            )
             mut ld := inst(d, if lanes2 then "vldx" else "ldx", [i.arg(0), idx])
             ld.fimm = i.fimm
             # In lanes the index is the counter in bytes (`imm` 1).
-            ld.imm = if lanes2 then lane_imm else i.imm
+            ld.imm = if lanes2 then (if single and i.imm == 8 then 1 else mem_imm) else i.imm
             out.push(ld)
             lanes[i.dst] = d
         elif i.op == "stx"
             if lanes2 and guard >= 0 and cut < 0
                 cut = out.len()
             val := lanes.get(i.arg(2)) else -1
-            idx := vmap_scalar(scal, i.arg(1))
+            idx := vmap_wide_index(
+                mut g,
+                vmap_scalar(scal, i.arg(1)),
+                lanes2 and single and i.imm == 8,
+                mut out,
+            )
             mut st := inst(-1, if lanes2 then "vstx" else "stx", [i.arg(0), idx, val])
             st.fimm = i.fimm
-            st.imm = if lanes2 then lane_imm else i.imm
+            st.imm = if lanes2 then (if single and i.imm == 8 then 1 else mem_imm) else i.imm
             out.push(st)
         else
             vt := vmap_ty(width, g.vals[i.dst])
             if lanes2 and (i.op == "fneg" or i.op == "abs")
                 # A sign-bit mask, `vxor` to flip and `vand` to clear (the `float` operations do the same).
-                m := vexp_const(
-                    mut g,
-                    vt,
-                    if i.op == "fneg" then -9223372036854775807 - 1 else 9223372036854775807,
-                    mut pre,
-                    mut consts,
-                )
+                # Single lanes have a sign bit in each 32-bit half.
+                sign := if ps then E32_SIGN else -9223372036854775807 - 1
+                bits := if i.op == "fneg" then sign elif ps then E32_ABS else 9223372036854775807
+                m := vexp_const(mut g, vt, bits, mut pre, mut consts)
                 d := new_val(mut g, vt)
                 out.push(inst(
                     d,
@@ -833,6 +893,17 @@ fn vmap_body(
                 ro.imm = 2
                 out.push(ro)
                 lanes[i.dst] = d
+                continue
+            if lanes2 and i.op == "call" and i.name == "rt.f32_exp"
+                # `exp` of an `f32` (type.num.20): single-precision lanes, every lane computed.
+                lanes[i.dst] = vexp32_lanes(
+                    mut g,
+                    vt,
+                    lanes.get(i.arg(0)) else -1,
+                    mut pre,
+                    mut out,
+                    mut consts,
+                )
                 continue
             if lanes2 and i.op == "call" and vmap_math(i.name)
                 # `rt.float_exp` (native.vec.7): its lanes, and the lanes it did not compute join the mask.
@@ -927,9 +998,16 @@ fn vmap_body(
                         guard = both
             lanes[i.dst] = d
     inc := new_val(mut g, Ty.Int)
-    out.push(vmap_const(inc, if lanes2 then (if single then width else width * 8 / esz) else 1))
+    # Single-precision lanes hold two elements a lane's 8 bytes: `2 * width` elements, `8 * width` bytes a pass.
+    out.push(vmap_const(
+        inc,
+        if lanes2 then (if ps then 2 * width elif single then width else width * 8 / esz) else 1,
+    ))
     inc16 := new_val(mut g, Ty.Int)
-    out.push(vmap_const(inc16, if single then 4 * width else 8 * width))
+    out.push(vmap_const(
+        inc16,
+        if single and not ps then 4 * width elif ps and esz == 8 then 16 * width else 8 * width,
+    ))
     mut nexts := List[int]()
     for j in 0..params.len()
         if steps[j] == 0
@@ -977,11 +1055,12 @@ fn vmap_fixed(mut g Func, bb Block, v int, mut out List[Inst]) int
             return d
     v
 
-## The calls whose lanes the pass builds: `exp` (vecexp.ail), `tanh` and `erf` (vecmath.ail), `ln` (veclog.ail).
+## The calls whose lanes the pass builds: `exp` (vecexp.ail), `tanh` (vecmath.ail), `ln` (veclog.ail). `erf` stays scalar
+## (ADR NNNN).
 fn vmap_math(name str) bool
     name == "rt.float_exp"
+        or name == "rt.f32_exp"
         or name == "rt.float_tanh"
-        or name == "rt.float_erf"
         or name == "rt.float_ln"
 
 ## The lanes of that call of `x` and the mask of the lanes not computed.
@@ -997,20 +1076,16 @@ fn vmap_math_lanes(
     if name == "rt.float_exp"
         return vexp_lanes(mut g, vt, x, mut pre, mut out, mut consts)
     mut l := VL(g: g, vt: vt, pre: pre, out: out, consts: consts)
-    r := if name == "rt.float_tanh" then vm_tanh(
-        mut l,
-        x,
-    ) elif name == "rt.float_ln" then vm_ln(mut l, x) else vm_erf(mut l, x)
+    r := if name == "rt.float_tanh" then vm_tanh(mut l, x) else vm_ln(mut l, x)
     g = l.g
     pre = l.pre
     out = l.out
     consts = l.consts
     r
 
-## Whether the loop body calls `tanh`, `erf` or `ln`, whose lanes are only measured to pay on x86-64 (ADR 1432).
+## Whether the loop body calls `tanh` or `ln`, whose lanes are only measured to pay on x86-64 (ADR 1432).
 fn vmap_has_hard_math(bb Block) bool
     for i in bb.insts
-        if i.op == "call"
-            and (i.name == "rt.float_tanh" or i.name == "rt.float_erf" or i.name == "rt.float_ln")
+        if i.op == "call" and (i.name == "rt.float_tanh" or i.name == "rt.float_ln")
             return true
     false
