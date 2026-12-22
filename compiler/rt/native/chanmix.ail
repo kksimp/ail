@@ -1,0 +1,135 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## How `task.select` (chan.ail) and `select` (chansel.ail) wait when a channel
+## fed from outside is among theirs: a child's streams (proc.ail), a signal
+## channel (signal.ail) or an `fs.watch` (fswatch.ail). A wait on one source
+## can sleep until that source has something. With several sources, or a source
+## and ordinary channels, no one sleep covers them all, so the select sleeps on
+## the busiest kind in short slices and looks at the others between them
+## (conc.select.1, conc.select.3, kksimp/ail#2854).
+
+# The longest slice: with something beside the source slept on that can change
+# at any moment, and with only a signal beside it.
+MIX_SLICE := 20
+MIX_SLICE_SIG := 100
+
+## Whether `ch` is an open `os.signals` channel, which never closes by itself:
+## it does not keep a select waiting once every other channel of it is closed
+## (conc.select.1, ADR 1667).
+fn chan_is_signal(ch int) bool
+    s := load64(ch + C_SOURCE)
+    s != 0 and load64(s) == SIG_MAGIC
+
+## The signals that arrived since the last look are queued on `ch`; nothing
+## for a channel of another kind.
+fn chan_signal_look(ch int)
+    if chan_is_signal(ch)
+        sig_poll(load64(ch + C_SOURCE), ch)
+
+## Whether a select receives from a channel that isn't an `os.signals` channel
+## (`p`, `n` and `step` as in `mix_wait`).
+fn mix_others(p int, n int, step int) bool
+    for i in 0..n
+        if step == 24 and load64(p + step * i - 8) != SEL_RECV
+            continue
+        if not chan_is_signal(load64(p + step * i))
+            return true
+    false
+
+## Whether a receive on `ch` would go ahead (a look without the lock).
+fn mix_ready(ch int) bool
+    not chan_waits(ch, C_RLINE)
+
+## One round of waiting for a select whose `n` channels are the words at `p`,
+## `step` bytes apart, with at least one open channel fed from outside. A `step`
+## of 24 is a table of chansel.ail, whose kind word is before the channel's.
+## `round` counts the select's rounds so far; `left` is the most milliseconds
+## to wait, negative for no limit. It returns when something may have changed.
+fn mix_wait(p int, n int, step int, round int, left int)
+    mut feeder := 0
+    mut several := false
+    mut signals := false
+    mut plain := false
+    for i in 0..n
+        ch := load64(p + step * i)
+        src := load64(ch + C_SOURCE)
+        send := step == 24 and load64(p + step * i - 8) != SEL_RECV
+        if atomic_load(ch + C_CLOSED) != 0 or send and src != 0
+            continue
+        if src == 0
+            plain = true
+        elif feeder == 0
+            feeder = ch
+        elif load64(feeder + C_SOURCE) != src
+            # A child's streams are slept on before a signal or a watch.
+            old := feeder
+            if sig_is(load64(feeder + C_SOURCE)) and not sig_is(src)
+                feeder = ch
+            other := if feeder == ch then old else ch
+            if chan_is_signal(other)
+                signals = true
+            else
+                several = true
+    if feeder == 0
+        return
+    if not several and not signals and not plain
+        if left < 0
+            chan_pump(feeder)
+        else
+            chan_pump_ms(feeder, left)
+        return
+    fsrc := load64(feeder + C_SOURCE)
+    for i in 0..n
+        ch := load64(p + step * i)
+        src := load64(ch + C_SOURCE)
+        send := step == 24 and load64(p + step * i - 8) != SEL_RECV
+        if src != 0 and src != fsrc and not send and atomic_load(ch + C_CLOSED) == 0
+            chan_pump_ms(ch, 0)
+            if mix_ready(ch)
+                return
+    # In a deterministic run the sender of an ordinary channel needs the turn.
+    if plain and det_relax()
+        return
+    on_plain := plain and sig_is(fsrc) and not det_on()
+    most := if several or plain and not on_plain then MIX_SLICE else MIX_SLICE_SIG
+    mut slice := most
+    if round < 7
+        one := 1
+        slice = one.shl(round).min(most)
+    if left >= 0 and left < slice
+        slice = left
+    if on_plain
+        chan_pump_ms(feeder, 0)
+        if not mix_ready(feeder)
+            mix_sleep(p, n, step, slice)
+        return
+    chan_pump_ms(feeder, slice)
+
+## Sleep at most `ms` milliseconds, until one of the ordinary channels changes.
+fn mix_sleep(p int, n int, step int, ms int)
+    if ms <= 0
+        return
+    s := chan_watch_word()
+    mut go := false
+    for i in 0..n
+        ch := load64(p + step * i)
+        if load64(ch + C_SOURCE) == 0
+            chan_watch_add(ch, s)
+            send := step == 24 and load64(p + step * i - 8) != SEL_RECV
+            if atomic_load(ch + C_CLOSED) == 0 and not chan_waits(
+                ch,
+                if send then C_SLINE else C_RLINE,
+            )
+                go = true
+    if not go
+        k := worker_index()
+        if k >= 0
+            wait_enter()
+        park_futex_for(s, 0, ms)
+        if k >= 0
+            wait_leave()
+    for i in 0..n
+        ch := load64(p + step * i)
+        if load64(ch + C_SOURCE) == 0
+            chan_watch_drop(ch, s)

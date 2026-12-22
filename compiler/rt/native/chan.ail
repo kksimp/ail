@@ -564,12 +564,15 @@ fn chan_select(chans int, n int) int
     box(i)
 
 fn chan_select_index(chans int, n int) int
+    mut round := 0
     while true
         e := atomic_load(global(CHAN_EPOCH))
         mut open := 0
+        mut signals := 0
         mut feeder := 0
         for i in 0..n
             ch := load64(chans + 8 * i)
+            chan_signal_look(ch)
             lock(ch + C_LOCK)
             ready := load64(ch + C_COUNT) > 0
             closed := load64(ch + C_CLOSED) != 0
@@ -579,12 +582,18 @@ fn chan_select_index(chans int, n int) int
                 return i
             if not closed
                 open += 1
-                if src != 0 and feeder == 0
+                if chan_is_signal(ch)
+                    signals += 1
+                if src != 0
                     feeder = ch
-        if open == 0
+        # Signal channels alone keep a select waiting only when it has no others.
+        if open == 0 or open == signals and mix_others(chans, n, 8)
             return -1
         if feeder != 0
-            chan_pump(feeder)
+            if task_cancelled()
+                return -1
+            mix_wait(chans, n, 8, round, -1)
+            round += 1
         else
             # Outside a deterministic run, sleep on a word of its own that the channels set
             # (`chan_watch_add`); a value or a close since the look above goes round again.
