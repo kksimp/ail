@@ -251,3 +251,21 @@ Rejected: **counting without waking** (keep the four lock holds, drop the wake),
 **a turn for the queue after every resumed task**, which starts new work before old work is done and grows
 the number of open tasks under load; **skipping the call in every `futex_wake(a, 1)`**, since a lock word may have a
 parked waiter and a sleeping thread, and the thread must not wait behind a busy worker.
+
+## Amendment 2026-12-21 (Windows): a wait that can't park shares its worker
+
+Decided by: AI (delegated, ADR 0076).
+
+With `AIL_PARK=1` the case `std_attach_listen` hung on Windows. A task parked in `accept` can go on only on the worker
+that parked it. That worker then took the task that reads the host program's output, and a pipe wait kept the thread
+for as long as the child ran. The child was waiting for what the accepted connection would have brought.
+
+The rule since is that no wait keeps a thread that has other tasks to look after. A pipe, a process, a connect, a
+signal or folder watch and an `http.run` readiness set can't be watched by a worker's set on Windows, so those waits
+look, park for 1 to 16 ms, and look again (`park_turn`); writes and waits on several sockets do the same in
+`park_poll`. A task alone on its worker still waits as before, holding the thread, at no cost. A console read keeps
+the thread, since a console can't say whether a whole line is there. Test: `tests/native/run/park_child_pipe`.
+
+Rejected: **a thread for each such wait** (`RegisterWaitForSingleObject` or our own), which brings back the
+thread per blocked task; **overlapped pipe reads on the worker's port**, the better answer for latency, but the child's
+pipe ends must then be named pipes opened for overlapped use, a larger change to `win_launch`.

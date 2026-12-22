@@ -324,6 +324,18 @@ fn park_at_once() bool
         return false
     park_keep_ms(w) == 0 or atomic_load(load64(global(TASKS)) + P_HEAD) != 0
 
+## For a wait that asks again and again (Windows pipes, processes and connects, which no
+## readiness set reports): when the running task is not alone on its worker, park it for `ms`
+## milliseconds and return true; the caller then looks again. False: the caller waits itself,
+## holding the thread. A task parks here only while its thread is free to resume it, so a
+## wait that held the thread would hold every task parked on it, perhaps the very one that
+## would end the wait.
+fn park_turn(ms int) bool
+    w := park_here()
+    if w == 0 or ms <= 0 or park_alone(w)
+        return false
+    park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0) != 0
+
 ## A wait of up to `ms` (negative: no limit) for one of the `n` pollfds at `pf` in a task:
 ## parks the task until one is ready or the time is up, then polls them once; the count of
 ## ready ones (0 when the time ran out) or a negative `errno`. `PARK_NO` when the task can't
@@ -335,10 +347,13 @@ fn park_poll(pf int, n int, ms int) int
 fn park_poll_with(pf int, n int, ms int, flags int) int
     if ms == 0
         return PARK_NO
-    if target() == 3 and not park_win_poll_ok(pf, n)
+    # Windows' readiness set can't answer for every wait. Sockets it can't answer for are
+    # polled between short parks while other tasks need the worker.
+    naps := target() == 3 and not park_win_poll_ok(pf, n)
+    if naps and not park_win_sockets(pf, n)
         return PARK_NO
     w := park_here()
-    if w == 0 or not park_set(w)
+    if w == 0 or (naps and park_alone(w)) or not park_set(w)
         return PARK_NO
     # One clock read serves the deadline, the spin window and the first look at the time.
     t0 := time_mono_ns()
@@ -372,7 +387,7 @@ fn park_poll_with(pf int, n int, ms int, flags int) int
             return 0
         if now < spin and park_alone(w)
             continue
-        if park_fds_taken(w, pf, n)
+        if naps or park_fds_taken(w, pf, n)
             # Another task parked here waits on one of these descriptors (several
             # `http.run` workers on one listener): sleep-park and poll again, 1 ms
             # at first, doubling to 16 ms, instead of holding the worker.
@@ -418,12 +433,21 @@ fn park_cancel_scan(w int)
 
 ## Windows: whether a wait on the `n` pollfds at `pf` can park. The readiness set asks the
 ## socket driver, which answers for one socket's readability (and a listener's connection);
-## a write, several descriptors, a pipe or standard input keep the thread (#2423).
+## a write or several sockets are polled between short parks (`park_poll_with`), a pipe, a
+## process or a connect in `park_turn`.
 fn park_win_poll_ok(pf int, n int) bool
     if n != 1 or park_events_of(pf, 0) != 1
         return false
     fd := park_fd(pf, 0)
     fd >= 0 and wnet_is_socket(fd)
+
+## Whether each of the `n` pollfds at `pf` that is in use is a socket (Windows).
+fn park_win_sockets(pf int, n int) bool
+    for i in 0..n
+        fd := park_fd(pf, i)
+        if fd >= 0 and not wnet_is_socket(fd)
+            return false
+    true
 
 ## Whether the running task is all worker part `w` has: no other task parked on it, none
 ## queued, no collection asked for. A wait on descriptors then looks again for up to

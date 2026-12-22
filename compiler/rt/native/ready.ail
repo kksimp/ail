@@ -130,6 +130,21 @@ fn rdy_wait_blocked(ep int, out int, ms int) int
             got := rdy_wait_raw(ep, out, 0)
             if got != 0
                 return got
+    if target() == 3
+        # The set is a port of its own, which a worker's set can't watch: look at it between
+        # short parks while other tasks need this worker (`park_turn`).
+        first := rdy_wait_raw(ep, out, 0)
+        if first != 0
+            return first
+        mut nap := 1
+        while park_turn(nap)
+            got := rdy_wait_raw(ep, out, 0)
+            if got != 0
+                return got
+            if due != 0 and time_mono_ns() >= due
+                return 0
+            if nap < 8
+                nap *= 2
     wait_enter()
     r := rdy_wait_raw(ep, out, ms)
     wait_leave()
