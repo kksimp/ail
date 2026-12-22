@@ -50,6 +50,11 @@ fn weight(w bytes, fmt int, r0 int, c int) float
         32 => w.f32_le(b + 4 * i)
         40 => half(0) * (nib(2) - 8).to_float()
         41 => half(0) * nib(4).to_float() + half(2)
+        48 =>
+            v := nib(1)
+            [
+                0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+            ][v & 7] * 2.0.pow((at(0) - 128).to_float()) * (if v > 7 then -1.0 else 1.0)
         50 => half(0) * (five(2) - 16).to_float()
         _ => half(0) * five(4).to_float() + half(2)
 
@@ -63,6 +68,7 @@ fn half_high(fmt int, k int) bool
         17 => false
         32 => false
         41 => k == 1 or k == 3
+        48 => false
         51 => k == 1 or k == 3
         _ => k == 1
 
@@ -80,7 +86,7 @@ fn main() ! gpu.GpuError
     if not dev.msl_simd()
         print("gpu blocks ok")
         return
-    fmts := [2, 3, 5, 8, 16, 17, 32, 40, 41, 50, 51]
+    fmts := [2, 3, 5, 8, 16, 17, 32, 40, 41, 48, 50, 51]
     kq := kquant.open(dev)?.with_formats(dev, fmts)?
     mut bad := 0
     rows := 13
@@ -96,11 +102,11 @@ fn main() ! gpu.GpuError
             # halves of 2^-9 to 2^-6 of either sign; f32 and bf16 numbers of 2^-5 to 2^2
             top := if fmt == 17 then i % 2 == 1 elif fmt == 32 then i % 4 == 3 else false
             wl.push_u8(
-                if half_high(fmt, i % bs) then 0x18
-                    + v % 16
-                    + v / 128 * 128 elif top then 0x3D
-                    + v % 4
-                    + v / 128 * 128 else v,
+                if fmt == 48
+                    and i % bs == 0 then 118 + v % 8 elif half_high(
+                        fmt,
+                        i % bs,
+                    ) then 0x18 + v % 16 + v / 128 * 128 elif top then 0x3D + v % 4 + v / 128 * 128 else v,
             )
         wb := bytes.from_list(wl)
         w := dev.upload(wb)?

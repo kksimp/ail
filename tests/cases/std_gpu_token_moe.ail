@@ -1,7 +1,7 @@
 ## std.gpu.62: a model whose second layer is a mixture of experts (`TokenLayer.moe`), beside a dense first layer, against a
 ## reference in double precision here, for the four ways models route and shape them: softmax weights over their sum; sigmoid
 ## scores with a selection bias, a scale and a shared expert; the softmax over the picked experts with a fused gate and up
-## matrix; softmax weights with a gated shared expert. Every weight is `(q - 8) / 64` for a 4-bit code `q`, which Q4_K and
+## matrix and biases; softmax weights with a gated shared expert. Every weight is `(q - 8) / 64` for a 4-bit code `q`, which Q4_K and
 ## Q6_K hold exactly (as in std_gpu_token_kq.ail). The steps' logits are the reference's within the float mode's error, and a
 ## batch through the `Prefiller` chooses the tokens of the steps. Prints `gpu token moe ok` on every host: where the MSL
 ## kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
@@ -107,6 +107,10 @@ SEL := [0.0, 0.3, -0.2, 0.1, 0.05]
 fn sh_gate() List[float]
     [((c * 5) % 11 - 5).to_float() / 60.0 for c in 0..256]
 
+## The bias of 256 rows of an expert matrix from row `r`, case 2's.
+fn bias(r int) float
+    ((r / 256 * 7) % 11).to_float() / 8.0 - 0.6
+
 ## The experts of case `kind` (0 to 3) for the input `h`: expert `e`'s gate, up and down start at code rows 5 e, 5 e + 2, 5 e + 1.
 fn experts(kind int, h List[float]) List[float]
     lg := [dot(h, |c| rw(e, c)) for e in 0..N]
@@ -131,14 +135,15 @@ fn experts(kind int, h List[float]) List[float]
     mut y := [0.0 for _ in 0..256]
     for s in 0..2
         e := ids[s]
-        g := matvec(5 * e, 256, h)
-        u := matvec(5 * e + 2, 256, h)
+        b := if kind == 2 then 1.0 else 0.0
+        g := [v + b * bias(e * 512) for v in matvec(5 * e, 256, h)]
+        u := [v + b * bias(e * 512 + 256) for v in matvec(5 * e + 2, 256, h)]
         a := [
             if kind
                 == 2 then sigmoid(1.702 * g[i].min(7.0)) * g[i].min(7.0) * (u[i].min(7.0).max(-7.0) + 1.0) else silu(g[i]) * u[i]
             for i in 0..256
         ]
-        d := matvec(5 * e + 1, 256, a)
+        d := [v + b * bias(e * 256) for v in matvec(5 * e + 1, 256, a)]
         y = [y[i] + w[s] * d[i] for i in 0..256]
     if kind == 1 or kind == 3
         g := if kind == 1 then 1.0 else sigmoid(dot(h, |c| sh_gate()[c]))
@@ -181,7 +186,7 @@ fn reference(kind int, xs List[List[float]]) List[List[float]]
     out
 
 ## One part of all the experts' rows, expert `e`'s from the code rows `5 e + k` for each `k` of `offs`.
-fn ex_mat(dev gpu.Device, fmt int, offs List[int]) token.QMat ! gpu.GpuError
+fn ex_mat(dev gpu.Device, fmt int, offs List[int], biased bool) token.QMat ! gpu.GpuError
     mut b := List[u8]()
     for e in 0..N
         for k in offs
@@ -190,7 +195,7 @@ fn ex_mat(dev gpu.Device, fmt int, offs List[int]) token.QMat ! gpu.GpuError
         fmt: fmt,
         rows: N * 256 * offs.len(),
         w: bytes.from_list(b),
-        bias: [],
+        bias: if biased then [bias(r) for r in 0..N * 256 * offs.len()] else [],
     )])
 
 fn moe_of(dev gpu.Device, kind int) token.TokenMoe ! gpu.GpuError
@@ -198,7 +203,7 @@ fn moe_of(dev gpu.Device, kind int) token.TokenMoe ! gpu.GpuError
     for e in 0..N
         r.push_f32s_le([rw(e, c).to_f32() for c in 0..256])
     fused := kind == 2
-    gate := ex_mat(dev, 4, if fused then [0, 2] else [0])?
+    gate := ex_mat(dev, 4, if fused then [0, 2] else [0], fused)?
     token.TokenMoe(
         shape: kquant.ExpertShape(
             n: N,
@@ -219,8 +224,8 @@ fn moe_of(dev gpu.Device, kind int) token.TokenMoe ! gpu.GpuError
             bias: [],
         )])?,
         gate: gate,
-        up: if fused then gate else ex_mat(dev, 4, [2])?,
-        down: ex_mat(dev, 6, [1])?,
+        up: if fused then gate else ex_mat(dev, 4, [2], false)?,
+        down: ex_mat(dev, 6, [1], fused)?,
         sel_bias: if kind == 1 then SEL else [],
         sh_gate: if kind == 3 then sh_gate() else [],
     )

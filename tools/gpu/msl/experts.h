@@ -99,7 +99,7 @@ kernel void experts_shared(
 // `experts_gu_FMT`: number `r` of the activation of token `t`'s expert in slot `s`, `out[(t * used + s) * ffn + r]`, from rows
 // `ids * stride + goff + r` of `wg` and `ids * stride + uoff + r` of `wu` by the token's input. One thread a number.
 // `experts_down_FMT`: `out[t * dim + r]`, row `r` of each picked expert's down by its activations, times the experts' weights,
-// summed over the slots in order. One thread a number.
+// summed over the slots in order. One thread a number. With `has_b` a product has its matrix's bias.
 #define EXPERTS(FMT)                                                                                                    \
 kernel void experts_gu_##FMT(                                                                                           \
     device const uchar *wg [[buffer(0)]],                                                                               \
@@ -107,14 +107,17 @@ kernel void experts_gu_##FMT(                                                   
     device const float *x [[buffer(2)]],                                                                                \
     device const int *ids [[buffer(3)]],                                                                                \
     device float *out [[buffer(4)]],                                                                                    \
-    constant int &dim [[buffer(5)]],                                                                                    \
-    constant int &rbytes [[buffer(6)]],                                                                                 \
-    constant int &ffn [[buffer(7)]],                                                                                    \
-    constant int &used [[buffer(8)]],                                                                                   \
-    constant int &stride [[buffer(9)]],                                                                                 \
-    constant int &goff [[buffer(10)]],                                                                                  \
-    constant int &uoff [[buffer(11)]],                                                                                  \
-    constant int &act [[buffer(12)]],                                                                                   \
+    device const float *bg [[buffer(5)]],                                                                               \
+    device const float *bu [[buffer(6)]],                                                                               \
+    constant int &dim [[buffer(7)]],                                                                                    \
+    constant int &rbytes [[buffer(8)]],                                                                                 \
+    constant int &ffn [[buffer(9)]],                                                                                    \
+    constant int &used [[buffer(10)]],                                                                                  \
+    constant int &stride [[buffer(11)]],                                                                                \
+    constant int &goff [[buffer(12)]],                                                                                  \
+    constant int &uoff [[buffer(13)]],                                                                                  \
+    constant int &act [[buffer(14)]],                                                                                   \
+    constant int &has_b [[buffer(15)]],                                                                                 \
     uint i [[thread_position_in_grid]])                                                                                 \
 {                                                                                                                       \
     int ts = int(i) / ffn, r = int(i) % ffn;                                                                            \
@@ -133,6 +136,10 @@ kernel void experts_gu_##FMT(                                                   
             u = fma(z[k], a, u);                                                                                        \
         }                                                                                                               \
     }                                                                                                                   \
+    if (has_b != 0) {                                                                                                   \
+        g = g + bg[row + goff];                                                                                         \
+        u = u + bu[row + uoff];                                                                                         \
+    }                                                                                                                   \
     out[i] = ex_act(act, g, u);                                                                                         \
 }                                                                                                                       \
 kernel void experts_down_##FMT(                                                                                         \
@@ -141,10 +148,12 @@ kernel void experts_down_##FMT(                                                 
     device const int *ids [[buffer(2)]],                                                                                \
     device const float *wt [[buffer(3)]],                                                                               \
     device float *out [[buffer(4)]],                                                                                    \
-    constant int &dim [[buffer(5)]],                                                                                    \
-    constant int &rbytes [[buffer(6)]],                                                                                 \
-    constant int &ffn [[buffer(7)]],                                                                                    \
-    constant int &used [[buffer(8)]],                                                                                   \
+    device const float *bd [[buffer(5)]],                                                                               \
+    constant int &dim [[buffer(6)]],                                                                                    \
+    constant int &rbytes [[buffer(7)]],                                                                                 \
+    constant int &ffn [[buffer(8)]],                                                                                    \
+    constant int &used [[buffer(9)]],                                                                                   \
+    constant int &has_b [[buffer(10)]],                                                                                 \
     uint i [[thread_position_in_grid]])                                                                                 \
 {                                                                                                                       \
     int t = int(i) / dim, r = int(i) % dim;                                                                             \
@@ -158,6 +167,7 @@ kernel void experts_down_##FMT(                                                 
             gb_w_##FMT(p, c, v);                                                                                        \
             for (int k = 0; k < 32; k++) d = fma(v[k], as[32 * c + k], d);                                              \
         }                                                                                                               \
+        if (has_b != 0) d = d + bd[ids[s] * dim + r];                                                                   \
         y = fma(wt[s], d, y);                                                                                           \
     }                                                                                                                   \
     out[i] = y;                                                                                                         \
@@ -171,6 +181,7 @@ EXPERTS(q4_0)
 EXPERTS(q4_1)
 EXPERTS(q5_0)
 EXPERTS(q5_1)
+EXPERTS(mxfp4)
 EXPERTS(q6_k)
 EXPERTS(q5_k)
 EXPERTS(q4_k)

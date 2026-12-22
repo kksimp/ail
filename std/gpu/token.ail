@@ -446,13 +446,15 @@ fn moe_bufs(
         for m in l.moe
             for q in [m.gate, m.up, m.down]
                 assert(
-                    q.kparts.len() == 1 and not q.has_bias,
-                    "std.gpu.62: the experts' matrices are one part each of a GGUF format, with no bias",
+                    q.kparts.len() == 1,
+                    "std.gpu.62: the experts' matrices are one part each of a GGUF format",
                 )
                 fmts.push(q.kparts[0].fmt)
             assert(
-                m.gate.kparts[0].fmt == m.up.kparts[0].fmt and m.shape.dim == c.dim,
-                "std.gpu.62: the gate and up are in one format, and shape.dim is the model's",
+                m.gate.kparts[0].fmt == m.up.kparts[0].fmt
+                    and m.gate.has_bias == m.up.has_bias
+                    and m.shape.dim == c.dim,
+                "std.gpu.62: the gate and up are in one format, both with a bias or none, and shape.dim is the model's",
             )
             n = n.max(m.shape.n)
             used = used.max(m.shape.used)
@@ -482,8 +484,20 @@ fn moe_jobs(
     d := m.down.kparts[0]
     [
         b.ks.pick_job(e, b.lg, sel, not m.sel_bias.is_empty(), b.ids, b.wt, ntok),
-        b.ks.gu_job(e, g.fmt, g.w, m.up.kparts[0].w, x, b.ids, b.a, ntok),
-        b.ks.down_job(e, d.fmt, d.w, b.a, b.ids, b.wt, out, ntok),
+        b.ks.gu_job(
+            e,
+            g.fmt,
+            g.w,
+            m.up.kparts[0].w,
+            x,
+            b.ids,
+            b.a,
+            m.gate.bias,
+            m.up.bias,
+            m.gate.has_bias,
+            ntok,
+        ),
+        b.ks.down_job(e, d.fmt, d.w, b.a, b.ids, b.wt, out, m.down.bias, m.down.has_bias, ntok),
     ]
 
 ## The buffers a packing writes: the digit planes (one buffer for the three, or the first only), the scale of each group,

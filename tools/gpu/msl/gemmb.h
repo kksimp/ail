@@ -84,6 +84,19 @@ static inline void gb_w_q5_1(GbPtr r, int c, thread float *w) {
     }
 }
 
+// MXFP4, 17 bytes: an exponent e, then the codes placed as Q4_0's: a sign and one of 0, 1, 2, 3, 4, 6, 8, 12, times 2^(e - 128).
+static inline void gb_w_mxfp4(GbPtr r, int c, thread float *w) {
+    GbPtr b = r + 17 * c;
+    uint e = uint(b[0]);
+    float d = as_type<float>(e < 2u ? 0x00200000u << e : (e - 1u) << 23);
+    for (int i = 0; i < 32; i++) {
+        int v = i < 16 ? int(b[1 + i]) & 15 : int(b[1 + i - 16]) >> 4;
+        int k = v & 7;
+        float m = float(k < 5 ? k : k == 5 ? 6 : k == 6 ? 8 : 12);
+        w[i] = (v > 7 ? -d : d) * m;
+    }
+}
+
 // Q5_K, 176 bytes: d and dmin (halves), 12 bytes of 6-bit scales and mins of 8 sub-blocks of 32 (as Q4_K's), 32 bytes of
 // fifth bits (bit c of byte i: weight i of chunk c), then 128 bytes of nibbles (chunk 2k the low ones of bytes 32k ...).
 static inline void gb_w_q5_k(GbPtr r, int c, thread float *w) {
@@ -230,6 +243,7 @@ GEMMB2(q4_0)
 GEMMB2(q4_1)
 GEMMB2(q5_0)
 GEMMB2(q5_1)
+GEMMB2(mxfp4)
 GEMMB2(q5_k)
 GEMMB2(q3_k)
 GEMMB2(q2_k)
