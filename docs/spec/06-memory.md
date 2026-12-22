@@ -173,10 +173,11 @@ holds, and the 32 MiB becomes 32 MiB times those threads, at most 256 MiB. On a
 heap under 48 MiB a widening is a trial: it is undone, and not tried again for
 a while, when the run time per allocated byte rose by more than 1% over the
 next few collections; the
-toolchain's own compiler (`compiler/main.ail`) may widen to five times. On
-Linux a goal above 256 MiB is held so that the live bytes and the goal fit in
+toolchain's own compiler (`compiler/main.ail`) may widen to five times. A
+goal above 256 MiB is held so that the live bytes and the goal fit in
 three quarters of the pages the heap holds plus the memory the system has
-available (`MemAvailable`), and never below one times the live bytes; a
+available (Linux: `MemAvailable`; macOS: free, file-backed and purgeable pages;
+Windows: available physical memory), and never below one times the live bytes; a
 program's own settings (`mem.gc.9`) are left as they are. After a
 collection, free pages the next goal does not need go back to the system
 (Linux and macOS). Blocks the collector never scans (strings, bytes and lists
@@ -187,7 +188,7 @@ growing list leaves no dead copy behind. When the process has
 worker threads, each thread allocates from a cache of its own and takes the
 shared lock only to refill it. When the heap spans 32 MB or more, the threads
 parked for the collection help mark. Neither changes what a program observes.
-*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464)*
+*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464, ADR 1686)*
 
 ```ail rules=mem.gc.2,mem.gc.3,mem.gc.4,mem.gc.5
 fn main()
