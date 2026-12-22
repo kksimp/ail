@@ -466,3 +466,67 @@ pub fn extrude(xz List[float], height float) Mesh
             out,
         )
     mesh
+
+# ---- Lines and arcs in the world (std.gfx3d.13) ----
+
+## The points of an arc from `a` to `b` that rises `height` above the straight
+## line in its middle: `steps + 1` of them.
+pub fn arc(a Vec3, b Vec3, height float, steps int) List[Vec3]
+    requires steps >= 1
+    mut out := List[Vec3]()
+    for i in 0..(steps + 1)
+        t := i.to_float() / steps.to_float()
+        lift := 4.0 * height * t * (1.0 - t)
+        out.push(a.plus(b.minus(a).times(t)).plus(v3(0.0, lift, 0.0)))
+    out
+
+## The four corners of the tube's cross-section at `p`, where it runs along
+## `along`; `wide` widens it at a bend.
+fn ring(p Vec3, along Vec3, radius float, wide float) List[Vec3]
+    mut side := along.cross(v3(0.0, 1.0, 0.0))
+    if side.length() < 1.0e-6
+        side = along.cross(v3(1.0, 0.0, 0.0))
+    side = side.unit()
+    up := side.cross(along).unit().times(radius)
+    out := side.times(radius * wide)
+    [p.minus(out).minus(up), p.plus(out).minus(up), p.plus(out).plus(up), p.minus(out).plus(up)]
+
+fn add_face(mut mesh Mesh, a Vec3, b Vec3, c Vec3, d Vec3)
+    add_quad(mut mesh, a, b, c, d, b.minus(a).cross(d.minus(a)).unit())
+
+## A solid line through `points`, square in cross-section and `2 * radius`
+## thick, with closed ends. Points that repeat the one before are skipped; with
+## fewer than two left the mesh is empty.
+pub fn tube(points List[Vec3], radius float) Mesh
+    requires radius > 0.0
+    mut path := List[Vec3]()
+    for p in points
+        if path.len() == 0 or p.minus(path[path.len() - 1]).length() > 1.0e-9
+            path.push(p)
+    mut mesh := empty_mesh()
+    n := path.len()
+    if n < 2
+        return mesh
+    mut rings := List[List[Vec3]]()
+    for i in 0..n
+        before := path[i].minus(path[(i - 1).max(0)]).unit()
+        after := path[(i + 1).min(n - 1)].minus(path[i]).unit()
+        first := if i == 0 then after else before
+        last := if i == n - 1 then before else after
+        along := first.plus(last).unit()
+        # A mitred joint: wider by one over the cosine of half the bend, at most 3.
+        turn := along.dot(first)
+        wide := if turn > 0.34 then 1.0 / turn else 1.0
+        rings.push(ring(path[i], if turn > 0.34 then along else first, radius, wide))
+    for i in 0..(n - 1)
+        a := rings[i]
+        b := rings[i + 1]
+        add_face(mut mesh, a[3], a[2], b[2], b[3])
+        add_face(mut mesh, a[2], a[1], b[1], b[2])
+        add_face(mut mesh, a[1], a[0], b[0], b[1])
+        add_face(mut mesh, a[0], a[3], b[3], b[0])
+    head := rings[0]
+    tail := rings[n - 1]
+    add_face(mut mesh, head[0], head[1], head[2], head[3])
+    add_face(mut mesh, tail[1], tail[0], tail[3], tail[2])
+    mesh
