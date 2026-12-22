@@ -67,5 +67,10 @@ runs the client against Pebble (Let's Encrypt's test server) on loopback: an
 account, certificates through HTTP-01, DNS-01 (a wildcard) and TLS-ALPN-01
 (served by Python until `std.net` can), renewal information, a renewal naming
 the old certificate and a revocation, with Pebble rejecting 10% of nonces. The
-code is unaudited and says so. The ADR number is provisional; the integrator
-assigns the final one.
+code is unaudited and says so.
+
+## Amendment (2026-12-22, recorded after the fact): a local certificate authority (acme.15)
+
+`local_ca` and `local_cert` landed on 2026-12-05 in #2353, for Allium's certificates for internal names. They make a
+self-signed root that may sign only end certificates, and server certificates under it for DNS names or IPv4 addresses.
+Installing the root in a trust store is the user's step. The pull request records no rejected alternatives.

@@ -666,7 +666,7 @@ stays one buffer encoded ahead at any position, past 2048 too (the sums in anoth
 `AIL_GPU_DEC_SHAPE="NC NSG U MINR"` sets the most parts, SIMD groups a query head, rows loaded at a time and fewest rows a row
 group, for tuning). tools/gpu/test_attndec.sh runs the kernels as C++ against a double-precision reference at 1 to 8000
 positions. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460,
-ADR 1462, ADR 1491; STEP_DEC: ADR pending)*
+ADR 1462, ADR 1491, ADR 1678)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most
 `token.PREFILL_MAX`, 1024) tokens over a `Decoder`'s weights and caches. Its activations' buffers are made for `nmax` tokens; its
@@ -1011,7 +1011,7 @@ All default to none. `Decoder.plain()` is whether a model has none of them and `
 with K-quant matrices only: `Decoder.step` then runs its own plan (the products with `f32` inputs, the q and k norms before
 RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the options' scores, the post norms, GeGLU),
 and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
-The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR pending)*
+The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR 1677)*
 
 **std.gpu.63** — *(experimental)* Residual scale and missing pre-norms. `TokenCfg.res_scale` (default 1) multiplies the
 attention's and the feed-forward's outputs, after their post norms, before each is added to the residual;
@@ -1019,7 +1019,7 @@ attention's and the feed-forward's outputs, after their post norms, before each 
 feed-forward: where false that product reads the residual itself and the norm's buffer is not read (models that norm only
 after). A model with any of them is not `plain()` and runs as std.gpu.62's do, in `Decoder.step` and `Prefiller.run`; the
 scaled add is one job (`add_scale_f32`). tests/cases/std_gpu_token_res.ail checks the steps' logits against a
-double-precision reference and the batch's tokens against the steps'. *(ADR pending)*
+double-precision reference and the batch's tokens against the steps'. *(ADR 1677)*
 
 **std.gpu.64** — *(experimental)* LayerNorm, parallel blocks and plain feed-forwards. With `TokenCfg.norm_ln` the norms
 before the attention and the feed-forward and the final norm are LayerNorm (the mean taken out, then the weight, then
@@ -1029,12 +1029,12 @@ the attention's normed input) and the attention's and the feed-forward's outputs
 `TokenLayer.gated` false has a plain feed-forward, `down(act(up))`: its `gu` holds the up rows only and `TokenCfg.act` is 0
 (SiLU), 1 (GELU in its tanh form) or 2 (ReLU squared) (`act_tok_f32`). A model with any of them is not `plain()` and runs
 as std.gpu.62's do. tests/cases/std_gpu_token_ln.ail checks the steps' logits against a double-precision reference and
-the batch's tokens against the steps'. *(ADR pending)*
+the batch's tokens against the steps'. *(ADR 1677)*
 
 **std.gpu.65** — *(experimental)* ALiBi. `TokenCfg.alibi` holds each query head's slope (empty for none): a head's score
 of the key at position `t` for the query at `p` gains `slope * (t - p)` after the scale and before the soft cap and the
 window, in `Decoder.step` and `Prefiller.run` (`attn_scores_opt_tok_f32`). A model with it is not `plain()`.
-tests/cases/std_gpu_token_ln.ail covers it. *(ADR pending)*
+tests/cases/std_gpu_token_ln.ail covers it. *(ADR 1677)*
 
 **std.gpu.66** — *(experimental)* `std.gpu.dit`: the pieces of a diffusion transformer block beside
 the products (`quant.gemm_f_job_threads`) and the flash attention. `dit.open(dev)` compiles `DitKernels`; its jobs are
@@ -1068,7 +1068,7 @@ in full, and convs of at most 16 heads tiles of 256 keys by 16 heads; `AIL_GPU_C
 a thread) for every conv and `128` the 128 x 128 ones on Metal too. Sums are fused multiply-adds in the order of the `k` numbers, the same in every tile; no bit promise against the CPU. It runs on Metal, and where
 `dev.msl()` on Vulkan and CUDA through `std.gpu.msl`. `tools/gpu/test_convwin.sh` runs the kernel as C++ against convs in
 double; tests/cases/std_gpu_conv.ail checks its translation on every host and, where a device runs it, plain, strided,
-dilated and transposed convs within `1e-3` of convs computed in AIL. *(ADR pending)*
+dilated and transposed convs within `1e-3` of convs computed in AIL. *(ADR 1675)*
 
 ```ail rules=std.gpu.67 norun
 use std.gpu
