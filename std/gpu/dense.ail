@@ -1,0 +1,141 @@
+## std.gpu.dense (spec std.gpu.68, experimental): models whose weights are 16-bit floats on the GPU (#2784). A batched product
+## over weights stored as f16 or bf16, read where the model file has them, with f32 activations and f32 sums, an optional
+## bias and an optional erf GELU; that GELU as a job of its own; and one attention head's softmax weights, to read back.
+## Each is a `gpu.Job` for `run_all`, so activations stay on the device from one to the next. The numbers are the GPU's, not
+## the CPU's bits. Full attention itself is `std.gpu.dit`'s `attn`, convolutions are `std.gpu.conv`.
+##
+##     up := dense.open(dev, dense.Kind(gelu: true))?
+##     down := dense.open(dev, dense.Kind())?
+##     dev.run_all([
+##         up.job(file, x, b1, h, dense.Shape(rows: 5120, cols: 1280, ntok: 1500, wat: at1)),
+##         down.job(file, h, b2, y, dense.Shape(rows: 1280, cols: 5120, ntok: 1500, wat: at2)),
+##     ])?
+use std.gpu
+
+## What a product reads and does (std.gpu.68): `bf16` weights (f16 otherwise); `gelu` ends it with the erf GELU; `half` rounds
+## the activations and bf16 weights to half precision as they are read, which is faster and what a model run in f16 does
+## (an activation beyond 65504 becomes infinite).
+pub struct Kind
+    pub bf16 bool = false
+    pub gelu bool = false
+    pub half bool = false
+
+## A compiled product (std.gpu.68): `wide` makes tiles of 32 tokens by 64 rows, `few` 8 tokens by 128 rows, which `job` takes
+## for at most 8 tokens.
+pub struct Product
+    pub wide gpu.Pipeline
+    pub few gpu.Pipeline
+
+## One product's sizes (std.gpu.68): `rows` rows of `cols` weights from 16-bit number `wat` of their buffer, by `ntok` tokens
+## of `cols` numbers. Row `r` of token `t` goes to `out[t * ostride + obase + r]` (`ostride` 0 is `rows`), plus `bias[r]` where
+## `biased`; with `add` onto the number `out` holds there (a residual), written over it otherwise. `offs` as
+## `Job.offs` for the weights, `x`, `bias` and `out`.
+pub struct Shape
+    pub rows int
+    pub cols int
+    pub ntok int
+    pub wat int = 0
+    pub biased bool = true
+    pub add bool = false
+    pub ostride int = 0
+    pub obase int = 0
+    pub offs List[int] = []
+
+fn bit(on bool) int
+    if on then 1 else 0
+
+## The MSL of the product `kind` (kernel `dense_gemm`) with the tiles of `Product.few` or `Product.wide` (std.gpu.68). With
+## `portable` it is in the subset `std.gpu.msl` translates (std.gpu.61); otherwise it is for Metal.
+pub fn source(kind Kind, few bool, portable bool) str
+    tile := if few then "#define DN_BM 8\n#define DN_BN 128\n#define DN_WM 1\n" else ""
+    "#define DN_BF16 {bit(kind.bf16)}\n#define DN_GELU {bit(kind.gelu)}\n#define DN_HALF {bit(kind.half)}\n#define DN_SG {bit(portable)}\n{tile}{DENSE_MSL}"
+
+## Compiles the product `kind` for `dev` (std.gpu.68). A `GpuError` where MSL kernels with SIMD-group operations do not run
+## (`dev.msl_simd()`, std.gpu.61).
+pub fn open(dev gpu.Device, kind Kind) Product ! gpu.GpuError
+    Product(
+        wide: dev.pipeline(source(kind, false, dev.spirv()), "dense_gemm")?,
+        few: dev.pipeline(source(kind, true, dev.spirv()), "dense_gemm")?,
+    )
+
+## The job of one product (std.gpu.68): `w` the weights as the file stores them (row after row), `x` f32, `bias` `rows` f32
+## numbers (any buffer where not `biased`), `out` f32. `out` must not overlap `x`.
+pub fn Product.job(
+    self,
+    w gpu.Buffer,
+    x gpu.Buffer,
+    bias gpu.Buffer,
+    out gpu.Buffer,
+    s Shape,
+) gpu.Job
+    assert(s.rows > 0 and s.cols > 0 and s.ntok > 0, "std.gpu.68: a product of at least one number")
+    stride := if s.ostride == 0 then s.rows else s.ostride
+    assert(
+        s.obase >= 0 and s.obase + s.rows <= stride,
+        "std.gpu.68: `obase + rows` fits a token's `ostride` numbers",
+    )
+    assert(s.wat >= 0 and s.wat < 2147483648, "std.gpu.68: `wat` below 2^31")
+    few := s.ntok <= 8
+    bm := if few then 8 else 32
+    bn := if few then 128 else 64
+    tiles := ((s.ntok + bm - 1) / bm) * ((s.rows + bn - 1) / bn)
+    gpu.Job(
+        p: if few then self.few else self.wide,
+        bufs: [w, x, bias, out],
+        consts: [s.rows, s.cols, s.ntok, s.wat, bit(s.biased), stride, s.obase, bit(s.add)],
+        n: tiles * 128,
+        tg: 128,
+        offs: s.offs,
+    )
+
+## The jobs beside the products (std.gpu.68): `gelu` and `probs`.
+pub struct Ops
+    pub gelu_p gpu.Pipeline
+    pub probs_p gpu.Pipeline
+
+## Compiles `Ops` for `dev` (std.gpu.68). A `GpuError` where MSL kernels do not run (`dev.msl()`, std.gpu.61).
+pub fn ops(dev gpu.Device) Ops ! gpu.GpuError
+    lib := dev.library(source(Kind(), false, dev.spirv()))?
+    Ops(gelu_p: lib.pipeline(dev, "dense_gelu")?, probs_p: lib.pipeline(dev, "dense_probs")?)
+
+## `out[i] = gelu(x[i])` for `n` f32 numbers, the erf form `x * (1 + erf(x / sqrt(2))) / 2` (std.gpu.68). `out` may be `x`.
+## `offs` as `Job.offs` for `x`, `out`.
+pub fn Ops.gelu(self, x gpu.Buffer, out gpu.Buffer, n int, offs List[int]) gpu.Job
+    gpu.Job(p: self.gelu_p, bufs: [x, out], consts: [n], n: n, offs: offs)
+
+fn bits32(x float) int
+    mut l := List[u8]()
+    l.push_f32_le(x)
+    bytes.from_list(l).i32_le(0)
+
+## The attention weights of one head (std.gpu.68): `out[t * nk + p]` is the softmax over the `nk` keys `p` of
+## `scale * (query t . key p)`, for `nq` queries, every key seen. Query `t` is `hd` f32 numbers at column `qc` of rows of `qs`
+## in `q`, key `p` at column `kc` of rows of `ks` in `k` (`dit.DitKernels.attn`'s layout, so head `h` is `h * hd`). `hd` at most
+## 256. One job a head wanted. `offs` as `Job.offs` for `q`, `k`, `out`.
+pub fn Ops.probs(
+    self,
+    q gpu.Buffer,
+    k gpu.Buffer,
+    out gpu.Buffer,
+    nq int,
+    nk int,
+    hd int,
+    scale float,
+    qs int,
+    qc int,
+    ks int,
+    kc int,
+    offs List[int],
+) gpu.Job
+    assert(hd >= 1 and hd <= 256, "std.gpu.68: a head of at most 256 numbers")
+    gpu.Job(
+        p: self.probs_p,
+        bufs: [q, k, out],
+        consts: [nk, hd, bits32(scale), qs, qc, ks, kc],
+        n: nq * 32,
+        tg: 32,
+        offs: offs,
+    )
+
+# --- generated by tools/gpu/gen_dense_msl.py from tools/gpu/msl/dense.h; do not edit below this line ---
+pub DENSE_MSL := "// std.gpu.68 (std.gpu.dense): products over weights stored as f16 or bf16, an erf GELU and one head's attention weights.\n// std/gpu/dense.ail holds it as DENSE_MSL (tools/gpu/gen_dense_msl.py). Tested as C++ by tools/gpu/test_dense.sh.\n//\n// `dense_gemm`: `rows` rows of `cols` 16-bit numbers by `ntok` tokens of `cols` f32 numbers. A threadgroup of 128 threads\n// (4 SIMD groups) makes a tile of DN_BM tokens by DN_BN rows, 32 columns a step through threadgroup memory: the shape of\n// `gemm_mx` (gemmx.h), whose tile order and element-by-element fragment loads are MLX's (see its notice). SIMD group s\n// starts at token 8 (s / DN_WN) and row 8 (s % DN_WN); its 8 x 8 accumulators are 8 DN_WM tokens and 8 DN_WN rows apart.\n// The includer defines:\n//   DN_BF16 1: the weights are bf16 (f16 otherwise); widened exactly unless DN_HALF\n//   DN_HALF 1: both tiles in half precision (activations rounded, bf16 weights rounded, f16 weights exact), summed in f32\n//   DN_GELU 1: the epilogue is gelu(sum + bias), the erf form\n//   DN_BM, DN_BN, DN_WM: 32 64 2, or 8 128 1 for a few tokens\n//   DN_SG 1: fragments moved with `simdgroup_load` and `simdgroup_store` only, the subset std.gpu.msl translates (std.gpu.61);\n//     0 (Metal): element loads and stores through `thread_elements`\n#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n\n#ifndef DN_BF16\n#define DN_BF16 0\n#endif\n#ifndef DN_HALF\n#define DN_HALF 0\n#endif\n#ifndef DN_GELU\n#define DN_GELU 0\n#endif\n#ifndef DN_BM\n#define DN_BM 32\n#endif\n#ifndef DN_BN\n#define DN_BN 64\n#endif\n#ifndef DN_WM\n#define DN_WM 2\n#endif\n#ifndef DN_SG\n#define DN_SG 0\n#endif\n#define DN_WN (4 / DN_WM)\n// accumulators a SIMD group along the tokens and the rows\n#define DN_TM (DN_BM / (8 * DN_WM))\n#define DN_TN (DN_BN / (8 * DN_WN))\n// numbers a row of a tile: 32 columns and 8 unused\n#define DN_LD 40\n// vectors of four numbers a thread loads a step: activations (rounded up) and weights\n#define DN_NX ((DN_BM * 8 + 127) / 128)\n#define DN_NW (DN_BN * 8 / 128)\n#if DN_HALF\n#define DN_XT half\n#define DN_XT4 half4\n#else\n#define DN_XT float\n#define DN_XT4 float4\n#endif\n// the weights' tile: half where that is exact and the fragments are widened as they are loaded, or in half precision\n#if DN_HALF || (!DN_BF16 && !DN_SG)\n#define DN_WT half\n#define DN_WT4 half4\n#else\n#define DN_WT float\n#define DN_WT4 float4\n#endif\n// the fragments: float on Metal; under DN_SG the tile's own type (a half product is one tensor-core instruction on CUDA)\n#if DN_SG && DN_HALF\n#define DN_FM simdgroup_half8x8\n#else\n#define DN_FM simdgroup_float8x8\n#endif\n// threadgroup memory in floats: the tiles of a step or, under DN_SG, after the last step the tile's results\n#define DN_XOFF ((DN_BM * DN_LD * sizeof(DN_XT) + 15) / 16 * 4)\n#define DN_TILES (DN_XOFF + (DN_BN * DN_LD * sizeof(DN_WT) + 3) / 4)\n#define DN_SMEM (DN_TILES > DN_BM * DN_BN ? DN_TILES : DN_BM * DN_BN)\n#define DN_UNROLL _Pragma(\"clang loop unroll(full)\")\n\n// gelu(x) = x Phi(x) = max(x, 0) - |x| Phi(-|x|). Phi(-a) = exp(-a a / 2) t P(t) with t = 1 / (1 + 0.19 a) and P of degree 9,\n// a relative minimax fit over 0 <= a <= 14 made for this file (relative error 6e-9 before rounding). In f32 the result is\n// within 1e-7 max(1, |x|) of the exact one when `exp` is correctly rounded.\nstatic inline float dn_gelu(float x) \{\n    float a = fabs(x);\n    float t = 1.0f / (1.0f + 0.19f * a);\n    float p = -8.815015852e-02f;\n    p = p * t + 4.198145866e-01f;\n    p = p * t + -6.891824603e-01f;\n    p = p * t + 7.964210510e-01f;\n    p = p * t + -4.683788717e-01f;\n    p = p * t + 2.969620824e-01f;\n    p = p * t + -4.734616727e-03f;\n    p = p * t + 8.716190606e-02f;\n    p = p * t + 7.420854270e-02f;\n    p = p * t + 7.587796450e-02f;\n    float q = p * t * exp(-0.5f * a * a);\n    return (x > 0.0f ? x : 0.0f) - a * q;\n}\n\n// Four activations at `p`, of which `left` are in the row; zeros past them.\nstatic inline float4 dn_x(device const float *p, int left) \{\n    float4 r = float4(0.0f);\n    if (left >= 4) \{\n        r = *(device const packed_float4 *)p;\n    } else \{\n        float z[4];\n        for (int c = 0; c < 4; c++) \{\n            z[c] = 0.0f;\n            if (c < left) z[c] = p[c];\n        }\n        r = float4(z[0], z[1], z[2], z[3]);\n    }\n    return r;\n}\n\n// Four weights at `p` (16-bit patterns, aligned to 2 bytes only), of which `left` are in the row, widened to f32.\nstatic inline float4 dn_w(device const ushort *p, int left) \{\n    ushort4 h = ushort4(ushort(0));\n    if (left >= 4) \{\n        h = *(device const packed_ushort4 *)p;\n    } else \{\n        ushort z[4];\n        for (int c = 0; c < 4; c++) \{\n            z[c] = ushort(0);\n            if (c < left) z[c] = p[c];\n        }\n        h = ushort4(z[0], z[1], z[2], z[3]);\n    }\n#if DN_BF16\n    return as_type<float4>(uint4(h) << 16u);\n#else\n    return float4(as_type<half4>(h));\n#endif\n}\n\n// Buffers: 0 weights, 1 x, 2 bias, 3 out. Row `r` of token `t` goes to `out[t * ostride + obase + r]`; the weights start at\n// 16-bit number `wat` of their buffer; `bias[r]` is added where `hasb`,\n// and where `add` the result goes on top of the number `out` holds there.\nstatic inline void dense_put(device float *o, float s, float b, int add) \{\n    s = s + b;\n#if DN_GELU\n    s = dn_gelu(s);\n#endif\n    if (add != 0) s = o[0] + s;\n    o[0] = s;\n}\n#define DN_PUT(t, r, s) dense_put(out + (long(t) * long(ostride) + long(obase + (r))), s, hasb != 0 ? bias[r] : 0.0f, add)\n\nkernel void dense_gemm(\n    device const ushort *w [[buffer(0)]],\n    device const float *x [[buffer(1)]],\n    device const float *bias [[buffer(2)]],\n    device float *out [[buffer(3)]],\n    constant int &rows [[buffer(4)]],\n    constant int &cols [[buffer(5)]],\n    constant int &ntok [[buffer(6)]],\n    constant int &wat [[buffer(7)]],\n    constant int &hasb [[buffer(8)]],\n    constant int &ostride [[buffer(9)]],\n    constant int &obase [[buffer(10)]],\n    constant int &add [[buffer(11)]],\n    uint tg [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]],\n    uint sg [[simdgroup_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]]) \{\n    threadgroup float smem[DN_SMEM];\n    threadgroup DN_XT *xs = (threadgroup DN_XT *)smem;\n    threadgroup DN_WT *ws = (threadgroup DN_WT *)(smem + DN_XOFF);\n    int nrt = (rows + DN_BN - 1) / DN_BN;\n    int r0 = (int(tg) % nrt) * DN_BN;\n    int t0 = (int(tg) / nrt) * DN_BM;\n    int tm = 8 * (int(sg) / DN_WN);\n    int tn = 8 * (int(sg) % DN_WN);\n    simdgroup_float8x8 acc[DN_TM][DN_TN];\n    for (int i = 0; i < DN_TM; i++)\n        for (int j = 0; j < DN_TN; j++) acc[i][j] = simdgroup_float8x8(0.0f);\n#if !DN_SG\n    // this lane's two numbers of an 8 x 8 fragment: row `fm`, columns `fn` and `fn + 1`\n    int qid = int(lane) / 4;\n    int fm = (qid & 4) + (int(lane) / 2) % 4;\n    int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;\n#endif\n    for (int k0 = 0; k0 < cols; k0 += 32) \{\n        // the step's loads into registers, so that they run beside the last step's products\n        float4 u[DN_NX];\n        float4 v[DN_NW];\n        for (int q = 0; q < DN_NX; q++) \{\n            int e = int(tid) + 128 * q;\n            int t = t0 + e / 8;\n            int k = k0 + e % 8 * 4;\n            u[q] = float4(0.0f);\n            if (e < DN_BM * 8 && t < ntok) u[q] = dn_x(x + long(t) * long(cols) + long(k), cols - k);\n        }\n        for (int q = 0; q < DN_NW; q++) \{\n            int e = int(tid) * DN_NW + q;\n            int r = r0 + e / 8;\n            int k = k0 + e % 8 * 4;\n            v[q] = float4(0.0f);\n            if (r < rows) v[q] = dn_w(w + long(wat) + long(r) * long(cols) + long(k), cols - k);\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n        for (int q = 0; q < DN_NX; q++) \{\n            int e = int(tid) + 128 * q;\n            if (e < DN_BM * 8) *(threadgroup DN_XT4 *)(xs + e / 8 * DN_LD + e % 8 * 4) = DN_XT4(u[q]);\n        }\n        for (int q = 0; q < DN_NW; q++) \{\n            int e = int(tid) * DN_NW + q;\n            *(threadgroup DN_WT4 *)(ws + e / 8 * DN_LD + e % 8 * 4) = DN_WT4(v[q]);\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n        for (int kk = 0; kk < 32; kk += 8) \{\n            DN_FM a[DN_TM];\n            DN_FM bm[DN_TN];\n#if DN_SG\n            for (int i = 0; i < DN_TM; i++) simdgroup_load(a[i], xs + (tm + 8 * DN_WM * i) * DN_LD + kk, DN_LD);\n            for (int j = 0; j < DN_TN; j++) simdgroup_load(bm[j], ws + (tn + 8 * DN_WN * j) * DN_LD + kk, DN_LD, ulong2(0, 0), true);\n#else\n            simdgroup_barrier(mem_flags::mem_none);\n            for (int i = 0; i < DN_TM; i++) \{\n                threadgroup const DN_XT *ap = xs + (tm + 8 * DN_WM * i + fm) * DN_LD + kk + fn;\n                reinterpret_cast<thread float2 &>(a[i].thread_elements()) = float2(float(ap[0]), float(ap[1]));\n            }\n            simdgroup_barrier(mem_flags::mem_none);\n            // element (fm, fn + e) of the transposed weights is row `fn + e`, column `fm` of the tile\n            for (int j = 0; j < DN_TN; j++) \{\n                threadgroup const DN_WT *bp = ws + (tn + 8 * DN_WN * j + fn) * DN_LD + kk + fm;\n                reinterpret_cast<thread float2 &>(bm[j].thread_elements()) = float2(float(bp[0]), float(bp[DN_LD]));\n            }\n            simdgroup_barrier(mem_flags::mem_none);\n#endif\n            for (int i = 0; i < DN_TM; i++)\n                for (int j = 0; j < DN_TN; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);\n        }\n    }\n#if DN_SG\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (int i = 0; i < DN_TM; i++)\n        for (int j = 0; j < DN_TN; j++)\n            simdgroup_store(acc[i][j], smem + (tm + 8 * DN_WM * i) * DN_BN + tn + 8 * DN_WN * j, DN_BN);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (int e = int(tid); e < DN_BM * DN_BN; e += 128) \{\n        int t = t0 + e / DN_BN;\n        int r = r0 + e % DN_BN;\n        if (t < ntok && r < rows) \{\n            DN_PUT(t, r, smem[e]);\n        }\n    }\n#else\n    // unrolled in full, so `acc` is never indexed by a variable (see gemmx.h)\n    DN_UNROLL\n    for (int i = 0; i < DN_TM; i++) \{\n        int t = t0 + tm + 8 * DN_WM * i + fm;\n        if (t >= ntok) continue;\n        DN_UNROLL\n        for (int j = 0; j < DN_TN; j++) \{\n            int r = r0 + tn + 8 * DN_WN * j + fn;\n            float2 s = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());\n            if (r < rows) \{\n                DN_PUT(t, r, s.x);\n            }\n            if (r + 1 < rows) \{\n                DN_PUT(t, r + 1, s.y);\n            }\n        }\n    }\n#endif\n}\n\n// out[i] = gelu(x[i]), the erf form; `out` may be `x`.\nkernel void dense_gelu(\n    device const float *x [[buffer(0)]],\n    device float *out [[buffer(1)]],\n    constant int &n [[buffer(2)]],\n    uint i [[thread_position_in_grid]]) \{\n    if (int(i) < n) out[i] = dn_gelu(x[i]);\n}\n\n// One head's attention weights: out[t * nk + p] = softmax over p of scale * (query t . key p). A threadgroup of 32 a query:\n// thread l has keys l, l + 32, ...; the largest score and the sum of the exponentials are reduced in threadgroup memory.\nkernel void dense_probs(\n    device const float *q [[buffer(0)]],\n    device const float *k [[buffer(1)]],\n    device float *out [[buffer(2)]],\n    constant int &nk [[buffer(3)]],\n    constant int &hd [[buffer(4)]],\n    constant int &scb [[buffer(5)]],\n    constant int &qs [[buffer(6)]],\n    constant int &qc [[buffer(7)]],\n    constant int &ks [[buffer(8)]],\n    constant int &kc [[buffer(9)]],\n    uint l [[thread_position_in_threadgroup]],\n    uint g [[threadgroup_position_in_grid]]) \{\n    threadgroup float qv[256];\n    threadgroup float red[32];\n    device const float *qp = q + long(g) * long(qs) + long(qc);\n    device float *op = out + long(g) * long(nk);\n    float scale = as_type<float>(scb);\n    for (int i = int(l); i < hd; i += 32) qv[i] = qp[i];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float m = -3.0e38f;\n    for (int p = int(l); p < nk; p += 32) \{\n        device const float *kp = k + long(p) * long(ks) + long(kc);\n        float d = 0.0f;\n        for (int i = 0; i < hd; i++) d = fma(qv[i], kp[i], d);\n        d = d * scale;\n        op[p] = d;\n        m = max(m, d);\n    }\n    red[l] = m;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint r = 16; r > 0; r >>= 1) \{\n        if (l < r) red[l] = max(red[l], red[l + r]);\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    m = red[0];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float s = 0.0f;\n    for (int p = int(l); p < nk; p += 32) \{\n        float e = exp(op[p] - m);\n        op[p] = e;\n        s += e;\n    }\n    red[l] = s;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint r = 16; r > 0; r >>= 1) \{\n        if (l < r) red[l] = red[l] + red[l + r];\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    s = red[0];\n    for (int p = int(l); p < nk; p += 32) op[p] = op[p] / s;\n}\n"
