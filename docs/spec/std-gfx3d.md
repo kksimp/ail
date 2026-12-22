@@ -99,6 +99,14 @@ height `height` seen at pixel position `x`, `y`, or `none` when there is none in
 front of the camera. `camera.depth_of(p)` grows with the distance of `p` in
 front of the camera. *(ADR 1692)*
 
+**std.gfx3d.13** — `arc(a, b, height, steps)` is the `steps + 1` points of an
+arc from `a` to `b` that rises `height` above the straight line in its middle.
+`tube(points, radius)` is a mesh of a solid line through the points, square in
+cross-section and `2 * radius` thick, with closed ends and mitred bends:
+borders, routes and arcs, drawn, lit, picked and made see-through like any
+mesh. Repeated points are skipped; fewer than two give an empty mesh.
+*(ADR 1692)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -128,6 +136,15 @@ fn main()
     if label := cam.project(gfx3d.v3(1.0, 0.2, 0.0), 640, 400)
         if spot := cam.on_plane(label.x, label.y, 640, 400, 0.2)
             print((spot.x * 100.0).round())
+```
+
+```ail rules=std.gfx3d.13
+use std.gfx3d
+
+fn main()
+    from := gfx3d.v3(-2.0, 0.0, 0.0)
+    attack := gfx3d.tube(gfx3d.arc(from, gfx3d.v3(2.0, 0.0, 1.0), 1.5, 24), 0.05)
+    print(attack.triangle_count())
 ```
 
 ```ail rules=std.gfx3d.5
