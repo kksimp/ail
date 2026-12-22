@@ -1,21 +1,21 @@
 ## Locals and fields that hide a module (expr.bind.5, ADR 1121).
 use ast
 
-## A bare name that stands for a local or for a field of `self`, as a message shows it:
+## A name that stands for a local or for a field of `self`, as a message shows it:
 ## "local `out`", "field `self.out`".
 struct Hider
     name str
     shown str
 
-## The bare name `e` is, when it is a local or a field of `self` (`taste` in a method reads
-## `self.taste`, whose two parts then have one position, trait.method.6).
+## What `e` names, when it is a local or a field of `self`: `taste` in a method is `self.taste`
+## (trait.method.6), and `ail fmt` writes it so, whatever the author meant.
 @allow("expr.match.3") fn Checker.hider(self, e ast.Expr) Hider?
     match e
         Name(x, _) =>
             if local(x) != none
                 return Hider(name: x, shown: "local `{x}`")
-        Member(Name(s, at), x, x_at) =>
-            if s == "self" and at == x_at
+        Member(Name(s, _), x, _) =>
+            if s == "self"
                 return Hider(name: x, shown: "field `self.{x}`")
         _ => 0
     none
@@ -42,7 +42,10 @@ fn Checker.hidden_module(mut self, recv ast.Expr, n str, at ast.Pos) bool
             continue
         m := [p.name for p in u.path].join(".")
         if not (fns.contains("{m}.{n}") or types.contains("{m}.{n}") or consts.contains("{m}.{n}"))
-            continue
+            if u.path[0].name == "std"
+                continue
+            # The program's own module has the name, not the built-in one.
+            return false
         # Column 0 marks a standard module in scope without a `use` (std.use.4).
         place := if u.pos.col == 0 then "" else " imported on line {self.own_line(u.pos)}"
         err_help(

@@ -43,8 +43,8 @@ the end of its block. Its own initializer still sees the function or module
 (`qty := qty(s)`, `path := path.stem(f)`). In the block, a call of the name is
 `expr.call.1`, and `m.f` where the local `m` hides a module that has an item
 `f` that the local's value has not is a compile-time error that names the module
-(`std.use.4` for a standard module). A field of `self` read by its bare name
-hides a module the same way. *(ADR 0084; ADR 0469; ADR 1121)*
+(`std.use.4` for a standard module). A field of `self`, whose bare name in a method
+means the field, hides a module the same way. *(ADR 0084; ADR 0469; ADR 1121)*
 
 ```ail pkg=module_field_hides tool=check,DIR status=2 expect=self.taste rules=expr.bind.5,std.use.4
 ```
