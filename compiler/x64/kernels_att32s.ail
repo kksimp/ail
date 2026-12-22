@@ -1,0 +1,72 @@
+## `rt.vec_att32s(blk)` (type.bytes.102): the softmax and the division of `attend_full_f32` on x86-64 with AVX2, sixteen
+## queries side by side in two ymm registers. The AIL body (compiler/rt/native/att32s.ail) is the definition, which
+## this equals bit for bit: each operation is one of the definition's on eight queries, `exp32` as in kernels_att32.ail,
+## never fused. rdi = blk; rax the rows, rcx the rows left, rdx the sums, rbx the constants (kept); ymm0 to ymm7,
+## ymm14 and ymm15 (none callee-saved).
+use codegen
+
+pub fn is_att32s_kernel(name str) bool
+    name == "rt.vec_att32s"
+
+pub fn gen_att32s_kernel(mut a Asm)
+    a.push(RBX)
+    a.mov_rm(RAX, at(RDI, 0))
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(RDX, at(RDI, 16))
+    a.mov_rm(RBX, at(RDI, 24))
+    a.mov_rm(8, at(RDI, 32))
+    l_div := a.label()
+    l_end := a.label()
+    a.alu_ri("cmp", 8, 1)
+    a.jcc(CC_E, l_div)
+    # The scores times scale, stored; the largest of each query in ymm14 and ymm15.
+    a.vmovups_rm(5, kt(16))
+    a.vmovups_rm(14, kt(13))
+    a.vmovups_rm(15, kt(13))
+    l_max := a.label()
+    a.bind(l_max)
+    ps_m(mut a, 89, 0, 5, at(RAX, 0))
+    ps_m(mut a, 89, 1, 5, at(RAX, 32))
+    a.vmovups_mr(at(RAX, 0), 0)
+    a.vmovups_mr(at(RAX, 32), 1)
+    ps(mut a, 95, 14, 0, 14)
+    ps(mut a, 95, 15, 1, 15)
+    a.alu_ri("add", RAX, 64)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, l_max)
+    # The weights exp32(s - m), stored; their sums in position order in ymm6 and ymm7.
+    a.mov_rm(RAX, at(RDI, 0))
+    a.mov_rm(RCX, at(RDI, 8))
+    ps(mut a, 87, 6, 6, 6)
+    ps(mut a, 87, 7, 7, 7)
+    l_exp := a.label()
+    a.bind(l_exp)
+    for h in 0..2
+        a.vmovups_rm(0, at(RAX, 32 * h))
+        ps(mut a, 92, 0, 0, 14 + h)
+        exp32(mut a, 0, 1, 2, 3, 4)
+        a.vmovups_mr(at(RAX, 32 * h), 0)
+        ps(mut a, 88, 6 + h, 6 + h, 0)
+    a.alu_ri("add", RAX, 64)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, l_exp)
+    a.vmovups_mr(at(RDX, 0), 6)
+    a.vmovups_mr(at(RDX, 32), 7)
+    a.jmp(l_end)
+    # Step 1: each row divided by the sums.
+    a.bind(l_div)
+    a.vmovups_rm(6, at(RDX, 0))
+    a.vmovups_rm(7, at(RDX, 32))
+    l_row := a.label()
+    a.bind(l_row)
+    for h in 0..2
+        a.vmovups_rm(h, at(RAX, 32 * h))
+        ps(mut a, 94, h, h, 6 + h)
+        a.vmovups_mr(at(RAX, 32 * h), h)
+    a.alu_ri("add", RAX, 64)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, l_row)
+    a.bind(l_end)
+    a.pop(RBX)
+    a.vzeroupper()
+    a.ret()
