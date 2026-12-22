@@ -161,17 +161,25 @@ fn sel_sleep(tab int, n int, e int, left int, timed bool) bool
     atomic_add(global(CHAN_SEL), -1)
     dead
 
-## Whether a row could go ahead now (a look without the locks; a change after
-## it sets the select's word).
+## Whether a row could go ahead now, or every receive row's channel is closed
+## and empty (a look without the locks; a change after it sets the select's word).
 fn sel_could_go(tab int, n int) bool
+    mut recvs := 0
+    mut spent := 0
     for k in 0..n
         ch := load64(tab + 24 * k + 8)
-        if load64(ch + C_SOURCE) != 0
+        recv := load64(tab + 24 * k) == SEL_RECV
+        look := if recv then chan_look(ch) else 0
+        if recv
+            recvs += 1
+        if look < 0
+            # Closed and empty: this row never goes ahead again (conc.select.5).
+            spent += 1
+        elif load64(ch + C_SOURCE) != 0 or look > 0
             return true
-        line := if load64(tab + 24 * k) == SEL_RECV then C_RLINE else C_SLINE
-        if not chan_waits(ch, line)
+        elif not recv and not chan_waits(ch, C_SLINE)
             return true
-    false
+    recvs > 0 and spent == recvs
 
 ## Take the select's word `s` (0: none) out of its rows' channels' watchers.
 fn sel_unwatch(tab int, n int, s int)
