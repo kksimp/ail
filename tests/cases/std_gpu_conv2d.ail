@@ -44,11 +44,19 @@ fn check(dev gpu.Device, c conv.Conv2, s conv.Shape2, what str) ! gpu.GpuError
                     z := if s.transposed then d else d * s.sw - s.pw + n * s.dw
                     p := if s.transposed then a * s.sh - s.ph + m else a
                     q := if s.transposed then d * s.sw - s.pw + n else d
-                    if y < 0 or y >= s.h or z < 0 or z >= s.w or p < 0 or p >= oh or q < 0 or q >= ow
+                    if y < 0
+                        or y >= s.h
+                        or z < 0
+                        or z >= s.w
+                        or p < 0
+                        or p >= oh
+                        or q < 0
+                        or q >= ow
                         continue
                     for o in 0..s.heads
                         for k in 0..s.cin
-                            t := ws[s.wat + o * kn + (m * s.kw + n) * s.cin + k] * xv[s.xat + (y * s.w + z) * xw + k]
+                            t := ws[s.wat + o * kn + (m * s.kw + n) * s.cin + k]
+                                * xv[s.xat + (y * s.w + z) * xw + k]
                             sum[(p * ow + q) * s.heads + o] += t
                             mag[(p * ow + q) * s.heads + o] += t.abs()
     tol := if c.kind.half then 0.002 else 0.000004
@@ -57,7 +65,10 @@ fn check(dev gpu.Device, c conv.Conv2, s conv.Shape2, what str) ! gpu.GpuError
             g := got[i * os + j]
             o := j - s.obase
             if o < 0 or o >= s.heads
-                assert(g == 777.0, "std.gpu.69: {what} wrote outside its channels: position {i}, column {j}: {g}")
+                assert(
+                    g == 777.0,
+                    "std.gpu.69: {what} wrote outside its channels: position {i}, column {j}: {g}",
+                )
                 continue
             mut v := sum[i * s.heads + o] + (if s.bias then bv[o] else 0.0)
             if v < 0.0
@@ -96,16 +107,25 @@ fn translate()
 fn refuses(dev gpu.Device, c conv.Conv2, s conv.Shape2, why str) ! gpu.GpuError
     b := dev.buffer(4 * 4096)?
     _ := c.job(b, b, b, b, b, s) else e
-        assert(e.why.starts_with("std.gpu.69: ") and e.why.contains(why), "`{e.why}` does not say `{why}`")
+        assert(
+            e.why.starts_with("std.gpu.69: ") and e.why.contains(why),
+            "`{e.why}` does not say `{why}`",
+        )
         return
     assert(false, "std.gpu.69: a shape that does not fit was taken: {why}")
 
 fn main() ! gpu.GpuError
     translate()
     same := conv.Shape2(h: 9, w: 11, cin: 8, heads: 32, kh: 3, kw: 3, ph: 1, pw: 1)
-    assert(same.out_h() == 9 and same.out_w() == 11, "std.gpu.69: 3 x 3 with padding 1 keeps the size")
+    assert(
+        same.out_h() == 9 and same.out_w() == 11,
+        "std.gpu.69: 3 x 3 with padding 1 keeps the size",
+    )
     up := conv.Shape2(h: 6, w: 5, cin: 16, heads: 24, kh: 8, kw: 1, sh: 4, ph: 2, transposed: true)
-    assert(up.out_h() == 24 and up.out_w() == 5, "std.gpu.69: the splitter's upsampling makes four rows of each")
+    assert(
+        up.out_h() == 24 and up.out_w() == 5,
+        "std.gpu.69: the splitter's upsampling makes four rows of each",
+    )
     assert(
         conv.Shape2(h: 2, w: 2, cin: 1, heads: 1, kh: 4, kw: 1).out_h() == 0,
         "std.gpu.69: no window fits",
@@ -198,12 +218,27 @@ fn main() ! gpu.GpuError
             "overlapping transposed",
         )?
     c := conv.open2(dev, conv.Kind2())?
-    refuses(dev, c, conv.Shape2(h: 2, w: 2, cin: 1, heads: 1, kh: 4, kw: 1), "does not fit the 2 x 2 input")?
+    refuses(
+        dev,
+        c,
+        conv.Shape2(h: 2, w: 2, cin: 1, heads: 1, kh: 4, kw: 1),
+        "does not fit the 2 x 2 input",
+    )?
     refuses(dev, c, conv.Shape2(h: 64, w: 65, cin: 1, heads: 1, kh: 1, kw: 1), "input buffer")?
     refuses(dev, c, conv.Shape2(h: 1, w: 1, cin: 4096, heads: 2, kh: 1, kw: 1), "weights' buffer")?
     refuses(dev, c, conv.Shape2(h: 64, w: 64, cin: 1, heads: 2, kh: 1, kw: 1), "output buffer")?
     refuses(dev, c, conv.Shape2(h: 4, w: 4, cin: 1, heads: 1, kh: 1, kw: 1, sh: 0), "at least 1")?
-    refuses(dev, c, conv.Shape2(h: 4, w: 4, cin: 1, heads: 1, kh: 2, kw: 1, dh: 2, transposed: true), "no dilation")?
+    refuses(
+        dev,
+        c,
+        conv.Shape2(h: 4, w: 4, cin: 1, heads: 1, kh: 2, kw: 1, dh: 2, transposed: true),
+        "no dilation",
+    )?
     refuses(dev, c, conv.Shape2(h: 4, w: 4, cin: 2, heads: 1, kh: 1, kw: 1, xs: 1), "`xs`")?
-    refuses(dev, c, conv.Shape2(h: 4, w: 4, cin: 1, heads: 2, kh: 1, kw: 1, ostride: 2, obase: 1), "`ostride`")?
+    refuses(
+        dev,
+        c,
+        conv.Shape2(h: 4, w: 4, cin: 1, heads: 2, kh: 1, kw: 1, ostride: 2, obase: 1),
+        "`ostride`",
+    )?
     print("gpu conv2d ok")
