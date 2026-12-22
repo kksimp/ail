@@ -61,6 +61,11 @@ fn place_type(t Ty) Ty
         Ref(x) => x
         _ => t
 
+## Whether `v` is the address of a list's elements.
+fn place_data(f Func, defs List[Def], v int) bool
+    i := inst_of(f, defs, v) else return false
+    i.op == "data"
+
 ## Whether the lists (or header addresses) `x` and `z` may be one list.
 fn place_shares(f Func, defs List[Def], x int, z int) bool
     if x == z
@@ -138,7 +143,9 @@ fn mark_places(
                         loose = loose or not i.name.starts_with("rt.") and holds_lists(f.vals[a])
                         continue
                     q := place_of(f, defs, a)
-                    if q.inside or q.refy or fw_object(f.vals[q.root])
+                    # A plain number is no address: only one that starts at an object or that can't be followed counts.
+                    t := f.vals[q.root]
+                    if q.off < 0 or fw_object(t) or place_ref(t) or place_data(f, defs, q.root)
                         whole.push(q)
                         loose = loose or not i.name.starts_with("rt.")
     if written.len() + pushed.len() + whole.len() == 0 and not loose
