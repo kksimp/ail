@@ -26,6 +26,9 @@ model doubles it, on an 8 GB machine. So Whisper runs on the CPU. Full attention
    formula for every `x`, with a polynomial in `1 / (1 + 0.19 |x|)` fitted for this kernel, good to `1e-7 max(1, |x|)`.
 6. `probs` writes one head's softmax weights. A caller that wants several heads queues one job for each.
 
+7. `Shape.add` adds the result to what `out` holds: a transformer layer ends two products in a residual, and a separate pass
+   for each would need a scratch buffer. It is a constant of the job, so it compiles nothing more.
+
 ## Rejected alternatives
 
 - **Add it to `std.gpu.dit`.** Those kernels are plain threadgroup code for one family of models; this product needs

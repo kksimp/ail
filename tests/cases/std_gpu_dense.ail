@@ -40,6 +40,7 @@ fn product(
     ostride int,
     obase int,
     biased bool,
+    add bool,
 ) ! gpu.GpuError
     exact := not kind.half
     mut ws := [0.0 for _ in 0..wat]
@@ -52,7 +53,13 @@ fn product(
         for i in 0..ntok * cols
     ]
     bs := [((r * 5) % 9 - 4).to_float() / 4.0 for r in 0..rows]
-    out := buf(dev, [777.0 for _ in 0..ntok * ostride])?
+    # 777 around the slice, and in it what an adding product adds to
+    before := [
+        if i % ostride < obase
+            or i % ostride >= obase + rows then 777.0 else ((i * 3) % 11 - 5).to_float() / 4.0
+        for i in 0..ntok * ostride
+    ]
+    out := buf(dev, before)?
     x := buf(dev, xs)?
     xv := x.read_f32(ntok * cols)
     p := dense.open(dev, kind)?
@@ -62,6 +69,7 @@ fn product(
         ntok: ntok,
         wat: wat,
         biased: biased,
+        add: add,
         ostride: ostride,
         obase: obase,
     ))])?
@@ -84,7 +92,10 @@ fn product(
                 term := w[wat + r * cols + k] * xv[t * cols + k]
                 s += term
                 mag += term.abs()
-            want := if kind.gelu then gelu(s) else s
+            mut want := if kind.gelu then gelu(s) else s
+            if add
+                want += before[t * ostride + c]
+                mag += before[t * ostride + c].abs()
             assert(
                 (g - want).abs() <= tol * mag,
                 "std.gpu.68: {kind} {rows} x {cols} by {ntok}: token {t}, row {r}: {g}, want {want}",
@@ -110,8 +121,8 @@ fn translate()
                     assert(false, "{e.why}")
                     return
                 assert(
-                    k.nbufs == 4 and k.nconsts == 7 and k.simd,
-                    "dense_gemm: 4 buffers, 7 constants, SIMD-group operations",
+                    k.nbufs == 4 and k.nconsts == 8 and k.simd,
+                    "dense_gemm: 4 buffers, 8 constants, SIMD-group operations",
                 )
                 _ := ptx.from_spirv(k.words) else e
                     assert(false, "{e.why}")
@@ -174,7 +185,8 @@ fn main() ! gpu.GpuError
         print("gpu dense ok")
         return
     for kind in kinds()
-        product(dev, kind, 70, 64, 37, 0, 70, 0, true)?
-        product(dev, kind, 130, 77, 5, 3, 140, 6, true)?
-        product(dev, kind, 33, 30, 9, 1, 33, 0, false)?
+        product(dev, kind, 70, 64, 37, 0, 70, 0, true, false)?
+        product(dev, kind, 130, 77, 5, 3, 140, 6, true, true)?
+        product(dev, kind, 33, 30, 9, 1, 33, 0, false, false)?
+        product(dev, kind, 33, 30, 33, 1, 40, 2, true, true)?
     print("gpu dense ok")

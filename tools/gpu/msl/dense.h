@@ -15,15 +15,17 @@
 #include "tile.h"
 
 // Buffers: 0 weights, 1 x, 2 bias, 3 out. Row `r` of token `t` goes to `out[t * ostride + obase + r]`; the weights start at
-// 16-bit number `wat` of their buffer; `bias[r]` is added where `hasb`.
-static inline float dense_end(float s, float b) {
+// 16-bit number `wat` of their buffer; `bias[r]` is added where `hasb`,
+// and where `add` the result goes on top of the number `out` holds there.
+static inline void dense_put(device float *o, float s, float b, int add) {
     s = s + b;
 #if DN_GELU
     s = dn_gelu(s);
 #endif
-    return s;
+    if (add != 0) s = o[0] + s;
+    o[0] = s;
 }
-#define DN_PUT(t, r, s) out[long(t) * long(ostride) + long(obase + (r))] = dense_end(s, hasb != 0 ? bias[r] : 0.0f)
+#define DN_PUT(t, r, s) dense_put(out + (long(t) * long(ostride) + long(obase + (r))), s, hasb != 0 ? bias[r] : 0.0f, add)
 
 kernel void dense_gemm(
     device const ushort *w [[buffer(0)]],
@@ -37,6 +39,7 @@ kernel void dense_gemm(
     constant int &hasb [[buffer(8)]],
     constant int &ostride [[buffer(9)]],
     constant int &obase [[buffer(10)]],
+    constant int &add [[buffer(11)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -65,7 +68,38 @@ kernel void dense_gemm(
         }
 #include "tile_step.h"
     }
-#include "tile_end.h"
+#if DN_SG
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = 0; i < DN_TM; i++)
+        for (int j = 0; j < DN_TN; j++)
+            simdgroup_store(acc[i][j], smem + (tm + 8 * DN_WM * i) * DN_BN + tn + 8 * DN_WN * j, DN_BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = int(tid); e < DN_BM * DN_BN; e += 128) {
+        int t = t0 + e / DN_BN;
+        int r = r0 + e % DN_BN;
+        if (t < ntok && r < rows) {
+            DN_PUT(t, r, smem[e]);
+        }
+    }
+#else
+    // unrolled in full, so `acc` is never indexed by a variable (see gemmx.h)
+    DN_UNROLL
+    for (int i = 0; i < DN_TM; i++) {
+        int t = t0 + tm + 8 * DN_WM * i + fm;
+        if (t >= ntok) continue;
+        DN_UNROLL
+        for (int j = 0; j < DN_TN; j++) {
+            int r = r0 + tn + 8 * DN_WN * j + fn;
+            float2 s = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
+            if (r < rows) {
+                DN_PUT(t, r, s.x);
+            }
+            if (r + 1 < rows) {
+                DN_PUT(t, r + 1, s.y);
+            }
+        }
+    }
+#endif
 }
 
 // out[i] = gelu(x[i]), the erf form; `out` may be `x`.
