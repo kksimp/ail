@@ -1,0 +1,118 @@
+# kksimp/ail#2882: the same activation loop through a ref parameter and over a mut list; ns an element.
+use std.time
+
+struct Buf
+    g List[float]
+    u List[float]
+
+struct One
+    g List[float]
+
+fn v_ref(b ref Buf, n int)
+    one := 1.0.to_f32()
+    for i in 0..n
+        b.g[i] = (b.g[i].to_f32() / (one + (-b.g[i].to_f32()).exp()) * b.u[i].to_f32()).to_float()
+
+fn v_ref_noexp(b ref Buf, n int)
+    for i in 0..n
+        b.g[i] = b.g[i] / (1.0 + b.g[i] * b.g[i]) * b.u[i]
+
+fn v_ref_f64(b ref Buf, n int)
+    for i in 0..n
+        b.g[i] = b.g[i] / (1.0 + (-b.g[i]).exp()) * b.u[i]
+
+fn v_one(b ref One, u List[float], n int)
+    for i in 0..n
+        b.g[i] = b.g[i] / (1.0 + b.g[i] * b.g[i]) * u[i]
+
+fn v_comp(b ref Buf, n int) List[float]
+    one := 1.0.to_f32()
+    [
+        (b.g[i].to_f32() / (one + (-b.g[i].to_f32()).exp()) * b.u[i].to_f32()).to_float()
+        for i in 0..n
+    ]
+
+fn v_comp_noexp(b ref Buf, n int) List[float]
+    [b.g[i] / (1.0 + b.g[i] * b.g[i]) * b.u[i] for i in 0..n]
+
+fn v_mut(mut g List[float], u List[float], n int)
+    one := 1.0.to_f32()
+    for i in 0..n
+        g[i] = (g[i].to_f32() / (one + (-g[i].to_f32()).exp()) * u[i].to_f32()).to_float()
+
+fn v_mut_noexp(mut g List[float], u List[float], n int)
+    for i in 0..n
+        g[i] = g[i] / (1.0 + g[i] * g[i]) * u[i]
+
+N := 8960
+REPS := 400
+
+fn fill(mut g List[float])
+    for i in 0..g.len()
+        g[i] = (i % 97).to_float() * 0.05 - 2.4
+
+fn report(name str, ns int, x float)
+    print("{name} {(ns.to_float() / (N * REPS).to_float() * 100.0).round() / 100.0} ns  {x}")
+
+fn main()
+    b := ref Buf(g: [0.0 for _ in 0..N], u: [1.0 + (i % 7).to_float() * 0.01 for i in 0..N])
+    o := ref One(g: [0.0 for _ in 0..N])
+    mut g := [0.0 for _ in 0..N]
+    u := [1.0 + (i % 7).to_float() * 0.01 for i in 0..N]
+    for _ in 0..2
+        mut t := [0 for _ in 0..8]
+        mut c := [0.0]
+        for _r in 0..REPS
+            fill(mut b.g)
+            a0 := time.mono_ns()
+            v_ref(b, N)
+            t[0] += time.mono_ns() - a0
+        x0 := b.g[77]
+        for _r in 0..REPS
+            fill(mut b.g)
+            a0 := time.mono_ns()
+            v_ref_noexp(b, N)
+            t[1] += time.mono_ns() - a0
+        x1 := b.g[77]
+        for _r in 0..REPS
+            fill(mut b.g)
+            a0 := time.mono_ns()
+            v_ref_f64(b, N)
+            t[2] += time.mono_ns() - a0
+        x2 := b.g[77]
+        for _r in 0..REPS
+            fill(mut o.g)
+            a0 := time.mono_ns()
+            v_one(o, u, N)
+            t[3] += time.mono_ns() - a0
+        x3 := o.g[77]
+        fill(mut b.g)
+        for _r in 0..REPS
+            a0 := time.mono_ns()
+            c = v_comp(b, N)
+            t[4] += time.mono_ns() - a0
+        x4 := c[77]
+        for _r in 0..REPS
+            a0 := time.mono_ns()
+            c = v_comp_noexp(b, N)
+            t[5] += time.mono_ns() - a0
+        x5 := c[77]
+        for _r in 0..REPS
+            fill(mut g)
+            a0 := time.mono_ns()
+            v_mut(mut g, u, N)
+            t[6] += time.mono_ns() - a0
+        x6 := g[77]
+        for _r in 0..REPS
+            fill(mut g)
+            a0 := time.mono_ns()
+            v_mut_noexp(mut g, u, N)
+            t[7] += time.mono_ns() - a0
+        report("v_ref", t[0], x0)
+        report("v_ref_noexp", t[1], x1)
+        report("v_ref_f64", t[2], x2)
+        report("v_one_noexp", t[3], x3)
+        report("v_comp", t[4], x4)
+        report("v_comp_noexp", t[5], x5)
+        report("v_mut", t[6], x6)
+        report("v_mut_noexp", t[7], g[77])

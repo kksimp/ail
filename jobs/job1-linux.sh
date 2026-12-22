@@ -1,0 +1,26 @@
+#!/bin/bash
+# Job 1 for ail-linux (kksimp/ail#2882 diagnosis, #2884 Linux half). From any directory: bash job1-linux.sh REPO OUTDIR
+# REPO is the ail checkout; refexp.ail must sit beside this script. Pushes nothing. About 40 minutes, most of it part B.
+set -u
+repo=$(cd "$1" && pwd); mkdir -p "$2"; out=$(cd "$2" && pwd); here=$(cd "$(dirname "$0")" && pwd)
+M=e2f012db6fb72efb8f328c5539a8079931e384f7     # main
+P=7197243d605f0e867e6f2f9661a362f6be57635d     # the pin of #2884
+cd "$repo" && git fetch -q origin
+for s in $M $P; do [ -d "$out/w-$s" ] || git worktree add -q --detach "$out/w-$s" $s || exit 1; done
+echo "== A: #2882 at $M"; cd "$out/w-$M"; git log -1 --format=%H; grep -m1 'model name' /proc/cpuinfo; ./ail help > /dev/null || exit 1
+mkdir -p "$out/p"; cp "$here/refexp.ail" "$out/p/refexp.ail"
+for off in none vmap refbce fwdhoist; do
+    echo "-- AIL_OPT_OFF=$off"
+    AIL_OPT_OFF=$off ./ail build --no-cache "$out/p/refexp.ail" -o "$out/refexp-$off" && "$out/refexp-$off" | tail -8
+done
+.native/ail mir "$out/p/refexp.ail" compiler/rt/native > "$out/refexp.mir" 2> "$out/refexp.mir.err"
+awk '/^fn /{p = ($2 ~ /^v_/)} p' "$out/refexp.mir" > "$out/refexp-v.mir"; wc -l "$out/refexp-v.mir"
+for f in v_ref_noexp v_ref v_comp_noexp; do echo "-- MIR $f"; awk -v f="$f" '/^fn /{split($2, a, /[(<]/); p = (a[1] == f)} p' "$out/refexp-v.mir" | head -220; done
+echo "== B: #2884 on Linux, 20 seed builds of compiler/main.ail at $P"; cd "$out/w-$P"
+./ail help > /dev/null; ls -l .native/seed*; ok=0; bad=0
+for i in $(seq 20); do
+    if .native/seed build "$PWD/compiler/main.ail" -o "$out/s.$i" 2> "$out/s.$i.err"; then ok=$((ok + 1)); sha256sum < "$out/s.$i" | cut -c1-16 >> "$out/shas"
+    else bad=$((bad + 1)); echo "run $i failed: $(head -c 400 "$out/s.$i.err")"; fi
+    rm -f "$out/s.$i"
+done
+echo "ok $ok, failed $bad; distinct outputs:"; sort "$out/shas" | uniq -c
