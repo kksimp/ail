@@ -64,7 +64,9 @@ and presents; `lines()` are the protocol lines the app returns from
 `std.app.21`. On macOS with a GPU the frame goes to the window in an IOSurface
 with no copy (`{"v":1,"t":"gpu","id":I,"surface":N}`, answered by `vsync` with
 `text` N); `renderer.shared(w, h)` and `render_shared(scene, w, h, target)` are
-that route. Otherwise, or with `AIL_3D_PRESENT=copy`, it goes through the shared
+that route. A surface the host cannot take is sent again; if it still
+cannot, the view copies its frames, sets `failed` and says so on stderr.
+Otherwise, or with `AIL_3D_PRESENT=copy`, it goes through the shared
 mapping of `std.gfx.8`, which lies under the canvas's ops. *(ADR 1692, ADR 0957)*
 
 **std.gfx3d.10** — On Linux and Windows the GPU renderer is a Vulkan graphics

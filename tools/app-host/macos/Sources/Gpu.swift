@@ -45,8 +45,9 @@ enum GpuSurfaces {
     private static var waiting: [String: UInt32] = [:]
     private static var link: CVDisplayLink?
 
-    /// The port the program sends its surfaces to (std.gfx3d.9). Main thread.
-    private static var inbox: mach_port_t = 0
+    /// The ports programs' views send their surfaces to (std.gfx3d.9), one for
+    /// each view. Main thread.
+    private static var inboxes: [mach_port_t] = []
 
     /// `{"t":"gpuport","id":I,"name":S}`: called on the reader thread. An
     /// IOSurface made by another process is reached through a Mach port it
@@ -66,7 +67,7 @@ enum GpuSurfaces {
                 trace("queue limit \(limit): \(mach_port_set_attributes(mach_task_self_, port, 1, &limit, 1))")
             }
             trace("receiving under \(name): \(result)")
-            if result == KERN_SUCCESS { inbox = port }
+            if result == KERN_SUCCESS { inboxes.append(port) }
             Outbox.shared.send("vsync", ["id": id, "dx": 0.0, "text": result == KERN_SUCCESS ? "port" : "nosurface"])
         }
     }
@@ -74,7 +75,10 @@ enum GpuSurfaces {
     /// Takes in every surface the program has sent. They are queued before the
     /// line that names them is written, so none has to be waited for.
     private static func receive() {
-        if inbox == 0 { return }
+        for inbox in inboxes { drain(inbox) }
+    }
+
+    private static func drain(_ inbox: mach_port_t) {
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: 128, alignment: 8)
         defer { buffer.deallocate() }
         while true {

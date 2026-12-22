@@ -85,8 +85,7 @@ pub fn Viewport.tick(mut self, ev app.Event) float?
         return none
     # The host could not open the GPU surface: copy the frames from now on.
     if ev.text == "nosurface"
-        self.targets = []
-        self.copies = true
+        self.copy_from_now("std.gfx3d.9: the app host did not receive the surfaces")
         self.waiting = false
         return 0.0
     # A redraw for another reason reports a frame already answered.
@@ -103,6 +102,26 @@ pub fn Viewport.tick(mut self, ev app.Event) float?
 ## turns that off, to compare the two.
 fn shares() bool
     (env.get("AIL_3D_PRESENT") else "") != "copy"
+
+## Sends `t` to the app host, trying three times, as its queue can be full for a
+## moment. "" when it went, else why not.
+fn offer(renderer render.Renderer, name str, t metal.Shared) str
+    mut why := ""
+    for _ in 0..3
+        why = ""
+        renderer.offer(name, t) else err
+            why = err.why
+        if why == ""
+            break
+    why
+
+## Gives up on the direct route. It says so on stderr, as a window that copies
+## looks the same as one that does not.
+fn Viewport.copy_from_now(mut self, why str)
+    self.failed = why
+    io.eprint("std.gfx3d.9: copying each frame from now on: {why}")
+    self.targets = []
+    self.copies = true
 
 ## Renders `scene` and presents it.
 pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
@@ -122,10 +141,9 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
             return
         if not self.offered
             for t in self.targets
-                renderer.offer(self.port, t) else err
-                    self.failed = err.why
-                    self.targets = []
-                    self.copies = true
+                why := offer(renderer, self.port, t)
+                if why != ""
+                    self.copy_from_now(why)
                     self.show(mut renderer, scene)
                     return
             self.offered = true
