@@ -2421,6 +2421,28 @@ overlap, so a 1-D convolution over time-major rows of `c` channels reads each ou
 of `mm32_panels`; `qs` outside 1 to `k`, or a last head `q[qb + (rep - 1) * qs + k - 1]` past the end of `q`, traps.
 With `qs == k` it is `mm32_panels`. *(ADR 1660)*
 
+**type.bytes.103** — *(experimental)* `out.mm32_conv(q, at, rep, step, k, w, wb, n)` on a `mut` `List[f32]` is
+`mm32_panels` (`type.bytes.100`) for heads that stay where they are in the `List[f32]` `q`: head `j` is the numbers
+`q[t + j * step..][..k]` for each start `t` of the `List[int]` `at`, one start after another, so a weight row has
+`at.len() * k` numbers (`w` and `wb` as there, any `n`). It pushes `rep * n` singles, head by head: the in-order chains of
+`type.bytes.100`, bit for bit. An image's 3x3 windows are three starts, one an image row, with `step` the channels and
+`k` three pixels; a dilated filter has one start a tap. A `step` below 0 or above 2^27, `at` empty or longer than 2^20, or a
+head outside `q` traps, and `k`, `n`, `rep` and the weights trap as in `mm32_panels`. *(ADR 1660)*
+
+```ail rules=type.bytes.103
+fn main()
+    q := [1.0.to_f32(), 2.0.to_f32(), 3.0.to_f32(), 10.0.to_f32(), 20.0.to_f32(), 30.0.to_f32()]
+    # One panel of one row: 1.0 for the number at the first start, 0.5 for the one at the second.
+    mut wb := List[u8]()
+    for v in [1.0, 0.5]
+        for l in 0..16
+            wb.push_f32_le(if l == 0 then v else 0.0)
+    mut out := List[f32]()
+    # Three heads one number apart, each a number of the first row and the one below it.
+    out.mm32_conv(q, [0, 3], 3, 1, 1, bytes.from_list(wb), 0, 1)
+    print(out)                           # [6.0, 12.0, 18.0]
+```
+
 ```ail rules=type.bytes.101
 fn main()
     mut w := List[u8]()
