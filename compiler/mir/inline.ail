@@ -19,18 +19,6 @@ pub fn inline_module(mut out Module)
     mut by_name := Map[str, int]()
     for k in 0..out.funcs.len()
         by_name[out.funcs[k].name] = k
-    # The small functions as they are before any pass edits them: the body a
-    # call gets is the original, whichever function was finished first.
-    mut leaves := Set[str]()
-    mut bodies := Map[str, Func]()
-    for f in out.funcs
-        if inlinable(f) and not opt_off("inline")
-            leaves.add(f.name)
-            bodies[f.name] = f
-    wide := wide_candidates(out, leaves)
-    for f in out.funcs
-        if wide.sizes.contains(f.name)
-            bodies[f.name] = f
     reserve := by_name.contains("rt.list_reserve")
         and by_name.contains("rt.list_rows_min")
         and by_name.contains("rt.list_new_for")
@@ -38,28 +26,7 @@ pub fn inline_module(mut out Module)
     perf := rk_target()
     fills := by_name.contains("rt.fill")
     bdots := by_name.contains("rt.bytes_dot")
-    build_phase("inline: closures and small calls ready")
-    if not opt_off("sroa")
-        for _ in 0..2
-            expand_allocating(mut out)
-    build_phase("inline: allocating calls")
-    for k in 0..out.funcs.len()
-        mut f := out.funcs[k]
-        budget := expand_wide(mut f, leaves, wide, bodies, mut out.sites)
-        unrolled := unroll_self(mut f, mut out.sites)
-        mut scalar := false
-        if not f.name.starts_with("rt.") and not opt_off("sroa")
-            # The join blocks of inlined calls first: a value that crosses a
-            # jump's argument counts as escaping.
-            merge_blocks_in(mut f)
-            scalar = sroa_in(mut f)
-        if budget < INLINE_BUDGET or unrolled or scalar
-            simplify_in(mut f)
-            fold_in(mut f)
-            simplify_in(mut f)
-        merge_blocks_in(mut f)
-        out.funcs[k] = f
-    build_phase("inline: wide calls")
+    wide_sizes := inline_calls(mut out)
     if not opt_off("sroa")
         late_inline(mut out)
     if not opt_off("stack") and not opt_off("sret")
@@ -140,7 +107,7 @@ pub fn inline_module(mut out Module)
     scope_free(mut out)
     alloc_fast(mut out)
     build_phase("allocations")
-    drop_unused(mut out, wide.sizes)
+    drop_unused(mut out, wide_sizes)
     build_phase("unused functions dropped")
     fuse_bounds(mut out)
     # Last, after every loop pass (mem.gc.2).
@@ -148,6 +115,46 @@ pub fn inline_module(mut out Module)
     gc_barriers(mut out)
     if (env.get("AIL_ESCAPE_REPORT") else "") != ""
         out.notes.extend(escape_report(out))
+
+## Inline the small functions and the wide candidates (inline_wide.ail) at their calls, with scalar replacement;
+## gives the wide candidates' sizes. The bodies it copies from are dead when it returns: they are a second copy of
+## a good part of the module, which the loop passes need not hold.
+fn inline_calls(mut out Module) Map[str, int]
+    # The small functions as they are before any pass edits them: the body a
+    # call gets is the original, whichever function was finished first.
+    mut leaves := Set[str]()
+    mut bodies := Map[str, Func]()
+    for f in out.funcs
+        if inlinable(f) and not opt_off("inline")
+            leaves.add(f.name)
+            bodies[f.name] = f
+    wide := wide_candidates(out, leaves)
+    for f in out.funcs
+        if wide.sizes.contains(f.name)
+            bodies[f.name] = f
+    build_phase("inline: closures and small calls ready")
+    if not opt_off("sroa")
+        for _ in 0..2
+            expand_allocating(mut out)
+    build_phase("inline: allocating calls")
+    for k in 0..out.funcs.len()
+        mut f := out.funcs[k]
+        budget := expand_wide(mut f, leaves, wide, bodies, mut out.sites)
+        unrolled := unroll_self(mut f, mut out.sites)
+        mut scalar := false
+        if not f.name.starts_with("rt.") and not opt_off("sroa")
+            # The join blocks of inlined calls first: a value that crosses a
+            # jump's argument counts as escaping.
+            merge_blocks_in(mut f)
+            scalar = sroa_in(mut f)
+        if budget < INLINE_BUDGET or unrolled or scalar
+            simplify_in(mut f)
+            fold_in(mut f)
+            simplify_in(mut f)
+        merge_blocks_in(mut f)
+        out.funcs[k] = f
+    build_phase("inline: wide calls")
+    wide.sizes
 
 fn forwarded(f Func) Func
     if opt_off("forward") then f else forward_loads(f)
