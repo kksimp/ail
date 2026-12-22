@@ -92,3 +92,13 @@ Rejected: a `vpsubb` of 8 after the nibbles: one more instruction where the look
 The x86-64 Q4_0 block-sum kernel (`rt.vec_q40`, `_dp`; the exact mode's three planes still use it) also fetches the
 weights 1 KiB ahead (`prefetcht1`; found by the I-quants lane): exact-mode Q4_0 decode 1.9-2.1 to 2.3 tokens/s at 1
 thread, 5.7-6.0 to 6.2-6.3 at 4. ARM64 has no such line yet: it is not measurable here (qemu), so the M2 decides.
+
+## Amendment 2026-12-22: `rows_iq4_xs_k` on AVX2 signs by a mask
+
+Decided by: AI (delegated, ADR 0076). The AVX2 kernels of `rows_iq4_xs_k` (`vec_rq8xka`, compiler/x64/kernels_rxsk.ail)
+put the activation's sign on the weight with `vpxor` by a mask instead of `vpsignb`. `w ^ -1` is `-w - 1`, so the sums
+miss `|x|` once for each negative `x`; that sum is made once a block with the scratch and added back by one `vpmaddwd` a
+block. Every sum is an exact integer, so the bits stay. The scratch goes from 32 to 68 bytes a lane and block.
+
+Why: on Zen 3 `vpsignb` can run on two ports and one of them is a multiplier's, `vpxor` on all four.
+On an Intel server core (AVX-VNNI off) old and new are level; the change stays only if a Zen 3 machine shows a gain.
