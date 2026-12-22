@@ -37,6 +37,7 @@ typedef V4<ushort> ushort4;
 typedef float4 packed_float4;
 typedef ushort4 packed_ushort4;
 [[maybe_unused]] static float4 operator-(float4 a, float4 b) { return float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w); }
+[[maybe_unused]] static uint4 operator&(uint4 a, uint4 b) { return uint4(a.x & b.x, a.y & b.y, a.z & b.z, a.w & b.w); }
 static uint4 operator<<(uint4 a, uint b) { return uint4(a.x << b, a.y << b, a.z << b, a.w << b); }
 struct ulong2 {
     unsigned long x, y;

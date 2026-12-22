@@ -25,7 +25,7 @@ done
 # the tensor-core form: an activation as two halves, or rounded to one
 for kind in "0 0" "0 1" "1 1"; do
     read -r bf16 gelu <<<"$kind"
-    for tile in "128 128 16 1" "64 128 16 1" "64 64 32 1" "128 64 16 0"; do
+    for tile in "64 64 32 1" "64 128 32 1" "64 128 32 0" "128 128 16 1" "64 64 16 0"; do
         read -r bm bn ck split <<<"$tile"
         g++ -O1 -g -std=c++20 -pthread -Wno-attributes -fno-strict-aliasing -fsanitize=address,undefined -DDN_BF16=$bf16 -DDN_GELU=$gelu \
             -DDN_COOP=1 -DDN_SPLIT=$split -DDN_BM=$bm -DDN_BN=$bn -DDC_CK=$ck -DDN_SG=1 -Itools/gpu -I"$out" -o "$out/dense" tools/gpu/test_dense.cpp

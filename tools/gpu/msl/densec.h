@@ -2,12 +2,14 @@
 // Vulkan only, never for Metal). dense.h includes it where DN_COOP is 1; bindings and epilogue are `dense_gemm`'s.
 // A threadgroup of 256 threads (8 SIMD groups) makes a tile of DN_BM tokens (a multiple of 32) by DN_BN rows (of 64), DC_CK columns
 // a step: SIMD group s sums tokens 16 (s / 4) + 32 i by rows 16 (s % 4) + 64 j, 16 x 16 each. Weights and activations go
-// through threadgroup memory as halves, sums are f32. With DN_SPLIT an activation is two halves, `half(x)` and what that leaves
-// of `x`, multiplied in turn: 22 of its 24 bits, f32's sums but for the last digit. The loads of a step are issued before the
+// through threadgroup memory as halves, sums are f32. With DN_SPLIT an activation is two halves, its first 11 bits and the rest
+// rounded, multiplied in turn: 22 of its 24 bits, f32's sums but for the last digit. The loads of a step are issued before the
 // products of the step before it, so they run beside them.
 #ifndef DC_CK
-#define DC_CK 16
+#define DC_CK 32
 #endif
+// rows of tiles made together: a group of tiles that run at the same time shares its weights and activations in the card's cache
+#define DC_PAN 8
 // numbers a row of a tile: the step's columns and 8 unused, so that rows start at multiples of 16 bytes in different banks
 #define DC_LD (DC_CK + 8)
 // accumulators a SIMD group along the tokens and the rows, and vectors of four numbers a thread loads a step
@@ -78,8 +80,13 @@ kernel void dense_coop(
     // a quarter of the threads' sums at a time on their way out: 16 tokens by 64 rows
     threadgroup float cs[1024];
     int nrt = (rows + DN_BN - 1) / DN_BN;
-    int r0 = (int(tg) % nrt) * DN_BN;
-    int t0 = (int(tg) / nrt) * DN_BM;
+    // DC_PAN rows of tiles at a time, all the tokens of those
+    int ntt = (ntok + DN_BM - 1) / DN_BM;
+    int pan = int(tg) / (DC_PAN * ntt);
+    int pw = min(nrt - pan * DC_PAN, DC_PAN);
+    int inp = int(tg) - pan * DC_PAN * ntt;
+    int r0 = (pan * DC_PAN + inp % pw) * DN_BN;
+    int t0 = (inp / pw) * DN_BM;
     bool whole = cols % 4 == 0 && wat % 4 == 0;
     int st = int(sg) / 4 * 16;
     int sr = int(sg) % 4 * 16;
@@ -107,10 +114,16 @@ kernel void dense_coop(
     for (int k0 = 0; k0 < cols; k0 += DC_CK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int q = 0; q < DC_NX; q++) {
-            half4 h = half4(u[q]);
+#if DN_SPLIT
+            // the high half by its bits: a driver may take `float(half(x))` for `x`, and the rest would be 0
+            float4 f = as_type<float4>(as_type<uint4>(u[q]) & uint4(0xFFFFE000u));
+#else
+            float4 f = u[q];
+#endif
+            half4 h = half4(f);
             DC_PUT4(xs, at + DC_LR * DC_LD * q, h);
 #if DN_SPLIT
-            half4 l = half4(u[q] - float4(h));
+            half4 l = half4(u[q] - f);
             DC_PUT4(xl, at + DC_LR * DC_LD * q, l);
 #endif
         }
