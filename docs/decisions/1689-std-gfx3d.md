@@ -6,7 +6,7 @@
 - **Topic:** 17 — Standard library; GUI; GPU
 - **Spec rules:** `std.gfx3d.1`-`std.gfx3d.9` ([std-gfx3d.md](../spec/std-gfx3d.md))
 - **Requested by:** the designer: "we need real 3d. no shortcuts with ail". The first user is Unseen, a strategy game with a 3D map.
-- **Related:** [ADR 0957](0957-gfx-shared-surface.md), [ADR 0958](0958-gpu-compute-first.md) (step 2), [ADR 1501](1501-gpu-msl-to-spirv.md)
+- **Related:** [ADR 0957](0957-shared-surface-transport.md), [ADR 0958](0958-gpu-compute-first.md) (step 2), [ADR 1501](1501-gpu-msl-to-spirv.md)
 
 ## Context
 
