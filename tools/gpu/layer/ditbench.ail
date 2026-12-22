@@ -1,0 +1,193 @@
+## Times one layer of a music diffusion transformer's Q8_0 products and attention (kksimp/ail#2901, #2902): 2048 wide,
+## ffn 6144, 375 tokens, 114 encoder tokens, 16 query heads over 8 key heads of 128. Made-up weights: only time counts.
+## Products: `gemm_k_pipeline` (`gemm_u4f`) and the MLX-shaped `gemm_x_pipeline` (`gemm_mx`) in each shape of `VARIANTS`,
+## each with its largest difference from the first's outputs relative to their largest magnitude. Attention: `dit.attn` with
+## and without the window of 128, and `attn_flash_mx` in each shape of `FLASH` with and without it. 24 layers' milliseconds
+## are printed beside one layer's; a step needs products of 390 ms or less and attention of 90 (12 windowed self, 12 plain
+## self and 24 cross). Run: `./ail run tools/gpu/layer/ditbench.ail [REPS]` on a Mac.
+use std.gpu
+use std.gpu.quant
+use std.gpu.dit
+use std.env
+use std.time
+
+VARIANTS := [
+    "32 64 32 q8",
+    "32 64 32 hmma q8",
+    "64 64 32 q8",
+    "64 64 32 hmma q8",
+    "64 64 64 q8",
+    "64 64 64 hmma q8",
+    "64 32 32 q8",
+    "32 128 32 wm1 q8",
+    "32 128 32 wm1 hmma sgl q8",
+    "64 64 32 xf q8",
+]
+
+FLASH := [
+    "32 1 4 nopf win",
+    "32 1 4 win",
+    "16 1 4 nopf win",
+    "16 1 8 kf qt win",
+    "16 1 8 win",
+    "32 2 4 win",
+]
+
+fn floats(dev gpu.Device, n int) gpu.Buffer ! gpu.GpuError
+    b := dev.buffer(4 * n)?
+    b.write_f32([((i * 7) % 23).to_float() / 23.0 - 0.5 for i in 0..n])
+    b
+
+## Q8_0 blocks (a half scale of 2^-10, then 32 bytes) of `rows` x `cols`.
+fn q8(rows int, cols int) bytes
+    mut xs := List[u8]()
+    mut s := 12345
+    for _b in 0..128
+        xs.extend([0x00.to_u8(), 0x14.to_u8()])
+        for _i in 0..32
+            s = (s * 1103515245 + 12345) % 2147483648
+            xs.push((s / 65536 % 255).to_u8())
+    mut b := bytes.from_list(xs)
+    n := rows * cols / 32 * 34
+    while b.len() < n
+        b = b.concat(b)
+    b[0..n]
+
+fn timed(dev gpu.Device, jobs List[gpu.Job], reps int) float ! gpu.GpuError
+    dev.run_all(jobs)?
+    t0 := time.mono_ns()
+    for _r in 0..reps
+        dev.run_all(jobs)?
+    (time.mono_ns() - t0).to_float() / 1000000.0 / reps.to_float()
+
+fn fbits(x float) int
+    mut l := List[u8]()
+    l.push_f32_le(x)
+    bytes.from_list(l).i32_le(0)
+
+fn main() ! gpu.GpuError
+    args := env.args()
+    reps := if args.len() > 0 then (args[0].to_int() else 10) else 10
+    dev := gpu.open()?
+    print("dit kernels bench: {dev.name()}")
+    if not dev.msl() or dev.spirv()
+        print("Metal only")
+        return
+    s := 375
+    # 1. Products: rows, cols, output row stride, output column
+    shapes := [
+        [2048, 2048, 4096, 0],
+        [1024, 2048, 4096, 2048],
+        [1024, 2048, 4096, 3072],
+        [2048, 2048, 2048, 0],
+        [2048, 2048, 2048, 0],
+        [2048, 2048, 2048, 0],
+        [6144, 2048, 12288, 0],
+        [6144, 2048, 12288, 6144],
+        [2048, 6144, 2048, 0],
+    ]
+    x := floats(dev, s * 6144)?
+    bias := dev.buffer(4 * 6144)?
+    mut ws := List[gpu.Buffer]()
+    mut macs := 0.0
+    for sh in shapes
+        ws.push(dev.upload(q8(sh[0], sh[1]))?)
+        macs += (sh[0] * sh[1] * s).to_float()
+    base := dev.buffer(4 * s * 12288)?
+    out := dev.buffer(4 * s * 12288)?
+    for bt in [32, 64]
+        for halfw in [false, true]
+            pipe := quant.gemm_k_pipeline(dev, 8, bt, halfw)?
+            jobs := [
+                quant.gemm_k_job(
+                    pipe,
+                    ws[i],
+                    x,
+                    bias,
+                    base,
+                    shapes[i][0],
+                    shapes[i][1],
+                    s,
+                    false,
+                    bt,
+                    shapes[i][2],
+                    shapes[i][3],
+                    [],
+                )
+                for i in 0..shapes.len()
+            ]
+            t := timed(dev, jobs, reps)?
+            print("gemm_u4f tile {bt} halfw {halfw}: {t:.2} ms ({2.0 * macs / t / 1000000000.0:.2} TFLOP/s); 24 layers {24.0 * t:.0} ms")
+    reference := base.read_f32(s * 2048)
+    mut top := 0.0
+    for v in reference
+        top = top.max(v.abs())
+    for name in VARIANTS
+        g := quant.gemm_x_parse(name)
+        pipe := quant.gemm_x_pipeline(dev, g)?
+        jobs := [
+            quant.gemm_x_job_q8(
+                pipe,
+                g,
+                ws[i],
+                x,
+                bias,
+                out,
+                shapes[i][0],
+                shapes[i][1],
+                s,
+                false,
+                shapes[i][2],
+                shapes[i][3],
+                [],
+            )
+            for i in 0..shapes.len()
+        ]
+        t := timed(dev, jobs, reps)?
+        got := out.read_f32(s * 2048)
+        mut off := 0.0
+        for i in 0..got.len()
+            off = off.max((got[i] - reference[i]).abs())
+        print("gemm_mx {g.name()}: {t:.2} ms ({2.0 * macs / t / 1000000000.0:.2} TFLOP/s); 24 layers {24.0 * t:.0} ms; off {off / top:.5}")
+
+    # 2. Attention: queries of 16 heads, keys and values of 8
+    dim := 2048
+    hd := 128
+    nh := 16
+    nkv := 8
+    rep := 2
+    kw := nkv * hd
+    scale := 1.0 / hd.to_float().sqrt()
+    k := dit.open(dev)?
+    q := floats(dev, s * nh * hd)?
+    kf := floats(dev, s * kw)?
+    vf := floats(dev, s * kw)?
+    att := dev.buffer(4 * s * nh * hd)?
+    for case in [[375, 128], [375, 0], [114, 0]]
+        nk := case[0]
+        win := case[1]
+        t := timed(
+            dev,
+            [k.attn(q, kf, vf, att, s, nk, nkv, rep, hd, scale, win, nh * hd, 0, kw, 0, kw, 0)],
+            reps,
+        )?
+        print("dit.attn {nk} keys, window {win}: {t:.2} ms")
+    zeros := dev.buffer(4 * dim)?
+    kh := dev.buffer(2 * s * kw)?
+    vh := dev.buffer(2 * s * kw)?
+    for name in FLASH
+        f := quant.flash_mx_of(name)
+        p := quant.attn_flash_mx_pipeline(dev, hd, f)?
+        mut ms := List[float]()
+        for case in [[375, 128], [375, 0], [114, 0]]
+            nk := case[0]
+            job := gpu.Job(
+                p: p,
+                bufs: [q, kh, vh, att, zeros],
+                consts: [nk - 1, s, nkv, rep, fbits(scale), nh * hd, 1, nk, case[1]],
+                n: quant.attn_flash_mx_tgs(f, s, nkv, rep, 1) * 32 * f.nsg,
+                tg: 32 * f.nsg,
+            )
+            ms.push(timed(dev, [job], reps)?)
+        step := 12.0 * ms[0] + 12.0 * ms[1] + 24.0 * ms[2]
+        print("attn_flash_mx {f.name(hd)}: window {ms[0]:.2} ms, plain {ms[1]:.2} ms, cross {ms[2]:.2} ms; a step {step:.0} ms")
