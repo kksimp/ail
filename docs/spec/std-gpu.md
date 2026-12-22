@@ -1089,7 +1089,8 @@ fn main() ! gpu.GpuError
 compiles a product over weights stored as f16, or bf16 with `bf16`. `p.job(w, x, bias, out, s)` is one job for `run_all`,
 sized by a `dense.Shape`: row `r` (of `rows`) of token `t` (of `ntok`) is the sum over the `cols` columns of
 `w[wat + r * cols + c] * x[t * cols + c]`, plus `bias[r]` where `biased` (the default), at `out[t * ostride + obase + r]`
-(`ostride` 0 means `rows`). `x`, `bias` and `out` are f32; `wat` counts 16-bit numbers from the start of `w`'s buffer and may be
+(`ostride` 0 means `rows`). With `add` the result, after any GELU, is added to the number `out` holds there, a residual;
+otherwise it is written over it. `x`, `bias` and `out` are f32; `wat` counts 16-bit numbers from the start of `w`'s buffer and may be
 any, so `w` can be a whole model file mapped by `dev.map_range(file, 0, file.len())`. `cols` may be any number. The weights
 widen to f32 exactly and every sum is f32: the error against the exact sum is at most 4e-6 of the sum of the terms'
 magnitudes in the tests' shapes, for f16 and for bf16. With `half` the activations and the bf16 weights are rounded to half precision as they are read
