@@ -1413,3 +1413,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1667](1667-signals-do-not-hold-a-select.md) | An open signal channel doesn't keep a select waiting once its other channels are closed, and a select sees every channel fed from outside (conc.select.1, conc.select.5) *(delegated)* | Accepted | 2026-12-21 |
 | [1672](1672-crypto-aead-key.md) | `crypto.aead_key(suite, key)`: an AES key expanded once for `aead_seal`, `aead_open` and `hp_mask` (std.crypto.15) *(delegated)* | Accepted | 2026-12-21 |
 | [1692](1692-std-gfx3d.md) | `std.gfx3d`: real 3D rendering: scenes as values, Metal pipeline and CPU rasteriser in AIL, a 3D view in a `std.app` window presented without copies (std.gfx3d.1-9) *(delegated)* | Accepted | 2026-12-22 |
+| [1666](1666-app-event-kinds-grow.md) | `app.EventKind` may gain variants: `_` never warns on it, a `match` without `_` does, with a fix (std.app.53, expr.match.3) *(delegated)* | Accepted | 2026-12-22 |
