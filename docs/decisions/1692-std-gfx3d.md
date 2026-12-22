@@ -18,7 +18,7 @@ AIL had GPU compute and 2D drawing, but no meshes, camera, depth buffer, lightin
 
 **Hardware pipelines, written in AIL.** The renderer is AIL over the platform's graphics API: Metal on macOS, Vulkan on Linux and Windows. The app host draws no 3D. A CPU rasteriser with the same rules runs where there is no supported GPU and is the reference for the GPU backends.
 
-**Frames go from the GPU to the window with no copy, on every system.** **So far only macOS does.** Windows and Linux render on the GPU and then copy each frame through the CPU into the shared mapping of ADR 0957; the direct window on both is the next change to this design, ahead of the features listed after it. The host is a separate process. On macOS the two share an IOSurface, which the host sets as a layer's contents under the canvas's ops. An IOSurface reaches the host as a Mach port, sent once over a name the host takes at the program's request. The program waits for the GPU, then names the surface by its number. Three surfaces are used in turn. The shared-memory route of ADR 0957 stays for hosts and renderers without this, and `AIL_3D_PRESENT=copy` selects it for comparison.
+**Frames go from the GPU to the window with no copy, on every system.** **So far macOS and Linux on X11 do.** Windows, and Linux under Wayland, render on the GPU and then copy each frame through the CPU into the shared mapping of ADR 0957; Windows is the next change. The host is a separate process. On macOS the two share an IOSurface, which the host sets as a layer's contents under the canvas's ops. On X11 the host instead makes a child window inside the canvas, which takes no input, and the program presents its own Vulkan swapchain to it; since that window covers the canvas, the host draws the canvas's ops into shared memory and the program blends them over each frame, so only the overlay crosses the CPU, and only when it changes. A dma-buf imported by the host was rejected: GTK 3 draws with cairo and would copy it back to the CPU. Wayland gives one process no way to draw into another's window. An IOSurface reaches the host as a Mach port, sent once over a name the host takes at the program's request. The program waits for the GPU, then names the surface by its number. Three surfaces are used in turn. The shared-memory route of ADR 0957 stays for hosts and renderers without this, and `AIL_3D_PRESENT=copy` selects it for comparison.
 
 **The 3D view is a `std.app` canvas.** Panels and controls are ordinary nodes, the canvas's ops are drawn over the picture, and its mouse, wheel and key events arrive as usual.
 
@@ -28,7 +28,7 @@ AIL had GPU compute and 2D drawing, but no meshes, camera, depth buffer, lightin
 
 1. Scene, meshes (with extruded outlines), camera, one light, picking, CPU rasteriser, Metal pipeline with depth and 4x MSAA, the window view with its overlay, the macOS host.
 2. Vulkan backend for Linux and Windows (software Vulkan for tests).
-3. The direct window in the Windows and Linux hosts: the next change.
+3. The direct window in the Linux (X11) and Windows hosts.
 4. Transparency (rings), particles and arcs, text labels placed from world positions.
 5. A soft shadow map, more lights, materials (roughness, metalness), textures.
 6. 3D inside `std.gfx` games; model loading; user shaders.
