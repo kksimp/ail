@@ -1,0 +1,72 @@
+## `rt.vec_att32s(blk)` (type.bytes.102): the softmax and the division of `attend_full_f32` on ARM64 with NEON, sixteen
+## queries side by side in four registers. The AIL body (compiler/rt/native/att32s.ail) is the definition, which this
+## equals bit for bit, as the x86-64 kernel does (compiler/x64/kernels_att32s.ail): each operation is one of the
+## definition's on four queries, `exp32` as in kernels_att32.ail on two registers at a time, never fused.
+## v0 to v7 and v16 to v27 only (v8 to v15 are callee-saved). x0 = blk; x1 the constants, x2 the sums, x12 the rows,
+## x13 the rows left; v20 to v23 each query's largest score, v24 to v27 the sums.
+use codegen
+
+pub fn is_att32s_kernel(name str) bool
+    name == "rt.vec_att32s"
+
+pub fn gen_att32s_kernel(mut a Asm)
+    a.ldr(12, 0, 0)
+    a.ldr(13, 0, 8)
+    a.ldr(2, 0, 16)
+    a.ldr(1, 0, 24)
+    a.ldr(14, 0, 32)
+    l_div := a.label()
+    a.cbnz(14, l_div)
+    # The scores times scale, stored; the largest of each query in v20 to v23.
+    kq(mut a, 19, 16)
+    for i in 0..4
+        kq(mut a, 20 + i, 13)
+    l_max := a.label()
+    a.bind(l_max)
+    a.ldp_q(0, 1, 12, 0)
+    a.ldp_q(2, 3, 12, 32)
+    for i in 0..4
+        fmul4(mut a, i, i, 19)
+        fmax4(mut a, 20 + i, 20 + i, i)
+    a.stp_q(0, 1, 12, 0)
+    a.stp_q(2, 3, 12, 32)
+    a.alu_ri("add", 12, 12, 64)
+    a.alu_ri("sub", 13, 13, 1)
+    a.cbnz(13, l_max)
+    # The weights exp32(s - m), stored; their sums in position order in v24 to v27.
+    a.ldr(12, 0, 0)
+    a.ldr(13, 0, 8)
+    for i in 0..4
+        a.vzero(24 + i)
+    l_exp := a.label()
+    a.bind(l_exp)
+    for h in 0..2
+        a.ldp_q(0, 1, 12, 32 * h)
+        for i in 0..2
+            fsub4(mut a, i, i, 20 + 2 * h + i)
+        exp32(mut a, [0, 1], [2, 3], [4, 5], [6, 7], [16, 17], 18)
+        a.stp_q(0, 1, 12, 32 * h)
+        for i in 0..2
+            fadd4(mut a, 24 + 2 * h + i, 24 + 2 * h + i, i)
+    a.alu_ri("add", 12, 12, 64)
+    a.alu_ri("sub", 13, 13, 1)
+    a.cbnz(13, l_exp)
+    a.stp_q(24, 25, 2, 0)
+    a.stp_q(26, 27, 2, 32)
+    a.ret()
+    # Step 1: each row divided by the sums.
+    a.bind(l_div)
+    a.ldp_q(24, 25, 2, 0)
+    a.ldp_q(26, 27, 2, 32)
+    l_row := a.label()
+    a.bind(l_row)
+    a.ldp_q(0, 1, 12, 0)
+    a.ldp_q(2, 3, 12, 32)
+    for i in 0..4
+        a.vop4("fdiv", i, i, 24 + i)
+    a.stp_q(0, 1, 12, 0)
+    a.stp_q(2, 3, 12, 32)
+    a.alu_ri("add", 12, 12, 64)
+    a.alu_ri("sub", 13, 13, 1)
+    a.cbnz(13, l_row)
+    a.ret()

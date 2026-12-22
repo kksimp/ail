@@ -1,0 +1,919 @@
+## std.gfx3d.vulkan (spec std.gfx3d.10; ADR 1692): a `Scene` drawn by a Vulkan
+## graphics pipeline on Linux and Windows, with a depth buffer and 4 samples a
+## pixel. Like std.gpu it calls the Vulkan loader with every structure built by
+## hand in std.mem words. The frame is drawn off screen and copied to host
+## memory, so the same code serves a window and a test.
+
+use std.gfx3d
+use std.gfx3d.spirv
+use std.mem
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateInstance(info int, alloc int, out int) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkEnumeratePhysicalDevices(
+    inst int,
+    count int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceProperties(pd int, out int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceQueueFamilyProperties(
+    pd int,
+    count int,
+    out int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceMemoryProperties(pd int, out int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateDevice(pd int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetDeviceQueue(dev int, family int, index int, out int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateCommandPool(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateCommandBuffers(dev int, info int, out int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateBuffer(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyBuffer(dev int, buf int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetBufferMemoryRequirements(dev int, buf int, out int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateMemory(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkFreeMemory(dev int, mem int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkBindBufferMemory(
+    dev int,
+    buf int,
+    mem int,
+    offset int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkMapMemory(
+    dev int,
+    mem int,
+    offset int,
+    size int,
+    flags int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateImage(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyImage(dev int, image int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetImageMemoryRequirements(dev int, image int, out int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkBindImageMemory(
+    dev int,
+    image int,
+    mem int,
+    offset int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateImageView(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyImageView(dev int, view int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateRenderPass(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateFramebuffer(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyFramebuffer(dev int, fb int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateShaderModule(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreatePipelineLayout(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateGraphicsPipelines(
+    dev int,
+    cache int,
+    count int,
+    infos int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkBeginCommandBuffer(cb int, info int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkEndCommandBuffer(cb int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBeginRenderPass(cb int, info int, contents int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdEndRenderPass(cb int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBindPipeline(cb int, point int, pipe int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdSetViewport(
+    cb int,
+    first int,
+    count int,
+    viewports int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdSetScissor(
+    cb int,
+    first int,
+    count int,
+    scissors int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBindVertexBuffers(
+    cb int,
+    first int,
+    count int,
+    buffers int,
+    offsets int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBindIndexBuffer(
+    cb int,
+    buf int,
+    offset int,
+    kind int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdPushConstants(
+    cb int,
+    layout int,
+    stages int,
+    offset int,
+    size int,
+    values int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdDrawIndexed(
+    cb int,
+    indices int,
+    instances int,
+    first int,
+    vertex_offset int,
+    first_instance int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdCopyImageToBuffer(
+    cb int,
+    image int,
+    layout int,
+    buf int,
+    count int,
+    regions int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdPipelineBarrier(
+    cb int,
+    src int,
+    dst int,
+    dep int,
+    nmem int,
+    mems int,
+    nbuf int,
+    bufs int,
+    nimg int,
+    imgs int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueSubmit(
+    queue int,
+    count int,
+    infos int,
+    fence int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueWaitIdle(queue int) i32
+
+## Why the GPU could not draw.
+pub error struct VulkanError "{self.why}"
+    pub why str
+
+## A buffer and the memory bound to it; `map` is its address in the program.
+struct Block
+    buffer int
+    memory int
+    map int
+
+## A mesh in buffers the GPU reads.
+struct Loaded
+    positions int
+    normals int
+    indices int
+    count int
+
+## The images of one frame size.
+struct Target
+    images List[int]
+    views List[int]
+    memories List[int]
+    framebuffer int
+    readback Block
+    w int
+    h int
+
+## The device and what does not depend on the frame size.
+pub struct Vulkan
+    device int
+    queue int
+    physical int
+    name str
+    cpu bool
+    command int
+    render_pass int
+    layout int
+    pipeline int
+    target Target?
+    loaded List[Loaded]
+
+# ---- Records: zeroed memory for the structures the loader reads ----
+
+fn address(p *u8) int
+    unsafe
+        cell := mem.alloc(1, mem.null())
+        cell.write(p)
+        a := mem.cast(cell, 0).read()
+        mem.free(cell)
+        a
+
+fn ptr_at(a int) *u8
+    unsafe
+        cell := mem.alloc(1, 0)
+        cell.write(a)
+        p := mem.cast(cell, mem.null()).read()
+        mem.free(cell)
+        p
+
+## The address of `n` zeroed bytes. Records live as long as the program except
+## those `release` is given.
+fn rec(n int) int
+    unsafe
+        words := mem.alloc((n + 7) / 8, 0)
+        address(mem.cast(words, 0.to_u8()))
+
+fn release(a int)
+    unsafe
+        mem.free(ptr_at(a))
+
+fn u32_at(a int, off int, v int)
+    unsafe
+        mem.cast(ptr_at(a + off), 0.to_u32()).write(v.to_u32())
+
+fn i64_at(a int, off int, v int)
+    unsafe
+        mem.cast(ptr_at(a + off), 0).write(v)
+
+## The 32 bits of `v` as a 32-bit float.
+fn float_bits(v float) int
+    mut packed := List[u8]()
+    packed.push_f32_le(v)
+    bytes.from_list(packed).i32_le(0) & 4294967295
+
+fn f32_at(a int, off int, v float)
+    u32_at(a, off, float_bits(v))
+
+fn read_u32(a int, off int) int
+    unsafe
+        mem.cast(ptr_at(a + off), 0.to_u32()).read().to_int()
+
+fn read_i64(a int, off int) int
+    unsafe
+        mem.cast(ptr_at(a + off), 0).read()
+
+## A record that starts with the structure type `kind`.
+fn info(kind int, n int) int
+    a := rec(n)
+    u32_at(a, 0, kind)
+    a
+
+fn check(code i32, what str) ! VulkanError
+    if code.to_int() != 0
+        return VulkanError(why: "std.gfx3d.10: {what} failed (VkResult {code.to_int()})")
+
+fn loader_present() bool
+    if (env.get("OS") else "") == "Windows_NT"
+        root := env.get("SystemRoot") else "C:\\Windows"
+        return fs.exists("{root}\\System32\\vulkan-1.dll")
+    dirs := [
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+        "/lib/x86_64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+        "/lib64",
+        "/usr/local/lib",
+    ]
+    for d in dirs
+        if fs.exists("{d}/libvulkan.so.1")
+            return true
+    false
+
+## The queue family of `physical` that can draw, or -1.
+fn graphics_family(physical int) int
+    count := rec(8)
+    u32_at(count, 0, 32)
+    families := rec(32 * 24)
+    unsafe
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, count, families)
+    mut found := -1
+    for i in 0..read_u32(count, 0)
+        # VK_QUEUE_GRAPHICS_BIT is 1.
+        if found < 0 and (read_u32(families, i * 24) & 1) != 0
+            found = i
+    release(count)
+    release(families)
+    found
+
+fn text_at(a int, max int) str
+    mut out := List[u8]()
+    unsafe
+        p := ptr_at(a)
+        for i in 0..max
+            c := p.offset(i).read()
+            if c == 0.to_u8()
+                break
+            out.push(c)
+    bytes.from_list(out).text()
+
+## A handle the loader writes: `make` has been given `cell`.
+fn take(cell int) int
+    v := read_i64(cell, 0)
+    release(cell)
+    v
+
+fn memory_type(physical int, allowed int, want int) int ! VulkanError
+    props := rec(528)
+    unsafe
+        vkGetPhysicalDeviceMemoryProperties(physical, props)
+    for i in 0..read_u32(props, 0)
+        if (allowed & (1 << i)) != 0 and (read_u32(props, 4 + i * 8) & want) == want
+            release(props)
+            return i
+    release(props)
+    return VulkanError(why: "std.gfx3d.10: the device has no memory of the kind needed")
+
+fn allocate(device int, physical int, requirements int, want int) int ! VulkanError
+    kind := memory_type(physical, read_u32(requirements, 16), want)?
+    # VkMemoryAllocateInfo.
+    a := info(5, 32)
+    i64_at(a, 16, read_i64(requirements, 0))
+    u32_at(a, 24, kind)
+    cell := rec(8)
+    unsafe
+        check(vkAllocateMemory(device, a, 0, cell), "vkAllocateMemory")?
+    release(a)
+    take(cell)
+
+## A host-visible, coherent buffer of `size` bytes for `usage`, mapped.
+fn block(device int, physical int, size int, usage int) Block ! VulkanError
+    # VkBufferCreateInfo.
+    a := info(12, 56)
+    i64_at(a, 24, size)
+    u32_at(a, 32, usage)
+    cell := rec(8)
+    unsafe
+        check(vkCreateBuffer(device, a, 0, cell), "vkCreateBuffer")?
+    release(a)
+    buffer := take(cell)
+    requirements := rec(24)
+    unsafe
+        vkGetBufferMemoryRequirements(device, buffer, requirements)
+    # HOST_VISIBLE | HOST_COHERENT.
+    memory := allocate(device, physical, requirements, 6)?
+    release(requirements)
+    mapped := rec(8)
+    unsafe
+        check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory")?
+        check(vkMapMemory(device, memory, 0, size, 0, mapped), "vkMapMemory")?
+    Block(buffer: buffer, memory: memory, map: take(mapped))
+
+fn shader(device int, words List[int]) int ! VulkanError
+    code := rec(words.len() * 4)
+    for i in 0..words.len()
+        u32_at(code, i * 4, words[i])
+    # VkShaderModuleCreateInfo.
+    a := info(16, 40)
+    i64_at(a, 24, words.len() * 4)
+    i64_at(a, 32, code)
+    cell := rec(8)
+    unsafe
+        check(vkCreateShaderModule(device, a, 0, cell), "vkCreateShaderModule")?
+    release(a)
+    release(code)
+    take(cell)
+
+## One attachment of the render pass: format, samples, load, store, final layout.
+fn attachment(a int, at int, format int, samples int, load int, store int, after int)
+    o := at * 36
+    u32_at(a, o + 4, format)
+    u32_at(a, o + 8, samples)
+    u32_at(a, o + 12, load)
+    u32_at(a, o + 16, store)
+    # The stencil is not used: DONT_CARE is 2 to load and 1 to store.
+    u32_at(a, o + 20, 2)
+    u32_at(a, o + 24, 1)
+    u32_at(a, o + 32, after)
+
+## A color image of 4 samples (0), the one-sample image it resolves to (1) and a
+## 4-sample depth image (2).
+fn make_render_pass(device int) int ! VulkanError
+    attachments := rec(3 * 36)
+    # RGBA8 is 37, D32 float 126. Layouts: color 2, depth 3, transfer source 6.
+    attachment(attachments, 0, 37, 4, 1, 1, 2)
+    attachment(attachments, 1, 37, 1, 2, 0, 6)
+    attachment(attachments, 2, 126, 4, 1, 1, 3)
+    color_ref := rec(8)
+    u32_at(color_ref, 4, 2)
+    resolve_ref := rec(8)
+    u32_at(resolve_ref, 0, 1)
+    u32_at(resolve_ref, 4, 2)
+    depth_ref := rec(8)
+    u32_at(depth_ref, 0, 2)
+    u32_at(depth_ref, 4, 3)
+    subpass := rec(72)
+    u32_at(subpass, 24, 1)
+    i64_at(subpass, 32, color_ref)
+    i64_at(subpass, 40, resolve_ref)
+    i64_at(subpass, 48, depth_ref)
+    # Before: the writes of an earlier frame are done. After: the copy waits
+    # for the resolve. Stages: color output 0x400, early and late depth 0x300,
+    # transfer 0x1000. Access: color write 0x100, depth write 0x400, transfer read 0x800.
+    deps := rec(2 * 28)
+    u32_at(deps, 0, 0xFFFFFFFF)
+    u32_at(deps, 8, 0x1700)
+    u32_at(deps, 12, 0x700)
+    u32_at(deps, 16, 0x500)
+    u32_at(deps, 20, 0x500)
+    u32_at(deps, 32, 0xFFFFFFFF)
+    u32_at(deps, 36, 0x400)
+    u32_at(deps, 40, 0x1000)
+    u32_at(deps, 44, 0x100)
+    u32_at(deps, 48, 0x800)
+    a := info(38, 64)
+    u32_at(a, 20, 3)
+    i64_at(a, 24, attachments)
+    u32_at(a, 32, 1)
+    i64_at(a, 40, subpass)
+    u32_at(a, 48, 2)
+    i64_at(a, 56, deps)
+    cell := rec(8)
+    unsafe
+        check(vkCreateRenderPass(device, a, 0, cell), "vkCreateRenderPass")?
+    take(cell)
+
+fn make_layout(device int) int ! VulkanError
+    # 128 bytes of push constants for both stages (vertex 1, fragment 0x10).
+    push_range := rec(12)
+    u32_at(push_range, 0, 0x11)
+    u32_at(push_range, 8, 128)
+    a := info(30, 48)
+    u32_at(a, 32, 1)
+    i64_at(a, 40, push_range)
+    cell := rec(8)
+    unsafe
+        check(vkCreatePipelineLayout(device, a, 0, cell), "vkCreatePipelineLayout")?
+    take(cell)
+
+fn make_pipeline(device int, layout int, render_pass int) int ! VulkanError
+    vs := shader(device, spirv.vertex_words())?
+    fs_module := shader(device, spirv.fragment_words())?
+    mut name := 0
+    unsafe
+        name = address(mem.cstr("main"))
+    stages := rec(2 * 48)
+    for i, code in [vs, fs_module].enumerate()
+        o := i * 48
+        u32_at(stages, o, 18)
+        u32_at(stages, o + 20, if i == 0 then 1 else 0x10)
+        i64_at(stages, o + 24, code)
+        i64_at(stages, o + 32, name)
+    # Two bindings of three floats: positions and normals (format 106).
+    bindings := rec(2 * 12)
+    u32_at(bindings, 4, 12)
+    u32_at(bindings, 12, 1)
+    u32_at(bindings, 16, 12)
+    attributes := rec(2 * 16)
+    u32_at(attributes, 8, 106)
+    u32_at(attributes, 16, 1)
+    u32_at(attributes, 20, 1)
+    u32_at(attributes, 24, 106)
+    vertex_input := info(19, 48)
+    u32_at(vertex_input, 20, 2)
+    i64_at(vertex_input, 24, bindings)
+    u32_at(vertex_input, 32, 2)
+    i64_at(vertex_input, 40, attributes)
+    assembly := info(20, 32)
+    # TRIANGLE_LIST is 3.
+    u32_at(assembly, 20, 3)
+    viewport := info(22, 48)
+    u32_at(viewport, 20, 1)
+    u32_at(viewport, 32, 1)
+    raster := info(23, 64)
+    f32_at(raster, 56, 1.0)
+    samples := info(24, 48)
+    u32_at(samples, 20, 4)
+    depth := info(25, 104)
+    u32_at(depth, 20, 1)
+    u32_at(depth, 24, 1)
+    # VK_COMPARE_OP_LESS is 1.
+    u32_at(depth, 28, 1)
+    blend_attachment := rec(32)
+    u32_at(blend_attachment, 28, 15)
+    blend := info(26, 56)
+    u32_at(blend, 28, 1)
+    i64_at(blend, 32, blend_attachment)
+    # Viewport 0 and scissor 1 are set per frame.
+    states := rec(8)
+    u32_at(states, 4, 1)
+    changing := info(27, 32)
+    u32_at(changing, 20, 2)
+    i64_at(changing, 24, states)
+    a := info(28, 144)
+    u32_at(a, 20, 2)
+    i64_at(a, 24, stages)
+    i64_at(a, 32, vertex_input)
+    i64_at(a, 40, assembly)
+    i64_at(a, 56, viewport)
+    i64_at(a, 64, raster)
+    i64_at(a, 72, samples)
+    i64_at(a, 80, depth)
+    i64_at(a, 88, blend)
+    i64_at(a, 96, changing)
+    i64_at(a, 104, layout)
+    i64_at(a, 112, render_pass)
+    u32_at(a, 136, 0xFFFFFFFF)
+    cell := rec(8)
+    unsafe
+        check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+    take(cell)
+
+## Opens the best Vulkan device that can draw: discrete over integrated over
+## virtual over other over a CPU one.
+pub fn open() Vulkan ! VulkanError
+    if not loader_present()
+        return VulkanError(why: "std.gfx3d.10: no Vulkan loader (libvulkan.so.1, vulkan-1.dll)")
+    # VkApplicationInfo asks for Vulkan 1.1.
+    app := info(0, 48)
+    u32_at(app, 44, 0x00401000)
+    create := info(1, 64)
+    i64_at(create, 24, app)
+    cell := rec(8)
+    unsafe
+        check(vkCreateInstance(create, 0, cell), "vkCreateInstance")?
+    instance := take(cell)
+    count := rec(8)
+    u32_at(count, 0, 8)
+    devices := rec(8 * 8)
+    unsafe
+        listed := vkEnumeratePhysicalDevices(instance, count, devices).to_int()
+        # 5 is VK_INCOMPLETE: there were more than eight.
+        if listed != 0 and listed != 5
+            return VulkanError(why: "std.gfx3d.10: cannot list the devices")
+    scores := [1, 3, 4, 2, 0]
+    mut physical := 0
+    mut family := 0
+    mut best := -1
+    mut name := ""
+    mut kind := 0
+    for i in 0..read_u32(count, 0)
+        candidate := read_i64(devices, i * 8)
+        queue_family := graphics_family(candidate)
+        props := rec(1040)
+        unsafe
+            vkGetPhysicalDeviceProperties(candidate, props)
+        device_kind := read_u32(props, 16)
+        score := if device_kind <= 4 then scores[device_kind] else 0
+        if queue_family >= 0 and score > best
+            physical = candidate
+            family = queue_family
+            best = score
+            kind = device_kind
+            name = text_at(props + 20, 256)
+        release(props)
+    if physical == 0
+        return VulkanError(why: "std.gfx3d.10: no Vulkan device that can draw")
+    priority := rec(8)
+    f32_at(priority, 0, 1.0)
+    queue_info := info(2, 40)
+    u32_at(queue_info, 20, family)
+    u32_at(queue_info, 24, 1)
+    i64_at(queue_info, 32, priority)
+    device_info := info(3, 72)
+    u32_at(device_info, 20, 1)
+    i64_at(device_info, 24, queue_info)
+    device_cell := rec(8)
+    unsafe
+        check(vkCreateDevice(physical, device_info, 0, device_cell), "vkCreateDevice")?
+    device := take(device_cell)
+    queue_cell := rec(8)
+    unsafe
+        vkGetDeviceQueue(device, family, 0, queue_cell)
+    queue := take(queue_cell)
+    # A pool whose buffers are reset one at a time (flag 2), and one buffer.
+    pool_info := info(39, 24)
+    u32_at(pool_info, 16, 2)
+    u32_at(pool_info, 20, family)
+    pool_cell := rec(8)
+    unsafe
+        check(vkCreateCommandPool(device, pool_info, 0, pool_cell), "vkCreateCommandPool")?
+    command_info := info(40, 32)
+    i64_at(command_info, 16, take(pool_cell))
+    u32_at(command_info, 28, 1)
+    command_cell := rec(8)
+    unsafe
+        check(
+            vkAllocateCommandBuffers(device, command_info, command_cell),
+            "vkAllocateCommandBuffers",
+        )?
+    command := take(command_cell)
+    render_pass := make_render_pass(device)?
+    layout := make_layout(device)?
+    pipeline := make_pipeline(device, layout, render_pass)?
+    Vulkan(
+        device: device,
+        queue: queue,
+        physical: physical,
+        name: name,
+        cpu: kind == 4,
+        command: command,
+        render_pass: render_pass,
+        layout: layout,
+        pipeline: pipeline,
+        target: none,
+        loaded: [],
+    )
+
+## An image, its memory and its view. `aspect` is 1 for color, 2 for depth.
+fn Vulkan.image(
+    self,
+    w int,
+    h int,
+    format int,
+    samples int,
+    usage int,
+    aspect int,
+)(int, int, int) ! VulkanError
+    a := info(14, 88)
+    u32_at(a, 20, 1)
+    u32_at(a, 24, format)
+    u32_at(a, 28, w)
+    u32_at(a, 32, h)
+    u32_at(a, 36, 1)
+    u32_at(a, 40, 1)
+    u32_at(a, 44, 1)
+    u32_at(a, 48, samples)
+    u32_at(a, 56, usage)
+    cell := rec(8)
+    unsafe
+        check(vkCreateImage(self.device, a, 0, cell), "vkCreateImage")?
+    release(a)
+    handle := take(cell)
+    requirements := rec(24)
+    unsafe
+        vkGetImageMemoryRequirements(self.device, handle, requirements)
+    # DEVICE_LOCAL is 1.
+    memory := allocate(self.device, self.physical, requirements, 1)?
+    release(requirements)
+    unsafe
+        check(vkBindImageMemory(self.device, handle, memory, 0), "vkBindImageMemory")?
+    view_info := info(15, 80)
+    i64_at(view_info, 24, handle)
+    u32_at(view_info, 32, 1)
+    u32_at(view_info, 36, format)
+    u32_at(view_info, 56, aspect)
+    u32_at(view_info, 64, 1)
+    u32_at(view_info, 72, 1)
+    view_cell := rec(8)
+    unsafe
+        check(vkCreateImageView(self.device, view_info, 0, view_cell), "vkCreateImageView")?
+    release(view_info)
+    (handle, memory, take(view_cell))
+
+fn Vulkan.drop_target(mut self)
+    t := self.target else return
+    unsafe
+        vkDestroyFramebuffer(self.device, t.framebuffer, 0)
+        for v in t.views
+            vkDestroyImageView(self.device, v, 0)
+        for i in t.images
+            vkDestroyImage(self.device, i, 0)
+        for m in t.memories
+            vkFreeMemory(self.device, m, 0)
+        vkDestroyBuffer(self.device, t.readback.buffer, 0)
+        vkFreeMemory(self.device, t.readback.memory, 0)
+    self.target = none
+
+## The target of a `w` by `h` frame, made anew when the size changes.
+fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
+    if t := self.target
+        if t.w == w and t.h == h
+            return t
+    self.drop_target()
+    # Usage: transfer source 1, color attachment 0x10, depth attachment 0x20.
+    c, cm, cv := self.image(w, h, 37, 4, 0x10, 1)?
+    r, rm, rv := self.image(w, h, 37, 1, 0x11, 1)?
+    d, dm, dv := self.image(w, h, 126, 4, 0x20, 2)?
+    views := rec(24)
+    i64_at(views, 0, cv)
+    i64_at(views, 8, rv)
+    i64_at(views, 16, dv)
+    a := info(37, 64)
+    i64_at(a, 24, self.render_pass)
+    u32_at(a, 32, 3)
+    i64_at(a, 40, views)
+    u32_at(a, 48, w)
+    u32_at(a, 52, h)
+    u32_at(a, 56, 1)
+    cell := rec(8)
+    unsafe
+        check(vkCreateFramebuffer(self.device, a, 0, cell), "vkCreateFramebuffer")?
+    release(a)
+    release(views)
+    # TRANSFER_DST is 2.
+    readback := block(self.device, self.physical, w * h * 4, 2)?
+    t := Target(
+        images: [c, r, d],
+        views: [cv, rv, dv],
+        memories: [cm, rm, dm],
+        framebuffer: take(cell),
+        readback: readback,
+        w: w,
+        h: h,
+    )
+    self.target = t
+    t
+
+fn Vulkan.float_block(self, values List[float]) Block ! VulkanError
+    # VERTEX_BUFFER is 0x80.
+    made := block(self.device, self.physical, values.len().max(1) * 4, 0x80)?
+    for i in 0..values.len()
+        f32_at(made.map, i * 4, values[i])
+    made
+
+## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
+fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
+    while self.loaded.len() < meshes.len()
+        mesh := meshes[self.loaded.len()]
+        # Indices past the vertices would read outside the buffer on the GPU.
+        limit := mesh.vertex_count()
+        inside := (mesh.indices.min() else 0) >= 0 and (mesh.indices.max() else 0) < limit
+        ok := mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
+        positions := self.float_block(mesh.positions)?
+        normals := self.float_block(mesh.normals)?
+        # INDEX_BUFFER is 0x40.
+        indices := block(self.device, self.physical, mesh.indices.len().max(1) * 4, 0x40)?
+        for i in 0..mesh.indices.len()
+            u32_at(indices.map, i * 4, mesh.indices[i])
+        self.loaded.push(Loaded(
+            positions: positions.buffer,
+            normals: normals.buffer,
+            indices: indices.buffer,
+            count: if ok then mesh.indices.len() else 0,
+        ))
+
+## The 128 bytes of push constants of `item` (see std.gfx3d.spirv). Vulkan's
+## clip space has y down, so the second row is negated.
+fn push_values(a int, scene gfx3d.Scene, item gfx3d.Instance)
+    mvp := scene.camera.view_proj.mul(item.model())
+    for i in 0..16
+        f32_at(a, i * 4, if i % 4 == 1 then 0.0 - mvp.m[i] else mvp.m[i])
+    nm := item.normal_matrix()
+    dir := scene.light.dir.times(scene.light.diffuse)
+    toward := [dir.x, dir.y, dir.z]
+    for col in 0..3
+        for row in 0..3
+            f32_at(a, 64 + col * 16 + row * 4, nm.m[col * 4 + row])
+        f32_at(a, 64 + col * 16 + 12, toward[col])
+    f32_at(a, 112, (item.color / 65536 % 256).to_float() / 255.0)
+    f32_at(a, 116, (item.color / 256 % 256).to_float() / 255.0)
+    f32_at(a, 120, (item.color % 256).to_float() / 255.0)
+    f32_at(a, 124, scene.light.ambient + item.glow)
+
+## Writes `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
+pub fn Vulkan.draw(
+    mut self,
+    meshes List[gfx3d.Mesh],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    dst *u8,
+) ! VulkanError
+    # Not a `requires`: the native backend can't report one on a function taking a pointer.
+    if w <= 0 or h <= 0
+        return VulkanError(why: "a picture needs a positive size")
+    target := self.sized(w, h)?
+    self.load(meshes)?
+    # Clear values: the color, then (for the resolve image, unused) nothing, then depth 1.
+    clears := rec(3 * 16)
+    back := scene.background
+    f32_at(clears, 0, (back / 65536 % 256).to_float() / 255.0)
+    f32_at(clears, 4, (back / 256 % 256).to_float() / 255.0)
+    f32_at(clears, 8, (back % 256).to_float() / 255.0)
+    f32_at(clears, 12, 1.0)
+    f32_at(clears, 32, 1.0)
+    pass_info := info(43, 64)
+    i64_at(pass_info, 16, self.render_pass)
+    i64_at(pass_info, 24, target.framebuffer)
+    u32_at(pass_info, 40, w)
+    u32_at(pass_info, 44, h)
+    u32_at(pass_info, 48, 3)
+    i64_at(pass_info, 56, clears)
+    begin := info(42, 32)
+    # ONE_TIME_SUBMIT is 1.
+    u32_at(begin, 16, 1)
+    viewport := rec(24)
+    f32_at(viewport, 8, w.to_float())
+    f32_at(viewport, 12, h.to_float())
+    f32_at(viewport, 20, 1.0)
+    scissor := rec(16)
+    u32_at(scissor, 8, w)
+    u32_at(scissor, 12, h)
+    buffers := rec(16)
+    offsets := rec(16)
+    push := rec(128)
+    region := rec(56)
+    u32_at(region, 16, 1)
+    u32_at(region, 28, 1)
+    u32_at(region, 44, w)
+    u32_at(region, 48, h)
+    u32_at(region, 52, 1)
+    # Memory barrier: the copy's writes (0x1000) are visible to the host (0x2000).
+    barrier := info(46, 24)
+    u32_at(barrier, 16, 0x1000)
+    u32_at(barrier, 20, 0x2000)
+    cb := self.command
+    unsafe
+        check(vkBeginCommandBuffer(cb, begin), "vkBeginCommandBuffer")?
+        vkCmdBeginRenderPass(cb, pass_info, 0)
+        vkCmdBindPipeline(cb, 0, self.pipeline)
+        vkCmdSetViewport(cb, 0, 1, viewport)
+        vkCmdSetScissor(cb, 0, 1, scissor)
+        for item in scene.items
+            if item.mesh < 0 or item.mesh >= self.loaded.len()
+                continue
+            mesh := self.loaded[item.mesh]
+            if mesh.count == 0
+                continue
+            i64_at(buffers, 0, mesh.positions)
+            i64_at(buffers, 8, mesh.normals)
+            vkCmdBindVertexBuffers(cb, 0, 2, buffers, offsets)
+            # VK_INDEX_TYPE_UINT32 is 1.
+            vkCmdBindIndexBuffer(cb, mesh.indices, 0, 1)
+            push_values(push, scene, item)
+            vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
+            vkCmdDrawIndexed(cb, mesh.count, 1, 0, 0, 0)
+        vkCmdEndRenderPass(cb)
+        vkCmdCopyImageToBuffer(cb, target.images[1], 6, target.readback.buffer, 1, region)
+        # Stages: transfer 0x1000, host 0x4000.
+        vkCmdPipelineBarrier(cb, 0x1000, 0x4000, 0, 1, barrier, 0, 0, 0, 0)
+        check(vkEndCommandBuffer(cb), "vkEndCommandBuffer")?
+    cell := rec(8)
+    i64_at(cell, 0, cb)
+    submit := info(4, 72)
+    u32_at(submit, 40, 1)
+    i64_at(submit, 48, cell)
+    unsafe
+        check(vkQueueSubmit(self.queue, 1, submit, 0), "vkQueueSubmit")?
+        check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        src := ptr_at(target.readback.map)
+        for i in 0..w * h * 4
+            dst.offset(i).write(src.offset(i).read())
+    for a in [
+        clears,
+        pass_info,
+        begin,
+        viewport,
+        scissor,
+        buffers,
+        offsets,
+        push,
+        region,
+        barrier,
+        cell,
+        submit,
+    ]
+        release(a)

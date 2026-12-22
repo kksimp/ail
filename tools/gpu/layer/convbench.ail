@@ -1,0 +1,91 @@
+## Times `std.gpu.conv`'s kernel at several tiles on the shapes of a music VAE decoder (kksimp/ail#2814). Made-up
+## numbers: only time counts. Each line is a tile (keys, heads, numbers a step, `u` with the sums' loops unrolled in full)
+## and the milliseconds of one job of each shape. Run: `./ail run tools/gpu/layer/convbench.ail` on a Mac.
+use std.gpu
+use std.gpu.conv
+use std.time
+
+struct V
+    tm int
+    tn int
+    tk int
+    unroll bool
+
+struct S
+    n int
+    heads int
+    taps int
+    ch int
+
+fn floats(dev gpu.Device, n int) gpu.Buffer ! gpu.GpuError
+    b := dev.buffer(4 * n)?
+    b.write_f32([((i * 7) % 23).to_float() / 2300.0 - 0.005 for i in 0..n])
+    b
+
+fn main() ! gpu.GpuError
+    dev := gpu.open()?
+    print("device {dev.name()}")
+    vs := [
+        V(tm: 128, tn: 128, tk: 8, unroll: false),
+        V(tm: 128, tn: 128, tk: 8, unroll: true),
+        V(tm: 64, tn: 64, tk: 16, unroll: false),
+        V(tm: 64, tn: 64, tk: 8, unroll: true),
+        V(tm: 128, tn: 64, tk: 8, unroll: true),
+        V(tm: 64, tn: 128, tk: 8, unroll: true),
+    ]
+    shapes := [
+        S(n: 128, heads: 2048, taps: 7, ch: 64),
+        S(n: 1280, heads: 1024, taps: 7, ch: 1024),
+        S(n: 1280, heads: 1024, taps: 1, ch: 1024),
+        S(n: 7680, heads: 512, taps: 7, ch: 512),
+        S(n: 30720, heads: 256, taps: 7, ch: 256),
+        S(n: 122880, heads: 128, taps: 7, ch: 128),
+        S(n: 122880, heads: 128, taps: 1, ch: 128),
+        # at most 16 heads: the variants of 128 heads take the 256 x 16 tile, those of 64 their own
+        S(n: 480000, heads: 2, taps: 7, ch: 128),
+    ]
+    narrow := dev.pipeline("#define CV_TM 256\n#define CV_TN 16\n{conv.CONV_MSL}", "conv_win_f32")?
+    mut ps := List[conv.Conv]()
+    for v in vs
+        u := if v.unroll then "#define CV_UNROLL _Pragma(\"clang loop unroll(full)\")\n" else ""
+        p := dev.pipeline(
+            "{u}#define CV_TM {v.tm}\n#define CV_TN {v.tn}\n#define CV_TK {v.tk}\n{conv.CONV_MSL}",
+            "conv_win_f32",
+        )?
+        ps.push(conv.Conv(wide: p, narrow: narrow, tm: v.tm, tn: v.tn))
+    for s in shapes
+        w := floats(dev, s.heads * s.taps * s.ch)?
+        x := floats(dev, (s.n + s.taps) * s.ch)?
+        z := floats(dev, s.heads + s.ch)?
+        out := dev.buffer(4 * s.n * s.heads)?
+        gm := (s.n * s.heads * s.taps * s.ch).to_float() / 1000000000.0
+        print("n {s.n} heads {s.heads} k {s.taps} x {s.ch}: {gm} G multiply-adds")
+        for i, v in vs.enumerate()
+            sh := conv.Shape(
+                n: s.n,
+                heads: s.heads,
+                k: s.taps * s.ch,
+                step: s.ch,
+                xbase: 0,
+                ch: s.ch,
+                rj: s.ch,
+                ostride: s.heads,
+                om: 1,
+                oa: 0,
+                orows: s.n,
+                pw: s.heads,
+                snake: false,
+                res: false,
+                bias: false,
+            )
+            j := ps[i].job(w, x, z, z, z, out, out, sh)
+            dev.run_all([j])?
+            t0 := time.mono_ns()
+            for _r in 0..3
+                dev.run_all([j])?
+            ms := (time.mono_ns() - t0).to_float() / 3000000.0
+            print("  {v.tm} {v.tn} {v.tk} {if v.unroll then "u" else "-"}: {ms} ms")
+        w.release()
+        x.release()
+        z.release()
+        out.release()
