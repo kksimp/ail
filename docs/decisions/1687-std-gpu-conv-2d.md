@@ -32,3 +32,18 @@ a stride, padding and dilation (kksimp/ail#2897). One app carries a 2-D kernel o
 - **A pipeline compiled for each shape.** The divisions it would fold are few beside a step's products, and a splitter has a
   dozen shapes to compile.
 - **An im2col buffer and `std.gpu.dense`.** A 3 x 3 window copies its input nine times.
+
+## Measured
+
+M2, quiet, 2026-12-22, `tools/gpu/layer/conv2dbench.ail`. The last column is `conv_win_f32` at the same amount of arithmetic, not
+the same convolution, which it cannot do.
+
+| Shape | f32 ms | f16 ms | `half` ms | 1-D ms |
+|---|---|---|---|---|
+| 3x3, 180x180, 64 to 32 | 1.922 | 1.801 | 1.683 | 77.050 |
+| 3x3, 180x180, 192 to 64 | 8.995 | 8.784 | 8.731 | 230.154 |
+| 8x1 stride 4, 2048x336, 4 to 48 | 2.679 | 2.692 | 2.674 | 22.381 |
+| 8x1 stride 4, 32x336, 192 to 384 | 4.345 | 4.262 | 4.208 | 48.416 |
+| 3x3, 8x336, 384 to 768 | 17.527 | 16.856 | 16.727 | 214.826 |
+| 3x3, 512x336, 48 to 96 | 24.876 | 24.351 | 24.322 | 308.689 |
+| 8x1 transposed by 4, 8x336, 384 to 192 | 5.609 | 5.682 | 5.609 | 58.098 |
