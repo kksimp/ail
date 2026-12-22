@@ -71,7 +71,7 @@ static int one(const Case &c, std::mt19937 &rng, double &worst) {
     run_groups(groups, [&](uint tg, uint tid, uint sg, uint lane) {
         conv2d(w.data(), x.data(), b.data(), res.data(), out.data(), c.h, c.w, c.cin, xs, xat, c.oc, c.kh, c.kw, c.sh, c.sw, c.ph, c.pw,
                c.dh, c.dw, oh, ow, os, ob, wat, flags, as_type<int>(c.slope), as_type<int>(scale), tg, tid, sg, lane);
-    });
+    }, DN_NT);
     double rel = DN_HALF ? 2.0e-3 : 2.0e-6;
     int bad = 0;
     for (int p = 0; p < oh * ow; p++)
@@ -109,6 +109,7 @@ int main() {
         {4, 5, 6, 3, 5, 4, 2, 3, 1, 1, 1, 1, 1, 2, true, false, false, true, 1.0f},        // windows overlapping by parts
         {3, 3, 4, 2, 2, 2, 3, 3, 0, 0, 1, 1, 2, 1, true, true, false, false, 1.0f},        // a stride past the kernel: gaps
         {5, 4, 8, 6, 7, 6, 2, 1, 5, 4, 1, 1, 0, 0, true, true, false, false, 1.0f},        // padding past the stride
+        {17, 16, 5, 135, 3, 1, 1, 1, 1, 0, 1, 1, 0, 0, false, true, false, false, 1.0f},   // past one tile each way
         {1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, false, true, false, false, 1.0f},
     };
     double worst = 0.0;
