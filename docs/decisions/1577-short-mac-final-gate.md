@@ -1,6 +1,6 @@
 # 1577. A short final gate on the Mac after the full gates on Linux and Windows
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by [1658](1658-mac-gate-short-by-default.md): the default on macOS, and the Mac's limits)
 - **Date:** 2026-12-13
 - **Decided by:** Designer (2026-12-13: "yes do the 2nd", "go ahead and apply it to this current gate", "favor eva's pc when possible", "use the linux vm on my network for what eva's pc can't cover if it's small stuff")
 - **Topic:** Tools; Gate

@@ -3,6 +3,7 @@
 ## without the snake, bias and residual, and transposed convs with their phases in their rows, are within `1e-3` of the
 ## convs computed here. Prints `gpu conv ok` on every host.
 use std.gpu
+use std.time
 use std.gpu.conv
 use std.gpu.msl
 use std.gpu.ptx
@@ -174,6 +175,51 @@ fn convt_case(dev gpu.Device, cv conv.Conv, ic int, oc int, st int, nt int) floa
             worst = worst.max((acc - got[o * oc + c]).abs())
     worst
 
+## Milliseconds of three jobs of a 2500-key, 512-head, 1792-number conv on `cv`'s tile.
+fn conv_ms(dev gpu.Device, cv conv.Conv) float ! gpu.GpuError
+    x := dev.buffer(2507 * 256 * 4)?
+    w := dev.buffer(512 * 1792 * 4)?
+    out := dev.buffer(2500 * 512 * 4)?
+    s := conv.Shape(
+        n: 2500,
+        heads: 512,
+        k: 1792,
+        step: 256,
+        xbase: 0,
+        ch: 256,
+        rj: 256,
+        ostride: 512,
+        om: 1,
+        oa: 0,
+        orows: 2500,
+        pw: 512,
+        snake: false,
+        res: false,
+        bias: false,
+    )
+    j := cv.job(w, x, x, x, x, out, out, s)
+    dev.run_all([j])?
+    t0 := time.mono_ns()
+    for _r in 0..3
+        dev.run_all([j])?
+    ms := (time.mono_ns() - t0).to_float() / 1000000.0
+    x.release()
+    w.release()
+    out.release()
+    ms
+
+## Fails when the tile `conv.open` picks is more than twice as slow as one of the other wide tiles (std.gpu.67): 128 x
+## 128 was 10 times slower than 64 x 64 on an M2 while its sums were still right.
+fn tile_check(dev gpu.Device, cv conv.Conv) ! gpu.GpuError
+    picked := conv_ms(dev, cv)?
+    for t in [[64, 16], [128, 8]]
+        p := dev.pipeline(
+            "#define CV_TM {t[0]}\n#define CV_TN {t[0]}\n#define CV_TK {t[1]}\n{conv.CONV_MSL}",
+            "conv_win_f32",
+        )?
+        other := conv_ms(dev, conv.Conv(wide: p, narrow: p, tm: t[0], tn: t[0]))?
+        assert(picked <= 2.0 * other, "conv tile: {picked} ms, {t[0]} x {t[0]} takes {other} ms")
+
 fn main() ! gpu.GpuError
     lib := msl.compile(conv.CONV_MSL) else e
         assert(false, "{e.why}")
@@ -205,4 +251,7 @@ fn main() ! gpu.GpuError
     for c in [[4, 6, 4, 9], [20, 33, 10, 7], [17, 5, 2, 70]]
         err := convt_case(dev, cv, c[0], c[1], c[2], c[3])?
         assert(err <= 0.001, "convT {c}: off by {err}")
+    # on Metal only: a CPU Vulkan device's times are not steady enough
+    if not dev.spirv()
+        tile_check(dev, cv)?
     print("gpu conv ok")
