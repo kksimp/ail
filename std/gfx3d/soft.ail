@@ -13,8 +13,18 @@ struct Corner
     z float
     w float
     n gfx3d.Vec3
+    ## Where the corner lies in the shadow map (std.gfx3d.14).
+    s gfx3d.Vec3
 
-fn corner(mvp gfx3d.Mat4, nm gfx3d.Mat4, mesh gfx3d.Mesh, i int) Corner
+## `m` applied to the point `x`, `y`, `z`, for a matrix that leaves w alone.
+fn moved(m gfx3d.Mat4, x float, y float, z float) gfx3d.Vec3
+    gfx3d.v3(
+        m.m[0] * x + m.m[4] * y + m.m[8] * z + m.m[12],
+        m.m[1] * x + m.m[5] * y + m.m[9] * z + m.m[13],
+        m.m[2] * x + m.m[6] * y + m.m[10] * z + m.m[14],
+    )
+
+fn corner(mvp gfx3d.Mat4, nm gfx3d.Mat4, lm gfx3d.Mat4, mesh gfx3d.Mesh, i int) Corner
     px := mesh.positions[i * 3]
     py := mesh.positions[i * 3 + 1]
     pz := mesh.positions[i * 3 + 2]
@@ -31,6 +41,7 @@ fn corner(mvp gfx3d.Mat4, nm gfx3d.Mat4, mesh gfx3d.Mesh, i int) Corner
             nm.m[1] * nx + nm.m[5] * ny + nm.m[9] * nz,
             nm.m[2] * nx + nm.m[6] * ny + nm.m[10] * nz,
         ),
+        s: moved(lm, px, py, pz),
     )
 
 ## The point where the edge `a b` crosses the near plane `z = 0`.
@@ -42,6 +53,7 @@ fn cut(a Corner, b Corner) Corner
         z: 0.0,
         w: a.w + (b.w - a.w) * t,
         n: a.n.plus(b.n.minus(a.n).times(t)),
+        s: a.s.plus(b.s.minus(a.s).times(t)),
     )
 
 ## The part of a triangle in front of the near plane: 0, 3 or 4 corners.
@@ -63,10 +75,34 @@ fn byte_of(v float) u8
         return 255.to_u8()
     (v * 255.0 + 0.5).to_int().to_u8()
 
-## The color of a surface with normal `n` (std.gfx3d.4).
-fn shade(light gfx3d.Light, item gfx3d.Instance, n gfx3d.Vec3)(u8, u8, u8)
+## The share of 9 texels around `s` from which the light is seen, when the
+## light adds `lambert` to the surface there (std.gfx3d.14).
+fn visible(map List[float], s gfx3d.Vec3, lambert float) float
+    n := gfx3d.SHADOW_SIZE
+    x := pixel((s.x + 1.0) * 0.5 * n.to_float(), n)
+    y := pixel((s.y + 1.0) * 0.5 * n.to_float(), n)
+    near := s.z - (0.0015 + 0.006 * (1.0 - lambert))
+    mut seen := 0
+    for j in -1..2
+        for i in -1..2
+            if near <= map[(y + j).max(0).min(n - 1) * n + (x + i).max(0).min(n - 1)]
+                seen += 1
+    seen.to_float() / 9.0
+
+## The color of a surface with normal `n` (std.gfx3d.4) at `s` of the shadow
+## map, which is empty when there are no shadows.
+fn shade(
+    light gfx3d.Light,
+    item gfx3d.Instance,
+    n gfx3d.Vec3,
+    s gfx3d.Vec3,
+    map List[float],
+)(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
-    lit := light.ambient + light.diffuse * (if facing > 0.0 then facing else 0.0) + item.glow
+    mut lambert := light.diffuse * (if facing > 0.0 then facing else 0.0)
+    if map.len() > 0 and lambert > 0.0
+        lambert = lambert * visible(map, s, lambert)
+    lit := light.ambient + lambert + item.glow
     r := (item.color / 65536 % 256).to_float() / 255.0
     g := (item.color / 256 % 256).to_float() / 255.0
     b := (item.color % 256).to_float() / 255.0
@@ -79,6 +115,7 @@ struct Dot
     z float
     iw float
     n gfx3d.Vec3
+    s gfx3d.Vec3
 
 fn on_screen(c Corner, w int, h int) Dot
     iw := 1.0 / c.w
@@ -88,6 +125,7 @@ fn on_screen(c Corner, w int, h int) Dot
         z: c.z * iw,
         iw: iw,
         n: c.n,
+        s: c.s,
     )
 
 fn edge(a Dot, b Dot, x float, y float) float
@@ -134,6 +172,7 @@ fn fill_triangle(
     c Dot,
     light gfx3d.Light,
     item gfx3d.Instance,
+    map List[float],
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -167,7 +206,14 @@ fn fill_triangle(
                 continue
             # Normals are interpolated in world space, so weigh them by 1 / w.
             n := a.n.times(wa * a.iw).plus(b.n.times(wb * b.iw)).plus(c.n.times(wc * c.iw))
-            r, g, bl := shade(light, item, n)
+            mut at_map := gfx3d.v3(0.0, 0.0, 0.0)
+            if map.len() > 0
+                pa := wa * a.iw
+                pb := wb * b.iw
+                pc := wc * c.iw
+                sum := a.s.times(pa).plus(b.s.times(pb)).plus(c.s.times(pc))
+                at_map = sum.times(1.0 / (pa + pb + pc))
+            r, g, bl := shade(light, item, n, at_map, map)
             if item.alpha >= 1.0
                 depth[at] = z
                 px[at * 4] = r
@@ -177,6 +223,49 @@ fn fill_triangle(
                 px[at * 4] = mix(r, px[at * 4], item.alpha)
                 px[at * 4 + 1] = mix(g, px[at * 4 + 1], item.alpha)
                 px[at * 4 + 2] = mix(bl, px[at * 4 + 2], item.alpha)
+
+## The nearest solid surface along the light in each texel of the shadow map.
+fn shadow_map(meshes List[gfx3d.Mesh], scene gfx3d.Scene, lm gfx3d.Mat4) List[float]
+    n := gfx3d.SHADOW_SIZE
+    half := 0.5 * n.to_float()
+    mut map := [1.0 for _ in 0..n * n]
+    for item in scene.items
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0
+            continue
+        mesh := meshes[item.mesh]
+        m := lm.mul(item.model())
+        mut at := List[gfx3d.Vec3]()
+        for i in 0..mesh.vertex_count()
+            p := moved(
+                m,
+                mesh.positions[i * 3],
+                mesh.positions[i * 3 + 1],
+                mesh.positions[i * 3 + 2],
+            )
+            at.push(gfx3d.v3((p.x + 1.0) * half, (p.y + 1.0) * half, p.z))
+        for t in 0..mesh.indices.len() / 3
+            a := at[mesh.indices[t * 3]]
+            b := at[mesh.indices[t * 3 + 1]]
+            c := at[mesh.indices[t * 3 + 2]]
+            area := (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+            if area == 0.0 or area.is_nan()
+                continue
+            for y in pixel(lowest(a.y, b.y, c.y), n)..(pixel(highest(a.y, b.y, c.y), n) + 1).min(n)
+                cy := y.to_float() + 0.5
+                for x in pixel(
+                    lowest(a.x, b.x, c.x),
+                    n,
+                )..(pixel(highest(a.x, b.x, c.x), n) + 1).min(n)
+                    cx := x.to_float() + 0.5
+                    wa := ((c.x - b.x) * (cy - b.y) - (c.y - b.y) * (cx - b.x)) / area
+                    wb := ((a.x - c.x) * (cy - c.y) - (a.y - c.y) * (cx - c.x)) / area
+                    wc := 1.0 - wa - wb
+                    if wa < 0.0 or wb < 0.0 or wc < -1.0e-12
+                        continue
+                    z := wa * a.z + wb * b.z + wc * c.z
+                    if z < map[y * n + x]
+                        map[y * n + x] = z
+    map
 
 ## The pixels of `scene` as `w * h` RGBA bytes, rows from the top. An instance
 ## whose mesh handle names no mesh is left out.
@@ -190,6 +279,9 @@ pub fn draw(meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, h int) List[u8]
         px[at * 4 + 2] = (back % 256).to_u8()
         px[at * 4 + 3] = 255.to_u8()
     mut depth := [1.0 for _ in 0..w * h]
+    shadows := scene.light.shadows
+    lm := if shadows then scene.light_matrix(meshes) else gfx3d.identity()
+    map := if shadows then shadow_map(meshes, scene, lm) else List[float]()
     for n in scene.draw_order()
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
@@ -197,11 +289,12 @@ pub fn draw(meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, h int) List[u8]
         mesh := meshes[item.mesh]
         mvp := scene.camera.view_proj.mul(item.model())
         nm := item.normal_matrix()
+        lmm := lm.mul(item.model())
         for t in 0..mesh.indices.len() / 3
             tri := [
-                corner(mvp, nm, mesh, mesh.indices[t * 3]),
-                corner(mvp, nm, mesh, mesh.indices[t * 3 + 1]),
-                corner(mvp, nm, mesh, mesh.indices[t * 3 + 2]),
+                corner(mvp, nm, lmm, mesh, mesh.indices[t * 3]),
+                corner(mvp, nm, lmm, mesh, mesh.indices[t * 3 + 1]),
+                corner(mvp, nm, lmm, mesh, mesh.indices[t * 3 + 2]),
             ]
             poly := clip_near(tri)
             for k in 2..poly.len()
@@ -215,6 +308,7 @@ pub fn draw(meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, h int) List[u8]
                     on_screen(poly[k], w, h),
                     scene.light,
                     item,
+                    map,
                 )
     px
 
@@ -232,9 +326,9 @@ pub fn pick(meshes List[gfx3d.Mesh], scene gfx3d.Scene, x float, y float, w int,
         mvp := scene.camera.view_proj.mul(item.model())
         nm := item.normal_matrix()
         for t in 0..mesh.indices.len() / 3
-            ca := corner(mvp, nm, mesh, mesh.indices[t * 3])
-            cb := corner(mvp, nm, mesh, mesh.indices[t * 3 + 1])
-            cc := corner(mvp, nm, mesh, mesh.indices[t * 3 + 2])
+            ca := corner(mvp, nm, mvp, mesh, mesh.indices[t * 3])
+            cb := corner(mvp, nm, mvp, mesh, mesh.indices[t * 3 + 1])
+            cc := corner(mvp, nm, mvp, mesh, mesh.indices[t * 3 + 2])
             if ca.z < 0.0 or cb.z < 0.0 or cc.z < 0.0
                 continue
             a := on_screen(ca, w, h)

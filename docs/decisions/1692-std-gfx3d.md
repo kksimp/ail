@@ -30,7 +30,7 @@ AIL had GPU compute and 2D drawing, but no meshes, camera, depth buffer, lightin
 2. Vulkan backend for Linux and Windows (software Vulkan for tests).
 3. The direct window in the Linux (X11) and Windows hosts.
 4. Transparency (rings): `Instance.alpha`, drawn after the opaque items, farthest first, front faces only. Placing labels and the pointer: `Camera.project` and `Camera.on_plane`, with the labels themselves in the 2D overlay. Lines and arcs: `gfx3d.tube` and `gfx3d.arc` build ordinary meshes, so every renderer draws them unchanged. Particles are small instances.
-5. A soft shadow map, more lights, materials (roughness, metalness), textures.
+5. A soft shadow map: one 2048 map fitted to the scene each frame, 3 by 3 samples, the same formula in the CPU, SPIR-V and MSL versions. In Vulkan the map is copied into a storage buffer, so the shaders need no sampler. Then more lights, materials (roughness, metalness), textures.
 6. 3D inside `std.gfx` games; model loading; user shaders.
 
 ## Rejected alternatives

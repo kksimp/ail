@@ -58,6 +58,34 @@ fn main() ! render.RenderError
     api()
     glass(mut r, cube, small, light, front)?
     wires()
+    shade(mut r)?
+
+## The floor under a floating box is lit by the ambient light alone when the
+## light casts shadows (std.gfx3d.14).
+fn shade(mut r render.Renderer) ! render.RenderError
+    floor := r.add_mesh(gfx3d.box(8.0, 0.2, 8.0))
+    block := r.add_mesh(gfx3d.box(1.0, 0.5, 1.0))
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x808080),
+        gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 2.0, 0.0), color: 0xff0000),
+    ]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 3.0, 8.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    for shadows in [false, true]
+        light := gfx3d.Light(
+            dir: gfx3d.v3(0.0, -1.0, 0.0),
+            ambient: 0.25,
+            diffuse: 0.75,
+            shadows: shadows,
+        )
+        scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0)
+        img := r.render(scene, 64, 64)?
+        for x in [0.0, 2.5]
+            if p := cam.project(gfx3d.v3(x, 0.0, 0.0), 64, 64)
+                print(at_pixel(img, p.x.to_int(), p.y.to_int()))
+    meshes := [gfx3d.box(2.0, 2.0, 2.0)]
+    one := gfx3d.scene(cam, [gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)], 0)
+    m := one.light_matrix(meshes).m
+    print(m.len() == 16 and m[15] == 1.0 and gfx3d.SHADOW_SIZE == 2048)
 
 ## Lines and arcs (std.gfx3d.13).
 fn wires()
