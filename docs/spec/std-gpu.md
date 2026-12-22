@@ -1102,12 +1102,14 @@ over `(h + 2 ph - dh (kh - 1) - 1) / sh + 1` rows (`s.out_h()`, and `s.out_w()` 
 default) adds `b[f]`, a negative result is multiplied by `slope` (default 1.0; 0.0 is ReLU), `gelu` takes std.gpu.68's erf
 GELU, and `res` gives `res + scale * v` with `res` read at the output's place.
 Weights widen exactly and sums are f32, within 4e-6 of the sum of the terms' magnitudes in the tests' shapes; `half` rounds
-the activations and f32 weights to half precision (within 2e-3; beyond 65504 a number becomes infinite) and is faster. The
+the activations and f32 weights to half precision (within 2e-3; beyond 65504 a number becomes infinite) where that is faster: on
+Metal, and on CUDA for up to 32 rows and for 65 to 128; elsewhere it changes nothing. The tiles, `c.tiles`, are chosen by the number of
+rows (`heads`, times `sh * sw` when transposed), and `AIL_GPU_TILE` sets them as in std.gpu.68. The
 numbers are the GPU's, with no bit promise against the CPU. A size below 1, a negative padding or offset, a kernel that fits
 nowhere, a filter of more than 2^20 numbers (`kh * kw * cin`), or a buffer too small for the shape is a `GpuError` starting `std.gpu.69` from `job`; nothing runs. `out` may be `x` only
 where the channels written are not channels read. It needs `dev.msl_simd()`, as std.gpu.68; elsewhere `open2` is a `GpuError`.
-For a convolution along one side, std.gpu.67's kernel is faster with few input channels, and on CUDA (ADR 1687 has the times).
-`conv.source2(kind, narrow, portable)` is its MSL. `tools/gpu/test_conv2d.sh` runs the kernel as C++ against double precision;
+For a convolution along one side, std.gpu.67's kernel is faster with few input channels, and often on CUDA (ADR 1687 has the times).
+`conv.source2(kind, rows, portable)` is its MSL. `tools/gpu/test_conv2d.sh` runs the kernel as C++ against double precision;
 tests/cases/std_gpu_conv2d.ail checks its translation on every host and its numbers where a device runs it;
 `tools/gpu/layer/conv2dbench.ail` times it. *(ADR 1687)*
 
@@ -1140,9 +1142,13 @@ otherwise it is written over it. `x`, `bias` and `out` are f32; `wat` counts 16-
 any, so `w` can be a whole model file mapped by `dev.map_range(file, 0, file.len())`. `cols` may be any number. The weights
 widen to f32 exactly and every sum is f32: the error against the exact sum is at most 4e-6 of the sum of the terms'
 magnitudes in the tests' shapes, for f16 and for bf16. With `half` the activations and the bf16 weights are rounded to half precision as they are read
-(within 2e-3 of that sum; beyond 65504 a number becomes infinite; f16 weights stay exact), which is faster, and on CUDA uses
-the tensor cores. With `gelu` the result is `gelu(sum + bias)`. A product makes tiles of 32 tokens by 64 rows, or of 8 tokens
-by 128 rows for 2 to 8 tokens; one token takes a kernel without tiles (`dense_gemv`), in f32 also with `half`. It needs
+(within 2e-3 of that sum; beyond 65504 a number becomes infinite; f16 weights stay exact) where that is faster: on Metal, and for
+33 to 256 tokens on CUDA, whose tensor cores it uses; elsewhere `half` changes nothing. With `gelu` the result is
+`gelu(sum + bias)`. A product makes tiles, `p.tiles`, of a size chosen by `ntok`: on Metal 8 tokens by 128 rows up to 8 tokens and
+32 by 64 above, on CUDA and Vulkan 32 by 32 up to 64 tokens (32 with CUDA's `half`), 64 by 64 (32 by 64 with CUDA's `half`) up to 256
+and 128 by 128 above. There the environment variable `AIL_GPU_TILE=64x128` makes every tile 64 tokens by 128 rows, both multiples of
+16, and `AIL_GPU_TILE=simd` takes the SIMD-group tiles, to compare them.
+One token takes a kernel without tiles (`dense_gemv`), in f32 also with `half`. It needs
 `dev.msl_simd()` (Metal, CUDA, and Vulkan where std.gpu.61's SIMD-group kernels run); elsewhere `open` is a `GpuError`.
 `dense.ops(dev)?` compiles two jobs that need only `dev.msl()`. `o.gelu(x, out, n, offs)` is the erf GELU,
 `x * (1 + erf(x / sqrt(2))) / 2`, of `n` numbers, in place if `out` is `x`; it is computed as
@@ -1150,7 +1156,7 @@ by 128 rows for 2 to 8 tokens; one token takes a kernel without tiles (`dense_ge
 `o.probs(q, k, out, nq, nk, hd, scale, qs, qc, ks, kc, offs)` writes one attention head's weights, the softmax over the `nk`
 keys of `scale * (query . key)`, as `nk` f32 numbers a query: query `t` is `hd` (at most 256) f32 numbers at column `qc` of rows of
 `qs`, key `p` at column `kc` of rows of `ks`, the layout of `std.gpu.dit`'s `attn`. The numbers are the GPU's, with no bit promise
-against the CPU. `dense.source(kind, few, portable)` is a product's MSL. `tools/gpu/test_dense.sh` runs the kernels as C++
+against the CPU. `dense.source(kind, ntok, portable)` is a product's MSL. `tools/gpu/test_dense.sh` runs the kernels as C++
 against double precision; tests/cases/std_gpu_dense.ail checks their translation on every host and their numbers where a
 device runs them; `tools/gpu/layer/densebench.ail` times them. *(ADR 1682)*
 

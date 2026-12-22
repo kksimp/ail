@@ -122,18 +122,19 @@ pub struct Kind2
     pub f16 bool = false
     pub half bool = false
 
-## One tile of the 2-D product (std.gpu.69): `p` makes `bm` tokens by `bn` rows with a threadgroup of `threads`.
+## One tile of the 2-D product (std.gpu.69): `p` makes `bm` tokens by `bn` rows with a threadgroup of `threads`, for products
+## of at most `upto` rows.
 pub struct Tile2
     pub p gpu.Pipeline
     pub bm int
     pub bn int
     pub threads int
+    pub upto int
 
-## The compiled 2-D product (std.gpu.69): `job` takes `narrow` for at most `narrow.bn` rows, or where its tiles leave less of
-## themselves empty than those of `wide`.
+## The compiled 2-D product (std.gpu.69): `job` takes the first of `tiles` with `upto` rows or more, the last for any number. Of two
+## SIMD-group tiles it takes the first also where that leaves less of itself empty.
 pub struct Conv2
-    pub wide Tile2
-    pub narrow Tile2
+    pub tiles List[Tile2]
     pub kind Kind2
 
 ## One 2-D convolution over a picture of `h` x `w` positions, channels last (std.gpu.69). Position (y, x) is `cin` f32 numbers
@@ -190,54 +191,79 @@ pub fn Shape2.out_w(self) int
 fn bit2(on bool) int
     if on then 1 else 0
 
-## A tile's shape: `bm` tokens by `bn` rows, `plain` without SIMD-group matrices and in f32 (msl/tile.h).
+## A tile's shape: `bm` tokens by `bn` rows, `plain` without SIMD-group matrices and in f32 (msl/tile.h), for `upto` rows.
 struct Cut2
     bm int
     bn int
     plain bool
+    upto int
 
-## The tiles of `kind`. SIMD-group products are shuffles off Metal (`portable`), and `half` ones CUDA's tensor cores.
-fn cut2(kind Kind2, narrow bool, portable bool) Cut2
-    if portable and not kind.half
-        return if narrow
-            Cut2(bm: 256, bn: 32, plain: true)
-        else
-            Cut2(bm: 128, bn: 128, plain: true)
-    if narrow
-        return Cut2(bm: 64, bn: 32, plain: false)
-    Cut2(bm: 32, bn: 64, plain: false)
+ANY2 := 1073741824
+
+## The tiles of `kind`, the fewest rows first. Off Metal (`portable`) SIMD-group products are shuffles, so the tiles are plain;
+## `half` ones are tensor cores on CUDA (`cores`) and win at up to 32 and at 65 to 128 rows there (ADR 1687).
+fn cuts2(kind Kind2, portable bool, cores bool) List[Cut2]
+    if not portable
+        return [
+            Cut2(bm: 64, bn: 32, plain: false, upto: 32),
+            Cut2(bm: 32, bn: 64, plain: false, upto: ANY2),
+        ]
+    mid := Cut2(bm: 64, bn: 64, plain: true, upto: 64)
+    last := Cut2(bm: 128, bn: 128, plain: true, upto: ANY2)
+    if not cores
+        return [Cut2(bm: 256, bn: 32, plain: true, upto: 32), mid, last]
+    if kind.half
+        return [
+            Cut2(bm: 64, bn: 32, plain: false, upto: 32),
+            mid,
+            Cut2(bm: 64, bn: 32, plain: false, upto: 128),
+            Cut2(bm: 128, bn: 64, plain: true, upto: 192),
+            last,
+        ]
+    [
+        Cut2(bm: 256, bn: 32, plain: true, upto: 32),
+        mid,
+        Cut2(bm: 128, bn: 64, plain: true, upto: 192),
+        last,
+    ]
 
 fn text2(kind Kind2, c Cut2, portable bool) str
     half := kind.half and not c.plain
     "#define DN_F32 {bit2(not kind.f16)}\n#define DN_HALF {bit2(half)}\n#define DN_SG {bit2(portable)}\n#define DN_PLAIN {bit2(c.plain)}\n#define DN_BM {c.bm}\n#define DN_BN {c.bn}\n{CONV2D_MSL}"
 
-## The MSL of the 2-D product `kind` (kernel `conv2d`) with the tiles of `Conv2.narrow` or `Conv2.wide` (std.gpu.69). With
-## `portable` it is in the subset `std.gpu.msl` translates (std.gpu.61); otherwise it is for Metal.
-pub fn source2(kind Kind2, narrow bool, portable bool) str
-    text2(kind, cut2(kind, narrow, portable), portable)
-
-fn tile2(dev gpu.Device, kind Kind2, c Cut2) Tile2 ! gpu.GpuError
-    Tile2(
-        p: dev.pipeline(text2(kind, c, dev.spirv()), "conv2d")?,
-        bm: c.bm,
-        bn: c.bn,
-        threads: if c.plain then 256 else 128,
-    )
+## The MSL of the 2-D product `kind` for `rows` rows (kernel `conv2d`) (std.gpu.69). With `portable` it is in the subset
+## `std.gpu.msl` translates (std.gpu.61), with CUDA's tiles; otherwise it is for Metal.
+pub fn source2(kind Kind2, rows int, portable bool) str
+    for c in cuts2(kind, portable, portable)
+        if rows <= c.upto
+            return text2(kind, c, portable)
+    ""
 
 ## Compiles the 2-D product `kind` for `dev` (std.gpu.69). A `GpuError` where MSL kernels with SIMD-group operations do not run
 ## (`dev.msl_simd()`, std.gpu.61). `AIL_GPU_TILE` as in `dense.open`.
 pub fn open2(dev gpu.Device, kind Kind2) Conv2 ! gpu.GpuError
     port := dev.spirv()
     knob := (env.get("AIL_GPU_TILE") else "").split("x")
-    mut wide := cut2(kind, false, port)
-    mut narrow := cut2(kind, true, port)
+    mut cs := cuts2(kind, port, dev.cuda())
     if port and knob[0] == "simd"
-        wide = Cut2(bm: 32, bn: 64, plain: false)
-        narrow = Cut2(bm: 64, bn: 32, plain: false)
+        cs = cuts2(kind, false, false)
     elif port and knob.len() == 2
-        wide = Cut2(bm: knob[0].to_int() else 128, bn: knob[1].to_int() else 128, plain: true)
-        narrow = wide
-    Conv2(wide: tile2(dev, kind, wide)?, narrow: tile2(dev, kind, narrow)?, kind: kind)
+        cs = [Cut2(
+            bm: knob[0].to_int() else 128,
+            bn: knob[1].to_int() else 128,
+            plain: true,
+            upto: ANY2,
+        )]
+    mut tiles := List[Tile2]()
+    for c in cs
+        tiles.push(Tile2(
+            p: dev.pipeline(text2(kind, c, port), "conv2d")?,
+            bm: c.bm,
+            bn: c.bn,
+            threads: if c.plain then 256 else 128,
+            upto: c.upto,
+        ))
+    Conv2(tiles: tiles, kind: kind)
 
 fn bits2(x float) int
     mut l := List[u8]()
@@ -317,12 +343,13 @@ pub fn Conv2.job(
         tokens = ((s.ph + oh - 1) / s.sh - s.ph / s.sh + 1)
             * ((s.pw + ow - 1) / s.sw - s.pw / s.sw + 1)
         rows = s.heads * s.sh * s.sw
-    # the tile that leaves less of itself empty: 96 rows are three tiles of 32 and one and a half of 64
-    narrow := rows <= self.narrow.bn or self.narrow.area(
-        tokens,
-        rows,
-    ) < self.wide.area(tokens, rows)
-    c := if narrow then self.narrow else self.wide
+    mut at := 0
+    while rows > self.tiles[at].upto
+        at += 1
+    # of two SIMD-group tiles, the one that leaves less of itself empty: 96 rows are three tiles of 32 and one and a half of 64
+    if self.tiles.len() == 2 and self.tiles[0].area(tokens, rows) < self.tiles[1].area(tokens, rows)
+        at = 0
+    c := self.tiles[at]
     flags := bit2(s.bias) + 2 * bit2(s.res) + 4 * bit2(s.gelu) + 8 * bit2(s.transposed)
     gpu.Job(
         p: c.p,
