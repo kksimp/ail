@@ -1,0 +1,274 @@
+# A value put into, or read back out of, an optional is a copy: changing one name
+# never shows through another (own.val.1, kksimp/ail#2886).
+struct Note
+    pitch int
+
+struct Track
+    gain float
+    notes List[Note]
+
+struct Score
+    tracks List[Track]
+
+struct Model
+    score Score?
+    rows List[int]?
+    live List[int]
+
+enum Tree
+    Leaf
+    Kids(items List[int])
+
+fn Tree.kids(self) List[int]?
+    match self
+        Kids(items) => items
+        Leaf => none
+
+fn Model.store(mut self, s Score)
+    self.score = s
+
+fn Model.kept(self) List[int]?
+    self.rows
+
+fn Model.kept_early(self) List[int]?
+    if self.live.len() > 0
+        return self.rows
+    none
+
+fn Model.kept_local(self) List[int]?
+    r := self.rows
+    r
+
+fn Model.kept_else(self) List[int]
+    r := self.rows
+    if r == none
+        return []
+    return r
+
+fn Model.live_if(self, on bool) List[int]?
+    if on then self.live else none
+
+fn Model.kept_if(self, on bool) List[int]?
+    if on then self.rows else none
+
+fn first_row(m Map[str, List[int]]) List[int]?
+    m.get("a")
+
+fn wrap(xs List[int]) List[int]?
+    xs
+
+fn score(gain float) Score
+    Score(tracks: [Track(gain: gain, notes: [Note(pitch: 60)]), Track(gain: gain, notes: [])])
+
+fn model() Model
+    Model(score: none, rows: [1], live: [5])
+
+fn json_object()
+    j := parse_json("\{\"composer\": \{\"rewrites\": [], \"n\": 1}}") else return
+    mut comp := j.get("composer") else return
+    mut rw := comp.arr("rewrites") else []
+    rw.push(Json.Num(7.0))
+    print("json arr {j.to_text()} {comp.to_text()}")
+    comp.set("n", Json.Num(2.0))
+    comp.set("rewrites", Json.Arr(rw))
+    print("json set {j.to_text()} {comp.to_text()}")
+
+fn stored_by_method()
+    before := score(0.5)
+    mut m := model()
+    m.store(before)
+    mut after := before
+    after.tracks[1].gain = -3.5
+    after.tracks[0].notes[0].pitch = 61
+    kept := m.score else return
+    print("method {kept.tracks[1].gain} {kept.tracks[0].notes[0].pitch} {after.tracks[1].gain}")
+
+fn stored_in_place()
+    mut xs := [1, 2]
+    mut m := Model(score: none, rows: xs, live: [])
+    xs.push(3)
+    print("built {m.rows} {xs}")
+    m.rows = xs
+    xs.push(4)
+    print("field {m.rows} {xs}")
+    mut o := if xs.len() > 0 then none else [0]
+    o = xs
+    xs.push(5)
+    print("local {o} {xs}")
+    mut t := (0, o)
+    t.1 = xs
+    xs.push(6)
+    print("tuple {t.1} {xs}")
+    mut l := [o]
+    l[0] = xs
+    xs.push(7)
+    print("element {l[0]} {xs}")
+    mut d := {"k": o}
+    d["k"] = xs
+    xs.push(8)
+    print("entry {d} {xs}")
+    l.push(xs)
+    xs.push(9)
+    print("pushed {l[1]} {xs}")
+
+fn results()
+    m := model()
+    mut a := m.kept() else []
+    a.push(2)
+    print("result {m.rows} {a}")
+    mut b := m.kept_early() else []
+    b.push(2)
+    print("early {m.rows} {b}")
+    mut c := m.kept_local() else []
+    c.push(2)
+    print("through a local {m.rows} {c}")
+    mut d := m.kept_else()
+    d.push(2)
+    print("tested {m.rows} {d}")
+    mut e := m.live_if(true) else []
+    e.push(6)
+    print("if {m.live} {e}")
+    mut f := m.kept_if(true) else []
+    f.push(2)
+    print("if optional {m.rows} {f}")
+    t := Tree.Kids([1])
+    mut g := t.kids() else []
+    g.push(2)
+    print("enum {t} {g}")
+    mut xs := [1]
+    w := wrap(xs)
+    xs.push(2)
+    print("parameter {w} {xs}")
+    tab := {"a": [1]}
+    mut h := first_row(tab) else []
+    h.push(2)
+    print("map result {tab} {h}")
+
+fn arms(on bool)
+    mut m := model()
+    o := if on then m.live else none
+    m.live.push(6)
+    print("arm {o} {m.live}")
+    p := match on
+        true => m.rows
+        false => none
+    mut q := p else []
+    q.push(2)
+    print("match arm {m.rows} {q}")
+    mut r := (if on then m.rows else none) else []
+    r.push(3)
+    print("arm else {m.rows} {r}")
+    mut s := (if on then m.live else none) else []
+    s.push(7)
+    print("live arm else {m.live} {s}")
+    x := if on then m.live else [m.live].first()
+    m.live.push(8)
+    print("widened {x} {m.live}")
+    y := if on
+        ys := [1]
+        ys
+    else
+        none
+    print("arm local {y}")
+
+fn lookups()
+    mut m := {"a": [1]}
+    o := m.get("a")
+    m["a"].push(2)
+    print("get {o} {m}")
+    mut l := [[1], [2]]
+    f := l.first()
+    l[0].push(3)
+    print("first {f} {l}")
+    if v := m.get("a")
+        m["a"].push(4)
+        print("if get {v} {m}")
+
+fn Model.set_rows(mut self, r List[int]?)
+    self.rows = r
+
+## Keeps a value it also returns.
+fn Model.cache(mut self) List[int]?
+    r := wrap([1, 2])
+    self.rows = r
+    r
+
+fn or_empty(xs List[int]?) List[int]
+    xs else []
+
+fn Model.need(self) List[int]?
+    r := self.rows?
+    print("needed {r}")
+    self.rows?
+
+fn unwrapped()
+    mut m := model()
+    mut a := m.cache() else []
+    a.push(3)
+    print("cached {m.rows} {a}")
+    mut b := or_empty(m.rows)
+    b.push(4)
+    print("or empty {m.rows} {b}")
+    mut c := m.need() else []
+    c.push(5)
+    print("passed on {m.rows} {c}")
+    none_yet := model().score
+    mut d := if none_yet == none then (m.rows else []) else [0]
+    d.push(6)
+    print("arm unwrap {m.rows} {d}")
+
+fn parameters()
+    mut m := model()
+    mut xs := [1]
+    m.set_rows(xs)
+    xs.push(2)
+    print("optional parameter {m.rows} {xs}")
+    mut ys := m.rows else []
+    ys.push(3)
+    print("read back {m.rows} {ys}")
+
+## `mut xs := s.f else []` with `s.f = none` next takes the list over (lower_steal.ail).
+struct Queue
+    items List[int]?
+    spare List[int]?
+
+fn Queue.take(mut self) List[int]
+    mut out := self.items else []
+    self.items = none
+    out.push(9)
+    out
+
+fn taken()
+    mut a := Queue(items: [1], spare: none)
+    b := a
+    r := a.items
+    mut c := a
+    c.spare = a.items
+    all := [a, b]
+    mut d := all
+    d[0].spare = none
+    print("took {a.take()} {b.items} {r} {c.items} {c.spare} {all[0].items} {d[0].items}")
+    shared := wrap([5])
+    c.items = shared
+    a.items = shared
+    print("took {a.take()} {shared} {c.items} {c.spare}")
+
+fn narrowed(m Model)
+    r := m.rows
+    mut xs := [0]
+    if r != none
+        xs = r
+    xs.push(2)
+    print("narrowed {m.rows} {xs}")
+
+fn main()
+    json_object()
+    stored_by_method()
+    stored_in_place()
+    results()
+    arms(true)
+    lookups()
+    parameters()
+    unwrapped()
+    taken()
+    narrowed(model())

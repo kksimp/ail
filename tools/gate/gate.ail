@@ -3219,6 +3219,21 @@ STD_UNTESTABLE := [
     ["audio/device.ail", "play", "it plays through the sound hardware, which a headless case lacks"],
     ["audio/device.ail", "record", "it records from the microphone, which a headless case lacks"],
     ["net/http.ail", "serve_dir", "it serves until the program stops, so a case cannot end it"],
+    ["gfx3d/metal.ail", "open", "it needs a Mac with a GPU; tools/job3d/metal.ail runs it"],
+    ["gfx3d/metal.ail", "port_name", "macOS only; tools/job3d/demo.ail runs it in a window"],
+    [
+        "gfx3d/metal.ail",
+        "send_surface",
+        "it needs the app host to receive; tools/job3d/send.ail runs it on a Mac",
+    ],
+    ["gfx3d/metal.ail", "draw_shared", "it needs a Mac with a GPU; tools/job3d/metal.ail runs it"],
+    [
+        "gfx3d/render.ail",
+        "offer",
+        "it needs the app host to receive; tools/job3d/demo.ail runs it on a Mac",
+    ],
+    ["gfx3d/render.ail", "render_shared", "it needs a Mac with a GPU; tools/job3d/demo.ail runs it"],
+    ["gfx3d/vulkan.ail", "open", "it needs a Vulkan device; tools/job3d/gpu.ail runs it"],
 ]
 
 ## Modules only `ail build` reads (ADR 0819).
@@ -4206,6 +4221,23 @@ fn Gate.agent_tools(mut self, tmp str)
         ["run", "--allow", "fs.read=./data", "dots2.ail"],
         0,
         ["alpha"],
+    )
+    # An empty path is bad input, not a capability violation (kksimp/ail#2865).
+    fs.write_text("{base}/allow/empty.ail", src_of([
+        "use std.fs",
+        "",
+        "fn main()",
+        "    names := fs.list_dir(\"\") else err",
+        "        print(\"failed \{err.kind}\")",
+        "        return",
+        "    print(names.len())",
+    ])) else return
+    self.tool(
+        "allow empty path fails in the call",
+        "{base}/allow",
+        ["run", "--allow", "fs.read=./data", "empty.ail"],
+        0,
+        ["failed", "NotFound"],
     )
     fs.write_text("{base}/allow/prefix.ail", src_of([
         "use std.fs",

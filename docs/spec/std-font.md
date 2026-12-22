@@ -180,7 +180,10 @@ A `width` of 0 or less gives `m`. *(ADR 1627)*
 (`0xRRGGBBAA`) painted through `m` with the pen origin at column `x`, row `y`: each pixel is the
 source-over blend, straight alpha, of the color with its alpha times the pixel's coverage. The part
 outside the image is dropped; the result has the size of `img`. A stroke is painted first and the
-text over it. *(ADR 1627)*
+text over it. `font.paint_into(mut px, width, m, x, y, color)` does the same in place on a `List[u8]`
+of RGBA bytes, rows of `width` pixels (`img.pixels.to_list()`): it reads and writes only the pixels
+under the mask, so several layers cost one copy of the image. `bytes.from_list(px)` gives the pixels
+back. *(ADR 1627, ADR 1668)*
 
 ```ail norun rules=std.font.13,std.font.14,std.font.15
 use std.image

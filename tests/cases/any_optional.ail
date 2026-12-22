@@ -1,0 +1,84 @@
+## Carrier quotes: a `Carrier` trait with a flat-rate, a per-started-kilo and a weight-band
+## carrier in one `List[any Carrier]`; each parcel gets every quote and the cheapest carrier.
+## trait.any.1, trait.any.3: an `any Carrier?`, from `min(by: ...)`, `pop`, a map and a generic function.
+
+trait Carrier
+    fn name(self) str
+    fn quote(self, grams int) int
+    fn line(self, grams int) str
+        q := self.quote(grams)
+        if q < 0
+            return "{self.name()} n/a"
+        "{self.name()} {q / 100}.{q % 100:02}"
+
+struct Flat
+    price int
+    max_g int
+
+struct PerKilo
+    base int
+    per_kg int
+
+struct Banded
+    limits List[int]
+    prices List[int]
+
+impl Carrier for Flat
+    fn name(self) str
+        "flat"
+    fn quote(self, grams int) int
+        if grams > self.max_g then -1 else self.price
+
+impl Carrier for PerKilo
+    fn name(self) str
+        "per-kilo"
+    fn quote(self, grams int) int
+        self.base + self.per_kg * ((grams + 999) / 1000)
+
+impl Carrier for Banded
+    fn name(self) str
+        "banded"
+    fn quote(self, grams int) int
+        for i in 0..self.limits.len()
+            if grams <= self.limits[i]
+                return self.prices[i]
+        -1
+
+## trait.any.1: `T?` where `T` is `any Carrier`.
+fn last_of[T](xs List[T]) T?
+    if xs.len() == 0
+        return none
+    xs[xs.len() - 1]
+
+fn first_or(xs List[any Carrier]) any Carrier
+    if c := xs.first()
+        return c
+    Flat(price: 42, max_g: 100)
+
+fn main()
+    mut carriers := List[any Carrier]()
+    carriers.push(Flat(price: 890, max_g: 5000))
+    carriers.push(PerKilo(base: 300, per_kg: 150))
+    carriers.push(Banded(limits: [500, 2000, 10000], prices: [320, 760, 1490]))
+    for g in [350, 1200, 4800, 9500, 12000]
+        parts := [c.line(g) for c in carriers]
+        offered := carriers.filter(|c| c.quote(g) >= 0)
+        best := (offered.min(by: |c| c.quote(g)) else carriers[0]).name()
+        joined := parts.join(" | ")
+        print("{g:>5} g: {joined} -> {best}")
+
+    print("{first_or(carriers).quote(1)} {first_or([]).quote(1)}")
+    if c := last_of(carriers)
+        print("last: {c.name()}")
+    gone := last_of(List[any Carrier]()) else carriers[0]
+    print(gone.name())
+
+    mut by_name := Map[str, any Carrier]()
+    by_name["k"] = PerKilo(base: 5, per_kg: 6)
+    if c := by_name.get("k")
+        print(c.quote(1))
+    if c := carriers.pop()
+        print("{c.name()}, {carriers.len()} left")
+
+@test fn per_kilo_rounds_up()
+    assert_eq(PerKilo(base: 300, per_kg: 150).quote(1001), 600)

@@ -10,7 +10,8 @@
 ## (std.net.8).
 ##
 ## A `net.Conn` or `net.Listener` is a struct with one `int` field, a handle:
-## the index of its socket object in a table that a global slot keeps alive.
+## the slot of its socket object in a table that a global slot keeps alive, plus
+## 2^32 times the number of sockets that had the slot before it (`net_obj`).
 ## A failure sets the error slot to the display text of a `net.NetError` and
 ## the error value (ADR 0804), like `fs.IoError`.
 ##
@@ -19,6 +20,12 @@
 
 # Global slot 40: the table of socket objects (a list of pointers).
 NET_TAB := 40
+
+# A handle's low 32 bits are its slot in the table; the 31 above count the slot's
+# earlier sockets, so a closed socket's slot is used again while its old handle
+# finds nothing (std.net.12, ADR 1659).
+NET_SLOT_MASK := 4294967295
+NET_REUSE_MASK := 2147483647
 
 # Global slot 41: the pool of idle HTTP connections (net_http.ail, std.net.19).
 NET_POOL := 41
@@ -416,19 +423,39 @@ fn net_add(fd int, kind int, peer str, addr str) int
         t = load64(global(NET_TAB))
     lk := load64(load64(t + 16))
     lock(lk)
-    list_push(list_at(t), o)
-    n := load64(t) - 1
-    store64(o + NET_HANDLE, n)
-    net_open_add(lk, o, n)
+    h := net_free_handle(lk, load64(t))
+    # The handle is in the object before the table shows it: a stale handle to
+    # the slot reads the object without the lock.
+    store64(o + NET_HANDLE, h)
+    slot := h.bit_and(NET_SLOT_MASK)
+    if slot < load64(t)
+        store_wb_put_atomic(load64(t + 16) + 8 * slot, o)
+    else
+        list_push(list_at(t), o)
+    net_open_add(lk, o, h)
     unlock(lk)
-    n
+    h
 
 # The open handles, in the table's entry 0 after the lock word: a bytes block
 # of a count, a capacity, then the handles. A scan for a server's connections
-# walks these, not every handle ever issued (#2428).
+# walks these, not every handle ever issued (#2428). After the open handles
+# come the last handles of the free slots, so the block names every slot of
+# the table once (ADR 1659).
 NET_OPEN := 8
 
-## Put handle `h` of `o` on the open list; the table lock `lk` is held.
+## The handle for a new socket in the table of `len` entries: a free slot's, one
+## reuse on, or a new slot's. The table lock `lk` is held.
+fn net_free_handle(lk int, len int) int
+    a := load64(lk + NET_OPEN)
+    n := if a == 0 then 0 else load64(a)
+    # Entry 0 of the table is the lock: `len - 1` slots.
+    if n == len - 1
+        return len
+    old := load64(a + 16 + 8 * n)
+    old.bit_and(NET_SLOT_MASK).bit_or((old.shr(32) + 1).bit_and(NET_REUSE_MASK).shl(32))
+
+## Put handle `h` of `o` on the open list, over the free handle it was made
+## from if any; the table lock `lk` is held. A full block has no free handles.
 fn net_open_add(lk int, o int, h int)
     mut a := load64(lk + NET_OPEN)
     n := if a == 0 then 0 else load64(a)
@@ -446,7 +473,7 @@ fn net_open_add(lk int, o int, h int)
     store64(o + NET_OPOS, n)
 
 ## Take `o` off the open list; the table lock `lk` is held. The last handle
-## moves into its place.
+## moves into its place, and `o`'s goes after the open ones: its slot is free.
 fn net_open_drop(lk int, o int)
     i := load64(o + NET_OPOS)
     a := load64(lk + NET_OPEN)
@@ -457,7 +484,8 @@ fn net_open_drop(lk int, o int)
     if i != last
         h := load64(a + 16 + 8 * last)
         store64(a + 16 + 8 * i, h)
-        store64(load64(load64(t + 16) + 8 * h) + NET_OPOS, i)
+        store64(load64(load64(t + 16) + 8 * h.bit_and(NET_SLOT_MASK)) + NET_OPOS, i)
+        store64(a + 16 + 8 * last, load64(o + NET_HANDLE))
     store64(a, last)
     store64(o + NET_OPOS, -1)
 
@@ -481,9 +509,9 @@ fn net_open_snap() int
     out
 
 ## Take the closed socket object `o` out of the table, so its buffers and TLS
-## state go with the next collection: a server that a million connections
-## have passed through keeps a word for each, not the connection. Its handle
-## is not reused, so a stale `Conn` still fails with kind `closed` (std.net.12).
+## state go with the next collection, and its slot to the next socket: the
+## table grows with the sockets open at once, not with every one there was
+## (#2830). A stale `Conn` still fails with kind `closed` (std.net.12).
 fn net_untab(o int)
     t := load64(global(NET_TAB))
     h := load64(o + NET_HANDLE)
@@ -491,8 +519,9 @@ fn net_untab(o int)
         return
     lk := load64(load64(t + 16))
     lock(lk)
-    if h < load64(t)
-        at := load64(t + 16) + 8 * h
+    slot := h.bit_and(NET_SLOT_MASK)
+    if slot < load64(t)
+        at := load64(t + 16) + 8 * slot
         if load64(at) == o
             store_wb_put(at, 0)
             net_open_drop(lk, o)
@@ -501,10 +530,12 @@ fn net_untab(o int)
 ## The socket object of a handle, or 0 when it is closed or not a handle.
 fn net_obj(h int) int
     t := load64(global(NET_TAB))
-    if t == 0 or h < 1 or h >= load64(t)
+    slot := h.bit_and(NET_SLOT_MASK)
+    if t == 0 or slot < 1 or slot >= load64(t)
         return 0
-    o := load64(load64(t + 16) + 8 * h)
-    if o == 0 or load64(o + NET_FD) < 0
+    o := load64(load64(t + 16) + 8 * slot)
+    # Another handle: the slot has a later socket now.
+    if o == 0 or load64(o + NET_HANDLE) != h or load64(o + NET_FD) < 0
         return 0
     o
 

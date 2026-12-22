@@ -1,0 +1,33 @@
+## Std enums that gain variants between versions (std.app.53, ADR 1666). A
+## `match` on one ends with a `_` arm, so an app keeps building when std.app
+## reports a new kind of event.
+use ast
+use fix
+
+## The enums, by the qualified name resolve gives them.
+GROWING_ENUMS := ["std.app.EventKind"]
+
+## Whether enum `e` may gain variants: `_` is then never warned about, nor redundant.
+fn Checker.grows(self, e int) bool
+    e >= 0 and GROWING_ENUMS.contains(prog.enums[e].name)
+
+## expr.match.3 for a `match` at `at` that names every variant of a growing
+## enum and has no `_`. Std itself is built with its own variants.
+fn Checker.wants_wild(mut self, e int, arms List[ast.Arm], at ast.Pos)
+    if arms.len() == 0 or allow_wildcards or not self.grows(e)
+        return
+    if module_at(prog, at).starts_with("std.")
+        return
+    mut d := new_diag(
+        "expr.match.3",
+        at,
+        "`{prog.enums[e].name}` gains variants in new versions, and this `match` has no `_` arm for them",
+    ).with_help("end the `match` with a `_` arm (std.app.53)")
+    d.warning = true
+    diags.push(add_wild(d, arms))
+
+## `d` with the fix that adds a last arm `_ => todo` (fix.edit.4).
+fn add_wild(d Diag, arms List[ast.Arm]) Diag
+    last := pattern_pos(arms[arms.len() - 1].pat)
+    indent := " ".repeat(last.col - 1)
+    d.with_fix("add a `_` arm, a `todo`", [fix.after_block(last, "{indent}_ => todo\n")])

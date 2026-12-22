@@ -2,10 +2,9 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-18
-- **Decided by:** AI (delegated, ADR 0076), requested through the coordinator (ail-llm parity push); the number is
-  provisional until the integrator assigns one
+- **Decided by:** AI (delegated, ADR 0076), requested through the coordinator (ail-llm parity push)
 - **Topic:** 23 — Compiler architecture
-- **Spec rules:** type.coll.40, type.coll.41 (provisional)
+- **Spec rules:** type.coll.40, type.coll.41
 
 ## Context
 

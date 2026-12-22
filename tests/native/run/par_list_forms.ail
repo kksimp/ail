@@ -1,0 +1,100 @@
+# conc.par.8, conc.par.12: a written `par for` over a list of lists, a new list, or a field runs on the
+# pool and gives what the loop in order gives; elements stay independent of the list (own.val.1).
+struct Bank
+    rows List[List[int]]
+    scale int
+
+struct Item
+    tag int
+    parts List[int]
+
+fn work(p List[int], k int) int
+    mut s := k
+    for r in 0..40
+        for x in p
+            s = (s * 31 + x + r) % 1000003
+    s
+
+fn seq(rows List[List[int]], k int) List[int]
+    mut out := List[int]()
+    for i in 0..rows.len()
+        out.push(work(rows[i], k))
+    out
+
+fn row(r int) List[int]
+    [(i * 7 + r) % 100 for i in 0..200]
+
+fn table(n int) List[List[int]]
+    [row(r) for r in 0..n]
+
+fn over_param(rows List[List[int]]) List[int]
+    [work(p, 1) par for p in rows]
+
+fn over_mut_param(mut rows List[List[int]]) List[int]
+    out := [work(p, 1) par for p in rows]
+    rows[0][0] = 5
+    out
+
+fn Bank.by_name(self) List[int]
+    k := self.scale
+    [work(p, k) par for p in self.rows]
+
+fn Bank.by_path(mut self) List[int]
+    k := self.scale
+    mut out := List[int]()
+    par for p in self.rows
+        out.push(work(p, k))
+    self.scale += 1
+    out
+
+fn main()
+    mut rows := table(64)
+    want := seq(rows, 1)
+    print("name {[work(p, 1) par for p in rows] == want}")
+    print("param {over_param(rows) == want}")
+    got_mut := over_mut_param(mut rows)
+    print("mut param {got_mut == want} {rows[0][0]}")
+    rows[0][0] = 0
+    print("call {[work(p, 1) par for p in table(64)] == want}")
+    print("comp {[work(p, 1) par for p in [row(r) for r in 0..64]] == want}")
+    print("slice {[work(p, 1) par for p in rows[8..40]] == want[8..40]}")
+    print("literal {[work(p, 1) par for p in [rows[3], rows[1], rows[2]]] == [want[3], want[1], want[2]]}")
+    ks := {"a": 3, "b": 1}
+    print("keys {[k.len() + (ks.get(k) else 0) par for k in ks.keys()]}")
+    mut b := Bank(rows: rows, scale: 1)
+    print("field {b.by_name() == want}")
+    by_path := b.by_path()
+    print("self field {by_path == want} {b.scale}")
+    print("path {[work(p, 1) par for p in b.rows] == want}")
+    grids := [table(16), table(32)]
+    print("element {[work(p, 1) par for p in grids[1]] == want[..32]}")
+    # Elements kept by the body are copies.
+    mut kept := [p par for p in rows]
+    kept[2][0] = 99
+    mut longer := List[List[int]]()
+    par for p in rows
+        mut q := p
+        q.push(work(p, 1))
+        longer.push(q)
+    print("copies {rows[2][0]} {rows[2].len()} {longer[2].len()} {longer[2][200] == want[2]}")
+    items := [Item(tag: i, parts: row(i)) for i in 0..64]
+    mut held := [it par for it in items]
+    held[1].parts[0] = 77
+    print("structs {items[1].parts[0]} {[work(it.parts, 1) par for it in items] == want}")
+    # Empty collections made in the body belong to the iteration.
+    mut got := [0 for _ in 0..64]
+    par for i in 0..64
+        mut xs := List[int]()
+        mut seen := Set[int]()
+        mut m := Map[int, int]()
+        for x in rows[i]
+            xs.push(x)
+            seen.add(x)
+            m[x] = i
+        got[i] = work(xs, 1) + seen.len() - m.len()
+    print("empty {got == want}")
+    # Not lists, or changed by the body: in order, with the same meaning.
+    text := "abc"
+    letters := [c == 'b' par for c in text.chars()]
+    print("text {letters}")
+    print("odd {[work(p, 1) par for p in rows if p[0] % 2 == 0].len()}")

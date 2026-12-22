@@ -1,0 +1,23 @@
+## Fails unless the captured window shows the demo's map: its blue regions cover
+## a good part of the picture, which a blank or plain window does not.
+use std.env
+use std.fs
+use std.image.png
+
+error struct Blank "the window shows no 3D map: {self.share}% of it is blue"
+    share int
+
+fn main() !
+    shot := png.decode(fs.read_bytes(env.args()[0])?)?
+    mut blue := 0
+    for y in 0..shot.height
+        for x in 0..shot.width
+            p := shot.pixel(x, y)
+            r := (p >> 24) & 255
+            b := (p >> 8) & 255
+            if b > r + 25 and b > 50
+                blue += 1
+    share := blue * 100 / (shot.width * shot.height)
+    print("{share}% of the window is the map's blue")
+    if share < 8
+        return Blank(share: share)

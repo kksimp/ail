@@ -1442,14 +1442,21 @@ fn Checker.match_expr(
     if enum_index >= 0 and not nested and not cov.wildcard
         vs := prog.enums[enum_index].variants
         missing := [vs[k].name for k in 0..vs.len() if not cov.variants[k]]
-        if missing.len() > 0
+        if missing.len() == 0
+            wants_wild(enum_index, arms, at)
+        else
             mut d := new_diag(
                 "expr.match.2",
                 at,
                 "this `match` doesn't cover {list_names(missing)}",
             ).with_help("add an arm for each, or a `_` arm")
             # fix.edit.4: one arm per missing variant, each a typed hole.
-            if arms.len() > 0
+            if arms.len() > 0 and grows(enum_index)
+                d = add_wild(
+                    d.with_help("add a `_` arm; `{prog.enums[enum_index].name}` gains variants in new versions (std.app.53)"),
+                    arms,
+                )
+            elif arms.len() > 0
                 last := arms[arms.len() - 1].pat
                 indent := " ".repeat(pattern_pos(last).col - 1)
                 mut text := ""
@@ -1661,14 +1668,14 @@ fn Checker.pattern(mut self, e int, args List[Ty], pat ast.Pattern, mut cov Cove
             err("expr.match.4", at, "`{decl.name}` is an enum; match it with its variants")
             []
         Wildcard(at) =>
-            if cov.wildcard or not cov.variants.contains(false)
+            if cov.wildcard or not cov.variants.contains(false) and not grows(e)
                 err("expr.match.5", at, "this arm can never match; earlier arms cover every case")
                 return []
             uncovered := [
                 decl.variants[k].name
                 for k in 0..decl.variants.len() if not cov.variants[k]
             ]
-            if not allow_wildcards
+            if not allow_wildcards and not grows(e)
                 warn(
                     "expr.match.3",
                     at,
