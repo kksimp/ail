@@ -10,6 +10,7 @@
 use std.app
 use std.attach
 use std.gfx
+use std.image
 use std.mem
 
 extern c fn mkstemp(template *u8) i32
@@ -134,24 +135,222 @@ fn drop_file(s Surface)
         unlink(p)
         mem.free(p)
 
-## One pixel of the back buffer; off the surface it does nothing.
-fn put(s Surface, x int, y int, color int)
-    if x < 0 or y < 0 or x >= s.w or y >= s.h
-        return
+## What the state commands of a frame have set so far (std.gfx.13, std.gfx.14).
+## The clip is kept in surface pixels, right and bottom excluded.
+struct Pen
+    a int
+    cam gfx.Camera
+    w int
+    h int
+    clipped bool
+    left int
+    top int
+    right int
+    bottom int
+
+fn new_pen(w int, h int) Pen
+    Pen(
+        a: 255,
+        cam: gfx.Camera(x: 0.0, y: 0.0, scale: 1.0),
+        w: w,
+        h: h,
+        clipped: false,
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    )
+
+fn screen_x(p Pen, x float) float
+    (x - p.cam.x) * p.cam.scale
+
+fn screen_y(p Pen, y float) float
+    (y - p.cam.y) * p.cam.scale
+
+## The first pixel whose centre is at or after `v`: a shape from `a` to `b`
+## covers the pixels `edge(a)..edge(b)`, the rule a GPU rasterises by
+## (std.gfx.12). Far coordinates are held to a range that converts.
+fn edge(v float) int
+    if v > 1000000000.0
+        return 1000000000
+    if v > -1000000000.0
+        return (v - 0.5).ceil().to_int()
+    -1000000000
+
+## Takes a state command into the pen; other commands leave it alone.
+fn pen_step(mut p Pen, c gfx.Cmd)
+    match c
+        Alpha(v) =>
+            p.a = if v >= 1.0 then 255 elif v > 0.0 then (v * 255.0).round().to_int() else 0
+        Clip(x, y, w, h) =>
+            p.clipped = true
+            p.left = edge(screen_x(p, x)).max(0)
+            p.top = edge(screen_y(p, y)).max(0)
+            p.right = edge(screen_x(p, x + w)).min(p.w)
+            p.bottom = edge(screen_y(p, y + h)).min(p.h)
+        Unclip =>
+            p.clipped = false
+            p.left = 0
+            p.top = 0
+            p.right = p.w
+            p.bottom = p.h
+        View(cam) => p.cam = cam
+        _ => skip()
+
+## Blends one pixel of the back buffer at byte offset `at` with opacity `a` of
+## 255 (source over). The caller has clipped it.
+fn blend(s Surface, at int, r int, g int, b int, a int)
     unsafe
-        q := s.base.offset(s.back * s.stride * s.h + y * s.stride + x * 4)
-        q.write((color / 65536 % 256).to_u8())
-        q.offset(1).write((color / 256 % 256).to_u8())
-        q.offset(2).write((color % 256).to_u8())
-        q.offset(3).write(255.to_u8())
+        q := s.base.offset(at)
+        if a >= 255
+            q.write(r.to_u8())
+            q.offset(1).write(g.to_u8())
+            q.offset(2).write(b.to_u8())
+            q.offset(3).write(255.to_u8())
+        else
+            na := 255 - a
+            q.write(((r * a + q.read().to_int() * na + 127) / 255).to_u8())
+            q.offset(1).write(((g * a + q.offset(1).read().to_int() * na + 127) / 255).to_u8())
+            q.offset(2).write(((b * a + q.offset(2).read().to_int() * na + 127) / 255).to_u8())
+            q.offset(3).write(255.to_u8())
 
-fn fill(s Surface, x0 int, y0 int, w int, h int, color int)
-    for y in y0..y0 + h
-        for x in x0..x0 + w
-            put(s, x, y, color)
+## The pixels `x0..x1` of row `y`, clipped to the pen.
+fn span(s Surface, p Pen, x0 int, x1 int, y int, color int, a int)
+    if y < p.top or y >= p.bottom or a <= 0
+        return
+    lo := x0.max(p.left)
+    hi := x1.min(p.right)
+    if lo >= hi
+        return
+    r := color / 65536 % 256
+    g := color / 256 % 256
+    b := color % 256
+    row := s.back * s.stride * s.h + y * s.stride
+    if a >= 255
+        # One store per pixel: the bytes R, G, B, A as a little-endian word.
+        word := (r + g * 256 + b * 65536 + 255 * 16777216).to_u32()
+        unsafe
+            q := mem.cast(s.base.offset(row), 0.to_u32())
+            for x in lo..hi
+                q.offset(x).write(word)
+        return
+    for x in lo..hi
+        blend(s, row + x * 4, r, g, b, a)
 
-## A line by Bresenham's algorithm.
-fn stroke(s Surface, x1 int, y1 int, x2 int, y2 int, color int)
+## A rectangle given by its edges in screen space.
+fn box(s Surface, p Pen, x0 float, y0 float, x1 float, y1 float, color int, a int)
+    left := edge(x0)
+    right := edge(x1)
+    for y in edge(y0).max(p.top)..edge(y1).min(p.bottom)
+        span(s, p, left, right, y, color, a)
+
+## A disc of radius `r` about (`cx`, `cy`), all in screen space.
+fn disc(s Surface, p Pen, cx float, cy float, r float, color int)
+    if not (r > 0.0)
+        return
+    for y in edge(cy - r).max(p.top)..edge(cy + r).min(p.bottom)
+        dy := y.to_float() + 0.5 - cy
+        d := r * r - dy * dy
+        if d >= 0.0
+            half := d.sqrt()
+            span(s, p, edge(cx - half), edge(cx + half), y, color, p.a)
+
+## A polygon by scanlines: along each row of pixel centres the edges that cross
+## it, left to right, and the spans where the winding number is not zero.
+fn area(s Surface, p Pen, points List[float], color int)
+    n := points.len() / 2
+    if n < 3
+        return
+    mut xs := List[float]()
+    mut ys := List[float]()
+    mut low := screen_y(p, points[1])
+    mut high := low
+    for i in 0..n
+        x := screen_x(p, points[i * 2])
+        y := screen_y(p, points[i * 2 + 1])
+        xs.push(x)
+        ys.push(y)
+        if y < low
+            low = y
+        if y > high
+            high = y
+    mut at := List[float]()
+    mut turn := List[int]()
+    for row in edge(low).max(p.top)..edge(high).min(p.bottom)
+        yc := row.to_float() + 0.5
+        at.clear()
+        turn.clear()
+        mut j := n - 1
+        for i in 0..n
+            up := ys[j] <= yc and ys[i] > yc
+            down := ys[i] <= yc and ys[j] > yc
+            if up or down
+                x := xs[j] + (yc - ys[j]) / (ys[i] - ys[j]) * (xs[i] - xs[j])
+                mut k := at.len()
+                while k > 0 and at[k - 1] > x
+                    k -= 1
+                at.insert(k, x)
+                turn.insert(k, if up then 1 else -1)
+            j = i
+        mut winding := 0
+        mut start := 0.0
+        for i in 0..at.len()
+            if winding == 0
+                start = at[i]
+            winding += turn[i]
+            if winding == 0
+                span(s, p, edge(start), edge(at[i]), row, color, p.a)
+
+## A sprite at its own size with its top left at pixel (`left`, `top`): a whole
+## pixel at a time, so a full-window picture (a rendered 3-D view) is cheap. A
+## pixel that is not opaque is blended.
+fn copy(s Surface, p Pen, left int, top int, img image.Image)
+    lo := left.max(p.left)
+    hi := (left + img.width).min(p.right)
+    for y in top.max(p.top)..(top + img.height).min(p.bottom)
+        row := s.back * s.stride * s.h + y * s.stride
+        from := ((y - top) * img.width - left) * 4
+        unsafe
+            q := mem.cast(s.base.offset(row), 0.to_u32())
+            for x in lo..hi
+                word := img.pixels.u32_le(from + x * 4)
+                a := word / 16777216
+                if a == 255
+                    q.offset(x).write(word.to_u32())
+                elif a > 0
+                    blend(s, row + x * 4, word % 256, word / 256 % 256, word / 65536 % 256, a)
+
+## A sprite into a rectangle given by its edges in screen space, sampling the
+## nearest source pixel under each pixel centre.
+fn paint(s Surface, p Pen, x0 float, y0 float, x1 float, y1 float, img image.Image)
+    if not (x1 > x0 and y1 > y0) or p.a <= 0
+        return
+    if p.a >= 255 and x1 - x0 == img.width.to_float() and y1 - y0 == img.height.to_float()
+        copy(s, p, edge(x0), edge(y0), img)
+        return
+    du := img.width.to_float() / (x1 - x0)
+    dv := img.height.to_float() / (y1 - y0)
+    left := edge(x0).max(p.left)
+    right := edge(x1).min(p.right)
+    for y in edge(y0).max(p.top)..edge(y1).min(p.bottom)
+        v := ((y.to_float() + 0.5 - y0) * dv).to_int().max(0).min(img.height - 1)
+        row := s.back * s.stride * s.h + y * s.stride
+        for x in left..right
+            u := ((x.to_float() + 0.5 - x0) * du).to_int().max(0).min(img.width - 1)
+            i := (v * img.width + u) * 4
+            a := (img.pixels[i + 3].to_int() * p.a + 127) / 255
+            if a > 0
+                blend(
+                    s,
+                    row + x * 4,
+                    img.pixels[i].to_int(),
+                    img.pixels[i + 1].to_int(),
+                    img.pixels[i + 2].to_int(),
+                    a,
+                )
+
+## A line one pixel wide by Bresenham's algorithm.
+fn stroke(s Surface, p Pen, x1 int, y1 int, x2 int, y2 int, color int)
     mut x := x1
     mut y := y1
     dx := if x2 > x1 then x2 - x1 else x1 - x2
@@ -160,7 +359,7 @@ fn stroke(s Surface, x1 int, y1 int, x2 int, y2 int, color int)
     sy := if y1 < y2 then 1 else -1
     mut err := dx - dy
     while true
-        put(s, x, y, color)
+        span(s, p, x, x + 1, y, color, p.a)
         if x == x2 and y == y2
             break
         e2 := 2 * err
@@ -171,31 +370,96 @@ fn stroke(s Surface, x1 int, y1 int, x2 int, y2 int, color int)
             err += dx
             y += sy
 
+## Narrows `t0..t1` of a line to where `start + t * d` is within `lo..hi`.
+fn narrow(t0 float, t1 float, start float, d float, lo float, hi float) (float, float)
+    if d == 0.0
+        if start < lo or start > hi
+            return (1.0, 0.0)
+        return (t0, t1)
+    near := ((if d > 0.0 then lo else hi) - start) / d
+    past := ((if d > 0.0 then hi else lo) - start) / d
+    (if near > t0 then near else t0, if past < t1 then past else t1)
+
+## A line in screen space. One that reaches far off the surface (a zoomed-in
+## camera) is first cut to it, so it costs no more than what shows.
+fn segment(s Surface, p Pen, x1 float, y1 float, x2 float, y2 float, color int)
+    far := 65536.0
+    if x1.abs() < far and y1.abs() < far and x2.abs() < far and y2.abs() < far
+        stroke(
+            s,
+            p,
+            x1.floor().to_int(),
+            y1.floor().to_int(),
+            x2.floor().to_int(),
+            y2.floor().to_int(),
+            color,
+        )
+        return
+    dx := x2 - x1
+    dy := y2 - y1
+    t0, t1 := narrow(0.0, 1.0, x1, dx, -1.0, p.w.to_float() + 1.0)
+    u0, u1 := narrow(t0, t1, y1, dy, -1.0, p.h.to_float() + 1.0)
+    if u0 <= u1
+        stroke(
+            s,
+            p,
+            (x1 + u0 * dx).floor().to_int(),
+            (y1 + u0 * dy).floor().to_int(),
+            (x1 + u1 * dx).floor().to_int(),
+            (y1 + u1 * dy).floor().to_int(),
+            color,
+        )
+
 fn skip()
     return
 
-## Draws `f` into the back buffer (std.gfx.7). `Text` is not rasterised yet.
+## Draws `f` into the back buffer (std.gfx.7, std.gfx.12-14). `Text` is drawn
+## by the host.
 fn raster(s Surface, f gfx.Frame)
+    mut p := new_pen(s.w, s.h)
     for c in f.cmds
         match c
-            Clear(color) => fill(s, 0, 0, s.w, s.h, color)
-            Rect(x, y, w, h, color) => fill(
+            Clear(color) =>
+                for y in p.top..p.bottom
+                    span(s, p, p.left, p.right, y, color, 255)
+            Rect(x, y, w, h, color) => box(
                 s,
-                x.to_int(),
-                y.to_int(),
-                w.to_int(),
-                h.to_int(),
+                p,
+                screen_x(p, x),
+                screen_y(p, y),
+                screen_x(p, x + w),
+                screen_y(p, y + h),
+                color,
+                p.a,
+            )
+            Line(x1, y1, x2, y2, color) => segment(
+                s,
+                p,
+                screen_x(p, x1),
+                screen_y(p, y1),
+                screen_x(p, x2),
+                screen_y(p, y2),
                 color,
             )
-            Line(x1, y1, x2, y2, color) => stroke(
+            Polygon(points, color) => area(s, p, points, color)
+            Circle(x, y, r, color) => disc(
                 s,
-                x1.to_int(),
-                y1.to_int(),
-                x2.to_int(),
-                y2.to_int(),
+                p,
+                screen_x(p, x),
+                screen_y(p, y),
+                r * p.cam.scale,
                 color,
             )
-            Text(_, _, _, _, _) => skip()
+            Sprite(x, y, w, h, img) => paint(
+                s,
+                p,
+                screen_x(p, x),
+                screen_y(p, y),
+                screen_x(p, x + w),
+                screen_y(p, y + h),
+                img,
+            )
+            _ => pen_step(mut p, c)
 
 ## The canvas that carries the surface, and the key for host lines about it.
 CANVAS := "gfx"
@@ -280,21 +544,25 @@ fn step[T gfx.Game](mut l Loop[T], dt float)
     l.surf = s
 
 ## The `text` line for the `Text` commands of `f` (std.gfx.7): the host draws
-## them over the surface, in its own fonts. Empty items clear earlier text.
+## them over the surface, in its own fonts. Empty items clear earlier text. The
+## camera moves and sizes text; a clip drops text that starts outside it, and
+## alpha 0 drops it (std.gfx.13, std.gfx.14).
 pub fn text_line(f gfx.Frame) str
     mut items := List[str]()
+    mut p := new_pen(f.w, f.h)
     for c in f.cmds
         match c
-            Text(
-                x,
-                y,
-                t,
-                size,
-                color,
-            ) => items.push("\{\"x\":{x},\"y\":{y},\"s\":{Json.Str(t).to_text()},\"size\":{size},\"color\":{color}}")
-            Clear(_) => skip()
-            Rect(_, _, _, _, _) => skip()
-            Line(_, _, _, _, _) => skip()
+            Text(x, y, t, size, color) =>
+                sx := screen_x(p, x)
+                sy := screen_y(p, y)
+                out := p.clipped
+                    and (sx < p.left.to_float()
+                    or sy < p.top.to_float()
+                    or sx >= p.right.to_float()
+                    or sy >= p.bottom.to_float())
+                if p.a > 0 and not out
+                    items.push("\{\"x\":{sx},\"y\":{sy},\"s\":{Json.Str(t).to_text()},\"size\":{size * p.cam.scale},\"color\":{color}}")
+            _ => pen_step(mut p, c)
     "\{\"v\":1,\"t\":\"text\",\"id\":\"{CANVAS}\",\"items\":[{items.join(",")}]}"
 
 ## The game's next frame with no window (std.gfx.10): this frame's input,
@@ -311,10 +579,13 @@ pub fn advance[T gfx.Game](mut l Loop[T], dt float) gfx.Frame
 
 ## The last frame's commands as canvas ops, for the attach screen model
 ## (std.app.24, std.gfx.10): `Clear` and `Rect` are fills, `Line` a stroke of
-## width 1, `Text` a mono string.
+## width 1, `Text` a mono string, `Polygon` a polygon, `Circle` a round box and
+## a `Sprite` a grey box, all in pixels.
 fn ops_of(f gfx.Frame) List[app.Op]
     mut out := List[app.Op]()
+    mut p := new_pen(f.w, f.h)
     for c in f.cmds
+        alpha := p.a.to_float() / 255.0
         match c
             Clear(color) => out.push(app.Op.Fill(
                 x: 0.0,
@@ -323,27 +594,83 @@ fn ops_of(f gfx.Frame) List[app.Op]
                 h: f.h.to_float(),
                 color: color,
             ))
-            Rect(x, y, w, h, color) => out.push(app.Op.Fill(x: x, y: y, w: w, h: h, color: color))
+            Rect(x, y, w, h, color) => out.push(shade(
+                screen_x(p, x),
+                screen_y(p, y),
+                w * p.cam.scale,
+                h * p.cam.scale,
+                color,
+                p.a,
+            ))
             Line(x1, y1, x2, y2, color) => out.push(app.Op.Stroke(
-                x1: x1,
-                y1: y1,
-                x2: x2,
-                y2: y2,
+                x1: screen_x(p, x1),
+                y1: screen_y(p, y1),
+                x2: screen_x(p, x2),
+                y2: screen_y(p, y2),
                 color: color,
                 width: 1.0,
             ))
             Text(x, y, t, size, color) => out.push(app.Op.Str(
-                x: x,
-                y: y,
+                x: screen_x(p, x),
+                y: screen_y(p, y),
                 text: t,
                 font: "mono",
-                size: size,
+                size: size * p.cam.scale,
                 fg: color,
                 bold: false,
                 italic: false,
                 underline: false,
             ))
+            Polygon(points, color) =>
+                mut moved := List[float]()
+                for i in 0..points.len() / 2
+                    moved.push(screen_x(p, points[i * 2]))
+                    moved.push(screen_y(p, points[i * 2 + 1]))
+                out.push(app.Op.Poly(points: moved, color: color, alpha: alpha))
+            Circle(x, y, r, color) =>
+                sr := r * p.cam.scale
+                out.push(app.Op.Round(
+                    x: screen_x(p, x) - sr,
+                    y: screen_y(p, y) - sr,
+                    w: sr * 2.0,
+                    h: sr * 2.0,
+                    r: sr,
+                    color: color,
+                    alpha: alpha,
+                    stroke: 0.0,
+                ))
+            Sprite(x, y, w, h, _) => out.push(shade(
+                screen_x(p, x),
+                screen_y(p, y),
+                w * p.cam.scale,
+                h * p.cam.scale,
+                8421504,
+                p.a,
+            ))
+            Clip(x, y, w, h) =>
+                if p.clipped
+                    out.push(app.Op.Unclip)
+                out.push(app.Op.Clip(
+                    x: screen_x(p, x),
+                    y: screen_y(p, y),
+                    w: w * p.cam.scale,
+                    h: h * p.cam.scale,
+                ))
+                pen_step(mut p, c)
+            Unclip =>
+                if p.clipped
+                    out.push(app.Op.Unclip)
+                pen_step(mut p, c)
+            _ => pen_step(mut p, c)
+    if p.clipped
+        out.push(app.Op.Unclip)
     out
+
+## A filled box for the screen model, translucent when the alpha says so.
+fn shade(x float, y float, w float, h float, color int, a int) app.Op
+    if a >= 255
+        return app.Op.Fill(x: x, y: y, w: w, h: h, color: color)
+    app.Op.Shade(x: x, y: y, w: w, h: h, color: color, alpha: a.to_float() / 255.0)
 
 ## What an attached agent can observe of a running game (std.gfx.10): the
 ## game's own values, and the last frame's command counts.
@@ -416,14 +743,27 @@ fn private_surface(w int, h int) Surface
             back: 0,
         )
 
+## A surface no host sees, for drawing with no window. Windows uses a private
+## buffer, the others an unlinked file.
+fn offscreen(w int, h int) Surface ! GfxError
+    if (env.get("OS") else "") == "Windows_NT"
+        return private_surface(w, h)
+    s := make_surface(w, h)?
+    drop_file(s)
+    s
+
+fn release(s Surface)
+    unsafe
+        if (env.get("OS") else "") == "Windows_NT"
+            mem.free(s.base.offset(0 - GUARD))
+        else
+            munmap(s.base.offset(0 - GUARD), s.mapped)
+
 ## The pixels of `f` as `0xRRGGBB` numbers, row by row, drawn the way `run`
 ## draws them into a fresh surface and read back (std.gfx.9): a test of a
-## frame's pixels with no window. Windows uses a private buffer, not a file.
+## frame's pixels with no window.
 pub fn pixels(f gfx.Frame) List[int] ! GfxError
-    windows := (env.get("OS") else "") == "Windows_NT"
-    s := if windows then private_surface(f.w, f.h) else make_surface(f.w, f.h)?
-    if not windows
-        drop_file(s)
+    s := offscreen(f.w, f.h)?
     raster(s, f)
     mut out := List[int]()
     unsafe
@@ -434,8 +774,17 @@ pub fn pixels(f gfx.Frame) List[int] ! GfxError
                 g := q.offset(1).read().to_int()
                 b := q.offset(2).read().to_int()
                 out.push(r * 65536 + g * 256 + b)
-        if windows
-            mem.free(s.base.offset(0 - GUARD))
-        else
-            munmap(s.base.offset(0 - GUARD), s.mapped)
+    release(s)
     out
+
+## Nanoseconds to draw `f` once, the mean of `times` draws with no window
+## (std.gfx.16): what a frame costs `run`, without the wait for the display.
+pub fn draw_ns(f gfx.Frame, times int) int ! GfxError
+    requires times > 0
+    s := offscreen(f.w, f.h)?
+    start := time.mono_ns()
+    for _ in 0..times
+        raster(s, f)
+    spent := time.mono_ns() - start
+    release(s)
+    spent / times
