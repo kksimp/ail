@@ -1098,9 +1098,9 @@ GELU, and `res` gives `res + scale * v` with `res` read at the output's place.
 Weights widen exactly and sums are f32, within 4e-6 of the sum of the terms' magnitudes in the tests' shapes; `half` rounds
 the activations and f32 weights to half precision (within 2e-3; beyond 65504 a number becomes infinite) and is faster. The
 numbers are the GPU's, with no bit promise against the CPU. A size below 1, a negative padding or offset, a kernel that fits
-nowhere, or a buffer too small for the shape is a `GpuError` starting `std.gpu.69` from `job`; nothing runs. `out` may be `x` only
+nowhere, a filter of more than 2^20 numbers (`kh * kw * cin`), or a buffer too small for the shape is a `GpuError` starting `std.gpu.69` from `job`; nothing runs. `out` may be `x` only
 where the channels written are not channels read. It needs `dev.msl_simd()`, as std.gpu.68; elsewhere `open2` is a `GpuError`.
-For a convolution along one side with f32 weights, std.gpu.67's kernel is about as fast (ADR 1687 has the times).
+For a convolution along one side of a few input channels, std.gpu.67's kernel is faster (ADR 1687 has the times).
 `conv.source2(kind, narrow, portable)` is its MSL. `tools/gpu/test_conv2d.sh` runs the kernel as C++ against double precision;
 tests/cases/std_gpu_conv2d.ail checks its translation on every host and its numbers where a device runs it;
 `tools/gpu/layer/conv2dbench.ail` times it. *(ADR 1687)*
