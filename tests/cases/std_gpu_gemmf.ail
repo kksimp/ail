@@ -50,6 +50,59 @@ fn read_halves(b gpu.Buffer, n int) List[float]
         out.push(if h >= 32768 then -v else v)
     out
 
+## std.gpu.55: the MLX-shaped product on Q8_0 weights (`GemmX.fmt` 8, `gemm_x_job_q8`): 70 rows of 256 columns by 37 tokens
+## into columns 2 .. of a wider output, against the dequantised product computed here. A block's scale is 1/64 and its weights
+## are small integers, so every weight is exact in half precision.
+fn q8_case(dev gpu.Device) ! gpu.GpuError
+    rows := 70
+    cols := 256
+    ntok := 37
+    wide := rows + 3
+    mut wb := List[u8]()
+    mut wv := List[float]()
+    for r in 0..rows
+        for b in 0..cols / 32
+            wb.extend([0x00.to_u8(), 0x24.to_u8()])
+            for i in 0..32
+                q := (r * 7 + b * 5 + i * 3) % 201 - 100
+                wb.push(((q + 256) % 256).to_u8())
+                wv.push(q.to_float() / 64.0)
+    w := dev.upload(bytes.from_list(wb))?
+    xv := [((i * 13 + i / cols) % 17).to_float() / 8.0 - 1.0 for i in 0..ntok * cols]
+    x := dev.buffer(4 * ntok * cols)?
+    x.write_f32(xv)
+    bv := [(r % 9).to_float() / 4.0 for r in 0..rows + 2]
+    bias := dev.buffer(4 * (rows + 2))?
+    bias.write_f32(bv)
+    out := dev.buffer(4 * ntok * wide)?
+    for g in [
+        quant.GemmX(fmt: 8),
+        quant.GemmX(bm: 64, bn: 64, hmma: true, sgl: true, fmt: 8),
+        quant.GemmX(bm: 64, bn: 64, bk: 64, fmt: 8),
+        quant.GemmX(bn: 128, wm: 1, xf: true, fmt: 8),
+    ]
+        out.write_f32([7.0 for _i in 0..ntok * wide])
+        p := quant.gemm_x_pipeline(dev, g)?
+        dev.run_all([quant.gemm_x_job_q8(p, g, w, x, bias, out, rows, cols, ntok, true, wide, 2, [])])?
+        got := out.read_f32(ntok * wide)
+        for t in 0..ntok
+            for c in 0..wide
+                r := c - 2
+                v := got[t * wide + c]
+                if r < 0 or r >= rows
+                    assert(v == 7.0, "std.gpu.55: MLX-shaped {g.name()} wrote outside its slice")
+                    continue
+                mut s := bv[2 + r]
+                mut m := s.abs()
+                for k in 0..cols
+                    term := wv[r * cols + k] * xv[t * cols + k]
+                    s += term
+                    m += term.abs()
+                assert(
+                    (v - s).abs() <= 0.002 * m + 0.000001,
+                    "std.gpu.55: MLX-shaped {g.name()} token {t} row {r}: {v}, want {s}",
+                )
+
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu gemmf ok")
@@ -492,4 +545,6 @@ fn main() ! gpu.GpuError
                 kout.read_f32(12) == want,
                 "std.gpu.55: K-quant {fmt} half {halfk}: {kout.read_f32(12)}",
             )
+    if not dev.spirv()
+        q8_case(dev)?
     print("gpu gemmf ok")

@@ -43,6 +43,7 @@ fn case(
     pos0 int,
     ntok int,
     nc int,
+    win int,
 ) float ! gpu.GpuError
     nh := nkv * rep
     full := pos0 + ntok
@@ -64,7 +65,16 @@ fn case(
     mut jobs := [gpu.Job(
         p: p,
         bufs: [qb, kc, vc, out, part],
-        consts: [pos0, ntok, nkv, rep, sb, stride, nc, span],
+        consts: if f.win then [pos0, ntok, nkv, rep, sb, stride, nc, span, win] else [
+            pos0,
+            ntok,
+            nkv,
+            rep,
+            sb,
+            stride,
+            nc,
+            span,
+        ],
         n: quant.attn_flash_mx_tgs(f, ntok, nkv, rep, nc) * 32 * f.nsg,
         tg: 32 * f.nsg,
     )]
@@ -80,24 +90,28 @@ fn case(
     got := out.read_f32(ntok * nh * hd)
     mut worst := 0.0
     for t in 0..ntok
-        n := pos0 + t + 1
+        first := if win > 0 then (t - win).max(0) else 0
+        n := if win > 0 then (pos0 + t + 1).min(t + win + 1) else pos0 + t + 1
         for h in 0..nh
             kvh := h / rep
             mut s := List[float]()
             mut mx := -1.0e30
             for pp in 0..n
+                if pp < first
+                    s.push(0.0)
+                    continue
                 mut d := 0.0
                 for e in 0..hd
                     d += q[t * stride + h * hd + e] * ks[(pp * nkv + kvh) * hd + e]
                 s.push(d * scale)
                 mx = mx.max(d * scale)
             mut tot := 0.0
-            for pp in 0..n
+            for pp in first..n
                 s[pp] = (s[pp] - mx).exp()
                 tot += s[pp]
             for e in 0..hd
                 mut o := 0.0
-                for pp in 0..n
+                for pp in first..n
                     o += s[pp] * vs[(pp * nkv + kvh) * hd + e]
                 worst = worst.max((got[(t * nh + h) * hd + e] - o / tot).abs())
     worst
@@ -134,10 +148,15 @@ fn main() ! gpu.GpuError
             [64, 4, 1, 5, 3, 2],
             [128, 2, 6, 0, 1, 1],
         ]
-            err := case(dev, f, c[0], c[1], c[2], c[3], c[4], c[5])?
+            err := case(dev, f, c[0], c[1], c[2], c[3], c[4], c[5], 0)?
             bound := if f.qh or f.qt then 0.002 else 0.0001
             assert(
                 err <= bound,
                 "flash mx {f.name(c[0])} hd {c[0]} nkv {c[1]} rep {c[2]} pos0 {c[3]} ntok {c[4]} nc {c[5]}: off by {err}",
             )
+    # the symmetric window: hd, nkv, rep, pos0, ntok, parts, win
+    for c in [[128, 2, 2, 0, 64, 1, 5], [128, 2, 2, 374, 375, 1, 128], [64, 2, 3, 300, 64, 3, 17], [64, 1, 2, 20, 21, 1, 0]]
+        f := quant.FlashMx(win: true)
+        err := case(dev, f, c[0], c[1], c[2], c[3], c[4], c[5], c[6])?
+        assert(err <= 0.0001, "flash mx window {c[6]} hd {c[0]} pos0 {c[3]} ntok {c[4]} nc {c[5]}: off by {err}")
     print("gpu flash mx ok")

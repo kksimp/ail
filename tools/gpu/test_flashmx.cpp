@@ -120,12 +120,13 @@ template <class A, class B, class C> static void simdgroup_multiply_accumulate(S
 }
 #include "flashmx.cpp.h"
 
-struct Case { int nkv, rep, pos0, ntok, nc; };
+// with FM_WIN, `win` (0: none), and `nk` above 0 the non-causal form: `nk` key positions, `pos0` `nk - 1`, `span` `nk`
+struct Case { int nkv, rep, pos0, ntok, nc, win = 0, nk = 0; };
 
 static int run(const Case &cs, std::mt19937 &rng, double &worst) {
     const int D = FM_D;
     std::uniform_real_distribution<float> un(-1.0f, 1.0f);
-    int nh = cs.nkv * cs.rep, full = cs.pos0 + cs.ntok, qstride = nh * D + 2 * cs.nkv * D;
+    int nh = cs.nkv * cs.rep, full = cs.nk ? cs.nk : cs.pos0 + cs.ntok, qstride = nh * D + 2 * cs.nkv * D;
     std::vector<float> qkv(size_t(cs.ntok) * qstride, NAN);
     for (int t = 0; t < cs.ntok; t++)
         for (int e = 0; e < nh * D; e++) qkv[size_t(t) * qstride + e] = un(rng);
@@ -139,7 +140,7 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst) {
     std::vector<float> part(size_t(cs.ntok) * nh * cs.nc * (D + 4), NAN);
     float scale = 1.0f / std::sqrt(float(D));
     int sb = as_type<int>(scale);
-    int span = ((full + cs.nc - 1) / cs.nc + FM_BK - 1) / FM_BK * FM_BK;
+    int span = cs.nk ? cs.nk : ((full + cs.nc - 1) / cs.nc + FM_BK - 1) / FM_BK * FM_BK;
     int nrb = (cs.ntok * cs.rep + FM_RPT - 1) / FM_RPT;
     int ngroups = cs.nkv * nrb * cs.nc;
     static std::vector<char> stacks(size_t(FM_NT) << 18);
@@ -162,8 +163,11 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst) {
                 my_sg = tid / 32;
                 my_lane = tid % 32;
                 const Case &c = *L.cs;
-                attn_flash_mx(L.q, L.k, L.v, L.o, L.p, c.pos0, c.ntok, c.nkv, c.rep, L.sb, L.qs, c.nc, L.span, uint(L.g), uint(tid),
-                              uint(tid / 32), uint(tid % 32));
+                attn_flash_mx(L.q, L.k, L.v, L.o, L.p, c.pos0, c.ntok, c.nkv, c.rep, L.sb, L.qs, c.nc, L.span,
+#if FM_WIN
+                              c.win,
+#endif
+                              uint(L.g), uint(tid), uint(tid / 32), uint(tid % 32));
                 (*donep)[tid] = true;
                 progress++;
             }, 0);
@@ -205,25 +209,31 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst) {
     int bad = 0;
     for (int t = 0; t < cs.ntok; t++)
         for (int h = 0; h < nh; h++) {
-            int kvh = h / cs.rep, n = cs.pos0 + t + 1;
+            int kvh = h / cs.rep, n = cs.nk ? cs.nk : cs.pos0 + t + 1;
+            // the positions this query sees: `first ..< n`
+            int first = 0;
+            if (cs.win > 0) {
+                first = max(0, t - cs.win);
+                n = min(n, t + cs.win + 1);
+            }
             const float *q = qkv.data() + size_t(t) * qstride + h * D;
             std::vector<double> s(n);
             double mx = -INFINITY;
-            for (int p = 0; p < n; p++) {
+            for (int p = first; p < n; p++) {
                 double d = 0.0;
                 for (int e = 0; e < D; e++) d += double(q[e]) * double(kc[(size_t(p) * cs.nkv + kvh) * D + e]);
                 s[p] = d * double(scale);
                 mx = max(mx, s[p]);
             }
             double tot = 0.0;
-            for (int p = 0; p < n; p++) {
+            for (int p = first; p < n; p++) {
                 s[p] = std::exp(s[p] - mx);
                 tot += s[p];
             }
             for (int e = 0; e < D; e++) {
                 double o = 0.0;
-                for (int p = 0; p < n; p++) o += s[p] * double(vc[(size_t(p) * cs.nkv + kvh) * D + e]);
-                o /= tot;
+                for (int p = first; p < n; p++) o += s[p] * double(vc[(size_t(p) * cs.nkv + kvh) * D + e]);
+                if (tot > 0.0) o /= tot;
                 double got = out[(size_t(t) * nh + h) * D + e];
                 double err = std::fabs(got - o);
                 if (!(err <= bound)) {
@@ -245,6 +255,19 @@ int main() {
     };
     int bad = 0;
     double worst = 0.0;
+#if FM_WIN
+    // nkv, rep, pos0, ntok, nc, win, nk
+    Case windowed[] = {
+        {2, 2, 374, 375, 1, 128, 375}, {2, 2, 374, 375, 1, 0, 375}, {2, 6, 0, 64, 1, 5, 0},   {2, 6, 300, 64, 3, 17, 0},
+        {1, 4, 199, 200, 4, 16, 200},  {2, 2, 99, 130, 1, 8, 100},  {1, 1, 0, 1, 1, 128, 0}, {2, 6, 113, 64, 1, 128, 114},
+    };
+    for (const Case &cs : windowed) {
+        int b = run(cs, rng, worst);
+        if (b) printf("flash mx: win %d nk %d nkv %d rep %d pos0 %d ntok %d nc %d: %d wrong\n", cs.win, cs.nk, cs.nkv, cs.rep,
+                      cs.pos0, cs.ntok, cs.nc, b);
+        bad += b;
+    }
+#endif
     for (const Case &cs : cases) {
         int b = run(cs, rng, worst);
         if (b) printf("flash mx: nkv %d rep %d pos0 %d ntok %d nc %d: %d wrong\n", cs.nkv, cs.rep, cs.pos0, cs.ntok, cs.nc, b);

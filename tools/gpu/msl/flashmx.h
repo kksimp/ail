@@ -26,6 +26,10 @@
 //   0: `simdgroup_load` of half fragments (float x half products)
 //   FM_QT 1: the queries in threadgroup memory as half (MLX's), a fragment loaded for each product instead of held in 32
 //   registers a lane (the queries rounded to half)
+//   FM_WIN 1: a symmetric window (kksimp/ail#2902): constant 13, `win`, above 0 limits query token `t` (its index in the
+//   batch) to positions `t - win .. t + win`, besides the causal limit `pos0 + t` (for no causal limit, `pos0` is `nk - 1`
+//   and `span` is `nk`); 0: no window. The block walk covers the threadgroup's own window only. A query with no position in
+//   its window gets zeros.
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -53,6 +57,9 @@ using namespace metal;
 #endif
 #ifndef FM_QT
 #define FM_QT 0
+#endif
+#ifndef FM_WIN
+#define FM_WIN 0
 #endif
 #if FM_QH && (FM_KF || FM_QT)
 #error "FM_QH is for queries in registers with half fragments"
@@ -120,6 +127,9 @@ kernel void attn_flash_mx(
     constant int &qstride [[buffer(10)]],
     constant int &nc [[buffer(11)]],
     constant int &span [[buffer(12)]],
+#if FM_WIN
+    constant int &win [[buffer(13)]],
+#endif
     uint g [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -142,6 +152,16 @@ kernel void attn_flash_mx(
     int hi = min(lo + span, pos0 + min(ntok - 1, (r0 + FM_RPT - 1) / rep) + 1);
     int sr0 = r0 + int(sg) * 8 * FM_TR;
     int shi = sr0 < nr ? min(hi, pos0 + min(ntok - 1, (sr0 + 8 * FM_TR - 1) / rep) + 1) : lo;
+#if FM_WIN
+    // the walk from the first token's window to the last token's; a SIMD group also skips the blocks below its own (`slo`)
+    int slo = lo;
+    if (win > 0) {
+        hi = min(hi, min(ntok - 1, (r0 + FM_RPT - 1) / rep) + win + 1);
+        shi = min(shi, min(ntok - 1, (sr0 + 8 * FM_TR - 1) / rep) + win + 1);
+        slo = max(lo, sr0 / rep - win);
+        lo = max(lo, r0 / rep - win);
+    }
+#endif
     // this lane's two numbers of an 8 x 8 fragment: row `fm`, columns `fn` and `fn + 1` (MLX `BaseMMAFrag::get_coord`); the
     // four lanes of a row differ in lane bits 0 and 3
     int qid = int(lane) / 4;
@@ -201,6 +221,9 @@ kernel void attn_flash_mx(
 #endif
         // a SIMD group whose rows all end before the block only waits at the barriers
         if (kb >= shi) continue;
+#if FM_WIN
+        if (kb + FM_BK <= slo) continue;
+#endif
         // the scores: S[i][j] = Q[i] K^T, block slice j (positions kb + 8 j ..), from the tile transposed
         simdgroup_float8x8 s[FM_TR][FM_NB];
         FM_UNROLL for (int i = 0; i < FM_TR; i++)
@@ -245,6 +268,12 @@ kernel void attn_flash_mx(
                 float2 sv = FM_EL(s[i][j]);
                 sv.x = p <= qp[i] && p < hi ? sv.x : FM_NEG;
                 sv.y = p + 1 <= qp[i] && p + 1 < hi ? sv.y : FM_NEG;
+#if FM_WIN
+                if (win > 0) {
+                    sv.x = p >= rt[i] - win && p <= rt[i] + win ? sv.x : FM_NEG;
+                    sv.y = p + 1 >= rt[i] - win && p + 1 <= rt[i] + win ? sv.y : FM_NEG;
+                }
+#endif
                 FM_EL(s[i][j]) = sv;
                 mx = max(mx, max(sv.x, sv.y));
             }
@@ -287,7 +316,11 @@ kernel void attn_flash_mx(
     FM_UNROLL for (int i = 0; i < FM_TR; i++) {
         if (qp[i] < 0) continue;
         if (nc == 1) {
+#if FM_WIN
+            float inv = l[i] > 0.0f ? 1.0f / l[i] : 0.0f;
+#else
             float inv = 1.0f / l[i];
+#endif
             device float *op = out + ulong(rt[i]) * ulong(nh * FM_D) + ulong(rh[i] * FM_D + fn);
             FM_UNROLL for (int k = 0; k < FM_ND; k++) *(device float2 *)(op + 8 * k) = FM_EL(mo[i][k]) * inv;
         } else {
