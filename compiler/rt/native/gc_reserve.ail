@@ -1,0 +1,121 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `gc.reserve(mb)` (mem.gc.13, ADR 1695): free heap pages that are in memory before the program needs them. A page
+## written for the first time is a fault, and in a parallel region every thread waits on the ones of the others. Names
+## here start with `rs_`.
+
+# Words of the heap state block.
+## The free pages a collection keeps (`hg_release`), 0 when the program asked for none.
+RS_PAGES := 499
+## The addresses still to touch: from `RS_AT` to `RS_END`. Read and written under the allocation lock.
+RS_AT := 501
+RS_END := 502
+## The bytes a caller touches between two looks at `RS_AT`, a multiple of Linux's 2 MiB huge pages.
+RS_PIECE := 4194304
+
+## Make sure `mb` megabytes of free heap pages are in memory, and keep that many from now on; 0 keeps none. Callers
+## at the same time share the touching: each takes pieces until none is left.
+fn gc_reserve(mb int)
+    if mb < 0 or mb > 1048576
+        os_usage_trap("mem.gc.13", "gc.reserve takes 0 to 1048576 megabytes")
+    rs_lock()
+    rs_find((mb * 1048576 + PAGE - 1) / PAGE)
+    mut at := rs_take()
+    while at != 0
+        end := hs(RS_AT)
+        rs_unlock()
+        rs_touch(at, end)
+        # A collection that waits for this thread runs here (`lock` parks).
+        rs_lock()
+        at = rs_take()
+    rs_unlock()
+
+fn rs_lock()
+    if load64(global(MULTI)) != 0
+        lock(global(ALLOC_LOCK))
+        atomic_store(global(ALLOC_OWNER), thread_id())
+
+fn rs_unlock()
+    if load64(global(MULTI)) != 0
+        atomic_store(global(ALLOC_OWNER), 0)
+        unlock(global(ALLOC_LOCK))
+
+## Take the next piece: its start, its end now in `RS_AT`; 0 when none is left. The caller holds the lock.
+fn rs_take() int
+    at := hs(RS_AT)
+    end := hs(RS_END)
+    if at >= end
+        return 0
+    hset(RS_AT, ((at + RS_PIECE) / RS_PIECE * RS_PIECE).min(end))
+    at
+
+## Have `want` free pages: the lowest ones, those given back to the system counted as in use again, and new ones at
+## the heap's top for the rest, up to the memory cap (`run.limit.2`) and the heap's region. What is not in memory yet
+## joins the addresses to touch. The caller holds the lock.
+fn rs_find(want int)
+    hset(RS_PAGES, want)
+    if want == 0
+        return
+    # Pages a sweep still owes may be free ones (ADR 1540).
+    gc_lazy_finish(true)
+    base := hs(H_BASE)
+    pt := hs(H_PAGES)
+    pm := hs(H_PMARK)
+    top_i := (hs(H_TOP) - base) / PAGE
+    mut have := 0
+    mut from := 0
+    mut to := 0
+    mut i := 0
+    while i < top_i and have < want
+        t := load64(pt + 8 * i)
+        if t == 0
+            have += 1
+            if load8(pm + i) == HG_GIVEN
+                p := base + i * PAGE
+                hg_reuse(p, 1)
+                if from == 0
+                    from = p
+                to = p + PAGE
+            i += 1
+        else
+            i += if t.bit_and(255) == 2 then t.shr(8) else 1
+    if have < want
+        mut most := hs(H_LIMIT)
+        cap := load64(global(LIM_CAP))
+        if cap > 0
+            most = most.min(base + cap)
+        n := (want - have).min((most - hs(H_TOP)) / PAGE)
+        if n > 0
+            if from == 0
+                from = hs(H_TOP)
+            to = hs(H_TOP) + n * PAGE
+            heap_commit(to)
+            hset(H_TOP, to)
+            # Free runs of any length may exist again, and the index does not know the new one.
+            hset(H_NOFIT, 0)
+            hr_invalidate()
+    if from == 0
+        return
+    # A piece another caller has not taken yet stays in the range; touching a page twice does nothing.
+    if hs(RS_AT) < hs(RS_END)
+        from = from.min(hs(RS_AT))
+        to = to.max(hs(RS_END))
+    hset(RS_AT, from)
+    hset(RS_END, to)
+
+## Bring the pages from `a` to `e` into memory without changing what they hold: another thread may have taken some
+## already. Linux writes to every page itself (`madvise` with `MADV_POPULATE_WRITE`, 23, Linux 5.14 and later); where
+## that is refused, and on macOS and Windows, an atomic add of 0 to a word of each page does.
+fn rs_touch(a int, e int)
+    if target() < 2
+        # A start on a page of the system: ARM64 Linux has pages of up to 64 KiB.
+        page := os_pick(4096, 65536, 0)
+        first := a / page * page
+        if syscall(os_pick(28, 233, 0), first, e - first, 23, 0, 0, 0) == 0
+            return
+    page := os_pick(4096, 4096, 16384)
+    mut p := a
+    while p < e
+        atomic_add(p, 0)
+        p = p / page * page + page
