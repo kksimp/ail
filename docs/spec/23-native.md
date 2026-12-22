@@ -1336,11 +1336,11 @@ A comprehension that calls them more than once, or that reads a list through a
 field (native.bce.20), runs on lanes as the index loop does:
 
 ```ail tool=perf,--explain,relu_sq,FILE expect=elements rules=native.vec.12
-fn relu_sq(y List[float]) List[float]
-    [y[i].max(0.0) * y[i].max(0.0) for i in 0..y.len()]
+fn relu_sq(y List[float], n int) List[float]
+    [y[i].max(0.0) * y[i].max(0.0) for i in 0..n]
 
 fn main()
-    print(relu_sq([1.5, -2.0, 0.5, 3.0, -1.0]))
+    print(relu_sq([1.5, -2.0, 0.5, 3.0, -1.0], 5))
 ```
 
 ```ail tool=perf,--explain,with_field,FILE expect=elements rules=native.vec.4,native.bce.20
