@@ -1500,18 +1500,6 @@ fn tree_stamp(tag str, root str, capped bool) str?
         return none
     st.lines.sorted().join("\n")
 
-## Whether a directory named `name` can hold a module: `use a.b` names directories by identifiers (mod.use.1), so
-## `.git`, `node-modules` or `build output` can't, and are not walked. A program in a folder beside large trees
-## (a drive's root, `E:\AIL` beside checkouts) was hashed file by file before every build (#2502).
-fn module_dir_name(name str) bool
-    cs := name.chars()
-    if cs.len() == 0 or cs[0].is_digit()
-        return false
-    for c in cs
-        if not (c.is_alpha() or c.is_digit() or c == '_')
-            return false
-    true
-
 ## native.build.5: walks only the directories a module can be in, following a symbolic link to one (an edit behind
 ## a linked module directory is a new key), up to 16 levels down. Stops once a capped tree is over the limits.
 fn stamp_tree(mut st Stamp, tag str, dir str, depth int)
@@ -1525,7 +1513,7 @@ fn stamp_tree(mut st Stamp, tag str, dir str, depth int)
             text := fs.read_text(f) else continue
             st.bytes += text.len()
             st.lines.push("{tag} {f} {hash.sha256(text)}")
-        elif depth < 16 and module_dir_name(name)
+        elif depth < 16 and load.module_dir_name(name)
             meta := fs.metadata(f) else continue
             if meta.is_dir
                 stamp_tree(mut st, tag, f, depth + 1)
@@ -1804,10 +1792,14 @@ fn check_cmd(rest List[str])
         io.eprint("error: {err.message}")
         io.exit(2)
         return
+    # check.out.6: `ail check DIR` reads the package's modules that no import reaches too.
+    extra := if summary then load.unimported(loaded, paths[0]) else []
+    if extra.len() > 0
+        loaded = load.load_whole(paths[0], std, Map[str, str](), extra) else loaded
     if [d for d in loaded.diags if not d.rule.starts_with("ct.")].len() == 0
         user := user_derive_texts(loaded, paths[0])
         if user.len() > 0
-            loaded = load.load_derived(paths[0], std, user) else loaded
+            loaded = load.load_whole(paths[0], std, user, extra) else loaded
     mut found := [load.shown_syntax(d) for d in loaded.diags]
     # check.tests.1: the tests step keys its tests by the effect sets of this one check.
     mut fx_sets := List[List[str]]()
@@ -1870,7 +1862,9 @@ fn check_cmd(rest List[str])
         count := [f for f in loaded.program.fns if f.pos.line < 1073741824].len()
         print("ok {paths[0]}: {count} functions, {n_warn} warnings")
         # check.tests.1 (ADR 1190): the tests with no stored pass run now; a failing test is exit status 1.
-        if not no_tests and checktests.run(loaded, paths[0], force_tests, fx_sets) != 0
+        # The tests step sees the program the root module imports, as it did before check.out.6.
+        tested := if extra.len() > 0 then (load.load(paths[0], std) else loaded) else loaded
+        if not no_tests and checktests.run(tested, paths[0], force_tests, fx_sets) != 0
             io.exit(1)
     if n_err > 0
         io.exit(2)
