@@ -13,7 +13,7 @@ import unittest
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "macshare.py")
 
 
-class Share(unittest.TestCase):
+class Case(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="macshare-test-")
         self.t = 1_800_000_000
@@ -157,7 +157,11 @@ class Share(unittest.TestCase):
         self.tick()
         self.assertIn(h, self.running())  # the name alone is not a model run
         self.cli("release", h)
-        self.mac["procs"] = {"999999": [1, 90.0, "x", "llama-bench"]}
+        self.mac["procs"] = {"999999": [1, 99.0, "x", "/w/music-flux/Ail-LLM/seed build /w/Ail-LLM/src/main.ail"]}
+        h = self.ask("ail", "--cpu", "4")
+        self.assertIn(h, self.running())  # nor is a build in a folder with that name
+        self.cli("release", h)
+        self.mac["procs"] = {"999999": [1, 90.0, "x", "/w/Ail-LLM/build/ail-llm run m"]}
         h = self.ask("ail", "--cpu", "4")
         self.assertNotIn(h, self.running())
         self.mac["procs"] = {"999999": [1, 2.0, "x", "python3 -m mlx_lm.server"]}  # idle

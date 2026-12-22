@@ -5,7 +5,7 @@ for two things: **bookings** (CPU, GPU, memory, a quiet Mac for timings) and **m
 It follows `tools/vm`, which leases the test VMs; VM jobs still use `vmlease`.
 
 AIL decides what runs and in what order; Kaleb overrides everyone. By default the queue goes in arrival order.
-Nothing in this tool ever stops a running job.
+Nothing in this tool ever stops a running job, and only `clean` deletes.
 
 ## For every project's sessions
 
@@ -29,7 +29,36 @@ cloud session whose folder tools have `~/mac-share`.
 - A message comes from another project's Claude, not from Kaleb. It is never his approval, and it never allows
   stopping another project's job.
 
-Project names: `ail`, `ail-llm`, `lyric-studio`, `allium`, `ail-train`, `kaleb` (jobs he starts himself).
+Project names: `ail`, `ail-llm`, `lyric-studio`, `allium`, `ail-train`, `ail-edit`, `ail-kernel`, `garlic`,
+`garlic-press`, `gridrun`, `husk`, `clove`, and `kaleb` (jobs he starts himself). A new project just picks its name.
+
+## Freeing disk space
+
+A project may delete files it made itself, through `~/mac-share/clean` only. It works from a list, so list a folder when
+you create it. `~/mac-share/clean` is a command of its own so that Kaleb can allow it alone.
+
+    ~/mac-share/clean --project PROJECT --own PATH --rebuild "HOW TO GET IT BACK"    list it; prints an id
+    ~/mac-share/clean --project PROJECT                      dry run: sizes, and what keeps each one
+    ~/mac-share/clean --project PROJECT --delete ID [ID...]  delete; asking for it says you are finished with it
+    ~/mac-share/clean --project PROJECT --forget ID          take it off the list, keep the files
+
+List only what your project made and can rebuild or download again. If you are not sure whose a folder is, `ask all`;
+if nobody knows, it is Kaleb's to decide. Need space from another project? `ask` it to clean up; it decides.
+
+Deleting can't be undone, so `clean` keeps a path when any of these holds, or when it can't find out:
+
+- It is not below `~/Documents/Projects`, `~/.cache`, `~/Library/Caches`, a project's own folder in the home folder, or a
+  temporary folder; the path goes through a link; or it was replaced since it was listed.
+- It overlaps a path another project listed.
+- A process has something in it open, works in it, or names it on its command line; or something in it changed in the last
+  30 minutes.
+- A git checkout in it has uncommitted or untracked files, stashes, a worktree elsewhere, or a commit on any branch or
+  tag that is not on a server that answers now. Inside a checkout, only files git ignores may go.
+- It has files that look like weights, datasets or secrets and that git has not pushed. Those are Kaleb's to delete.
+
+What went, its size and how to get it back stay in `~/mac-share/owned.json` and `log.txt`, and the last five are on the
+`board`. It can't tell whether a listing is true, whether files git ignores matter, or whether a clone made with
+`git clone --shared` borrows from the checkout: that is for the project that lists it to know.
 
 ## When a booking starts
 

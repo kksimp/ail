@@ -22,13 +22,14 @@
     macshare hold MINUTES [REASON] --project P    start nothing new; running jobs go on
     macshare resume --project P            end a hold
     macshare policy KEY=VALUE --project P
+  Disk space (cleanup.py): `macshare clean ...` or ~/mac-share/clean, for files a project listed as its own
   Broker (the Mac's launchd agent):
     macshare tick           one pass: read the inbox, end finished bookings, grant
 
 Commands never edit shared state: each drops one file in ~/mac-share/inbox/, and a pass of the broker, under a lock,
 is the only writer of state.json, messages.json and log.txt. On the Mac every command runs a pass itself, so answers are immediate; the
 launchd agent (every 15 s) serves sessions that reach the folder only through folder tools (~/mnt/mac-share).
-Nothing here ever stops a job. Projects are names, not logins: `deciders` is a rule for well-behaved sessions, not a
+Nothing here ever stops a job, and only `clean` deletes. Projects are names, not logins: `deciders` is a rule for well-behaved sessions, not a
 lock. Python 3.9 standard library only (the Mac's python3). MACSHARE_FAKE, MACSHARE_NOW, MACSHARE_POLL: tests.
 """
 import argparse
@@ -75,6 +76,7 @@ def store_dir():
 D, LOCAL = store_dir()  # LOCAL: this process runs on the Mac, so it may run a broker pass and its pid means something
 STATE = os.path.join(D, "state.json")
 MSGS = os.path.join(D, "messages.json")
+OWNED = os.path.join(D, "owned.json")
 INBOX = os.path.join(D, "inbox")
 LOG = os.path.join(D, "log.txt")
 
@@ -355,9 +357,61 @@ def cmd_board(_a):
             when = "until " + clock(b["until"]) if title == "running" else "%d min, asked %s" % (b["minutes"], clock(b["asked"]))
             print("  %s %s%s: %s (%s) %s%s" % (b["id"], b["project"], "/" + b["session"] if b["session"] else "",
                                              b["purpose"], size(b), when, "; " + b["note"] if b.get("note") else ""))
+    for o in owned_files()["gone"][-5:]:
+        print("deleted %s: %s %s, %d MB; back with: %s" % (clock(o["deleted"]), o["project"], o["path"], o["size"] >> 20,
+                                                           o["rebuild"]))
     asks = [m for m in load(MSGS, []) if m.get("open")]
     for m in asks:
         print("open ask %s, %s to %s, %s: %s" % (m["id"], m["from"], m["to"], clock(m["at"]), m["text"][:200]))
+
+
+def owned_files():
+    return load(OWNED, {"live": [], "gone": []})
+
+
+def cmd_clean(a):
+    import cleanup as c
+    if not LOCAL:
+        die("clean runs on the Mac only; ask a session there")
+    project, owned = slug(a.project), owned_files()
+    if a.own:
+        if len(a.rebuild.strip()) < 10:
+            die("--rebuild must say how to get it back: the command, or where to download it")
+        try:
+            path = os.path.normpath(os.path.join(os.getcwd(), os.path.expanduser(a.own)))
+            c.place(path)
+            c.overlap(path, owned)
+        except c.Refused as e:
+            die("not listed: %s" % e, 3)
+        oid = new_id()
+        send("own", id=oid, project=project, path=path, rebuild=a.rebuild.strip()[:300], identity=c.identity(path))
+        if not [o for o in owned_files()["live"] if o["id"] == oid]:
+            die("not listed: another project listed an overlapping path just now", 3)
+        print(oid)
+        return
+    mine = {o["id"]: o for o in owned["live"] if o["project"] == project}
+    picked = a.delete or ([a.forget] if a.forget else list(mine))
+    for oid in picked:
+        if oid not in mine:
+            die("%s is not on %s's list" % (oid, project), 3)
+    if a.forget:
+        send("disown", id=a.forget, project=project)
+        return
+    if not mine:
+        print("%s has listed nothing" % project)
+    refused = 0
+    for oid in dict.fromkeys(picked):
+        o = mine[oid]
+        try:
+            size = c.delete(o, owned) if a.delete else c.check(o, owned)
+            print("%s %s: %s %s" % (oid, o["path"], c.mb(size), "deleted" if a.delete else "can be deleted"))
+            if a.delete:
+                send("cleaned", id=oid, project=project, size=size)
+        except (c.Refused, OSError, subprocess.TimeoutExpired, ValueError) as e:
+            refused += 1
+            print("%s %s: kept, %s" % (oid, o["path"], e))
+    if refused and a.delete:
+        sys.exit(3)
 
 
 # ---------------------------------------------------------------- the broker: one pass at a time, on the Mac
@@ -393,6 +447,8 @@ def machine():
     m["load"] = os.getloadavg()[0]
     m["cores"] = os.cpu_count() or 4
     m["discord"] = any("Discord.app/Contents/MacOS/Discord" in p[3] for p in m["procs"].values())
+    if fake:  # tests need real pids, but this machine's own work must not decide what they see
+        m["procs"] = {pid: (p[0], 0.0, p[2], "") for pid, p in m["procs"].items()}
     for pid, p in fake.pop("procs", {}).items():
         m["procs"][int(pid)] = tuple(p)
     m.update(fake)
@@ -407,9 +463,11 @@ def unbooked(s, m):
     """A busy process like Kaleb's own model runs that no booking started: 'pid 123 (name)' or ''."""
     ours = {int(pid) for b in s["running"] for pid in b["pids"]}
     for pid, (_, cpu, _, command) in m["procs"].items():
-        # a macshare command that only names a project (`--project ail-llm`) is not a model run
-        if (cpu < s["policy"]["yield_cpu_pct"] or "macshare.py" in command
-                or not re.search(s["policy"]["yield_to"], command, re.I)):
+        # The program and its first words, without their folders: a build in a folder named Ail-LLM is not a model run,
+        # and neither is a macshare command that names a project.
+        words = " ".join(os.path.basename(w) for w in command.split()[:4])
+        if (cpu < s["policy"]["yield_cpu_pct"] or "macshare.py" in words
+                or not re.search(s["policy"]["yield_to"], words, re.I)):
             continue
         up, seen = pid, set()
         while up in m["procs"] and up not in ours and up not in seen:
@@ -432,6 +490,25 @@ def post(msgs, sender, to, kind, text, **more):
     msgs.append(dict(more, id=more.get("id") or new_id(), to=to, kind=kind, text=text, at=now(), read=[]))
     msgs[-1]["from"] = sender
     log("%s %s %s -> %s" % (kind.upper(), msgs[-1]["id"], sender, to))
+
+
+def apply_owned(owned, m):
+    import cleanup as c
+    if m["op"] == "own":
+        try:
+            c.overlap(m["path"], owned)
+        except c.Refused:
+            return
+        owned["live"].append(dict({k: m[k] for k in ("id", "project", "path", "rebuild", "identity")}, at=now()))
+        log("OWN %s [%s] %s (back with: %s)" % (m["id"], m["project"], m["path"], m["rebuild"]))
+        return
+    for o in [o for o in owned["live"] if o["id"] == m["id"] and o["project"] == m["project"]]:
+        owned["live"].remove(o)
+        if m["op"] == "cleaned":
+            owned["gone"] = (owned["gone"] + [dict(o, size=m["size"], deleted=now())])[-500:]
+            log("DELETED %s [%s] %s, %d MB (back with: %s)" % (o["id"], o["project"], o["path"], m["size"] >> 20, o["rebuild"]))
+        else:
+            log("DISOWN %s [%s] %s" % (o["id"], o["project"], o["path"]))
 
 
 def apply(s, msgs, m, mac):
@@ -526,13 +603,17 @@ def one_pass():
     for key, value in (("queue", []), ("running", []), ("recent", []), ("policy", {}), ("hold", None)):
         s.setdefault(key, value)
     s["policy"] = dict(DEFAULT_POLICY, **s["policy"])
-    p, msgs = s["policy"], load(MSGS, [])
+    p, msgs, owned = s["policy"], load(MSGS, []), owned_files()
     done = []
     for name in sorted(n for n in os.listdir(INBOX) if not n.startswith(".")):
         path = os.path.join(INBOX, name)
         try:
             with open(path) as f:
-                apply(s, msgs, json.load(f), mac)
+                m = json.load(f)
+            if m["op"] in ("own", "disown", "cleaned"):
+                apply_owned(owned, m)
+            else:
+                apply(s, msgs, m, mac)
         except (ValueError, KeyError, TypeError, AttributeError) as e:
             log("BAD %s: %r" % (name, e))
         done.append(path)
@@ -578,6 +659,7 @@ def one_pass():
         ", Discord open" if mac["discord"] else "")
     save(STATE, s)
     save(MSGS, [m for m in msgs if m.get("open") or t - m["at"] < KEEP_MESSAGES_S])
+    save(OWNED, owned)
     for path in done:  # only now: a pass that dies before saving leaves its messages for the next one
         os.remove(path)
     if os.path.exists(LOG) and os.path.getsize(LOG) > 1 << 20:
@@ -638,6 +720,12 @@ def main(argv):
     command("hold", cmd_decide, "minutes", project=True).add_argument("reason", nargs="?", default="")
     command("resume", cmd_decide, project=True)
     command("policy", cmd_decide, "kv", project=True)
+    sp = command("clean", cmd_clean, project=True)
+    what = sp.add_mutually_exclusive_group()
+    what.add_argument("--own", default="", metavar="PATH")
+    what.add_argument("--delete", nargs="+", default=[], metavar="ID")
+    what.add_argument("--forget", default="", metavar="ID")
+    sp.add_argument("--rebuild", default="", metavar="TEXT")
     command("tick", tick)
     a = ap.parse_args(argv)
     a.cmd = cmd
