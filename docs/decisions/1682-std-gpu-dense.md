@@ -72,3 +72,17 @@ One decoder token, f16 weights, `tools/gpu/layer/decbench.ail`, best of 5. Two t
 
 A whole decoder token (4 such layers with self and cross attention, no GELU, then the logits) takes 4.75 ms; it took 8.19 ms when one
 token used the tile.
+
+RTX 3070 (CUDA, Windows, driver 621.47), 2026-12-22, `densebench.ail` at 04d847f3, milliseconds a layer:
+
+| Product | 1,500 tokens | 32 tokens | 8 tokens | 1 token |
+|---|---|---|---|---|
+| f16 | 25.73 | 1.400 | 2.095 | 0.229 |
+| bf16 | 22.86 | 1.409 | 2.076 | 0.221 |
+| f16, `half` | 12.37 | 1.196 | 1.670 | 0.218 |
+| bf16, `half` | 12.37 | 1.199 | 1.671 | 0.221 |
+| `conv_win_f32`, weights widened to f32, no GELU, 128 x 128 tiles | 13.95 | | | |
+
+So there the tile is the wrong one for f32 sums: it takes 1.8 times as long as the plain 128 x 128 tile, and the 8-token tile takes longer than
+a full 32-token one. Until that is fixed, `half` is the fast form on CUDA where its rounding is acceptable, and `conv_win_f32` where the
+sums must be f32 and the memory for widened weights is there.
