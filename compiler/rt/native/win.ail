@@ -1169,7 +1169,9 @@ fn win_wait(a int, v int, ms int)
     if f == 0
         win_poll(a, v, ms)
         return
-    cmp := win_tmp()
+    # Its own bytes of the scratch (no call uses them): a wait inside `lock` or `blocked_leave`
+    # must not overwrite what an earlier system call left at the start (`wrdy_take`'s count, #2996).
+    cmp := win_tmp() + 120
     store64(cmp, v.bit_and(4294967295))
     t := if ms >= 0 and ms < WIN_WAIT_CAP_MS then ms else WIN_WAIT_CAP_MS
     win_sync_call(f, a, cmp, 4, t)
