@@ -479,7 +479,9 @@ from byte `off`: fewer at the end of the file, none past it. It never allocates 
 result is a fresh `bytes`. A negative `off` or `len` traps. `path` only names the file in a failure. *(ADR 1341)*
 
 **std.fs.47** — `fd_write(fd int, path str, off int, data bytes) ! IoError` writes all of `data` at byte `off`; a
-negative `off` writes at the descriptor's own position, which for `mode` 3 is the end of the file. *(ADR 1341)*
+negative `off` writes at the descriptor's own position, which for `mode` 3 is the end of the file. A write or read
+at an offset (this rule, `std.fs.46`, `std.fs.49`) may or may not move that position, so in modes 0 to 2 a negative
+`off` after one writes at an unspecified place. *(ADR 1341, ADR 1669)*
 
 **std.fs.48** — `fd_close(fd int)` releases the descriptor and cannot fail. A second use of the descriptor is a
 program error; `std.file` never makes one. *(ADR 1341)*
@@ -1900,8 +1902,10 @@ seconds later if it still runs, so a tool that cleans up on `SIGTERM` (stops
 its own children) can. The call then fails with `ProcError` of kind
 `over_memory`: `run_with` and `run_bytes_with` after the child has exited,
 `wait` for a `start_with` child; what the child wrote before stays readable from
-`out` and `err`. Only the child itself is measured, not processes it starts. A
-limit of 0 or less traps. Needs the `proc` and `io` capabilities. *(ADR 1640)*
+`out` and `err`. Only the child itself is measured, not processes it starts; on
+Windows a shell's `exec` starts another process, so the limit does not cover the
+program it names. A limit of 0 or less traps. Needs the `proc` and `io`
+capabilities. *(ADR 1640)*
 
 ```ail rules=std.proc.22
 use std.proc
