@@ -193,6 +193,7 @@ tools/
   corpus/                 corpus.py: checks every corpus file, imports a set, exports the JSONL forms (ADR 1174)
   check-doc-dupes.py      checks the ADR index, glossary and quick-reference std rows, and the cards' examples, for exact repeats
   coverage/               rule coverage report
+  ailpackage/             `ail package`: installable apps for the three systems (ADR 1691); smoke.sh and smoke.ps1 make and check a real one
   fmt/                    parity.sh: the AIL formatter (compiler/fmt/) against its frozen goldens
   golden/                 golden.py: explain, fmt, fix, api and edit against outputs frozen from the Rust binary (tests/golden/), so they check with no Rust binary (D0)
   explain/                parity.sh: `ail explain` in AIL (compiler/explain/) against its frozen goldens

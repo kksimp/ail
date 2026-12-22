@@ -1,0 +1,351 @@
+## The text files of a packaged app (tool.package.2-4) and where every file goes. Nothing here touches the disk, so
+## `ail package --dry-run` can print a package for any system on any system.
+
+## The `app` line of the manifest, with its defaults (mod.pkg.14).
+pub struct App
+    ## The package's name: the program's file name.
+    pub package str
+    pub program str
+    pub name str
+    pub id str
+    pub version str
+    pub icon str
+    pub files List[str]
+    pub microphone str
+    pub documents List[str]
+
+## One file of the package: `text`, or a copy of `from` (a file or a directory).
+pub struct Put
+    pub to str
+    pub from str
+    pub text str
+    ## Whether people or the system run it.
+    pub exec bool
+
+pub fn copied(to str, from str, exec bool) Put
+    Put(to: to, from: from, text: "", exec: exec)
+
+pub fn written(to str, text str, exec bool) Put
+    Put(to: to, from: "", text: text, exec: exec)
+
+## The app's name in lower case with `-` between words, as the Linux host names its window's program; the
+## package's name when nothing is left of it.
+pub fn slug(a App) str
+    mut out := ""
+    for c in a.name.chars()
+        if c.is_digit() or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+            out = "{out}{c.to_lower()}"
+        elif out != "" and not out.ends_with("-")
+            out = "{out}-"
+    out = out.strip_suffix("-") else out
+    if out == "" then a.package.replace("_", "-") else out
+
+fn xml(s str) str
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+## `a.version` with exactly `n` numbers.
+fn version_of(a App, n int) str
+    mut parts := a.version.split(".")
+    while parts.len() < n
+        parts.push("0")
+    parts[0..n].join(".")
+
+## `text` with `@NAME@` and the other marks filled in, `name` being the app's name quoted for the language.
+fn fill(text str, a App, name str) str
+    text.replace("@ID@", a.id).replace("@VERSION@", a.version).replace("@VERSION4@", version_of(a, 4)).replace(
+        "@PACKAGE@",
+        a.package,
+    ).replace("@SLUG@", slug(a)).replace("@NAME@", name)
+
+fn line_ended(text str) str
+    "{text}\n"
+
+# macOS
+
+## The bundle's Info.plist: launcher mode (std.app.46), so Finder, the Dock and the microphone prompt see one app.
+pub fn info_plist(a App) str
+    mut rows := [
+        ("CFBundleExecutable", "AILAppHost"),
+        ("CFBundleIdentifier", a.id),
+        ("CFBundleName", a.name),
+        ("CFBundleDisplayName", a.name),
+        ("CFBundlePackageType", "APPL"),
+        # Apple reads three numbers here.
+        ("CFBundleShortVersionString", version_of(a, 3)),
+        ("CFBundleVersion", version_of(a, 3)),
+        ("LSMinimumSystemVersion", "13.0"),
+        ("AILProgram", a.package),
+        ("AILProgramLog", "Library/Logs/{a.name}.log"),
+    ]
+    if a.icon != ""
+        rows.push(("CFBundleIconFile", "app.icns"))
+    if a.microphone != ""
+        rows.push(("NSMicrophoneUsageDescription", a.microphone))
+    mut out := [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\"><dict>",
+    ]
+    for r in rows
+        out.push("<key>{r.0}</key><string>{xml(r.1)}</string>")
+    out.push("<key>NSHighResolutionCapable</key><true/>")
+    if a.documents.len() > 0
+        exts := ["<string>{xml(d)}</string>" for d in a.documents].join("")
+        out.push("<key>CFBundleDocumentTypes</key><array><dict>")
+        out.push("<key>CFBundleTypeName</key><string>{xml(a.name)} document</string>")
+        out.push("<key>CFBundleTypeRole</key><string>Editor</string>")
+        out.push("<key>CFBundleTypeExtensions</key><array>{exts}</array>")
+        out.push("</dict></array>")
+    out.push("</dict></plist>\n")
+    out.join("\n")
+
+## What the hardened runtime must allow (tool.package.6): recording, for an app that says why it records.
+pub fn entitlements(a App) str
+    mut out := [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\"><dict>",
+    ]
+    if a.microphone != ""
+        out.push("<key>com.apple.security.device.audio-input</key><true/>")
+    out.push("</dict></plist>\n")
+    out.join("\n")
+
+# Linux
+
+## `s` for the inside of a shell's single quotes.
+fn sh_quoted(s str) str
+    s.replace("'", "'\\''")
+
+pub fn linux_start(a App) str
+    text := r"""
+        #!/bin/sh
+        # @SLUG@ @VERSION@: starts the app with the window and sound programs beside it.
+        here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+        AIL_APP_HOST="$here/lib/ail-app-host"
+        AIL_AUDIO_HOST="$here/lib/ail-audio-host"
+        AIL_APP_NAME='@NAME@'
+        export AIL_APP_HOST AIL_AUDIO_HOST AIL_APP_NAME
+        if [ -d "$here/files" ]; then AIL_APP_FILES="$here/files"; export AIL_APP_FILES; fi
+        if [ -f "$here/icon.png" ]; then AIL_APP_ICON="$here/icon.png"; export AIL_APP_ICON; fi
+        exec "$here/lib/@PACKAGE@" "$@"
+        """
+    line_ended(fill(text, a, sh_quoted(a.name)))
+
+pub fn linux_install(a App) str
+    text := r"""
+        #!/bin/sh
+        # Puts the app in this user's application menu, or takes it out again with --remove. Needs no root.
+        set -eu
+        here="$(cd "$(dirname "$0")" && pwd)"
+        name='@NAME@'
+        data="${XDG_DATA_HOME:-$HOME/.local/share}"
+        dest="$data/@ID@"
+        entry="$data/applications/@SLUG@.desktop"
+        if [ "${1:-}" = --remove ]; then
+            rm -rf "$dest"
+            rm -f "$entry"
+            printf '%s is removed\n' "$name"
+            exit 0
+        fi
+        if [ "$here" != "$dest" ]; then
+            rm -rf "$dest"
+            mkdir -p "$dest"
+            cp -R "$here/." "$dest/"
+        fi
+        mkdir -p "$data/applications"
+        {
+            printf '[Desktop Entry]\nType=Application\nTerminal=false\n'
+            printf 'Name=%s\nStartupWMClass=%s\n' "$name" "$name"
+            printf 'Exec="%s/@SLUG@.sh"\n' "$dest"
+            if [ -f "$dest/icon.png" ]; then printf 'Icon=%s/icon.png\n' "$dest"; fi
+        } >"$entry"
+        printf '%s is in the application menu; %s/install.sh --remove takes it out\n' "$name" "$dest"
+        """
+    line_ended(fill(text, a, sh_quoted(a.name)))
+
+# Windows
+
+## `text` with the byte order mark that makes Windows PowerShell and the C# compiler read a file as UTF-8.
+fn marked(text str) str
+    "\u{feff}{text}\n"
+
+## A small program, compiled with the C# compiler Windows ships: it carries the icon and the version, starts the
+## app with no console window, and says why when the app fails.
+pub fn windows_start(a App) str
+    text := r"""
+        using System;
+        using System.Diagnostics;
+        using System.IO;
+        using System.Reflection;
+        using System.Windows.Forms;
+
+        [assembly: AssemblyTitle("@NAME@")]
+        [assembly: AssemblyProduct("@NAME@")]
+        [assembly: AssemblyVersion("@VERSION4@")]
+        [assembly: AssemblyFileVersion("@VERSION4@")]
+        [assembly: AssemblyInformationalVersion("@VERSION@")]
+
+        static class Start
+        {
+            // The command line after this program's own name, as it was written.
+            static string Rest(string line)
+            {
+                int i = 0;
+                bool quoted = false;
+                for (; i < line.Length; i++)
+                {
+                    if (line[i] == '"') quoted = !quoted;
+                    else if (!quoted && (line[i] == ' ' || line[i] == '\t')) break;
+                }
+                return line.Substring(i).TrimStart();
+            }
+
+            [STAThread]
+            static int Main()
+            {
+                string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app");
+                var info = new ProcessStartInfo(Path.Combine(dir, "@PACKAGE@.exe"), Rest(Environment.CommandLine));
+                info.UseShellExecute = false;
+                info.CreateNoWindow = true;
+                info.RedirectStandardError = true;
+                info.EnvironmentVariables["AIL_APP_HOST"] = Path.Combine(dir, "AILAppHost.exe");
+                info.EnvironmentVariables["AIL_AUDIO_HOST"] = Path.Combine(dir, "ail-audio-host.exe");
+                info.EnvironmentVariables["AIL_APP_NAME"] = "@NAME@";
+                string icon = Path.Combine(dir, "icon.png");
+                if (File.Exists(icon)) info.EnvironmentVariables["AIL_APP_ICON"] = icon;
+                string files = Path.Combine(dir, "files");
+                if (Directory.Exists(files)) info.EnvironmentVariables["AIL_APP_FILES"] = files;
+                string last = "";
+                try
+                {
+                    using (var p = Process.Start(info))
+                    {
+                        string line;
+                        while ((line = p.StandardError.ReadLine()) != null)
+                        {
+                            last += line + "\n";
+                            if (last.Length > 2000) last = last.Substring(last.Length - 2000);
+                        }
+                        p.WaitForExit();
+                        if (p.ExitCode == 0) return 0;
+                        MessageBox.Show(last == "" ? "It stopped with status " + p.ExitCode + "." : last, "@NAME@");
+                        return p.ExitCode;
+                    }
+                }
+                catch (Exception e)
+                {
+                    MessageBox.Show(e.Message, "@NAME@");
+                    return 1;
+                }
+            }
+        }
+        """
+    marked(fill(text, a, a.name))
+
+pub fn windows_install(a App) str
+    text := r"""
+        # Puts the app under this user's Programs folder and in the Start menu, or takes it out with -Remove.
+        # Needs no administrator.
+        param([switch]$Remove)
+        $ErrorActionPreference = 'Stop'
+        $name = '@NAME@'
+        $from = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+        $to = Join-Path $env:LOCALAPPDATA 'Programs\@ID@'
+        $link = Join-Path ([Environment]::GetFolderPath('Programs')) "$name.lnk"
+        if ($Remove) {
+            Set-Location $env:TEMP
+            if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link }
+            if (Test-Path -LiteralPath $to) { Remove-Item -Recurse -Force -LiteralPath $to }
+            "$name is removed"
+            exit 0
+        }
+        if ($from -ne $to) {
+            if (Test-Path -LiteralPath $to) { Remove-Item -Recurse -Force -LiteralPath $to }
+            New-Item -ItemType Directory -Force -Path $to | Out-Null
+            Get-ChildItem -Force -LiteralPath $from | Copy-Item -Recurse -Destination $to
+        }
+        $s = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+        $s.TargetPath = Join-Path $to "$name.exe"
+        $s.WorkingDirectory = $to
+        $s.Save()
+        "$name is in the Start menu; Remove.cmd in $to takes it out"
+        """
+    marked(fill(text, a, a.name.replace("'", "''")))
+
+## A file to double-click that runs `install.ps1`, whose own kind Windows opens in an editor.
+pub fn windows_cmd(option str) str
+    "@powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0app\\install.ps1\"{option}\r\n@pause\r\n"
+
+## What the person who gets the package needs to know.
+pub fn readme(a App, os str) str
+    mut text := r"""
+        @NAME@ @VERSION@
+
+        Run ./install.sh to put it in the application menu, or ./@SLUG@.sh to run it from here.
+        It needs GTK 3, and ALSA for sound. On Debian and Ubuntu:
+            sudo apt install libgtk-3-0 libasound2
+        (on Ubuntu 24.04 and newer: libgtk-3-0t64 libasound2t64)
+        """
+    if os == "windows"
+        text = r"""
+            @NAME@ @VERSION@
+
+            Double-click Install.cmd to put it in the Start menu, or "@NAME@.exe" to run it from here.
+            It needs 64-bit Windows 10 or 11 and nothing else: the window program uses the .NET
+            Framework 4 that comes with Windows.
+            """
+    line_ended(fill(text, a, a.name))
+
+# The whole package
+
+## The name of the packaged directory and archive, without an extension.
+pub fn full_name(a App, os str, arch str) str
+    "{slug(a)}-{a.version}-{os}-{arch}"
+
+## The directory that is the app: the bundle on macOS, else a directory with the archive's name.
+pub fn top(a App, os str, arch str) str
+    if os == "macos" then "{a.name}.app" else full_name(a, os, arch)
+
+## Every file of the package, by its path below `top`. `work` holds the built program and the icons, `root` is the
+## toolchain and `dir` the package.
+pub fn plan(a App, os str, work str, root str, dir str) List[Put]
+    hosts := "{root}/tools/app-host/{os}/build"
+    audio := "{root}/tools/audio-host/{os}/build"
+    mut out := List[Put]()
+    mut files := "files"
+    if os == "macos"
+        bin := "Contents/MacOS"
+        from := "{hosts}/AIL App Host.app/Contents/MacOS"
+        out.push(written("Contents/Info.plist", info_plist(a), false))
+        out.push(copied("{bin}/AILAppHost", "{from}/AILAppHost", true))
+        out.push(copied("{bin}/ail-app-relay", "{from}/ail-app-relay", true))
+        out.push(copied("{bin}/ail-audio-host", "{audio}/ail-audio-host", true))
+        out.push(copied("{bin}/{a.package}", "{work}/{a.package}", true))
+        if a.icon != ""
+            out.push(copied("Contents/Resources/app.icns", "{work}/app.icns", false))
+        files = "Contents/Resources/files"
+    elif os == "windows"
+        out.push(copied("{a.name}.exe", "{work}/start.exe", true))
+        out.push(copied("app/{a.package}.exe", "{work}/{a.package}.exe", true))
+        out.push(copied("app/AILAppHost.exe", "{hosts}/AILAppHost.exe", true))
+        out.push(copied("app/ail-audio-host.exe", "{audio}/ail-audio-host.exe", true))
+        out.push(written("app/install.ps1", windows_install(a), false))
+        out.push(written("Install.cmd", windows_cmd(""), false))
+        out.push(written("Remove.cmd", windows_cmd(" -Remove"), false))
+        out.push(written("README.txt", readme(a, os), false))
+        if a.icon != ""
+            out.push(copied("app/icon.png", "{dir}/{a.icon}", false))
+        files = "app/files"
+    else
+        out.push(written("{slug(a)}.sh", linux_start(a), true))
+        out.push(copied("lib/{a.package}", "{work}/{a.package}", true))
+        out.push(copied("lib/ail-app-host", "{hosts}/ail-app-host", true))
+        out.push(copied("lib/ail-audio-host", "{audio}/ail-audio-host", true))
+        out.push(written("install.sh", linux_install(a), true))
+        out.push(written("README.txt", readme(a, os), false))
+        if a.icon != ""
+            out.push(copied("icon.png", "{dir}/{a.icon}", false))
+    for f in a.files
+        out.push(copied("{files}/{f}", "{dir}/{f}", false))
+    out

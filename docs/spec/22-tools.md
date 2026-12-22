@@ -2001,6 +2001,63 @@ fn main()
     print(1)
 ```
 
+**tool.package.1** — `ail package [DIR] [--out DIR]` makes an app people can install from the package in
+`DIR` (default: the current directory), whose `ail.pkg` has an `app` line (`mod.pkg.14`). It builds the
+program, builds the std.app and std.audio hosts when they are out of date, and puts them together with
+the icon and the app's files. The results go in `--out` (default: `dist` in the package), replacing
+what an earlier run left there under the same names, and their paths are printed: the app, then the
+archive. A package is made on the system it is for, because the hosts are compiled there. The exit
+status is 2 for a wrong call or manifest and 1 for a step that failed, whose output is shown.
+*([ADR 1691](../decisions/1691-ail-package.md))*
+
+**tool.package.2** — On macOS the app is the bundle `NAME.app` in launcher mode (std.app.46), and the
+archive is `SLUG-VERSION-macos-arm64.zip`. `SLUG` is the name in lower case with `-` between its words.
+`Info.plist` has the name, the id, the version (three numbers) and what the `app` line says about the
+microphone and documents. The icon becomes an `.icns` file with each size the PNG has the pixels for. The
+program's standard error goes to `~/Library/Logs/NAME.log`. *(ADR 1691)*
+
+**tool.package.3** — On Windows the app is a directory `SLUG-VERSION-windows-x64`, and the archive is the
+same with `.zip`. `NAME.exe` in it has the icon and the version resource, starts the program with no
+console window, and shows the last of its standard error when it fails. `Install.cmd` puts the app in
+the user's `Programs` directory and the Start menu, and `Remove.cmd` takes it out; neither needs an
+administrator. The window host needs the .NET Framework 4, which is part of Windows 10 and 11.
+*(ADR 1691)*
+
+**tool.package.4** — On Linux the app is a directory `SLUG-VERSION-linux-ARCH` (`x64` or `arm64`), and the
+archive is the same with `.tar.gz`. `SLUG.sh` starts it. `install.sh` copies it into the user's data
+directory (`$XDG_DATA_HOME`, or `~/.local/share`) and writes its `.desktop` file, and `install.sh --remove`
+takes both out; neither needs root. It needs GTK 3, and ALSA for sound, from the user's distribution;
+`README.txt` in the package says so. *(ADR 1691)*
+
+**tool.package.5** — A packaged program is started with `AIL_APP_HOST` and `AIL_AUDIO_HOST` naming the
+hosts in its package. When the `app` line has `files`, `AIL_APP_FILES` is the directory that holds them, each
+at the path the line gives, so `path.join(env.get("AIL_APP_FILES") else ".", "assets/map.json")` finds the
+same file from a checkout and from a package. The directory may be read-only. *(ADR 1691)*
+
+**tool.package.6** — Signing is off unless asked for, and `ail package` never asks for, reads or stores a
+password or a private key. On macOS `--sign IDENTITY` names a `codesign` identity in the user's keychain and
+turns the hardened runtime on; without it the signature is ad hoc, which names nobody. `--notarize PROFILE`,
+with `--sign`, sends the app to Apple with the credentials that `xcrun notarytool store-credentials
+PROFILE` put in the user's keychain, waits, and attaches the ticket. On Windows `--sign` takes the
+thumbprint of a certificate in the user's own certificate store, and the signature is time-stamped by a
+public server. On Linux there is no signing. *(ADR 1691)*
+
+**tool.package.7** — `ail package --dry-run [--target macos|windows|linux]` builds and writes nothing. It
+prints each file the package would hold: its path, then its text, or the file it is a copy of. It works
+for any of the three systems on any of them. *(ADR 1691)*
+
+```ail pkg=package_app tool=package,--dry-run,--target,macos expect=<key>CFBundleShortVersionString</key><string>1.2.0</string> rules=tool.package.2,tool.package.7
+```
+
+```ail pkg=package_app tool=package,--dry-run,--target,windows expect=AssemblyFileVersion("1.2.0.0") rules=tool.package.3,tool.package.5
+```
+
+```ail pkg=package_app tool=package,--dry-run,--target,linux expect=night-garden-1.2-linux rules=tool.package.4,tool.package.1
+```
+
+```ail pkg=package_app tool=package,--dry-run,--target,linux,--sign,x status=2 expect=tool.package.6 rules=tool.package.6
+```
+
 `ail build --gc low-pause|default` chooses the collector of the executable it writes, over the
 choice `mem.gc.11` makes and over the `ail.pkg` key (`mod.pkg.13`); `ail help build` names the
 rule. Any other value, or `--gc` with no value, prints the usage line and exits 2.
