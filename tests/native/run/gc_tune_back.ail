@@ -1,0 +1,41 @@
+# mem.gc.9: `gc.tune(0, 0)` hands a small goal back at once, also when no collection has replaced it yet (#2896). The
+# goal stayed at 1 MB, so a collection came at once; on a heap of a few GB one followed another without end.
+use std.gc
+
+fn stat(key str) int
+    gc.stats().get(key) else -1
+
+fn churn(rounds int) int
+    mut total := 0
+    for r in 0..rounds
+        row := [r, r + 1, r + 2]
+        total += row.len()
+    total
+
+## Half of the lists it makes, so every page they lie on has free blocks.
+fn half(n int) List[List[int]]
+    mut out := List[List[int]]()
+    mut last := List[int]()
+    for i in 0..n
+        row := [i, i + 1, i + 2]
+        if i % 2 == 0
+            out.push(row)
+        else
+            last = row
+    out.push(last)
+    out
+
+fn main()
+    kept := half(1_000_000)
+    gc.tune(1, 0)
+    print(gc.hint())
+    gc.tune(0, 0)
+    _ := stat("collections")
+    # Too little has been allocated since, so no collection replaces this goal.
+    gc.tune(1, 0)
+    print(gc.hint())
+    gc.tune(0, 0)
+    before := stat("collections")
+    print(churn(200_000))
+    print(stat("collections") - before)
+    print(kept.len())

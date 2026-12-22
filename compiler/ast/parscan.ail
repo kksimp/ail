@@ -42,6 +42,8 @@ pub struct ParScan
     ## (conc.par.14: a callee's own cost counts toward the loop's).
     pub callees List[str]
     pub callee_mult List[int]
+    ## Every name the body calls: one that is a local holds a function value (conc.par.8).
+    pub called Set[str]
     ## What the first construct the parallel version doesn't take is.
     pub why str
     ## A construct the parallel version doesn't take.
@@ -65,6 +67,7 @@ pub fn new_scan() ParScan
         slow: 0,
         callees: [],
         callee_mult: [],
+        called: Set[str](),
         why: "",
         bad: false,
     )
@@ -155,6 +158,24 @@ fn lanes_expr(e Expr, var str) bool
             match o
                 Add | Sub | Mul | Div => lanes_expr(a, var) and lanes_expr(b, var)
                 _ => false
+        _ => false
+
+## `List[T]()`, `Set[T]()` or `Map[K, V]()`: a new collection that belongs to
+## the iteration, as `[]` does (conc.par.8).
+fn empty_coll(callee Expr, args List[Arg]) bool
+    match callee
+        TypeArgs(n, _, _) => args.len() == 0 and (n == "List" or n == "Set" or n == "Map")
+        _ => false
+
+## Whether a written `par for` may walk `iter` on the pool, by its form alone
+## (conc.par.8): `lo..hi`, a name, a place, or an expression that may make a
+## list. The lowering knows the type and says so when it isn't a list.
+pub fn par_iter_ok(iter Expr) bool
+    match iter
+        Range(a, b, incl, _) => a != none and b != none and not incl
+        Name | Member | Index | ListLit | Call => true
+        Comp(form, _, _, _, _) => form == CompKind.ListComp
+        Method(_, name, _, _) => name != "chars" and name != "lines" and name != "enumerate"
         _ => false
 
 fn is_add(op BinOp?) bool
@@ -348,9 +369,13 @@ fn scan_expr(mut sc ParScan, e Expr)
                     Fmt(x, _) => scan_expr(mut sc, x)
         Call(callee, args, _) =>
             scan_cost(mut sc, 8)
+            if empty_coll(callee, args)
+                sc.opaque = true
+                return
             sc.calls = true
             match callee
                 Name(fn_name, _) =>
+                    sc.called.add(fn_name)
                     if sc.callees.len() < 64
                         sc.callees.push(fn_name)
                         sc.callee_mult.push(sc.mult)

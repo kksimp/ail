@@ -1,0 +1,127 @@
+## The fixed part of an index (ADR 1684, native.bce.16; kksimp/ail#2720, #2750). In `xs[2 * n + i]` the loop computes
+## `2 * n` on every pass, with an overflow check, so bce.ail saw no `xs[a + i]` with a fixed `a` and kept the bounds
+## check. Such an `add`, `sub` or `mul` of values fixed in the loop is computed once in the loop's guard instead. The
+## guard first tests that its operands are within +-LIMIT, so it can't overflow there; when a test fails the loop runs
+## as written, and traps on the pass and at the operation it did before.
+##
+## `AIL_OPT_OFF=ivoffset` leaves these operations in the loop.
+
+## How far below an index a fixed part is looked for: `xs[a * n + b * m + i]` has it two sums down.
+INDEX_DEPTH := 4
+
+## The largest `k` of `xs[y + k]` that bce.ail tests as one access with the others of `y` (`invoff`, native.bce.10).
+INDEX_NEAR := 64
+
+## The `int`s the loop `lp` computes that are an index of a list access, or a term of one.
+fn index_parts(f Func, defs List[Def], lp LoopInfo) Set[int]
+    mut out := Set[int]()
+    if opt_off("ivoffset")
+        return out
+    for b in lp.blocks
+        if b == lp.header
+            continue
+        for i in f.blocks[b].insts
+            if i.op == "get" or i.op == "set"
+                index_whole(f, defs, lp, i.arg(1), mut out)
+            elif i.op == "bounds"
+                index_whole(f, defs, lp, i.arg(0), mut out)
+    out
+
+## The index `v` and its terms. In `xs[y + k]` with a small constant `k` only `y`: one test then serves every such `k`.
+fn index_whole(f Func, defs List[Def], lp LoopInfo, v int, mut out Set[int])
+    if i := inst_of(f, defs, v)
+        if i.op == "add"
+            if k := cst(f, defs, i.arg(1))
+                if k >= 0 and k <= INDEX_NEAR
+                    index_terms(f, defs, lp, i.arg(0), 1, mut out)
+                    return
+    index_terms(f, defs, lp, v, 0, mut out)
+
+fn index_terms(f Func, defs List[Def], lp LoopInfo, v int, depth int, mut out Set[int])
+    if depth > INDEX_DEPTH
+        or defs[v].block < 0
+        or not lp.member[defs[v].block]
+        or f.vals[v] != Ty.Int
+        return
+    i := inst_of(f, defs, v) else return
+    if i.op != "add" and i.op != "sub" and i.op != "mul"
+        return
+    out.add(v)
+    if i.op != "mul"
+        index_terms(f, defs, lp, i.arg(0), depth + 1, mut out)
+        index_terms(f, defs, lp, i.arg(1), depth + 1, mut out)
+
+## The hoist of the index part `i` when both its operands are fixed or constants and it can't overflow with every
+## fixed one within +-LIMIT.
+fn index_hoist(
+    f Func,
+    defs List[Def],
+    inl List[bool],
+    hoists List[Hoist],
+    hidx Map[int, int],
+    i Inst,
+) Hoist?
+    for a in i.operands()
+        if f.vals[a] != Ty.Int or not (fixed(defs, inl, hidx, a) or cst(f, defs, a) != none)
+            return none
+    a := index_span(f, defs, hoists, hidx, i.arg(0))
+    b := index_span(f, defs, hoists, hidx, i.arg(1))
+    if not a.known or not b.known
+        return none
+    s := match i.op
+        "add" => exact(a.lo + b.lo, a.hi + b.hi)
+        "sub" => exact(a.lo - b.hi, a.hi - b.lo)
+        _ => times(a, b).span
+    if not s.known
+        return none
+    Hoist(dst: i.dst, y: i.arg(0), c: i.arg(1), fresh: -1, op: i.op, lo: s.lo, hi: s.hi)
+
+## The span of an operand: exact for a constant, the span of an index part, else +-LIMIT, which the guard tests.
+fn index_span(f Func, defs List[Def], hoists List[Hoist], hidx Map[int, int], v int) Span
+    if k := cst(f, defs, v)
+        return exact(k, k)
+    if h := hidx.get(v)
+        if hoists[h].op != "get"
+            return exact(hoists[h].lo, hoists[h].hi)
+    exact(0 - LIMIT, LIMIT)
+
+## Whether `v` is a list element the guard loads.
+fn hoisted_load(hoists List[Hoist], hidx Map[int, int], v int) bool
+    h := hidx.get(v) else return false
+    hoists[h].op == "get"
+
+## Compute the index part `h` in the guard; its value there.
+fn Guard.index_part(
+    mut self,
+    f Func,
+    defs List[Def],
+    loops List[LoopInfo],
+    hoists List[Hoist],
+    hidx Map[int, int],
+    h Hoist,
+) int
+    a := self.index_operand(f, defs, loops, hoists, hidx, h.y)
+    b := self.index_operand(f, defs, loops, hoists, hidx, h.c)
+    self.emit(h.op, [a, b], Ty.Int)
+
+## The operand `v` of an index part in the guard, tested to be within +-LIMIT unless that is known.
+fn Guard.index_operand(
+    mut self,
+    f Func,
+    defs List[Def],
+    loops List[LoopInfo],
+    hoists List[Hoist],
+    hidx Map[int, int],
+    v int,
+) int
+    if k := cst(f, defs, v)
+        # The loop's own constant may be made inside it.
+        return self.konst(k)
+    w := fresh_of(hoists, hidx, v)
+    if h := hidx.get(v)
+        if hoists[h].op != "get"
+            return w
+    r := iv_of(f, defs, loops, v, 0)
+    if not (r.ok and r.lo >= 0 - LIMIT and r.hi <= LIMIT)
+        self.within(w)
+    w

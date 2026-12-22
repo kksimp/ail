@@ -1,0 +1,173 @@
+## Times std.gpu.dense's products (std.gpu.68) at a speech encoder's sizes (kksimp/ail#2784): one layer is four 1280 x 1280
+## products, 1280 -> 5120 with the GELU and 5120 -> 1280, over 1500 tokens, all in one `run_all` with the activations left on
+## the device. Beside it the only product there was before: `std.gpu.conv`'s with the weights widened to f32 (no GELU). Then a
+## decoder's step: the same layer for 1 token, and one head's weights over 1500 keys. The weights are made up, so only the
+## time counts. On Metal also a whole encoder window: 32 layers with their norms, attention and
+## residuals. `ail run tools/gpu/layer/densebench.ail` with `cuda` as an argument for the CUDA device.
+use std.env
+use std.gpu
+use std.gpu.conv
+use std.gpu.decode
+use std.gpu.dense
+use std.gpu.dit
+use std.gpu.quant
+use std.time
+
+W := 1280
+H := 5120
+
+## The best of `reps` runs of `jobs`, in milliseconds, after one run to warm up.
+fn best(dev gpu.Device, jobs List[gpu.Job], reps int) float ! gpu.GpuError
+    dev.run_all(jobs)?
+    mut b := 1.0e30
+    for _ in 0..reps
+        t0 := time.mono_ns()
+        dev.run_all(jobs)?
+        b = b.min((time.mono_ns() - t0).to_float() / 1.0e6)
+    b
+
+fn layer(
+    up dense.Product,
+    down dense.Product,
+    w gpu.Buffer,
+    x gpu.Buffer,
+    h gpu.Buffer,
+    b gpu.Buffer,
+    ntok int,
+) List[gpu.Job]
+    sq := dense.Shape(rows: W, cols: W, ntok: ntok)
+    [
+        down.job(w, x, b, h, sq),
+        down.job(w, h, b, x, sq),
+        down.job(w, x, b, h, sq),
+        down.job(w, h, b, x, sq),
+        up.job(w, x, b, h, dense.Shape(rows: H, cols: W, ntok: ntok)),
+        down.job(w, h, b, x, dense.Shape(rows: W, cols: H, ntok: ntok)),
+    ]
+
+fn cshape(rows int, cols int, ntok int) conv.Shape
+    conv.Shape(
+        n: ntok,
+        heads: rows,
+        k: cols,
+        step: cols,
+        xbase: 0,
+        ch: cols,
+        rj: cols,
+        ostride: rows,
+        om: 1,
+        oa: 0,
+        orows: ntok,
+        pw: rows,
+        snake: false,
+        res: false,
+        bias: true,
+    )
+
+## A speech encoder's window on Metal: 32 layers of 20 heads of 64 over 1500 tokens, every token seeing every other (the batch
+## placed at the last key, std.gpu.66), and its parts on their own. Then a decoder's 4 layers of cross keys and values.
+fn window(dev gpu.Device, w gpu.Buffer) ! gpu.GpuError
+    n := 1500
+    nh := 20
+    hd := 64
+    k := dit.open(dev)?
+    p := dense.open(dev, dense.Kind())?
+    up := dense.open(dev, dense.Kind(gelu: true))?
+    f := quant.flash_mx_knob(2 * n)
+    fp := quant.attn_flash_mx_pipeline(dev, hd, f)?
+    x := dev.buffer(4 * n * W)?
+    x.write_f32([((i * 7) % 13 - 6).to_float() / 8.0 for i in 0..n * W])
+    y := dev.buffer(4 * n * W)?
+    q := dev.buffer(4 * n * W)?
+    kv := dev.buffer(4 * n * W)?
+    kh := dev.buffer(2 * n * W)?
+    vh := dev.buffer(2 * n * W)?
+    a := dev.buffer(4 * n * W)?
+    h := dev.buffer(4 * n * H)?
+    b := dev.buffer(4 * H)?
+    b.write_f32([0.0 for _ in 0..H])
+    sq := dense.Shape(rows: W, cols: W, ntok: n)
+    norm := k.ln_mod(x, b, y, W, 0.00001, 0, W, n, [])
+    attn := gpu.Job(
+        p: fp,
+        bufs: [q, kh, vh, a, h],
+        consts: [n - 1, n, nh, 1, decode.f32_bits((0.125).to_f32()), W, 1, n],
+        n: quant.attn_flash_mx_tgs(f, n, nh, 1, 1) * 32 * f.nsg,
+        tg: 32 * f.nsg,
+    )
+    layer := [
+        norm,
+        p.job(w, y, b, q, sq),
+        p.job(w, y, b, kv, dense.Shape(rows: W, cols: W, ntok: n, biased: false)),
+        k.half(kv, kh, W, 0, W, n),
+        p.job(w, y, b, kv, sq),
+        k.half(kv, vh, W, 0, W, n),
+        attn,
+        p.job(w, a, b, x, dense.Shape(rows: W, cols: W, ntok: n, add: true)),
+        norm,
+        up.job(w, y, b, h, dense.Shape(rows: H, cols: W, ntok: n)),
+        p.job(w, h, b, x, dense.Shape(rows: W, cols: H, ntok: n, add: true)),
+    ]
+    mut all := List[gpu.Job]()
+    for _ in 0..32
+        for j in layer
+            all.push(j)
+    whole := best(dev, all, 3)?
+    at := best(dev, [attn for _ in 0..8], 5)? / 8.0
+    no := best(dev, [norm for _ in 0..8], 5)? / 8.0
+    ha := best(dev, [k.half(kv, kh, W, 0, W, n) for _ in 0..8], 5)? / 8.0
+    cross := best(dev, [p.job(w, x, b, kv, sq) for _ in 0..8], 5)?
+    print("encoder window, 32 layers: {whole:.1} ms; one attention {at:.2} ms, norm {no:.2} ms, to half {ha:.2} ms")
+    print("cross keys and values of 4 decoder layers: {cross:.1} ms")
+    assert(x.read_f32(1)[0].abs() < 1.0e30, "the window's numbers stay finite")
+
+fn main() ! gpu.GpuError
+    dev := if env.args().contains("cuda") then gpu.open_cuda()? else gpu.open()?
+    print("device {dev.name()}")
+    nt := 1500
+    # small weights, so the activations stay finite through the layer: 2^-10 in f16 (0x1400), in bf16 (0x3A80) and in f32
+    mut hb := List[u8]()
+    mut bb := List[u8]()
+    for _ in 0..W * H
+        hb.push(0x00.to_u8())
+        hb.push(0x14.to_u8())
+        bb.push(0x80.to_u8())
+        bb.push(0x3A.to_u8())
+    w16 := dev.upload(bytes.from_list(hb))?
+    wbf := dev.upload(bytes.from_list(bb))?
+    x := dev.buffer(4 * nt * W)?
+    x.write_f32([((i * 7) % 13 - 6).to_float() / 8.0 for i in 0..nt * W])
+    h := dev.buffer(4 * nt * H)?
+    b := dev.buffer(4 * H)?
+    for half in [false, true]
+        for bf16 in [false, true]
+            up := dense.open(dev, dense.Kind(bf16: bf16, gelu: true, half: half))?
+            down := dense.open(dev, dense.Kind(bf16: bf16, half: half))?
+            w := if bf16 then wbf else w16
+            name := "{if bf16 then "bf16" else "f16"}{if half then " half" else ""}"
+            full := best(dev, layer(up, down, w, x, h, b, nt), 5)?
+            print("{name}: layer of {nt} tokens {full:.2} ms")
+            for n in [1, 8, 32]
+                few := best(dev, layer(up, down, w, x, h, b, n), 20)?
+                print("{name}: layer of {n} tokens {few:.3} ms")
+    wf := dev.buffer(4 * W * H)?
+    wf.write_f32([1.0 / 1024.0 for _ in 0..W * H])
+    cv := conv.open(dev)?
+    mut old := List[gpu.Job]()
+    for i in 0..4
+        s := cshape(W, W, nt)
+        old.push(
+            if i % 2 == 0 then cv.job(wf, x, b, b, b, b, h, s) else cv.job(wf, h, b, b, b, b, x, s),
+        )
+    old.push(cv.job(wf, x, b, b, b, b, h, cshape(H, W, nt)))
+    old.push(cv.job(wf, h, b, b, b, b, x, cshape(W, H, nt)))
+    before := best(dev, old, 5)?
+    print("f32 std.gpu.conv: layer of {nt} tokens {before:.2} ms, no GELU")
+    o := dense.ops(dev)?
+    pr := dev.buffer(4 * 224 * nt)?
+    g := best(dev, [o.gelu(h, h, nt * H, [])], 10)?
+    print("gelu of {nt} x {H}: {g:.3} ms")
+    one := best(dev, [o.probs(x, x, pr, 224, nt, 64, 0.125, W, 0, W, 0, [])], 10)?
+    print("one head's weights, 224 x {nt}: {one:.3} ms")
+    if dev.msl_simd() and not dev.spirv()
+        window(dev, w16)?
