@@ -1,26 +1,63 @@
-## Locals that hide a module (expr.bind.5, ADR 1121).
+## Locals and fields that hide a module (expr.bind.5, ADR 1121).
 use ast
 
-## `m.f(...)` where the local `m` hides the module imported as `m`, which has
-## an item `f`. Reports it and returns true. (`hidden_std_module` reports the
-## standard modules, std.use.4.)
+## A bare name that stands for a local or for a field of `self`, as a message shows it:
+## "local `out`", "field `self.out`".
+struct Hider
+    name str
+    shown str
+
+## The bare name `e` is, when it is a local or a field of `self` (`taste` in a method reads
+## `self.taste`, whose two parts then have one position, trait.method.6).
+@allow("expr.match.3") fn Checker.hider(self, e ast.Expr) Hider?
+    match e
+        Name(x, _) =>
+            if local(x) != none
+                return Hider(name: x, shown: "local `{x}`")
+        Member(Name(s, at), x, x_at) =>
+            if s == "self" and at == x_at
+                return Hider(name: x, shown: "field `self.{x}`")
+        _ => 0
+    none
+
+## The line of `at` in its own file.
+fn Checker.own_line(self, at ast.Pos) int
+    mut base := 0
+    for f in prog.files
+        if f.base < at.line
+            base = f.base
+    at.line - base
+
+## `m.f` where a local or a field `m` hides the module imported as `m`, which has
+## an item `f`. Reports it and returns true: the module is what `m.f` meant, so the
+## value's own names are no help. The modules built into the compiler have no `use`.
 fn Checker.hidden_module(mut self, recv ast.Expr, n str, at ast.Pos) bool
-    x := name_of(recv) else return false
-    if local(x) == none
-        return false
+    h := self.hider(recv) else return false
+    x := h.name
+    kind := h.shown.split(" ")[0]
+    here := file_of(at)
     for u in prog.uses
-        if u.path[0].name == "std"
-            continue
         alias := u.alias?.name else u.path[u.path.len() - 1].name
-        if alias != x
+        if alias != x or file_of(u.pos) != here
             continue
         m := [p.name for p in u.path].join(".")
-        if fns.contains("{m}.{n}") or types.contains("{m}.{n}")
-            err_help(
-                "expr.bind.5",
-                at,
-                "the local `{x}` hides the module `{m}`, so `{x}.{n}` isn't found",
-                "rename the local; `{x}.{n}` names the module's item only where no local `{x}` is in scope",
-            )
-            return true
-    false
+        if not (fns.contains("{m}.{n}") or types.contains("{m}.{n}") or consts.contains("{m}.{n}"))
+            continue
+        # Column 0 marks a standard module in scope without a `use` (std.use.4).
+        place := if u.pos.col == 0 then "" else " imported on line {self.own_line(u.pos)}"
+        err_help(
+            if u.path[0].name == "std" then "std.use.4" else "expr.bind.5",
+            at,
+            "the {h.shown} hides the module `{m}`{place}, so `{x}.{n}` isn't found",
+            "rename the {kind}, or import the module under another name: `use {m} as {x}_mod`",
+        )
+        return true
+    if not std_functions(x).contains(n)
+        return false
+    err_help(
+        "std.use.4",
+        at,
+        "the {h.shown} hides the standard module `std.{x}`, so `{x}.{n}` isn't found",
+        "rename the {kind}, or import the module under another name: `use std.{x} as {x}_mod`",
+    )
+    true
