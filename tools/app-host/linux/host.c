@@ -7,6 +7,7 @@
  */
 #include <gtk/gtk.h>
 #include <gdk/gdkkeysyms.h>
+#include <gdk/gdkx.h>
 #include <gio/gunixfdlist.h>
 #include <fontconfig/fontconfig.h>
 #include <pango/pangofc-fontmap.h>
@@ -723,6 +724,8 @@ static void placeholder(cairo_t *cr, const Op *op) {
 
 static const char *cid(GtkWidget *w);
 static void surface_draw(cairo_t *cr, GtkWidget *wd);
+static void paint_ops(const Node *n, GtkWidget *wd, cairo_t *cr);
+static void gpu_stale(const char *id);
 
 static void shot_arm(void);
 
@@ -767,9 +770,17 @@ static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
     if (!painted) gtk_render_background(gtk_widget_get_style_context(wd), cr, 0, 0, gtk_widget_get_allocated_width(wd), gtk_widget_get_allocated_height(wd));
     PangoContext *pc = gtk_widget_get_pango_context(wd);
     ctx_setup(pc);
-    int sf = gtk_widget_get_scale_factor(wd);
     /* std.gfx.8: the shared frame lies under the canvas's ops. */
     surface_draw(cr, wd);
+    paint_ops(n, wd, cr);
+    return FALSE;
+}
+
+/* The canvas's ops, in order. */
+static void paint_ops(const Node *n, GtkWidget *wd, cairo_t *cr) {
+    PangoContext *pc = gtk_widget_get_pango_context(wd);
+    ctx_setup(pc);
+    int sf = gtk_widget_get_scale_factor(wd);
     int depth = 0;
     if (debug) {
         double cx1, cy1, cx2, cy2;
@@ -921,7 +932,6 @@ static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
         }
     }
     while (depth-- > 0) cairo_restore(cr);
-    return FALSE;
 }
 
 static void mods(Ev *e, guint state) {
@@ -1522,6 +1532,7 @@ static void update_in_place(Node *a, Node *b) {
         g_signal_handlers_disconnect_by_func(w, G_CALLBACK(canvas_draw), a);
         g_signal_connect(w, "draw", G_CALLBACK(canvas_draw), b);
         g_object_set_data(G_OBJECT(w), "ail-node", b);
+        gpu_stale(b->id);
         canvas_size(w, b);
         gtk_widget_queue_draw(w);
         cursor_recheck(w);
@@ -1989,6 +2000,162 @@ static void surface_present(const JVal *obj) {
     m->cur = CLAMP((int)jnum(obj, "buf"), 0, m->count - 1);
     GtkWidget *cv = g_hash_table_lookup(by_id, id);
     if (cv) gtk_widget_queue_draw(cv);
+}
+
+/* ---- A window the program's GPU presents to (std.gfx3d.9, ADR 1692) ----
+ *
+ * The canvas gets a child window that the program draws with its own swapchain, so no pixel passes
+ * through this process. The canvas's ops would be hidden under it, so the host draws them into a
+ * mapping the program blends over each frame: premultiplied BGRA, two buffers, and a number that
+ * grows each time they change. The child takes no input: events reach the canvas. X11 only. */
+typedef struct {
+    char *id;
+    guchar *map, *base;
+    size_t bytes;
+    int w, h, stride, buf, asked;
+    unsigned gen;
+    gboolean stale, told;
+    GdkWindow *child;
+    gint64 last;
+} Gpu;
+
+static GHashTable *gpus; /* id -> Gpu* */
+
+static Gpu *gpu_of(const char *id) { return gpus && id ? g_hash_table_lookup(gpus, id) : NULL; }
+
+static void gpu_stale(const char *id) {
+    Gpu *g = gpu_of(id);
+    if (g) g->stale = TRUE;
+}
+
+static void gpu_reply(const char *id, double dt, const char *text) {
+    Ev ev = ev_new("vsync");
+    ev_str(&ev, "id", id);
+    ev_float(&ev, "dx", dt);
+    ev_str(&ev, "text", text);
+    ev_send(&ev);
+}
+
+static void gpu_overlay(Gpu *g, GtkWidget *cv) {
+    Node *n = g_object_get_data(G_OBJECT(cv), "ail-node");
+    if (!n) return;
+    cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, g->w, g->h);
+    cairo_t *cr = cairo_create(img);
+    paint_ops(n, cv, cr);
+    cairo_destroy(cr);
+    cairo_surface_flush(img);
+    g->buf = 1 - g->buf;
+    guchar *to = g->base + (size_t)g->buf * g->stride * g->h;
+    const guchar *from = cairo_image_surface_get_data(img);
+    for (int y = 0; y < g->h; y++) memcpy(to + (size_t)y * g->stride, from + (size_t)y * cairo_image_surface_get_stride(img), (size_t)g->w * 4);
+    cairo_surface_destroy(img);
+    g->gen++;
+    g->stale = FALSE;
+}
+
+/* The child covers the canvas, wherever the layout has put it. */
+static void gpu_place(Gpu *g, GtkWidget *cv) {
+    GtkAllocation a;
+    gtk_widget_get_allocation(cv, &a);
+    gdk_window_move_resize(g->child, a.x, a.y, a.width, a.height);
+}
+
+/* Makes the child once the canvas is on screen at its size, and tells the program. */
+static gboolean gpu_open(gpointer data) {
+    char *id = data;
+    Gpu *g = gpu_of(id);
+    GtkWidget *cv = g ? g_hash_table_lookup(by_id, id) : NULL;
+    if (g && g->child) { g_free(id); return G_SOURCE_REMOVE; }
+    gboolean ready = cv && gtk_widget_get_mapped(cv) && gtk_widget_get_allocated_width(cv) > 1;
+    if (g && !ready && g->asked++ < 200) return G_SOURCE_CONTINUE;
+    if (!g || !ready) {
+        gpu_reply(id, 0, "nowindow");
+        g_free(id);
+        return G_SOURCE_REMOVE;
+    }
+    GdkWindow *parent = gtk_widget_get_window(cv);
+    GdkWindowAttr at = { 0 };
+    at.window_type = GDK_WINDOW_CHILD;
+    at.wclass = GDK_INPUT_OUTPUT;
+    at.width = g->w;
+    at.height = g->h;
+    g->child = gdk_window_new(parent, &at, 0);
+    if (!g->child || !gdk_window_ensure_native(g->child)) {
+        gpu_reply(id, 0, "nowindow");
+        g_free(id);
+        return G_SOURCE_REMOVE;
+    }
+    cairo_region_t *nothing = cairo_region_create();
+    gdk_window_input_shape_combine_region(g->child, nothing, 0, 0);
+    cairo_region_destroy(nothing);
+    gpu_place(g, cv);
+    gdk_window_show(g->child);
+    gdk_display_sync(gdk_display_get_default());
+    gpu_overlay(g, cv);
+    g->last = g_get_monotonic_time();
+    char *text = g_strdup_printf("x11 %lu %d %s", (unsigned long)gdk_x11_window_get_xid(g->child), g->buf, gdk_display_get_name(gdk_display_get_default()));
+    gpu_reply(id, 0, text);
+    g_free(text);
+    g_free(id);
+    return G_SOURCE_REMOVE;
+}
+
+static void gpu_free(Gpu *g) {
+    if (g->child) gdk_window_destroy(g->child);
+    munmap(g->map, g->bytes);
+    g_free(g->id);
+    g_free(g);
+}
+
+/* `{"t":"gpuwin",...}` with the fields of a `surface` line: the mapping is the overlay's. */
+static void gpu_attach(const JVal *obj) {
+    const char *id = jstr(obj, "id"), *path = jstr(obj, "path");
+    int w = (int)jnum(obj, "w"), h = (int)jnum(obj, "h"), stride = (int)jnum(obj, "stride"), offset = (int)jnum(obj, "offset");
+    size_t bytes = (size_t)stride * h * 2 + offset;
+    int fd = -1;
+    void *p = MAP_FAILED;
+    if (GDK_IS_X11_DISPLAY(gdk_display_get_default()) && w > 0 && h > 0 && stride >= w * 4 && offset >= 0 && (int)jnum(obj, "count") == 2)
+        fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd >= 0) {
+        p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+    }
+    if (p == MAP_FAILED) { gpu_reply(id, 0, "nowindow"); return; }
+    Gpu *g = g_new0(Gpu, 1);
+    g->id = g_strdup(id);
+    g->map = p; g->base = (guchar *)p + offset; g->bytes = bytes;
+    g->w = w; g->h = h; g->stride = stride;
+    if (!gpus) gpus = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, (GDestroyNotify)gpu_free);
+    g_hash_table_replace(gpus, g->id, g);
+    GtkWidget *cv = g_hash_table_lookup(by_id, id);
+    if (cv) {
+        gtk_widget_grab_focus(cv);
+        int border = edge_tree ? 0 : 8;
+        gtk_window_resize(GTK_WINDOW(window), w + 2 * border, h + 2 * border);
+    }
+    g_timeout_add(10, gpu_open, g_strdup(id));
+}
+
+/* The frame clock's next tick after a present: brings the overlay up to date and paces the next frame. */
+static gboolean gpu_tick(GtkWidget *cv, GdkFrameClock *clock, gpointer data) {
+    (void)clock;
+    Gpu *g = gpu_of(data);
+    if (!g || !g->child) return G_SOURCE_REMOVE;
+    gpu_place(g, cv);
+    if (g->stale) gpu_overlay(g, cv);
+    pads_poll();
+    gint64 now = g_get_monotonic_time();
+    char text[64];
+    snprintf(text, sizeof text, "w %u %d", g->gen, g->buf);
+    gpu_reply(g->id, (now - g->last) / 1e6, text);
+    g->last = now;
+    return G_SOURCE_REMOVE;
+}
+
+static void gpu_presented(const JVal *obj) {
+    const char *id = jstr(obj, "id");
+    GtkWidget *cv = g_hash_table_lookup(by_id, id);
+    if (gpu_of(id) && cv) gtk_widget_add_tick_callback(cv, gpu_tick, g_strdup(id), g_free);
 }
 
 /* `{"t":"text","id":I,"items":[...]}` (std.gfx.7): replaces the surface's text. */
@@ -2462,6 +2629,10 @@ static void handle_line(const char *line) {
         surface_present(obj);
     } else if (!strcmp(t, "text")) {
         surface_text(obj);
+    } else if (!strcmp(t, "gpuwin")) {
+        gpu_attach(obj);
+    } else if (!strcmp(t, "gpupresented")) {
+        gpu_presented(obj);
     } else if (!strcmp(t, "view")) {
         if (first_view) {
             first_view = FALSE;

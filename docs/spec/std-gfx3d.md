@@ -3,8 +3,8 @@
 Chapter key: `std`
 
 > **Status:** Experimental (ADR 1692). Metal on macOS, Vulkan on Linux and
-> Windows, and a CPU rasteriser everywhere. Windows and Linux copy each frame to
-> the window through the CPU for now.
+> Windows, and a CPU rasteriser everywhere. Windows copies each frame to the
+> window through the CPU for now, as does Linux without X11.
 
 **std.gfx3d.1** — `use std.gfx3d` imports the scene as plain values: `Vec3`
 (`v3(x, y, z)`; `plus`, `minus`, `times`, `dot`, `cross`, `length`, `unit`),
@@ -73,9 +73,15 @@ mapping of `std.gfx.8`, which lies under the canvas's ops. *(ADR 1692, ADR 0957)
 pipeline with a depth buffer and 4 samples a pixel, on the best device that can
 draw (a software Vulkan device counts). Its shaders are SPIR-V built by
 `std.gfx3d.spirv`, the same functions as the Metal ones, and it agrees with the
-CPU inside a face within 2 in 255. A frame is copied back to the program; the
-window path without that copy is macOS only so far, and Windows and Linux are the
-next change. *(ADR 1692)*
+CPU inside a face within 2 in 255. `render` and `render_to` copy the frame back to the
+program. A `Viewport` on an X11 display does not: the host makes a child window
+inside the canvas (`{"v":1,"t":"gpuwin",...}`, the fields of a `surface` line),
+the program presents a swapchain into it and blends over each frame the canvas's
+ops, which the host draws into that mapping; `{"t":"gpupresented"}` asks for the
+next `vsync`. Where the host cannot make the window (Wayland) the view copies
+its frames and says so on stderr. Windows copies them too unless
+`AIL_3D_PRESENT=direct` asks for the window: that route has not run on a Windows
+GPU yet. *(ADR 1692)*
 
 ## Examples
 
