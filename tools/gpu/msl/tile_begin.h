@@ -2,6 +2,12 @@
     threadgroup float smem[DN_SMEM];
     threadgroup DN_XT *xs = (threadgroup DN_XT *)smem;
     threadgroup DN_WT *ws = (threadgroup DN_WT *)(smem + DN_XOFF);
+#if DN_PLAIN
+    int ty = int(tid) / 16;
+    int tx = int(tid) % 16;
+    float acc[DN_RM * DN_RN];
+    for (int i = 0; i < DN_RM * DN_RN; i++) acc[i] = 0.0f;
+#else
     int tm = 8 * (int(sg) / DN_WN);
     int tn = 8 * (int(sg) % DN_WN);
     simdgroup_float8x8 acc[DN_TM][DN_TN];
@@ -12,4 +18,5 @@
     int qid = int(lane) / 4;
     int fm = (qid & 4) + (int(lane) / 2) % 4;
     int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+#endif
 #endif

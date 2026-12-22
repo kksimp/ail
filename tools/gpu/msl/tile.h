@@ -1,6 +1,9 @@
 // The tile that std.gpu.dense (std.gpu.68) and the 2-D product of std.gpu.conv (std.gpu.69) share, pasted into their sources by
 // tools/gpu/gen_dense_msl.py and gen_conv_msl.py where they say `#include "tile.h"`: its shape and precision, the loads of
 // 16- and 32-bit weights and the erf GELU. tile_begin.h, tile_step.h and tile_end.h are its three parts inside a kernel.
+// Two forms of the arithmetic: SIMD-group matrices (4 SIMD groups, 32 columns a step), and with DN_PLAIN the one of convwin.h,
+// for devices whose SIMD-group products are shuffles (kksimp/ail#2988): 256 threads as 16 x 16, thread (ty, tx) summing tokens
+// ty + 16 i by rows tx + 16 j with plain fused multiply-adds, 8 columns a step. DN_PLAIN needs DN_SG 1 and DN_HALF 0.
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -30,6 +33,17 @@ using namespace metal;
 #ifndef DN_SG
 #define DN_SG 0
 #endif
+#ifndef DN_PLAIN
+#define DN_PLAIN 0
+#endif
+// threads, and vectors of four columns a step
+#if DN_PLAIN
+#define DN_NT 256
+#define DN_KV 2
+#else
+#define DN_NT 128
+#define DN_KV 8
+#endif
 #define DN_WN (4 / DN_WM)
 // accumulators a SIMD group along the tokens and the rows
 #define DN_TM (DN_BM / (8 * DN_WM))
@@ -37,8 +51,19 @@ using namespace metal;
 // numbers a row of a tile: 32 columns and 8 unused
 #define DN_LD 40
 // vectors of four numbers a thread loads a step: activations (rounded up) and weights
-#define DN_NX ((DN_BM * 8 + 127) / 128)
-#define DN_NW (DN_BN * 8 / 128)
+#define DN_NX ((DN_BM * DN_KV + DN_NT - 1) / DN_NT)
+#define DN_NW ((DN_BN * DN_KV + DN_NT - 1) / DN_NT)
+// whether a thread's vector `e` of weights is in the tile: always, but for a plain tile of few rows
+#if DN_BN * DN_KV % DN_NT == 0
+#define DN_WIN(e) true
+#else
+#define DN_WIN(e) ((e) < DN_BN * DN_KV)
+#endif
+// DN_PLAIN: a thread's sums along the tokens and the rows, and the numbers from one column of a tile to the next
+#define DN_RM (DN_BM / 16)
+#define DN_RN (DN_BN / 16)
+#define DN_PX (DN_BM + 4)
+#define DN_PW (DN_BN + 4)
 #if DN_HALF
 #define DN_XT half
 #define DN_XT4 half4
@@ -61,9 +86,14 @@ using namespace metal;
 #define DN_FM simdgroup_float8x8
 #endif
 // threadgroup memory in floats: the tiles of a step or, under DN_SG, after the last step the tile's results
+#if DN_PLAIN
+#define DN_XOFF (8 * DN_PX)
+#define DN_SMEM (DN_XOFF + 8 * DN_PW)
+#else
 #define DN_XOFF ((DN_BM * DN_LD * sizeof(DN_XT) + 15) / 16 * 4)
 #define DN_TILES (DN_XOFF + (DN_BN * DN_LD * sizeof(DN_WT) + 3) / 4)
 #define DN_SMEM (DN_TILES > DN_BM * DN_BN ? DN_TILES : DN_BM * DN_BN)
+#endif
 #define DN_UNROLL _Pragma("clang loop unroll(full)")
 
 // gelu(x) = x Phi(x) = max(x, 0) - |x| Phi(-|x|). Phi(-a) = exp(-a a / 2) t P(t) with t = 1 / (1 + 0.19 a) and P of degree 9,

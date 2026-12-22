@@ -12,6 +12,7 @@
 //   DN_BM, DN_BN, DN_WM: 32 64 2, or 8 128 1 for a few tokens
 //   DN_SG 1: fragments moved with `simdgroup_load` and `simdgroup_store` only, the subset std.gpu.msl translates (std.gpu.61);
 //     0 (Metal): element loads and stores through `thread_elements`
+//   DN_PLAIN 1 (with DN_SG 1): tile.h's plain form, 256 threads, tiles of 128 128, or 16 256 for a few tokens
 #include "tile.h"
 
 // Buffers: 0 weights, 1 x, 2 bias, 3 out. Row `r` of token `t` goes to `out[t * ostride + obase + r]`; the weights start at
@@ -48,58 +49,27 @@ kernel void dense_gemm(
     int nrt = (rows + DN_BN - 1) / DN_BN;
     int r0 = (int(tg) % nrt) * DN_BN;
     int t0 = (int(tg) / nrt) * DN_BM;
-    for (int k0 = 0; k0 < cols; k0 += 32) {
+    for (int k0 = 0; k0 < cols; k0 += DN_KV * 4) {
         // the step's loads into registers, so that they run beside the last step's products
         float4 u[DN_NX];
         float4 v[DN_NW];
         for (int q = 0; q < DN_NX; q++) {
-            int e = int(tid) + 128 * q;
-            int t = t0 + e / 8;
-            int k = k0 + e % 8 * 4;
+            int e = int(tid) + DN_NT * q;
+            int t = t0 + e / DN_KV;
+            int k = k0 + e % DN_KV * 4;
             u[q] = float4(0.0f);
-            if (e < DN_BM * 8 && t < ntok) u[q] = dn_x(x + long(t) * long(cols) + long(k), cols - k);
+            if (e < DN_BM * DN_KV && t < ntok) u[q] = dn_x(x + long(t) * long(cols) + long(k), cols - k);
         }
         for (int q = 0; q < DN_NW; q++) {
             int e = int(tid) * DN_NW + q;
-            int r = r0 + e / 8;
-            int k = k0 + e % 8 * 4;
+            int r = r0 + e / DN_KV;
+            int k = k0 + e % DN_KV * 4;
             v[q] = float4(0.0f);
-            if (r < rows) v[q] = dn_w(w + long(wat) + long(r) * long(cols) + long(k), cols - k);
+            if (DN_WIN(e) && r < rows) v[q] = dn_w(w + long(wat) + long(r) * long(cols) + long(k), cols - k);
         }
 #include "tile_step.h"
     }
-#if DN_SG
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = 0; i < DN_TM; i++)
-        for (int j = 0; j < DN_TN; j++)
-            simdgroup_store(acc[i][j], smem + (tm + 8 * DN_WM * i) * DN_BN + tn + 8 * DN_WN * j, DN_BN);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int e = int(tid); e < DN_BM * DN_BN; e += 128) {
-        int t = t0 + e / DN_BN;
-        int r = r0 + e % DN_BN;
-        if (t < ntok && r < rows) {
-            DN_PUT(t, r, smem[e]);
-        }
-    }
-#else
-    // unrolled in full, so `acc` is never indexed by a variable (see gemmx.h)
-    DN_UNROLL
-    for (int i = 0; i < DN_TM; i++) {
-        int t = t0 + tm + 8 * DN_WM * i + fm;
-        if (t >= ntok) continue;
-        DN_UNROLL
-        for (int j = 0; j < DN_TN; j++) {
-            int r = r0 + tn + 8 * DN_WN * j + fn;
-            float2 s = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
-            if (r < rows) {
-                DN_PUT(t, r, s.x);
-            }
-            if (r + 1 < rows) {
-                DN_PUT(t, r + 1, s.y);
-            }
-        }
-    }
-#endif
+#include "tile_end.h"
 }
 
 // dense_gemm's product for one token, in the stream form of gemvs.h (ADR 1459): the weights are read once and memory sets the pace,
