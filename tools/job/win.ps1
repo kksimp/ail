@@ -1,7 +1,7 @@
 # The Windows half of kksimp/ail #2933 (app host) and #2934 (audio host). Never lands. From the repository root:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\job\win.ps1
 # Needs git and the .NET Framework only: no ail build, no desktop. Ends with one PR line each and JOB GREEN or JOB RED (N).
-$main = '2cbb144018f1f41a92585498c44f9eed4a621267'
+$main = 'ccd17f54f5c067318f88f8fdcf48877c7830fde1'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 Set-Location $root
 $app = Join-Path $root 'tools\app-host\windows'
