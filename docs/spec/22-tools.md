@@ -434,6 +434,18 @@ fn main()
     print("hi")
 ```
 
+**check.out.6** — `ail check DIR` of a package directory (one with `ail.pkg`)
+also checks the modules that no import reaches, with everything they import, so
+a module written before anything uses it is not left out of an `ok`. A module is
+a directory below DIR with a `.ail` file; a hidden directory, one with its own
+`ail.pkg`, a dependency's and one whose files have a `fn main` are not modules,
+and neither is anything below them (as in `test.run.1`). `ail run` and
+`ail build` still load only imported modules (`mod.unit.5`). The tests step
+(`check.tests.1`) is unchanged.
+
+```ail pkg=check_unimported tool=check,DIR status=2 expect=unused/unused.ail:2 rules=check.out.6
+```
+
 **check.exit.1** — `ail check` exits 0 when the program has no error (warnings
 allowed) and 2 when it has one or the command line is wrong. `ail run` of a
 program that does not compile prints the diagnostics and exits 2 without
