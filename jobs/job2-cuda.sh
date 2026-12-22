@@ -1,6 +1,6 @@
 #!/bin/bash
-# Job 2 (kksimp/ail#2881): std.gpu on the RTX 3070 before and after ADR 1661. From WSL2 on Eva's PC:
-#   bash job2-cuda.sh REPO OUTDIR SHA      Pushes nothing. About 15 minutes, mostly the build.
+# Job 2 (kksimp/ail#2881, #2872): std.gpu on the RTX 3070 before and after ADR 1661. From WSL2 on Eva's PC:
+#   bash job2-cuda.sh REPO OUTDIR SHA      Pushes nothing. About 20 minutes, mostly the build.
 set -u
 repo=$(cd "$1" && pwd); mkdir -p "$2"; out=$(cd "$2" && pwd); S=$3
 cd "$repo" && git fetch -q origin claude/project-thread-nq3khy
@@ -27,3 +27,13 @@ echo "-- old paths, each run's launch and device time"; AIL_GPU_CU_TIMING=1 AIL_
 echo "-- one run job by job"; AIL_GPU_CU_TIMING=2 AIL_CUDA_BLOCK=0 "$out/moe" 2>&1 | grep -A12 'cuda run' | tail -13
 echo "-- argument blocks, job by job"; AIL_GPU_CU_TIMING=2 "$out/moe" 2>&1 | grep -A12 'cuda run' | tail -13
 echo "== the block kernels alone"; ./ail run tools/gpu/cuda/bench.ail
+echo "== one more dispatch (#2872)"
+./ail build tools/gpu/cuda/dispatch.ail -o "$out/dispatch" || exit 1
+for r in 1 2; do
+    echo "-- before"; AIL_CUDA_BLOCK=0 AIL_CUDA_STAGE=0 AIL_GPU_REPLAY_SLOTS=1 "$out/dispatch"
+    echo "-- after"; "$out/dispatch"
+done
+echo "-- after, job by job"; AIL_CUDA_GRAPH=0 "$out/dispatch"
+echo "-- after, where a replayed run's time goes"
+AIL_GPU_CU_TIMING=3 "$out/dispatch" 2>&1 | awk '/cuda replay/ { c[$3]++; if (c[$3] % 25 == 10) print }'
+echo "-- the same for the mixture-of-experts step"; AIL_GPU_CU_TIMING=3 "$out/moe" 2>&1 | grep 'cuda replay' | tail -8

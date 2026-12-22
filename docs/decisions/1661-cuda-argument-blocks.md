@@ -34,7 +34,8 @@ runs whose shapes take turns (a layer runs as many jobs as experts were picked) 
    the device. One task at a time copies on a device.
 
 `AIL_CUDA_BLOCK=0`, `AIL_CUDA_STAGE=0` and `AIL_GPU_REPLAY_SLOTS=1` switch the parts off for measuring;
-`tools/gpu/cuda/moebench.ail` has the issue's shape.
+`tools/gpu/cuda/moebench.ail` has the issue's shape. `AIL_GPU_CU_TIMING=3` times replayed runs (the CPU's preparation, the launch, the device), and
+`tools/gpu/cuda/dispatch.ail` the cost of one more dispatch (kksimp/ail#2872).
 
 ## Rejected alternatives
 

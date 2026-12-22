@@ -5543,15 +5543,19 @@ pub fn cuda_ptx(kind str) str ! GpuError
     ptx.from_spirv_block(code, 0) else e
         return GpuError(why: "{e}")
 
-## A CUDA event recorded on the default stream now (timing only).
-fn cu_event() int
+## A CUDA event recorded on `stream` now (timing only).
+fn cu_event_on(stream int) int
     unsafe
         cell := vk_rec(1)
         cuEventCreate(addr_int(cell), 0)
         ev := cell.read()
         mem.free(cell)
-        cuEventRecord(ev, 0)
+        cuEventRecord(ev, stream)
         ev
+
+## A CUDA event recorded on the default stream now (timing only).
+fn cu_event() int
+    cu_event_on(0)
 
 ## Milliseconds between two recorded CUDA events, after they completed (timing only).
 fn cu_event_ms(a int, b int) float
@@ -5608,7 +5612,7 @@ fn cu_shape(live List[Job], arena int) List[int]
 ## Windows, which left the device idle: kksimp/ail#2166). False when the run is not replayed: a job with by-value arguments,
 ## a new shape (remembered for the next run), `AIL_CUDA_GRAPH=0`, or a capture the driver refused (graphs are then off
 ## for the device).
-fn Device.cu_replay(self, live List[Job], arena int, wait bool) bool ! GpuError
+fn Device.cu_replay(self, live List[Job], arena int, wait bool, t0 int) bool ! GpuError
     if self.libs.cu_graph_off or (env.get("AIL_CUDA_GRAPH") else "") == "0"
         return false
     for j in live
@@ -5672,7 +5676,21 @@ fn Device.cu_replay(self, live List[Job], arena int, wait bool) bool ! GpuError
             cu_check(cuEventRecord(self.libs.cu_ev, 0), "cuEventRecord")?
             cu_check(cuStreamWaitEvent(stream, self.libs.cu_ev, 0), "cuStreamWaitEvent")?
         mem.free(cell)
-        cu_check(cuGraphLaunch(self.libs.cu_exec, stream), "cuGraphLaunch")?
+        if t0 > 0
+            # `AIL_GPU_CU_TIMING=3`: where a replayed run's time goes, the CPU's part before the launch, the launch, and
+            # the device between two events around the graph.
+            t1 := time.mono_ns()
+            a := cu_event_on(stream)
+            cu_check(cuGraphLaunch(self.libs.cu_exec, stream), "cuGraphLaunch")?
+            b := cu_event_on(stream)
+            t2 := time.mono_ns()
+            cu_check(cuStreamSynchronize(stream), "the kernels")?
+            t3 := time.mono_ns()
+            io.eprint("cuda replay: {live.len()} jobs, prepared in {(t1 - t0).to_float() / 1000000.0:.3} ms, launched in {(t2 - t1).to_float() / 1000000.0:.3} ms, device {cu_event_ms(a, b):.3} ms, wall {(t3 - t0).to_float() / 1000000.0:.3} ms")
+            cuEventDestroy_v2(a)
+            cuEventDestroy_v2(b)
+        else
+            cu_check(cuGraphLaunch(self.libs.cu_exec, stream), "cuGraphLaunch")?
         if wait
             cu_check(cuStreamSynchronize(stream), "the kernels")?
             if ordered
@@ -5829,7 +5847,7 @@ fn Device.cu_run_with(self, jobs List[Job], wait bool) ! GpuError
     if live.len() == 0
         return
     # `AIL_GPU_CU_TIMING=1` prints how long the CPU took to launch the jobs and how long the device ran them (CUDA events
-    # around them), so launch-bound runs show; `2` adds each job's device time.
+    # around them), so launch-bound runs show; `2` adds each job's device time; `3` keeps the graphs and times their runs.
     timing := (env.get("AIL_GPU_CU_TIMING") else "0").to_int() else 0
     t0 := time.mono_ns()
     mut evs := List[int]()
@@ -5852,13 +5870,14 @@ fn Device.cu_run_with(self, jobs List[Job], wait bool) ! GpuError
             r := cu_put(self.libs.cu_pin, arena, host, arena_bytes)
             if r != 0
                 return GpuError(why: "std.gpu.58: copying the argument blocks failed (CUresult {r})")
-        if timing == 0 and self.cu_replay(live, arena, wait)?
+        t_replay := if timing == 3 then t0 else 0
+        if (timing == 0 or timing == 3) and self.cu_replay(live, arena, wait, t_replay)?
             return
         if timing > 0
             evs.push(cu_event())
         mut at := 0
         for j in live
-            if timing > 1 and evs.len() > 0
+            if timing == 2 and evs.len() > 0
                 evs.push(cu_event())
             if j.p.msl != 0
                 width := cu_width(j)
@@ -5910,7 +5929,7 @@ fn Device.cu_run_with(self, jobs List[Job], wait bool) ! GpuError
             t2 := time.mono_ns()
             all := cu_event_ms(evs[0], evs[evs.len() - 1])
             io.eprint("cuda run: {live.len()} jobs, launched in {(t1 - t0).to_float() / 1000000.0:.3} ms, device {all:.3} ms, wall {(t2 - t0).to_float() / 1000000.0:.3} ms")
-            if timing > 1
+            if timing == 2
                 for i in 0..live.len()
                     j := live[i]
                     io.eprint("  job {i}: n {j.n} tg {j.tg} bufs {j.bufs.len()} device {1000.0 * cu_event_ms(evs[i + 1], evs[i + 2]):.1} us")
