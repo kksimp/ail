@@ -4,12 +4,14 @@ Chapter key: `std`
 
 > **Status:** Drafted. The headless half (ADR 0956) and the CPU-drawn window
 > loop on the macOS host (ADR 0957) are implemented; the GPU parts are planned
-> (ADR 0958) and have no rule IDs until they ship. Design: [gpu-frame-loop.md](../design/gpu-frame-loop.md).
+> (ADR 0958) and have no rule IDs until they ship. The 2-D
+> game drawing of std.gfx.12-16 is CPU-drawn (ADR 1689). Design: [gpu-frame-loop.md](../design/gpu-frame-loop.md).
 
 **std.gfx.1** — `use std.gfx` imports `trait Game`, `Input`, `Frame`, `Cmd`,
 `Stats` and the functions below. `trait Game` has `update(mut self, input
 Input, dt float)` and `draw(self, mut f Frame)`. `Frame` is an ordered list
-of draw commands (`Cmd`: `Clear`, `Rect`, `Line`, `Text`), built with
+of draw commands (`Cmd`: `Clear`, `Rect`, `Line`, `Text`, and those of
+`std.gfx.12`-`std.gfx.14`), built with
 `new_frame`, `clear`, `rect`, `line` and `text`. *(ADR 0956)*
 
 **std.gfx.2** — `Input` is a value: `down` (every key held), `pressed` and
@@ -32,7 +34,8 @@ for each step of events with no window, `dt` seconds apart, and returns
 `frame WxH cmds=N`, and `cmd_text(c)` is one command's line. It has no
 effects. *(ADR 0956)*
 
-**std.gfx.5** — `stats(f)` gives `cmds`, `fills` (`Clear` and `Rect`),
+**std.gfx.5** — `stats(f)` gives `cmds`, `fills` (`Clear`, `Rect`, `Polygon`,
+`Circle` and `Sprite`),
 `lines` and `texts` of a frame. *(ADR 0956)*
 
 **std.gfx.6** — `use std.gfx.host` adds `run(mut g T, title str, w int, h int)
