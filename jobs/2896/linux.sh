@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# kksimp/ail#2896, job 1 (ail-linux or Evas-PC WSL2, x86-64 Linux). Where the compiler's memory goes, and what the
+# kksimp/ail#2896, job 1 (ail-linux). Where the compiler's memory goes, and what the
 # candidate fixes do. From an ail checkout with this branch fetched:
 #   bash jobs/2896/linux.sh WORK_DIR
 # Run it alone on the machine (about 12 builds of the compiler). It writes only under WORK_DIR and the checkout's
@@ -12,7 +12,7 @@ mkdir -p "$work"; work=$(cd "$work" && pwd)
 export AIL_CACHE_DIR="$work/cache" AIL_FIX=0 AIL_CHECK_TESTS=0
 base=e2f012db
 names="stats sources copies heapgoal"
-declare -A sha=([stats]=53c19ade8471ff278eedfdfbd30b35b56f37735c [sources]=2227d13db6040b79ea1547dc300c8679e0c59844 [copies]=a43fdb16a1f9fe6c4ab2d3fa4dc5be6ead3b1b10 [heapgoal]=4a61d9ce422407f4387e9f4f05126de70d20040f)
+declare -A sha=([stats]=53c19ade8471ff278eedfdfbd30b35b56f37735c [sources]=2227d13db6040b79ea1547dc300c8679e0c59844 [copies]=a43fdb16a1f9fe6c4ab2d3fa4dc5be6ead3b1b10 [heapgoal]=ff4368d8c533c810652b797bf9f4b8af9385971c)
 fails=0
 red() { fails=$((fails + 1)); echo "RED $*"; }
 git -C "$repo" fetch -q origin claude/project-thread-9qp29r-{stats,sources,copies,heapgoal} main
