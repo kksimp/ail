@@ -1566,6 +1566,18 @@ fn Checker.std_module(self, n str) str?
         return none
     for u in self.prog.uses
         alias := u.alias?.name else u.path[u.path.len() - 1].name
-        if alias == n
+        # A package module's `use` is per file, and the loader has already qualified that file's references
+        # to it (mod.use.1). It must not take the name from other files or the standard types (kksimp/ail#2758).
+        if alias == n and not self.package_module(u)
             return none
     if STD_MODULES.contains(n) then n else none
+
+## Whether `u` imports a module of the program or of a dependency that was loaded.
+fn Checker.package_module(self, u ast.Use) bool
+    if u.path.len() == 0 or u.path[0].name == "std"
+        return false
+    dotted := [p.name for p in u.path].join(".")
+    for f in self.prog.files
+        if f.module == dotted or (not f.module.starts_with("std.") and f.module.ends_with(".{dotted}"))
+            return true
+    false
