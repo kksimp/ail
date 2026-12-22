@@ -42,8 +42,23 @@ def home():
     return os.path.realpath(os.path.expanduser("~"))
 
 
+def in_place(path):
+    """Whether a full path, in any spelling, is deep enough inside a place where projects work."""
+    parts = key(path).strip("/").split("/")
+    if covers(home(), path):
+        rel = parts[len(key(home()).strip("/").split("/")):]
+        top = rel[0] if rel else ""
+        return (len(rel) >= 3 and rel[:2] == ["documents", "projects"]
+                or len(rel) >= 3 and rel[:2] == ["library", "caches"]
+                or len(rel) >= 2 and top == ".cache"
+                or len(rel) >= 2 and top not in SHARED_TOP and not top.startswith("."))
+    temp = re.match(r"/(private/)?tmp/([^/]+)|/private/var/folders/[^/]+/[^/]+/t/([^/]+)", key(path))
+    name = temp and (temp.group(2) or temp.group(3))
+    return bool(temp) and not (name.startswith("claude") and temp.end() == len(key(path)))
+
+
 def place(path):
-    """Refuse every path that is not deep inside a place where projects work."""
+    """Refuse what is not there, not spelled as on disk, reached through a link, or not in a place for projects."""
     if not os.path.isabs(path) or os.path.normpath(path) != path:
         raise Refused("give the full path, with no `..`")
     if not os.path.lexists(path):
@@ -51,6 +66,11 @@ def place(path):
     real = os.path.realpath(path)
     if real != path:
         raise Refused("the path goes through a link; the real path is " + real)
+    if ".git" in key(path).split("/"):
+        raise Refused("it is inside a git folder")
+    if not in_place(path):
+        raise Refused("not a place projects may clean: only below ~/Documents/Projects, ~/.cache, ~/Library/Caches, "
+                      "a project's own folder in the home folder, or a temporary folder")
     up = path
     while up != "/":  # the Mac's disk opens any spelling, but git matches the one on disk
         up, name = os.path.split(up)
@@ -59,23 +79,6 @@ def place(path):
                 raise Refused("%s is spelled differently in %s" % (name, up))
         except PermissionError:
             raise Refused("can't look inside " + up)
-    parts = key(path).strip("/").split("/")
-    if ".git" in parts:
-        raise Refused("it is inside a git folder")
-    if covers(home(), path):
-        rel = parts[len(key(home()).strip("/").split("/")):]
-        top = rel[0] if rel else ""
-        ok = (len(rel) >= 3 and rel[:2] == ["documents", "projects"]
-              or len(rel) >= 3 and rel[:2] == ["library", "caches"]
-              or len(rel) >= 2 and top == ".cache"
-              or len(rel) >= 2 and top not in SHARED_TOP and not top.startswith("."))
-    else:
-        temp = re.match(r"/(private/)?tmp/([^/]+)|/private/var/folders/[^/]+/[^/]+/T/([^/]+)", path)
-        name = temp and (temp.group(2) or temp.group(3))
-        ok = bool(temp) and not (name.lower().startswith("claude") and temp.end() == len(path))
-    if not ok:
-        raise Refused("not a place projects may clean: only below ~/Documents/Projects, ~/.cache, ~/Library/Caches, "
-                      "a project's own folder in the home folder, or a temporary folder")
     if os.path.ismount(path):
         raise Refused("it is a disk")
 

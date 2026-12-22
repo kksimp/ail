@@ -10,6 +10,8 @@ import tempfile
 import time
 import unittest
 
+import cleanup
+
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "macshare.py")
 
 
@@ -115,6 +117,40 @@ class Case(unittest.TestCase):
             if os.path.exists(p) and os.path.realpath(p) == p:
                 self.assertIn("not a place", self.own(p, rc=3), p)
 
+    def test_places_and_overlaps_ignore_spelling(self):
+        # The path checks alone, with no disk: on the Mac /DOCUMENTS/Taxes opens /Documents/Taxes.
+        home = cleanup.home()
+        for p in ("/DOCUMENTS/Taxes/2026", "/documents/projects", "/library/Keychains/x", "/LIBRARY/caches", "/.SSH/x",
+                  "/pictures/A/b", "/MAC-share/files", "/.Claude/x/y", ""):
+            self.assertFalse(cleanup.in_place(home + p), p)
+        for p in ("/DOCUMENTS/projects/app", "/library/CACHES/x", "/.Cache/x", "/Work/a"):
+            self.assertTrue(cleanup.in_place(home + p), p)
+        self.assertFalse(cleanup.in_place(home.upper() + "/documents/taxes/2026"))
+        for p in ("/tmp", "/private/tmp", "/tmp/claude-501", "/private/tmp/Claude-501", "/PRIVATE/tmp/claude-501",
+                  "/private/var/folders/ab/cd", "/private/var/folders/ab/cd/T", "/private/var/folders/ab/cd/C/x",
+                  "/Volumes/mac.apk/x/y", "/Users", "/System/Volumes/Data" + home + "/Work/a", "/"):
+            self.assertFalse(cleanup.in_place(p), p)
+        for p in ("/tmp/x", "/private/tmp/x", "/private/tmp/claude-501/x", "/private/var/folders/ab/cd/T/x"):
+            self.assertTrue(cleanup.in_place(p), p)
+        owned = {"live": [{"id": "1", "project": "allium", "path": "/w/Caf\u00e9/b"}]}
+        for p in ("/w/Caf\u00e9/b", "/W/CAFE\u0301/B", "/w/cafe\u0301", "/W", "/w/CAF\u00c9/b/deep"):
+            with self.assertRaisesRegex(cleanup.Refused, "overlaps"):
+                cleanup.overlap(p, owned)
+        for p in ("/w/caf\u00e9/bb", "/w/caf\u00e9/c", "/w2"):
+            cleanup.overlap(p, owned)
+
+    def test_another_spelling_or_name_of_a_real_path_is_refused(self):
+        path = self.folder(self.home + "/Work/Build")
+        other = self.home + "/wORK/bUILD"
+        self.assertIn("spelled differently" if os.path.exists(other) else "does not exist", self.own(other, rc=3))
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="macshare-t-") as t:
+            through_link = os.path.realpath("/tmp") != "/tmp"  # the Mac: /tmp is a link to /private/tmp
+            said = self.own(t, rc=3 if through_link else 0)
+            if through_link:
+                self.assertIn("goes through a link", said)
+                self.own(os.path.realpath(t))
+        self.own(path)
+
     def test_links_and_dotdot_do_not_lead_elsewhere(self):
         target = self.folder(self.home + "/Pictures/mine")
         self.folder(self.home + "/ail-final/a")
@@ -142,9 +178,8 @@ class Case(unittest.TestCase):
         path = self.folder(self.home + "/work/a")
         self.folder(path + "/b")
         oid = self.own(path + "/b", "allium")
-        for p in (path, path + "/b", path + "/b/out.o", path.replace("work", "WORK")):
-            if os.path.exists(p):
-                self.assertIn("overlaps", self.own(p, "ail", rc=3))
+        for p in (path, path + "/b", path + "/b/out.o"):
+            self.assertIn("overlaps", self.own(p, "ail", rc=3))
         self.assertIn("not on ail's list", self.clean("ail", "--delete", oid, rc=3))
         self.assertIn("not on ail's list", self.clean("ail", "--forget", oid, rc=3))
         self.clean("allium", "--forget", oid)
