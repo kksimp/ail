@@ -637,5 +637,16 @@ fn Lower.lower_member_expr(
         # A function of another module as a value (type.fn.2, #1877).
         if v := fn_value_key(key, name, pos)
             return v
-        return unsupported(pos, "`{key}` as a value")
+        if not self.in_const(recv)
+            return unsupported(pos, "`{key}` as a value")
     self.lower_member(recv, name, pos)
+
+## Whether `e` is a constant of another module, or a field path of one
+## (`mod.LIMITS.max`, #2855).
+fn Lower.in_const(self, e ast.Expr) bool
+    key := qualified(e) else return false
+    if consts.contains(key) or globals.contains(key)
+        return true
+    match e
+        Member(r, _, _) => self.in_const(r)
+        _ => false
