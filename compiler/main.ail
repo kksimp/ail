@@ -224,7 +224,8 @@ fn main() !
             ms := if args.len() > 4 then args[4] else "0"
             mb := if args.len() > 5 then args[5] else "0"
             std := if args.len() > 6 then args[6] else ""
-            m := lower_file(args[1], runtime_with(args[2], args[1], ms, mb)?, std)?
+            mut m := lower_given(args[1], args[2], ms, mb, std)?
+            finish_lowering(mut m)
             target := if args.len() > 3 then args[3] else "x86_64-linux"
             print(executable_hex(m, args[1], target))
         "build-many" =>
@@ -594,27 +595,10 @@ fn cached_copy(exe str, out str, target str) bool
 
 ## `compile_to` without the cache.
 fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool, gc str)
-    dir := compiler_dir()
-    rt := runtime_gc(path.join(dir, "rt/native"), file, ms, mb, gc) else err
-        io.eprint("error[native.build.3]: can't read the runtime: {err}")
-        io.exit(2)
-        return
-    std := path.join(path.dir(dir), "std")
-    over := if attach then watch.shim(fs.read_text(file) else "") else ""
-    if over != ""
-        # A shim that doesn't build leaves the program as written, with a warning.
-        shimmed := lower_file_with(file, rt, std, over) else shim_err
-            io.eprint("warning[attach.run.2]: attach is off for this run: {shim_err}")
-            compile_fresh(file, out, target, ms, mb, false, gc)
-            return
-        finish_build(shimmed, file, out, target)
-        return
     # A program lowered for a start-up image (ADR 1191) is first run to write it.
     mode := if image_on(target) then mir.IMAGE_ON else ""
-    m := lower_file_mode(file, rt, std, "", mode) else err
-        io.eprint("error[native.build.3]: {err}")
-        io.exit(1)
-        return
+    mut m := lower_fresh(file, ms, mb, attach, gc, mode)
+    finish_lowering(mut m)
     if not m.notes.contains(IMAGE_NOTE)
         # No constant for an image: `m` is the program as it always was.
         finish_build(m, file, out, target)
@@ -629,6 +613,34 @@ fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool, gc 
         io.exit(2)
         return
     write_exe(exe, out, target)
+
+## The lowered program at `file` with the runtime, before the module passes; ends the run when it doesn't lower.
+## A function of its own, so the syntax trees of the runtime and of every source are dead before the passes, where
+## the compiler's live data peaks (#2896).
+fn lower_fresh(file str, ms str, mb str, attach bool, gc str, mode str) mir.Module
+    dir := compiler_dir()
+    rt := runtime_gc(path.join(dir, "rt/native"), file, ms, mb, gc) else err
+        io.eprint("error[native.build.3]: can't read the runtime: {err}")
+        io.exit(2)
+        return mir.empty_module()
+    std := path.join(path.dir(dir), "std")
+    over := if attach then watch.shim(fs.read_text(file) else "") else ""
+    if over != ""
+        # A shim that doesn't build leaves the program as written, with a warning.
+        shimmed := lower_file_sources(file, rt, std, over, "") else shim_err
+            io.eprint("warning[attach.run.2]: attach is off for this run: {shim_err}")
+            return lower_fresh(file, ms, mb, false, gc, mode)
+        return shimmed
+    m := lower_file_sources(file, rt, std, "", mode) else err
+        io.eprint("error[native.build.3]: {err}")
+        io.exit(1)
+        return mir.empty_module()
+    m
+
+## The program of `build FILE RT TARGET MS MB STD`, before the module passes (as `lower_fresh`).
+fn lower_given(file str, rt_dir str, ms str, mb str, std str) !mir.Module
+    rt := runtime_with(rt_dir, file, ms, mb)?
+    lower_file_sources(file, rt, std, "", "")?
 
 ## The executable of the program at `path` as hex, with its start-up image when the build may keep one
 ## (ADR 1191), as `compile_fresh` makes it: `build-many` gives the bytes `ail build` gives (ADR 0814).
@@ -921,6 +933,26 @@ fn lower_file_with(path_arg str, rt ast.Program?, std str, over str) !mir.Module
 ## `lower_file_with` for a build that may keep constants in a start-up image (ADR 1191): `mode` is
 ## `mir.IMAGE_ON`, or empty.
 fn lower_file_mode(path_arg str, rt ast.Program?, std str, over str, mode str) !mir.Module
+    mut m := lower_file_sources(path_arg, rt, std, over, mode)?
+    finish_lowering(mut m)
+    m
+
+## The module passes on a lowered program, then the notes it leaves for the reader.
+fn finish_lowering(mut m mir.Module)
+    errs := mir.optimize(mut m)
+    if errs.len() > 0
+        for p in errs
+            io.eprint("{m.path}:{p.pos.line}:{p.pos.col}: error[{p.rule}]: {p.message}")
+        io.exit(1)
+        return
+    for note in m.notes
+        # `ail perf --explain` reads its own lines (tool.perf.1).
+        if not note.starts_with("perf\t") and note != IMAGE_NOTE and note != mir.GC_LOWPAUSE_NOTE
+            io.eprint(note)
+    m = mir.lane_probes(m)
+
+## `lower_file_mode` without the module passes: the caller runs `finish_lowering` on the result.
+fn lower_file_sources(path_arg str, rt ast.Program?, std str, over str, mode str) !mir.Module
     path := fwd(path_arg)
     mut srcs := List[mir.Source]()
     mut root := path
@@ -1045,7 +1077,7 @@ fn lower_file_mode(path_arg str, rt ast.Program?, std str, over str, mode str) !
     if mode != ""
         pooled.add(mode)
     mir.build_phase("sources parsed")
-    m := mir.lower_package_par(srcs, rt, lazy, pooled) else err
+    m := mir.lower_sources(srcs, rt, lazy, pooled) else err
         for i in 0..err.items.len()
             p := err.items[i]
             io.eprint("{err.files[i]}:{p.pos.line}:{p.pos.col}: error[{p.rule}]: {p.message}")
@@ -1054,21 +1086,8 @@ fn lower_file_mode(path_arg str, rt ast.Program?, std str, over str, mode str) !
                 if hint != ""
                     io.eprint("help: {hint}")
         io.exit(1)
-        return mir.Module(
-            path: path,
-            funcs: [],
-            strs: [],
-            sites: [],
-            lines: [],
-            files: [],
-            file_lines: [],
-            notes: [],
-        )
-    for note in m.notes
-        # `ail perf --explain` reads its own lines (tool.perf.1).
-        if not note.starts_with("perf\t") and note != IMAGE_NOTE and note != mir.GC_LOWPAUSE_NOTE
-            io.eprint(note)
-    mir.lane_probes(m)
+        return mir.empty_module()
+    m
 
 ## Source bytes past which the loop proof is skipped (ADR 0911).
 PROOF_MAX_BYTES := 1500000
