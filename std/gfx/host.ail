@@ -231,17 +231,32 @@ fn span(s Surface, p Pen, x0 int, x1 int, y int, color int, a int)
     r := color / 65536 % 256
     g := color / 256 % 256
     b := color % 256
-    row := s.back * s.stride * s.h + y * s.stride
-    if a >= 255
-        # One store per pixel: the bytes R, G, B, A as a little-endian word.
-        word := (r + g * 256 + b * 65536 + 255 * 16777216).to_u32()
-        unsafe
-            q := mem.cast(s.base.offset(row), 0.to_u32())
-            for x in lo..hi
-                q.offset(x).write(word)
-        return
-    for x in lo..hi
-        blend(s, row + x * 4, r, g, b, a)
+    at := s.back * s.stride * s.h + y * s.stride + lo * 4
+    n := hi - lo
+    unsafe
+        q := mem.cast(s.base.offset(at), 0.to_u32())
+        if a >= 255
+            # Whole words, the bytes R, G, B, A little-endian: two pixels a store.
+            word := r + g * 256 + b * 65536 + 255 * 16777216
+            both := word | (word << 32)
+            two := mem.cast(s.base.offset(at), 0)
+            for i in 0..n / 2
+                two.offset(i).write(both)
+            if n % 2 == 1
+                q.offset(n - 1).write(word.to_u32())
+        else
+            # Source over in two lanes, red with blue and green alone;
+            # (v + 1 + (v >> 8)) >> 8 is v / 255 for every v below 65535.
+            na := 255 - a
+            red_blue := (r + b * 65536) * a + 8323199
+            green := g * a + 127
+            for i in 0..n
+                under := q.offset(i).read().to_int()
+                v := red_blue + (under & 16711935) * na
+                w := green + ((under >> 8) & 255) * na
+                v2 := ((v + 65537 + ((v >> 8) & 16711935)) >> 8) & 16711935
+                w2 := (w + 1 + (w >> 8)) >> 8
+                q.offset(i).write((v2 | (w2 << 8) | 4278190080).to_u32())
 
 ## A rectangle given by its edges in screen space.
 fn box(s Surface, p Pen, x0 float, y0 float, x1 float, y1 float, color int, a int)
@@ -384,17 +399,21 @@ fn area(s Surface, p Pen, pts List[float], color int)
                 if by > ay then yb - ya else ya - yb,
                 wide.to_float(),
             )
+        # The covered area changes only where an edge is, so whole runs of one
+        # opacity go to `span` at once.
         mut sum := 0.0
-        mut solid := left
+        mut from := left
+        mut was := 0
         for i in 0..wide
-            sum += d[i]
-            cover := sum.abs().min(1.0)
-            if cover < 0.999
-                span(s, p, solid, left + i, row, color, p.a)
-                solid = left + i + 1
-                if cover > 0.001
-                    span(s, p, left + i, left + i + 1, row, color, (p.a.to_float() * cover).round().to_int())
-        span(s, p, solid, right, row, color, p.a)
+            step_by := d[i]
+            if step_by != 0.0
+                sum += step_by
+                now := (p.a.to_float() * sum.abs().min(1.0)).round().to_int()
+                if now != was
+                    span(s, p, from, left + i, row, color, was)
+                    from = left + i
+                    was = now
+        span(s, p, from, right, row, color, was)
 
 ## The points of a polygon where the camera puts them.
 fn on_screen(p Pen, points List[float]) List[float]
@@ -464,16 +483,21 @@ fn segment(s Surface, p Pen, x1 float, y1 float, x2 float, y2 float, color int)
     long := (bx - ax).hypot(by - ay)
     hx := if long > 0.0 then (bx - ax) / long * 0.5 else 0.5
     hy := if long > 0.0 then (by - ay) / long * 0.5 else 0.0
-    area(s, p, [
-        ax - hx - hy,
-        ay - hy + hx,
-        bx + hx - hy,
-        by + hy + hx,
-        bx + hx + hy,
-        by + hy - hx,
-        ax - hx + hy,
-        ay - hy - hx,
-    ], color)
+    area(
+        s,
+        p,
+        [
+            ax - hx - hy,
+            ay - hy + hx,
+            bx + hx - hy,
+            by + hy + hx,
+            bx + hx + hy,
+            by + hy - hx,
+            ax - hx + hy,
+            ay - hy - hx,
+        ],
+        color,
+    )
 
 ## What drawing text keeps between frames: the system's monospace font, once
 ## looked for, and the coverage of the lines already drawn.
@@ -708,10 +732,7 @@ pub fn text_line(f gfx.Frame) str
                 sx := screen_x(p, x)
                 sy := screen_y(p, y)
                 out := p.clipped
-                    and (sx < p.left.to_float()
-                    or sy < p.top.to_float()
-                    or sx >= p.right.to_float()
-                    or sy >= p.bottom.to_float())
+                    and (sx < p.left.to_float() or sy < p.top.to_float() or sx >= p.right.to_float() or sy >= p.bottom.to_float())
                 if p.a > 0 and not out and p.face == none
                     items.push("\{\"x\":{sx},\"y\":{sy},\"s\":{Json.Str(t).to_text()},\"size\":{size * p.cam.scale},\"color\":{color}}")
             _ => pen_step(mut p, c)
