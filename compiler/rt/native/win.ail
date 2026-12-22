@@ -744,9 +744,10 @@ fn win_pipe_take(h int, buf int, cap int, n int) int
 ## Start `cmd` with `args` on three pipes: the process handle, or 0 with the
 ## error slot set. The parent's ends of the child's input, output and error
 ## are left in `st` + 32, + 40 and + 48 and its process id at `st` + 56 (`st`
-## is a block of 64 zeroed bytes). `ibuf` sizes the input pipe; -1 starts it
-## detached, with no pipes (std.proc.17), and `PTY_IBUF` on a pseudo console
-## (std.proc.23), whose `st` is larger (proc_pty.ail).
+## is a block of 64 zeroed bytes), and at `st` its job when it has a memory
+## limit. `ibuf` sizes the input pipe; -1 starts it detached, with no pipes
+## (std.proc.17), and `PTY_IBUF` on a pseudo console (std.proc.23), whose `st`
+## is larger (proc_pty.ail).
 fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     exe := win_find(proc_opt_cmd(cmd, opts))
     if exe == 0
@@ -799,7 +800,16 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     wexe := alloc(2 * (os_c_len(exe) + 4), KIND_BYTES)
     win_wide(wexe, os_c_len(exe) + 4, exe)
     if ibuf == PTY_IBUF
-        return pty_win_create(cmd, if script then 0 else wexe, wline, wenv, wcwd, st, at)
+        return pty_win_create(
+            cmd,
+            if script then 0 else wexe,
+            wline,
+            wenv,
+            wcwd,
+            st,
+            mw_wanted(opts),
+            at,
+        )
     # std.proc.17 (proc_detach.ail): no pipes, this program's own streams.
     if ibuf < 0
         return pd_win_create(cmd, if script then 0 else wexe, wline, wenv, wcwd, st, at)
@@ -833,7 +843,11 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     proc_flush()
     app := if script then 0 else wexe
     # CREATE_NO_WINDOW, and CREATE_UNICODE_ENVIRONMENT with a block of our own.
-    flags := if wenv != 0 then 134217728 + 1024 else 134217728
+    mut flags := if wenv != 0 then 134217728 + 1024 else 134217728
+    # CREATE_SUSPENDED: with a memory limit the child joins its job before it runs (std.proc.22).
+    limited := mw_wanted(opts)
+    if limited
+        flags += 4
     ok := import_call("CreateProcessW", app, wline, 0, 0, 1, flags, wenv, wcwd, si, pi)
     if ok == 0
         code := import_call("GetLastError", 0, 0, 0, 0)
@@ -849,6 +863,9 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
         elif code == 5
             kind = "permission"
         return proc_fail(cmd, kind, at)
+    if limited
+        store64(st, mw_job_new(load64(pi)))
+        import_call("ResumeThread", load64(pi + 8), 0, 0, 0)
     win_close_h(load64(pi + 8))
     win_close_h(in_r)
     win_close_h(out_w)
@@ -971,6 +988,7 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
         return 0
     mw := alloc(32, KIND_BYTES)
     mw_init(mw, opts)
+    mw_job_set(mw, load64(st))
     mut ifd := load64(st + 32)
     mut ofd := load64(st + 40)
     mut efd := load64(st + 48)
@@ -1034,6 +1052,9 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
     while load64(mw) >= 0 and not timed_out and win_exit_raw(proc) < 0
         mw_check(mw, proc)
         win_proc_wait(proc, MW_STEP)
+    if timed_out
+        mw_job_end(mw)
+    mw_job_close(mw)
     if mw_over(mw)
         win_kill(proc)
         win_proc_wait(proc, 4294967295)

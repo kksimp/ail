@@ -1,0 +1,34 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The unused end of a growing list's element block (kksimp/ail#2896). A list's
+## own scan stops at its length, but a block that a stack slot or a register
+## points into is scanned whole (`gc_mark_loop`), and nobody knows its length
+## there. The end of a reused block holds an old object's words, and each may
+## point into a block that has been handed out again since: a list of 9,898
+## functions with room for 16,384 kept about 400 MB of the compiler's dead
+## data alive that way. So a block with an end this long gets it cleared.
+
+## A block smaller than this keeps its old words: it can hold few.
+TAIL_MIN := 512
+
+## `alloc_raw` for the block a list grows into: the caller writes its first
+## `used` bytes, and the rest is cleared when it may hold pointers. Pages that
+## are new hold zeros and are not touched (`H_REUSED`), so room that is never
+## filled stays free. A smaller block may lie on a page in use or in a thread's
+## run of pages (`tb_large`), so it is always cleared.
+fn alloc_grown(n int, kind int, used int) int
+    p := alloc_raw(n, kind)
+    if n >= TAIL_MIN and kind != KIND_ATOMIC and used < n
+        if n <= LR_MAXP * PAGE or hs(H_REUSED) != 0
+            from := used.bit_and(-8)
+            zero_words(p + from, (n - from) / 8 * 8)
+    p
+
+## The block at `data` grew in place from `old` to `n` bytes; `fresh` is where the
+## never used pages start (heap_extend.ail). Clears what lies between.
+fn tail_extended(data int, old int, n int, fresh int)
+    from := data + old.bit_and(-8)
+    to := if data + n > fresh then fresh else data + n
+    if to > from
+        zero_words(from, (to - from) / 8 * 8)

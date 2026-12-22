@@ -1,0 +1,59 @@
+## The Mac check of std.gfx3d.8: the GPU's picture of a scene against the CPU
+## rasteriser's at pixels away from any edge, and the time of 200 frames of 73
+## extruded regions at 1280 by 800 (the size of Unseen's map).
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+use std.time
+
+fn near(a int, b int) bool
+    mut ok := true
+    for shift in [24, 16, 8, 0]
+        d := ((a >> shift) & 255) - ((b >> shift) & 255)
+        if d > 2 or d < -2
+            ok = false
+    ok
+
+fn region(n int) List[float]
+    mut xz := List[float]()
+    for i in 0..1250
+        t := i.to_float() / 1250.0 * float.TAU
+        d := 0.45 + 0.03 * (t * 9.0).sin()
+        xz.push(d * t.cos())
+        xz.push(d * t.sin())
+    xz
+
+fn main() ! render.RenderError
+    mut gpu := render.open_gpu()?
+    mut cpu := render.software()
+    cube := gfx3d.box(2.0, 2.0, 2.0)
+    small := gfx3d.box(0.5, 0.5, 0.5)
+    _ := gpu.add_mesh(cube)
+    _ := gpu.add_mesh(small)
+    _ := cpu.add_mesh(cube)
+    _ := cpu.add_mesh(small)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.25, diffuse: 0.75)
+    cam := gfx3d.camera(gfx3d.v3(5.0, 0.0, 5.0), origin, 60.0, 1.0)
+    items := [gfx3d.Instance(mesh: 0, at: origin, color: 0xff0000)]
+    scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0x102030)
+    a := gpu.render(scene, 64, 64)?
+    b := cpu.render(scene, 64, 64)?
+    for x in [2, 26, 38]
+        print("{x}: gpu {a.pixel(x, 32).to_hex()} cpu {b.pixel(x, 32).to_hex()} {near(a.pixel(x, 32), b.pixel(x, 32))}")
+    first := gpu.add_mesh(gfx3d.extrude(region(0), 0.2))
+    mut map := List[gfx3d.Instance]()
+    for n in 0..73
+        at := gfx3d.v3((n % 10).to_float() - 4.5, 0.0, (n / 10).to_float() - 3.5)
+        map.push(gfx3d.Instance(mesh: first, at: at, color: 0x3070c0))
+    top := gfx3d.camera(gfx3d.v3(0.0, 8.0, 6.0), origin, 50.0, 1.6)
+    big := gfx3d.scene(top, map, 0x0a1420)
+    start := time.mono_ns()
+    for _ in 0..200
+        _ := gpu.render(big, 1280, 800)?
+    print("render with read-back: {(time.mono_ns() - start) / 1000000} ms for 200 frames")
+    target := gpu.shared(1280, 800) else return
+    began := time.mono_ns()
+    for _ in 0..200
+        gpu.render_shared(big, 1280, 800, target)?
+    print("render into a shared surface: {(time.mono_ns() - began) / 1000000} ms for 200 frames")

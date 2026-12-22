@@ -1,0 +1,136 @@
+# Standard library: `std.gfx3d` 3D rendering
+
+Chapter key: `std`
+
+> **Status:** Experimental (ADR 1692). Metal on macOS, Vulkan on Linux and
+> Windows, and a CPU rasteriser everywhere. Windows and Linux copy each frame to
+> the window through the CPU for now.
+
+**std.gfx3d.1** — `use std.gfx3d` imports the scene as plain values: `Vec3`
+(`v3(x, y, z)`; `plus`, `minus`, `times`, `dot`, `cross`, `length`, `unit`),
+`Mat4`, `Camera`, `Light`, `Mesh`, `Instance` and `Scene`. A `Mesh` holds
+`positions` and `normals` (x, y, z per vertex) and `indices` (three vertex
+numbers per triangle). Coordinates are right-handed with y up. *(ADR 1692)*
+
+**std.gfx3d.2** — A `Mat4` is 16 numbers column by column; `a.mul(b)` applies
+`b` first. `identity()`, `perspective(fov, aspect, near, far)` (vertical field
+of view in degrees, depth 0 at `near` to 1 at `far`) and `look_at(eye, target,
+up)` make one. A `Camera` is one world-to-clip matrix, so a program may supply
+its own; `camera(eye, target, fov, aspect)` is the usual perspective camera
+with y up. *(ADR 1692)*
+
+**std.gfx3d.3** — An `Instance` draws the mesh with handle `mesh`: scaled by
+`scale` (1 on each axis when `none`), turned `turn` radians about y, then moved to `at`, in color `color`
+(`0xRRGGBB`). `glow` adds that fraction of the color whatever the light does.
+A handle that names no mesh draws nothing. `model()` and `normal_matrix()` are
+its matrices. *(ADR 1692)*
+
+**std.gfx3d.4** — A surface's color is `color` times `ambient + diffuse *
+max(0, -dot(n, dir)) + glow`, clamped to 1 per channel, where `n` is the unit
+normal and `dir` the way the light travels. Lighting is per pixel.
+`default_light()` comes from above and in front. *(ADR 1692)*
+
+**std.gfx3d.5** — `box(sx, sy, sz)` is a box centred on the origin;
+`triangulate(xz)` gives the triangles of a simple polygon (x, z per point, no
+holes, concave allowed), three point numbers each; `extrude(xz, height)` is the
+solid from height 0 to `height` over that outline, with a top, a bottom and one
+side per edge. *(ADR 1692)*
+
+**std.gfx3d.6** — `Renderer.pick(scene, x, y, w, h)` is the number in
+`scene.items` of the nearest instance under pixel position `x`, `y` of a `w` by
+`h` view, or `none`. Triangles reaching behind the camera are ignored.
+*(ADR 1692)*
+
+**std.gfx3d.7** — `use std.gfx3d.render`: `open()` draws on the GPU where there
+is a backend and on the CPU elsewhere (`AIL_3D=software` forces the CPU),
+`software()` is the CPU, `open_gpu()` fails with `RenderError` without a GPU,
+and `backend()` is `metal`, `vulkan` or `software`. `add_mesh(mesh)` keeps a mesh and
+returns its handle. `render(scene, w, h)` is a `std.image.Image`;
+`render_to(scene, w, h, dst)` writes RGBA rows at `dst`. A pixel shows the
+nearest surface that covers its centre, else `background`; geometry nearer than
+the near plane is cut off. The CPU draws one sample a pixel.
+*(ADR 1692)*
+
+**std.gfx3d.8** — On macOS the GPU renderer is a Metal render pipeline with a
+depth buffer and 4 samples a pixel, so edges are smoothed and can differ from
+the CPU's; inside a face the colors agree within 2 in 255. *(ADR 1692)*
+
+**std.gfx3d.9** — `use std.gfx3d.viewport`: `new(id, w, h)` is a view in a
+`std.app` window. `node(ops)` is the canvas to put in the tree, with `ops` drawn
+over the 3D picture; its mouse, wheel and key events are the canvas's.
+`tick(ev)` is the seconds since the last frame when `ev` asks for the next one
+(`start`, then each `vsync`), else `none`; `show(mut renderer, scene)` renders
+and presents; `lines()` are the protocol lines the app returns from
+`std.app.21`. On macOS with a GPU the frame goes to the window in an IOSurface
+with no copy (`{"v":1,"t":"gpu","id":I,"surface":N}`, answered by `vsync` with
+`text` N); `renderer.shared(w, h)` and `render_shared(scene, w, h, target)` are
+that route. A surface the host cannot take is sent again; if it still
+cannot, the view copies its frames, sets `failed` and says so on stderr.
+Otherwise, or with `AIL_3D_PRESENT=copy`, it goes through the shared
+mapping of `std.gfx.8`, which lies under the canvas's ops. *(ADR 1692, ADR 0957)*
+
+**std.gfx3d.10** — On Linux and Windows the GPU renderer is a Vulkan graphics
+pipeline with a depth buffer and 4 samples a pixel, on the best device that can
+draw (a software Vulkan device counts). Its shaders are SPIR-V built by
+`std.gfx3d.spirv`, the same functions as the Metal ones, and it agrees with the
+CPU inside a face within 2 in 255. A frame is copied back to the program; the
+window path without that copy is macOS only so far, and Windows and Linux are the
+next change. *(ADR 1692)*
+
+## Examples
+
+```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    cube := r.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    items := [gfx3d.Instance(mesh: cube, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xff0000)]
+    scene := gfx3d.scene(cam, items, 0x102030)
+    img := r.render(scene, 64, 64)?
+    print(img.width)
+    print(r.pick(scene, 32.0, 32.0, 64, 64) else -1)
+```
+
+```ail rules=std.gfx3d.5
+use std.gfx3d
+
+fn main()
+    ell := gfx3d.extrude([0.0, 0.0, 2.0, 0.0, 2.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 2.0], 0.5)
+    print(ell.triangle_count())
+```
+
+```ail norun rules=std.gfx3d.8,std.gfx3d.9
+use std.app
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.viewport
+
+struct Spin
+    view viewport.Viewport
+    renderer render.Renderer
+    cube int
+    angle float
+
+impl app.App for Spin
+    fn update(mut self, ev app.Event)
+        if dt := self.view.tick(ev)
+            self.angle += dt
+            cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.6)
+            item := gfx3d.Instance(mesh: self.cube, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x3070c0, turn: self.angle)
+            self.view.show(mut self.renderer, gfx3d.scene(cam, [item], 0))
+
+    fn view(self) app.Node
+        self.view.node([])
+
+    fn lines(mut self) List[str]
+        self.view.lines()
+
+fn main() ! app.AppError
+    mut r := render.open()
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut a := Spin(view: viewport.new("v", 640, 400), renderer: r, cube: cube, angle: 0.0)
+    app.run(mut a)?
+```

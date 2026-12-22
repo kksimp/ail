@@ -684,6 +684,7 @@ fn ps_check_deadline(ps int)
     if d >= 0 and load64(ps + PS_TIMED) == 0 and load64(ps + PS_DONE) == 0
         if time_now_ms() >= d
             store64(ps + PS_TIMED, 1)
+            mw_job_end(ps + PS_MW)
             proc_kill9(load64(ps + PS_PID))
     if load64(ps + PS_DONE) == 0
         mw_check(ps + PS_MW, load64(ps + PS_PID))
@@ -809,7 +810,7 @@ fn proc_start(cmd str, args List[int], timeout int, at str) int
 fn proc_start_core(cmd str, args List[int], timeout int, at str, opts int) int
     pol_proc(cmd, "proc.start")
     limit := proc_start_limit(timeout)
-    st := alloc(256, KIND_BYTES)
+    st := alloc_z(256, KIND_BYTES, 1)
     pid := if target() == 3 then win_launch(
         cmd,
         args,
@@ -863,6 +864,8 @@ fn proc_child(cmd str, pid int, st int, limit int, opts int) int
     store64(ps + PS_DEAD, if limit >= 0 then time_now_ms() + limit else -1)
     store64(ps + PS_CMD, str_addr(cmd))
     mw_init(ps + PS_MW, opts)
+    if target() == 3
+        mw_job_set(ps + PS_MW, load64(st))
     c := alloc(32, PROC_STRUCT)
     # The process id the program sees; on Windows `pid` is the process handle.
     store64(c, if target() == 3 then load64(st + 56) else pid)
@@ -891,6 +894,7 @@ fn ps_close(ps int)
     if target() == 3 and load64(ps + PS_PID) > 0
         win_close_h(load64(ps + PS_PID))
         store64(ps + PS_PID, -1)
+        mw_job_close(ps + PS_MW)
 
 ## `wait(move c)` (std.proc.6): the status, or 0 with the error slot set when
 ## the time limit killed the child. Other tasks run while it waits, and what
@@ -912,6 +916,7 @@ fn proc_wait_child(c int, at str) int
 fn proc_kill_child(c int) int
     ps := load64(load64(c + 8) + CH_SOURCE)
     if load64(ps + PS_DONE) == 0
+        mw_job_end(ps + PS_MW)
         proc_kill9(load64(ps + PS_PID))
     while not ps_reap(ps)
         ps_round(ps, false, 10)

@@ -2,8 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-13
-- **Decided by:** AI (delegated, ADR 0076), requested through the coordinator (issue #2644, part A); the number is
-  provisional until the integrator assigns one
+- **Decided by:** AI (delegated, ADR 0076), requested through the coordinator (issue #2644, part A)
 - **Topic:** 23 — Compiler architecture
 - **Partly supersedes:** [ADR 0834](0834-native-sized-numbers.md) part 4 (lists of `f32` hold the rounded `float` as is), for lists
   only

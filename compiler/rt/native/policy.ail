@@ -361,10 +361,18 @@ fn pol_covered(spec str, kind str, how int, a str, port int) bool
             return true
     false
 
+## Whether `what` reads the one path it is given, through `os_cstr`, which
+## refuses an empty path; a call that joins names to its path is not one.
+fn pol_read_one(what str) bool
+    ["fs.list_dir", "fs.read_text", "fs.read_bytes", "fs.metadata", "fs.exists"].contains(what)
+
 ## eff.allow.3: `path` may be read (or written, when `write`) by the call `what`.
 fn pol_fs(path str, write bool, what str)
     spec := pol_spec()
     if pol_len(spec) == 0
+        return
+    # An empty path names no file: the call itself fails with `not_found` (std.fs.15).
+    if pol_len(path) == 0 and not write and pol_read_one(what)
         return
     canon := pol_canon(path)
     kind := if write then "fs.write" else "fs.read"

@@ -1,0 +1,36 @@
+# conc.task.12: pairs of tasks that keep waking each other over channels do not hold back a
+# task queued behind them, although a wait that parks starts no other thread (#2560).
+fn ping(a Channel[int], b Channel[int], stop Channel[int], up Channel[int]) int
+    mut n := 0
+    up.send(1)
+    while stop.try_recv() == none
+        a.send(n)
+        n = b.recv() else break
+    a.close()
+    n
+
+fn echo(a Channel[int], b Channel[int]) int
+    for x in a
+        b.send(x + 1)
+    0
+
+fn stopper(stops List[Channel[int]]) int
+    for s in stops
+        s.send(1)
+    0
+
+fn main() !
+    mut g := TaskGroup[int]()
+    mut stops := List[Channel[int]]()
+    up := Channel[int](8)
+    for _ in 0..8
+        a := Channel[int](1)
+        b := Channel[int](1)
+        s := Channel[int](1)
+        stops.push(s)
+        g.add(spawn ping(a, b, s, up))
+        g.add(spawn echo(a, b))
+    for _ in 0..8
+        _ := up.recv()
+    g.add(spawn stopper(stops))
+    print(g.wait_all()?.len())
