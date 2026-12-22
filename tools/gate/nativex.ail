@@ -55,10 +55,15 @@ fn ail(env_prefix str, args str) proc.Output
 ## `compiler ARGS`: the native compiler binary named by `NATIVE_COMPILER` when it is
 ## set (a stage-2 build, so no interpreter in the way), else `ail run compiler ARGS`.
 fn comp(args str) proc.Output
+    comp_env("AIL_ROOT=$PWD", args)
+
+## `comp` with its own environment prefix. Each `ail run compiler` here built the whole compiler again (about 7 GB of
+## memory and 100 s a time), which filled the 8 GB Mac's swap and disk; the named binary is built from the same sources.
+fn comp_env(env_prefix str, args str) proc.Output
     nc := env.get("NATIVE_COMPILER") else ""
     if nc.is_empty()
-        return ail("", "run compiler {args}")
-    sh("AIL_ROOT=$PWD {nc} {args}")
+        return ail(env_prefix, "run compiler {args}")
+    sh("{env_prefix} {nc} {args}")
 
 fn host_target() str
     u := sh("uname -s").out.trim()
@@ -252,7 +257,7 @@ fn nx_batch(chunk List[str], target str, root str, tmp str, tag str) bool
             sect.len(),
         ))) else return false
         exe := "{tmp}/exe-{target}-{stem_of(chunk[k])}"
-        w := sh("python3 -I -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' < {tmp}/{tag}-{k}.hex > {exe} && chmod +x {exe}")
+        w := sh("python3 -I -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' < {tmp}/{tag}-{k}.hex > {exe} && chmod +x {exe} && rm {tmp}/{tag}-{k}.hex")
         if w.status != 0
             return false
     true
@@ -288,6 +293,8 @@ fn nx_worker(chunk List[str], k int, target str, runner str, root str, tmp str) 
             not unbuilt.contains(case),
         )
             fails.push(why)
+        # The program and its scratch files go as soon as it has run: a shard kept 250 MB of them to its end.
+        sh("rm -rf {tmp}/exe-{target}-{stem} {tmp}/scratch-{target}-{stem}-??????")
     fails
 
 fn cores() int
@@ -510,9 +517,9 @@ fn Run.without_derived(mut self)
     for name in ["json_modules"]
         self.checks += 1
         rel := "tests/native/run/{name}.ail"
-        c := ail(
-            "env -u AIL_DERIVED",
-            "run compiler build {rel} compiler/rt/native {host_target()} 0 0 {self.root}/std",
+        c := comp_env(
+            "env -u AIL_DERIVED AIL_ROOT={self.root}",
+            "build {rel} compiler/rt/native {host_target()} 0 0 {self.root}/std",
         )
         built := "{self.tmp}/via-build-{name}"
         b := ail("", "build {rel} -o {built}")
@@ -524,9 +531,9 @@ fn Run.without_derived(mut self)
     for name in ["json_prelude", "json_native", "derive_default", "derive_json_args", "derive_user"]
         self.checks += 1
         rel := "tests/native/run/{name}.ail"
-        c := ail(
-            "env -u AIL_DERIVED",
-            "run compiler build {rel} compiler/rt/native {host_target()} 0 0 {self.root}/std",
+        c := comp_env(
+            "env -u AIL_DERIVED AIL_ROOT={self.root}",
+            "build {rel} compiler/rt/native {host_target()} 0 0 {self.root}/std",
         )
         built := "{self.tmp}/via-build-{name}"
         b := ail("", "build {rel} -o {built}")
@@ -537,9 +544,9 @@ fn Run.without_derived(mut self)
             )
     self.checks += 1
     rel := "tests/cases/derive_generator_fails.ail"
-    g := ail(
-        "env -u AIL_DERIVED",
-        "run compiler build {rel} compiler/rt/native {host_target()} 0 0 {self.root}/std",
+    g := comp_env(
+        "env -u AIL_DERIVED AIL_ROOT={self.root}",
+        "build {rel} compiler/rt/native {host_target()} 0 0 {self.root}/std",
     )
     if g.status != 1
         or not g.err.contains("error[ct.derive.4]: `Size` can't be derived for `Light`: `Size` needs a struct; `Light` is an enum")
@@ -550,7 +557,7 @@ fn Run.compiler_cli(mut self)
     self.checks += 1
     a := "{self.tmp}/cli-a"
     b := "{self.tmp}/cli-b"
-    c := ail("AIL_ROOT={self.root}", "run compiler build examples/hello.ail -o {a}")
+    c := comp_env("AIL_ROOT={self.root}", "build examples/hello.ail -o {a}")
     d := ail("", "build examples/hello.ail -o {b}")
     if c.status != 0 or d.status != 0 or hex_of_file(a) != hex_of_file(b)
         self.red(
@@ -559,7 +566,7 @@ fn Run.compiler_cli(mut self)
         )
     if not sh(a).out.contains("Hello")
         self.red("compiler command line", "the executable doesn't run")
-    bad := ail("AIL_ROOT={self.root}", "run compiler build examples/hello.ail --bogus")
+    bad := comp_env("AIL_ROOT={self.root}", "build examples/hello.ail --bogus")
     if bad.status != 2
         self.red("compiler command line --bogus", "exit {bad.status}, want 2")
     # `AIL_NATIVE_COMPILER=PATH ail build ARGS` checks the program, then runs PATH with the same arguments.
@@ -582,9 +589,9 @@ fn Run.compiler_cli(mut self)
     # unsafe.hw.1-4, ADR 0820: `build FILE --unsafe driver` on the native compiler's command line.
     self.checks += 1
     exe := "{self.tmp}/hw"
-    u := ail(
+    u := comp_env(
         "AIL_ROOT={self.root}",
-        "run compiler build tests/native/unsafe/hw_volatile.ail --unsafe driver -o {exe}",
+        "build tests/native/unsafe/hw_volatile.ail --unsafe driver -o {exe}",
     )
     if u.status != 0 or sh(exe).out.trim() != "7"
         self.red("native build takes --unsafe driver", u.err)
