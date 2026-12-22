@@ -2421,6 +2421,19 @@ overlap, so a 1-D convolution over time-major rows of `c` channels reads each ou
 of `mm32_panels`; `qs` outside 1 to `k`, or a last head `q[qb + (rep - 1) * qs + k - 1]` past the end of `q`, traps.
 With `qs == k` it is `mm32_panels`. *(ADR 1660)*
 
+```ail rules=type.bytes.101
+fn main()
+    mut w := List[u8]()
+    # Sixteen rows of two numbers, packed: row 0 is (1, 10), every other row (0, 0).
+    for p in 0..2
+        for r in 0..16
+            w.push_f32_le(if r > 0 then 0.0 else if p == 0 then 1.0 else 10.0)
+    mut out := List[float]()
+    # Three heads one number apart over 1, 2, 3, 4: (1, 2), (2, 3), (3, 4); one row asked for.
+    out.mm32_panels_at([1.0, 2.0, 3.0, 4.0], 0, 3, 1, 2, bytes.from_list(w), 0, 1)
+    print(out)                           # [21.0, 32.0, 43.0]
+```
+
 **type.bytes.103** — *(experimental)* `out.mm32_conv(q, at, rep, step, k, w, wb, n)` on a `mut` `List[f32]` is
 `mm32_panels` (`type.bytes.100`) for heads that stay where they are in the `List[f32]` `q`: head `j` is the numbers
 `q[t + j * step..][..k]` for each start `t` of the `List[int]` `at`, one start after another, so a weight row has
@@ -2441,19 +2454,6 @@ fn main()
     # Three heads one number apart, each a number of the first row and the one below it.
     out.mm32_conv(q, [0, 3], 3, 1, 1, bytes.from_list(wb), 0, 1)
     print(out)                           # [6.0, 12.0, 18.0]
-```
-
-```ail rules=type.bytes.101
-fn main()
-    mut w := List[u8]()
-    # Sixteen rows of two numbers, packed: row 0 is (1, 10), every other row (0, 0).
-    for p in 0..2
-        for r in 0..16
-            w.push_f32_le(if r > 0 then 0.0 else if p == 0 then 1.0 else 10.0)
-    mut out := List[float]()
-    # Three heads one number apart over 1, 2, 3, 4: (1, 2), (2, 3), (3, 4); one row asked for.
-    out.mm32_panels_at([1.0, 2.0, 3.0, 4.0], 0, 3, 1, 2, bytes.from_list(w), 0, 1)
-    print(out)                           # [21.0, 32.0, 43.0]
 ```
 
 **type.bytes.102** — *(experimental)* `out.attend_full_f32(q, qb, rows, hd, n, ks, kb, step, vs, vb, vstep, scale)` on a
