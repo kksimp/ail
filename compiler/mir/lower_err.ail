@@ -19,7 +19,7 @@ pub fn Ty.opt_inner(self) Ty?
 ## optional in a pointer-holding cell, so `some(none)` differs from `none`.
 fn opt_of(t Ty) Ty?
     match t
-        Int | Float | F32 | Bool | Char | Sized(_) | Str | Bytes | List | Map | Set | Struct | Enum | Tuple | Tensor | Ref | Atomic(_) | Opt(_) => Ty.Opt(t)
+        Int | Float | F32 | Bool | Char | Sized(_) | Str | Bytes | List | Map | Set | Struct | Enum | Tuple | Tensor | Ref | Atomic(_) | Any(_) | Opt(_) => Ty.Opt(t)
         _ => none
 
 fn is_boxed(t Ty) bool
@@ -103,6 +103,11 @@ fn Lower.convert_opt(mut self, v Val, want Ty, pos ast.Pos) int
         return v.id
     if inner.opt_inner() != none and same_ty(v.ty, inner.opt_inner() else Ty.Unknown)
         return self.convert_opt(self.some(v), want, pos)
+    # trait.any.3: a `Flat` where an `any Carrier?` is expected becomes an `any Carrier` first.
+    if t := any_of(inner)
+        if any_of(v.ty) == none
+            b := box_any(v, t, pos) else return v.id
+            return self.some(b).id
     if not same_ty(v.ty, inner)
         problem(pos, "expected `{want.name()}`, found `{v.ty.name()}`")
         return v.id
