@@ -6,7 +6,9 @@
 # It signs with nobody's identity and sends nothing anywhere. On macOS a small window opens for a few seconds.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/ail-package-smoke.XXXXXX")"
+# TMPDIR ends with a slash on macOS. A `//` in the path would not match the program's path in `pgrep` below.
+base="${TMPDIR:-/tmp}"
+tmp="$(mktemp -d "${base%/}/ail-package-smoke.XXXXXX")"
 started=
 finish() { [ -z "$started" ] || kill "$started" 2>/dev/null || true; rm -rf "$tmp"; }
 trap finish EXIT
