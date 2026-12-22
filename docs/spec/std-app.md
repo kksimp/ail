@@ -478,6 +478,11 @@ none. The host has no part in it.
 `tick(seconds) Event` is one, for `script` and tests, which run no timer.
 *([ADR 1690](../decisions/1690-std-app-tick.md))*
 
+**std.app.53** — A new version of std may add variants to `EventKind`, so a
+`match` on one ends with a `_` arm: `_` there never warns, and it may follow arms
+for every variant. A `match` without `_` still builds and warns, with the arm as
+its fix (`expr.match.3`). *(ADR 1666)*
+
 ## Examples
 
 ```ail rules=std.app.52

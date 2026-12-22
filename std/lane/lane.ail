@@ -1,4 +1,4 @@
-## std.lane (spec std.lane.1-16, ADR 1332, ADR 1387, experimental): fixed-width lane values for packed-weight kernels.
+## std.lane (spec std.lane.1-21, ADR 1332, ADR 1387, experimental): fixed-width lane values for packed-weight kernels.
 ## A lane value is a plain struct of 64-bit words; every operation here is written out lane by lane in AIL, and
 ## that body is the operation's meaning on every target. The compiler may keep a lane value in a vector register
 ## and use one instruction for an operation (later changes of ADR 1332); the bits never differ.
@@ -257,7 +257,7 @@ pub fn U8x32.bit_or(self, o U8x32) U8x32
 pub fn U8x32.bit_xor(self, o U8x32) U8x32
     U8x32(w0: self.w0 ^ o.w0, w1: self.w1 ^ o.w1, w2: self.w2 ^ o.w2, w3: self.w3 ^ o.w3)
 
-## Shifts by a constant `n` (std.lane.4): `shl` and `shr` shift each byte (`n` 0 to 7, bits shifted out are lost,
+## Shifts by `n` (std.lane.4): `shl` and `shr` shift each byte (`n` 0 to 7, bits shifted out are lost,
 ## `shr` is logical); `shl16`, `shr16`, `shl32`, `shr32`, `shl64` and `shr64` shift each 16-, 32- or 64-bit lane of
 ## the bytes read little-endian (`n` below the lane width), the form that splits packed nibbles and bit planes.
 
@@ -563,3 +563,70 @@ pub fn I32x8.store_i32(self, mut xs List[i32], at int)
     v := self.to_list()
     for i in 0..8
         xs[at + i] = v[i].to_i32()
+
+## Saturating narrows (std.lane.20, ADR 1674): the lanes of `self`, then those of `o`, each stopped at the range of the
+## narrower type, in order (`a.widen(0)` and `a.widen(1)` narrowed again are `a`).
+pub fn I16x16.narrow_u8(self, o I16x16) U8x32
+    a := self.to_list()
+    b := o.to_list()
+    U8x32.from_list([clamp(if i < 16 then a[i] else b[i - 16], 0, 255) for i in 0..32])
+
+pub fn I16x16.narrow_i8(self, o I16x16) I8x32
+    a := self.to_list()
+    b := o.to_list()
+    I8x32.from_list([clamp(if i < 16 then a[i] else b[i - 16], -128, 127) for i in 0..32])
+
+pub fn I32x8.narrow_i16(self, o I32x8) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    I16x16.from_list([clamp(if i < 8 then a[i] else b[i - 8], -32768, 32767) for i in 0..16])
+
+## Word `k` of the result is word `pk` of `self`, four 64-bit words of 8 bytes (std.lane.20, `vpermq`).
+pub fn U8x32.permute64(self, p0 int, p1 int, p2 int, p3 int) U8x32
+    requires p0 >= 0 and p0 < 4 and p1 >= 0 and p1 < 4 and p2 >= 0 and p2 < 4 and p3 >= 0 and p3 < 4
+    ws := self.words()
+    U8x32(w0: ws[p0], w1: ws[p1], w2: ws[p2], w3: ws[p3])
+
+## Two 16-byte halves (std.lane.20, `vperm2i128`): bytes 0 to 15 are half `lo` and bytes 16 to 31 half `hi`, where 0 and
+## 1 are the halves of `self` and 2 and 3 those of `o`.
+pub fn U8x32.pick128(self, o U8x32, lo int, hi int) U8x32
+    requires lo >= 0 and lo < 4 and hi >= 0 and hi < 4
+    ws := [self.w0, self.w1, self.w2, self.w3, o.w0, o.w1, o.w2, o.w3]
+    U8x32(w0: ws[2 * lo], w1: ws[2 * lo + 1], w2: ws[2 * hi], w3: ws[2 * hi + 1])
+
+## The same 32 bytes as another lane type (std.lane.21, ADR 1674): no lane is converted, and no instruction runs.
+pub fn U8x32.as_i8x32(self) I8x32
+    I8x32(w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3)
+
+pub fn U8x32.as_i16x16(self) I16x16
+    I16x16(w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3)
+
+pub fn U8x32.as_i32x8(self) I32x8
+    I32x8(w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3)
+
+pub fn I8x32.as_u8x32(self) U8x32
+    U8x32(w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3)
+
+pub fn I8x32.as_i16x16(self) I16x16
+    I16x16(w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3)
+
+pub fn I8x32.as_i32x8(self) I32x8
+    I32x8(w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3)
+
+pub fn I16x16.as_u8x32(self) U8x32
+    U8x32(w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3)
+
+pub fn I16x16.as_i8x32(self) I8x32
+    I8x32(w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3)
+
+pub fn I16x16.as_i32x8(self) I32x8
+    I32x8(w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3)
+
+pub fn I32x8.as_u8x32(self) U8x32
+    U8x32(w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3)
+
+pub fn I32x8.as_i8x32(self) I8x32
+    I8x32(w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3)
+
+pub fn I32x8.as_i16x16(self) I16x16
+    I16x16(w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3)

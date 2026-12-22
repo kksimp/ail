@@ -392,11 +392,20 @@ fn resolve(prog ast.Program, diags List[syntax.Diag], packages pkg.Packages) Loa
                 mut no := o
                 no.params = r.generic_bounds(ps)
                 nf.owner = no
-        mut params := List[ast.Param]()
+        # expr.call.4: a default names the module's enums, whatever the parameters are called.
+        mut defaults := List[ast.Expr?]()
         for p in f.params
+            d := p.default else
+                defaults.push(none)
+                continue
+            defaults.push(r.expr(d))
+        mut params := List[ast.Param]()
+        for k in 0..f.params.len()
+            p := f.params[k]
             r.local(p.name, p.pos)
             mut np := p
             np.ty = r.type_ref(p.ty)
+            np.default = defaults[k]
             params.push(np)
         nf.params = params
         if ret := f.ret

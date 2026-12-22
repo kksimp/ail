@@ -84,3 +84,18 @@ two-lane loop (an `add x, base, i, lsl #3` before each 16-byte access) ran at ha
 addressing (186 against 97 ms) and slower than the scalar loop; a 16-byte store across an 8-byte boundary costs
 little on the Mac but up to 20% on x86-64 at N = 4000 (SSE2 micro), hence the peeled iteration; counting in bytes
 removed both the per-access arithmetic and one of the two tests per pass.
+
+## Amendment, 2026-12-22 (kksimp/ail#2602, #2846)
+
+Two loops stayed scalar because their lists were not known apart:
+
+- `[0.0 for _ in 0..n]` is one call of `rt.list_zeroed` since ADR 1383, which came after this list of the calls that
+  make a list. A helper that vectorised with its lists as parameters went scalar once inlined into the caller that made
+  them. `alias_makes` (`alias.ail`) now names every runtime call that gives a new list.
+- A list read out of a field in an outer block (`ae := f.ae` before the loops) was only compared with a list made in the
+  same block. `alias_apart_in` looks at the whole function: the other value was taken before the list was made (its
+  definition dominates the list's), or nothing ever holds the list made. Only `vecmap.ail` asks, and only for the pairs
+  the cheap test leaves open, so a compile pays one walk of the function for each such loop. `AIL_OPT_OFF=aliasview`
+  turns it off.
+
+Rejected: a run-time test that the two lists differ. The proof is free at run time and covers every shape reported.

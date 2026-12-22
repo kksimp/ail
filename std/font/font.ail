@@ -1228,41 +1228,45 @@ fn edt_line(f List[float]) List[float]
 pub fn paint(img image.Image, m Mask, x int, y int, color int) image.Image
     if m.width == 0
         return img
+    mut px := img.pixels.to_list()
+    paint_into(mut px, img.width, m, x, y, color)
+    image.Image(width: img.width, height: img.height, pixels: bytes.from_list(px))
+
+## `paint` in place, on the RGBA bytes `px` of an image `width` pixels wide (`img.pixels.to_list()`)
+## (std.font.15): only the pixels under the mask are read and written, so several layers on one frame
+## cost one copy of it.
+pub fn paint_into(mut px List[u8], width int, m Mask, x int, y int, color int)
+    if width <= 0 or m.width == 0
+        return
     ox := x + m.left
     oy := y + m.top
-    rows := [paint_row(img, m, ox, oy, color, r) par for r in 0..img.height]
-    mut out := List[u8]()
-    for r in rows
-        out.push_bytes(r)
-    image.Image(width: img.width, height: img.height, pixels: bytes.from_list(out))
-
-fn paint_row(img image.Image, m Mask, ox int, oy int, color int, row int) bytes
-    at := row * img.width * 4
-    line := img.pixels[at..at + img.width * 4]
-    my := row - oy
-    if my < 0 or my >= m.height
-        return line
-    mut px := line.to_list()
+    x0 := if ox < 0 then 0 - ox else 0
+    x1 := if ox + m.width > width then width - ox else m.width
+    y0 := if oy < 0 then 0 - oy else 0
+    rows := px.len() / (width * 4)
+    y1 := if oy + m.height > rows then rows - oy else m.height
+    if x0 >= x1 or y0 >= y1
+        return
     cr := ((color >> 24) & 255).to_float()
     cg := ((color >> 16) & 255).to_float()
     cb := ((color >> 8) & 255).to_float()
     ca := (color & 255).to_float() / 255.0
-    for mx in 0..m.width
-        col := ox + mx
-        if col < 0 or col >= img.width
-            continue
-        sa := ca * m.cover[my * m.width + mx]
-        if sa <= 0.0
-            continue
-        i := col * 4
-        da := px[i + 3].to_float() / 255.0
-        oa := sa + da * (1.0 - sa)
-        mix := |s float, dch u8| if oa <= 0.0 then 0.0 else (s * sa + dch.to_float() * da * (1.0 - sa)) / oa
-        r := mix(cr, px[i])
-        g := mix(cg, px[i + 1])
-        b := mix(cb, px[i + 2])
-        px[i] = r.round().max(0.0).min(255.0).to_int().to_u8()
-        px[i + 1] = g.round().max(0.0).min(255.0).to_int().to_u8()
-        px[i + 2] = b.round().max(0.0).min(255.0).to_int().to_u8()
-        px[i + 3] = (oa * 255.0).round().max(0.0).min(255.0).to_int().to_u8()
-    bytes.from_list(px)
+    # Each row of the mask has a row of the image to itself.
+    par for my in y0..y1
+        for mx in x0..x1
+            sa := ca * m.cover[my * m.width + mx]
+            if sa > 0.0
+                i := ((oy + my) * width + ox + mx) * 4
+                da := px[i + 3].to_float() / 255.0
+                oa := sa + da * (1.0 - sa)
+                px[i] = mix(cr, px[i], sa, da, oa)
+                px[i + 1] = mix(cg, px[i + 1], sa, da, oa)
+                px[i + 2] = mix(cb, px[i + 2], sa, da, oa)
+                px[i + 3] = (oa * 255.0).round().max(0.0).min(255.0).to_int().to_u8()
+
+## One channel of `s` with alpha `sa` over `d` with alpha `da`; `oa` is the alpha of the result.
+fn mix(s float, d u8, sa float, da float, oa float) u8
+    if oa <= 0.0
+        return 0
+    v := (s * sa + d.to_float() * da * (1.0 - sa)) / oa
+    v.round().max(0.0).min(255.0).to_int().to_u8()

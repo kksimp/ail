@@ -770,6 +770,8 @@ static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
     PangoContext *pc = gtk_widget_get_pango_context(wd);
     ctx_setup(pc);
     int sf = gtk_widget_get_scale_factor(wd);
+    /* std.gfx.8: the shared frame lies under the canvas's ops. */
+    surface_draw(cr, wd);
     int depth = 0;
     if (debug) {
         double cx1, cy1, cx2, cy2;
@@ -921,7 +923,6 @@ static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
         }
     }
     while (depth-- > 0) cairo_restore(cr);
-    surface_draw(cr, wd);
     return FALSE;
 }
 

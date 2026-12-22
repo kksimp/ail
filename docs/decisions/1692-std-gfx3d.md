@@ -1,0 +1,45 @@
+# 1692. `std.gfx3d`: real 3D rendering
+
+- **Status:** Accepted
+- **Date:** 2026-12-22
+- **Decided by:** AI (delegated, ADR 0076)
+- **Topic:** 17 — Standard library; GUI; GPU
+- **Spec rules:** `std.gfx3d.1`-`std.gfx3d.10` ([std-gfx3d.md](../spec/std-gfx3d.md))
+- **Requested by:** the designer: "we need real 3d. no shortcuts with ail". The first user is Unseen, a strategy game with a 3D map.
+- **Related:** [ADR 0957](0957-shared-surface-transport.md), [ADR 0958](0958-gpu-compute-first.md) (step 2), [ADR 1501](1501-gpu-msl-to-spirv.md)
+
+## Context
+
+AIL had GPU compute and 2D drawing, but no meshes, camera, depth buffer, lighting or graphics pipeline. ADR 0958 put drawing after compute.
+
+## Decision
+
+**A scene is plain values.** `std.gfx3d` has meshes, instances, a camera (one view-projection matrix), a light and a scene. Meshes are added to a renderer once; a frame is only instances, so color, height and glow change every frame without an upload. The same scene drives every backend, off-screen tests and picking.
+
+**Hardware pipelines, written in AIL.** The renderer is AIL over the platform's graphics API: Metal on macOS, Vulkan on Linux and Windows. The app host draws no 3D. A CPU rasteriser with the same rules runs where there is no supported GPU and is the reference for the GPU backends.
+
+**Frames go from the GPU to the window with no copy, on every system.** **So far only macOS does.** Windows and Linux render on the GPU and then copy each frame through the CPU into the shared mapping of ADR 0957; the direct window on both is the next change to this design, ahead of the features listed after it. The host is a separate process. On macOS the two share an IOSurface, which the host sets as a layer's contents under the canvas's ops. An IOSurface reaches the host as a Mach port, sent once over a name the host takes at the program's request. The program waits for the GPU, then names the surface by its number. Three surfaces are used in turn. The shared-memory route of ADR 0957 stays for hosts and renderers without this, and `AIL_3D_PRESENT=copy` selects it for comparison.
+
+**The 3D view is a `std.app` canvas.** Panels and controls are ordinary nodes, the canvas's ops are drawn over the picture, and its mouse, wheel and key events arrive as usual.
+
+**Shaders.** The two built-in shaders exist twice: MSL for Metal and SPIR-V built word by word in AIL for Vulkan, small enough to keep in step, with the pixel test comparing both against the CPU. Shaders written by the user come later and will be written once, in MSL, translated by `std.gpu.msl` (ADR 1501) once it has vertex and fragment stages.
+
+## Pull requests, in order
+
+1. Scene, meshes (with extruded outlines), camera, one light, picking, CPU rasteriser, Metal pipeline with depth and 4x MSAA, the window view with its overlay, the macOS host.
+2. Vulkan backend for Linux and Windows (software Vulkan for tests).
+3. The direct window in the Windows and Linux hosts: the next change.
+4. Transparency (rings), particles and arcs, text labels placed from world positions.
+5. A soft shadow map, more lights, materials (roughness, metalness), textures.
+6. 3D inside `std.gfx` games; model loading; user shaders.
+
+## Rejected alternatives
+
+- **Render in the host** (Swift, C#, C). Three renderers outside AIL, and every scene change crosses a JSON pipe.
+- **Return each frame as an image and draw it.** Copies every frame twice. Kept for tests and picture export only (`Renderer.render`).
+- **A rasteriser in compute shaders.** Gives up the hardware rasteriser, depth tests and MSAA.
+- **Load the host into the program as a library.** The better end state (ADR 0957 names it), but it replaces the whole app host.
+
+## Consequences
+
+Finding an IOSurface by its number alone (`IOSurfaceIsGlobal`, deprecated) did not work between the two processes on the Mac this was tested on, which is why the port is passed. Frame pacing on the shared route follows a `CVDisplayLink`. On the test Mac both routes reach the display's 60 frames a second at 1100 by 700; drawing alone takes about 3 ms a frame into a shared surface and 40 ms with read-back.
