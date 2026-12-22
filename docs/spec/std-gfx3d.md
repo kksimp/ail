@@ -114,6 +114,61 @@ shadow map of `SHADOW_SIZE` (2048) texels a side that
 in a small scene, and average 9 texels for soft edges. See-through instances
 receive shadows and cast none. *(ADR 1692)*
 
+**std.gfx3d.15** — `use std.gfx3d.model`: `model.obj(text, materials: mtl)` is
+the `Model` in a Wavefront OBJ file: one `Part` (`name`, `mesh`, `color`,
+`alpha`) per material used, with `Kd` and `d` of the MTL text, plain grey
+without one. Faces may have any number of corners (split as a fan, so they
+should be convex) and negative numbers; a face without normals is flat.
+`vt` places each corner on the texture, and
+`map_Kd` names the picture's file in `Part.texture_file`, which the program
+reads. Groups are ignored. A malformed line fails with
+`ModelError` naming it. *(ADR 1692)*
+
+**std.gfx3d.16** — `model.glb(data)` is the `Model` in a binary glTF 2.0 file:
+a part per primitive of the scene's meshes, with each node's transform applied,
+the material's base color (given in sRGB), and its alpha when `alphaMode` is
+`BLEND`. A primitive without normals is flat. A base color texture stored in
+the file as PNG or JPEG is decoded into `Model.pictures`, and `Part.picture` is
+its number there; one kept in another file is named in `Part.texture_file`.
+Animation, skins, cameras, lights and the other material maps are not read;
+only triangle lists with their geometry inside the file are accepted, else
+`ModelError`. *(ADR 1692)*
+
+**std.gfx3d.17** — `renderer.add_texture(img)` keeps an `image.Image` and
+returns a handle for `Instance.texture`. The picture is laid on the mesh by
+`Mesh.uvs` (u, v per vertex; 0, 0 is the top left) and repeats outside 0 to 1.
+Its red, green and blue are multiplied by `color` and then lit; its alpha is not
+used. A mesh without `uvs` shows the top left pixel. `box` shows the picture
+once on each face; `extrude` repeats it every unit of the world. *(ADR 1692)*
+
+**std.gfx3d.18** — A texture is read by blending the four nearest pixels of the
+two copies whose size is nearest the size on screen (`gfx3d.texture` makes each
+copy half the one before), so distant surfaces do not sparkle. The CPU and the
+GPU renderers do this alike, to within rounding. A side longer than
+`TEXTURE_SIZE` (4096) is halved until it fits. *(ADR 1692)*
+
+**std.gfx3d.19** — An `Instance` is scaled, rolled `roll` radians about z,
+pitched `pitch` about x, turned `turn` about y and moved to `at`, which reaches
+every orientation. `gfx3d.orbit(target, distance, yaw, pitch, fov, aspect)` is
+a camera that circles `target`: `yaw` about the y axis, `pitch` above the level,
+kept within 1.55 of it. *(ADR 1692)*
+
+**std.gfx3d.20** — `renderer.update_mesh(handle, mesh)` replaces a mesh, on the
+GPU too, and `renderer.remove_mesh(handle)` frees it: instances that still name
+it draw and pick nothing. A handle is not given out again. *(ADR 1692)*
+
+**std.gfx3d.21** — `Light.points` holds `PointLight(at, color, strength, reach)`
+lamps. A surface facing one gets `color * strength` scaled by the cosine of the
+angle and by `(1 - distance / reach)` squared, added to the light it has; at
+`reach` and beyond it gets nothing. Lamps cast no shadows, and a scene's first
+`MAX_POINT_LIGHTS` (32) count. *(ADR 1692)*
+
+**std.gfx3d.22** — An `Instance` with `shine` above 0 mirrors the sun and the
+lamps: each adds its light times `shine` times `cos^gloss` of the angle between
+the surface's normal and the direction halfway to the light and to the camera,
+in the light's color whatever the surface's. `camera.eye()` is where the camera
+stands, `none` for one that sees along parallel lines. *(ADR 1692)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -163,6 +218,68 @@ fn main()
     mut scene := gfx3d.scene(cam, [gfx3d.Instance(mesh: 0, at: origin, color: 0x808080)], 0)
     scene.light.shadows = true
     print(scene.light_matrix([gfx3d.box(4.0, 1.0, 4.0)]).m.len())
+```
+
+```ail rules=std.gfx3d.15,std.gfx3d.16
+use std.gfx3d.model
+
+fn main() ! model.ModelError
+    m := model.obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")?
+    print(m.parts[0].mesh.triangle_count())
+    _ := model.glb(bytes.from_list(List[u8]())) else err
+        print(err.why)
+        return
+```
+
+```ail rules=std.gfx3d.17,std.gfx3d.18
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    picture := image.solid(8, 8, 0x3070c0ff) else err
+        return render.RenderError(why: err.why)
+    paint := r.add_texture(picture)
+    cube := r.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), origin, 60.0, 1.0)
+    item := gfx3d.Instance(mesh: cube, at: origin, color: 0xffffff, texture: paint)
+    img := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
+    print(img.pixel(32, 32).to_hex())
+```
+
+```ail rules=std.gfx3d.19,std.gfx3d.20
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    bar := r.add_mesh(gfx3d.box(3.0, 0.4, 0.4))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.orbit(origin, 5.0, 0.4, 0.3, 60.0, 1.0)
+    item := gfx3d.Instance(mesh: bar, at: origin, color: 0x00ff00, roll: 1.2)
+    r.update_mesh(bar, gfx3d.box(1.0, 1.0, 1.0))?
+    img := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
+    print(img.pixel(32, 32) != 255)
+    r.remove_mesh(bar)?
+```
+
+```ail rules=std.gfx3d.21,std.gfx3d.22
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 4.0, 4.0), origin, 50.0, 1.0)
+    mut light := gfx3d.default_light()
+    light.points = [gfx3d.PointLight(at: gfx3d.v3(0.0, 1.0, 0.0), color: 0xff4020)]
+    item := gfx3d.Instance(mesh: floor, at: origin, color: 0x808080, shine: 0.5)
+    scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
+    img := r.render(scene, 64, 64)?
+    print(img.pixel(32, 32) != 255)
 ```
 
 ```ail rules=std.gfx3d.5

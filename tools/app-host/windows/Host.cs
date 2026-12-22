@@ -2393,6 +2393,7 @@ class HostForm : Form
             body.Controls.Add(root);
             Controls.Add(body);
             strip = null; // disposed with the others
+            MainMenuStrip = null;
             BuildStrip();
             caption = null;
             CaptionButtons.Current = null;

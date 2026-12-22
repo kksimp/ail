@@ -1,12 +1,27 @@
 # conc.task.13 (ADR 1516): tasks blocked on a socket or a child's output give their worker back. 300 readers
 # (more than the 64 workers) wait on sockets fed only after 300 sleepers finish, beside children run with
 # `proc.run`; with parking off the readers hold every worker and the sleepers wait behind them.
+use std.io
 use std.net
 use std.proc
 use std.time
 
+## A connection to `port`. A failed connect must not end quietly: `accept` would wait for it forever. macOS has 16,384
+## temporary ports and keeps each for 30 s after its connection, so when repeated runs use them up (`Bind`), try again.
+fn open(port int) net.Conn
+    for _ in 0..80
+        c := net.connect("127.0.0.1", port) else err
+            if err.kind != net.NetKind.Bind
+                print("connect {err.kind}")
+                io.exit(1)
+            time.sleep_ms(500)
+            continue
+        return c
+    print("no local port for 40 s")
+    io.exit(1)
+
 fn reader(port int) int
-    c := net.connect("127.0.0.1", port) else return -1
+    c := open(port)
     got := c.read_line() else return -2
     line := got else return -3
     c.close()
@@ -27,14 +42,17 @@ fn main()
     port := (l.addr().split(":").last() else "0").to_int() else 0
     n := 300
     mut readers := TaskGroup[int]()
-    for i in 0..n
-        readers.add(spawn reader(port))
     mut conns := List[net.Conn]()
-    for i in 0..n
-        c := l.accept() else err
-            print("accept {err.kind}")
-            return
-        conns.push(c)
+    # 100 at a time: macOS queues at most 128 connections not yet accepted (`kern.ipc.somaxconn`) and
+    # resets some of a larger burst, so `accept` would wait for them forever.
+    for _ in 0..n / 100
+        for _ in 0..100
+            readers.add(spawn reader(port))
+        for _ in 0..100
+            c := l.accept() else err
+                print("accept {err.kind}")
+                return
+            conns.push(c)
     mut sleepers := TaskGroup[int]()
     for i in 0..n
         sleepers.add(spawn sleeper(i))

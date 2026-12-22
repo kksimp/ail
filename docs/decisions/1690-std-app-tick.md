@@ -22,7 +22,8 @@ interval, its events pile up in the inbox.
 4. After a tick, waiting events go first. Without this, an app slower than its interval would never see
    `close`.
 5. A new kind, `EventKind.Tick`, as the issue asks. An app that matches every kind with no `_` arm
-   gets a warning with the arm to add as its fix ([ADR 1666](1666-app-event-kinds-grow.md)).
+   and no `Tick` arm stops building; the error names `Tick` and its fix adds a `_` arm
+   (expr.match.2, [ADR 1666](1666-app-event-kinds-grow.md)).
 6. `run` reads the monotonic clock, so `run` and `run_host` gain the effect `clock`. A package whose
    `caps` list has `app` but not `clock` must add it. `ail new` already lists `clock`.
 

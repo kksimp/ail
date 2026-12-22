@@ -15,7 +15,9 @@ MF_A := 112
 MF_M := 120
 MF_FRAME := 136
 
-pub fn kernel_mm32f(mut a Asm)
+## `rt.vec_mm32f` (`near` false) or `rt.vec_mm32c` (type.bytes.103, `near` true: the heads read where they are, `blk` word
+## 5 bytes apart, rax head 0, r9 head 3, r11 the stride; compiler/rt/native/nn_mm32c.ail has its definition).
+pub fn kernel_mm32f(mut a Asm, near bool)
     a.alu_ri("sub", RSP, MF_FRAME)
     for r in 0..6
         a.vmovups_mr128(at(RSP, 16 * r), 8 + r)
@@ -34,13 +36,17 @@ pub fn kernel_mm32f(mut a Asm)
     a.mov_rm(RAX, at(RSP, MF_M))
     a.alu_ri("cmp", RAX, 6)
     a.jcc(CC_L, rest)
-    mm32f_tile(mut a, 6)
+    mm32f_tile(mut a, 6, near)
     a.mov_rm(RDI, at(RSP, MF_BLK))
     a.mov_rm(RAX, at(RDI, 56))
     a.imul_rri(RAX, RAX, 6)
     a.alu_mr_add(at(RSP, MF_C), RAX)
-    a.mov_rm(RAX, at(RDI, 32))
-    a.imul_rri(RAX, RAX, 24)
+    if near
+        a.mov_rm(RAX, at(RDI, 40))
+        a.imul_rri(RAX, RAX, 6)
+    else
+        a.mov_rm(RAX, at(RDI, 32))
+        a.imul_rri(RAX, RAX, 24)
     a.alu_mr_add(at(RSP, MF_A), RAX)
     a.alu_mi("sub", at(RSP, MF_M), 6)
     a.jmp(top)
@@ -49,7 +55,7 @@ pub fn kernel_mm32f(mut a Asm)
         next := a.label()
         a.alu_ri("cmp", RAX, r)
         a.jcc(CC_NE, next)
-        mm32f_tile(mut a, r)
+        mm32f_tile(mut a, r, near)
         a.jmp(done)
         a.bind(next)
     a.bind(done)
@@ -61,8 +67,10 @@ pub fn kernel_mm32f(mut a Asm)
 
 ## One tile: `rows` heads of the panel at MF_C / MF_A over the whole run. rdi = c, rsi = c's stride, r8 = c's row 3;
 ## rax = the packed tile; r10 = the panel's run; rdx = the steps left.
-fn mm32f_tile(mut a Asm, rows int)
+fn mm32f_tile(mut a Asm, rows int, near bool)
     a.mov_rm(RDX, at(RSP, MF_BLK))
+    if near
+        a.mov_rm(R11, at(RDX, 40))
     a.mov_rm(R10, at(RDX, 16))
     a.mov_rm(RSI, at(RDX, 56))
     a.mov_rm(RCX, at(RDX, 72))
@@ -71,6 +79,9 @@ fn mm32f_tile(mut a Asm, rows int)
     a.mov_rm(RAX, at(RSP, MF_A))
     a.lea(R8, at_index(RDI, RSI, 2, 0))
     a.alu_rr("add", R8, RSI)
+    if near
+        a.lea(R9, at_index(RAX, R11, 2, 0))
+        a.alu_rr("add", R9, R11)
     zero := a.label()
     started := a.label()
     a.alu_ri("cmp", RCX, 1)
@@ -93,10 +104,12 @@ fn mm32f_tile(mut a Asm, rows int)
     a.alu_ri("add", R10, 64)
     for r in 0..rows
         bc := 14 + r % 2
-        a.vbroadcastss_rm(bc, at(RAX, 4 * r))
+        a.vbroadcastss_rm(bc, if near then mt_row(r, RAX, R9, R11, 0) else at(RAX, 4 * r))
         fma_rrr(mut a, 2 * r, 12, bc)
         fma_rrr(mut a, 2 * r + 1, 13, bc)
-    a.alu_ri("add", RAX, 4 * rows)
+    a.alu_ri("add", RAX, if near then 4 else 4 * rows)
+    if near and rows > 3
+        a.alu_ri("add", R9, 4)
     a.alu_ri("sub", RDX, 1)
     a.jcc(CC_NE, top)
     a.bind(store)

@@ -1,0 +1,55 @@
+## The cell a `mut` parameter or receiver is passed in keeps its value alive: a collection during the call can find
+## no other root for it (own.param.2, mem.gc.1, #2993).
+enum Shape
+    Empty
+    Items(xs List[int])
+
+fn Shape.add(mut self, x int)
+    match self
+        Items(xs) =>
+            mut ys := xs
+            ys.push(x)
+            self = Shape.Items(ys)
+        Empty => self = Shape.Items([x])
+
+fn Shape.sum(self) int
+    match self
+        Items(xs) => xs.sum()
+        Empty => -1
+
+## Allocates enough for several collections.
+fn churn(n int) int
+    mut last := List[str]()
+    for i in 0..n
+        last = ["{i}", "{i + 1}", "{i + 2}"]
+    last.len()
+
+fn Shape.add_then_churn(mut self, x int)
+    self.add(x)
+    _ := churn(400000)
+
+fn grow(mut s str, mut o List[int]?, k int)
+    s = "{s}-{k}"
+    o = [k, k + 1]
+    _ := churn(400000)
+
+fn main()
+    mut a := Shape.Empty
+    for i in 0..20
+        # The receiver's cell is made before the argument runs.
+        a.add(churn(200000) + i)
+    print("{a.sum()}")
+    mut b := Shape.Empty
+    for i in 0..10
+        b.add_then_churn(i)
+    print("{b.sum()}")
+    mut s := "s"
+    mut o := some_list(1)
+    for k in 0..5
+        grow(mut s, mut o, k)
+    print("{s} {o}")
+
+fn some_list(n int) List[int]?
+    if n == 0
+        return none
+    [n]

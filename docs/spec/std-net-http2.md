@@ -272,6 +272,9 @@ turn. `respond` and `finish` are checked in the handler's task and do not wait;
 the stream ends after the bytes written before `finish`. A stream the client
 reset meanwhile fails the handler's next call that waits with `Closed`, and
 what calls that did not wait sent to it is dropped.
+The connection's task writes the frames of all the calls that are ready
+together, so a short response's HEADERS, DATA and END_STREAM usually leave in
+one write; it never holds frames back to wait for a later call.
 A connection's streams take turns frame by frame. When the client goes away
 or breaks the protocol, every waiting and later call fails with kind
 `Closed`, and the call returns once every handler has returned. A handler
@@ -283,7 +286,7 @@ stream's handler waits for one to return. `tunnel` (`std.net.http2.18`) carries 
 the handler's task and a second task of its own, and returns when the tunnel
 ends, after `done`. The connection ends, with GOAWAY, after
 `ServeOpts.idle_ms` (default 30000) with nothing from the client and no
-handler running, instead of the connection's timeout. *(ADR 1551, amendments 2026-12-09 and 2026-12-16)*
+handler running, instead of the connection's timeout. *(ADR 1551, amendments 2026-12-09, 2026-12-16 and 2026-12-22)*
 
 ```ail norun rules=std.net.http2.17,std.net.http2.18
 use std.net.http2

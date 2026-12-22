@@ -1,0 +1,43 @@
+# mem.gc.1, kksimp/ail#2969: a task that ended keeps none of its finished
+# children alive. Here the group still holds 50 ended tasks, each of which
+# started 60 children that gave back a list of 1,000 numbers: 24 MB when the
+# ended tasks kept them. A server's connection tasks did, for as long as any
+# word still named one.
+use std.gc
+
+fn row(k int) List[int]
+    mut xs := List[int]()
+    for i in 0..1000
+        xs.push(k + i)
+    xs
+
+fn conn(k int, done Atomic[int]) int
+    mut sum := 0
+    for i in 0..60
+        t := spawn row(k * 60 + i)
+        xs := t.wait() else []
+        sum += xs.len()
+    _ := done.add(1)
+    sum
+
+## The live bytes a collection leaves: churn until two more have run.
+fn settle() int
+    first := gc.stats().get("collections") else 0
+    mut n := 0
+    while (gc.stats().get("collections") else 0) < first + 2
+        for i in 0..1000
+            n += [i, i + 1, n].len()
+    gc.stats().get("live_bytes") else 0
+
+fn main() !
+    done := Atomic(0)
+    g := TaskGroup[int]()
+    for k in 0..50
+        g.add(spawn conn(k, done))
+    while done.load() < 50
+        time.sleep_ms(1)
+    time.sleep_ms(50)
+    live := settle()
+    print(done.load())
+    print(live < 6_000_000)
+    print(g.wait_all()?)

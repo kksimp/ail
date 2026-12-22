@@ -16,7 +16,15 @@ use codegen
 fn fmla_elem(mut a Asm, d int, n int, m int, i int)
     a.word(1333792768 + (i % 2) * 2097152 + m * 65536 + (i / 2) * 2048 + n * 32 + d)
 
-pub fn gen_mm32f_kernel(mut a Asm)
+## `ld1r {vt.4s}, [xn], #4`.
+fn ld1r4s_post(mut a Asm, t int, n int)
+    a.word(1306511360 + n * 32 + t)
+
+## `rt.vec_mm32f` (`near` false) or `rt.vec_mm32c` (type.bytes.103, `near` true: the heads read where they are, `blk` word
+## 5 bytes apart in x8, head `r` of a tile at `MF_HEADS[r]`, x0 among them once the block is read; compiler/rt/native/nn_mm32c.ail has its definition).
+MF_HEADS := [10, 14, 15, 16, 17, 0]
+
+pub fn gen_mm32f_kernel(mut a Asm, near bool)
     a.ldr(1, 0, 0)
     a.ldr(2, 0, 8)
     a.ldr(3, 0, 16)
@@ -24,6 +32,8 @@ pub fn gen_mm32f_kernel(mut a Asm)
     a.ldr(5, 0, 32)
     a.ldr(6, 0, 56)
     a.ldr(7, 0, 72)
+    if near
+        a.ldr(8, 0, 40)
     l_done := a.label()
     l_top := a.label()
     l_rest := a.label()
@@ -31,11 +41,15 @@ pub fn gen_mm32f_kernel(mut a Asm)
     a.bind(l_top)
     a.cmp_ri(4, 6)
     a.b_cond(LT, l_rest)
-    mm32f_tile(mut a, 6)
+    mm32f_tile(mut a, 6, near)
     for _r in 0..6
         a.alu_rr("add", 1, 1, 6)
-    a.mov_ri(9, 24)
-    a.madd(2, 5, 9, 2)
+    if near
+        a.mov_ri(9, 6)
+        a.madd(2, 8, 9, 2)
+    else
+        a.mov_ri(9, 24)
+        a.madd(2, 5, 9, 2)
     a.alu_ri("sub", 4, 4, 6)
     a.b(l_top)
     a.bind(l_rest)
@@ -43,18 +57,21 @@ pub fn gen_mm32f_kernel(mut a Asm)
         l_next := a.label()
         a.cmp_ri(4, r)
         a.b_cond(NE, l_next)
-        mm32f_tile(mut a, r)
+        mm32f_tile(mut a, r, near)
         a.b(l_done)
         a.bind(l_next)
     a.bind(l_done)
     a.ret()
 
 ## One tile: `rows` heads of the panel at x1 / x2 over the whole run.
-fn mm32f_tile(mut a Asm, rows int)
+fn mm32f_tile(mut a Asm, rows int, near bool)
     a.mov_rr(9, 1)
     a.mov_rr(10, 2)
     a.mov_rr(11, 3)
     a.mov_rr(12, 5)
+    if near
+        for r in 1..rows
+            a.alu_rr("add", MF_HEADS[r], MF_HEADS[r - 1], 8)
     l_zero := a.label()
     l_started := a.label()
     a.cmp_ri(7, 1)
@@ -76,13 +93,20 @@ fn mm32f_tile(mut a Asm, rows int)
     for q in 0..4
         a.ldr_q(24 + q, 11, 16 * q)
     a.alu_ri("add", 11, 11, 64)
-    a.ldr_q(28, 10, 0)
-    if rows > 4
-        a.ldr_d(29, 10, 16)
-    for r in 0..rows
-        for q in 0..4
-            fmla_elem(mut a, 4 * r + q, 24 + q, if r < 4 then 28 else 29, r % 4)
-    a.alu_ri("add", 10, 10, 4 * rows)
+    if near
+        # Each head's number in every lane of a register, one of v28 to v31 in turn.
+        for r in 0..rows
+            ld1r4s_post(mut a, 28 + r % 4, MF_HEADS[r])
+            for q in 0..4
+                fmla_elem(mut a, 4 * r + q, 24 + q, 28 + r % 4, 0)
+    else
+        a.ldr_q(28, 10, 0)
+        if rows > 4
+            a.ldr_d(29, 10, 16)
+        for r in 0..rows
+            for q in 0..4
+                fmla_elem(mut a, 4 * r + q, 24 + q, if r < 4 then 28 else 29, r % 4)
+        a.alu_ri("add", 10, 10, 4 * rows)
     a.alu_ri("sub", 12, 12, 1)
     a.cbnz(12, l_in)
     a.bind(l_store)

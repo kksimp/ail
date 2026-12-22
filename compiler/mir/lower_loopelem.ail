@@ -1,0 +1,374 @@
+## `for x in xs` where the body changes an element of `xs` (expr.loop.4, #2910).
+##
+## A loop whose body may change its list walks a copy of the list's words (`copy_list`), and the elements that are
+## structs, tuples, maps or sets stay shared with the list. That is enough while the body only adds, removes or
+## replaces elements. When it changes one in place (`xs[0].v = 9`), `x` would change too, so the loop takes a copy
+## of the elements as well.
+##
+## Which lists have their elements changed goes by name: the field or variable an element is reached through
+## (`nodes` in `self.nodes[i].kids.push(k)`). A call in the body may run any statement of the program
+## (`ElemWrites.keys`), but it reaches the list only through a value the body gives it to change
+## (`ElemWrites.given`), or through a `ref` that something else holds.
+
+use ast
+
+struct ElemWrites
+    ## The lists and maps an element of which some statement changes, by field or variable name.
+    keys Set[str]
+    ## The names of the program's methods with `mut self`.
+    muts Set[str]
+    ## In a loop's body: the places a call may change, as `place_text` writes them.
+    given Set[str]
+    in_loop bool
+    ## The names of the program's functions and methods; in a loop's body, those of the calls it makes.
+    fns Set[str]
+
+## The built-in methods that change their receiver.
+ELEM_MUTS := [
+    "push",
+    "swap",
+    "pop",
+    "insert",
+    "remove_at",
+    "remove",
+    "extend",
+    "clear",
+    "reverse",
+    "sort",
+    "add",
+    "set",
+]
+
+## Built-in methods that run no code of the program but the closures given to them, which the loop's body holds.
+QUIET_CALLS := [
+    "len",
+    "is_empty",
+    "contains",
+    "get",
+    "get_or",
+    "first",
+    "last",
+    "index_of",
+    "keys",
+    "values",
+    "join",
+    "split",
+    "trim",
+    "starts_with",
+    "ends_with",
+    "replace",
+    "slice",
+    "concat",
+    "enumerate",
+    "sorted",
+    "reversed",
+    "min",
+    "max",
+    "to_int",
+    "to_float",
+    "to_str",
+]
+
+## Of the methods in `ELEM_MUTS`, the ones that hand an element out: whoever takes it may change it.
+ELEM_TAKES := ["pop", "remove_at", "remove"]
+
+fn elem_writes(srcs List[Source]) ElemWrites
+    mut w := ElemWrites(
+        keys: Set[str](),
+        muts: Set[str](),
+        given: Set[str](),
+        in_loop: false,
+        fns: Set[str](),
+    )
+    for m in ELEM_MUTS
+        w.muts.add(m)
+    for src in srcs
+        for f in src.prog.fns
+            w.fns.add(f.name)
+            if recv := f.receiver
+                if recv.mutable
+                    w.muts.add(f.name)
+    for src in srcs
+        for f in src.prog.fns
+            if body := f.body
+                w.block(body)
+    w
+
+## Whether the loop over `iter`, whose body may change the list, must copy the elements of type `elem` too.
+fn Lower.elems_change(self, iter ast.Expr, elem Ty, body List[ast.Stmt]) bool
+    mut t := elem
+    while t.elem() != none
+        t = t.elem() else Ty.Unknown
+    if self.is_rt or not needs_copy(t) or is_uniq(t)
+        return false
+    key := elem_key(iter)
+    if key == "" or key.starts_with("#")
+        return false
+    mut w := ElemWrites(
+        keys: Set[str](),
+        muts: self.lay.writes.muts,
+        given: Set[str](),
+        in_loop: true,
+        fns: Set[str](),
+    )
+    w.block(body)
+    if w.keys.contains(key)
+        return true
+    # `mut ys := s.xs else []` with `s.xs = none` takes the list over (lower_steal.ail).
+    if not is_path_step(iter)
+        or not (self.lay.writes.keys.contains(key) or self.lay.taken.contains(key))
+        return false
+    if self.rooted_in(iter, self.facts.mut_roots) or self.rooted_in(iter, self.facts.locals)
+        return w.gives(place_text(iter))
+    for name in w.fns
+        if self.lay.writes.fns.contains(name)
+            or not (ELEM_MUTS.contains(name) or QUIET_CALLS.contains(name))
+            return true
+    false
+
+## The name a call of `f` runs. A struct or variant (`P(v: 1)`) runs nothing.
+fn call_name(f ast.Expr) str
+    match f
+        Name(n, _) => if is_upper_first(n) then "len" else n
+        _ => ""
+
+fn is_upper_first(n str) bool
+    n.len() > 0 and n.chars()[0].is_upper()
+
+## The path `e` with its indexes left out: `a.b[]` for `a.b[i]`; "" for a value of its own.
+fn place_text(e ast.Expr) str
+    match e
+        Name(n, _) => n
+        Member(r, f, _) =>
+            base := place_text(r)
+            if base == "" then "" else "{base}.{f}"
+        Index(r, _, _) =>
+            base := place_text(r)
+            if base == "" then "" else "{base}[]"
+        OrElse(x, _, _) => place_text(x)
+        Try(x, _, _) => place_text(x)
+        _ => ""
+
+## Whether a call is given a place that holds the one at `path`.
+fn ElemWrites.gives(self, path str) bool
+    for g in self.given
+        if path.starts_with("{g}.") or path.starts_with("{g}[")
+            return true
+    false
+
+## A call may change the place `e`. A name may be a field of `self` too.
+fn ElemWrites.give(mut self, e ast.Expr)
+    if not self.in_loop
+        return
+    text := place_text(e)
+    if text != ""
+        self.given.add(text)
+        self.given.add("self.{text}")
+
+## A field of `self` named alone, as `self.field`: a call in the body may change it (`mutates`, "#call").
+fn Lower.bare_field(self, iter ast.Expr) ast.Expr?
+    match iter
+        Name(n, pos) =>
+            if self.lookup(n) != none
+                or self.lookup("self") == none
+                or self.consts.contains("{self.prefix}{n}")
+                return none
+            if self.self_slot(n) < 0
+                return none
+            ast.Expr.Member(recv: ast.Expr.Name(name: "self", pos: pos), name: n, name_pos: pos)
+        _ => none
+
+## The list a loop over `l` walks: a copy of it, and of its elements when the body may change one.
+fn Lower.loop_list(mut self, iter ast.Expr, l Val, elem Ty, body List[ast.Stmt]) int
+    if self.elems_change(iter, elem, body)
+        return self.copy_value(l)
+    self.copy_list(l)
+
+## The same for a loop over a list a method builds from the elements of a place (`m.values()`, `xs.take(2)`,
+## lower_elemcopy.ail).
+fn Lower.built_change(self, iter ast.Expr, elem Ty, body List[ast.Stmt]) bool
+    match iter
+        Method(from, name, _, _) => shares_name(name)
+            and needs_copy(elem)
+            and mutates(body, from)
+            and self.elems_change(from, elem, body)
+        _ => false
+
+## `for k, v in m`: the values list `name` gets copies when the body may change a value of `m`.
+fn Lower.own_pair_values(mut self, name str, iter ast.Expr, body List[ast.Stmt])
+    key := self.lookup(name) else return
+    t := self.var_ty[key]
+    e := t.elem() else return
+    if mutates(body, iter) and self.elems_change(iter, e, body)
+        own := self.copy_value(Val(id: self.read_var(key, self.cur), ty: t))
+        self.write_var(key, self.cur, own)
+
+## The name the elements of `e` are reached through, "" for a value of its own.
+fn elem_key(e ast.Expr) str
+    match e
+        Name(n, _) => n
+        Member(_, f, _) => f
+        Index(r, _, _) => elem_key(r)
+        OrElse(x, _, _) => elem_key(x)
+        Try(x, _, _) => elem_key(x)
+        _ => ""
+
+## The value `e` names changes inside: every list on the way to it has an element that changed.
+fn ElemWrites.inside(mut self, e ast.Expr)
+    match e
+        Index(r, _, _) =>
+            self.keys.add(elem_key(r))
+            self.inside(r)
+        Member(r, _, _) => self.inside(r)
+        OrElse(x, _, _) => self.inside(x)
+        Try(x, _, _) => self.inside(x)
+        _ => return
+
+fn ElemWrites.block(mut self, body List[ast.Stmt])
+    for s in body
+        self.stmt(s)
+
+fn ElemWrites.stmt(mut self, s ast.Stmt)
+    match s
+        Let(_, _, _, value, other) =>
+            self.expr(value)
+            if o := other
+                self.other(o)
+        Assign(target, _, value, _) =>
+            match target
+                Index(r, _, _) => self.inside(r)
+                Member(r, _, _) => self.inside(r)
+                _ => self.inside(target)
+            self.expr(target)
+            self.expr(value)
+        While(cond, body, _) =>
+            self.expr(cond)
+            self.block(body)
+        For(_, _, _, mutable, it, body, _) =>
+            if mutable
+                self.whole(it)
+            self.expr(it)
+            self.block(body)
+        Return(v, _) => self.opt(v)
+        Eval(e) => self.expr(e)
+        Handle(value, o) =>
+            self.expr(value)
+            self.other(o)
+        Defer(st, _) => self.stmt(st)
+        With(m, _, _, body, _) =>
+            self.expr(m)
+            self.block(body)
+        Unsafe(body, _) =>
+            self.fns.add("unsafe")
+            self.block(body)
+        LetTuple(_, value, _) => self.expr(value)
+        LocalFn(f) => self.block(f.body else [])
+        Select(arms, _) =>
+            for a in arms
+                match a.op
+                    Recv(_, _, ch) => self.expr(ch)
+                    Send(ch, value) =>
+                        self.expr(ch)
+                        self.expr(value)
+                    After(ms) => self.expr(ms)
+                    Closed => self.block([])
+                self.block(a.body)
+        Break | Continue => return
+
+## `e` is given away with `mut`: any element of it may change.
+fn ElemWrites.whole(mut self, e ast.Expr)
+    self.keys.add(elem_key(e))
+    self.inside(e)
+    self.give(e)
+
+fn ElemWrites.other(mut self, o ast.Else)
+    match o
+        Fallback(v) => self.expr(v)
+        Leave(s) => self.stmt(s)
+        Handler(_, body, _) => self.block(body)
+
+fn ElemWrites.opt(mut self, e ast.Expr?)
+    if x := e
+        self.expr(x)
+
+fn ElemWrites.all(mut self, items List[ast.Expr])
+    for x in items
+        self.expr(x)
+
+fn ElemWrites.args(mut self, args List[ast.Arg])
+    for a in args
+        if a.mutable
+            self.whole(a.value)
+        self.expr(a.value)
+
+fn ElemWrites.expr(mut self, e ast.Expr)
+    match e
+        Method(recv, m, _, args) =>
+            if self.in_loop
+                self.fns.add(m)
+            if self.muts.contains(m)
+                self.inside(recv)
+                self.give(recv)
+                if ELEM_TAKES.contains(m)
+                    self.keys.add(elem_key(recv))
+            self.expr(recv)
+            self.args(args)
+        Call(f, args, _) =>
+            # `bump(1)` in a method may be `self.bump(1)`.
+            if self.in_loop
+                self.fns.add(call_name(f))
+                if self.muts.contains(elem_key(f))
+                    self.given.add("self")
+            self.expr(f)
+            self.args(args)
+        Binary(_, a, b, _) =>
+            self.expr(a)
+            self.expr(b)
+        Unary(_, a, _) => self.expr(a)
+        Index(r, i, _) =>
+            self.expr(r)
+            self.expr(i)
+        Member(r, _, _) => self.expr(r)
+        If(branches, els, _, _) =>
+            for b in branches
+                match b.cond
+                    Test(x) => self.expr(x)
+                    Bind(_, _, x) => self.expr(x)
+                self.block(b.body)
+            self.block(els else [])
+        Match(scrut, arms, _) =>
+            self.expr(scrut)
+            for a in arms
+                self.opt(a.guard)
+                self.block(a.body)
+        Interp(parts, _) =>
+            for p in parts
+                match p
+                    Hole(x) => self.expr(x)
+                    Fmt(x, _) => self.expr(x)
+                    Lit => continue
+        ListLit(items, _) => self.all(items)
+        SetLit(items, _) => self.all(items)
+        TupleLit(items, _) => self.all(items)
+        MapLit(entries, _) =>
+            for me in entries
+                self.expr(me.key)
+                self.expr(me.value)
+        Try(x, cx, _) =>
+            self.expr(x)
+            self.opt(cx)
+        OrElse(x, o, _) =>
+            self.expr(x)
+            self.other(o)
+        Range(a, b, _, _) =>
+            self.opt(a)
+            self.opt(b)
+        Comp(_, a, b, clauses, _) =>
+            self.expr(a)
+            self.opt(b)
+            for c in clauses
+                self.expr(c.iter)
+                self.opt(c.cond)
+        NewRef(x, _) => self.expr(x)
+        Closure(_, body, _) => self.expr(body)
+        _ => return

@@ -38,7 +38,7 @@ fn image_on(str) bool [env io proc]
 fn image_make(codegen.Image, str) List[u8] [clock env fs io proc random]
 fn image_none(str) List[u8] [env io]
 fn image_list(bytes) List[u8] [env io]
-fn finish_build(mir.Module, str, str, str) [clock env fs io]
+fn finish_build(mut mir.Module, str, str, str) [clock env fs io mutates]
 fn write_exe(bytes, str, str) [fs io]
 fn check_dump(str, bool) ! [env fail fs io]
     fails with JsonError | fs.IoError
@@ -51,9 +51,9 @@ fn runtime_gc(str, str, str, str, str) !ast.Program [clock env fail fs io proc]
 fn source_text(str) !str [fail fs io]
     fails with fs.IoError
 fn imported_text(str, str, str) str [env fs io]
-fn executable_hex(mir.Module, str, str) str [clock env io]
-fn executable_bytes(mir.Module, str, str) bytes [clock env io]
-fn executable_list(mir.Module, str, str) List[u8] [clock env io]
+fn executable_hex(mut mir.Module, str, str) str [clock env io mutates]
+fn executable_bytes(mut mir.Module, str, str) bytes [clock env io mutates]
+fn executable_list(mut mir.Module, str, str) List[u8] [clock env io mutates]
 fn runtime_syntax(str, str) [io]
 fn lower_file(str, ast.Program?, str) !mir.Module [clock env fail fs io proc]
     fails with fs.IoError
@@ -121,4 +121,4 @@ fn api_syntax(List[str]) [clock env fs io proc]
 fn api_cmd(List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1837); dropped: private items, doc comments, parameter names
+trimmed to fit 2000 tokens (~1849); dropped: private items, doc comments, parameter names

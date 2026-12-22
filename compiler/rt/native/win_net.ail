@@ -240,8 +240,28 @@ fn wnet_poll(pf int, n int, ms int) int
 
 ## Wait for a non-blocking connect on `s`: 1 when it finished (well or not, `wnet_soerr` says which),
 ## 0 on timeout, or a negative `errno`. `WSAPoll` does not report a refused connection on every Windows,
-## `select` does (as an exception).
+## `select` does (as an exception). While other tasks need this worker the task parks between looks
+## (`park_turn`, park.ail).
 fn wnet_connect_wait(s int, ms int) int
+    r := wnet_connect_poll(s, 0)
+    if r != 0
+        return r
+    start := time_mono_ms()
+    mut nap := 1
+    while park_turn(nap)
+        q := wnet_connect_poll(s, 0)
+        if q != 0
+            return q
+        if ms >= 0 and time_mono_ms() - start >= ms
+            return 0
+        if nap < 16
+            nap *= 2
+    if ms < 0
+        return wnet_connect_poll(s, ms)
+    left := ms - (time_mono_ms() - start)
+    wnet_connect_poll(s, if left < 0 then 0 else left)
+
+fn wnet_connect_poll(s int, ms int) int
     wnet_init()
     wset := alloc_z(528, KIND_BYTES, 1)
     eset := alloc_z(528, KIND_BYTES, 1)

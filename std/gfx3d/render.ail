@@ -16,9 +16,10 @@ use std.mem
 pub error struct RenderError "{self.why}"
     pub why str
 
-## The meshes added so far and the GPU, if one is used.
+## The meshes and textures added so far and the GPU, if one is used.
 pub struct Renderer
     meshes List[gfx3d.Mesh]
+    textures List[gfx3d.Texture]
     gpu metal.Metal?
     vk vulkan.Vulkan?
 
@@ -31,17 +32,17 @@ pub fn open() Renderer
 
 ## The CPU rasteriser.
 pub fn software() Renderer
-    Renderer(meshes: [], gpu: none, vk: none)
+    Renderer(meshes: [], textures: [], gpu: none, vk: none)
 
 ## The GPU, or an error that says why there is none.
 pub fn open_gpu() Renderer ! RenderError
     if fs.exists("/System/Library/CoreServices/SystemVersion.plist")
         made := metal.open() else err
             return RenderError(why: err.why)
-        return Renderer(meshes: [], gpu: made, vk: none)
+        return Renderer(meshes: [], textures: [], gpu: made, vk: none)
     other := vulkan.open() else err
         return RenderError(why: err.why)
-    Renderer(meshes: [], gpu: none, vk: other)
+    Renderer(meshes: [], textures: [], gpu: none, vk: other)
 
 ## `metal`, `vulkan` or `software`.
 pub fn Renderer.backend(self) str
@@ -57,6 +58,31 @@ pub fn Renderer.add_mesh(mut self, mesh gfx3d.Mesh) int
     self.meshes.push(mesh)
     self.meshes.len() - 1
 
+## Replaces the mesh of `handle`, on the GPU too (std.gfx3d.20).
+pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
+    requires handle >= 0 and handle < self.meshes.len()
+    self.meshes[handle] = mesh
+    if gpu := self.gpu
+        mut device := gpu
+        device.replace(handle, mesh)
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        other.replace(handle, mesh) else err
+            return RenderError(why: err.why)
+        self.vk = other
+
+## Frees the mesh of `handle`; instances that still name it draw nothing
+## (std.gfx3d.20).
+pub fn Renderer.remove_mesh(mut self, handle int) ! RenderError
+    self.update_mesh(handle, gfx3d.empty_mesh())?
+
+## Keeps `img` and returns the handle an `Instance.texture` names it by
+## (std.gfx3d.17). It is uploaded to the GPU once.
+pub fn Renderer.add_texture(mut self, img image.Image) int
+    self.textures.push(gfx3d.texture(img))
+    self.textures.len() - 1
+
 ## Draws `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
 pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! RenderError
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
@@ -64,17 +90,17 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
         return RenderError(why: "a picture needs a positive size")
     if gpu := self.gpu
         mut device := gpu
-        device.draw(self.meshes, scene, w, h, dst) else err
+        device.draw(self.meshes, self.textures, scene, w, h, dst) else err
             return RenderError(why: err.why)
         self.gpu = device
         return
     if found := self.vk
         mut other := found
-        other.draw(self.meshes, scene, w, h, dst) else err
+        other.draw(self.meshes, self.textures, scene, w, h, dst) else err
             return RenderError(why: err.why)
         self.vk = other
         return
-    px := soft.draw(self.meshes, scene, w, h)
+    px := soft.draw(self.meshes, scene, w, h, textures: self.textures)
     unsafe
         for i in 0..px.len()
             dst.offset(i).write(px[i])
@@ -113,7 +139,7 @@ pub fn Renderer.set_overlay(self, src *u8)
 ## Draws `scene` into the attached window, with no copy through the program.
 pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
     mut device := self.vk else return RenderError(why: "std.gfx3d.9: there is no GPU")
-    device.present(self.meshes, scene) else err
+    device.present(self.meshes, self.textures, scene) else err
         return RenderError(why: err.why)
     self.vk = device
 
@@ -126,7 +152,7 @@ pub fn Renderer.render_shared(
     target metal.Shared,
 ) ! RenderError
     mut device := self.gpu else return RenderError(why: "std.gfx3d.9: there is no GPU")
-    device.draw_shared(self.meshes, scene, w, h, target) else err
+    device.draw_shared(self.meshes, self.textures, scene, w, h, target) else err
         return RenderError(why: err.why)
     self.gpu = device
 
@@ -143,7 +169,7 @@ pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! 
             out = [block.offset(i).read() for i in 0..w * h * 4]
             mem.free(block)
     else
-        out = soft.draw(self.meshes, scene, w, h)
+        out = soft.draw(self.meshes, scene, w, h, textures: self.textures)
     image.image(w, h, bytes.from_list(out)) else err
         return RenderError(why: err.why)
 

@@ -31,9 +31,9 @@
 //   MX_RES 1: `out[i] = res[i] + (sum + bias)` (`Ops32.add` of the residual in the epilogue, same bits); `res` is buffer 6
 //     and the constants move up by one
 //   MX_FMT 0: MLX 4-bit (above). 8: GGUF Q8_0, rows of `cols / 32` blocks of 34 bytes (d, a half; 32 i8 weights), weight =
-//     d * q, rounded once to half; buffers 1 and 2 and the constants `group` and `sfmt` are unused (kksimp/ail#2901). The
-//     step's loops are unrolled in full (`MX_SU`): on the M2 at 64 64 32 hmma nopf the layer's products take 18.5 ms
-//     instead of 19.6, the same outputs
+//     d * q, rounded once to half; buffers 1 and 2 and the constants `group` and `sfmt` are unused (kksimp/ail#2901)
+// The step's loops are unrolled in full: on the M2 at 64 64 32 hmma nopf the products of a Q8_0 layer take 18.5 ms instead of
+// 19.6, and a pass of 64 tokens of a 4B MLX 4-bit model about 268 ms instead of 281, with the same outputs.
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -151,12 +151,6 @@ using namespace metal;
 #endif
 // a loop unrolled in full (MLX's STEEL_PRAGMA_UNROLL)
 #define MX_UNROLL _Pragma("clang loop unroll(full)")
-// the step's loops, unrolled for Q8_0 (measured there only)
-#if MX_FMT == 8
-#define MX_SU MX_UNROLL
-#else
-#define MX_SU
-#endif
 // the constants' buffer indices: after `res` with MX_RES
 #if MX_RES
 #define MX_K6 7
@@ -329,14 +323,14 @@ kernel void gemm_mx(
 #endif
         threadgroup MX_XT *xb = xs + buf * (MX_BM * MX_LD);
         threadgroup half *wb = ws + buf * (MX_BN * MX_LD);
-        MX_SU
+        MX_UNROLL
         for (int q = 0; q < MX_NX; q++) {
             int e = int(tid) + 128 * q;
             *(threadgroup MX_XT4 *)(xb + e / (MX_BK / 4) * MX_LD + e % (MX_BK / 4) * 4) = MX_XT4(u[q]);
         }
         threadgroup half *wr = wb + lr * MX_LD + 2 * lb;
 #if MX_FMT == 8
-        MX_SU
+        MX_UNROLL
         for (int k = 0; k < MX_WV; k++) *(threadgroup half4 *)(wr + 4 * k) = half4(float4(wv[k]) * s);
 #else
         // byte j holds column 2j in its low nibble and 2j + 1 in its high one: four bytes are eight columns in order
@@ -352,12 +346,12 @@ kernel void gemm_mx(
 #if MX_PF
         if (k0 + MX_BK < cols) MX_LOAD(k0 + MX_BK);
 #endif
-        MX_SU
+        MX_UNROLL
         for (int kk = 0; kk < MX_BK; kk += 8) {
             MX_FM a[MX_TM];
             MX_FM bm[MX_TN];
             simdgroup_barrier(mem_flags::mem_none);
-            MX_SU
+            MX_UNROLL
             for (int i = 0; i < MX_TM; i++) {
 #if MX_SGL
                 simdgroup_load(a[i], xb + (tm + 8 * MX_WM * i) * MX_LD + kk, MX_LD);
@@ -367,7 +361,7 @@ kernel void gemm_mx(
 #endif
             }
             simdgroup_barrier(mem_flags::mem_none);
-            MX_SU
+            MX_UNROLL
             for (int j = 0; j < MX_TN; j++) {
 #if MX_SGL
                 simdgroup_load(bm[j], wb + (tn + 8 * MX_WN * j) * MX_LD + kk, MX_LD, ulong2(0, 0), true);
@@ -378,9 +372,9 @@ kernel void gemm_mx(
 #endif
             }
             simdgroup_barrier(mem_flags::mem_none);
-            MX_SU
+            MX_UNROLL
             for (int i = 0; i < MX_TM; i++)
-                MX_SU for (int j = 0; j < MX_TN; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+                MX_UNROLL for (int j = 0; j < MX_TN; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
         }
 #if MX_DB
         buf = 1 - buf;

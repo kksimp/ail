@@ -50,7 +50,8 @@ fn Gen.libsys_call(mut self, i mir.Inst)
 ## to kernel32's `ExitProcess`. The loader enters with rsp 8 mod 16, so
 ## `sub rsp, 56` aligns the stack for the calls and makes room for an empty `argv`. Unlike `generate`, it calls
 ## no runtime start-up or exit (`rt.init`, `rt.exit`), which use Linux system calls.
-pub fn generate_windows(m mir.Module) codegen.Image
+## As there, a function that is done leaves only its name and parameters in `m`.
+pub fn generate_windows(mut m mir.Module) codegen.Image
     mut img := codegen.new_image()
     img.globals = m.globals_used()
     for i in 0..m.strs.len()
@@ -86,15 +87,16 @@ pub fn generate_windows(m mir.Module) codegen.Image
     img.code = a.code
     for fx in a.fixups
         img.relocs.push(codegen.Reloc(at: fx.at, kind: "rel32", sym: fx.sym, tail: fx.tail))
-    for f in m.funcs
-        if is_kernel(f.name)
-            gen_kernel(mut img, f.name)
-        elif is_cb_entry(f)
+    for i in 0..m.funcs.len()
+        if is_kernel(m.funcs[i].name)
+            gen_kernel(mut img, m.funcs[i].name)
+        elif is_cb_entry(m.funcs[i])
             # A C callback's entry: the Win64 adapter, then the body (ffi.cb.4).
-            gen_cb_adapter(mut img, f)
-            gen_func(mut img, m, sites, cb_body(f), true)
+            gen_cb_adapter(mut img, m.funcs[i])
+            gen_func(mut img, m, sites, cb_body(m.funcs[i]), true)
         else
-            gen_func(mut img, m, sites, f, true)
+            gen_func(mut img, m, sites, m.funcs[i], true)
+        m.funcs[i] = codegen.emitted(m.funcs[i])
     codegen.add_call_table(mut img, m)
     img
 

@@ -124,7 +124,8 @@ struct Gen
     imports List[str]
 
 ## Generate the whole program: `_start`, then each function.
-pub fn generate(m mir.Module) codegen.Image
+## The code of a function that is done is dropped from `m`, which keeps its name and parameters.
+pub fn generate(mut m mir.Module) codegen.Image
     mut img := codegen.new_image()
     img.globals = m.globals_used()
     for i in 0..m.strs.len()
@@ -148,11 +149,12 @@ pub fn generate(m mir.Module) codegen.Image
     img.code = a.code
     for fx in a.fixups
         img.relocs.push(codegen.Reloc(at: fx.at, kind: "rel32", sym: fx.sym, tail: fx.tail))
-    for f in m.funcs
-        if is_kernel(f.name)
-            gen_kernel(mut img, f.name)
+    for i in 0..m.funcs.len()
+        if is_kernel(m.funcs[i].name)
+            gen_kernel(mut img, m.funcs[i].name)
         else
-            gen_func(mut img, m, sites, f, false)
+            gen_func(mut img, m, sites, m.funcs[i], false)
+        m.funcs[i] = codegen.emitted(m.funcs[i])
     codegen.add_call_table(mut img, m)
     mir.build_phase("code generated")
     img
