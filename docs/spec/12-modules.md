@@ -209,7 +209,7 @@ a comment and `"..."` quotes a word. Its first line is `package NAME` (or the `a
 optionally followed by `caps LIST` (`eff.cap.5`), `unsafe allow` or
 `unsafe driver` (`unsafe.block.3`, `unsafe.hw.1`) and `gc low-pause|default` (`mod.pkg.13`), and appears once. Every other line is `dep NAME` followed
 by key-value pairs: `path`, `git`, `rev`, `tag`, `caps` (`eff.cap.4`) and
-`unsafe` (`unsafe allow` or `unsafe driver`, `unsafe.block.3`, `unsafe.hw.1`). A `NAME` is lowercase letters, digits and `_`.
+`unsafe` (`unsafe allow` or `unsafe driver`, `unsafe.block.3`, `unsafe.hw.1`), or the one `app` line of `mod.pkg.14`. A `NAME` is lowercase letters, digits and `_`.
 An unknown line or key, a repeated key, or a key without a value is a
 compile-time error at its position in the manifest. *(ADR 0230)*
 
@@ -335,6 +335,30 @@ directory. *(ADR 1084)*
 **mod.pkg.13** — `gc low-pause` or `gc default` on the root `package` line chooses the
 collector in place of `mem.gc.11`'s choice; `ail build --gc` wins over it, and a
 dependency's key has no effect. Another value is a compile-time error. *(ADR 1541)*
+
+**mod.pkg.14** — A manifest may hold one line `app PROGRAM` after its `package` line, with key-value
+pairs, for `ail package` ([tool.package.1](22-tools.md)). It has no effect on any other command, or in
+a dependency. `PROGRAM` is the `.ail` file to build. Every path is relative to the manifest, uses `/`
+and stays inside the package. The keys, all optional:
+
+- `name` is what people see (default: the package's name): letters, digits, spaces and `- _ . ' & ! + ( ) ,`.
+- `id` is a reverse domain name such as `com.example.notes` (default: `local.` and the package's name).
+- `version` is one to four numbers up to 65535 with dots (default: `0.1.0`).
+- `icon` is a square PNG, at least 256 pixels wide; 1024 gives a Mac every size it uses.
+- `files` is a comma-separated list of files and directories the app reads (tool.package.5).
+- `microphone` is why the app records sound; macOS shows it when it asks the user.
+- `documents` is a comma-separated list of file extensions without the dot that Finder may open with the
+  app (std.app.46).
+
+An unknown or repeated key, or a value that is not of its form, is a compile-time error. `ail pkg app`
+prints the line of the package in the current directory as one JSON object, with the defaults filled in.
+*([ADR 1691](../decisions/1691-ail-package.md))*
+
+```ail pkg=package_app tool=pkg,app expect="id":"com.example.night-garden" rules=mod.pkg.14
+```
+
+```ail pkg=package_app_bad tool=pkg,app status=2 expect=mod.pkg.14 rules=mod.pkg.14
+```
 
 ```ail pkg=manifest_errors tool=check,DIR status=2 expect=mod.pkg.13 rules=mod.pkg.13
 ```

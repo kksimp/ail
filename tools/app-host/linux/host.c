@@ -261,6 +261,8 @@ static void ev_insets(Ev *e) {
     ev_num(e, "inset_top", EDGE_CTL_H);
     ev_num(e, "inset_right", EDGE_CTL_W);
 }
+/* std.app.50: outside edge mode the window shows the app's menu bar. */
+static void ev_menu_bar(Ev *e) { ev_bool(e, "menu_bar", !edge_mode); }
 static void send_simple(const char *kind) { Ev e = ev_new(kind); ev_send(&e); }
 static void send_id(const char *kind, const char *id) { Ev e = ev_new(kind); ev_str(&e, "id", id); ev_send(&e); }
 
@@ -1302,6 +1304,7 @@ static void canvas_alloc(GtkWidget *w, GdkRectangle *a, gpointer d) {
     ev_num(&ev, "cell_h", ch);
     ev_screen(&ev);
     ev_insets(&ev);
+    ev_menu_bar(&ev);
     ev_num(&ev, "sans_line", sans_line_height(gtk_widget_get_pango_context(w)));
     ev_send(&ev);
 }
@@ -1569,7 +1572,11 @@ static void follow_dark(const Node *tree) {
     for (int i = 0; i < 3; i++) if (ctl_btn[i]) gtk_widget_queue_draw(ctl_btn[i]);
 }
 
+/* The window holds `root`: the menu bar (std.app.50), then `frame`, whose border is the gap around the
+   app's content, then the overlay with the content. */
+static GtkWidget *root, *menubar, *frame;
 static GtkWidget *overlay, *ctl_box, *grips[8];
+static void menubar_sync(void);
 /* kksimp/ail#2303: when the first view is in edge mode, the window opens with client-side decorations,
    so it keeps the desktop's shadow and gets rounded corners; its title bar is empty in edge mode and a
    header bar outside it. A window that enters edge mode later is undecorated instead (square, no shadow). */
@@ -1586,6 +1593,7 @@ static void set_edge(gboolean on) {
     } else gtk_window_set_decorated(GTK_WINDOW(window), !on);
     gtk_widget_set_visible(ctl_box, on);
     for (int i = 0; i < 8; i++) gtk_widget_set_visible(grips[i], on);
+    menubar_sync();
     g_hash_table_remove_all(reported); /* the next size-allocate sends `resize` with the insets */
 }
 
@@ -1722,7 +1730,15 @@ static gboolean on_grip(GtkWidget *w, GdkEventButton *e, gpointer edge) {
 static void build_edge_chrome(void) {
     overlay = gtk_overlay_new();
     g_signal_connect(window, "window-state-event", G_CALLBACK(on_window_state), NULL);
-    gtk_container_add(GTK_CONTAINER(window), overlay);
+    root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    menubar = gtk_menu_bar_new();
+    gtk_widget_set_no_show_all(menubar, TRUE);
+    frame = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_set_border_width(GTK_CONTAINER(frame), 8);
+    gtk_box_pack_start(GTK_BOX(root), menubar, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(root), frame, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(frame), overlay, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(window), root);
     ctl_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     for (int i = 0; i < 3; i++) {
         GtkWidget *b = gtk_event_box_new();
@@ -1762,7 +1778,7 @@ static void build_edge_chrome(void) {
         grips[i] = g;
     }
     gtk_overlay_reorder_overlay(GTK_OVERLAY(overlay), ctl_box, -1);
-    gtk_widget_show_all(overlay);
+    gtk_widget_show_all(root);
 }
 
 static void show_window(gboolean want_csd);
@@ -1785,7 +1801,7 @@ static void show_view(const char *title, const char *focus, Node *tree, gboolean
         g_hash_table_remove_all(by_id);
         node_free(current);
         edge_tree = edge(tree);
-        gtk_container_set_border_width(GTK_CONTAINER(window), edge_tree ? 0 : 8);
+        gtk_container_set_border_width(GTK_CONTAINER(frame), edge_tree ? 0 : 8);
         content = build(tree);
         gtk_container_add(GTK_CONTAINER(overlay), content);
         gtk_widget_show_all(content);
@@ -1987,7 +2003,9 @@ static void surface_attach(const JVal *obj) {
     if (cv) {
         gtk_widget_grab_focus(cv);
         int border = edge_tree ? 0 : 8;
-        gtk_window_resize(GTK_WINDOW(window), w + 2 * border, h + 2 * border);
+        int bar = 0; /* the menu bar takes its height from the window, not from the surface */
+        if (gtk_widget_get_visible(menubar)) gtk_widget_get_preferred_height(menubar, NULL, &bar);
+        gtk_window_resize(GTK_WINDOW(window), w + 2 * border, h + 2 * border + bar);
         gtk_widget_queue_draw(cv);
         g_timeout_add(500, gfx_report, g_strdup(id));
     }
@@ -2359,6 +2377,212 @@ static void popup_done(GtkMenuShell *m, gpointer d) {
     g_idle_add(popup_finish, d);
 }
 
+/* A key as `run` names it: `enter`, `f5` or the unshifted character. Empty for a bare modifier. */
+static void key_text(guint kv, char out[16]) {
+    const char *name = key_name(kv);
+    if (name) { g_strlcpy(out, name, 16); return; }
+    gunichar u = gdk_keyval_to_unicode(gdk_keyval_to_lower(kv));
+    out[u ? g_unichar_to_utf8(u, out) : 0] = 0;
+}
+
+/* std.app.50: takes the modifiers off a shortcut (`cmd+shift+p`) and returns the key; `cmd` is Control here. */
+static const char *shortcut_parts(const char *s, guint *mods_out) {
+    static const struct { const char *name; guint mask; } M[] = {
+        { "cmd+", GDK_CONTROL_MASK }, { "ctrl+", GDK_CONTROL_MASK }, { "alt+", GDK_MOD1_MASK }, { "shift+", GDK_SHIFT_MASK } };
+    *mods_out = 0;
+    for (int i = 0; i < 4; i++) {
+        size_t n = strlen(M[i].name);
+        if (!strncmp(s, M[i].name, n) && s[n]) { *mods_out |= M[i].mask; s += n; }
+    }
+    return s;
+}
+
+static guint shortcut_keyval(const char *key) {
+    static const guint NAMED[] = { GDK_KEY_Return, GDK_KEY_Tab, GDK_KEY_BackSpace, GDK_KEY_Delete, GDK_KEY_Escape, GDK_KEY_Up,
+        GDK_KEY_Down, GDK_KEY_Left, GDK_KEY_Right, GDK_KEY_Home, GDK_KEY_End, GDK_KEY_Page_Up, GDK_KEY_Page_Down, GDK_KEY_F1,
+        GDK_KEY_F2, GDK_KEY_F3, GDK_KEY_F4, GDK_KEY_F5, GDK_KEY_F6, GDK_KEY_F7, GDK_KEY_F8, GDK_KEY_F9, GDK_KEY_F10, GDK_KEY_F11, GDK_KEY_F12 };
+    for (size_t i = 0; i < G_N_ELEMENTS(NAMED); i++) if (!strcmp(key, key_name(NAMED[i]))) return NAMED[i];
+    return g_utf8_validate(key, -1, NULL) ? gdk_unicode_to_keyval(g_utf8_get_char(key)) : 0;
+}
+
+/* One entry of a menu (std.app.18, std.app.50): a separator, a heading, or an item whose `activate` runs
+   `cb`; the item holds its answer as `ail-id` and its shortcut as `ail-key`, shown beside the label. */
+static GtkWidget *menu_entry(const JVal *e, GCallback cb, gpointer d) {
+    const char *kind = jstr(e, "kind"), *label = jstr(e, "label"), *key = jstr(e, "key");
+    if (!strcmp(kind, "separator")) return gtk_separator_menu_item_new();
+    GtkWidget *mi;
+    if (!strcmp(kind, "heading")) {
+        mi = gtk_menu_item_new_with_label(label);
+        gtk_widget_set_sensitive(mi, FALSE);
+        return mi;
+    }
+    if (jflag(e, "checked")) {
+        mi = gtk_check_menu_item_new_with_label(label);
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(mi), TRUE);
+    } else {
+        mi = gtk_menu_item_new_with_label(label);
+    }
+    g_object_set_data_full(G_OBJECT(mi), "ail-id", g_strdup(jstr(e, "id")), g_free);
+    g_object_set_data_full(G_OBJECT(mi), "ail-key", g_strdup(key), g_free);
+    JVal *en = jget(e, "enabled");
+    gtk_widget_set_sensitive(mi, !en || en->num != 0);
+    GtkWidget *text = gtk_bin_get_child(GTK_BIN(mi));
+    if (*key && GTK_IS_ACCEL_LABEL(text)) {
+        guint m;
+        const char *k = shortcut_parts(key, &m);
+        gtk_accel_label_set_accel(GTK_ACCEL_LABEL(text), shortcut_keyval(k), m);
+    }
+    g_signal_connect(mi, "activate", cb, d);
+    return mi;
+}
+
+/* ---- The menu bar (std.app.50, ADR 1665) ---- */
+
+/* The bar shows outside edge mode while the app has menus; its shortcuts work either way. */
+static void menubar_sync(void) {
+    GList *kids = gtk_container_get_children(GTK_CONTAINER(menubar));
+    gtk_widget_set_visible(menubar, kids && !edge_mode);
+    g_list_free(kids);
+}
+
+/* While a text field has the focus, the shortcuts of Cut, Copy, Paste and Select All act on it; Copy
+   also on a label with a selection. `run` is FALSE to ask only, for a key the widget handles itself. */
+static gboolean text_takes(const char *shortcut, gboolean run) {
+    guint m;
+    const char *k = shortcut_parts(shortcut, &m);
+    if (m != GDK_CONTROL_MASK || strlen(k) != 1 || !strchr("xcva", *k)) return FALSE;
+    GtkWidget *fw = gtk_window_get_focus(GTK_WINDOW(window));
+    if (fw && GTK_IS_LABEL(fw) && *k == 'c' && gtk_label_get_selection_bounds(GTK_LABEL(fw), NULL, NULL)) {
+        if (run) g_signal_emit_by_name(fw, "copy-clipboard");
+        return TRUE;
+    }
+    if (!fw || !GTK_IS_EDITABLE(fw)) return FALSE;
+    GtkEditable *ed = GTK_EDITABLE(fw);
+    if (run) {
+        if (*k == 'x') gtk_editable_cut_clipboard(ed);
+        else if (*k == 'c') gtk_editable_copy_clipboard(ed);
+        else if (*k == 'v') gtk_editable_paste_clipboard(ed);
+        else gtk_editable_select_region(ed, 0, -1);
+    }
+    return TRUE;
+}
+
+static void bar_send(GtkWidget *mi) {
+    Ev ev = ev_new("popup");
+    ev_str(&ev, "id", "menubar");
+    ev_str(&ev, "text", g_object_get_data(G_OBJECT(mi), "ail-id"));
+    ev_send(&ev);
+}
+
+static void bar_picked(GtkMenuItem *it, gpointer d) {
+    (void)d;
+    static gboolean restoring = FALSE;
+    if (restoring) return;
+    if (GTK_IS_CHECK_MENU_ITEM(it)) { /* GTK cleared the mark; the app decides whether it goes */
+        restoring = TRUE;
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(it), TRUE);
+        restoring = FALSE;
+    }
+    if (!text_takes(g_object_get_data(G_OBJECT(it), "ail-key"), TRUE)) bar_send(GTK_WIDGET(it));
+}
+
+/* `{"t":"menus","menus":[{"title":T,"entries":[...]}]}`: the whole bar, each time it changes. */
+static void show_menus(const JVal *obj) {
+    GList *kids = gtk_container_get_children(GTK_CONTAINER(menubar));
+    for (GList *k = kids; k; k = k->next) gtk_widget_destroy(k->data);
+    g_list_free(kids);
+    const JVal *menus = jget(obj, "menus");
+    for (int i = 0; menus && menus->kind == J_ARR && i < menus->n; i++) {
+        const JVal *m = menus->vals[i], *entries = jget(m, "entries");
+        GtkWidget *top = gtk_menu_item_new_with_label(jstr(m, "title")), *menu = gtk_menu_new();
+        for (int j = 0; entries && entries->kind == J_ARR && j < entries->n; j++)
+            gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_entry(entries->vals[j], G_CALLBACK(bar_picked), NULL));
+        gtk_menu_item_set_submenu(GTK_MENU_ITEM(top), menu);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menubar), top);
+        gtk_widget_show_all(top);
+    }
+    menubar_sync();
+}
+
+/* Whether shortcut `s` is the key event: the key and the modifiers as they are; or the key without
+   Shift (`ctrl+shift+/`); or a character that itself needs Shift (`ctrl++` where + is Shift and =). */
+static gboolean shortcut_is(const char *s, const GdkEventKey *e, const char *plain, const char *typed) {
+    guint want, have = e->state & gtk_accelerator_get_default_mod_mask();
+    const char *k = shortcut_parts(s, &want);
+    if (want == have && (!strcmp(k, typed) || !strcmp(k, plain))) return TRUE;
+    return !k[1] && !g_ascii_isalnum(*k) && want == (have & ~GDK_SHIFT_MASK) && !strcmp(k, typed);
+}
+
+/* The window sees a key before the focused widget, so a menu's shortcut never also arrives as `key`. */
+static gboolean on_shortcut(GtkWidget *w, GdkEventKey *e, gpointer d) {
+    (void)w; (void)d;
+    char typed[16], plain[16];
+    guint base = e->keyval;
+    gdk_keymap_translate_keyboard_state(gdk_keymap_get_for_display(gdk_display_get_default()), e->hardware_keycode,
+                                        e->state & ~GDK_SHIFT_MASK, e->group, &base, NULL, NULL, NULL);
+    key_text(e->keyval, typed);
+    key_text(base, plain);
+    if (!*typed) return FALSE;
+    gboolean hit = FALSE;
+    GList *tops = gtk_container_get_children(GTK_CONTAINER(menubar));
+    for (GList *t = tops; t && !hit; t = t->next) {
+        GtkWidget *menu = gtk_menu_item_get_submenu(GTK_MENU_ITEM(t->data));
+        GList *items = menu ? gtk_container_get_children(GTK_CONTAINER(menu)) : NULL;
+        for (GList *i = items; i && !hit; i = i->next) {
+            const char *s = g_object_get_data(G_OBJECT(i->data), "ail-key");
+            if (!s || !*s || !gtk_widget_get_sensitive(i->data) || !shortcut_is(s, e, plain, typed)) continue;
+            if (text_takes(s, FALSE)) break;
+            bar_send(i->data);
+            hit = TRUE;
+        }
+        g_list_free(items);
+    }
+    g_list_free(tops);
+    return hit;
+}
+
+/* ---- Files dropped on the window (std.app.51) ---- */
+
+/* One `open` per file with the canvas under the pointer and the point in it; no `id` outside every canvas. */
+static void on_drop(GtkWidget *w, GdkDragContext *ctx, gint x, gint y, GtkSelectionData *data, guint info, guint time, gpointer d) {
+    (void)ctx; (void)info; (void)d;
+    const char *id = "";
+    int px = 0, py = 0;
+    GHashTableIter it;
+    gpointer v;
+    g_hash_table_iter_init(&it, by_id);
+    while (g_hash_table_iter_next(&it, NULL, &v)) {
+        int cx, cy;
+        if (!GTK_IS_DRAWING_AREA(v) || !gtk_widget_translate_coordinates(w, v, x, y, &cx, &cy)) continue;
+        if (cx < 0 || cy < 0 || cx >= gtk_widget_get_allocated_width(v) || cy >= gtk_widget_get_allocated_height(v)) continue;
+        id = cid(v); px = cx; py = cy;
+    }
+    gchar **uris = gtk_selection_data_get_uris(data);
+    for (int i = 0; uris && uris[i]; i++) {
+        char *path = g_filename_from_uri(uris[i], NULL, NULL);
+        if (!path) continue; /* not a file on this computer */
+        Ev ev = ev_new("open");
+        ev_str(&ev, "id", id);
+        ev_str(&ev, "text", path);
+        ev_num(&ev, "x", px);
+        ev_num(&ev, "y", py);
+        ev_send(&ev);
+        g_free(path);
+    }
+    g_strfreev(uris);
+    gtk_window_present_with_time(GTK_WINDOW(window), time);
+}
+
+/* The view line's `drops`: the window takes files only while the app wants them. */
+static void set_drops(gboolean on) {
+    static gboolean now = FALSE;
+    if (on == now) return;
+    now = on;
+    static const GtkTargetEntry FILES[] = { { (gchar *)"text/uri-list", 0, 0 } };
+    if (on) gtk_drag_dest_set(window, GTK_DEST_DEFAULT_MOTION | GTK_DEST_DEFAULT_DROP, FILES, 1, GDK_ACTION_COPY);
+    else gtk_drag_dest_unset(window);
+}
+
 /* std.app.18: a native menu at (x, y) of canvas `id`, answered with `popup` (`text` empty if dismissed). */
 static void show_popup(const JVal *obj) {
     const char *id = jstr(obj, "id");
@@ -2378,29 +2602,8 @@ static void show_popup(const JVal *obj) {
         }
     }
     /* std.app.18: entries with separators, headings, check marks and disabled items; the answer is the id. */
-    for (int i = 0; structured && i < entries->n; i++) {
-        const JVal *e = entries->vals[i];
-        const char *kind = jstr(e, "kind");
-        GtkWidget *mi;
-        if (!strcmp(kind, "separator")) {
-            mi = gtk_separator_menu_item_new();
-        } else if (!strcmp(kind, "heading")) {
-            mi = gtk_menu_item_new_with_label(jstr(e, "label"));
-            gtk_widget_set_sensitive(mi, FALSE);
-        } else {
-            if (jflag(e, "checked")) {
-                mi = gtk_check_menu_item_new_with_label(jstr(e, "label"));
-                gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(mi), TRUE);
-            } else {
-                mi = gtk_menu_item_new_with_label(jstr(e, "label"));
-            }
-            g_object_set_data_full(G_OBJECT(mi), "ail-id", g_strdup(jstr(e, "id")), g_free);
-            JVal *en = jget(e, "enabled");
-            gtk_widget_set_sensitive(mi, !en || en->num != 0);
-            g_signal_connect(mi, "activate", G_CALLBACK(popup_picked), p);
-        }
-        gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
-    }
+    for (int i = 0; structured && i < entries->n; i++)
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_entry(entries->vals[i], G_CALLBACK(popup_picked), p));
     gtk_widget_show_all(menu);
     g_signal_connect(menu, "selection-done", G_CALLBACK(popup_done), p);
     g_signal_connect(menu, "selection-done", G_CALLBACK(gtk_widget_destroy), NULL);
@@ -2520,7 +2723,7 @@ static gboolean shot_now(gpointer d) {
     shot_timer = 0;
     const char *path = g_getenv("AIL_APP_SHOT");
     if (!path || !*path || !gtk_widget_get_realized(window)) return G_SOURCE_REMOVE;
-    GtkWidget *what = csd_bar ? overlay : window; /* with client-side decorations, the content without the shadow */
+    GtkWidget *what = csd_bar ? root : window; /* with client-side decorations, the content without the shadow */
     int sf = gtk_widget_get_scale_factor(what), w = gtk_widget_get_allocated_width(what), h = gtk_widget_get_allocated_height(what);
     cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w * sf, h * sf);
     cairo_surface_set_device_scale(img, sf, sf);
@@ -2597,7 +2800,7 @@ static void handle_line(const char *line) {
     JVal *obj = jparse(&p);
     if (!obj || obj->kind != J_OBJ) { jfree(obj); return; }
     const char *t = jstr(obj, "t");
-    if (strcmp(t, "view") && strcmp(t, "measure")) show_window(FALSE);
+    if (strcmp(t, "view") && strcmp(t, "measure") && strcmp(t, "menus")) show_window(FALSE);
     if (!strcmp(t, "measure")) {
         answer_measure(jget(obj, "runs"));
     } else if (!strcmp(t, "clipboard")) {
@@ -2621,6 +2824,8 @@ static void handle_line(const char *line) {
         }
     } else if (!strcmp(t, "pick")) {
         show_pick(obj);
+    } else if (!strcmp(t, "menus")) {
+        show_menus(obj);
     } else if (!strcmp(t, "popup")) {
         show_popup(obj);
     } else if (!strcmp(t, "surface")) {
@@ -2645,6 +2850,7 @@ static void handle_line(const char *line) {
         }
         JVal *title = jget(obj, "title");
         hover_on = jflag(obj, "hover");
+        set_drops(jflag(obj, "drops"));
         if (!size_seen) { /* the app's requested size, first view only; AIL_APP_SIZE wins */
             size_seen = TRUE;
             JVal *z = jget(obj, "size");
@@ -2656,7 +2862,7 @@ static void handle_line(const char *line) {
         arm_presented();
         if (!started) {
             started = TRUE;
-            { Ev se = ev_new("start"); ev_screen(&se); ev_insets(&se); ev_num(&se, "sans_line", sans_line_height(gtk_widget_get_pango_context(window))); ev_bool(&se, "notify", can_notify()); ev_send(&se); }
+            { Ev se = ev_new("start"); ev_screen(&se); ev_insets(&se); ev_menu_bar(&se); ev_num(&se, "sans_line", sans_line_height(gtk_widget_get_pango_context(window))); ev_bool(&se, "notify", can_notify()); ev_send(&se); }
             send_appearance();
             watch_appearance();
         }
@@ -2755,10 +2961,11 @@ int main(int argc, char **argv) {
     if (icon && *icon) gtk_window_set_icon_from_file(GTK_WINDOW(window), icon, NULL);
     GdkGeometry g = { .min_width = 320, .min_height = 200 };
     gtk_window_set_geometry_hints(GTK_WINDOW(window), NULL, &g, GDK_HINT_MIN_SIZE);
-    gtk_container_set_border_width(GTK_CONTAINER(window), 8);
     g_signal_connect(window, "delete-event", G_CALLBACK(on_delete), NULL);
     g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     build_edge_chrome();
+    g_signal_connect(window, "key-press-event", G_CALLBACK(on_shortcut), NULL);
+    g_signal_connect(window, "drag-data-received", G_CALLBACK(on_drop), NULL);
     g_timeout_add(3000, show_late, NULL);
 
     GIOChannel *in = g_io_channel_unix_new(0);

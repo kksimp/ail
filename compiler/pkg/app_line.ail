@@ -1,0 +1,197 @@
+## The `app` line of an `ail.pkg` (mod.pkg.14, ADR 1691): what `ail package` needs to know to make an
+## app a person can install. It changes nothing about a build, a check or a run.
+use syntax
+
+## The keys of an `app` line.
+APP_KEYS := ["name", "id", "version", "icon", "files", "microphone", "documents"]
+
+pub struct AppLine
+    ## The `.ail` file `ail package` builds, relative to the manifest.
+    pub program str
+    ## What people see; the package's name when the line has none.
+    pub name str?
+    ## The reverse-domain identifier the systems know the app by.
+    pub id str?
+    pub version str?
+    ## A square PNG.
+    pub icon str?
+    ## Files and directories the app reads at run time.
+    pub files List[str]
+    ## Why it records sound; macOS shows this when it asks the user.
+    pub microphone str?
+    ## The file name extensions Finder may open with the app.
+    pub documents List[str]
+
+fn is_alnum_ascii(c char) bool
+    is_lower(c) or is_digit(c) or (c >= 'A' and c <= 'Z')
+
+## A name goes into file names, a shell script, C# and PowerShell: letters, digits, spaces and a few marks.
+fn is_app_name(s str) bool
+    if s == "" or s != s.trim() or s.starts_with(".") or s.ends_with(".")
+        return false
+    for c in s.chars()
+        if not (c.is_alnum() or [' ', '-', '_', '.', '\'', '&', '!', '+', '(', ')', ','].contains(c))
+            return false
+    true
+
+## `com.example.notes`: two or more parts of ASCII letters, digits and `-`.
+fn is_app_id(s str) bool
+    parts := s.split(".")
+    if parts.len() < 2
+        return false
+    for part in parts
+        if part == ""
+            return false
+        for c in part.chars()
+            if not (is_alnum_ascii(c) or c == '-')
+                return false
+    true
+
+## One to four numbers with dots, which is all macOS and Windows both take.
+fn is_app_version(s str) bool
+    parts := s.split(".")
+    if parts.len() > 4
+        return false
+    for part in parts
+        if part == "" or part.len() > 5 or (part.to_int() else 65536) > 65535
+            return false
+        for c in part.chars()
+            if not is_digit(c)
+                return false
+    true
+
+## A path below the package: relative, with `/`, and never up.
+fn is_inner_path(s str) bool
+    if s == "" or s.starts_with("/") or s.contains("\\") or s.contains(":")
+        return false
+    for part in s.split("/")
+        if part == "" or part == "." or part == ".."
+            return false
+    true
+
+fn is_extension(s str) bool
+    if s == ""
+        return false
+    for c in s.chars()
+        if not is_alnum_ascii(c)
+            return false
+    true
+
+## What is wrong with `value` for `key`, or "".
+fn app_value_error(key str, value str) str
+    match key
+        "name" => if is_app_name(value) then "" else "a name is letters, digits, spaces and - _ . ' & ! + ( ) ,"
+        "id" => if is_app_id(value) then "" else "an id is a reverse domain name such as `com.example.notes`"
+        "version" => if is_app_version(value) then "" else "a version is one to four numbers up to 65535, such as `1.2.0`"
+        "icon" => if is_inner_path(value)
+            and value.ends_with(".png") then "" else "an icon is a square `.png` file inside the package"
+        "files" =>
+            for p in value.split(",")
+                if not is_inner_path(p)
+                    return "`files` is a comma-separated list of paths inside the package"
+            ""
+        "documents" =>
+            for p in value.split(",")
+                if not is_extension(p)
+                    return "`documents` is a comma-separated list of extensions without the dot, such as `txt,md`"
+            ""
+        _ => if value.trim() == "" then "`{key}` needs text" else ""
+
+## The `app` line in `ws`, checked (mod.pkg.14); none when it names no program.
+fn app_line(ws List[Word], mut diags List[syntax.Diag]) AppLine?
+    if ws.len() < 2
+        diags.push(diag(
+            "mod.pkg.14",
+            ws[0].pos,
+            "`app` needs the program to package",
+            "write `app main.ail name \"My App\" id com.example.my-app version 1.0.0 icon icon.png`",
+        ))
+        return none
+    program := ws[1].text
+    if not is_inner_path(program) or not program.ends_with(".ail")
+        diags.push(diag(
+            "mod.pkg.14",
+            ws[1].pos,
+            "`{program}` is not a `.ail` file inside the package",
+            "name the program after `app`, such as `app main.ail`",
+        ))
+    mut keys := List[Pair]()
+    mut k := 2
+    while k < ws.len()
+        key := ws[k].text
+        at := ws[k].pos
+        if not APP_KEYS.contains(key)
+            diags.push(diag(
+                "mod.pkg.14",
+                at,
+                "`{key}` is not a key of an `app` line",
+                "the keys are {APP_KEYS.join(", ")}; quote a value that has spaces",
+            ))
+        elif k + 1 >= ws.len()
+            diags.push(diag("mod.pkg.14", at, "`{key}` needs a value", "write `{key} VALUE`"))
+        elif find_pair(keys, key) != none
+            diags.push(diag("mod.pkg.14", at, "`{key}` is given twice on this line", ""))
+        else
+            value := ws[k + 1].text
+            why := app_value_error(key, value)
+            if why != ""
+                diags.push(diag("mod.pkg.14", ws[k + 1].pos, "`{value}` can't be the `{key}`", why))
+            keys.push(Pair(key: key, value: value, pos: at))
+        k += 2
+    AppLine(
+        program: program,
+        name: value_of(keys, "name"),
+        id: value_of(keys, "id"),
+        version: value_of(keys, "version"),
+        icon: value_of(keys, "icon"),
+        files: list_of(keys, "files"),
+        microphone: value_of(keys, "microphone"),
+        documents: list_of(keys, "documents"),
+    )
+
+fn value_of(keys List[Pair], key str) str?
+    p := find_pair(keys, key) else return none
+    p.value
+
+fn list_of(keys List[Pair], key str) List[str]
+    p := find_pair(keys, key) else return []
+    p.value.split(",")
+
+fn text_member(key str, value str) JsonMember
+    JsonMember(key: key, value: Json.Str(value))
+
+fn list_member(key str, values List[str]) JsonMember
+    JsonMember(key: key, value: Json.Arr([Json.Str(v) for v in values]))
+
+## `ail pkg app`: the `app` line of the package in the current directory as one JSON object, with the
+## defaults filled in. The packaging tool reads it, so the manifest has one parser.
+fn app_command() int
+    src := fs.read_text(MANIFEST) else err
+        io.eprint("error[mod.pkg.14]: can't read {MANIFEST} here ({err.kind}); run this in the package's directory")
+        return 2
+    parsed := parse(src)
+    if parsed.diags.len() > 0
+        for d in parsed.diags
+            help := if d.help == "" then "" else "; {d.help}"
+            io.eprint("{MANIFEST}:{d.pos.line}:{d.pos.col}: error[{d.rule}]: {d.msg}{help}")
+        return 2
+    name := parsed.manifest.name else ""
+    app := parsed.manifest.app else
+        io.eprint("error[mod.pkg.14]: {MANIFEST} has no `app` line; add one such as `app main.ail name \"My App\" id com.example.my-app version 1.0.0 icon icon.png`")
+        return 2
+    print(
+        Json
+            .Obj([
+                text_member("package", name),
+                text_member("program", app.program),
+                text_member("name", app.name else name),
+                text_member("id", app.id else "local.{name.replace("_", "-")}"),
+                text_member("version", app.version else "0.1.0"),
+                text_member("icon", app.icon else ""),
+                list_member("files", app.files),
+                text_member("microphone", app.microphone else ""),
+                list_member("documents", app.documents),
+            ])
+            .to_text(),
+    )
+    0

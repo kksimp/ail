@@ -703,11 +703,12 @@ static class EdgeMode
     public static bool On;
     public const double Right = 138, Top = 32;
 
-    /// The `inset_*` members of `start` and `resize`; none outside edge mode (they read as 0).
+    /// The `inset_*` members of `start` and `resize`, none outside edge mode (they read as 0), and
+    /// `menu_bar` (std.app.50): whether the window shows the app's menu bar.
     public static object[] Insets()
     {
-        if (!On) return new object[0];
-        return new object[] { "inset_left", 0.0, "inset_top", Top, "inset_right", Right };
+        if (!On) return new object[] { "menu_bar", true };
+        return new object[] { "menu_bar", false, "inset_left", 0.0, "inset_top", Top, "inset_right", Right };
     }
 
     public static object[] Cat(object[] a, object[] b)
@@ -1318,7 +1319,7 @@ class CanvasView : Control
         Outbox.Send("scroll", ModArgs("id", CanvasId, "dx", 0.0, "dy", -e.Delta / 120.0 * 48));
     }
 
-    static string KeyName(Keys k)
+    public static string KeyName(Keys k)
     {
         switch (k)
         {
@@ -1856,6 +1857,98 @@ class FieldBox : Panel
     }
 }
 
+// ---- Menus (std.app.18, std.app.50, ADR 1665) --------------------------------
+
+/// The colours of the menu bar and its menus, taken from the app's look.
+class MenuColors : ProfessionalColorTable
+{
+    readonly Look l;
+    public MenuColors(Look look) { l = look; UseSystemColors = false; }
+    public override Color MenuStripGradientBegin { get { return l.Bg; } }
+    public override Color MenuStripGradientEnd { get { return l.Bg; } }
+    public override Color ToolStripBorder { get { return l.Bg; } }
+    public override Color ToolStripDropDownBackground { get { return l.FieldBg; } }
+    public override Color ImageMarginGradientBegin { get { return l.FieldBg; } }
+    public override Color ImageMarginGradientMiddle { get { return l.FieldBg; } }
+    public override Color ImageMarginGradientEnd { get { return l.FieldBg; } }
+    public override Color MenuItemSelected { get { return l.FieldHot; } }
+    public override Color MenuItemSelectedGradientBegin { get { return l.FieldHot; } }
+    public override Color MenuItemSelectedGradientEnd { get { return l.FieldHot; } }
+    public override Color MenuItemPressedGradientBegin { get { return l.FieldHot; } }
+    public override Color MenuItemPressedGradientMiddle { get { return l.FieldHot; } }
+    public override Color MenuItemPressedGradientEnd { get { return l.FieldHot; } }
+    public override Color MenuItemBorder { get { return l.FieldHot; } }
+    public override Color MenuBorder { get { return l.FieldHot; } }
+    public override Color SeparatorDark { get { return l.FieldHot; } }
+    public override Color SeparatorLight { get { return l.FieldHot; } }
+}
+
+/// A shortcut as `run` sends it (`cmd+shift+p`); `cmd` is Control on Windows.
+class Shortcut
+{
+    public readonly Keys Mods;
+    public readonly string Key = "";
+    readonly Keys code;
+    readonly bool shifted; // the character itself needs Shift on this keyboard, as + does
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScanW(char c);
+
+    public Shortcut(string s)
+    {
+        string[] names = { "cmd+", "ctrl+", "alt+", "shift+" };
+        Keys[] masks = { Keys.Control, Keys.Control, Keys.Alt, Keys.Shift };
+        for (int i = 0; i < 4; i++)
+            if (s.Length > names[i].Length && s.StartsWith(names[i], StringComparison.Ordinal)) { Mods |= masks[i]; s = s.Substring(names[i].Length); }
+        Key = s;
+        if (s.Length == 0) return;
+        for (Keys k = Keys.Back; k <= Keys.F12; k++) if (CanvasView.KeyName(k) == s) { code = k; return; }
+        if (s.Length != 1) return;
+        short v = VkKeyScanW(s[0]);
+        if (v == -1) return;
+        code = (Keys)(v & 0xff);
+        shifted = (v & 0x100) != 0;
+    }
+
+    /// Whether the pressed key with its modifiers is this shortcut.
+    public bool Is(Keys data)
+    {
+        if (code == Keys.None) return false;
+        Keys k = data & Keys.KeyCode, m = data & Keys.Modifiers;
+        if (k == code) return m == (shifted ? Mods | Keys.Shift : Mods);
+        return m == Mods && Pad(k) == Key;
+    }
+
+    static string Pad(Keys k)
+    {
+        if (k >= Keys.NumPad0 && k <= Keys.NumPad9) return ((char)('0' + (k - Keys.NumPad0))).ToString();
+        switch (k)
+        {
+            case Keys.Add: return "+";
+            case Keys.Subtract: return "-";
+            case Keys.Multiply: return "*";
+            case Keys.Divide: return "/";
+            case Keys.Decimal: return ".";
+        }
+        return null;
+    }
+
+    /// As Windows menus write it: `Ctrl+Shift+P`.
+    public string Shown()
+    {
+        string n = Key.Length == 0 ? "" : char.ToUpperInvariant(Key[0]) + Key.Substring(1);
+        if (Key == "pageup") n = "Page Up"; else if (Key == "pagedown") n = "Page Down"; else if (Key == "escape") n = "Esc";
+        return ((Mods & Keys.Control) != 0 ? "Ctrl+" : "") + ((Mods & Keys.Alt) != 0 ? "Alt+" : "") + ((Mods & Keys.Shift) != 0 ? "Shift+" : "") + n;
+    }
+}
+
+/// One entry of the menu bar that can be chosen.
+class BarEntry
+{
+    public string Id = "";
+    public Shortcut Hot;
+    public bool Enabled;
+}
+
 // ---- Window --------------------------------------------------------------
 
 class HostForm : Form
@@ -1870,6 +1963,10 @@ class HostForm : Form
     readonly Dictionary<string, Control> byId = new Dictionary<string, Control>();
     readonly List<Control> leaves = new List<Control>();
     Look look = Look.From(new Node());
+    Panel body; // holds the app's content with the gap around it; the menu bar docks above it
+    MenuStrip strip; // the app's menu bar (std.app.50), none in edge mode
+    List<object> menus = new List<object>();
+    readonly List<BarEntry> barEntries = new List<BarEntry>();
     CaptionButtons caption; // only in edge mode (std.app.25, std.app.33)
     // The initial client size in points: 1000 by 720, the app's `size` (std.app.35) or AIL_APP_SIZE=WxH, which wins.
     int startW = 1000, startH = 720;
@@ -1906,9 +2003,125 @@ class HostForm : Form
         FitWorkArea(Screen.PrimaryScreen, false);
         SetIcon();
         StartPosition = FormStartPosition.CenterScreen;
-        Padding = new Padding(Dpi.Px(8));
         BackColor = look.Bg;
         ForeColor = look.Fg;
+        DragEnter += delegate (object o, DragEventArgs e)
+        {
+            e.Effect = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+        };
+        DragDrop += delegate (object o, DragEventArgs e) { TakeFiles(e); };
+    }
+
+    /// std.app.51: one `open` per dropped file, with the canvas under the pointer and the point in it.
+    void TakeFiles(DragEventArgs e)
+    {
+        var files = e.Data.GetData(DataFormats.FileDrop) as string[];
+        if (files == null) return;
+        string id = "";
+        double x = 0, y = 0;
+        var at = new Point(e.X, e.Y);
+        foreach (CanvasView c in CanvasView.All)
+        {
+            if (c.IsDisposed || !c.Visible || c.FindForm() != this) continue;
+            Point p = c.PointToClient(at);
+            if (!c.ClientRectangle.Contains(p)) continue;
+            id = c.CanvasId; x = p.X / Dpi.Scale; y = p.Y / Dpi.Scale;
+        }
+        foreach (string f in files) Outbox.Send("open", "id", id, "text", f, "x", x, "y", y);
+        Activate();
+    }
+
+    /// `{"t":"menus"}`: the whole menu bar, each time it changes.
+    public void ShowMenus(List<object> all)
+    {
+        menus = all;
+        barEntries.Clear();
+        foreach (object m in menus)
+            foreach (object e in Json.Get(m, "entries") as List<object> ?? new List<object>())
+            {
+                string kind = Json.Text(Json.Get(e, "kind"));
+                if (kind != "separator" && kind != "heading") barEntries.Add(Entry(e));
+            }
+        BuildStrip();
+    }
+
+    static BarEntry Entry(object e)
+    {
+        object en = Json.Get(e, "enabled");
+        return new BarEntry { Id = Json.Text(Json.Get(e, "id")), Hot = new Shortcut(Json.Text(Json.Get(e, "key"))), Enabled = en == null || Json.Flag(en) };
+    }
+
+    /// The strip shows outside edge mode while the app has menus; the shortcuts work either way.
+    void BuildStrip()
+    {
+        if (strip != null)
+        {
+            Controls.Remove(strip);
+            strip.Dispose();
+            strip = null;
+            MainMenuStrip = null;
+        }
+        if (menus.Count == 0 || EdgeMode.On) return;
+        var paint = new ToolStripProfessionalRenderer(new MenuColors(look)) { RoundedEdges = false };
+        var s = new MenuStrip { Font = Font, BackColor = look.Bg, ForeColor = look.Fg, Renderer = paint, Dock = DockStyle.Top };
+        foreach (object m in menus)
+        {
+            var top = new ToolStripMenuItem(Json.Text(Json.Get(m, "title")).Replace("&", "&&")) { ForeColor = look.Fg };
+            top.DropDown.Font = Font;
+            top.DropDown.BackColor = look.FieldBg;
+            top.DropDown.Renderer = paint;
+            foreach (object e in Json.Get(m, "entries") as List<object> ?? new List<object>())
+            {
+                BarEntry b = Entry(e);
+                top.DropDownItems.Add(EntryItem(e, delegate { Choose(b); }));
+            }
+            s.Items.Add(top);
+        }
+        strip = s;
+        Controls.Add(s); // added last, so it docks first and the body fills the rest
+        MainMenuStrip = s;
+    }
+
+    /// One entry of a menu: a separator, a heading, or an item that calls `chosen`.
+    ToolStripItem EntryItem(object e, Action chosen)
+    {
+        string kind = Json.Text(Json.Get(e, "kind")), label = Json.Text(Json.Get(e, "label")).Replace("&", "&&");
+        if (kind == "separator") return new ToolStripSeparator();
+        if (kind == "heading") return new ToolStripMenuItem(label) { Enabled = false, Font = new Font(Font, FontStyle.Bold), ForeColor = look.Fg };
+        BarEntry b = Entry(e);
+        var item = new ToolStripMenuItem(label) { Checked = Json.Flag(Json.Get(e, "checked")), Enabled = b.Enabled, ForeColor = look.Fg };
+        if (b.Hot.Key.Length > 0) item.ShortcutKeyDisplayString = b.Hot.Shown();
+        item.Click += delegate { chosen(); };
+        return item;
+    }
+
+    /// While a text box has the focus, the shortcuts of Cut, Copy, Paste and Select All act on it.
+    void Choose(BarEntry b)
+    {
+        var box = ActiveControl as TextBox;
+        if (box != null && b.Hot.Mods == Keys.Control)
+        {
+            switch (b.Hot.Key)
+            {
+                case "x": box.Cut(); return;
+                case "c": box.Copy(); return;
+                case "v": box.Paste(); return;
+                case "a": box.SelectAll(); return;
+            }
+        }
+        Outbox.Send("popup", "id", "menubar", "text", b.Id);
+    }
+
+    /// The form sees a key before the focused control, so a menu's shortcut never also arrives as `key`.
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        foreach (BarEntry b in barEntries)
+        {
+            if (!b.Enabled || !b.Hot.Is(keyData)) continue;
+            Choose(b);
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
     }
 
     static bool ParseSize(string t, out int w, out int h)
@@ -2016,7 +2229,7 @@ class HostForm : Form
             if (current != null)
             {
                 shape = ""; // rebuild the controls at the new scale
-                ShowView(Text, "", current, Dpi.Hover, EdgeMode.On);
+                ShowView(Text, "", current, Dpi.Hover, EdgeMode.On, AllowDrop);
             }
             foreach (Control c in byId.Values)
             {
@@ -2141,9 +2354,10 @@ class HostForm : Form
         Outbox.Send("appearance", "text", now);
     }
 
-    public void ShowView(string title, string focus, Node tree, bool hover, bool edge)
+    public void ShowView(string title, string focus, Node tree, bool hover, bool edge, bool drops)
     {
         Dpi.Hover = hover;
+        if (AllowDrop != drops) AllowDrop = drops;
         Text = title;
         ShotArm();
         SetEdge(edge && Look.Edge(tree));
@@ -2166,7 +2380,6 @@ class HostForm : Form
             look = next;
             BackColor = look.Bg;
             ForeColor = look.Fg;
-            Padding = Look.Edge(tree) ? new Padding(0) : new Padding(Dpi.Px(8));
             Chrome();
             var old = new Control[Controls.Count];
             Controls.CopyTo(old, 0);
@@ -2176,7 +2389,11 @@ class HostForm : Form
             leaves.Clear();
             Control root = Build(tree, true);
             root.Dock = DockStyle.Fill;
-            Controls.Add(root);
+            body = new Panel { Dock = DockStyle.Fill, BackColor = look.Bg, ForeColor = look.Fg, Padding = new Padding(Look.Edge(tree) ? 0 : Dpi.Px(8)) };
+            body.Controls.Add(root);
+            Controls.Add(body);
+            strip = null; // disposed with the others
+            BuildStrip();
             caption = null;
             CaptionButtons.Current = null;
             if (EdgeMode.On)
@@ -2231,18 +2448,8 @@ class HostForm : Form
         // std.app.18: entries with separators, headings, check marks and disabled items; the answer is the id.
         foreach (object e in entries)
         {
-            string kind = Json.Text(Json.Get(e, "kind")), label = Json.Text(Json.Get(e, "label"));
-            if (kind == "separator") { menu.Items.Add(new ToolStripSeparator()); continue; }
-            if (kind == "heading")
-            {
-                menu.Items.Add(new ToolStripMenuItem(label) { Enabled = false, Font = new Font(Font, FontStyle.Bold) });
-                continue;
-            }
             string eid = Json.Text(Json.Get(e, "id"));
-            object en = Json.Get(e, "enabled");
-            var item = new ToolStripMenuItem(label) { Checked = Json.Flag(Json.Get(e, "checked")), Enabled = en == null || Json.Flag(en) };
-            item.Click += delegate { chosen = eid; };
-            menu.Items.Add(item);
+            menu.Items.Add(EntryItem(e, delegate { chosen = eid; }));
         }
         // `Closed` can come before the item's click; answer once both have run.
         menu.Closed += delegate
@@ -2540,6 +2747,7 @@ static class Program
             var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
             bool first = true;
             long viewSeq = 0;
+            List<object> firstMenus = null; // a `menus` line before the first view waits for it
             string line;
             while ((line = input.ReadLine()) != null)
             {
@@ -2554,6 +2762,13 @@ static class Program
                     if (tarr != null) foreach (object t in tarr) { string s = Json.Text(t); if (s.Length > 0) ptypes.Add(s); }
                     string[] pt = ptypes.ToArray();
                     form.BeginInvoke((Action)delegate { form.ShowPick(pid, prompt, folders, pstart, pt); });
+                    continue;
+                }
+                if (kind == "menus")
+                {
+                    List<object> menus = Json.Get(obj, "menus") as List<object> ?? new List<object>();
+                    if (first) firstMenus = menus;
+                    else form.BeginInvoke((Action)delegate { form.ShowMenus(menus); });
                     continue;
                 }
                 if (kind == "popup")
@@ -2652,6 +2867,9 @@ static class Program
                 string focus = Json.Text(Json.Get(obj, "focus"));
                 bool hover = Json.Flag(Json.Get(obj, "hover"));
                 bool edge = Json.Flag(Json.Get(obj, "edge"));
+                bool drops = Json.Flag(Json.Get(obj, "drops"));
+                List<object> early = firstMenus;
+                firstMenus = null;
                 object zobj = Json.Get(obj, "size");
                 int zw = (int)Json.Num(Json.Get(zobj, "w")), zh = (int)Json.Num(Json.Get(zobj, "h"));
                 Node tree = Node.Decode(Json.Get(obj, "tree"));
@@ -2659,7 +2877,8 @@ static class Program
                 long seq = viewSeq;
                 form.BeginInvoke((Action)delegate
                 {
-                    form.ApplySize(zw, zh); form.ShowView(title.Length > 0 ? title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", focus, tree, hover, edge);
+                    if (early != null) form.ShowMenus(early);
+                    form.ApplySize(zw, zh); form.ShowView(title.Length > 0 ? title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", focus, tree, hover, edge, drops);
                     // std.app.40: paint what changed now, then tell the app which view line is on screen.
                     form.Update();
                     Outbox.Send("presented", "frame", seq, "at", System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
