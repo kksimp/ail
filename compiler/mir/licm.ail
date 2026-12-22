@@ -1,14 +1,14 @@
 ## Loads that a loop repeats move in front of it (native.fwd.4). A `load` of a struct or tuple field and a `len`,
-## `cap` or `data` of a list, in a loop, whose operand is defined before the loop, read the same memory on every
-## pass when nothing in the loop can write it: no call, no raw store, no primitive with effects, no store to a
-## list header, and no store to a field at the same offset (native.fwd.2). Such a load runs once, at the end of the
-## preheader, and forward.ail then finds it known in the loop.
+## `cap` or `data` of a list, in a loop, whose operand is defined before the loop, read the same memory on every pass
+## when nothing in the loop can write it: no call (`quiet_call` aside), no raw store, no primitive with effects, no
+## store to a list header, and no store to a field at the same offset (native.fwd.2). Such a load runs once, at the
+## end of the preheader, and forward.ail then finds it known in the loop.
 ##
-## The load now also runs when the loop body would not have, so its operand must be an object whatever path is
-## taken: a parameter, the result of a call to a function of the program or of a runtime function that makes an
-## object, or a value read out of a field or an element. A value unwrapped from an optional (a copy, or a block
-## parameter) may be 0 on a path that never reads it, so a load of it stays where it is. Reading a field of an
-## object can't trap, so no trap moves.
+## The load now also runs when the loop body would not have, so its operand must be an object whatever path is taken:
+## a parameter, the result of a call to a function of the program or of a runtime function that makes an object, or a
+## value read out of a field or an element. A value unwrapped from an optional (a copy, or a block parameter) may be
+## 0 on a path that never reads it, so a load of it stays where it is. Reading a field of an object can't trap, so no
+## trap moves.
 
 pub fn hoist_loads(f Func) Func
     if opt_off("fwdhoist") or opt_off("fwdslot") or f.name.starts_with("rt.")
@@ -32,7 +32,8 @@ pub fn hoist_loads(f Func) Func
 
 ## A `copy` in the loop of a value defined before it (or of such a copy) moves to the preheader: it only renames the
 ## value, so the reads through it see a value fixed for the loop (a list read through a `ref` cell's field,
-## kksimp/ail#2592).
+## kksimp/ail#2592). So does the address of a list or struct kept in place in an object (mem.layout.7), a constant
+## added to such a copy: the second list field of a `ref` cell is then as fixed as the first (kksimp/ail#2882).
 fn licm_copies(mut g Func, defs List[Def], lp LoopInfo) bool
     # A value defined more than once (a variable a later pass made) stays where it is.
     mut ndef := [0 for _ in 0..g.vals.len()]
@@ -42,12 +43,37 @@ fn licm_copies(mut g Func, defs List[Def], lp LoopInfo) bool
         for i in blk.insts
             if i.dst >= 0
                 ndef[i.dst] += 1
+    # The objects' addresses as numbers, and the constants, of the whole function.
+    mut addrs := Set[int]()
+    mut consts := Map[int, Inst]()
+    for blk in g.blocks
+        for i in blk.insts
+            if i.dst < 0 or g.vals[i.dst] != Ty.Int
+                continue
+            if i.op == "copy" and i.argc() == 1 and licm_holder(g.vals[i.arg(0)])
+                addrs.add(i.dst)
+            elif i.op == "const"
+                consts[i.dst] = i
     mut out := Set[int]()
     mut lifted := List[Inst]()
     for b in lp.blocks
         mut keep := List[Inst]()
         for i in g.blocks[b].insts
-            if i.op == "copy"
+            if i.op == "add"
+                and i.site < 0
+                and i.dst >= 0
+                and ndef[i.dst] == 1
+                and addrs.contains(i.arg(0))
+                and ndef[i.arg(0)] == 1
+                and consts.contains(i.arg(1))
+                and ndef[i.arg(1)] == 1
+                and (out.contains(i.arg(0)) or (defs[i.arg(0)].block >= 0 and not lp.member[defs[i.arg(0)].block]))
+                mut c := consts[i.arg(1)]
+                c.dst = new_val(mut g, Ty.Int)
+                lifted.push(c)
+                lifted.push(inst(i.dst, "add", [i.arg(0), c.dst]))
+                out.add(i.dst)
+            elif i.op == "copy"
                 and i.dst >= 0
                 and i.argc() == 1
                 and ndef[i.dst] == 1
@@ -67,6 +93,10 @@ fn licm_copies(mut g Func, defs List[Def], lp LoopInfo) bool
 fn licm_name_only(t Ty) bool
     t == Ty.Int or t.is_ref() or alias_is_list(t)
 
+## A type whose value is an object that may hold a list or a struct in place.
+fn licm_holder(t Ty) bool
+    t.is_ref() and not alias_is_list(t) or licm_record(t)
+
 fn licm_loop(mut g Func, defs List[Def], lp LoopInfo)
     # What the loop writes: everything (`wipes`), or fields at these offsets.
     mut stored := Set[int]()
@@ -76,6 +106,8 @@ fn licm_loop(mut g Func, defs List[Def], lp LoopInfo)
                 if not fw_object(g.vals[i.arg(0)])
                     return
                 stored.add(i.imm)
+            elif i.op == "call" and quiet_call(i.name)
+                continue
             elif i.op == "call" or i.op == "icall" or i.op == "utrap" or i.op == "trap"
                 return
             elif i.op == "prim" and not pure_prim(i.name) and not read_prim(i.name)
