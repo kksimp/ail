@@ -1459,7 +1459,9 @@ fn main()
 
 **std.crypto.14** — `hkdf_extract(hash str, salt bytes, ikm bytes) bytes` is HKDF-Extract (RFC 5869), as long as the hash. `hkdf_expand_label(hash str, secret bytes, label str, context bytes, length int) bytes` is TLS 1.3's HKDF-Expand-Label (RFC 8446 section 7.1), which puts `"tls13 "` before `label`; `hash` is `"sha256"` or `"sha384"`; an empty `salt` is a hash length of zeros, and another hash name, a `secret` that is not a hash length, a `label` over 249 bytes, a `context` over 255 bytes or a `length` outside 0 to 255 hash lengths traps. QUIC derives its keys with labels `"quic key"`, `"quic iv"`, `"quic hp"` and `"quic ku"`. No effects. *(ADR 1504)*
 
-```ail rules=std.crypto.12,std.crypto.13,std.crypto.14
+**std.crypto.15** — `aead_key(suite str, key bytes) bytes` prepares `key` for many calls: `aead_seal`, `aead_open` and `hp_mask` take the result where they take a key, with the same suite, and give the same results without expanding the AES key again. Prepare a key once when it is derived, and keep the prepared one. Its content is not specified, may differ between machines and runs, and must not be stored or sent; for `"TLS_CHACHA20_POLY1305_SHA256"`, which has no key schedule, it is the key. Suites, key lengths and their traps are as std.crypto.12's; a prepared key passed with another suite, or one this run did not make, traps when the runtime can tell. It is as secret as the key: like every `bytes` value it is freed by the collector some time after its last use and is not overwritten first. No effects; unaudited. *(ADR 1672)*
+
+```ail rules=std.crypto.12,std.crypto.13,std.crypto.14,std.crypto.15
 use std.crypto
 
 fn main()
@@ -1476,6 +1478,9 @@ fn main()
     sealed := crypto.aead_seal("TLS_AES_128_GCM_SHA256", key, nonce, b"ping", b"header")
     back := crypto.aead_open("TLS_AES_128_GCM_SHA256", key, nonce, sealed, b"header") else b""
     print(back.to_str() else "")                          # ping
+    # A connection prepares its key once and uses it for every packet.
+    ready := crypto.aead_key("TLS_AES_128_GCM_SHA256", key)
+    print(crypto.aead_seal("TLS_AES_128_GCM_SHA256", ready, nonce, b"ping", b"header") == sealed)   # true
 ```
 
 ## Standard input and output: `std.io`
