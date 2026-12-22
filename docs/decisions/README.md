@@ -1401,6 +1401,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1646](1646-aac-decoder-mp4-reader-tags.md) | An AAC-LC decoder (`aac.decode_m4a`, `decode_adts`), an MP4 reader (`mp4.read`) and `std.audio.tags` (ID3, iTunes items); matches FFmpeg's decoder to 3e-7 (std.audio.38) *(delegated)* | Accepted | 2026-12-19 |
 | [1653](1653-frames-start-zeroed.md) | Native stack frames start zeroed, so the conservative stack scan does not keep a returned call's garbage (`mem.gc.12`) *(delegated)* | Accepted | 2026-12-19 |
 | [1656](1656-mm32-pack.md) | `mm32_pack` and `mm32_panels_packed`: `mm32_panels` with heads packed once for several ranges of rows; same bits (type.bytes.100) *(delegated)* | Accepted | 2026-12-20 |
+| [1675](1675-std-gpu-conv.md) | `std.gpu.conv`: strided, dilated and transposed 1-D convolutions as one product over windows, with snake, bias and residual in the kernel (std.gpu.67) *(delegated)* | Accepted | 2026-12-22 |
 | [1676](1676-std-bpe.md) | `std.bpe`: byte-level BPE tokenizers with the GPT-2, Qwen2 and Llama 3 split patterns (std.bpe.1-6) *(delegated)* | Accepted | 2026-12-19 |
 | [1677](1677-gpu-token-model-options.md) | Model options of `std.gpu.token`: head norms, GeGLU, post norms, soft cap, window, residual scale, LayerNorm, parallel blocks, ALiBi (std.gpu.62-65) *(delegated)* | Accepted | 2026-12-08 |
 | [1678](1678-gpu-flash-decoding-attention.md) | Flash-decoding attention for the GPU decode step on Metal, `STEP_DEC` (std.gpu.50) *(delegated)* | Accepted | 2026-12-12 |
