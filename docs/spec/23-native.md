@@ -831,8 +831,11 @@ and whose memory nothing in the loop may write (no call, no raw store, no
 write to that field) may run once before the loop. Such a read can't trap. A
 push to a list the function made is not such a call for the read of a field:
 that list is an object of its own.
+`exp`, `tanh` and `ln` of a float and `max` and `min` of two are not calls
+here, nor in native.bce.1 and native.bce.20: they are functions of their
+numbers, write nothing and never trap (`AIL_OPT_OFF=quietcall` counts them).
 `AIL_OPT_OFF=fwdalias`, `fwdloop` and `fwdhoist` turn the three parts off, and
-`aliasview` what only the vector loops use. *(ADR 1142)*
+`aliasview` what only the vector loops use. *(ADRs 1142, 1662)*
 
 ```ail rules=native.fwd.4
 struct Grid
