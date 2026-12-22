@@ -923,7 +923,7 @@ than 16 tokens this way (MLX and K-quant, the batched head too), with tiles of 6
 `gemm_k_pipeline` (kksimp/ail#2508). `quant.gemm_x_pipeline(dev, g)` (Metal only, else a `GpuError`) and
 `quant.gemm_x_job(p, g, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, ostride, obase, offs)` are the MLX matrix's
 product in the tile shape of MLX's own quantized product (`tools/gpu/msl/gemmx.h`, an algorithm port of MLX's MIT-licensed
-`affine_qmm_t`): a `quant.GemmX` `g` of `bm` tokens (32 or 64) by `bn` rows (32, 64 or 128) by `bk` columns a step (32 or 64,
+`affine_qmm_t`): a `quant.GemmX` `g` of `bm` tokens (32 or 64, or 8 or 16 with `wm` 1 for few tokens; 8 needs `bk` 64) by `bn` rows (32, 64 or 128) by `bk` columns a step (32 or 64,
 `cols` a multiple of it), `wm` SIMD groups along the tokens by 4 / `wm` along the rows (1, 2 or 4; 2 x 2 as MLX) whose 8 x 8 fragments are loaded element by element from half-precision tiles
 (`hmma`: half fragments, else float; `sgl`: `simdgroup_load`; `xf`: an f32 activations' tile; `db`: two sets of tiles, one
 barrier a step; `pf`: the next step's loads before the products; `xh`: half activations in device memory), the results
