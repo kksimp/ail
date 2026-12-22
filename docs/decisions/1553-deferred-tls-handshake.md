@@ -41,3 +41,11 @@ a handshake the program starts after reading it.
   `read_bytes` holds the extra bytes itself and could not give them back.
 - **Unread (`c.unread(bytes)`) plus `handshake()`.** Two calls for one step, and an unread on a plain connection
   invites misuse; `rest` keeps the hand-back local to the handshake.
+
+## Later changes
+
+- **2026-12-22, reading ahead.** `tc_raw_read` on a server's connection has a third source, between the bytes handed back
+  and the socket: up to 2 KB read ahead (`compiler/rt/native/tls_ahead.ail`). A record used to take one system call for
+  its head, one for its body and one that found nothing. Now a small request takes one, and the next read waits first. `tsd_held`
+  counts these bytes, so `net.wait_readable` and `net.relay` never wait for a socket whose records are already here.
+  Connections of `http.serve` read as before: its readiness set knows the socket only.

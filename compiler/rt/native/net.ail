@@ -174,7 +174,10 @@ fn net_sys_dgram() int
     fd
 
 ## What a connection from `accept` needs: non-blocking, like every socket here (no SIGPIPE on macOS).
+## Linux gives both at once: `accept4` takes `SOCK_NONBLOCK`, and `TCP_NODELAY` comes from the listener.
 fn net_sys_accepted(r int)
+    if target() < 2
+        return
     if target() == 3
         net_sys_nodelay(r)
         return
@@ -246,7 +249,7 @@ fn net_sys_accept(fd int, sa int, lenp int) int
         return wnet_accept(fd, sa, lenp)
     if target() == 2
         return syscall(30, fd, sa, lenp, 0, 0, 0)
-    syscall(os_pick(288, 242, 0), fd, sa, lenp, 0, 0, 0)
+    syscall(os_pick(288, 242, 0), fd, sa, lenp, 2048, 0, 0)
 
 fn net_sys_sockname(fd int, sa int, lenp int, peer bool) int
     if target() == 3
@@ -924,7 +927,7 @@ fn net_accept(h int, at str) int
             return net_fail("", net_errno_kind(-r), "can't accept a connection", at)
         # std.net.12: `l.close()` from another task closes the descriptor, which
         # wakes no `poll` on Linux, so the wait is bounded and the handle rechecked.
-        w := net_wait(fd, 1, 250)
+        w := net_wait_again(fd, 1, 250)
         if load64(o + NET_FD) != fd
             return net_closed("listener", at)
         if w < 0
@@ -1027,8 +1030,10 @@ fn net_fill(o int) int
     net_room(o)
     fd := load64(o + NET_FD)
     flags := load64(o + NET_FLAGS)
-    mut drained := flags.bit_and(NET_DRAINED) != 0
-    if drained
+    # Not once TLS is on: a flag from the clear text before `c.handshake` says nothing of records
+    # the handshake read ahead (tls_ahead.ail).
+    mut drained := flags.bit_and(NET_DRAINED) != 0 and load64(o + NET_TLS) == 0
+    if flags.bit_and(NET_DRAINED) != 0
         store64(o + NET_FLAGS, flags.bit_and(-1 - NET_DRAINED))
     while true
         len := load64(o + NET_LEN)
