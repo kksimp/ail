@@ -1,0 +1,54 @@
+## The 512-bit instructions of the AVX-512 kernels (kernels_mm32z.ail): EVEX, no mask, registers 0 to 31. Only AVX512F
+## is needed; `rt.z512_ok` says whether the CPU and the system have it.
+
+## Bit `i` of a register number, inverted as the prefix wants it.
+fn z_inv(r int, i int) int
+    1 - r.shr(i).bit_and(1)
+
+## The four prefix bytes: opcode map `map` (1 `0F`, 2 `0F38`, 3 `0F3A`), `pp` (0 none, 1 `66`), `w`; `dst` the ModRM reg,
+## `a` the second source (0 when there is none), `x` and `b` the prefix's two bits for the rm register or the address,
+## already inverted.
+fn Asm.z_prefix(mut self, map int, pp int, w int, dst int, a int, x int, b int)
+    self.byte(98)
+    self.byte(z_inv(dst, 3) * 128 + x * 64 + b * 32 + z_inv(dst, 4) * 16 + map)
+    self.byte(w * 128 + (15 - a.bit_and(15)) * 8 + 4 + pp)
+    self.byte(64 + z_inv(a, 4) * 8)
+
+fn Asm.z_rr(mut self, map int, pp int, w int, op int, dst int, a int, b int)
+    self.z_prefix(map, pp, w, dst, a, z_inv(b, 4), z_inv(b, 3))
+    self.byte(op)
+    self.modrm_reg(dst, b)
+
+## The memory form: a one-byte displacement counts units of `n` bytes (64, or 4 for a broadcast single).
+fn Asm.z_rm(mut self, map int, pp int, w int, op int, dst int, a int, m Mem, n int)
+    self.z_prefix(map, pp, w, dst, a, z_inv(index_of(m), 3), z_inv(base_of(m), 3))
+    self.byte(op)
+    self.evex_mem(dst, m, n)
+
+## `vmovups zmm, [m]` and `[m], zmm`.
+pub fn Asm.z_load(mut self, dst int, m Mem)
+    self.z_rm(1, 0, 0, 16, dst, 0, m, 64)
+
+pub fn Asm.z_store(mut self, m Mem, src int)
+    self.z_rm(1, 0, 0, 17, src, 0, m, 64)
+
+## `vpxord dst, a, b`.
+pub fn Asm.z_xor(mut self, dst int, a int, b int)
+    self.z_rr(1, 1, 0, 239, dst, a, b)
+
+## `vbroadcastss zmm, [m]`.
+pub fn Asm.z_bcast(mut self, dst int, m Mem)
+    self.z_rm(2, 1, 0, 24, dst, 0, m, 4)
+
+## `vfmadd231ps dst, a, b`: `dst += a * b`, one rounding.
+pub fn Asm.z_fma(mut self, dst int, a int, b int)
+    self.z_rr(2, 1, 0, 184, dst, a, b)
+
+## `vcvtps2pd zmm, ymm`: the low eight singles of `src` as doubles.
+pub fn Asm.z_widen(mut self, dst int, src int)
+    self.z_rr(1, 0, 0, 90, dst, 0, src)
+
+## `vextractf64x4 ymm, zmm, 1`: the high half of `src`.
+pub fn Asm.z_high(mut self, dst int, src int)
+    self.z_rr(3, 1, 1, 27, src, 0, dst)
+    self.byte(1)
