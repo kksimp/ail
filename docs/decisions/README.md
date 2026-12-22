@@ -1423,3 +1423,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1679](1679-bytes-concat.md) | `bytes.concat(parts)`: a `List[bytes]` joined with one copy of each part (type.bytes.13) *(delegated)* | Accepted | 2026-12-19 |
 | [1680](1680-rows-runs-of-sixteen.md) | `rows_*` calls of more than 16 tokens in runs of 16, a super-block decoded once for up to 8 runs, same bits (type.bytes.33) *(delegated)* | Accepted | 2026-12-19 |
 | [1681](1681-std-net-dns.md) | `std.net.dns`: DNS queries, dynamic updates and TSIG for ACME DNS-01 (dns.1-8) *(delegated)* | Accepted | 2026-12-05 |
+| [1662](1662-quiet-calls-in-loops.md) | `exp`, `tanh`, `ln`, `max` and `min` of floats are not calls to the passes that move reads out of a loop, so a loop that reads its lists through a `ref` and calls `exp` runs on lanes (native.fwd.4) *(delegated)* | Accepted | 2026-12-22 |

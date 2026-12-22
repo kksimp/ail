@@ -826,8 +826,11 @@ struct or tuple field, or of a list's length or elements address, whose value
 is an object on every path (a parameter, a call's result, a field or element)
 and whose memory nothing in the loop may write (no call, no raw store, no
 write to that field) may run once before the loop. Such a read can't trap.
+`exp`, `tanh` and `ln` of a float and `max` and `min` of two are not calls
+here, nor in native.bce.1 and native.bce.20: they are functions of their
+numbers, write nothing and never trap (`AIL_OPT_OFF=quietcall` counts them).
 `AIL_OPT_OFF=fwdalias`, `fwdloop` and `fwdhoist` turn the three parts off.
-*(ADR 1142)*
+*(ADRs 1142, 1662)*
 
 ```ail rules=native.fwd.4
 struct Grid
