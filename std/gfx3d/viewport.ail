@@ -37,6 +37,8 @@ pub struct Viewport
     waiting bool
     started bool
     unlinked bool
+    ## Set once the host could not show a GPU surface.
+    copies bool
     ## Why the last frame could not be shown, or "".
     pub failed str
 
@@ -55,6 +57,7 @@ pub fn new(id str, w int, h int) Viewport
         waiting: false,
         started: false,
         unlinked: false,
+        copies: false,
         failed: "",
     )
 
@@ -70,6 +73,12 @@ pub fn Viewport.tick(mut self, ev app.Event) float?
         return 0.0
     if ev.kind != app.EventKind.Vsync or ev.id != self.id or not self.waiting
         return none
+    # The host could not open the GPU surface: copy the frames from now on.
+    if ev.text == "nosurface"
+        self.targets = []
+        self.copies = true
+        self.waiting = false
+        return 0.0
     # A redraw for another reason reports a frame already answered.
     if ev.text != self.shown
         return none
@@ -89,7 +98,7 @@ fn shares() bool
 pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
     if not self.started
         return
-    if self.targets.len() == 0 and self.surface == none and shares()
+    if self.targets.len() == 0 and self.surface == none and not self.copies and shares()
         for _ in 0..SURFACES
             made := renderer.shared(self.w, self.h) else break
             self.targets.push(made)

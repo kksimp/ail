@@ -19,6 +19,7 @@ struct World
     chosen int
     frames int
     seconds float
+    told bool
 
 fn hexagon() List[float]
     mut xz := List[float]()
@@ -54,7 +55,10 @@ impl app.App for World
             self.frames += 1
             self.seconds += dt
             if self.seconds >= 1.0
-                print("{self.renderer.backend()}: {self.frames} frames a second")
+                # On stderr, which is not buffered: the job kills the demo.
+                io.eprint("{self.renderer.backend()}: {self.frames} frames a second")
+                if self.view.failed != ""
+                    io.eprint(self.view.failed)
                 self.frames = 0
                 self.seconds = 0.0
             s := self.scene()
@@ -97,7 +101,11 @@ impl app.App for World
         "AIL 3D"
 
     fn lines(mut self) List[str]
-        self.view.lines()
+        out := self.view.lines()
+        if out.len() > 0 and not self.told
+            io.eprint("first line to the host: {out[0]}")
+            self.told = true
+        out
 
 fn main() ! app.AppError
     mut r := render.open()
@@ -113,5 +121,6 @@ fn main() ! app.AppError
         chosen: -1,
         frames: 0,
         seconds: 0.0,
+        told: false,
     )
     app.run(mut m)?

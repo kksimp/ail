@@ -19,6 +19,8 @@ if [ "${1:-linux}" = linux ]; then
         ./ail run tools/job3d/spirv.ail /tmp || fail=1
         run spirv-val --target-env vulkan1.1 /tmp/gfx3d_vs.spv
         run spirv-val --target-env vulkan1.1 /tmp/gfx3d_fs.spv
+        run spirv-val --target-env vulkan1.1 /tmp/gfx3d_ovs.spv
+        run spirv-val --target-env vulkan1.1 /tmp/gfx3d_ofs.spv
     else
         echo "no spirv-val (apt install spirv-tools)"
     fi
@@ -28,18 +30,28 @@ run ./ail check --no-tests tools/job3d/metal.ail
 if [ "${1:-linux}" = mac ]; then
     run ./ail run tools/job3d/metal.ail
     run tools/app-host/macos/run.sh
-    step "demo, 12 seconds each route (frame rates)"
+    step "demo, 12 seconds each route (frame rates and the window's pixels)"
     ./ail build tools/job3d/demo.ail -o /tmp/gfx3d_demo || fail=1
     for route in shared copy; do
         echo "route $route"
-        AIL_ROOT="$PWD" AIL_3D_PRESENT=$route /tmp/gfx3d_demo > /tmp/gfx3d_demo.out 2>&1 &
+        rm -f "/tmp/gfx3d_host_$route.log" "/tmp/gfx3d_demo_$route.png"
+        AIL_ROOT="$PWD" AIL_3D_PRESENT=$route AIL_3D_TRACE="/tmp/gfx3d_host_$route.log" \
+            /tmp/gfx3d_demo > /tmp/gfx3d_demo.out 2>&1 &
         pid=$!
         sleep 6
-        screencapture -x "/tmp/gfx3d_demo_$route.png" 2>/dev/null || echo "no screen capture"
+        win=$(swift tools/job3d/winid.swift AILAppHost 2>/dev/null)
+        if [ -n "$win" ] && screencapture -x -o -l"$win" "/tmp/gfx3d_demo_$route.png"; then
+            run ./ail run tools/job3d/shot.ail "/tmp/gfx3d_demo_$route.png"
+        else
+            echo "FAILED: cannot capture the window (route $route)"
+            fail=1
+        fi
         sleep 6
         kill "$pid" 2>/dev/null
         wait "$pid" 2>/dev/null
         cat /tmp/gfx3d_demo.out
+        cat "/tmp/gfx3d_host_$route.log" 2>/dev/null | head -12
+        grep -q "frames a second" /tmp/gfx3d_demo.out || { echo "FAILED: no frame rate (route $route)"; fail=1; }
     done
 fi
 [ "$fail" = 0 ] && echo "GFX3D OK" || echo "GFX3D FAILED"

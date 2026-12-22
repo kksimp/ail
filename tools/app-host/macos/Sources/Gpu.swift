@@ -11,6 +11,8 @@ import IOSurface
 final class GpuView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
+        // The layer is ours (set before wantsLayer), so AppKit never redraws over the surface.
+        layer = CALayer()
         wantsLayer = true
         layer?.contentsGravity = .resize
         layer?.isOpaque = true
@@ -45,15 +47,41 @@ enum GpuSurfaces {
         DispatchQueue.main.async { show(id, number) }
     }
 
+    /// Frames whose canvas is not on screen yet: SwiftUI makes the view some time
+    /// after the line that asked for it, and a frame must not be lost meanwhile.
+    private static var early: [String: UInt32] = [:]
+
+    /// `AIL_3D_TRACE=FILE`: what happened to each new surface, for tools/job3d/job.sh.
+    private static func trace(_ text: String) {
+        guard let path = ProcessInfo.processInfo.environment["AIL_3D_TRACE"] else { return }
+        if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
+        guard let f = FileHandle(forWritingAtPath: path) else { return }
+        f.seekToEndOfFile()
+        f.write((text + "\n").data(using: .utf8)!)
+        try? f.close()
+    }
+
     private static func show(_ id: String, _ number: UInt32) {
-        guard let canvas = CanvasView.registry[id] else { return }
         if surfaces[number] == nil {
             guard let ref = IOSurfaceLookup(number) else {
-                FileHandle.standardError.write("AIL App Host: cannot find the GPU surface\n".data(using: .utf8)!)
+                trace("surface \(number): not found")
+                // The program then copies its frames instead.
+                Outbox.shared.send("vsync", ["id": id, "dx": 0.0, "text": "nosurface"])
                 return
             }
             surfaces[number] = unsafeBitCast(ref, to: IOSurface.self)
+            trace("surface \(number): found")
         }
+        if !attach(id, number) {
+            trace("surface \(number): no canvas \(id) yet")
+            early[id] = number
+        }
+        start()
+    }
+
+    /// Puts surface `number` under the ops of canvas `id`, when that is on screen.
+    private static func attach(_ id: String, _ number: UInt32) -> Bool {
+        guard let canvas = CanvasView.registry[id], canvas.window != nil else { return false }
         if canvas.gpu == nil {
             let surface = GpuView(frame: canvas.bounds)
             let ops = OpsView(frame: canvas.bounds)
@@ -64,13 +92,16 @@ enum GpuSurfaces {
             canvas.addSubview(ops)
             canvas.gpu = (surface, ops)
             canvas.window?.makeFirstResponder(canvas)
+            canvas.needsDisplay = true
+            trace("canvas \(id): \(Int(canvas.bounds.width))x\(Int(canvas.bounds.height))")
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         canvas.gpu?.surface.layer?.contents = surfaces[number]
         CATransaction.commit()
+        early[id] = nil
         waiting[id] = number
-        start()
+        return true
     }
 
     private static func start() {
@@ -85,6 +116,7 @@ enum GpuSurfaces {
     }
 
     private static func refresh() {
+        for (id, number) in early { _ = attach(id, number) }
         let now = Date()
         for (id, number) in waiting {
             let dt = now.timeIntervalSince(last[id] ?? now)
