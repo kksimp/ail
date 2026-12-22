@@ -61,6 +61,11 @@ fn place_type(t Ty) Ty
         Ref(x) => x
         _ => t
 
+## Whether `v` is the address of a list's elements.
+fn place_data(f Func, defs List[Def], v int) bool
+    i := inst_of(f, defs, v) else return false
+    i.op == "data"
+
 ## Whether the lists (or header addresses) `x` and `z` may be one list.
 fn place_shares(f Func, defs List[Def], x int, z int) bool
     if x == z
@@ -94,6 +99,63 @@ fn place_loose(f Func, defs List[Def], p ListPlace, v int) bool
     if i := inst_of(f, defs, v)
         return i.op != "get" and i.op != "call"
     true
+
+## What `place_apart` reads of a whole function, made at the first pair that needs it.
+struct PlaceView
+    ## Empty until it is made.
+    views List[AliasView]
+    ## The lists stored into a slot of an object, and in `into` the object's root.
+    stored List[int]
+    into List[int]
+
+fn place_look(f Func, defs List[Def], mut seen PlaceView)
+    if seen.views.len() > 0
+        return
+    seen.views.push(alias_view(f))
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "store"
+                for k in 1..i.argc()
+                    if alias_is_list(f.vals[i.arg(k)])
+                        seen.stored.push(alias_list_root(f, defs, i.arg(k)))
+                        seen.into.push(place_of(f, defs, i.arg(0)).root)
+
+## Whether `x` and `z` are two lists although their places don't show it, because one of them was made here:
+## - the lists a tuple gave (`l, r := both()`) are not the list a comprehension after them builds (`alias_apart_in`);
+## - the list loaded from an object's slot is the variable `o.f`. It goes by the name of a list made here only where that
+##   list was stored into the slot, so a list never stored into such an object is another one (own.excl.4).
+fn place_apart(f Func, defs List[Def], mut seen PlaceView, x int, z int) bool
+    if not (alias_is_list(f.vals[x]) and alias_is_list(f.vals[z])) or f.name.starts_with("rt.")
+        return false
+    lx := alias_list_root(f, defs, x)
+    lz := alias_list_root(f, defs, z)
+    fx := alias_fresh(f, defs, lx)
+    if fx == alias_fresh(f, defs, lz)
+        return false
+    place_look(f, defs, mut seen)
+    if alias_apart_in(f, defs, seen.views[0], x, z)
+        return true
+    p := place_of(f, defs, if fx then z else x)
+    if not p.loaded
+        return false
+    made := if fx then lx else lz
+    for k in 0..seen.stored.len()
+        o := seen.into[k]
+        if seen.stored[k] == made and not place_other(f, defs, o, p.root)
+            return false
+    true
+
+## Whether `o` and `root` are two objects: two values that each stand for an object of their own (`place_own`).
+fn place_other(f Func, defs List[Def], o int, root int) bool
+    o != root and place_own(f, defs, o) and place_own(f, defs, root)
+
+## Whether `v` is a whole object that no other such value is: a parameter (the place for a struct result is one), a
+## call's result or a local. An object read out of another one, or through a `ref`, may be any.
+fn place_own(f Func, defs List[Def], v int) bool
+    if place_ref(f.vals[v])
+        return false
+    i := inst_of(f, defs, v) else return alias_param(f, v)
+    i.op == "salloc" or i.op == "call"
 
 ## Mark in `marks` the lists read from an object that the loop `lp` may change through another value than theirs
 ## (native.bce.6): a store to the header or a push. With `elems`, setting an element counts too. With `own_pushes` false,
@@ -138,11 +200,14 @@ fn mark_places(
                         loose = loose or not i.name.starts_with("rt.") and holds_lists(f.vals[a])
                         continue
                     q := place_of(f, defs, a)
-                    if q.inside or q.refy or fw_object(f.vals[q.root])
+                    # A plain number is no address: only one that starts at an object or that can't be followed counts.
+                    t := f.vals[q.root]
+                    if q.off < 0 or fw_object(t) or place_ref(t) or place_data(f, defs, q.root)
                         whole.push(q)
                         loose = loose or not i.name.starts_with("rt.")
     if written.len() + pushed.len() + whole.len() == 0 and not loose
         return
+    mut seen := PlaceView(views: [], stored: [], into: [])
     for x in 0..f.vals.len()
         if marks[x] or not alias_is_list(f.vals[x])
             continue
@@ -151,9 +216,15 @@ fn mark_places(
             continue
         mut hit := loose and p.refy
         for z in written
-            hit = hit or place_shares(f, defs, x, z)
+            hit = hit or place_shares(f, defs, x, z) and not place_apart(f, defs, mut seen, x, z)
         for z in pushed
-            hit = hit or (own_pushes or z != x) and place_shares(f, defs, x, z)
+            hit = hit or (own_pushes or z != x) and place_shares(f, defs, x, z) and not place_apart(
+                f,
+                defs,
+                mut seen,
+                x,
+                z,
+            )
         for q in whole
             hit = hit or q.root == p.root or q.refy and p.refy
         if hit

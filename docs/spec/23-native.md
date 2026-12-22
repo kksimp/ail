@@ -418,7 +418,8 @@ offset is the same list on every pass, whatever the loop does to its elements.
 The field load moves in front of the loop (native.fwd.4), and native.bce.11
 then reads the list's length and element pointer once, as for a list
 parameter; it moves before the counted-loop guards too, so the field's list
-loses its checks as a parameter would (native.bce.1, native.bce.19). A binary
+loses its checks as a parameter would (native.bce.1, native.bce.19). A push to
+a list the function made, as a comprehension does, does not stop the move. A binary
 read (`type.bytes.15`) writes nothing and does not stop the move. A value is
 independent of every other (ADR 0060 to 0063): only a store to a field of that offset, or a call that pushes to the list, can change
 which list the field holds or how long it is, and either rules the loop out.
@@ -545,7 +546,11 @@ where the guard tests `0 <= a` and that the loop's bound is at most
 `xs.len() - a` (one less for the falling `j` of a two-pointer loop). The guard
 covers every pass the bound allows, so a loop that would leave early runs with
 its checks when the list is shorter than that, and traps where it did.
-*(ADR 1062)*
+The fixed `a` may also be a sum, difference or product that the loop computes from
+fixed values and constants, as in `xs[2 * n + i]`: the guard computes it, after
+testing that its operands are within +-2^30, so that it can't overflow there.
+Otherwise the loop runs as written, and an overflow traps on the pass it did.
+`AIL_OPT_OFF=ivoffset` turns this part off. *(ADR 1062, ADR 1684)*
 
 ```ail rules=native.bce.16
 fn count_after(xs List[int], k int) int
@@ -821,7 +826,11 @@ made in the function, or both are parameters (own.excl.1, own.excl.4). A list
 the function made is also different from any list value taken in the same
 block before it was made, or after it with nothing in between, that value's own
 instruction included, using it except for its length, capacity, elements
-address or a bounds check: nothing could hold it, so no load or call gives it. A
+address or a bounds check: nothing could hold it, so no load or call gives it.
+For the vector loops (native.vec.4) it is also different from any list value
+taken before it was made, on every path, and from every other list value when
+the function never puts it in a list, a field, a call or a variable that a
+branch or a loop joins. A
 write to an element of one list then leaves what is known about the other
 list's elements (native.fwd.3). A loop's first block starts with what was
 known before the loop, less what any part of the loop may write, so a value
@@ -829,12 +838,14 @@ read before a loop serves the loop's reads of the same memory. A read of a
 struct or tuple field, or of a list's length or elements address, whose value
 is an object on every path (a parameter, a call's result, a field or element)
 and whose memory nothing in the loop may write (no call, no raw store, no
-write to that field) may run once before the loop. Such a read can't trap.
+write to that field) may run once before the loop. Such a read can't trap. A
+push to a list the function made is not such a call for the read of a field:
+that list is an object of its own.
 `exp`, `tanh` and `ln` of a float and `max` and `min` of two are not calls
 here, nor in native.bce.1 and native.bce.20: they are functions of their
 numbers, write nothing and never trap (`AIL_OPT_OFF=quietcall` counts them).
-`AIL_OPT_OFF=fwdalias`, `fwdloop` and `fwdhoist` turn the three parts off.
-*(ADRs 1142, 1662)*
+`AIL_OPT_OFF=fwdalias`, `fwdloop` and `fwdhoist` turn the three parts off, and
+`aliasview` what only the vector loops use. *(ADRs 1142, 1662)*
 
 ```ail rules=native.fwd.4
 struct Grid
@@ -1191,6 +1202,44 @@ fn main()
     print([a[i] * 0.5 - b[i] for i in 0..a.len()])
 ```
 
+Lists made in the function are known apart whatever made them, also after a
+helper is inlined, and so is a list read out of a field before the loop's own
+list is made:
+
+```ail tool=perf,--explain,rows,FILE expect=elements rules=native.vec.4,native.fwd.4
+struct Bank
+    ae List[float]
+    bi List[float]
+
+fn rows(xs List[float], f Bank, c int) List[float]
+    ae := f.ae
+    bi := f.bi
+    mut z := List[float]()
+    for m in 0..4
+        z.extend([xs[m + ch] * ae[ch] + bi[ch] for ch in 0..c])
+    z
+
+fn main()
+    xs := [0.5 for _i in 0..20]
+    print(rows(xs, Bank(ae: xs, bi: xs), 9).len())
+```
+
+```ail tool=perf,--explain,sweep,FILE expect=elements rules=native.vec.4,native.fwd.4
+fn sweep(n int, k List[float]) float
+    mut s := [1.0 for _i in 0..n * k.len()]
+    mut u := [0.0 for _i in 0..n]
+    for i in 0..k.len()
+        b := i * n
+        for j in 0..u.len()
+            e := s[b + j] * k[i]
+            s[b + j] = e
+            u[j] = u[j] + e
+    u[0]
+
+fn main()
+    print(sweep(9, [0.5, 2.0]))
+```
+
 **native.vec.5** — A loop that native.vec.4 takes may run four iterations at
 a time while four remain, then two at a time, then one: on x86-64 with one
 256-bit register a value (AVX, in the baseline, plat.isa.1), on ARM64 with two
@@ -1280,6 +1329,28 @@ fn main()
     print(out)
 ```
 
+The offset may be computed in the index itself (native.bce.16):
+
+```ail tool=perf,--explain,taps,FILE expect=elements rules=native.vec.8,native.bce.16
+fn taps(mut y List[float], w List[float])
+    n := y.len()
+    for c in 0..n
+        y[c] = w[c] + w[2 * n + c]
+
+fn main()
+    mut y := [0.0 for _ in 0..5]
+    taps(mut y, [x.to_float() for x in 0..15])
+    print(y)
+```
+
+```ail tool=perf,--explain,conv2,FILE expect=elements rules=native.vec.8,native.bce.16
+fn conv2(a List[float], b List[float], wt List[float], w int) List[float]
+    [a[i] * wt[2 * w + i] + b[i] * wt[3 * w + i] for i in 0..w]
+
+fn main()
+    print(conv2([1.0, 2.0, 3.0], [0.5, 0.5, 0.5], [x.to_float() for x in 0..12], 3))
+```
+
 **native.vec.9** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `i` of two
 `bytes` as `u8` or `i8` (`u8` times `i8`, `i8` times `i8`, or `u8` times `u8`), multiplies the two and adds the product
 to a carried `int` sum, or that adds one `u8` read to the sum, may be replaced by one call of a kernel (the one behind
@@ -1339,6 +1410,28 @@ fn main()
     relu(mut y, x)
     print(y)
     print([x[i].max(0.0).sqrt() for i in 0..9])
+```
+
+A comprehension that calls them more than once, or that reads a list through a
+field (native.bce.20), runs on lanes as the index loop does:
+
+```ail tool=perf,--explain,relu_sq,FILE expect=elements rules=native.vec.12
+fn relu_sq(y List[float], n int) List[float]
+    [y[i].max(0.0) * y[i].max(0.0) for i in 0..n]
+
+fn main()
+    print(relu_sq([1.5, -2.0, 0.5, 3.0, -1.0], 5))
+```
+
+```ail tool=perf,--explain,with_field,FILE expect=elements rules=native.vec.4,native.bce.20
+struct Layer
+    w List[float]
+
+fn with_field(l Layer, a List[float]) List[float]
+    [a[i] * l.w[i] for i in 0..a.len()]
+
+fn main()
+    print(with_field(Layer(w: [1.0, 2.0, 3.0, 4.0, 5.0]), [1.5, -2.0, 0.5, 3.0, -1.0]))
 ```
 
 **native.vec.13** — The loops of native.vec.6 may also be loops over `i32` elements (type.num.15) whose body

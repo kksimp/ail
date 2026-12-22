@@ -4,6 +4,10 @@
 ## store to a list header, and no store to a field at the same offset (native.fwd.2). Such a load runs once, at the
 ## end of the preheader, and forward.ail then finds it known in the loop.
 ##
+## A push to a list this function made writes only that list: its header is an object of its own, never a field of a
+## struct. So the loop of a comprehension (`[a[i] * l.w[i] for i in ...]`, kksimp/ail#2733) keeps its field loads
+## movable. The `len`, `cap` and `data` of a list stay in a loop that pushes; bce.ail reads those in its guard.
+##
 ## The load now also runs when the loop body would not have, so its operand must be an object whatever path is taken:
 ## a parameter, the result of a call to a function of the program or of a runtime function that makes an object, or a
 ## value read out of a field or an element. A value unwrapped from an optional (a copy, or a block parameter) may be
@@ -27,13 +31,16 @@ pub fn hoist_loads(f Func) Func
         # Moving copies shifts the places of the instructions after them, so `defs` is taken again.
         if licm_copies(mut g, defs, lp)
             defs = defs_of(g)
-        licm_loop(mut g, defs, lp)
+        if licm_loop(mut g, defs, lp)
+            defs = defs_of(g)
     g
 
 ## A `copy` in the loop of a value defined before it (or of such a copy) moves to the preheader: it only renames the
 ## value, so the reads through it see a value fixed for the loop (a list read through a `ref` cell's field,
 ## kksimp/ail#2592). So does the address of a list or struct kept in place in an object (mem.layout.7), a constant
 ## added to such a copy: the second list field of a `ref` cell is then as fixed as the first (kksimp/ail#2882).
+## The address of a struct or tuple taken as a number is such a name too, whoever holds the object: `l.w[i]` with `l` a
+## parameter reads the list through it (kksimp/ail#2733).
 fn licm_copies(mut g Func, defs List[Def], lp LoopInfo) bool
     # A value defined more than once (a variable a later pass made) stays where it is.
     mut ndef := [0 for _ in 0..g.vals.len()]
@@ -79,7 +86,7 @@ fn licm_copies(mut g Func, defs List[Def], lp LoopInfo) bool
                 and ndef[i.dst] == 1
                 and ndef[i.arg(0)] <= 1
                 and licm_name_only(g.vals[i.dst])
-                and licm_name_only(g.vals[i.arg(0)])
+                and (licm_name_only(g.vals[i.arg(0)]) or g.vals[i.dst] == Ty.Int and licm_record(g.vals[i.arg(0)]))
                 and (out.contains(i.arg(0)) or (defs[i.arg(0)].block >= 0 and not lp.member[defs[i.arg(0)].block]))
                 lifted.push(i)
                 out.add(i.dst)
@@ -97,31 +104,40 @@ fn licm_name_only(t Ty) bool
 fn licm_holder(t Ty) bool
     t.is_ref() and not alias_is_list(t) or licm_record(t)
 
-fn licm_loop(mut g Func, defs List[Def], lp LoopInfo)
+## Whether the push `i` is to a list this function made (see the top of the file).
+fn licm_own_push(g Func, defs List[Def], i Inst) bool
+    alias_fresh(g, defs, alias_root(g, defs, i.arg(0))) and not opt_off("fwdpush")
+
+## Move the loads of `lp`; whether any moved.
+fn licm_loop(mut g Func, defs List[Def], lp LoopInfo) bool
     # What the loop writes: everything (`wipes`), or fields at these offsets.
     mut stored := Set[int]()
+    mut pushes := false
     for b in lp.blocks
         for i in g.blocks[b].insts
             if i.op == "store"
                 if not fw_object(g.vals[i.arg(0)])
-                    return
+                    return false
                 stored.add(i.imm)
             elif i.op == "call" and quiet_call(i.name)
                 continue
+            elif is_push(i) and licm_own_push(g, defs, i)
+                pushes = true
             elif i.op == "call" or i.op == "icall" or i.op == "utrap" or i.op == "trap"
-                return
+                return false
             elif i.op == "prim" and not pure_prim(i.name) and not read_prim(i.name)
-                return
+                return false
     mut lifted := List[Inst]()
     for b in lp.blocks
         mut keep := List[Inst]()
         for i in g.blocks[b].insts
-            if licm_movable(g, defs, lp, i, stored)
+            if (i.op == "load" or not pushes) and licm_movable(g, defs, lp, i, stored)
                 lifted.push(i)
             else
                 keep.push(i)
         g.blocks[b].insts = keep
     g.blocks[lp.pre].insts.extend(lifted)
+    lifted.len() > 0
 
 fn licm_movable(g Func, defs List[Def], lp LoopInfo, i Inst, stored Set[int]) bool
     if i.dst < 0 or i.argc() != 1

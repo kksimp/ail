@@ -34,8 +34,9 @@
 ## two `snake`s 9.9 -> 2.8).
 VMAP_LIMIT := 160
 
-## Pair every loop of `g` that has the shape, each once.
-pub fn vec_maps(mut g Func)
+## Pair every loop of `g` that has the shape, each once. With `want` (`ail perf --explain`) each innermost loop gets a
+## note of what came of it (`vw_note`).
+pub fn vec_maps(mut g Func, want bool, mut notes List[RkNote])
     if opt_off("vmap") or g.name.starts_with("rt.")
         return
     loops := find_loops(g)
@@ -45,16 +46,20 @@ pub fn vec_maps(mut g Func)
     # The loops found are disjoint innermost loops; each change adds blocks and values and retargets one
     # preheader's jump, so what was found for the others still holds.
     for lp in loops
-        vmap_loop(mut g, defs, loops, lp)
+        at := g.blocks.len()
+        why := vmap_loop(mut g, defs, loops, lp)
+        if want and why != VW_OUTER
+            notes.push(vw_note(lp.header, at, why))
 
-fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
+## Pair the loop `lp`: "" when it was, else why not (vecwhy.ail, ADR 1685).
+fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) str
     if lp.blocks.len() < 2 or not is_innermost(loops, lp)
-        return false
+        return VW_OUTER
     # A body of more than one block: the `i32` loops of native.vec.13 (vecnarrow.ail), in 32-bit lanes (`esz` 4,
     # the element size in bytes).
     narrow := lp.blocks.len() > 2
     if narrow and opt_off("vnarrow")
-        return false
+        return VW_OFF
     mut esz := if narrow then 4 else 8
     # A one-block body over `List[f32]` elements (four bytes each, ADR 1592): the lanes are doubles, loaded widened
     # from singles and stored narrowed (`vldx`/`vstx` `imm` 2, native.vec.14), four or two elements a pass.
@@ -72,26 +77,28 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
     mut cc := counted(g, defs, lp)
     if narrow
         cc = counted_multi(g, defs, lp)
-    c := cc else return false
+    c := cc else return VW_COUNT
     if c.step >= 0 or c.q >= 0 or lp.pre < 0 or g.blocks[lp.pre].term.kind != "jump"
-        return false
+        return VW_COUNT
     h := lp.header
     hb := g.blocks[h]
     mut bb := g.blocks[c.body]
     mut tested := List[int]()
     if narrow
-        ch := vnarrow_chain(g, defs, lp, c.body) else return false
+        ch := vnarrow_chain(g, defs, lp, c.body) else return vw_blocks(g, lp)
         bb = ch.body
         tested = ch.tested
     if bb.params.len() > 0 or bb.term.kind != "jump" or bb.term.targets[0] != h
-        return false
+        return VW_BRANCH
     if hb.insts.len() != 1 or hb.insts[0].dst != hb.term.cond
-        return false
-    if bb.insts.len() > VMAP_LIMIT or defs[c.bound].block < 0 or lp.member[defs[c.bound].block]
-        return false
+        return VW_COUNT
+    if bb.insts.len() > VMAP_LIMIT
+        return vw_long(bb.insts.len())
+    if defs[c.bound].block < 0 or lp.member[defs[c.bound].block]
+        return VW_COUNT
     back := bb.term.args[0]
     if back.len() != hb.params.len()
-        return false
+        return VW_COUNT
     # Where each value of the body is defined, and how often the body and its jump read it.
     mut here := Map[int, int]()
     for at in 0..bb.insts.len()
@@ -112,23 +119,23 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
         if nxt == p
             steps.push(0)
             continue
-        at := here.get(nxt) else return false
+        at := here.get(nxt) else return vw_carried(g, p)
         ad := bb.insts[at]
         if ad.op != "add" or ad.arg(0) != p or (uses.get(nxt) else 0) != 1
-            return false
+            return vw_carried(g, p)
         if const_of(g, defs, ad.arg(1)) != 1 or g.vals[p] != Ty.Int
-            return false
+            return VW_STEP
         # The loop's own counter can't overflow (it stays below the bound); another counter is only taken
         # when its step has no check.
         if ad.site >= 0 and p != c.p
-            return false
+            return VW_STEP
         steps.push(1)
     mut counters := Set[int]()
     for j in 0..hb.params.len()
         if steps[j] == 1
             counters.add(hb.params[j])
     if not counters.contains(c.p)
-        return false
+        return VW_COUNT
     # Every instruction of the body: one the vector loops can do in lanes. `lane` holds the values that
     # become a vector: loads, arithmetic and copies of them. The first load says whether the lanes are
     # `float`s or `int`s (native.vec.6); a body has one kind.
@@ -141,50 +148,50 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
         if i.op == "ldx" or i.op == "stx"
             wide := single and i.imm == 8
             if (i.imm != esz and not wide) or ((narrow or single) and i.elem_off() != 0)
-                return false
+                return VW_SIZE
             if wide
                 mixed = true
             if narrow and i.op == "stx" and g.vals[i.arg(2)] != Ty.Sized("i32")
-                return false
+                return VW_SIZE
             if not counters.contains(i.arg(1)) and not offs.contains(i.arg(1))
-                return false
+                return VW_INDEX
             base := i.arg(0)
             if defs[base].block < 0 or lp.member[defs[base].block] or alias_list(g, defs, base) < 0
-                return false
+                return VW_BASE
             if i.op == "ldx"
                 if i.dst < 0
-                    return false
+                    return VW_SIZE
                 mut et := g.vals[i.dst]
                 if single
                     # An `f32` element is a `float` lane; a `float` element of a `List[float]` is one as it is.
                     if et != Ty.F32 and not (i.imm == 8 and et == Ty.Float)
-                        return false
+                        return VW_SIZE
                     et = Ty.Float
                 elif narrow
                     # An `i32` element is an `int` lane of 32 bits.
                     if et != Ty.Sized("i32")
-                        return false
+                        return VW_SIZE
                     et = Ty.Int
                 elif et != Ty.Float and et != Ty.Int
-                    return false
+                    return VW_SIZE
                 if kind != Ty.Unit and kind != et
-                    return false
+                    return VW_KIND
                 kind = et
                 lane.add(i.dst)
             else
                 if not lane.contains(i.arg(2))
-                    return false
+                    return vw_plain(g, i)
                 stores += 1
             access.push(i)
         elif slp_arith(i.op) or i.op == "fma"
             if g.vals[i.dst] != Ty.Float or kind != Ty.Float
-                return false
+                return VW_KIND
             lane.add(i.dst)
         elif i.op == "copy"
             if not lane.contains(i.arg(0))
-                return false
+                return vw_plain(g, i)
             if narrow and g.vals[i.dst] != Ty.Int and g.vals[i.dst] != Ty.Sized("i32")
-                return false
+                return VW_KIND
             lane.add(i.dst)
         elif i.op == "add" and vmap_counter_add(steps, hb.params, back, i)
             continue
@@ -193,73 +200,80 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
             offs[i.dst] = o
         elif vmap_int_op(i.op)
             if kind != Ty.Int or g.vals[i.dst] != Ty.Int or i.argc() != 2
-                return false
+                return VW_KIND
             if not lane.contains(i.arg(0)) and not lane.contains(i.arg(1))
-                return false
+                return vw_plain(g, i)
             # The other operand: a lane, a value from before the loop or a constant, never a counter.
             for u in i.operands()
                 if lane.contains(u)
                     continue
                 if counters.contains(u)
-                    return false
+                    return VW_COUNTER
                 if at := here.get(u)
                     if bb.insts[at].op != "const"
-                        return false
+                        return VW_SCALAR
                     # A constant of a 32-bit lane is in `i32` range.
                     if narrow and not vnarrow_fits(bb.insts[at].imm)
-                        return false
+                        return VW_SIZE
                 elif narrow
-                    return false
+                    return VW_SIZE
             # An operation with an overflow mask after a store: the pass could not be left with nothing written.
             # In 32-bit lanes every `add` and `sub` has one.
             masked := i.site >= 0 or (narrow and (i.op == "add" or i.op == "sub"))
             if masked and (stores > 0 or (i.op != "add" and i.op != "sub"))
-                return false
+                return VW_ORDER
             lane.add(i.dst)
         elif i.op == "prim" and i.name == "f32_round" and i.dst >= 0 and i.argc() == 1
             # Each lane rounded to `f32` and widened back (`vround` `imm` 2, native.vec.14): an `f32` operation's
             # rounding.
             if kind != Ty.Float or not lane.contains(i.arg(0))
-                return false
+                return vw_plain(g, i)
             lane.add(i.dst)
         elif i.op == "sqrt" and g.vals[i.dst] == Ty.Float and not opt_off("vminmax")
             # The correctly rounded square root, in lanes (`vsqrt`, native.vec.12).
             if kind != Ty.Float or not lane.contains(i.arg(0))
-                return false
+                return vw_plain(g, i)
             lane.add(i.dst)
         elif (i.op == "fneg" or i.op == "abs") and g.vals[i.dst] == Ty.Float
             # The sign bit flipped or cleared, in lanes (native.vec.7).
             if kind != Ty.Float or not lane.contains(i.arg(0))
-                return false
+                return vw_plain(g, i)
             lane.add(i.dst)
         elif i.op == "call" and vmap_math(i.name) and not opt_off("vexp")
             # `exp` in lanes (native.vec.7), `tanh` and `ln` (native.vec.11; `erf` stays scalar): the lanes they can't
             # do leave the pass like an overflow does, so they come before the first store.
             if kind != Ty.Float or i.argc() != 1 or not lane.contains(i.arg(0)) or stores > 0
-                return false
+                return VW_MATH
             lane.add(i.dst)
         elif i.op == "call" and vmap_minmax(i.name) and not opt_off("vminmax")
             # `a.max(b)` and `a.min(b)` of `float` (native.vec.12): compares and a select, no lane left out.
             if kind != Ty.Float
                 or i.argc() != 2
                 or (not lane.contains(i.arg(0)) and not lane.contains(i.arg(1)))
-                return false
+                return vw_plain(g, i)
             lane.add(i.dst)
         elif i.op != "const" and i.op != "fconst"
-            return false
+            return vw_op(g, i)
     if stores == 0
-        return false
+        return VW_STORES
     # Each dropped range test reads a lane, which a pass with no overflow keeps in range.
     for x in tested
         if not lane.contains(x)
-            return false
+            return VW_BRANCH
     # Accesses at two different counters need lists that are apart.
+    mut doubt := List[List[int]]()
     for x in access
         if x.op != "stx"
             continue
         for y in access
             if not vmap_same_index(offs, x, y) and not alias_apart(g, defs, x.arg(0), y.arg(0))
-                return false
+                doubt.push([x.arg(0), y.arg(0)])
+    # The rest take a look at the whole function.
+    if doubt.len() > 0
+        view := alias_view(g)
+        for pair in doubt
+            if not alias_apart_in(g, defs, view, pair[0], pair[1])
+                return vw_same(g, defs, pair[0], pair[1])
     # Singles in single-precision lanes (native.vec.14) when every `float` operation is an `f32` one; over
     # `List[float]` too when every load is rounded to `f32` at once and every store is of an `f32` (`vmap_wide_ps`):
     # the loads narrow eight doubles to singles and the stores widen them back (`vldx`/`vstx` `imm` 4).
@@ -269,9 +283,9 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
     if not ps
         for i in bb.insts
             if i.op == "call" and i.name == "rt.f32_exp"
-                return false
+                return VW_EXP32
     vmap_build(mut g, lp, c, bb, esz, single, ps, steps, offs)
-    true
+    ""
 
 ## Whether the lanes of a loop over `List[f32]` can stay singles (`imm` 3, native.vec.14): every `fadd`, `fsub`,
 ## `fmul` and `fdiv` is read only by its `f32_round`, and each operand is a lane (a single, or such a rounding)

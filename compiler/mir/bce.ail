@@ -15,6 +15,7 @@
 ## The busy tests of `ref` cells read in a loop with no call (own.ref.7, `AIL_OPT_OFF=refbce`).
 ## native.bce.16: loops that also leave from blocks other than the header,
 ## and `xs[a + i]` with `a` fixed (`AIL_OPT_OFF=mexit` keeps the first out).
+## ADR 1684: an `a` the loop itself computes from fixed values, `xs[2 * n + i]` (indexoffset.ail).
 ##
 ## What may change a list's length or elements inside the loop is a call
 ## that gets the list (or one that holds it: a list of lists, or a struct
@@ -43,6 +44,10 @@ struct Hoist
     y int
     c int
     fresh int
+    ## `get`, or the `add`, `sub` or `mul` of `y` and `c` in an index (indexoffset.ail), which lies in `lo..hi`.
+    op str
+    lo int
+    hi int
 
 pub struct Versioned
     pub f Func
@@ -1020,6 +1025,9 @@ fn version(
     # Loads of an unchanging element, which the guard does once.
     mut hoists := List[Hoist]()
     mut hidx := Map[int, int]()
+    mut loads := 0
+    mut relax := Set[str]()
+    parts := index_parts(f, defs, lp)
     mut grew := true
     while grew
         grew = false
@@ -1027,6 +1035,14 @@ fn version(
             if b == lp.header
                 continue
             for i in f.blocks[b].insts
+                if parts.contains(i.dst) and not hidx.contains(i.dst)
+                    if h := index_hoist(f, defs, inl, hoists, hidx, i)
+                        hoists.push(h)
+                        hidx[i.dst] = hoists.len() - 1
+                        # The copy has no such operation, so its overflow check needs no test of its own.
+                        relax.add(k_of(b, defs[i.dst].at))
+                        grew = true
+                    continue
                 if i.op != "get" or hidx.contains(i.dst) or not is_list(f.vals[i.arg(0)])
                     continue
                 y := i.arg(0)
@@ -1034,7 +1050,8 @@ fn version(
                 if not (fixed(defs, inl, hidx, y) and fixed(defs, inl, hidx, ci))
                     continue
                 if clean(f, defs, y, et)
-                    hoists.push(Hoist(dst: i.dst, y: y, c: ci, fresh: -1))
+                    hoists.push(Hoist(dst: i.dst, y: y, c: ci, fresh: -1, op: "get", lo: 0, hi: 0))
+                    loads += 1
                     hidx[i.dst] = hoists.len() - 1
                     grew = true
     # Checked arithmetic that can't overflow if the fixed operands are small.
@@ -1049,7 +1066,6 @@ fn version(
     mut reach := Map[int, int]()
     # The accesses that can lose their checks, and what that takes.
     mut needs := List[Need]()
-    mut relax := Set[str]()
     # The fixed list each access in the copy goes through.
     mut via := Map[str, int]()
     # The `bounds` of elements kept in place: the copy drops those the guard covers.
@@ -1317,7 +1333,7 @@ fn version(
     # (native.bce.10).
     mut kept := List[Need]()
     for nd in needs
-        if (nd.kind == "inv" or nd.kind == "invoff") and not hidx.contains(nd.arg)
+        if (nd.kind == "inv" or nd.kind == "invoff") and not hoisted_load(hoists, hidx, nd.arg)
             r := iv_from(f, defs, loops, nd.arg, defs[nd.arg].block, 0)
             if r.ok and r.lo >= 0 and r.hi + nd.off <= MAX_REACH
                 if not reach.contains(nd.x) or reach[nd.x] < r.hi + nd.off
@@ -1329,7 +1345,7 @@ fn version(
         needs.push(Need(kind: "const", x: x, arg: reach[x], off: 0, mul: 0))
     # Worth the guard on the operands: two checks, or one in a loop that is
     # versioned anyway.
-    versioned := needs.len() > 0 or hoists.len() > 0 or roomy.len() > 0 or idle.len() > 0
+    versioned := needs.len() > 0 or loads > 0 or roomy.len() > 0 or idle.len() > 0
     # Sites the needs above already make safe don't need the operand tests.
     mut more_sites := 0
     for key in pr.sites
@@ -1411,6 +1427,10 @@ fn version(
         gd.check(gd.emit("ge", [c.step, gd.konst(1)], Ty.Bool))
         gd.within(c.step)
     for h in 0..hoists.len()
+        if hoists[h].op != "get"
+            part := gd.index_part(f, defs, loops, hoists, hidx, hoists[h])
+            hoists[h].fresh = part
+            continue
         y := fresh_of(hoists, hidx, hoists[h].y)
         ci := fresh_of(hoists, hidx, hoists[h].c)
         gd.in_bounds(y, ci, cst(f, defs, hoists[h].c))
