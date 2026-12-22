@@ -69,6 +69,30 @@ fn main() ! render.RenderError
     glass(mut r, cube, small, light, front)?
     wires()
     shade(mut r)?
+    skin(mut r)?
+
+## A box wrapped in a picture, red on the left and blue on the right, tinted by
+## the instance's color (std.gfx3d.17).
+fn skin(mut r render.Renderer) ! render.RenderError
+    mut pixels := List[u8]()
+    for y in 0..4
+        for x in 0..4
+            pixels.extend(if x < 2 then [200.to_u8(), 0.to_u8()] else [0.to_u8(), 0.to_u8()])
+            pixels.extend(if x < 2 then [0.to_u8(), 255.to_u8()] else [200.to_u8(), 255.to_u8()])
+    picture := image.image(4, 4, bytes.from_list(pixels)) else err
+        return render.RenderError(why: err.why)
+    made := gfx3d.texture(picture)
+    print("{made.levels.len()} {made.levels[2].pixel(0, 0).to_hex()} {gfx3d.TEXTURE_SIZE}")
+    cube := r.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    paint := r.add_texture(picture)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), origin, 60.0, 1.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.25, diffuse: 0.75)
+    for tint in [0xffffff, 0x808080]
+        item := gfx3d.Instance(mesh: cube, at: origin, color: tint, texture: paint)
+        scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
+        img := r.render(scene, 64, 64)?
+        print("{at_pixel(img, 20, 32)} {at_pixel(img, 44, 32)}")
 
 ## The floor under a floating box is lit by the ambient light alone when the
 ## light casts shadows (std.gfx3d.14).

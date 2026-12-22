@@ -56,6 +56,8 @@ if [ "${1:-linux}" = linux ]; then
         ./ail run tools/job3d/spirv.ail /tmp || fail=1
         run spirv-val --target-env vulkan1.1 /tmp/gfx3d_vs.spv
         run spirv-val --target-env vulkan1.1 /tmp/gfx3d_fs.spv
+        run spirv-val --target-env vulkan1.1 /tmp/gfx3d_svs.spv
+        run spirv-val --target-env vulkan1.1 /tmp/gfx3d_sfs.spv
         run spirv-val --target-env vulkan1.1 /tmp/gfx3d_ovs.spv
         run spirv-val --target-env vulkan1.1 /tmp/gfx3d_ofs.spv
     else

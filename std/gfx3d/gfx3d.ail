@@ -7,6 +7,8 @@
 ## Coordinates are right-handed with y up. Clip space has depth 0 (near) to 1
 ## (far), as Metal and Vulkan do. Matrices are column-major.
 
+use std.image
+
 ## A point or direction in 3D.
 pub struct Vec3
     pub x float
@@ -133,11 +135,14 @@ pub fn default_light() Light
     Light(dir: v3(-0.4, -0.8, -0.45).unit(), ambient: 0.35, diffuse: 0.65)
 
 ## A triangle mesh (std.gfx3d.1): `positions` and `normals` hold x, y, z per
-## vertex, `indices` three vertex numbers per triangle.
+## vertex, `indices` three vertex numbers per triangle. `uvs` holds u, v per
+## vertex, where a texture's picture lies on the mesh: 0, 0 is the picture's top
+## left and 1, 1 its bottom right (std.gfx3d.17).
 pub struct Mesh
     pub positions List[float]
     pub normals List[float]
     pub indices List[int]
+    pub uvs List[float] = []
 
 pub fn Mesh.vertex_count(self) int
     self.positions.len() / 3
@@ -149,7 +154,9 @@ pub fn Mesh.triangle_count(self) int
 ## The mesh is scaled by `scale` (1 on each axis when `none`), turned `turn`
 ## radians about the y axis, then moved to `at`. `color` is `0xRRGGBB`; `glow` adds that fraction of the color whatever
 ## the light does (std.gfx3d.3). `alpha` below 1 shows what lies behind it,
-## and 0 draws nothing (std.gfx3d.11).
+## and 0 draws nothing (std.gfx3d.11). `texture` is the handle the renderer gave
+## a picture; the picture's colors are multiplied by `color`, so `0xffffff`
+## shows it unchanged (std.gfx3d.17).
 pub struct Instance
     pub mesh int
     pub at Vec3
@@ -158,6 +165,7 @@ pub struct Instance
     pub turn float = 0.0
     pub glow float = 0.0
     pub alpha float = 1.0
+    pub texture int? = none
 
 fn Instance.size(self) Vec3
     self.scale else v3(1.0, 1.0, 1.0)
@@ -213,6 +221,44 @@ pub fn Instance.normal_matrix(self) Mat4
         0.0,
         1.0,
     ])
+
+## The widest and tallest a texture is kept.
+pub TEXTURE_SIZE := 4096
+
+## A picture ready to wrap around meshes (std.gfx3d.17): itself and then each
+## copy half as wide and tall, down to one pixel, which distant surfaces use.
+pub struct Texture
+    pub levels List[image.Image]
+
+## The picture half as wide and tall: each pixel the mean of four.
+fn halved(img image.Image) image.Image
+    w := (img.width / 2).max(1)
+    h := (img.height / 2).max(1)
+    mut out := List[u8]()
+    for y in 0..h
+        upper := (y * 2).min(img.height - 1)
+        lower := (y * 2 + 1).min(img.height - 1)
+        for x in 0..w
+            left := (x * 2).min(img.width - 1)
+            right := (x * 2 + 1).min(img.width - 1)
+            for c in 0..4
+                sum := img.pixels[(upper * img.width + left) * 4 + c].to_int()
+                    + img.pixels[(upper * img.width + right) * 4 + c].to_int()
+                    + img.pixels[(lower * img.width + left) * 4 + c].to_int()
+                    + img.pixels[(lower * img.width + right) * 4 + c].to_int()
+                out.push(((sum + 2) / 4).to_u8())
+    image.Image(width: w, height: h, pixels: bytes.from_list(out))
+
+## `img` as a texture. A side longer than `TEXTURE_SIZE` is halved until it fits.
+pub fn texture(img image.Image) Texture
+    mut at := img
+    while at.width > TEXTURE_SIZE or at.height > TEXTURE_SIZE
+        at = halved(at)
+    mut levels := [at]
+    while at.width > 1 or at.height > 1
+        at = halved(at)
+        levels.push(at)
+    Texture(levels: levels)
 
 ## What one frame shows.
 pub struct Scene
@@ -284,8 +330,10 @@ pub fn Camera.on_plane(self, x float, y float, w int, h int, height float) Vec3?
 
 # ---- Mesh builders (std.gfx3d.5) ----
 
-fn add_vertex(mut mesh Mesh, p Vec3, n Vec3) int
+fn add_vertex(mut mesh Mesh, p Vec3, n Vec3, u float, v float) int
     at := mesh.positions.len() / 3
+    mesh.uvs.push(u)
+    mesh.uvs.push(v)
     mesh.positions.push(p.x)
     mesh.positions.push(p.y)
     mesh.positions.push(p.z)
@@ -299,12 +347,13 @@ fn add_triangle(mut mesh Mesh, a int, b int, c int)
     mesh.indices.push(b)
     mesh.indices.push(c)
 
-## A four-cornered flat face, corners in order around it.
-fn add_quad(mut mesh Mesh, a Vec3, b Vec3, c Vec3, d Vec3, n Vec3)
-    i := add_vertex(mut mesh, a, n)
-    j := add_vertex(mut mesh, b, n)
-    k := add_vertex(mut mesh, c, n)
-    l := add_vertex(mut mesh, d, n)
+## A four-cornered flat face, corners in order around it from the bottom left,
+## with a texture's picture from `u0` to `u1` across it and `tall` up to 0.
+fn add_quad(mut mesh Mesh, a Vec3, b Vec3, c Vec3, d Vec3, n Vec3, u0 float, u1 float, tall float)
+    i := add_vertex(mut mesh, a, n, u0, tall)
+    j := add_vertex(mut mesh, b, n, u1, tall)
+    k := add_vertex(mut mesh, c, n, u1, 0.0)
+    l := add_vertex(mut mesh, d, n, u0, 0.0)
     add_triangle(mut mesh, i, j, k)
     add_triangle(mut mesh, i, k, l)
 
@@ -324,6 +373,9 @@ pub fn box(sx float, sy float, sz float) Mesh
         v3(x, y, z),
         v3(0.0 - x, y, z),
         v3(0.0, 0.0, 1.0),
+        0.0,
+        1.0,
+        1.0,
     )
     add_quad(
         mut mesh,
@@ -332,6 +384,9 @@ pub fn box(sx float, sy float, sz float) Mesh
         v3(0.0 - x, y, 0.0 - z),
         v3(x, y, 0.0 - z),
         v3(0.0, 0.0, -1.0),
+        0.0,
+        1.0,
+        1.0,
     )
     add_quad(
         mut mesh,
@@ -340,6 +395,9 @@ pub fn box(sx float, sy float, sz float) Mesh
         v3(x, y, 0.0 - z),
         v3(x, y, z),
         v3(1.0, 0.0, 0.0),
+        0.0,
+        1.0,
+        1.0,
     )
     add_quad(
         mut mesh,
@@ -348,6 +406,9 @@ pub fn box(sx float, sy float, sz float) Mesh
         v3(0.0 - x, y, z),
         v3(0.0 - x, y, 0.0 - z),
         v3(-1.0, 0.0, 0.0),
+        0.0,
+        1.0,
+        1.0,
     )
     add_quad(
         mut mesh,
@@ -356,6 +417,9 @@ pub fn box(sx float, sy float, sz float) Mesh
         v3(x, y, 0.0 - z),
         v3(0.0 - x, y, 0.0 - z),
         v3(0.0, 1.0, 0.0),
+        0.0,
+        1.0,
+        1.0,
     )
     add_quad(
         mut mesh,
@@ -364,6 +428,9 @@ pub fn box(sx float, sy float, sz float) Mesh
         v3(x, 0.0 - y, z),
         v3(0.0 - x, 0.0 - y, z),
         v3(0.0, -1.0, 0.0),
+        0.0,
+        1.0,
+        1.0,
     )
     mesh
 
@@ -445,13 +512,17 @@ pub fn extrude(xz List[float], height float) Mesh
     mut mesh := empty_mesh()
     tris := triangulate(xz)
     for i in 0..n
-        _ := add_vertex(mut mesh, v3(xz[i * 2], height, xz[i * 2 + 1]), v3(0.0, 1.0, 0.0))
+        top := v3(xz[i * 2], height, xz[i * 2 + 1])
+        _ := add_vertex(mut mesh, top, v3(0.0, 1.0, 0.0), top.x, top.z)
     for i in 0..n
-        _ := add_vertex(mut mesh, v3(xz[i * 2], 0.0, xz[i * 2 + 1]), v3(0.0, -1.0, 0.0))
+        under := v3(xz[i * 2], 0.0, xz[i * 2 + 1])
+        _ := add_vertex(mut mesh, under, v3(0.0, -1.0, 0.0), under.x, under.z)
     for t in 0..tris.len() / 3
         add_triangle(mut mesh, tris[t * 3], tris[t * 3 + 1], tris[t * 3 + 2])
         add_triangle(mut mesh, n + tris[t * 3], n + tris[t * 3 + 2], n + tris[t * 3 + 1])
     way := if outline_area(xz) < 0.0 then -1.0 else 1.0
+    # How far along the outline each side starts.
+    mut run := 0.0
     for i in 0..n
         j := (i + 1) % n
         ax := xz[i * 2]
@@ -466,7 +537,11 @@ pub fn extrude(xz List[float], height float) Mesh
             v3(bx, height, bz),
             v3(ax, height, az),
             out,
+            run,
+            run + v3(bx - ax, 0.0, bz - az).length(),
+            height,
         )
+        run += v3(bx - ax, 0.0, bz - az).length()
     mesh
 
 # ---- Lines and arcs in the world (std.gfx3d.13) ----
@@ -494,7 +569,7 @@ fn ring(p Vec3, along Vec3, radius float, wide float) List[Vec3]
     [p.minus(out).minus(up), p.plus(out).minus(up), p.plus(out).plus(up), p.minus(out).plus(up)]
 
 fn add_face(mut mesh Mesh, a Vec3, b Vec3, c Vec3, d Vec3)
-    add_quad(mut mesh, a, b, c, d, b.minus(a).cross(d.minus(a)).unit())
+    add_quad(mut mesh, a, b, c, d, b.minus(a).cross(d.minus(a)).unit(), 0.0, 1.0, 1.0)
 
 ## A solid line through `points`, square in cross-section and `2 * radius`
 ## thick, with closed ends. Points that repeat the one before are skipped; with

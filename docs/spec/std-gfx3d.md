@@ -119,15 +119,33 @@ the `Model` in a Wavefront OBJ file: one `Part` (`name`, `mesh`, `color`,
 `alpha`) per material used, with `Kd` and `d` of the MTL text, plain grey
 without one. Faces may have any number of corners (split as a fan, so they
 should be convex) and negative numbers; a face without normals is flat.
-Texture coordinates and groups are ignored. A malformed line fails with
+`vt` places each corner on the texture, and
+`map_Kd` names the picture's file in `Part.texture_file`, which the program
+reads. Groups are ignored. A malformed line fails with
 `ModelError` naming it. *(ADR 1692)*
 
 **std.gfx3d.16** — `model.glb(data)` is the `Model` in a binary glTF 2.0 file:
 a part per primitive of the scene's meshes, with each node's transform applied,
 the material's base color (given in sRGB), and its alpha when `alphaMode` is
-`BLEND`. A primitive without normals is flat. Textures, animation, skins,
-cameras and lights are not read; only triangle lists with their data inside the
-file are accepted, else `ModelError`. *(ADR 1692)*
+`BLEND`. A primitive without normals is flat. A base color texture stored in
+the file as PNG or JPEG is decoded into `Model.pictures`, and `Part.picture` is
+its number there; one kept in another file is named in `Part.texture_file`.
+Animation, skins, cameras, lights and the other material maps are not read;
+only triangle lists with their geometry inside the file are accepted, else
+`ModelError`. *(ADR 1692)*
+
+**std.gfx3d.17** — `renderer.add_texture(img)` keeps an `image.Image` and
+returns a handle for `Instance.texture`. The picture is laid on the mesh by
+`Mesh.uvs` (u, v per vertex; 0, 0 is the top left) and repeats outside 0 to 1.
+Its red, green and blue are multiplied by `color` and then lit; its alpha is not
+used. A mesh without `uvs` shows the top left pixel. `box` shows the picture
+once on each face; `extrude` repeats it every unit of the world. *(ADR 1692)*
+
+**std.gfx3d.18** — A texture is read by blending the four nearest pixels of the
+two copies whose size is nearest the size on screen (`gfx3d.texture` makes each
+copy half the one before), so distant surfaces do not sparkle. The CPU and the
+GPU renderers do this alike, to within rounding. A side longer than
+`TEXTURE_SIZE` (4096) is halved until it fits. *(ADR 1692)*
 
 ## Examples
 
@@ -189,6 +207,24 @@ fn main() ! model.ModelError
     _ := model.glb(bytes.from_list(List[u8]())) else err
         print(err.why)
         return
+```
+
+```ail rules=std.gfx3d.17,std.gfx3d.18
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    picture := image.solid(8, 8, 0x3070c0ff) else err
+        return render.RenderError(why: err.why)
+    paint := r.add_texture(picture)
+    cube := r.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), origin, 60.0, 1.0)
+    item := gfx3d.Instance(mesh: cube, at: origin, color: 0xffffff, texture: paint)
+    img := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
+    print(img.pixel(32, 32).to_hex())
 ```
 
 ```ail rules=std.gfx3d.5

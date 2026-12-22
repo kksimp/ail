@@ -1,27 +1,40 @@
 ## std.gfx3d.model (spec std.gfx3d.15, std.gfx3d.16; ADR 1692): meshes read
 ## from model files, Wavefront OBJ and binary glTF 2.0 (`.glb`). A model is one
-## `Part` per material, each with its mesh and color:
+## `Part` per material, each with its mesh, color and picture:
 ##
 ##     ship := model.glb(data)?
+##     skins := [renderer.add_texture(p) for p in ship.pictures]
 ##     for part in ship.parts
 ##         handle := renderer.add_mesh(part.mesh)
-##         items.push(gfx3d.Instance(mesh: handle, at: at, color: part.color, alpha: part.alpha))
+##         mut item := gfx3d.Instance(mesh: handle, at: at, color: part.color, alpha: part.alpha)
+##         if n := part.picture
+##             item.texture = skins[n]
+##         items.push(item)
 
 use std.gfx3d
+use std.image
+use std.image.jpeg
+use std.image.png
 
 pub error struct ModelError "{self.why}"
     pub why str
 
 ## The triangles of a model that share a material. `color` is `0xRRGGBB` and
-## `alpha` 1 for a solid material.
+## `alpha` 1 for a solid material. `picture` is the number of its texture in
+## `Model.pictures`; `texture_file` is the name of one the file only refers to,
+## which the program reads itself.
 pub struct Part
     pub name str
     pub mesh gfx3d.Mesh
     pub color int
     pub alpha float = 1.0
+    pub picture int? = none
+    pub texture_file str = ""
 
+## The parts, and the pictures stored inside the file.
 pub struct Model
     pub parts List[Part]
+    pub pictures List[image.Image] = []
 
 ## The color of a part whose file gives it none.
 PLAIN := 0xcccccc
@@ -37,6 +50,9 @@ fn byte(v float) int
 struct Look
     color int
     alpha float
+    ## The picture's file (`map_Kd`), and whether the material names a color.
+    file str = ""
+    tinted bool = false
 
 ## The words of a line, between spaces and tabs.
 fn words_of(line str) List[str]
@@ -59,6 +75,12 @@ fn materials_of(text str) Map[str, Look]
             b := words[3].to_float() else 0.8
             mut look := out[name]
             look.color = color_of(r, g, b)
+            look.tinted = true
+            out[name] = look
+        elif words[0] == "map_Kd" and out.contains(name)
+            mut look := out[name]
+            # Options such as `-s 1 1 1` come before the name.
+            look.file = words[words.len() - 1]
             out[name] = look
         elif words[0] == "d" and out.contains(name)
             mut look := out[name]
@@ -70,8 +92,8 @@ fn materials_of(text str) Map[str, Look]
 struct Building
     name str
     mesh gfx3d.Mesh
-    ## The vertex made for a position and a normal number.
-    seen Map[(int, int), int]
+    ## The vertex made for a position, a normal and a texture number.
+    seen Map[(int, int, int), int]
 
 fn point(words List[str], line int) gfx3d.Vec3 ! ModelError
     if words.len() >= 4
@@ -90,7 +112,8 @@ fn numbered(text str, count int, line int) int ! ModelError
         return ModelError(why: "std.gfx3d.15: line {line}: no item `{text}`")
     at
 
-fn put(mut mesh gfx3d.Mesh, p gfx3d.Vec3, n gfx3d.Vec3) int
+fn put(mut mesh gfx3d.Mesh, p gfx3d.Vec3, n gfx3d.Vec3, u float, v float) int
+    mesh.uvs.extend([u, v])
     mesh.positions.extend([p.x, p.y, p.z])
     mesh.normals.extend([n.x, n.y, n.z])
     mesh.positions.len() / 3 - 1
@@ -101,15 +124,21 @@ fn face(
     words List[str],
     points List[gfx3d.Vec3],
     normals List[gfx3d.Vec3],
+    spots List[gfx3d.Vec3],
     line int,
 ) ! ModelError
     if words.len() < 4
         return ModelError(why: "std.gfx3d.15: line {line}: a face needs three corners")
     mut at := List[int]()
     mut bent := List[int]()
+    mut shown := List[int]()
     for word in words[1..words.len()]
         fields := word.split("/")
         at.push(numbered(fields[0], points.len(), line)?)
+        mut t := -1
+        if fields.len() >= 2 and fields[1] != "" and spots.len() > 0
+            t = numbered(fields[1], spots.len(), line)?
+        shown.push(t)
         mut n := -1
         if fields.len() >= 3 and fields[2] != ""
             n = numbered(fields[2], normals.len(), line)?
@@ -118,12 +147,13 @@ fn face(
     flat := points[at[1]].minus(a).cross(points[at[2]].minus(a)).unit()
     mut corners := List[int]()
     for k in 0..at.len()
+        spot := if shown[k] < 0 then gfx3d.v3(0.0, 0.0, 0.0) else spots[shown[k]]
         if bent[k] < 0
-            corners.push(put(mut part.mesh, points[at[k]], flat))
+            corners.push(put(mut part.mesh, points[at[k]], flat, spot.x, spot.y))
             continue
-        key := (at[k], bent[k])
+        key := (at[k], bent[k], shown[k])
         if not part.seen.contains(key)
-            part.seen[key] = put(mut part.mesh, points[at[k]], normals[bent[k]])
+            part.seen[key] = put(mut part.mesh, points[at[k]], normals[bent[k]], spot.x, spot.y)
         corners.push(part.seen[key])
     for k in 2..corners.len()
         part.mesh.indices.extend([corners[0], corners[k - 1], corners[k]])
@@ -134,6 +164,7 @@ pub fn obj(text str, materials str = "") Model ! ModelError
     looks := materials_of(materials)
     mut points := List[gfx3d.Vec3]()
     mut normals := List[gfx3d.Vec3]()
+    mut spots := List[gfx3d.Vec3]()
     mut parts := List[Building]()
     mut numbers := Map[str, int]()
     mut current := ""
@@ -146,6 +177,11 @@ pub fn obj(text str, materials str = "") Model ! ModelError
             points.push(point(words, line)?)
         elif words[0] == "vn"
             normals.push(point(words, line)?.unit())
+        elif words[0] == "vt" and words.len() >= 2
+            # OBJ counts v up from the bottom of the picture.
+            u := words[1].to_float() else 0.0
+            v := if words.len() >= 3 then words[2].to_float() else 0.0
+            spots.push(gfx3d.v3(u, 1.0 - (v else 0.0), 0.0))
         elif words[0] == "usemtl" and words.len() >= 2
             current = words[1]
         elif words[0] == "f"
@@ -153,12 +189,20 @@ pub fn obj(text str, materials str = "") Model ! ModelError
                 numbers[current] = parts.len()
                 parts.push(Building(name: current, mesh: gfx3d.empty_mesh(), seen: {}))
             mut part := parts[numbers[current]]
-            face(mut part, words, points, normals, line)?
+            face(mut part, words, points, normals, spots, line)?
             parts[numbers[current]] = part
     mut out := List[Part]()
     for part in parts
         look := looks.get(part.name) else Look(color: PLAIN, alpha: 1.0)
-        out.push(Part(name: part.name, mesh: part.mesh, color: look.color, alpha: look.alpha))
+        # A picture with no color of its own is shown unchanged.
+        color := if look.file != "" and not look.tinted then 0xffffff else look.color
+        out.push(Part(
+            name: part.name,
+            mesh: part.mesh,
+            color: color,
+            alpha: look.alpha,
+            texture_file: look.file,
+        ))
     Model(parts: out)
 
 # ---- Binary glTF 2.0 (std.gfx3d.16) ----
@@ -281,8 +325,38 @@ fn srgb(v float) float
         return v * 12.92
     1.055 * v.pow(1.0 / 2.4) - 0.055
 
+## The pictures read so far, and which number each image of the file has.
+struct Pictures
+    list List[image.Image]
+    numbers Map[int, int]
+
+## The number among `found` of the image that texture `n` shows.
+fn File.picture(self, n int, mut found Pictures) int ! ModelError
+    source := whole(self.item("textures", n)?, "source", -1)
+    if found.numbers.contains(source)
+        return found.numbers[source]
+    entry := self.item("images", source)?
+    view := self.item("bufferViews", whole(entry, "bufferView", -1))?
+    start := whole(view, "byteOffset", 0)
+    length := whole(view, "byteLength", 0)
+    if start < 0 or length <= 0 or length > self.bin.len() - start
+        return bad("image {source} reaches past the data")
+    data := self.bin[start..start + length]
+    kind := entry.text("mimeType", "")
+    mut read := none
+    if kind == "image/png"
+        read = png.decode(data) else err
+            return bad("image {source}: {err}")
+    elif kind == "image/jpeg"
+        read = jpeg.decode(data) else err
+            return bad("image {source}: {err}")
+    shown := read else return bad("image {source} is neither PNG nor JPEG")
+    found.numbers[source] = found.list.len()
+    found.list.push(shown)
+    found.list.len() - 1
+
 ## Primitive `prim` with `world` applied, as a part.
-fn File.part(self, name str, prim Json, world gfx3d.Mat4) Part ! ModelError
+fn File.part(self, name str, prim Json, world gfx3d.Mat4, mut found Pictures) Part ! ModelError
     if whole(prim, "mode", 4) != 4
         return bad("only triangle lists are supported")
     attributes := prim.get("attributes") else return bad("a primitive has no attributes")
@@ -311,6 +385,34 @@ fn File.part(self, name str, prim Json, world gfx3d.Mat4) Part ! ModelError
     nx := v.cross(w).times(side)
     ny := w.cross(u).times(side)
     nz := u.cross(v).times(side)
+    mut color := PLAIN
+    mut alpha := 1.0
+    mut picture := none
+    mut file := ""
+    # Which `TEXCOORD_n` the picture is laid out by.
+    mut set := 0
+    if prim.num("material") != none
+        material := self.item("materials", whole(prim, "material", -1))?
+        mut base := [1.0, 1.0, 1.0, 1.0]
+        if pbr := material.get("pbrMetallicRoughness")
+            base = numbers_of(pbr, "baseColorFactor", 4, base)
+            if shown := pbr.get("baseColorTexture")
+                set = whole(shown, "texCoord", 0)
+                n := whole(shown, "index", -1)
+                source := whole(self.item("textures", n)?, "source", -1)
+                entry := self.item("images", source)?
+                if entry.num("bufferView") == none
+                    file = entry.text("uri", "")
+                else
+                    picture = self.picture(n, mut found)?
+        color = color_of(srgb(base[0]), srgb(base[1]), srgb(base[2]))
+        if material.text("alphaMode", "OPAQUE") == "BLEND"
+            alpha = base[3]
+    mut spots := [0.0 for _ in 0..count * 2]
+    if attributes.num("TEXCOORD_{set}") != none
+        spots = self.values(whole(attributes, "TEXCOORD_{set}", -1), 2)?
+        if spots.len() != count * 2
+            return bad("texture coordinates do not fit the vertices")
     mut mesh := gfx3d.empty_mesh()
     for i in 0..count
         x := points[i * 3]
@@ -333,22 +435,13 @@ fn File.part(self, name str, prim Json, world gfx3d.Mat4) Part ! ModelError
                 .unit()
             mesh.normals.extend([n.x, n.y, n.z])
         mesh.indices = indices
+        mesh.uvs = spots
     else
-        mesh = flatten(mesh.positions, indices)
-    mut color := PLAIN
-    mut alpha := 1.0
-    if prim.num("material") != none
-        material := self.item("materials", whole(prim, "material", -1))?
-        mut base := [1.0, 1.0, 1.0, 1.0]
-        if pbr := material.get("pbrMetallicRoughness")
-            base = numbers_of(pbr, "baseColorFactor", 4, base)
-        color = color_of(srgb(base[0]), srgb(base[1]), srgb(base[2]))
-        if material.text("alphaMode", "OPAQUE") == "BLEND"
-            alpha = base[3]
-    Part(name: name, mesh: mesh, color: color, alpha: alpha)
+        mesh = flatten(mesh.positions, spots, indices)
+    Part(name: name, mesh: mesh, color: color, alpha: alpha, picture: picture, texture_file: file)
 
 ## The triangles of `indices` with a vertex of their own and a flat normal each.
-fn flatten(points List[float], indices List[int]) gfx3d.Mesh
+fn flatten(points List[float], spots List[float], indices List[int]) gfx3d.Mesh
     mut mesh := gfx3d.empty_mesh()
     for t in 0..indices.len() / 3
         mut c := List[gfx3d.Vec3]()
@@ -357,11 +450,19 @@ fn flatten(points List[float], indices List[int]) gfx3d.Mesh
             c.push(gfx3d.v3(points[i], points[i + 1], points[i + 2]))
         n := c[1].minus(c[0]).cross(c[2].minus(c[0])).unit()
         for k in 0..3
-            mesh.indices.push(put(mut mesh, c[k], n))
+            i := indices[t * 3 + k] * 2
+            mesh.indices.push(put(mut mesh, c[k], n, spots[i], spots[i + 1]))
     mesh
 
 ## Adds the parts of node `n` and its children.
-fn File.walk(self, n int, parent gfx3d.Mat4, depth int, mut out List[Part]) ! ModelError
+fn File.walk(
+    self,
+    n int,
+    parent gfx3d.Mat4,
+    depth int,
+    mut out List[Part],
+    mut found Pictures,
+) ! ModelError
     if depth > 64
         return bad("the nodes are nested too deeply")
     node := self.item("nodes", n)?
@@ -370,9 +471,9 @@ fn File.walk(self, n int, parent gfx3d.Mat4, depth int, mut out List[Part]) ! Mo
         mesh := self.item("meshes", whole(node, "mesh", -1))?
         name := node.text("name", mesh.text("name", ""))
         for prim in mesh.arr("primitives") else []
-            out.push(self.part(name, prim, world)?)
+            out.push(self.part(name, prim, world, mut found)?)
     for child in node.arr("children") else []
-        self.walk((child.as_num() else -1.0).to_int(), world, depth + 1, mut out)?
+        self.walk((child.as_num() else -1.0).to_int(), world, depth + 1, mut out, mut found)?
 
 ## The chunks of the file `data`.
 fn open_glb(data bytes) File ! ModelError
@@ -402,6 +503,8 @@ pub fn glb(data bytes) Model ! ModelError
     file := open_glb(data)?
     scene := file.item("scenes", whole(file.doc, "scene", 0))?
     mut parts := List[Part]()
+    mut found := Pictures(list: [], numbers: {})
     for node in scene.arr("nodes") else []
-        file.walk((node.as_num() else -1.0).to_int(), gfx3d.identity(), 0, mut parts)?
-    Model(parts: parts)
+        n := (node.as_num() else -1.0).to_int()
+        file.walk(n, gfx3d.identity(), 0, mut parts, mut found)?
+    Model(parts: parts, pictures: found.list)

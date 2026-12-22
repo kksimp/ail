@@ -120,13 +120,14 @@ fn finish(m Module) List[int]
     out.extend(m.words)
     out
 
-## The vertex shader: location 0 the position, 1 the normal.
+## The vertex shader: location 0 the position, 1 the normal, 2 the place on the
+## texture.
 pub fn vertex_words() List[int]
     mesh_vertex(false)
 
 ## The vertex shader of a frame with shadows (std.gfx3d.14): it also gives the
 ## place in the shadow map, by the matrix at the instance's number in the
-## storage buffer at binding 0.
+## storage buffer at set 1, binding 0.
 pub fn shadow_vertex_words() List[int]
     mesh_vertex(true)
 
@@ -150,7 +151,12 @@ fn mesh_vertex(shadows bool) List[int]
     lights := m.id()
     mat_ptr := m.id()
     in_int := m.id()
-    mut seen := [pos, nrm, out_pos, out_n]
+    in_uv := m.id()
+    out_uv := m.id()
+    v2 := m.id()
+    in_v2 := m.id()
+    out_v2 := m.id()
+    mut seen := [pos, nrm, out_pos, out_n, in_uv, out_uv]
     if shadows
         seen.push(instance)
         seen.push(out_s)
@@ -164,6 +170,8 @@ fn mesh_vertex(shadows bool) List[int]
     m.op(71, [nrm, 30, 1])
     m.op(71, [out_pos, 11, 0])
     m.op(71, [out_n, 30, 0])
+    m.op(71, [in_uv, 30, 2])
+    m.op(71, [out_uv, 30, 2])
     if shadows
         # BuiltIn InstanceIndex is 43; ArrayStride 6, BufferBlock 3.
         m.op(71, [instance, 11, 43])
@@ -173,13 +181,18 @@ fn mesh_vertex(shadows bool) List[int]
         m.op(72, [lights_t, 0, 5])
         m.op(72, [lights_t, 0, 35, 0])
         m.op(72, [lights_t, 0, 7, 16])
-        m.op(71, [lights, 34, 0])
+        m.op(71, [lights, 34, 1])
         m.op(71, [lights, 33, 0])
     decorate_block(mut m, b)
     declare_types(mut m, b)
     m.op(32, [in_v3, 1, b.v3])
     m.op(32, [out_v4_t, 3, b.v4])
     m.op(32, [out_v3_t, 3, b.v3])
+    m.op(23, [v2, b.float_t, 2])
+    m.op(32, [in_v2, 1, v2])
+    m.op(32, [out_v2, 3, v2])
+    m.op(59, [in_v2, in_uv, 1])
+    m.op(59, [out_v2, out_uv, 3])
     if shadows
         m.op(29, [mats_t, b.mat4])
         m.op(30, [lights_t, mats_t])
@@ -215,6 +228,7 @@ fn mesh_vertex(shadows bool) List[int]
         part := emit(mut m, 142, b.v3, [col3, along])
         sum = if i == 0 then part else emit(mut m, 129, b.v3, [sum, part])
     m.op(62, [out_n, sum])
+    m.op(62, [out_uv, emit(mut m, 61, v2, [in_uv])])
     if shadows
         which := emit(mut m, 61, b.int_t, [instance])
         cell := emit(mut m, 65, mat_ptr, [lights, b.c0, which])
@@ -224,13 +238,13 @@ fn mesh_vertex(shadows bool) List[int]
     m.op(56, [])
     finish(m)
 
-## The fragment shader: the lit color.
+## The fragment shader: the lit color, times the texture of set 0.
 pub fn fragment_words() List[int]
     mesh_fragment(false)
 
 ## The fragment shader of a frame with shadows: the light it adds is scaled by
 ## the share of 9 texels of the depth map, floats in the storage buffer at
-## binding 1, from which the light is seen.
+## set 1, binding 1, from which the light is seen.
 pub fn shadow_fragment_words() List[int]
     mesh_fragment(true)
 
@@ -266,7 +280,14 @@ fn mesh_fragment(shadows bool) List[int]
         base: m.id(),
         slope: m.id(),
     )
-    mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c]
+    in_uv := m.id()
+    v2 := m.id()
+    in_v2 := m.id()
+    image_t := m.id()
+    sampled_t := m.id()
+    sampled_ptr := m.id()
+    picture := m.id()
+    mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv]
     if shadows
         entry_args.push(in_s)
     m.op(15, entry_args)
@@ -274,12 +295,15 @@ fn mesh_fragment(shadows bool) List[int]
     m.op(16, [entry, 7])
     m.op(71, [in_n, 30, 0])
     m.op(71, [out_c, 30, 0])
+    m.op(71, [in_uv, 30, 2])
+    m.op(71, [picture, 34, 0])
+    m.op(71, [picture, 33, 0])
     if shadows
         m.op(71, [in_s, 30, 1])
         m.op(71, [d.floats_t, 6, 4])
         m.op(71, [d.buffer_t, 3])
         m.op(72, [d.buffer_t, 0, 35, 0])
-        m.op(71, [d.buffer, 34, 0])
+        m.op(71, [d.buffer, 34, 1])
         m.op(71, [d.buffer, 33, 1])
     decorate_block(mut m, b)
     declare_types(mut m, b)
@@ -288,6 +312,15 @@ fn mesh_fragment(shadows bool) List[int]
         declare_depth(mut m, b, d)
         m.op(59, [d.in_v4, in_s, 1])
     m.op(32, [out_v4_t, 3, b.v4])
+    # OpTypeImage 25 (2D, sampled), OpTypeSampledImage 27. Storage class
+    # UniformConstant is 0.
+    m.op(23, [v2, b.float_t, 2])
+    m.op(32, [in_v2, 1, v2])
+    m.op(25, [image_t, b.float_t, 1, 0, 0, 0, 1, 0])
+    m.op(27, [sampled_t, image_t])
+    m.op(32, [sampled_ptr, 0, sampled_t])
+    m.op(59, [sampled_ptr, picture, 0])
+    m.op(59, [in_v2, in_uv, 1])
     m.op(59, [in_v3, in_n, 1])
     m.op(59, [out_v4_t, out_c, 3])
     m.op(54, [b.void_t, entry, 0, b.fn_t])
@@ -310,7 +343,13 @@ fn mesh_fragment(shadows bool) List[int]
         share := visible(mut m, b, d, glsl, in_s, lambert)
         added = emit(mut m, 133, b.float_t, [lambert, share])
     lit := emit(mut m, 129, b.float_t, [base, added])
-    rgb := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
+    # OpImageSampleImplicitLod is 87; OpFMul of vectors 133.
+    uv := emit(mut m, 61, v2, [in_uv])
+    which := emit(mut m, 61, sampled_t, [picture])
+    texel := emit(mut m, 87, b.v4, [which, uv])
+    plain := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
+    seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
+    rgb := emit(mut m, 133, b.v3, [plain, seen])
     shaded := emit(mut m, 142, b.v3, [rgb, lit])
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
