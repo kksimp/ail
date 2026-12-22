@@ -479,7 +479,9 @@ from byte `off`: fewer at the end of the file, none past it. It never allocates 
 result is a fresh `bytes`. A negative `off` or `len` traps. `path` only names the file in a failure. *(ADR 1341)*
 
 **std.fs.47** — `fd_write(fd int, path str, off int, data bytes) ! IoError` writes all of `data` at byte `off`; a
-negative `off` writes at the descriptor's own position, which for `mode` 3 is the end of the file. *(ADR 1341)*
+negative `off` writes at the descriptor's own position, which for `mode` 3 is the end of the file. A write or read
+at an offset (this rule, `std.fs.46`, `std.fs.49`) may or may not move that position, so in modes 0 to 2 a negative
+`off` after one writes at an unspecified place. *(ADR 1341, ADR 1669)*
 
 **std.fs.48** — `fd_close(fd int)` releases the descriptor and cannot fail. A second use of the descriptor is a
 program error; `std.file` never makes one. *(ADR 1341)*

@@ -1,0 +1,44 @@
+# Writes and reads at an offset (std.fs.34, std.fs.47, std.fs.49, std.file.8, std.file.13, ADR 1669).
+use std.file
+use std.fs
+
+fn main() !
+    base := fs.make_temp_dir("pos")?
+    f := "{base}/a.bin"
+    mut w := file.create(f)?
+    w.write("0123456789")?
+    w.seek(4)?
+    w.write("AB")?
+    w.seek(12)?
+    w.write("z")?
+    w.close()?
+    fs.write_at(f, 1, b"xy")?
+    fs.write_at(f, 15, b"end")?
+    print(fs.read_bytes(f)? == b"0xy3AB6789\x00\x00z\x00\x00end")
+
+    # A writer made by `append` adds at the end.
+    mut ap := file.append(f)?
+    ap.write("!")?
+    ap.close()?
+    print(fs.read_bytes(f)?.len())
+
+    # `read_into` at or past the end, and a large write and read at an offset.
+    mut xs := List[u8]()
+    for i in 0..300000
+        xs.push((i % 251).to_u8())
+    part := bytes.from_list(xs)
+    mut u := file.update(f)?
+    u.seek(100)?
+    u.write_bytes(part)?
+    u.close()?
+    mut r := file.open(f)?
+    r.seek(100)
+    mut buf := List[u8]()
+    print(r.read_into(mut buf, 300000)?)
+    print(bytes.from_list(buf) == part)
+    print(r.read_into(mut buf, 300000)?)
+    print(r.read_at(300099, 8)?.len())
+    print(r.read_at(900000, 8)?.len())
+    r.close()
+    fs.remove(f)?
+    fs.remove(base)?

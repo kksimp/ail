@@ -1403,3 +1403,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1653](1653-frames-start-zeroed.md) | Native stack frames start zeroed, so the conservative stack scan does not keep a returned call's garbage (`mem.gc.12`) *(delegated)* | Accepted | 2026-12-19 |
 | [1656](1656-mm32-pack.md) | `mm32_pack` and `mm32_panels_packed`: `mm32_panels` with heads packed once for several ranges of rows; same bits (type.bytes.100) *(delegated)* | Accepted | 2026-12-20 |
 | [1658](1658-mac-gate-short-by-default.md) | `mac-gate.sh` runs the short final list by default on macOS (`--full` for a tag); `--changed` runs everything only for gate files that could hide a failure, and on the Mac never more than the final list; the Mac limits are the defaults *(designer)* | Accepted | 2026-12-22 |
+| [1669](1669-positioned-file-io.md) | File reads and writes at an offset are one positioned call on all three systems (std.fs.47) *(delegated)* | Accepted | 2026-12-22 |
