@@ -6,6 +6,7 @@
 - **Topic:** Native heap and collector
 - **Spec rules:** [mem.gc.5](../spec/06-memory.md)
 - **Amends:** [ADR 1187](1187-heap-goal-and-page-return.md) and [ADR 1226](1226-compiler-wider-heap-goal.md) (how far the goal widens)
+- **Amended by:** [ADR 1686](1686-heap-goal-free-memory-macos-windows.md) (macOS and Windows)
 
 ## Context
 
@@ -25,7 +26,7 @@ then holds the goal so that the live bytes plus the goal fit in three quarters o
 the pages it holds now plus what the system has available. The goal never drops below one times the live bytes or
 the floor. A program's own settings (`gc.tune`, `AIL_GC_GOAL_MB`, `AIL_GC_GROWTH`, mem.gc.9) are not touched. When
 `/proc/meminfo` cannot be opened, the check stops for the run. The reading allocates nothing: it uses one 4 KiB
-buffer, mapped once, and heap state words 487 and 488. macOS and Windows keep the goal as before for now.
+buffer, mapped once, and heap state words 487 and 488. macOS and Windows followed in ADR 1686.
 
 The code is in `compiler/rt/native/heap_avail.ail`, with one line in `hg_goal`.
 
@@ -58,5 +59,4 @@ The executables it builds are byte-identical; the cap changes only when collecti
 - Machines with enough free memory see no change.
 - A machine short of memory collects more often, which is slower, instead of swapping. The build needs the
   seed built after this change for the stage-1 build; the stage-2 build has it at once.
-- Follow-ups: macOS (`kern.memorystatus_level` or `host_statistics64`), Windows (`GlobalMemoryStatusEx`), and cgroup
-  limits.
+- Follow-up: cgroup limits.
