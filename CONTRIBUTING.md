@@ -22,7 +22,8 @@ machines. So a pull request is tested like this:
    - Your own new or changed programs: `./ail run FILE` or `./ail test FILE`,
      compared with their `.out` golden.
    - If you can, the whole gate: `./ail selftest` (which runs
-     `tools/gate/mac-gate.sh`). It is slow and prints only failures; the last
+     `tools/gate/mac-gate.sh`; on a Mac that is the short final list, and
+     `tools/gate/mac-gate.sh --full` runs every suite). It is slow and prints only failures; the last
      line is `GATE GREEN` or `GATE RED (N failures)`.
 2. **The integrator** (a maintainer) collects ready PRs into a batch, merges
    them onto `main` in a scratch branch, and runs the Mac gate once for the

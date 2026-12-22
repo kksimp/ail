@@ -138,7 +138,8 @@ fn Lower.lower_list_edit(
         # A list of numbers, texts or enums is read in place: its elements are copied by value
         # onto `r` and nothing else of it is kept (own.val.1). `xs.extend(xs)` is safe (list_extend).
         ys := if self.read_in_place(vs[0].ty) then vs[0].id else copy_if_place(args[0].value, vs[0])
-        call("rt.list_extend", [r.id, ys, size], Ty.Unit)
+        if not self.flat_extend(r.id, ys, e)
+            call("rt.list_extend", [r.id, ys, size], Ty.Unit)
         watch_plain(npos, r, "extend")
         return unit
     if name == "clear" and vs.len() == 0
@@ -334,7 +335,7 @@ fn Lower.opt_at(mut self, xs Val, has int, idx int, e Ty, index bool, pos ast.Po
     branch(has, yes, [], no, [])
     seal(yes)
     cur = yes
-    v := if index then idx else op("get", [xs.id, idx], e)
+    v := if index then idx else self.flat_elem_value(xs.id, idx, e)
     jump(join, [some(Val(id: v, ty: e)).id])
     seal(no)
     cur = no
