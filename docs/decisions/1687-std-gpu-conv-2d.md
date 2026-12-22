@@ -35,15 +35,22 @@ a stride, padding and dilation (kksimp/ail#2897). One app carries a 2-D kernel o
 
 ## Measured
 
-M2, quiet, 2026-12-22, `tools/gpu/layer/conv2dbench.ail`. The last column is `conv_win_f32` at the same amount of arithmetic, not
-the same convolution, which it cannot do.
+M2, quiet, 2026-12-22, `tools/gpu/layer/conv2dbench.ail`, milliseconds. The last column is `conv_win_f32` with 64 x 64 tiles
+(`AIL_GPU_CONV_TILE=64`) at the same amount of arithmetic, not the same convolution. Its default 128 x 128 tiles were 11 to 26 times
+slower than that on the M2 and are left out.
 
-| Shape | f32 ms | f16 ms | `half` ms | 1-D ms |
+| Shape | f32 | f16 | `half` | 1-D |
 |---|---|---|---|---|
-| 3x3, 180x180, 64 to 32 | 1.922 | 1.801 | 1.683 | 77.050 |
-| 3x3, 180x180, 192 to 64 | 8.995 | 8.784 | 8.731 | 230.154 |
-| 8x1 stride 4, 2048x336, 4 to 48 | 2.679 | 2.692 | 2.674 | 22.381 |
-| 8x1 stride 4, 32x336, 192 to 384 | 4.345 | 4.262 | 4.208 | 48.416 |
-| 3x3, 8x336, 384 to 768 | 17.527 | 16.856 | 16.727 | 214.826 |
-| 3x3, 512x336, 48 to 96 | 24.876 | 24.351 | 24.322 | 308.689 |
-| 8x1 transposed by 4, 8x336, 384 to 192 | 5.609 | 5.682 | 5.609 | 58.098 |
+| 3x3, 180x180, 64 to 32 | 1.81 | 1.81 | 1.65 | 3.21 |
+| 3x3, 180x180, 192 to 64 | 9.03 | 8.84 | 8.84 | 8.84 |
+| 8x1 stride 4, 2048x336, 4 to 48 | 2.67 | 2.71 | 2.64 | 1.34 |
+| 8x1 stride 4, 32x336, 192 to 384 | 4.32 | 4.26 | 4.22 | 4.31 |
+| 3x3, 8x336, 384 to 768 | 17.45 | 16.74 | 16.75 | 17.35 |
+| 3x3, 512x336, 48 to 96 | 24.97 | 24.42 | 24.29 | 22.64 |
+| 8x1 transposed by 4, 8x336, 384 to 192 | 5.60 | 5.63 | 5.64 | 4.37 |
+| 3x1, 3000x1, 128 to 1280 | 4.48 | 4.34 | 4.39 | 3.89 |
+| 3x1 stride 2, 3000x1, 1280 to 1280 | 18.55 | 17.56 | 17.56 | 18.19 |
+
+So the two are level on most shapes. This kernel is ahead at 32 filters or fewer, and behind with few input channels (half the speed at 4)
+and transposed. Use it for what the 1-D form cannot do: two tap dimensions, padding without a copy, transposed filters as stored, f16
+weights. A convolution along one side is at least as well served by `conv_win_f32` with 64 x 64 tiles, unless its weights should stay f16.
