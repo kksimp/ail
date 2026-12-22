@@ -2043,8 +2043,8 @@ thumbprint of a certificate in the user's own certificate store, and the signatu
 public server. On Linux there is no signing. *(ADR 1691)*
 
 **tool.package.7** — `ail package --dry-run [--target macos|windows|linux]` builds and writes nothing. It
-prints each file the package would hold: its path, then its text, or the file it is a copy of. It works
-for any of the three systems on any of them. *(ADR 1691)*
+prints each file the package would hold: its path, then its text, or the file it is a copy of. For Windows
+the source of `NAME.exe` comes last. It works for any of the three systems on any of them. *(ADR 1691)*
 
 ```ail pkg=package_app tool=package,--dry-run,--target,macos expect=<key>CFBundleShortVersionString</key><string>1.2.0</string> rules=tool.package.2,tool.package.7
 ```
