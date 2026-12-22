@@ -36,6 +36,7 @@ typedef V4<uint> uint4;
 typedef V4<ushort> ushort4;
 typedef float4 packed_float4;
 typedef ushort4 packed_ushort4;
+[[maybe_unused]] static float4 operator-(float4 a, float4 b) { return float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w); }
 static uint4 operator<<(uint4 a, uint b) { return uint4(a.x << b, a.y << b, a.z << b, a.w << b); }
 struct ulong2 {
     unsigned long x, y;
@@ -101,6 +102,34 @@ template <class A, class B> static void simdgroup_multiply_accumulate(SgMat<floa
         for (int k = 0; k < 8; k++) r[j] = std::fma(xa[s][m * 8 + k], xb[s][k * 8 + n + j], r[j]);
     sgbar[s]->arrive_and_wait();
     d.e = float2(r[0], r[1]);
+}
+
+// 16 x 16 cooperative matrices (std.gpu.61): every lane holds the whole matrix and stores its 32nd.
+template <class T> struct Coop {
+    T e[16][16];
+    Coop() {}
+    explicit Coop(T v) {
+        for (auto &r : e)
+            for (T &x : r) x = v;
+    }
+};
+typedef Coop<half> coop_half16x16_a;
+typedef Coop<half> coop_half16x16_b;
+typedef Coop<float> coop_float16x16_acc;
+template <class T> [[maybe_unused]] static void coop_load(Coop<T> &m, const T *p, int ld, int cm) {
+    for (int r = 0; r < 16; r++)
+        for (int c = 0; c < 16; c++) m.e[r][c] = cm ? p[c * ld + r] : p[r * ld + c];
+}
+template <class T> [[maybe_unused]] static void coop_store(const Coop<T> &m, T *p, int ld, int cm) {
+    for (int i = my_lane; i < 256; i += 32) p[cm ? i % 16 * ld + i / 16 : i / 16 * ld + i % 16] = m.e[i / 16][i % 16];
+}
+[[maybe_unused]] static void coop_multiply_accumulate(Coop<float> &d, const Coop<half> &a, const Coop<half> &b, const Coop<float> &c) {
+    for (int i = 0; i < 16; i++)
+        for (int j = 0; j < 16; j++) {
+            float s = c.e[i][j];
+            for (int k = 0; k < 16; k++) s = std::fma(float(a.e[i][k]), float(b.e[k][j]), s);
+            d.e[i][j] = s;
+        }
 }
 
 // Runs `groups` threadgroups of `nt` threads (256 at most) of `f(tg, tid, sg, lane)`.
