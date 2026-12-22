@@ -1,9 +1,26 @@
 # conc.task.13: tasks waiting to read a socket give their worker back, so more of them
 # than the pool has threads (64) wait at once and all get their line (#2423).
+use std.io
+use std.net
+use std.time
 N := 150
 
+## A connection to `port`. A failed connect must not end quietly: `accept` would wait for it forever. macOS has 16,384
+## temporary ports and keeps each for 30 s after its connection, so when repeated runs use them up (`Bind`), try again.
+fn open(port int) net.Conn
+    for _ in 0..80
+        c := net.connect("127.0.0.1", port) else err
+            if err.kind != net.NetKind.Bind
+                print("connect {err.kind}")
+                io.exit(1)
+            time.sleep_ms(500)
+            continue
+        return c
+    print("no local port for 40 s")
+    io.exit(1)
+
 fn client(port int) int
-    c := net.connect("127.0.0.1", port) else return -1
+    c := open(port)
     line := c.read_line() else return -2
     (line else "").len()
 
