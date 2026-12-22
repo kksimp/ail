@@ -7,7 +7,8 @@
 ##   f16 weights the weights read from a half-precision copy, so nothing is unpacked (117 MB more a layer)
 ## No build's outputs are checked: only time counts. Then the ALU's own rate: `simdgroup_multiply_accumulate`
 ## of 8 x 8 matrices with 16 accumulators a SIMD group and nothing else, with float and with half operands. Then each matrix
-## shape alone. Run from the repository root: `./ail run tools/gpu/layer/gemmprobe.ail [REPS]`.
+## shape alone. Run from the repository root: `./ail run tools/gpu/layer/gemmprobe.ail [REPS]`. With `sweep`
+## as a second argument it times instead every shape of `gemm_x_pipeline` on the whole layer.
 use std.gpu
 use std.gpu.quant
 use std.env
@@ -79,6 +80,65 @@ fn timed(dev gpu.Device, jobs List[gpu.Job], reps int) float ! gpu.GpuError
         dev.run_all(jobs)?
     (time.mono_ns() - t0).to_float() / 1000000.0 / reps.to_float()
 
+## Every shape of the MLX-shaped product on Q8_0 (`sweep`): tile rows, columns a step, fragments and options. A shape
+## `gemm_x_pipeline` would refuse is left out.
+fn sweep_names() List[str]
+    mut out := List[str]()
+    for bm in [32, 64]
+        for bn in [32, 64, 128]
+            for bk in [32, 64]
+                for hm in ["", " hmma"]
+                    for more in ["", " nopf", " nopf db", " nopf wm1", " nopf wm4", " nopf sgl"]
+                        nb := if more == " nopf db" then 2 else 1
+                        wm := if more == " nopf wm1" then 1 elif more == " nopf wm4" then 4 else 2
+                        fits := bn * bk <= 4096 and nb * (bk + 8) * (bm * 2 + 2 * bn) <= 32768
+                        whole := bm % (8 * wm) == 0 and bn % (32 / wm) == 0
+                        if fits and whole and (more != " nopf sgl" or hm != "")
+                            out.push("{bm} {bn} {bk}{hm}{more} q8")
+    out
+
+fn sweep(
+    dev gpu.Device,
+    shapes List[List[int]],
+    ws List[gpu.Buffer],
+    x gpu.Buffer,
+    bias gpu.Buffer,
+    out gpu.Buffer,
+    macs float,
+    reps int,
+) ! gpu.GpuError
+    mut best := 1000000.0
+    mut best_name := ""
+    for name in sweep_names()
+        g := quant.gemm_x_parse(name)
+        p := quant.gemm_x_pipeline(dev, g)?
+        jobs := [
+            quant.gemm_x_job_q8(
+                p,
+                g,
+                ws[i],
+                x,
+                bias,
+                out,
+                shapes[i][0],
+                shapes[i][1],
+                375,
+                false,
+                shapes[i][0],
+                0,
+                [],
+            )
+            for i in 0..shapes.len()
+        ]
+        # one timed run first: a shape that spills takes a second a run, and gets no more
+        first := timed(dev, jobs, 1)?
+        t := if first > 40.0 then first else timed(dev, jobs, reps)?
+        print("{name}: {t:.2} ms ({2.0 * macs / t / 1000000000.0:.2} TFLOP/s)")
+        if t < best
+            best = t
+            best_name = name
+    print("BEST {best_name}: {best:.2} ms")
+
 fn main() ! gpu.GpuError
     args := env.args()
     reps := if args.len() > 0 then (args[0].to_int() else 10) else 10
@@ -116,6 +176,9 @@ fn main() ! gpu.GpuError
         ws.push(dev.upload(b)?)
         hs.push(dev.upload(h)?)
         macs += (sh[0] * sh[1] * s).to_float()
+    if args.len() > 1 and args[1] == "sweep"
+        sweep(dev, shapes, ws, x, bias, out, macs, reps)?
+        return
     g := quant.GemmX(bm: 64, bn: 64, hmma: true, fmt: 8)
     defs := "#define MX_BM 64\n#define MX_BN 64\n#define MX_HMMA 1\n#define MX_FMT 8\n"
     no_w := swap(
