@@ -408,7 +408,8 @@ offset is the same list on every pass, whatever the loop does to its elements.
 The field load moves in front of the loop (native.fwd.4), and native.bce.11
 then reads the list's length and element pointer once, as for a list
 parameter; it moves before the counted-loop guards too, so the field's list
-loses its checks as a parameter would (native.bce.1, native.bce.19). A binary
+loses its checks as a parameter would (native.bce.1, native.bce.19). A push to
+a list the function made, as a comprehension does, does not stop the move. A binary
 read (`type.bytes.15`) writes nothing and does not stop the move. A value is
 independent of every other (ADR 0060 to 0063): only a store to a field of that offset, or a call that pushes to the list, can change
 which list the field holds or how long it is, and either rules the loop out.
@@ -819,7 +820,9 @@ read before a loop serves the loop's reads of the same memory. A read of a
 struct or tuple field, or of a list's length or elements address, whose value
 is an object on every path (a parameter, a call's result, a field or element)
 and whose memory nothing in the loop may write (no call, no raw store, no
-write to that field) may run once before the loop. Such a read can't trap.
+write to that field) may run once before the loop. Such a read can't trap. A
+push to a list the function made is not such a call for the read of a field:
+that list is an object of its own.
 `AIL_OPT_OFF=fwdalias`, `fwdloop` and `fwdhoist` turn the three parts off.
 *(ADR 1142)*
 
@@ -1327,6 +1330,28 @@ fn main()
     relu(mut y, x)
     print(y)
     print([x[i].max(0.0).sqrt() for i in 0..9])
+```
+
+A comprehension that calls them more than once, or that reads a list through a
+field (native.bce.20), runs on lanes as the index loop does:
+
+```ail tool=perf,--explain,relu_sq,FILE expect=elements rules=native.vec.12
+fn relu_sq(y List[float]) List[float]
+    [y[i].max(0.0) * y[i].max(0.0) for i in 0..y.len()]
+
+fn main()
+    print(relu_sq([1.5, -2.0, 0.5, 3.0, -1.0]))
+```
+
+```ail tool=perf,--explain,with_field,FILE expect=elements rules=native.vec.4,native.bce.20
+struct Layer
+    w List[float]
+
+fn with_field(l Layer, a List[float]) List[float]
+    [a[i] * l.w[i] for i in 0..a.len()]
+
+fn main()
+    print(with_field(Layer(w: [1.0, 2.0, 3.0, 4.0, 5.0]), [1.5, -2.0, 0.5, 3.0, -1.0]))
 ```
 
 **native.vec.13** — The loops of native.vec.6 may also be loops over `i32` elements (type.num.15) whose body
