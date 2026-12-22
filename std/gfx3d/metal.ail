@@ -58,7 +58,7 @@ SHADERS := """
     fragment float4 mesh_f(V in [[stage_in]], constant U& u [[buffer(0)]]) \{
         float3 n = normalize(in.n);
         float lit = u.light.w + u.more.x * max(0.0, -dot(n, u.light.xyz)) + u.more.y;
-        return float4(saturate(u.color.rgb * lit), 1.0);
+        return float4(saturate(u.color.rgb * lit), u.color.a);
     }
     vertex float4 back_v(uint vid [[vertex_id]]) \{
         float2 q = float2((vid << 1) & 2, vid & 2);
@@ -83,14 +83,16 @@ struct Loaded
     indices int
     count int
 
-## The device, the two pipelines, the textures of the last size drawn and the
+## The device, the three pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
 pub struct Metal
     device int
     queue int
     mesh_pso int
+    clear_pso int
     back_pso int
     depth int
+    clear_depth int
     color int
     resolved int
     zbuffer int
@@ -166,7 +168,7 @@ fn error_text(err int) str
         mem.free(cell)
         mem.from_cstr(p)
 
-fn pipeline(device int, library int, vertex str, fragment str) int ! MetalError
+fn pipeline(device int, library int, vertex str, fragment str, blend bool) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
     ff := msg1(library, "newFunctionWithName:", ns_string(fragment))
@@ -179,6 +181,13 @@ fn pipeline(device int, library int, vertex str, fragment str) int ! MetalError
     # MTLPixelFormatDepth32Float is 252.
     msg1(first, "setPixelFormat:", PIXEL_FORMAT)
     msg1(desc, "setDepthAttachmentPixelFormat:", 252)
+    if blend
+        msg1(first, "setBlendingEnabled:", 1)
+        # MTLBlendFactor: one 1, source alpha 4, one minus source alpha 5.
+        msg1(first, "setSourceRGBBlendFactor:", 4)
+        msg1(first, "setDestinationRGBBlendFactor:", 5)
+        msg1(first, "setSourceAlphaBlendFactor:", 1)
+        msg1(first, "setDestinationAlphaBlendFactor:", 5)
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
@@ -223,20 +232,26 @@ pub fn open() Metal ! MetalError
         mem.free(err)
         if library == 0
             return MetalError(why: "std.gfx3d.8: {why}")
-    mesh_pso := pipeline(device, library, "mesh_v", "mesh_f")?
-    back_pso := pipeline(device, library, "back_v", "back_f")?
+    mesh_pso := pipeline(device, library, "mesh_v", "mesh_f", false)?
+    clear_pso := pipeline(device, library, "mesh_v", "mesh_f", true)?
+    back_pso := pipeline(device, library, "back_v", "back_f", false)?
     depth_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
     # MTLCompareFunctionLess is 1.
     msg1(depth_desc, "setDepthCompareFunction:", 1)
     msg1(depth_desc, "setDepthWriteEnabled:", 1)
     depth := msg1(device, "newDepthStencilStateWithDescriptor:", depth_desc)
+    # See-through surfaces are hidden by nearer ones and hide nothing.
+    msg1(depth_desc, "setDepthWriteEnabled:", 0)
+    clear_depth := msg1(device, "newDepthStencilStateWithDescriptor:", depth_desc)
     msg0(depth_desc, "release")
     Metal(
         device: device,
         queue: queue,
         mesh_pso: mesh_pso,
+        clear_pso: clear_pso,
         back_pso: back_pso,
         depth: depth,
+        clear_depth: clear_depth,
         color: 0,
         resolved: 0,
         zbuffer: 0,
@@ -511,12 +526,21 @@ fn Metal.run(
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg1(enc, "setRenderPipelineState:", self.mesh_pso)
         msg1(enc, "setDepthStencilState:", self.depth)
-        for item in scene.items
+        mut blending := false
+        for n in scene.draw_order()
+            item := scene.items[n]
             if item.mesh < 0 or item.mesh >= self.loaded.len()
                 continue
             mesh := self.loaded[item.mesh]
             if mesh.count == 0
                 continue
+            if item.alpha < 1.0 and not blending
+                blending = true
+                msg1(enc, "setRenderPipelineState:", self.clear_pso)
+                msg1(enc, "setDepthStencilState:", self.clear_depth)
+                # Front faces only: MTLWinding counter-clockwise 1, cull back 2.
+                msg1(enc, "setFrontFacingWinding:", 1)
+                msg1(enc, "setCullMode:", 2)
             model := item.model()
             nm := item.normal_matrix()
             mut block := List[float]()
@@ -526,7 +550,8 @@ fn Metal.run(
                 block.push(v)
             for v in nm.m
                 block.push(v)
-            for v in color4(item.color, swap)
+            tint := color4(item.color, swap)
+            for v in [tint[0], tint[1], tint[2], item.alpha.min(1.0)]
                 block.push(v)
             block.push(scene.light.dir.x)
             block.push(scene.light.dir.y)

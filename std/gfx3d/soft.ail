@@ -91,7 +91,18 @@ fn on_screen(c Corner, w int, h int) Dot
     )
 
 fn edge(a Dot, b Dot, x float, y float) float
+    # Two triangles that share an edge must get exactly opposite answers.
+    if a.x > b.x or (a.x == b.x and a.y > b.y)
+        return 0.0 - cross(b, a, x, y)
+    cross(a, b, x, y)
+
+fn cross(a Dot, b Dot, x float, y float) float
     (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+
+## Whether the edge `a b` of a front-facing triangle keeps the pixels exactly
+## on it: its top and left edges do, so a shared edge is blended once.
+fn keeps(a Dot, b Dot) bool
+    b.y > a.y or (b.y == a.y and b.x < a.x)
 
 fn lowest(a float, b float, c float) float
     low := if a < b then a else b
@@ -109,6 +120,10 @@ fn pixel(v float, size int) int
         return size
     0
 
+## `top` laid over `under` with coverage `alpha`.
+fn mix(top u8, under u8, alpha float) u8
+    (top.to_float() * alpha + under.to_float() * (1.0 - alpha) + 0.5).to_int().to_u8()
+
 fn fill_triangle(
     mut px List[u8],
     mut depth List[float],
@@ -123,6 +138,11 @@ fn fill_triangle(
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
         return
+    # A see-through item shows its front faces only, which run anticlockwise
+    # on screen (std.gfx3d.11).
+    clear := item.alpha < 1.0
+    if clear and area > 0.0
+        return
     x0 := pixel(lowest(a.x, b.x, c.x), w)
     y0 := pixel(lowest(a.y, b.y, c.y), h)
     x1 := pixel(highest(a.x, b.x, c.x), w)
@@ -136,17 +156,27 @@ fn fill_triangle(
             wc := edge(a, b, cx, cy) / area
             if wa < 0.0 or wb < 0.0 or wc < 0.0
                 continue
+            if clear
+                if (wa == 0.0 and not keeps(b, c)) or (wb == 0.0 and not keeps(c, a))
+                    continue
+                if wc == 0.0 and not keeps(a, b)
+                    continue
             z := wa * a.z + wb * b.z + wc * c.z
             at := y * w + x
             if z >= depth[at] or z > 1.0
                 continue
-            depth[at] = z
             # Normals are interpolated in world space, so weigh them by 1 / w.
             n := a.n.times(wa * a.iw).plus(b.n.times(wb * b.iw)).plus(c.n.times(wc * c.iw))
             r, g, bl := shade(light, item, n)
-            px[at * 4] = r
-            px[at * 4 + 1] = g
-            px[at * 4 + 2] = bl
+            if item.alpha >= 1.0
+                depth[at] = z
+                px[at * 4] = r
+                px[at * 4 + 1] = g
+                px[at * 4 + 2] = bl
+            else
+                px[at * 4] = mix(r, px[at * 4], item.alpha)
+                px[at * 4 + 1] = mix(g, px[at * 4 + 1], item.alpha)
+                px[at * 4 + 2] = mix(bl, px[at * 4 + 2], item.alpha)
 
 ## The pixels of `scene` as `w * h` RGBA bytes, rows from the top. An instance
 ## whose mesh handle names no mesh is left out.
@@ -160,7 +190,8 @@ pub fn draw(meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, h int) List[u8]
         px[at * 4 + 2] = (back % 256).to_u8()
         px[at * 4 + 3] = 255.to_u8()
     mut depth := [1.0 for _ in 0..w * h]
-    for item in scene.items
+    for n in scene.draw_order()
+        item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
             continue
         mesh := meshes[item.mesh]
@@ -195,7 +226,7 @@ pub fn pick(meshes List[gfx3d.Mesh], scene gfx3d.Scene, x float, y float, w int,
     mut hit := -1
     for n in 0..scene.items.len()
         item := scene.items[n]
-        if item.mesh < 0 or item.mesh >= meshes.len()
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0
             continue
         mesh := meshes[item.mesh]
         mvp := scene.camera.view_proj.mul(item.model())
