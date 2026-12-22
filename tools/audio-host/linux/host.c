@@ -5,7 +5,8 @@
 // Streaming output (std.audio.12): `open_stream RATE CH` -> `ok`, `write BASE64`,
 // `clock`, `pause`, `resume`, `flush` -> `played N buffered M`, `close_stream` -> `ok`.
 // `writef BASE64` queues 32-bit float samples (std.audio.13); the status adds
-// `routes 0` (std.audio.14: ALSA's "default" follows the user's output itself).
+// `routes 0` (std.audio.14: ALSA's "default" follows the user's output itself)
+// and `delay D`, the output's own delay in frames (std.audio.41).
 // Streaming input (std.audio.15): `open_input RATE CH` -> `input RATE CH BT NAME`,
 // `read` -> `dataf RATE CH [BASE64]` (32-bit floats), `close_input` -> `ok`.
 // Audio is little-endian 16-bit PCM, interleaved. The device is "default",
@@ -185,6 +186,7 @@ static struct {
     chunk *head, *tail;
     long total;    // frames accepted since the last flush
     long written;  // frames handed to ALSA since the last flush
+    long delay;    // frames between leaving ALSA's buffer and being heard, last measured
     double nplayed;
     struct timespec last;
 } S = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
@@ -258,11 +260,20 @@ static void print_status(void) {
         if (st == SND_PCM_STATE_PREPARED) d = S.written;
         else if (st != SND_PCM_STATE_RUNNING && st != SND_PCM_STATE_PAUSED) d = 0;
         else if (snd_pcm_delay(S.pcm, &d) < 0 || d < 0) d = 0;
+        else {
+            // ALSA's delay counts its buffer too: what is over is the output's own (std.audio.41).
+            snd_pcm_uframes_t size = 0, period = 0;
+            snd_pcm_sframes_t av = snd_pcm_avail_update(S.pcm);
+            if (av >= 0 && snd_pcm_get_params(S.pcm, &size, &period) == 0) {
+                long over = (long)d - ((long)size - (long)av);
+                S.delay = over > 0 ? over : 0;
+            }
+        }
         played = S.written - (long)d;
         if (played < 0) played = 0;
         if (played > S.written) played = S.written;
     }
-    printf("played %ld buffered %ld routes 0\n", played, S.total - played);
+    printf("played %ld buffered %ld routes 0 delay %ld\n", played, S.total - played, S.delay);
     fflush(stdout);
 }
 
@@ -284,7 +295,7 @@ static void stream_open(unsigned rate, unsigned ch) {
     stream_close();
     S.null = null_mode;
     S.paused = S.quit = 0;
-    S.total = S.written = 0;
+    S.total = S.written = S.delay = 0;
     S.nplayed = 0;
     S.rate = rate;
     S.ch = ch;
