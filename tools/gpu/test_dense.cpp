@@ -131,8 +131,8 @@ int main() {
     double worst = 0.0;
     int bad = 0;
     for (const Case &cs : cases) bad += product(cs, rng, worst);
-    printf("dense_gemm bf16 %d half %d gelu %d tile %d x %d wm %d sg %d: worst %.3e, %d bad\n", DN_BF16, DN_HALF, DN_GELU, DN_BM, DN_BN,
-           DN_WM, DN_SG, worst, bad);
+    printf("dense_gemm bf16 %d half %d gelu %d tile %d x %d wm %d sg %d coop %d: worst %.3e, %d bad\n", DN_BF16, DN_HALF, DN_GELU, DN_BM, DN_BN,
+           DN_WM, DN_SG, DN_COOP, worst, bad);
     const Case ones[] = {
         {5, 2100, 1, 3, 5, 0, true},  {4, 2048, 1, 0, 9, 4, false}, {7, 4099, 1, 1, 8, 1, true, true}, {1, 1, 1, 5, 1, 0, true},
         {3, 6, 1, 0, 3, 0, false, true}, {2, 261, 1, 2, 2, 0, true},

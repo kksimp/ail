@@ -31,6 +31,36 @@
             for (int i = 0; i < DN_RM; i++)
                 for (int j = 0; j < DN_RN; j++) acc[i * DN_RN + j] = fma(a[i], b[j], acc[i * DN_RN + j]);
         }
+#elif DN_COOP
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int q = 0; q < DN_NX; q++) {
+            int e = int(tid) + DN_NT * q;
+            int at = e / 8 * DN_LD + e % 8 * 4;
+            if (e < DN_BM * 8) {
+                xs[at] = half(u[q].x);
+                xs[at + 1] = half(u[q].y);
+                xs[at + 2] = half(u[q].z);
+                xs[at + 3] = half(u[q].w);
+            }
+        }
+        for (int q = 0; q < DN_NW; q++) {
+            int e = int(tid) * DN_NW + q;
+            int at = e / 8 * DN_LD + e % 8 * 4;
+            ws[at] = half(v[q].x);
+            ws[at + 1] = half(v[q].y);
+            ws[at + 2] = half(v[q].z);
+            ws[at + 3] = half(v[q].w);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int kk = 0; kk < 32; kk += 16) {
+            coop_half16x16_a a[DN_CM];
+            coop_half16x16_b bm[DN_CN];
+            for (int i = 0; i < DN_CM; i++) coop_load(a[i], xs + (tm + 16 * i) * DN_LD + kk, DN_LD, 0);
+            // the tile's rows are the columns of the product's right side
+            for (int j = 0; j < DN_CN; j++) coop_load(bm[j], ws + (tn + 16 * j) * DN_LD + kk, DN_LD, 1);
+            for (int i = 0; i < DN_CM; i++)
+                for (int j = 0; j < DN_CN; j++) coop_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+        }
 #else
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int q = 0; q < DN_NX; q++) {

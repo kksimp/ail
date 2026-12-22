@@ -8,15 +8,16 @@ python3 -I tools/gpu/gen_conv_msl.py --check
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 python3 -I tools/gpu/gen_conv_msl.py --text2d | sed -e '/^#include/d' -e '/^using namespace metal;/d' -e '/_Pragma/s/_Pragma.*//' \
-    -e 's/<thread /</g' -e 's/^    threadgroup float \([a-z]*\)\[/    static float \1[/' > "$out/conv2d.cpp.h"
-[ "$(grep -c '^    static float' "$out/conv2d.cpp.h")" = 1 ]
+    -e 's/<thread /</g' -e 's/^    threadgroup \(half\|float\) \([a-z]*\)\[/    static \1 \2[/' > "$out/conv2d.cpp.h"
+[ "$(grep -c '^    static ' "$out/conv2d.cpp.h")" = 4 ]
 for kind in "0 0" "1 0" "0 1" "1 1"; do
     read -r f32 half <<<"$kind"
-    for tile in "32 64 0" "32 64 1" "64 32 0" "64 32 1" "128 128 1 1" "256 32 1 1" "64 64 1 1" "128 64 1 1"; do
-        read -r bm bn sg plain <<<"$tile"
-        [ "$half" = 1 ] && [ -n "$plain" ] && continue
+    for tile in "32 64 0" "32 64 1" "64 32 0" "64 32 1" "128 128 1 1" "256 32 1 1" "64 64 1 1" "128 64 1 1" "32 64 1 0 1" "64 64 1 0 1" "128 64 1 0 1" "128 128 1 0 1"; do
+        read -r bm bn sg plain coop <<<"$tile"
+        [ "$half" = 1 ] && [ "${plain:-0}" = 1 ] && continue
+        [ "$half" = 0 ] && [ -n "$coop" ] && continue
         g++ -O1 -g -std=c++20 -pthread -Wno-attributes -fno-strict-aliasing -fsanitize=address,undefined -DDN_F32=$f32 \
-            -DDN_HALF=$half -DDN_BM=$bm -DDN_BN=$bn -DDN_SG=$sg -DDN_PLAIN=${plain:-0} -Itools/gpu -I"$out" -o "$out/conv2d" tools/gpu/test_conv2d.cpp
+            -DDN_HALF=$half -DDN_BM=$bm -DDN_BN=$bn -DDN_SG=$sg -DDN_PLAIN=${plain:-0} -DDN_COOP=${coop:-0} -Itools/gpu -I"$out" -o "$out/conv2d" tools/gpu/test_conv2d.cpp
         "$out/conv2d"
     done
 done

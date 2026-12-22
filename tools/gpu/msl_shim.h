@@ -103,6 +103,31 @@ template <class A, class B> static void simdgroup_multiply_accumulate(SgMat<floa
     d.e = float2(r[0], r[1]);
 }
 
+// 16 x 16 cooperative matrices (std.gpu.61): each lane holds a whole operand and keeps 8 of an accumulator's numbers.
+struct CoopHalf { float e[16][16]; };
+struct coop_half16x16_a : CoopHalf {};
+struct coop_half16x16_b : CoopHalf {};
+struct coop_float16x16_acc {
+    float e[8];
+    coop_float16x16_acc() {}
+    explicit coop_float16x16_acc(float v) { for (float &x : e) x = v; }
+};
+[[maybe_unused]] static void coop_load(CoopHalf &m, const half *p, int ld, int col) {
+    for (int i = 0; i < 16; i++)
+        for (int j = 0; j < 16; j++) (col ? m.e[j][i] : m.e[i][j]) = float(p[i * ld + j]);
+}
+[[maybe_unused]] static void coop_store(const coop_float16x16_acc &m, float *p, int ld, int) {
+    for (int q = 0; q < 8; q++) p[(my_lane + 32 * q) / 16 * ld + my_lane % 16] = m.e[q];
+}
+[[maybe_unused]] static void coop_multiply_accumulate(coop_float16x16_acc &d, const coop_half16x16_a &a, const coop_half16x16_b &b,
+                                                      const coop_float16x16_acc &c) {
+    for (int q = 0; q < 8; q++) {
+        float s = c.e[q];
+        for (int k = 0; k < 16; k++) s = std::fma(a.e[(my_lane + 32 * q) / 16][k], b.e[k][my_lane % 16], s);
+        d.e[q] = s;
+    }
+}
+
 // Runs `groups` threadgroups of `nt` threads (256 at most) of `f(tg, tid, sg, lane)`.
 template <class F> [[maybe_unused]] static void run_groups(int groups, F f, int nt = 128) {
     for (int tg = 0; tg < groups; tg++) {
