@@ -1402,3 +1402,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1653](1653-frames-start-zeroed.md) | Native stack frames start zeroed, so the conservative stack scan does not keep a returned call's garbage (`mem.gc.12`) *(delegated)* | Accepted | 2026-12-19 |
 | [1656](1656-mm32-pack.md) | `mm32_pack` and `mm32_panels_packed`: `mm32_panels` with heads packed once for several ranges of rows; same bits (type.bytes.100) *(delegated)* | Accepted | 2026-12-20 |
 | [1665](1665-std-app-menu-bar-and-file-drop.md) | `std.app`: a native menu bar with shortcuts (`App.menu_bar`, std.app.50) and files dropped on the window as `open` events (`App.drops`, std.app.51), both reachable through attach input *(delegated)* | Accepted | 2026-12-22 |
+| [1690](1690-std-app-tick.md) | `std.app`: `App.tick_ms` gives timed `tick` events with the seconds since the last one, from the wait in `run` and not a task (std.app.52) *(delegated)* | Accepted | 2026-12-22 |

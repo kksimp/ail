@@ -417,6 +417,7 @@ pub struct Event
     ## drawn; views that arrive before one frame is drawn share it, so it is the last of them.
     pub frame int = 0
     ## For `presented`: the host's monotonic clock in milliseconds when the frame was drawn.
+    ## For `tick`: the program's, when it fired (std.app.52).
     pub at float = 0.0
     ## For `start` (std.app.45): whether the host can post system notifications.
     pub notify bool = false
@@ -636,6 +637,8 @@ pub enum EventKind
     ## A file the system asks the app to open (std.app.46), or one dropped on the
     ## window (std.app.51): `text` is its path.
     Open
+    ## The app's timer (std.app.52, `App.tick_ms`): `dx` is the seconds since the last one.
+    Tick
     Other
 
 ## The kind named `name` on the wire, or `Other`.
@@ -667,6 +670,7 @@ pub fn kind_of(name str) EventKind
         "measured" => EventKind.Measured
         "presented" => EventKind.Presented
         "compose" => EventKind.Compose
+        "tick" => EventKind.Tick
         "exited" => EventKind.Exited
         "open" => EventKind.Open
         _ => EventKind.Other
@@ -702,6 +706,7 @@ pub fn kind_name(kind EventKind) str
         EventKind.Compose => "compose"
         EventKind.Exited => "exited"
         EventKind.Open => "open"
+        EventKind.Tick => "tick"
         EventKind.Other => ""
 
 ## Why an app couldn't run (std.app.9, ADR 1068).
@@ -860,6 +865,12 @@ pub fn dropped(id str, path str, x float, y float) Event
     e.y = y
     e
 
+## A tick `seconds` after the last one (std.app.52), for tests.
+pub fn tick(seconds float) Event
+    mut e := event(EventKind.Tick)
+    e.dx = seconds
+    e
+
 ## Where tasks post events into a running app (std.app.14): `post` queues
 ## an `external` event that `update` handles in turn with the host's.
 pub struct Inbox
@@ -937,6 +948,10 @@ pub trait App
     ## event with the canvas and the point it fell on (std.app.51).
     fn drops(self) bool
         false
+    ## The milliseconds between `tick` events while the app animates, 0 for none;
+    ## read after each `update`, so a change starts, retimes or stops them (std.app.52).
+    fn tick_ms(self) int
+        0
 
 fn indent(depth int) str
     "  ".repeat(depth)
@@ -1179,6 +1194,7 @@ pub fn new_inbox() Inbox
 ## Runs `a` as `run_host` does, with events from `inbox`, which the program
 ## made with `inbox()` and gave to its own tasks.
 pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
+    mut clock := Ticker(every: 0, last_ns: 0, due_ns: 0, just: false)
     mut c := proc.start(cmd, args) else err
         return AppError(kind: Start, message: "{err}")
     # std.app.50: the menu bar goes first, so the window opens with it.
@@ -1261,11 +1277,54 @@ pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
             ev = queued[0]
             queued = queued[1..]
         else
-            ev = inbox.ch.recv() else return gone(move c)
+            ev = clock.next(inbox, a.tick_ms())
     c.stdin.close()
     for line in c.err
         io.eprint(line)
     proc.wait(move c) else 0
+
+## The app's timer in `run_with` (std.app.52): there is no task and no queue of its own,
+## only a limit on how long the loop waits for the next event.
+struct Ticker
+    ## The interval in milliseconds; 0 while off.
+    every int
+    last_ns int
+    due_ns int
+    ## Whether the last event was a tick; then events that wait go first.
+    just bool
+
+## The next event for `update` when the app asks for a tick each `ms`: one from `inbox`, or
+## a tick that is due. A tick never comes before an event that waited through the last one,
+## so an app slower than its interval still hears its window.
+fn Ticker.next(mut self, inbox Inbox, ms int) Event
+    if ms <= 0
+        self.every = 0
+        self.just = false
+        return inbox.ch.recv() else event(EventKind.Exited)
+    step := ms * 1000000
+    mut now := time.mono_ns()
+    if ms != self.every
+        if self.every == 0
+            self.last_ns = now
+        self.every = ms
+        self.due_ns = now + step
+        self.just = false
+    if self.just or now < self.due_ns
+        self.just = false
+        # Rounded up, so the wait never ends just before the tick is due.
+        left := if now < self.due_ns then (self.due_ns - now + 999999) / 1000000 else 0
+        if ev := inbox.ch.recv_for(left)
+            return ev
+        now = time.mono_ns()
+    mut e := tick((now - self.last_ns).to_float() / 1000000000.0)
+    e.at = now.to_float() / 1000000.0
+    self.last_ns = now
+    # A steady beat; ticks missed while the app was busy are skipped, not sent in a burst.
+    self.due_ns += step
+    if self.due_ns <= now
+        self.due_ns = now + step
+    self.just = true
+    e
 
 ## Reads the host's lines into `inbox` as events until it exits, then posts
 ## `exited` (std.app.14).

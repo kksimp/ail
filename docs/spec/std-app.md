@@ -120,7 +120,7 @@ passes each event to `update` in order, with no host, and returns
 and `view` without a window. *(ADR 0838)*
 
 **std.app.12** — `app.run_host`, and so `app.run`, has the effect `app`
-(`eff.infer.4`) as well as `proc` and `io`; `app` is a capability, so
+(`eff.infer.4`) as well as `proc`, `io` and `clock` (for std.app.52); `app` is a capability, so
 `ail run --deny app` rejects a program that opens a window
 (`eff.cap.1`). `script`, `outline` and the builders have no effects.
 *(ADR 0838)*
@@ -462,7 +462,48 @@ something dragged that is no file on this computer gives no event. The drop brin
 the front. While `drops` is `false` the window refuses files. `dropped(id, path, x, y) Event` is one,
 for tests. *([ADR 1665](../decisions/1665-std-app-menu-bar-and-file-drop.md))*
 
+**std.app.52** — `trait App` has `tick_ms(self) int` (default `0`). While it is above 0, `run`
+gives `update` a `tick` event every that many milliseconds, with `dx` the seconds since the last one
+(since ticks began, for the first), so an animation moves by `dx` and not by a count of ticks. `run`
+reads `tick_ms` after each `update`: a change starts, retimes or stops the ticks, and 0 or less means
+none. The host has no part in it.
+
+- Ticks keep a steady beat. Those missed while the app was busy are skipped, never sent in a burst;
+  the next `dx` covers them.
+- After a tick, events that already wait go first, so an app whose `update` takes longer than its
+  interval still hears its window.
+- `at` is the program's monotonic clock (std.time.3) in milliseconds.
+- For drawing in step with the screen, use `vsync` (std.gfx.8) instead.
+
+`tick(seconds) Event` is one, for `script` and tests, which run no timer.
+*([ADR 1690](../decisions/1690-std-app-tick.md))*
+
 ## Examples
+
+```ail rules=std.app.52
+use std.app
+
+struct Fade
+    alpha float
+
+impl app.App for Fade
+    fn update(mut self, ev app.Event)
+        if ev.kind == app.EventKind.Tick
+            alpha += ev.dx * 2.0
+
+    fn view(self) app.Node
+        app.label("alpha {alpha}")
+
+    fn tick_ms(self) int
+        if alpha < 1.0 then 16 else 0
+
+fn main()
+    mut f := Fade(alpha: 0.0)
+    print(app.script(mut f, [app.tick(0.25)])[0])
+    assert_eq(f.tick_ms(), 16)
+    f.update(app.tick(0.25))
+    assert_eq(f.tick_ms(), 0)
+```
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11
 use std.app
