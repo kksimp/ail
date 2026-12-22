@@ -1,0 +1,136 @@
+## `for x in xs` gives the elements `xs` had when the loop started, also when the body changes one through
+## the list (expr.loop.4, #2910).
+struct P
+    v int
+
+struct Node
+    v int
+    kids List[P]
+
+struct Tree
+    nodes List[Node]
+    n int
+
+fn Tree.bump(mut self, i int)
+    self.nodes[i].v += 10
+    self.nodes[i].kids[0].v += 100
+
+fn Tree.walk(mut self) str
+    mut out := ""
+    for x in self.nodes
+        self.bump(0)
+        self.bump(1)
+        out = "{out} {x.v}/{x.kids[0].v}"
+    out
+
+fn Tree.walk_kids(mut self) str
+    mut out := ""
+    for k in self.nodes[1].kids
+        self.bump(1)
+        out = "{out} {k.v}"
+    out
+
+## The field named without `self`.
+fn Tree.bare(mut self) str
+    mut out := ""
+    for x in self.nodes
+        self.bump(1)
+        out = "{out} {x.v}"
+    out
+
+fn Tree.grow(mut self) int
+    mut seen := 0
+    for x in self.nodes
+        self.nodes.push(Node(v: x.v, kids: []))
+        seen += 1
+    seen
+
+## Through a `mut` parameter.
+fn grow_all(mut t Tree, by int) str
+    mut out := ""
+    for x in t.nodes
+        t.bump(1)
+        bump_tree(mut t, by)
+        out = "{out} {x.v}"
+    out
+
+fn bump_tree(mut t Tree, by int)
+    for i in 0..t.nodes.len()
+        t.nodes[i].v += by
+
+struct Cell
+    tree Tree
+
+## Another name for the same `ref`.
+fn shared_cell(a ref Cell, b ref Cell) str
+    mut out := ""
+    for x in a.tree.nodes
+        poke(b)
+        out = "{out} {x.v}"
+    out
+
+fn poke(c ref Cell)
+    c.tree.nodes[1].v = 70
+
+fn set_all(mut ps List[P], v int)
+    for mut p in ps
+        p.v = v
+
+fn tree() Tree
+    Tree(nodes: [Node(v: 1, kids: [P(v: 1)]), Node(v: 2, kids: [P(v: 2)])], n: 0)
+
+fn main()
+    mut xs := [P(v: 1), P(v: 2)]
+    for p in xs
+        xs[0].v = 9
+        xs[1].v = 9
+        print("index {p}")
+    print("{xs}")
+
+    xs = [P(v: 1), P(v: 2)]
+    for p in xs
+        set_all(mut xs, 7)
+        print("mut arg {p}")
+
+    xs = [P(v: 1), P(v: 2)]
+    for i, p in xs.enumerate()
+        xs[1].v += 5
+        print("enumerate {i} {p}")
+
+    for p in xs.reversed()
+        xs[0].v = 0
+        print("reversed {p}")
+
+    xs = [P(v: 1), P(v: 2)]
+    for p in xs
+        mut q := xs.pop() else P(v: 0)
+        q.v = 50
+        print("pop {p} {q}")
+
+    mut deep := [[P(v: 1)], [P(v: 2)]]
+    for row in deep
+        deep[1][0].v = 9
+        print("rows {row}")
+
+    mut t := tree()
+    print("field{t.walk()}")
+    t = tree()
+    print("kids{t.walk_kids()}")
+    t = tree()
+    print("bare{t.bare()}")
+    t = tree()
+    print("mut param{grow_all(mut t, 3)} {t.nodes[1].v}")
+    c := ref Cell(tree: tree())
+    print("ref{shared_cell(c, c)} {c.tree.nodes[1].v}")
+    t = tree()
+    print("grow {t.grow()} {t.nodes.len()}")
+
+    mut m := {"a": P(v: 1), "b": P(v: 2)}
+    for v in m.values()
+        m["a"].v = 9
+        m["b"].v = 9
+        print("values {v}")
+    m = {"a": P(v: 1), "b": P(v: 2)}
+    for k, v in m
+        m["b"].v = 9
+        print("pairs {k} {v}")

@@ -410,7 +410,7 @@ fn lower_unoptimized(
         fl: new_fn_lit_state(),
         map_memo: no_map_memo(),
         flat: flat0,
-        lay: new_layouts(taken_fields(srcs)),
+        lay: new_layouts(taken_fields(srcs), elem_writes(srcs)),
     )
     build_phase("sources prepared")
     l.note_lazy_names(srcs)
@@ -1577,6 +1577,9 @@ fn Lower.lower_for(
     mutable bool,
     fpos ast.Pos,
 )
+    if field := self.bare_field(iter)
+        self.lower_for(var, field, body, mutable, fpos)
+        return
     if self.lower_chars_for(var, iter, body, mutable, fpos)
         return
     if self.lower_lines_for(var, iter, body, mutable, fpos)
@@ -1628,9 +1631,12 @@ fn Lower.lower_for(
             shared := (mutates(body, iter) or self.header_shared(l.id, body))
                 and not self.reads_apart(iter, body)
             if shared and l.id == l0.id and not mutable and not self.fixed_place(iter)
-                list = self.copy_list(l)
+                list = self.loop_list(iter, l, e, body)
                 copied = true
                 self.note_call_copy(iter, l.id, list, body)
+            elif self.built_change(iter, e, body)
+                list = self.copy_value(l)
+                copied = true
             lo = self.konst(0, Ty.Int)
             hi = self.op("len", [list], Ty.Int)
     self.nvars += 1
