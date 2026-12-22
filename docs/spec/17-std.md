@@ -1909,12 +1909,14 @@ seconds later if it still runs, so a tool that cleans up on `SIGTERM` (stops
 its own children) can. The call then fails with `ProcError` of kind
 `over_memory`: `run_with` and `run_bytes_with` after the child has exited,
 `wait` for a `start_with` child; what the child wrote before stays readable from
-`out` and `err`. Only the child itself is measured, not processes it starts; on
-Windows a shell's `exec` starts another process, so the limit does not cover the
-program it names. A limit of 0 or less traps. Needs the `proc` and `io`
-capabilities. *(ADR 1640)*
+`out` and `err`. On Linux and macOS only the child itself is measured, not
+processes it starts. On Windows the child and every process it starts are
+measured together and ended together, at once, and a time limit or `kill` ends
+them all too: `exec` in a Windows `sh` starts a second process, so the child alone
+is not the program that grows. A limit of 0 or less traps. Needs the `proc` and
+`io` capabilities. *(ADR 1640, ADR 1694)*
 
-```ail rules=std.proc.22
+```ail norun rules=std.proc.22
 use std.proc
 
 fn main() !
