@@ -1407,3 +1407,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1688](1688-gpu-window-and-q8-mlx-product.md) | A window for `attn_flash_mx` (`FlashMx.win`) and Q8_0 weights in the MLX-shaped product (`GemmX.fmt`, `gemm_x_job_q8`) (std.gpu.55) *(delegated)* | Accepted | 2026-12-22 |
 | [1682](1682-std-gpu-dense.md) | `std.gpu.dense`: products over f16 and bf16 weights with f32 sums, an erf GELU, and one head's attention weights read back (std.gpu.68) *(delegated)* | Accepted | 2026-12-22 |
 | [1687](1687-std-gpu-conv-2d.md) | `std.gpu.conv`: a 2-D product (`open2`, `Shape2`) with strides, padding and dilation on both sides, transposed convolutions, f16 weights (std.gpu.69) *(delegated)* | Accepted | 2026-12-22 |
+| [1659](1659-socket-slots-reused.md) | A closed socket's table slot goes to the next socket; its handle carries a reuse count, so a stale handle stays `closed` (std.net.12) *(delegated)* | Accepted | 2026-12-22 |
