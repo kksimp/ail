@@ -3,7 +3,8 @@
 ## (`codegen.add_v32`); one the allocator spills is not stored but rebuilt at each use (`REMAT`, the cheapest value to
 ## spill): `Gen.vreg` loads it and `vfma` takes it as its memory operand. A vector loop with many constants (the `exp` of
 ## vecexp.ail has about 40) then no longer builds and stores the ones that do not fit on every entry (kksimp/ail#2608).
-## The lanes are the same bits. ARM64 keeps its `vsplat`s (32 vector registers).
+## The lanes are the same bits: a splat of singles (`imm` 3) takes the constant's single in each 32-bit lane. ARM64
+## keeps its `vsplat`s (32 vector registers).
 use mir
 use codegen
 
@@ -47,9 +48,19 @@ fn vconsts(f0 mir.Func) mir.Func
             i := f.blocks[b].insts[k]
             if i.op == "vsplat" and i.dst >= 0 and cand[i.dst]
                 mut c := mir.inst(i.dst, "vconst", [])
-                c.imm = bits[i.arg(0)]
+                # A single in each lane (`imm` 3, `Gen.splat_single`): the double's single, in both halves.
+                c.imm = if i.imm == 3 then vconst_single_pair(bits[i.arg(0)]) else bits[i.arg(0)]
                 f.blocks[b].insts[k] = c
     f
+
+## The double of the 64 bits `x` rounded to a single, whose 32 bits fill both halves of the result.
+fn vconst_single_pair(x int) int
+    mut d := List[u8]()
+    d.push_i64_le(x)
+    mut s := List[u8]()
+    s.push_f32_le(d.f64_le(0))
+    s.push_f32_le(d.f64_le(0))
+    s.i64_le(0)
 
 ## Whether operand `k` of `i` is read through `Gen.vreg` (or is `vfma`'s addend): the vector operations of gen_vec.ail.
 fn vconst_reads(i mir.Inst, k int) bool
