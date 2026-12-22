@@ -1,0 +1,69 @@
+# mem.gc.11, kksimp/ail#2969: a low-pause mark ends while every worker is busy
+# and a blocked thread holds the last of its work. The main thread moves old
+# rows over each other while a mark runs (store barriers that queue work on its
+# own mark stack), then sleeps holding that work. No worker is idle to take it
+# (#2519), so the mark ran on to its hard limit, and all the workers allocated
+# until then counted as live.
+use std.gc
+
+## Allocate, keeping nothing, until `stop` is 1. Once `armed` is set, the live
+## bytes that collection leaves go to `left`.
+fn churn(armed Atomic[int], left Atomic[int], stop Atomic[int]) int
+    mut n := 0
+    while stop.load() == 0
+        for i in 0..1000
+            xs := [i, i + 1, i + 2, n]
+            n += xs.len() % 3
+        at := armed.load()
+        if at > 0
+            s := gc.stats()
+            if (s.get("collections") else 0) >= at and armed.cas(at, 0)
+                left.store(s.get("live_bytes") else 0)
+    n
+
+fn main() !
+    # Listening picks the low-pause collector (mem.gc.11).
+    l := net.listen("127.0.0.1:0")?
+    # A mark starts every 160 MB, should end within 40 MB more, and must by 80.
+    gc.tune(200, 0)
+    n := 200_000
+    mut live := List[List[int]]()
+    for i in 0..n
+        live.push([i, i, i])
+    armed := Atomic(0)
+    left := Atomic(0)
+    stop := Atomic(0)
+    g := TaskGroup[int]()
+    for _ in 0..64
+        g.add(spawn churn(armed, left, stop))
+    mut over := 0
+    for _ in 0..6
+        # A mark has started when the pause total moves while the count of
+        # collections stays (mem.gc.8). The default collector (`--gc default`)
+        # never shows one: the loop ends after three collections.
+        first := gc.stats().get("collections") else 0
+        mut c0 := -1
+        mut p0 := 0
+        mut started := false
+        while not started and c0 < first + 3
+            s := gc.stats()
+            c := s.get("collections") else 0
+            p := s.get("pause_us") else 0
+            started = c == c0 and p != p0
+            c0 = c
+            p0 = p
+        # Old rows from the end of the list, not yet marked: no allocation here.
+        for j in 0..200
+            live[n - 1 - j] = live[j]
+        armed.store(c0 + 1)
+        while armed.load() != 0
+            time.sleep_ms(20)
+        if left.load() > 90_000_000
+            over += 1
+    stop.store(1)
+    print(g.wait_all()?.len())
+    # About 25 MB are live. Before, at least four of the six collections left
+    # more than 90 MB; now none does, but a loaded machine may slow a mark or two.
+    print(over <= 2)
+    print(live.len())
+    l.close()

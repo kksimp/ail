@@ -56,6 +56,8 @@ fn main() ! render.RenderError
     words := [
         spirv.shadow_vertex_words(),
         spirv.shadow_fragment_words(),
+        spirv.lit_vertex_words(),
+        spirv.lit_fragment_words(),
         spirv.overlay_vertex_words(),
         spirv.overlay_fragment_words(),
     ]
@@ -69,6 +71,85 @@ fn main() ! render.RenderError
     glass(mut r, cube, small, light, front)?
     wires()
     shade(mut r)?
+    skin(mut r)?
+    motion(mut r)?
+    lamps(mut r)?
+
+## A bar stood up by pitch and roll, a camera that circles it, and a mesh
+## replaced and removed (std.gfx3d.19, .20).
+fn motion(mut r render.Renderer) ! render.RenderError
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.25, diffuse: 0.75)
+    bar := r.add_mesh(gfx3d.box(3.0, 0.4, 0.4))
+    cam := gfx3d.orbit(origin, 5.0, 0.0, 0.0, 60.0, 1.0)
+    flat := gfx3d.Instance(mesh: bar, at: origin, color: 0x00ff00)
+    mut upright := flat
+    upright.roll = float.PI / 2.0
+    mut away := flat
+    away.turn = float.PI / 2.0
+    away.pitch = float.PI / 2.0
+    for item in [flat, upright, away]
+        img := r.render(
+            gfx3d.Scene(camera: cam, items: [item], light: light, background: 0),
+            64,
+            64,
+        )?
+        print("{at_pixel(img, 45, 32)} {at_pixel(img, 32, 19)}")
+    above := gfx3d.orbit(origin, 5.0, 1.0, 2.0, 60.0, 1.0)
+    print((above.depth_of(origin) * 1000.0).round())
+    one := gfx3d.Scene(camera: cam, items: [flat], light: light, background: 0)
+    r.update_mesh(bar, gfx3d.box(0.4, 3.0, 0.4))?
+    img := r.render(one, 64, 64)?
+    print("{at_pixel(img, 45, 32)} {at_pixel(img, 32, 19)}")
+    r.remove_mesh(bar)?
+    gone := r.render(one, 64, 64)?
+    print("{at_pixel(gone, 32, 32)} {r.pick(one, 32.0, 32.0, 64, 64) else -1}")
+
+## A red lamp over a grey floor, then the floor shiny, then a lamp out of reach
+## (std.gfx3d.21, .22).
+fn lamps(mut r render.Renderer) ! render.RenderError
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    floor := r.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 4.0, 4.0), origin, 50.0, 1.0)
+    if eye := cam.eye()
+        print("{(eye.y * 1000.0).round()} {(eye.z * 1000.0).round()}")
+    print((cam.towards(origin).y * 1000.0).round())
+    red := gfx3d.PointLight(at: gfx3d.v3(0.0, 1.1, 0.0), color: 0xff0000, reach: 3.0)
+    far := gfx3d.PointLight(at: gfx3d.v3(0.0, 9.0, 0.0), reach: 2.0)
+    for points, shine in [([red], 0.0), ([red], 1.0), ([far], 0.0)]
+        light := gfx3d.Light(
+            dir: gfx3d.v3(0.0, -1.0, 0.0),
+            ambient: 0.2,
+            diffuse: 0.2,
+            points: points,
+        )
+        item := gfx3d.Instance(mesh: floor, at: origin, color: 0x808080, shine: shine, gloss: 4.0)
+        scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
+        img := r.render(scene, 64, 64)?
+        print("{at_pixel(img, 32, 32)} {at_pixel(img, 32, 20)} {scene.needs_lamps()} {gfx3d.MAX_POINT_LIGHTS}")
+
+## A box wrapped in a picture, red on the left and blue on the right, tinted by
+## the instance's color (std.gfx3d.17).
+fn skin(mut r render.Renderer) ! render.RenderError
+    mut pixels := List[u8]()
+    for y in 0..4
+        for x in 0..4
+            pixels.extend(if x < 2 then [200.to_u8(), 0.to_u8()] else [0.to_u8(), 0.to_u8()])
+            pixels.extend(if x < 2 then [0.to_u8(), 255.to_u8()] else [200.to_u8(), 255.to_u8()])
+    picture := image.image(4, 4, bytes.from_list(pixels)) else err
+        return render.RenderError(why: err.why)
+    made := gfx3d.texture(picture)
+    print("{made.levels.len()} {made.levels[2].pixel(0, 0).to_hex()} {gfx3d.TEXTURE_SIZE}")
+    cube := r.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    paint := r.add_texture(picture)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), origin, 60.0, 1.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.25, diffuse: 0.75)
+    for tint in [0xffffff, 0x808080]
+        item := gfx3d.Instance(mesh: cube, at: origin, color: tint, texture: paint)
+        scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
+        img := r.render(scene, 64, 64)?
+        print("{at_pixel(img, 20, 32)} {at_pixel(img, 44, 32)}")
 
 ## The floor under a floating box is lit by the ambient light alone when the
 ## light casts shadows (std.gfx3d.14).
