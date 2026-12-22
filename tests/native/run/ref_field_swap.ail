@@ -1,0 +1,93 @@
+# A loop that replaces, grows or shrinks a list kept in a struct, through a `ref` or a `mut` variable: every read sees
+# the list as it is then (native.bce.6, mem.layout.7, own.ref.7).
+struct Model
+    n int
+    pk List[int]
+    qk List[int]
+
+fn swap_in(m ref Model, words int) int
+    mut s := 0
+    for w in 0..words
+        s += m.pk[w]
+        m.pk = [w, 100, 200, 300]
+    s
+
+fn grow(m ref Model, words int) int
+    mut s := 0
+    for w in 0..words
+        m.pk.push(1000 + w)
+        s += m.pk[2 + w]
+    s
+
+fn shrink(m ref Model, words int) int
+    mut s := 0
+    for w in 0..words
+        s += m.pk[w]
+        m.pk.pop()
+        m.pk.pop()
+    s
+
+struct One
+    pk List[int]
+
+fn swap1(m ref One, words int) int
+    mut s := 0
+    for w in 0..words
+        s += m.pk[w]
+        m.pk = [w, 100, 200, 300]
+    s
+
+fn grow1(m ref One, words int) int
+    mut s := 0
+    for w in 0..words
+        m.pk.push(1000 + w)
+        s += m.pk[2 + w]
+    s
+
+fn swapv(m0 Model, words int) int
+    mut m := m0
+    mut s := 0
+    for w in 0..words
+        s += m.pk[w]
+        m.pk = [w, 100, 200, 300]
+    s
+
+fn growv(m0 Model, words int) int
+    mut m := m0
+    mut s := 0
+    for w in 0..words
+        m.pk.push(1000 + w)
+        s += m.pk[2 + w]
+    s
+
+## Two `ref`s that are one object.
+fn two(a ref Model, b ref Model, words int) int
+    mut s := 0
+    for w in 0..words
+        s += a.pk[w]
+        b.pk = [w, 100, 200, 300]
+    s
+
+fn push_two(a ref Model, b ref Model, words int) int
+    for w in 0..words
+        a.pk.push(w)
+        b.pk.push(w)
+    a.pk.len()
+
+## The element read is the same on every pass, and another name writes it.
+fn elem(a ref Model, b ref Model, words int) int
+    mut s := 0
+    for w in 0..words
+        s += a.pk[0]
+        b.pk[w] = w + 50
+    s
+
+fn main()
+    m := Model(n: 1, pk: [5, 6, 7, 8], qk: [1])
+    print("{swapv(m, 4)} {growv(m, 9)}")
+    print("{swap_in(ref m, 4)} {grow(ref m, 9)}")
+    o := One(pk: [5, 6, 7, 8])
+    print("{swap1(ref o, 4)} {grow1(ref o, 9)}")
+    t := ref Model(n: 1, pk: [5, 6, 7, 8], qk: [1])
+    print("{two(t, t, 4)} {push_two(t, t, 5000)} {elem(t, t, 4)}")
+    print(shrink(ref m, 3))

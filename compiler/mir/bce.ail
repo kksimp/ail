@@ -797,6 +797,7 @@ fn floor_loop(f Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, b int) 
                             taint(f, defs, a, mut marks)
                 elif i.op == "set" and holds_lists(f.vals[i.arg(0)])
                     taint(f, defs, i.arg(0), mut marks)
+        mark_places(f, defs, o, false, true, mut marks)
         if not clean(f, defs, b, marks)
             continue
         if best < 0 or o.member[loops[best].header]
@@ -930,6 +931,7 @@ fn data_loop(f Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, r int, d
                             return -1
                     else
                         return -1
+        mark_places(f, defs, o, true, true, mut marks)
         if not clean(f, defs, r, marks)
             continue
         if best < 0 or o.member[loops[best].header]
@@ -964,6 +966,8 @@ fn version(
                 taint(f, defs, i.arg(0), mut et)
                 if holds_lists(f.vals[i.arg(0)])
                     taint(f, defs, i.arg(0), mut lt)
+    mark_places(f, defs, lp, false, true, mut lt)
+    mark_places(f, defs, lp, true, true, mut et)
     # Lists the loop pushes to once or more per iteration and does nothing
     # else to: the guard checks their room for the whole loop, and the
     # pushes lose the check that the list is full (native.bce.6).
@@ -982,6 +986,7 @@ fn version(
                     for a in i.operands()
                         if is_list(f.vals[a])
                             taint(f, defs, a, mut nl)
+        mark_places(f, defs, lp, false, false, mut nl)
         mut counted_at := Map[int, int]()
         for b in lp.blocks
             mut every := b != lp.header
@@ -1749,6 +1754,7 @@ fn room_loop(f Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, x int, a
                             taint(f, defs, v, mut marks)
                 elif i.op == "set" and holds_lists(f.vals[i.arg(0)])
                     taint(f, defs, i.arg(0), mut marks)
+        mark_places(f, defs, o, false, true, mut marks)
         if not clean(f, defs, x, marks)
             continue
         if best < 0 or o.member[loops[best].header]
