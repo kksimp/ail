@@ -3,7 +3,7 @@
 // 16- and 32-bit weights and the erf GELU. tile_begin.h, tile_step.h and tile_end.h are its three parts inside a kernel.
 // Two forms of the arithmetic: SIMD-group matrices (4 SIMD groups, 32 columns a step), and with DN_PLAIN the one of convwin.h,
 // for devices whose SIMD-group products are shuffles (kksimp/ail#2988): 256 threads as 16 x 16, thread (ty, tx) summing tokens
-// ty + 16 i by rows tx + 16 j with plain fused multiply-adds, 8 columns a step. DN_PLAIN needs DN_SG 1 and DN_HALF 0.
+// ty + 16 i by rows tx + 16 j with plain fused multiply-adds, 8 columns a step (16 or 32 in tiles of fewer rows). DN_PLAIN needs DN_SG 1 and DN_HALF 0.
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -39,7 +39,13 @@ using namespace metal;
 // threads, and vectors of four columns a step
 #if DN_PLAIN
 #define DN_NT 256
+#if DN_BN >= 128
 #define DN_KV 2
+#elif DN_BN >= 64
+#define DN_KV 4
+#else
+#define DN_KV 8
+#endif
 #else
 #define DN_NT 128
 #define DN_KV 8
@@ -87,8 +93,8 @@ using namespace metal;
 #endif
 // threadgroup memory in floats: the tiles of a step or, under DN_SG, after the last step the tile's results
 #if DN_PLAIN
-#define DN_XOFF (8 * DN_PX)
-#define DN_SMEM (DN_XOFF + 8 * DN_PW)
+#define DN_XOFF (DN_KV * 4 * DN_PX)
+#define DN_SMEM (DN_XOFF + DN_KV * 4 * DN_PW)
 #else
 #define DN_XOFF ((DN_BM * DN_LD * sizeof(DN_XT) + 15) / 16 * 4)
 #define DN_TILES (DN_XOFF + (DN_BN * DN_LD * sizeof(DN_WT) + 3) / 4)

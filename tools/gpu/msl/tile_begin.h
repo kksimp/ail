@@ -6,7 +6,9 @@
     int ty = int(tid) / 16;
     int tx = int(tid) % 16;
     float acc[DN_RM * DN_RN];
-    for (int i = 0; i < DN_RM * DN_RN; i++) acc[i] = 0.0f;
+    // two short loops: one long one is not unrolled on CUDA, `acc` is then indexed in memory and all of it is 20 times slower
+    for (int i = 0; i < DN_RM; i++)
+        for (int j = 0; j < DN_RN; j++) acc[i * DN_RN + j] = 0.0f;
 #else
     int tm = 8 * (int(sg) / DN_WN);
     int tn = 8 * (int(sg) % DN_WN);

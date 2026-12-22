@@ -23,7 +23,7 @@
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int c = 0; c < 8; c++) {
+        for (int c = 0; c < DN_KV * 4; c++) {
             float a[DN_RM];
             float b[DN_RN];
             for (int i = 0; i < DN_RM; i++) a[i] = xs[c * DN_PX + ty + 16 * i];
