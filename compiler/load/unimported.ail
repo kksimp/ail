@@ -1,0 +1,74 @@
+## The modules of a package that no import reaches (check.out.6): `ail check DIR` of a package directory
+## checks them too, as `ail test DIR` runs their tests (test.run.1), so a module written before anything
+## imports it is not reported ok unread (kksimp/ail#2858).
+use pkg
+
+## Levels below the package directory that are looked at, as `ail test` does.
+WALK_DEPTH := 8
+
+## Whether a directory named `name` can hold a module: `use a.b` names directories by identifiers (mod.use.1), so
+## `.git`, `node-modules` or `build output` can't, and are not walked. A program in a folder beside large trees
+## (a drive's root, `E:\AIL` beside checkouts) was hashed file by file before every build (#2502).
+pub fn module_dir_name(name str) bool
+    cs := name.chars()
+    if cs.len() == 0 or cs[0].is_digit()
+        return false
+    for c in cs
+        if not (c.is_alpha() or c.is_digit() or c == '_')
+            return false
+    true
+
+## The modules of the package at `dir` that `loaded` left out, as import paths (`a.b`) in path order. Empty when
+## `dir` is a file or has no `ail.pkg`. A directory with its own `ail.pkg`, a dependency's directory and a directory
+## of programs (a file with `fn main`) hold no module of the package, and neither does anything below them.
+pub fn unimported(loaded Loaded, dir str) List[str]
+    mut out := List[str]()
+    if dir.ends_with(".ail") or not fs.exists(path.join(dir, "ail.pkg"))
+        return out
+    mut have := Set[str]()
+    for f in loaded.program.files
+        have.add(f.module)
+    walk_modules(pkg.read(dir), dir, "", 0, have, mut out)
+    out
+
+fn walk_modules(
+    packages pkg.Packages,
+    dir str,
+    module str,
+    depth int,
+    have Set[str],
+    mut out List[str],
+)
+    if depth >= WALK_DEPTH
+        return
+    for name in (fs.list_dir(dir) else []).sorted()
+        if not module_dir_name(name)
+            continue
+        sub := path.join(dir, name)
+        meta := fs.metadata(sub) else continue
+        if not meta.is_dir or fs.exists(path.join(sub, "ail.pkg")) or packages.is_root(sub)
+            continue
+        m := if module == "" then name else "{module}.{name}"
+        files := ail_files(sub)
+        if not have.contains(m) and [f for f in files if declares_main(f)].len() > 0
+            continue
+        if files.len() > 0 and not have.contains(m)
+            out.push(m)
+        walk_modules(packages, sub, m, depth + 1, have, mut out)
+
+fn declares_main(file str) bool
+    text := fs.read_text(file) else return false
+    for l in text.lines()
+        if l.starts_with("fn main(") or l.starts_with("pub fn main(")
+            return true
+    false
+
+## `load_derived` of the package at `arg` with the modules `extra` (`unimported`) and what they import.
+pub fn load_whole(
+    arg str,
+    std str,
+    user Map[str, str],
+    extra List[str],
+) Loaded ! LoadError
+    mut cache := new_cache()
+    load_full(arg, std, user, Map[str, str](), mut cache, extra)

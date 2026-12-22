@@ -248,7 +248,7 @@ DERIVE_NAMES := ["TypeInfo", "TypeKind", "FieldInfo", "VariantInfo", "DeriveErro
 ## it imports. `std` is the directory of the standard modules in AIL.
 pub fn load(arg str, std str) Loaded ! LoadError
     mut cache := new_cache()
-    load_full(arg, std, Map[str, str](), Map[str, str](), mut cache)
+    load_full(arg, std, Map[str, str](), Map[str, str](), mut cache, [])
 
 ## `load`, with the texts the program's own derive generators wrote, by
 ## `TYPE.TRAIT` (ct.derive.1-4): the caller runs them natively and loads
@@ -256,21 +256,23 @@ pub fn load(arg str, std str) Loaded ! LoadError
 ## `@@fx REASONS` a generator that isn't compile-time-safe (ct.derive.3).
 pub fn load_derived(arg str, std str, user Map[str, str]) Loaded ! LoadError
     mut cache := new_cache()
-    load_full(arg, std, user, Map[str, str](), mut cache)
+    load_full(arg, std, user, Map[str, str](), mut cache, [])
 
 ## `load` with the text of some files given instead of read from disk, by
 ## path (`ail edit` checks the edited state before anything is written).
 pub fn load_with(arg str, std str, over Map[str, str]) Loaded ! LoadError
     mut cache := new_cache()
-    load_full(arg, std, Map[str, str](), over, mut cache)
+    load_full(arg, std, Map[str, str](), over, mut cache, [])
 
-## `load` with both: generator texts `user` and file texts `over`.
+## `load` with both: generator texts `user` and file texts `over`, and the root package's modules `extra` loaded
+## though nothing imports them (unimported.ail).
 fn load_full(
     arg str,
     std str,
     user Map[str, str],
     over Map[str, str],
     mut cache LoadCache,
+    extra List[str],
 ) Loaded ! LoadError
     mut root := "."
     mut root_files := List[str]()
@@ -283,7 +285,7 @@ fn load_full(
         root_files = ail_files(arg)
         if root_files.len() == 0
             return LoadError("{arg} has no .ail files (mod.unit.5)")
-    load_package(root, root_files, std, user, over, mut cache)
+    load_package(root, root_files, std, user, over, mut cache, extra)
 
 ## The `.ail` files directly in `dir`, sorted (mod.unit.1).
 fn ail_files(dir str) List[str]
@@ -297,6 +299,7 @@ fn load_package(
     user Map[str, str],
     over Map[str, str],
     mut cache LoadCache,
+    extra List[str],
 ) Loaded ! LoadError
     # The manifests come first: they say where each package is (mod.pkg.1-3).
     packages := pkg.read(root)
@@ -306,7 +309,12 @@ fn load_package(
     mut diags := List[syntax.Diag]()
     mut seen := Set[str]()
     seen.add("")
-    mut queue := [("", root_files)]
+    # The root module is last, so it is read first.
+    mut queue := List[(str, List[str])]()
+    for m in extra
+        seen.add(m)
+        queue.push((m, ail_files(packages.target("", m.split(".")).dir)))
+    queue.push(("", root_files))
     # The modules made from C headers, by module name (ffi.decl.1).
     mut made := Map[str, str]()
     # std.use.4: the standard modules the files name without `use` (stduse.ail).
