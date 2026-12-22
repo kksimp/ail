@@ -2,11 +2,11 @@
 #   git fetch origin; git show origin/claude/project-thread-lz39tx-jobs:jobs/allium/win.ps1 > $env:TEMP\allium.ps1; powershell -ExecutionPolicy Bypass -File $env:TEMP\allium.ps1
 param([int]$Runs = 30, [int]$Limit = 60)
 $M = 'e2f012db6fb72efb8f328c5539a8079931e384f7'
-$C = 'd7ee24ed44b7bf5a41444df801a5e7fed5241541'
+$C = '86d1dda728fcc72950b34a99b95318e77c9f8e47'
 $ErrorActionPreference = 'Continue'
 $W = Join-Path (Split-Path -Parent (git rev-parse --show-toplevel)) 'allium-asks'
 New-Item -ItemType Directory -Force -Path $W | Out-Null
-git fetch -q origin main claude/project-thread-lz39tx-winpark
+git fetch -q origin main claude/project-thread-lz39tx-all
 $env:AIL_APP_HOST = 'C:/nonexistent/ail-app-host'
 
 # Runs EXE N times with a time limit. Only the processes this script starts (and their children) are ended.
@@ -34,7 +34,7 @@ foreach ($s in $M, $C) {
     git show "${C}:tests/native/run/park_child_pipe.ail" | Set-Content -Encoding ascii "$W\park_child_pipe.ail"
     git show "${C}:tests/native/golden/park_child_pipe.out" | Set-Content -Encoding ascii "$W\park_child_pipe.out"
     $cases += , @('park_child_pipe', "$W\park_child_pipe.ail", "$W\park_child_pipe.out")
-    foreach ($n in 'proc_run', 'proc_start_flow', 'net_tcp', 'net_refused_fast', 'net_relay', 'net_serve', 'net_h2_mux', 'net_http2_parallel') {
+    foreach ($n in 'proc_run', 'proc_start_flow', 'net_tcp', 'net_refused_fast', 'net_relay', 'net_serve', 'net_h2_mux', 'net_http2_parallel', 'select_one_closed', 'crypto_aead_key', 'chan_select') {
         if (($s -eq $C) -and (Test-Path "tests\native\golden\$n.out")) { $cases += , @($n, "tests\native\run\$n.ail", "tests\native\golden\$n.out") }
     }
     foreach ($k in $cases) {
