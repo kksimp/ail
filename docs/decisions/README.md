@@ -1393,7 +1393,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1644](1644-std-app-launcher-mode.md) | `std.app` launcher mode: a bundle's executable is the macOS host, which starts the program through a relay; `open` events carry files Finder opens (std.app.46) *(delegated)* | Accepted | 2026-12-19 |
 | [1647](1647-audio-pitch-stretch.md) | `std.audio.pitch.stretch`: a sound made exactly N frames long with its pitch kept, by WSOLA (FFmpeg `atempo`) (std.audio.39) *(delegated)* | Accepted | 2026-12-19 |
 | [1637](1637-std-kit-widget-kit.md) | `std.kit`: a widget kit drawn on `std.app` canvases, in thirteen modules (std.kit.1-12) *(delegated)* | Accepted | 2026-12-19 |
-| [1640](1640-proc-memory-limit.md) | `RunOptions.memory_limit`: a child past it is asked to end, ended after 5 s, and the call fails `over_memory` (std.proc.22) *(delegated)* | Accepted | 2026-12-19 |
+| [1640](1640-proc-memory-limit.md) | `RunOptions.memory_limit`: a child past it is asked to end, ended after 5 s, and the call fails `over_memory` (std.proc.22) *(delegated)* | Accepted, amended by [1694](1694-memory-limit-windows-job.md) | 2026-12-19 |
 | [1641](1641-world-pitch-trackers.md) | `std.audio.pitch`: WORLD's DIO and StoneMask pitch trackers, results equal to WORLD's to rounding (std.audio.35-36) *(delegated)* | Accepted | 2026-12-19 |
 | [1660](1660-mm32-panels.md) | `out.mm32_panels(...)`: heads times weight rows packed in panels of sixteen, one in-order fused chain in `f32` a number, register-blocked x86-64 and ARM64 kernels (type.bytes.100) *(delegated)* | Accepted | 2026-12-19 |
 | [1642](1642-std-app-notify.md) | `std.app` notifications: `app.notify`, `app.notify_ask` lines and `start`'s `notify` flag (std.app.45) *(delegated)* | Accepted | 2026-12-19 |
@@ -1401,3 +1401,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1646](1646-aac-decoder-mp4-reader-tags.md) | An AAC-LC decoder (`aac.decode_m4a`, `decode_adts`), an MP4 reader (`mp4.read`) and `std.audio.tags` (ID3, iTunes items); matches FFmpeg's decoder to 3e-7 (std.audio.38) *(delegated)* | Accepted | 2026-12-19 |
 | [1653](1653-frames-start-zeroed.md) | Native stack frames start zeroed, so the conservative stack scan does not keep a returned call's garbage (`mem.gc.12`) *(delegated)* | Accepted | 2026-12-19 |
 | [1656](1656-mm32-pack.md) | `mm32_pack` and `mm32_panels_packed`: `mm32_panels` with heads packed once for several ranges of rows; same bits (type.bytes.100) *(delegated)* | Accepted | 2026-12-20 |
+| [1694](1694-memory-limit-windows-job.md) | On Windows a memory limit measures and ends the child's whole job, since a shell's `exec` starts a second process (amends 1640, std.proc.22) *(delegated)* | Accepted | 2026-12-22 |
