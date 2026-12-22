@@ -2,8 +2,9 @@
 ## address of the object inside, so putting a value into one shares it unless it is copied first. The rule
 ## lowering keeps is that the object inside an optional never changes: a value read from a place is copied
 ## before it is wrapped, and one unwrapped from an optional that something else may hold is copied before it
-## can be changed. Copying an optional then needs no copy of its content. A parameter's content is the one
-## exception (a caller wraps its argument in place, as it passes a plain one), so keeping a parameter copies it.
+## can be changed. Copying an optional then needs no copy of its content. Two contents are copied when they
+## are kept: a parameter's (a caller wraps its argument in place, as it passes a plain one), and that of a
+## field some binding takes its value from (lower_steal.ail), which may change afterwards.
 
 use ast
 
@@ -26,6 +27,7 @@ fn Lower.own_as(mut self, e ast.Expr, v Val, t Ty, pos ast.Pos) int
 fn Lower.opt_live(self, e ast.Expr) bool
     match e
         Method(_, name, _, _) => name == "get" or name == "first" or name == "last"
+        Member(_, f, _) => lay.taken.contains(f)
         Name(n, _) =>
             key := self.lookup(n) else return true
             self.borrowed.contains(key)
@@ -123,17 +125,21 @@ fn Lower.opt_bound(mut self, c ast.Cond, o Val, body List[ast.Stmt]) Val
     if not self.opt_object(o.ty)
         return o
     match c
-        Bind(n, _, x) => if read_after_change(x, n, body) then self.own_result(o) else o
+        Bind(n, _, x) =>
+            if self.opt_live(x) and read_after_change(x, n, body)
+                return self.own_result(o)
+            o
         Test => o
 
-## Whether `body` changes the collection that `x`, a `get`, `first` or `last`, reads, and reads `n` in that
-## statement or a later one.
+## Whether `body` changes the variable that `x`, a `get`, `first` or `last` of a collection or a field, reads,
+## and reads `n` in that statement or a later one.
 fn read_after_change(x ast.Expr, n str, body List[ast.Stmt]) bool
     root := match x
         Method(r, name, _, _) =>
             if name != "get" and name != "first" and name != "last"
                 return false
             path_root(r) else return false
+        Member => path_root(x) else return false
         _ => return false
     mut changed := false
     for s in body

@@ -168,7 +168,7 @@ fn Lower.flat_refs(self, n str) bool
 fn Lower.flat_deep(self, n str) bool
     slots := structs.get(n) else return false
     for k in 0..slots.len()
-        if needs_copy(slots[k].ty) and not self.kept_in_place(n, k)
+        if (needs_copy(slots[k].ty) or self.taken_slot(slots[k])) and not self.kept_in_place(n, k)
             return true
     false
 
@@ -360,8 +360,8 @@ fn Lower.flat_gen_copy(mut self, name str, x int, t Ty) bool
     for k in 0..slots.len()
         st := slots[k].ty
         mut fv := self.load(src_at, k, st)
-        if needs_copy(st) and not self.kept_in_place(n, k)
-            fv = self.copy_value(Val(id: fv, ty: st))
+        if (needs_copy(st) or self.taken_slot(slots[k])) and not self.kept_in_place(n, k)
+            fv = self.own_result(Val(id: fv, ty: st)).id
         copied.push(fv)
     room := call("rt.flat_push_refs", [out, width], Ty.Struct(n))
     for k in 0..slots.len()

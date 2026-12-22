@@ -65,9 +65,18 @@ struct LayoutState
     places Set[str]
     ## The structs an `extern c fn` passes or returns by value (`Lower.note_c_structs`).
     cstructs Set[str]
+    ## The field names a binding may take an optional's content from (`taken_fields`, lower_steal.ail).
+    taken Set[str]
 
-fn new_layouts() LayoutState
-    LayoutState(by: {}, cands: [], lists: Set[str](), places: Set[str](), cstructs: Set[str]())
+fn new_layouts(taken Set[str]) LayoutState
+    LayoutState(
+        by: {},
+        cands: [],
+        lists: Set[str](),
+        places: Set[str](),
+        cstructs: Set[str](),
+        taken: taken,
+    )
 
 ## The size of an object of struct `n`, in slots.
 fn Lower.struct_words(self, n str) int
@@ -238,8 +247,8 @@ fn Lower.copy_fields_into(mut self, n str, x int, obj int)
             continue
         st := slots[k].ty
         mut v := self.load_word(x, l.word[k], st)
-        if needs_copy(st)
-            v = self.copy_value(Val(id: v, ty: st))
+        if needs_copy(st) or self.taken_slot(slots[k])
+            v = self.own_result(Val(id: v, ty: st)).id
         self.store_word(obj, l.word[k], v)
     for w in l.flags
         self.store_word(obj, w, self.load_word(x, w, Ty.Int))

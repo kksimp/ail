@@ -309,7 +309,7 @@ fn Lower.new_struct(mut self, n str, args List[ast.Arg], pos ast.Pos) Val?
             return unsupported(expr_pos(a.value), "too many arguments for `{n}(...)`")
         t := slots[at].ty
         v := lower_value(a.value, t)?
-        vs[at] = own_as(a.value, v, t, expr_pos(a.value))
+        vs[at] = own_slot(slots[at], a.value, v, expr_pos(a.value))
     # A field's default wins over its zero value (type.struct.8), so defaults come first.
     if not fill_defaults(n, slots, mut vs)
         return none
@@ -389,7 +389,7 @@ fn Lower.assign_slot(mut self, obj int, n str, k int, op ast.BinOp?, value ast.E
     else
         v := lower_value(value, t) else return
         uniq_drop_field(obj, k, t)
-        self.store(obj, k, own_as(value, v, t, pos))
+        self.store(obj, k, own_slot(structs[n][k], value, v, pos))
 
 ## Inside a method, a field of `self` named without `self.`.
 fn Lower.self_slot(self, name str) int
@@ -553,8 +553,8 @@ fn Lower.gen_copy(mut self, name str, t Ty)
                 for k in 0..slots.len()
                     st := slots[k].ty
                     mut v := self.load(x, k, st)
-                    if needs_copy(st)
-                        v = self.copy_value(Val(id: v, ty: st))
+                    if needs_copy(st) or self.taken_slot(slots[k])
+                        v = self.own_result(Val(id: v, ty: st)).id
                     self.store(obj, k, v)
             finish(return_of(obj))
         Tuple(xs) =>
