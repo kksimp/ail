@@ -53,8 +53,10 @@ each time the thread takes one, up to 64 pages (`LR_MOST`) and a 64th of the hea
 it; from a grown run a block of up to a quarter of its pages is cut. Blocks are cut from the end of the run, so a cut changes
 one page tag of the rest instead of all of them.
 
-Four tasks on a 4-core cloud x86-64 host, wall time before and after: lists of 8,960 numbers 0.282 and 0.180 s, 16,384
-numbers 0.548 and 0.218 s, 32,768 numbers 0.591 and 0.338 s; peak memory the same. One task: level within noise.
+Four tasks on a 4-core cloud x86-64 host, wall time before and after (median of 25 interleaved runs): lists of 4,096
+numbers 0.174 and 0.110 s, 8,960 numbers 0.384 and 0.216 s, 16,384 numbers 0.732 and 0.265 s, 32,768 numbers 0.873 and
+0.494 s. Peak memory rose from 16 to 24 MB and from 22 to 26 MB at the first two sizes and stayed at 11 MB at the others. One
+task: level within noise.
 
 Rejected: a fixed run of 32 or 64 pages (a thread that makes few large blocks would hold and count them all), a larger share
 of the heap goal (a 16th and a 4th: no faster), and larger refills for the mid classes too (no faster for lists of 1,024 and
