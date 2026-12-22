@@ -44,7 +44,7 @@ static int product(const Case &cs, std::mt19937 &rng, double &worst, bool one = 
         dense_gemm(w.data(), x.data(), bias.data(), out.data(), cs.rows, cs.cols, cs.ntok, cs.wat, hb, cs.ostride, cs.obase,
                    cs.add ? 1 : 0, tg, tid, sg, lane);
     }, DN_NT);
-    double rel = DN_HALF ? 2.0e-3 : 2.0e-6;
+    double rel = DN_HALF && !DN_PAIR ? 2.0e-3 : 2.0e-6;
     int bad = 0;
     for (int t = 0; t < cs.ntok; t++)
         for (int c = 0; c < cs.ostride; c++) {
@@ -131,8 +131,8 @@ int main() {
     double worst = 0.0;
     int bad = 0;
     for (const Case &cs : cases) bad += product(cs, rng, worst);
-    printf("dense_gemm bf16 %d half %d gelu %d tile %d x %d wm %d sg %d coop %d: worst %.3e, %d bad\n", DN_BF16, DN_HALF, DN_GELU, DN_BM, DN_BN,
-           DN_WM, DN_SG, DN_COOP, worst, bad);
+    printf("dense_gemm bf16 %d half %d gelu %d tile %d x %d wm %d sg %d coop %d pair %d: worst %.3e, %d bad\n", DN_BF16, DN_HALF, DN_GELU, DN_BM, DN_BN,
+           DN_WM, DN_SG, DN_COOP, DN_PAIR, worst, bad);
     const Case ones[] = {
         {5, 2100, 1, 3, 5, 0, true},  {4, 2048, 1, 0, 9, 4, false}, {7, 4099, 1, 1, 8, 1, true, true}, {1, 1, 1, 5, 1, 0, true},
         {3, 6, 1, 0, 3, 0, false, true}, {2, 261, 1, 2, 2, 0, true},

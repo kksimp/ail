@@ -5,7 +5,9 @@
 // for devices whose SIMD-group products are shuffles (kksimp/ail#2988): 256 threads as 16 x 16, thread (ty, tx) summing tokens
 // ty + 16 i by rows tx + 16 j with plain fused multiply-adds, 8 columns a step (16 or 32 in smaller tiles). DN_PLAIN needs DN_SG 1 and DN_HALF 0.
 // A third with DN_COOP, for `half` where the device has 16 x 16 cooperative matrices (std.gpu.61; tensor cores on NVIDIA): 8 SIMD
-// groups as 2 x 4, each with DN_BM / 32 x DN_BN / 64 of them, 32 columns a step. DN_COOP needs DN_SG 1 and DN_HALF 1.
+// groups as 2 x 4, each with DN_BM / 32 x DN_BN / 64 of them, 32 columns a step. DN_COOP needs DN_SG 1, and DN_HALF 1 or DN_PAIR 1.
+// DN_PAIR, for f16 weights (exact in half precision): an activation is the sum of two halves, the nearest and what it leaves, each
+// with its product, so 22 bits of it count (half: 11, f32: 24); beyond 65504 it is not a number.
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -41,6 +43,9 @@ using namespace metal;
 #ifndef DN_COOP
 #define DN_COOP 0
 #endif
+#ifndef DN_PAIR
+#define DN_PAIR 0
+#endif
 // threads, and vectors of four columns a step
 #if DN_PLAIN
 #define DN_NT 256
@@ -53,7 +58,12 @@ using namespace metal;
 #endif
 #elif DN_COOP
 #define DN_NT 256
+// 16 columns where 32 would not fit 32 KB
+#if DN_PAIR && DN_BM >= 128
+#define DN_KV 4
+#else
 #define DN_KV 8
+#endif
 #else
 #define DN_NT 128
 #define DN_KV 8
@@ -65,8 +75,8 @@ using namespace metal;
 // DN_COOP: a SIMD group's matrices along the tokens and the rows
 #define DN_CM (DN_BM / 32)
 #define DN_CN (DN_BN / 64)
-// numbers a row of a tile: 32 columns and 8 unused
-#define DN_LD 40
+// numbers a row of a tile: a step's columns and 8 unused
+#define DN_LD (DN_KV * 4 + 8)
 // vectors of four numbers a thread loads a step: activations (rounded up) and weights
 #define DN_NX ((DN_BM * DN_KV + DN_NT - 1) / DN_NT)
 #define DN_NW ((DN_BN * DN_KV + DN_NT - 1) / DN_NT)
