@@ -16,7 +16,7 @@ edit  100 items
 explain  54 items
 fix  129 items
 fixrun  18 items
-fmt  72 items
+fmt  74 items
 help  14 items
 load  197 items
 mir  1640 items
