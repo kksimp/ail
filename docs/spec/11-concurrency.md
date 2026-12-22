@@ -511,8 +511,9 @@ and receiving blocks while it's empty. *(ADR 0100)*
 `v`, and traps if the channel is closed. `ch.recv()` returns `T?`: the
 oldest value, or `none` once the channel is closed and empty. `ch.close()`
 closes it; closing it again traps. A channel, like a mutex, is a handle:
-copies of it, and copies passed to tasks, are the same channel.
-*(ADR 0188)*
+copies of it, and copies passed to tasks, are the same channel. Either may
+be optional (`Channel[str]?`, `Mutex[int]?`), as an atomic may
+(`conc.atomic.3`). *(ADR 0188)*
 
 ```ail rules=conc.share.3,conc.share.4
 fn produce(out Channel[int])
