@@ -57,9 +57,11 @@ case $mode in
   final) set -- $mac_list; final=1; say "FINAL gate: the Mac half (tools/gate/mac-final.txt)" ;;
   partial)
     partial=1; on=""; off=""
-    for s in $want; do
-      if [ "$host" != Darwin ] || [ "$s" = selfhost1 ] || grep -qx "$s" tools/gate/mac-final.txt; then on="$on $s"; else off="$off $s"; fi
-    done
+    if [ "$host" != Darwin ]; then on=" $want"
+    else # in the order of the final list, whose first suite is a short one
+      for s in $mac_list selfhost1; do case " $want " in *" $s "*) on="$on $s" ;; esac; done
+      for s in $want; do case "$on " in *" $s "*) ;; *) off="$off $s" ;; esac; done
+    fi
     [ -z "$off" ] || say "NOT ON THE MAC (run on Linux and Windows):$off"
     [ -n "$on" ] || { say "GATE GREEN (PARTIAL: no changed path has a suite that needs the Mac; nothing ran)"; exit 0; }
     say "PARTIAL gate:$on"; set -- $on ;;
@@ -181,19 +183,26 @@ fi
 [ -z "$prebuilt" ] || sel=""
 # checkfuzz times 300 generated programs under one alarm: it runs alone after the pool, so the other suites' load can't
 # push it past the alarm (a red under load on 2026-11-15).
+# On the Mac every suite that needs far more than GATE_MB_PER_JOB runs alone too (peaks on Linux, ADR 1658): the stage-1
+# compiler build first (7 GB on a Mac with 8; beside other suites it filled the swap and then the disk), and after the
+# pool `std` (2.3 GB) and `guide` (6 GB). Every other suite of the final list stays under 1 GB.
+alone=" checkfuzz "; [ "$host" = Darwin ] && alone=" std guide checkfuzz "
 late=""; early=""
-for s in $native_suites; do if [ "$s" = checkfuzz ]; then late="$late $s"; else early="$early $s"; fi; done
+for s in $native_suites; do case "$alone" in *" $s "*) late="$late $s" ;; *) early="$early $s" ;; esac; done
+ran_alone=""
 set -- $early
 first=${1:-}; [ $# -gt 0 ] && shift
 rest="$*"
 export NATIVE_COMPILER="$out/native-compiler"
+# shellcheck disable=SC2086
+if [ "$host" = Darwin ] && [ -n "$sel" ]; then pool 1 $sel; sel=""; ran_alone=selfhost1; fi
 # shellcheck disable=SC2086
 pool "$jobs" $first $sel $rest
 # shellcheck disable=SC2086
 [ -z "$late" ] || pool 1 $late
 : >"$out/suites.log"
 shown=${GATE_SHOW:-60} # RED lines printed per red suite: all of a suite's failures in one pass, not the first 8
-for s in $sel $native_suites; do
+for s in $sel $ran_alone $native_suites; do
   t=$(tag "$s")
   cat "$out/gate_$t.log" >>"$out/suites.log" 2>/dev/null
   [ "$(cat "$out/gate_$t.rc" 2>/dev/null)" = 0 ] && continue

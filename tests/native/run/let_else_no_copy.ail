@@ -1,0 +1,80 @@
+## `x := p.f else ...` reads the field in place and a popped list moves into its last use, yet every
+## name stays independent (own.val.1, #2596, #2847).
+struct G
+    w List[int]
+    n int
+
+struct L
+    g G? = none
+    w List[int]? = none
+
+fn size(l L) int
+    g := l.g else return 0
+    g.n + g.w.len()
+
+fn content(l L) G
+    g := l.g else return G(w: [], n: 0)
+    g
+
+fn kept(l L) List[List[int]]
+    w := l.w else [0]
+    mut out := [w]
+    out[0].push(7)
+    mut own := w
+    own.push(8)
+    out.push(own)
+    out.push(w)
+    out
+
+fn bare(w List[int]?) List[int]
+    x := w else return []
+    x
+
+fn moved(mut parts List[List[int]]) List[List[int]]
+    mut q := List[List[int]]()
+    while parts.len() > 0
+        v := parts.pop() else List[int]()
+        q.push(v)
+    q
+
+fn main()
+    l := L(g: G(w: [1, 2], n: 3), w: [5])
+    print("{size(l)} {size(L())}")
+    mut g := content(l)
+    g.w.push(9)
+    print("{g.w} {content(l).w}")
+    print("{kept(l)} {l.w} {kept(L())}")
+    mut b := bare(l.w)
+    b.push(6)
+    print("{b} {l.w} {bare(none)}")
+
+    # A `mut` root may change while the binding lives, so the binding is a copy.
+    mut m := l
+    w := m.w else return
+    m.w = [6]
+    n := m.g else return
+    m.g = none
+    print("{w} {m.w} {n.w} {m.g}")
+    copy := m
+    x := copy.w else return
+    mut y := m.w else []
+    m.w = none
+    y.push(1)
+    print("{x} {y} {m.w} {copy.w}")
+
+    mut parts := [[1], [2, 2], [3]]
+    print("{moved(mut parts)} {parts}")
+    parts = [[1], [2]]
+    # Read after the push: copied.
+    mut v := parts.pop() else return
+    mut q := [v]
+    q.push(v)
+    v.push(4)
+    q[0].push(5)
+    print("{q} {v} {parts}")
+    mut tab := {"a": [1], "b": [2]}
+    e := tab.remove("a") else return
+    f := tab.get("b") else return
+    q = [e, f]
+    q[1].push(3)
+    print("{q} {tab}")

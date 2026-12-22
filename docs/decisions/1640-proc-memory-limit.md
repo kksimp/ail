@@ -1,6 +1,6 @@
 # 1640. A memory limit on a child process
 
-- **Status:** Accepted
+- **Status:** Accepted, amended by [1694](1694-memory-limit-windows-job.md) (Windows measures the child's whole job)
 - **Date:** 2026-12-19
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** standard library: processes (`std.proc`, ADRs 1213, 1632)

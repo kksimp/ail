@@ -1238,6 +1238,7 @@ fn Lower.lower_let_else(mut self, name str, pos ast.Pos, value ast.Expr, other a
             self.declare(name, Ty.Unknown, -1)
             return
         self.declare(name, got.ty, got.id)
+        self.note_taken_out(name, got.ty)
         return
     if self.is_get_call(value)
         got := lower_get_else(value, other, pos) else
@@ -1245,6 +1246,7 @@ fn Lower.lower_let_else(mut self, name str, pos ast.Pos, value ast.Expr, other a
             return
         # `get` hands out the stored value; the binding owns a copy (own.val.1).
         self.declare(name, got.ty, self.copy_if_place(value, got))
+        self.note_taken_out(name, got.ty)
         return
     recv := match value
         Method(r, m, _, margs) => if m == "to_int" and margs.len() == 0 then r else none
@@ -1313,6 +1315,8 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
                 lower_spawn_let(name, pos, value)
                 return
             if other := otherwise
+                if not mutable and self.lend_else(name, value, other, pos)
+                    return
                 self.lower_let_else(name, pos, value, other)
                 return
             if not mutable and self.lend_let(name, value, pos)

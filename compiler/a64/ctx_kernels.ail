@@ -11,12 +11,14 @@ pub fn is_ctx_kernel(name str) bool
         or name == "rt.ctx_jump"
         or name == "rt.ctx_start"
         or name == "rt.cpu_pause"
+        or name == "rt.cpu_wait"
 
 pub fn gen_ctx_kernel(mut a Asm, name str)
     match name
         "rt.ctx_save" => kernel_ctx_save(mut a)
         "rt.ctx_jump" => kernel_ctx_jump(mut a)
         "rt.cpu_pause" => kernel_cpu_pause(mut a)
+        "rt.cpu_wait" => kernel_cpu_wait(mut a)
         _ => kernel_ctx_start(mut a)
 
 ## `ctx_save(buf)`: x0 = buf. Returns 0; a `ctx_jump(buf, v)` later returns
@@ -61,4 +63,22 @@ fn kernel_ctx_start(mut a Asm)
 ## `cpu_pause()`: the spin-wait hint `yield` (D503203F), for the pool's looks (task.ail).
 fn kernel_cpu_pause(mut a Asm)
     a.word(3573751871)
+    a.ret()
+
+## `cpu_wait(a, old, b, c)`: x0 = a, x1 = old, x2 = b, x3 = c. `ldaxr` arms the core's monitor on
+## the line of `a`; the three words are read after that, so a store that comes later clears the
+## monitor and ends the `wfe`, and one that came before is seen here.
+fn kernel_cpu_wait(mut a Asm)
+    # ldaxr x5, [x0]; cmp x5, x1; b.ne to the ret
+    a.word(3361733637)
+    a.word(3942711487)
+    a.word(1409286337)
+    # ldr x5, [x2]; cbnz x5, to the ret
+    a.word(4181721157)
+    a.word(3036676229)
+    # ldr x5, [x3]; cbnz x5, to the ret
+    a.word(4181721189)
+    a.word(3036676165)
+    # wfe
+    a.word(3573751903)
     a.ret()

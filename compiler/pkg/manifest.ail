@@ -2,7 +2,7 @@
 ## unsafe.hw.1), as `parse` in `77592931:bootstrap/src/packages.rs`: an `ail.pkg` is a
 ## `package NAME [caps LIST] [unsafe allow|driver] [gc low-pause|default]` line, then one
 ## `dep NAME path DIR|git URL rev|tag PIN [caps LIST] [unsafe ...]` line per
-## dependency. Positions in what `parse` returns are local to the file.
+## dependency, and at most one `app PROGRAM ...` line (mod.pkg.14). Positions in what `parse` returns are local to the file.
 use ast
 use syntax
 
@@ -63,6 +63,8 @@ pub struct Manifest
     pub version_pos ast.Pos
     ## The `package` line's `gc low-pause|default`; none without it (mod.pkg.13).
     pub gc str?
+    ## The `app` line `ail package` reads; none without it (mod.pkg.14).
+    pub app AppLine?
 
 pub struct Parsed
     pub manifest Manifest
@@ -236,6 +238,8 @@ pub fn parse(src str) Parsed
     mut version := none
     mut version_pos := ast.Pos(line: 0, col: 0)
     mut m_gc := none
+    mut m_app := none
+    mut app_lines := 0
     mut deps := List[Dep]()
     mut diags := List[syntax.Diag]()
     mut names := Set[str]()
@@ -285,6 +289,13 @@ pub fn parse(src str) Parsed
             named = true
             name = ""
             name_pos = kw_pos
+        if kw == "app"
+            app_lines += 1
+            if app_lines > 1
+                diags.push(diag("mod.pkg.14", kw_pos, "an `ail.pkg` has one `app` line", ""))
+                continue
+            m_app = app_line(ws, mut diags)
+            continue
         allowed := match kw
             "package" => ["caps", "unsafe", "gc"]
             "dep" => ["path", "git", "rev", "tag", "caps", "unsafe"]
@@ -293,7 +304,7 @@ pub fn parse(src str) Parsed
                     "mod.pkg.2",
                     kw_pos,
                     "`{kw}` is not a manifest line",
-                    "a line is `package NAME ...` or `dep NAME ...`",
+                    "a line is `package NAME ...`, `dep NAME ...` or `app PROGRAM ...`",
                 ))
                 continue
         if ws.len() < 2
@@ -450,6 +461,7 @@ pub fn parse(src str) Parsed
             version: version,
             version_pos: version_pos,
             gc: m_gc,
+            app: m_app,
         ),
         diags: diags,
     )
