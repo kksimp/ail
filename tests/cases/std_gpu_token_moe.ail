@@ -58,6 +58,13 @@ fn matvec(r0 int, rows int, x List[float]) List[float]
         y.push(s)
     y
 
+## The sum of `x[c] * w(c)`.
+fn dot(x List[float], w fn(int) float) float
+    mut s := 0.0
+    for c in 0..x.len()
+        s += x[c] * w(c)
+    s
+
 fn rms(x List[float]) List[float]
     mut q := 0.0
     for v in x
@@ -102,7 +109,7 @@ fn sh_gate() List[float]
 
 ## The experts of case `kind` (0 to 3) for the input `h`: expert `e`'s gate, up and down start at code rows 5 e, 5 e + 2, 5 e + 1.
 fn experts(kind int, h List[float]) List[float]
-    lg := [(0..256).fold(0.0, |s, c| s + rw(e, c) * h[c]) for e in 0..N]
+    lg := [dot(h, |c| rw(e, c)) for e in 0..N]
     mut sum := 0.0
     for v in lg
         sum += v.exp()
@@ -134,7 +141,7 @@ fn experts(kind int, h List[float]) List[float]
         d := matvec(5 * e + 1, 256, a)
         y = [y[i] + w[s] * d[i] for i in 0..256]
     if kind == 1 or kind == 3
-        g := if kind == 1 then 1.0 else sigmoid((0..256).fold(0.0, |s, c| s + sh_gate()[c] * h[c]))
+        g := if kind == 1 then 1.0 else sigmoid(dot(h, |c| sh_gate()[c]))
         sh := dense(3, 256, h)
         y = [y[i] + g * sh[i] for i in 0..256]
     y
@@ -153,10 +160,7 @@ fn reference(kind int, xs List[List[float]]) List[List[float]]
             vs[l].push(matvec(384, 128, h))
             mut att := List[float]()
             for hh in 0..2
-                sc := [
-                    (0..128).fold(0.0, |s, j| s + q[hh * 128 + j] * ks[l][t][j]) / (128.0).sqrt()
-                    for t in 0..pos + 1
-                ]
+                sc := [dot(ks[l][t], |j| q[hh * 128 + j]) / (128.0).sqrt() for t in 0..pos + 1]
                 mut mx := sc[0]
                 for s in sc
                     mx = mx.max(s)
