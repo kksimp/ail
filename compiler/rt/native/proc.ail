@@ -796,7 +796,12 @@ fn chan_source_close(ch int)
     lock(ps + PS_INLOCK)
     fd := load64(ps + PS_IN)
     if fd >= 0
-        os_close(fd)
+        if target() == 3 and load64(ps + PS_PTY) != 0
+            # A pseudo console whose input pipe closes ends its programs, as when a window is
+            # closed. The pipe goes where `err`'s would be, and `ps_close` closes it.
+            store64(ps + PS_RAW + 8, fd)
+        else
+            os_close(fd)
         store64(ps + PS_IN, -1)
     unlock(ps + PS_INLOCK)
 

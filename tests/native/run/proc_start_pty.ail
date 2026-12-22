@@ -2,11 +2,13 @@
 # own. It sees a terminal on its three streams, its size and TERM; it answers
 # typed input, a resize, Ctrl+C and the end of input; its last output is not
 # lost. Also: a character split between writes, a time limit, kill, a missing
-# program and a bad directory. The terminal echoes what is typed and a Windows
+# program and a bad directory. Typing after a resize is tested with a child in AIL:
+# in Git's `sh` on Windows a resize ends a waiting `read` with an error. The terminal echoes what is typed and a Windows
 # console adds control sequences, so the test looks for texts, not whole output.
 use std.env
 use std.io
 use std.proc
+use std.time
 
 fn main() !
     args := env.args()
@@ -20,12 +22,15 @@ fn main() !
     last_output()?
     limits()?
 
-## The child of `end_of_input`: count lines until standard input ends.
+## The child of `end_of_input`: name each line, and count them until standard input ends.
+## Its work after that must not be cut short, so it takes a while.
 fn lines()
     print("counting")
     mut n := 0
-    while io.read_line() != none
+    while line := io.read_line()
         n += 1
+        print("got {line}")
+    time.sleep_ms(500)
     print("lines={n}")
 
 fn shell(script str) proc.Child ! proc.ProcError
@@ -47,7 +52,7 @@ fn rest(ch Channel[str]) str
 
 fn talk() !
     look := "test -t 0 && test -t 1 && test -t 2 && echo tty=yes; echo term=$TERM; stty size; echo ready"
-    c := shell("{look}; read x; echo got=$x; sleep 1; stty size; exit 7")?
+    c := shell("{look}; read x; echo got=$x; read y; stty size; exit 7")?
     print("pid: {c.pid > 0}")
     print("err closed: {c.err.recv() == none}")
     mut seen := ""
@@ -55,9 +60,10 @@ fn talk() !
     print("terminal: {seen.contains("tty=yes")}")
     print("TERM: {seen.contains("term=xterm-256color")}")
     print("size: {seen.contains("30 100")}")
-    proc.resize(c, 120, 40)
     c.stdin.send("hi\r")
     print("typed: {wait_for(c.out, mut seen, "got=hi")}")
+    proc.resize(c, 120, 40)
+    c.stdin.send("\r")
     print("resized: {wait_for(c.out, mut seen, "40 120")}")
     print("status: {proc.wait(move c)?}")
 
@@ -73,7 +79,10 @@ fn end_of_input() !
     c := proc.start_pty(env.program(), ["lines"], proc.options(), 80, 24)?
     mut seen := ""
     print("ready: {wait_for(c.out, mut seen, "counting")}")
-    c.stdin.send("one\rtwo\r")
+    proc.resize(c, 90, 30)
+    c.stdin.send("one\r")
+    print("typed after a resize: {wait_for(c.out, mut seen, "got one")}")
+    c.stdin.send("two\r")
     c.stdin.close()
     print("end of input: {wait_for(c.out, mut seen, "lines=2")}")
     print("status: {proc.wait(move c)?}")

@@ -25,7 +25,8 @@ Windows. The project asked for `proc.start_pty(cmd, args, cols, rows)`, raw byte
    UTF-8 passes unchanged and invalid bytes become U+FFFD, which is what a terminal draws for them.
 4. **`c.err` is closed from the start:** a terminal has one output.
 5. **`c.stdin.close()` types the end-of-input key.** A terminal can't be half closed, and a program that reads to the
-   end of its input still ends when its `Child` is used as one on pipes is.
+   end of its input still ends when its `Child` is used as one on pipes is. On Windows the input pipe itself stays open
+   until the child has ended: a pseudo console whose input closes ends its programs at once, as when a window is closed.
 6. **`proc.resize(c, cols, rows)`** lends the child. On a child with pipes it traps: that is a mistake in the program,
    not a condition of the system.
 7. **`TERM=xterm-256color`** replaces the inherited value, which describes the terminal this program runs in, if any
@@ -53,5 +54,8 @@ No new syntax.
   child differ.
 - A program that shows a terminal still interprets the escape sequences itself; `std` has no terminal emulator.
 - A recording (`ail run --record`) stops a replay at `start_pty`, as it does at `start_with`.
+- On Windows a resize ends a waiting `read` of Git's `sh` with an error (status 128), even when nothing is typed for
+  three seconds; a program that reads the console itself still gets what is typed afterwards. This is that shell's
+  behaviour, so the runtime does nothing about it.
 - Tests: `tests/native/run/proc_start_pty.ail`, `tests/cases/std_proc_pty_size.ail` and
   `tests/cases/std_proc_resize_pipes.ail`.

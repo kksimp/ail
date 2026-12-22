@@ -1975,8 +1975,8 @@ use std.proc
 
 fn main() !
     c := proc.start_pty("sh", ["-c", "stty size; read name; echo hello $name"], proc.options(), 80, 24)?
-    proc.resize(c, 120, 40)
     c.stdin.send("ann\r")
+    proc.resize(c, 120, 40)
     mut screen := ""
     for piece in c.out
         screen = "{screen}{piece}"
