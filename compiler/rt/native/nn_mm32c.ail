@@ -1,0 +1,87 @@
+## `out.mm32_conv(q, at, rep, step, k, w, wb, n)` (type.bytes.103): `mm32_panels` for a convolution whose inputs stay
+## where they are. Head `j` is the numbers `q[t + j * step..][..k]` for each start `t` of `at`, one after another, so an
+## image's 3x3 windows are three starts (its rows), and a dilated filter's one start a tap. Singles in and out: nothing is
+## gathered, narrowed, packed or widened. Each number is `mm32_panels`' in-order fused chain over the `at.len() * k`
+## numbers; between runs (one start, at most `MM32P_KC` numbers) the sums rest in the output, or in this thread's scratch
+## when `n` is not a whole number of panels.
+
+## The checks of `mm32_conv`: 0, or the code of `nn_trap`.
+fn nn_mm32c_check(qn int, ts List[int], rep int, step int, k int, wn int, wb int, n int) int
+    nt := load64(list_addr(ts))
+    if k < 1 or k > 1048576 or n < 0 or n > 134217728 or wb < 0 or wb > 1099511627776
+        return 14
+    if rep < 1 or rep > 134217728 or rep * n > 134217728
+        return 15
+    if nt < 1 or nt > 1048576 or step < 0 or step > 134217728
+        return 17
+    td := load64(list_addr(ts) + 16)
+    for i in 0..nt
+        t := load64(td + 8 * i)
+        if t < 0 or t > qn or (rep - 1) * step + k > qn - t
+            return 17
+    if n > 0 and wb + 4 * nt * k * 16 * ((n + 15) / 16) > wn
+        return 16
+    0
+
+## `out.mm32_conv(...)` after `nn_mm32c_check`: `w` is the address of the weights' first byte (`wb` already added).
+fn nn_mm32c(out List[int], q List[int], ts List[int], rep int, step int, k int, w int, n int)
+    list_room(out, rep * n, 4)
+    p := list_addr(out)
+    len := load64(p)
+    d := load64(p + 16) + 4 * len
+    store64(p, len + rep * n)
+    if n == 0
+        return
+    qd := load64(list_addr(q) + 16)
+    td := load64(list_addr(ts) + 16)
+    nt := load64(list_addr(ts))
+    mc := MM32P_MC.min(rep)
+    np := (n + 15) / 16
+    n16 := 16 * np
+    whole := n16 == n
+    cb := s32_scratch((if whole then 0 else 4 * mc * n16) + 96)
+    blk := if whole then cb else cb + 4 * mc * n16
+    store64(blk + 40, 4 * step)
+    store64(blk + 56, 4 * n16)
+    mut i0 := 0
+    while i0 < rep
+        mb := mc.min(rep - i0)
+        sums := if whole then d + 4 * i0 * n else cb
+        store64(blk + 24, mb)
+        for i in 0..nt
+            a := qd + 4 * (load64(td + 8 * i) + i0 * step)
+            mut p0 := 0
+            while p0 < k
+                kb := MM32P_KC.min(k - p0)
+                store64(blk + 8, a + 4 * p0)
+                store64(blk + 32, kb)
+                store64(blk + 72, if i + p0 > 0 then 1 else 0)
+                for jp in 0..np
+                    store64(blk, sums + 64 * jp)
+                    store64(blk + 16, w + 64 * (nt * k * jp + i * k + p0))
+                    vec_mm32c(blk)
+                p0 += kb
+        if not whole
+            for i in 0..mb
+                copy_bytes(d + 4 * (i0 + i) * n, cb + 4 * i * n16, 4 * n)
+        i0 += mb
+
+## One panel of `nn_mm32c`: `vec_mm32f` (nn_mm32p.ail) with the heads read where they are. Words of `blk`: 0 `c`, the
+## panel's first sum; 1 `a`, the run's first number of head 0; 2 `b`, the panel's run, sixteen singles a number; 3 the
+## heads `m`; 4 the run `kc`; 5 the bytes from a head to the next; 7 `c`'s row stride in bytes; 9 1 to go on from the sums
+## at `c`, 0 to start from 0.0. x86-64 and ARM64 assemble it (compiler/x64/kernels_mm32f.ail,
+## compiler/a64/kernels_mm32f.ail); this body is the definition they equal bit for bit.
+fn vec_mm32c(blk int)
+    c := load64(blk)
+    a := load64(blk + 8)
+    b := load64(blk + 16)
+    kc := load64(blk + 32)
+    step := load64(blk + 40)
+    ldc := load64(blk + 56)
+    for i in 0..load64(blk + 24)
+        for j in 0..16
+            at := c + i * ldc + 4 * j
+            mut s := if load64(blk + 72) == 1 then loadf32(at) else 0.0
+            for p in 0..kc
+                s = fma32(loadf32(a + i * step + 4 * p), loadf32(b + 64 * p + 4 * j), s)
+            storef32(at, s)
