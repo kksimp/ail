@@ -17,11 +17,9 @@ The language version is still `ail 0.2`; manifests need no edit.
 | Building `args.Spec` (new `envvar`), `fs.Entry` (new `mode`) or `term.Term` (new `alt`) by struct literal | std.args.10 | use the builder functions, or add the field |
 | A method named `size` with another signature in `impl app.App for T` | std.app.35, the trait gained `size(self) WindowSize?` | rename your method |
 | `r.close()` on an immutable `file.Reader` binding: the receiver was `move self`, now `mut self` | ADR 1341 | declare `mut r` |
-| A package module whose directory has the name of a new std module can resolve to std. Open bug, trigger not fully known | #2758 | `use pick as mypick`, or rename the directory |
+| A package module named like a **built-in** module (`ui`, `fs`, `net`, `io`, `os`, `env`, `path`, `proc`, `time`, `task`, `regex`, `hash`, `mem`, `crypto` and the rest of std.use.1) gets `the standard module ... is not imported` errors | #2758, fix in review | `use ui as myui` |
 
-The last row matters for **clove** (`pick/`), **garlic-press** (`image/`) and **garlic** (`html/`): all three now name std modules. A plain `use pick` is meant to keep meaning yours (std.use.4); #2758 is a report where it did not.
-
-New std modules are otherwise safe: your own types, functions, constants and locals with those names still win.
+New std module names are safe: your own modules, types, functions, constants and locals with those names still win. That includes `pick/` (clove), `image/` (garlic-press) and `html/` (garlic). An earlier copy of this list warned about them; reading the code for #2758 showed that bug only hits the built-in names. Not compiled, so confirm on the new pin.
 
 ## B. Compiles, behaves differently
 
