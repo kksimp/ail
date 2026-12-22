@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks msl/convwin.h (std.gpu.67, `std.gpu.conv`) without a GPU: the kernel run as C++ (test_convwin.cpp) against convs in
+# Checks msl/convwin.h (std.gpu.66, `std.gpu.conv`) without a GPU: the kernel run as C++ (test_convwin.cpp) against convs in
 # double, under the address sanitizer. From the repo root.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

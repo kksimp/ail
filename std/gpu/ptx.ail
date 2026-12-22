@@ -3,11 +3,10 @@
 ## bindings 0.., one push-constant block of 32-bit words, workgroup arrays, structured control flow) and writes PTX text
 ## that the CUDA driver compiles (`cuModuleLoadData`), so a kernel is written once for Vulkan and CUDA. The entry is
 ## `ail_kernel`; its parameters are one `.u64` pointer per buffer in binding order, then one `.u32` per push-constant
-## word, or (`from_spirv_block`) one `.u64` pointer to a block of memory that holds them. Every SSA id is a virtual
-## register (one per component of a vector or structure), `OpPhi` is a move on each incoming edge, a branch is `bra`,
-## and float arithmetic is rounded to nearest (`.rn`), which also keeps the driver from fusing a multiply and an add,
-## as `NoContraction` asks. Function calls (the software binary64 of ADR 1354) are not translated: the CUDA host uses
-## the native binary64 every NVIDIA device has.
+## word. Every SSA id is a virtual register (one per component of a vector or structure), `OpPhi` is a move on each
+## incoming edge, a branch is `bra`, and float arithmetic is rounded to nearest (`.rn`), which also keeps the driver from
+## fusing a multiply and an add, as `NoContraction` asks. Function calls (the software binary64 of ADR 1354) are not
+## translated: the CUDA host uses the native binary64 every NVIDIA device has.
 
 pub error struct PtxError "{self.why}"
     pub why str
@@ -114,10 +113,6 @@ struct Tx
     bufs List[int] = []
     pcvar int = 0
     npc int = 0
-    ## `from_spirv_block`: the register of the argument block's address ("" with by-value parameters), and the registers
-    ## its push constants are loaded into.
-    blk str = ""
-    pcr List[str] = []
     local int = 64
     spec_id Map[int, int] = Map[int, int]()
     ## Integer results computed from constants only (after unrolling, `1 + k / 4`): what an index is, for choosing
@@ -170,24 +165,10 @@ pub fn from_spirv(words List[int]) str ! PtxError
 ## `from_spirv` for a device of compute capability `cc` (75 for 7.5; 0 any): it picks the tensor-core instructions of the
 ## cooperative matrices (std.gpu.61), one `mma.sync` m16n8k16 a 16 x 16 x 8 half from sm_80, two m16n8k8 below.
 pub fn from_spirv_for(words List[int], cc int) str ! PtxError
-    translate(words, cc, false)
-
-## `from_spirv_for` with the arguments in device memory (std.gpu.58, ADR 1661): the entry's one parameter is the address
-## of a block with the last push constant (the thread count) in its first 8 bytes, the buffers' addresses in the next
-## `8 * buffers`, and the other push constants after them, 4 bytes each. Launches of one shape then differ only in what
-## the block holds, so a CUDA graph captured from one replays them all.
-pub fn from_spirv_block(words List[int], cc int) str ! PtxError
-    translate(words, cc, true)
-
-fn translate(words List[int], cc int, block bool) str ! PtxError
     if words.len() < 5 or words[0] != 119734787
         return PtxError(why: "std.gpu.58: not a SPIR-V module")
     mut t := Tx(words: words, cc: cc)
     t.next = 4 * words[3]
-    if block
-        t.blk = t.tmp("rd")
-        t.pre.push("    ld.param.u64 {t.blk}, [blk];")
-        t.pre.push("    cvta.to.global.u64 {t.blk}, {t.blk};")
     t.scan()
     t.fold()
     t.align_scan()
@@ -525,24 +506,11 @@ fn Tx.body(mut self)
             self.global_var(at)
         elif op == OP_FUNCTION
             in_fn = true
-            self.block_consts()
         elif op == OP_FUNCTION_END
             in_fn = false
         elif in_fn
             self.inst(at, op, n)
         at += n
-
-## With an argument block (`from_spirv_block`), loads the push constants into registers before the body: the buffers are
-## all known by the first function, and a load in a loop would read memory again.
-fn Tx.block_consts(mut self)
-    if self.blk == "" or self.pcr.len() > 0
-        return
-    for c in 0..self.npc
-        cl := self.cls(self.pctys[c])
-        r := self.tmp(cl)
-        off := if c == self.npc - 1 then 0 else 8 + 8 * self.bufs.len() + 4 * c
-        self.pre.push("    ld.global.{ptype(cl)} {r}, [{self.blk}+{off}];")
-        self.pcr.push(r)
 
 fn Tx.global_var(mut self, at int)
     pty := self.arg(at, 0)
@@ -556,10 +524,7 @@ fn Tx.global_var(mut self, at int)
             self.bufs.push(0)
         self.bufs[b] = id
         base := self.tmp("rd")
-        if self.blk == ""
-            self.pre.push("    ld.param.u64 {base}, [b{b}];")
-        else
-            self.pre.push("    ld.global.u64 {base}, [{self.blk}+{8 + 8 * b}];")
+        self.pre.push("    ld.param.u64 {base}, [b{b}];")
         self.pre.push("    cvta.to.global.u64 {base}, {base};")
         self.ptrs[id] = Ptr(space: SP_GLOBAL, ty: inner, addr: base)
     elif sc == 9
@@ -992,8 +957,6 @@ fn Tx.load(mut self, at int)
     if p.space == SP_FUNC
         for k in 0..d.len()
             self.emit("mov.{btype_of(d[k])} {d[k]}, {p.regs[k]};")
-    elif p.space == SP_PARAM and self.blk != ""
-        self.emit("mov.{btype_of(d[0])} {d[0]}, {self.pcr[p.pc]};")
     elif p.space == SP_PARAM
         self.emit("ld.param.{ptype(self.cls(ty))} {d[0]}, [c{p.pc}];")
     elif p.space == SP_INPUT
@@ -1575,13 +1538,10 @@ fn Tx.approx_f32(mut self, d str, w int, x str, f str, approx bool)
 ## The whole PTX text.
 fn Tx.text(self) str
     mut params := List[str]()
-    if self.blk != ""
-        params.push("    .param .u64 blk")
-    else
-        for b in 0..self.bufs.len()
-            params.push("    .param .u64 b{b}")
-        for c in 0..self.npc
-            params.push("    .param .{ptype(self.cls(self.pctys[c]))} c{c}")
+    for b in 0..self.bufs.len()
+        params.push("    .param .u64 b{b}")
+    for c in 0..self.npc
+        params.push("    .param .{ptype(self.cls(self.pctys[c]))} c{c}")
     mut lines := [
         "//",
         "// Generated by std.gpu.ptx (std.gpu.58) from SPIR-V.",
