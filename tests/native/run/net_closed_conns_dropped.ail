@@ -1,6 +1,7 @@
 # std.net.12: a closed connection leaves the table of sockets, so a server that takes
 # connection after connection keeps only the open ones, and an old handle stays closed
-# (it never reaches a later socket).
+# (it never reaches a later socket). Its slot in the table goes to a later socket, so the
+# table does not grow with every connection there was (#2830).
 use std.gc
 
 fn serve(c net.Conn)
@@ -17,12 +18,32 @@ fn accept_loop(l net.Listener)
         g.add(spawn serve(c))
     g.wait_all() else return
 
+## The live bytes after a collection: the least of several, since one that ran beside this
+## loop counts what the loop allocated meanwhile.
+fn live_now() int
+    mut least := gc.stats().get("live_bytes") else 0
+    mut kept := 0
+    for _ in 0..6
+        from := gc.stats().get("collections") else 0
+        while (gc.stats().get("collections") else 0) < from + 1
+            mut xs := List[int]()
+            for i in 0..4000
+                xs.push(i)
+            kept += xs.len()
+        live := gc.stats().get("live_bytes") else 0
+        if live < least
+            least = live
+    if kept < 0 then 0 else least
+
 fn main() ! net.NetError | Trapped
     l := net.listen("127.0.0.1:0")?
     port := (l.addr().split(":")[1].to_int()) else 0
     a := spawn accept_loop(l)
     mut ok := 0
-    for _ in 0..20000
+    mut early := 0
+    for i in 0..20000
+        if i == 1000
+            early = live_now()
         c := net.connect("127.0.0.1", port)?
         c.write("hi\n")?
         if (c.read_line()? else "") == "hi"
@@ -30,11 +51,18 @@ fn main() ! net.NetError | Trapped
         c.close()
     # Kept, 40000 connections with 16 KiB buffers would be 640 MiB.
     print("answers: {ok}, released: {(gc.stats().get("live_bytes") else -1) < 64 * 1024 * 1024}")
+    # 40000 sockets: a word kept for each is a table of 512 KiB, against 16 KiB at `early`.
+    grown := live_now() - early
+    print("table stays small: {grown < 200 * 1024}")
+    if grown >= 200 * 1024
+        print("grown by {grown} bytes from {early}")
     old := net.connect("127.0.0.1", port)?
     old.close()
     fresh := net.connect("127.0.0.1", port)?
     old.write("stale\n") else err
         print("old handle: {err.kind}")
+    # `fresh` may have the slot `old` had: closing `old` again leaves it open.
+    old.close()
     fresh.write("new\n")?
     print("fresh: {fresh.read_line()? else ""}")
     fresh.close()

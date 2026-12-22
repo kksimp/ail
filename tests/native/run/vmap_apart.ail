@@ -1,0 +1,109 @@
+# native.vec.4, native.fwd.4: lists known apart by the whole function (kksimp/ail#2602, #2846). A zeroed list made in the
+# caller, a list read out of a field before the list it is written to was made, and a list nothing ever holds run in lanes
+# with the scalar loop's bits, at lengths 0 to 67. The lists of the last two functions may be one list from pass to pass.
+struct Bank
+    ae List[float]
+    bi List[float]
+
+fn col(mut s List[float], mut u List[float], b int, gi float, ki float)
+    for j in 0..u.len()
+        e := s[b + j] * gi
+        s[b + j] = e
+        u[j] = u[j] + e * ki
+
+## Both lists are locals, one of them zeroed (#2602).
+fn sweep(n int, g List[float], k List[float]) List[float]
+    mut s := [1.0 + (i % 5).to_float() for i in 0..n * k.len()]
+    mut u := [0.0 for _i in 0..n]
+    for i in 0..k.len()
+        col(mut s, mut u, i * n, g[i], k[i])
+    u.extend(s)
+    u
+
+## The same with a test that leaves the inner loop, so it stays scalar.
+fn sweep_scalar(n int, g List[float], k List[float]) List[float]
+    mut s := [1.0 + (i % 5).to_float() for i in 0..n * k.len()]
+    mut u := [0.0 for _i in 0..n]
+    for i in 0..k.len()
+        for j in 0..n
+            e := s[i * n + j] * g[i]
+            if e.is_nan()
+                break
+            s[i * n + j] = e
+            u[j] = u[j] + e * k[i]
+    u.extend(s)
+    u
+
+## The lists of a field, read before each row is made (#2846).
+fn rows(xs List[float], f Bank, c int) List[float]
+    ae := f.ae
+    bi := f.bi
+    mut z := List[float]()
+    for m in 0..4
+        z.extend([xs[m + ch] * ae[ch] + bi[ch] for ch in 0..c])
+    z
+
+fn rows_scalar(xs List[float], f Bank, c int) List[float]
+    mut z := List[float]()
+    for m in 0..4
+        for ch in 0..c
+            if xs[m + ch].is_nan()
+                break
+            z.push(xs[m + ch] * f.ae[ch] + f.bi[ch])
+    z
+
+## Each pass reads the row the pass before it made.
+fn chain(n int, times int) List[float]
+    mut row := [i.to_float() * 0.5 for i in 0..n + times]
+    for t in 0..times
+        next := [row[1 + i] + row[i] * 0.25 for i in 0..n + times - t - 1]
+        row = next
+    row
+
+fn chain_scalar(n int, times int) List[float]
+    mut row := [i.to_float() * 0.5 for i in 0..n + times]
+    for t in 0..times
+        mut next := List[float]()
+        for i in 0..n + times - t - 1
+            if row[i].is_nan()
+                break
+            next.push(row[1 + i] + row[i] * 0.25)
+        row = next
+    row
+
+## One list, written behind where it is read: each element needs the one written before it.
+fn ripple(n int) List[float]
+    mut out := [1.0 for _i in 0..n + 1]
+    for i in 0..n
+        out[1 + i] = out[i] * 0.5 + 1.0
+    out
+
+fn ripple_scalar(n int) List[float]
+    mut out := [1.0 for _i in 0..n + 1]
+    for i in 0..n
+        if out[i].is_nan()
+            break
+        out[1 + i] = out[i] * 0.5 + 1.0
+    out
+
+fn main()
+    mut bad := 0
+    mut all := 0
+    for n in [0, 1, 2, 3, 4, 5, 7, 8, 13, 31, 32, 67]
+        g := [0.5, -1.25, 0.75]
+        k := [2.0, 0.125, -3.0]
+        xs := [((i * 37) % 101).to_float() * 0.173 - 8.0 for i in 0..n + 4]
+        f := Bank(
+            ae: [0.5 + (i % 7).to_float() * 0.11 for i in 0..n],
+            bi: [(i % 11).to_float() * 0.09 - 0.4 for i in 0..n],
+        )
+        if sweep(n, g, k) != sweep_scalar(n, g, k)
+            bad += 1
+        if rows(xs, f, n) != rows_scalar(xs, f, n)
+            bad += 1
+        if chain(n, 3) != chain_scalar(n, 3)
+            bad += 1
+        if ripple(n) != ripple_scalar(n)
+            bad += 1
+        all += 4
+    print("apart: {all} runs, {bad} differ")

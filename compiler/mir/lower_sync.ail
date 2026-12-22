@@ -44,12 +44,19 @@ fn is_shared_handle(t Ty) bool
         Mutex | Atomic | Chan => true
         _ => false
 
+## A `Channel` or a `Mutex`: it can be optional (`Channel[str]?`), but isn't yet the
+## contents of another one.
+fn is_waited_on(t Ty) bool
+    match t
+        Chan | Mutex => true
+        _ => false
+
 ## `Mutex[T]`.
 fn Lower.mutex_type_of(mut self, args List[ast.TypeRef]) Ty?
     if args.len() != 1
         return none
     e := type_of(args[0])?
-    if opt_of(e) == none or e.opt_inner() != none
+    if opt_of(e) == none or e.opt_inner() != none or is_waited_on(e)
         return none
     Ty.Mutex(e)
 
@@ -113,7 +120,7 @@ fn Lower.lower_mutex_new(mut self, targs List[ast.TypeRef]?, args List[ast.Arg],
         want = type_of(ts[0]) else return unsupported(pos, "a `Mutex` of this type")
     v := lower_value(args[0].value, if want.is_unknown() then none else want)?
     elem := if want.is_unknown() then v.ty else want
-    if opt_of(elem) == none or elem.opt_inner() != none
+    if opt_of(elem) == none or elem.opt_inner() != none or is_waited_on(elem)
         return unsupported(pos, "a `Mutex` of `{elem.name()}`")
     w := some(Val(id: copy_if_place(args[0].value, v), ty: elem))
     Val(id: call("rt.mutex_new", [w.id], Ty.Mutex(elem)), ty: Ty.Mutex(elem))

@@ -60,6 +60,23 @@ fn lane_form(t str, name str, n int?) LaneForm?
                 return none
             f.mop = "lalu"
             f.imm = 6
+        "mulhrs" =>
+            if t != "I16x16"
+                return none
+            f.mop = "lalu"
+            f.imm = 13
+        "narrow_u8" | "narrow_i8" =>
+            if t != "I16x16"
+                return none
+            f.mop = "lnarrow"
+            f.imm = if name == "narrow_u8" then 0 else 1
+            f.ret = if name == "narrow_u8" then "U8x32" else "I8x32"
+        "narrow_i16" =>
+            if t != "I32x8"
+                return none
+            f.mop = "lnarrow"
+            f.imm = 2
+            f.ret = "I16x16"
         "madd_u8i8" =>
             f.mop = "lmaddubs"
             f.args = ["I8x32"]
@@ -132,6 +149,10 @@ fn Lower.lane_call(mut self, s str, name str, r Val, args List[ast.Arg], npos as
     count := if args.len() == 1 then lane_count(args[0]) else none
     if name == "get"
         return self.lane_get(t, r, count)
+    if name == "permute64" or name == "pick128"
+        return self.lane_move(s, t, name, r, args)
+    if count == none and args.len() == 1 and lane_shift_width(t, name) > 0
+        return self.lane_shift_by(s, t, name, r, args[0], npos)
     form := lane_form(t, name, count) else return none
     # A count is an `imm`, not an operand: the forms that take one have no argument types.
     shifts := form.mop == "lshl"

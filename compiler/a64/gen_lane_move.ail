@@ -1,0 +1,84 @@
+## Lane shifts by a register, `mulhrs`, the saturating narrows and the moves of 64-bit words on ARM64 (std.lane.4,
+## std.lane.15, std.lane.20, ADR 1674), each on one 16-byte half (compiler/mir/lane_split.ail, vec4_wide.ail).
+use mir
+
+## `lshl`, `lshr` and `lashr` with the count as the second operand (`imm` = lane width * 256; 16, 32 or 64). `ushl` and
+## `sshl` shift left by a signed count in each lane, so a right shift is by the negated count. The count is in range
+## (lower_lane_move.ail tests it); one that became a constant is the immediate form.
+fn Gen.lane_shift_by(mut self, i mir.Inst, d int, xa int)
+    if n := self.imm(i.arg(1))
+        self.lane_shift(i.op, d, xa, i.imm + n)
+        return
+    mut c := self.gpr(i.arg(1), S0)
+    if i.op != "lshl"
+        self.a.neg(S0, c)
+        c = S0
+    signed := i.op == "lashr"
+    match i.imm / 256
+        16 =>
+            self.a.ldup8h(X1, c)
+            if signed
+                self.a.lsshl8h(d, xa, X1)
+            else
+                self.a.lushl8h(d, xa, X1)
+        32 =>
+            self.a.ldup4s(X1, c)
+            if signed
+                self.a.lsshl4s(d, xa, X1)
+            else
+                self.a.lushl4s(d, xa, X1)
+        _ =>
+            self.a.ldup2d(X1, c)
+            self.a.lushl2d(d, xa, X1)
+
+## `mulhrs`: the 32-bit products, then `rshrn` by 15, which rounds and keeps the low 16 bits. `sqrdmulh` differs for
+## -32768 * -32768: it gives 32767, and the definition (and `vpmulhrsw`) -32768.
+fn Gen.lane_mulhrs(mut self, d int, xa int, xb int)
+    t := self.lane_spares(2, [xa, xb, d])
+    self.a.wsmull4s(t[0], xa, xb)
+    self.a.wsmull2_4s(t[1], xa, xb)
+    self.a.lrshrn15_4h(d, t[0])
+    self.a.lrshrn15_8h(d, t[1])
+    self.lane_release(t)
+
+## `lnarrow a b`: the lanes of `a`, then those of `b`, saturated (`imm` 0 to `u8`, 1 to `i8`, 2 to `i16`). `lperm a b`:
+## word `imm & 1` of `a`, then word `imm >> 1` of `b`.
+fn Gen.lane_move_inst(mut self, i mir.Inst)
+    xa := self.vpr(i.arg(0), X0)
+    xb := self.vpr(i.arg(1), X1)
+    d := self.out_fpr(i.dst, X0)
+    if i.op == "lperm"
+        self.lane_words(d, xa, xb, i.imm)
+        self.put_vec(i.dst, d)
+        return
+    # The first instruction writes its result before the second reads `b`.
+    t := if d == xb then X0 else d
+    match i.imm
+        0 =>
+            self.a.lsqxtun8b(t, xa)
+            self.a.lsqxtun2_16b(t, xb)
+        1 =>
+            self.a.lsqxtn8b(t, xa)
+            self.a.lsqxtn2_16b(t, xb)
+        _ =>
+            self.a.lsqxtn4h(t, xa)
+            self.a.lsqxtn2_8h(t, xb)
+    if t != d
+        self.a.vmov(d, t)
+    self.put_vec(i.dst, d)
+
+fn Gen.lane_words(mut self, d int, xa int, xb int, picks int)
+    match picks
+        0 => self.a.lzip1_2d(d, xa, xb)
+        1 => self.a.lext8(d, xa, xb)
+        3 => self.a.lzip2_2d(d, xa, xb)
+        _ =>
+            if xa == xb
+                if d != xa
+                    self.a.vmov(d, xa)
+            elif d == xb
+                self.a.lins_d0(d, xa)
+            else
+                if d != xa
+                    self.a.vmov(d, xa)
+                self.a.lins_d1(d, xb)

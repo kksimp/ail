@@ -1,0 +1,73 @@
+# native.subset.1, conc.share.3, conc.share.5: `Channel[T]?` and `Mutex[T]?` as fields,
+# parameters, locals and list elements; the optional holds the same channel or mutex.
+struct Job
+    name str
+    done Channel[str]?
+    count Mutex[int]? = none
+
+fn finish(j Job)
+    if d := j.done
+        d.send("{j.name} finished")
+
+fn tell(c Channel[int]?, n int) bool
+    ch := c else return false
+    ch.send(n)
+    true
+
+fn main() !
+    ch := Channel[str](1)
+    j := Job(name: "a", done: ch)
+    finish(j)
+    print(ch.recv() else "closed")
+    finish(Job(name: "b", done: none))
+    if d := j.done
+        d.send("ok")
+        print(d.recv() else "closed")
+
+    nums := Channel[int](1)
+    print(tell(none, 1))
+    print(tell(nums, 7))
+    print(nums.recv() else 0)
+
+    # A task waits on the channel inside the optional.
+    waiting := Channel[str](1)
+    t := spawn finish(Job(name: "c", done: waiting))
+    print(waiting.recv() else "closed")
+    t.wait()?
+
+    total := Mutex(1)
+    k := Job(name: "d", done: none, count: total)
+    if c := k.count
+        with c as mut v
+            v += 41
+    print(total.get())
+    if d := k.done
+        d.send("late")
+    else
+        print(true)
+
+    # The optional keeps its channel alive through collections.
+    mut keep := List[Job]()
+    mut slots := List[Channel[int]?]()
+    for i in 0..200
+        one := Channel[int](1)
+        one.send(i)
+        if i % 2 == 0
+            slots.push(one)
+        else
+            slots.push(none)
+        keep.push(Job(name: "n{i}", done: Channel[str](1)))
+    mut junk := 0
+    for i in 0..20000
+        junk += "x{i}".len()
+    mut sum := 0
+    for s in slots
+        if c := s
+            got := c.recv() else 0
+            sum += got
+    print(sum)
+    for x in keep
+        finish(x)
+    if last := keep[199].done
+        print(last.recv() else "closed")
+    print(junk > 0)

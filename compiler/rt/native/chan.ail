@@ -16,9 +16,9 @@
 ## A close or a cancel wakes both lines. A `select` that must wait adds a word of its own to
 ## each of its channels' watchers, and any change of one of them sets the word and wakes it
 ## (`chan_watch_fire`), so a change wakes only the selects that wait on that channel
-## (#2419). A thread of the pool that sleeps stops counting as
-## running, as in `wait`, so a replacement starts when work is queued
-## (task.ail). A deterministic run keeps no lines: its threads wait on the
+## (#2419). A task of the pool that waits parks where it can, and then its
+## worker runs other tasks (park.ail); a thread that sleeps stops counting as running, so
+## a replacement starts when work is queued (task.ail). A deterministic run keeps no lines: its threads wait on the
 ## wake word, which every change bumps (sched.ail).
 ##
 ## A channel with a nonzero `source` is fed from outside, as a child's output
@@ -154,7 +154,7 @@ fn chan_line_take(ch int, line int) int
 fn chan_line_wake(ch int, line int)
     w := chan_line_take(ch, line)
     if w != 0
-        futex_wake(w, 1)
+        futex_wake_one(w)
 
 ## Release the channel's lock, then wake the sleeper a put or a take under
 ## this hold of the lock let go on. Every release of a channel's lock that
@@ -164,7 +164,7 @@ fn chan_unlock(ch int)
     store_wb_put(ch + C_PEND, 0)
     unlock(ch + C_LOCK)
     if w != 0
-        futex_wake(w, 1)
+        futex_wake_one(w)
 
 ## Whether a thread of the line `line` would have to wait now: no value for a
 ## receiver, no room for a sender, and the channel is open. Exact holding the
@@ -177,6 +177,17 @@ fn chan_waits(ch int, line int) bool
         return n == 0
     n >= atomic_load(ch + C_CAP)
 
+## What one receive channel of a select says about sleeping, as `chan_waits` a look that may be
+## out of date: 1 when it has a value, 0 when it is open and empty, -1 when it is closed and
+## empty. A select sleeps through a -1 while another channel is open (conc.select.5): taking
+## it for a change kept the select looking without end, holding its worker.
+fn chan_look(ch int) int
+    # Nothing is put after a close, so the count read after the flag is the last one.
+    closed := atomic_load(ch + C_CLOSED) != 0
+    if atomic_load(ch + C_COUNT) > 0
+        return 1
+    if closed then -1 else 0
+
 ## Holding the lock, after a value was put (`line` is `C_RLINE`) or taken
 ## (`C_SLINE`): wake the one thread the change can let go on, and every
 ## `select`, which sleeps on the global counter.
@@ -187,7 +198,7 @@ fn chan_changed(ch int, line int)
         # A second change under one hold of the lock: wake the first sleeper now.
         first := load64(ch + C_PEND)
         if first != 0
-            futex_wake(first, 1)
+            futex_wake_one(first)
         store_wb_put(ch + C_PEND, w)
     det_wake(ch + C_WAKE)
     chan_watch_fire(ch)
@@ -238,7 +249,7 @@ fn chan_watch_fire(ch int)
     while at != 0
         s := load64(at)
         if atomic_xchg(s, 1) == 0
-            futex_wake(s, 1)
+            futex_wake_one(s)
         at = load64(at + 8)
 
 ## Holding the lock: wake every sleeper of both lines (a close, a cancel).
@@ -298,12 +309,7 @@ fn chan_sleep(ch int, line int, what str) bool
     w := if turns then ch + C_WAKE else chan_line_add(ch, line)
     v := if turns then load64(ch + C_WAKE) else 0
     chan_unlock(ch)
-    k := worker_index()
-    if k >= 0
-        wait_enter()
     dead := prog_wait(w, v, what, true)
-    if k >= 0
-        wait_leave()
     task_block_on(0)
     lock(ch + C_LOCK)
     if not turns
@@ -321,7 +327,8 @@ fn prog_wait(a int, v int, what str, report bool) bool
     atomic_add(global(BLOCKED_N), 1)
     mut dead := false
     if worker_index() >= 0
-        # A task may park instead (conc.task.12, park.ail).
+        # A task may park instead (conc.task.12, park.ail); one that keeps its thread
+        # counts it as blocked there.
         park_futex(a, v)
     else
         mut idle := 0
@@ -516,12 +523,7 @@ fn chan_recv_for(ch int, ms int) int
             w := chan_line_add(ch, C_RLINE)
             task_block_on(ch)
             chan_unlock(ch)
-            k := worker_index()
-            if k >= 0
-                wait_enter()
-            park_futex_for(w, 0, left)
-            if k >= 0
-                wait_leave()
+            wait_futex_for(w, 0, left)
             task_block_on(0)
             lock(ch + C_LOCK)
             chan_line_drop(ch, C_RLINE, w)
@@ -553,12 +555,15 @@ fn chan_select(chans int, n int) int
     box(i)
 
 fn chan_select_index(chans int, n int) int
+    mut round := 0
     while true
         e := atomic_load(global(CHAN_EPOCH))
         mut open := 0
+        mut signals := 0
         mut feeder := 0
         for i in 0..n
             ch := load64(chans + 8 * i)
+            chan_signal_look(ch)
             lock(ch + C_LOCK)
             ready := load64(ch + C_COUNT) > 0
             closed := load64(ch + C_CLOSED) != 0
@@ -568,12 +573,18 @@ fn chan_select_index(chans int, n int) int
                 return i
             if not closed
                 open += 1
-                if src != 0 and feeder == 0
+                if chan_is_signal(ch)
+                    signals += 1
+                if src != 0
                     feeder = ch
-        if open == 0
+        # Signal channels alone keep a select waiting only when it has no others.
+        if open == 0 or open == signals and mix_others(chans, n, 8)
             return -1
         if feeder != 0
-            chan_pump(feeder)
+            if task_cancelled()
+                return -1
+            mix_wait(chans, n, 8, round, -1)
+            round += 1
         else
             # Outside a deterministic run, sleep on a word of its own that the channels set
             # (`chan_watch_add`); a value or a close since the look above goes round again.
@@ -582,23 +593,24 @@ fn chan_select_index(chans int, n int) int
             if s != 0
                 for i in 0..n
                     chan_watch_add(load64(chans + 8 * i), s)
+                mut spent := 0
                 for i in 0..n
-                    if not chan_waits(load64(chans + 8 * i), C_RLINE)
+                    look := chan_look(load64(chans + 8 * i))
+                    if look > 0
                         go = true
+                    elif look < 0
+                        spent += 1
+                if spent == n
+                    go = true
             mut dead := false
             if not go
                 atomic_add(global(CHAN_SEL), 1)
-                k := worker_index()
-                if k >= 0
-                    wait_enter()
                 dead = prog_wait(
                     if s != 0 then s else global(CHAN_EPOCH),
                     if s != 0 then 0 else e.bit_and(4294967295),
                     "a value from one of several channels",
                     true,
                 )
-                if k >= 0
-                    wait_leave()
                 atomic_add(global(CHAN_SEL), -1)
             if s != 0
                 for i in 0..n

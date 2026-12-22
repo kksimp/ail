@@ -43,7 +43,7 @@ fn Gen.lane_mem(mut self, load bool, t int, i mir.Inst)
 
 ## `lalu` (mir.ail): `imm` 1 and 2 subtract 16-bit and 32-bit lanes, 3 subtracts 16-bit lanes with saturation, 4 and 5 keep the low
 ## 16 and 32 bits of each product, 6 is the high half of each signed 16-bit product (`smull` of the low and of the high four
-## lanes, then `uzp2` of the two, the odd halfwords). Bit for bit the AIL bodies of std.lane.15 and std.lane.16.
+## lanes, then `uzp2` of the two, the odd halfwords), 13 the rounded one (gen_lane_move.ail). Bit for bit the AIL bodies of std.lane.15 and std.lane.16.
 fn Gen.lane_alu2(mut self, i mir.Inst, d int, xa int, xb int)
     match i.imm
         1 => a.lsub8h(d, xa, xb)
@@ -57,6 +57,7 @@ fn Gen.lane_alu2(mut self, i mir.Inst, d int, xa int, xb int)
             a.wsmull2_4s(t[1], xa, xb)
             a.luzp2_8h(d, t[0], t[1])
             self.lane_release(t)
+        13 => self.lane_mulhrs(d, xa, xb)
         _ => self.lane_minmax(i, d, xa, xb)
 
 fn Gen.lane_inst(mut self, i mir.Inst)
@@ -75,7 +76,10 @@ fn Gen.lane_inst(mut self, i mir.Inst)
         "lshl" | "lshr" | "lashr" =>
             xa := self.vpr(i.arg(0), X0)
             d := out_fpr(i.dst, X0)
-            self.lane_shift(i.op, d, xa, i.imm)
+            if i.operands().len() == 2
+                self.lane_shift_by(i, d, xa)
+            else
+                self.lane_shift(i.op, d, xa, i.imm)
             self.put_vec(i.dst, d)
         _ =>
             # The two-operand ops.
