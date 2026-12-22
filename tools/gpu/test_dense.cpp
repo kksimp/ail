@@ -8,7 +8,7 @@
 
 static double gelu(double x) { return 0.5 * x * std::erfc(-x / std::sqrt(2.0)); }
 
-struct Case { int rows, cols, ntok, wat, ostride, obase; bool hasb; };
+struct Case { int rows, cols, ntok, wat, ostride, obase; bool hasb, add = false; };
 
 static int product(const Case &cs, std::mt19937 &rng, double &worst) {
     std::uniform_real_distribution<float> un(-1.0f, 1.0f);
@@ -26,11 +26,17 @@ static int product(const Case &cs, std::mt19937 &rng, double &worst) {
     if (DN_BF16 && !DN_HALF)  // and activations beyond it
         for (int t = 0; t < cs.ntok; t++) x[size_t(t) * cs.cols + t % cs.cols] = 1.0e6f * un(rng);
     std::vector<float> out(size_t(cs.ntok) * cs.ostride, NAN);
+    std::vector<double> was(out.size(), 0.0);  // what an adding product finds in its slice
+    if (cs.add)
+        for (size_t i = 0; i < out.size(); i++) {
+            int r = int(i % size_t(cs.ostride)) - cs.obase;
+            if (r >= 0 && r < cs.rows) was[i] = out[i] = 4.0f * un(rng);
+        }
     int groups = (cs.rows + DN_BN - 1) / DN_BN * ((cs.ntok + DN_BM - 1) / DN_BM);
     int hb = cs.hasb ? 1 : 0;
     run_groups(groups, [&](uint tg, uint tid, uint sg, uint lane) {
-        dense_gemm(w.data(), x.data(), bias.data(), out.data(), cs.rows, cs.cols, cs.ntok, cs.wat, hb, cs.ostride, cs.obase, tg, tid,
-                   sg, lane);
+        dense_gemm(w.data(), x.data(), bias.data(), out.data(), cs.rows, cs.cols, cs.ntok, cs.wat, hb, cs.ostride, cs.obase,
+                   cs.add ? 1 : 0, tg, tid, sg, lane);
     });
     double rel = DN_HALF ? 2.0e-3 : 2.0e-6;
     int bad = 0;
@@ -49,6 +55,8 @@ static int product(const Case &cs, std::mt19937 &rng, double &worst) {
                 mag += std::fabs(term);
             }
             if (DN_GELU) s = gelu(s);
+            s += was[size_t(t) * cs.ostride + c];
+            mag += std::fabs(was[size_t(t) * cs.ostride + c]);
             double err = std::fabs(double(got) - s) / (mag + 1e-30);
             if (!(err <= rel)) bad++;
             if (!(err <= worst)) worst = std::isnan(err) ? INFINITY : err;
@@ -112,6 +120,7 @@ int main() {
     const Case cases[] = {
         {70, 128, 37, 0, 70, 0, true}, {64, 96, 32, 1, 64, 0, false}, {130, 77, 5, 3, 200, 40, true},
         {33, 30, 70, 5, 40, 3, true},  {1, 1, 1, 0, 1, 0, true},      {200, 66, 9, 2, 200, 0, true},
+        {70, 40, 37, 1, 75, 3, true, true}, {130, 33, 6, 0, 130, 0, false, true},
     };
     double worst = 0.0;
     int bad = 0;

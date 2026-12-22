@@ -25,6 +25,8 @@ model doubles it, on an 8 GB machine. So Whisper runs on the CPU. Full attention
 5. The erf GELU is fused into the product and is a job of its own. It is `max(x, 0) - |x| P(|x|) exp(-x * x / 2)`, one
    formula for every `x`, with a polynomial in `1 / (1 + 0.19 |x|)` fitted for this kernel, good to `1e-7 max(1, |x|)`.
 6. `probs` writes one head's softmax weights. A caller that wants several heads queues one job for each.
+7. `Shape.add` adds the result to what `out` holds: a transformer layer ends two products in a residual, and a separate pass
+   for each would need a scratch buffer. It is a constant of the job, so it compiles nothing more.
 
 ## Rejected alternatives
 
@@ -36,3 +38,18 @@ model doubles it, on an 8 GB machine. So Whisper runs on the CPU. Full attention
 - **bf16 weights always in a half tile.** Exact only for magnitudes from 2^-14 (a half has the digits but not the range).
 - **Returning weights from the attention kernel itself.** It streams its softmax and never holds normalised weights.
 - **A list of heads in one `probs` job.** One more buffer and layout to explain, to save a few dispatches in a pass.
+
+## Measured
+
+M2, quiet, 2026-12-22, `tools/gpu/layer/densebench.ail`, best of 5. A layer is the six products of a speech encoder's (four of 1280 x 1280, then
+1280 to 5120 with the GELU and back) over 1,500 tokens.
+
+| Product | ms a layer |
+|---|---|
+| f16 | 35.34 |
+| f16, `half` | 34.93 |
+| bf16 | 42.89 |
+| bf16, `half` | 35.91 |
+| `conv_win_f32`, weights widened to f32, no GELU | 934.02 |
+
+So `half` buys f16 weights nothing worth its rounding on the M2.
