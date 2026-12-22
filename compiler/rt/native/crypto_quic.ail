@@ -95,12 +95,14 @@ fn crypto_aead_seal(suite str, key str, nonce str, plain str, aad str) str
     n := cq_len(plain)
     if n > 68719476704
         cq_trap("std.crypto.12", "`aead_seal` takes at most 68719476704 bytes of plaintext")
-    out := alloc_raw(n + 32, KIND_BYTES)
+    # Sealed straight into the result.
+    q := str_new(n + 16, n + 16)
+    out := q + 16
     if k == 3
         chacha_seal(ak, cq_data(nonce), cq_data(aad), cq_len(aad), cq_data(plain), n, out)
     else
         aes_gcm_seal(ak, cq_data(nonce), cq_data(aad), cq_len(aad), cq_data(plain), n, out)
-    crypto_bytes_of(out, n + 16)
+    str_at(q)
 
 ## std.crypto.12: `crypto.aead_open(suite, key, nonce, sealed, aad)`, the
 ## plaintext, or `none` (0) when `sealed` is shorter than a tag or its tag
@@ -112,7 +114,8 @@ fn crypto_aead_open(suite str, key str, nonce str, sealed str, aad str) str
     total := cq_len(sealed)
     if total < 16
         return str_at(0)
-    out := alloc_raw(total, KIND_BYTES)
+    q := str_new(total - 16, total - 16)
+    out := q + 16
     mut r := 0
     if k == 3
         r = chacha_open(ak, cq_data(nonce), cq_data(aad), cq_len(aad), cq_data(sealed), total, out)
@@ -120,7 +123,7 @@ fn crypto_aead_open(suite str, key str, nonce str, sealed str, aad str) str
         r = aes_gcm_open(ak, cq_data(nonce), cq_data(aad), cq_len(aad), cq_data(sealed), total, out)
     if r != 0
         return str_at(0)
-    crypto_bytes_of(out, total - 16)
+    str_at(q)
 
 ## std.crypto.13: `crypto.hp_mask(suite, hp_key, sample)`, the five-byte
 ## header protection mask of RFC 9001 section 5.4: the first five bytes of
@@ -132,14 +135,13 @@ fn crypto_hp_mask(suite str, key str, sample str) str
     ak := cq_schedule(k, key, "std.crypto.13", "hp_mask")
     cq_need("std.crypto.13", "hp_mask", "sample", sample, 16)
     s := cq_data(sample)
-    out := alloc_raw(64, KIND_BYTES)
+    out := os_scratch(OS_AES + AT_HP)
     if k == 3
         st := alloc_raw(128, KIND_BYTES)
         x := alloc_raw(128, KIND_BYTES)
         chacha_block(ak, tls_le32(s), s + 4, out, st, x)
     else
-        sc := alloc_raw(AS_SIZE + 288, KIND_BYTES)
-        aes_blocks(ak, s, 16, out, sc)
+        aes_blocks(ak, s, 16, out, aes_scratch(ak))
     crypto_bytes_of(out, 5)
 
 ## The hash length of "sha256" (32) or "sha384" (48); any other name traps.

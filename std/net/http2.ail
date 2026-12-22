@@ -306,25 +306,24 @@ pub fn Hpack.decode(mut self, block bytes) List[Field] ! H2Error
     self.blk = b""
     out
 
-fn int_out(first int, bits int, v int) List[u8]
+## Appends the prefixed integer `v` (RFC 7541 5.1) to `out`: `first` in the bits
+## above its `bits`-bit prefix.
+fn int_out(mut out List[u8], first int, bits int, v int)
     top := (1 << bits) - 1
-    mut out := List[u8]()
     if v < top
         out.push_u8(first + v)
-        return out
+        return
     out.push_u8(first + top)
     mut rest := v - top
     while rest >= 128
         out.push_u8(rest.bit_and(127) + 128)
         rest = rest >> 7
     out.push_u8(rest)
-    out
 
-fn str_out(s str) List[u8]
+fn str_out(mut out List[u8], s str)
     raw := s.to_bytes()
-    mut out := int_out(0, 7, raw.len())
+    int_out(mut out, 0, 7, raw.len())
     out.push_bytes(raw)
-    out
 
 ## std.net.http2.11: the header block of `fields`, each a literal field
 ## without indexing (RFC 7541 6.2.2) whose name is the static table's index
@@ -344,12 +343,12 @@ pub fn encode(fields List[Field]) bytes
                     full = i
                     break
         if full > 0
-            out.extend(int_out(128, 7, full))
+            int_out(mut out, 128, 7, full)
             continue
-        out.extend(int_out(0, 4, name_at))
+        int_out(mut out, 0, 4, name_at)
         if name_at == 0
-            out.extend(str_out(f.name))
-        out.extend(str_out(f.value))
+            str_out(mut out, f.name)
+        str_out(mut out, f.value)
     bytes.from_list(out)
 
 # ---- frames ----
@@ -1693,6 +1692,9 @@ struct Wait
 ## Parallel mode: the bytes of a stream's writes that may wait in the connection's
 ## task, not yet sent, before `write` waits for them (std.net.http2.19).
 QUIET_WRITE := 65536
+## Parallel mode: the most calls whose frames the connection's task gathers before it
+## writes them and looks for what the client sent.
+PAR_BATCH := 128
 
 fn cmd_of_kept(w Wait) Cmd
     Cmd(
@@ -2026,6 +2028,23 @@ fn Session.par_done(mut self, sid int, trapped bool) ! H2Error
         return
     self.reply(sid, "GET", plain(500, "the handler sent no response"))?
 
+## Handles call `c` of a handler; `gone` once the connection has ended. Gives the
+## failure that ends the connection, if any.
+fn Session.par_take(mut self, c Cmd, mut waits List[Wait], gone bool) H2Error?
+    if c.kind == C_DONE
+        self.busy -= 1
+        if not gone
+            self.par_end(c, mut waits) else err
+                return err
+        return none
+    if gone
+        if not c.quiet
+            c.back.send(ended_reply())
+        return none
+    self.par_cmd(c, mut waits) else err
+        return err
+    none
+
 ## Serves a started session with a task per stream (std.net.http2.19). The
 ## connection's task alone reads frames (from the reader task) and writes
 ## them; handlers ask it through `cmds`.
@@ -2041,6 +2060,7 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
     mut failure := no_error()
     mut gone := false
     mut eof := false
+    mut batch := 0
     while true
         if not gone
             s.par_frames() else err
@@ -2070,6 +2090,16 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
             )
             s.busy += 1
             g.add(spawn par_stream(conn, s.peer, sid, s.streams[sid].fields, link, handler))
+        # The frames of the calls that are ready go out in one write, not one each
+        # (std.net.http2.19): a reply's head, body and end, and those of other streams.
+        if batch < PAR_BATCH
+            if c := cmds.try_recv()
+                batch += 1
+                if e := s.par_take(c, mut waits, gone)
+                    failure = e
+                    gone = true
+                continue
+        batch = 0
         if not gone
             s.push_out() else err
                 failure = err
@@ -2078,19 +2108,9 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
             break
         select
             c := cmds.recv() =>
-                if c.kind == C_DONE
-                    s.busy -= 1
-                    if not gone
-                        s.par_end(c, mut waits) else err
-                            failure = err
-                            gone = true
-                elif gone
-                    if not c.quiet
-                        c.back.send(ended_reply())
-                else
-                    s.par_cmd(c, mut waits) else err
-                        failure = err
-                        gone = true
+                if e := s.par_take(c, mut waits, gone)
+                    failure = e
+                    gone = true
             r := got.recv() =>
                 if r.eof
                     eof = true
