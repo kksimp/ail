@@ -95,6 +95,27 @@ fn riq3_x64() bool
     t := target()
     t == 0 or t == 3
 
+## Whether IQ3_S runs on the `vec_riq3_sx_*` kernels, which load the codebook words one by one, rather than with
+## `vpgatherdd`: on x86-64 AMD CPUs, where the gather is slow (Zen 3, `--act 8` decode in place 21-28% faster at 1 to 12
+## threads), not on Intel's (a 4-core server part 15-20% slower). `AIL_IQ3_GATHER=1` or `0` sets it, for timing. Bits
+## 14 and 15 of `DOTPROD_OK` keep the answer: 0 not asked yet, 1 no gather, 2 gather. Only the time changes.
+fn riq3_nogather() bool
+    p := global(DOTPROD_OK)
+    mut v := load64(p).shr(14).bit_and(3)
+    if v == 0
+        t := target()
+        mut on := (t == 0 or t == 3) and cpu_amd() == 1
+        e := env_raw("AIL_IQ3_GATHER")
+        if str_addr(e) != 0 and load64(str_addr(e)) == 1
+            c := load8(str_addr(e) + 16)
+            if c == 49
+                on = false
+            elif c == 48
+                on = true
+        v = if on then 1 else 2
+        dp_bits(-49153, v.shl(14))
+    v == 1
+
 fn riq3_fast() bool
     t := target()
     rows4_on() and vec_riq3_ok() == 1 and (t == 0 or t == 3 or arm_dp())
@@ -246,13 +267,25 @@ fn riq3_run_t(fmt int, blk int, wa int, xa int, sp int, y int, rows int, g int)
             vec_riq3_xxs_t16(blk)
     elif fmt == 1
         if g == 2
-            vec_riq3_s_t2(blk)
+            if riq3_nogather()
+                vec_riq3_sx_t2(blk)
+            else
+                vec_riq3_s_t2(blk)
         elif g == 4
-            vec_riq3_s_t4(blk)
+            if riq3_nogather()
+                vec_riq3_sx_t4(blk)
+            else
+                vec_riq3_s_t4(blk)
         elif g == 8
-            vec_riq3_s_t8(blk)
+            if riq3_nogather()
+                vec_riq3_sx_t8(blk)
+            else
+                vec_riq3_s_t8(blk)
         else
-            vec_riq3_s_t16(blk)
+            if riq3_nogather()
+                vec_riq3_sx_t16(blk)
+            else
+                vec_riq3_s_t16(blk)
     elif fmt == 2
         if g == 2
             vec_riq3_1s_t2(blk)
@@ -286,8 +319,12 @@ fn riq3_run(fmt int, blk int, wa int, xa int, sp int, y int, rows int, planes in
         vec_riq3_xxs_1(blk)
     elif fmt == 0
         vec_riq3_xxs_3(blk)
+    elif fmt == 1 and one and riq3_nogather()
+        vec_riq3_sx_1(blk)
     elif fmt == 1 and one
         vec_riq3_s_1(blk)
+    elif fmt == 1 and riq3_nogather()
+        vec_riq3_sx_3(blk)
     elif fmt == 1
         vec_riq3_s_3(blk)
     elif fmt == 2 and one
@@ -310,6 +347,12 @@ fn vec_riq3_s_1(blk int)
     riq3_def(blk, 1, 1)
 
 fn vec_riq3_s_3(blk int)
+    riq3_def(blk, 1, 3)
+
+fn vec_riq3_sx_1(blk int)
+    riq3_def(blk, 1, 1)
+
+fn vec_riq3_sx_3(blk int)
     riq3_def(blk, 1, 3)
 
 fn vec_riq3_1s_1(blk int)
@@ -346,6 +389,18 @@ fn vec_riq3_s_t8(blk int)
     riq3_tdef(blk, 1, 8)
 
 fn vec_riq3_s_t16(blk int)
+    riq3_tdef(blk, 1, 16)
+
+fn vec_riq3_sx_t2(blk int)
+    riq3_tdef(blk, 1, 2)
+
+fn vec_riq3_sx_t4(blk int)
+    riq3_tdef(blk, 1, 4)
+
+fn vec_riq3_sx_t8(blk int)
+    riq3_tdef(blk, 1, 8)
+
+fn vec_riq3_sx_t16(blk int)
     riq3_tdef(blk, 1, 16)
 
 fn vec_riq3_1s_t2(blk int)

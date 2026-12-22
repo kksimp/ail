@@ -43,7 +43,11 @@ fn rows_q8s(
     so := xo + (cols + 63) / 64 * 64
     co := so + 8 * nb
     yo := co + 8 * nb
-    need := yo + 8 * n
+    # Q4_0 and Q5_0 on AVX2 (`_q4a`, `_q5a`, the unsigned form): the table of each block's `K * sum(x)` the kernel makes
+    # at `blk[80]` (`q41_xsums`), 16 bytes a block, after the rows.
+    to := yo + 8 * n
+    tb := if rows4_a2() and (kind == 0 or kind == 7) then 16 * nb else 0
+    need := to + tb
     mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
@@ -74,6 +78,8 @@ fn rows_q8s(
         store64(blk + 40, base + yo)
         store64(blk + 56, rb)
         store64(blk + 72, base + co)
+        if tb > 0
+            store64(blk + 80, base + to)
         if kind == 1 and a2
             vec_rows4q8_1a(blk)
         elif kind == 1
