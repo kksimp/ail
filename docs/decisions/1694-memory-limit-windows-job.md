@@ -12,6 +12,11 @@
 has no `exec`: Git's `sh` starts the program as a second process and waits for it. The limit read the memory of the
 first process, a small `sh` that only waits, and would also have ended only that one.
 
+`exec` is not needed for that. Git's `bin\sh.exe`, often the first `sh` on `PATH`, is a
+[launcher](https://gitforwindows.org/git-wrapper) that starts `usr\bin\sh.exe` and waits for it, so there the limit
+missed every script run through `sh`: on ail-win `std_proc_memory_limit` failed with no `exec` in it, and passes with
+this decision.
+
 ## Decision
 
 With `memory_limit` set, Windows starts the child suspended, puts it in a job object of its own and then lets it run,
