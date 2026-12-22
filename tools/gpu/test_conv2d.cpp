@@ -115,6 +115,6 @@ int main() {
     double worst = 0.0;
     int bad = 0;
     for (const Case &c : cases) bad += one(c, rng, worst);
-    printf("conv2d f32 weights %d half %d tile %d x %d sg %d coop %d: worst %.3e, %d bad\n", DN_F32, DN_HALF, DN_BM, DN_BN, DN_SG, DN_COOP, worst, bad);
+    printf("conv2d f32 weights %d half %d tile %d x %d sg %d coop %d pair %d: worst %.3e, %d bad\n", DN_F32, DN_HALF, DN_BM, DN_BN, DN_SG, DN_COOP, DN_PAIR, worst, bad);
     return bad ? 1 : 0;
 }

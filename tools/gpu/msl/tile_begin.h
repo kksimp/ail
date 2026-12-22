@@ -1,6 +1,9 @@
     // tile.h: threadgroup memory, this SIMD group's place in the tile and its accumulators
 #if DN_COOP
     threadgroup half xs[DN_BM * DN_LD];
+#if DN_PAIR
+    threadgroup half ys[DN_BM * DN_LD];
+#endif
     threadgroup half ws[DN_BN * DN_LD];
     // each SIMD group's 16 x 16 results
     threadgroup float cs[2048];
