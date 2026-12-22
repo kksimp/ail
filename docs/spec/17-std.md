@@ -1610,6 +1610,36 @@ fn main() ! fs.IoError
     print(fs.read_text(log)?.trim())
 ```
 
+**std.io.10** — `flush()` writes out what `print` and `write_bytes` have written so far. Standard output that is a
+terminal is written line by line; a pipe or a file is buffered, so a program that reports progress to the program
+reading its pipe calls `io.flush()` after a line that must arrive before a long computation. *(ADR 1695)*
+
+```ail rules=std.io.10
+use std.io
+
+fn main()
+    print("step 1 of 2")
+    io.flush()
+    mut n := 0
+    for i in 0..1000
+        n += i
+    print("done {n}")
+```
+
+**std.io.11** — Buffered standard output is also written out before a thread waits for something outside the program:
+`time.sleep_ms`, a child process, a network connection or a read of standard input that is not ready. Waiting for
+another task (a channel, `t.wait()`, a mutex) does not write it out; `io.flush()` does. While another thread is inside a
+`print`, a wait leaves the buffer alone. *(ADR 1695)*
+
+```ail rules=std.io.11
+use std.time
+
+fn main()
+    print("waiting")      # a reader of the pipe sees this before the sleep
+    time.sleep_ms(10)
+    print("done")
+```
+
 ## Processes: `std.proc`
 
 **std.proc.1** — `run(cmd str, args List[str], input str?, timeout_ms int?) Output ! ProcError`

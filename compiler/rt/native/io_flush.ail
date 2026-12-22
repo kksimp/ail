@@ -1,0 +1,19 @@
+## `io.flush()` (std.io.10, ADR 1695) and the flush before a wait (std.io.11): standard output that is not a terminal
+## is buffered, and a reader at the other end of a pipe should not wait for the buffer to fill.
+
+## `io.flush()`: what `print` and `io.write_bytes` wrote so far, handed to the system now.
+fn io_flush()
+    proc_flush()
+
+## Before a wait for something outside the program (a sleep, a child, the network, standard input): write out what is
+## buffered. It never waits for the buffer: a `print` holds it while its argument is evaluated, and that argument may
+## be waiting for this very thread. The buffer's owner itself is in the middle of a `print`, whose text is not whole.
+fn wait_flush()
+    if load64(global(OUT_LEN)) == 0
+        return
+    if atomic_load(global(OUT_OWNER)) == thread_id() or atomic_cas(global(OUT_LOCK), 0, 1) != 0
+        return
+    atomic_store(global(OUT_OWNER), thread_id())
+    store64(global(OUT_DEPTH), 1)
+    flush()
+    out_unlock()
