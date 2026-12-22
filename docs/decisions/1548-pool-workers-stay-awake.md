@@ -61,3 +61,14 @@ the loop held no hint. Each look now calls `rt.cpu_pause` (a kernel: `pause` on 
 nothing, so a seed that does not know the kernel builds a correct runtime), and `SPIN_NS` is 200 us again. tok/s, main |
 pause + 2 ms | pause + 200 us: 24 threads 16.5 | 19.3 | 22.1 (exact) and 22.8 | 21.7 | 24.8 (`--act 8`); 12 threads 25.0 |
 25.2 | 25.1 and 30.1 | 29.1 | 29.9; 6 threads 22.6 | 22.6 | 22.8 and 32.0 | 32.1 | 32.1. The claim on `P_SPIN` stays.
+
+### Amendment (2026-12-22, kksimp/ail#2732): on ARM64 a looking worker waits for the line to change
+
+A look that finds nothing now ends in `rt.cpu_wait(a, old, b, c)`, a kernel: on ARM64 it loads `a` with `ldaxr`, checks that
+`a` is still `old` and that `b` and `c` are zero, then executes `wfe`, so the core idles until another core writes the pool's
+line or the event stream ticks. The first `LOOKS_AWAKE` (64) looks keep the plain hint, so a short gap between regions costs
+nothing more. On x86-64 the kernel is `pause`, as before; its AIL body calls `cpu_pause`, so a seed without the kernel builds
+a correct runtime. A stop of the world writes the line too (`P_JOINED`), so a waiting worker sees `GC_REQ` at once.
+
+`mwaitx` and `umwait` on x86-64 are not used: each needs a CPU check at run time and one of them can be turned off by the
+kernel, and no x86 host has shown a cost that `pause` leaves.
