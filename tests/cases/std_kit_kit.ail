@@ -100,12 +100,47 @@ fn a_popup_picks_by_label()
     c.x = 5.0
     c.y = 5.0
     c.text = "left"
-    ui.handle(c, hits)
+    _ := ui.handle(c, hits)
     assert(ui.popup != none)
     mut p := app.event(Popup)
     p.id = "key"
     p.text = "A minor"
     assert_eq(ui.handle(p, hits), [kit.Act.Pick(id: "key", index: 2)])
+    assert(ui.popup == none)
+
+## The menu opens over the canvas the click was in, whatever the widget's id (std.app.18).
+fn a_popup_opens_over_its_canvas()
+    mut ui := kit.Ui.new(false)
+    hits := [kit.Hit(
+        id: "tracks",
+        x: 10.0,
+        y: 20.0,
+        w: 80.0,
+        h: 20.0,
+        part: "popup",
+        items: ["One", "Two"],
+    )]
+    mut c := app.event(Click)
+    c.id = "main"
+    c.x = 15.0
+    c.y = 25.0
+    c.text = "left"
+    _ := ui.handle(c, hits)
+    p := ui.popup else kit.popup_of("none", 0.0, 0.0, [])
+    assert_eq(p.id, "main")
+    assert_eq([p.x, p.y], [10.0, 40.0])
+    assert_eq(ui.popup_for, "tracks")
+    mut a := app.event(Popup)
+    a.id = "other"
+    a.text = "Two"
+    assert_eq(ui.handle(a, hits).len(), 0)
+    a.id = "main"
+    assert_eq(ui.handle(a, hits), [kit.Act.Pick(id: "tracks", index: 1)])
+    assert(ui.popup == none)
+    # Dismissed: nothing is picked and the menu can open again.
+    _ := ui.handle(c, hits)
+    a.text = ""
+    assert_eq(ui.handle(a, hits).len(), 0)
     assert(ui.popup == none)
 
 fn appearance_switches_the_palette()
@@ -136,6 +171,8 @@ fn main()
     print("a_slider_drags_and_snaps")
     a_popup_picks_by_label()
     print("a_popup_picks_by_label")
+    a_popup_opens_over_its_canvas()
+    print("a_popup_opens_over_its_canvas")
     appearance_switches_the_palette()
     print("appearance_switches_the_palette")
     the_top_hit_wins()

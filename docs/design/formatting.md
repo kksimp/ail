@@ -53,6 +53,12 @@ print(count(
 ))
 ```
 
+**fmt.fill**: a split list literal whose elements are all number literals
+(`37`, `-1.5`, `0xff`) is filled: as many to a line as fit in 100 characters,
+instead of one per line, so a codec table stays readable and cheap in tokens.
+Any other element, and any other list (arguments, a map, a set), keeps one
+element per line.
+
 **fmt.comma**: a list split over several lines has a trailing comma after its
 last element; a list on one line has none (ADR 0118).
 
