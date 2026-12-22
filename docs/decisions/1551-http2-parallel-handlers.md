@@ -82,6 +82,17 @@ bytes; their count stays, so the handler's next writes wait and fail with `Close
 Rejected: an unbounded quiet `write`: a handler streaming a large body to a slow client would buffer all of it.
 Asking for the windows first (`window`) and writing quietly within them: two round trips where one did.
 
+## Amendment 2026-12-22: the calls that are ready leave in one write
+
+The connection's task wrote what it had after every call, so a short answer went out in three TLS records and three
+system calls (HEADERS, DATA, the empty DATA with END_STREAM), and answers of different streams never shared one. Now it
+takes the calls that are already waiting, up to `PAR_BATCH` (128), before it writes, then looks for what the client
+sent. It does not wait for a call that has not come, so a handler that responds and then thinks still has its headers
+sent at once. Allium's HTTP/2 bench row (1 KB file, 2 cloud cores, medians of five alternating runs): 21,869 -> 27,165
+requests/s, server CPU per request 87 -> 71 µs; most answers now take one write.
+
+Rejected: waiting a moment for the rest of an answer: it delays every response that is written in pieces on purpose.
+
 ## Rejected alternatives
 
 - **Parallel by default.** Handlers that share state without a `Mutex` would start to race; a server opts in.
