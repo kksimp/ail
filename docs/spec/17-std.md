@@ -1965,7 +1965,7 @@ fn main() !
     c.stdin.send("ann\r")
     mut screen := ""
     for piece in c.out
-        screen += piece
+        screen = "{screen}{piece}"
     print(screen.contains("hello ann"))    # true
     print(proc.wait(move c)?)              # 0
 ```
