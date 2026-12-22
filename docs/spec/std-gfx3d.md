@@ -3,7 +3,8 @@
 Chapter key: `std`
 
 > **Status:** Experimental (ADR 1692). Metal on macOS, Vulkan on Linux and
-> Windows, and a CPU rasteriser everywhere.
+> Windows, and a CPU rasteriser everywhere. Windows and Linux copy each frame to
+> the window through the CPU for now.
 
 **std.gfx3d.1** — `use std.gfx3d` imports the scene as plain values: `Vec3`
 (`v3(x, y, z)`; `plus`, `minus`, `times`, `dot`, `cross`, `length`, `unit`),
@@ -71,7 +72,8 @@ pipeline with a depth buffer and 4 samples a pixel, on the best device that can
 draw (a software Vulkan device counts). Its shaders are SPIR-V built by
 `std.gfx3d.spirv`, the same functions as the Metal ones, and it agrees with the
 CPU inside a face within 2 in 255. A frame is copied back to the program; the
-window path without that copy is macOS only so far. *(ADR 1692)*
+window path without that copy is macOS only so far, and Windows and Linux are the
+next change. *(ADR 1692)*
 
 ## Examples
 

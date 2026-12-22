@@ -4,8 +4,11 @@
 use std.app
 use std.gfx3d
 use std.gfx3d.render
+use std.gfx3d.soft
+use std.gfx3d.spirv
 use std.gfx3d.viewport
 use std.image
+use std.mem
 
 fn at_pixel(img image.Image, x int, y int) str
     img.pixel(x, y).to_hex()
@@ -35,6 +38,18 @@ fn main() ! render.RenderError
     print(at_pixel(img2, 26, 32))
     print(at_pixel(img2, 38, 32))
     print(r.backend())
+    meshes := [gfx3d.box(2.0, 2.0, 2.0)]
+    one := gfx3d.scene(front, [gfx3d.Instance(mesh: 0, at: origin, color: 0xffffff)], 0x000000)
+    print(soft.draw(meshes, one, 8, 8).len())
+    print(soft.pick(meshes, one, 4.5, 4.5, 8, 8) else -1)
+    print(if _ := r.shared(8, 8) then "shared" else "no GPU surface")
+    unsafe
+        block := mem.alloc(8 * 8 * 4, 0.to_u8())
+        r.render_to(one, 8, 8, block)?
+        print(block.offset(3).read())
+        mem.free(block)
+    # The SPIR-V magic number.
+    print(spirv.vertex_words()[0] == 0x07230203 and spirv.fragment_words()[0] == 0x07230203)
     ell := gfx3d.extrude([0.0, 0.0, 2.0, 0.0, 2.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 2.0], 0.5)
     print(ell.vertex_count())
     print(ell.triangle_count())
