@@ -138,13 +138,15 @@ the roots and sweeps. It does not move objects. It reads the stack and registers
 conservatively: a word that points anywhere inside an allocated block keeps that
 block alive, interior pointers included, and a pointer one past the end of a
 block does not. Objects are scanned precisely by kind (a string or a block of
-scalars holds no pointers). With tasks on threads, every other thread parks at
+scalars holds no pointers). A list's element block that a stack or register word
+points into is scanned whole; the end a growing list has not used is cleared, except in blocks under 512 bytes.
+With tasks on threads, every other thread parks at
 its next allocation, lock wait, task wait or loop turn before the collector
 scans its stack. In a program that may start threads, each turn of a loop in
 program code is a stop point, except in a run of a loop that a counter it
 tests on every turn ends within 4,096 turns of the run's start (the loop around it, if any, stops), and in a small loop with no such counter (`while n != 1`) only every fourth turn is; recursion that never allocates is not,
 and delays a collection until it allocates or loops. *(ADR 0562, ADR 0563,
-ADR 1384)*
+ADR 1384, ADR 1693)*
 
 **mem.gc.3** — [definitional] A scalar that happens to look like a heap address
 can keep a block alive. The cost is memory, never correctness, and a program

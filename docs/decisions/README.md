@@ -1402,3 +1402,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1653](1653-frames-start-zeroed.md) | Native stack frames start zeroed, so the conservative stack scan does not keep a returned call's garbage (`mem.gc.12`) *(delegated)* | Accepted | 2026-12-19 |
 | [1656](1656-mm32-pack.md) | `mm32_pack` and `mm32_panels_packed`: `mm32_panels` with heads packed once for several ranges of rows; same bits (type.bytes.100) *(delegated)* | Accepted | 2026-12-20 |
 | [1686](1686-heap-goal-free-memory-macos-windows.md) | macOS and Windows: a heap goal above 256 MiB is held to the memory the system has free, as on Linux (mem.gc.5) *(delegated)* | Accepted | 2026-12-22 |
+| [1693](1693-list-end-holds-no-stale-pointers.md) | When a list of pointers grows, the unused end of its new block is cleared, so a block scanned whole keeps no dead data alive (mem.gc.2) *(delegated)* | Accepted | 2026-12-22 |
