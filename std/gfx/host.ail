@@ -10,7 +10,6 @@
 use std.app
 use std.attach
 use std.font
-use std.fs
 use std.gfx
 use std.image
 use std.mem
@@ -22,6 +21,9 @@ extern c fn mmap(addr *u8, len int, prot i32, flags i32, fd i32, offset int) *u8
 extern c fn unlink(path *u8) i32
 extern c fn close(fd i32) i32
 extern c fn munmap(addr *u8, len int) i32
+extern c fn fopen(path *u8, mode *u8) *u8
+extern c fn fread(buf *u8, size int, n int, file *u8) int
+extern c fn fclose(file *u8) i32
 
 extern c "kernel32" fn CreateFileMappingA(
     file int,
@@ -522,13 +524,36 @@ MONO_FONTS := [
     "C:\\Windows\\Fonts\\cour.ttf",
 ]
 
+## The bytes of one of the system's own files (`MONO_FONTS` only), read with the
+## C library: the fixed list is part of `std`, as the system's certificates and
+## time zones are, so a program's `fs` scopes do not cover it. "" when it
+## cannot be read.
+fn system_file(path str) bytes
+    mut out := List[u8]()
+    unsafe
+        name := mem.cstr(path)
+        mode := mem.cstr("rb")
+        file := fopen(name, mode)
+        mem.free(name)
+        mem.free(mode)
+        if not file.is_null()
+            chunk := mem.alloc(65536, 0.to_u8())
+            while true
+                got := fread(chunk, 1, 65536, file)
+                for i in 0..got
+                    out.push(chunk.offset(i).read())
+                if got < 65536
+                    break
+            mem.free(chunk)
+            fclose(file)
+    bytes.from_list(out)
+
 fn look(mut ink Ink)
     if ink.looked
         return
     ink.looked = true
     for path in MONO_FONTS
-        data := fs.read_bytes(path) else continue
-        face := font.parse(data) else continue
+        face := font.parse(system_file(path)) else continue
         if not face.cff
             ink.system = face
             return

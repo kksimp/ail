@@ -112,7 +112,8 @@ the commands after it, `Clear` included, to the rectangle until `unclip(f)` or
 another `clip`; clips do not nest. `Text` is drawn where it stands in the
 list, so later shapes cover it, with its top left at (`x`, `y`); alpha and the
 clip apply to it. `use_font(f, face)` sets the `std.font` font of the text
-after it; without one the system's monospace font is used. *(ADR 1689)*
+after it; without one the system's monospace font is used, read from a fixed list of
+system files that a program's `fs` scopes do not cover. *(ADR 1689)*
 
 **std.gfx.14** — `camera(f, c)` draws the commands after it through `Camera(x,
 y, scale)`: the world point (`x`, `y`) is at the frame's top left and one unit
