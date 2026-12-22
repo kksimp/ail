@@ -1,0 +1,66 @@
+## `out.attend_full_f32(q, qb, rows, hd, n, ks, kb, step, vs, vb, vstep, scale)` on a `List[float]` (type.bytes.102):
+## the checks (`rt.att32s_check`, a failure `rt.att32s_trap` in a cold block), then `rt.nn_attend_full_f32`
+## (rt/native/att32s.ail).
+use ast
+
+fn Lower.att32s_call(mut self, xs Val, args List[ast.Arg], npos ast.Pos) Val?
+    q := self.nn_floats(args[0].value)?
+    qb := self.nn_int(args[1].value)?
+    rows := self.nn_int(args[2].value)?
+    hd := self.nn_int(args[3].value)?
+    n := self.nn_int(args[4].value)?
+    ks := self.att32_blocks(args[5].value)?
+    kb := self.nn_int(args[6].value)?
+    step := self.nn_int(args[7].value)?
+    vs := self.att32_blocks(args[8].value)?
+    vb := self.nn_int(args[9].value)?
+    vstep := self.nn_int(args[10].value)?
+    scale := self.lower_value(args[11].value, Ty.Float)?
+    if scale.ty != Ty.Float
+        return none
+    code := call(
+        "rt.att32s_check",
+        [
+            self.nn_len(q).id,
+            qb.id,
+            rows.id,
+            hd.id,
+            n.id,
+            ks.id,
+            kb.id,
+            step.id,
+            vs.id,
+            vb.id,
+            vstep.id,
+        ],
+        Ty.Int,
+    )
+    fail := new_block()
+    self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts("type.bytes.102", npos)
+    call("rt.att32s_trap", [code, self.str_value("attend_full_f32"), texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+    call(
+        "rt.nn_attend_full_f32",
+        [
+            xs.id,
+            q.id,
+            qb.id,
+            rows.id,
+            hd.id,
+            n.id,
+            ks.id,
+            kb.id,
+            step.id,
+            vs.id,
+            vb.id,
+            vstep.id,
+            scale.id,
+        ],
+        Ty.Unit,
+    )
+    Val(id: -1, ty: Ty.Unit)

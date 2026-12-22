@@ -1,0 +1,71 @@
+## conc.select.1, conc.select.3, conc.select.5, std.os.1 (#2854): a select over channels fed from
+## outside. A signal is seen while a child is silent, a second child's line while the first is
+## silent, an ordinary channel's value while a child is silent; and once every other channel is
+## closed an open signal channel doesn't keep the select waiting. Windows has no `kill` for a
+## console program, so there the signal's line is printed without sending.
+use std.env
+use std.os
+use std.proc
+use std.task
+use std.time
+
+fn feed(ch Channel[str], v str)
+    time.sleep_ms(100)
+    ch.send(v)
+    ch.close()
+
+fn sleeper(first str) proc.Child ! proc.ProcError
+    proc.start("sh", ["-c", "{first} exec sleep 30"])
+
+fn main() !
+    win := (env.get("OS") else "") == "Windows_NT"
+    sig := os.signals(["TERM", "INT"])
+
+    # A child's two streams and a signal channel: `none` once the child's streams end.
+    c := proc.start("sh", ["-c", "echo a; sleep 0.2; echo b >&2; sleep 0.2; echo c"])?
+    mut open := true
+    while open
+        i := task.select([c.out, c.err, sig])
+        if i == none
+            open = false
+        elif i == 0
+            print("out {c.out.recv()}")
+        elif i == 1
+            print("err {c.err.recv()}")
+        else
+            print("signal {sig.recv()}")
+    print("status {proc.wait(move c)?}")
+
+    # A signal while the child writes nothing.
+    if win
+        print("2 TERM")
+    else
+        k := sleeper("sleep 0.2; kill -TERM $PPID;")?
+        i := task.select([k.out, k.err, sig])
+        print("{i} {sig.recv_for(1000)}")
+        proc.kill(move k)
+
+    # A second child's line, and an ordinary channel's value, while the first child writes nothing.
+    quiet := sleeper("")?
+    d := proc.start("sh", ["-c", "sleep 0.1; echo hi"])?
+    j := task.select([quiet.out, d.out])
+    print("{j} {d.out.recv()}")
+    proc.wait(move d)?
+    ch := Channel[str](1)
+    f := spawn feed(ch, "sent")
+    m := task.select([quiet.out, ch, sig])
+    print("{m} {ch.recv()}")
+    f.wait()?
+    proc.kill(move quiet)
+
+    # The `select` statement: its `closed` arm runs with the signal channel still open.
+    jobs := Channel[str](1)
+    g := spawn feed(jobs, "job")
+    while true
+        select
+            v := jobs.recv() => print(v)
+            s := sig.recv() => print("signal {s}")
+            closed => break
+    g.wait()?
+    sig.close()
+    print("done")

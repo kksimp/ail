@@ -19,18 +19,6 @@ pub fn inline_module(mut out Module)
     mut by_name := Map[str, int]()
     for k in 0..out.funcs.len()
         by_name[out.funcs[k].name] = k
-    # The small functions as they are before any pass edits them: the body a
-    # call gets is the original, whichever function was finished first.
-    mut leaves := Set[str]()
-    mut bodies := Map[str, Func]()
-    for f in out.funcs
-        if inlinable(f) and not opt_off("inline")
-            leaves.add(f.name)
-            bodies[f.name] = f
-    wide := wide_candidates(out, leaves)
-    for f in out.funcs
-        if wide.sizes.contains(f.name)
-            bodies[f.name] = f
     reserve := by_name.contains("rt.list_reserve")
         and by_name.contains("rt.list_rows_min")
         and by_name.contains("rt.list_new_for")
@@ -38,31 +26,14 @@ pub fn inline_module(mut out Module)
     perf := rk_target()
     fills := by_name.contains("rt.fill")
     bdots := by_name.contains("rt.bytes_dot")
-    if not opt_off("sroa")
-        for _ in 0..2
-            expand_allocating(mut out)
-    for k in 0..out.funcs.len()
-        mut f := out.funcs[k]
-        budget := expand_wide(mut f, leaves, wide, bodies, mut out.sites)
-        unrolled := unroll_self(mut f, mut out.sites)
-        mut scalar := false
-        if not f.name.starts_with("rt.") and not opt_off("sroa")
-            # The join blocks of inlined calls first: a value that crosses a
-            # jump's argument counts as escaping.
-            merge_blocks_in(mut f)
-            scalar = sroa_in(mut f)
-        if budget < INLINE_BUDGET or unrolled or scalar
-            simplify_in(mut f)
-            fold_in(mut f)
-            simplify_in(mut f)
-        merge_blocks_in(mut f)
-        out.funcs[k] = f
+    wide_sizes := inline_calls(mut out)
     if not opt_off("sroa")
         late_inline(mut out)
     if not opt_off("stack") and not opt_off("sret")
         sret_convert(mut out)
     if not opt_off("stack")
         stackify(mut out)
+    build_phase("inline: late calls and frames")
     for k in 0..out.funcs.len()
         mut f := out.funcs[k]
         if f.name.starts_with("rt.")
@@ -99,7 +70,7 @@ pub fn inline_module(mut out Module)
                 fold_addresses(mut f)
             lane_fuse(mut f)
             f = vec_bdots(f, bdots)
-            vec_maps(mut f)
+            vec_maps(mut f, want, mut loop_notes)
             if not opt_off("slp")
                 slp_pairs(mut f)
             promote_elements(mut f)
@@ -124,6 +95,7 @@ pub fn inline_module(mut out Module)
             out.funcs[k] = rewrite_nonneg(out.funcs[k])
             thread_consts(mut out.funcs[k])
             select_branches(mut out.funcs[k])
+    build_phase("loops")
     if not opt_off("pure")
         pure_calls(mut out)
     if not opt_off("memo")
@@ -134,13 +106,89 @@ pub fn inline_module(mut out Module)
     scalar_lists(mut out)
     scope_free(mut out)
     alloc_fast(mut out)
-    drop_unused(mut out, wide.sizes)
+    build_phase("allocations")
+    drop_unused(mut out, wide_sizes)
+    build_phase("unused functions dropped")
     fuse_bounds(mut out)
     # Last, after every loop pass (mem.gc.2).
     gc_polls(mut out)
     gc_barriers(mut out)
     if (env.get("AIL_ESCAPE_REPORT") else "") != ""
         out.notes.extend(escape_report(out))
+
+## Inline the small functions and the wide candidates (inline_wide.ail) at their calls, with scalar replacement;
+## gives the wide candidates' sizes. The bodies it copies from are dead when it returns: they are a second copy of
+## a good part of the module, which the loop passes need not hold.
+fn inline_calls(mut out Module) Map[str, int]
+    # The small functions as they are before any pass edits them: the body a
+    # call gets is the original, whichever function was finished first.
+    mut leaves := Set[str]()
+    mut bodies := Map[str, Func]()
+    leaf_bodies(out, INLINE_ANY, mut leaves, mut bodies)
+    wide := wide_candidates(out, leaves)
+    wide_bodies(out, wide.sizes, mut bodies)
+    build_phase("inline: closures and small calls ready")
+    if not opt_off("sroa")
+        for _ in 0..2
+            expand_allocating(mut out)
+    build_phase("inline: allocating calls")
+    no_wide := Wide(sizes: Map[str, int](), single: Set[str](), lane: Set[str]())
+    for k in 0..out.funcs.len()
+        mut f := out.funcs[k]
+        # A runtime function (`rt.dispatch`, which calls each `spawn` site's `task.K`) takes leaves only: later passes
+        # leave runtime functions as they are, so a copied call there would miss the result object `sret_convert`
+        # gives its callee (native.stack.2), and crash.
+        budget := if f.name.starts_with("rt.") then expand_wide(
+            mut f,
+            leaves,
+            no_wide,
+            bodies,
+            mut out.sites,
+        ) else expand_wide(mut f, leaves, wide, bodies, mut out.sites)
+        unrolled := unroll_self(mut f, mut out.sites)
+        mut scalar := false
+        if not f.name.starts_with("rt.") and not opt_off("sroa")
+            # The join blocks of inlined calls first: a value that crosses a
+            # jump's argument counts as escaping.
+            merge_blocks_in(mut f)
+            scalar = sroa_in(mut f)
+        if budget < INLINE_BUDGET or unrolled or scalar
+            simplify_in(mut f)
+            fold_in(mut f)
+            simplify_in(mut f)
+        merge_blocks_in(mut f)
+        out.funcs[k] = f
+    build_phase("inline: wide calls")
+    wide.sizes
+
+## Which functions `leaf_bodies` takes: those `inline_calls`, `expand_allocating` and `late_inline` copy.
+INLINE_ANY := 0
+INLINE_ALLOCS := 1
+INLINE_LATE := 2
+
+## The names and the bodies of the functions of `m` that a round of kind `which` copies into their callers. A
+## function of its own, because a loop over `m.funcs` holds the list as it was: in the frame of a pass that then
+## replaces every function, that kept all the old ones alive until the pass returned.
+fn leaf_bodies(m Module, which int, mut leaves Set[str], mut bodies Map[str, Func])
+    for f in m.funcs
+        if leaf_wanted(f, which)
+            leaves.add(f.name)
+            bodies[f.name] = f
+
+fn leaf_wanted(f Func, which int) bool
+    if which == INLINE_ANY
+        return inlinable(f) and not opt_off("inline")
+    if f.name.starts_with("rt.")
+        return false
+    if which == INLINE_ALLOCS
+        return inlinable_with(f, true)
+    f.name != "main" and takes_struct(f) and inlinable_upto(f, false, LATE_LIMIT)
+
+## The bodies of the wide candidates `sizes` names.
+fn wide_bodies(m Module, sizes Map[str, int], mut bodies Map[str, Func])
+    for f in m.funcs
+        if sizes.contains(f.name)
+            bodies[f.name] = f
 
 fn forwarded(f Func) Func
     if opt_off("forward") then f else forward_loads(f)
@@ -169,10 +217,7 @@ fn expand_calls(mut f Func, leaves Set[str], bodies Map[str, Func], mut sites Li
 fn expand_allocating(mut out Module)
     mut leaves := Set[str]()
     mut bodies := Map[str, Func]()
-    for f in out.funcs
-        if not f.name.starts_with("rt.") and inlinable_with(f, true)
-            leaves.add(f.name)
-            bodies[f.name] = f
+    leaf_bodies(out, INLINE_ALLOCS, mut leaves, mut bodies)
     for k in 0..out.funcs.len()
         mut f := out.funcs[k]
         if f.name.starts_with("rt.")
@@ -205,11 +250,7 @@ UNROLL_FRESH := 400
 fn late_inline(mut out Module)
     mut leaves := Set[str]()
     mut bodies := Map[str, Func]()
-    for f in out.funcs
-        if not f.name.starts_with("rt.") and f.name != "main"
-            if takes_struct(f) and inlinable_upto(f, false, LATE_LIMIT)
-                leaves.add(f.name)
-                bodies[f.name] = f
+    leaf_bodies(out, INLINE_LATE, mut leaves, mut bodies)
     for k in 0..out.funcs.len()
         mut f := out.funcs[k]
         if f.name.starts_with("rt.")

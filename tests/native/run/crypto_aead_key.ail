@@ -1,0 +1,46 @@
+## std.crypto.15 (ADR 1672): a key from `aead_key` gives what the plain key gives, for every
+## suite and many lengths, and the published AES-GCM values (test cases 4 and 16 of the GCM
+## specification by McGrew and Viega).
+use std.crypto
+
+fn h(s str) bytes
+    bytes.from_hex(s) else b""
+
+fn data(n int) bytes
+    mut xs := List[u8]()
+    for i in 0..n
+        xs.push(((i * 7 + 3) % 256).to_u8())
+    bytes.from_list(xs)
+
+fn same(suite str, key bytes) bool
+    ready := crypto.aead_key(suite, key)
+    nonce := h("000102030405060708090a0b")
+    mut ok := true
+    for n in 0..300
+        plain := data(n)
+        aad := data(n % 37)
+        a := crypto.aead_seal(suite, key, nonce, plain, aad)
+        b := crypto.aead_seal(suite, ready, nonce, plain, aad)
+        if a != b
+            ok = false
+        if (crypto.aead_open(suite, ready, nonce, a, aad) else b"none") != plain
+            ok = false
+        if crypto.aead_open(suite, ready, nonce, a, b"other") != none
+            ok = false
+        sample := b[0..16]
+        if crypto.hp_mask(suite, key, sample) != crypto.hp_mask(suite, ready, sample)
+            ok = false
+    ok
+
+fn main()
+    a128 := "TLS_AES_128_GCM_SHA256"
+    a256 := "TLS_AES_256_GCM_SHA384"
+    print(same(a128, data(16)))
+    print(same(a256, data(32)))
+    print(same("TLS_CHACHA20_POLY1305_SHA256", data(32)))
+    k := h("feffe9928665731c6d6a8f9467308308")
+    iv := h("cafebabefacedbaddecaf888")
+    pt := h("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+    aad := h("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    print(crypto.aead_seal(a128, crypto.aead_key(a128, k), iv, pt, aad).hex())
+    print(crypto.aead_seal(a256, crypto.aead_key(a256, k + k), iv, pt, aad).hex())

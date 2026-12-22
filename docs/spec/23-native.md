@@ -29,7 +29,9 @@ or lists, maps, sets, options or other such values of them, including types
 that hold themselves. Generic types have methods (`Stack[int].new()`,
 `Pair[A, B].with_first[C]`, `Tree[T].Leaf`), `Self` names the implementing
 type in a trait's signatures (trait.res.1), a trait's functions can be called
-through the trait name (`Shape.area(x)`), and a user `impl Eq` or `impl Ord`
+through the trait name (`Shape.area(x)`) as long as the type has one method of
+that name: two, its own and a trait's or two traits', are reported where they are
+declared (native.subset.1). A user `impl Eq` or `impl Ord`
 with its own `eq` or `cmp` is what `==` and `<` use (trait.derive.1, expr.cmp.1).
 *(ADRs 0536, 0616)*
 
@@ -217,6 +219,10 @@ recently used entries. A cached and an uncached build are the same bytes.
 of their own; the first to store the entry wins and the others use it.
 *(ADR 0655)*
 
+Note: `AIL_BUILD_STATS=1` makes the compiler print a line on standard error after each phase of a build: the live
+bytes after a collection and the collections so far. It changes neither the
+executable nor its key; `--no-cache` makes sure there is a build to measure.
+
 ```text
 $ ail build examples/hello.ail
 $ ./hello
@@ -305,6 +311,10 @@ number of pushes the loop can make; otherwise the loop with the test runs.
 A push counts only where nothing else in the loop can push to the list: no
 call gets the list, a list that holds it, or a struct that keeps its header
 in place (mem.layout.7), and no store writes into such a struct.
+A list field read twice is one list under two names, and so is a field read
+through two `ref`s that may be one object: a push, a store or a call that
+changes it through one name counts for the other, here and in every rule of
+this section that needs a list the loop doesn't change.
 Such a loop that calls nothing else and reads the list nowhere else may keep
 the list's length in a register and store it back where the loop exits; in a
 program where some operation can shorten a list (`pop`, `clear`, a slice),
@@ -408,7 +418,8 @@ offset is the same list on every pass, whatever the loop does to its elements.
 The field load moves in front of the loop (native.fwd.4), and native.bce.11
 then reads the list's length and element pointer once, as for a list
 parameter; it moves before the counted-loop guards too, so the field's list
-loses its checks as a parameter would (native.bce.1, native.bce.19). A binary
+loses its checks as a parameter would (native.bce.1, native.bce.19). A push to
+a list the function made, as a comprehension does, does not stop the move. A binary
 read (`type.bytes.15`) writes nothing and does not stop the move. A value is
 independent of every other (ADR 0060 to 0063): only a store to a field of that offset, or a call that pushes to the list, can change
 which list the field holds or how long it is, and either rules the loop out.
@@ -535,7 +546,11 @@ where the guard tests `0 <= a` and that the loop's bound is at most
 `xs.len() - a` (one less for the falling `j` of a two-pointer loop). The guard
 covers every pass the bound allows, so a loop that would leave early runs with
 its checks when the list is shorter than that, and traps where it did.
-*(ADR 1062)*
+The fixed `a` may also be a sum, difference or product that the loop computes from
+fixed values and constants, as in `xs[2 * n + i]`: the guard computes it, after
+testing that its operands are within +-2^30, so that it can't overflow there.
+Otherwise the loop runs as written, and an overflow traps on the pass it did.
+`AIL_OPT_OFF=ivoffset` turns this part off. *(ADR 1062, ADR 1684)*
 
 ```ail rules=native.bce.16
 fn count_after(xs List[int], k int) int
@@ -811,7 +826,11 @@ made in the function, or both are parameters (own.excl.1, own.excl.4). A list
 the function made is also different from any list value taken in the same
 block before it was made, or after it with nothing in between, that value's own
 instruction included, using it except for its length, capacity, elements
-address or a bounds check: nothing could hold it, so no load or call gives it. A
+address or a bounds check: nothing could hold it, so no load or call gives it.
+For the vector loops (native.vec.4) it is also different from any list value
+taken before it was made, on every path, and from every other list value when
+the function never puts it in a list, a field, a call or a variable that a
+branch or a loop joins. A
 write to an element of one list then leaves what is known about the other
 list's elements (native.fwd.3). A loop's first block starts with what was
 known before the loop, less what any part of the loop may write, so a value
@@ -819,9 +838,14 @@ read before a loop serves the loop's reads of the same memory. A read of a
 struct or tuple field, or of a list's length or elements address, whose value
 is an object on every path (a parameter, a call's result, a field or element)
 and whose memory nothing in the loop may write (no call, no raw store, no
-write to that field) may run once before the loop. Such a read can't trap.
-`AIL_OPT_OFF=fwdalias`, `fwdloop` and `fwdhoist` turn the three parts off.
-*(ADR 1142)*
+write to that field) may run once before the loop. Such a read can't trap. A
+push to a list the function made is not such a call for the read of a field:
+that list is an object of its own.
+`exp`, `tanh` and `ln` of a float and `max` and `min` of two are not calls
+here, nor in native.bce.1 and native.bce.20: they are functions of their
+numbers, write nothing and never trap (`AIL_OPT_OFF=quietcall` counts them).
+`AIL_OPT_OFF=fwdalias`, `fwdloop` and `fwdhoist` turn the three parts off, and
+`aliasview` what only the vector loops use. *(ADRs 1142, 1662)*
 
 ```ail rules=native.fwd.4
 struct Grid
@@ -1178,6 +1202,44 @@ fn main()
     print([a[i] * 0.5 - b[i] for i in 0..a.len()])
 ```
 
+Lists made in the function are known apart whatever made them, also after a
+helper is inlined, and so is a list read out of a field before the loop's own
+list is made:
+
+```ail tool=perf,--explain,rows,FILE expect=elements rules=native.vec.4,native.fwd.4
+struct Bank
+    ae List[float]
+    bi List[float]
+
+fn rows(xs List[float], f Bank, c int) List[float]
+    ae := f.ae
+    bi := f.bi
+    mut z := List[float]()
+    for m in 0..4
+        z.extend([xs[m + ch] * ae[ch] + bi[ch] for ch in 0..c])
+    z
+
+fn main()
+    xs := [0.5 for _i in 0..20]
+    print(rows(xs, Bank(ae: xs, bi: xs), 9).len())
+```
+
+```ail tool=perf,--explain,sweep,FILE expect=elements rules=native.vec.4,native.fwd.4
+fn sweep(n int, k List[float]) float
+    mut s := [1.0 for _i in 0..n * k.len()]
+    mut u := [0.0 for _i in 0..n]
+    for i in 0..k.len()
+        b := i * n
+        for j in 0..u.len()
+            e := s[b + j] * k[i]
+            s[b + j] = e
+            u[j] = u[j] + e
+    u[0]
+
+fn main()
+    print(sweep(9, [0.5, 2.0]))
+```
+
 **native.vec.5** — A loop that native.vec.4 takes may run four iterations at
 a time while four remain, then two at a time, then one: on x86-64 with one
 256-bit register a value (AVX, in the baseline, plat.isa.1), on ARM64 with two
@@ -1267,6 +1329,28 @@ fn main()
     print(out)
 ```
 
+The offset may be computed in the index itself (native.bce.16):
+
+```ail tool=perf,--explain,taps,FILE expect=elements rules=native.vec.8,native.bce.16
+fn taps(mut y List[float], w List[float])
+    n := y.len()
+    for c in 0..n
+        y[c] = w[c] + w[2 * n + c]
+
+fn main()
+    mut y := [0.0 for _ in 0..5]
+    taps(mut y, [x.to_float() for x in 0..15])
+    print(y)
+```
+
+```ail tool=perf,--explain,conv2,FILE expect=elements rules=native.vec.8,native.bce.16
+fn conv2(a List[float], b List[float], wt List[float], w int) List[float]
+    [a[i] * wt[2 * w + i] + b[i] * wt[3 * w + i] for i in 0..w]
+
+fn main()
+    print(conv2([1.0, 2.0, 3.0], [0.5, 0.5, 0.5], [x.to_float() for x in 0..12], 3))
+```
+
 **native.vec.9** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `i` of two
 `bytes` as `u8` or `i8` (`u8` times `i8`, `i8` times `i8`, or `u8` times `u8`), multiplies the two and adds the product
 to a carried `int` sum, or that adds one `u8` read to the sum, may be replaced by one call of a kernel (the one behind
@@ -1295,8 +1379,7 @@ mask; so every lane has the bits of the scalar function. A pass in which a lane 
 vector loops, as for `exp`, and the remaining iterations run one at a time; for `ln` so does a lane whose argument is
 not a normal positive finite number. A body with `tanh` or `ln` may not store before it. A loop that calls `erf` stays
 scalar: its lanes measured slower than the scalar function. `AIL_OPT_OFF=vexp` keeps such a loop scalar, and on ARM64
-it stays scalar always, where the lanes measured slower. *(ADR 1432; erf scalar: provisional ADR, number from the
-integrator)*
+it stays scalar always, where the lanes measured slower. *(ADR 1432 and its 2026-12-20 amendment)*
 
 ```ail rules=native.vec.11
 fn gelu(g List[float]) List[float]
@@ -1327,6 +1410,28 @@ fn main()
     relu(mut y, x)
     print(y)
     print([x[i].max(0.0).sqrt() for i in 0..9])
+```
+
+A comprehension that calls them more than once, or that reads a list through a
+field (native.bce.20), runs on lanes as the index loop does:
+
+```ail tool=perf,--explain,relu_sq,FILE expect=elements rules=native.vec.12
+fn relu_sq(y List[float], n int) List[float]
+    [y[i].max(0.0) * y[i].max(0.0) for i in 0..n]
+
+fn main()
+    print(relu_sq([1.5, -2.0, 0.5, 3.0, -1.0], 5))
+```
+
+```ail tool=perf,--explain,with_field,FILE expect=elements rules=native.vec.4,native.bce.20
+struct Layer
+    w List[float]
+
+fn with_field(l Layer, a List[float]) List[float]
+    [a[i] * l.w[i] for i in 0..a.len()]
+
+fn main()
+    print(with_field(Layer(w: [1.0, 2.0, 3.0, 4.0, 5.0]), [1.5, -2.0, 0.5, 3.0, -1.0]))
 ```
 
 **native.vec.13** — The loops of native.vec.6 may also be loops over `i32` elements (type.num.15) whose body
@@ -1362,8 +1467,7 @@ bits. `AIL_OPT_OFF=vsingle` keeps such a loop scalar, `AIL_OPT_OFF=vps` keeps it
 `exp` of an `f32` (type.num.20) is its operations on every lane, with the scalar bits. A loop over `List[float]` whose
 every loaded element is read only by `to_f32()` and whose every stored value is an `f32` number runs in single lanes
 too: a load narrows the doubles (the rounding `to_f32()` does), a store widens them (exactly).
-`AIL_OPT_OFF=vwideps` keeps such a loop in double lanes. *(ADR 1593 and its 2026-12-20 amendment, ADR 1599,
-provisional)*
+`AIL_OPT_OFF=vwideps` keeps such a loop in double lanes. *(ADR 1593 and its 2026-12-20 amendment, ADR 1599)*
 
 ```ail rules=native.vec.14
 fn step(mut st List[f32], dt List[f32], a f32)
@@ -1579,14 +1683,16 @@ fn main()
 object each, when `S` is a struct of one to 16 fields that are each an
 `int`, `float`, `bool` or `char`, and every use of a `List[S]` in the program
 is one the in-place layout serves: `xs[i]`, `xs[i] = s`, `xs.push(s)`,
-`xs.len()`, `for` and `for mut`, a copy of the list, and passing, returning
-or storing the list itself. Element `i` is then the `8 * fields` bytes at
+`xs.len()`, `for` and `for mut`, a list literal, `filter`, `find`, `extend`
+and `concat`, a copy of the list, and passing, returning or storing the list
+itself, also inside a table's value, a `Mutex` or a channel, which hold it as
+one word. Element `i` is then the `8 * fields` bytes at
 `data + i * 8 * fields` of the list's block, and `xs[i]` is that address
 after the bounds check (type.coll.4); a field of it is read and written as a
 field of any struct. Any other use of a `List[S]` anywhere in the program (a
-list method not named here, a list literal, a comparison, text) keeps every
-`List[S]` as a list of objects. Values, copies (own.val.1), order and traps
-are the same either way. `AIL_OPT_OFF=flat` keeps every list a list of
+list method not named here, a comparison, text) keeps every `List[S]` as a
+list of objects. Values, copies (own.val.1), order and traps are the same
+either way. `AIL_OPT_OFF=flat` keeps every list a list of
 objects. *(ADR 1149; 16 fields by ADR 1161)*
 
 ```ail rules=native.flat.1

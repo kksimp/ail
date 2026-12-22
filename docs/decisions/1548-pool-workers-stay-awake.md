@@ -72,3 +72,11 @@ a correct runtime. A stop of the world writes the line too (`P_JOINED`), so a wa
 
 `mwaitx` and `umwait` on x86-64 are not used: each needs a CPU check at run time and one of them can be turned off by the
 kernel, and no x86 host has shown a cost that `pause` leaves.
+
+### Amendment (2026-12-22, kksimp/ail#2660): the starting thread counts toward the target
+
+`par_start_runners` started workers until `P_TARGET` of them lived. The main thread runs chunks of its own region too, so
+`AIL_THREADS=4` ran five threads on four cores, and one of them was always preempted. A region the main thread starts now
+stops at one worker fewer; a region a worker starts, or one that runs while the program holds workers (`conc.par.30`),
+keeps the old count. `tests/native/run/par_thread_count.ail` prints `true false` on the runtime before this and `true true`
+after. Region times on a 4-core cloud host were level within noise.

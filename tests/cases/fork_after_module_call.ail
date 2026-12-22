@@ -1,0 +1,29 @@
+## conc.par.15 (kksimp/ail#2767): two independent calls side by side, the first a module's
+## function. The second one's name is bound whether or not the two run in parallel.
+use std.audio.fft
+
+fn sig(n int, seed int) List[float]
+    mut s := seed
+    mut out := List[float]()
+    for _ in 0..n
+        s = (s * 1103515245 + 12345) % 2147483648
+        out.push(s.to_float() / 2147483648.0 - 0.5)
+    out
+
+fn round_trip(n int) bool
+    s := fft.rfft(sig(n, n), n)
+    back := fft.irfft(s, n)
+    orig := sig(n, n)
+    mut err := 0.0
+    for i in 0..n
+        d := (back[i] - orig[i]).abs()
+        if d > err
+            err = d
+    err < 0.000000001
+
+fn main()
+    rp := fft.real_plan(16)
+    src := sig(40, 3)
+    at := fft.rfft_at(rp, src, 8)
+    print(at.re.len())
+    print([round_trip(n) for n in [8, 12, 13, 49, 97]])

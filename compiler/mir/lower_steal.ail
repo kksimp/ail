@@ -8,8 +8,39 @@
 ## object afterwards, so the binding takes it over and the copy (quadratic in a loop that pushes
 ## through the field) is not made. Paths through a `ref` are never stable (own.ref.1), which is
 ## why `elide_moves` does not cover them: here nothing runs between the read and the overwrite.
+##
+## An optional's content is shared by copies of the optional (lower_optcopy.ail), and the binding may
+## change what it takes. So the fields some statement of the program takes from (`taken_fields`) share
+## nothing: a copy of the struct copies their content, and so does reading or storing one.
 
 use ast
+
+## The names of the fields that a statement of `srcs` may take the value of: `x := s.f` with `s.f = none`
+## or `s.f = []` on the next line. `note_steal` takes from no other field.
+fn taken_fields(srcs List[Source]) Set[str]
+    mut out := Set[str]()
+    for src in srcs
+        mut prev := ""
+        for line in src.text.split("\n")
+            t := line.trim()
+            if prev.contains(":=") and (t.ends_with(" = none") or t.ends_with(" = []"))
+                target := t.split(" = ")[0]
+                f := target.split(".").last() else ""
+                if target.contains(".") and prev.contains(target)
+                    out.add(f)
+            prev = t
+    out
+
+## Whether field `s` is one a binding takes from and holds an optional whose content a copy must not share.
+fn Lower.taken_slot(self, s Slot) bool
+    self.opt_object(s.ty) and lay.taken.contains(s.name)
+
+## The value `v` of `e` as field `s` keeps it. A field a binding takes from holds a content of its own.
+fn Lower.own_slot(mut self, s Slot, e ast.Expr, v Val, pos ast.Pos) int
+    own := self.own_as(e, v, s.ty, pos)
+    if own == v.id and self.taken_slot(s) and self.opt_shared(e, own)
+        return self.own_result(Val(id: own, ty: s.ty)).id
+    own
 
 ## The text of the field path `a.b.c`, "" for anything else.
 fn steal_path(e ast.Expr) str
@@ -54,7 +85,10 @@ fn Lower.note_steal(mut self, body List[ast.Stmt], at int)
                 return
             match body[at + 1]
                 Assign(target, op, v, _) =>
-                    if op == none and steal_path(target) == path and steal_inert(v)
+                    if op == none
+                        and steal_path(target) == path
+                        and steal_inert(v)
+                        and lay.taken.contains(path.split(".").last() else "")
                         p := expr_pos(value)
                         facts.steal = "{fname}|{p.line}:{p.col}"
                 _ => return

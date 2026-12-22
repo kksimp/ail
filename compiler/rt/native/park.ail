@@ -96,6 +96,8 @@ PARK_WORDS_NS := 50000
 ## How long a task alone on its worker looks again at its descriptors before it parks
 ## (`park_alone`), in nanoseconds: about the cost of a sleep and a wake.
 PARK_SPIN_NS := 25000
+## How many parked tasks a worker resumes in a row while a task is queued (`worker_main`).
+PARK_TURNS := 64
 ## The tag of a worker's kick descriptor in its readiness set.
 KICK_TAG := 4294967294
 ## A parked task's block (`KIND_ENV`, so the collector scans every word of it, the copied
@@ -240,11 +242,15 @@ fn park_sleep(ms int) bool
 ## While its worker holds parked tasks, the task can't keep the thread past the first
 ## one's time, or that one would wait for it: it parks too, until the word changes. It
 ## parks also while tasks are queued.
-## May return early, as `futex_wait` may.
+## May return early, as `futex_wait` may. Runs on a pool worker, which counts as blocked
+## (`wait_enter`) only while the task keeps its thread: a task that parks leaves the worker
+## free, so its wait takes no pool lock and wakes no other worker (#2560).
 fn park_futex(a int, v int)
+    if atomic_load(a).bit_and(4294967295) != v
+        return
     w := park_here()
     if w == 0
-        futex_wait(a, v)
+        park_keep(a, v, -1, true)
         return
     q := load64(global(TASKS)) + P_HEAD
     while atomic_load(a).bit_and(4294967295) == v
@@ -253,24 +259,41 @@ fn park_futex(a int, v int)
         # them, up to its limit of threads: park, and this worker runs them (#2495).
         if ms != 0 and atomic_load(q) != 0
             ms = 0
-        if ms < 0
-            futex_wait(a, v)
-            return
         if ms == 0
-            # Every caller counted this thread blocked (`wait_enter`); parked, it isn't,
-            # and the pool must not start threads for it (#2495).
-            wait_park(-1)
             park_now(w, 0, a, v, 0, 0)
-            wait_park(1)
             return
-        futex_wait_timed(a, v, ms)
+        park_keep(a, v, ms, true)
+        if ms < 0
+            return
 
-## The same as `futex_wait_timed(a, v, ms)`: a timed channel receive or `select`, or an
-## HTTP/2 stream's wait. Parks as `park_futex` does, until the word changes or the time.
-fn park_futex_for(a int, v int, ms int)
-    w := park_here()
-    if w == 0 or ms <= 0
+## Sleep while `*a == v` holding the thread, for `ms` milliseconds (negative: no limit);
+## with `count` the worker counts as blocked meanwhile, so queued tasks get another.
+fn park_keep(a int, v int, ms int, count bool)
+    if count
+        wait_enter()
+    if ms < 0
+        futex_wait(a, v)
+    else
         futex_wait_timed(a, v, ms)
+    if count
+        wait_leave()
+
+## The same as `futex_wait_timed(a, v, ms)`: a runtime lock's or a signal's wait in slices.
+## Parks as `park_futex` does, until the word changes or the time.
+fn park_futex_for(a int, v int, ms int)
+    park_timed(a, v, ms, false)
+
+## `park_futex_for` for a program's own wait (a timed channel receive or `select`, an HTTP/2
+## stream's wait): a worker that keeps its thread for it counts as blocked.
+fn wait_futex_for(a int, v int, ms int)
+    park_timed(a, v, ms, worker_index() >= 0)
+
+fn park_timed(a int, v int, ms int, count bool)
+    w := park_here()
+    if ms <= 0
+        return
+    if w == 0
+        park_keep(a, v, ms, count)
         return
     due := time_mono_ns() + ms * 1000000
     while atomic_load(a).bit_and(4294967295) == v
@@ -279,12 +302,12 @@ fn park_futex_for(a int, v int, ms int)
             return
         keep := park_keep_ms(w)
         if keep < 0 or keep >= left
-            futex_wait_timed(a, v, left)
+            park_keep(a, v, left, count)
             return
         if keep == 0
             park_now(w, due, a, v, 0, 0)
             return
-        futex_wait_timed(a, v, keep)
+        park_keep(a, v, keep, count)
 
 ## How long the running task may keep worker part `w`'s thread in a wait: -1 without
 ## limit (no parked tasks), 0 not at all (tasks parked on a word or on descriptors need the
@@ -806,6 +829,13 @@ fn park_ring_push(w int, tag int)
             atomic_store(r + 24 + 8 * (h % PARK_RING_N), tag + 1)
             return
 
+## Whether a wake named a task to worker part `w` that it has not taken yet: a look before
+## it sleeps, after it said that it is about to (`PW_WAIT`, `PK_WIDLE`), since a wake made
+## before that poked no one.
+fn park_ring_has(w int) bool
+    r := load64(w + PW_RING)
+    r != 0 and (atomic_load(r) != load64(r + 8) or atomic_load(r + 16) != 0)
+
 ## Whether worker part `w`'s ring overflowed since this was last asked.
 fn park_ring_over(w int) bool
     r := load64(w + PW_RING)
@@ -873,7 +903,7 @@ fn park_idle(idx int, a int, v int)
             out := park_out(w)
             atomic_store(w + PW_WAIT, 1)
             atomic_add(pb + PK_IDLE, 1)
-            if atomic_load(a).bit_and(4294967295) == v
+            if atomic_load(a).bit_and(4294967295) == v and not park_ring_has(w)
                 park_events(w, out, rdy_wait_into(
                     load64(w + PW_EP) - 1,
                     out,
@@ -889,26 +919,28 @@ fn park_idle(idx int, a int, v int)
         words := pb > PARK_OFF and load64(pb + PW_SZ * idx + PW_WORDS) != 0
         if words
             atomic_add(pb + PK_WIDLE, 1)
-        futex_wait_timed(a, v, ms)
+        if not words or not park_ring_has(pb + PW_SZ * idx)
+            futex_wait_timed(a, v, ms)
         if words
             atomic_add(pb + PK_WIDLE, -1)
 
 ## A word another task may wait on was changed and `futex_wake` is called on it: a task
 ## parked on it waits until its worker looks, which an idle worker does only every
 ## `PARK_POLL_MS`. Wake the idle workers that hold tasks parked on words, so a channel or
-## mutex hand-off costs a wake, not a millisecond (#2495, #2419).
-fn park_words_wake(a int)
+## mutex hand-off costs a wake, not a millisecond (#2495, #2419). Whether it named a task
+## (`futex_wake_one`).
+fn park_words_wake(a int) bool
     pb := park_block()
     if pb <= PARK_OFF or atomic_load(pb + PK_WORDS) == 0
-        return
+        return false
     p := load64(global(TASKS))
     if a == p + P_SEQ
-        return
+        return false
     # Name each task parked on `a` to its worker (once per park), so the worker need not
     # look through every parked task to find it, and wake only those workers (#2560).
     b := park_bucket(pb, a)
     if atomic_load(b + 8) == 0
-        return
+        return false
     mut owners := 0
     park_bucket_lock(b)
     mut at := park_enc(load64(b + 8))
@@ -920,7 +952,7 @@ fn park_words_wake(a int)
         at = park_enc(load64(at + PB_HNEXT))
     atomic_store(b, 0)
     if owners == 0
-        return
+        return false
     if atomic_load(pb + PK_WIDLE) != 0
         futex_wake(p + P_SEQ, MAXW)
     if atomic_load(pb + PK_IDLE) != 0
@@ -929,6 +961,7 @@ fn park_words_wake(a int)
                 w := pb + PW_SZ * k
                 if atomic_load(w + PW_WAIT) == 1 and atomic_cas(w + PW_WAIT, 1, 2) == 1
                     park_poke(w)
+    true
 
 ## Look at worker part `w`'s readiness set for up to `ms` and move the tasks whose
 ## descriptors are ready to its ready list.
