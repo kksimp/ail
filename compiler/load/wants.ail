@@ -1,0 +1,61 @@
+## Which built-in names written in AIL (`Grid`, `Heap`, `Json`, ...) a program uses, so the loader reads only the
+## prelude modules it needs (json.prelude.1). A declaration hides a built-in name in its own module only: a
+## `pub enum Grid` of module `ed` is `ed.Grid`, and `Grid` stays the built-in one elsewhere (kksimp/ail#2857).
+## The root module's names have no module in front, so its declaration takes the built-in's place in the program.
+use ast
+use syntax
+
+## Uses and declarations of some names, as `item_key(module, name)`.
+struct NameUses
+    used Set[str]
+    declared Set[str]
+
+## The module of the file that holds program line `line`; "" outside every file.
+fn line_module(files List[ast.SourceFile], line int) str
+    k := (line - 1) / FILE_LINES
+    if k < 0 or k >= files.len() then "" else files[k].module
+
+@allow("expr.match.3") fn is_dot(t syntax.Token) bool
+    match t.tok
+        Sym(s) => s == "."
+        _ => false
+
+@allow("expr.match.3") fn declares(t syntax.Token) bool
+    match t.tok
+        Kw(w) => ["fn", "struct", "enum", "trait"].contains(w)
+        _ => false
+
+## Where `tokens`, the program's files in order, use and declare one of `names`. `m.Grid` is module `m`'s own item,
+## and `fn Grid.f` declares a method, not the type, so it uses the name.
+@allow("expr.match.3")
+fn name_uses(tokens List[syntax.Token], files List[ast.SourceFile], names List[str]) NameUses
+    mut out := NameUses(used: Set[str](), declared: Set[str]())
+    for i in 0..tokens.len()
+        match tokens[i].tok
+            Ident(n) =>
+                if names.contains(n)
+                    key := item_key(line_module(files, tokens[i].pos.line), n)
+                    method := i + 1 < tokens.len() and is_dot(tokens[i + 1])
+                    if i > 0 and declares(tokens[i - 1]) and not method
+                        out.declared.add(key)
+                    elif not (i > 0 and is_dot(tokens[i - 1]) and n.chars()[0].is_upper())
+                        out.used.add(key)
+            Interp(ps) =>
+                if interp_names(ps, names)
+                    m := line_module(files, tokens[i].pos.line)
+                    for n in names
+                        if interp_names(ps, [n])
+                            out.used.add(item_key(m, n))
+            _ => 0
+    out
+
+## Whether a module uses one of `names` that neither it nor the root module declares.
+fn wants(tokens List[syntax.Token], files List[ast.SourceFile], names List[str]) bool
+    seen := name_uses(tokens, files, names)
+    for n in names
+        if seen.declared.contains(item_key("", n))
+            return false
+    for k in seen.used
+        if not seen.declared.contains(k)
+            return true
+    false

@@ -256,7 +256,7 @@ DERIVE_NAMES := ["TypeInfo", "TypeKind", "FieldInfo", "VariantInfo", "DeriveErro
 ## it imports. `std` is the directory of the standard modules in AIL.
 pub fn load(arg str, std str) Loaded ! LoadError
     mut cache := new_cache()
-    load_full(arg, std, Map[str, str](), Map[str, str](), mut cache)
+    load_full(arg, std, Map[str, str](), Map[str, str](), mut cache, [])
 
 ## `load`, with the texts the program's own derive generators wrote, by
 ## `TYPE.TRAIT` (ct.derive.1-4): the caller runs them natively and loads
@@ -264,21 +264,23 @@ pub fn load(arg str, std str) Loaded ! LoadError
 ## `@@fx REASONS` a generator that isn't compile-time-safe (ct.derive.3).
 pub fn load_derived(arg str, std str, user Map[str, str]) Loaded ! LoadError
     mut cache := new_cache()
-    load_full(arg, std, user, Map[str, str](), mut cache)
+    load_full(arg, std, user, Map[str, str](), mut cache, [])
 
 ## `load` with the text of some files given instead of read from disk, by
 ## path (`ail edit` checks the edited state before anything is written).
 pub fn load_with(arg str, std str, over Map[str, str]) Loaded ! LoadError
     mut cache := new_cache()
-    load_full(arg, std, Map[str, str](), over, mut cache)
+    load_full(arg, std, Map[str, str](), over, mut cache, [])
 
-## `load` with both: generator texts `user` and file texts `over`.
+## `load` with both: generator texts `user` and file texts `over`, and the root package's modules `extra` loaded
+## though nothing imports them (unimported.ail).
 fn load_full(
     arg str,
     std str,
     user Map[str, str],
     over Map[str, str],
     mut cache LoadCache,
+    extra List[str],
 ) Loaded ! LoadError
     mut root := "."
     mut root_files := List[str]()
@@ -291,7 +293,7 @@ fn load_full(
         root_files = ail_files(arg)
         if root_files.len() == 0
             return LoadError("{arg} has no .ail files (mod.unit.5)")
-    load_package(root, root_files, std, user, over, mut cache)
+    load_package(root, root_files, std, user, over, mut cache, extra)
 
 ## The `.ail` files directly in `dir`, sorted (mod.unit.1).
 fn ail_files(dir str) List[str]
@@ -305,6 +307,7 @@ fn load_package(
     user Map[str, str],
     over Map[str, str],
     mut cache LoadCache,
+    extra List[str],
 ) Loaded ! LoadError
     # The manifests come first: they say where each package is (mod.pkg.1-3).
     packages := pkg.read(root)
@@ -314,7 +317,12 @@ fn load_package(
     mut diags := List[syntax.Diag]()
     mut seen := Set[str]()
     seen.add("")
-    mut queue := [("", root_files)]
+    # The root module is last, so it is read first.
+    mut queue := List[(str, List[str])]()
+    for m in extra
+        seen.add(m)
+        queue.push((m, ail_files(packages.target("", m.split(".")).dir)))
+    queue.push(("", root_files))
     # The modules made from C headers, by module name (ffi.decl.1).
     mut made := Map[str, str]()
     # std.use.4: the standard modules the files name without `use` (stduse.ail).
@@ -499,7 +507,7 @@ fn assemble(
 ) Loaded ! LoadError
     # A new list: the prelude's tokens may be the cache's, which must not grow.
     mut all := List[syntax.Token]()
-    all.extend(prelude_tokens(tokens, mut cache))
+    all.extend(prelude_tokens(tokens, files, mut cache))
     all.extend(tokens)
     # std.use.4: `lru.Cache[str, int]` starts type arguments without `use std.lru` (gen.infer.2).
     mut names := Set[str]()
@@ -536,10 +544,14 @@ fn assemble(
 
 ## The prelude's tokens, numbered from `PRELUDE_LINE`.
 @allow("expr.match.3")
-fn prelude_tokens(tokens List[syntax.Token], mut cache LoadCache) List[syntax.Token]
+fn prelude_tokens(
+    tokens List[syntax.Token],
+    files List[ast.SourceFile],
+    mut cache LoadCache,
+) List[syntax.Token]
     if cache.parts.len() == 0
         cache.parts = split_modules(mir.PRELUDE_EMBED)
-    text := prelude_text(tokens, cache.parts)
+    text := prelude_text(tokens, files, cache.parts)
     if hit := cache.prelude.get(text)
         return hit
     lexed := syntax.lex(text)
@@ -547,27 +559,6 @@ fn prelude_tokens(tokens List[syntax.Token], mut cache LoadCache) List[syntax.To
     toks.pop()
     cache.prelude[text] = toks
     toks
-
-## Whether a token names one of `names` outside its own declaration.
-@allow("expr.match.3") fn wants(tokens List[syntax.Token], names List[str]) bool
-    mut named := false
-    mut declared := false
-    for i in 0..tokens.len()
-        match tokens[i].tok
-            Ident(n) =>
-                if names.contains(n)
-                    named = true
-                    if i > 0
-                        match tokens[i - 1].tok
-                            Kw(w) =>
-                                if ["fn", "struct", "enum", "trait"].contains(w)
-                                    declared = true
-                            _ => 0
-            Interp(ps) =>
-                if interp_names(ps, names)
-                    named = true
-            _ => 0
-    named and not declared
 
 ## Whether an embedded expression of an interpolated string names one of `names`: `"{Json.Str(s).to_text()}"`
 ## needs the json part of the prelude as much as the same call outside a string (json.prelude.1).
@@ -591,9 +582,10 @@ fn prelude_tokens(tokens List[syntax.Token], mut cache LoadCache) List[syntax.To
 ## The always-read prelude, plus the optional modules the program names
 ## (json.prelude.1, ADR 0161): `json`, `jsonderive`, `default`, `argsderive`, `derive`,
 ## `grid` (ADR 0937), `heap` and `deque` (ADR 1086), `seq` (ADR 1073), and `fail` (ADR 1140).
-@allow("expr.match.3") fn prelude_text(tokens List[syntax.Token], parts List[str]) str
-    want_json_derive := wants(tokens, JSON_DERIVE_NAMES)
-    want_json := want_json_derive or wants(tokens, JSON_NAMES)
+@allow("expr.match.3")
+fn prelude_text(tokens List[syntax.Token], files List[ast.SourceFile], parts List[str]) str
+    want_json_derive := wants(tokens, files, JSON_DERIVE_NAMES)
+    want_json := want_json_derive or wants(tokens, files, JSON_NAMES)
     mut at_derive := false
     for i in 1..tokens.len()
         match tokens[i].tok
@@ -610,25 +602,30 @@ fn prelude_tokens(tokens List[syntax.Token], mut cache LoadCache) List[syntax.To
         text = "{text}{parts[1]}"
     if want_json_derive
         text = "{text}{parts[2]}"
-    want_default := wants(tokens, ["Default"])
+    want_default := wants(tokens, files, ["Default"])
     if want_default
         text = "{text}{parts[3]}"
-    want_args := wants(tokens, ARGS_DERIVE_NAMES)
+    want_args := wants(tokens, files, ARGS_DERIVE_NAMES)
     if want_args
         text = "{text}{parts[4]}"
-    if want_json_derive or want_default or want_args or at_derive or wants(tokens, DERIVE_NAMES)
+    if want_json_derive or want_default or want_args or at_derive or wants(
+        tokens,
+        files,
+        DERIVE_NAMES,
+    )
         text = "{text}{parts[5]}"
-    if wants(tokens, ["Grid"])
+    if wants(tokens, files, ["Grid"])
         text = "{text}{parts[6]}"
-    if wants(tokens, ["Heap"])
+    if wants(tokens, files, ["Heap"])
         text = "{text}{parts[7]}"
-    if wants(tokens, ["Deque"])
+    if wants(tokens, files, ["Deque"])
         text = "{text}{parts[8]}"
     # expr.yield.1: `Seq[T]`, what a generator returns (ADR 1073).
-    if wants(tokens, ["Seq"])
+    if wants(tokens, files, ["Seq"])
         text = "{text}{parts[9]}"
     # err.fail.1: the standard `Fail`, unless the program declares its own.
-    if wants(tokens, ["Fail"])
+    own_fail := name_uses(tokens, files, ["Fail"])
+    if own_fail.used.len() > 0 and own_fail.declared.len() == 0
         text = "{text}{parts[10]}"
     text
 

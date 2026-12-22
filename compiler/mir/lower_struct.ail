@@ -417,10 +417,10 @@ fn Lower.struct_call(mut self, key str, recv Val?, args List[ast.Arg], pos ast.P
         return generic_call(key, key, [], args, pos, none)
     if r := recv
         if is_generic_method(key)
-            return generic_method_call(key, r, args, pos)
+            return generic_method_call(key, rcv, r, args, pos)
         if g := gen.fns.get(key)
             if g.decl.generics.len() > 0
-                return owner_method_call(key, r, args, pos)
+                return owner_method_call(key, rcv, r, args, pos)
         if key.ends_with(".cmp") and args.len() == 1 and not sigs.contains(key)
             # The derived `cmp` of `impl Ord for T` with no body (trait.std.2).
             other := lower_value(args[0].value, r.ty)?
@@ -444,17 +444,7 @@ fn Lower.struct_call(mut self, key str, recv Val?, args List[ast.Arg], pos ast.P
     mut vs := List[int]()
     mut cells := List[Cell]()
     if r := recv
-        if ct := cell_ty(sig.params[0])
-            e := rcv.expr else
-                problem(pos, "this `mut self` receiver isn't a variable, field or element")
-                return none
-            if rcv.path.len() == 0
-                problem(pos, "this `mut self` receiver isn't a variable, field or element")
-                return none
-            vs.push(new_cell(r.id))
-            cells.push(Cell(key: "", place: e, cell: vs[0], ty: ct, pos: pos))
-        else
-            vs.push(shield_recv(rcv, args, r))
+        vs.push(self.recv_arg(rcv, args, r, sig.params[0], pos, mut cells)?)
     if args.len() + vs.len() != sig.params.len()
         return unsupported(
             pos,
