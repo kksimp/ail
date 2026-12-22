@@ -2058,16 +2058,17 @@ fn Checker.field_default_bad(mut self, d ast.Expr, want Ty) ast.Expr?
     plain_default(d)
 
 ## expr.call.4: a parameter's default is a plain constant of the parameter's
-## type, under the same rule as a struct field's (type.struct.8).
+## type or a variant without fields, under the same rule as a struct field's
+## (type.struct.8, ADR 1671).
 fn Checker.check_param_defaults(mut self, f ast.FnDecl, sig Sig)
     for k in 0..f.params.len()
         d := f.params[k].default else continue
-        if bad := plain_default(d)
+        if bad := self.field_default_bad(d, sig.params[k].ty)
             err_help(
                 "expr.call.4",
                 expr_pos(bad),
                 "`{f.params[k].name}`'s default isn't a plain constant",
-                "write literals, `none`, `[]`, `\{}`, or lists, sets, maps and tuples of them; a default has no names or calls, so build anything else where you call",
+                "write literals, `none`, `[]`, `\{}`, lists, sets, maps and tuples of them, or a variant without fields such as `Mode.Fast`; a default has no other names or calls, so build anything else where you call",
             )
             continue
         want := sig.params[k].ty

@@ -152,12 +152,13 @@ written `name Type = value`. Parameters with defaults come after those without.
 A call may leave a defaulted parameter out, and gives it only by name:
 `fetch(u, retries: 5)`; passing it by position is an error that says to name
 it. The value follows the rule of a struct field's default (`type.struct.8`):
-a plain constant of the parameter's type with no names or calls, evaluated at
-each call. A `mut` or `move` parameter has no default, nor has a method of a
+a plain constant of the parameter's type, or a variant without fields written
+`Enum.Variant` and named as it is in the function's own module, evaluated at
+each call; it has no other names and no calls. A `mut` or `move` parameter has no default, nor has a method of a
 `trait` or of an `impl Trait` block; a function value's type has every
 parameter, so `fn(str, int, int) Response` accepts only a full call. Adding a
 defaulted parameter after the others doesn't break callers (`ail diff`).
-*(ADR 1104)*
+*(ADR 1104, ADR 1671)*
 
 ```ail rules=expr.call.4
 fn fetch(url str, retries int = 3, timeout_ms int = 5000) str
@@ -167,6 +168,19 @@ fn main()
     print(fetch("a"))
     print(fetch("b", timeout_ms: 10))
     print(fetch("c", timeout_ms: 1, retries: 2))
+```
+
+```ail rules=expr.call.4
+enum Size
+    Small
+    Large
+
+fn button(text str, size Size = Size.Small) str
+    "{text} {size}"
+
+fn main()
+    print(button("a"))
+    print(button("b", size: Large))
 ```
 
 ```ail error=expr.call.4

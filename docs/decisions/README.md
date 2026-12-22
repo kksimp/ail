@@ -1414,3 +1414,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1672](1672-crypto-aead-key.md) | `crypto.aead_key(suite, key)`: an AES key expanded once for `aead_seal`, `aead_open` and `hp_mask` (std.crypto.15) *(delegated)* | Accepted | 2026-12-21 |
 | [1692](1692-std-gfx3d.md) | `std.gfx3d`: real 3D rendering: scenes as values, Metal pipeline and CPU rasteriser in AIL, a 3D view in a `std.app` window presented without copies (std.gfx3d.1-9) *(delegated)* | Accepted | 2026-12-22 |
 | [1666](1666-app-event-kinds-grow.md) | `app.EventKind` may gain variants: `_` never warns on it, a `match` without `_` does, with a fix (std.app.53, expr.match.3) *(delegated)* | Accepted | 2026-12-22 |
+| [1671](1671-enum-variant-parameter-defaults.md) | A variant without fields, `Enum.Variant`, can be a parameter default, as it can a field's (expr.call.4) *(delegated)* | Accepted | 2026-12-22 |
