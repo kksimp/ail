@@ -1027,7 +1027,7 @@ before the attention and the feed-forward and the final norm are LayerNorm (the 
 `TokenCfg.parallel` makes each block parallel: the feed-forward reads the block's input through `ln2` (with `pre2` false,
 the attention's normed input) and the attention's and the feed-forward's outputs both join that input. A layer with
 `TokenLayer.gated` false has a plain feed-forward, `down(act(up))`: its `gu` holds the up rows only and `TokenCfg.act` is 0
-(SiLU), 1 (GELU in its tanh form) or 2 (ReLU squared) (`act_tok_f32`). A model with any of them is not `plain()` and runs
+(SiLU), 1 (GELU in its tanh form), 2 (ReLU squared), 3 (GELU in its erf form) or 4 (ReLU) (`act_tok_f32`). A model with any of them is not `plain()` and runs
 as std.gpu.62's do. tests/cases/std_gpu_token_ln.ail checks the steps' logits against a double-precision reference and
 the batch's tokens against the steps'. *(ADR 1677)*
 
