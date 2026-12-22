@@ -91,7 +91,60 @@ frame, connected pads numbered from 0 in slot order); a host that can't sends no
 `pad` event, so `Input.pads` stays empty and every pad reads as `no_pad()`: a game
 must not need a gamepad. *(ADR 0985)*
 
+**std.gfx.12** — `polygon(f, points, color)` fills the polygon through `points`
+(`x0, y0, x1, y1, ...`) by non-zero winding; fewer than 3 points draw nothing.
+`circle(f, x, y, r, color)` fills a disc. `sprite(f, img, x, y, w, h)` draws a
+`std.image.Image` scaled into the rectangle, taking the nearest source pixel
+and blending by its alpha; the pixels are not copied into the frame. A pixel is
+covered by a filled shape (`Rect`, `Polygon`, `Circle`, `Sprite`) when its
+centre is inside; edges are not anti-aliased. *(ADR 1689)*
+
+**std.gfx.13** — `alpha(f, a)` sets the opacity, 0.0 to 1.0, of the shapes and
+lines after it (source over; `Clear` ignores it). `clip(f, x, y, w, h)` limits
+the commands after it, `Clear` included, to the rectangle until `unclip(f)` or
+another `clip`; clips do not nest. Text is drawn by the host above all shapes:
+a clip drops text that starts outside it, and alpha only hides it at 0.
+*(ADR 1689)*
+
+**std.gfx.14** — `camera(f, c)` draws the commands after it through `Camera(x,
+y, scale)`: the world point (`x`, `y`) is at the frame's top left and one unit
+is `scale` pixels (`scale > 0`). It moves and scales shapes, sprites, clips,
+line ends and text, not a line's one-pixel width; `Clear` is not affected.
+`to_screen(c, x, y)` and `to_world(c, x, y)` convert a point either way.
+*(ADR 1689)*
+
+**std.gfx.15** — `inside(points, x, y) bool` says whether the point is inside
+the polygon by the rule `polygon` fills it with, in the coordinates of
+`points`. *(ADR 1689)*
+
+**std.gfx.16** — `std.gfx.host.draw_ns(f, times) int ! GfxError` draws `f`
+`times` times into a surface with no window and returns the mean nanoseconds of
+one draw. *(ADR 1689)*
+
 ## Examples
+
+```ail rules=std.gfx.12,std.gfx.13,std.gfx.14,std.gfx.15,std.gfx.16
+use std.gfx
+use std.gfx.host
+
+fn main()
+    cam := gfx.Camera(x: 0.0, y: 0.0, scale: 2.0)
+    state := [1.0, 1.0, 9.0, 1.0, 5.0, 8.0]
+    mut f := gfx.new_frame(32, 24)
+    gfx.clip(mut f, 0.0, 0.0, 24.0, 24.0)
+    gfx.camera(mut f, cam)
+    gfx.polygon(mut f, state, 0x307050)
+    gfx.alpha(mut f, 0.5)
+    gfx.circle(mut f, 5.0, 4.0, 2.0, 0xffffff)
+    gfx.unclip(mut f)
+    print(gfx.stats(f).fills)
+    x, y := gfx.to_world(cam, 10.0, 8.0)
+    print(gfx.inside(state, x, y))
+    ns := host.draw_ns(f, 1) else err
+        print(err.why)
+        return
+    print(ns >= 0)
+```
 
 ```ail rules=std.gfx.11
 use std.gfx
