@@ -1,8 +1,8 @@
 # own.defer.1, err.trap.1: a task that traps runs its own `defer`s, last first, before
 # whoever waits for it sees it end; a trap in one of them leaves the others to run, and the
-# first trap is the one reported. Also on an exhausted stack, after a wait that parked the
-# task, and holding a mutex that a `defer` takes again: it was changed in part, so taking it
-# traps, and does not wait for ever.
+# first trap is the one reported. Also after a wait that parked the task, and holding a mutex
+# that a `defer` takes again: it was changed in part, so taking it traps, and does not wait
+# for ever. An exhausted stack is tests/native/stack/overflow_worker_defer.ail.
 fn note(log Channel[str], text str)
     log.send(text)
 
@@ -20,13 +20,6 @@ fn in_defer(log Channel[str])
     defer note(log, "after the second trap")
     defer print(bad([2], 9))
     print(bad([1], 7))
-
-fn deep(n int) int
-    1 + deep(n + 1) * 2
-
-fn exhausted(log Channel[str])
-    defer note(log, "stack")
-    print(deep(0))
 
 fn parked(log Channel[str], go Channel[int])
     defer note(log, "parked")
@@ -60,10 +53,6 @@ fn main()
     b := spawn in_defer(log)
     b.wait() else err
         print("in_defer: {err.message}")
-    show(log)
-    c := spawn exhausted(log)
-    c.wait() else err
-        print("exhausted: trapped")
     show(log)
     go := Channel[int](1)
     d := spawn parked(log, go)

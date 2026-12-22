@@ -72,7 +72,7 @@ stack of cleanups, in its record (`T_UNW`, `rt/native/unwind.ail`), made with th
 - A task that spent `task.limit_alloc` cleans up without the limit.
 - The body of a parallel loop still registers nothing on a worker (known gap, own.defer.1).
 
-Test: `tests/native/run/task_trap_defer.ail`. First user: `std.net.http2` in parallel mode (ADR 1551).
+Tests: `tests/native/run/task_trap_defer.ail`, `tests/native/stack/overflow_worker_defer.ail`. First user: `std.net.http2` in parallel mode (ADR 1551).
 
 Rejected: running the cleanups before the mutexes are released, the order a normal exit has: a `defer` that takes the
 same mutex would never end.
