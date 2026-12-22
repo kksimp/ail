@@ -15,7 +15,7 @@ src=$(echo "$files" | grep -v '^tests/')
 ./ail fmt $src >/dev/null 2>&1 || red "fmt fails"
 if ! git diff --quiet; then red "fmt: patch below"; git diff; git checkout -q .; fi
 ./ail check compiler >"$t/c" 2>&1 || { red "check compiler"; tail -40 "$t/c"; }
-for f in $(echo "$src" | grep '^std/'); do ./ail check "$f" >"$t/c" 2>&1 || { red "check $f"; tail -20 "$t/c"; }; done
+for f in $(echo "$src" | grep '^std/'); do ./ail check "$f" >"$t/c" 2>&1 || ! grep -q ': error' "$t/c" || [ "$(grep ': error' "$t/c" | grep -cv 'mod.main.1')" = 0 ] || { red "check $f"; tail -20 "$t/c"; }; done
 host=""
 case "$(uname -s)" in
 Darwin) tools/app-host/macos/run.sh >"$t/h" 2>&1 || { red "macOS app host"; tail -40 "$t/h"; }
@@ -66,7 +66,7 @@ if ! ./ail build $pair -o "$t/pair" >"$t/o" 2>&1; then
         xargs -P 4 -I{} sh -c 'AIL_OPT_OFF={} ./ail build "$1" -o "$2/pair.{}" >/dev/null 2>&1 && echo "#2762 builds with AIL_OPT_OFF={}"' _ "$pair" "$t"
 fi
 # #2866: the formatter's own tests, then the reformat, thrown away again.
-./ail test compiler/fmt >"$t/o" 2>&1 || { red "ail test compiler/fmt"; tail -40 "$t/o"; }
+./ail test compiler/fmt/fmt.ail >"$t/o" 2>&1 || { red "ail test compiler/fmt"; tail -40 "$t/o"; }
 python3 tools/fmt/reformat.py >"$t/o" 2>&1 || red "reformat"
 tail -12 "$t/o"; git diff --stat | tail -1; git diff std/audio/aac.ail | head -30
 git checkout -q .

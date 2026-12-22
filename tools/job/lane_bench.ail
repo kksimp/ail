@@ -1,0 +1,24 @@
+# The loops of kksimp/ail#2862: ns a 32-byte vector. The argument is the number of passes over 4,096 bytes.
+use std.env
+use std.time
+
+fn shift_var(mut xs List[u8], s int)
+    for k in 0..xs.len() / 32
+        lane.I16x16.load_u8(xs, 32 * k).shr(s).store_u8(mut xs, 32 * k)
+
+fn round_q15(mut xs List[u8], g lane.I16x16)
+    for k in 0..xs.len() / 32
+        lane.I16x16.load_u8(xs, 32 * k).mulhrs(g).store_u8(mut xs, 32 * k)
+
+fn main()
+    passes := (env.args().last() else "1").to_int() else 1
+    for name in ["shift", "mulhrs"]
+        mut xs := [(i % 251).to_u8() for i in 0..4096]
+        t := time.mono_ns()
+        for p in 0..passes
+            if name == "shift"
+                shift_var(mut xs, p % 3)
+            else
+                round_q15(mut xs, lane.I16x16.splat(32000 + p % 7))
+        ps := (time.mono_ns() - t) * 1000 / (passes * 128)
+        print("{name} {ps} ps a vector ({xs[0]})")
