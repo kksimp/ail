@@ -1,0 +1,27 @@
+## `rt.vec_pack6(dst, src, step, kb)` on ARM64 with NEON: one tile of `mm32p_pack` (compiler/rt/native/nn_mm32p.ail, whose
+## AIL body of `vec_pack6` is the definition this equals bit for bit, as the x86-64 kernel does,
+## compiler/x64/kernels_pack6.ail): six heads of doubles, `step` bytes apart, narrowed to singles and laid side by side.
+## Two numbers of each head a step: `zip1` and `zip2` pair the heads' doubles, `fcvtn` and `fcvtn2` narrow two pairs
+## into one register of the output. x0 = dst, x1 = src (head 0), x2 = step, x3 = kb (a multiple of four, not 0); x9 to
+## x13 heads 1 to 5; v0 to v5 and v16 to v24 only.
+use codegen
+
+pub fn gen_pack6_kernel(mut a Asm)
+    hs := [1, 9, 10, 11, 12, 13]
+    for r in 1..6
+        a.alu_rr("add", hs[r], hs[r - 1], 2)
+    top := a.label()
+    a.bind(top)
+    for r in 0..6
+        a.ldr_q_post(r, hs[r])
+    # a0 b0, a1 b1, c0 d0, c1 d1, e0 f0, e1 f1.
+    for g in 0..3
+        a.vzip1_2d(16 + 2 * g, 2 * g, 2 * g + 1)
+        a.vzip2_2d(17 + 2 * g, 2 * g, 2 * g + 1)
+    for o in [(22, 16, 18), (23, 20, 17), (24, 19, 21)]
+        a.vcvtn(o.0, o.1)
+        a.vcvtn2(o.0, o.2)
+        a.str_q_post(o.0, 0)
+    a.alu_ri("sub", 3, 3, 2)
+    a.cbnz(3, top)
+    a.ret()

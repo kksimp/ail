@@ -1,0 +1,42 @@
+## std.app.52: `tick_ms` turns ticks on and off, `dx` is the time since the last
+## one, and an app slower than its interval still gets its other events.
+use std.app
+
+struct Fade
+    ticks int
+    seconds float
+    stop_at int
+    every int
+    work_ms int
+    closed bool
+
+impl app.App for Fade
+    fn update(mut self, ev app.Event)
+        if ev.kind == app.EventKind.Tick
+            self.ticks += 1
+            self.seconds += ev.dx
+            time.sleep_ms(self.work_ms)
+        if ev.kind == app.EventKind.Close
+            self.closed = true
+
+    fn view(self) app.Node
+        app.label("{self.ticks}")
+
+    fn tick_ms(self) int
+        if self.ticks < self.stop_at then self.every else 0
+
+fn main() !
+    host := "tests/app/tick_host.ail"
+    ail := env.get("AIL") else (env.get("AIL_BINARY") else "ail")
+    # Stops by itself after three.
+    mut fade := Fade(ticks: 0, seconds: 0.0, stop_at: 3, every: 10, work_ms: 0, closed: false)
+    app.run_host(mut fade, ail, ["run", host])?
+    print("{fade.ticks} {fade.closed} {fade.seconds >= 0.02}")
+    # Never stops, and each update takes longer than the interval.
+    mut slow := Fade(ticks: 0, seconds: 0.0, stop_at: 1000000, every: 1, work_ms: 5, closed: false)
+    app.run_host(mut slow, ail, ["run", host])?
+    print("{slow.ticks >= 3} {slow.closed}")
+    # No host: a test gives the ticks.
+    mut alone := Fade(ticks: 0, seconds: 0.0, stop_at: 3, every: 10, work_ms: 0, closed: false)
+    print(app.script(mut alone, [app.tick(0.25), app.tick(0.5)]).join(" "))
+    print("{alone.seconds} {app.kind_name(app.kind_of("tick"))}")

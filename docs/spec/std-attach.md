@@ -191,11 +191,12 @@ fn main()
 (whether `input` and `call` act, `attach.input.1`). It is the app that `run`
 starts: its `update` answers an `external` event from `attach` as
 `attach.wire.6` says, by sending the reply on `hub.replies`, and passes every
-other event to `inner`; `Resize` also sets `w` and `h`. `serve.Hub.new()` makes
+other event to `inner`; `Resize` also sets `w` and `h`. What the inner app asks of
+its window (`hover`, `edge`, `size`, `popup`, `pick`, `menu_bar`, `drops`) it asks too. `serve.Hub.new()` makes
 the bridge between the listener thread and the app: `lock` serialises requests,
 `replies` carries each answer, and `stop` is set when the window closes
 (`attach.wire.7`). A host may build a `Watched` itself to answer requests
-without a listener. *(ADR 0884, ADR 0919, ADR 0986)*
+without a listener. *(ADR 0884, ADR 0919, ADR 0986, ADR 1665)*
 
 ```ail rules=attach.wire.10
 use std.app
@@ -291,12 +292,17 @@ would one from the window. `id` is a control's own id (`Button("pay", ...)` is
 `pay`) or the `#N` that `screen` shows for it; an id that names no control of
 the view gets an error reply and nothing changes. A `value` member is an error:
 a field's new text is `text`. The reply is `{"v":1,"applied":K}`; the agent reads the
-result with `observe` or `screen`. *(ADR 0919)*
+result with `observe` or `screen`. A `popup` chooses the entry `text` of the menu
+bar (`id` `menubar`, or omitted; `std.app.50`) or of the menu now open on canvas `id`
+(`std.app.18`; an empty `text` dismisses it); an entry that is not there or is
+disabled gets an error reply that lists the ones that can be chosen. An `open` drops
+the file `text` at `x`, `y` of canvas `id` (`std.app.51`), and is refused when the app
+takes no dropped files. *(ADR 0919, ADR 1665)*
 
 **attach.input.3** — `kind` is one of `press`, `edit`, `submit`, `toggle`,
-`click`, `scroll` and `key`: what a person does at the window. Any other kind
+`click`, `scroll`, `key`, `popup` and `open`: what a person does at the window. Any other kind
 (`start`, `resize`, `external`, or none) gets an error reply and changes nothing.
-*(ADR 0919)*
+*(ADR 0919, ADR 1665)*
 
 **attach.input.4** — An event can end the program (a quit key whose `update`
 calls `io.exit`) before it replies. When the connection closes with no reply
@@ -309,6 +315,8 @@ and the program's socket then refuses connections, `ail attach input` prints
 # ail attach input kind=press id=pay
 # ail attach input kind=edit id=name text=Ada
 # ail attach input kind=click id=board x=40 y=12
+# ail attach input kind=popup text=save            choose Save from the menu bar
+# ail attach input kind=open id=edit text=/tmp/a.txt
 # ail attach input kind=key text=q       {"v":1,"applied":"key","exited":true}
 # ail attach screen role=button
 ```

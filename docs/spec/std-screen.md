@@ -106,7 +106,10 @@ tree: `Button` is a `button`, `Field` a `textbox`, `Toggle` a `checkbox`,
 the real layout, so controls are placed by nominal sizes and carry `conf` 0.9
 with `why` "estimated layout"; `focus` (`App.focus`) marks the focused control.
 For app `a`: `of_node(a.view(), w, h, a.focus())`. The model is built only when
-this is called (`std.screen.9`).
+this is called (`std.screen.9`). `of_menus(menus)` gives the entries of a menu bar
+(`std.app.50`) as items of role `menuitem` whose text is `File > Save (save)`, the last part the
+entry's `id`; the host places the bar, so they have no size. `serve.Watched` adds them to the
+screen (`attach.wire.10`). *(ADR 1665)*
 
 ```ail rules=std.screen.12,std.screen.13
 use std.app

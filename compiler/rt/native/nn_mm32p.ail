@@ -92,15 +92,32 @@ fn nn_mm32p(out List[int], q List[int], qb int, rep int, qs int, k int, w int, n
 ## `mb` heads (doubles, `k` apart, from `src`) over `kb` numbers narrowed to singles at `dst`, in tiles of six heads
 ## (the last has the rest, `h`), each tile `[p][r]`: number `p` of the tile's head `r` at `4 (r0 kb + p h + r)`.
 fn mm32p_pack(dst int, src int, mb int, kb int, k int)
+    k4 := kb / 4 * 4
     mut r0 := 0
     while r0 < mb
         h := 6.min(mb - r0)
         t := dst + 4 * r0 * kb
+        s0 := src + 8 * r0 * k
+        if h == 1
+            vec_narrow(t, s0, kb)
+            return
+        mut p0 := 0
+        if h == 6 and k4 > 0
+            vec_pack6(t, s0, 8 * k, k4)
+            p0 = k4
         for r in 0..h
-            s := src + 8 * (r0 + r) * k
-            for p in 0..kb
+            s := s0 + 8 * r * k
+            for p in p0..kb
                 storef32(t + 4 * (p * h + r), loadf(s + 8 * p))
         r0 += 6
+
+## A whole tile of `mm32p_pack`: six heads (doubles, `step` bytes apart from `src`) over `kb` numbers (a multiple of
+## four, not 0) narrowed to singles at `dst`, number `p` of head `r` at `4 (6 p + r)`. x86-64 and ARM64 assemble it
+## (compiler/x64/kernels_pack6.ail, compiler/a64/kernels_pack6.ail); this body is the definition they equal bit for bit.
+fn vec_pack6(dst int, src int, step int, kb int)
+    for r in 0..6
+        for p in 0..kb
+            storef32(dst + 4 * (6 * p + r), loadf(src + r * step + 8 * p))
 
 ## One panel of `nn_mm32p` (words of `blk`: 0 `c`, the panel's first sum; 1 `a`, the packed tiles; 2 `b`, the panel's
 ## run, sixteen singles a number; 3 the heads `m`; 4 the run `kc`; 7 `c`'s row stride in bytes; 9 1 to go on from the
