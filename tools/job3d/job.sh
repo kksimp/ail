@@ -34,6 +34,10 @@ run ./ail check --no-tests tools/job3d/metal.ail
 if [ "${1:-linux}" = mac ]; then
     run ./ail run tools/job3d/metal.ail
     run tools/app-host/macos/run.sh
+    step "surfaces between two processes (prints every return code)"
+    run ./ail build tools/job3d/send.ail -o /tmp/gfx3d_send
+    run swiftc -O tools/job3d/port.swift -framework IOSurface -o /tmp/gfx3d_port
+    run /tmp/gfx3d_port /tmp/gfx3d_send
     step "demo, 12 seconds each route (frame rates and the window's pixels)"
     ./ail build tools/job3d/demo.ail -o /tmp/gfx3d_demo || fail=1
     for route in shared copy; do

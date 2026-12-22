@@ -60,6 +60,11 @@ enum GpuSurfaces {
             // TASK_BOOTSTRAP_PORT is 4.
             var result = task_get_special_port(mach_task_self_, 4, &bootstrap)
             if result == KERN_SUCCESS { result = name.withCString { bootstrapCheckIn(bootstrap, $0, &port) } }
+            if result == KERN_SUCCESS {
+                // The program sends every surface before any is taken. MACH_PORT_LIMITS_INFO is 1.
+                var limit: Int32 = 16
+                trace("queue limit \(limit): \(mach_port_set_attributes(mach_task_self_, port, 1, &limit, 1))")
+            }
             trace("receiving under \(name): \(result)")
             if result == KERN_SUCCESS { inbox = port }
             Outbox.shared.send("vsync", ["id": id, "dx": 0.0, "text": result == KERN_SUCCESS ? "port" : "nosurface"])
