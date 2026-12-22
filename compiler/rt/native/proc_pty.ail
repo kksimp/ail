@@ -1,0 +1,383 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `proc.start_pty(cmd, args, opts, cols, rows)` and `proc.resize` (std.proc.23-26,
+## ADR 1664): a child on a terminal of its own instead of pipes. The `Child` is the
+## one `start` gives, with the same state object (proc.ail): its `PS_PTY` word is 0
+## for pipes, 1 for a terminal, and on Windows the pseudo console's handle until the
+## child has ended. Input and output are the two directions of one terminal, so `err`
+## is closed from the start.
+##
+## Linux and macOS open `/dev/ptmx`; the child gets a session of its own with the
+## other end as its controlling terminal. Windows makes a pseudo console (ConPTY,
+## Windows 10 1809), found with `GetProcAddress`: an executable that imported it would
+## not start on an older Windows.
+
+## The `ibuf` that asks `win_launch` for a pseudo console, and where `st` then holds
+## the size (in: columns, and rows in the second 16 bits) and the console's handle (out).
+PTY_IBUF := -2
+PTY_ST_SIZE := 200
+PTY_ST_CON := 208
+
+## The size as one word, columns in the low 16 bits (the `COORD` of Windows). Traps
+## with `rule` unless both are from 1 to 32767.
+fn pty_size(cols int, rows int, rule str) int
+    if cols < 1 or cols > 32767 or rows < 1 or rows > 32767
+        os_usage_trap(rule, str_cat(
+            str_cat3("a terminal of ", fmt_int(cols), " columns and "),
+            str_cat(fmt_int(rows), " rows; each must be from 1 to 32767"),
+        ))
+    cols.bit_or(rows.shl(16))
+
+## `start_pty(cmd, args, opts, cols, rows)` (std.proc.23): the `Child` object, or 0
+## with the error slot set.
+fn proc_start_pty(cmd str, args List[int], opts int, cols int, rows int, at str) int
+    if load64(opts + PO_INPUT) != 0 or load64(opts + PO_DATA) != 0
+        os_usage_trap(
+            "std.proc.23",
+            "`proc.start_pty` takes no `input` or `data`; send it with `c.stdin.send`",
+        )
+    size := pty_size(cols, rows, "std.proc.23")
+    pol_proc(cmd, "proc.start_pty")
+    limit := proc_start_limit(load64(opts + PO_TIMEOUT))
+    st := alloc_z(256, KIND_BYTES, 1)
+    store64(st + PTY_ST_SIZE, size)
+    pid := if target() == 3 then win_launch(
+        cmd,
+        args,
+        at,
+        st,
+        PTY_IBUF,
+        opts,
+    ) else pty_launch(cmd, args, at, st, opts)
+    if pid == 0
+        return 0
+    c := proc_child(cmd, pid, st, limit, opts)
+    ps := load64(load64(c + 8) + CH_SOURCE)
+    store64(ps + PS_PTY, if target() == 3 then load64(st + PTY_ST_CON) else 1)
+    chan_mark_closed(load64(ps + PS_ERRCH))
+    c
+
+## `resize(c, cols, rows)` (std.proc.26). A child that has ended has no terminal left
+## to resize, which is not an error.
+fn proc_resize(c int, cols int, rows int)
+    size := pty_size(cols, rows, "std.proc.26")
+    ps := load64(load64(c + 8) + CH_SOURCE)
+    if load64(ps + PS_PTY) == 0
+        os_usage_trap(
+            "std.proc.26",
+            "this child runs on pipes and has no terminal to resize; start it with `proc.start_pty`",
+        )
+    # The lock keeps the terminal open meanwhile (`pty_win_end`).
+    lock(ps + PS_LOCK)
+    if target() == 3
+        con := load64(ps + PS_PTY)
+        if con > 1
+            f := pty_win_fn("ResizePseudoConsole")
+            if f != 0
+                win_sync_call(f, con, size, 0, 0)
+    else
+        pty_set_size(load64(ps + PS_RAW), size)
+    unlock(ps + PS_LOCK)
+
+# ---- the streams (std.proc.24) ----
+
+## Queue what stream `k` holds as one piece, except the first bytes of a character
+## whose last ones have not arrived; with `last` those too.
+fn pty_pieces(ps int, k int, last bool)
+    buf := load64(ps + PS_OBUF + 16 * k)
+    n := load64(ps + PS_ON + 16 * k)
+    keep := if last then 0 else pty_partial(buf + 16, n)
+    if n > keep
+        ps_push(ps, load64(ps + PS_OUTCH + 8 * k), buf + 16, n - keep)
+        copy_bytes(buf + 16, buf + 16 + n - keep, keep)
+        store64(ps + PS_ON + 16 * k, keep)
+
+## How many bytes at the end of the `n` at `p` start a UTF-8 character that needs more.
+fn pty_partial(p int, n int) int
+    for back in 1..4
+        if back > n
+            return 0
+        b := load8(p + n - back)
+        if b < 128
+            return 0
+        if b >= 192
+            need := if b >= 240 then 4 else if b >= 224 then 3 else 2
+            return if need > back then back else 0
+    0
+
+## `c.stdin.close()`: a terminal has no end of its own, so type the key that means the
+## end of input: Ctrl+D, or Ctrl+Z and Enter on Windows.
+fn pty_type_end(ch int)
+    chan_source_send(ch, str_addr(if target() == 3 then "\u{1a}\r" else "\u{4}"))
+
+## The child's environment (`proc_envp`'s block) with `TERM=xterm-256color`: the program's own
+## `TERM` describes another terminal. Unchanged when `opts` sets `TERM` or clears the environment.
+fn pty_envp(envp int, opts int) int
+    name := str_addr("TERM") + 16
+    m := load64(opts + PO_ENV)
+    if load8(opts + PO_CLEAR) != 0 or (m != 0 and proc_env_named(m, name, 4))
+        return envp
+    mut n := 0
+    while load64(envp + 8 * n) != 0
+        n += 1
+    out := alloc(8 * (n + 2), PROC_STRUCT)
+    mut k := 0
+    for i in 0..n
+        e := load64(envp + 8 * i)
+        mut same := os_c_len(e) > 4 and load8(e + 4) == 61
+        for j in 0..4
+            if same and load8(e + j) != load8(name + j)
+                same = false
+        if not same
+            store64(out + 8 * k, e)
+            k += 1
+    store64(out + 8 * k, proc_cstr("TERM=xterm-256color"))
+    store64(out + 8 * (k + 1), 0)
+    out
+
+# ---- Linux and macOS ----
+
+fn pty_ioctl(fd int, req int, arg int) int
+    syscall(os_pick(16, 29, 54), fd, req, arg, 0, 0, 0)
+
+## TIOCSWINSZ: rows, columns and two unused pixel sizes, 16 bits each. The system tells
+## the programs on the terminal (`SIGWINCH`).
+fn pty_set_size(fd int, size int)
+    if fd < 0
+        return
+    w := alloc(8, KIND_BYTES)
+    store64(w, size.shr(16).bit_or(size.bit_and(65535).shl(16)))
+    pty_ioctl(fd, os_pick(21524, 21524, 2148037735), w)
+
+## A new terminal of the size at `st + PTY_ST_SIZE`: our end at `st + 40`, a second
+## descriptor of it for the input at `st + 32`, and the child's end returned, all
+## close-on-exec; a negative number when the system gives none.
+fn pty_open(st int) int
+    mac := target() == 2
+    # O_RDWR, O_NOCTTY and O_CLOEXEC.
+    flags := if mac then 2 + 131072 + 16777216 else 2 + 256 + 524288
+    ours := os_open(proc_cstr("/dev/ptmx"), flags, 0)
+    if ours < 0
+        return ours
+    b := alloc_z(256, KIND_BYTES, 1)
+    mut name := b
+    mut ok := false
+    if mac
+        # TIOCPTYGRANT, TIOCPTYUNLK, TIOCPTYGNAME: `grantpt`, `unlockpt`, `ptsname`.
+        ok = pty_ioctl(ours, 536900692, 0) >= 0 and pty_ioctl(ours, 536900690, 0) >= 0
+        ok = ok and pty_ioctl(ours, 1082160211, b) >= 0
+    else
+        # TIOCSPTLCK with 0, TIOCGPTN.
+        ok = pty_ioctl(ours, 1074025521, b) >= 0 and pty_ioctl(ours, 2147767344, b) >= 0
+        name = proc_cstr(str_cat("/dev/pts/", fmt_int(load64(b).bit_and(4294967295))))
+    theirs := if ok then os_open(name, flags, 0) else -1
+    # F_DUPFD_CLOEXEC, from 3 up.
+    input := if theirs < 0 then -1 else syscall(
+        os_pick(72, 25, 92),
+        ours,
+        os_pick(1030, 1030, 67),
+        3,
+        0,
+        0,
+        0,
+    )
+    if input < 0
+        proc_close(theirs)
+        os_close(ours)
+        return -1
+    pty_set_size(ours, load64(st + PTY_ST_SIZE))
+    # IUTF8 (bit 14 of the input flags), so Backspace in a line removes a whole character.
+    if pty_ioctl(theirs, os_pick(21505, 21505, 1078490131), b) >= 0
+        store8(b + 1, load8(b + 1).bit_or(64))
+        pty_ioctl(theirs, os_pick(21506, 21506, 2152231956), b)
+    store64(st + 32, input)
+    store64(st + 40, ours)
+    store64(st + 48, -1)
+    theirs
+
+## Start `cmd` on a new terminal: its process id, with our descriptors in `st` as
+## `proc_launch` leaves them, or 0 with the error slot set.
+fn pty_launch(cmd str, args List[int], at str, st int, opts int) int
+    exe := proc_find(proc_opt_cmd(cmd, opts))
+    if exe <= 0
+        return proc_fail(cmd, if exe < 0 then "permission" else "not_found", at)
+    argv := proc_argv(cmd, args, at)
+    if argv == 0
+        return 0
+    given := proc_envp(cmd, opts, at)
+    if given == 0
+        return 0
+    envp := pty_envp(given, opts)
+    mut wd := 0
+    if load64(opts + PO_CWD) != 0
+        wd = proc_cstr(str_at(load64(opts + PO_CWD)))
+        if wd == 0
+            return proc_fail(str_at(load64(opts + PO_CWD)), "other", at)
+    theirs := pty_open(st)
+    if theirs < 0
+        return proc_fail(cmd, "other", at)
+    if proc_pipe(st) < 0
+        os_close(theirs)
+        pty_close(st)
+        return proc_fail(cmd, "other", at)
+    rd := load64(st).bit_and(4294967295)
+    wr := load64(st).shr(32)
+    proc_flush()
+    pid := pd_fork()
+    if pid == 0
+        # As `proc_launch`: no child outlives its parent (std.proc.7).
+        if target() != 2
+            syscall(os_pick(157, 167, 0), 1, 9, 0, 0, 0, 0)
+        # setsid, then the terminal as the session's own (TIOCSCTTY), so Ctrl+C reaches it.
+        syscall(os_pick(112, 157, 147), 0, 0, 0, 0, 0, 0)
+        for k in 0..3
+            syscall(os_pick(292, 24, 90), theirs, k, 0, 0, 0, 0)
+        pty_ioctl(0, os_pick(21518, 21518, 536900705), 0)
+        # The signals a terminal sends (HUP, INT, QUIT, TERM), which this program may have been
+        # started with ignored (`nohup`, a background job): that would last across `execve`.
+        pd_signal_default(1, st)
+        pd_signal_default(2, st)
+        pd_signal_default(3, st)
+        pd_signal_default(15, st)
+        pd_child(exe, argv, envp, wd, wr, st)
+    os_close(theirs)
+    os_close(wr)
+    if pid < 0
+        os_close(rd)
+        pty_close(st)
+        return proc_fail(cmd, kind_name(os_errno_kind(0 - pid)), at)
+    # The `errno` of a directory or an `execve` that failed (`pd_child`); nothing when it started.
+    store64(st + 72, 0)
+    mut got := 0
+    while true
+        got = os_read(rd, st + 72, 8)
+        if got != -4
+            break
+    os_close(rd)
+    if got != 8
+        return pid
+    proc_wait(pid, st + 112, -1)
+    pty_close(st)
+    code := load64(st + 72)
+    why := kind_name(os_errno_kind(code.bit_and(4294967295)))
+    # std.proc.12: bit 32 says the error is the directory's.
+    proc_fail(if code.shr(32).bit_and(1) == 1 then str_at(load64(opts + PO_CWD)) else cmd, why, at)
+
+## Close our descriptors of a terminal whose program did not start.
+fn pty_close(st int)
+    os_close(load64(st + 32))
+    os_close(load64(st + 40))
+
+# ---- Windows ----
+
+## The address of the pseudo console call `name`, or 0 before Windows 10 1809.
+fn pty_win_fn(name str) int
+    buf := alloc(64, KIND_BYTES)
+    win_cname(buf, "kernel32.dll")
+    h := import_call("GetModuleHandleA", buf, 0, 0, 0)
+    if h == 0
+        return 0
+    win_cname(buf, name)
+    import_call("GetProcAddress", h, buf, 0, 0)
+
+## `win_launch`'s last step for a pseudo console: the process handle, our pipe ends at
+## `st + 32` and `+ 40`, the console at `st + PTY_ST_CON` and the process id at `+ 56`;
+## 0 with the error slot set when it can't start.
+fn pty_win_create(cmd str, app int, wline int, wenv int, wcwd int, st int, at str) int
+    create := pty_win_fn("CreatePseudoConsole")
+    hp := alloc_z(32, KIND_BYTES, 1)
+    # No end is inheritable: the console duplicates its own two.
+    if create == 0 or import_call("CreatePipe", hp, hp + 8, 0, 65536) == 0
+        return proc_fail(cmd, "other", at)
+    if import_call("CreatePipe", hp + 16, hp + 24, 0, 1048576) == 0
+        win_close_h(load64(hp))
+        win_close_h(load64(hp + 8))
+        return proc_fail(cmd, "other", at)
+    # CreatePseudoConsole(size, input, output, 0, &console): the fifth argument is on the stack.
+    con := alloc_z(8, KIND_BYTES, 1)
+    fr := os_scratch(OS_VFRAME)
+    store64(fr, create)
+    store64(fr + 8 * FW_INT, load64(st + PTY_ST_SIZE))
+    store64(fr + 8 * (FW_INT + 1), load64(hp))
+    store64(fr + 8 * (FW_INT + 2), load64(hp + 24))
+    store64(fr + 8 * (FW_INT + 3), 0)
+    store64(fr + 8 * FW_AL, 0)
+    store64(fr + 8 * FW_NST, 1)
+    store64(fr + 8 * FW_STK, con)
+    ffi_ccall_win(fr)
+    made := load64(fr + 8 * FW_RI).bit_and(4294967295) == 0
+    win_close_h(load64(hp))
+    win_close_h(load64(hp + 24))
+    if not made
+        win_close_h(load64(hp + 8))
+        win_close_h(load64(hp + 16))
+        return proc_fail(cmd, "other", at)
+    # A STARTUPINFOEXW whose attribute list names the console. STARTF_USESTDHANDLES with no
+    # handles keeps this program's own redirected streams out of the child.
+    si := alloc_z(112, KIND_BYTES, 1)
+    store64(si, 112)
+    store64(si + 60, 256)
+    size := alloc_z(8, KIND_BYTES, 1)
+    import_call("InitializeProcThreadAttributeList", 0, 1, 0, size)
+    attrs := alloc_z(load64(size) + 16, KIND_BYTES, 1)
+    store64(si + 104, attrs)
+    pi := alloc_z(32, KIND_BYTES, 1)
+    proc_flush()
+    # EXTENDED_STARTUPINFO_PRESENT, and CREATE_UNICODE_ENVIRONMENT with a block of our own.
+    flags := if wenv != 0 then 524288 + 1024 else 524288
+    mut code := 0
+    mut ok := import_call("InitializeProcThreadAttributeList", attrs, 1, 0, size)
+    if ok != 0
+        # PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+        ok = import_call("UpdateProcThreadAttribute", attrs, 0, 131094, load64(con), 8, 0, 0)
+        if ok != 0
+            ok = import_call("CreateProcessW", app, wline, 0, 0, 0, flags, wenv, wcwd, si, pi)
+            code = import_call("GetLastError", 0, 0, 0, 0)
+        import_call("DeleteProcThreadAttributeList", attrs, 0, 0, 0)
+    if ok == 0
+        # Our ends first, so that closing the console has nothing to wait for.
+        win_close_h(load64(hp + 8))
+        win_close_h(load64(hp + 16))
+        pty_win_close(load64(con))
+        mut kind := "other"
+        if code == 2 or code == 3
+            kind = "not_found"
+        elif code == 5
+            kind = "permission"
+        return proc_fail(cmd, kind, at)
+    win_close_h(load64(pi + 8))
+    store64(st + 32, load64(hp + 8))
+    store64(st + 40, load64(hp + 16))
+    store64(st + 48, -1)
+    store64(st + 56, load64(pi + 16).bit_and(4294967295))
+    store64(st + PTY_ST_CON, load64(con))
+    load64(pi)
+
+## Close the pseudo console `con`. Before Windows 11 24H2 `ClosePseudoConsole` returns
+## only once its last output has been read, so it runs on a thread of its own: it has the
+## shape of a thread's entry (one pointer in), and no AIL code runs there.
+fn pty_win_close(con int)
+    f := pty_win_fn("ClosePseudoConsole")
+    if f == 0
+        return
+    th := import_call("CreateThread", 0, 0, f, con, 0, 0)
+    if th == 0
+        win_sync_call(f, con, 0, 0, 0)
+    win_close_h(th)
+
+## The child has ended: close its console once. The console then writes what it still
+## holds and ends the output, which stays open as long as the console does.
+fn pty_win_end(ps int)
+    lock(ps + PS_LOCK)
+    con := load64(ps + PS_PTY)
+    if con > 1
+        store64(ps + PS_PTY, 1)
+    unlock(ps + PS_LOCK)
+    if con > 1
+        pty_win_close(con)
+
+## Before each wait for a child's output: `pty_win_end` if the child has ended.
+fn pty_win_look(ps int)
+    if load64(ps + PS_PTY) > 1 and win_exit_raw(load64(ps + PS_PID)) >= 0
+        pty_win_end(ps)

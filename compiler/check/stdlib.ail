@@ -210,12 +210,14 @@ STD_FUNCTIONS := [
         "memory",
         "options",
         "pid",
+        "resize",
         "run",
         "run_bytes",
         "run_bytes_with",
         "run_with",
         "start",
         "start_detached",
+        "start_pty",
         "start_with",
         "terminate",
         "wait",
@@ -669,6 +671,15 @@ fn Checker.std_signature(self, module str, f str) StdSig
             params: [text, Ty.ListOf(text), self.std_struct("proc.RunOptions")],
             ret: self.fails_with("proc.ProcError", Ty.Int),
         )
+    # std.proc.23 (ADR 1664): a child on a terminal of `cols` columns and `rows` rows.
+    if key == "proc.start_pty"
+        return StdSig(
+            params: [text, Ty.ListOf(text), self.std_struct("proc.RunOptions"), Ty.Int, Ty.Int],
+            ret: self.fails_with("proc.ProcError", self.std_struct("proc.Child")),
+        )
+    # std.proc.26 (ADR 1664): the child is lent, not consumed.
+    if key == "proc.resize"
+        return StdSig(params: [self.std_struct("proc.Child"), Ty.Int, Ty.Int], ret: Ty.Unit)
     # std.proc.16 (ADR 1538): run on as another user after binding ports.
     if key == "proc.drop_privileges"
         return StdSig(params: [text, text], ret: self.fails_with("proc.ProcError", Ty.Unit))

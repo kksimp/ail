@@ -721,7 +721,8 @@ fn win_pipe_take(h int, buf int, cap int, n int) int
 ## error slot set. The parent's ends of the child's input, output and error
 ## are left in `st` + 32, + 40 and + 48 and its process id at `st` + 56 (`st`
 ## is a block of 64 zeroed bytes). `ibuf` sizes the input pipe; -1 starts it
-## detached, with no pipes (std.proc.17).
+## detached, with no pipes (std.proc.17), and `PTY_IBUF` on a pseudo console
+## (std.proc.23), whose `st` is larger (proc_pty.ail).
 fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     exe := win_find(proc_opt_cmd(cmd, opts))
     if exe == 0
@@ -734,9 +735,11 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
             wcwd = win_cwd_wide(str_at(load64(opts)), at)
             if wcwd == 0
                 return 0
-        envp := proc_envp(cmd, opts, at)
+        mut envp := proc_envp(cmd, opts, at)
         if envp == 0
             return 0
+        if ibuf == PTY_IBUF
+            envp = pty_envp(envp, opts)
         if envp != os_envp()
             wenv = win_env_block(envp)
     elif os_env_vec() != os_envp()
@@ -771,6 +774,8 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     win_wide_raw(wline, line)
     wexe := alloc(2 * (os_c_len(exe) + 4), KIND_BYTES)
     win_wide(wexe, os_c_len(exe) + 4, exe)
+    if ibuf == PTY_IBUF
+        return pty_win_create(cmd, if script then 0 else wexe, wline, wenv, wcwd, st, at)
     # std.proc.17 (proc_detach.ail): no pipes, this program's own streams.
     if ibuf < 0
         return pd_win_create(cmd, if script then 0 else wexe, wline, wenv, wcwd, st, at)
@@ -1062,6 +1067,7 @@ fn win_read_nb(h int, buf int, cap int) int
 ## `ps_round` on Windows: wait up to `ms` (negative: until something is ready)
 ## for output on either stream of the child, then read each stream that has some.
 fn win_ps_round(ps int, ms int)
+    pty_win_look(ps)
     multi := load64(global(MULTI)) != 0
     mut parked := 0
     if multi
@@ -1076,6 +1082,10 @@ fn win_ps_round(ps int, ms int)
             break
         if ms > 0 and win_tick() - start >= ms
             break
+        # A console that is closing (proc_pty.ail) still writes though the child has exited.
+        if load64(ps + PS_PTY) == 1
+            import_call("Sleep", 1, 0, 0, 0)
+            continue
         # Wakes at once if the child exits, which `ps_reap` then notices.
         if import_call("WaitForSingleObject", load64(ps + PS_PID), 2, 0, 0) == 0
             ro = win_pipe_ready(load64(ps + PS_OUT))
