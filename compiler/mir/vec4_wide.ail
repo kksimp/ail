@@ -7,11 +7,17 @@
 ##   result (the first eight bytes of `h`, `imm` bit 2 clear) and the high result (the last eight, bit 2 set);
 ## - `lhsum a`: the sums of the two halves added;
 ## - `lhsum8 a0 .. a7`: `lhsum4` of `a0` to `a3` (both halves of each, `lo0 hi0 lo1 hi1 ..`) for the low result
-##   and of `a4` to `a7` for the high one.
+##   and of `a4` to `a7` for the high one;
+## - `lnarrow a b`: the two halves of `a` narrowed for the low result and the two of `b` for the high one;
+## - `lperm a`, `imm` two bits a word: two words a half, each from the low or the high half of `a` (`imm` bit 0 the
+##   word of the first operand, bit 1 the word of the second);
+## - `lhalf a b`: each half of the result is one whole half (an `lperm` of it with itself, a move).
 
 ## Whether `op` is split by `split_lane`.
 fn is_lane_split(op str) bool
-    op == "lpack" or op == "lext" or op == "lwiden" or op == "lhsum" or op == "lhsum8"
+    match op
+        "lpack" | "lext" | "lwiden" | "lhsum" | "lhsum8" | "lnarrow" | "lperm" | "lhalf" => true
+        _ => false
 
 fn split_lane(was List[bool], mut g Func, mut out List[Inst], mut upper Map[int, int], i Inst)
     match i.op
@@ -39,6 +45,39 @@ fn split_lane(was List[bool], mut g Func, mut out List[Inst], mut upper Map[int,
             mut hi := inst(hd, "lwiden", [s])
             hi.imm = i.imm.bit_and(2) + 4
             out.push(hi)
+        "lnarrow" =>
+            g.vals[i.dst] = Ty.Vec2
+            mut lo := inst(i.dst, "lnarrow", [i.arg(0), vec4_use(was, mut g, mut upper, i.arg(0))])
+            lo.imm = i.imm
+            out.push(lo)
+            hd := vec4_half(mut g, mut upper, i.dst)
+            mut hi := inst(hd, "lnarrow", [i.arg(1), vec4_use(was, mut g, mut upper, i.arg(1))])
+            hi.imm = i.imm
+            out.push(hi)
+        "lperm" =>
+            halves := [i.arg(0), vec4_use(was, mut g, mut upper, i.arg(0))]
+            g.vals[i.dst] = Ty.Vec2
+            for k in 0..2
+                p0 := i.imm.shr(4 * k).bit_and(3)
+                p1 := i.imm.shr(4 * k + 2).bit_and(3)
+                d := if k == 0 then i.dst else vec4_half(mut g, mut upper, i.dst)
+                mut n := inst(d, "lperm", [halves[p0 / 2], halves[p1 / 2]])
+                n.imm = p0 % 2 + 2 * (p1 % 2)
+                out.push(n)
+        "lhalf" =>
+            halves := [
+                i.arg(0),
+                vec4_use(was, mut g, mut upper, i.arg(0)),
+                i.arg(1),
+                vec4_use(was, mut g, mut upper, i.arg(1)),
+            ]
+            g.vals[i.dst] = Ty.Vec2
+            for k in 0..2
+                x := halves[i.imm.shr(4 * k).bit_and(3)]
+                d := if k == 0 then i.dst else vec4_half(mut g, mut upper, i.dst)
+                mut n := inst(d, "lperm", [x, x])
+                n.imm = 2
+                out.push(n)
         "lhsum" =>
             hs := vec4_use(was, mut g, mut upper, i.arg(0))
             t1 := vec4_val(mut g, Ty.Int)

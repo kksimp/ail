@@ -309,7 +309,7 @@ fn Lower.new_struct(mut self, n str, args List[ast.Arg], pos ast.Pos) Val?
             return unsupported(expr_pos(a.value), "too many arguments for `{n}(...)`")
         t := slots[at].ty
         v := lower_value(a.value, t)?
-        vs[at] = copy_if_place(a.value, Val(id: convert(v, t, expr_pos(a.value)), ty: t))
+        vs[at] = own_slot(slots[at], a.value, v, expr_pos(a.value))
     # A field's default wins over its zero value (type.struct.8), so defaults come first.
     if not fill_defaults(n, slots, mut vs)
         return none
@@ -389,7 +389,7 @@ fn Lower.assign_slot(mut self, obj int, n str, k int, op ast.BinOp?, value ast.E
     else
         v := lower_value(value, t) else return
         uniq_drop_field(obj, k, t)
-        self.store(obj, k, copy_if_place(value, Val(id: convert(v, t, pos), ty: t)))
+        self.store(obj, k, own_slot(structs[n][k], value, v, pos))
 
 ## Inside a method, a field of `self` named without `self.`.
 fn Lower.self_slot(self, name str) int
@@ -417,10 +417,10 @@ fn Lower.struct_call(mut self, key str, recv Val?, args List[ast.Arg], pos ast.P
         return generic_call(key, key, [], args, pos, none)
     if r := recv
         if is_generic_method(key)
-            return generic_method_call(key, r, args, pos)
+            return generic_method_call(key, rcv, r, args, pos)
         if g := gen.fns.get(key)
             if g.decl.generics.len() > 0
-                return owner_method_call(key, r, args, pos)
+                return owner_method_call(key, rcv, r, args, pos)
         if key.ends_with(".cmp") and args.len() == 1 and not sigs.contains(key)
             # The derived `cmp` of `impl Ord for T` with no body (trait.std.2).
             other := lower_value(args[0].value, r.ty)?
@@ -444,17 +444,7 @@ fn Lower.struct_call(mut self, key str, recv Val?, args List[ast.Arg], pos ast.P
     mut vs := List[int]()
     mut cells := List[Cell]()
     if r := recv
-        if ct := cell_ty(sig.params[0])
-            e := rcv.expr else
-                problem(pos, "this `mut self` receiver isn't a variable, field or element")
-                return none
-            if rcv.path.len() == 0
-                problem(pos, "this `mut self` receiver isn't a variable, field or element")
-                return none
-            vs.push(new_cell(r.id))
-            cells.push(Cell(key: "", place: e, cell: vs[0], ty: ct, pos: pos))
-        else
-            vs.push(shield_recv(rcv, args, r))
+        vs.push(self.recv_arg(rcv, args, r, sig.params[0], pos, mut cells)?)
     if args.len() + vs.len() != sig.params.len()
         return unsupported(
             pos,
@@ -553,8 +543,8 @@ fn Lower.gen_copy(mut self, name str, t Ty)
                 for k in 0..slots.len()
                     st := slots[k].ty
                     mut v := self.load(x, k, st)
-                    if needs_copy(st)
-                        v = self.copy_value(Val(id: v, ty: st))
+                    if needs_copy(st) or self.taken_slot(slots[k])
+                        v = self.own_result(Val(id: v, ty: st)).id
                     self.store(obj, k, v)
             finish(return_of(obj))
         Tuple(xs) =>
@@ -586,7 +576,7 @@ fn Lower.gen_copy(mut self, name str, t Ty)
             # The runtime copies the table and shares the structs; each live
             # entry's value is then replaced by its copy (own.val.1).
             out := call("rt.map_copy", [x], t)
-            raw := op("copy", [out], Ty.Int)
+            raw := self.addr_copy(out, Ty.Int)
             used := call("rt.map_used", [raw], Ty.Int)
             head := new_block()
             i := new_value(Ty.Int, "")
@@ -637,5 +627,16 @@ fn Lower.lower_member_expr(
         # A function of another module as a value (type.fn.2, #1877).
         if v := fn_value_key(key, name, pos)
             return v
-        return unsupported(pos, "`{key}` as a value")
+        if not self.in_const(recv)
+            return unsupported(pos, "`{key}` as a value")
     self.lower_member(recv, name, pos)
+
+## Whether `e` is a constant of another module, or a field path of one
+## (`mod.LIMITS.max`, #2855).
+fn Lower.in_const(self, e ast.Expr) bool
+    key := qualified(e) else return false
+    if consts.contains(key) or globals.contains(key)
+        return true
+    match e
+        Member(r, _, _) => self.in_const(r)
+        _ => false

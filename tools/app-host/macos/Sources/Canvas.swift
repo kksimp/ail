@@ -216,10 +216,24 @@ final class CanvasView: NSView {
         Outbox.shared.send("resize", f)
     }
 
+    /// std.gfx3d.9: the views showing a GPU surface under this canvas's ops, once one arrives.
+    var gpu: (surface: GpuView, ops: OpsView)?
+
     override func draw(_ dirty: NSRect) {
         guard let g = NSGraphicsContext.current?.cgContext else { return }
+        // With a GPU surface the ops are drawn by the view above it.
+        if gpu != nil {
+            gpu?.ops.needsDisplay = true
+            return
+        }
         NSColor.textBackgroundColor.setFill()
         bounds.fill()
+        // std.gfx.8: the shared frame lies under the canvas's ops.
+        Surfaces.draw(canvasId, in: g, bounds: bounds)
+        paint(g)
+    }
+
+    func paint(_ g: CGContext) {
         for op in ops {
             switch op {
             case let .fill(x, y, w, h, c):
@@ -308,7 +322,6 @@ final class CanvasView: NSView {
                 break
             }
         }
-        Surfaces.draw(canvasId, in: g, bounds: bounds)
     }
 
     private func mods(_ e: NSEvent) -> [String: Any] {

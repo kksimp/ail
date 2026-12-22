@@ -270,20 +270,9 @@ pub fn lower_package(input List[Source], rt ast.Program?) Module ! Problems
 pub fn lower_package_with(input List[Source], rt ast.Program?, lazy int) Module ! Problems
     lower_package_par(input, rt, lazy, Set[str]())
 
-## One round of `lower_package_par` (lower_flat.ail): `flat0` says which structs
-## lists hold as objects. A round that finds more of them stops before the
-## runtime is lowered and returns no module.
-fn lower_round(
-    input List[Source],
-    rt ast.Program?,
-    lazy int,
-    pooled Set[str],
-    flat0 FlatState,
-) FlatRound ! Problems
-    # The lowering's own state (the `Lower`, its copy of the sources and of every function) ends with
-    # `lower_unoptimized`, so the passes below run without it: it was about a fifth of the compiler's peak
-    # live bytes when it built itself.
-    mut m := Module(
+## A module with nothing in it, for a lowering to fill.
+pub fn empty_module() Module
+    Module(
         path: "",
         funcs: [],
         strs: [],
@@ -293,12 +282,16 @@ fn lower_round(
         file_lines: [],
         notes: [],
     )
-    r := lower_unoptimized(input, rt, lazy, pooled, flat0, mut m)?
-    if m.funcs.len() == 0
-        # The round found structs to box (`r.m` is none), or `m` was never filled.
-        return r
+
+## The module passes, on what `lower_sources` left in `m`, and the problems they find (none in a compiler that
+## works). They need neither the sources nor the lowering's own state (the `Lower`, its copy of the sources and of
+## every function). A caller that lets those go first keeps them out of the compiler's peak: they are the frames of
+## functions that have returned (`compile_fresh`, #2896).
+pub fn optimize(mut m Module) List[Problem]
+    build_phase("lowered")
     inline_module(mut m)
     mark_recursion(mut m)
+    build_phase("optimized")
     mut errs := List[Problem]()
     for f in m.funcs
         for err in verify(f)
@@ -307,11 +300,9 @@ fn lower_round(
                 pos: ast.Pos(line: 1, col: 1),
                 message: "internal error: invalid MIR after inlining: {f.name}: {err}",
             ))
-    if errs.len() > 0
-        return Problems(items: errs, files: [m.path for _ in errs])
-    FlatRound(m: m, boxed: r.boxed, why: r.why)
+    errs
 
-## One round of lowering into `m`, before the module passes (`lower_round`); `m` keeps no functions when
+## One round of lowering into `m`, before the module passes (`optimize`); `m` keeps no functions when
 ## the round found structs to box.
 fn lower_unoptimized(
     input List[Source],
@@ -419,8 +410,9 @@ fn lower_unoptimized(
         fl: new_fn_lit_state(),
         map_memo: no_map_memo(),
         flat: flat0,
-        lay: new_layouts(),
+        lay: new_layouts(taken_fields(srcs)),
     )
+    build_phase("sources prepared")
     l.note_lazy_names(srcs)
     for src in srcs
         l.file_aliases.push(aliases_of(src.prog))
@@ -491,8 +483,9 @@ fn lower_unoptimized(
     l.build_task_fns()
     l.gen_task_dispatch()
     l.stamp_problems()
+    build_phase("functions lowered")
     if l.flat.grew
-        return FlatRound(m: none, boxed: l.flat.boxed, why: l.flat.why)
+        return FlatRound(boxed: l.flat.boxed, why: l.flat.why)
     if r := rt
         l.lower_rt(r)
         l.gc_mode_pick(r)
@@ -505,17 +498,24 @@ fn lower_unoptimized(
             files: [srcs[l.problem_files[k]].path for k in order],
         )
     l.flat_report()
+    # Taken over, not copied (lower_steal.ail): `l` lives until this function returns.
+    lowered := l.funcs
+    l.funcs = []
+    texts := l.strs
+    l.strs = []
+    traps := l.sites
+    l.sites = []
     m = Module(
         path: srcs[0].path,
-        funcs: l.funcs,
-        strs: l.strs,
-        sites: l.sites,
+        funcs: lowered,
+        strs: texts,
+        sites: traps,
         lines: srcs[0].text.lines(),
         files: [src.path for src in srcs],
         file_lines: [src.text.lines() for src in srcs],
         notes: l.tk.notes,
     )
-    FlatRound(m: none, boxed: l.flat.boxed, why: l.flat.why)
+    FlatRound(boxed: l.flat.boxed, why: l.flat.why)
 
 ## The runtime functions the code generators call by name, besides those
 ## the MIR calls.
@@ -606,6 +606,7 @@ fn Lower.declare_all(mut self, prog ast.Program, pre str)
         if is_test(f)
             continue
         before := self.problems.len()
+        self.trait_clash(f, pre)
         self.declare_fn(f, pre)
         note_inherited(f, prog, pre)
         if self.problems.len() > before
@@ -807,7 +808,7 @@ fn is_const_expr(e ast.Expr) bool
 ## unwrapping it into a `mut` binding copies it (own.val.1).
 fn is_shared_opt(t Ty) bool
     inner := t.opt_inner() else return false
-    if needs_copy(inner) or inner.is_ref()
+    if needs_copy(inner) or inner.is_ref() or is_shared_handle(inner)
         return true
     is_number(inner) or inner == Ty.Str or is_enum(inner) or is_shared_opt(inner)
 
@@ -1191,7 +1192,7 @@ fn Lower.lower_block(mut self, body List[ast.Stmt], want bool) Val?
                 if tail_error(e)
                     continue
                 if want
-                    result = self.lower_expr(e, tail) else Val(id: -2, ty: Ty.Unit)
+                    result = self.lower_tail(e, tail) else Val(id: -2, ty: Ty.Unit)
                     if not top_unit_fails
                         and self.scopes.len() > 2
                         and self.fails
@@ -1376,13 +1377,18 @@ fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
         return v.id
     if self.of_fresh_call(e, v.ty)
         return v.id
-    if is_branchy(e) and place_tail(e, true) and not copy_arms(e, v, true)
+    if self.opt_object(v.ty)
+        return self.keep_opt(e, v)
+    if is_branchy(e)
+        and (place_tail(e, true) or self.tail_shares(e, v.ty, false))
+        and not copy_arms(e, v, true)
         if v.ty.is_coll()
             return copy_coll(v)
         return if needs_copy(v.ty) then copy_value(v) else v.id
-    if v.ty.is_coll() and aliases_place(e)
+    place := aliases_place(e) or unwraps_branch(e) or self.shares_elems(e, v.ty, false)
+    if v.ty.is_coll() and place
         return note_move(e, v, copy_coll(v))
-    if not needs_copy(v.ty) or not aliases_place(e)
+    if not needs_copy(v.ty) or not place
         return v.id
     note_move(e, v, copy_value(v))
 
@@ -1391,6 +1397,8 @@ fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
 fn Lower.copy_if_borrowed(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
+    if self.opt_object(v.ty)
+        return self.opt_result(e, v)
     if not needs_copy(v.ty)
         return v.id
     match e
@@ -1405,13 +1413,13 @@ fn Lower.copy_if_borrowed(mut self, e ast.Expr, v Val) int
                 if local == n and tkey != "" and not self.borrowed.contains(tkey)
                     return v.id
                 return copy_value(v)
-            if self.borrowed.contains(key) then copy_value(v) else v.id
-        If | Match => if place_tail(e, false) and not copy_arms(
+            if self.opt_name_shared(key) then copy_value(v) else v.id
+        If | Match => if (place_tail(e, false) or self.tail_shares(e, v.ty, true)) and not copy_arms(
             e,
             v,
             false,
         ) then copy_value(v) else v.id
-        _ => if self.ret_aliases(e) then copy_value(v) else v.id
+        _ => if self.ret_aliases(e) or self.shares_elems(e, v.ty, true) then copy_value(v) else v.id
 
 ## Remember the local a block's tail expression `e` names, if it names one.
 fn Lower.note_tail_local(mut self, e ast.Expr)
@@ -1463,7 +1471,8 @@ fn Lower.lower_assign_body(mut self, target ast.Expr, op ast.BinOp?, value ast.E
             else
                 r := self.lower_value(value, ty) else return
                 ty2 := settle_var(target, ty, r)
-                v = self.copy_if_place(value, Val(id: self.convert(r, ty2, pos), ty: ty2))
+                v = self.own_as(value, r, ty2, pos)
+                self.note_opt_local(key, value, r, v)
             note_assigned(key, value)
             uniq_replace(key)
             self.write_var(key, self.cur, assign_param(key, ty, v, pos))
@@ -1493,7 +1502,7 @@ fn Lower.lower_assign_body(mut self, target ast.Expr, op ast.BinOp?, value ast.E
                 v = binary(o, old, r, pos).id
             else
                 r := self.lower_value(value, elem) else return
-                v = self.copy_if_place(value, Val(id: self.convert(r, elem, pos), ty: elem))
+                v = self.own_as(value, r, elem, pos)
             uniq_drop_elem(l.id, i.id, elem, ipos)
             v = slot_val(v, elem)
             mut set := inst(-1, "set", [l.id, i.id, v])
@@ -1616,7 +1625,8 @@ fn Lower.lower_for(
             elem = e
             list = l.id
             copied = l.id != l0.id
-            shared := mutates(body, iter) or self.header_shared(l.id, body)
+            shared := (mutates(body, iter) or self.header_shared(l.id, body))
+                and not self.reads_apart(iter, body)
             if shared and l.id == l0.id and not mutable and not self.fixed_place(iter)
                 list = self.copy_list(l)
                 copied = true
@@ -1832,10 +1842,7 @@ fn Lower.lower_value(mut self, e ast.Expr, want Ty?) Val?
     if v.id < 0
         self.problem(expr_pos(e), "this expression has no value")
         return none
-    if t := any_of(want)
-        if any_of(v.ty) == none and not v.ty.is_unknown()
-            return box_any(v, t, expr_pos(e))
-    v
+    self.box_wanted(e, v, want)
 
 ## Lower an expression; `want` is the type the context expects, which lets
 ## an `int` literal stand for a `float` (type.num.10), and is `unit` for an
@@ -1983,13 +1990,13 @@ fn Lower.lower_if(
         self.cur = yes
         self.scopes.push(Map[str, str]())
         if bound != ""
-            u := if failable then bval else unwrap(bval)
+            u := if failable then bval else unwrap(self.opt_bound(br.cond, bval, br.body))
             self.declare(bound, u.ty, u.id)
             self.note_bound_borrowed(bound, br.cond, failable)
         self.tail_want = if value and not rty.is_unknown() then rty else none
         v := self.lower_block(br.body, value)
-        self.scopes.pop()
         rty = self.arm_end(join, value, v, pos, rty, br.body)
+        self.scopes.pop()
         self.cur = no
     if body := els
         self.scopes.push(Map[str, str]())
@@ -2038,7 +2045,7 @@ fn Lower.arm_end(
     if t.is_unknown() or is_pending_opt(t)
         t = settle_arm_ty(t, x.ty)
     self.note_arm_tail(join, body, t)
-    self.jump(join, [self.convert(x, t, pos)])
+    self.jump(join, [self.convert(self.opt_arm(join, body, x, t), t, pos)])
     t
 
 fn Lower.lower_list(mut self, items List[ast.Expr], pos ast.Pos, want Ty?) Val?
@@ -2072,8 +2079,9 @@ fn Lower.lower_list(mut self, items List[ast.Expr], pos ast.Pos, want Ty?) Val?
             return self.unsupported(pos, "a list of `{elem.name()}`")
         vs.push(self.convert(Val(id: self.copy_if_place(x, v), ty: v.ty), elem, pos))
     l := self.call("rt.list_new", [n], Ty.List(elem))
-    for v in vs
-        self.push_with_room(l, v, elem)
+    if not self.flat_fill_lit(l, vs, elem)
+        for v in vs
+            self.push_with_room(l, v, elem)
     Val(id: l, ty: Ty.List(elem))
 
 fn push_fn(elem Ty) str
@@ -2115,7 +2123,7 @@ fn Lower.lower_call(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos) 
                     return new_struct(k, args, pos)
             if self.self_ty != "" and not self.sigs.contains("{self.self_ty}.{name}")
                 instance_method("{self.self_ty}.{name}")
-            if self.self_ty != "" and self.sigs.contains("{self.self_ty}.{name}")
+            if self.self_ty != "" and self.owner_has("{self.self_ty}.{name}")
                 return struct_call(
                     "{self.self_ty}.{name}",
                     Val(id: self_value(), ty: owner_ty(self.self_ty)),

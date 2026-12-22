@@ -121,13 +121,6 @@ fn expand_wide(
 ) int
     mut budget := INLINE_BUDGET
     mut room := CALLER_GROWTH
-    # A runtime function (`rt.dispatch`, which calls each `spawn` site's
-    # `task.K`) takes leaves only: later passes leave runtime functions as
-    # they are, so a copied call there would miss the result object
-    # `sret_convert` gives its callee (native.stack.2), and crash.
-    mut take := wide
-    if f.name.starts_with("rt.")
-        take = Wide(sizes: Map[str, int](), single: Set[str](), lane: Set[str]())
     # Only calls inside a loop gain from a copy. Copies at calls made once
     # (`size()` reading the arguments in `main`) went with slower wordfreq,
     # sieve and collatz on ail-linux, and copies at every call cost the
@@ -141,7 +134,7 @@ fn expand_wide(
     while changed and budget > 0
         changed = false
         for b in 0..f.blocks.len()
-            at := first_wide_call(f.blocks[b], leaves, take, f.name, room, warm[b], sites)
+            at := first_wide_call(f.blocks[b], leaves, wide, f.name, room, warm[b], sites)
             if at >= 0
                 name := f.blocks[b].insts[at].name
                 before := f.blocks.len()
@@ -149,8 +142,8 @@ fn expand_wide(
                 # The copy's blocks and the rest of `b` are as warm as `b`.
                 for _ in before..f.blocks.len()
                     warm.push(warm[b])
-                if n := take.sizes.get(name)
-                    if not take.single.contains(name) and not take.lane.contains(name)
+                if n := wide.sizes.get(name)
+                    if not wide.single.contains(name) and not wide.lane.contains(name)
                         room -= n
                 budget -= 1
                 changed = true
@@ -199,8 +192,22 @@ fn drop_unused(mut m Module, wide Map[str, int])
                     named.add(i.name)
                 elif i.op == "prim" and i.name.starts_with("fn_addr:")
                     named.add(i.name.replace("fn_addr:", ""))
+    mut gone := Set[str]()
+    for name in wide.keys()
+        if not named.contains(name)
+            gone.add(name)
+    drop_functions(mut m, gone)
+
+## Remove the functions of `m` named in `gone`. A function kept is copied to the new list and its old body let go
+## at once, so the module is never held twice.
+fn drop_functions(mut m Module, gone Set[str])
+    if gone.len() == 0
+        return
     mut kept := List[Func]()
-    for f in m.funcs
-        if not wide.contains(f.name) or named.contains(f.name)
-            kept.push(f)
+    for k in 0..m.funcs.len()
+        if not gone.contains(m.funcs[k].name)
+            kept.push(m.funcs[k])
+        m.funcs[k].blocks = []
+        m.funcs[k].vals = []
+        m.funcs[k].names = []
     m.funcs = kept

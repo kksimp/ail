@@ -33,6 +33,8 @@ fn he_extend(data int, size int, cap int) int
     np := t.shr(8)
     n := size * cap
     np2 := (n + 8 + PAGE - 1) / PAGE
+    # Pages past the heap's top have never been used, so they hold zeros.
+    fresh := hs(H_TOP)
     if np2 > np
         if load64(global(MULTI)) == 0
             if he_pages(first, np, np2) == 0
@@ -45,6 +47,8 @@ fn he_extend(data int, size int, cap int) int
             unlock(global(ALLOC_LOCK))
             if ok == 0
                 return 0
+    if kind != KIND_ATOMIC
+        tail_extended(data, load64(data - 8).shr(16), n, fresh)
     # The mark bit stays: a lazy sweep may not have reached this block yet (ADR 1540).
     store64(data - 8, kind + n * 65536 + load64(data - 8).bit_and(256))
     1

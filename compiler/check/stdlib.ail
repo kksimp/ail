@@ -104,6 +104,7 @@ STD_FUNCTIONS := [
     ],
     [
         "crypto",
+        "aead_key",
         "aead_open",
         "aead_seal",
         "ct_eq",
@@ -247,6 +248,7 @@ STD_FUNCTIONS := [
         "cores_logical",
         "cores_physical",
         "cores_slow",
+        "groups",
         "hold",
         "limit_alloc",
         "select",
@@ -538,6 +540,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
     if key == "crypto.open" or key == "crypto.open_aes_gcm"
         return StdSig(params: [Ty.Bytes, Ty.Bytes, Ty.Bytes], ret: Ty.Opt(Ty.Bytes))
     # std.crypto.12-14 (ADR 1504): QUIC packet protection; suites and hashes are named by text.
+    # std.crypto.15 (ADR 1672): a key the three calls take in place of a plain one.
+    if key == "crypto.aead_key"
+        return StdSig(params: [text, Ty.Bytes], ret: Ty.Bytes)
     if key == "crypto.aead_seal"
         return StdSig(params: [text, Ty.Bytes, Ty.Bytes, Ty.Bytes, Ty.Bytes], ret: Ty.Bytes)
     if key == "crypto.aead_open"
@@ -892,6 +897,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
         or key == "task.cores_physical"
         or key == "task.spare_threads"
         return StdSig(params: [], ret: Ty.Int)
+    # conc.par.31
+    if key == "task.groups"
+        return StdSig(params: [], ret: Ty.ListOf(Ty.Int))
     # conc.par.29
     if key == "task.whole_rounds"
         return StdSig(params: [Ty.Int], ret: Ty.Int)

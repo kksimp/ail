@@ -119,6 +119,9 @@ fn Lower.owner_ty(self, n str) Ty
 ## in `E.V` or `m.E.V(...)`.
 fn Lower.enum_ref(self, e ast.Expr) str?
     p := path_of(e)?
+    # A parameter's default names its enum by key (`home_variant`).
+    if key := p.strip_prefix("=")
+        return key
     if lookup(p.split(".")[0]) != none
         return none
     self.enum_key(p)
@@ -276,20 +279,19 @@ fn Lower.new_variant(mut self, v VariantRef, args List[ast.Arg]?, pos ast.Pos) V
             return unsupported(expr_pos(a[k].value), "too many arguments for `{c.name}(...)`")
         ft := c.fields[at].ty
         x := lower_value(a[k].value, ft)?
-        id := convert(x, ft, expr_pos(a[k].value))
         # An in-place struct's slots are copied into the object, so a struct
         # with nothing to copy deeply needs no copy of its own first.
         if self.inline_width(ft) > 0 and self.slots_plain(ft)
-            vs[at] = id
+            vs[at] = convert(x, ft, expr_pos(a[k].value))
         else
-            vs[at] = copy_if_place(a[k].value, Val(id: id, ty: ft))
+            vs[at] = own_as(a[k].value, x, ft, expr_pos(a[k].value))
     self.build_variant(v, vs)
 
 ## Whether no field of struct type `t` needs a deep copy (a number, text, enum).
 fn Lower.slots_plain(self, t Ty) bool
     sn := struct_name(t) else return false
     for s in structs[sn]
-        if needs_copy(s.ty)
+        if needs_copy(s.ty) or self.taken_slot(s)
             return false
     true
 

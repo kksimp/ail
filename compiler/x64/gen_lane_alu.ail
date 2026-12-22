@@ -6,7 +6,11 @@ use codegen
 
 fn Gen.lane_alu_inst(mut self, i mir.Inst)
     match i.op
-        "lshl" | "lshr" | "lashr" => self.lane_shift(i)
+        "lshl" | "lshr" | "lashr" =>
+            if i.operands().len() == 2
+                self.lane_shift_by(i)
+            else
+                self.lane_shift(i)
         "ladd" =>
             xa := self.vreg(i.arg(0), X0)
             xb := self.vreg(i.arg(1), X1)
@@ -36,6 +40,7 @@ fn Gen.lane_alu_inst(mut self, i mir.Inst)
                 4 => self.a.vpmullw(1, d, xa, xb)
                 5 => self.a.vpmulld(1, d, xa, xb)
                 6 => self.a.vpmulhw(1, d, xa, xb)
+                13 => self.a.vpmulhrsw(1, d, xa, xb)
                 _ => self.lane_minmax(i, d, xa, xb)
             self.put_vec(i.dst, d)
         "lstore" =>

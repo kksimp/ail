@@ -1,0 +1,149 @@
+## Copies of values kept in an optional (own.val.1, #2886). A `T?` of a list, map, struct or tuple is the
+## address of the object inside, so putting a value into one shares it unless it is copied first. The rule
+## lowering keeps is that the object inside an optional never changes: a value read from a place is copied
+## before it is wrapped, and one unwrapped from an optional that something else may hold is copied before it
+## can be changed. Copying an optional then needs no copy of its content. Two contents are copied when they
+## are kept: a parameter's (a caller wraps its argument in place, as it passes a plain one), and that of a
+## field some binding takes its value from (lower_steal.ail), which may change afterwards.
+
+use ast
+
+## Whether `t` is an optional whose content is an object a copy must not share while it can change.
+fn Lower.opt_object(self, t Ty) bool
+    if self.is_rt
+        return false
+    inner := t.opt_inner() else return false
+    (inner.is_coll() or needs_copy(inner)) and not self.is_uniq(inner)
+
+## The value `v` of `e`, stored where a `t` is expected. A plain value that becomes an optional is copied as
+## the plain value it is: once wrapped, its type no longer says that it needs a copy.
+fn Lower.own_as(mut self, e ast.Expr, v Val, t Ty, pos ast.Pos) int
+    if self.opt_object(t) and v.ty.opt_inner() == none
+        return self.convert(Val(id: self.copy_if_place(e, v), ty: v.ty), t, pos)
+    self.copy_if_place(e, Val(id: self.convert(v, t, pos), ty: t))
+
+## Whether keeping the optional `e` must copy its content: an element a method hands out, or
+## a parameter or another binding whose content somebody else holds.
+fn Lower.opt_live(self, e ast.Expr) bool
+    match e
+        Method(_, name, _, _) => hands_out(name)
+        Member(_, f, _) => lay.taken.contains(f)
+        Name(n, _) =>
+            key := self.lookup(n) else return true
+            self.borrowed.contains(key)
+        _ => false
+
+## The key in `borrowed` of a value whose content something else holds: an `if` or `match` with such an arm.
+fn opt_key(v int) str
+    "#{v}"
+
+## The optional `v` of `e`, kept in a second place (`copy_if_place`). When both places then hold one content,
+## a local that gave it no longer has it to itself.
+fn Lower.keep_opt(mut self, e ast.Expr, v Val) int
+    if self.opt_live(e)
+        return self.own_result(v).id
+    match e
+        Name(n, _) =>
+            self.borrowed.add(self.lookup(n) else "")
+            v.id
+        _ => v.id
+
+## Whether something else may hold the content of the optional `v`, the value of `e`.
+fn Lower.opt_shared(self, e ast.Expr, v int) bool
+    match e
+        NoneLit | Call => false
+        Method => self.ret_aliases(e)
+        Name(n, _) =>
+            key := self.lookup(n) else return not self.closed_local(e)
+            self.opt_name_shared(key)
+        If | Match => self.borrowed.contains(opt_key(v))
+        Try(x, _, _) => not is_plain_call(x)
+        _ => true
+
+## Whether something else may hold the content of the optional local `key`. In a loop, a statement further
+## down may already have shared it.
+fn Lower.opt_name_shared(self, key str) bool
+    t := self.var_ty.get(key) else return true
+    self.borrowed.contains(key) or (self.loops.len() > 0 and self.opt_object(t))
+
+## The local `key` was given `v`, the value of `e`, as `own`: remember when its content is not its own, so
+## taking it out, returning it or keeping it again copies.
+fn Lower.note_opt_local(mut self, key str, e ast.Expr, v Val, own int)
+    if own == v.id and self.opt_object(v.ty) and self.opt_shared(e, own)
+        self.borrowed.add(key)
+
+## A returned optional: a call's result is a value of its own.
+fn Lower.opt_result(mut self, e ast.Expr, v Val) int
+    # `T?` returned as a `T??` is boxed already; its content is copied where it is taken out.
+    if not same_ty(self.vals[v.id], v.ty)
+        return v.id
+    shared := self.opt_shared(e, v.id)
+    self.tail_local = ""
+    if shared then self.own_result(v).id else v.id
+
+## The value `x` of an arm, on its way to `join`, whose value is an optional of type `t` (type.opt.10-11).
+fn Lower.opt_arm(mut self, join int, body List[ast.Stmt], x Val, t Ty) Val
+    if body.len() == 0 or x.id < 0 or not self.opt_object(t)
+        return x
+    e := eval_tail(body) else return x
+    mut own := x
+    if not self.closed_local(e)
+        own = Val(id: self.copy_if_place(e, x), ty: x.ty)
+    if own.id == x.id and self.opt_object(x.ty) and self.opt_shared(e, own.id)
+        self.borrowed.add(opt_key(self.blocks[join].params[0]))
+    own
+
+## Whether `e` names a local of the block just closed that holds its own object: nothing reads it again.
+fn Lower.closed_local(self, e ast.Expr) bool
+    match e
+        Name(n, _) => self.lookup(n) == none
+            and self.tail_local == n
+            and self.tail_key != ""
+            and not self.borrowed.contains(self.tail_key)
+        _ => false
+
+## The value of an `else` block, which is the block's last expression, as a value of its own.
+fn Lower.else_block_value(mut self, body List[ast.Stmt], x Val) Val
+    if self.is_rt or body.len() == 0 or x.id < 0
+        return x
+    e := eval_tail(body) else return x
+    if self.closed_local(e)
+        return x
+    Val(id: self.copy_if_place(e, x), ty: x.ty)
+
+## Whether the part of `x else ...` or `x?` that gives the value is an `if` or `match`, whose arms may be
+## optionals that something else holds.
+fn unwraps_branch(e ast.Expr) bool
+    match e
+        OrElse(x, _, _) => is_branchy(x) or unwraps_branch(x)
+        Try(x, _, _) => is_branchy(x) or unwraps_branch(x)
+        _ => false
+
+## `if v := m.get(k)`: `v` is the stored element read in place. When the block may change the collection, `v`
+## is a copy.
+fn Lower.opt_bound(mut self, c ast.Cond, o Val, body List[ast.Stmt]) Val
+    if not self.opt_object(o.ty)
+        return o
+    match c
+        Bind(n, _, x) =>
+            if self.opt_live(x) and read_after_change(x, n, body)
+                return self.own_result(o)
+            o
+        Test => o
+
+## Whether `body` changes the variable that `x`, a method that hands out an element of a collection or a field, reads,
+## and reads `n` in that statement or a later one.
+fn read_after_change(x ast.Expr, n str, body List[ast.Stmt]) bool
+    root := match x
+        Method(r, name, _, _) =>
+            if not hands_out(name)
+                return false
+            path_root(r) else return false
+        Member => path_root(x) else return false
+        _ => return false
+    mut changed := false
+    for s in body
+        changed = changed or stmt_mutates(s, root)
+        if changed and stmt_reads(s, n)
+            return true
+    false
