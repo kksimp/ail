@@ -35,7 +35,22 @@ where `mm32_panels` runs at 90 or more. The order is fixed bit for bit, so it ca
 
 ## Measurements
 
-None yet: this is written to be timed on the project's machines, one and twelve threads against `attend_f32`.
+A shared 4-core cloud x86-64 machine, only AVX2 used, 12 heads of 64 numbers, as many queries as positions. The quietest
+of several runs, each the best of 5 or 6, in milliseconds for all heads; runs on this machine differ by up to 40%.
+PyTorch is 2.5.1's `scaled_dot_product_attention` limited to AVX2.
+
+| Threads | Positions | `attend_f32` | `attend_full_f32` | PyTorch |
+|---|---|---|---|---|
+| 1 | 400 | 8.2 | 6.9 | 7.0 |
+| 1 | 1600 | 122 | 91 | 112 |
+| 1 | 3200 | 496 | 361 | 435 |
+| 4 | 400 | 2.3 | 1.8 | 2.5 |
+| 4 | 1600 | 32 | 23 | 38 |
+| 4 | 3200 | 142 | 103 | 156 |
+
+At one thread and 1,600 positions that is 86 GFLOP/s against 64, close to the 87 to 95 of `mm32_panels` alone (ADR 1660).
+At 400 positions the gain is smaller: laying out the keys and values is 14% of a call. `attend_f32` was faster here
+than the issue reports.
 
 ## Rejected alternatives
 
@@ -46,3 +61,5 @@ None yet: this is written to be timed on the project's machines, one and twelve 
   vector.
 - **The caller composing `mm32_panels` and `softmax_rows`.** `softmax_rows` works in doubles, and each step would widen
   and narrow every score.
+- **Several panels of queries sharing each pass over the keys and values.** Tried with four panels, to spare memory
+  traffic on long caches: no gain at 1,600 or 3,200 positions beyond the noise, for more code.
