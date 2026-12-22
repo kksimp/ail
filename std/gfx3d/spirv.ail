@@ -101,7 +101,7 @@ fn declare_types(mut m Module, b Base)
     m.op(43, [b.float_t, b.one, 0x3F800000])
     m.op(43, [b.float_t, b.zero, 0])
 
-fn result(mut m Module, code int, kind int, args List[int]) int
+fn emit(mut m Module, code int, kind int, args List[int]) int
     id := m.id()
     mut all := [kind, id]
     all.extend(args)
@@ -111,8 +111,8 @@ fn result(mut m Module, code int, kind int, args List[int]) int
 ## Member `member` of the push constants.
 fn load_push(mut m Module, b Base, member int, ptr int, kind int) int
     # OpAccessChain is 65, OpLoad 61.
-    chain := result(mut m, 65, ptr, [b.push_var, member])
-    result(mut m, 61, kind, [chain])
+    chain := emit(mut m, 65, ptr, [b.push_var, member])
+    emit(mut m, 61, kind, [chain])
 
 fn finish(m Module) List[int]
     # Magic, version 1.0, generator, bound, schema.
@@ -153,24 +153,24 @@ pub fn vertex_words() List[int]
     # OpFunction, OpLabel.
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
-    p := result(mut m, 61, b.v3, [pos])
-    n := result(mut m, 61, b.v3, [nrm])
+    p := emit(mut m, 61, b.v3, [pos])
+    n := emit(mut m, 61, b.v3, [nrm])
     mvp := load_push(mut m, b, b.c0, b.push_mat4, b.mat4)
     # OpCompositeExtract 81, OpCompositeConstruct 80, OpMatrixTimesVector 145, OpStore 62.
-    px := result(mut m, 81, b.float_t, [p, 0])
-    py := result(mut m, 81, b.float_t, [p, 1])
-    pz := result(mut m, 81, b.float_t, [p, 2])
-    p4 := result(mut m, 80, b.v4, [px, py, pz, b.one])
-    clip := result(mut m, 145, b.v4, [mvp, p4])
+    px := emit(mut m, 81, b.float_t, [p, 0])
+    py := emit(mut m, 81, b.float_t, [p, 1])
+    pz := emit(mut m, 81, b.float_t, [p, 2])
+    p4 := emit(mut m, 80, b.v4, [px, py, pz, b.one])
+    clip := emit(mut m, 145, b.v4, [mvp, p4])
     m.op(62, [out_pos, clip])
     mut sum := 0
     for i, member in [b.c1, b.c2, b.c3].enumerate()
         col := load_push(mut m, b, member, b.push_v4, b.v4)
         # OpVectorShuffle 79, OpVectorTimesScalar 142, OpFAdd 129.
-        col3 := result(mut m, 79, b.v3, [col, col, 0, 1, 2])
-        along := result(mut m, 81, b.float_t, [n, i])
-        part := result(mut m, 142, b.v3, [col3, along])
-        sum = if i == 0 then part else result(mut m, 129, b.v3, [sum, part])
+        col3 := emit(mut m, 79, b.v3, [col, col, 0, 1, 2])
+        along := emit(mut m, 81, b.float_t, [n, i])
+        part := emit(mut m, 142, b.v3, [col3, along])
+        sum = if i == 0 then part else emit(mut m, 129, b.v3, [sum, part])
     m.op(62, [out_n, sum])
     m.op(253, [])
     m.op(56, [])
@@ -203,25 +203,26 @@ pub fn fragment_words() List[int]
     m.op(59, [out_v4_t, out_c, 3])
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
-    n := result(mut m, 61, b.v3, [in_n])
+    n := emit(mut m, 61, b.v3, [in_n])
     # OpExtInst 12: Normalize 69, FMax 40. OpDot 148, OpFNegate 127.
-    unit := result(mut m, 12, b.v3, [glsl, 69, n])
+    unit := emit(mut m, 12, b.v3, [glsl, 69, n])
     mut parts := List[int]()
     for member in [b.c1, b.c2, b.c3]
         col := load_push(mut m, b, member, b.push_v4, b.v4)
-        parts.push(result(mut m, 81, b.float_t, [col, 3]))
+        parts.push(emit(mut m, 81, b.float_t, [col, 3]))
     color := load_push(mut m, b, b.c4, b.push_v4, b.v4)
-    dir := result(mut m, 80, b.v3, parts)
-    facing := result(mut m, 127, b.float_t, [result(mut m, 148, b.float_t, [unit, dir])])
-    lambert := result(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
-    base := result(mut m, 81, b.float_t, [color, 3])
-    lit := result(mut m, 129, b.float_t, [base, lambert])
-    rgb := result(mut m, 79, b.v3, [color, color, 0, 1, 2])
-    shaded := result(mut m, 142, b.v3, [rgb, lit])
-    r := result(mut m, 81, b.float_t, [shaded, 0])
-    g := result(mut m, 81, b.float_t, [shaded, 1])
-    bl := result(mut m, 81, b.float_t, [shaded, 2])
-    out := result(mut m, 80, b.v4, [r, g, bl, b.one])
+    dir := emit(mut m, 80, b.v3, parts)
+    along := emit(mut m, 148, b.float_t, [unit, dir])
+    facing := emit(mut m, 127, b.float_t, [along])
+    lambert := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
+    base := emit(mut m, 81, b.float_t, [color, 3])
+    lit := emit(mut m, 129, b.float_t, [base, lambert])
+    rgb := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
+    shaded := emit(mut m, 142, b.v3, [rgb, lit])
+    r := emit(mut m, 81, b.float_t, [shaded, 0])
+    g := emit(mut m, 81, b.float_t, [shaded, 1])
+    bl := emit(mut m, 81, b.float_t, [shaded, 2])
+    out := emit(mut m, 80, b.v4, [r, g, bl, b.one])
     m.op(62, [out_c, out])
     m.op(253, [])
     m.op(56, [])

@@ -266,7 +266,7 @@ fn shader(device int, words List[int]) int ! VulkanError
     take(cell)
 
 ## One attachment of the render pass: format, samples, load, store, final layout.
-fn attachment(a int, at int, format int, samples int, load int, store int, final int)
+fn attachment(a int, at int, format int, samples int, load int, store int, after int)
     o := at * 36
     u32_at(a, o + 4, format)
     u32_at(a, o + 8, samples)
@@ -275,7 +275,7 @@ fn attachment(a int, at int, format int, samples int, load int, store int, final
     # The stencil is not used: DONT_CARE is 2 to load and 1 to store.
     u32_at(a, o + 20, 2)
     u32_at(a, o + 24, 1)
-    u32_at(a, o + 32, final)
+    u32_at(a, o + 32, after)
 
 ## A color image of 4 samples (0), the one-sample image it resolves to (1) and a
 ## 4-sample depth image (2).
@@ -326,12 +326,12 @@ fn make_render_pass(device int) int ! VulkanError
 
 fn make_layout(device int) int ! VulkanError
     # 128 bytes of push constants for both stages (vertex 1, fragment 0x10).
-    range := rec(12)
-    u32_at(range, 0, 0x11)
-    u32_at(range, 8, 128)
+    push_range := rec(12)
+    u32_at(push_range, 0, 0x11)
+    u32_at(push_range, 8, 128)
     a := info(30, 48)
     u32_at(a, 32, 1)
-    i64_at(a, 40, range)
+    i64_at(a, 40, push_range)
     cell := rec(8)
     unsafe
         check(vkCreatePipelineLayout(device, a, 0, cell), "vkCreatePipelineLayout")?
@@ -344,11 +344,11 @@ fn make_pipeline(device int, layout int, render_pass int) int ! VulkanError
     unsafe
         name = address(mem.cstr("main"))
     stages := rec(2 * 48)
-    for i, module in [vs, fs_module].enumerate()
+    for i, code in [vs, fs_module].enumerate()
         o := i * 48
         u32_at(stages, o, 18)
         u32_at(stages, o + 20, if i == 0 then 1 else 0x10)
-        i64_at(stages, o + 24, module)
+        i64_at(stages, o + 24, code)
         i64_at(stages, o + 32, name)
     # Two bindings of three floats: positions and normals (format 106).
     bindings := rec(2 * 12)
@@ -388,9 +388,9 @@ fn make_pipeline(device int, layout int, render_pass int) int ! VulkanError
     # Viewport 0 and scissor 1 are set per frame.
     states := rec(8)
     u32_at(states, 4, 1)
-    dynamic := info(27, 32)
-    u32_at(dynamic, 20, 2)
-    i64_at(dynamic, 24, states)
+    changing := info(27, 32)
+    u32_at(changing, 20, 2)
+    i64_at(changing, 24, states)
     a := info(28, 144)
     u32_at(a, 20, 2)
     i64_at(a, 24, stages)
@@ -401,7 +401,7 @@ fn make_pipeline(device int, layout int, render_pass int) int ! VulkanError
     i64_at(a, 72, samples)
     i64_at(a, 80, depth)
     i64_at(a, 88, blend)
-    i64_at(a, 96, dynamic)
+    i64_at(a, 96, changing)
     i64_at(a, 104, layout)
     i64_at(a, 112, render_pass)
     u32_at(a, 136, 0xFFFFFFFF)
@@ -656,13 +656,13 @@ pub fn Vulkan.draw(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, 
     f32_at(clears, 8, (back % 256).to_float() / 255.0)
     f32_at(clears, 12, 1.0)
     f32_at(clears, 32, 1.0)
-    pass := info(43, 64)
-    i64_at(pass, 16, self.render_pass)
-    i64_at(pass, 24, target.framebuffer)
-    u32_at(pass, 40, w)
-    u32_at(pass, 44, h)
-    u32_at(pass, 48, 3)
-    i64_at(pass, 56, clears)
+    pass_info := info(43, 64)
+    i64_at(pass_info, 16, self.render_pass)
+    i64_at(pass_info, 24, target.framebuffer)
+    u32_at(pass_info, 40, w)
+    u32_at(pass_info, 44, h)
+    u32_at(pass_info, 48, 3)
+    i64_at(pass_info, 56, clears)
     begin := info(42, 32)
     # ONE_TIME_SUBMIT is 1.
     u32_at(begin, 16, 1)
@@ -689,7 +689,7 @@ pub fn Vulkan.draw(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, 
     cb := self.command
     unsafe
         check(vkBeginCommandBuffer(cb, begin), "vkBeginCommandBuffer")?
-        vkCmdBeginRenderPass(cb, pass, 0)
+        vkCmdBeginRenderPass(cb, pass_info, 0)
         vkCmdBindPipeline(cb, 0, self.pipeline)
         vkCmdSetViewport(cb, 0, 1, viewport)
         vkCmdSetScissor(cb, 0, 1, scissor)
@@ -723,5 +723,5 @@ pub fn Vulkan.draw(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, 
         src := ptr_at(target.readback.map)
         for i in 0..w * h * 4
             dst.offset(i).write(src.offset(i).read())
-    for a in [clears, pass, begin, viewport, scissor, buffers, offsets, push, region, barrier, cell, submit]
+    for a in [clears, pass_info, begin, viewport, scissor, buffers, offsets, push, region, barrier, cell, submit]
         release(a)

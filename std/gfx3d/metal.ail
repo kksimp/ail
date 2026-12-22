@@ -198,12 +198,12 @@ pub fn open() Metal ! MetalError
             return MetalError(why: "std.gfx3d.8: {why}")
     mesh_pso := pipeline(device, library, "mesh_v", "mesh_f")?
     back_pso := pipeline(device, library, "back_v", "back_f")?
-    test := msg0(class_of("MTLDepthStencilDescriptor"), "new")
+    depth_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
     # MTLCompareFunctionLess is 1.
-    msg1(test, "setDepthCompareFunction:", 1)
-    msg1(test, "setDepthWriteEnabled:", 1)
-    depth := msg1(device, "newDepthStencilStateWithDescriptor:", test)
-    msg0(test, "release")
+    msg1(depth_desc, "setDepthCompareFunction:", 1)
+    msg1(depth_desc, "setDepthWriteEnabled:", 1)
+    depth := msg1(device, "newDepthStencilStateWithDescriptor:", depth_desc)
+    msg0(depth_desc, "release")
     Metal(
         device: device,
         queue: queue,
@@ -366,18 +366,18 @@ fn Metal.run(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene, w int, h int,
     swap := target == 0
     self.resize(w, h)?
     self.load(meshes)
-    pass := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
-    first := msg1(msg0(pass, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+    pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+    first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
     msg1(first, "setTexture:", self.color)
     msg1(first, "setResolveTexture:", if target != 0 then target else self.resolved)
     # MTLStoreActionMultisampleResolve is 2; the background triangle covers every sample.
     msg1(first, "setStoreAction:", 2)
-    zs := msg0(pass, "depthAttachment")
+    zs := msg0(pass_desc, "depthAttachment")
     msg1(zs, "setTexture:", self.zbuffer)
     # MTLLoadActionClear is 2; the depth clears to 1.
     msg1(zs, "setLoadAction:", 2)
     command := msg0(self.queue, "commandBuffer")
-    enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass)
+    enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     unsafe
         u := mem.alloc(UNIFORM_FLOATS, 0.to_f32())
         ptr := address(mem.cast(u, 0.to_u8()))
