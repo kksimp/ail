@@ -1295,8 +1295,7 @@ mask; so every lane has the bits of the scalar function. A pass in which a lane 
 vector loops, as for `exp`, and the remaining iterations run one at a time; for `ln` so does a lane whose argument is
 not a normal positive finite number. A body with `tanh` or `ln` may not store before it. A loop that calls `erf` stays
 scalar: its lanes measured slower than the scalar function. `AIL_OPT_OFF=vexp` keeps such a loop scalar, and on ARM64
-it stays scalar always, where the lanes measured slower. *(ADR 1432; erf scalar: provisional ADR, number from the
-integrator)*
+it stays scalar always, where the lanes measured slower. *(ADR 1432 and its 2026-12-20 amendment)*
 
 ```ail rules=native.vec.11
 fn gelu(g List[float]) List[float]
@@ -1362,8 +1361,7 @@ bits. `AIL_OPT_OFF=vsingle` keeps such a loop scalar, `AIL_OPT_OFF=vps` keeps it
 `exp` of an `f32` (type.num.20) is its operations on every lane, with the scalar bits. A loop over `List[float]` whose
 every loaded element is read only by `to_f32()` and whose every stored value is an `f32` number runs in single lanes
 too: a load narrows the doubles (the rounding `to_f32()` does), a store widens them (exactly).
-`AIL_OPT_OFF=vwideps` keeps such a loop in double lanes. *(ADR 1593 and its 2026-12-20 amendment, ADR 1599,
-provisional)*
+`AIL_OPT_OFF=vwideps` keeps such a loop in double lanes. *(ADR 1593 and its 2026-12-20 amendment, ADR 1599)*
 
 ```ail rules=native.vec.14
 fn step(mut st List[f32], dt List[f32], a f32)

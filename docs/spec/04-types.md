@@ -1443,7 +1443,7 @@ for each byte. *(ADR 0414)*
   with its padding and no other character.
 - `bytes.zeros(n)` is `n` zero bytes; it traps if `n` is negative or above 2^32.
 - `bytes.concat(parts)` is the `bytes` of a `List[bytes]` joined in order, built
-  with one copy of each part; an empty list gives empty bytes. *(ADR NNNN, provisional; kksimp/ail#2741)*
+  with one copy of each part; an empty list gives empty bytes. *(ADR 1679)*
 
 **type.bytes.14** — `b.hex(sep)` is `b.hex()` with the `str` `sep` between the byte
 pairs: `b"\x00\x0f".hex(" ")` is `"00 0f"`. An empty `sep` gives `b.hex()`, and
@@ -1934,7 +1934,7 @@ Every row and token adds its blocks in order as `acc = acc + term`, unfused. For
 and Q4_0, `sx` one number a block or super-block, `cx` empty), `v = s0 + 256 * s1 + 65536 * s2`. `rows_q4_k` also takes more
 than 16 tokens (up to 2^20, `cx` empty) in runs of 16, one after the other, each run `block_i8(256 * nb)` of its own tokens
 (the last run's lanes those of its count: 1, 4, 8 or 16), each float the one its token gives alone. Traps as for
-`type.bytes.32`. *(ADR 1346, ADR 1452, ADR 1586, ADR NNNN provisional; runs of 16: provisional ADR, number from the integrator)*
+`type.bytes.32`. *(ADR 1346, ADR 1452, ADR 1586, ADR 1680)*
 
 ```ail rules=type.bytes.32,type.bytes.33
 fn main()
@@ -2029,7 +2029,7 @@ super-blocks in order as `acc = acc + (d * sx) * isum`, every multiply and add r
 bits on every target, and a token gives the same float alone or in lanes. A trap unless `nb` is 1 to 1048576, the rows lie
 inside `w`, `sx` is a non-empty multiple of `nb` long, and `xt` is one token's bytes with `k` 1 or lanes holding `k` tokens at
 least. More than 16 tokens (up to 2^20) come in runs of 16 as `rows_q4_k` takes them (`type.bytes.33`), each float the one
-its token gives alone. *(ADR 1582; runs of 16: provisional ADR, number from the integrator)*
+its token gives alone. *(ADR 1582, ADR 1680)*
 
 ```ail rules=type.bytes.80
 fn main()
@@ -2091,8 +2091,7 @@ super-block as `acc = fma(sx, fma(d, f32(sumi), -f32(dmin * summs)), acc)`, `d` 
 exactly) and `f32(x)` `x` rounded once to a single; Q6_K (`sx` and `cx` one number a group of 16, `cx` as long as `sx`) adds
 each group as `acc = fma(s, fma(sx, v, cx), acc)`, `s = d * scale` the half times the group's `i8` (a single exactly).
 `rows_q4_k_s` and `rows_q5_k_s` also take more than 16 tokens (up to 2^20) in runs of 16 as `rows_q4_k` takes them
-(`type.bytes.33`), each float the one its token gives alone. *(ADR 1636; runs of 16: provisional ADR, number from the
-integrator)*
+(`type.bytes.33`), each float the one its token gives alone. *(ADR 1636, ADR 1680)*
 
 ```ail rules=type.bytes.98
 fn main()
@@ -2150,7 +2149,7 @@ lanes of `block_i8`; `cx` is empty. Each row and token adds its super-blocks in 
 summs)`, every multiply and add rounded on its own, so the result is that of `sums_q5_k` and that fold written out, on every
 target. It pushes `(r1 - r0) * k` floats, element `row * k + token`, `sx` at `block * k + token`, and traps as `rows_q4_k`
 does. More than 16 tokens (up to 2^20) come in runs of 16 as `rows_q4_k` takes them (`type.bytes.33`), each float the one its
-token gives alone. *(ADR 1514; runs of 16: provisional ADR, number from the integrator)*
+token gives alone. *(ADR 1514, ADR 1680)*
 
 ```ail rules=type.bytes.62
 fn main()
@@ -2639,8 +2638,7 @@ activations with one scale a super-block, as `rows_q4_k` takes them: one lane a 
 bytes), `sx` one number a super-block and token, `cx` empty. Each row and token adds `acc = acc + sx * (d * sumi)` over
 the super-blocks in order from 0.0, `d` the super-block's half and `sumi` the exact integer sum over its eight blocks of
 `(ls - 32) * sum(weight * x)`; the shapes and traps are those of `rows_q4_k`. More than 16 tokens (up to 2^20) come in
-runs of 16 as `rows_q4_k` takes them (`type.bytes.33`), each float the one its token gives alone. *(ADR 1569; runs of 16:
-provisional ADR, number from the integrator)*
+runs of 16 as `rows_q4_k` takes them (`type.bytes.33`), each float the one its token gives alone. *(ADR 1569, ADR 1680)*
 
 ```ail rules=type.bytes.69
 fn main()
@@ -2705,7 +2703,7 @@ in runs of 16, one after the other, each run `block_i8(256 * nb)` of its own tok
 count: 1, 4, 8 or 16); `sx` holds one number
 a super-block and token at `block * k + token` (`k = sx.len() / nb`), and `(r1 - r0) * k` floats are pushed, element
 `row * k + token`, each the float that token alone gives. `cx` must be empty. Another shape, more than 2^20 tokens, rows
-outside `w` or more than 2^27 floats trap. *(ADR 1573; runs of 16: provisional ADR, number from the integrator)*
+outside `w` or more than 2^27 floats trap. *(ADR 1573, ADR 1680)*
 
 ```ail rules=type.bytes.73
 fn main()
