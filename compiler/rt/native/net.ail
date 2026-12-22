@@ -1030,8 +1030,10 @@ fn net_fill(o int) int
     net_room(o)
     fd := load64(o + NET_FD)
     flags := load64(o + NET_FLAGS)
-    mut drained := flags.bit_and(NET_DRAINED) != 0
-    if drained
+    # Not once TLS is on: a flag from the clear text before `c.handshake` says nothing of records
+    # the handshake read ahead (tls_ahead.ail).
+    mut drained := flags.bit_and(NET_DRAINED) != 0 and load64(o + NET_TLS) == 0
+    if flags.bit_and(NET_DRAINED) != 0
         store64(o + NET_FLAGS, flags.bit_and(-1 - NET_DRAINED))
     while true
         len := load64(o + NET_LEN)
