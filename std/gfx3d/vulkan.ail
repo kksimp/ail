@@ -267,6 +267,12 @@ struct Shade
     set int
     ## One light matrix per instance drawn, 64 bytes each.
     matrices Block
+    ## The pipelines of a frame with lamps (std.gfx3d.21): one model matrix,
+    ## shine and gloss per instance, 80 bytes each, and the frame's block.
+    lit_pipeline int
+    lit_clear_pipeline int
+    models Block
+    lamps Block
     capacity int
 
 ## The device and what does not depend on the frame size.
@@ -621,11 +627,21 @@ enum Kind
     Clear
     Map
 
-fn make_pipeline(device int, layout int, render_pass int, kind Kind, shadows bool) int ! VulkanError
+fn make_pipeline(
+    device int,
+    layout int,
+    render_pass int,
+    kind Kind,
+    shadows bool,
+    lit bool = false,
+) int ! VulkanError
     clear := kind == Kind.Clear
     depth_only := kind == Kind.Map
-    vs_words := if shadows then spirv.shadow_vertex_words() else spirv.vertex_words()
-    fs_words := if shadows then spirv.shadow_fragment_words() else spirv.fragment_words()
+    mut vs_words := if shadows then spirv.shadow_vertex_words() else spirv.vertex_words()
+    mut fs_words := if shadows then spirv.shadow_fragment_words() else spirv.fragment_words()
+    if lit
+        vs_words = spirv.lit_vertex_words()
+        fs_words = spirv.lit_fragment_words()
     vs := shader(device, vs_words)?
     fs_module := shader(device, fs_words)?
     mut name := 0
@@ -1272,9 +1288,9 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     framebuffer := take(cell)
     # STORAGE_BUFFER 0x20 and TRANSFER_DST 2.
     texels := device_block(self.device, self.physical, size * size * 4, 0x22)?
-    # Two storage buffers (type 7): binding 0 for the vertex stage (1), binding
-    # 1 for the fragment stage (0x10).
-    bindings := rec(2 * 24)
+    # Four storage buffers (type 7): bindings 0 and 2 for the vertex stage (1),
+    # 1 and 3 for the fragment stage (0x10).
+    bindings := rec(4 * 24)
     u32_at(bindings, 4, 7)
     u32_at(bindings, 8, 1)
     u32_at(bindings, 12, 1)
@@ -1282,8 +1298,16 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(bindings, 28, 7)
     u32_at(bindings, 32, 1)
     u32_at(bindings, 36, 0x10)
+    u32_at(bindings, 48, 2)
+    u32_at(bindings, 52, 7)
+    u32_at(bindings, 56, 1)
+    u32_at(bindings, 60, 1)
+    u32_at(bindings, 72, 3)
+    u32_at(bindings, 76, 7)
+    u32_at(bindings, 80, 1)
+    u32_at(bindings, 84, 0x10)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 2)
+    u32_at(set_info, 20, 4)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -1294,7 +1318,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     set_layout := take(layout_cell)
     pool_size := rec(8)
     u32_at(pool_size, 0, 7)
-    u32_at(pool_size, 4, 2)
+    u32_at(pool_size, 4, 4)
     pool_info := info(33, 40)
     u32_at(pool_info, 20, 1)
     u32_at(pool_info, 24, 1)
@@ -1337,6 +1361,10 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     capacity := 256
     matrices := block(self.device, self.physical, capacity * 64, 0x20)?
     self.bind_storage(set, 0, matrices.buffer, capacity * 64)
+    models := block(self.device, self.physical, capacity * 80, 0x20)?
+    self.bind_storage(set, 2, models.buffer, capacity * 80)
+    lamps := block(self.device, self.physical, LAMP_BYTES, 0x20)?
+    self.bind_storage(set, 3, lamps.buffer, LAMP_BYTES)
     Shade(
         pass: pass,
         image: image,
@@ -1348,22 +1376,83 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
         layout: layout,
         set: set,
         matrices: matrices,
+        lit_pipeline: make_pipeline(
+            self.device,
+            layout,
+            self.render_pass,
+            Kind.Solid,
+            true,
+            lit: true,
+        )?,
+        lit_clear_pipeline: make_pipeline(
+            self.device,
+            layout,
+            self.render_pass,
+            Kind.Clear,
+            true,
+            lit: true,
+        )?,
+        models: models,
+        lamps: lamps,
         capacity: capacity,
     )
+
+## The frame block of lamps: the eye, the flags and 32 point lights.
+LAMP_BYTES := 1056
+
+## What shadows and lamps share, with room for `count` instances.
+fn Vulkan.shading(mut self, count int) Shade ! VulkanError
+    mut made := self.shade else self.make_shade()?
+    if count > made.capacity
+        unsafe
+            for old in [made.matrices, made.models]
+                vkDestroyBuffer(self.device, old.buffer, 0)
+                vkFreeMemory(self.device, old.memory, 0)
+        made.capacity = count * 2
+        made.matrices = block(self.device, self.physical, made.capacity * 64, 0x20)?
+        self.bind_storage(made.set, 0, made.matrices.buffer, made.capacity * 64)
+        made.models = block(self.device, self.physical, made.capacity * 80, 0x20)?
+        self.bind_storage(made.set, 2, made.models.buffer, made.capacity * 80)
+    self.shade = made
+    made
+
+## Writes the frame's block and each drawn item's model matrix and material.
+fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
+    order := scene.draw_order()
+    made := self.shading(order.len())?
+    at := made.lamps.map
+    eye := scene.camera.eye()
+    seen := eye else scene.camera.towards(gfx3d.v3(0.0, 0.0, 0.0))
+    for i, v in [seen.x, seen.y, seen.z].enumerate()
+        f32_at(at, i * 4, v)
+    f32_at(at, 12, if eye != none then 1.0 else 0.0)
+    count := scene.light.points.len().min(gfx3d.MAX_POINT_LIGHTS)
+    f32_at(at, 16, count.to_float())
+    f32_at(at, 20, if scene.light.shadows then 1.0 else 0.0)
+    for i in 0..count
+        lamp := scene.light.points[i]
+        o := at + 32 + i * 32
+        f32_at(o, 0, lamp.at.x)
+        f32_at(o, 4, lamp.at.y)
+        f32_at(o, 8, lamp.at.z)
+        f32_at(o, 12, lamp.reach)
+        f32_at(o, 16, (lamp.color / 65536 % 256).to_float() / 255.0 * lamp.strength)
+        f32_at(o, 20, (lamp.color / 256 % 256).to_float() / 255.0 * lamp.strength)
+        f32_at(o, 24, (lamp.color % 256).to_float() / 255.0 * lamp.strength)
+    for k in 0..order.len()
+        item := scene.items[order[k]]
+        o := made.models.map + k * 80
+        m := item.model()
+        for i in 0..16
+            f32_at(o, i * 4, m.m[i])
+        f32_at(o, 64, item.shine.max(0.0))
+        f32_at(o, 68, item.gloss)
 
 ## Records the pass that draws the shadow map of `scene` and its copy to where
 ## the fragment shader reads it, and writes each drawn item's light matrix.
 fn Vulkan.record_map(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) ! VulkanError
-    mut made := self.shade else self.make_shade()?
     order := scene.draw_order()
-    if order.len() > made.capacity
-        unsafe
-            vkDestroyBuffer(self.device, made.matrices.buffer, 0)
-            vkFreeMemory(self.device, made.matrices.memory, 0)
-        made.capacity = order.len() * 2
-        made.matrices = block(self.device, self.physical, made.capacity * 64, 0x20)?
-        self.bind_storage(made.set, 0, made.matrices.buffer, made.capacity * 64)
-    self.shade = made
+    made := self.shading(order.len())?
     lm := scene.light_matrix(meshes)
     size := gfx3d.SHADOW_SIZE
     clears := rec(16)
@@ -1462,15 +1551,16 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
     push := rec(128)
     constants := rec(16)
     mut blending := false
-    shade := if scene.light.shadows then self.shade else none
+    lamps := scene.needs_lamps()
+    shade := if scene.light.shadows or lamps then self.shade else none
     mut solid := self.pipeline
     mut glass := self.clear_pipeline
     mut layout := self.layout
     sets := rec(8)
     picture := rec(8)
     if made := shade
-        solid = made.pipeline
-        glass = made.clear_pipeline
+        solid = if lamps then made.lit_pipeline else made.pipeline
+        glass = if lamps then made.lit_clear_pipeline else made.clear_pipeline
         layout = made.layout
         i64_at(sets, 0, made.set)
     cb := self.command
@@ -1580,6 +1670,8 @@ pub fn Vulkan.draw(
     u32_at(barrier, 20, 0x2000)
     cb := self.command
     self.begin()?
+    if scene.needs_lamps()
+        self.set_lamps(scene)?
     if scene.light.shadows
         self.record_map(meshes, scene)?
     self.record(scene, target, false)
@@ -2035,6 +2127,8 @@ pub fn Vulkan.present(
     u32_at(blit, 72, win.ph)
     u32_at(blit, 76, 1)
     self.begin()?
+    if scene.needs_lamps()
+        self.set_lamps(scene)?
     if scene.light.shadows
         self.record_map(meshes, scene)?
     self.record(scene, target, true)

@@ -40,12 +40,14 @@ pub error struct MetalError "{self.why}"
 ## The vertex and fragment functions (std.gfx3d.4 and .14 in MSL). `U` is 76
 ## floats: view-projection, model and normal matrices, color, light (direction,
 ## ambient), (diffuse, glow, 1 with shadows, 1 when red and blue are exchanged)
-## and the light's matrix.
+## the light's matrix, (shine, gloss, number of point lights) and (the eye, 1)
+## or (the sight's direction, 0). Each point light is (at, reach) and (color).
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct U \{ float4x4 vp; float4x4 model; float4x4 nm; float4 color; float4 light; float4 more; float4x4 lm; };
-    struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; };
+    struct U \{ float4x4 vp; float4x4 model; float4x4 nm; float4 color; float4 light; float4 more; float4x4 lm; float4 material; float4 eye; };
+    struct Lamp \{ float4 at; float4 color; };
+    struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world; };
     vertex V mesh_v(uint vid [[vertex_id]],
                     device const packed_float3* p [[buffer(0)]],
                     device const packed_float3* n [[buffer(1)]],
@@ -58,6 +60,7 @@ SHADERS := """
         o.n = (u.nm * float4(float3(n[i]), 0.0)).xyz;
         o.s = (u.lm * (u.model * float4(float3(p[i]), 1.0))).xyz;
         o.uv = float2(uv[i]);
+        o.world = (u.model * float4(float3(p[i]), 1.0)).xyz;
         return o;
     }
     vertex float4 map_v(uint vid [[vertex_id]],
@@ -68,7 +71,8 @@ SHADERS := """
     }
     fragment float4 mesh_f(V in [[stage_in]], constant U& u [[buffer(0)]],
                            depth2d<float> map [[texture(0)]],
-                           texture2d<float> picture [[texture(1)]]) \{
+                           texture2d<float> picture [[texture(1)]],
+                           constant Lamp* lamps [[buffer(1)]]) \{
         constexpr sampler smooth(address::repeat, filter::linear, mip_filter::linear);
         float3 texel = picture.sample(smooth, in.uv).rgb;
         if (u.more.w > 0.5) texel = texel.bgr;
@@ -86,7 +90,36 @@ SHADERS := """
             lambert *= seen / 9.0;
         }
         float lit = u.light.w + lambert + u.more.y;
-        return float4(saturate(u.color.rgb * texel * lit), u.color.a);
+        float3 added = float3(0.0);
+        float3 mirrored = float3(0.0);
+        float shine = u.material.x;
+        if (u.material.z > 0.0 || shine > 0.0) \{
+            float3 sight = u.eye.w > 0.0 ? normalize(u.eye.xyz - in.world) : u.eye.xyz;
+            for (int k = 0; k < int(u.material.z); k++) \{
+                float3 to = lamps[k].at.xyz - in.world;
+                float far = length(to);
+                float reach = lamps[k].at.w;
+                if (far >= reach || far <= 0.0) continue;
+                float3 l = to / far;
+                float facing = dot(n, l);
+                if (facing <= 0.0) continue;
+                float fade = (1.0 - far / reach) * (1.0 - far / reach);
+                float3 c = lamps[k].color.rgb * fade;
+                added += c * facing;
+                if (shine > 0.0) \{
+                    float h = dot(n, normalize(l + sight));
+                    if (h > 0.0) mirrored += c * shine * pow(h, u.material.y);
+                }
+            }
+            if (shine > 0.0 && lambert > 0.0) \{
+                float h = dot(n, normalize(sight - u.light.xyz));
+                float facing = -dot(n, u.light.xyz);
+                if (h > 0.0 && facing > 0.0) mirrored += float3(shine * lambert / facing * pow(h, u.material.y));
+            }
+        }
+        float3 base = u.color.rgb * texel;
+        if (u.more.w > 0.5) \{ added = added.bgr; mirrored = mirrored.bgr; }
+        return float4(saturate(base * (lit + added) + mirrored), u.color.a);
     }
     vertex float4 back_v(uint vid [[vertex_id]]) \{
         float2 q = float2((vid << 1) & 2, vid & 2);
@@ -97,7 +130,7 @@ SHADERS := """
     }
     """
 
-UNIFORM_FLOATS := 76
+UNIFORM_FLOATS := 84
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -583,6 +616,30 @@ fn color4(rgb int, swap bool) List[float]
     b := (rgb % 256).to_float() / 255.0
     [if swap then b else r, g, if swap then r else b, 1.0]
 
+## The eye and 1, or for parallel sight its direction and 0.
+fn sight_of(camera gfx3d.Camera) List[float]
+    if eye := camera.eye()
+        return [eye.x, eye.y, eye.z, 1.0]
+    d := camera.towards(gfx3d.v3(0.0, 0.0, 0.0))
+    [d.x, d.y, d.z, 0.0]
+
+## The scene's point lights as `Lamp`s, at least one so the buffer is bound.
+fn lamp_values(points List[gfx3d.PointLight]) List[float]
+    mut out := List[float]()
+    for i in 0..points.len().min(gfx3d.MAX_POINT_LIGHTS)
+        lamp := points[i]
+        k := lamp.strength
+        out.extend([lamp.at.x, lamp.at.y, lamp.at.z, lamp.reach])
+        out.extend([
+            (lamp.color / 65536 % 256).to_float() / 255.0 * k,
+            (lamp.color / 256 % 256).to_float() / 255.0 * k,
+            (lamp.color % 256).to_float() / 255.0 * k,
+            0.0,
+        ])
+    if out.len() == 0
+        out = [0.0 for _ in 0..8]
+    out
+
 ## The `U` of `item`; `lm` is the light's matrix when there are shadows.
 fn uniforms(scene gfx3d.Scene, item gfx3d.Instance, lm gfx3d.Mat4, swap bool) List[float]
     mut block := List[float]()
@@ -600,6 +657,13 @@ fn uniforms(scene gfx3d.Scene, item gfx3d.Instance, lm gfx3d.Mat4, swap bool) Li
         if swap then 1.0 else 0.0,
     ])
     block.extend(lm.m)
+    block.extend([
+        item.shine.max(0.0),
+        item.gloss,
+        scene.light.points.len().min(gfx3d.MAX_POINT_LIGHTS).to_float(),
+        0.0,
+    ])
+    block.extend(sight_of(scene.camera))
     block
 
 ## Encodes the pass that draws the shadow map of `scene` into `command`.
@@ -728,6 +792,11 @@ fn Metal.run(
         msg1(enc, "setDepthStencilState:", self.depth)
         if shadows
             msg2(enc, "setFragmentTexture:atIndex:", self.map, 0)
+        values := lamp_values(scene.light.points)
+        lamp_block := mem.alloc(values.len() * 4, 0.to_u8())
+        put_floats(lamp_block, values)
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 1)
+        mem.free(lamp_block)
         mut blending := false
         for n in scene.draw_order()
             item := scene.items[n]
