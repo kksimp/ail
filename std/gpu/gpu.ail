@@ -166,14 +166,12 @@ fn addr_i32(p *i32) int
     unsafe
         addr_of(mem.cast(p, 0.to_u8()))
 
-## The pointer at address `a`.
+## The pointer at address `a` (unsafe.ptr.2: an offset wraps and is not checked until it is used). Reading it back from a
+## `mem.alloc`ed word costs microseconds, since a freed block's addresses stay reserved (unsafe.ptr.6), and a run of
+## jobs makes several pointers a job (kksimp/ail#2872).
 fn ptr_at(a int) *u8
     unsafe
-        cell := mem.alloc(1, 0)
-        cell.write(a)
-        p := mem.cast(cell, mem.null()).read()
-        mem.free(cell)
-        p
+        mem.null().offset(a)
 
 fn sel(name str) int
     unsafe
@@ -5229,6 +5227,8 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuLaunchKernel(
 CU_STAGE_BYTES := 16777216
 ## The largest part of a copy started at once: the device moves one part while the host fills the next.
 CU_STAGE_PART := 4194304
+## The largest copy left to the driver when the device is idle.
+CU_STAGE_MIN := 65536
 
 ## A device's staging state: three words, the address of `CU_STAGE_BYTES` of page-locked memory, the bytes of it that
 ## copies still in flight may read, and its size (0 not made yet, -1 none: the copies are then the driver's own).
@@ -5259,17 +5259,27 @@ fn cu_stage_done(pin int)
         unsafe
             vk_words(pin).offset(1).write(0)
 
+## Work the program did not wait for is on the device: the next small copy must not wait for it either.
+fn cu_stage_busy(pin int)
+    if pin != 0
+        unsafe
+            used := vk_words(pin).offset(1)
+            used.write(used.read().max(64))
+
 ## Copies `n` bytes at the host address `src` to the device address `dst`, 0 or the `CUresult` of the failure: into the
 ## staging memory, and from there by `cuMemcpyHtoDAsync` on the legacy stream, so the call returns once the bytes are
 ## staged, `src` may change, and kernels launched later see them (std.gpu.7). A `cuMemcpyHtoD` of pageable memory waits
 ## for the device first, which kept it idle between the runs of a program that uploads as it goes (kksimp/ail#2881).
-## When the staging memory is full it waits for the device. One task at a time copies on a device.
+## When the staging memory is full it waits for the device. A small copy with nothing in flight has nothing to wait for and
+## is left to the driver, which starts it sooner. One task at a time copies on a device.
 fn cu_put(pin int, dst int, src int, n int) int
     cap := cu_stage(pin)
     unsafe
         if cap <= 0
             return cuMemcpyHtoD_v2(dst, src, n).to_int()
         st := vk_words(pin)
+        if n <= CU_STAGE_MIN and st.offset(1).read() == 0
+            return cuMemcpyHtoD_v2(dst, src, n).to_int()
         mut done := 0
         while done < n
             if st.offset(1).read() >= cap
@@ -5574,16 +5584,21 @@ fn cu_event_ms(a int, b int) float
         xs.push_u32_le(bits)
         bytes.from_list(xs).f32_le(0)
 
-## Launches a translated kernel's job (std.gpu.61) of threadgroups of `width` on `stream`, its argument block at the device
-## address `blk`.
-fn cu_launch_msl(j Job, width int, blk int, stream int) i32
+## The two words `cu_launch_msl` passes a kernel's parameter in, one record for all the launches of a run: the parameter and
+## its address.
+fn cu_params() *int
     unsafe
-        arg := vk_rec(1)
-        arg.write(blk)
-        ptr := vk_rec(1)
-        ptr.write(addr_int(arg))
+        rec := vk_rec(2)
+        rec.offset(1).write(addr_int(rec))
+        rec
+
+## Launches a translated kernel's job (std.gpu.61) of threadgroups of `width` on `stream`, its argument block at the device
+## address `blk`, with the words `rec` of `cu_params`.
+fn cu_launch_msl(j Job, width int, blk int, stream int, rec *int) i32
+    unsafe
+        rec.write(blk)
         groups := (j.n + width - 1) / width
-        r := cuLaunchKernel(
+        cuLaunchKernel(
             j.p.func,
             groups.min(CU_ROW_GROUPS),
             (groups + CU_ROW_GROUPS - 1) / CU_ROW_GROUPS,
@@ -5593,12 +5608,9 @@ fn cu_launch_msl(j Job, width int, blk int, stream int) i32
             1,
             0,
             stream,
-            addr_int(ptr),
+            rec.offset(1).read() + 8,
             0,
         )
-        mem.free(arg)
-        mem.free(ptr)
-        r
 
 ## The shape of a run of translated kernels (std.gpu.58): the arena's address, then each job's kernel, threads and
 ## threadgroup width and its argument block's size. Two runs of one shape launch the same kernels with the same
@@ -5646,10 +5658,12 @@ fn Device.cu_replay(self, live List[Job], arena int, wait bool, t0 int) bool ! G
                 return false
             mut at := 0
             mut ok := true
+            rec := cu_params()
             for j in live
-                if cu_launch_msl(j, cu_width(j), arena + at, stream).to_int() != 0
+                if cu_launch_msl(j, cu_width(j), arena + at, stream, rec).to_int() != 0
                     ok = false
                 at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+            mem.free(rec)
             cell.write(0)
             ended := cuStreamEndCapture(stream, addr_int(cell)).to_int() == 0
             graph := cell.read()
@@ -5702,6 +5716,8 @@ fn Device.cu_replay(self, live List[Job], arena int, wait bool, t0 int) bool ! G
             if ordered
                 # the graph waited for the copies made before it
                 cu_stage_done(self.libs.cu_pin)
+        else
+            cu_stage_busy(self.libs.cu_pin)
     true
 
 ## Frees the graph of the last run's shape, if any (std.gpu.58).
@@ -5882,6 +5898,7 @@ fn Device.cu_run_with(self, jobs List[Job], wait bool) ! GpuError
         if timing > 0
             evs.push(cu_event())
         mut at := 0
+        rec := cu_params()
         for j in live
             if timing == 2 and evs.len() > 0
                 evs.push(cu_event())
@@ -5891,7 +5908,7 @@ fn Device.cu_run_with(self, jobs List[Job], wait bool) ! GpuError
                     return GpuError(why: "std.gpu.61: a kernel with barriers or SIMD-group operations runs {j.n} threads, not whole threadgroups of {width}")
                 if j.p.msl.bit_and(2) != 0 and width % 32 != 0
                     return GpuError(why: "std.gpu.61: a threadgroup of {width} threads is not whole SIMD groups")
-                r := cu_launch_msl(j, width, arena + at, 0)
+                r := cu_launch_msl(j, width, arena + at, 0, rec)
                 at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
                 cu_check(r, "cuLaunchKernel")?
                 continue
@@ -5924,10 +5941,12 @@ fn Device.cu_run_with(self, jobs List[Job], wait bool) ! GpuError
             mem.free(args)
             mem.free(ptrs)
             cu_check(r, "cuLaunchKernel")?
+        mem.free(rec)
         if timing > 0
             evs.push(cu_event())
         t1 := time.mono_ns()
         if not wait and timing == 0
+            cu_stage_busy(self.libs.cu_pin)
             return
         cu_check(cuCtxSynchronize(), "the kernels")?
         cu_stage_done(self.libs.cu_pin)

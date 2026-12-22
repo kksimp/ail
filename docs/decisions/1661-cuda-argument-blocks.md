@@ -31,7 +31,12 @@ runs whose shapes take turns (a layer runs as many jobs as experts were picked) 
    kernel after a release.
 4. Copies to a device buffer are staged in 16 MiB of page-locked memory and moved by `cuMemcpyHtoDAsync` on the legacy
    stream, which the jobs already follow; reads come back through the same memory. When it is full, the copy waits for
-   the device. One task at a time copies on a device.
+   the device. One task at a time copies on a device. A copy of at most 64 KiB with nothing in flight stays a plain
+   `cuMemcpyHtoD`: it has nothing to wait for, and starts sooner.
+5. The host's own part of a run makes no `mem.alloc` a job (kksimp/ail#2872). `ptr_at` read each pointer back from a word
+   it allocated and freed, and a freed block's addresses stay reserved (unsafe.ptr.6), so writing the argument blocks
+   made system calls for every word: 8 us a job of an MSL kernel and 25 us a SPIR-V one on Linux with a driver that does
+   nothing, against 0.3 us now. It is `mem.null().offset(a)`; every host of `std.gpu` uses it.
 
 `AIL_CUDA_BLOCK=0`, `AIL_CUDA_STAGE=0` and `AIL_GPU_REPLAY_SLOTS=1` switch the parts off for measuring;
 `tools/gpu/cuda/moebench.ail` has the issue's shape. `AIL_GPU_CU_TIMING=3` times replayed runs (the CPU's preparation, the launch, the device), and
@@ -39,6 +44,8 @@ runs whose shapes take turns (a layer runs as many jobs as experts were picked) 
 
 ## Rejected alternatives
 
+- **Reusing the argument blocks of a run with the same jobs (asked in kksimp/ail#2872):** it needs a comparison of every
+  buffer and constant, which costs about what writing them does.
 - **`cuGraphExecKernelNodeSetParams` on each node of a graph with by-value parameters:** one driver call a job before
   each launch, the cost the graph is there to remove.
 - **`cuMemHostRegister` on the program's own memory:** registering costs more than the copy for a few megabytes, and the
