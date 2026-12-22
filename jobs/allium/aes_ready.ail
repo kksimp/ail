@@ -1,0 +1,29 @@
+## Time of `aead_seal` on small packets (#2643): ns a call, best of 5, for three packet sizes.
+use std.crypto
+use std.time
+
+fn data(n int) bytes
+    mut xs := List[u8]()
+    for i in 0..n
+        xs.push(((i * 7 + 3) % 256).to_u8())
+    bytes.from_list(xs)
+
+fn best(key bytes, size int) int
+    nonce := data(12)
+    aad := data(21)
+    plain := data(size)
+    mut low := 0
+    for r in 0..5
+        t := time.mono_ns()
+        mut sum := 0
+        for _ in 0..200000
+            sum += crypto.aead_seal("TLS_AES_128_GCM_SHA256", key, nonce, plain, aad).len()
+        ns := (time.mono_ns() - t) / 200000
+        if sum > 0 and (r == 0 or ns < low)
+            low = ns
+    low
+
+fn main()
+    key := crypto.aead_key("TLS_AES_128_GCM_SHA256", data(16))
+    for size in [32, 128, 1200]
+        print("{size} bytes: {best(key, size)} ns")
