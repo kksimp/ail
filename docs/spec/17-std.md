@@ -1912,7 +1912,8 @@ its own children) can. The call then fails with `ProcError` of kind
 `out` and `err`. On Linux and macOS only the child itself is measured, not
 processes it starts. On Windows the child and every process it starts are
 measured together and ended together, at once, and a time limit or `kill` ends
-them all too: `exec` in a Windows `sh` starts a second process, so the child alone
+them all too: Git's `bin\sh.exe` is a launcher that starts the real `sh`, and `exec`
+in a Windows `sh` starts a second process, so the child alone
 is not the program that grows. A limit of 0 or less traps. Needs the `proc` and
 `io` capabilities. *(ADR 1640, ADR 1694)*
 

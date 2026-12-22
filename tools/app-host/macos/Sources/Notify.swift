@@ -8,6 +8,22 @@ import UserNotifications
 enum Notify {
     static var available: Bool { Bundle.main.bundleURL.pathExtension == "app" }
 
+    /// macOS shows no banner for the app in front unless its delegate says to; the center
+    /// keeps only a weak reference, so the delegate lives here.
+    final class InFront: NSObject, UNUserNotificationCenterDelegate {
+        func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+            completionHandler([.banner, .sound])
+        }
+    }
+    static let inFront = InFront()
+
+    /// Called once, when the host has launched.
+    static func begin() {
+        guard available else { return }
+        UNUserNotificationCenter.current().delegate = inFront
+    }
+
     static func ask() {
         guard available else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }

@@ -3,8 +3,8 @@
 Chapter key: `std`
 
 > **Status:** Experimental (ADR 1692). Metal on macOS, Vulkan on Linux and
-> Windows, and a CPU rasteriser everywhere. Windows and Linux copy each frame to
-> the window through the CPU for now.
+> Windows, and a CPU rasteriser everywhere. Windows copies each frame to the
+> window through the CPU for now, as does Linux without X11.
 
 **std.gfx3d.1** — `use std.gfx3d` imports the scene as plain values: `Vec3`
 (`v3(x, y, z)`; `plus`, `minus`, `times`, `dot`, `cross`, `length`, `unit`),
@@ -73,9 +73,46 @@ mapping of `std.gfx.8`, which lies under the canvas's ops. *(ADR 1692, ADR 0957)
 pipeline with a depth buffer and 4 samples a pixel, on the best device that can
 draw (a software Vulkan device counts). Its shaders are SPIR-V built by
 `std.gfx3d.spirv`, the same functions as the Metal ones, and it agrees with the
-CPU inside a face within 2 in 255. A frame is copied back to the program; the
-window path without that copy is macOS only so far, and Windows and Linux are the
-next change. *(ADR 1692)*
+CPU inside a face within 2 in 255. `render` and `render_to` copy the frame back to the
+program. A `Viewport` on an X11 display does not: the host makes a child window
+inside the canvas (`{"v":1,"t":"gpuwin",...}`, the fields of a `surface` line),
+the program presents a swapchain into it and blends over each frame the canvas's
+ops, which the host draws into that mapping; `{"t":"gpupresented"}` asks for the
+next `vsync`. Where the host cannot make the window (Wayland) the view copies
+its frames and says so on stderr. Windows copies them too unless
+`AIL_3D_PRESENT=direct` asks for the window: that route has not run on a Windows
+GPU yet. *(ADR 1692)*
+
+**std.gfx3d.11** — `Instance.alpha` (1 by default) below 1 lets what lies behind
+show through: the color counts `alpha` and what is behind `1 - alpha`; 0 draws
+nothing and cannot be picked. See-through instances are drawn after the opaque
+ones, the farthest `at` first (`scene.draw_order()`), are hidden by nearer
+opaque surfaces and hide nothing. Of a see-through mesh only the front faces
+show: those whose corners run anticlockwise on screen, as `box` and `extrude`
+build them. Two see-through instances that pass through each other are not
+sorted within. *(ADR 1692)*
+
+**std.gfx3d.12** — `camera.project(p, w, h)` is where the point `p` appears in a
+`w` by `h` view, x and y in pixels from the top left and z its depth, or `none`
+behind the near plane. `camera.on_plane(x, y, w, h, height)` is the point at
+height `height` seen at pixel position `x`, `y`, or `none` when there is none in
+front of the camera. `camera.depth_of(p)` grows with the distance of `p` in
+front of the camera. *(ADR 1692)*
+
+**std.gfx3d.13** — `arc(a, b, height, steps)` is the `steps + 1` points of an
+arc from `a` to `b` that rises `height` above the straight line in its middle.
+`tube(points, radius)` is a mesh of a solid line through the points, square in
+cross-section and `2 * radius` thick, with closed ends and mitred bends:
+borders, routes and arcs, drawn, lit, picked and made see-through like any
+mesh. Repeated points are skipped; fewer than two give an empty mesh.
+*(ADR 1692)*
+
+**std.gfx3d.14** — With `Light.shadows` (off by default) a point that something
+opaque hides from the light gets `ambient + glow` alone. The renderers draw a
+shadow map of `SHADOW_SIZE` (2048) texels a side that
+`scene.light_matrix(meshes)` fits to every drawn item, so shadows are sharpest
+in a small scene, and average 9 texels for soft edges. See-through instances
+receive shadows and cast none. *(ADR 1692)*
 
 ## Examples
 
@@ -92,6 +129,40 @@ fn main() ! render.RenderError
     img := r.render(scene, 64, 64)?
     print(img.width)
     print(r.pick(scene, 32.0, 32.0, 64, 64) else -1)
+```
+
+```ail rules=std.gfx3d.11,std.gfx3d.12
+use std.gfx3d
+
+fn main()
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 8.0, 6.0), origin, 50.0, 1.6)
+    ring := gfx3d.Instance(mesh: 0, at: origin, color: 0xffcc00, alpha: 0.4)
+    scene := gfx3d.scene(cam, [ring], 0)
+    print(scene.draw_order().len())
+    if label := cam.project(gfx3d.v3(1.0, 0.2, 0.0), 640, 400)
+        if spot := cam.on_plane(label.x, label.y, 640, 400, 0.2)
+            print((spot.x * 100.0).round())
+```
+
+```ail rules=std.gfx3d.13
+use std.gfx3d
+
+fn main()
+    from := gfx3d.v3(-2.0, 0.0, 0.0)
+    attack := gfx3d.tube(gfx3d.arc(from, gfx3d.v3(2.0, 0.0, 1.0), 1.5, 24), 0.05)
+    print(attack.triangle_count())
+```
+
+```ail rules=std.gfx3d.14
+use std.gfx3d
+
+fn main()
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 8.0, 6.0), origin, 50.0, 1.6)
+    mut scene := gfx3d.scene(cam, [gfx3d.Instance(mesh: 0, at: origin, color: 0x808080)], 0)
+    scene.light.shadows = true
+    print(scene.light_matrix([gfx3d.box(4.0, 1.0, 4.0)]).m.len())
 ```
 
 ```ail rules=std.gfx3d.5

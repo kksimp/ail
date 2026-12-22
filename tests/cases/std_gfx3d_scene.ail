@@ -1,6 +1,7 @@
 ## std.gfx3d with the CPU rasteriser (std.gfx3d.1-7): a lit box, a nearer box
 ## that hides part of it (depth), a second camera that sees a side face (lit by
-## the ambient light only), picking, and an extruded concave outline.
+## the ambient light only), picking, an extruded concave outline, a see-through
+## box and the way between screen and world.
 use std.app
 use std.gfx.host
 use std.gfx3d
@@ -55,8 +56,80 @@ fn main() ! render.RenderError
     print(ell.vertex_count())
     print(ell.triangle_count())
     api()
+    glass(mut r, cube, small, light, front)?
+    wires()
+    shade(mut r)?
 
-## The rest of the public names.
+## The floor under a floating box is lit by the ambient light alone when the
+## light casts shadows (std.gfx3d.14).
+fn shade(mut r render.Renderer) ! render.RenderError
+    floor := r.add_mesh(gfx3d.box(8.0, 0.2, 8.0))
+    block := r.add_mesh(gfx3d.box(1.0, 0.5, 1.0))
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x808080),
+        gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 2.0, 0.0), color: 0xff0000),
+    ]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 3.0, 8.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    for shadows in [false, true]
+        light := gfx3d.Light(
+            dir: gfx3d.v3(0.0, -1.0, 0.0),
+            ambient: 0.25,
+            diffuse: 0.75,
+            shadows: shadows,
+        )
+        scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0)
+        img := r.render(scene, 64, 64)?
+        for x in [0.0, 2.5]
+            if p := cam.project(gfx3d.v3(x, 0.0, 0.0), 64, 64)
+                print(at_pixel(img, p.x.to_int(), p.y.to_int()))
+    meshes := [gfx3d.box(2.0, 2.0, 2.0)]
+    one := gfx3d.scene(cam, [gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)], 0)
+    m := one.light_matrix(meshes).m
+    print(m.len() == 16 and m[15] == 1.0 and gfx3d.SHADOW_SIZE == 2048)
+
+## Lines and arcs (std.gfx3d.13).
+fn wires()
+    a := gfx3d.v3(-1.0, 0.0, 0.0)
+    b := gfx3d.v3(1.0, 0.0, 0.0)
+    over := gfx3d.arc(a, b, 0.5, 4)
+    print("{over.len()} {over[2].y}")
+    print(gfx3d.tube([a, b], 0.1).triangle_count())
+    print(gfx3d.tube(over, 0.05).triangle_count())
+    print(gfx3d.tube([a, a], 0.1).vertex_count())
+
+## A half see-through box in front of a red one (std.gfx3d.11), and projection
+## and its inverse (std.gfx3d.12).
+fn glass(
+    mut r render.Renderer,
+    cube int,
+    small int,
+    light gfx3d.Light,
+    front gfx3d.Camera,
+) ! render.RenderError
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    items := [
+        gfx3d.Instance(mesh: small, at: gfx3d.v3(0.0, 0.0, 2.0), color: 0x00ff00, alpha: 0.5),
+        gfx3d.Instance(mesh: cube, at: origin, color: 0xff0000),
+        gfx3d.Instance(mesh: cube, at: origin, color: 0x0000ff, alpha: 0.0),
+    ]
+    scene := gfx3d.Scene(camera: front, items: items, light: light, background: 0x102030)
+    order := scene.draw_order()
+    print("{order[0]} {order[1]} {order.len()}")
+    img := r.render(scene, 64, 64)?
+    print(at_pixel(img, 32, 32))
+    print(at_pixel(img, 22, 32))
+    print(r.pick(scene, 32.5, 32.5, 64, 64) else -1)
+    print(front.depth_of(origin) == 5.0)
+    if p := front.project(gfx3d.v3(1.0, 0.0, 0.0), 64, 64)
+        print("{(p.x * 10.0).round()} {(p.y * 10.0).round()}")
+    print(if _ := front.project(gfx3d.v3(0.0, 0.0, 6.0), 64, 64) then "seen" else "behind")
+    above := gfx3d.camera(gfx3d.v3(0.0, 8.0, 6.0), origin, 50.0, 1.6)
+    spot := gfx3d.v3(1.5, 0.25, -2.0)
+    if p := above.project(spot, 640, 400)
+        if back := above.on_plane(p.x, p.y, 640, 400, 0.25)
+            print(back.minus(spot).length() < 1.0e-6)
+    print(if _ := front.on_plane(32.0, 1.0, 64, 64, -100.0) then "hit" else "sky")
+
 fn api()
     a := gfx3d.v3(1.0, 2.0, 3.0)
     b := a.plus(a).minus(a).times(2.0)

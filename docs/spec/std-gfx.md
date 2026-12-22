@@ -4,12 +4,14 @@ Chapter key: `std`
 
 > **Status:** Drafted. The headless half (ADR 0956) and the CPU-drawn window
 > loop on the macOS host (ADR 0957) are implemented; the GPU parts are planned
-> (ADR 0958) and have no rule IDs until they ship. Design: [gpu-frame-loop.md](../design/gpu-frame-loop.md).
+> (ADR 0958) and have no rule IDs until they ship. The 2-D
+> game drawing of std.gfx.12-16 is CPU-drawn (ADR 1689). Design: [gpu-frame-loop.md](../design/gpu-frame-loop.md).
 
 **std.gfx.1** — `use std.gfx` imports `trait Game`, `Input`, `Frame`, `Cmd`,
 `Stats` and the functions below. `trait Game` has `update(mut self, input
 Input, dt float)` and `draw(self, mut f Frame)`. `Frame` is an ordered list
-of draw commands (`Cmd`: `Clear`, `Rect`, `Line`, `Text`), built with
+of draw commands (`Cmd`: `Clear`, `Rect`, `Line`, `Text`, and those of
+`std.gfx.12`-`std.gfx.14`), built with
 `new_frame`, `clear`, `rect`, `line` and `text`. *(ADR 0956)*
 
 **std.gfx.2** — `Input` is a value: `down` (every key held), `pressed` and
@@ -32,7 +34,8 @@ for each step of events with no window, `dt` seconds apart, and returns
 `frame WxH cmds=N`, and `cmd_text(c)` is one command's line. It has no
 effects. *(ADR 0956)*
 
-**std.gfx.5** — `stats(f)` gives `cmds`, `fills` (`Clear` and `Rect`),
+**std.gfx.5** — `stats(f)` gives `cmds`, `fills` (`Clear`, `Rect`, `Polygon`,
+`Circle` and `Sprite`),
 `lines` and `texts` of a frame. *(ADR 0956)*
 
 **std.gfx.6** — `use std.gfx.host` adds `run(mut g T, title str, w int, h int)
@@ -44,7 +47,7 @@ of `app.run`. A host that can't map the surface, or a missing host, fails with
 `GfxError`. *(ADR 0957)*
 
 **std.gfx.7** — The frame is drawn by the CPU into the back one of two RGBA8
-buffers (`Clear`, `Rect` and `Line` in pixels; `Text` is drawn by the host over the surface, from the line `{"v":1,"t":"text","id":"gfx","items":[{"x","y","s","size","color"}]}` that `run` sends when the frame's text changes, so `pixels` shows none; anything
+buffers (`Clear`, `Rect` and `Line` in pixels; `Text` is drawn as std.gfx.13 says; only when no font is set and no system font is found does `run` send the line `{"v":1,"t":"text","id":"gfx","items":[{"x","y","s","size","color"}]}` when the frame's text changes, and the host draws it over the surface, where `pixels` shows none; anything
 off the surface is dropped). The host shows a buffer as the whole canvas,
 scaled. *(ADR 0957)*
 
@@ -91,7 +94,66 @@ frame, connected pads numbered from 0 in slot order); a host that can't sends no
 `pad` event, so `Input.pads` stays empty and every pad reads as `no_pad()`: a game
 must not need a gamepad. *(ADR 0985)*
 
+**std.gfx.12** — `polygon(f, points, color)` fills the polygon through `points`
+(`x0, y0, x1, y1, ...`) by non-zero winding; fewer than 3 points draw nothing.
+`circle(f, x, y, r, color)` fills a disc. `sprite(f, img, x, y, w, h)` draws a
+`std.image.Image` scaled into the rectangle, taking the nearest source pixel
+and blending by its alpha; the pixels are not copied into the frame. `Rect`
+and `Sprite` cover the pixels whose centre is inside. `Polygon`, `Circle` and
+`Line` edges are smoothed: a pixel on an edge is blended by the part of it
+covered (another drawing path may differ slightly in those pixels). A line is
+one pixel wide between its ends' pixel centres. Two shapes that share an edge
+can let a little of what is under them show along it; a `line` on the border
+hides it. *(ADR 1689)*
+
+**std.gfx.13** — `alpha(f, a)` sets the opacity, 0.0 to 1.0, of the shapes and
+lines after it (source over; `Clear` ignores it). `clip(f, x, y, w, h)` limits
+the commands after it, `Clear` included, to the rectangle until `unclip(f)` or
+another `clip`; clips do not nest. `Text` is drawn where it stands in the
+list, so later shapes cover it, with its top left at (`x`, `y`); alpha and the
+clip apply to it. `use_font(f, face)` sets the `std.font` font of the text
+after it; without one the system's monospace font is used, read from a fixed list of
+system files that a program's `fs` scopes do not cover. *(ADR 1689)*
+
+**std.gfx.14** — `camera(f, c)` draws the commands after it through `Camera(x,
+y, scale)`: the world point (`x`, `y`) is at the frame's top left and one unit
+is `scale` pixels (`scale > 0`). It moves and scales shapes, sprites, clips,
+line ends and text, not a line's one-pixel width; `Clear` is not affected.
+`to_screen(c, x, y)` and `to_world(c, x, y)` convert a point either way.
+*(ADR 1689)*
+
+**std.gfx.15** — `inside(points, x, y) bool` says whether the point is inside
+the polygon by the rule `polygon` fills it with, in the coordinates of
+`points`. *(ADR 1689)*
+
+**std.gfx.16** — `std.gfx.host.draw_ns(f, times) int ! GfxError` draws `f`
+`times` times into a surface with no window and returns the mean nanoseconds of
+one draw. *(ADR 1689)*
+
 ## Examples
+
+```ail rules=std.gfx.12,std.gfx.13,std.gfx.14,std.gfx.15,std.gfx.16
+use std.gfx
+use std.gfx.host
+
+fn main()
+    cam := gfx.Camera(x: 0.0, y: 0.0, scale: 2.0)
+    state := [1.0, 1.0, 9.0, 1.0, 5.0, 8.0]
+    mut f := gfx.new_frame(32, 24)
+    gfx.clip(mut f, 0.0, 0.0, 24.0, 24.0)
+    gfx.camera(mut f, cam)
+    gfx.polygon(mut f, state, 0x307050)
+    gfx.alpha(mut f, 0.5)
+    gfx.circle(mut f, 5.0, 4.0, 2.0, 0xffffff)
+    gfx.unclip(mut f)
+    print(gfx.stats(f).fills)
+    x, y := gfx.to_world(cam, 10.0, 8.0)
+    print(gfx.inside(state, x, y))
+    ns := host.draw_ns(f, 1) else err
+        print(err.why)
+        return
+    print(ns >= 0)
+```
 
 ```ail rules=std.gfx.11
 use std.gfx
