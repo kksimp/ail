@@ -360,10 +360,11 @@ fn main()
 `time.sleep_ms` on a pool worker gives the worker back for the sleep, so many sleeping tasks need no thread each. While its worker holds such a task, or other tasks are
 queued for the pool, a task that waits on that worker (a channel, `wait`, a mutex, a parallel loop) gives the worker
 back too, until what it waits for changes. A worker resumes the tasks waiting on it in the order they began to wait,
-and a busy worker looks for them at least every 50 microseconds. A task sleeping with a mutex held (in `with` or after `lock`) keeps its worker, as does every task
+and a busy worker looks for them at least every 50 microseconds. A task queued for the pool gets its turn
+although tasks that wait on the worker keep being resumed. A task sleeping with a mutex held (in `with` or after `lock`) keeps its worker, as does every task
 in a deterministic run (conc.sched.3) and on Windows unless `AIL_PARK=1` is in the environment. With `AIL_PARK=0` every task keeps its worker. A task that gave its worker back goes on later on the same
 worker, never on another; it waits at least as long as it asked, as before. A program cannot tell the difference
-except by time and threads used. *(ADR 1516, amendment 2026-12-09)*
+except by time and threads used. *(ADR 1516, amendments 2026-12-09 and 2026-12-21)*
 
 ```ail rules=conc.task.12
 use std.time
@@ -635,9 +636,12 @@ one of the channels has a value waiting and returns its index in `chans`;
 when several do, the lowest index. It takes no value: `chans[i].recv()` then
 returns the value at once. It returns `none` when every channel is closed
 and empty, and in a cancelled task (`conc.cancel.2`). The channels may be
-a child's `out`, `err` (`std.proc.5`) and ordinary channels of one element
-type. Other tasks run while it waits; when none can, it is a deadlock
-(`conc.task.7`) unless a child's stream could still wake it. *(ADR 0427)*
+a child's `out`, `err` (`std.proc.5`), a signal channel (`std.os.1`) and
+ordinary channels of one element type. A signal channel never closes by
+itself, so beside other channels it doesn't count: `none` comes once every
+other channel is closed and empty and no signal waits. Other tasks run while it waits; when none can, it is a deadlock
+(`conc.task.7`) unless a child's stream or a signal could still wake it.
+*(ADR 0427, ADR 1667)*
 
 ```ail norun rules=conc.select.1
 # norun: the order of the two streams depends on how the child's writes race, so
@@ -753,7 +757,8 @@ fn main()
 `select`'s receive arms is closed and empty, so a loop around a `select` can
 end. Until then a closed, empty channel's arm never runs and the other arms
 go on. A `select` with a receive arm MUST have exactly one `closed` arm, and
-one without a receive arm MUST NOT have one. *(ADR 1102)*
+one without a receive arm MUST NOT have one. An open signal channel beside
+other receive arms doesn't count, as in `conc.select.1`. *(ADR 1102, ADR 1667)*
 
 ```ail error=conc.select.5
 fn main()
