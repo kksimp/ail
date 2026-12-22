@@ -114,6 +114,7 @@ diagnostics, and AI interfaces. Entries are alphabetical.
 | **Error message** | A string written after an error struct's name or an error variant (`BadName(text str) "bad name {text}"`); it is the type's display text and defines its `impl ToStr` (ADR 0278, `err.msg.1`). |
 | **Error return trace** | The list of source locations an error passed through via `?`, recorded automatically and shown in error reports (ADR 0050). |
 | **Error set** | The closed union of error types a function can fail with. Inferred from the body for non-public functions (`!T`), explicit at package APIs (`T ! E`). See ADR 0046. |
+| **Menu bar (std.app)** | The native menus an app gives with `App.menu_bar`: the screen's bar on macOS, a bar at the window's top on Linux and Windows; a choice is a `popup` event with the id `menubar` (`std.app.50`, [ADR 1665](decisions/1665-std-app-menu-bar-and-file-drop.md)). |
 | **Member pattern** | A pattern naming one type of an error union (`IoError =>`) in a `match` on the name `else err` bound; in its arm the name has that type. See ADR 1078. |
 | **Error type** | A struct or enum declared with `error` (`error enum ParseError`). Only error types can be errors (ADR 0120). |
 | **Escape analysis** | Compiler analysis that determines whether a value can outlive or leave its creating scope. A value that does not escape can be stack-allocated. |
