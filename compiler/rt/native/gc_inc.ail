@@ -304,6 +304,11 @@ fn gc_inc_drain(budget int) int
         if e.bit_and(1) != 0
             from = e - 1
             bs = gc_find(from)
+            # A block not handed out yet, queued by a marking thread
+            # (`gc_inc_find`), needs no scan.
+            if bs == 0
+                store64(c + 16, top)
+                continue
         to := bs + 8 + load64(bs).shr(16) / 8 * 8
         mut upto := to
         lim := gc_inc_chunk(budget - done)
@@ -584,7 +589,12 @@ fn gc_inc_work(c int, budget int) int
         mut bs := e
         if e.bit_and(1) != 0
             from = e - 1
-            bs = gc_find(from)
+            # Others allocate meanwhile, so `gc_find` could miss the block. One
+            # not handed out yet needs no scan: it is born marked.
+            bs = gc_inc_find(from)
+            if bs == 0
+                store64(c + 16, top)
+                continue
         to := bs + 8 + load64(bs).shr(16) / 8 * 8
         mut upto := to
         # Most objects are smaller than any chunk.

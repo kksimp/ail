@@ -289,6 +289,11 @@ collector would collect, and pays the mark while it runs.
    the block's own page, and rejects a header whose size does not fit the
    block. `gc_inc_mark_cas` does its common cases inline: a page of one small
    class or of leaf blocks.
+   Amended 2026-12-22: the rest of a large object (point 5) is looked up with
+   `gc_inc_find` too. It used `gc_find`, so a thread that went on with an object
+   while another moved its class to a new page could find no block and read
+   address 0 (`task_park_net` crashed in about 1 of 6,000 runs on 8 threads). An
+   entry with no block is dropped: a block not handed out yet is born marked.
 7. **Goal:** the heap goal is four fifths of the default's, for the garbage
    made during a mark. Words used: 297-299 and 444-447.
 8. **The sweep's pace:** while pages are owed, an allocation sweeps one batch
