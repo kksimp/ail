@@ -447,6 +447,8 @@ def machine():
     m["load"] = os.getloadavg()[0]
     m["cores"] = os.cpu_count() or 4
     m["discord"] = any("Discord.app/Contents/MacOS/Discord" in p[3] for p in m["procs"].values())
+    if fake:  # tests need real pids, but this machine's own work must not decide what they see
+        m["procs"] = {pid: (p[0], 0.0, p[2], "") for pid, p in m["procs"].items()}
     for pid, p in fake.pop("procs", {}).items():
         m["procs"][int(pid)] = tuple(p)
     m.update(fake)
@@ -461,9 +463,11 @@ def unbooked(s, m):
     """A busy process like Kaleb's own model runs that no booking started: 'pid 123 (name)' or ''."""
     ours = {int(pid) for b in s["running"] for pid in b["pids"]}
     for pid, (_, cpu, _, command) in m["procs"].items():
-        # a macshare command that only names a project (`--project ail-llm`) is not a model run
-        if (cpu < s["policy"]["yield_cpu_pct"] or "macshare.py" in command
-                or not re.search(s["policy"]["yield_to"], command, re.I)):
+        # The program and its first words, without their folders: a build in a folder named Ail-LLM is not a model run,
+        # and neither is a macshare command that names a project.
+        words = " ".join(os.path.basename(w) for w in command.split()[:4])
+        if (cpu < s["policy"]["yield_cpu_pct"] or "macshare.py" in words
+                or not re.search(s["policy"]["yield_to"], words, re.I)):
             continue
         up, seen = pid, set()
         while up in m["procs"] and up not in ours and up not in seen:
