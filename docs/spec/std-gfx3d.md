@@ -79,7 +79,9 @@ inside the canvas (`{"v":1,"t":"gpuwin",...}`, the fields of a `surface` line),
 the program presents a swapchain into it and blends over each frame the canvas's
 ops, which the host draws into that mapping; `{"t":"gpupresented"}` asks for the
 next `vsync`. Where the host cannot make the window (Wayland) the view copies
-its frames and says so on stderr. Windows still copies them. *(ADR 1692)*
+its frames and says so on stderr. Windows copies them too unless
+`AIL_3D_PRESENT=direct` asks for the window: that route has not run on a Windows
+GPU yet. *(ADR 1692)*
 
 ## Examples
 

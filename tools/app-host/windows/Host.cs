@@ -882,6 +882,8 @@ class CanvasView : Control
     public string CanvasId = "";
     public List<Op> Ops = new List<Op>();
     Size reported = Size.Empty;
+    /// std.gfx3d.9: the child window the program's GPU presents to, when this canvas has one.
+    public GpuWindow Gpu;
 
     /// Every live canvas, for the caption strip (kksimp/ail#2304).
     public static readonly List<CanvasView> All = new List<CanvasView>();
@@ -1003,17 +1005,27 @@ class CanvasView : Control
         finally { originX = 0; originY = 0; }
     }
 
-    void PaintOps(Graphics g, bool own)
+    /// The ops alone, on clear pixels and one pixel to a point: what lies over a GPU window.
+    public void PaintOverlay(Graphics g)
     {
-        if (originX == 0 && originY == 0) g.Clear(BackColor);
+        originX = 0; originY = 0;
+        PaintOps(g, false, true);
+    }
+
+    void PaintOps(Graphics g, bool own, bool overlay = false)
+    {
+        if (overlay) g.Clear(Color.Transparent);
+        else if (originX == 0 && originY == 0) g.Clear(BackColor);
         else using (var bg = new SolidBrush(BackColor)) { g.ResetTransform(); g.FillRectangle(bg, originX, originY, ClientSize.Width, ClientSize.Height); }
-        double s = Dpi.Scale;
+        double s = overlay ? 1.0 : Dpi.Scale;
         // Rectangles stay pixel-exact, slanted lines are anti-aliased; text per TextMode (std.app.34).
         TextMode.Apply(g);
+        // ClearType needs the colour under the text, which an overlay does not have.
+        if (overlay) g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         g.SmoothingMode = SmoothingMode.None;
         g.PixelOffsetMode = PixelOffsetMode.Half;
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-        Surfaces.Draw(CanvasId, g, ClientSize); // std.gfx.8: the shared frame under the ops
+        if (!overlay) Surfaces.Draw(CanvasId, g, ClientSize); // std.gfx.8: the shared frame under the ops
         Home(g);
         g.ScaleTransform((float)s, (float)s);
         var saved = new Stack<GraphicsState>();
@@ -1440,6 +1452,97 @@ class Mapped
     public int W, H, Stride, Count, Current;
     public Stopwatch Since = Stopwatch.StartNew();
     public List<object> Texts = new List<object>();
+}
+
+/// std.gfx3d.9 (ADR 1692): a child window of a canvas that the program draws with its own swapchain,
+/// so no pixel passes through this process. The canvas's ops would be hidden under it, so the host draws
+/// them into a mapping the program blends over each frame: premultiplied BGRA, two buffers, and a number
+/// that grows each time they change. The child is disabled, so the mouse reaches the canvas.
+class GpuWindow : Control
+{
+    IntPtr pixels;
+    int w, h, stride, buf;
+    uint gen;
+    public bool Stale;
+    readonly System.Diagnostics.Stopwatch since = System.Diagnostics.Stopwatch.StartNew();
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    static extern IntPtr OpenFileMappingA(uint access, bool inherit, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr MapViewOfFile(IntPtr map, uint access, uint hi, uint lo, UIntPtr bytes);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern void RtlMoveMemory(IntPtr to, IntPtr from, UIntPtr bytes);
+    [DllImport("dwmapi.dll")] static extern int DwmFlush();
+
+    GpuWindow()
+    {
+        SetStyle(ControlStyles.Opaque | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint, true);
+        Enabled = false;
+        Dock = DockStyle.Fill;
+    }
+
+    // The swapchain owns these pixels.
+    protected override void OnPaint(PaintEventArgs e) { }
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+
+    static void Reply(string id, double dt, string text) { Outbox.Send("vsync", "id", id, "dx", dt, "text", text); }
+
+    /// `{"t":"gpuwin",...}` with the fields of a `surface` line: the mapping is the overlay's.
+    /// Runs on the form's thread; `v` is null when there is no such canvas.
+    public static void Attach(CanvasView v, object obj)
+    {
+        string id = Json.Text(Json.Get(obj, "id")), name = Json.Text(Json.Get(obj, "name"));
+        int w = (int)Json.Num(Json.Get(obj, "w")), h = (int)Json.Num(Json.Get(obj, "h"));
+        int stride = (int)Json.Num(Json.Get(obj, "stride")), offset = (int)Json.Num(Json.Get(obj, "offset"));
+        IntPtr view = IntPtr.Zero;
+        if (v != null && name.Length > 0 && w > 0 && h > 0 && stride >= w * 4 && offset >= 0 && (int)Json.Num(Json.Get(obj, "count")) == 2)
+        {
+            IntPtr map = OpenFileMappingA(6 /* FILE_MAP_READ | FILE_MAP_WRITE */, false, name);
+            if (map != IntPtr.Zero)
+            {
+                view = MapViewOfFile(map, 6, 0, 0, (UIntPtr)(ulong)((long)stride * h * 2 + offset));
+                CloseHandle(map);
+            }
+        }
+        if (view == IntPtr.Zero) { Reply(id, 0, "nowindow"); return; }
+        var g = new GpuWindow { pixels = (IntPtr)(view.ToInt64() + offset), w = w, h = h, stride = stride };
+        v.Gpu = g;
+        v.Controls.Add(g);
+        IntPtr hwnd = g.Handle; // makes the window
+        g.Overlay(v);
+        Reply(id, 0, "win32 " + hwnd.ToInt64().ToString(CultureInfo.InvariantCulture) + " " + g.buf + " -");
+    }
+
+    void Overlay(CanvasView v)
+    {
+        using (var img = new Bitmap(w, h, PixelFormat.Format32bppPArgb))
+        {
+            using (var gr = Graphics.FromImage(img)) v.PaintOverlay(gr);
+            BitmapData d = img.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+            buf = 1 - buf;
+            long to = pixels.ToInt64() + (long)buf * stride * h;
+            for (int y = 0; y < h; y++)
+                RtlMoveMemory((IntPtr)(to + (long)y * stride), (IntPtr)(d.Scan0.ToInt64() + (long)y * d.Stride), (UIntPtr)(uint)(w * 4));
+            img.UnlockBits(d);
+        }
+        gen++;
+        Stale = false;
+    }
+
+    /// `{"t":"gpupresented"}`: bring the overlay up to date, wait for the compositor and ask for the next frame.
+    public static void Presented(CanvasView v, string id)
+    {
+        if (v == null || v.Gpu == null) return;
+        GpuWindow g = v.Gpu;
+        if (g.Stale) g.Overlay(v);
+        long t0 = g.since.ElapsedMilliseconds;
+        try { if (DwmFlush() != 0) Thread.Sleep(Math.Max(0, 16 - (int)(g.since.ElapsedMilliseconds - t0))); }
+        catch (Exception) { Thread.Sleep(Math.Max(0, 16 - (int)(g.since.ElapsedMilliseconds - t0))); }
+        Pads.Poll();
+        double dt = g.since.Elapsed.TotalSeconds;
+        g.since.Reset(); g.since.Start();
+        Reply(id, dt, "w " + g.gen.ToString(CultureInfo.InvariantCulture) + " " + g.buf);
+    }
 }
 
 static class Surfaces
@@ -2236,6 +2339,7 @@ class HostForm : Form
             case "Canvas":
                 var cv = (CanvasView)leaves[idx++];
                 cv.Ops = n.Ops;
+                if (cv.Gpu != null) cv.Gpu.Stale = true;
                 cv.Invalidate();
                 cv.RecheckPointer();
                 cv.PlaceIme();
@@ -2467,6 +2571,20 @@ static class Program
                     int sw = (int)Json.Num(Json.Get(obj, "w")), sh = (int)Json.Num(Json.Get(obj, "h"));
                     if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { form.FitSurface(sid, sw, sh); });
                     else Console.Error.WriteLine("AIL App Host: cannot map the surface");
+                    continue;
+                }
+                if (kind == "gpuwin")
+                {
+                    object win = obj;
+                    string gid = Json.Text(Json.Get(obj, "id"));
+                    int gw = (int)Json.Num(Json.Get(obj, "w")), gh = (int)Json.Num(Json.Get(obj, "h"));
+                    form.BeginInvoke((Action)delegate { form.FitSurface(gid, gw, gh); GpuWindow.Attach(form.CanvasFor(gid), win); });
+                    continue;
+                }
+                if (kind == "gpupresented")
+                {
+                    string pid = Json.Text(Json.Get(obj, "id"));
+                    form.BeginInvoke((Action)delegate { GpuWindow.Presented(form.CanvasFor(pid), pid); });
                     continue;
                 }
                 if (kind == "text")

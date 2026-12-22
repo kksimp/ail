@@ -42,7 +42,7 @@ pub struct Viewport
     ## The name the host receives surfaces under, and whether they were sent.
     port str
     offered bool
-    ## The window route (Linux): the mapping the host draws the canvas's ops
+    ## The window route (Linux, Windows): the mapping the host draws the canvas's ops
     ## into, what the host said of the window it made, whether the renderer is
     ## attached to it, and the overlay buffer still to be taken in (-1 none).
     overlay host.Surface?
@@ -107,7 +107,7 @@ pub fn Viewport.tick(mut self, ev app.Event) float?
         # filled, and the display's name.
         if ev.text == "nowindow"
             self.copy_from_now("std.gfx3d.9: the app host cannot make a window of its own here")
-        elif words.len() >= 4 and words[0] == "x11"
+        elif words.len() >= 4 and (words[0] == "x11" or words[0] == "win32")
             self.window = ev.text
             if s := self.overlay
                 host.drop_file(s)
@@ -194,15 +194,20 @@ fn Viewport.show_window(mut self, mut renderer render.Renderer, scene gfx3d.Scen
     self.shared_frames += 1
     self.waiting = true
 
+## Whether to present to a window of the program's own. On Windows only when
+## `AIL_3D_PRESENT=direct` asks: drivers differ on presenting to another
+## program's window, and no Windows GPU has run it yet.
+fn direct_window() bool
+    if (env.get("OS") else "") == "Windows_NT"
+        return (env.get("AIL_3D_PRESENT") else "") == "direct"
+    shares()
+
 ## Renders `scene` and presents it.
 pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
     if not self.started
         return
-    # Linux: the GPU presents to a window the host makes inside the canvas.
-    if renderer.can_present()
-        and (env.get("OS") else "") != "Windows_NT"
-        and not self.copies
-        and shares()
+    # Linux and Windows: the GPU presents to a window the host makes inside the canvas.
+    if renderer.can_present() and not self.copies and direct_window()
         self.show_window(mut renderer, scene)
         return
     if self.targets.len() == 0 and self.surface == none and not self.copies and shares()
