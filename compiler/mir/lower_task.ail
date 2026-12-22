@@ -27,6 +27,8 @@ struct Cap
 struct ParSite
     var str
     by_list bool
+    ## How a chunk reads the elements of that list (`held_as`, lower_pariter.ail).
+    held int
     caps List[Cap]
     ## `int` accumulators, each updated by one `+=` (conc.par.4).
     accs List[str]
@@ -480,11 +482,19 @@ fn Lower.decline(mut self, why str) ParSite?
 ## Whether a `par for` can run its iterations in chunks on the pool, and
 ## what its chunks need (conc.par.8): it writes only list elements and `int`
 ## accumulators, each updated by one `+=` outside nested loops.
-fn Lower.par_plan(mut self, var str, iter ast.Expr, body List[ast.Stmt], pos ast.Pos) ParSite?
+fn Lower.par_plan(
+    mut self,
+    var str,
+    iter ast.Expr,
+    body List[ast.Stmt],
+    pos ast.Pos,
+    auto bool,
+) ParSite?
     tk.why = ""
     if not tk.on or tk.in_chunk
         return none
     mut by_list := false
+    mut held := 0
     match iter
         Range(a, b, incl, _) =>
             if a == none or b == none or incl
@@ -492,10 +502,14 @@ fn Lower.par_plan(mut self, var str, iter ast.Expr, body List[ast.Stmt], pos ast
         Name(n, _) =>
             key := lookup(n) else return self.decline("the loop is over `{n}`, which is not a local list")
             e := var_ty[key].elem() else return self.decline("`{n}` is not a list")
-            if e.elem() != none or mutates(body, iter)
-                return self.decline("the list `{n}` is nested or changed in the body")
+            if mutates(body, iter)
+                return self.decline("the list `{n}` is changed in the body")
+            held = self.held_as(n)
+            # A chunk reads the rows of a list of lists in place, or it would copy each one (ADR 1668).
+            if e.elem() != none and (auto or held == 0 or self.is_uniq(e))
+                return self.decline("the lists in `{n}` may be held by something else")
             by_list = true
-        _ => return self.decline("the loop is not over `lo..hi` or a list variable")
+        _ => return self.decline("the loop is not over `lo..hi` or a list the body can't change")
     mut sc := ast.new_scan()
     ast.scan_block(mut sc, body, 0)
     if sc.bad
@@ -563,6 +577,7 @@ fn Lower.par_plan(mut self, var str, iter ast.Expr, body List[ast.Stmt], pos ast
     ParSite(
         var: var,
         by_list: by_list,
+        held: held,
         caps: caps,
         accs: accs,
         atomic: atomic,
@@ -610,14 +625,12 @@ fn Lower.lower_par_for(
         return
     if auto and self.lower_split(var, iter, body, pos)
         return
-    plan := self.par_plan(var, iter, body, pos) else
+    if not auto and self.lower_par_list(var, iter, body, pos)
+        return
+    plan := self.par_plan(var, iter, body, pos, auto) else
         # A written `par for` is a promise of speed: say when it isn't kept.
-        # `ail check` already warned about what the shared scan refuses.
-        shared := tk.why.starts_with("the body has") or tk.why.starts_with("the loop is not over")
-        if not auto and tk.why != "" and not tk.in_chunk and not shared
-            note := "{file_paths[file]}:{pos.line}:{pos.col}: warning[conc.par.13]: `par for {var}` runs in order: {tk.why}"
-            if not tk.notes.contains(note)
-                tk.notes.push(note)
+        if not auto
+            self.par_note(var, iter, pos)
         lower_for(var, iter, body, false, pos)
         return
     # The most an iteration counts as on any target (x86-64 adds `slow`).
@@ -888,6 +901,7 @@ fn Lower.build_par_fn(mut self, k int, p ParSite)
     was := ParSite(
         var: "",
         by_list: false,
+        held: 0,
         caps: [],
         accs: [],
         atomic: false,
@@ -922,6 +936,7 @@ fn Lower.build_par_fn(mut self, k int, p ParSite)
             [at],
             c.ty,
         ))
+    self.chunk_holds(p.held)
     declare("__lo", Ty.Int, self.rec_word(rec, 1))
     declare("__hi", Ty.Int, self.rec_word(rec, 2))
     chunk_builds_begin(p)

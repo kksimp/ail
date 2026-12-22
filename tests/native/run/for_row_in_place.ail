@@ -1,0 +1,107 @@
+# expr.loop.4, own.val.1 (#2859): `for row in self.rows` reads the rows in place while the body writes
+# another field, and still sees the list as it was when the body can change it.
+struct Bank
+    rows List[List[int]]
+    out List[int]
+    log List[List[int]]
+    n int
+
+struct Pair
+    a Bank
+    b Bank
+
+fn Bank.sum(mut self) int
+    mut t := 0
+    for row in self.rows
+        for j in 0..row.len()
+            self.out[j] += row[j]
+            t += row[j]
+        self.n += 1
+        self.log.push(row)
+        self.log[self.log.len() - 1][0] += 100
+    t
+
+fn Bank.write_path(mut self) int
+    mut t := 0
+    for row in self.rows
+        self.rows[1][0] = 50
+        t += row[0]
+    t
+
+fn Bank.write_bare(mut self) int
+    mut t := 0
+    for row in self.rows
+        self.rows[1][0] = 60
+        self.n += 1
+        t += row[0]
+    t
+
+fn Bank.bump(mut self)
+    self.rows[1][0] = 70
+
+fn Bank.by_method(mut self) int
+    mut t := 0
+    for row in self.rows
+        self.bump()
+        t += row[0]
+    t
+
+fn Bank.by_self_call(mut self) int
+    mut t := 0
+    for row in self.rows
+        self.bump()
+        t += row[0]
+    t
+
+fn put(mut b Bank)
+    b.rows[1][0] = 80
+
+fn Bank.by_arg(mut self) int
+    mut t := 0
+    for row in self.rows
+        put(mut self)
+        t += row[0]
+    t
+
+fn Bank.whole(mut self) int
+    mut t := 0
+    for row in self.rows
+        self.rows = [[9], [9], [9]]
+        self.out = row
+        self.out[0] += 1
+        t += row[0]
+    t
+
+fn fresh() Bank
+    Bank(rows: [[1, 2], [3, 4], [5, 6]], out: [0, 0], log: [], n: 0)
+
+fn main()
+    mut b := fresh()
+    print("sum {b.sum()} {b.out} {b.rows} {b.log} {b.n}")
+    mut c := fresh()
+    print("path {c.write_path()} {c.rows}")
+    c = fresh()
+    print("bare {c.write_bare()} {c.rows} {c.n}")
+    c = fresh()
+    print("method {c.by_method()} {c.rows}")
+    c = fresh()
+    print("self {c.by_self_call()} {c.rows}")
+    c = fresh()
+    print("arg {c.by_arg()} {c.rows}")
+    c = fresh()
+    print("whole {c.whole()} {c.rows} {c.out}")
+    # A local: another field, then the same one through an element.
+    mut p := Pair(a: fresh(), b: fresh())
+    mut t := 0
+    for row in p.a.rows
+        p.b.rows[0][0] += row[0]
+        p.a.n += row.len()
+        t += row[1]
+    print("local {t} {p.b.rows} {p.a.n}")
+    mut ps := [fresh(), fresh()]
+    t = 0
+    for row in ps[0].rows
+        for k in 0..2
+            ps[k].rows[2][0] = 40
+        t += row[0]
+    print("element {t} {ps[0].rows}")

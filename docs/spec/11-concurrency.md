@@ -872,8 +872,11 @@ or a `ref`, and a loop with fewer than twice as many iterations as the workers
 it would use (`conc.par.17`), runs in order, as does one `conc.par.21` has learned is too small. Its body may read fields, `match`, bind with
 `if x :=`, `x := e else ...` and `a, b := e`, and make tuples, maps, sets and comprehensions; it
 may not use `?`, read a field as `self.f`, or write a field of a variable it doesn't declare.
+A written `par for`, or `par for` comprehension, may walk any list: a list of lists, a new list (`f(n)`, `[a, b]`,
+`xs[a..b]`, a comprehension), or a field or element (`s.rows`) that the body doesn't change. An empty
+`List[T]()`, `Set[T]()` or `Map[K, V]()` in the body belongs to the iteration, as `[]` does.
 A loop the judge keeps in order may still run its head on the pool (`conc.par.20`).
-*(ADR 0272, ADR 0275, ADR 0911, ADR 0946, ADR 1143)*
+*(ADR 0272, ADR 0275, ADR 0911, ADR 0946, ADR 1143, ADR 1668)*
 
 **conc.par.14** — A loop the compiler chose (not a written `par for`) runs
 in order unless its iterations together cost at least 65536 operations, where
@@ -924,8 +927,9 @@ fn main()
 body has a construct the chunked version doesn't take (a `?`, a constructor with a path, a method on a
 captured list, an assignment to a field of `self`, and so on), prints
 `FILE:LINE:COL: warning[conc.par.13]: `par for V` runs in order: REASON` on standard error
-when the program is built, and `ail check` warns the same way. The result is the sequential one. A loop the compiler chose
-says nothing. *(ADR 0911, ADR 1143)*
+when the program is built, and `ail check` warns the same way. A `par for` comprehension does the same; one with an `if`
+or that takes each element apart always runs in order. The result is the sequential one. A loop the compiler chose
+says nothing. *(ADR 0911, ADR 1143, ADR 1668)*
 
 **conc.par.9** — The pool has at most one thread per hardware thread, up to 64,
 unless the environment variable `AIL_THREADS` sets the number. A region
