@@ -27,14 +27,17 @@ fn main()
     port := (l.addr().split(":").last() else "0").to_int() else 0
     n := 300
     mut readers := TaskGroup[int]()
-    for i in 0..n
-        readers.add(spawn reader(port))
     mut conns := List[net.Conn]()
-    for i in 0..n
-        c := l.accept() else err
-            print("accept {err.kind}")
-            return
-        conns.push(c)
+    # 100 at a time: macOS queues at most 128 connections not yet accepted (`kern.ipc.somaxconn`) and
+    # closes some of a larger burst, so `accept` would wait for them forever.
+    for _ in 0..n / 100
+        for _ in 0..100
+            readers.add(spawn reader(port))
+        for _ in 0..100
+            c := l.accept() else err
+                print("accept {err.kind}")
+                return
+            conns.push(c)
     mut sleepers := TaskGroup[int]()
     for i in 0..n
         sleepers.add(spawn sleeper(i))
