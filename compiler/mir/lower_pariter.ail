@@ -1,0 +1,136 @@
+## The list a written `par for` walks (conc.par.8, ADR 1668, #2775, #2852). A chunk takes its elements from
+## a list the region holds under a name, so `par for x in f(n)`, `in [a, b]`, `in xs[a..b]` or `in s.rows`
+## gives the list a name first: a new list as it is made, a place read where it lies when the loop can't
+## change it. Any other iterable (a string, a map, a channel, an iterator) runs in order.
+
+use ast
+
+## Methods of a list or map whose result is a new list.
+LIST_MAKERS := ["keys", "values", "sorted", "reversed", "chunks", "windows"]
+
+## Whether `iter` makes a list nobody else holds, known before it is lowered.
+fn Lower.makes_list(self, iter ast.Expr) bool
+    match iter
+        ListLit(items, _) => items.len() > 0
+        Comp(form, _, _, _, _) => form == ast.CompKind.ListComp
+        Index(r, ix, _) => is_range(ix) and self.walks_list(self.recv_ty(r) else Ty.Unknown)
+        Call => self.walks_list(self.recv_ty(iter) else Ty.Unknown)
+        Method(r, name, _, _) =>
+            t := self.recv_ty(r) else return self.walks_list(self.recv_ty(iter) else Ty.Unknown)
+            coll := match t
+                List(e) => not self.is_uniq(e)
+                Map(_, v) => not self.is_uniq(v)
+                _ => return self.walks_list(self.recv_ty(iter) else Ty.Unknown)
+            coll and LIST_MAKERS.contains(name)
+        _ => false
+
+fn Lower.walks_list(self, t Ty) bool
+    t.elem() != none and t != Ty.Bytes and not self.is_uniq(t)
+
+## The field or element path `iter` names, when it holds a list no `ref` leads to: a bare field of `self`
+## is `self.f`.
+fn Lower.list_place(self, iter ast.Expr) ast.Expr?
+    place := match iter
+        Name(n, pos) =>
+            if lookup(n) != none or self_slot(n) < 0 or lookup("self") == none
+                return none
+            ast.Expr.Member(recv: ast.Expr.Name(name: "self", pos: pos), name: n, name_pos: pos)
+        Member => iter
+        Index(_, ix, _) =>
+            if is_range(ix)
+                return none
+            iter
+        _ => return none
+    t := self.path_ty(place)?
+    if not self.walks_list(t)
+        return none
+    place
+
+## A `par for` over a list with no name, lowered as the loop over a name for it; false when `iter` is a
+## range, a local, or not such a list.
+fn Lower.lower_par_list(
+    mut self,
+    var str,
+    iter ast.Expr,
+    body List[ast.Stmt],
+    pos ast.Pos,
+) bool
+    if not tk.on or tk.in_chunk
+        return false
+    nvars += 1
+    name := "#pl{nvars}"
+    at := ast.Expr.Name(name: name, pos: expr_pos(iter))
+    if place := self.list_place(iter)
+        if not self.fixed_place(place) and not self.reads_apart(place, body)
+            return false
+        # Whether the body can run in chunks is asked first: when it can't, the loop is lowered as written.
+        ty := self.path_ty(place) else return false
+        scopes.push(Map[str, str]())
+        self.hold_list(name, Val(id: -1, ty: ty))
+        plan := self.par_plan(var, at, body, pos, false)
+        scopes.pop()
+        if plan == none
+            self.par_note(var, iter, pos)
+            lower_for(var, iter, body, false, pos)
+            return true
+        l := lower_value(iter, none) else return true
+        self.lend(place)
+        self.over_held(var, at, name, l, body, pos)
+        return true
+    if not self.makes_list(iter)
+        return false
+    l := lower_value(iter, none) else return true
+    self.over_held(var, at, name, l, body, pos)
+    true
+
+fn Lower.over_held(
+    mut self,
+    var str,
+    at ast.Expr,
+    name str,
+    l Val,
+    body List[ast.Stmt],
+    pos ast.Pos,
+)
+    scopes.push(Map[str, str]())
+    self.hold_list(name, l)
+    lower_par_for(var, at, body, pos, false)
+    scopes.pop()
+
+## Name the list `l` for a parallel loop: nothing changes it while the name lives.
+fn Lower.hold_list(mut self, name str, l Val)
+    declare(name, l.ty, l.id)
+    key := lookup(name) else return
+    facts.stable.add("{fname}|{key}")
+    facts.fixed.add("{fname}|{key}")
+
+## How a chunk may read the elements of the list `n` it walks: 0 each through a copy of its own, 1 in place
+## as a parameter's are (`facts.stable`), 2 in place with nothing able to change them (`facts.fixed`). A
+## list with a `mut` name counts as fixed when it is the local's own object or no shared object can hold it:
+## the body doesn't change it (`mutates`).
+fn Lower.held_as(self, n str) int
+    key := lookup(n) else return 0
+    k := "{fname}|{key}"
+    if facts.fixed.contains(k) or facts.locals.contains(k) or facts.mut_roots.contains(k)
+        return 2
+    if facts.stable.contains(k) then 1 else 0
+
+## In a chunk: the list it walks is held as `held_as` said.
+fn Lower.chunk_holds(mut self, held int)
+    if held == 0
+        return
+    key := lookup("__plist") else return
+    facts.stable.add("{fname}|{key}")
+    if held == 2
+        facts.fixed.add("{fname}|{key}")
+
+## A written `par for` that runs in order says why (`tk.why`), unless `ail check` already warned from the
+## same scan (conc.par.13).
+fn Lower.par_note(mut self, var str, iter ast.Expr, pos ast.Pos)
+    if tk.why == "" or tk.in_chunk
+        return
+    if tk.why.starts_with("the body has") or not ast.par_iter_ok(iter)
+        return
+    note := "{file_paths[file]}:{pos.line}:{pos.col}: warning[conc.par.13]: `par for {var}` runs in order: {tk.why}"
+    if not tk.notes.contains(note)
+        tk.notes.push(note)

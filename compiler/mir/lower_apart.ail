@@ -1,0 +1,158 @@
+## `for x in s.rows` whose body writes another field of `s` (expr.loop.3, own.val.1, #2859). The loop must
+## see the list as it was, so `lower_for` copies it when the body may change it (`mutates`). That test knows
+## only the root of the path: `self.out[j] += x` counted as a change of `self.bands`, and every call as one
+## of anything. Two field paths from one root that part at a field (`self.out` and `self.bands`) hold
+## different values, so a write through one can't show in the other.
+##
+## The loop reads the list in place when the root holds its own object, or is a parameter of a function
+## whose parameters hold no shared object (`facts.locals`, `facts.mut_roots`), no step of either path goes
+## through a `ref`, and what is left of the body, with the writes to parted paths taken out, doesn't change
+## the root. A call can't reach such a root unless it is given it, or is a call of a method of `self`.
+
+use ast
+
+## The steps of a place: its root's name, then `.f` for a field and `[]` for an element. Empty for
+## anything else.
+fn place_steps(e ast.Expr) List[str]
+    match e
+        Name(n, _) => [n]
+        Member(r, f, _) =>
+            mut out := place_steps(r)
+            if out.len() > 0
+                out.push(".{f}")
+            out
+        Index(r, ix, _) =>
+            mut out := if is_range(ix) then [] else place_steps(r)
+            if out.len() > 0
+                out.push("[]")
+            out
+        _ => []
+
+## The index expressions along a place, which a write to it still runs.
+fn parted_indexes(e ast.Expr, mut out List[ast.Expr])
+    match e
+        Member(r, _, _) => parted_indexes(r, mut out)
+        Index(r, ix, _) =>
+            parted_indexes(r, mut out)
+            out.push(ix)
+        _ => return
+
+## Whether a write to `target` can't change the place with the steps `place`: both start at one root, reach
+## no shared object, and part at two different fields.
+fn Lower.parted(self, place List[str], target ast.Expr) bool
+    steps := place_steps(target)
+    if steps.len() == 0 or steps[0] != place[0] or self.path_ty(target) == none
+        return false
+    n := if steps.len() < place.len() then steps.len() else place.len()
+    for k in 1..n
+        if steps[k] != place[k]
+            return steps[k] != "[]" and place[k] != "[]"
+    false
+
+## `body` without its writes to places parted from `place`: the values and indexes they compute stay.
+fn Lower.drop_parted(self, place List[str], body List[ast.Stmt]) List[ast.Stmt]
+    mut out := List[ast.Stmt]()
+    for s in body
+        match s
+            Assign(target, _, value, _) =>
+                if self.parted(place, target)
+                    out.push(ast.Stmt.Eval(value: value))
+                    mut at := List[ast.Expr]()
+                    parted_indexes(target, mut at)
+                    for ix in at
+                        out.push(ast.Stmt.Eval(value: ix))
+                else
+                    out.push(s)
+            For(is_par, var, var_pos, mutable, it, inner, pos) => out.push(ast.Stmt.For(
+                is_par: is_par,
+                var: var,
+                var_pos: var_pos,
+                mutable: mutable,
+                iter: it,
+                body: self.drop_parted(place, inner),
+                pos: pos,
+            ))
+            While(cond, inner, pos) => out.push(ast.Stmt.While(
+                cond,
+                self.drop_parted(place, inner),
+                pos,
+            ))
+            Eval(e) => out.push(ast.Stmt.Eval(value: self.drop_parted_expr(place, e)))
+            _ => out.push(s)
+    out
+
+## `drop_parted` in the blocks of an `if` or `match` statement; `s.out.push(x)` on a parted list is what
+## computing `x` is.
+fn Lower.drop_parted_expr(self, place List[str], e ast.Expr) ast.Expr
+    match e
+        If(branches, els, else_err, pos) =>
+            mut brs := List[ast.Branch]()
+            for b in branches
+                brs.push(ast.Branch(cond: b.cond, body: self.drop_parted(place, b.body)))
+            if b := els
+                return ast.Expr.If(
+                    branches: brs,
+                    els: self.drop_parted(place, b),
+                    else_err: else_err,
+                    pos: pos,
+                )
+            ast.Expr.If(branches: brs, els: none, else_err: else_err, pos: pos)
+        Match(scrutinee, arms, pos) =>
+            mut kept := List[ast.Arm]()
+            for a in arms
+                kept.push(ast.Arm(pat: a.pat, guard: a.guard, body: self.drop_parted(place, a.body)))
+            ast.Expr.Match(scrutinee, kept, pos)
+        Method(recv, name, npos, args) =>
+            if name != "push" or args.len() != 1 or args[0].mutable or not self.parted(place, recv)
+                return e
+            t := self.path_ty(recv) else return e
+            if t.elem() == none
+                return e
+            mut items := List[ast.Expr]()
+            parted_indexes(recv, mut items)
+            items.push(args[0].value)
+            ast.Expr.ListLit(items: items, pos: npos)
+        _ => e
+
+## Whether `n`, not a local, names a method of the struct being lowered: a bare call of it is given `self`.
+fn Lower.names_method(mut self, n str) bool
+    if self_ty == "" or lookup(n) != none
+        return false
+    base := gen.bases.get(self_ty) else self_ty
+    if gen.fns.contains("{base}.{n}")
+        return true
+    key := "{self_ty}.{n}"
+    if not sigs.contains(key)
+        instance_method(key)
+    sigs.contains(key) or bad.contains(key)
+
+## Whether the loop over the list at `iter` may read it in place although `mutates` can't rule out a change
+## (see the top of the file). The lists a `par for` holds (`__plist`, `#pl`) have passed their own test.
+fn Lower.reads_apart(mut self, iter ast.Expr, body List[ast.Stmt]) bool
+    match iter
+        Name(n, _) => return n == "__plist" or n.starts_with("#pl")
+        Member | Index => 0
+        _ => return false
+    place := place_steps(iter)
+    if place.len() < 2 or self.path_ty(iter) == none
+        return false
+    root := place[0]
+    key := lookup(root) else return false
+    if not facts.locals.contains("{fname}|{key}") and not facts.mut_roots.contains("{fname}|{key}")
+        return false
+    rest := self.drop_parted(place, body)
+    if block_mutates(rest, root)
+        return false
+    if root != "self"
+        return true
+    # In a method a field may be named bare (`bands[i] = r`), and a bare call may be one of `self`'s methods.
+    field := place[1]
+    if field == "[]" or block_mutates(rest, field.slice(1, field.len()))
+        return false
+    mut names := Set[str]()
+    for s in body
+        ast.stmt_names(s, mut names)
+    for n in names.sorted()
+        if self.names_method(n)
+            return false
+    true
