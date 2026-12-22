@@ -7,7 +7,10 @@
 ##   f16 weights the weights read from a half-precision copy, so nothing is unpacked (117 MB more a layer)
 ## No build's outputs are checked: only time counts. Then the ALU's own rate: `simdgroup_multiply_accumulate`
 ## of 8 x 8 matrices with 16 accumulators a SIMD group and nothing else, with float and with half operands. Then each matrix
-## shape alone. Run from the repository root: `./ail run tools/gpu/layer/gemmprobe.ail [REPS]`.
+## shape alone. Run from the repository root: `./ail run tools/gpu/layer/gemmprobe.ail [REPS]`. With `shapes` as a second
+## argument it times instead other builds of the whole layer: the options of `GemmX` at 64 x 64, the tile orders
+## (`MF_ORDER`), the kernel with no `simdgroup_barrier`, `gemm_u4f` with half activations, and one matrix of the layer's
+## rows in one dispatch (what merging its nine would gain at most).
 use std.gpu
 use std.gpu.quant
 use std.env
@@ -79,6 +82,66 @@ fn timed(dev gpu.Device, jobs List[gpu.Job], reps int) float ! gpu.GpuError
         dev.run_all(jobs)?
     (time.mono_ns() - t0).to_float() / 1000000.0 / reps.to_float()
 
+## The other builds (`shapes`).
+fn variants(
+    dev gpu.Device,
+    src str,
+    shapes List[List[int]],
+    ws List[gpu.Buffer],
+    x gpu.Buffer,
+    bias gpu.Buffer,
+    out gpu.Buffer,
+    macs float,
+    reps int,
+) ! gpu.GpuError
+    s := 375
+    for name in [
+        "64 64 32 hmma q8",
+        "64 64 32 hmma sgl q8",
+        "64 64 32 hmma db q8",
+        "64 64 32 hmma sgl db q8",
+        "64 64 32 hmma nopf q8",
+        "64 64 32 hmma db nopf q8",
+        "64 64 32 hmma wm4 q8",
+        "64 64 32 hmma wm1 q8",
+        "64 128 32 hmma sgl wm1 q8",
+        "64 32 64 hmma q8",
+        "32 64 64 hmma q8",
+    ]
+        g := quant.gemm_x_parse(name)
+        p := quant.gemm_x_pipeline(dev, g)?
+        jobs := [quant.gemm_x_job_q8(p, g, ws[i], x, bias, out, shapes[i][0], shapes[i][1], s, false, shapes[i][0], 0, []) for i in 0..shapes.len()]
+        t := timed(dev, jobs, reps)?
+        print("{g.name()}: {t:.2} ms ({2.0 * macs / t / 1000000000.0:.2} TFLOP/s)")
+    g := quant.GemmX(bm: 64, bn: 64, hmma: true, fmt: 8)
+    defs := "#define MX_BM 64\n#define MX_BN 64\n#define MX_HMMA 1\n#define MX_FMT 8\n"
+    bare := swap(src, "simdgroup_barrier(mem_flags::mem_none);", ";")
+    for name, text in [
+        ("order 2", "#define MF_ORDER 2\n{defs}{src}"),
+        ("order 8", "#define MF_ORDER 8\n{defs}{src}"),
+        ("no simdgroup barriers", "{defs}{bare}"),
+    ]
+        p := dev.pipeline(text, "gemm_mx")?
+        jobs := [quant.gemm_x_job_q8(p, g, ws[i], x, bias, out, shapes[i][0], shapes[i][1], s, false, shapes[i][0], 0, []) for i in 0..shapes.len()]
+        t := timed(dev, jobs, reps)?
+        print("{name}: {t:.2} ms ({2.0 * macs / t / 1000000000.0:.2} TFLOP/s)")
+    old := fs.read_text("tools/gpu/msl/gemmf.h") else
+        print("run from the repository root")
+        return
+    for bt in [32, 64]
+        p := dev.pipeline("#define MF_FMT 8\n#define MF_BT {bt}\n#define MF_HALFW 1\n#define MF_HALFX 1\n{old}", "gemm_u4f")?
+        jobs := [quant.gemm_k_job(p, ws[i], x, bias, out, shapes[i][0], shapes[i][1], s, false, bt, shapes[i][0], 0, []) for i in 0..shapes.len()]
+        t := timed(dev, jobs, reps)?
+        print("gemm_u4f tile {bt}, half activations: {t:.2} ms ({2.0 * macs / t / 1000000000.0:.2} TFLOP/s)")
+    # one matrix of 28672 rows by 2048: the layer's numbers in one dispatch
+    b, _h := q8(28672, 2048)
+    w := dev.upload(b)?
+    wide := dev.buffer(4 * s * 28672)?
+    zeros := dev.buffer(4 * 28672)?
+    p := quant.gemm_x_pipeline(dev, g)?
+    t := timed(dev, [quant.gemm_x_job_q8(p, g, w, x, zeros, wide, 28672, 2048, s, false, 28672, 0, [])], reps)?
+    print("one matrix of 28672 x 2048: {t:.2} ms ({2.0 * macs / t / 1000000000.0:.2} TFLOP/s)")
+
 fn main() ! gpu.GpuError
     args := env.args()
     reps := if args.len() > 0 then (args[0].to_int() else 10) else 10
@@ -116,6 +179,9 @@ fn main() ! gpu.GpuError
         ws.push(dev.upload(b)?)
         hs.push(dev.upload(h)?)
         macs += (sh[0] * sh[1] * s).to_float()
+    if args.len() > 1 and args[1] == "shapes"
+        variants(dev, src, shapes, ws, x, bias, out, macs, reps)?
+        return
     g := quant.GemmX(bm: 64, bn: 64, hmma: true, fmt: 8)
     defs := "#define MX_BM 64\n#define MX_BN 64\n#define MX_HMMA 1\n#define MX_FMT 8\n"
     no_w := swap(
