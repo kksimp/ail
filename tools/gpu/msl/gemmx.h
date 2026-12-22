@@ -13,7 +13,7 @@
 // issued before this step's products.
 //
 // Knobs (each a define in front, std/gpu/quant.ail `GemmX`):
-//   MX_BM 32 or 64 tokens, MX_BN 32, 64 or 128 rows, MX_BK 32 or 64 columns a step (the weights: 4, 8 or 16 bytes a thread)
+//   MX_BM 8, 16, 32 or 64 tokens (8 and 16 with MX_WM 1, for a prompt's short last pass; 8 with MX_BK 64), MX_BN 32, 64 or 128 rows, MX_BK 32 or 64 columns a step (the weights: 4, 8 or 16 bytes a thread)
 //   MX_HMMA 1: half fragments (half x half summed in float) instead of float ones
 //   MX_XF 1: the activations' tile in f32 (no rounding of the activations; not with MX_HMMA)
 //   MX_SGL 1: fragments with `simdgroup_load` (B transposed) instead of element loads (with MX_HMMA and not MX_XF)

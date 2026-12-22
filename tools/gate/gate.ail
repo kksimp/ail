@@ -4222,6 +4222,23 @@ fn Gate.agent_tools(mut self, tmp str)
         0,
         ["alpha"],
     )
+    # An empty path is bad input, not a capability violation (kksimp/ail#2865).
+    fs.write_text("{base}/allow/empty.ail", src_of([
+        "use std.fs",
+        "",
+        "fn main()",
+        "    names := fs.list_dir(\"\") else err",
+        "        print(\"failed \{err.kind}\")",
+        "        return",
+        "    print(names.len())",
+    ])) else return
+    self.tool(
+        "allow empty path fails in the call",
+        "{base}/allow",
+        ["run", "--allow", "fs.read=./data", "empty.ail"],
+        0,
+        ["failed", "NotFound"],
+    )
     fs.write_text("{base}/allow/prefix.ail", src_of([
         "use std.fs",
         "",

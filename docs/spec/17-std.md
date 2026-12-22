@@ -35,9 +35,9 @@ The full set of import paths, which the compiler's module list
 | `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.bpe`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gfx3d`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.neural`, `std.oauth2`, `std.onnx`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
 | `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.jxl`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `avif`, `gif`, `jpeg`, `jxl`, `imageops`, `png`, `webp` |
-| `std.attach.serve`, `std.audio.conv`, `std.audio.device`, `std.audio.fft`, `std.audio.limiter`, `std.audio.loudness`, `std.audio.pitch`, `std.audio.resampler`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gfx3d.metal`, `std.gfx3d.render`, `std.gfx3d.soft`, `std.gfx3d.spirv`, `std.gfx3d.viewport`, `std.gfx3d.vulkan`, `std.gpu.conv`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
+| `std.attach.serve`, `std.audio.conv`, `std.audio.device`, `std.audio.fft`, `std.audio.limiter`, `std.audio.loudness`, `std.audio.pitch`, `std.audio.resampler`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gfx3d.metal`, `std.gfx3d.render`, `std.gfx3d.soft`, `std.gfx3d.spirv`, `std.gfx3d.viewport`, `std.gfx3d.vulkan`, `std.gpu.conv`, `std.gpu.dense`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
 | `std.media.webm`, `std.media.mp4`, `std.video.vp9`, `std.video.h264`, `std.audio.opus`, `std.audio.aac`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.jxl`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `mp4`, `vp9`, `h264`, `opus`, `aac`, `image`, `avif`, `gif`, `jpeg`, `jxl`, `imageops`, `png`, `webp` |
-| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gfx3d.metal`, `std.gfx3d.render`, `std.gfx3d.soft`, `std.gfx3d.spirv`, `std.gfx3d.viewport`, `std.gfx3d.vulkan`, `std.gpu.conv`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
+| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gfx3d.metal`, `std.gfx3d.render`, `std.gfx3d.soft`, `std.gfx3d.spirv`, `std.gfx3d.viewport`, `std.gfx3d.vulkan`, `std.gpu.conv`, `std.gpu.dense`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
 
 `use std` itself, or any `std.NAME` that is not in the index, is a
 compile-time error that lists the modules. *(ADR 0157, ADR 1126)*
@@ -51,7 +51,7 @@ its signatures.
 **Experimental modules.** A module first released after 0.2.0 is *experimental* in 0.3: its names, signatures
 and behaviour may change in a minor release. Each is tested like the others. The experimental modules are
 `std.barcode`, `std.base32`, `std.base58`, `std.bitset`, `std.bloom`, `std.bpe`, `std.cbor`, `std.cloud.s3`, `std.cron`,
-`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.conv`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
+`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.conv`, `std.gpu.dense`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
 `std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
 `std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
 `std.net.acme`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
@@ -155,7 +155,7 @@ the end of the local's block: calling a built-in module's function through it
 is a compile-time error that says so. The parts of another module that are
 not in the index (`std.attach.serve`, `std.audio.conv`, `std.audio.device`, `std.audio.fft`, `std.audio.limiter`,
 `std.audio.loudness`, `std.audio.pitch`, `std.audio.resampler`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`,
-`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.conv`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`,
+`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.conv`, `std.gpu.dense`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`,
 `std.net.acme`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`,
 `std.ui.widgets`) still need `use`. `use std.NAME` stays valid and behaves as `std.use.1`.
@@ -1459,7 +1459,9 @@ fn main()
 
 **std.crypto.14** — `hkdf_extract(hash str, salt bytes, ikm bytes) bytes` is HKDF-Extract (RFC 5869), as long as the hash. `hkdf_expand_label(hash str, secret bytes, label str, context bytes, length int) bytes` is TLS 1.3's HKDF-Expand-Label (RFC 8446 section 7.1), which puts `"tls13 "` before `label`; `hash` is `"sha256"` or `"sha384"`; an empty `salt` is a hash length of zeros, and another hash name, a `secret` that is not a hash length, a `label` over 249 bytes, a `context` over 255 bytes or a `length` outside 0 to 255 hash lengths traps. QUIC derives its keys with labels `"quic key"`, `"quic iv"`, `"quic hp"` and `"quic ku"`. No effects. *(ADR 1504)*
 
-```ail rules=std.crypto.12,std.crypto.13,std.crypto.14
+**std.crypto.15** — `aead_key(suite str, key bytes) bytes` prepares `key` for many calls: `aead_seal`, `aead_open` and `hp_mask` take the result where they take a key, with the same suite, and give the same results without expanding the AES key again. Prepare a key once when it is derived, and keep the prepared one. Its content is not specified, may differ between machines and runs, and must not be stored or sent; for `"TLS_CHACHA20_POLY1305_SHA256"`, which has no key schedule, it is the key. Suites, key lengths and their traps are as std.crypto.12's; a prepared key passed with another suite, or one this run did not make, traps when the runtime can tell. It is as secret as the key: like every `bytes` value it is freed by the collector some time after its last use and is not overwritten first. No effects; unaudited. *(ADR 1672)*
+
+```ail rules=std.crypto.12,std.crypto.13,std.crypto.14,std.crypto.15
 use std.crypto
 
 fn main()
@@ -1476,6 +1478,9 @@ fn main()
     sealed := crypto.aead_seal("TLS_AES_128_GCM_SHA256", key, nonce, b"ping", b"header")
     back := crypto.aead_open("TLS_AES_128_GCM_SHA256", key, nonce, sealed, b"header") else b""
     print(back.to_str() else "")                          # ping
+    # A connection prepares its key once and uses it for every packet.
+    ready := crypto.aead_key("TLS_AES_128_GCM_SHA256", key)
+    print(crypto.aead_seal("TLS_AES_128_GCM_SHA256", ready, nonce, b"ping", b"header") == sealed)   # true
 ```
 
 ## Standard input and output: `std.io`
@@ -1780,7 +1785,9 @@ fn main() !
 **std.proc.14** — `start_with` starts a child as `start` does (`std.proc.4`)
 in `cwd` with the environment of `std.proc.13` and the time limit
 `timeout_ms`. Its input goes through `c.stdin` (`std.proc.5`), so options with
-`input` or `data` set trap. *(ADR 1213)*
+`input` or `data` set trap. Options whose `input` or `data` was set to a literal
+earlier in the same block, with nothing between that could change it, are a
+compile-time error. *(ADR 1213)*
 
 ```ail rules=std.proc.14
 use std.proc

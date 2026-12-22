@@ -1,0 +1,22 @@
+## `?` and `else` after a method called on `f()?`, where `f` can fail (err.prop.1,
+## err.else.1, #2759): the method's own failure is seen, at any depth.
+fn total(j Json) int ! JsonError
+    a := j.need("a")?.need_int()?
+    mut n := a
+    for x in j.need("xs")?.need_arr()?
+        n += x.need_int()?
+    n + j.need("in")?.need("b")?.need_int()?
+
+fn or_zero(j Json) int ! JsonError
+    j.need("a")?.need_int() else 0
+
+fn main() !
+    good := parse_json("\{\"a\": 1, \"xs\": [2, 3], \"in\": \{\"b\": 4}}")?
+    print(total(good)?)
+    print(or_zero(good)?)
+    odd := parse_json("\{\"a\": \"x\", \"xs\": []}")?
+    print(or_zero(odd)?)
+    n := total(odd) else err
+        print("failed: {err.message}")
+        return
+    print(n)

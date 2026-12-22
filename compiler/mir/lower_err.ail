@@ -19,7 +19,7 @@ pub fn Ty.opt_inner(self) Ty?
 ## optional in a pointer-holding cell, so `some(none)` differs from `none`.
 fn opt_of(t Ty) Ty?
     match t
-        Int | Float | F32 | Bool | Char | Sized(_) | Str | Bytes | List | Map | Set | Struct | Enum | Tuple | Tensor | Ref | Atomic(_) | Opt(_) => Ty.Opt(t)
+        Int | Float | F32 | Bool | Char | Sized(_) | Str | Bytes | List | Map | Set | Struct | Enum | Tuple | Tensor | Ref | Atomic(_) | Any(_) | Chan(_) | Mutex(_) | Opt(_) => Ty.Opt(t)
         _ => none
 
 fn is_boxed(t Ty) bool
@@ -419,7 +419,10 @@ fn Lower.recv_ty(self, e ast.Expr) Ty?
                             return slot.ty
                     none
                 _ => none
-        Try(x, _, _) => self.recv_ty(x)?.opt_inner()
+        Try(x, _, _) =>
+            t := self.recv_ty(x)?
+            # `f()?` of a call that can fail has the call's own type (#2759).
+            if self.fallible_call(x) then t else t.opt_inner()
         Method(r, n, _, _) =>
             # `m.S(...)`, a constructor of another module's struct (#2287).
             if m := module_name(r)
@@ -749,7 +752,7 @@ fn Lower.else_part(
                         problem(hpos, "this `else` block needs a value")
                         scopes.pop()
                         return none
-                    jump(join, [convert(x, t, hpos)])
+                    jump(join, [convert(self.else_block_value(body, x), t, hpos)])
                 else
                     jump(join, [])
             scopes.pop()

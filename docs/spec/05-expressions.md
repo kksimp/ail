@@ -42,8 +42,12 @@ module, standard modules included: it hides that name from its declaration to
 the end of its block. Its own initializer still sees the function or module
 (`qty := qty(s)`, `path := path.stem(f)`). In the block, a call of the name is
 `expr.call.1`, and `m.f` where the local `m` hides a module that has an item
-`f` is a compile-time error that names the module (`std.use.4` for a standard
-module). *(ADR 0084; ADR 0469; ADR 1121)*
+`f` that the local's value has not is a compile-time error that names the module
+(`std.use.4` for a standard module). A field of `self`, whose bare name in a method
+means the field, hides a module the same way. *(ADR 0084; ADR 0469; ADR 1121)*
+
+```ail pkg=module_field_hides tool=check,DIR status=2 expect=self.taste rules=expr.bind.5,std.use.4
+```
 
 **expr.bind.6** — `p = e` and `p op= e` require `p` to be a mutable place
 (`own.place.1`), and `e` MUST have the type of `p`. *(ADR 0117)*
@@ -152,12 +156,13 @@ written `name Type = value`. Parameters with defaults come after those without.
 A call may leave a defaulted parameter out, and gives it only by name:
 `fetch(u, retries: 5)`; passing it by position is an error that says to name
 it. The value follows the rule of a struct field's default (`type.struct.8`):
-a plain constant of the parameter's type with no names or calls, evaluated at
-each call. A `mut` or `move` parameter has no default, nor has a method of a
+a plain constant of the parameter's type, or a variant without fields written
+`Enum.Variant` and named as it is in the function's own module, evaluated at
+each call; it has no other names and no calls. A `mut` or `move` parameter has no default, nor has a method of a
 `trait` or of an `impl Trait` block; a function value's type has every
 parameter, so `fn(str, int, int) Response` accepts only a full call. Adding a
 defaulted parameter after the others doesn't break callers (`ail diff`).
-*(ADR 1104)*
+*(ADR 1104, ADR 1671)*
 
 ```ail rules=expr.call.4
 fn fetch(url str, retries int = 3, timeout_ms int = 5000) str
@@ -167,6 +172,19 @@ fn main()
     print(fetch("a"))
     print(fetch("b", timeout_ms: 10))
     print(fetch("c", timeout_ms: 1, retries: 2))
+```
+
+```ail rules=expr.call.4
+enum Size
+    Small
+    Large
+
+fn button(text str, size Size = Size.Small) str
+    "{text} {size}"
+
+fn main()
+    print(button("a"))
+    print(button("b", size: Large))
 ```
 
 ```ail error=expr.call.4
@@ -436,7 +454,10 @@ compile-time error, and the diagnostic MUST list the uncovered cases.
 **expr.match.3** — When the scrutinee has an enum type and a catch-all arm
 `_` covers one or more of its named variants, the implementation MUST warn
 and name those variants, unless the function allows it with
-`@allow("expr.match.3")` (`gram.attr.5`). *(ADR 0056, ADR 0379)*
+`@allow("expr.match.3")` (`gram.attr.5`). An enum that std says gains variants
+in new versions (`app.EventKind`, `std.app.53`) is the other way round: `_`
+doesn't warn, may follow arms for every variant (`expr.match.5`), and a `match`
+without `_` warns. *(ADR 0056, ADR 0379, ADR 1666)*
 
 **expr.match.4** — A pattern is `_`; a variant of the scrutinee's enum type,
 bare or qualified; a literal (`expr.match.7`); or an or-pattern

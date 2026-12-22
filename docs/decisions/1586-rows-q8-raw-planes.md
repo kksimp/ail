@@ -7,8 +7,6 @@
 - **Spec rules:** [type.bytes.33](../spec/04-types.md)
 - **Relates to:** [ADR 1346](1346-rows-fold-kernels.md), [ADR 1452](1452-rows-q4k-fused.md)
 
-The ADR number is provisional; the integrator assigns it.
-
 ## Context
 
 ail-llm's default (exact) activation mode splits each input into three `i8` digit planes, `x = x0 + 256 x1 + 65536 x2`. For one
@@ -44,3 +42,11 @@ Cloud x86-64 (Xeon, AVX512-VNNI), ail-llm exact-mode decode of 128 tokens, logit
   (16.0 to 13.75 tok/s on the first file), though faster on four threads.
 - **A new method name:** the call is `rows_q8_0`'s three-lane form with another layout of the same numbers; `rows_q4_k` set the
   precedent of telling the layouts apart by `xt`'s length.
+
+## Amendment (2026-12-22, recorded after the fact): `rows_q4_0` takes the raw planes too
+
+#2757, landed on 2026-12-19 in chain175 (#2828). In the exact activation mode Q4_0 still made three `dot_q4_0` passes a row, one a
+plane, and folded the block sums in AIL; on a Ryzen 5900X that was 4.8 tokens a second against llama.cpp's 15.8, one thread.
+`rows_q4_0` now takes one token's three planes as `rows_q8_0` does, with the same term and the same order of additions. The
+kernels (`vec_rows4q8_3q4`, and `_3q4a` for AVX2) decode each block's four rows of weights once for the three planes. On a cloud
+x86-64 machine without VNNI, 1 thread went from 2.95 to 5.35 tokens a second.

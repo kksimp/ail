@@ -61,3 +61,11 @@ the loop held no hint. Each look now calls `rt.cpu_pause` (a kernel: `pause` on 
 nothing, so a seed that does not know the kernel builds a correct runtime), and `SPIN_NS` is 200 us again. tok/s, main |
 pause + 2 ms | pause + 200 us: 24 threads 16.5 | 19.3 | 22.1 (exact) and 22.8 | 21.7 | 24.8 (`--act 8`); 12 threads 25.0 |
 25.2 | 25.1 and 30.1 | 29.1 | 29.9; 6 threads 22.6 | 22.6 | 22.8 and 32.0 | 32.1 | 32.1. The claim on `P_SPIN` stays.
+
+### Amendment (2026-12-22, kksimp/ail#2660): the starting thread counts toward the target
+
+`par_start_runners` started workers until `P_TARGET` of them lived. The main thread runs chunks of its own region too, so
+`AIL_THREADS=4` ran five threads on four cores, and one of them was always preempted. A region the main thread starts now
+stops at one worker fewer; a region a worker starts, or one that runs while the program holds workers (`conc.par.30`),
+keeps the old count. `tests/native/run/par_thread_count.ail` prints `true false` on the runtime before this and `true true`
+after. Region times on a 4-core cloud host were level within noise.

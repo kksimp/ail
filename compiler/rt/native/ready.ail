@@ -9,7 +9,7 @@
 ## every wait. A single wait on one descriptor stays `poll` (net.ail): a set
 ## costs two system calls to build.
 ##
-## A tag is a non-negative number below 2^32. A descriptor armed with
+## A tag is a non-negative number. A descriptor armed with
 ## `rdy_arm` is reported once, then disarmed (EPOLLONESHOT, EV_ONESHOT), so
 ## that two tasks waiting on the same set never both take one connection and a
 ## connection a task is reading is not reported again. `rdy_listen` registers
@@ -81,7 +81,9 @@ fn rdy_ctl(ep int, fd int, tag int, once bool) int
         store64(ev, bits)
         store64(ev + 8, tag)
     else
-        store64(ev, bits.bit_or(tag.shl(32)))
+        # Packed: the 8 bytes of data follow the 4 of events.
+        store64(ev, bits)
+        store64(ev + 4, tag)
     # EPOLL_CTL_MOD (3) re-arms; a descriptor not yet in the set is added (1).
     if once
         r := syscall(os_pick(233, 21, 0), ep, 3, fd, ev, 0, 0)
@@ -185,7 +187,7 @@ fn rdy_wait_into(ep int, out int, ms int, scratch int) int
             elif t == 1
                 tag = load64(buf + stride * i + 8)
             else
-                tag = load64(buf + stride * i + 4).bit_and(4294967295)
+                tag = load64(buf + stride * i + 4)
             store64(out + 8 * n, tag)
             n += 1
         return n
