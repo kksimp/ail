@@ -39,6 +39,12 @@ pub struct Viewport
     unlinked bool
     ## Set once the host could not show a GPU surface.
     copies bool
+    ## The name the host receives surfaces under, and whether they were sent.
+    port str
+    offered bool
+    ## How many frames went to the window from the GPU, and how many were copied.
+    pub shared_frames int
+    pub copied_frames int
     ## Why the last frame could not be shown, or "".
     pub failed str
 
@@ -58,6 +64,10 @@ pub fn new(id str, w int, h int) Viewport
         started: false,
         unlinked: false,
         copies: false,
+        port: "",
+        offered: false,
+        shared_frames: 0,
+        copied_frames: 0,
         failed: "",
     )
 
@@ -103,12 +113,29 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
             made := renderer.shared(self.w, self.h) else break
             self.targets.push(made)
     if self.targets.len() > 0
+        # The host starts receiving under our name, and answers "port".
+        if self.port == ""
+            self.port = metal.port_name()
+            self.out.push("\{\"v\":1,\"t\":\"gpuport\",\"id\":{Json.Str(self.id).to_text()},\"name\":{Json.Str(self.port).to_text()}}")
+            self.shown = "port"
+            self.waiting = true
+            return
+        if not self.offered
+            for t in self.targets
+                renderer.offer(self.port, t) else err
+                    self.failed = err.why
+                    self.targets = []
+                    self.copies = true
+                    self.show(mut renderer, scene)
+                    return
+            self.offered = true
         target := self.targets[self.next]
         renderer.render_shared(scene, self.w, self.h, target) else err
             self.failed = err.why
             return
         self.out.push("\{\"v\":1,\"t\":\"gpu\",\"id\":{Json.Str(self.id).to_text()},\"surface\":{target.id}}")
         self.shown = "{target.id}"
+        self.shared_frames += 1
         self.next = (self.next + 1) % self.targets.len()
         self.waiting = true
         return
@@ -125,6 +152,7 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
             self.failed = err.why
             return
     self.out.push(host.present_line(s.back, self.id))
+    self.copied_frames += 1
     self.shown = "{s.back}"
     self.waiting = true
     s.back = 1 - s.back

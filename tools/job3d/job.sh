@@ -6,9 +6,15 @@ step() { echo "== $*"; }
 fail=0
 run() { step "$*"; "$@" || { echo "FAILED: $*"; fail=1; }; }
 step "format (prints what fmt would change)"
-./ail fmt std/gfx3d/*.ail tools/job3d/*.ail tests/cases/std_gfx3d_scene.ail std/gfx/host.ail
-git diff
-git checkout -q -- std tools/job3d tests/cases
+# Formats copies, so that no run touches the tree.
+copies=$(mktemp -d)
+for f in std/gfx3d/*.ail tools/job3d/*.ail tests/cases/std_gfx3d_scene.ail std/gfx/host.ail; do
+    mkdir -p "$copies/$(dirname "$f")"
+    cp "$f" "$copies/$f"
+    ./ail fmt "$copies/$f" >/dev/null
+    diff -u --label "$f" --label "$f (formatted)" "$f" "$copies/$f"
+done
+rm -rf "$copies"
 step case
 ./ail run tests/cases/std_gfx3d_scene.ail > /tmp/gfx3d_case.out 2>&1
 diff tests/cases/std_gfx3d_scene.out /tmp/gfx3d_case.out && echo case ok || { echo "FAILED: case"; fail=1; }
@@ -52,6 +58,11 @@ if [ "${1:-linux}" = mac ]; then
         cat /tmp/gfx3d_demo.out
         cat "/tmp/gfx3d_host_$route.log" 2>/dev/null | head -12
         grep -q "frames a second" /tmp/gfx3d_demo.out || { echo "FAILED: no frame rate (route $route)"; fail=1; }
+        counts=$(grep "frames shared," /tmp/gfx3d_demo.out | tail -1)
+        case "$route" in
+            shared) echo "$counts" | grep -Eq "^[1-9][0-9]* frames shared, 0 copied$" || { echo "FAILED: the shared route copied frames: $counts"; fail=1; } ;;
+            copy) echo "$counts" | grep -Eq "^0 frames shared, [1-9][0-9]* copied$" || { echo "FAILED: the copy route did not copy: $counts"; fail=1; } ;;
+        esac
     done
 fi
 [ "$fail" = 0 ] && echo "GFX3D OK" || echo "GFX3D FAILED"

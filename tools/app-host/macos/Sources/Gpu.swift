@@ -5,7 +5,12 @@
 
 import AppKit
 import CoreVideo
+import Darwin
 import IOSurface
+
+// The bootstrap server's check-in, which Swift's Darwin module does not name.
+@_silgen_name("bootstrap_check_in")
+private func bootstrapCheckIn(_ bootstrap: mach_port_t, _ name: UnsafePointer<CChar>, _ port: UnsafeMutablePointer<mach_port_t>) -> kern_return_t
 
 /// The layer that shows the program's surface. Events go to the canvas.
 final class GpuView: NSView {
@@ -40,6 +45,50 @@ enum GpuSurfaces {
     private static var waiting: [String: UInt32] = [:]
     private static var link: CVDisplayLink?
 
+    /// The port the program sends its surfaces to (std.gfx3d.9). Main thread.
+    private static var inbox: mach_port_t = 0
+
+    /// `{"t":"gpuport","id":I,"name":S}`: called on the reader thread. An
+    /// IOSurface made by another process is reached through a Mach port it
+    /// sends, so take one under the program's name and say when it is ready.
+    static func listen(_ obj: [String: Any]) {
+        let id = obj["id"] as? String ?? ""
+        let name = obj["name"] as? String ?? ""
+        DispatchQueue.main.async {
+            var bootstrap: mach_port_t = 0
+            var port: mach_port_t = 0
+            // TASK_BOOTSTRAP_PORT is 4.
+            var result = task_get_special_port(mach_task_self_, 4, &bootstrap)
+            if result == KERN_SUCCESS { result = name.withCString { bootstrapCheckIn(bootstrap, $0, &port) } }
+            trace("receiving under \(name): \(result)")
+            if result == KERN_SUCCESS { inbox = port }
+            Outbox.shared.send("vsync", ["id": id, "dx": 0.0, "text": result == KERN_SUCCESS ? "port" : "nosurface"])
+        }
+    }
+
+    /// Takes in every surface the program has sent. They are queued before the
+    /// line that names them is written, so none has to be waited for.
+    private static func receive() {
+        if inbox == 0 { return }
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: 128, alignment: 8)
+        defer { buffer.deallocate() }
+        while true {
+            buffer.initializeMemory(as: UInt8.self, repeating: 0, count: 128)
+            // MACH_RCV_MSG 2 and MACH_RCV_TIMEOUT 0x100, with no wait.
+            let header = buffer.bindMemory(to: mach_msg_header_t.self, capacity: 1)
+            if mach_msg(header, 0x102, 0, 128, inbox, 0, 0) != KERN_SUCCESS { return }
+            let number = buffer.load(fromByteOffset: 20, as: UInt32.self)
+            let port = buffer.load(fromByteOffset: 28, as: UInt32.self)
+            if let ref = IOSurfaceLookupFromMachPort(port) {
+                surfaces[number] = unsafeBitCast(ref, to: IOSurface.self)
+                trace("surface \(number): received")
+            } else {
+                trace("surface \(number): its port names no surface")
+            }
+            mach_port_deallocate(mach_task_self_, port)
+        }
+    }
+
     /// `{"t":"gpu","id":I,"surface":N}`: called on the reader thread.
     static func present(_ obj: [String: Any]) {
         let id = obj["id"] as? String ?? ""
@@ -62,15 +111,12 @@ enum GpuSurfaces {
     }
 
     private static func show(_ id: String, _ number: UInt32) {
+        if surfaces[number] == nil { receive() }
         if surfaces[number] == nil {
-            guard let ref = IOSurfaceLookup(number) else {
-                trace("surface \(number): not found")
-                // The program then copies its frames instead.
-                Outbox.shared.send("vsync", ["id": id, "dx": 0.0, "text": "nosurface"])
-                return
-            }
-            surfaces[number] = unsafeBitCast(ref, to: IOSurface.self)
-            trace("surface \(number): found")
+            trace("surface \(number): never received")
+            // The program then copies its frames instead.
+            Outbox.shared.send("vsync", ["id": id, "dx": 0.0, "text": "nosurface"])
+            return
         }
         if !attach(id, number) {
             trace("surface \(number): no canvas \(id) yet")

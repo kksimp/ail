@@ -6,6 +6,7 @@
 
 use std.gfx3d
 use std.mem
+use std.time
 
 extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(r int, s int, a int, b int, c int, d int) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_getClass(name *u8) int
@@ -15,6 +16,21 @@ extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPop(pool int)
 extern c "/System/Library/Frameworks/Metal.framework/Metal" fn MTLCreateSystemDefaultDevice() int
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceCreate(props int) int
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceGetID(surface int) i32
+extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceCreateMachPort(surface int) i32
+extern c "/usr/lib/libSystem.B.dylib" fn getpid() i32
+extern c "/usr/lib/libSystem.B.dylib" fn task_self_trap() i32
+extern c "/usr/lib/libSystem.B.dylib" fn task_get_special_port(task int, which int, port int) i32
+extern c "/usr/lib/libSystem.B.dylib" fn bootstrap_look_up(bootstrap int, name *u8, port int) i32
+
+extern c "/usr/lib/libSystem.B.dylib" fn mach_msg(
+    msg int,
+    option int,
+    send_size int,
+    receive_size int,
+    receive_name int,
+    timeout int,
+    notify int,
+) i32
 
 ## Why the GPU could not draw.
 pub error struct MetalError "{self.why}"
@@ -249,11 +265,12 @@ fn texture(device int, format int, w int, h int, samples int) int
         msg1(desc, "setStorageMode:", 2)
     msg1(device, "newTextureWithDescriptor:", desc)
 
-## A GPU surface another process can show: the IOSurface's number, by which the
-## app host finds it, and the texture the GPU draws into.
+## A GPU surface another process can show: the IOSurface, its number, by which
+## the app's lines name it, and the texture the GPU draws into.
 pub struct Shared
     pub id int
     pub texture int
+    surface int
 
 fn number(n int) int
     msg1(class_of("NSNumber"), "numberWithLongLong:", n)
@@ -268,8 +285,6 @@ pub fn Metal.shared(mut self, w int, h int) Shared ! MetalError
     msg2(props, "setObject:forKey:", number(4), ns_string("IOSurfaceBytesPerElement"))
     # The four-character code 'BGRA'.
     msg2(props, "setObject:forKey:", number(1111970369), ns_string("IOSurfacePixelFormat"))
-    # The host is another process and looks the surface up by number.
-    msg2(props, "setObject:forKey:", number(1), ns_string("IOSurfaceIsGlobal"))
     mut surface := 0
     unsafe
         surface = IOSurfaceCreate(props)
@@ -291,7 +306,64 @@ pub fn Metal.shared(mut self, w int, h int) Shared ! MetalError
     mut id := 0
     unsafe
         id = IOSurfaceGetID(surface).to_int()
-    Shared(id: id, texture: target)
+    Shared(id: id, texture: target, surface: surface)
+
+## A name no other program uses, for the app host to receive surfaces under.
+pub fn port_name() str
+    unsafe
+        "us.voltare.ail.gfx3d.{getpid().to_int()}.{time.mono_ns()}"
+
+fn word_address(words List[int]) int
+    unsafe
+        block := mem.alloc(words.len().max(1), 0)
+        for i in 0..words.len()
+            block.offset(i).write(words[i])
+        address(mem.cast(block, 0.to_u8()))
+
+fn ptr_of(a int) *u8
+    unsafe
+        cell := mem.alloc(1, 0)
+        cell.write(a)
+        p := mem.cast(cell, mem.null()).read()
+        mem.free(cell)
+        p
+
+## Gives the program that receives under `name` the right to draw from `s`: a
+## Mach message carrying the surface's port, with the surface's number as its id.
+## An IOSurface is not found by its number alone in another process.
+pub fn send_surface(name str, s Shared) ! MetalError
+    unsafe
+        cell := mem.alloc(1, 0)
+        out := address(mem.cast(cell, 0.to_u8()))
+        # TASK_BOOTSTRAP_PORT is 4.
+        if task_get_special_port(task_self_trap().to_int(), 4, out).to_int() != 0
+            mem.free(cell)
+            return MetalError(why: "std.gfx3d.9: no bootstrap port")
+        bootstrap := cell.read() & 4294967295
+        cell.write(0)
+        text := mem.cstr(name)
+        found := bootstrap_look_up(bootstrap, text, out).to_int()
+        mem.free(text)
+        to := cell.read() & 4294967295
+        mem.free(cell)
+        if found != 0
+            return MetalError(why: "std.gfx3d.9: the app host is not receiving surfaces ({found})")
+        port := IOSurfaceCreateMachPort(s.surface).to_int() & 4294967295
+        # Five words: the header's bits (complex, copy the send right: 0x80000013)
+        # and size (40); remote and local ports; voucher and id; one descriptor
+        # and its port; then padding, and disposition 17 (move the send right).
+        message := word_address([
+            0x80000013 | (40 << 32),
+            to,
+            s.id << 32,
+            1 | (port << 32),
+            17 << 48,
+        ])
+        # MACH_SEND_MSG 1, MACH_SEND_TIMEOUT 0x10, one second.
+        sent := mach_msg(message, 0x11, 40, 0, 0, 1000, 0).to_int()
+        mem.free(ptr_of(message))
+        if sent != 0
+            return MetalError(why: "std.gfx3d.9: cannot send a surface to the app host ({sent})")
 
 fn Metal.resize(mut self, w int, h int) ! MetalError
     if self.w == w and self.h == h

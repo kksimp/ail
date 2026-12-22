@@ -18,7 +18,7 @@ AIL had GPU compute and 2D drawing, but no meshes, camera, depth buffer, lightin
 
 **Hardware pipelines, written in AIL.** The renderer is AIL over the platform's graphics API: Metal on macOS, Vulkan on Linux and Windows. The app host draws no 3D. A CPU rasteriser with the same rules runs where there is no supported GPU and is the reference for the GPU backends.
 
-**Frames go from the GPU to the window with no copy.** The host is a separate process, so the two share GPU memory: an IOSurface on macOS (the host sets it as a layer's contents under the canvas's ops), a shared NT handle on Windows, a dma-buf on Linux. The program waits for the GPU, then sends the surface's number. Three surfaces are used in turn. The shared-memory route of ADR 0957 stays for hosts and renderers without this, and `AIL_3D_PRESENT=copy` selects it for comparison.
+**Frames go from the GPU to the window with no copy.** The host is a separate process, so the two share GPU memory: an IOSurface on macOS (the host sets it as a layer's contents under the canvas's ops), a shared NT handle on Windows, a dma-buf on Linux. An IOSurface reaches the host as a Mach port, sent once over a name the host takes at the program's request. The program waits for the GPU, then names the surface by its number. Three surfaces are used in turn. The shared-memory route of ADR 0957 stays for hosts and renderers without this, and `AIL_3D_PRESENT=copy` selects it for comparison.
 
 **The 3D view is a `std.app` canvas.** Panels and controls are ordinary nodes, the canvas's ops are drawn over the picture, and its mouse, wheel and key events arrive as usual.
 
@@ -42,4 +42,4 @@ AIL had GPU compute and 2D drawing, but no meshes, camera, depth buffer, lightin
 
 ## Consequences
 
-`IOSurfaceIsGlobal` lets any process of the same user that guesses the number read the frame; Apple marks it deprecated. A later change can pass the surface over a Mach port instead. Frame pacing on the shared route follows a `CVDisplayLink`. The two routes' frame rates are still to be measured.
+Finding an IOSurface by its number alone (`IOSurfaceIsGlobal`, deprecated) did not work between the two processes on the Mac this was tested on, which is why the port is passed. Frame pacing on the shared route follows a `CVDisplayLink`. On the test Mac both routes reach the display's 60 frames a second at 1100 by 700; drawing alone takes about 3 ms a frame into a shared surface and 40 ms with read-back.

@@ -231,6 +231,11 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 Surfaces.present(obj)
                 continue
             }
+            if kind == "gpuport" {
+                // std.gfx3d.9: receive the surfaces the program is about to send.
+                GpuSurfaces.listen(obj)
+                continue
+            }
             if kind == "gpu" {
                 // std.gfx3d.9: show a frame the program's GPU drew into an IOSurface.
                 GpuSurfaces.present(obj)
