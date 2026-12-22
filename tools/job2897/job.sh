@@ -40,12 +40,17 @@ step "case std_gpu_conv2d" one tests/cases/std_gpu_conv2d.ail
 step "case std_gpu_dense" one tests/cases/std_gpu_dense.ail
 step "case std_gpu_conv" one tests/cases/std_gpu_conv.ail
 if [ "$mode" = mac ]; then
-    step "bench Metal" ./ail run tools/gpu/layer/conv2dbench.ail
+    step "bench Metal, 2-D convolution" ./ail run tools/gpu/layer/conv2dbench.ail
+    step "bench Metal, dense" ./ail run tools/gpu/layer/densebench.ail
 fi
 if [ "$mode" = cuda ]; then
     sed 's/gpu\.open()/gpu.open_cuda()/' tests/cases/std_gpu_conv2d.ail >"$log/cuda_conv2d.ail"
     cp tests/cases/std_gpu_conv2d.out "$log/cuda_conv2d.out"
     step "case on CUDA" one "$log/cuda_conv2d.ail"
+    sed 's/gpu\.open()/gpu.open_cuda()/' tests/cases/std_gpu_dense.ail >"$log/cuda_dense.ail"
+    cp tests/cases/std_gpu_dense.out "$log/cuda_dense.out"
+    step "dense case on CUDA" one "$log/cuda_dense.ail"
+    step "bench CUDA, dense" ./ail run tools/gpu/layer/densebench.ail cuda
     step "bench CUDA" ./ail run tools/gpu/layer/conv2dbench.ail cuda
     step "bench CUDA, no tensor cores" env AIL_GPU_CUDA_MMA=0 ./ail run tools/gpu/layer/conv2dbench.ail cuda
 fi
