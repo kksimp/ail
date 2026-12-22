@@ -104,8 +104,9 @@ fn main() ! font.FontError
         out = font.paint(out, m, 100, 200 + k, 0xffffff80)
     print("2867 paint x20 {(time.mono_ns() - t) / 1000} us {out.pixel(300, 190)}")
 EOP
-sed -e '/^    t = /,$d' "$o/paint.ail" > "$o/into.ail"
+cp "$o/paint.ail" "$o/into.ail"
 cat >> "$o/into.ail" <<'EOP'
+    t = time.mono_ns()
     mut px := img.pixels.to_list()
     for k in 0..20
         font.paint_into(mut px, 1080, m, 100, 200 + k, 0xffffff80)
