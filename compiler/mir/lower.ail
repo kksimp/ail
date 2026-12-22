@@ -270,20 +270,9 @@ pub fn lower_package(input List[Source], rt ast.Program?) Module ! Problems
 pub fn lower_package_with(input List[Source], rt ast.Program?, lazy int) Module ! Problems
     lower_package_par(input, rt, lazy, Set[str]())
 
-## One round of `lower_package_par` (lower_flat.ail): `flat0` says which structs
-## lists hold as objects. A round that finds more of them stops before the
-## runtime is lowered and returns no module.
-fn lower_round(
-    input List[Source],
-    rt ast.Program?,
-    lazy int,
-    pooled Set[str],
-    flat0 FlatState,
-) FlatRound ! Problems
-    # The lowering's own state (the `Lower`, its copy of the sources and of every function) ends with
-    # `lower_unoptimized`, so the passes below run without it: it was about a fifth of the compiler's peak
-    # live bytes when it built itself.
-    mut m := Module(
+## A module with nothing in it, for a lowering to fill.
+pub fn empty_module() Module
+    Module(
         path: "",
         funcs: [],
         strs: [],
@@ -293,12 +282,16 @@ fn lower_round(
         file_lines: [],
         notes: [],
     )
-    r := lower_unoptimized(input, rt, lazy, pooled, flat0, mut m)?
-    if m.funcs.len() == 0
-        # The round found structs to box (`r.m` is none), or `m` was never filled.
-        return r
+
+## The module passes, on what `lower_sources` left in `m`, and the problems they find (none in a compiler that
+## works). They need neither the sources nor the lowering's own state (the `Lower`, its copy of the sources and of
+## every function). A caller that lets those go first keeps them out of the compiler's peak: they are the frames of
+## functions that have returned (`compile_fresh`, #2896).
+pub fn optimize(mut m Module) List[Problem]
+    build_phase("lowered")
     inline_module(mut m)
     mark_recursion(mut m)
+    build_phase("optimized")
     mut errs := List[Problem]()
     for f in m.funcs
         for err in verify(f)
@@ -307,11 +300,9 @@ fn lower_round(
                 pos: ast.Pos(line: 1, col: 1),
                 message: "internal error: invalid MIR after inlining: {f.name}: {err}",
             ))
-    if errs.len() > 0
-        return Problems(items: errs, files: [m.path for _ in errs])
-    FlatRound(m: m, boxed: r.boxed, why: r.why)
+    errs
 
-## One round of lowering into `m`, before the module passes (`lower_round`); `m` keeps no functions when
+## One round of lowering into `m`, before the module passes (`optimize`); `m` keeps no functions when
 ## the round found structs to box.
 fn lower_unoptimized(
     input List[Source],
@@ -421,6 +412,7 @@ fn lower_unoptimized(
         flat: flat0,
         lay: new_layouts(taken_fields(srcs)),
     )
+    build_phase("sources prepared")
     l.note_lazy_names(srcs)
     for src in srcs
         l.file_aliases.push(aliases_of(src.prog))
@@ -491,8 +483,9 @@ fn lower_unoptimized(
     l.build_task_fns()
     l.gen_task_dispatch()
     l.stamp_problems()
+    build_phase("functions lowered")
     if l.flat.grew
-        return FlatRound(m: none, boxed: l.flat.boxed, why: l.flat.why)
+        return FlatRound(boxed: l.flat.boxed, why: l.flat.why)
     if r := rt
         l.lower_rt(r)
         l.gc_mode_pick(r)
@@ -505,17 +498,24 @@ fn lower_unoptimized(
             files: [srcs[l.problem_files[k]].path for k in order],
         )
     l.flat_report()
+    # Taken over, not copied (lower_steal.ail): `l` lives until this function returns.
+    lowered := l.funcs
+    l.funcs = []
+    texts := l.strs
+    l.strs = []
+    traps := l.sites
+    l.sites = []
     m = Module(
         path: srcs[0].path,
-        funcs: l.funcs,
-        strs: l.strs,
-        sites: l.sites,
+        funcs: lowered,
+        strs: texts,
+        sites: traps,
         lines: srcs[0].text.lines(),
         files: [src.path for src in srcs],
         file_lines: [src.text.lines() for src in srcs],
         notes: l.tk.notes,
     )
-    FlatRound(m: none, boxed: l.flat.boxed, why: l.flat.why)
+    FlatRound(boxed: l.flat.boxed, why: l.flat.why)
 
 ## The runtime functions the code generators call by name, besides those
 ## the MIR calls.
