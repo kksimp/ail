@@ -27,8 +27,12 @@ Measured with `tools/gpu/layer/ditbench.ail` on an M2, made-up weights, one run,
 | Attention | 12 windowed layers on `dit.attn`, 17.3 ms a layer | 39 ms in all (`16 1 8 kf qt win`, half queries), 44 ms with f32 queries |
 
 The products miss kksimp/ail#2901's 390 ms. For Q8_0 the step's loops are unrolled in full: with them rolled that shape
-took 470 ms, and it was 510 ms with loads ahead of the products (`tools/gpu/layer/gemmprobe.ail` times the kernel with parts
-removed). Several other tile shapes took 4 to 8 times as long before the unrolling, so a caller names the shape.
+took 470 ms, and it was 510 ms with loads ahead of the products. A sweep of about 120 shapes after the unrolling found none
+faster; many take several times as long, so a caller names the shape. Reading the weights from a half-precision copy, so
+nothing is unpacked, gained under 6% with loads ahead, so no repacked layout is built.
+
+With made-up weights, all GPU jobs of the 24 layers in one `run_all` (`tools/gpu/layer/ditstep.ail`) took 475 ms against 873
+before. Ail-LLM's real step was 926 ms before; its time after is not yet measured.
 
 ## Rejected alternatives
 
