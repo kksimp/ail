@@ -22,7 +22,9 @@ fn place_steps(e ast.Expr) List[str]
                 out.push(".{f}")
             out
         Index(r, ix, _) =>
-            mut out := if is_range(ix) then [] else place_steps(r)
+            if is_range(ix)
+                return []
+            mut out := place_steps(r)
             if out.len() > 0
                 out.push("[]")
             out
@@ -100,7 +102,11 @@ fn Lower.drop_parted_expr(self, place List[str], e ast.Expr) ast.Expr
         Match(scrutinee, arms, pos) =>
             mut kept := List[ast.Arm]()
             for a in arms
-                kept.push(ast.Arm(pat: a.pat, guard: a.guard, body: self.drop_parted(place, a.body)))
+                kept.push(ast.Arm(
+                    pat: a.pat,
+                    guard: a.guard,
+                    body: self.drop_parted(place, a.body),
+                ))
             ast.Expr.Match(scrutinee, kept, pos)
         Method(recv, name, npos, args) =>
             if name != "push" or args.len() != 1 or args[0].mutable or not self.parted(place, recv)
