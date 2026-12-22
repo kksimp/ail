@@ -634,9 +634,12 @@ one of the channels has a value waiting and returns its index in `chans`;
 when several do, the lowest index. It takes no value: `chans[i].recv()` then
 returns the value at once. It returns `none` when every channel is closed
 and empty, and in a cancelled task (`conc.cancel.2`). The channels may be
-a child's `out`, `err` (`std.proc.5`) and ordinary channels of one element
-type. Other tasks run while it waits; when none can, it is a deadlock
-(`conc.task.7`) unless a child's stream could still wake it. *(ADR 0427)*
+a child's `out`, `err` (`std.proc.5`), a signal channel (`std.os.1`) and
+ordinary channels of one element type. A signal channel never closes by
+itself, so beside other channels it doesn't count: `none` comes once every
+other channel is closed and empty and no signal waits. Other tasks run while it waits; when none can, it is a deadlock
+(`conc.task.7`) unless a child's stream or a signal could still wake it.
+*(ADR 0427, ADR 1667)*
 
 ```ail norun rules=conc.select.1
 # norun: the order of the two streams depends on how the child's writes race, so
@@ -752,7 +755,8 @@ fn main()
 `select`'s receive arms is closed and empty, so a loop around a `select` can
 end. Until then a closed, empty channel's arm never runs and the other arms
 go on. A `select` with a receive arm MUST have exactly one `closed` arm, and
-one without a receive arm MUST NOT have one. *(ADR 1102)*
+one without a receive arm MUST NOT have one. An open signal channel beside
+other receive arms doesn't count, as in `conc.select.1`. *(ADR 1102, ADR 1667)*
 
 ```ail error=conc.select.5
 fn main()
