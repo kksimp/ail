@@ -3,7 +3,7 @@
 # run in turn. Not for merge. From the repository root: bash tools/job2988/mac.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-base=ccd17f54c
+base=ccd17f54f5c067318f88f8fdcf48877c7830fde1
 out=$(mktemp -d)
 restore() { git checkout -q HEAD -- std/gpu/dense.ail std/gpu/conv.ail; rm -rf "$out"; }
 trap restore EXIT
