@@ -2435,6 +2435,37 @@ fn main()
     print(out)                           # [21.0, 32.0, 43.0]
 ```
 
+**type.bytes.102** — *(experimental)* `out.attend_full_f32(q, qb, rows, hd, n, ks, kb, step, vs, vb, vstep, scale)` on a
+`mut` `List[float]` pushes the attention outputs of `rows` query rows of `hd` numbers (row `r` is
+`q[qb + r * hd..][..hd]`, rounded to `f32`) over all of positions `0..n`: `rows * hd` numbers, row `r`'s before row
+`r + 1`'s, each an `f32` widened exactly. The cache is `attend_f32`'s (`type.bytes.65`): `ks` and `vs` are `List[bytes]` in
+blocks of 16 positions of little-endian `f32` numbers, position `16 * j + t` with its key at
+`ks[j][kb + t * step..][..4 * hd]` and its value at `vs[j][vb + t * vstep..][..4 * hd]`. There is no causal limit, window,
+soft cap or ALiBi slope. Every operation is one correctly rounded `f32` operation, `scale` first rounded to `f32`;
+`fma(a, b, c)` is `a * b + c` rounded once. For each row: the score of position `t` is `s[t] = d * scale`, `d` fused in order
+from 0.0 (`d = fma(q[i], k[t][i], d)`); `m` is the largest score; the weights are `e[t] = exp32(s[t] - m)` (`std.gpu.26`);
+`l` adds them in order of `t` from 0.0; `o[i]` starts from 0.0 and takes `o[i] = fma(e[t], v[t][i], o[i])` in order of `t`; the
+outputs are `o[i] / l`. The order differs from `attend_f32`'s, which rescales block by block, so the last bits can differ
+from its results. When every number and score is finite the results are the same bits on every target, however many threads
+the caller uses: a row does not depend on the other rows of the call. The kernel computes sixteen rows at a time and lays
+out the keys and values once a call, so it is meant for many rows a call. `rows` outside 1 to 2^20, `hd` outside 1 to 65536,
+`n` outside 1 to 2^24, a negative offset or stride, a query row past the end of `q`, a missing block, or a key or value row
+outside its bytes traps. *(ADR 1683)*
+
+```ail rules=type.bytes.102
+fn main()
+    mut kb := List[u8]()
+    for x in [1.0, 0.0, 0.0, 1.0]
+        kb.push_f32_le(x)
+    mut vb := List[u8]()
+    for x in [2.0, 20.0, 4.0, 40.0]
+        vb.push_f32_le(x)
+    mut out := List[float]()
+    # One row against two positions with equal scores: the mean of the two values.
+    out.attend_full_f32([1.0, 1.0], 0, 1, 2, 2, [bytes.from_list(kb)], 0, 8, [bytes.from_list(vb)], 0, 8, 1.0)
+    print(out)                           # [3.0, 30.0]
+```
+
 **type.bytes.57** — *(experimental)* An 8-bit key and value cache in Q8_0 blocks (34 bytes: a little-endian half-precision
 scale `d`, then 32 `i8` weights, the block of `type.bytes.25`). `out.push_q8_0(xs)` on a `mut` `List[u8]` appends one block
 for each 32 numbers of the `List[float]` `xs`, in order. For a block, `h` is each number rounded to half precision
