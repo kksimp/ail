@@ -5,6 +5,10 @@ cd "$(dirname "$0")/../.."
 step() { echo "== $*"; }
 fail=0
 run() { step "$*"; "$@" || { echo "FAILED: $*"; fail=1; }; }
+step "format (prints what fmt would change)"
+./ail fmt std/gfx3d/*.ail tools/job3d/*.ail tests/cases/std_gfx3d_scene.ail std/gfx/host.ail
+git diff
+git checkout -q -- std tools/job3d tests/cases
 step case
 ./ail run tests/cases/std_gfx3d_scene.ail > /tmp/gfx3d_case.out 2>&1
 diff tests/cases/std_gfx3d_scene.out /tmp/gfx3d_case.out && echo case ok || { echo "FAILED: case"; fail=1; }
