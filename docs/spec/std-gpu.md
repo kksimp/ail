@@ -1019,6 +1019,17 @@ RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the
 and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
 The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR 1677)*
 
+`TokenLayer.moe` (one `TokenMoe`, or none) makes the feed-forward a mixture of experts: the router's product, then for each
+token the `used` best of `n` experts (`kquant.ExpertShape`: `gating` 0 the softmax of the router's logits, 1 their sigmoid, 2
+the best logits with the softmax over the picked ones; `sel_bias` added to pick, not to weigh; `norm` the weights over
+their sum, then times `scale`), their gated products (`act` 0 SiLU, 1 GELU in its tanh form, 4 ReLU, 5 `y * sigmoid(1.702 y)
+* (clamp(u, -7, 7) + 1)` with `y = min(g, 7)`) and the weighted sum. The expert matrices stay stacked as GGUF's `ffn_*_exps`,
+one part each in any format of std.gpu.53, a fused gate and up by `stride`, `goff` and `uoff`. The layer's `gu` and `down` are
+then the shared expert's, times the sigmoid of `sh_gate`'s product with the input where given, or `no_mat(dev)`; their width
+may differ from `TokenCfg.ffn`, the widest. `raw`: the router reads the layer's input. The kernels (`kquant.open_experts`,
+tools/gpu/msl/experts.h) are one thread a number with no SIMD-group operations, for a step and for a batch.
+tests/cases/std_gpu_token_moe.ail checks four such models as std_gpu_token_ln.ail does. *(ADR 1677)*
+
 **std.gpu.63** — *(experimental)* Residual scale and missing pre-norms. `TokenCfg.res_scale` (default 1) multiplies the
 attention's and the feed-forward's outputs, after their post norms, before each is added to the residual;
 `TokenLayer.pre1` and `pre2` (default true) say whether the RMSNorm `ln1` comes before the attention and `ln2` before the

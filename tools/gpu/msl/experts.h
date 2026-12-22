@@ -1,4 +1,4 @@
-// A mixture-of-experts feed-forward (std.gpu.70), after gemmb.h in one library (its `gb_w_FMT` dequantise 32 weights). The
+// A mixture-of-experts feed-forward (std.gpu.62), after gemmb.h in one library (its `gb_w_FMT` dequantise 32 weights). The
 // expert matrices are stacked: expert `e`'s rows follow expert `e - 1`'s, as GGUF's `ffn_*_exps` have them.
 
 // Each token's picked experts from the router's logits `lg` (`n` a token) into `ids` and their weights `wt` (`used` a token,

@@ -397,11 +397,11 @@ pub struct TokenLayer
     ## whose activation is `TokenCfg.act` (0 SiLU, 1 GELU in its tanh form, 2 ReLU squared, 3 GELU in
     ## its erf form, 4 ReLU) (std.gpu.64).
     pub gated bool = true
-    ## The layer's mixture of experts (std.gpu.70), one entry; empty for none. `gu` and `down` are then the shared expert's,
+    ## The layer's mixture of experts (std.gpu.62), one entry; empty for none. `gu` and `down` are then the shared expert's,
     ## whose output joins the experts' sum, or `no_mat` where there is none.
     pub moe List[TokenMoe] = []
 
-## A mixture-of-experts feed-forward (std.gpu.70): the router (`n` rows), and the stacked gate, up and down matrices of the
+## A mixture-of-experts feed-forward (std.gpu.62): the router (`n` rows), and the stacked gate, up and down matrices of the
 ## experts, one part each in a format of `upload_kmat` (a fused gate and up: the same matrix twice, with the shape's offsets).
 pub struct TokenMoe
     pub shape kquant.ExpertShape
@@ -416,7 +416,7 @@ pub struct TokenMoe
     ## The router reads the layer's input, before the attention, not the feed-forward's.
     pub raw bool = false
 
-## The matrix of a layer without that product (std.gpu.70): no rows.
+## The matrix of a layer without that product (std.gpu.62): no rows.
 pub fn no_mat(dev gpu.Device) QMat ! gpu.GpuError
     b := dev.buffer(4)?
     QMat(rows: 0, cols: 0, w: b, sc: b, bi: b, bias: b, has_bias: false)
@@ -447,12 +447,12 @@ fn moe_bufs(
             for q in [m.gate, m.up, m.down]
                 assert(
                     q.kparts.len() == 1 and not q.has_bias,
-                    "std.gpu.70: the experts' matrices are one part each of a GGUF format, with no bias",
+                    "std.gpu.62: the experts' matrices are one part each of a GGUF format, with no bias",
                 )
                 fmts.push(q.kparts[0].fmt)
             assert(
                 m.gate.kparts[0].fmt == m.up.kparts[0].fmt and m.shape.dim == c.dim,
-                "std.gpu.70: the gate and up are in one format, and shape.dim is the model's",
+                "std.gpu.62: the gate and up are in one format, and shape.dim is the model's",
             )
             n = n.max(m.shape.n)
             used = used.max(m.shape.used)
@@ -572,7 +572,7 @@ struct OptDec
     lnfb gpu.Buffer
     ## The heads' ALiBi slopes (std.gpu.65; one unread number for none).
     slopes gpu.Buffer
-    ## The experts' kernels and buffers (std.gpu.70), one entry; empty where no layer has experts.
+    ## The experts' kernels and buffers (std.gpu.62), one entry; empty where no layer has experts.
     moe List[MoeBufs]
 
 ## The command buffers `STEP_AHEAD` encoded for the next token, one set for each value of the options it was asked with.
@@ -1864,7 +1864,7 @@ pub struct Prefiller
     ## `head_rms_tok_f32`, `geglu_tok_f32`, `attn_scores_opt_tok_f32` and `add_scale_f32`, compiled at open for a model with
     ## options.
     opt_ps List[gpu.Pipeline]
-    ## `OptDec.moe` for `nmax` tokens (std.gpu.70).
+    ## `OptDec.moe` for `nmax` tokens (std.gpu.62).
     moe List[MoeBufs]
     # std.gpu.51, `submit`: the second set of a pass's inputs (the residual stream and the rotation tables), so a pass writes
     # one set while the device still runs a submitted pass over the other, and the passes submitted and not yet waited for,
@@ -1889,7 +1889,7 @@ struct LayerOpts
     post2 gpu.Buffer
     ln1b gpu.Buffer
     ln2b gpu.Buffer
-    ## The experts' `sel_bias` and `sh_gate` (std.gpu.70).
+    ## The experts' `sel_bias` and `sh_gate` (std.gpu.62).
     sel gpu.Buffer
     shg gpu.Buffer
 
