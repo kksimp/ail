@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Checks that a std.gfx window's canvas is exactly the surface it asked for
-# (ADR 0957, std.gfx.6): opens a 320x240 game for a few seconds on the Mac, reads
+# Checks that a std.gfx window's canvas is exactly the surface it asked for and
+# that the window fits it (ADR 0957, std.gfx.6): opens a 400x300 game for a few seconds on the Mac, reads
 # the host's report, and fails unless canvas == surface in points.
 #   tools/app-host/macos/gfx-size-check.sh
 # Opens a window briefly; run it on the Mac only, with the designer's OK.
@@ -30,7 +30,7 @@ impl gfx.Game for Square
 
 fn main()
     mut s := Square(x: 0.0)
-    host.run(mut s, "size check", 320, 240) else err
+    host.run(mut s, "size check", 400, 300) else err
         print(err.why)
 AIL
 
@@ -48,6 +48,6 @@ fi
 line="$(head -n 1 "$tmp/report")"
 echo "$line"
 case "$line" in
-    *"surface=320x240 canvas=320x240 "*) echo "gfx-size-check: ok" ;;
-    *) echo "gfx-size-check: the canvas is not the surface"; exit 1 ;;
+    *"surface=400x300 canvas=400x300 "*" window=416x316") echo "gfx-size-check: ok" ;;
+    *) echo "gfx-size-check: the canvas is not the surface, or the window does not fit it"; exit 1 ;;
 esac
