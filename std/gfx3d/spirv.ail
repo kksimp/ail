@@ -1,0 +1,228 @@
+## std.gfx3d.spirv (spec std.gfx3d.10; ADR 1692): the two shaders of the Vulkan
+## renderer as SPIR-V words. They are the functions `mesh_v` and `mesh_f` of
+## std.gfx3d.metal, with their inputs packed into the 128 bytes of push
+## constants every Vulkan device has:
+##
+##     mat4 mvp                          clip from the mesh
+##     vec4 n0, n1, n2                   the normal matrix's columns; w: the light's direction times its strength
+##     vec4 color                        rgb; w: ambient plus glow
+
+## A module being written: the words and the next free id.
+struct Module
+    words List[int]
+    next int
+
+fn Module.id(mut self) int
+    self.next += 1
+    self.next - 1
+
+fn Module.op(mut self, code int, args List[int])
+    self.words.push((args.len() + 1) * 65536 + code)
+    self.words.extend(args)
+
+## The words of the name "main".
+MAIN_A := 0x6E69616D
+
+## The ids of the types and constants both shaders use.
+struct Base
+    void_t int
+    fn_t int
+    float_t int
+    v3 int
+    v4 int
+    mat4 int
+    block int
+    push_block int
+    push_var int
+    int_t int
+    push_v4 int
+    push_mat4 int
+    c0 int
+    c1 int
+    c2 int
+    c3 int
+    c4 int
+    one int
+    zero int
+
+fn base_of(mut m Module) Base
+    Base(
+        void_t: m.id(),
+        fn_t: m.id(),
+        float_t: m.id(),
+        v3: m.id(),
+        v4: m.id(),
+        mat4: m.id(),
+        block: m.id(),
+        push_block: m.id(),
+        push_var: m.id(),
+        int_t: m.id(),
+        push_v4: m.id(),
+        push_mat4: m.id(),
+        c0: m.id(),
+        c1: m.id(),
+        c2: m.id(),
+        c3: m.id(),
+        c4: m.id(),
+        one: m.id(),
+        zero: m.id(),
+    )
+
+## The layout of the push constant block.
+fn decorate_block(mut m Module, b Base)
+    # OpDecorate is 71, OpMemberDecorate 72; Block 2, ColMajor 5, MatrixStride 7, Offset 35.
+    m.op(71, [b.block, 2])
+    m.op(72, [b.block, 0, 5])
+    m.op(72, [b.block, 0, 35, 0])
+    m.op(72, [b.block, 0, 7, 16])
+    for i in 1..5
+        m.op(72, [b.block, i, 35, 48 + i * 16])
+
+fn declare_types(mut m Module, b Base)
+    m.op(19, [b.void_t])
+    m.op(33, [b.fn_t, b.void_t])
+    m.op(22, [b.float_t, 32])
+    m.op(23, [b.v3, b.float_t, 3])
+    m.op(23, [b.v4, b.float_t, 4])
+    m.op(24, [b.mat4, b.v4, 4])
+    m.op(30, [b.block, b.mat4, b.v4, b.v4, b.v4, b.v4])
+    # Storage classes: Input 1, Output 3, PushConstant 9.
+    m.op(32, [b.push_block, 9, b.block])
+    m.op(59, [b.push_block, b.push_var, 9])
+    m.op(21, [b.int_t, 32, 1])
+    m.op(32, [b.push_v4, 9, b.v4])
+    m.op(32, [b.push_mat4, 9, b.mat4])
+    m.op(43, [b.int_t, b.c0, 0])
+    m.op(43, [b.int_t, b.c1, 1])
+    m.op(43, [b.int_t, b.c2, 2])
+    m.op(43, [b.int_t, b.c3, 3])
+    m.op(43, [b.int_t, b.c4, 4])
+    # 1.0 and 0.0 as bits.
+    m.op(43, [b.float_t, b.one, 0x3F800000])
+    m.op(43, [b.float_t, b.zero, 0])
+
+fn result(mut m Module, code int, kind int, args List[int]) int
+    id := m.id()
+    mut all := [kind, id]
+    all.extend(args)
+    m.op(code, all)
+    id
+
+## Member `member` of the push constants.
+fn load_push(mut m Module, b Base, member int, ptr int, kind int) int
+    # OpAccessChain is 65, OpLoad 61.
+    chain := result(mut m, 65, ptr, [b.push_var, member])
+    result(mut m, 61, kind, [chain])
+
+fn finish(m Module) List[int]
+    # Magic, version 1.0, generator, bound, schema.
+    mut out := [0x07230203, 0x00010000, 0, m.next, 0]
+    out.extend(m.words)
+    out
+
+## The vertex shader: location 0 the position, 1 the normal.
+pub fn vertex_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    pos := m.id()
+    nrm := m.id()
+    out_pos := m.id()
+    out_n := m.id()
+    b := base_of(mut m)
+    in_v3 := m.id()
+    out_v4_t := m.id()
+    out_v3_t := m.id()
+    # OpCapability Shader; OpMemoryModel Logical GLSL450; OpEntryPoint Vertex.
+    m.op(17, [1])
+    m.op(14, [0, 1])
+    m.op(15, [0, entry, MAIN_A, 0, pos, nrm, out_pos, out_n])
+    # Location is decoration 30, BuiltIn 11 (Position 0).
+    m.op(71, [pos, 30, 0])
+    m.op(71, [nrm, 30, 1])
+    m.op(71, [out_pos, 11, 0])
+    m.op(71, [out_n, 30, 0])
+    decorate_block(mut m, b)
+    declare_types(mut m, b)
+    m.op(32, [in_v3, 1, b.v3])
+    m.op(32, [out_v4_t, 3, b.v4])
+    m.op(32, [out_v3_t, 3, b.v3])
+    m.op(59, [in_v3, pos, 1])
+    m.op(59, [in_v3, nrm, 1])
+    m.op(59, [out_v4_t, out_pos, 3])
+    m.op(59, [out_v3_t, out_n, 3])
+    # OpFunction, OpLabel.
+    m.op(54, [b.void_t, entry, 0, b.fn_t])
+    m.op(248, [m.id()])
+    p := result(mut m, 61, b.v3, [pos])
+    n := result(mut m, 61, b.v3, [nrm])
+    mvp := load_push(mut m, b, b.c0, b.push_mat4, b.mat4)
+    # OpCompositeExtract 81, OpCompositeConstruct 80, OpMatrixTimesVector 145, OpStore 62.
+    px := result(mut m, 81, b.float_t, [p, 0])
+    py := result(mut m, 81, b.float_t, [p, 1])
+    pz := result(mut m, 81, b.float_t, [p, 2])
+    p4 := result(mut m, 80, b.v4, [px, py, pz, b.one])
+    clip := result(mut m, 145, b.v4, [mvp, p4])
+    m.op(62, [out_pos, clip])
+    mut sum := 0
+    for i, member in [b.c1, b.c2, b.c3].enumerate()
+        col := load_push(mut m, b, member, b.push_v4, b.v4)
+        # OpVectorShuffle 79, OpVectorTimesScalar 142, OpFAdd 129.
+        col3 := result(mut m, 79, b.v3, [col, col, 0, 1, 2])
+        along := result(mut m, 81, b.float_t, [n, i])
+        part := result(mut m, 142, b.v3, [col3, along])
+        sum = if i == 0 then part else result(mut m, 129, b.v3, [sum, part])
+    m.op(62, [out_n, sum])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The fragment shader: the lit color.
+pub fn fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    in_n := m.id()
+    out_c := m.id()
+    glsl := m.id()
+    b := base_of(mut m)
+    in_v3 := m.id()
+    out_v4_t := m.id()
+    m.op(17, [1])
+    # OpExtInstImport "GLSL.std.450".
+    m.op(11, [glsl, 0x4C534C47, 0x6474732E, 0x3035342E, 0])
+    m.op(14, [0, 1])
+    m.op(15, [4, entry, MAIN_A, 0, in_n, out_c])
+    # OpExecutionMode OriginUpperLeft.
+    m.op(16, [entry, 7])
+    m.op(71, [in_n, 30, 0])
+    m.op(71, [out_c, 30, 0])
+    decorate_block(mut m, b)
+    declare_types(mut m, b)
+    m.op(32, [in_v3, 1, b.v3])
+    m.op(32, [out_v4_t, 3, b.v4])
+    m.op(59, [in_v3, in_n, 1])
+    m.op(59, [out_v4_t, out_c, 3])
+    m.op(54, [b.void_t, entry, 0, b.fn_t])
+    m.op(248, [m.id()])
+    n := result(mut m, 61, b.v3, [in_n])
+    # OpExtInst 12: Normalize 69, FMax 40. OpDot 148, OpFNegate 127.
+    unit := result(mut m, 12, b.v3, [glsl, 69, n])
+    mut parts := List[int]()
+    for member in [b.c1, b.c2, b.c3]
+        col := load_push(mut m, b, member, b.push_v4, b.v4)
+        parts.push(result(mut m, 81, b.float_t, [col, 3]))
+    color := load_push(mut m, b, b.c4, b.push_v4, b.v4)
+    dir := result(mut m, 80, b.v3, parts)
+    facing := result(mut m, 127, b.float_t, [result(mut m, 148, b.float_t, [unit, dir])])
+    lambert := result(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
+    base := result(mut m, 81, b.float_t, [color, 3])
+    lit := result(mut m, 129, b.float_t, [base, lambert])
+    rgb := result(mut m, 79, b.v3, [color, color, 0, 1, 2])
+    shaded := result(mut m, 142, b.v3, [rgb, lit])
+    r := result(mut m, 81, b.float_t, [shaded, 0])
+    g := result(mut m, 81, b.float_t, [shaded, 1])
+    bl := result(mut m, 81, b.float_t, [shaded, 2])
+    out := result(mut m, 80, b.v4, [r, g, bl, b.one])
+    m.op(62, [out_c, out])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)

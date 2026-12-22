@@ -1,6 +1,6 @@
-## std.gfx3d.render (spec std.gfx3d.7; ADR 1689): the renderer a program draws
-## with. `open` uses the GPU where std.gfx3d has a backend for it (Metal on
-## macOS) and the CPU rasteriser elsewhere; `backend` says which.
+## std.gfx3d.render (spec std.gfx3d.7; ADR 1692): the renderer a program draws
+## with. `open` uses the GPU (Metal on macOS, Vulkan on Linux and Windows) and
+## the CPU rasteriser where there is none; `backend` says which.
 ##
 ##     mut r := render.open()
 ##     cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
@@ -9,6 +9,7 @@
 use std.gfx3d
 use std.gfx3d.metal
 use std.gfx3d.soft
+use std.gfx3d.vulkan
 use std.image
 use std.mem
 
@@ -19,29 +20,35 @@ pub error struct RenderError "{self.why}"
 pub struct Renderer
     meshes List[gfx3d.Mesh]
     gpu metal.Metal?
+    vk vulkan.Vulkan?
 
 ## The GPU when there is one std.gfx3d supports, else the CPU. `AIL_3D=software`
 ## picks the CPU.
 pub fn open() Renderer
-    if (env.get("AIL_3D") else "") != "software"
-        made := metal.open() else return software()
-        return Renderer(meshes: [], gpu: made)
-    software()
+    if (env.get("AIL_3D") else "") == "software"
+        return software()
+    open_gpu() else software()
 
 ## The CPU rasteriser.
 pub fn software() Renderer
-    Renderer(meshes: [], gpu: none)
+    Renderer(meshes: [], gpu: none, vk: none)
 
 ## The GPU, or an error that says why there is none.
 pub fn open_gpu() Renderer ! RenderError
-    made := metal.open() else err
+    if fs.exists("/System/Library/CoreServices/SystemVersion.plist")
+        made := metal.open() else err
+            return RenderError(why: err.why)
+        return Renderer(meshes: [], gpu: made, vk: none)
+    other := vulkan.open() else err
         return RenderError(why: err.why)
-    Renderer(meshes: [], gpu: made)
+    Renderer(meshes: [], gpu: none, vk: other)
 
-## `metal` or `software`.
+## `metal`, `vulkan` or `software`.
 pub fn Renderer.backend(self) str
     if _ := self.gpu
         return "metal"
+    if _ := self.vk
+        return "vulkan"
     "software"
 
 ## Keeps `mesh` and returns the handle an `Instance` names it by. A mesh is
@@ -58,6 +65,12 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
         device.draw(self.meshes, scene, w, h, dst) else err
             return RenderError(why: err.why)
         self.gpu = device
+        return
+    if found := self.vk
+        mut other := found
+        other.draw(self.meshes, scene, w, h, dst) else err
+            return RenderError(why: err.why)
+        self.vk = other
         return
     px := soft.draw(self.meshes, scene, w, h)
     unsafe
@@ -83,7 +96,7 @@ pub fn Renderer.render_shared(mut self, scene gfx3d.Scene, w int, h int, target 
 pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError
     requires w > 0 and h > 0
     mut out := List[u8]()
-    if _ := self.gpu
+    if self.backend() != "software"
         unsafe
             block := mem.alloc(w * h * 4, 0.to_u8())
             self.render_to(scene, w, h, block) else err

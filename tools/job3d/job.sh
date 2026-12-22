@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks std.gfx3d (ADR 1689). From the repository root: tools/job3d/job.sh linux | mac
+# Checks std.gfx3d (ADR 1692). From the repository root: tools/job3d/job.sh linux | mac
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 step() { echo "== $*"; }
@@ -9,6 +9,17 @@ step case
 ./ail run tests/cases/std_gfx3d_scene.ail > /tmp/gfx3d_case.out 2>&1
 diff tests/cases/std_gfx3d_scene.out /tmp/gfx3d_case.out && echo case ok || { echo "FAILED: case"; fail=1; }
 run ./ail check --no-tests tools/job3d/demo.ail
+if [ "${1:-linux}" = linux ]; then
+    step "Vulkan"
+    if command -v spirv-val >/dev/null 2>&1; then
+        ./ail run tools/job3d/spirv.ail /tmp || fail=1
+        run spirv-val --target-env vulkan1.1 /tmp/gfx3d_vs.spv
+        run spirv-val --target-env vulkan1.1 /tmp/gfx3d_fs.spv
+    else
+        echo "no spirv-val (apt install spirv-tools)"
+    fi
+    run ./ail run tools/job3d/gpu.ail
+fi
 run ./ail check --no-tests tools/job3d/metal.ail
 if [ "${1:-linux}" = mac ]; then
     run ./ail run tools/job3d/metal.ail

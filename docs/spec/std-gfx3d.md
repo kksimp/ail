@@ -2,57 +2,57 @@
 
 Chapter key: `std`
 
-> **Status:** Experimental (ADR 1689). Metal on macOS and a CPU rasteriser
-> everywhere; Vulkan on Linux and Windows is next.
+> **Status:** Experimental (ADR 1692). Metal on macOS, Vulkan on Linux and
+> Windows, and a CPU rasteriser everywhere.
 
 **std.gfx3d.1** — `use std.gfx3d` imports the scene as plain values: `Vec3`
 (`v3(x, y, z)`; `plus`, `minus`, `times`, `dot`, `cross`, `length`, `unit`),
 `Mat4`, `Camera`, `Light`, `Mesh`, `Instance` and `Scene`. A `Mesh` holds
 `positions` and `normals` (x, y, z per vertex) and `indices` (three vertex
-numbers per triangle). Coordinates are right-handed with y up. *(ADR 1689)*
+numbers per triangle). Coordinates are right-handed with y up. *(ADR 1692)*
 
 **std.gfx3d.2** — A `Mat4` is 16 numbers column by column; `a.mul(b)` applies
 `b` first. `identity()`, `perspective(fov, aspect, near, far)` (vertical field
 of view in degrees, depth 0 at `near` to 1 at `far`) and `look_at(eye, target,
 up)` make one. A `Camera` is one world-to-clip matrix, so a program may supply
 its own; `camera(eye, target, fov, aspect)` is the usual perspective camera
-with y up. *(ADR 1689)*
+with y up. *(ADR 1692)*
 
 **std.gfx3d.3** — An `Instance` draws the mesh with handle `mesh`: scaled by
 `scale`, turned `turn` radians about y, then moved to `at`, in color `color`
 (`0xRRGGBB`). `glow` adds that fraction of the color whatever the light does.
 A handle that names no mesh draws nothing. `model()` and `normal_matrix()` are
-its matrices. *(ADR 1689)*
+its matrices. *(ADR 1692)*
 
 **std.gfx3d.4** — A surface's color is `color` times `ambient + diffuse *
 max(0, -dot(n, dir)) + glow`, clamped to 1 per channel, where `n` is the unit
 normal and `dir` the way the light travels. Lighting is per pixel.
-`default_light()` comes from above and in front. *(ADR 1689)*
+`default_light()` comes from above and in front. *(ADR 1692)*
 
 **std.gfx3d.5** — `box(sx, sy, sz)` is a box centred on the origin;
 `triangulate(xz)` gives the triangles of a simple polygon (x, z per point, no
 holes, concave allowed), three point numbers each; `extrude(xz, height)` is the
 solid from height 0 to `height` over that outline, with a top, a bottom and one
-side per edge. *(ADR 1689)*
+side per edge. *(ADR 1692)*
 
 **std.gfx3d.6** — `Renderer.pick(scene, x, y, w, h)` is the number in
 `scene.items` of the nearest instance under pixel position `x`, `y` of a `w` by
 `h` view, or `none`. Triangles reaching behind the camera are ignored.
-*(ADR 1689)*
+*(ADR 1692)*
 
 **std.gfx3d.7** — `use std.gfx3d.render`: `open()` draws on the GPU where there
 is a backend and on the CPU elsewhere (`AIL_3D=software` forces the CPU),
 `software()` is the CPU, `open_gpu()` fails with `RenderError` without a GPU,
-and `backend()` is `metal` or `software`. `add_mesh(mesh)` keeps a mesh and
+and `backend()` is `metal`, `vulkan` or `software`. `add_mesh(mesh)` keeps a mesh and
 returns its handle. `render(scene, w, h)` is a `std.image.Image`;
 `render_to(scene, w, h, dst)` writes RGBA rows at `dst`. A pixel shows the
 nearest surface that covers its centre, else `background`; geometry nearer than
 the near plane is cut off. The CPU draws one sample a pixel.
-*(ADR 1689)*
+*(ADR 1692)*
 
 **std.gfx3d.8** — On macOS the GPU renderer is a Metal render pipeline with a
 depth buffer and 4 samples a pixel, so edges are smoothed and can differ from
-the CPU's; inside a face the colors agree within 2 in 255. *(ADR 1689)*
+the CPU's; inside a face the colors agree within 2 in 255. *(ADR 1692)*
 
 **std.gfx3d.9** — `use std.gfx3d.viewport`: `new(id, w, h)` is a view in a
 `std.app` window. `node(ops)` is the canvas to put in the tree, with `ops` drawn
@@ -64,7 +64,14 @@ and presents; `lines()` are the protocol lines the app returns from
 with no copy (`{"v":1,"t":"gpu","id":I,"surface":N}`, answered by `vsync` with
 `text` N); `renderer.shared(w, h)` and `render_shared(scene, w, h, target)` are
 that route. Otherwise, or with `AIL_3D_PRESENT=copy`, it goes through the shared
-mapping of `std.gfx.8`, which lies under the canvas's ops. *(ADR 1689, ADR 0957)*
+mapping of `std.gfx.8`, which lies under the canvas's ops. *(ADR 1692, ADR 0957)*
+
+**std.gfx3d.10** — On Linux and Windows the GPU renderer is a Vulkan graphics
+pipeline with a depth buffer and 4 samples a pixel, on the best device that can
+draw (a software Vulkan device counts). Its shaders are SPIR-V built by
+`std.gfx3d.spirv`, the same functions as the Metal ones, and it agrees with the
+CPU inside a face within 2 in 255. A frame is copied back to the program; the
+window path without that copy is macOS only so far. *(ADR 1692)*
 
 ## Examples
 

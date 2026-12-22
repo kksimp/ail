@@ -1,4 +1,4 @@
-// std.gfx3d.9 (ADR 1689): the program renders 3D on the GPU into an IOSurface
+// std.gfx3d.9 (ADR 1692): the program renders 3D on the GPU into an IOSurface
 // and sends its number; the host sets it as the contents of a layer under the
 // canvas's ops, so no pixel is copied by either process. Each shown frame is
 // answered by a `vsync` event at the display's next refresh.

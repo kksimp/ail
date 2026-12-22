@@ -1,10 +1,10 @@
-# 1689. `std.gfx3d`: real 3D rendering
+# 1692. `std.gfx3d`: real 3D rendering
 
 - **Status:** Accepted
 - **Date:** 2026-12-22
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 17 — Standard library; GUI; GPU
-- **Spec rules:** `std.gfx3d.1`-`std.gfx3d.9` ([std-gfx3d.md](../spec/std-gfx3d.md))
+- **Spec rules:** `std.gfx3d.1`-`std.gfx3d.10` ([std-gfx3d.md](../spec/std-gfx3d.md))
 - **Requested by:** the designer: "we need real 3d. no shortcuts with ail". The first user is Unseen, a strategy game with a 3D map.
 - **Related:** [ADR 0957](0957-shared-surface-transport.md), [ADR 0958](0958-gpu-compute-first.md) (step 2), [ADR 1501](1501-gpu-msl-to-spirv.md)
 
@@ -16,22 +16,22 @@ AIL had GPU compute and 2D drawing, but no meshes, camera, depth buffer, lightin
 
 **A scene is plain values.** `std.gfx3d` has meshes, instances, a camera (one view-projection matrix), a light and a scene. Meshes are added to a renderer once; a frame is only instances, so color, height and glow change every frame without an upload. The same scene drives every backend, off-screen tests and picking.
 
-**Hardware pipelines, written in AIL.** The renderer is AIL over the platform's graphics API: Metal on macOS now, Vulkan on Linux and Windows next. The app host draws no 3D. A CPU rasteriser with the same rules runs where there is no supported GPU and is the reference for the GPU backends.
+**Hardware pipelines, written in AIL.** The renderer is AIL over the platform's graphics API: Metal on macOS, Vulkan on Linux and Windows. The app host draws no 3D. A CPU rasteriser with the same rules runs where there is no supported GPU and is the reference for the GPU backends.
 
 **Frames go from the GPU to the window with no copy.** The host is a separate process, so the two share GPU memory: an IOSurface on macOS (the host sets it as a layer's contents under the canvas's ops), a shared NT handle on Windows, a dma-buf on Linux. The program waits for the GPU, then sends the surface's number. Three surfaces are used in turn. The shared-memory route of ADR 0957 stays for hosts and renderers without this, and `AIL_3D_PRESENT=copy` selects it for comparison.
 
 **The 3D view is a `std.app` canvas.** Panels and controls are ordinary nodes, the canvas's ops are drawn over the picture, and its mouse, wheel and key events arrive as usual.
 
-**One shader source.** Shaders are written once in MSL, in AIL source. The Vulkan backend translates them with `std.gpu.msl` (ADR 1501), which gains vertex and fragment stages. Shaders written by the user come later, on the same path.
+**Shaders.** The two built-in shaders exist twice: MSL for Metal and SPIR-V built word by word in AIL for Vulkan, small enough to keep in step, with the pixel test comparing both against the CPU. Shaders written by the user come later and will be written once, in MSL, translated by `std.gpu.msl` (ADR 1501) once it has vertex and fragment stages.
 
 ## Pull requests, in order
 
 1. Scene, meshes (with extruded outlines), camera, one light, picking, CPU rasteriser, Metal pipeline with depth and 4x MSAA, the window view with its overlay, the macOS host.
-2. Vulkan backend for Linux and Windows (software Vulkan for tests), vertex and fragment stages in `std.gpu.msl`.
+2. Vulkan backend for Linux and Windows (software Vulkan for tests).
 3. Shared GPU surfaces in the Windows and Linux hosts.
 4. Transparency (rings), particles and arcs, text labels placed from world positions.
 5. A soft shadow map, more lights, materials (roughness, metalness), textures.
-6. 3D inside `std.gfx` games; model loading.
+6. 3D inside `std.gfx` games; model loading; user shaders.
 
 ## Rejected alternatives
 
