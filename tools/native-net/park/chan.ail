@@ -1,0 +1,72 @@
+## #2560 channel wait cost: an HTTP/2 server's task pattern without the protocol. CONNS
+## connection tasks each wait in a `select` over a reader's channel and a command channel;
+## each request starts a handler task that asks the connection's task over the command
+## channel and waits for the reply on its own. IDLE tasks wait in `accept`, so workers sleep
+## in their readiness sets as a server's do. Prints requests a second, and the thread
+## switches per request; compare `AIL_THREADS=2` runs of two builds.
+use std.env
+use std.net
+use std.time
+
+fn reader(reqs Channel[int], n int)
+    for i in 0..n
+        reqs.send(i)
+    reqs.close()
+
+fn handler(cmds Channel[int], back Channel[int], slot int)
+    cmds.send(slot)
+    _ := back.recv()
+
+fn conn(n int, wide int) int
+    reqs := Channel[int](wide)
+    cmds := Channel[int](wide)
+    mut backs := List[Channel[int]]()
+    for _ in 0..wide
+        backs.push(Channel[int](1))
+    mut g := TaskGroup()
+    g.add(spawn reader(reqs, n))
+    mut done := 0
+    while done < n
+        select
+            r := reqs.recv() =>
+                g.add(spawn handler(cmds, backs[r % wide], r % wide))
+            c := cmds.recv() =>
+                backs[c].send(c)
+                done += 1
+            closed =>
+                break
+    done
+
+fn idle(l net.Listener) int
+    c := l.accept() else return 0
+    c.close()
+    1
+
+fn arg(k int, d int) int
+    args := env.args()
+    if args.len() > k then args[k].to_int() else d else d
+
+fn main() !
+    conns := arg(0, 64)
+    wide := arg(1, 32)
+    n := arg(2, 2000)
+    mut ls := List[net.Listener]()
+    mut idles := TaskGroup[int]()
+    for _ in 0..arg(3, 16)
+        l := net.listen("127.0.0.1:0")?
+        ls.push(l)
+        idles.add(spawn idle(l))
+    v0 := time.voluntary_switches() else 0
+    t0 := time.mono_ns()
+    mut g := TaskGroup[int]()
+    for _ in 0..conns
+        g.add(spawn conn(n, wide))
+    mut sum := 0
+    for r in g.wait_all()?
+        sum += r
+    ns := time.mono_ns() - t0
+    v := (time.voluntary_switches() else 0) - v0
+    print("requests {sum} per_second {sum * 1000000000 / ns} switches_per_1000 {v * 1000 / sum}")
+    for l in ls
+        l.close()
+    _ := idles.wait_all()?
