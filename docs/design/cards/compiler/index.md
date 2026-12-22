@@ -1,5 +1,5 @@
 # compiler
-(root)  90 items
+(root)  94 items
 a64  533 items
 api  346 items
 ast  203 items
@@ -19,7 +19,7 @@ fixrun  18 items
 fmt  72 items
 help  14 items
 load  186 items
-mir  1570 items
+mir  1630 items
 msl  55 items
 obj  69 items
 pkg  61 items
