@@ -1,0 +1,49 @@
+# conc.par.24: with threads, a block above 16,944 bytes comes from the running thread's run of
+# pages, which grows while the thread asks for many (#2640). Tasks build lists of 2,000 to 34,000
+# numbers, keep some alive across the collections they set off, and drop the rest; every number
+# must be there at the end, and the results are the sequential ones.
+fn fill(seed int, n int) List[int]
+    mut v := List[int]()
+    v.reserve(n)
+    for k in 0..n
+        v.push(seed * 31 + k)
+    v
+
+fn check(v List[int], seed int, n int) int
+    mut bad := if v.len() == n then 0 else 1
+    for k in 0..v.len()
+        if v[k] != seed * 31 + k
+            bad += 1
+    bad
+
+fn size(seed int, r int) int
+    2000 + (seed * 7919 + r * 1237) % 32000
+
+fn work(seed int, rounds int) int
+    mut keep := List[List[int]]()
+    mut bad := 0
+    mut total := 0
+    for r in 0..rounds
+        n := size(seed, r)
+        v := fill(seed + r, n)
+        total += v[n - 1] % 1000
+        # A zeroed list of the same size: a reused page must not show its old words.
+        z := [0 for _ in 0..n]
+        if z[n / 2] != 0 or z[n - 1] != 0
+            bad += 1
+        if r % 8 == 0
+            keep.push(v)
+    for i in 0..keep.len()
+        bad += check(keep[i], seed + i * 8, size(seed, i * 8))
+    total * 1000 + bad
+
+fn main()
+    mut out := [0 for _ in 0..16]
+    par for i in 0..16
+        out[i] = work(i, 200)
+    mut same := true
+    for i in 0..16
+        if out[i] != work(i, 200) or out[i] % 1000 != 0
+            same = false
+    print(same)
+    print(out[3])
