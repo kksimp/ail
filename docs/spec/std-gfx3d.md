@@ -157,6 +157,18 @@ kept within 1.55 of it. *(ADR 1692)*
 GPU too, and `renderer.remove_mesh(handle)` frees it: instances that still name
 it draw and pick nothing. A handle is not given out again. *(ADR 1692)*
 
+**std.gfx3d.21** — `Light.points` holds `PointLight(at, color, strength, reach)`
+lamps. A surface facing one gets `color * strength` scaled by the cosine of the
+angle and by `(1 - distance / reach)` squared, added to the light it has; at
+`reach` and beyond it gets nothing. Lamps cast no shadows, and a scene's first
+`MAX_POINT_LIGHTS` (32) count. *(ADR 1692)*
+
+**std.gfx3d.22** — An `Instance` with `shine` above 0 mirrors the sun and the
+lamps: each adds its light times `shine` times `cos^gloss` of the angle between
+the surface's normal and the direction halfway to the light and to the camera,
+in the light's color whatever the surface's. `camera.eye()` is where the camera
+stands, `none` for one that sees along parallel lines. *(ADR 1692)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -251,6 +263,23 @@ fn main() ! render.RenderError
     img := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
     print(img.pixel(32, 32) != 255)
     r.remove_mesh(bar)?
+```
+
+```ail rules=std.gfx3d.21,std.gfx3d.22
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 4.0, 4.0), origin, 50.0, 1.0)
+    mut light := gfx3d.default_light()
+    light.points = [gfx3d.PointLight(at: gfx3d.v3(0.0, 1.0, 0.0), color: 0xff4020)]
+    item := gfx3d.Instance(mesh: floor, at: origin, color: 0x808080, shine: 0.5)
+    scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
+    img := r.render(scene, 64, 64)?
+    print(img.pixel(32, 32) != 255)
 ```
 
 ```ail rules=std.gfx3d.5

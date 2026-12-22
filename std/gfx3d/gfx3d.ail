@@ -131,6 +131,17 @@ pub fn orbit(target Vec3, distance float, yaw float, pitch float, fov float, asp
     out := v3(p.cos() * yaw.sin(), p.sin(), p.cos() * yaw.cos())
     camera(target.plus(out.times(distance)), target, fov, aspect)
 
+## A lamp at a place (std.gfx3d.21): `color` `0xRRGGBB` times `strength` where it
+## is, fading to nothing `reach` away. It casts no shadows.
+pub struct PointLight
+    pub at Vec3
+    pub color int = 0xffffff
+    pub strength float = 1.0
+    pub reach float = 10.0
+
+## The most point lights of a scene; more are left out.
+pub MAX_POINT_LIGHTS := 32
+
 ## One light everywhere (`ambient`) and one from a direction (`diffuse`);
 ## `dir` is the way the light travels (std.gfx3d.4).
 pub struct Light
@@ -139,6 +150,7 @@ pub struct Light
     pub diffuse float
     ## Whether solid things cast shadows (std.gfx3d.14).
     pub shadows bool = false
+    pub points List[PointLight] = []
 
 pub fn default_light() Light
     Light(dir: v3(-0.4, -0.8, -0.45).unit(), ambient: 0.35, diffuse: 0.65)
@@ -178,6 +190,10 @@ pub struct Instance
     pub texture int? = none
     pub pitch float = 0.0
     pub roll float = 0.0
+    ## How brightly the surface mirrors lights, 0 for none, and how small the
+    ## highlight is (std.gfx3d.22).
+    pub shine float = 0.0
+    pub gloss float = 32.0
 
 fn Instance.size(self) Vec3
     self.scale else v3(1.0, 1.0, 1.0)
@@ -264,6 +280,19 @@ pub struct Scene
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
 
+## Whether drawing the scene needs where each pixel is in the world: it has
+## point lights, or a shiny item (std.gfx3d.21, .22).
+pub fn Scene.needs_lamps(self) bool
+    self.light.points.len() > 0 or self.items.any(|i| i.shine > 0.0)
+
+## The direction towards the camera from `p`.
+pub fn Camera.towards(self, p Vec3) Vec3
+    if eye := self.eye()
+        return eye.minus(p).unit()
+    m := self.view_proj.m
+    # Parallel sight: against the direction in which w, or depth, grows.
+    v3(0.0 - m[2], 0.0 - m[6], 0.0 - m[10]).unit()
+
 ## The numbers of the items to draw, in order (std.gfx3d.11): the opaque ones
 ## as listed, then the see-through ones, the farthest first. Items with no
 ## alpha are left out.
@@ -282,6 +311,23 @@ pub fn Scene.draw_order(self) List[int]
     solid
 
 # ---- Between the screen and the world (std.gfx3d.12) ----
+
+## Where the camera stands, or `none` for one that sees along parallel lines:
+## the point whose clip x, y and w are all zero.
+pub fn Camera.eye(self) Vec3?
+    m := self.view_proj.m
+    a := v3(m[0], m[4], m[8])
+    b := v3(m[1], m[5], m[9])
+    c := v3(m[3], m[7], m[11])
+    det := a.dot(b.cross(c))
+    if det.abs() < 1.0e-9
+        return none
+    b
+        .cross(c)
+        .times(0.0 - m[12])
+        .plus(c.cross(a).times(0.0 - m[13]))
+        .plus(a.cross(b).times(0.0 - m[15]))
+        .times(1.0 / det)
 
 ## How far in front of the camera `p` is, in the units of clip space's w.
 pub fn Camera.depth_of(self, p Vec3) float
