@@ -1281,7 +1281,9 @@ SIMD-group sums, maxima, minima, shuffles and broadcasts over 32 lanes, and 8 x 
 `std.gpu.61` that names the construct and kernel; `pipeline` reports it. Device pointers are buffer device addresses
 (`bufferDeviceAddress`), so the device needs Vulkan 1.2 with that feature, and `shaderFloat16`, `shaderInt8` and 8- and
 16-bit storage where a kernel uses them. A kernel with SIMD-group operations needs subgroups of 32 or 64 lanes, required
-through `subgroupSizeControl` where the device offers it; elsewhere its pipeline fails with `std.gpu.61`. A kernel with
+through `subgroupSizeControl` where the device offers it; elsewhere its pipeline fails with `std.gpu.61`. lavapipe, Mesa's
+Vulkan on the CPU, runs at most 16 lanes whatever it reports, so it is one of those, unless `AIL_GPU_VK_SPLIT=1` (lavapipe
+only, for checks): SIMD-group operations then go through `threadgroup` memory and barriers, slowly. A kernel with
 barriers or SIMD-group operations runs whole threadgroups: a job's `n` must be a multiple of its `tg` (64 when `tg` is 0).
 `precise::divide` and `precise::sqrt` are correctly rounded in f32, as Metal promises. In a source with `#pragma METAL fp
 contract(off)` (the f32 profile) no multiply and add are fused, and on Vulkan f32 `/` and `sqrt` are also correctly
