@@ -47,7 +47,7 @@ of `app.run`. A host that can't map the surface, or a missing host, fails with
 `GfxError`. *(ADR 0957)*
 
 **std.gfx.7** — The frame is drawn by the CPU into the back one of two RGBA8
-buffers (`Clear`, `Rect` and `Line` in pixels; `Text` is drawn by the host over the surface, from the line `{"v":1,"t":"text","id":"gfx","items":[{"x","y","s","size","color"}]}` that `run` sends when the frame's text changes, so `pixels` shows none; anything
+buffers (`Clear`, `Rect` and `Line` in pixels; `Text` is drawn as std.gfx.13 says; only when no font is set and no system font is found does `run` send the line `{"v":1,"t":"text","id":"gfx","items":[{"x","y","s","size","color"}]}` when the frame's text changes, and the host draws it over the surface, where `pixels` shows none; anything
 off the surface is dropped). The host shows a buffer as the whole canvas,
 scaled. *(ADR 0957)*
 
@@ -98,16 +98,21 @@ must not need a gamepad. *(ADR 0985)*
 (`x0, y0, x1, y1, ...`) by non-zero winding; fewer than 3 points draw nothing.
 `circle(f, x, y, r, color)` fills a disc. `sprite(f, img, x, y, w, h)` draws a
 `std.image.Image` scaled into the rectangle, taking the nearest source pixel
-and blending by its alpha; the pixels are not copied into the frame. A pixel is
-covered by a filled shape (`Rect`, `Polygon`, `Circle`, `Sprite`) when its
-centre is inside; edges are not anti-aliased. *(ADR 1689)*
+and blending by its alpha; the pixels are not copied into the frame. `Rect`
+and `Sprite` cover the pixels whose centre is inside. `Polygon`, `Circle` and
+`Line` edges are smoothed: a pixel on an edge is blended by the part of it
+covered (another drawing path may differ slightly in those pixels). A line is
+one pixel wide between its ends' pixel centres. Two shapes that share an edge
+can let a little of what is under them show along it; a `line` on the border
+hides it. *(ADR 1689)*
 
 **std.gfx.13** — `alpha(f, a)` sets the opacity, 0.0 to 1.0, of the shapes and
 lines after it (source over; `Clear` ignores it). `clip(f, x, y, w, h)` limits
 the commands after it, `Clear` included, to the rectangle until `unclip(f)` or
-another `clip`; clips do not nest. Text is drawn by the host above all shapes:
-a clip drops text that starts outside it, and alpha only hides it at 0.
-*(ADR 1689)*
+another `clip`; clips do not nest. `Text` is drawn where it stands in the
+list, so later shapes cover it, with its top left at (`x`, `y`); alpha and the
+clip apply to it. `use_font(f, face)` sets the `std.font` font of the text
+after it; without one the system's monospace font is used. *(ADR 1689)*
 
 **std.gfx.14** — `camera(f, c)` draws the commands after it through `Camera(x,
 y, scale)`: the world point (`x`, `y`) is at the frame's top left and one unit

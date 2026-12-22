@@ -9,6 +9,8 @@
 
 use std.app
 use std.attach
+use std.font
+use std.fs
 use std.gfx
 use std.image
 use std.mem
@@ -148,6 +150,7 @@ struct Pen
     top int
     right int
     bottom int
+    face font.Font?
 
 fn new_pen(w int, h int) Pen
     Pen(
@@ -160,6 +163,7 @@ fn new_pen(w int, h int) Pen
         top: 0,
         right: w,
         bottom: h,
+        face: none,
     )
 
 fn screen_x(p Pen, x float) float
@@ -196,6 +200,7 @@ fn pen_step(mut p Pen, c gfx.Cmd)
             p.right = p.w
             p.bottom = p.h
         View(cam) => p.cam = cam
+        Typeface(face) => p.face = face
         _ => skip()
 
 ## Blends one pixel of the back buffer at byte offset `at` with opacity `a` of
@@ -245,62 +250,159 @@ fn box(s Surface, p Pen, x0 float, y0 float, x1 float, y1 float, color int, a in
     for y in edge(y0).max(p.top)..edge(y1).min(p.bottom)
         span(s, p, left, right, y, color, a)
 
-## A disc of radius `r` about (`cx`, `cy`), all in screen space.
+## The first and the last pixel column or row a shape from `v` can touch.
+fn low_px(v float) int
+    edge(v.floor() + 0.5)
+
+fn high_px(v float) int
+    edge(v.ceil() + 0.5)
+
+## A disc of radius `r` about (`cx`, `cy`), all in screen space. A pixel on the
+## rim is blended by how much of it the disc covers (std.gfx.12).
 fn disc(s Surface, p Pen, cx float, cy float, r float, color int)
     if not (r > 0.0)
         return
-    for y in edge(cy - r).max(p.top)..edge(cy + r).min(p.bottom)
+    outer := r + 0.5
+    inner := r - 0.5
+    most := (3.14159265358979 * r * r).min(1.0)
+    for y in low_px(cy - outer).max(p.top)..high_px(cy + outer).min(p.bottom)
         dy := y.to_float() + 0.5 - cy
-        d := r * r - dy * dy
-        if d >= 0.0
-            half := d.sqrt()
-            span(s, p, edge(cx - half), edge(cx + half), y, color, p.a)
+        if dy * dy >= outer * outer
+            continue
+        reach := (outer * outer - dy * dy).sqrt()
+        first := low_px(cx - reach - 0.5).max(p.left)
+        last := high_px(cx + reach + 0.5).min(p.right)
+        mut a := last
+        mut b := last
+        if inner > 0.0 and dy.abs() < inner
+            full := (inner * inner - dy * dy).sqrt()
+            a = edge(cx - full).max(first)
+            b = (edge(cx + full - 1.0) + 1).min(last).max(a)
+        span(s, p, a, b, y, color, p.a)
+        for x in first..a.min(last)
+            rim(s, p, x, y, x.to_float() + 0.5 - cx, dy, outer, most, color)
+        for x in b.max(first)..last
+            rim(s, p, x, y, x.to_float() + 0.5 - cx, dy, outer, most, color)
 
-## A polygon by scanlines: along each row of pixel centres the edges that cross
-## it, left to right, and the spans where the winding number is not zero.
-fn area(s Surface, p Pen, points List[float], color int)
-    n := points.len() / 2
-    if n < 3
+fn rim(s Surface, p Pen, x int, y int, dx float, dy float, outer float, most float, color int)
+    cover := (outer - (dx * dx + dy * dy).sqrt()).min(most)
+    if cover > 0.0
+        span(s, p, x, x + 1, y, color, (p.a.to_float() * cover).round().to_int())
+
+## Adds to `d`, the changes of covered area from pixel to pixel along one row,
+## a line that runs `dy` of the row's height (signed by its direction) between
+## the columns `lo` and `hi`: its exact area in each pixel it crosses, after
+## font-rs `draw_line` (as `std.font`'s rasteriser).
+fn cell(mut d List[float], lo float, hi float, dy float)
+    lof := lo.floor()
+    loi := lof.to_int()
+    hic := hi.ceil()
+    hii := hic.to_int()
+    if hii <= loi + 1
+        mid := 0.5 * (lo + hi) - lof
+        d[loi] += dy - dy * mid
+        d[loi + 1] += dy * mid
         return
-    mut xs := List[float]()
-    mut ys := List[float]()
-    mut low := screen_y(p, points[1])
-    mut high := low
-    for i in 0..n
-        x := screen_x(p, points[i * 2])
-        y := screen_y(p, points[i * 2 + 1])
-        xs.push(x)
-        ys.push(y)
-        if y < low
-            low = y
-        if y > high
-            high = y
-    mut at := List[float]()
-    mut turn := List[int]()
-    for row in edge(low).max(p.top)..edge(high).min(p.bottom)
-        yc := row.to_float() + 0.5
-        at.clear()
-        turn.clear()
+    k := 1.0 / (hi - lo)
+    x0 := lo - lof
+    a0 := 0.5 * k * (1.0 - x0) * (1.0 - x0)
+    x1 := hi - hic + 1.0
+    am := 0.5 * k * x1 * x1
+    d[loi] += dy * a0
+    if hii == loi + 2
+        d[loi + 1] += dy * (1.0 - a0 - am)
+    else
+        a1 := k * (1.5 - x0)
+        d[loi + 1] += dy * (a1 - a0)
+        for i in (loi + 2)..(hii - 1)
+            d[i] += dy * k
+        a2 := a1 + (hii - loi - 3).to_float() * k
+        d[hii - 1] += dy * (1.0 - a2 - am)
+    d[hii] += dy * am
+
+## `cell` for a line that may leave the columns `0..wide`: what is left of them
+## covers from the first column on, what is right of them covers nothing seen.
+fn piece(mut d List[float], xa float, xb float, dy float, wide float)
+    lo := if xa < xb then xa else xb
+    hi := if xa < xb then xb else xa
+    run := hi - lo
+    if run <= 0.0
+        if lo < 0.0
+            cell(mut d, 0.0, 0.0, dy)
+        elif lo <= wide
+            cell(mut d, lo, lo, dy)
+        return
+    if lo < 0.0
+        cell(mut d, 0.0, 0.0, dy * ((hi.min(0.0) - lo) / run))
+    a := lo.max(0.0)
+    b := hi.min(wide)
+    if b > a
+        cell(mut d, a, b, dy * ((b - a) / run))
+
+## A polygon given in screen space, by non-zero winding, each pixel blended by
+## the part of it covered (std.gfx.12). Row by row: every edge adds its area,
+## and a running sum along the row is the coverage.
+fn area(s Surface, p Pen, pts List[float], color int)
+    n := pts.len() / 2
+    if n < 3 or p.a <= 0
+        return
+    mut minx := pts[0]
+    mut maxx := pts[0]
+    mut miny := pts[1]
+    mut maxy := pts[1]
+    for i in 1..n
+        minx = minx.min(pts[i * 2])
+        maxx = maxx.max(pts[i * 2])
+        miny = miny.min(pts[i * 2 + 1])
+        maxy = maxy.max(pts[i * 2 + 1])
+    left := low_px(minx).max(p.left)
+    right := high_px(maxx).min(p.right)
+    wide := right - left
+    if wide <= 0
+        return
+    mut d := [0.0 for _ in 0..(wide + 2)]
+    for row in low_px(miny).max(p.top)..high_px(maxy).min(p.bottom)
+        for i in 0..wide + 2
+            d[i] = 0.0
+        top := row.to_float()
         mut j := n - 1
         for i in 0..n
-            up := ys[j] <= yc and ys[i] > yc
-            down := ys[i] <= yc and ys[j] > yc
-            if up or down
-                x := xs[j] + (yc - ys[j]) / (ys[i] - ys[j]) * (xs[i] - xs[j])
-                mut k := at.len()
-                while k > 0 and at[k - 1] > x
-                    k -= 1
-                at.insert(k, x)
-                turn.insert(k, if up then 1 else -1)
+            ax := pts[j * 2]
+            ay := pts[j * 2 + 1]
+            bx := pts[i * 2]
+            by := pts[i * 2 + 1]
             j = i
-        mut winding := 0
-        mut start := 0.0
-        for i in 0..at.len()
-            if winding == 0
-                start = at[i]
-            winding += turn[i]
-            if winding == 0
-                span(s, p, edge(start), edge(at[i]), row, color, p.a)
+            ya := ay.min(by).max(top)
+            yb := ay.max(by).min(top + 1.0)
+            if yb <= ya
+                continue
+            slope := (bx - ax) / (by - ay)
+            piece(
+                mut d,
+                ax + (ya - ay) * slope - left.to_float(),
+                ax + (yb - ay) * slope - left.to_float(),
+                if by > ay then yb - ya else ya - yb,
+                wide.to_float(),
+            )
+        mut sum := 0.0
+        mut solid := left
+        for i in 0..wide
+            sum += d[i]
+            cover := sum.abs().min(1.0)
+            if cover < 0.999
+                span(s, p, solid, left + i, row, color, p.a)
+                solid = left + i + 1
+                if cover > 0.001
+                    span(s, p, left + i, left + i + 1, row, color, (p.a.to_float() * cover).round().to_int())
+        span(s, p, solid, right, row, color, p.a)
+
+## The points of a polygon where the camera puts them.
+fn on_screen(p Pen, points List[float]) List[float]
+    mut out := List[float]()
+    for i in 0..points.len() / 2
+        out.push(screen_x(p, points[i * 2]))
+        out.push(screen_y(p, points[i * 2 + 1]))
+    out
 
 ## A sprite at its own size with its top left at pixel (`left`, `top`): a whole
 ## pixel at a time, so a full-window picture (a rendered 3-D view) is cheap. A
@@ -350,73 +452,109 @@ fn paint(s Surface, p Pen, x0 float, y0 float, x1 float, y1 float, img image.Ima
                     a,
                 )
 
-## A line one pixel wide by Bresenham's algorithm.
-fn stroke(s Surface, p Pen, x1 int, y1 int, x2 int, y2 int, color int)
-    mut x := x1
-    mut y := y1
-    dx := if x2 > x1 then x2 - x1 else x1 - x2
-    dy := if y2 > y1 then y2 - y1 else y1 - y2
-    sx := if x1 < x2 then 1 else -1
-    sy := if y1 < y2 then 1 else -1
-    mut err := dx - dy
-    while true
-        span(s, p, x, x + 1, y, color, p.a)
-        if x == x2 and y == y2
-            break
-        e2 := 2 * err
-        if e2 > 0 - dy
-            err -= dy
-            x += sx
-        if e2 < dx
-            err += dx
-            y += sy
-
-## Narrows `t0..t1` of a line to where `start + t * d` is within `lo..hi`.
-fn narrow(t0 float, t1 float, start float, d float, lo float, hi float) (float, float)
-    if d == 0.0
-        if start < lo or start > hi
-            return (1.0, 0.0)
-        return (t0, t1)
-    near := ((if d > 0.0 then lo else hi) - start) / d
-    past := ((if d > 0.0 then hi else lo) - start) / d
-    (if near > t0 then near else t0, if past < t1 then past else t1)
-
-## A line in screen space. One that reaches far off the surface (a zoomed-in
-## camera) is first cut to it, so it costs no more than what shows.
+## A line one pixel wide in screen space: the quad of width 1 around the
+## segment between its ends' pixel centres, one half pixel longer at each end,
+## so a level or upright line between whole numbers fills whole pixels
+## (std.gfx.12).
 fn segment(s Surface, p Pen, x1 float, y1 float, x2 float, y2 float, color int)
-    far := 65536.0
-    if x1.abs() < far and y1.abs() < far and x2.abs() < far and y2.abs() < far
-        stroke(
-            s,
-            p,
-            x1.floor().to_int(),
-            y1.floor().to_int(),
-            x2.floor().to_int(),
-            y2.floor().to_int(),
-            color,
-        )
+    ax := x1 + 0.5
+    ay := y1 + 0.5
+    bx := x2 + 0.5
+    by := y2 + 0.5
+    long := (bx - ax).hypot(by - ay)
+    hx := if long > 0.0 then (bx - ax) / long * 0.5 else 0.5
+    hy := if long > 0.0 then (by - ay) / long * 0.5 else 0.0
+    area(s, p, [
+        ax - hx - hy,
+        ay - hy + hx,
+        bx + hx - hy,
+        by + hy + hx,
+        bx + hx + hy,
+        by + hy - hx,
+        ax - hx + hy,
+        ay - hy - hx,
+    ], color)
+
+## What drawing text keeps between frames: the system's monospace font, once
+## looked for, and the coverage of the lines already drawn.
+struct Ink
+    looked bool
+    system font.Font?
+    masks Map[str, font.Mask]
+
+fn new_ink() Ink
+    Ink(looked: false, system: none, masks: Map[str, font.Mask]())
+
+## Where each system keeps a monospace font with TrueType outlines.
+MONO_FONTS := [
+    "/System/Library/Fonts/Menlo.ttc",
+    "/System/Library/Fonts/Monaco.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "C:\\Windows\\Fonts\\consola.ttf",
+    "C:\\Windows\\Fonts\\cour.ttf",
+]
+
+fn look(mut ink Ink)
+    if ink.looked
         return
-    dx := x2 - x1
-    dy := y2 - y1
-    t0, t1 := narrow(0.0, 1.0, x1, dx, -1.0, p.w.to_float() + 1.0)
-    u0, u1 := narrow(t0, t1, y1, dy, -1.0, p.h.to_float() + 1.0)
-    if u0 <= u1
-        stroke(
-            s,
-            p,
-            (x1 + u0 * dx).floor().to_int(),
-            (y1 + u0 * dy).floor().to_int(),
-            (x1 + u1 * dx).floor().to_int(),
-            (y1 + u1 * dy).floor().to_int(),
-            color,
-        )
+    ink.looked = true
+    for path in MONO_FONTS
+        data := fs.read_bytes(path) else continue
+        face := font.parse(data) else continue
+        if not face.cff
+            ink.system = face
+            return
+
+## One `Text` command, blended into the frame where it stands in the list, so
+## later shapes cover it (std.gfx.13). `y` is the top of the first line.
+fn write_text(s Surface, p Pen, mut ink Ink, x float, y float, t str, size float, color int)
+    if not (size > 0.0) or p.a <= 0
+        return
+    mut own := ""
+    if p.face == none
+        look(mut ink)
+    chosen := if p.face == none then ink.system else p.face
+    face := chosen else return
+    if p.face != none
+        own = "{face.family()}|{face.weight}|{face.glyphs}|{face.width("Mg")}"
+    scale := size / face.units.to_float()
+    ix := x.floor()
+    # pen positions a quarter pixel apart, so a moving label reuses its masks
+    part := ((x - ix) * 4.0).floor() / 4.0
+    mut base := y + face.ascent.to_float() * scale
+    for line in t.split("\n")
+        key := "{own}|{size}|{part}|{line}"
+        if not ink.masks.contains(key)
+            if ink.masks.len() >= 2000
+                ink.masks = Map[str, font.Mask]()
+            ink.masks[key] = face.mask_at(line, size, part)
+        stamp(s, p, ink.masks[key], ix.to_int(), base.round().to_int(), color)
+        base += face.line_height(size)
+
+## `color` through the coverage `m`, whose pen origin is at pixel (`x`, `y`).
+fn stamp(s Surface, p Pen, m font.Mask, x int, y int, color int)
+    ox := x + m.left
+    oy := y + m.top
+    r := color / 65536 % 256
+    g := color / 256 % 256
+    b := color % 256
+    for row in oy.max(p.top)..(oy + m.height).min(p.bottom)
+        at := s.back * s.stride * s.h + row * s.stride
+        for col in ox.max(p.left)..(ox + m.width).min(p.right)
+            a := (m.cover[(row - oy) * m.width + col - ox] * p.a.to_float()).round().to_int()
+            if a > 0
+                blend(s, at + col * 4, r, g, b, a)
 
 fn skip()
     return
 
 ## Draws `f` into the back buffer (std.gfx.7, std.gfx.12-14). `Text` is drawn
-## by the host.
-fn raster(s Surface, f gfx.Frame)
+## in its place; only with no font to be had is it left to the host.
+fn raster(s Surface, f gfx.Frame, mut ink Ink)
     mut p := new_pen(s.w, s.h)
     for c in f.cmds
         match c
@@ -442,7 +580,17 @@ fn raster(s Surface, f gfx.Frame)
                 screen_y(p, y2),
                 color,
             )
-            Polygon(points, color) => area(s, p, points, color)
+            Polygon(points, color) => area(s, p, on_screen(p, points), color)
+            Text(x, y, t, size, color) => write_text(
+                s,
+                p,
+                mut ink,
+                screen_x(p, x),
+                screen_y(p, y),
+                t,
+                size * p.cam.scale,
+                color,
+            )
             Circle(x, y, r, color) => disc(
                 s,
                 p,
@@ -488,6 +636,7 @@ pub struct Loop[T gfx.Game]
     unlinked bool
     last gfx.Frame
     texts str
+    ink Ink
 
 impl app.App for Loop[T gfx.Game]
     fn update(mut self, ev app.Event)
@@ -534,9 +683,10 @@ impl app.App for Loop[T gfx.Game]
 fn step[T gfx.Game](mut l Loop[T], dt float)
     mut s := l.surf else return
     f := advance(mut l, dt)
-    raster(s, f)
-    # std.gfx.7: the text of the frame, drawn by the host, sent when it changes.
-    now := text_line(f)
+    raster(s, f, mut l.ink)
+    # std.gfx.7: text no font here could draw goes to the host, sent when it changes.
+    drawn := l.ink.system != none
+    now := if drawn then text_line(gfx.new_frame(l.w, l.h)) else text_line(f)
     if now != l.texts
         l.out.push(now)
         l.texts = now
@@ -544,7 +694,8 @@ fn step[T gfx.Game](mut l Loop[T], dt float)
     s.back = 1 - s.back
     l.surf = s
 
-## The `text` line for the `Text` commands of `f` (std.gfx.7): the host draws
+## The `text` line for the `Text` commands of `f` that have no font set, which
+## `run` sends only when no system font was found (std.gfx.7): the host draws
 ## them over the surface, in its own fonts. Empty items clear earlier text. The
 ## camera moves and sizes text; a clip drops text that starts outside it, and
 ## alpha 0 drops it (std.gfx.13, std.gfx.14).
@@ -561,7 +712,7 @@ pub fn text_line(f gfx.Frame) str
                     or sy < p.top.to_float()
                     or sx >= p.right.to_float()
                     or sy >= p.bottom.to_float())
-                if p.a > 0 and not out
+                if p.a > 0 and not out and p.face == none
                     items.push("\{\"x\":{sx},\"y\":{sy},\"s\":{Json.Str(t).to_text()},\"size\":{size * p.cam.scale},\"color\":{color}}")
             _ => pen_step(mut p, c)
     "\{\"v\":1,\"t\":\"text\",\"id\":\"{CANVAS}\",\"items\":[{items.join(",")}]}"
@@ -623,11 +774,7 @@ fn ops_of(f gfx.Frame) List[app.Op]
                 underline: false,
             ))
             Polygon(points, color) =>
-                mut moved := List[float]()
-                for i in 0..points.len() / 2
-                    moved.push(screen_x(p, points[i * 2]))
-                    moved.push(screen_y(p, points[i * 2 + 1]))
-                out.push(app.Op.Poly(points: moved, color: color, alpha: alpha))
+                out.push(app.Op.Poly(points: on_screen(p, points), color: color, alpha: alpha))
             Circle(x, y, r, color) =>
                 sr := r * p.cam.scale
                 out.push(app.Op.Round(
@@ -708,6 +855,7 @@ pub fn new_loop[T gfx.Game](g T, title str, w int, h int) Loop[T]
         unlinked: false,
         last: gfx.new_frame(w, h),
         texts: "",
+        ink: new_ink(),
     )
 
 ## After a run: the game back in `g`, and the failure the loop recorded.
@@ -765,7 +913,8 @@ fn release(s Surface)
 ## frame's pixels with no window.
 pub fn pixels(f gfx.Frame) List[int] ! GfxError
     s := offscreen(f.w, f.h)?
-    raster(s, f)
+    mut ink := new_ink()
+    raster(s, f, mut ink)
     mut out := List[int]()
     unsafe
         for y in 0..f.h
@@ -783,9 +932,10 @@ pub fn pixels(f gfx.Frame) List[int] ! GfxError
 pub fn draw_ns(f gfx.Frame, times int) int ! GfxError
     requires times > 0
     s := offscreen(f.w, f.h)?
+    mut ink := new_ink()
     start := time.mono_ns()
     for _ in 0..times
-        raster(s, f)
+        raster(s, f, mut ink)
     spent := time.mono_ns() - start
     release(s)
     spent / times

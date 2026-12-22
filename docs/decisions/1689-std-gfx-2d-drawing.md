@@ -15,18 +15,22 @@ A `gfx.Frame` is a list of commands. The CPU draws it into the shared surface ([
 
 - Add `Polygon` (a flat `x, y` list, non-zero winding, as `app.Op.Poly`), `Circle` and `Sprite` (a `std.image.Image`, nearest sampling, source alpha) commands.
 - Add state commands `Alpha`, `Clip`, `Unclip` and `View` (a `Camera`). Existing calls keep their signatures; a frame that uses none draws as before.
-- A pixel is covered when its centre is inside the shape: the rule a GPU rasterises by, so a program draws the same on the CPU path and a later GPU path. Edges are not anti-aliased.
+- `Rect` and `Sprite` cover a pixel when its centre is inside (no seams between tiles). `Polygon`, `Circle` and `Line` are anti-aliased by exact covered area (`std.font`'s method); a GPU path may differ slightly in edge pixels.
+- `Text` is rasterised by `std.font` in its place in the list. The font is the one set with `use_font`, else the system's monospace font; only with neither does the host draw it on top.
 - `inside` picks a polygon and `to_world` maps the pointer back through a camera, both pure.
 - The rasteriser is AIL code in `std.gfx.host`; no app host and no protocol line changes.
 
 ## Rejected alternatives
 
 - **A color or alpha argument on every shape.** Changes every signature, and `0xRRGGBBAA` would silently reinterpret existing colors.
-- **Anti-aliasing now.** The CPU and GPU results would differ unless both used one coverage rule; centre sampling is that rule without multisampling.
+- **Hard edges.** A map of outlines looks jagged; the designer asked for no shortcuts.
+- **4x multisampling on the CPU.** No seams between shared edges, but four times the fill and memory every frame.
+- **A font built into std.** A licence decision, and `use_font` covers a game that ships its own.
 - **Host-side shape drawing over JSON.** 5,000 shapes a frame is the cost ADR 0957 removed.
 - **A clip stack.** No use in either game needs nesting; `clip` replaces the clip.
 
 ## Consequences
 
 - A program that matches every variant of `gfx.Cmd` needs the new arms (or `_`).
-- Text is still drawn by the host above all shapes: the camera moves and sizes it, a clip only drops text that starts outside it, and alpha only hides it at 0. Text inside the draw order needs a rasterised font, and is not part of this.
+- Text looks as the font found looks; a game that wants the same pixels everywhere ships a font.
+- Shared polygon edges can show a faint seam (coverage blending); border lines hide it.

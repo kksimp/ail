@@ -6,6 +6,7 @@
 ## vsync and surface come later (ADR 0957).
 
 use std.app
+use std.font
 use std.image
 use std.ui
 
@@ -32,6 +33,7 @@ pub enum Cmd
     Clip(x float, y float, w float, h float)
     Unclip
     View(cam Camera)
+    Typeface(face font.Font)
 
 ## Draw commands for one frame, in order.
 pub struct Frame
@@ -133,6 +135,13 @@ pub fn unclip(mut f Frame)
 pub fn camera(mut f Frame, c Camera)
     requires c.scale > 0.0
     f.cmds.push(Cmd.View(cam: c))
+
+## The font of the `text` commands after this one (std.gfx.13). Without one,
+## `std.gfx.host` uses the system's monospace font. A font with CFF outlines
+## has none to draw and is refused.
+pub fn use_font(mut f Frame, face font.Font)
+    requires not face.cff
+    f.cmds.push(Cmd.Typeface(face: face))
 
 ## The pixel where `c` draws the world point (`x`, `y`) (std.gfx.14).
 pub fn to_screen(c Camera, x float, y float) (float, float)
@@ -354,6 +363,7 @@ pub fn cmd_text(c Cmd) str
         Clip(x, y, w, h) => "clip {x},{y} {w}x{h}"
         Unclip => "unclip"
         View(cam) => "camera {cam.x},{cam.y} x{cam.scale}"
+        Typeface(face) => "font {face.family()}"
 
 ## The frame as text, one command per line: how a test or an agent sees it.
 pub fn dump(f Frame) str
@@ -386,6 +396,7 @@ pub fn stats(f Frame) Stats
             Clip(_, _, _, _) => continue
             Unclip => continue
             View(_) => continue
+            Typeface(_) => continue
     Stats(cmds: f.cmds.len(), fills: fills, lines: lines, texts: texts)
 
 ## Runs `g` over `steps` with no window (std.gfx.4): each is the host events
