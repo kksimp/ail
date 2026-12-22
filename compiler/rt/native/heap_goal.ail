@@ -79,6 +79,9 @@ HG_SLACK_MIN := 4
 HG_SLACK_MAX := 12
 ## The widest slack of the toolchain's own compiler (`hg_wide`, ADR 1226).
 HG_SLACK_WIDE := 20
+## The compiler's goal in bytes stops here, or at twice the live bytes where that is more (ADR 1697): a small build
+## keeps five times, and a large one does not outgrow the machine (#2896).
+HG_WIDE_ROOM := 1073741824
 HG_FLOOR_MIN := 4194304
 ## The widest floor is the old fixed one; with threads it is this times the threads a
 ## collection holds, at most `HG_PAR_MAX` times.
@@ -267,6 +270,8 @@ fn hg_goal_after(marked int) int
     hset(HG_SLACK, slack)
     hset(HG_FLOOR, floor)
     mut goal := live / 4 * slack
+    if hs(HG_WIDEST) > 0
+        goal = goal.min((live * 2).max(HG_WIDE_ROOM))
     if hs(HG_UGROW) > 0
         goal = live / 100 * hs(HG_UGROW)
     if hs(HG_UFLOOR) > 0
