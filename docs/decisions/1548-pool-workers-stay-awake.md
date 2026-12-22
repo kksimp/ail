@@ -70,6 +70,10 @@ line or the event stream ticks. The first `LOOKS_AWAKE` (64) looks keep the plai
 nothing more. On x86-64 the kernel is `pause`, as before; its AIL body calls `cpu_pause`, so a seed without the kernel builds
 a correct runtime. A stop of the world writes the line too (`P_JOINED`), so a waiting worker sees `GC_REQ` at once.
 
+Measured on an M2 with 4 threads (the process's own energy counter, median of 9 interleaved runs, before and after): about
+0.9 ms between regions 26.2 and 9.8 J, 0.09 ms 19.7 and 12.8 J, 0.02 ms 9.3 and 7.1 J, one long region after another 12.1 and
+12.0 J. Wall time was within 0.6% in every row, and the median, mean and p99 region times were level.
+
 `mwaitx` and `umwait` on x86-64 are not used: each needs a CPU check at run time and one of them can be turned off by the
 kernel, and no x86 host has shown a cost that `pause` leaves.
 
