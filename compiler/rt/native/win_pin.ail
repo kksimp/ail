@@ -13,6 +13,10 @@ WIN_PIN_SLOTS := 65
 WIN_PIN_IDEAL := 1040
 ## Where the cores go while the table is made: (group, mask, efficiency class) a core.
 WIN_PIN_CORES := 2048
+## The last-level caches while the table is made: (group, mask) each, at most 64.
+WIN_PIN_L3 := 36864
+## Each slot's group key (`task_groups`): the core's efficiency class and last-level cache.
+WIN_PIN_KEY := 40960
 ## `GetLogicalProcessorInformationEx`'s buffer and its length.
 WIN_PIN_BUF := 65536
 WIN_PIN_BUFSZ := 262144
@@ -67,27 +71,49 @@ fn win_pin_table() int
     # (#2724). `AIL_POOL_PIN=1` binds anyway.
     if n < 2 or (n <= 4 and os_env_get("AIL_POOL_PIN") != "1")
         return 0
-    # The fastest cores first (the highest efficiency class), each class in the system's order.
-    ord := t + WIN_PIN_CORES + 24 * 1024
-    mut k := 0
-    for pass in 0..2
-        for c in 0..n
-            e := load64(cores + 24 * c + 16)
-            if (pass == 0) == (e == top)
-                store64(ord + 8 * k, c)
-                k += 1
+    # The last-level caches (RelationCache, 2: level at 8, the GROUP_AFFINITY at 40), so the cores
+    # that share one (a CCD of a Ryzen) come one after the other. None found: one cache.
+    l3 := t + WIN_PIN_L3
+    mut nl := 0
+    store64(buf + WIN_PIN_BUFSZ, WIN_PIN_BUFSZ)
+    if import_call("GetLogicalProcessorInformationEx", 2, buf, buf + WIN_PIN_BUFSZ, 0) != 0
+        clen := load64(buf + WIN_PIN_BUFSZ).bit_and(4294967295)
+        mut co := 0
+        while co + 8 <= clen and nl < 64
+            rec := buf + co
+            size := load64(rec + 4).bit_and(4294967295)
+            if size < 8
+                break
+            if load64(rec).bit_and(4294967295) == 2 and size >= 56 and load8(rec + 8) == 3
+                store64(l3 + 16 * nl, load64(rec + 48).bit_and(65535))
+                store64(l3 + 16 * nl + 8, load64(rec + 40))
+                nl += 1
+            co += size
+    # Each core's key: its class (the fastest, highest efficiency class, first), then its cache.
+    for c in 0..n
+        mut li := 0
+        for j in 0..nl
+            if li == 0
+                and load64(l3 + 16 * j) == load64(cores + 24 * c)
+                and load64(l3 + 16 * j + 8).bit_and(load64(cores + 24 * c + 8)) != 0
+                li = j + 1
+        store64(cores + 24 * c + 16, (top - load64(cores + 24 * c + 16)) * 4096 + li)
+    ord := win_pin_order(t, n)
     # Slot `s`: core `s % n` of that order, at level `s / n` (the core's first logical CPU, then
     # its next one round its CPUs). The thread is bound to that level's CPU of every core in the
     # core's group (one CPU a core, as an affinity of 0x555555 on a 5900X), so the scheduler still
     # spreads threads, of this process and of others, over the cores; its own core is only its
     # ideal processor. A binding to one CPU each stacked every AIL process's main thread on one CPU.
+    # `AIL_POOL_PIN=cache` (a trial, W5): only the cores of the slot's own class and cache, as on Linux.
+    by_key := os_env_get("AIL_POOL_PIN") == "cache"
     for s in 0..WIN_PIN_SLOTS
         c := load64(ord + 8 * (s % n))
         lv := s / n
         grp := load64(cores + 24 * c)
+        key := load64(cores + 24 * c + 16)
         mut m := 0
         for j in 0..n
-            if load64(cores + 24 * j) == grp
+            if load64(cores + 24 * j) == grp and (not by_key or load64(cores + 24 * j + 16) == key)
                 m = m.bit_or(win_pin_bit(load64(cores + 24 * j + 8), lv))
         store64(t + 16 * s, m)
         store64(t + 16 * s + 8, grp)
@@ -97,7 +123,29 @@ fn win_pin_table() int
         while bit < 63 and own.shr(bit).bit_and(1) == 0
             bit += 1
         store64(t + WIN_PIN_IDEAL + 8 * s, grp.bit_and(65535).bit_or(bit.shl(16)))
+        store64(t + WIN_PIN_KEY + 8 * s, grp * 1048576 + load64(cores + 24 * c + 16))
     t
+
+## The `n` cores at `t + WIN_PIN_CORES` (group, mask, key) by key, each key's in the system's
+## order, as core indexes from `t + WIN_PIN_CORES + 24 * 1024`; that address.
+fn win_pin_order(t int, n int) int
+    cores := t + WIN_PIN_CORES
+    ord := t + WIN_PIN_CORES + 24 * 1024
+    mut k := 0
+    mut last := -1
+    while k < n
+        mut best := -1
+        for c in 0..n
+            e := load64(cores + 24 * c + 16)
+            if e > last and (best < 0 or e < load64(cores + 24 * best + 16))
+                best = c
+        bk := load64(cores + 24 * best + 16)
+        for c in 0..n
+            if load64(cores + 24 * c + 16) == bk
+                store64(ord + 8 * k, c)
+                k += 1
+        last = bk
+    ord
 
 ## The `k`-th set bit of `mask` (counted round its set bits), as a mask of that bit alone.
 fn win_pin_bit(mask int, k int) int
@@ -130,3 +178,31 @@ fn win_pin_worker(t int, h int, idx int)
         return
     import_call("SetThreadGroupAffinity", h, t + 16 * (idx + 1), 0, 0)
     import_call("SetThreadIdealProcessorEx", h, t + WIN_PIN_IDEAL + 8 * (idx + 1), 0, 0)
+
+## `task.groups()` (conc.par.31): the pool's threads, the main thread first and then the workers in
+## order, cut into runs on cores of one class and one last-level cache, as counts that add up to
+## `task.threads()`. One run of all of them where the threads are not bound (no table, more threads
+## than slots, or macOS). On Linux the first call from the main thread makes the table (lin_pin.ail),
+## 1 when there is none, binds the main thread, and each worker binds itself at its next task.
+fn task_groups() List[int]
+    p := pool()
+    n := load64(p + P_TARGET)
+    out := list_new(4)
+    mut t := load64(p + P_WPIN)
+    if (target() == 0 or target() == 1) and t == 0 and worker_index() < 0
+        made := if os_env_get("AIL_POOL_PIN") == "0" then 0 else lin_pin_table()
+        t = if made == 0 then 1 else made
+        atomic_store(p + P_WPIN, t)
+        lin_pin_self(t, 0)
+    if t <= 1 or n > WIN_PIN_SLOTS
+        list_push(out, n)
+        return out
+    mut run := 1
+    for s in 1..n
+        if load64(t + WIN_PIN_KEY + 8 * s) == load64(t + WIN_PIN_KEY + 8 * (s - 1))
+            run += 1
+        else
+            list_push(out, run)
+            run = 1
+    list_push(out, run)
+    out
