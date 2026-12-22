@@ -1,4 +1,4 @@
-## std.gpu.64 and std.gpu.65: a K-quant model with LayerNorms and their biases, parallel blocks, a plain feed-forward of
+## std.gpu.64 and std.gpu.65: a K-quant model with LayerNorms and their biases, biases on every matrix, parallel blocks, a plain feed-forward of
 ## GELU in both forms or ReLU and ALiBi (`TokenCfg.norm_ln`, `lnf_b`, `parallel`, `alibi`, `TokenLayer.ln1b`, `ln2b`, `gated`) against a reference in double precision here:
 ## every weight is `(q - 8) / 64` for a 4-bit code `q`, which Q4_K and Q6_K hold exactly (as in std_gpu_token_kq.ail). The
 ## steps' logits are the reference's within the float mode's error, and a batch through the `Prefiller` chooses the tokens
@@ -11,7 +11,7 @@ fn code(r int, c int) int
     (r * 7 + c * 3 + r * c) % 16
 
 ## The same rows as Q4_K (fmt 4) or Q6_K (fmt 6) blocks.
-fn k_part(fmt int, r0 int, rows int, cols int) token.KPart
+fn k_part(fmt int, r0 int, rows int, cols int, bias List[float]) token.KPart
     mut b := List[u8]()
     for r in r0..r0 + rows
         for k in 0..cols / 256
@@ -39,7 +39,7 @@ fn k_part(fmt int, r0 int, rows int, cols int) token.KPart
                 for _i in 0..16
                     b.push(8.to_u8())
                 b.extend([0x00.to_u8(), 0x18.to_u8()])
-    token.KPart(fmt: fmt, rows: rows, w: bytes.from_list(b), bias: [])
+    token.KPart(fmt: fmt, rows: rows, w: bytes.from_list(b), bias: bias)
 
 ## Row `r` of a matrix of `cols` columns made of `code`s from row `r0`, as numbers.
 fn row(r int, cols int) List[float]
@@ -66,6 +66,16 @@ fn ln(x List[float], bias List[float]) List[float]
         q += (v - m) * (v - m)
     k := 1.0 / (q / x.len().to_float() + 0.000001).sqrt()
     [(x[i] - m) * k + bias[i] for i in 0..x.len()]
+
+## The bias of the output of a matrix of `n` rows.
+fn obias(n int, k int) List[float]
+    [((i * 5 + k) % 9).to_float() / 16.0 - 0.25 for i in 0..n]
+
+## `matvec` plus the matrix's bias.
+fn affine(r0 int, rows int, x List[float], k int) List[float]
+    y := matvec(r0, rows, x)
+    b := obias(rows, k)
+    [y[i] + b[i] for i in 0..rows]
 
 fn bias(l int) List[float]
     [((i + 3 * l) % 7).to_float() / 50.0 - 0.06 for i in 0..256]
@@ -112,9 +122,9 @@ fn reference(kind int, xs List[List[float]]) List[List[float]]
         mut x := xs[pos]
         for l in 0..2
             h := ln(x, bias(2 * l))
-            q := rope(matvec(0, 256, h), 2, pos)
-            k := rope(matvec(256, 128, h), 1, pos)
-            v := matvec(384, 128, h)
+            q := rope(affine(0, 256, h, 0), 2, pos)
+            k := rope(affine(256, 128, h, 1), 1, pos)
+            v := affine(384, 128, h, 2)
             ks[l].push(k)
             vs[l].push(v)
             mut att := List[float]()
@@ -136,11 +146,11 @@ fn reference(kind int, xs List[List[float]]) List[List[float]]
                     for t in 0..pos + 1
                         a += (sc[t] - mx).exp() / sum * vs[l][t][j]
                     att.push(a)
-            o := matvec(0, 256, att)
-            u := matvec(0, 512, ln(x, bias(2 * l + 1)))
-            dn := matvec(0, 256, [act(kind, g) for g in u])
+            o := affine(0, 256, att, 3)
+            u := affine(0, 512, ln(x, bias(2 * l + 1)), 4)
+            dn := affine(0, 256, [act(kind, g) for g in u], 5)
             x = [x[i] + o[i] + dn[i] for i in 0..256]
-        out.push(matvec(0, 100, ln(x, bias(9))))
+        out.push(affine(0, 100, ln(x, bias(9)), 6))
     out
 
 fn main() ! gpu.GpuError
@@ -178,20 +188,20 @@ fn main() ! gpu.GpuError
         for l in 0..cfg.layers
             ls.push(token.TokenLayer(
                 qkv: token.upload_kmat(dev, 256, [
-                    k_part(4, 0, 256, 256),
-                    k_part(4, 256, 128, 256),
-                    k_part(6, 384, 128, 256),
+                    k_part(4, 0, 256, 256, obias(256, 0)),
+                    k_part(4, 256, 128, 256, obias(128, 1)),
+                    k_part(6, 384, 128, 256, obias(128, 2)),
                 ])?,
-                o: token.upload_kmat(dev, 256, [k_part(4, 0, 256, 256)])?,
-                gu: token.upload_kmat(dev, 256, [k_part(4, 0, 512, 256)])?,
-                down: token.upload_kmat(dev, 512, [k_part(6, 0, 256, 512)])?,
+                o: token.upload_kmat(dev, 256, [k_part(4, 0, 256, 256, obias(256, 3))])?,
+                gu: token.upload_kmat(dev, 256, [k_part(4, 0, 512, 256, obias(512, 4))])?,
+                down: token.upload_kmat(dev, 512, [k_part(6, 0, 256, 512, obias(256, 5))])?,
                 ln1: ones(256)?,
                 ln2: ones(256)?,
                 ln1b: bias(2 * l),
                 ln2b: bias(2 * l + 1),
                 gated: false,
             ))
-        head := token.upload_kmat(dev, 256, [k_part(6, 0, 100, 256)])?
+        head := token.upload_kmat(dev, 256, [k_part(6, 0, 100, 256, obias(100, 6))])?
         dk := token.open_decoder(dev, cfg, ls, ones(256)?, head)?
         assert(not dk.plain(), "std.gpu.64: LayerNorm is a model option")
         xs := [[((t * 7 + i * 3) % 13).to_float() / 8.0 - 0.7 for i in 0..256] for t in 0..4]

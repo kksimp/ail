@@ -561,7 +561,7 @@ pub fn open_decoder(
         kqs: if uses_kquant(layers, head) then [kquant.open(dev)?] else [],
         posb: dev.buffer(8)?,
         ahead: ref Ahead(opts: [], preps: []),
-        opt: if plain_of(cfg, layers) then [] else [open_opt(dev, cfg, layers, head)?],
+        opt: if plain_of(cfg, layers, head) then [] else [open_opt(dev, cfg, layers, head)?],
         dec: dec_attn(dev, cfg)?,
     )
 
@@ -612,9 +612,9 @@ fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
 ## Whether the decoder is the plain one `step` runs (std.gpu.46): no model option of std.gpu.62 and `nh * hd` equal to `dim`.
 ## A model that is not runs its tokens through `open_prefiller` and `Prefiller.run`, one or more at a time.
 pub fn Decoder.plain(self) bool
-    plain_of(self.cfg, self.layers)
+    plain_of(self.cfg, self.layers, self.head)
 
-fn plain_of(c TokenCfg, layers List[TokenLayer]) bool
+fn plain_of(c TokenCfg, layers List[TokenLayer], head QMat) bool
     mut ok := c.act == 0
         and c.att_scale == 0.0
         and c.att_cap == 0.0
@@ -625,7 +625,7 @@ fn plain_of(c TokenCfg, layers List[TokenLayer]) bool
         and c.lnf_b.is_empty()
         and not c.parallel
         and c.alibi.is_empty()
-    ok = ok and c.nh * c.hd == c.dim
+    ok = ok and c.nh * c.hd == c.dim and not head.has_bias
     for l in layers
         ok = ok
             and l.qn.is_empty()
@@ -638,6 +638,7 @@ fn plain_of(c TokenCfg, layers List[TokenLayer]) bool
             and l.ln1b.is_empty()
             and l.ln2b.is_empty()
             and l.gated
+            and not (l.o.has_bias or l.gu.has_bias or l.down.has_bias)
     ok
 
 ## The option kernels and buffers of a model with options (std.gpu.62); every matrix is a K-quant one, so the products
@@ -685,7 +686,8 @@ fn open_opt(dev gpu.Device, c TokenCfg, layers List[TokenLayer], head QMat) OptD
         slopes: opt_buf(dev, c.alibi)?,
     )
 
-## The K-quant product of `m` by the `f32` input `x` into `out`, plus `res` where `has_res` (std.gpu.53, std.gpu.62).
+## The K-quant product of `m` by the `f32` input `x` into `out`, plus `res` (the residual, or the bias of `m`) where `has_res`
+## (std.gpu.53, std.gpu.62).
 fn Decoder.kjobs(
     self,
     m QMat,
@@ -814,10 +816,10 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
         ))
         for k in 1..rest.len()
             jobs.push(rest[k])
-        if l.post1.is_empty() and c.res_scale == 1.0
+        if l.post1.is_empty() and c.res_scale == 1.0 and not l.o.has_bias
             jobs.extend(self.kjobs(l.o, o.att, self.x2, self.x, true))
         else
-            jobs.extend(self.kjobs(l.o, o.att, o.t1, o.t1, false))
+            jobs.extend(self.kjobs(l.o, o.att, o.t1, l.o.bias, l.o.has_bias))
             if not l.post1.is_empty()
                 jobs.push(self.o32.rms(o.t1, lo.post1, o.t2, c.dim, eps, 1))
             jobs.push(self.add_res(
@@ -836,8 +838,8 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
             l.gu,
             if l.pre2 or (c.parallel and l.pre1) then o.h else fin,
             self.gu,
-            self.gu,
-            false,
+            l.gu.bias,
+            l.gu.has_bias,
         ))
         if not l.gated
             jobs.push(gpu.Job(p: o.ps[5], bufs: [self.gu, o.a], consts: [c.ffn, c.act], n: c.ffn))
@@ -845,10 +847,10 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
             jobs.push(gpu.Job(p: o.ps[1], bufs: [self.gu, o.a], consts: [c.ffn], n: c.ffn))
         else
             jobs.push(o.pf.swiglu(self.gu, o.a, c.ffn, 1))
-        if l.post2.is_empty() and c.res_scale == 1.0
+        if l.post2.is_empty() and c.res_scale == 1.0 and not l.down.has_bias
             jobs.extend(self.kjobs(l.down, o.a, self.x, self.x2, true))
         else
-            jobs.extend(self.kjobs(l.down, o.a, o.t1, o.t1, false))
+            jobs.extend(self.kjobs(l.down, o.a, o.t1, l.down.bias, l.down.has_bias))
             if not l.post2.is_empty()
                 jobs.push(self.o32.rms(o.t1, lo.post2, o.t2, c.dim, eps, 1))
             jobs.push(self.add_res(
@@ -861,7 +863,7 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
             chunks.push(jobs)
             jobs = List[gpu.Job]()
     jobs.push(self.opt_norm(self.x, self.lnf, o.lnfb, not c.lnf_b.is_empty(), o.h, 1))
-    jobs.extend(self.kjobs(self.head, o.h, self.logits, self.logits, false))
+    jobs.extend(self.kjobs(self.head, o.h, self.logits, self.head.bias, self.head.has_bias))
     jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
     chunks.push(jobs)
     chunks
