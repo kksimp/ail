@@ -1,0 +1,31 @@
+# conc.par.22, kksimp/ail#2660: a region the main thread runs chunks of never starts more
+# workers than the pool's threads less one, so regions alone make as many threads as
+# `set_threads` asked for. A worker more had no core of its own, and a region that woke it
+# waited for its turn. The threads are read from /proc (Linux); elsewhere the check prints true.
+use std.task
+
+## This process's threads, or 0 where /proc is missing.
+fn threads() int
+    t := fs.read_text("/proc/self/status") else return 0
+    for line in t.lines()
+        if line.starts_with("Threads:")
+            return line.split(":")[1].trim().to_int() else 0
+    0
+
+fn work(k int, n int) int
+    mut s := k
+    for i in 0..n
+        s = (s * 1103515245 + i) % 2147483647
+    s
+
+fn main()
+    task.set_threads(4)
+    mut sum := 0
+    # Uneven parts and gaps of many lengths: a region starts while the workers of the last
+    # one still run, look for work or sleep.
+    for r in 0..3000
+        xs := [work(r + k, 200 + k * (r % 40) * 50) par for k in 0..8]
+        sum += xs[7] % 2
+        sum += work(r, (r % 17) * 100) % 2
+    print(sum > 0)
+    print(threads() <= 4)
