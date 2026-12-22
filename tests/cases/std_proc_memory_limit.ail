@@ -22,9 +22,10 @@ fn main() !
         print(err.kind)
         -1
     print(code)
-    # A child that ignores SIGTERM is ended at once after the grace period. No `exec`: on
-    # Windows it starts another process, which the limit does not measure.
-    stubborn := proc.run_with("sh", ["-c", "trap '' TERM; {grow}"], opts) else err
+    # A child that ignores SIGTERM is ended at once after the grace period. On Windows
+    # Git's `sh` does `exec` by starting a second process: the limit covers that one too.
+    opts.env["GROW"] = grow
+    stubborn := proc.run_with("sh", ["-c", "trap '' TERM; exec sh -c \"$GROW\""], opts) else err
         print(err.kind)
         proc.Output(status: -1, out: "", err: "")
     print(stubborn.status)

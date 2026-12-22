@@ -1,12 +1,17 @@
 ## Runtime: part of the AIL native runtime; linked into user executables
 ## under the Runtime Exception (see LICENSE).
 
-## The memory limit of `RunOptions` (std.proc.22, ADR XXXX): while the program waits for
+## The memory limit of `RunOptions` (std.proc.22, ADR 1640): while the program waits for
 ## a child or reads its output, the child's memory (`proc_mem_of`) is read every
 ## `MW_STEP` milliseconds; past the limit the child is asked to end (`SIGTERM`), and
 ## ended at once `MW_GRACE` milliseconds later if it still runs. A watch is four words:
 ## the limit in bytes (-1 for none), when to read next, when the child was asked to end
 ## (0 before), and whether it has been ended at once.
+##
+## On Windows the child runs in a job object, and the job is what is measured and ended
+## (ADR 1694): Git's `sh` does `exec` by starting a second process and waiting for it,
+## so a limit on the first process alone misses the program that grows. There the child
+## is ended at once, so the watch's last word holds the job's handle instead (0: none).
 
 MW_STEP := 250
 MW_GRACE := 5000
@@ -30,6 +35,65 @@ fn mw_init(w int, opts int)
         ))
     store64(w, lim)
 
+## Whether `opts` (a `proc.RunOptions` or 0) sets a memory limit.
+fn mw_wanted(opts int) bool
+    opts != 0 and load64(opts + PO_MEM) != 0
+
+## A new job object that holds process `proc` (a handle to a process that has not run
+## yet, so everything it starts is in the job too), or 0 when the system refuses one.
+fn mw_job_new(proc int) int
+    job := import_call("CreateJobObjectW", 0, 0, 0, 0)
+    if job == 0
+        return 0
+    if import_call("AssignProcessToJobObject", job, proc, 0, 0) == 0
+        win_close_h(job)
+        return 0
+    job
+
+## Have the watch at `w` measure and end `job` (Windows).
+fn mw_job_set(w int, job int)
+    store64(w + 24, job)
+
+## End every process of the watch's job at once (Windows; nothing without a job). A time
+## limit and `kill` do so too, or they would leave the watched program running unwatched.
+fn mw_job_end(w int)
+    if target() == 3 and load64(w + 24) != 0
+        import_call("TerminateJobObject", load64(w + 24), 137, 0, 0)
+
+## Let go of the watch's job (Windows). What still runs in it goes on, unwatched.
+fn mw_job_close(w int)
+    job := load64(w + 24)
+    if job != 0
+        win_close_h(job)
+        store64(w + 24, 0)
+
+## The memory the processes of `job` hold together, or -1 when the system won't say.
+fn mw_job_mem(job int) int
+    # JOBOBJECT_BASIC_PROCESS_ID_LIST: the processes in the job, the ids that follow (two
+    # 32-bit words), then the ids. With more than fit the call fails but fills the list.
+    buf := alloc_raw(8192, KIND_BYTES)
+    store64(buf, 0)
+    import_call("QueryInformationJobObject", job, 3, buf, 8192, 0)
+    n := load64(buf).shr(32).bit_and(4294967295)
+    if n == 0
+        return -1
+    mut sum := 0
+    for i in 0..n
+        # PROCESS_QUERY_LIMITED_INFORMATION; one that has just ended counts as 0.
+        h := import_call("OpenProcess", 4096, 0, load64(buf + 8 + 8 * i), 0)
+        if h != 0
+            sum += proc_mem_of(h).max(0)
+            win_close_h(h)
+    sum
+
+## The memory of the child `id` as its limit counts it: on Windows its job's.
+fn mw_mem(w int, id int) int
+    if target() == 3 and load64(w + 24) != 0
+        m := mw_job_mem(load64(w + 24))
+        if m >= 0
+            return m
+    proc_mem_of(id)
+
 ## Whether the child `id` (a process id; a handle on Windows) has gone past its limit;
 ## reads its memory when it is time, and sends the signals.
 fn mw_check(w int, id int) bool
@@ -39,17 +103,18 @@ fn mw_check(w int, id int) bool
     now := time_now_ms()
     asked := load64(w + 16)
     if asked != 0
-        if load64(w + 24) == 0 and now >= asked + MW_GRACE
+        if target() != 3 and load64(w + 24) == 0 and now >= asked + MW_GRACE
             store64(w + 24, 1)
             proc_kill9(id)
         return true
     if now < load64(w + 8)
         return false
     store64(w + 8, now + MW_STEP)
-    if proc_mem_of(id) <= lim
+    if mw_mem(w, id) <= lim
         return false
     store64(w + 16, now)
     if target() == 3
+        mw_job_end(w)
         win_kill(id)
     else
         syscall(os_pick(62, 129, 37), id, 15, 0, 0, 0, 0)
