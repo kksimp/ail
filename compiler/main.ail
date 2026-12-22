@@ -226,7 +226,7 @@ fn main() !
             mb := if args.len() > 5 then args[5] else "0"
             std := if args.len() > 6 then args[6] else ""
             mut m := lower_given(args[1], args[2], ms, mb, std)?
-            finish_lowering(mut m)
+            finish_lowering(mut m, false)
             target := if args.len() > 3 then args[3] else "x86_64-linux"
             print(executable_hex(mut m, args[1], target))
         "build-many" =>
@@ -599,7 +599,7 @@ fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool, gc 
     # A program lowered for a start-up image (ADR 1191) is first run to write it.
     mode := if image_on(target) then mir.IMAGE_ON else ""
     mut m := lower_fresh(file, ms, mb, attach, gc, mode)
-    finish_lowering(mut m)
+    finish_lowering(mut m, false)
     if not m.notes.contains(IMAGE_NOTE)
         # No constant for an image: `m` is the program as it always was.
         finish_build(mut m, file, out, target)
@@ -935,12 +935,16 @@ fn lower_file_with(path_arg str, rt ast.Program?, std str, over str) !mir.Module
 ## `mir.IMAGE_ON`, or empty.
 fn lower_file_mode(path_arg str, rt ast.Program?, std str, over str, mode str) !mir.Module
     mut m := lower_file_sources(path_arg, rt, std, over, mode)?
-    finish_lowering(mut m)
+    finish_lowering(mut m, true)
     m
 
 ## The module passes on a lowered program, then the notes it leaves for the reader.
-fn finish_lowering(mut m mir.Module)
-    errs := mir.optimize(mut m)
+## `whole` runs the late passes on every function now, for a caller that reads the module; a build leaves them to
+## the code generator, which holds one function at a time in its longest form (mir/late.ail).
+fn finish_lowering(mut m mir.Module, whole bool)
+    # A report of the whole program (`AIL_ESCAPE_REPORT`) needs every pass done.
+    all := whole or (env.get("AIL_ESCAPE_REPORT") else "") != ""
+    errs := if all then mir.optimize(mut m) else mir.optimize_early(mut m)
     if errs.len() > 0
         for p in errs
             io.eprint("{m.path}:{p.pos.line}:{p.pos.col}: error[{p.rule}]: {p.message}")

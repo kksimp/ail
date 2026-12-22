@@ -261,17 +261,6 @@ fn sf_func(mut f Func, sum Map[str, List[bool]], copy bool, body Func, mut sites
         merge_blocks_in(mut f)
 
 ## Runs after inlining and every pass that moves code: a later pass must not move a read of a string past
-## its free or copy the blocks of a run (true of alloc_fast, drop_unused, fuse_bounds, gc_polls, gc_barriers).
-pub fn scope_free(mut m Module)
-    if opt_off("scopefree") or gc_lowpause_module(m) or m.funcs.len() == 0
-        return
-    # A dump of the program's MIR has no runtime functions: the frees stay calls there.
-    mut at := -1
-    for k in 0..m.funcs.len()
-        if m.funcs[k].name == "rt.free_str"
-            at = k
-    body := if at < 0 then m.funcs[0] else m.funcs[at]
-    sum := sf_summaries(m)
-    for k in 0..m.funcs.len()
-        if not m.funcs[k].name.starts_with("rt.")
-            sf_func(mut m.funcs[k], sum, at >= 0, body, mut m.sites)
+## its free or copy the blocks of a run (true of the late passes after it, late.ail).
+fn scope_free_on(m Module) bool
+    not opt_off("scopefree") and not gc_lowpause_module(m) and m.funcs.len() > 0
