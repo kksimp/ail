@@ -1,0 +1,66 @@
+## Copies of a list a collection method builds from stored elements (own.val.1, #2886). `take`, `reversed`,
+## `concat`, `sorted` and a map's `values` give a new list whose elements are the stored objects themselves.
+## Reading such a list in place needs nothing more; where it is kept, its elements are copied when they are
+## lists, maps, sets, structs or tuples.
+
+use ast
+
+fn shares_name(name str) bool
+    name == "take" or name == "reversed" or name == "concat" or name == "sorted" or name == "values"
+
+## Whether `e`, of type `t`, is a list whose elements something else holds. With `ending`, the function
+## returns `e`, so an unborrowed local it reads is gone afterwards.
+fn Lower.shares_elems(self, e ast.Expr, t Ty, ending bool) bool
+    if self.is_rt
+        return false
+    match t
+        List(el) => needs_copy(el) and not is_uniq(el) and self.shared_build(e, ending)
+        _ => false
+
+fn Lower.shared_build(self, e ast.Expr, ending bool) bool
+    match e
+        Method(recv, name, _, _) => shares_name(name) and self.elems_held(recv, ending)
+        _ => false
+
+## Whether the elements of the collection `e` outlive the expression that reads it.
+fn Lower.elems_held(self, e ast.Expr, ending bool) bool
+    match e
+        Name(n, _) =>
+            # A hidden name is a loop's own reading of its collection (`for_pairs`), not a place kept.
+            if n.starts_with("#")
+                return false
+            key := self.lookup(n) else return true
+            t := self.var_ty.get(key) else return true
+            if not (t.is_coll() or t.elem() != none)
+                return false
+            not ending or self.borrowed.contains(key)
+        Call | ListLit | MapLit | SetLit | Comp => false
+        Method(_, name, _, _) => hands_out(name) or self.shared_build(e, ending)
+        _ => true
+
+## Whether an arm of the `if` or `match` `e` gives such a list.
+fn Lower.tail_shares(self, e ast.Expr, t Ty, ending bool) bool
+    match e
+        If(branches, els, _, _) =>
+            for br in branches
+                if self.body_shares(br.body, t, ending)
+                    return true
+            self.body_shares(els else [], t, ending)
+        Match(_, arms, _) =>
+            for a in arms
+                if self.body_shares(a.body, t, ending)
+                    return true
+            false
+        _ => self.shares_elems(e, t, ending)
+
+fn Lower.body_shares(self, body List[ast.Stmt], t Ty, ending bool) bool
+    if body.len() == 0
+        return false
+    e := eval_tail(body) else return false
+    self.tail_shares(e, t, ending)
+
+## The place `x := value` reads: `value` itself, or the collection a method builds its list from.
+fn read_source(value ast.Expr) ast.Expr
+    match value
+        Method(recv, name, _, _) => if shares_name(name) then recv else value
+        _ => value

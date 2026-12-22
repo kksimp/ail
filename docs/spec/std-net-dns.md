@@ -2,8 +2,7 @@
 
 Chapter key: `dns`
 
-> **Status:** Drafted. Implemented in AIL (`std/net/dns.ail`; ADR to be
-> numbered by the integrator) over `std.net`, `std.hash` and `std.crypto`.
+> **Status:** Drafted. Implemented in AIL (`std/net/dns.ail`; ADR 1681) over `std.net`, `std.hash` and `std.crypto`.
 > Tested offline and on the loopback (`tests/cases/std_net_dns.ail`); the
 > signed update bytes were checked with dnspython's TSIG verification, and
 > Allium's DNS-01 tests run queries and signed updates against a dnspython

@@ -1,0 +1,116 @@
+# native.bce.16, native.vec.8 (ADR 1684): an index with a product or a sum of values fixed in the loop, `xs[2 * n + i]`,
+# runs in lanes with the scalar loop's bits. Also here: loops of no pass at all, whose index arithmetic would overflow
+# or point outside the list, and a list that grows in the loop that reads it at such an index.
+
+fn taps(mut y List[float], w List[float])
+    n := y.len()
+    for c in 0..n
+        y[c] = w[c] + w[2 * n + c]
+
+fn taps_scalar(mut y List[float], w List[float])
+    n := y.len()
+    for c in 0..n
+        if w[c] > 1.0e300
+            break
+        y[c] = w[c] + w[2 * n + c]
+
+## Ail-LLM's convolution taps.
+fn conv4(a List[List[float]], wt List[float], w int) List[float]
+    p := a[0]
+    q := a[1]
+    r := a[2]
+    s := a[3]
+    [
+        (((0.0 + p[i] * wt[i]) + q[i] * wt[w + i]) + r[i] * wt[2 * w + i]) + s[i] * wt[3 * w + i]
+        for i in 0..w
+    ]
+
+fn conv4_scalar(a List[List[float]], wt List[float], w int) List[float]
+    mut out := List[float]()
+    for i in 0..w
+        mut t := 0.0
+        for k in 0..4
+            t = t + a[k][i] * wt[k * w + i]
+        out.push(t)
+    out
+
+## A row and a block of a flat matrix, a difference, and a constant past the sums that bce.ail tests together.
+fn block(m List[float], rows int, cols int, k int, back int) float
+    mut t := 0.0
+    for r in 0..rows
+        mut row := [0.0 for _ in 0..cols]
+        for c in 0..cols
+            row[c] = m[(r + k) * cols + c] -
+                m[r * cols + k * cols + c] * 0.5
+                + m[rows * cols - back + c]
+                + m[100 + c]
+        for c in 0..cols
+            t = t * 0.75 + row[c]
+    t
+
+fn block_scalar(m List[float], rows int, cols int, k int, back int) float
+    mut t := 0.0
+    for r in 0..rows
+        for c in 0..cols
+            a := (r + k) * cols + c
+            t = t * 0.75 + (m[a] - m[a] * 0.5 + m[rows * cols - back + c] + m[100 + c])
+    t
+
+## The bound says how many passes run; with none, no index is computed.
+fn upto(xs List[int], n int, k int) int
+    mut t := 0
+    for i in 0..n
+        t += xs[k * 3 + i]
+    t
+
+## Two values that are nowhere near an index, but whose sum is.
+fn near(xs List[int], far int, n int) int
+    mut t := 0
+    for i in 0..n
+        t += xs[(far + 3) - far + i]
+    t
+
+## The list grows on each pass, and the read is in range only because it did.
+fn grows(n int) int
+    mut xs := [1, 2, 3, 4]
+    mut t := 0
+    for i in 0..n
+        xs.push(i * 10)
+        t += xs[2 * 2 + i] + xs[n - n + i]
+    t
+
+## The offset changes on each pass, so it is not fixed.
+fn moving(xs List[int], n int) int
+    mut k := 0
+    mut t := 0
+    for i in 0..n
+        t += xs[k * 2 + i]
+        k = 1 - k
+    t
+
+fn main()
+    mut bad := 0
+    mut all := 0
+    for n in [0, 1, 2, 3, 4, 5, 7, 8, 13, 31, 32, 67]
+        w := [((i * 37) % 101).to_float() * 0.173 - 8.0 for i in 0..4 * n]
+        mut y := [0.0 for _ in 0..n]
+        mut z := [0.0 for _ in 0..n]
+        taps(mut y, w)
+        taps_scalar(mut z, w)
+        if y != z
+            bad += 1
+        a := [[((i * 7 + j) % 13).to_float() * 0.31 - 1.0 for i in 0..n] for j in 0..4]
+        if conv4(a, w, n) != conv4_scalar(a, w, n)
+            bad += 1
+        m := [((i * 53) % 97).to_float() * 0.11 for i in 0..n * 8 + 200]
+        if block(m, 5, n, 2, 3) != block_scalar(m, 5, n, 2, 3)
+            bad += 1
+        all += 3
+    print("index offset: {all} runs, {bad} differ")
+    big := 9223372036854775807
+    xs := [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    print("{upto(xs, 0, big)} {upto(xs, 0, -5)} {upto(xs, -2, 100)} {upto([], 0, 0)}")
+    print("{upto(xs, 6, 1)} {upto(xs, 0, 1)} {upto(xs, 9, 0)}")
+    print("{near(xs, 5, 6)} {near(xs, 9000000000000000000, 6)} {near(xs, -9000000000000000000, 6)}")
+    print("{grows(0)} {grows(1)} {grows(6)}")
+    print("{moving(xs, 7)}")

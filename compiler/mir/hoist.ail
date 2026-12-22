@@ -28,7 +28,7 @@ MAX_LISTS := 4
 ## most and not more than the registers allow (ADR 1061, 2026-11-12).
 MAX_REGS := 6
 
-## The field offsets a loop stores to; `-1` when it may write any memory (a call, a trap, a store that is not to an
+## The field offsets a loop stores to; `-1` when it may write any memory (a call but `quiet_call`'s, a trap, a store that is not to an
 ## object, a primitive with effects). A load of a field list is hoisted only from a loop with no such write at its
 ## offset (native.fwd.4, licm.ail).
 fn quiet_stores(g Func, lp LoopInfo) Set[int]
@@ -39,6 +39,8 @@ fn quiet_stores(g Func, lp LoopInfo) Set[int]
                 if not fw_object(g.vals[i.arg(0)])
                     return writes_all()
                 stored.add(i.imm)
+            elif i.op == "call" and quiet_call(i.name)
+                continue
             elif i.op == "call" or i.op == "icall" or i.op == "utrap" or i.op == "trap"
                 return writes_all()
             elif i.op == "prim" and not pure_prim(i.name) and not read_prim(i.name)
