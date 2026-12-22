@@ -52,4 +52,4 @@ The x86-64 kernel (`rt.vec_rows4q6f`, `_dz`, `_a2`) multiplies the group scales 
 (`vpmaddwd` and `vpaddd` without VNNI) after `vpmaddubsw`, into one register a row. The six `vphaddd`, two `vpmulld` and two
 `vpermd` a row that gathered and scaled the group sums are gone, and the offset of 32 comes off once a row from sums of 8
 activations. The integer sum of a row and the fold in double are unchanged, so the bits are too. Rejected: keeping
-`vpdpbusd` for the VNNI form (it needs the gathers; about 1.2x slower on a server Xeon).
+`vpdpbusd` for the VNNI form (it needs the gathers; about 1.13x slower on a server Xeon).
