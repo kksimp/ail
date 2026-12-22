@@ -45,3 +45,11 @@ The head in `par` reads 191 MB at about 65 GB/s, so it is bound by memory bandwi
 - **An f32 fold that keeps a scale per group.** It halves the fold, but the fold is about 20% of the kernel, so the gain is about 10%.
 - **Unpacking the 6-bit weights once at load time.** It doubles the bytes of the Q6_K tensors read every token.
 - **Changing `rows_q6_k` itself.** Its bits are the reference that the exact mode and its tests rely on.
+
+## Amendment (2026-12-22, kksimp/ail#2370)
+
+The x86-64 kernel (`rt.vec_rows4q6f`, `_dz`, `_a2`) multiplies the group scales in as words, one `vpdpwssd` a 32 weights
+(`vpmaddwd` and `vpaddd` without VNNI) after `vpmaddubsw`, into one register a row. The six `vphaddd`, two `vpmulld` and two
+`vpermd` a row that gathered and scaled the group sums are gone, and the offset of 32 comes off once a row from sums of 8
+activations. The integer sum of a row and the fold in double are unchanged, so the bits are too. Rejected: keeping
+`vpdpbusd` for the VNNI form (it needs the gathers; about 1.2x slower on a server Xeon).

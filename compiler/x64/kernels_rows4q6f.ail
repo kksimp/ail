@@ -1,21 +1,24 @@
-## `rt.vec_rows4q6f(blk)` on x86-64 with AVX-VNNI (`rt.vec_rows4q6f_dz` the same with EVEX encodings, AVX512-VNNI)
-## (type.bytes.55, ADR 1463): `rows_q6_k_fast` for groups of four rows of one token (definition `vec_rows4q6f` in
-## compiler/rt/native/rows_q6kfast.ail, words of `blk` there; the ARM64 form is compiler/a64/kernels_rows4q6f.ail).
+## `rt.vec_rows4q6f(blk)` on x86-64 with AVX-VNNI, `rt.vec_rows4q6f_dz` the same with EVEX encodings (AVX512-VNNI) and
+## `rt.vec_rows4q6f_a2` with AVX2 only (kksimp/ail#2370) (type.bytes.55, ADR 1463): `rows_q6_k_fast` for groups of four rows
+## of one token (definition `vec_rows4q6f` in compiler/rt/native/rows_q6kfast.ail, words of `blk` there; the ARM64 form is
+## compiler/a64/kernels_rows4q6f.ail).
 ##
-## First, for each 32 activations, -32 times the sums of their eight quads go to the scratch (as `mq6k_dp_body`), so that a
-## `vpdpbusd` of the unsigned 6-bit weights starting from them gives `sum((q - 32) * x)` per quad exactly. Per super-block
-## and row: `d * sx` in double to the frame (`vcvtph2ps`, `vcvtps2pd`, `vmulsd`); each 32 weights unpacked as `mq6k_row`'s
-## quarters and dotted with their activations (eight lanes: groups `2p` and `2p + 1`, four quads each); three `vphaddd` per
-## half give the 16 group sums (lane order 0, 2, 4, 6 | 1, 3, 5, 7 per half), times the group scales (`vpmovsxbd`,
-## `vpermd` into that order, `vpmulld`), the integer sum of the row below 2^28 in magnitude, exact. `vphaddd` gathers the
-## four rows' sums, `vcvtdq2pd` (exact), `vmulpd` by `d * sx` and `vaddpd` into the rows' sums: in double, in the order of
-## the definition, so the bits are its bits.
+## The group scales go in as words: `vpmaddubsw` of 32 weights (taken as they are, 0 to 63) and their activations leaves
+## words (each pair at most 16128 in magnitude), and one `vpdpwssd` by the scale (`vpmaddwd` and `vpaddd` in the `_a2`
+## form) adds them to the row's one register, so nothing is gathered until the super-block's end. What 32 less a weight would
+## have made comes off once a row: `sum(s * (q - 32) * x) = sum(s * q * x) - sum(s * 32 * sum(x))`.
+##
+## First, for each 8 activations, 32 times their sum goes to the scratch as a word (from -32768 to 32512), in the order the
+## scales have: `s0 s0 s2 s2 s4 s4 s6 s6 | s1 s1 s3 s3 s5 s5 s7 s7`, then groups 8 to 15, 64 bytes a super-block. Per row:
+## the 16 group scales become two registers of words in that order (`vpshufb` puts each byte high in its word, `vpsraw`
+## widens it), and `vpshufd` spreads doubleword `p` of a half over the lane, so that quarter `p` meets the scales of its
+## groups `2p | 2p + 1`. All integers, a row's lanes and its sum below 2^28 in magnitude, exact. `vphaddd` gathers the four
+## rows' sums, `vcvtdq2pd` (exact), `vmulpd` by `d * sx` and `vaddpd` into the rows' sums: in double, in the order of the
+## definition, so the bits are its bits.
 ## rdi = blk, rsi the super-block's activations, rcx its scratch, rdx its `sx`, r9 row 0's super-block, r10 a row's, r11 the
-## bytes of a row, r8 the super-blocks left, rax scratch. Frame: the four rows' `d * sx` (32 bytes), the `vpermd` indices,
-## words of 1 (the `_a2` form, kksimp/ail#2370: `dpbusd_k`).
-## ymm0 to ymm3 and ymm9 the dot products, ymm4 to ymm8 the unpacking (`mq6k_row`), ymm10 and ymm11 the rows' integer sums,
-## ymm12 the four rows' sums (ymm8 to ymm12 callee-saved: `kernel_keeps_xmm`), ymm13 the 32 bytes, then the indices,
-## ymm14 = 48 bytes, ymm15 = 15 bytes.
+## bytes of a row, r8 the super-blocks left, rax scratch. ymm0 the four `d`, ymm1 and ymm2 a row's scales, ymm3 a quarter's,
+## ymm4 to ymm8 the unpacking (`rq6f_quarter`), ymm9 to ymm11 and ymm13 the rows' integer sums, ymm12 the four rows' sums,
+## ymm14 = 48 bytes, ymm15 = 15 bytes. Frame: the two `vpshufb` controls.
 use codegen
 
 fn is_rows4q6f_kernel(name str) bool
@@ -41,103 +44,100 @@ fn rq6f_quarter(mut a Asm, qt int)
     a.vpand(1, 8, 8, 14)
     a.vpor(1, 7, 7, 8)
 
-## The integer sum of row `r` of the four (lanes of ymm0 + ymm1 after the scales), gathered into ymm10.
+## `vpinsrw xmm, a, [m], imm`.
+fn Asm.q6f_vpinsrw_m(mut self, dst int, a int, m Mem, imm int)
+    self.vex_rm(1, 1, 0, 196, dst, a, m, 1)
+    self.byte(imm)
+
+## The integer sum of row `r` in eight lanes of its register, and its `d` into word `r` of xmm0.
 fn rq6f_row(mut a Asm, r int)
-    # The row's weights `Q4R_PF` bytes ahead (as the exact Q6_K kernel): without it one thread streamed a model's weights at
-    # the hardware prefetcher's pace.
+    acc := [9, 10, 11, 13][r]
     pf_lines(mut a, at(RDI, 64), [at(R10, Q4R_PF + 64 * k) for k in 0..4])
-    a.movzx16_rm(RAX, at(R10, 208))
-    a.vmovd_xr(8, RAX)
-    a.vcvtph2ps_y(8, 8)
-    a.vcvtps2pd(8, 8)
-    a.vsd_rrm("fmul", 8, 8, at(RDX, 0))
-    a.vmovsd_mr(at(RSP, 8 * r), 8)
+    if r == 0
+        a.movzx16_rm(RAX, at(R10, 208))
+        a.vmovd_xr(0, RAX)
+    else
+        a.q6f_vpinsrw_m(0, 0, at(R10, 208), r)
+    a.vbroadcasti128_m(2, at(R10, 192))
+    a.vpshufb_m(1, 1, 2, at(RSP, 0))
+    a.vpshufb_m(1, 2, 2, at(RSP, 32))
+    a.vpsraw_i(1, 1, 1, 8)
+    a.vpsraw_i(1, 2, 2, 8)
     for h in 0..2
         a.vmovdqu_rm(1, 4, at(R10, 64 * h))
         a.vmovdqu_rm(1, 5, at(R10, 64 * h + 32))
         a.vmovdqu_rm(1, 6, at(R10, 128 + 32 * h))
         for qt in 0..4
             rq6f_quarter(mut a, qt)
-            acc := if h == 0 then qt elif qt == 3 then 9 else qt + 1
-            p := 4 * h + qt
-            if a.novnni
-                # `_a2`: the scratch is added from memory, so no separate load starts the accumulator.
-                a.vpmaddubsw_m(1, 7, 7, at(RSI, 32 * p))
-                a.vpmaddwd_m(1, 7, 7, at(RSP, 64))
-                a.vpaddd_m(1, acc, 7, at(RCX, 32 * p))
+            a.vpmaddubsw_m(1, 7, 7, at(RSI, 128 * h + 32 * qt))
+            a.vpshufd(1, 3, 1 + h, 85 * qt)
+            if h == 0 and qt == 0
+                a.vpmaddwd(1, acc, 7, 3)
+            elif not a.novnni
+                a.vpdpwssd(1, acc, 7, 3)
             else
-                a.vmovdqu_rm(1, acc, at(RCX, 32 * p))
-                a.vpdpbusd_m(1, acc, 7, at(RSI, 32 * p))
-        if h == 0
-            a.vphaddd(1, 0, 0, 1)
-            a.vphaddd(1, 2, 2, 3)
-            a.vphaddd(1, 0, 0, 2)
-        else
-            a.vphaddd(1, 1, 1, 2)
-            a.vphaddd(1, 3, 3, 9)
-            a.vphaddd(1, 1, 1, 3)
-    a.vpmovsxbd_m(1, 2, at(R10, 192))
-    a.vpermd(2, 13, 2)
-    a.vpmovsxbd_m(1, 3, at(R10, 200))
-    a.vpermd(3, 13, 3)
-    a.vpmulld(1, 0, 0, 2)
-    a.vpmulld(1, 1, 1, 3)
-    if r == 0
-        a.vpaddd(1, 10, 0, 1)
-    elif r == 1
-        a.vpaddd(1, 11, 0, 1)
-        a.vphaddd(1, 10, 10, 11)
-    elif r == 2
-        a.vpaddd(1, 11, 0, 1)
-    else
-        a.vpaddd(1, 0, 0, 1)
-        a.vphaddd(1, 11, 11, 0)
-        a.vphaddd(1, 10, 10, 11)
+                a.vpmaddwd(1, 7, 7, 3)
+                a.vpaddd(1, acc, acc, 7)
+    a.vpmaddwd_m(1, 1, 1, at(RCX, 0))
+    a.vpmaddwd_m(1, 2, 2, at(RCX, 32))
+    a.vpsubd(1, acc, acc, 1)
+    a.vpsubd(1, acc, acc, 2)
+
+## The scratch: 32 times the sums of every 8 activations, 128 activations a turn.
+fn rq6f_xsums(mut a Asm)
+    a.mov_ri(RAX, -9187201950435737472)
+    a.vmovq_xr(7, RAX)
+    a.vpbroadcastq(7, 7)
+    a.mov_ri(RAX, 1024)
+    a.vmovq_xr(6, RAX)
+    a.vpbroadcastq(6, 6)
+    a.vpxor(1, 5, 5, 5)
+    a.mov_rm(RSI, at(RDI, 8))
+    a.mov_rm(RCX, at(RDI, 56))
+    a.mov_rm(RAX, at(RDI, 24))
+    a.shift_ri("shl", RAX, 1)
+    lp := a.label()
+    a.bind(lp)
+    for q in 0..4
+        a.vpxor_m(1, q, 7, at(RSI, 32 * q))
+        a.vpsadbw(1, q, q, 5)
+        a.vpsubd(1, q, q, 6)
+        a.vpslld_i(1, q, q, 5)
+    a.vpackssdw(1, 0, 0, 1)
+    a.vpackssdw(1, 2, 2, 3)
+    a.vpackusdw(1, 0, 0, 2)
+    a.vmovdqu_mr(1, at(RCX, 0), 0)
+    a.alu_ri("add", RSI, 128)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("sub", RAX, 1)
+    a.jcc(CC_NE, lp)
 
 fn gen_rows4q6f_kernel(mut a Asm)
-    a.alu_ri("sub", RSP, 96)
-    # words of 1 at 64, for `dpbusd_k` in the `_a2` form
-    q4r_const(mut a, 281479271743489, 64)
+    a.alu_ri("sub", RSP, 72)
+    for e in [
+        (215894601393701119, 0),
+        (504129375659033855, 8),
+        (287953294960034303, 16),
+        (576188069225367039, 24),
+        (792364149924366591, 32),
+        (1080598924189699327, 40),
+        (864422843490699775, 48),
+        (1152657617756032511, 56),
+    ]
+        a.mov_ri(RAX, e.0)
+        a.mov_mr(at(RSP, e.1), RAX)
+    rq6f_xsums(mut a)
     a.mov_ri(RAX, 1085102592571150095)
     a.vmovq_xr(15, RAX)
     a.vpbroadcastq(15, 15)
     a.mov_ri(RAX, 3472328296227680304)
     a.vmovq_xr(14, RAX)
     a.vpbroadcastq(14, 14)
-    a.mov_ri(RAX, 2314885530818453536)
-    a.vmovq_xr(13, RAX)
-    a.vpbroadcastq(13, 13)
-    # the scratch: -32 times the quad sums of every 32 activations
-    a.mov_rm(RSI, at(RDI, 8))
-    a.mov_rm(RCX, at(RDI, 56))
-    a.mov_rm(RAX, at(RDI, 24))
-    a.shift_ri("shl", RAX, 3)
-    lp := a.label()
-    a.bind(lp)
-    a.vpxor(1, 0, 0, 0)
-    a.dpbusd_k(1, 0, 13, at(RSI, 0), 1, at(RSP, 64))
-    a.vpxor(1, 1, 1, 1)
-    a.vpsubd(1, 0, 1, 0)
-    a.vmovdqu_mr(1, at(RCX, 0), 0)
-    a.alu_ri("add", RSI, 32)
-    a.alu_ri("add", RCX, 32)
-    a.alu_ri("sub", RAX, 1)
-    a.jcc(CC_NE, lp)
-    # the `vpermd` indices 0, 2, 4, 6, 1, 3, 5, 7
-    a.mov_ri(RAX, 8589934592)
-    a.mov_mr(at(RSP, 32), RAX)
-    a.mov_ri(RAX, 25769803780)
-    a.mov_mr(at(RSP, 40), RAX)
-    a.mov_ri(RAX, 12884901889)
-    a.mov_mr(at(RSP, 48), RAX)
-    a.mov_ri(RAX, 30064771077)
-    a.mov_mr(at(RSP, 56), RAX)
-    a.vmovdqu_rm(1, 13, at(RSP, 32))
     a.mov_rm(R11, at(RDI, 48))
+    a.mov_rm(R9, at(RDI, 0))
     quad := a.label()
     sb := a.label()
     a.bind(quad)
-    a.mov_rm(R9, at(RDI, 0))
     a.mov_rm(RSI, at(RDI, 8))
     a.mov_rm(RCX, at(RDI, 56))
     a.mov_rm(RDX, at(RDI, 32))
@@ -149,14 +149,22 @@ fn gen_rows4q6f_kernel(mut a Asm)
         if r > 0
             a.alu_rr("add", R10, R11)
         rq6f_row(mut a, r)
-    a.vextracti128_i(0, 10, 1)
-    a.vpaddd(0, 0, 0, 10)
-    a.vcvtdq2pd_y(0, 0)
-    a.vpd256_rrm("fmul", 0, 0, at(RSP, 0))
+    a.vphaddd(1, 9, 9, 10)
+    a.vphaddd(1, 11, 11, 13)
+    a.vphaddd(1, 9, 9, 11)
+    a.vextracti128_i(1, 9, 1)
+    a.vpaddd(0, 1, 1, 9)
+    a.vcvtdq2pd_y(1, 1)
+    # acc = acc + (d * sx) * isum
+    a.vcvtph2ps_y(0, 0)
+    a.vcvtps2pd(0, 0)
+    a.vbroadcastsd_m(2, at(RDX, 0))
+    a.vpd256_rrr("fmul", 0, 0, 2)
+    a.vpd256_rrr("fmul", 0, 1, 0)
     a.vpd256_rrr("fadd", 12, 12, 0)
     a.alu_ri("add", R9, 210)
     a.alu_ri("add", RSI, 256)
-    a.alu_ri("add", RCX, 256)
+    a.alu_ri("add", RCX, 64)
     a.alu_ri("add", RDX, 8)
     a.alu_ri("sub", R8, 1)
     a.jcc(CC_NE, sb)
@@ -164,11 +172,10 @@ fn gen_rows4q6f_kernel(mut a Asm)
     a.vmovupd_mr(at(RAX, 0), 12)
     a.alu_mi("add", at(RDI, 40), 32)
     # the next four rows: r9 is row 0's end, so add three rows
-    for i in 0..3
+    for _i in 0..3
         a.alu_rr("add", R9, R11)
-    a.mov_mr(at(RDI, 0), R9)
     a.alu_mi("sub", at(RDI, 16), 1)
     a.jcc(CC_NE, quad)
-    a.alu_ri("add", RSP, 96)
+    a.alu_ri("add", RSP, 72)
     a.vzeroupper()
     a.ret()
