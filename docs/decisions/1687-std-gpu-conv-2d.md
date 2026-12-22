@@ -36,7 +36,7 @@ a stride, padding and dilation (kksimp/ail#2897). One app carries a 2-D kernel o
 ## Measured
 
 M2, quiet, 2026-12-22, `tools/gpu/layer/conv2dbench.ail`, milliseconds. The last column is `conv_win_f32` with 64 x 64 tiles
-(`AIL_GPU_CONV_TILE=64`) at the same amount of arithmetic, not the same convolution. Its default 128 x 128 tiles were 6 to 26 times
+(`AIL_GPU_CONV_TILE=64`) at the same amount of arithmetic, not the same convolution. Its default 128 x 128 tiles were 11 to 26 times
 slower than that on the M2 and are left out.
 
 | Shape | f32 | f16 | `half` | 1-D |
