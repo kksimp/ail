@@ -1,0 +1,25 @@
+# Float literals in `List[f32]` comprehensions take the type `f32` from their operands and run in single-precision
+# lanes (native.vec.14, native.vec.5): each lane holds the literal's single, as the scalar expression gives it.
+fn half(xs List[f32]) List[f32]
+    [xs[i] * 0.5 for i in 0..xs.len()]
+
+fn poly(xs List[f32]) List[f32]
+    [xs[i] * (xs[i] * 2.7557319e-6 - 0.0001984127) + 0.1 for i in 0..xs.len()]
+
+fn round_trick(xs List[f32]) List[f32]
+    [(xs[i] * 0.31830987 + 12582912.0) - 12582912.0 for i in 0..xs.len()]
+
+fn main()
+    for n in [1, 3, 4, 8, 9, 17, 33]
+        xs := [((i * 7919 % 1013).to_float() / 97.0 - 5.0).to_f32() for i in 0..n]
+        h := half(xs)
+        p := poly(xs)
+        r := round_trick(xs)
+        mut bad := 0
+        for i in 0..n
+            x := xs[i]
+            if h[i] != x * 0.5 or p[i] != x * (x * 2.7557319e-6 - 0.0001984127) + 0.1
+                bad += 1
+            if r[i] != (x * 0.31830987 + 12582912.0) - 12582912.0
+                bad += 1
+        print("{n}: {bad} wrong, {h} {r}")
