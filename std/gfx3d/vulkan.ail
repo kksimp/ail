@@ -4,9 +4,11 @@
 ## hand in std.mem words. The frame is drawn off screen and copied to host
 ## memory, so the same code serves a window and a test.
 
+use std.env
 use std.gfx3d
 use std.gfx3d.spirv
 use std.image
+use std.io
 use std.mem
 use std.time
 
@@ -456,6 +458,9 @@ pub struct Vulkan
     ## Where the last frame's items were: kept for its storage, which the next
     ## frame fills again.
     places gfx3d.Places
+    ## Whether each off-screen frame prints where its time went, for finding
+    ## what is slow on a machine: set by `AIL_3D_CLOCKS=1`.
+    clocks bool
     ## The particles' pipelines and records, made for the first frame with any
     ## (std.gfx3d.40), and the groups of the frame being drawn.
     flakes Flakes?
@@ -1228,6 +1233,10 @@ fn Vulkan.first_stamp(self)
             vkCmdResetQueryPool(self.command, self.stamps, 0, STAMPS)
     self.stamp(0)
 
+## The milliseconds from `from` to `to`, two readings of `time.mono_ns`, as text.
+fn ms(from int, to int) str
+    "{(to - from).to_float() / 1000000.0:.2}"
+
 ## The finished frame's times; `cpu_ms` is what the program spent preparing it.
 fn Vulkan.measured(self, cpu_ms float) gfx3d.Timings ! VulkanError
     mut times := gfx3d.Timings(
@@ -1406,6 +1415,7 @@ pub fn open() Vulkan ! VulkanError
         instances: none,
         instance_bytes: 0,
         places: gfx3d.Places(),
+        clocks: (env.get("AIL_3D_CLOCKS") else "") == "1",
         flakes: none,
         groups: [],
         bones: none,
@@ -2702,18 +2712,23 @@ pub fn Vulkan.draw(
     u32_at(barrier, 16, 0x1000)
     u32_at(barrier, 20, 0x2000)
     cb := self.command
+    c0 := time.mono_ns()
     post := self.post(scene, target)?
     self.begin()?
     self.first_stamp()
+    c1 := time.mono_ns()
     self.place(scene)
     lm := self.light_of(meshes, scene, self.places)
     squares := self.squares_of(meshes, scene, lm, self.places)
+    c2 := time.mono_ns()
     plan := self.plan(scene)?
+    c3 := time.mono_ns()
     if needs_frame(scene, plan)
         self.set_lamps(scene, squares)?
     if scene.light.shadows
         self.record_map(squares, plan, scene)?
     self.stamp(1)
+    c4 := time.mono_ns()
     self.record(scene, lm, plan, target, false, post: post)
     unsafe
         vkCmdCopyImageToBuffer(cb, target.images[1], 6, target.readback.buffer, 1, region)
@@ -2723,8 +2738,11 @@ pub fn Vulkan.draw(
         check(vkEndCommandBuffer(cb), "vkEndCommandBuffer")?
     prepared := time.mono_ns()
     self.submit()?
+    c5 := time.mono_ns()
     mut times := self.measured((prepared - start).to_float() / 1000000.0)?
     copying := time.mono_ns()
+    if self.clocks
+        io.eprint("std.gfx3d clocks, ms: sizing and loading {ms(start, c0)}, passes {ms(c0, c1)}, places and light {ms(c1, c2)}, plan {ms(c2, c3)}, lamps and shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, handed over until done {ms(prepared, c5)}, reading the clocks {ms(c5, copying)}, gpu {times.gpu_ms else 0.0:.2}")
     unsafe
         # In one call: a loop of pointer writes took 16 ms for 1280 by 800.
         _ := memmove(address(dst), target.readback.map, w * h * 4)
