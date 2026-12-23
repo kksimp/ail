@@ -399,6 +399,9 @@ pub struct Vulkan
     ## Each shader's pipelines (std.gfx3d.41): solid, see-through, then the
     ## same two for meshes that bend.
     painted List[List[int]] = []
+    ## What the program spent on the frame given to the window and not yet known
+    ## to be done (std.gfx3d.64), or `none`.
+    under_way float? = none
 
 # ---- Records: zeroed memory for the structures the loader reads ----
 
@@ -1699,6 +1702,7 @@ fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
 pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
     if handle < 0 or handle >= self.loaded.len()
         return
+    self.idle()?
     old := self.loaded[handle]
     unsafe
         for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
@@ -2389,7 +2393,43 @@ fn Vulkan.submit(self) ! VulkanError
     release(cell)
     release(submit)
 
+## Waits until the GPU is done with the frame under way (std.gfx3d.64). Before
+## anything it may be reading is changed or freed.
+fn Vulkan.idle(self) ! VulkanError
+    win := self.window else return
+    fences := rec(8)
+    i64_at(fences, 0, win.drawn)
+    unsafe
+        check(vkWaitForFences(self.device, 1, fences, 1, 5000000000), "vkWaitForFences")?
+    release(fences)
+
+## `idle`, and the times of the frame it waited for.
+fn Vulkan.finish(mut self) ! VulkanError
+    cpu := self.under_way else return
+    self.idle()?
+    self.under_way = none
+    self.timings = self.measured(cpu)?
+
+fn Vulkan.semaphores(self, n int) List[int] ! VulkanError
+    a := info(9, 24)
+    cell := rec(8)
+    mut made := List[int]()
+    for _ in 0..n
+        unsafe
+            check(vkCreateSemaphore(self.device, a, 0, cell), "vkCreateSemaphore")?
+        made.push(read_i64(cell, 0))
+    release(a)
+    release(cell)
+    made
+
+fn Vulkan.drop_semaphores(self, all List[int])
+    for s in all
+        unsafe
+            vkDestroySemaphore(self.device, s, 0)
+
 fn Vulkan.begin(self) ! VulkanError
+    # The command buffer is the frame's too.
+    self.idle()?
     begin := info(42, 32)
     # ONE_TIME_SUBMIT is 1.
     u32_at(begin, 16, 1)
@@ -2410,6 +2450,7 @@ pub fn Vulkan.draw(
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return VulkanError(why: "a picture needs a positive size")
+    self.finish()?
     start := time.mono_ns()
     target := self.sized(w, h)?
     self.load(meshes)?
@@ -2461,7 +2502,12 @@ struct Window
     surface int
     swapchain int
     images List[int]
+    ## Signalled when the window's next image may be drawn into.
     fence int
+    ## Signalled while the GPU is not drawing a frame (std.gfx3d.64).
+    drawn int
+    ## One semaphore for each image, which its showing waits for.
+    ready List[int]
     ## The window's size in pixels.
     pw int
     ph int
@@ -2547,6 +2593,15 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkWaitForFences(
 ) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkResetFences(dev int, count int, fences int) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateSemaphore(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroySemaphore(dev int, semaphore int, alloc int)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBlitImage(
     cb int,
@@ -2792,7 +2847,14 @@ pub fn Vulkan.attach(mut self, handle int, display str, w int, h int) ! VulkanEr
     fence_cell := rec(8)
     unsafe
         check(vkCreateFence(self.device, fence_info, 0, fence_cell), "vkCreateFence")?
+    fence := take(fence_cell)
+    # VK_FENCE_CREATE_SIGNALED_BIT: no frame is under way.
+    u32_at(fence_info, 16, 1)
+    drawn_cell := rec(8)
+    unsafe
+        check(vkCreateFence(self.device, fence_info, 0, drawn_cell), "vkCreateFence")?
     release(fence_info)
+    ready := self.semaphores(images.len())?
     # STORAGE_BUFFER is 0x20. A new buffer is zeroed: nothing over the picture.
     overlay := block(self.device, self.physical, w * h * 4, 0x20)?
     unsafe
@@ -2804,7 +2866,9 @@ pub fn Vulkan.attach(mut self, handle int, display str, w int, h int) ! VulkanEr
         surface: surface,
         swapchain: chain,
         images: images,
-        fence: take(fence_cell),
+        fence: fence,
+        drawn: take(drawn_cell),
+        ready: ready,
         pw: pw,
         ph: ph,
         w: w,
@@ -2895,7 +2959,9 @@ fn Vulkan.renew(mut self) bool ! VulkanError
         # A window takes one swapchain at a time, so the old one goes first.
         vkDestroySwapchainKHR(self.device, win.swapchain, 0)
     chain, images, nw, nh := self.swapchain_of(win.surface, win.w, win.h)?
+    self.drop_semaphores(win.ready)
     mut next := win
+    next.ready = self.semaphores(images.len())?
     next.swapchain = chain
     next.images = images
     next.pw = nw
@@ -2912,6 +2978,9 @@ pub fn Vulkan.detach(mut self)
         vkDestroySwapchainKHR(self.device, win.swapchain, 0)
         vkDestroySurfaceKHR(self.instance, win.surface, 0)
         vkDestroyFence(self.device, win.fence, 0)
+        vkDestroyFence(self.device, win.drawn, 0)
+        for s in win.ready
+            vkDestroySemaphore(self.device, s, 0)
         vkDestroyPipeline(self.device, win.pipeline, 0)
         vkDestroyPipelineLayout(self.device, win.layout, 0)
         # The set goes with its pool.
@@ -2920,10 +2989,12 @@ pub fn Vulkan.detach(mut self)
         vkDestroyBuffer(self.device, win.overlay.buffer, 0)
         vkFreeMemory(self.device, win.overlay.memory, 0)
     self.window = none
+    self.under_way = none
     self.drop_target()
 
 ## Draws `scene` and shows it in the attached window at its next refresh. The
-## pixels stay on the GPU. A frame the window cannot take just now (minimised,
+## pixels stay on the GPU, and the call returns while the GPU is still drawing
+## (std.gfx3d.64): the next call waits for it. A frame the window cannot take just now (minimised,
 ## or being resized) is dropped.
 pub fn Vulkan.present(
     mut self,
@@ -2931,6 +3002,7 @@ pub fn Vulkan.present(
     textures List[gfx3d.Texture],
     scene gfx3d.Scene,
 ) ! VulkanError
+    self.finish()?
     mut win := self.window else return VulkanError(why: "std.gfx3d.10: no window is attached")
     start := time.mono_ns()
     target := self.sized(win.w, win.h)?
@@ -3003,18 +3075,33 @@ pub fn Vulkan.present(
     unsafe
         check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
     prepared := time.mono_ns()
-    self.submit()?
-    self.timings = self.measured((prepared - start - waited).to_float() / 1000000.0)?
+    done := rec(8)
+    i64_at(done, 0, win.drawn)
+    signal := rec(8)
+    i64_at(signal, 0, win.ready[read_u32(index, 0)])
+    cell := rec(8)
+    i64_at(cell, 0, self.command)
+    submit := info(4, 72)
+    u32_at(submit, 40, 1)
+    i64_at(submit, 48, cell)
+    u32_at(submit, 56, 1)
+    i64_at(submit, 64, signal)
+    unsafe
+        check(vkResetFences(self.device, 1, done), "vkResetFences")?
+        check(vkQueueSubmit(self.queue, 1, submit, win.drawn), "vkQueueSubmit")?
+    self.under_way = (prepared - start - waited).to_float() / 1000000.0
     chains := rec(8)
     i64_at(chains, 0, win.swapchain)
     a := info(1000001001, 64)
     u32_at(a, 32, 1)
     i64_at(a, 40, chains)
     i64_at(a, 48, index)
+    u32_at(a, 16, 1)
+    i64_at(a, 24, signal)
     mut shown := 0
     unsafe
         shown = vkQueuePresentKHR(self.queue, a).to_int()
-    for r in [fences, index, blit, chains, a]
+    for r in [fences, index, blit, chains, a, done, signal, cell, submit]
         release(r)
     if shown == -1000001004
         _ := self.renew()?
