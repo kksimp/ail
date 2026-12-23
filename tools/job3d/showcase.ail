@@ -25,6 +25,10 @@ struct Kit
     pole int
     barrel int
     ball int
+    road_bumps int
+    road_rough int
+    brick_bumps int
+    bark_bumps int
     trunk int
     card int
     blade int
@@ -141,6 +145,82 @@ fn lit_windows(seed int) image.Image ! image.ImageError
                     px[at + 2] = 100.to_u8()
     image.image(n, n, bytes.from_list(px))
 
+## A number from 0 to 1 for a whole place, the same on every run.
+fn speck(x int, y int, seed int) float
+    mut n := (x * 374761393 + y * 668265263 + seed * 1442695041) % 2147483648
+    n = ((n / 8192) ^ n) * 1274126177 % 2147483648
+    (n / 4096 % 1024).to_float() / 1023.0
+
+## Smooth noise from 0 to 1 at `x`, `y`, with lumps `size` across that repeat
+## after `wrap` lumps.
+fn lumps(x int, y int, size int, wrap int, seed int) float
+    cx := x / size
+    cy := y / size
+    fx := (x % size).to_float() / size.to_float()
+    fy := (y % size).to_float() / size.to_float()
+    sx := fx * fx * (3.0 - 2.0 * fx)
+    sy := fy * fy * (3.0 - 2.0 * fy)
+    a := speck(cx % wrap, cy % wrap, seed)
+    b := speck((cx + 1) % wrap, cy % wrap, seed)
+    c := speck(cx % wrap, (cy + 1) % wrap, seed)
+    d := speck((cx + 1) % wrap, (cy + 1) % wrap, seed)
+    (a + (b - a) * sx) * (1.0 - sy) + (c + (d - c) * sx) * sy
+
+## A normal map (std.gfx3d.23) of the heights `high`, `n` on a side and
+## `steep` times as steep, that repeats at its edges.
+fn bumps(high List[float], n int, steep float) image.Image ! image.ImageError
+    mut px := List[u8]()
+    for y in 0..n
+        for x in 0..n
+            dx := (high[y * n + (x + 1) % n] - high[y * n + (x + n - 1) % n]) * steep
+            dy := (high[(y + 1) % n * n + x] - high[(y + n - 1) % n * n + x]) * steep
+            d := gfx3d.v3(-dx, dy, 1.0).unit()
+            px.extend([
+                (d.x * 127.0 + 128.0).to_int().to_u8(),
+                (d.y * 127.0 + 128.0).to_int().to_u8(),
+                (d.z * 127.0 + 128.0).to_int().to_u8(),
+                255.to_u8(),
+            ])
+    image.image(n, n, bytes.from_list(px))
+
+## The road: grainy asphalt with flat puddles in its hollows, as a normal map
+## and a roughness map (std.gfx3d.24) where the puddles are the shiny part.
+fn road(seed int)(image.Image, image.Image) ! image.ImageError
+    n := 1024
+    mut high := List[float]()
+    mut rough := List[u8]()
+    for y in 0..n
+        for x in 0..n
+            hollow := lumps(x, y, 256, 4, seed) * 0.8 + lumps(x, y, 64, 16, seed + 1) * 0.2
+            grain := lumps(x, y, 8, 128, seed + 2) * 0.7 + lumps(x, y, 2, 512, seed + 3) * 0.3
+            # Under 0.36 the hollow is full of water: flat and as shiny as it gets.
+            dry := ((hollow - 0.36) * 5.0).max(0.0).min(1.0)
+            high.push(grain * dry * dry)
+            r := (dry * 235.0).to_int()
+            rough.extend([0.to_u8(), r.to_u8(), 0.to_u8(), 255.to_u8()])
+    (bumps(high, n, 0.3)?, image.image(n, n, bytes.from_list(rough))?)
+
+## A wall of bricks with sunk joints, as a normal map.
+fn bricks(seed int) image.Image ! image.ImageError
+    n := 512
+    mut high := List[float]()
+    for y in 0..n
+        for x in 0..n
+            row := y / 16
+            across := (x + row % 2 * 20) % 40
+            joint := y % 16 < 2 or across < 2
+            high.push(if joint then 0.0 else 0.75 + speck(x, y, seed) * 0.25)
+    bumps(high, n, 1.6)
+
+## Bark: ridges that run up the trunk.
+fn bark(seed int) image.Image ! image.ImageError
+    n := 128
+    mut high := List[float]()
+    for y in 0..n
+        for x in 0..n
+            high.push(lumps(x, y / 6, 4, 32, seed))
+    bumps(high, n, 3.0)
+
 ## One side of the dusk around the scene: the sky above the middle, warm near
 ## the horizon by `warm`, and the dark ground below.
 fn dusk(side int) image.Image ! image.ImageError
@@ -174,6 +254,7 @@ fn kit(mut r render.Renderer) Kit ! image.ImageError
     mut faces := List[image.Image]()
     for side in 0..6
         faces.push(dusk(side)?)
+    ground := road(23)?
     Kit(
         slab: r.add_mesh(gfx3d.box(1.0, 1.0, 1.0)),
         wall: r.add_mesh(gfx3d.box(1.0, 1.0, 1.0)),
@@ -189,19 +270,33 @@ fn kit(mut r render.Renderer) Kit ! image.ImageError
         windows: r.add_texture(lit_windows(3)?),
         white: r.add_texture(image.solid(2, 2, 0xffffffff)?),
         around: r.add_environment(faces),
+        road_bumps: r.add_texture(ground.0, anisotropy: 8),
+        road_rough: r.add_texture(ground.1, anisotropy: 8),
+        brick_bumps: r.add_texture(bricks(31)?, anisotropy: 8),
+        bark_bumps: r.add_texture(bark(37)?),
     )
+
+## `handle` when `on`.
+fn only(on bool, handle int) int?
+    if on
+        return handle
+    none
 
 ## The scene; `on` turns on what this lighting work added.
 fn street(k Kit, on bool, aspect float) gfx3d.Scene
     through := if on then 0.65 else 0.0
+    road_bumps := only(on, k.road_bumps)
+    road_rough := only(on, k.road_rough)
+    brick_bumps := only(on, k.brick_bumps)
+    bark_bumps := only(on, k.bark_bumps)
     mut items := [
         # Asphalt, a polished stone floor, a kerb.
-        gfx3d.Instance(mesh: k.slab, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x34363a, scale: gfx3d.v3(70.0, 0.2, 70.0), shine: 0.15, gloss: 12.0),
+        gfx3d.Instance(mesh: k.slab, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x34363a, scale: gfx3d.v3(70.0, 0.2, 70.0), shine: 0.4, gloss: 40.0, normals: road_bumps, roughness: road_rough),
         gfx3d.Instance(mesh: k.slab, at: gfx3d.v3(-3.4, 0.03, 3.0), color: 0x596068, scale: gfx3d.v3(6.0, 0.06, 4.5), shine: 0.9, gloss: 64.0),
         gfx3d.Instance(mesh: k.slab, at: gfx3d.v3(3.0, 0.08, -1.2), color: 0x6a6660, scale: gfx3d.v3(16.0, 0.16, 0.4)),
         # Two houses with lit windows.
-        gfx3d.Instance(mesh: k.wall, at: gfx3d.v3(-8.0, 3.0, -5.0), color: 0x8a7f72, scale: gfx3d.v3(6.0, 6.0, 6.0), emissive: k.windows),
-        gfx3d.Instance(mesh: k.wall, at: gfx3d.v3(-15.5, 4.0, -9.0), color: 0x77706a, scale: gfx3d.v3(7.0, 8.0, 7.0), emissive: k.windows),
+        gfx3d.Instance(mesh: k.wall, at: gfx3d.v3(-8.0, 3.0, -5.0), color: 0x8a7f72, scale: gfx3d.v3(6.0, 6.0, 6.0), emissive: k.windows, normals: brick_bumps),
+        gfx3d.Instance(mesh: k.wall, at: gfx3d.v3(-15.5, 4.0, -9.0), color: 0x77706a, scale: gfx3d.v3(7.0, 8.0, 7.0), emissive: k.windows, normals: brick_bumps),
         # Metal barrels and a crate.
         gfx3d.Instance(mesh: k.barrel, at: gfx3d.v3(0.9, 0.0, 2.2), color: 0x8a96a4, shine: 0.9, gloss: 40.0),
         gfx3d.Instance(mesh: k.barrel, at: gfx3d.v3(1.9, 0.0, 2.6), color: 0x9a6a50, shine: 0.8, gloss: 28.0),
@@ -232,7 +327,12 @@ fn street(k Kit, on bool, aspect float) gfx3d.Scene
     for n in 0..11
         x := 2.0 + (n % 4).to_float() * 2.6 + rng.below(100).to_float() / 80.0
         z := -2.6 - (n / 4).to_float() * 2.8 - rng.below(100).to_float() / 60.0
-        items.push(gfx3d.Instance(mesh: k.trunk, at: gfx3d.v3(x, 0.0, z), color: 0x4a3626))
+        items.push(gfx3d.Instance(
+            mesh: k.trunk,
+            at: gfx3d.v3(x, 0.0, z),
+            color: 0x4a3626,
+            normals: bark_bumps,
+        ))
         for c in 0..7
             high := 2.4 + (c % 4).to_float() * 0.55
             green := [0x8fd060, 0x6fb848, 0xa8dc70][(n + c) % 3]
