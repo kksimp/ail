@@ -72,5 +72,36 @@ RTX 3070 (CUDA, Windows, driver 621.47), 2026-12-22, the same benchmark at 04d84
 | 3x1, 3000x1, 128 to 1280 | 1.291 | 1.276 | 0.894 | 0.612 |
 | 3x1 stride 2, 3000x1, 1280 to 1280 | 6.027 | 6.046 | 3.788 | 3.654 |
 
-There the 1-D kernel is faster in f32 on every shape but the first, by up to 2.1 times, and `half` (tensor cores) about catches up on the
-large ones. A convolution along one side should take `conv_win_f32` on CUDA.
+There the 1-D kernel was faster in f32 on every shape but the first, by up to 2.1 times.
+
+### Plain tiles off Metal (2026-12-22, kksimp/ail#2988)
+
+CUDA and Vulkan now take the plain tiles of [ADR 1682](1682-std-gpu-dense.md), by the number of rows. The same card, `conv2dbench.ail` with each tile
+(`AIL_GPU_TILE`), f16 weights, milliseconds. "before" is the SIMD-group tile; the tile taken is in bold:
+
+| CUDA | rows | before | `half` before | 256 x 32 | 64 x 64 | 128 x 64 | 128 x 128 | 1-D |
+|---|---|---|---|---|---|---|---|---|
+| 3x3, 180x180, 64 to 32 | 32 | 0.49 | 0.32 | **0.50** | 0.68 | 0.72 | 0.93 | 0.88 |
+| 8x1 stride 4, 2048x336, 4 to 48 | 48 | 0.62 | 0.57 | 0.40 | **0.39** | 0.40 | 0.71 | 0.35 |
+| 3x3, 180x180, 192 to 64 | 64 | 2.97 | 2.02 | 2.63 | **2.06** | 2.15 | 2.88 | 2.94 |
+| 3x3, 512x336, 48 to 96 | 96 | 5.00 | 3.09 | 4.27 | 4.61 | **4.04** | 4.27 | 3.18 |
+| 3x3, 128x336, 96 to 192 | 192 | 5.23 | 3.35 | 4.40 | 3.52 | **3.23** | 3.51 | 3.16 |
+| 3x3, 32x336, 192 to 384 | 384 | 5.64 | 3.58 | 4.41 | 3.56 | 3.32 | **3.20** | 2.61 |
+| 3x3, 8x336, 384 to 768 | 768 | 5.65 | 3.61 | 4.72 | 3.71 | 4.02 | **3.32** | 3.48 |
+| 3x1 stride 2, 3000x1, 1280 to 1280 | 1280 | 6.01 | 3.76 | 5.55 | 4.25 | 4.13 | **3.41** | 3.65 |
+
+| Vulkan | rows | before | `half` before | 256 x 32 | 64 x 64 | 128 x 64 | 128 x 128 | 1-D |
+|---|---|---|---|---|---|---|---|---|
+| 3x3, 180x180, 64 to 32 | 32 | 0.45 | 0.47 | **0.54** | 0.69 | 0.69 | 0.84 | 0.88 |
+| 8x1 stride 4, 2048x336, 4 to 48 | 48 | 0.57 | 0.54 | 0.37 | **0.35** | 0.34 | 0.47 | 0.39 |
+| 3x3, 180x180, 192 to 64 | 64 | 3.07 | 2.68 | 2.50 | **1.91** | 2.06 | 2.43 | 3.13 |
+| 3x3, 512x336, 48 to 96 | 96 | 3.85 | 4.05 | 3.99 | 4.17 | 3.94 | **2.88** | 3.38 |
+| 3x3, 128x336, 96 to 192 | 192 | 4.78 | 4.02 | 4.25 | 3.27 | 3.20 | **2.92** | 3.34 |
+| 3x3, 32x336, 192 to 384 | 384 | 5.18 | 4.51 | 4.29 | 3.37 | 3.31 | **2.53** | 2.82 |
+| 3x3, 8x336, 384 to 768 | 768 | 5.17 | 4.52 | 4.59 | 3.50 | 3.57 | **2.54** | 3.67 |
+| 3x1 stride 2, 3000x1, 1280 to 1280 | 1280 | 5.45 | 4.77 | 5.26 | 3.76 | 4.06 | **2.93** | 4.25 |
+
+So 32 rows take 256 x 32, up to 64 take 64 x 64, and more take 128 x 128, with 128 x 64 between 65 and 192 rows on CUDA. `half` keeps its SIMD-group tile, which is
+tensor cores, on CUDA for up to 32 rows and for 65 to 128 (64 by 32); elsewhere off Metal it is f32 and faster than it was. For the one shape
+of 32 rows Vulkan is 0.09 ms slower than before. A convolution along one side is still a little faster in `conv_win_f32` on CUDA
+between 65 and 384 rows. Metal keeps its tiles.
