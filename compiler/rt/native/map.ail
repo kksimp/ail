@@ -157,7 +157,7 @@ fn map_hash(kind int, k int) int
 #
 # A key kind above 15 is a string object that says how a key is laid out:
 # `i` a word (int, char, bool), `f` a float, `s` a string, `L` and the shape
-# of its elements (a list; `b` elements are single bytes), `S` n `;` and n
+# of its elements (a list; `b` elements are single bytes, `h` two bytes, `w` four), `S` n `;` and n
 # shapes (a struct or tuple, one word per field), `E` or `H` n `;` and n variants
 # `V` m `;` and m shapes (an enum whose first word is the variant, or, as `H`, whose header word holds it), `O` and
 # a shape (an optional: 0 is `none`, and a word, float or optional inside is
@@ -229,6 +229,30 @@ fn shape_tag(c int, v int) int
         return load64(v - 8).shr(9).bit_and(127)
     load64(v)
 
+## The bytes of one slot of a list of small numbers, by its element's shape:
+## `b` 1, `h` 2, `w` 4 (native-abi.md §2).
+fn shape_small(ec int) int
+    if ec == 98
+        return 1
+    if ec == 104
+        return 2
+    4
+
+## The hash `h` with the `n` small numbers at `data` mixed in.
+fn shape_small_hash(ec int, data int, n int, h int) int
+    size := shape_small(ec)
+    mut r := h
+    for i in 0..n
+        r = shape_mix(r, list_get_word(data, size, i))
+    r
+
+## Whether the `n` bytes at `a` and `b` are the same.
+fn shape_small_eq(a int, b int, n int) bool
+    for i in 0..n
+        if load8(a + i) != load8(b + i)
+            return false
+    true
+
 fn shape_hash(sh int, p int, v int, h int) int
     c := shape_at(sh, p)
     if c == 95
@@ -248,11 +272,12 @@ fn shape_hash(sh int, p int, v int, h int) int
     if c == 76
         n := load64(v)
         data := load64(v + 16)
-        bytes := shape_at(sh, p + 1) == 98
+        ec := shape_at(sh, p + 1)
+        if ec == 98 or ec == 104 or ec == 119
+            return shape_small_hash(ec, data, n, shape_mix(h, n))
         mut r := shape_mix(h, n)
         for i in 0..n
-            x := if bytes then load8(data + i) else load64(data + 8 * i)
-            r = shape_hash(sh, p + 1, x, r)
+            r = shape_hash(sh, p + 1, load64(data + 8 * i), r)
         return r
     if c == 83
         n := shape_num(sh, p + 1)
@@ -312,11 +337,11 @@ fn shape_eq(sh int, p int, a int, b int) bool
             return false
         da := load64(a + 16)
         db := load64(b + 16)
-        bytes := shape_at(sh, p + 1) == 98
+        ec := shape_at(sh, p + 1)
+        if ec == 98 or ec == 104 or ec == 119
+            return shape_small_eq(da, db, n * shape_small(ec))
         for i in 0..n
-            x := if bytes then load8(da + i) else load64(da + 8 * i)
-            y := if bytes then load8(db + i) else load64(db + 8 * i)
-            if not shape_eq(sh, p + 1, x, y)
+            if not shape_eq(sh, p + 1, load64(da + 8 * i), load64(db + 8 * i))
                 return false
         return true
     if c == 83
