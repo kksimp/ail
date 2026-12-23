@@ -1941,33 +1941,35 @@ fn Metal.run(
             and scene.items[n].mesh < self.loaded.len()
             and self.loaded[scene.items[n].mesh].count > 0
     ]
+    # Where the frame's items are, worked out once for its shadow map, its
+    # culling and its records.
+    boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
+    bent := [mesh.joints > 0 for mesh in self.loaded]
+    placed := scene.placed(boxes, bent)
     mut seen := List[int]()
     sight := scene.camera.sight()
     for n in drawable
-        item := scene.items[n]
-        mesh := self.loaded[item.mesh]
-        low, high := item.reach(mesh.joints > 0, mesh.low, mesh.high, wind: scene.wind)
-        if sight.sees(item.span(low, high))
+        if placed.seen(n, sight)
             seen.push(n)
-    casters := scene.casters(
-        drawable,
-        [(mesh.low, mesh.high) for mesh in self.loaded],
-        [mesh.joints > 0 for mesh in self.loaded],
-    )
+    casters := scene.casters(drawable, boxes, bent, placed: placed)
     plan := scene.plan(
         drawable,
         seen,
         joints: [mesh.joints for mesh in self.loaded],
         casters: casters,
+        placed: placed,
     )
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
     shadows := scene.light.shadows
-    boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
-    lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
-    squares := scene.shadow_squares(lm, meshes, boxes: boxes)
+    lm := if shadows then scene.light_matrix(
+        meshes,
+        boxes: boxes,
+        placed: placed,
+    ) else gfx3d.identity()
+    squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: placed)
     slots := gfx3d.shadow_slots(squares, flip: true)
     # The shadow map has its own command buffer, so that its GPU time is known.
     mut first_command := command

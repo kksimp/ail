@@ -251,12 +251,11 @@ pub fn Renderer.set_detail(mut self, mesh int, levels List[gfx3d.Detail]) ! Rend
         self.details.push([])
     self.details[mesh] = levels
 
-## `scene` with each item naming the mesh its distance asks for (std.gfx3d.52).
-fn Renderer.detailed(self, scene gfx3d.Scene) gfx3d.Scene
+## Gives each item of `shown` the mesh its distance asks for (std.gfx3d.52).
+fn Renderer.detail(self, mut shown gfx3d.Scene)
     if self.details.len() == 0
-        return scene
-    eye := scene.camera.eye() else return scene
-    mut shown := scene
+        return
+    eye := shown.camera.eye() else return
     for i in 0..shown.items.len()
         mesh := shown.items[i].mesh
         if mesh < 0 or mesh >= self.details.len() or self.details[mesh].len() == 0
@@ -268,24 +267,43 @@ fn Renderer.detailed(self, scene gfx3d.Scene) gfx3d.Scene
                 wanted = level.mesh else -1
         if wanted != mesh
             shown.items[i].mesh = wanted
-    shown
+
+## Whether `scene` is drawn other than as it is given: with levels of detail,
+## removed textures, layers or shaders. A scene that is not is drawn with no
+## copy made of it, which for a large one costs milliseconds a frame.
+fn Renderer.changes(self, scene gfx3d.Scene) bool
+    if self.details.len() > 0 or self.gone.len() > 0 or self.textures.any(|t| t.more.len() > 0)
+        return true
+    if t := scene.environment
+        if not self.surrounds(t)
+            return true
+    scene.items.any(|i| i.layers != none or i.shader != none)
+
+## Whether `handle` is one of `add_environment` that is still there.
+fn Renderer.surrounds(self, handle int) bool
+    handle >= 0
+        and handle < self.textures.len()
+        and self.textures[handle].cube
+        and not self.gone.contains(handle)
 
 ## `scene` as it is drawn: each item with the mesh its distance asks for, and
-## none naming a removed texture.
+## none naming a removed texture. One copy, changed in place.
 fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
-    self.cleaned(self.detailed(scene))
-
-## `scene` with no item naming a removed texture.
-fn Renderer.cleaned(self, scene gfx3d.Scene) gfx3d.Scene
-    layering := scene.items.any(|i| i.layers != none) or self.textures.any(|t| t.more.len() > 0)
-    shading := scene.items.any(|i| i.shader != none)
-    if self.gone.len() == 0 and not layering and not shading and scene.environment == none
-        return scene
     mut shown := scene
+    self.detail(mut shown)
+    self.clean(mut shown)
+    shown
+
+## Leaves no item of `shown` naming a removed texture.
+fn Renderer.clean(self, mut shown gfx3d.Scene)
     # Surroundings are a handle of `add_environment` and nothing else.
     if t := shown.environment
-        if t < 0 or t >= self.textures.len() or not self.textures[t].cube or self.gone.contains(t)
+        if not self.surrounds(t)
             shown.environment = none
+    layering := shown.items.any(|i| i.layers != none) or self.textures.any(|t| t.more.len() > 0)
+    shading := shown.items.any(|i| i.shader != none)
+    if self.gone.len() == 0 and not layering and not shading
+        return
     for i in 0..shown.particles.len()
         mut group := shown.particles[i]
         if t := group.texture
@@ -328,7 +346,6 @@ fn Renderer.cleaned(self, scene gfx3d.Scene) gfx3d.Scene
                 changed = true
         if changed
             shown.items[i] = item
-    shown
 
 ## What the last frame drawn or presented cost (std.gfx3d.29), or `none` before
 ## the first.
@@ -373,7 +390,12 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return RenderError(why: "a picture needs a positive size")
-    scene_shown := self.live(scene)
+    if self.changes(scene)
+        return self.draw_to(self.live(scene), w, h, dst)?
+    self.draw_to(scene, w, h, dst)?
+
+## Draws `scene_shown`, which is `Renderer.live` of the scene asked for.
+fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! RenderError
     if gpu := self.gpu
         mut device := gpu
         device.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
@@ -437,8 +459,12 @@ pub fn Renderer.set_overlay(self, src *u8)
 ## Draws `scene` into the attached window, with no copy through the program.
 pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
     mut device := self.vk else return RenderError(why: "std.gfx3d.9: there is no GPU")
-    device.present(self.meshes, self.textures, self.live(scene)) else err
-        return RenderError(why: err.why)
+    if self.changes(scene)
+        device.present(self.meshes, self.textures, self.live(scene)) else err
+            return RenderError(why: err.why)
+    else
+        device.present(self.meshes, self.textures, scene) else err
+            return RenderError(why: err.why)
     self.vk = device
     self.last = device.timings
 
@@ -451,8 +477,12 @@ pub fn Renderer.render_shared(
     target metal.Shared,
 ) ! RenderError
     mut device := self.gpu else return RenderError(why: "std.gfx3d.9: there is no GPU")
-    device.draw_shared(self.meshes, self.textures, self.live(scene), w, h, target) else err
-        return RenderError(why: err.why)
+    if self.changes(scene)
+        device.draw_shared(self.meshes, self.textures, self.live(scene), w, h, target) else err
+            return RenderError(why: err.why)
+    else
+        device.draw_shared(self.meshes, self.textures, scene, w, h, target) else err
+            return RenderError(why: err.why)
     self.gpu = device
     self.last = device.timings
 
@@ -469,11 +499,19 @@ pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! 
             out = [block.offset(i).read() for i in 0..w * h * 4]
             mem.free(block)
     else
-        out = self.rasterize(self.live(scene), w, h)
+        out = if self.changes(scene) then self.rasterize(
+            self.live(scene),
+            w,
+            h,
+        ) else self.rasterize(scene, w, h)
     image.image(w, h, bytes.from_list(out)) else err
         return RenderError(why: err.why)
 
 ## The number in `scene.items` of the nearest instance under the pixel `x`,
 ## `y` of a `w` by `h` view, or `none` (std.gfx3d.6).
 pub fn Renderer.pick(self, scene gfx3d.Scene, x float, y float, w int, h int) int?
-    soft.pick(self.meshes, self.detailed(scene), x, y, w, h)
+    if self.details.len() == 0
+        return soft.pick(self.meshes, scene, x, y, w, h)
+    mut shown := scene
+    self.detail(mut shown)
+    soft.pick(self.meshes, shown, x, y, w, h)

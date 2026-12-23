@@ -451,6 +451,9 @@ pub struct Vulkan
     ## The instance records of a frame, and the bytes their buffer holds.
     instances Block?
     instance_bytes int
+    ## Where the last frame's items were: kept for its storage, which the next
+    ## frame fills again.
+    places gfx3d.Places
     ## The particles' pipelines and records, made for the first frame with any
     ## (std.gfx3d.40), and the groups of the frame being drawn.
     flakes Flakes?
@@ -1400,6 +1403,7 @@ pub fn open() Vulkan ! VulkanError
         connected: "",
         instances: none,
         instance_bytes: 0,
+        places: gfx3d.Places(),
         flakes: none,
         groups: [],
         bones: none,
@@ -1826,10 +1830,23 @@ fn Vulkan.drawable(self, scene gfx3d.Scene, order List[int]) List[int]
     ]
 
 ## The light's matrix of a frame, the identity without shadows.
-fn Vulkan.light_of(self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) gfx3d.Mat4
+fn Vulkan.light_of(self, meshes List[gfx3d.Mesh], scene gfx3d.Scene, placed gfx3d.Places) gfx3d.Mat4
     if not scene.light.shadows
         return gfx3d.identity()
-    scene.light_matrix(meshes, boxes: [(mesh.low, mesh.high) for mesh in self.loaded])
+    scene.light_matrix(
+        meshes,
+        boxes: [(mesh.low, mesh.high) for mesh in self.loaded],
+        placed: placed,
+    )
+
+## Where a frame's items are, worked out once for its shadow map, its culling
+## and its records.
+fn Vulkan.place(mut self, scene gfx3d.Scene)
+    scene.place(
+        mut self.places,
+        [(mesh.low, mesh.high) for mesh in self.loaded],
+        [mesh.joints > 0 for mesh in self.loaded],
+    )
 
 ## The squares of a frame's shadow map (std.gfx3d.43).
 fn Vulkan.squares_of(
@@ -1837,8 +1854,14 @@ fn Vulkan.squares_of(
     meshes List[gfx3d.Mesh],
     scene gfx3d.Scene,
     lm gfx3d.Mat4,
+    placed gfx3d.Places,
 ) List[gfx3d.ShadowStep]
-    scene.shadow_squares(lm, meshes, boxes: [(mesh.low, mesh.high) for mesh in self.loaded])
+    scene.shadow_squares(
+        lm,
+        meshes,
+        boxes: [(mesh.low, mesh.high) for mesh in self.loaded],
+        placed: placed,
+    )
 
 ## Writes the instance records of a frame and says what to draw: for the shadow
 ## map every opaque item, for the picture those the camera can see.
@@ -1847,17 +1870,21 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
     mut seen := List[int]()
     sight := scene.camera.sight()
     for n in order
-        item := scene.items[n]
-        mesh := self.loaded[item.mesh]
-        low, high := item.reach(mesh.joints > 0, mesh.low, mesh.high, wind: scene.wind)
-        if sight.sees(item.span(low, high))
+        if self.places.seen(n, sight)
             seen.push(n)
     casters := scene.casters(
         order,
         [(mesh.low, mesh.high) for mesh in self.loaded],
         [mesh.joints > 0 for mesh in self.loaded],
+        placed: self.places,
     )
-    plan := scene.plan(order, seen, joints: [mesh.joints for mesh in self.loaded], casters: casters)
+    plan := scene.plan(
+        order,
+        seen,
+        joints: [mesh.joints for mesh in self.loaded],
+        casters: casters,
+        placed: self.places,
+    )
     if plan.joints.len() > 0
         made := self.shading()?
         if plan.joints.len() > self.bone_bytes
@@ -2637,8 +2664,9 @@ pub fn Vulkan.draw(
     post := self.post(scene, target)?
     self.begin()?
     self.first_stamp()
-    lm := self.light_of(meshes, scene)
-    squares := self.squares_of(meshes, scene, lm)
+    self.place(scene)
+    lm := self.light_of(meshes, scene, self.places)
+    squares := self.squares_of(meshes, scene, lm, self.places)
     plan := self.plan(scene)?
     if needs_frame(scene, plan)
         self.set_lamps(scene, squares)?
@@ -3818,8 +3846,9 @@ pub fn Vulkan.present(
     post := self.post(scene, target)?
     self.begin()?
     self.first_stamp()
-    lm := self.light_of(meshes, scene)
-    squares := self.squares_of(meshes, scene, lm)
+    self.place(scene)
+    lm := self.light_of(meshes, scene, self.places)
+    squares := self.squares_of(meshes, scene, lm, self.places)
     plan := self.plan(scene)?
     if needs_frame(scene, plan)
         self.set_lamps(scene, squares)?
