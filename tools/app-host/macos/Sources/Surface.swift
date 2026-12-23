@@ -81,13 +81,19 @@ enum Surfaces {
         // A game reads the keyboard at once: the canvas takes the focus, and the
         // window is sized so the canvas is exactly the surface, one point per pixel
         // (std.gfx.6).
-        DispatchQueue.main.async {
-            guard let v = CanvasView.registry[id], let win = v.window else { return }
-            win.makeFirstResponder(v)
-            fitWindow(win, to: v, width: CGFloat(w), height: CGFloat(h))
-            report(id, v, w, h)
-        }
+        DispatchQueue.main.async { settle(id, w, h, tries: 20) }
         return true
+    }
+
+    /// The canvas may not be built yet when the surface line arrives, so ask again on the next turn.
+    private static func settle(_ id: String, _ w: Int, _ h: Int, tries: Int) {
+        guard let v = CanvasView.registry[id], let win = v.window else {
+            if tries > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { settle(id, w, h, tries: tries - 1) } }
+            return
+        }
+        win.makeFirstResponder(v)
+        fitWindow(win, to: v, width: CGFloat(w), height: CGFloat(h))
+        report(id, v, w, h)
     }
 
     /// `{"t":"present","id":I,"buf":K}`: show buffer K at the next draw.
@@ -127,12 +133,20 @@ enum Surfaces {
     }
 }
 
-/// Resizes `win` by the difference between the canvas and the size the surface wants,
-/// so the controls and padding around the canvas keep their size.
+/// Sizes `win` for a surface of `width` by `height`. When the canvas is the whole view (a std.gfx
+/// program) the content is the canvas and its padding: the canvas has a fixed size, so its own bounds
+/// say nothing about the window. Otherwise the window grows by the difference between the canvas and
+/// the surface, so the controls around the canvas keep their size. AIL_APP_SIZE and a size the app
+/// asked for win.
 private func fitWindow(_ win: NSWindow, to v: NSView, width: CGFloat, height: CGFloat) {
     guard let content = win.contentView else { return }
     content.layoutSubtreeIfNeeded()
-    let dx = width - v.bounds.width, dy = height - v.bounds.height
+    var dx = width - v.bounds.width, dy = height - v.bounds.height
+    if case .canvas = Model.shared.tree, WindowSize.given == nil {
+        let pad: CGFloat = Model.edge(Model.shared.tree) ? 0 : 8
+        dx = width + 2 * pad - content.safeAreaRect.width
+        dy = height + 2 * pad - content.safeAreaRect.height
+    }
     if abs(dx) < 0.5 && abs(dy) < 0.5 { return }
     win.setContentSize(NSSize(width: content.bounds.width + dx, height: content.bounds.height + dy))
     content.layoutSubtreeIfNeeded()
@@ -145,9 +159,11 @@ private func report(_ id: String, _ v: NSView, _ w: Int, _ h: Int) {
     guard let path = ProcessInfo.processInfo.environment["AIL_GFX_REPORT"], !path.isEmpty else { return }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
         let scale = v.window?.backingScaleFactor ?? 1
-        let line = String(format: "gfx-surface id=%@ surface=%dx%d canvas=%dx%d scale=%g pixels=%dx%d\n", id, w, h,
+        let room = v.window?.contentView?.safeAreaRect.size ?? .zero
+        let line = String(format: "gfx-surface id=%@ surface=%dx%d canvas=%dx%d scale=%g pixels=%dx%d window=%dx%d\n", id, w, h,
                           Int(v.bounds.width.rounded()), Int(v.bounds.height.rounded()), Double(scale),
-                          Int((v.bounds.width * scale).rounded()), Int((v.bounds.height * scale).rounded()))
+                          Int((v.bounds.width * scale).rounded()), Int((v.bounds.height * scale).rounded()),
+                          Int(room.width.rounded()), Int(room.height.rounded()))
         if let data = line.data(using: .utf8) {
             if let fh = FileHandle(forWritingAtPath: path) {
                 fh.seekToEndOfFile()
