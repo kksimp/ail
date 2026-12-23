@@ -81,8 +81,8 @@ SHADERS := """
         return o;
     }
     fragment void map_cut_f(C in [[stage_in]], constant U& u [[buffer(0)]],
-                            texture2d<float> picture [[texture(1)]]) \{
-        constexpr sampler smooth(address::repeat, filter::linear, mip_filter::linear);
+                            texture2d<float> picture [[texture(1)]],
+                            sampler smooth [[sampler(0)]]) \{
         if (picture.sample(smooth, in.uv).a < u.cut.x) discard_fragment();
     }
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
@@ -91,8 +91,10 @@ SHADERS := """
                            texture2d<float> picture [[texture(1)]],
                            constant Lamp* lamps [[buffer(1)]],
                            texture2d<float> bumps [[texture(2)]],
-                           texture2d<float> rough [[texture(3)]]) \{
-        constexpr sampler smooth(address::repeat, filter::linear, mip_filter::linear);
+                           texture2d<float> rough [[texture(3)]],
+                           sampler smooth [[sampler(0)]],
+                           sampler smooth_bumps [[sampler(1)]],
+                           sampler smooth_rough [[sampler(2)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
         float3 texel = sampled.rgb;
         if (u.more.w > 0.5) texel = texel.bgr;
@@ -100,8 +102,8 @@ SHADERS := """
         // A cut-out seen from behind is lit on that side.
         if (u.cut.x > 0.0 && !front) n = -n;
         int maps = int(u.material.w);
-        float3 bump = bumps.sample(smooth, in.uv).rgb * 2.0 - 1.0;
-        float roughness = rough.sample(smooth, in.uv).g;
+        float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
+        float roughness = rough.sample(smooth_rough, in.uv).g;
         float3 px = dfdx(in.world);
         float3 py = dfdy(in.world);
         float2 tx = dfdx(in.uv);
@@ -221,6 +223,10 @@ pub struct Metal
     loaded List[Loaded]
     ## The textures uploaded, after the plain white one that untextured items use.
     textures List[int]
+    ## The sampler of each of `textures`, one of `samplers` by its anisotropy
+    ## 1, 2, 4, 8 or 16 (std.gfx3d.31).
+    chosen List[int]
+    samplers List[int]
     ## What the last frame cost, without its counts (std.gfx3d.29).
     pub timings gfx3d.Timings?
 
@@ -416,6 +422,8 @@ pub fn open() Metal ! MetalError
         h: 0,
         loaded: [],
         textures: [],
+        chosen: [],
+        samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
         timings: none,
     )
 
@@ -663,12 +671,37 @@ fn upload(device int, tex gfx3d.Texture) int
             mem.free(block)
     made
 
-## The GPU texture a handle names, or the white one.
-fn Metal.uploaded(self, handle int?) int
+## Gives `enc` the texture a handle names (the white one for none) at `slot`,
+## 1 to 3, with its sampler.
+fn Metal.bind_texture(self, enc int, handle int?, slot int)
+    mut at := 0
     if t := handle
         if t >= 0 and t + 1 < self.textures.len()
-            return self.textures[t + 1]
-    self.textures[0]
+            at = t + 1
+    msg2(enc, "setFragmentTexture:atIndex:", self.textures[at], slot)
+    msg2(enc, "setFragmentSamplerState:atIndex:", self.chosen[at], slot - 1)
+
+## The sampler of a texture of `anisotropy`.
+fn Metal.sampler_for(self, anisotropy int) int
+    mut rung := 0
+    for n in [2, 4, 8, 16]
+        if anisotropy >= n
+            rung += 1
+    self.samplers[rung]
+
+## A sampler that repeats the picture and blends between pixels and sizes.
+fn sampler(device int, anisotropy int) int
+    desc := msg0(class_of("MTLSamplerDescriptor"), "new")
+    # MTLSamplerAddressModeRepeat is 2, linear filters 1, linear between levels 2.
+    msg1(desc, "setSAddressMode:", 2)
+    msg1(desc, "setTAddressMode:", 2)
+    msg1(desc, "setMinFilter:", 1)
+    msg1(desc, "setMagFilter:", 1)
+    msg1(desc, "setMipFilter:", 2)
+    msg1(desc, "setMaxAnisotropy:", anisotropy)
+    made := msg1(device, "newSamplerStateWithDescriptor:", desc)
+    msg0(desc, "release")
+    made
 
 ## Uploads the textures not yet on the GPU, after the white one.
 fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
@@ -679,10 +712,23 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
             pixels: bytes.from_list([255.to_u8() for _ in 0..4]),
         )
         self.textures.push(upload(self.device, gfx3d.texture(white)))
+        self.chosen.push(self.sampler_for(1))
     while self.textures.len() <= textures.len()
-        self.textures.push(upload(self.device, textures[self.textures.len() - 1]))
+        tex := textures[self.textures.len() - 1]
+        self.textures.push(upload(self.device, tex))
+        self.chosen.push(self.sampler_for(tex.anisotropy))
     if self.textures.contains(0)
         return MetalError(why: "std.gfx3d.17: cannot make a texture")
+
+## Frees the uploaded texture of `handle` and uploads `tex` in its place; one not
+## yet uploaded is left for the next frame.
+pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
+    at := handle + 1
+    if at <= 0 or at >= self.textures.len()
+        return
+    msg0(self.textures[at], "release")
+    self.textures[at] = upload(self.device, tex)
+    self.chosen[at] = self.sampler_for(tex.anisotropy)
 
 ## Color `rgb` as four floats, red and blue exchanged when `swap`.
 fn color4(rgb int, swap bool) List[float]
@@ -789,7 +835,7 @@ fn Metal.encode_map(mut self, command int, scene gfx3d.Scene, lm gfx3d.Mat4) ! M
                     if holes then self.map_cut_pso else self.map_pso,
                 )
             if holes
-                msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.texture), 1)
+                self.bind_texture(enc, item.texture, 1)
                 msg3(enc, "setFragmentBytes:length:atIndex:", address(u), UNIFORM_FLOATS * 4, 0)
                 msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.uvs, 0, 4)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
@@ -911,9 +957,9 @@ fn Metal.run(
                 msg1(enc, "setDepthStencilState:", self.clear_depth)
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
-            msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.texture), 1)
-            msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.normals), 2)
-            msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.roughness), 3)
+            self.bind_texture(enc, item.texture, 1)
+            self.bind_texture(enc, item.normals, 2)
+            self.bind_texture(enc, item.roughness, 3)
             block := uniforms(scene, item, lm, swap)
             put_floats(u, block)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)

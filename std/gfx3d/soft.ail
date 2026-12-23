@@ -279,6 +279,10 @@ fn mapped(a Dot, b Dot, c Dot, area float, x float, y float)(float, float)
     sum := pa + pb + pc
     ((a.u * pa + b.u * pb + c.u * pc) / sum, (a.v * pa + b.v * pb + c.v * pc) / sum)
 
+## The size of copy to read for a footprint `wide` texels squared.
+fn level_of(wide float) float
+    if wide > 1.0 then 0.5 * wide.ln() / 2.0.ln() else 0.0
+
 ## Where on the texture a pixel is, and which size of copy to read: how far the
 ## place moves to the next pixel right and down.
 fn placed(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float)(float, float, float)
@@ -289,14 +293,37 @@ fn placed(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float)(
     h := tex.levels[0].height.to_float()
     right := (ur - u) * w * ((ur - u) * w) + (vr - v) * h * ((vr - v) * h)
     down := (ud - u) * w * ((ud - u) * w) + (vd - v) * h * ((vd - v) * h)
-    wide := right.max(down)
-    level := if wide > 1.0 then 0.5 * wide.ln() / 2.0.ln() else 0.0
-    (u, v, level)
+    (u, v, level_of(right.max(down)))
 
-## The texture's color at a pixel.
+## The texture's color at a pixel. With anisotropy, a pixel stretched one way on
+## the texture is read at several places along that way, each from the sharper
+## copy the narrow way calls for (std.gfx3d.31).
 fn textured(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float) gfx3d.Vec3
-    u, v, level := placed(tex, a, b, c, area, x, y)
-    sample(tex, u, v, level)
+    if tex.anisotropy <= 1
+        u, v, level := placed(tex, a, b, c, area, x, y)
+        return sample(tex, u, v, level)
+    u, v := mapped(a, b, c, area, x, y)
+    ur, vr := mapped(a, b, c, area, x + 1.0, y)
+    ud, vd := mapped(a, b, c, area, x, y + 1.0)
+    w := tex.levels[0].width.to_float()
+    h := tex.levels[0].height.to_float()
+    right := (ur - u) * w * ((ur - u) * w) + (vr - v) * h * ((vr - v) * h)
+    down := (ud - u) * w * ((ud - u) * w) + (vd - v) * h * ((vd - v) * h)
+    long := right.max(down)
+    short := right.min(down)
+    limit := tex.anisotropy.to_float()
+    mut ratio := if short > 0.0 then (long / short).sqrt() else limit
+    if not (ratio < limit)
+        ratio = limit
+    reads := ratio.ceil().to_int().max(1)
+    level := level_of(long / (reads * reads).to_float())
+    du := if right >= down then ur - u else ud - u
+    dv := if right >= down then vr - v else vd - v
+    mut sum := gfx3d.v3(0.0, 0.0, 0.0)
+    for i in 0..reads
+        t := (i.to_float() + 0.5) / reads.to_float() - 0.5
+        sum = sum.plus(sample(tex, u + du * t, v + dv * t, level))
+    sum.times(1.0 / reads.to_float())
 
 ## The alpha, 0 to 1, of `img` at `u`, `v`, as `smoothed` weighs the colors.
 fn smoothed_alpha(img image.Image, u float, v float) float
