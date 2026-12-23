@@ -1,0 +1,634 @@
+## The GPU code of a shader function (std.gfx3d.41): an AIL `fn(s gfx3d.Surface) gfx3d.Color`, inlined and
+## flattened into a straight list of scalar operations that std.gfx3d turns into Metal and SPIR-V. A shader has no
+## side effects, so both branches of an `if` may be computed and one picked, and a counted `for` is unrolled.
+##
+## The code is a list of `int`: the number of operations; four ints an operation (the operation, then its
+## operands, which are earlier operations' numbers, a float's bits or an input's number); then the operations
+## that give red, green and blue.
+use ast
+use msl
+
+## The operations. `OP_CONST` holds a 32-bit float's bits and `OP_INPUT` an input's number.
+pub OP_CONST := 0
+pub OP_INPUT := 1
+
+## The inputs, in order: u, v, the place in the world, the normal, the surface's color, the time and p0 to p3.
+pub INPUTS := 16
+
+LIMIT := 4096
+TRIPS := 64
+
+## The two-operand and one-operand operations of `float`.
+BINARY := {"add": 2, "sub": 3, "mul": 4, "div": 5, "min": 7, "max": 8, "pow": 14, "atan2": 17}
+
+UNARY := {
+    "neg": 6,
+    "sin": 9,
+    "cos": 10,
+    "sqrt": 11,
+    "abs": 12,
+    "floor": 13,
+    "exp": 15,
+    "ln": 16,
+    "tan": 18,
+    "ceil": 19,
+    "log2": 20,
+}
+
+pub OP_LT := 21
+pub OP_LE := 22
+pub OP_EQ := 23
+pub OP_NE := 24
+pub OP_AND := 25
+pub OP_OR := 26
+pub OP_NOT := 27
+pub OP_SELECT := 28
+## A constant `bool`: its operand is 0 or 1.
+pub OP_BOOL := 30
+## `OP_SELECT` of two `bool`s.
+pub OP_PICK := 31
+
+## Why a function has no shader code, and where.
+pub struct Why
+    pub pos ast.Pos
+    pub text str
+
+## A value while translating: a float or bool operation, a constant `int`, or a struct of them.
+enum V
+    Num(id int)
+    Flag(id int)
+    Count(n int)
+    Rec(ty str, fields Map[str, V])
+    Nothing
+
+struct Sh
+    fns Map[str, ast.FnDecl]
+    structs Map[str, Map[str, str]]
+    consts Map[str, ast.Expr]
+    ops List[int]
+    env Map[str, V]
+    ## The module prefix of the function being inlined, and the keys of the calls in progress.
+    prefix str
+    stack Set[str]
+    at ast.Pos
+    why Why?
+
+fn Sh.fail(mut self, pos ast.Pos, text str) V
+    if self.why == none
+        self.why = Why(pos: pos, text: text)
+    V.Nothing
+
+fn Sh.emit(mut self, op int, a int, b int, c int) int
+    n := self.ops.len() / 4
+    if n >= LIMIT
+        self.fail(self.at, "it takes more than {LIMIT} operations")
+        return 0
+    self.ops.extend([op, a, b, c])
+    n
+
+fn Sh.constant(mut self, v float) V
+    mut b := List[u8]()
+    b.push_f32_le(v)
+    V.Num(self.emit(OP_CONST, b.u32_le(0), 0, 0))
+
+fn Sh.input(mut self, n int) V
+    V.Num(self.emit(OP_INPUT, n, 0, 0))
+
+fn vec(ty str, names List[str], values List[V]) V
+    mut fields := Map[str, V]()
+    for i in 0..names.len()
+        fields[names[i]] = values[i]
+    V.Rec(ty, fields)
+
+## The surface's inputs as the fields of `gfx3d.Surface`.
+fn Sh.surface(mut self) V
+    xyz := ["x", "y", "z"]
+    u := self.input(0)
+    v := self.input(1)
+    at := vec("Vec3", xyz, [self.input(2), self.input(3), self.input(4)])
+    normal := vec("Vec3", xyz, [self.input(5), self.input(6), self.input(7)])
+    color := vec("Color", ["r", "g", "b"], [self.input(8), self.input(9), self.input(10)])
+    time := self.input(11)
+    p0 := self.input(12)
+    p1 := self.input(13)
+    p2 := self.input(14)
+    p3 := self.input(15)
+    vec(
+        "Surface",
+        ["u", "v", "at", "normal", "color", "time", "p0", "p1", "p2", "p3"],
+        [u, v, at, normal, color, time, p0, p1, p2, p3],
+    )
+
+fn last_part(name str) str
+    parts := name.split(".")
+    parts[parts.len() - 1]
+
+## The module prefix of the function at `key`: without its name, and its type's for a method.
+fn prefix_of(key str, f ast.FnDecl) str
+    parts := key.split(".")
+    keep := parts.len() - (if f.owner != none then 2 else 1)
+    mut out := ""
+    for i in 0..keep
+        out = "{out}{parts[i]}."
+    out
+
+## The key of the function `name` that a call in this module means: `alias.name` when qualified.
+fn Sh.find(self, alias str, name str) str?
+    want := if alias.is_empty() then "{self.prefix}{name}" else "{alias}.{name}"
+    if self.fns.contains(want)
+        return want
+    if not alias.is_empty()
+        for k in self.fns.keys()
+            if k.ends_with(".{want}")
+                return k
+    none
+
+fn Sh.find_method(self, ty str, name str) str?
+    want := "{last_part(ty)}.{name}"
+    if self.fns.contains(want)
+        return want
+    for k in self.fns.keys()
+        if k.ends_with(".{want}")
+            return k
+    none
+
+## The fields of the struct `name`, if there is one.
+fn Sh.fields_of(self, name str) Map[str, str]?
+    if f := self.structs.get(name)
+        return f
+    self.structs.get(last_part(name))
+
+## ---- values
+
+fn Sh.num(mut self, v V, pos ast.Pos) int
+    match v
+        Num(id) => id
+        _ =>
+            self.fail(pos, "a `float` is needed here")
+            0
+
+fn Sh.flag(mut self, v V, pos ast.Pos) int
+    match v
+        Flag(id) => id
+        _ =>
+            self.fail(pos, "a `bool` is needed here")
+            0
+
+## `a` where `cond` holds, else `b`.
+fn Sh.pick(mut self, cond int, a V, b V, pos ast.Pos) V
+    match a
+        Num(x) =>
+            y := self.num(b, pos)
+            if x == y
+                return a
+            V.Num(self.emit(OP_SELECT, cond, x, y))
+        Flag(x) =>
+            y := self.flag(b, pos)
+            if x == y
+                return a
+            V.Flag(self.emit(OP_PICK, cond, x, y))
+        Count(x) =>
+            match b
+                Count(y) =>
+                    if x == y
+                        return a
+                    self.fail(pos, "an `int` that depends on the surface")
+                _ => self.fail(pos, "an `int` that depends on the surface")
+        Rec(ty, fields) =>
+            match b
+                Rec(_, others) =>
+                    mut out := Map[str, V]()
+                    for k in fields.keys()
+                        other := others.get(k) else return self.fail(pos, "two different types")
+                        out[k] = self.pick(cond, fields[k], other, pos)
+                    V.Rec(ty, out)
+                _ => self.fail(pos, "two different types")
+        Nothing => self.fail(pos, "a branch that gives no value")
+
+## ---- statements
+
+## Whether any statement of `stmts`, at any depth, returns.
+fn returns(stmts List[ast.Stmt]) bool
+    for st in stmts
+        match st
+            Return(_, _) => return true
+            For(_, _, _, _, _, body, _) =>
+                if returns(body)
+                    return true
+            Eval(e) =>
+                match e
+                    If(branches, els, _, _) =>
+                        for br in branches
+                            if returns(br.body)
+                                return true
+                        if tail := els
+                            if returns(tail)
+                                return true
+                    _ => continue
+            _ => continue
+    false
+
+## Runs `stmts` and gives the value of the function they end: what they return, or their last expression.
+fn Sh.run(mut self, stmts List[ast.Stmt]) V
+    for i in 0..stmts.len()
+        if self.why != none
+            return V.Nothing
+        last := i == stmts.len() - 1
+        match stmts[i]
+            Let(name, pos, _, value, otherwise) =>
+                if otherwise != none
+                    return self.fail(pos, "`else` after a binding")
+                self.env[name] = self.expr(value)
+            Assign(target, op, value, pos) => self.assign(target, op, value, pos)
+            Return(value, pos) =>
+                e := value else return self.fail(pos, "`return` without a value")
+                return self.expr(e)
+            For(is_par, var, pos, _, iter, body, _) =>
+                if is_par
+                    return self.fail(pos, "`par for`")
+                mut flat := self.unroll(var, iter, body, pos)
+                flat.extend(stmts[i + 1..stmts.len()])
+                return self.run(flat)
+            Eval(e) =>
+                match e
+                    If(branches, els, _, pos) =>
+                        if last
+                            return self.if_value(branches, els, pos)
+                        mut leaves := false
+                        for br in branches
+                            leaves = leaves or returns(br.body)
+                        if tail := els
+                            leaves = leaves or returns(tail)
+                        if leaves
+                            return self.if_return(branches, 0, els, stmts[i + 1..stmts.len()], pos)
+                        self.if_stmt(branches, 0, els, pos)
+                    _ =>
+                        v := self.expr(e)
+                        if last
+                            return v
+            While(_, _, pos) => return self.fail(pos, "`while`: count with `for i in 0..n`")
+            Break(pos, _) => return self.fail(pos, "`break`")
+            Continue(pos, _) => return self.fail(pos, "`continue`")
+            _ => return self.fail(self.at, "a statement a shader does not have")
+    V.Nothing
+
+## The statements of `for var in a..b` written out, one copy of the body a turn.
+fn Sh.unroll(mut self, var str, iter ast.Expr, body List[ast.Stmt], pos ast.Pos) List[ast.Stmt]
+    match iter
+        Range(lo, hi, inclusive, _) =>
+            mut from := 0
+            if l := lo
+                from = self.count(self.expr(l), pos)
+            h := hi else
+                self.fail(pos, "a `for` without an end")
+                return []
+            mut to := self.count(self.expr(h), pos)
+            if inclusive
+                to += 1
+            if to - from > TRIPS
+                self.fail(pos, "a `for` of more than {TRIPS} turns")
+                return []
+            mut out := List[ast.Stmt]()
+            for i in from..to
+                value := ast.Expr.Int(value: "{i}", pos: pos)
+                out.push(ast.Stmt.Let(
+                    name: var,
+                    pos: pos,
+                    mutable: false,
+                    value: value,
+                    otherwise: none,
+                ))
+                out.extend(body)
+            out
+        _ =>
+            self.fail(pos, "a `for` over anything but `a..b` with constant ends")
+            []
+
+fn Sh.count(mut self, v V, pos ast.Pos) int
+    match v
+        Count(n) => n
+        _ =>
+            self.fail(pos, "a `for` needs constant ends")
+            0
+
+fn Sh.cond_of(mut self, c ast.Cond, pos ast.Pos) int
+    match c
+        Test(e) => self.flag(self.expr(e), pos)
+        Bind(_, _, _) =>
+            self.fail(pos, "an `if` that binds a name")
+            0
+
+## An `if` whose branches change locals: run each on a copy, then pick.
+fn Sh.if_stmt(mut self, branches List[ast.Branch], k int, els List[ast.Stmt]?, pos ast.Pos)
+    cond := self.cond_of(branches[k].cond, pos)
+    before := self.env
+    self.run(branches[k].body)
+    then_env := self.env
+    self.env = before
+    if k + 1 < branches.len()
+        self.if_stmt(branches, k + 1, els, pos)
+    elif tail := els
+        self.run(tail)
+    else_env := self.env
+    mut out := before
+    for name in before.keys()
+        a := then_env.get(name) else before[name]
+        b := else_env.get(name) else before[name]
+        out[name] = self.pick(cond, a, b, pos)
+    self.env = out
+
+## An `if` some branch of which returns: each branch carries the statements after it.
+fn Sh.if_return(
+    mut self,
+    branches List[ast.Branch],
+    k int,
+    els List[ast.Stmt]?,
+    rest List[ast.Stmt],
+    pos ast.Pos,
+) V
+    cond := self.cond_of(branches[k].cond, pos)
+    before := self.env
+    mut first := branches[k].body
+    first.extend(rest)
+    a := self.run(first)
+    self.env = before
+    mut b := V.Nothing
+    if k + 1 < branches.len()
+        b = self.if_return(branches, k + 1, els, rest, pos)
+    else
+        mut other := els else List[ast.Stmt]()
+        other.extend(rest)
+        b = self.run(other)
+    self.env = before
+    if self.why != none
+        return V.Nothing
+    self.pick(cond, a, b, pos)
+
+## An `if` that is the function's value, or a value itself.
+fn Sh.if_value(mut self, branches List[ast.Branch], els List[ast.Stmt]?, pos ast.Pos) V
+    tail := els else return self.fail(pos, "an `if` that gives a value needs an `else`")
+    self.if_return(branches, 0, tail, [], pos)
+
+fn Sh.assign(mut self, target ast.Expr, op ast.BinOp?, value ast.Expr, pos ast.Pos)
+    mut v := self.expr(value)
+    match target
+        Name(n, _) =>
+            old := self.env.get(n) else
+                self.fail(pos, "a write to `{n}`, which is not a local")
+                return
+            if o := op
+                v = self.arith(o, old, v, pos)
+            self.env[n] = v
+        Member(recv, field, _) =>
+            match recv
+                Name(n, _) =>
+                    old := self.env.get(n) else
+                        self.fail(pos, "a write to `{n}`, which is not a local")
+                        return
+                    match old
+                        Rec(ty, fields) =>
+                            mut out := fields
+                            if o := op
+                                had := fields.get(field) else V.Nothing
+                                v = self.arith(o, had, v, pos)
+                            out[field] = v
+                            self.env[n] = V.Rec(ty, out)
+                        _ => self.fail(pos, "a write to a field of something that has none")
+                _ => self.fail(pos, "a write to a field of a field")
+        _ => self.fail(pos, "a write a shader does not have")
+
+## ---- expressions
+
+fn Sh.expr(mut self, e ast.Expr) V
+    if self.why != none
+        return V.Nothing
+    match e
+        Float(v, pos) =>
+            self.at = pos
+            t := "{v}"
+            if t.contains("inf") or t.contains("nan")
+                return self.fail(pos, "a float literal that is not finite")
+            self.constant(v)
+        Int(v, pos) => V.Count(v.to_int() else 0)
+        Bool(b, _) => V.Flag(self.emit(OP_BOOL, if b then 1 else 0, 0, 0))
+        Name(n, pos) =>
+            self.at = pos
+            if v := self.env.get(n)
+                return v
+            if c := self.consts.get("{self.prefix}{n}")
+                return self.expr(c)
+            self.fail(pos, "`{n}`, which is neither a local nor a constant")
+        Member(recv, field, pos) =>
+            self.at = pos
+            match self.expr(recv)
+                Rec(ty, fields) => fields.get(field) else self.fail(
+                    pos,
+                    "`{last_part(ty)}` has no field `{field}`",
+                )
+                _ => self.fail(pos, "a field of something that has none")
+        Unary(op, x, pos) =>
+            self.at = pos
+            v := self.expr(x)
+            match op
+                Neg =>
+                    match v
+                        Count(n) => V.Count(0 - n)
+                        _ => V.Num(self.emit(UNARY["neg"], self.num(v, pos), 0, 0))
+                Not => V.Flag(self.emit(OP_NOT, self.flag(v, pos), 0, 0))
+                Spawn => self.fail(pos, "`spawn`")
+        Binary(op, l, r, pos) =>
+            self.at = pos
+            a := self.expr(l)
+            b := self.expr(r)
+            self.binary(op, a, b, pos)
+        If(branches, els, _, pos) => self.if_value(branches, els, pos)
+        Method(recv, name, pos, args) =>
+            self.at = pos
+            self.method(recv, name, args, pos)
+        Call(callee, args, pos) =>
+            self.at = pos
+            match callee
+                Name(n, _) => self.named("", n, args, pos)
+                _ => self.fail(pos, "a call of a function value")
+        _ => self.fail(self.at, "an expression a shader does not have")
+
+fn Sh.binary(mut self, op ast.BinOp, a V, b V, pos ast.Pos) V
+    match op
+        And => V.Flag(self.emit(OP_AND, self.flag(a, pos), self.flag(b, pos), 0))
+        Or => V.Flag(self.emit(OP_OR, self.flag(a, pos), self.flag(b, pos), 0))
+        Eq => self.compare(OP_EQ, a, b, false, pos)
+        Ne => self.compare(OP_NE, a, b, false, pos)
+        Lt => self.compare(OP_LT, a, b, false, pos)
+        Le => self.compare(OP_LE, a, b, false, pos)
+        Gt => self.compare(OP_LT, a, b, true, pos)
+        Ge => self.compare(OP_LE, a, b, true, pos)
+        _ => self.arith(op, a, b, pos)
+
+fn Sh.compare(mut self, code int, a V, b V, swapped bool, pos ast.Pos) V
+    match a
+        Count(x) =>
+            match b
+                Count(y) =>
+                    held := if code == OP_EQ
+                        x == y
+                    elif code == OP_NE
+                        x != y
+                    elif code == OP_LT
+                        if swapped then y < x else x < y
+                    else
+                        if swapped then y <= x else x <= y
+                    return V.Flag(self.emit(OP_BOOL, if held then 1 else 0, 0, 0))
+                _ => self.fail(pos, "an `int` compared with something else")
+        _ => self.num(a, pos)
+    x := self.num(a, pos)
+    y := self.num(b, pos)
+    V.Flag(if swapped then self.emit(code, y, x, 0) else self.emit(code, x, y, 0))
+
+fn Sh.arith(mut self, op ast.BinOp, a V, b V, pos ast.Pos) V
+    match a
+        Count(x) =>
+            match b
+                Count(y) =>
+                    if (op == ast.BinOp.Div or op == ast.BinOp.Rem) and y == 0
+                        return self.fail(pos, "a division by zero")
+                    n := match op
+                        Add => x + y
+                        Sub => x - y
+                        Mul => x * y
+                        Div => x / y
+                        _ => x % y
+                    return V.Count(n)
+                _ => return self.fail(pos, "an `int` with a `float`: use `to_float()`")
+        _ => self.num(a, pos)
+    code := match op
+        Add => BINARY["add"]
+        Sub => BINARY["sub"]
+        Mul => BINARY["mul"]
+        Div => BINARY["div"]
+        _ => return self.fail(pos, "`%` on a `float`")
+    V.Num(self.emit(code, self.num(a, pos), self.num(b, pos), 0))
+
+fn Sh.method(mut self, recv ast.Expr, name str, args List[ast.Arg], pos ast.Pos) V
+    # `module.f(..)` and `module.Type(..)`.
+    match recv
+        Name(n, _) =>
+            if not self.env.contains(n) and not self.consts.contains("{self.prefix}{n}")
+                return self.named(n, name, args, pos)
+        _ => self.at = pos
+    v := self.expr(recv)
+    mut values := [self.expr(a.value) for a in args]
+    match v
+        Rec(ty, _) =>
+            key := self.find_method(ty, name) else return self.fail(
+                pos,
+                "`{last_part(ty)}` has no method `{name}`",
+            )
+            mut all := [v]
+            all.extend(values)
+            self.inline(key, all, pos)
+        Count(n) =>
+            if name == "to_float" and values.len() == 0
+                return self.constant(n.to_float())
+            self.fail(pos, "`{name}` on an `int`")
+        Num(x) =>
+            if values.len() == 0
+                if code := UNARY.get(name)
+                    return V.Num(self.emit(code, x, 0, 0))
+            if values.len() == 1
+                if code := BINARY.get(name)
+                    return V.Num(self.emit(code, x, self.num(values[0], pos), 0))
+            self.fail(pos, "the method `{name}` of `float`")
+        _ => self.fail(pos, "the method `{name}`")
+
+## A call of `alias.name(..)` or `name(..)`: a struct literal or a function of the program.
+fn Sh.named(mut self, alias str, name str, args List[ast.Arg], pos ast.Pos) V
+    full := if alias.is_empty() then name else "{alias}.{name}"
+    if fields := self.fields_of(full)
+        mut out := Map[str, V]()
+        for i in 0..args.len()
+            label := if l := args[i].label then l.name else ""
+            if label.is_empty()
+                return self.fail(pos, "write `{full}` with its field names")
+            out[label] = self.expr(args[i].value)
+        if out.len() != fields.len()
+            return self.fail(pos, "give `{full}` every field")
+        return V.Rec(full, out)
+    key := self.find(alias, name) else return self.fail(
+        pos,
+        "a call of `{full}`, which a shader cannot inline",
+    )
+    values := [self.expr(a.value) for a in args]
+    self.inline(key, values, pos)
+
+## The body of the function at `key` with `values` as its parameters, the receiver first.
+fn Sh.inline(mut self, key str, values List[V], pos ast.Pos) V
+    f := self.fns.get(key) else return self.fail(pos, "a function without a body")
+    body := f.body else return self.fail(pos, "a function without a body")
+    if self.stack.contains(key)
+        return self.fail(pos, "`{f.name}` calls itself")
+    mut names := List[str]()
+    if f.receiver != none
+        names.push("self")
+    for p in f.params
+        if p.mutable
+            return self.fail(pos, "`{f.name}` takes a `mut` parameter")
+        names.push(p.name)
+    if names.len() != values.len()
+        return self.fail(pos, "give `{f.name}` every argument")
+    before := self.env
+    prefix := self.prefix
+    mut env := Map[str, V]()
+    for i in 0..names.len()
+        env[names[i]] = values[i]
+    self.env = env
+    self.prefix = prefix_of(key, f)
+    self.stack.add(key)
+    out := self.run(body)
+    self.stack.remove(key)
+    self.env = before
+    self.prefix = prefix
+    out
+
+## The code of the shader `key` among `fns`, or why it has none. `structs` maps a struct's name to its fields and
+## their types, `consts` a constant's full name to its value.
+pub fn translate(
+    key str,
+    fns Map[str, ast.FnDecl],
+    structs Map[str, Map[str, str]],
+    consts Map[str, ast.Expr],
+)(List[int], Why?)
+    start := ast.Pos(line: 0, col: 0)
+    f := fns.get(key) else return (List[int](), Why(pos: start, text: "it is not a function of the program"))
+    mut sh := Sh(
+        fns: fns,
+        structs: structs,
+        consts: consts,
+        ops: [],
+        env: Map[str, V](),
+        prefix: prefix_of(key, f),
+        stack: Set[str](),
+        at: f.pos,
+        why: none,
+    )
+    shape := "take one `gfx3d.Surface` and give a `gfx3d.Color`"
+    if f.params.len() != 1
+        or f.receiver != none
+        or last_part(msl.type_name(f.params[0].ty)) != "Surface"
+        return (List[int](), Why(pos: f.pos, text: "a shader must {shape}"))
+    surface := sh.surface()
+    out := sh.inline(key, [surface], f.pos)
+    if w := sh.why
+        return (List[int](), w)
+    mut ids := List[int]()
+    match out
+        Rec(_, fields) =>
+            for name in ["r", "g", "b"]
+                v := fields.get(name) else return (List[int](), Why(pos: f.pos, text: "a shader must {shape}"))
+                ids.push(sh.num(v, f.pos))
+        _ => return (List[int](), Why(pos: f.pos, text: "a shader must {shape}"))
+    if w := sh.why
+        return (List[int](), w)
+    mut code := [sh.ops.len() / 4]
+    code.extend(sh.ops)
+    code.extend(ids)
+    (code, none)
