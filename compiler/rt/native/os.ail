@@ -1602,11 +1602,16 @@ fn fs_walk(dir str, at str) List[int]
         mut d := dirs[next]
         names := os_read_dir(d, true)
         if not os_ok()
-            # A subdirectory is named without the `/` it was kept with.
+            mut kind := os_kind()
+            # A subdirectory is named without the `/` it was kept with. One whose
+            # path is too long is there, so it is `other`, not `not_found`.
             if next > 0
                 p := str_addr(d)
-                d = os_str_from(p + 16, load64(p) - 1)
-            os_error(d, os_kind(), at)
+                n := load64(p) - 1
+                d = os_str_from(p + 16, n)
+                if n > OS_PATH_MAX
+                    kind = K_OTHER
+            os_error(d, kind, at)
             return List[int]()
         next += 1
         first.push(dirs.len())
