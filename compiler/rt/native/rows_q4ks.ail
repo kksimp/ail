@@ -203,7 +203,7 @@ fn vec_rq4ks_a2(blk int)
 ## singles from 0, given back as floats. Nothing here allocates once the scratch is taken.
 fn rows_q4kfs(ys List[float], wa int, xt str, sd int, nb int, k int, tw int, rows int)
     zmm := tw == 16 and rows >= 8 and zmm_on()
-    need := 128 + 4 * tw * nb + 4 * tw * RQ4KS_ROWS + (if zmm then RQ4KZ_SCR else 0)
+    need := 128 + 4 * tw * nb + 4 * tw * RQ4KS_ROWS + (if zmm then kz_scr(RQ4KZ_SCR) else 0)
     mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
@@ -229,15 +229,15 @@ fn rows_q4kfs(ys List[float], wa int, xt str, sd int, nb int, k int, tw int, row
     mut a := 0
     while a < rows
         mut b := rows.min(a + RQ4KS_ROWS)
-        eights := zmm and b - a >= 8
-        if eights
-            b = a + (b - a) / 8 * 8
+        eights := kz_rows(b - a, zmm)
+        if eights > 0
+            b = a + eights
         yo := load64(yq + 16) + 8 * load64(yq)
         fill(sc, (b - a) * tw / 2, 0, 8)
         store64(blk, wa + 144 * nb * a)
         store64(blk + 16, b - a)
-        if eights
-            vec_rq4kz(blk)
+        if eights > 0
+            rq4kz_call(blk, false)
         elif dp_z()
             vec_rq4ks_dz(blk)
         elif dp_ok()
