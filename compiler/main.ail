@@ -564,7 +564,7 @@ fn compile_to(file str, out_arg str, target_arg str, ms str, mb str, attach bool
     fs.make_dir(dir) else err
         io.eprint("error[native.build.5]: can't make {dir}")
     cache_store(file, exe, target, ms, mb, attach, gc)
-    cache_trim(dir)
+    cache_trim(dir, path.base(exe))
     if not cached_copy(exe, out, target)
         io.eprint("error[native.build.5]: can't write {out}")
         io.exit(2)
@@ -1608,9 +1608,11 @@ fn cache_touch(exe str) bool
         return false
     true
 
-## Keep the newest `CACHE_KEEP` executables of `dir` (newest by modification time; ADR 1059 replaced `ls -t`).
-fn cache_trim(dir str)
+## Keep the newest `CACHE_KEEP` executables of `dir` (newest by modification time; ADR 1059 replaced `ls -t`), and
+## always `kept`, the one just stored: a clock that stepped back dates it before all the others (#3197).
+fn cache_trim(dir str, kept str)
     names := fs.list_dir(dir) else return
+    now := time.now_ms()
     # "AGE NAME" lines, where AGE counts down from 10^14 so that byte order is newest first.
     mut keyed := List[str]()
     for name in names
@@ -1618,12 +1620,14 @@ fn cache_trim(dir str)
         if not (name.len() == 64 or (name.len() == 68 and name.ends_with(".exe")))
             continue
         meta := fs.metadata(path.join(dir, name)) else continue
-        keyed.push("{100000000000000 - meta.modified_ms} {name}")
+        # A time that hasn't come yet counts as now.
+        keyed.push("{100000000000000 - meta.modified_ms.min(now)} {name}")
     mut n := 0
     for line in keyed.sorted()
         n += 1
-        if n > CACHE_KEEP
-            fs.remove(path.join(dir, line.split(" ")[1])) else continue
+        name := line.split(" ")[1]
+        if n > CACHE_KEEP and name != kept
+            fs.remove(path.join(dir, name)) else continue
 
 ## The cached executable of `file` for the host, built first when missing.
 fn cli_prepare(file str) str
@@ -1652,7 +1656,7 @@ fn cli_prepare_with(file str, ms str, mb str, attach bool) str
     fs.make_dir(dir) else err
         io.eprint("error[native.build.5]: can't make {dir}")
     cache_store(file, exe, target, ms, mb, attach, "")
-    cache_trim(dir)
+    cache_trim(dir, path.base(exe))
     exe
 
 fn cli_prepare_cmd(rest List[str])

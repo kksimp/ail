@@ -97,6 +97,18 @@ elif command -v Xvfb >/dev/null 2>&1 && command -v import >/dev/null 2>&1; then
     sleep 2
     capture() { import -window root "$1"; }
     demo
+    # The overlay in step with its frame (std.gfx3d.54): 0 away with the option, on both routes.
+    step "overlay in step with the frame"
+    ./ail build tools/job3d/overlay.ail -o /tmp/gfx3d_overlay || fail=1
+    for route in shared copy; do
+        AIL_ROOT="$PWD" AIL_3D_PRESENT=$route AIL_OVERLAY_FIRST=1 timeout 8 /tmp/gfx3d_overlay >/dev/null 2>&1 &
+        sleep 5
+        capture /tmp/gfx3d_overlay.png
+        wait
+        said=$(/tmp/gfx3d_overlay /tmp/gfx3d_overlay.png)
+        echo "route $route: $said"
+        [ "$said" = "overlay: the square is 0 away from its frame's grey, a frame showed true" ] || { echo "FAILED: overlay (route $route)"; fail=1; }
+    done
     kill "$screen"
 else
     echo "no window test (apt install xvfb imagemagick libgtk-3-dev)"

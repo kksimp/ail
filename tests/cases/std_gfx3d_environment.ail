@@ -1,0 +1,73 @@
+## Surroundings (std.gfx3d.50): six pictures around the scene, mirrored by
+## shiny surfaces in place of the sky's two colors. A mirror floor seen from
+## the side shows the side ahead and from above the side above, a wall facing
+## the camera shows the side behind the camera, and a duller surface blends the
+## sides.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn part(img image.Image, x int, y int, shift int) int
+    (img.pixel(x, y) >> shift) & 255
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    mut faces := List[image.Image]()
+    # +x red, -x dark red, +y blue, -y brown, +z green, -z white.
+    for color in [0xff0000ff, 0x800000ff, 0x0000ffff, 0x604020ff, 0x00ff00ff, 0xffffffff]
+        face := image.solid(64, 64, color) else err
+            return render.RenderError(why: err.why)
+        faces.push(face)
+    around := r.add_environment(faces)
+    floor := r.add_mesh(gfx3d.box(40.0, 0.2, 40.0))
+    wall := r.add_mesh(gfx3d.box(4.0, 4.0, 0.2))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    mut ground := gfx3d.Instance(mesh: floor, at: origin, color: 0x000000, shine: 1.0, gloss: 64.0)
+    side := gfx3d.Instance(
+        mesh: wall,
+        at: gfx3d.v3(0.0, 2.1, -3.0),
+        color: 0x000000,
+        shine: 1.0,
+        gloss: 64.0,
+    )
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.5, 8.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [ground, side], 0x000000)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.0, -1.0, 0.0),
+        ambient: 1.0,
+        diffuse: 0.0,
+        mirror: 1.0,
+    )
+    scene.environment = around
+    seen := r.render(scene, 128, 128)?
+    print("floor: ahead {seen.pixel(64, 120).to_hex()} {seen.pixel(20, 80).to_hex()}")
+    print("wall: behind the camera {part(seen, 64, 50, 16) > 40 and part(seen, 64, 50, 24) == 0}")
+    # From high above the floor mirrors what is above it.
+    scene.camera = gfx3d.camera(gfx3d.v3(0.0, 9.0, 2.0), origin, 50.0, 1.0)
+    down := r.render(scene, 128, 128)?
+    print("from above: the side above {down.pixel(64, 100).to_hex()}")
+    scene.camera = cam
+    # Without surroundings the sky's color is mirrored: white here.
+    scene.environment = none
+    plain := r.render(scene, 128, 128)?
+    print("without: the sky's color {part(plain, 64, 126, 24) == part(plain, 64, 126, 8)}")
+    # A handle that names no surroundings is none.
+    flat := r.add_texture(faces[0])
+    scene.environment = flat
+    other := r.render(scene, 128, 128)?
+    print("a plain texture is not surroundings {other.pixel(64, 126) == plain.pixel(64, 126)}")
+    # A dull surface mirrors a blur: at the same place the wall takes some of
+    # the sides around the one behind the camera.
+    scene.environment = around
+    ground.gloss = 4.0
+    scene.items = [ground, side]
+    dull := r.render(scene, 128, 128)?
+    print("dull floor blends sides {part(dull, 64, 126, 24) > 0}")
+    tex := gfx3d.environment(faces)
+    print("{tex.levels.len()} {tex.more.len()} {tex.blurriest()}")
+    print("{gfx3d.mirror_level(64.0, 4)} {gfx3d.mirror_level(32.0, 4)} {gfx3d.mirror_level(0.0, 4)}")
+    which, s, t := gfx3d.cube_side(gfx3d.v3(0.0, 0.0, -2.0))
+    print("{which} {s} {t}")
+    back := gfx3d.cube_towards(3, 0.75, 0.25)
+    print("{back.x} {back.y} {back.z}")

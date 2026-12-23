@@ -1,0 +1,175 @@
+# `x := self.place` in a `mut self` method is a value of its own (own.val.1): a later change of the field
+# shows in `x` neither when the field is named with `self.` nor when it is named bare (`items.push(5)`),
+# nor when a bare call of another `mut self` method makes it. The binding was read in place where only
+# a change spelled `self.` counted, so `x` followed the field. A bare call of a method that only reads
+# still lets the binding read in place (`sum`, same answers).
+struct P
+    x int
+    y int
+
+struct Inner
+    items List[int]
+    names Map[str, int]
+    seen Set[int]
+    pos P
+    rows List[List[int]]
+    ps List[P]
+    n int
+
+fn Inner.grow(mut self)
+    self.items.push(7)
+    self.names["g"] = 1
+    self.seen.add(77)
+    self.pos.x = 50
+    self.rows[0].push(7)
+    self.ps[0].x = 50
+
+fn Inner.sum(self) int
+    mut t := 0
+    for x in self.items
+        t += x
+    t
+
+fn Inner.l1(mut self) int
+    xs := self.items
+    self.items.push(5)
+    xs.len()
+
+fn Inner.l2(mut self) int
+    xs := self.items
+    self.grow()
+    xs.len()
+
+fn Inner.l3(mut self) int
+    xs := self.items
+    self.items[0] = 40
+    xs[0]
+
+fn Inner.l4(mut self) int
+    xs := self.items
+    self.items = [9, 9, 9, 9, 9, 9]
+    xs.len()
+
+fn Inner.l5(mut self) int
+    xs := self.items
+    if self.n == 0
+        self.items.push(1)
+    xs.len()
+
+fn Inner.l6(mut self) int
+    xs := self.items
+    mut k := 0
+    while k < 2
+        self.items.push(k)
+        k += 1
+    xs.len()
+
+fn Inner.l7(mut self) int
+    xs := self.items
+    t := self.sum()
+    self.n = t
+    xs.len() + t
+
+fn Inner.m1(mut self) int
+    m := self.names
+    self.names["z"] = 3
+    m.len()
+
+fn Inner.m2(mut self) int
+    m := self.names
+    self.grow()
+    m.len()
+
+fn Inner.s1(mut self) int
+    s := self.seen
+    self.seen.add(5)
+    s.len()
+
+fn Inner.p1(mut self) int
+    p := self.pos
+    self.pos.x = 99
+    p.x
+
+fn Inner.p2(mut self) int
+    p := self.pos
+    self.grow()
+    p.x
+
+fn Inner.r1(mut self) int
+    r := self.rows[0]
+    self.rows[0].push(4)
+    r.len()
+
+fn Inner.r2(mut self) int
+    r := self.rows[0]
+    self.grow()
+    r.len()
+
+fn Inner.q1(mut self) int
+    q := self.ps[0]
+    self.ps[0].x = 99
+    q.x
+
+fn Inner.q2(mut self) int
+    q := self.ps[0]
+    self.grow()
+    q.x
+
+fn Inner.e1(mut self) int
+    xs := self.items
+    self.items.push(5)
+    xs.len()
+
+fn Inner.e2(mut self) int
+    xs := self.items
+    self.grow()
+    xs.len()
+
+fn fresh() Inner
+    Inner(
+        items: [1, 2, 3],
+        names: {"a": 1},
+        seen: {1},
+        pos: P(x: 1, y: 2),
+        rows: [[1], [2, 2]],
+        ps: [P(x: 1, y: 1)],
+        n: 0,
+    )
+
+fn main()
+    mut a := fresh()
+    print("l1 {a.l1()} {a.items.len()}")
+    a = fresh()
+    print("l2 {a.l2()} {a.items.len()}")
+    a = fresh()
+    print("l3 {a.l3()} {a.items[0]}")
+    a = fresh()
+    print("l4 {a.l4()} {a.items.len()}")
+    a = fresh()
+    print("l5 {a.l5()} {a.items.len()}")
+    a = fresh()
+    print("l6 {a.l6()} {a.items.len()}")
+    a = fresh()
+    print("l7 {a.l7()} {a.n}")
+    a = fresh()
+    print("m1 {a.m1()} {a.names.len()}")
+    a = fresh()
+    print("m2 {a.m2()} {a.names.len()}")
+    a = fresh()
+    print("s1 {a.s1()} {a.seen.len()}")
+    a = fresh()
+    print("p1 {a.p1()} {a.pos.x}")
+    a = fresh()
+    print("p2 {a.p2()} {a.pos.x}")
+    a = fresh()
+    print("r1 {a.r1()} {a.rows[0].len()}")
+    a = fresh()
+    print("r2 {a.r2()} {a.rows[0].len()}")
+    a = fresh()
+    print("q1 {a.q1()} {a.ps[0].x}")
+    a = fresh()
+    print("q2 {a.q2()} {a.ps[0].x}")
+    a = fresh()
+    print("e1 {a.e1()} {a.items.len()}")
+    a = fresh()
+    print("e2 {a.e2()} {a.items.len()}")

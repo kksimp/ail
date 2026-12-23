@@ -195,6 +195,54 @@ fn sample(tex gfx3d.Texture, u float, v float, level float) gfx3d.Vec3
         return near
     near.times(1.0 - share).plus(smoothed(tex.levels[below + 1], u, v).times(share))
 
+## The pixel of side `side` of an environment's copy `level` nearest to the
+## place `x`, `y` in pixels, which may lie just past the side's edge: then it is
+## the pixel of the side next to it, as a GPU blends across a cube's edges.
+fn cube_texel(tex gfx3d.Texture, level int, side int, x int, y int) gfx3d.Vec3
+    mut img := if side == 0 then tex.levels[level] else tex.more[side - 1][level]
+    n := img.width
+    if x >= 0 and x < n and y >= 0 and y < n
+        return texel(img, x, y)
+    size := n.to_float()
+    toward := gfx3d.cube_towards(side, (x.to_float() + 0.5) / size, (y.to_float() + 0.5) / size)
+    other, s, t := gfx3d.cube_side(toward)
+    img = if other == 0 then tex.levels[level] else tex.more[other - 1][level]
+    texel(img, (s * size).to_int().max(0).min(n - 1), (t * size).to_int().max(0).min(n - 1))
+
+## An environment's copy `level` towards `d`: the four nearest pixels, weighed
+## by their distance.
+fn cube_smoothed(tex gfx3d.Texture, level int, d gfx3d.Vec3) gfx3d.Vec3
+    side, s, t := gfx3d.cube_side(d)
+    size := tex.levels[level].width.to_float()
+    x := s * size - 0.5
+    y := t * size - 0.5
+    if x.is_nan() or y.is_nan()
+        return cube_texel(tex, level, 0, 0, 0)
+    left := x.floor()
+    top := y.floor()
+    fx := x - left
+    fy := y - top
+    i := left.to_int()
+    j := top.to_int()
+    upper := cube_texel(tex, level, side, i, j)
+        .times(1.0 - fx)
+        .plus(cube_texel(tex, level, side, i + 1, j).times(fx))
+    lower := cube_texel(tex, level, side, i, j + 1)
+        .times(1.0 - fx)
+        .plus(cube_texel(tex, level, side, i + 1, j + 1).times(fx))
+    upper.times(1.0 - fy).plus(lower.times(fy))
+
+## What a surface of that `gloss` mirrors of the environment `tex` towards `d`
+## (std.gfx3d.50): between the two copies nearest in size to its level.
+fn surroundings(tex gfx3d.Texture, d gfx3d.Vec3, gloss float) gfx3d.Vec3
+    at := gfx3d.mirror_level(gloss, tex.blurriest())
+    below := at.to_int()
+    near := cube_smoothed(tex, below, d)
+    share := at - below.to_float()
+    if share == 0.0
+        return near
+    near.times(1.0 - share).plus(cube_smoothed(tex, below + 1, d).times(share))
+
 ## The color of a surface with normal `n` (std.gfx3d.4) at `s` of the shadow
 ## map, which is empty when there are no shadows; `tint` is the texture there.
 ## What the lamps add to a surface at `p` with unit normal `n`, seen from the
@@ -206,6 +254,7 @@ fn lamps(
     n gfx3d.Vec3,
     p gfx3d.Vec3,
     sight gfx3d.Vec3,
+    through float = 0.0,
 )(gfx3d.Vec3, gfx3d.Vec3)
     mut lit := gfx3d.v3(0.0, 0.0, 0.0)
     mut mirrored := gfx3d.v3(0.0, 0.0, 0.0)
@@ -217,7 +266,7 @@ fn lamps(
             continue
         l := to.times(1.0 / far)
         facing := n.dot(l)
-        if facing <= 0.0
+        if facing <= 0.0 and through <= 0.0
             continue
         fade := (1.0 - far / lamp.reach) * (1.0 - far / lamp.reach)
         k := lamp.strength * fade
@@ -226,6 +275,10 @@ fn lamps(
             (lamp.color / 256 % 256).to_float() / 255.0 * k,
             (lamp.color % 256).to_float() / 255.0 * k,
         )
+        if facing <= 0.0
+            # From the far side, what comes through (std.gfx3d.55).
+            lit = lit.plus(color.times((0.0 - facing) * through))
+            continue
         lit = lit.plus(color.times(facing))
         if shine > 0.0
             mirrored = mirrored.plus(color.times(shine * highlight(n, l, sight, gloss)))
@@ -255,9 +308,12 @@ fn shade(
     given gfx3d.Vec3,
     painted gfx3d.Color?,
     wetness float = 0.0,
+    around gfx3d.Texture? = none,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
-    mut lambert := light.diffuse * (if facing > 0.0 then facing else 0.0)
+    # Light on the far side comes through by the item's `through` (std.gfx3d.55).
+    through := item.let_through()
+    mut lambert := light.diffuse * (if facing > 0.0 then facing else (0.0 - facing) * through)
     if map.len() > 0 and lambert > 0.0
         lambert = lambert * visible(map, slots, s, lambert)
     sun := rgb_of(light.sun_color)
@@ -292,17 +348,26 @@ fn shade(
     r = r * left
     g = g * left
     b = b * left
-    added, mut mirrored := lamps(light.points, glint, polish, unit, at, sight)
+    added, mut mirrored := lamps(light.points, glint, polish, unit, at, sight, through: through)
     if light.mirror > 0.0 and glint > 0.0
         # The sky's light, mirrored (std.gfx3d.48).
         share, high := gfx3d.sky_mirror(unit.dot(sight), unit.y, sight.y, polish)
         k := light.mirror * glint * share
-        mirrored = mirrored.plus(gfx3d.v3(
-            k * (light.ambient * sky.x - under.x * (1.0 - high)),
-            k * (light.ambient * sky.y - under.y * (1.0 - high)),
-            k * (light.ambient * sky.z - under.z * (1.0 - high)),
-        ))
-    if glint > 0.0 and lambert > 0.0
+        if cube := around
+            # The surroundings stand in for the sky's two colors
+            # (std.gfx3d.50), in linear light under a grade.
+            back := unit.times(2.0 * unit.dot(sight)).minus(sight)
+            mut seen := surroundings(cube, back, polish)
+            if grade != none
+                seen = gfx3d.v3(seen.x.pow(2.2), seen.y.pow(2.2), seen.z.pow(2.2))
+            mirrored = mirrored.plus(seen.times(k))
+        else
+            mirrored = mirrored.plus(gfx3d.v3(
+                k * (light.ambient * sky.x - under.x * (1.0 - high)),
+                k * (light.ambient * sky.y - under.y * (1.0 - high)),
+                k * (light.ambient * sky.z - under.z * (1.0 - high)),
+            ))
+    if glint > 0.0 and lambert > 0.0 and facing > 0.0
         # The sun's highlight is as shadowed as its light.
         toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
         k := glint * lambert / facing * highlight(unit, toward, sight, polish)
@@ -540,6 +605,7 @@ fn fill_triangle(
     painter gfx3d.Shader?,
     knobs List[float],
     wetness float,
+    around gfx3d.Texture?,
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -610,6 +676,7 @@ fn fill_triangle(
                 or grade != none
                 or painting
                 or wetness > 0.0
+                or item.through > 0.0
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
             # What a graded frame adds in linear light; any other adds it after.
@@ -652,6 +719,7 @@ fn fill_triangle(
                 given,
                 painted,
                 wetness: wetness,
+                around: around,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -860,6 +928,26 @@ fn picture_of(textures List[gfx3d.Texture], handle int?) gfx3d.Texture?
         return none
     textures[t]
 
+## Fills `px` with the surroundings `cube` as the camera sees them
+## (std.gfx3d.56): the sharpest copy towards each pixel's line of sight, as
+## light under a grade and as it stands without one.
+fn paint_sky(mut px List[u8], cube gfx3d.Texture, scene gfx3d.Scene, w int, h int)
+    middle, side, rise := scene.camera.sky_rays() else return
+    for y in 0..h
+        up := 1.0 - (y.to_float() + 0.5) / h.to_float() * 2.0
+        for x in 0..w
+            right := (x.to_float() + 0.5) / w.to_float() * 2.0 - 1.0
+            seen := cube_smoothed(cube, 0, middle.plus(side.times(right)).plus(rise.times(up)))
+            at := (y * w + x) * 4
+            if grade := scene.grade
+                px[at] = toned(seen.x.pow(2.2), grade)
+                px[at + 1] = toned(seen.y.pow(2.2), grade)
+                px[at + 2] = toned(seen.z.pow(2.2), grade)
+            else
+                px[at] = byte_of(seen.x)
+                px[at + 1] = byte_of(seen.y)
+                px[at + 2] = byte_of(seen.z)
+
 ## The pixels of `scene` as `w * h` RGBA bytes, rows from the top. An instance
 ## whose mesh handle names no mesh is left out. An instance's `texture` is a
 ## place in `textures`.
@@ -887,6 +975,13 @@ pub fn draw(
     slots := gfx3d.shadow_slots(squares)
     map := if shadows then shadow_map(meshes, scene, squares, textures) else List[float]()
     knobs := scene.knobs()
+    mut around := picture_of(textures, scene.environment)
+    if cube := around
+        if not cube.cube
+            around = none
+    if cube := around
+        if scene.sky
+            paint_sky(mut px, cube, scene, w, h)
     # Creases are shaded once the solid items are drawn (std.gfx3d.45).
     mut creases := scene.occlusion_block(w, h)
     for n in scene.draw_order()
@@ -948,6 +1043,7 @@ pub fn draw(
                     painter,
                     knobs,
                     scene.wetness,
+                    around,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)

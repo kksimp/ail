@@ -1865,6 +1865,27 @@ fn main()
     print(go(P(x: 0.0, y: 3.0), 4))
 ```
 
+**native.sroa.4** — A list copied into a struct field that keeps its list in
+place (mem.layout.7) may be copied with no list object of its own: when the
+copy's only uses are the reads of its length, room and elements that fill the
+field, only its element block is made; the length is the source's, read before
+the copy, and the room is the length. Until the field is written the block is
+held by the frame alone, where the collector scans it whole. Nothing a program
+can observe changes, only the allocation. `AIL_OPT_OFF=listhead` turns it off.
+*(ADR 1718)*
+
+```ail rules=native.sroa.4
+struct Row
+    id int
+    xs List[int]
+
+fn main()
+    a := [1, 2, 3]
+    mut r := Row(id: 1, xs: a)
+    r.xs.push(4)
+    print("{a.len()} {r.xs.len()}")
+```
+
 **native.stack.1** — A struct built in a function that nothing but calls and
 field accesses ever sees may live in the function's frame, not the heap: when
 every use is a field read or write, or an argument for a parameter that the

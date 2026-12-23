@@ -389,6 +389,21 @@ normal, the surface's color (in linear light under a grade) is multiplied by
 under a roof by its normal alone are not told apart: a program that wants a dry
 porch draws it in a scene of its own or keeps `wetness` low. *(ADR 1719)*
 
+**std.gfx3d.50** — `renderer.add_environment(faces)` keeps six square
+pictures of one size as the surroundings of a scene and returns their handle:
+what is seen from the middle towards +x, -x, +y, -y, +z and -z, each the right
+way up, the two for y with -z and +z at their top. With `Scene.environment`
+naming them, what a shiny surface mirrors by `Light.mirror` (std.gfx3d.48) is
+the surroundings towards `2 * (n.v) * n - v` in place of the ambient light at
+the height `t`; the share `mirror * shine * f` is the same. A duller surface
+mirrors a smaller copy: copy `(1 - g / 64)^2 * last`, with `g` the gloss held to
+0 to 64, 0 the pictures as given, each next copy half as wide, and `last` the
+last one at least four pixels wide (`gfx3d.mirror_level`); between two copies
+it is their mix. The pictures' colors are screen colors, taken into linear
+light under a grade (std.gfx3d.39). A handle that names no surroundings, or
+removed ones, is `none`. Surroundings are not lit by anything and light
+nothing but by being mirrored. *(ADR 1720)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -397,7 +412,9 @@ or into the program), `cpu_ms` (the program preparing it), and the `draws` and
 camera cannot see. A time is `none` where the
 device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
 rasteriser gives `cpu_ms` alone, its whole drawing time. A tile-based GPU may
-report a pass's share only roughly. *(ADR 1692)*
+report a pass's share only roughly. Times are at the device's clock of the
+moment, which a GPU with little to do lowers
+([lighting costs](../design/gfx3d-lighting-costs.md)). *(ADR 1692)*
 
 **std.gfx3d.30** — `renderer.update_texture(handle, img)` replaces a texture's
 picture, on the GPU too, and keeps its anisotropy. `renderer.remove_texture(handle)`
@@ -460,6 +477,46 @@ than 1 fills its canvas and leaves the window's size alone. *(ADR 1692)*
 `std.gfx3d.35` does and draws nothing in its place, for a program that goes back
 to other content. Return `lines()` afterwards. A later `show` opens the view
 again. *(ADR 1692)*
+
+**std.gfx3d.54** — With `view.overlay_first` set, the ops drawn over a frame
+are that frame's. Where the GPU presents to a window the host makes
+(std.gfx3d.10), the host draws the ops and the program blends them over its
+frame, so without it the ops over a frame are those of the frame before: a
+label placed with `camera.project` trails what it names when the camera moves.
+With it, `show` only asks (`{"v":1,"t":"gpuask","id":I,"stamp":N}`), `node` adds
+`N` to the ops as a clear `Shade` of no size, and the host answers with a
+`vsync` whose `text` is `o G B` once it has drawn the ops stamped `N`; `tick`
+takes that event and returns `none`, `view.overlay_ready()` is then true, and
+the program calls `show` again with the same scene, which presents. It costs
+one more turn through the program's `update` and `view` for each frame. On the
+other routes `overlay_ready()` stays false and `show` presents at once: there
+the host draws the ops over the frame itself. *(ADR 1721)*
+
+**std.gfx3d.55** — `Instance.through`, 0 to 1 and 0 by default, is how much of
+the light on the far side of a surface comes through it, as through a leaf.
+Where the sun or a lamp is behind the surface (the pixel's unit normal `n`
+points away from it by `c = -(n.l) > 0`, `l` being the direction to the light),
+the light adds `through * c` times what it would add head on, as shadowed as
+any of its light, and no highlight. A surface the light falls on is unchanged.
+The normal is the pixel's own: a cut-out's (std.gfx3d.25) already faces the
+viewer on both sides, so a leaf seen against the sun glows and one seen with
+the sun is lit as before. The value is held in 256 steps
+(`item.let_through()`). *(ADR 1722)*
+
+**std.gfx3d.56** — `Scene.sky`, false by default, draws the scene's
+`environment` (std.gfx3d.50) behind everything in place of `background`: each
+pixel that no item covers shows the surroundings' sharpest copy along its own
+line of sight, so the sky that is seen is the one shiny surfaces mirror. Under a
+grade (std.gfx3d.39) its colors are taken as light and graded as a surface's
+are; without one they show as they are. Fog (std.gfx3d.38) does not change it.
+Without surroundings, or with a camera that sees along parallel lines, the
+background color stays. `camera.sky_rays()` gives the lines of sight: through
+`x`, `y` of the view, each from -1 (left, bottom) to 1, the first vector plus
+`x` times the second plus `y` times the third. A GPU draws the sky as one item
+more, a square at depth `SKY_DEPTH`, which `Timings.draws` counts; its mesh
+takes one handle of the renderer at the first `add_environment`, on every
+backend. A scene without a sky is drawn as before.
+*(ADR 1723)*
 
 ## Examples
 
@@ -928,4 +985,98 @@ fn main()
     print("{left} {shine} {gloss}")
     share, high := gfx3d.sky_mirror(0.0, 1.0, 0.0, 32.0)
     print("{share} {high}")
+```
+
+```ail rules=std.gfx3d.50
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! image.ImageError
+    mut r := render.software()
+    # A blue sky above, brown below, grey to the four sides.
+    mut faces := List[image.Image]()
+    for color in [0x808080ff, 0x808080ff, 0x4080ffff, 0x604020ff, 0x808080ff, 0x808080ff]
+        faces.push(image.solid(16, 16, color)?)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x102030)
+    scene.light.mirror = 1.0
+    scene.environment = r.add_environment(faces)
+    side, s, t := gfx3d.cube_side(gfx3d.v3(0.0, 1.0, 0.0))
+    print("{side} {s} {t} {gfx3d.mirror_level(32.0, 2)}")
+```
+
+```ail rules=std.gfx3d.54
+use std.app
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.viewport
+
+struct Game
+    view viewport.Viewport
+    renderer render.Renderer
+    turn float
+
+fn Game.scene(self) gfx3d.Scene
+    eye := gfx3d.v3(8.0 * self.turn.sin(), 3.0, 8.0 * self.turn.cos())
+    gfx3d.scene(gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0), [], 0x102030)
+
+impl app.App for Game
+    fn update(mut self, ev app.Event)
+        if dt := self.view.tick(ev)
+            self.turn += dt
+            self.view.show(mut self.renderer, self.scene())
+        elif self.view.overlay_ready()
+            # The host has drawn this frame's label: now the frame is shown.
+            self.view.show(mut self.renderer, self.scene())
+
+    fn view(self) app.Node
+        at := self.scene().camera.project(gfx3d.v3(0.0, 1.0, 0.0), 400, 400) else gfx3d.v3(0.0, 0.0, 0.0)
+        self.view.node([app.Op.Fill(x: at.x, y: at.y, w: 4.0, h: 4.0, color: 0xffffff)])
+
+    fn title(self) str
+        "label"
+
+    fn lines(mut self) List[str]
+        self.view.lines()
+
+fn main()
+    mut view := viewport.new("v", 400, 400)
+    view.overlay_first = true
+    game := Game(view: view, renderer: render.software(), turn: 0.0)
+    print(game.view.overlay_ready())
+```
+
+```ail rules=std.gfx3d.55
+use std.gfx3d
+
+fn main()
+    # A leaf card: with the sun behind it, 60% of the sun's light shows.
+    leaf := gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(0.0, 1.0, 0.0),
+        color: 0xffffff,
+        texture: 0,
+        cutoff: 0.5,
+        through: 0.6,
+    )
+    print("{leaf.let_through():.3}")
+```
+
+```ail rules=std.gfx3d.56
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() !
+    mut r := render.software()
+    mut faces := List[image.Image]()
+    for color in [0xff0000ff, 0x800000ff, 0x0000ffff, 0x604020ff, 0x00ff00ff, 0xffffffff]
+        faces.push(image.solid(16, 16, color)?)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.environment = r.add_environment(faces)
+    scene.sky = true
+    # The camera looks along -z, at the sixth picture: white.
+    print(r.render(scene, 32, 32)?.pixel(16, 16).to_hex())
 ```

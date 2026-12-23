@@ -1,0 +1,68 @@
+## The sky (std.gfx3d.56): with `Scene.sky` the surroundings are drawn behind
+## everything in place of the background color, each side where the camera
+## looks at it, clear of fog, and graded as light is.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    mut faces := List[image.Image]()
+    # +x red, -x dark red, +y blue, -y brown, +z green, -z white.
+    for color in [0xff0000ff, 0x800000ff, 0x0000ffff, 0x604020ff, 0x00ff00ff, 0xffffffff]
+        face := image.solid(64, 64, color) else err
+            return render.RenderError(why: err.why)
+        faces.push(face)
+    around := r.add_environment(faces)
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    block := gfx3d.Instance(mesh: box, at: origin, color: 0x808080)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 6.0), origin, 120.0, 1.0)
+    mut scene := gfx3d.scene(cam, [block], 0x123456)
+    scene.environment = around
+    plain := r.render(scene, 64, 64)?
+    print("without sky: the background {plain.pixel(2, 32).to_hex()}")
+    scene.sky = true
+    seen := r.render(scene, 64, 64)?
+    # Looking along -z with a wide view: white ahead, the other sides at the edges.
+    print("ahead {seen.pixel(32, 24).to_hex()} left {seen.pixel(0, 32).to_hex()} right {seen.pixel(63, 32).to_hex()}")
+    print("above {seen.pixel(32, 0).to_hex()} below {seen.pixel(32, 63).to_hex()}")
+    print("the block is in front {seen.pixel(32, 32) == plain.pixel(32, 32)}")
+    # Looking up shows the side above.
+    scene.camera = gfx3d.camera(gfx3d.v3(0.0, 0.0, 6.0), gfx3d.v3(0.0, 50.0, 5.9), 60.0, 1.0)
+    up := r.render(scene, 64, 64)?
+    print("looking up {up.pixel(32, 32).to_hex()}")
+    scene.camera = cam
+    # Fog leaves the sky alone; a grade's exposure dims it.
+    scene.fog = gfx3d.Fog(color: 0x000000, density: 0.5)
+    foggy := r.render(scene, 64, 64)?
+    print("fog leaves it {foggy.pixel(32, 24) == seen.pixel(32, 24)}")
+    scene.fog = none
+    scene.grade = gfx3d.Grade(exposure: 0.5)
+    dim := r.render(scene, 64, 64)?
+    print("at half exposure {dim.pixel(32, 24).to_hex()}")
+    scene.grade = none
+    # No surroundings, no sky: the background stays.
+    scene.environment = none
+    bare := r.render(scene, 64, 64)?
+    print("no surroundings {bare.pixel(2, 32).to_hex()}")
+    scene.environment = around
+    # The lines of sight: the middle one looks where the camera does.
+    if rays := cam.sky_rays()
+        middle, side, rise := rays
+        m := middle.unit()
+        print("middle {m.x:.2} {m.y:.2} {m.z:.2}, right is +x {side.x > 0.0}, up is +y {rise.y > 0.0}")
+    # What a GPU draws: one square across the far end of sight.
+    square := gfx3d.sky_square()
+    print("square: {square.vertex_count()} corners, {square.triangle_count()} triangles")
+    if place := cam.sky_place()
+        at, across, upward := place
+        corner := cam.project(at.plus(across).plus(upward), 64, 64) else gfx3d.v3(0.0, 0.0, 0.0)
+        print("its corner shows at {corner.x:.1} {corner.y:.1}, depth {corner.z:.4}")
+    item := scene.sky_item(7) else block
+    print("item: mesh {item.mesh}, backdrop {item.backdrop}, casts {item.casts}")
+    scene.sky = false
+    print("no sky, no item {scene.sky_item(7) == none}")
+    flat := gfx3d.Camera(view_proj: gfx3d.identity())
+    print("parallel sight has none {flat.sky_rays() == none}")
