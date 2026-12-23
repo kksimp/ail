@@ -409,10 +409,12 @@ fn main()
 **own.defer.1** — `defer S` schedules statement `S` to run when the enclosing
 block exits by any path, including a trap. *(ADR 0066)*
 
-> **Note:** in the native compiler the trap cleanups (`defer`s and the releases of unique
-> locals) are those of the main thread. A task that traps does not run the `defer`s or
-> release the unique locals of its own body; the main thread's run when the trap ends
-> the program. Known gap.
+> **Note:** a task that traps runs its own cleanups (`defer`s and the releases of unique
+> locals) before it counts as ended, so whoever waits for it sees their effects. The mutexes
+> of its `with` blocks are poisoned and released first. A trap inside a cleanup ends that
+> cleanup, the others still run, and the first trap is the one reported. *(ADR 0047,
+> amendment 2026-12-22)* In the native compiler a trap in an iteration of a parallel loop
+> runs no cleanups of that iteration's body. Known gap.
 
 **own.defer.2** — Deferred statements in the same block run in reverse order
 of their `defer` statements. *(ADR 0066)* Deferred statements and the cleanup

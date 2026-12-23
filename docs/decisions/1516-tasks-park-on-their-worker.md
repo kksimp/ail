@@ -269,3 +269,15 @@ Rejected: **counting without waking** (keep the four lock holds, drop the wake),
 **a turn for the queue after every resumed task**, which starts new work before old work is done and grows
 the number of open tasks under load; **skipping the call in every `futex_wake(a, 1)`**, since a lock word may have a
 parked waiter and a sleeping thread, and the thread must not wait behind a busy worker.
+
+## Amendment 2026-12-22: looking through the word list takes at most 1/16 of the time
+
+Decided by: AI (delegated, ADR 0076).
+
+A worker looks through all its tasks parked on words every millisecond, for a change no wake reported or a time that is
+up. With thousands parked, each look is a cache miss a task: 5% of the CPU of Allium's HTTP/2 bench row. The next look
+now also waits until 15 times as long as the last one took has passed. Woken tasks come through the ring at once, as
+before; what can come later is the end of a timed wait on a word, by about 15 times the look, on a busy worker that
+holds many tasks.
+
+Rejected: a second list ordered by time, which every timed wait would pay for to spare a rare delay.

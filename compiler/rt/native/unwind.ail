@@ -3,7 +3,7 @@
 ##
 ## Cleanups on a trap (own.uniq.3, own.defer.1): a block's `defer`s and the
 ## releases of its unique locals run where it is left, and also when a trap
-## ends the program. For the trap, the lowering registers each cleanup here as
+## ends the program or the task. For the trap, the lowering registers each cleanup here as
 ## it is set up: a function and its one argument (the unique value, or the
 ## captured locals of a `defer`). A block left normally pops its entries; a
 ## release that ran or a value that moved disarms its entry. A trap runs what
@@ -11,25 +11,26 @@
 
 ## Global slot 48 (requested from the integrator, 2026-10-23): the stack, a
 ## struct object (so the collector scans its words): count, capacity, then a
-## function and an argument per entry.
+## function and an argument per entry. It is the main thread's; a task has its own, in its
+## record (`T_UNW`). `unwind_at` gives the word that holds the running thread's.
 UNWIND := 48
 
-## Register cleanup `f(x)`; its index.
+## Register cleanup `f(x)`; its index, or -1 in a chunk of a parallel loop, which
+## registers nothing: a trap there reruns the loop in order.
 fn unwind_push(f int, x int) int
-    # The stack is the main thread's: a pool worker (an automatic parallel
-    # loop's chunk) registers nothing, and a trap there reruns the loop in order.
-    if worker_index() >= 0
+    at := unwind_at()
+    if at == 0
         return -1
-    mut s := load64(global(UNWIND))
+    mut s := load64(at)
     if s == 0 or load64(s) == load64(s + 8)
-        cap := if s == 0 then 16 else 2 * load64(s + 8)
+        cap := if s == 0 then 4 else 2 * load64(s + 8)
         t := obj_new(16 + 16 * cap, 4)
         store64(t, 0)
         if s != 0
             copy_bytes(t + 16, s + 16, 16 * load64(s))
             store64(t, load64(s))
         store64(t + 8, cap)
-        store64(global(UNWIND), t)
+        store_wb_put(at, t)
         s = t
     n := load64(s)
     store64(s + 16 + 16 * n, f)
@@ -39,24 +40,32 @@ fn unwind_push(f int, x int) int
 
 ## Entry `i` won't run: its value moved or was released.
 fn unwind_disarm(i int)
-    if i < 0 or worker_index() >= 0
+    if i < 0
         return
-    store64(load64(global(UNWIND)) + 16 + 16 * i, 0)
+    store64(load64(unwind_at()) + 16 + 16 * i, 0)
 
 ## The block left normally: drop its `n` entries.
 fn unwind_pop(n int)
-    if worker_index() >= 0
+    at := unwind_at()
+    if at == 0
         return
-    s := load64(global(UNWIND))
+    s := load64(at)
     store64(s, load64(s) - n)
 
 fn unwind_call(f fn(int), x int)
     f(x)
 
+## Whether stack `s` holds a cleanup.
+fn unwind_left(s int) bool
+    s != 0 and load64(s) > 0
+
 ## A trap: run the armed entries, last first. Each is popped before it runs,
 ## so a trap inside a cleanup goes on with the rest.
 fn unwind_run()
-    s := load64(global(UNWIND))
+    at := unwind_at()
+    if at == 0
+        return
+    s := load64(at)
     if s == 0
         return
     while load64(s) > 0
