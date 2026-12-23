@@ -60,6 +60,11 @@ HG_CYC := 494
 ## The bytes allocated while the low-pause mark that ends now ran, all of them born
 ## marked (gc_inc.ail): `hg_goal_after` takes them off the live bytes and clears it.
 HG_BLACK := 451
+## The threads the stop of the collection now running took from work (`hg_busy`,
+## task.ail), and sixteen times the most of the last collections, falling by one
+## a collection: the floor's limit follows it.
+HG_BUSY := 506
+HG_WORK := 507
 ## The counters of `gc.stats()` (mem.gc.8): collections, nanoseconds paused in
 ## all and in the longest one, and the hints that started a collection.
 HG_NCOLL := 480
@@ -84,9 +89,14 @@ HG_SLACK_WIDE := 20
 HG_WIDE_ROOM := 1073741824
 HG_FLOOR_MIN := 4194304
 ## The widest floor is the old fixed one; with threads it is this times the threads a
-## collection holds, at most `HG_PAR_MAX` times.
+## collection takes from work (`hg_stopped`), at most `HG_PAR_MAX` times.
 HG_FLOOR_MAX := 33554432
 HG_PAR_MAX := 8
+## One thread's floor may widen to twice `HG_FLOOR_MAX`, while collecting still takes more
+## than `HG_HI`: a program that allocates fast and keeps little (a frame loop) has no other
+## way to collect less often. The floor that doubles while the data grows (`hg_grow`)
+## stops at `HG_FLOOR_MAX` for each thread at work.
+HG_FLOOR_ONE := 67108864
 ## Collection time per 1000 of run time: above `HG_HI` the goal widens, below
 ## `HG_LO` it narrows. One step down raises the share by at most a third, so
 ## a goal that just narrowed does not widen again at once.
@@ -172,11 +182,23 @@ fn hg_pause()
     if took > hs(HG_PMAX)
         hset(HG_PMAX, took)
     # A stop holds every thread of the pool: its share of the run time is that of all of them.
-    gc := hs(HG_GC) / 2 + took * gc_held_threads()
+    gc := hs(HG_GC) / 2 + took * hg_stopped()
     whole := hs(HG_ALL) / 2 + span
     hset(HG_GC, gc)
     hset(HG_ALL, whole)
     hset(HG_TEND, now)
+
+## The threads a stop keeps from work. A pool thread that waits for a task
+## loses nothing to a stop, so the default collector counts the ones that were
+## running when it began: a program that starts the pool for one short loop a
+## frame is charged as the one thread it mostly is. The low-pause collector
+## keeps the whole pool (kksimp/ail#2474): its stops are short and its marking
+## runs beside the program on the pool's threads.
+fn hg_stopped() int
+    held := gc_held_threads()
+    if held == 1 or hs(H_GCMODE) == 1
+        return held
+    hs(HG_BUSY).max(1).min(held)
 
 ## The first stop of a low-pause collection (gc_inc.ail), from `HG_T0`: counted
 ## in the pauses and in the time spent collecting, not as a collection. Like
@@ -255,14 +277,17 @@ fn hg_goal_after(marked int) int
         # Halving the floor can double the share.
         if gc * 4000 < whole * HG_LO
             floor = floor / 2
-    floor = hg_grow(live, floor)
+    mut work := (hs(HG_WORK) - 1).max(16 * hg_stopped())
+    hset(HG_WORK, work)
+    work = ((work + 15) / 16).min(HG_PAR_MAX)
+    floor = hg_grow(live, floor, HG_FLOOR_MAX * work)
     widest := if hs(HG_WIDEST) > 0 then hs(HG_WIDEST) else HG_SLACK_MAX
     if slack > widest
         slack = widest
     if slack < HG_SLACK_MIN
         slack = HG_SLACK_MIN
     held := gc_held_threads()
-    fmax := HG_FLOOR_MAX * (if held > HG_PAR_MAX then HG_PAR_MAX else held)
+    fmax := (HG_FLOOR_MAX * work).max(HG_FLOOR_ONE)
     if floor > fmax
         floor = fmax
     if floor < HG_FLOOR_MIN
@@ -294,12 +319,13 @@ fn hg_goal_after(marked int) int
 ## The floor after a collection that left `live` bytes. When more than half
 ## of the bytes allocated in the cycle survived it, the program is building
 ## its data (a page load, a parse) and the cycle marked mostly survivors: the
-## floor doubles at once, without a trial, up to `HG_FLOOR_MAX` (ADR 1563).
-fn hg_grow(live int, floor int) int
+## floor doubles at once, without a trial, up to `most`: `HG_FLOOR_MAX` for
+## each thread at work (ADR 1563).
+fn hg_grow(live int, floor int, most int) int
     prev := hs(HG_PLIVE)
     hset(HG_PLIVE, live)
     a := hs(HG_CYC)
-    if a > 0 and (live - prev) * 2 > a
+    if a > 0 and (live - prev) * 2 > a and floor * 2 <= most
         return floor * 2
     floor
 
