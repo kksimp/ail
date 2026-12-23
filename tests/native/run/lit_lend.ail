@@ -1,0 +1,193 @@
+# A struct built from locals and only read shares their objects instead of
+# copying them (own.val.1, own.val.2, lower_litlend.ail). Every section checks
+# that a value never follows a later change to the other one, and the first
+# counts collections to show the copy is gone where it may be.
+
+use std.gc
+
+struct Item
+    name str
+    tags List[str]
+
+struct Light
+    dir List[float]
+    power float
+
+struct Scene
+    items List[Item]
+    light Light
+    names List[str]
+    frame int
+
+struct Holder
+    kept Scene?
+    all List[Scene]
+
+fn weigh(s Scene) int
+    mut n := s.frame + s.names.len()
+    for it in s.items
+        n += it.name.len() + it.tags.len()
+    n + s.light.dir.len()
+
+fn keep(mut h Holder, s Scene)
+    h.kept = s
+    h.all.push(s)
+
+fn grow(mut items List[Item], s Scene) int
+    items.push(Item(name: "grown", tags: []))
+    s.items.len()
+
+fn hand_back(s Scene) Scene
+    s
+
+fn through(items List[Item], other List[Item], light Light) int
+    # Parameters: the struct reads them in place too.
+    s := Scene(items: items, light: light, names: ["p"], frame: other.len())
+    weigh(s)
+
+fn changed_after(mut items List[Item], light Light) str
+    s := Scene(items: items, light: light, names: [], frame: 0)
+    before := s.items.len()
+    items.push(Item(name: "late", tags: ["x"]))
+    # `s` is read after the change: it must have its own list.
+    "{before} {s.items.len()} {items.len()}"
+
+fn deferred(mut items List[Item], light Light, mut log List[str])
+    s := Scene(items: items, light: light, names: [], frame: 0)
+    defer log.push("deferred sees {s.items.len()}")
+    items.push(Item(name: "after", tags: []))
+    items[0].name = "renamed"
+    log.push("body sees {items.len()}")
+
+fn make(items List[Item], light Light) Scene
+    s := Scene(items: items, light: light, names: ["made"], frame: 9)
+    s
+
+fn make_local(n int) Scene
+    mut items := List[Item]()
+    for i in 0..n
+        items.push(Item(name: "local{i}", tags: []))
+    light := Light(dir: [1.0], power: 1.0)
+    s := Scene(items: items, light: light, names: [], frame: n)
+    if n > 2
+        return s
+    s
+
+struct World
+    items List[Item]
+    light Light
+
+fn rename(w ref World)
+    w.items[0].name = "through the cell"
+    w.light.dir[0] = 5.0
+
+fn main()
+    mut items := List[Item]()
+    for i in 0..2000
+        items.push(Item(name: "item{i}", tags: ["a", "b"]))
+    light := Light(dir: [0.0, 1.0, 0.0], power: 2.0)
+    mut names := ["n"]
+
+    # 1. Read only, in a loop: no copy of the 2,000 items a frame.
+    before := gc.stats()["collections"]
+    mut total := 0
+    for f in 0..3000
+        scene := Scene(items: items, light: light, names: names, frame: f)
+        total += weigh(scene)
+        # After the struct's last read the list changes, so no copy can move out of the loop.
+        items[f % 2000].name = "i{f % 7}"
+    print("frames {total} collections {gc.stats()["collections"] - before}")
+
+    # 2. The source changes after the struct's last read, then a new struct sees it.
+    for f in 0..3
+        scene := Scene(items: items, light: light, names: names, frame: f)
+        total = weigh(scene)
+        items.push(Item(name: "more", tags: []))
+        names.push("m{f}")
+    print("grown {total} {items.len()} {names.len()}")
+
+    # 3. The source changes while the struct is still read: the struct keeps its values.
+    print(changed_after(mut items, light))
+    mut log := List[str]()
+    deferred(mut items, light, mut log)
+    print("{log} {items[0].name}")
+    scene3 := Scene(items: items, light: light, names: names, frame: 3)
+    items[1].name = "one"
+    names.push("late")
+    print("{scene3.items[1].name} {items[1].name} {scene3.names.len()} {names.len()}")
+
+    # 4. Stored, pushed, returned and bound again: each holds its own copy.
+    mut h := Holder(kept: none, all: [])
+    scene4 := Scene(items: items[0..3], light: light, names: names, frame: 4)
+    small := items[0..2]
+    scene5 := Scene(items: small, light: light, names: names, frame: 5)
+    keep(mut h, scene5)
+    mut again := scene5
+    again.items[0].name = "again"
+    again.names.push("again")
+    back := hand_back(scene5)
+    mut owned := [scene5]
+    owned[0].items[1].tags.push("owned")
+    if k := h.kept
+        print("{k.items[0].name} {h.all[0].items.len()} {again.items[0].name} {small[0].name} {scene5.items[0].name}")
+    print("{back.items[1].tags.len()} {owned[0].items[1].tags.len()} {small[1].tags.len()} {scene5.names.len()} {again.names.len()} {scene4.items.len()}")
+
+    # 5. Changed in the same call that reads the struct: the struct was built first.
+    mut pool := items[0..2]
+    scene6 := Scene(items: pool, light: light, names: [], frame: 6)
+    seen := grow(mut pool, scene6)
+    print("{seen} {pool.len()} {scene6.items.len()}")
+
+    # 6. A second use of the same local, and parameters.
+    scene7 := Scene(items: pool, light: light, names: names, frame: 7)
+    moved := pool
+    print("{weigh(scene7)} {moved.len()} {through(pool, moved, light)}")
+
+    # 7. A `mut` struct owns what it holds.
+    mut scene8 := Scene(items: pool, light: light, names: names, frame: 8)
+    scene8.items[0].name = "eight"
+    scene8.light.dir[0] = 8.0
+    print("{pool[0].name} {light.dir[0]} {scene8.items[0].name} {scene8.light.dir[0]}")
+
+    # 8. Returned: the caller's value is its own.
+    mut made := make(pool, light)
+    made.items[0].name = "made"
+    made.light.dir[0] = 3.0
+    mut local := make_local(4)
+    local.items[0].name = "mine"
+    print("{pool[0].name} {light.dir[0]} {made.items[0].name} {local.items[0].name} {local.items.len()} {make_local(1).items[0].name}")
+
+    # 9. A function value that holds the struct is called after the source changed.
+    scene9 := Scene(items: pool, light: light, names: names, frame: 9)
+    see := || "{scene9.items.len()} {scene9.items[0].name} {scene9.names.len()}"
+    pool.push(Item(name: "nine", tags: []))
+    pool[0].name = "changed"
+    names.push("nine")
+    print("{see()} | {pool.len()} {pool[0].name} {names.len()}")
+
+    # 10. Sent, locked and put in a tuple: each receiver has its own.
+    scene10 := Scene(items: pool, light: light, names: names, frame: 10)
+    ch := Channel[Scene](1)
+    ch.send(scene10)
+    cell := Mutex(scene10)
+    pair := (scene10, 1)
+    pool[0].name = "ten"
+    got := ch.recv() else scene10
+    print("{got.items[0].name} {cell.get().items[0].name} {pair.0.items[0].name} {pool[0].name}")
+
+    # 11. Read from a `ref` cell that a call changes: never shared.
+    w := ref World(items: pool, light: light)
+    scene11 := Scene(items: w.items, light: w.light, names: [], frame: 11)
+    rename(w)
+    print("{scene11.items[0].name} {scene11.light.dir[0]} {w.items[0].name} {w.light.dir[0]}")
+
+    # 12. Changed in a nested block and by a loop over the struct itself.
+    scene12 := Scene(items: pool, light: light, names: names, frame: 12)
+    if pool.len() > 1
+        for round in 0..2
+            pool.push(Item(name: "nested{round}", tags: []))
+    mut seen12 := 0
+    for it in scene12.items
+        pool.push(Item(name: it.name, tags: []))
+        seen12 += 1
+    print("{seen12} {scene12.items.len()} {pool.len()}")

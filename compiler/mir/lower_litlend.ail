@@ -1,0 +1,119 @@
+## A struct built from places and only read (own.val.1, own.val.2):
+##
+##     scene := Scene(camera: cam, items: items, light: light)
+##     draw(scene)
+##
+## copies `items` so that `scene.items` and `items` stay independent, though
+## neither changes while `scene` is read. When the binding is not `mut` and no
+## statement from this one to the last that mentions it changes the local a
+## field is read from, the field holds the local's object itself: the
+## struct is then a value that reads someone else's objects, like `x := place`
+## read in place (lower_move.ail). It is not owned, so wherever it is returned,
+## stored, pushed, sent or bound again it is copied whole there, and the local
+## it reads from may not give its object away while it lives (`lend`).
+##
+## Only arguments that are places inside a fixed binding, or inside a local
+## that holds its own object and that nothing in those statements changes,
+## are shared; the others are copied as before. A field kept in place in
+## another struct (mem.layout.6, mem.layout.7) is an address, not an object,
+## and is copied too.
+##
+## `AIL_OPT_OFF=litlend` turns it off.
+
+use ast
+
+## The arguments of the constructor call `value`, when it is a call.
+fn lit_args(value ast.Expr) List[ast.Arg]
+    match value
+        Call(_, args, _) => args
+        _ => []
+
+fn lit_key(fname str, e ast.Expr) str
+    p := expr_pos(e)
+    "{fname}|{p.line}:{p.col}"
+
+## Before statement `at` of `body`: when it is `s := T(...)` without `mut`,
+## note each argument that may be shared (`facts.lits`, as `FUNCTION|LINE:COL`).
+fn Lower.note_lit_rest(mut self, body List[ast.Stmt], at int)
+    if facts.lits.len() > 0
+        facts.lits = Set[str]()
+    if opt_off("litlend")
+        return
+    match body[at]
+        Let(binder, _, mutable, value, other) =>
+            if mutable or other != none
+                return
+            args := lit_args(value)
+            if args.len() == 0
+                return
+            mut last := at
+            for k in at + 1..body.len()
+                if stmt_reads(body[k], binder)
+                    last = if stmt_defers(body[k]) then body.len() - 1 else k
+            for a in args
+                if a.mutable or a.moved or not is_place(a.value)
+                    continue
+                if self.ref_path(a.value) or self.path_ty(a.value) == none
+                    continue
+                if self.fixed_place(a.value)
+                    facts.lits.add(lit_key(fname, a.value))
+                    continue
+                root := path_root(a.value) else continue
+                key := lookup(root) else continue
+                rkey := "{fname}|{key}"
+                if not (facts.locals.contains(rkey) or facts.mut_roots.contains(rkey))
+                    continue
+                mut changed := false
+                # The statement itself too: another argument may change the local.
+                for k in at..last + 1
+                    if stmt_mutates(body[k], root)
+                        changed = true
+                if not changed
+                    facts.lits.add(lit_key(fname, a.value))
+        _ => return
+
+## Whether the constructor argument `e`, lowered to `v`, is shared instead of
+## copied. Notes the value (`FUNCTION|#V`) for `put_inline` and `bind_let`.
+fn Lower.lit_arg(mut self, e ast.Expr, v Val) bool
+    if facts.lits.len() == 0 or not facts.lits.contains(lit_key(fname, e))
+        return false
+    if is_uniq(v.ty) or not (v.ty.is_coll() or needs_copy(v.ty))
+        return false
+    # An optional's content has its own sharing between copies (lower_optcopy.ail).
+    if self.opt_object(v.ty)
+        return false
+    # An address inside another struct is no object a field can point to.
+    if lay.places.contains("{fname}|{v.id}")
+        return false
+    facts.lits.add("{fname}|#{v.id}")
+    true
+
+## Whether `v` is a value `lit_arg` shared: its list header keeps its block (`put_inline`).
+fn Lower.lit_shared(self, v int) bool
+    facts.lits.len() > 0 and facts.lits.contains("{fname}|#{v}")
+
+## `name := value` where `value` is a constructor call some argument of which
+## was shared: the binding reads those objects in place. False when nothing
+## was shared, and the binding is an ordinary one.
+fn Lower.bind_lit(mut self, name str, value ast.Expr, v Val) bool
+    if facts.lits.len() == 0
+        return false
+    mut shared := false
+    for a in lit_args(value)
+        if facts.lits.contains(lit_key(fname, a.value))
+            shared = true
+    mut used := false
+    for k in facts.lits
+        if k.contains("|#")
+            used = true
+    if not shared or not used
+        return false
+    declare(name, v.ty, v.id)
+    key := lookup(name) else return true
+    borrowed.add(key)
+    facts.stable.add("{fname}|{key}")
+    facts.fixed.add("{fname}|{key}")
+    for a in lit_args(value)
+        if facts.lits.contains(lit_key(fname, a.value))
+            self.lend(a.value)
+    true
