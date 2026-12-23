@@ -1,0 +1,53 @@
+## Lists of `char` and of the sized numbers kept as a word each (`u64`, `i16`,
+## `i8`) have element blocks the collector never scans, like those of `int` and
+## `float` (mem.gc.5, ADR 1334). Churn forces many collections while all of them
+## are alive, and every value must be whole afterwards; lists of lists of them
+## and structs that hold them are still reached.
+struct Keys
+    hashes List[u64]
+    name str
+    marks List[char]
+
+fn churn(n int) int
+    mut t := 0
+    for i in 0..n
+        s := "churn {i}"
+        t += s.len()
+    t
+
+fn hash(i int) u64
+    (i * 2654435761 + 17).to_u64()
+
+fn main()
+    mut hashes := List[u64]()
+    mut steps := List[i16]()
+    mut lows := List[i8]()
+    mut marks := List[char]()
+    for i in 0..200000
+        hashes.push(hash(i))
+        steps.push((i % 60000 - 30000).to_i16())
+        lows.push((i % 250 - 125).to_i8())
+        marks.push(if i % 3 == 0 then 'é' else 'x')
+    mut rows := List[List[u64]]()
+    for i in 0..2000
+        rows.push([hash(i), hash(i + 1), hash(i + 2)])
+    keys := Keys(hashes: hashes[10..5000], name: "keys", marks: "héllo wörld".chars())
+    copy := hashes
+    tail := marks[100000..200000]
+    sorted := lows[0..1000].sorted()
+    k := churn(3000000)
+    mut ok := true
+    for i in 0..200000
+        if hashes[i] != hash(i) or copy[i] != hash(i)
+            ok = false
+        if steps[i].to_int() != i % 60000 - 30000 or lows[i].to_int() != i % 250 - 125
+            ok = false
+        if marks[i] != (if i % 3 == 0 then 'é' else 'x')
+            ok = false
+    for i in 0..2000
+        if rows[i][0] != hash(i) or rows[i][2] != hash(i + 2)
+            ok = false
+    for i in 0..4990
+        if keys.hashes[i] != hash(i + 10)
+            ok = false
+    print("{ok} {k} {keys.name} {keys.marks.len()} {keys.marks[1]} {tail.len()} {tail[2]} {sorted[0]} {sorted[999]}")
