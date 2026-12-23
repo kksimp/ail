@@ -23,11 +23,18 @@ struct Bin
     ref_size int
     offsets List[int]
 
+# Where `uint_be` stops. No length, count or offset of real data gets near it, and a sum or a
+# small multiple of capped values still fits in an `int`.
+UINT_CAP := 18014398509481984
+
+# `n` big-endian bytes; UINT_CAP for anything from there up.
 fn uint_be(b bytes, at int, n int) int
     mut v := 0
     for i in 0..n
+        if v >= UINT_CAP
+            return UINT_CAP
         v = v * 256 + b[at + i].to_int()
-    v
+    if v > UINT_CAP then UINT_CAP else v
 
 ## A binary property list (bplist00, std.plist.1): the trailer's offset table, then the
 ## objects from the top one down. Fails on anything out of range, and on nesting past 512
@@ -134,7 +141,10 @@ fn Bin.object(self, idx int, depth int) Json ! PlistError
         8 =>
             if at + 2 + low > d.len()
                 return bad("UID out of range")
-            return Json.Num(uint_be(d, at + 1, low + 1).to_float())
+            uid := uint_be(d, at + 1, low + 1)
+            if uid == UINT_CAP
+                return bad("UID out of range")
+            return Json.Num(uid.to_float())
         10 | 12 =>
             k, s := self.length(at)?
             mut items := List[Json]()

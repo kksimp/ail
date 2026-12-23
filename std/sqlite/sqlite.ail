@@ -846,6 +846,9 @@ pub fn Row.line(self, sep str) str
 ## The page size of a file this module writes.
 PAGE := 4096
 
+## What `next_id` gives after the largest rowid.
+NO_ROWID := -9223372036854775807 - 1
+
 ## SQLite's version number written in the header (3.53.1).
 VERSION_NUMBER := 3053001
 
@@ -1646,6 +1649,10 @@ fn Writer.last_rowid(self, ti int) int
         return 0
     self.tabs[ti].rows[n - 1].rowid
 
+## The rowid after `n`, or `NO_ROWID` after the largest.
+fn next_id(n int) int
+    if n == 9223372036854775807 then NO_ROWID else n + 1
+
 fn Writer.seq_of(self, name str) int
     st := self.tab_idx("sqlite_sequence")
     if st < 0
@@ -1661,7 +1668,9 @@ fn Writer.set_seq(mut self, name str, seq int) ! SqliteError
         if self.tabs[st].rows[i].cols[0] == SqlValue.Text(s: name)
             self.tabs[st].rows[i].cols[1] = SqlValue.Int(n: seq)
             return
-    rid := self.last_rowid(st) + 1
+    rid := next_id(self.last_rowid(st))
+    if rid == NO_ROWID
+        return bad(SqliteKind.Constraint, "sqlite_sequence has no rowid left")
     self.put_row(st, rid, [SqlValue.Text(s: name), SqlValue.Int(n: seq)])?
 
 ## Checks the unique indexes and the rowid, then stores the row (cols as stored: alias column NULL).
@@ -1755,7 +1764,10 @@ pub fn Writer.insert(mut self, table str, vals List[SqlValue]) int ! SqliteError
         seq := self.seq_of(tname)
         if seq > base
             base = seq
-    p := self.prepare(ti, vals, base + 1)?
+    p := self.prepare(ti, vals, next_id(base))?
+    al := self.tabs[ti].alias
+    if next_id(base) == NO_ROWID and (al < 0 or vals[al].is_null())
+        return bad(SqliteKind.Constraint, "table {tname} has no rowid left after {base}")
     self.put_row(ti, p.0, p.1)?
     if self.tabs[ti].autoinc and p.0 > self.seq_of(tname)
         self.set_seq(tname, p.0)?

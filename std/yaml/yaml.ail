@@ -24,6 +24,26 @@ struct Inline
     line int
     depth int
 
+## The float nearest to `digits` (all valid) in `base`, 8 or 16. Bits past the
+## first 57 or so only say whether the rest is zero, so any length is exact.
+fn radix_float(digits str, base int) float
+    mut n := 0
+    mut dropped := 0
+    mut sticky := false
+    for d in digits.chars()
+        v := d.to_digit(base) else 0
+        if n < 144115188075855872
+            n = n * base + v
+        else
+            dropped += 1
+            sticky = sticky or v != 0
+    if sticky
+        n = n.bit_or(1)
+    mut f := n.to_float()
+    for _ in 0..dropped
+        f = f * base.to_float()
+    f
+
 ## The YAML document `text` as a `Json` value (std.yaml.1). An empty document
 ## is `Null`.
 pub fn parse(text str) Json ! YamlError
@@ -205,11 +225,11 @@ fn resolve(w str) Json
     for pre in ["0x", "0o"]
         if w.starts_with(pre) and w.len() > 2
             base := if pre == "0x" then 16 else 8
-            mut n := 0
-            for d in w.slice(2, w.len()).chars()
-                digit := d.to_digit(base) else return Json.Str(w)
-                n = n * base + digit
-            return Json.Num(n.to_float())
+            digits := w.slice(2, w.len())
+            for d in digits.chars()
+                if d.to_digit(base) == none
+                    return Json.Str(w)
+            return Json.Num(radix_float(digits, base))
     neg := w.starts_with("-")
     body := if neg or w.starts_with("+") then w.slice(1, w.len()) else w
     if all_digits(body)
