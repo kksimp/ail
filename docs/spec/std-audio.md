@@ -181,7 +181,7 @@ host. `DeviceError` has `kind` (`enum DeviceKind`: `NoHost`, `Start`, `Version`,
 `HostExited`, `Device`, `Protocol`, ADR 1068) and `message`, which is also its
 display text. The host speaks one text line per message:
 `play RATE CH BASE64`, `rec MS RATE CH`, then `done`, `data RATE CH BASE64` or
-`error TEXT`. Built: macOS (AVAudioEngine on CoreAudio), Linux (ALSA, `tools/audio-host/linux/host.c`; `AIL_ALSA_DEVICE` picks the device) and Windows (WASAPI in shared mode, with the engine's sample-rate and channel conversion, so any clip format plays). Where no host is built `open` fails with kind `NoHost`
+`error TEXT`. Built: macOS (AVAudioEngine on CoreAudio), Linux (ALSA, `tools/audio-host/linux/host.c`; `AIL_ALSA_DEVICE` picks the device) and Windows (WASAPI in shared mode, with the engine's sample-rate and channel conversion, so any clip format plays). A macOS host in AIL (`tools/audio-host/macos/ail`, Audio Queues) speaks the same lines and is not yet the default (ADR 1711). Where no host is built `open` fails with kind `NoHost`
 and a message naming this rule; it never crashes.
 
 **std.audio.10** — `record(mut d, ms, rate, channels) Clip ! DeviceError` records
