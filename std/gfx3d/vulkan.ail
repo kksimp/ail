@@ -2186,8 +2186,9 @@ fn bent_pipelines(
     ]
 
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
-## color and start, density and falloff.
-LAMP_BYTES := 1328
+## color and start, density and falloff, down to the three vectors of the
+## shafts of light.
+LAMP_BYTES := 1376
 
 ## What shadows and lamps share.
 fn Vulkan.shading(mut self) Shade ! VulkanError
@@ -2217,7 +2218,12 @@ pub fn Vulkan.add_shader(mut self, code List[int]) ! VulkanError
     self.painted.push(four)
 
 ## Writes the frame's block.
-fn Vulkan.set_lamps(mut self, scene gfx3d.Scene, squares List[gfx3d.ShadowStep]) ! VulkanError
+fn Vulkan.set_lamps(
+    mut self,
+    scene gfx3d.Scene,
+    squares List[gfx3d.ShadowStep],
+    lm gfx3d.Mat4,
+) ! VulkanError
     made := self.shading()?
     at := made.lamps.map
     eye := scene.camera.eye()
@@ -2253,6 +2259,8 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene, squares List[gfx3d.ShadowStep])
     f32_at(at, 1320, side.to_float())
     # How much the surroundings light surfaces (std.gfx3d.60).
     f32_at(at, 1324, scene.light.bounce.max(0.0))
+    for i, v in gfx3d.shaft_block(scene, lm).enumerate()
+        f32_at(at, 1328 + i * 4, v)
     if view != self.sky_view and view != 0
         image_info := rec(24)
         i64_at(image_info, 0, self.samplers[0])
@@ -2573,6 +2581,9 @@ fn Vulkan.record(
                 and scene.grade == none
                 and scene.shadow_steps() == 1
                 and scene.light.ground_color == none
+                and scene.light.bounce <= 0.0
+                and scene.wetness <= 0.0
+                and not scene.shafts()
                 glow_only := not run.bends
                     and item.alpha >= 1.0
                     and item.normals == none
@@ -2740,7 +2751,7 @@ pub fn Vulkan.draw(
     plan := self.plan(scene)?
     c3 := time.mono_ns()
     if needs_frame(scene, plan)
-        self.set_lamps(scene, squares)?
+        self.set_lamps(scene, squares, lm)?
     if scene.light.shadows
         self.record_map(squares, plan, scene)?
     self.stamp(1)
@@ -3926,7 +3937,7 @@ pub fn Vulkan.present(
     squares := self.squares_of(meshes, scene, lm, self.places)
     plan := self.plan(scene)?
     if needs_frame(scene, plan)
-        self.set_lamps(scene, squares)?
+        self.set_lamps(scene, squares, lm)?
     if scene.light.shadows
         self.record_map(squares, plan, scene)?
     self.stamp(1)

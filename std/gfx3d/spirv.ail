@@ -518,8 +518,11 @@ fn mesh_fragment(
     flat_v4 := m.id()
     mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv, in_color, in_dir, in_tint]
     entry_args.extend([in_ambient, in_sun])
+    coord := m.id()
     if shadows
         entry_args.push(in_s)
+    if shadows and lit
+        entry_args.push(coord)
     if lit
         entry_args.push(lamps.in_world)
         entry_args.push(lamps.in_mat)
@@ -546,6 +549,9 @@ fn mesh_fragment(
     else
         m.op(71, [picture, 34, 0])
         m.op(71, [picture, 33, 0])
+    if shadows and lit
+        # BuiltIn FragCoord is 15.
+        m.op(71, [coord, 11, 15])
     if shadows
         m.op(71, [in_s, 30, 1])
         m.op(71, [d.floats_t, 6, 4])
@@ -572,6 +578,8 @@ fn mesh_fragment(
     if shadows
         declare_depth(mut m, b, d)
         m.op(59, [d.in_v4, in_s, 1])
+        if lit
+            m.op(59, [d.in_v4, coord, 1])
     if lit
         declare_lamps(mut m, b, d, lamps)
     painter := declare_paint(mut m, b, d, code)
@@ -840,6 +848,8 @@ fn mesh_fragment(
         ])
         back_color := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
         shaded = emit(mut m, 12, b.v3, [glsl, 46, shaded, back_color, thrice(mut m, b, bare)])
+        if shadows
+            shafts(mut m, b, d, lamps, glsl, in_s, coord)
         shaded = emit(mut m, 129, b.v3, [shaded, emit(mut m, 61, b.v3, [lamps.glow])])
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
@@ -1158,6 +1168,8 @@ struct Lamps
     ## the function, and gfx3d.HALO_FAR, HALO_CORE, 1 / pi and -1.5.
     glow int
     haloc List[int]
+    ## 12.0, gfx3d.SHAFT_STEPS.
+    shaftc int
     ## What the surroundings light a surface by (std.gfx3d.60), a variable of
     ## the function.
     bounced int
@@ -1209,6 +1221,7 @@ fn lamp_ids(mut m Module) Lamps
         glow: m.id(),
         bounced: m.id(),
         haloc: [m.id() for _ in 0..4],
+        shaftc: m.id(),
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -1233,6 +1246,11 @@ fn decorate_lamps(mut m Module, l Lamps)
     # The surroundings: x is their blurriest copy, under 0 for none; binding 5
     # of set 1.
     m.op(72, [l.frame_t, 8, 35, 1312])
+    # Shafts of light (std.gfx3d.62): the eye in the shadow map's space and
+    # the reach, the light they add, and the way the sun's light travels.
+    m.op(72, [l.frame_t, 9, 35, 1328])
+    m.op(72, [l.frame_t, 10, 35, 1344])
+    m.op(72, [l.frame_t, 11, 35, 1360])
     m.op(71, [l.cube[3], 34, 1])
     m.op(71, [l.cube[3], 33, 5])
     m.op(71, [l.back_cube, 34, 1])
@@ -1254,7 +1272,21 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     # 8.0 and 7.0 as bits.
     m.op(43, [b.float_t, l.eight, 0x41000000])
     m.op(43, [b.float_t, l.seven, 0x40E00000])
-    m.op(30, [l.frame_t, b.v4, b.v4, l.lamps_t, b.v4, b.v4, b.v4, b.v4, l.slots_t, b.v4])
+    m.op(30, [
+        l.frame_t,
+        b.v4,
+        b.v4,
+        l.lamps_t,
+        b.v4,
+        b.v4,
+        b.v4,
+        b.v4,
+        l.slots_t,
+        b.v4,
+        b.v4,
+        b.v4,
+        b.v4,
+    ])
     # OpTypeImage with Dim Cube (3), sampled.
     m.op(25, [l.cube[0], b.float_t, 3, 0, 0, 0, 1, 0])
     m.op(27, [l.cube[1], l.cube[0]])
@@ -1279,6 +1311,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
         m.op(43, [b.float_t, l.lampc[k], bits])
     for k, bits in [0x4E6E6B28, 0x3D4CCCCD, 0x3EA2F983, 0xBFC00000].enumerate()
         m.op(43, [b.float_t, l.haloc[k], bits])
+    m.op(43, [b.float_t, l.shaftc, 0x41400000])
     m.op(59, [l.in_v3, l.in_world, 1])
     m.op(59, [l.in_v4, l.in_mat, 1])
     # 1.0e-6 as bits.
@@ -1904,6 +1937,104 @@ fn bumped(
         out.push(emit(mut m, 169, b.float_t, [both, yes, no]))
     emit(mut m, 80, b.v3, out)
 
+## Adds to `l.glow` what the air shows of the sun on the way to the fragment
+## (std.gfx3d.62): `gfx3d.shaft_light` of the share of `SHAFT_STEPS` places
+## along the sight line that the sun reaches. `coord` is the fragment's place
+## on screen.
+fn shafts(mut m Module, b Base, d Depth, l Lamps, glsl int, in_s int, coord int)
+    from := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[9]])])
+    reach := emit(mut m, 81, b.float_t, [from, 3])
+    work := m.id()
+    done := m.id()
+    on := emit(mut m, 186, d.bool_t, [reach, b.zero])
+    m.op(247, [done, 0])
+    m.op(250, [on, work, done])
+    m.op(248, [work])
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
+    way := emit(mut m, 131, b.v3, [world, emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2])])
+    far := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 12, b.float_t, [glsl, 66, way]),
+        l.tiny,
+    ])
+    lit_far := emit(mut m, 12, b.float_t, [glsl, 37, far, reach])
+    # Where the pixel asks first: gfx3d.shaft_start. OpConvertFToS 110,
+    # OpBitwiseXor 198, OpBitwiseAnd 199, OpShiftLeftLogical 196,
+    # OpShiftRightLogical 194, OpBitwiseOr 197, OpConvertSToF 111.
+    place := emit(mut m, 61, b.v4, [coord])
+    px := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [place, 0])])
+    py := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [place, 1])])
+    mixed := emit(mut m, 198, b.int_t, [px, py])
+    turn := emit(mut m, 197, b.int_t, [
+        emit(mut m, 197, b.int_t, [
+            emit(mut m, 196, b.int_t, [emit(mut m, 199, b.int_t, [mixed, b.c1]), b.c3]),
+            emit(mut m, 196, b.int_t, [emit(mut m, 199, b.int_t, [py, b.c1]), b.c2]),
+        ]),
+        emit(mut m, 197, b.int_t, [emit(mut m, 199, b.int_t, [mixed, b.c2]), emit(
+            mut m,
+            194,
+            b.int_t,
+            [emit(mut m, 199, b.int_t, [py, b.c2]), b.c1],
+        )]),
+    ])
+    # (turn + 0.5) / 16: 1 / 16 is half of 0.125.
+    sixteenth := emit(mut m, 133, b.float_t, [l.sky[4], l.half])
+    start := emit(mut m, 133, b.float_t, [
+        emit(mut m, 129, b.float_t, [emit(mut m, 111, b.float_t, [turn]), l.half]),
+        sixteenth,
+    ])
+    # One step in the map's space: (s - from) * lit_far / far / 12.
+    to := emit(mut m, 61, b.v4, [in_s])
+    per := emit(mut m, 136, b.float_t, [emit(mut m, 136, b.float_t, [lit_far, far]), l.shaftc])
+    along := emit(mut m, 142, b.v4, [emit(mut m, 131, b.v4, [to, from]), per])
+    mut at := emit(mut m, 129, b.v4, [from, emit(mut m, 142, b.v4, [along, start])])
+    mut seen := b.zero
+    for k in 0..gfx3d.SHAFT_STEPS
+        if k > 0
+            at = emit(mut m, 129, b.v4, [at, along])
+        seen = emit(mut m, 129, b.float_t, [seen, stepped_at(
+            mut m,
+            b,
+            d,
+            l,
+            glsl,
+            at,
+            b.one,
+            true,
+        )])
+    # gfx3d.shaft_glare: 0.25 + 0.75 * max(0, -towards . dir) ^ 4.
+    sun := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[11]])])
+    facing := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 127, b.float_t, [emit(mut m, 136, b.float_t, [
+            emit(mut m, 148, b.float_t, [way, emit(mut m, 79, b.v3, [sun, sun, 0, 1, 2])]),
+            far,
+        ])]),
+        b.zero,
+    ])
+    square := emit(mut m, 133, b.float_t, [facing, facing])
+    glare := emit(mut m, 129, b.float_t, [l.sky[2], emit(mut m, 133, b.float_t, [l.sky[3], emit(
+        mut m,
+        133,
+        b.float_t,
+        [square, square],
+    )])])
+    k := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [glare, emit(mut m, 136, b.float_t, [seen, l.shaftc])]),
+        emit(mut m, 136, b.float_t, [lit_far, reach]),
+    ])
+    color := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[10]])])
+    air := emit(mut m, 61, b.v3, [l.glow])
+    m.op(62, [l.glow, emit(mut m, 129, b.v3, [air, emit(mut m, 142, b.v3, [
+        emit(mut m, 79, b.v3, [color, color, 0, 1, 2]),
+        k,
+    ])])])
+    m.op(249, [done])
+    m.op(248, [done])
+
 ## The ids of what the shadow lookup declares.
 struct Depth
     bool_t int
@@ -1995,7 +2126,11 @@ fn visible(mut m Module, b Base, d Depth, glsl int, in_s int, lambert int) int
 ## first slot of the frame block whose square it lies in, 8 texels from its
 ## edge, else the last, as `gfx3d.shadow_slots` lays them out.
 fn stepped(mut m Module, b Base, d Depth, l Lamps, glsl int, in_s int, lambert int) int
-    s := emit(mut m, 61, b.v4, [in_s])
+    stepped_at(mut m, b, d, l, glsl, emit(mut m, 61, b.v4, [in_s]), lambert, false)
+
+## `stepped` for the place `s` of the shadow map's space; with `single`, of the
+## one texel there, for the air (std.gfx3d.62).
+fn stepped_at(mut m Module, b Base, d Depth, l Lamps, glsl int, s int, lambert int, single bool) int
     sx := emit(mut m, 81, b.float_t, [s, 0])
     sy := emit(mut m, 81, b.float_t, [s, 1])
     sz := emit(mut m, 81, b.float_t, [s, 2])
@@ -2052,6 +2187,16 @@ fn stepped(mut m Module, b Base, d Depth, l Lamps, glsl int, in_s int, lambert i
     z := emit(mut m, 12, b.float_t, [glsl, 37, deep, b.one])
     less := emit(mut m, 131, b.float_t, [d.base, emit(mut m, 133, b.float_t, [d.slope, lambert])])
     edge := emit(mut m, 131, b.float_t, [z, emit(mut m, 133, b.float_t, [less, chosen[8]])])
+    if single
+        row := emit(mut m, 12, b.int_t, [glsl, 45, at[1], at[3], at[5]])
+        col := emit(mut m, 12, b.int_t, [glsl, 45, at[0], at[2], at[4]])
+        n := emit(mut m, 128, b.int_t, [emit(mut m, 132, b.int_t, [row, d.side]), col])
+        held := emit(mut m, 61, b.float_t, [emit(mut m, 65, d.float_ptr, [d.buffer, b.c0, n])])
+        return emit(mut m, 169, b.float_t, [
+            emit(mut m, 188, d.bool_t, [edge, held]),
+            b.one,
+            b.zero,
+        ])
     mut sum := b.zero
     offsets := [d.near, d.low, d.far]
     for j in offsets

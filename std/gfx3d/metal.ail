@@ -60,7 +60,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft; float4 shaft_color; float4 shaft_dir; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -224,6 +224,47 @@ SHADERS := """
         }
         return air;
     }
+    // What the air shows of the sun along the sight line from the eye through
+    // `world`, as far as it or to the reach (std.gfx3d.62, gfx3d.shaft_light):
+    // shaft is the eye in the map's space and the reach, shaft_color the most
+    // a line gets, shaft_dir the way the sun's light travels.
+    static float3 shafts(constant Frame& f, depth2d<float> map, float3 world, float4 pos, bool endless) \{
+        float reach = f.shaft.w;
+        if (reach <= 0.0 || f.eye.w <= 0.0) return float3(0.0);
+        float3 way = world - f.eye.xyz;
+        float reached = length(way);
+        if (reached <= 0.0) return float3(0.0);
+        float3 line = way / reached;
+        float far = endless ? reach : min(reached, reach);
+        // Where the pixel asks first: gfx3d.shaft_start.
+        int px = int(pos.x);
+        int py = int(pos.y);
+        int a = px ^ py;
+        int turn = ((a & 1) << 3) | ((py & 1) << 2) | (a & 2) | ((py & 2) >> 1);
+        float start = (float(turn) + 0.5) / 16.0;
+        float seen = 0.0;
+        for (int i = 0; i < 12; i++) \{
+            float3 p = f.eye.xyz + line * (far * (float(i) + start) / 12.0);
+            float3 s = (f.lm * float4(p, 1.0)).xyz;
+            int k = 9;
+            for (int slot = 0; slot < 9; slot += 3) \{
+                float2 t = s.xy * f.steps[slot].xy + f.steps[slot].zw;
+                float4 ends = f.steps[slot + 1];
+                if (t.x >= ends.x + 8.0 && t.x <= ends.z - 7.0 && t.y >= ends.y + 8.0 && t.y <= ends.w - 7.0) \{
+                    k = slot;
+                    break;
+                }
+            }
+            float2 place = s.xy * f.steps[k].xy + f.steps[k].zw;
+            int4 ends = int4(f.steps[k + 1]);
+            float deep = s.z * f.steps[k + 2].x + f.steps[k + 2].y;
+            float near = min(deep, 1.0) - 0.0015 * f.steps[k + 2].z;
+            seen += near <= map.read(uint2(clamp(int(place.x), ends.x, ends.z), clamp(int(place.y), ends.y, ends.w))) ? 1.0 : 0.0;
+        }
+        float c = max(0.0, -dot(line, f.shaft_dir.xyz));
+        float c2 = c * c;
+        return f.shaft_color.rgb * ((0.25 + 0.75 * c2 * c2) * (seen / 12.0) * far / reach);
+    }
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
                            depth2d<float> map [[texture(0)]],
@@ -258,7 +299,7 @@ SHADERS := """
             // With no sky drawn the item's own color, the background's: the
             // cut-off is -2 then. Halos glow over either (std.gfx3d.59).
             if (cut < -1.5) sky = in.color.rgb;
-            sky = saturate(sky + halos(f, lamps, in.world, true));
+            sky = saturate(sky + halos(f, lamps, in.world, true) + shafts(f, map, in.world, in.pos, true));
             if (f.flags.y > 0.5) sky = sky.bgr;
             return float4(sky, f.flags.w > 1.5 ? 1.0 : f.flags.w);
         }
@@ -468,7 +509,8 @@ SHADERS := """
             done = mix(done, f.fog.rgb, 1.0 - exp(-thick * far));
         }
         // What the air around the lamps adds on the way (std.gfx3d.59).
-        done = saturate(done + halos(f, lamps, in.world, false));
+        // And what it shows of the sun (std.gfx3d.62).
+        done = saturate(done + halos(f, lamps, in.world, false) + shafts(f, map, in.world, in.pos, false));
         if (f.flags.y > 0.5) done = done.bgr;
         return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);
     }
@@ -669,7 +711,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 112
+FRAME_FLOATS := 124
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -1531,6 +1573,8 @@ fn frame_values(
     ])
     # How much the surroundings light surfaces (std.gfx3d.60).
     block.extend([scene.light.bounce.max(0.0), 0.0, 0.0, 0.0])
+    # Shafts of light (std.gfx3d.62).
+    block.extend(gfx3d.shaft_block(scene, lm))
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
