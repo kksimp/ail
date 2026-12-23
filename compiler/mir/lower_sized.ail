@@ -250,6 +250,21 @@ fn Lower.sized_method(mut self, r Val, name str, npos ast.Pos, vs List[Val]) Val
     # type.num.22: the high half of the 128-bit product of two `u64`.
     if name == "mul_hi" and not is_int and sized_kind(r.ty) == "u64"
         return Val(id: op("umulh", [r.id, vs[0].id], Ty.Int), ty: r.ty)
+    # type.num.12, type.num.14: `Ord`'s `min`, `max` and `cmp`, in the type's own order. The signed
+    # order of the registers is that order, but for `u64` once the top bit of both is flipped.
+    if (name == "min" or name == "max" or name == "cmp") and not is_int
+        mut a := r.id
+        mut b := vs[0].id
+        u64 := sized_kind(r.ty) == "u64"
+        if u64
+            a = self.flip_top(a)
+            b = self.flip_top(b)
+        if name == "cmp"
+            if not enums.contains("Ordering")
+                return none
+            return self.ordering(call("rt.int_cmp", [a, b], Ty.Int))
+        picked := self.int_minmax(name, a, b)
+        return Val(id: if u64 then self.flip_top(picked) else picked, ty: r.ty)
     if name.starts_with("wrapping_")
         base := name.slice(9, name.len())
         if base == "add" or base == "sub" or base == "mul"
@@ -265,9 +280,21 @@ fn Lower.sized_method(mut self, r Val, name str, npos ast.Pos, vs List[Val]) Val
             return none
         if k == "u64"
             return self.u64_saturating(base, r, vs[0])
+        mut v := op(base, [r.id, vs[0].id], Ty.Int)
         if base == "mul" and k == "u32"
-            return unsupported(npos, "`.saturating_mul()` on `u32`")
-        v := op(base, [r.id, vs[0].id], Ty.Int)
+            # A product past 2^63 wraps negative (both operands are below 2^32): the limit.
+            high := konst(sized_hi(k), Ty.Int)
+            join := new_block()
+            res := new_value(Ty.Int, "")
+            blocks[join].params.push(res)
+            over := new_block()
+            branch(op("lt", [v, konst(0, Ty.Int)], Ty.Bool), over, [], join, [v])
+            seal(over)
+            cur = over
+            jump(join, [high])
+            seal(join)
+            cur = join
+            v = res
         capped := int_minmax("min", v, konst(sized_hi(k), Ty.Int))
         return Val(id: int_minmax("max", capped, konst(sized_lo(k), Ty.Int)), ty: r.ty)
     none
