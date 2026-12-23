@@ -913,6 +913,26 @@ fn Gate.auto_fix(mut self, scratch str)
     self.auto_fix_slips(work)
     self.auto_fix_habits(work)
     self.auto_fix_dep(scratch)
+    self.auto_fix_names(scratch)
+
+## A variant written inside its own module takes no module name (#3008), and a `make(7)`
+## that names no collection type is not rewritten (#3022).
+fn Gate.auto_fix_names(mut self, scratch str)
+    root := "{scratch}/names"
+    sh_run("rm -rf {root}; mkdir -p {root}/raid")
+    act := "pub enum Act\n    Wait\n    Strike\n\npub fn first() Act\n    xs := [Wait]\n    xs[0]\n"
+    main_src := "use raid\n\nfn main()\n    print(raid.first())\n"
+    fs.write_text("{root}/raid/raid.ail", act) else return
+    fs.write_text("{root}/main.ail", main_src) else return
+    r := ail_run_fixing(["run", "{root}/main.ail"]) else return
+    fixed := slurp("{root}/raid/raid.ail")
+    if r.status != 0 or not r.out.trim().ends_with("Wait") or not fixed.contains("xs := [Act.Wait]")
+        self.red("auto-fix own module", "exit {r.status}\n{r.out}{r.err}{fixed}")
+    make := "fn main()\n    a := make(7)\n    print(a)\n"
+    fs.write_text("{root}/make.ail", make) else return
+    m := ail_run_fixing(["check", "{root}/make.ail"]) else return
+    if m.status == 0 or slurp("{root}/make.ail") != make
+        self.red("auto-fix make", "`make(7)` was rewritten\n{m.err}")
 
 ## fix.auto.2 (#1786): a certain fix of an error in a dependency's file is written to that file, never to the
 ## root's file at the same line and column.
