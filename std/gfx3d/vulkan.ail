@@ -821,11 +821,19 @@ fn make_pipeline(
 ) int ! VulkanError
     clear := kind == Kind.Clear
     depth_only := kind == Kind.Map or kind == Kind.CutMap
+    # A solid item's fragment shader says how much of a cut-out's edge pixel is
+    # inside (std.gfx3d.47).
+    covered := kind == Kind.Solid and lit and not layered
     mut vs_words := if shadows then spirv.shadow_vertex_words(bends: bends) else spirv.vertex_words(bends: bends)
     mut fs_words := if shadows then spirv.shadow_fragment_words() else spirv.fragment_words()
     if lit
         vs_words = spirv.lit_vertex_words(bends: bends)
-        fs_words = spirv.lit_fragment_words(glows: glows, layered: layered, code: paint)
+        fs_words = spirv.lit_fragment_words(
+            glows: glows,
+            layered: layered,
+            code: paint,
+            covered: covered,
+        )
     elif glows
         fs_words = spirv.glow_fragment_words()
     if kind == Kind.CutMap
@@ -904,6 +912,8 @@ fn make_pipeline(
     f32_at(raster, 56, 1.0)
     samples := info(24, 48)
     u32_at(samples, 20, if depth_only then 1 else 4)
+    # alphaToCoverageEnable: the alpha written chooses how many samples are drawn.
+    u32_at(samples, 40, if covered then 1 else 0)
     depth := info(25, 104)
     u32_at(depth, 20, 1)
     u32_at(depth, 24, if clear then 0 else 1)
@@ -917,7 +927,8 @@ fn make_pipeline(
         u32_at(blend_attachment, 4, 12)
         u32_at(blend_attachment, 8, 13)
         u32_at(blend_attachment, 16, 1)
-    u32_at(blend_attachment, 28, 15)
+    # With coverage the alpha written is not the frame's, which stays as cleared.
+    u32_at(blend_attachment, 28, if covered then 7 else 15)
     blend := info(26, 56)
     u32_at(blend, 28, if depth_only then 0 else 1)
     i64_at(blend, 32, blend_attachment)

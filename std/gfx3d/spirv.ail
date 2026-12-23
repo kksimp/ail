@@ -446,8 +446,13 @@ pub fn glow_fragment_words() List[int]
 ## The fragment shader of a frame with lamps: the shadowed one, shadows applied
 ## only when the frame's block says so, plus each point light of the block at
 ## set 1, binding 3 and the highlights of a shiny surface.
-pub fn lit_fragment_words(glows bool = true, layered bool = false, code List[int] = []) List[int]
-    mesh_fragment(true, true, glows: glows, layered: layered, code: code)
+pub fn lit_fragment_words(
+    glows bool = true,
+    layered bool = false,
+    code List[int] = [],
+    covered bool = false,
+) List[int]
+    mesh_fragment(true, true, glows: glows, layered: layered, code: code, covered: covered)
 
 fn mesh_fragment(
     shadows bool,
@@ -455,6 +460,7 @@ fn mesh_fragment(
     glows bool = false,
     layered bool = false,
     code List[int] = [],
+    covered bool = false,
 ) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
@@ -752,13 +758,46 @@ fn mesh_fragment(
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])
-    out := emit(mut m, 80, b.v4, [r, g, bl, b.one])
+    mut out := emit(mut m, 80, b.v4, [r, g, bl, b.one])
     if lit and not layered
         # After every sample, so that a discarded pixel takes no part in
         # derivatives. OpSelectionMerge 247, OpKill 252; OpFOrdLessThan 184.
         alpha := emit(mut m, 81, b.float_t, [texel, 3])
         cutoff := emit(mut m, 81, b.float_t, [mat, 3])
-        hole := emit(mut m, 184, d.bool_t, [alpha, cutoff])
+        mut hole := emit(mut m, 184, d.bool_t, [alpha, cutoff])
+        if covered
+            # A cut-out's edge (std.gfx3d.47): the alpha written says how much
+            # of the pixel is inside, 0.5 where the texture's alpha crosses the
+            # cutoff and all or none one pixel to either side, and the pipeline
+            # turns it into samples. OpFwidth 209, OpFOrdGreaterThan 186,
+            # OpFOrdLessThanEqual 188.
+            wide := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 209, b.float_t, [alpha]),
+                lamps.tiny,
+            ])
+            inside := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 136, b.float_t, [
+                        emit(mut m, 131, b.float_t, [alpha, cutoff]),
+                        wide,
+                    ]),
+                    lamps.half,
+                ]),
+                b.zero,
+                b.one,
+            ])
+            cut := emit(mut m, 186, d.bool_t, [cutoff, b.zero])
+            hole = emit(mut m, 167, d.bool_t, [cut, emit(mut m, 188, d.bool_t, [inside, b.zero])])
+            out = emit(mut m, 80, b.v4, [r, g, bl, emit(
+                mut m,
+                169,
+                b.float_t,
+                [cut, inside, b.one],
+            )])
         gone := m.id()
         kept := m.id()
         m.op(247, [kept, 0])
