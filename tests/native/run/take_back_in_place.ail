@@ -1,6 +1,8 @@
 ## A value taken out of a field, changed and stored back is changed in place when nothing can tell
 ## (lower_back.ail, own.val.1): the `p` cases. The `q` cases, an early return and a second holder of an
 ## optional must see the old value.
+use std.mem
+
 struct Item
     a float
     e int
@@ -377,6 +379,115 @@ fn holders()
         print("no")
     show_opt("none", h.vk)
 
+# A `mut` parameter of a function that also takes a pointer, a `ref` or a function (`back_param_root`).
+struct Gear
+    items List[int]
+    n int
+
+fn Gear.bump(mut self, k int)
+    self.n += k
+    self.items.push(k)
+
+fn Gear.look(mut self, cell ref Rig) int
+    self.n += 1
+    cell.inner.n
+
+fn Gear.ask(mut self, f fn() int) int
+    self.n += 1
+    f()
+
+fn Gear.through(mut self, w Watch) int
+    self.n += 1
+    see := w.see
+    see()
+
+fn Gear.fill(mut self, dst *int, tag Tag) int
+    self.n += tag.id
+    self.n
+
+struct Watch
+    see fn() int
+
+struct Tag
+    id int
+    name str
+
+struct Rig
+    inner Gear
+    opt Gear?
+    k int
+
+# The value may be in a cell that something named in between leads to: these keep the copy.
+fn Rig.r1(mut self, cell ref Rig) int
+    mut other := self.inner
+    other.bump(3)
+    seen := cell.inner.n
+    self.inner = other
+    seen
+
+fn Rig.r2(mut self, cell ref Rig) int
+    mut other := self.inner
+    seen := other.look(cell)
+    self.inner = other
+    seen
+
+fn Rig.r3(mut self, f fn() int) int
+    mut other := self.inner
+    other.bump(3)
+    seen := f()
+    self.inner = other
+    seen
+
+fn Rig.r4(mut self, f fn() int) int
+    mut other := self.inner
+    seen := other.ask(f)
+    self.inner = other
+    seen
+
+fn Rig.r5(mut self, w Watch) int
+    mut seen := 0
+    if found := self.opt
+        mut other := found
+        seen = other.through(w)
+        self.opt = other
+    seen
+
+# Nothing named in between leads back, whatever the other parameters hold: in place.
+fn Rig.s1(mut self, dst *int, w Watch, tag Tag) int
+    mut other := self.inner
+    got := other.fill(dst, tag)
+    self.k = got + tag.name.len()
+    self.inner = other
+    got
+
+fn Rig.s2(mut self, cell ref Rig, f fn() int, tag Tag) int
+    mut got := 0
+    if found := self.opt
+        mut other := found
+        other.bump(tag.id)
+        got = other.n
+        self.opt = other
+    got + f() + cell.k
+
+fn rig() Rig
+    Rig(inner: Gear(items: [1], n: 10), opt: Gear(items: [2], n: 20), k: 0)
+
+fn cells()
+    c := ref rig()
+    d := ref rig()
+    print("r1 {c.r1(d)} {c.inner.n} {d.inner.n}")
+    print("r2 {c.r2(d)} {c.inner.n} {d.inner.n}")
+    print("r3 {c.r3(|| d.inner.n)} {c.inner.n}")
+    print("r4 {c.r4(|| d.inner.n)} {c.inner.n}")
+    w := Watch(see: || (d.opt else Gear(items: [], n: -1)).n)
+    print("r5 {c.r5(w)} {(c.opt else Gear(items: [], n: -1)).n}")
+    unsafe
+        p := mem.alloc(8, 8)
+        print("s1 {c.s1(p, w, Tag(id: 4, name: "ab"))} {c.inner.n} {c.k}")
+        mem.free(p)
+    print("s2 {c.s2(d, || d.inner.n, Tag(id: 5, name: "x"))} {(c.opt else Gear(items: [], n: -1)).n}")
+    print("{c.inner.items} {(c.opt else Gear(items: [], n: -1)).items}")
+
 fn main()
     mut o := mko()
     for i in 0..3
@@ -415,3 +526,4 @@ fn main()
     print("local {local()}")
     failing()
     holders()
+    cells()

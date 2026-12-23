@@ -10,8 +10,9 @@
 ## stores what is already there, when a program can't tell:
 ##
 ## - the place is a field path with no element step, from a root that holds its own object, or a `mut`
-##   parameter of a function whose parameters hold no shared object (`facts.locals`, `facts.mut_roots`), and
-##   no step goes through a `ref` (`path_ty`): a call can't reach it unless it is given it;
+##   parameter of a function whose parameters hold no shared object (`facts.locals`, `facts.mut_roots`) or
+##   none that leads back to it (`back_param_root`), and no step goes through a `ref` (`path_ty`): a call
+##   can't reach it unless it is given it;
 ## - every statement between the two is a plain one that can't leave (no `return`, `break`, `continue`,
 ##   `?`, `else` that leaves, `defer` or closure: a statement that left would leave the place unchanged), and
 ##   reads the root only through fields apart from the place (`parted`) and no earlier local that reads
@@ -40,7 +41,7 @@ fn Lower.note_back(mut self, body List[ast.Stmt], at int)
             t := self.back_place(value, steps) else return
             if t.opt_inner() != none or self.is_uniq(t) or not (t.is_coll() or needs_copy(t))
                 return
-            if self.back_window(body, at, binder, steps, t.elem() != none)
+            if self.back_window(body, at, binder, steps, t)
                 p := expr_pos(value)
                 facts.backs.add("{fname}|{p.line}:{p.col}")
         Eval(e) => match e
@@ -60,9 +61,115 @@ fn Lower.back_place(self, value ast.Expr, steps List[str]) Ty?
         return none
     key := lookup(steps[0]) else return none
     rkey := "{fname}|{key}"
-    if not (facts.locals.contains(rkey) or facts.mut_roots.contains(rkey))
+    if not (facts.locals.contains(rkey) or facts.mut_roots.contains(rkey) or self.back_param_root(key))
         return none
     self.path_ty(value)
+
+## Whether the local `key` is a parameter that is a struct. `facts.mut_roots` has no function with a `ref`,
+## a pointer or a closure among its parameters; such a parameter may be the content of a `ref` cell
+## (own.ref.4) that something the function holds leads back to. It is a root all the same when nothing the
+## statements in between name could: every outer local they read, and the value taken, is of a type that
+## is `back_blind` to the parameter's struct ("?" in `known`). What those statements call then gets no way
+## back either.
+fn Lower.back_param_root(self, key str) bool
+    sig := sigs.get(fname) else return false
+    num := (key.split("#").last() else "").to_int() else return false
+    if num > sig.params.len()
+        return false
+    self.back_root_name(key) != ""
+
+## The root's struct when the statements must name nothing that leads back to it (`back_param_root`), as
+## "?NAME" in `known`; else "".
+fn back_careful(known Set[str]) str
+    for n in known.sorted()
+        if n.starts_with("?")
+            return n.slice(1, n.len())
+    ""
+
+## The struct a root is, "" for another type.
+fn Lower.back_root_name(self, key str) str
+    t := var_ty.get(key) else return ""
+    match t
+        Struct(n) => n
+        _ => ""
+
+## Whether nothing inside a value of type `t` leads to a shared object that may hold a struct `root`. A
+## pointer holds no collected object (unsafe.ptr.5), and a `ref` whose content can't hold a `root` is not
+## the cell the root may be in. A closure, a box or a synchronised object may hold anything.
+fn Lower.back_blind(self, t Ty, root str, on List[str]) bool
+    match t
+        Int | Float | Bool | Str | Bytes | Byte | Char | F32 | Unit | Vec2 | Vec4 | Sized(_) | Ptr(_) | Tensor(_) => true
+        List(e) => self.back_blind(e, root, on)
+        Set(e) => self.back_blind(e, root, on)
+        Opt(e) => self.back_blind(e, root, on)
+        Map(a, b) => self.back_blind(a, root, on) and self.back_blind(b, root, on)
+        Tuple(es) =>
+            for e in es
+                if not self.back_blind(e, root, on)
+                    return false
+            true
+        Ref(inner) => not self.back_holds(inner, root, []) and self.back_blind(inner, root, on)
+        Struct(n) =>
+            if on.contains(n)
+                return true
+            slots := structs.get(n) else return false
+            mut deeper := on
+            deeper.push(n)
+            for sl in slots
+                if not self.back_blind(sl.ty, root, deeper)
+                    return false
+            true
+        Enum(n) =>
+            if on.contains(n)
+                return true
+            cases := enums.get(n) else return false
+            mut deeper := on
+            deeper.push(n)
+            for c in cases
+                for sl in c.fields
+                    if not self.back_blind(sl.ty, root, deeper)
+                        return false
+            true
+        _ => false
+
+## Whether a value of type `t` may hold a struct `root`, in itself or through anything it holds.
+fn Lower.back_holds(self, t Ty, root str, on List[str]) bool
+    match t
+        Int | Float | Bool | Str | Bytes | Byte | Char | F32 | Unit | Vec2 | Vec4 | Sized(_) | Ptr(_) | Tensor(_) => false
+        List(e) => self.back_holds(e, root, on)
+        Set(e) => self.back_holds(e, root, on)
+        Opt(e) => self.back_holds(e, root, on)
+        Ref(e) => self.back_holds(e, root, on)
+        Map(a, b) => self.back_holds(a, root, on) or self.back_holds(b, root, on)
+        Tuple(es) =>
+            for e in es
+                if self.back_holds(e, root, on)
+                    return true
+            false
+        Struct(n) =>
+            if n == root
+                return true
+            if on.contains(n)
+                return false
+            slots := structs.get(n) else return true
+            mut deeper := on
+            deeper.push(n)
+            for sl in slots
+                if self.back_holds(sl.ty, root, deeper)
+                    return true
+            false
+        Enum(n) =>
+            if on.contains(n)
+                return false
+            cases := enums.get(n) else return true
+            mut deeper := on
+            deeper.push(n)
+            for c in cases
+                for sl in c.fields
+                    if self.back_holds(sl.ty, root, deeper)
+                        return true
+            false
+        _ => true
 
 ## The optional form: `if found := place`, whose block starts with `mut other := found` and stores `other`
 ## back. Copies of an optional share its content (lower_optcopy.ail), so the field must be one whose content
@@ -90,23 +197,23 @@ fn Lower.note_back_opt(mut self, found str, place ast.Expr, body List[ast.Stmt])
                 ast.stmt_names(body[k], mut names)
             if names.contains(found)
                 return
-            if self.back_window(body, 0, binder, steps, inner.elem() != none)
+            if self.back_window(body, 0, binder, steps, inner)
                 p := expr_pos(value)
                 facts.backs.add("{fname}|{p.line}:{p.col}")
         _ => return
 
 ## Whether the statements after `at`, which binds `binder` to the place with the steps `steps`, change it
 ## and store it back with nothing able to tell (see the top of the file). Notes the store-back.
-fn Lower.back_window(
-    mut self,
-    body List[ast.Stmt],
-    at int,
-    binder str,
-    steps List[str],
-    is_list bool,
-) bool
+fn Lower.back_window(mut self, body List[ast.Stmt], at int, binder str, steps List[str], t Ty) bool
+    is_list := t.elem() != none
     mut known := Set[str]()
     known.add(binder)
+    key := lookup(steps[0]) else return false
+    rkey := "{fname}|{key}"
+    if not (facts.locals.contains(rkey) or facts.mut_roots.contains(rkey))
+        if not self.back_blind(t, self.back_root_name(key), [])
+            return false
+        known.add("?{self.back_root_name(key)}")
     mut back := -1
     for k in at + 1..body.len()
         if back_store(body[k], binder, steps)
@@ -207,9 +314,21 @@ fn Lower.back_calm_stmt(mut self, s ast.Stmt, steps List[str], mut known Set[str
 ## Whether `n` is a local that can't be reading the place in place: one a statement in between declares,
 ## or an earlier one that holds its own object (`borrowed` has those that read somebody else's).
 fn Lower.back_local(self, n str, known Set[str]) bool
+    self.back_local_at(n, known, none)
+
+## `back_local` for the root `n` of the place `place`: what is read is of the place's type.
+fn Lower.back_local_at(self, n str, known Set[str], place ast.Expr?) bool
     if known.contains(n)
         return true
     key := lookup(n) else return false
+    careful := back_careful(known)
+    if careful != ""
+        mut t := var_ty.get(key) else return false
+        if e := place
+            if pt := self.path_ty(e)
+                t = pt
+        if not self.back_blind(t, careful, [])
+            return false
     if not borrowed.contains(key)
         return true
     # A parameter holds its caller's object, which is not the place (own.excl.1). Parameters are the
@@ -271,7 +390,12 @@ fn Lower.back_calm(mut self, e ast.Expr, steps List[str], known Set[str]) bool
             if at[0] == steps[0]
                 if not self.parted(steps, e)
                     return false
-            elif not self.back_local(at[0], known)
+                careful := back_careful(known)
+                if careful != ""
+                    t := self.path_ty(e) else return false
+                    if not self.back_blind(t, careful, [])
+                        return false
+            elif not self.back_local_at(at[0], known, e)
                 return false
             mut ixs := List[ast.Expr]()
             parted_indexes(e, mut ixs)
@@ -287,6 +411,9 @@ fn Lower.back_calm(mut self, e ast.Expr, steps List[str], known Set[str]) bool
             match callee
                 Name(n, _) =>
                     if n == steps[0] or self.names_method(n)
+                        return false
+                    # A local that holds a function may hold anything.
+                    if back_careful(known) != "" and (known.contains(n) or lookup(n) != none)
                         return false
                 _ => return false
             for a in args
