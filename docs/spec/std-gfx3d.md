@@ -326,6 +326,21 @@ frees it: instances that still name it are drawn as if they named none, for any
 of `texture`, `normals` and `roughness`. A handle is not given out again, and a
 removed one cannot be updated. *(ADR 1692)*
 
+**std.gfx3d.51** — `renderer.add_prepared(tex)` keeps a `gfx3d.Texture` and
+returns its handle, and `renderer.update_prepared(handle, tex)` replaces one, as
+`add_texture`, `add_layers`, `add_weights` and `update_texture` do for pictures,
+but without making the smaller sizes: `gfx3d.texture(img)`, `gfx3d.layered(images)`
+and `gfx3d.weight_texture(img)` make them, in a task if the program likes, so
+that the frame that first shows the texture only copies it to the GPU. The
+anisotropy is that of `tex`. Either fails with what `tex.fault()` says when the
+texture is not well formed: a first picture of 1 to `TEXTURE_SIZE` pixels a
+side, each size after it half as wide and tall (never below one pixel) with
+four bytes a pixel, and for layers three more such lists. Layers replace only
+layers, and a removed handle cannot be updated. Rejected: an `add_texture`
+that makes the sizes in a task of its own (a renderer that starts tasks hides
+when a frame is whole), and a flag on `add_texture` saying the picture has its
+sizes (an `image.Image` holds one size). *(ADR 1692)*
+
 **std.gfx3d.31** — `renderer.add_texture(img, anisotropy: n)` reads a surface
 seen at a low angle from up to `n` places along the way it is stretched, so it
 stays sharp into the distance. `n` is 1 (the default: off) to 16; the GPU rounds

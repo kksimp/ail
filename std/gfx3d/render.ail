@@ -137,6 +137,28 @@ pub fn Renderer.update_texture(mut self, handle int, img image.Image) ! RenderEr
         return RenderError(why: "std.gfx3d.34: texture {handle} holds layers, which cannot be replaced")
     self.put_texture(handle, gfx3d.texture(img, anisotropy: self.textures[handle].anisotropy))?
 
+## Keeps a texture made by `gfx3d.texture`, `gfx3d.layered` or
+## `gfx3d.weight_texture` and returns its handle, as `add_texture`, `add_layers`
+## and `add_weights` do, without making the smaller sizes again: a task can make
+## them beside the frames (std.gfx3d.51).
+pub fn Renderer.add_prepared(mut self, tex gfx3d.Texture) int ! RenderError
+    if why := tex.fault()
+        return RenderError(why: "std.gfx3d.51: {why}")
+    self.textures.push(tex)
+    self.textures.len() - 1
+
+## Replaces the texture `handle` by `tex`, on the GPU too, with the anisotropy
+## of `tex`; layers replace only layers (std.gfx3d.51).
+pub fn Renderer.update_prepared(mut self, handle int, tex gfx3d.Texture) ! RenderError
+    requires handle >= 0 and handle < self.textures.len()
+    if self.gone.contains(handle)
+        return RenderError(why: "std.gfx3d.30: texture {handle} was removed")
+    if why := tex.fault()
+        return RenderError(why: "std.gfx3d.51: {why}")
+    if (self.textures[handle].more.len() > 0) != (tex.more.len() > 0)
+        return RenderError(why: "std.gfx3d.51: layers replace only layers, and a single picture only a single picture")
+    self.put_texture(handle, tex)?
+
 ## Frees the texture `handle`; instances that still name it are drawn without it
 ## (std.gfx3d.30).
 pub fn Renderer.remove_texture(mut self, handle int) ! RenderError
