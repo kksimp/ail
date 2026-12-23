@@ -569,7 +569,9 @@ fn main() !
 as one step: `text` goes to a new file in the same directory (`path` + `.tmp-` + 12 hex
 digits), which is then renamed over `path` (std.fs.11). A reader, or a run after a crash,
 finds the old contents or the new ones and never a part. A failure removes the new file,
-leaves `path` as it was and names `path`. It makes no missing directory (`make_dir`,
+leaves `path` as it was and names `path`. Where the system has modes, the new file has the
+permission bits (the low nine) of the one it replaces from the moment it exists, so replacing a
+file only its owner may read keeps it so. It makes no missing directory (`make_dir`,
 std.fs.7) and does not flush to the disk (`sync`, std.fs.38). It needs `fs` or `fs.write`.
 *([ADR 1634](../decisions/1634-fs-write-atomic.md))*
 
