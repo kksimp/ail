@@ -1,0 +1,104 @@
+## Hidden copies in `ail perf --explain` (tool.perf.7): each place where the
+## function asked about copies a list, a table, a set, or a struct with what it
+## holds, said once with the type, what the copy is for, and whether it is
+## made on every pass of a loop. A copy is where two values must stay
+## independent (own.val.1); nothing in the source marks it, so a copy of a
+## long list inside a loop is only seen here or in a profile.
+##
+## Read from the function as the loop passes got it: a copy is a call of
+## `rt.list_copy`, `rt.list_copy_deep`, `rt.flat_copy`, `rt.flat_copy_refs`,
+## `rt.map_copy` or of a generated `copy.T`.
+
+## Whether a call of `name` makes a copy of its first argument.
+fn rk_copy_call(name str) bool
+    name == "rt.list_copy"
+        or name == "rt.list_copy_deep"
+        or name == "rt.flat_copy"
+        or name == "rt.flat_copy_refs"
+        or name == "rt.map_copy"
+        or name.starts_with("copy.")
+
+## The type a copy call makes, for the report.
+fn rk_copy_type(f Func, i Inst) str
+    if i.name.starts_with("copy.")
+        return i.name.slice(5, i.name.len())
+    if i.dst >= 0
+        return f.vals[i.dst].name()
+    "value"
+
+## What the copy `v` is for: the name it is bound to, else its first use.
+fn rk_copy_use(f Func, v int) str
+    rk_copy_use_in(f, v, 0)
+
+fn rk_copy_use_in(f Func, v int, depth int) str
+    if f.names[v] != ""
+        return "bound to `{f.names[v]}`"
+    for blk in f.blocks
+        for i in blk.insts
+            for j in 0..i.argc()
+                if i.arg(j) != v
+                    continue
+                if i.op == "store" and j == 1
+                    return "stored in a field or an element"
+                if i.op == "call" and i.name.starts_with("rt.")
+                    if i.name.contains("push")
+                        return "pushed onto a list"
+                    if i.name.starts_with("rt.map_")
+                        return "stored in a table"
+                    continue
+                if i.op == "call" and not rk_copy_call(i.name)
+                    return "passed to `{i.name}`"
+                if i.op == "load" and j == 0
+                    return "written field by field into a list or a struct"
+                # The same value under another type.
+                if i.op == "copy" and i.dst >= 0 and depth < 4
+                    return rk_copy_use_in(f, i.dst, depth + 1)
+        if blk.term.kind == "return" and blk.term.value == v
+            return "returned"
+    "kept for a later use"
+
+## Where the copy `c` of block `b` is, as a prefix: its own line when it has
+## a site, else the line of the nearest operation of `fname` before it in the
+## block that has one (`near line N`), else nothing.
+fn rk_copy_at(f Func, b int, c Inst, sites List[Site], fname str) str
+    if c.site >= 0 and sites[c.site].line > 0
+        return "line {sites[c.site].line}: "
+    mut near := 0
+    for i in f.blocks[b].insts
+        if i.dst == c.dst and i.op == c.op and i.name == c.name
+            break
+        if i.site >= 0 and sites[i.site].func == fname and sites[i.site].line > 0
+            near = sites[i.site].line
+    if near > 0 then "near line {near}: " else ""
+
+## The innermost loop of `loops` that holds block `b`, else -1.
+fn rk_loop_of(loops List[LoopInfo], b int) int
+    mut best := -1
+    for k in 0..loops.len()
+        if loops[k].member[b] and (best < 0 or loops[k].blocks.len() < loops[best].blocks.len())
+            best = k
+    best
+
+## The copy lines of `f`: kind `copy` at the place of the loop that makes the
+## copy on every pass, kind `func` for one made once a call.
+fn rk_copies(fname str, f Func, loops List[LoopInfo], sites List[Site], files List[str]) List[str]
+    mut out := List[str]()
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            if i.op != "call" or i.dst < 0 or not rk_copy_call(i.name)
+                continue
+            at := rk_copy_at(f, b, i, sites, fname)
+            what := "`{rk_copy_type(f, i)}` is copied"
+            usage := rk_copy_use(f, i.dst)
+            k := rk_loop_of(loops, b)
+            mut line := ""
+            if k < 0
+                msg := "copies: {at}{what} once a call, {usage} (own.val.1)"
+                line = rk_line_of(files, RkPlace(rk_file: 0, rk_line: 0), "func", msg)
+            else
+                place := rk_place(f, loops[k], sites, fname) else rk_unplaced(sites, fname, loops[k].header)
+                msg := "{at}{what} on every pass, {usage} (own.val.1)"
+                line = rk_line_of(files, place, "copy", msg)
+            if not out.contains(line)
+                out.push(line)
+    out
