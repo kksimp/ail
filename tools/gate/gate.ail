@@ -933,6 +933,14 @@ fn Gate.auto_fix_names(mut self, scratch str)
     m := ail_run_fixing(["check", "{root}/make.ail"]) else return
     if m.status == 0 or slurp("{root}/make.ail") != make
         self.red("auto-fix make", "`make(7)` was rewritten\n{m.err}")
+    # `std.ui` has a `Cursor.Block`; a file that doesn't import it means something else.
+    block := "fn main()\n    b := Block(x: 1)\n    c := Block\n    print(c)\n"
+    fs.write_text("{root}/block.ail", block) else return
+    b := ail_run_fixing(["check", "{root}/block.ail"]) else return
+    if b.status == 0
+        or slurp("{root}/block.ail") != block
+        or not b.err.contains("unknown name `Block`")
+        self.red("auto-fix unknown name", "`Block` was taken for a variant of an enum\n{b.err}")
 
 ## fix.auto.2 (#1786): a certain fix of an error in a dependency's file is written to that file, never to the
 ## root's file at the same line and column.
