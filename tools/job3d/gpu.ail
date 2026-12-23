@@ -624,6 +624,72 @@ fn lamplit(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
         for x, y in [(60, 170), (200, 170), (130, 100)]
             print("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()}")
 
+## Boxes and a thin card on a floor under four lamps, of which the nearest
+## one, two and four cast shadows (std.gfx3d.58), alone and with the sun's
+## shadows in steps.
+fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(14.0, 0.2, 14.0))
+    _ := cpu.add_mesh(gfx3d.box(14.0, 0.2, 14.0))
+    cube := gpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    _ := cpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xa0a0a0),
+        gfx3d.Instance(mesh: cube, at: gfx3d.v3(1.2, 0.5, 0.0), color: 0xc06040),
+        gfx3d.Instance(mesh: cube, at: gfx3d.v3(-1.5, 0.5, 1.0), color: 0x4060c0, turn: 0.6),
+        gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(0.0, 0.4, -2.0),
+            color: 0x40c060,
+            scale: gfx3d.v3(0.3, 0.8, 0.3),
+        ),
+        gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(0.0, 3.0, -4.0),
+            color: 0x909090,
+            scale: gfx3d.v3(8.0, 6.0, 0.2),
+        ),
+    ]
+    points := [
+        gfx3d.PointLight(at: gfx3d.v3(3.0, 1.2, -2.5), color: 0xff8040, reach: 7.0),
+        gfx3d.PointLight(at: gfx3d.v3(0.0, 1.6, 0.3), color: 0xffd0a0, strength: 1.6, reach: 9.0),
+        gfx3d.PointLight(at: gfx3d.v3(-3.0, 2.5, 2.0), color: 0xa0c0ff, reach: 8.0),
+        gfx3d.PointLight(at: gfx3d.v3(-2.0, 0.8, -2.0), color: 0x60ff80, reach: 6.0),
+    ]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 5.0, 7.0), origin, 55.0, 1.0)
+    mut plain := [0, 0]
+    for count, steps in [(0, 1), (1, 1), (2, 1), (4, 1), (2, 3)]
+        light := gfx3d.Light(
+            dir: gfx3d.v3(-0.3, -1.0, -0.2).unit(),
+            ambient: 0.1,
+            diffuse: 0.2,
+            shadows: true,
+            points: points,
+            lamp_shadows: count,
+            shadow_reach: if steps > 1 then 20.0 else 0.0,
+            shadow_steps: steps,
+        )
+        scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0x102030)
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+        print("lamp shadows ({count} cast, {steps} sun steps): {off} of 65536 pixels differ {off < 1500}")
+        # Behind the blue box from the lamp nearest the camera, then behind the
+        # red one from the next.
+        places := [(104, 152), (200, 120)]
+        for k in 0..count.min(2)
+            x, y := places[k]
+            if steps == 1 and plain[k] == 0
+                continue
+            darker := ((a.pixel(x, y) >> 24) & 255) < ((plain[k] >> 24) & 255) - 20
+            print("  behind box {k}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()}, darker than with none {darker}")
+        if count == 0
+            plain = [a.pixel(104, 152), a.pixel(200, 120)]
+
 ## A floor and a turned box with a normal map of round bumps and a roughness map
 ## of stripes, under a lamp and a slanted sun (std.gfx3d.23, .24).
 fn mapped(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -1489,6 +1555,7 @@ fn main() ! render.RenderError
     textured(mut gpu, mut cpu)?
     moved(mut gpu, mut cpu)?
     lamplit(mut gpu, mut cpu)?
+    lamp_shadowed(mut gpu, mut cpu)?
     low_floor(mut gpu, mut cpu)?
     mapped(mut gpu, mut cpu)?
     cut(mut gpu, mut cpu)?

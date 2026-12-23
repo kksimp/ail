@@ -283,6 +283,8 @@ fn Renderer.changes(self, scene gfx3d.Scene) bool
     if t := scene.environment
         if not self.surrounds(t) or scene.sky
             return true
+    if scene.lamp_shadows() > 0
+        return true
     scene.items.any(|i| i.layers != none or i.shader != none)
 
 ## Whether `handle` is one of `add_environment` that is still there.
@@ -298,6 +300,9 @@ fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
     mut shown := scene
     self.detail(mut shown)
     self.clean(mut shown)
+    if shown.lamp_shadows() > 0
+        # The lamps that cast shadows come first (std.gfx3d.58).
+        shown.light.points = shown.lamps_in_order()
     # A GPU draws the sky as one item more; the CPU paints it (std.gfx3d.56).
     if shown.sky and self.backend() != "software"
         if square := self.sky_square
