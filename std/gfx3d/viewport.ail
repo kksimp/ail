@@ -69,6 +69,14 @@ pub struct Viewport
     ## `Shade` of no size.
     answered bool = false
     stamp int = 0
+    ## On macOS with `AIL_3D_FRAMES=ahead`, a frame is shown one answer of the
+    ## host later, so that the GPU draws it while the program is free
+    ## (std.gfx3d.64): the surface of the frame under way and its command
+    ## buffer, and the surface the host shows.
+    ahead bool = false
+    flying str = ""
+    flight int = 0
+    on_screen str = ""
     ## How many frames went to the window from the GPU, and how many were copied.
     pub shared_frames int
     pub copied_frames int
@@ -105,6 +113,7 @@ pub fn new(id str, w int, h int) Viewport
         shared_frames: 0,
         copied_frames: 0,
         failed: "",
+        ahead: (env.get("AIL_3D_FRAMES") else "") == "ahead",
     )
 
 ## Makes the view `w` by `h` points from the next `show`, which lets go of the
@@ -168,6 +177,11 @@ fn Viewport.sized_line(self, line str, enlarged float = 1.0) str
 ## Lets go of everything on screen and behind it, and tells the host to take away
 ## what it shows under the canvas.
 fn Viewport.release(mut self, mut renderer render.Renderer)
+    # A frame under way finishes before its surface goes.
+    metal.landed(self.flight)
+    self.flight = 0
+    self.flying = ""
+    self.on_screen = ""
     mut ids := List[str]()
     for t in self.targets
         ids.push("{t.id}")
@@ -267,6 +281,13 @@ pub fn Viewport.tick(mut self, ev app.Event) float?
             host.drop_file(s)
             self.unlinked = true
     self.waiting = false
+    if self.flying != ""
+        # The frame given to the GPU at the last `show` (std.gfx3d.64): it has
+        # had the host's answer's time to be drawn, and is shown now.
+        metal.landed(self.flight)
+        self.flight = 0
+        self.name_surface(self.flying)
+        self.flying = ""
     if ev.dx > 0.1 then 0.1 else ev.dx
 
 ## Whether frames go from the GPU to the window with no copy. `AIL_3D_PRESENT=copy`
@@ -291,6 +312,10 @@ fn offer(renderer render.Renderer, name str, t metal.Shared) str
 fn Viewport.copy_from_now(mut self, why str)
     self.failed = why
     io.eprint("std.gfx3d.9: copying each frame from now on: {why}")
+    metal.landed(self.flight)
+    self.flight = 0
+    self.flying = ""
+    self.on_screen = ""
     self.targets = []
     self.copies = true
 
@@ -397,14 +422,29 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
                     return
             self.offered = true
         target := self.targets[self.next]
-        renderer.render_shared(scene, dw, dh, target) else err
+        # Once a surface is on screen, a frame can be under way while the
+        # program goes on (std.gfx3d.64): the host's next answer shows it.
+        early := self.ahead and self.on_screen != "" and self.targets.len() >= 3
+        # A frame still under way from a `show` with no answer since is not
+        # shown; the renderer waits for it before it draws.
+        metal.landed(self.flight)
+        self.flight = 0
+        self.flying = ""
+        renderer.render_shared(scene, dw, dh, target, ahead: early) else err
             self.failed = err.why
             return
-        self.out.push("\{\"v\":1,\"t\":\"gpu\",\"id\":{Json.Str(self.id).to_text()},\"surface\":{target.id}}")
-        self.shown = "{target.id}"
         self.shared_frames += 1
         self.next = (self.next + 1) % self.targets.len()
-        self.waiting = true
+        if early
+            self.flight = renderer.under_way()
+            metal.keep_flight(self.flight)
+            self.flying = "{target.id}"
+            # With no answer on its way, the surface on screen is named again
+            # for one.
+            if not self.waiting
+                self.name_surface(self.on_screen)
+            return
+        self.name_surface("{target.id}")
         return
     if self.surface == none
         made := host.make_surface(dw, dh) else err
@@ -424,6 +464,13 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
     self.waiting = true
     s.back = 1 - s.back
     self.surface = s
+
+## Tells the host to show the shared surface `surface`, and waits for its answer.
+fn Viewport.name_surface(mut self, surface str)
+    self.out.push("\{\"v\":1,\"t\":\"gpu\",\"id\":{Json.Str(self.id).to_text()},\"surface\":{surface}}")
+    self.shown = surface
+    self.on_screen = surface
+    self.waiting = true
 
 ## The protocol lines to send (`std.app.21`).
 pub fn Viewport.lines(mut self) List[str]

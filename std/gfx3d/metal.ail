@@ -870,6 +870,12 @@ pub struct Metal
     scaler_sizes List[int] = []
     small int = 0
     large int = 0
+    ## A frame given to the GPU and not waited for yet (std.gfx3d.64): its
+    ## command buffer, kept, or 0; the shadow map's, when it had one of its
+    ## own; and what is known of its cost so far.
+    flight int = 0
+    flight_first int = 0
+    flight_cost gfx3d.Timings? = none
 
 fn address(p *u8) int
     unsafe
@@ -1584,6 +1590,7 @@ fn Metal.load(mut self, meshes List[gfx3d.Mesh])
 ## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
 ## not yet uploaded is left for the next frame.
 pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
+    self.land()
     if handle < 0 or handle >= self.loaded.len()
         return
     old := self.loaded[handle]
@@ -1753,6 +1760,7 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
 ## Frees the uploaded texture of `handle` and uploads `tex` in its place; one not
 ## yet uploaded is left for the next frame.
 pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
+    self.land()
     at := handle + 1
     if at <= 0 or at >= self.textures.len()
         return
@@ -2408,6 +2416,7 @@ pub fn Metal.draw_shared(
     w int,
     h int,
     target Shared,
+    ahead bool = false,
 ) ! MetalError
     requires w > 0 and h > 0
     tw := msg0(target.texture, "width")
@@ -2431,6 +2440,7 @@ pub fn Metal.draw_shared(
             target.texture,
             mem.null(),
             enlarge: enlarge,
+            ahead: ahead,
         ) else err
             objc_autoreleasePoolPop(frame_pool)
             return err
@@ -2448,8 +2458,11 @@ fn Metal.run(
     target int,
     dst *u8,
     enlarge bool = false,
+    ahead bool = false,
 ) ! MetalError
     swap := target == 0
+    # At most one frame is under way: this one writes what that one reads.
+    self.settle()?
     start := time.mono_ns()
     self.resize(w, h)?
     self.load(meshes)
@@ -2682,10 +2695,26 @@ fn Metal.run(
             msg0(blit, "endEncoding")
     prepared := time.mono_ns()
     msg0(command, "commit")
-    msg0(command, "waitUntilCompleted")
-    status := msg0(command, "status")
+    # Kept past the frame's autorelease pool, until `settle`.
+    self.flight = msg0(command, "retain")
+    self.flight_first = if shadows then msg0(first_command, "retain") else 0
+    self.flight_cost = gfx3d.Timings(
+        gpu_ms: 0.0,
+        shadows_ms: 0.0,
+        opaque_ms: none,
+        see_through_ms: none,
+        copy_ms: 0.0,
+        cpu_ms: (prepared - start).to_float() / 1000000.0,
+        draws: draws,
+        triangles: indices / 3,
+    )
+    if ahead and target != 0
+        # The frame is under way (std.gfx3d.64): whoever shows the surface
+        # waits for `under_way()` first.
+        return
+    self.settle()?
     copying := time.mono_ns()
-    if status == 4 and target == 0
+    if target == 0
         # An MTLRegion (origin x, y, z, size w, h, d) is passed by reference.
         unsafe
             region := mem.alloc(6, 0)
@@ -2704,21 +2733,56 @@ fn Metal.run(
                 0,
             )
             mem.free(region)
+        if found := self.timings
+            mut timed := found
+            timed.copy_ms = (time.mono_ns() - copying).to_float() / 1000000.0
+            self.timings = timed
+
+## Waits for the frame under way, if there is one, and takes its times
+## (std.gfx3d.29). An error when the GPU did not complete it.
+fn Metal.settle(mut self) ! MetalError
+    command := self.flight
+    if command == 0
+        return
+    first := self.flight_first
+    self.flight = 0
+    self.flight_first = 0
+    msg0(command, "waitUntilCompleted")
+    status := msg0(command, "status")
+    if status == 4
+        if found := self.flight_cost
+            mut cost := found
+            ended := gpu_seconds(command, "GPUEndTime")
+            began := gpu_seconds(if first != 0 then first else command, "GPUStartTime")
+            # The passes inside one encoder have no times of their own.
+            cost.gpu_ms = (ended - began) * 1000.0
+            if first != 0
+                cost.shadows_ms = (gpu_seconds(first, "GPUEndTime") - began) * 1000.0
+            self.timings = cost
+    msg0(command, "release")
+    if first != 0
+        msg0(first, "release")
     if status != 4
         return MetalError(why: "std.gfx3d.8: the frame did not complete (status {status})")
-    ended := gpu_seconds(command, "GPUEndTime")
-    began := gpu_seconds(first_command, "GPUStartTime")
-    shadow_ms := if shadows then (gpu_seconds(first_command, "GPUEndTime") - began)
-        * 1000.0 else 0.0
-    copy_ms := if swap then (time.mono_ns() - copying).to_float() / 1000000.0 else 0.0
-    # The passes inside one encoder have no times of their own.
-    self.timings = gfx3d.Timings(
-        gpu_ms: (ended - began) * 1000.0,
-        shadows_ms: shadow_ms,
-        opaque_ms: none,
-        see_through_ms: none,
-        copy_ms: copy_ms,
-        cpu_ms: (prepared - start).to_float() / 1000000.0,
-        draws: draws,
-        triangles: indices / 3,
-    )
+
+## `settle` for a caller that cannot fail: the next frame's times are missing.
+fn Metal.land(mut self)
+    self.settle() else err
+        self.timings = none
+        return
+
+## The command buffer of the frame under way, or 0 (std.gfx3d.64).
+pub fn Metal.under_way(self) int
+    self.flight
+
+## Keeps the command buffer `command` of a frame under way for a second owner,
+## which `landed` lets go of.
+pub fn keep_flight(command int)
+    if command != 0
+        msg0(command, "retain")
+
+## Waits until the GPU has finished `command`, and lets go of it.
+pub fn landed(command int)
+    if command != 0
+        msg0(command, "waitUntilCompleted")
+        msg0(command, "release")
