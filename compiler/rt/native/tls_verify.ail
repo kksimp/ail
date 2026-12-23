@@ -8,6 +8,9 @@
 ## name constraints. A certificate is a `List[int]` of tls_x509.ail.
 
 TV_MAX_DEPTH := 8
+# The most signatures one path search checks (std.tls.2): a peer may send hundreds of certificates of
+# one name signed by one key, whose orderings would otherwise take for ever.
+TV_MAX_CHECKS := 100
 TV_DIGITAL_SIGNATURE := 1
 TV_KEY_CERT_SIGN := 32
 
@@ -276,6 +279,15 @@ fn tv_note(mut best List[int], msg str)
     if best[0] == 0
         best[0] = str_addr(msg)
 
+## Count one signature check of the search (`best[1]`): false once there were `TV_MAX_CHECKS`,
+## with that as the search's message.
+fn tv_spend(mut best List[int], leaf List[int]) bool
+    if best[1] >= TV_MAX_CHECKS
+        best[0] = str_addr("the certificate chain for `{x_name(leaf)}` takes too many signature checks to verify")
+        return false
+    best[1] += 1
+    true
+
 ## Whether every name of the leaf `path[0]` is allowed by the other certificates
 ## of the path and by `root` (an empty list for nobody).
 fn tv_constraints(path List[List[int]], root List[List[int]], mut best List[int]) bool
@@ -335,6 +347,8 @@ fn tv_extend(
     for r in roots
         if not x_same_name(r[X_DER], r[X_SUB], r[X_SUBN], c[X_DER], c[X_ISS], c[X_ISSN])
             continue
+        if not tv_spend(mut best, path[0])
+            return false
         e := x_signed_by(c, r)
         if e == ""
             if tv_constraints(path, [r], mut best)
@@ -365,6 +379,8 @@ fn tv_extend(
         if u != ""
             tv_note(mut best, u)
             continue
+        if not tv_spend(mut best, path[0])
+            return false
         e := x_signed_by(c, cand)
         if e != ""
             tv_note(mut best, e)
@@ -407,7 +423,7 @@ fn tv_chain(chain List[List[int]], roots List[List[int]], host str, now int) str
     for i in 0..pool.len()
         used.push(0)
     mut path := [leaf]
-    mut best := [0]
+    mut best := [0, 0]
     if tv_extend(mut path, pool, roots, now, mut used, mut best)
         return ""
     if best[0] != 0

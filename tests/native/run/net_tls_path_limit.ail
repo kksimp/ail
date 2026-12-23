@@ -1,0 +1,177 @@
+# The search for a path to a root is bounded (std.tls.2): a server sends
+# twelve CA certificates of one name, all signed by one key, above its leaf and
+# none leading to the client's root, so their orderings are millions of paths.
+# The client gives up after a bounded number of signature checks.
+use std.net
+
+fn answer(l net.Listener)
+    while true
+        c := l.accept() else err
+            return
+        c.close()
+
+fn main() !
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: chain_pem(), key: leaf_key())], [])?
+    t := spawn answer(l)
+    mut o := net.tls_options()
+    o.server_name = "a.test"
+    o.roots = root_pem()
+    c := net.connect_tls_with("127.0.0.1", l.addr().split(":")[1].to_int() else 0, 20000, o) else err
+        print("{err.kind}: {err.message}")
+        l.close()
+        t.wait()?
+        return
+    print("connected {c.peer()}")
+    l.close()
+    t.wait()?
+
+## Valid to 2126; never trusted outside this test.
+fn root_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBYTCCAQegAwIBAgIUdFai0Em5cV5UQeEjybvSEqyGndswCgYIKoZIzj0EAwIw",
+        "HTEbMBkGA1UEAwwSQUlMIFBhdGggVGVzdCBSb290MCAXDTI2MTIyMjAxNTM0N1oY",
+        "DzIxMjYxMTI5MDE1MzQ3WjAdMRswGQYDVQQDDBJBSUwgUGF0aCBUZXN0IFJvb3Qw",
+        "WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAT7LWSavBjQ3vuClpA935T2e2BAB45o",
+        "vkMVrYEbGIaBl50dDpqMnTI9Y07K2vxOuIVmz+zEI5HHGBzLlzkGzi2GoyMwITAP",
+        "BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNIADBF",
+        "AiBQKqhO+C36nbkY+Idk/G9f0v6epdze9N+v/gA0Cf2OXQIhANE76qs9B/V6CyyR",
+        "S5Sou9bi0Aw67YavCZgPT7Ei0+pZ",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## The leaf for `a.test`, then the twelve certificates named `X`.
+fn chain_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBUjCB+qADAgECAhQDO4VGRk17Za+CHXak3nGxeCHaQDAKBggqhkjOPQQDAjAM",
+        "MQowCAYDVQQDDAFYMCAXDTI2MTIyMjAxNTM0N1oYDzIxMjYxMTI5MDE1MzQ3WjAR",
+        "MQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQ9x/AD",
+        "vWg43rx+HRRdoGy/iWBPYzeMvqv4gKDk+Kzq+kIPBOEjQWFjVMbPfgSRgd1NWjs9",
+        "Ct96RYVrw/Ox7lJcozMwMTAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDAR",
+        "BgNVHREECjAIggZhLnRlc3QwCgYIKoZIzj0EAwIDRwAwRAIge8st8t4i+r6fniVT",
+        "skhSCj97Ot8XW3/W/9HbrDcMFcECIDBZ1qdLDnFzx+008XfWBOxf52j1eqRargZh",
+        "f4qXE55X",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBKzCB0qADAgECAgEBMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVgwIBcNMjYx",
+        "MjIyMDE1MzQ3WhgPMjEyNjExMjkwMTUzNDdaMAwxCjAIBgNVBAMMAVgwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT5lXba5zZukM/AC2hbicFvzPhwjo6xXb7kazvg",
+        "f1//YFLUwBKjaJg0ijklciOW8ie+ZA9L8/feP2y998fpGEmmoyMwITAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNIADBFAiA3WQHe",
+        "JaG71kNbNwF+lmHJ8Szqn6DqhsHHrB8N4Wnb/wIhAJA6WiEP2l7oVxgKy+42ZXXV",
+        "fNj+BbJAeGONbqjgk4Yj",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBKzCB0qADAgECAgECMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVgwIBcNMjYx",
+        "MjIyMDE1MzQ3WhgPMjEyNjExMjkwMTUzNDdaMAwxCjAIBgNVBAMMAVgwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT5lXba5zZukM/AC2hbicFvzPhwjo6xXb7kazvg",
+        "f1//YFLUwBKjaJg0ijklciOW8ie+ZA9L8/feP2y998fpGEmmoyMwITAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNIADBFAiBAxXnH",
+        "ObAvfBHDtSARdCAY7UkQ2J3gd8jb005Eg9WJfQIhAMC7clOkPp2uvNLGPupqnHyW",
+        "qJ2VA12LkP+bi1xxHjb4",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBLDCB0qADAgECAgEDMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVgwIBcNMjYx",
+        "MjIyMDE1MzQ3WhgPMjEyNjExMjkwMTUzNDdaMAwxCjAIBgNVBAMMAVgwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT5lXba5zZukM/AC2hbicFvzPhwjo6xXb7kazvg",
+        "f1//YFLUwBKjaJg0ijklciOW8ie+ZA9L8/feP2y998fpGEmmoyMwITAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNJADBGAiEA9ztP",
+        "xwj2WXQD+0x/xFoN1HCfvtAiv/HzQKlHvJcYn2wCIQDx2Qi+DdFdTPUktsq7ZS6t",
+        "VkPZ4R7vrysYGbH+8ZRdLw==",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBKzCB0qADAgECAgEEMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVgwIBcNMjYx",
+        "MjIyMDE1MzQ3WhgPMjEyNjExMjkwMTUzNDdaMAwxCjAIBgNVBAMMAVgwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT5lXba5zZukM/AC2hbicFvzPhwjo6xXb7kazvg",
+        "f1//YFLUwBKjaJg0ijklciOW8ie+ZA9L8/feP2y998fpGEmmoyMwITAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNIADBFAiB0EDpF",
+        "cAuvSuJMkqC8vVv9fpQrPN3+BAMFM9ucPtInggIhAJK04KvcGwauFJt/71VuQfn7",
+        "mcLjqU2+b9K3hFv8O1Fp",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBKjCB0qADAgECAgEFMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVgwIBcNMjYx",
+        "MjIyMDE1MzQ3WhgPMjEyNjExMjkwMTUzNDdaMAwxCjAIBgNVBAMMAVgwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT5lXba5zZukM/AC2hbicFvzPhwjo6xXb7kazvg",
+        "f1//YFLUwBKjaJg0ijklciOW8ie+ZA9L8/feP2y998fpGEmmoyMwITAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNHADBEAiB1S8k9",
+        "4fySjB4akzjRbCYVvashgDPB/yZeV+JGOzzaZgIgUNRMWj+9+oS76R1i1PEvANU9",
+        "rMnbxjDgi6Zh7743mBU=",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBLDCB0qADAgECAgEGMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVgwIBcNMjYx",
+        "MjIyMDE1MzQ3WhgPMjEyNjExMjkwMTUzNDdaMAwxCjAIBgNVBAMMAVgwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT5lXba5zZukM/AC2hbicFvzPhwjo6xXb7kazvg",
+        "f1//YFLUwBKjaJg0ijklciOW8ie+ZA9L8/feP2y998fpGEmmoyMwITAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNJADBGAiEAuLTK",
+        "6J2BNBb1cQV2kL6W1+8j6NOf+bWW1Al8x3QKixkCIQCBS9ybuEhwk/m0gVfLBR0S",
+        "asl5sskTNg8oZJ34RC40AQ==",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBLDCB0qADAgECAgEHMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVgwIBcNMjYx",
+        "MjIyMDE1MzQ3WhgPMjEyNjExMjkwMTUzNDdaMAwxCjAIBgNVBAMMAVgwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT5lXba5zZukM/AC2hbicFvzPhwjo6xXb7kazvg",
+        "f1//YFLUwBKjaJg0ijklciOW8ie+ZA9L8/feP2y998fpGEmmoyMwITAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNJADBGAiEAwQA5",
+        "ZE30JlU0RDEDiQDfa2LeV5t7eA14MxoyHIKkeS4CIQCS6Uq1M4tAUuvhFqvpy8mz",
+        "OhCM9W+IqL2PW9Af5gGkxA==",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBLDCB0qADAgECAgEIMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVgwIBcNMjYx",
+        "MjIyMDE1MzQ3WhgPMjEyNjExMjkwMTUzNDdaMAwxCjAIBgNVBAMMAVgwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT5lXba5zZukM/AC2hbicFvzPhwjo6xXb7kazvg",
+        "f1//YFLUwBKjaJg0ijklciOW8ie+ZA9L8/feP2y998fpGEmmoyMwITAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNJADBGAiEApbVA",
+        "Mi+RuFJwp7ro6j/QdK9GBRwoTETKDjfRLtPzLrgCIQCvm2Dq9KBh8s5Sgby8eSST",
+        "0kdYsufVo8M0LDoy9R12Zw==",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBLDCB0qADAgECAgEJMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVgwIBcNMjYx",
+        "MjIyMDE1MzQ3WhgPMjEyNjExMjkwMTUzNDdaMAwxCjAIBgNVBAMMAVgwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT5lXba5zZukM/AC2hbicFvzPhwjo6xXb7kazvg",
+        "f1//YFLUwBKjaJg0ijklciOW8ie+ZA9L8/feP2y998fpGEmmoyMwITAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNJADBGAiEA0uJH",
+        "7p9OEF3BKzucvnU9nVMin7OL/lA0eIJDeYXUiogCIQC0YX7U3YaHoekYnyvcFfOc",
+        "m0ibzwFg0KDFCH0c923jyQ==",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBKzCB0qADAgECAgEKMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVgwIBcNMjYx",
+        "MjIyMDE1MzQ3WhgPMjEyNjExMjkwMTUzNDdaMAwxCjAIBgNVBAMMAVgwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT5lXba5zZukM/AC2hbicFvzPhwjo6xXb7kazvg",
+        "f1//YFLUwBKjaJg0ijklciOW8ie+ZA9L8/feP2y998fpGEmmoyMwITAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNIADBFAiA4Bfaj",
+        "Vad7wsRi9QC8IN1kRx0jpUFlhToV+m6tF1hrXgIhAI0bagdyV70c7g0mAmH3zcNB",
+        "4wTLyai+3ssV0g1sJbqf",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBKzCB0qADAgECAgELMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVgwIBcNMjYx",
+        "MjIyMDE1MzQ3WhgPMjEyNjExMjkwMTUzNDdaMAwxCjAIBgNVBAMMAVgwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT5lXba5zZukM/AC2hbicFvzPhwjo6xXb7kazvg",
+        "f1//YFLUwBKjaJg0ijklciOW8ie+ZA9L8/feP2y998fpGEmmoyMwITAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNIADBFAiEA3grZ",
+        "GAsI9QSK1SdHeqSHz0FG5q1NDvz2k7wa2euzSPwCIDSqSTMhnrph+KfYLJSxxOaS",
+        "dJgUfUGRCYwQOEXNB48I",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBKzCB0qADAgECAgEMMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVgwIBcNMjYx",
+        "MjIyMDE1MzQ3WhgPMjEyNjExMjkwMTUzNDdaMAwxCjAIBgNVBAMMAVgwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT5lXba5zZukM/AC2hbicFvzPhwjo6xXb7kazvg",
+        "f1//YFLUwBKjaJg0ijklciOW8ie+ZA9L8/feP2y998fpGEmmoyMwITAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNIADBFAiEArGNL",
+        "kGDwLvxd7mPOutH2RA/cNcNEwWcUlgt4TSMcTFECIF+shKlzQRyT9pXP7T0aMhRB",
+        "aDczCZRGbci2nbdI4Qeu",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## The leaf's key, PKCS#8.
+fn leaf_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgY2Zn0F0eKB5mdXjv",
+        "Fau08VU+ZEzzjvQcV7A+3lHNjbehRANCAAQ9x/ADvWg43rx+HRRdoGy/iWBPYzeM",
+        "vqv4gKDk+Kzq+kIPBOEjQWFjVMbPfgSRgd1NWjs9Ct96RYVrw/Ox7lJc",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
