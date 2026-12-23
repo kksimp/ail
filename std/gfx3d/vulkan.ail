@@ -10,6 +10,9 @@ use std.image
 use std.mem
 use std.time
 
+## Copies `n` bytes; the areas may overlap.
+extern c fn memmove(dst int, src int, n int) int
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateInstance(info int, alloc int, out int) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkEnumeratePhysicalDevices(
@@ -2246,14 +2249,8 @@ pub fn Vulkan.draw(
     mut times := self.measured((prepared - start).to_float() / 1000000.0)?
     copying := time.mono_ns()
     unsafe
-        # Eight bytes at a time; a frame's size is a multiple of four.
-        src := ptr_at(target.readback.map)
-        from := mem.cast(src, 0.to_u64())
-        to := mem.cast(dst, 0.to_u64())
-        for i in 0..w * h / 2
-            to.offset(i).write(from.offset(i).read())
-        for i in (w * h / 2) * 8..w * h * 4
-            dst.offset(i).write(src.offset(i).read())
+        # In one call: a loop of pointer writes took 16 ms for 1280 by 800.
+        _ := memmove(address(dst), target.readback.map, w * h * 4)
     if copy := times.copy_ms
         times.copy_ms = copy + (time.mono_ns() - copying).to_float() / 1000000.0
     self.timings = times
