@@ -132,7 +132,7 @@ fn tiny() bytes
 
 **std.sqlite.8** — `d.columns(table)` is the column names of a table in declaration order, read from the
 text of its CREATE TABLE: the definitions inside the outer parentheses, split at the commas outside
-parentheses and quotes. Details: [below](#more-on-stdsqlite8). *(ADR 1294)*
+parentheses, quotes and comments. Details: [below](#more-on-stdsqlite8). *(ADR 1294)*
 
 **std.sqlite.9** — The file does not hold what a query returns for two kinds of column, so `scan` and `get`
 fix them from the column's declaration. A column declared `INTEGER PRIMARY KEY` is the table's rowid, which
@@ -192,7 +192,7 @@ holds as the reader methods of the same name do (`std.sqlite.5`, `std.sqlite.6`)
 a table with its indexes. The text is stored as given. A WITHOUT ROWID table, a virtual table, a temporary
 table and CREATE TABLE AS SELECT are `Unsupported`; a name in use is `Misuse`; a name starting `sqlite_` is
 `Misuse`. A UNIQUE or PRIMARY KEY constraint that is not the rowid alias gets the automatic index
-`sqlite_autoindex_TABLE_N` (N counts from 1 in the order of the constraints), and the first AUTOINCREMENT
+`sqlite_autoindex_TABLE_N` (N counts from 1 in the order of the constraints, and a constraint over the same columns as an earlier one gets none), and the first AUTOINCREMENT
 table adds `sqlite_sequence`. *(ADR 1312)*
 
 **std.sqlite.17** — `w.create_index(sql)` adds an index from its CREATE INDEX text and fills it from the rows;
@@ -210,7 +210,8 @@ affinity is applied first (`std.sqlite.9`): TEXT turns an integer into text, INT
 that reads as a number, and a whole `Real`, into an integer, and REAL turns an integer or numeric text into a
 `Real`. A `Real` for a TEXT column is `Misuse` (`Int` becomes text, a `Real` has no one spelling: pass `Text`). A wrong number of values is `Misuse`; NOT NULL,
 UNIQUE, a PRIMARY KEY, a taken rowid and a UNIQUE index are `Constraint`, with SQLite's message
-(`UNIQUE constraint failed: people.name`). DEFAULT, CHECK, FOREIGN KEY and generated columns stay in the
+(`UNIQUE constraint failed: people.name`). Keys compare numbers by value: `Int(2)` and `Real(2.0)` are one key.
+In a STRICT table a value that is not of its column's type after affinity is `Constraint` too. DEFAULT, CHECK, FOREIGN KEY and generated columns stay in the
 table's text and are not applied or checked. *(ADR 1312)*
 
 **std.sqlite.19** — `w.update(table, rowid, vals)` replaces the values of the row with that rowid, with the
@@ -228,7 +229,7 @@ pages. `SqliteKind` has two more members for writing: `Constraint` and `Misuse`.
 `user_version` and `application_id`, into a `Writer`; `w.bytes()` then writes the changed database, with the
 same content as `d` where nothing was changed. The reader's limits apply (`std.sqlite.12`); also `Unsupported`
 are a row with fewer values than its table has columns (ALTER TABLE ADD COLUMN), an expression or partial index,
-and an index with a collation other than BINARY. Automatic indexes are rebuilt from the table's constraints. *(ADR 1312)*
+an index or key with a collation other than BINARY, and a VIRTUAL generated column. Automatic indexes are rebuilt from the table's constraints. *(ADR 1312)*
 
 **std.sqlite.22** — Not written, and `Unsupported`: WITHOUT ROWID tables, virtual tables, UTF-16 text, the
 write-ahead log, partial and expression indexes, triggers and views made by this module (a `Writer` carries
@@ -351,11 +352,11 @@ A table is found by name without regard to case; no table of that name is `Sqlit
 
 #### More on std.sqlite.8
 
-A name in `"..."`, `` `...` `` or `[...]` comes back without its quotes. A definition that starts with CONSTRAINT, PRIMARY, UNIQUE, CHECK or FOREIGN is a table constraint, not a column.
+A name in `"..."`, `` `...` `` or `[...]` comes back without its quotes, and a doubled quote in it as one. A definition that starts with CONSTRAINT, PRIMARY, UNIQUE, CHECK or FOREIGN is a table constraint, not a column.
 
 #### More on std.sqlite.9
 
-A column with REAL affinity (SQLite's rules: a type with INT, CHAR, CLOB, TEXT or BLOB, or no type, is not REAL; one with REAL, FLOA or DOUB is) stores a whole number as an integer, and comes back as `Real`. Other affinities are not applied: NUMERIC `3.0` is stored, and read, as `Int(3)`. A table whose primary key is a separate constraint (`PRIMARY KEY(id)`) gets no rowid alias here.
+A column with REAL affinity (SQLite's rules: a type with INT, CHAR, CLOB, TEXT or BLOB, or no type, is not REAL; one with REAL, FLOA or DOUB is) stores a whole number as an integer, and comes back as `Real`. Other affinities are not applied: NUMERIC `3.0` is stored, and read, as `Int(3)`. A separate `PRIMARY KEY(id)` over one INTEGER column makes it the rowid too; `INTEGER PRIMARY KEY DESC` does not. A VIRTUAL generated column is not in the file and reads as `Null`.
 
 #### More on std.sqlite.15
 

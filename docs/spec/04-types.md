@@ -48,7 +48,7 @@ c := 0.0 / 0.0          # nan; c == c is false
 **type.num.7** — The text form of a `float` (`ToStr`, interpolation, and
 inside other values) is Python's `repr`. The digits are the shortest decimal
 that reads back as the same value; if several are equally short, the one
-closest to the exact value. Write the value as d.ddd × 10^e. If
+closest to the exact value, and of two equally close the one with the even last digit. Write the value as d.ddd × 10^e. If
 `-4 <= e < 16`, use fixed notation with at least one digit after the `.`.
 Otherwise use `d[.ddd]e±XX`: the sign is always written, the exponent has at
 least two digits, and the mantissa has no `.0`. The special forms are `inf`,
