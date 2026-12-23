@@ -1,0 +1,223 @@
+## `rt.vec_rq3sz(blk)` on x86-64 with AVX-512 and AVX512-VNNI (`rt.zmm_ok`, type.bytes.81) and `rt.vec_rq3st` with Intel AMX (AMX-INT8,
+## `rt.amx_ok`): `rt.vec_rq3s`'s sums and bits for 16 tokens, eight or sixteen rows at a time (definition and the words of `blk` in
+## compiler/rt/native/rows_q3kz.ail).
+##
+## A Q3_K weight times its group's scale, `p = scale (q - 4)` with `q` 0 to 7 and `scale` -32 to 31, is -124 to 128: a byte once it is
+## moved or turned. So the scale goes into the weights and a super-block's `isum` is one sum of 256 products, with nothing to do at
+## the end of a group. `vpdpbusd` takes `p + 124` unsigned and its sums start at `-124 sum(x)`; `tdpbssd` takes `-p` signed and its sums
+## are negated. The products come from a table of eight for each group (`vpshufb`): one word multiply for four groups.
+##
+## The fold is `rq6kz_fold`'s (kernels_rq6kz.ail). rbx the scratch, rdi the weights of the first row, r10 the row, r11 the sums out, r12 the
+## bytes of a row, r15 and rbp the super-block's activations and `sx`, r8 the rows left. zmm0 to zmm5 and zmm16 to zmm31 only.
+use codegen
+
+## The scratch: 0x03, 0x04, one and 0x0f bytes at 0, 4, 8 and 12, the words 124 at 16, super-blocks left at 24, rows at 32, the sums at 40; the
+## tiles' shapes; which scale goes to which 16 columns (two registers); the shifts of the two low bits (two) and the rotations
+## of the high one (four); the words `q - 4` or `4 - q`, the shifts of the scales' high bits, 0x20 bytes and 16 bytes to pass scales
+## through; each row's `d` as a double; a row's scales as words, 32 bytes; the sums' start; the tile's sums; the rows' products, four
+## parts of 64 columns with 64 bytes a row; the activations, aligned for the tiles.
+Q3_CFG := 64
+Q3_PICK := 128
+Q3_SH := 256
+Q3_ROT := 384
+Q3_TAB := 640
+Q3_HI := 656
+Q3_32 := 672
+Q3_ST := 688
+Q3_D := 704
+Q3_M := 832
+Q3_XS := 1344
+Q3_V := 1408
+Q3_W := 2432
+Q3_X := 6528
+
+Q3_RB := 12
+Q3_SI := 15
+
+fn is_rq3kz_kernel(name str) bool
+    name == "rt.vec_rq3sz" or name == "rt.vec_rq3st"
+
+fn gen_rq3kz_kernel(mut a Asm, name str)
+    tile := name == "rt.vec_rq3st"
+    rows := if tile then 16 else 8
+    saved := [RBX, RBP, Q3_RB, Q3_SI]
+    for r in saved
+        a.push(r)
+    a.mov_rm(RBX, at(RDI, 80))
+    rq3kz_consts(mut a, tile)
+    a.mov_rm(RAX, at(RDI, 8))
+    a.mov_mr(at(RBX, 24), RAX)
+    a.imul_rri(Q3_RB, RAX, 110)
+    a.mov_rm(Q3_SI, at(RDI, 24))
+    a.mov_rm(RBP, at(RDI, 32))
+    for w in [(16, 32), (48, 40)]
+        a.mov_rm(RAX, at(RDI, w.0))
+        a.mov_mr(at(RBX, w.1), RAX)
+    a.mov_rm(RDI, at(RDI, 0))
+    top := a.label()
+    rowtop := a.label()
+    a.bind(top)
+    if tile
+        # A tile load of rows that cross cache lines is slow.
+        for m in 0..64
+            a.zload(0, at(Q3_SI, 64 * m))
+            a.zstore(at(RBX, Q3_X + 64 * m), 0)
+    else
+        rq3kz_start(mut a)
+    a.mov_rr(R10, RDI)
+    a.mov_rm(R11, at(RBX, 40))
+    a.mov_rm(R8, at(RBX, 32))
+    a.bind(rowtop)
+    a.zbcastd_m(31, at(RBX, 0))
+    a.zbcastd_m(30, at(RBX, 4))
+    a.zbcastd_m(29, at(RBX, 16))
+    a.zbcast16_m(28, at(RBX, Q3_TAB))
+    for q in 0..2
+        a.zload(26 + q, at(RBX, Q3_PICK + 64 * q))
+    for r in 0..rows
+        rq3kz_row(mut a, r, tile)
+        a.alu_rr("add", R10, Q3_RB)
+    a.mov_rr(RDX, RBP)
+    a.mov_rr(RAX, R11)
+    if tile
+        rq3kz_tiles(mut a)
+        for h in 0..2
+            a.zpxord(0, 0, 0)
+            for r in 0..8
+                a.zload(1, at(RBX, Q3_V + 64 * (8 * h + r)))
+                a.zpsubd(24 + r, 0, 1)
+            rq3kz_folds(mut a, 8 * h)
+    else
+        rq3kz_dot(mut a)
+        rq3kz_folds(mut a, 0)
+    a.alu_ri("add", R11, 128 * rows)
+    a.alu_ri("sub", R8, rows)
+    a.jcc(CC_NE, rowtop)
+    a.alu_ri("add", RDI, 110)
+    a.alu_ri("add", Q3_SI, 4096)
+    a.alu_ri("add", RBP, 128)
+    a.alu_mi("sub", at(RBX, 24), 1)
+    a.jcc(CC_NE, top)
+    if tile
+        a.tilerelease()
+    a.vzeroupper()
+    for i in 0..saved.len()
+        a.pop(saved[saved.len() - 1 - i])
+    a.ret()
+
+fn rq3kz_consts(mut a Asm, tile bool)
+    for e in [
+        (0, 50529027),
+        (4, 67372036),
+        (8, 16843009),
+        (12, 252645135),
+        (16, 8126588),
+        (Q3_HI, 0),
+        (Q3_HI + 4, 2),
+        (Q3_HI + 8, 4),
+        (Q3_HI + 12, 6),
+    ]
+        a.mov_ri(RAX, e.1)
+        a.mov32_mr(at(RBX, e.0), RAX)
+    a.mov_ri(RAX, 2314885530818453536)
+    for i in 0..2
+        a.mov_mr(at(RBX, Q3_32 + 8 * i), RAX)
+    for i in 0..8
+        a.mov_ri(RAX, (if tile then 4 - i else i - 4).bit_and(65535))
+        a.mov16_mr(at(RBX, Q3_TAB + 2 * i), RAX)
+        for q in 0..2
+            # Lane `i / 2` takes word `4 q + i / 2` of eight.
+            w := 2 * (4 * q + i / 2)
+            a.mov_ri(RAX, (w + (w + 1).shl(8)) * 281479271743489)
+            a.mov_mr(at(RBX, Q3_PICK + 64 * q + 8 * i), RAX)
+            s := 4 * q + 2 * (i / 4)
+            a.mov_ri(RAX, s + s.shl(32))
+            a.mov_mr(at(RBX, Q3_SH + 64 * q + 8 * i), RAX)
+        for q in 0..4
+            # Bit `2 q`, or the next one for columns 32 on, to bit 2.
+            s := (34 - 2 * q - i / 4) % 32
+            a.mov_ri(RAX, s + s.shl(32))
+            a.mov_mr(at(RBX, Q3_ROT + 64 * q + 8 * i), RAX)
+    if tile
+        kt_shapes(mut a, Q3_CFG)
+
+## The sums' start, `-124 sum(x)` of each token over the super-block at r15.
+fn rq3kz_start(mut a Asm)
+    a.zbcastd_m(4, at(RBX, 8))
+    a.zpxord(0, 0, 0)
+    for m in 0..64
+        a.zpdpbusd_m(0, 4, at(Q3_SI, 64 * m))
+    a.zpslld_i(1, 0, 2)
+    a.zpslld_i(0, 0, 7)
+    a.zpsubd(0, 1, 0)
+    a.zstore(at(RBX, Q3_XS), 0)
+
+## The super-block at r10 as row `r` of the scratch: `d` and the 256 products. `rq3k_row_at` and `rq3k_unpack_at` (kernels_rq3k.ail) say
+## where the bits lie.
+fn rq3kz_row(mut a Asm, r int, tile bool)
+    # The super-block the next group of rows starts with: rows lie too far apart for the hardware's prefetch.
+    if tile
+        a.lea(RAX, at_index(R10, Q3_RB, 8, 0))
+    for o in 0..2
+        a.prefetch(at_index(if tile then RAX else R10, Q3_RB, 8, 64 * o), 1)
+    rq6kz_d(mut a, Q3_D + 8 * r, 108)
+    a.vmovsd_rm(0, at(R10, 96))
+    a.vpsrlw_i(0, 1, 0, 4)
+    a.vpunpcklqdq(0, 0, 0, 1)
+    a.zpandd_b(0, 0, at(RBX, 12))
+    a.zbcastd_m(1, at(R10, 104))
+    a.vpsrlvd_m(0, 1, 1, at(RBX, Q3_HI))
+    a.zpandd_b(1, 1, at(RBX, 0))
+    a.zpslld_i(1, 1, 4)
+    a.zpord(0, 0, 1)
+    a.vpsubb_m(0, 0, 0, at(RBX, Q3_32))
+    a.vmovdqu_mr(0, at(RBX, Q3_ST), 0)
+    a.vpmovsxbw_m(1, 0, at(RBX, Q3_ST))
+    a.vmovdqu_mr(1, at(RBX, Q3_M + 32 * r), 0)
+    a.zbcast32_m(22, at(R10, 0))
+    for q in 0..4
+        if q % 2 == 0
+            a.zbcast32_m(20, at(R10, 32 + 16 * q))
+            a.zbcast16_m(21, at(RBX, Q3_M + 32 * r + 8 * q))
+        # `q` of 64 columns.
+        a.zpsrlvd_m(0, 20, at(RBX, Q3_SH + 64 * (q % 2)))
+        a.zpandd(0, 0, 31)
+        a.zprolvd_m(5, 22, at(RBX, Q3_ROT + 64 * q))
+        a.zpternlogd_i(0, 5, 30, 248)
+        # The eight products of each lane's group.
+        a.zpshufb(1, 21, 26 + q % 2)
+        a.zpmullw(1, 1, 28)
+        if tile
+            a.zpacksswb(1, 1, 1)
+        else
+            a.zpaddw(1, 1, 29)
+            a.zpackuswb(1, 1, 1)
+        a.zpshufb(0, 1, 0)
+        a.zstore(at(RBX, Q3_W + 1024 * q + 64 * r), 0)
+
+## `isum` of the eight rows in zmm24 up.
+fn rq3kz_dot(mut a Asm)
+    a.zload(0, at(RBX, Q3_XS))
+    for r in 0..8
+        a.zmov(24 + r, 0)
+    for m in 0..64
+        a.zload(1, at(Q3_SI, 64 * m))
+        for r in 0..8
+            a.zbcastd_m(2, at(RBX, Q3_W + 1024 * (m / 16) + 64 * r + 4 * (m % 16)))
+            a.zpdpbusd(24 + r, 2, 1)
+
+## `-isum` of the sixteen rows at `Q3_V`. Takes r9.
+fn rq3kz_tiles(mut a Asm)
+    a.mov_ri(R9, 64)
+    a.tilezero(0)
+    for q in 0..4
+        a.tileloadd(1, at_index(RBX, R9, 1, Q3_W + 1024 * q))
+        a.tileloadd(2, at_index(RBX, R9, 1, Q3_X + 1024 * q))
+        a.tdpbssd(0, 1, 2)
+    a.tilestored(at_index(RBX, R9, 1, Q3_V), 0)
+
+## The folds of rows `r0` to `r0 + 7` from zmm24 up at rax, which goes on by eight rows.
+fn rq3kz_folds(mut a Asm, r0 int)
+    for r in 0..8
+        rq6kz_fold(mut a, r, false, Q3_D + 8 * (r0 + r))
+        a.alu_ri("add", RAX, 128)
