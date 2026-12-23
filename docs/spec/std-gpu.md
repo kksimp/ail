@@ -702,7 +702,8 @@ ntok)` says whether a batch can take the one-job attention of std.gpu.55, which 
 the next, `path[k] >= k`) to slots `pos0 ..` (`kv_pick`, through buffers of its own), so the caches hold the branch as a run of
 `step`s would; a path already in place costs nothing. A tree token's numbers are those of its branch run as a chain within the
 float mode's error (the attention's sums are in another order).
-`Prefiller.submit(xs, pos0)` is a pass of `run` with no final norm, head or argmax: it writes the caches as `run` does and
+`Prefiller.submit(xs, pos0)` is a pass of `run` with no final norm, head or argmax, and with nothing of the last layer past its
+keys and values (nothing reads it): it writes the caches as `run` does and
 chooses no token, for the batches of a prompt whose next token is not wanted. With Metal it returns once the pass is committed
 (`Device.submit_chunks`), so the caller prepares the next batch while the device runs; the pass's inputs (the embedded rows and
 the rotation tables) are in two sets of buffers used in turn, and a pass first waits for the pass submitted two before it.

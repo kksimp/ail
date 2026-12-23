@@ -3692,6 +3692,8 @@ fn Prefiller.pass(
     # issue 2144: a small batch in the decode step's big command buffers, the last one waited by spinning (ADR 1456)
     small := ntok <= 8 and (env.get("AIL_GPU_PREFILL_SMALL_ENC") else "") != "0"
     per := if small then BIG_CHUNK_LAYERS else prefill_chunk_layers()
+    # `AIL_GPU_PREFILL_LAST=1` (timing only): a pass with no head runs its last layer to the end all the same
+    whole := (env.get("AIL_GPU_PREFILL_LAST") else "") == "1"
     for li in 0..c.layers
         l := d.layers[li]
         kc := d.kcs[li]
@@ -3716,6 +3718,9 @@ fn Prefiller.pass(
         ))
         jobs.push(self.pf.kv_append(self.qkv, kc, vc, pos0, w, qd, stride, ntok))
         names = tagged(names, jobs.len(), "rope+kv")
+        if li == c.layers - 1 and not head and not whole
+            # std.gpu.51: a pass with no head writes the caches and nothing else: the last layer's are written here
+            break
         jobs.extend(self.attn_all(kc, vc, pos0, ntok, tree, has_opts, l.swa)?)
         names = tagged(names, jobs.len(), "attn")
         rs1 := c.res_scale == 1.0

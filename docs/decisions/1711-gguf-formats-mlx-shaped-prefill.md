@@ -21,6 +21,10 @@ std.gpu.55 is amended:
 - A gated product takes gate and up as two buffers, since a GGUF file holds two tensors: mapped files stay without a copy.
 - A `Prefiller` on Metal runs GGUF products of more than 16 tokens this way by default, the head's too; `AIL_GPU_GEMM_KQ=0` turns it off.
 
+std.gpu.51 is amended: `submit`, the pass of every batch of a prompt whose next token is not wanted, stops in the last layer once its
+keys and values are written, as nothing reads that layer's output. On a model of 28 layers it leaves out about 3% of the work, for
+MLX weights too, on every device. mlx-lm gets the same from lazy evaluation. (`AIL_GPU_PREFILL_LAST=1` runs the layer, for timing.)
+
 `tools/gpu/test_gemmx.sh` runs each format's kernel as C++ against a separate decoder in double precision (five shapes a format, with
 the epilogues). The M2 timings are pending: `tools/gpu/layer/kxbench.ail`.
 
