@@ -62,6 +62,8 @@ TLS_ROOTS := 42
 
 TC_ERR := -1000000
 TC_REC_MAX := 16640
+# The longest server name a ClientHello takes (RFC 1035: 253, and a final dot or brackets).
+TC_HOST_MAX := 255
 # The most change_cipher_spec records skipped while waiting for a handshake message.
 TC_CCS_MAX := 32
 TC_HS_MAX := 140000
@@ -1061,6 +1063,13 @@ fn tc_connect_full(o int, host str, alpn int, copt int) int
     store_wb_put(o + NET_TLS, st)
     store64(st + TS_ALPNO, alpn)
     store64(st + TS_COPT, copt)
+    # The ClientHello's buffer is sized for a DNS name; `start_tls` takes any string (std.tls.3).
+    if load64(str_addr(host)) > TC_HOST_MAX
+        return tc_err(
+            st,
+            0,
+            "the server name is longer than {TC_HOST_MAX} bytes, so it is not a host name (illegal_parameter)",
+        )
     store64(st + TS_REC, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
     store64(st + TS_PBUF, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
     store64(st + TS_HS, tc_hs_new(TC_HS_MAX))
