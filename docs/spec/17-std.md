@@ -1663,9 +1663,14 @@ runs the
 program `cmd` with the arguments `args`, directly and without a shell, and
 waits for it. `cmd` is found on `PATH` unless it contains a path separator.
 On Windows the search also tries each extension of `PATHEXT`, so `"npm"`
-starts `npm.cmd` (ADR 0504). A batch file (`.cmd`, `.bat`) runs through the
-system's command interpreter and fails as a `ProcError` when an argument has
-characters the system won't pass to it. The process inherits the working directory and the environment (`run_with` changes them, std.proc.11-13), reads an
+starts `npm.cmd` (ADR 0504), and it looks in the directories of `PATH` only:
+the current directory is searched when `PATH` names it, as on the other
+systems. A batch file (`.cmd`, `.bat`) runs through the
+system's command interpreter, which reads its command line as a shell does:
+an argument with `&`, `|`, `<`, `>`, `^`, `(` or `)` is passed between quotes,
+and one with `"`, `%` or a line break, which no quoting keeps from being read
+as a command, fails as a `ProcError` of kind `other`, as does an argument
+with a NUL on every system. The process inherits the working directory and the environment (`run_with` changes them, std.proc.11-13), reads an
 empty standard input, and its standard output and standard error are
 captured. The result is `struct Output { status int, out str, err str }`:
 the exit status (128 plus the signal number if a signal ended it, as shells
@@ -1695,7 +1700,8 @@ is written before the process starts. *(ADR 0282)*
 that `run(name, ...)` would start, or `none` when there is none: `name`
 itself when it contains a separator and is an executable file, otherwise
 the first executable `DIR/name` for the directories of `PATH` in order
-(on Windows, also with each extension of `PATHEXT`). *(ADR 0282)*
+(on Windows, also with each extension of `PATHEXT`, and as `run` in no
+directory `PATH` doesn't name, `std.proc.1`). *(ADR 0282)*
 
 ```ail rules=std.proc.2,std.proc.3
 use std.proc
