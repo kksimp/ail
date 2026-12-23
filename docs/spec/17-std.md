@@ -1910,7 +1910,9 @@ fn main() !
 (`SIGTERM`), so a program that cleans up on that signal (stops its own
 children, removes its temporary files) can. It returns whether the request
 was delivered: `false` for no such process or one this program may not
-signal. On Windows no signal asks a process without a console to end, so it
+signal. An id outside 1 to 2^31 - 1 names no process here and in
+`std.proc.19`-`std.proc.21` (to the system -1 and its 32-bit twin 4294967295
+are every process, and 0 the program's own group): nothing is signalled. On Windows no signal asks a process without a console to end, so it
 ends at once as `kill_pid` does. The process is not waited: a `Child` is
 still waited with `wait`. Needs the `proc` and `io` capabilities. *(ADR 1632)*
 
