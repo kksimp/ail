@@ -765,7 +765,7 @@ fn main() ! gpu.GpuError
 ```
 
 **std.gpu.53** — *(experimental)* `use std.gpu.kquant`: `kquant.open(dev)?` compiles float products of GGUF Q4_K and Q6_K matrices
-by one vector (Metal only). `kq.q4_k(w, x, half_x, res, has_res, out, rows, cols)` and `kq.q6_k(...)` return a `Job` that
+by one vector (Metal, and Vulkan and CUDA as std.gpu.61 translates them). `kq.q4_k(w, x, half_x, res, has_res, out, rows, cols)` and `kq.q6_k(...)` return a `Job` that
 writes `out[r] = res[r] + sum_c W[r][c] * x[c]` (`res` only with `has_res`) for the `rows` rows of the matrix `w` as the file
 stores it (row after row of 144-byte Q4_K or 210-byte Q6_K blocks of 256 columns; `cols` a multiple of 256) and the `cols`
 activations in `x`, `f32`, or half precision with `half_x`. A lane dequantises its part of a block in registers (Q4_K: a 32-byte chunk, two
@@ -775,10 +775,16 @@ product of the format's dequantised weights to `f32` rounding (relative `1e-5` o
 tests/cases/std_gpu_kquant.ail and `tools/gpu/test_msl.sh` check. On the M2, alone and with half activations, a 151936 x 1536
 Q4_K matrix takes 1.51 ms (87 GB/s) and in Q6_K 2.37 ms (81 GB/s). `kq.q4_k_at(..., obase)` and `kq.q6_k_at` write row `r` to
 `out[obase + r]` and add `res[obase + r]`, so the parts of a stacked matrix can each be in its own format. In `std.gpu.token`,
-`token.upload_kmat(dev, cols, parts)` makes a `QMat` of `KPart`s (`fmt` 4 or 6, `rows`, the blocks, a bias) that `Decoder.step`
+`token.upload_kmat(dev, cols, parts)` makes a `QMat` of `KPart`s (`fmt` 4, 6 or one below, `rows`, the blocks, a bias) that `Decoder.step`
 multiplies with these products, one job a part, in the float modes only (`planes` 0 or -1; `open_decoder` fails otherwise);
-`Decoder.profile` names a matrix's later parts `qkv.1`, `qkv.2`, .... A `Prefiller` takes no K-quant matrices yet.
-tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. With half activations the products take
+`Decoder.profile` names a matrix's later parts `qkv.1`, `qkv.2`, ....
+The other GGUF formats have plainer products: `kq.with_formats(dev, fmts)?` adds their kernels and `kq.block_at(fmt, w, x,
+half_x, res, has_res, out, rows, cols, obase, ntok, ostride)` multiplies by `ntok` vectors of `cols` activations one after
+another, writing row `r` of vector `t` to `out[t * ostride + obase + r]`; `fmt` is 2 (Q2_K), 3 (Q3_K), 5 (Q5_K), 8 (Q8_0), 16
+(F16), 17 (BF16), 32 (F32), 40 (Q4_0), 41 (Q4_1), 50 (Q5_0) or 51 (Q5_1), and `kquant.row_bytes(fmt, cols)` is a row's bytes, 0
+where `cols` is not whole blocks (256 weights of a K-quant, 32 of the others). One thread makes a row for up to 8 vectors, with
+the same bound on the sums (tests/cases/std_gpu_blocks.ail). A `KPart` takes any of these formats, in `Decoder.step` and in a
+`Prefiller`. tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. With half activations the products take
 the stream form (`tools/gpu/msl/gemvk.h`, GEMVKS): a long row is split over two SIMD groups that add their sums in threadgroup
 memory, a matrix of up to 4,096 rows takes one row a SIMD group, and the head eight; the same bound on the sums. At the 7B shapes
 (3,584 columns) only rows over 4,096 columns are split; a Q4_K matrix of more rows than twice its columns (gate and up) takes eight
