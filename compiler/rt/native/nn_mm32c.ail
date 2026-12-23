@@ -35,7 +35,8 @@ fn nn_mm32c(out List[int], q List[int], ts List[int], rep int, step int, k int, 
     qd := load64(list_addr(q) + 16)
     td := load64(list_addr(ts) + 16)
     nt := load64(list_addr(ts))
-    mc := MM32P_MC.min(rep)
+    # A multiple of the tile's heads: fourteen on AVX-512 (compiler/x64/kernels_mm32z.ail), else six.
+    mc := (if mm32_z() then 98 else MM32P_MC).min(rep)
     np := (n + 15) / 16
     n16 := 16 * np
     whole := n16 == n
@@ -56,10 +57,9 @@ fn nn_mm32c(out List[int], q List[int], ts List[int], rep int, step int, k int, 
                 store64(blk + 8, a + 4 * p0)
                 store64(blk + 32, kb)
                 store64(blk + 72, if i + p0 > 0 then 1 else 0)
-                for jp in 0..np
-                    store64(blk, sums + 64 * jp)
-                    store64(blk + 16, w + 64 * (nt * k * jp + i * k + p0))
-                    vec_mm32c(blk)
+                store64(blk, sums)
+                store64(blk + 16, w + 64 * (i * k + p0))
+                mm32_run(blk, np, 64, 64 * nt * k, true)
                 p0 += kb
         if not whole
             for i in 0..mb
