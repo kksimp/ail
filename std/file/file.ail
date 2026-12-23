@@ -125,7 +125,9 @@ pub fn Reader.read(mut self, n int) bytes ! fs.IoError
 pub fn Reader.read_into(mut self, mut buf List[u8], n int) int ! fs.IoError
     if n < 0
         unreachable("std.file.12: Reader.read_into needs n >= 0, got {n}")
-    if n < DIRECT
+    # A chunk or more with nothing left in the buffer also goes straight into
+    # the list, with no block made and copied for it.
+    if n < DIRECT and (n < CHUNK or self.at < self.buf.len())
         got := self.read(n)?
         buf.clear()
         buf.push_bytes(got)
