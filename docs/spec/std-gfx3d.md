@@ -412,7 +412,9 @@ or into the program), `cpu_ms` (the program preparing it), and the `draws` and
 camera cannot see. A time is `none` where the
 device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
 rasteriser gives `cpu_ms` alone, its whole drawing time. A tile-based GPU may
-report a pass's share only roughly. *(ADR 1692)*
+report a pass's share only roughly. Times are at the device's clock of the
+moment, which a GPU with little to do lowers
+([lighting costs](../design/gfx3d-lighting-costs.md)). *(ADR 1692)*
 
 **std.gfx3d.30** — `renderer.update_texture(handle, img)` replaces a texture's
 picture, on the GPU too, and keeps its anisotropy. `renderer.remove_texture(handle)`

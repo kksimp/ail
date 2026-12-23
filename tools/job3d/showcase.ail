@@ -383,6 +383,7 @@ fn street(k Kit, on bool, aspect float) gfx3d.Scene
     scene.wind = gfx3d.v3(0.3, 0.0, 0.1)
     scene.time = 1.7
     if on
+        scene.light.shadow_reach = 40.0
         scene.light.shadow_steps = 3
         scene.light.ground_color = 0x403428
         scene.light.mirror = 1.0
@@ -477,6 +478,7 @@ fn main() !
                 offs[n].draw(mut r, w, h, block)?
                 lines[n].draw(mut r, w, h, block)?
         mem.free(block)
+    before := r.render(off, w, h)?
     mut low := 1.0e9
     mut high := 0.0
     for o in offs
@@ -485,6 +487,13 @@ fn main() !
     print("everything off: {low:.2} ms a frame at best, {high:.2} at worst of {offs.len()} turns")
     for n in 0..lines.len()
         lines[n].say()
-        print("    which is {lines[n].least - offs[n].least:.2} ms more than off just before it ({offs[n].least:.2})")
+        # That a line costs nothing is only worth saying if it shows.
+        shown := r.render(lines[n].scene, w, h)?
+        mut changed := 0
+        for y in 0..h
+            for x in 0..w
+                if shown.pixel(x, y) != before.pixel(x, y)
+                    changed += 1
+        print("    which is {lines[n].least - offs[n].least:.2} ms more than off just before it ({offs[n].least:.2}), and changes {changed} of {w * h} pixels")
     if high > low * 1.1
         print("UNSTEADY: off itself moved by more than a tenth, so the card's clock or its other work changed during the run; do not trust the differences")
