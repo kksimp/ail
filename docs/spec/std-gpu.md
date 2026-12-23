@@ -639,7 +639,8 @@ packing with its correction (std.gpu.44). The CPU reference is `tlayer_cpu` of t
 **std.gpu.50** — *(experimental)* `Device.run_chunks(chunks)` is `Device.run_all` over `chunks` (a list of job lists) in order, each
 chunk its own command buffer committed as soon as it is encoded, so the device runs a chunk while the CPU encodes the next. A
 dispatch sees what every earlier one wrote, across chunks, as in one buffer; the call waits for the last chunk and reports the
-first failure. `Device.run_chunks_with(chunks, opts)` is the same with an encoding of `opts` (bit flags, 0 that of `run_chunks`):
+first failure. On Vulkan each chunk is its own queue submission, waited before the next is submitted, so a run that takes
+longer than Windows allows one submission (about 2 s, after which it resets the driver) finishes where no chunk does. `Device.run_chunks_with(chunks, opts)` is the same with an encoding of `opts` (bit flags, 0 that of `run_chunks`):
 `gpu.ENC_SPIN` waits for the last chunk by reading its status in a loop, the earlier ones as before; `gpu.ENC_CONCURRENT`,
 `gpu.ENC_NO_BARRIER` and `gpu.ENC_UNRETAINED` are for measuring only (`ENC_NO_BARRIER` leaves the numbers undefined).
 `Decoder.step` (std.gpu.46) runs a token as one chunk for the first layer, then one for every nine (the last also has the head
@@ -652,7 +653,7 @@ the next call with the same options writes its inputs and commits that buffer at
 chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
 as `run_chunks_with` does (`Device.submit_chunks(chunks, opts)` commits each chunk as it is encoded, as `run_chunks_with`, and
 returns the `Prepared` without waiting; on CUDA it launches the jobs and returns, and `wait_prepared` waits for them; on Vulkan
-it waits before returning; until `wait_prepared` the program writes no buffer the jobs read and runs nothing else on the device); after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
+it runs them as `run_chunks_with` does and waits before returning; until `wait_prepared` the program writes no buffer the jobs read and runs nothing else on the device); after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
 the first's start (0 when the device reports none). `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
@@ -1260,8 +1261,8 @@ device memory the CPU does not cache (a discrete GPU's mapped window), `Buffer.t
 the device into host memory the CPU caches and read that copy, kept and grown between reads. A translated kernel's
 argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. A `run_all` whose jobs are all
 translated kernels and whose kernels, thread counts, threadgroup widths and argument block sizes match the previous
-such run (in the same order, with the same argument buffer) writes its argument blocks and submits the command buffer
-recorded for that run again; `AIL_VK_REPLAY=0` records every run. The command buffers of the last N shapes run twice
+such run (in the same order and chunks, with the same argument buffer) writes its argument blocks and submits the command buffers
+recorded for that run again (one a chunk, std.gpu.50); `AIL_VK_REPLAY=0` records every run. The command buffers of the last N shapes run twice
 are kept, as CUDA's graphs (`AIL_GPU_REPLAY_SLOTS`, std.gpu.58; default 1 here). `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
 record and submit times, the device time between timestamps around the jobs and the wall time; `2` also prints each
 job's device time and records every run. Neither changes a result. `dev.force_local()` makes any
