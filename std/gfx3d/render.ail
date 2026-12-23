@@ -269,15 +269,65 @@ fn Renderer.detail(self, mut shown gfx3d.Scene)
             shown.items[i].mesh = wanted
 
 ## Whether `scene` is drawn other than as it is given: with levels of detail,
-## removed textures, layers or shaders. A scene that is not is drawn with no
-## copy made of it, which for a large one costs milliseconds a frame.
+## or with something `clean` would take off it. A scene that is not is drawn
+## with no copy made of it, which for a large one costs milliseconds a frame;
+## that a renderer holds layers, surroundings or shaders does not by itself
+## ask for the copy.
 fn Renderer.changes(self, scene gfx3d.Scene) bool
-    if self.details.len() > 0 or self.gone.len() > 0 or self.textures.any(|t| t.more.len() > 0)
+    if self.details.len() > 0
         return true
     if t := scene.environment
         if not self.surrounds(t)
             return true
-    scene.items.any(|i| i.layers != none or i.shader != none)
+    for group in scene.particles
+        if t := group.texture
+            if self.unfit(t)
+                return true
+    # With nothing removed and no layers or surroundings held, only an item's
+    # own layers or shader can be wrong.
+    if self.gone.len() == 0 and not self.textures.any(|t| t.more.len() > 0)
+        return scene.items.any(|i| i.layers != none or i.shader != none)
+    scene.items.any(|i| self.misfit(i))
+
+## Whether the texture `handle` cannot be a plain picture: removed, or layers
+## or surroundings.
+fn Renderer.unfit(self, handle int) bool
+    self.gone.contains(handle) or self.holds_layers(handle)
+
+## Whether `clean` would change `item`.
+fn Renderer.misfit(self, item gfx3d.Instance) bool
+    if t := item.layers
+        # Layers that are drawn take the item's picture, normal map and
+        # cut-off away; those that are not are taken away themselves.
+        if not self.holds_layers(t)
+            or self.gone.contains(t)
+            or self.textures[t].cube
+            or item.alpha < 1.0
+            or item.pose.len() > 0
+            or item.texture != none
+            or item.normals != none
+            or item.cutoff != 0.0
+            or item.shader != none
+            return true
+    if at := item.shader
+        if at < 0 or at >= self.shaders.len()
+            return true
+    if t := item.texture
+        if self.unfit(t)
+            return true
+    if t := item.normals
+        if self.unfit(t)
+            return true
+    if t := item.roughness
+        if self.unfit(t)
+            return true
+    if t := item.emissive
+        if self.unfit(t)
+            return true
+    if t := item.weights
+        if self.unfit(t)
+            return true
+    false
 
 ## Whether `handle` is one of `add_environment` that is still there.
 fn Renderer.surrounds(self, handle int) bool
