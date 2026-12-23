@@ -1451,3 +1451,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1703](1703-short-divide-x86.md) | x86-64 divides in 32 bits when both operands are in 0 .. 2^32 - 1, with no test where the value ranges prove it (native.div.1) *(delegated)* | Accepted | 2026-12-23 |
 | [1709](1709-gfx3d-shader-functions.md) | `std.gfx3d` shaders are ordinary AIL functions that the compiler turns into Metal and SPIR-V; no new syntax (std.gfx3d.41) *(delegated)* | Accepted | 2026-12-23 |
 | [1704](1704-json-view-read-only-reader.md) | `JsonView`: an experimental read-only JSON reader beside `Json`, for large documents read once (json.view.1-5) *(delegated)* | Accepted | 2026-12-23 |
+| [1718](1718-list-copies-without-a-list-object.md) | Native: a list copied into a struct field kept in place is copied without a list object of its own; a run-time census of what cannot leave its function (native.sroa.4) *(delegated)* | Accepted | 2026-12-23 |

@@ -1,0 +1,128 @@
+## List copies that are only taken apart (native.sroa.4, ADR 1718). Storing a list into a struct
+## field kept in place (mem.layout.7) copies the list and then reads the copy's three header words
+## into the field: the copy's list object is dead three loads after it is made. Such a copy asks the
+## runtime for the element block alone (`rt.list_copy_data`, `rt.list_copy_deep_data`,
+## rt/native/list_head.ail); its length is read from the source before the call, its room is its
+## length, and the three loads become those values. Nothing is kept in the frame.
+##
+## A copy qualifies when every use of it is a `load` of its length (+0), room (+8) or elements (+16)
+## or the store of 0 over its elements word that ends its life (lower_layout.ail `put_inline`), all in
+## the block that makes it, with the elements read at least once and never after that store.
+## `AIL_OPT_OFF=listhead` turns the pass off.
+
+LH_COPY := "rt.list_copy"
+LH_DEEP := "rt.list_copy_deep"
+
+pub fn list_heads(mut m Module)
+    if opt_off("listhead")
+        return
+    mut have := 0
+    for f in m.funcs
+        if f.name == "rt.list_copy_data" or f.name == "rt.list_copy_deep_data"
+            have += 1
+    if have < 2
+        return
+    for k in 0..m.funcs.len()
+        if m.funcs[k].name.starts_with("rt.")
+            continue
+        mut f := m.funcs[k]
+        if lh_in(mut f)
+            m.funcs[k] = f
+
+## Whether `i` makes a copy this pass can take apart.
+fn lh_maker(i Inst) bool
+    if i.op != "call" or i.dst < 0
+        return false
+    i.name == LH_COPY and i.argc() == 2 or i.name == LH_DEEP and i.argc() == 3
+
+## Replace the qualifying copies of `f`; returns whether any went.
+fn lh_in(mut f Func) bool
+    n := f.vals.len()
+    mut made := [-1 for _ in 0..n]
+    mut found := false
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            if lh_maker(i)
+                made[i.dst] = b
+                found = true
+    if not found
+        return false
+    mut zero := [false for _ in 0..n]
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "const" and i.dst >= 0 and i.imm == 0
+                zero[i.dst] = true
+    # A copy is out when a use is not one of the four, or sits in another block.
+    mut bad := [false for _ in 0..n]
+    mut data := [false for _ in 0..n]
+    mut ended := [false for _ in 0..n]
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            for j in 0..i.argc()
+                v := i.arg(j)
+                if v < 0 or made[v] < 0
+                    continue
+                if made[v] != b or j != 0
+                    bad[v] = true
+                elif i.op == "load" and (i.imm == 0 or i.imm == 8 or i.imm == 16) and not ended[v]
+                    if i.imm == 16
+                        data[v] = true
+                elif i.op == "store" and i.imm == 16 and i.argc() == 2 and zero[i.arg(1)]
+                    ended[v] = true
+                else
+                    bad[v] = true
+        for v in f.blocks[b].term.uses()
+            if made[v] >= 0
+                bad[v] = true
+    mut repl := [v for v in 0..n]
+    mut any_gone := false
+    for b in 0..f.blocks.len()
+        mut out := List[Inst]()
+        mut len_of := Map[int, int]()
+        mut changed := false
+        for i in f.blocks[b].insts
+            if lh_maker(i) and not bad[i.dst] and data[i.dst]
+                ln := f.vals.len()
+                f.vals.push(Ty.Int)
+                f.names.push("")
+                mut rd := inst(ln, "load", [i.arg(0)])
+                rd.imm = 0
+                out.push(rd)
+                len_of[i.dst] = ln
+                mut call := i
+                call.name = "{i.name}_data"
+                out.push(call)
+                f.vals[i.dst] = Ty.Ptr(Ty.Int)
+                changed = true
+                continue
+            v := if i.argc() > 0 then i.arg(0) else -1
+            if v >= 0 and len_of.contains(v)
+                if i.op == "load"
+                    repl[i.dst] = if i.imm == 16 then v else len_of[v]
+                    continue
+                if i.op == "store" and i.imm == 16
+                    continue
+            out.push(i)
+        if changed
+            f.blocks[b].insts = out
+            any_gone = true
+    if not any_gone
+        return false
+    for b in 0..f.blocks.len()
+        mut out := List[Inst]()
+        for i in f.blocks[b].insts
+            out.push(i.with_args([lh_resolve(repl, a) for a in i.operands()]))
+        f.blocks[b].insts = out
+        mut t := f.blocks[b].term
+        if t.cond >= 0
+            t.cond = lh_resolve(repl, t.cond)
+        if t.value >= 0
+            t.value = lh_resolve(repl, t.value)
+        t.args = [[lh_resolve(repl, a) for a in e] for e in t.args]
+        f.blocks[b].term = t
+    true
+
+fn lh_resolve(repl List[int], v int) int
+    if v < 0 or v >= repl.len()
+        return v
+    repl[v]
