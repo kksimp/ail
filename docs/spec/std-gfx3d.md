@@ -652,6 +652,19 @@ light, not lit by the air before it. `scene.shaft_pass(w, h)` and
 `shaft_block(scene, lm)` are what a renderer works from. The renderers agree
 as closely as for ambient occlusion. *(ADR 1732)*
 
+**std.gfx3d.65** — `view.set_upscale(f)`, from 1 to 4 and 1 by default, draws
+the scene with `f` times fewer pixels each way from the next `show` and
+enlarges it to the view's size: `view.drawn_size()` is `pixel_size()` over
+`f`, rounded, at least 1 by 1, and `pixel_size()` does not change. Another
+factor is an error. The canvas's ops are drawn by the host at the window's
+own sharpness whatever the factor. Where `renderer.can_upscale()` (Metal on
+macOS 13 or later with an Apple GPU, by MetalFX's spatial scaler) the GPU
+enlarges the frame, which keeps edges sharper than stretching; elsewhere the
+host stretches the small frame over the canvas. A view the program presents
+to a window of its own (std.gfx3d.9) is drawn at its full size. A picture read
+with `render` or `render_to` has the size asked for and is never enlarged.
+`AIL_3D_METALFX=0` turns the GPU's enlarging off, for comparison. *(ADR 1737)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7

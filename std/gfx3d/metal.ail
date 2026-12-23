@@ -31,6 +31,7 @@ extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurface
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceGetID(surface int) i32
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceCreateMachPort(surface int) i32
 extern c "/usr/lib/libSystem.B.dylib" fn getpid() i32
+extern c "/usr/lib/libSystem.B.dylib" fn dlopen(path *u8, mode i32) int
 extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
 
 ## The address of the first byte of `b`, to copy from in one call.
@@ -897,6 +898,15 @@ pub struct Metal
     tiles bool = false
     tile_color int = 0
     tile_depth int = 0
+    ## Whether MetalFX can enlarge a frame here (std.gfx3d.65), and what the
+    ## last enlarged frame needed: the scaler, the sizes it is for, the small
+    ## picture it reads, and a picture it writes when it cannot write a shared
+    ## surface itself (0 when it can).
+    pub enlarges bool = false
+    scaler int = 0
+    scaler_sizes List[int] = []
+    small int = 0
+    large int = 0
 
 fn address(p *u8) int
     unsafe
@@ -1234,6 +1244,7 @@ pub fn open() Metal ! MetalError
         timings: none,
         hot: hot(),
         tiles: tile_memory(device),
+        enlarges: metalfx(device),
     )
 
 ## Whether `device` is an Apple GPU, which shades a tile at a time in memory on
@@ -1245,6 +1256,83 @@ fn tile_memory(device int) bool
     if (msg1(device, "respondsToSelector:", sel("supportsFamily:")) & 255) == 0
         return false
     (msg1(device, "supportsFamily:", 1001) & 255) != 0
+
+## Whether MetalFX can enlarge pictures on `device` (std.gfx3d.65). Its
+## framework came with macOS 13 and is loaded here, so that a program still
+## starts on a system without it. `AIL_3D_METALFX=0` turns it off.
+fn metalfx(device int) bool
+    if (env.get("AIL_3D_METALFX") else "") == "0"
+        return false
+    unsafe
+        p := mem.cstr("/System/Library/Frameworks/MetalFX.framework/MetalFX")
+        h := dlopen(p, (1).to_i32())
+        mem.free(p)
+        if h == 0
+            return false
+    kind := class_of("MTLFXSpatialScalerDescriptor")
+    if kind == 0
+        return false
+    (msg1(kind, "supportsDevice:", device) & 255) != 0
+
+## A picture of one sample a pixel, private to the GPU, of `usage`
+## (MTLTextureUsage: shader read 1, shader write 2, render target 4).
+fn flat_texture(device int, w int, h int, usage int) int
+    desc := msg4(
+        class_of("MTLTextureDescriptor"),
+        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+        PIXEL_FORMAT,
+        w,
+        h,
+        0,
+    )
+    msg1(desc, "setUsage:", usage)
+    # MTLStorageModePrivate is 2.
+    msg1(desc, "setStorageMode:", 2)
+    msg1(device, "newTextureWithDescriptor:", desc)
+
+## Makes what enlarging a `w` by `h` frame to `tw` by `th` needs
+## (std.gfx3d.65), when the sizes are not the last ones: MetalFX's spatial
+## scaler, which keeps edges sharper than stretching does, and the small
+## picture the frame is resolved into. False when it cannot be made.
+fn Metal.hold_scaler(mut self, w int, h int, tw int, th int) bool
+    sizes := [w, h, tw, th]
+    if self.scaler != 0 and self.scaler_sizes == sizes
+        return true
+    for old in [self.scaler, self.small, self.large]
+        if old != 0
+            msg0(old, "release")
+    self.scaler = 0
+    self.small = 0
+    self.large = 0
+    desc := msg0(class_of("MTLFXSpatialScalerDescriptor"), "new")
+    if desc == 0
+        return false
+    msg1(desc, "setColorTextureFormat:", PIXEL_FORMAT)
+    msg1(desc, "setOutputTextureFormat:", PIXEL_FORMAT)
+    msg1(desc, "setInputWidth:", w)
+    msg1(desc, "setInputHeight:", h)
+    msg1(desc, "setOutputWidth:", tw)
+    msg1(desc, "setOutputHeight:", th)
+    # MTLFXSpatialScalerColorProcessingModePerceptual is 0: the frame holds
+    # colors as the screen shows them.
+    msg1(desc, "setColorProcessingMode:", 0)
+    made := msg1(desc, "newSpatialScalerWithDevice:", self.device)
+    msg0(desc, "release")
+    if made == 0
+        return false
+    # The frame is resolved into the small picture (4) and bloom reads it (1).
+    self.small = flat_texture(self.device, w, h, msg0(made, "colorTextureUsage") | 5)
+    # A shared surface can be drawn into and read (5); a scaler that asks more
+    # of what it writes gets a picture of its own, copied to the surface.
+    writes := msg0(made, "outputTextureUsage")
+    if (writes | 5) != 5
+        self.large = flat_texture(self.device, tw, th, writes | 1)
+    if self.small == 0 or (self.large == 0 and (writes | 5) != 5)
+        msg0(made, "release")
+        return false
+    self.scaler = made
+    self.scaler_sizes = sizes
+    true
 
 ## A texture of `format`: 4 samples and private to the GPU, or one sample that
 ## the program can read. With `tile` its 4 samples live only in the tile being
@@ -2403,7 +2491,9 @@ pub fn Metal.draw(
         objc_autoreleasePoolPop(frame_pool)
 
 ## Draws `scene` into the shared surface `target`, with no copy through the
-## program (std.gfx3d.9).
+## program (std.gfx3d.9). A `target` larger than `w` by `h` gets the frame
+## enlarged (std.gfx3d.65); where that cannot be done the scene is drawn at the
+## target's size instead.
 pub fn Metal.draw_shared(
     mut self,
     meshes List[gfx3d.Mesh],
@@ -2414,9 +2504,28 @@ pub fn Metal.draw_shared(
     target Shared,
 ) ! MetalError
     requires w > 0 and h > 0
+    tw := msg0(target.texture, "width")
+    th := msg0(target.texture, "height")
+    mut dw := w
+    mut dh := h
+    mut enlarge := false
+    if tw != w or th != h
+        enlarge = self.enlarges and tw >= w and th >= h and self.hold_scaler(w, h, tw, th)
+        if not enlarge
+            dw = tw
+            dh = th
     unsafe
         frame_pool := objc_autoreleasePoolPush()
-        self.run(meshes, textures, scene, w, h, target.texture, mem.null()) else err
+        self.run(
+            meshes,
+            textures,
+            scene,
+            dw,
+            dh,
+            target.texture,
+            mem.null(),
+            enlarge: enlarge,
+        ) else err
             objc_autoreleasePoolPop(frame_pool)
             return err
         objc_autoreleasePoolPop(frame_pool)
@@ -2432,6 +2541,7 @@ fn Metal.run(
     h int,
     target int,
     dst *u8,
+    enlarge bool = false,
 ) ! MetalError
     swap := target == 0
     start := time.mono_ns()
@@ -2452,7 +2562,8 @@ fn Metal.run(
             behind = self.textures[t + 1]
     pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
-    resolve := if target != 0 then target else self.resolved
+    # An enlarged frame (std.gfx3d.65) is resolved into the small picture.
+    resolve := if enlarge then self.small elif target != 0 then target else self.resolved
     zs := msg0(pass_desc, "depthAttachment")
     # MTLLoadActionClear is 2; the depth clears to 1.
     msg1(zs, "setLoadAction:", 2)
@@ -2657,6 +2768,15 @@ fn Metal.run(
     msg0(enc, "endEncoding")
     if block := glow
         self.encode_glow(command, block, resolve)
+    if enlarge
+        out := if self.large != 0 then self.large else target
+        msg1(self.scaler, "setColorTexture:", self.small)
+        msg1(self.scaler, "setOutputTexture:", out)
+        msg1(self.scaler, "encodeToCommandBuffer:", command)
+        if self.large != 0
+            blit := msg0(command, "blitCommandEncoder")
+            msg2(blit, "copyFromTexture:toTexture:", self.large, target)
+            msg0(blit, "endEncoding")
     prepared := time.mono_ns()
     msg0(command, "commit")
     msg0(command, "waitUntilCompleted")
