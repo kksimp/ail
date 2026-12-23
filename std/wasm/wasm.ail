@@ -318,7 +318,14 @@ fn rd_limits(mut r Reader) Limits ! WasmError
     Limits(minimum: lo, maximum: hi)
 
 fn rd_tabletype(mut r Reader) TableType ! WasmError
+    at := r.pos
     ty := rd_valtype(mut r)?
+    if ty != ValType.FuncRef and ty != ValType.ExternRef
+        return bad(
+            WasmErrorKind.BadValue,
+            "a table's element type is funcref or externref, not {ty.name()}",
+            at,
+        )
     lim := rd_limits(mut r)?
     TableType(elem: ty, limits: lim)
 
@@ -347,8 +354,7 @@ fn rd_instr(mut r Reader) Instr ! WasmError
     mut blob := b""
     if k == 1
         bt := rd_sleb(mut r, 33)?
-        ok := bt >= 0 or bt == -64 or (bt >= -5 and bt <= -1) or bt == -16 or bt == -17
-        if not ok
+        if not is_blocktype(bt)
             return bad(WasmErrorKind.BadValue, "{bt} is not a block type", at)
         imm.push(bt)
     elif k == 2 or k == 7
@@ -401,7 +407,25 @@ fn rd_instr(mut r Reader) Instr ! WasmError
         imm.push(rb)
     elif k == 14 or k == 15
         blob = rd_raw(mut r, 16)?
+    if mem_imm(op, imm) != 0
+        return bad(
+            WasmErrorKind.Unsupported,
+            "{op_name(op)} names memory {mem_imm(op, imm)}; only memory 0 is supported (multi-memory)",
+            at,
+        )
     Instr(op: op, imm: imm, data: blob)
+
+## The memory index an operation names, 0 for an operation that names none:
+## `memory.size`, `memory.grow` and `memory.fill` hold one, `memory.init` holds
+## it second and `memory.copy` holds two (the first that is not 0 is given).
+fn mem_imm(op int, imm List[int]) int
+    if (op == 0x3F or op == 0x40 or op == 0xFC000B) and imm.len() == 1
+        return imm[0]
+    if op == 0xFC0008 and imm.len() == 2
+        return imm[1]
+    if op == 0xFC000A and imm.len() == 2
+        return if imm[0] != 0 then imm[0] else imm[1]
+    0
 
 ## Instructions up to the `end` that closes the expression.
 fn rd_expr(mut r Reader) List[Instr] ! WasmError
@@ -699,8 +723,20 @@ pub fn parse(data bytes) Module ! WasmError
 
 # ---- writing -------------------------------------------------------------
 
+## A length or a value already known to be in 0 to 2^32-1.
 fn put_u32(mut out List[u8], v int)
     out.push_uvarint(v)
+
+## An index or count from a module's fields: outside 0 to 2^32-1 it is refused,
+## never written (std.wasm.7).
+fn put_idx(mut out List[u8], v int, what str) ! WasmError
+    if v < 0 or v > 0xFFFFFFFF
+        return inv("{what} {v} is outside 0 to 2^32-1")
+    out.push_uvarint(v)
+
+## Whether `bt` is a block type: none, a value type or a type index (std.wasm.5).
+fn is_blocktype(bt int) bool
+    (bt >= 0 and bt <= 0xFFFFFFFF) or bt == -64 or (bt >= -5 and bt <= -1) or bt == -16 or bt == -17
 
 fn put_sleb(mut out List[u8], v int)
     mut x := v
@@ -725,18 +761,20 @@ fn put_valtypes(mut out List[u8], vs List[ValType])
     for v in vs
         out.push_u8(val_byte(v))
 
-fn put_limits(mut out List[u8], l Limits)
+fn put_limits(mut out List[u8], l Limits) ! WasmError
     if hi := l.maximum
         out.push_u8(1)
-        put_u32(mut out, l.minimum)
-        put_u32(mut out, hi)
+        put_idx(mut out, l.minimum, "a limit's minimum")?
+        put_idx(mut out, hi, "a limit's maximum")?
     else
         out.push_u8(0)
-        put_u32(mut out, l.minimum)
+        put_idx(mut out, l.minimum, "a limit's minimum")?
 
-fn put_tabletype(mut out List[u8], t TableType)
+fn put_tabletype(mut out List[u8], t TableType) ! WasmError
+    if not is_ref(val_byte(t.elem))
+        return inv("a table's element type is funcref or externref, not {t.elem.name()}")
     out.push_u8(val_byte(t.elem))
-    put_limits(mut out, t.limits)
+    put_limits(mut out, t.limits)?
 
 fn put_globaltype(mut out List[u8], g GlobalType)
     out.push_u8(val_byte(g.ty))
@@ -769,8 +807,12 @@ fn put_instr(mut out List[u8], ins Instr) ! WasmError
         for v in ins.imm
             if v < 0 or v > 0xFFFFFFFF
                 return inv("{op_name(op)} has an immediate {v} outside 0 to 2^32-1")
+    if k == 1 and not is_blocktype(ins.imm[0])
+        return inv("{ins.imm[0]} is not a block type")
     if k == 16 and ins.imm[0] > 255
         return inv("a lane index {ins.imm[0]} is more than 255")
+    if mem_imm(op, ins.imm) != 0
+        return inv("{op_name(op)} names memory {mem_imm(op, ins.imm)}; only memory 0 is supported")
     if k == 8 and (ins.imm[0] < -2147483648 or ins.imm[0] > 2147483647)
         return inv("i32.const {ins.imm[0]} does not fit 32 bits")
     if (k == 14 or k == 15) and ins.data.len() != 16
@@ -798,7 +840,7 @@ fn put_instr(mut out List[u8], ins Instr) ! WasmError
     elif k == 5
         put_u32(mut out, ins.imm.len())
         for v in ins.imm
-            if v > 255
+            if not is_valtype(v)
                 return inv("{v} is not a value type")
             out.push_u8(v)
     elif k == 10
@@ -806,7 +848,7 @@ fn put_instr(mut out List[u8], ins Instr) ! WasmError
     elif k == 11
         out.push_i64_le(ins.imm[0])
     elif k == 12
-        if ins.imm[0] > 255
+        if not is_valtype(ins.imm[0])
             return inv("{ins.imm[0]} is not a reference type")
         out.push_u8(ins.imm[0])
     elif k == 16
@@ -814,9 +856,20 @@ fn put_instr(mut out List[u8], ins Instr) ! WasmError
     elif k == 14 or k == 15
         out.push_bytes(ins.data)
 
+## One expression: its blocks close and its last instruction is the `end`
+## that closes it, so the bytes read back as the same list (std.wasm.7).
 fn put_expr(mut out List[u8], code List[Instr]) ! WasmError
+    mut depth := 0
     for ins in code
+        if depth < 0
+            return inv("an expression has instructions after the end that closes it")
+        if ins.op == 2 or ins.op == 3 or ins.op == 4
+            depth += 1
+        elif ins.op == 0xB
+            depth -= 1
         put_instr(mut out, ins)?
+    if depth >= 0
+        return inv("an expression does not end with the end that closes it")
 
 fn put_section(mut out List[u8], id int, body List[u8])
     out.push_u8(id)
@@ -848,19 +901,19 @@ fn has_section(m Module, id int) bool
         return not m.datas.is_empty()
     m.datacount != none
 
-fn put_import(mut b List[u8], im Import)
+fn put_import(mut b List[u8], im Import) ! WasmError
     put_name(mut b, im.module)
     put_name(mut b, im.name)
     match im.desc
         ImpFunc(t) =>
             b.push_u8(0)
-            put_u32(mut b, t)
+            put_idx(mut b, t, "an import's type index")?
         ImpTable(t) =>
             b.push_u8(1)
-            put_tabletype(mut b, t)
+            put_tabletype(mut b, t)?
         ImpMemory(l) =>
             b.push_u8(2)
-            put_limits(mut b, l)
+            put_limits(mut b, l)?
         ImpGlobal(g) =>
             b.push_u8(3)
             put_globaltype(mut b, g)
@@ -878,10 +931,12 @@ fn put_elem(mut b List[u8], e ElemSegment) ! WasmError
     put_u32(mut b, e.flags)
     if (e.flags & 1) == 0
         if (e.flags & 2) != 0
-            put_u32(mut b, e.table)
+            put_idx(mut b, e.table, "an element segment's table")?
         put_expr(mut b, e.offset)?
     if (e.flags & 3) != 0
         if (e.flags & 4) != 0
+            if not is_ref(val_byte(e.reftype))
+                return inv("an element type is funcref or externref, not {e.reftype.name()}")
             b.push_u8(val_byte(e.reftype))
         else
             b.push_u8(0)
@@ -892,14 +947,14 @@ fn put_elem(mut b List[u8], e ElemSegment) ! WasmError
     else
         put_u32(mut b, e.funcs.len())
         for f in e.funcs
-            put_u32(mut b, f)
+            put_idx(mut b, f, "an element segment's function index")?
 
 fn put_data(mut b List[u8], d DataSegment) ! WasmError
     if d.flags < 0 or d.flags > 2
         return inv("{d.flags} is not a data segment form")
     put_u32(mut b, d.flags)
     if d.flags == 2
-        put_u32(mut b, d.memory)
+        put_idx(mut b, d.memory, "a data segment's memory")?
     if d.flags != 1
         put_expr(mut b, d.offset)?
     put_u32(mut b, d.bytes.len())
@@ -908,8 +963,12 @@ fn put_data(mut b List[u8], d DataSegment) ! WasmError
 fn put_body(mut b List[u8], body Body) ! WasmError
     mut inner := List[u8]()
     put_u32(mut inner, body.locals.len())
+    mut total := 0
     for l in body.locals
-        put_u32(mut inner, l.count)
+        put_idx(mut inner, l.count, "a count of locals")?
+        total += l.count
+        if total > 0xFFFFFFFF
+            return inv("a function has more than 2^32-1 locals")
         inner.push_u8(val_byte(l.ty))
     put_expr(mut inner, body.code)?
     put_u32(mut b, inner.len())
@@ -926,7 +985,7 @@ fn section_body(m Module, id int) List[u8] ! WasmError
     elif id == 2
         put_u32(mut b, m.imports.len())
         for im in m.imports
-            put_import(mut b, im)
+            put_import(mut b, im)?
     elif id == 3
         put_u32(mut b, m.funcs.len())
         for t in m.funcs
@@ -934,11 +993,11 @@ fn section_body(m Module, id int) List[u8] ! WasmError
     elif id == 4
         put_u32(mut b, m.tables.len())
         for t in m.tables
-            put_tabletype(mut b, t)
+            put_tabletype(mut b, t)?
     elif id == 5
         put_u32(mut b, m.mems.len())
         for l in m.mems
-            put_limits(mut b, l)
+            put_limits(mut b, l)?
     elif id == 6
         put_u32(mut b, m.globals.len())
         for g in m.globals
@@ -949,10 +1008,10 @@ fn section_body(m Module, id int) List[u8] ! WasmError
         for e in m.exports
             put_name(mut b, e.name)
             b.push_u8(extern_byte(e.kind))
-            put_u32(mut b, e.index)
+            put_idx(mut b, e.index, "an export's index")?
     elif id == 8
         s := m.start else 0
-        put_u32(mut b, s)
+        put_idx(mut b, s, "the start function")?
     elif id == 9
         put_u32(mut b, m.elems.len())
         for e in m.elems
@@ -967,7 +1026,7 @@ fn section_body(m Module, id int) List[u8] ! WasmError
             put_data(mut b, d)?
     else
         c := m.datacount else 0
-        put_u32(mut b, c)
+        put_idx(mut b, c, "the data count")?
     b
 
 fn put_customs(mut out List[u8], cs List[Custom], after int)
@@ -988,6 +1047,11 @@ pub fn write(m Module) bytes ! WasmError
             return inv("function type index {f} is not a u32")
     if m.funcs.len() != m.code.len()
         return inv("{m.funcs.len()} function types but {m.code.len()} bodies")
+    if m.datacount == none
+        for body in m.code
+            for ins in body.code
+                if ins.op == 0xFC0008 or ins.op == 0xFC0009
+                    return inv("memory.init and data.drop need `datacount` set")
     mut out := List[u8]()
     out.push_bytes(b"\x00asm\x01\x00\x00\x00")
     put_customs(mut out, m.customs, 0)
@@ -1388,6 +1452,13 @@ pub fn Module.custom(self, name str) Custom?
 
 # ---- checking ---------------------------------------------------------------
 
+## Limits of `validate` (std.wasm.8), the ones engines have: a function type
+## has at most 1,000 parameters and 1,000 results, and a body holds at most
+## 1,000,000 values on its operand stack. They bound the time and memory one
+## instruction can cost, so checking stays in step with the size of the file.
+MAX_ARITY := 1000
+MAX_STACK := 1000000
+
 struct Counts
     types int
     funcs int
@@ -1409,6 +1480,8 @@ fn counts_of(m Module) Counts
     )
 
 fn check_limits(l Limits, what str, cap int) ! WasmError
+    if l.minimum < 0
+        return inv("{what}: minimum {l.minimum} is below 0")
     if l.minimum > cap
         return inv("{what}: minimum {l.minimum} is more than {cap}")
     if hi := l.maximum
@@ -1437,14 +1510,17 @@ fn check_index(i int, count int, what str, where str) ! WasmError
 ## operand taken from unreachable code.
 struct ModEnv
     types List[FuncType]
+    params List[List[int]]
+    results List[List[int]]
     ftypes List[int]
     tables List[int]
     gtypes List[int]
     gmut List[bool]
     mems int
     datas int
+    counted bool
     elems List[int]
-    refs List[int]
+    refs Set[int]
 
 fn vbytes(vs List[ValType]) List[int]
     mut out := List[int]()
@@ -1462,10 +1538,10 @@ fn imp_global(d ImportDesc) GlobalType
         ImpGlobal(g) => g
         _ => GlobalType(ty: ValType.I32, mutable: false)
 
-fn const_refs(code List[Instr], mut refs List[int])
+fn const_refs(code List[Instr], mut refs Set[int])
     for ins in code
         if ins.op == 0xD2 and not ins.imm.is_empty()
-            refs.push(ins.imm[0])
+            refs.add(ins.imm[0])
 
 ## The function indexes a `ref.func` may name: those in an export, an element
 ## segment or a global initializer.
@@ -1475,9 +1551,8 @@ fn make_env(m Module) ModEnv
     mut gtypes := List[int]()
     mut gmut := List[bool]()
     for im in m.imports
-        ti := imp_func_type(im.desc)
-        if ti >= 0
-            ftypes.push(ti)
+        if imp_kind(im.desc) == 0
+            ftypes.push(imp_func_type(im.desc))
         elif imp_kind(im.desc) == 1
             tables.push(imp_table_elem(im.desc))
         elif imp_kind(im.desc) == 3
@@ -1492,26 +1567,29 @@ fn make_env(m Module) ModEnv
         gtypes.push(val_byte(g.gtype.ty))
         gmut.push(g.gtype.mutable)
     mut elems := List[int]()
-    mut refs := List[int]()
+    mut refs := Set[int]()
     for e in m.exports
         if e.kind == ExternKind.Func
-            refs.push(e.index)
+            refs.add(e.index)
     for g in m.globals
         const_refs(g.init, mut refs)
     for sg in m.elems
         elems.push(val_byte(sg.reftype))
         for f in sg.funcs
-            refs.push(f)
+            refs.add(f)
         for x in sg.exprs
             const_refs(x, mut refs)
     ModEnv(
         types: m.functypes,
+        params: [vbytes(ft.params) for ft in m.functypes],
+        results: [vbytes(ft.results) for ft in m.functypes],
         ftypes: ftypes,
         tables: tables,
         gtypes: gtypes,
         gmut: gmut,
         mems: imported(m, 2) + m.mems.len(),
         datas: m.datas.len(),
+        counted: m.datacount != none,
         elems: elems,
         refs: refs,
     )
@@ -1900,10 +1978,15 @@ fn pop_expect(mut k Checker, want int, where str) ! WasmError
     if got != want and got != 0 and want != 0
         return inv("{where}: type mismatch, expected {tname(want)} but found {tname(got)}")
 
+## Pops `ts`, last first. Once the stack is down to an unreachable block's
+## start every further pop gives the unknown type, so the rest need no look.
 fn pop_vals(mut k Checker, ts List[int], where str) ! WasmError
     mut i := ts.len()
     while i > 0
         i -= 1
+        f := k.ctrls[k.ctrls.len() - 1]
+        if f.unreach and k.vals.len() == f.height
+            return
         pop_expect(mut k, ts[i], where)?
 
 ## Pops like `pop_vals` and gives what was popped, an unknown type staying unknown.
@@ -1951,18 +2034,24 @@ fn block_sig(bt int, cx ModEnv, where str) BlockSig ! WasmError
     if bt < 0
         return BlockSig(ins: List[int](), outs: [bt & 0x7f])
     check_index(bt, cx.types.len(), "type", where)?
-    ft := cx.types[bt]
-    BlockSig(ins: vbytes(ft.params), outs: vbytes(ft.results))
+    BlockSig(ins: cx.params[bt], outs: cx.results[bt])
 
-fn local_ty(params List[int], decls List[LocalDecl], idx int) int
+## The type of local `idx`, which is in range: a parameter, or the declaration
+## whose running total `ends` first passes it (a binary search, so a body with
+## many declarations is not slow to check).
+fn local_ty(params List[int], decls List[LocalDecl], ends List[int], idx int) int
     if idx < params.len()
         return params[idx]
-    mut rest := idx - params.len()
-    for d in decls
-        if rest < d.count
-            return val_byte(d.ty)
-        rest -= d.count
-    -1
+    rest := idx - params.len()
+    mut lo := 0
+    mut hi := ends.len() - 1
+    while lo < hi
+        mid := (lo + hi) / 2
+        if rest < ends[mid]
+            hi = mid
+        else
+            lo = mid + 1
+    val_byte(decls[lo].ty)
 
 fn is_ref(t int) bool
     t == 0x70 or t == 0x6f
@@ -1977,8 +2066,14 @@ fn check_body(b Body, ft FuncType, cx ModEnv, where str) ! WasmError
     params := vbytes(ft.params)
     results := vbytes(ft.results)
     mut nlocals := params.len()
+    mut ends := List[int]()
     for d in b.locals
+        if d.count < 0 or d.count > 0xFFFFFFFF
+            return inv("{where}: a count of locals {d.count} is outside 0 to 2^32-1")
         nlocals += d.count
+        ends.push(nlocals - params.len())
+        if nlocals - params.len() > 0xFFFFFFFF
+            return inv("{where}: more than 2^32-1 locals")
     mut k := Checker(vals: List[int](), ctrls: List[Frame]())
     k.ctrls.push(Frame(op: 0, start: List[int](), end: results, height: 0, unreach: false))
     mut closed := false
@@ -1989,9 +2084,13 @@ fn check_body(b Body, ft FuncType, cx ModEnv, where str) ! WasmError
             return inv("{where}: an instruction is malformed")
         if closed
             return inv("{where}: instructions after the final end")
+        if k.vals.len() > MAX_STACK
+            return inv("{where}: more than {MAX_STACK} values on the operand stack")
         if op == 1
             continue
         if op == 2 or op == 3 or op == 4
+            if not is_blocktype(imm[0])
+                return inv("{where}: {imm[0]} is not a block type")
             if op == 4
                 pop_expect(mut k, 0x7f, where)?
             bsig := block_sig(imm[0], cx, where)?
@@ -2039,12 +2138,12 @@ fn check_body(b Body, ft FuncType, cx ModEnv, where str) ! WasmError
             set_unreachable(mut k)
         elif op == 0x10 or op == 0x12
             check_index(imm[0], cx.ftypes.len(), "function", where)?
-            ct := cx.types[cx.ftypes[imm[0]]]
-            if op == 0x12 and not same_types(vbytes(ct.results), results)
+            ct := cx.ftypes[imm[0]]
+            if op == 0x12 and not same_types(cx.results[ct], results)
                 return inv("{where}: type mismatch, a tail call must give the caller's results")
-            pop_vals(mut k, vbytes(ct.params), where)?
+            pop_vals(mut k, cx.params[ct], where)?
             if op == 0x10
-                push_vals(mut k, vbytes(ct.results))
+                push_vals(mut k, cx.results[ct])
             else
                 set_unreachable(mut k)
         elif op == 0x11 or op == 0x13
@@ -2052,13 +2151,13 @@ fn check_body(b Body, ft FuncType, cx ModEnv, where str) ! WasmError
             check_index(imm[1], cx.tables.len(), "table", where)?
             if cx.tables[imm[1]] != 0x70
                 return inv("{where}: call_indirect needs a funcref table")
-            ct := cx.types[imm[0]]
-            if op == 0x13 and not same_types(vbytes(ct.results), results)
+            ct := imm[0]
+            if op == 0x13 and not same_types(cx.results[ct], results)
                 return inv("{where}: type mismatch, a tail call must give the caller's results")
             pop_expect(mut k, 0x7f, where)?
-            pop_vals(mut k, vbytes(ct.params), where)?
+            pop_vals(mut k, cx.params[ct], where)?
             if op == 0x11
-                push_vals(mut k, vbytes(ct.results))
+                push_vals(mut k, cx.results[ct])
             else
                 set_unreachable(mut k)
         elif op == 0x1A
@@ -2075,13 +2174,15 @@ fn check_body(b Body, ft FuncType, cx ModEnv, where str) ! WasmError
         elif op == 0x1C
             if imm.len() != 1
                 return inv("{where}: select takes one type")
+            if not is_valtype(imm[0])
+                return inv("{where}: select needs a value type")
             pop_expect(mut k, 0x7f, where)?
             pop_expect(mut k, imm[0], where)?
             pop_expect(mut k, imm[0], where)?
             k.vals.push(imm[0])
         elif op >= 0x20 and op <= 0x22
             check_index(imm[0], nlocals, "local", where)?
-            lty := local_ty(params, b.locals, imm[0])
+            lty := local_ty(params, b.locals, ends, imm[0])
             if op == 0x20
                 k.vals.push(lty)
             elif op == 0x21
@@ -2109,7 +2210,7 @@ fn check_body(b Body, ft FuncType, cx ModEnv, where str) ! WasmError
         elif op >= 0x28 and op <= 0x3E
             if cx.mems == 0
                 return inv("{where}: {op_name(op)} needs a memory, and the module has none")
-            if imm[0] > mem_nat(op)
+            if imm[0] < 0 or imm[0] > mem_nat(op)
                 return inv("{where}: alignment must not be larger than natural")
             if op <= 0x35
                 pop_expect(mut k, 0x7f, where)?
@@ -2155,10 +2256,10 @@ fn check_body(b Body, ft FuncType, cx ModEnv, where str) ! WasmError
             if nat >= 0
                 if cx.mems == 0
                     return inv("{where}: {op_name(op)} needs a memory, and the module has none")
-                if imm[0] > nat
+                if imm[0] < 0 or imm[0] > nat
                     return inv("{where}: alignment must not be larger than natural")
             lanes := simd_lanes(sub)
-            if lanes > 0 and imm[imm.len() - 1] >= lanes
+            if lanes > 0 and (imm[imm.len() - 1] < 0 or imm[imm.len() - 1] >= lanes)
                 return inv("{where}: invalid lane index")
             if sub == 13
                 for j in 0..ins.data.len()
@@ -2179,6 +2280,8 @@ fn check_bulk(mut k Checker, sub int, imm List[int], cx ModEnv, where str) ! Was
         if cx.mems == 0
             return inv("{where}: {op_name(0xFC0000 + sub)} needs a memory, and the module has none")
         if sub == 8
+            if not cx.counted
+                return inv("{where}: memory.init needs the module's data count")
             check_index(imm[0], cx.datas, "data segment", where)?
         else
             check_index(imm[0], 1, "memory", where)?
@@ -2186,6 +2289,8 @@ fn check_bulk(mut k Checker, sub int, imm List[int], cx ModEnv, where str) ! Was
             check_index(imm[1], 1, "memory", where)?
         pop_vals(mut k, [0x7f, 0x7f, 0x7f], where)?
     elif sub == 9
+        if not cx.counted
+            return inv("{where}: data.drop needs the module's data count")
         check_index(imm[0], cx.datas, "data segment", where)?
     elif sub == 12
         check_index(imm[0], cx.elems.len(), "element segment", where)?
@@ -2225,27 +2330,35 @@ fn check_bulk(mut k Checker, sub int, imm List[int], cx ModEnv, where str) ! Was
 pub fn validate(m Module) ! WasmError
     c := counts_of(m)
     cx := make_env(m)
+    for i in 0..m.functypes.len()
+        ft := m.functypes[i]
+        if ft.params.len() > MAX_ARITY or ft.results.len() > MAX_ARITY
+            return inv("type {i}: more than {MAX_ARITY} parameters or results")
     for i in 0..m.imports.len()
         im := m.imports[i]
         where := "import {i} ({im.module}.{im.name})"
-        ti := imp_func_type(im.desc)
-        if ti >= 0
-            check_index(ti, c.types, "type", where)?
         kind := imp_kind(im.desc)
+        if kind == 0
+            check_index(imp_func_type(im.desc), c.types, "type", where)?
+        if kind == 1 and not is_ref(imp_table_elem(im.desc))
+            return inv("{where}: a table's element type must be funcref or externref")
         if kind == 1 or kind == 2
             cap := if kind == 2 then 65536 else 0xFFFFFFFF
             check_limits(imp_limits(im.desc), where, cap)?
     for i in 0..m.funcs.len()
         check_index(m.funcs[i], c.types, "type", "function {i}")?
     for t in m.tables
+        if not is_ref(val_byte(t.elem))
+            return inv("table: the element type must be funcref or externref")
         check_limits(t.limits, "table", 0xFFFFFFFF)?
     for l in m.mems
         check_limits(l, "memory", 65536)?
     if c.mems > 1
         return inv("the module has {c.mems} memories; one is allowed")
+    imported_globals := imported(m, 3)
     for i in 0..m.globals.len()
         g := m.globals[i]
-        check_const(g.init, val_byte(g.gtype.ty), "global {i}", cx, imported(m, 3) + i)?
+        check_const(g.init, val_byte(g.gtype.ty), "global {i}", cx, imported_globals + i)?
     mut names := Set[str]()
     for e in m.exports
         if not names.add(e.name)
@@ -2264,6 +2377,10 @@ pub fn validate(m Module) ! WasmError
     for i in 0..m.elems.len()
         e := m.elems[i]
         where := "element segment {i}"
+        if e.flags < 0 or e.flags > 7
+            return inv("{where}: {e.flags} is not an element segment form")
+        if not is_ref(val_byte(e.reftype))
+            return inv("{where}: the element type must be funcref or externref")
         if (e.flags & 1) == 0
             check_index(e.table, c.tables, "table", where)?
             check_const(e.offset, 0x7f, where, cx, c.globals)?
@@ -2279,6 +2396,8 @@ pub fn validate(m Module) ! WasmError
     for i in 0..m.datas.len()
         d := m.datas[i]
         where := "data segment {i}"
+        if d.flags < 0 or d.flags > 2
+            return inv("{where}: {d.flags} is not a data segment form")
         if d.flags != 1
             check_index(d.memory, c.mems, "memory", where)?
             check_const(d.offset, 0x7f, where, cx, c.globals)?
