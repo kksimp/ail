@@ -6572,8 +6572,8 @@ fn main()
 McpError`. It starts the program as `proc.start` does (`std.proc.4`) and speaks
 MCP (the Model Context Protocol) to it as JSON-RPC 2.0 over its standard input
 and output, one JSON message per line. A `Client` is a unique value
-(`own.uniq.1`) that owns the server process; the program is killed when the
-client is released (`std.proc.7`). Tests need no network: the server is any
+(`own.uniq.1`) that owns the server process; a server still running when
+the program ends is killed then (`std.proc.7`). Tests need no network: the server is any
 program that speaks the protocol. *(ADR 1091)*
 
 **std.mcp.2** — `connect` sends `initialize` with protocol revision
@@ -6581,7 +6581,8 @@ program that speaks the protocol. *(ADR 1091)*
 notification. A server that can't start fails with kind `Start`. *(ADR 1091)*
 
 **std.mcp.3** — `c.tools() List[Tool] ! McpError` is the server's `tools/list`,
-following `nextCursor` until there is none. `struct Tool { name str,
+following `nextCursor` until there is none, for at most 1,000 pages: a server
+that names a next page after that fails with kind `Rpc`. `struct Tool { name str,
 description str, schema Json }`; `description` is `""` and `schema` is `Null`
 when the server gives none. *(ADR 1091)*
 
@@ -6596,21 +6597,26 @@ with `args` (a `Json` object) as the arguments. It returns the reply's
 
 **std.mcp.6** — A line from the server that is not JSON, has no `id` or has an
 `id` other than the pending request's is skipped, so notifications and log
-lines don't disturb a call. A reply with an `error` member fails with kind
-`Rpc`; the message is the server's text and `(code N)`. *(ADR 1091)*
+lines don't disturb a call; an `id` that is not a whole number (text, a
+fraction, `1e300`) is another id. A reply with an `error` member fails with kind
+`Rpc`; the message is the server's text and `(code N)`, with `N` 0 when the
+code is not a whole number. Nothing a server sends traps the client. *(ADR 1091)*
 
 **std.mcp.7** — `McpError` is an error with `kind McpKind` and `message str`
 (ADR 1068). `enum McpKind` has the variants `Start`, `Rpc`, `Tool` and
 `Timeout`; a server that has exited fails with `Timeout`, not a kind of its
 own. A request
-waits at most 30 seconds for its reply (`c.set_timeout(ms int)` changes it);
+waits at most 30 seconds for its reply (`c.set_timeout(ms int)` changes it),
+counted from when it was sent: lines that are skipped (`std.mcp.6`) do not
+extend the wait;
 when the time runs out or the server has exited it fails with kind `Timeout`,
 and the message ends with ` (server stderr: ...)`, the first ten lines the
 server wrote to its standard error joined with ` | `, when there are any.
 *(ADR 1091)*
 
 **std.mcp.8** — `c.close()` takes the client with `move` and closes the server's
-standard input; the server is then killed as in `std.mcp.1`. *(ADR 1091)*
+standard input; a server that does not end then is killed when the program
+ends (`std.proc.7`), not before. *(ADR 1091)*
 
 ```ail norun rules=std.mcp.1,std.mcp.2,std.mcp.3,std.mcp.4,std.mcp.5,std.mcp.6,std.mcp.7,std.mcp.8
 use std.mcp
