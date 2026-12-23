@@ -594,6 +594,23 @@ below the frame is drawn as with `radius` and `strength` alone, at no cost;
 above 0 it doubles the samples of the occlusion pass. The strength and radius
 are floats 20 and 21 of `scene.occlusion_block`. *(ADR 1731)*
 
+**std.gfx3d.62** — `Light.shafts`, 0 by default, lets the air show the sun's
+light: shafts where the sun comes past what casts shadows, and haze in the
+open. It needs `shadows` and a camera with an eye; `scene.shafts()` says
+whether it applies. Each pixel's sight line is asked at `SHAFT_STEPS` (12)
+places, evenly spaced over its first `light.shaft_reach()` world units or as
+far as the surface it meets, whether the sun reaches the place: one texel of
+the shadow map (std.gfx3d.14, .43), with no softening. The first place lies
+`shaft_start(x, y)` of a step along, one of sixteen values over any 4 by 4
+pixels. The pixel then gains `light.shaft_light(towards, far, seen)`: the sun's
+color times `diffuse`, `shafts`, the share of places reached, the length asked
+as a share of the reach, and `shaft_glare`, which is 0.25 across and away from
+the sun and rises to 1 straight towards it. `shaft_reach()` is
+`shadow_reach`, or `SHAFT_REACH` (60) without one. The light is added after
+the grade and the fog, as halos are (std.gfx3d.59), and over the background
+and a drawn sky too. Lamps' shadows take no part. `shaft_block(scene, lm)` is
+the 12 floats a GPU works from. *(ADR 1732)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -1303,4 +1320,34 @@ fn main() ! render.RenderError
     scene.occlusion = gfx3d.Occlusion(radius: 1.0, contact: 1.5)
     seated := r.render(scene, 128, 128)?
     print(soft.pixel(64, 68) != seated.pixel(64, 68))
+```
+
+```ail rules=std.gfx3d.62
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    roof := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(6.0, 7.0, 2.0),
+        color: 0x404040,
+        scale: gfx3d.v3(12.0, 0.5, 22.0),
+    )
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.0, -12.0), gfx3d.v3(0.0, 2.0, 14.0), 60.0, 1.0),
+        [roof],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.0, -1.0, 0.1).unit(),
+        ambient: 0.0,
+        diffuse: 1.0,
+        shadows: true,
+        shafts: 2.0,
+    )
+    img := r.render(scene, 128, 128)?
+    # The air under the roof is darker than the air in the sun.
+    print(img.pixel(20, 60) != img.pixel(100, 60))
 ```
