@@ -19,6 +19,8 @@ struct Clash
     ## The trait of each `impl` block and of each trait declaration, by file: its key.
     impl_traits List[List[str]]
     own_traits List[List[str]]
+    ## The trait a generated source's methods are for, by file: its key, or "" for a source nobody generated.
+    made_for List[str]
     ## The traits each trait requires.
     supers Map[str, List[str]]
     ## The function being lowered, and the trait that gives it to its type or "".
@@ -26,7 +28,7 @@ struct Clash
     here str
 
 fn new_clash() Clash
-    Clash(split: {}, calls: {}, impl_traits: [], own_traits: [], supers: {}, here_fn: "", here: "")
+    Clash(split: {}, calls: {}, impl_traits: [], own_traits: [], made_for: [], supers: {}, here_fn: "", here: "")
 
 ## Find the types with two methods of one name, before any method is declared.
 fn Lower.find_clashes(mut self, srcs List[Source])
@@ -42,6 +44,10 @@ fn Lower.find_clashes(mut self, srcs List[Source])
             if k < lazy.from or srcs[k].module != ""
                 mine.add(trait_key(t.name))
             traits.clash.supers[trait_key(t.name)] = [trait_key(s.name) for s in t.supers]
+    made := derived_impls(srcs)
+    for k in 0..srcs.len()
+        label := srcs[k].path.strip_prefix("gen:impl:") else ""
+        traits.clash.made_for.push(made.get("{srcs[k].module}|{label}") else "")
     for k in 0..srcs.len()
         enter_file(k)
         self.note_sources(srcs[k].prog, k, mine, mut sources)
@@ -68,7 +74,7 @@ fn Lower.note_sources(self, p ast.Program, k int, mine Set[str], mut sources Map
     for f in p.fns
         if f.within == ast.Within.TopLevel
             if o := f.owner
-                add_source("{owner_of(o.name, prefix)}.{f.name}", "", mut sources)
+                add_source("{owner_of(o.name, prefix)}.{f.name}", traits.clash.made_for[k], mut sources)
     for i in 0..p.impls.len()
         im := p.impls[i]
         t := traits.clash.impl_traits[k][i]
@@ -81,6 +87,16 @@ fn Lower.note_sources(self, p ast.Program, k int, mine Set[str], mut sources Map
             for m in tr.methods
                 if p.fns[m].body != none
                     add_source("{owner}.{p.fns[m].name}", t, mut sources)
+
+## The trait of each `impl` a generator can write the methods of, by `MODULE|TYPE.TRAIT` as its source is labelled.
+fn Lower.derived_impls(self, srcs List[Source]) Map[str, str]
+    mut out := Map[str, str]()
+    for k in 0..srcs.len()
+        for i in 0..srcs[k].prog.impls.len()
+            im := srcs[k].prog.impls[i]
+            t := im.trait_name.split(".").last() else ""
+            out["{srcs[k].module}|{im.target.name}.{t}"] = traits.clash.impl_traits[k][i]
+    out
 
 fn add_source(key str, from str, mut sources Map[str, List[str]])
     mut all := sources.get(key) else []
@@ -163,7 +179,8 @@ fn Lower.method_trait(self, f ast.FnDecl) str
         InImpl(i) => traits.clash.impl_traits[file].get(i) else ""
         # A default method, given to the type by `program_fns`.
         InTrait(i) => traits.clash.own_traits[file].get(i) else ""
-        TopLevel => ""
+        # A generated method is written as the type's own.
+        TopLevel => traits.clash.made_for.get(file) else ""
 
 ## The part of a method's key after `T.name`: `#Trait` when the type has another method of that name.
 fn Lower.clash_mark(self, f ast.FnDecl, key str) str
