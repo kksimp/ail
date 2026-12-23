@@ -655,6 +655,8 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
             k := emit(mut m, 169, b.float_t, [named, b.one, b.zero])
             rgb_given = emit(mut m, 142, b.v3, [rgb_given, k])
         shaded = emit(mut m, 129, b.v3, [shaded, rgb_given])
+    if lit
+        shaded = fogged(mut m, b, d, lamps, glsl, shaded)
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])
@@ -676,6 +678,37 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+## `shaded`, clamped to 1, behind the frame's fog (std.gfx3d.38): as
+## `soft.fill_triangle`. A density of 0, or an eye at no place, leaves it be.
+fn fogged(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
+    fog := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c3])])
+    haze := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c4])])
+    at := emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2])
+    # GLSL.std.450 Length 66, FMax 40, FMin 37, Exp 27.
+    length := emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 131, b.v3, [at, world])])
+    past := emit(mut m, 131, b.float_t, [length, emit(mut m, 81, b.float_t, [fog, 3])])
+    far := emit(mut m, 12, b.float_t, [glsl, 40, past, b.zero])
+    up := emit(mut m, 12, b.float_t, [glsl, 40, emit(mut m, 81, b.float_t, [world, 1]), b.zero])
+    drop := emit(mut m, 127, b.float_t, [emit(mut m, 133, b.float_t, [
+        emit(mut m, 81, b.float_t, [haze, 1]),
+        up,
+    ])])
+    thick := emit(mut m, 133, b.float_t, [
+        emit(mut m, 81, b.float_t, [haze, 0]),
+        emit(mut m, 12, b.float_t, [glsl, 27, drop]),
+    ])
+    gone := emit(mut m, 127, b.float_t, [emit(mut m, 133, b.float_t, [thick, far])])
+    some := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [glsl, 27, gone])])
+    placed := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [eye, 3]), b.zero])
+    amount := emit(mut m, 169, b.float_t, [placed, some, b.zero])
+    ones := emit(mut m, 80, b.v3, [b.one, b.one, b.one])
+    clamped := emit(mut m, 12, b.v3, [glsl, 37, shaded, ones])
+    color := emit(mut m, 79, b.v3, [fog, fog, 0, 1, 2])
+    mixed := emit(mut m, 142, b.v3, [emit(mut m, 131, b.v3, [color, clamped]), amount])
+    emit(mut m, 129, b.v3, [clamped, mixed])
 
 ## The layers of a ground mixed by the weights at set 2, each weighing its
 ## weight times its alpha, the first where nothing weighs (std.gfx3d.34): as
@@ -862,6 +895,8 @@ fn decorate_lamps(mut m Module, l Lamps)
     m.op(72, [l.frame_t, 0, 35, 0])
     m.op(72, [l.frame_t, 1, 35, 16])
     m.op(72, [l.frame_t, 2, 35, 32])
+    m.op(72, [l.frame_t, 3, 35, 1056])
+    m.op(72, [l.frame_t, 4, 35, 1072])
     m.op(71, [l.frame, 34, 1])
     m.op(71, [l.frame, 33, 3])
 
@@ -870,7 +905,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     m.op(43, [b.int_t, l.count, 32])
     m.op(30, [l.lamp_t, b.v4, b.v4])
     m.op(28, [l.lamps_t, l.lamp_t, l.count])
-    m.op(30, [l.frame_t, b.v4, b.v4, l.lamps_t])
+    m.op(30, [l.frame_t, b.v4, b.v4, l.lamps_t, b.v4, b.v4])
     m.op(32, [l.frame_ptr, 2, l.frame_t])
     m.op(59, [l.frame_ptr, l.frame, 2])
     m.op(32, [l.u_v4, 2, b.v4])

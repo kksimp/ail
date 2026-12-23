@@ -255,6 +255,13 @@ bent instance is drawn without layers. The smaller sizes of a weight picture are
 the plain mean of its numbers. A texture of layers cannot be updated, only
 removed. *(ADR 1692)*
 
+**std.gfx3d.38** — `Scene.fog` is haze between the eye and the surfaces: at a
+distance past `start` from the camera a surface's color is mixed with the fog's
+by `1 - exp(-density * (distance - start))`, the density multiplied by
+`exp(-falloff * y)` at a surface `y` above 0. It applies to what the lights,
+maps and `glow` make of a surface; the background is not fogged, so a program
+gives it the fog's color. A camera without an eye has no fog. *(ADR 1692)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -518,6 +525,16 @@ fn main()
     ground.weights = r.add_weights(splat)
     ground.tile = 16.0
     print(ground.layers != none)
+```
+
+```ail rules=std.gfx3d.38
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 10.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.6)
+    mut world := gfx3d.scene(cam, [], 0xb0c0d0)
+    world.fog = gfx3d.Fog(color: 0xb0c0d0, density: 0.02, start: 30.0)
+    print(world.needs_lamps())
 ```
 
 ```ail rules=std.gfx3d.21,std.gfx3d.22
