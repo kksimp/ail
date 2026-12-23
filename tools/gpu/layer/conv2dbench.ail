@@ -31,10 +31,10 @@ fn row(dev gpu.Device, cv conv.Conv, name str, s conv.Shape2) ! gpu.GpuError
     b := dev.buffer(4 * s.heads)?
     out := dev.buffer(4 * (oh * ow).max(keys) * s.heads)?
     mut line := "{name}: {gmacs:.3} G"
-    for kind in [conv.Kind2(), conv.Kind2(f16: true), conv.Kind2(f16: true, half: true)]
+    for kind in [conv.Kind2(), conv.Kind2(f16: true), conv.Kind2(f16: true, split: true), conv.Kind2(f16: true, half: true)]
         c := conv.open2(dev, kind)?
         ms := best(dev, c.job(if kind.f16 then wh else wf, x, b, b, out, s)?)?
-        label := if kind.half then "half" elif kind.f16 then "f16" else "f32"
+        label := if kind.half then "half" elif kind.split then "split" elif kind.f16 then "f16" else "f32"
         line = "{line}; {label} {ms:.3} ms ({gmacs * 1000.0 / ms:.0} G/s)"
     j := cv.job(wf, x, b, b, b, b, out, conv.Shape(
         n: keys,
