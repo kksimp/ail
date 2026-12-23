@@ -43,8 +43,10 @@ fn main() ! font.FontError
 ```
 
 **std.font.4** — WOFF 1 (`wOFF`) is unpacked in memory (each table inflated with
-`compress.unzlib`) and read as the font it holds. WOFF 2 (`wOF2`) is `Unsupported`: its `glyf`
-and `hmtx` tables are transformed. *(ADR 1434)*
+`compress.unzlib`) and read as the font it holds. A file of no tables or of more than 4095, and a
+compressed table that is not as long as its directory states, is `Corrupt`; tables that unpack to
+more than 256 MiB together are `Unsupported`. WOFF 2 (`wOF2`) is `Unsupported`: its `glyf` and
+`hmtx` tables are transformed. *(ADR 1434)*
 
 ```ail norun rules=std.font.4
 fn main() ! font.FontError
@@ -78,7 +80,9 @@ negative to bring them closer. It sums the pair adjustments (the x advances of b
 records) of the GPOS lookups of every `kern` feature, in lookup order (the first matching
 subtable of a lookup, formats 1 and 2, extension lookups followed). Without GPOS `kern`, it is
 the format 0 horizontal subtable of the `kern` table. Contextual kerning and the variation
-deltas of a GPOS value are not read. *(ADR 1434)*
+deltas of a GPOS value are not read. So that a damaged font cannot make each pair slow, a feature
+table is read once, at most 65536 lookup indexes are read, and lookups are taken, in order, while
+they hold at most 4096 subtables together. *(ADR 1434)*
 
 ```ail norun rules=std.font.7
 fn main() ! font.FontError
@@ -106,7 +110,9 @@ name_id)`. `f.with_axes({"wght": 650.0})` gives the font set to those values: ea
 to its axis, an axis not named stays at its default, a tag the font has no axis for is ignored,
 and the value is normalized and mapped through `avar`. Advances follow `HVAR` (item variation
 store, with or without an advance mapping), rounded to the nearest unit; a font without `HVAR`
-keeps its default advances, and kerning and line metrics do not vary. *(ADR 1434)*
+keeps its default advances, and kerning and line metrics do not vary. A font that states more
+than 256 axes is read as having none; an item variation store whose axis count is not the font's,
+or of more than 4096 regions, changes no advance. *(ADR 1434)*
 
 ```ail norun rules=std.font.9
 fn main() ! font.FontError
@@ -151,8 +157,9 @@ off point (`on` false) is a quadratic control point, and two in a row have an on
 between them. A composite glyph is resolved: each part through its offset and its scale, `x`/`y`
 scale or 2x2 transform, nested up to 8 deep (a deeper part is left out); a part placed by point
 matching is placed with no offset. The outline is empty for a glyph with no shape, a glyph id
-outside the font, a CFF font (`f.cff`) and a damaged glyph; it never traps. `gvar` variations
-are not applied. *(ADR 1627)*
+outside the font, a CFF font (`f.cff`) and a damaged glyph; it never traps. One outline reads at
+most 262144 points and composite parts together, and what is past that is left out. `gvar`
+variations are not applied. *(ADR 1627)*
 
 ```ail norun rules=std.font.12
 fn main() ! font.FontError
@@ -166,7 +173,8 @@ fn main() ! font.FontError
 `width` places them (advances and kerning, `std.font.8`) and filled by the nonzero rule, each
 pixel covered by the exact area of the shape in it (curves cut into lines within a third of a
 pixel). The pen origin, the left end of the baseline, is at column `-left`, row `-top`; `top` is
-negative for text above the baseline. `f.mask_at(text, size, x)` starts the pen `x` (0 to 1) into
+negative for text above the baseline. A mask that would have more than
+67108864 pixels, or start further than that from the origin, is empty (0 x 0). `f.mask_at(text, size, x)` starts the pen `x` (0 to 1) into
 the first pixel. Text with no shape gives a 0 x 0 mask. *(ADR 1627)*
 
 **std.font.14** — `font.stroke(m, width) Mask` is the shapes of `m` grown by `width` pixels, round
