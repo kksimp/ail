@@ -1543,7 +1543,8 @@ class GpuWindow : Control
         Pads.Poll();
         double dt = g.since.Elapsed.TotalSeconds;
         g.since.Reset(); g.since.Start();
-        Reply(id, dt, "w " + g.gen.ToString(CultureInfo.InvariantCulture) + " " + g.buf);
+        uint gen = g.gen; // a local: CS1690 on a field of a Control
+        Reply(id, dt, "w " + gen.ToString(CultureInfo.InvariantCulture) + " " + g.buf);
     }
 }
 

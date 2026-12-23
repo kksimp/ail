@@ -60,11 +60,10 @@ fn nn_mm32p(out List[int], q List[int], qb int, rep int, qs int, k int, w int, n
             mb := mc.min(rep - i0)
             mm32p_pack(pa, qd + 8 * i0 * qs, mb, k, qs)
             store64(blk + 24, mb)
-            for jp in 0..np
-                store64(blk, d + 8 * (i0 * n + 16 * jp))
-                store64(blk + 8, pa)
-                store64(blk + 16, w + 64 * k * jp)
-                vec_mm32f(blk)
+            store64(blk, d + 8 * i0 * n)
+            store64(blk + 8, pa)
+            store64(blk + 16, w)
+            mm32_run(blk, np, 128, 64 * k, false)
             i0 += mb
         return
     while i0 < rep
@@ -73,14 +72,13 @@ fn nn_mm32p(out List[int], q List[int], qb int, rep int, qs int, k int, w int, n
         while p0 < k
             kb := kc.min(k - p0)
             mm32p_pack(pa, qd + 8 * (i0 * qs + p0), mb, kb, qs)
-            for jp in 0..np
-                store64(blk, cb + 64 * jp)
-                store64(blk + 8, pa)
-                store64(blk + 16, w + 64 * (k * jp + p0))
-                store64(blk + 24, mb)
-                store64(blk + 32, kb)
-                store64(blk + 72, if p0 > 0 then 1 else 0)
-                vec_mm32f(blk)
+            store64(blk, cb)
+            store64(blk + 8, pa)
+            store64(blk + 16, w + 64 * p0)
+            store64(blk + 24, mb)
+            store64(blk + 32, kb)
+            store64(blk + 72, if p0 > 0 then 1 else 0)
+            mm32_run(blk, np, 64, 64 * k, false)
             p0 += kb
         if n16 == n
             vec_widen(d + 8 * i0 * n, cb, mb * n)

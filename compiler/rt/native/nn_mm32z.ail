@@ -1,0 +1,67 @@
+## The panels of `mm32_panels`, `mm32_panels_packed`, `mm32_conv` and `attend_full_f32` run on AVX-512 where the CPU has
+## it (runtime dispatch over the x86-64-v3 baseline, ADR 0005): two panels of sixteen rows at once, the same chains, so the
+## same bits as `vec_mm32f` and `vec_mm32c`.
+
+## Runs `np` panels of the block `blk` (its words 0 and 2 those of the first): a panel's sums start `cs` bytes after the
+## last one's (128 when word 9 is 2, else 64) and its run `bs` bytes after. `near`: `vec_mm32c`'s block. Words 10 and 11
+## are written.
+fn mm32_run(blk int, np int, cs int, bs int, near bool)
+    c := load64(blk)
+    b := load64(blk + 16)
+    z := mm32_z()
+    store64(blk + 88, bs)
+    mut jp := 0
+    while jp < np
+        store64(blk, c + cs * jp)
+        store64(blk + 16, b + bs * jp)
+        take := if z then 2.min(np - jp) else 1
+        store64(blk + 80, take)
+        if z and near
+            vec_mm32cz(blk)
+        elif z
+            vec_mm32z(blk)
+        elif near
+            vec_mm32c(blk)
+        else
+            vec_mm32f(blk)
+        jp += take
+
+## True where the AVX-512 kernels run: x86-64 with AVX512F, unless `AIL_AVX512=0` (for timing the two against each other).
+## Bits 8 and 9 of `DOTPROD_OK` (bdp.ail) keep the answer: 0 not asked yet, 1 yes, 2 no. Only the time changes.
+fn mm32_z() bool
+    p := global(DOTPROD_OK)
+    mut v := load64(p).shr(8).bit_and(3)
+    if v == 0
+        t := target()
+        e := env_raw("AIL_AVX512")
+        off := str_addr(e) != 0 and load64(str_addr(e)) == 1 and load8(str_addr(e) + 16) == 48
+        v = if (t == 0 or t == 3) and not off and z512_ok() == 1 then 1 else 2
+        dp_bits(-769, v.shl(8))
+    v == 1
+
+## Word 10 panels of `vec_mm32f`'s block, their runs word 11 bytes apart and their sums side by side. x86-64 assembles it
+## (compiler/x64/kernels_mm32z.ail); this body is the definition it equals bit for bit.
+fn vec_mm32z(blk int)
+    c := load64(blk)
+    b := load64(blk + 16)
+    for q in 0..load64(blk + 80)
+        store64(blk, c + (if load64(blk + 72) == 2 then 128 else 64) * q)
+        store64(blk + 16, b + load64(blk + 88) * q)
+        vec_mm32f(blk)
+
+## The same for `vec_mm32c`'s block.
+fn vec_mm32cz(blk int)
+    c := load64(blk)
+    b := load64(blk + 16)
+    for q in 0..load64(blk + 80)
+        store64(blk, c + 64 * q)
+        store64(blk + 16, b + load64(blk + 88) * q)
+        vec_mm32c(blk)
+
+## 1 when the CPU has AVX512F and the system saves its registers, else 0: assembled on x86-64 as a CPUID check (called
+## once, `mm32_z` keeps the answer); the other targets do not call it. A loop, as `vnni_ok`, so that the call is not folded.
+fn z512_ok() int
+    mut e := os_envp()
+    while load64(e) != 0
+        e += 8
+    0

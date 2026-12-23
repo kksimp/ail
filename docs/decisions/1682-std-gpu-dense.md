@@ -109,10 +109,52 @@ fused multiply-adds from threadgroup memory. The same card, `densebench.ail` wit
 | plain 128 x 128 | 2.74 | 2.77 | 2.94 | 3.17 | 3.39 | 3.94 | 9.94 |
 
 A large tile reads each number fewer times; a small one makes enough threadgroups of a few tokens to fill the card. So a product
-takes 32 x 32 up to 64 tokens, 64 x 64 up to 256 and 128 x 128 above. `half` takes its SIMD-group tile, which is tensor cores, only on CUDA and
-for 33 to 256 tokens, and is f32 everywhere else off Metal. Metal keeps its tiles.
+takes 32 x 32 up to 64 tokens, 64 x 64 up to 256 and 128 x 128 above. Metal keeps its tiles. (`half` took its SIMD-group tile on CUDA for 33
+to 256 tokens until the tensor-core tiles below.)
 
 - **One plain tile for every product**: rejected, 128 x 128 takes three times as long as 32 x 32 for 8 tokens.
 - **A 16 x 32 tile up to 16 tokens** (0.78 ms on CUDA): left out, one more pipeline to compile for 0.13 ms a layer.
 - **The 64 sums of a thread cleared in one loop**: std.gpu.msl unrolls loops of up to 16 rounds, so the array stayed in memory and the CUDA
   layer took 282 ms. Two loops of 8 keep it in registers.
+
+### Tensor cores: `half` and `split` (2026-12-22, kksimp/ail#2784)
+
+Word times from a speech encoder moved by up to 0.08 s with `half`, so a caller that must match the CPU could not use tensor cores. `split`
+multiplies an f32 activation as two halves: `hi`, its first 11 bits, taken with an integer mask, and `lo = half(x - hi)`. Both products go onto one f32
+sum, so twice the tensor-core work buys 22 of 24 bits. `half` is the same kernel, `dense_coop`, with one product. It uses std.gpu.61's 16 x 16
+cooperative matrices, which are tensor-core instructions under CUDA and Vulkan both.
+
+The same card, milliseconds a layer, f16 weights, tiles as tokens x rows x columns a step:
+
+| | 32 tokens | 64 | 128 | 256 | 512 | 1,500 |
+|---|---|---|---|---|---|---|
+| CUDA, f32 (plain tiles) | 1.02 | 1.62 | 2.00 | 3.19 | 4.50 | 10.11 |
+| CUDA `split` 64 x 64 x 32 | 0.62 | 0.64 | 0.74 | 1.02 | 1.81 | 4.87 |
+| CUDA `split` 64 x 128 x 16 | 1.04 | 1.05 | 1.09 | 1.24 | 1.53 | 4.24 |
+| CUDA `split` 128 x 128 x 16 | 1.53 | 1.55 | 1.62 | 1.81 | 2.16 | 6.02 |
+| CUDA `half` 64 x 64 x 32 | 0.50 | 0.53 | 0.59 | 0.77 | 1.31 | 3.60 |
+| CUDA `half` 64 x 128 x 16 | 0.79 | 0.81 | 0.87 | 0.99 | 1.24 | 3.16 |
+| Vulkan, f32 (plain tiles) | 1.08 | 1.67 | 2.18 | 3.25 | 4.37 | 10.99 |
+| Vulkan `split` 64 x 64 x 32 | 0.68 | 0.69 | 0.76 | 0.91 | 1.66 | 4.01 |
+| Vulkan `split` 64 x 128 x 16 | 1.11 | 1.29 | 1.17 | 1.32 | 1.57 | 4.22 |
+| Vulkan `half` 64 x 64 x 32 | 0.54 | 0.55 | 0.58 | 0.67 | 1.06 | 2.48 |
+
+That table takes the threadgroups row by row. Making 8 rows of tiles together, all their tokens, lets tiles that run at the same time share weights and
+activations in the card's cache. Milliseconds a product of 1,500 tokens on CUDA, `split`, `rows x cols`:
+
+| Tile, order | 1280 x 1280 | 5120 x 1280 | 1280 x 5120 | a layer |
+|---|---|---|---|---|
+| 64 x 128 x 16, row by row | 0.368 | 1.410 | 1.318 | 4.20 |
+| 64 x 128 x 16, 8 rows | 0.346 | 1.183 | 1.242 | 3.81 |
+| 64 x 128 x 32, row by row | 0.331 | 1.143 | 1.177 | 3.64 |
+| 64 x 128 x 32, 8 rows | 0.336 | 1.120 | 1.178 | 3.64 |
+| 96 x 128 x 16, 8 rows | 0.346 | 1.112 | 1.262 | 3.76 |
+
+So `split` and `half` take 64 x 64 x 32 up to 256 tokens and 64 x 128 x 32 above, 8 rows of tiles together. Reading the same 64 columns at every
+step (no memory traffic) saves less than a tenth: what is left is work inside the threadgroup.
+
+- **`half(x)` as the high half**: rejected, NVIDIA's Vulkan compiler takes `float(half(x))` for `x`, the low half became 0 and the sums were `half`'s. The
+  mask is exact on every driver.
+- **Splitting the weights too**, for bf16's range: rejected, a third product at least for models whose bf16 weights rarely fall below 2^-14; they are rounded to half.
+- **`split` on Metal**: no tensor cores there, and f32 tiles are as fast as `half`'s.
+- **`split` by default**: a sum loses f32's last digits, and the range ends at 65504.

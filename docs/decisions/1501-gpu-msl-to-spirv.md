@@ -35,6 +35,8 @@ with no port. The modules are pure words out, tested without a device.
   32 and shuffles compute subgroup ids, so a 64-lane subgroup (AMD GCN) holds two SIMD groups. The host requires a
   subgroup size of 32 (or 64) with full subgroups through `subgroupSizeControl`; NVIDIA is always 32 and AMD RDNA can be
   set to 32. A device that can't (lavapipe runs 8 or 16) gets `std.gpu.61` for those kernels only.
+  lavapipe reports `LP_NATIVE_VECTOR_WIDTH / 32` lanes, so 32 or 64 when that is set high, but its compute shaders never run
+  more than 16 (Mesa's `lp_state_cs.c`); it is recognised by its driver id and its lanes counted as at most 16 (kksimp/ail#2570).
 - **Features** enabled where present: Vulkan 1.1 16-bit storage, 1.2 8-bit storage, `shaderFloat16`, `shaderInt8`,
   `bufferDeviceAddress`, subgroup extended types, 1.3 subgroup size control. The instance asks for Vulkan 1.3.
 - `Device.msl()` and `Device.msl_simd()` say where translated kernels, and those with SIMD-group operations, run.
@@ -52,10 +54,18 @@ with no port. The modules are pure words out, tested without a device.
 - On lavapipe the 20 std.gpu test files pass, with the non-SIMD kernels against their CPU references (quant, the
   K-format, fused, ops, ops32, prefill and decode kernels); `std_gpu_msl` covers the subset itself.
 - SIMD kernels (kquant, layer, token) are checked on a device with 32-lane subgroups (the RTX 3070).
+- **Split SIMD groups, for checks on lavapipe only** (added 2026-12-22, AI, delegated, ADR 0076; kksimp/ail#2570). With
+  `AIL_GPU_VK_SPLIT=1` lavapipe runs the SIMD kernels too: a sum, maximum, minimum or shuffle stores each thread's value in a
+  threadgroup array, waits at a workgroup barrier and reads the others'. SIMD groups of one threadgroup then reach different
+  numbers of barriers, which Vulkan leaves undefined, but lavapipe runs a threadgroup's subgroups one after the other from
+  barrier to barrier, in order. `threadgroup_barrier` and the kernel's end therefore wait round after round until the first
+  thread has counted every thread in. It is off by default: it is slow, and a program should not take a CPU for a GPU.
 - Precision: Vulkan allows 2.5 ULP for division, a `sqrt` that is not correctly rounded and an `fma` that is not fused
   (lavapipe's is not). Where the source has `#pragma METAL fp contract(off)` (the bit-exact f32 profile), every float
   result gets `NoContraction`, and f32 `/` and `sqrt` are made correctly rounded: the device result, one Newton step, then
   the nearer neighbour by exact remainders from Dekker's product, which needs only correctly rounded multiplies and adds.
+  The quotient is of the significands, and the exponents are subtracted as integers: Dekker's split multiplies by 4097, so a
+  divisor from 2^116 overflowed and the quotient was NaN (a SwiGLU gate of -81 divides by 1.5e35).
   The RTX 3070 needed it: `swiglu` and the f32 packing differed from the CPU in the last bit without it.
   `precise::divide` and `precise::sqrt` get the same forms in every source, since Metal promises them correctly rounded;
   Metal's plain `/` is not (Apple GPUs differ in the last bit), so tests of exact division use `precise::divide`.
@@ -74,4 +84,5 @@ with no port. The modules are pure words out, tested without a device.
 - **Exact division and `sqrt` with `fma`** remainders: shorter, but Vulkan does not promise a fused `fma`, and lavapipe's
   is not. **Through binary64**: needs `shaderFloat64`, which Intel Arc lacks, and is 1/64 rate on consumer NVIDIA.
 - **Emulating 32-lane SIMD groups on narrower subgroups** with threadgroup memory: barriers in the kernels' divergent
-  paths make it unsafe, and every production GPU offers 32 or 64.
+  paths make it unsafe, and every production GPU offers 32 or 64. (Kept out of every device but lavapipe, where the
+  order of execution is known; see Consequences.)

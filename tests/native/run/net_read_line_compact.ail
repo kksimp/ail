@@ -1,0 +1,41 @@
+# std.net.10: a line stays intact when the reader moves what it has not
+# consumed to the front of its buffer, however few bytes it had consumed.
+fn serve(l net.Listener, head str, part str)
+    c := l.accept() else err
+        return
+    c.write("{head}{part}") else err
+        return
+    # The rest arrives in a second read, so the reader first moves `part` down.
+    time.sleep_ms(100)
+    c.write("end\n") else err
+        return
+    c.close()
+
+fn one(head int, part int) str ! Trapped | net.NetError
+    l := net.listen("127.0.0.1:0")?
+    h := "{"h".repeat(head)}\n"
+    p := ["{i % 10}" for i in 0..part].join("")
+    t := spawn serve(l, h, p)
+    port := (l.addr().split(":")[1].to_int()) else 0
+    c := net.connect("127.0.0.1", port)?
+    first := c.read_line()?
+    second := c.read_line()?
+    t.wait()?
+    c.close()
+    l.close()
+    a := first else ""
+    b := second else ""
+    if "{a}\n" != h or b != "{p}end"
+        return "head {head} part {part}: got {b}"
+    "ok"
+
+fn main() !
+    mut bad := 0
+    for head in [0, 1, 2, 3, 6, 7, 8]
+        for part in [31, 32, 33, 40, 64, 67, 300]
+            r := one(head, part)?
+            if r != "ok"
+                bad += 1
+                if bad <= 3
+                    print(r)
+    print("bad {bad}")
