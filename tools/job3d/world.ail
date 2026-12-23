@@ -4,9 +4,12 @@
 ## the renderer's own timings, the draws and the peak memory, then what a frame
 ## costs that hands over a new large mesh or a new picture.
 ##
-##     ./ail run tools/job3d/world.ail [ITEMS [FRAMES [WIDTH HEIGHT [detail] [lit | EFFECT...]]]]
+##     ./ail run tools/job3d/world.ail [ITEMS [FRAMES [WIDTH HEIGHT [detail] [unshared] [lit | EFFECT...]]]]
 ##
-## With `detail`, far land and props are drawn with coarser meshes and the
+## With `unshared` (and ITEMS 0 for no props) the land is 324 chunks that each
+## have their own mesh, about 600,000 triangles in 200 draws in sight: what a game with little
+## repeated geometry hands a graphics card, where it matters that meshes are in
+## the card's own memory. With `detail`, far land and props are drawn with coarser meshes and the
 ## smallest props not at all (std.gfx3d.52). With `lit`, every lighting effect
 ## is on, as a game's frame has them: shadows in three steps, sky light, 16
 ## lamps, fog, tone mapping, ambient occlusion, bloom, wet ground and
@@ -116,16 +119,28 @@ fn main() ! render.RenderError
     mut r := render.open()
     mut dice := Dice(state: 20261223)
     # The land: 24 by 24 chunks of 32 m, 64 different meshes of 512 triangles.
-    chunks := 24
-    across := 32.0
+    # With `unshared`, 18 by 18 chunks of 43 m, each its own mesh of 3,042
+    # triangles: 985,608 triangles that no two draws share, about 600,000 of
+    # them in sight.
+    unshared := args.len() > 4 and args.slice(4).contains("unshared")
+    chunks := if unshared then 18 else 24
+    across := if unshared then 43.0 else 32.0
     mut ground := List[int]()
-    for k in 0..64
-        ground.push(r.add_mesh(land(
-            16,
-            across,
-            (k % 8).to_float() * across,
-            (k / 8).to_float() * across,
-        )))
+    for k in 0..(if unshared then chunks * chunks else 64)
+        if unshared
+            ground.push(r.add_mesh(land(
+                39,
+                across,
+                (k % chunks).to_float() * across,
+                (k / chunks).to_float() * across,
+            )))
+        else
+            ground.push(r.add_mesh(land(
+                16,
+                across,
+                (k % 8).to_float() * across,
+                (k / 8).to_float() * across,
+            )))
     # 24 prop meshes and 48 pictures.
     mut props := List[int]()
     for k in 0..24
@@ -162,7 +177,7 @@ fn main() ! render.RenderError
     for j in 0..chunks
         for i in 0..chunks
             items.push(gfx3d.Instance(
-                mesh: ground[(j % 8) * 8 + i % 8],
+                mesh: ground[(if unshared then j * chunks + i else (j % 8) * 8 + i % 8)],
                 at: gfx3d.v3(i.to_float() * across, 0.0, j.to_float() * across),
                 color: 0xffffff,
                 texture: skins[(i + j) % 4],
@@ -194,7 +209,7 @@ fn main() ! render.RenderError
         shadows: true,
         shadow_reach: 60.0,
     )
-    print("{r.backend()}: {items.len()} items, 88 meshes, 48 pictures, {w}x{h}, {frames} frames")
+    print("{r.backend()}: {items.len()} items, {ground.len() + props.len()} meshes, 48 pictures, {w}x{h}, {frames} frames")
     mut walls := List[float]()
     mut cpus := List[float]()
     mut gpus := List[float]()

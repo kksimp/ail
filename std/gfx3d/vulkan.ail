@@ -1841,8 +1841,9 @@ fn pack(mesh gfx3d.Mesh, mut packed List[u8]) Loaded
         bytes: packed.len() - at,
     )
 
-## Most bytes of meshes that go to the GPU in one copy command.
-LOAD_BYTES := 32 * 1024 * 1024
+## Most bytes of meshes that go to the GPU in one copy command, and the most
+## the staging buffer keeps between uploads.
+LOAD_BYTES := 8 * 1024 * 1024
 
 ## Makes a buffer in the GPU's own memory for each of `made`, whose bytes follow
 ## each other in `packed`, and copies them there with one command for all. A
@@ -1877,6 +1878,14 @@ fn Vulkan.own(mut self, mut made List[Loaded], packed List[u8]) ! VulkanError
         check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
     # `submit` waits for the copy, so the next frame reads whole meshes.
     self.submit()?
+    # A large staging buffer is not kept: the meshes are in the GPU's memory now.
+    if self.staging_bytes > LOAD_BYTES
+        if old := self.staging
+            unsafe
+                vkDestroyBuffer(self.device, old.buffer, 0)
+                vkFreeMemory(self.device, old.memory, 0)
+        self.staging = none
+        self.staging_bytes = 0
 
 ## Writes where a mesh's streams start in its buffer to `offsets`, the record
 ## vkCmdBindVertexBuffers reads: positions, normals, uvs, the instances (their
