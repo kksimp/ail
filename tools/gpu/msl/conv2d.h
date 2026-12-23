@@ -156,34 +156,35 @@ kernel void conv2d(
     int wx[DN_NX];
     bool xl[DN_NX];
     for (int q = 0; q < DN_NX; q++) {
-        int e = int(tid) + 128 * q;
-        int t = t0 + e / 8;
+        int e = int(tid) + DN_NT * q;
+        int t = t0 + e / DN_KV;
         int a = t / nkx;
         hy[q] = a * sty - pady;
         wx[q] = (t - a * nkx) * stx - padx;
-        xl[q] = e < DN_BM * 8 && t < ntok;
+        xl[q] = e < DN_BM * DN_KV && t < ntok;
     }
     long wo[DN_NW];
     int ry[DN_NW];
     int rx[DN_NW];
     bool wl[DN_NW];
     for (int q = 0; q < DN_NW; q++) {
-        int r = r0 + (int(tid) * DN_NW + q) / 8;
+        int e = int(tid) * DN_NW + q;
+        int r = r0 + e / DN_KV;
         int phase = tr ? r / oc : 0;
         ry[q] = tr ? phase / nx : 0;
         rx[q] = phase - ry[q] * nx;
         wo[q] = long(wat) + long(r - phase * oc) * long(kn);
-        wl[q] = r < rows;
+        wl[q] = DN_WIN(e) && r < rows;
     }
-    for (int k0 = 0; k0 < cols; k0 += 32) {
+    for (int k0 = 0; k0 < cols; k0 += DN_KV * 4) {
         float4 u[DN_NX];
         float4 v[DN_NW];
         for (int q = 0; q < DN_NX; q++) {
             u[q] = float4(0.0f);
-            if (xl[q]) u[q] = c2_x(xp, k0 + int(tid) % 8 * 4, cols, cin, jx, icin, ijx, hy[q], wx[q], dh, dw, ih, iw, xs_);
+            if (xl[q]) u[q] = c2_x(xp, k0 + int(tid) % DN_KV * 4, cols, cin, jx, icin, ijx, hy[q], wx[q], dh, dw, ih, iw, xs_);
         }
         for (int q = 0; q < DN_NW; q++) {
-            int k = k0 + (int(tid) * DN_NW + q) % 8 * 4;
+            int k = k0 + (int(tid) * DN_NW + q) % DN_KV * 4;
             v[q] = float4(0.0f);
             if (wl[q]) {
                 if (tr) {
