@@ -1,0 +1,68 @@
+## Bloom (std.gfx3d.46): a bright box glows onto the dark around it, more
+## with more strength; a far corner stays as it was, and a box under the
+## threshold changes nothing.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## The red of the pixel `x`, `y`.
+fn red(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    block := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut item := gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 6.0), item.at, 40.0, 1.0)
+    mut scene := gfx3d.scene(cam, [item], 0x101010)
+    # No sun: the box is its own color all over.
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 1.0, diffuse: 0.0)
+    print(scene.bloom_block(128, 128) == none)
+    plain := r.render(scene, 128, 128)?
+    scene.bloom = gfx3d.Bloom()
+    lit := r.render(scene, 128, 128)?
+    # The box's edge on the middle row, and the pixel four past it.
+    mut edge := 64
+    for x in 64..128
+        if red(plain, x, 64) == 255
+            edge = x
+    beside := edge + 4
+    print("beside the box {red(plain, beside, 64)} then brighter {red(lit, beside, 64) > red(plain, beside, 64) + 8}")
+    print("the corner the same {lit.pixel(2, 2) == plain.pixel(2, 2)}")
+    print("fades with distance {red(lit, beside, 64) > red(lit, beside + 6, 64)}")
+    scene.bloom = gfx3d.Bloom(strength: 1.0)
+    strong := r.render(scene, 128, 128)?
+    print("stronger brighter {red(strong, beside, 64) > red(lit, beside, 64)}")
+    scene.bloom = gfx3d.Bloom(radius: 0.06)
+    wide := r.render(scene, 128, 128)?
+    print("wider reaches further {red(wide, beside + 10, 64) > red(lit, beside + 10, 64)}")
+    # A grey box is under the threshold: nothing glows.
+    item.color = 0x808080
+    scene.items = [item]
+    scene.bloom = none
+    dull := r.render(scene, 128, 128)?
+    scene.bloom = gfx3d.Bloom()
+    mut same := true
+    after := r.render(scene, 128, 128)?
+    for y in 0..128
+        for x in 0..128
+            if after.pixel(x, y) != dull.pixel(x, y)
+                same = false
+    print("under the threshold the same {same}")
+    scene.bloom = gfx3d.Bloom(threshold: 0.3)
+    low := r.render(scene, 128, 128)?
+    print("a lower threshold glows {red(low, beside, 64) > red(dull, beside, 64)}")
+    # Nothing to add, nothing asked of the renderer.
+    scene.bloom = gfx3d.Bloom(strength: 0.0)
+    print(scene.bloom_block(128, 128) == none)
+    scene.bloom = gfx3d.Bloom(threshold: 1.0)
+    print(scene.bloom_block(128, 128) == none)
+    weights := gfx3d.bloom_weights(2.0)
+    mut sum := weights[0]
+    for k in 1..weights.len()
+        sum += weights[k] * 2.0
+    print("{weights.len()} weights add up to one {(sum - 1.0).abs() < 0.000001}")
+    scene.bloom = gfx3d.Bloom()
+    if held := scene.bloom_block(1280, 720)
+        print("{held.len()} {held[4]} {held[5]}")

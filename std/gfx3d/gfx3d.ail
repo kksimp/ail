@@ -681,6 +681,8 @@ pub struct Scene
     pub particles List[Particles] = []
     ## Shade where surfaces meet, over the solid items (std.gfx3d.45).
     pub occlusion Occlusion? = none
+    ## A glow around what is bright, over everything drawn (std.gfx3d.46).
+    pub bloom Bloom? = none
     ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
     ## four numbers (std.gfx3d.41).
     pub time float = 0.0
@@ -1790,4 +1792,56 @@ pub fn Scene.occlusion_block(self, w int, h int) List[float]?
     mut out := back.m
     out.extend([how.radius, how.strength, w.to_float(), h.to_float()])
     out.extend([0.0 for _ in 0..12])
+    out
+
+# ---- Bloom (std.gfx3d.46) ----
+
+## A glow around what is bright (std.gfx3d.46). A pixel whose brightest channel
+## is above `threshold` (0 to under 1) gives the share of its color above it,
+## spread about `radius` of the picture's height to each side and added
+## `strength` times.
+pub struct Bloom
+    pub threshold float = 0.8
+    pub strength float = 0.5
+    pub radius float = 0.03
+
+## The glow is worked out on a picture this many times smaller each way.
+pub BLOOM_SHRINK := 8
+
+## How many texels of the small picture the blur reaches to each side.
+pub BLOOM_TAPS := 12
+
+## The blur's weights for the texel itself and each of the `BLOOM_TAPS` beside
+## it, for a bell curve `sigma` texels wide; all 25 add up to 1.
+pub fn bloom_weights(sigma float) List[float]
+    mut out := [(0.0 - (k * k).to_float() / (2.0 * sigma * sigma)).exp() for k in 0..BLOOM_TAPS + 1]
+    mut sum := out[0]
+    for k in 1..BLOOM_TAPS + 1
+        sum += out[k] * 2.0
+    for k in 0..BLOOM_TAPS + 1
+        out[k] = out[k] / sum
+    out
+
+## What a renderer needs to add a `w` by `h` picture's glow, or `none` when the
+## scene asks for none: 32 floats, `threshold`, `strength`, `w`, `h`, the small
+## picture's width and height, two zeros where a renderer puts the way a blur
+## runs, the 13 `bloom_weights`, then zeros. The curve is `radius * h` pixels
+## wide, held to between 0.5 and 6 texels of the small picture.
+pub fn Scene.bloom_block(self, w int, h int) List[float]?
+    how := self.bloom else return none
+    if how.strength <= 0.0 or how.radius <= 0.0 or how.threshold >= 1.0
+        return none
+    sigma := (how.radius * h.to_float() / BLOOM_SHRINK.to_float()).max(0.5).min(6.0)
+    mut out := [
+        how.threshold.max(0.0),
+        how.strength,
+        w.to_float(),
+        h.to_float(),
+        ((w + BLOOM_SHRINK - 1) / BLOOM_SHRINK).to_float(),
+        ((h + BLOOM_SHRINK - 1) / BLOOM_SHRINK).to_float(),
+        0.0,
+        0.0,
+    ]
+    out.extend(bloom_weights(sigma))
+    out.extend([0.0 for _ in 0..11])
     out

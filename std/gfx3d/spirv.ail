@@ -1942,9 +1942,10 @@ fn painted(
 
 # ---- Ambient occlusion (std.gfx3d.45) ----
 
-## The ids both occlusion shaders share. Their push constants are
-## `gfx3d.Scene.occlusion_block`: the matrix back to the world, then `radius`,
-## `strength`, width and height.
+## The ids the shaders that run once for each pixel share. Their push constants
+## are 32 floats as two matrices: `gfx3d.Scene.occlusion_block` (the matrix
+## back to the world, then `radius`, `strength`, width and height) or
+## `gfx3d.Scene.bloom_block`.
 struct Crease
     glsl int
     void_t int
@@ -2020,7 +2021,9 @@ fn crease_start(mut m Module, entry int, many bool) Crease
     m.op(72, [c.block, 0, 5])
     m.op(72, [c.block, 0, 35, 0])
     m.op(72, [c.block, 0, 7, 16])
+    m.op(72, [c.block, 1, 5])
     m.op(72, [c.block, 1, 35, 64])
+    m.op(72, [c.block, 1, 7, 16])
     m.op(19, [c.void_t])
     m.op(33, [c.fn_t, c.void_t])
     m.op(22, [c.float_t, 32])
@@ -2030,7 +2033,7 @@ fn crease_start(mut m Module, entry int, many bool) Crease
     m.op(21, [c.int_t, 32, 1])
     m.op(23, [c.iv2, c.int_t, 2])
     m.op(20, [c.bool_t])
-    m.op(30, [c.block, c.mat4, c.v4])
+    m.op(30, [c.block, c.mat4, c.mat4])
     m.op(32, [c.block_ptr, 9, c.block])
     m.op(59, [c.block_ptr, c.push, 9])
     m.op(32, [c.push_mat4, 9, c.mat4])
@@ -2160,7 +2163,7 @@ pub fn occlusion_fragment_words() List[int]
     m.op(59, [float_fn, result, 7])
     m.op(62, [result, c.one])
     back := emit(mut m, 61, c.mat4, [emit(mut m, 65, c.push_mat4, [c.push, c.c0])])
-    how := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1])])
+    how := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c0])])
     radius := emit(mut m, 81, c.float_t, [how, 0])
     strength := emit(mut m, 81, c.float_t, [how, 1])
     wide := emit(mut m, 81, c.float_t, [how, 2])
@@ -2371,7 +2374,7 @@ pub fn occlusion_blend_fragment_words() List[int]
     offsets := [crease_int(mut m, c, 0xFFFFFFFE), crease_int(mut m, c, 0xFFFFFFFF), c.c0, c.c1]
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     m.op(248, [m.id()])
-    how := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1])])
+    how := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c0])])
     last_x := emit(mut m, 130, c.int_t, [
         emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [how, 2])]),
         c.c1,
@@ -2403,6 +2406,230 @@ pub fn occlusion_blend_fragment_words() List[int]
             sum = emit(mut m, 129, c.float_t, [sum, crease_fetch(mut m, c, false, col, row)])
     mean := emit(mut m, 133, c.float_t, [sum, sixteenth])
     m.op(62, [c.out_c, emit(mut m, 80, c.v4, [mean, mean, mean, c.one])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+# ---- Bloom (std.gfx3d.46) ----
+
+## Vector `n` of the push constants' eight.
+fn crease_row(mut m Module, c Crease, ints List[int], n int) int
+    emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, ints[n / 4], ints[n % 4]])])
+
+## All four numbers of the picture's texel `x`, `y`.
+fn crease_texel(mut m Module, c Crease, many bool, x int, y int, sample int = 0) int
+    held := emit(mut m, 61, c.sampled_t, [c.picture])
+    image := emit(mut m, 100, c.image_t, [held])
+    at := emit(mut m, 80, c.iv2, [x, y])
+    emit(mut m, 95, c.v4, [image, at, if many then 0x40 else 0x2, if many then sample else c.c0])
+
+## The fragment shader that writes, for each texel of the small picture, what
+## the 8 by 8 pixels of the frame it covers have above the threshold
+## (std.gfx3d.46), as `std.gfx3d.soft` has it in `glow`. The frame's color, of
+## four samples, is at set 0, binding 0.
+pub fn bloom_bright_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, true)
+    mut ints := [c.c0, c.c1]
+    for n in 2..gfx3d.BLOOM_SHRINK
+        ints.push(crease_int(mut m, c, n))
+    by := crease_int(mut m, c, gfx3d.BLOOM_SHRINK)
+    quarter := crease_float(mut m, c, 0x3E800000)
+    # 0.0001.
+    least := crease_float(mut m, c, 0x38D1B717)
+    share := crease_float(
+        mut m,
+        c,
+        float_bits32(1.0 / (gfx3d.BLOOM_SHRINK * gfx3d.BLOOM_SHRINK).to_float()),
+    )
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    how := crease_row(mut m, c, ints, 0)
+    threshold := emit(mut m, 81, c.float_t, [how, 0])
+    last_x := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [how, 2])]),
+        c.c1,
+    ])
+    last_y := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [how, 3])]),
+        c.c1,
+    ])
+    above := emit(mut m, 136, c.float_t, [c.one, emit(mut m, 131, c.float_t, [c.one, threshold])])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    left := emit(mut m, 132, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])]),
+        by,
+    ])
+    top := emit(mut m, 132, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])]),
+        by,
+    ])
+    # GLSL.std.450 SMin is 39.
+    xs := [
+        emit(mut m, 12, c.int_t, [c.glsl, 39, emit(mut m, 128, c.int_t, [left, ints[n]]), last_x])
+        for n in 0..gfx3d.BLOOM_SHRINK
+    ]
+    mut sum := emit(mut m, 80, c.v3, [c.zero, c.zero, c.zero])
+    for j in 0..gfx3d.BLOOM_SHRINK
+        y := emit(mut m, 12, c.int_t, [
+            c.glsl,
+            39,
+            emit(mut m, 128, c.int_t, [top, ints[j]]),
+            last_y,
+        ])
+        for x in xs
+            mut all := crease_texel(mut m, c, true, x, y, sample: ints[0])
+            for n in 1..4
+                all = emit(mut m, 129, c.v4, [all, crease_texel(
+                    mut m,
+                    c,
+                    true,
+                    x,
+                    y,
+                    sample: ints[n],
+                )])
+            mean := emit(mut m, 142, c.v4, [all, quarter])
+            rgb := emit(mut m, 79, c.v3, [mean, mean, 0, 1, 2])
+            most := emit(mut m, 12, c.float_t, [
+                c.glsl,
+                40,
+                emit(mut m, 12, c.float_t, [
+                    c.glsl,
+                    40,
+                    emit(mut m, 81, c.float_t, [mean, 0]),
+                    emit(mut m, 81, c.float_t, [mean, 1]),
+                ]),
+                emit(mut m, 81, c.float_t, [mean, 2]),
+            ])
+            over := emit(mut m, 12, c.float_t, [
+                c.glsl,
+                40,
+                emit(mut m, 131, c.float_t, [most, threshold]),
+                c.zero,
+            ])
+            keep := emit(mut m, 136, c.float_t, [
+                emit(mut m, 133, c.float_t, [over, above]),
+                emit(mut m, 12, c.float_t, [c.glsl, 40, most, least]),
+            ])
+            sum = emit(mut m, 129, c.v3, [sum, emit(mut m, 142, c.v3, [rgb, keep])])
+    out := emit(mut m, 142, c.v3, [sum, share])
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [out, c.one])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The fragment shader of one pass of the glow's blur (std.gfx3d.46): along x
+## or y as the second vector of the push constants says, with the weights of
+## vectors 2 to 5, over the small picture at set 0, binding 0.
+pub fn bloom_blur_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, false)
+    ints := [c.c0, c.c1, crease_int(mut m, c, 2), crease_int(mut m, c, 3)]
+    steps := [
+        crease_int(mut m, c, k & 0xFFFFFFFF)
+        for k in 0 - gfx3d.BLOOM_TAPS..gfx3d.BLOOM_TAPS + 1
+    ]
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    small := crease_row(mut m, c, ints, 1)
+    last_x := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [small, 0])]),
+        c.c1,
+    ])
+    last_y := emit(mut m, 130, c.int_t, [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [small, 1])]),
+        c.c1,
+    ])
+    dx := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [small, 2])])
+    dy := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [small, 3])])
+    rows := [crease_row(mut m, c, ints, n) for n in 2..6]
+    weights := [emit(mut m, 81, c.float_t, [rows[k / 4], k % 4]) for k in 0..gfx3d.BLOOM_TAPS + 1]
+    at := emit(mut m, 61, c.v4, [c.coord])
+    x := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])])
+    y := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])])
+    mut sum := emit(mut m, 80, c.v4, [c.zero, c.zero, c.zero, c.zero])
+    for n, step in steps.enumerate()
+        k := (n - gfx3d.BLOOM_TAPS).abs()
+        tx := emit(mut m, 12, c.int_t, [
+            c.glsl,
+            45,
+            emit(mut m, 128, c.int_t, [x, emit(mut m, 132, c.int_t, [step, dx])]),
+            c.c0,
+            last_x,
+        ])
+        ty := emit(mut m, 12, c.int_t, [
+            c.glsl,
+            45,
+            emit(mut m, 128, c.int_t, [y, emit(mut m, 132, c.int_t, [step, dy])]),
+            c.c0,
+            last_y,
+        ])
+        sum = emit(mut m, 129, c.v4, [sum, emit(mut m, 142, c.v4, [
+            crease_texel(mut m, c, false, tx, ty),
+            weights[k],
+        ])])
+    m.op(62, [c.out_c, sum])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The fragment shader that writes each pixel's glow, the small picture at set
+## 0, binding 0 stretched smoothly, times the strength (std.gfx3d.46). The
+## pipeline's blending adds it to the frame.
+pub fn bloom_add_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, false)
+    ints := [c.c0, c.c1]
+    half := crease_float(mut m, c, 0x3F000000)
+    shrink := crease_float(mut m, c, float_bits32(1.0 / gfx3d.BLOOM_SHRINK.to_float()))
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    how := crease_row(mut m, c, ints, 0)
+    small := crease_row(mut m, c, ints, 1)
+    strength := emit(mut m, 81, c.float_t, [how, 1])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    # For x and for y: the two texels the pixel lies between, and how far along.
+    mut low := List[int]()
+    mut high := List[int]()
+    mut along := List[int]()
+    for axis in 0..2
+        last := emit(mut m, 130, c.int_t, [
+            emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [small, axis])]),
+            c.c1,
+        ])
+        u := emit(mut m, 131, c.float_t, [
+            emit(mut m, 133, c.float_t, [emit(mut m, 81, c.float_t, [at, axis]), shrink]),
+            half,
+        ])
+        floor := emit(mut m, 12, c.float_t, [c.glsl, 8, u])
+        first := emit(mut m, 110, c.int_t, [floor])
+        along.push(emit(mut m, 131, c.float_t, [u, floor]))
+        low.push(emit(mut m, 12, c.int_t, [c.glsl, 45, first, c.c0, last]))
+        high.push(emit(mut m, 12, c.int_t, [
+            c.glsl,
+            45,
+            emit(mut m, 128, c.int_t, [first, c.c1]),
+            c.c0,
+            last,
+        ]))
+    rest_x := emit(mut m, 131, c.float_t, [c.one, along[0]])
+    rest_y := emit(mut m, 131, c.float_t, [c.one, along[1]])
+    mut lines := List[int]()
+    for y in [low[1], high[1]]
+        lines.push(emit(mut m, 129, c.v4, [
+            emit(mut m, 142, c.v4, [crease_texel(mut m, c, false, low[0], y), rest_x]),
+            emit(mut m, 142, c.v4, [crease_texel(mut m, c, false, high[0], y), along[0]]),
+        ]))
+    mixed := emit(mut m, 129, c.v4, [
+        emit(mut m, 142, c.v4, [lines[0], rest_y]),
+        emit(mut m, 142, c.v4, [lines[1], along[1]]),
+    ])
+    glow := emit(mut m, 142, c.v4, [mixed, strength])
+    rgb := emit(mut m, 79, c.v3, [glow, glow, 0, 1, 2])
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [rgb, c.zero])])
     m.op(253, [])
     m.op(56, [])
     finish(m)
