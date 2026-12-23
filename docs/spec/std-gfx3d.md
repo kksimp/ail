@@ -238,6 +238,24 @@ stays sharp into the distance. `n` is 1 (the default: off) to 16; the GPU rounds
 it down to a power of two and holds it to what the device allows. The renderers
 agree closely but not to the bit. *(ADR 1692)*
 
+**std.gfx3d.35** — `view.resize(w, h)` makes the view `w` by `h` points from the
+next `show`. That `show` first lets go of everything made for the old size (the
+shared surfaces or mapping, on a Mac its IOSurfaces, the swapchain and overlay),
+tells the host to drop its side (`{"v":1,"t":"viewoff","id":I}`), and then draws
+at the new size. A resized view does not change the window's size or move the
+keyboard. While the host has not answered the last frame, `show` waits for its
+answer. *(ADR 1692)*
+
+**std.gfx3d.36** — `view.set_scale(s)`, above 0 and at most 8, draws `s` pixels
+for each point: `view.pixel_size()` is the size of the frames, and `w` and `h`
+stay points, as do the canvas, its ops and its events. A view with a scale other
+than 1 fills its canvas and leaves the window's size alone. *(ADR 1692)*
+
+**std.gfx3d.37** — `view.close(mut renderer)` lets go of the view as
+`std.gfx3d.35` does and draws nothing in its place, for a program that goes back
+to other content. Return `lines()` afterwards. A later `show` opens the view
+again. *(ADR 1692)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -488,4 +506,17 @@ fn main() ! render.RenderError
     path := r.add_texture(ground, anisotropy: 16)
     r.update_texture(path, mud)?
     r.remove_texture(path)?
+```
+
+```ail norun rules=std.gfx3d.35,std.gfx3d.36,std.gfx3d.37
+use std.gfx3d.render
+use std.gfx3d.viewport
+
+fn main()
+    mut r := render.open()
+    mut view := viewport.new("map", 640, 480)
+    view.set_scale(2.0)
+    view.resize(800, 600)
+    view.close(mut r)
+    _ := view.lines()
 ```

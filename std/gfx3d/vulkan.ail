@@ -42,6 +42,15 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateCommandPool(
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateCommandBuffers(dev int, info int, out int) i32
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateBuffer(dev int, info int, alloc int, out int) i32
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyBuffer(dev int, buf int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipeline(dev int, pipeline int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipelineLayout(dev int, layout int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyDescriptorSetLayout(
+    dev int,
+    layout int,
+    alloc int,
+)
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetBufferMemoryRequirements(dev int, buf int, out int)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateMemory(
@@ -2075,6 +2084,8 @@ struct Window
     pipeline int
     layout int
     set int
+    set_layout int
+    pool int
 
 extern c "libX11.so.6" fn XOpenDisplay(name *u8) int
 extern c "kernel32.dll" fn GetModuleHandleW(name int) int
@@ -2286,7 +2297,7 @@ fn Vulkan.swapchain_of(self, surface int, w int, h int)(int, List[int], int, int
     (chain, images, pw, ph)
 
 ## The pipeline that draws the overlay buffer over a frame, and the set that names it.
-fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! VulkanError
+fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int, int, int) ! VulkanError
     # One storage buffer (type 7) for the fragment stage (0x10).
     binding := rec(24)
     u32_at(binding, 4, 7)
@@ -2318,7 +2329,8 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! Vulka
     layouts := rec(8)
     i64_at(layouts, 0, set_layout)
     alloc := info(34, 40)
-    i64_at(alloc, 16, take(pool_cell))
+    pool := take(pool_cell)
+    i64_at(alloc, 16, pool)
     u32_at(alloc, 24, 1)
     i64_at(alloc, 32, layouts)
     set_cell := rec(8)
@@ -2352,7 +2364,7 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! Vulka
         )?
     layout := take(layout_cell)
     release(cell)
-    (make_overlay_pipeline(self.device, layout, self.render_pass)?, layout, set)
+    (make_overlay_pipeline(self.device, layout, self.render_pass)?, layout, set, set_layout, pool)
 
 ## Whether this Vulkan can present to a window.
 pub fn Vulkan.can_present(self) bool
@@ -2386,7 +2398,7 @@ pub fn Vulkan.attach(mut self, handle int, display str, w int, h int) ! VulkanEr
         clear := ptr_at(overlay.map)
         for i in 0..w * h * 4
             clear.offset(i).write(0.to_u8())
-    pipeline, layout, set := self.overlay_pipeline(overlay, w * h * 4)?
+    pipeline, layout, set, set_layout, pool := self.overlay_pipeline(overlay, w * h * 4)?
     self.window = Window(
         surface: surface,
         swapchain: chain,
@@ -2400,6 +2412,8 @@ pub fn Vulkan.attach(mut self, handle int, display str, w int, h int) ! VulkanEr
         pipeline: pipeline,
         layout: layout,
         set: set,
+        set_layout: set_layout,
+        pool: pool,
     )
 
 ## Replaces the overlay with the `w * h` premultiplied BGRA pixels at `src`.
@@ -2487,14 +2501,24 @@ fn Vulkan.renew(mut self) bool ! VulkanError
     self.window = next
     true
 
-## Lets go of the window, before the host takes it away.
+## Lets go of the window and of everything made for it, before the host takes it
+## away (std.gfx3d.35).
 pub fn Vulkan.detach(mut self)
     win := self.window else return
     unsafe
         _ := vkQueueWaitIdle(self.queue)
         vkDestroySwapchainKHR(self.device, win.swapchain, 0)
         vkDestroySurfaceKHR(self.instance, win.surface, 0)
+        vkDestroyFence(self.device, win.fence, 0)
+        vkDestroyPipeline(self.device, win.pipeline, 0)
+        vkDestroyPipelineLayout(self.device, win.layout, 0)
+        # The set goes with its pool.
+        vkDestroyDescriptorPool(self.device, win.pool, 0)
+        vkDestroyDescriptorSetLayout(self.device, win.set_layout, 0)
+        vkDestroyBuffer(self.device, win.overlay.buffer, 0)
+        vkFreeMemory(self.device, win.overlay.memory, 0)
     self.window = none
+    self.drop_target()
 
 ## Draws `scene` and shows it in the attached window at its next refresh. The
 ## pixels stay on the GPU. A frame the window cannot take just now (minimised,
