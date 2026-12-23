@@ -113,3 +113,43 @@ for 42 pages when the list written is the later one and aliases at 3 pages
 when it is the earlier one. An even step never aliases at a multiple of 8
 lines, but pages then start on 8 sets or fewer and tables of rows of 2048
 bytes fall back on a few sets (ADR 0562).
+
+## Amendment (2026-12-23): a page starts 8 bytes before a cache line
+
+Decided by: AI (delegated, ADR 0076). Asked for by the Ail-LLM project.
+
+A page started on a cache line, so its first header did too and a list's
+elements began 8 bytes into the line. Half of the 32-byte loads over a large
+list then read two lines, and every 64-byte load did. A model runner that put
+6 unused `f32` numbers before its data ran one product 14% faster.
+
+`heap_init` now starts the pages 56 bytes into a line (`PAGE_AT`). The payload
+of every block whose size is a multiple of 64 bytes starts a line: all classes
+above 256 bytes, and large spans. Class 40 became a whole page (16,960 bytes,
+was 16,944), because its second to fourth block were 16, 32 and 48 bytes off;
+four still fill four pages. No reader of the page table changes, no block
+grows, and pages keep their distance from each other, so the result above holds.
+
+Measured on a 4-core x86-64 cloud VM. One binary, the start chosen when it
+runs, both starts running side by side on two cores, so only the address differs.
+
+| | on a line | 8 bytes before | ratio (median of pairs) |
+|---|---:|---:|---:|
+| `scores32_f16_singles`, 64 heads of 2,048 (AVX2) | 3,502 us | 3,137 us | 0.89 |
+| `scores32_bf16_singles`, the same | 3,386 us | 2,976 us | 0.89 |
+| `rows_q4_k`, 16 tokens | 3,752 us | 3,750 us | 1.00 |
+| `attend_f16`, 256 rows of 64 | 9,578 us | 9,534 us | 1.00 |
+| `d[i] = a[i] * k + b[i]`, 4,000 numbers | 5,073 us | 5,135 us | 1.01 |
+| the compiler building itself, 4 pairs, mean CPU | 104.8 s | 104.5 s | 1.00 |
+
+Programs that make many small objects are level: `binarytrees` 1.01, `gc_tree`
+1.02, `objs_par` 0.99, `wordfreq` 0.99, `gc_heap`, `lzr`, `vm` and `gcchurn` 1.00
+(21 pairs each, CPU time).
+
+The cost is in small blocks. One of 64 bytes, header included, lay in one line
+and now lies in two, header and payload apart. The rows above do not show it.
+
+Rejected: 24 bytes into a line, which aligns to 32 bytes only and costs small
+blocks the same; and moving only the blocks above 256 bytes, which every reader
+that works out a block's start from its page would have to learn (Option B's
+objection), for a cost that does not show.
