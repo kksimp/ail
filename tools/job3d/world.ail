@@ -249,6 +249,52 @@ fn main() ! render.RenderError
         for at in 0..w * h * 4
             sum = (sum * 31 + dst.offset(at).read().to_int()) % 1000000007
         print("last frame's pixels: {sum}")
+        # What a game adds, on the same view: things that move, things that
+        # come and go, and a camera that turns fast. The worst frame is what
+        # a player feels.
+        loose := scene.items.len() - chunks * chunks
+        labels := [
+            "2,000 items moving",
+            "200 items going and 200 coming a frame",
+            "the camera turning 40 degrees a frame",
+        ]
+        for stage in 0..3
+            mut spent := List[float]()
+            mut work := List[float]()
+            mut own := List[float]()
+            for f in 0..(frames / 2).max(4)
+                began := time.mono_ns()
+                if stage == 0 and loose > 0
+                    for k in 0..2000
+                        n := chunks * chunks + k * 7 % loose
+                        at := scene.items[n].at
+                        scene.items[n].at = gfx3d.v3(at.x + 0.05, at.y, at.z + 0.03)
+                        scene.items[n].turn = scene.items[n].turn + 0.1
+                elif stage == 1 and loose > 400
+                    mut back := List[gfx3d.Instance]()
+                    for k in 0..200
+                        if gone := scene.items.pop()
+                            mut item := gone
+                            x := dice.next() * side
+                            z := dice.next() * side
+                            item.at = gfx3d.v3(x, height(x, z), z)
+                            back.push(item)
+                    for item in back
+                        scene.items.push(item)
+                elif stage == 2
+                    a := f.to_float() * 0.7
+                    eye := gfx3d.v3(side / 2.0, 14.0, side / 2.0)
+                    scene.camera = gfx3d.camera(
+                        eye,
+                        gfx3d.v3(eye.x + 50.0 * a.cos(), 4.0, eye.z + 50.0 * a.sin()),
+                        60.0,
+                        w.to_float() / h.to_float(),
+                    )
+                own.push((time.mono_ns() - began).to_float() / 1000000.0)
+                spent.push(frame(mut r, scene, w, h, dst)?)
+                if times := r.timings()
+                    work.push(times.cpu_ms)
+            print("{labels[stage]}: middle {middle(spent, 0.5):.2} ms, worst {middle(spent, 1.0):.2}; renderer cpu middle {middle(work, 0.5):.2} ms, worst {middle(work, 1.0):.2}; the change itself {middle(own, 0.5):.2} ms, worst {middle(own, 1.0):.2}")
         # Frames that hand over something new, against the same frame without:
         # a near view of a few hundred items, as light as a game's frame.
         near := [scene.items[n] for n in 0..scene.items.len() if n % 64 == 0]
