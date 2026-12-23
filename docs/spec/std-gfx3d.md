@@ -389,6 +389,21 @@ normal, the surface's color (in linear light under a grade) is multiplied by
 under a roof by its normal alone are not told apart: a program that wants a dry
 porch draws it in a scene of its own or keeps `wetness` low. *(ADR 1719)*
 
+**std.gfx3d.50** — `renderer.add_environment(faces)` keeps six square
+pictures of one size as the surroundings of a scene and returns their handle:
+what is seen from the middle towards +x, -x, +y, -y, +z and -z, each the right
+way up, the two for y with -z and +z at their top. With `Scene.environment`
+naming them, what a shiny surface mirrors by `Light.mirror` (std.gfx3d.48) is
+the surroundings towards `2 * (n.v) * n - v` in place of the ambient light at
+the height `t`; the share `mirror * shine * f` is the same. A duller surface
+mirrors a smaller copy: copy `(1 - g / 64)^2 * last`, with `g` the gloss held to
+0 to 64, 0 the pictures as given, each next copy half as wide, and `last` the
+last one at least four pixels wide (`gfx3d.mirror_level`); between two copies
+it is their mix. The pictures' colors are screen colors, taken into linear
+light under a grade (std.gfx3d.39). A handle that names no surroundings, or
+removed ones, is `none`. Surroundings are not lit by anything and light
+nothing but by being mirrored. *(ADR 1720)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -896,4 +911,23 @@ fn main()
     print("{left} {shine} {gloss}")
     share, high := gfx3d.sky_mirror(0.0, 1.0, 0.0, 32.0)
     print("{share} {high}")
+```
+
+```ail rules=std.gfx3d.50
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! image.ImageError
+    mut r := render.software()
+    # A blue sky above, brown below, grey to the four sides.
+    mut faces := List[image.Image]()
+    for color in [0x808080ff, 0x808080ff, 0x4080ffff, 0x604020ff, 0x808080ff, 0x808080ff]
+        faces.push(image.solid(16, 16, color)?)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x102030)
+    scene.light.mirror = 1.0
+    scene.environment = r.add_environment(faces)
+    side, s, t := gfx3d.cube_side(gfx3d.v3(0.0, 1.0, 0.0))
+    print("{side} {s} {t} {gfx3d.mirror_level(32.0, 2)}")
 ```

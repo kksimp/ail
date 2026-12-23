@@ -121,6 +121,14 @@ pub fn Renderer.add_layers(mut self, images List[image.Image], anisotropy int = 
     self.textures.push(gfx3d.layered(images, anisotropy: anisotropy))
     self.textures.len() - 1
 
+## Keeps six square pictures of one size as surroundings and returns the handle
+## a `Scene.environment` names them by (std.gfx3d.50).
+pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
+    requires faces.len() == 6
+    requires faces.all(|f| f.width == faces[0].width and f.height == f.width)
+    self.textures.push(gfx3d.environment(faces))
+    self.textures.len() - 1
+
 ## Keeps `img` as the weights of layers and returns the handle an
 ## `Instance.weights` names it by (std.gfx3d.34).
 pub fn Renderer.add_weights(mut self, img image.Image) int
@@ -163,7 +171,10 @@ fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture) ! RenderError
 fn Renderer.fit_layers(self, mut item gfx3d.Instance) bool
     mut changed := false
     if t := item.layers
-        if not self.holds_layers(t) or item.alpha < 1.0 or item.pose.len() > 0
+        if not self.holds_layers(t)
+            or self.textures[t].cube
+            or item.alpha < 1.0
+            or item.pose.len() > 0
             item.layers = none
             changed = true
         else
@@ -200,13 +211,17 @@ fn Renderer.holds_layers(self, handle int) bool
 fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
     layering := scene.items.any(|i| i.layers != none) or self.textures.any(|t| t.more.len() > 0)
     shading := scene.items.any(|i| i.shader != none)
-    if self.gone.len() == 0 and not layering and not shading
+    if self.gone.len() == 0 and not layering and not shading and scene.environment == none
         return scene
     mut shown := scene
+    # Surroundings are a handle of `add_environment` and nothing else.
+    if t := shown.environment
+        if t < 0 or t >= self.textures.len() or not self.textures[t].cube or self.gone.contains(t)
+            shown.environment = none
     for i in 0..shown.particles.len()
         mut group := shown.particles[i]
         if t := group.texture
-            if self.gone.contains(t)
+            if self.gone.contains(t) or self.holds_layers(t)
                 group.texture = none
                 shown.particles[i] = group
     for i in 0..shown.items.len()

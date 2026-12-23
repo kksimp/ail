@@ -37,6 +37,8 @@ float4x4 operator*(float4x4, float4x4);
 struct sampler {};
 template <class T> struct texture2d { float4 sample(sampler, float2) const; float4 read(uint2) const; };
 template <class T> struct depth2d { float read(uint2) const; };
+struct level { level(float); };
+template <class T> struct texturecube { float4 sample(sampler, float3, level) const; };
 template <class T> struct depth2d_ms { float read(uint2, uint) const; };
 template <class T> struct texture2d_ms { float4 read(uint2, uint) const; };
 void discard_fragment();
