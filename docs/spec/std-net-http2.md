@@ -41,12 +41,20 @@ connection's task (`err.trap.1`), which `run` passes on as `Trapped`. *(ADR 1285
 
 **std.net.http2.3** — A request whose fields break RFC 9113 8.2-8.3 is
 refused with RST_STREAM `PROTOCOL_ERROR` and never reaches the handler: a
-field name with an upper-case letter or empty, a pseudo-header field other
+field name with an upper-case letter or that is not an HTTP token, a value
+with NUL, CR or LF or with a space or tab at either end, a `:method`,
+`:scheme` or `:protocol` that is not a token, a `:path` that does not start
+with `/` (or `*` for OPTIONS) or holds a space or control character, an
+`:authority` or `host` with a space, control character, `@`, `/`, `?` or `#`,
+two `host` fields or one that differs from `:authority` (case apart), a
+pseudo-header field other
 than `:method`, `:scheme`, `:path` and `:authority`, a repeated one, one after
 a regular field, a missing `:method`, `:scheme` or `:path` (so CONNECT is
 refused), a connection-specific field (`connection`, `keep-alive`,
 `proxy-connection`, `transfer-encoding`, `upgrade`), `te` other than
-`trailers`, or a `content-length` that differs from the body's length. A
+`trailers`, or a `content-length` that is repeated, is not digits or differs
+from the body's length (`serve_streams` resets the stream as soon as the DATA
+shows it, and the handler's `read` fails with `Closed`). A
 stream past the 100 that are open is refused with `REFUSED_STREAM`. A header
 block over 64 KiB ends the connection with `ENHANCE_YOUR_CALM`. A body over 16
 MiB is answered `413` without the handler. Trailers (a second HEADERS that

@@ -118,6 +118,10 @@ H2_MAXS_DFLT := 100
 H2_RWIN := 6291456
 H2_CWIN := 16777216
 H2_MAXF := 16384
+# SETTINGS_MAX_HEADER_LIST_SIZE: what one header block may decode to (RFC 7541
+# 4.1: names, values and 32 a field). Indexed fields cost a byte each, so
+# without the bound a small block names many megabytes.
+H2_HEAD_LIST := 262144
 
 ## With `AIL_NET_DEBUG` set, a line on standard error naming the protocol a
 ## request used.
@@ -510,6 +514,22 @@ fn h2_dyn_add(c int, name str, value str)
     store64(c + H2_DN, n + 1)
     store64(c + H2_DSZ, load64(c + H2_DSZ) + sz)
 
+## `listed` plus what the field takes of `H2_HEAD_LIST`; over it, the block is
+## in error.
+fn h2_list_add(c int, listed int, name str, value str) int
+    total := listed + load64(str_addr(name)) + load64(str_addr(value)) + 32
+    if total > H2_HEAD_LIST
+        h2_seterr(c, "the header list decodes to over 262144 bytes")
+    total
+
+fn h2_breaks_line(s str) bool
+    p := str_addr(s)
+    for i in 0..load64(p)
+        b := load8(p + 16 + i)
+        if b == 13 or b == 10 or b == 0
+            return true
+    false
+
 ## A decoded header field of the block of the stream `H2_CUR` (0 when that
 ## stream is gone: the field is decoded for the table's sake and dropped):
 ## `:status` sets the status, other fields of the response's head go to the
@@ -519,6 +539,10 @@ fn h2_emit(c int, name str, value str)
     np := str_addr(name)
     if load64(np) == 0
         h2_seterr(c, "a header has an empty name")
+        return
+    # RFC 9113 8.2.1: a program may copy a field into an HTTP/1.1 message.
+    if h2_breaks_line(name) or h2_breaks_line(value)
+        h2_seterr(c, "a header holds CR, LF or NUL")
         return
     if load8(np + 16) == 58
         if name == ":status"
@@ -541,6 +565,7 @@ fn h2_decode(c int, p int, n int) int
     store64(c + H2_POS, 0)
     cur := load64(c + H2_CUR)
     store64(c + H2_KEEP, if cur != 0 and load64(cur + H2S_FINAL) == 0 then 1 else 0)
+    mut listed := 0
     while load64(c + H2_POS) < n and load64(c + H2_ERR) == 0
         b := load8(p + load64(c + H2_POS))
         if b.bit_and(128) != 0
@@ -550,6 +575,8 @@ fn h2_decode(c int, p int, n int) int
             else
                 nm := h2_entry(c, idx, false)
                 vl := h2_entry(c, idx, true)
+                if load64(c + H2_ERR) == 0
+                    listed = h2_list_add(c, listed, nm, vl)
                 if load64(c + H2_ERR) == 0
                     h2_emit(c, nm, vl)
         elif b.bit_and(224) == 32
@@ -570,7 +597,9 @@ fn h2_decode(c int, p int, n int) int
                 if load64(c + H2_ERR) == 0
                     if index
                         h2_dyn_add(c, nm, vl)
-                    h2_emit(c, nm, vl)
+                    listed = h2_list_add(c, listed, nm, vl)
+                    if load64(c + H2_ERR) == 0
+                        h2_emit(c, nm, vl)
     if load64(c + H2_ERR) != 0
         return 0
     1
@@ -1415,7 +1444,7 @@ fn h2_open(h int, at str) int
     h2_w32(st + 41, H2_RWIN)
     store8(st + 45, 0)
     store8(st + 46, 6)
-    h2_w32(st + 47, 262144)
+    h2_w32(st + 47, H2_HEAD_LIST)
     store8(st + 51, 0)
     store8(st + 52, 0)
     store8(st + 53, 4)
