@@ -2029,6 +2029,7 @@ fn flat_pipeline(
     format int,
     samples int,
     blend int,
+    main bool = false,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string("back_v"))
@@ -2040,6 +2041,9 @@ fn flat_pipeline(
     msg1(desc, "setRasterSampleCount:", samples)
     first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
     msg1(first, "setPixelFormat:", format)
+    if main
+        # Drawn inside the frame's main pass, which has a depth buffer.
+        msg1(desc, "setDepthAttachmentPixelFormat:", 252)
     if blend > 0
         msg1(first, "setBlendingEnabled:", 1)
         # MTLBlendFactor: zero 0, one 1, destination color 6. The alpha stays.
@@ -2072,7 +2076,15 @@ fn Metal.hold_creases(mut self) ! MetalError
         self.crease_psos = [
             flat_pipeline(self.device, self.library, "crease_depth_f", 55, 1, 0)?,
             flat_pipeline(self.device, self.library, "crease_f", 10, 1, 0)?,
-            flat_pipeline(self.device, self.library, "crease_mix_f", PIXEL_FORMAT, 4, 1)?,
+            flat_pipeline(
+                self.device,
+                self.library,
+                "crease_mix_f",
+                PIXEL_FORMAT,
+                4,
+                1,
+                main: true,
+            )?,
         ]
     if self.deep == 0
         self.deep = texture(self.device, 55, self.w, self.h, 1, read: true)
@@ -2086,7 +2098,7 @@ fn Metal.hold_air(mut self) ! MetalError
         # MTLPixelFormatRGBA16Float is 115: the light and how far the line goes.
         self.air_psos = [
             flat_pipeline(self.device, self.library, "air_f", 115, 1, 0)?,
-            flat_pipeline(self.device, self.library, "air_add_f", PIXEL_FORMAT, 4, 2)?,
+            flat_pipeline(self.device, self.library, "air_add_f", PIXEL_FORMAT, 4, 2, main: true)?,
         ]
     if self.air == 0
         qw := (self.w + gfx3d.SHAFT_SHRINK - 1) / gfx3d.SHAFT_SHRINK
@@ -2095,58 +2107,74 @@ fn Metal.hold_air(mut self) ! MetalError
         if self.air == 0
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
 
-## Adds the light of the air before the solid items drawn so far
-## (std.gfx3d.62), after `encode_creases` has written the depths: into the
-## small picture, then onto the frame. `block` is `Scene.shaft_pass`, `frame`
-## the frame's block; with `swap` the frame holds blue first.
-fn Metal.encode_air(self, command int, block List[float], frame int, swap bool)
+## The shafts' block as the shader reads it: with `swap` the frame holds blue
+## first.
+fn air_values(block List[float], swap bool) List[float]
     mut values := block
     if swap
         values[22] = block[24]
         values[24] = block[22]
+    values
+
+## The light of the air before the solid items drawn so far (std.gfx3d.62),
+## after `encode_creases` has written the depths: into the small picture, which
+## `add_air` puts onto the frame. `block` is `Scene.shaft_pass`, `frame` the
+## frame's block.
+fn Metal.encode_air(self, command int, block List[float], frame int, swap bool)
+    values := air_values(block, swap)
     unsafe
         held := mem.alloc(values.len() * 4, 0.to_u8())
         put_floats(held, values)
-        for i, target, from in [(0, self.air, self.deep), (1, self.color, self.air)]
-            desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
-            first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
-            msg1(first, "setTexture:", target)
-            # The frame's own color is taken up again (MTLLoadActionLoad is 1);
-            # both are kept (MTLStoreActionStore is 1).
-            msg1(first, "setLoadAction:", if i == 1 then 1 else 0)
-            msg1(first, "setStoreAction:", 1)
-            enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
-            msg1(enc, "setRenderPipelineState:", self.air_psos[i])
-            msg2(enc, "setFragmentTexture:atIndex:", from, 0)
-            msg2(enc, "setFragmentTexture:atIndex:", if i == 0 then self.map else self.deep, 1)
-            msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
-            if i == 0
-                msg3(enc, "setFragmentBytes:length:atIndex:", frame, FRAME_FLOATS * 4, 1)
-            msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
-            msg0(enc, "endEncoding")
+        desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+        first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+        msg1(first, "setTexture:", self.air)
+        # Kept (MTLStoreActionStore is 1).
+        msg1(first, "setLoadAction:", 0)
+        msg1(first, "setStoreAction:", 1)
+        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        msg1(enc, "setRenderPipelineState:", self.air_psos[0])
+        msg2(enc, "setFragmentTexture:atIndex:", self.deep, 0)
+        msg2(enc, "setFragmentTexture:atIndex:", self.map, 1)
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
+        msg3(enc, "setFragmentBytes:length:atIndex:", frame, FRAME_FLOATS * 4, 1)
+        msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+        msg0(enc, "endEncoding")
         mem.free(held)
 
-## Darkens the creases of the solid items drawn so far (std.gfx3d.45), between
-## two encoders of the frame: the depth at each pixel's middle, each pixel's
-## share of light from it, then the frame times the shares. With no `block`
-## only the depths are written, for the shafts of light.
+## One triangle over the whole frame inside the main pass's encoder `enc`,
+## before it has a depth test: `pso` reads `from` and `deep` and the floats of
+## `values`. A pass of its own for this would load the frame's 4 samples and
+## write them out again, 64 MB at 1920 by 1080, which costs a GPU that draws in
+## tiles more than the triangle does.
+fn over_frame(enc int, pso int, from int, deep int, values List[float])
+    unsafe
+        held := mem.alloc(values.len().max(1) * 4, 0.to_u8())
+        put_floats(held, values)
+        msg1(enc, "setRenderPipelineState:", pso)
+        msg2(enc, "setFragmentTexture:atIndex:", from, 0)
+        msg2(enc, "setFragmentTexture:atIndex:", deep, 1)
+        # The bytes are copied by the call.
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
+        msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+        mem.free(held)
+
+## Before the frame's main pass is taken up again: the depth at each pixel's
+## middle and, with a `block`, each pixel's share of light from it, for
+## ambient occlusion (std.gfx3d.45). With no `block` only the depths are
+## written, for the shafts of light. The main pass then multiplies the frame
+## by the shares.
 fn Metal.encode_creases(self, command int, block List[float])
     unsafe
         held := mem.alloc(block.len().max(1) * 4, 0.to_u8())
         put_floats(held, block)
-        for i, target, from in [
-            (0, self.deep, self.zbuffer),
-            (1, self.shares, self.deep),
-            (2, self.color, self.shares),
-        ]
+        for i, target, from in [(0, self.deep, self.zbuffer), (1, self.shares, self.deep)]
             if i > 0 and block.len() == 0
                 continue
             desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
             first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
             msg1(first, "setTexture:", target)
-            # The frame's own color is taken up again (MTLLoadActionLoad is 1);
-            # all three are kept (MTLStoreActionStore is 1).
-            msg1(first, "setLoadAction:", if i == 2 then 1 else 0)
+            # Both are kept (MTLStoreActionStore is 1).
+            msg1(first, "setLoadAction:", 0)
             msg1(first, "setStoreAction:", 1)
             enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
             msg1(enc, "setRenderPipelineState:", self.crease_psos[i])
@@ -2183,9 +2211,11 @@ fn Metal.resume_main(
     frame int,
     swap bool,
 ) int
-    self.encode_creases(command, scene.occlusion_block(self.w, self.h) else [])
-    if block := scene.shaft_pass(self.w, self.h)
-        self.encode_air(command, block, frame, swap)
+    creases := scene.occlusion_block(self.w, self.h) else []
+    shafts := scene.shaft_pass(self.w, self.h) else []
+    self.encode_creases(command, creases)
+    if shafts.len() > 0
+        self.encode_air(command, shafts, frame, swap)
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
     msg1(first, "setLoadAction:", 1)
     if resolve != 0
@@ -2195,6 +2225,11 @@ fn Metal.resume_main(
     msg1(zs, "setLoadAction:", 1)
     msg1(zs, "setStoreAction:", 0)
     enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
+    # The frame times the shares, then the light of the air added to it.
+    if creases.len() > 0
+        over_frame(enc, self.crease_psos[2], self.shares, self.deep, creases)
+    if shafts.len() > 0
+        over_frame(enc, self.air_psos[1], self.air, self.deep, air_values(shafts, swap))
     self.start_main(enc, scene)
     enc
 
