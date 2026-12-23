@@ -354,6 +354,10 @@ pub struct Instance
     ## `at` as 1 leans by `sway` times `Scene.wind` in a full gust, and the point
     ## at `at`'s height holds still (std.gfx3d.42).
     pub sway float = 0.0
+    ## How much of the light that falls on the far side of the surface comes
+    ## through it, 0 to 1: a leaf or a blade of grass with the sun behind it
+    ## (std.gfx3d.55).
+    pub through float = 0.0
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints.
@@ -855,7 +859,12 @@ pub fn Scene.needs_lamps(self) bool
         or self.shadow_steps() > 1
         or self.fog != none
         or self.grade != none
-        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none)
+        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none or i.through > 0.0)
+
+## `through` as the renderers take it: one of 256 steps from 0 to 1, which is
+## what an instance's record holds (std.gfx3d.55).
+pub fn Instance.let_through(self) float
+    (self.through.max(0.0).min(1.0) * 255.0 + 0.5).floor() / 255.0
 
 ## Whether the item names a normal, roughness or emissive map.
 pub fn Instance.mapped(self) bool
@@ -1032,7 +1041,8 @@ pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0)
     out.push_f32_le(self.light.ambient + item.glow)
     out.push_f32_le(item.shine.max(0.0))
     out.push_f32_le(item.gloss)
-    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none then 8.0 else 0.0))
+    # From 16 up, `through` in 255ths (std.gfx3d.55).
+    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0)
     out.push_f32_le(if item.layers != none then item.tile else item.cutoff.max(0.0))
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,

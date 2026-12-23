@@ -694,7 +694,25 @@ fn mesh_fragment(
     dir := emit(mut m, 61, b.v3, [in_dir])
     along := emit(mut m, 148, b.float_t, [unit, dir])
     facing := emit(mut m, 127, b.float_t, [along])
-    lambert := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
+    mut lambert := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
+    mut through := b.zero
+    if lit
+        # Light on the far side comes through by the item's `through`
+        # (std.gfx3d.55): mat.z from 16 up, in 255ths. OpShiftRightArithmetic
+        # is 195, OpConvertSToF 111.
+        whole := emit(mut m, 110, b.int_t, [emit(mut m, 129, b.float_t, [
+            emit(mut m, 81, b.float_t, [mat, 2]),
+            lamps.half,
+        ])])
+        steps := emit(mut m, 111, b.float_t, [emit(mut m, 195, b.int_t, [whole, b.c4])])
+        through = emit(mut m, 133, b.float_t, [steps, lamps.leaf])
+        far_side := emit(mut m, 12, b.float_t, [glsl, 40, along, b.zero])
+        lambert = emit(mut m, 129, b.float_t, [lambert, emit(
+            mut m,
+            133,
+            b.float_t,
+            [far_side, through],
+        )])
     mut added := lambert
     mut share := b.one
     if shadows
@@ -779,6 +797,8 @@ fn mesh_fragment(
             gloss,
             sun,
             emit(mut m, 61, b.v3, [in_ambient]),
+            facing,
+            through,
         )
     if glows
         # The emissive map's colors, added when the item names one.
@@ -1098,6 +1118,8 @@ struct Lamps
     ## The surroundings (std.gfx3d.50): the cube's image type, its sampled
     ## type, the pointer to one, the variable, and 1 / 64.
     cube List[int]
+    ## 1 / 255, for `through` (std.gfx3d.55).
+    leaf int
 
 fn lamp_ids(mut m Module) Lamps
     Lamps(
@@ -1138,6 +1160,7 @@ fn lamp_ids(mut m Module) Lamps
         seven: m.id(),
         sky: [m.id() for _ in 0..6],
         cube: [m.id() for _ in 0..5],
+        leaf: m.id(),
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -1189,6 +1212,8 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     m.op(59, [l.cube[2], l.cube[3], 0])
     # 1 / 64 as bits.
     m.op(43, [b.float_t, l.cube[4], 0x3C800000])
+    # 1 / 255 as bits.
+    m.op(43, [b.float_t, l.leaf, 0x3B808081])
     m.op(32, [l.frame_ptr, 2, l.frame_t])
     m.op(59, [l.frame_ptr, l.frame, 2])
     m.op(32, [l.u_v4, 2, b.v4])
@@ -1248,6 +1273,8 @@ fn lamp_light(
     gloss int,
     sun_color int,
     sky int,
+    sun_facing int,
+    through int,
 ) int
     world := emit(mut m, 61, b.v3, [l.in_world])
     eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
@@ -1288,7 +1315,19 @@ fn lamp_light(
     safe := emit(mut m, 12, b.float_t, [glsl, 40, far, l.tiny])
     toward := emit(mut m, 142, b.v3, [to, emit(mut m, 136, b.float_t, [b.one, safe])])
     facing := emit(mut m, 148, b.float_t, [unit, toward])
-    lit_side := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
+    near_side := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
+    other_side := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 127, b.float_t, [facing]),
+        b.zero,
+    ])
+    lit_side := emit(mut m, 129, b.float_t, [near_side, emit(
+        mut m,
+        133,
+        b.float_t,
+        [other_side, through],
+    )])
     left := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 136, b.float_t, [far, reach])])
     near := emit(mut m, 12, b.float_t, [glsl, 43, left, b.zero, b.one])
     fade := emit(mut m, 133, b.float_t, [near, near])
@@ -1316,7 +1355,7 @@ fn lamp_light(
         emit(mut m, 133, b.float_t, [shine, share]),
         emit(mut m, 133, b.float_t, [strength, high_sun]),
     ])
-    sunny := emit(mut m, 186, d.bool_t, [lambert, b.zero])
+    sunny := emit(mut m, 186, d.bool_t, [sun_facing, b.zero])
     k_sun := emit(mut m, 169, b.float_t, [sunny, product, b.zero])
     glint := emit(mut m, 142, b.v3, [sun_color, k_sun])
     extra := emit(mut m, 133, b.v3, [rgb, emit(mut m, 61, b.v3, [l.added])])

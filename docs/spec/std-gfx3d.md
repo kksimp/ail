@@ -490,6 +490,17 @@ one more turn through the program's `update` and `view` for each frame. On the
 other routes `overlay_ready()` stays false and `show` presents at once: there
 the host draws the ops over the frame itself. *(ADR 1721)*
 
+**std.gfx3d.55** — `Instance.through`, 0 to 1 and 0 by default, is how much of
+the light on the far side of a surface comes through it, as through a leaf.
+Where the sun or a lamp is behind the surface (the pixel's unit normal `n`
+points away from it by `c = -(n.l) > 0`, `l` being the direction to the light),
+the light adds `through * c` times what it would add head on, as shadowed as
+any of its light, and no highlight. A surface the light falls on is unchanged.
+The normal is the pixel's own: a cut-out's (std.gfx3d.25) already faces the
+viewer on both sides, so a leaf seen against the sun glows and one seen with
+the sun is lit as before. The value is held in 256 steps
+(`item.let_through()`). *(ADR 1722)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -1017,4 +1028,20 @@ fn main()
     view.overlay_first = true
     game := Game(view: view, renderer: render.software(), turn: 0.0)
     print(game.view.overlay_ready())
+```
+
+```ail rules=std.gfx3d.55
+use std.gfx3d
+
+fn main()
+    # A leaf card: with the sun behind it, 60% of the sun's light shows.
+    leaf := gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(0.0, 1.0, 0.0),
+        color: 0xffffff,
+        texture: 0,
+        cutoff: 0.5,
+        through: 0.6,
+    )
+    print("{leaf.let_through():.3}")
 ```
