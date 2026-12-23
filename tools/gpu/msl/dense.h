@@ -9,7 +9,7 @@
 //   DN_BF16 1: the weights are bf16 (f16 otherwise); widened exactly unless DN_HALF
 //   DN_HALF 1: both tiles in half precision (activations rounded, bf16 weights rounded, f16 weights exact), summed in f32
 //   DN_GELU 1: the epilogue is gelu(sum + bias), the erf form
-//   DN_BM, DN_BN, DN_WM: 32 64 2, or 8 128 1 for a few tokens
+//   DN_BM, DN_BN, DN_WM: 64 64 2 with DN_UNSTEP 1 (Metal), 32 64 2, or 8 128 1 for a few tokens
 //   DN_SG 1: fragments moved with `simdgroup_load` and `simdgroup_store` only, the subset std.gpu.msl translates (std.gpu.61);
 //     0 (Metal): element loads and stores through `thread_elements`
 //   DN_PLAIN 1 (with DN_SG 1): tile.h's plain form, 256 threads, tiles of 32 32, 64 64 or 128 128 by the tokens (std/gpu/dense.ail)
