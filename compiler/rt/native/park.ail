@@ -989,6 +989,18 @@ fn park_wait_ms(idx int) int
         ms = due
     ms
 
+## Whether a task is parked on descriptors on worker `idx`.
+fn park_io_waits(idx int) bool
+    pb := park_block()
+    pb > PARK_OFF and load64(pb + PW_SZ * idx + PW_IO) > 0
+
+## How many idle workers wait in their readiness sets.
+fn park_io_idle() int
+    pb := park_block()
+    if pb <= PARK_OFF
+        return 0
+    atomic_load(pb + PK_IDLE)
+
 ## Sleep while `*a == v`, as `futex_wait`, but no later than worker `idx`'s first parked
 ## task's time; with tasks parked on descriptors, in the worker's readiness set, where a
 ## spawn kicks it (`park_kick`).

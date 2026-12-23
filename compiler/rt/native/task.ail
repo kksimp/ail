@@ -671,6 +671,28 @@ fn worker_main(idx int)
         if wact == 0
             running -= load64(p + P_ECNT) - load64(p + P_EIDLE)
         limit := load64(p + P_TARGET) + (if wact > 0 then load64(p + P_ECNT) else 0)
+        # A worker that tasks wait on for a descriptor leaves a queued task to a thread that has
+        # none, if one sleeps or may still start: a long computation then doesn't hold them up.
+        if rec != 0 and running <= limit and (wact > 0 or not is_e) and park_io_waits(idx)
+            live := load64(p + P_LIVE)
+            free := load64(p + P_IDLE) > park_io_idle()
+            if free or live < load64(p + P_TARGET) and live < MAXW
+                if free
+                    store64(p + P_SEQ, load64(p + P_SEQ) + 1)
+                else
+                    store64(p + P_LIVE, live + 1)
+                s := load64(p + P_SEQ)
+                store64(p + P_IDLE, load64(p + P_IDLE) + 1)
+                unlock(p + P_LOCK)
+                if free
+                    futex_wake(p + P_SEQ, 1)
+                else
+                    start_thread(p, live)
+                park_idle(idx, p + P_SEQ, s.bit_and(4294967295))
+                lock(p + P_LOCK)
+                store64(p + P_IDLE, load64(p + P_IDLE) - 1)
+                unlock(p + P_LOCK)
+                continue
         if rec != 0 and running <= limit and (wact > 0 or not is_e)
             next := load64(rec + T_NEXT)
             store64(p + P_HEAD, next)

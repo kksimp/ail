@@ -324,3 +324,15 @@ Rejected: **starting more threads**, since a parked task resumes only on its own
 worker while a holder runs there**, which can't be known when the other task parks first.
 
 Decided by: AI (delegated, ADR 0076).
+
+## Amendment 2026-12-23: a worker with network waits leaves new tasks to others
+
+A task parked on a descriptor stayed stranded while its worker ran a queued task that computed without pause, even with
+other threads free: a server answered nothing for as long as the computation took. A worker with such a task now
+leaves a queued task to an idle worker without one, or starts a thread while the pool is below its target.
+
+Not covered, since a parked task resumes only on its own worker (conc.task.12): a computation that is already on the
+worker (one of its own tasks resumed there), and one taken while no other thread was free. Those need either moving a
+parked task to another worker, which changes conc.task.12, or interrupting computing code at its safepoints.
+
+Decided by: AI (delegated, ADR 0076).
