@@ -688,6 +688,9 @@ fn vr_apply(mut g Func, dom Doms, late bool)
                         g.blocks[b].insts[k].name = "nn"
                     elif d >= 3 and vr_at(s, i.arg(0), b).lo >= 0
                         g.blocks[b].insts[k].name = "nnm"
+                elif vr_u32(vr_at(s, i.arg(0), b)) and vr_u32(vr_at(s, i.arg(1), b))
+                    # native.div.1: both fit the 32-bit divide, so x86-64 needs no test for it.
+                    g.blocks[b].insts[k].name = "u32"
     # Late, a test whose failing edge only traps (`to_i32()`'s range test on a value the loop's guards
     # bound) goes with its trap, as a check with a site does.
     if late
@@ -715,6 +718,10 @@ fn vr_fails(g Func, b int) bool
         if i.op != "store"
             return false
     only_traps(g.blocks[blk.term.targets[0]])
+
+## Whether every value of `r` is in 0 .. 2^32.
+fn vr_u32(r VRange) bool
+    r.lo >= 0 and r.hi <= 4294967295
 
 ## The lists whose length nothing in `g` changes (native.range.4): a parameter of the function or the result of
 ## a call, which only `len`, `get`, `set`, `cap` and `data` read, and which no call, store, jump or return takes.

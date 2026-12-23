@@ -1466,6 +1466,13 @@ fn Gen.divide(mut self, i mir.Inst)
         if i.site >= 0
             self.a.test_rr(S0, S0)
             self.a.jcc(CC_E, self.stub(1, x, y, i.site, sym))
+        if i.name == "u32" and not mir.opt_off("div32")
+            # native.div.1, proven by the value ranges: no divisor of -1 either.
+            self.a.mov_rr(RAX, self.gpr(x, RAX))
+            self.a.mov_ri(RDX, 0)
+            self.a.div32(S0)
+            self.put_gpr(i.dst, if i.op == "div" then RAX else RDX)
+            return
         go := self.a.label()
         self.a.alu_ri("cmp", S0, -1)
         self.a.jcc(CC_NE, go)
@@ -1480,10 +1487,28 @@ fn Gen.divide(mut self, i mir.Inst)
             self.a.jmp(done)
         self.a.bind(go)
     self.a.mov_rr(RAX, self.gpr(x, RAX))
-    self.a.cqo()
-    self.a.idiv(S0)
+    if mir.opt_off("div32")
+        self.a.cqo()
+        self.a.idiv(S0)
+    else
+        self.short_divide(done)
     self.a.bind(done)
     self.put_gpr(i.dst, if i.op == "div" then RAX else RDX)
+
+## rax by r10, to rax and rdx (native.div.1). When both are in 0 .. 2^32 the 32-bit `div` gives the same quotient and
+## remainder, and is several times faster than a 64-bit `idiv` on Intel cores before Ice Lake. The test
+## leaves rdx zero, the upper half `div` wants. `AIL_OPT_OFF=div32` keeps the `idiv` alone.
+fn Gen.short_divide(mut self, done int)
+    wide := self.a.label()
+    self.a.mov_rr(RDX, RAX)
+    self.a.alu_rr("or", RDX, S0)
+    self.a.shift_ri("shr", RDX, 32)
+    self.a.jcc(CC_NE, wide)
+    self.a.div32(S0)
+    self.a.jmp(done)
+    self.a.bind(wide)
+    self.a.cqo()
+    self.a.idiv(S0)
 
 ## `a.mul_hi(b)` (type.num.22): the high 64 bits of the unsigned 128-bit product, in rdx. The second
 ## operand is copied to r10 first: either may be in rax or rdx, the instruction's own registers.

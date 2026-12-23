@@ -2111,6 +2111,17 @@ fn main()
     print(scale(0.0))
 ```
 
+**native.div.1** — In x86-64 code an `int` `/` or `%` whose operands are both in 0 .. 2^32 - 1 divides in
+32 bits, which gives the same result sooner. Where the value ranges (native.range.1) do not prove that, the code
+tests both operands first and divides in 64 bits otherwise. ARM64 divides in 64 bits. *(ADR 1703)*
+
+```ail rules=native.div.1
+fn main()
+    mut d := 7
+    d += env.args().len()
+    print("{4294967295 % d} {4294967296 % d}")
+```
+
 ## Checked examples for the native rules
 
 Each block runs `ail test` or `ail build` with the options on its fence. The rules below have no observable output the harness can check (a Windows image, the cache, a backend fault, a package staging run), so their blocks are `norun`: checked, not run (native.build.2, native.build.4, native.build.5, native.test.5).

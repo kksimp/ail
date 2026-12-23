@@ -1445,3 +1445,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1701](1701-rows-q4k-odd.md) | `ys.rows_q4_k_odd(...)`: Q4_K rows whose minimum is exactly 7.5 times the scale (IQ3_S weights in 144 bytes a super-block), the bits of `rows_q6_k_sb` (type.bytes.104) *(delegated)* | Accepted | 2026-12-23 |
 | [1702](1702-std-net-sntp.md) | `std.net.sntp`: the time from a time server, with a median of several (sntp.1-4) *(delegated)* | Accepted | 2026-12-23 |
 | [1706](1706-decoders-bound-hostile-input.md) | The std decoders bound what a hostile file can cost: JPEG scans, VP9 and AV1 frame sizes, glTF nodes (std.jpeg.1, std.vpx.2, std.avif.10, std.gfx3d.16) *(delegated)* | Accepted | 2026-12-22 |
+| [1703](1703-short-divide-x86.md) | x86-64 divides in 32 bits when both operands are in 0 .. 2^32 - 1, with no test where the value ranges prove it (native.div.1) *(delegated)* | Accepted | 2026-12-23 |
