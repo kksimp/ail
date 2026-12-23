@@ -547,17 +547,23 @@ Air a distance `d` from the lamp glows by
 (0.05) times the lamp's reach: nothing at the reach and beyond. A pixel gains
 the lamp's color times its strength times `halo` times
 `halo_share(eye, towards, far, at, reach)`, which is that glow summed along
-the pixel's line of sight from the eye as far as the surface it shows, times
-`c / pi`: about 1 for a line through the lamp that meets nothing. So a halo is
-hidden by what stands in front of the lamp and lies over what is behind it. It
-is added to the pixel's finished color, after a grade (std.gfx3d.39) and fog
-(std.gfx3d.38), and before ambient occlusion and bloom (std.gfx3d.45, .46); a
-see-through item's pixel gains its own before it is laid over what is behind.
-Where no item is drawn the line has no end, and the halo is added to the
-background color or the sky (std.gfx3d.56). `scene.halos()` says whether any
-shows. A GPU draws the background under halos as one item more, as it does
-the sky, on a square whose mesh takes one handle of the renderer at the first
-such frame, on every backend. *(ADR 1729)*
+the pixel's line of sight from the eye as far as the solid surface it shows,
+or the far end of sight where it shows none, times `c / pi`: about 1 for a
+line through the lamp that meets nothing. So a halo is hidden by what stands
+in front of the lamp and lies over what is behind it, the background and the
+sky (std.gfx3d.56) too. A lamp whose strength times `halo` is under
+`HALO_LEAST` (0.002) has none. The halos are worked out as the shafts of
+light are (std.gfx3d.62): for one pixel in each `SHAFT_SHRINK` (4) by 4, on
+the line through the middle of the four by four, kept with how far that line
+goes; each pixel of the picture then takes the four of those around it, each
+by how near it lies and by `shaft_fit` of the two distances, so a halo does
+not run over the edge of something nearer. In that sum `c` is at least half
+the width of those four pixels at the lamp's distance (`halo_share`'s
+`spread`), with the share as much less at the lamp's middle: a far halo is as
+bright in all and does not flicker as the camera moves. They are added to the
+picture of the solid items after ambient occlusion (std.gfx3d.45) and before
+the see-through items, which are laid over them, and before bloom
+(std.gfx3d.46). `scene.halos()` says whether any shows. *(ADR 1729)*
 
 **std.gfx3d.57** — Shiny things can mirror the scene itself.
 `renderer.capture(scene, at, size: 128, near: 0.1)` draws the scene as it is
