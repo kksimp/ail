@@ -38,7 +38,8 @@ PCM, interleaved, clamped; `from_pcm16(b, rate, channels) Clip` is the reverse.
 **std.audio.11** — `decode_flac(b bytes) Clip ! AudioError` reads a FLAC file
 of 8 to 24 bits per sample: constant, verbatim, fixed and LPC subframes,
 rice residuals, and the stereo modes (left/side, side/right, mid/side). The
-CRCs and the MD5 are not checked. Other data fails with `AudioError`. *(ADR 0974)*
+CRCs and the MD5 are not checked. Other data fails with `AudioError`, as does a predicted sample outside the
+subframe's bit depth. *(ADR 0974)*
 
 ## Files
 

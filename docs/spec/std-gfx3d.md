@@ -132,7 +132,7 @@ the file as PNG or JPEG is decoded into `Model.pictures`, and `Part.picture` is
 its number there; one kept in another file is named in `Part.texture_file`.
 Animation, skins, cameras, lights and the other material maps are not read;
 only triangle lists with their geometry inside the file are accepted, else
-`ModelError`. *(ADR 1692)*
+`ModelError`, as is a scene that reaches one node twice. *(ADR 1692)*
 
 **std.gfx3d.17** — `renderer.add_texture(img)` keeps an `image.Image` and
 returns a handle for `Instance.texture`. The picture is laid on the mesh by

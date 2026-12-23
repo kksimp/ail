@@ -14,7 +14,7 @@ function is pure (`eff.infer.1`); the module is in scope without `use` and is na
 **std.jpeg.1** — `jpeg` provides `decode`, `decode_scaled`, `decode_upright`, `encode`, `info` and `orient`, and the types `JpegError`,
 `JpegKind` and `Info`. It reads baseline and extended Huffman frames (SOF0, SOF1) and progressive frames (SOF2) with
 8-bit samples: 1 component (gray), 3 (YCbCr or RGB) or 4 (CMYK or YCCK), each sampled by whole factors 1 to 4 of the
-largest, with restart intervals. Markers it does not use (comments, other APP segments) are skipped. *(ADR 1301)*
+largest, with restart intervals and at most 1000 scans (`Unsupported` past that, ADR 1699). Markers it does not use (comments, other APP segments) are skipped. *(ADR 1301)*
 
 **std.jpeg.2** — `info(data bytes) Info ! JpegError` reads the headers up to the frame header and gives `width`,
 `height`, `components`, `progressive` and `orientation`: the EXIF orientation tag (0x0112) of an APP1 `Exif` segment

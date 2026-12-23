@@ -460,11 +460,16 @@ fn File.walk(
     n int,
     parent gfx3d.Mat4,
     depth int,
+    mut seen Set[int],
     mut out List[Part],
     mut found Pictures,
 ) ! ModelError
     if depth > 64
         return bad("the nodes are nested too deeply")
+    ## glTF's nodes are trees (no node has two parents); shared ones could multiply without end
+    if seen.contains(n)
+        return bad("node {n} is reached twice")
+    seen.add(n)
     node := self.item("nodes", n)?
     world := parent.mul(local(node))
     if node.num("mesh") != none
@@ -473,7 +478,14 @@ fn File.walk(
         for prim in mesh.arr("primitives") else []
             out.push(self.part(name, prim, world, mut found)?)
     for child in node.arr("children") else []
-        self.walk((child.as_num() else -1.0).to_int(), world, depth + 1, mut out, mut found)?
+        self.walk(
+            (child.as_num() else -1.0).to_int(),
+            world,
+            depth + 1,
+            mut seen,
+            mut out,
+            mut found,
+        )?
 
 ## The chunks of the file `data`.
 fn open_glb(data bytes) File ! ModelError
@@ -504,7 +516,8 @@ pub fn glb(data bytes) Model ! ModelError
     scene := file.item("scenes", whole(file.doc, "scene", 0))?
     mut parts := List[Part]()
     mut found := Pictures(list: [], numbers: {})
+    mut seen := Set[int]()
     for node in scene.arr("nodes") else []
         n := (node.as_num() else -1.0).to_int()
-        file.walk(n, gfx3d.identity(), 0, mut parts, mut found)?
+        file.walk(n, gfx3d.identity(), 0, mut seen, mut parts, mut found)?
     Model(parts: parts, pictures: found.list)

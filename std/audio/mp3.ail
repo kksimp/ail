@@ -2164,7 +2164,8 @@ fn huffman(mut br Br, gr Gr, h Head, gains List[float], mut xr List[float], at i
             np = width(gr, h, sfb) / 2
             sfb += 1
             mut pairs := big.min(np)
-            one = gains[scf]
+            ## a damaged mixed block can have more band widths than gains
+            one = gains[scf.min(gains.len() - 1)]
             scf += 1
             while pairs > 0 and br.pos <= limit
                 v := if t == 0 then 0 else br.huff(t)
@@ -2204,7 +2205,7 @@ fn huffman(mut br Br, gr Gr, h Head, gains List[float], mut xr List[float], at i
                     sfb += 1
                     if np == 0
                         break outer
-                    one = gains[scf]
+                    one = gains[scf.min(gains.len() - 1)]
                     scf += 1
             if v.shr(3 - s).bit_and(1) == 1
                 xr[dst + s] = if br.bit() == 1 then -one else one
@@ -2276,9 +2277,11 @@ fn reorder(mut xr List[float], from int, gr Gr, h Head)
     mut out := List[float]()
     mut src := from
     mut i := gr.nlong
+    ## the granule's own 576 lines: a damaged mixed block's band widths can add up to more
+    end := (from / 576 + 1) * 576
     while true
         len := width(gr, h, i)
-        if len == 0
+        if len == 0 or src + 3 * len > end
             break
         for k in 0..len
             out.push(xr[src + k])
