@@ -81,6 +81,19 @@ fn rename(w ref World)
     w.items[0].name = "through the cell"
     w.light.dir[0] = 5.0
 
+fn slow_names(s Scene, gate Channel[int]) str
+    # Waits until the spawner has changed its list.
+    _ := gate.recv() else 0
+    mut out := "{s.items.len()}"
+    for it in s.items
+        out = "{out} {it.name}"
+    out
+
+fn poke(s Scene, w ref World) str
+    w.items[0].name = "poked"
+    w.items.push(Item(name: "pushed", tags: []))
+    "{s.items.len()} {s.items[0].name}"
+
 fn main()
     mut items := List[Item]()
     for i in 0..2000
@@ -191,3 +204,27 @@ fn main()
         pool.push(Item(name: it.name, tags: []))
         seen12 += 1
     print("{seen12} {scene12.items.len()} {pool.len()}")
+
+    # 13. A task holds the struct while the source changes; a parallel map reads it.
+    mut src := [Item(name: "t0", tags: []), Item(name: "t1", tags: [])]
+    scene13 := Scene(items: src, light: light, names: [], frame: 13)
+    gate := Channel[int](1)
+    task := spawn slow_names(scene13, gate)
+    src[0].name = "changed under the task"
+    src.push(Item(name: "t2", tags: []))
+    gate.send(1)
+    told := task.wait() else "trapped"
+    print("{told} | {src.len()} {src[0].name}")
+    scene14 := Scene(items: src, light: light, names: [], frame: 14)
+    sizes := [weigh(scene14) + k par for k in [1, 2, 3, 4]]
+    src.clear()
+    print("{sizes} {src.len()}")
+
+    # 14. Built from a `ref` cell's content, read by a call that changes the cell.
+    cell2 := ref World(items: [Item(name: "c0", tags: [])], light: light)
+    scene15 := Scene(items: cell2.items, light: cell2.light, names: [], frame: 15)
+    print("{poke(scene15, cell2)} {cell2.items.len()} {cell2.items[0].name} {scene15.items.len()}")
+    # A local copy of the cell's list, then the cell changes.
+    mine := cell2.items
+    scene16 := Scene(items: mine, light: light, names: [], frame: 16)
+    print("{poke(scene16, cell2)} {mine.len()} {cell2.items.len()}")
