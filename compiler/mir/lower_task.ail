@@ -4,6 +4,7 @@
 ## `rt.dispatch` that picks it by the record's id, lets a worker run the call.
 ## The runtime links only when the program uses tasks (`uses_tasks`).
 use ast
+use syntax
 
 ## Word offsets of a task record (task.ail).
 T_RESULT := 16
@@ -478,6 +479,15 @@ fn Lower.decline(mut self, why str) ParSite?
     tk.why = why
     none
 
+## The body of a written `par for` with `self.x` as `x`, which a chunk captures: `ail fmt` writes the first (ADR 1699).
+fn Lower.par_fields(self, var str, body List[ast.Stmt]) List[ast.Stmt]
+    slots := structs.get(self_ty) else return body
+    mut fields := Set[str]()
+    for s in slots
+        if s.name != var and lookup(s.name) == none
+            fields.add(s.name)
+    syntax.bare_fields(body, fields)
+
 ## Whether a `par for` can run its iterations in chunks on the pool, and
 ## what its chunks need (conc.par.8): it writes only list elements and `int`
 ## accumulators, each updated by one `+=` outside nested loops.
@@ -485,13 +495,14 @@ fn Lower.par_plan(
     mut self,
     var str,
     iter ast.Expr,
-    body List[ast.Stmt],
+    written List[ast.Stmt],
     pos ast.Pos,
     auto bool,
 ) ParSite?
     tk.why = ""
     if not tk.on or tk.in_chunk
         return none
+    body := if auto then written else self.par_fields(var, written)
     mut by_list := false
     mut held := 0
     match iter
@@ -510,6 +521,7 @@ fn Lower.par_plan(
             by_list = true
         _ => return self.decline("the loop is not over `lo..hi` or a list the body can't change")
     mut sc := ast.new_scan()
+    sc.asked = not auto
     ast.scan_block(mut sc, body, 0)
     if sc.bad
         return self.decline("the body has {sc.why}")
@@ -597,7 +609,7 @@ fn Lower.par_plan(
         lanes: not by_list and self.lanes_store(body, var),
         slow: sc.slow,
         # A built list's `push` is not a call that makes an iteration heavy (conc.par.14).
-        calls: sc.calls and (sc.callees.len() > 0 or builds.len() == 0),
+        calls: sc.calls and (sc.callees.len() > 0 or sc.long or builds.len() == 0),
         builds: builds,
     )
 

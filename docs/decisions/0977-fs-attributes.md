@@ -49,3 +49,8 @@ Every call has a Windows arm and the spec says what it does there: `mode` reads 
 
 The rules are std.fs.28 to std.fs.34: std.fs.27 went to `scan_count` (ADR 0992) before this landed. `read_link` has its Windows arm, so all seven calls work on the three hosts (host parity for 0.1.0).
 
+## Amendment (2026-12-23): junctions, and what `read_link` needs
+
+A junction needs no privilege to make, and `fs.read_text` follows it, but `read_link` failed on it with the same `other` as on a plain directory, so a program could not tell that a path leaves a directory (#3010). `read_link` now returns a mount point's substitute name, which is what the system follows; its print name is free text and is not used. A `\??\` prefix is dropped before a drive letter and written `\\?\` otherwise, so a volume or share target stays absolute. A separate `real_path` call was rejected: it is new surface, and `read_link` is already what a program asks about a link.
+
+Under a path scope (eff.allow.3) `read_link` is allowed where the link itself lies, as it follows nothing; before, the scope check resolved the link, which trapped on a link loop (#3021).

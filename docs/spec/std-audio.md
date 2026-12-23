@@ -38,8 +38,7 @@ PCM, interleaved, clamped; `from_pcm16(b, rate, channels) Clip` is the reverse.
 **std.audio.11** — `decode_flac(b bytes) Clip ! AudioError` reads a FLAC file
 of 8 to 24 bits per sample: constant, verbatim, fixed and LPC subframes,
 rice residuals, and the stereo modes (left/side, side/right, mid/side). The
-CRCs and the MD5 are not checked. Other data fails with `AudioError`, as does a predicted sample outside the
-subframe's bit depth. *(ADR 0974)*
+CRCs and the MD5 are not checked. Other data fails with `AudioError`. *(ADR 0974)*
 
 ## Files
 
@@ -141,6 +140,33 @@ UTF-16 or UTF-8; unsynchronisation undone; compressed and encrypted frames
 skipped) and `mp4(b)` give title, artist, album, album artist, genre, year,
 track number, comment, lyrics, the cover picture and every text field by
 key; reading never fails. *(ADR 1646)*
+
+**std.audio.42** — `use std.audio.ogg`: `decode(b bytes) Clip ! AudioError`
+reads an Ogg file (RFC 3533) whose first sound stream is Vorbis I, Opus
+(RFC 7845, at 48 kHz) or FLAC. `info(b) Info ! AudioError` gives its `codec`,
+`rate`, `channels` and `frames` without decoding, and `comments(b)` its tags as
+`(KEY, value)` with keys in capitals. The page positions trim the clip: a first
+page that ends before its packets do cuts the start, the last page cuts the
+end, and Opus drops its pre-skip and applies its header gain. Streams joined
+one after another are read through when their rates and channel counts agree,
+else they are an error; of streams that play together the first counts. Vorbis
+channels are put in WAV order. An Opus packet that can't be decoded is silence
+of its length. Vorbis floor type 0, Opus with more than two channels and Speex
+are an `AudioError`. `use std.audio.vorbis` has the Vorbis decoder alone, for
+packets from another container: `setup`, `Setup.block` and `decode`.
+*(ADR 1695)*
+
+**std.audio.43** — `use std.audio.aiff`: `decode(b bytes) Clip ! AudioError`
+reads AIFF and AIFF-C: integers of 1 to 32 bits (`NONE`, `twos`, `in24`,
+`in32`; little-endian `sowt`, `42ni`, `23ni`; unsigned `raw `), floats (`fl32`,
+`fl64`) and G.711 (`ulaw`, `alaw`); other compression is an `AudioError`.
+`head(b)` gives the format and where the samples are, `chunks(b)` every chunk
+as `(name, start, end)`, and `is_aiff(b)` tests the first bytes. *(ADR 1695)*
+
+**std.audio.44** — `use std.audio.alac`: `decode_m4a(b bytes) Clip ! AudioError`
+decodes the first Apple Lossless track of an MP4 or M4A file: mono or stereo,
+16, 20, 24 or 32 bits. The first edit of the edit list trims it, except by less
+than one movie tick. *(ADR 1695)*
 
 ## Devices
 
@@ -598,6 +624,28 @@ fn main() !
         print("error: {err}")
         return
     print(r.rate)
+```
+
+```ail rules=std.audio.42,std.audio.43,std.audio.44
+use std.audio
+use std.audio.aiff
+use std.audio.alac
+use std.audio.ogg
+
+fn main()
+    form := b"FORM\x00\x00\x00\x32AIFFCOMM\x00\x00\x00\x12\x00\x01\x00\x00\x00\x02\x00\x10"
+    rate := b"\x40\x0e\xac\x44\x00\x00\x00\x00\x00\x00"
+    sound := b"SSND\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\xe0\x00"
+    print(aiff.decode(form + rate + sound) else audio.silence(1, 1, 0))
+    print(ogg.comments(b"").len())
+    lost := ogg.decode(b"not a song") else err
+        print("error: {err}")
+        c := alac.decode_m4a(b"") else err2
+            print("error: {err2}")
+            return
+        print(c.rate)
+        return
+    print(lost.rate)
 ```
 
 ```ail norun rules=std.audio.12

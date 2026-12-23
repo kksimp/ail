@@ -509,6 +509,26 @@ fn main()
     print(total(1000))                        # 1000: the list is garbage once total returns
 ```
 
+**mem.gc.13** — *(experimental)* `gc.reserve(mb int)` of `std.gc` makes sure that `mb` megabytes of the heap are free
+and in memory before it returns, so the work after it does not wait on the system for new pages. From then on a
+collection gives no free pages back below that many (`mem.gc.5`); `gc.reserve(0)` ends that, and a later call replaces
+the earlier one. Calls made at the same time share the work, so a program readies a large amount on all of its pool with
+a `par for` whose every iteration makes the same call; each returns when no page is left to take. Under a memory cap
+(`run.limit.2`) or near the end of the heap's region it readies what fits, without a trap. The memory counts as the
+program's from the call on. A negative number, or one over 1,048,576, traps. It changes neither when a collection runs nor
+what a program prints or returns, and needs no capability. *(ADR 1696)*
+
+```ail rules=mem.gc.13
+use std.gc
+
+fn main()
+    par for _ in 0..task.threads()
+        gc.reserve(32)                        # the threads touch 32 MB between them
+    rows := [[i * k for k in 0..5000].sum() par for i in 0..200]
+    print(rows.sum())                         # 248700250000
+    gc.reserve(0)                             # collections may give the pages back
+```
+
 ## What a program may not rely on
 
 **mem.nospec.1** — The time of a collection is unspecified. A program MUST NOT

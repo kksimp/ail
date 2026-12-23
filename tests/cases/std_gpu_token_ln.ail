@@ -1,5 +1,5 @@
-## std.gpu.64 and std.gpu.65: a K-quant model with LayerNorms and their biases, parallel blocks, a plain feed-forward of
-## GELU and ALiBi (`TokenCfg.norm_ln`, `lnf_b`, `parallel`, `alibi`, `TokenLayer.ln1b`, `ln2b`, `gated`) against a reference in double precision here:
+## std.gpu.64 and std.gpu.65: a K-quant model with LayerNorms and their biases, biases on every matrix, parallel blocks, a plain feed-forward of
+## GELU in both forms or ReLU and ALiBi (`TokenCfg.norm_ln`, `lnf_b`, `parallel`, `alibi`, `TokenLayer.ln1b`, `ln2b`, `gated`) against a reference in double precision here:
 ## every weight is `(q - 8) / 64` for a 4-bit code `q`, which Q4_K and Q6_K hold exactly (as in std_gpu_token_kq.ail). The
 ## steps' logits are the reference's within the float mode's error, and a batch through the `Prefiller` chooses the tokens
 ## of the steps. Prints `gpu token ln ok` on every host: where the MSL kernels with SIMD-group operations don't run
@@ -11,7 +11,7 @@ fn code(r int, c int) int
     (r * 7 + c * 3 + r * c) % 16
 
 ## The same rows as Q4_K (fmt 4) or Q6_K (fmt 6) blocks.
-fn k_part(fmt int, r0 int, rows int, cols int) token.KPart
+fn k_part(fmt int, r0 int, rows int, cols int, bias List[float]) token.KPart
     mut b := List[u8]()
     for r in r0..r0 + rows
         for k in 0..cols / 256
@@ -39,7 +39,7 @@ fn k_part(fmt int, r0 int, rows int, cols int) token.KPart
                 for _i in 0..16
                     b.push(8.to_u8())
                 b.extend([0x00.to_u8(), 0x18.to_u8()])
-    token.KPart(fmt: fmt, rows: rows, w: bytes.from_list(b), bias: [])
+    token.KPart(fmt: fmt, rows: rows, w: bytes.from_list(b), bias: bias)
 
 ## Row `r` of a matrix of `cols` columns made of `code`s from row `r0`, as numbers.
 fn row(r int, cols int) List[float]
@@ -67,14 +67,36 @@ fn ln(x List[float], bias List[float]) List[float]
     k := 1.0 / (q / x.len().to_float() + 0.000001).sqrt()
     [(x[i] - m) * k + bias[i] for i in 0..x.len()]
 
+## The bias of the output of a matrix of `n` rows.
+fn obias(n int, k int) List[float]
+    [((i * 5 + k) % 9).to_float() / 16.0 - 0.25 for i in 0..n]
+
+## `matvec` plus the matrix's bias.
+fn affine(r0 int, rows int, x List[float], k int) List[float]
+    y := matvec(r0, rows, x)
+    b := obias(rows, k)
+    [y[i] + b[i] for i in 0..rows]
+
 fn bias(l int) List[float]
     [((i + 3 * l) % 7).to_float() / 50.0 - 0.06 for i in 0..256]
 
 ## ALiBi's slopes of the two heads.
 SLOPES := [0.25, 0.0625]
 
-fn gelu(g float) float
-    0.5 * g * (1.0 + (0.7978845608028654 * (g + 0.044715 * g * g * g)).tanh())
+## The feed-forward's activation (`TokenCfg.act`): 1 GELU in its tanh form, 3 in its erf form, 4 ReLU.
+fn act(kind int, g float) float
+    if kind == 1
+        return 0.5 * g * (1.0 + (0.7978845608028654 * (g + 0.044715 * g * g * g)).tanh())
+    if kind == 4 or g.abs() > 7.0
+        return g.max(0.0)
+    # erf(z) = 2 / sqrt(pi) e^(-z z) sum of 2^n z^(2 n + 1) / (1 3 .. (2 n + 1))
+    z := g / 2.0.sqrt()
+    mut t := z
+    mut s := z
+    for n in 1..120
+        t = t * 2.0 * z * z / (2 * n + 1).to_float()
+        s += t
+    0.5 * g * (1.0 + 2.0 / float.PI.sqrt() * (-z * z).exp() * s)
 
 ## RoPE of `heads` heads of 128 at `pos`, the halves turning (theta 10000).
 fn rope(v List[float], heads int, pos int) List[float]
@@ -91,8 +113,8 @@ fn rope(v List[float], heads int, pos int) List[float]
     out
 
 ## The reference's logits for inputs `xs` at positions 0 ..: LayerNorms with the biases `bias`, parallel blocks, the
-## plain feed-forward `down(gelu(up))`.
-fn reference(xs List[List[float]]) List[List[float]]
+## plain feed-forward `down(act(up))`.
+fn reference(kind int, xs List[List[float]]) List[List[float]]
     mut ks := [List[List[float]](), List[List[float]]()]
     mut vs := [List[List[float]](), List[List[float]]()]
     mut out := List[List[float]]()
@@ -100,9 +122,9 @@ fn reference(xs List[List[float]]) List[List[float]]
         mut x := xs[pos]
         for l in 0..2
             h := ln(x, bias(2 * l))
-            q := rope(matvec(0, 256, h), 2, pos)
-            k := rope(matvec(256, 128, h), 1, pos)
-            v := matvec(384, 128, h)
+            q := rope(affine(0, 256, h, 0), 2, pos)
+            k := rope(affine(256, 128, h, 1), 1, pos)
+            v := affine(384, 128, h, 2)
             ks[l].push(k)
             vs[l].push(v)
             mut att := List[float]()
@@ -124,11 +146,11 @@ fn reference(xs List[List[float]]) List[List[float]]
                     for t in 0..pos + 1
                         a += (sc[t] - mx).exp() / sum * vs[l][t][j]
                     att.push(a)
-            o := matvec(0, 256, att)
-            u := matvec(0, 512, ln(x, bias(2 * l + 1)))
-            dn := matvec(0, 256, [gelu(g) for g in u])
+            o := affine(0, 256, att, 3)
+            u := affine(0, 512, ln(x, bias(2 * l + 1)), 4)
+            dn := affine(0, 256, [act(kind, g) for g in u], 5)
             x = [x[i] + o[i] + dn[i] for i in 0..256]
-        out.push(matvec(0, 100, ln(x, bias(9))))
+        out.push(affine(0, 100, ln(x, bias(9)), 6))
     out
 
 fn main() ! gpu.GpuError
@@ -138,66 +160,67 @@ fn main() ! gpu.GpuError
     if not dev.msl_simd()
         print("gpu token ln ok")
         return
-    cfg := token.TokenCfg(
-        dim: 256,
-        nh: 2,
-        nkv: 1,
-        hd: 128,
-        ffn: 512,
-        layers: 2,
-        vocab: 100,
-        group: 64,
-        maxn: 8,
-        planes: 0,
-        sfmt: 0,
-        eps: 0.000001,
-        theta: 10000.0,
-        mid: 7.5,
-        act: 1,
-        norm_ln: true,
-        lnf_b: bias(9),
-        parallel: true,
-        alibi: SLOPES,
-    )
-    ones := |n int| token.upload_f32(dev, [1.0 for _i in 0..n])
-    mut ls := List[token.TokenLayer]()
-    for l in 0..cfg.layers
-        ls.push(token.TokenLayer(
-            qkv: token.upload_kmat(dev, 256, [
-                k_part(4, 0, 256, 256),
-                k_part(4, 256, 128, 256),
-                k_part(6, 384, 128, 256),
-            ])?,
-            o: token.upload_kmat(dev, 256, [k_part(4, 0, 256, 256)])?,
-            gu: token.upload_kmat(dev, 256, [k_part(4, 0, 512, 256)])?,
-            down: token.upload_kmat(dev, 512, [k_part(6, 0, 256, 512)])?,
-            ln1: ones(256)?,
-            ln2: ones(256)?,
-            ln1b: bias(2 * l),
-            ln2b: bias(2 * l + 1),
-            gated: false,
-        ))
-    head := token.upload_kmat(dev, 256, [k_part(6, 0, 100, 256)])?
-    dk := token.open_decoder(dev, cfg, ls, ones(256)?, head)?
-    assert(not dk.plain(), "std.gpu.64: LayerNorm is a model option")
-    xs := [[((t * 7 + i * 3) % 13).to_float() / 8.0 - 0.7 for i in 0..256] for t in 0..4]
-    want := reference(xs)
     mut bad := 0
-    mut steps := List[int]()
-    for pos in 0..xs.len()
-        steps.push(dk.step(xs[pos], pos)?)
-        a := dk.read_logits()?
-        mut big := 0.0
-        mut diff := 0.0
-        for i in 0..100
-            big = big.max(want[pos][i].abs())
-            diff = diff.max((a[i] - want[pos][i]).abs())
-        if not (diff <= 0.005 * big) or big == 0.0
-            print("position {pos}: max |logit| {big}, max difference {diff}")
+    for kind in [1, 3, 4]
+        cfg := token.TokenCfg(
+            dim: 256,
+            nh: 2,
+            nkv: 1,
+            hd: 128,
+            ffn: 512,
+            layers: 2,
+            vocab: 100,
+            group: 64,
+            maxn: 8,
+            planes: 0,
+            sfmt: 0,
+            eps: 0.000001,
+            theta: 10000.0,
+            mid: 7.5,
+            act: kind,
+            norm_ln: true,
+            lnf_b: bias(9),
+            parallel: true,
+            alibi: SLOPES,
+        )
+        ones := |n int| token.upload_f32(dev, [1.0 for _i in 0..n])
+        mut ls := List[token.TokenLayer]()
+        for l in 0..cfg.layers
+            ls.push(token.TokenLayer(
+                qkv: token.upload_kmat(dev, 256, [
+                    k_part(4, 0, 256, 256, obias(256, 0)),
+                    k_part(4, 256, 128, 256, obias(128, 1)),
+                    k_part(6, 384, 128, 256, obias(128, 2)),
+                ])?,
+                o: token.upload_kmat(dev, 256, [k_part(4, 0, 256, 256, obias(256, 3))])?,
+                gu: token.upload_kmat(dev, 256, [k_part(4, 0, 512, 256, obias(512, 4))])?,
+                down: token.upload_kmat(dev, 512, [k_part(6, 0, 256, 512, obias(256, 5))])?,
+                ln1: ones(256)?,
+                ln2: ones(256)?,
+                ln1b: bias(2 * l),
+                ln2b: bias(2 * l + 1),
+                gated: false,
+            ))
+        head := token.upload_kmat(dev, 256, [k_part(6, 0, 100, 256, obias(100, 6))])?
+        dk := token.open_decoder(dev, cfg, ls, ones(256)?, head)?
+        assert(not dk.plain(), "std.gpu.64: LayerNorm is a model option")
+        xs := [[((t * 7 + i * 3) % 13).to_float() / 8.0 - 0.7 for i in 0..256] for t in 0..4]
+        want := reference(kind, xs)
+        mut steps := List[int]()
+        for pos in 0..xs.len()
+            steps.push(dk.step(xs[pos], pos)?)
+            a := dk.read_logits()?
+            mut big := 0.0
+            mut diff := 0.0
+            for i in 0..100
+                big = big.max(want[pos][i].abs())
+                diff = diff.max((a[i] - want[pos][i]).abs())
+            if not (diff <= 0.005 * big) or big == 0.0
+                print("activation {kind}, position {pos}: max |logit| {big}, max difference {diff}")
+                bad += 1
+        mut pf := token.open_prefiller(token.open_decoder(dev, cfg, ls, ones(256)?, head)?, 8)?
+        got := pf.run(xs, 0, true)?
+        if got != steps
             bad += 1
-    mut pf := token.open_prefiller(token.open_decoder(dev, cfg, ls, ones(256)?, head)?, 8)?
-    got := pf.run(xs, 0, true)?
-    if got != steps
-        bad += 1
-        print("prefill: tokens {got}, steps {steps}")
+            print("activation {kind}, prefill: tokens {got}, steps {steps}")
     print(if bad == 0 then "gpu token ln ok" else "gpu token ln: {bad} checks differ")
