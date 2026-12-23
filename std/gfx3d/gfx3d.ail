@@ -836,6 +836,9 @@ pub struct Scene
     ## Each frame mixed with the one before, to still what flickers as the
     ## view moves (std.gfx3d.70).
     pub smoothing Smoothing? = none
+    ## The finished frame's colors graded: saturation, contrast, a tint and
+    ## darker corners (std.gfx3d.73).
+    pub look Look? = none
     ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
     ## face up get darker, shinier and glossier (std.gfx3d.49).
     pub wetness float = 0.0
@@ -3172,6 +3175,52 @@ pub struct Smoothing
     pub shake bool = true
     ## A frame that takes nothing from the one before: the first after a cut.
     pub cut bool = false
+
+## Colour grading (std.gfx3d.73): what is done to every pixel of the finished
+## frame, after bloom and smoothing and before a window's overlay. The values
+## that change nothing are the defaults.
+pub struct Look
+    ## Each channel is multiplied by the tint's: 0xffe8d0 warms the frame.
+    pub tint int = 0xffffff
+    ## 0 is grey, 1 as drawn, more is more colorful.
+    pub saturation float = 1.0
+    ## How far values are pushed from the middle: less than 1 is flatter.
+    pub contrast float = 1.0
+    ## How much darker the corners are, 0 to 1: a corner keeps `1 - vignette`.
+    pub vignette float = 0.0
+
+## What colour grading needs for a frame `w` by `h` (std.gfx3d.73), or `none`
+## when the scene has no look or one that changes nothing: the tint's red,
+## green and blue, the saturation, the contrast, the vignette, `w` and `h`.
+pub fn Scene.look_block(self, w int, h int) List[float]?
+    how := self.look else return none
+    if (how.tint & 0xffffff) == 0xffffff
+        and how.saturation == 1.0
+        and how.contrast == 1.0
+        and how.vignette == 0.0
+        return none
+    [
+        ((how.tint >> 16) & 255).to_float() / 255.0,
+        ((how.tint >> 8) & 255).to_float() / 255.0,
+        (how.tint & 255).to_float() / 255.0,
+        how.saturation,
+        how.contrast,
+        how.vignette,
+        w.to_float(),
+        h.to_float(),
+    ]
+
+## The pixel `x`, `y` graded (std.gfx3d.73): `r`, `g` and `b` are its screen
+## values from 0 to 1 and `block` is from `Scene.look_block`.
+pub fn looked(block List[float], r float, g float, b float, x int, y int)(float, float, float)
+    tr := r * block[0]
+    tg := g * block[1]
+    tb := b * block[2]
+    grey := 0.2126 * tr + 0.7152 * tg + 0.0722 * tb
+    dx := (x.to_float() + 0.5) / block[6] * 2.0 - 1.0
+    dy := (y.to_float() + 0.5) / block[7] * 2.0 - 1.0
+    dim := 1.0 - block[5] * (dx * dx + dy * dy) * 0.5
+    ((((grey + (tr - grey) * block[3] - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0), (((grey + (tg - grey) * block[3] - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0), (((grey + (tb - grey) * block[3] - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0))
 
 ## What smoothing over frames needs (std.gfx3d.70), or `none` when it is off
 ## or has no frame to take from: the 16 numbers that take a pixel's middle and

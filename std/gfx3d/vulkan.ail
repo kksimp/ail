@@ -433,6 +433,26 @@ struct Beams
 ## without either) and of what follows bloom (0 without it), each compatible
 ## with the frame's one pass. `creases` is there for the shafts too, which read
 ## its picture of depths.
+## What colour grading keeps (std.gfx3d.73): the pass and pipeline that draw
+## the graded frame into a picture of its own, which is then copied back.
+struct Looking
+    pass int
+    layout int
+    pipeline int
+    w int
+    h int
+    ## The view of the frame the set was made for.
+    seen int
+    ## The picture: its image, memory and view.
+    picture List[int]
+    frame int
+    pool int
+    sets List[int]
+    ## The pass and framebuffer that draw a window's overlay on the frame
+    ## after it.
+    over_pass int
+    over_frame int
+
 ## What smoothing over frames keeps (std.gfx3d.70): the pass and pipeline
 ## that mix a frame with the one before, two pictures that take turns holding
 ## the last frame, and the sets that read the frame and each of them.
@@ -559,6 +579,8 @@ pub struct Vulkan
     glow Glow? = none
     ## Smoothing over frames (std.gfx3d.70), for the size it was last used at.
     settle Settle? = none
+    ## Colour grading (std.gfx3d.73), for the size it was last used at.
+    looking Looking? = none
     ## How many frames smoothing over frames has drawn since a cut.
     smooth_count int = 0
     beams Beams? = none
@@ -1604,6 +1626,9 @@ fn Vulkan.drop_target(mut self)
     if held := self.settle
         if held.seen == t.views[1]
             self.drop_settle()
+    if held := self.looking
+        if held.seen == t.views[1]
+            self.drop_looking()
     unsafe
         vkDestroyFramebuffer(self.device, t.framebuffer, 0)
         for v in t.views
@@ -3094,6 +3119,7 @@ pub fn Vulkan.draw(
     self.cut_smoothing(scene)
     self.record(scene, lm, plan, target, false, post: post)
     self.settle_frame(scene, target, post, false)?
+    self.look_frame(scene, target, false)?
     unsafe
         vkCmdCopyImageToBuffer(cb, target.images[1], 6, target.readback.buffer, 1, region)
         # Stages: transfer 0x1000, host 0x4000.
@@ -4192,6 +4218,171 @@ fn Vulkan.settle_frame(
     for r in [blit, flat, viewport, scissor]
         release(r)
 
+# ---- Colour grading (std.gfx3d.73) ----
+
+## Lets go of what colour grading made for the frame's size.
+fn Vulkan.drop_looking(mut self)
+    mut made := self.looking else return
+    if made.w == 0
+        return
+    unsafe
+        vkDestroyFramebuffer(self.device, made.frame, 0)
+        vkDestroyFramebuffer(self.device, made.over_frame, 0)
+        vkDestroyDescriptorPool(self.device, made.pool, 0)
+        vkDestroyImageView(self.device, made.picture[2], 0)
+        vkDestroyImage(self.device, made.picture[0], 0)
+        vkFreeMemory(self.device, made.picture[1], 0)
+    made.w = 0
+    made.h = 0
+    self.looking = made
+
+## What colour grading needs for `target`, made anew when its size changes.
+fn Vulkan.looked(mut self, target Target) Looking ! VulkanError
+    mut made := Looking(
+        pass: 0,
+        layout: 0,
+        pipeline: 0,
+        w: 0,
+        h: 0,
+        seen: 0,
+        picture: [],
+        frame: 0,
+        pool: 0,
+        sets: [],
+        over_pass: 0,
+        over_frame: 0,
+    )
+    if held := self.looking
+        if held.w == target.w and held.h == target.h and held.seen == target.views[1]
+            return held
+        made = held
+    else
+        # The picture written is left to be copied from (layout 6); the
+        # overlay's pass takes the frame up as the copy left it.
+        made.pass = make_flat_pass(self.device, 37, 1, -1, 6)?
+        made.over_pass = make_flat_pass(self.device, 37, 1, 6, 6)?
+        push_range := rec(12)
+        u32_at(push_range, 0, 0x11)
+        u32_at(push_range, 8, 128)
+        layouts := rec(8)
+        i64_at(layouts, 0, self.texture_layout)
+        a := info(30, 48)
+        u32_at(a, 20, 1)
+        i64_at(a, 24, layouts)
+        u32_at(a, 32, 1)
+        i64_at(a, 40, push_range)
+        cell := rec(8)
+        unsafe
+            check(vkCreatePipelineLayout(self.device, a, 0, cell), "vkCreatePipelineLayout")?
+        made.layout = take(cell)
+        release(push_range)
+        release(layouts)
+        release(a)
+        made.pipeline = make_flat_pipeline(
+            self.device,
+            made.layout,
+            made.pass,
+            spirv.look_fragment_words(),
+            1,
+            0,
+        )?
+    self.looking = made
+    self.drop_looking()
+    w := target.w
+    h := target.h
+    # Usage: transfer source 1 and color attachment 0x10.
+    one, one_memory, one_view := self.image(w, h, 37, 1, 0x11, 1)?
+    made.picture = [one, one_memory, one_view]
+    made.frame = self.flat_frame(made.pass, one_view, w, h)?
+    made.over_frame = self.flat_frame(made.over_pass, target.views[1], w, h)?
+    pool, sets := self.reading_sets([target.views[1], target.views[1], target.views[1]])?
+    made.pool = pool
+    made.sets = sets
+    made.seen = target.views[1]
+    made.w = w
+    made.h = h
+    self.looking = made
+    made
+
+## After `record` and `settle_frame`: grades the frame's colors
+## (std.gfx3d.73) and with `over` draws the window's overlay on it. The frame
+## is left to be copied from (layout 6).
+fn Vulkan.look_frame(mut self, scene gfx3d.Scene, target Target, over bool) ! VulkanError
+    values := scene.look_block(target.w, target.h) else return
+    made := self.looked(target)?
+    cb := self.command
+    frame := target.images[1]
+    w := target.w
+    h := target.h
+    blit := rec(80)
+    u32_at(blit, 0, 1)
+    u32_at(blit, 12, 1)
+    u32_at(blit, 28, w)
+    u32_at(blit, 32, h)
+    u32_at(blit, 36, 1)
+    u32_at(blit, 40, 1)
+    u32_at(blit, 52, 1)
+    u32_at(blit, 68, w)
+    u32_at(blit, 72, h)
+    u32_at(blit, 76, 1)
+    flat := info(43, 64)
+    u32_at(flat, 40, w)
+    u32_at(flat, 44, h)
+    viewport := rec(24)
+    f32_at(viewport, 8, w.to_float())
+    f32_at(viewport, 12, h.to_float())
+    f32_at(viewport, 20, 1.0)
+    scissor := rec(16)
+    u32_at(scissor, 8, w)
+    u32_at(scissor, 12, h)
+    push := rec(128)
+    for i, v in values.enumerate()
+        f32_at(push, i * 4, v)
+    sets := rec(8)
+    i64_at(sets, 0, made.sets[0])
+    # Layouts: shader read 5, transfer source 6 and destination 7. Access:
+    # shader read 0x20, transfer read 0x800 and write 0x1000. Stages:
+    # fragment shader 0x80, transfer 0x1000.
+    self.transition(frame, 6, 5, 0x800, 0x20, 0x1000, 0x80)
+    unsafe
+        vkCmdSetViewport(cb, 0, 1, viewport)
+        vkCmdSetScissor(cb, 0, 1, scissor)
+        i64_at(flat, 16, made.pass)
+        i64_at(flat, 24, made.frame)
+        vkCmdBeginRenderPass(cb, flat, 0)
+        vkCmdBindPipeline(cb, 0, made.pipeline)
+        vkCmdBindDescriptorSets(cb, 0, made.layout, 0, 1, sets, 0, 0)
+        vkCmdPushConstants(cb, made.layout, 0x11, 0, 128, push)
+        vkCmdDraw(cb, 3, 1, 0, 0)
+        vkCmdEndRenderPass(cb)
+    self.transition(frame, 5, 7, 0x20, 0x1000, 0x80, 0x1000)
+    unsafe
+        # Nearest 0: the two are the same size.
+        vkCmdBlitImage(cb, made.picture[0], 6, frame, 7, 1, blit, 0)
+    self.transition(frame, 7, 6, 0x1000, 0x800, 0x1000, 0x1000)
+    if over
+        if win := self.window
+            mut shown := win
+            if shown.flat_pipeline == 0
+                shown.flat_pipeline = make_overlay_pipeline(
+                    self.device,
+                    shown.layout,
+                    made.over_pass,
+                    one_sample: true,
+                )?
+                self.window = shown
+            unsafe
+                vkCmdSetViewport(cb, 0, 1, viewport)
+                vkCmdSetScissor(cb, 0, 1, scissor)
+                i64_at(flat, 16, made.over_pass)
+                i64_at(flat, 24, made.over_frame)
+                vkCmdBeginRenderPass(cb, flat, 0)
+            self.record_overlay(w, flat: true)
+            unsafe
+                vkCmdEndRenderPass(cb)
+    for r in [blit, flat, viewport, scissor, push, sets]
+        release(r)
+
 # ---- A frame in parts (std.gfx3d.45, .46) ----
 
 ## The part of the frame's render pass that `make_part_pass` makes of these,
@@ -4800,8 +4991,10 @@ pub fn Vulkan.present(
     self.stamp(1)
     # With smoothing over frames the overlay is drawn after it (std.gfx3d.70).
     self.cut_smoothing(scene)
-    self.record(scene, lm, plan, target, scene.smoothing == none, post: post)
-    self.settle_frame(scene, target, post, true)?
+    graded := scene.look_block(target.w, target.h) != none
+    self.record(scene, lm, plan, target, scene.smoothing == none and not graded, post: post)
+    self.settle_frame(scene, target, post, not graded)?
+    self.look_frame(scene, target, true)?
     # Layouts: undefined 0, transfer destination 7, present 1000001002.
     self.transition(image, 0, 7, 0, 0x1000, 0x1000, 0x1000)
     unsafe

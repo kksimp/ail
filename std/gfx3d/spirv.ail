@@ -4256,6 +4256,90 @@ fn float_bits32(v float) int
     held.push_f32_le(v)
     bytes.from_list(held).u32_le(0)
 
+## The fragment shader of colour grading (std.gfx3d.73): the frame's texel
+## under the pixel (set 0) through `gfx3d.looked`, with `Scene.look_block` as
+## the first eight floats of the push block. Alpha is not changed.
+pub fn look_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, false)
+    half := crease_float(mut m, c, 0x3F000000)
+    two := crease_float(mut m, c, 0x40000000)
+    wr := crease_float(mut m, c, float_bits32(0.2126))
+    wg := crease_float(mut m, c, float_bits32(0.7152))
+    wb := crease_float(mut m, c, float_bits32(0.0722))
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    first := crease_row(mut m, c, [c.c0, c.c1], 0)
+    second := crease_row(mut m, c, [c.c0, c.c1], 1)
+    saturation := emit(mut m, 81, c.float_t, [first, 3])
+    contrast := emit(mut m, 81, c.float_t, [second, 0])
+    vignette := emit(mut m, 81, c.float_t, [second, 1])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    cx := emit(mut m, 81, c.float_t, [at, 0])
+    cy := emit(mut m, 81, c.float_t, [at, 1])
+    now := crease_texel(
+        mut m,
+        c,
+        false,
+        emit(mut m, 110, c.int_t, [cx]),
+        emit(mut m, 110, c.int_t, [cy]),
+    )
+    mut tinted := List[int]()
+    for k in 0..3
+        tinted.push(emit(mut m, 133, c.float_t, [
+            emit(mut m, 81, c.float_t, [now, k]),
+            emit(mut m, 81, c.float_t, [first, k]),
+        ]))
+    grey := emit(mut m, 129, c.float_t, [
+        emit(mut m, 129, c.float_t, [
+            emit(mut m, 133, c.float_t, [wr, tinted[0]]),
+            emit(mut m, 133, c.float_t, [wg, tinted[1]]),
+        ]),
+        emit(mut m, 133, c.float_t, [wb, tinted[2]]),
+    ])
+    mut far := List[int]()
+    for k, own in [cx, cy].enumerate()
+        d := emit(mut m, 131, c.float_t, [
+            emit(mut m, 133, c.float_t, [
+                emit(mut m, 136, c.float_t, [own, emit(mut m, 81, c.float_t, [second, k + 2])]),
+                two,
+            ]),
+            c.one,
+        ])
+        far.push(emit(mut m, 133, c.float_t, [d, d]))
+    dim := emit(mut m, 131, c.float_t, [c.one, emit(mut m, 133, c.float_t, [
+        emit(mut m, 133, c.float_t, [vignette, emit(mut m, 129, c.float_t, [far[0], far[1]])]),
+        half,
+    ])])
+    mut parts := List[int]()
+    for k in 0..3
+        colored := emit(mut m, 129, c.float_t, [grey, emit(mut m, 133, c.float_t, [
+            emit(mut m, 131, c.float_t, [tinted[k], grey]),
+            saturation,
+        ])])
+        pushed := emit(mut m, 129, c.float_t, [
+            emit(mut m, 133, c.float_t, [emit(mut m, 131, c.float_t, [colored, half]), contrast]),
+            half,
+        ])
+        # GLSL.std.450 FClamp is 43.
+        parts.push(emit(mut m, 12, c.float_t, [
+            c.glsl,
+            43,
+            emit(mut m, 133, c.float_t, [pushed, dim]),
+            c.zero,
+            c.one,
+        ]))
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [
+        parts[0],
+        parts[1],
+        parts[2],
+        emit(mut m, 81, c.float_t, [now, 3]),
+    ])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
 ## The fragment shader that smooths a frame with the one before
 ## (std.gfx3d.70), as `std.gfx3d.soft` has it in `settled`: the frame at set
 ## 0, the frame before at set 1, the depths at set 2 and those of the frame

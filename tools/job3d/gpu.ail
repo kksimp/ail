@@ -827,6 +827,58 @@ fn settled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
             print("smoothing, shaken and moved {step - 9}: {off} of 65536 pixels differ {off < 2500}")
     _ := plain_cpu
 
+## Colour grading (std.gfx3d.73): every pixel of the GPU's graded frame is the
+## GPU's plain pixel through `gfx3d.looked`, and a look that changes nothing
+## leaves the frame alone.
+fn graded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    block := gpu.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    _ := cpu.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    mut scene := gfx3d.scene(
+        gfx3d.orbit(gfx3d.v3(0.0, 0.5, 0.0), 5.0, 0.5, 0.45, 50.0, 1.0),
+        [gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 0.75, 0.0), color: 0xc04020)],
+        0x405060,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.3, -0.7, -0.6).unit(), ambient: 0.35, diffuse: 0.65)
+    plain := gpu.render(scene, 200, 120)?
+    scene.look = gfx3d.Look()
+    same := gpu.render(scene, 200, 120)?
+    print("colour grading, a look that changes nothing: {plain.pixels == same.pixels}")
+    for n, look in [gfx3d.Look(saturation: 0.0), gfx3d.Look(
+        tint: 0xffd0a0,
+        saturation: 1.4,
+        contrast: 1.2,
+        vignette: 0.6,
+    )].enumerate()
+        scene.look = look
+        a := gpu.render(scene, 200, 120)?
+        b := cpu.render(scene, 200, 120)?
+        values := scene.look_block(200, 120) else return render.RenderError(why: "no look")
+        mut off := 0
+        mut apart := 0
+        mut changed := 0
+        for y in 0..120
+            for x in 0..200
+                was := plain.pixel(x, y)
+                r, g, bl := gfx3d.looked(
+                    values,
+                    ((was >> 24) & 255).to_float() / 255.0,
+                    ((was >> 16) & 255).to_float() / 255.0,
+                    ((was >> 8) & 255).to_float() / 255.0,
+                    x,
+                    y,
+                )
+                now := a.pixel(x, y)
+                for shift, want in [(24, r), (16, g), (8, bl)]
+                    d := ((now >> shift) & 255) - (want * 255.0 + 0.5).to_int()
+                    if d > 1 or d < -1
+                        off += 1
+                if not alike(now, b.pixel(x, y))
+                    apart += 1
+                if now != was
+                    changed += 1
+        print("colour grading {n}: {off} channels off the worked-out value {off == 0}")
+        print("  {apart} of 24000 pixels differ from the CPU's {apart < 900}, {changed} changed {changed > 12000}")
+
 ## Meshes replaced and removed on the GPU between frames, under an item turned
 ## about all three axes.
 fn moved(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -2110,6 +2162,7 @@ fn main() ! render.RenderError
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?
     settled(mut gpu, mut cpu)?
+    graded(mut gpu, mut cpu)?
     moved(mut gpu, mut cpu)?
     lamplit(mut gpu, mut cpu)?
     lamp_shadowed(mut gpu, mut cpu)?

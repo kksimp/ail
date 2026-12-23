@@ -782,6 +782,19 @@ The sun is a soft disc about 2 degrees across, hidden by cloud. A picture's
 values are `1 - exp(-light * bright)` coded with a gamma of 2.2. The pictures
 for one `Sky` are the same on every host. *(ADR 1744)*
 
+**std.gfx3d.73** — `Scene.look`, `none` by default, grades the colors of the
+finished frame: after bloom (std.gfx3d.46) and smoothing (std.gfx3d.70), and
+before a window's overlay, which is not graded. `Look` has `tint` (0xffffff),
+`saturation` (1), `contrast` (1) and `vignette` (0). Each pixel's red, green
+and blue, as screen values from 0 to 1, are multiplied by the tint's; with
+`grey = 0.2126 r + 0.7152 g + 0.0722 b` of those, each becomes `grey + (c -
+grey) * saturation`, then `(c - 0.5) * contrast + 0.5`, then is multiplied by
+`1 - vignette * (dx * dx + dy * dy) / 2`, where `dx` and `dy` run from -1 to
+1 across the frame from the pixel's middle, and is held between 0 and 1
+(`looked`). Alpha is not changed. A look with the default values does
+nothing and costs nothing (`Scene.look_block` is `none`); `capture` draws
+without the look. *(ADR 1745)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1707,4 +1720,18 @@ fn main() ! image.ImageError
     faces := gfx3d.sky_faces(sky, size: 8)?
     print(faces.len())
     print(gfx3d.environment(faces).cube)
+```
+
+```ail rules=std.gfx3d.73
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    mut scene := gfx3d.scene(gfx3d.orbit(gfx3d.v3(0.0, 0.0, 0.0), 5.0, 0.5, 0.4, 50.0, 1.0), [], 0x804020)
+    scene.look = gfx3d.Look(saturation: 0.0)
+    frame := r.render(scene, 8, 8)?
+    print(frame.pixel(4, 4) == 0x4b4b4bff)
+    scene.look = gfx3d.Look()
+    print(scene.look_block(8, 8) == none)
 ```

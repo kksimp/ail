@@ -698,6 +698,22 @@ SHADERS := """
         }
         return sum;
     }
+    // Colour grading (std.gfx3d.73), as gfx3d.looked has it: l is
+    // gfx3d.Scene.look_block, the tint and the saturation, then the
+    // contrast, the vignette and the frame's width and height.
+    struct Look \{ float4 tint; float4 how; };
+    fragment float4 look_f(float4 pos [[position]], constant Look& l [[buffer(0)]],
+                           texture2d<float> frame [[texture(0)]]) \{
+        float4 now = frame.read(uint2(int(pos.x), int(pos.y)));
+        float3 tinted = now.xyz * l.tint.xyz;
+        float grey = 0.2126 * tinted.x + 0.7152 * tinted.y + 0.0722 * tinted.z;
+        float dx = pos.x / l.how.z * 2.0 - 1.0;
+        float dy = pos.y / l.how.w * 2.0 - 1.0;
+        float dim = 1.0 - l.how.y * (dx * dx + dy * dy) * 0.5;
+        float3 colored = float3(grey) + (tinted - float3(grey)) * l.tint.w;
+        float3 pushed = (colored - float3(0.5)) * l.how.x + float3(0.5);
+        return float4(clamp(pushed * dim, float3(0.0), float3(1.0)), now.w);
+    }
     // Smoothing over frames (std.gfx3d.70), as std.gfx3d.soft has it in
     // `settled`: s is gfx3d.Scene.smooth_block, the matrix from a pixel's
     // middle and depth to its place in the frame before, then (keep, w, h)
@@ -1046,6 +1062,10 @@ pub struct Metal
     ## that take turns holding the last frame, which of them does (-1 for
     ## none) and that frame's camera matrix.
     settle_pso int = 0
+    ## Colour grading (std.gfx3d.73): its pipeline and the picture the graded
+    ## frame is drawn into.
+    look_pso int = 0
+    graded int = 0
     kept List[int] = []
     ## The depths of the last frame.
     kept_deep int = 0
@@ -1495,11 +1515,12 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
     ]
         .concat(self.glows)
         .concat(self.kept)
-        .concat([self.kept_deep])
+        .concat([self.kept_deep, self.graded])
         if old != 0
             msg0(old, "release")
     self.kept = []
     self.kept_deep = 0
+    self.graded = 0
     self.kept_turn = -1
     self.kept_vp = none
     self.deep = 0
@@ -2226,6 +2247,41 @@ fn Metal.hold_haze(mut self) ! MetalError
         if self.haze == 0
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
 
+## Makes what colour grading needs and the frame does not have yet.
+fn Metal.hold_look(mut self) ! MetalError
+    if self.look_pso == 0
+        self.look_pso = flat_pipeline(self.device, self.library, "look_f", PIXEL_FORMAT, 1, 0)?
+    if self.graded == 0
+        self.graded = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+        if self.graded == 0
+            return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+
+## After the frame's last encoder and smoothing: grades the frame, resolved
+## into the Metal's own picture (std.gfx3d.73), and copies it to `target`
+## when there is one. `values` is `Scene.look_block`.
+fn Metal.encode_look(self, command int, values List[float], target int)
+    unsafe
+        held := mem.alloc(values.len() * 4, 0.to_u8())
+        put_floats(held, values)
+        desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+        first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+        msg1(first, "setTexture:", self.graded)
+        msg1(first, "setLoadAction:", 0)
+        msg1(first, "setStoreAction:", 1)
+        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        msg1(enc, "setRenderPipelineState:", self.look_pso)
+        msg2(enc, "setFragmentTexture:atIndex:", self.resolved, 0)
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
+        msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+        msg0(enc, "endEncoding")
+        mem.free(held)
+    # Whole pictures of one size and format, copied by the GPU.
+    copy := msg0(command, "blitCommandEncoder")
+    msg2(copy, "copyFromTexture:toTexture:", self.graded, self.resolved)
+    if target != 0
+        msg2(copy, "copyFromTexture:toTexture:", self.resolved, target)
+    msg0(copy, "endEncoding")
+
 ## Makes what smoothing over frames needs and the frame does not have yet.
 fn Metal.hold_settle(mut self) ! MetalError
     if self.settle_pso == 0
@@ -2568,7 +2624,9 @@ fn Metal.run(
     # With smoothing over frames (std.gfx3d.70) the frame is resolved into
     # the Metal's own picture, mixed there, and copied to `target` at the end.
     settling := scene.smoothing != none
-    resolve := if target != 0 and not settling then target else self.resolved
+    # Colour grading (std.gfx3d.73) is done there too, after smoothing.
+    look := scene.look_block(w, h)
+    resolve := if target != 0 and not settling and look == none then target else self.resolved
     zs := msg0(pass_desc, "depthAttachment")
     msg1(zs, "setTexture:", self.zbuffer)
     # MTLLoadActionClear is 2; the depth clears to 1.
@@ -2585,6 +2643,8 @@ fn Metal.run(
     ) != none or aired or hazy or scene.veils_meet() or settling
     if settling
         self.hold_settle()?
+    if look != none
+        self.hold_look()?
     # With bloom (std.gfx3d.46) the frame's last encoder keeps the color too,
     # and the glow's last pass resolves it.
     glow := scene.bloom_block(w, h)
@@ -2807,7 +2867,9 @@ fn Metal.run(
     if block := glow
         self.encode_glow(command, block, resolve)
     if settling
-        self.encode_settle(command, scene, target)
+        self.encode_settle(command, scene, if look == none then target else 0)
+    if values := look
+        self.encode_look(command, values, target)
     prepared := time.mono_ns()
     msg0(command, "commit")
     msg0(command, "waitUntilCompleted")
