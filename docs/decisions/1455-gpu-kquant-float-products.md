@@ -53,3 +53,14 @@ layers that have one. The float modes only: the integer profile's packing has no
 - `q4_k_q6_k_at` runs a Q4_K part over a Q6_K part in one dispatch (each SIMD group's rows in one part), so a Q4_K_M layer's
   q, k and v are one job whatever v's format; `upload_kmat` joins adjacent parts of one format.
 
+## Amendment (2026-12-22): the other GGUF formats
+
+Decided by: AI (delegated, ADR 0076). `KQuant.with_formats` and `block_at` multiply Q2_K, Q3_K, Q5_K, Q8_0, Q4_0, Q4_1, Q5_0,
+Q5_1, F16, BF16 and F32 matrices (`tools/gpu/msl/gemmb.h`), and `upload_kmat` takes them.
+
+- Why: a "Q4_K_M" file is rarely only Q4_K and Q6_K. llama-quantize falls back to Q5_0 and Q8_0 where a width is not a multiple
+  of 256 (960, 1152) and writes a fused q, k and v in Q5_K, so many small models could not run in `std.gpu.token` at all.
+- One kernel shape for all of them, a thread a row that dequantises 32 weights at a time for up to 8 vectors, and one function
+  a format. No SIMD-group operations, so it runs wherever compute does.
+- Rejected: a tuned shape per format as Q4_K has, before a device shows which formats need it. The speed is not measured.
+- Rejected: requantising to Q8_0 at load. It changes the weights and makes a copy.

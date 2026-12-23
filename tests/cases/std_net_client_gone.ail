@@ -1,0 +1,35 @@
+## std.net.128: `Exchange.client_gone` says that the client left before its
+## answer, without waiting and without taking bytes off the connection.
+use std.net
+use std.time
+
+fn ask(srv net.Server, more str) net.Conn ! net.NetError
+    parts := srv.addr().split(":")
+    c := net.connect(parts[0], parts[1].to_int() else 0)?
+    c.write("GET /long HTTP/1.1\r\nHost: x\r\n\r\n{more}")?
+    c
+
+## Whether the client of `ex` is seen to be gone within five seconds.
+fn leaves(ex net.Exchange) bool
+    for _ in 0..500
+        if ex.client_gone()
+            return true
+        time.sleep_ms(10)
+    false
+
+fn main() !
+    srv := net.serve("127.0.0.1:0")?
+    c := ask(srv, "")?
+    ex := srv.accept()?
+    print("waiting: {ex.client_gone()}")
+    c.close()
+    print("closed: {leaves(ex)}")
+    # Bytes past the request are the client still talking.
+    d := ask(srv, "more")?
+    one := srv.accept()?
+    d.write("and more")?
+    print("sending: {one.client_gone()}")
+    one.respond(net.Response(status: 200, headers: {}, body: "one"))?
+    print("answered: {one.client_gone()}")
+    d.close()
+    srv.close()

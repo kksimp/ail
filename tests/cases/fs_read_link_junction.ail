@@ -1,0 +1,36 @@
+## std.fs.31: `read_link` gives the target of a directory link: a symbolic link,
+## and on Windows a junction (which needs no privilege to make, #3010).
+fn kind_of(p str) str
+    t := fs.read_link(p) else err
+        return "{err.kind}"
+    t
+
+fn main() !
+    windows := (env.get("OS") else "") == "Windows_NT"
+    tmp := env.get("TMPDIR") else env.get("TEMP") else "/tmp"
+    base := "{tmp}/ail-fs-junction-case".replace("\\", "/")
+    link := "{base}/root/j"
+    # A link left by an earlier run.
+    if windows
+        proc.run("cmd", ["/c", "rmdir", link.replace("/", "\\")])?
+    elif fs.exists(link)
+        fs.remove(link)?
+    fs.make_dir("{base}/root")?
+    fs.make_dir("{base}/out")?
+    fs.write_text("{base}/out/secret.txt", "outside")?
+    if windows
+        r := proc.run("cmd", [
+            "/c",
+            "mklink",
+            "/J",
+            link.replace("/", "\\"),
+            "{base}/out".replace("/", "\\"),
+        ])?
+        print(r.ok())
+    else
+        fs.symlink("{base}/out", link)?
+        print(true)
+    target := fs.read_link(link)?.replace("\\", "/")
+    print(target.ends_with("ail-fs-junction-case/out"))
+    print(fs.read_text("{link}/secret.txt")?)
+    print(kind_of("{base}/out"))

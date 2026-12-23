@@ -1,0 +1,25 @@
+# std.proc.5: a line stays intact when the child's complete lines before it were
+# fewer than 8 bytes and the reader moves the unfinished one down.
+use std.proc
+
+fn one(head int, part int) str ! proc.ProcError
+    h := "h".repeat(head)
+    p := ["{i % 10}" for i in 0..part].join("")
+    # One write of a short line and a long unfinished one, then the rest.
+    script := "printf '%s\\n%s' '{h}' '{p}'; sleep 0.1; printf 'end\\n'"
+    c := proc.start("sh", ["-c", script])?
+    mut got := List[str]()
+    for line in c.out
+        got.push(line)
+    if got == [h, "{p}end"] then "ok" else "head {head} part {part}: got {got}"
+
+fn main() !
+    mut bad := 0
+    for head in [0, 1, 2, 3, 5, 6, 7, 8]
+        for part in [31, 32, 33, 34, 40, 64, 67, 300]
+            r := one(head, part)?
+            if r != "ok"
+                bad += 1
+                if bad <= 2
+                    print(r)
+    print("bad {bad}")
