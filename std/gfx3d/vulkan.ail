@@ -114,6 +114,8 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateFramebuffer(
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyFramebuffer(dev int, fb int, alloc int)
 
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyShaderModule(dev int, module int, alloc int)
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateShaderModule(
     dev int,
     info int,
@@ -356,6 +358,10 @@ pub struct Vulkan
     ## Whether the instance and device can present to a window.
     windows bool
     window Window?
+    ## The X connection windows are attached through, and its display's name. One
+    ## is kept: a new one for each attach would use up the server's clients.
+    connection int
+    connected str
     ## The timestamp queries of a frame (0 where the queue has none), the
     ## nanoseconds of a tick and the bits of a timestamp that count.
     stamps int
@@ -906,6 +912,26 @@ fn make_overlay_pipeline(device int, layout int, render_pass int) int ! VulkanEr
     cell := rec(8)
     unsafe
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+    # A window makes this pipeline anew at each size, so nothing may be left.
+    unsafe
+        vkDestroyShaderModule(device, vs, 0)
+        vkDestroyShaderModule(device, fs_module, 0)
+    for r in [
+        name,
+        stages,
+        vertex_input,
+        assembly,
+        viewport,
+        raster,
+        samples,
+        depth,
+        blend_attachment,
+        blend,
+        states,
+        changing,
+        a,
+    ]
+        release(r)
     take(cell)
 
 ## The timestamps a frame writes: its start, after the shadow map, at the first
@@ -1126,6 +1152,8 @@ pub fn open() Vulkan ! VulkanError
         family: family,
         windows: windows,
         window: none,
+        connection: 0,
+        connected: "",
         instances: none,
         instance_bytes: 0,
         bones: none,
@@ -2215,7 +2243,7 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdDraw(
 
 ## The surface of the native window `handle`: an X11 window on the display
 ## `display`, or a window handle on Windows.
-fn Vulkan.surface_of(self, handle int, display str) int ! VulkanError
+fn Vulkan.surface_of(mut self, handle int, display str) int ! VulkanError
     cell := rec(8)
     if (env.get("OS") else "") == "Windows_NT"
         # VkWin32SurfaceCreateInfoKHR.
@@ -2229,12 +2257,14 @@ fn Vulkan.surface_of(self, handle int, display str) int ! VulkanError
         # VkXlibSurfaceCreateInfoKHR.
         a := info(1000004000, 40)
         unsafe
-            name := mem.cstr(display)
-            connection := XOpenDisplay(name)
-            mem.free(name)
-            if connection == 0
+            if self.connection == 0 or self.connected != display
+                name := mem.cstr(display)
+                self.connection = XOpenDisplay(name)
+                self.connected = display
+                mem.free(name)
+            if self.connection == 0
                 return VulkanError(why: "std.gfx3d.10: cannot open the display {display}")
-            i64_at(a, 24, connection)
+            i64_at(a, 24, self.connection)
             i64_at(a, 32, handle)
             check(vkCreateXlibSurfaceKHR(self.instance, a, 0, cell), "vkCreateXlibSurfaceKHR")?
         release(a)
@@ -2313,6 +2343,8 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int, int, in
             "vkCreateDescriptorSetLayout",
         )?
     set_layout := read_i64(cell, 0)
+    release(binding)
+    release(set_info)
     pool_size := rec(8)
     u32_at(pool_size, 0, 7)
     u32_at(pool_size, 4, 1)
@@ -2337,6 +2369,9 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int, int, in
     unsafe
         check(vkAllocateDescriptorSets(self.device, alloc, set_cell), "vkAllocateDescriptorSets")?
     set := take(set_cell)
+    release(pool_size)
+    release(pool_info)
+    release(alloc)
     buffer_info := rec(24)
     i64_at(buffer_info, 0, overlay.buffer)
     i64_at(buffer_info, 16, size)
@@ -2347,6 +2382,8 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int, int, in
     i64_at(write, 48, buffer_info)
     unsafe
         vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
+    release(buffer_info)
+    release(write)
     # The fragment shader's push constant is the buffer's width.
     push_range := rec(12)
     u32_at(push_range, 0, 0x10)
@@ -2364,6 +2401,9 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int, int, in
         )?
     layout := take(layout_cell)
     release(cell)
+    release(layouts)
+    release(push_range)
+    release(layout_info)
     (make_overlay_pipeline(self.device, layout, self.render_pass)?, layout, set, set_layout, pool)
 
 ## Whether this Vulkan can present to a window.

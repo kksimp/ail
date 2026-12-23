@@ -28,6 +28,15 @@ for route in shared copy; do
         shown=$(pgrep -n -f "^$host")
         grep "step $step:" /tmp/gfx3d_views.out || { echo "FAILED: no step $step"; fail=1; break; }
         echo "  window $(window), program $(rss "$program") KB, host $(rss "$shown") KB, 3D child windows $(children)"
+        # 50 resizes must not add memory mappings or descriptors.
+        maps=$(wc -l < "/proc/$program/maps")
+        fds=$(ls "/proc/$program/fd" | wc -l)
+        echo "  program mappings $maps, descriptors $fds"
+        if [ "$step" = warm ]; then maps_warm=$maps; fds_warm=$fds; fi
+        if [ "$step" = resized ] && { [ $((maps - maps_warm)) -gt 100 ] || [ $((fds - fds_warm)) -gt 5 ]; }; then
+            echo "FAILED: resizing leaks ($maps_warm -> $maps mappings, $fds_warm -> $fds descriptors)"
+            fail=1
+        fi
         [ "$step" = dense ] && command -v import >/dev/null && import -window root "/tmp/gfx3d_views_$route.png"
     done
     cat /tmp/gfx3d_views.out | grep -v "^step " | head -10
