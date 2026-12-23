@@ -715,14 +715,16 @@ fn fill_triangle(
     knobs List[float],
     wetness float,
     around gfx3d.Texture?,
+    veil gfx3d.Veil? = none,
+    curve (float, float) = (0.0, 0.0),
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
         return
     # A see-through item shows its front faces only, which run anticlockwise
-    # on screen (std.gfx3d.11).
-    clear := item.alpha < 1.0
-    if clear and area > 0.0
+    # on screen (std.gfx3d.11); a veil shows both (std.gfx3d.68).
+    clear := item.clear()
+    if clear and area > 0.0 and veil == none
         return
     x0 := pixel(lowest(a.x, b.x, c.x), w)
     y0 := pixel(lowest(a.y, b.y, c.y), h)
@@ -759,7 +761,7 @@ fn fill_triangle(
             mut tint := gfx3d.v3(1.0, 1.0, 1.0)
             patches := item.patched()
             if picture := tex
-                if item.cutoff > 0.0
+                if item.cutoff > 0.0 and veil == none
                     u, v, level := placed(picture, a, b, c, area, cx, cy)
                     if sample_alpha(picture, u, v, level) < item.cutoff
                         continue
@@ -780,8 +782,9 @@ fn fill_triangle(
                 tint = mixed(ground, maps.weights, maps.tile, a, b, c, area, cx, cy)
             own := a.c.times(pa).plus(b.c.times(pb)).plus(c.c.times(pc)).times(1.0 / (pa + pb + pc))
             tint = gfx3d.v3(tint.x * own.x, tint.y * own.y, tint.z * own.z)
-            # A cut-out seen from behind is lit on that side.
-            mut normal := if item.cutoff > 0.0 and area > 0.0 then n.times(-1.0) else n
+            # A cut-out seen from behind is lit on that side, and a veil.
+            mut normal := if (item.cutoff > 0.0 or veil != none)
+                and area > 0.0 then n.times(-1.0) else n
             if bumps := maps.normals
                 normal = bumped(maps, normal.unit(), textured(bumps, a, b, c, area, cx, cy))
             mut shine := item.shine
@@ -799,6 +802,7 @@ fn fill_triangle(
                 or painting
                 or wetness > 0.0
                 or item.through > 0.0
+                or veil != none
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
             # What a graded frame adds in linear light; any other adds it after.
@@ -855,10 +859,29 @@ fn fill_triangle(
                     far := (at_world.minus(eye).length() - haze.start).max(0.0)
                     thick := haze.density * (0.0 - haze.falloff * at_world.y.max(0.0)).exp()
                     amount := 1.0 - (0.0 - thick * far).exp()
-                    r = mix((haze.color / 65536 % 256).to_u8(), r, amount)
-                    g = mix((haze.color / 256 % 256).to_u8(), g, amount)
-                    bl = mix((haze.color % 256).to_u8(), bl, amount)
-            if item.alpha >= 1.0
+                    # A veil that adds its light fades in fog, towards no
+                    # color (std.gfx3d.68).
+                    into := if (if v := veil then v.add else false) then 0 else haze.color
+                    r = mix((into / 65536 % 256).to_u8(), r, amount)
+                    g = mix((into / 256 % 256).to_u8(), g, amount)
+                    bl = mix((into % 256).to_u8(), bl, amount)
+            if soft := veil
+                # Its own alpha, its picture's and its fades (std.gfx3d.68).
+                mut share := item.alpha.max(0.0).min(1.0)
+                if picture := tex
+                    u, v, level := placed(picture, a, b, c, area, cx, cy)
+                    share = share * sample_alpha(picture, u, v, level)
+                far := if eye := camera.eye() then at_world.minus(eye).length() else 0.0
+                share = share * gfx3d.veil_share(soft, gfx3d.depth_gap(curve, z, depth[at]), far)
+                if soft.add
+                    px[at * 4] = byte_of((px[at * 4].to_float() + r.to_float() * share) / 255.0)
+                    px[at * 4 + 1] = byte_of((px[at * 4 + 1].to_float() + g.to_float() * share) / 255.0)
+                    px[at * 4 + 2] = byte_of((px[at * 4 + 2].to_float() + bl.to_float() * share) / 255.0)
+                else
+                    px[at * 4] = mix(r, px[at * 4], share)
+                    px[at * 4 + 1] = mix(g, px[at * 4 + 1], share)
+                    px[at * 4 + 2] = mix(bl, px[at * 4 + 2], share)
+            elif item.alpha >= 1.0
                 depth[at] = z
                 px[at * 4] = r
                 px[at * 4 + 1] = g
@@ -929,7 +952,7 @@ fn lamp_square(
     half := 0.5 * side.to_float()
     to_face := gfx3d.lamp_face(lamp.at, lamp.reach, face)
     for item in scene.items
-        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0 or not item.casts
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.clear() or not item.casts
             continue
         mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
         m := to_face.mul(model).m
@@ -1039,7 +1062,7 @@ fn shadow_square(
     left := square.x.to_float()
     top := square.y.to_float()
     for item in scene.items
-        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0 or not item.casts
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.clear() or not item.casts
             continue
         mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
         m := lm.mul(model)
@@ -1245,6 +1268,7 @@ pub fn draw(
     slots := gfx3d.shadow_slots(squares)
     map := if shadows then shadow_map(meshes, scene, squares, textures) else List[float]()
     knobs := scene.knobs()
+    curve := scene.camera.depth_curve()
     # What shiny surfaces mirror (std.gfx3d.50, .57), and what the sky shows.
     mut around := picture_of(textures, scene.mirrored())
     if cube := around
@@ -1262,7 +1286,7 @@ pub fn draw(
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
             continue
-        if item.alpha < 1.0
+        if item.clear()
             if block := creases
                 occlude(mut px, depth, block, w, h)
                 creases = none
@@ -1281,7 +1305,9 @@ pub fn draw(
         nm := item.normal_matrix()
         lmm := lm.mul(model)
         tex := picture_of(textures, item.texture)
-        painter := shader_of(shaders, item.shader)
+        # A veil takes no shader and no layers (std.gfx3d.68).
+        soft := scene.veil_of(n)
+        painter := if soft == none then shader_of(shaders, item.shader) else none
         normals := picture_of(textures, item.normals)
         roughness := picture_of(textures, item.roughness)
         for t in 0..mesh.indices.len() / 3
@@ -1295,7 +1321,7 @@ pub fn draw(
                 normals,
                 roughness,
                 picture_of(textures, item.emissive),
-                picture_of(textures, item.layers),
+                if soft == none then picture_of(textures, item.layers) else none,
                 picture_of(textures, item.weights),
                 item.tile,
                 tri[0],
@@ -1324,6 +1350,8 @@ pub fn draw(
                     knobs,
                     scene.wetness,
                     around,
+                    veil: soft,
+                    curve: curve,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)
