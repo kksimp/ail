@@ -2,11 +2,11 @@
 (root)  94 items
 a64  550 items
 api  346 items
-ast  204 items
+ast  215 items
 attachcli  25 items
 budget  28 items
 cheader  55 items
-check  702 items
+check  706 items
 checktests  30 items
 codegen  100 items
 derive  45 items
@@ -19,7 +19,7 @@ fixrun  18 items
 fmt  74 items
 help  14 items
 load  199 items
-mir  1655 items
+mir  1721 items
 msl  55 items
 obj  69 items
 pkg  76 items
