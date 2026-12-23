@@ -1,4 +1,4 @@
-# 1695. `gc.reserve(mb)`: free heap pages in memory before the program needs them
+# 1696. `gc.reserve(mb)`: free heap pages in memory before the program needs them
 
 - **Status:** Accepted
 - **Date:** 2026-12-22

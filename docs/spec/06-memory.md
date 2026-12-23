@@ -516,7 +516,7 @@ the earlier one. Calls made at the same time share the work, so a program readie
 a `par for` whose every iteration makes the same call; each returns when no page is left to take. Under a memory cap
 (`run.limit.2`) or near the end of the heap's region it readies what fits, without a trap. The memory counts as the
 program's from the call on. A negative number, or one over 1,048,576, traps. It changes neither when a collection runs nor
-what a program prints or returns, and needs no capability. *(ADR 1695, provisional)*
+what a program prints or returns, and needs no capability. *(ADR 1696)*
 
 ```ail rules=mem.gc.13
 use std.gc
