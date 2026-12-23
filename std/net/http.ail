@@ -30,13 +30,41 @@ use std.net.fileserve
 ## Workers that answer requests at once. Each handles one request at a time.
 WORKERS := 4
 
-fn worker(srv net.Server, handler fn(net.Request) net.Response)
+## `busy` holds the exchange being answered, so a trap still gets it a reply.
+fn worker(srv net.Server, handler fn(net.Request) net.Response, busy Channel[net.Exchange])
     while true
         ex := srv.accept() else err
             return
+        busy.send(ex)
         # A client that has gone away is not the server's failure.
         ex.respond(handler(ex.request)) else err
+            _ := busy.try_recv()
             continue
+        _ := busy.try_recv()
+
+## http.route.4: answers the request a trapped worker was on with `500`.
+fn answer_trapped(busy Channel[net.Exchange], why str)
+    log.err("a request handler trapped: {why}")
+    ex := busy.try_recv() else
+        return
+    ex.respond(text(500, "internal server error")) else err
+        return
+
+## http.route.4: a worker that traps is replaced, so no request can end the server. Fails with
+## the first trap once the server has closed.
+fn keep_worker(srv net.Server, handler fn(net.Request) net.Response) ! Trapped
+    busy := Channel[net.Exchange](1)
+    mut first := none
+    while true
+        t := spawn worker(srv, handler, busy)
+        t.wait() else err
+            answer_trapped(busy, "{err}")
+            if first == none
+                first = err
+            continue
+        break
+    if why := first
+        return why
 
 ## The content type of plain text answers.
 PLAIN := "text/plain; charset=utf-8"
@@ -100,9 +128,9 @@ pub fn serve_dir_with(addr str, root str, opts fileserve.Options) ! net.NetError
 
 ## Answers every request on `srv` with `handler` until `srv.close()`.
 pub fn run(srv net.Server, handler fn(net.Request) net.Response) ! Trapped
-    g := TaskGroup()
+    g := TaskGroup[! Trapped]()
     for _ in 0..WORKERS
-        g.add(spawn worker(srv, handler))
+        g.add(spawn keep_worker(srv, handler))
     g.wait_all()?
 
 ## Listens on `addr` and answers every request with `handler`.
@@ -611,7 +639,7 @@ fn serve_hijacked(h Hijacked)
     (h.up)(h.req, c)
     c.close()
 
-fn route_worker(r Router, srv net.Server, hijacked Channel[Hijacked])
+fn route_worker(r Router, srv net.Server, hijacked Channel[Hijacked], busy Channel[net.Exchange])
     while true
         ex := srv.accept() else err
             break
@@ -620,12 +648,29 @@ fn route_worker(r Router, srv net.Server, hijacked Channel[Hijacked])
                 continue
             hijacked.send(Hijacked(req: u.req, up: u.up, conn: conn))
             continue
+        busy.send(ex)
         mut rep := r.reply(ex.request)
         if r.gzip_on
             rep = gzip_reply(ex.request.headers.get("accept-encoding") else "", rep)
         send(ex, rep)
+        _ := busy.try_recv()
     ended := Hijacked(req: req_of(no_request(), Map[str, str]()), up: no_upgrade, conn: none)
     hijacked.send(ended)
+
+## http.route.4: `keep_worker` for a router; only a worker that ends by itself says so.
+fn keep_route_worker(r Router, srv net.Server, hijacked Channel[Hijacked]) ! Trapped
+    busy := Channel[net.Exchange](1)
+    mut first := none
+    while true
+        t := spawn route_worker(r, srv, hijacked, busy)
+        t.wait() else err
+            answer_trapped(busy, "{err}")
+            if first == none
+                first = err
+            continue
+        break
+    if why := first
+        return why
 
 fn no_request() net.Request
     net.Request(
@@ -644,10 +689,10 @@ fn no_request() net.Request
 ## upgrade route runs in its own task; `run` returns once the workers have
 ## ended and those handlers have returned.
 pub fn Router.run(self, srv net.Server) ! Trapped
-    g := TaskGroup()
+    g := TaskGroup[! Trapped]()
     hijacked := Channel[Hijacked](16)
     for _ in 0..WORKERS
-        g.add(spawn route_worker(self, srv, hijacked))
+        g.add(spawn keep_route_worker(self, srv, hijacked))
     mut live := WORKERS
     while live > 0
         h := hijacked.recv() else

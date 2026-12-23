@@ -600,10 +600,11 @@ fn WebSocket.read_frame(mut self) Frame ! WsError
 ## they are put back and an empty final block closes the stream.
 fn WebSocket.unpack(mut self, data bytes) bytes ! WsError
     tail := bytes.from_hex("0000ffff010000ffff") else b""
-    out := compress.inflate(data + tail) else err
+    # The limit holds while inflating: a small message can name gigabytes.
+    out := compress.inflate_max(data + tail, self.max_size) else err
+        if err.kind == compress.CompressKind.TooBig
+            return self.violation(1009, WsKind.TooBig, "message is over the limit")
         return self.violation(1002, WsKind.Protocol, "bad compressed message")
-    if out.len() > self.max_size
-        return self.violation(1009, WsKind.TooBig, "message is over the limit")
     out
 
 ## std.net.38: waits for the next message. A text or binary message arrives

@@ -1103,7 +1103,9 @@ RFC 1952 and several members in a row, and checks every member's CRC-32 and
 size. `gzip` writes no timestamp or name. *(ADR 0445)*
 
 **std.compress.4** — A decompression whose output would pass 2^30 bytes
-fails with kind `too_big` before it allocates more. *(ADR 0445)*
+fails with kind `too_big` before it allocates more.
+`inflate_max(data bytes, max int)` is `inflate` with a limit of `max` bytes in
+place of 2^30 (a `max` below 0 is 0, one above 2^30 is 2^30). *(ADR 0445, ADR 1292)*
 
 **std.compress.5** — `gzip_file(src str, dst str)`,
 `gunzip_file(src str, dst str)`, `zip_dir(dir str, dst str)` and
@@ -6644,7 +6646,7 @@ Details moved out of the numbered rules above, so `ail explain` stays short.
 
 #### More on std.net.51
 
-The answer is `permessage-deflate; client_no_context_takeover`, with `server_no_context_takeover` added when the client offered it. `recv` then accepts a data message with RSV1 set, inflates it, and applies `max_size` to the inflated length (kind `TooBig`, code 1009); one that does not inflate closes with 1002 (`Protocol`). RSV1 on a control or continuation frame, or without the extension, is a protocol violation (`std.net.40`). Messages this side sends are compressed (`std.net.52`).
+The answer is `permessage-deflate; client_no_context_takeover`, with `server_no_context_takeover` added when the client offered it. `recv` then accepts a data message with RSV1 set, and inflates it no further than `max_size` bytes (`compress.inflate_max`, `std.compress.4`; kind `TooBig`, code 1009); one that does not inflate closes with 1002 (`Protocol`). RSV1 on a control or continuation frame, or without the extension, is a protocol violation (`std.net.40`). Messages this side sends are compressed (`std.net.52`).
 
 #### More on std.net.52
 
