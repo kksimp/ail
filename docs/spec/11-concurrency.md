@@ -1255,6 +1255,32 @@ fn main()
     print(total == task.threads())   # true
 ```
 
+**conc.par.32** — *(experimental)* `task.worker()` is the pool thread the caller runs on: 0 on the main
+thread, 1 to 64 on a worker. A task stays on one worker for its whole life (`conc.task.12`), and other
+tasks run there while it waits, so the number is not a task's own. It is for keeping apart what every
+task writes: a program with one counter or one `Mutex` for each number, read together when the total is
+needed, does not make its cores wait for one another's memory. Two tasks with the same number can still
+interleave at a wait, so the cells are an `Atomic` or a `Mutex` as before. The number depends on
+scheduling, so `task.worker` has the `io` effect: no independent loop or pure function calls it, and
+results stay the same for every number of threads (`conc.par.1`). *(ADR 1707, provisional)*
+
+```ail rules=conc.par.32
+fn main() ! Trapped
+    print(task.worker())   # 0
+    seen := [Atomic(0) for _ in 0..65]
+    g := TaskGroup()
+    for _ in 0..100
+        g.add(spawn count(seen))
+    g.wait_all()?
+    mut total := 0
+    for c in seen
+        total += c.load()
+    print(total)   # 100
+
+fn count(seen List[Atomic[int]])
+    seen[task.worker()].add(1)
+```
+
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).
 `task.set_threads(n)` sets the cap to `n`, clamped to 1 to 64, from the next
