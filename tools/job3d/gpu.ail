@@ -55,6 +55,77 @@ fn shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
                 off += 1
     print("shadows: {off} of 65536 pixels differ {off < 1200}")
 
+## Shadows in steps (std.gfx3d.43): posts on a wide floor near and far, and
+## small things at the camera's feet, with the map shared by 1 to 4 squares.
+fn stepped(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(400.0, 0.2, 400.0))
+    _ := cpu.add_mesh(gfx3d.box(400.0, 0.2, 400.0))
+    post := gpu.add_mesh(gfx3d.box(0.6, 2.0, 0.6))
+    _ := cpu.add_mesh(gfx3d.box(0.6, 2.0, 0.6))
+    meshes := [gfx3d.box(400.0, 0.2, 400.0), gfx3d.box(0.6, 2.0, 0.6)]
+    mut items := [gfx3d.Instance(
+        mesh: floor,
+        at: gfx3d.v3(0.0, -0.1, 0.0),
+        color: 0xb0b0a0,
+        casts: false,
+    )]
+    for i in 0..12
+        for j in 0..12
+            x := (i - 6).to_float() * 8.0 + (j % 3).to_float()
+            z := (j - 4).to_float() * 8.0
+            items.push(gfx3d.Instance(
+                mesh: post,
+                at: gfx3d.v3(x, 1.0, z),
+                color: 0x9c4a3f,
+                turn: (i + j).to_float() * 0.3,
+            ))
+    for k in 0..6
+        items.push(gfx3d.Instance(
+            mesh: post,
+            at: gfx3d.v3((k - 3).to_float() * 0.6 + 0.3, 0.15, 57.0),
+            color: 0x3f6a9c,
+            scale: gfx3d.v3(0.15, 0.15, 0.15),
+            turn: k.to_float() * 0.5,
+        ))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.7, 60.0), gfx3d.v3(0.0, 0.5, 40.0), 60.0, 1.0)
+    # The floor just beside a small thing, on its shaded side, and the picture
+    # of one square, which more squares must change.
+    beside := cam.project(gfx3d.v3(0.17, 0.0, 56.92), 256, 256) else return
+    mut first := List[image.Image]()
+    for steps in 1..5
+        light := gfx3d.Light(
+            dir: gfx3d.v3(-0.5, -0.7, -0.35).unit(),
+            ambient: 0.35,
+            diffuse: 0.65,
+            shadows: true,
+            shadow_reach: 200.0,
+            shadow_steps: steps,
+        )
+        scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0x8090a0)
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+        print("shadow steps {steps}: {off} of 65536 pixels differ {off < 2000}")
+        dark := ((a.pixel(beside.x.to_int(), beside.y.to_int()) >> 24) & 255) < 100
+        squares := scene.shadow_squares(scene.light_matrix(meshes), meshes).len()
+        mut changed := 0
+        if first.len() > 0
+            one := first[0]
+            for y in 0..256
+                for x in 0..256
+                    if not near(a.pixel(x, y), one.pixel(x, y))
+                        changed += 1
+        else
+            first.push(a)
+        ok := squares == steps and dark == (steps >= 3) and (changed > 300) == (steps > 1)
+        print("  {squares} squares, the small thing's shadow shows {dark}, {changed} pixels unlike one square's {ok}")
+        if times := gpu.timings()
+            print("  shadows {times.shadows_ms else -1.0:.2} ms")
+
 ## A floor with a picture of four colored quarters, seen at a slant so that both
 ## its near squares and its far, shrunken ones show.
 fn textured(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -1008,6 +1079,7 @@ fn main() ! render.RenderError
     sparked(mut gpu, mut cpu)?
     painted(mut gpu, mut cpu)?
     windy(mut gpu, mut cpu)?
+    stepped(mut gpu, mut cpu)?
     glow_cost(mut gpu)?
     repainted(mut gpu)?
     first := gpu.add_mesh(gfx3d.extrude(region(0), 0.2))
