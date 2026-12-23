@@ -225,7 +225,7 @@ child is `n`, and nothing is above, beside or after `n`. `enum XValue` is `Nodes
 `Str(value str)`, `Num(value float)` or `Bool(value bool)`. A node-set is in document order with no
 repeats; an attribute is a text node holding its value (`std.xml.7`). `n.select(expr) List[Node] !
 XPathError` is the node-set of an expression that has one, and the error kind `BadType` otherwise.
-`v.string()` is the XPath string of a value: the first node's text, a number without a trailing `.0`,
+`v.string()` is the XPath string of a value: the first node's text, a number with no trailing `.0` and no exponent,
 `true` or `false`. *(ADR 1300)*
 
 ```ail rules=std.xml.17
