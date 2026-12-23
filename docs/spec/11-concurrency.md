@@ -1059,9 +1059,11 @@ a page, or a whole new span of the larger sizes. A larger block of up to six pag
 list of about 12,700 numbers) is cut from the running thread's own run of 16 pages, taken under one
 lock and counted when taken; a collection hands back the part not yet cut. Each run a thread takes
 doubles its next one, up to 64 pages and a 64th of the heap goal, and a collection halves it; from a
-run of 32 or 64 pages blocks of up to 8 or 16 pages are cut too. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
+run of 32 or 64 pages blocks of up to 8 or 16 pages are cut too. A run longer than 16 pages takes
+the lowest free run of 16 pages or more, short of its size or not, so free pages the heap has kept
+are used before higher ones. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
 is as large as the performance cores, and its workers ask for the interactive quality of service.
-This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348, ADR 1488, amended by issues 2727 and 2640)*
+This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348, ADR 1488, amended by issues 2727, 2640 and 3079)*
 
 ```ail rules=conc.par.24
 fn row(i int, n int) float

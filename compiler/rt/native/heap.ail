@@ -1162,12 +1162,26 @@ fn tb_large_take() bool
     s := heap_tb(heap_state())
     if load64(s + 8 * TB_LCUR) != 0
         tb_large_retire(s)
-    np := tb_run_grow(s)
+    want := tb_run_grow(s)
     # The count may collect, which hands every run back (`tb_flush`).
-    heap_account(np * PAGE)
+    heap_account(want * PAGE)
     if hs(H_MARKING) != 0
         return false
-    p := heap_pages(np, 0)
+    # A run longer than `LR_PAGES` takes the lowest free run that holds `LR_PAGES`, however
+    # short. Asking for all of it would step over the holes and use higher pages, which the
+    # collection then gives back and the next run faults in again (#3079).
+    mut np := want
+    mut p := 0
+    if want > LR_PAGES and hs(H_SWTOP) == 0 and hr_ready()
+        t := hr_take_upto(LR_PAGES, want)
+        if t >= 0
+            np = t.bit_and(255)
+            p = hs(H_BASE) + t.shr(8) * PAGE
+            hset(H_REUSED, 1)
+            hg_reuse(p, np)
+            hset(H_ALLOCD, hs(H_ALLOCD) - (want - np) * PAGE)
+    if p == 0
+        p = heap_pages(np, 0)
     lr_tag(p, np)
     store64(s + 8 * TB_LDIRTY, hs(H_REUSED))
     store64(s + 8 * TB_LEND, p + np * PAGE)
