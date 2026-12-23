@@ -110,7 +110,7 @@ fn dep_stamp(str) str? [fs io]
 fn cache_key(str, str, str, str, bool, str) str? [env fs io]
 fn own_build() str [env fs io]
 fn cache_touch(str) bool [clock fs io]
-fn cache_trim(str) [fs io]
+fn cache_trim(str, str) [clock fs io]
 fn cli_prepare(str) str [clock env fs io proc random]
 fn cli_prepare_with(str, str, str, bool) str [clock env fs io proc random]
 fn cli_prepare_cmd(List[str]) [clock env fs io proc random]
@@ -122,4 +122,4 @@ fn api_syntax(List[str]) [clock env fs io proc]
 fn api_cmd(List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1864); dropped: private items, doc comments, parameter names
+trimmed to fit 2000 tokens (~1867); dropped: private items, doc comments, parameter names
