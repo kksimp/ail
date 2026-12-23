@@ -7,13 +7,16 @@ fail=0
 run() { step "$*"; "$@" || { echo "FAILED: $*"; fail=1; }; }
 # Runs the demo in a window by each route: its frame rate, how many frames went
 # which way, and a picture of the window. `capture FILE` takes the picture.
+# `post` is the shared route with ambient occlusion and bloom on (std.gfx3d.45, .46).
 demo() {
     step "demo, 12 seconds each route (frame rates and the window's pixels)"
     ./ail build tools/job3d/demo.ail -o /tmp/gfx3d_demo || fail=1
-    for route in shared copy; do
+    for route in shared copy post; do
         echo "route $route"
         rm -f "/tmp/gfx3d_host_$route.log" "/tmp/gfx3d_demo_$route.png"
-        AIL_ROOT="$PWD" AIL_3D_PRESENT=$route AIL_3D_TRACE="/tmp/gfx3d_host_$route.log" \
+        present=$route; post=0
+        [ "$route" = post ] && { present=shared; post=1; }
+        AIL_ROOT="$PWD" AIL_3D_PRESENT=$present AIL_DEMO_POST=$post AIL_3D_TRACE="/tmp/gfx3d_host_$route.log" \
             /tmp/gfx3d_demo > /tmp/gfx3d_demo.out 2>&1 &
         pid=$!
         sleep 6
@@ -31,7 +34,7 @@ demo() {
         grep -q "frames a second" /tmp/gfx3d_demo.out || { echo "FAILED: no frame rate (route $route)"; fail=1; }
         counts=$(grep "frames shared," /tmp/gfx3d_demo.out | tail -1)
         case "$route" in
-            shared) echo "$counts" | grep -Eq "^[1-9][0-9]* frames shared, 0 copied$" || { echo "FAILED: the shared route copied frames: $counts"; fail=1; } ;;
+            shared|post) echo "$counts" | grep -Eq "^[1-9][0-9]* frames shared, 0 copied$" || { echo "FAILED: the shared route copied frames: $counts"; fail=1; } ;;
             copy) echo "$counts" | grep -Eq "^0 frames shared, [1-9][0-9]* copied$" || { echo "FAILED: the copy route did not copy: $counts"; fail=1; } ;;
         esac
     done
@@ -94,6 +97,18 @@ elif command -v Xvfb >/dev/null 2>&1 && command -v import >/dev/null 2>&1; then
     sleep 2
     capture() { import -window root "$1"; }
     demo
+    # The overlay in step with its frame (std.gfx3d.54): 0 away with the option, on both routes.
+    step "overlay in step with the frame"
+    ./ail build tools/job3d/overlay.ail -o /tmp/gfx3d_overlay || fail=1
+    for route in shared copy; do
+        AIL_ROOT="$PWD" AIL_3D_PRESENT=$route AIL_OVERLAY_FIRST=1 timeout 8 /tmp/gfx3d_overlay >/dev/null 2>&1 &
+        sleep 5
+        capture /tmp/gfx3d_overlay.png
+        wait
+        said=$(/tmp/gfx3d_overlay /tmp/gfx3d_overlay.png)
+        echo "route $route: $said"
+        [ "$said" = "overlay: the square is 0 away from its frame's grey, a frame showed true" ] || { echo "FAILED: overlay (route $route)"; fail=1; }
+    done
     kill "$screen"
 else
     echo "no window test (apt install xvfb imagemagick libgtk-3-dev)"

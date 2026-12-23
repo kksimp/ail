@@ -728,6 +728,7 @@ static const char *cid(GtkWidget *w);
 static void surface_draw(cairo_t *cr, GtkWidget *wd);
 static void paint_ops(const Node *n, GtkWidget *wd, cairo_t *cr);
 static void gpu_stale(const char *id);
+static void gpu_due(const char *id);
 static GHashTable *gpus; /* id -> Gpu* (std.gfx3d) */
 
 static void shot_arm(void);
@@ -1540,6 +1541,7 @@ static void update_in_place(Node *a, Node *b) {
         g_signal_connect(w, "draw", G_CALLBACK(canvas_draw), b);
         g_object_set_data(G_OBJECT(w), "ail-node", b);
         gpu_stale(b->id);
+        gpu_due(b->id);
         canvas_size(w, b);
         gtk_widget_queue_draw(w);
         cursor_recheck(w);
@@ -2044,6 +2046,7 @@ typedef struct {
     guchar *map, *base;
     size_t bytes;
     int w, h, stride, buf, asked;
+    int want;                 /* the stamp of the ops a `gpuask` waits for, -1 for none (std.gfx3d.54) */
     double scale;             /* frame pixels for each point of the canvas (std.gfx3d.36) */
     unsigned gen;
     gboolean stale, told;
@@ -2159,6 +2162,7 @@ static void gpu_attach(const JVal *obj) {
     g->map = p; g->base = (guchar *)p + offset; g->bytes = bytes;
     g->w = w; g->h = h; g->stride = stride;
     g->scale = jnum(obj, "scale") > 0 ? jnum(obj, "scale") : 1;
+    g->want = -1;
     if (!gpus) gpus = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, (GDestroyNotify)gpu_free);
     g_hash_table_replace(gpus, g->id, g);
     GtkWidget *cv = g_hash_table_lookup(by_id, id);
@@ -2190,6 +2194,33 @@ static void gpu_presented(const JVal *obj) {
     const char *id = jstr(obj, "id");
     GtkWidget *cv = g_hash_table_lookup(by_id, id);
     if (gpu_of(id) && cv) gtk_widget_add_tick_callback(cv, gpu_tick, g_strdup(id), g_free);
+}
+
+/* `{"t":"gpuask","id":I,"stamp":N}` (std.gfx3d.54): once the canvas has the ops stamped N, which may come
+ * after this line, they are drawn into the overlay and the answer says which buffer holds them, so that
+ * the program blends them over the frame they belong to. */
+static void gpu_due(const char *id) {
+    Gpu *g = gpu_of(id);
+    GtkWidget *cv = g ? g_hash_table_lookup(by_id, id) : NULL;
+    if (!g || !g->child || !cv || g->want < 0) return;
+    /* The frame's ops end with a clear shade of no size whose color is the stamp. */
+    Node *n = g_object_get_data(G_OBJECT(cv), "ail-node");
+    int have = -1;
+    for (int i = 0; n && i < n->nops; i++)
+        if (n->ops[i].kind == O_SHADE && n->ops[i].w == 0 && n->ops[i].h == 0) have = n->ops[i].color;
+    if (have != g->want) return;
+    g->want = -1;
+    if (g->stale) gpu_overlay(g, cv);
+    char text[64];
+    snprintf(text, sizeof text, "o %u %d", g->gen, g->buf);
+    gpu_reply(g->id, 0, text);
+}
+
+static void gpu_asked(const JVal *obj) {
+    Gpu *g = gpu_of(jstr(obj, "id"));
+    if (!g) return;
+    g->want = (int)jnum(obj, "stamp");
+    gpu_due(g->id);
 }
 
 /* `{"t":"viewoff","id":I}` (std.gfx3d.35, std.gfx3d.37): takes away what lies under the canvas's ops. */
@@ -2869,6 +2900,8 @@ static void handle_line(const char *line) {
         gpu_attach(obj);
     } else if (!strcmp(t, "gpupresented")) {
         gpu_presented(obj);
+    } else if (!strcmp(t, "gpuask")) {
+        gpu_asked(obj);
     } else if (!strcmp(t, "view")) {
         if (first_view) {
             first_view = FALSE;

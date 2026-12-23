@@ -123,6 +123,14 @@ pub fn Renderer.add_layers(mut self, images List[image.Image], anisotropy int = 
     self.textures.push(gfx3d.layered(images, anisotropy: anisotropy))
     self.textures.len() - 1
 
+## Keeps six square pictures of one size as surroundings and returns the handle
+## a `Scene.environment` names them by (std.gfx3d.50).
+pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
+    requires faces.len() == 6
+    requires faces.all(|f| f.width == faces[0].width and f.height == f.width)
+    self.textures.push(gfx3d.environment(faces))
+    self.textures.len() - 1
+
 ## Keeps `img` as the weights of layers and returns the handle an
 ## `Instance.weights` names it by (std.gfx3d.34).
 pub fn Renderer.add_weights(mut self, img image.Image) int
@@ -187,7 +195,10 @@ fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture) ! RenderError
 fn Renderer.fit_layers(self, mut item gfx3d.Instance) bool
     mut changed := false
     if t := item.layers
-        if not self.holds_layers(t) or item.alpha < 1.0 or item.pose.len() > 0
+        if not self.holds_layers(t)
+            or self.textures[t].cube
+            or item.alpha < 1.0
+            or item.pose.len() > 0
             item.layers = none
             changed = true
         else
@@ -263,7 +274,17 @@ fn Renderer.detail(self, mut shown gfx3d.Scene)
 fn Renderer.changes(self, scene gfx3d.Scene) bool
     if self.details.len() > 0 or self.gone.len() > 0 or self.textures.any(|t| t.more.len() > 0)
         return true
+    if t := scene.environment
+        if not self.surrounds(t)
+            return true
     scene.items.any(|i| i.layers != none or i.shader != none)
+
+## Whether `handle` is one of `add_environment` that is still there.
+fn Renderer.surrounds(self, handle int) bool
+    handle >= 0
+        and handle < self.textures.len()
+        and self.textures[handle].cube
+        and not self.gone.contains(handle)
 
 ## `scene` as it is drawn: each item with the mesh its distance asks for, and
 ## none naming a removed texture. One copy, changed in place.
@@ -275,6 +296,10 @@ fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
 
 ## Leaves no item of `shown` naming a removed texture.
 fn Renderer.clean(self, mut shown gfx3d.Scene)
+    # Surroundings are a handle of `add_environment` and nothing else.
+    if t := shown.environment
+        if not self.surrounds(t)
+            shown.environment = none
     layering := shown.items.any(|i| i.layers != none) or self.textures.any(|t| t.more.len() > 0)
     shading := shown.items.any(|i| i.shader != none)
     if self.gone.len() == 0 and not layering and not shading
@@ -282,7 +307,7 @@ fn Renderer.clean(self, mut shown gfx3d.Scene)
     for i in 0..shown.particles.len()
         mut group := shown.particles[i]
         if t := group.texture
-            if self.gone.contains(t)
+            if self.gone.contains(t) or self.holds_layers(t)
                 group.texture = none
                 shown.particles[i] = group
     for i in 0..shown.items.len()

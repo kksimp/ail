@@ -187,6 +187,10 @@ pub struct Light
     ## back by the ground, and one between them a mix by how far up its normal
     ## points (std.gfx3d.44).
     pub ground_color int? = none
+    ## How much of the sky's light shiny surfaces mirror, 0 for none: the
+    ## ambient light from where the mirrored line of sight points, by the
+    ## surface's `shine` and more at a flat angle (std.gfx3d.48).
+    pub mirror float = 0.0
 
 pub fn default_light() Light
     Light(dir: v3(-0.4, -0.8, -0.45).unit(), ambient: 0.35, diffuse: 0.65)
@@ -350,6 +354,10 @@ pub struct Instance
     ## `at` as 1 leans by `sway` times `Scene.wind` in a full gust, and the point
     ## at `at`'s height holds still (std.gfx3d.42).
     pub sway float = 0.0
+    ## How much of the light that falls on the far side of the surface comes
+    ## through it, 0 to 1: a leaf or a blade of grass with the sun behind it
+    ## (std.gfx3d.55).
+    pub through float = 0.0
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints.
@@ -452,6 +460,9 @@ pub struct Texture
     ## The other pictures of a texture of layers, each with its sizes: three, the
     ## ones not given clear (std.gfx3d.34). Empty for a single picture.
     pub more List[List[image.Image]] = []
+    ## Whether the six pictures are the sides of a cube around the scene
+    ## (std.gfx3d.50), not layers.
+    pub cube bool = false
 
 ## What is wrong with a texture not made by this module, or `none`
 ## (std.gfx3d.51): it has a picture of at most `TEXTURE_SIZE` a side, each size
@@ -493,6 +504,67 @@ pub fn layered(images List[image.Image], anisotropy int = 1) Texture
     for k in 1..LAYERS
         out.more.push(texture(if k < images.len() then images[k] else clear).levels)
     out
+
+## Six square pictures of one size as the surroundings shiny surfaces mirror
+## (std.gfx3d.50): what is seen towards +x, -x, +y, -y, +z and -z, each the
+## right way up as seen from the middle, the two for y with -z and +z at the
+## top.
+pub fn environment(faces List[image.Image]) Texture
+    requires faces.len() == 6
+    requires faces.all(|f| f.width == faces[0].width and f.height == f.width)
+    mut out := texture(faces[0])
+    for k in 1..6
+        out.more.push(texture(faces[k]).levels)
+    out.cube = true
+    out
+
+## The smallest copy of an environment that is mirrored: the last one at least
+## four pixels wide, so that its sides blend alike on every renderer.
+pub fn Texture.blurriest(self) int
+    mut last := 0
+    for k, level in self.levels.enumerate()
+        if level.width >= 4
+            last = k
+    last
+
+## Which copy of an environment with `last` as its blurriest a surface of that
+## `gloss` mirrors: 0, the sharpest, from a gloss of 64 (std.gfx3d.50).
+pub fn mirror_level(gloss float, last int) float
+    rough := 1.0 - gloss.max(0.0).min(64.0) / 64.0
+    rough * rough * last.to_float()
+
+## Which side of a cube the direction `d` points at, 0 to 5 in the order of
+## `environment`, and where on it, each of the two from 0 to 1.
+pub fn cube_side(d Vec3)(int, float, float)
+    ax := d.x.abs()
+    ay := d.y.abs()
+    az := d.z.abs()
+    if ax >= ay and ax >= az
+        if ax == 0.0
+            return (0, 0.5, 0.5)
+        if d.x > 0.0
+            return (0, 0.5 - 0.5 * d.z / ax, 0.5 - 0.5 * d.y / ax)
+        return (1, 0.5 + 0.5 * d.z / ax, 0.5 - 0.5 * d.y / ax)
+    if ay >= az
+        if d.y > 0.0
+            return (2, 0.5 + 0.5 * d.x / ay, 0.5 + 0.5 * d.z / ay)
+        return (3, 0.5 + 0.5 * d.x / ay, 0.5 - 0.5 * d.z / ay)
+    if d.z > 0.0
+        return (4, 0.5 + 0.5 * d.x / az, 0.5 - 0.5 * d.y / az)
+    (5, 0.5 - 0.5 * d.x / az, 0.5 - 0.5 * d.y / az)
+
+## The direction of the place `s`, `t` on side `side` of a cube: `cube_side`
+## the other way round, also for a place just past the side's edge.
+pub fn cube_towards(side int, s float, t float) Vec3
+    a := 2.0 * s - 1.0
+    b := 2.0 * t - 1.0
+    match side
+        0 => v3(1.0, 0.0 - b, 0.0 - a)
+        1 => v3(-1.0, 0.0 - b, a)
+        2 => v3(a, 1.0, b)
+        3 => v3(a, -1.0, 0.0 - b)
+        4 => v3(a, 0.0 - b, 1.0)
+        _ => v3(0.0 - a, 0.0 - b, -1.0)
 
 ## `img` as the weights of layers (std.gfx3d.34): its four channels are numbers,
 ## so each smaller size is their plain mean.
@@ -699,6 +771,12 @@ pub fn Camera.axes(self)(Vec3, Vec3)
     (v3(m[0], m[4], m[8]).unit(), v3(m[1], m[5], m[9]).unit())
 
 ## What one frame shows.
+## What a soaked surface loses of its color, and the shine and gloss it has at
+## least (std.gfx3d.49).
+pub WET_DARK := 0.3
+pub WET_SHINE := 0.5
+pub WET_GLOSS := 48.0
+
 pub struct Scene
     pub camera Camera
     pub items List[Instance]
@@ -712,6 +790,14 @@ pub struct Scene
     pub particles List[Particles] = []
     ## Shade where surfaces meet, over the solid items (std.gfx3d.45).
     pub occlusion Occlusion? = none
+    ## A glow around what is bright, over everything drawn (std.gfx3d.46).
+    pub bloom Bloom? = none
+    ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
+    ## face up get darker, shinier and glossier (std.gfx3d.49).
+    pub wetness float = 0.0
+    ## The surroundings that shiny surfaces mirror in place of the sky's two
+    ## colors: a handle from `renderer.add_environment` (std.gfx3d.50).
+    pub environment int? = none
     ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
     ## four numbers (std.gfx3d.41).
     pub time float = 0.0
@@ -745,16 +831,40 @@ pub fn Light.under(self) Vec3
         (sky % 256 - ground % 256).to_float() * k,
     )
 
+## What rain does to a surface whose unit normal has the height `up`, with
+## the scene's `wetness`: how much of its color is left, and its shine and gloss
+## (std.gfx3d.49).
+pub fn soaked(wetness float, up float, shine float, gloss float)(float, float, float)
+    wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
+    (1.0 - WET_DARK * wet, shine + (WET_SHINE - shine).max(0.0) * wet, gloss + (WET_GLOSS - gloss).max(0.0) * wet)
+
+## How much of the sky's light a surface mirrors and from how high up
+## (std.gfx3d.48): `facing` is its unit normal times the direction to the eye,
+## `up` the normal's height and `sight_up` that direction's. The first value
+## times `Light.mirror` times the surface's shine is the share, the second is 1
+## for the sky's color and 0 for the ground's.
+pub fn sky_mirror(facing float, up float, sight_up float, gloss float)(float, float)
+    grazing := 1.0 - facing.max(0.0)
+    twice := grazing * grazing
+    high := 0.5 + (2.0 * facing * up - sight_up) * (0.5 + 0.125 * gloss)
+    (0.25 + 0.75 * twice * twice * grazing, high.max(0.0).min(1.0))
+
 ## Whether drawing the scene needs where each pixel is in the world: it has
 ## point lights, a shiny item, a normal, roughness or emissive map, layers, or the scene has fog
 ## or a grade (std.gfx3d.21 to .24, .33, .34, .38 and .39).
 pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
         or self.light.ground_color != none
+        or self.wetness > 0.0
         or self.shadow_steps() > 1
         or self.fog != none
         or self.grade != none
-        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none)
+        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none or i.through > 0.0)
+
+## `through` as the renderers take it: one of 256 steps from 0 to 1, which is
+## what an instance's record holds (std.gfx3d.55).
+pub fn Instance.let_through(self) float
+    (self.through.max(0.0).min(1.0) * 255.0 + 0.5).floor() / 255.0
 
 ## Whether the item names a normal, roughness or emissive map.
 pub fn Instance.mapped(self) bool
@@ -949,7 +1059,8 @@ fn Scene.put_record(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones
     out.push_f32_le(self.light.ambient + item.glow)
     out.push_f32_le(item.shine.max(0.0))
     out.push_f32_le(item.gloss)
-    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none then 8.0 else 0.0))
+    # From 16 up, `through` in 255ths (std.gfx3d.55).
+    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0)
     out.push_f32_le(if item.layers != none then item.tile else item.cutoff.max(0.0))
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,
@@ -2171,4 +2282,56 @@ pub fn Scene.occlusion_block(self, w int, h int) List[float]?
     mut out := back.m
     out.extend([how.radius, how.strength, w.to_float(), h.to_float()])
     out.extend([0.0 for _ in 0..12])
+    out
+
+# ---- Bloom (std.gfx3d.46) ----
+
+## A glow around what is bright (std.gfx3d.46). A pixel whose brightest channel
+## is above `threshold` (0 to under 1) gives the share of its color above it,
+## spread about `radius` of the picture's height to each side and added
+## `strength` times.
+pub struct Bloom
+    pub threshold float = 0.8
+    pub strength float = 0.5
+    pub radius float = 0.03
+
+## The glow is worked out on a picture this many times smaller each way.
+pub BLOOM_SHRINK := 8
+
+## How many texels of the small picture the blur reaches to each side.
+pub BLOOM_TAPS := 12
+
+## The blur's weights for the texel itself and each of the `BLOOM_TAPS` beside
+## it, for a bell curve `sigma` texels wide; all 25 add up to 1.
+pub fn bloom_weights(sigma float) List[float]
+    mut out := [(0.0 - (k * k).to_float() / (2.0 * sigma * sigma)).exp() for k in 0..BLOOM_TAPS + 1]
+    mut sum := out[0]
+    for k in 1..BLOOM_TAPS + 1
+        sum += out[k] * 2.0
+    for k in 0..BLOOM_TAPS + 1
+        out[k] = out[k] / sum
+    out
+
+## What a renderer needs to add a `w` by `h` picture's glow, or `none` when the
+## scene asks for none: 32 floats, `threshold`, `strength`, `w`, `h`, the small
+## picture's width and height, two zeros where a renderer puts the way a blur
+## runs, the 13 `bloom_weights`, then zeros. The curve is `radius * h` pixels
+## wide, held to between 0.5 and 6 texels of the small picture.
+pub fn Scene.bloom_block(self, w int, h int) List[float]?
+    how := self.bloom else return none
+    if how.strength <= 0.0 or how.radius <= 0.0 or how.threshold >= 1.0
+        return none
+    sigma := (how.radius * h.to_float() / BLOOM_SHRINK.to_float()).max(0.5).min(6.0)
+    mut out := [
+        how.threshold.max(0.0),
+        how.strength,
+        w.to_float(),
+        h.to_float(),
+        ((w + BLOOM_SHRINK - 1) / BLOOM_SHRINK).to_float(),
+        ((h + BLOOM_SHRINK - 1) / BLOOM_SHRINK).to_float(),
+        0.0,
+        0.0,
+    ]
+    out.extend(bloom_weights(sigma))
+    out.extend([0.0 for _ in 0..11])
     out
