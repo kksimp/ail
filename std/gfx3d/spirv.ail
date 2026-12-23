@@ -341,6 +341,8 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     sampled_ptr := m.id()
     picture := m.id()
     lamps := lamp_ids(mut m)
+    bumps := m.id()
+    rough := m.id()
     mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv]
     if shadows
         entry_args.push(in_s)
@@ -364,6 +366,11 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
         m.op(71, [d.buffer, 33, 1])
     if lit
         decorate_lamps(mut m, lamps)
+        # The normal and roughness maps: binding 0 of sets 2 and 3.
+        m.op(71, [bumps, 34, 2])
+        m.op(71, [bumps, 33, 0])
+        m.op(71, [rough, 34, 3])
+        m.op(71, [rough, 33, 0])
     decorate_block(mut m, b)
     declare_types(mut m, b)
     m.op(32, [in_v3, 1, b.v3])
@@ -381,6 +388,9 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     m.op(27, [sampled_t, image_t])
     m.op(32, [sampled_ptr, 0, sampled_t])
     m.op(59, [sampled_ptr, picture, 0])
+    if lit
+        m.op(59, [sampled_ptr, bumps, 0])
+        m.op(59, [sampled_ptr, rough, 0])
     m.op(59, [in_v2, in_uv, 1])
     m.op(59, [in_v3, in_n, 1])
     m.op(59, [out_v4_t, out_c, 3])
@@ -393,7 +403,35 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
         m.op(59, [lamps.f_int, lamps.i, 7])
     n := emit(mut m, 61, b.v3, [in_n])
     # OpExtInst 12: Normalize 69, FMax 40. OpDot 148, OpFNegate 127.
-    unit := emit(mut m, 12, b.v3, [glsl, 69, n])
+    mut unit := emit(mut m, 12, b.v3, [glsl, 69, n])
+    mut shine := 0
+    mut gloss := 0
+    if lit
+        mat := emit(mut m, 61, b.v4, [lamps.in_mat])
+        shine = emit(mut m, 81, b.float_t, [mat, 0])
+        gloss = emit(mut m, 81, b.float_t, [mat, 1])
+        uv := emit(mut m, 61, v2, [in_uv])
+        unit = bumped(
+            mut m,
+            b,
+            d,
+            lamps,
+            glsl,
+            unit,
+            mat,
+            uv,
+            emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [bumps]), uv]),
+            v2,
+        )
+        # smooth = 1 - green of the roughness map, when the item names one.
+        texel := emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [rough]), uv])
+        green := emit(mut m, 81, b.float_t, [texel, 1])
+        less := emit(mut m, 131, b.float_t, [b.one, green])
+        has := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
+        smooth := emit(mut m, 169, b.float_t, [has, less, b.one])
+        shine = emit(mut m, 133, b.float_t, [shine, smooth])
+        over := emit(mut m, 131, b.float_t, [gloss, b.one])
+        gloss = emit(mut m, 129, b.float_t, [b.one, emit(mut m, 133, b.float_t, [over, smooth])])
     mut parts := List[int]()
     for member in [b.c1, b.c2, b.c3]
         col := load_push(mut m, b, member, b.push_v4, b.v4)
@@ -425,7 +463,21 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     rgb := emit(mut m, 133, b.v3, [plain, seen])
     mut shaded := emit(mut m, 142, b.v3, [rgb, total])
     if lit
-        shaded = lamp_light(mut m, b, d, lamps, glsl, unit, dir, lambert, share, rgb, shaded)
+        shaded = lamp_light(
+            mut m,
+            b,
+            d,
+            lamps,
+            glsl,
+            unit,
+            dir,
+            lambert,
+            share,
+            rgb,
+            shaded,
+            shine,
+            gloss,
+        )
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])
@@ -454,6 +506,8 @@ struct Lamps
     i int
     count int
     tiny int
+    least int
+    minus int
 
 fn lamp_ids(mut m Module) Lamps
     Lamps(
@@ -474,6 +528,8 @@ fn lamp_ids(mut m Module) Lamps
         i: m.id(),
         count: m.id(),
         tiny: m.id(),
+        least: m.id(),
+        minus: m.id(),
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -508,6 +564,9 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     m.op(59, [l.in_v4, l.in_mat, 1])
     # 1.0e-6 as bits.
     m.op(43, [b.float_t, l.tiny, 0x358637BD])
+    # 1.0e-20 and -1.0 as bits.
+    m.op(43, [b.float_t, l.least, 0x1E3CE508])
+    m.op(43, [b.float_t, l.minus, 0xBF800000])
 
 ## `a . b`, but no less than `tiny`, raised to `gloss`; 0 when it is not above 0.
 fn highlight(mut m Module, b Base, d Depth, l Lamps, glsl int, unit int, halfway int, gloss int) int
@@ -533,11 +592,10 @@ fn lamp_light(
     share int,
     rgb int,
     shaded int,
+    shine int,
+    gloss int,
 ) int
     world := emit(mut m, 61, b.v3, [l.in_world])
-    mat := emit(mut m, 61, b.v4, [l.in_mat])
-    shine := emit(mut m, 81, b.float_t, [mat, 0])
-    gloss := emit(mut m, 81, b.float_t, [mat, 1])
     eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
     at := emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2])
     # normalize(eye - world * w): with w = 0 the eye is already the direction.
@@ -610,6 +668,80 @@ fn lamp_light(
     extra := emit(mut m, 133, b.v3, [rgb, emit(mut m, 61, b.v3, [l.added])])
     mirror := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.mirrored]), glint])
     emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [shaded, extra]), mirror])
+
+## The normal `n` turned by the normal map (std.gfx3d.23), when `mat.z` says
+## the item names one. Where u and v grow in the world comes from how the place
+## and the texture's place change from this pixel to the next (OpDPdx 207,
+## OpDPdy 208).
+fn bumped(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    n int,
+    mat int,
+    uv int,
+    texel int,
+    v2 int,
+) int
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    px := emit(mut m, 207, b.v3, [world])
+    py := emit(mut m, 208, b.v3, [world])
+    tx := emit(mut m, 207, v2, [uv])
+    ty := emit(mut m, 208, v2, [uv])
+    txu := emit(mut m, 81, b.float_t, [tx, 0])
+    txv := emit(mut m, 81, b.float_t, [tx, 1])
+    tyu := emit(mut m, 81, b.float_t, [ty, 0])
+    tyv := emit(mut m, 81, b.float_t, [ty, 1])
+    # GLSL.std.450 FSign 6, Cross 68.
+    side := emit(mut m, 131, b.float_t, [
+        emit(mut m, 133, b.float_t, [txu, tyv]),
+        emit(mut m, 133, b.float_t, [tyu, txv]),
+    ])
+    sign := emit(mut m, 12, b.float_t, [glsl, 6, side])
+    across := emit(mut m, 142, b.v3, [
+        emit(mut m, 131, b.v3, [
+            emit(mut m, 142, b.v3, [px, tyv]),
+            emit(mut m, 142, b.v3, [py, txv]),
+        ]),
+        sign,
+    ])
+    down := emit(mut m, 142, b.v3, [
+        emit(mut m, 131, b.v3, [
+            emit(mut m, 142, b.v3, [py, txu]),
+            emit(mut m, 142, b.v3, [px, tyu]),
+        ]),
+        sign,
+    ])
+    along := emit(mut m, 148, b.float_t, [n, across])
+    t := emit(mut m, 131, b.v3, [across, emit(mut m, 142, b.v3, [n, along])])
+    long := emit(mut m, 12, b.float_t, [glsl, 66, t])
+    safe := emit(mut m, 12, b.float_t, [glsl, 40, long, l.least])
+    right := emit(mut m, 142, b.v3, [t, emit(mut m, 136, b.float_t, [b.one, safe])])
+    side_up := emit(mut m, 12, b.v3, [glsl, 68, n, right])
+    facing := emit(mut m, 148, b.float_t, [side_up, down])
+    wrong := emit(mut m, 186, d.bool_t, [facing, b.zero])
+    turn := emit(mut m, 169, b.float_t, [wrong, l.minus, b.one])
+    up := emit(mut m, 142, b.v3, [side_up, turn])
+    mut parts := List[int]()
+    for axis, way in [right, up, n].enumerate()
+        # texel * 2 - 1
+        c := emit(mut m, 81, b.float_t, [texel, axis])
+        twice := emit(mut m, 129, b.float_t, [c, c])
+        parts.push(emit(mut m, 142, b.v3, [way, emit(mut m, 131, b.float_t, [twice, b.one])]))
+    sum := emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [parts[0], parts[1]]), parts[2]])
+    turned := emit(mut m, 12, b.v3, [glsl, 69, sum])
+    named := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 2]), b.zero])
+    some := emit(mut m, 186, d.bool_t, [long, l.least])
+    # OpLogicalAnd 167. A select of vectors takes a bool per component.
+    both := emit(mut m, 167, d.bool_t, [named, some])
+    mut out := List[int]()
+    for axis in 0..3
+        yes := emit(mut m, 81, b.float_t, [turned, axis])
+        no := emit(mut m, 81, b.float_t, [n, axis])
+        out.push(emit(mut m, 169, b.float_t, [both, yes, no]))
+    emit(mut m, 80, b.v3, out)
 
 ## The ids of what the shadow lookup declares.
 struct Depth

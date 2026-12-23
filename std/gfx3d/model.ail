@@ -22,7 +22,8 @@ pub error struct ModelError "{self.why}"
 ## The triangles of a model that share a material. `color` is `0xRRGGBB` and
 ## `alpha` 1 for a solid material. `picture` is the number of its texture in
 ## `Model.pictures`; `texture_file` is the name of one the file only refers to,
-## which the program reads itself.
+## which the program reads itself. `normals` and `roughness` number the maps a
+## `.glb` stores for the material (std.gfx3d.23, .24).
 pub struct Part
     pub name str
     pub mesh gfx3d.Mesh
@@ -30,6 +31,8 @@ pub struct Part
     pub alpha float = 1.0
     pub picture int? = none
     pub texture_file str = ""
+    pub normals int? = none
+    pub roughness int? = none
 
 ## The parts, and the pictures stored inside the file.
 pub struct Model
@@ -355,6 +358,27 @@ fn File.picture(self, n int, mut found Pictures) int ! ModelError
     found.list.push(shown)
     found.list.len() - 1
 
+## The number among `found` of the picture a material's map `info` shows, if the
+## file stores it and it is laid out by `set`, which the first picture of a
+## material chooses.
+fn File.map_picture(
+    self,
+    info Json?,
+    mut set int,
+    chosen bool,
+    mut found Pictures,
+) int? ! ModelError
+    shown := info else return none
+    uses := whole(shown, "texCoord", 0)
+    if chosen and uses != set
+        return none
+    n := whole(shown, "index", -1)
+    source := whole(self.item("textures", n)?, "source", -1)
+    if self.item("images", source)?.num("bufferView") == none
+        return none
+    set = uses
+    self.picture(n, mut found)?
+
 ## Primitive `prim` with `world` applied, as a part.
 fn File.part(self, name str, prim Json, world gfx3d.Mat4, mut found Pictures) Part ! ModelError
     if whole(prim, "mode", 4) != 4
@@ -388,6 +412,8 @@ fn File.part(self, name str, prim Json, world gfx3d.Mat4, mut found Pictures) Pa
     mut color := PLAIN
     mut alpha := 1.0
     mut picture := none
+    mut normal_map := none
+    mut rough_map := none
     mut file := ""
     # Which `TEXCOORD_n` the picture is laid out by.
     mut set := 0
@@ -405,6 +431,20 @@ fn File.part(self, name str, prim Json, world gfx3d.Mat4, mut found Pictures) Pa
                     file = entry.text("uri", "")
                 else
                     picture = self.picture(n, mut found)?
+        # The maps share the mesh's one set of texture coordinates.
+        normal_map = self.map_picture(
+            material.get("normalTexture"),
+            mut set,
+            picture != none,
+            mut found,
+        )?
+        if pbr := material.get("pbrMetallicRoughness")
+            rough_map = self.map_picture(
+                pbr.get("metallicRoughnessTexture"),
+                mut set,
+                picture != none or normal_map != none,
+                mut found,
+            )?
         color = color_of(srgb(base[0]), srgb(base[1]), srgb(base[2]))
         if material.text("alphaMode", "OPAQUE") == "BLEND"
             alpha = base[3]
@@ -438,7 +478,16 @@ fn File.part(self, name str, prim Json, world gfx3d.Mat4, mut found Pictures) Pa
         mesh.uvs = spots
     else
         mesh = flatten(mesh.positions, spots, indices)
-    Part(name: name, mesh: mesh, color: color, alpha: alpha, picture: picture, texture_file: file)
+    Part(
+        name: name,
+        mesh: mesh,
+        color: color,
+        alpha: alpha,
+        picture: picture,
+        texture_file: file,
+        normals: normal_map,
+        roughness: rough_map,
+    )
 
 ## The triangles of `indices` with a vertex of their own and a flat normal each.
 fn flatten(points List[float], spots List[float], indices List[int]) gfx3d.Mesh
