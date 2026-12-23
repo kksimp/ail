@@ -34,11 +34,13 @@ pub fn is_rows4q_kernel(name str) bool
         or name == "rt.vec_rows4q_3"
         or name == "rt.vec_rows4q_ok"
         or name == "rt.vec_rows4q_1s"
+        or name == "rt.vec_rows4q_1o"
 
 pub fn gen_rows4q_kernel(mut a Asm, name str)
     match name
-        "rt.vec_rows4q_1" => rows4q1_kernel(mut a, false)
-        "rt.vec_rows4q_1s" => rows4q1_kernel(mut a, true)
+        "rt.vec_rows4q_1" => rows4q1_kernel(mut a, false, false)
+        "rt.vec_rows4q_1s" => rows4q1_kernel(mut a, true, false)
+        "rt.vec_rows4q_1o" => rows4q1_kernel(mut a, false, true)
         "rt.vec_rows4q_3" => rows4q_kernel(mut a, 3)
         _ => rows4_yes(mut a)
 
@@ -257,8 +259,9 @@ fn Asm.q4a_sub_lsr(mut self, d int, n int, m int, k int)
 ## v14 the rows' sums (doubles: rows 0 and 1, rows 2 and 3), v15 the nibble mask, v16 to v19 a row's weights (high
 ## nibbles after `ushr`), v28 to v31 their low nibbles, v20 to v27 the activations of the half.
 ## `sf` (`rt.vec_rows4q_1s`, type.bytes.98): the fold in singles, `acc` the four rows' singles in v13 (`q4a_fold_s`),
-## widened to v13 and v14 at the end.
-fn rows4q1_kernel(mut a Asm, sf bool)
+## widened to v13 and v14 at the end. `odd` (`rt.vec_rows4q_1o`, type.bytes.104): the fold `acc = acc + (d * sx) *
+## (sumi - 7.5 * summs)` in doubles, `dmin` not read.
+fn rows4q1_kernel(mut a Asm, sf bool, odd bool)
     a.push_pair(19, 20)
     a.push_pair(21, 22)
     a.alu_ri("sub", SP, SP, Q4A_FRAME)
@@ -331,9 +334,20 @@ fn rows4q1_kernel(mut a Asm, sf bool)
         a.vscvtf2d(lo + 1, lo + 1)
     if not sf
         q4a_halves(mut a, 0, 24, 25)
-        q4a_halves(mut a, 1, 22, 23)
+        if odd
+            a.mov_ri(14, 4620130267728707584)
+            a.fmov_dx(22, 14)
+            a.vdup(22, 22)
+        else
+            q4a_halves(mut a, 1, 22, 23)
         a.ld1r2d_post(21, 13)
-    for k in 0..(if sf then 0 else 2)
+    for k in 0..(if odd then 2 else 0)
+        a.vop("fmul", 30 + k, 22, 30 + k)
+        a.vop("fsub", 28 + k, 28 + k, 30 + k)
+        a.vop("fmul", 24 + k, 24 + k, 21)
+        a.vop("fmul", 24 + k, 24 + k, 28 + k)
+        a.vop("fadd", 13 + k, 13 + k, 24 + k)
+    for k in 0..(if sf or odd then 0 else 2)
         a.vop("fmul", 24 + k, 24 + k, 28 + k)
         a.vop("fmul", 22 + k, 22 + k, 30 + k)
         a.vop("fsub", 24 + k, 24 + k, 22 + k)

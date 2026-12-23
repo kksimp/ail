@@ -302,7 +302,11 @@ fn os_utf8_chars(p int, n int) int
     mut i := 0
     mut chars := 0
     while i < n
-        # Eight ASCII bytes at a time.
+        # Thirty-two ASCII bytes at a time, then eight.
+        while i + 32 <= n
+            and load64(p + i).bit_or(load64(p + i + 8)).bit_or(load64(p + i + 16)).bit_or(load64(p + i + 24)).bit_and(-9187201950435737472) == 0
+            i += 32
+            chars += 32
         while i + 8 <= n and load64(p + i).bit_and(-9187201950435737472) == 0
             i += 8
             chars += 8
@@ -2138,6 +2142,122 @@ fn fs_view_base(b str) int
     if load64(base) != 4704375180457170481 or size <= 0 or size != load64(str_addr(b))
         return 0
     base
+
+## `fs.map_all(paths)` (std.fs.56, ADR 1400): the files one after the other in one view, each from the next
+## multiple of 65536 (a page or more on every system) after the end of the one before; the bytes between are 0.
+## Laid out as `fs_map_with` lays out one file: the files are mapped over one reserved block. Windows gives a copy
+## of the files: a view starts on a 65536-byte boundary there and nothing can be placed after its last page, so
+## reading between two views would fault.
+fn fs_map_all(paths List[str], at str) str
+    q := list_addr(paths)
+    n := load64(q)
+    d := load64(q + 16)
+    mut total := 0
+    for i in 0..n
+        path := str_at(load64(d + 8 * i))
+        pol_fs(path, false, "fs.map_all")
+        size := fs_map_part(path, 0, 0, at)
+        if size < 0
+            return ""
+        total = (total + 65535) / 65536 * 65536 + size
+    if total == 0
+        os_succeed()
+        return str_at(str_new(0, 0))
+    if target() == 3
+        return fs_map_all_copy(d, n, total, at)
+    head := 16384
+    slack := os_pick(0, 16384, 0)
+    span := (total + 16383) / 16384 * 16384
+    raw := sys_mmap_lazy(head + span + slack)
+    mut base := raw
+    if raw >= 0 and slack > 0
+        base = (raw + head + slack - 1) / slack * slack - head
+    if base < 0
+        os_fail_kind(K_OTHER)
+        os_error(str_at(load64(d)), K_OTHER, at)
+        return ""
+    mut off := 0
+    for i in 0..n
+        off = (off + 65535) / 65536 * 65536
+        # A file that grew since it was measured ends at the block's end, or the next file covers the rest.
+        size := fs_map_part(str_at(load64(d + 8 * i)), base + head + off, total - off, at)
+        if size < 0
+            syscall(os_pick(11, 215, 73), raw, head + span + slack, 0, 0, 0, 0)
+            return ""
+        off += size
+    if off != total
+        syscall(os_pick(11, 215, 73), raw, head + span + slack, 0, 0, 0, 0)
+        os_fail_kind(K_OTHER)
+        os_error(str_at(load64(d)), K_OTHER, at)
+        return ""
+    store64(base, 4704375180457170481)
+    store64(base + 8, total)
+    s := base + head - 16
+    store64(s, total)
+    store64(s + 8, total)
+    os_succeed()
+    str_at(s)
+
+## The size of the file `path`, mapped at `addr` when that is not 0 (at most `room` bytes of it); -1 when it
+## failed, the error set.
+fn fs_map_part(path str, addr int, room int, at str) int
+    p := os_cstr(OS_PATH_A, path)
+    if p == 0
+        os_fail_kind(K_NOT_FOUND)
+        os_error(path, K_NOT_FOUND, at)
+        return -1
+    fd := os_open(p, 0, 0)
+    if fd < 0
+        os_fail_errno(fd)
+        os_error(path, os_kind(), at)
+        return -1
+    st := os_scratch(OS_TMP)
+    mut r := os_fstat(fd, st)
+    if r < 0
+        os_close(fd)
+        os_fail_errno(r)
+        os_error(path, os_kind(), at)
+        return -1
+    moff := os_pick(24, 16, 8)
+    mode := (load8(st + moff) + load8(st + moff + 1) * 256).bit_and(61440)
+    size := load64(st + os_pick(48, 48, 72))
+    if mode == 16384
+        os_close(fd)
+        os_fail_kind(K_IS_DIR)
+        os_error(path, K_IS_DIR, at)
+        return -1
+    n := if size < room then size else room
+    if addr != 0 and n > 0
+        # PROT_READ, MAP_PRIVATE | MAP_FIXED, over the reserved block.
+        r = syscall(os_pick(9, 222, 197), addr, n, 1, 18, fd, 0)
+    os_close(fd)
+    if r < 0
+        os_fail_errno(r)
+        os_error(path, os_kind(), at)
+        return -1
+    size
+
+## `fs.map_all` on Windows: the `n` files whose names lie at `d`, copied into one `bytes` of `total`.
+fn fs_map_all_copy(d int, n int, total int, at str) str
+    r := str_at(str_new(total, total))
+    to := str_addr(r) + 16
+    mut off := 0
+    for i in 0..n
+        next := (off + 65535) / 65536 * 65536
+        while off < next and off < total
+            store8(to + off, 0)
+            off += 1
+        path := str_at(load64(d + 8 * i))
+        b := os_fs_read_bytes(path)
+        if not os_ok() or b.len() > total - off
+            if os_ok()
+                os_fail_kind(K_OTHER)
+            os_error(path, os_kind(), at)
+            return ""
+        copy_bytes(to + off, str_addr(b) + 16, b.len())
+        off += b.len()
+    os_succeed()
+    r
 
 ## `fs.unmap(b)` (std.fs.44, ADR 1331): releases what a `fs.map` view holds. The file's pages and the file itself
 ## go (the range is mapped again, anonymous and with no access), and the view is marked unmapped, so a second call

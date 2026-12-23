@@ -169,7 +169,7 @@ fn JsonParser.skip_space(mut self)
     self.pos = i
 
 fn JsonParser.document(mut self) !Json
-    value := self.value()?
+    value := self.value(Null)?
     self.skip_space()
     if self.pos < self.data.len()
         return self.fail("extra data after value")
@@ -177,7 +177,10 @@ fn JsonParser.document(mut self) !Json
 
 ## The hot paths below read the byte at `pos` in place rather than through `cur`, and call
 ## `skip_space` only at a byte below 33, which is where it has anything to skip.
-fn JsonParser.value(mut self) !Json
+## `like` is an earlier value at the same place (the element before, in an array), or
+## `Null`: an object takes a key equal to the one `like` has at the same position as
+## that same string.
+fn JsonParser.value(mut self, like Json) !Json
     n := self.data.len()
     if self.pos < n and self.data[self.pos].to_int() <= 32
         self.skip_space()
@@ -190,12 +193,12 @@ fn JsonParser.value(mut self) !Json
         return self.number()
     if c == 123
         self.descend()?
-        v := self.object()?
+        v := self.object(like)?
         self.depth -= 1
         return v
     if c == 91
         self.descend()?
-        v := self.array()?
+        v := self.array(like)?
         self.depth -= 1
         return v
     if self.word(c, 116, "true")
@@ -221,7 +224,7 @@ fn JsonParser.word(mut self, c int, first int, w str) bool
     self.pos = end
     true
 
-fn JsonParser.object(mut self) !Json
+fn JsonParser.object(mut self, like Json) !Json
     n := self.data.len()
     self.pos += 1
     if self.pos < n and self.data[self.pos].to_int() <= 32
@@ -229,13 +232,29 @@ fn JsonParser.object(mut self) !Json
     if self.pos < n and self.data[self.pos].to_int() == 125
         self.pos += 1
         return Obj([])
-    mut members := []
+    mut members := List[JsonMember]()
     while true
         if self.pos < n and self.data[self.pos].to_int() <= 32
             self.skip_space()
         if self.pos >= n or self.data[self.pos].to_int() != 34
             return self.unexpected()
-        key := self.string()?
+        ## The member of `like` in this position gives the key to expect and the hint for
+        ## its value. With no `like`, the value before this one is the hint: an object used
+        ## as a table holds records of one shape.
+        mut key := ""
+        mut same := false
+        mut sub := Json.Null
+        match like
+            Obj(earlier) =>
+                if members.len() < earlier.len()
+                    key = earlier[members.len()].key
+                    sub = earlier[members.len()].value
+                    same = self.next_is(key)
+            Null | Bool | Num | Str | Arr =>
+                if members.len() > 0
+                    sub = members[members.len() - 1].value
+        if not same
+            key = self.string()?
         if self.pos < n and self.data[self.pos].to_int() <= 32
             self.skip_space()
         if self.pos >= n or self.data[self.pos].to_int() != 58
@@ -243,11 +262,11 @@ fn JsonParser.object(mut self) !Json
                 return self.unexpected()
             return self.fail("expected ':' after object key")
         self.pos += 1
-        members.push(JsonMember(key, self.value()?))
+        members.push(JsonMember(key, self.value(sub)?))
         if self.container_end(125)?
             return Obj(members)
 
-fn JsonParser.array(mut self) !Json
+fn JsonParser.array(mut self, like Json) !Json
     n := self.data.len()
     self.pos += 1
     if self.pos < n and self.data[self.pos].to_int() <= 32
@@ -255,9 +274,16 @@ fn JsonParser.array(mut self) !Json
     if self.pos < n and self.data[self.pos].to_int() == 93
         self.pos += 1
         return Arr([])
-    mut items := []
+    mut items := List[Json]()
+    mut sub := Json.Null
+    match like
+        Arr(earlier) =>
+            if earlier.len() > 0
+                sub = earlier[0]
+        Null | Bool | Num | Str | Obj => sub = Json.Null
     while true
-        items.push(self.value()?)
+        items.push(self.value(sub)?)
+        sub = items[items.len() - 1]
         if self.container_end(93)?
             return Arr(items)
 
@@ -298,6 +324,23 @@ fn JsonParser.string(mut self) !str
             return self.data[start + 1..i].to_str() else ""
         break
     self.string_slow(start, i)
+
+## Whether the string at `pos` is `want` written with no escape, advancing past it. A
+## document's objects mostly repeat the same keys, so such a key is `want` itself, with
+## no new string built or kept (strings are immutable, so sharing shows only in memory).
+fn JsonParser.next_is(mut self, want str) bool
+    w := want.to_bytes()
+    len := w.len()
+    d := self.data
+    first := self.pos + 1
+    if len == 0 or first + len >= d.len() or d[first + len].to_int() != 34
+        return false
+    for k in 0..len
+        c := d[first + k].to_int()
+        if c != w[k].to_int() or c < 32 or c == 34 or c == 92
+            return false
+    self.pos = first + len + 1
+    true
 
 ## The rest of `string` from the first byte `from` that is not plain text: escapes,
 ## control characters and the end of the text.
@@ -562,6 +605,19 @@ fn json_quote_into(s str, mut out List[u8])
     n := b.len()
     out.push_u8(34)
     mut i := 0
+    ## A short string goes a byte at a time, which costs less than a call to copy it.
+    if n <= 16
+        while i < n
+            c := b[i].to_int()
+            if c < 32 or c == 34 or c == 92
+                break
+            out.push_u8(c)
+            i += 1
+        if i == n
+            out.push_u8(34)
+            return
+        json_escape_into(b, i, mut out)
+        return
     while i < n
         c := b[i].to_int()
         if c >= 32 and c != 34 and c != 92
@@ -574,6 +630,12 @@ fn json_quote_into(s str, mut out List[u8])
         return
     for k in 0..i
         out.push_u8(b[k].to_int())
+    json_escape_into(b, i, mut out)
+
+## The rest of `json_quote_into` from the first byte that needs an escape, `from`.
+fn json_escape_into(b bytes, from int, mut out List[u8])
+    n := b.len()
+    mut i := from
     while i < n
         c := b[i].to_int()
         i += 1

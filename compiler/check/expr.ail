@@ -515,6 +515,13 @@ fn Checker.bare_variant(mut self, n str, at ast.Pos, expect Ty?) VariantRef?
         owners = ["{prog.enums[f.enum_index].name}.{n}" for f in found]
     else
         owners = self.variant_owners(n)
+    # Inside the enum's own module it is named without the module (#3008).
+    own := module_at(prog, at)
+    if own != ""
+        for k in 0..owners.len()
+            if rest := owners[k].strip_prefix("{own}.")
+                if rest.split(".").len() == 2
+                    owners[k] = rest
     if owners.len() > 0
         text := if found.len() > 1 then "`{n}` is a variant of more than one possible enum here" else "the type isn't known here, so the variant `{n}` needs its enum name"
         err_help("type.enum.3", at, text, "write {list_names(owners).replace(" and ", " or ")}")

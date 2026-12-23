@@ -1,0 +1,44 @@
+# std.net.73: one task receives on a `Udp` while other tasks send their replies on it.
+use std.net
+
+fn answer(u net.Udp, jobs Channel[net.Datagram]) int
+    mut failed := 0
+    while d := jobs.recv()
+        u.send_to(d.from, d.data) else
+            failed += 1
+    failed
+
+fn serve(u net.Udp, jobs Channel[net.Datagram], n int) int ! net.NetError
+    mut got := 0
+    while got < n
+        d := u.recv(5000)? else break
+        jobs.send(d)
+        got += 1
+    jobs.close()
+    got
+
+fn main() !
+    u := net.udp("127.0.0.1:0")?
+    jobs := Channel[net.Datagram](64)
+    a := spawn answer(u, jobs)
+    b := spawn answer(u, jobs)
+    n := 2000
+    server := spawn serve(u, jobs, n)
+    c := net.udp("127.0.0.1:0")?
+    addr := u.addr()
+    mut replies := 0
+    mut sum := 0
+    mut sent := 0
+    while replies < n
+        # A few in flight at a time, so no socket buffer overflows.
+        while sent < n and sent - replies < 16
+            c.send_to(addr, "{sent}".to_bytes())?
+            sent += 1
+        r := c.recv(5000)? else break
+        sum += r.data.text().to_int() else 0
+        replies += 1
+    print("replies: {replies}, sum: {sum}")
+    print("received: {server.wait()?}")
+    failed_a := a.wait()?
+    failed_b := b.wait()?
+    print("failed sends: {failed_a + failed_b}")

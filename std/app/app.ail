@@ -935,6 +935,10 @@ pub trait App
     ## event with the canvas and the point it fell on (std.app.51).
     fn drops(self) bool
         false
+    ## Whether `update` needs every `move` the host sends, as an app that draws along the
+    ## pointer's path does; otherwise a run of waiting ones arrives as one (std.app.54).
+    fn every_move(self) bool
+        false
     ## The milliseconds between `tick` events while the app animates, 0 for none;
     ## read after each `update`, so a change starts, retimes or stops them (std.app.52).
     fn tick_ms(self) int
@@ -1084,17 +1088,41 @@ pub fn event_from_json(j Json) Event
         menu_bar: j.flag("menu_bar", false),
     )
 
+## What a `view` line is written from.
+struct Screen
+    title str
+    focus str
+    hover bool
+    edge bool
+    drops bool
+    size WindowSize?
+    tree Node
+
+fn screen[T App](a T) Screen
+    Screen(
+        title: a.title(),
+        focus: a.focus(),
+        hover: a.hover(),
+        edge: a.edge(),
+        drops: a.drops(),
+        size: a.size(),
+        tree: a.view(),
+    )
+
 ## The message that shows `a` (std.app.7): its title, focus and view tree.
 pub fn frame[T App](a T) str
-    title := a.title().to_json().to_text()
-    focus := a.focus().to_json().to_text()
-    hov := if a.hover() then ",\"hover\":true" else ""
-    edge := if a.edge() then ",\"edge\":true" else ""
-    drops := if a.drops() then ",\"drops\":true" else ""
+    frame_of(screen(a))
+
+fn frame_of(s Screen) str
+    title := s.title.to_json().to_text()
+    focus := s.focus.to_json().to_text()
+    hov := if s.hover then ",\"hover\":true" else ""
+    edge := if s.edge then ",\"edge\":true" else ""
+    drops := if s.drops then ",\"drops\":true" else ""
     mut size := ""
-    if z := a.size()
+    if z := s.size
         size = ",\"size\":\{\"w\":{z.w},\"h\":{z.h}}"
-    "\{\"v\":1,\"t\":\"view\",\"title\":{title},\"focus\":{focus}{hov}{edge}{drops}{size},\"tree\":{a.view().to_json().to_text()}}"
+    "\{\"v\":1,\"t\":\"view\",\"title\":{title},\"focus\":{focus}{hov}{edge}{drops}{size},\"tree\":{s.tree.to_json().to_text()}}"
 
 ## The line that puts `text` on the system clipboard (std.app.26), for
 ## `lines()`: a host that cannot write the clipboard ignores it.
@@ -1188,7 +1216,8 @@ pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
     mut bar := a.menu_bar()
     if not bar.is_empty()
         c.stdin.send("{menus_line(bar)}\n")
-    mut sent := frame(a)
+    mut seen := screen(a)
+    mut sent := frame_of(seen)
     mut shown := a.popup()
     mut chosen := a.pick()
     c.stdin.send("{sent}\n")
@@ -1200,7 +1229,9 @@ pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
     g := TaskGroup()
     g.add(spawn pump(c.out, inbox))
     mut ev := event_from_json(j)
-    mut queued := List[Event]()
+    # Events received but not handled yet, oldest first.
+    mut pending := List[Event]()
+    mut drawn_ns := time.mono_ns()
     while true
         # std.app.8: a line that isn't an event is skipped.
         if ev.kind == EventKind.Exited
@@ -1212,7 +1243,7 @@ pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
         # std.app.13: ask the host for the widths the app wants, a few rounds
         # at most; events that arrive meanwhile are handled afterwards.
         mut rounds := 0
-        while rounds < 4
+        while rounds < 4 and not has_exited(pending)
             want := a.measures()
             if want.len() == 0
                 break
@@ -1228,7 +1259,7 @@ pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
                     if got.fonts != ""
                         used = got.fonts.split(",")
                     break
-                queued.push(got)
+                pending.push(got)
             if widths.len() != want.len()
                 break
             a.measured(want, widths)
@@ -1256,15 +1287,25 @@ pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
             if k := want_pick
                 c.stdin.send("{pick_line(k)}\n")
             chosen = want_pick
-        now := frame(a)
-        if now != sent
-            c.stdin.send("{now}\n")
-            sent = now
-        if queued.len() > 0
-            ev = queued[0]
-            queued = queued[1..]
-        else
-            ev = clock.next(inbox, a.tick_ms())
+        # std.app.54: with more events waiting, the view is built once they are
+        # handled, or after 16 ms.
+        if pending.is_empty()
+            if got := inbox.ch.try_recv()
+                pending.push(got)
+        if pending.is_empty()
+            or pending[0].kind == EventKind.Close
+            or time.mono_ns() - drawn_ns >= 16000000
+            cur := screen(a)
+            # Equal views are not written out as JSON at all.
+            if cur != seen
+                now := frame_of(cur)
+                if now != sent
+                    c.stdin.send("{now}\n")
+                    sent = now
+                seen = cur
+            drawn_ns = time.mono_ns()
+        ev = clock.next(inbox, a.tick_ms(), mut pending)
+        join_motion(mut ev, mut pending, inbox, a.every_move())
     c.stdin.close()
     for line in c.err
         io.eprint(line)
@@ -1283,10 +1324,12 @@ struct Ticker
 ## The next event for `update` when the app asks for a tick each `ms`: one from `inbox`, or
 ## a tick that is due. A tick never comes before an event that waited through the last one,
 ## so an app slower than its interval still hears its window.
-fn Ticker.next(mut self, inbox Inbox, ms int) Event
+fn Ticker.next(mut self, inbox Inbox, ms int, mut pending List[Event]) Event
     if ms <= 0
         self.every = 0
         self.just = false
+        if not pending.is_empty()
+            return take_first(mut pending)
         return inbox.ch.recv() else event(EventKind.Exited)
     step := ms * 1000000
     mut now := time.mono_ns()
@@ -1300,6 +1343,8 @@ fn Ticker.next(mut self, inbox Inbox, ms int) Event
         self.just = false
         # Rounded up, so the wait never ends just before the tick is due.
         left := if now < self.due_ns then (self.due_ns - now + 999999) / 1000000 else 0
+        if not pending.is_empty()
+            return take_first(mut pending)
         if ev := inbox.ch.recv_for(left)
             return ev
         now = time.mono_ns()
@@ -1312,6 +1357,41 @@ fn Ticker.next(mut self, inbox Inbox, ms int) Event
         self.due_ns = now + step
     self.just = true
     e
+
+fn take_first(mut pending List[Event]) Event
+    first := pending[0]
+    pending = pending[1..]
+    first
+
+## Joins a run of waiting `move` or `scroll` events into `ev` (std.app.54): the
+## latest one stands for the run, and scroll distances add up.
+fn join_motion(mut ev Event, mut pending List[Event], inbox Inbox, every_move bool)
+    mut joined := 0
+    while (ev.kind == EventKind.Scroll or ev.kind == EventKind.Move and not every_move)
+        and joined < 1000
+        if pending.is_empty()
+            got := inbox.ch.try_recv() else break
+            pending.push(got)
+        next := pending[0]
+        if not same_motion(ev, next)
+            break
+        mut latest := take_first(mut pending)
+        if latest.kind == EventKind.Scroll
+            latest.dx += ev.dx
+            latest.dy += ev.dy
+        ev = latest
+        joined += 1
+
+fn same_motion(a Event, b Event) bool
+    keys := a.ctrl == b.ctrl and a.alt == b.alt and a.shift == b.shift and a.meta == b.meta
+    a.kind == b.kind and a.id == b.id and a.text == b.text and keys
+
+## Whether the host's end is among `events`; nothing more comes after it.
+fn has_exited(events List[Event]) bool
+    for e in events
+        if e.kind == EventKind.Exited
+            return true
+    false
 
 ## Reads the host's lines into `inbox` as events until it exits, then posts
 ## `exited` (std.app.14).
