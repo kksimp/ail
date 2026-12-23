@@ -1348,9 +1348,11 @@ fn Gen.arith(mut self, i mir.Inst)
             return
     if i.op == "sub" and i.site < 0 and is_reg(self.loc[x])
         if k := ky
-            self.a.lea(d, at(self.loc[x], 0 - k))
-            self.put_gpr(i.dst, d)
-            return
+            # The displacement is `-k`, which is past 32 bits for the smallest 32-bit `k`.
+            if fits32(0 - k)
+                self.a.lea(d, at(self.loc[x], 0 - k))
+                self.put_gpr(i.dst, d)
+                return
     # Into the result's register when that leaves `x` and `y` intact.
     mut r := if d != S1 and d != self.loc[x] and d != self.loc[y] then d else S1
     # An unchecked `n * k` writes its result over `n`: `imul d, n, k` allows it.
@@ -2100,12 +2102,14 @@ fn Gen.prim(mut self, i mir.Inst)
 ## holds one byte per element, other lists 8 (native-abi.md §2).
 fn Gen.list_index(mut self, i mir.Inst, size int) Mem
     l := self.gpr(i.arg(0), S0)
+    # A constant index whose byte offset fits the displacement (a list past 2 GB has others).
     if k := self.imm32(i.arg(1))
-        if i.site >= 0
-            self.a.alu_mi("cmp", at(l, 0), k)
-            self.a.jcc(CC_BE, self.stub(3, i.arg(1), i.arg(0), i.site, ""))
-        self.a.mov_rm(S0, at(l, 16))
-        return at(S0, size * k)
+        if fits32(size * k)
+            if i.site >= 0
+                self.a.alu_mi("cmp", at(l, 0), k)
+                self.a.jcc(CC_BE, self.stub(3, i.arg(1), i.arg(0), i.site, ""))
+            self.a.mov_rm(S0, at(l, 16))
+            return at(S0, size * k)
     x := self.gpr(i.arg(1), RAX)
     if i.site >= 0
         self.a.alu_rm("cmp", x, at(l, 0))
@@ -2169,7 +2173,8 @@ fn Gen.list_set(mut self, i mir.Inst)
 fn Gen.indexed_mem(mut self, i mir.Inst) Mem
     b := self.gpr(i.arg(0), S0)
     if k := self.imm32(i.arg(1))
-        return at(b, i.imm * (k + i.elem_off()))
+        if fits32(i.imm * (k + i.elem_off()))
+            return at(b, i.imm * (k + i.elem_off()))
     at_index(b, self.gpr(i.arg(1), S1), i.imm, i.imm * i.elem_off())
 
 fn Gen.indexed_load(mut self, i mir.Inst)
