@@ -164,7 +164,7 @@ All verified on Linux x86-64 and macOS ARM64.
 - On-demand TLS (ADR 1512, std.net.115-116): `l.on_demand(wait_ms)` makes a handshake for an unknown name wait while the program, told by `l.unknown_name(ms)`, adds a pair with `set_certs`. Checked against `openssl s_client`.
 - `env.set(name, value)` and `env.unset(name)` (ADR 1544, std.env.7-8): the program changes its own environment (a copy-on-write vector in the runtime, no `setenv`), so a server's configuration file drives `std.log` and child processes; tested natively on Linux.
 - `env.executable()` (ADR 1643, std.env.9): the full path of the running program (/proc/self/exe, `proc_pidpath`, `GetModuleFileNameW`), so a program can start itself; tested natively on Linux.
-- `io.flush()` and the write-out before a wait (ADR 1695, std.io.10-11): tested natively on Linux x86-64.
+- `io.flush()` and the write-out before a wait (ADR 1698, std.io.10-11): tested natively on Linux x86-64.
 - `io.redirect_stderr(path, append)` (ADR 1502, std.io.9): standard error reopened on a log file (`dup2` onto descriptor 2, `SetStdHandle` on Windows), for a server's `error_log`; tested natively on Linux.
 - `Conn.local()` (ADR 1506, std.net.108): the local address of a connection (`getsockname`), for a server bound to every address; tested natively on Linux.
 - Unix-domain sockets (ADR 1508, std.net.109-110): `net.connect_unix`, `connect_unix_within`, `listen_unix` give the TCP `Conn` and `Listener`; a stale socket file is replaced. Tested natively on Linux; macOS and Windows (AF_UNIX, Windows 10+) at the gate.

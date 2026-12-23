@@ -1,4 +1,4 @@
-# 1695. `io.flush()`, and standard output written out before a wait
+# 1698. `io.flush()`, and standard output written out before a wait
 
 - **Status:** Accepted
 - **Date:** 2026-12-22
