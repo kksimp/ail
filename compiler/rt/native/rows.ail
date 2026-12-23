@@ -350,7 +350,7 @@ fn rows_u4i8(
     # the rows left over (fewer than four) take the path below.
     if k == 1
         and rows >= 4
-        and (g & 31) == 0
+        and ((g & 31) == 0 or g == 16)
         and rows4_ok()
         and (raw3 or (one and load64(str_addr(xt)) == 2 * rb))
         quads := rows / 4
@@ -577,7 +577,7 @@ fn rows4_run(
 
 ## The fused kernels (assembled on x86-64, compiler/x64/kernels_rows4.ail; these bodies are their definitions). The words
 ## of `blk`: 0 the weights of the first row, 8 the activations (the one token layout; with `blk[72]` 0 three planes of
-## `blk[96]` bytes one after the other), 16 the groups of four rows, 24 the groups of a row, 32 `g` (a multiple of 32),
+## `blk[96]` bytes one after the other), 16 the groups of four rows, 24 the groups of a row, 32 `g` (a multiple of 32, or 16),
 ## 40 `rb`, 48 the scales of the first row (2 bytes a group), 56 the bytes from the scales to the biases, 64 `sx`, 72 `cx`
 ## (0: three planes), 80 `xs`, 88 the doubles out, 96 `2 * rb`, 104 `2 * gpr`. Rows are stored in order, one double each.
 fn vec_rows4_h1(blk int)
@@ -1078,15 +1078,16 @@ fn pack_def(blk int, planes int) int
 ## `planes` and `k * 2^17 + g`. Then, for each 32 bytes of a row's weights (chunk `c`, in group `h = c / (g / 32)`) and each
 ## of 16 steps `s` (the 4 bytes `4 * (s % 8)` of the chunk, its low nibbles for `s < 8`, its high ones after), `8 * y` lanes
 ## of 4 bytes: lane `l` holds the 4 columns those 4 weight bytes multiply in the plane `lanes_src(l)`, or zeros. `y` is
-## `ceil(t * planes / 8)`.
+## `ceil(t * planes / 8)`. With `g` 16 a chunk is a group: 16 bytes of weights and 8 steps, the low nibbles for `s < 4`.
 LANES_MARK := 7738144525137944940
 
 ## Why `acts.block_i8_lanes(k, g, planes)` does not run: 0 for none, else a code of `rows_trap`.
 fn lanes_pack_check(acts str, k int, g int, planes int) int
-    if g < 32
-        or (g & 31) != 0
+    if g < 16
+        or (g != 16 and (g & 31) != 0)
         or g > 65536
-        or k < 2 * g
+        # Below 64 columns the lanes would have a length that `lanes_ok` takes for `block_i8`'s.
+        or k < (2 * g).max(64)
         or k % (2 * g) != 0
         or (planes != 1 and planes != 3)
         return 9
@@ -1128,19 +1129,22 @@ fn lanes_pack(acts str, k int, g int, planes int) str
     store64(dst + 16, planes)
     store64(dst + 24, k * 131072 + g)
     src := str_addr(acts) + 16
-    cpg := g / 32
+    # The bytes of a chunk, its steps for the low nibbles and the chunks of a group.
+    cb := g.min(32)
+    hs := cb / 4
+    cpg := g / cb
     mut l := 0
     while l < 8 * y
         a := lanes_src(l, t, planes)
         b := lanes_src(l + 1, t, planes)
-        for c in 0..rb / 32
-            base := 2 * g * (c / cpg) + 32 * (c % cpg)
+        for c in 0..rb / cb
+            base := 2 * g * (c / cpg) + cb * (c % cpg)
             for half in 0..2
                 col := base + half * g
-                for d2 in 0..4
+                for d2 in 0..hs / 2
                     va := if a >= 0 then load64(src + a * k + col + 8 * d2) else 0
                     vb := if b >= 0 then load64(src + b * k + col + 8 * d2) else 0
-                    o := dst + 32 + (c * 16 + half * 8 + 2 * d2) * sb + 4 * l
+                    o := dst + 32 + ((2 * c + half) * hs + 2 * d2) * sb + 4 * l
                     store64(o, va.bit_and(4294967295).bit_or(vb.shl(32)))
                     store64(o + sb, va.shr(32).bit_and(4294967295).bit_or(vb.bit_and(-4294967296)))
         l += 2
@@ -1304,7 +1308,9 @@ fn rows4k_def(blk int, mode int, nrows int)
     t := load64(blk + 96)
     nb := load64(blk + 112)
     sb := load64(blk + 128)
-    cpg := g / 32
+    cb := g.min(32)
+    hs := cb / 4
+    cpg := g / cb
     for r in 0..nrows
         for j in 0..t
             mut acc := 0.0
@@ -1315,12 +1321,12 @@ fn rows4k_def(blk int, mode int, nrows int)
                     mut s := 0
                     for cc in 0..cpg
                         c := h * cpg + cc
-                        wp := w + r * rb + 32 * c
-                        for st in 0..16
-                            xa := x + (c * 16 + st) * sb + 4 * l
+                        wp := w + r * rb + cb * c
+                        for st in 0..2 * hs
+                            xa := x + (c * 2 * hs + st) * sb + 4 * l
                             for e in 0..4
-                                b := load8(wp + 4 * (st % 8) + e)
-                                nib := if st < 8 then b & 15 else b >> 4
+                                b := load8(wp + 4 * (st % hs) + e)
+                                nib := if st < hs then b & 15 else b >> 4
                                 xv := load8(xa + e)
                                 s += nib * (if xv < 128 then xv else xv - 256)
                     v = v.wrapping_add(s.shl(8 * p))
