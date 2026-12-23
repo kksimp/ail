@@ -2158,7 +2158,8 @@ carry, `std.net.6`), `Tls` (the TLS handshake or connection failed,
 `std.net.5`), `NotFound` (the host has no address), `Refused`, `TimedOut`,
 `Closed` (the connection or server was closed, or the waiting task was
 cancelled, `std.net.9`), `Bind` (the address is in use or not permitted,
-`std.net.9`), `Protocol` (a malformed response, or too many redirects) or
+`std.net.9`), `Protocol` (a malformed response, a response line over 64 KiB, or
+too many redirects) or
 `Other`. *(ADR 0283, ADR 0369, ADR 0418, ADR 0419, ADR 1068)*
 
 **std.net.5** — An `https` URL (default port 443) is fetched over TLS 1.3.
@@ -2230,7 +2231,9 @@ not the network's. *(ADR 0420)*
 is kind `bind`. `srv.addr() str` is the address it listens on, with the real
 port. `srv.accept() Exchange ! NetError` waits for the next complete
 request, from whichever connection finishes sending first, so a slow client
-doesn't hold up others, and any number of tasks may call it on one server (a
+doesn't hold up others (running out of file descriptors or buffers, or a
+client gone before it was taken, does not fail it: it waits for connections
+to end), and any number of tasks may call it on one server (a
 pool of workers). `srv.close()` stops listening: every waiting `accept`
 fails with kind `closed`, connections still sending a request are dropped,
 and an `Exchange` accepted earlier can still be answered (a graceful stop).
@@ -2243,9 +2246,11 @@ loop over `accept`, usually in tasks. *(ADR 0419)*
 requests and answers the rest itself, with a plain-text body, without
 showing them to the program: `400` for a malformed request line or header
 (including whitespace before a colon, a folded line, a missing `Host` in
-HTTP/1.1, a non-numeric or repeated `Content-Length`, both `Content-Length`
-and `Transfer-Encoding`, or a bad chunk), `413` for a body over 16 MiB,
-`431` for a head over 64 KiB, `408` when a connection takes more than 10
+HTTP/1.1, a second `Host`, a non-numeric or repeated `Content-Length`, both `Content-Length`
+and `Transfer-Encoding`, `Transfer-Encoding` in HTTP/1.0, or a bad chunk: a chunk-size line over
+4 KiB, space before the size, or a bare CR, LF or other control character but tab in a
+chunk-size line or a trailer), `413` for a body over 16 MiB or over 16 MiB of chunk framing,
+`431` for a head or a chunked body's trailers over 64 KiB, `408` when a connection takes more than 10
 seconds to send a whole request, `501` for a transfer coding other than
 `chunked`, and `505` for another HTTP version. `Expect: 100-continue` is
 answered with `100 Continue`. `Request.path` is the target before `?`, as
@@ -2398,8 +2403,9 @@ connections and never share a live one. *(ADR 0637)*
 **std.net.20** — `use std.net.jar` gives a cookie jar, `jar.new() Jar`
 (RFC 6265 basics). `j.set_cookie(url, line) bool` stores one `Set-Cookie`
 line received from `url`: the `Domain` must be the host or a parent of it
-(else the line is dropped and the result is `false`; there is no public
-suffix list), no `Domain` makes the cookie host-only, `Path` defaults to the
+and not a public suffix (`std.net.94`) other than the host itself, which
+makes the cookie host-only (else the line is dropped and the result is
+`false`), no `Domain` makes the cookie host-only, `Path` defaults to the
 request path's directory, `Max-Age` wins over `Expires`, a cookie whose time
 has passed (or `Max-Age` 0 or less) removes any cookie of the same name,
 domain and path, and a cookie of the same name, domain and path replaces the
@@ -2416,8 +2422,8 @@ name, and `j.set_from_script(url, line)` is `set_cookie` refusing `HttpOnly`.
 `net.request` with the jar's cookies in the `Cookie` header (added to one the
 program set) and every response's cookies stored, following the redirects of
 `GET` and `HEAD` itself, up to `opts.max_redirects`, so each hop carries and
-stores its own cookies; a redirect leaving the origin takes the program's own
-`Cookie` header along only if the jar has none for it. `j.get(url)` is
+stores its own cookies; a redirect leaving the origin takes neither the
+program's own `Cookie` header nor its `Authorization` header along. `j.get(url)` is
 `j.request("GET", url, net.options())`. *(ADR 0638)*
 
 **std.net.22** — Server keep-alive. After answering a request that is
@@ -2472,7 +2478,7 @@ and decodes nothing. *(ADR 0717)*
 
 **std.net.28** — HTTP shape failures: more than `max_redirects` redirects fails with kind `protocol`, and a body that does not decode under its `Content-Encoding` fails with kind `protocol` (std.net.26). *(ADR 0717)*
 
-**std.net.29** — Request input failures: a URL that is not `http://` or `https://HOST[:PORT][/PATH]` fails with kind `bad_url`; a method that is not an HTTP token, or a header name or value that `std.net.6` forbids, fails with kind `bad_request`. Both fail before any connection is opened. *(ADR 0784)*
+**std.net.29** — Request input failures: a URL that is not `http://` or `https://HOST[:PORT][/PATH]`, or that has a control character (or a space in its host; a space after it is sent as `%20`), fails with kind `bad_url`; a content type with a line break, a method that is not an HTTP token, or a header name or value that `std.net.6` forbids, fails with kind `bad_request`. Both fail before any connection is opened. *(ADR 0784)*
 
 ```ail rules=std.net.29
 use std.net
@@ -2594,9 +2600,9 @@ fn main() !
     ex.respond(net.Response(status: 200, headers: {}, body: "ok"))?
 ```
 
-**std.net.33** — `use std.net.websocket` gives a WebSocket client and server (RFC 6455) over `net.Conn`, used as `websocket`. `connect(url str) WebSocket ! WsError` opens `ws://HOST[:PORT][/PATH][?QUERY]` (port 80) or `wss://...` (port 443, TLS 1.3 as `std.net.13`). It sends a random `Sec-WebSocket-Key` and succeeds only when the answer is `101` with `Upgrade: websocket`, `Connection: Upgrade` and the right `Sec-WebSocket-Accept` (the SHA-1 of the key and the RFC's GUID, base64); anything else fails with kind `Handshake`, a URL of another form or a port outside 1 to 65535 with `BadUrl`. `ws.path` is the request target and `ws.headers` the response's headers, names in lower case. Every function has the effects `net` and `io`; `listen` and `Server.accept` also `net.serve` (`std.net.14`). *(ADR 1222)*
+**std.net.33** — `use std.net.websocket` gives a WebSocket client and server (RFC 6455) over `net.Conn`, used as `websocket`. `connect(url str) WebSocket ! WsError` opens `ws://HOST[:PORT][/PATH][?QUERY]` (port 80) or `wss://...` (port 443, TLS 1.3 as `std.net.13`). It sends a random `Sec-WebSocket-Key` and succeeds only when the answer is `101` with `Upgrade: websocket`, `Connection: Upgrade` and the right `Sec-WebSocket-Accept` (the SHA-1 of the key and the RFC's GUID, base64); anything else fails with kind `Handshake`, a URL of another form, one with a space or control character, or a port outside 1 to 65535 with `BadUrl`. `ws.path` is the request target and `ws.headers` the response's headers, names in lower case. Every function has the effects `net` and `io`; `listen` and `Server.accept` also `net.serve` (`std.net.14`). *(ADR 1222)*
 
-**std.net.34** — `listen(addr str) Server ! WsError` listens as `net.listen` does (`std.net.12`); `s.addr() str` and `s.close()` match `Listener`. `s.accept() WebSocket ! WsError` waits for a client and answers its handshake: `GET`, HTTP/1.1, `Upgrade: websocket`, a `Connection` that has `upgrade`, `Sec-WebSocket-Version: 13` and a key that is 16 bytes in base64. A request that is not one is answered `400` (`426` for another version) and the call fails with kind `Handshake`; the server is still listening, so call `accept` again. A server is plain `ws`: it does not run over `net.listen_tls` (`std.net.46`). On the accepted socket `ws.path` is the request target and `ws.headers` the request's headers, e.g. `origin`. *(ADR 1222)*
+**std.net.34** — `listen(addr str) Server ! WsError` listens as `net.listen` does (`std.net.12`); `s.addr() str` and `s.close()` match `Listener`. `s.accept() WebSocket ! WsError` waits for a client and answers its handshake: `GET`, HTTP/1.1, `Upgrade: websocket`, a `Connection` that has `upgrade`, `Sec-WebSocket-Version: 13` and a key that is 16 bytes in base64. A request that is not one is answered `400` (`426` for another version) and the call fails with kind `Handshake`; the server is still listening, so call `accept` again. A client has 10 seconds to send its whole request, then `accept` fails with kind `TimedOut`. A server is plain `ws`: it does not run over `net.listen_tls` (`std.net.46`). On the accepted socket `ws.path` is the request target and `ws.headers` the request's headers, e.g. `origin`. *(ADR 1222)*
 
 **std.net.35** — `ws.send_text(text str) ! WsError` and `ws.send_binary(data bytes) ! WsError` send one message in one frame. A client masks every frame with a fresh random 4-byte key; a server never masks. After a close, or once the connection failed, they fail with kind `Closed`. *(ADR 1222)*
 

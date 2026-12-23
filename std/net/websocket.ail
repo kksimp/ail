@@ -21,6 +21,7 @@ use std.net
 use std.crypto
 use std.hash
 use std.compress
+use std.time
 
 ## Why a call failed.
 pub enum WsKind
@@ -121,14 +122,27 @@ struct Head
     text str
     rest bytes
 
-## Reads until a blank line; returns the head as text and keeps the rest.
-fn read_head(conn net.Conn, start bytes) Head ! WsError
+## How long a client has to send its whole handshake to `Server.accept`.
+ACCEPT_MS := 10000
+
+## Reads until a blank line; returns the head as text and keeps the rest. With `limit_ms`
+## over 0 the whole head has that long, however the bytes come, and the connection is left
+## with the default timeout.
+fn read_head(conn net.Conn, start bytes, limit_ms int = 0) Head ! WsError
     mut buf := start
+    began := time.mono_ns()
     while true
         if at := find_end(buf)
+            if limit_ms > 0
+                conn.set_timeout(30000)
             return Head(text: buf[0..at].text(), rest: buf[at + 4..buf.len()])
         if buf.len() > HEAD_MAX
             return fail(WsKind.Handshake, "handshake headers too long")
+        if limit_ms > 0
+            left := limit_ms - time.since_ms(began)
+            if left <= 0
+                return fail(WsKind.TimedOut, "the handshake took too long")
+            conn.set_timeout(left)
         chunk := conn.read_bytes(4096) else err
             return from_net(err)
         if chunk.len() == 0
@@ -165,6 +179,10 @@ struct Target
     path str
 
 fn parse_url(url str) Target ! WsError
+    # std.net.33: the path and host go into the handshake as they are.
+    for c in url.chars()
+        if c.code() <= 32 or c.code() == 127
+            return fail(WsKind.BadUrl, "a space or control character in the URL")
     tls := url.starts_with("wss://")
     if not tls and not url.starts_with("ws://")
         return fail(WsKind.BadUrl, "not a ws:// or wss:// URL: {url}")
@@ -290,7 +308,7 @@ fn refuse(conn net.Conn, status str, why str)
 pub fn Server.accept(self) WebSocket ! WsError
     conn := self.l.accept() else err
         return from_net(err)
-    hd := read_head(conn, b"") else err
+    hd := read_head(conn, b"", limit_ms: ACCEPT_MS) else err
         conn.close()
         return err
     lines := hd.text.split("\r\n")
@@ -595,7 +613,9 @@ fn WebSocket.unpack(mut self, data bytes) bytes ! WsError
 pub fn WebSocket.recv(mut self) Message ! WsError
     if not self.open
         return fail(WsKind.Closed, "websocket is closed")
-    mut acc := b""
+    # A list, which grows in place: joining `bytes` would copy the whole message for each
+    # fragment, and a peer chooses how many there are.
+    mut acc := List[u8]()
     mut kind := Kind.Text
     mut partial := false
     mut packed := false
@@ -650,15 +670,16 @@ pub fn WebSocket.recv(mut self) Message ! WsError
             kind = if f.op == 1 then Kind.Text else Kind.Binary
             partial = true
             packed = f.rsv1
-        acc = acc + f.data
+        acc.push_bytes(f.data)
         if acc.len() > self.max_size
             return self.violation(1009, WsKind.TooBig, "message is over the limit")
         if f.fin
+            mut data := bytes.from_list(acc)
             if packed
-                acc = self.unpack(acc)?
-            if kind == Kind.Text and acc.to_str() == none
+                data = self.unpack(data)?
+            if kind == Kind.Text and data.to_str() == none
                 return self.violation(1007, WsKind.BadText, "text message is not valid UTF-8")
-            return Message(kind: kind, data: acc, code: 0, reason: "")
+            return Message(kind: kind, data: data, code: 0, reason: "")
     fail(WsKind.Protocol, "unreachable")
 
 ## std.net.39: starts the closing handshake with `code` (1000 is normal;
