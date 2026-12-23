@@ -316,6 +316,12 @@ fn rq80_call(kind int, blk int)
 fn rq80_ok(tw int) bool
     tw >= 4 and (dp_ok() or rq80_a2()) and rows4_on() and rq4k_on()
 
+## The `n` doubles at `src` (a multiple of 4, over 0) as singles at `dst`, rounded to nearest: the definition of the kernels in
+## compiler/x64/kernels_f32n.ail and compiler/a64/kernels_f32n.ail.
+fn vec_f32n(dst int, src int, n int)
+    for i in 0..n
+        storef32(dst + 4 * i, loadf(src + 8 * i))
+
 ## The bytes of `rows_q8f`'s scratch (with the 512-bit kernels' at its end, rows_q8fz.ail).
 fn rq80_need(nb int, tw int) int
     96 + 24 * tw * nb + rq80_nsb(tw) * nb + 8 * tw * RQ80_ROWS + RQ8KZ_SCR
@@ -365,9 +371,8 @@ fn rows_q8f(
         fo := oo + 8 * tw * RQ80_ROWS
         sp := load64(blk + 32)
         cp := load64(blk + 40)
-        for i in 0..nb * tw
-            storef32(blk + fo + 4 * i, loadf(sp + 8 * i))
-            storef32(blk + fo + 4 * (nb * tw + i), loadf(cp + 8 * i))
+        vec_f32n(blk + fo, sp, nb * tw)
+        vec_f32n(blk + fo + 4 * nb * tw, cp, nb * tw)
         store64(blk + 32, blk + fo)
         store64(blk + 40, blk + fo + 4 * nb * tw)
     # Sixteen lanes in singles with AVX-512: rows in eights in 512-bit registers (rows_q8fz.ail).

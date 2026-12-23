@@ -67,6 +67,26 @@ fn corner(
         ) else gfx3d.v3(1.0, 1.0, 1.0),
     )
 
+## The mesh to draw for `item` and the matrix that places it: for one the wind
+## sways, its points already in the world (std.gfx3d.42).
+fn blown(scene gfx3d.Scene, item gfx3d.Instance, mesh gfx3d.Mesh)(gfx3d.Mesh, gfx3d.Mat4)
+    model := item.model()
+    if not scene.blows(item)
+        return (mesh, model)
+    mut out := mesh
+    for i in 0..mesh.vertex_count()
+        p := moved(
+            model,
+            mesh.positions[i * 3],
+            mesh.positions[i * 3 + 1],
+            mesh.positions[i * 3 + 2],
+        )
+        q := scene.swayed(item, p)
+        out.positions[i * 3] = q.x
+        out.positions[i * 3 + 1] = q.y
+        out.positions[i * 3 + 2] = q.z
+    (out, gfx3d.identity())
+
 ## The point where the edge `a b` crosses the near plane `z = 0`.
 fn cut(a Corner, b Corner) Corner
     t := a.z / (a.z - b.z)
@@ -627,8 +647,8 @@ fn shadow_map(
     for item in scene.items
         if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0 or not item.casts
             continue
-        mesh := meshes[item.mesh].posed(item.pose)
-        m := lm.mul(item.model())
+        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
+        m := lm.mul(model)
         mut at := List[gfx3d.Vec3]()
         for i in 0..mesh.vertex_count()
             p := moved(
@@ -811,14 +831,13 @@ pub fn draw(
         if item.mesh < 0 or item.mesh >= meshes.len()
             continue
         unposed, far := boxes[item.mesh]
-        low, high := item.reach(meshes[item.mesh].skinned(), unposed, far)
+        low, high := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: scene.wind)
         if not scene.camera.sees(item.model(), low, high)
             continue
-        mesh := meshes[item.mesh].posed(item.pose)
-        mvp := scene.camera.view_proj.mul(item.model())
+        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
+        mvp := scene.camera.view_proj.mul(model)
         nm := item.normal_matrix()
-        lmm := lm.mul(item.model())
-        model := item.model()
+        lmm := lm.mul(model)
         tex := picture_of(textures, item.texture)
         painter := shader_of(shaders, item.shader)
         normals := picture_of(textures, item.normals)
@@ -955,8 +974,8 @@ pub fn pick(meshes List[gfx3d.Mesh], scene gfx3d.Scene, x float, y float, w int,
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0
             continue
-        mesh := meshes[item.mesh].posed(item.pose)
-        mvp := scene.camera.view_proj.mul(item.model())
+        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
+        mvp := scene.camera.view_proj.mul(model)
         nm := item.normal_matrix()
         for t in 0..mesh.indices.len() / 3
             ca := corner(mvp, nm, mvp, mvp, mesh, mesh.indices[t * 3])

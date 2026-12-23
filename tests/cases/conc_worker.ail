@@ -1,0 +1,21 @@
+# conc.par.32: task.worker is 0 on the main thread and a pool thread's number in a task, the same after a wait.
+
+fn main() ! Trapped
+    task.set_threads(4)
+    seen := [Atomic(0) for _ in 0..65]
+    ok := Atomic(0)
+    g := TaskGroup()
+    for _ in 0..200
+        g.add(spawn count(seen, ok))
+    g.wait_all()?
+    mut total := 0
+    for c in seen
+        total += c.load()
+    print("{task.worker()} {total} {seen[0].load()} {ok.load()}")
+
+fn count(seen List[Atomic[int]], ok Atomic[int])
+    w := task.worker()
+    seen[w].add(1)
+    time.sleep_ms(1)
+    if w == task.worker() and w >= 1 and w <= 64
+        ok.add(1)
