@@ -1,0 +1,142 @@
+## What std.gfx3d spends getting a frame of a large world ready, with no GPU:
+## the steps a renderer runs before it records a draw, each timed alone. The
+## same world as `world.ail`'s in numbers: 576 squares of land over 64 meshes,
+## and thousands of props over 24 meshes and 44 pictures, seen far by a camera
+## that flies a circle. Software Vulkan hides gains under a millisecond in the
+## noise of its own work; this does not.
+##
+##     ./ail run tools/job3d/prep.ail [ITEMS [FRAMES [steps]]]
+##
+## With `steps` the shadow map has three squares (std.gfx3d.43). Prints the
+## middle and the worst of each step over the frames, in milliseconds.
+use std.gfx3d
+use std.env
+use std.time
+
+struct Dice
+    state int
+
+fn Dice.next(mut self) float
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    (self.state / 256 % 65536).to_float() / 65536.0
+
+fn height(x float, z float) float
+    2.5 * (x * 0.031).sin() * (z * 0.027).cos() + 0.8 * (x * 0.11 + z * 0.07).sin()
+
+fn middle(values List[float], share float) float
+    mut sorted := values
+    sorted.sort()
+    sorted[((sorted.len() - 1).to_float() * share).round().to_int()]
+
+fn ms(from int) float
+    (time.mono_ns() - from).to_float() / 1000000.0
+
+fn main()
+    args := env.args()
+    count := if args.len() > 0 then args[0].to_int() else 20000 else 20000
+    frames := if args.len() > 1 then args[1].to_int() else 120 else 120
+    mut dice := Dice(state: 20261223)
+    chunks := 24
+    across := 32.0
+    side := chunks.to_float() * across
+    mut meshes := List[gfx3d.Mesh]()
+    mut boxes := List[(gfx3d.Vec3, gfx3d.Vec3)]()
+    for _ in 0..64
+        meshes.push(gfx3d.box(across, 5.0, across))
+    for k in 0..24
+        meshes.push(gfx3d.box(
+            1.0 + (k % 5).to_float() * 0.4,
+            1.0 + (k % 7).to_float(),
+            1.0 + (k % 3).to_float() * 0.5,
+        ))
+    for mesh in meshes
+        boxes.push(mesh.bounds())
+    bent := [false for _ in meshes]
+    mut items := List[gfx3d.Instance]()
+    for j in 0..chunks
+        for i in 0..chunks
+            items.push(gfx3d.Instance(
+                mesh: (j % 8) * 8 + i % 8,
+                at: gfx3d.v3(i.to_float() * across, 0.0, j.to_float() * across),
+                color: 0xffffff,
+                texture: (i + j) % 4,
+                casts: false,
+            ))
+    for n in 0..count
+        x := dice.next() * side
+        z := dice.next() * side
+        kind := (dice.next() * 24.0).to_int().min(23)
+        s := 0.6 + dice.next() * 1.2
+        mut item := gfx3d.Instance(
+            mesh: 64 + kind,
+            at: gfx3d.v3(x, height(x, z), z),
+            color: 0x808080 + (dice.next() * 8355711.0).to_int(),
+            scale: gfx3d.v3(s, s, s),
+            turn: dice.next() * 6.28,
+        )
+        if n % 3 == 0
+            item.texture = 4 + n / 3 % 44
+        if n % 50 == 49
+            item.alpha = 0.5
+        items.push(item)
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(
+            gfx3d.v3(0.0, 14.0, 0.0),
+            gfx3d.v3(side / 2.0, 0.0, side / 2.0),
+            60.0,
+            1.0,
+        ),
+        items: items,
+        light: gfx3d.Light(
+            dir: gfx3d.v3(-0.4, -0.8, -0.45).unit(),
+            ambient: 0.35,
+            diffuse: 0.65,
+            shadows: true,
+            shadow_reach: 60.0,
+        ),
+        background: 0x87b5e0,
+    )
+    items = []
+    if args.len() > 2 and args.slice(2).contains("steps")
+        scene.light.shadow_steps = 3
+    names := ["places", "light", "order", "culling", "casters", "plan", "all"]
+    mut spent := [List[float]() for _ in names]
+    mut kept := gfx3d.Places()
+    mut tally := 0
+    for f in 0..frames + 1
+        t := f.to_float() / frames.to_float() * 6.2832
+        eye := gfx3d.v3(side / 2.0 + side * 0.3 * t.cos(), 14.0, side / 2.0 + side * 0.3 * t.sin())
+        scene.camera = gfx3d.camera(eye, gfx3d.v3(side / 2.0, 0.0, side / 2.0), 60.0, 16.0 / 9.0)
+        start := time.mono_ns()
+        scene.place(mut kept, boxes, bent)
+        a := ms(start)
+        t1 := time.mono_ns()
+        scene.reach(mut kept, meshes)
+        lm := scene.light_matrix(meshes, boxes: boxes, placed: kept, spans: kept.reach)
+        squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: kept, spans: kept.reach)
+        b := ms(t1)
+        t2 := time.mono_ns()
+        order := scene.draw_order()
+        c := ms(t2)
+        t3 := time.mono_ns()
+        mut seen := List[int]()
+        sight := scene.camera.sight()
+        for n in order
+            if kept.seen(n, sight)
+                seen.push(n)
+        d := ms(t3)
+        t4 := time.mono_ns()
+        casters := scene.casters(order, boxes, bent, placed: kept, spans: kept.reach)
+        e := ms(t4)
+        t5 := time.mono_ns()
+        plan := scene.plan(order, seen, casters: casters, placed: kept)
+        g := ms(t5)
+        tally += plan.records.len() + squares.len()
+        # The first frame makes every list.
+        if f > 0
+            for k, v in [a, b, c, d, e, g, ms(start)].enumerate()
+                spent[k].push(v)
+    print("{scene.items.len()} items, {frames} frames, {scene.shadow_steps()} shadow squares; ms a frame, middle and worst")
+    for k, name in names.enumerate()
+        print("{name}: {middle(spent[k], 0.5):.2} {middle(spent[k], 1.0):.2}")
+    print("checked {tally}")
