@@ -692,6 +692,30 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 if not near(a.pixel(x, y), b.pixel(x, y))
                     off += 1
         print("lamp shadows ({count} cast, {steps} sun steps): {off} of 65536 pixels differ {off < 1500}")
+        # The first frames with a set of effects draw with the shaders that
+        # hold every effect while its own are made, one a frame: no frame
+        # differs from the first.
+        mut steady := true
+        for _ in 0..8
+            if gpu.render(scene, 256, 256)?.pixels != a.pixels
+                steady = false
+        print("lamp shadows ({count} cast, {steps} sun steps): the next 8 frames are the same {steady}")
+        if count == 4
+            # Made ahead (std.gfx3d.63), a set draws the same too.
+            mut ahead := scene
+            ahead.light.bounce = 0.5
+            ahead.occlusion = gfx3d.Occlusion(radius: 0.6)
+            gpu.prepare(ahead, 256, 256)?
+            cpu.prepare(ahead, 256, 256)?
+            first := gpu.render(ahead, 256, 256)?
+            second := gpu.render(ahead, 256, 256)?
+            there := cpu.render(ahead, 256, 256)?
+            mut apart := 0
+            for y in 0..256
+                for x in 0..256
+                    if not near(first.pixel(x, y), there.pixel(x, y))
+                        apart += 1
+            print("prepared ahead: {apart} of 65536 pixels differ {apart < 1800}, and the second frame is the same {first.pixels == second.pixels}")
         # Behind the blue box from the lamp nearest the camera, then behind the
         # red one from the next.
         places := [(104, 152), (200, 120)]

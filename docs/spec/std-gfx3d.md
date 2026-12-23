@@ -624,6 +624,17 @@ straight towards it; `light.shaft_light` is that times the sun's color,
 `diffuse` and `shafts`. `shaft_reach()` is `shadow_reach`, or `SHAFT_REACH`
 (60) without one.
 
+**std.gfx3d.63** — `renderer.prepare(scene, w, h)` makes at once what the
+first `w` by `h` frame of `scene` would make on a GPU: the frame's target,
+the passes over the frame that its effects need (std.gfx3d.45, .46, .59, .62)
+and the shaders for the set of effects it uses, so that a game makes them
+while it loads and no frame waits for them. Only the scene's settings count,
+not its items; the software renderer has nothing to make. Without it nothing
+is lost but time: a GPU that builds its shaders for each set of effects keeps
+one set with every effect from the first frame with lamps or shadows, draws
+the first frames of a new set with that, the same picture, and makes the
+set's own a shader a frame. *(ADR 1733)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1377,4 +1388,25 @@ fn main() ! render.RenderError
     img := r.render(scene, 128, 128)?
     # The air under the roof is darker than the air in the sun.
     print(img.pixel(20, 60) != img.pixel(100, 60))
+```
+
+```ail rules=std.gfx3d.63
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        [gfx3d.Instance(mesh: box, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xc06040)],
+        0x101018,
+    )
+    # While loading: the night's settings, which the game turns on later.
+    mut night := scene
+    night.light.points = [gfx3d.PointLight(at: gfx3d.v3(1.0, 2.0, 1.0), color: 0xffd0a0, reach: 6.0, halo: 0.3)]
+    night.bloom = gfx3d.Bloom()
+    r.prepare(night, 64, 64)?
+    img := r.render(scene, 64, 64)?
+    print(img.width)
 ```
