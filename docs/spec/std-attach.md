@@ -119,6 +119,9 @@ fn main()
 **attach.wire.1** — `attach.serve.run(mut app)` listens on `127.0.0.1` only,
 on a free port, and publishes `{"addr":"127.0.0.1:PORT","token":"..."}` in
 `ail-attach-PORT.json`, created empty, restricted to mode 0600, then filled.
+A file or link already at that path is removed first, and a file that can't
+be restricted, or that is a link, fails with kind `attach` before the token
+is written: in a shared directory another user may have left one there.
 The file's directory is `$TMPDIR`; without `TMPDIR` it is `/tmp`, or on Windows
 `%TEMP%`, the temporary folder inside the user's profile, whose access list
 takes the place of the mode. The token is 24 random bytes in hex. Nothing
