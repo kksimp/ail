@@ -740,8 +740,12 @@ fn header_param(value str, key str) str?
 
 ## The boundary of a `multipart/form-data` content type, or `none`.
 fn boundary_of(content_type str) str?
-    at := content_type.to_lower().find("boundary") else return none
-    b := header_param("x; {content_type.slice(at)}", "boundary") else return none
+    # Read from the header as it came: a place found in its lowercase form need not be one
+    # in it (some characters lower to two), and the value is the client's. A header far
+    # longer than a boundary needs is not read.
+    if content_type.len() > 1024
+        return none
+    b := header_param(content_type, "boundary") else return none
     if b == "" or b.chars().len() > 70
         return none
     b
