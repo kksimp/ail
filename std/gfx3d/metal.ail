@@ -46,7 +46,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -239,14 +239,28 @@ SHADERS := """
         float lambert = max(0.0, -dot(n, in.dir));
         float share = 1.0;
         if (f.flags.x > 0.0 && lambert > 0.0) \{
-            // The map is 2048 texels wide, its first row at y = 1.
-            int x = int((in.s.x + 1.0) * 1024.0);
-            int y = int((1.0 - in.s.y) * 1024.0);
-            float near = min(in.s.z, 1.0) - (0.0015 + 0.006 * (1.0 - lambert));
+            // The first square of the map that the place lies in, 8 texels
+            // from its edge, else the last (std.gfx3d.43, gfx3d.shadow_slots).
+            // The map's first row is at y = 1.
+            int k = 9;
+            for (int slot = 0; slot < 9; slot += 3) \{
+                float2 t = in.s.xy * f.steps[slot].xy + f.steps[slot].zw;
+                float4 ends = f.steps[slot + 1];
+                if (t.x >= ends.x + 8.0 && t.x <= ends.z - 7.0 && t.y >= ends.y + 8.0 && t.y <= ends.w - 7.0) \{
+                    k = slot;
+                    break;
+                }
+            }
+            float2 place = in.s.xy * f.steps[k].xy + f.steps[k].zw;
+            int4 ends = int4(f.steps[k + 1]);
+            int x = int(place.x);
+            int y = int(place.y);
+            float deep = in.s.z * f.steps[k + 2].x + f.steps[k + 2].y;
+            float near = min(deep, 1.0) - (0.0015 + 0.006 * (1.0 - lambert)) * f.steps[k + 2].z;
             float seen = 0.0;
             for (int j = -1; j <= 1; j++)
                 for (int i = -1; i <= 1; i++)
-                    seen += near <= map.read(uint2(clamp(x + i, 0, 2047), clamp(y + j, 0, 2047))) ? 1.0 : 0.0;
+                    seen += near <= map.read(uint2(clamp(x + i, ends.x, ends.z), clamp(y + j, ends.y, ends.w))) ? 1.0 : 0.0;
             share = seen / 9.0;
         }
         float3 lit = in.ambient + in.sun * (lambert * share);
@@ -350,7 +364,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 56
+FRAME_FLOATS := 104
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -1083,8 +1097,14 @@ fn lamp_values(points List[gfx3d.PointLight]) List[float]
     out
 
 ## The `Frame` of a draw with `alpha`; `lm` is the light's matrix when there are
-## shadows.
-fn frame_values(scene gfx3d.Scene, lm gfx3d.Mat4, swap bool, alpha float) List[float]
+## shadows and `slots` the squares of their map (`gfx3d.shadow_slots`).
+fn frame_values(
+    scene gfx3d.Scene,
+    lm gfx3d.Mat4,
+    swap bool,
+    alpha float,
+    slots List[float],
+) List[float]
     mut block := List[float]()
     block.extend(scene.camera.view_proj.m)
     block.extend(lm.m)
@@ -1114,6 +1134,7 @@ fn frame_values(scene gfx3d.Scene, lm gfx3d.Mat4, swap bool, alpha float) List[f
     knobs := scene.knobs()
     block.extend(knobs[0..4])
     block.extend([knobs[4], 0.0, 0.0, 0.0])
+    block.extend(slots)
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -1275,7 +1296,8 @@ fn Metal.encode_map(
     mut self,
     command int,
     scene gfx3d.Scene,
-    lm gfx3d.Mat4,
+    squares List[gfx3d.ShadowStep],
+    slots List[float],
     plan gfx3d.Plan,
 ) ! MetalError
     if self.map == 0
@@ -1306,49 +1328,65 @@ fn Metal.encode_map(
     msg1(enc, "setDepthStencilState:", self.depth)
     mut current := self.map_pso
     unsafe
-        # The outermost four texels stay empty (std.gfx3d.27). An MTLScissorRect
-        # (x, y, width, height) is passed by reference.
-        inner := mem.alloc(4, 4)
-        inner.offset(2).write(gfx3d.SHADOW_SIZE - 8)
-        inner.offset(3).write(gfx3d.SHADOW_SIZE - 8)
-        msg1(enc, "setScissorRect:", address(mem.cast(inner, 0.to_u8())))
-        mem.free(inner)
         f := mem.alloc(FRAME_FLOATS * 4, 0.to_u8())
-        put_floats(f, frame_values(scene, lm, false, 1.0))
-        msg3(enc, "setVertexBytes:length:atIndex:", address(f), FRAME_FLOATS * 4, 3)
+        # An MTLScissorRect (x, y, width, height) and an MTLViewport (the same
+        # as doubles, then the nearest and farthest depth) are passed by
+        # reference.
+        inner := mem.alloc(4, 4)
+        port := mem.alloc(48, 0.to_u8())
+        for square in squares
+            # Each square of the map in turn (std.gfx3d.43); its outermost four
+            # texels stay empty (std.gfx3d.27).
+            mut edges := List[u8]()
+            for v in [square.x, square.y, square.side, square.side]
+                edges.push_f64_le(v.to_float())
+            edges.push_f64_le(0.0)
+            edges.push_f64_le(1.0)
+            for i in 0..48
+                port.offset(i).write(edges[i])
+            msg1(enc, "setViewport:", address(port))
+            inner.offset(0).write(square.x + 4)
+            inner.offset(1).write(square.y + 4)
+            inner.offset(2).write(square.side - 8)
+            inner.offset(3).write(square.side - 8)
+            msg1(enc, "setScissorRect:", address(mem.cast(inner, 0.to_u8())))
+            put_floats(f, frame_values(scene, square.matrix, false, 1.0, slots))
+            msg3(enc, "setVertexBytes:length:atIndex:", address(f), FRAME_FLOATS * 4, 3)
+            for run in plan.map
+                item := scene.items[run.item]
+                mesh := self.loaded[item.mesh]
+                holes := item.cutoff > 0.0
+                mut chosen := if holes then self.map_cut_pso else self.map_pso
+                if run.bends
+                    chosen = if holes then self.bent_map_cut_pso else self.bent_map_pso
+                    msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.skin, 0, 6)
+                    msg3(enc, "setVertexBuffer:offset:atIndex:", self.bones, 0, 7)
+                if chosen != current
+                    current = chosen
+                    msg1(enc, "setRenderPipelineState:", current)
+                if holes
+                    self.bind_texture(enc, item.texture, 1)
+                    msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.uvs, 0, 4)
+                msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
+                msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
+                msg3(
+                    enc,
+                    "setVertexBuffer:offset:atIndex:",
+                    self.instances,
+                    run.first * gfx3d.INSTANCE_BYTES,
+                    5,
+                )
+                msg4(
+                    enc,
+                    "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+                    3,
+                    0,
+                    mesh.count,
+                    run.count,
+                )
+        mem.free(inner)
+        mem.free(port)
         mem.free(f)
-        for run in plan.map
-            item := scene.items[run.item]
-            mesh := self.loaded[item.mesh]
-            holes := item.cutoff > 0.0
-            mut chosen := if holes then self.map_cut_pso else self.map_pso
-            if run.bends
-                chosen = if holes then self.bent_map_cut_pso else self.bent_map_pso
-                msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.skin, 0, 6)
-                msg3(enc, "setVertexBuffer:offset:atIndex:", self.bones, 0, 7)
-            if chosen != current
-                current = chosen
-                msg1(enc, "setRenderPipelineState:", current)
-            if holes
-                self.bind_texture(enc, item.texture, 1)
-                msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.uvs, 0, 4)
-            msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
-            msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
-            msg3(
-                enc,
-                "setVertexBuffer:offset:atIndex:",
-                self.instances,
-                run.first * gfx3d.INSTANCE_BYTES,
-                5,
-            )
-            msg4(
-                enc,
-                "drawPrimitives:vertexStart:vertexCount:instanceCount:",
-                3,
-                0,
-                mesh.count,
-                run.count,
-            )
     msg0(enc, "endEncoding")
 
 ## Writes `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
@@ -1439,11 +1477,13 @@ fn Metal.run(
     shadows := scene.light.shadows
     boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
     lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
+    squares := scene.shadow_squares(lm, meshes, boxes: boxes)
+    slots := gfx3d.shadow_slots(squares, flip: true)
     # The shadow map has its own command buffer, so that its GPU time is known.
     mut first_command := command
     if shadows
         first_command = msg0(self.queue, "commandBuffer")
-        self.encode_map(first_command, scene, lm, plan)?
+        self.encode_map(first_command, scene, squares, slots, plan)?
         msg0(first_command, "commit")
     enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     mut draws := 0
@@ -1493,7 +1533,7 @@ fn Metal.run(
             self.bind_texture(enc, item.roughness, 3)
             self.bind_texture(enc, item.emissive, 4)
             self.bind_ground(enc, item.layers, item.weights)
-            put_floats(f, frame_values(scene, lm, swap, item.alpha.min(1.0)))
+            put_floats(f, frame_values(scene, lm, swap, item.alpha.min(1.0), slots))
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.normals, 0, 1)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
@@ -1522,7 +1562,7 @@ fn Metal.run(
             right, up := scene.camera.axes()
             facing := mem.alloc(32, 0.to_u8())
             put_floats(facing, [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0])
-            put_floats(f, frame_values(scene, lm, swap, 1.0))
+            put_floats(f, frame_values(scene, lm, swap, 1.0, slots))
             msg1(enc, "setDepthStencilState:", self.clear_depth)
             msg1(enc, "setCullMode:", 0)
             msg3(enc, "setVertexBytes:length:atIndex:", address(facing), 32, 1)

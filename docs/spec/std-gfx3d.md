@@ -310,6 +310,20 @@ cloth) stays fastened there. Shadows move with it; normals do not turn. Nothing
 sways without `wind`, or with a `sway` of 0. `scene.swayed(item, p)` is the
 moved point. *(ADR 1692)*
 
+**std.gfx3d.43** — `Light.shadow_steps` above 1, with a `shadow_reach`, shares
+the shadow map between that many squares around the camera's eye, 4 at most,
+each a quarter of the map: the last reaches `shadow_reach`, and each one before
+it a third as far as the next. A surface reads the smallest square it lies in,
+8 texels from its edge, so a shadow is sharp near the camera and still falls
+far away. Each square moves a whole texel of its own at a time, and its depth
+runs over only what casts into it. The least depth a surface must lie behind a
+caster by is one texel of its square, and up to four more where the light
+grazes it. Without a `shadow_reach`, or for a camera without an eye, there is
+one square. `scene.shadow_steps()` is the number in use,
+`scene.shadow_squares(lm, meshes)` the squares, nearest first, for `lm` from
+`light_matrix`, and `gfx3d.shadow_slots(squares)` what a shader reads of them.
+*(ADR 1712)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -736,4 +750,21 @@ fn main()
     scene.wind = gfx3d.v3(0.3, 0.0, 0.0)
     tip := scene.swayed(grass, gfx3d.v3(0.0, 1.0, 0.0))
     print(tip.x > 0.0)
+```
+
+```ail rules=std.gfx3d.43
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 200.0
+    light.shadow_steps = 4
+    land := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x408040, casts: false)
+    hut := gfx3d.Instance(mesh: 1, at: gfx3d.v3(3.0, 1.0, 0.0), color: 0x906030)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), land.at, 60.0, 1.0)
+    scene := gfx3d.Scene(camera: cam, items: [land, hut], light: light, background: 0)
+    meshes := [gfx3d.box(500.0, 0.2, 500.0), gfx3d.box(2.0, 2.0, 2.0)]
+    squares := scene.shadow_squares(scene.light_matrix(meshes), meshes)
+    print("{scene.shadow_steps()} {squares.len()} {squares[0].side} {squares[0].scale}")
 ```

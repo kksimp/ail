@@ -658,7 +658,15 @@ fn mesh_fragment(
     mut added := lambert
     mut share := b.one
     if shadows
-        share = visible(mut m, b, d, glsl, in_s, lambert)
+        share = if lit then stepped(
+            mut m,
+            b,
+            d,
+            lamps,
+            glsl,
+            in_s,
+            lambert,
+        ) else visible(mut m, b, d, glsl, in_s, lambert)
         if lit
             # Without shadows the map holds nothing: take no notice of it.
             flags := emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])
@@ -987,6 +995,14 @@ struct Lamps
     fe int
     mid int
     high int
+    ## The squares of the shadow map (std.gfx3d.43): their type, its length,
+    ## the block's member, the whole numbers 0 to 11, and 8.0 and 7.0.
+    slots_t int
+    slots_n int
+    slots_at int
+    nth List[int]
+    eight int
+    seven int
 
 fn lamp_ids(mut m Module) Lamps
     Lamps(
@@ -1019,6 +1035,12 @@ fn lamp_ids(mut m Module) Lamps
         fe: m.id(),
         mid: m.id(),
         high: m.id(),
+        slots_t: m.id(),
+        slots_n: m.id(),
+        slots_at: m.id(),
+        nth: [m.id() for _ in 0..12],
+        eight: m.id(),
+        seven: m.id(),
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -1038,6 +1060,8 @@ fn decorate_lamps(mut m Module, l Lamps)
     m.op(72, [l.frame_t, 4, 35, 1072])
     m.op(72, [l.frame_t, 5, 35, 1088])
     m.op(72, [l.frame_t, 6, 35, 1104])
+    m.op(71, [l.slots_t, 6, 16])
+    m.op(72, [l.frame_t, 7, 35, 1120])
     m.op(71, [l.frame, 34, 1])
     m.op(71, [l.frame, 33, 3])
 
@@ -1046,7 +1070,16 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     m.op(43, [b.int_t, l.count, 32])
     m.op(30, [l.lamp_t, b.v4, b.v4])
     m.op(28, [l.lamps_t, l.lamp_t, l.count])
-    m.op(30, [l.frame_t, b.v4, b.v4, l.lamps_t, b.v4, b.v4, b.v4, b.v4])
+    # Four slots of three vectors each: gfx3d.shadow_slots.
+    m.op(43, [b.int_t, l.slots_n, 12])
+    m.op(28, [l.slots_t, b.v4, l.slots_n])
+    m.op(43, [b.int_t, l.slots_at, 7])
+    for k, id in l.nth.enumerate()
+        m.op(43, [b.int_t, id, k])
+    # 8.0 and 7.0 as bits.
+    m.op(43, [b.float_t, l.eight, 0x41000000])
+    m.op(43, [b.float_t, l.seven, 0x40E00000])
+    m.op(30, [l.frame_t, b.v4, b.v4, l.lamps_t, b.v4, b.v4, b.v4, b.v4, l.slots_t])
     m.op(32, [l.frame_ptr, 2, l.frame_t])
     m.op(59, [l.frame_ptr, l.frame, 2])
     m.op(32, [l.u_v4, 2, b.v4])
@@ -1328,6 +1361,98 @@ fn visible(mut m Module, b Base, d Depth, glsl int, in_s int, lambert int) int
             depth := emit(mut m, 61, b.float_t, [cell])
             # OpFOrdLessThanEqual 188, OpSelect 169.
             yes := emit(mut m, 188, d.bool_t, [edge, depth])
+            sum = emit(mut m, 129, b.float_t, [sum, emit(
+                mut m,
+                169,
+                b.float_t,
+                [yes, b.one, b.zero],
+            )])
+    emit(mut m, 133, b.float_t, [sum, d.ninth])
+
+## `visible` for a map shared by squares (std.gfx3d.43): the fragment reads the
+## first slot of the frame block whose square it lies in, 8 texels from its
+## edge, else the last, as `gfx3d.shadow_slots` lays them out.
+fn stepped(mut m Module, b Base, d Depth, l Lamps, glsl int, in_s int, lambert int) int
+    s := emit(mut m, 61, b.v4, [in_s])
+    sx := emit(mut m, 81, b.float_t, [s, 0])
+    sy := emit(mut m, 81, b.float_t, [s, 1])
+    sz := emit(mut m, 81, b.float_t, [s, 2])
+    # The chosen slot's texel, first and last texels, and depth's scale, shift
+    # and bias.
+    mut chosen := List[int]()
+    for back in 0..4
+        slot := 3 - back
+        place := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.slots_at,
+            l.nth[slot * 3],
+        ])])
+        ends := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.slots_at,
+            l.nth[slot * 3 + 1],
+        ])])
+        depth := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.slots_at,
+            l.nth[slot * 3 + 2],
+        ])])
+        tx := emit(mut m, 129, b.float_t, [
+            emit(mut m, 133, b.float_t, [sx, emit(mut m, 81, b.float_t, [place, 0])]),
+            emit(mut m, 81, b.float_t, [place, 2]),
+        ])
+        ty := emit(mut m, 129, b.float_t, [
+            emit(mut m, 133, b.float_t, [sy, emit(mut m, 81, b.float_t, [place, 1])]),
+            emit(mut m, 81, b.float_t, [place, 3]),
+        ])
+        mut here := [tx, ty]
+        for k in 0..4
+            here.push(emit(mut m, 81, b.float_t, [ends, k]))
+        here.push(emit(mut m, 81, b.float_t, [depth, 0]))
+        here.push(emit(mut m, 81, b.float_t, [depth, 1]))
+        here.push(emit(mut m, 81, b.float_t, [depth, 2]))
+        if back == 0
+            chosen = here
+            continue
+        # OpFOrdGreaterThanEqual 190, OpFOrdLessThanEqual 188, OpLogicalAnd 167.
+        right := emit(mut m, 190, d.bool_t, [tx, emit(mut m, 129, b.float_t, [here[2], l.eight])])
+        left := emit(mut m, 188, d.bool_t, [tx, emit(mut m, 131, b.float_t, [here[4], l.seven])])
+        below := emit(mut m, 190, d.bool_t, [ty, emit(mut m, 129, b.float_t, [here[3], l.eight])])
+        above := emit(mut m, 188, d.bool_t, [ty, emit(mut m, 131, b.float_t, [here[5], l.seven])])
+        inside := emit(mut m, 167, d.bool_t, [
+            emit(mut m, 167, d.bool_t, [right, left]),
+            emit(mut m, 167, d.bool_t, [below, above]),
+        ])
+        chosen = [emit(mut m, 169, b.float_t, [inside, here[k], chosen[k]]) for k in 0..9]
+    # OpConvertFToS 110.
+    at := [emit(mut m, 110, b.int_t, [chosen[k]]) for k in 0..6]
+    deep := emit(mut m, 129, b.float_t, [emit(mut m, 133, b.float_t, [sz, chosen[6]]), chosen[7]])
+    z := emit(mut m, 12, b.float_t, [glsl, 37, deep, b.one])
+    less := emit(mut m, 131, b.float_t, [d.base, emit(mut m, 133, b.float_t, [d.slope, lambert])])
+    edge := emit(mut m, 131, b.float_t, [z, emit(mut m, 133, b.float_t, [less, chosen[8]])])
+    mut sum := b.zero
+    offsets := [d.near, d.low, d.far]
+    for j in offsets
+        row := emit(mut m, 12, b.int_t, [
+            glsl,
+            45,
+            emit(mut m, 128, b.int_t, [at[1], j]),
+            at[3],
+            at[5],
+        ])
+        start := emit(mut m, 132, b.int_t, [row, d.side])
+        for i in offsets
+            col := emit(mut m, 12, b.int_t, [
+                glsl,
+                45,
+                emit(mut m, 128, b.int_t, [at[0], i]),
+                at[2],
+                at[4],
+            ])
+            n := emit(mut m, 128, b.int_t, [start, col])
+            cell := emit(mut m, 65, d.float_ptr, [d.buffer, b.c0, n])
+            held := emit(mut m, 61, b.float_t, [cell])
+            yes := emit(mut m, 188, d.bool_t, [edge, held])
             sum = emit(mut m, 129, b.float_t, [sum, emit(
                 mut m,
                 169,

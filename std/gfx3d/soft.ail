@@ -123,17 +123,36 @@ fn byte_of(v float) u8
     (v * 255.0 + 0.5).to_int().to_u8()
 
 ## The share of 9 texels around `s` from which the light is seen, when the
-## light adds `lambert` to the surface there (std.gfx3d.14).
-fn visible(map List[float], s gfx3d.Vec3, lambert float) float
+## light adds `lambert` to the surface there (std.gfx3d.14). `slots` is
+## `gfx3d.shadow_slots`: the map's squares, of which the surface reads the
+## first it lies in (std.gfx3d.43).
+fn visible(map List[float], slots List[float], s gfx3d.Vec3, lambert float) float
     n := gfx3d.SHADOW_SIZE
-    x := pixel((s.x + 1.0) * 0.5 * n.to_float(), n)
-    y := pixel((s.y + 1.0) * 0.5 * n.to_float(), n)
+    mut k := gfx3d.MAX_SHADOW_STEPS - 1
+    for slot in 0..gfx3d.MAX_SHADOW_STEPS - 1
+        o := slot * gfx3d.SHADOW_SLOT_FLOATS
+        tx := s.x * slots[o] + slots[o + 2]
+        ty := s.y * slots[o + 1] + slots[o + 3]
+        if tx >= slots[o + 4] + 8.0
+            and tx <= slots[o + 6] - 7.0
+            and ty >= slots[o + 5] + 8.0
+            and ty <= slots[o + 7] - 7.0
+            k = slot
+            break
+    o := k * gfx3d.SHADOW_SLOT_FLOATS
+    x := pixel(s.x * slots[o] + slots[o + 2], n)
+    y := pixel(s.y * slots[o + 1] + slots[o + 3], n)
+    left := slots[o + 4].to_int()
+    top := slots[o + 5].to_int()
+    right := slots[o + 6].to_int()
+    bottom := slots[o + 7].to_int()
     # Past the far end of the casters counts as at it.
-    near := s.z.min(1.0) - (0.0015 + 0.006 * (1.0 - lambert))
+    near := (s.z * slots[o + 8] + slots[o + 9]).min(1.0) -
+        (0.0015 + 0.006 * (1.0 - lambert)) * slots[o + 10]
     mut seen := 0
     for j in -1..2
         for i in -1..2
-            if near <= map[(y + j).max(0).min(n - 1) * n + (x + i).max(0).min(n - 1)]
+            if near <= map[(y + j).max(top).min(bottom) * n + (x + i).max(left).min(right)]
                 seen += 1
     seen.to_float() / 9.0
 
@@ -226,6 +245,7 @@ fn shade(
     n gfx3d.Vec3,
     s gfx3d.Vec3,
     map List[float],
+    slots List[float],
     tint gfx3d.Vec3,
     at gfx3d.Vec3,
     camera gfx3d.Camera,
@@ -238,7 +258,7 @@ fn shade(
     facing := 0.0 - n.unit().dot(light.dir)
     mut lambert := light.diffuse * (if facing > 0.0 then facing else 0.0)
     if map.len() > 0 and lambert > 0.0
-        lambert = lambert * visible(map, s, lambert)
+        lambert = lambert * visible(map, slots, s, lambert)
     sun := rgb_of(light.sun_color)
     sky := rgb_of(light.ambient_color)
     lit := gfx3d.v3(
@@ -492,6 +512,7 @@ fn fill_triangle(
     light gfx3d.Light,
     item gfx3d.Instance,
     map List[float],
+    slots List[float],
     tex gfx3d.Texture?,
     maps Maps,
     camera gfx3d.Camera,
@@ -600,6 +621,7 @@ fn fill_triangle(
                 normal,
                 at_map,
                 map,
+                slots,
                 tint,
                 at_world,
                 camera,
@@ -638,12 +660,28 @@ fn fill_triangle(
 fn shadow_map(
     meshes List[gfx3d.Mesh],
     scene gfx3d.Scene,
-    lm gfx3d.Mat4,
+    squares List[gfx3d.ShadowStep],
     textures List[gfx3d.Texture],
 ) List[float]
     n := gfx3d.SHADOW_SIZE
-    half := 0.5 * n.to_float()
     mut map := [1.0 for _ in 0..n * n]
+    for square in squares
+        shadow_square(mut map, meshes, scene, square, textures)
+    map
+
+## Draws what casts into one square of the map (std.gfx3d.43).
+fn shadow_square(
+    mut map List[float],
+    meshes List[gfx3d.Mesh],
+    scene gfx3d.Scene,
+    square gfx3d.ShadowStep,
+    textures List[gfx3d.Texture],
+)
+    n := gfx3d.SHADOW_SIZE
+    lm := square.matrix
+    half := 0.5 * square.side.to_float()
+    left := square.x.to_float()
+    top := square.y.to_float()
     for item in scene.items
         if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0 or not item.casts
             continue
@@ -657,7 +695,7 @@ fn shadow_map(
                 mesh.positions[i * 3 + 1],
                 mesh.positions[i * 3 + 2],
             )
-            at.push(gfx3d.v3((p.x + 1.0) * half, (p.y + 1.0) * half, p.z))
+            at.push(gfx3d.v3((p.x + 1.0) * half + left, (p.y + 1.0) * half + top, p.z))
         for t in 0..mesh.indices.len() / 3
             a := at[mesh.indices[t * 3]]
             b := at[mesh.indices[t * 3 + 1]]
@@ -666,17 +704,17 @@ fn shadow_map(
             if area == 0.0 or area.is_nan()
                 continue
             cut := holes(mesh, t, textures, item, a, b, c, area)
-            # The outermost four texels stay empty, as the GPU's scissor keeps
-            # them: what is past the map's edge reads them and is lit.
+            # The square's outermost four texels stay empty, as the GPU's
+            # scissor keeps them: what is past its edge reads them and is lit.
             for y in pixel(
                 lowest(a.y, b.y, c.y),
                 n,
-            ).max(4)..(pixel(highest(a.y, b.y, c.y), n) + 1).min(n - 4)
+            ).max(square.y + 4)..(pixel(highest(a.y, b.y, c.y), n) + 1).min(square.y + square.side - 4)
                 cy := y.to_float() + 0.5
                 for x in pixel(
                     lowest(a.x, b.x, c.x),
                     n,
-                ).max(4)..(pixel(highest(a.x, b.x, c.x), n) + 1).min(n - 4)
+                ).max(square.x + 4)..(pixel(highest(a.x, b.x, c.x), n) + 1).min(square.x + square.side - 4)
                     cx := x.to_float() + 0.5
                     wa := ((c.x - b.x) * (cy - b.y) - (c.y - b.y) * (cx - b.x)) / area
                     wb := ((a.x - c.x) * (cy - c.y) - (a.y - c.y) * (cx - c.x)) / area
@@ -691,7 +729,6 @@ fn shadow_map(
                     z := wa * a.z + wb * b.z + wc * c.z
                     if z < map[y * n + x]
                         map[y * n + x] = z
-    map
 
 ## What a cut-out triangle is in the shadow map: its picture, the places of its
 ## corners on it and the size of copy to read, which is the same all over it
@@ -824,7 +861,9 @@ pub fn draw(
     shadows := scene.light.shadows
     boxes := [mesh.bounds() for mesh in meshes]
     lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
-    map := if shadows then shadow_map(meshes, scene, lm, textures) else List[float]()
+    squares := scene.shadow_squares(lm, meshes, boxes: boxes)
+    slots := gfx3d.shadow_slots(squares)
+    map := if shadows then shadow_map(meshes, scene, squares, textures) else List[float]()
     knobs := scene.knobs()
     for n in scene.draw_order()
         item := scene.items[n]
@@ -872,6 +911,7 @@ pub fn draw(
                     scene.light,
                     item,
                     map,
+                    slots,
                     tex,
                     maps,
                     scene.camera,
