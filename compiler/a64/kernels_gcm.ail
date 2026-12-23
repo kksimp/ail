@@ -1,0 +1,157 @@
+## AES-GCM over many blocks at once: the ARM64 twins of compiler/x64/kernels_gcm.ail, replacing `rt.aes_hw_ctr` and
+## `rt.aes_hw_gmac` of compiler/rt/native/tls_aes_hw.ail with the ARMv8 crypto extension. Eight blocks go through
+## the AES rounds together, and eight blocks are hashed with one reduction. They use x0..x7, v0..v7 and v16..v19,
+## which calls don't preserve (native-abi.md §1). No branch or address depends on a key or on the data.
+
+## The kernels this file assembles.
+pub fn is_gcm_kernel(name str) bool
+    name == "rt.aes_hw_ctr" or name == "rt.aes_hw_gmac"
+
+pub fn gen_gcm_kernel(mut a Asm, name str)
+    if name == "rt.aes_hw_ctr"
+        kernel_gcm_ctr(mut a)
+    else
+        kernel_gcm_mac(mut a)
+
+## `rt.aes_hw_ctr(rk, nr, cb, src, n, dst)`: the `n` 16-byte blocks at `src` XORed with the encrypted counter
+## blocks `cb`, `cb + 1`, ... (the last four bytes count, big-endian, modulo 2^32) into `dst`, which may be `src`.
+## x0 = rk (`nr + 1` round keys, FIPS 197 order, `nr` 10 or 14), x1 = nr, x2 = cb, x3 = src, x4 = n, x5 = dst.
+## v0..v7 = the blocks, v16 = a round key or a source block, v17 = the next counter block with its words reversed,
+## v18 = one, v19 = the last round key, x6 = the address of round key nr - 1.
+fn kernel_gcm_ctr(mut a Asm)
+    kdata := a.label()
+    a.adr_label(7, kdata)
+    a.ldr_q(18, 7, 0)
+    a.ldr_q(17, 2, 0)
+    a.vrev32(17, 17)
+    a.shift_ri("lsl", 6, 1, 4)
+    a.alu_rr("add", 6, 0, 6)
+    a.alu_ri("sub", 6, 6, 16)
+    a.ldr_q(19, 6, 16)
+    for k in [8, 3, 1]
+        ctr_loop(mut a, k)
+    a.ret()
+    a.bind(kdata)
+    for w in [0, 0, 0, 1]
+        a.word(w)
+
+## While `k` blocks are left: encrypt `k` counters and XOR them over the source.
+fn ctr_loop(mut a Asm, k int)
+    done := a.label()
+    again := a.label()
+    short := a.label()
+    a.bind(again)
+    a.cmp_ri(4, k)
+    a.b_cond(LT, done)
+    for i in 0..k
+        a.vrev32(i, 17)
+        a.vadd4s(17, 17, 18)
+    for r in 0..13
+        if r == 9
+            a.cmp_ri(1, 10)
+            a.b_cond(EQ, short)
+        a.ldr_q(16, 0, 16 * r)
+        for i in 0..k
+            a.aese(i, 16)
+            a.aesmc(i, i)
+    a.bind(short)
+    a.ldr_q(16, 6, 0)
+    for i in 0..k
+        a.aese(i, 16)
+    for i in 0..k
+        a.ldr_q_post(16, 3)
+        a.veor(i, i, 19)
+        a.veor(i, i, 16)
+        a.str_q_post(i, 5)
+    a.alu_ri("sub", 4, 4, k)
+    a.b(again)
+    a.bind(done)
+
+## Reverse the 16 bytes of v`r`.
+fn mac_rev(mut a Asm, r int)
+    a.vrev64(r, r)
+    a.vext(r, r, r, 8)
+
+## `rt.aes_hw_gmac(h, y, p, n)`: as the x86-64 kernel, with `pmull`/`pmull2` for `vpclmulqdq` (the middle terms use
+## the power with its halves swapped, v7) and `ext` with the zero register v16 for the byte shifts. x0 = h, whose
+## table is 24 bytes on, x1 = y, x2 = p, x3 = n. v0 = a block, v1 = a power, v4:v3:v2 = the sum of products,
+## v5 = scratch, v6 = y, v17 = the reduction constant, x4 = the table.
+fn kernel_gcm_mac(mut a Asm)
+    kdata := a.label()
+    again := a.label()
+    rest := a.label()
+    step := a.label()
+    done := a.label()
+    a.adr_label(7, kdata)
+    a.ldr_q(17, 7, 0)
+    a.vzero(16)
+    a.ldr_q(6, 1, 0)
+    mac_rev(mut a, 6)
+    a.bind(again)
+    a.cmp_ri(3, 8)
+    a.b_cond(LT, rest)
+    a.alu_ri("add", 4, 0, 24)
+    for i in 0..8
+        a.ldr_q_post(0, 2)
+        mac_rev(mut a, 0)
+        if i == 0
+            a.veor(0, 0, 6)
+        a.ldr_q_post(1, 4)
+        mac_products(mut a, i == 0)
+    mac_reduce(mut a)
+    a.alu_ri("sub", 3, 3, 8)
+    a.b(again)
+    # The last one to seven blocks take the table's last entries.
+    a.bind(rest)
+    a.cbz(3, done)
+    a.shift_ri("lsl", 5, 3, 4)
+    a.alu_ri("add", 4, 0, 152)
+    a.alu_rr("sub", 4, 4, 5)
+    for r in [2, 3, 4]
+        a.vzero(r)
+    a.bind(step)
+    a.ldr_q_post(0, 2)
+    mac_rev(mut a, 0)
+    a.veor(0, 0, 6)
+    a.vzero(6)
+    a.ldr_q_post(1, 4)
+    mac_products(mut a, false)
+    a.alu_ri("subs", 3, 3, 1)
+    a.b_cond(NE, step)
+    mac_reduce(mut a)
+    a.bind(done)
+    mac_rev(mut a, 6)
+    a.str_q(6, 1, 0)
+    a.ret()
+    a.bind(kdata)
+    for w in [0, 0xc2000000, 0, 0]
+        a.word(w)
+
+## Add the product of v0 and v1 to v4:v3:v2, or put it there when it is the first.
+fn mac_products(mut a Asm, first bool)
+    a.vext(7, 1, 1, 8)
+    if first
+        a.pmull(2, 0, 1)
+        a.pmull(3, 0, 7)
+        a.pmull2(4, 0, 1)
+    else
+        a.pmull(5, 0, 1)
+        a.veor(2, 2, 5)
+        a.pmull(5, 0, 7)
+        a.veor(3, 3, 5)
+        a.pmull2(5, 0, 1)
+        a.veor(4, 4, 5)
+    a.pmull2(5, 0, 7)
+    a.veor(3, 3, 5)
+
+## y = v4:v3:v2 modulo the GCM polynomial.
+fn mac_reduce(mut a Asm)
+    a.vext(5, 3, 16, 8)
+    a.veor(4, 4, 5)
+    a.vext(5, 16, 3, 8)
+    a.veor(2, 2, 5)
+    for _ in 0..2
+        a.pmull(5, 2, 17)
+        a.vext(2, 2, 2, 8)
+        a.veor(2, 2, 5)
+    a.veor(6, 4, 2)
