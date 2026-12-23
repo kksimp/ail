@@ -1052,7 +1052,9 @@ fn tc_connect_full(o int, host str, alpn int, copt int) int
     for i in 0..4096
         store64(anchor + 8 * i, 0)
     store64(st + TS_ANCHOR, anchor)
-    ckey := "{host}|{str_at(load64(o + NET_PEER))}|{tco_alpn_key(alpn)}"
+    # std.net.113: options are part of the key even when they name no ALPN (`alpn` is then 0), or a
+    # session made with `verify = false` or other roots would be resumed by a checking connection.
+    ckey := "{host}|{str_at(load64(o + NET_PEER))}|{tco_alpn_key(if copt != 0 then copt else alpn)}"
     store64(st + TS_KEY, str_addr(ckey))
     mut psk := 0
     # Kind 4, scanned: the entry holds pointers to the ticket and the key, which a bytes block would
