@@ -41,13 +41,16 @@ fn q4kr_one(
     xs := bytes_slice(xt, xo, xo + q4kr_lanes(c) * 256 * nb)
     sxr := [sx[b * k + t0 + j] for b in 0..nb for j in 0..c]
     mut part := List[float]()
-    rows_q(kind, part, w, wo, xs, sxr, [], nb, ra.shl(32).bit_or(rb))
+    if kind == Q4K_ODD
+        rows_q4ko(part, w, wo, xs, sxr, nb, ra.shl(32).bit_or(rb))
+    else
+        rows_q(kind, part, w, wo, xs, sxr, [], nb, ra.shl(32).bit_or(rb))
     yd := load64(list_addr(ys) + 16)
     for r in ra..rb
         for j in 0..c
             storef(yd + 8 * (y0 + (r - r0) * k + t0 + j), part[(r - ra) * c + j])
 
-## Pushes rows `r0..r1` of the Q4_K (`kind` 2, 66 in singles) or Q5_K (4, 68) matrix `w` (from byte `wo`) against `k` tokens in runs,
+## Pushes rows `r0..r1` of the Q4_K (`kind` 2, 66 in singles, `Q4K_ODD` as `rows_q4_k_odd`) or Q5_K (4, 68) matrix `w` (from byte `wo`) against `k` tokens in runs,
 ## `(r1 - r0) * k` floats, element `row * k + token` (room made by the caller).
 fn rows_q4kr(
     kind int,
@@ -108,7 +111,7 @@ fn q4kr_kernel(
     y0 int,
 )
     q5 := kind == 4 or kind == 68
-    sf := kind >= 64
+    sf := kind == 66 or kind == 68
     # Singles (`rt.vec_rq4ks`, `rt.vec_rq5ks`): `sx` narrowed once (`4 k` bytes a super-block) and a chunk's sums made as
     # singles from +0.0 at `sc`, then widened into `ys` (exact).
     # In singles with AVX-512: rows in eights go to `vec_rq4kz` or `vec_rq5kz` (rows_q4kz.ail), whose scratch follows the sums.
@@ -174,6 +177,8 @@ fn q4kr_kernel(
                     vec_rq5k(blk)
                 else
                     vec_rq5k_a2(blk)
+            elif kind == Q4K_ODD
+                q4ko_kernel(blk)
             elif dp_z()
                 vec_rq4k_dz(blk)
             elif dp_ok()

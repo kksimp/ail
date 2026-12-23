@@ -24,28 +24,106 @@ pub fn limit(
     n := x.len() / channels
     if n == 0
         return x
-    # the gain each frame needs on its own
-    mut need := [1.0 for _ in 0..n]
+    # which 32-frame cells hold a frame over the ceiling
+    mut hot := [false for _ in 0..(n + HOP - 1) / HOP]
     mut over := false
     for i in 0..n
-        mut pk := 0.0
-        for c in 0..channels
-            a := x[i * channels + c].abs()
-            if a > pk
-                pk = a
-        if pk > ceiling
+        if frame_peak(x, channels, i) > ceiling
             over = true
-            need[i] = ceiling / pk
+            hot[i / HOP] = true
     if not over
         return x
-    env := envelope(need, rate, ceiling, lookahead_ms, release_ms)
+    la0 := (lookahead_ms / 1000.0 * rate.to_float()).to_int()
+    la := (if la0 > 1 then la0 else 1).min(n + HOP)
+    # the attack's box average is over the `la` frames ending `c0` after its own
+    la_avg := if la0 > 1 then la0 else 1
+    c0 := (la_avg - 1) / 2
+    ahead := c0.min(n)
+    a2 := (0.0 - HOP.to_float() / (release_ms / 1000.0 * rate.to_float())).exp()
+    # the song goes through in blocks of whole cells; `held` and `pre` (the sum of
+    # `held` before a frame) are rings that keep what the next block looks back at
+    block := HOP * 128.max(4 * la / HOP + 1)
+    mut size := 1024
+    while size < block.min(n) + 2 * la + ahead + 2
+        size *= 2
+    mask := size - 1
+    mut held := [1.0 for _ in 0..size]
+    mut pre := [0.0 for _ in 0..size]
+    mut sum := 0.0
+    mut made := 0
+    mut last_low := -1
+    mut cur := 1.0
+    mut g := [1.0 for _ in 0..HOP]
     mut out := x
-    for i in 0..n
-        e := env[i]
-        if e != 1.0
-            for c in 0..channels
-                out[i * channels + c] = x[i * channels + c] * e
+    mut s := 0
+    while s < n
+        e := (s + block).min(n)
+        upto := (e + ahead).min(n)
+        # `held`: each frame takes the least gain any frame within `la` of it needs
+        if made < upto
+            lo := (made - la).max(0)
+            hi := (upto + la).min(n)
+            mut near := false
+            for j in lo / HOP..(hi + HOP - 1) / HOP
+                if hot[j]
+                    near = true
+                    break
+            mut low := List[float]()
+            if near
+                mut need := [1.0 for _ in lo..hi]
+                for i in lo..hi
+                    pk := frame_peak(x, channels, i)
+                    if pk > ceiling
+                        need[i - lo] = ceiling / pk
+                low = min_filter(need, la)
+            for k in made..upto
+                h := if near then low[k - lo] else 1.0
+                if h < 1.0
+                    last_low = k
+                held[k & mask] = h
+                pre[k & mask] = sum
+                sum += h
+                pre[(k + 1) & mask] = sum
+            made = upto
+        quiet := last_low < 0 or last_low < s + c0 - la_avg + 1
+        for j in s / HOP..(e + HOP - 1) / HOP
+            start := j * HOP
+            end := (start + HOP).min(n)
+            mut floor := 1.0
+            if not quiet
+                # attack: the box average (frames outside count as 1), never above `held`
+                for i in start..end
+                    lo := i + c0 - la_avg + 1
+                    hi := i + c0
+                    a := if lo < 0 then 0 else lo
+                    b := if hi > n - 1 then n - 1 else hi
+                    ones := (la_avg - (b - a + 1)).to_float()
+                    avg := (pre[(b + 1) & mask] - pre[a & mask] + ones) / la_avg.to_float()
+                    h := held[i & mask]
+                    gain := if avg < h then avg else h
+                    g[i - start] = gain
+                    if gain < floor
+                        floor = gain
+            # release: back toward 1 along an exponential, on the 32-frame grid
+            cur = if floor <= cur then floor else 1.0 - (1.0 - cur) * a2
+            if quiet and (cur - 1.0).abs() < 0.0000001
+                continue
+            for i in start..end
+                gi := if quiet then 1.0 else g[i - start]
+                env := if cur < gi then cur else gi
+                if (env - 1.0).abs() >= 0.0000001
+                    for c in 0..channels
+                        out[i * channels + c] = x[i * channels + c] * env
+        s = e
     out
+
+fn frame_peak(x List[float], channels int, i int) float
+    mut pk := 0.0
+    for c in 0..channels
+        a := x[i * channels + c].abs()
+        if a > pk
+            pk = a
+    pk
 
 ## `limit` on a clip (std.audio.19).
 pub fn limit_clip(
@@ -62,57 +140,6 @@ pub fn limit_clip(
         lookahead_ms: lookahead_ms,
         release_ms: release_ms,
     ))
-
-## The gain per frame for the per-frame needs `need`.
-fn envelope(
-    need List[float],
-    rate int,
-    ceiling float,
-    lookahead_ms float,
-    release_ms float,
-) List[float]
-    n := need.len()
-    la0 := (lookahead_ms / 1000.0 * rate.to_float()).to_int()
-    la := if la0 > 1 then la0 else 1
-    # each frame takes the least gain within `la` frames either side
-    held := min_filter(need, la)
-    # attack: a box average of `la` frames (frames outside count as 1), never above `held`
-    c0 := (la - 1) / 2
-    mut pre := [0.0 for _ in 0..n + 1]
-    for i in 0..n
-        pre[i + 1] = pre[i] + held[i]
-    mut g := [1.0 for _ in 0..n]
-    for i in 0..n
-        lo := i + c0 - la + 1
-        hi := i + c0
-        a := if lo < 0 then 0 else lo
-        b := if hi > n - 1 then n - 1 else hi
-        ones := (la - (b - a + 1)).to_float()
-        avg := (pre[b + 1] - pre[a] + ones) / la.to_float()
-        g[i] = if avg < held[i] then avg else held[i]
-    # release: back toward 1 along an exponential, on a 32-frame grid
-    m := n / HOP + 1
-    mut gd := [1.0 for _ in 0..m]
-    for j in 0..m
-        start := j * HOP
-        if start < n
-            end := if start + HOP < n then start + HOP else n
-            mut lo2 := g[start]
-            for i in start + 1..end
-                if g[i] < lo2
-                    lo2 = g[i]
-            gd[j] = lo2
-    a2 := (0.0 - HOP.to_float() / (release_ms / 1000.0 * rate.to_float())).exp()
-    mut cur := 1.0
-    mut env := [1.0 for _ in 0..n]
-    for j in 0..m
-        cur = if gd[j] <= cur then gd[j] else 1.0 - (1.0 - cur) * a2
-        start := j * HOP
-        end := if start + HOP < n then start + HOP else n
-        for i in start..end
-            e := if cur < g[i] then cur else g[i]
-            env[i] = if (e - 1.0).abs() < 0.0000001 then 1.0 else e
-    env
 
 ## For each `i`, the least of `r[i - h ..= i + h]` (the part inside `r`), by
 ## van Herk / Gil-Werman blocks: O(n) for any `h`.

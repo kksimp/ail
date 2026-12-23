@@ -1,0 +1,40 @@
+## std.crypto.12: AES-GCM over many blocks at once (the kernels of kernels_gcm.ail) gives what another
+## implementation gives. Every length from 0 to 699 bytes, then records and longer, each opened again; the two
+## hashes are of all the sealed values, made with OpenSSL (through Python's `cryptography`) from the same data.
+use std.crypto
+
+fn data(n int, seed int) bytes
+    mut xs := List[u8]()
+    mut v := seed * 7919 + 13
+    for _ in 0..n
+        v = (v * 1103515245 + 12345) % 2147483648
+        xs.push((v / 65536 % 256).to_u8())
+    bytes.from_list(xs)
+
+fn check(suite str, key_len int, want str)
+    key := crypto.aead_key(suite, data(key_len, 1))
+    mut all := List[bytes]()
+    mut opened := true
+    mut lens := [n for n in 0..700]
+    lens.extend([1024, 1025, 4097, 16384, 16385, 100001])
+    for n in lens
+        nonce := data(12, n)
+        plain := data(n, n + 5)
+        aad := data(if n < 700 then n % 41 else 200, n + 9)
+        s := crypto.aead_seal(suite, key, nonce, plain, aad)
+        if (crypto.aead_open(suite, key, nonce, s, aad) else b"no") != plain
+            opened = false
+        all.push(s)
+    print("{suite}: sealed {hash.sha256(bytes.concat(all)) == want}, opened {opened}")
+
+fn main()
+    check(
+        "TLS_AES_128_GCM_SHA256",
+        16,
+        "d97f18ab1d35283e59f98091238318a4ce53b90afc67f0664c9c361ce0b9c6d7",
+    )
+    check(
+        "TLS_AES_256_GCM_SHA384",
+        32,
+        "cb48911cd1554bf8916d78f592fd00acea7a95d02af3df5d85de00f881335010",
+    )

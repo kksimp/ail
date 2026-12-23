@@ -1,0 +1,189 @@
+## `rt.vec_rows4q8t_2s`, `_3s`, `_4s` and their kin (type.bytes.98): `rows_q8_0_s` (`_q4_` in the name: `rows_q4_0_s`) for
+## two to four tokens of one plane, four rows side by side: each block's weights are made ready once for every token, and
+## each token then costs what its products and its fold do. The definition is `rows4q8t_def` in
+## compiler/rt/native/rows_q8t.ail, with the words of `blk` and the layout `rt.vec_rows4q8t_in` gives the activations.
+## With AVX-VNNI a row's unsigned bytes (Q8_0: `w + 128`; Q4_0: the nibble `q`) meet each token by `vpdpbusd`; once the
+## four rows' sums are gathered (`vphaddd`) the block's `K * sum(x)` (`K` 128, 8) comes off. The AVX2 forms (`a`): Q4_0
+## the same by `vpmaddubsw` and `vpmaddwd` of 1; Q8_0 the weights' sizes (`vpabsb`; -128 is 128) against the activations
+## with the weights' signs (`vpsignb`), at most 2 * 128 * 127 a word: no saturation, and exact for activations other than
+## -128 (`rt.vec_rows4q8t_in` finds one, and the caller goes another way). So `v` is the exact sum of `rows_qs_def`, and
+## the fold is `q8r_fold_s`'s: `acc = fma(d, fma(sx, v, cx), acc)` in singles.
+## rdi = blk, rsi the block of row 0 (r8, r9, r10 = rb, 2 rb, 3 rb), r11 the rows two quads ahead (prefetched), rcx the
+## tokens' activations, r14 their `sx`, `cx` and `K * sum(x)`, r12 the blocks left; ymm0 to ymm3 a token's sums, ymm4 and
+## ymm5 scratch, ymm6 0x80 bytes, 1 words or 15 bytes, xmm7 the rows' `d`, xmm8 to xmm11 the tokens' accumulators, ymm12
+## to ymm15 the rows' weights.
+use codegen
+
+pub fn is_rows4q8t_kernel(name str) bool
+    name.starts_with("rt.vec_rows4q8t_")
+
+pub fn gen_rows4q8t_kernel(mut a Asm, name str)
+    if name == "rt.vec_rows4q8t_ok"
+        rows4_yes(mut a)
+        return
+    if name == "rt.vec_rows4q8t_in"
+        rows4q8t_in(mut a)
+        return
+    base := name.strip_prefix("rt.vec_rows4q8t_") else name
+    q4 := base.starts_with("q4_")
+    n := (if q4 then base.slice(3) else base).slice(0, 1).to_int() else 2
+    rows4q8t_kernel(mut a, n, not name.ends_with("a"), q4)
+
+fn rows4q8t_kernel(mut a Asm, toks int, vnni bool, q4 bool)
+    bs := if q4 then 18 else 34
+    a.push(F12)
+    a.push(F14)
+    if q4
+        # The shift counts of the nibbles (0 in the low lane, 4 in the high) at [rsp], 1 in every word at [rsp + 32].
+        a.alu_ri("sub", RSP, 64)
+        qs := [0, 0, 17179869188, 17179869188]
+        for i in 0..4
+            a.mov_ri(RAX, qs[i])
+            a.mov_mr(at(RSP, 8 * i), RAX)
+        a.mov_ri(RAX, 281479271743489)
+        for i in 4..8
+            a.mov_mr(at(RSP, 8 * i), RAX)
+        qmoe_splat(mut a, 6, 1085102592571150095)
+    elif vnni
+        qmoe_splat(mut a, 6, -9187201950435737472)
+    else
+        qmoe_splat(mut a, 6, 281479271743489)
+    a.mov_rm(R8, at(RDI, 56))
+    a.lea(R9, at_index(R8, R8, 1, 0))
+    a.lea(R10, at_index(R9, R8, 1, 0))
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(F14, at(RDI, 32))
+    a.mov_rm(F12, at(RDI, 24))
+    a.lea(R11, at_index(RSI, R8, 8, 0))
+    for t in 0..toks
+        a.vpd_rrr(87, 8 + t, 8 + t, 8 + t)
+    blk := a.label()
+    a.bind(blk)
+    a.prefetch(at(R11, 0), 1)
+    a.prefetch(at_index(R11, R8, 1, 0), 1)
+    a.prefetch(at_index(R11, R9, 1, 0), 1)
+    a.prefetch(at_index(R11, R10, 1, 0), 1)
+    for r in 0..4
+        w := 12 + r
+        if q4
+            a.vbroadcasti128_rm(w, q4r_row(r, 2))
+            a.vint_rm(1, 2, 69, w, w, at(RSP, 0))
+            a.vpand(1, w, w, 6)
+        elif vnni
+            a.vpxor_m(1, w, 6, q4r_row(r, 2))
+        else
+            a.vpabsb_m(1, w, q4r_row(r, 2))
+    # The four rows' `d` as singles (exact).
+    a.movzx16_rm(RAX, q4r_row(0, 0))
+    a.vmovq_xr(7, RAX)
+    for r in 1..4
+        a.q8r_pinsrw(7, q4r_row(r, 0), r)
+    a.q8r_cvtph2ps(7, 7)
+    for t in 0..toks
+        if not vnni and not q4
+            a.vmovdqu_rm(1, 4, at(RCX, 32 * t))
+        for r in 0..4
+            if vnni
+                a.vpxor(1, r, r, r)
+                a.vpdpbusd_m(1, r, 12 + r, at(RCX, 32 * t))
+            elif q4
+                a.vpmaddubsw_m(1, r, 12 + r, at(RCX, 32 * t))
+                a.vpmaddwd_m(1, r, r, at(RSP, 32))
+            else
+                a.vpsignb_m(1, 5, 4, q4r_row(r, 2))
+                a.vpmaddubsw(1, 5, 12 + r, 5)
+                a.vpmaddwd(1, r, 5, 6)
+        a.vphaddd(1, 0, 0, 1)
+        a.vphaddd(1, 2, 2, 3)
+        a.vphaddd(1, 0, 0, 2)
+        a.vextracti128_hi(1, 0)
+        a.vpaddd(0, 0, 0, 1)
+        if vnni or q4
+            a.vpbroadcastd_m(0, 1, at(F14, 4 * (2 * toks + t)))
+            a.vpsubd(0, 0, 0, 1)
+        a.rqf_cvtdq2ps(0, 0, 0)
+        a.vbroadcastss_m(0, 1, at(F14, 4 * t))
+        a.vbroadcastss_m(0, 2, at(F14, 4 * (toks + t)))
+        a.rqf_fmadd213ps_rr(0, 0, 1, 2)
+        a.rqf_fmadd231ps_rr(0, 8 + t, 7, 0)
+    a.alu_ri("add", RSI, bs)
+    a.alu_ri("add", R11, bs)
+    a.alu_ri("add", RCX, 32 * toks)
+    a.alu_ri("add", F14, 12 * toks)
+    a.alu_ri("sub", F12, 1)
+    a.jcc(CC_NE, blk)
+    a.mov_rm(RAX, at(RDI, 40))
+    for t in 0..toks
+        a.vmovups_mr128(at(RAX, 16 * t), 8 + t)
+    a.vzeroupper()
+    if q4
+        a.alu_ri("add", RSP, 64)
+    a.pop(F14)
+    a.pop(F12)
+    a.ret()
+
+## One token's activations out of its lane for the kernels above, block after block (`blk`'s words are listed at
+## `vec_rows4q8t_in` in compiler/rt/native/rows_q8t.ail): its 32 bytes, its `sx` and `cx` as singles (rounded to nearest)
+## and `K * sum(x)` (exact), and whether a byte is -128. rsi the lane (r8 = the bytes between its groups of four, r9 =
+## 3 r8), rcx and r10 the bytes out and their step, r11 `sx`, r14 `cx`, r15 their step, rbx the numbers out and r12 their
+## step, r13 the bytes between a block's `sx`, `cx` and sum, rdx the blocks left; ymm3 1 in every byte, ymm4 `K` in every
+## word, ymm5 0x80 bytes, ymm6 the bytes that are -128.
+fn rows4q8t_in(mut a Asm)
+    for r in [RBX, F12, F13, F14, F15]
+        a.push(r)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(R8, at(RDI, 8))
+    a.lea(R9, at_index(R8, R8, 2, 0))
+    a.mov_rm(RDX, at(RDI, 16))
+    a.mov_rm(RCX, at(RDI, 24))
+    a.mov_rm(R10, at(RDI, 32))
+    a.mov_rm(R11, at(RDI, 40))
+    a.mov_rm(F15, at(RDI, 48))
+    a.mov_rm(F14, at(RDI, 56))
+    a.mov_rm(RBX, at(RDI, 64))
+    a.mov_rm(F12, at(RDI, 72))
+    a.mov_rm(F13, at(RDI, 88))
+    a.vpbroadcastq_m(1, 4, at(RDI, 96))
+    qmoe_splat(mut a, 3, 72340172838076673)
+    qmoe_splat(mut a, 5, -9187201950435737472)
+    a.vpxor(1, 6, 6, 6)
+    blk := a.label()
+    a.bind(blk)
+    for h in 0..2
+        a.vmovss_rm(h, at(RSI, 0))
+        a.iq3_vpinsrd_m(h, h, at_index(RSI, R8, 1, 0), 1)
+        a.iq3_vpinsrd_m(h, h, at_index(RSI, R8, 2, 0), 2)
+        a.iq3_vpinsrd_m(h, h, at_index(RSI, R9, 1, 0), 3)
+        a.lea(RSI, at_index(RSI, R8, 4, 0))
+    a.vinserti128(0, 0, 1, 1)
+    a.vmovdqu_mr(1, at(RCX, 0), 0)
+    a.vpcmpeqb(1, 1, 0, 5)
+    a.vpor(1, 6, 6, 1)
+    a.vpmaddubsw(1, 0, 3, 0)
+    a.vpmaddwd(1, 0, 0, 4)
+    a.vextracti128_hi(1, 0)
+    a.vpaddd(0, 0, 0, 1)
+    a.vpshufd(0, 1, 0, 78)
+    a.vpaddd(0, 0, 0, 1)
+    a.vpshufd(0, 1, 0, 177)
+    a.vpaddd(0, 0, 0, 1)
+    a.vmovss_mr(at_index(RBX, F13, 2, 0), 0)
+    a.vmovsd_rm(1, at(R11, 0))
+    a.vcvtpd2ps128(1, 1)
+    a.vmovss_mr(at(RBX, 0), 1)
+    a.vmovsd_rm(1, at(F14, 0))
+    a.vcvtpd2ps128(1, 1)
+    a.vmovss_mr(at_index(RBX, F13, 1, 0), 1)
+    a.alu_rr("add", RCX, R10)
+    a.alu_rr("add", R11, F15)
+    a.alu_rr("add", F14, F15)
+    a.alu_rr("add", RBX, F12)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, blk)
+    a.vpmovmskb(1, RAX, 6)
+    a.mov_mr(at(RDI, 80), RAX)
+    a.vzeroupper()
+    for r in [F15, F14, F13, F12, RBX]
+        a.pop(r)
+    a.ret()

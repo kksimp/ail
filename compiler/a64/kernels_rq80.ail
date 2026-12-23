@@ -10,7 +10,8 @@
 ## `nb`. v0 and v1 weights, v7 activations, v8 to v15 the accumulators (callee-saved: `kernel_keeps_d`), v16 to v19 the
 ## sums, v24 to v27 scratch, v28 `d`. `rt.vec_rq85` (Q5_0), `rt.vec_rq8n` (IQ4_NL) and `rt.vec_rq8x` (IQ4_XS, eight blocks
 ## a step) are the same loop over their own blocks, the weights decoded in place into v0 and v1 by `rq80_weights`
-## (constants in v2 to v6, v29 to v31 scratch). `rt.vec_rq80f`, `_rq84f`, `_rq85f` and `_rq8nf` (type.bytes.98) fold in singles,
+## (constants in v2 to v6, v29 to v31 scratch). `rt.vec_rq80f`, `_rq84f`, `_rq85f`, `_rq8nf` and
+## `rt.vec_rqmxf` (MXFP4) (type.bytes.98) fold in singles,
 ## four tokens a register in v8 up: `acc = fma(d, fma(sx, v, cx), acc)` (definition `rq8x_def_s`).
 use codegen
 
@@ -28,14 +29,16 @@ fn is_rq80_kernel(name str) bool
         or name == "rt.vec_rq84f"
         or name == "rt.vec_rq85f"
         or name == "rt.vec_rq8nf"
+        or name == "rt.vec_rqmxf"
 
-## The format of the kernel `name`: 1 Q8_0, 0 Q4_0, 7 Q5_0, 9 IQ4_NL, 10 IQ4_XS, 11 TQ2_0, 12 IQ4_XS-K (`rows_iq4_xs_k`),
+## The format of the kernel `name`: 1 Q8_0, 0 Q4_0, 7 Q5_0, 8 MXFP4 (in singles only), 9 IQ4_NL, 10 IQ4_XS, 11 TQ2_0, 12 IQ4_XS-K (`rows_iq4_xs_k`),
 ## 13 Q4_1, 14 Q5_1.
 fn rq80_kind(name str) int
     match name
         "rt.vec_rq84" | "rt.vec_rq84f" => 0
         "rt.vec_rq85" | "rt.vec_rq85f" => 7
         "rt.vec_rq8n" | "rt.vec_rq8nf" => 9
+        "rt.vec_rqmxf" => 8
         "rt.vec_rq8x" => 10
         "rt.vec_rq8xk" => 12
         "rt.vec_rq41" => 13
@@ -48,6 +51,7 @@ fn rq80_stride(kind int) int
     match kind
         0 => 18
         7 => 22
+        8 => 17
         9 => 18
         10 => 136
         12 => 136
@@ -80,6 +84,9 @@ fn rq80_consts(mut a Asm, kind int)
         a.vdup16b_w(6, 9)
     elif kind == 0
         qmoe_const(mut a, 3, -283686952306184, 506097522914230528)
+    elif kind == 8
+        # `bq_mxv` of each nibble.
+        qmoe_const(mut a, 3, 866949542568919296, -794609369730842880)
     else
         qmoe_const(mut a, 3, -654466911485192063, 8167635493787864321)
 
@@ -94,6 +101,7 @@ fn rq80_weights(mut a Asm, kind int, k int)
         return
     qs := match kind
         7 => 6
+        8 => 1
         0 => 2
         9 => 2
         13 => 4
@@ -277,6 +285,12 @@ fn rq80_block(mut a Asm, kind int, sf bool, tw int, k int)
             return
         a.scvtf(29, 14)
         a.fop("fmul", 28, 28, 29)
+    elif kind == 8
+        # `2^(e - 128)` of the block's first byte `e`, the double's exponent bits (a single exactly).
+        a.ldrb_off(12, 6, 0)
+        a.alu_ri("add", 12, 12, 895)
+        a.shift_ri("lsl", 12, 12, 52)
+        a.fmov_dx(28, 12)
     else
         a.cbz(13, half)
         a.ldr_d(28, 14, 0)

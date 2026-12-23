@@ -97,7 +97,7 @@ been verified to do. Update it in the same change as the code.
 
 - AES-GCM uses AES-NI and PCLMULQDQ on x86-64 and the AES and PMULL
   instructions on ARM64 (macOS always, Linux when AT_HWCAP reports AES and PMULL; `compiler/rt/native/tls_aes_hw.ail`,
-  `compiler/x64/kernels_aes.ail`); elsewhere it runs the bit-sliced code,
+  `compiler/x64/kernels_aes.ail`, `kernels_gcm.ail`); elsewhere it runs the bit-sliced code,
   about 10 MB/s (ChaCha20-Poly1305 about 290 MB/s; Linux x86-64, release
   build). `tools/native-tls/aes-bench.sh` measures it. Hardware AES-128-GCM
   seal plus open, in MB/s (other load was running on the Mac, so the Mac

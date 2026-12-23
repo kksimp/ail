@@ -12,7 +12,8 @@
 ## A key schedule `ak`: the round count at 0, H as two big-endian words at 8
 ## and 16, then eight mask words per round key from 24. For the hardware
 ## kernels (tls_aes_hw.ail) it also holds the round keys in FIPS 197 byte
-## order, H in GCM byte order, and a flag that says the kernels are in use.
+## order, H in GCM byte order, a flag that says the kernels are in use (2: also
+## those on 256-bit registers), and H^8 down to H^1 as `aes_powers` makes them.
 
 AK_NR := 0
 AK_HHI := 8
@@ -21,8 +22,9 @@ AK_RK := 24
 AK_HW := 984
 AK_HWH := 1224
 AK_HWF := 1240
+AK_HT := 1248
 ## Bytes of a key schedule.
-AK_SIZE := 1248
+AK_SIZE := 1376
 
 # Scratch for one SubBytes (aes_sbox): five field elements and a product area.
 AS_A := 0
@@ -34,12 +36,14 @@ AS_T := 320
 AS_SIZE := 464
 
 # Scratch of one call, in this thread's `OS_AES` area: a padded last part (128 bytes), the key stream and its counter
-# blocks (512), the tag's working blocks (64), the tag expected (16) and the header protection block (64).
+# blocks (512), the tag's working blocks (64), the tag expected (16), the header protection block (64) and the first
+# counter block of a call (16).
 AT_PAD := 0
 AT_KS := 128
 AT_TAG := 640
 AT_WANT := 704
 AT_HP := 720
+AT_CB := 784
 
 fn aes_rep(m int) int
     m.bit_or(m.shl(16)).bit_or(m.shl(32)).bit_or(m.shl(48))
@@ -247,7 +251,7 @@ fn aes_setup(ak int, key int, klen int)
             store8(ks + 4 * i + j, load8(ks + 4 * (i - nk) + j).bit_xor(t.shr(8 * j).bit_and(255)))
     copy_bytes(ak + AK_HW, ks, 16 * (nr + 1))
     hw := aes_hw_on()
-    store64(ak + AK_HWF, if hw then 1 else 0)
+    store64(ak + AK_HWF, aes_hw_kind())
     # The bit-sliced round keys serve only the software cipher.
     for r in 0..(if hw then 0 else nr + 1)
         for i in 0..8
@@ -263,6 +267,27 @@ fn aes_setup(ak int, key int, klen int)
     store64(ak + AK_HHI, hash_be(zero + 16, 8))
     store64(ak + AK_HLO, hash_be(zero + 24, 8))
     copy_bytes(ak + AK_HWH, zero + 16, 16)
+    if hw
+        aes_powers(ak, zero)
+
+## The table of `aes_hw_gmac`: entry `i` of the eight at `AK_HT` is H^(8 - i), byte-reversed and times x in the
+## GCM field, so the kernel's products need no shift. `sc` has 32 bytes of scratch, the first 16 of them zero.
+fn aes_powers(ak int, sc int)
+    y := sc + 16
+    copy_bytes(y, ak + AK_HWH, 16)
+    for i in 0..8
+        if i > 0
+            aes_hw_ghash(ak + AK_HWH, y, sc, 1)
+        hi := hash_be(y, 8)
+        lo := hash_be(y + 8, 8)
+        # The bit shifted out comes back as the polynomial, under a mask.
+        m := 0 - hi.shr(63).bit_and(1)
+        t := ak + AK_HT + 16 * (7 - i)
+        store64(t, lo.shl(1).bit_xor(m.bit_and(1)))
+        store64(
+            t + 8,
+            hi.shl(1).bit_or(lo.shr(63).bit_and(1)).bit_xor(m.bit_and(-4467570830351532032)),
+        )
 
 fn aes_lsr1(x int) int
     x.shr(1).bit_and(9223372036854775807)
@@ -296,7 +321,10 @@ fn aes_ghash_hw(ak int, yp int, p int, n int)
     # The kernel takes the hash as 16 big-endian bytes: turned so in place, and back.
     hash_put_be(yp, load64(yp), 8)
     hash_put_be(yp + 8, load64(yp + 8), 8)
-    aes_hw_ghash(ak + AK_HWH, yp, p, n)
+    if load64(ak + AK_HWF) == 2
+        aes_hw_gmacw(ak + AK_HWH, yp, p, n)
+    else
+        aes_hw_gmac(ak + AK_HWH, yp, p, n)
     store64(yp, hash_be(yp, 8))
     store64(yp + 8, hash_be(yp + 8, 8))
 
@@ -319,11 +347,12 @@ fn aes_ghash_data(ak int, yp int, p int, n int)
 ## CTR keystream from counter `ctr0` for the 12-byte `nonce`, XORed over
 ## `n` bytes of `src` into `dst`.
 fn aes_ctr(ak int, nonce int, ctr0 int, src int, n int, dst int, sc int)
-    # With the AES instructions the key stream is made 256 bytes a call; `aes_blocks`
-    # takes at most 64 bytes without them. `src` may be `dst` (sealing in place).
-    mut span := if load64(ak + AK_HWF) != 0 then 256 else 64
-    if n < span
-        span = (n + 15) / 16 * 16
+    # `src` may be `dst` (sealing in place).
+    if load64(ak + AK_HWF) != 0
+        aes_ctr_hw(ak, nonce, ctr0, src, n, dst)
+        return
+    # `aes_blocks` takes at most 64 bytes.
+    span := 64
     ks := os_scratch(OS_AES + AT_KS)
     cb := ks + span
     mut done := 0
@@ -344,6 +373,29 @@ fn aes_ctr(ak int, nonce int, ctr0 int, src int, n int, dst int, sc int)
             store8(dst + done + i, load8(src + done + i).bit_xor(load8(ks + i)))
             i += 1
         done += k
+
+## `aes_ctr` through the hardware kernels: the whole blocks in one call, a last part through a padded copy.
+fn aes_ctr_hw(ak int, nonce int, ctr0 int, src int, n int, dst int)
+    cb := os_scratch(OS_AES + AT_CB)
+    copy_bytes(cb, nonce, 12)
+    hash_put_be(cb + 12, ctr0.bit_and(4294967295), 4)
+    nr := load64(ak + AK_NR)
+    rk := ak + AK_HW
+    whole := n / 16
+    if load64(ak + AK_HWF) == 2
+        aes_hw_ctrw(rk, nr, cb, src, whole, dst)
+    else
+        aes_hw_ctr(rk, nr, cb, src, whole, dst)
+    left := n % 16
+    if left == 0
+        return
+    hash_put_be(cb + 12, (ctr0 + whole).bit_and(4294967295), 4)
+    pad := os_scratch(OS_AES + AT_PAD)
+    store64(pad, 0)
+    store64(pad + 8, 0)
+    copy_bytes(pad, src + 16 * whole, left)
+    aes_hw_ctr(rk, nr, cb, pad, 1, pad)
+    copy_bytes(dst + 16 * whole, pad, left)
 
 ## The GCM tag over `aad` and the ciphertext `ct` into `out` (16 bytes).
 fn aes_gcm_tag(ak int, nonce int, aad int, an int, ct int, cn int, out int, sc int)
@@ -379,6 +431,17 @@ fn aes_gcm_seal(ak int, nonce int, aad int, an int, pt int, n int, out int)
     sc := aes_scratch(ak)
     aes_ctr(ak, nonce, 2, pt, n, out, sc)
     aes_gcm_tag(ak, nonce, aad, an, out, n, out + n, sc)
+
+## Seal a TLS 1.3 record's inner plaintext, the `n` bytes at `pt` and then the type byte `ty`, to `out` (`n + 17`
+## bytes). The whole blocks are encrypted straight from `pt`; only the last part is copied, to stand before its type.
+fn aes_gcm_seal_typed(ak int, nonce int, aad int, an int, pt int, n int, ty int, out int)
+    sc := aes_scratch(ak)
+    w := n - n % 16
+    aes_ctr(ak, nonce, 2, pt, w, out, sc)
+    copy_bytes(out + w, pt + w, n - w)
+    store8(out + n, ty)
+    aes_ctr(ak, nonce, 2 + w / 16, out + w, n - w + 1, out + w, sc)
+    aes_gcm_tag(ak, nonce, aad, an, out, n + 1, out + n + 1, sc)
 
 ## Decrypt the `n` sealed bytes at `sealed` to `out` (`n - 16` bytes): 0 when
 ## the tag is good, -1 when not. The tag is checked before anything is decrypted.

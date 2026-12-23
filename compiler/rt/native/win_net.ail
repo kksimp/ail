@@ -218,7 +218,9 @@ fn wnet_poll(pf int, n int, ms int) int
     mut ps := 0
     if park
         ps = blocked_enter()
-    r := wnet_i32(import_call("WSAPoll", arr, n, ms, 0))
+    r := if ms != 0 and wnet_wants_write(pf, n) then wnet_poll_slices(arr, n, ms) else wnet_i32(
+        import_call("WSAPoll", arr, n, ms, 0),
+    )
     if park
         blocked_leave(ps)
     if r < 0
@@ -240,6 +242,36 @@ fn wnet_poll(pf int, n int, ms int) int
         e := load64(pf + 8 * i)
         store64(pf + 8 * i, e.bit_and(281474976710655).bit_or(o.shl(48)))
     r
+
+## Whether one of the `n` pollfds at `pf` waits to write.
+fn wnet_wants_write(pf int, n int) bool
+    for i in 0..n
+        if load64(pf + 8 * i).shr(32).bit_and(4) != 0
+            return true
+    false
+
+WIN_WRITE_SLICE_MS := 50
+
+## `WSAPoll` for a wait that includes writing, in slices of 1 ms doubling to
+## `WIN_WRITE_SLICE_MS`: on some Windows hosts one long `WSAPoll` does not wake when the socket
+## turns writable and waits out its whole time, while the next call sees it at once (#2996).
+## Allocates nothing: the caller is parked for the collector.
+fn wnet_poll_slices(arr int, n int, ms int) int
+    start := win_tick()
+    mut slice := 1
+    mut left := ms
+    while true
+        t := if ms < 0 or slice < left then slice else left
+        r := wnet_i32(import_call("WSAPoll", arr, n, t, 0))
+        if r != 0
+            return r
+        if ms >= 0
+            left = ms - (win_tick() - start)
+            if left <= 0
+                return 0
+        if slice < WIN_WRITE_SLICE_MS
+            slice *= 2
+    0
 
 ## Wait for a non-blocking connect on `s`: 1 when it finished (well or not, `wnet_soerr` says which),
 ## 0 on timeout, or a negative `errno`. `WSAPoll` does not report a refused connection on every Windows,
