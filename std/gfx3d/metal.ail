@@ -4,6 +4,7 @@
 ## at most four arguments after the receiver and selector. The frame is drawn
 ## off screen and read back, so the same code serves a window and a test.
 
+use std.env
 use std.gfx3d
 use std.image
 use std.mem
@@ -853,6 +854,12 @@ pub struct Metal
     sky_blank int = 0
     ## The selectors of the calls made for every draw.
     hot Hot
+    ## Whether the GPU draws in tiles and can keep a frame's 4 samples in the
+    ## tiles' own memory alone, and such a color and depth, made for the first
+    ## frame that no later pass reads; `AIL_3D_TILE_MEMORY=0` turns it off.
+    tiles bool = false
+    tile_color int = 0
+    tile_depth int = 0
 
 fn address(p *u8) int
     unsafe
@@ -1189,11 +1196,31 @@ pub fn open() Metal ! MetalError
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
         timings: none,
         hot: hot(),
+        tiles: tile_memory(device),
     )
 
+## Whether `device` is an Apple GPU, which shades a tile at a time in memory on
+## the chip (MTLGPUFamilyApple1 is 1001; a virtual machine's or another
+## maker's is not one).
+fn tile_memory(device int) bool
+    if (env.get("AIL_3D_TILE_MEMORY") else "") == "0"
+        return false
+    if (msg1(device, "respondsToSelector:", sel("supportsFamily:")) & 255) == 0
+        return false
+    (msg1(device, "supportsFamily:", 1001) & 255) != 0
+
 ## A texture of `format`: 4 samples and private to the GPU, or one sample that
-## the program can read.
-fn texture(device int, format int, w int, h int, samples int, read bool = false) int
+## the program can read. With `tile` its 4 samples live only in the tile being
+## drawn and take no memory of their own; nothing can load, store or read them.
+fn texture(
+    device int,
+    format int,
+    w int,
+    h int,
+    samples int,
+    read bool = false,
+    tile bool = false,
+) int
     desc := msg4(
         class_of("MTLTextureDescriptor"),
         "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
@@ -1208,7 +1235,8 @@ fn texture(device int, format int, w int, h int, samples int, read bool = false)
         # MTLTextureType2DMultisample is 4, MTLStorageModePrivate is 2.
         msg1(desc, "setTextureType:", 4)
         msg1(desc, "setSampleCount:", samples)
-        msg1(desc, "setStorageMode:", 2)
+        # MTLStorageModeMemoryless is 3.
+        msg1(desc, "setStorageMode:", if tile then 3 else 2)
     msg1(device, "newTextureWithDescriptor:", desc)
 
 ## A GPU surface another process can show: the IOSurface, its number, by which
@@ -1327,26 +1355,58 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
         self.color,
         self.resolved,
         self.zbuffer,
+        self.tile_color,
+        self.tile_depth,
         self.deep,
         self.shares,
         self.air,
     ].concat(self.glows)
         if old != 0
             msg0(old, "release")
+    self.color = 0
+    self.zbuffer = 0
+    self.tile_color = 0
+    self.tile_depth = 0
     self.deep = 0
     self.shares = 0
     self.air = 0
     self.glows = []
-    # Read by bloom (std.gfx3d.46).
-    self.color = texture(self.device, PIXEL_FORMAT, w, h, 4, read: true)
     self.resolved = texture(self.device, PIXEL_FORMAT, w, h, 1)
-    # Read by ambient occlusion (std.gfx3d.45).
-    self.zbuffer = texture(self.device, 252, w, h, 4, read: true)
     self.w = w
     self.h = h
-    if self.color == 0 or self.resolved == 0 or self.zbuffer == 0
+    if self.resolved == 0
         self.w = 0
         return MetalError(why: "std.gfx3d.8: cannot make a {w}x{h} frame")
+
+## The frame's 4-sample color and depth, made when first asked for. One that a
+## later pass reads or takes up again (`keep_color` for bloom, both for ambient
+## occlusion and shafts of light) is in memory. One that no pass does lives in
+## the tiles alone on a GPU that draws in tiles, which saves its memory, 32 MB
+## each at 1920 by 1080, and can never be written out by mistake.
+fn Metal.frame_pair(mut self, keep_color bool, keep_depth bool) (int, int) ! MetalError
+    mut color := 0
+    mut depth := 0
+    if self.tiles and not keep_color
+        if self.tile_color == 0
+            self.tile_color = texture(self.device, PIXEL_FORMAT, self.w, self.h, 4, tile: true)
+        color = self.tile_color
+    if self.tiles and not keep_depth
+        if self.tile_depth == 0
+            self.tile_depth = texture(self.device, 252, self.w, self.h, 4, tile: true)
+        depth = self.tile_depth
+    if color == 0
+        if self.color == 0
+            # Read by bloom (std.gfx3d.46).
+            self.color = texture(self.device, PIXEL_FORMAT, self.w, self.h, 4, read: true)
+        color = self.color
+    if depth == 0
+        if self.zbuffer == 0
+            # Read by ambient occlusion (std.gfx3d.45).
+            self.zbuffer = texture(self.device, 252, self.w, self.h, 4, read: true)
+        depth = self.zbuffer
+    if color == 0 or depth == 0
+        return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+    (color, depth)
 
 ## Copies `data` to the address `at` in one call (a loop of pointer writes made
 ## a frame that handed over a mesh or a picture take three to five frames' time).
@@ -2265,10 +2325,8 @@ fn Metal.run(
             behind = self.textures[t + 1]
     pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
-    msg1(first, "setTexture:", self.color)
     resolve := if target != 0 then target else self.resolved
     zs := msg0(pass_desc, "depthAttachment")
-    msg1(zs, "setTexture:", self.zbuffer)
     # MTLLoadActionClear is 2; the depth clears to 1.
     msg1(zs, "setLoadAction:", 2)
     # With ambient occlusion (std.gfx3d.45) the solid items' color and depth
@@ -2279,6 +2337,9 @@ fn Metal.run(
     # and the glow's last pass resolves it.
     glow := scene.bloom_block(w, h)
     last_resolve := if glow != none then 0 else resolve
+    frame_color, frame_depth := self.frame_pair(owed or glow != none, owed)?
+    msg1(first, "setTexture:", frame_color)
+    msg1(zs, "setTexture:", frame_depth)
     if glow != none
         self.hold_glow()?
     if aired
