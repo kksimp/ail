@@ -266,7 +266,6 @@ fn compress_unzip(archive str, dir str, at str)
     mut cp := zip_get32(d + eocd + 16)
     names := list_new(16)
     outs := list_new(16)
-    st := cz_words(8)
     mut total := 0
     for k in 0..count
         if cp + 4 > len
@@ -327,7 +326,8 @@ fn compress_unzip(archive str, dir str, at str)
             if method == 0
                 body = raw
             elif method == 8
-                cz_wr(st, 3, 0)
+                # A fresh reader for each entry: its position and bits belong to one stream (#3054).
+                st := cz_words(8)
                 got := cz_inflate_data(str_at(raw), st, "")
                 if cz_rd(st, 3) != 0
                     cz_error_text(

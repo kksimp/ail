@@ -144,13 +144,15 @@ fn fs_set_modified(path str, ms int, at str)
         return
     os_succeed()
 
-## Windows `read_link`: the print name of the symbolic link at the
+## Windows `read_link`: the target of the symbolic link or junction at the
 ## NUL-terminated UTF-8 `path`, as UTF-8 at `dst`; its length, or `-errno`
-## (-22 for a path that is not a symbolic link). The link is opened as
-## itself (`FILE_FLAG_OPEN_REPARSE_POINT`) and asked for its reparse data
-## (`FSCTL_GET_REPARSE_POINT`): the tag at 0, then for a symbolic link the
-## substitute name's offset and length at 8 and 10, the print name's at 12
-## and 14, and the names from 20, in UTF-16 with lengths in bytes.
+## (-22 for a path that is neither). The link is opened as itself
+## (`FILE_FLAG_OPEN_REPARSE_POINT`) and asked for its reparse data
+## (`FSCTL_GET_REPARSE_POINT`): the tag at 0, the substitute name's offset and
+## length at 8 and 10, the print name's at 12 and 14, and the names from 20 for
+## a symbolic link and from 16 for a mount point, in UTF-16 with lengths in
+## bytes. A junction (a mount point) is read by its substitute name, which the
+## system follows; its print name is free text that need not agree with it.
 fn fsattr_win_link(path int, dst int) int
     w := os_scratch(OS_WIN_A)
     if not win_wide(w, WIN_PATH_UNITS, path)
@@ -164,29 +166,42 @@ fn fsattr_win_link(path int, dst int) int
     store64(t, 0)
     ok := import_call("DeviceIoControl", h, 589992, 0, 0, rb, 16384, t, 0)
     import_call("CloseHandle", h, 0, 0, 0)
-    # Not a reparse point (error 4390), or one that is not a symbolic link.
-    if ok.bit_and(4294967295) == 0 or win_u32(rb) != 2684354572
+    # Not a reparse point (error 4390).
+    if ok.bit_and(4294967295) == 0
         return -22
+    tag := win_u32(rb)
+    # IO_REPARSE_TAG_SYMLINK and IO_REPARSE_TAG_MOUNT_POINT.
+    symlink := tag == 2684354572
+    if not symlink and tag != 2684354563
+        return -22
+    names := if symlink then 20 else 16
     mut off := load8(rb + 12) + 256 * load8(rb + 13)
     mut len := load8(rb + 14) + 256 * load8(rb + 15)
-    if len == 0
-        # No print name: the substitute name, without its `\??\` prefix.
+    if not symlink or len == 0
         off = load8(rb + 8) + 256 * load8(rb + 9)
         len = load8(rb + 10) + 256 * load8(rb + 11)
-        if len >= 8 and load8(rb + 20 + off) == 92 and load8(rb + 22 + off) == 63
-            off += 8
-            len -= 8
-    if len / 2 > WIN_PATH_UNITS or 20 + off + len > 16384
+        # `\??\C:\dir` is `C:\dir`; a volume or share keeps a prefix, as `\\?\`, to stay absolute.
+        if len >= 8
+            and names + off + len <= 16384
+            and load8(rb + names + off) == 92
+            and load8(rb + names + off + 2) == 63
+            if len >= 12 and load8(rb + names + off + 10) == 58
+                off += 8
+                len -= 8
+            else
+                win_put16(rb + names + off, 1, 92)
+    if len / 2 > WIN_PATH_UNITS or names + off + len > 16384
         return -36
     name := os_scratch(OS_WIN_B)
-    copy_bytes(name, rb + 20 + off, len)
+    copy_bytes(name, rb + names + off, len)
     win_put16(name, len / 2, 0)
     win_narrow(name, dst)
 
 ## `fs.read_link(path)` (std.fs.31): the target a symbolic link holds, as it
-## was written. A path that is not a link fails with kind `other` (EINVAL).
+## was written; on Windows also a junction's. A path that is neither fails with
+## kind `other` (EINVAL).
 fn fs_read_link(path str, at str) str
-    pol_fs(path, false, "fs.read_link")
+    pol_fs_link(path, "fs.read_link")
     p := os_cstr(OS_PATH_A, path)
     if p == 0
         os_fail_kind(K_NOT_FOUND)

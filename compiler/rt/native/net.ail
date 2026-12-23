@@ -195,6 +195,14 @@ fn net_sys_recv(fd int, p int, n int) int
         net_count(NS_IN, r)
     r
 
+## Whether a socket has a byte to read, without taking it (MSG_PEEK): 1, 0 at
+## the end, or a negative `errno`.
+fn net_sys_peek(fd int) int
+    p := alloc_raw(8, KIND_BYTES)
+    if target() == 3
+        return wnet_peek(fd, p)
+    syscall(os_pick(45, 207, 29), fd, p, 1, 2, 0, 0)
+
 fn net_sys_close(fd int)
     if target() == 3
         wnet_close(fd)
@@ -301,6 +309,8 @@ fn net_sys_send(fd int, p int, n int) int
 ## Wait for `events` (1 readable, 4 writable) on `fd` for `ms` milliseconds
 ## (negative: forever): 1 ready, 0 timed out, or a negative `errno`.
 fn net_wait(fd int, events int, ms int) int
+    if ms != 0
+        wait_flush()
     if not det_on()
         return net_poll_blocked(fd, events, ms)
     # On a deterministic schedule the task holds the turn, so it polls and
@@ -327,6 +337,7 @@ fn net_wait(fd int, events int, ms int) int
 fn net_wait_again(fd int, events int, ms int) int
     if det_on() or ms == 0 or load64(global(MULTI)) == 0 or worker_index() < 0
         return net_wait(fd, events, ms)
+    wait_flush()
     pr := park_wait_one(fd, events, ms, PARK_UNREADY.bit_or(PARK_TRUST))
     if pr != PARK_NO
         return pr
