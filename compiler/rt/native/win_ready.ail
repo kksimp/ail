@@ -239,10 +239,10 @@ fn wrdy_relisten(set int)
             continue
         i += 1
 
-## Take up to `RDY_MAX` completions from the port, waiting at most `ms`
+## Take up to `max` completions from the port, waiting at most `ms`
 ## (not negative): the tags to report are stored as words at `out`; their
 ## count, or a negative `errno`.
-fn wrdy_take(set int, out int, ms int) int
+fn wrdy_take(set int, out int, max int, ms int) int
     buf := alloc_raw(RDY_MAX * 32, KIND_BYTES)
     lock(set + WR_LOCK)
     if load64(set + WR_CLOSED) != 0 and out != 0
@@ -259,7 +259,7 @@ fn wrdy_take(set int, out int, ms int) int
     mut ps := 0
     if park
         ps = blocked_enter()
-    ok := import_call("GetQueuedCompletionStatusEx", port, buf, RDY_MAX, t, ms, 0)
+    ok := import_call("GetQueuedCompletionStatusEx", port, buf, max, t, ms, 0)
     code := import_call("GetLastError", 0, 0, 0, 0)
     if park
         blocked_leave(ps)
@@ -312,7 +312,7 @@ fn wrdy_take(set int, out int, ms int) int
 
 ## `rdy_wait_raw` on Windows: in slices, so a set closed by another task ends
 ## the wait.
-fn wrdy_wait(set int, out int, ms int) int
+fn wrdy_wait(set int, out int, max int, ms int) int
     deadline := if ms < 0 then -1 else win_tick() + ms
     while true
         mut slice := WR_SLICE_MS
@@ -320,7 +320,7 @@ fn wrdy_wait(set int, out int, ms int) int
             left := deadline - win_tick()
             if left < slice
                 slice = if left < 0 then 0 else left
-        r := wrdy_take(set, out, slice)
+        r := wrdy_take(set, out, max, slice)
         if r != 0 or (deadline >= 0 and win_tick() >= deadline)
             return r
     0
@@ -342,7 +342,7 @@ fn wrdy_close(set int)
         unlock(set + WR_LOCK)
         if not busy
             break
-        wrdy_take(set, 0, 5)
+        wrdy_take(set, 0, RDY_MAX, 5)
         rounds += 1
     lock(set + WR_LOCK)
     idle := load64(set + WR_WAITERS) == 0
