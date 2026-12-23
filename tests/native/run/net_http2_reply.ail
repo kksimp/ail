@@ -1,0 +1,174 @@
+# std.net.http2.13 and std.net.http2.19: `reply` sends a whole response, `respond_fields` takes a
+# list whose names may repeat (`set-cookie`), in both modes; with `ServeOpts.fields_only` a
+# parallel handler finds the request in `fields` alone. The client's window is 10 bytes, so the
+# 25-byte body waits for WINDOW_UPDATEs. Then 40 streams at once each get their own answer.
+use std.net.http2
+
+COOKIES := [
+    http2.Field(name: "Set-Cookie", value: "a=1"),
+    http2.Field(name: "set-cookie", value: "b=2"),
+    http2.Field(name: "connection", value: "close"),
+    http2.Field(name: "content-length", value: "7"),
+]
+
+fn on_stream(s http2.Stream)
+    if s.path == "/long"
+        s.reply(200, COOKIES, b"0123456789012345678901234") else err
+            print("long: {err}")
+        s.reply(200, COOKIES, b"again") else err
+            if err.kind != http2.H2Kind.Closed
+                print("twice: {err.kind}")
+    elif s.path == "/empty"
+        s.reply(204, [], b"") else err
+            print("empty: {err}")
+    elif s.path == "/parts"
+        s.respond_fields(200, COOKIES) else err
+            print("parts: {err}")
+        s.write(b"one") else err
+            print("write: {err}")
+        s.finish({"x-end": "yes"}) else err
+            print("finish: {err}")
+    elif s.path == "/bad"
+        s.reply(200, [http2.Field(name: "x", value: "a\r\nb: c")], b"x") else err
+            print("bad: {err.kind}")
+        s.reply(99, [], b"x") else err
+            print("status: {err.kind}")
+    else
+        line := "{s.method} {s.path} {s.headers.len()} {s.query.len()} {s.fields.len()}"
+        s.reply(200, [], line.to_bytes()) else err
+            print("other: {err}")
+
+fn serve_one(l net.Listener, opts http2.ServeOpts) ! net.NetError | http2.H2Error
+    conn := l.accept()?
+    http2.serve_streams_with(conn, opts, on_stream)?
+
+PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+fn request(target str) bytes
+    http2.encode([
+        http2.Field(name: ":method", value: "GET"),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: target),
+        http2.Field(name: ":authority", value: "localhost"),
+        http2.Field(name: "x-one", value: "1"),
+    ])
+
+struct Got
+    ty int
+    flags int
+    sid int
+    data bytes
+
+struct Client
+    conn net.Conn
+    buf bytes
+
+fn Client.complete(self) bool
+    if self.buf.len() < 9
+        return false
+    n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+    self.buf.len() >= 9 + n
+
+fn Client.next(mut self) Got ! net.NetError
+    while not self.complete()
+        chunk := self.conn.read_bytes(65536)?
+        if chunk.len() == 0
+            return Got(ty: -1, flags: 0, sid: 0, data: b"")
+        self.buf = self.buf + chunk
+    n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+    g := Got(
+        ty: self.buf[3].to_int(),
+        flags: self.buf[4].to_int(),
+        sid: self.buf.u32_be(5),
+        data: self.buf[9..9 + n],
+    )
+    self.buf = self.buf[9 + n..self.buf.len()]
+    g
+
+fn u32(v int) bytes
+    mut h := List[u8]()
+    h.push_u32_be(v)
+    bytes.from_list(h)
+
+fn Client.ask(mut self, mut d http2.Hpack, sid int, target str) ! net.NetError
+    self.conn.write_bytes(frame(1, 5, sid, request(target)))?
+    mut text := ""
+    while true
+        g := self.next()?
+        if g.ty < 0
+            print("closed early")
+            return
+        if g.ty == 1
+            fields := d.decode(g.data) else err
+                print("decode: {err}")
+                return
+            for f in fields
+                print("  {f.name}: {f.value}")
+        if g.ty == 0 and g.data.len() > 0
+            text = "{text}{g.data.text()}"
+            more := u32(g.data.len())
+            self.conn.write_bytes(frame(8, 0, sid, more) + frame(8, 0, 0, more))?
+        if (g.ty == 0 or g.ty == 1) and g.flags.bit_and(1) != 0
+            break
+    print("{target}: {text}")
+
+fn Client.many(mut self, first int, n int) int ! net.NetError
+    mut all := b""
+    for i in 0..n
+        all = all + frame(1, 5, first + i * 2, request("/{i}"))
+    self.conn.write_bytes(all)?
+    mut got := Map[int, str]()
+    mut ended := 0
+    while ended < n
+        g := self.next()?
+        if g.ty < 0
+            break
+        if g.ty == 0
+            got[g.sid] = "{got.get(g.sid) else ""}{g.data.text()}"
+            if g.data.len() > 0
+                self.conn.write_bytes(frame(8, 0, g.sid, u32(g.data.len())))?
+        if (g.ty == 0 or g.ty == 1) and g.flags.bit_and(1) != 0
+            ended += 1
+    mut right := 0
+    for i in 0..n
+        if (got.get(first + i * 2) else "").starts_with("GET /{i} ")
+            right += 1
+    right
+
+fn round(name str, opts http2.ServeOpts) !
+    print("-- {name}")
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    server := spawn serve_one(l, opts)
+    conn := net.connect("127.0.0.1", port)?
+    conn.set_timeout(5000)
+    mut c := Client(conn: conn, buf: b"")
+    mut d := http2.decoder()
+    c.conn.write_bytes(PREFACE + frame(4, 0, 0, b"\x00\x04\x00\x00\x00\x0a"))?
+    mut sid := 1
+    for target in ["/long", "/empty", "/parts", "/bad", "/q?a=1"]
+        c.ask(mut d, sid, target)?
+        sid += 2
+    print("{c.many(101, 40)?} of 40")
+    c.conn.write_bytes(frame(7, 0, 0, b"\x00\x00\x00\x00\x00\x00\x00\x00"))?
+    while true
+        g := c.next()?
+        if g.ty < 0
+            break
+    server.wait()?
+
+fn main() !
+    round("one at a time", http2.ServeOpts())?
+    round("parallel", http2.ServeOpts(parallel: true))?
+    round("fields only", http2.ServeOpts(parallel: true, fields_only: true))?
