@@ -13,6 +13,9 @@ use std.time
 ## Copies `n` bytes; the areas may overlap.
 extern c fn memmove(dst int, src int, n int) int
 
+## The address of the first byte of `b`, to copy from in one call.
+extern c "ail:rt" fn gpu_vec_addr(b bytes) int
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateInstance(info int, alloc int, out int) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkEnumeratePhysicalDevices(
@@ -1492,15 +1495,9 @@ fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int) ! VulkanError
         u32_at(region, 24, slice)
         for i, level in levels.enumerate()
             unsafe
-                dst := ptr_at(staging.map + offset)
-                # Eight bytes at a time: byte by byte is most of the cost of a
-                # picture repainted during play.
-                whole := level.pixels.len() / 8 * 8
-                wide := mem.cast(dst, 0.to_u64())
-                for k in 0..whole / 8
-                    wide.offset(k).write(level.pixels.u64_le(k * 8))
-                for k in whole..level.pixels.len()
-                    dst.offset(k).write(level.pixels[k])
+                # In one call: byte by byte is most of the cost of a picture
+                # handed over during play.
+                _ := memmove(staging.map + offset, gpu_vec_addr(level.pixels), level.pixels.len())
             i64_at(region, 0, offset)
             u32_at(region, 20, i)
             u32_at(region, 44, level.width)
@@ -1655,8 +1652,10 @@ fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
     uvs := self.float_block(if mapped then mesh.uvs else [0.0 for _ in 0..limit * 2])?
     # INDEX_BUFFER is 0x40.
     indices := block(self.device, self.physical, mesh.indices.len().max(1) * 4, 0x40)?
-    for i in 0..mesh.indices.len()
-        u32_at(indices.map, i * 4, mesh.indices[i])
+    mut packed := List[u8]()
+    for v in mesh.indices
+        packed.push_u32_le(v)
+    copy_bytes(indices.map, packed)
     low, high := mesh.bounds()
     joints := mesh.joint_count()
     mut skin := 0
@@ -1762,11 +1761,14 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
     self.hold_sparks(scene)?
     plan
 
+## Copies `data` to the address `at` in one call: a loop of pointer writes into
+## the GPU's memory took 12 ns a byte.
 fn copy_bytes(at int, data List[u8])
+    if data.len() == 0
+        return
+    held := bytes.from_list(data)
     unsafe
-        dst := ptr_at(at)
-        for i in 0..data.len()
-            dst.offset(i).write(data[i])
+        _ := memmove(at, gpu_vec_addr(held), held.len())
 
 ## The 128 bytes of push constants (see std.gfx3d.spirv): the matrix to clip
 ## space, then the light's.

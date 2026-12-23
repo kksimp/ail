@@ -69,6 +69,8 @@ if [ "${1:-linux}" = linux ]; then
 fi
 # The GPU's pictures against the CPU's: Vulkan on Linux, Metal on a Mac.
 run ./ail run tools/job3d/gpu.ail
+# A large world: what a frame costs, and a frame that hands over a mesh or a picture.
+run ./ail run tools/job3d/world.ail
 run ./ail check --no-tests tools/job3d/metal.ail
 if [ "${1:-linux}" = mac ]; then
     run ./ail run tools/job3d/metal.ail
