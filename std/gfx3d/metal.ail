@@ -229,6 +229,14 @@ SHADERS := """
             return float4(sky, f.flags.w > 1.5 ? 1.0 : f.flags.w);
         }
         int maps = int(in.mat.z + 0.5);
+        // The picture in patches 8 times its size (std.gfx3d.66,
+        // gfx3d.patch_tint): mat.z from 4096 up, in 255ths.
+        float patches = float(maps >> 12) / 255.0;
+        if (patches > 0.0) \{
+            float3 wide = picture.sample(smooth, in.uv * 0.125, gradient2d(dfdx(in.uv) * 0.125, dfdy(in.uv) * 0.125)).rgb;
+            float3 mean = max(picture.sample(smooth, in.uv, level(100.0)).rgb, float3(1.0 / 255.0));
+            sampled.rgb = saturate(sampled.rgb * (1.0 + patches * (wide / mean - 1.0)));
+        }
         // Ground layers (std.gfx3d.34): `picture` is the first, `bumps` the
         // weights, and mat.w how often the layers repeat.
         float4 weights = bumps.sample(smooth_bumps, in.uv);
@@ -269,7 +277,7 @@ SHADERS := """
         }
         // Light on the far side comes through by the item's `through`
         // (std.gfx3d.55): mat.z from 16 up, in 255ths.
-        float through = float(maps >> 4) / 255.0;
+        float through = float((maps >> 4) & 255) / 255.0;
         float sun_facing = -dot(n, in.dir);
         float lambert = max(0.0, sun_facing) + max(0.0, -sun_facing) * through;
         float share = 1.0;
@@ -882,6 +890,11 @@ pub struct Metal
     ## The same for the halos around lamps (std.gfx3d.59).
     haze int = 0
     haze_psos List[int] = []
+    ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
+    lamps_now List[gfx3d.PointLight] = []
+    ## Where the items were and what their records held, kept between frames
+    ## (`Scene.place`, `Scene.plan_kept`).
+    places gfx3d.Places
     ## What bloom needs (std.gfx3d.46): the pipelines of what is bright, of the
     ## blur and of the adding, and the two small pictures, of the frame's size
     ## over `gfx3d.BLOOM_SHRINK`.
@@ -1233,6 +1246,7 @@ pub fn open() Metal ! MetalError
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
         timings: none,
         hot: hot(),
+        places: gfx3d.Places(),
         tiles: tile_memory(device),
     )
 
@@ -1542,6 +1556,8 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
         if buffer != 0
             msg0(buffer, "release")
     self.loaded[handle] = buffers_of(self.device, mesh)
+    # Its box may differ: every item is placed again.
+    self.places.from.clear()
 
 ## A texture holding `tex` and all its sizes.
 fn upload(device int, tex gfx3d.Texture) int
@@ -2010,7 +2026,7 @@ fn Metal.encode_map(
         # reference.
         inner := mem.alloc(4, 4)
         port := mem.alloc(48, 0.to_u8())
-        for part in gfx3d.map_parts(scene, squares, plan, flip: true)
+        for part in gfx3d.map_parts(scene, squares, plan, flip: true, lamps: self.lamps_now)
             # Each square of the map in turn (std.gfx3d.43, .58); the outermost
             # four texels of the sun's stay empty (std.gfx3d.27).
             mut edges := List[u8]()
@@ -2174,7 +2190,7 @@ fn haze_values(block List[float], swap bool) List[float]
 ## `Scene.halo_pass`.
 fn Metal.encode_haze(self, command int, block List[float], frame int, swap bool, scene gfx3d.Scene)
     values := haze_values(block, swap)
-    lamps := lamp_values(scene.light.points)
+    lamps := lamp_values(self.lamps_now)
     unsafe
         held := mem.alloc(values.len() * 4, 0.to_u8())
         put_floats(held, values)
@@ -2281,7 +2297,7 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
     msg1(enc, "setFrontFacingWinding:", 1)
     if scene.light.shadows
         msg2(enc, "setFragmentTexture:atIndex:", self.map, 0)
-    values := lamp_values(scene.light.points)
+    values := lamp_values(self.lamps_now)
     unsafe
         lamp_block := mem.alloc(values.len() * 4, 0.to_u8())
         put_floats(lamp_block, values)
@@ -2491,31 +2507,39 @@ fn Metal.run(
     # culling and its records.
     boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
     bent := [mesh.joints > 0 for mesh in self.loaded]
-    placed := scene.placed(boxes, bent)
+    # Kept from frame to frame: only what moved is placed again, and the
+    # records of what stood still are copied (`Scene.plan_kept`).
+    scene.place(mut self.places, boxes, bent)
+    shadows := scene.light.shadows
+    if shadows
+        scene.reach(mut self.places, meshes)
+    spans := if shadows then self.places.reach else none
     mut seen := List[int]()
     sight := scene.camera.sight()
     for n in drawable
-        if placed.seen(n, sight)
+        if self.places.seen(n, sight)
             seen.push(n)
-    casters := scene.casters(drawable, boxes, bent, placed: placed)
-    plan := scene.plan(
+    casters := scene.casters(drawable, boxes, bent, placed: self.places, spans: spans)
+    self.lamps_now = scene.lamps_in_order()
+    plan := scene.plan_kept(
+        mut self.places,
         drawable,
         seen,
-        joints: [mesh.joints for mesh in self.loaded],
-        casters: casters,
-        placed: placed,
+        [mesh.joints for mesh in self.loaded],
+        casters,
+        ordered: self.lamps_now,
     )
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
-    shadows := scene.light.shadows
     lm := if shadows then scene.light_matrix(
         meshes,
         boxes: boxes,
-        placed: placed,
+        placed: self.places,
+        spans: spans,
     ) else gfx3d.identity()
-    squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: placed)
+    squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: self.places, spans: spans)
     slots := gfx3d.shadow_slots(squares, flip: true)
     # The shadow map has its own command buffer, so that its GPU time is known.
     mut first_command := command
