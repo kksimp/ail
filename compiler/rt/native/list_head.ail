@@ -1,0 +1,33 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## List copies with no list object (native.sroa.4, ADR 1718). A copy whose three header words go
+## straight into a struct field kept in place (mem.layout.7) needs only its element block: the code
+## generator reads the length from the source and calls one of these for the block
+## (mir/listhead.ail). The block is what `list_copy` would have made: the same kind, the same room
+## (the length; the shared empty block for no elements) and the same bytes.
+
+## The element block of a copy of `xs`, whose elements are `size` bytes.
+fn list_copy_data(xs List[int], size int) int
+    p := list_addr(xs)
+    n := load64(p)
+    atomic := size < 8 or list_data_atomic(p)
+    if n < 1
+        e := empty_data(if atomic then 1 else 0)
+        if e != 0
+            return e
+    c := if n < 1 then 1 else n
+    d := alloc_raw(size * c, if atomic then KIND_ATOMIC else KIND_LDATA)
+    copy_bytes(d, load64(p + 16), size * n)
+    d
+
+## The element block of a copy of `xs` and of the lists in it, `depth` levels down (`list_copy_deep`).
+## While the inner lists are copied the block is held by this frame alone, where the collector scans
+## it whole: every word is a list of the source or its copy.
+fn list_copy_deep_data(xs List[int], depth int, size int) int
+    d := list_copy_data(xs, 8)
+    for i in 0..load64(list_addr(xs))
+        inner := list_at(load64(d + 8 * i))
+        c := if depth > 1 then list_copy_deep(inner, depth - 1, size) else list_copy(inner, size)
+        store64(d + 8 * i, list_addr(c))
+    d
