@@ -254,6 +254,7 @@ fn lamps(
     n gfx3d.Vec3,
     p gfx3d.Vec3,
     sight gfx3d.Vec3,
+    through float = 0.0,
 )(gfx3d.Vec3, gfx3d.Vec3)
     mut lit := gfx3d.v3(0.0, 0.0, 0.0)
     mut mirrored := gfx3d.v3(0.0, 0.0, 0.0)
@@ -265,7 +266,7 @@ fn lamps(
             continue
         l := to.times(1.0 / far)
         facing := n.dot(l)
-        if facing <= 0.0
+        if facing <= 0.0 and through <= 0.0
             continue
         fade := (1.0 - far / lamp.reach) * (1.0 - far / lamp.reach)
         k := lamp.strength * fade
@@ -274,6 +275,10 @@ fn lamps(
             (lamp.color / 256 % 256).to_float() / 255.0 * k,
             (lamp.color % 256).to_float() / 255.0 * k,
         )
+        if facing <= 0.0
+            # From the far side, what comes through (std.gfx3d.55).
+            lit = lit.plus(color.times((0.0 - facing) * through))
+            continue
         lit = lit.plus(color.times(facing))
         if shine > 0.0
             mirrored = mirrored.plus(color.times(shine * highlight(n, l, sight, gloss)))
@@ -306,7 +311,9 @@ fn shade(
     around gfx3d.Texture? = none,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
-    mut lambert := light.diffuse * (if facing > 0.0 then facing else 0.0)
+    # Light on the far side comes through by the item's `through` (std.gfx3d.55).
+    through := item.let_through()
+    mut lambert := light.diffuse * (if facing > 0.0 then facing else (0.0 - facing) * through)
     if map.len() > 0 and lambert > 0.0
         lambert = lambert * visible(map, slots, s, lambert)
     sun := rgb_of(light.sun_color)
@@ -341,7 +348,7 @@ fn shade(
     r = r * left
     g = g * left
     b = b * left
-    added, mut mirrored := lamps(light.points, glint, polish, unit, at, sight)
+    added, mut mirrored := lamps(light.points, glint, polish, unit, at, sight, through: through)
     if light.mirror > 0.0 and glint > 0.0
         # The sky's light, mirrored (std.gfx3d.48).
         share, high := gfx3d.sky_mirror(unit.dot(sight), unit.y, sight.y, polish)
@@ -360,7 +367,7 @@ fn shade(
                 k * (light.ambient * sky.y - under.y * (1.0 - high)),
                 k * (light.ambient * sky.z - under.z * (1.0 - high)),
             ))
-    if glint > 0.0 and lambert > 0.0
+    if glint > 0.0 and lambert > 0.0 and facing > 0.0
         # The sun's highlight is as shadowed as its light.
         toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
         k := glint * lambert / facing * highlight(unit, toward, sight, polish)
@@ -669,6 +676,7 @@ fn fill_triangle(
                 or grade != none
                 or painting
                 or wetness > 0.0
+                or item.through > 0.0
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
             # What a graded frame adds in linear light; any other adds it after.

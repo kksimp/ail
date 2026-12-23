@@ -247,7 +247,11 @@ SHADERS := """
                 n = normalize(t * bump.x + up * bump.y + n * bump.z);
             }
         }
-        float lambert = max(0.0, -dot(n, in.dir));
+        // Light on the far side comes through by the item's `through`
+        // (std.gfx3d.55): mat.z from 16 up, in 255ths.
+        float through = float(maps >> 4) / 255.0;
+        float sun_facing = -dot(n, in.dir);
+        float lambert = max(0.0, sun_facing) + max(0.0, -sun_facing) * through;
         float share = 1.0;
         if (f.flags.x > 0.0 && lambert > 0.0) \{
             // The first square of the map that the place lies in, 8 texels
@@ -298,16 +302,20 @@ SHADERS := """
                 if (far >= reach || far <= 0.0) continue;
                 float3 l = to / far;
                 float facing = dot(n, l);
-                if (facing <= 0.0) continue;
+                if (facing <= 0.0 && through <= 0.0) continue;
                 float fade = (1.0 - far / reach) * (1.0 - far / reach);
                 float3 c = lamps[k].color.rgb * fade;
+                if (facing <= 0.0) \{
+                    added += c * (-facing * through);
+                    continue;
+                }
                 added += c * facing;
                 if (shine > 0.0) \{
                     float h = dot(n, normalize(l + sight));
                     if (h > 0.0) mirrored += c * shine * pow(h, gloss);
                 }
             }
-            if (shine > 0.0 && lambert > 0.0) \{
+            if (shine > 0.0 && sun_facing > 0.0) \{
                 float strength = length(in.dir);
                 float h = dot(n, normalize(sight - in.dir / strength));
                 if (h > 0.0) mirrored += in.sun * (shine * share * strength * pow(h, gloss));
