@@ -1,0 +1,95 @@
+## The parts the renderers share for shadows from lamps (std.gfx3d.58), halos
+## (.59), and what a picture mirrors (.57).
+
+use std.gfx3d
+
+fn close(a float, b float) bool
+    (a - b).abs() < 1.0e-6
+
+## Where `m` takes `p`: x, y and z over w.
+fn seen(m gfx3d.Mat4, p gfx3d.Vec3) gfx3d.Vec3
+    w := m.m[3] * p.x + m.m[7] * p.y + m.m[11] * p.z + m.m[15]
+    gfx3d.v3(
+        (m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z + m.m[12]) / w,
+        (m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z + m.m[13]) / w,
+        (m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z + m.m[14]) / w,
+    )
+
+fn main()
+    at := gfx3d.v3(1.0, 2.0, 3.0)
+    # A place off the middle of each side of the cube around the lamp lands
+    # where `cube_side` says, at the depth `lamp_depth` gives its distance.
+    mut faces := 0
+    mut flipped := 0
+    mut cameras := 0
+    for side in 0..6
+        way := gfx3d.cube_towards(side, 0.7, 0.4).times(4.0)
+        on, s, t := gfx3d.cube_side(way)
+        far := way.x.abs().max(way.y.abs()).max(way.z.abs())
+        p := at.plus(way)
+        q := seen(gfx3d.lamp_face(at, 8.0, side), p)
+        if on == side and close(q.x, 2.0 * s - 1.0) and close(q.y, 2.0 * t - 1.0) and close(
+            q.z,
+            gfx3d.lamp_depth(far, 8.0),
+        )
+            faces += 1
+        up := seen(gfx3d.lamp_face(at, 8.0, side, flip: true), p)
+        if close(up.x, q.x) and close(up.y, 0.0 - q.y) and close(up.z, q.z)
+            flipped += 1
+        # The side's camera sees the same place turned left to right.
+        cam := gfx3d.cube_camera(at, side)
+        r := seen(cam.view_proj, p)
+        if close(r.x, 1.0 - 2.0 * s) and close(r.y, 1.0 - 2.0 * t) and r.z > 0.0 and r.z < 1.0
+            cameras += 1
+    print("sides {faces} flipped {flipped} cameras {cameras}")
+    print("depth {close(gfx3d.lamp_depth(0.05, 8.0), 0.0)} {close(gfx3d.lamp_depth(8.0, 8.0), 1.0)}")
+    print("bias grows {gfx3d.lamp_bias(4.0, 0.1, 256) > gfx3d.lamp_bias(4.0, 1.0, 256)} {gfx3d.lamp_bias(8.0, 1.0, 256) > gfx3d.lamp_bias(4.0, 1.0, 256)}")
+    # Two texels of a side of 256 across 2 * 4 units.
+    print("shift {close(gfx3d.lamp_shift(4.0, 256), 2.0 * 8.0 / 256.0)}")
+
+    cam := gfx3d.camera(gfx3d.v3(0.0, 5.0, 9.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    box := gfx3d.box(1.0, 1.0, 1.0)
+    mut scene := gfx3d.scene(cam, [gfx3d.Instance(mesh: 0)], 0x000000)
+    print("plain {scene.lit_extras()} {scene.shadow_quarters()} {scene.mirrored() == none}")
+    scene.environment = 3
+    scene.sky = true
+    scene.light.bounce = 0.5
+    scene.light.shadows = true
+    lamp := gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 2.0, 0.0),
+        color: 0xff0000,
+        strength: 2.0,
+        reach: 6.0,
+    )
+    scene.light.points = [lamp, lamp, lamp]
+    scene.light.lamp_shadows = 2
+    all := gfx3d.EXTRA_LAMP_SHADOWS + gfx3d.EXTRA_SKY + gfx3d.EXTRA_BOUNCE
+    print("lit {scene.lit_extras() == all} {scene.shadow_quarters()} casting {scene.light.casting()}")
+    print("mirrors {scene.mirrored() else -1}")
+    scene.reflections = 5
+    print("mirrors {scene.mirrored() else -1}")
+
+    # The sun's square, then six for each lamp that casts, none over another.
+    lm := scene.light_matrix([box])
+    squares := scene.shadow_squares(lm, [box])
+    parts := gfx3d.map_parts(scene, squares, scene.plan([0], [0]))
+    mut apart := true
+    for i, a in parts.enumerate()
+        for b in parts[i + 1..]
+            if a.x < b.x + b.side
+                and b.x < a.x + a.side
+                and a.y < b.y + b.side
+                and b.y < a.y + a.side
+                apart = false
+    print("parts {parts.len()} of lamps {[p.lamp for p in parts if p.lamp == 1].len()} apart {apart}")
+
+    # Straight through a red lamp's halo: its color alone, `halo_share` of it.
+    eye := gfx3d.v3(0.0, 2.0, 10.0)
+    ahead := gfx3d.v3(0.0, 0.0, -1.0)
+    scene.light.points = [lamp]
+    print("no halo {scene.light.halo_light(eye, ahead, 100.0) == gfx3d.v3(0.0, 0.0, 0.0)}")
+    scene.light.points[0].halo = 0.5
+    glow := scene.light.halo_light(eye, ahead, 100.0)
+    share := gfx3d.halo_share(eye, ahead, 100.0, lamp.at, lamp.reach)
+    print("halo {close(glow.x, 2.0 * 0.5 * share)} {glow.x > 0.0} {glow.y == 0.0 and glow.z == 0.0}")
+    print("behind a wall before it {scene.light.halo_light(eye, ahead, 3.0).x == 0.0}")
