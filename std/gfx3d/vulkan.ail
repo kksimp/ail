@@ -42,6 +42,15 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateCommandPool(
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateCommandBuffers(dev int, info int, out int) i32
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateBuffer(dev int, info int, alloc int, out int) i32
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyBuffer(dev int, buf int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipeline(dev int, pipeline int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipelineLayout(dev int, layout int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyDescriptorSetLayout(
+    dev int,
+    layout int,
+    alloc int,
+)
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetBufferMemoryRequirements(dev int, buf int, out int)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateMemory(
@@ -104,6 +113,8 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateFramebuffer(
 ) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyFramebuffer(dev int, fb int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyShaderModule(dev int, module int, alloc int)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateShaderModule(
     dev int,
@@ -350,11 +361,18 @@ pub struct Vulkan
     textures List[int]
     ## The image, memory, view and descriptor pool behind each of `textures`.
     held List[List[int]]
+    ## The buffer pictures go to the GPU through, and its size.
+    staging Block?
+    staging_bytes int
     instance int
     family int
     ## Whether the instance and device can present to a window.
     windows bool
     window Window?
+    ## The X connection windows are attached through, and its display's name. One
+    ## is kept: a new one for each attach would use up the server's clients.
+    connection int
+    connected str
     ## The timestamp queries of a frame (0 where the queue has none), the
     ## nanoseconds of a tick and the bits of a timestamp that count.
     stamps int
@@ -916,6 +934,26 @@ fn make_overlay_pipeline(device int, layout int, render_pass int) int ! VulkanEr
     cell := rec(8)
     unsafe
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+    # A window makes this pipeline anew at each size, so nothing may be left.
+    unsafe
+        vkDestroyShaderModule(device, vs, 0)
+        vkDestroyShaderModule(device, fs_module, 0)
+    for r in [
+        name,
+        stages,
+        vertex_input,
+        assembly,
+        viewport,
+        raster,
+        samples,
+        depth,
+        blend_attachment,
+        blend,
+        states,
+        changing,
+        a,
+    ]
+        release(r)
     take(cell)
 
 ## The timestamps a frame writes: its start, after the shadow map, at the first
@@ -1133,10 +1171,14 @@ pub fn open() Vulkan ! VulkanError
         texture_layout: texture_layout,
         textures: [],
         held: [],
+        staging: none,
+        staging_bytes: 0,
         instance: instance,
         family: family,
         windows: windows,
         window: none,
+        connection: 0,
+        connected: "",
         instances: none,
         instance_bytes: 0,
         bones: none,
@@ -1268,20 +1310,74 @@ fn Vulkan.float_block(self, values List[float]) Block ! VulkanError
     copy_bytes(made.map, data)
     made
 
-## Copies `tex` and all its sizes to an image on the GPU and returns the
-## descriptor set that names it.
-fn Vulkan.upload(self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
+## Writes the pictures of `tex` and all their sizes into the image `handle`,
+## which has that shape. `from` is the layout it is in: undefined 0 for a new one,
+## shader read 5.
+fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int) ! VulkanError
     count := tex.levels.len()
-    w := tex.levels[0].width
-    h := tex.levels[0].height
     mut pictures := [tex.levels]
     pictures.extend(tex.more)
+    slices := pictures.len()
     mut total := 0
     for levels in pictures
         for level in levels
             total += level.pixels.len()
-    # TRANSFER_SRC is 1.
-    staging := block(self.device, self.physical, total, 1)?
+    # One buffer is kept and grown: a new one for every picture costs more than
+    # the copy. TRANSFER_SRC is 1.
+    if total > self.staging_bytes
+        if old := self.staging
+            unsafe
+                vkDestroyBuffer(self.device, old.buffer, 0)
+                vkFreeMemory(self.device, old.memory, 0)
+        self.staging_bytes = 0
+        self.staging = block(self.device, self.physical, total, 1)?
+        self.staging_bytes = total
+    staging := self.staging else
+        return VulkanError(why: "std.gfx3d.10: there is no buffer for a picture")
+    region := rec(56)
+    u32_at(region, 16, 1)
+    u32_at(region, 28, 1)
+    u32_at(region, 52, 1)
+    self.begin()?
+    # Layouts: undefined 0, transfer destination 7, shader read 5. Transfer
+    # write is 0x1000, shader read 0x20; transfer stage 0x1000, fragment 0x80.
+    if from == 0
+        self.transition(handle, 0, 7, 0, 0x1000, 0x1, 0x1000, levels: count, layers: slices)
+    else
+        self.transition(handle, from, 7, 0x20, 0x1000, 0x80, 0x1000, levels: count, layers: slices)
+    mut offset := 0
+    for slice, levels in pictures.enumerate()
+        u32_at(region, 24, slice)
+        for i, level in levels.enumerate()
+            unsafe
+                dst := ptr_at(staging.map + offset)
+                # Eight bytes at a time: byte by byte is most of the cost of a
+                # picture repainted during play.
+                whole := level.pixels.len() / 8 * 8
+                wide := mem.cast(dst, 0.to_u64())
+                for k in 0..whole / 8
+                    wide.offset(k).write(level.pixels.u64_le(k * 8))
+                for k in whole..level.pixels.len()
+                    dst.offset(k).write(level.pixels[k])
+            i64_at(region, 0, offset)
+            u32_at(region, 20, i)
+            u32_at(region, 44, level.width)
+            u32_at(region, 48, level.height)
+            unsafe
+                vkCmdCopyBufferToImage(self.command, staging.buffer, handle, 7, 1, region)
+            offset += level.pixels.len()
+    self.transition(handle, 7, 5, 0x1000, 0x20, 0x1000, 0x80, levels: count, layers: slices)
+    unsafe
+        check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
+    self.submit()?
+    release(region)
+
+## Copies `tex` and all its sizes to an image on the GPU and returns the
+## descriptor set that names it.
+fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
+    count := tex.levels.len()
+    w := tex.levels[0].width
+    h := tex.levels[0].height
     a := info(14, 88)
     u32_at(a, 20, 1)
     # RGBA8 is 37.
@@ -1307,37 +1403,7 @@ fn Vulkan.upload(self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     release(requirements)
     unsafe
         check(vkBindImageMemory(self.device, handle, memory, 0), "vkBindImageMemory")?
-    region := rec(56)
-    u32_at(region, 16, 1)
-    u32_at(region, 28, 1)
-    u32_at(region, 52, 1)
-    self.begin()?
-    # Layouts: undefined 0, transfer destination 7, shader read 5. Transfer
-    # write is 0x1000, shader read 0x20; transfer stage 0x1000, fragment 0x80.
-    self.transition(handle, 0, 7, 0, 0x1000, 0x1, 0x1000, levels: count, layers: slices)
-    mut offset := 0
-    for slice, levels in pictures.enumerate()
-        u32_at(region, 24, slice)
-        for i, level in levels.enumerate()
-            unsafe
-                dst := ptr_at(staging.map + offset)
-                for k in 0..level.pixels.len()
-                    dst.offset(k).write(level.pixels[k])
-            i64_at(region, 0, offset)
-            u32_at(region, 20, i)
-            u32_at(region, 44, level.width)
-            u32_at(region, 48, level.height)
-            unsafe
-                vkCmdCopyBufferToImage(self.command, staging.buffer, handle, 7, 1, region)
-            offset += level.pixels.len()
-    self.transition(handle, 7, 5, 0x1000, 0x20, 0x1000, 0x80, levels: count, layers: slices)
-    unsafe
-        check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
-    self.submit()?
-    release(region)
-    unsafe
-        vkDestroyBuffer(self.device, staging.buffer, 0)
-        vkFreeMemory(self.device, staging.memory, 0)
+    self.fill(handle, tex, 0)?
     view_info := info(15, 80)
     i64_at(view_info, 24, handle)
     # VK_IMAGE_VIEW_TYPE_2D is 1, 2D_ARRAY 5.
@@ -1393,7 +1459,7 @@ fn Vulkan.upload(self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
         vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
     for r in [pool_size, pool_info, layouts, alloc, image_info, write]
         release(r)
-    (set, [handle, memory, view, pool])
+    (set, [handle, memory, view, pool, w, h, count, tex.anisotropy, slices])
 
 ## Uploads the textures not yet on the GPU, after the white one.
 fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
@@ -1418,6 +1484,13 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
     if at <= 0 or at >= self.textures.len()
         return
     old := self.held[at]
+    size := tex.levels[0]
+    # A picture of the same size is written into the image there is (std.gfx3d.30):
+    # no frame is in flight between calls.
+    if old[4] == size.width and old[5] == size.height and old[6] == tex.levels.len()
+        if old[7] == tex.anisotropy and old[8] == 1 + tex.more.len()
+            self.fill(old[0], tex, 5)?
+            return
     set, held := self.upload(tex)?
     self.textures[at] = set
     self.held[at] = held
@@ -2206,6 +2279,8 @@ struct Window
     pipeline int
     layout int
     set int
+    set_layout int
+    pool int
 
 extern c "libX11.so.6" fn XOpenDisplay(name *u8) int
 extern c "kernel32.dll" fn GetModuleHandleW(name int) int
@@ -2335,7 +2410,7 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdDraw(
 
 ## The surface of the native window `handle`: an X11 window on the display
 ## `display`, or a window handle on Windows.
-fn Vulkan.surface_of(self, handle int, display str) int ! VulkanError
+fn Vulkan.surface_of(mut self, handle int, display str) int ! VulkanError
     cell := rec(8)
     if (env.get("OS") else "") == "Windows_NT"
         # VkWin32SurfaceCreateInfoKHR.
@@ -2349,12 +2424,14 @@ fn Vulkan.surface_of(self, handle int, display str) int ! VulkanError
         # VkXlibSurfaceCreateInfoKHR.
         a := info(1000004000, 40)
         unsafe
-            name := mem.cstr(display)
-            connection := XOpenDisplay(name)
-            mem.free(name)
-            if connection == 0
+            if self.connection == 0 or self.connected != display
+                name := mem.cstr(display)
+                self.connection = XOpenDisplay(name)
+                self.connected = display
+                mem.free(name)
+            if self.connection == 0
                 return VulkanError(why: "std.gfx3d.10: cannot open the display {display}")
-            i64_at(a, 24, connection)
+            i64_at(a, 24, self.connection)
             i64_at(a, 32, handle)
             check(vkCreateXlibSurfaceKHR(self.instance, a, 0, cell), "vkCreateXlibSurfaceKHR")?
         release(a)
@@ -2417,7 +2494,7 @@ fn Vulkan.swapchain_of(self, surface int, w int, h int)(int, List[int], int, int
     (chain, images, pw, ph)
 
 ## The pipeline that draws the overlay buffer over a frame, and the set that names it.
-fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! VulkanError
+fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int, int, int) ! VulkanError
     # One storage buffer (type 7) for the fragment stage (0x10).
     binding := rec(24)
     u32_at(binding, 4, 7)
@@ -2433,6 +2510,8 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! Vulka
             "vkCreateDescriptorSetLayout",
         )?
     set_layout := read_i64(cell, 0)
+    release(binding)
+    release(set_info)
     pool_size := rec(8)
     u32_at(pool_size, 0, 7)
     u32_at(pool_size, 4, 1)
@@ -2449,13 +2528,17 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! Vulka
     layouts := rec(8)
     i64_at(layouts, 0, set_layout)
     alloc := info(34, 40)
-    i64_at(alloc, 16, take(pool_cell))
+    pool := take(pool_cell)
+    i64_at(alloc, 16, pool)
     u32_at(alloc, 24, 1)
     i64_at(alloc, 32, layouts)
     set_cell := rec(8)
     unsafe
         check(vkAllocateDescriptorSets(self.device, alloc, set_cell), "vkAllocateDescriptorSets")?
     set := take(set_cell)
+    release(pool_size)
+    release(pool_info)
+    release(alloc)
     buffer_info := rec(24)
     i64_at(buffer_info, 0, overlay.buffer)
     i64_at(buffer_info, 16, size)
@@ -2466,6 +2549,8 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! Vulka
     i64_at(write, 48, buffer_info)
     unsafe
         vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
+    release(buffer_info)
+    release(write)
     # The fragment shader's push constant is the buffer's width.
     push_range := rec(12)
     u32_at(push_range, 0, 0x10)
@@ -2483,7 +2568,10 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! Vulka
         )?
     layout := take(layout_cell)
     release(cell)
-    (make_overlay_pipeline(self.device, layout, self.render_pass)?, layout, set)
+    release(layouts)
+    release(push_range)
+    release(layout_info)
+    (make_overlay_pipeline(self.device, layout, self.render_pass)?, layout, set, set_layout, pool)
 
 ## Whether this Vulkan can present to a window.
 pub fn Vulkan.can_present(self) bool
@@ -2517,7 +2605,7 @@ pub fn Vulkan.attach(mut self, handle int, display str, w int, h int) ! VulkanEr
         clear := ptr_at(overlay.map)
         for i in 0..w * h * 4
             clear.offset(i).write(0.to_u8())
-    pipeline, layout, set := self.overlay_pipeline(overlay, w * h * 4)?
+    pipeline, layout, set, set_layout, pool := self.overlay_pipeline(overlay, w * h * 4)?
     self.window = Window(
         surface: surface,
         swapchain: chain,
@@ -2531,6 +2619,8 @@ pub fn Vulkan.attach(mut self, handle int, display str, w int, h int) ! VulkanEr
         pipeline: pipeline,
         layout: layout,
         set: set,
+        set_layout: set_layout,
+        pool: pool,
     )
 
 ## Replaces the overlay with the `w * h` premultiplied BGRA pixels at `src`.
@@ -2619,14 +2709,24 @@ fn Vulkan.renew(mut self) bool ! VulkanError
     self.window = next
     true
 
-## Lets go of the window, before the host takes it away.
+## Lets go of the window and of everything made for it, before the host takes it
+## away (std.gfx3d.35).
 pub fn Vulkan.detach(mut self)
     win := self.window else return
     unsafe
         _ := vkQueueWaitIdle(self.queue)
         vkDestroySwapchainKHR(self.device, win.swapchain, 0)
         vkDestroySurfaceKHR(self.instance, win.surface, 0)
+        vkDestroyFence(self.device, win.fence, 0)
+        vkDestroyPipeline(self.device, win.pipeline, 0)
+        vkDestroyPipelineLayout(self.device, win.layout, 0)
+        # The set goes with its pool.
+        vkDestroyDescriptorPool(self.device, win.pool, 0)
+        vkDestroyDescriptorSetLayout(self.device, win.set_layout, 0)
+        vkDestroyBuffer(self.device, win.overlay.buffer, 0)
+        vkFreeMemory(self.device, win.overlay.memory, 0)
     self.window = none
+    self.drop_target()
 
 ## Draws `scene` and shows it in the attached window at its next refresh. The
 ## pixels stay on the GPU. A frame the window cannot take just now (minimised,

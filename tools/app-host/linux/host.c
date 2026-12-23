@@ -1980,6 +1980,13 @@ static gboolean gfx_report(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+/* A 3D view asks with `fit`/`focus` false that the window keep its size and the keyboard stay where it is
+ * (std.gfx3d.35, std.gfx3d.36). */
+static gboolean jyes(const JVal *obj, const char *key) {
+    JVal *v = jget(obj, key);
+    return !(v && v->kind == J_BOOL && v->num == 0);
+}
+
 /* `{"t":"surface","id":I,"w":W,"h":H,"stride":S,"offset":O,"count":N,"path":P}` (std.gfx.8): map the file.
  * A surface that cannot be mapped is skipped, and the program then sees no `vsync` and fails with `no_host`. */
 static void surface_attach(const JVal *obj) {
@@ -2007,11 +2014,11 @@ static void surface_attach(const JVal *obj) {
      * canvas is exactly the surface, one point per pixel (std.gfx.6). */
     GtkWidget *cv = g_hash_table_lookup(by_id, id);
     if (cv) {
-        gtk_widget_grab_focus(cv);
+        if (jyes(obj, "focus")) gtk_widget_grab_focus(cv);
         int border = edge_tree ? 0 : 8;
         int bar = 0; /* the menu bar takes its height from the window, not from the surface */
         if (gtk_widget_get_visible(menubar)) gtk_widget_get_preferred_height(menubar, NULL, &bar);
-        gtk_window_resize(GTK_WINDOW(window), w + 2 * border, h + 2 * border + bar);
+        if (jyes(obj, "fit")) gtk_window_resize(GTK_WINDOW(window), w + 2 * border, h + 2 * border + bar);
         gtk_widget_queue_draw(cv);
         g_timeout_add(500, gfx_report, g_strdup(id));
     }
@@ -2037,6 +2044,7 @@ typedef struct {
     guchar *map, *base;
     size_t bytes;
     int w, h, stride, buf, asked;
+    double scale;             /* frame pixels for each point of the canvas (std.gfx3d.36) */
     unsigned gen;
     gboolean stale, told;
     GdkWindow *child;
@@ -2063,6 +2071,7 @@ static void gpu_overlay(Gpu *g, GtkWidget *cv) {
     if (!n) return;
     cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, g->w, g->h);
     cairo_t *cr = cairo_create(img);
+    cairo_scale(cr, g->scale, g->scale);
     paint_ops(n, cv, cr);
     cairo_destroy(cr);
     cairo_surface_flush(img);
@@ -2079,6 +2088,8 @@ static void gpu_overlay(Gpu *g, GtkWidget *cv) {
 static void gpu_place(Gpu *g, GtkWidget *cv) {
     GtkAllocation a;
     gtk_widget_get_allocation(cv, &a);
+    /* A canvas with a window of its own is the child's parent, so its place in the layout is not added again. */
+    if (gtk_widget_get_has_window(cv)) a.x = a.y = 0;
     gdk_window_move_resize(g->child, a.x, a.y, a.width, a.height);
 }
 
@@ -2147,13 +2158,14 @@ static void gpu_attach(const JVal *obj) {
     g->id = g_strdup(id);
     g->map = p; g->base = (guchar *)p + offset; g->bytes = bytes;
     g->w = w; g->h = h; g->stride = stride;
+    g->scale = jnum(obj, "scale") > 0 ? jnum(obj, "scale") : 1;
     if (!gpus) gpus = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, (GDestroyNotify)gpu_free);
     g_hash_table_replace(gpus, g->id, g);
     GtkWidget *cv = g_hash_table_lookup(by_id, id);
     if (cv) {
-        gtk_widget_grab_focus(cv);
+        if (jyes(obj, "focus")) gtk_widget_grab_focus(cv);
         int border = edge_tree ? 0 : 8;
-        gtk_window_resize(GTK_WINDOW(window), w + 2 * border, h + 2 * border);
+        if (jyes(obj, "fit")) gtk_window_resize(GTK_WINDOW(window), w + 2 * border, h + 2 * border);
     }
     g_timeout_add(10, gpu_open, g_strdup(id));
 }
@@ -2178,6 +2190,19 @@ static void gpu_presented(const JVal *obj) {
     const char *id = jstr(obj, "id");
     GtkWidget *cv = g_hash_table_lookup(by_id, id);
     if (gpu_of(id) && cv) gtk_widget_add_tick_callback(cv, gpu_tick, g_strdup(id), g_free);
+}
+
+/* `{"t":"viewoff","id":I}` (std.gfx3d.35, std.gfx3d.37): takes away what lies under the canvas's ops. */
+static void view_off(const JVal *obj) {
+    const char *id = jstr(obj, "id");
+    if (gpus) g_hash_table_remove(gpus, id);
+    Surf *m = g_hash_table_lookup(surfs, id);
+    if (m) {
+        g_hash_table_remove(surfs, id);
+        surf_free(m);
+    }
+    GtkWidget *cv = g_hash_table_lookup(by_id, id);
+    if (cv) gtk_widget_queue_draw(cv);
 }
 
 /* `{"t":"text","id":I,"items":[...]}` (std.gfx.7): replaces the surface's text. */
@@ -2838,6 +2863,8 @@ static void handle_line(const char *line) {
         surface_present(obj);
     } else if (!strcmp(t, "text")) {
         surface_text(obj);
+    } else if (!strcmp(t, "viewoff")) {
+        view_off(obj);
     } else if (!strcmp(t, "gpuwin")) {
         gpu_attach(obj);
     } else if (!strcmp(t, "gpupresented")) {
@@ -2877,10 +2904,11 @@ static void handle_line(const char *line) {
 
 /* One line per main-loop pass, from a watch that sits just below GDK_PRIORITY_REDRAW: a
    stream of view lines no longer starves drawing (#2077). The frame clock paints when its
-   frame is due, and lines keep being applied in between; the watch fires again while the
-   channel's buffer holds a line. */
-static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
-    (void)d; (void)cond;
+   frame is due, and lines keep being applied in between. A watch for more than G_IO_IN does
+   not fire for lines the channel has already buffered, so an idle at the same priority takes
+   those: without it, lines sent together waited for more input, and a program that was
+   waiting for their answer never sent any. */
+static gboolean read_line(GIOChannel *ch) {
     gchar *line = NULL;
     gsize len;
     GIOStatus st = g_io_channel_read_line(ch, &line, &len, NULL, NULL);
@@ -2893,6 +2921,24 @@ static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
     g_free(line);
     gtk_main_quit();
     return FALSE;
+}
+
+static guint buffered_source = 0;
+
+static gboolean buffered_line(GIOChannel *ch) { return (g_io_channel_get_buffer_condition(ch) & G_IO_IN) != 0; }
+
+static gboolean on_buffered(gpointer data) {
+    GIOChannel *ch = data;
+    if (buffered_line(ch) && read_line(ch) && buffered_line(ch)) return G_SOURCE_CONTINUE;
+    buffered_source = 0;
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
+    (void)d; (void)cond;
+    if (!read_line(ch)) return FALSE;
+    if (!buffered_source && buffered_line(ch)) buffered_source = g_idle_add_full(GDK_PRIORITY_REDRAW + 1, on_buffered, ch, NULL);
+    return TRUE;
 }
 
 static gboolean on_delete(GtkWidget *w, GdkEvent *e, gpointer d) {

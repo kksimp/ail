@@ -25,8 +25,14 @@ SURFACES := 3
 
 pub struct Viewport
     pub id str
+    ## The canvas's size in points.
     pub w int
     pub h int
+    ## Frame pixels for each point, and whether what is on screen was made for
+    ## another size.
+    pub scale float
+    stale bool
+    resized bool
     ## The GPU surfaces (the main path), empty where frames are copied.
     targets List[metal.Shared]
     next int
@@ -56,13 +62,16 @@ pub struct Viewport
     ## Why the last frame could not be shown, or "".
     pub failed str
 
-## A view `w` by `h` pixels on the canvas `id`.
+## A view `w` by `h` points on the canvas `id`, with one pixel a point.
 pub fn new(id str, w int, h int) Viewport
     requires w > 0 and h > 0
     Viewport(
         id: id,
         w: w,
         h: h,
+        scale: 1.0,
+        stale: false,
+        resized: false,
         targets: [],
         next: 0,
         surface: none,
@@ -83,6 +92,80 @@ pub fn new(id str, w int, h int) Viewport
         copied_frames: 0,
         failed: "",
     )
+
+## Makes the view `w` by `h` points from the next `show`, which lets go of the
+## old surfaces first (std.gfx3d.35). The window keeps its size.
+pub fn Viewport.resize(mut self, w int, h int)
+    assert(w > 0 and h > 0, "std.gfx3d.35: a view has a positive size")
+    if w == self.w and h == self.h
+        return
+    self.w = w
+    self.h = h
+    self.stale = true
+    self.resized = true
+
+## Draws `scale` pixels for each point from the next `show`: 2 on a dense screen
+## (std.gfx3d.36). The canvas, its ops and its events stay in points.
+pub fn Viewport.set_scale(mut self, scale float)
+    assert(scale > 0.0 and scale <= 8.0, "std.gfx3d.36: a scale is above 0 and at most 8")
+    if scale == self.scale
+        return
+    self.scale = scale
+    self.stale = true
+
+## The size in pixels of the frames the view draws.
+pub fn Viewport.pixel_size(self)(int, int)
+    ((self.w.to_float() * self.scale).round().to_int().max(1), (self.h.to_float() * self.scale).round().to_int().max(1))
+
+## A `surface` or `gpuwin` line with what a view adds to it: the scale, and that
+## the host is to leave the window's size (and, after a resize, the focus) alone.
+fn Viewport.sized_line(self, line str) str
+    mut extra := ""
+    if self.scale != 1.0
+        extra = ",\"scale\":{self.scale}"
+    if self.scale != 1.0 or self.resized
+        extra = "{extra},\"fit\":false"
+    if self.resized
+        extra = "{extra},\"focus\":false"
+    if extra == ""
+        return line
+    head := line.slice(0, line.len() - 1)
+    "{head}{extra}}"
+
+## Lets go of everything on screen and behind it, and tells the host to take away
+## what it shows under the canvas.
+fn Viewport.release(mut self, mut renderer render.Renderer)
+    mut ids := List[str]()
+    for t in self.targets
+        ids.push("{t.id}")
+        renderer.unshare(t)
+    self.targets = []
+    self.offered = false
+    self.next = 0
+    if self.attached
+        renderer.detach()
+        self.attached = false
+    if s := self.overlay
+        host.unmap(s)
+    self.overlay = none
+    if s := self.surface
+        host.unmap(s)
+    self.surface = none
+    self.unlinked = false
+    self.window = ""
+    self.overlay_gen = ""
+    self.overlay_due = -1
+    self.shown = ""
+    self.waiting = false
+    self.stale = false
+    numbers := ids.join(",")
+    self.out.push("\{\"v\":1,\"t\":\"viewoff\",\"id\":{Json.Str(self.id).to_text()},\"surfaces\":[{numbers}]}")
+
+## Takes the view off the screen and frees what it holds, for a program that goes
+## back to other content (std.gfx3d.37). Return `lines()` afterwards. A later
+## `show` opens the view again.
+pub fn Viewport.close(mut self, mut renderer render.Renderer)
+    self.release(mut renderer)
 
 ## The canvas to put in the app's tree, with `ops` drawn over the 3D picture.
 pub fn Viewport.node(self, ops List[app.Op]) app.Node
@@ -157,14 +240,15 @@ fn Viewport.copy_from_now(mut self, why str)
     self.copies = true
 
 fn Viewport.show_window(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
+    pw, ph := self.pixel_size()
     if self.overlay == none
-        made := host.make_surface(self.w, self.h) else err
+        made := host.make_surface(pw, ph) else err
             self.copy_from_now("{err}")
             self.show(mut renderer, scene)
             return
         self.overlay = made
         line := host.surface_line(made, self.id)
-        self.out.push(line.replace("\"t\":\"surface\"", "\"t\":\"gpuwin\""))
+        self.out.push(self.sized_line(line.replace("\"t\":\"surface\"", "\"t\":\"gpuwin\"")))
         self.shown = "window"
         self.waiting = true
         return
@@ -174,7 +258,7 @@ fn Viewport.show_window(mut self, mut renderer render.Renderer, scene gfx3d.Scen
         if words.len() < 4
             return
         mut why := ""
-        renderer.attach(words[1].to_int() else 0, words[3..].join(" "), self.w, self.h) else err
+        renderer.attach(words[1].to_int() else 0, words[3..].join(" "), pw, ph) else err
             why = err.why
         if why != ""
             self.copy_from_now(why)
@@ -212,13 +296,19 @@ fn direct_window() bool
 pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
     if not self.started
         return
+    if self.stale
+        # The host has not answered yet: its answer asks for the next frame.
+        if self.waiting
+            return
+        self.release(mut renderer)
+    pw, ph := self.pixel_size()
     # Linux and Windows: the GPU presents to a window the host makes inside the canvas.
     if renderer.can_present() and not self.copies and direct_window()
         self.show_window(mut renderer, scene)
         return
     if self.targets.len() == 0 and self.surface == none and not self.copies and shares()
         for _ in 0..SURFACES
-            made := renderer.shared(self.w, self.h) else break
+            made := renderer.shared(pw, ph) else break
             self.targets.push(made)
     if self.targets.len() > 0
         # The host starts receiving under our name, and answers "port".
@@ -237,7 +327,7 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
                     return
             self.offered = true
         target := self.targets[self.next]
-        renderer.render_shared(scene, self.w, self.h, target) else err
+        renderer.render_shared(scene, pw, ph, target) else err
             self.failed = err.why
             return
         self.out.push("\{\"v\":1,\"t\":\"gpu\",\"id\":{Json.Str(self.id).to_text()},\"surface\":{target.id}}")
@@ -247,11 +337,11 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
         self.waiting = true
         return
     if self.surface == none
-        made := host.make_surface(self.w, self.h) else err
+        made := host.make_surface(pw, ph) else err
             self.failed = "{err}"
             return
         self.surface = made
-        self.out.push(host.surface_line(made, self.id))
+        self.out.push(self.sized_line(host.surface_line(made, self.id)))
     mut s := self.surface else return
     unsafe
         dst := s.base.offset(s.back * s.stride * s.h)

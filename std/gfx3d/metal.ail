@@ -15,6 +15,7 @@ extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPush() int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPop(pool int)
 extern c "/System/Library/Frameworks/Metal.framework/Metal" fn MTLCreateSystemDefaultDevice() int
+extern c "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" fn CFRelease(object int)
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceCreate(props int) int
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceGetID(surface int) i32
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceCreateMachPort(surface int) i32
@@ -597,8 +598,8 @@ pub struct Shared
 fn number(n int) int
     msg1(class_of("NSNumber"), "numberWithLongLong:", n)
 
-## A `w` by `h` BGRA surface and its texture (std.gfx3d.9). It lives until the
-## program ends.
+## A `w` by `h` BGRA surface and its texture (std.gfx3d.9). It lives until
+## `release_shared` or the program's end.
 pub fn Metal.shared(mut self, w int, h int) Shared ! MetalError
     requires w > 0 and h > 0
     props := msg0(class_of("NSMutableDictionary"), "new")
@@ -629,6 +630,12 @@ pub fn Metal.shared(mut self, w int, h int) Shared ! MetalError
     unsafe
         id = IOSurfaceGetID(surface).to_int()
     Shared(id: id, texture: target, surface: surface)
+
+## Lets go of a surface from `Metal.shared` (std.gfx3d.35).
+pub fn release_shared(s Shared)
+    msg0(s.texture, "release")
+    unsafe
+        CFRelease(s.surface)
 
 ## A name no other program uses, for the app host to receive surfaces under.
 pub fn port_name() str

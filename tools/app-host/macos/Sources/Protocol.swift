@@ -242,6 +242,12 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 GpuSurfaces.present(obj)
                 return true
             }
+            if kind == "viewoff" {
+                // std.gfx3d.35, std.gfx3d.37: take away what lies under the canvas's ops.
+                Surfaces.remove(text(obj, "id"))
+                GpuSurfaces.off(obj)
+                return true
+            }
             if kind == "popup" {
                 // std.app.18: a native menu at (x, y) of the canvas `id`.
                 let id = text(obj, "id"), x = num(obj, "x"), y = num(obj, "y")
