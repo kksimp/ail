@@ -182,6 +182,11 @@ pub struct Light
     ## multiplied by, as a warm sun and a blue sky (std.gfx3d.32).
     pub sun_color int = 0xffffff
     pub ambient_color int = 0xffffff
+    ## `0xRRGGBB`: with it, the ambient light is a sky's. A surface that faces
+    ## up gets `ambient_color`, one that faces down this color, as light thrown
+    ## back by the ground, and one between them a mix by how far up its normal
+    ## points (std.gfx3d.44).
+    pub ground_color int? = none
 
 pub fn default_light() Light
     Light(dir: v3(-0.4, -0.8, -0.45).unit(), ambient: 0.35, diffuse: 0.65)
@@ -693,11 +698,26 @@ pub fn Scene.knobs(self) List[float]
         out[i + 1] = self.params[i]
     out
 
+## What a surface that faces straight down gets less of than one that faces up,
+## in red, green and blue: `ambient` times the sky's color less the ground's,
+## and nothing without a `Light.ground_color` (std.gfx3d.44). A surface with unit
+## normal `n` loses `0.5 - 0.5 * n.y` of it.
+pub fn Light.under(self) Vec3
+    ground := self.ground_color else return v3(0.0, 0.0, 0.0)
+    sky := self.ambient_color
+    k := self.ambient / 255.0
+    v3(
+        (sky / 65536 % 256 - ground / 65536 % 256).to_float() * k,
+        (sky / 256 % 256 - ground / 256 % 256).to_float() * k,
+        (sky % 256 - ground % 256).to_float() * k,
+    )
+
 ## Whether drawing the scene needs where each pixel is in the world: it has
 ## point lights, a shiny item, a normal, roughness or emissive map, layers, or the scene has fog
 ## or a grade (std.gfx3d.21 to .24, .33, .34, .38 and .39).
 pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
+        or self.light.ground_color != none
         or self.shadow_steps() > 1
         or self.fog != none
         or self.grade != none

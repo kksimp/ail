@@ -675,7 +675,15 @@ fn mesh_fragment(
             share = emit(mut m, 169, b.float_t, [on, share, b.one])
         added = emit(mut m, 133, b.float_t, [lambert, share])
     sun := emit(mut m, 61, b.v3, [in_sun])
-    ambient := emit(mut m, 61, b.v3, [in_ambient])
+    mut ambient := emit(mut m, 61, b.v3, [in_ambient])
+    if lit
+        # A sky's light: less of it from below, by the block's sixth vector
+        # (std.gfx3d.44). ambient - under * (0.5 - 0.5 * n.y).
+        more := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, lamps.nth[6]])])
+        under := emit(mut m, 79, b.v3, [more, more, 1, 2, 3])
+        up := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [unit, 1]), lamps.half])
+        down := emit(mut m, 131, b.float_t, [lamps.half, up])
+        ambient = emit(mut m, 131, b.v3, [ambient, emit(mut m, 142, b.v3, [under, down])])
     total := emit(mut m, 129, b.v3, [ambient, emit(mut m, 142, b.v3, [sun, added])])
     # OpImageSampleImplicitLod is 87; OpFMul of vectors 133.
     uv := emit(mut m, 61, v2, [in_uv])
