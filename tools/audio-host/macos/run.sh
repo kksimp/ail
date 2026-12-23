@@ -46,7 +46,12 @@ if [ "${1:-}" = "--mic" ]; then
             rm -rf "$app" "$log"
             mkdir -p "$app/Contents/MacOS"
             cp "$check" "$app/Contents/MacOS/mic-check"
-            cp "$host" "$app/Contents/MacOS/ail-audio-host"
+            # The answer belongs to the app wherever its host is: outside the bundle for one answer, inside for the other.
+            at="$host"
+            if [ "$want" = refuse ]; then
+                at="$app/Contents/MacOS/ail-audio-host"
+                cp "$host" "$at"
+            fi
             cat >"$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -60,11 +65,11 @@ if [ "${1:-}" = "--mic" ]; then
 <key>NSMicrophoneUsageDescription</key><string>Check $n of 4: press $press.</string>
 </dict></plist>
 PLIST
-            codesign --force --sign - "$app/Contents/MacOS/ail-audio-host" 2>/dev/null
+            [ "$want" = allow ] || codesign --force --sign - "$at" 2>/dev/null
             codesign --force --sign - "$app" 2>/dev/null
             tccutil reset Microphone "$id" >/dev/null 2>&1 || true
             echo "== $n of 4 ($(basename "$host")): press $press"
-            open -W -n "$app" --args "$log" "$want" || true
+            open -W -n "$app" --args "$log" "$want" "$at" || true
             line="$(cat "$log" 2>/dev/null || echo "FAIL the check ended without an answer")"
             echo "$line"
             case "$line" in FAIL*) bad=1 ;; esac

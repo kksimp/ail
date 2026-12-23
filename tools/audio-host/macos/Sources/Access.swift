@@ -17,7 +17,7 @@ func inputRefusal() -> String? {
     }
     // macOS ends a program that asks from an app that doesn't say why it records.
     if Bundle.main.bundlePath.hasSuffix(".app"), Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") == nil {
-        return "error input not allowed: the app doesn't say why it records (`microphone` in ail.pkg)"
+        return "error input not allowed: the app doesn't say why it records (NSMicrophoneUsageDescription in Info.plist; `microphone` in ail.pkg writes it)"
     }
     let answered = DispatchSemaphore(value: 0)
     AVCaptureDevice.requestAccess(for: .audio) { _ in answered.signal() }
