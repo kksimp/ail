@@ -5,9 +5,11 @@
 ## that flies a circle. Software Vulkan hides gains under a millisecond in the
 ## noise of its own work; this does not.
 ##
-##     ./ail run tools/job3d/prep.ail [ITEMS [FRAMES [steps]]]
+##     ./ail run tools/job3d/prep.ail [ITEMS [FRAMES [steps] [moving]]]
 ##
-## With `steps` the shadow map has three squares (std.gfx3d.43). Prints the
+## With `steps` the shadow map has three squares (std.gfx3d.43). With `moving`
+## every prop moves and turns every frame: the world where keeping what was
+## worked out for the last frame saves nothing. Prints the
 ## middle and the worst of each step over the frames, in milliseconds.
 use std.gfx3d
 use std.env
@@ -99,6 +101,7 @@ fn main()
     items = []
     if args.len() > 2 and args.slice(2).contains("steps")
         scene.light.shadow_steps = 3
+    moving := args.len() > 2 and args.slice(2).contains("moving")
     names := ["places", "light", "order", "culling", "casters", "plan", "all"]
     mut spent := [List[float]() for _ in names]
     mut kept := gfx3d.Places()
@@ -107,6 +110,10 @@ fn main()
         t := f.to_float() / frames.to_float() * 6.2832
         eye := gfx3d.v3(side / 2.0 + side * 0.3 * t.cos(), 14.0, side / 2.0 + side * 0.3 * t.sin())
         scene.camera = gfx3d.camera(eye, gfx3d.v3(side / 2.0, 0.0, side / 2.0), 60.0, 16.0 / 9.0)
+        if moving
+            for n in chunks * chunks..scene.items.len()
+                scene.items[n].at.y += 0.01
+                scene.items[n].turn += 0.02
         start := time.mono_ns()
         scene.place(mut kept, boxes, bent)
         a := ms(start)
