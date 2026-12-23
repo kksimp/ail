@@ -19,7 +19,7 @@
 ## Linux x86-64 and ARM64 differ in `struct epoll_event`: 12 bytes packed
 ## (events at 0, data at 4) and 16 bytes (events at 0, data at 8).
 
-# The most events one `rdy_wait` returns.
+# The most events one look at a readiness set returns.
 RDY_MAX := 64
 ## `park_poll`'s answer when the task did not park (park.ail): the caller waits itself.
 PARK_NO := -1000
@@ -91,8 +91,10 @@ fn rdy_ctl(ep int, fd int, tag int, once bool) int
             return r
     syscall(os_pick(233, 21, 0), ep, 1, fd, ev, 0, 0)
 
-## Wait up to `ms` (negative: forever) for tags: up to `RDY_MAX` of them are
-## stored as words at `out`; the count (0 on a timeout) or a negative `errno`.
+## Wait up to `ms` (negative: forever) for one tag, stored as a word at `out`: 1, 0 on
+## a timeout, or a negative `errno`. One at a time, so that the others stay armed in the
+## set for the next wait or another task: taking them all meant arming again each one
+## not used, about 12 system calls a request on a busy server.
 ## On a deterministic schedule the other tasks run between short waits, as in
 ## `net_wait`.
 fn rdy_wait(ep int, out int, ms int) int
@@ -154,19 +156,20 @@ fn rdy_wait_blocked(ep int, out int, ms int) int
 
 fn rdy_wait_raw(ep int, out int, ms int) int
     if target() == 3
-        return wrdy_wait(ep, out, ms)
-    rdy_wait_into(ep, out, ms, alloc_raw(RDY_SCRATCH, KIND_BYTES))
+        return wrdy_wait(ep, out, 1, ms)
+    rdy_wait_into(ep, out, 1, ms, alloc_raw(RDY_SCRATCH, KIND_BYTES))
 
 ## The scratch `rdy_wait_into` needs: the kernel's event records and a timespec.
 RDY_SCRATCH := RDY_MAX * 32 + 16
 
-## `rdy_wait_raw` with the kernel's events read into `scratch` (`RDY_SCRATCH` bytes),
+## A wait for up to `max` (at most `RDY_MAX`) tags, stored as words at `out`, with the
+## kernel's events read into `scratch` (`RDY_SCRATCH` bytes),
 ## so a pool worker that looks at its readiness set many times a millisecond
 ## allocates nothing (park.ail `park_out`).
-fn rdy_wait_into(ep int, out int, ms int, scratch int) int
+fn rdy_wait_into(ep int, out int, max int, ms int, scratch int) int
     t := target()
     if t == 3
-        return wrdy_wait(ep, out, ms)
+        return wrdy_wait(ep, out, max, ms)
     stride := if t == 0 then 12 else 16
     buf := scratch
     ts := scratch + RDY_MAX * 32
@@ -179,12 +182,12 @@ fn rdy_wait_into(ep int, out int, ms int, scratch int) int
             store64(ts + 8, if ms < 0 then 0 else ms % 1000 * 1000000)
             if park
                 ps = blocked_enter()
-            r = syscall(363, ep, 0, 0, buf, RDY_MAX, if ms < 0 then 0 else ts)
+            r = syscall(363, ep, 0, 0, buf, max, if ms < 0 then 0 else ts)
         else
             if park
                 ps = blocked_enter()
             # epoll_pwait(ep, events, max, ms, no sigmask, 8)
-            r = syscall(os_pick(281, 22, 0), ep, buf, RDY_MAX, ms, 0, 8)
+            r = syscall(os_pick(281, 22, 0), ep, buf, max, ms, 0, 8)
         if park
             blocked_leave(ps)
         if r == -4
