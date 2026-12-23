@@ -1,0 +1,101 @@
+## Fields inside fields, read through the object that holds them (native.sroa.5). A struct field
+## of struct type lies in place in its owner (mem.layout.1), so `b.fwd.z` lowers to an address,
+## `fwd = b + 48`, and a `load fwd +16`. That address is a use the scalar replacement (sroa.ail), the
+## frame objects (stack.ail) and the results built in the caller's frame (sret.ail) can't follow, so
+## an object with a struct field stayed on the heap where one without went away. Here each such
+## `load` and `store` names the owner itself (`load b +64`), and an address nothing else uses is
+## dropped. The bytes read and written are the same.
+##
+## An address qualifies when it is a `copy` of a pointer or an `add` of one and a constant that is
+## not negative, and the pointer is a struct, a tuple, or itself such an address.
+## `AIL_OPT_OFF=fieldbase` turns the pass off.
+
+fn fb_object(t Ty) bool
+    match t
+        Struct(_) | Enum(_) | Tuple(_) => true
+        _ => false
+
+## Rewrite the field accesses of `f`; returns whether any changed.
+pub fn field_bases(mut f Func) bool
+    if opt_off("fieldbase")
+        return false
+    n := f.vals.len()
+    mut consts := Map[int, int]()
+    mut defs := 0
+    for blk in f.blocks
+        for i in blk.insts
+            if i.dst < 0
+                continue
+            if i.op == "const"
+                consts[i.dst] = i.imm
+            elif i.op == "copy" or i.op == "add"
+                defs += 1
+    if defs == 0
+        return false
+    # root[v] is the object the address v lies in, off[v] where.
+    mut root := [-1 for _ in 0..n]
+    mut off := [0 for _ in 0..n]
+    mut found := false
+    mut grew := true
+    while grew
+        grew = false
+        for blk in f.blocks
+            for i in blk.insts
+                if i.dst < 0 or root[i.dst] >= 0
+                    continue
+                mut src := -1
+                mut by := 0
+                if i.op == "copy" and i.argc() == 1
+                    src = i.arg(0)
+                elif i.op == "add" and i.argc() == 2
+                    if c := consts.get(i.arg(1))
+                        if c >= 0
+                            src = i.arg(0)
+                            by = c
+                if src < 0
+                    continue
+                if root[src] >= 0
+                    root[i.dst] = root[src]
+                    off[i.dst] = off[src] + by
+                elif fb_object(f.vals[src])
+                    root[i.dst] = src
+                    off[i.dst] = by
+                else
+                    continue
+                grew = true
+                found = true
+    if not found
+        return false
+    mut changed := false
+    mut uses := [0 for _ in 0..n]
+    for b in 0..f.blocks.len()
+        for k in 0..f.blocks[b].insts.len()
+            i := f.blocks[b].insts[k]
+            if (i.op == "load" or i.op == "store") and i.argc() >= 1 and root[i.arg(0)] >= 0
+                d := i.arg(0)
+                mut r := i.with_arg(0, root[d])
+                r.imm = i.imm + off[d]
+                f.blocks[b].insts[k] = r
+                changed = true
+            for j in 0..f.blocks[b].insts[k].argc()
+                uses[f.blocks[b].insts[k].arg(j)] += 1
+        for v in f.blocks[b].term.uses()
+            uses[v] += 1
+    if not changed
+        return false
+    # An address nothing reads any more goes, and then the address it was made from.
+    mut again := true
+    while again
+        again = false
+        for b in 0..f.blocks.len()
+            mut out := List[Inst]()
+            for i in f.blocks[b].insts
+                if i.dst >= 0 and root[i.dst] >= 0 and uses[i.dst] == 0
+                    for j in 0..i.argc()
+                        uses[i.arg(j)] -= 1
+                    again = true
+                else
+                    out.push(i)
+            if out.len() != f.blocks[b].insts.len()
+                f.blocks[b].insts = out
+    true
