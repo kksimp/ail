@@ -1,0 +1,54 @@
+## Shaders written in AIL (std.gfx3d.41), drawn by the CPU rasteriser; the GPUs
+## are compared with it by tools/job3d/gpu.ail.
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+
+LIMIT := 0.25
+
+fn flat(_s gfx3d.Surface) gfx3d.Color
+    gfx3d.Color(r: 1.0, g: 0.0, b: 0.0)
+
+fn stripe(x float, width float) float
+    if (x / width).floor() * width + width * 0.5 > x
+        return 1.0
+    0.0
+
+fn busy(s gfx3d.Surface) gfx3d.Color
+    mut sum := 0.0
+    for i in 0..4
+        sum += s.at.x.abs() * 0.25 + i.to_float() * 0.0
+    mut c := gfx3d.Color(r: sum.min(1.0), g: stripe(s.at.y + 2.0, 0.5), b: 0.0)
+    if s.at.y > LIMIT and s.p0 > 0.5
+        c.b = s.p0 * s.time
+    elif s.normal.dot(gfx3d.v3(0.0, 0.0, 1.0)) > 0.5
+        c.b = s.color.b
+    else
+        c.b = 1.0
+    c
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    mesh := r.add_mesh(gfx3d.box(2.0, 2.0, 0.1))
+    a := r.add_shader(gfx3d.shader(flat))?
+    b := r.add_shader(gfx3d.shader(busy))?
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.05), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    for handle in [a, b]
+        item := gfx3d.Instance(
+            mesh: mesh,
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: 0x4080c0,
+            shader: handle,
+        )
+        mut scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
+        scene.time = 0.5
+        scene.params = [1.0]
+        img := r.render(scene, 64, 64)?
+        print("{img.pixel(20, 20).to_hex()} {img.pixel(40, 44).to_hex()} {img.pixel(1, 1).to_hex()}")
+    made := gfx3d.shader(busy)
+    print(made.code.len() > 0)
+    print(metal.shader_source(made.code).contains("static float3 shade("))
+    print(gfx3d.shader_code(busy, []).code.len())
+    scene := gfx3d.scene(cam, [], 0)
+    print(scene.knobs().len())

@@ -282,6 +282,23 @@ particle fades with it); a `grade` and shadows do not. A particle without size
 or alpha, or one whose center is outside the camera's near and far, is not
 drawn. *(ADR 1692)*
 
+**std.gfx3d.41** — `gfx3d.shader(f)` is a shader: `f` is a function, given by its
+name, that takes a `gfx3d.Surface` and gives a `gfx3d.Color`.
+`renderer.add_shader` returns the handle that `Instance.shader` names, and `f`'s
+color then stands in for the surface's own (the item's color times its
+texture's and corners'), before light, shadows, `grade` and fog; parts below 0
+count as 0. `Surface` holds `u` and `v`, the place `at` and the `normal` in the
+world, that `color`, and the scene's `time` and `params` as `time` and `p0` to
+`p3`. The CPU rasteriser calls `f`; for a GPU the compiler builds its code from
+its body and the functions it calls, which may use `float` and `bool`
+arithmetic and comparisons, structs, locals, `if`, `for` between constants,
+`return`, constants and the methods `abs`, `floor`, `ceil`, `sqrt`, `sin`,
+`cos`, `tan`, `atan2`, `exp`, `ln`, `log2`, `pow`, `min` and `max`. Anything
+else, a function that calls itself, or more than 4096 operations is a compile
+error at its line. A handle no shader has, or an item with `layers`, is drawn
+without one. The GPUs' pictures agree with the CPU's closely but not to the
+bit. *(ADR 1709)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -545,6 +562,23 @@ fn main()
     ground.weights = r.add_weights(splat)
     ground.tile = 16.0
     print(ground.layers != none)
+```
+
+```ail rules=std.gfx3d.41
+use std.gfx3d
+use std.gfx3d.render
+
+fn lava(s gfx3d.Surface) gfx3d.Color
+    glow := (s.u * 12.0 + s.time).sin() * 0.5 + 0.5
+    gfx3d.Color(r: 1.0, g: 0.3 * glow, b: 0.0)
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    hot := r.add_shader(gfx3d.shader(lava))?
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    floor := r.add_mesh(gfx3d.box(4.0, 0.2, 4.0))
+    item := gfx3d.Instance(mesh: floor, at: origin, color: 0xffffff, shader: hot)
+    print(item.shader != none)
 ```
 
 ```ail rules=std.gfx3d.40
