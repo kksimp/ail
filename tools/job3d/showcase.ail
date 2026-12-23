@@ -1,0 +1,333 @@
+## One scene with the lighting of std.gfx3d.43 to .55 off and on: a wet street
+## at a forest's edge at dusk, with lamps, leaves, metal and a polished floor.
+## Writes `off.png` and `on.png` of the same view into the folder given, and
+## says what each effect costs on this machine's renderer.
+##   ail run tools/job3d/showcase.ail FOLDER [WIDTH HEIGHT]
+
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+use std.image.png
+
+## The same numbers on every run.
+struct Rng
+    state int
+
+fn Rng.below(mut self, n int) int
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    self.state / 65536 % n
+
+struct Kit
+    slab int
+    wall int
+    pole int
+    barrel int
+    ball int
+    trunk int
+    card int
+    blade int
+    bulb int
+    leaves int
+    grass int
+    windows int
+    white int
+    around int
+
+## A round mesh: the outline `profile`, each point a radius, a height and its
+## normal's part outwards and upwards, turned about the y axis in 28 steps.
+fn turned(profile List[(float, float, float, float)]) gfx3d.Mesh
+    steps := 28
+    mut mesh := gfx3d.empty_mesh()
+    for row, point in profile.enumerate()
+        radius, high, out, up := point
+        for k in 0..steps + 1
+            angle := k.to_float() / steps.to_float() * 6.283185307
+            mesh.positions.extend([radius * angle.cos(), high, radius * angle.sin()])
+            mesh.normals.extend([out * angle.cos(), up, out * angle.sin()])
+            mesh.uvs.extend([
+                k.to_float() / steps.to_float(),
+                row.to_float() / profile.len().to_float(),
+            ])
+    for row in 0..profile.len() - 1
+        for k in 0..steps
+            a := row * (steps + 1) + k
+            b := a + steps + 1
+            mesh.indices.extend([a, b, a + 1, a + 1, b, b + 1])
+    mesh
+
+## A closed can of that radius and height, standing on the ground.
+fn can(radius float, high float) gfx3d.Mesh
+    turned([
+        (0.0, 0.0, 0.0, -1.0),
+        (radius, 0.0, 0.0, -1.0),
+        (radius, 0.0, 1.0, 0.0),
+        (radius, high, 1.0, 0.0),
+        (radius, high, 0.0, 1.0),
+        (0.0, high, 0.0, 1.0),
+    ])
+
+## A ball of that radius about the origin.
+fn ball(radius float) gfx3d.Mesh
+    mut profile := List[(float, float, float, float)]()
+    for k in 0..17
+        angle := (k.to_float() / 16.0 - 0.5) * 3.141592654
+        profile.push((radius * angle.cos(), radius * angle.sin(), angle.cos(), angle.sin()))
+    turned(profile)
+
+## A picture of leaves: green blobs on nothing.
+fn leafy(seed int, dense int) image.Image ! image.ImageError
+    mut rng := Rng(state: seed)
+    n := 96
+    mut px := [0.to_u8() for _ in 0..n * n * 4]
+    for _ in 0..dense
+        cx := rng.below(n)
+        cy := rng.below(n)
+        size := 3 + rng.below(5)
+        shade := 90 + rng.below(110)
+        for dy in 0 - size..size + 1
+            for dx in 0 - size..size + 1
+                if dx * dx + dy * dy * 2 > size * size
+                    continue
+                x := (cx + dx + n) % n
+                y := (cy + dy + n) % n
+                at := (y * n + x) * 4
+                px[at] = (shade / 3).to_u8()
+                px[at + 1] = shade.to_u8()
+                px[at + 2] = (shade / 4).to_u8()
+                px[at + 3] = 255.to_u8()
+    image.image(n, n, bytes.from_list(px))
+
+## Blades of grass, thicker at the foot.
+fn blades(seed int) image.Image ! image.ImageError
+    mut rng := Rng(state: seed)
+    n := 64
+    mut px := [0.to_u8() for _ in 0..n * n * 4]
+    for _ in 0..40
+        foot := rng.below(n)
+        tall := 20 + rng.below(44)
+        lean := rng.below(9) - 4
+        shade := 100 + rng.below(100)
+        for k in 0..tall
+            y := n - 1 - k
+            wide := 1 + (tall - k) / 16
+            mid := foot + lean * k / tall
+            for dx in 0..wide
+                x := (mid + dx + n) % n
+                at := (y * n + x) * 4
+                px[at] = (shade / 2).to_u8()
+                px[at + 1] = shade.to_u8()
+                px[at + 2] = (shade / 5).to_u8()
+                px[at + 3] = 255.to_u8()
+    image.image(n, n, bytes.from_list(px))
+
+## A wall's windows, some lit: what the wall gives off.
+fn lit_windows(seed int) image.Image ! image.ImageError
+    mut rng := Rng(state: seed)
+    n := 64
+    mut px := [0.to_u8() for _ in 0..n * n * 4]
+    for at in 0..n * n
+        px[at * 4 + 3] = 255.to_u8()
+    for row in 0..4
+        for col in 0..4
+            if rng.below(3) == 0
+                continue
+            for y in row * 16 + 4..row * 16 + 12
+                for x in col * 16 + 4..col * 16 + 11
+                    at := (y * n + x) * 4
+                    px[at] = 255.to_u8()
+                    px[at + 1] = 190.to_u8()
+                    px[at + 2] = 100.to_u8()
+    image.image(n, n, bytes.from_list(px))
+
+## One side of the dusk around the scene: the sky above the middle, warm near
+## the horizon by `warm`, and the dark ground below.
+fn dusk(side int) image.Image ! image.ImageError
+    n := 64
+    mut px := List[u8]()
+    warm := if side == 5 then 1.0 elif side == 4 then 0.15 else 0.45
+    for y in 0..n
+        for x in 0..n
+            mut r := 0.10
+            mut g := 0.09
+            mut b := 0.08
+            if side == 2
+                r = 0.16
+                g = 0.22
+                b = 0.42
+            elif side != 3 and y < n / 2
+                up := 1.0 - y.to_float() / (n / 2).to_float()
+                near := (1.0 - up) * (1.0 - up)
+                r = 0.16 + near * (0.55 + 0.45 * warm - 0.16)
+                g = 0.22 + near * (0.45 + 0.20 * warm - 0.22)
+                b = 0.42 + near * (0.50 - 0.25 * warm - 0.42)
+            px.extend([
+                (r * 255.0).to_int().to_u8(),
+                (g * 255.0).to_int().to_u8(),
+                (b * 255.0).to_int().to_u8(),
+                255.to_u8(),
+            ])
+    image.image(n, n, bytes.from_list(px))
+
+fn kit(mut r render.Renderer) Kit ! image.ImageError
+    mut faces := List[image.Image]()
+    for side in 0..6
+        faces.push(dusk(side)?)
+    Kit(
+        slab: r.add_mesh(gfx3d.box(1.0, 1.0, 1.0)),
+        wall: r.add_mesh(gfx3d.box(1.0, 1.0, 1.0)),
+        pole: r.add_mesh(can(0.07, 3.4)),
+        barrel: r.add_mesh(can(0.42, 1.1)),
+        ball: r.add_mesh(ball(0.55)),
+        trunk: r.add_mesh(can(0.2, 2.6)),
+        card: r.add_mesh(gfx3d.box(2.8, 2.8, 0.01)),
+        blade: r.add_mesh(gfx3d.box(1.2, 0.7, 0.01)),
+        bulb: r.add_mesh(gfx3d.box(0.28, 0.2, 0.28)),
+        leaves: r.add_texture(leafy(7, 420)?, anisotropy: 8),
+        grass: r.add_texture(blades(11)?),
+        windows: r.add_texture(lit_windows(3)?),
+        white: r.add_texture(image.solid(2, 2, 0xffffffff)?),
+        around: r.add_environment(faces),
+    )
+
+## The scene; `on` turns on what this lighting work added.
+fn street(k Kit, on bool, aspect float) gfx3d.Scene
+    through := if on then 0.65 else 0.0
+    mut items := [
+        # Asphalt, a polished stone floor, a kerb.
+        gfx3d.Instance(mesh: k.slab, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x34363a, scale: gfx3d.v3(70.0, 0.2, 70.0), shine: 0.15, gloss: 12.0),
+        gfx3d.Instance(mesh: k.slab, at: gfx3d.v3(-3.4, 0.03, 3.0), color: 0x596068, scale: gfx3d.v3(6.0, 0.06, 4.5), shine: 0.9, gloss: 64.0),
+        gfx3d.Instance(mesh: k.slab, at: gfx3d.v3(3.0, 0.08, -1.2), color: 0x6a6660, scale: gfx3d.v3(16.0, 0.16, 0.4)),
+        # Two houses with lit windows.
+        gfx3d.Instance(mesh: k.wall, at: gfx3d.v3(-8.0, 3.0, -5.0), color: 0x8a7f72, scale: gfx3d.v3(6.0, 6.0, 6.0), emissive: k.windows),
+        gfx3d.Instance(mesh: k.wall, at: gfx3d.v3(-15.5, 4.0, -9.0), color: 0x77706a, scale: gfx3d.v3(7.0, 8.0, 7.0), emissive: k.windows),
+        # Metal barrels and a crate.
+        gfx3d.Instance(mesh: k.barrel, at: gfx3d.v3(0.9, 0.0, 2.2), color: 0x8a96a4, shine: 0.9, gloss: 40.0),
+        gfx3d.Instance(mesh: k.barrel, at: gfx3d.v3(1.9, 0.0, 2.6), color: 0x9a6a50, shine: 0.8, gloss: 28.0),
+        gfx3d.Instance(mesh: k.slab, at: gfx3d.v3(-0.4, 0.4, 0.9), color: 0x705a40, scale: gfx3d.v3(0.8, 0.8, 0.8), turn: 0.4),
+        # A steel ball and a brass one on the stone floor.
+        gfx3d.Instance(mesh: k.ball, at: gfx3d.v3(-3.6, 0.61, 3.2), color: 0xc0c8d0, shine: 1.0, gloss: 64.0),
+        gfx3d.Instance(mesh: k.ball, at: gfx3d.v3(-1.9, 0.61, 4.3), color: 0xd0a040, shine: 0.9, gloss: 20.0),
+    ]
+    mut lamps := List[gfx3d.PointLight]()
+    for spot in [gfx3d.v3(-2.6, 0.0, 0.6), gfx3d.v3(4.6, 0.0, 1.4), gfx3d.v3(-11.0, 0.0, 0.2)]
+        items.push(gfx3d.Instance(mesh: k.pole, at: spot, color: 0x202428, shine: 0.9, gloss: 48.0))
+        top := gfx3d.v3(spot.x, 3.45, spot.z)
+        items.push(gfx3d.Instance(
+            mesh: k.bulb,
+            at: top,
+            color: 0xfff0d0,
+            emissive: k.white,
+            glow: 1.0,
+        ))
+        lamps.push(gfx3d.PointLight(
+            at: gfx3d.v3(spot.x, 3.2, spot.z),
+            color: 0xffc070,
+            strength: 2.2,
+            reach: 9.0,
+        ))
+    # The forest's edge: trunks, crowns of crossed leaf cards, grass at their feet.
+    mut rng := Rng(state: 5)
+    for n in 0..11
+        x := 2.0 + (n % 4).to_float() * 2.6 + rng.below(100).to_float() / 80.0
+        z := -2.6 - (n / 4).to_float() * 2.8 - rng.below(100).to_float() / 60.0
+        items.push(gfx3d.Instance(mesh: k.trunk, at: gfx3d.v3(x, 0.0, z), color: 0x4a3626))
+        for c in 0..7
+            high := 2.4 + (c % 4).to_float() * 0.55
+            green := [0x8fd060, 0x6fb848, 0xa8dc70][(n + c) % 3]
+            items.push(gfx3d.Instance(
+                mesh: k.card,
+                at: gfx3d.v3(x + (c % 3 - 1).to_float() * 0.5, high, z + (c % 2).to_float() * 0.4),
+                color: green,
+                texture: k.leaves,
+                turn: c.to_float() * 0.9 + n.to_float(),
+                cutoff: 0.5,
+                sway: 0.12,
+                through: through,
+            ))
+    for n in 0..60
+        x := 1.0 + rng.below(1100).to_float() / 100.0
+        z := -1.6 - rng.below(500).to_float() / 100.0
+        items.push(gfx3d.Instance(
+            mesh: k.blade,
+            at: gfx3d.v3(x, 0.35, z),
+            color: 0x9ad070,
+            texture: k.grass,
+            turn: n.to_float() * 1.3,
+            cutoff: 0.5,
+            sway: 0.3,
+            through: through,
+        ))
+    cam := gfx3d.camera(gfx3d.v3(-1.2, 1.9, 9.5), gfx3d.v3(0.6, 1.5, 0.0), 50.0, aspect)
+    mut scene := gfx3d.scene(cam, items, 0x2a3550)
+    # A low sun behind the trees, shining towards the camera.
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.45, -0.38, 0.8).unit(),
+        ambient: 0.3,
+        diffuse: 0.95,
+        shadows: true,
+        sun_color: 0xffc890,
+        ambient_color: 0x7088c0,
+        points: lamps,
+    )
+    scene.fog = gfx3d.Fog(color: 0x4a5878, density: 0.012)
+    scene.grade = gfx3d.Grade(exposure: 1.25)
+    scene.wind = gfx3d.v3(0.3, 0.0, 0.1)
+    scene.time = 1.7
+    if on
+        scene.light.shadow_steps = 3
+        scene.light.ground_color = 0x403428
+        scene.light.mirror = 1.0
+        scene.wetness = 0.85
+        scene.environment = k.around
+        scene.occlusion = gfx3d.Occlusion(radius: 0.6)
+        scene.bloom = gfx3d.Bloom(threshold: 0.75, strength: 0.6)
+    scene
+
+## The GPU time of `scene`, the least of twelve frames.
+fn cost(mut r render.Renderer, scene gfx3d.Scene, w int, h int) float ! render.RenderError
+    mut least := 1.0e9
+    for _ in 0..12
+        _ := r.render(scene, w, h)?
+        if t := r.timings()
+            least = least.min(t.gpu_ms else t.cpu_ms)
+    least
+
+fn main() !
+    args := env.args()
+    folder := if args.len() > 0 then args[0] else "."
+    w := if args.len() > 2 then args[1].to_int() else 1280 else 1280
+    h := if args.len() > 2 then args[2].to_int() else 720 else 720
+    mut r := render.open()
+    k := kit(mut r)?
+    aspect := w.to_float() / h.to_float()
+    off := street(k, false, aspect)
+    on := street(k, true, aspect)
+    fs.write_bytes("{folder}/off.png", png.encode(r.render(off, w, h)?)?)?
+    fs.write_bytes("{folder}/on.png", png.encode(r.render(on, w, h)?)?)?
+    print("{r.backend()}, {w}x{h}, {on.items.len()} items")
+    base := cost(mut r, off, w, h)?
+    print("everything off: {base:.2} ms a frame")
+    mut one := off
+    one.light.shadow_steps = 3
+    print("shadow steps: +{cost(mut r, one, w, h)? - base:.2} ms")
+    one = off
+    one.light.ground_color = 0x403428
+    print("sky light: +{cost(mut r, one, w, h)? - base:.2} ms")
+    one = off
+    one.occlusion = on.occlusion
+    print("ambient occlusion: +{cost(mut r, one, w, h)? - base:.2} ms")
+    one = off
+    one.bloom = on.bloom
+    print("bloom: +{cost(mut r, one, w, h)? - base:.2} ms")
+    one = off
+    one.light.mirror = 1.0
+    one.wetness = 0.85
+    print("sky mirrored and wetness: +{cost(mut r, one, w, h)? - base:.2} ms")
+    one.environment = k.around
+    print("with surroundings: +{cost(mut r, one, w, h)? - base:.2} ms")
+    one = off
+    one.items = on.items
+    print("light through leaves: +{cost(mut r, one, w, h)? - base:.2} ms")
+    print("everything on: {cost(mut r, on, w, h)?:.2} ms a frame")
