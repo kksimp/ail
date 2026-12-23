@@ -2302,7 +2302,9 @@ fn Metal.encode_meter(self, command int, target int)
         msg0(copy, "endEncoding")
 
 ## Once the frame is done: reads its sample and moves the eye (std.gfx3d.77).
-fn Metal.read_meter(mut self, how gfx3d.Adapt)
+## The picture's bytes are blue, green, red; a frame drawn to be read back
+## (`swap`) holds blue first itself, so its bytes are red, green, blue.
+fn Metal.read_meter(mut self, how gfx3d.Adapt, swap bool)
     n := gfx3d.METER
     mut px := List[u8]()
     px.reserve(n * n * 4)
@@ -2323,12 +2325,11 @@ fn Metal.read_meter(mut self, how gfx3d.Adapt)
             address(mem.cast(region, 0.to_u8())),
             0,
         )
-        # The picture's bytes are blue, green, red, alpha.
         for k in 0..n * n
             px.extend([
-                got.offset(k * 4 + 2).read(),
+                got.offset(k * 4 + (if swap then 0 else 2)).read(),
                 got.offset(k * 4 + 1).read(),
-                got.offset(k * 4).read(),
+                got.offset(k * 4 + (if swap then 2 else 0)).read(),
                 255.to_u8(),
             ])
         mem.free(region)
@@ -3012,7 +3013,7 @@ fn Metal.run(
     if status != 4
         return MetalError(why: "std.gfx3d.8: the frame did not complete (status {status})")
     if how := adapt
-        self.read_meter(how)
+        self.read_meter(how, swap)
     ended := gpu_seconds(command, "GPUEndTime")
     began := gpu_seconds(first_command, "GPUStartTime")
     shadow_ms := if shadows then (gpu_seconds(first_command, "GPUEndTime") - began)
