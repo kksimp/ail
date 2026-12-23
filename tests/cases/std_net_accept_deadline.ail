@@ -1,0 +1,36 @@
+## std.net.34, std.sse.4: a client that sends its handshake a byte at a time has 10 seconds, after
+## which `accept` fails and the server can take the next one.
+use std.net
+use std.net.sse
+use std.net.websocket
+use std.time
+
+fn trickle(addr str) !
+    c := net.connect("127.0.0.1", addr.split(":")[1].to_int() else 0)?
+    c.write("GET / HTTP/1.1\r\nX: ")?
+    start := time.mono_ns()
+    while time.since_ms(start) < 25000
+        time.sleep_ms(500)
+        c.write("a") else
+            return
+    print("still being read after 25 seconds")
+
+fn ws(s websocket.Server) str
+    _ := s.accept() else err
+        return "{err.kind}"
+    "accepted"
+
+fn events(s sse.Server) str
+    _ := s.accept() else err
+        return "{err.kind}"
+    "accepted"
+
+fn main() !
+    w := websocket.listen("127.0.0.1:0")?
+    e := sse.listen("127.0.0.1:0")?
+    a := spawn trickle(w.addr())
+    b := spawn trickle(e.addr())
+    print(ws(w))
+    print(events(e))
+    a.wait()?
+    b.wait()?

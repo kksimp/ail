@@ -1,0 +1,29 @@
+## imap.client.14: a reply that nests without end fails the call with kind `Protocol`; it does not
+## run the client out of stack.
+use std.net
+use std.net.imap
+
+fn hostile(l net.Listener) !
+    c := l.accept()?
+    c.write("* OK ready\r\n")?
+    _ := c.read_line()?
+    c.write("* CAPABILITY IMAP4rev1\r\nA1 OK\r\n")?
+    _ := c.read_line()?
+    c.write("* 1 FETCH (X {"(".repeat(1000000)}\r\nA2 OK\r\n") else
+        return
+
+fn fetch(port int) str ! imap.ImapError
+    mut c := imap.connect("127.0.0.1", port, imap.Security.Plain)?
+    r := c.fetch("1", "FLAGS")?
+    "fetched {r.len()}"
+
+fn outcome(port int) str
+    s := fetch(port) else err
+        return "{err.kind}"
+    s
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    w := spawn hostile(l)
+    print(outcome(l.addr().split(":")[1].to_int() else 0))
+    w.wait()?
