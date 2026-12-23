@@ -4650,7 +4650,10 @@ file alone. *(ADR 1098)*
 
 **std.kv.7** — `compact(mut self) ! fs.IoError | KvError` rewrites the log
 with one record per key. It writes `PATH.compact` and renames it over the
-file (`std.fs.11`), so a stop leaves the old log or the new one whole. `set` and
+file (`std.fs.11`), so a stop leaves the old log or the new one whole. The new
+file has the store's permission bits (`std.fs.28`), what was at `PATH.compact`
+is removed first, and a store opened through a symbolic link rewrites the file
+the link names (`PATH` above is that file). `set` and
 `remove` compact by themselves when the log holds more than 1 MiB of replaced
 or removed records and more of them than live ones. *(ADR 1098)*
 
