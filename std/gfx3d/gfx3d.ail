@@ -435,6 +435,30 @@ pub struct Texture
     ## ones not given clear (std.gfx3d.34). Empty for a single picture.
     pub more List[List[image.Image]] = []
 
+## What is wrong with a texture not made by this module, or `none`
+## (std.gfx3d.51): it has a picture of at most `TEXTURE_SIZE` a side, each size
+## after it is half as wide and tall, never below one pixel, and holds four
+## bytes for each pixel; a texture of layers has three more such lists.
+pub fn Texture.fault(self) str?
+    if self.more.len() != 0 and self.more.len() != LAYERS - 1
+        return "a texture of layers holds {LAYERS} pictures"
+    mut lists := [self.levels]
+    for other in self.more
+        lists.push(other)
+    for levels in lists
+        if levels.len() != self.levels.len() or levels.len() == 0
+            return "a texture needs a picture, and layers as many sizes each"
+        mut w := self.levels[0].width
+        mut h := self.levels[0].height
+        if w < 1 or h < 1 or w > TEXTURE_SIZE or h > TEXTURE_SIZE
+            return "a texture is 1 to {TEXTURE_SIZE} pixels a side"
+        for level in levels
+            if level.width != w or level.height != h or level.pixels.len() != w * h * 4
+                return "each size of a texture is half the one before, with four bytes a pixel"
+            w = (w / 2).max(1)
+            h = (h / 2).max(1)
+    none
+
 ## How many pictures a texture of layers holds.
 pub LAYERS := 4
 

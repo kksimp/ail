@@ -208,6 +208,7 @@ fn main() ! render.RenderError
         mut meshed := List[float]()
         mut skinned := List[float]()
         mut sized := List[float]()
+        mut ready := List[float]()
         for k in 0..7
             plain.push(frame(mut r, scene, w, h, dst)?)
             # 123 by 123 squares are 30,258 triangles.
@@ -218,8 +219,12 @@ fn main() ! render.RenderError
             meshed.push((time.mono_ns() - start).to_float() / 1000000.0)
             face := picture(1024, k)
             began := time.mono_ns()
-            _ := gfx3d.texture(face)
+            made := gfx3d.texture(face)
             sized.push((time.mono_ns() - began).to_float() / 1000000.0)
+            began3 := time.mono_ns()
+            _ := r.add_prepared(made)?
+            _ := frame(mut r, scene, w, h, dst)?
+            ready.push((time.mono_ns() - began3).to_float() / 1000000.0)
             began2 := time.mono_ns()
             _ := r.add_texture(face)
             _ := frame(mut r, scene, w, h, dst)?
@@ -227,4 +232,5 @@ fn main() ! render.RenderError
         print("near view, plain frame: {middle(plain, 0.5):.2} ms")
         print("frame with a new mesh of 30,258 triangles: {middle(meshed, 0.5):.2} ms")
         print("frame with a new 1024x1024 picture: {middle(skinned, 0.5):.2} ms, of which making its smaller sizes {middle(sized, 0.5):.2} ms")
+        print("frame with a new 1024x1024 picture whose sizes were made before (std.gfx3d.51): {middle(ready, 0.5):.2} ms")
         mem.free(dst)

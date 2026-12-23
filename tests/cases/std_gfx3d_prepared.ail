@@ -1,0 +1,63 @@
+## std.gfx3d.51: a texture whose smaller sizes a task made, handed to the
+## renderer as it is.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn checks(a int, b int) image.Image
+    mut out := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            c := if (x / 8 + y / 8) % 2 == 0 then a else b
+            out.push((c / 65536 % 256).to_u8())
+            out.push((c / 256 % 256).to_u8())
+            out.push((c % 256).to_u8())
+            out.push(255.to_u8())
+    image.Image(width: 64, height: 64, pixels: bytes.from_list(out))
+
+fn sized(img image.Image) gfx3d.Texture
+    gfx3d.texture(img, anisotropy: 4)
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    first := checks(0xff0000, 0x0000ff)
+    second := checks(0x00ff00, 0xffff00)
+    plain := r.add_texture(first, anisotropy: 4)
+    job := spawn sized(first)
+    made := job.wait() else err
+        return render.RenderError(why: "{err}")
+    print("sizes: {made.levels.len()} fault: {made.fault() else "none"}")
+    ready := r.add_prepared(made)?
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 3.0, 5.0), origin, 50.0, 1.0)
+    mut item := gfx3d.Instance(mesh: floor, at: origin, color: 0xffffff, texture: plain)
+    a := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
+    item.texture = ready
+    b := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
+    print("same picture as add_texture: {a.pixels == b.pixels}")
+
+    r.update_prepared(ready, sized(second))?
+    r.update_texture(plain, second)?
+    c := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
+    item.texture = plain
+    d := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
+    print("updated: {c.pixels == d.pixels} changed: {c.pixels != b.pixels}")
+
+    # Not well formed: a size left out, and bytes that do not fit.
+    mut short := made
+    short.levels = [made.levels[0], made.levels[2]]
+    _ := r.add_prepared(short) else err
+        print(err.why)
+        0
+    empty := gfx3d.Texture(levels: [])
+    _ := r.add_prepared(empty) else err
+        print(err.why)
+        0
+    stack := r.add_layers([first, second])
+    r.update_prepared(stack, made) else err
+        print(err.why)
+    r.update_prepared(stack, gfx3d.layered([second, first]))?
+    r.remove_texture(ready)?
+    r.update_prepared(ready, made) else err
+        print(err.why)
