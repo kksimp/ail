@@ -24,14 +24,16 @@ userinfo before `@`, `name:password` included), `host`, `port` (an `int?`), `pat
 followed by letters, digits, `+`, `-` and `.`, so `localhost:8080` has the scheme `localhost`; write
 `//localhost:8080` or `http://localhost:8080` for a host and port. *(ADR 1214)*
 
-**std.url.3** — `parse` writes `scheme` and `host` in lower case and keeps every other part as written: the
+**std.url.3** — `parse` writes the ASCII letters of `scheme` and `host` in lower case and keeps every other
+character and part as written (Unicode case rules would turn `U+212A` into the host letter `k`): the
 parts stay percent-encoded (`/a%20b` is the path `/a%20b`), and `url.decode` reads one. *(ADR 1214)*
 
 **std.url.4** — `u.to_str() str` is the text of a `Url` by RFC 3986 section 5.3, and is its text form, so
 `print(u)` and `"{u}"` show it (`trait.std.3`). An authority (`//`) is written when `host`, `user` or `port`
 is set, or the scheme is `file`; a host with a `:` is written in brackets; a path that does not start with
 `/` after an authority gets one; a relative path whose first segment holds a `:` is written `./a:b`. An empty
-query or fragment is not written, so `to_str` of `parse("a?#")` is `a`. *(ADR 1214)*
+query or fragment is not written, so `to_str` of `parse("a?#")` is `a`. With no authority, a path that starts
+`//` is written after `/.` (`/.//x`), so it is never read back as a host. *(ADR 1214)*
 
 ```ail rules=std.url.1,std.url.2,std.url.3,std.url.4
 fn main() !
@@ -61,7 +63,7 @@ scheme (`http:g` is `http:g`). *(ADR 1214)*
 **std.url.6** — `join_path(base str, parts List[str]) str ! UrlError` is `base` with the path segments of
 `parts` added after its path, one `/` between each. Each `/`-separated piece of a part is a segment; empty
 pieces are dropped; a character a path segment cannot hold (a space, `?`, `#`, a `%` that starts no escape)
-is percent-encoded; `.` and `..` are applied; and a last part that ends in `/` keeps the `/`. The query and
+is percent-encoded; `.` and `..` are applied, written as `%2e` too (servers read it as a dot); and a last part that ends in `/` keeps the `/`. The query and
 fragment of `base` are kept. *(ADR 1214)*
 
 ```ail rules=std.url.5,std.url.6

@@ -1,0 +1,38 @@
+## std.html.11, std.html.12, std.html.16, std.html.19: hostile markup costs time and
+## space in proportion to its size, and written raw text cannot turn into markup.
+
+fn main() !
+    mut p := html.policy()
+    p.tags.add("svg")
+    p.tags.add("style")
+    _ := p.drop.remove("svg")
+    _ := p.drop.remove("style")
+    print(html.sanitize_with("<svg><style>&lt;img src=x onerror=alert(1)&gt;</style></svg>", p))
+    print(html.sanitize_with("<style>a>b \{ }</style>", p))
+    made := html.elem("style", [], [html.text_node("</STYLE><script>x()</script>")])
+    print(html.write(made))
+    # At most 16 formatting elements are reopened.
+    mut fm := List[str]()
+    for i in 0..400
+        fm.push("<b a{i}>")
+    opened := fm.join("")
+    again := "<p>x</p>".repeat(100)
+    nodes := html.parse_fragment("<p>{opened}</p>{again}")
+    print(nodes[1].select("b")?.len())
+    # Many attributes, many pieces of one text, many nodes moved before a table.
+    mut names := List[str]()
+    for i in 0..100000
+        names.push("a{i} a{i}")
+    atts := names.join(" ")
+    print(html.parse_fragment("<p {atts}>")[0].attrs().len())
+    print(html.parse_fragment("a</x>".repeat(200000))[0].text().len())
+    print(html.sanitize("a<x></x>".repeat(100000)).len())
+    brs := "<br>".repeat(100000)
+    print(html.parse_fragment("<table>{brs}").len())
+    # A descendant selector that cannot match looks at each element once.
+    deep := "<div>".repeat(500)
+    leaves := "<span></span>".repeat(500)
+    doc := html.parse("{deep}{leaves}")
+    print(doc.select("section div div div div span")?.len())
+    print(doc.select("html div div > span")?.len())
+    print(doc.select("body > div div span, section span")?.len())
