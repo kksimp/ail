@@ -196,7 +196,7 @@ SHADERS := """
             // The map is 2048 texels wide, its first row at y = 1.
             int x = int((in.s.x + 1.0) * 1024.0);
             int y = int((1.0 - in.s.y) * 1024.0);
-            float near = in.s.z - (0.0015 + 0.006 * (1.0 - lambert));
+            float near = min(in.s.z, 1.0) - (0.0015 + 0.006 * (1.0 - lambert));
             float seen = 0.0;
             for (int j = -1; j <= 1; j++)
                 for (int i = -1; i <= 1; i++)
@@ -960,6 +960,13 @@ fn Metal.encode_map(
     msg1(enc, "setDepthStencilState:", self.depth)
     mut current := self.map_pso
     unsafe
+        # The outermost four texels stay empty (std.gfx3d.27). An MTLScissorRect
+        # (x, y, width, height) is passed by reference.
+        inner := mem.alloc(4, 4)
+        inner.offset(2).write(gfx3d.SHADOW_SIZE - 8)
+        inner.offset(3).write(gfx3d.SHADOW_SIZE - 8)
+        msg1(enc, "setScissorRect:", address(mem.cast(inner, 0.to_u8())))
+        mem.free(inner)
         f := mem.alloc(FRAME_FLOATS * 4, 0.to_u8())
         put_floats(f, frame_values(scene, lm, false, 1.0))
         msg3(enc, "setVertexBytes:length:atIndex:", address(f), FRAME_FLOATS * 4, 3)

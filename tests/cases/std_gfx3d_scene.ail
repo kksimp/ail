@@ -83,6 +83,7 @@ fn main() ! render.RenderError
     sight()
     batched()
     bent(mut r)?
+    reach(mut r)?
 
 ## A bar stood up by pitch and roll, a camera that circles it, and a mesh
 ## replaced and removed (std.gfx3d.19, .20).
@@ -355,6 +356,37 @@ fn bent(mut r render.Renderer) ! render.RenderError
             spirv.lit_vertex_words(bends: true),
         ].all(|w| w[0] == 0x07230203),
     )
+
+## Two blocks over a wide floor: with no reach both cast, with one only the near
+## block is mapped and the far one's floor is lit, and a block that does not
+## cast leaves its floor lit (std.gfx3d.27).
+fn reach(mut r render.Renderer) ! render.RenderError
+    floor := r.add_mesh(gfx3d.box(200.0, 0.2, 200.0))
+    block := r.add_mesh(gfx3d.box(1.0, 0.5, 1.0))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 30.0, 30.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    for far, casts in [(0.0, true), (40.0, true), (0.0, false)]
+        items := [
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x808080, casts: false),
+            gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 2.0, 0.0), color: 0xff0000, casts: casts),
+            gfx3d.Instance(mesh: block, at: gfx3d.v3(-18.0, 2.0, -40.0), color: 0xff0000),
+        ]
+        light := gfx3d.Light(
+            dir: gfx3d.v3(0.0, -1.0, 0.0),
+            ambient: 0.25,
+            diffuse: 0.75,
+            shadows: true,
+            shadow_reach: far,
+        )
+        scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0)
+        img := r.render(scene, 128, 128)?
+        mut line := ""
+        for x, z in [(0.0, 0.0), (-18.0, -40.0)]
+            if p := cam.project(gfx3d.v3(x, 0.0, z), 128, 128)
+                seen := at_pixel(img, p.x.to_int(), p.y.to_int())
+                line = "{line}{seen} "
+        order := scene.draw_order()
+        mapped := scene.plan(order, order).map.len()
+        print("{line}{mapped}")
 
 ## The floor under a floating box is lit by the ambient light alone when the
 ## light casts shadows (std.gfx3d.14).

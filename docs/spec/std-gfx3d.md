@@ -216,6 +216,14 @@ and after the last; a clip the model lacks gives the file's rest pose. One pose
 serves every part. A skinned part is stored as the file binds it, so draw it
 with a pose. Morph targets are not read. *(ADR 1692)*
 
+**std.gfx3d.27** — The shadow map is fitted around the drawn instances that
+cast. `Instance.casts` false keeps an instance out of it: it still receives
+shadows and casts none, so a sky or the land under everything need not widen
+the map. `Light.shadow_reach` above 0 instead maps a square that far each way
+from the camera's eye, across the light, with what casts into it: shadows stay
+sharp in a large world, and beyond the square things are lit. A camera without
+an eye ignores it. *(ADR 1692)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -400,6 +408,20 @@ fn main() ! render.RenderError
     mut r := render.software()
     m := model.obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n") else return
     walk(mut r, m, 0.0)?
+```
+
+```ail rules=std.gfx3d.27
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 40.0
+    land := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x408040, casts: false)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), land.at, 60.0, 1.0)
+    scene := gfx3d.Scene(camera: cam, items: [land], light: light, background: 0)
+    order := scene.draw_order()
+    print(scene.plan(order, order).map.len())
 ```
 
 ```ail rules=std.gfx3d.21,std.gfx3d.22
