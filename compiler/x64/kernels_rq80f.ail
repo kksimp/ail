@@ -1,4 +1,4 @@
-## `rt.vec_rq80f(blk)` on x86-64 (`_dz` AVX512-VNNI, `a` AVX2 only) and `rt.vec_rq84f`, `_rq85f`, `_rq8nf` (type.bytes.98):
+## `rt.vec_rq80f(blk)` on x86-64 (`_dz` AVX512-VNNI, `a` AVX2 only) and `rt.vec_rq84f`, `_rq85f`, `_rq8nf`, `_rqmxf` (MXFP4) (type.bytes.98):
 ## `vec_rq80`'s kernels (compiler/x64/kernels_rq80.ail, `sf` there) with the fold in singles, eight tokens a ymm:
 ## `t = fma(sx, v, cx)` and `acc = fma(d, t, acc)`, each rounded once, `sx` and `cx` singles (`rows_q8f` writes them,
 ## `4 * tw` bytes a block) and `d` the block's half or scale as a single. The sums `v` are the exact ones of `vec_rq80`.
@@ -102,6 +102,16 @@ fn rq80f_d(mut a Asm, l int)
     a.vmovd_xr(5, RAX)
     a.vcvtph2ps_y(5, 5)
     a.bind(done)
+    a.rqf_bcast(l, 5, 5)
+
+## MXFP4's `d`, `2^(e - 128)` of the block's first byte `e`, in every lane of ymm5: the double's exponent bits, then the
+## single it is exactly (a subnormal for `e` under 2).
+fn rq80f_dmx(mut a Asm, l int)
+    a.movzx8_rm(RAX, at(R10, 0))
+    a.alu_ri("add", RAX, 895)
+    a.shift_ri("shl", RAX, 52)
+    a.vmovq_xr(5, RAX)
+    a.vcvtpd2ps(5, 5)
     a.rqf_bcast(l, 5, 5)
 
 ## The fold of one block in singles: chunk `c`'s sums (ymm `c`) against its `sx` (rdx) and `cx` (rcx).

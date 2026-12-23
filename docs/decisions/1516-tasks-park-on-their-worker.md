@@ -281,3 +281,18 @@ before; what can come later is the end of a timed wait on a word, by about 15 ti
 holds many tasks.
 
 Rejected: a second list ordered by time, which every timed wait would pay for to spare a rare delay.
+
+## Amendment 2026-12-23 (Windows): a write wait is taken in slices (kksimp/ail#2996)
+
+Decided by: AI (delegated, ADR 0076).
+
+With `AIL_PARK=1`, `net_h2_mux` failed on one Windows host (ail-win) in most runs: every request timed out. A trace
+showed the client's `WSAPoll` for writability waiting out its whole 30 s although the server had read every byte.
+The writer held the TLS write lock, so it kept its worker, and the task parked on that worker to read the replies
+never ran. Why that one long `WSAPoll` does not wake is not known. It has not failed with parking off, where no
+poll request of the readiness set is pending on the socket.
+
+`wnet_poll` now takes a wait that includes writing in slices of 1 ms doubling to 50 ms. On ail-win the unfixed test
+was wrong in 2 of 3 runs, and the fixed one in 0 of 951 (30 minutes). The cost is at most 20 wakes a second for a
+thread blocked on a write. Rejected: **`select` in place of `WSAPoll`**, not shown to behave differently;
+**slicing every wait**, since no read wait has been seen to miss.

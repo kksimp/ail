@@ -1,0 +1,35 @@
+# std.fs.56: `fs.map_all` lays files one after the other in one view, each from a multiple of 65536, zeros between.
+use std.fs
+
+fn main() !
+    dir := fs.make_temp_dir("ailmapall")?
+    a := "{dir}/a.bin"
+    b := "{dir}/b.bin"
+    e := "{dir}/e.bin"
+    fs.write_bytes(a, b"first")?
+    fs.write_bytes(e, b"")?
+    fs.write_bytes(b, bytes.from_list([(i % 251).to_u8() for i in 0..70000]))?
+    v := fs.map_all([a, b, e, a])?
+    # b at 65536, e (empty) and the second a at 65536 + 131072.
+    print(v.len())
+    print(v[0..5] == b"first")
+    print(v[5..65536] == bytes.from_list([0.to_u8() for _i in 5..65536]))
+    print(v[65536..135536] == fs.read_bytes(b)?)
+    print(v[135536..196608] == bytes.from_list([0.to_u8() for _i in 135536..196608]))
+    print(v[196608..] == b"first")
+    fs.will_need(v, 65536, 70000)
+    fs.drop(v, 65536, 70000)
+    print(v[65536 + 300])
+    fs.unmap(v)
+    print(fs.map_all([])?.len())
+    print(fs.map_all([e])?.len())
+    lost := fs.map_all([a, "{dir}/none"]) else err
+        print(err.kind)
+        b""
+    print(lost.len())
+    whole := fs.map_all([dir]) else b"xyz"
+    print(whole.len())
+    fs.remove(a)?
+    fs.remove(b)?
+    fs.remove(e)?
+    fs.remove(dir)?

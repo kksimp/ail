@@ -75,3 +75,16 @@ existed.
 - `net.serve` for every UDP socket: wrong for clients (Option D).
 - Only the first address from `lookup`: a program choosing between addresses
   or checking a name's records needs them all.
+
+## Amendment (2026-12-23): sending from other tasks
+
+Decided by: AI (delegated, ADR 0076). Asked in kksimp/ail#3046.
+
+`std.net.73` said a `Udp` is used from one task at a time. It now says one task
+at a time receives, and any task may send, also while another receives. A UDP
+server has to answer from the port it was asked on, so its workers must share the
+socket. The runtime already allowed this: only `recv` uses the socket's buffer,
+a send keeps no state between calls, and a second wait on the same descriptor
+sleeps and polls (`park_fds_taken`). `tests/cases/std_net_udp_tasks.ail` covers
+it. Rejected: several sockets on one port (`reuse_port`), because the kernel then
+picks the socket by the client's address, which breaks a QUIC client that moves.

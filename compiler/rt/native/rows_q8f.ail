@@ -88,7 +88,7 @@ fn rq8x_def(kind int, blk int)
                 acc = acc + d * (loadf(sx + at) * v.to_float() + loadf(cx + at))
             storef(out + 8 * (r * tw + l), acc)
 
-## `vec_rq80`, `vec_rq84`, `vec_rq85` and `vec_rq8n` for `rows_q8_0_s` and its kin (type.bytes.98, `rows_q8f` with the
+## `vec_rq80`, `vec_rq84`, `vec_rq85` and `vec_rq8n` (and `vec_rqmxf`, MXFP4) for `rows_q8_0_s` and its kin (type.bytes.98, `rows_q8f` with the
 ## kind plus 64): `sx` and `cx` singles (`4 * tw` bytes a block, made by `rows_q8f`), `acc = fma(d, fma(sx, v, cx), acc)`
 ## each rounded once to a single (`fma32`, att32.ail), `d` the block's half or its scale (`blk[72]`) as a single. Assembled
 ## on x86-64 (compiler/x64/kernels_rq80.ail with kernels_rq80f.ail).
@@ -110,7 +110,7 @@ fn rq8x_def_s(kind int, blk int)
                 mut v := 0
                 for i in 0..32
                     v = v + rows_qs_w(kind, rp, b, i) * bmq_x(x, tw, l, 32 * b + i)
-                mut d := rows_f16(rp + bq_stride(kind) * b)
+                mut d := rows_q_scale(kind, rp, b, bq_stride(kind))
                 if sc != 0
                     d = loadf(sc + load64(blk + 80) * r + 8 * b)
                 at := 4 * (b * tw + l)
@@ -133,6 +133,9 @@ fn vec_rq85f(blk int)
 fn vec_rq8nf(blk int)
     rq8x_def_s(9, blk)
 
+fn vec_rqmxf(blk int)
+    rq8x_def_s(8, blk)
+
 fn vec_rq80f_dz(blk int)
     vec_rq80f(blk)
 
@@ -145,6 +148,9 @@ fn vec_rq85f_dz(blk int)
 fn vec_rq8nf_dz(blk int)
     vec_rq8nf(blk)
 
+fn vec_rqmxf_dz(blk int)
+    vec_rqmxf(blk)
+
 fn vec_rq80fa(blk int)
     vec_rq80f(blk)
 
@@ -156,6 +162,9 @@ fn vec_rq85fa(blk int)
 
 fn vec_rq8nfa(blk int)
     vec_rq8nf(blk)
+
+fn vec_rqmxfa(blk int)
+    vec_rqmxf(blk)
 
 ## `vec_rq80` with AVX512-VNNI (x86-64; the kernel is `vec_rq80`'s with EVEX encodings).
 fn vec_rq80_dz(blk int)
@@ -288,6 +297,13 @@ fn rq80_call(kind int, blk int)
             vec_rq8nf_dz(blk)
         else
             vec_rq8nf(blk)
+    elif kind == 72
+        if a2
+            vec_rqmxfa(blk)
+        elif z
+            vec_rqmxf_dz(blk)
+        else
+            vec_rqmxf(blk)
     elif a2
         vec_rq80a(blk)
     elif z

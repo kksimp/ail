@@ -54,7 +54,8 @@ and behaviour may change in a minor release. Each is tested like the others. The
 `std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.conv`, `std.gpu.dense`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
 `std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
 `std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
-`std.net.acme`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
+`std.net.acme`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sntp`,
+`std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.neural`, `std.oauth2`, `std.onnx`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`,
 `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.textdiff`, `std.textwrap`,
 `std.throttle`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm` and `std.xml`. The signing,
@@ -425,7 +426,7 @@ fn main() !
     fs.unmap(cache)                           # `cache` must not be read again
 ```
 
-**std.fs.56** — *(experimental)* Two additions for mapped files (ADR 1400).
+**std.fs.56** — *(experimental)* Three additions for mapped files (ADR 1400).
 `fs.will_need_ranges(view bytes, ranges List[int])` is `fs.will_need` (`std.fs.42`) for each pair
 `ranges[2 * i]` (an offset) and `ranges[2 * i + 1]` (a length), in the order of the list, so the system starts
 reading the pages in the order the program will touch them; an unpaired last entry is ignored, and it is a hint with
@@ -437,7 +438,12 @@ cache, not in the program's heap, so the system can drop them under pressure. Th
 bytes, or the call fails with kind `other`: a view past the end of its file would fault. To grow a cache, extend
 the file with `write_at`, map again with the larger `len` and `fs.unmap` (`std.fs.44`) the old view; no bytes are
 copied. A file made shorter while it is mapped faults when the missing part is read, as in any program that maps a
-file. On Windows the view is a read-only view of the file's own mapping (`FILE_MAP_READ` over `PAGE_READONLY`), which the system keeps coherent with `WriteFile`, so writes show through as on the other systems (checked on ail-win, kksimp/ail#1951). *(ADR 1400)*
+file. On Windows the view is a read-only view of the file's own mapping (`FILE_MAP_READ` over `PAGE_READONLY`), which the system keeps coherent with `WriteFile`, so writes show through as on the other systems (checked on ail-win, kksimp/ail#1951).
+`fs.map_all(paths List[str]) bytes ! IoError` maps files that belong together (a model split into parts) one after
+the other as one view, read as `fs.map`'s (`std.fs.36`): the first file starts at 0 and each other one at the next
+multiple of 65536 after the end of the one before, on every system; the bytes between are 0, and the view ends
+where the last file does. The first file that cannot be mapped gives the error; an empty list gives empty `bytes`.
+`fs.unmap` releases the whole view. On Windows the result is a copy of the files for now. *(ADR 1400)*
 
 ```ail norun rules=std.fs.56
 use std.fs
@@ -449,6 +455,8 @@ fn main() !
     w := fs.map_shared("prefix.cache", 4106)?      # the same pages, plus the new block
     fs.unmap(v)
     print(w[4096])
+    both := fs.map_all(["part-1.bin", "part-2.bin"])?   # part 2 starts at a multiple of 65536
+    print(both.len())
 ```
 
 
@@ -3123,7 +3131,7 @@ fn main() !
 The tests are `tests/native/run/net_grpc.ail` (the protocol layer) and `tests/native/run/net_grpc_server.ail` (calls over raw HTTP/2 frames) and `tests/native/run/net_grpc_client.ail` (the client against the server); `tools/grpc-interop/run.sh` checks the server against Python grpcio (unary, all streaming kinds, errors, a 1 MB message).
 
 
-**std.net.73** — `udp(addr str) Udp ! NetError` opens a UDP socket bound to `addr`, `HOST:PORT` as for `listen` (`std.net.12`): port 0 takes a free port, host `0.0.0.0` every interface. `u.addr() str` is the bound `ip:port`. `u.close()` closes the socket; after it every call fails with kind `Closed`. Like the rest of `std.net` it is IPv4 only, and a `Udp` is used from one task at a time. The effects are `net` and `io` (`std.net.1`): a socket is a client until it sends. Under `--allow` (`eff.allow.4`) binding a port other than 0 needs `net.serve` for that port, since other programs send to it. *(ADR 1239)*
+**std.net.73** — `udp(addr str) Udp ! NetError` opens a UDP socket bound to `addr`, `HOST:PORT` as for `listen` (`std.net.12`): port 0 takes a free port, host `0.0.0.0` every interface. `u.addr() str` is the bound `ip:port`. `u.close()` closes the socket; after it every call fails with kind `Closed`. Like the rest of `std.net` it is IPv4 only, and one task at a time receives on a `Udp`; any task may send on it, also while another receives, and each datagram goes out whole (ADR 1239 amendment). It is closed once, when no task uses it. The effects are `net` and `io` (`std.net.1`): a socket is a client until it sends. Under `--allow` (`eff.allow.4`) binding a port other than 0 needs `net.serve` for that port, since other programs send to it. *(ADR 1239)*
 
 **std.net.74** — `u.send_to(addr str, data bytes) ! NetError` sends `data` as one datagram to `HOST:PORT`, the host resolved as for `connect`. A datagram holds at most 65507 bytes (more fails with kind `Other`) and may be empty. Sending does not mean arriving: a datagram can be lost, repeated or reordered, and a send to a port where nothing listens still succeeds. A name that has no address fails with kind `NotFound`, a malformed address with `BadUrl`. Under `--allow` the destination needs `net` for its host and port. *(ADR 1239)*
 

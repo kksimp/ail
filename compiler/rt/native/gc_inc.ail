@@ -666,6 +666,12 @@ fn gc_inc_pay()
         # stack may be a blocked thread's (its last store's old word), and with every worker
         # busy no idle one takes them (`gc_inc_wait_others`): the stop does (kksimp/ail#2969).
         gc_inc_end()
+    elif done == 0
+        # The work is on the stacks of threads now in a slice, and this payment is gone: let them
+        # run. With more threads than cores such a holder waits for a core while every allocating
+        # thread pays for nothing, so the mark ran to its hard limit and all that was allocated
+        # until then counted as live.
+        yield_cpu()
 
 ## No thread has mark work left: finish the mark, under the allocation lock,
 ## unless work turns up (`gc_inc_try_end`).

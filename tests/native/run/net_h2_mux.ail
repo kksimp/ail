@@ -109,6 +109,11 @@ fn goaway_first(conn net.Conn)
     ) else err
         conn.close()
         return
+    # Closing with bytes from the client unread resets the connection, and Windows then drops
+    # what the client has not read, the answer included (#2997): read until the client closes.
+    mut rest := f.next()
+    while rest.ty >= 0
+        rest = f.next()
     conn.close()
 
 ## Serves two connections: the raw one above, then an ordinary one.
@@ -131,7 +136,7 @@ fn get_one(port str, path str, body str) str
         "https://127.0.0.1:{port}{path}",
         opts(body),
     ) else err
-        return "err {err.kind}"
+        return "err {err.kind}: {err.message}"
     "{r.status}|{r.body}|{r.headers.get("x-h2") else "-"}"
 
 fn opts(body str) net.Options
@@ -161,6 +166,10 @@ fn client(p1 str, p2 str) ! Trapped
     mut i := 0
     for r in rs
         parts := r.split("|")
+        if parts.len() < 3
+            print("req {i} {r}")
+            i += 1
+            continue
         text := parts[1]
         print("req {i} {parts[0]} {text.split(" from ")[0]} {parts[2]}")
         peers[peer_of(text)] = 1

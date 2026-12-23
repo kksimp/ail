@@ -124,7 +124,11 @@ kernel void conv2d(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
+#if DN_COOP
+#include "tilec_begin.h"
+#else
 #include "tile_begin.h"
+#endif
     bool tr = (flags & 8) != 0;
     // output positions a token makes, taps a token has, and the first step whose windows reach the output
     int ny = tr ? sh : 1;
@@ -194,7 +198,15 @@ kernel void conv2d(
                 }
             }
         }
+#if DN_COOP
+#include "tilec_step.h"
+#else
 #include "tile_step.h"
+#endif
     }
+#if DN_COOP
+#include "tilec_end.h"
+#else
 #include "tile_end.h"
+#endif
 }

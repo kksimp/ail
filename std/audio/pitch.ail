@@ -474,9 +474,6 @@ STONEMASK_FLOOR := 40.0
 fn dio_mround(x float) int
     if x > 0.0 then (x + 0.5).to_int() else (x - 0.5).to_int()
 
-fn dio_suitable_fft(n int) int
-    (2.0).pow(((n.to_float()).ln() / (2.0).ln()).to_int().to_float() + 1.0).to_int()
-
 # DIO on one channel: F0 per frame and the frames' times
 fn dio_mono(
     x List[float],
@@ -489,27 +486,32 @@ fn dio_mono(
     boundary := [f0_floor * (2.0).pow((i + 1).to_float() / 2.0) for i in 0..bands]
     y_length := 1 + x.len()
     afs := fs.to_float()
-    fft_size := dio_suitable_fft(y_length + dio_mround(afs / DIO_CUTOFF) * 2 + 1 + 4 * (1.0 + afs / boundary[0] / 2.0).to_int())
-    p := fft.real_plan(fft_size)
-    ys := dio_spectrum_for_estimation(x, y_length, afs, fft_size, p)
+    kit := dio_block_kit(afs, boundary, y_length)
+    mean := dio_mean(x, y_length)
+    blocks := (y_length + kit.keep - 1) / kit.keep
+    mut cut := [
+        DioCrossings(edges: List[List[float]](), still: List[DioStill]())
+        for _ in 0..blocks
+    ]
+    par for k in 0..blocks
+        cut[k] = dio_block(x, mean, k * kit.keep, kit)
     f0_length := (1000.0 * x.len().to_float() / afs / frame_period).to_int() + 1
     times := [i.to_float() * frame_period / 1000.0 for i in 0..f0_length]
     mut cands := [List[float]() for _ in 0..bands]
     mut scores := [List[float]() for _ in 0..bands]
     par for b in 0..bands
-        cand, score := dio_band_candidates(
-            boundary[b],
-            afs,
-            ys,
-            y_length,
-            fft_size,
-            p,
-            f0_floor,
-            f0_ceil,
-            times,
-        )
+        cand, score := dio_band_candidates(boundary[b], b, cut, afs, f0_floor, f0_ceil, times)
         cands[b] = cand
         scores[b] = score
+    for c in cut
+        for r in c.still
+            mut i := (r.from.to_float() * 1000.0 / afs / frame_period).to_int()
+            while i < f0_length and dio_mround(times[i] * afs) < r.to
+                if dio_mround(times[i] * afs) >= r.from
+                    for b in 0..bands
+                        cands[b][i] = 0.0
+                        scores[b][i] = DIO_MAX_SCORE / DIO_SAFE
+                i += 1
     # the candidate with the lowest score per frame
     mut best := [0.0 for _ in 0..f0_length]
     for i in 0..f0_length
@@ -521,72 +523,151 @@ fn dio_mono(
                 best[i] = cands[j][i]
     (dio_fix_contour(frame_period, cands, best, f0_floor, 0.1), times)
 
-fn dio_spectrum_for_estimation(
-    x List[float],
-    y_length int,
-    afs float,
-    fft_size int,
-    p fft.RealPlan,
-) fft.Spectrum
-    mut y := [0.0 for _ in 0..fft_size]
-    for i in 0..x.len()
-        y[i] = x[i]
-    mut mean := 0.0
-    for i in 0..y_length
-        mean += y[i]
-    mean = mean / y_length.to_float()
-    for i in 0..y_length
-        y[i] -= mean
-    ys := fft.rfft_at(p, y, 0)
-    # low cut at 50 Hz
-    n := dio_mround(afs / DIO_CUTOFF) * 2 + 1
-    mut f := [0.0 for _ in 0..fft_size]
-    for i in 1..(n + 1)
-        f[i - 1] = 0.5 - 0.5 * (i.to_float() * 2.0 * float.PI / (n + 1).to_float()).cos()
+# The band filters are short (under 0.1 s), so the song goes through them in blocks by
+# overlap and save, and only the places where a band crosses zero are kept: memory
+# grows with those, not with a transform of the whole song per band (std.audio.35).
+
+# One block: `plan.n` points, of which `side` at each end are spoiled by the filters and
+# the `keep` after the first `side` are this block's own samples.
+struct DioBlockKit
+    plan fft.RealPlan
+    filters List[fft.Spectrum]
+    side int
+    keep int
+
+# The zero crossings one block found, in samples from the start of the song: per band
+# four lists, the signal falling and rising through zero, then its peaks and dips.
+struct DioCrossings
+    edges List[List[float]]
+    still List[DioStill]
+
+fn dio_block_kit(afs float, boundary List[float], y_length int) DioBlockKit
+    low := dio_mround(afs / DIO_CUTOFF)
+    side := low + 2 * dio_mround(afs / boundary[0] / 2.0) + 2
+    mut size := 1024
+    while size < 16 * side and size < y_length + 2 * side + 2
+        size *= 2
+    p := fft.real_plan(size)
+    # the low cut at 50 Hz: one sample less a Hann window that sums to one, centred on 0
+    n := 2 * low + 1
+    hann := [
+        0.5 - 0.5 * (i.to_float() * 2.0 * float.PI / (n + 1).to_float()).cos()
+        for i in 1..n + 1
+    ]
     mut total := 0.0
+    for v in hann
+        total += v
+    mut f := [0.0 for _ in 0..size]
     for i in 0..n
-        total += f[i]
-    for i in 0..n
-        f[i] = -f[i] / total
-    h := (n - 1) / 2
-    for i in 0..h
-        f[fft_size - h + i] = f[i]
-    for i in 0..n
-        f[i] = f[i + h]
+        f[(i - low + size) % size] = -hann[i] / total
     f[0] += 1.0
-    fs := fft.rfft_at(p, f, 0)
-    mut re := ys.re
-    mut im := ys.im
+    cs := fft.rfft_at(p, f, 0)
+    # each band's low pass: a Nuttall window two periods long, its delay taken off
+    mut filters := List[fft.Spectrum]()
+    for top in boundary
+        half := dio_mround(afs / top / 2.0)
+        w := 4 * half
+        mut lp := [0.0 for _ in 0..size]
+        for i in 0..w
+            t := i.to_float() / (w.to_float() - 1.0)
+            lp[(i - 2 * half + size) % size] = 0.355768 -
+                0.487396 * (2.0 * float.PI * t).cos()
+                + 0.144232 * (4.0 * float.PI * t).cos() -
+                0.012604 * (6.0 * float.PI * t).cos()
+        filters.push(dio_product(cs, fft.rfft_at(p, lp, 0)))
+    DioBlockKit(plan: p, filters: filters, side: side, keep: size - 2 * side - 2)
+
+fn dio_product(a fft.Spectrum, b fft.Spectrum) fft.Spectrum
+    mut re := a.re
+    mut im := a.im
     for i in 0..re.len()
-        r := ys.re[i] * fs.re[i] - ys.im[i] * fs.im[i]
-        im[i] = ys.re[i] * fs.im[i] + ys.im[i] * fs.re[i]
+        r := a.re[i] * b.re[i] - a.im[i] * b.im[i]
+        im[i] = a.re[i] * b.im[i] + a.im[i] * b.re[i]
         re[i] = r
     fft.Spectrum(re: re, im: im)
+
+# the mean WORLD takes off: of the samples and the one zero it puts after them
+fn dio_mean(x List[float], y_length int) float
+    mut mean := 0.0
+    for v in x
+        mean += v
+    mean / y_length.to_float()
+
+struct DioStill
+    from int
+    to int
+
+# The stretches of a block's own samples where the song holds one value for `side`
+# samples either side, in samples from the start of the song. Every band is exactly 0
+# there (the low cut takes a constant off whole), so what a transform leaves there is
+# its rounding alone, which can cross zero like a voice: those frames are unvoiced.
+fn dio_still(y List[float], side int, keep int, from int) List[DioStill]
+    mut out := List[DioStill]()
+    mut since := 0
+    for j in 1..y.len() + 1
+        if j == y.len() or y[j] != y[since]
+            lo := (since + side).max(side)
+            hi := (j - side).min(side + keep)
+            if lo < hi
+                out.push(DioStill(from: from + lo - side, to: from + hi - side))
+            since = j
+    out
+
+# The crossings of every band from sample `from` on, `kit.keep` samples of them.
+fn dio_block(x List[float], mean float, from int, kit DioBlockKit) DioCrossings
+    y_length := 1 + x.len()
+    # block sample `j` is song sample `from - side + j`; outside the song it is zero
+    first := from - kit.side
+    mut y := [0.0 for _ in 0..kit.plan.n]
+    for j in 0.max(-first)..kit.plan.n.min(y_length - first)
+        i := first + j
+        y[j] = if i < x.len() then x[i] - mean else -mean
+    ys := fft.rfft_at(kit.plan, y, 0)
+    # a crossing lies between two samples; a peak or a dip between two slopes
+    ends := kit.keep.min(y_length - 1 - from)
+    slopes := kit.keep.min(y_length - 2 - from)
+    mut out := List[List[float]]()
+    for f in kit.filters
+        s := fft.irfft_with(kit.plan, dio_product(ys, f))
+        mut fall := List[float]()
+        mut rise := List[float]()
+        mut peak := List[float]()
+        mut dip := List[float]()
+        for i in 0..ends
+            u := s[kit.side + i]
+            v := s[kit.side + i + 1]
+            if 0.0 < u and v <= 0.0
+                fall.push((from + i + 1).to_float() - u / (v - u))
+            elif u < 0.0 and 0.0 <= v
+                rise.push((from + i + 1).to_float() - u / (v - u))
+        for i in 0..slopes
+            v := s[kit.side + i + 1]
+            d := v - s[kit.side + i]
+            e := s[kit.side + i + 2] - v
+            if 0.0 < d and e <= 0.0
+                peak.push((from + i + 1).to_float() - d / (e - d))
+            elif d < 0.0 and 0.0 <= e
+                dip.push((from + i + 1).to_float() - d / (e - d))
+        out.push(fall)
+        out.push(rise)
+        out.push(peak)
+        out.push(dip)
+    DioCrossings(edges: out, still: dio_still(y, kit.side, kit.keep, from))
 
 ## One band's F0 candidate per frame and its score (lower is better).
 fn dio_band_candidates(
     boundary float,
+    band int,
+    cut List[DioCrossings],
     afs float,
-    ys fft.Spectrum,
-    y_length int,
-    fft_size int,
-    p fft.RealPlan,
     f0_floor float,
     f0_ceil float,
     times List[float],
 )(List[float], List[float])
-    half := dio_mround(afs / boundary / 2.0)
-    mut sig := dio_band_filtered(half, fft_size, ys, y_length, p)
-    neg_at, neg := dio_zero_crossings(sig, y_length, afs)
-    for i in 0..y_length
-        sig[i] = -sig[i]
-    pos_at, pos := dio_zero_crossings(sig, y_length, afs)
-    for i in 0..(y_length - 1)
-        sig[i] = sig[i] - sig[i + 1]
-    peak_at, peak := dio_zero_crossings(sig, y_length - 1, afs)
-    for i in 0..(y_length - 1)
-        sig[i] = -sig[i]
-    dip_at, dip := dio_zero_crossings(sig, y_length - 1, afs)
+    neg_at, neg := dio_intervals(cut, band * 4, afs)
+    pos_at, pos := dio_intervals(cut, band * 4 + 1, afs)
+    peak_at, peak := dio_intervals(cut, band * 4 + 2, afs)
+    dip_at, dip := dio_intervals(cut, band * 4 + 3, afs)
     n := times.len()
     if neg.len() < 3 or pos.len() < 3 or peak.len() < 3 or dip.len() < 3
         return ([0.0 for _ in 0..n], [DIO_MAX_SCORE / DIO_SAFE for _ in 0..n])
@@ -607,49 +688,16 @@ fn dio_band_candidates(
             score[i] = s / (m + DIO_SAFE)
     (cand, score)
 
-## The estimation signal low-passed by a Nuttall window 4*half long, delay removed.
-fn dio_band_filtered(
-    half int,
-    fft_size int,
-    ys fft.Spectrum,
-    y_length int,
-    p fft.RealPlan,
-) List[float]
-    w := 4 * half
-    mut lp := [0.0 for _ in 0..fft_size]
-    for i in 0..w
-        t := i.to_float() / (w.to_float() - 1.0)
-        lp[i] = 0.355768 -
-            0.487396 * (2.0 * float.PI * t).cos()
-            + 0.144232 * (4.0 * float.PI * t).cos() -
-            0.012604 * (6.0 * float.PI * t).cos()
-    ls := fft.rfft_at(p, lp, 0)
-    mut re := ls.re
-    mut im := ls.im
-    for i in 0..re.len()
-        r := ys.re[i] * ls.re[i] - ys.im[i] * ls.im[i]
-        im[i] = ys.re[i] * ls.im[i] + ys.im[i] * ls.re[i]
-        re[i] = r
-    out := fft.irfft_with(p, fft.Spectrum(re: re, im: im))
-    bias := 2 * half
-    mut sig := [0.0 for _ in 0..y_length]
-    for i in 0..y_length
-        sig[i] = out[i + bias]
-    sig
-
-## Locations (s) and rates (Hz) of the intervals between positive-to-negative crossings of
-## sig[0..len].
-fn dio_zero_crossings(sig List[float], len int, fs float)(List[float], List[float])
-    mut edges := List[int]()
-    for i in 0..(len - 1)
-        if 0.0 < sig[i] and sig[i + 1] <= 0.0
-            edges.push(i + 1)
+## Locations (s) and rates (Hz) of the intervals between one kind of crossing, over
+## all the blocks.
+fn dio_intervals(cut List[DioCrossings], kind int, fs float)(List[float], List[float])
+    mut fine := List[float]()
+    for c in cut
+        for e in c.edges[kind]
+            fine.push(e)
     mut at := List[float]()
     mut rate := List[float]()
-    if edges.len() < 2
-        return (at, rate)
-    fine := [e.to_float() - sig[e - 1] / (sig[e] - sig[e - 1]) for e in edges]
-    for i in 0..(fine.len() - 1)
+    for i in 0..fine.len() - 1
         rate.push(fs / (fine[i + 1] - fine[i]))
         at.push((fine[i] + fine[i + 1]) / 2.0 / fs)
     (at, rate)
