@@ -9,7 +9,8 @@
 ## rows, with `pw = oc`, `om = s` and `oa = -s / 2`. A plain conv has `pw = heads`, `om = 1`, `oa = 0`.
 ##
 ## A threadgroup of 256 threads makes a tile of 128 keys by 128 heads (8 x 8 sums a thread), 8 numbers a step through
-## threadgroup memory, and on Metal a tile of 64 keys by 128 heads (4 x 8), the sums' loops unrolled in full; a conv of
+## threadgroup memory, and on Metal a tile of 64 keys by 128 heads (4 x 8), the sums' loops unrolled in full; there a conv
+## whose heads leave more of a 128-head tile empty than of 64-head ones takes 64 x 64 tiles; a conv of
 ## at most 16 heads uses tiles of 256 keys by 16 heads (16 x 1 a thread). Sums are f32 fused multiply-adds in the order
 ## of the numbers. `AIL_GPU_CONV_TILE=64` takes the first kernel's 64 x 64 tiles (4 x 4 a thread, 16 numbers a step) for
 ## every conv instead, and `128` the 128 x 128 ones on Metal too. The MSL runs on Metal, and on Vulkan and CUDA through
@@ -33,6 +34,9 @@ pub struct Conv
     pub narrow gpu.Pipeline
     pub tm int
     pub tn int
+    ## The 64 x 64 kernel for the convs that fill 64-head tiles better than 128-head ones, `none` where one wide tile
+    ## serves every conv.
+    pub square gpu.Pipeline? = none
 
 ## One product's sizes (std.gpu.67): `n` keys, `heads` outputs a key, `k` numbers a key from `xbase + t * step`, read
 ## `ch` at a time from rows `rj` elements apart; output `(t, h)` at `(t * om + oa + h / pw) * ostride + h % pw` for rows
@@ -54,6 +58,14 @@ pub struct Shape
     pub res bool
     pub bias bool
 
+fn square_tile(dev gpu.Device, on bool) gpu.Pipeline? ! gpu.GpuError
+    if not on
+        return none
+    dev.pipeline(
+        "#define CV_TM 64\n#define CV_TN 64\n#define CV_TK 16\n{CONV_MSL}",
+        "conv_win_f32",
+    )?
+
 ## Compiles the kernels for `dev` (std.gpu.67).
 pub fn open(dev gpu.Device) Conv ! gpu.GpuError
     tile := env.get("AIL_GPU_CONV_TILE") else ""
@@ -72,7 +84,13 @@ pub fn open(dev gpu.Device) Conv ! gpu.GpuError
     dev.translate([(thin, "conv_win_f32"), (rest, "conv_win_f32")])
     narrow := dev.pipeline(thin, "conv_win_f32")?
     wide := dev.pipeline(rest, "conv_win_f32")?
-    Conv(wide: wide, narrow: narrow, tm: tm, tn: 128)
+    Conv(
+        wide: wide,
+        narrow: narrow,
+        tm: tm,
+        tn: 128,
+        square: square_tile(dev, metal and tile == "")?,
+    )
 
 ## The job of one product (std.gpu.67): weights `w` (`heads * k` f32), activations `x`, bias `b` (`heads`), snake
 ## parameters `sa` and `sib` (`ch` each; `exp(alpha)` and `1 / (exp(beta) + 1e-9)`), residual `res` (read at the output's
@@ -90,12 +108,18 @@ pub fn Conv.job(
     s Shape,
 ) gpu.Job
     thin := s.heads <= 16 and self.tn != 64
-    tm := if thin then 256 else self.tm
-    tn := if thin then 16 else self.tn
+    mut p := if thin then self.narrow else self.wide
+    mut tm := if thin then 256 else self.tm
+    mut tn := if thin then 16 else self.tn
+    if sq := self.square
+        if not thin and (s.heads + 127) / 128 * 128 != (s.heads + 63) / 64 * 64
+            p = sq
+            tm = 64
+            tn = 64
     tiles := ((s.n + tm - 1) / tm) * ((s.heads + tn - 1) / tn)
     flags := (if s.snake then 1 else 0) + (if s.res then 2 else 0) + (if s.bias then 4 else 0)
     gpu.Job(
-        p: if thin then self.narrow else self.wide,
+        p: p,
         bufs: [w, x, b, sa, sib, res, out],
         consts: [
             s.n,
