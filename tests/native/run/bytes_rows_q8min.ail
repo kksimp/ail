@@ -1,0 +1,161 @@
+## type.bytes.33, type.bytes.98: `rows_q8_0`, `rows_q8_0_s`, `rows_iq4_nl_s` and `rows_iq4_xs` over several tokens whose
+## activations are never -128 (the AVX2 kernels' byte form), are -127 and 127 throughout, or hold one -128 in any
+## place (their words' form): the floats of each token alone, and the definition's for the folds in singles.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+fn stride(kind int) int
+    match kind
+        1 | 101 => 34
+        10 => 136
+        _ => 18
+
+## `n` blocks of `kind` (IQ4_XS: super-blocks of eight), with finite scales; `mode` 1: every weight byte 0x80 (-128, the
+## largest size), else noise.
+fn blocks(kind int, n int, seed int, mode int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 600.0, 1.5, -0.0009765625, 0.3333]
+    unit := stride(kind)
+    count := if kind == 10 then n / 8 else n
+    body := noise(count * unit, seed)
+    mut out := List[u8]()
+    for u in 0..count
+        out.push_f16_le(pool[(u * 5 + seed) % pool.len()])
+        for i in 2..unit
+            out.push_u8(if mode == 1 then 128 else body.u8(u * unit + i))
+    bytes.from_list(out)
+
+## `n` activation bytes: noise with 1 for -128 (`mode` 0), or -127 and 127 (1).
+fn plain(n int, seed int, mode int) bytes
+    b := noise(n, seed)
+    mut out := List[u8]()
+    for i in 0..n
+        v := b.u8(i)
+        out.push_u8(if mode == 1 then (if v < 128 then 127 else 129) elif v == 128 then 1 else v)
+    bytes.from_list(out)
+
+## `b` with -128 at `at`.
+fn with_min(b bytes, at int) bytes
+    b[0..at].concat(bytes.from_list([128.to_u8()])).concat(b[at + 1..b.len()])
+
+## Kinds: 1 `rows_q8_0_s`, 9 `rows_iq4_nl_s`, 101 `rows_q8_0`, 10 `rows_iq4_xs`.
+fn call(
+    kind int,
+    mut ys List[float],
+    w bytes,
+    xt bytes,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    if kind == 1
+        ys.rows_q8_0_s(w, xt, sx, cx, nb, r0, r1)
+    elif kind == 101
+        ys.rows_q8_0(w, xt, sx, cx, nb, r0, r1)
+    elif kind == 10
+        ys.rows_iq4_xs(w, xt, sx, cx, nb, r0, r1)
+    else
+        ys.rows_iq4_nl_s(w, xt, sx, cx, nb, r0, r1)
+
+fn weight(kind int, w bytes, bp int, i int) int
+    if kind == 1
+        return i8(w.u8(bp + 2 + i))
+    b := w.u8(bp + 2 + i % 16)
+    nib := if i < 16 then b & 15 else b >> 4
+    [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113][nib]
+
+fn i8(b int) int
+    if b >= 128 then b - 256 else b
+
+fn r32(x float) float
+    x.to_f32().to_float()
+
+fn fma32(a float, b float, c float) float
+    p := a * b
+    s := p + c
+    bb := s - p
+    e := (p - (s - bb)) + (c - bb)
+    mut r := s
+    if e != 0.0 and (float_bits_of(s) & 1) == 0
+        r = float_from_bits_of(if (e > 0.0) == (s > 0.0) then float_bits_of(s) + 1 else float_bits_of(s) - 1)
+    r32(r)
+
+fn float_bits_of(x float) int
+    mut l := List[u8]()
+    l.push_f64_le(x)
+    bytes.from_list(l).i64_le(0)
+
+fn float_from_bits_of(b int) float
+    mut l := List[u8]()
+    for i in 0..8
+        l.push_u8((b >> (8 * i)) & 255)
+    bytes.from_list(l).f64_le(0)
+
+## The definition of type.bytes.98 for row `r`, token `t`.
+fn def(
+    kind int,
+    w bytes,
+    acts bytes,
+    sx List[float],
+    cx List[float],
+    nb int,
+    k int,
+    r int,
+    t int,
+) float
+    mut acc := 0.0
+    for b in 0..nb
+        bp := (r * nb + b) * stride(kind)
+        mut v := 0
+        for i in 0..32
+            v += weight(kind, w, bp, i) * i8(acts.u8(32 * nb * t + 32 * b + i))
+        d := w.f16_le(bp)
+        acc = fma32(d, fma32(r32(sx[b * k + t]), v.to_float(), r32(cx[b * k + t])), acc)
+    acc
+
+## `acts` (`k` tokens of `nb` blocks) against rows 1 to `nrows - 1`: each token's floats alone, and the definition's.
+fn same(kind int, w bytes, acts bytes, k int, nrows int, nb int) bool
+    sx := fl(nb * k, 2)
+    cx := fl(nb * k, 6)
+    mut ys := List[float]()
+    call(kind, mut ys, w, acts.block_i8(32 * nb), sx, cx, nb, 1, nrows)
+    mut ok := ys.len() == (nrows - 1) * k
+    for t in 0..k
+        one := acts[32 * nb * t..32 * nb * (t + 1)]
+        sx1 := [sx[b * k + t] for b in 0..nb]
+        cx1 := [cx[b * k + t] for b in 0..nb]
+        mut y1 := List[float]()
+        call(kind, mut y1, w, one.block_i8(32 * nb), sx1, cx1, nb, 1, nrows)
+        for r in 0..nrows - 1
+            y := ys[r * k + t]
+            if y1[r] != y or (kind < 10 and def(kind, w, acts, sx, cx, nb, k, r + 1, t) != y)
+                ok = false
+    ok
+
+fn main()
+    for kind in [1, 9, 101, 10]
+        mut ok := true
+        for k in [2, 4, 7, 8, 13, 16]
+            for nb in [8, 40]
+                for mode in 0..2
+                    w := blocks(kind, 4 * nb, 3 + k + nb, mode)
+                    n := 32 * nb * k
+                    acts := plain(n, 100 + k, mode)
+                    if not same(kind, w, acts, k, 4, nb)
+                        ok = false
+                        print("kind {kind}: {k} tokens, {nb} blocks, mode {mode} differ")
+                    for at in [0, 33, n / 2 + 5, n - 1]
+                        if not same(kind, w, with_min(acts, at), k, 4, nb)
+                            ok = false
+                            print("kind {kind}: {k} tokens, {nb} blocks, mode {mode}, -128 at {at} differ")
+        print("kind {kind} {ok}")
