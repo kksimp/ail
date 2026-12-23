@@ -2159,6 +2159,20 @@ fn main()
     print(os.swap_used() >= 0)             # true
 ```
 
+**std.os.10** — `memory_available() int` is the memory in bytes that programs can
+still take without anything being swapped, as the system reports it: free memory and
+the file pages it can let go (`MemAvailable` on Linux; free, file-backed and purgeable
+pages on macOS; `ullAvailPhys` on Windows), or 0 when it gives none. It changes from
+call to call, and as `memory` it is the machine's, not what a limit on the process
+leaves. Needs the `env` capability. *(ADR 1709)*
+
+```ail rules=std.os.10
+use std.os
+
+fn main()
+    print(os.memory_available() <= os.memory())  # true
+```
+
 ## Counting: `Map[K, int]`
 
 **std.count.1** — `m[k] += 1` adds one to the count at `k`, and starts the count

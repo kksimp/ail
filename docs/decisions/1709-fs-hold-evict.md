@@ -1,10 +1,10 @@
-# 1709. `fs.hold` and `fs.evict`: which pages of a view stay in memory
+# 1709. `fs.hold`, `fs.evict` and `os.memory_available()`: files larger than free memory
 
 - **Status:** Accepted
 - **Date:** 2026-12-23
 - **Decided by:** AI (delegated, ADR 0076); number to be given by the integrator
 - **Topic:** 17 — Standard library; files
-- **Spec rules:** `std.fs.59` ([17-std.md](../spec/17-std.md))
+- **Spec rules:** `std.fs.59`, `std.os.10` ([17-std.md](../spec/17-std.md))
 
 ## Context
 
@@ -18,6 +18,9 @@ read the whole file from the disk. Holding the layers that fit and reading only 
   as used, and after a second round as active: the pages the program had asked for ahead (`fs.will_need`), not used yet,
   were the ones to go. They were read twice and still missing when needed.
 
+How much to hold depends on the memory that is free. A program can read `/proc/meminfo` on Linux; on macOS and Windows
+std had nothing for it (`os.memory` is the machine's whole memory), though the collector reads it on all three.
+
 ## Decision
 
 - **`fs.hold(view, at, n) ! IoError`** locks the range, and where that is refused makes the pages the program's own: the
@@ -25,6 +28,8 @@ read the whole file from the disk. Holding the layers that fit and reading only 
   (`MADV_POPULATE_WRITE`), elsewhere one word of each page has 0 added to it. The range is writable only during the call.
 - **`fs.evict(view, at, n)`** releases the lock, asks Linux to put the pages out of its cache (`MADV_PAGEOUT`), and then
   does what `fs.drop` does, which also frees a copy `hold` made.
+- **`os.memory_available() int`** is the reading the collector already takes for its heap goal (ADR 1464, ADR 1686), in a
+  buffer of its own because a collection may run at the same time. 0 when the system does not say, as `os.memory`.
 
 ail-llm on 4 cloud x86-64 cores under a memory limit, tokens a second written, the same tokens each time:
 
@@ -44,4 +49,7 @@ effect and not more. A disk's speed sets all of them (about 0.7 GB/s there).
 - **`fs.drop` with `MADV_PAGEOUT`.** Programs use it on files they will read again soon, ail-llm for one while it
   loads: the next start would find the file gone from the cache.
 - **`posix_fadvise(POSIX_FADV_DONTNEED)`.** It takes a file, not a view, and skips pages that are mapped.
+- **`os.memory_available` as an optional.** `os.memory` and `os.swap_used` give 0 for unknown; a third form for the same
+  kind of number helps nobody.
+- **Taking a limit on the process (a control group) into it.** `os.memory` does not either; the two are compared.
 - **Reading parts into `bytes` of their own.** A program then has two places a tensor can lie in, for every read of it.
