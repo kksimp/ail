@@ -980,6 +980,14 @@ fn class_of(name str) int
         mem.free(c)
         k
 
+## With `AIL_3D_CLOCKS` set, says on standard error how long a pipeline or a
+## shader library took to build since `began`: a frame that needs one for the
+## first time waits that long.
+fn built(what str, began int)
+    if (env.get("AIL_3D_CLOCKS") else "") != ""
+        took := (time.mono_ns() - began).to_float() / 1000000.0
+        io.eprint("std.gfx3d clocks: {what} built in {took} ms")
+
 fn msg0(o int, name str) int
     s := sel(name)
     unsafe
@@ -1116,6 +1124,7 @@ fn pipeline(
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
@@ -1123,6 +1132,7 @@ fn pipeline(
             address(mem.cast(err, 0.to_u8())),
         )
         why := if pso == 0 then error_text(err.read()) else ""
+        built("{vertex} {fragment}", began)
         mem.free(err)
         msg0(desc, "release")
         msg0(vf, "release")
@@ -1154,6 +1164,7 @@ fn particle_pipeline(device int, library int, add bool) int ! MetalError
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
@@ -1161,6 +1172,7 @@ fn particle_pipeline(device int, library int, add bool) int ! MetalError
             address(mem.cast(err, 0.to_u8())),
         )
         why := if pso == 0 then error_text(err.read()) else ""
+        built("particles", began)
         mem.free(err)
         msg0(desc, "release")
         msg0(vf, "release")
@@ -1215,6 +1227,7 @@ fn depth_pipeline(
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
@@ -1222,6 +1235,7 @@ fn depth_pipeline(
             address(mem.cast(err, 0.to_u8())),
         )
         why := if pso == 0 then error_text(err.read()) else ""
+        built("shadow map {shader}", began)
         mem.free(err)
         msg0(desc, "release")
         msg0(vf, "release")
@@ -1244,6 +1258,7 @@ pub fn open() Metal ! MetalError
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         library = msg3(
             device,
             "newLibraryWithSource:options:error:",
@@ -1252,6 +1267,7 @@ pub fn open() Metal ! MetalError
             address(mem.cast(err, 0.to_u8())),
         )
         why := if library == 0 then error_text(err.read()) else ""
+        built("the shaders' source (open)", began)
         mem.free(err)
         if library == 0
             return MetalError(why: "std.gfx3d.8: {why}")
@@ -1992,6 +2008,7 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         library = msg3(
             self.device,
             "newLibraryWithSource:options:error:",
@@ -2000,6 +2017,7 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
             address(mem.cast(err, 0.to_u8())),
         )
         why := if library == 0 then error_text(err.read()) else ""
+        built("the shaders' source (Metal.add_shader)", began)
         mem.free(err)
         if library == 0
             return MetalError(why: "std.gfx3d.41: {why}")
@@ -2282,6 +2300,7 @@ fn flat_pipeline(
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
@@ -2289,6 +2308,7 @@ fn flat_pipeline(
             address(mem.cast(err, 0.to_u8())),
         )
         why := if pso == 0 then error_text(err.read()) else ""
+        built("{fragment}", began)
         mem.free(err)
         msg0(desc, "release")
         msg0(vf, "release")
