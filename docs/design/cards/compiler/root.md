@@ -61,7 +61,7 @@ fn lower_file_with(str, ast.Program?, str, str) !mir.Module [clock env fail fs i
     fails with fs.IoError
 fn lower_file_mode(str, ast.Program?, str, str, str) !mir.Module [clock env fail fs io proc]
     fails with fs.IoError
-fn finish_lowering(mut mir.Module) [clock env io mutates]
+fn finish_lowering(mut mir.Module, bool) [clock env io mutates]
 fn lower_file_sources(str, ast.Program?, str, str, str) !mir.Module [clock env fail fs io proc]
     fails with fs.IoError
 PROOF_MAX_BYTES := 1500000
@@ -121,4 +121,4 @@ fn api_syntax(List[str]) [clock env fs io proc]
 fn api_cmd(List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1849); dropped: private items, doc comments, parameter names
+trimmed to fit 2000 tokens (~1851); dropped: private items, doc comments, parameter names

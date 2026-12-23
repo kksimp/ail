@@ -8,7 +8,7 @@ budget  28 items
 cheader  55 items
 check  697 items
 checktests  30 items
-codegen  98 items
+codegen  100 items
 derive  45 items
 doc  18 items
 doctor  25 items
@@ -19,7 +19,7 @@ fixrun  18 items
 fmt  74 items
 help  14 items
 load  197 items
-mir  1640 items
+mir  1646 items
 msl  55 items
 obj  69 items
 pkg  76 items
