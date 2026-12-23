@@ -1119,6 +1119,9 @@ fn ics(mut br Abr, cfg Cfg, common bool, mut c Chan) ! audio.AudioError
     for g in 0..ng
         mut k := 0
         while k < msfb
+            ## past the end the reader gives zeros, so every section would be empty
+            if br.pos >= br.data.len() * 8
+                return audio.AudioError(why: "aac: the frame ends early")
             cb := br.bits(4)
             if cb == 12
                 return audio.AudioError(why: "aac: reserved codebook 12")
@@ -1692,9 +1695,10 @@ pub fn decode_m4a(b bytes) audio.Clip ! audio.AudioError
         mut skip := 0
         mut keep := -1
         if t.edit_start >= 0
-            skip = t.edit_start * cfg.rate / t.timescale.max(1)
+            ## times past 2^40 are damage, and would overflow the product
+            skip = t.edit_start.min(1.shl(40)) * cfg.rate / t.timescale.max(1)
             if t.edit_length >= 0
-                keep = t.edit_length * cfg.rate / movie.timescale.max(1)
+                keep = t.edit_length.min(1.shl(40)) * cfg.rate / movie.timescale.max(1)
         elif sm := smpb(b)
             skip = sm.0
             keep = sm.1
@@ -1718,4 +1722,7 @@ fn hex_num(s str) int?
     for c in s.chars()
         d := c.to_digit(16) else return none
         v = v * 16 + d
+        ## no file has 2^44 samples; a longer number is damage
+        if v > 1.shl(44)
+            return none
     v

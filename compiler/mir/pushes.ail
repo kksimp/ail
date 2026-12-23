@@ -24,7 +24,7 @@ pub fn keep_lengths(f Func, any_elem bool) Func
     dom := dominators(f)
     mut g := f
     for lp in loops
-        if lp.pre < 0 or lp.latches.len() != 1 or lp.exits != 1
+        if lp.pre < 0 or lp.latches.len() != 1 or (lp.exits != 1 and not trap_exits_only(f, lp))
             continue
         if g.blocks[lp.pre].term.kind != "jump"
             continue
@@ -161,6 +161,28 @@ fn keep_length(
         g.blocks[p.block].insts = out
         k -= 1
     g.blocks[latch].term.args[ek].push(cur)
+    # A trap may be handled (a server's request, a test), so the length also goes back where a range test fails:
+    # the length after the last push that runs before that test.
+    for e in lp.blocks
+        if e == h
+            continue
+        mut len_there := lp0
+        for n in 0..pushes.len()
+            if dom.has(e, pushes[n].block)
+                len_there = if n + 1 < pushes.len() then lens[n + 1] else cur
+        for n in 0..g.blocks[e].term.targets.len()
+            to := g.blocks[e].term.targets[n]
+            if to >= lp.member.len() or lp.member[to]
+                continue
+            mut back := inst(-1, "store", [x, len_there])
+            back.imm = 0
+            g.blocks.push(Block(
+                params: [],
+                insts: [back],
+                term: jump_to(to, g.blocks[e].term.args[n]),
+            ))
+            g.blocks[e].term.targets[n] = g.blocks.len() - 1
+            g.blocks[e].term.args[n] = []
     # The length goes back to the list where the loop leaves.
     ht := g.blocks[h].term
     exit := ht.targets[1]

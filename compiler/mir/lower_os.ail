@@ -435,9 +435,12 @@ fn Lower.lower_eprint(mut self, args List[ast.Arg], pos ast.Pos) Val?
                     Hole(x) => shown.push(lower_value(x, none)?)
                     Fmt(x, _) => shown.push(lower_value(x, none)?)
         _ => shown.push(lower_value(args[0].value, none)?)
-    call("rt.err_begin", [], Ty.Unit)
+    # The lock covers the switch and the write out too: in between, another
+    # thread's `io.eprint` or flush before a wait (std.io.11) would write
+    # the same text a second time, or send it to the wrong descriptor.
     if tk.on
         call("rt.out_lock", [], Ty.Unit)
+    call("rt.err_begin", [], Ty.Unit)
     match args[0].value
         Interp(parts, _) =>
             for k in 0..parts.len()
@@ -447,9 +450,9 @@ fn Lower.lower_eprint(mut self, args List[ast.Arg], pos ast.Pos) Val?
                     Fmt(_, spec) => self.lower_fmt_print(shown[k], spec, ipos)?
         _ => out(shown[0], pos)?
     call("rt.out_nl", [], Ty.Unit)
+    call("rt.err_end", [], Ty.Unit)
     if tk.on
         call("rt.out_unlock", [], Ty.Unit)
-    call("rt.err_end", [], Ty.Unit)
     Val(id: -1, ty: Ty.Unit)
 
 # ---- format specifications (lex.str.7, type.str.11) ----

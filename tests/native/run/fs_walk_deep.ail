@@ -1,0 +1,44 @@
+# fs.walk (std.fs.8): a directory whose path is longer than the system accepts can't be read, so the walk
+# fails with that directory's path; it is not listed as a file. Linux and macOS: the tree is built from short
+# pieces renamed into each other, since no call takes the whole path.
+
+PIECES := 8
+
+fn chain(top str) str
+    name := "d".repeat(200)
+    path.join(path.join(path.join(top, name), name), name)
+
+fn main() !
+    if (env.get("OS") else "") != "Windows_NT"
+        root := fs.make_temp_dir("ail-walk-deep-")?
+        tree := path.join(root, "tree")
+        next := path.join(root, "next")
+        fs.make_dir(chain(tree))?
+        fs.write_text(path.join(chain(tree), "leaf"), "x")?
+        for _ in 1..PIECES
+            fs.make_dir(chain(next))?
+            fs.rename(tree, path.join(chain(next), "t"))?
+            fs.rename(next, tree)?
+        mut failed := false
+        _ := fs.walk(tree) else err
+            failed = true
+            print(err.kind)
+            print("{err.path.starts_with(tree)} {err.path.ends_with("/")} {err.path.len() > 1000}")
+            []
+        print("failed {failed}")
+        # Take the pieces apart again, so each can be removed by its own path.
+        for _ in 1..PIECES
+            fs.rename(tree, next)?
+            fs.rename(path.join(chain(next), "t"), tree)?
+            remove_chain(next)?
+        fs.remove(path.join(chain(tree), "leaf"))?
+        remove_chain(tree)?
+        fs.remove(root)?
+
+fn remove_chain(top str) !
+    name := "d".repeat(200)
+    one := path.join(top, name)
+    fs.remove(path.join(path.join(one, name), name))?
+    fs.remove(path.join(one, name))?
+    fs.remove(one)?
+    fs.remove(top)?

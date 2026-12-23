@@ -308,6 +308,8 @@ fn main()
 **native.bce.6** — A `push` in a counted loop may skip the test that the
 list is full where, before the loop, the list's spare room is at least the
 number of pushes the loop can make; otherwise the loop with the test runs.
+A loop whose only other ways out are traps, such as a failed `to_i32()`, is a counted loop here: the length it
+keeps in a register goes back to the list before the trap.
 A push counts only where nothing else in the loop can push to the list: no
 call gets the list, a list that holds it, or a struct that keeps its header
 in place (mem.layout.7), and no store writes into such a struct.
@@ -880,7 +882,8 @@ comes from constants, `len()` (below 2^48), masks
 (`bit_and` with a value never negative), shifts, `%`, bytes, the
 comparisons of the branches that lead to the operation, and the index checks
 that passed before it (`0 <= i < len`); a loop's value joins
-what every path brings into the loop. A checked operation that can overflow
+what every path brings into the loop. A `to_i32()` range test (type.num.15) goes the same way where the
+tests in front of a versioned loop bound its operand, as in `xs.push((i % n).to_i32())`. A checked operation that can overflow
 keeps its check, and its result counts as within `int` after it. Where the
 intervals don't rule the trap out, the check stays and traps with the same
 message (native.build.1). *(ADR 1063)*
@@ -2108,6 +2111,17 @@ fn main()
     print(scale(0.0))
 ```
 
+**native.div.1** — In x86-64 code an `int` `/` or `%` whose operands are both in 0 .. 2^32 - 1 divides in
+32 bits, which gives the same result sooner. Where the value ranges (native.range.1) do not prove that, the code
+tests both operands first and divides in 64 bits otherwise. ARM64 divides in 64 bits. *(ADR 1703)*
+
+```ail rules=native.div.1
+fn main()
+    mut d := 7
+    d += env.args().len()
+    print("{4294967295 % d} {4294967296 % d}")
+```
+
 ## Checked examples for the native rules
 
 Each block runs `ail test` or `ail build` with the options on its fence. The rules below have no observable output the harness can check (a Windows image, the cache, a backend fault, a package staging run), so their blocks are `norun`: checked, not run (native.build.2, native.build.4, native.build.5, native.test.5).
@@ -2172,11 +2186,21 @@ fn main()
 ```
 
 ```ail tool=build,FILE status=1 expect=subset rules=native.subset.1
-fn nine(a float, b float, c float, d float, e float, f float, g float, h float, i float) float
-    a + i
+struct Box
+    n int
+
+trait Measured
+    fn size(self) int
+
+fn Box.size(self) int
+    self.n
+
+impl Measured for Box
+    fn size(self) int
+        self.n + 1
 
 fn main()
-    print(nine(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0))
+    print(Box(n: 1).n)
 ```
 
 ```ail norun rules=native.build.2

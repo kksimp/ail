@@ -186,6 +186,7 @@ tools/
   check-doc-links.py      checks that relative links in the Markdown docs resolve
   check-grammar.py        checks docs/spec/grammar.ebnf accepts every .ail file that compiles (ADR 1108)
   guide/                  gen-grammar.py: copies grammar.ebnf into compiler/guide, the stable library a model runner links to ask what may follow (ADR 1472)
+  check-msl.py            type-checks the Metal source of std.gfx3d with clang, for machines with no Metal compiler
   check-doc-snippets.py   runs `ail check` on every `ail` and `ail fragment` block in the docs, outside `docs/spec/`
   card-spec-audit.py      audits the std functions against the spec (ADR 0698)
   card-wording-audit.py   checks the language card's calls against the spec (ADR 0698)

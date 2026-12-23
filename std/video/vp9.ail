@@ -38,6 +38,9 @@ B64X64 := 12
 N8W := [1, 1, 1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8]
 N8H := [1, 1, 1, 1, 2, 1, 2, 4, 2, 4, 8, 4, 8]
 SIZE_GROUP := [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3]
+# Level 6.2's biggest picture, in luma samples (std.vpx.2).
+MAX_LUMA := 35651584
+
 MAX_TX := [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3]
 # subsize_lookup[partition][bsize] for the square sizes 8x8, 16x16, 32x32, 64x64.
 SUB_HORZ := [0, 0, 0, 2, 0, 0, 5, 0, 0, 8, 0, 0, 11]
@@ -926,6 +929,10 @@ fn Decoder.setup_past_independence(mut self)
 fn Decoder.read_size(mut self, at int) int
     w := self.bits(at, 16) + 1
     h := self.bits(at + 16, 16) + 1
+    ## the header allows 65536 x 65536, and the pool holds ten frames
+    if w * h > MAX_LUMA
+        self.fail = "a {w}x{h} frame is larger than VP9's biggest level"
+        return at
     self.set_size(w, h)
     if self.bits(at + 32, 1) == 1
         return at + 65
@@ -976,6 +983,8 @@ fn Decoder.decode_frame(mut self, pos int, size int)
             return
         self.color_range = self.bits(at + 27, 1)
         at = self.read_size(at + 28)
+        if self.fail != ""
+            return
         refresh = 255
     else
         if self.show_frame == 0
@@ -994,6 +1003,8 @@ fn Decoder.decode_frame(mut self, pos int, size int)
             self.color_space = 1
             self.color_range = 0
             at = self.read_size(at + 32)
+            if self.fail != ""
+                return
         else
             refresh = self.bits(at, 8)
             at += 8
@@ -1022,6 +1033,8 @@ fn Decoder.decode_frame(mut self, pos int, size int)
                     at += 1
             else
                 at = self.read_size(at)
+                if self.fail != ""
+                    return
             for i in 0..3
                 s := self.ref_map[self.ref_idx[i]]
                 if self.slot_w[s] != self.width or self.slot_h[s] != self.height

@@ -281,6 +281,7 @@ pub fn empty_module() Module
         files: [],
         file_lines: [],
         notes: [],
+        late: no_late(),
     )
 
 ## The module passes, on what `lower_sources` left in `m`, and the problems they find (none in a compiler that
@@ -288,9 +289,19 @@ pub fn empty_module() Module
 ## every function). A caller that lets those go first keeps them out of the compiler's peak: they are the frames of
 ## functions that have returned (`compile_fresh`, #2896).
 pub fn optimize(mut m Module) List[Problem]
+    errs := optimize_early(mut m)
+    if errs.len() == 0
+        finish_all(mut m)
+        if (env.get("AIL_ESCAPE_REPORT") else "") != ""
+            m.notes.extend(escape_report(m))
+    errs
+
+## `optimize` without the late passes (late.ail), which the code generators run on each function as they reach it: a
+## build's peak is then the program before those passes, not after them. For a caller that goes on to generate code.
+pub fn optimize_early(mut m Module) List[Problem]
     build_phase("lowered")
     inline_module(mut m)
-    mark_recursion(mut m)
+    m.late.rec = mark_recursion(mut m)
     build_phase("optimized")
     mut errs := List[Problem]()
     for f in m.funcs
@@ -514,6 +525,7 @@ fn lower_unoptimized(
         files: [src.path for src in srcs],
         file_lines: [src.text.lines() for src in srcs],
         notes: l.tk.notes,
+        late: no_late(),
     )
     FlatRound(boxed: l.flat.boxed, why: l.flat.why)
 
@@ -652,7 +664,6 @@ fn Lower.declare_fn(mut self, f ast.FnDecl, pre str)
             and a.name != "needs"
             and a.name != "variadic c"
             self.problem(a.pos, "attribute `@{a.name}` isn't in the native subset yet")
-    mut floats := 0
     for p in f.params
         t := self.type_of(p.ty) else
             self.problem(p.pos, "parameter `{p.name}`: its type isn't in the native subset yet")
@@ -665,13 +676,7 @@ fn Lower.declare_fn(mut self, f ast.FnDecl, pre str)
                 p.pos,
                 "`mut` parameter `{p.name}` of a number type isn't in the native subset yet",
             )
-        if t.is_float()
-            floats += 1
         params.push(t)
-    # Primitives are not called through the ABI. Integer arguments past the
-    # registers go on the stack; float ones don't yet.
-    if floats > 8 and not (pre == "rt." and PRIMS.contains(f.name))
-        self.problem(f.pos, "`{f.name}` has more than 8 float parameters")
     mut rty := Ty.Unit
     mut can_fail := false
     if r := f.ret
@@ -1043,7 +1048,12 @@ fn Lower.lower_fn_as(mut self, f ast.FnDecl, name str, key str, owner str)
     body := f.body else
         lower_extern(f, name, params)
         return
-    if lower_ui_intrinsic(f, key, name, params) or lower_rt_flag(key, name, f.pos)
+    if lower_ui_intrinsic(
+        f,
+        key,
+        name,
+        params,
+    ) or lower_csv(f, key, name, params) or lower_rt_flag(key, name, f.pos)
         return
     if not self.unchecked
         enter_contracts(f, key)

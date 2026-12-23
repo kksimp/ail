@@ -8,6 +8,10 @@ use std.gfx3d
 use std.gfx3d.spirv
 use std.image
 use std.mem
+use std.time
+
+## Copies `n` bytes; the areas may overlap.
+extern c fn memmove(dst int, src int, n int) int
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateInstance(info int, alloc int, out int) i32
 
@@ -18,6 +22,8 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkEnumeratePhysicalDevices(
 ) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceProperties(pd int, out int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceFeatures(pd int, out int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyDescriptorPool(dev int, pool int, alloc int)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceQueueFamilyProperties(
     pd int,
@@ -39,6 +45,15 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateCommandPool(
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateCommandBuffers(dev int, info int, out int) i32
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateBuffer(dev int, info int, alloc int, out int) i32
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyBuffer(dev int, buf int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipeline(dev int, pipeline int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipelineLayout(dev int, layout int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyDescriptorSetLayout(
+    dev int,
+    layout int,
+    alloc int,
+)
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetBufferMemoryRequirements(dev int, buf int, out int)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateMemory(
@@ -101,6 +116,8 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateFramebuffer(
 ) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyFramebuffer(dev int, fb int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyShaderModule(dev int, module int, alloc int)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateShaderModule(
     dev int,
@@ -211,6 +228,38 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueSubmit(
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueWaitIdle(queue int) i32
 
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateQueryPool(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdResetQueryPool(
+    cb int,
+    pool int,
+    first int,
+    count int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdWriteTimestamp(
+    cb int,
+    stage int,
+    pool int,
+    query int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetQueryPoolResults(
+    dev int,
+    pool int,
+    first int,
+    count int,
+    size int,
+    data int,
+    stride int,
+    flags int,
+) i32
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateSampler(dev int, info int, alloc int, out int) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdCopyBufferToImage(
@@ -241,6 +290,13 @@ struct Loaded
     count int
     ## The memory behind the four buffers.
     memories List[int]
+    ## `Mesh.bounds`, to leave out what the camera cannot see.
+    low gfx3d.Vec3
+    high gfx3d.Vec3
+    ## `Mesh.joint_count`; above 0, `skin` holds each vertex's joints and weights.
+    joints int
+    skin int
+    colors int
 
 ## The images of one frame size.
 struct Target
@@ -267,15 +323,18 @@ struct Shade
     clear_pipeline int
     layout int
     set int
-    ## One light matrix per instance drawn, 64 bytes each.
-    matrices Block
-    ## The pipelines of a frame with lamps (std.gfx3d.21): one model matrix,
-    ## shine and gloss per instance, 80 bytes each, and the frame's block.
+    ## The pipelines of a frame with lamps (std.gfx3d.21), and its frame block.
     lit_pipeline int
     lit_clear_pipeline int
-    models Block
+    ## For a ground of layers (std.gfx3d.34).
+    layered_pipeline int
+    ## For an item whose only map is emissive, in a shadowed frame; 0 where the
+    ## device has no emissive maps.
+    glow_pipeline int
     lamps Block
-    capacity int
+    ## The same pipelines for meshes that bend (std.gfx3d.26), in the order
+    ## `bent_pipelines` makes them.
+    bent List[int]
 
 ## The device and what does not depend on the frame size.
 pub struct Vulkan
@@ -284,6 +343,8 @@ pub struct Vulkan
     physical int
     name str
     cpu bool
+    ## Whether the device binds the five sets that emissive maps need.
+    glows bool
     command int
     render_pass int
     layout int
@@ -294,17 +355,43 @@ pub struct Vulkan
     shade Shade?
     target Target?
     loaded List[Loaded]
-    ## What a fragment shader reads a texture through (std.gfx3d.17).
-    sampler int
+    ## What a fragment shader reads a texture through (std.gfx3d.17): one for
+    ## each anisotropy 1, 2, 4, 8 and 16 (std.gfx3d.31).
+    samplers List[int]
     texture_layout int
     ## One descriptor set per texture uploaded, after the plain white one that
     ## untextured items use.
     textures List[int]
+    ## The image, memory, view and descriptor pool behind each of `textures`.
+    held List[List[int]]
+    ## The buffer pictures go to the GPU through, and its size.
+    staging Block?
+    staging_bytes int
     instance int
     family int
     ## Whether the instance and device can present to a window.
     windows bool
     window Window?
+    ## The X connection windows are attached through, and its display's name. One
+    ## is kept: a new one for each attach would use up the server's clients.
+    connection int
+    connected str
+    ## The timestamp queries of a frame (0 where the queue has none), the
+    ## nanoseconds of a tick and the bits of a timestamp that count.
+    stamps int
+    period float
+    mask int
+    ## The draw calls and triangles the last recorded picture issued.
+    draws int
+    triangles int
+    ## The instance records of a frame, and the bytes their buffer holds.
+    instances Block?
+    instance_bytes int
+    ## The joint matrices of a frame, and the bytes their buffer holds.
+    bones Block?
+    bone_bytes int
+    ## What the last frame cost (std.gfx3d.29).
+    pub timings gfx3d.Timings?
 
 # ---- Records: zeroed memory for the structures the loader reads ----
 
@@ -578,15 +665,26 @@ fn make_render_pass(device int) int ! VulkanError
         check(vkCreateRenderPass(device, a, 0, cell), "vkCreateRenderPass")?
     take(cell)
 
+## Samplers for anisotropy 1, 2, 4, 8 and 16, each held to what the device
+## allows (`most`, 1 where it has none).
+fn make_samplers(device int, most float) List[int] ! VulkanError
+    mut out := List[int]()
+    for n in [1.0, 2.0, 4.0, 8.0, 16.0]
+        out.push(make_sampler(device, n.min(most))?)
+    out
+
 ## A sampler that repeats the picture and blends both between pixels and
 ## between the two nearest sizes.
-fn make_sampler(device int) int ! VulkanError
+fn make_sampler(device int, anisotropy float) int ! VulkanError
     # VkSamplerCreateInfo: linear magnify, minify and between levels; repeat is 0.
     a := info(31, 80)
     u32_at(a, 20, 1)
     u32_at(a, 24, 1)
     u32_at(a, 28, 1)
     f32_at(a, 68, 1000.0)
+    if anisotropy > 1.0
+        u32_at(a, 48, 1)
+        f32_at(a, 52, anisotropy)
     cell := rec(8)
     unsafe
         check(vkCreateSampler(device, a, 0, cell), "vkCreateSampler")?
@@ -645,14 +743,19 @@ fn make_pipeline(
     kind Kind,
     shadows bool,
     lit bool = false,
+    bends bool = false,
+    glows bool = false,
+    layered bool = false,
 ) int ! VulkanError
     clear := kind == Kind.Clear
     depth_only := kind == Kind.Map or kind == Kind.CutMap
-    mut vs_words := if shadows then spirv.shadow_vertex_words() else spirv.vertex_words()
+    mut vs_words := if shadows then spirv.shadow_vertex_words(bends: bends) else spirv.vertex_words(bends: bends)
     mut fs_words := if shadows then spirv.shadow_fragment_words() else spirv.fragment_words()
     if lit
-        vs_words = spirv.lit_vertex_words()
-        fs_words = spirv.lit_fragment_words()
+        vs_words = spirv.lit_vertex_words(bends: bends)
+        fs_words = spirv.lit_fragment_words(glows: glows, layered: layered)
+    elif glows
+        fs_words = spirv.glow_fragment_words()
     if kind == Kind.CutMap
         fs_words = spirv.cut_fragment_words()
     vs := shader(device, vs_words)?
@@ -667,15 +770,24 @@ fn make_pipeline(
         u32_at(stages, o + 20, if i == 0 then 1 else 0x10)
         i64_at(stages, o + 24, code)
         i64_at(stages, o + 32, name)
-    # Three bindings: positions and normals of three floats (format 106) and
-    # places on the texture of two (103).
-    bindings := rec(3 * 12)
+    # Four bindings: positions and normals of three floats (format 106), places
+    # on the texture of two (103), and, one per instance, the bytes of
+    # `Scene.put_instance` as vectors of four (109). A mesh that bends adds the
+    # record's tenth vector and a binding of joints and weights.
+    bindings := rec(6 * 12)
     u32_at(bindings, 4, 12)
     u32_at(bindings, 12, 1)
     u32_at(bindings, 16, 12)
     u32_at(bindings, 24, 2)
     u32_at(bindings, 28, 8)
-    attributes := rec(3 * 16)
+    u32_at(bindings, 36, 3)
+    u32_at(bindings, 40, gfx3d.INSTANCE_BYTES)
+    u32_at(bindings, 44, 1)
+    u32_at(bindings, 48, 4)
+    u32_at(bindings, 52, 12)
+    u32_at(bindings, 60, 5)
+    u32_at(bindings, 64, 32)
+    attributes := rec(16 * 16)
     u32_at(attributes, 8, 106)
     u32_at(attributes, 16, 1)
     u32_at(attributes, 20, 1)
@@ -683,10 +795,29 @@ fn make_pipeline(
     u32_at(attributes, 32, 2)
     u32_at(attributes, 36, 2)
     u32_at(attributes, 40, 103)
+    for k in 0..9
+        o := 48 + k * 16
+        u32_at(attributes, o, 3 + k)
+        u32_at(attributes, o + 4, 3)
+        u32_at(attributes, o + 8, 109)
+        u32_at(attributes, o + 12, k * 16)
+    # The vertex's color, three floats.
+    u32_at(attributes, 192, 15)
+    u32_at(attributes, 196, 4)
+    u32_at(attributes, 200, 106)
+    # The record's tenth vector, then for a mesh that bends its joints and
+    # weights, each (location, binding, offset).
+    extra := [12, 3, 144, 13, 5, 0, 14, 5, 16]
+    for k in 0..3
+        o := 208 + k * 16
+        u32_at(attributes, o, extra[k * 3])
+        u32_at(attributes, o + 4, extra[k * 3 + 1])
+        u32_at(attributes, o + 8, 109)
+        u32_at(attributes, o + 12, extra[k * 3 + 2])
     vertex_input := info(19, 48)
-    u32_at(vertex_input, 20, 3)
+    u32_at(vertex_input, 20, if bends then 6 else 5)
     i64_at(vertex_input, 24, bindings)
-    u32_at(vertex_input, 32, 3)
+    u32_at(vertex_input, 32, if bends then 16 else 14)
     i64_at(vertex_input, 40, attributes)
     assembly := info(20, 32)
     # TRIANGLE_LIST is 3.
@@ -806,7 +937,106 @@ fn make_overlay_pipeline(device int, layout int, render_pass int) int ! VulkanEr
     cell := rec(8)
     unsafe
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+    # A window makes this pipeline anew at each size, so nothing may be left.
+    unsafe
+        vkDestroyShaderModule(device, vs, 0)
+        vkDestroyShaderModule(device, fs_module, 0)
+    for r in [
+        name,
+        stages,
+        vertex_input,
+        assembly,
+        viewport,
+        raster,
+        samples,
+        depth,
+        blend_attachment,
+        blend,
+        states,
+        changing,
+        a,
+    ]
+        release(r)
     take(cell)
+
+## The timestamps a frame writes: its start, after the shadow map, at the first
+## see-through item, before the overlay and after the copy.
+STAMPS := 5
+
+## A query pool for a frame's timestamps with the tick length and valid bits, or
+## all zero where the queue family has none.
+fn stamp_pool(physical int, device int, family int)(int, float, int) ! VulkanError
+    count := rec(8)
+    u32_at(count, 0, 32)
+    families := rec(32 * 24)
+    props := rec(1040)
+    unsafe
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, count, families)
+        vkGetPhysicalDeviceProperties(physical, props)
+    # VkQueueFamilyProperties.timestampValidBits and VkPhysicalDeviceLimits.timestampPeriod.
+    valid := read_u32(families, family * 24 + 8)
+    mut raw := List[u8]()
+    raw.push_u32_le(read_u32(props, 720))
+    period := bytes.from_list(raw).f32_le(0)
+    for r in [count, families, props]
+        release(r)
+    if valid == 0 or period <= 0.0
+        return (0, 0.0, 0)
+    # VkQueryPoolCreateInfo: VK_QUERY_TYPE_TIMESTAMP is 2.
+    a := info(11, 32)
+    u32_at(a, 20, 2)
+    u32_at(a, 24, STAMPS)
+    cell := rec(8)
+    unsafe
+        check(vkCreateQueryPool(device, a, 0, cell), "vkCreateQueryPool")?
+    release(a)
+    mask := if valid >= 64 then -1 else (1 << valid) - 1
+    (take(cell), period, mask)
+
+## Records timestamp `n`: the time all the commands before it have finished.
+fn Vulkan.stamp(self, n int)
+    if self.stamps != 0
+        unsafe
+            # BOTTOM_OF_PIPE is 0x2000.
+            vkCmdWriteTimestamp(self.command, 0x2000, self.stamps, n)
+
+## Starts a frame's timestamps.
+fn Vulkan.first_stamp(self)
+    if self.stamps != 0
+        unsafe
+            vkCmdResetQueryPool(self.command, self.stamps, 0, STAMPS)
+    self.stamp(0)
+
+## The finished frame's times; `cpu_ms` is what the program spent preparing it.
+fn Vulkan.measured(self, cpu_ms float) gfx3d.Timings ! VulkanError
+    mut times := gfx3d.Timings(
+        gpu_ms: none,
+        shadows_ms: none,
+        opaque_ms: none,
+        see_through_ms: none,
+        copy_ms: none,
+        cpu_ms: cpu_ms,
+        draws: self.draws,
+        triangles: self.triangles,
+    )
+    if self.stamps == 0
+        return times
+    data := rec(STAMPS * 8)
+    unsafe
+        # VK_QUERY_RESULT_64_BIT is 1, WAIT 2.
+        check(
+            vkGetQueryPoolResults(self.device, self.stamps, 0, STAMPS, STAMPS * 8, data, 8, 3),
+            "vkGetQueryPoolResults",
+        )?
+    at := [read_i64(data, i * 8) for i in 0..STAMPS]
+    release(data)
+    ms := self.period / 1000000.0
+    times.gpu_ms = ((at[4] - at[0]) & self.mask).to_float() * ms
+    times.shadows_ms = ((at[1] - at[0]) & self.mask).to_float() * ms
+    times.opaque_ms = ((at[2] - at[1]) & self.mask).to_float() * ms
+    times.see_through_ms = ((at[3] - at[2]) & self.mask).to_float() * ms
+    times.copy_ms = ((at[4] - at[3]) & self.mask).to_float() * ms
+    times
 
 ## Opens the best Vulkan device that can draw: discrete over integrated over
 ## virtual over other over a CPU one.
@@ -875,6 +1105,22 @@ pub fn open() Vulkan ! VulkanError
     swapchain_name := name_list(["VK_KHR_swapchain"])
     u32_at(device_info, 48, 1)
     i64_at(device_info, 56, swapchain_name)
+    # VkPhysicalDeviceFeatures.samplerAnisotropy, and the limit on it.
+    features := rec(220)
+    props := rec(1040)
+    unsafe
+        vkGetPhysicalDeviceFeatures(physical, features)
+        vkGetPhysicalDeviceProperties(physical, props)
+    mut aniso := 1.0
+    wanted_features := rec(220)
+    if read_u32(features, 76) != 0
+        mut raw := List[u8]()
+        raw.push_u32_le(read_u32(props, 568))
+        aniso = bytes.from_list(raw).f32_le(0)
+        u32_at(wanted_features, 76, 1)
+        i64_at(device_info, 64, wanted_features)
+    release(features)
+    release(props)
     device_cell := rec(8)
     unsafe
         if not windows or vkCreateDevice(physical, device_info, 0, device_cell).to_int() != 0
@@ -903,6 +1149,7 @@ pub fn open() Vulkan ! VulkanError
             "vkAllocateCommandBuffers",
         )?
     command := take(command_cell)
+    stamps, period, mask := stamp_pool(physical, device, family)?
     render_pass := make_render_pass(device)?
     texture_layout := make_texture_layout(device)?
     layout := make_layout(device, texture_layout)?
@@ -914,6 +1161,7 @@ pub fn open() Vulkan ! VulkanError
         physical: physical,
         name: name,
         cpu: kind == 4,
+        glows: binds_five(physical),
         command: command,
         render_pass: render_pass,
         layout: layout,
@@ -922,14 +1170,39 @@ pub fn open() Vulkan ! VulkanError
         shade: none,
         target: none,
         loaded: [],
-        sampler: make_sampler(device)?,
+        samplers: make_samplers(device, aniso)?,
         texture_layout: texture_layout,
         textures: [],
+        held: [],
+        staging: none,
+        staging_bytes: 0,
         instance: instance,
         family: family,
         windows: windows,
         window: none,
+        connection: 0,
+        connected: "",
+        instances: none,
+        instance_bytes: 0,
+        bones: none,
+        bone_bytes: 0,
+        stamps: stamps,
+        period: period,
+        mask: mask,
+        draws: 0,
+        triangles: 0,
+        timings: none,
     )
+
+## Whether `physical` binds at least five descriptor sets at once:
+## VkPhysicalDeviceLimits.maxBoundDescriptorSets, of which four are sure.
+fn binds_five(physical int) bool
+    props := rec(1040)
+    unsafe
+        vkGetPhysicalDeviceProperties(physical, props)
+    sets := read_u32(props, 360)
+    release(props)
+    sets >= 5
 
 ## An image, its memory and its view. `aspect` is 1 for color, 2 for depth.
 fn Vulkan.image(
@@ -1034,21 +1307,80 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
 fn Vulkan.float_block(self, values List[float]) Block ! VulkanError
     # VERTEX_BUFFER is 0x80.
     made := block(self.device, self.physical, values.len().max(1) * 4, 0x80)?
-    for i in 0..values.len()
-        f32_at(made.map, i * 4, values[i])
+    mut data := List[u8]()
+    for v in values
+        data.push_f32_le(v)
+    copy_bytes(made.map, data)
     made
+
+## Writes the pictures of `tex` and all their sizes into the image `handle`,
+## which has that shape. `from` is the layout it is in: undefined 0 for a new one,
+## shader read 5.
+fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int) ! VulkanError
+    count := tex.levels.len()
+    mut pictures := [tex.levels]
+    pictures.extend(tex.more)
+    slices := pictures.len()
+    mut total := 0
+    for levels in pictures
+        for level in levels
+            total += level.pixels.len()
+    # One buffer is kept and grown: a new one for every picture costs more than
+    # the copy. TRANSFER_SRC is 1.
+    if total > self.staging_bytes
+        if old := self.staging
+            unsafe
+                vkDestroyBuffer(self.device, old.buffer, 0)
+                vkFreeMemory(self.device, old.memory, 0)
+        self.staging_bytes = 0
+        self.staging = block(self.device, self.physical, total, 1)?
+        self.staging_bytes = total
+    staging := self.staging else
+        return VulkanError(why: "std.gfx3d.10: there is no buffer for a picture")
+    region := rec(56)
+    u32_at(region, 16, 1)
+    u32_at(region, 28, 1)
+    u32_at(region, 52, 1)
+    self.begin()?
+    # Layouts: undefined 0, transfer destination 7, shader read 5. Transfer
+    # write is 0x1000, shader read 0x20; transfer stage 0x1000, fragment 0x80.
+    if from == 0
+        self.transition(handle, 0, 7, 0, 0x1000, 0x1, 0x1000, levels: count, layers: slices)
+    else
+        self.transition(handle, from, 7, 0x20, 0x1000, 0x80, 0x1000, levels: count, layers: slices)
+    mut offset := 0
+    for slice, levels in pictures.enumerate()
+        u32_at(region, 24, slice)
+        for i, level in levels.enumerate()
+            unsafe
+                dst := ptr_at(staging.map + offset)
+                # Eight bytes at a time: byte by byte is most of the cost of a
+                # picture repainted during play.
+                whole := level.pixels.len() / 8 * 8
+                wide := mem.cast(dst, 0.to_u64())
+                for k in 0..whole / 8
+                    wide.offset(k).write(level.pixels.u64_le(k * 8))
+                for k in whole..level.pixels.len()
+                    dst.offset(k).write(level.pixels[k])
+            i64_at(region, 0, offset)
+            u32_at(region, 20, i)
+            u32_at(region, 44, level.width)
+            u32_at(region, 48, level.height)
+            unsafe
+                vkCmdCopyBufferToImage(self.command, staging.buffer, handle, 7, 1, region)
+            offset += level.pixels.len()
+    self.transition(handle, 7, 5, 0x1000, 0x20, 0x1000, 0x80, levels: count, layers: slices)
+    unsafe
+        check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
+    self.submit()?
+    release(region)
 
 ## Copies `tex` and all its sizes to an image on the GPU and returns the
 ## descriptor set that names it.
-fn Vulkan.upload(self, tex gfx3d.Texture) int ! VulkanError
+fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     count := tex.levels.len()
     w := tex.levels[0].width
     h := tex.levels[0].height
-    mut total := 0
-    for level in tex.levels
-        total += level.pixels.len()
-    # TRANSFER_SRC is 1.
-    staging := block(self.device, self.physical, total, 1)?
     a := info(14, 88)
     u32_at(a, 20, 1)
     # RGBA8 is 37.
@@ -1056,8 +1388,9 @@ fn Vulkan.upload(self, tex gfx3d.Texture) int ! VulkanError
     u32_at(a, 28, w)
     u32_at(a, 32, h)
     u32_at(a, 36, 1)
+    slices := 1 + tex.more.len()
     u32_at(a, 40, count)
-    u32_at(a, 44, 1)
+    u32_at(a, 44, slices)
     u32_at(a, 48, 1)
     # Usage: transfer destination 2, sampled 4.
     u32_at(a, 56, 6)
@@ -1073,42 +1406,15 @@ fn Vulkan.upload(self, tex gfx3d.Texture) int ! VulkanError
     release(requirements)
     unsafe
         check(vkBindImageMemory(self.device, handle, memory, 0), "vkBindImageMemory")?
-    region := rec(56)
-    u32_at(region, 16, 1)
-    u32_at(region, 28, 1)
-    u32_at(region, 52, 1)
-    self.begin()?
-    # Layouts: undefined 0, transfer destination 7, shader read 5. Transfer
-    # write is 0x1000, shader read 0x20; transfer stage 0x1000, fragment 0x80.
-    self.transition(handle, 0, 7, 0, 0x1000, 0x1, 0x1000, levels: count)
-    mut offset := 0
-    for i, level in tex.levels.enumerate()
-        unsafe
-            dst := ptr_at(staging.map + offset)
-            for k in 0..level.pixels.len()
-                dst.offset(k).write(level.pixels[k])
-        i64_at(region, 0, offset)
-        u32_at(region, 20, i)
-        u32_at(region, 44, level.width)
-        u32_at(region, 48, level.height)
-        unsafe
-            vkCmdCopyBufferToImage(self.command, staging.buffer, handle, 7, 1, region)
-        offset += level.pixels.len()
-    self.transition(handle, 7, 5, 0x1000, 0x20, 0x1000, 0x80, levels: count)
-    unsafe
-        check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
-    self.submit()?
-    release(region)
-    unsafe
-        vkDestroyBuffer(self.device, staging.buffer, 0)
-        vkFreeMemory(self.device, staging.memory, 0)
+    self.fill(handle, tex, 0)?
     view_info := info(15, 80)
     i64_at(view_info, 24, handle)
-    u32_at(view_info, 32, 1)
+    # VK_IMAGE_VIEW_TYPE_2D is 1, 2D_ARRAY 5.
+    u32_at(view_info, 32, if slices > 1 then 5 else 1)
     u32_at(view_info, 36, 37)
     u32_at(view_info, 56, 1)
     u32_at(view_info, 64, count)
-    u32_at(view_info, 72, 1)
+    u32_at(view_info, 72, slices)
     view_cell := rec(8)
     unsafe
         check(vkCreateImageView(self.device, view_info, 0, view_cell), "vkCreateImageView")?
@@ -1126,10 +1432,11 @@ fn Vulkan.upload(self, tex gfx3d.Texture) int ! VulkanError
             vkCreateDescriptorPool(self.device, pool_info, 0, pool_cell),
             "vkCreateDescriptorPool",
         )?
+    pool := take(pool_cell)
     layouts := rec(8)
     i64_at(layouts, 0, self.texture_layout)
     alloc := info(34, 40)
-    i64_at(alloc, 16, take(pool_cell))
+    i64_at(alloc, 16, pool)
     u32_at(alloc, 24, 1)
     i64_at(alloc, 32, layouts)
     set_cell := rec(8)
@@ -1138,8 +1445,13 @@ fn Vulkan.upload(self, tex gfx3d.Texture) int ! VulkanError
     set := take(set_cell)
     # VkDescriptorImageInfo: sampler, view, layout.
     image_info := rec(24)
-    i64_at(image_info, 0, self.sampler)
-    i64_at(image_info, 8, take(view_cell))
+    view := take(view_cell)
+    mut rung := 0
+    for n in [2, 4, 8, 16]
+        if tex.anisotropy >= n
+            rung += 1
+    i64_at(image_info, 0, self.samplers[rung])
+    i64_at(image_info, 8, view)
     u32_at(image_info, 16, 5)
     write := info(35, 64)
     i64_at(write, 16, set)
@@ -1150,7 +1462,7 @@ fn Vulkan.upload(self, tex gfx3d.Texture) int ! VulkanError
         vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
     for r in [pool_size, pool_info, layouts, alloc, image_info, write]
         release(r)
-    set
+    (set, [handle, memory, view, pool, w, h, count, tex.anisotropy, slices])
 
 ## Uploads the textures not yet on the GPU, after the white one.
 fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
@@ -1160,11 +1472,37 @@ fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
             height: 1,
             pixels: bytes.from_list([255.to_u8() for _ in 0..4]),
         )
-        set := self.upload(gfx3d.texture(white))?
+        set, held := self.upload(gfx3d.texture(white))?
         self.textures.push(set)
+        self.held.push(held)
     while self.textures.len() <= textures.len()
-        set := self.upload(textures[self.textures.len() - 1])?
+        set, held := self.upload(textures[self.textures.len() - 1])?
         self.textures.push(set)
+        self.held.push(held)
+
+## Frees the uploaded texture of `handle` and uploads `tex` in its place; one not
+## yet uploaded is left for the next frame.
+pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanError
+    at := handle + 1
+    if at <= 0 or at >= self.textures.len()
+        return
+    old := self.held[at]
+    size := tex.levels[0]
+    # A picture of the same size is written into the image there is (std.gfx3d.30):
+    # no frame is in flight between calls.
+    if old[4] == size.width and old[5] == size.height and old[6] == tex.levels.len()
+        if old[7] == tex.anisotropy and old[8] == 1 + tex.more.len()
+            self.fill(old[0], tex, 5)?
+            return
+    set, held := self.upload(tex)?
+    self.textures[at] = set
+    self.held[at] = held
+    unsafe
+        check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        vkDestroyDescriptorPool(self.device, old[3], 0)
+        vkDestroyImageView(self.device, old[2], 0)
+        vkDestroyImage(self.device, old[0], 0)
+        vkFreeMemory(self.device, old[1], 0)
 
 ## `mesh` in buffers the GPU reads.
 fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
@@ -1180,13 +1518,34 @@ fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
     indices := block(self.device, self.physical, mesh.indices.len().max(1) * 4, 0x40)?
     for i in 0..mesh.indices.len()
         u32_at(indices.map, i * 4, mesh.indices[i])
+    low, high := mesh.bounds()
+    joints := mesh.joint_count()
+    mut skin := 0
+    tinted := mesh.colors.len() == mesh.positions.len()
+    colors := self.float_block(if tinted then mesh.colors else [1.0 for _ in 0..limit * 3])?
+    mut memories := [positions.memory, normals.memory, uvs.memory, indices.memory, colors.memory]
+    if joints > 0
+        mut both := List[float]()
+        for i in 0..limit
+            for k in 0..4
+                both.push(mesh.joints[i * 4 + k].max(0).min(65535).to_float())
+            for k in 0..4
+                both.push(mesh.weights[i * 4 + k])
+        held := self.float_block(both)?
+        skin = held.buffer
+        memories.push(held.memory)
     Loaded(
+        low: low,
+        high: high,
         positions: positions.buffer,
         normals: normals.buffer,
         uvs: uvs.buffer,
         indices: indices.buffer,
         count: if ok then mesh.indices.len() else 0,
-        memories: [positions.memory, normals.memory, uvs.memory, indices.memory],
+        memories: memories,
+        joints: joints,
+        skin: skin,
+        colors: colors.buffer,
     )
 
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
@@ -1203,29 +1562,78 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
         return
     old := self.loaded[handle]
     unsafe
-        for buffer in [old.positions, old.normals, old.uvs, old.indices]
-            vkDestroyBuffer(self.device, buffer, 0)
+        for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
+            if buffer != 0
+                vkDestroyBuffer(self.device, buffer, 0)
         for memory in old.memories
             vkFreeMemory(self.device, memory, 0)
     self.loaded[handle] = self.buffers_of(mesh)?
 
-## The 128 bytes of push constants of `item` (see std.gfx3d.spirv). Vulkan's
-## clip space has y down, so the second row is negated.
-fn push_values(a int, scene gfx3d.Scene, item gfx3d.Instance)
-    mvp := scene.camera.view_proj.mul(item.model())
+## The numbers of `order` whose mesh is there to draw.
+fn Vulkan.drawable(self, scene gfx3d.Scene, order List[int]) List[int]
+    [
+        n
+        for n in order if scene.items[n].mesh >= 0
+            and scene.items[n].mesh < self.loaded.len()
+            and self.loaded[scene.items[n].mesh].count > 0
+    ]
+
+## The light's matrix of a frame, the identity without shadows.
+fn Vulkan.light_of(self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) gfx3d.Mat4
+    if not scene.light.shadows
+        return gfx3d.identity()
+    scene.light_matrix(meshes, boxes: [(mesh.low, mesh.high) for mesh in self.loaded])
+
+## Writes the instance records of a frame and says what to draw: for the shadow
+## map every opaque item, for the picture those the camera can see.
+fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
+    order := self.drawable(scene, scene.draw_order())
+    mut seen := List[int]()
+    for n in order
+        item := scene.items[n]
+        mesh := self.loaded[item.mesh]
+        low, high := item.reach(mesh.joints > 0, mesh.low, mesh.high)
+        if scene.camera.sees(item.model(), low, high)
+            seen.push(n)
+    plan := scene.plan(order, seen, joints: [mesh.joints for mesh in self.loaded])
+    if plan.joints.len() > 0
+        made := self.shading()?
+        if plan.joints.len() > self.bone_bytes
+            if old := self.bones
+                unsafe
+                    vkDestroyBuffer(self.device, old.buffer, 0)
+                    vkFreeMemory(self.device, old.memory, 0)
+            self.bone_bytes = plan.joints.len() * 2
+            # STORAGE_BUFFER is 0x20.
+            held := block(self.device, self.physical, self.bone_bytes, 0x20)?
+            self.bind_storage(made.set, 4, held.buffer, self.bone_bytes)
+            self.bones = held
+        if held := self.bones
+            copy_bytes(held.map, plan.joints)
+    if plan.records.len() > self.instance_bytes
+        if old := self.instances
+            unsafe
+                vkDestroyBuffer(self.device, old.buffer, 0)
+                vkFreeMemory(self.device, old.memory, 0)
+        self.instance_bytes = plan.records.len() * 2
+        # VERTEX_BUFFER is 0x80.
+        self.instances = block(self.device, self.physical, self.instance_bytes, 0x80)?
+    if held := self.instances
+        copy_bytes(held.map, plan.records)
+    plan
+
+fn copy_bytes(at int, data List[u8])
+    unsafe
+        dst := ptr_at(at)
+        for i in 0..data.len()
+            dst.offset(i).write(data[i])
+
+## The 128 bytes of push constants (see std.gfx3d.spirv): the matrix to clip
+## space, then the light's.
+fn push_matrices(a int, to_clip gfx3d.Mat4, lm gfx3d.Mat4)
     for i in 0..16
-        f32_at(a, i * 4, if i % 4 == 1 then 0.0 - mvp.m[i] else mvp.m[i])
-    nm := item.normal_matrix()
-    dir := scene.light.dir.times(scene.light.diffuse)
-    toward := [dir.x, dir.y, dir.z]
-    for col in 0..3
-        for row in 0..3
-            f32_at(a, 64 + col * 16 + row * 4, nm.m[col * 4 + row])
-        f32_at(a, 64 + col * 16 + 12, toward[col])
-    f32_at(a, 112, (item.color / 65536 % 256).to_float() / 255.0)
-    f32_at(a, 116, (item.color / 256 % 256).to_float() / 255.0)
-    f32_at(a, 120, (item.color % 256).to_float() / 255.0)
-    f32_at(a, 124, scene.light.ambient + item.glow)
+        f32_at(a, i * 4, to_clip.m[i])
+        f32_at(a, 64 + i * 4, lm.m[i])
 
 ## A depth image of one sample, kept after the pass for copying.
 fn make_map_pass(device int) int ! VulkanError
@@ -1301,26 +1709,23 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     framebuffer := take(cell)
     # STORAGE_BUFFER 0x20 and TRANSFER_DST 2.
     texels := device_block(self.device, self.physical, size * size * 4, 0x22)?
-    # Four storage buffers (type 7): bindings 0 and 2 for the vertex stage (1),
-    # 1 and 3 for the fragment stage (0x10).
-    bindings := rec(4 * 24)
+    # Storage buffers (type 7): bindings 1 and 3 for the fragment stage (0x10),
+    # 4, the joint matrices, for the vertex stage (1).
+    bindings := rec(3 * 24)
+    u32_at(bindings, 0, 1)
     u32_at(bindings, 4, 7)
     u32_at(bindings, 8, 1)
-    u32_at(bindings, 12, 1)
-    u32_at(bindings, 24, 1)
+    u32_at(bindings, 12, 0x10)
+    u32_at(bindings, 24, 3)
     u32_at(bindings, 28, 7)
     u32_at(bindings, 32, 1)
     u32_at(bindings, 36, 0x10)
-    u32_at(bindings, 48, 2)
+    u32_at(bindings, 48, 4)
     u32_at(bindings, 52, 7)
     u32_at(bindings, 56, 1)
     u32_at(bindings, 60, 1)
-    u32_at(bindings, 72, 3)
-    u32_at(bindings, 76, 7)
-    u32_at(bindings, 80, 1)
-    u32_at(bindings, 84, 0x10)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 4)
+    u32_at(set_info, 20, 3)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -1331,7 +1736,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     set_layout := take(layout_cell)
     pool_size := rec(8)
     u32_at(pool_size, 0, 7)
-    u32_at(pool_size, 4, 4)
+    u32_at(pool_size, 4, 3)
     pool_info := info(33, 40)
     u32_at(pool_info, 20, 1)
     u32_at(pool_info, 24, 1)
@@ -1355,14 +1760,16 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     push_range := rec(12)
     u32_at(push_range, 0, 0x11)
     u32_at(push_range, 8, 128)
-    # The color picture, the frame's buffers, then the normal and roughness maps.
-    sets_of := rec(32)
+    # The color picture, the frame's buffers, then the normal, roughness and
+    # emissive maps; a device that binds only four sets has no emissive maps.
+    sets_of := rec(40)
     i64_at(sets_of, 0, self.texture_layout)
     i64_at(sets_of, 8, set_layout)
     i64_at(sets_of, 16, self.texture_layout)
     i64_at(sets_of, 24, self.texture_layout)
+    i64_at(sets_of, 32, self.texture_layout)
     pipeline_layout := info(30, 48)
-    u32_at(pipeline_layout, 20, 4)
+    u32_at(pipeline_layout, 20, if self.glows then 5 else 4)
     i64_at(pipeline_layout, 24, sets_of)
     u32_at(pipeline_layout, 32, 1)
     i64_at(pipeline_layout, 40, push_range)
@@ -1374,13 +1781,11 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
         )?
     layout := take(out)
     self.bind_storage(set, 1, texels, size * size * 4)
-    capacity := 256
-    matrices := block(self.device, self.physical, capacity * 64, 0x20)?
-    self.bind_storage(set, 0, matrices.buffer, capacity * 64)
-    models := block(self.device, self.physical, capacity * 80, 0x20)?
-    self.bind_storage(set, 2, models.buffer, capacity * 80)
     lamps := block(self.device, self.physical, LAMP_BYTES, 0x20)?
     self.bind_storage(set, 3, lamps.buffer, LAMP_BYTES)
+    mut glow := 0
+    if self.glows
+        glow = make_pipeline(self.device, layout, self.render_pass, Kind.Solid, true, glows: true)?
     Shade(
         pass: pass,
         image: image,
@@ -1392,7 +1797,6 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
         clear_pipeline: make_pipeline(self.device, layout, self.render_pass, Kind.Clear, true)?,
         layout: layout,
         set: set,
-        matrices: matrices,
         lit_pipeline: make_pipeline(
             self.device,
             layout,
@@ -1400,6 +1804,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
             Kind.Solid,
             true,
             lit: true,
+            glows: self.glows,
         )?,
         lit_clear_pipeline: make_pipeline(
             self.device,
@@ -1408,35 +1813,72 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
             Kind.Clear,
             true,
             lit: true,
+            glows: self.glows,
         )?,
-        models: models,
         lamps: lamps,
-        capacity: capacity,
+        layered_pipeline: make_pipeline(
+            self.device,
+            layout,
+            self.render_pass,
+            Kind.Solid,
+            true,
+            lit: true,
+            glows: self.glows,
+            layered: true,
+        )?,
+        glow_pipeline: glow,
+        bent: bent_pipelines(self.device, layout, self.render_pass, pass, self.glows)?,
     )
 
-## The frame block of lamps: the eye, the flags and 32 point lights.
-LAMP_BYTES := 1056
+## For meshes that bend: the shadow map's solid and cut-out pipelines, then
+## with shadows the solid and see-through ones, then with lamps the same two.
+fn bent_pipelines(
+    device int,
+    layout int,
+    render_pass int,
+    pass int,
+    glows bool,
+) List[int] ! VulkanError
+    [
+        make_pipeline(device, layout, pass, Kind.Map, false, bends: true)?,
+        make_pipeline(device, layout, pass, Kind.CutMap, false, bends: true)?,
+        make_pipeline(device, layout, render_pass, Kind.Solid, true, bends: true)?,
+        make_pipeline(device, layout, render_pass, Kind.Clear, true, bends: true)?,
+        make_pipeline(
+            device,
+            layout,
+            render_pass,
+            Kind.Solid,
+            true,
+            lit: true,
+            bends: true,
+            glows: glows,
+        )?,
+        make_pipeline(
+            device,
+            layout,
+            render_pass,
+            Kind.Clear,
+            true,
+            lit: true,
+            bends: true,
+            glows: glows,
+        )?,
+    ]
 
-## What shadows and lamps share, with room for `count` instances.
-fn Vulkan.shading(mut self, count int) Shade ! VulkanError
-    mut made := self.shade else self.make_shade()?
-    if count > made.capacity
-        unsafe
-            for old in [made.matrices, made.models]
-                vkDestroyBuffer(self.device, old.buffer, 0)
-                vkFreeMemory(self.device, old.memory, 0)
-        made.capacity = count * 2
-        made.matrices = block(self.device, self.physical, made.capacity * 64, 0x20)?
-        self.bind_storage(made.set, 0, made.matrices.buffer, made.capacity * 64)
-        made.models = block(self.device, self.physical, made.capacity * 80, 0x20)?
-        self.bind_storage(made.set, 2, made.models.buffer, made.capacity * 80)
+## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
+## color and start, density and falloff.
+LAMP_BYTES := 1088
+
+## What shadows and lamps share.
+fn Vulkan.shading(mut self) Shade ! VulkanError
+    made := self.shade else self.make_shade()?
     self.shade = made
     made
 
-## Writes the frame's block and each drawn item's model matrix and material.
+## Writes the frame's block.
 fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
-    order := scene.draw_order()
-    made := self.shading(order.len())?
+    made := self.shading()?
     at := made.lamps.map
     eye := scene.camera.eye()
     seen := eye else scene.camera.towards(gfx3d.v3(0.0, 0.0, 0.0))
@@ -1446,6 +1888,20 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
     count := scene.light.points.len().min(gfx3d.MAX_POINT_LIGHTS)
     f32_at(at, 16, count.to_float())
     f32_at(at, 20, if scene.light.shadows then 1.0 else 0.0)
+    mut haze := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if fog := scene.fog
+        haze = [
+            (fog.color / 65536 % 256).to_float() / 255.0,
+            (fog.color / 256 % 256).to_float() / 255.0,
+            (fog.color % 256).to_float() / 255.0,
+            fog.start,
+            fog.density,
+            fog.falloff,
+            0.0,
+            0.0,
+        ]
+    for k, value in haze.enumerate()
+        f32_at(at, 1056 + k * 4, value)
     for i in 0..count
         lamp := scene.light.points[i]
         o := at + 32 + i * 32
@@ -1456,25 +1912,11 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
         f32_at(o, 16, (lamp.color / 65536 % 256).to_float() / 255.0 * lamp.strength)
         f32_at(o, 20, (lamp.color / 256 % 256).to_float() / 255.0 * lamp.strength)
         f32_at(o, 24, (lamp.color % 256).to_float() / 255.0 * lamp.strength)
-    for k in 0..order.len()
-        item := scene.items[order[k]]
-        o := made.models.map + k * 80
-        m := item.model()
-        for i in 0..16
-            f32_at(o, i * 4, m.m[i])
-        f32_at(o, 64, item.shine.max(0.0))
-        f32_at(o, 68, item.gloss)
-        maps := (if item.normals != none then 1.0 else 0.0)
-            + (if item.roughness != none then 2.0 else 0.0)
-        f32_at(o, 72, maps)
-        f32_at(o, 76, item.cutoff.max(0.0))
 
 ## Records the pass that draws the shadow map of `scene` and its copy to where
-## the fragment shader reads it, and writes each drawn item's light matrix.
-fn Vulkan.record_map(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) ! VulkanError
-    order := scene.draw_order()
-    made := self.shading(order.len())?
-    lm := scene.light_matrix(meshes)
+## the fragment shader reads it.
+fn Vulkan.record_map(mut self, lm gfx3d.Mat4, plan gfx3d.Plan, scene gfx3d.Scene) ! VulkanError
+    made := self.shading()?
     size := gfx3d.SHADOW_SIZE
     clears := rec(16)
     f32_at(clears, 0, 1.0)
@@ -1489,13 +1931,20 @@ fn Vulkan.record_map(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) ! Vul
     f32_at(viewport, 8, size.to_float())
     f32_at(viewport, 12, size.to_float())
     f32_at(viewport, 20, 1.0)
+    # The outermost four texels stay empty (std.gfx3d.27).
     scissor := rec(16)
-    u32_at(scissor, 8, size)
-    u32_at(scissor, 12, size)
-    buffers := rec(24)
-    offsets := rec(24)
+    u32_at(scissor, 0, 4)
+    u32_at(scissor, 4, 4)
+    u32_at(scissor, 8, size - 8)
+    u32_at(scissor, 12, size - 8)
+    buffers := rec(48)
+    offsets := rec(48)
     push := rec(128)
+    push_matrices(push, lm, lm)
+    sets := rec(8)
+    i64_at(sets, 0, made.set)
     picture := rec(8)
+    instances := if held := self.instances then held.buffer else 0
     # The copy: the depth aspect (2) of the whole map.
     region := rec(56)
     u32_at(region, 16, 2)
@@ -1510,43 +1959,39 @@ fn Vulkan.record_map(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) ! Vul
     cb := self.command
     unsafe
         vkCmdBeginRenderPass(cb, pass_info, 0)
-        vkCmdBindPipeline(cb, 0, made.map_pipeline)
-        mut cutting := false
+        mut current := made.map_pipeline
+        vkCmdBindPipeline(cb, 0, current)
+        if plan.joints.len() > 0
+            vkCmdBindDescriptorSets(cb, 0, made.layout, 1, 1, sets, 0, 0)
         vkCmdSetViewport(cb, 0, 1, viewport)
         vkCmdSetScissor(cb, 0, 1, scissor)
-        for k in 0..order.len()
-            item := scene.items[order[k]]
-            if item.mesh < 0 or item.mesh >= self.loaded.len()
-                continue
+        vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
+        for run in plan.map
+            item := scene.items[run.item]
             mesh := self.loaded[item.mesh]
-            if mesh.count == 0
-                continue
-            m := lm.mul(item.model())
-            for i in 0..16
-                f32_at(made.matrices.map, k * 64 + i * 4, m.m[i])
-                f32_at(push, i * 4, m.m[i])
-            if item.alpha < 1.0
-                continue
             i64_at(buffers, 0, mesh.positions)
             i64_at(buffers, 8, mesh.normals)
             i64_at(buffers, 16, mesh.uvs)
-            vkCmdBindVertexBuffers(cb, 0, 3, buffers, offsets)
+            i64_at(buffers, 24, instances)
+            i64_at(buffers, 32, mesh.colors)
+            i64_at(buffers, 40, mesh.skin)
+            vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
             vkCmdBindIndexBuffer(cb, mesh.indices, 0, 1)
             holes := item.cutoff > 0.0
-            if holes != cutting
-                cutting = holes
-                vkCmdBindPipeline(cb, 0, if holes then made.map_cut_pipeline else made.map_pipeline)
+            mut chosen := if holes then made.map_cut_pipeline else made.map_pipeline
+            if run.bends
+                chosen = made.bent[(if holes then 1 else 0)]
+            if chosen != current
+                current = chosen
+                vkCmdBindPipeline(cb, 0, current)
             if holes
-                # The cut-off goes where the color pass has ambient plus glow.
-                f32_at(push, 124, item.cutoff)
                 mut wanted := 0
                 if t := item.texture
                     if t >= 0 and t + 1 < self.textures.len()
                         wanted = t + 1
                 i64_at(picture, 0, self.textures[wanted])
                 vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, picture, 0, 0)
-            vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
-            vkCmdDrawIndexed(cb, mesh.count, 1, 0, 0, 0)
+            vkCmdDrawIndexed(cb, mesh.count, run.count, 0, 0, run.first)
         vkCmdEndRenderPass(cb)
         vkCmdCopyImageToBuffer(cb, made.image, 6, made.texels, 1, region)
         # Stages: transfer 0x1000, fragment shader 0x80.
@@ -1559,16 +2004,29 @@ fn Vulkan.record_map(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) ! Vul
         buffers,
         offsets,
         push,
+        sets,
         picture,
         region,
         barrier,
     ]
         release(r)
 
+## Whether the frame needs the lamp pipelines: for its lamps, or to bend a
+## mesh in a frame without shadows.
+fn needs_frame(scene gfx3d.Scene, plan gfx3d.Plan) bool
+    scene.needs_lamps() or (plan.joints.len() > 0 and not scene.light.shadows)
+
 ## Records the render pass that draws `scene` into the current target, with the
 ## window's overlay over it when `over`, after `record_map` when the scene has
 ## shadows.
-fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
+fn Vulkan.record(
+    mut self,
+    scene gfx3d.Scene,
+    lm gfx3d.Mat4,
+    plan gfx3d.Plan,
+    target Target,
+    over bool,
+)
     w := target.w
     h := target.h
     # Clear values: the color, then (for the resolve image, unused) nothing, then depth 1.
@@ -1593,12 +2051,20 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
     scissor := rec(16)
     u32_at(scissor, 8, w)
     u32_at(scissor, 12, h)
-    buffers := rec(24)
-    offsets := rec(24)
+    buffers := rec(48)
+    offsets := rec(48)
+    # Vulkan's clip space has y down, so the second row is negated.
+    mut to_clip := scene.camera.view_proj.m
+    for i in 0..4
+        to_clip[i * 4 + 1] = 0.0 - to_clip[i * 4 + 1]
     push := rec(128)
+    push_matrices(push, gfx3d.Mat4(m: to_clip), lm)
+    instances := if held := self.instances then held.buffer else 0
     constants := rec(16)
     mut blending := false
-    lamps := scene.needs_lamps()
+    mut draws := 0
+    mut indices := 0
+    lamps := needs_frame(scene, plan)
     shade := if scene.light.shadows or lamps then self.shade else none
     mut solid := self.pipeline
     mut glass := self.clear_pipeline
@@ -1611,36 +2077,72 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
         layout = made.layout
         i64_at(sets, 0, made.set)
     cb := self.command
+    mut current := solid
     unsafe
         vkCmdBeginRenderPass(cb, pass_info, 0)
         vkCmdBindPipeline(cb, 0, solid)
         if _ := shade
             vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
-        mut bound := [-1, -1, -1]
+        mut bound := [-1, -1, -1, -1]
         vkCmdSetViewport(cb, 0, 1, viewport)
         vkCmdSetScissor(cb, 0, 1, scissor)
-        order := scene.draw_order()
-        for k in 0..order.len()
-            item := scene.items[order[k]]
-            if item.mesh < 0 or item.mesh >= self.loaded.len()
-                continue
+        vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
+        for run in plan.main
+            item := scene.items[run.item]
             mesh := self.loaded[item.mesh]
-            if mesh.count == 0
-                continue
             if item.alpha < 1.0
                 if not blending
                     blending = true
-                    vkCmdBindPipeline(cb, 0, glass)
+                    self.stamp(2)
                 f32_at(constants, 12, item.alpha)
                 vkCmdSetBlendConstants(cb, constants)
             i64_at(buffers, 0, mesh.positions)
             i64_at(buffers, 8, mesh.normals)
             i64_at(buffers, 16, mesh.uvs)
-            vkCmdBindVertexBuffers(cb, 0, 3, buffers, offsets)
+            i64_at(buffers, 24, instances)
+            i64_at(buffers, 32, mesh.colors)
+            i64_at(buffers, 40, mesh.skin)
+            vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
+            # With shadows and no point lights, only the items that shine or
+            # have maps pay for the lamp pipelines.
+            # An emissive map alone needs none of them either, for a solid
+            # item that does not bend.
+            mut lit := lamps
+            if scene.light.shadows and scene.light.points.len() == 0 and scene.fog == none
+                glow_only := not run.bends
+                    and item.alpha >= 1.0
+                    and item.normals == none
+                    and item.roughness == none
+                    and self.glows
+                lit = item.shine > 0.0
+                    or item.cutoff > 0.0
+                    or item.layers != none
+                    or (item.mapped() and not (glow_only and item.emissive != none))
+            mut chosen := if item.alpha < 1.0 then glass else solid
+            if made := shade
+                if run.bends
+                    chosen = made.bent[(if lit then 4 else 2) + (if item.alpha < 1.0 then 1 else 0)]
+                elif item.layers != none
+                    chosen = made.layered_pipeline
+                elif lamps and not lit
+                    chosen = if item.alpha < 1.0 then made.clear_pipeline else made.pipeline
+                    if item.emissive != none and made.glow_pipeline != 0
+                        chosen = made.glow_pipeline
+            if chosen != current
+                current = chosen
+                vkCmdBindPipeline(cb, 0, current)
             # Set 0 the color picture; with lamps, 2 and 3 the maps.
-            handles := [item.texture, item.normals, item.roughness]
-            for slot, at in [0, 2, 3].enumerate()
-                if slot > 0 and not lamps
+            # A ground of layers takes them as its picture, and their weights
+            # where a normal map would be.
+            ground := item.layers != none
+            handles := [
+                if ground then item.layers else item.texture,
+                if ground then item.weights else item.normals,
+                item.roughness,
+                item.emissive,
+            ]
+            for slot, at in [0, 2, 3, 4].enumerate()
+                if slot > 0 and (not lamps or (at == 4 and not self.glows))
                     continue
                 mut wanted := 0
                 if t := handles[slot]
@@ -1652,13 +2154,17 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
                     vkCmdBindDescriptorSets(cb, 0, layout, at, 1, picture, 0, 0)
             # VK_INDEX_TYPE_UINT32 is 1.
             vkCmdBindIndexBuffer(cb, mesh.indices, 0, 1)
-            push_values(push, scene, item)
-            vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
-            # The instance number picks the light matrix.
-            vkCmdDrawIndexed(cb, mesh.count, 1, 0, 0, k)
+            vkCmdDrawIndexed(cb, mesh.count, run.count, 0, 0, run.first)
+            draws += 1
+            indices += mesh.count * run.count
+        if not blending
+            self.stamp(2)
+        self.stamp(3)
         if over
             self.record_overlay(w)
         vkCmdEndRenderPass(cb)
+    self.draws = draws
+    self.triangles = indices / 3
     for r in [
         clears,
         pass_info,
@@ -1707,6 +2213,7 @@ pub fn Vulkan.draw(
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return VulkanError(why: "a picture needs a positive size")
+    start := time.mono_ns()
     target := self.sized(w, h)?
     self.load(meshes)?
     self.load_textures(textures)?
@@ -1722,26 +2229,31 @@ pub fn Vulkan.draw(
     u32_at(barrier, 20, 0x2000)
     cb := self.command
     self.begin()?
-    if scene.needs_lamps()
+    self.first_stamp()
+    lm := self.light_of(meshes, scene)
+    plan := self.plan(scene)?
+    if needs_frame(scene, plan)
         self.set_lamps(scene)?
     if scene.light.shadows
-        self.record_map(meshes, scene)?
-    self.record(scene, target, false)
+        self.record_map(lm, plan, scene)?
+    self.stamp(1)
+    self.record(scene, lm, plan, target, false)
     unsafe
         vkCmdCopyImageToBuffer(cb, target.images[1], 6, target.readback.buffer, 1, region)
         # Stages: transfer 0x1000, host 0x4000.
         vkCmdPipelineBarrier(cb, 0x1000, 0x4000, 0, 1, barrier, 0, 0, 0, 0)
+        self.stamp(4)
         check(vkEndCommandBuffer(cb), "vkEndCommandBuffer")?
+    prepared := time.mono_ns()
     self.submit()?
+    mut times := self.measured((prepared - start).to_float() / 1000000.0)?
+    copying := time.mono_ns()
     unsafe
-        # Eight bytes at a time; a frame's size is a multiple of four.
-        src := ptr_at(target.readback.map)
-        from := mem.cast(src, 0.to_u64())
-        to := mem.cast(dst, 0.to_u64())
-        for i in 0..w * h / 2
-            to.offset(i).write(from.offset(i).read())
-        for i in (w * h / 2) * 8..w * h * 4
-            dst.offset(i).write(src.offset(i).read())
+        # In one call: a loop of pointer writes took 16 ms for 1280 by 800.
+        _ := memmove(address(dst), target.readback.map, w * h * 4)
+    if copy := times.copy_ms
+        times.copy_ms = copy + (time.mono_ns() - copying).to_float() / 1000000.0
+    self.timings = times
     release(region)
     release(barrier)
 
@@ -1764,6 +2276,8 @@ struct Window
     pipeline int
     layout int
     set int
+    set_layout int
+    pool int
 
 extern c "libX11.so.6" fn XOpenDisplay(name *u8) int
 extern c "kernel32.dll" fn GetModuleHandleW(name int) int
@@ -1893,7 +2407,7 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdDraw(
 
 ## The surface of the native window `handle`: an X11 window on the display
 ## `display`, or a window handle on Windows.
-fn Vulkan.surface_of(self, handle int, display str) int ! VulkanError
+fn Vulkan.surface_of(mut self, handle int, display str) int ! VulkanError
     cell := rec(8)
     if (env.get("OS") else "") == "Windows_NT"
         # VkWin32SurfaceCreateInfoKHR.
@@ -1907,12 +2421,14 @@ fn Vulkan.surface_of(self, handle int, display str) int ! VulkanError
         # VkXlibSurfaceCreateInfoKHR.
         a := info(1000004000, 40)
         unsafe
-            name := mem.cstr(display)
-            connection := XOpenDisplay(name)
-            mem.free(name)
-            if connection == 0
+            if self.connection == 0 or self.connected != display
+                name := mem.cstr(display)
+                self.connection = XOpenDisplay(name)
+                self.connected = display
+                mem.free(name)
+            if self.connection == 0
                 return VulkanError(why: "std.gfx3d.10: cannot open the display {display}")
-            i64_at(a, 24, connection)
+            i64_at(a, 24, self.connection)
             i64_at(a, 32, handle)
             check(vkCreateXlibSurfaceKHR(self.instance, a, 0, cell), "vkCreateXlibSurfaceKHR")?
         release(a)
@@ -1975,7 +2491,7 @@ fn Vulkan.swapchain_of(self, surface int, w int, h int)(int, List[int], int, int
     (chain, images, pw, ph)
 
 ## The pipeline that draws the overlay buffer over a frame, and the set that names it.
-fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! VulkanError
+fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int, int, int) ! VulkanError
     # One storage buffer (type 7) for the fragment stage (0x10).
     binding := rec(24)
     u32_at(binding, 4, 7)
@@ -1991,6 +2507,8 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! Vulka
             "vkCreateDescriptorSetLayout",
         )?
     set_layout := read_i64(cell, 0)
+    release(binding)
+    release(set_info)
     pool_size := rec(8)
     u32_at(pool_size, 0, 7)
     u32_at(pool_size, 4, 1)
@@ -2007,13 +2525,17 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! Vulka
     layouts := rec(8)
     i64_at(layouts, 0, set_layout)
     alloc := info(34, 40)
-    i64_at(alloc, 16, take(pool_cell))
+    pool := take(pool_cell)
+    i64_at(alloc, 16, pool)
     u32_at(alloc, 24, 1)
     i64_at(alloc, 32, layouts)
     set_cell := rec(8)
     unsafe
         check(vkAllocateDescriptorSets(self.device, alloc, set_cell), "vkAllocateDescriptorSets")?
     set := take(set_cell)
+    release(pool_size)
+    release(pool_info)
+    release(alloc)
     buffer_info := rec(24)
     i64_at(buffer_info, 0, overlay.buffer)
     i64_at(buffer_info, 16, size)
@@ -2024,6 +2546,8 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! Vulka
     i64_at(write, 48, buffer_info)
     unsafe
         vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
+    release(buffer_info)
+    release(write)
     # The fragment shader's push constant is the buffer's width.
     push_range := rec(12)
     u32_at(push_range, 0, 0x10)
@@ -2041,7 +2565,10 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int) ! Vulka
         )?
     layout := take(layout_cell)
     release(cell)
-    (make_overlay_pipeline(self.device, layout, self.render_pass)?, layout, set)
+    release(layouts)
+    release(push_range)
+    release(layout_info)
+    (make_overlay_pipeline(self.device, layout, self.render_pass)?, layout, set, set_layout, pool)
 
 ## Whether this Vulkan can present to a window.
 pub fn Vulkan.can_present(self) bool
@@ -2075,7 +2602,7 @@ pub fn Vulkan.attach(mut self, handle int, display str, w int, h int) ! VulkanEr
         clear := ptr_at(overlay.map)
         for i in 0..w * h * 4
             clear.offset(i).write(0.to_u8())
-    pipeline, layout, set := self.overlay_pipeline(overlay, w * h * 4)?
+    pipeline, layout, set, set_layout, pool := self.overlay_pipeline(overlay, w * h * 4)?
     self.window = Window(
         surface: surface,
         swapchain: chain,
@@ -2089,6 +2616,8 @@ pub fn Vulkan.attach(mut self, handle int, display str, w int, h int) ! VulkanEr
         pipeline: pipeline,
         layout: layout,
         set: set,
+        set_layout: set_layout,
+        pool: pool,
     )
 
 ## Replaces the overlay with the `w * h` premultiplied BGRA pixels at `src`.
@@ -2124,6 +2653,7 @@ fn Vulkan.transition(
     src_stage int,
     dst_stage int,
     levels int = 1,
+    layers int = 1,
 )
     b := info(45, 72)
     u32_at(b, 16, src_access)
@@ -2135,42 +2665,115 @@ fn Vulkan.transition(
     i64_at(b, 40, image)
     u32_at(b, 48, 1)
     u32_at(b, 56, levels)
-    u32_at(b, 64, 1)
+    u32_at(b, 64, layers)
     unsafe
         vkCmdPipelineBarrier(self.command, src_stage, dst_stage, 0, 0, 0, 0, 0, 1, b)
     release(b)
 
+## The window's size in pixels as the surface reports it, (0, 0) while it is
+## minimised. All ones means the swapchain decides, so the old size stands.
+fn Vulkan.window_size(self, win Window)(int, int) ! VulkanError
+    caps := rec(56)
+    unsafe
+        check(
+            vkGetPhysicalDeviceSurfaceCapabilitiesKHR(self.physical, win.surface, caps),
+            "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+        )?
+    pw := read_u32(caps, 8)
+    ph := read_u32(caps, 12)
+    release(caps)
+    if pw == 4294967295
+        return (win.pw, win.ph)
+    (pw, ph)
+
+## Makes the swapchain anew after the window changed. `false` while the window
+## has no size: there is nothing to draw into until it has one again.
+fn Vulkan.renew(mut self) bool ! VulkanError
+    win := self.window else return false
+    pw, ph := self.window_size(win)?
+    if pw == 0 or ph == 0
+        return false
+    unsafe
+        check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        # A window takes one swapchain at a time, so the old one goes first.
+        vkDestroySwapchainKHR(self.device, win.swapchain, 0)
+    chain, images, nw, nh := self.swapchain_of(win.surface, win.w, win.h)?
+    mut next := win
+    next.swapchain = chain
+    next.images = images
+    next.pw = nw
+    next.ph = nh
+    self.window = next
+    true
+
+## Lets go of the window and of everything made for it, before the host takes it
+## away (std.gfx3d.35).
+pub fn Vulkan.detach(mut self)
+    win := self.window else return
+    unsafe
+        _ := vkQueueWaitIdle(self.queue)
+        vkDestroySwapchainKHR(self.device, win.swapchain, 0)
+        vkDestroySurfaceKHR(self.instance, win.surface, 0)
+        vkDestroyFence(self.device, win.fence, 0)
+        vkDestroyPipeline(self.device, win.pipeline, 0)
+        vkDestroyPipelineLayout(self.device, win.layout, 0)
+        # The set goes with its pool.
+        vkDestroyDescriptorPool(self.device, win.pool, 0)
+        vkDestroyDescriptorSetLayout(self.device, win.set_layout, 0)
+        vkDestroyBuffer(self.device, win.overlay.buffer, 0)
+        vkFreeMemory(self.device, win.overlay.memory, 0)
+    self.window = none
+    self.drop_target()
+
 ## Draws `scene` and shows it in the attached window at its next refresh. The
-## pixels stay on the GPU.
+## pixels stay on the GPU. A frame the window cannot take just now (minimised,
+## or being resized) is dropped.
 pub fn Vulkan.present(
     mut self,
     meshes List[gfx3d.Mesh],
     textures List[gfx3d.Texture],
     scene gfx3d.Scene,
 ) ! VulkanError
-    win := self.window else return VulkanError(why: "std.gfx3d.10: no window is attached")
+    mut win := self.window else return VulkanError(why: "std.gfx3d.10: no window is attached")
+    start := time.mono_ns()
     target := self.sized(win.w, win.h)?
     self.load(meshes)?
     self.load_textures(textures)?
     fences := rec(8)
     i64_at(fences, 0, win.fence)
     index := rec(8)
+    mut got := 0
+    waiting := time.mono_ns()
+    for again in [false, true]
+        unsafe
+            got = vkAcquireNextImageKHR(
+                self.device,
+                win.swapchain,
+                1000000000,
+                0,
+                win.fence,
+                index,
+            ).to_int()
+        # -1000001004 is OUT_OF_DATE: the window changed size.
+        if got != -1000001004 or again
+            break
+        if not self.renew()?
+            break
+        win = self.window else break
+    # 1 is NOT_READY, 2 TIMEOUT.
+    if got == -1000001004 or got == 1 or got == 2
+        release(fences)
+        release(index)
+        return
+    # 1000001003 is SUBOPTIMAL: the image can still be used.
+    if got != 0 and got != 1000001003
+        release(fences)
+        release(index)
+        return VulkanError(why: "std.gfx3d.10: cannot get the window's next image (VkResult {got})")
     unsafe
-        got := vkAcquireNextImageKHR(
-            self.device,
-            win.swapchain,
-            1000000000,
-            0,
-            win.fence,
-            index,
-        ).to_int()
-        # 1000001003 is SUBOPTIMAL: the image can still be used.
-        if got != 0 and got != 1000001003
-            release(fences)
-            release(index)
-            return VulkanError(why: "std.gfx3d.10: cannot get the window's next image (VkResult {got})")
         check(vkWaitForFences(self.device, 1, fences, 1, 1000000000), "vkWaitForFences")?
         check(vkResetFences(self.device, 1, fences), "vkResetFences")?
+    waited := time.mono_ns() - waiting
     image := win.images[read_u32(index, 0)]
     blit := rec(80)
     u32_at(blit, 0, 1)
@@ -2184,20 +2787,27 @@ pub fn Vulkan.present(
     u32_at(blit, 72, win.ph)
     u32_at(blit, 76, 1)
     self.begin()?
-    if scene.needs_lamps()
+    self.first_stamp()
+    lm := self.light_of(meshes, scene)
+    plan := self.plan(scene)?
+    if needs_frame(scene, plan)
         self.set_lamps(scene)?
     if scene.light.shadows
-        self.record_map(meshes, scene)?
-    self.record(scene, target, true)
+        self.record_map(lm, plan, scene)?
+    self.stamp(1)
+    self.record(scene, lm, plan, target, true)
     # Layouts: undefined 0, transfer destination 7, present 1000001002.
     self.transition(image, 0, 7, 0, 0x1000, 0x1000, 0x1000)
     unsafe
         # Linear filter 1: the frame may be scaled to the window's pixels.
         vkCmdBlitImage(self.command, target.images[1], 6, image, 7, 1, blit, 1)
     self.transition(image, 7, 1000001002, 0x1000, 0, 0x1000, 0x2000)
+    self.stamp(4)
     unsafe
         check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
+    prepared := time.mono_ns()
     self.submit()?
+    self.timings = self.measured((prepared - start - waited).to_float() / 1000000.0)?
     chains := rec(8)
     i64_at(chains, 0, win.swapchain)
     a := info(1000001001, 64)
@@ -2209,5 +2819,12 @@ pub fn Vulkan.present(
         shown = vkQueuePresentKHR(self.queue, a).to_int()
     for r in [fences, index, blit, chains, a]
         release(r)
-    if shown != 0 and shown != 1000001003
+    if shown == -1000001004
+        _ := self.renew()?
+    elif shown == 1000001003 or got == 1000001003
+        # Suboptimal also covers rotation and the like: only a new size matters.
+        pw, ph := self.window_size(win)?
+        if pw != win.pw or ph != win.ph
+            _ := self.renew()?
+    elif shown != 0
         return VulkanError(why: "std.gfx3d.10: cannot present (VkResult {shown})")
