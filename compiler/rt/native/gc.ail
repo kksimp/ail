@@ -184,12 +184,34 @@ GCM_SCAN := 0
 GCM_ALONE := 1
 GCM_HELP := 2
 
+## Bit `k` is set for each kind `k` with nothing to scan: `KIND_STR` (1),
+## `KIND_BYTES` (9) and `KIND_ATOMIC` (11). No kind above 63 exists.
+GC_UNSCANNED := 2562
+
 ## Whether a list whose data word is `d` has an element block of its own: not
 ## one of the two shared empty ones (`e0`, `e1`), which are marked already.
 ## An empty list kept in every element of a long list (a field with the
 ## default `[]`) then costs its header's mark and no more.
 fn gc_list_holds(d int, e0 int, e1 int) bool
     d != e0 and d != e1
+
+## Clear the header of every small block not yet handed out in the pages
+## being filled (`H_BUMP` to `H_BEND`). A reused page is not zeroed, so such a
+## block may hold an old object's words; with kind 0 it reads as free, and
+## `gc_mark_loop` needs no test of the two bounds for each pointer. Run with
+## the world stopped, before any marking through `gc_mark_loop`; at most a
+## page of each class. Leaf classes have no header to clear and keep the test.
+fn gc_window_clear()
+    h := heap_state()
+    # Classes 1 to 36 fill pages of small blocks (tag 1); the mid-size ones go through `gc_find_mid`.
+    for idx in 1..37
+        mut b := load64(h + 8 * (H_BUMP + idx))
+        e := load64(h + 8 * (H_BEND + idx))
+        if b != 0 and b < e
+            csz := class_size(idx)
+            while b < e
+                store64(b, 0)
+                b += csz
 
 ## The marking loop (#1974): scan the words from `from` to `to`, then, with
 ## `mode` not `GCM_SCAN`, pop the queued objects and scan each until the stack is empty.
@@ -226,23 +248,22 @@ fn gc_mark_loop(c int, from int, to int, mode int)
                     csz := t.shr(16).bit_and(65535)
                     k := ((w - pb) * t.shr(32)).shr(32)
                     bs := pb + k * csz
-                    idx := t.shr(8).bit_and(255)
-                    # Blocks of the page being filled that are not yet handed
-                    # out may hold an old object's words: not objects.
                     if bs + csz <= pb + PAGE
-                        and (bs < load64(h + 8 * (H_BUMP + idx)) or bs >= load64(h + 8 * (H_BEND + idx)))
-                        store8(load64(h + 8 * H_PMARK) + pi, 1)
                         if tag == 6
                             # A leaf block (mem.gc.7): a byte of the side map, the block unread.
+                            # The byte of a block not yet handed out may be set here; the
+                            # sweep clears it and frees the block as before (`gc_sweep_leaf`).
+                            store8(load64(h + 8 * H_PMARK) + pi, 1)
                             store8(load64(h + 8 * H_LMAP) + pi * LMAP_STRIDE + k, 1)
                         else
+                            # A block not yet handed out has kind 0 (`gc_window_clear`).
                             hd := load64(bs)
                             kind := hd.bit_and(255)
                             if kind != 0 and hd.bit_and(256) == 0
+                                # The sweep reads only the pages a pointer reached (`H_PMARK`).
+                                store8(load64(h + 8 * H_PMARK) + pi, 1)
                                 store64(bs, hd.bit_or(256))
-                                if kind != KIND_STR
-                                    and kind != KIND_BYTES
-                                    and kind != KIND_ATOMIC
+                                if GC_UNSCANNED.shr(kind.bit_and(63)).bit_and(1) == 0
                                     and (kind != KIND_LIST or gc_list_holds(load64(bs + 24), e0, e1))
                                     mut n := load64(c + 16)
                                     if n >= load64(c + 8)
@@ -266,13 +287,28 @@ fn gc_mark_loop(c int, from int, to int, mode int)
         bs := load64(load64(c) + 8 * n)
         hd := load64(bs)
         p = bs + 8
-        end = p + hd.shr(16) / 8 * 8
+        end = p + hd.shr(19).shl(3)
         if hd.bit_and(255) == KIND_LIST
             # +0 len, +8 cap, +16 data: only the first `len` elements are
             # live. A data block already marked (another pointer reached it)
             # was queued whole, so there is nothing to do.
             end = p
-            d := gc_find(load64(bs + 24))
+            # The element block in a page of small blocks, the usual case,
+            # is found here: the steps of `gc_find_small` with no call.
+            dw := load64(bs + 24)
+            mut d := 0
+            if dw >= base and dw < top
+                pi := ((dw - base).shr(6) * PAGE_RECIP).shr(38)
+                t := load64(pages + 8 * pi)
+                if t.bit_and(255) == 1
+                    pb := base + pi * PAGE
+                    csz := t.shr(16).bit_and(65535)
+                    db := pb + ((dw - pb) * t.shr(32)).shr(32) * csz
+                    if db + csz <= pb + PAGE
+                        store8(load64(h + 8 * H_PMARK) + pi, 1)
+                        d = db
+                else
+                    d = gc_find(dw)
             if d != 0
                 dh := load64(d)
                 kind := dh.bit_and(255)
@@ -356,8 +392,13 @@ fn gc_sweep_leaf(r int, pb int, pi int, per int, csz int, idx int) int
     mut k := per - 1
     while k >= 0
         bs := pb + k * csz
-        if load8(lm + k) != 0 and (bs < w0 or bs >= w1)
+        mut live := false
+        if load8(lm + k) != 0
+            # A set byte in the window (blocks not handed out) came from a
+            # stale word (`gc_mark_loop`): cleared, and the block is free.
             store8(lm + k, 0)
+            live = bs < w0 or bs >= w1
+        if live
             marked += 1
         else
             store64(bs, 0)
@@ -848,6 +889,7 @@ fn gc_collect()
         gc_verify()
     sp := gc_regs(m + 8 * H_REGS)
     hset(H_MARKN, 0)
+    gc_window_clear()
     if hs(LK_STATE) != 0
         # The leak report marks root by root and counts (leak.ail, san.leak.2).
         leak_mark(sp, m)
