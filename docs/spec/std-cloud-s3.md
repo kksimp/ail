@@ -53,7 +53,9 @@ fn main() !
 **std.cloud.s3.3** — Addressing. `encode_key(key)` percent-encodes each `/`-separated segment, keeping only `A-Z a-z 0-9 - . _ ~`
 (`std.url.7`). Path style addresses an object as `/BUCKET/KEY` and the bucket as `/BUCKET`; virtual host as
 `BUCKET.HOST` with `/KEY`. `canonical_query(pairs)` encodes names and values the same way, sorts by name then value, and
-joins `name=value` with `&`. An empty bucket fails with kind `BadRequest` before anything is sent. *(ADR 1275)*
+joins `name=value` with `&`. An empty bucket, one with a
+character other than `A-Z a-z 0-9 . - _`, or `.` or `..` fails with kind `BadRequest` before anything is sent, so a
+bucket name cannot change the host or path that is signed. *(ADR 1275)*
 
 ```ail tool=run,FILE expect=a%20b/c/%C3%A9 rules=std.cloud.s3.3
 use std.cloud.s3

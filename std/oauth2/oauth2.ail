@@ -23,6 +23,8 @@ use std.time
 ## Milliseconds before expiry at which a token already counts as expired
 ## (std.oauth2.4).
 SKEW_MS := 30000
+## The longest lifetime in seconds taken from a server; more would overflow the clock arithmetic (std.oauth2.4).
+MAX_LIFE_S := 10000000000
 
 ## What failed (std.oauth2.11).
 pub enum OAuthKind
@@ -213,7 +215,7 @@ pub fn parse_token(body str, now_ms int) Token ! OAuthError
         refresh_token: m.get("refresh_token") else "",
         scope: m.get("scope") else "",
         id_token: m.get("id_token") else "",
-        expires_at_ms: if life > 0 then now_ms + life * 1000 else 0,
+        expires_at_ms: if life > 0 then now_ms + life.min(MAX_LIFE_S) * 1000 else 0,
     )
 
 ## Whether `t` is expired at `now_ms`, with 30 seconds to spare (std.oauth2.4).
@@ -324,8 +326,8 @@ pub fn Client.device_start(self) DeviceAuth ! OAuthError
         user_code: user,
         verification_uri: m.get("verification_uri") else (m.get("verification_url") else ""),
         verification_uri_complete: m.get("verification_uri_complete") else "",
-        expires_at_ms: time.now_ms() + life * 1000,
-        interval_s: (m.get("interval") else "").to_int() else 5,
+        expires_at_ms: time.now_ms() + life.max(0).min(MAX_LIFE_S) * 1000,
+        interval_s: ((m.get("interval") else "").to_int() else 5).max(0).min(3600),
     )
 
 fn Client.poll_raw(self, d DeviceAuth) Token ! OAuthError

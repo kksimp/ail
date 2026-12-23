@@ -409,12 +409,43 @@ fn udp_exchange(addr str, q bytes, id int, ms int) bytes ! DnsError
             u.close()
             return dns_fail(-1, "{addr}: {err}")
         got := d else break
-        # A stray datagram (another id, another sender) is not the answer.
-        if got.data.len() >= 2 and u16(got.data, 0) == id
+        # A stray datagram (another id, another sender, another question) is not the answer.
+        if got.data.len() >= 12 and u16(got.data, 0) == id and from_server(
+            got.from,
+            addr,
+        ) and same_question(got.data, q)
             u.close()
             return got.data
     u.close()
     dns_fail(-1, "{addr} did not answer in {ms} ms")
+
+## Whether a datagram from `from` can be the answer of the server `addr`: the same port,
+## and the same address when `addr` names one as an IPv4 literal (dns.4).
+fn from_server(from str, addr str) bool
+    mine := addr.rfind(":") else return false
+    theirs := from.rfind(":") else return false
+    if from.slice(theirs + 1, from.len()) != addr.slice(mine + 1, addr.len())
+        return false
+    host := addr.slice(0, mine)
+    for c in host.chars()
+        if not c.is_digit() and c != '.'
+            return true
+    from.slice(0, theirs) == host
+
+## Whether the reply `r` repeats the question of the query `q` (ASCII case apart). A reply
+## that reports a failure may have no question at all.
+fn same_question(r bytes, q bytes) bool
+    if u16(r, 4) == 0
+        return (u16(r, 2) & 15) != 0
+    if r.len() < q.len()
+        return false
+    for i in 12..q.len()
+        a := r[i].to_int()
+        b := q[i].to_int()
+        if (if a >= 65 and a <= 90 then a + 32 else a)
+            != (if b >= 65 and b <= 90 then b + 32 else b)
+            return false
+    true
 
 fn tcp_exchange(addr str, q bytes, ms int) bytes ! DnsError
     colon := addr.rfind(":") else return dns_fail(-1, "bad server {addr}")

@@ -1268,6 +1268,11 @@ fn net_read_bytes(h int, max int, at str) str
 ## `c.read_line()`: a line without its `\n` or `\r\n` as a `str?`: the string,
 ## or 0 at the end of the stream.
 fn net_read_line(h int, at str) str
+    net_read_line_max(h, 0, at)
+
+## `net_read_line` for a line of a protocol, whose length a peer must not choose: a failure of
+## kind `protocol` once more than `max` bytes have come without its end (0 for no limit).
+fn net_read_line_max(h int, max int, at str) str
     o := net_obj(h)
     if o == 0
         net_closed("connection", at)
@@ -1289,6 +1294,9 @@ fn net_read_line(h int, at str) str
             return t
         # Search again only past what was searched; a fill may move the data.
         from = len - pos
+        if max > 0 and from > max
+            net_fail(str_at(load64(o + NET_PEER)), "protocol", "a line is too long", at)
+            return str_at(0)
         if load64(o + NET_FLAGS).bit_and(NET_EOF) != 0
             if len == pos
                 return str_at(0)

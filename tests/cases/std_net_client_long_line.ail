@@ -1,0 +1,28 @@
+## std.net.4: a server that never ends a response line is cut off with kind `protocol`; the
+## client does not buffer what it sends for as long as it sends.
+use std.net
+
+fn endless(l net.Listener) !
+    c := l.accept()?
+    _ := c.read_bytes(4096)?
+    c.write("HTTP/1.1 200 OK\r\nX: ")?
+    chunk := "a".repeat(65536)
+    mut n := 0
+    while n < 400
+        c.write(chunk) else
+            break
+        n += 1
+    print("cut off: {n < 400}")
+    c.close()
+
+fn status(url str) str
+    r := net.get(url) else err
+        return "{err.kind}"
+    "{r.status}"
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    w := spawn endless(l)
+    kind := status("http://{l.addr()}/")
+    w.wait()?
+    print(kind)
