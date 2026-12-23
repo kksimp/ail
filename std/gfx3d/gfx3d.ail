@@ -1377,7 +1377,8 @@ pub struct Batch
 
 ## The items of `order`, which is `draw_order` or a part of it, in batches:
 ## opaque items that can share a draw go together wherever they are listed,
-## and their batches come first, by mesh and then by pictures; see-through ones
+## and their batches come first, those with no cut-off before the cut-outs, by
+## mesh and then by pictures; see-through ones
 ## only with their neighbours of the same alpha, so that they still blend
 ## farthest first. `joints` holds `Mesh.joint_count` of the meshes,
 ## for a renderer that bends them: items with a pose draw apart from those
@@ -1431,9 +1432,11 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             last_alpha = item.alpha
             clear.push(Batch(item: n, items: [n], bends: bends))
     # Opaque batches may draw in any order: by mesh, then by pictures, so that
-    # a renderer binds each mesh's buffers once and changes pictures least.
+    # a renderer binds each mesh's buffers once and changes pictures least. The
+    # cut-outs come after the others: a GPU colors a cut-out's pixel before it
+    # knows whether the pixel is hidden, so what can hide it is drawn first.
     mut turn := [k for k in 0..out.len()]
-    turn.sort(by: |k| keys[k])
+    turn.sort(by: |k| keys[k] + (keys[k] & 1) * 0x100000000000000)
     mut sorted := List[Batch]()
     sorted.reserve(out.len() + clear.len())
     for k in turn
