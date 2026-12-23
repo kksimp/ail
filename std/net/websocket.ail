@@ -21,6 +21,7 @@ use std.net
 use std.crypto
 use std.hash
 use std.compress
+use std.time
 
 ## Why a call failed.
 pub enum WsKind
@@ -121,14 +122,27 @@ struct Head
     text str
     rest bytes
 
-## Reads until a blank line; returns the head as text and keeps the rest.
-fn read_head(conn net.Conn, start bytes) Head ! WsError
+## How long a client has to send its whole handshake to `Server.accept`.
+ACCEPT_MS := 10000
+
+## Reads until a blank line; returns the head as text and keeps the rest. With `limit_ms`
+## over 0 the whole head has that long, however the bytes come, and the connection is left
+## with the default timeout.
+fn read_head(conn net.Conn, start bytes, limit_ms int = 0) Head ! WsError
     mut buf := start
+    began := time.mono_ns()
     while true
         if at := find_end(buf)
+            if limit_ms > 0
+                conn.set_timeout(30000)
             return Head(text: buf[0..at].text(), rest: buf[at + 4..buf.len()])
         if buf.len() > HEAD_MAX
             return fail(WsKind.Handshake, "handshake headers too long")
+        if limit_ms > 0
+            left := limit_ms - time.since_ms(began)
+            if left <= 0
+                return fail(WsKind.TimedOut, "the handshake took too long")
+            conn.set_timeout(left)
         chunk := conn.read_bytes(4096) else err
             return from_net(err)
         if chunk.len() == 0
@@ -294,7 +308,7 @@ fn refuse(conn net.Conn, status str, why str)
 pub fn Server.accept(self) WebSocket ! WsError
     conn := self.l.accept() else err
         return from_net(err)
-    hd := read_head(conn, b"") else err
+    hd := read_head(conn, b"", limit_ms: ACCEPT_MS) else err
         conn.close()
         return err
     lines := hd.text.split("\r\n")

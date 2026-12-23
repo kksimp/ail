@@ -50,7 +50,8 @@ fn main()
 which is returned unanswered as `struct Request { method, path, headers,
 last_event_id }`: `path` has the query, `headers` has names in lower case,
 `last_event_id` is the `Last-Event-ID` header or `""`. Bytes that are not an
-HTTP/1.x request line are answered `400` and fail with kind `Protocol`; the
+HTTP/1.x request line are answered `400` and fail with kind `Protocol`; a request
+not all there after 10 seconds fails with kind `TimedOut`; the
 server still listens, so call `accept` again. A server is plain `http`: there
 is no TLS server (`std.net.13`). `sse` does not route: a program looks at
 `path` itself, or runs one `Server` for each address.
