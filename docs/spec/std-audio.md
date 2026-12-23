@@ -374,7 +374,11 @@ zero crossings, peaks and dips interpolated to the frame times, their mean the b
 candidate and their spread its score; per frame the best-scored candidate, then WORLD's
 four clean-up passes. `Track` holds `f0` (Hz, 0.0 where unvoiced) and `times` (s), one
 frame every `frame_ms`, `1000 * frames / rate / frame_ms + 1` of them. The results equal
-WORLD's to rounding. *(ADR 1641)*
+WORLD's to rounding, except that a frame inside a stretch of one repeated value (digital
+silence) longer than the filters is always unvoiced, where WORLD's answer there rests on
+its transform's rounding. The bands are filtered in blocks, so memory grows with the
+length of the track and its zero crossings, not with a transform of the whole song per
+band. *(ADR 1641)*
 
 **std.audio.36** — `stonemask(x, channels, rate, t Track) List[float]` refines each
 frame of `t` by WORLD's StoneMask: the instantaneous frequency of the first 2, then 6,

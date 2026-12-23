@@ -112,22 +112,39 @@ pub fn true_peak(c audio.Clip) float
     if factor == 1 or n == 0
         return sp
     h := interp_filter(factor)
-    per := h.len() / factor
-    mut l1 := 0.0
-    for p in 0..factor
-        mut s := 0.0
-        for t in 0..per
-            s += h[t * factor + p].abs()
-        if s > l1
-            l1 = s
+    bound := peak_bound(h, factor)
     blocks := (n + BLOCK - 1) / BLOCK
     jobs := c.channels * blocks
+    # the block holding the first sample peak goes first: what it finds skips more of the others
+    mut at := 0
+    while at < c.samples.len() - 1 and c.samples[at].abs() < sp
+        at += 1
+    loudest := at % c.channels * blocks + at / c.channels / BLOCK
+    first := piece_peak(
+        c,
+        h,
+        factor,
+        bound,
+        sp,
+        loudest.min(jobs - 1),
+        loudest.min(jobs - 1) + 1,
+        blocks,
+    )
     pieces := if jobs < 256 then jobs else 256
     found := [
-        piece_peak(c, h, factor, l1, sp, q * jobs / pieces, (q + 1) * jobs / pieces, blocks) par
+        piece_peak(
+            c,
+            h,
+            factor,
+            bound,
+            first,
+            q * jobs / pieces,
+            (q + 1) * jobs / pieces,
+            blocks,
+        ) par
         for q in 0..pieces
     ]
-    mut m := sp
+    mut m := first
     for v in found
         if v > m
             m = v
@@ -141,7 +158,57 @@ pub fn true_peak_db(c audio.Clip) float
     20.0 * p.log10()
 
 TAPS := 129
-BLOCK := 512
+BLOCK := 128
+
+## Two bounds on what `h` can make of the samples near a block, each no smaller than
+## any oversampled value: `near * l1`, and `near * flat + slope * d1 + bend * d2`,
+## where `near` is the largest sample there, `d1` the largest first difference and
+## `d2` the largest second difference. The second is the tight one for sound without
+## much near the top of the band: it is the straight line between two samples, which
+## stays under them, plus what the filter adds to that line.
+struct PeakBound
+    l1 float
+    flat float
+    slope float
+    bend float
+
+fn peak_bound(h List[float], factor int) PeakBound
+    per := h.len() / factor
+    # output `p` of frame `i` sits `p / factor` of the way from sample `i - mid` to the next
+    mid := (TAPS - 1) / 2 / factor
+    mut l1 := 0.0
+    mut flat := 1.0
+    mut slope := 0.0
+    mut bend := 0.0
+    for p in 0..factor
+        a := p.to_float() / factor.to_float()
+        mut sum := 0.0
+        mut u := 0.0
+        mut v := 0.0
+        mut before := 0.0
+        mut vs := 0.0
+        for t in 0..per
+            mut r := h[t * factor + p]
+            sum += r.abs()
+            if t == mid
+                r -= 1.0 - a
+            elif t == mid - 1
+                r -= a
+            u += r
+            before = v
+            v += u
+            if t + 2 < per
+                vs += v.abs()
+        # summation by parts twice: r . z = u_last z_last - before (z_last - z_prev) + sum v d2z
+        if sum > l1
+            l1 = sum
+        if 1.0 + u.abs() > flat
+            flat = 1.0 + u.abs()
+        if before.abs() > slope
+            slope = before.abs()
+        if vs > bend
+            bend = vs
+    PeakBound(l1: l1, flat: flat, slope: slope, bend: bend)
 
 ## The oversampling filter, phases interleaved: output phase `p` of frame `i`
 ## weighs input frame `i - t` by `h[t * factor + p]`.
@@ -169,12 +236,12 @@ fn bessel_i0(x float) float
     sum
 
 ## The largest oversampled value in jobs `from..to` (job = channel * blocks +
-## block), skipping blocks whose samples near them are too small to beat `best`.
+## block), skipping blocks whose samples near them can't beat `best` (`PeakBound`).
 fn piece_peak(
     c audio.Clip,
     h List[float],
     factor int,
-    l1 float,
+    bound PeakBound,
     best0 float,
     from int,
     to int,
@@ -190,12 +257,27 @@ fn piece_peak(
         lo := b * BLOCK
         hi := if lo + BLOCK < n then lo + BLOCK else n
         start := if lo - per + 1 > 0 then lo - per + 1 else 0
+        # the samples the block's outputs read; those before the start count as zeros
         mut near := 0.0
+        mut d1 := 0.0
+        mut d2 := 0.0
+        mut prev := if start > 0 then c.samples[start * ch + k] else 0.0
+        mut step := 0.0
         for i in start..hi
-            a := c.samples[i * ch + k].abs()
-            if a > near
-                near = a
-        if near * l1 <= best
+            v := c.samples[i * ch + k]
+            if v.abs() > near
+                near = v.abs()
+            d := v - prev
+            if i > start or start == 0
+                if d.abs() > d1
+                    d1 = d.abs()
+                if (i > start + 1 or start == 0) and (d - step).abs() > d2
+                    d2 = (d - step).abs()
+            step = d
+            prev = v
+        smooth := near * bound.flat + bound.slope * d1 + bound.bend * d2
+        # a part in a thousand million over, for the rounding of the sums
+        if smooth.min(near * bound.l1) * 1.000000001 <= best
             continue
         for i in lo..hi
             base := i * ch + k

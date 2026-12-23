@@ -1,0 +1,49 @@
+## std.audio.19, 20 and 35 on signals long enough to go through std in several
+## blocks: the limiter's and true_peak's numbers are those of the whole-signal
+## computations, and dio's blocks join without a seam.
+use std.audio
+use std.audio.limiter
+use std.audio.loudness
+use std.audio.pitch
+
+# a quiet 200 Hz tone with a burst of loud samples every 30001, and silence in the middle
+fn song(n int, rate int) List[float]
+    mut x := [0.0 for _ in 0..n]
+    for i in 0..n
+        if i < n / 3 or i >= n / 2
+            x[i] = 0.3 * (2.0 * float.PI * 200.0 * i.to_float() / rate.to_float()).sin()
+            if i % 30001 > 29990
+                x[i] = x[i] * 4.0 + 0.1
+    x
+
+fn total(x List[float]) float
+    mut s := 0.0
+    for v in x
+        s += v * v
+    s
+
+fn main()
+    x := song(200000, 16000)
+    for lookahead in [0.0, 5.0, 600.0]
+        y := limiter.limit(x, 2, 16000, ceiling: 0.5, lookahead_ms: lookahead, release_ms: 300.0)
+        mut changed := 0
+        mut peak := 0.0
+        for i in 0..x.len()
+            if y[i] != x[i]
+                changed += 1
+            peak = peak.max(y[i].abs())
+        print("limit {lookahead}: {changed} changed, peak {peak:.9}, energy {total(y):.9}")
+    for rate in [48000, 96000]
+        c := audio.Clip(rate: rate, channels: 2, samples: x)
+        print("true peak {loudness.true_peak(c):.12}")
+    t := pitch.dio(x, 1, 16000)
+    mut voiced := 0
+    mut off := 0
+    for i in 0..t.f0.len()
+        if t.f0[i] > 0.0
+            voiced += 1
+            if (t.f0[i] - 200.0).abs() > 5.0
+                off += 1
+    # the frames of the silent sixth, well inside it
+    silent := [t.f0[i] for i in 0..t.f0.len() if t.times[i] > 4.3 and t.times[i] < 6.1]
+    print("dio {t.f0.len()} frames, {voiced} voiced, {off} off 200 Hz, {silent.len()} silent {silent.all(|v| v == 0.0)}")
