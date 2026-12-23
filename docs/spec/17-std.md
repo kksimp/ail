@@ -479,6 +479,35 @@ fn main() !
     fs.will_need(w, 0, w.len())
     print(fs.prefault(w, 0, w.len()))         # the whole file is in memory now
 ```
+
+**std.fs.59** — *(experimental)* `hold(view bytes, at int, n int) ! IoError` and `evict(view bytes, at int, n int)`
+choose which parts of a mapped file stay in memory, for a program that reads more of the file, over and over, than fits.
+`hold` keeps the pages of the range in memory until `evict` or `unmap`: locked as `fs.lock` (`std.fs.43`) does, and
+where the system refuses that (the limit on locked memory, 8 MB for most accounts on Linux) as a copy of the program's
+own at the same place in the view, which counts as the program's memory and does not show later changes to the file. It
+fails when neither can be had: `fs.lock`'s error, on Windows always kind `other`, and for a `fs.map_shared` view where
+the lock is refused. `evict` takes the pages of the range out of memory now, held and locked ones too, where `fs.drop`
+leaves them in the system's file cache: Linux (`madvise` with `MADV_PAGEOUT`, 5.4 and later) puts them out of that cache
+when this account owns the file or may write it and no other program has it mapped; otherwise, and on macOS and Windows,
+it is `fs.unlock` and `fs.drop`. The range is clipped and widened to whole pages as in `std.fs.42`, so `evict` of a range
+that ends inside a held page evicts that page. A page used again is read from the file again. Neither changes what the
+view holds; an empty range, and bytes that are not a view, do nothing. *(ADR 1709, provisional)*
+
+```ail norun rules=std.fs.59
+use std.fs
+
+fn main() !
+    w := fs.map("model.bin")?                 # larger than memory, read from end to end again and again
+    part := w.len() / 2
+    fs.hold(w, 0, part)?                      # this half stays
+    mut at := part
+    while at < w.len()
+        fs.will_need(w, at + 1048576, 1048576)
+        print(w[at])
+        fs.evict(w, at, 1048576)              # done with it: its memory is for the pages asked for
+        at += 1048576
+```
+
 **std.fs.45** — `fd_open(path str, mode int) int ! IoError` opens `path` and returns a descriptor the program
 must `fd_close`; it is the primitive under `std.file`, which a program normally uses instead. `mode` 0 opens for
 reading, 1 creates the file or empties it, 2 creates it if missing and writes in place (nothing is emptied), 3 creates
