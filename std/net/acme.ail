@@ -557,10 +557,14 @@ fn Client.authorization_from(self, url str, r Reply) Authorization ! AcmeError
     j := body_json(r, "authorization")?
     mut chs := List[Challenge]()
     for c in j.arr("challenges") else []
+        token := c.str("token") else ""
+        # acme.7: the token names the HTTP-01 file a solver writes (RFC 8555 section 8.3).
+        if not is_token(token)
+            return fail(AcmeKind.Protocol, "a challenge token is not base64url")
         chs.push(Challenge(
             kind: c.str("type") else "",
             url: c.str("url") else "",
-            token: c.str("token") else "",
+            token: token,
             status: status_of(c.str("status") else "")?,
             error: error_detail(c),
         ))
@@ -572,6 +576,14 @@ fn Client.authorization_from(self, url str, r Reply) Authorization ! AcmeError
         wildcard: j.bool("wildcard") else false,
         challenges: chs,
     )
+
+## Whether `token` has only base64url characters (or is empty, for a challenge that has none).
+fn is_token(token str) bool
+    for c in token.to_bytes()
+        n := c.to_int()
+        if not (n >= 48 and n <= 57 or n >= 65 and n <= 90 or n >= 97 and n <= 122 or n == 45 or n == 95)
+            return false
+    true
 
 ## acme.8: what a solver must put in place to answer `ch` for `domain`.
 ## TLS-ALPN-01 gets a fresh key and certificate; the others need no randomness.

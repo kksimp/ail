@@ -46,7 +46,9 @@ of at most 255 bytes.
 
 **dns.4** — `query(server, name, kind, ms) Answer ! DnsError` asks `server`
 (`host:port`, or `host` for port 53) over UDP with a fresh random id and
-waits up to `ms` milliseconds; datagrams with another id are ignored. A
+waits up to `ms` milliseconds; a datagram with another id, from another port
+(or, for a server given as an IPv4 literal, another address) or repeating
+another question is ignored. A
 truncated answer (TC) is asked again over TCP (RFC 7766). `Answer { rcode,
 authoritative, answers, authority }`; any response code other than NOERROR
 and NXDOMAIN fails. `zone_of(server, name, ms)` is the owner of the SOA
