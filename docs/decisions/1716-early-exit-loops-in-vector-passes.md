@@ -38,31 +38,37 @@ x86-64: `vpcmpeq{b,w,d,q}` against memory, `vpmovmskb`, `tzcnt`. ARM64: two 16-b
 `rbit` + `clz`. The pass (`compiler/mir/vecexit.ail`) is target-independent and runs last, after the stop points
 are placed. `AIL_OPT_OFF=vexit` turns it off.
 
-## Measured (cloud Xeon 2.1 GHz, one thread; real hosts pending)
+## Measured
 
-| lzr 12 MB | time | instructions |
-|---|---:|---:|
-| before | 2.14 s | 12.82 G |
-| after | 1.61 s | 15.06 G |
-| lzr.c, gcc -O2 | 2.09 s | |
-| lzr.c with the compare written by hand (AVX2) | 1.44 s | |
+lzr 12 MB, one thread:
 
-lzr executes 17% more instructions and is 25% faster: a match of five elements now costs the set-up of a pass
+| host | before | after | |
+|---|---:|---:|---|
+| Ryzen 9 5900X (WSL2), medians of 7, three runs | 1.19 s | 1.03 s | 13% faster |
+| cloud Xeon 2.1 GHz | 2.16 s | 1.65 s | 12.82 G -> 15.06 G instructions; gcc -O2 lzr.c 2.09 s |
+
+lzr executes 17% more instructions and is faster: a match of five elements now costs the set-up of a pass
 instead of two scalar turns, and loses the mispredicted exit of a short counted run. Instruction counts are the
-wrong proxy here; the real hosts decide (`tools/native-vexit/bench.sh` prints both on a host).
+wrong proxy here. `tools/native-vexit/bench.sh` prints both tables on a host.
 
-`tools/perfbench/micro/early_exit.ail`, ns a call by elements before the stop, before / after:
+`tools/perfbench/micro/early_exit.ail` on the Ryzen, ns a call by elements before the stop, before / after:
 
 | run | find `u8` | match `u8` | find `int` | match `int` | find `i32` | find `char` |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 3.4 / 3.5 | 5.5 / 5.2 | 6.0 / 5.6 | 6.0 / 7.1 | 7.2 / 7.3 | 5.0 / 5.5 |
-| 4 | 15.3 / 12.1 | 16.8 / 15.6 | 18.6 / 16.9 | 17.4 / 16.7 | 18.8 / 18.3 | 17.7 / 16.3 |
-| 16 | 17.5 / 6.1 | 18.9 / 9.5 | 21.3 / 18.0 | 21.8 / 18.0 | 22.8 / 15.7 | 19.4 / 15.2 |
-| 64 | 30.4 / 6.7 | 30.0 / 10.0 | 36.1 / 17.0 | 35.3 / 21.8 | 38.2 / 16.5 | 35.1 / 19.0 |
-| 4096 | 2243 / 98 | 1507 / 112 | 2111 / 746 | 1679 / 1051 | 2125 / 449 | 2126 / 963 |
+| 1 | 1.7 / 1.7 | 2.1 / 2.4 | 1.7 / 1.8 | 2.1 / 2.2 | 1.5 / 1.7 | 1.5 / 1.7 |
+| 2 | 3.4 / 3.2 | 3.8 / 4.2 | 3.5 / 3.5 | 3.9 / 4.1 | 3.5 / 3.5 | 3.3 / 3.5 |
+| 4 | 6.1 / 5.9 | 6.4 / 7.0 | 6.1 / 6.5 | 6.8 / 7.3 | 6.1 / 6.4 | 6.0 / 6.2 |
+| 8 | 6.8 / 5.2 | 7.4 / 5.8 | 6.9 / 7.0 | 7.6 / 8.0 | 7.1 / 5.3 | 6.9 / 6.6 |
+| 16 | 8.0 / 4.8 | 8.1 / 5.4 | 8.2 / 7.6 | 8.3 / 8.5 | 8.5 / 5.5 | 8.2 / 6.9 |
+| 64 | 18.2 / 5.2 | 17.0 / 5.8 | 18.5 / 11.9 | 16.6 / 12.6 | 18.6 / 7.1 | 18.7 / 11.3 |
+| 256 | 57.9 / 7.4 | 53.5 / 8.2 | 58.0 / 34.1 | 49.7 / 32.5 | 58.0 / 19.7 | 58.4 / 33.1 |
+| 4096 | 1348 / 76 | 1235 / 79 | 1355 / 723 | 1138 / 614 | 1345 / 360 | 1368 / 705 |
 
-Of the other 35 perfbench programs, 34 build to the same binary and one (regex_scan) differs by 802 instructions
-in 2.4 G. Outputs are the same everywhere.
+A stop at the first element costs 0 to 1 more instruction a call for a find and 3 for a match (callgrind);
+the rows up to 4 are within 0.6 ns. Whole lists of 1 to 33 bytes (equal, differing at the first byte, value
+absent) show no slower row in the cloud. Of the other 35 perfbench programs, 34 build to the same binary and
+one (regex_scan) differs by 802 instructions in 2.4 G. Outputs are the same everywhere. The compiler built with
+the pass is 0.18% larger and no slower.
 
 ## Rejected alternatives
 
@@ -71,12 +77,18 @@ in 2.4 G. Outputs are the same everywhere.
   The C model showed no measurable cost for re-entering (1.49 s against 1.44 s, inside the noise of the host).
 - **Vector passes first, no scalar turns**: 4 ns slower on runs of one or two elements (C model), which is the
   common case for a search that usually stops at once.
+- **More scalar turns before a compare of two 8-byte ranges** (a pass holds only four such elements): five
+  turns take lzr from 1.60 s to 1.82 s and eight to 2.04 s, the time without the passes (lzr's match loop is
+  this shape, with runs of 3 to 10). Three stay, at a cost of 0.2 to 0.5 ns at runs of 4 to 16 on a Ryzen 5900X.
 - **Advance by the count each pass**: the next pass's loads then wait for this pass's compare (16 cycles a
   pass; long runs were 2.5 to 4.5x slower than scalar on 8-byte elements). The count is used only on the way out.
 - **Aligned passes that may read past the end of the list inside the page** (as C libraries do): reads outside
   the object. Rejected outright; a pass never starts unless all `W` elements are in the list.
 - **A runtime call (`rt.find_byte`, `rt.match_len`)**: a call costs more than the three-turn runs that dominate
   lzr, and each shape would need its own function.
+- **Copies of a turn that leave through the loop's header** when a block after the loop reads a loop value
+  directly: the header tests the stopping element again, 6 to 11 instructions on a search that stops at once
+  (0.6 to 2 ns on the Ryzen). Such values are made parameters of the exit instead (`vx_close`).
 - **Float elements**: `==` on floats is not a compare of bits (`-0.0`, NaN). Left scalar.
 
 ## Known gaps
