@@ -135,7 +135,9 @@ PB_HNEXT := 368
 PB_HPREV := 376
 PB_OWNER := 384
 PB_SIG := 392
-PB_STACK := 400
+## The mutexes the parked task holds (`P_HELD` of its worker, taken along).
+PB_HELD := 400
+PB_STACK := 408
 ## States: in the time list (a sleep), waiting on descriptors (in the time list too when it
 ## has a time), in the ready list, on the word list, and going on.
 PS_SLEEP := 1
@@ -256,7 +258,7 @@ fn park_sleep(ms int) bool
 fn park_futex(a int, v int)
     if atomic_load(a).bit_and(4294967295) != v
         return
-    w := park_here()
+    w := park_here_as(true)
     if w == 0
         park_keep(a, v, -1, true)
         return
@@ -553,6 +555,12 @@ fn park_poll_now(pf int, n int, ts int) int
 ## runs from the base and holds no `lock` (the held list is the thread's, and another
 ## task run here meanwhile would look like the owner).
 fn park_here() int
+    park_here_as(false)
+
+## `park_here`; with `waiting` the running task waits for another one (`park_futex`). Then a
+## mutex it holds doesn't keep it when tasks are parked on this worker, or queued with no
+## thread to take them: one of them may be the one it waits for.
+fn park_here_as(waiting bool) int
     k := worker_index()
     pb := park_block()
     if k < 0 or pb <= PARK_OFF
@@ -560,7 +568,10 @@ fn park_here() int
     p := load64(global(TASKS))
     w := pb + PW_SZ * k
     rec := load64(p + P_CUR + SLOT_SZ * k)
-    if rec == 0 or load64(w + PW_REC) != rec or load64(p + P_HELD + SLOT_SZ * (k + 1)) != 0
+    if rec == 0 or load64(w + PW_REC) != rec
+        return 0
+    if load64(p + P_HELD + SLOT_SZ * (k + 1)) != 0
+        and not (waiting and (park_has_parked(w) or park_starved(p)))
         return 0
     if load64(w + PW_HOLD) != 0
         return 0
@@ -622,6 +633,9 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) int
             store_wb_put(w + PW_RING, alloc(8 * (PARK_RING_N + 3), KIND_BYTES))
         store64(buf + PB_TAG, park_tag_new(park_wtags(w), buf))
     if ctx_save(buf + PB_CTX) != 0
+        held := p + P_HELD + SLOT_SZ * (k + 1)
+        task_wb(held)
+        store64(held, load64(buf + PB_HELD))
         mut got := 1
         if pf != 0
             park_disarm(w, buf)
@@ -641,6 +655,11 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) int
     store64(buf + PB_LOW, low)
     store64(buf + PB_LEN, size)
     copy_bytes(buf + PB_STACK, low, size)
+    # The mutexes go with the task: the worker's list is the running task's.
+    held := p + P_HELD + SLOT_SZ * (k + 1)
+    store_wb_put(buf + PB_HELD, load64(held))
+    task_wb(held)
+    store64(held, 0)
     if pf != 0
         store64(buf + PB_STATE, PS_IO)
         store64(w + PW_IO, load64(w + PW_IO) + 1)

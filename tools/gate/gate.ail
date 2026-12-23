@@ -148,7 +148,7 @@ fn Gate.examples(mut self, tmp str)
         at := "examples/{name}"
         if not fs.exists("{at}/expected.out")
             continue
-        if why := run_case(at, "{at}/expected.")
+        if why := run_case(at, "{at}/expected.", -1)
             self.red(at, why)
         else
             self.built += 1
@@ -367,9 +367,10 @@ fn ail_run_for(secs int, args List[str]) proc.Output ! proc.ProcError
     ))
 
 ## A case goes through `./ail`, each under an alarm (`alarm_for`) so one hang is one red case, not a stuck gate (item 309).
-fn case_run(args List[str]) proc.Output ! proc.ProcError
+fn case_run(args List[str], threads int) proc.Output ! proc.ProcError
     secs := alarm_for(path.stem(args.last() else ""))
-    script := "perl -e 'alarm {secs}; exec @ARGV' \"$PWD/ail\" \"$@\""
+    env := if threads > 0 then "AIL_THREADS={threads} " else ""
+    script := "{env}perl -e 'alarm {secs}; exec @ARGV' \"$PWD/ail\" \"$@\""
     proc.run("sh", cat(["-c", script, "sh"], args))
 
 ## tests/cases/native_only.txt: the stems of cases that use features only the native CLI has.
@@ -380,21 +381,23 @@ fn native_only() List[str]
 ## The interpreter always ran tasks in the fixed order (conc.sched.3); the
 ## native default is free, so the conc cases ask for it. (Not every case:
 ## `--schedule=fixed` hangs fuzz_net_status_digits natively.)
-fn sched(at str) List[str]
-    if at.contains("/conc_")
+fn sched(at str, threads int) List[str]
+    if at.contains("/conc_") and threads < 0
         return ["--schedule=fixed"]
     []
 
-fn run_case(at str, exp str) str?
+## `threads` below 0: as the case is written, with the fixed order for conc ones. Else the free
+## schedule, on `threads` threads (0: the default number).
+fn run_case(at str, exp str, threads int) str?
     out_file := "{exp}out"
     want_out := if fs.exists(out_file) then slurp(out_file) else ""
     if fs.exists("{exp}stderr")
         # trace.run.1: `ail run` with the options in NAME.args, one line.
         flags := slurp("{exp}args").words()
-        r := case_run(cat(
-            cat(cat(["run"], sched(at)), flags),
-            [at],
-        )) else return "could not start ail"
+        r := case_run(
+            cat(cat(cat(["run"], sched(at, threads)), flags), [at]),
+            threads,
+        ) else return "could not start ail"
         want := slurp("{exp}stderr").replace("$FILE", at)
         if r.status == 2 or r.err != want
             return "standard error differs\n--- expected\n{want}--- actual (exit {r.status})\n{r.err}"
@@ -402,7 +405,7 @@ fn run_case(at str, exp str) str?
             return "output differs\n--- expected\n{want_out}--- actual\n{r.out}"
         return none
     if fs.exists("{exp}test")
-        r := case_run(["test", "--json", at]) else return "could not start ail"
+        r := case_run(["test", "--json", at], threads) else return "could not start ail"
         want := slurp("{exp}test")
         want_exit := if want.contains("\"status\":\"fail\"") then 1 else 0
         if r.status != want_exit or r.out != want
@@ -410,10 +413,10 @@ fn run_case(at str, exp str) str?
         return none
     if fs.exists("{exp}err")
         flags := slurp("{exp}args").words()
-        r := case_run(cat(
-            cat(cat(["run"], sched(at)), flags),
-            [at],
-        )) else return "could not start ail"
+        r := case_run(
+            cat(cat(cat(["run"], sched(at, threads)), flags), [at]),
+            threads,
+        ) else return "could not start ail"
         want := slurp("{exp}err").replace("$FILE", at)
         if r.status != 1 or r.err != want
             return "expected exit 1 and this report\n--- expected\n{want}--- actual (exit {r.status})\n{r.err}"
@@ -421,7 +424,10 @@ fn run_case(at str, exp str) str?
             return "output differs\n--- expected\n{want_out}--- actual\n{r.out}"
         return none
     if fs.exists("{exp}trap")
-        r := case_run(cat(cat(["run"], sched(at)), [at])) else return "could not start ail"
+        r := case_run(
+            cat(cat(["run"], sched(at, threads)), [at]),
+            threads,
+        ) else return "could not start ail"
         mut rule := slurp("{exp}trap").trim()
         if r.status != 1 or not r.err.contains("trap[{rule}]")
             return "expected trap[{rule}] (exit 1), got {r.status}\n{r.err}"
@@ -429,14 +435,17 @@ fn run_case(at str, exp str) str?
             return "output differs\n--- expected\n{want_out}--- actual\n{r.out}"
         return none
     if fs.exists(out_file)
-        r := case_run(cat(cat(["run"], sched(at)), [at])) else return "could not start ail"
+        r := case_run(
+            cat(cat(["run"], sched(at, threads)), [at]),
+            threads,
+        ) else return "could not start ail"
         if r.status != 0
             return "exit {r.status}\n{r.err}"
         if r.out != want_out
             return "output differs\n--- expected\n{want_out}--- actual\n{r.out}"
         return none
     if fs.exists("{exp}rules")
-        r := case_run(["check", "--json", at]) else return "could not start ail"
+        r := case_run(["check", "--json", at], threads) else return "could not start ail"
         want_exit := if r.err.contains("\"severity\":\"error\"") then 2 else 0
         if r.status != want_exit
             return "expected exit {want_exit}, got {r.status}\n{r.err}"
@@ -471,10 +480,30 @@ fn Gate.case_dir(mut self, dir str)
             continue
         if not self.mine()
             continue
-        if why := run_case(at, "{dir}/{name.replace(".ail", "")}.")
+        if why := run_case(at, "{dir}/{name.replace(".ail", "")}.", -1)
             self.red(at, why)
         else
             self.built += 1
+
+## The conc cases again on the free schedule, on one thread and on the default number: what a
+## program does by itself (conc.sched.2), where lost wake-ups and stranded tasks show.
+## tests/cases/fixed_order.txt names those whose output is the fixed order.
+fn Gate.conc_free(mut self)
+    skip := stem_list("tests/cases/fixed_order.txt")
+    for name in self.listing("tests/cases")
+        if not name.starts_with("conc_") or not name.ends_with(".ail")
+            continue
+        stem := name.replace(".ail", "")
+        if skip.contains(stem) or not self.mine()
+            continue
+        for threads in [1, 0]
+            if why := run_case("tests/cases/{name}", "tests/cases/{stem}.", threads)
+                self.red(
+                    "tests/cases/{name} free schedule, AIL_THREADS={threads} (0: default)",
+                    why,
+                )
+            else
+                self.built += 1
 
 ## The packages that use compiler/guide as a dependency (ADR 1472). Each builds the whole checker, 6 GB of memory for
 ## about a minute, so they are a suite of their own (`guide`, one after another) and not items of `cases`, whose shards
@@ -493,7 +522,7 @@ fn Gate.packages(mut self, guide bool)
             continue
         if not self.mine()
             continue
-        if why := run_case(at, "{at}/expected.")
+        if why := run_case(at, "{at}/expected.", -1)
             self.red(at, why)
         else
             self.built += 1
@@ -5706,6 +5735,7 @@ fn main() !
     all := [
         "examples",
         "cases",
+        "conc_free",
         "guide",
         "explain",
         "fix",
@@ -5766,6 +5796,7 @@ fn main() !
             "corpus_sets" => g.corpus_sets(tmp)
             "native_matrix" => g.native_matrix(tmp)
             "cases" => g.cases()
+            "conc_free" => g.conc_free()
             "guide" => g.packages(true)
             "explain" => g.explain_coverage()
             "fix" => g.fix(tmp)
