@@ -20,6 +20,10 @@ extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurface
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceGetID(surface int) i32
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceCreateMachPort(surface int) i32
 extern c "/usr/lib/libSystem.B.dylib" fn getpid() i32
+extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
+
+## The address of the first byte of `b`, to copy from in one call.
+extern c "ail:rt" fn gpu_vec_addr(b bytes) int
 extern c "/usr/lib/libSystem.B.dylib" fn task_self_trap() i32
 extern c "/usr/lib/libSystem.B.dylib" fn task_get_special_port(task int, which int, port int) i32
 extern c "/usr/lib/libSystem.B.dylib" fn bootstrap_look_up(bootstrap int, name *u8, port int) i32
@@ -583,10 +587,7 @@ fn Metal.hold_sparks(mut self, records List[u8]) ! MetalError
         if self.flakes == 0
             self.flake_bytes = 0
             return MetalError(why: "std.gfx3d.8: cannot make the particle buffer")
-    unsafe
-        dst := ptr_of(msg0(self.flakes, "contents"))
-        for i in 0..records.len()
-            dst.offset(i).write(records[i])
+    copy_bytes(msg0(self.flakes, "contents"), records)
 
 ## The pipeline that writes only depth, of one sample, for the shadow map.
 fn depth_pipeline(device int, library int, cut bool, bends bool = false) int ! MetalError
@@ -840,41 +841,45 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
         self.w = 0
         return MetalError(why: "std.gfx3d.8: cannot make a {w}x{h} frame")
 
+## Copies `data` to the address `at` in one call (a loop of pointer writes made
+## a frame that handed over a mesh or a picture take three to five frames' time).
+fn copy_bytes(at int, data List[u8])
+    if data.len() == 0
+        return
+    held := bytes.from_list(data)
+    unsafe
+        _ := memcpy(at, gpu_vec_addr(held), held.len())
+
 ## Writes `values` to `dst` as 32-bit floats. The block must hold four bytes for each.
 fn put_floats(dst *u8, values List[float])
     mut packed := List[u8]()
     for v in values
         packed.push_f32_le(v)
+    copy_bytes(address(dst), packed)
+
+## A GPU buffer holding `data`, which is not empty.
+fn byte_buffer(device int, data List[u8]) int
+    held := bytes.from_list(data)
     unsafe
-        for i in 0..packed.len()
-            dst.offset(i).write(packed[i])
+        # MTLResourceStorageModeShared is 0.
+        msg3(device, "newBufferWithBytes:length:options:", gpu_vec_addr(held), held.len(), 0)
 
 ## A GPU buffer holding `values` as 32-bit floats.
 fn float_buffer(device int, values List[float]) int
-    n := values.len().max(1) * 4
-    unsafe
-        block := mem.alloc(n, 0.to_u8())
-        put_floats(block, values)
-        # MTLResourceStorageModeShared is 0.
-        buf := msg3(device, "newBufferWithBytes:length:options:", address(block), n, 0)
-        mem.free(block)
-        buf
+    mut packed := List[u8]()
+    for v in values
+        packed.push_f32_le(v)
+    if packed.len() == 0
+        packed.push_u32_le(0)
+    byte_buffer(device, packed)
 
 fn index_buffer(device int, values List[int]) int
-    n := values.len().max(1)
-    unsafe
-        block := mem.alloc(n, 0.to_u32())
-        for i in 0..values.len()
-            block.offset(i).write(values[i].to_u32())
-        buf := msg3(
-            device,
-            "newBufferWithBytes:length:options:",
-            address(mem.cast(block, 0.to_u8())),
-            n * 4,
-            0,
-        )
-        mem.free(block)
-        buf
+    mut packed := List[u8]()
+    for v in values
+        packed.push_u32_le(v)
+    if packed.len() == 0
+        packed.push_u32_le(0)
+    byte_buffer(device, packed)
 
 ## `mesh` in buffers the GPU reads.
 fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
@@ -947,9 +952,6 @@ fn upload(device int, tex gfx3d.Texture) int
         return 0
     for i, level in tex.levels.enumerate()
         unsafe
-            block := mem.alloc(level.pixels.len(), 0.to_u8())
-            for k in 0..level.pixels.len()
-                block.offset(k).write(level.pixels[k])
             region := mem.alloc(6, 0)
             region.offset(3).write(level.width)
             region.offset(4).write(level.height)
@@ -959,11 +961,10 @@ fn upload(device int, tex gfx3d.Texture) int
                 "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
                 address(mem.cast(region, 0.to_u8())),
                 i,
-                address(block),
+                gpu_vec_addr(level.pixels),
                 level.width * 4,
             )
             mem.free(region)
-            mem.free(block)
     made
 
 ## The other three layers of a ground at slots 5 to 7 (the white one without),
@@ -1129,10 +1130,7 @@ fn Metal.hold_records(mut self, records List[u8]) ! MetalError
             return MetalError(why: "std.gfx3d.8: cannot make the instance buffer")
     if records.len() == 0
         return
-    unsafe
-        dst := ptr_of(msg0(self.instances, "contents"))
-        for i in 0..records.len()
-            dst.offset(i).write(records[i])
+    copy_bytes(msg0(self.instances, "contents"), records)
 
 ## Builds the pipelines of the shader with `code` (std.gfx3d.41): the mesh
 ## shaders with the shader's function in them.
@@ -1265,10 +1263,7 @@ fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
         if self.bones == 0
             self.bone_bytes = 0
             return MetalError(why: "std.gfx3d.26: cannot make the joint buffer")
-    unsafe
-        dst := ptr_of(msg0(self.bones, "contents"))
-        for i in 0..joints.len()
-            dst.offset(i).write(joints[i])
+    copy_bytes(msg0(self.bones, "contents"), joints)
 
 ## Encodes the pass that draws the shadow map of `scene` into `command`.
 fn Metal.encode_map(
