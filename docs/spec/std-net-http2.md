@@ -41,7 +41,13 @@ connection's task (`err.trap.1`), which `run` passes on as `Trapped`. *(ADR 1285
 
 **std.net.http2.3** — A request whose fields break RFC 9113 8.2-8.3 is
 refused with RST_STREAM `PROTOCOL_ERROR` and never reaches the handler: a
-field name with an upper-case letter or empty, a pseudo-header field other
+field name with an upper-case letter or that is not an HTTP token, a value
+with NUL, CR or LF or with a space or tab at either end, a `:method`,
+`:scheme` or `:protocol` that is not a token, a `:path` that does not start
+with `/` (or `*` for OPTIONS) or holds a space or control character, an
+`:authority` or `host` with a space, control character, `@`, `/`, `?` or `#`,
+two `host` fields or one that differs from `:authority` (case apart), a
+pseudo-header field other
 than `:method`, `:scheme`, `:path` and `:authority`, a repeated one, one after
 a regular field, a missing `:method`, `:scheme` or `:path` (so CONNECT is
 refused), a connection-specific field (`connection`, `keep-alive`,
