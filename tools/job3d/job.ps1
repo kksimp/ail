@@ -15,8 +15,13 @@ $got = & .\ail.ps1 run tests\cases\std_gfx3d_scene.ail 2>&1 | Out-String
 $want = Get-Content tests\cases\std_gfx3d_scene.out -Raw
 if (($got -replace "`r", '').Trim() -ne ($want -replace "`r", '').Trim()) { Bad "the scene case"; Write-Output $got }
 Write-Output '== Vulkan'
-& .\ail.ps1 run tools\job3d\gpu.ail
-if ($LASTEXITCODE -ne 0) { Bad 'gpu.ail' }
+# A line that ends in `false` is a check that failed, whatever the program returns.
+$said = & .\ail.ps1 run tools\job3d\gpu.ail 2>&1
+$code = $LASTEXITCODE
+$said
+if ($code -ne 0) { Bad 'gpu.ail' }
+$wrong = @($said | Where-Object { "$_" -match 'false\s*$' }).Count
+if ($wrong -ne 0) { Bad "gpu.ail has $wrong lines that end in false" }
 Write-Output '== app host'
 & .\tools\app-host\windows\run.ps1
 if ($LASTEXITCODE -ne 0) { Bad 'the app host build' }
