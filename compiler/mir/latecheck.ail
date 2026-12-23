@@ -27,8 +27,19 @@ pub fn late_checks(f Func) Func
     mut g := f
     if not opt_off("latecopy")
         lc_forward_copies(mut g)
+    before := branches(g)
     late_ranges(mut g)
+    # A range test that went leaves its loop a chain of blocks; joined, later passes see one body.
+    if branches(g) != before
+        merge_blocks_in(mut g)
     g
+
+fn branches(f Func) int
+    mut n := 0
+    for b in f.blocks
+        if b.term.kind == "branch"
+            n += 1
+    n
 
 ## Each `copy` of a `data` or `len` value is replaced by that value.
 fn lc_forward_copies(mut g Func)

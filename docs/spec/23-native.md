@@ -308,6 +308,8 @@ fn main()
 **native.bce.6** — A `push` in a counted loop may skip the test that the
 list is full where, before the loop, the list's spare room is at least the
 number of pushes the loop can make; otherwise the loop with the test runs.
+A loop whose only other ways out are traps, such as a failed `to_i32()`, is a counted loop here: the length it
+keeps in a register goes back to the list before the trap.
 A push counts only where nothing else in the loop can push to the list: no
 call gets the list, a list that holds it, or a struct that keeps its header
 in place (mem.layout.7), and no store writes into such a struct.
@@ -880,7 +882,8 @@ comes from constants, `len()` (below 2^48), masks
 (`bit_and` with a value never negative), shifts, `%`, bytes, the
 comparisons of the branches that lead to the operation, and the index checks
 that passed before it (`0 <= i < len`); a loop's value joins
-what every path brings into the loop. A checked operation that can overflow
+what every path brings into the loop. A `to_i32()` range test (type.num.15) goes the same way where the
+tests in front of a versioned loop bound its operand, as in `xs.push((i % n).to_i32())`. A checked operation that can overflow
 keeps its check, and its result counts as within `int` after it. Where the
 intervals don't rule the trap out, the check stays and traps with the same
 message (native.build.1). *(ADR 1063)*
