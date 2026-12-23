@@ -21,8 +21,8 @@ leave its function (a debug build of the compiler; the patch and tables are in t
 
 | program | allocations | cannot leave their function | of which: list copies only taken apart |
 |---|---:|---:|---:|
-| the compiler building itself | 1.25 G | 40% | 15.8% |
-| the compiler checking itself | 297 M | 3.5% | 1.0% |
+| the compiler building itself | 1.25 G | 38% | 12.4% |
+| the compiler checking itself | 297 M | 2.3% | 0.2% |
 | Garlic loading a saved article | 1.59 M | 42% | 17.1% |
 | 18 perfbench programs | | struct and enum objects: about 0 | 0 |
 
@@ -63,12 +63,17 @@ for an old length) is gone where the pass applies, because there is no list obje
 | Garlic page load, instructions (callgrind, one thread, goal 32 MB, growth 100) | 4,301.9 M | 4,229.4 M | -1.7% |
 | of which `gc_mark_loop` | 374.6 M | 349.7 M | -6.7% |
 | of which `alloc_raw` + `list_alloc` + `gc_sweep_range` | 330.6 M | 303.5 M | -8.2% |
-| compiler builds itself, one thread, wall (median of 3) | BUILD_OFF | BUILD_ON | BUILD_PCT |
-| compiler builds itself, default threads, wall (median of 3) | MT_OFF | MT_ON | MT_PCT |
-| compiler builds itself, peak resident memory | RSS_OFF | RSS_ON | |
-| compiler checks itself, one thread, wall (median of 6) | 14.69 s | 14.67 s | 0 |
+| compiler compiles Garlic, instructions (callgrind, same settings) | 192.00 G | 184.19 G | -4.1% |
+| of which `gc_mark_loop` | 58.38 G | 55.87 G | -4.3% |
+| of which `alloc_raw` + `list_alloc` + `gc_sweep_range` | 28.20 G | 24.98 G | -11.4% |
+| compiler builds itself, one thread, wall (4 runs each) | 101 to 129 s | 100 to 114 s | inside the noise |
+| compiler builds itself, peak resident memory (4 runs each) | 1,798 to 1,912 MB | 1,835 to 1,869 MB | none |
+| compiler checks itself, one thread, wall (median of 6) | 14.69 s | 14.67 s | none |
 
-The compiler built with the pass and the one built without it write byte-identical executables.
+The compiler built with the pass and the one built without it write byte-identical executables. Cloud wall
+time varies by 13% between runs of one binary, so the instruction counts are the result here; the real
+hosts' wall times are owed (`beat-c-plan/jobs/listhead-ab.sh` in the project library). Peak memory does not
+move: the objects removed are dead at once, and the peak is set by what is live.
 
 ## Consequences
 
@@ -76,9 +81,10 @@ The compiler built with the pass and the one built without it write byte-identic
 - The census shows what is left, largest first, for later decisions (none taken here):
   results of the program's own functions that the caller only takes apart or reads (23% of the compiler
   build's allocations, 16% of its check's, 21% of Garlic's), of which lists unpacked into an in-place field
-  are 4%, 11% and 12%; and local work lists of no fixed size (about 10% of the compiler build's). The first
-  needs the callee to build the list in the field or a list result in the caller's frame; the second is
-  ADR 1579's freeing extended to lists.
+  are 4%, 11% and 12%; local work lists of no fixed size and lists lent to calls (18% of the compiler
+  build's, 13% of Garlic's); and list copies that are only read (5% of the compiler build's). The first
+  needs the callee to build the list in the field, or a list result in the caller's frame; the second is
+  ADR 1579's freeing extended to lists; the third is leaving the copy out when the source can't change.
 
 ## Rejected alternatives
 
