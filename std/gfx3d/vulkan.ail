@@ -271,6 +271,14 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdCopyBufferToImage(
     regions int,
 )
 
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdCopyBuffer(
+    cb int,
+    src int,
+    dst int,
+    count int,
+    regions int,
+)
+
 ## Why the GPU could not draw.
 pub error struct VulkanError "{self.why}"
     pub why str
@@ -1010,7 +1018,7 @@ fn Vulkan.hold_sparks(mut self, scene gfx3d.Scene) ! VulkanError
         # VERTEX_BUFFER is 0x80.
         flakes.records = block(self.device, self.physical, flakes.size, 0x80)?
     if held := flakes.records
-        copy_bytes(held.map, records)
+        put_bytes(held.map, records)
     self.flakes = flakes
 
 ## The mesh pipeline without depth or vertex input, blending premultiplied color.
@@ -1443,13 +1451,39 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     self.target = t
     t
 
-fn Vulkan.float_block(self, values List[float]) Block ! VulkanError
-    # VERTEX_BUFFER is 0x80.
-    made := block(self.device, self.physical, values.len().max(1) * 4, 0x80)?
+## Writes `values` at `at` as 32-bit floats.
+fn put_floats(at int, values List[float])
     mut data := List[u8]()
-    for v in values
-        data.push_f32_le(v)
-    copy_bytes(made.map, data)
+    data.push_f32s_le([v.to_f32() for v in values])
+    put_bytes(at, data)
+
+## Copies `data` to `at` eight bytes at a time.
+fn put_bytes(at int, data List[u8])
+    whole := data.len() / 8
+    unsafe
+        dst := ptr_at(at)
+        wide := mem.cast(dst, 0.to_u64())
+        for k in 0..whole
+            wide.offset(k).write(data.u64_le(k * 8))
+        for k in whole * 8..data.len()
+            dst.offset(k).write(data[k])
+
+## The staging buffer with room for `bytes`. One is kept and grown: a new one for
+## every picture or mesh costs more than the copy.
+fn Vulkan.staged(mut self, bytes int) Block ! VulkanError
+    if bytes <= self.staging_bytes
+        if held := self.staging
+            return held
+    if old := self.staging
+        unsafe
+            vkDestroyBuffer(self.device, old.buffer, 0)
+            vkFreeMemory(self.device, old.memory, 0)
+    self.staging = none
+    self.staging_bytes = 0
+    # TRANSFER_SRC is 1.
+    made := block(self.device, self.physical, bytes, 1)?
+    self.staging = made
+    self.staging_bytes = bytes
     made
 
 ## Writes the pictures of `tex` and all their sizes into the image `handle`,
@@ -1464,18 +1498,7 @@ fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int) ! VulkanError
     for levels in pictures
         for level in levels
             total += level.pixels.len()
-    # One buffer is kept and grown: a new one for every picture costs more than
-    # the copy. TRANSFER_SRC is 1.
-    if total > self.staging_bytes
-        if old := self.staging
-            unsafe
-                vkDestroyBuffer(self.device, old.buffer, 0)
-                vkFreeMemory(self.device, old.memory, 0)
-        self.staging_bytes = 0
-        self.staging = block(self.device, self.physical, total, 1)?
-        self.staging_bytes = total
-    staging := self.staging else
-        return VulkanError(why: "std.gfx3d.10: there is no buffer for a picture")
+    staging := self.staged(total)?
     region := rec(56)
     u32_at(region, 16, 1)
     u32_at(region, 28, 1)
@@ -1643,26 +1666,60 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
         vkDestroyImage(self.device, old[0], 0)
         vkFreeMemory(self.device, old[1], 0)
 
-## `mesh` in buffers the GPU reads.
-fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
+## `mesh` in buffers in the GPU's own memory. A graphics card reads the vertices
+## of every frame from there; from the computer's memory they would cross the bus
+## each time.
+fn Vulkan.buffers_of(mut self, mesh gfx3d.Mesh) Loaded ! VulkanError
     # Indices past the vertices would read outside the buffer on the GPU.
     limit := mesh.vertex_count()
     inside := (mesh.indices.min() else 0) >= 0 and (mesh.indices.max() else 0) < limit
     ok := mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
-    positions := self.float_block(mesh.positions)?
-    normals := self.float_block(mesh.normals)?
     mapped := mesh.uvs.len() == limit * 2
-    uvs := self.float_block(if mapped then mesh.uvs else [0.0 for _ in 0..limit * 2])?
-    # INDEX_BUFFER is 0x40.
-    indices := block(self.device, self.physical, mesh.indices.len().max(1) * 4, 0x40)?
-    for i in 0..mesh.indices.len()
-        u32_at(indices.map, i * 4, mesh.indices[i])
     low, high := mesh.bounds()
     joints := mesh.joint_count()
-    mut skin := 0
     tinted := mesh.colors.len() == mesh.positions.len()
-    colors := self.float_block(if tinted then mesh.colors else [1.0 for _ in 0..limit * 3])?
-    mut memories := [positions.memory, normals.memory, uvs.memory, indices.memory, colors.memory]
+    # Positions, normals, uvs, colors, indices, then joints with weights.
+    sizes := [
+        mesh.positions.len().max(1) * 4,
+        mesh.normals.len().max(1) * 4,
+        (limit * 2).max(1) * 4,
+        (limit * 3).max(1) * 4,
+        mesh.indices.len().max(1) * 4,
+        if joints > 0 then limit * 32 else 0,
+    ]
+    mut starts := List[int]()
+    mut total := 0
+    for size in sizes
+        starts.push(total)
+        total += (size + 255) / 256 * 256
+    staging := self.staged(total)?
+    put_floats(staging.map + starts[0], mesh.positions)
+    put_floats(staging.map + starts[1], mesh.normals)
+    if mapped
+        put_floats(staging.map + starts[2], mesh.uvs)
+    if tinted
+        put_floats(staging.map + starts[3], mesh.colors)
+    # Two words at a time.
+    unsafe
+        if not mapped
+            uvs := mem.cast(ptr_at(staging.map + starts[2]), 0.to_u64())
+            for i in 0..limit
+                uvs.offset(i).write(0)
+        if not tinted
+            colors := mem.cast(ptr_at(staging.map + starts[3]), 0.to_u64())
+            # The bits of 1.0, twice.
+            for i in 0..(limit * 3 + 1) / 2
+                colors.offset(i).write(0x3F8000003F800000)
+        # A mesh with an index out of range is not drawn.
+        if inside
+            indices := mem.cast(ptr_at(staging.map + starts[4]), 0.to_u64())
+            n := mesh.indices.len()
+            for i in 0..n / 2
+                indices
+                    .offset(i)
+                    .write((mesh.indices[i * 2] | (mesh.indices[i * 2 + 1] << 32)).to_u64())
+            if n % 2 == 1
+                indices.offset(n / 2).write(mesh.indices[n - 1].to_u64())
     if joints > 0
         mut both := List[float]()
         for i in 0..limit
@@ -1670,22 +1727,85 @@ fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
                 both.push(mesh.joints[i * 4 + k].max(0).min(65535).to_float())
             for k in 0..4
                 both.push(mesh.weights[i * 4 + k])
-        held := self.float_block(both)?
-        skin = held.buffer
-        memories.push(held.memory)
+        put_floats(staging.map + starts[5], both)
+    # Usage: TRANSFER_DST 2, with VERTEX_BUFFER 0x80 or INDEX_BUFFER 0x40.
+    buffers, memory := self.own_buffers(sizes, starts, [0x82, 0x82, 0x82, 0x82, 0x42, 0x82])?
+    self.begin()?
+    region := rec(24)
+    for k, buffer in buffers.enumerate()
+        if buffer != 0
+            i64_at(region, 0, starts[k])
+            i64_at(region, 16, sizes[k])
+            unsafe
+                vkCmdCopyBuffer(self.command, staging.buffer, buffer, 1, region)
+    release(region)
+    # The copy's writes (0x1000) are there for indices (2) and vertices (4).
+    barrier := info(46, 24)
+    u32_at(barrier, 16, 0x1000)
+    u32_at(barrier, 20, 0x6)
+    unsafe
+        # Stages: transfer 0x1000, vertex input 4.
+        vkCmdPipelineBarrier(self.command, 0x1000, 0x4, 0, 1, barrier, 0, 0, 0, 0)
+        check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
+    self.submit()?
+    release(barrier)
     Loaded(
         low: low,
         high: high,
-        positions: positions.buffer,
-        normals: normals.buffer,
-        uvs: uvs.buffer,
-        indices: indices.buffer,
+        positions: buffers[0],
+        normals: buffers[1],
+        uvs: buffers[2],
+        colors: buffers[3],
+        indices: buffers[4],
         count: if ok then mesh.indices.len() else 0,
-        memories: memories,
+        memories: [memory],
         joints: joints,
-        skin: skin,
-        colors: colors.buffer,
+        skin: buffers[5],
     )
+
+## A buffer of each size but 0, all in one piece of the GPU's own memory, at
+## `starts`: a device allows only a few thousand pieces.
+fn Vulkan.own_buffers(
+    self,
+    sizes List[int],
+    starts List[int],
+    usages List[int],
+)(List[int], int) ! VulkanError
+    mut buffers := List[int]()
+    # What `allocate` reads: the size, then the memory types that will do.
+    needs := rec(24)
+    mut kinds := 0xFFFFFFFF
+    mut total := 0
+    for k, size in sizes.enumerate()
+        if size == 0
+            buffers.push(0)
+            continue
+        a := info(12, 56)
+        i64_at(a, 24, size)
+        u32_at(a, 32, usages[k])
+        cell := rec(8)
+        unsafe
+            check(vkCreateBuffer(self.device, a, 0, cell), "vkCreateBuffer")?
+        release(a)
+        buffer := take(cell)
+        unsafe
+            vkGetBufferMemoryRequirements(self.device, buffer, needs)
+        kinds &= read_u32(needs, 16)
+        total = starts[k] + read_i64(needs, 0)
+        buffers.push(buffer)
+    i64_at(needs, 0, total)
+    u32_at(needs, 16, kinds)
+    # DEVICE_LOCAL is 1.
+    memory := allocate(self.device, self.physical, needs, 1)?
+    release(needs)
+    for k, buffer in buffers.enumerate()
+        if buffer != 0
+            unsafe
+                check(
+                    vkBindBufferMemory(self.device, buffer, memory, starts[k]),
+                    "vkBindBufferMemory",
+                )?
+    (buffers, memory)
 
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
@@ -1748,7 +1868,7 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
             self.bind_storage(made.set, 4, held.buffer, self.bone_bytes)
             self.bones = held
         if held := self.bones
-            copy_bytes(held.map, plan.joints)
+            put_bytes(held.map, plan.joints)
     if plan.records.len() > self.instance_bytes
         if old := self.instances
             unsafe
@@ -1758,15 +1878,9 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
         # VERTEX_BUFFER is 0x80.
         self.instances = block(self.device, self.physical, self.instance_bytes, 0x80)?
     if held := self.instances
-        copy_bytes(held.map, plan.records)
+        put_bytes(held.map, plan.records)
     self.hold_sparks(scene)?
     plan
-
-fn copy_bytes(at int, data List[u8])
-    unsafe
-        dst := ptr_at(at)
-        for i in 0..data.len()
-            dst.offset(i).write(data[i])
 
 ## The 128 bytes of push constants (see std.gfx3d.spirv): the matrix to clip
 ## space, then the light's.
