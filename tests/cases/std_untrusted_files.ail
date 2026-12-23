@@ -1,0 +1,122 @@
+## std.font.4, std.font.7, std.font.9, std.font.12, std.font.13, std.kv.7: damaged and hostile font files answer in bounded time and memory, and compacting a store keeps its permissions and a link to it.
+use std.compress
+use std.font
+use std.kv
+
+# big-endian numbers of 2 and 4 bytes
+fn u16s(xs List[int]) bytes
+    mut out := List[u8]()
+    for x in xs
+        out.push_u16_be(((x % 65536) + 65536) % 65536)
+    bytes.from_list(out)
+
+fn u32s(xs List[int]) bytes
+    mut out := List[u8]()
+    for x in xs
+        out.push_u32_be(x)
+    bytes.from_list(out)
+
+fn zeros(n int) bytes
+    bytes.from_list([0.to_u8() for _ in 0..n])
+
+# a two-glyph TrueType font whose glyph 0 and 'A' are `glyf`
+fn sfnt(glyf bytes, units int, extra Map[str, bytes]) bytes
+    mut t := Map[str, bytes]()
+    t["head"] = zeros(18) + u16s([units]) + zeros(30) + u16s([1]) + zeros(2)
+    t["hhea"] = zeros(34) + u16s([2])
+    t["maxp"] = u32s([0x5000]) + u16s([2])
+    t["hmtx"] = u16s([500, 0, 500, 0])
+    seg := u16s([4, 32, 0, 4, 4, 1, 0, 65, 65535, 0, 65, 65535, -64, 1, 0, 0])
+    t["cmap"] = u16s([0, 1, 3, 1]) + u32s([12]) + seg
+    t["glyf"] = glyf
+    t["loca"] = u32s([0, 0, glyf.len()])
+    for k in extra.keys()
+        t[k] = extra[k]
+    mut out := u32s([0x10000]) + u16s([t.len(), 0, 0, 0])
+    mut at := 12 + 16 * t.len()
+    mut body := b""
+    for tag in t.keys()
+        d := t[tag]
+        out = out + tag.to_bytes() + u32s([0, at + body.len(), d.len()])
+        body = body + d + zeros((4 - d.len() % 4) % 4)
+    out + body
+
+# one contour of three points at opposite corners of the coordinate range
+fn corners() bytes
+    u16s([1, 0, 0, 0, 0, 2, 0]) + b"\x01\x01\x01" + u16s([
+        -32768, 32767, 32767, -32768, 32767, 32767,
+    ])
+
+# a composite of 201 parts, each itself: 201^8 glyphs at the deepest nesting
+fn bomb() bytes
+    mut out := u16s([-1, 0, 0, 100, 100])
+    for _ in 0..200
+        out = out + u16s([0x22, 1]) + b"\x00\x00"
+    out + u16s([2, 1]) + b"\x00\x00"
+
+fn says(data bytes) str
+    _ := font.parse(data) else err
+        return err.why
+    "read"
+
+fn woff(tables int, orig int, stream bytes) bytes
+    mut out := "wOFF".to_bytes() + u32s([0x10000, 0]) + u16s([tables, 0]) + zeros(28)
+    for _ in 0..tables
+        out = out + "name".to_bytes() + u32s([44 + 20 * tables, stream.len(), orig, 0])
+    out + stream
+
+fn none_of() Map[str, bytes]
+    Map[str, bytes]()
+
+fn main() !
+    f := font.parse(sfnt(bomb(), 1000, none_of()))?
+    print(f.outline(1).xs.len())
+    print(f.mask("AAAA", 40.0).width)
+
+    big := font.parse(sfnt(corners(), 16, none_of()))?
+    print(big.mask("A", 1000.0).width)
+    print(big.mask("A", 1.0).width > 0)
+
+    print(says(woff(0, 0, b"")))
+    print(says(woff(5000, 4, b"abcd")))
+    z := compress.zlib(zeros(1000000))
+    print(says(woff(1, 100000, z)))
+    print(says(woff(1, 500000000, z)))
+    print(says(woff(400, 1000000, z)))
+
+    # 65,535 axes: none are read
+    mut many := Map[str, bytes]()
+    many["fvar"] = u16s([1, 0, 16, 2, 65535, 0, 0, 0])
+    print(font.parse(sfnt(corners(), 1000, many))?.axes.len())
+
+    # 5,000 `kern` features sharing one table of 65,535 lookups
+    mut feats := List[u8]()
+    feats.push_u16_be(5000)
+    for _ in 0..5000
+        feats.push_bytes("kern".to_bytes())
+        feats.push_u16_be(30002)
+    feats.push_bytes(u16s([0, 65535]))
+    for i in 0..65535
+        feats.push_u16_be(i)
+    mut gpos := Map[str, bytes]()
+    gpos["GPOS"] = u16s([1, 0, 0, 10, 10]) + bytes.from_list(feats)
+    g := font.parse(sfnt(corners(), 1000, gpos))?
+    print(g.width("A".repeat(20)))
+
+    base := fs.make_temp_dir("ail-kv-")?
+    real := "{base}/real.kv"
+    link := "{base}/link.kv"
+    mut s := kv.open(real)?
+    s.set("k", b"secret")?
+    fs.set_mode(real, 384)?
+    fs.symlink("real.kv", link)?
+    # a link planted where the new log is written is not written through
+    other := "{base}/other"
+    fs.write_text(other, "untouched")?
+    fs.symlink(other, "{real}.compact")?
+    mut through := kv.open(link)?
+    through.compact()?
+    print(fs.mode(real)?)
+    print(fs.read_link(link)?)
+    print(fs.read_text(other)?)
+    print((kv.open(real)?.get("k") else b"").text())
