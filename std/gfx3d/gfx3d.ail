@@ -1169,6 +1169,29 @@ pub fn Scene.sky_item(self, square int) Instance?
         return none
     Instance(mesh: square, at: middle, color: 0xffffff, casts: false, backdrop: true)
 
+## Adds the sky to `plan` as a draw of its own, for a renderer that does not
+## put `sky_item` among the scene's items (a changed copy of a large scene costs
+## milliseconds a frame): its record at the end of the records, and a run with
+## `item` -1 after the solid runs and before the see-through ones. Gives the
+## item the run draws, `none` when the scene draws no sky.
+pub fn Scene.sky_run(self, square int, mut plan Plan) Instance?
+    item := self.sky_item(square) else return none
+    alone := Scene(
+        camera: self.camera,
+        items: [item],
+        light: self.light,
+        background: self.background,
+    )
+    first := plan.records.len() / INSTANCE_BYTES
+    alone.put_instance(0, mut plan.records)
+    mut at := plan.main.len()
+    for i in 0..plan.main.len()
+        if self.items[plan.main[i].item].alpha < 1.0
+            at = i
+            break
+    plan.main.insert(at, Run(item: -1, first: first, count: 1))
+    item
+
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
 
@@ -1221,6 +1244,7 @@ pub fn Scene.needs_lamps(self) bool
         or self.light.bounce > 0.0
         or self.wetness > 0.0
         or self.shadow_steps() > 1
+        or (self.sky and self.environment != none)
         or self.fog != none
         or self.grade != none
         or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none or i.through > 0.0 or i.backdrop or i.patched() > 0.0)
