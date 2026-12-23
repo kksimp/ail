@@ -10,23 +10,19 @@ fn answer(l net.Listener)
             return
         c.close()
 
-fn main() !
-    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: chain_pem(), key: leaf_key())], [])?
-    t := spawn answer(l)
+## What a client that trusts the other root gets from the server on `port`.
+fn outcome(port int) str
     mut o := net.tls_options()
     o.server_name = "a.test"
     o.roots = root_pem()
-    c := net.connect_tls_with(
-        "127.0.0.1",
-        l.addr().split(":")[1].to_int() else 0,
-        20000,
-        o,
-    ) else err
-        print("{err.kind}: {err.message}")
-        l.close()
-        t.wait()?
-        return
-    print("connected {c.peer()}")
+    c := net.connect_tls_with("127.0.0.1", port, 20000, o) else err
+        return "{err.kind}: {err.message}"
+    "connected {c.peer()}"
+
+fn main() !
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: chain_pem(), key: leaf_key())], [])?
+    t := spawn answer(l)
+    print(outcome(l.addr().split(":")[1].to_int() else 0))
     l.close()
     t.wait()?
 
