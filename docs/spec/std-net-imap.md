@@ -207,7 +207,7 @@ Every other argument is checked before anything is sent: a message set must be d
 
 #### More on imap.client.14
 
-`ImapKind` is `BadArg`, `Insecure`, `Auth`, `No` (the server answered `NO`), `Bad` (`BAD`), `Bye` (the server is closing), `Unsupported`, `TooBig`, `Protocol` (the reply is not IMAP), `Closed`, `TimedOut` or `Net`. The message of `No` and `Bad` has the command and the server's text. A protocol error, a `BYE` and `TooBig` close the connection; a `No` or `Bad` leaves the session usable.
+`ImapKind` is `BadArg`, `Insecure`, `Auth`, `No` (the server answered `NO`), `Bad` (`BAD`), `Bye` (the server is closing), `Unsupported`, `TooBig`, `Protocol` (the reply is not IMAP, or a `FETCH` value nests more than 100 deep), `Closed`, `TimedOut` or `Net`. The message of `No` and `Bad` has the command and the server's text. A protocol error, a `BYE` and `TooBig` close the connection; a `No` or `Bad` leaves the session usable.
 
 #### More on imap.client.15
 
