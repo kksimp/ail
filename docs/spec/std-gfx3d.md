@@ -310,6 +310,85 @@ cloth) stays fastened there. Shadows move with it; normals do not turn. Nothing
 sways without `wind`, or with a `sway` of 0. `scene.swayed(item, p)` is the
 moved point. *(ADR 1692)*
 
+**std.gfx3d.43** — `Light.shadow_steps` above 1, with a `shadow_reach`, shares
+the shadow map between that many squares around the camera's eye, 4 at most,
+each a quarter of the map: the last reaches `shadow_reach`, and each one before
+it a third as far as the next. A surface reads the smallest square it lies in,
+8 texels from its edge, so a shadow is sharp near the camera and still falls
+far away. Each square moves a whole texel of its own at a time, and its depth
+runs over only what casts into it. The least depth a surface must lie behind a
+caster by is one texel of its square, and up to four more where the light
+grazes it. Without a `shadow_reach`, or for a camera without an eye, there is
+one square. `scene.shadow_steps()` is the number in use,
+`scene.shadow_squares(lm, meshes)` the squares, nearest first, for `lm` from
+`light_matrix`, and `gfx3d.shadow_slots(squares)` what a shader reads of them.
+*(ADR 1712)*
+
+**std.gfx3d.44** — `Light.ground_color`, `0xRRGGBB`, makes the ambient light a
+sky's: a surface whose normal points up gets `ambient` times `ambient_color`,
+one whose normal points down `ambient` times `ground_color`, and any other the
+mix `0.5 + 0.5 * n.y` of the first, for its unit normal `n` (a normal map's,
+where there is one). Without it the ambient light is the same from every side.
+`light.under()` is what a surface facing down gets less than one facing up.
+*(ADR 1692)*
+
+**std.gfx3d.45** — `Scene.occlusion`, an `Occlusion(radius:, strength:)`,
+darkens creases and the ground under things (ambient occlusion). After the solid
+items and before the see-through ones and the particles, each pixel's color is
+multiplied by the share of light it keeps, found from the frame's depth alone:
+16 places on a ring of `radius` world units around the pixel, turned differently
+at each pixel of any 4 by 4, each darkening by how far it rises above the
+pixel's surface and fading to nothing at `radius`; the share is then the mean
+over the 4 by 4 pixels around. The ring is at most 48 pixels wide, and the shade
+fades out where `radius` covers under 6 pixels. The background is not darkened.
+`radius` defaults to 0.5 and `strength`, which scales the shade, to 1; at 0 or
+below for either, or with no `occlusion` (the default), the frame is drawn as
+before. `scene.occlusion_block(w, h)` is the 32 floats a renderer works from.
+The renderers agree closely but not to the bit: a GPU takes the depth at a
+pixel's middle from its four samples. *(ADR 1713)*
+
+**std.gfx3d.46** — `Scene.bloom`, a `Bloom(threshold:, strength:, radius:)`,
+adds a glow around what is bright, after everything the scene draws and before
+a window's overlay. A pixel whose brightest channel `m` is above `threshold`
+gives its color times `(m - threshold) / (1 - threshold) / m`. That is averaged
+over 8 by 8 pixels into a small picture, blurred with a bell curve `radius`
+times the picture's height wide (held to between 4 and 48 pixels), stretched
+back smoothly and added `strength` times. The defaults are 0.8, 0.5 and 0.03.
+With no `bloom` (the default), a `strength` or `radius` of 0 or below, or a
+`threshold` of 1 or more, the frame is drawn as before.
+`scene.bloom_block(w, h)` is the 32 floats a renderer works from. The colors
+are the frame's own, after tone mapping (std.gfx3d.39), so nothing is brighter
+than white. The renderers agree closely but not to the bit. *(ADR 1714)*
+
+**std.gfx3d.47** — On a GPU the edge of a solid cut-out (std.gfx3d.25) is
+smoothed: of a pixel's four samples, as many are drawn as the share of the
+pixel inside the edge, which is `(alpha - cutoff) / w + 0.5` held to 0 to 1,
+where `w` is how much the texture's alpha changes over one pixel. A pixel whose
+share is 0 is not drawn. So the edge lies where the alpha crosses `cutoff`, as
+on the CPU rasteriser, which draws a pixel or not by its middle. A see-through
+cut-out and the shadow map keep the plain test. *(ADR 1715)*
+
+**std.gfx3d.48** — `Light.mirror`, 0 for none, is how much of the sky's light
+shiny surfaces mirror. A surface with unit normal `n`, seen from the unit
+direction `v`, adds `mirror * shine * f` times the ambient light
+(std.gfx3d.44) at the height `t`, where `f = 0.25 + 0.75 * (1 - max(n.v, 0))^5`,
+so more at a flat angle, and
+`t = 0.5 + (2 * (n.v) * n.y - v.y) * (0.5 + gloss / 8)` held to 0 to 1: 1 is what
+a surface facing up gets, 0 what one facing down gets, and a glossier surface
+has a sharper horizon. `shine` and `gloss` are the pixel's, after a roughness
+map (std.gfx3d.24) and rain (std.gfx3d.49). It is added with the lamps'
+highlights, before a grade. Nothing of the scene's items is mirrored.
+`gfx3d.sky_mirror(n.v, n.y, v.y, gloss)` is `f` and `t`. *(ADR 1719)*
+
+**std.gfx3d.49** — `Scene.wetness`, 0 dry to 1 soaked, is rain on what faces
+up. With `w = wetness * n.y`, both held to 0 to 1 and `n` the pixel's unit
+normal, the surface's color (in linear light under a grade) is multiplied by
+`1 - 0.3 * w`, its shine becomes `shine + max(0.5 - shine, 0) * w` and its gloss
+`gloss + max(48 - gloss, 0) * w`, before any light is counted.
+`gfx3d.soaked(wetness, n.y, shine, gloss)` is the three. Walls and what is
+under a roof by its normal alone are not told apart: a program that wants a dry
+porch draws it in a scene of its own or keeps `wetness` low. *(ADR 1719)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -325,6 +404,38 @@ picture, on the GPU too, and keeps its anisotropy. `renderer.remove_texture(hand
 frees it: instances that still name it are drawn as if they named none, for any
 of `texture`, `normals` and `roughness`. A handle is not given out again, and a
 removed one cannot be updated. *(ADR 1692)*
+
+**std.gfx3d.51** — `renderer.add_prepared(tex)` keeps a `gfx3d.Texture` and
+returns its handle, and `renderer.update_prepared(handle, tex)` replaces one, as
+`add_texture`, `add_layers`, `add_weights` and `update_texture` do for pictures,
+but without making the smaller sizes: `gfx3d.texture(img)`, `gfx3d.layered(images)`
+and `gfx3d.weight_texture(img)` make them, in a task if the program likes, so
+that the frame that first shows the texture only copies it to the GPU. The
+anisotropy is that of `tex`. Either fails with what `tex.fault()` says when the
+texture is not well formed: a first picture of 1 to `TEXTURE_SIZE` pixels a
+side, each size after it half as wide and tall (never below one pixel) with
+four bytes a pixel, and for layers three more such lists. Layers replace only
+layers, and a removed handle cannot be updated. Rejected: an `add_texture`
+that makes the sizes in a task of its own (a renderer that starts tasks hides
+when a frame is whole), and a flag on `add_texture` saying the picture has its
+sizes (an `image.Image` holds one size). *(ADR 1692)*
+
+**std.gfx3d.52** — `renderer.set_detail(mesh, levels)` gives a mesh levels of
+detail: each `gfx3d.Detail(from: d, mesh: m)` says that an item naming `mesh`
+whose `at` is `d` or more from the camera's eye is drawn with the mesh `m`
+instead, and with `mesh: none` not drawn. The farthest level that applies
+wins; the distances rise from above 0, and every mesh named was added, else the
+call fails. The item is the same in every other way (place, scale, color,
+textures, pose), casts the shadow of the mesh it is drawn with, and is picked
+by it; `renderer.timings()` counts what was drawn. The levels of the mesh that
+stands in are not looked at. An empty list takes a mesh's levels away. A camera
+that sees along parallel lines has no eye and draws every item as named. The
+CPU, Vulkan and Metal pictures agree, since the mesh is chosen before any of
+them draws. Rejected: levels held by each `Instance` (thousands of items would
+repeat them, and a renderer could not keep them beside the mesh), a renderer
+that makes the coarser meshes itself (a later step: it needs a mesh simplifier),
+and switching by the item's size on screen (it depends on the picture's size,
+so two views of one scene would differ). *(ADR 1692)*
 
 **std.gfx3d.31** — `renderer.add_texture(img, anisotropy: n)` reads a surface
 seen at a low angle from up to `n` places along the way it is stretched, so it
@@ -746,4 +857,85 @@ fn main()
     scene.wind = gfx3d.v3(0.3, 0.0, 0.0)
     tip := scene.swayed(grass, gfx3d.v3(0.0, 1.0, 0.0))
     print(tip.x > 0.0)
+```
+
+```ail rules=std.gfx3d.43
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 200.0
+    light.shadow_steps = 4
+    land := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x408040, casts: false)
+    hut := gfx3d.Instance(mesh: 1, at: gfx3d.v3(3.0, 1.0, 0.0), color: 0x906030)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), land.at, 60.0, 1.0)
+    scene := gfx3d.Scene(camera: cam, items: [land, hut], light: light, background: 0)
+    meshes := [gfx3d.box(500.0, 0.2, 500.0), gfx3d.box(2.0, 2.0, 2.0)]
+    squares := scene.shadow_squares(scene.light_matrix(meshes), meshes)
+    print("{scene.shadow_steps()} {squares.len()} {squares[0].side} {squares[0].scale}")
+```
+
+```ail rules=std.gfx3d.44
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.ambient_color = 0x6090ff
+    light.ground_color = 0x805030
+    print(light.under().z > 0.0)
+```
+
+```ail rules=std.gfx3d.45
+use std.gfx3d
+
+fn main()
+    ground := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x808080)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), ground.at, 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, [ground], 0x204060)
+    print(scene.occlusion_block(640, 360) == none)
+    scene.occlusion = gfx3d.Occlusion(radius: 0.8, strength: 1.5)
+    if block := scene.occlusion_block(640, 360)
+        print("{block.len()} {block[16]} {block[17]} {block[18]} {block[19]}")
+```
+
+```ail rules=std.gfx3d.46
+use std.gfx3d
+
+fn main()
+    lamp := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 2.0, 0.0), color: 0xffffff)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), lamp.at, 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, [lamp], 0x081018)
+    print(scene.bloom_block(1280, 720) == none)
+    scene.bloom = gfx3d.Bloom(threshold: 0.7, strength: 0.8)
+    if block := scene.bloom_block(1280, 720)
+        print("{block[0]} {block[1]} {block[4]} {block[5]}")
+```
+
+```ail rules=std.gfx3d.47
+use std.gfx3d
+
+fn main()
+    # A leaf card: on a GPU the holes' edges take one to three of a pixel's
+    # four samples.
+    leaf := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 1.0, 0.0), color: 0xffffff, texture: 0, cutoff: 0.5)
+    print(leaf.cutoff)
+```
+
+```ail rules=std.gfx3d.48,std.gfx3d.49
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.ambient_color = 0x80b0ff
+    light.ground_color = 0x604020
+    # Puddles and polished floors show the sky.
+    light.mirror = 1.0
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.Scene(camera: cam, items: [], light: light, background: 0x102030)
+    scene.wetness = 0.8
+    left, shine, gloss := gfx3d.soaked(scene.wetness, 1.0, 0.0, 1.0)
+    print("{left} {shine} {gloss}")
+    share, high := gfx3d.sky_mirror(0.0, 1.0, 0.0, 32.0)
+    print("{share} {high}")
 ```

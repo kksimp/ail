@@ -1,0 +1,33 @@
+## Sky light (std.gfx3d.44): with a `ground_color` the ambient light is the
+## sky's color on a face that looks up, the ground's on one that looks down,
+## and half of each on a wall.
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn middle(mut r render.Renderer, scene gfx3d.Scene, eye gfx3d.Vec3) str ! render.RenderError
+    mut seen := scene
+    seen.camera = gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    img := r.render(seen, 32, 32)?
+    (img.pixel(16, 16) >> 8).to_hex()
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    block := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    item := gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 5.0, 0.1), item.at, 40.0, 1.0), [item], 0)
+    # No sun, so that only the ambient light shows.
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.0, -1.0, 0.0),
+        ambient: 1.0,
+        diffuse: 0.0,
+        ambient_color: 0x4080ff,
+    )
+    for with_ground in [false, true]
+        if with_ground
+            scene.light.ground_color = 0x804020
+        top := middle(mut r, scene, gfx3d.v3(0.0, 5.0, 0.1))?
+        wall := middle(mut r, scene, gfx3d.v3(0.0, 0.0, 5.0))?
+        under := middle(mut r, scene, gfx3d.v3(0.0, -5.0, 0.1))?
+        print("top {top} wall {wall} under {under} {scene.needs_lamps()}")
+    print(scene.light.under().x)

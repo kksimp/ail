@@ -172,10 +172,25 @@ pub struct Light
     ## camera's eye, across the light, which keeps shadows sharp in a large world
     ## (std.gfx3d.27).
     pub shadow_reach float = 0.0
+    ## Above 1, with a `shadow_reach`, the shadow map is shared by that many
+    ## squares around the eye, 4 at most: the last reaches `shadow_reach` and
+    ## each one before it a third as far as the next. A surface reads the
+    ## smallest square it lies in, so shadows are sharp nearby and still fall
+    ## far away (std.gfx3d.43).
+    pub shadow_steps int = 1
     ## `0xRRGGBB`: what the directional light and the ambient light are
     ## multiplied by, as a warm sun and a blue sky (std.gfx3d.32).
     pub sun_color int = 0xffffff
     pub ambient_color int = 0xffffff
+    ## `0xRRGGBB`: with it, the ambient light is a sky's. A surface that faces
+    ## up gets `ambient_color`, one that faces down this color, as light thrown
+    ## back by the ground, and one between them a mix by how far up its normal
+    ## points (std.gfx3d.44).
+    pub ground_color int? = none
+    ## How much of the sky's light shiny surfaces mirror, 0 for none: the
+    ## ambient light from where the mirrored line of sight points, by the
+    ## surface's `shine` and more at a flat angle (std.gfx3d.48).
+    pub mirror float = 0.0
 
 pub fn default_light() Light
     Light(dir: v3(-0.4, -0.8, -0.45).unit(), ambient: 0.35, diffuse: 0.65)
@@ -390,12 +405,13 @@ fn Instance.size(self) Vec3
 ## Where the three axes of the mesh point once the item is rolled about z,
 ## then pitched about x, then turned about y (std.gfx3d.19).
 fn Instance.axes(self)(Vec3, Vec3, Vec3)
-    ct := self.turn.cos()
-    st := self.turn.sin()
-    cp := self.pitch.cos()
-    sp := self.pitch.sin()
-    cr := self.roll.cos()
-    sr := self.roll.sin()
+    # Most items only turn: an angle of 0 has cosine 1 and sine 0 exactly.
+    ct := if self.turn == 0.0 then 1.0 else self.turn.cos()
+    st := if self.turn == 0.0 then 0.0 else self.turn.sin()
+    cp := if self.pitch == 0.0 then 1.0 else self.pitch.cos()
+    sp := if self.pitch == 0.0 then 0.0 else self.pitch.sin()
+    cr := if self.roll == 0.0 then 1.0 else self.roll.cos()
+    sr := if self.roll == 0.0 then 0.0 else self.roll.sin()
     x := v3(ct * cr + st * sp * sr, cp * sr, ct * sp * sr - st * cr)
     y := v3(st * sp * cr - ct * sr, cp * cr, st * sr + ct * sp * cr)
     z := v3(st * cp, 0.0 - sp, ct * cp)
@@ -421,6 +437,12 @@ pub fn Instance.normal_matrix(self) Mat4
     iz := if sc.z == 0.0 then 0.0 else 1.0 / sc.z
     placed(x.times(ix), y.times(iy), z.times(iz), v3(0.0, 0.0, 0.0))
 
+## One level of a mesh's detail (std.gfx3d.52): from `from` away from the
+## camera's eye on, the mesh `mesh` is drawn in its place, or nothing for `none`.
+pub struct Detail
+    pub from float
+    pub mesh int? = none
+
 ## The widest and tallest a texture is kept.
 pub TEXTURE_SIZE := 4096
 
@@ -434,6 +456,30 @@ pub struct Texture
     ## The other pictures of a texture of layers, each with its sizes: three, the
     ## ones not given clear (std.gfx3d.34). Empty for a single picture.
     pub more List[List[image.Image]] = []
+
+## What is wrong with a texture not made by this module, or `none`
+## (std.gfx3d.51): it has a picture of at most `TEXTURE_SIZE` a side, each size
+## after it is half as wide and tall, never below one pixel, and holds four
+## bytes for each pixel; a texture of layers has three more such lists.
+pub fn Texture.fault(self) str?
+    if self.more.len() != 0 and self.more.len() != LAYERS - 1
+        return "a texture of layers holds {LAYERS} pictures"
+    mut lists := [self.levels]
+    for other in self.more
+        lists.push(other)
+    for levels in lists
+        if levels.len() != self.levels.len() or levels.len() == 0
+            return "a texture needs a picture, and layers as many sizes each"
+        mut w := self.levels[0].width
+        mut h := self.levels[0].height
+        if w < 1 or h < 1 or w > TEXTURE_SIZE or h > TEXTURE_SIZE
+            return "a texture is 1 to {TEXTURE_SIZE} pixels a side"
+        for level in levels
+            if level.width != w or level.height != h or level.pixels.len() != w * h * 4
+                return "each size of a texture is half the one before, with four bytes a pixel"
+            w = (w / 2).max(1)
+            h = (h / 2).max(1)
+    none
 
 ## How many pictures a texture of layers holds.
 pub LAYERS := 4
@@ -657,6 +703,12 @@ pub fn Camera.axes(self)(Vec3, Vec3)
     (v3(m[0], m[4], m[8]).unit(), v3(m[1], m[5], m[9]).unit())
 
 ## What one frame shows.
+## What a soaked surface loses of its color, and the shine and gloss it has at
+## least (std.gfx3d.49).
+pub WET_DARK := 0.3
+pub WET_SHINE := 0.5
+pub WET_GLOSS := 48.0
+
 pub struct Scene
     pub camera Camera
     pub items List[Instance]
@@ -668,6 +720,13 @@ pub struct Scene
     pub grade Grade? = none
     ## Drawn after the items, in this order (std.gfx3d.40).
     pub particles List[Particles] = []
+    ## Shade where surfaces meet, over the solid items (std.gfx3d.45).
+    pub occlusion Occlusion? = none
+    ## A glow around what is bright, over everything drawn (std.gfx3d.46).
+    pub bloom Bloom? = none
+    ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
+    ## face up get darker, shinier and glossier (std.gfx3d.49).
+    pub wetness float = 0.0
     ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
     ## four numbers (std.gfx3d.41).
     pub time float = 0.0
@@ -687,11 +746,46 @@ pub fn Scene.knobs(self) List[float]
         out[i + 1] = self.params[i]
     out
 
+## What a surface that faces straight down gets less of than one that faces up,
+## in red, green and blue: `ambient` times the sky's color less the ground's,
+## and nothing without a `Light.ground_color` (std.gfx3d.44). A surface with unit
+## normal `n` loses `0.5 - 0.5 * n.y` of it.
+pub fn Light.under(self) Vec3
+    ground := self.ground_color else return v3(0.0, 0.0, 0.0)
+    sky := self.ambient_color
+    k := self.ambient / 255.0
+    v3(
+        (sky / 65536 % 256 - ground / 65536 % 256).to_float() * k,
+        (sky / 256 % 256 - ground / 256 % 256).to_float() * k,
+        (sky % 256 - ground % 256).to_float() * k,
+    )
+
+## What rain does to a surface whose unit normal has the height `up`, with
+## the scene's `wetness`: how much of its color is left, and its shine and gloss
+## (std.gfx3d.49).
+pub fn soaked(wetness float, up float, shine float, gloss float)(float, float, float)
+    wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
+    (1.0 - WET_DARK * wet, shine + (WET_SHINE - shine).max(0.0) * wet, gloss + (WET_GLOSS - gloss).max(0.0) * wet)
+
+## How much of the sky's light a surface mirrors and from how high up
+## (std.gfx3d.48): `facing` is its unit normal times the direction to the eye,
+## `up` the normal's height and `sight_up` that direction's. The first value
+## times `Light.mirror` times the surface's shine is the share, the second is 1
+## for the sky's color and 0 for the ground's.
+pub fn sky_mirror(facing float, up float, sight_up float, gloss float)(float, float)
+    grazing := 1.0 - facing.max(0.0)
+    twice := grazing * grazing
+    high := 0.5 + (2.0 * facing * up - sight_up) * (0.5 + 0.125 * gloss)
+    (0.25 + 0.75 * twice * twice * grazing, high.max(0.0).min(1.0))
+
 ## Whether drawing the scene needs where each pixel is in the world: it has
 ## point lights, a shiny item, a normal, roughness or emissive map, layers, or the scene has fog
 ## or a grade (std.gfx3d.21 to .24, .33, .34, .38 and .39).
 pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
+        or self.light.ground_color != none
+        or self.wetness > 0.0
+        or self.shadow_steps() > 1
         or self.fog != none
         or self.grade != none
         or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none)
@@ -825,26 +919,46 @@ pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0)
     item := self.items[n]
     # The model matrix, whose bottom row is 0 0 0 1 for every item: the shaders
     # take that for granted, and get the lean of the wind and its clock there.
+    # Written out, with the item's directions worked out once: this runs for
+    # every item of every frame.
     blows := self.blows(item)
-    lean := (self.wind else v3(0.0, 0.0, 0.0)).times(item.sway)
-    for k, v in item.model().m.enumerate()
-        if blows and k == 3
-            out.push_f32_le(lean.x)
-        elif blows and k == 7
-            out.push_f32_le(lean.y)
-        elif blows and k == 11
-            out.push_f32_le(lean.z)
-        elif blows and k == 15
-            out.push_f32_le(self.time * SWAY_RATE)
-        else
-            out.push_f32_le(v)
-    nm := item.normal_matrix().m
+    lean := if blows then (self.wind else v3(0.0, 0.0, 0.0)).times(item.sway) else v3(0.0, 0.0, 0.0)
+    x, y, z := item.axes()
+    sc := item.size()
+    out.push_f32_le(x.x * sc.x)
+    out.push_f32_le(x.y * sc.x)
+    out.push_f32_le(x.z * sc.x)
+    out.push_f32_le(lean.x)
+    out.push_f32_le(y.x * sc.y)
+    out.push_f32_le(y.y * sc.y)
+    out.push_f32_le(y.z * sc.y)
+    out.push_f32_le(lean.y)
+    out.push_f32_le(z.x * sc.z)
+    out.push_f32_le(z.y * sc.z)
+    out.push_f32_le(z.z * sc.z)
+    out.push_f32_le(lean.z)
+    out.push_f32_le(item.at.x)
+    out.push_f32_le(item.at.y)
+    out.push_f32_le(item.at.z)
+    out.push_f32_le(if blows then self.time * SWAY_RATE else 1.0)
+    # The normal matrix's columns (the rotation after the inverse of the
+    # scale), each with a part of the light's direction times its strength.
+    ix := if sc.x == 0.0 then 0.0 else 1.0 / sc.x
+    iy := if sc.y == 0.0 then 0.0 else 1.0 / sc.y
+    iz := if sc.z == 0.0 then 0.0 else 1.0 / sc.z
     dir := self.light.dir.times(self.light.diffuse)
-    toward := [dir.x, dir.y, dir.z]
-    for col in 0..3
-        for row in 0..3
-            out.push_f32_le(nm[col * 4 + row])
-        out.push_f32_le(toward[col])
+    out.push_f32_le(x.x * ix)
+    out.push_f32_le(x.y * ix)
+    out.push_f32_le(x.z * ix)
+    out.push_f32_le(dir.x)
+    out.push_f32_le(y.x * iy)
+    out.push_f32_le(y.y * iy)
+    out.push_f32_le(y.z * iy)
+    out.push_f32_le(dir.y)
+    out.push_f32_le(z.x * iz)
+    out.push_f32_le(z.y * iz)
+    out.push_f32_le(z.z * iz)
+    out.push_f32_le(dir.z)
     out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0)
     out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
     out.push_f32_le((item.color % 256).to_float() / 255.0)
@@ -858,8 +972,10 @@ pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0)
     # which neither color tints.
     sun := (self.light.sun_color & 0xffffff).to_float()
     sky := (self.light.ambient_color & 0xffffff).to_float()
-    for v in [bones.to_float(), sun, sky, item.glow]
-        out.push_f32_le(v)
+    out.push_f32_le(bones.to_float())
+    out.push_f32_le(sun)
+    out.push_f32_le(sky)
+    out.push_f32_le(item.glow)
 
 ## One instanced draw: `count` records from number `first` in `Plan.records`,
 ## all drawn as the scene's item `item` is.
@@ -881,15 +997,25 @@ pub struct Plan
 ## What to draw: for the shadow map the opaque items of `order`, when the light
 ## casts shadows, and for the picture the items of `seen`. `order` is
 ## `draw_order` without items that have no mesh, `seen` what of it the camera
-## can see.
-pub fn Scene.plan(self, order List[int], seen List[int], joints List[int] = []) Plan
+## can see. `casters`, from `Scene.casters`, leaves out of the shadow map what
+## casts nothing into it.
+pub fn Scene.plan(
+    self,
+    order List[int],
+    seen List[int],
+    joints List[int] = [],
+    casters List[int]? = none,
+) Plan
     mut records := List[u8]()
     mut bones := List[u8]()
     mut starts := Map[int, int]()
     mut map := List[Run]()
     if self.light.shadows
-        casters := [n for n in order if self.items[n].alpha >= 1.0 and self.items[n].casts]
-        for batch in self.batches(casters, joints: joints)
+        casting := casters else [
+            n
+            for n in order if self.items[n].alpha >= 1.0 and self.items[n].casts
+        ]
+        for batch in self.batches(casting, joints: joints)
             map.push(self.run_of(batch, joints, mut records, mut bones, mut starts))
     mut main := List[Run]()
     for batch in self.batches(seen, joints: joints)
@@ -1311,58 +1437,201 @@ pub fn Camera.sees(self, model Mat4, low Vec3, high Vec3) bool
         outside &= here
     outside == 0
 
+## A box placed in the world: its middle and half of each of its three edges.
+pub struct Span
+    pub mid Vec3
+    pub hx Vec3
+    pub hy Vec3
+    pub hz Vec3
+
+## The box from `low` to `high` of the item's mesh, where the item puts it.
+pub fn Instance.span(self, low Vec3, high Vec3) Span
+    x, y, z := self.axes()
+    sc := self.size()
+    cx := (low.x + high.x) * 0.5 * sc.x
+    cy := (low.y + high.y) * 0.5 * sc.y
+    cz := (low.z + high.z) * 0.5 * sc.z
+    Span(
+        mid: v3(
+            self.at.x + x.x * cx + y.x * cy + z.x * cz,
+            self.at.y + x.y * cx + y.y * cy + z.y * cz,
+            self.at.z + x.z * cx + y.z * cy + z.z * cz,
+        ),
+        hx: x.times((high.x - low.x) * 0.5 * sc.x),
+        hy: y.times((high.y - low.y) * 0.5 * sc.y),
+        hz: z.times((high.z - low.z) * 0.5 * sc.z),
+    )
+
+## The least and the most of `d.dot(p)` over the points `p` of the box.
+pub fn Span.along(self, d Vec3)(float, float)
+    at := d.dot(self.mid)
+    r := d.dot(self.hx).abs() + d.dot(self.hy).abs() + d.dot(self.hz).abs()
+    (at - r, at + r)
+
+## The six sides of what a camera sees, each as four numbers `a, b, c, d` with
+## `a*x + b*y + c*z + d` below 0 for a point past that side.
+pub struct Sight
+    pub sides List[float]
+
+## The sides of the camera's view, for `Sight.sees`: made once a frame.
+pub fn Camera.sight(self) Sight
+    m := self.view_proj.m
+    mut sides := List[float]()
+    # Clip x and y between -w and w, z between 0 and w.
+    for k in 0..6
+        row := k / 2
+        sign := if k % 2 == 0 then 1.0 else -1.0
+        for col in 0..4
+            mut v := m[col * 4 + row] * sign
+            if not (row == 2 and sign > 0.0)
+                v += m[col * 4 + 3]
+            sides.push(v)
+    Sight(sides: sides)
+
+## Whether any of the box may be in the picture, as `Camera.sees` says of the
+## same box, without a matrix made for each item.
+pub fn Sight.sees(self, box Span) bool
+    s := self.sides
+    for k in 0..6
+        a := s[k * 4]
+        b := s[k * 4 + 1]
+        c := s[k * 4 + 2]
+        at := a * box.mid.x + b * box.mid.y + c * box.mid.z + s[k * 4 + 3]
+        r := (a * box.hx.x + b * box.hx.y + c * box.hx.z).abs()
+            + (a * box.hy.x + b * box.hy.y + c * box.hy.z).abs()
+            + (a * box.hz.x + b * box.hz.y + c * box.hz.z).abs()
+        if at + r < 0.0
+            return false
+    true
+
+## The light's three directions: across the shadow map, up it, and the way
+## the light travels.
+fn Light.frame(self)(Vec3, Vec3, Vec3)
+    along := self.dir.unit()
+    mut side := along.cross(v3(0.0, 1.0, 0.0))
+    if side.length() < 1.0e-6
+        side = along.cross(v3(1.0, 0.0, 0.0))
+    side = side.unit()
+    (side, side.cross(along), along)
+
+## With a reach, the middle of the shadow map's square in the light's
+## directions, moved a whole texel at a time so that shadows' edges do not crawl
+## as the camera moves; `none` for a map that fits every item. The square is
+## `across` texels wide.
+fn Scene.map_middle(self, side Vec3, up Vec3, along Vec3, across float) Vec3?
+    reach := self.light.shadow_reach
+    if reach <= 0.0
+        return none
+    eye := self.camera.eye() else return none
+    spare := 1.0 + 8.0 / across
+    texel := 2.0 * reach * spare / across
+    v3(
+        (side.dot(eye) / texel).floor() * texel,
+        (up.dot(eye) / texel).floor() * texel,
+        along.dot(eye),
+    )
+
+## The items of `order` that can darken the shadow map: the opaque ones that
+## cast, and with `Light.shadow_reach` only those over the map's square, since
+## what lies wholly beside it casts nothing into it (std.gfx3d.27). `boxes`
+## holds `Mesh.bounds` of the meshes and `bent` whether each has joints. None
+## without shadows.
+pub fn Scene.casters(self, order List[int], boxes List[(Vec3, Vec3)], bent List[bool]) List[int]
+    mut out := List[int]()
+    if not self.light.shadows
+        return out
+    side, up, along := self.light.frame()
+    # With steps the square has a quarter of the map (std.gfx3d.43), and
+    # every nearer square lies inside it.
+    across := (if self.shadow_steps() > 1 then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
+    middle := self.map_middle(side, up, along, across)
+    reach := self.light.shadow_reach
+    for n in order
+        item := self.items[n]
+        if item.alpha < 1.0 or not item.casts
+            continue
+        if mid := middle
+            if item.mesh < 0 or item.mesh >= boxes.len()
+                continue
+            unposed, far := boxes[item.mesh]
+            a, b := item.reach(
+                item.mesh < bent.len() and bent[item.mesh],
+                unposed,
+                far,
+                wind: self.wind,
+            )
+            box := item.span(a, b)
+            fx, tx := box.along(side)
+            fy, ty := box.along(up)
+            if fx > mid.x + reach or tx < mid.x - reach or fy > mid.y + reach or ty < mid.y - reach
+                continue
+        out.push(n)
+    out
+
+## A box around each drawn item that casts, in the space that `space`
+## takes the world to. `boxes` holds `Mesh.bounds` of the meshes, for a caller that keeps them.
+fn Scene.cast_spans(
+    self,
+    meshes List[Mesh],
+    boxes List[(Vec3, Vec3)],
+    space Mat4,
+) List[(Vec3, Vec3)]
+    mut out := List[(Vec3, Vec3)]()
+    mut seen := Map[int, (Vec3, Vec3)]()
+    t := space.m
+    for item in self.items
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0 or not item.casts
+            continue
+        if meshes[item.mesh].vertex_count() == 0
+            continue
+        if item.mesh >= boxes.len() and not seen.contains(item.mesh)
+            seen[item.mesh] = meshes[item.mesh].bounds()
+        unposed, far := if item.mesh < boxes.len() then boxes[item.mesh] else seen[item.mesh]
+        a, b := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: self.wind)
+        # The least and the most along each row of `space`, which keeps
+        # straight lines straight.
+        box := item.span(a, b)
+        fx, tx := box.along(v3(t[0], t[4], t[8]))
+        fy, ty := box.along(v3(t[1], t[5], t[9]))
+        fz, tz := box.along(v3(t[2], t[6], t[10]))
+        from := v3(fx + t[12], fy + t[13], fz + t[14])
+        to := v3(tx + t[12], ty + t[13], tz + t[14])
+        out.push((from, to))
+    out
+
 ## The matrix from world space to the light's: x and y from -1 to 1 across the
 ## shadow map and z, the distance along the light, from 0 to 1. It fits every
 ## drawn item that casts, closely, or with `Light.shadow_reach` a square around
 ## the camera's eye and what casts into it. `boxes` holds `Mesh.bounds` of the
 ## meshes, for a caller that keeps them.
 pub fn Scene.light_matrix(self, meshes List[Mesh], boxes List[(Vec3, Vec3)] = []) Mat4
-    along := self.light.dir.unit()
-    mut side := along.cross(v3(0.0, 1.0, 0.0))
-    if side.length() < 1.0e-6
-        side = along.cross(v3(1.0, 0.0, 0.0))
-    side = side.unit()
-    up := side.cross(along)
-    mut seen := Map[int, (Vec3, Vec3)]()
+    side, up, along := self.light.frame()
     mut low := v3(1.0e30, 1.0e30, 1.0e30)
     mut high := v3(-1.0e30, -1.0e30, -1.0e30)
-    # With a reach, the square of the map: its middle, moved a whole texel at a
-    # time so that shadows' edges do not crawl as the camera moves.
     reach := self.light.shadow_reach
-    spare := 1.0 + 8.0 / SHADOW_SIZE.to_float()
-    mut middle := none
-    if reach > 0.0
-        if eye := self.camera.eye()
-            texel := 2.0 * reach * spare / SHADOW_SIZE.to_float()
-            middle = v3(
-                (side.dot(eye) / texel).floor() * texel,
-                (up.dot(eye) / texel).floor() * texel,
-                along.dot(eye),
-            )
-    for item in self.items
-        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0 or not item.casts
-            continue
-        if meshes[item.mesh].vertex_count() == 0
-            continue
-        if not seen.contains(item.mesh)
-            seen[item.mesh] = if item.mesh < boxes.len() then boxes[item.mesh] else meshes[item.mesh].bounds()
-        unposed, far := seen[item.mesh]
-        a, b := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: self.wind)
-        m := item.model().m
-        mut from := v3(1.0e30, 1.0e30, 1.0e30)
-        mut to := v3(-1.0e30, -1.0e30, -1.0e30)
-        for corner in 0..8
-            x := if corner % 2 == 0 then a.x else b.x
-            y := if corner / 2 % 2 == 0 then a.y else b.y
-            z := if corner / 4 == 0 then a.z else b.z
-            p := v3(
-                m[0] * x + m[4] * y + m[8] * z + m[12],
-                m[1] * x + m[5] * y + m[9] * z + m[13],
-                m[2] * x + m[6] * y + m[10] * z + m[14],
-            )
-            q := v3(side.dot(p), up.dot(p), along.dot(p))
-            from = v3(from.x.min(q.x), from.y.min(q.y), from.z.min(q.z))
-            to = v3(to.x.max(q.x), to.y.max(q.y), to.z.max(q.z))
+    # With steps the square has a quarter of the map (std.gfx3d.43).
+    across := (if self.shadow_steps() > 1 then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
+    spare := 1.0 + 8.0 / across
+    middle := self.map_middle(side, up, along, across)
+    turned := Mat4(m: [
+        side.x,
+        up.x,
+        along.x,
+        0.0,
+        side.y,
+        up.y,
+        along.y,
+        0.0,
+        side.z,
+        up.z,
+        along.z,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ])
+    for from, to in self.cast_spans(meshes, boxes, turned)
         # What lies wholly beside the square casts nothing into it.
         if mid := middle
             if from.x > mid.x + reach
@@ -1408,3 +1677,371 @@ pub fn Scene.light_matrix(self, meshes List[Mesh], boxes List[(Vec3, Vec3)] = []
         0.0 - near * sz,
         1.0,
     ])
+
+# ---- Shadows in steps (std.gfx3d.43) ----
+
+## The most squares a shadow map is shared by.
+pub MAX_SHADOW_STEPS := 4
+
+## One square of the shadow map (std.gfx3d.43): `matrix` takes the world to it,
+## as `Scene.light_matrix` does to the whole map, and it is drawn into the
+## `side` by `side` texels from `x`, `y` of the map.
+pub struct ShadowStep
+    pub matrix Mat4
+    pub x int
+    pub y int
+    pub side int
+    ## For a place `s` in the square that reaches farthest, where it is in this
+    ## one: `s.x * scale + shift_x`, `s.y * scale + shift_y` and
+    ## `s.z * deep + shift_z`.
+    pub scale float = 1.0
+    pub shift_x float = 0.0
+    pub shift_y float = 0.0
+    pub deep float = 1.0
+    pub shift_z float = 0.0
+    ## What the depth a surface must be behind a caster by is multiplied by:
+    ## 1 for a map of one square, and with steps what makes it a texel of the
+    ## square, in the world, and up to four more on a surface the light grazes.
+    pub bias float = 1.0
+
+## How many squares the scene's shadow map is shared by: `Light.shadow_steps`,
+## from 1 to `MAX_SHADOW_STEPS`, and 1 without a `shadow_reach` or for a camera
+## that has no eye.
+pub fn Scene.shadow_steps(self) int
+    if not self.light.shadows or self.light.shadow_reach <= 0.0 or self.camera.eye() == none
+        return 1
+    self.light.shadow_steps.max(1).min(MAX_SHADOW_STEPS)
+
+## The squares of the shadow map, nearest first, for `lm` from
+## `Scene.light_matrix`: one that is the whole map, or `Scene.shadow_steps` of
+## them, each a quarter of it. Every square's middle moves a whole texel of its
+## own at a time, and its depth runs over only what casts into it, which keeps
+## a near shadow joined to its caster. `boxes` is as for `light_matrix`.
+pub fn Scene.shadow_squares(
+    self,
+    lm Mat4,
+    meshes List[Mesh],
+    boxes List[(Vec3, Vec3)] = [],
+) List[ShadowStep]
+    count := self.shadow_steps()
+    eye := self.camera.eye() else v3(0.0, 0.0, 0.0)
+    m := lm.m
+    if count <= 1 or (m[0] == 0.0 and m[4] == 0.0 and m[8] == 0.0)
+        return [ShadowStep(matrix: lm, x: 0, y: 0, side: SHADOW_SIZE)]
+    side := SHADOW_SIZE / 2
+    # Where the eye is across the light, in the farthest square.
+    ex := m[0] * eye.x + m[4] * eye.y + m[8] * eye.z + m[12]
+    ey := m[1] * eye.x + m[5] * eye.y + m[9] * eye.z + m[13]
+    spans := self.cast_spans(meshes, boxes, lm)
+    # A texel of the farthest square over 0.0015 of its depth, both in the
+    # world: `sx` and `sz` are what a meter is across and along the light.
+    sx := v3(m[0], m[4], m[8]).length()
+    deepness := v3(m[2], m[6], m[10]).length()
+    texels := 2.0 / (side.to_float() * sx * 0.0015)
+    mut out := List[ShadowStep]()
+    mut scale := 1.0
+    for _ in 1..count
+        scale = scale * 3.0
+    for i in 0..count
+        if i == count - 1
+            out.push(ShadowStep(
+                matrix: lm,
+                x: i % 2 * side,
+                y: i / 2 * side,
+                side: side,
+                bias: texels * deepness,
+            ))
+            break
+        # A texel of this square, and half its width, in the farthest square's
+        # measure.
+        texel := 2.0 / (scale * side.to_float())
+        half := 1.0 / scale
+        mx := (ex / texel).floor() * texel
+        my := (ey / texel).floor() * texel
+        mut near := 1.0e30
+        mut far := -1.0e30
+        for from, to in spans
+            if from.x > mx + half or to.x < mx - half or from.y > my + half or to.y < my - half
+                continue
+            near = near.min(from.z)
+            far = far.max(to.z)
+        mut deep := 1.0
+        mut shift_z := 0.0
+        if near < far
+            deep = 1.0 / ((far - near).max(1.0e-6) * 1.02)
+            shift_z = 0.0 - near * deep
+        shift_x := 0.0 - mx * scale
+        shift_y := 0.0 - my * scale
+        out.push(ShadowStep(
+            matrix: Mat4(m: [
+                m[0] * scale,
+                m[1] * scale,
+                m[2] * deep,
+                m[3],
+                m[4] * scale,
+                m[5] * scale,
+                m[6] * deep,
+                m[7],
+                m[8] * scale,
+                m[9] * scale,
+                m[10] * deep,
+                m[11],
+                m[12] * scale + shift_x,
+                m[13] * scale + shift_y,
+                m[14] * deep + shift_z,
+                m[15],
+            ]),
+            x: i % 2 * side,
+            y: i / 2 * side,
+            side: side,
+            scale: scale,
+            shift_x: shift_x,
+            shift_y: shift_y,
+            deep: deep,
+            shift_z: shift_z,
+            bias: texels * deepness * deep / scale,
+        ))
+        scale = scale / 3.0
+    out
+
+## The floats of one shader slot of a shadow square.
+pub SHADOW_SLOT_FLOATS := 12
+
+## What a shader reads to find a place in the shadow map (std.gfx3d.43): four
+## slots of 12 floats. A slot holds `ax, ay, bx, by`, so that a place `s` of the
+## farthest square is at texel `s.x * ax + bx`, `s.y * ay + by` of the map; the
+## first and last texel of the slot's square each way; and `az, bz, bias, 0`, so
+## that its depth there is `s.z * az + bz` and `bias` is `ShadowStep.bias`. A surface reads the first slot
+## whose square it lies in, 8 texels from its edge, else the last; slots past
+## the squares repeat the farthest one. With `flip` the map's first row is at
+## y = 1, as Metal has it.
+pub fn shadow_slots(squares List[ShadowStep], flip bool = false) List[float]
+    mut out := List[float]()
+    for slot in 0..MAX_SHADOW_STEPS
+        q := squares[slot.min(squares.len() - 1)]
+        half := q.side.to_float() * 0.5
+        out.push(q.scale * half)
+        out.push(if flip then 0.0 - q.scale * half else q.scale * half)
+        out.push((q.shift_x + 1.0) * half + q.x.to_float())
+        out.push((if flip then 1.0 - q.shift_y else q.shift_y + 1.0) * half + q.y.to_float())
+        out.push(q.x.to_float())
+        out.push(q.y.to_float())
+        out.push((q.x + q.side - 1).to_float())
+        out.push((q.y + q.side - 1).to_float())
+        out.push(q.deep)
+        out.push(q.shift_z)
+        out.push(q.bias)
+        out.push(0.0)
+    out
+
+# ---- Ambient occlusion (std.gfx3d.45) ----
+
+## Shade in creases and where things stand on one another (std.gfx3d.45): a
+## solid surface is darkened by how much of what lies within `radius` of it, in
+## the world's units, rises in front of it. `strength` 1 takes about half the
+## light from the inside of a square corner; 0 takes none.
+pub struct Occlusion
+    pub radius float = 0.5
+    pub strength float = 1.0
+
+## How many places around a pixel ambient occlusion looks at.
+pub OCCLUSION_TAPS := 16
+
+## The widest ring of places, in pixels.
+pub OCCLUSION_REACH := 48.0
+
+## Where the places are: x and y for each, inside a circle of radius 1, on a
+## spiral that turns by the golden angle. A pixel turns the whole ring by
+## `occlusion_turn`, and the shade is then averaged over 4 by 4 pixels, which
+## between them have every turn.
+pub fn occlusion_ring() List[float]
+    [
+        0.1768, 0.0000, -0.2258, 0.2068, 0.0346, -0.3938, 0.2846, 0.3712, -0.5222, -0.0924, 0.4947,
+        -0.3147, -0.1655, 0.6155, -0.3156, -0.6076, 0.6846, 0.2500, -0.7123, 0.2940, 0.3434,
+        -0.7337, 0.2537, 0.8089, -0.7647, -0.4432, 0.8971, -0.1972, -0.5475, 0.7788, -0.1265,
+        -0.9761,
+    ]
+
+## The angle the pixel `x`, `y` turns the ring by: one of 16, each once in any
+## 4 by 4 pixels.
+pub fn occlusion_turn(x int, y int) float
+    ((x % 4 + y % 4 * 4) * 7 % 16).to_float() * 0.39269908
+
+## The inverse of the matrix, or `none` for one that flattens space.
+pub fn Mat4.inverse(self) Mat4?
+    m := self.m
+    mut inv := [0.0 for _ in 0..16]
+    inv[0] = m[5] * m[10] * m[15] -
+        m[5] * m[11] * m[14] -
+        m[9] * m[6] * m[15]
+        + m[9] * m[7] * m[14]
+        + m[13] * m[6] * m[11] -
+        m[13] * m[7] * m[10]
+    inv[4] = 0.0 -
+        m[4] * m[10] * m[15]
+        + m[4] * m[11] * m[14]
+        + m[8] * m[6] * m[15] -
+        m[8] * m[7] * m[14] -
+        m[12] * m[6] * m[11]
+        + m[12] * m[7] * m[10]
+    inv[8] = m[4] * m[9] * m[15] -
+        m[4] * m[11] * m[13] -
+        m[8] * m[5] * m[15]
+        + m[8] * m[7] * m[13]
+        + m[12] * m[5] * m[11] -
+        m[12] * m[7] * m[9]
+    inv[12] = 0.0 -
+        m[4] * m[9] * m[14]
+        + m[4] * m[10] * m[13]
+        + m[8] * m[5] * m[14] -
+        m[8] * m[6] * m[13] -
+        m[12] * m[5] * m[10]
+        + m[12] * m[6] * m[9]
+    inv[1] = 0.0 -
+        m[1] * m[10] * m[15]
+        + m[1] * m[11] * m[14]
+        + m[9] * m[2] * m[15] -
+        m[9] * m[3] * m[14] -
+        m[13] * m[2] * m[11]
+        + m[13] * m[3] * m[10]
+    inv[5] = m[0] * m[10] * m[15] -
+        m[0] * m[11] * m[14] -
+        m[8] * m[2] * m[15]
+        + m[8] * m[3] * m[14]
+        + m[12] * m[2] * m[11] -
+        m[12] * m[3] * m[10]
+    inv[9] = 0.0 -
+        m[0] * m[9] * m[15]
+        + m[0] * m[11] * m[13]
+        + m[8] * m[1] * m[15] -
+        m[8] * m[3] * m[13] -
+        m[12] * m[1] * m[11]
+        + m[12] * m[3] * m[9]
+    inv[13] = m[0] * m[9] * m[14] -
+        m[0] * m[10] * m[13] -
+        m[8] * m[1] * m[14]
+        + m[8] * m[2] * m[13]
+        + m[12] * m[1] * m[10] -
+        m[12] * m[2] * m[9]
+    inv[2] = m[1] * m[6] * m[15] -
+        m[1] * m[7] * m[14] -
+        m[5] * m[2] * m[15]
+        + m[5] * m[3] * m[14]
+        + m[13] * m[2] * m[7] -
+        m[13] * m[3] * m[6]
+    inv[6] = 0.0 -
+        m[0] * m[6] * m[15]
+        + m[0] * m[7] * m[14]
+        + m[4] * m[2] * m[15] -
+        m[4] * m[3] * m[14] -
+        m[12] * m[2] * m[7]
+        + m[12] * m[3] * m[6]
+    inv[10] = m[0] * m[5] * m[15] -
+        m[0] * m[7] * m[13] -
+        m[4] * m[1] * m[15]
+        + m[4] * m[3] * m[13]
+        + m[12] * m[1] * m[7] -
+        m[12] * m[3] * m[5]
+    inv[14] = 0.0 -
+        m[0] * m[5] * m[14]
+        + m[0] * m[6] * m[13]
+        + m[4] * m[1] * m[14] -
+        m[4] * m[2] * m[13] -
+        m[12] * m[1] * m[6]
+        + m[12] * m[2] * m[5]
+    inv[3] = 0.0 -
+        m[1] * m[6] * m[11]
+        + m[1] * m[7] * m[10]
+        + m[5] * m[2] * m[11] -
+        m[5] * m[3] * m[10] -
+        m[9] * m[2] * m[7]
+        + m[9] * m[3] * m[6]
+    inv[7] = m[0] * m[6] * m[11] -
+        m[0] * m[7] * m[10] -
+        m[4] * m[2] * m[11]
+        + m[4] * m[3] * m[10]
+        + m[8] * m[2] * m[7] -
+        m[8] * m[3] * m[6]
+    inv[11] = 0.0 -
+        m[0] * m[5] * m[11]
+        + m[0] * m[7] * m[9]
+        + m[4] * m[1] * m[11] -
+        m[4] * m[3] * m[9] -
+        m[8] * m[1] * m[7]
+        + m[8] * m[3] * m[5]
+    inv[15] = m[0] * m[5] * m[10] -
+        m[0] * m[6] * m[9] -
+        m[4] * m[1] * m[10]
+        + m[4] * m[2] * m[9]
+        + m[8] * m[1] * m[6] -
+        m[8] * m[2] * m[5]
+    det := m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12]
+    if det == 0.0 or det.is_nan()
+        return none
+    Mat4(m: [v / det for v in inv])
+
+## What a renderer needs to shade a `w` by `h` picture's creases, or `none`
+## when the scene asks for none: 32 floats, the matrix from the picture back to
+## the world, then `radius`, `strength`, `w` and `h`, then zeros. The picture's
+## x and y run from -1 to 1 with y up, and its depth from 0 to 1.
+pub fn Scene.occlusion_block(self, w int, h int) List[float]?
+    how := self.occlusion else return none
+    if how.radius <= 0.0 or how.strength <= 0.0
+        return none
+    back := self.camera.view_proj.inverse() else return none
+    mut out := back.m
+    out.extend([how.radius, how.strength, w.to_float(), h.to_float()])
+    out.extend([0.0 for _ in 0..12])
+    out
+
+# ---- Bloom (std.gfx3d.46) ----
+
+## A glow around what is bright (std.gfx3d.46). A pixel whose brightest channel
+## is above `threshold` (0 to under 1) gives the share of its color above it,
+## spread about `radius` of the picture's height to each side and added
+## `strength` times.
+pub struct Bloom
+    pub threshold float = 0.8
+    pub strength float = 0.5
+    pub radius float = 0.03
+
+## The glow is worked out on a picture this many times smaller each way.
+pub BLOOM_SHRINK := 8
+
+## How many texels of the small picture the blur reaches to each side.
+pub BLOOM_TAPS := 12
+
+## The blur's weights for the texel itself and each of the `BLOOM_TAPS` beside
+## it, for a bell curve `sigma` texels wide; all 25 add up to 1.
+pub fn bloom_weights(sigma float) List[float]
+    mut out := [(0.0 - (k * k).to_float() / (2.0 * sigma * sigma)).exp() for k in 0..BLOOM_TAPS + 1]
+    mut sum := out[0]
+    for k in 1..BLOOM_TAPS + 1
+        sum += out[k] * 2.0
+    for k in 0..BLOOM_TAPS + 1
+        out[k] = out[k] / sum
+    out
+
+## What a renderer needs to add a `w` by `h` picture's glow, or `none` when the
+## scene asks for none: 32 floats, `threshold`, `strength`, `w`, `h`, the small
+## picture's width and height, two zeros where a renderer puts the way a blur
+## runs, the 13 `bloom_weights`, then zeros. The curve is `radius * h` pixels
+## wide, held to between 0.5 and 6 texels of the small picture.
+pub fn Scene.bloom_block(self, w int, h int) List[float]?
+    how := self.bloom else return none
+    if how.strength <= 0.0 or how.radius <= 0.0 or how.threshold >= 1.0
+        return none
+    sigma := (how.radius * h.to_float() / BLOOM_SHRINK.to_float()).max(0.5).min(6.0)
+    mut out := [
+        how.threshold.max(0.0),
+        how.strength,
+        w.to_float(),
+        h.to_float(),
+        ((w + BLOOM_SHRINK - 1) / BLOOM_SHRINK).to_float(),
+        ((h + BLOOM_SHRINK - 1) / BLOOM_SHRINK).to_float(),
+        0.0,
+        0.0,
+    ]
+    out.extend(bloom_weights(sigma))
+    out.extend([0.0 for _ in 0..11])
+    out
