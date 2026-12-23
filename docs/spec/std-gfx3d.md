@@ -563,6 +563,11 @@ seen from `at`, six square pictures `size` pixels a side in the order
 scene's own ambient occlusion and bloom left out. Nothing nearer `at` than
 `near` is drawn, which leaves out a thing that stands there. It draws six
 frames and reads them back, so it is for now and then, not for every frame.
+`renderer.capture_side(scene, at, side, size: 128, near: 0.1)` is one of the
+six, `side` from 0 to 5, so that a game can draw one a frame and hand the six
+to `update_environment` after the last. A GPU keeps what it made for the
+frames of one other size, so the game's own frames build nothing again after
+a side.
 `Scene.reflections`, a handle of `add_environment`, is what shiny surfaces
 mirror in place of `environment`, at the copy their gloss asks for, while
 `environment` stays what `Scene.sky` shows (std.gfx3d.56);

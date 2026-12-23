@@ -345,6 +345,19 @@ struct Shade
     ## `bent_pipelines` makes them.
     bent List[int]
 
+## The lamps' pipelines with the code of some of the effects in
+## `gfx3d.Scene.lit_extras` (`mask`): made for the first frame that uses that
+## set, so that a frame without an effect runs shaders without its code.
+struct LitSet
+    mask int
+    solid int
+    clear int
+    layered int
+    bent_solid int
+    bent_clear int
+    ## As `Vulkan.painted`, one four for each shader.
+    painted List[List[int]]
+
 ## What ambient occlusion needs (std.gfx3d.45), made for the first frame that
 ## asks for it. Between the solid items and the rest of the frame it takes
 ## three render passes: the depth at each pixel's middle (`depths`), each
@@ -438,6 +451,12 @@ pub struct Vulkan
     ## What shadows need, made for the first frame that has them.
     shade Shade?
     target Target?
+    ## The target of the size drawn before this one, with its ambient
+    ## occlusion and bloom: a frame of another size now and then, such as a
+    ## side of `capture`, does not make the game's own be built again.
+    other Target? = none
+    other_creases Creases? = none
+    other_glow Glow? = none
     loaded List[Loaded]
     ## What a fragment shader reads a texture through (std.gfx3d.17): one for
     ## each anisotropy 1, 2, 4, 8 and 16 (std.gfx3d.31).
@@ -498,6 +517,13 @@ pub struct Vulkan
     creases Creases? = none
     glow Glow? = none
     beams Beams? = none
+    other_beams Beams? = none
+    ## Each shader's code, for the pipelines of `lit_sets`.
+    codes List[List[int]] = []
+    lit_sets List[LitSet] = []
+    ## Which of `lit_sets` the frame being drawn uses; -1 for the pipelines
+    ## with none of the effects.
+    lit_now int = -1
     ## The render passes of frames in parts: what `part` keys them by, then the pass.
     parts List[int] = []
 
@@ -855,6 +881,7 @@ fn make_pipeline(
     glows bool = false,
     layered bool = false,
     paint List[int] = [],
+    extras int = 0,
 ) int ! VulkanError
     clear := kind == Kind.Clear
     depth_only := kind == Kind.Map or kind == Kind.CutMap
@@ -870,6 +897,7 @@ fn make_pipeline(
             layered: layered,
             code: paint,
             covered: covered,
+            extras: extras,
         )
     elif glows
         fs_words = spirv.glow_fragment_words()
@@ -1524,8 +1552,48 @@ fn Vulkan.drop_target(mut self)
         vkFreeMemory(self.device, t.readback.memory, 0)
     self.target = none
 
-## The target of a `w` by `h` frame, made anew when the size changes.
+## Lets go of the targets of both sizes kept.
+fn Vulkan.drop_targets(mut self)
+    self.drop_target()
+    creases := self.creases
+    glow := self.glow
+    beams := self.beams
+    self.target = self.other
+    self.creases = self.other_creases
+    self.glow = self.other_glow
+    self.beams = self.other_beams
+    self.other = none
+    self.other_creases = none
+    self.other_glow = none
+    self.other_beams = none
+    self.drop_target()
+    if beams != none
+        self.beams = beams
+    # Their pipelines stay for the next window.
+    if creases != none
+        self.creases = creases
+    if glow != none
+        self.glow = glow
+
+## The target of a `w` by `h` frame, made anew when the size is neither this
+## one's nor the one before it.
 fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
+    if t := self.target
+        if t.w == w and t.h == h
+            return t
+    # The size before this one is kept: two sizes taking turns build nothing.
+    was := self.target
+    was_creases := self.creases
+    was_glow := self.glow
+    was_beams := self.beams
+    self.target = self.other
+    self.creases = self.other_creases
+    self.glow = self.other_glow
+    self.beams = self.other_beams
+    self.other = was
+    self.other_creases = was_creases
+    self.other_glow = was_glow
+    self.other_beams = was_beams
     if t := self.target
         if t.w == w and t.h == h
             return t
@@ -2240,6 +2308,73 @@ pub fn Vulkan.add_shader(mut self, code List[int]) ! VulkanError
                 )?,
             )
     self.painted.push(four)
+    self.codes.push(code)
+
+## Chooses the lamps' pipelines for `scene`: those with the code of just the
+## effects it uses, made when a frame first asks for that set.
+fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
+    mask := scene.lit_extras()
+    self.lit_now = -1
+    if mask == 0
+        return
+    for i in 0..self.lit_sets.len()
+        if self.lit_sets[i].mask == mask
+            self.lit_now = i
+    made := self.shading()?
+    if self.lit_now < 0
+        mut five := List[int]()
+        for kind, layered, bends in [
+            (Kind.Solid, false, false),
+            (Kind.Clear, false, false),
+            (Kind.Solid, true, false),
+            (Kind.Solid, false, true),
+            (Kind.Clear, false, true),
+        ]
+            five.push(
+                make_pipeline(
+                    self.device,
+                    made.layout,
+                    self.render_pass,
+                    kind,
+                    true,
+                    lit: true,
+                    bends: bends,
+                    glows: self.glows,
+                    layered: layered,
+                    extras: mask,
+                )?,
+            )
+        self.lit_sets.push(LitSet(
+            mask: mask,
+            solid: five[0],
+            clear: five[1],
+            layered: five[2],
+            bent_solid: five[3],
+            bent_clear: five[4],
+            painted: [],
+        ))
+        self.lit_now = self.lit_sets.len() - 1
+    # A shader added since the set was made.
+    while self.lit_sets[self.lit_now].painted.len() < self.codes.len()
+        code := self.codes[self.lit_sets[self.lit_now].painted.len()]
+        mut four := List[int]()
+        for bends in [false, true]
+            for kind in [Kind.Solid, Kind.Clear]
+                four.push(
+                    make_pipeline(
+                        self.device,
+                        made.layout,
+                        self.render_pass,
+                        kind,
+                        true,
+                        lit: true,
+                        bends: bends,
+                        glows: self.glows,
+                        paint: code,
+                        extras: mask,
+                    )?,
+                )
+        self.lit_sets[self.lit_now].painted.push(four)
 
 ## Writes the frame's block.
 fn Vulkan.set_lamps(
@@ -2537,6 +2672,9 @@ fn Vulkan.record(
     if made := shade
         solid = if lamps then made.lit_pipeline else made.pipeline
         glass = if lamps then made.lit_clear_pipeline else made.clear_pipeline
+        if lamps and self.lit_now >= 0
+            solid = self.lit_sets[self.lit_now].solid
+            glass = self.lit_sets[self.lit_now].clear
         layout = made.layout
         i64_at(sets, 0, made.set)
     cb := self.command
@@ -2632,15 +2770,23 @@ fn Vulkan.record(
             if made := shade
                 if run.bends
                     chosen = made.bent[(if lit then 4 else 2) + (if item.alpha < 1.0 then 1 else 0)]
+                    if lit and self.lit_now >= 0
+                        extra := self.lit_sets[self.lit_now]
+                        chosen = if item.alpha < 1.0 then extra.bent_clear else extra.bent_solid
                 elif item.layers != none
                     chosen = made.layered_pipeline
+                    if self.lit_now >= 0
+                        chosen = self.lit_sets[self.lit_now].layered
                 elif lamps and not lit
                     chosen = if item.alpha < 1.0 then made.clear_pipeline else made.pipeline
                     if item.emissive != none and made.glow_pipeline != 0
                         chosen = made.glow_pipeline
             if at := item.shader
                 if at < self.painted.len()
-                    chosen = self.painted[at][(if run.bends then 2 else 0) + (if item.alpha < 1.0 then 1 else 0)]
+                    which := (if run.bends then 2 else 0) + (if item.alpha < 1.0 then 1 else 0)
+                    chosen = self.painted[at][which]
+                    if self.lit_now >= 0
+                        chosen = self.lit_sets[self.lit_now].painted[at][which]
             if chosen != current
                 current = chosen
                 vkCmdBindPipeline(cb, 0, current)
@@ -2784,6 +2930,7 @@ pub fn Vulkan.draw(
     c2 := time.mono_ns()
     plan := self.plan(scene)?
     c3 := time.mono_ns()
+    self.choose_lit(scene)?
     if needs_frame(scene, plan) or scene.shafts()
         self.set_lamps(scene, squares, lm)?
     if scene.light.shadows
@@ -4067,7 +4214,7 @@ pub fn Vulkan.detach(mut self)
         vkDestroyBuffer(self.device, win.overlay.buffer, 0)
         vkFreeMemory(self.device, win.overlay.memory, 0)
     self.window = none
-    self.drop_target()
+    self.drop_targets()
 
 ## Draws `scene` and shows it in the attached window at its next refresh. The
 ## pixels stay on the GPU. A frame the window cannot take just now (minimised,
@@ -4137,6 +4284,7 @@ pub fn Vulkan.present(
     lm := self.light_of(meshes, scene, self.places)
     squares := self.squares_of(meshes, scene, lm, self.places)
     plan := self.plan(scene)?
+    self.choose_lit(scene)?
     if needs_frame(scene, plan) or scene.shafts()
         self.set_lamps(scene, squares, lm)?
     if scene.light.shadows
