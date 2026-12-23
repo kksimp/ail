@@ -471,8 +471,13 @@ draws this one. At most one frame is under way: the next `show` waits for it,
 as does anything that changes or frees what it reads (a mesh or texture being
 replaced or removed, another `render`, a resize, `close`). `renderer.timings()`
 there is the last frame the GPU finished, one behind, and `none` after the first
-`show`. `render`, `render_to`, copied frames and macOS still wait for their own
-frame. *(ADR 1692)*
+`show`. `render`, `render_to` and copied frames still wait for their own
+frame. On macOS a view's surface must not be shown before its frame is drawn,
+so with `AIL_3D_FRAMES=ahead` a frame is given to the GPU by one `show` and
+shown at the host's next answer, one refresh later, when `tick` has waited for
+it; the first frame, and any frame while no surface is on screen, is waited
+for as before. Without the variable macOS waits for each frame: the default
+changes once this has run on a Mac. *(ADR 1692)*
 
 **std.gfx3d.35** — `view.resize(w, h)` makes the view `w` by `h` points from the
 next `show`. That `show` first lets go of everything made for the old size (the

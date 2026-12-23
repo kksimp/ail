@@ -660,20 +660,30 @@ pub fn Renderer.can_upscale(self) bool
     device := self.gpu else return false
     device.enlarges
 
+## The frame `render_shared` gave the GPU with `ahead` and has not waited for
+## (std.gfx3d.64): its command buffer for `metal.keep_flight` and
+## `metal.landed`, or 0.
+pub fn Renderer.under_way(self) int
+    device := self.gpu else return 0
+    device.under_way()
+
 ## Draws `scene`, `w` by `h`, into `target`, with no copy through the program.
-## A larger `target` gets the picture enlarged, where `can_upscale()`.
+## A larger `target` gets the picture enlarged, where `can_upscale()`. With
+## `ahead` the call returns once the GPU has the frame, and `target` must not
+## be shown before `under_way()` has finished (std.gfx3d.64).
 pub fn Renderer.render_shared(
     mut self,
     scene gfx3d.Scene,
     w int,
     h int,
     target metal.Shared,
+    ahead bool = false,
 ) ! RenderError
     if self.gpu == none
         return RenderError(why: "std.gfx3d.9: there is no GPU")
     if self.changes(scene)
-        return self.share(self.live(scene), w, h, target)?
-    self.share(scene, w, h, target)?
+        return self.share(self.live(scene), w, h, target, ahead)?
+    self.share(scene, w, h, target, ahead)?
 
 ## Draws `scene_shown`, which is `Renderer.live` of the scene asked for, into
 ## a shared surface.
@@ -683,12 +693,21 @@ fn Renderer.share(
     w int,
     h int,
     target metal.Shared,
+    ahead bool,
 ) ! RenderError
     mut why := ""
     mut failed := false
     if gpu := self.gpu
         mut device := gpu
-        device.draw_shared(self.meshes, self.textures, scene_shown, w, h, target) else err
+        device.draw_shared(
+            self.meshes,
+            self.textures,
+            scene_shown,
+            w,
+            h,
+            target,
+            ahead: ahead,
+        ) else err
             failed = true
             why = err.why
         self.last = device.timings
