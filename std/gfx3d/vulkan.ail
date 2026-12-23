@@ -1922,6 +1922,8 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
         for memory in old.memories
             vkFreeMemory(self.device, memory, 0)
     self.loaded[handle] = self.buffers_of(mesh)?
+    # Its box may differ: every item is placed again.
+    self.places.from.clear()
 
 ## The numbers of `order` whose mesh is there to draw.
 fn Vulkan.drawable(self, scene gfx3d.Scene, order List[int]) List[int]
@@ -1949,30 +1951,18 @@ fn Vulkan.light_of(
         spans: spans,
     )
 
-## How far a frame's casters reach across and along the light, worked out once
-## for the light's matrix and the squares of its shadow map.
-fn Vulkan.spans_of(
-    self,
-    meshes List[gfx3d.Mesh],
-    scene gfx3d.Scene,
-    placed gfx3d.Places,
-) List[float]
-    if not scene.light.shadows
-        return []
-    scene.light_spans(
-        meshes,
-        boxes: [(mesh.low, mesh.high) for mesh in self.loaded],
-        placed: placed,
-    )
-
 ## Where a frame's items are, worked out once for its shadow map, its culling
 ## and its records.
-fn Vulkan.place(mut self, scene gfx3d.Scene)
+fn Vulkan.place(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene)
     scene.place(
         mut self.places,
         [(mesh.low, mesh.high) for mesh in self.loaded],
         [mesh.joints > 0 for mesh in self.loaded],
     )
+    # How far each caster reaches across the light, for the light's matrix,
+    # the squares of its shadow map and the choice of casters.
+    if scene.light.shadows
+        scene.reach(mut self.places, meshes)
 
 ## The squares of a frame's shadow map (std.gfx3d.43).
 fn Vulkan.squares_of(
@@ -2005,6 +1995,7 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
         [(mesh.low, mesh.high) for mesh in self.loaded],
         [mesh.joints > 0 for mesh in self.loaded],
         placed: self.places,
+        spans: if scene.light.shadows then self.places.reach else none,
     )
     plan := scene.plan(
         order,
@@ -2983,10 +2974,9 @@ pub fn Vulkan.draw(
     self.begin()?
     self.first_stamp()
     c1 := time.mono_ns()
-    self.place(scene)
-    spans := self.spans_of(meshes, scene, self.places)
-    lm := self.light_of(meshes, scene, self.places, spans)
-    squares := self.squares_of(meshes, scene, lm, self.places, spans)
+    self.place(meshes, scene)
+    lm := self.light_of(meshes, scene, self.places, self.places.reach)
+    squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
     c2 := time.mono_ns()
     plan := self.plan(scene)?
     c3 := time.mono_ns()
@@ -4374,10 +4364,9 @@ pub fn Vulkan.present(
     post := self.post(scene, target)?
     self.begin()?
     self.first_stamp()
-    self.place(scene)
-    spans := self.spans_of(meshes, scene, self.places)
-    lm := self.light_of(meshes, scene, self.places, spans)
-    squares := self.squares_of(meshes, scene, lm, self.places, spans)
+    self.place(meshes, scene)
+    lm := self.light_of(meshes, scene, self.places, self.places.reach)
+    squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
     plan := self.plan(scene)?
     self.choose_lit(scene)?
     if needs_frame(scene, plan) or scene.shafts()
