@@ -1,4 +1,4 @@
-# 1705. K-quant and IQ4_XS prompt rows in 512-bit registers
+# 1705. K-quant, IQ4_XS, Q8_0 and Q4_0 prompt rows in 512-bit registers
 
 - **Status:** Accepted
 - **Date:** 2026-12-23
@@ -23,6 +23,9 @@ Xeon, 4 threads, 425 tokens, 1.5B model) were at 0.59 for IQ4_XS, 0.74 for Q6_K 
   group is a `vpbroadcastd` against the run's 64 bytes, so a `vpdpbusd` is 64 products.
 - Q4_K's scale products need no `vpmulld` (two operations on one port at this width): a sub-block's sum starts at `-7 xs`, `xs` its
   activation sum, so it fits a word for any bytes, and one `vpdpwssd` adds it times the scale. `7 scale xs` is added with the mins.
+- One run of 16 tokens of `rows_q8_0_s` and `rows_q4_0_s` goes the same way in `rt.vec_rq80fz` and `rt.vec_rq84fz`
+  (kernels_rq8kz.ail), whose sums start at `-128 xs` and `-8 xs`. These fold once a block of 32 columns, so the 16 singles of
+  `acc` stay in a register a row over a tile of 16 blocks.
 - The EVEX encodings are in compiler/x64/asm_evex.ail, checked against objdump by the `asm` suite.
 - The kernels use zmm0 to zmm5 and zmm16 to zmm31, so nothing has to be saved on Windows.
 
@@ -37,9 +40,14 @@ runs, tokens a second. Logits byte-identical.
 | Q6_K | 145 | 172 | 1.18 | 179 |
 | Q5_K_M | 154 | 188 | 1.22 | 188 |
 | IQ4_XS | 144 | 200 | 1.38 | 213 |
+| Q8_0 | 103 | 169 | 1.64 | 61 |
+| Q4_0 | 101 | 172 | 1.71 | 113 |
 
-Not measured: AMD's Zen 4 (which splits a 512-bit operation in two) and Zen 5, and Intel CPUs that lower their clock for
-512-bit work.
+The last two rows are one binary with `AIL_ZMM=0` and `1`, on another day.
+
+Not measured: AMD's Zen 4 and Zen 5, and Intel CPUs that lower their clock for 512-bit work. There is no rule by CPU family.
+uops.info gives a 512-bit `vpdpbusds` one a cycle on Zen 4 and two on Zen 5, and a 256-bit one two a cycle on both, so Zen 4 has the
+same products a cycle either way and fewer instructions, and Zen 5 twice the products.
 
 ## Rejected
 

@@ -1,10 +1,10 @@
-# type.bytes.98, type.bytes.80, type.bytes.69: `rows_q4_k_s`, `rows_q5_k_s`, `rows_q6_k_sb` and `rows_iq4_xs_k` for 9 to 40
+# type.bytes.98, type.bytes.80, type.bytes.69: `rows_q4_k_s`, `rows_q5_k_s`, `rows_q6_k_sb`, `rows_iq4_xs_k`, `rows_q8_0_s` and `rows_q4_0_s` for 9 to 40
 # tokens (on x86-64 with AVX-512 rows in eights run in 512-bit registers, `AIL_ZMM=0` the 256-bit kernels) give each token the
 # floats it gets alone, for rows that are and aren't a multiple of 8 and for bytes at the ends of their ranges: weights and
 # scales of all zeros or all ones against activations of -128 or 127, where the kernels' sums are largest.
 
-KINDS := ["q4_k_s", "q5_k_s", "q6_k_sb", "iq4_xs_k"]
-SIZES := [144, 176, 210, 136]
+KINDS := ["q4_k_s", "q5_k_s", "q6_k_sb", "iq4_xs_k", "q8_0_s", "q4_0_s"]
+SIZES := [144, 176, 210, 136, 272, 144]
 
 fn next(x int) int
     x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
@@ -31,7 +31,12 @@ fn blocks(kind int, mode int, n int, seed int) bytes
         body := size * b
         same := mode == 1 and b % 2 == 0
         for j in 0..size
-            half := if kind == 2 then j >= 208 elif kind == 3 then j < 2 else j < 4
+            half := match kind
+                2 => j >= 208
+                3 => j < 2
+                4 => j % 34 < 2
+                5 => j % 18 < 2
+                _ => j < 4
             if half
                 if j % 2 == 0
                     out.push_f16_le(halves[(b + j) % 6])
@@ -53,12 +58,18 @@ fn acts(mode int, t int, n int) bytes
         return bytes.from_list(xs)
     bytes.from_list(gen(0, n, 100 + t))
 
+## `rows_q8_0_s` and `rows_q4_0_s`'s `cx`: a number of its own for each `sx`.
+fn cxs(sx List[float]) List[float]
+    [0.75 - 3.0 * s for s in sx]
+
 fn call(kind int, mut ys List[float], w bytes, xt bytes, sx List[float], nb int, rows int)
     match kind
         0 => ys.rows_q4_k_s(w, xt, sx, [], nb, 0, rows)
         1 => ys.rows_q5_k_s(w, xt, sx, [], nb, 0, rows)
         2 => ys.rows_q6_k_sb(w, xt, sx, nb, 0, rows)
-        _ => ys.rows_iq4_xs_k(w, xt, sx, [], nb, 0, rows)
+        3 => ys.rows_iq4_xs_k(w, xt, sx, [], nb, 0, rows)
+        4 => ys.rows_q8_0_s(w, xt, sx, cxs(sx), nb * 8, 0, rows)
+        _ => ys.rows_q4_0_s(w, xt, sx, cxs(sx), nb * 8, 0, rows)
 
 ## The tokens in runs of 16, each run in the lanes of its own count.
 fn lanes(all bytes, xk int, k int) bytes
@@ -76,7 +87,9 @@ fn case(kind int, mode int, k int, rows int, nb int) bool
     mut all := bytes.from_list([])
     for t in 0..k
         all = all.concat(acts(mode, t, xk))
-    sx := [((i * 37 + 11) % 101 - 50).to_float() / 1024.0 for i in 0..nb * k]
+    # Q8_0 and Q4_0 have one `sx` a block of 32.
+    ns := if kind >= 4 then 8 * nb else nb
+    sx := [((i * 37 + 11) % 101 - 50).to_float() / 1024.0 for i in 0..ns * k]
     mut ys := List[float]()
     call(kind, mut ys, w, lanes(all, xk, k), sx, nb, rows)
     if ys.len() != rows * k
@@ -88,7 +101,7 @@ fn case(kind int, mode int, k int, rows int, nb int) bool
             mut y1,
             w,
             all[t * xk..(t + 1) * xk].block_i8(xk),
-            [sx[b * k + t] for b in 0..nb],
+            [sx[b * k + t] for b in 0..ns],
             nb,
             rows,
         )
@@ -98,10 +111,11 @@ fn case(kind int, mode int, k int, rows int, nb int) bool
     true
 
 fn main()
-    for kind in 0..4
+    for kind in 0..6
         mut ok := true
         for mode in 0..2
-            for k in [9, 16, 32, 40]
+            # Q8_0 and Q4_0 take one run of tokens a call.
+            for k in (if kind >= 4 then [9, 16] else [9, 16, 32, 40])
                 for rows in [8, 13, 40]
                     for nb in [1, 4]
                         if not case(kind, mode, k, rows, nb)
