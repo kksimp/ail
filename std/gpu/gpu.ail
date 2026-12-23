@@ -49,6 +49,8 @@ struct LibCache
     srcs List[str]
     libs List[int]
     tr List[msl.Library] = []
+    ## The kernels `translate` made ahead of their pipelines.
+    made List[Made] = []
     ## CUDA (std.gpu.61): the device memory of the argument blocks and its host copy, kept between commands and grown.
     arena int = 0
     arena_host int = 0
@@ -346,7 +348,7 @@ fn Buffer.put(self, xs List[u8])
     b := bytes.from_list(xs)
     if self.vk_local()
         unsafe
-            self.vk_staged_in(0, gpu_vec_addr(b), b.len())
+            self.vk_staged_in(0, b, 0, b.len())
         return
     unsafe
         self.copy_from(0, gpu_vec_addr(b), b.len())
@@ -401,11 +403,61 @@ pub fn Buffer.write_i32(self, xs List[int])
 pub fn Buffer.read_i32(self, n int) List[int]
     self.take(n * 4).i32s_le(0, n)
 
+## A kernel of an MSL source translated ahead of its pipeline (`Device.translate`): the SPIR-V, on CUDA the PTX text, and in
+## `why` what failed.
+struct Made
+    source str
+    entry str
+    kernels List[msl.Kernel]
+    text str
+    why str
+
+fn make_kernel(source str, entry str, mma int, cuda bool, cc int) Made
+    lib := msl.compile(source) else e
+        return Made(source: source, entry: entry, kernels: [], text: "", why: e.why)
+    k := lib.with_mma(mma).kernel(entry) else e
+        return Made(source: source, entry: entry, kernels: [], text: "", why: e.why)
+    text := if cuda
+        cu_text(k.words, cc, false) else e
+            return Made(source: source, entry: entry, kernels: [], text: "", why: "{e}")
+    else
+        ""
+    Made(source: source, entry: entry, kernels: [k], text: text, why: "")
+
+fn listed(ks List[(str, str)], k (str, str)) bool
+    for t in ks
+        if t.0 == k.0 and t.1 == k.1
+            return true
+    false
+
+## Translates the kernels `(MSL source, entry)` on every core and keeps them, so `pipeline` of the same two only loads
+## them (std.gpu.4). For a program that opens many kernels: a large one takes tens of milliseconds to translate. One that
+## does not translate is left to `pipeline`, which says why. On Metal nothing happens: the system compiles the source.
+pub fn Device.translate(self, kernels List[(str, str)])
+    if self.vk == 0 and self.cu == 0
+        return
+    mut fresh := List[(str, str)]()
+    for k in kernels
+        if not self.libs.made.any(|m| m.source == k.0 and m.entry == k.1) and not listed(fresh, k)
+            fresh.push(k)
+    mma := self.msl_mma()
+    cuda := self.cu != 0
+    cc := self.cc
+    for m in [make_kernel(k.0, k.1, mma, cuda, cc) par for k in fresh]
+        if m.why == ""
+            self.libs.made.push(m)
+
 ## Compiles the MSL `source` and makes a pipeline of its kernel `entry`
 ## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text. A source this device already compiled is not
 ## compiled again: its library is kept for the device's life.
 pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
     if self.vk != 0 or self.cu != 0
+        for m in self.libs.made
+            if m.source == source and m.entry == entry
+                k := m.kernels[0]
+                if self.cu != 0
+                    return self.cu_msl_load(k, m.text)
+                return self.vk_msl_pipeline(k)
         for i in 0..self.libs.srcs.len()
             if self.libs.srcs[i] == source
                 return Library(lib: 0, tr: [self.libs.tr[i]]).pipeline(self, entry)
@@ -960,15 +1012,57 @@ pub fn Device.upload_range(self, data bytes, off int, n int) Buffer ! GpuError
     b.put_range(0, data, off, n)
     b
 
+## Bytes `put_range` reads ahead of a copy, and bytes one task of it reads.
+AHEAD_BYTES := 67108864
+AHEAD_PART := 1048576
+## The smallest page of the hosts.
+AHEAD_PAGE := 4096
+
+## One byte of every page of the `n` bytes of `data` from `off`, added up.
+fn page_sum(data bytes, off int, n int) int
+    mut s := 0
+    for i in 0..(n + AHEAD_PAGE - 1) / AHEAD_PAGE
+        s += data[off + i * AHEAD_PAGE].to_int()
+    s
+
+## Longer than this for the last `AHEAD_PART` bytes, and the file is still on a slow disk.
+AHEAD_SLOW_NS := 4000000
+
+## Reads the `n` bytes of `data` from `off` on every core, a byte a page. The first read of a mapped file's page is a
+## fault, and one core takes them slower than the bus to a card moves the bytes. Bytes that a slow disk has yet to give
+## are left to the copy, which reads them in order: many cores at once would have the disk seek between them.
+fn read_ahead(data bytes, off int, n int) int
+    parts := (n + AHEAD_PART - 1) / AHEAD_PART
+    t0 := time.mono_ns()
+    last := page_sum(data, off + (parts - 1) * AHEAD_PART, n - (parts - 1) * AHEAD_PART)
+    if time.mono_ns() - t0 > AHEAD_SLOW_NS
+        return last
+    sums := [page_sum(data, off + i * AHEAD_PART, AHEAD_PART) par for i in 0..parts - 1]
+    last + sums.sum()
+
 ## Copies the `n` bytes of `data` from `off` into the buffer at byte `at`, with one `memmove` (std.gpu.54): the parts of
-## a stacked matrix from the ranges of a mapped file.
+## a stacked matrix from the ranges of a mapped file. A large copy to a card reads the bytes ahead on every core.
 pub fn Buffer.put_range(self, at int, data bytes, off int, n int)
     inside := off >= 0 and n >= 0 and off + n <= data.len()
     assert(inside, "std.gpu.54: the range is inside the bytes")
     assert(at >= 0 and at + n <= self.size, "std.gpu.54: the copy fits the buffer")
+    if n > AHEAD_BYTES
+        and self.plain()
+        and not self.vk_local()
+        and (env.get("AIL_GPU_AHEAD") else "") != "0"
+        mut done := 0
+        while done < n
+            k := (n - done).min(AHEAD_BYTES)
+            _ := read_ahead(data, off + done, k)
+            self.put_part(at + done, data, off + done, k)
+            done += k
+        return
+    self.put_part(at, data, off, n)
+
+fn Buffer.put_part(self, at int, data bytes, off int, n int)
     if n > 0 and self.vk_local()
         unsafe
-            self.vk_staged_in(at, gpu_vec_addr(data) + off, n)
+            self.vk_staged_in(at, data, off, n)
         return
     if n > 0
         unsafe
@@ -4158,9 +4252,10 @@ pub fn Device.force_local(self)
 ## The bytes a staging buffer holds at a time (std.gpu.59).
 VK_STAGE_BYTES := 67108864
 
-## Copies the `n` bytes at the host address `src` into this device-memory buffer from byte `at`, through a mapped staging
+## Copies the `n` bytes of `data` from `off` into this device-memory buffer from byte `at`, through a mapped staging
 ## buffer of at most `VK_STAGE_BYTES` (std.gpu.59). Kernels submitted later see the bytes.
-fn Buffer.vk_staged_in(self, at int, src int, n int)
+fn Buffer.vk_staged_in(self, at int, data bytes, off int, n int)
+    ahead := n > VK_STAGE_BYTES and (env.get("AIL_GPU_AHEAD") else "") != "0"
     st := Device(
         dev: self.dev,
         queue: vk_st(self.vk, 3),
@@ -4174,8 +4269,10 @@ fn Buffer.vk_staged_in(self, at int, src int, n int)
     mut done := 0
     while done < n
         k := (n - done).min(VK_STAGE_BYTES)
+        if ahead
+            _ := read_ahead(data, off + done, k)
         unsafe
-            vk_copy(stage.base, src + done, k)
+            vk_copy(stage.base, gpu_vec_addr(data) + off + done, k)
         vk_transfer(self.vk, stage.obj, self.obj, 0, at + done, k, true) else
             assert(false, "std.gpu.59: the staging copy to the device failed")
             return
@@ -5513,6 +5610,10 @@ fn Device.cu_pipeline(
 ) Pipeline ! GpuError
     text := cu_text(code, self.cc, block) else e
         return GpuError(why: "{e}")
+    self.cu_load(text, nbufs, nconsts, local)
+
+## The kernel of the PTX `text`, compiled and loaded by the driver.
+fn Device.cu_load(self, text str, nbufs int, nconsts int, local int) Pipeline ! GpuError
     unsafe
         cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
         log := vk_rec(CU_LOG / 8)
@@ -5842,7 +5943,13 @@ fn Device.cu_drop_graphs(self)
 ## A pipeline of a kernel translated from MSL (std.gpu.61) on CUDA: its SPIR-V translated again, to PTX (std.gpu.58). The
 ## block's threads are the job's, and SIMD groups are warps.
 fn Device.cu_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
-    mut p := self.cu_pipeline(k.words, k.nbufs, k.nconsts, 64, false)?
+    text := cu_text(k.words, self.cc, false) else e
+        return GpuError(why: "{e}")
+    self.cu_msl_load(k, text)
+
+## The same from the kernel's PTX `text`.
+fn Device.cu_msl_load(self, k msl.Kernel, text str) Pipeline ! GpuError
+    mut p := self.cu_load(text, k.nbufs, k.nconsts, 64)?
     p.msl = self.cu_flags((if k.grouped then 1 else 0) + (if k.simd then 2 else 0))
     p
 

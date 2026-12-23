@@ -33,7 +33,13 @@ the MSL `source` and makes a pipeline of its kernel `entry`. A compile error,
 or a missing kernel, is a `GpuError` that starts `std.gpu.4` and carries the
 Metal compiler's text. `p.release()` frees it. A source the device already
 compiled is not compiled again: its library is kept for the device's life, so
-the pipelines of one source cost one compile. *(ADR 1319)*
+the pipelines of one source cost one compile. `dev.translate(kernels)`, on
+Vulkan and CUDA, translates a list of `(source, entry)` on every core and keeps
+the results, so `pipeline` of the same two only loads them; a kernel that does
+not translate is left to `pipeline`, which says why. `dense.open`, `conv.open`
+and `conv.open2` do it for their own kernels, and `dense.kernels(dev, kind)` and
+`conv.kernels2(dev, kind)` give them to translate several modules' together.
+*(ADR 1319, ADR 1705)*
 
 **std.gpu.5** — `Device.run(p, bufs, consts, n) ! GpuError` runs `p` over `n`
 threads and waits for it to finish. `bufs` are bound to buffer indices
@@ -810,7 +816,8 @@ fn main() ! gpu.GpuError
 ```
 
 **std.gpu.54** — *(experimental)* Weights from a mapped file with no `bytes` copies. `dev.upload(data)` copies `data` into
-the new buffer with one `memmove`. `dev.upload_range(data, off, n)` is a buffer holding the `n` bytes of `data` from `off`,
+the new buffer with one `memmove`; a copy of more than 64 MB to a card's own memory reads each part's pages on every core
+first, so a mapped file's page faults do not hold up the bus (not a part a slow disk has yet to give: that is read in order; `AIL_GPU_AHEAD=0` leaves it all out). `dev.upload_range(data, off, n)` is a buffer holding the `n` bytes of `data` from `off`,
 copied the same way, and `buf.put_range(at, data, off, n)` copies them into `buf` at byte `at`; a range outside `data` or a
 copy past the end of `buf` traps. `dev.map_range(view, off, n)` is a buffer over the same bytes: where `view` is a whole
 `fs.map` or `fs.map_shared` view (std.fs.36, std.fs.56), the device is Metal and `off` is a multiple of 16, it is the
@@ -1165,7 +1172,7 @@ magnitudes in the tests' shapes, for f16 and for bf16. With `half` the activatio
 on devices with cooperative matrices (`dev.coop_matrix()`, std.gpu.61), an NVIDIA card's tensor cores under CUDA and Vulkan; elsewhere `half` changes nothing.
 `split` also takes the tensor cores, with nearly all of f32's digits: an activation is multiplied as two halves, its first 11 bits and the
 rest rounded to half precision, so 22 of its 24 bits (at best to 2^-25), sums are f32 and f16 weights exact, within 4e-6 of that sum; bf16 weights are rounded
-to half, and an activation beyond 65504 is not finite. Elsewhere, Metal included, `split` changes nothing. `half` and `split` together are not a kind. With `gelu` the result is
+to half, and activations must stay within 65504 (one beyond it may give a sum that is not finite). Elsewhere, Metal included, `split` changes nothing. `half` and `split` together are not a kind (a trap). With `gelu` the result is
 `gelu(sum + bias)`. A product makes tiles, `p.tiles`, of a size chosen by `ntok`: on Metal 8 tokens by 128 rows up to 8 tokens and
 32 by 64 above, on CUDA and Vulkan 32 by 32 up to 64 tokens, 64 by 64 up to 256
 and 128 by 128 above, and on tensor cores 64 by 64 up to 256 tokens and 64 by 128 above. There the environment variable `AIL_GPU_TILE=64x128` makes every tile 64 tokens by 128 rows, both multiples of
