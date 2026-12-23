@@ -878,12 +878,14 @@ one `+=` outside nested loops, and lists it builds (`conc.par.16`); any other lo
 or a `ref`, a loop that calls a function value (a local closure), and a loop with fewer than twice as many iterations as the workers
 it would use (`conc.par.17`), runs in order, as does one `conc.par.21` has learned is too small. Its body may read fields, `match`, bind with
 `if x :=`, `x := e else ...` and `a, b := e`, and make tuples, maps, sets and comprehensions; it
-may not use `?`, read a field as `self.f`, or write a field of a variable it doesn't declare.
+may not use `?`, or write a field of a variable it doesn't declare. A field of `self` it reads is captured like a
+local, written `f` or, in a written `par for`, `self.f`.
 A written `par for`, or `par for` comprehension, may walk any list: a list of lists, a new list (`f(n)`, `[a, b]`,
 `xs[a..b]`, a comprehension), or a field or element (`s.rows`) that the body doesn't change. An empty
-`List[T]()`, `Set[T]()` or `Map[K, V]()` in the body belongs to the iteration, as `[]` does.
+`List[T]()`, `Set[T]()` or `Map[K, V]()` in the body belongs to the iteration, as `[]` does. Its body may call
+methods that only read a captured collection (`rows[i].sum()`, `res.is_empty()`, `m.get(k)`, `xs.slice(a, b)`).
 A loop the judge keeps in order may still run its head on the pool (`conc.par.20`).
-*(ADR 0272, ADR 0275, ADR 0911, ADR 0946, ADR 1143, ADR 1668)*
+*(ADR 0272, ADR 0275, ADR 0911, ADR 0946, ADR 1143, ADR 1668, ADR 1699)*
 
 **conc.par.14** — A loop the compiler chose (not a written `par for`) runs
 in order unless its iterations together cost at least 65536 operations, where
@@ -893,7 +895,8 @@ a `/` or `%` 16, or 4 and 6 by an integer literal; on x86-64 a `/` by anything e
 a call 8 plus the cost of the function it names, found the same way; a function that
 reaches itself, or has a loop, counts at least 4096). An iteration of at least 4096 operations sends any loop of two or more
 iterations to the pool, whatever the worker count. A written `par for` whose body calls a
-function counts as that heavy, so it goes to the pool from two iterations. A loop the compiler chose whose work the count has in full
+function, or a read-only collection method whose cost grows with the collection (`sum`, `sorted`, `slice`),
+counts as that heavy, so it goes to the pool from two iterations. A loop the compiler chose whose work the count has in full
 needs 1048576 operations instead, however heavy one iteration is: its body, and every
 function it reaches, has no loop, no recursion, no call of a method other than a
 constant-time read-only one, no call of a function whose body the count does not have, and makes no
@@ -913,7 +916,7 @@ fewer than 16 operations, and when it costs fewer than 256 and an element of a b
 not a number (`int`, `float`, `bool`, `char`, a byte or a sized number): the chunks' lists are
 copied once more when they are joined, and making structs, lists and texts is bound by memory,
 which the pool does not speed up.
-*(ADR 0911, ADR 0987, ADR 1155, ADR 1157)*
+*(ADR 0911, ADR 0987, ADR 1155, ADR 1157, ADR 1699)*
 
 ```ail rules=conc.par.14
 fn main()
@@ -931,12 +934,12 @@ fn main()
 ```
 
 **conc.par.13** — A written `par for` that the native compiler runs in order, because its
-body has a construct the chunked version doesn't take (a `?`, a constructor with a path, a method on a
+body has a construct the chunked version doesn't take (a `?`, a constructor with a path, a method that may change a
 captured list, an assignment to a field of `self`, and so on), prints
 `FILE:LINE:COL: warning[conc.par.13]: `par for V` runs in order: REASON` on standard error
 when the program is built, and `ail check` warns the same way. A `par for` comprehension does the same; one with an `if`
 or that takes each element apart always runs in order. The result is the sequential one. A loop the compiler chose
-says nothing. *(ADR 0911, ADR 1143, ADR 1668)*
+says nothing. *(ADR 0911, ADR 1143, ADR 1668, ADR 1699)*
 
 **conc.par.9** — The pool has at most one thread per hardware thread, up to 64,
 unless the environment variable `AIL_THREADS` sets the number. A region
