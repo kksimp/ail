@@ -1,0 +1,153 @@
+# A CA's extended key usage limits what it may issue (std.net.102): a client
+# certificate from a CA kept to client authentication is accepted, one from a
+# CA kept to server authentication is refused.
+use std.net
+
+fn answer(l net.Listener)
+    while true
+        c := l.accept() else err
+            # A refused handshake is an error too; only a closed listener ends the loop.
+            if err.kind == net.NetKind.Closed
+                return
+            continue
+        c.write("client=`{c.client_name()}`\n") else err
+            c.close()
+            continue
+        c.close()
+
+fn ask(port int, label str, pair net.TlsCert)
+    mut o := net.tls_options()
+    o.server_name = "a.test"
+    o.roots = root_pem()
+    o.client = pair
+    c := net.connect_tls_with("127.0.0.1", port, 20000, o) else err
+        print("{label}: refused")
+        return
+    got := c.read_line() else err
+        print("{label}: refused")
+        return
+    print("{label}: {got else "refused"}")
+    c.close()
+
+fn main() !
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: srv_pem(), key: srv_key())], [])?
+    l.verify_clients(root_pem(), true)?
+    t := spawn answer(l)
+    port := l.addr().split(":")[1].to_int() else 0
+    ask(port, "client-auth CA", net.TlsCert(cert: clients_pem(), key: clients_key()))
+    ask(port, "server-auth CA", net.TlsCert(cert: servers_pem(), key: servers_key()))
+    l.close()
+    t.wait()?
+
+## Valid to 2126; never trusted outside this test.
+fn root_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBXzCCAQWgAwIBAgIUfdXeE9E/MFlSkVMy12QWpwL88IkwCgYIKoZIzj0EAwIw",
+        "HDEaMBgGA1UEAwwRQUlMIEVLVSBUZXN0IFJvb3QwIBcNMjYxMjIyMDE1NDU2WhgP",
+        "MjEyNjExMjkwMTU0NTZaMBwxGjAYBgNVBAMMEUFJTCBFS1UgVGVzdCBSb290MFkw",
+        "EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE45mpdJ2Z+3LMLooQ1TkNxLBtCvzOpQX5",
+        "FVMlNnwdLj24gs4lmLMu+nm5EDHGoL6+/9W8As6YH+qgtbq1QkG8cKMjMCEwDwYD",
+        "VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAYYwCgYIKoZIzj0EAwIDSAAwRQIh",
+        "AMUaHx1Y4jXUJa4WaKROfWro1XU0mosR+rnlBCJkxM5yAiA5YsaN0849ywN57qCT",
+        "LGS6cC7vZkODRJXZSOeHDRFAjQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+fn srv_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBejCCAR+gAwIBAgIUEz7uKgZ2eX5MD3LvFDlH3rIySkgwCgYIKoZIzj0EAwIw",
+        "HDEaMBgGA1UEAwwRQUlMIEVLVSBUZXN0IFJvb3QwIBcNMjYxMjIyMDE1NDU2WhgP",
+        "MjEyNjExMjkwMTU0NTZaMBExDzANBgNVBAMMBmEudGVzdDBZMBMGByqGSM49AgEG",
+        "CCqGSM49AwEHA0IABISYLNHpAj+qo0qxALoBbP7dF5nSI3BSBUXQKpfYjDhyUMkK",
+        "T0mHu66a+9KifQdQweXzB4p+44SrI5TKV7naxeejSDBGMAwGA1UdEwEB/wQCMAAw",
+        "DgYDVR0PAQH/BAQDAgeAMBEGA1UdEQQKMAiCBmEudGVzdDATBgNVHSUEDDAKBggr",
+        "BgEFBQcDATAKBggqhkjOPQQDAgNJADBGAiEA526q7IoAH8fcx9cskDpyVAaIvmR7",
+        "w/zDNUni9muWTocCIQC/tNl0/T01Q+Wxs27jNqdF8xFNpVgmdxErwgr8IBtYnA==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+fn srv_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgW0rXvPlM1QwYaNOr",
+        "fiW5NKBy9Ng3CsFKR+1A/HBk7QuhRANCAASEmCzR6QI/qqNKsQC6AWz+3ReZ0iNw",
+        "UgVF0CqX2Iw4clDJCk9Jh7uumvvSon0HUMHl8weKfuOEqyOUyle52sXn",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
+
+## A client certificate, then its CA, limited to client authentication.
+fn clients_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBaTCCAQ+gAwIBAgIUIaH8sZOy1kwbILu4iPHD4E5CSlMwCgYIKoZIzj0EAwIw",
+        "GTEXMBUGA1UEAwwOQUlMIGNsaWVudHMgQ0EwIBcNMjYxMjIyMDE1NDU2WhgPMjEy",
+        "NjExMjkwMTU0NTZaMBcxFTATBgNVBAMMDGZyb20tY2xpZW50czBZMBMGByqGSM49",
+        "AgEGCCqGSM49AwEHA0IABM8G0r+HjM/q6ZOulQfDyR944iHZBRFh7LX6gyGRfnG/",
+        "l7N6z+JpbomDLWTO0di2eMq0hnQgO1fLLNzjhh30ZuWjNTAzMAwGA1UdEwEB/wQC",
+        "MAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMCMAoGCCqGSM49",
+        "BAMCA0gAMEUCICEeLz/C07XYFaQj36eGnq151LJhzxsHusckwWOVSuTvAiEA0RlF",
+        "zYuzeehVPPNEm9hk6vrJVHMylB8g9d1crry4SDA=",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBcDCCARegAwIBAgIUTQm48PG1tZgKCPx1mJHgQTX8l4gwCgYIKoZIzj0EAwIw",
+        "HDEaMBgGA1UEAwwRQUlMIEVLVSBUZXN0IFJvb3QwIBcNMjYxMjIyMDE1NDU2WhgP",
+        "MjEyNjExMjkwMTU0NTZaMBkxFzAVBgNVBAMMDkFJTCBjbGllbnRzIENBMFkwEwYH",
+        "KoZIzj0CAQYIKoZIzj0DAQcDQgAEv88ANiV6eMpPINkDVOCc8p7U3IwuphxkJ66p",
+        "xIqLj1nuLifZi8amWgeJ0E3mwEEH7sEivyOCSBYZSsu6xRung6M4MDYwDwYDVR0T",
+        "AQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAYYwEwYDVR0lBAwwCgYIKwYBBQUHAwIw",
+        "CgYIKoZIzj0EAwIDRwAwRAIgEFBhkQXDhCiVKp5GQoIFtur6u8+pcMjAlMd7fnIA",
+        "3ugCICflTvo/kdCGzWMkF1cy0z1eK+Z1WLOThmsLpUbnGb9W",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+fn clients_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgx8bQ3luTZU4vfJgX",
+        "pTCx36KJNafymjzOlnxLbPrOxEqhRANCAATPBtK/h4zP6umTrpUHw8kfeOIh2QUR",
+        "Yey1+oMhkX5xv5ezes/iaW6Jgy1kztHYtnjKtIZ0IDtXyyzc44Yd9Gbl",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
+
+## A client certificate, then its CA, limited to server authentication.
+fn servers_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBaDCCAQ+gAwIBAgIUR7mSWVbPhnYsSm87Fn8t+Vqoyi0wCgYIKoZIzj0EAwIw",
+        "GTEXMBUGA1UEAwwOQUlMIHNlcnZlcnMgQ0EwIBcNMjYxMjIyMDE1NDU2WhgPMjEy",
+        "NjExMjkwMTU0NTZaMBcxFTATBgNVBAMMDGZyb20tc2VydmVyczBZMBMGByqGSM49",
+        "AgEGCCqGSM49AwEHA0IABF/PzGGjhK/xuKws/hIGXSbWnzJLT6jPTSZDkhh2kly/",
+        "QUcCcH2ChQMQcxP7N+K2dxp8DmNQm1ZMqDkLdkzZmaGjNTAzMAwGA1UdEwEB/wQC",
+        "MAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMCMAoGCCqGSM49",
+        "BAMCA0cAMEQCIGQw9BQ7C/mJsz8uWnywD43h9+L4FbK8Ip5WDTwYX4oXAiBdK8ZE",
+        "FQpVNEOCeSxyuJ4y21LR3iwDkWr4u/vsRB1vdw==",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBcjCCARegAwIBAgIUBgLALEyOIQnHhLaTe9xWouw7NkgwCgYIKoZIzj0EAwIw",
+        "HDEaMBgGA1UEAwwRQUlMIEVLVSBUZXN0IFJvb3QwIBcNMjYxMjIyMDE1NDU2WhgP",
+        "MjEyNjExMjkwMTU0NTZaMBkxFzAVBgNVBAMMDkFJTCBzZXJ2ZXJzIENBMFkwEwYH",
+        "KoZIzj0CAQYIKoZIzj0DAQcDQgAEifVtTqy4wsBeHrsO6x6n9AyAldOzxDHssqCE",
+        "3Q1pPB+DvFCqM9ABqlHvvjCl9GQkOrS+HarrCcHlCDqjzhS0N6M4MDYwDwYDVR0T",
+        "AQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAYYwEwYDVR0lBAwwCgYIKwYBBQUHAwEw",
+        "CgYIKoZIzj0EAwIDSQAwRgIhAO7869cBlaaRz25ubvn4iV2KaxWsgVFa/SMB3Flq",
+        "EPXiAiEA4MPGuUkcr3aSzx0ygE6KWIWyjz9RulXgGFmcI7H24hA=",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+fn servers_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQggK9BAf9nX/bsjRY5",
+        "cKrHKHEfLNXut7U73ZMTwE0DWyehRANCAARfz8xho4Sv8bisLP4SBl0m1p8yS0+o",
+        "z00mQ5IYdpJcv0FHAnB9goUDEHMT+zfitncafA5jUJtWTKg5C3ZM2Zmh",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

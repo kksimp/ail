@@ -607,7 +607,9 @@ fn main()
 
 **expr.match.14** — A pattern with field names, `Name(f: p, g, ...)`, matches
 the fields it names and takes any value in the others. `f: p` matches field
-`f` with pattern `p`; a bare `g` binds field `g` to a new name `g`. On a
+`f` with pattern `p`; a bare `g` binds field `g` to a new name `g`. A `p`
+that is a plain lower-case name binds the field to that name, as in any other
+field position (`expr.match.13`). On a
 struct value `Name` is the struct's name, and `Point` or `Point(x, y)` (bare
 field names) match every value. On an enum value `Name` is a variant, as in
 `Circle(r: 0)`. Each name MUST be a field of `Name`, at most once, and a
