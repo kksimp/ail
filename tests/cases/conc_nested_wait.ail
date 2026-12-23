@@ -1,0 +1,31 @@
+# Tasks that wait for their own tasks, more of them than the pool has threads, finish
+# (conc.task.4, conc.task.7).
+fn leaf(i int) int
+    i
+
+fn mid(i int) int
+    g := TaskGroup[int]()
+    g.add(spawn leaf(i))
+    xs := g.wait_all() else List[int]()
+    xs.sum()
+
+fn parent(i int) int
+    g := TaskGroup[int]()
+    g.add(spawn mid(i))
+    g.add(spawn mid(1))
+    xs := g.wait_all() else List[int]()
+    xs.sum()
+
+fn one(i int) int
+    t := spawn leaf(i)
+    t.wait() else 0
+
+fn main() !
+    for r in 0..5
+        g := TaskGroup[int]()
+        for i in 0..200
+            g.add(spawn parent(i))
+        h := TaskGroup[int]()
+        for i in 0..200
+            h.add(spawn one(i))
+        print("{g.wait_all()?.sum()} {h.wait_all()?.sum()}")

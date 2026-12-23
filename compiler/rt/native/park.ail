@@ -22,8 +22,11 @@
 ## are reachable through it. A pool word, not a global slot: a runtime built by an older
 ## seed lays out the program's globals where a new slot would be.
 P_PARKB := 816
-## What the word holds when parking is off (`park_worker`); never a heap address.
+## A park block word at or below this is no block: the pool has run no task from a base yet.
 PARK_OFF := 1
+## How often a thread kept in a wait looks whether the pool has run out of threads, when
+## parking is off (`park_keep_watching`), in milliseconds.
+PARK_STARVE_MS := 10
 ## The bytes between a worker's stack top and the base its tasks start at.
 PARK_GAP := 65536
 ## Per worker, from `park block + PW_SZ * index`: the worker loop's context (256 bytes),
@@ -75,6 +78,9 @@ PK_IDLE := 32768
 ## queue's word (not in a readiness set) while they hold such tasks (`park_words_wake`).
 PK_WORDS := 32776
 PK_WIDLE := 32784
+## 1 when parking is off (`AIL_PARK=0`, or Windows without `AIL_PARK=1`): a task then parks
+## only when the pool has no thread left for a queued one (`park_starved`).
+PK_OFF := 32792
 ## The wake table: `PARK_BUCKETS` buckets of two words, a spin lock and the first task
 ## parked on a word whose address falls in the bucket (`park_bucket`).
 PK_HASH := 32832
@@ -171,19 +177,20 @@ fn park_target() bool
     target() != 3 or env_count("AIL_PARK") == 1
 
 ## Worker `idx`'s part of the park block, made on first use; 0 when tasks don't park.
-## `AIL_PARK=0` turns parking off (the word then holds `PARK_OFF`), to compare.
+## `AIL_PARK=0` turns parking off, to compare. Tasks still run from the base then, so that
+## one can park when nothing else could go on (`park_here`).
 fn park_worker(p int, idx int) int
-    if not park_target() or load64(p + P_DET + D_MODE) != 0
+    if load64(p + P_DET + D_MODE) != 0
         return 0
     mut pb := load64(p + P_PARKB)
     if pb == 0
-        made := if env_count("AIL_PARK") == 0 then PARK_OFF else alloc(PK_SZ, KIND_ENV)
+        made := alloc(PK_SZ, KIND_ENV)
+        if not park_target() or env_count("AIL_PARK") == 0
+            store64(made + PK_OFF, 1)
         if atomic_cas(p + P_PARKB, 0, made) == 0
             pb = made
         else
             pb = load64(p + P_PARKB)
-    if pb == PARK_OFF
-        return 0
     w := pb + PW_SZ * idx
     if load64(w + PW_BASE) == 0
         base := (stack_top(p, idx) - PARK_GAP).bit_and(-16)
@@ -219,7 +226,7 @@ fn park_run(p int, idx int, rec int) bool
     ctx_start(load64(w + PW_BASE), fn_addr("rt.park_body"), rec)
     true
 
-## The park block (0 before the pool first runs a task, `PARK_OFF` when parking is off).
+## The park block (0 before the pool first runs a task).
 fn park_block() int
     p := load64(global(TASKS))
     if p == 0 then 0 else load64(p + P_PARKB)
@@ -272,12 +279,41 @@ fn park_futex(a int, v int)
 fn park_keep(a int, v int, ms int, count bool)
     if count
         wait_enter()
-    if ms < 0
+    if park_is_off()
+        park_keep_watching(a, v, ms)
+    elif ms < 0
         futex_wait(a, v)
     else
         futex_wait_timed(a, v, ms)
     if count
         wait_leave()
+
+## Whether parking is off and the caller is a pool worker that could still park if it must.
+fn park_is_off() bool
+    pb := park_block()
+    pb > PARK_OFF and worker_index() >= 0 and load64(pb + PK_OFF) != 0
+
+## `park_keep` with parking off: the same wait, ended early once the pool has no thread for
+## a queued task, so that the caller's next look parks and runs it (conc.task.7: tasks that
+## wait for their own tasks, more of them than there are threads, must still finish).
+fn park_keep_watching(a int, v int, ms int)
+    p := load64(global(TASKS))
+    due := if ms < 0 then 0 else time_mono_ns() + ms * 1000000
+    while atomic_load(a).bit_and(4294967295) == v
+        t0 := time_mono_ns()
+        if due != 0 and t0 >= due or park_starved(p)
+            return
+        mut slice := PARK_STARVE_MS
+        if due != 0 and (due - t0 + 999999) / 1000000 < slice
+            slice = (due - t0 + 999999) / 1000000
+        futex_wait_timed(a, v, slice)
+        # Back before the slice ended: a wake.
+        if time_mono_ns() - t0 < slice * 1000000
+            return
+
+## Whether a task is queued that no thread will take: the pool is at its most and none is idle.
+fn park_starved(p int) bool
+    load64(p + P_HEAD) != 0 and load64(p + P_IDLE) == 0 and load64(p + P_LIVE) >= MAXW
 
 ## The same as `futex_wait_timed(a, v, ms)`: a runtime lock's or a signal's wait in slices.
 ## Parks as `park_futex` does, until the word changes or the time.
@@ -528,7 +564,18 @@ fn park_here() int
         return 0
     if load64(w + PW_HOLD) != 0
         return 0
+    # Parking off: only for a queued task no thread will take, or while this worker already
+    # has parked tasks, which a thread kept here would strand.
+    if load64(pb + PK_OFF) != 0 and not park_has_parked(w) and not park_starved(p)
+        return 0
     w
+
+## Whether worker part `w` holds a parked task.
+fn park_has_parked(w int) bool
+    load64(w + PW_HEAD) != 0
+        or load64(w + PW_WORDS) != 0
+        or load64(w + PW_IO) > 0
+        or load64(w + PW_RDY) != 0
 
 ## A runtime lock that a task may hold across a network or child wait (TLS's and HTTP/2's
 ## write locks, a child's input lock) is taken (`d` 1) or let go (-1). While one is held the task keeps its worker:
