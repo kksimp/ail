@@ -1825,6 +1825,8 @@ struct Feed
     ## The lowest and the highest index.
     least int = 0
     most int = 0
+    ## The bytes written so far.
+    wrote int = 0
 
 ## Most numbers `feed` turns into bytes in one go: they stay in the CPU's cache.
 FEED_RUN := 16384
@@ -1835,7 +1837,8 @@ FEED_RUN := 16384
 ## numbers: one call for each number took three times as long.
 fn feed(mesh gfx3d.Mesh, form Shape, mut cur Feed, mut out List[u8], room int) bool
     limit := mesh.vertex_count()
-    goal := out.len() + room
+    before := out.len()
+    goal := before + room
     while cur.stream < 7 and out.len() < goal
         run := FEED_RUN.min((goal - out.len() + 3) / 4)
         from := cur.at
@@ -1907,12 +1910,13 @@ fn feed(mesh gfx3d.Mesh, form Shape, mut cur Feed, mut out List[u8], room int) b
         else
             out.push_u32_le(0)
             # The next mesh starts on a multiple of 16 bytes.
-            while out.len() % 16 != 0
+            while (cur.wrote + out.len() - before) % 16 != 0
                 out.push(0)
             total = 0
         if cur.at >= total
             cur.stream += 1
             cur.at = 0
+    cur.wrote += out.len() - before
     cur.stream >= 7
 
 ## What the renderer keeps of `mesh` once `cur` has written it whole; its
@@ -1951,6 +1955,7 @@ fn write_mesh(mesh gfx3d.Mesh, form Shape, at int) Loaded
         copy_bytes(at + off, out)
         off += out.len()
         out.clear()
+    assert(off == form.bytes)
     loaded_of(mesh, form, cur)
 
 ## Most bytes of meshes that go to the GPU in one copy command, and the most
