@@ -15,6 +15,7 @@ extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPush() int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPop(pool int)
 extern c "/System/Library/Frameworks/Metal.framework/Metal" fn MTLCreateSystemDefaultDevice() int
+extern c "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" fn CFRelease(object int)
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceCreate(props int) int
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceGetID(surface int) i32
 extern c "/System/Library/Frameworks/IOSurface.framework/IOSurface" fn IOSurfaceCreateMachPort(surface int) i32
@@ -37,71 +38,174 @@ extern c "/usr/lib/libSystem.B.dylib" fn mach_msg(
 pub error struct MetalError "{self.why}"
     pub why str
 
-## The vertex and fragment functions (std.gfx3d.4 and .14 in MSL). `U` is 76
-## floats and a cut-off: view-projection, model and normal matrices, color, light (direction,
-## ambient), (diffuse, glow, 1 with shadows, 1 when red and blue are exchanged)
-## the light's matrix, (shine, gloss, number of point lights) and (the eye, 1)
-## or (the sight's direction, 0). Each point light is (at, reach) and (color).
+## The vertex and fragment functions (std.gfx3d.4 and .14 in MSL). `Frame` is
+## the matrices to clip space and to the light's map, (the eye, 1) or (the
+## sight's direction, 0), and (1 with shadows, 1 when red and blue are
+## exchanged, the number of point lights, the alpha). `Inst` is one record of
+## `gfx3d.Scene.put_instance`. Each point light is (at, reach) and (color).
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct U \{ float4x4 vp; float4x4 model; float4x4 nm; float4 color; float4 light; float4 more; float4x4 lm; float4 material; float4 eye; float4 cut; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; };
+    struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
+    struct Skin \{ float4 joints; float4 weights; };
+    struct Bent \{ float4 at; float3 n; };
     struct Lamp \{ float4 at; float4 color; };
-    struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world; };
-    vertex V mesh_v(uint vid [[vertex_id]],
+    struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world;
+               float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; float3 tint;
+               float3 ambient [[flat]]; float3 sun [[flat]]; };
+    static float3 rgb_of(float packed) \{
+        uint c = uint(packed);
+        return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
+    }
+    static V placed(device const Inst& d, constant Frame& f, float4 p, float3 local, float2 uv,
+                    float3 tint) \{
+        float4 world = d.model * p;
+        V o;
+        o.pos = f.vp * world;
+        o.n = d.n0.xyz * local.x + d.n1.xyz * local.y + d.n2.xyz * local.z;
+        o.s = (f.lm * world).xyz;
+        o.uv = uv;
+        o.world = world.xyz;
+        o.mat = d.mat;
+        o.color = d.color;
+        o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
+        o.tint = tint;
+        o.sun = rgb_of(d.bones.y);
+        o.ambient = (d.color.w - d.bones.w) * rgb_of(d.bones.z) + d.bones.w;
+        return o;
+    }
+    // Where a vertex's four joints take it, each times its weight (std.gfx3d.26).
+    static Bent bend(device const Inst& d, Skin s, device const float4x4* bones, float3 p, float3 n) \{
+        uint base = uint(d.bones.x);
+        float4 at = float4(0.0);
+        float4 turned = float4(0.0);
+        for (int k = 0; k < 4; k++) \{
+            float4x4 joint = bones[base + uint(s.joints[k])];
+            at += (joint * float4(p, 1.0)) * s.weights[k];
+            turned += (joint * float4(n, 0.0)) * s.weights[k];
+        }
+        Bent out;
+        out.at = at;
+        out.n = normalize(turned.xyz);
+        return out;
+    }
+    vertex V mesh_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                     device const packed_float3* p [[buffer(0)]],
                     device const packed_float3* n [[buffer(1)]],
                     device const uint* idx [[buffer(2)]],
-                    constant U& u [[buffer(3)]],
-                    device const packed_float2* uv [[buffer(4)]]) \{
+                    constant Frame& f [[buffer(3)]],
+                    device const packed_float2* uv [[buffer(4)]],
+                    device const Inst* inst [[buffer(5)]],
+                    device const packed_float3* tints [[buffer(8)]]) \{
         uint i = idx[vid];
-        V o;
-        o.pos = u.vp * (u.model * float4(float3(p[i]), 1.0));
-        o.n = (u.nm * float4(float3(n[i]), 0.0)).xyz;
-        o.s = (u.lm * (u.model * float4(float3(p[i]), 1.0))).xyz;
-        o.uv = float2(uv[i]);
-        o.world = (u.model * float4(float3(p[i]), 1.0)).xyz;
-        return o;
+        return placed(inst[iid], f, float4(float3(p[i]), 1.0), float3(n[i]), float2(uv[i]),
+                      float3(tints[i]));
     }
-    vertex float4 map_v(uint vid [[vertex_id]],
+    vertex V mesh_bent_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+                         device const packed_float3* p [[buffer(0)]],
+                         device const packed_float3* n [[buffer(1)]],
+                         device const uint* idx [[buffer(2)]],
+                         constant Frame& f [[buffer(3)]],
+                         device const packed_float2* uv [[buffer(4)]],
+                         device const Inst* inst [[buffer(5)]],
+                         device const Skin* skin [[buffer(6)]],
+                         device const float4x4* bones [[buffer(7)]],
+                         device const packed_float3* tints [[buffer(8)]]) \{
+        uint i = idx[vid];
+        Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(n[i]));
+        return placed(inst[iid], f, b.at, b.n, float2(uv[i]), float3(tints[i]));
+    }
+    vertex float4 map_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                         device const packed_float3* p [[buffer(0)]],
                         device const uint* idx [[buffer(2)]],
-                        constant U& u [[buffer(3)]]) \{
-        return u.lm * (u.model * float4(float3(p[idx[vid]]), 1.0));
+                        constant Frame& f [[buffer(3)]],
+                        device const Inst* inst [[buffer(5)]]) \{
+        return f.lm * (inst[iid].model * float4(float3(p[idx[vid]]), 1.0));
     }
-    struct C \{ float4 pos [[position]]; float2 uv; };
-    vertex C map_cut_v(uint vid [[vertex_id]],
+    vertex float4 map_bent_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+                             device const packed_float3* p [[buffer(0)]],
+                             device const uint* idx [[buffer(2)]],
+                             constant Frame& f [[buffer(3)]],
+                             device const Inst* inst [[buffer(5)]],
+                             device const Skin* skin [[buffer(6)]],
+                             device const float4x4* bones [[buffer(7)]]) \{
+        uint i = idx[vid];
+        Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(0.0, 0.0, 1.0));
+        return f.lm * (inst[iid].model * b.at);
+    }
+    struct C \{ float4 pos [[position]]; float2 uv; float cut [[flat]]; };
+    vertex C map_cut_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                        device const packed_float3* p [[buffer(0)]],
                        device const uint* idx [[buffer(2)]],
-                       constant U& u [[buffer(3)]],
-                       device const packed_float2* uv [[buffer(4)]]) \{
+                       constant Frame& f [[buffer(3)]],
+                       device const packed_float2* uv [[buffer(4)]],
+                       device const Inst* inst [[buffer(5)]]) \{
         C o;
-        o.pos = u.lm * (u.model * float4(float3(p[idx[vid]]), 1.0));
+        o.pos = f.lm * (inst[iid].model * float4(float3(p[idx[vid]]), 1.0));
         o.uv = float2(uv[idx[vid]]);
+        o.cut = inst[iid].mat.w;
         return o;
     }
-    fragment void map_cut_f(C in [[stage_in]], constant U& u [[buffer(0)]],
-                            texture2d<float> picture [[texture(1)]]) \{
-        constexpr sampler smooth(address::repeat, filter::linear, mip_filter::linear);
-        if (picture.sample(smooth, in.uv).a < u.cut.x) discard_fragment();
+    vertex C map_cut_bent_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+                            device const packed_float3* p [[buffer(0)]],
+                            device const uint* idx [[buffer(2)]],
+                            constant Frame& f [[buffer(3)]],
+                            device const packed_float2* uv [[buffer(4)]],
+                            device const Inst* inst [[buffer(5)]],
+                            device const Skin* skin [[buffer(6)]],
+                            device const float4x4* bones [[buffer(7)]]) \{
+        uint i = idx[vid];
+        Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(0.0, 0.0, 1.0));
+        C o;
+        o.pos = f.lm * (inst[iid].model * b.at);
+        o.uv = float2(uv[i]);
+        o.cut = inst[iid].mat.w;
+        return o;
+    }
+    fragment void map_cut_f(C in [[stage_in]], texture2d<float> picture [[texture(1)]],
+                            sampler smooth [[sampler(0)]]) \{
+        if (picture.sample(smooth, in.uv).a < in.cut) discard_fragment();
     }
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
-                           constant U& u [[buffer(0)]],
+                           constant Frame& f [[buffer(0)]],
                            depth2d<float> map [[texture(0)]],
                            texture2d<float> picture [[texture(1)]],
                            constant Lamp* lamps [[buffer(1)]],
                            texture2d<float> bumps [[texture(2)]],
-                           texture2d<float> rough [[texture(3)]]) \{
-        constexpr sampler smooth(address::repeat, filter::linear, mip_filter::linear);
+                           texture2d<float> rough [[texture(3)]],
+                           texture2d<float> glows [[texture(4)]],
+                           sampler smooth [[sampler(0)]],
+                           sampler smooth_bumps [[sampler(1)]],
+                           sampler smooth_rough [[sampler(2)]],
+                           sampler smooth_glows [[sampler(3)]],
+                           texture2d<float> ground1 [[texture(5)]],
+                           texture2d<float> ground2 [[texture(6)]],
+                           texture2d<float> ground3 [[texture(7)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
-        float3 texel = sampled.rgb;
-        if (u.more.w > 0.5) texel = texel.bgr;
         float3 n = normalize(in.n);
+        float cut = in.mat.w;
+        int maps = int(in.mat.z + 0.5);
+        // Ground layers (std.gfx3d.34): `picture` is the first, `bumps` the
+        // weights, and mat.w how often the layers repeat.
+        float4 share = bumps.sample(smooth_bumps, in.uv);
+        float2 tiled = in.uv * in.mat.w;
+        float4 g0 = picture.sample(smooth, tiled);
+        float4 g1 = ground1.sample(smooth, tiled);
+        float4 g2 = ground2.sample(smooth, tiled);
+        float4 g3 = ground3.sample(smooth, tiled);
+        if ((maps & 8) != 0) \{
+            float4 w = share * float4(g0.a, g1.a, g2.a, g3.a);
+            float total = w.r + w.g + w.b + w.a;
+            float3 mixed = total > 0.0001
+                ? (g0.rgb * w.r + g1.rgb * w.g + g2.rgb * w.b + g3.rgb * w.a) / total : g0.rgb;
+            sampled = float4(mixed, 1.0);
+            cut = 0.0;
+        }
         // A cut-out seen from behind is lit on that side.
-        if (u.cut.x > 0.0 && !front) n = -n;
-        int maps = int(u.material.w);
-        float3 bump = bumps.sample(smooth, in.uv).rgb * 2.0 - 1.0;
-        float roughness = rough.sample(smooth, in.uv).g;
+        if (cut > 0.0 && !front) n = -n;
+        float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
+        float roughness = rough.sample(smooth_rough, in.uv).g;
         float3 px = dfdx(in.world);
         float3 py = dfdy(in.world);
         float2 tx = dfdx(in.uv);
@@ -120,30 +224,32 @@ SHADERS := """
                 n = normalize(t * bump.x + up * bump.y + n * bump.z);
             }
         }
-        float lambert = u.more.x * max(0.0, -dot(n, u.light.xyz));
-        if (u.more.z > 0.0 && lambert > 0.0) \{
+        float lambert = max(0.0, -dot(n, in.dir));
+        float share = 1.0;
+        if (f.flags.x > 0.0 && lambert > 0.0) \{
             // The map is 2048 texels wide, its first row at y = 1.
             int x = int((in.s.x + 1.0) * 1024.0);
             int y = int((1.0 - in.s.y) * 1024.0);
-            float near = in.s.z - (0.0015 + 0.006 * (1.0 - lambert));
+            float near = min(in.s.z, 1.0) - (0.0015 + 0.006 * (1.0 - lambert));
             float seen = 0.0;
             for (int j = -1; j <= 1; j++)
                 for (int i = -1; i <= 1; i++)
                     seen += near <= map.read(uint2(clamp(x + i, 0, 2047), clamp(y + j, 0, 2047))) ? 1.0 : 0.0;
-            lambert *= seen / 9.0;
+            share = seen / 9.0;
         }
-        float lit = u.light.w + lambert + u.more.y;
+        float3 lit = in.ambient + in.sun * (lambert * share);
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
-        float shine = u.material.x;
-        float gloss = u.material.y;
+        float shine = in.mat.x;
+        float gloss = in.mat.y;
         if ((maps & 2) != 0) \{
             shine *= 1.0 - roughness;
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
         }
-        if (u.material.z > 0.0 || shine > 0.0) \{
-            float3 sight = u.eye.w > 0.0 ? normalize(u.eye.xyz - in.world) : u.eye.xyz;
-            for (int k = 0; k < int(u.material.z); k++) \{
+        int count = int(f.flags.z);
+        if (count > 0 || shine > 0.0) \{
+            float3 sight = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
+            for (int k = 0; k < count; k++) \{
                 float3 to = lamps[k].at.xyz - in.world;
                 float far = length(to);
                 float reach = lamps[k].at.w;
@@ -160,16 +266,25 @@ SHADERS := """
                 }
             }
             if (shine > 0.0 && lambert > 0.0) \{
-                float h = dot(n, normalize(sight - u.light.xyz));
-                float facing = -dot(n, u.light.xyz);
-                if (h > 0.0 && facing > 0.0) mirrored += float3(shine * lambert / facing * pow(h, gloss));
+                float strength = length(in.dir);
+                float h = dot(n, normalize(sight - in.dir / strength));
+                if (h > 0.0) mirrored += in.sun * (shine * share * strength * pow(h, gloss));
             }
         }
-        float3 base = u.color.rgb * texel;
-        if (u.more.w > 0.5) \{ added = added.bgr; mirrored = mirrored.bgr; }
+        float3 base = in.color.rgb * sampled.rgb * in.tint;
+        float3 given = glows.sample(smooth_glows, in.uv).rgb;
+        if ((maps & 4) == 0) given = float3(0.0);
         // After every sample: a discarded pixel takes no part in derivatives.
-        if (sampled.a < u.cut.x) discard_fragment();
-        return float4(saturate(base * (lit + added) + mirrored), u.color.a);
+        if (sampled.a < cut) discard_fragment();
+        float3 done = saturate(base * (lit + added) + mirrored + given);
+        // Fog (std.gfx3d.38): fog is (color, start), haze (density, falloff).
+        if (f.haze.x > 0.0 && f.eye.w > 0.0) \{
+            float far = max(length(f.eye.xyz - in.world) - f.fog.w, 0.0);
+            float thick = f.haze.x * exp(-f.haze.y * max(in.world.y, 0.0));
+            done = mix(done, f.fog.rgb, 1.0 - exp(-thick * far));
+        }
+        if (f.flags.y > 0.5) done = done.bgr;
+        return float4(done, f.flags.w);
     }
     vertex float4 back_v(uint vid [[vertex_id]]) \{
         float2 q = float2((vid << 1) & 2, vid & 2);
@@ -180,7 +295,7 @@ SHADERS := """
     }
     """
 
-UNIFORM_FLOATS := 88
+FRAME_FLOATS := 48
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -194,6 +309,13 @@ struct Loaded
     uvs int
     indices int
     count int
+    ## `Mesh.bounds`, to leave out what the camera cannot see.
+    low gfx3d.Vec3
+    high gfx3d.Vec3
+    ## `Mesh.joint_count`; above 0, `skin` holds each vertex's joints and weights.
+    joints int
+    skin int
+    colors int
 
 ## The device, the pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
@@ -209,6 +331,12 @@ pub struct Metal
     ## The shadow map and its pipeline, made for the first frame with shadows.
     map_pso int
     map_cut_pso int
+    ## The pipelines for meshes that bend (std.gfx3d.26): solid, see-through,
+    ## the shadow map's, and its one for cut-outs; 0 before the first bent frame.
+    bent_pso int
+    bent_clear_pso int
+    bent_map_pso int
+    bent_map_cut_pso int
     map int
     color int
     resolved int
@@ -218,6 +346,21 @@ pub struct Metal
     loaded List[Loaded]
     ## The textures uploaded, after the plain white one that untextured items use.
     textures List[int]
+    ## The buffer of the frame's instance records, 0 before the first, and its size.
+    instances int
+    instance_bytes int
+    ## The joint matrices of a frame's bent items, and the buffer's size.
+    bones int
+    bone_bytes int
+    ## The sampler of each of `textures`, one of `samplers` by its anisotropy
+    ## 1, 2, 4, 8 or 16 (std.gfx3d.31).
+    chosen List[int]
+    ## For a texture of layers, by its place in `textures`, its other three
+    ## (std.gfx3d.34).
+    slices Map[int, List[int]]
+    samplers List[int]
+    ## What the last frame cost, without its counts (std.gfx3d.29).
+    pub timings gfx3d.Timings?
 
 fn address(p *u8) int
     unsafe
@@ -322,11 +465,11 @@ fn pipeline(device int, library int, vertex str, fragment str, blend bool) int !
         pso
 
 ## The pipeline that writes only depth, of one sample, for the shadow map.
-fn depth_pipeline(device int, library int, cut bool) int ! MetalError
+fn depth_pipeline(device int, library int, cut bool, bends bool = false) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
-    mut shader := "map_v"
+    mut shader := if bends then "map_bent_v" else "map_v"
     if cut
-        shader = "map_cut_v"
+        shader = if bends then "map_cut_bent_v" else "map_cut_v"
         ff := msg1(library, "newFunctionWithName:", ns_string("map_cut_f"))
         if ff == 0
             return MetalError(why: "std.gfx3d.25: cannot load the shader `map_cut_f`")
@@ -403,6 +546,10 @@ pub fn open() Metal ! MetalError
         library: library,
         map_pso: 0,
         map_cut_pso: 0,
+        bent_pso: 0,
+        bent_clear_pso: 0,
+        bent_map_pso: 0,
+        bent_map_cut_pso: 0,
         map: 0,
         color: 0,
         resolved: 0,
@@ -411,6 +558,14 @@ pub fn open() Metal ! MetalError
         h: 0,
         loaded: [],
         textures: [],
+        instances: 0,
+        instance_bytes: 0,
+        bones: 0,
+        bone_bytes: 0,
+        chosen: [],
+        slices: Map[int, List[int]](),
+        samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
+        timings: none,
     )
 
 ## A texture of `format`: 4 samples and private to the GPU, or one sample that
@@ -443,8 +598,8 @@ pub struct Shared
 fn number(n int) int
     msg1(class_of("NSNumber"), "numberWithLongLong:", n)
 
-## A `w` by `h` BGRA surface and its texture (std.gfx3d.9). It lives until the
-## program ends.
+## A `w` by `h` BGRA surface and its texture (std.gfx3d.9). It lives until
+## `release_shared` or the program's end.
 pub fn Metal.shared(mut self, w int, h int) Shared ! MetalError
     requires w > 0 and h > 0
     props := msg0(class_of("NSMutableDictionary"), "new")
@@ -475,6 +630,12 @@ pub fn Metal.shared(mut self, w int, h int) Shared ! MetalError
     unsafe
         id = IOSurfaceGetID(surface).to_int()
     Shared(id: id, texture: target, surface: surface)
+
+## Lets go of a surface from `Metal.shared` (std.gfx3d.35).
+pub fn release_shared(s Shared)
+    msg0(s.texture, "release")
+    unsafe
+        CFRelease(s.surface)
 
 ## A name no other program uses, for the app host to receive surfaces under.
 pub fn port_name() str
@@ -528,6 +689,13 @@ pub fn send_surface(name str, s Shared) ! MetalError
         mem.free(ptr_of(message))
         if sent != 0
             return MetalError(why: "std.gfx3d.9: cannot send a surface to the app host ({sent})")
+
+## A time of a finished command buffer in seconds, read through key-value coding
+## as text, so that `objc_msgSend` needs no floating-point return.
+fn gpu_seconds(command int, key str) float
+    text := msg0(msg1(command, "valueForKey:", ns_string(key)), "stringValue")
+    unsafe
+        mem.from_cstr(ptr_of(msg0(text, "UTF8String"))).to_float() else 0.0
 
 fn Metal.resize(mut self, w int, h int) ! MetalError
     if self.w == w and self.h == h
@@ -588,7 +756,29 @@ fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
     ok := mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
     mapped := mesh.uvs.len() == limit * 2
     uvs := if mapped then mesh.uvs else [0.0 for _ in 0..limit * 2]
+    low, high := mesh.bounds()
+    joints := mesh.joint_count()
+    mut skin := 0
+    if joints > 0
+        mut both := List[float]()
+        for i in 0..limit
+            for k in 0..4
+                both.push(mesh.joints[i * 4 + k].max(0).min(65535).to_float())
+            for k in 0..4
+                both.push(mesh.weights[i * 4 + k])
+        skin = float_buffer(device, both)
     Loaded(
+        joints: joints,
+        skin: skin,
+        colors: float_buffer(
+            device,
+            if mesh.colors.len() == mesh.positions.len() then mesh.colors else [
+                1.0
+                for _ in 0..limit * 3
+            ],
+        ),
+        low: low,
+        high: high,
         positions: float_buffer(device, mesh.positions),
         normals: float_buffer(device, mesh.normals),
         uvs: float_buffer(device, uvs),
@@ -607,8 +797,9 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
     if handle < 0 or handle >= self.loaded.len()
         return
     old := self.loaded[handle]
-    for buffer in [old.positions, old.normals, old.uvs, old.indices]
-        msg0(buffer, "release")
+    for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
+        if buffer != 0
+            msg0(buffer, "release")
     self.loaded[handle] = buffers_of(self.device, mesh)
 
 ## A texture holding `tex` and all its sizes.
@@ -647,12 +838,49 @@ fn upload(device int, tex gfx3d.Texture) int
             mem.free(block)
     made
 
-## The GPU texture a handle names, or the white one.
-fn Metal.uploaded(self, handle int?) int
+## The other three layers of a ground at slots 5 to 7 (the white one without),
+## the first at slot 1 and the weights where a normal map would be.
+fn Metal.bind_ground(self, enc int, layers int?, weights int?)
+    mut slices := [self.textures[0], self.textures[0], self.textures[0]]
+    if t := layers
+        self.bind_texture(enc, t, 1)
+        self.bind_texture(enc, weights, 2)
+        if held := self.slices.get(t + 1)
+            slices = held
+    for k, slice in slices.enumerate()
+        msg2(enc, "setFragmentTexture:atIndex:", slice, 5 + k)
+
+## Gives `enc` the texture a handle names (the white one for none) at `slot`,
+## 1 to 3, with its sampler.
+fn Metal.bind_texture(self, enc int, handle int?, slot int)
+    mut at := 0
     if t := handle
         if t >= 0 and t + 1 < self.textures.len()
-            return self.textures[t + 1]
-    self.textures[0]
+            at = t + 1
+    msg2(enc, "setFragmentTexture:atIndex:", self.textures[at], slot)
+    msg2(enc, "setFragmentSamplerState:atIndex:", self.chosen[at], slot - 1)
+
+## The sampler of a texture of `anisotropy`.
+fn Metal.sampler_for(self, anisotropy int) int
+    mut rung := 0
+    for n in [2, 4, 8, 16]
+        if anisotropy >= n
+            rung += 1
+    self.samplers[rung]
+
+## A sampler that repeats the picture and blends between pixels and sizes.
+fn sampler(device int, anisotropy int) int
+    desc := msg0(class_of("MTLSamplerDescriptor"), "new")
+    # MTLSamplerAddressModeRepeat is 2, linear filters 1, linear between levels 2.
+    msg1(desc, "setSAddressMode:", 2)
+    msg1(desc, "setTAddressMode:", 2)
+    msg1(desc, "setMinFilter:", 1)
+    msg1(desc, "setMagFilter:", 1)
+    msg1(desc, "setMipFilter:", 2)
+    msg1(desc, "setMaxAnisotropy:", anisotropy)
+    made := msg1(device, "newSamplerStateWithDescriptor:", desc)
+    msg0(desc, "release")
+    made
 
 ## Uploads the textures not yet on the GPU, after the white one.
 fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
@@ -663,10 +891,37 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
             pixels: bytes.from_list([255.to_u8() for _ in 0..4]),
         )
         self.textures.push(upload(self.device, gfx3d.texture(white)))
+        self.chosen.push(self.sampler_for(1))
     while self.textures.len() <= textures.len()
-        self.textures.push(upload(self.device, textures[self.textures.len() - 1]))
+        tex := textures[self.textures.len() - 1]
+        self.textures.push(upload(self.device, tex))
+        self.chosen.push(self.sampler_for(tex.anisotropy))
+        self.keep_slices(self.textures.len() - 1, tex)
     if self.textures.contains(0)
         return MetalError(why: "std.gfx3d.17: cannot make a texture")
+
+## Frees the uploaded texture of `handle` and uploads `tex` in its place; one not
+## yet uploaded is left for the next frame.
+pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
+    at := handle + 1
+    if at <= 0 or at >= self.textures.len()
+        return
+    msg0(self.textures[at], "release")
+    if held := self.slices.get(at)
+        for slice in held
+            msg0(slice, "release")
+        self.slices.remove(at)
+    self.textures[at] = upload(self.device, tex)
+    self.chosen[at] = self.sampler_for(tex.anisotropy)
+    self.keep_slices(at, tex)
+
+## Uploads the other layers of `tex`, the texture at place `at`, if it has them.
+fn Metal.keep_slices(mut self, at int, tex gfx3d.Texture)
+    if tex.more.len() > 0
+        self.slices[at] = [
+            upload(self.device, gfx3d.Texture(levels: levels))
+            for levels in tex.more
+        ]
 
 ## Color `rgb` as four floats, red and blue exchanged when `swap`.
 fn color4(rgb int, swap bool) List[float]
@@ -699,35 +954,83 @@ fn lamp_values(points List[gfx3d.PointLight]) List[float]
         out = [0.0 for _ in 0..8]
     out
 
-## The `U` of `item`; `lm` is the light's matrix when there are shadows.
-fn uniforms(scene gfx3d.Scene, item gfx3d.Instance, lm gfx3d.Mat4, swap bool) List[float]
+## The `Frame` of a draw with `alpha`; `lm` is the light's matrix when there are
+## shadows.
+fn frame_values(scene gfx3d.Scene, lm gfx3d.Mat4, swap bool, alpha float) List[float]
     mut block := List[float]()
     block.extend(scene.camera.view_proj.m)
-    block.extend(item.model().m)
-    block.extend(item.normal_matrix().m)
-    tint := color4(item.color, swap)
-    block.extend([tint[0], tint[1], tint[2], item.alpha.min(1.0)])
-    dir := scene.light.dir
-    block.extend([dir.x, dir.y, dir.z, scene.light.ambient])
+    block.extend(lm.m)
+    block.extend(sight_of(scene.camera))
     block.extend([
-        scene.light.diffuse,
-        item.glow,
         if scene.light.shadows then 1.0 else 0.0,
         if swap then 1.0 else 0.0,
-    ])
-    block.extend(lm.m)
-    block.extend([
-        item.shine.max(0.0),
-        item.gloss,
         scene.light.points.len().min(gfx3d.MAX_POINT_LIGHTS).to_float(),
-        (if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0),
+        alpha,
     ])
-    block.extend(sight_of(scene.camera))
-    block.extend([item.cutoff.max(0.0), 0.0, 0.0, 0.0])
+    if fog := scene.fog
+        block.extend([
+            (fog.color / 65536 % 256).to_float() / 255.0,
+            (fog.color / 256 % 256).to_float() / 255.0,
+            (fog.color % 256).to_float() / 255.0,
+            fog.start,
+            fog.density,
+            fog.falloff,
+            0.0,
+            0.0,
+        ])
+    else
+        block.extend([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     block
 
+## Copies the frame's instance records to a buffer the GPU reads.
+fn Metal.hold_records(mut self, records List[u8]) ! MetalError
+    if records.len() > self.instance_bytes
+        if self.instances != 0
+            msg0(self.instances, "release")
+        self.instance_bytes = records.len() * 2
+        # MTLResourceStorageModeShared is 0.
+        self.instances = msg2(self.device, "newBufferWithLength:options:", self.instance_bytes, 0)
+        if self.instances == 0
+            self.instance_bytes = 0
+            return MetalError(why: "std.gfx3d.8: cannot make the instance buffer")
+    if records.len() == 0
+        return
+    unsafe
+        dst := ptr_of(msg0(self.instances, "contents"))
+        for i in 0..records.len()
+            dst.offset(i).write(records[i])
+
+## Makes the pipelines for bent meshes and copies the frame's joint matrices to
+## a buffer the GPU reads.
+fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
+    if joints.len() == 0
+        return
+    if self.bent_pso == 0
+        self.bent_pso = pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", false)?
+        self.bent_clear_pso = pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", true)?
+        self.bent_map_pso = depth_pipeline(self.device, self.library, false, bends: true)?
+        self.bent_map_cut_pso = depth_pipeline(self.device, self.library, true, bends: true)?
+    if joints.len() > self.bone_bytes
+        if self.bones != 0
+            msg0(self.bones, "release")
+        self.bone_bytes = joints.len() * 2
+        self.bones = msg2(self.device, "newBufferWithLength:options:", self.bone_bytes, 0)
+        if self.bones == 0
+            self.bone_bytes = 0
+            return MetalError(why: "std.gfx3d.26: cannot make the joint buffer")
+    unsafe
+        dst := ptr_of(msg0(self.bones, "contents"))
+        for i in 0..joints.len()
+            dst.offset(i).write(joints[i])
+
 ## Encodes the pass that draws the shadow map of `scene` into `command`.
-fn Metal.encode_map(mut self, command int, scene gfx3d.Scene, lm gfx3d.Mat4) ! MetalError
+fn Metal.encode_map(
+    mut self,
+    command int,
+    scene gfx3d.Scene,
+    lm gfx3d.Mat4,
+    plan gfx3d.Plan,
+) ! MetalError
     if self.map == 0
         self.map_pso = depth_pipeline(self.device, self.library, false)?
         self.map_cut_pso = depth_pipeline(self.device, self.library, true)?
@@ -754,33 +1057,51 @@ fn Metal.encode_map(mut self, command int, scene gfx3d.Scene, lm gfx3d.Mat4) ! M
     enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     msg1(enc, "setRenderPipelineState:", self.map_pso)
     msg1(enc, "setDepthStencilState:", self.depth)
-    mut cutting := false
+    mut current := self.map_pso
     unsafe
-        u := mem.alloc(UNIFORM_FLOATS * 4, 0.to_u8())
-        for item in scene.items
-            if item.mesh < 0 or item.mesh >= self.loaded.len() or item.alpha < 1.0
-                continue
+        # The outermost four texels stay empty (std.gfx3d.27). An MTLScissorRect
+        # (x, y, width, height) is passed by reference.
+        inner := mem.alloc(4, 4)
+        inner.offset(2).write(gfx3d.SHADOW_SIZE - 8)
+        inner.offset(3).write(gfx3d.SHADOW_SIZE - 8)
+        msg1(enc, "setScissorRect:", address(mem.cast(inner, 0.to_u8())))
+        mem.free(inner)
+        f := mem.alloc(FRAME_FLOATS * 4, 0.to_u8())
+        put_floats(f, frame_values(scene, lm, false, 1.0))
+        msg3(enc, "setVertexBytes:length:atIndex:", address(f), FRAME_FLOATS * 4, 3)
+        mem.free(f)
+        for run in plan.map
+            item := scene.items[run.item]
             mesh := self.loaded[item.mesh]
-            if mesh.count == 0
-                continue
-            put_floats(u, uniforms(scene, item, lm, false))
             holes := item.cutoff > 0.0
-            if holes != cutting
-                cutting = holes
-                msg1(
-                    enc,
-                    "setRenderPipelineState:",
-                    if holes then self.map_cut_pso else self.map_pso,
-                )
+            mut chosen := if holes then self.map_cut_pso else self.map_pso
+            if run.bends
+                chosen = if holes then self.bent_map_cut_pso else self.bent_map_pso
+                msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.skin, 0, 6)
+                msg3(enc, "setVertexBuffer:offset:atIndex:", self.bones, 0, 7)
+            if chosen != current
+                current = chosen
+                msg1(enc, "setRenderPipelineState:", current)
             if holes
-                msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.texture), 1)
-                msg3(enc, "setFragmentBytes:length:atIndex:", address(u), UNIFORM_FLOATS * 4, 0)
+                self.bind_texture(enc, item.texture, 1)
                 msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.uvs, 0, 4)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
-            msg3(enc, "setVertexBytes:length:atIndex:", address(u), UNIFORM_FLOATS * 4, 3)
-            msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, mesh.count)
-        mem.free(u)
+            msg3(
+                enc,
+                "setVertexBuffer:offset:atIndex:",
+                self.instances,
+                run.first * gfx3d.INSTANCE_BYTES,
+                5,
+            )
+            msg4(
+                enc,
+                "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+                3,
+                0,
+                mesh.count,
+                run.count,
+            )
     msg0(enc, "endEncoding")
 
 ## Writes `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
@@ -835,6 +1156,7 @@ fn Metal.run(
     dst *u8,
 ) ! MetalError
     swap := target == 0
+    start := time.mono_ns()
     self.resize(w, h)?
     self.load(meshes)
     self.load_textures(textures)?
@@ -849,15 +1171,38 @@ fn Metal.run(
     # MTLLoadActionClear is 2; the depth clears to 1.
     msg1(zs, "setLoadAction:", 2)
     command := msg0(self.queue, "commandBuffer")
+    drawable := [
+        n
+        for n in scene.draw_order() if scene.items[n].mesh >= 0
+            and scene.items[n].mesh < self.loaded.len()
+            and self.loaded[scene.items[n].mesh].count > 0
+    ]
+    mut seen := List[int]()
+    for n in drawable
+        item := scene.items[n]
+        mesh := self.loaded[item.mesh]
+        low, high := item.reach(mesh.joints > 0, mesh.low, mesh.high)
+        if scene.camera.sees(item.model(), low, high)
+            seen.push(n)
+    plan := scene.plan(drawable, seen, joints: [mesh.joints for mesh in self.loaded])
+    self.hold_records(plan.records)?
+    self.hold_bones(plan.joints)?
     shadows := scene.light.shadows
-    lm := if shadows then scene.light_matrix(meshes) else gfx3d.identity()
+    boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
+    lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
+    # The shadow map has its own command buffer, so that its GPU time is known.
+    mut first_command := command
     if shadows
-        self.encode_map(command, scene, lm)?
+        first_command = msg0(self.queue, "commandBuffer")
+        self.encode_map(first_command, scene, lm, plan)?
+        msg0(first_command, "commit")
     enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
+    mut draws := 0
+    mut indices := 0
     unsafe
-        u := mem.alloc(UNIFORM_FLOATS * 4, 0.to_u8())
-        ptr := address(u)
-        put_floats(u, color4(scene.background, swap))
+        f := mem.alloc(FRAME_FLOATS * 4, 0.to_u8())
+        ptr := address(f)
+        put_floats(f, color4(scene.background, swap))
         msg1(enc, "setRenderPipelineState:", self.back_pso)
         msg3(enc, "setFragmentBytes:length:atIndex:", ptr, 16, 0)
         # MTLPrimitiveTypeTriangle is 3.
@@ -874,36 +1219,60 @@ fn Metal.run(
         msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 1)
         mem.free(lamp_block)
         mut blending := false
-        for n in scene.draw_order()
-            item := scene.items[n]
-            if item.mesh < 0 or item.mesh >= self.loaded.len()
-                continue
+        mut current := self.mesh_pso
+        for run in plan.main
+            item := scene.items[run.item]
             mesh := self.loaded[item.mesh]
-            if mesh.count == 0
-                continue
             if item.alpha < 1.0 and not blending
                 blending = true
-                msg1(enc, "setRenderPipelineState:", self.clear_pso)
                 msg1(enc, "setDepthStencilState:", self.clear_depth)
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
-            msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.texture), 1)
-            msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.normals), 2)
-            msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.roughness), 3)
-            block := uniforms(scene, item, lm, swap)
-            put_floats(u, block)
+            mut chosen := if blending then self.clear_pso else self.mesh_pso
+            if run.bends
+                chosen = if blending then self.bent_clear_pso else self.bent_pso
+                msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.skin, 0, 6)
+                msg3(enc, "setVertexBuffer:offset:atIndex:", self.bones, 0, 7)
+            if chosen != current
+                current = chosen
+                msg1(enc, "setRenderPipelineState:", current)
+            self.bind_texture(enc, item.texture, 1)
+            self.bind_texture(enc, item.normals, 2)
+            self.bind_texture(enc, item.roughness, 3)
+            self.bind_texture(enc, item.emissive, 4)
+            self.bind_ground(enc, item.layers, item.weights)
+            put_floats(f, frame_values(scene, lm, swap, item.alpha.min(1.0)))
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.normals, 0, 1)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
-            msg3(enc, "setVertexBytes:length:atIndex:", ptr, UNIFORM_FLOATS * 4, 3)
+            msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.uvs, 0, 4)
-            msg3(enc, "setFragmentBytes:length:atIndex:", ptr, UNIFORM_FLOATS * 4, 0)
-            msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, mesh.count)
-        mem.free(u)
+            msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.colors, 0, 8)
+            msg3(
+                enc,
+                "setVertexBuffer:offset:atIndex:",
+                self.instances,
+                run.first * gfx3d.INSTANCE_BYTES,
+                5,
+            )
+            msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
+            msg4(
+                enc,
+                "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+                3,
+                0,
+                mesh.count,
+                run.count,
+            )
+            draws += 1
+            indices += mesh.count * run.count
+        mem.free(f)
     msg0(enc, "endEncoding")
+    prepared := time.mono_ns()
     msg0(command, "commit")
     msg0(command, "waitUntilCompleted")
     status := msg0(command, "status")
+    copying := time.mono_ns()
     if status == 4 and target == 0
         # An MTLRegion (origin x, y, z, size w, h, d) is passed by reference.
         unsafe
@@ -925,3 +1294,19 @@ fn Metal.run(
             mem.free(region)
     if status != 4
         return MetalError(why: "std.gfx3d.8: the frame did not complete (status {status})")
+    ended := gpu_seconds(command, "GPUEndTime")
+    began := gpu_seconds(first_command, "GPUStartTime")
+    shadow_ms := if shadows then (gpu_seconds(first_command, "GPUEndTime") - began)
+        * 1000.0 else 0.0
+    copy_ms := if swap then (time.mono_ns() - copying).to_float() / 1000000.0 else 0.0
+    # The passes inside one encoder have no times of their own.
+    self.timings = gfx3d.Timings(
+        gpu_ms: (ended - began) * 1000.0,
+        shadows_ms: shadow_ms,
+        opaque_ms: none,
+        see_through_ms: none,
+        copy_ms: copy_ms,
+        cpu_ms: (prepared - start).to_float() / 1000000.0,
+        draws: draws,
+        triangles: indices / 3,
+    )

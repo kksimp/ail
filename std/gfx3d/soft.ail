@@ -21,6 +21,8 @@ struct Corner
     v float
     ## Where it is in the world (std.gfx3d.21).
     p gfx3d.Vec3
+    ## The vertex's color (std.gfx3d.28).
+    c gfx3d.Vec3
 
 ## `m` applied to the point `x`, `y`, `z`, for a matrix that leaves w alone.
 fn moved(m gfx3d.Mat4, x float, y float, z float) gfx3d.Vec3
@@ -58,6 +60,11 @@ fn corner(
         u: if mesh.uvs.len() == mesh.positions.len() / 3 * 2 then mesh.uvs[i * 2] else 0.0,
         v: if mesh.uvs.len() == mesh.positions.len() / 3 * 2 then mesh.uvs[i * 2 + 1] else 0.0,
         p: moved(model, px, py, pz),
+        c: if mesh.colors.len() == mesh.positions.len() then gfx3d.v3(
+            mesh.colors[i * 3],
+            mesh.colors[i * 3 + 1],
+            mesh.colors[i * 3 + 2],
+        ) else gfx3d.v3(1.0, 1.0, 1.0),
     )
 
 ## The point where the edge `a b` crosses the near plane `z = 0`.
@@ -73,6 +80,7 @@ fn cut(a Corner, b Corner) Corner
         u: a.u + (b.u - a.u) * t,
         v: a.v + (b.v - a.v) * t,
         p: a.p.plus(b.p.minus(a.p).times(t)),
+        c: a.c.plus(b.c.minus(a.c).times(t)),
     )
 
 ## The part of a triangle in front of the near plane: 0, 3 or 4 corners.
@@ -100,7 +108,8 @@ fn visible(map List[float], s gfx3d.Vec3, lambert float) float
     n := gfx3d.SHADOW_SIZE
     x := pixel((s.x + 1.0) * 0.5 * n.to_float(), n)
     y := pixel((s.y + 1.0) * 0.5 * n.to_float(), n)
-    near := s.z - (0.0015 + 0.006 * (1.0 - lambert))
+    # Past the far end of the casters counts as at it.
+    near := s.z.min(1.0) - (0.0015 + 0.006 * (1.0 - lambert))
     mut seen := 0
     for j in -1..2
         for i in -1..2
@@ -207,21 +216,35 @@ fn shade(
     mut lambert := light.diffuse * (if facing > 0.0 then facing else 0.0)
     if map.len() > 0 and lambert > 0.0
         lambert = lambert * visible(map, s, lambert)
-    lit := light.ambient + lambert + item.glow
+    sun := rgb_of(light.sun_color)
+    sky := rgb_of(light.ambient_color)
+    lit := gfx3d.v3(
+        light.ambient * sky.x + item.glow + lambert * sun.x,
+        light.ambient * sky.y + item.glow + lambert * sun.y,
+        light.ambient * sky.z + item.glow + lambert * sun.z,
+    )
     r := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
     g := (item.color / 256 % 256).to_float() / 255.0 * tint.y
     b := (item.color % 256).to_float() / 255.0 * tint.z
     if light.points.len() == 0 and item.shine <= 0.0
-        return (byte_of(r * lit), byte_of(g * lit), byte_of(b * lit))
+        return (byte_of(r * lit.x), byte_of(g * lit.y), byte_of(b * lit.z))
     unit := n.unit()
     sight := camera.towards(at)
     added, mut mirrored := lamps(light.points, shine, gloss, unit, at, sight)
     if shine > 0.0 and lambert > 0.0
         # The sun's highlight is as shadowed as its light.
-        sun := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
-        k := shine * lambert / facing * highlight(unit, sun, sight, gloss)
-        mirrored = mirrored.plus(gfx3d.v3(k, k, k))
-    (byte_of(r * (lit + added.x) + mirrored.x), byte_of(g * (lit + added.y) + mirrored.y), byte_of(b * (lit + added.z) + mirrored.z))
+        toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
+        k := shine * lambert / facing * highlight(unit, toward, sight, gloss)
+        mirrored = mirrored.plus(sun.times(k))
+    (byte_of(r * (lit.x + added.x) + mirrored.x), byte_of(g * (lit.y + added.y) + mirrored.y), byte_of(b * (lit.z + added.z) + mirrored.z))
+
+## The parts of `0xRRGGBB`, each from 0 to 1.
+fn rgb_of(color int) gfx3d.Vec3
+    gfx3d.v3(
+        (color / 65536 % 256).to_float() / 255.0,
+        (color / 256 % 256).to_float() / 255.0,
+        (color % 256).to_float() / 255.0,
+    )
 
 ## A corner on the screen: pixel position, depth, and 1 / w.
 struct Dot
@@ -234,6 +257,7 @@ struct Dot
     u float
     v float
     p gfx3d.Vec3
+    c gfx3d.Vec3
 
 fn on_screen(c Corner, w int, h int) Dot
     iw := 1.0 / c.w
@@ -247,6 +271,7 @@ fn on_screen(c Corner, w int, h int) Dot
         u: c.u,
         v: c.v,
         p: c.p,
+        c: c.c,
     )
 
 fn edge(a Dot, b Dot, x float, y float) float
@@ -279,6 +304,10 @@ fn mapped(a Dot, b Dot, c Dot, area float, x float, y float)(float, float)
     sum := pa + pb + pc
     ((a.u * pa + b.u * pb + c.u * pc) / sum, (a.v * pa + b.v * pb + c.v * pc) / sum)
 
+## The size of copy to read for a footprint `wide` texels squared.
+fn level_of(wide float) float
+    if wide > 1.0 then 0.5 * wide.ln() / 2.0.ln() else 0.0
+
 ## Where on the texture a pixel is, and which size of copy to read: how far the
 ## place moves to the next pixel right and down.
 fn placed(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float)(float, float, float)
@@ -289,14 +318,80 @@ fn placed(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float)(
     h := tex.levels[0].height.to_float()
     right := (ur - u) * w * ((ur - u) * w) + (vr - v) * h * ((vr - v) * h)
     down := (ud - u) * w * ((ud - u) * w) + (vd - v) * h * ((vd - v) * h)
-    wide := right.max(down)
-    level := if wide > 1.0 then 0.5 * wide.ln() / 2.0.ln() else 0.0
-    (u, v, level)
+    (u, v, level_of(right.max(down)))
 
-## The texture's color at a pixel.
+## The texture's color at a pixel. With anisotropy, a pixel stretched one way on
+## the texture is read at several places along that way, each from the sharper
+## copy the narrow way calls for (std.gfx3d.31).
 fn textured(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float) gfx3d.Vec3
-    u, v, level := placed(tex, a, b, c, area, x, y)
-    sample(tex, u, v, level)
+    if tex.anisotropy <= 1
+        u, v, level := placed(tex, a, b, c, area, x, y)
+        return sample(tex, u, v, level)
+    u, v := mapped(a, b, c, area, x, y)
+    ur, vr := mapped(a, b, c, area, x + 1.0, y)
+    ud, vd := mapped(a, b, c, area, x, y + 1.0)
+    w := tex.levels[0].width.to_float()
+    h := tex.levels[0].height.to_float()
+    right := (ur - u) * w * ((ur - u) * w) + (vr - v) * h * ((vr - v) * h)
+    down := (ud - u) * w * ((ud - u) * w) + (vd - v) * h * ((vd - v) * h)
+    long := right.max(down)
+    short := right.min(down)
+    limit := tex.anisotropy.to_float()
+    mut ratio := if short > 0.0 then (long / short).sqrt() else limit
+    if not (ratio < limit)
+        ratio = limit
+    reads := ratio.ceil().to_int().max(1)
+    level := level_of(long / (reads * reads).to_float())
+    du := if right >= down then ur - u else ud - u
+    dv := if right >= down then vr - v else vd - v
+    mut sum := gfx3d.v3(0.0, 0.0, 0.0)
+    for i in 0..reads
+        t := (i.to_float() + 0.5) / reads.to_float() - 0.5
+        sum = sum.plus(sample(tex, u + du * t, v + dv * t, level))
+    sum.times(1.0 / reads.to_float())
+
+## The layers of `ground` at a pixel, mixed by the red, green, blue and alpha of
+## `weights` (evenly without one): each layer weighs its weight times its alpha,
+## and where nothing weighs the first layer shows (std.gfx3d.34).
+fn mixed(
+    ground gfx3d.Texture,
+    weights gfx3d.Texture?,
+    tile float,
+    a Dot,
+    b Dot,
+    c Dot,
+    area float,
+    x float,
+    y float,
+) gfx3d.Vec3
+    mut share := [1.0, 1.0, 1.0, 1.0]
+    if w := weights
+        u, v, level := placed(w, a, b, c, area, x, y)
+        rgb := sample(w, u, v, level)
+        share = [rgb.x, rgb.y, rgb.z, sample_alpha(w, u, v, level)]
+    mut near := a
+    mut mid := b
+    mut far := c
+    near.u = a.u * tile
+    near.v = a.v * tile
+    mid.u = b.u * tile
+    mid.v = b.v * tile
+    far.u = c.u * tile
+    far.v = c.v * tile
+    mut sum := gfx3d.v3(0.0, 0.0, 0.0)
+    mut total := 0.0
+    mut first := gfx3d.v3(0.0, 0.0, 0.0)
+    for k in 0..gfx3d.LAYERS
+        levels := if k == 0 then ground.levels else ground.more[k - 1]
+        slice := gfx3d.Texture(levels: levels, anisotropy: ground.anisotropy)
+        color := textured(slice, near, mid, far, area, x, y)
+        u, v, level := placed(slice, near, mid, far, area, x, y)
+        weigh := share[k] * sample_alpha(slice, u, v, level)
+        if k == 0
+            first = color
+        sum = sum.plus(color.times(weigh))
+        total += weigh
+    if total > 0.0001 then sum.times(1.0 / total) else first
 
 ## The alpha, 0 to 1, of `img` at `u`, `v`, as `smoothed` weighs the colors.
 fn smoothed_alpha(img image.Image, u float, v float) float
@@ -355,6 +450,7 @@ fn fill_triangle(
     tex gfx3d.Texture?,
     maps Maps,
     camera gfx3d.Camera,
+    fog gfx3d.Fog?,
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -388,11 +484,12 @@ fn fill_triangle(
                 continue
             # Normals are interpolated in world space, so weigh them by 1 / w.
             n := a.n.times(wa * a.iw).plus(b.n.times(wb * b.iw)).plus(c.n.times(wc * c.iw))
+            # Perspective-correct weights.
+            pa := wa * a.iw
+            pb := wb * b.iw
+            pc := wc * c.iw
             mut at_map := gfx3d.v3(0.0, 0.0, 0.0)
             if map.len() > 0
-                pa := wa * a.iw
-                pb := wb * b.iw
-                pc := wc * c.iw
                 sum := a.s.times(pa).plus(b.s.times(pb)).plus(c.s.times(pc))
                 at_map = sum.times(1.0 / (pa + pb + pc))
             mut tint := gfx3d.v3(1.0, 1.0, 1.0)
@@ -402,6 +499,10 @@ fn fill_triangle(
                     if sample_alpha(picture, u, v, level) < item.cutoff
                         continue
                 tint = textured(picture, a, b, c, area, cx, cy)
+            if ground := maps.layers
+                tint = mixed(ground, maps.weights, maps.tile, a, b, c, area, cx, cy)
+            own := a.c.times(pa).plus(b.c.times(pb)).plus(c.c.times(pc)).times(1.0 / (pa + pb + pc))
+            tint = gfx3d.v3(tint.x * own.x, tint.y * own.y, tint.z * own.z)
             # A cut-out seen from behind is lit on that side.
             mut normal := if item.cutoff > 0.0 and area > 0.0 then n.times(-1.0) else n
             if bumps := maps.normals
@@ -413,13 +514,10 @@ fn fill_triangle(
                 shine = item.shine * smooth
                 gloss = 1.0 + (item.gloss - 1.0) * smooth
             mut at_world := gfx3d.v3(0.0, 0.0, 0.0)
-            if light.points.len() > 0 or item.shine > 0.0
-                pa := wa * a.iw
-                pb := wb * b.iw
-                pc := wc * c.iw
+            if light.points.len() > 0 or item.shine > 0.0 or fog != none
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
-            r, g, bl := shade(
+            mut r, mut g, mut bl := shade(
                 light,
                 item,
                 normal,
@@ -431,6 +529,19 @@ fn fill_triangle(
                 shine,
                 gloss,
             )
+            if picture := maps.emissive
+                own_light := textured(picture, a, b, c, area, cx, cy)
+                r = byte_of(r.to_float() / 255.0 + own_light.x)
+                g = byte_of(g.to_float() / 255.0 + own_light.y)
+                bl = byte_of(bl.to_float() / 255.0 + own_light.z)
+            if haze := fog
+                if eye := camera.eye()
+                    far := (at_world.minus(eye).length() - haze.start).max(0.0)
+                    thick := haze.density * (0.0 - haze.falloff * at_world.y.max(0.0)).exp()
+                    amount := 1.0 - (0.0 - thick * far).exp()
+                    r = mix((haze.color / 65536 % 256).to_u8(), r, amount)
+                    g = mix((haze.color / 256 % 256).to_u8(), g, amount)
+                    bl = mix((haze.color % 256).to_u8(), bl, amount)
             if item.alpha >= 1.0
                 depth[at] = z
                 px[at * 4] = r
@@ -452,9 +563,9 @@ fn shadow_map(
     half := 0.5 * n.to_float()
     mut map := [1.0 for _ in 0..n * n]
     for item in scene.items
-        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0 or not item.casts
             continue
-        mesh := meshes[item.mesh]
+        mesh := meshes[item.mesh].posed(item.pose)
         m := lm.mul(item.model())
         mut at := List[gfx3d.Vec3]()
         for i in 0..mesh.vertex_count()
@@ -473,12 +584,17 @@ fn shadow_map(
             if area == 0.0 or area.is_nan()
                 continue
             cut := holes(mesh, t, textures, item, a, b, c, area)
-            for y in pixel(lowest(a.y, b.y, c.y), n)..(pixel(highest(a.y, b.y, c.y), n) + 1).min(n)
+            # The outermost four texels stay empty, as the GPU's scissor keeps
+            # them: what is past the map's edge reads them and is lit.
+            for y in pixel(
+                lowest(a.y, b.y, c.y),
+                n,
+            ).max(4)..(pixel(highest(a.y, b.y, c.y), n) + 1).min(n - 4)
                 cy := y.to_float() + 0.5
                 for x in pixel(
                     lowest(a.x, b.x, c.x),
                     n,
-                )..(pixel(highest(a.x, b.x, c.x), n) + 1).min(n)
+                ).max(4)..(pixel(highest(a.x, b.x, c.x), n) + 1).min(n - 4)
                     cx := x.to_float() + 0.5
                     wa := ((c.x - b.x) * (cy - b.y) - (c.y - b.y) * (cx - b.x)) / area
                     wb := ((a.x - c.x) * (cy - c.y) - (a.y - c.y) * (cx - c.x)) / area
@@ -542,10 +658,25 @@ fn holes(
 struct Maps
     normals gfx3d.Texture?
     roughness gfx3d.Texture?
+    emissive gfx3d.Texture?
+    ## The layers of a ground, their weights and how often the layers repeat.
+    layers gfx3d.Texture?
+    weights gfx3d.Texture?
+    tile float
     across gfx3d.Vec3
     down gfx3d.Vec3
 
-fn surface(normals gfx3d.Texture?, roughness gfx3d.Texture?, a Corner, b Corner, c Corner) Maps
+fn surface(
+    normals gfx3d.Texture?,
+    roughness gfx3d.Texture?,
+    emissive gfx3d.Texture?,
+    layers gfx3d.Texture?,
+    weights gfx3d.Texture?,
+    tile float,
+    a Corner,
+    b Corner,
+    c Corner,
+) Maps
     ab := b.p.minus(a.p)
     ac := c.p.minus(a.p)
     du := b.u - a.u
@@ -557,6 +688,10 @@ fn surface(normals gfx3d.Texture?, roughness gfx3d.Texture?, a Corner, b Corner,
     Maps(
         normals: normals,
         roughness: roughness,
+        emissive: emissive,
+        layers: layers,
+        weights: weights,
+        tile: tile,
         across: ab.times(ev).minus(ac.times(dv)).times(sign),
         down: ac.times(du).minus(ab.times(eu)).times(sign),
     )
@@ -604,13 +739,18 @@ pub fn draw(
         px[at * 4 + 3] = 255.to_u8()
     mut depth := [1.0 for _ in 0..w * h]
     shadows := scene.light.shadows
-    lm := if shadows then scene.light_matrix(meshes) else gfx3d.identity()
+    boxes := [mesh.bounds() for mesh in meshes]
+    lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
     map := if shadows then shadow_map(meshes, scene, lm, textures) else List[float]()
     for n in scene.draw_order()
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
             continue
-        mesh := meshes[item.mesh]
+        unposed, far := boxes[item.mesh]
+        low, high := item.reach(meshes[item.mesh].skinned(), unposed, far)
+        if not scene.camera.sees(item.model(), low, high)
+            continue
+        mesh := meshes[item.mesh].posed(item.pose)
         mvp := scene.camera.view_proj.mul(item.model())
         nm := item.normal_matrix()
         lmm := lm.mul(item.model())
@@ -625,7 +765,17 @@ pub fn draw(
                 corner(mvp, nm, lmm, model, mesh, mesh.indices[t * 3 + 2]),
             ]
             poly := clip_near(tri)
-            maps := surface(normals, roughness, tri[0], tri[1], tri[2])
+            maps := surface(
+                normals,
+                roughness,
+                picture_of(textures, item.emissive),
+                picture_of(textures, item.layers),
+                picture_of(textures, item.weights),
+                item.tile,
+                tri[0],
+                tri[1],
+                tri[2],
+            )
             for k in 2..poly.len()
                 fill_triangle(
                     mut px,
@@ -641,6 +791,7 @@ pub fn draw(
                     tex,
                     maps,
                     scene.camera,
+                    scene.fog,
                 )
     px
 
@@ -654,7 +805,7 @@ pub fn pick(meshes List[gfx3d.Mesh], scene gfx3d.Scene, x float, y float, w int,
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0
             continue
-        mesh := meshes[item.mesh]
+        mesh := meshes[item.mesh].posed(item.pose)
         mvp := scene.camera.view_proj.mul(item.model())
         nm := item.normal_matrix()
         for t in 0..mesh.indices.len() / 3

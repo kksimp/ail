@@ -36,10 +36,154 @@ pub struct Part
     ## Above 0 for a cut-out material (`alphaMode` `MASK`): see `Instance.cutoff`.
     pub cutoff float = 0.0
 
-## The parts, and the pictures stored inside the file.
+## The parts, the pictures stored inside the file, and its animations.
 pub struct Model
     pub parts List[Part]
     pub pictures List[image.Image] = []
+    ## The animations (std.gfx3d.26): see `Model.pose`.
+    pub clips List[Clip] = []
+    ## The file's nodes, and which of them move vertices.
+    nodes List[Node] = []
+    joints List[Joint] = []
+
+## One animation of a model: its name and how long it lasts.
+pub struct Clip
+    pub name str
+    pub seconds float
+    tracks List[Track]
+
+struct Node
+    parent int
+    ## Its own transform when nothing animates it.
+    rest gfx3d.Mat4
+    position List[float]
+    rotation List[float]
+    scale List[float]
+
+## A joint follows the node `node`; `inverse` takes a vertex of the mesh to the
+## joint's own space.
+struct Joint
+    node int
+    inverse gfx3d.Mat4
+
+## The keys of one node's position (`path` 0), rotation (1) or scale (2). `how`
+## is 0 for linear, 1 for steps, 2 for a cubic spline.
+struct Track
+    node int
+    path int
+    how int
+    times List[float]
+    values List[float]
+
+## The number of the clip called `name`.
+pub fn Model.clip(self, name str) int?
+    for i, clip in self.clips.enumerate()
+        if clip.name == name
+            return i
+    none
+
+## The joints' matrices `seconds` into clip `clip`, for `Instance.pose`; the
+## same pose serves every part of the model. Before the first key and after the
+## last one the pose holds, so a loop asks for `seconds % clip.seconds`. A clip
+## the model does not have gives the file's rest pose.
+pub fn Model.pose(self, clip int, seconds float) List[gfx3d.Mat4]
+    mut own := [node.rest for node in self.nodes]
+    if clip >= 0 and clip < self.clips.len()
+        mut positions := Map[int, List[float]]()
+        mut rotations := Map[int, List[float]]()
+        mut scales := Map[int, List[float]]()
+        for track in self.clips[clip].tracks
+            value := sample(track, seconds)
+            if track.path == 0
+                positions[track.node] = value
+            elif track.path == 1
+                rotations[track.node] = value
+            else
+                scales[track.node] = value
+        for n, node in self.nodes.enumerate()
+            if positions.contains(n) or rotations.contains(n) or scales.contains(n)
+                own[n] = composed(
+                    positions.get(n) else node.position,
+                    rotations.get(n) else node.rotation,
+                    scales.get(n) else node.scale,
+                )
+    world := worlds(self.nodes, own)
+    [world[joint.node].mul(joint.inverse) for joint in self.joints]
+
+## Each node's transform from the model: its parents' and then its own.
+fn worlds(nodes List[Node], own List[gfx3d.Mat4]) List[gfx3d.Mat4]
+    mut out := own
+    mut done := [node.parent < 0 for node in nodes]
+    for n in 0..nodes.len()
+        # The chain up to the first node already placed, then back down.
+        mut chain := List[int]()
+        mut at := n
+        while not done[at] and chain.len() <= 64
+            chain.push(at)
+            at = nodes[at].parent
+        while chain.len() > 0
+            child := chain.pop() else break
+            out[child] = out[nodes[child].parent].mul(own[child])
+            done[child] = true
+    out
+
+## The value of `track` at `seconds`.
+fn sample(track Track, seconds float) List[float]
+    count := track.times.len()
+    width := if track.path == 1 then 4 else 3
+    # A cubic spline stores (in tangent, value, out tangent) for every key.
+    per := if track.how == 2 then width * 3 else width
+    skip := if track.how == 2 then width else 0
+    mut after := 0
+    mut top := count
+    while after < top
+        mid := (after + top) / 2
+        if track.times[mid] <= seconds
+            after = mid + 1
+        else
+            top = mid
+    if after == 0 or after == count
+        k := if after == 0 then 0 else count - 1
+        return [track.values[k * per + skip + i] for i in 0..width]
+    a := after - 1
+    if track.how == 1
+        return [track.values[a * per + skip + i] for i in 0..width]
+    span := track.times[after] - track.times[a]
+    t := if span > 0.0 then (seconds - track.times[a]) / span else 0.0
+    mut out := List[float]()
+    if track.how == 2
+        t2 := t * t
+        t3 := t2 * t
+        for i in 0..width
+            p0 := track.values[a * per + width + i]
+            m0 := track.values[a * per + width * 2 + i] * span
+            p1 := track.values[after * per + width + i]
+            m1 := track.values[after * per + i] * span
+            out.push((2.0 * t3 - 3.0 * t2 + 1.0) * p0 + (t3 - 2.0 * t2 + t) * m0 + (-2.0 * t3 + 3.0 * t2) * p1 + (t3 - t2) * m1)
+    else
+        mut near := 1.0 - t
+        mut far := t
+        if track.path == 1
+            mut dot := 0.0
+            for i in 0..4
+                dot += track.values[a * per + i] * track.values[after * per + i]
+            # The shorter way round, at an even speed.
+            flip := if dot < 0.0 then -1.0 else 1.0
+            dot = dot.abs()
+            if dot < 0.9995
+                angle := (1.0 - dot * dot).sqrt().atan2(dot)
+                near = ((1.0 - t) * angle).sin() / angle.sin()
+                far = (t * angle).sin() / angle.sin()
+            far *= flip
+        for i in 0..width
+            out.push(track.values[a * per + i] * near + track.values[after * per + i] * far)
+    if track.path == 1
+        mut long := 0.0
+        for v in out
+            long += v * v
+        if long > 0.0
+            return [v / long.sqrt() for v in out]
+    out
 
 ## The color of a part whose file gives it none.
 PLAIN := 0xcccccc
@@ -298,9 +442,14 @@ fn local(node Json) gfx3d.Mat4
     if m := node.arr("matrix")
         if m.len() == 16
             return gfx3d.Mat4(m: [v.as_num() else 0.0 for v in m])
-    t := numbers_of(node, "translation", 3, [0.0, 0.0, 0.0])
-    q := numbers_of(node, "rotation", 4, [0.0, 0.0, 0.0, 1.0])
-    s := numbers_of(node, "scale", 3, [1.0, 1.0, 1.0])
+    composed(
+        numbers_of(node, "translation", 3, [0.0, 0.0, 0.0]),
+        numbers_of(node, "rotation", 4, [0.0, 0.0, 0.0, 1.0]),
+        numbers_of(node, "scale", 3, [1.0, 1.0, 1.0]),
+    )
+
+## Scale, then the rotation `q`, then the translation `t`.
+fn composed(t List[float], q List[float], s List[float]) gfx3d.Mat4
     x := q[0]
     y := q[1]
     z := q[2]
@@ -321,6 +470,39 @@ fn local(node Json) gfx3d.Mat4
         t[0],
         t[1],
         t[2],
+        1.0,
+    ])
+
+## The matrix that undoes `a`, whose last row is (0, 0, 0, 1); the identity for
+## one that flattens space.
+fn inverse(a gfx3d.Mat4) gfx3d.Mat4
+    m := a.m
+    u := gfx3d.v3(m[0], m[1], m[2])
+    v := gfx3d.v3(m[4], m[5], m[6])
+    w := gfx3d.v3(m[8], m[9], m[10])
+    det := u.dot(v.cross(w))
+    if det == 0.0
+        return gfx3d.identity()
+    a0 := v.cross(w).times(1.0 / det)
+    a1 := w.cross(u).times(1.0 / det)
+    a2 := u.cross(v).times(1.0 / det)
+    t := gfx3d.v3(m[12], m[13], m[14])
+    gfx3d.Mat4(m: [
+        a0.x,
+        a1.x,
+        a2.x,
+        0.0,
+        a0.y,
+        a1.y,
+        a2.y,
+        0.0,
+        a0.z,
+        a1.z,
+        a2.z,
+        0.0,
+        -a0.dot(t),
+        -a1.dot(t),
+        -a2.dot(t),
         1.0,
     ])
 
@@ -381,8 +563,22 @@ fn File.map_picture(
     set = uses
     self.picture(n, mut found)?
 
+## What moves a primitive's vertices: the joints `first` and on of its skin, or
+## with `rigid` 0 or more that one joint.
+struct Binding
+    first int = 0
+    count int = 0
+    rigid int = -1
+
 ## Primitive `prim` with `world` applied, as a part.
-fn File.part(self, name str, prim Json, world gfx3d.Mat4, mut found Pictures) Part ! ModelError
+fn File.part(
+    self,
+    name str,
+    prim Json,
+    world gfx3d.Mat4,
+    binding Binding,
+    mut found Pictures,
+) Part ! ModelError
     if whole(prim, "mode", 4) != 4
         return bad("only triangle lists are supported")
     attributes := prim.get("attributes") else return bad("a primitive has no attributes")
@@ -459,6 +655,40 @@ fn File.part(self, name str, prim Json, world gfx3d.Mat4, mut found Pictures) Pa
         spots = self.values(whole(attributes, "TEXCOORD_{set}", -1), 2)?
         if spots.len() != count * 2
             return bad("texture coordinates do not fit the vertices")
+    mut joints := List[int]()
+    mut weights := List[float]()
+    if binding.rigid >= 0
+        for _ in 0..count
+            joints.extend([binding.rigid, 0, 0, 0])
+            weights.extend([1.0, 0.0, 0.0, 0.0])
+    elif binding.count > 0
+        which := self.values(whole(attributes, "JOINTS_0", -1), 4)?
+        much := self.values(whole(attributes, "WEIGHTS_0", -1), 4)?
+        if which.len() != count * 4 or much.len() != count * 4
+            return bad("joints and weights do not fit the vertices")
+        for i in 0..count
+            mut all := 0.0
+            for k in 0..4
+                all += much[i * 4 + k].max(0.0)
+            for k in 0..4
+                n := which[i * 4 + k].to_int()
+                if n < 0 or n >= binding.count
+                    return bad("a vertex names a joint its skin does not have")
+                joints.push(binding.first + n)
+                share := if all > 0.0 then much[i * 4 + k].max(0.0) / all elif k
+                    == 0 then 1.0 else 0.0
+                weights.push(share)
+    # A vertex's color (`COLOR_0`) is linear, like a material's.
+    mut tints := List[float]()
+    if attributes.num("COLOR_0") != none
+        which := whole(attributes, "COLOR_0", -1)
+        width := if self.item("accessors", which)?.text("type", "") == "VEC4" then 4 else 3
+        read := self.values(which, width)?
+        if read.len() != count * width
+            return bad("vertex colors do not fit the vertices")
+        for i in 0..count
+            for k in 0..3
+                tints.push(srgb(read[i * width + k].max(0.0).min(1.0)))
     mut mesh := gfx3d.empty_mesh()
     for i in 0..count
         x := points[i * 3]
@@ -482,8 +712,21 @@ fn File.part(self, name str, prim Json, world gfx3d.Mat4, mut found Pictures) Pa
             mesh.normals.extend([n.x, n.y, n.z])
         mesh.indices = indices
         mesh.uvs = spots
+        mesh.joints = joints
+        mesh.weights = weights
+        mesh.colors = tints
     else
         mesh = flatten(mesh.positions, spots, indices)
+        # A flat triangle's corners are new vertices; each keeps its color and joints.
+        if tints.len() > 0
+            for i in indices
+                for k in 0..3
+                    mesh.colors.push(tints[i * 3 + k])
+        if joints.len() > 0
+            for i in indices
+                for k in 0..4
+                    mesh.joints.push(joints[i * 4 + k])
+                    mesh.weights.push(weights[i * 4 + k])
     Part(
         name: name,
         mesh: mesh,
@@ -510,26 +753,144 @@ fn flatten(points List[float], spots List[float], indices List[int]) gfx3d.Mesh
             mesh.indices.push(put(mut mesh, c[k], n, spots[i], spots[i + 1]))
     mesh
 
-## Adds the parts of node `n` and its children.
+## What the walk over the nodes gathers.
+struct Gathered
+    parts List[Part]
+    joints List[Joint]
+    ## The first joint of each skin already read.
+    skins Map[int, int]
+    ## The nodes that an animation moves.
+    moved Set[int]
+
+## Adds the joints of skin `n`, once, and gives what binds a mesh to them.
+fn File.skin(self, n int, nodes int, mut out Gathered) Binding ! ModelError
+    skin := self.item("skins", n)?
+    list := skin.arr("joints") else return bad("a skin has no joints")
+    if out.skins.contains(n)
+        return Binding(first: out.skins[n], count: list.len())
+    mut inverses := List[float]()
+    if skin.num("inverseBindMatrices") != none
+        inverses = self.values(whole(skin, "inverseBindMatrices", -1), 16)?
+        if inverses.len() != list.len() * 16
+            return bad("a skin's matrices do not fit its joints")
+    first := out.joints.len()
+    for i, j in list.enumerate()
+        node := (j.as_num() else -1.0).to_int()
+        if node < 0 or node >= nodes
+            return bad("a skin names no node")
+        m := if inverses.len() > 0 then gfx3d.Mat4(m: [
+            inverses[i * 16 + k]
+            for k in 0..16
+        ]) else gfx3d.identity()
+        out.joints.push(Joint(node: node, inverse: m))
+    out.skins[n] = first
+    Binding(first: first, count: list.len())
+
+## Adds the parts of node `n` and its children. `animated` says whether the node
+## or one above it moves.
 fn File.walk(
     self,
     n int,
     parent gfx3d.Mat4,
+    animated bool,
     depth int,
-    mut out List[Part],
+    nodes int,
+    mut out Gathered,
     mut found Pictures,
 ) ! ModelError
     if depth > 64
         return bad("the nodes are nested too deeply")
     node := self.item("nodes", n)?
-    world := parent.mul(local(node))
+    mut world := parent.mul(local(node))
+    moves := animated or out.moved.contains(n)
     if node.num("mesh") != none
         mesh := self.item("meshes", whole(node, "mesh", -1))?
         name := node.text("name", mesh.text("name", ""))
+        mut binding := Binding()
+        mut placed := world
+        if node.num("skin") != none
+            # The joints alone place a skinned mesh (glTF 2.0, "Skins").
+            binding = self.skin(whole(node, "skin", -1), nodes, mut out)?
+            placed = gfx3d.identity()
+        elif moves
+            # A rigid piece that an animation carries: its one joint is its node.
+            binding = Binding(rigid: out.joints.len())
+            out.joints.push(Joint(node: n, inverse: inverse(world)))
         for prim in mesh.arr("primitives") else []
-            out.push(self.part(name, prim, world, mut found)?)
+            out.parts.push(self.part(name, prim, placed, binding, mut found)?)
     for child in node.arr("children") else []
-        self.walk((child.as_num() else -1.0).to_int(), world, depth + 1, mut out, mut found)?
+        c := (child.as_num() else -1.0).to_int()
+        self.walk(c, world, moves, depth + 1, nodes, mut out, mut found)?
+
+## Every node's parent and rest transform. A node given by a `matrix` is not
+## animated (glTF 2.0), so only the others need their three parts.
+fn File.nodes(self) List[Node] ! ModelError
+    list := self.doc.arr("nodes") else []
+    mut parents := [-1 for _ in 0..list.len()]
+    for n, node in list.enumerate()
+        for child in node.arr("children") else []
+            c := (child.as_num() else -1.0).to_int()
+            if c < 0 or c >= list.len() or parents[c] >= 0 or c == n
+                return bad("the nodes are not a tree")
+            parents[c] = n
+    # A loop of parents has no root to start from.
+    for n in 0..list.len()
+        mut at := n
+        mut steps := 0
+        while at >= 0
+            at = parents[at]
+            steps += 1
+            if steps > 65
+                return bad("the nodes are nested too deeply")
+    [
+        Node(
+            parent: parents[n],
+            rest: local(node),
+            position: numbers_of(node, "translation", 3, [0.0, 0.0, 0.0]),
+            rotation: numbers_of(node, "rotation", 4, [0.0, 0.0, 0.0, 1.0]),
+            scale: numbers_of(node, "scale", 3, [1.0, 1.0, 1.0]),
+        )
+        for n, node in list.enumerate()
+    ]
+
+## The animations of the file. Morph target weights are not read.
+fn File.clips(self, nodes int) List[Clip] ! ModelError
+    mut out := List[Clip]()
+    for i, animation in (self.doc.arr("animations") else []).enumerate()
+        samplers := animation.arr("samplers") else []
+        mut tracks := List[Track]()
+        mut seconds := 0.0
+        for channel in animation.arr("channels") else []
+            target := channel.get("target") else return bad("a channel has no target")
+            node := whole(target, "node", -1)
+            path := target.text("path", "")
+            kind := if path
+                == "translation" then 0 elif path
+                == "rotation" then 1 elif path
+                == "scale" then 2 else -1
+            if kind < 0 or node < 0 or node >= nodes
+                continue
+            n := whole(channel, "sampler", -1)
+            if n < 0 or n >= samplers.len()
+                return bad("a channel names no sampler")
+            key := samplers[n]
+            how := key.text("interpolation", "LINEAR")
+            times := self.values(whole(key, "input", -1), 1)?
+            width := if kind == 1 then 4 else 3
+            values := self.values(whole(key, "output", -1), width)?
+            per := if how == "CUBICSPLINE" then width * 3 else width
+            if times.len() == 0 or values.len() != times.len() * per
+                return bad("an animation's keys do not fit")
+            seconds = seconds.max(times[times.len() - 1])
+            tracks.push(Track(
+                node: node,
+                path: kind,
+                how: if how == "STEP" then 1 elif how == "CUBICSPLINE" then 2 else 0,
+                times: times,
+                values: values,
+            ))
+        out.push(Clip(name: animation.text("name", "{i}"), seconds: seconds, tracks: tracks))
+    out
 
 ## The chunks of the file `data`.
 fn open_glb(data bytes) File ! ModelError
@@ -558,9 +919,15 @@ fn open_glb(data bytes) File ! ModelError
 pub fn glb(data bytes) Model ! ModelError
     file := open_glb(data)?
     scene := file.item("scenes", whole(file.doc, "scene", 0))?
-    mut parts := List[Part]()
+    nodes := file.nodes()?
+    clips := file.clips(nodes.len())?
+    mut moved := Set[int]()
+    for clip in clips
+        for track in clip.tracks
+            moved.add(track.node)
+    mut out := Gathered(parts: [], joints: [], skins: {}, moved: moved)
     mut found := Pictures(list: [], numbers: {})
     for node in scene.arr("nodes") else []
         n := (node.as_num() else -1.0).to_int()
-        file.walk(n, gfx3d.identity(), 0, mut parts, mut found)?
-    Model(parts: parts, pictures: found.list)
+        file.walk(n, gfx3d.identity(), false, 0, nodes.len(), mut out, mut found)?
+    Model(parts: out.parts, pictures: found.list, clips: clips, nodes: nodes, joints: out.joints)

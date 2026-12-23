@@ -12,6 +12,7 @@ use std.gfx3d.soft
 use std.gfx3d.vulkan
 use std.image
 use std.mem
+use std.time
 
 pub error struct RenderError "{self.why}"
     pub why str
@@ -20,8 +21,11 @@ pub error struct RenderError "{self.why}"
 pub struct Renderer
     meshes List[gfx3d.Mesh]
     textures List[gfx3d.Texture]
+    ## The texture handles removed: items that name one are drawn without it.
+    gone Map[int, bool]
     gpu metal.Metal?
     vk vulkan.Vulkan?
+    last gfx3d.Timings?
 
 ## The GPU when there is one std.gfx3d supports, else the CPU. `AIL_3D=software`
 ## picks the CPU.
@@ -32,17 +36,24 @@ pub fn open() Renderer
 
 ## The CPU rasteriser.
 pub fn software() Renderer
-    Renderer(meshes: [], textures: [], gpu: none, vk: none)
+    Renderer(meshes: [], textures: [], gone: Map[int, bool](), gpu: none, vk: none, last: none)
 
 ## The GPU, or an error that says why there is none.
 pub fn open_gpu() Renderer ! RenderError
     if fs.exists("/System/Library/CoreServices/SystemVersion.plist")
         made := metal.open() else err
             return RenderError(why: err.why)
-        return Renderer(meshes: [], textures: [], gpu: made, vk: none)
+        return Renderer(
+            meshes: [],
+            textures: [],
+            gone: Map[int, bool](),
+            gpu: made,
+            vk: none,
+            last: none,
+        )
     other := vulkan.open() else err
         return RenderError(why: err.why)
-    Renderer(meshes: [], textures: [], gpu: none, vk: other)
+    Renderer(meshes: [], textures: [], gone: Map[int, bool](), gpu: none, vk: other, last: none)
 
 ## `metal`, `vulkan` or `software`.
 pub fn Renderer.backend(self) str
@@ -79,28 +90,187 @@ pub fn Renderer.remove_mesh(mut self, handle int) ! RenderError
 
 ## Keeps `img` and returns the handle an `Instance.texture` names it by
 ## (std.gfx3d.17). It is uploaded to the GPU once.
-pub fn Renderer.add_texture(mut self, img image.Image) int
-    self.textures.push(gfx3d.texture(img))
+pub fn Renderer.add_texture(mut self, img image.Image, anisotropy int = 1) int
+    self.textures.push(gfx3d.texture(img, anisotropy: anisotropy))
     self.textures.len() - 1
+
+## Keeps two to four pictures of one size and returns the handle an
+## `Instance.layers` names them by (std.gfx3d.34).
+pub fn Renderer.add_layers(mut self, images List[image.Image], anisotropy int = 1) int
+    requires images.len() >= 2 and images.len() <= gfx3d.LAYERS
+    requires images.all(|i| i.width == images[0].width and i.height == images[0].height)
+    self.textures.push(gfx3d.layered(images, anisotropy: anisotropy))
+    self.textures.len() - 1
+
+## Keeps `img` as the weights of layers and returns the handle an
+## `Instance.weights` names it by (std.gfx3d.34).
+pub fn Renderer.add_weights(mut self, img image.Image) int
+    self.textures.push(gfx3d.weight_texture(img))
+    self.textures.len() - 1
+
+## Replaces the picture of the texture `handle`, on the GPU too; its anisotropy
+## stays (std.gfx3d.30).
+pub fn Renderer.update_texture(mut self, handle int, img image.Image) ! RenderError
+    requires handle >= 0 and handle < self.textures.len()
+    if self.gone.contains(handle)
+        return RenderError(why: "std.gfx3d.30: texture {handle} was removed")
+    if self.textures[handle].more.len() > 0
+        return RenderError(why: "std.gfx3d.34: texture {handle} holds layers, which cannot be replaced")
+    self.put_texture(handle, gfx3d.texture(img, anisotropy: self.textures[handle].anisotropy))?
+
+## Frees the texture `handle`; instances that still name it are drawn without it
+## (std.gfx3d.30).
+pub fn Renderer.remove_texture(mut self, handle int) ! RenderError
+    requires handle >= 0 and handle < self.textures.len()
+    blank := image.Image(width: 1, height: 1, pixels: bytes.from_list([255.to_u8() for _ in 0..4]))
+    self.put_texture(handle, gfx3d.texture(blank))?
+    self.gone[handle] = true
+
+fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture) ! RenderError
+    self.textures[handle] = tex
+    if gpu := self.gpu
+        mut device := gpu
+        device.replace_texture(handle, tex)
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        other.replace_texture(handle, tex) else err
+            return RenderError(why: err.why)
+        self.vk = other
+
+## Leaves `item` naming only textures that are what each field takes: layers
+## where `layers` points, single pictures elsewhere. A see-through or bent item
+## is drawn without layers. Says whether it changed anything (std.gfx3d.34).
+fn Renderer.fit_layers(self, mut item gfx3d.Instance) bool
+    mut changed := false
+    if t := item.layers
+        if not self.holds_layers(t) or item.alpha < 1.0 or item.pose.len() > 0
+            item.layers = none
+            changed = true
+        else
+            item.texture = none
+            item.normals = none
+            item.cutoff = 0.0
+            changed = true
+    if t := item.texture
+        if self.holds_layers(t)
+            item.texture = none
+            changed = true
+    if t := item.normals
+        if self.holds_layers(t)
+            item.normals = none
+            changed = true
+    if t := item.roughness
+        if self.holds_layers(t)
+            item.roughness = none
+            changed = true
+    if t := item.emissive
+        if self.holds_layers(t)
+            item.emissive = none
+            changed = true
+    if t := item.weights
+        if self.holds_layers(t)
+            item.weights = none
+            changed = true
+    changed
+
+fn Renderer.holds_layers(self, handle int) bool
+    handle >= 0 and handle < self.textures.len() and self.textures[handle].more.len() > 0
+
+## `scene` with no item naming a removed texture.
+fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
+    layering := scene.items.any(|i| i.layers != none) or self.textures.any(|t| t.more.len() > 0)
+    if self.gone.len() == 0 and not layering
+        return scene
+    mut shown := scene
+    for i in 0..shown.items.len()
+        mut item := shown.items[i]
+        mut changed := false
+        if layering and self.fit_layers(mut item)
+            changed = true
+        if t := item.texture
+            if self.gone.contains(t)
+                item.texture = none
+                changed = true
+        if t := item.normals
+            if self.gone.contains(t)
+                item.normals = none
+                changed = true
+        if t := item.roughness
+            if self.gone.contains(t)
+                item.roughness = none
+                changed = true
+        if t := item.emissive
+            if self.gone.contains(t)
+                item.emissive = none
+                changed = true
+        if t := item.layers
+            if self.gone.contains(t)
+                item.layers = none
+                changed = true
+        if t := item.weights
+            if self.gone.contains(t)
+                item.weights = none
+                changed = true
+        if changed
+            shown.items[i] = item
+    shown
+
+## What the last frame drawn or presented cost (std.gfx3d.29), or `none` before
+## the first.
+pub fn Renderer.timings(self) gfx3d.Timings?
+    self.last
+
+## The CPU rasteriser's picture of `scene`, timed and counted: it draws what the
+## camera can see.
+fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
+    start := time.mono_ns()
+    px := soft.draw(self.meshes, scene, w, h, textures: self.textures)
+    spent := (time.mono_ns() - start).to_float() / 1000000.0
+    mut draws := 0
+    mut triangles := 0
+    for n in scene.draw_order()
+        item := scene.items[n]
+        if item.mesh < 0 or item.mesh >= self.meshes.len()
+            continue
+        mesh := self.meshes[item.mesh]
+        low, high := mesh.bounds()
+        if mesh.triangle_count() > 0 and scene.camera.sees(item.model(), low, high)
+            draws += 1
+            triangles += mesh.triangle_count()
+    self.last = gfx3d.Timings(
+        gpu_ms: none,
+        shadows_ms: none,
+        opaque_ms: none,
+        see_through_ms: none,
+        copy_ms: none,
+        cpu_ms: spent,
+        draws: draws,
+        triangles: triangles,
+    )
+    px
 
 ## Draws `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
 pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! RenderError
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return RenderError(why: "a picture needs a positive size")
+    scene_shown := self.live(scene)
     if gpu := self.gpu
         mut device := gpu
-        device.draw(self.meshes, self.textures, scene, w, h, dst) else err
+        device.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
             return RenderError(why: err.why)
         self.gpu = device
+        self.last = device.timings
         return
     if found := self.vk
         mut other := found
-        other.draw(self.meshes, self.textures, scene, w, h, dst) else err
+        other.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
             return RenderError(why: err.why)
         self.vk = other
+        self.last = other.timings
         return
-    px := soft.draw(self.meshes, scene, w, h, textures: self.textures)
+    px := self.rasterize(scene_shown, w, h)
     unsafe
         for i in 0..px.len()
             dst.offset(i).write(px[i])
@@ -112,6 +282,10 @@ pub fn Renderer.shared(mut self, w int, h int) metal.Shared?
     made := device.shared(w, h) else return none
     self.gpu = device
     made
+
+## Lets go of a surface from `shared`.
+pub fn Renderer.unshare(self, target metal.Shared)
+    metal.release_shared(target)
 
 ## Gives the app host, which receives under `name`, the right to show `target`.
 pub fn Renderer.offer(self, name str, target metal.Shared) ! RenderError
@@ -130,6 +304,12 @@ pub fn Renderer.attach(mut self, handle int, display str, w int, h int) ! Render
         return RenderError(why: err.why)
     self.vk = device
 
+## Lets go of the attached window.
+pub fn Renderer.detach(mut self)
+    mut device := self.vk else return
+    device.detach()
+    self.vk = device
+
 ## Replaces what lies over the window's frames with the premultiplied BGRA
 ## pixels at `src`, of the frame's size.
 pub fn Renderer.set_overlay(self, src *u8)
@@ -139,9 +319,10 @@ pub fn Renderer.set_overlay(self, src *u8)
 ## Draws `scene` into the attached window, with no copy through the program.
 pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
     mut device := self.vk else return RenderError(why: "std.gfx3d.9: there is no GPU")
-    device.present(self.meshes, self.textures, scene) else err
+    device.present(self.meshes, self.textures, self.live(scene)) else err
         return RenderError(why: err.why)
     self.vk = device
+    self.last = device.timings
 
 ## Draws `scene` into `target`, with no copy through the program.
 pub fn Renderer.render_shared(
@@ -152,9 +333,10 @@ pub fn Renderer.render_shared(
     target metal.Shared,
 ) ! RenderError
     mut device := self.gpu else return RenderError(why: "std.gfx3d.9: there is no GPU")
-    device.draw_shared(self.meshes, self.textures, scene, w, h, target) else err
+    device.draw_shared(self.meshes, self.textures, self.live(scene), w, h, target) else err
         return RenderError(why: err.why)
     self.gpu = device
+    self.last = device.timings
 
 ## `scene` as a `w` by `h` picture.
 pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError
@@ -169,7 +351,7 @@ pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! 
             out = [block.offset(i).read() for i in 0..w * h * 4]
             mem.free(block)
     else
-        out = soft.draw(self.meshes, scene, w, h, textures: self.textures)
+        out = self.rasterize(self.live(scene), w, h)
     image.image(w, h, bytes.from_list(out)) else err
         return RenderError(why: err.why)
 
