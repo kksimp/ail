@@ -138,6 +138,9 @@ pub struct PointLight
     pub color int = 0xffffff
     pub strength float = 1.0
     pub reach float = 10.0
+    ## How brightly the air around the lamp glows (std.gfx3d.59): the share of
+    ## the lamp's light a sight line straight through it gathers. 0 for none.
+    pub halo float = 0.0
 
 ## The most point lights of a scene; more are left out.
 pub MAX_POINT_LIGHTS := 32
@@ -838,6 +841,69 @@ pub fn Camera.sky_rays(self)(Vec3, Vec3, Vec3)?
         return none
     (middle, side, rise)
 
+# ---- Halos around lamps (std.gfx3d.59) ----
+
+## The lamp's own size in a halo, as a share of its reach: a sight line nearer
+## the lamp than this gathers little more.
+pub HALO_CORE := 0.05
+
+## As far as a sight line that meets nothing goes, for a halo.
+pub HALO_FAR := 1.0e9
+
+## The share of a lamp's light that the air gives a sight line (std.gfx3d.59):
+## from `eye` along the unit vector `towards` as far as `far`, past a lamp at
+## `at` with that `reach`. Air a distance `d` from the lamp glows by
+## `1 / (d * d + c * c) - 1 / (reach * reach + c * c)`, where `c` is `HALO_CORE`
+## times `reach`, so nothing at the reach and beyond; the share is that summed
+## along the line, times `c / pi`, which is about 1 for an endless line through
+## the lamp itself.
+pub fn halo_share(eye Vec3, towards Vec3, far float, at Vec3, reach float) float
+    if reach <= 0.0
+        return 0.0
+    q := at.minus(eye)
+    # Where the line is nearest the lamp, and how near, squared.
+    m := q.dot(towards)
+    h2 := (q.dot(q) - m * m).max(0.0)
+    r2 := reach * reach
+    core := HALO_CORE * reach
+    w := (r2 - h2).max(0.0).sqrt()
+    # The line within the reach, measured from where it is nearest.
+    a := (0.0 - m).max(0.0 - w)
+    b := (far - m).min(w)
+    if b <= a
+        return 0.0
+    hh := (h2 + core * core).sqrt()
+    sum := ((b / hh).atan() - (a / hh).atan()) / hh - (b - a) / (r2 + core * core)
+    sum.max(0.0) * core / 3.14159265
+
+## The light the air around the lamps gives a sight line from `eye` along the
+## unit vector `towards` as far as `far` (std.gfx3d.59): for each of the first
+## `MAX_POINT_LIGHTS` lamps with a `halo`, its color and strength times `halo`
+## times `halo_share`.
+pub fn Light.halo_light(self, eye Vec3, towards Vec3, far float) Vec3
+    mut out := v3(0.0, 0.0, 0.0)
+    for i in 0..self.points.len().min(MAX_POINT_LIGHTS)
+        lamp := self.points[i]
+        if lamp.halo <= 0.0
+            continue
+        k := lamp.strength * lamp.halo * halo_share(eye, towards, far, lamp.at, lamp.reach)
+        out = out.plus(v3(
+            (lamp.color / 65536 % 256).to_float() / 255.0 * k,
+            (lamp.color / 256 % 256).to_float() / 255.0 * k,
+            (lamp.color % 256).to_float() / 255.0 * k,
+        ))
+    out
+
+## Whether any lamp of the scene has a halo the camera can show: one that sees
+## along parallel lines shows none.
+pub fn Scene.halos(self) bool
+    if self.camera.eye() == none
+        return false
+    for i in 0..self.light.points.len().min(MAX_POINT_LIGHTS)
+        if self.light.points[i].halo > 0.0 and self.light.points[i].reach > 0.0
+            return true
+    false
+
 ## How near the far end of sight the sky is drawn: its depth, of 1.
 pub SKY_DEPTH := 0.9999
 
@@ -865,16 +931,28 @@ pub fn Camera.sky_place(self)(Vec3, Vec3, Vec3)?
     t := start / by
     (eye.plus(middle.times(t)), side.times(t), rise.times(t))
 
-## The item a renderer adds to draw the sky of a scene with `sky` and
-## surroundings, on the mesh `square` (a handle of `sky_square`), or `none`
-## when the scene has no sky to draw.
+## The item a renderer adds behind everything, on the mesh `square` (a handle
+## of `sky_square`): the sky of a scene with `sky` and surroundings
+## (std.gfx3d.56), or else, when lamps have halos, the background color for
+## them to glow over (std.gfx3d.59), which its `tile` under 0 says. `none` when
+## the scene needs neither.
 pub fn Scene.sky_item(self, square int) Instance?
-    if not self.sky or self.environment == none
+    drawn := self.sky and self.environment != none
+    if not drawn and not self.halos()
         return none
     middle, side, rise := self.camera.sky_place() else return none
     if side.length() <= 0.0 or rise.length() <= 0.0
         return none
-    Instance(mesh: square, at: middle, color: 0xffffff, casts: false, backdrop: true)
+    if drawn
+        return Instance(mesh: square, at: middle, color: 0xffffff, casts: false, backdrop: true)
+    Instance(
+        mesh: square,
+        at: middle,
+        color: self.background,
+        casts: false,
+        backdrop: true,
+        tile: -1.0,
+    )
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
@@ -1143,7 +1221,7 @@ fn Scene.put_placed(self, n int, x Vec3, y Vec3, z Vec3, mut out List[u8], bones
     # From 16 up, `through` in 255ths (std.gfx3d.55).
     out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0)
     # Under 0 for the sky (std.gfx3d.56).
-    out.push_f32_le(if item.backdrop then -1.0 elif item.layers != none then item.tile else item.cutoff.max(0.0))
+    out.push_f32_le(if item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile else item.cutoff.max(0.0))
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,
     # which neither color tints.

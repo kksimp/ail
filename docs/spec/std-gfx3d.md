@@ -536,6 +536,25 @@ three quarters: `shadow_steps` (std.gfx3d.43) is at most 3, and one step is a
 quarter of the map. The CPU and GPU renderers agree as for the sun's shadows.
 *(ADR 1725)*
 
+**std.gfx3d.59** — `PointLight.halo`, 0 by default, makes the air around a lamp
+glow, for each of the first `MAX_POINT_LIGHTS` lamps and a camera with an eye.
+Air a distance `d` from the lamp glows by
+`1 / (d * d + c * c) - 1 / (reach * reach + c * c)`, where `c` is `HALO_CORE`
+(0.05) times the lamp's reach: nothing at the reach and beyond. A pixel gains
+the lamp's color times its strength times `halo` times
+`halo_share(eye, towards, far, at, reach)`, which is that glow summed along
+the pixel's line of sight from the eye as far as the surface it shows, times
+`c / pi`: about 1 for a line through the lamp that meets nothing. So a halo is
+hidden by what stands in front of the lamp and lies over what is behind it. It
+is added to the pixel's finished color, after a grade (std.gfx3d.39) and fog
+(std.gfx3d.38), and before ambient occlusion and bloom (std.gfx3d.45, .46); a
+see-through item's pixel gains its own before it is laid over what is behind.
+Where no item is drawn the line has no end, and the halo is added to the
+background color or the sky (std.gfx3d.56). `scene.halos()` says whether any
+shows. A GPU draws the background under halos as one item more, as it does
+the sky, on a square whose mesh takes one handle of the renderer at the first
+such frame, on every backend. *(ADR 1729)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -1126,5 +1145,31 @@ fn main() ! render.RenderError
     scene.light.lamp_shadows = 1
     img := r.render(scene, 64, 64)?
     print(scene.lamp_shadows())
+    print(img.width)
+```
+
+```ail rules=std.gfx3d.59
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    post := r.add_mesh(gfx3d.box(0.2, 3.0, 0.2))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    items := [gfx3d.Instance(mesh: post, at: gfx3d.v3(0.0, 1.5, 0.0), color: 0x303030)]
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), origin, 55.0, 1.0),
+        items,
+        0x05070c,
+    )
+    # A street lamp in mist: the air around it glows out to 5 meters.
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 3.2, 0.0),
+        color: 0xffc070,
+        reach: 5.0,
+        halo: 0.6,
+    )]
+    img := r.render(scene, 64, 64)?
+    print(scene.halos())
     print(img.width)
 ```

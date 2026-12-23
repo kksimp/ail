@@ -15,10 +15,11 @@ least of 32 frames per line, with the base scene measured again before every lin
 | The sky drawn (.56) | +0.05 |
 | Light through leaves (.55) | 0.00 to +0.05 |
 | Normal and roughness maps (.23, .24) | +0.01 |
-| All of them | +0.64 to +0.83 (2.08 to 2.29 ms a frame) |
+| Shadows from two lamps (.58) | +0.25 (the shadow map 0.41 ms of the frame) |
+| All of them without lamps' shadows | +0.64 to +0.83 (2.08 to 2.29 ms a frame) |
+| All of them with | +1.11 (2.59 ms a frame) |
 
-Two runs, the second with real shadow steps and the drawn sky; where they differ both are given. Shadows from
-lamps (.58) are not measured yet.
+Three runs; where they differ both ends are given. Halos (.59) are not measured yet.
 
 The lines near 0.00 do change the picture (the tool counts the pixels each one changes). They cost nothing to turn on
 because the lamps' fragment shader works every term out for every pixel and a setting only scales it: a scene that

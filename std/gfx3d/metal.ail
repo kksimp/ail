@@ -193,6 +193,37 @@ SHADERS := """
         if (picture.sample(smooth, in.uv).a < in.cut) discard_fragment();
     }
     /*SHADE*/
+    // What the air around the lamps gives a sight line from the eye through
+    // `world`, as far as it or without end (std.gfx3d.59, gfx3d.halo_share);
+    // a lamp's color.w is its halo.
+    static float3 halos(constant Frame& f, constant Lamp* lamps, float3 world, bool endless) \{
+        float3 air = float3(0.0);
+        if (f.eye.w <= 0.0) return air;
+        float3 way = world - f.eye.xyz;
+        float reached = length(way);
+        if (reached <= 0.0) return air;
+        float3 line = way / reached;
+        float far = endless ? 1.0e9 : reached;
+        int count = int(f.flags.z);
+        for (int k = 0; k < count; k++) \{
+            float halo = lamps[k].color.w;
+            float reach = lamps[k].at.w;
+            if (halo <= 0.0 || reach <= 0.0) continue;
+            float3 q = lamps[k].at.xyz - f.eye.xyz;
+            float nearest = dot(q, line);
+            float h2 = max(dot(q, q) - nearest * nearest, 0.0);
+            float r2 = reach * reach;
+            float core = 0.05 * reach;
+            float w = sqrt(max(r2 - h2, 0.0));
+            float a = max(-nearest, -w);
+            float b = min(far - nearest, w);
+            if (b <= a) continue;
+            float hh = sqrt(h2 + core * core);
+            float sum = (atan(b / hh) - atan(a / hh)) / hh - (b - a) / (r2 + core * core);
+            air += lamps[k].color.rgb * (halo * max(sum, 0.0) * core * 0.31830988);
+        }
+        return air;
+    }
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
                            depth2d<float> map [[texture(0)]],
@@ -224,6 +255,10 @@ SHADERS := """
                     v = v / (v + 1.0);
                 sky = pow(saturate(v), float3(1.0 / 2.2));
             }
+            // With no sky drawn the item's own color, the background's: the
+            // cut-off is -2 then. Halos glow over either (std.gfx3d.59).
+            if (cut < -1.5) sky = in.color.rgb;
+            sky = saturate(sky + halos(f, lamps, in.world, true));
             if (f.flags.y > 0.5) sky = sky.bgr;
             return float4(sky, f.flags.w > 1.5 ? 1.0 : f.flags.w);
         }
@@ -425,6 +460,8 @@ SHADERS := """
             float thick = f.haze.x * exp(-f.haze.y * max(in.world.y, 0.0));
             done = mix(done, f.fog.rgb, 1.0 - exp(-thick * far));
         }
+        // What the air around the lamps adds on the way (std.gfx3d.59).
+        done = saturate(done + halos(f, lamps, in.world, false));
         if (f.flags.y > 0.5) done = done.bgr;
         return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);
     }
@@ -1417,7 +1454,7 @@ fn lamp_values(points List[gfx3d.PointLight]) List[float]
             (lamp.color / 65536 % 256).to_float() / 255.0 * k,
             (lamp.color / 256 % 256).to_float() / 255.0 * k,
             (lamp.color % 256).to_float() / 255.0 * k,
-            0.0,
+            lamp.halo.max(0.0),
         ])
     if out.len() == 0
         out = [0.0 for _ in 0..8]
