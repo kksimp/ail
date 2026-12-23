@@ -105,6 +105,26 @@ enum GpuSurfaces {
         DispatchQueue.main.async { show(id, number) }
     }
 
+    /// `{"t":"viewoff","id":I,"surfaces":[N,...]}`: called on the reader thread.
+    /// Lets go of the program's old surfaces and of the views under the ops.
+    static func off(_ obj: [String: Any]) {
+        let id = obj["id"] as? String ?? ""
+        let numbers = (obj["surfaces"] as? [NSNumber] ?? []).map { $0.uint32Value }
+        DispatchQueue.main.async {
+            receive()
+            for n in numbers { surfaces[n] = nil }
+            waiting[id] = nil
+            early[id] = nil
+            last[id] = nil
+            guard let canvas = CanvasView.registry[id], let views = canvas.gpu else { return }
+            views.surface.layer?.contents = nil
+            views.surface.removeFromSuperview()
+            views.ops.removeFromSuperview()
+            canvas.gpu = nil
+            canvas.needsDisplay = true
+        }
+    }
+
     /// Frames whose canvas is not on screen yet: SwiftUI makes the view some time
     /// after the line that asked for it, and a frame must not be lost meanwhile.
     private static var early: [String: UInt32] = [:]

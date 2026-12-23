@@ -36,6 +36,11 @@ partial sums and tree, so the same numbers. With so few heads widening keys into
 pass over them for little reuse; with four heads or more the shared widening costs less. `s32h_def` is its definition.
 On x86-64 it prefetches each key 16 KiB ahead (decode 4 threads 11.5 -> 12.8 tokens a second against 4 KiB).
 
+Amended 2026-12-23: on x86-64, four heads or more also read F16 rows of 256 numbers or more as they are
+(`rt.vec_s32x4h`: each eight numbers converted once as they are loaded, for the four heads), and BF16 rows up to 32 heads
+(`rt.vec_s32x4b`). A runner calls with about 64 tokens, so a 512-token prompt widened every weight eight times into the
+buffer, 13% of a 1B F16 model's time. The numbers are the same bits. ARM64 keeps the buffer until it is timed.
+
 `sc.scores32_f32(...)` takes `f32` keys (4 bytes a number) the same way: copied instead of widened, loaded as they are
 in `vec_s32h`. Models keep small matrices in `f32` (routers, Gemma 3n and 4 input gates and projections) that a runner
 multiplies by the same tokens.

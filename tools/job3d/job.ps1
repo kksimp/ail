@@ -1,7 +1,8 @@
 # Checks std.gfx3d on Windows with a GPU (ADR 1692). From the repository root:
 #   powershell -ExecutionPolicy Bypass -File tools\job3d\job.ps1
 # Runs the scene case, the Vulkan picture against the CPU's, and the demo by the direct window
-# and by copied frames, checking each window's pixels and frame counts.
+# and by copied frames, checking each window's pixels and frame counts. Each route then runs
+# 20 seconds at 1920x1080 and prints its frame times. It needs a signed-in, unlocked desktop.
 $ErrorActionPreference = 'Continue'
 Set-Location (Join-Path $PSScriptRoot '..\..')
 $script:fail = 0
@@ -61,6 +62,20 @@ foreach ($route in 'direct', 'copy') {
     $counts = $lines | Where-Object { $_ -match 'frames shared,' } | Select-Object -Last 1
     $good = if ($route -eq 'direct') { $counts -match '^[1-9]\d* frames shared, 0 copied$' } else { $counts -match '^0 frames shared, [1-9]\d* copied$' }
     if (-not $good) { Bad "route ${route}: $counts" }
+}
+foreach ($route in 'direct', 'copy') {
+    Write-Output "== 1920x1080, route $route"
+    $env:AIL_3D_PRESENT = $route
+    $env:AIL_DEMO_SIZE = '1920x1080'
+    $demo = Start-Process "$out\demo.exe" -PassThru -NoNewWindow -RedirectStandardError "$out\big-$route.err" -RedirectStandardOutput "$out\big-$route.log"
+    Start-Sleep 20
+    Stop-Process -Id $demo.Id -Force -ErrorAction SilentlyContinue
+    Start-Sleep 1
+    $env:AIL_DEMO_SIZE = $null
+    $lines = Get-Content "$out\big-$route.err" -ErrorAction SilentlyContinue
+    $times = $lines | Where-Object { $_ -match '^frame times:' } | Select-Object -Last 1
+    Write-Output ($lines | Where-Object { $_ -match 'frames shared,' } | Select-Object -Last 1)
+    if ($times) { Write-Output $times } else { Bad "route ${route} at 1920x1080: no frame times"; $lines | Select-Object -First 20 }
 }
 if ($script:fail) { Write-Output 'GFX3D FAILED' } else { Write-Output 'GFX3D OK' }
 exit $script:fail

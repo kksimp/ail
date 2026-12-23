@@ -7,6 +7,8 @@
 ##     s := av1.parse(payload)?
 ##     print("{s.frame.width}x{s.frame.height} q {s.frame.base_q_idx}")
 
+use std.image
+
 ## Why an AV1 stream could not be read (std.avif.6).
 pub error struct Av1Error "av1: {self.why}"
     pub kind Av1Kind
@@ -602,6 +604,12 @@ fn read_frame(mut b Bits, s Seq) Frame ! Av1Error
         f.superres_denom = b.f(SUPERRES_DENOM_BITS) + SUPERRES_DENOM_MIN
     f.width = (fw * SUPERRES_NUM + f.superres_denom / 2) / f.superres_denom
     f.height = fh
+    ## the sequence header allows 65536 x 65536; the planes of such a frame would fill memory
+    if f.upscaled_width * f.height > image.MAX_PIXELS
+        return bad(
+            Av1Kind.Unsupported,
+            "a {f.upscaled_width}x{f.height} frame has more than {image.MAX_PIXELS} pixels",
+        )
     f.mi_cols = 2 * ((f.width + 7) >> 3)
     f.mi_rows = 2 * ((f.height + 7) >> 3)
     if b.flag()
