@@ -5,6 +5,7 @@
 ##     `v[a..b]`, `xs.push_bytes(v)`) reads `s` itself: the call and its copy go;
 ##   - `b[lo..hi].to_str()` whose slice has no other use becomes `rt.bytes_str_slice(b, lo, hi)`: one copy
 ##     instead of the slice's copy and the text's copy, and the same `str?` (type.bytes.11);
+##   - `b[lo..hi].text()` whose slice has no other use becomes `rt.bytes_text_slice(b, lo, hi)` (type.bytes.8);
 ##   - `bytes.from_list(xs).to_str()` whose bytes have no other use becomes `rt.bytes_str_list(xs)`.
 ## The slice's bounds were checked before it was made, and those checks stay.
 ##
@@ -13,7 +14,7 @@
 ## The operand positions of call `name` that read a `bytes` operand by its layout only.
 fn strbytes_reads(name str) List[int]
     match name
-        "rt.bytes_at" | "rt.bytes_slice" | "rt.bytes_str_slice" | "rt.bytes_to_str" => [0]
+        "rt.bytes_at" | "rt.bytes_slice" | "rt.bytes_str_slice" | "rt.bytes_to_str" | "rt.bytes_text_slice" => [0]
         "rt.bytes_conv_push_bytes" => [1]
         _ => []
 
@@ -21,6 +22,8 @@ fn strbytes_reads(name str) List[int]
 pub fn str_bytes_names(name str) List[str]
     if name == "rt.bytes_to_str"
         return ["rt.bytes_str_slice", "rt.bytes_str_list"]
+    if name == "rt.bytes_text"
+        return ["rt.bytes_text_slice"]
     []
 
 ## Whether operand `k` of `i` reads its object only through the shared layout: its length (`len`), or its
@@ -50,6 +53,8 @@ pub fn str_bytes(f Func) Func
     # `uses[v]`: how many operands read `v`; `texts[v]`: how many of them are a `rt.bytes_to_str`.
     mut uses := Map[int, int]()
     mut texts := Map[int, int]()
+    # The same for `rt.bytes_text`, which takes a slice only.
+    mut lossy := Map[int, int]()
     mut keep := Set[int]()
     for blk in f.blocks
         for i in blk.insts
@@ -59,6 +64,8 @@ pub fn str_bytes(f Func) Func
                 uses[v] = (uses.get(v) else 0) + 1
                 if i.op == "call" and i.name == "rt.bytes_to_str"
                     texts[v] = (texts.get(v) else 0) + 1
+                if i.op == "call" and i.name == "rt.bytes_text"
+                    lossy[v] = (lossy.get(v) else 0) + 1
                 if to_bytes.contains(v) and not layout_read(i, k) and not reads.contains(k)
                     keep.add(v)
         for v in blk.term.uses()
@@ -71,6 +78,8 @@ pub fn str_bytes(f Func) Func
                 if to_bytes.contains(i.dst) and not keep.contains(i.dst)
                     continue
                 if fused(i.dst, slices, from_list, uses, texts, keep)
+                    continue
+                if i.name == "rt.bytes_slice" and only_text(i.dst, uses, lossy, keep)
                     continue
             mut j := i
             for k in 0..i.argc()
@@ -89,6 +98,15 @@ pub fn str_bytes(f Func) Func
                     else
                         j = j.with_args([from_list[x]])
                         j.name = "rt.bytes_str_list"
+            if j.op == "call" and j.name == "rt.bytes_text" and j.argc() == 1
+                x := j.arg(0)
+                if sl := slices.get(x)
+                    if only_text(x, uses, lossy, keep)
+                        mut src := sl.arg(0)
+                        if not keep.contains(src)
+                            src = to_bytes.get(src) else src
+                        j = j.with_args([src, sl.arg(1), sl.arg(2)])
+                        j.name = "rt.bytes_text_slice"
             out.push(j)
         g.blocks[b].insts = out
     g
@@ -108,3 +126,7 @@ fn fused(
         return false
     n := uses.get(v) else 0
     n == 1 and (texts.get(v) else 0) == 1
+
+## Whether the slice `v` is read only by one `text()`, which takes its place.
+fn only_text(v int, uses Map[int, int], lossy Map[int, int], keep Set[int]) bool
+    not keep.contains(v) and (uses.get(v) else 0) == 1 and (lossy.get(v) else 0) == 1
