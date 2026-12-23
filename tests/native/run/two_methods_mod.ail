@@ -1,0 +1,67 @@
+# Traits of two other files, whose default methods stand at the same line and column (trait.res.1, #2764), and
+# calls of a trait's method in a contract, a `defer`, a function literal and a parallel comprehension.
+use two_methods_a
+use two_methods_b
+
+struct Box
+    w int
+
+fn Box.area(self, k str) str
+    "{k}{self.w}"
+
+impl two_methods_a.Shape for Box
+    fn area(self, k int) int
+        xs := [self.w * i for i in 0..10]
+        xs[self.w * k]
+
+impl two_methods_b.Named for Box
+    fn area(self, k int) int
+        -k
+
+trait Local
+    fn size(self) int
+        ensures result > 0
+    fn far(self, n int) int
+        requires self.size() < n
+        n - self.size()
+
+trait Other
+    fn size(self) int
+
+impl Local for Box
+    fn size(self) int
+        self.w
+
+impl Other for Box
+    fn size(self) int
+        100
+
+fn a[T two_methods_a.Shape](x T) str
+    defer print("bye {x.area(1)}")
+    f := || x.area(2)
+    "{x.text()} {f()}"
+
+fn b[T two_methods_b.Named](x T) List[int]
+    [x.area(i + 1) par for i in 0..3]
+
+fn c[T Local](x T, n int) int
+    x.far(n)
+
+fn two[A two_methods_a.Shape, B two_methods_b.Named](x A, y B) str
+    "{x.text()}, {y.text()}"
+
+fn big[T Shape2](x T) int
+    x.area(1)
+
+trait Shape2 two_methods_a.Shape + Local
+
+impl Shape2 for Box
+
+fn main()
+    x := Box(w: 3)
+    print(a(x))
+    print(b(x))
+    print(c(x, 10))
+    print(big(x))
+    print(Local.far(x, 5))
+    print(two(x, x))

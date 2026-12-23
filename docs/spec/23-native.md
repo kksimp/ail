@@ -29,9 +29,11 @@ or lists, maps, sets, options or other such values of them, including types
 that hold themselves. Generic types have methods (`Stack[int].new()`,
 `Pair[A, B].with_first[C]`, `Tree[T].Leaf`), `Self` names the implementing
 type in a trait's signatures (trait.res.1), a trait's functions can be called
-through the trait name (`Shape.area(x)`) as long as the type has one method of
-that name: two, its own and a trait's or two traits', are reported where they are
-declared (native.subset.1). A user `impl Eq` or `impl Ord`
+through the trait name (`Shape.area(x)`), and a type may have two methods of one
+name, its own and a trait's or two traits': `Shape.area(x)`, an `any Shape` and a
+value of a type bounded by `Shape` each reach `Shape`'s (trait.res.1). Only a
+type's own method named like one it has from a standard trait (`add` beside
+`impl Add`) is reported where it is declared (native.subset.1). A user `impl Eq` or `impl Ord`
 with its own `eq` or `cmp` is what `==` and `<` use (trait.derive.1, expr.cmp.1).
 *(ADRs 0536, 0616)*
 

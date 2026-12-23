@@ -457,6 +457,7 @@ fn lower_unoptimized(
         l.declare_enums(srcs[k].prog)
         l.quiet_lazy(k, before)
     l.inline_fields()
+    l.find_clashes(srcs)
     for k in 0..srcs.len()
         l.enter_file(k)
         before := l.problems.len()
@@ -712,7 +713,8 @@ fn is_test(f ast.FnDecl) bool
 ## A function's name in MIR: `T.m` for a method of `T`.
 fn Lower.fn_key(self, f ast.FnDecl, pre str) str
     if o := f.owner
-        return "{owner_of(o.name, pre)}.{f.name}"
+        key := "{owner_of(o.name, pre)}.{f.name}"
+        return "{key}{self.clash_mark(f, key)}"
     "{pre}{f.name}"
 
 ## The MIR type of a written type, if it is in the subset.
@@ -1024,6 +1026,7 @@ fn Lower.fn_owner(self, f ast.FnDecl) str
 ## method has its own key and owner).
 fn Lower.lower_fn_as(mut self, f ast.FnDecl, name str, key str, owner str)
     sig := self.sigs.get(key) else return
+    self.enter_method(f, name)
     if lower_gen_fn(f, name, key, owner)
         return
     params := self.top_begin(name, sig.ret, sig.params)
@@ -2385,7 +2388,7 @@ fn Lower.lower_method(
         return struct_call("{en}.{name}", none, args, expr_pos(recv))
     if a := assoc_owner(recv)
         assoc_instance(recv, name)
-        return struct_call("{a}.{name}", none, args, expr_pos(recv))
+        return struct_call(meant_key(a, name, npos), none, args, expr_pos(recv))
     if n := self.type_name(recv)
         if l := self.lane_static(n, name, args, npos)
             return l
@@ -2456,6 +2459,9 @@ fn Lower.lower_method(
     if v := self.mutex_read_call(recv, name, npos, args, want)
         return v
     mut r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if k := clash_key(r.ty, name, npos)
+        set_receiver(recv, k)
+        return struct_call(k, r, args, npos)
     if e := atomic_elem(r.ty)
         return lower_atomic_method(r.id, e, name, npos, args)
     if chan_elem(r.ty) != none
