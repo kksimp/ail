@@ -1,0 +1,161 @@
+## Whether macOS lets this app record (std.audio.15), as ../Sources/Access.swift does it for the Swift host. The answer
+## belongs to the app the host was started from: the bundle the host is in, or the terminal. A blocked microphone can
+## also look like a silent one, or like none. The question is AVFoundation's, reached through the Objective-C runtime.
+use std.io
+use std.mem
+use std.time
+
+extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(r int, s int, a int, b int) int
+extern c "/usr/lib/libobjc.A.dylib" fn objc_getClass(name *u8) int
+extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
+extern c "/usr/lib/libSystem.B.dylib" fn dlopen(path *u8, mode i32) int
+extern c "/usr/lib/libSystem.B.dylib" fn dlsym(lib int, name *u8) int
+extern c "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" fn CFBundleGetMainBundle() int
+
+extern c "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" fn CFBundleGetValueForInfoDictionaryKey(
+    bundle int,
+    key int,
+) int
+
+## AVAuthorizationStatus.
+NOT_ASKED := 0
+RESTRICTED := 1
+ALLOWED := 3
+## How long an open waits for the person to answer the system's question.
+ACCESS_SECONDS := 30
+## `dlsym` in every loaded library.
+RTLD_DEFAULT := -2
+
+fn selector(name str) int
+    unsafe
+        text := mem.cstr(name)
+        s := sel_registerName(text)
+        mem.free(text)
+        return s
+
+fn symbol(name str) int
+    unsafe
+        text := mem.cstr(name)
+        s := dlsym(RTLD_DEFAULT, text)
+        mem.free(text)
+        return s
+
+## A CFString, which is an NSString too; the caller releases it.
+fn cf_text(s str) int
+    unsafe
+        text := mem.cstr(s)
+        out := CFStringCreateWithCString(0, text, UTF8.to_u32())
+        mem.free(text)
+        return out
+
+## The class AVCaptureDevice, or 0 when AVFoundation can't be loaded.
+fn capture_class() int
+    unsafe
+        path := mem.cstr("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
+        name := mem.cstr("AVCaptureDevice")
+        lib := dlopen(path, 1.to_i32())
+        k := if lib == 0 then 0 else objc_getClass(name)
+        mem.free(path)
+        mem.free(name)
+        return k
+
+## An Objective-C block that does nothing: its code is a C function that takes no arguments and only answers a number.
+## The system calls it on a thread of its own, where no AIL code may run (ffi.cb.4), so the answer is read from the
+## status instead. It is never freed: the system may call it after an open has stopped waiting.
+fn empty_block() int
+    unsafe
+        size := mem.alloc(2, 0)
+        size.offset(1).write(32)
+        block := mem.alloc(4, 0)
+        block.write(symbol("_NSConcreteGlobalBlock"))
+        # The flag of a block that is never copied.
+        block.offset(1).write(1.shl(28))
+        block.offset(2).write(symbol("getpid"))
+        block.offset(3).write(place(size))
+        return place(block)
+
+## The address of `p`.
+fn place(p *int) int
+    unsafe
+        cell := mem.alloc(1, p)
+        at := mem.cast(cell, 0).read()
+        mem.free(cell)
+        return at
+
+## Whether the host is in an app bundle whose Info.plist doesn't say why it records.
+fn says_no_reason() bool
+    unsafe
+        main := CFBundleGetMainBundle()
+        if main == 0
+            return false
+        kind := cf_text("CFBundlePackageType")
+        why := cf_text("NSMicrophoneUsageDescription")
+        silent := CFBundleGetValueForInfoDictionaryKey(
+            main,
+            kind,
+        ) != 0 and CFBundleGetValueForInfoDictionaryKey(main, why) == 0
+        CFRelease(kind)
+        CFRelease(why)
+        return silent
+
+## "" when recording is allowed; else the host's reply. The first time it asks the person and waits for the answer.
+fn input_refusal() str
+    device := capture_class()
+    if device == 0
+        return ""
+    # AVMediaTypeAudio.
+    sound := cf_text("soun")
+    asks := selector("authorizationStatusForMediaType:")
+    unsafe
+        mut status := objc_msgSend(device, asks, sound, 0)
+        asked := status == NOT_ASKED
+        if asked
+            # macOS ends a program that asks from an app that doesn't say why it records.
+            if says_no_reason()
+                CFRelease(sound)
+                return "error input not allowed: the app doesn't say why it records (NSMicrophoneUsageDescription in Info.plist; `microphone` in ail.pkg writes it)"
+            _ := objc_msgSend(
+                device,
+                selector("requestAccessForMediaType:completionHandler:"),
+                sound,
+                empty_block(),
+            )
+            until := time.mono_ns() + ACCESS_SECONDS * 1000000000
+            while status == NOT_ASKED and time.mono_ns() < until
+                pump()
+                time.sleep_ms(50)
+                status = objc_msgSend(device, asks, sound, 0)
+        CFRelease(sound)
+        return refusal(status, asked)
+
+## What macOS says about recording before anything is opened (`--about`), for `run.sh --input`. One line per question,
+## so a call that never returns is the line that is missing.
+fn about()
+    device := capture_class()
+    mut status := -1
+    if device != 0
+        sound := cf_text("soun")
+        unsafe
+            status = objc_msgSend(device, selector("authorizationStatusForMediaType:"), sound, 0)
+            CFRelease(sound)
+    states := ["not asked yet", "restricted by this Mac's settings", "refused", "allowed"]
+    print("about permission: {if status < 0 then "AVFoundation can't be loaded" else states[status]}")
+    io.flush()
+    mut q := no_queue()
+    q.device = default_device(DEFAULT_INPUT)
+    name := if q.device == 0 then "none" else q.input_name()
+    print("about input device: {name}{if q.bluetooth() then ", Bluetooth" else ""}")
+    io.flush()
+    print("about sample rate: {device_rate(q.device)} Hz, {input_channels(q.device)} ch")
+
+## The reply for the status `status`; `asked` when the person was asked just now.
+fn refusal(status int, asked bool) str
+    if status == ALLOWED
+        return ""
+    if status == NOT_ASKED
+        return "error input not allowed: macOS asked, and nobody has answered yet"
+    if status == RESTRICTED
+        return "error input not allowed: this Mac's settings don't let apps record"
+    if asked
+        return "error input not allowed: the person said no; System Settings, Privacy & Security, Microphone changes it"
+    "error input not allowed: turn it on in System Settings, Privacy & Security, Microphone"

@@ -22,6 +22,8 @@ pub enum DeviceKind
     Version
     Device
     Protocol
+    ## The system doesn't let the app record (std.audio.15).
+    NotAllowed
 
 ## The audio host program: `AIL_AUDIO_HOST`, else the one built under the
 ## toolchain's directory (`AIL_ROOT`) by `tools/audio-host/macos/run.sh`,
@@ -54,13 +56,7 @@ pub fn open() proc.Child ! DeviceError
 pub fn open_at(cmd str) proc.Child ! DeviceError
     mut c := proc.start(cmd, []) else err
         return DeviceError(kind: Start, message: "std.audio.9: {err}")
-    hello := c.out.recv() else return DeviceError(
-        kind: HostExited,
-        message: "the audio host exited before it was ready",
-    )
-    if hello != "ready"
-        proc.kill(move c)
-        return DeviceError(kind: Version, message: "the audio host said: {hello}")
+    greet(mut c)?
     c
 
 ## Starts the audio host with the silent device (`--null`): streaming works and
@@ -69,34 +65,64 @@ pub fn open_at(cmd str) proc.Child ! DeviceError
 pub fn open_null() proc.Child ! DeviceError
     mut c := proc.start(host_path()?, ["--null"]) else err
         return DeviceError(kind: Start, message: "std.audio.9: {err}")
-    hello := c.out.recv() else return DeviceError(
-        kind: HostExited,
-        message: "the audio host exited before it was ready",
-    )
-    if hello != "ready"
-        proc.kill(move c)
-        return DeviceError(kind: Version, message: "the audio host said: {hello}")
+    greet(mut c)?
     c
 
-fn answer(mut c proc.Child) str ! DeviceError
-    line := c.out.recv() else return DeviceError(kind: HostExited, message: "the audio host closed")
-    if line.starts_with("error ")
-        return DeviceError(kind: Device, message: line.slice(6, line.len()))
+## Waits for the host to say that it is ready.
+fn greet(mut c proc.Child) ! DeviceError
+    hello := heard(mut c, ANSWER_MS)?
+    if hello != "ready"
+        proc.kill_pid(c.pid)
+        return DeviceError(kind: Version, message: "the audio host said: {hello}")
+
+## How long the host may take to answer a request that does its work at once. The calls that open the input give 50
+## seconds, as the host may ask the person first; its own limits are shorter (tools/audio-host/macos/Sources/Mic.swift).
+ANSWER_MS := 30000
+
+## The host's next line. A host that says nothing for `ms` milliseconds is stopped: its late answer would be taken for
+## the answer to a later request (std.audio.15).
+fn heard(mut c proc.Child, ms int) str ! DeviceError
+    until := time.mono_ns() + ms * 1000000
+    if line := c.out.recv_for(ms)
+        return line
+    if time.mono_ns() < until
+        return DeviceError(kind: HostExited, message: "the audio host closed")
+    proc.kill_pid(c.pid)
+    DeviceError(
+        kind: HostExited,
+        message: "the audio host gave no answer for {ms} ms, so it was stopped; start another with `open`",
+    )
+
+fn answer(mut c proc.Child, ms int = 30000) str ! DeviceError
+    line := heard(mut c, ms)?
+    if why := line.strip_prefix("error ")
+        kind := if why.starts_with("input not allowed") then DeviceKind.NotAllowed else DeviceKind.Device
+        return DeviceError(kind: kind, message: why)
     line
 
 ## Plays `c` on the default output and returns when it has finished
 ## (std.audio.9).
 pub fn play(mut c proc.Child, clip audio.Clip) ! DeviceError
     c.stdin.send("play {clip.rate} {clip.channels} {audio.to_pcm16(clip).base64()}\n")
-    r := answer(mut c)?
+    r := answer(
+        mut c,
+        ms: ANSWER_MS + clip.samples.len() * 1000 / (clip.rate * clip.channels).max(1),
+    )?
     if r != "done"
         return DeviceError(kind: Protocol, message: "expected done, got: {r}")
 
 ## Records `ms` milliseconds from the default input (std.audio.10). The clip
 ## has the rate and channel count the device gave, near `rate` and `channels`.
-pub fn record(mut c proc.Child, ms int, rate int, channels int) audio.Clip ! DeviceError
+## The host has `ms` and `wait_ms` to answer, as in `input_open`.
+pub fn record(
+    mut c proc.Child,
+    ms int,
+    rate int,
+    channels int,
+    wait_ms int = 50000,
+) audio.Clip ! DeviceError
     c.stdin.send("rec {ms} {rate} {channels}\n")
-    r := answer(mut c)?
+    r := answer(mut c, ms: ms + wait_ms)?
     parts := r.split(" ")
     if parts.len() != 4 or parts[0] != "data"
         return DeviceError(kind: Protocol, message: "expected data, got: {r}")
@@ -202,10 +228,16 @@ pub struct InputInfo
 
 ## Starts recording continuously from the default input, near `rate` and
 ## `channels` (std.audio.15). Sound gathers on the host until `input_read`
-## takes it.
-pub fn input_open(mut c proc.Child, rate int, channels int) InputInfo ! DeviceError
+## takes it. It always returns: a host that gives no answer in `wait_ms` milliseconds is stopped, and the error's
+## kind is `HostExited`; the time allows for a person to answer the system's question.
+pub fn input_open(
+    mut c proc.Child,
+    rate int,
+    channels int,
+    wait_ms int = 50000,
+) InputInfo ! DeviceError
     c.stdin.send("open_input {rate} {channels}\n")
-    r := answer(mut c)?
+    r := answer(mut c, ms: wait_ms)?
     parts := r.split(" ", 5)
     if parts.len() < 4 or parts[0] != "input"
         return DeviceError(kind: Protocol, message: "expected input, got: {r}")

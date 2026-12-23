@@ -1,0 +1,83 @@
+## The host's input as a process of its own (std.audio.15, #3169), as ../Sources/Mic.swift has it. A call into Core
+## Audio that opens the input can wait without end, and may hold a lock the next open or the output needs; a process
+## can be stopped, a stuck call can't. So the host starts itself again with `--input` for every input it opens and
+## passes the requests on. That process says `allowed` once the app may record, then answers as the host does.
+use std.env
+use std.io
+use std.proc
+use std.time
+
+## The line between the question to the person and the opening of the input.
+MAY_RECORD := "allowed"
+## Milliseconds the input may take to start once it is allowed, and to answer after that.
+START_MS := 10000
+
+unique struct Mic
+    pid int = 0
+    on bool = false
+    requests Channel[str]
+    lines Channel[str]
+    ## Waits for each input process that was started, so none is left as a finished entry in the system's table.
+    waits TaskGroup
+
+fn no_mic() Mic
+    Mic(requests: Channel[str](1), lines: Channel[str](1), waits: TaskGroup())
+
+fn is_input() bool
+    env.args().contains("--input")
+
+## The process id of the host that started this input process.
+fn host_pid() int
+    args := env.args()
+    (args.last() else "").to_int() else 0
+
+## Starts an input process and gives it `line`, `open_input` or `rec`; its answer, or an `error` in time. `ms` is how
+## long it records before it answers.
+fn Mic.open(mut self, line str, ms int) str
+    self.stop()
+    me := env.executable() else return "error cannot find the audio host's own program"
+    c := proc.start(me, ["--input", "{proc.pid()}"]) else err
+        return "error cannot start the input: {err}"
+    self.pid = c.pid
+    self.requests = c.stdin
+    self.lines = c.out
+    self.on = true
+    self.waits.add(spawn see_out(move c))
+    hello := self.lines.recv_for(START_MS) else ""
+    if hello != "ready"
+        return self.failed("the input process did not start")
+    self.requests.send("{line}\n")
+    first := self.lines.recv_for(ACCESS_SECONDS * 1000 + START_MS) else return self.failed("macOS did not say whether this app may record")
+    if first != MAY_RECORD
+        self.stop()
+        return first
+    answer := self.lines.recv_for(ms + START_MS) else return self.failed("the input did not start in {START_MS / 1000} seconds")
+    if answer.starts_with("error")
+        self.stop()
+    answer
+
+## The input process's answer to `line`, `read` or `close_input`.
+fn Mic.ask(mut self, line str) str
+    if not self.on
+        return "error no input open"
+    self.requests.send("{line}\n")
+    self.lines.recv_for(START_MS) else self.failed("the input stopped answering")
+
+fn see_out(move c proc.Child)
+    _ := proc.wait(move c) else
+        return
+
+fn Mic.stop(mut self)
+    if self.on
+        _ := proc.kill_pid(self.pid)
+    self.on = false
+
+fn Mic.failed(mut self, why str) str
+    self.stop()
+    "error {why}"
+
+## In the input process: ends it when the host `host` is gone, even while a call into the system is stuck.
+fn watch_host(host int)
+    while proc.alive(host)
+        time.sleep_ms(1000)
+    io.exit(0)
