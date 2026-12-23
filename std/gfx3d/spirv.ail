@@ -626,7 +626,10 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
     seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
     own := emit(mut m, 61, b.v3, [in_tint])
     rgb := emit(mut m, 133, b.v3, [emit(mut m, 133, b.v3, [plain, seen]), own])
-    mut shaded := emit(mut m, 133, b.v3, [rgb, total])
+    mut albedo := rgb
+    if lit
+        albedo = decoded(mut m, b, d, lamps, glsl, rgb)
+    mut shaded := emit(mut m, 133, b.v3, [albedo, total])
     if lit
         shaded = lamp_light(
             mut m,
@@ -638,7 +641,7 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
             dir,
             lambert,
             share,
-            rgb,
+            albedo,
             shaded,
             shine,
             gloss,
@@ -654,8 +657,10 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
             named := has_map(mut m, b, d, lamps, mat, 4)
             k := emit(mut m, 169, b.float_t, [named, b.one, b.zero])
             rgb_given = emit(mut m, 142, b.v3, [rgb_given, k])
+            rgb_given = decoded(mut m, b, d, lamps, glsl, rgb_given)
         shaded = emit(mut m, 129, b.v3, [shaded, rgb_given])
     if lit
+        shaded = toned(mut m, b, d, lamps, glsl, shaded)
         shaded = fogged(mut m, b, d, lamps, glsl, shaded)
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
@@ -678,6 +683,52 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+## The frame's `haze`: exposure in z, and in w the tone of a graded frame, 0 for
+## none, 1 clamp, 2 Reinhard, 3 filmic (std.gfx3d.39).
+fn haze_of(mut m Module, b Base, l Lamps) int
+    emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c4])])
+
+## 1 where the tone of `haze` is above `level`, else 0.
+fn above(mut m Module, b Base, d Depth, haze int, level int) int
+    on := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [haze, 3]), level])
+    emit(mut m, 169, b.float_t, [on, b.one, b.zero])
+
+fn thrice(mut m Module, b Base, v int) int
+    emit(mut m, 80, b.v3, [v, v, v])
+
+## The linear light of the screen color `color` in a graded frame, `color` itself
+## in any other. GLSL.std.450 Pow 26, FMix 46.
+fn decoded(mut m Module, b Base, d Depth, l Lamps, glsl int, color int) int
+    k := above(mut m, b, d, haze_of(mut m, b, l), l.half)
+    lin := emit(mut m, 12, b.v3, [glsl, 26, color, thrice(mut m, b, l.gamma)])
+    emit(mut m, 12, b.v3, [glsl, 46, color, lin, thrice(mut m, b, k)])
+
+## `shaded` exposed, tone mapped and encoded for the screen in a graded frame,
+## `shaded` itself in any other. GLSL.std.450 FClamp 43; OpFDiv 136.
+fn toned(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
+    haze := haze_of(mut m, b, l)
+    v := emit(mut m, 142, b.v3, [shaded, emit(mut m, 81, b.float_t, [haze, 2])])
+    ones := thrice(mut m, b, b.one)
+    soft := emit(mut m, 136, b.v3, [v, emit(mut m, 129, b.v3, [v, ones])])
+    top := emit(mut m, 133, b.v3, [v, emit(mut m, 129, b.v3, [
+        emit(mut m, 142, b.v3, [v, l.fa]),
+        thrice(mut m, b, l.fb),
+    ])])
+    under := emit(mut m, 133, b.v3, [v, emit(mut m, 129, b.v3, [
+        emit(mut m, 142, b.v3, [v, l.fc]),
+        thrice(mut m, b, l.fd),
+    ])])
+    film := emit(mut m, 136, b.v3, [top, emit(mut m, 129, b.v3, [under, thrice(mut m, b, l.fe)])])
+    past_mid := thrice(mut m, b, above(mut m, b, d, haze, l.mid))
+    past_high := thrice(mut m, b, above(mut m, b, d, haze, l.high))
+    curved := emit(mut m, 12, b.v3, [glsl, 46, v, soft, past_mid])
+    curved2 := emit(mut m, 12, b.v3, [glsl, 46, curved, film, past_high])
+    zeros := thrice(mut m, b, b.zero)
+    fitted := emit(mut m, 12, b.v3, [glsl, 43, curved2, zeros, ones])
+    seen := emit(mut m, 12, b.v3, [glsl, 26, fitted, thrice(mut m, b, l.ungamma)])
+    graded := above(mut m, b, d, haze, l.half)
+    emit(mut m, 12, b.v3, [glsl, 46, shaded, seen, thrice(mut m, b, graded)])
 
 ## `shaded`, clamped to 1, behind the frame's fog (std.gfx3d.38): as
 ## `soft.fill_triangle`. A density of 0, or an eye at no place, leaves it be.
@@ -857,6 +908,16 @@ struct Lamps
     least int
     minus int
     half int
+    ## The constants of a graded frame (std.gfx3d.39).
+    gamma int
+    ungamma int
+    fa int
+    fb int
+    fc int
+    fd int
+    fe int
+    mid int
+    high int
 
 fn lamp_ids(mut m Module) Lamps
     Lamps(
@@ -880,6 +941,15 @@ fn lamp_ids(mut m Module) Lamps
         least: m.id(),
         minus: m.id(),
         half: m.id(),
+        gamma: m.id(),
+        ungamma: m.id(),
+        fa: m.id(),
+        fb: m.id(),
+        fc: m.id(),
+        fd: m.id(),
+        fe: m.id(),
+        mid: m.id(),
+        high: m.id(),
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -921,6 +991,16 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     m.op(43, [b.float_t, l.least, 0x1E3CE508])
     m.op(43, [b.float_t, l.minus, 0xBF800000])
     m.op(43, [b.float_t, l.half, 0x3F000000])
+    # 2.2, 1 / 2.2, 2.51, 0.03, 2.43, 0.59, 0.14, 1.5, 2.5 as bits.
+    m.op(43, [b.float_t, l.gamma, 0x400CCCCD])
+    m.op(43, [b.float_t, l.ungamma, 0x3EE8BA2F])
+    m.op(43, [b.float_t, l.fa, 0x4020A3D7])
+    m.op(43, [b.float_t, l.fb, 0x3CF5C28F])
+    m.op(43, [b.float_t, l.fc, 0x401B851F])
+    m.op(43, [b.float_t, l.fd, 0x3F170A3D])
+    m.op(43, [b.float_t, l.fe, 0x3E0F5C29])
+    m.op(43, [b.float_t, l.mid, 0x3FC00000])
+    m.op(43, [b.float_t, l.high, 0x40200000])
 
 ## `a . b`, but no less than `tiny`, raised to `gloss`; 0 when it is not above 0.
 fn highlight(mut m Module, b Base, d Depth, l Lamps, glsl int, unit int, halfway int, gloss int) int
@@ -1324,6 +1404,217 @@ pub fn overlay_fragment_words() List[int]
     bgra := emit(mut m, 12, v4, [glsl, 64, word])
     rgba := emit(mut m, 79, v4, [bgra, bgra, 2, 1, 0, 3])
     m.op(62, [out_c, rgba])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The particles' vertex shader (std.gfx3d.40): six corners of a square facing
+## the camera around each record's center. The push constants are the matrix to
+## clip space, then the camera's right and up directions.
+pub fn particle_vertex_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    index := m.id()
+    out_pos := m.id()
+    in_place := m.id()
+    in_color := m.id()
+    in_fog := m.id()
+    out_uv := m.id()
+    out_color := m.id()
+    out_fog := m.id()
+    void_t := m.id()
+    fn_t := m.id()
+    float_t := m.id()
+    v2 := m.id()
+    v4 := m.id()
+    mat4 := m.id()
+    int_t := m.id()
+    bool_t := m.id()
+    block := m.id()
+    push_ptr := m.id()
+    push := m.id()
+    mat_ptr := m.id()
+    vec_ptr := m.id()
+    in_int := m.id()
+    in_v4 := m.id()
+    out_v2 := m.id()
+    out_v4 := m.id()
+    c0 := m.id()
+    c1 := m.id()
+    c2 := m.id()
+    c4 := m.id()
+    c5 := m.id()
+    one := m.id()
+    minus := m.id()
+    half := m.id()
+    m.op(17, [1])
+    m.op(14, [0, 1])
+    m.op(15, [
+        0,
+        entry,
+        MAIN_A,
+        0,
+        index,
+        out_pos,
+        in_place,
+        in_color,
+        in_fog,
+        out_uv,
+        out_color,
+        out_fog,
+    ])
+    # BuiltIn VertexIndex is 42; Location 30, Flat 14, Block 2, Offset 35.
+    m.op(71, [index, 11, 42])
+    m.op(71, [out_pos, 11, 0])
+    m.op(71, [in_place, 30, 0])
+    m.op(71, [in_color, 30, 1])
+    m.op(71, [in_fog, 30, 2])
+    m.op(71, [out_uv, 30, 0])
+    m.op(71, [out_color, 30, 1])
+    m.op(71, [out_fog, 30, 2])
+    m.op(71, [out_color, 14])
+    m.op(71, [out_fog, 14])
+    m.op(71, [block, 2])
+    m.op(72, [block, 0, 5])
+    m.op(72, [block, 0, 35, 0])
+    m.op(72, [block, 0, 7, 16])
+    m.op(72, [block, 1, 35, 64])
+    m.op(72, [block, 2, 35, 80])
+    m.op(19, [void_t])
+    m.op(33, [fn_t, void_t])
+    m.op(22, [float_t, 32])
+    m.op(23, [v2, float_t, 2])
+    m.op(23, [v4, float_t, 4])
+    m.op(24, [mat4, v4, 4])
+    m.op(21, [int_t, 32, 1])
+    m.op(20, [bool_t])
+    m.op(30, [block, mat4, v4, v4])
+    m.op(32, [push_ptr, 9, block])
+    m.op(59, [push_ptr, push, 9])
+    m.op(32, [mat_ptr, 9, mat4])
+    m.op(32, [vec_ptr, 9, v4])
+    m.op(32, [in_int, 1, int_t])
+    m.op(32, [in_v4, 1, v4])
+    m.op(32, [out_v2, 3, v2])
+    m.op(32, [out_v4, 3, v4])
+    m.op(43, [int_t, c0, 0])
+    m.op(43, [int_t, c1, 1])
+    m.op(43, [int_t, c2, 2])
+    m.op(43, [int_t, c4, 4])
+    m.op(43, [int_t, c5, 5])
+    # 1.0, -1.0 and 0.5 as bits.
+    m.op(43, [float_t, one, 0x3F800000])
+    m.op(43, [float_t, minus, 0xBF800000])
+    m.op(43, [float_t, half, 0x3F000000])
+    m.op(59, [in_int, index, 1])
+    m.op(59, [out_v4, out_pos, 3])
+    m.op(59, [in_v4, in_place, 1])
+    m.op(59, [in_v4, in_color, 1])
+    m.op(59, [in_v4, in_fog, 1])
+    m.op(59, [out_v2, out_uv, 3])
+    m.op(59, [out_v4, out_color, 3])
+    m.op(59, [out_v4, out_fog, 3])
+    m.op(54, [void_t, entry, 0, fn_t])
+    m.op(248, [m.id()])
+    i := emit(mut m, 61, int_t, [index])
+    # The corners (-1,-1) (1,-1) (1,1) (-1,-1) (1,1) (-1,1). OpIEqual 170,
+    # OpLogicalOr 166, OpSelect 169.
+    is1 := emit(mut m, 170, bool_t, [i, c1])
+    is2 := emit(mut m, 170, bool_t, [i, c2])
+    is4 := emit(mut m, 170, bool_t, [i, c4])
+    is5 := emit(mut m, 170, bool_t, [i, c5])
+    at_right := emit(mut m, 166, bool_t, [emit(mut m, 166, bool_t, [is1, is2]), is4])
+    at_top := emit(mut m, 166, bool_t, [emit(mut m, 166, bool_t, [is2, is4]), is5])
+    cx := emit(mut m, 169, float_t, [at_right, one, minus])
+    cy := emit(mut m, 169, float_t, [at_top, one, minus])
+    place := emit(mut m, 61, v4, [in_place])
+    reach := emit(mut m, 133, float_t, [emit(mut m, 81, float_t, [place, 3]), half])
+    right := emit(mut m, 61, v4, [emit(mut m, 65, vec_ptr, [push, c1])])
+    up := emit(mut m, 61, v4, [emit(mut m, 65, vec_ptr, [push, c2])])
+    # OpVectorTimesScalar 142, OpFAdd 129.
+    across := emit(mut m, 142, v4, [right, emit(mut m, 133, float_t, [cx, reach])])
+    rise := emit(mut m, 142, v4, [up, emit(mut m, 133, float_t, [cy, reach])])
+    moved := emit(mut m, 129, v4, [place, emit(mut m, 129, v4, [across, rise])])
+    # OpCompositeInsert 82 sets w to 1.
+    world := emit(mut m, 82, v4, [one, moved, 3])
+    vp := emit(mut m, 61, mat4, [emit(mut m, 65, mat_ptr, [push, c0])])
+    # OpMatrixTimesVector 145.
+    m.op(62, [out_pos, emit(mut m, 145, v4, [vp, world])])
+    u := emit(mut m, 129, float_t, [emit(mut m, 133, float_t, [cx, half]), half])
+    v := emit(mut m, 131, float_t, [half, emit(mut m, 133, float_t, [cy, half])])
+    m.op(62, [out_uv, emit(mut m, 80, v2, [u, v])])
+    m.op(62, [out_color, emit(mut m, 61, v4, [in_color])])
+    m.op(62, [out_fog, emit(mut m, 61, v4, [in_fog])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The particles' fragment shader: the texture of set 0 times the particle's
+## color and alpha, then what of the fog it takes.
+pub fn particle_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    in_uv := m.id()
+    in_color := m.id()
+    in_fog := m.id()
+    out_c := m.id()
+    void_t := m.id()
+    fn_t := m.id()
+    float_t := m.id()
+    v2 := m.id()
+    v3 := m.id()
+    v4 := m.id()
+    image_t := m.id()
+    sampled_t := m.id()
+    sampled_ptr := m.id()
+    picture := m.id()
+    in_v2 := m.id()
+    in_v4 := m.id()
+    out_v4 := m.id()
+    m.op(17, [1])
+    m.op(14, [0, 1])
+    m.op(15, [4, entry, MAIN_A, 0, in_uv, in_color, in_fog, out_c])
+    m.op(16, [entry, 7])
+    m.op(71, [in_uv, 30, 0])
+    m.op(71, [in_color, 30, 1])
+    m.op(71, [in_fog, 30, 2])
+    m.op(71, [in_color, 14])
+    m.op(71, [in_fog, 14])
+    m.op(71, [out_c, 30, 0])
+    m.op(71, [picture, 34, 0])
+    m.op(71, [picture, 33, 0])
+    m.op(19, [void_t])
+    m.op(33, [fn_t, void_t])
+    m.op(22, [float_t, 32])
+    m.op(23, [v2, float_t, 2])
+    m.op(23, [v3, float_t, 3])
+    m.op(23, [v4, float_t, 4])
+    m.op(25, [image_t, float_t, 1, 0, 0, 0, 1, 0])
+    m.op(27, [sampled_t, image_t])
+    m.op(32, [sampled_ptr, 0, sampled_t])
+    m.op(59, [sampled_ptr, picture, 0])
+    m.op(32, [in_v2, 1, v2])
+    m.op(32, [in_v4, 1, v4])
+    m.op(32, [out_v4, 3, v4])
+    m.op(59, [in_v2, in_uv, 1])
+    m.op(59, [in_v4, in_color, 1])
+    m.op(59, [in_v4, in_fog, 1])
+    m.op(59, [out_v4, out_c, 3])
+    m.op(54, [void_t, entry, 0, fn_t])
+    m.op(248, [m.id()])
+    uv := emit(mut m, 61, v2, [in_uv])
+    texel := emit(mut m, 87, v4, [emit(mut m, 61, sampled_t, [picture]), uv])
+    color := emit(mut m, 61, v4, [in_color])
+    fog := emit(mut m, 61, v4, [in_fog])
+    # OpFMul 133 of vectors, OpVectorShuffle 79.
+    c := emit(mut m, 133, v4, [texel, color])
+    rgb := emit(mut m, 79, v3, [c, c, 0, 1, 2])
+    kept := emit(mut m, 142, v3, [rgb, emit(mut m, 81, float_t, [fog, 3])])
+    seen := emit(mut m, 129, v3, [kept, emit(mut m, 79, v3, [fog, fog, 0, 1, 2])])
+    r := emit(mut m, 81, float_t, [seen, 0])
+    g := emit(mut m, 81, float_t, [seen, 1])
+    b := emit(mut m, 81, float_t, [seen, 2])
+    m.op(62, [out_c, emit(mut m, 80, v4, [r, g, b, emit(mut m, 81, float_t, [c, 3])])])
     m.op(253, [])
     m.op(56, [])
     finish(m)

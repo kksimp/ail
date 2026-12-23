@@ -148,6 +148,10 @@ stack. `parse_json_with(text str, max_depth int) Json ! JsonError` is
 `parse_json` with another limit; a scalar document is at depth 0 and always
 passes. *(ADR 1302)*
 
+A raised limit is still bounded by the stack. `to_text` makes one call per
+level and traps (`err.trap.1`) past what the stack holds; Windows has the
+smallest main stack, which takes about 3,600 levels.
+
 ```ail rules=json.parse.3
 fn main()
     deep := ["[".repeat(600), "]".repeat(600)].join("")

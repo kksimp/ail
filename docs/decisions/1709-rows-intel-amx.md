@@ -9,7 +9,7 @@
 ## Context
 
 Intel's server CPUs since 2023 have AMX: tiles of up to 16 rows of 64 bytes and one instruction that multiplies two of them.
-llama.cpp uses it for its common formats, and was ahead of the 512-bit kernels of [ADR 1705](1705-rows-512-bit-lanes.md) in Q8_0 and Q4_0
+llama.cpp uses it for its common formats, and was ahead of the 512-bit kernels of [ADR 1708](1708-rows-512-bit-lanes.md) in Q8_0 and Q4_0
 and about level in the K-quants.
 
 ## Decision

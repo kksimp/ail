@@ -66,8 +66,9 @@ if [ "${1:-linux}" = linux ]; then
     else
         echo "no spirv-val (apt install spirv-tools)"
     fi
-    run ./ail run tools/job3d/gpu.ail
 fi
+# The GPU's pictures against the CPU's: Vulkan on Linux, Metal on a Mac.
+run ./ail run tools/job3d/gpu.ail
 run ./ail check --no-tests tools/job3d/metal.ail
 if [ "${1:-linux}" = mac ]; then
     run ./ail run tools/job3d/metal.ail

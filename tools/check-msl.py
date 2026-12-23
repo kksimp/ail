@@ -45,6 +45,7 @@ float3 dfdx(float3); float3 dfdy(float3); float2 dfdx(float2); float2 dfdy(float
 float max(float, float); float min(float, float); int clamp(int, int, int);
 float sign(float); float pow(float, float); float exp(float);
 float3 saturate(float3);
+float3 pow(float3, float3);
 float mix(float, float, float); float3 mix(float3, float3, float);
 """
 

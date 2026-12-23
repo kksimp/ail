@@ -1,4 +1,4 @@
-# 1705. K-quant, IQ4_XS, Q8_0 and Q4_0 prompt rows in 512-bit registers
+# 1708. K-quant, IQ4_XS, Q8_0 and Q4_0 prompt rows in 512-bit registers
 
 - **Status:** Accepted
 - **Date:** 2026-12-23
