@@ -439,10 +439,11 @@ fn tc_write_record_locked(o int, ty int, p int, n int) int
     st := load64(o + NET_TLS)
     mut done := 0
     mut first := true
+    # One buffer serves every record: a record is wholly sent before the next one is made.
+    out := alloc_raw((if n > 16384 then 16384 else n) + 64, KIND_BYTES)
     while first or done < n
         first = false
         k := if n - done > 16384 then 16384 else n - done
-        out := alloc_raw(k + 64, KIND_BYTES)
         if load64(st + TS_WON) != 0 and ts12_on(st)
             # A TLS 1.2 record of the server (tls_server12.ail, std.net.99).
             r := tc_raw_write(o, out, ts12_seal_record(st, ty, p + done, k, out))
@@ -459,10 +460,8 @@ fn tc_write_record_locked(o int, ty int, p int, n int) int
             if r < 0
                 return r
         else
-            # The plaintext and its type byte go straight into the record and are sealed
-            # in place; the nonce sits in the spare bytes after the tag.
-            copy_bytes(out + 5, p + done, k)
-            store8(out + 5 + k, ty)
+            # The plaintext and its type byte are sealed straight into the record; the nonce
+            # sits in the spare bytes after the tag.
             store8(out, 23)
             store8(out + 1, 3)
             store8(out + 2, 3)
@@ -470,7 +469,12 @@ fn tc_write_record_locked(o int, ty int, p int, n int) int
             nonce := out + k + 40
             seq := load64(st + TS_WSEQ)
             tc_nonce(st + TS_WIV, seq, nonce)
-            tc_seal(st, nonce, out, out + 5, k + 1, out + 5)
+            if load64(st + TS_SUITE) == 4867
+                copy_bytes(out + 5, p + done, k)
+                store8(out + 5 + k, ty)
+                chacha_seal(st + TS_WKEY, nonce, out, 5, out + 5, k + 1, out + 5)
+            else
+                aes_gcm_seal_typed(load64(st + TS_WAK), nonce, out, 5, p + done, k, ty, out + 5)
             store64(st + TS_WSEQ, seq + 1)
             r := tc_raw_write(o, out, k + 22)
             if r < 0

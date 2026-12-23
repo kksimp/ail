@@ -1,0 +1,234 @@
+## AES-GCM over many blocks at once (ADR 0836): the counter mode of `rt.aes_hw_ctr` and the hash of
+## `rt.aes_hw_gmac` (compiler/rt/native/tls_aes_hw.ail, whose AIL bodies are the fallback and the reference).
+## The one-block kernels of kernels_aes.ail wait for each AES round and each reduction before the next block;
+## here six blocks go through the rounds together, and eight blocks are hashed with one reduction. The `w` forms
+## first do the same on ymm registers, two blocks in each (VAES and VPCLMULQDQ, which `rt.aes_hw_wide` asks for).
+## VEX encodings; they use rax, rcx..r11, xmm0..xmm7, xmm14 and xmm15, which calls don't preserve
+## (native-abi.md §1). No branch or address depends on a key or on the data.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_gcm_kernel(name str) bool
+    name == "rt.aes_hw_wide"
+        or name == "rt.aes_hw_ctr"
+        or name == "rt.aes_hw_ctrw"
+        or name == "rt.aes_hw_gmac"
+        or name == "rt.aes_hw_gmacw"
+
+pub fn gen_gcm_kernel(mut a Asm, name str)
+    match name
+        "rt.aes_hw_wide" => kernel_gcm_wide(mut a)
+        "rt.aes_hw_ctr" => kernel_gcm_ctr(mut a, false)
+        "rt.aes_hw_ctrw" => kernel_gcm_ctr(mut a, true)
+        "rt.aes_hw_gmac" => kernel_gcm_mac(mut a, false)
+        _ => kernel_gcm_mac(mut a, true)
+
+## `rt.aes_hw_wide() int`: 1 when the CPU has VAES and VPCLMULQDQ (CPUID leaf 7, ecx bits 9 and 10). AVX2 and
+## its ymm state are part of the baseline (ADR 0005). rbx is callee-saved, so cpuid's use of it is bracketed.
+fn kernel_gcm_wide(mut a Asm)
+    done := a.label()
+    a.push(RBX)
+    a.mov_ri(R8, 0)
+    a.mov_ri(RAX, 0)
+    a.cpuid()
+    a.alu_ri("cmp", RAX, 7)
+    a.jcc(CC_L, done)
+    a.mov_ri(RAX, 7)
+    a.mov_ri(RCX, 0)
+    a.cpuid()
+    a.alu_ri("and", RCX, 1536)
+    a.alu_ri("cmp", RCX, 1536)
+    a.jcc(CC_NE, done)
+    a.mov_ri(R8, 1)
+    a.bind(done)
+    a.mov_rr(RAX, R8)
+    a.pop(RBX)
+    a.ret()
+
+fn gcm_data(mut a Asm, words List[int])
+    for w in words
+        for j in 0..8
+            a.byte(w.shr(8 * j).bit_and(255))
+
+# Offsets of the constants after `rt.aes_hw_ctr`: the 16-byte reversal, one, two and the pair (none, one).
+CTR_REV := 0
+CTR_ONE := 16
+CTR_TWO := 32
+CTR_PAIR := 48
+
+## `rt.aes_hw_ctr(rk, nr, cb, src, n, dst)`: the `n` 16-byte blocks at `src` XORed with the encrypted counter
+## blocks `cb`, `cb + 1`, ... (the last four bytes count, big-endian, modulo 2^32) into `dst`, which may be `src`.
+## rdi = rk (`nr + 1` round keys in FIPS 197 byte order, `nr` 10 or 14), rsi = nr, rdx = cb, rcx = src, r8 = n,
+## r9 = dst. xmm0..5 = the blocks, xmm6 = a round key, xmm7 = the next counter block reversed, xmm14 = the
+## reversal, xmm15 = the step, r10 = the constants, r11 = the last round key.
+fn kernel_gcm_ctr(mut a Asm, wide bool)
+    kdata := a.label()
+    a.lea_label(R10, kdata)
+    a.vmovdqu_rm(0, 14, at(R10, CTR_REV))
+    a.vmovdqu_rm(0, 7, at(RDX, 0))
+    a.vint_rr(0, 2, 0, 7, 7, 14)
+    a.shift_ri("shl", RSI, 4)
+    a.mov_rr(R11, RDI)
+    a.alu_rr("add", R11, RSI)
+    if wide
+        a.vinserti128(14, 14, 14, 1)
+        a.vinserti128(7, 7, 7, 1)
+        a.vbroadcasti128_m(15, at(R10, CTR_TWO))
+        a.vint_rm(1, 1, 254, 7, 7, at(R10, CTR_PAIR))
+        ctr_loop(mut a, 1, 6)
+        a.vzeroupper()
+    a.vmovdqu_rm(0, 15, at(R10, CTR_ONE))
+    for k in [6, 3, 1]
+        ctr_loop(mut a, 0, k)
+    a.ret()
+    a.bind(kdata)
+    gcm_data(mut a, [0x08090a0b0c0d0e0f, 0x0001020304050607, 1, 0, 2, 0, 0, 0, 1, 0])
+
+## While `k` registers' worth of blocks is left: encrypt that many counters and XOR them over the source. `l` is
+## 1 for ymm registers (two blocks each), 0 for xmm.
+fn ctr_loop(mut a Asm, l int, k int)
+    size := if l == 1 then 32 else 16
+    done := a.label()
+    again := a.label()
+    short := a.label()
+    a.bind(again)
+    a.alu_ri("cmp", R8, k * size / 16)
+    a.jcc(CC_L, done)
+    for i in 0..k
+        a.vint_rr(l, 2, 0, i, 7, 14)
+        a.vpaddd(l, 7, 7, 15)
+    ctr_key(mut a, l, at(RDI, 0))
+    for i in 0..k
+        a.vpxor(l, i, i, 6)
+    for r in 1..14
+        if r == 10
+            a.alu_ri("cmp", RSI, 160)
+            a.jcc(CC_E, short)
+        ctr_key(mut a, l, at(RDI, 16 * r))
+        for i in 0..k
+            a.vint_rr(l, 2, 220, i, i, 6)
+    a.bind(short)
+    ctr_key(mut a, l, at(R11, 0))
+    for i in 0..k
+        a.vint_rr(l, 2, 221, i, i, 6)
+    for i in 0..k
+        a.vpxor_m(l, i, i, at(RCX, size * i))
+        a.vmovdqu_mr(l, at(R9, size * i), i)
+    a.alu_ri("add", RCX, k * size)
+    a.alu_ri("add", R9, k * size)
+    a.alu_ri("sub", R8, k * size / 16)
+    a.jmp(again)
+    a.bind(done)
+
+fn ctr_key(mut a Asm, l int, m Mem)
+    if l == 1
+        a.vbroadcasti128_m(6, m)
+    else
+        a.vmovdqu_rm(0, 6, m)
+
+## `rt.aes_hw_gmac(h, y, p, n)`: `y = (y ^ block) * H` for each of the `n` 16-byte blocks at `p`, `y` in GCM byte
+## order. rdi = h, whose table 24 bytes on (`aes_powers`) has H^8 down to H^1, each byte-reversed and times x;
+## rsi = y, rdx = p, rcx = n. Up to eight products are added before one reduction (Gueron and Kounavis, "Carry-Less
+## Multiplication and Its Usage for Computing the GCM Mode"; the x is what RFC 8452 appendix A does to turn GHASH
+## into POLYVAL, whose reduction is two multiplications). xmm0 = a block, xmm1 = a power, xmm4:xmm3:xmm2 = the sum of
+## products, xmm5 = scratch, xmm6 = y, xmm7 = the reversal, xmm14 = the reduction constant, r8 = the table.
+fn kernel_gcm_mac(mut a Asm, wide bool)
+    kdata := a.label()
+    again := a.label()
+    rest := a.label()
+    step := a.label()
+    done := a.label()
+    a.lea_label(R10, kdata)
+    a.vmovdqu_rm(0, 7, at(R10, 0))
+    a.vmovdqu_rm(0, 14, at(R10, 16))
+    a.lea(R8, at(RDI, 24))
+    a.vmovdqu_rm(0, 6, at(RSI, 0))
+    a.vint_rr(0, 2, 0, 6, 6, 7)
+    l := if wide then 1 else 0
+    if wide
+        a.vinserti128(7, 7, 7, 1)
+    a.bind(again)
+    a.alu_ri("cmp", RCX, 8)
+    a.jcc(CC_L, rest)
+    size := 16 + 16 * l
+    for i in 0..128 / size
+        a.vmovdqu_rm(l, 0, at(RDX, size * i))
+        a.vint_rr(l, 2, 0, 0, 0, 7)
+        if i == 0
+            a.vpxor(l, 0, 0, 6)
+        a.vmovdqu_rm(l, 1, at(R8, size * i))
+        mac_products(mut a, l, i == 0)
+    if wide
+        for r in [2, 3, 4]
+            a.vextracti128_hi(5, r)
+            a.vpxor(0, r, r, 5)
+    mac_reduce(mut a)
+    a.alu_ri("add", RDX, 128)
+    a.alu_ri("sub", RCX, 8)
+    a.jmp(again)
+    # The last one to seven blocks take the table's last entries.
+    a.bind(rest)
+    if wide
+        a.vzeroupper()
+    a.test_rr(RCX, RCX)
+    a.jcc(CC_E, done)
+    a.mov_rr(RAX, RCX)
+    a.shift_ri("shl", RAX, 4)
+    a.alu_ri("add", R8, 128)
+    a.alu_rr("sub", R8, RAX)
+    for r in [2, 3, 4]
+        a.vpxor(0, r, r, r)
+    a.bind(step)
+    a.vmovdqu_rm(0, 0, at(RDX, 0))
+    a.vint_rr(0, 2, 0, 0, 0, 7)
+    a.vpxor(0, 0, 0, 6)
+    a.vpxor(0, 6, 6, 6)
+    a.vmovdqu_rm(0, 1, at(R8, 0))
+    mac_products(mut a, 0, false)
+    a.alu_ri("add", RDX, 16)
+    a.alu_ri("add", R8, 16)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, step)
+    mac_reduce(mut a)
+    a.bind(done)
+    a.vint_rr(0, 2, 0, 6, 6, 7)
+    a.vmovdqu_mr(0, at(RSI, 0), 6)
+    a.ret()
+    a.bind(kdata)
+    gcm_data(mut a, [0x08090a0b0c0d0e0f, 0x0001020304050607, 1, 0xc2.shl(56)])
+
+fn gcm_clmul(mut a Asm, l int, dst int, x int, y int, imm int)
+    a.vint_rr(l, 3, 68, dst, x, y)
+    a.byte(imm)
+
+## Add the product of xmm0 and xmm1 to xmm4:xmm3:xmm2, or put it there when it is the first.
+fn mac_products(mut a Asm, l int, first bool)
+    if first
+        gcm_clmul(mut a, l, 2, 0, 1, 0)
+        gcm_clmul(mut a, l, 3, 0, 1, 16)
+        gcm_clmul(mut a, l, 4, 0, 1, 17)
+    else
+        gcm_clmul(mut a, l, 5, 0, 1, 0)
+        a.vpxor(l, 2, 2, 5)
+        gcm_clmul(mut a, l, 5, 0, 1, 16)
+        a.vpxor(l, 3, 3, 5)
+        gcm_clmul(mut a, l, 5, 0, 1, 17)
+        a.vpxor(l, 4, 4, 5)
+    gcm_clmul(mut a, l, 5, 0, 1, 1)
+    a.vpxor(l, 3, 3, 5)
+
+## y = xmm4:xmm3:xmm2 modulo the GCM polynomial.
+fn mac_reduce(mut a Asm)
+    # The middle terms go half into the low and half into the high word pair.
+    a.vint_rr(0, 1, 115, 3, 5, 3)
+    a.byte(8)
+    a.vpxor(0, 4, 4, 5)
+    a.vint_rr(0, 1, 115, 7, 5, 3)
+    a.byte(8)
+    a.vpxor(0, 2, 2, 5)
+    for _ in 0..2
+        gcm_clmul(mut a, 0, 5, 2, 14, 16)
+        a.vint_rr(0, 1, 112, 2, 0, 2)
+        a.byte(78)
+        a.vpxor(0, 2, 2, 5)
+    a.vpxor(0, 6, 4, 2)

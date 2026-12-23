@@ -182,7 +182,10 @@ fn Checker.args_only(mut self, args List[ast.Arg])
         return self.variant_literal(v.enum_index, v.variant, none, args, npos, expect)
     # A habit call such as `make(Map[str, int])` (a call hint of expr.name.1) is one mistake: its fix rewrites the
     # whole call, so its argument, often a type written as a value, isn't reported again.
-    if call_hint(n, args.len()) == none or traits.contains(n)
+    # `make` is an ordinary function name too: only `make(Map[str, int])` is another
+    # language's habit with a certain rewrite (#3022).
+    plain_make := n == "make" and not collection_type_arg(args)
+    if call_hint(n, args.len()) == none or traits.contains(n) or plain_make
         self.args_only(args)
     if traits.contains(n)
         err_help(
@@ -192,8 +195,18 @@ fn Checker.args_only(mut self, args List[ast.Arg])
             "call a method of it, e.g. `{n}.method(x)`",
         )
     elif variant_owners(n).len() == 0
-        unknown_name(n, npos, args.len())
+        # 0 arguments asks for no call hint.
+        unknown_name(n, npos, if plain_make then 0 else args.len())
     Ty.Unknown
+
+## Whether the first argument is written as a collection type, as in `make(Map[str, int])`.
+@allow("expr.match.3") fn collection_type_arg(args List[ast.Arg]) bool
+    if args.len() != 1
+        return false
+    match args[0].value
+        TypeArgs(name, _, _) => ["Map", "List", "Set"].contains(name)
+        Index(Name(name, _), _, _) => ["Map", "List", "Set"].contains(name)
+        _ => false
 
 ## Whether `d` is declared in the root module while `at` is inside another module (mod.unit.1).
 fn Checker.root_decl_hidden(self, d Def, at ast.Pos) bool

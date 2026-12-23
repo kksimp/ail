@@ -146,6 +146,26 @@ S32_HEADS_L2 := 786432
 ## about as often as the numbers.
 S32_SLICE_MIN := 256
 
+## Numbers a slice of `s32_slices` holds at most: seven rows of 512 singles (four heads, three keys) are 14 KiB, so a
+## block of keys reads a slice's heads from the first level of the cache and only the keys from the second. With whole
+## rows of 2,048 (56 KiB a group) every group read all seven from the second. Four copies at once on a 4-core x86-64 VM,
+## F16 keys, GFLOP/s a core: 64 heads of 2,048 numbers 57 whole and 65 in slices of 512 (768 64, 1,024 62, 256 61),
+## 4,096 numbers 49 and 62, 8,192 numbers 43 (slices of 3,072) and 57; 1,536 numbers were level.
+S32_SLICE_MAX := 512
+
+## The fewest heads that take slices of `S32_SLICE_MAX`: with 4 or 8 heads of 2,048 numbers the partial sums a slice
+## reads and writes again cost more than the second level saves (3-8% slower), 16 were level.
+S32_SLICE_HEADS := 16
+
+## The numbers of a slice for `rep` heads of `hd`: what keeps every head's slice in `s32_heads()`, at most
+## `S32_SLICE_MAX` for `S32_SLICE_HEADS` heads or more when the row is more than two of those. macOS keeps the longer slices: its cores have 128 KiB of
+## first level and were not timed with shorter ones.
+fn s32_slice(rep int, hd int) int
+    ks := s32_heads() / (4 * rep) / 16 * 16
+    if target() == 2
+        or rep < S32_SLICE_HEADS
+        or hd <= 2 * S32_SLICE_MAX then ks else ks.min(S32_SLICE_MAX)
+
 ## Bytes of heads, rounded to singles, a call of `s32_slices` holds at most when the pool has more than one thread:
 ## more heads go in blocks of this many bytes, one `s32_slices` each. Each thread of a pool that splits one product
 ## by rows holds its own copy of the heads, so on the Ryzen 9 5900X (32 MiB third-level cache for six cores) 256
@@ -282,12 +302,13 @@ fn nn_scores32(
     if rep <= S32_ONE_MAX
         s32_one(d + 8 * len, qd, rep, kd, step, hd, n, scale, bf, ls)
         return
-    # Rows too wide for all the heads to stay in the second level of the cache go in slices (`s32_slices`).
-    ks := s32_heads() / (4 * rep) / 16 * 16
+    # Rows too wide for all the heads to stay in the second level of the cache, or for a group to stay in the first,
+    # go in slices (`s32_slices`).
+    ks := s32_slice(rep, hd)
     if hd % 16 == 0 and ks >= S32_SLICE_MIN and ks < hd
         mut hb := if s32_share(4 * rep * hd) then (S32_SLICE_QS / (4 * hd) / 4 * 4).max(4) else rep
-        # On a pool, a few blocks of heads that fit whole beat slices (`s32_wide`).
-        wb := s32_wide(rep, hd)
+        # On a pool, a few blocks of heads that fit whole beat slices longer than `S32_SLICE_MAX` (`s32_wide`).
+        wb := if ks > S32_SLICE_MAX then s32_wide(rep, hd) else 0
         if wb > 0
             hb = wb
         mut h0 := 0
@@ -298,7 +319,7 @@ fn nn_scores32(
             if hn <= S32_ONE_MAX
                 s32_one(out, q0, hn, kd, step, hd, n, scale, bf, ls)
             else
-                kb2 := s32_heads() / (4 * hn) / 16 * 16
+                kb2 := s32_slice(hn, hd)
                 if kb2 < hd
                     s32_slices(out, q0, hn, kd, step, hd, n, scale, bf, kb2, ls)
                 else

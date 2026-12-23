@@ -83,7 +83,9 @@ fn check(dev gpu.Device, c conv.Conv2, s conv.Shape2, what str) ! gpu.GpuError
             )
 
 fn kinds() List[conv.Kind2]
-    [conv.Kind2(f16: a, half: h) for a in [false, true] for h in [false, true]]
+    mut ks := [conv.Kind2(f16: a, half: h) for a in [false, true] for h in [false, true]]
+    ks.push(conv.Kind2(f16: true, split: true))
+    ks
 
 fn translate()
     for kind in kinds()
@@ -96,10 +98,8 @@ fn translate()
                     assert(false, "{e.why}")
                     return
                 assert(
-                    k.nbufs == 5
-                        and k.nconsts == 22
-                        and k.simd == (kind.half and (rows == 32 or rows == 128)),
-                    "conv2d: 5 buffers, 22 constants, SIMD-group operations only with `half` for 32 and 65 to 128 rows",
+                    k.nbufs == 5 and k.nconsts == 22 and k.coop == (kind.half or kind.split),
+                    "conv2d: 5 buffers, 22 constants, cooperative matrices only with `half` and `split`",
                 )
                 _ := ptx.from_spirv(k.words) else e
                     assert(false, "{e.why}")
@@ -115,6 +115,13 @@ fn refuses(dev gpu.Device, c conv.Conv2, s conv.Shape2, why str) ! gpu.GpuError
         )
         return
     assert(false, "std.gpu.69: a shape that does not fit was taken: {why}")
+
+## `half` and `split` together are refused.
+fn no_kind(dev gpu.Device)
+    _ := conv.open2(dev, conv.Kind2(f16: true, half: true, split: true)) else e
+        assert(e.why.starts_with("std.gpu.69: "), "`{e.why}`")
+        return
+    assert(false, "std.gpu.69: `half` and `split` together were taken")
 
 fn main() ! gpu.GpuError
     translate()
@@ -138,6 +145,7 @@ fn main() ! gpu.GpuError
     if not dev.msl_simd()
         print("gpu conv2d ok")
         return
+    no_kind(dev)
     for kind in kinds()
         c := conv.open2(dev, kind)?
         check(dev, c, same, "3 x 3")?

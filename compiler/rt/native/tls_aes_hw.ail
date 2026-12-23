@@ -2,7 +2,7 @@
 ## under the Runtime Exception (see LICENSE).
 ##
 ## Hardware AES-GCM for the native TLS client (ADR 0836): the three kernels
-## below are assembled on x86-64 (compiler/x64/kernels_aes.ail); the AIL
+## below are assembled on x86-64 (compiler/x64/kernels_aes.ail, kernels_gcm.ail); the AIL
 ## bodies are the fallback. `aes_hw_ok` is 0 where no kernel exists, and the
 ## bit-sliced code of tls_aes.ail runs instead.
 
@@ -57,3 +57,50 @@ fn aes_hw_sub(p int)
 ## `y = (y ^ block) * h` over the `n` blocks at `p` (GCM byte order).
 fn aes_hw_ghash(h int, y int, p int, n int)
     store64(y, h + p + n)
+
+## `aes_hw_wide`, asked once a process as `aes_hw_on` is: bits 16 (known) and 17 (has them) of `DOTPROD_OK`.
+fn aes_wide_on() bool
+    v := load64(global(DOTPROD_OK))
+    if v.bit_and(65536) != 0
+        return v.bit_and(131072) != 0
+    ok := aes_hw_wide() != 0
+    dp_bits(-1, if ok then 196608 else 65536)
+    ok
+
+## What a key schedule says of the kernels at `AK_HWF`: 0 for none, 1, or 2 with those on 256-bit registers.
+fn aes_hw_kind() int
+    if not aes_hw_on()
+        return 0
+    if aes_wide_on() then 2 else 1
+
+## 1 when the CPU has the AES and carry-less multiply instructions on 256-bit registers. x86-64 assembles this as
+## a CPUID check; there is no such form elsewhere.
+fn aes_hw_wide() int
+    0
+
+## Counter mode over the `n` whole blocks at `src` into `dst` (which may be `src`), from the 16-byte counter block
+## at `cb`, whose last four bytes count. `rk` and `nr` as for `aes_hw_blocks`. Assembled on x86-64 and ARM64
+## (kernels_gcm.ail); this body is the reference, and what a compiler without the kernel builds.
+fn aes_hw_ctr(rk int, nr int, cb int, src int, n int, dst int)
+    c := os_scratch(OS_AES + AT_KS)
+    k := c + 16
+    copy_bytes(c, cb, 16)
+    mut ctr := hash_be(cb + 12, 4)
+    for i in 0..n
+        hash_put_be(c + 12, ctr.bit_and(4294967295), 4)
+        ctr += 1
+        aes_hw_blocks(rk, nr, c, 1, k)
+        store64(dst + 16 * i, load64(src + 16 * i).bit_xor(load64(k)))
+        store64(dst + 16 * i + 8, load64(src + 16 * i + 8).bit_xor(load64(k + 8)))
+
+## The same on 256-bit registers, only where `aes_wide_on`.
+fn aes_hw_ctrw(rk int, nr int, cb int, src int, n int, dst int)
+    aes_hw_ctr(rk, nr, cb, src, n, dst)
+
+## `aes_hw_ghash` over many blocks: the kernel reads the powers of `h` that `aes_powers` put 24 bytes after it.
+fn aes_hw_gmac(h int, y int, p int, n int)
+    aes_hw_ghash(h, y, p, n)
+
+## The same on 256-bit registers, only where `aes_wide_on`.
+fn aes_hw_gmacw(h int, y int, p int, n int)
+    aes_hw_gmac(h, y, p, n)
