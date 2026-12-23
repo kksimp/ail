@@ -496,7 +496,9 @@ fn Lower.tail_error(mut self, e ast.Expr) bool
     start := match e
         Call(callee, _, _) => expr_pos(callee)
         _ => tail_pos
-    fails and self.is_error_expr(e) and self.lower_fail_return(e, start)
+    fails
+        and (self.is_error_expr(e) or is_wait_call(e) and self.waits_on_task(e))
+        and self.lower_fail_return(e, start)
 
 ## `return E(...)` in a function that can fail: build the error, record its
 ## display text and the value, and leave (ADR 0804).
@@ -506,6 +508,12 @@ fn Lower.lower_fail_return(mut self, value ast.Expr?, pos ast.Pos) bool
         return true
     if fails and self.fallible_call(e)
         return self.return_fallible_call(e, pos)
+    # `return t.wait()`: the task's failure passes on, as with `t.wait()?` (conc.task.6).
+    if fails and is_wait_call(e) and self.waits_on_task(e)
+        v := self.lower_try(e, none, pos) else return true
+        defer_all()
+        finish(return_of(if ret.is_unit() then -1 else convert(v, ret, pos)))
+        return true
     if not self.is_error_expr(e)
         return false
     if not fails
