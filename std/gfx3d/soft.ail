@@ -668,6 +668,7 @@ fn fill_triangle(
     y0 := pixel(lowest(a.y, b.y, c.y), h)
     x1 := pixel(highest(a.x, b.x, c.x), w)
     y1 := pixel(highest(a.y, b.y, c.y), h)
+    halos := light.points.any(|p| p.halo > 0.0)
     for y in y0..(y1 + 1).min(h)
         cy := y.to_float() + 0.5
         for x in x0..(x1 + 1).min(w)
@@ -785,6 +786,16 @@ fn fill_triangle(
                     r = mix((haze.color / 65536 % 256).to_u8(), r, amount)
                     g = mix((haze.color / 256 % 256).to_u8(), g, amount)
                     bl = mix((haze.color % 256).to_u8(), bl, amount)
+            if halos
+                # What the air around the lamps adds on the way (std.gfx3d.59).
+                if eye := camera.eye()
+                    way := at_world.minus(eye)
+                    far := way.length()
+                    if far > 0.0
+                        air := light.halo_light(eye, way.times(1.0 / far), far)
+                        r = byte_of(r.to_float() / 255.0 + air.x)
+                        g = byte_of(g.to_float() / 255.0 + air.y)
+                        bl = byte_of(bl.to_float() / 255.0 + air.z)
             if item.alpha >= 1.0
                 depth[at] = z
                 px[at * 4] = r
@@ -1140,6 +1151,22 @@ fn paint_sky(mut px List[u8], cube gfx3d.Texture, scene gfx3d.Scene, w int, h in
                 px[at + 1] = byte_of(seen.y)
                 px[at + 2] = byte_of(seen.z)
 
+## Adds to `px` what the air around the lamps gives each pixel's line of sight
+## when it meets nothing (std.gfx3d.59).
+fn paint_halos(mut px List[u8], scene gfx3d.Scene, w int, h int)
+    eye := scene.camera.eye() else return
+    middle, side, rise := scene.camera.sky_rays() else return
+    for y in 0..h
+        up := 1.0 - (y.to_float() + 0.5) / h.to_float() * 2.0
+        for x in 0..w
+            right := (x.to_float() + 0.5) / w.to_float() * 2.0 - 1.0
+            way := middle.plus(side.times(right)).plus(rise.times(up)).unit()
+            air := scene.light.halo_light(eye, way, gfx3d.HALO_FAR)
+            at := (y * w + x) * 4
+            px[at] = byte_of(px[at].to_float() / 255.0 + air.x)
+            px[at + 1] = byte_of(px[at + 1].to_float() / 255.0 + air.y)
+            px[at + 2] = byte_of(px[at + 2].to_float() / 255.0 + air.z)
+
 ## The pixels of `scene` as `w * h` RGBA bytes, rows from the top. An instance
 ## whose mesh handle names no mesh is left out. An instance's `texture` is a
 ## place in `textures`.
@@ -1174,6 +1201,8 @@ pub fn draw(
     if cube := around
         if scene.sky
             paint_sky(mut px, cube, scene, w, h)
+    if scene.halos()
+        paint_halos(mut px, scene, w, h)
     # Creases are shaded once the solid items are drawn (std.gfx3d.45).
     mut creases := scene.occlusion_block(w, h)
     for n in scene.draw_order()
