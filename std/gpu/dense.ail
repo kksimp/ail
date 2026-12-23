@@ -112,6 +112,32 @@ pub fn source(kind Kind, ntok int, portable bool) str
 ## cooperative matrices with 16 columns a step (tokens a multiple of 32, rows of 64, columns 16 or 32), to compare them.
 pub fn open(dev gpu.Device, kind Kind) Product ! gpu.GpuError
     port := dev.spirv()
+    cs := picks(dev, kind)
+    dev.translate(kernels(dev, kind))
+    mut tiles := List[Tile]()
+    for c in cs
+        tiles.push(Tile(
+            p: dev.pipeline(text(kind, c, port), if c.ck > 0 then "dense_coop" else "dense_gemm")?,
+            bm: c.bm,
+            bn: c.bn,
+            threads: if c.plain or c.ck > 0 then 256 else 128,
+            upto: c.upto,
+        ))
+    Product(tiles: tiles, one: dev.pipeline(source(kind, 1, port), "dense_gemv")?)
+
+## The kernels `open` compiles for `kind`, for `dev.translate` with those of other modules (std.gpu.68).
+pub fn kernels(dev gpu.Device, kind Kind) List[(str, str)]
+    port := dev.spirv()
+    mut ks := [
+        (text(kind, c, port), if c.ck > 0 then "dense_coop" else "dense_gemm")
+        for c in picks(dev, kind)
+    ]
+    ks.push((source(kind, 1, port), "dense_gemv"))
+    ks
+
+## The tiles of `kind` on `dev`, or the one `AIL_GPU_TILE` asks for.
+fn picks(dev gpu.Device, kind Kind) List[Cut]
+    port := dev.spirv()
     knob := (env.get("AIL_GPU_TILE") else "").split("x")
     coop := port and dev.coop_matrix()
     mut cs := cuts(kind, port, coop)
@@ -132,16 +158,7 @@ pub fn open(dev gpu.Device, kind Kind) Product ! gpu.GpuError
             upto: ANY,
             ck: knob[2].to_int() else 16,
         )]
-    mut tiles := List[Tile]()
-    for c in cs
-        tiles.push(Tile(
-            p: dev.pipeline(text(kind, c, port), if c.ck > 0 then "dense_coop" else "dense_gemm")?,
-            bm: c.bm,
-            bn: c.bn,
-            threads: if c.plain or c.ck > 0 then 256 else 128,
-            upto: c.upto,
-        ))
-    Product(tiles: tiles, one: dev.pipeline(source(kind, 1, port), "dense_gemv")?)
+    cs
 
 ## The job of one product (std.gpu.68): `w` the weights as the file stores them (row after row), `x` f32, `bias` `rows` f32
 ## numbers (any buffer where not `biased`), `out` f32. `out` must not overlap `x`.
