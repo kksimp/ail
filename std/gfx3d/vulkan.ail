@@ -519,6 +519,10 @@ pub struct Vulkan
     ## What the program spent on the frame given to the window and not yet known
     ## to be done (std.gfx3d.64), or `none`.
     under_way float? = none
+    ## The fence of a copied frame under way, and what is to be done with its
+    ## pixels (`Vulkan.draw_ahead`): 0 until the first one.
+    copy_fence int = 0
+    flight int = 0
     creases Creases? = none
     glow Glow? = none
     beams Beams? = none
@@ -2946,9 +2950,57 @@ fn Vulkan.submit(self) ! VulkanError
     release(cell)
     release(submit)
 
+## Submits the recorded frame with the fence of copied frames, and notes that
+## `n` bytes go from `src` to `dst` once it is done. The record is six words:
+## device, fence, source, destination, bytes, done.
+fn Vulkan.hand_over(mut self, src int, dst *u8, n int) ! VulkanError
+    if self.copy_fence == 0
+        made := info(8, 24)
+        cell := rec(8)
+        unsafe
+            check(vkCreateFence(self.device, made, 0, cell), "vkCreateFence")?
+        self.copy_fence = read_i64(cell, 0)
+        release(made)
+        release(cell)
+        self.flight = rec(48)
+    fences := rec(8)
+    i64_at(fences, 0, self.copy_fence)
+    cell := rec(8)
+    i64_at(cell, 0, self.command)
+    submit := info(4, 72)
+    u32_at(submit, 40, 1)
+    i64_at(submit, 48, cell)
+    unsafe
+        check(vkResetFences(self.device, 1, fences), "vkResetFences")?
+        check(vkQueueSubmit(self.queue, 1, submit, self.copy_fence), "vkQueueSubmit")?
+    for i, v in [self.device, self.copy_fence, src, address(dst), n, 0].enumerate()
+        i64_at(self.flight, i * 8, v)
+    release(fences)
+    release(cell)
+    release(submit)
+
+## Gives the frame of `Vulkan.draw_ahead` its pixels, waiting for the GPU where
+## it must. Does nothing for 0, or when it was done already.
+pub fn landed(flight int) ! VulkanError
+    if flight == 0
+        return
+    device := read_i64(flight, 0)
+    if device == 0 or read_i64(flight, 40) != 0
+        return
+    fences := rec(8)
+    i64_at(fences, 0, read_i64(flight, 8))
+    unsafe
+        check(vkWaitForFences(device, 1, fences, 1, 5000000000), "vkWaitForFences")?
+        _ := memmove(read_i64(flight, 24), read_i64(flight, 16), read_i64(flight, 32))
+    i64_at(flight, 40, 1)
+    release(fences)
+
 ## Waits until the GPU is done with the frame under way (std.gfx3d.64). Before
 ## anything it may be reading is changed or freed.
 fn Vulkan.idle(self) ! VulkanError
+    # A copied frame under way is also given its pixels: what is drawn next
+    # writes over the buffer they are read from.
+    landed(self.flight)?
     win := self.window else return
     fences := rec(8)
     i64_at(fences, 0, win.drawn)
@@ -2957,7 +3009,7 @@ fn Vulkan.idle(self) ! VulkanError
     release(fences)
 
 ## `idle`, and the times of the frame it waited for.
-fn Vulkan.finish(mut self) ! VulkanError
+pub fn Vulkan.finish(mut self) ! VulkanError
     cpu := self.under_way else return
     self.idle()?
     self.under_way = none
@@ -3000,6 +3052,32 @@ pub fn Vulkan.draw(
     h int,
     dst *u8,
 ) ! VulkanError
+    _ := self.copied(meshes, textures, scene, w, h, dst, false)?
+
+## `draw` that returns once the GPU has the frame (std.gfx3d.64). `dst` gets the
+## pixels when `landed` is called with the number returned, or before the next
+## frame is drawn, and must stay until then.
+pub fn Vulkan.draw_ahead(
+    mut self,
+    meshes List[gfx3d.Mesh],
+    textures List[gfx3d.Texture],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    dst *u8,
+) int ! VulkanError
+    self.copied(meshes, textures, scene, w, h, dst, true)?
+
+fn Vulkan.copied(
+    mut self,
+    meshes List[gfx3d.Mesh],
+    textures List[gfx3d.Texture],
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    dst *u8,
+    ahead bool,
+) int ! VulkanError
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return VulkanError(why: "a picture needs a positive size")
@@ -3046,6 +3124,12 @@ pub fn Vulkan.draw(
         self.stamp(4)
         check(vkEndCommandBuffer(cb), "vkEndCommandBuffer")?
     prepared := time.mono_ns()
+    if ahead
+        self.hand_over(target.readback.map, dst, w * h * 4)?
+        self.under_way = (prepared - start).to_float() / 1000000.0
+        release(region)
+        release(barrier)
+        return self.flight
     self.submit()?
     c5 := time.mono_ns()
     mut times := self.measured((prepared - start).to_float() / 1000000.0)?
@@ -3060,6 +3144,7 @@ pub fn Vulkan.draw(
     self.timings = times
     release(region)
     release(barrier)
+    0
 
 # ---- Ambient occlusion (std.gfx3d.45) ----
 
@@ -4367,6 +4452,8 @@ pub fn Vulkan.detach(mut self)
         vkDestroyDescriptorSetLayout(self.device, win.set_layout, 0)
         vkDestroyBuffer(self.device, win.overlay.buffer, 0)
         vkFreeMemory(self.device, win.overlay.memory, 0)
+    landed(self.flight) else e
+        io.eprint(e.why)
     self.window = none
     self.under_way = none
     self.drop_targets()

@@ -557,6 +557,41 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
         return self.draw_to(self.live(scene), w, h, dst)?
     self.draw_to(scene, w, h, dst)?
 
+## `render_to` that may return once the GPU has the frame (std.gfx3d.64): the
+## number to give `landed`, which puts the pixels at `dst`, or 0 where they are
+## there already (only Vulkan goes on while the GPU draws).
+pub fn Renderer.render_to_ahead(
+    mut self,
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    dst *u8,
+) int ! RenderError
+    mut device := self.vk else
+        self.render_to(scene, w, h, dst)?
+        return 0
+    if w <= 0 or h <= 0
+        return RenderError(why: "a picture needs a positive size")
+    shown := if self.changes(scene) then self.live(scene) else scene
+    mut flight := 0
+    mut why := ""
+    mut failed := false
+    # Stored back before an error leaves, as `draw_to` does.
+    flight = device.draw_ahead(self.meshes, self.textures, shown, w, h, dst) else err
+        failed = true
+        why = err.why
+        0
+    self.last = device.timings
+    self.vk = device
+    if failed
+        return RenderError(why: why)
+    flight
+
+## Gives the frame of `render_to_ahead` its pixels, waiting where it must.
+pub fn landed(flight int) ! RenderError
+    vulkan.landed(flight) else err
+        return RenderError(why: err.why)
+
 ## Draws `scene_shown`, which is `Renderer.live` of the scene asked for.
 fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! RenderError
     # The device is stored back before an error leaves: after a call that
@@ -624,6 +659,18 @@ pub fn Renderer.attach(mut self, handle int, display str, w int, h int) ! Render
             failed = true
             why = err.why
         self.vk = other
+    if failed
+        return RenderError(why: why)
+
+## Waits until the frame `present` gave the GPU is drawn.
+pub fn Renderer.wait_frame(mut self) ! RenderError
+    mut device := self.vk else return
+    mut why := ""
+    mut failed := false
+    device.finish() else err
+        failed = true
+        why = err.why
+    self.vk = device
     if failed
         return RenderError(why: why)
 
