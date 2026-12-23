@@ -1865,6 +1865,33 @@ fn main()
     print(go(P(x: 0.0, y: 3.0), 4))
 ```
 
+**native.sroa.5** — A field of struct type lies in place in its struct
+(mem.layout.6), and a read or write of a field inside it (`b.fwd.z`) uses the
+outer struct's own address with the two offsets added. So a struct with struct
+fields is followed by native.sroa.1 and 2 and native.stack.1 and 2 as one of
+plain fields is: a local one may have no object, and a result may be built in
+the caller's frame. The bytes read and written are the same; nothing a program
+can observe changes. `AIL_OPT_OFF=fieldbase` turns it off. *(ADR 1726)*
+
+```ail rules=native.sroa.5
+struct V
+    x float
+    y float
+
+struct Box
+    low V
+    high V
+
+fn grow(b Box, by float) Box
+    Box(low: V(x: b.low.x - by, y: b.low.y - by), high: V(x: b.high.x + by, y: b.high.y + by))
+
+fn main()
+    a := Box(low: V(x: 0.0, y: 0.0), high: V(x: 1.0, y: 2.0))
+    mut b := grow(a, 0.5)
+    b.high.y = 9.0
+    print("{a.high.y} {b.low.x} {b.high.y}")
+```
+
 **native.stack.1** — A struct built in a function that nothing but calls and
 field accesses ever sees may live in the function's frame, not the heap: when
 every use is a field read or write, or an argument for a parameter that the

@@ -1451,3 +1451,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1703](1703-short-divide-x86.md) | x86-64 divides in 32 bits when both operands are in 0 .. 2^32 - 1, with no test where the value ranges prove it (native.div.1) *(delegated)* | Accepted | 2026-12-23 |
 | [1709](1709-gfx3d-shader-functions.md) | `std.gfx3d` shaders are ordinary AIL functions that the compiler turns into Metal and SPIR-V; no new syntax (std.gfx3d.41) *(delegated)* | Accepted | 2026-12-23 |
 | [1704](1704-json-view-read-only-reader.md) | `JsonView`: an experimental read-only JSON reader beside `Json`, for large documents read once (json.view.1-5) *(delegated)* | Accepted | 2026-12-23 |
+| [1726](1726-fields-inside-fields-through-the-owner.md) | Native: a field inside a field is read through the struct that holds it, so structs of structs lose their objects or live in the caller's frame as structs of numbers do (native.sroa.5) *(delegated)* | Accepted | 2026-12-23 |
