@@ -1840,10 +1840,33 @@ fn Vulkan.drawable(self, scene gfx3d.Scene, order List[int]) List[int]
     ]
 
 ## The light's matrix of a frame, the identity without shadows.
-fn Vulkan.light_of(self, meshes List[gfx3d.Mesh], scene gfx3d.Scene, placed gfx3d.Places) gfx3d.Mat4
+fn Vulkan.light_of(
+    self,
+    meshes List[gfx3d.Mesh],
+    scene gfx3d.Scene,
+    placed gfx3d.Places,
+    spans List[float],
+) gfx3d.Mat4
     if not scene.light.shadows
         return gfx3d.identity()
     scene.light_matrix(
+        meshes,
+        boxes: [(mesh.low, mesh.high) for mesh in self.loaded],
+        placed: placed,
+        spans: spans,
+    )
+
+## How far a frame's casters reach across and along the light, worked out once
+## for the light's matrix and the squares of its shadow map.
+fn Vulkan.spans_of(
+    self,
+    meshes List[gfx3d.Mesh],
+    scene gfx3d.Scene,
+    placed gfx3d.Places,
+) List[float]
+    if not scene.light.shadows
+        return []
+    scene.light_spans(
         meshes,
         boxes: [(mesh.low, mesh.high) for mesh in self.loaded],
         placed: placed,
@@ -1865,12 +1888,14 @@ fn Vulkan.squares_of(
     scene gfx3d.Scene,
     lm gfx3d.Mat4,
     placed gfx3d.Places,
+    spans List[float],
 ) List[gfx3d.ShadowStep]
     scene.shadow_squares(
         lm,
         meshes,
         boxes: [(mesh.low, mesh.high) for mesh in self.loaded],
         placed: placed,
+        spans: if scene.light.shadows then spans else none,
     )
 
 ## Writes the instance records of a frame and says what to draw: for the shadow
@@ -2692,8 +2717,9 @@ pub fn Vulkan.draw(
     self.first_stamp()
     c1 := time.mono_ns()
     self.place(scene)
-    lm := self.light_of(meshes, scene, self.places)
-    squares := self.squares_of(meshes, scene, lm, self.places)
+    spans := self.spans_of(meshes, scene, self.places)
+    lm := self.light_of(meshes, scene, self.places, spans)
+    squares := self.squares_of(meshes, scene, lm, self.places, spans)
     c2 := time.mono_ns()
     plan := self.plan(scene)?
     c3 := time.mono_ns()
@@ -3880,8 +3906,9 @@ pub fn Vulkan.present(
     self.begin()?
     self.first_stamp()
     self.place(scene)
-    lm := self.light_of(meshes, scene, self.places)
-    squares := self.squares_of(meshes, scene, lm, self.places)
+    spans := self.spans_of(meshes, scene, self.places)
+    lm := self.light_of(meshes, scene, self.places, spans)
+    squares := self.squares_of(meshes, scene, lm, self.places, spans)
     plan := self.plan(scene)?
     if needs_frame(scene, plan)
         self.set_lamps(scene, squares)?
