@@ -1,0 +1,235 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `ys.rows_q4_k_odd(w, xt, sx, nb, r0, r1)` (type.bytes.104): rows of Q4_K super-blocks whose minimum is exactly 7.5 times
+## the scale, so with equal scale and minimum fields a weight is `d / 2 * sc * (2 q - 15)`: the odd numbers -15 to 15 times a
+## scale, which is what an IQ3_S weight is. `dmin` cannot hold `7.5 * d` (a half has 11 bits), so its bytes are not read. Per
+## super-block `sumi = sum(sc * dot)` and `summs = sum(mn * xsum)` are Q4_K's exact integers (type.bytes.30) and each token
+## gains `(d * sx) * (sumi - 7.5 * summs)` in double, super-block after super-block from 0.0; the difference is exact, so
+## these are the bits `rows_q6_k_sb` (type.bytes.80) gives for the same weights. On x86-64 one token runs four rows at a
+## time in `rt.vec_rows4q_1o` (compiler/x64/kernels_rows4q.ail) and tokens in lanes in `rt.vec_rq4ko`
+## (compiler/x64/kernels_rq4k.ail), more than 16 in its run mode (rows_q4kr.ail). On ARM64 one token runs in
+## `rt.vec_rows4q_1o` too (compiler/a64/kernels_rows4q.ail) and lanes are `rows_q4_k`'s sums with the fold
+## `rt.vec_fold_q4kko` (compiler/a64/kernels_foldk.ail). The bodies here are the definitions.
+
+## The `kind` of these rows in rows_q4kr.ail.
+Q4K_ODD := 70
+
+## Why `rows_q4_k_odd` cannot run (`wn` the bytes of `w`): 0 for no reason, else the code of `rows_trap`.
+fn rows_q4ko_check(wn int, xt str, sx List[float], nb int, r0 int, r1 int) int
+    if nb < 1 or nb > 1048576
+        return 1
+    if r0 < 0 or r1 < r0 or r1 > 2147483647 or r1 * nb * 144 > wn
+        return 2
+    # The shapes of `xt` and `sx` are those of `rows_q6_k_sb`, which finds no fault in no rows of no weights.
+    code := rows_q6sb_check(0, xt, sx, nb, 0, 0)
+    if code != 0
+        return code
+    if (r1 - r0) * (load64(list_addr(sx)) / nb) > 134217728
+        return 6
+    0
+
+## Pushes the `k` floats of each row `r0..r1` of `w` (from byte `wo`) to `ys`, token the faster index.
+fn rows_q4ko(ys List[float], w str, wo int, xt str, sx List[float], nb int, span int)
+    r0 := span.shr(32)
+    r1 := span.bit_and(4294967295)
+    rows := r1 - r0
+    k := load64(list_addr(sx)) / nb
+    rows_room(ys, rows * k)
+    if rows == 0
+        return
+    if k > 16
+        rows_q4kr(Q4K_ODD, ys, w, wo, xt, sx, nb, k, r0, r1)
+        return
+    wp := str_addr(w) + 16 + wo
+    if load64(str_addr(xt)) == 256 * nb
+        rows_q4ko_one(ys, wp + r0 * 144 * nb, xt, sx, nb, rows)
+        return
+    t := target()
+    if (t == 0 or t == 3) and rows4_on()
+        rows_q4ko_lanes(ys, wp, xt, load64(list_addr(sx) + 16), nb, k, r0, r1)
+    else
+        # Elsewhere (ARM64): `block_q4_k`'s sums and the fold `vec_fold_q4kko` (rows_q4k3.ail).
+        rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 1, 2)
+
+## One token against `rows` rows from `wa`: fours by `rt.vec_rows4q_1o` where it is assembled (the last one to three by one
+## more pass over the last four, which gives them the same bits), else `rows_q4ko_def`.
+fn rows_q4ko_one(ys List[float], wa int, xt str, sx List[float], nb int, rows int)
+    rb := 144 * nb
+    yq := list_addr(ys)
+    y := load64(yq + 16) + 8 * load64(yq)
+    x := str_addr(xt) + 16
+    sd := load64(list_addr(sx) + 16)
+    a2 := rows4_a2()
+    if rows >= 4 and (rows4q_ok() or a2)
+        mut blk := rows_scratch(192 + 16 * nb)
+        if blk == 0
+            blk = alloc_raw(192 + 16 * nb, KIND_ATOMIC)
+        quads := rows / 4
+        rows_q4ko4(blk, wa, x, nb, sd, y, quads, a2)
+        if 4 * quads < rows
+            rows_q4ko4(blk, wa + (rows - 4) * rb, x, nb, sd, y + 8 * (rows - 4), 1, a2)
+    else
+        rows_q4ko_def(wa, x, sd, nb, rows, y)
+    store64(yq, load64(yq) + rows)
+
+## `quads` groups of four rows from `wa` by `rt.vec_rows4q_1o` (the words of `blk` as `rows_q4k_one`'s).
+fn rows_q4ko4(blk int, wa int, x int, nb int, sd int, y int, quads int, a2 bool)
+    store64(blk, wa)
+    store64(blk + 8, x)
+    store64(blk + 16, quads)
+    store64(blk + 24, nb)
+    store64(blk + 32, sd)
+    store64(blk + 40, y)
+    store64(blk + 48, 256 * nb)
+    store64(blk + 56, 144 * nb)
+    # The kernel's scratch: the activation sums of the token's sub-blocks.
+    store64(blk + 64, blk + 128)
+    store64(blk + 72, if pf_nta() then 1 else 0)
+    if a2
+        vec_rows4q_1oa(blk)
+    else
+        vec_rows4q_1o(blk)
+
+## `4 * blk[16]` rows from `blk[0]` against the one token at `blk[8]`, four floats a quad at `blk[40]`. Assembled on x86-64
+## with AVX-VNNI and ARM64 with `sdot`; this body is its definition.
+fn vec_rows4q_1o(blk int)
+    rows_q4ko_def(
+        load64(blk),
+        load64(blk + 8),
+        load64(blk + 32),
+        load64(blk + 24),
+        4 * load64(blk + 16),
+        load64(blk + 40),
+    )
+
+## `vec_rows4q_1o` on x86-64 without VNNI (`rows4_a2`).
+fn vec_rows4q_1oa(blk int)
+    vec_rows4q_1o(blk)
+
+## `rows` rows of `nb` super-blocks from `wa` against the one token at `x`, `sx` doubles at `sd`: `rows` floats at `y`.
+fn rows_q4ko_def(wa int, x int, sd int, nb int, rows int, y int)
+    for r in 0..rows
+        mut acc := 0.0
+        for b in 0..nb
+            acc = q4ko_term(acc, wa + 144 * (nb * r + b), x, 1, 0, b, loadf(sd + 8 * b))
+        storef(y + 8 * r, acc)
+
+## `acc` and the term of the super-block at `bp` (the `b`th of its row) against lane `l`.
+fn q4ko_term(acc float, bp int, x int, tw int, l int, b int, sx float) float
+    mut sumi := 0
+    mut summs := 0
+    for j in 0..8
+        mut dot := 0
+        mut xs := 0
+        for c in 0..32
+            v := load8(bp + 16 + 32 * (j / 2) + c)
+            nib := if j % 2 == 0 then v & 15 else v >> 4
+            xv := bmq_x(x, tw, l, 256 * b + 32 * j + c)
+            dot = dot + nib * xv
+            xs = xs + xv
+        sumi = sumi + bq_sm(bp, j, 0) * dot
+        summs = summs + bq_sm(bp, j, 1) * xs
+    acc + rows_f16(bp) * sx * (sumi.to_float() - 7.5 * summs.to_float())
+
+## `vec_rq4k` (rows_q4kf.ail: the words of `blk` are the same) with this file's term. Assembled on x86-64
+## (compiler/x64/kernels_rq4k.ail); this body is its definition, `blk[56]` 4, 8 or 16.
+fn vec_rq4ko(blk int)
+    w := load64(blk)
+    nb := load64(blk + 8)
+    rows := load64(blk + 16)
+    x := load64(blk + 24)
+    sx := load64(blk + 32)
+    out := load64(blk + 48)
+    tw := load64(blk + 56)
+    for b in 0..nb
+        for r in 0..rows
+            for l in 0..tw
+                o := out + 8 * (tw * r + l)
+                storef(o, q4ko_term(
+                    loadf(o),
+                    w + 144 * (nb * r + b),
+                    x,
+                    tw,
+                    l,
+                    b,
+                    loadf(sx + 8 * (b * tw + l)),
+                ))
+
+## `vec_rq4ko` with AVX512-VNNI.
+fn vec_rq4ko_dz(blk int)
+    vec_rq4ko(blk)
+
+## `vec_rq4ko` on x86-64 without VNNI.
+fn vec_rq4ko_a2(blk int)
+    vec_rq4ko(blk)
+
+## The form of `vec_rq4ko` for this x86-64 CPU.
+fn q4ko_kernel(blk int)
+    if dp_z()
+        vec_rq4ko_dz(blk)
+    elif dp_ok()
+        vec_rq4ko(blk)
+    else
+        vec_rq4ko_a2(blk)
+
+## `k` tokens in the 4, 8 or 16 lanes of `xt`, as `rows_q4kf`: rows `r0..r1` of `w` from `wp`, `(r1 - r0) * k` floats at
+## the end of `ys` (room made by the caller). `sx` is padded to the lanes when `k` is less.
+fn rows_q4ko_lanes(ys List[float], wp int, xt str, sx int, nb int, k int, r0 int, r1 int)
+    tw := load64(str_addr(xt)) / (256 * nb)
+    direct := k == tw
+    need := 64 + 8 * tw * nb + 8 * tw * RQ4K_ROWS
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    blk := base
+    pp := base + 64
+    sc := pp + 8 * tw * nb
+    sd := if direct then sx else pp
+    if not direct
+        rows_pad(sx, pp, nb, k, tw)
+    store64(blk + 8, nb)
+    store64(blk + 24, str_addr(xt) + 16)
+    store64(blk + 32, sd)
+    store64(blk + 56, tw)
+    yq := list_addr(ys)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + RQ4K_ROWS)
+        yo := load64(yq + 16) + 8 * load64(yq)
+        o := if direct then yo else sc
+        fill(o, (b - a) * tw, 0, 8)
+        store64(blk, wp + 144 * nb * a)
+        store64(blk + 16, b - a)
+        store64(blk + 48, o)
+        q4ko_kernel(blk)
+        if not direct
+            for r in 0..b - a
+                for j in 0..k
+                    storef(yo + 8 * (r * k + j), loadf(sc + 8 * (r * tw + j)))
+        store64(yq, load64(yq) + (b - a) * k)
+        a = b
+
+## `vec_fold_q4kk` (rows_q4kk.ail: the words of `blk` are the same) with this file's fold. Assembled on ARM64; this body
+## is its definition and runs elsewhere.
+fn vec_fold_q4kko(blk int)
+    nb := load64(blk + 8)
+    gb := load64(blk + 24)
+    hb := load64(blk + 32)
+    sxd := load64(blk + 56)
+    kb := load64(blk + 88)
+    kp := 4 * load64(blk + 96)
+    for _r in 0..load64(blk + 16)
+        sums := load64(blk)
+        w := load64(blk + 40)
+        out := load64(blk + 80)
+        for j in 0..kp
+            mut acc := 0.0
+            for h in 0..nb
+                at := sums + gb * h + 8 * j
+                v := load64(at).to_float() - 7.5 * load64(at + hb).to_float()
+                acc = acc + rows_f16(w + 144 * h) * loadf(sxd + kb * h + 8 * j) * v
+            storef(out + 8 * j, acc)
+        store64(blk, sums + load64(blk + 64))
+        store64(blk + 40, w + load64(blk + 48))
+        store64(blk + 80, out + kb)

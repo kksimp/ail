@@ -13,6 +13,7 @@ pub fn is_foldk_kernel(name str) bool
         or name == "rt.vec_fold_q5kk"
         or name == "rt.vec_fold_q6kk"
         or name == "rt.vec_fold_q4kks"
+        or name == "rt.vec_fold_q4kko"
 
 ## `scvtf vd.2d, vn.2d`, `ldr h<t>, [x<n>, #off]` and `fcvt d<d>, h<n>`.
 fn fk_scvtf(mut a Asm, d int, n int)
@@ -28,16 +29,19 @@ pub fn gen_foldk_kernel(mut a Asm, name str)
     if name == "rt.vec_fold_q6kk"
         fold_q6kk(mut a)
     elif name == "rt.vec_fold_q5kk"
-        fold_q4kk(mut a, 176, false)
+        fold_q4kk(mut a, 176, false, false)
     elif name == "rt.vec_fold_q4kks"
-        fold_q4kk(mut a, 144, true)
+        fold_q4kk(mut a, 144, true, false)
+    elif name == "rt.vec_fold_q4kko"
+        fold_q4kk(mut a, 144, false, true)
     else
-        fold_q4kk(mut a, 144, false)
+        fold_q4kk(mut a, 144, false, false)
 
 ## `sbytes` the bytes of a super-block: 144 for Q4_K, 176 for Q5_K (`rt.vec_fold_q5kk`, rt/native/rows_q5kk.ail). `sf`
 ## (`rt.vec_fold_q4kks`, type.bytes.98): the fold in singles, two tokens in the low half of each of v0 to v7
-## (`fold_q4kk_s`), widened to doubles when stored.
-fn fold_q4kk(mut a Asm, sbytes int, sf bool)
+## (`fold_q4kk_s`), widened to doubles when stored. `odd` (`rt.vec_fold_q4kko`,
+## type.bytes.104): `acc = acc + (d * sx) * (sumi - 7.5 * summs)`, 7.5 in v31 in place of `dmin`.
+fn fold_q4kk(mut a Asm, sbytes int, sf bool, odd bool)
     row := a.label()
     sb := a.label()
     endsb := a.label()
@@ -45,6 +49,10 @@ fn fold_q4kk(mut a Asm, sbytes int, sf bool)
     a.ldr(9, 0, 24)
     a.ldr(10, 0, 32)
     a.ldr(11, 0, 88)
+    if odd
+        a.mov_ri(12, 4620130267728707584)
+        a.fmov_dx(31, 12)
+        a.vdup(31, 31)
     a.bind(row)
     a.ldr(1, 0, 0)
     a.ldr(2, 0, 56)
@@ -54,6 +62,8 @@ fn fold_q4kk(mut a Asm, sbytes int, sf bool)
         a.scvtf(u, 31)
     a.bind(sb)
     for e in [(30, 0), (31, 2)]
+        if odd and e.0 == 31
+            continue
         fk_ldr_h(mut a, e.0, 5, e.1)
         if sf
             a.fcvt_sh(e.0, e.0)
@@ -72,6 +82,16 @@ fn fold_q4kk(mut a Asm, sbytes int, sf bool)
             continue
         a.ldr_q(16, 1, 16 * u)
         fk_scvtf(mut a, 16, 16)
+        if odd
+            a.ldr_q(17, 12, 16 * u)
+            fk_scvtf(mut a, 17, 17)
+            a.vop("fmul", 17, 31, 17)
+            a.vop("fsub", 16, 16, 17)
+            a.ldr_q(18, 2, 16 * u)
+            a.vop("fmul", 18, 30, 18)
+            a.vop("fmul", 16, 18, 16)
+            a.vop("fadd", u, u, 16)
+            continue
         a.vop("fmul", 16, 30, 16)
         a.ldr_q(17, 12, 16 * u)
         fk_scvtf(mut a, 17, 17)
