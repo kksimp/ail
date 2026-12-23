@@ -538,22 +538,19 @@ fn copy_big(dst int, src int, n int)
         s += 64
     copy_bytes(d, s, src + n - s)
 
-## `n` bytes from `src` to `dst`, which may overlap when `dst` lies below `src`
-## (a list's tail moving down for `remove_at`).
 fn copy_bytes(dst int, src int, n int)
     mut i := 0
+    while i + 32 <= n
+        store64(dst + i, load64(src + i))
+        store64(dst + i + 8, load64(src + i + 8))
+        store64(dst + i + 16, load64(src + i + 16))
+        store64(dst + i + 24, load64(src + i + 24))
+        i += 32
     if n >= 8
-        # Short copies are mostly tail: the last word is loaded before anything
-        # is stored, so the copy stays correct when `dst` lies less than a word
-        # below `src`, and stored last, overlapping what the loops wrote,
-        # instead of a byte loop.
+        # Short copies are mostly tail: the last word is loaded first, so the
+        # copy stays correct when `dst` lies below `src`, and stored last,
+        # overlapping what the word loop wrote, instead of a byte loop.
         t := load64(src + n - 8)
-        while i + 32 <= n
-            store64(dst + i, load64(src + i))
-            store64(dst + i + 8, load64(src + i + 8))
-            store64(dst + i + 16, load64(src + i + 16))
-            store64(dst + i + 24, load64(src + i + 24))
-            i += 32
         while i + 8 <= n
             store64(dst + i, load64(src + i))
             i += 8
