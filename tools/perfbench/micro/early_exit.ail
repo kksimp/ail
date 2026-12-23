@@ -38,6 +38,78 @@ fn quote(cs List[char], from int) int
         i += 1
     i
 
+fn walk_find8(b8 List[u8], n int, passes int) List[int]
+    mut calls := 0
+    mut sum := 0
+    for _ in 0..passes
+        mut i := 0
+        while i < n - 1
+            e := find8(b8, n + i, (2).to_u8()) - n
+            sum += e
+            calls += 1
+            i = e + 1
+    [calls, sum]
+
+fn walk_match8(b8 List[u8], n int, passes int) List[int]
+    mut calls := 0
+    mut sum := 0
+    for _ in 0..passes
+        mut i := 0
+        while i < n - 1
+            e := i + match8(b8, i, n + i, n - i)
+            sum += e
+            calls += 1
+            i = e + 1
+    [calls, sum]
+
+fn walk_find64(w64 List[int], n int, passes int) List[int]
+    mut calls := 0
+    mut sum := 0
+    for _ in 0..passes
+        mut i := 0
+        while i < n - 1
+            e := find64(w64, n + i, 2) - n
+            sum += e
+            calls += 1
+            i = e + 1
+    [calls, sum]
+
+fn walk_match64(w64 List[int], n int, passes int) List[int]
+    mut calls := 0
+    mut sum := 0
+    for _ in 0..passes
+        mut i := 0
+        while i < n - 1
+            e := i + match64(w64, i, n + i, n - i)
+            sum += e
+            calls += 1
+            i = e + 1
+    [calls, sum]
+
+fn walk_find32(s32 List[i32], n int, passes int) List[int]
+    mut calls := 0
+    mut sum := 0
+    for _ in 0..passes
+        mut i := 0
+        while i < n - 1
+            e := find32(s32, i, (2).to_i32())
+            sum += e
+            calls += 1
+            i = e + 1
+    [calls, sum]
+
+fn walk_quote(cs List[char], n int, passes int) List[int]
+    mut calls := 0
+    mut sum := 0
+    for _ in 0..passes
+        mut i := 0
+        while i < n - 1
+            e := quote(cs, i)
+            sum += e
+            calls += 1
+            i = e + 1
+    [calls, sum]
+
 fn number(args List[str], k int, default int) int
     if k >= args.len()
         return default
@@ -66,19 +138,15 @@ fn main()
             w64[n + p] = 2
             s32[p] = (2).to_i32()
             cs[p] = '"'
-    mut calls := 0
-    mut sum := 0
-    for _ in 0..passes
-        mut i := 0
-        while i < n - 1
-            e := match kind
-                "find8" => find8(b8, n + i, (2).to_u8()) - n
-                "match8" => i + match8(b8, i, n + i, n - i)
-                "find64" => find64(w64, n + i, 2) - n
-                "match64" => i + match64(w64, i, n + i, n - i)
-                "find32" => find32(s32, i, (2).to_i32())
-                _ => quote(cs, i)
-            sum += e
-            calls += 1
-            i = e + 1
+    # One walk per kind, each in its own function: with the kinds chosen inside one shared loop, the choice
+    # costs more than a short search and its cost moves with every change to the function's code.
+    r := match kind
+        "find8" => walk_find8(b8, n, passes)
+        "match8" => walk_match8(b8, n, passes)
+        "find64" => walk_find64(w64, n, passes)
+        "match64" => walk_match64(w64, n, passes)
+        "find32" => walk_find32(s32, n, passes)
+        _ => walk_quote(cs, n, passes)
+    calls := r[0]
+    sum := r[1]
     print("{kind} run {run}: {calls} calls, sum {sum}")

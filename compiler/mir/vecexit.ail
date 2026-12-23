@@ -114,7 +114,10 @@ pub fn vec_exits(mut g Func, polls bool)
             if done.contains(lp.header) or not is_innermost(loops, lp)
                 continue
             done.add(lp.header)
-            if plan := vx_plan(g, defs, lp)
+            if found := vx_plan(g, defs, lp)
+                mut plan := found
+                if not plan.direct and vx_close(mut g, defs, lp)
+                    plan.direct = true
                 vx_build(mut g, lp, plan, polls)
                 again = true
                 break
@@ -271,6 +274,77 @@ fn vx_plan(g Func, defs List[Def], lp LoopInfo) VxPlan?
                 direct = false
     VxPlan(p: p, lg: lg, direct: direct, limits: limits, tests: tests)
 
+## Make every value of the loop that a block outside reads directly reach it as a block parameter of the exit it
+## is read behind, so that a copy of a turn can leave by the same exits with its own values (it would
+## otherwise go through the loop's header, which tests the stopping element a second time: 5 instructions on a
+## search that stops at once). False, and nothing changed, when a reader is not behind exactly one exit or an
+## exit has a way in that is not from behind it.
+fn vx_close(mut g Func, defs List[Def], lp LoopInfo) bool
+    n := g.blocks.len()
+    dom := dominators(g)
+    mut exits := List[int]()
+    for b in lp.blocks
+        for t in g.blocks[b].term.targets
+            if not lp.member[t] and not exits.contains(t)
+                exits.push(t)
+    mut owner := [-1 for _ in 0..n]
+    for x in 0..n
+        if lp.member[x]
+            continue
+        for k in 0..exits.len()
+            if dom.has(x, exits[k])
+                owner[x] = if owner[x] == -1 then k else -2
+    mut reads := [List[int]() for _ in exits]
+    for x in 0..n
+        if lp.member[x]
+            continue
+        mut used := List[int]()
+        for i in g.blocks[x].insts
+            used.extend(i.operands())
+        used.extend(g.blocks[x].term.uses())
+        for u in used
+            if vx_inside(defs, lp, u)
+                if owner[x] < 0
+                    return false
+                if not reads[owner[x]].contains(u)
+                    reads[owner[x]].push(u)
+    for b in 0..n
+        if lp.member[b]
+            continue
+        for t in g.blocks[b].term.targets
+            for k in 0..exits.len()
+                if t == exits[k] and reads[k].len() > 0 and owner[b] != k
+                    return false
+    for k in 0..exits.len()
+        us := reads[k]
+        if us.len() == 0
+            continue
+        mut rn := [x for x in 0..g.vals.len()]
+        mut fresh := List[int]()
+        for u in us
+            d := vx_val(mut g, g.vals[u])
+            fresh.push(d)
+            rn[u] = d
+        for x in 0..n
+            if lp.member[x] or owner[x] != k
+                continue
+            mut blk := g.blocks[x]
+            for q in 0..blk.insts.len()
+                blk.insts[q] = blk.insts[q].with_args(vx_renamed(rn, blk.insts[q].operands()))
+            if blk.term.cond >= 0
+                blk.term.cond = rn[blk.term.cond]
+            if blk.term.value >= 0
+                blk.term.value = rn[blk.term.value]
+            for e in 0..blk.term.args.len()
+                blk.term.args[e] = vx_renamed(rn, blk.term.args[e])
+            g.blocks[x] = blk
+        g.blocks[exits[k]].params.extend(fresh)
+        for b in 0..n
+            for e in 0..g.blocks[b].term.targets.len()
+                if g.blocks[b].term.targets[e] == exits[k]
+                    g.blocks[b].term.args[e].extend(if lp.member[b] then us else fresh)
+    true
+
 fn vx_inside(defs List[Def], lp LoopInfo, v int) bool
     v >= 0 and defs[v].block >= 0 and lp.member[defs[v].block]
 
@@ -391,9 +465,10 @@ fn vx_build(mut g Func, lp LoopInfo, plan VxPlan, polls bool)
     for q in 0..m
         pos[lp.blocks[q]] = q
     vp := nb0 + VX_HEAD * m
-    vh := vp + 1
-    vb := vp + 2
-    vx := vp + 3
+    va := vp + 1
+    vh := vp + 2
+    vb := vp + 3
+    vx := vp + 4
     # The copies of a turn: block `b` of copy `j` is `nb0 + j * m + pos[b]`; a jump back goes on to the next
     # copy, the last one's to the vector loop. An edge out of the loop keeps its target.
     mut added := List[Block]()
@@ -436,7 +511,7 @@ fn vx_build(mut g Func, lp LoopInfo, plan VxPlan, polls bool)
                 args: args,
                 value: -1,
             )))
-    # Before the vector loop: the smallest limit on `p`, the last `p` a pass may start at, the addresses.
+    # Before the vector loop: the smallest limit on `p` and the last `p` a pass may start at; then the addresses.
     s := vx_val(mut g, Ty.Int)
     mut pre := List[Inst]()
     mut least := -1
@@ -455,22 +530,29 @@ fn vx_build(mut g Func, lp LoopInfo, plan VxPlan, polls bool)
     wm1 := vx_const(mut g, width - 1, mut pre)
     bw := vx_op(mut g, "sub", least, wm1, Ty.Int, mut pre)
     ok := vx_op(mut g, "lt", bw, least, Ty.Bool, mut pre)
+    # No pass can start (a short list, a stop near its end): straight to the loop as written, before anything
+    # else is worked out.
+    first := vx_op(mut g, "lt", s, bw, Ty.Bool, mut pre)
+    go := vx_val(mut g, Ty.Bool)
+    pre.push(inst(go, "select", [ok, first, ok]))
+    added.push(Block(params: [s], insts: pre, term: Term(
+        kind: "branch",
+        cond: go,
+        targets: [va, h],
+        args: [[], [s]],
+        value: -1,
+    )))
+    mut ai := List[Inst]()
     mut xs := List[int]()
     mut ys := List[int]()
     for t in plan.tests
-        xs.push(vx_addr(mut g, t.x, plan.lg, mut pre))
+        xs.push(vx_addr(mut g, t.x, plan.lg, mut ai))
         if t.kind == VRUN_EQ or t.kind == VRUN_NE
-            ys.push(vx_addr(mut g, t.y, plan.lg, mut pre))
+            ys.push(vx_addr(mut g, t.y, plan.lg, mut ai))
         else
-            ys.push(vx_use(mut g, t.c, mut pre))
-    wc := vx_const(mut g, width, mut pre)
-    added.push(Block(params: [s], insts: pre, term: Term(
-        kind: "branch",
-        cond: ok,
-        targets: [vh, vx],
-        args: [[s], [s]],
-        value: -1,
-    )))
+            ys.push(vx_use(mut g, t.c, mut ai))
+    wc := vx_const(mut g, width, mut ai)
+    added.push(Block(params: [], insts: ai, term: jump_to(vh, [s])))
     # The vector loop's header: a pass starts while `p + W - 1` is below every limit.
     l := vx_val(mut g, Ty.Int)
     mut hi := List[Inst]()
@@ -514,7 +596,7 @@ fn vx_build(mut g Func, lp LoopInfo, plan VxPlan, polls bool)
         args: [[l3], [l2]],
         value: -1,
     )))
-    # Out of the vector loop, into the loop as written: its one way in, as the preheader was.
+    # Out of the vector loop, into the loop as written.
     x := vx_val(mut g, Ty.Int)
     mut vend := inst(-1, "prim", [])
     vend.name = "vrun_end"
