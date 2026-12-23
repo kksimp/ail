@@ -343,12 +343,14 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     lamps := lamp_ids(mut m)
     bumps := m.id()
     rough := m.id()
+    in_front := m.id()
     mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv]
     if shadows
         entry_args.push(in_s)
     if lit
         entry_args.push(lamps.in_world)
         entry_args.push(lamps.in_mat)
+        entry_args.push(in_front)
     m.op(15, entry_args)
     # OpExecutionMode OriginUpperLeft.
     m.op(16, [entry, 7])
@@ -371,6 +373,8 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
         m.op(71, [bumps, 33, 0])
         m.op(71, [rough, 34, 3])
         m.op(71, [rough, 33, 0])
+        # BuiltIn FrontFacing is 17.
+        m.op(71, [in_front, 11, 17])
     decorate_block(mut m, b)
     declare_types(mut m, b)
     m.op(32, [in_v3, 1, b.v3])
@@ -391,6 +395,9 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     if lit
         m.op(59, [sampled_ptr, bumps, 0])
         m.op(59, [sampled_ptr, rough, 0])
+        front_ptr := m.id()
+        m.op(32, [front_ptr, 1, d.bool_t])
+        m.op(59, [front_ptr, in_front, 1])
     m.op(59, [in_v2, in_uv, 1])
     m.op(59, [in_v3, in_n, 1])
     m.op(59, [out_v4_t, out_c, 3])
@@ -406,8 +413,15 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     mut unit := emit(mut m, 12, b.v3, [glsl, 69, n])
     mut shine := 0
     mut gloss := 0
+    mut mat := 0
     if lit
-        mat := emit(mut m, 61, b.v4, [lamps.in_mat])
+        mat = emit(mut m, 61, b.v4, [lamps.in_mat])
+        # A cut-out seen from behind is lit on that side. OpLogicalNot 168.
+        behind := emit(mut m, 168, d.bool_t, [emit(mut m, 61, d.bool_t, [in_front])])
+        holes := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
+        flip := emit(mut m, 167, d.bool_t, [behind, holes])
+        way := emit(mut m, 169, b.float_t, [flip, lamps.minus, b.one])
+        unit = emit(mut m, 142, b.v3, [unit, way])
         shine = emit(mut m, 81, b.float_t, [mat, 0])
         gloss = emit(mut m, 81, b.float_t, [mat, 1])
         uv := emit(mut m, 61, v2, [in_uv])
@@ -427,7 +441,7 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
         texel := emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [rough]), uv])
         green := emit(mut m, 81, b.float_t, [texel, 1])
         less := emit(mut m, 131, b.float_t, [b.one, green])
-        has := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
+        has := has_map(mut m, b, d, lamps, mat, 2)
         smooth := emit(mut m, 169, b.float_t, [has, less, b.one])
         shine = emit(mut m, 133, b.float_t, [shine, smooth])
         over := emit(mut m, 131, b.float_t, [gloss, b.one])
@@ -482,7 +496,79 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])
     out := emit(mut m, 80, b.v4, [r, g, bl, b.one])
+    if lit
+        # After every sample, so that a discarded pixel takes no part in
+        # derivatives. OpSelectionMerge 247, OpKill 252; OpFOrdLessThan 184.
+        alpha := emit(mut m, 81, b.float_t, [texel, 3])
+        cutoff := emit(mut m, 81, b.float_t, [mat, 3])
+        hole := emit(mut m, 184, d.bool_t, [alpha, cutoff])
+        gone := m.id()
+        kept := m.id()
+        m.op(247, [kept, 0])
+        m.op(250, [hole, gone, kept])
+        m.op(248, [gone])
+        m.op(252, [])
+        m.op(248, [kept])
     m.op(62, [out_c, out])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## Whether bit `bit` of `mat.z`, a whole number, says the item names that map:
+## 1 a normal map, 2 a roughness map. OpConvertFToS 110, OpBitwiseAnd 199,
+## OpINotEqual 171.
+fn has_map(mut m Module, b Base, d Depth, l Lamps, mat int, bit int) int
+    # The number is interpolated, so it may fall just short: round it.
+    near := emit(mut m, 129, b.float_t, [emit(mut m, 81, b.float_t, [mat, 2]), b.one])
+    flags := emit(mut m, 110, b.int_t, [emit(mut m, 131, b.float_t, [near, l.half])])
+    one_bit := emit(mut m, 199, b.int_t, [flags, if bit == 1 then b.c1 else b.c2])
+    emit(mut m, 171, d.bool_t, [one_bit, b.c0])
+
+## The shadow map's fragment shader for cut-outs: the pixel is left out when the
+## alpha of the picture at set 0 is below the push constants' color.w.
+pub fn cut_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    in_uv := m.id()
+    b := base_of(mut m)
+    v2 := m.id()
+    in_v2 := m.id()
+    image_t := m.id()
+    sampled_t := m.id()
+    sampled_ptr := m.id()
+    picture := m.id()
+    bool_t := m.id()
+    m.op(17, [1])
+    m.op(14, [0, 1])
+    m.op(15, [4, entry, MAIN_A, 0, in_uv])
+    m.op(16, [entry, 7])
+    m.op(71, [in_uv, 30, 2])
+    m.op(71, [picture, 34, 0])
+    m.op(71, [picture, 33, 0])
+    decorate_block(mut m, b)
+    declare_types(mut m, b)
+    m.op(20, [bool_t])
+    m.op(23, [v2, b.float_t, 2])
+    m.op(32, [in_v2, 1, v2])
+    m.op(25, [image_t, b.float_t, 1, 0, 0, 0, 1, 0])
+    m.op(27, [sampled_t, image_t])
+    m.op(32, [sampled_ptr, 0, sampled_t])
+    m.op(59, [sampled_ptr, picture, 0])
+    m.op(59, [in_v2, in_uv, 1])
+    m.op(54, [b.void_t, entry, 0, b.fn_t])
+    m.op(248, [m.id()])
+    uv := emit(mut m, 61, v2, [in_uv])
+    texel := emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [picture]), uv])
+    alpha := emit(mut m, 81, b.float_t, [texel, 3])
+    color := load_push(mut m, b, b.c4, b.push_v4, b.v4)
+    hole := emit(mut m, 184, bool_t, [alpha, emit(mut m, 81, b.float_t, [color, 3])])
+    gone := m.id()
+    kept := m.id()
+    m.op(247, [kept, 0])
+    m.op(250, [hole, gone, kept])
+    m.op(248, [gone])
+    m.op(252, [])
+    m.op(248, [kept])
     m.op(253, [])
     m.op(56, [])
     finish(m)
@@ -508,6 +594,7 @@ struct Lamps
     tiny int
     least int
     minus int
+    half int
 
 fn lamp_ids(mut m Module) Lamps
     Lamps(
@@ -530,6 +617,7 @@ fn lamp_ids(mut m Module) Lamps
         tiny: m.id(),
         least: m.id(),
         minus: m.id(),
+        half: m.id(),
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -567,6 +655,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     # 1.0e-20 and -1.0 as bits.
     m.op(43, [b.float_t, l.least, 0x1E3CE508])
     m.op(43, [b.float_t, l.minus, 0xBF800000])
+    m.op(43, [b.float_t, l.half, 0x3F000000])
 
 ## `a . b`, but no less than `tiny`, raised to `gloss`; 0 when it is not above 0.
 fn highlight(mut m Module, b Base, d Depth, l Lamps, glsl int, unit int, halfway int, gloss int) int
@@ -732,7 +821,7 @@ fn bumped(
         parts.push(emit(mut m, 142, b.v3, [way, emit(mut m, 131, b.float_t, [twice, b.one])]))
     sum := emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [parts[0], parts[1]]), parts[2]])
     turned := emit(mut m, 12, b.v3, [glsl, 69, sum])
-    named := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 2]), b.zero])
+    named := has_map(mut m, b, d, l, mat, 1)
     some := emit(mut m, 186, d.bool_t, [long, l.least])
     # OpLogicalAnd 167. A select of vectors takes a bool per component.
     both := emit(mut m, 167, d.bool_t, [named, some])

@@ -198,6 +198,9 @@ pub struct Instance
     ## map (std.gfx3d.24), laid out by the same `Mesh.uvs` as `texture`.
     pub normals int? = none
     pub roughness int? = none
+    ## Above 0, the pixels whose texture alpha is below it are not drawn, nor
+    ## cast a shadow, and the surface is lit from both sides (std.gfx3d.25).
+    pub cutoff float = 0.0
 
 fn Instance.size(self) Vec3
     self.scale else v3(1.0, 1.0, 1.0)
@@ -244,7 +247,8 @@ pub TEXTURE_SIZE := 4096
 pub struct Texture
     pub levels List[image.Image]
 
-## The picture half as wide and tall: each pixel the mean of four.
+## The picture half as wide and tall: each pixel the mean of four, their colors
+## weighed by their alpha so that a clear pixel's color does not show.
 fn halved(img image.Image) image.Image
     w := (img.width / 2).max(1)
     h := (img.height / 2).max(1)
@@ -255,12 +259,25 @@ fn halved(img image.Image) image.Image
         for x in 0..w
             left := (x * 2).min(img.width - 1)
             right := (x * 2 + 1).min(img.width - 1)
-            for c in 0..4
-                sum := img.pixels[(upper * img.width + left) * 4 + c].to_int()
-                    + img.pixels[(upper * img.width + right) * 4 + c].to_int()
-                    + img.pixels[(lower * img.width + left) * 4 + c].to_int()
-                    + img.pixels[(lower * img.width + right) * 4 + c].to_int()
-                out.push(((sum + 2) / 4).to_u8())
+            a := (upper * img.width + left) * 4
+            b := (upper * img.width + right) * 4
+            c := (lower * img.width + left) * 4
+            d := (lower * img.width + right) * 4
+            wa := img.pixels[a + 3].to_int()
+            wb := img.pixels[b + 3].to_int()
+            wc := img.pixels[c + 3].to_int()
+            wd := img.pixels[d + 3].to_int()
+            all := wa + wb + wc + wd
+            for k in 0..3
+                va := img.pixels[a + k].to_int()
+                vb := img.pixels[b + k].to_int()
+                vc := img.pixels[c + k].to_int()
+                vd := img.pixels[d + k].to_int()
+                if all == 0 or (wa == wb and wb == wc and wc == wd)
+                    out.push(((va + vb + vc + vd + 2) / 4).to_u8())
+                else
+                    out.push(((va * wa + vb * wb + vc * wc + vd * wd + all / 2) / all).to_u8())
+            out.push(((all + 2) / 4).to_u8())
     image.Image(width: w, height: h, pixels: bytes.from_list(out))
 
 ## `img` as a texture. A side longer than `TEXTURE_SIZE` is halved until it fits.
@@ -269,10 +286,47 @@ pub fn texture(img image.Image) Texture
     while at.width > TEXTURE_SIZE or at.height > TEXTURE_SIZE
         at = halved(at)
     mut levels := [at]
+    share := covered(at)
     while at.width > 1 or at.height > 1
         at = halved(at)
-        levels.push(at)
+        levels.push(if share > 0.0 and share < 1.0 then covering(at, share) else at)
     Texture(levels: levels)
+
+## The share of `img`'s pixels that are at least half opaque.
+fn covered(img image.Image) float
+    mut n := 0
+    for at in 0..img.width * img.height
+        if img.pixels[at * 4 + 3].to_int() >= 128
+            n += 1
+    n.to_float() / (img.width * img.height).to_float()
+
+## `img` with its alpha scaled so that the share of pixels at least half opaque
+## is as near `share` as can be: a cut-out's leaves do not thin out in the
+## small copies (std.gfx3d.25).
+fn covering(img image.Image, share float) image.Image
+    total := img.width * img.height
+    mut counts := [0 for _ in 0..256]
+    for at in 0..total
+        counts[img.pixels[at * 4 + 3].to_int()] += 1
+    wanted := (share * total.to_float() + 0.5).to_int()
+    mut above := 0
+    mut edge := 128
+    mut off := total + 1
+    for k in 0..255
+        value := 255 - k
+        above += counts[value]
+        miss := (above - wanted).abs()
+        if miss < off or (miss == off and (value - 128).abs() < (edge - 128).abs())
+            off = miss
+            edge = value
+    mut out := List[u8]()
+    for at in 0..total
+        out.push(img.pixels[at * 4])
+        out.push(img.pixels[at * 4 + 1])
+        out.push(img.pixels[at * 4 + 2])
+        alpha := img.pixels[at * 4 + 3].to_int()
+        out.push(((alpha * 128 + edge - 1) / edge).min(255).to_u8())
+    image.Image(width: img.width, height: img.height, pixels: bytes.from_list(out))
 
 ## What one frame shows.
 pub struct Scene
@@ -287,7 +341,7 @@ pub fn scene(cam Camera, items List[Instance], background int) Scene
 ## Whether drawing the scene needs where each pixel is in the world: it has
 ## point lights, a shiny item, or a normal or roughness map (std.gfx3d.21 to .24).
 pub fn Scene.needs_lamps(self) bool
-    self.light.points.len() > 0 or self.items.any(|i| i.shine > 0.0 or i.mapped())
+    self.light.points.len() > 0 or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.cutoff > 0.0)
 
 ## Whether the item names a normal or a roughness map.
 pub fn Instance.mapped(self) bool

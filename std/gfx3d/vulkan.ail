@@ -259,6 +259,8 @@ struct Shade
     image int
     framebuffer int
     map_pipeline int
+    ## The one for cut-outs, whose fragment shader leaves their holes out.
+    map_cut_pipeline int
     ## The map as floats, where the fragment shader reads it.
     texels int
     pipeline int
@@ -634,6 +636,7 @@ enum Kind
     Solid
     Clear
     Map
+    CutMap
 
 fn make_pipeline(
     device int,
@@ -644,12 +647,14 @@ fn make_pipeline(
     lit bool = false,
 ) int ! VulkanError
     clear := kind == Kind.Clear
-    depth_only := kind == Kind.Map
+    depth_only := kind == Kind.Map or kind == Kind.CutMap
     mut vs_words := if shadows then spirv.shadow_vertex_words() else spirv.vertex_words()
     mut fs_words := if shadows then spirv.shadow_fragment_words() else spirv.fragment_words()
     if lit
         vs_words = spirv.lit_vertex_words()
         fs_words = spirv.lit_fragment_words()
+    if kind == Kind.CutMap
+        fs_words = spirv.cut_fragment_words()
     vs := shader(device, vs_words)?
     fs_module := shader(device, fs_words)?
     mut name := 0
@@ -722,7 +727,7 @@ fn make_pipeline(
     u32_at(changing, 20, if clear then 3 else 2)
     i64_at(changing, 24, states)
     a := info(28, 144)
-    u32_at(a, 20, if depth_only then 1 else 2)
+    u32_at(a, 20, if kind == Kind.Map then 1 else 2)
     i64_at(a, 24, stages)
     i64_at(a, 32, vertex_input)
     i64_at(a, 40, assembly)
@@ -1381,6 +1386,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
         image: image,
         framebuffer: framebuffer,
         map_pipeline: make_pipeline(self.device, self.layout, pass, Kind.Map, false)?,
+        map_cut_pipeline: make_pipeline(self.device, self.layout, pass, Kind.CutMap, false)?,
         texels: texels,
         pipeline: make_pipeline(self.device, layout, self.render_pass, Kind.Solid, true)?,
         clear_pipeline: make_pipeline(self.device, layout, self.render_pass, Kind.Clear, true)?,
@@ -1458,8 +1464,10 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
             f32_at(o, i * 4, m.m[i])
         f32_at(o, 64, item.shine.max(0.0))
         f32_at(o, 68, item.gloss)
-        f32_at(o, 72, if item.normals != none then 1.0 else 0.0)
-        f32_at(o, 76, if item.roughness != none then 1.0 else 0.0)
+        maps := (if item.normals != none then 1.0 else 0.0)
+            + (if item.roughness != none then 2.0 else 0.0)
+        f32_at(o, 72, maps)
+        f32_at(o, 76, item.cutoff.max(0.0))
 
 ## Records the pass that draws the shadow map of `scene` and its copy to where
 ## the fragment shader reads it, and writes each drawn item's light matrix.
@@ -1487,6 +1495,7 @@ fn Vulkan.record_map(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) ! Vul
     buffers := rec(24)
     offsets := rec(24)
     push := rec(128)
+    picture := rec(8)
     # The copy: the depth aspect (2) of the whole map.
     region := rec(56)
     u32_at(region, 16, 2)
@@ -1502,6 +1511,7 @@ fn Vulkan.record_map(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) ! Vul
     unsafe
         vkCmdBeginRenderPass(cb, pass_info, 0)
         vkCmdBindPipeline(cb, 0, made.map_pipeline)
+        mut cutting := false
         vkCmdSetViewport(cb, 0, 1, viewport)
         vkCmdSetScissor(cb, 0, 1, scissor)
         for k in 0..order.len()
@@ -1522,13 +1532,37 @@ fn Vulkan.record_map(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) ! Vul
             i64_at(buffers, 16, mesh.uvs)
             vkCmdBindVertexBuffers(cb, 0, 3, buffers, offsets)
             vkCmdBindIndexBuffer(cb, mesh.indices, 0, 1)
+            holes := item.cutoff > 0.0
+            if holes != cutting
+                cutting = holes
+                vkCmdBindPipeline(cb, 0, if holes then made.map_cut_pipeline else made.map_pipeline)
+            if holes
+                # The cut-off goes where the color pass has ambient plus glow.
+                f32_at(push, 124, item.cutoff)
+                mut wanted := 0
+                if t := item.texture
+                    if t >= 0 and t + 1 < self.textures.len()
+                        wanted = t + 1
+                i64_at(picture, 0, self.textures[wanted])
+                vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, picture, 0, 0)
             vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
             vkCmdDrawIndexed(cb, mesh.count, 1, 0, 0, 0)
         vkCmdEndRenderPass(cb)
         vkCmdCopyImageToBuffer(cb, made.image, 6, made.texels, 1, region)
         # Stages: transfer 0x1000, fragment shader 0x80.
         vkCmdPipelineBarrier(cb, 0x1000, 0x80, 0, 1, barrier, 0, 0, 0, 0)
-    for r in [clears, pass_info, viewport, scissor, buffers, offsets, push, region, barrier]
+    for r in [
+        clears,
+        pass_info,
+        viewport,
+        scissor,
+        buffers,
+        offsets,
+        push,
+        picture,
+        region,
+        barrier,
+    ]
         release(r)
 
 ## Records the render pass that draws `scene` into the current target, with the

@@ -279,9 +279,9 @@ fn mapped(a Dot, b Dot, c Dot, area float, x float, y float)(float, float)
     sum := pa + pb + pc
     ((a.u * pa + b.u * pb + c.u * pc) / sum, (a.v * pa + b.v * pb + c.v * pc) / sum)
 
-## The texture's color at a pixel: how far its place moves to the next pixel
-## right and down says which size of copy to read.
-fn textured(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float) gfx3d.Vec3
+## Where on the texture a pixel is, and which size of copy to read: how far the
+## place moves to the next pixel right and down.
+fn placed(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float)(float, float, float)
     u, v := mapped(a, b, c, area, x, y)
     ur, vr := mapped(a, b, c, area, x + 1.0, y)
     ud, vd := mapped(a, b, c, area, x, y + 1.0)
@@ -291,7 +291,43 @@ fn textured(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float
     down := (ud - u) * w * ((ud - u) * w) + (vd - v) * h * ((vd - v) * h)
     wide := right.max(down)
     level := if wide > 1.0 then 0.5 * wide.ln() / 2.0.ln() else 0.0
+    (u, v, level)
+
+## The texture's color at a pixel.
+fn textured(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float) gfx3d.Vec3
+    u, v, level := placed(tex, a, b, c, area, x, y)
     sample(tex, u, v, level)
+
+## The alpha, 0 to 1, of `img` at `u`, `v`, as `smoothed` weighs the colors.
+fn smoothed_alpha(img image.Image, u float, v float) float
+    x := (u - u.floor()) * img.width.to_float() - 0.5
+    y := (v - v.floor()) * img.height.to_float() - 0.5
+    if x.is_nan() or y.is_nan()
+        return alpha_texel(img, 0, 0)
+    left := x.floor()
+    top := y.floor()
+    fx := x - left
+    fy := y - top
+    i := left.to_int()
+    j := top.to_int()
+    upper := alpha_texel(img, i, j) * (1.0 - fx) + alpha_texel(img, i + 1, j) * fx
+    lower := alpha_texel(img, i, j + 1) * (1.0 - fx) + alpha_texel(img, i + 1, j + 1) * fx
+    upper * (1.0 - fy) + lower * fy
+
+fn alpha_texel(img image.Image, x int, y int) float
+    w := img.width
+    h := img.height
+    img.pixels[((y % h + h) % h * w + (x % w + w) % w) * 4 + 3].to_int().to_float() / 255.0
+
+fn sample_alpha(tex gfx3d.Texture, u float, v float, level float) float
+    last := tex.levels.len() - 1
+    at := if level > 0.0 then level.min(last.to_float()) else 0.0
+    below := at.to_int()
+    near := smoothed_alpha(tex.levels[below], u, v)
+    share := at - below.to_float()
+    if share == 0.0
+        return near
+    near * (1.0 - share) + smoothed_alpha(tex.levels[below + 1], u, v) * share
 
 ## `v` as a pixel column or row, kept inside `0 .. size`.
 fn pixel(v float, size int) int
@@ -361,10 +397,15 @@ fn fill_triangle(
                 at_map = sum.times(1.0 / (pa + pb + pc))
             mut tint := gfx3d.v3(1.0, 1.0, 1.0)
             if picture := tex
+                if item.cutoff > 0.0
+                    u, v, level := placed(picture, a, b, c, area, cx, cy)
+                    if sample_alpha(picture, u, v, level) < item.cutoff
+                        continue
                 tint = textured(picture, a, b, c, area, cx, cy)
-            mut normal := n
+            # A cut-out seen from behind is lit on that side.
+            mut normal := if item.cutoff > 0.0 and area > 0.0 then n.times(-1.0) else n
             if bumps := maps.normals
-                normal = bumped(maps, n.unit(), textured(bumps, a, b, c, area, cx, cy))
+                normal = bumped(maps, normal.unit(), textured(bumps, a, b, c, area, cx, cy))
             mut shine := item.shine
             mut gloss := item.gloss
             if rough := maps.roughness
@@ -401,7 +442,12 @@ fn fill_triangle(
                 px[at * 4 + 2] = mix(bl, px[at * 4 + 2], item.alpha)
 
 ## The nearest solid surface along the light in each texel of the shadow map.
-fn shadow_map(meshes List[gfx3d.Mesh], scene gfx3d.Scene, lm gfx3d.Mat4) List[float]
+fn shadow_map(
+    meshes List[gfx3d.Mesh],
+    scene gfx3d.Scene,
+    lm gfx3d.Mat4,
+    textures List[gfx3d.Texture],
+) List[float]
     n := gfx3d.SHADOW_SIZE
     half := 0.5 * n.to_float()
     mut map := [1.0 for _ in 0..n * n]
@@ -426,6 +472,7 @@ fn shadow_map(meshes List[gfx3d.Mesh], scene gfx3d.Scene, lm gfx3d.Mat4) List[fl
             area := (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
             if area == 0.0 or area.is_nan()
                 continue
+            cut := holes(mesh, t, textures, item, a, b, c, area)
             for y in pixel(lowest(a.y, b.y, c.y), n)..(pixel(highest(a.y, b.y, c.y), n) + 1).min(n)
                 cy := y.to_float() + 0.5
                 for x in pixel(
@@ -438,10 +485,57 @@ fn shadow_map(meshes List[gfx3d.Mesh], scene gfx3d.Scene, lm gfx3d.Mat4) List[fl
                     wc := 1.0 - wa - wb
                     if wa < 0.0 or wb < 0.0 or wc < -1.0e-12
                         continue
+                    if picture := cut.picture
+                        u := wa * cut.u[0] + wb * cut.u[1] + wc * cut.u[2]
+                        v := wa * cut.v[0] + wb * cut.v[1] + wc * cut.v[2]
+                        if sample_alpha(picture, u, v, cut.level) < item.cutoff
+                            continue
                     z := wa * a.z + wb * b.z + wc * c.z
                     if z < map[y * n + x]
                         map[y * n + x] = z
     map
+
+## What a cut-out triangle is in the shadow map: its picture, the places of its
+## corners on it and the size of copy to read, which is the same all over it
+## since the map is seen along parallel lines.
+struct Holes
+    picture gfx3d.Texture?
+    u List[float]
+    v List[float]
+    level float
+
+fn holes(
+    mesh gfx3d.Mesh,
+    t int,
+    textures List[gfx3d.Texture],
+    item gfx3d.Instance,
+    a gfx3d.Vec3,
+    b gfx3d.Vec3,
+    c gfx3d.Vec3,
+    area float,
+) Holes
+    none_cut := Holes(picture: none, u: [], v: [], level: 0.0)
+    if item.cutoff <= 0.0
+        return none_cut
+    tex := picture_of(textures, item.texture) else return none_cut
+    mut u := List[float]()
+    mut v := List[float]()
+    for k in 0..3
+        i := mesh.indices[t * 3 + k] * 2
+        u.push(if i + 1 < mesh.uvs.len() then mesh.uvs[i] else 0.0)
+        v.push(if i + 1 < mesh.uvs.len() then mesh.uvs[i + 1] else 0.0)
+    # How u and v change from one texel of the map to the next.
+    ux := ((u[1] - u[0]) * (c.y - a.y) - (u[2] - u[0]) * (b.y - a.y)) / area
+    uy := ((u[2] - u[0]) * (b.x - a.x) - (u[1] - u[0]) * (c.x - a.x)) / area
+    vx := ((v[1] - v[0]) * (c.y - a.y) - (v[2] - v[0]) * (b.y - a.y)) / area
+    vy := ((v[2] - v[0]) * (b.x - a.x) - (v[1] - v[0]) * (c.x - a.x)) / area
+    w := tex.levels[0].width.to_float()
+    h := tex.levels[0].height.to_float()
+    right := ux * w * (ux * w) + vx * h * (vx * h)
+    down := uy * w * (uy * w) + vy * h * (vy * h)
+    wide := right.max(down)
+    level := if wide > 1.0 then 0.5 * wide.ln() / 2.0.ln() else 0.0
+    Holes(picture: tex, u: u, v: v, level: level)
 
 ## The maps of a triangle and the way its texture runs across it in the world:
 ## `across` is where u grows and `down` where v grows (std.gfx3d.23).
@@ -511,7 +605,7 @@ pub fn draw(
     mut depth := [1.0 for _ in 0..w * h]
     shadows := scene.light.shadows
     lm := if shadows then scene.light_matrix(meshes) else gfx3d.identity()
-    map := if shadows then shadow_map(meshes, scene, lm) else List[float]()
+    map := if shadows then shadow_map(meshes, scene, lm, textures) else List[float]()
     for n in scene.draw_order()
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
