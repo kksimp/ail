@@ -8,6 +8,7 @@
 ##
 ## With `detail`, far land and props are drawn with coarser meshes and the
 ## smallest props not at all (std.gfx3d.52).
+use std.gc
 use std.gfx3d
 use std.gfx3d.render
 use std.image
@@ -189,6 +190,18 @@ fn main() ! render.RenderError
     mut draws := 0
     mut triangles := 0
     mut first := 0.0
+    mut held := gc.stats()
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(
+            gfx3d.v3(0.0, 14.0, 0.0),
+            gfx3d.v3(side / 2.0, 0.0, side / 2.0),
+            60.0,
+            1.0,
+        ),
+        items: items,
+        light: light,
+        background: 0x9db8d0,
+    )
     unsafe
         dst := mem.alloc(w * h * 4, 0.to_u8())
         for f in 0..frames + 1
@@ -199,11 +212,12 @@ fn main() ! render.RenderError
                 side / 2.0 + side * 0.3 * t.sin(),
             )
             target := gfx3d.v3(side / 2.0, 0.0, side / 2.0)
-            cam := gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
-            scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0x9db8d0)
+            # As a game does: the scene is kept, and only its camera moves.
+            scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
             spent := frame(mut r, scene, w, h, dst)?
             if f == 0
                 first = spent
+                held = gc.stats()
                 continue
             walls.push(spent)
             if times := r.timings()
@@ -214,6 +228,10 @@ fn main() ! render.RenderError
         print("first frame (hands over every mesh and picture): {first:.1} ms")
         print("frame on the clock: middle {middle(walls, 0.5):.2} ms, 95th in 100 {middle(walls, 0.95):.2}, worst {middle(walls, 1.0):.2}")
         print("renderer: cpu {mean(cpus):.2} ms, gpu {mean(gpus):.2} ms, {draws / frames} draws, {triangles / frames} triangles a frame")
+        now := gc.stats()
+        runs := (now.get("collections") else 0) - (held.get("collections") else 0)
+        paused := ((now.get("pause_us") else 0) - (held.get("pause_us") else 0)).to_float() / 1000.0
+        print("collector: {runs.to_float() / frames.to_float():.2} runs and {paused / frames.to_float():.2} ms of pauses a frame")
         print("peak memory: {peak_mb():.0} MB")
         # The last frame's pixels as one number: the same before and after a
         # change that only makes frames cheaper, on one machine.
@@ -230,7 +248,7 @@ fn main() ! render.RenderError
             60.0,
             w.to_float() / h.to_float(),
         )
-        scene := gfx3d.Scene(camera: cam, items: near, light: light, background: 0x9db8d0)
+        scene = gfx3d.Scene(camera: cam, items: near, light: light, background: 0x9db8d0)
         mut plain := List[float]()
         mut meshed := List[float]()
         mut skinned := List[float]()
