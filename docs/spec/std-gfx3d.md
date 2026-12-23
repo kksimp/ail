@@ -518,6 +518,24 @@ takes one handle of the renderer at the first `add_environment`, on every
 backend. A scene without a sky is drawn as before.
 *(ADR 1723)*
 
+**std.gfx3d.58** — `Light.lamp_shadows`, 0 by default, is how many of the
+light's lamps cast shadows: at most `MAX_LAMP_SHADOWS` (4), at most the lamps
+there are, and none without `Light.shadows`; `scene.lamp_shadows()` gives the
+number. They are the lamps nearest the camera's eye, the nearest first
+(`scene.lamps_in_order()`; without an eye, the first in the list), and the
+other lamps light as before. Such a lamp lights a surface by the share of the
+9 texels around its place that hold nothing nearer the lamp, in the lamp's six
+squares of the shadow map, one for each side of a cube around it
+(`cube_side`): 256 texels a side for one or two lamps and 170 for more, in the
+map's last quarter (`lamp_face_side`, `lamp_face_at`). What casts into them is
+what casts the sun's shadows (std.gfx3d.14, .25), from `LAMP_NEAR` (0.05) to
+the lamp's reach. A surface is looked up two texels along its normal towards
+the lamp's side (`lamp_shift`) and nearer the lamp by `lamp_bias`, against
+stripes of its own shadow. With lamps' shadows the sun's map has the other
+three quarters: `shadow_steps` (std.gfx3d.43) is at most 3, and one step is a
+quarter of the map. The CPU and GPU renderers agree as for the sun's shadows.
+*(ADR 1725)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -1079,4 +1097,34 @@ fn main() !
     scene.sky = true
     # The camera looks along -z, at the sixth picture: white.
     print(r.render(scene, 32, 32)?.pixel(16, 16).to_hex())
+```
+
+```ail rules=std.gfx3d.58
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xa0a0a0),
+        gfx3d.Instance(mesh: box, at: gfx3d.v3(1.5, 0.5, 0.0), color: 0xc06040),
+    ]
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 6.0, 6.0), origin, 55.0, 1.0),
+        items,
+        0x101018,
+    )
+    scene.light.shadows = true
+    scene.light.points = [
+        gfx3d.PointLight(at: gfx3d.v3(0.0, 1.0, 0.0), color: 0xffd0a0, reach: 8.0),
+        gfx3d.PointLight(at: gfx3d.v3(-4.0, 2.0, -4.0), color: 0xa0c0ff, reach: 6.0),
+    ]
+    # The lamp nearer the camera casts shadows; the other shines through.
+    scene.light.lamp_shadows = 1
+    img := r.render(scene, 64, 64)?
+    print(scene.lamp_shadows())
+    print(img.width)
 ```
