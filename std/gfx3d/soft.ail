@@ -805,6 +805,14 @@ fn fill_triangle(
                 or veil != none
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
+            # Water's ripples turn its normal (std.gfx3d.69).
+            if wet_one := veil
+                if wet_one.waves != 0.0
+                    normal = gfx3d.rippled(
+                        normal.unit(),
+                        gfx3d.ripple(at_world.x, at_world.z, knobs[0], wet_one.span, wet_one.speed),
+                        wet_one.waves,
+                    )
             # What a graded frame adds in linear light; any other adds it after.
             mut given := gfx3d.v3(0.0, 0.0, 0.0)
             if grade != none
@@ -872,7 +880,13 @@ fn fill_triangle(
                     u, v, level := placed(picture, a, b, c, area, cx, cy)
                     share = share * sample_alpha(picture, u, v, level)
                 far := if eye := camera.eye() then at_world.minus(eye).length() else 0.0
-                share = share * gfx3d.veil_share(soft, gfx3d.depth_gap(curve, z, depth[at]), far)
+                share = share
+                    * gfx3d.veil_share(
+                        soft,
+                        gfx3d.depth_gap(curve, z, depth[at]),
+                        far,
+                        glancing: (if soft.deep > 0.0 then gfx3d.glance(normal.unit(), camera.towards(at_world)) else 0.0),
+                    )
                 if soft.add
                     px[at * 4] = byte_of((px[at * 4].to_float() + r.to_float() * share) / 255.0)
                     px[at * 4 + 1] = byte_of((px[at * 4 + 1].to_float() + g.to_float() * share) / 255.0)

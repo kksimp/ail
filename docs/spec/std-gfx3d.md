@@ -685,6 +685,24 @@ The depth a GPU compares with is the one at the pixel's middle, and with a
 camera whose matrix cannot be turned back (`Camera.depth_curve` gives zeros)
 `meet` does nothing. *(ADR 1740)*
 
+**std.gfx3d.69** — Water is an item with a veil (std.gfx3d.68) whose `deep` or
+`waves` is set. With `deep` above 0 the veil's share is first
+`1 - exp(-gap / deep) * (1 - glance)`, in place of 1, where `gap` is as for
+`meet`, not below 0, and `glance` is `(1 - c)^5` with `c` the cosine between
+the surface's normal and the direction to the eye, held to 0 to 1
+(`glance`, `veil_share`): what lies behind shows through 37 of 100 at `deep`
+behind the surface seen squarely, less the deeper it lies, and not at all
+along the surface, where water is a mirror. The item's own `color`, `shine`
+and `gloss` are the water's (std.gfx3d.48, .50 and .57 give what it
+mirrors). With `waves` other than 0 the normal is turned by ripples before
+any light is worked out: it becomes the unit vector of
+`n - waves * (sx, 0, sz)` (`rippled`), where `(sx, sz)` is the sum over the
+four `RIPPLES` (direction `(dx, dz)`, `crests`, `rate`, `part`) of
+`cos((x * dx + z * dz) * crests * 6.2832 / span + time * speed * rate) * part
+* (dx, dz)` at the pixel's place `(x, z)` in the world (`ripple`), `time`
+being `Scene.time` and `span` at least 0.001. The ripples are meant for a
+surface that lies flat. *(ADR 1741)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1529,4 +1547,28 @@ fn main() ! render.RenderError
     frame := r.render(scene, 64, 64)?
     print(frame.pixel(32, 20) != 0x101820ff)
     print(gfx3d.veil_share(scene.veils[0], 0.25, 9.0))
+```
+
+```ail rules=std.gfx3d.69
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    bed := r.add_mesh(gfx3d.box(20.0, 0.2, 20.0))
+    surface := r.add_mesh(gfx3d.box(20.0, 0.0, 20.0))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 3.0, 9.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0),
+        [
+            # A bed that slopes down away from the camera, and the water over it.
+            gfx3d.Instance(mesh: bed, at: gfx3d.v3(0.0, -0.5, 0.0), color: 0xb0a070, pitch: 0.1),
+            gfx3d.Instance(mesh: surface, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x104050, shine: 0.8, veil: 0),
+        ],
+        0x90b0d0,
+    )
+    scene.veils = [gfx3d.Veil(deep: 1.5, waves: 0.2, span: 3.0)]
+    scene.time = 2.0
+    frame := r.render(scene, 64, 64)?
+    print(frame.pixel(32, 60) != frame.pixel(32, 36))
+    print(gfx3d.veil_share(scene.veils[0], 1.5, 5.0) > 0.63)
 ```

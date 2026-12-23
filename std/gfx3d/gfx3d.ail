@@ -1245,6 +1245,47 @@ pub struct Veil
     ## It is whole up to four fifths of this distance from the eye and gone
     ## from this distance on.
     pub far float = 0.0
+    ## Water (std.gfx3d.69): what lies behind shows less the deeper it lies,
+    ## down to 37 of 100 at this distance behind, and not at all at a glance
+    ## along the surface.
+    pub deep float = 0.0
+    ## How steep the ripples are that turn the light on it, 0 for none.
+    pub waves float = 0.0
+    ## How far the longest ripple reaches from crest to crest.
+    pub span float = 4.0
+    ## How fast the ripples run with `Scene.time`.
+    pub speed float = 1.0
+
+## The four ripples of water (std.gfx3d.69): each a direction over the
+## ground, how many crests it has in a `span`, how fast it runs and its share
+## of the slope.
+pub RIPPLES := [
+    (0.9578, 0.2873, 1.0, 1.0, 0.44),
+    (-0.3714, 0.9285, 2.3, 1.7, 0.27),
+    (0.7071, -0.7071, 3.7, 2.3, 0.18),
+    (-0.9762, -0.2169, 5.9, 3.1, 0.11),
+]
+
+## The slope of rippled water at (`x`, `z`), towards x and towards z, before
+## `Veil.waves` scales it (std.gfx3d.69).
+pub fn ripple(x float, z float, time float, span float, speed float)(float, float)
+    mut sx := 0.0
+    mut sz := 0.0
+    for dx, dz, crests, rate, part in RIPPLES
+        c := ((x * dx + z * dz) * crests * 6.2832 / span.max(0.001) + time * speed * rate).cos()
+        sx += c * part * dx
+        sz += c * part * dz
+    (sx, sz)
+
+## The normal `n` of water with ripples `waves` steep (std.gfx3d.69).
+pub fn rippled(n Vec3, slope (float, float), waves float) Vec3
+    n.minus(v3(slope.0 * waves, 0.0, slope.1 * waves)).unit()
+
+## How much water hides at a glance (std.gfx3d.69): the fifth power of one
+## less how squarely `sight`, towards the eye, meets the normal `n`.
+pub fn glance(n Vec3, sight Vec3) float
+    g := 1.0 - n.dot(sight).max(0.0).min(1.0)
+    g * g * g * g * g
 
 ## How many veils a scene has (std.gfx3d.68).
 pub MAX_VEILS := 6
@@ -1277,11 +1318,11 @@ pub fn Scene.veiled(self) bool
 ## Whether a veil that is drawn fades where it meets a surface, so that the
 ## frame's depths have to be kept to be read.
 pub fn Scene.veils_meet(self) bool
-    if not self.veils.any(|v| v.meet > 0.0)
+    if not self.veils.any(|v| v.meet > 0.0 or v.deep > 0.0)
         return false
     for n in 0..self.items.len()
         if v := self.veil_of(n)
-            if v.meet > 0.0
+            if v.meet > 0.0 or v.deep > 0.0
                 return true
     false
 
@@ -1312,8 +1353,10 @@ pub fn depth_gap(curve (float, float), z float, behind float) float
 
 ## The share of itself a veil shows (std.gfx3d.68) with `gap` between it and
 ## the surface behind and `dist` from the eye.
-pub fn veil_share(v Veil, gap float, dist float) float
+pub fn veil_share(v Veil, gap float, dist float, glancing float = 0.0) float
     mut k := 1.0
+    if v.deep > 0.0
+        k = 1.0 - (0.0 - gap.max(0.0) / v.deep).exp() * (1.0 - glancing)
     if v.meet > 0.0
         k = k * (gap / v.meet).max(0.0).min(1.0)
     if v.near > 0.0
@@ -1322,13 +1365,17 @@ pub fn veil_share(v Veil, gap float, dist float) float
         k = k * ((v.far - dist) * 5.0 / v.far).max(0.0).min(1.0)
     k
 
-## The 32 floats a GPU's frame block holds for the veils: the depth curve,
-## then for each slot 1 to 7 the veil's `meet`, `near`, `far` and 1 for `add`.
+## The 64 floats a GPU's frame block holds for the veils: the depth curve and
+## the time, then for each slot 1 to 7 the veil's `meet`, `near`, `far` and 1
+## for `add`; and 32 floats on, its `deep`, `waves`, `span` and `speed`.
 pub fn Scene.veil_block(self) List[float]
-    mut out := [0.0 for _ in 0..32]
+    mut out := [0.0 for _ in 0..64]
     curve := self.camera.depth_curve()
     out[0] = curve.0
     out[1] = curve.1
+    out[2] = self.time
+    for k in 0..8
+        out[34 + k * 4] = 1.0
     for k in 0..self.veils.len().min(MAX_VEILS)
         v := self.veils[k]
         # With no curve nothing is known of the gap.
@@ -1336,6 +1383,10 @@ pub fn Scene.veil_block(self) List[float]
         out[5 + k * 4] = v.near.max(0.0)
         out[6 + k * 4] = v.far.max(0.0)
         out[7 + k * 4] = if v.add then 1.0 else 0.0
+        out[36 + k * 4] = if curve.0 == 0.0 then 0.0 else v.deep.max(0.0)
+        out[37 + k * 4] = v.waves
+        out[38 + k * 4] = v.span.max(0.001)
+        out[39 + k * 4] = v.speed
     out
 
 ## How many times larger than the texture its patches are (std.gfx3d.66).

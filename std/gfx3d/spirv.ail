@@ -548,6 +548,13 @@ fn mesh_fragment(
     c20 := m.id()
     low20 := m.id()
     veils_t := m.id()
+    c8 := m.id()
+    # Water's ripples (std.gfx3d.69, gfx3d.RIPPLES): for each, its direction
+    # times its crests times 2 pi, its rate, and its direction times its part.
+    mut ripples := List[(int, float)]()
+    for dx, dz, crests, rate, part in gfx3d.RIPPLES
+        for v in [dx * crests * 6.2832, dz * crests * 6.2832, rate, dx * part, dz * part]
+            ripples.push((m.id(), v))
     if veiled
         entry_args.push(coord)
     m.op(15, entry_args)
@@ -650,6 +657,9 @@ fn mesh_fragment(
         m.op(23, [int2, b.int_t, 2])
         m.op(43, [b.int_t, c20, 20])
         m.op(43, [b.int_t, low20, 0xFFFFF])
+        m.op(43, [b.int_t, c8, 8])
+        for id, v in ripples
+            m.op(43, [b.float_t, id, float_bits32(v)])
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
     if lit
@@ -668,8 +678,38 @@ fn mesh_fragment(
     mut gloss := 0
     mut mat := 0
     mut wet := 0
+    mut soft := 0
+    mut water := 0
+    mut bend := 0
+    mut plus := 0
     if lit
         mat = emit(mut m, 61, b.v4, [lamps.in_mat])
+        if veiled
+            # A soft (std.gfx3d.68): its slot is mat.z from 1,048,576 up. The
+            # block's veils are (meet, near, far, add) at the slot and (deep,
+            # waves, span, speed) 8 on; the first is the depth curve and time.
+            which := emit(mut m, 195, b.int_t, [
+                emit(mut m, 110, b.int_t, [emit(mut m, 129, b.float_t, [
+                    emit(mut m, 81, b.float_t, [mat, 2]),
+                    lamps.half,
+                ])]),
+                c20,
+            ])
+            soft = emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[9],
+                which,
+            ])])
+            water = emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[9],
+                emit(mut m, 128, b.int_t, [which, c8]),
+            ])])
+            bend = emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
+                lamps.frame,
+                lamps.nth[9],
+                b.c0,
+            ])])
         # A cut-out seen from behind is lit on that side. OpLogicalNot 168.
         behind := emit(mut m, 168, d.bool_t, [emit(mut m, 61, d.bool_t, [in_front])])
         holes := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
@@ -733,6 +773,46 @@ fn mesh_fragment(
             b.zero,
         ])
         gloss = emit(mut m, 129, b.float_t, [gloss, emit(mut m, 133, b.float_t, [dull, wet])])
+        if veiled
+            # Water's ripples turn its normal (std.gfx3d.69, gfx3d.ripple).
+            # GLSL.std.450 Cos is 14.
+            place := emit(mut m, 61, b.v3, [lamps.in_world])
+            px := emit(mut m, 81, b.float_t, [place, 0])
+            pz := emit(mut m, 81, b.float_t, [place, 2])
+            span_of := emit(mut m, 81, b.float_t, [water, 2])
+            clock := emit(mut m, 133, b.float_t, [
+                emit(mut m, 81, b.float_t, [bend, 2]),
+                emit(mut m, 81, b.float_t, [water, 3]),
+            ])
+            mut slope_x := b.zero
+            mut slope_z := b.zero
+            for k in 0..4
+                phase := emit(mut m, 129, b.float_t, [
+                    emit(mut m, 136, b.float_t, [
+                        emit(mut m, 129, b.float_t, [
+                            emit(mut m, 133, b.float_t, [px, ripples[k * 5].0]),
+                            emit(mut m, 133, b.float_t, [pz, ripples[k * 5 + 1].0]),
+                        ]),
+                        span_of,
+                    ]),
+                    emit(mut m, 133, b.float_t, [clock, ripples[k * 5 + 2].0]),
+                ])
+                crest := emit(mut m, 12, b.float_t, [glsl, 14, phase])
+                slope_x = emit(mut m, 129, b.float_t, [slope_x, emit(mut m, 133, b.float_t, [
+                    crest,
+                    ripples[k * 5 + 3].0,
+                ])])
+                slope_z = emit(mut m, 129, b.float_t, [slope_z, emit(mut m, 133, b.float_t, [
+                    crest,
+                    ripples[k * 5 + 4].0,
+                ])])
+            steep := emit(mut m, 81, b.float_t, [water, 1])
+            tilt := emit(mut m, 80, b.v3, [
+                emit(mut m, 133, b.float_t, [slope_x, steep]),
+                b.zero,
+                emit(mut m, 133, b.float_t, [slope_z, steep]),
+            ])
+            unit = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [unit, tilt])])
     color := emit(mut m, 61, b.v4, [in_color])
     dir := emit(mut m, 61, b.v3, [in_dir])
     along := emit(mut m, 148, b.float_t, [unit, dir])
@@ -909,8 +989,6 @@ fn mesh_fragment(
             rgb_given = emit(mut m, 142, b.v3, [rgb_given, k])
             rgb_given = decoded(mut m, b, d, lamps, glsl, rgb_given)
         shaded = emit(mut m, 129, b.v3, [shaded, rgb_given])
-    mut soft := 0
-    mut plus := 0
     if lit
         shaded = toned(mut m, b, d, lamps, glsl, shaded)
         # Fog leaves the sky as it is (std.gfx3d.56).
@@ -918,18 +996,6 @@ fn mesh_fragment(
         if veiled
             # A soft (std.gfx3d.68): its slot is mat.z from 1,048,576 up. One
             # that adds its light fades in fog, towards no color.
-            which := emit(mut m, 195, b.int_t, [
-                emit(mut m, 110, b.int_t, [emit(mut m, 129, b.float_t, [
-                    emit(mut m, 81, b.float_t, [mat, 2]),
-                    lamps.half,
-                ])]),
-                c20,
-            ])
-            soft = emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
-                lamps.frame,
-                lamps.nth[9],
-                which,
-            ])])
             plus = emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [soft, 3]), lamps.half])
             shaded = fogged(mut m, b, d, lamps, glsl, shaded, dim: emit(
                 mut m,
@@ -947,11 +1013,6 @@ fn mesh_fragment(
     if veiled
         # A soft's share (std.gfx3d.68, gfx3d.veil_share): its own alpha is
         # mat.w. OpImage 100, OpImageFetch 95.
-        bend := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [
-            lamps.frame,
-            lamps.nth[9],
-            b.c0,
-        ])])
         bend_b := emit(mut m, 81, b.float_t, [bend, 0])
         bend_d := emit(mut m, 81, b.float_t, [bend, 1])
         spot := emit(mut m, 61, b.v4, [coord])
@@ -991,6 +1052,45 @@ fn mesh_fragment(
             ]),
             emit(mut m, 81, b.float_t, [texel, 3]),
         ])
+        # Water hides what is deep, and all of it at a glance (std.gfx3d.69):
+        # 1 - exp(-gap / deep) * (1 - glance). The eye's w is 0 for a parallel
+        # sight, whose direction it then is.
+        abyss := emit(mut m, 81, b.float_t, [water, 0])
+        eye_w := emit(mut m, 81, b.float_t, [from, 3])
+        to_eye := emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [
+            emit(mut m, 79, b.v3, [from, from, 0, 1, 2]),
+            emit(mut m, 142, b.v3, [emit(mut m, 61, b.v3, [lamps.in_world]), eye_w]),
+        ])])
+        square := emit(mut m, 12, b.float_t, [
+            glsl,
+            43,
+            emit(mut m, 148, b.float_t, [unit, to_eye]),
+            b.zero,
+            b.one,
+        ])
+        graze := emit(mut m, 131, b.float_t, [b.one, square])
+        graze2 := emit(mut m, 133, b.float_t, [graze, graze])
+        graze5 := emit(mut m, 133, b.float_t, [
+            emit(mut m, 133, b.float_t, [graze2, graze2]),
+            graze,
+        ])
+        sunk := emit(mut m, 12, b.float_t, [glsl, 27, emit(mut m, 127, b.float_t, [emit(
+            mut m,
+            136,
+            b.float_t,
+            [emit(mut m, 12, b.float_t, [glsl, 40, apart, b.zero]), abyss],
+        )])])
+        under := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [sunk, emit(
+            mut m,
+            131,
+            b.float_t,
+            [b.one, graze5],
+        )])])
+        shown = emit(mut m, 133, b.float_t, [shown, emit(mut m, 169, b.float_t, [
+            emit(mut m, 186, d.bool_t, [abyss, b.zero]),
+            under,
+            b.one,
+        ])])
         for len, k in dims
             held := emit(mut m, 12, b.float_t, [glsl, 43, k, b.zero, b.one])
             lit_on := emit(mut m, 186, d.bool_t, [len, b.zero])
@@ -1325,7 +1425,7 @@ struct Lamps
     ## (std.gfx3d.66): 256, 1 / 256, 1 / PATCH_SPAN and a level past the last.
     glow int
     patchc List[int]
-    ## The whole number 8, how many vectors the block's veils are.
+    ## The whole number 16, how many vectors the block's veils are.
     eight_n int
     ## What the surroundings light a surface by (std.gfx3d.60), a variable of
     ## the function.
@@ -1427,7 +1527,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
     m.op(43, [b.float_t, l.seven, 0x40E00000])
     mut members := [l.frame_t, b.v4, b.v4, l.lamps_t, b.v4, b.v4, b.v4, b.v4, l.slots_t, b.v4]
     if veils != 0
-        m.op(43, [b.int_t, l.eight_n, 8])
+        m.op(43, [b.int_t, l.eight_n, 16])
         m.op(28, [veils, b.v4, l.eight_n])
         members.push(veils)
     m.op(30, members)
