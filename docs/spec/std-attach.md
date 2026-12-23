@@ -118,8 +118,10 @@ fn main()
 
 **attach.wire.1** — `attach.serve.run(mut app)` listens on `127.0.0.1` only,
 on a free port, and publishes `{"addr":"127.0.0.1:PORT","token":"..."}` in
-`ail-attach-PORT.json`, created empty, restricted to mode 0600, then filled.
-The file's directory is `$TMPDIR`; without `TMPDIR` it is `/tmp`, or on Windows
+`ail-attach-PORT.json`, created empty, restricted to mode 0600 and filled in a
+new owner-only directory (`std.fs.37`), then renamed to that name, so no other
+user of a shared directory ever holds it open, and a file or link already there
+is replaced rather than written through. The file's directory is `$TMPDIR`; without `TMPDIR` it is `/tmp`, or on Windows
 `%TEMP%`, the temporary folder inside the user's profile, whose access list
 takes the place of the mode. The token is 24 random bytes in hex. Nothing
 listens until `run` is called. `serve.open()` is the first half of `run` (the

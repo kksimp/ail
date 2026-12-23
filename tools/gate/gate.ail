@@ -3004,6 +3004,35 @@ fn Gate.git_deps(mut self, tmp str)
         )
     nu := gd_ail(dir2, "{dir2}/app", "", "pkg update nope")
     self.want("git dep update nope", nu.err, ["error[mod.pkg.9]"])
+    # mod.pkg.7: a pin or URL that `git` would read as an option is refused before `git` runs
+    # (`git rev-list --output=FILE` empties FILE).
+    victim := "{dir2}/victim.txt"
+    fs.write_text(victim, "keep") else return
+    gd_manifest(dir2, url2, "rev \"--output={victim}\"")
+    op := gd_ail(dir2, dir2, "", "check app")
+    self.want("git dep option pin", op.err, [
+        "error[mod.pkg.7]: dependency `geo`: `--output=",
+        "is not a rev",
+    ])
+    if slurp(victim) != "keep"
+        self.red("git dep option pin", "git wrote {victim}")
+    gd_manifest(dir2, "--upload-pack=touch {victim}", "tag v1")
+    ou := gd_ail(dir2, dir2, "", "check app")
+    self.want("git dep option URL", ou.err, [
+        "error[mod.pkg.7]: dependency `geo`",
+        "is not a repository URL",
+    ])
+    # mod.pkg.8: a lock line whose commit is not a commit id is no line, so the pin is resolved again.
+    gd_manifest(dir2, url2, "tag v1 caps fs")
+    fs.write_text(
+        "{dir2}/app/ail.lock",
+        "dep geo git {url2} tag v1 commit --output={victim}\n",
+    ) else return
+    ol := gd_ail(dir2, dir2, "", "run app")
+    if ol.out != "12\nfalse\n"
+        or slurp(victim) != "keep"
+        or slurp("{dir2}/app/ail.lock").contains("--output")
+        self.red("git dep option lock", "{ol.out}{ol.err}\n{slurp("{dir2}/app/ail.lock")}")
     sh_run("chmod -R u+w {dir2}; rm -rf {dir2}")
 
 ## `std.net` end to end (net.rs, ported; std.net.1-5, 13, 14): a loopback HTTP

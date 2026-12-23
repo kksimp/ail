@@ -1,6 +1,6 @@
 # 1537. Listener options: backlog, shared ports and handing a listener over
 
-- **Status:** Accepted; point 2 amended 2026-12-10 (#2523)
+- **Status:** Accepted; point 2 amended 2026-12-10 (#2523); point 4 amended 2026-12-23
 - **Date:** 2026-12-04
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** 17 Standard library
@@ -52,3 +52,20 @@ three more things, all listed in the Allium web server's v1 spec (section 5.4):
 - Allium can run several workers on one port and replace its own binary without dropping connections, on Linux and
   macOS.
 - TLS listeners keep their own constructors; a TLS form of `listen_with` follows when a program needs one.
+
+## Amendment 2026-12-23: only listeners and UDP sockets stay open in children
+
+Point 4 held for every descriptor: a child of `proc.run` or `proc.start` also got each file the program had open
+(`fs.fd_open`, a database file) and each connection, accepted or made. A child could read the file, and a connection
+the program closed stayed open for its peer until the child ended (a web server that starts a helper per request holds
+every other client's connection that way). A security review found it; the handoff this ADR is for needs none of it.
+
+- Files and connections (TCP, Unix-domain, the DNS client's socket) are close-on-exec: `O_CLOEXEC` on open,
+  `SOCK_CLOEXEC` on `accept4`, `FD_CLOEXEC` set on a new connecting socket and on an accepted one on macOS. On Windows
+  no socket handle is inheritable (nothing adopts one there, point 5).
+- Listeners and UDP sockets are unchanged: they stay open in children, detached ones included (`std.net.103`,
+  `std.net.118`, ADR 1545).
+- Spec: `std.proc.1` states what a child gets. Test: `tests/cases/sec_proc_child_fds.ail`.
+
+Rejected: closing every descriptor above 2 in the child (it would end the listener handoff), and the explicit
+"inherit these" list, which is still its own decision.

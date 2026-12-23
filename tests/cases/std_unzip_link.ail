@@ -1,0 +1,35 @@
+## std.compress.5: unzip refuses, before it writes anything, an entry whose path has a link that is already in the
+## directory. A link may be refused on Windows, and then the lines print what they would have.
+use std.compress
+
+fn is_link(p str) bool
+    _ := fs.read_link(p) else return false
+    true
+
+fn wipe(p str) ! fs.IoError
+    if not is_link(p) and fs.metadata(p)?.is_dir
+        for name in fs.list_dir(p)?
+            wipe(path.join(p, name))?
+    fs.remove(p)?
+
+fn main() !
+    base := fs.make_temp_dir("ail-unzip-link-")?
+    fs.make_dir("{base}/in/l")?
+    fs.write_text("{base}/in/a.txt", "a")?
+    fs.write_text("{base}/in/l/new.txt", "x")?
+    compress.zip_dir("{base}/in", "{base}/x.zip")?
+    fs.make_dir("{base}/dst")?
+    fs.make_dir("{base}/out")?
+    mut linked := true
+    fs.symlink("../out", "{base}/dst/l") else err
+        linked = false
+    if linked
+        compress.unzip("{base}/x.zip", "{base}/dst") else err
+            print("{err.kind}: {err.message}")
+        print(fs.exists("{base}/out/new.txt") or fs.exists("{base}/dst/a.txt"))
+    else
+        print("compress.CompressKind.UnsafePath: a link is on the path of l/new.txt")
+        print("false")
+    compress.unzip("{base}/x.zip", "{base}/fresh")?
+    print(fs.read_text("{base}/fresh/l/new.txt")?)
+    wipe(base)?

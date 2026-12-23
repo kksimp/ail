@@ -231,11 +231,24 @@ fn q(s str) str
 
 # ---- keys and JWS (RFC 7515, RFC 7638) ----
 
+# The order of the P-256 group (SEC 2 section 2.4.2).
+P256_ORDER := "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+
 fn check_key(key bytes) ! AcmeError
     if key.len() != 32
         return fail(AcmeKind.BadArgument, "a P-256 key is 32 bytes, not {key.len()}")
     if key == bytes.from_list([0.to_u8() for _ in 0..32])
         return fail(AcmeKind.BadArgument, "the P-256 key is all zeros")
+    if not below(key, P256_ORDER)
+        return fail(AcmeKind.BadArgument, "the P-256 key is not below the curve's order")
+
+## acme.4: whether the big-endian number `a` is below the hex number `limit` of the same length.
+fn below(a bytes, limit str) bool
+    n := bytes.from_hex(limit) else return false
+    for i in 0..n.len()
+        if a[i] != n[i]
+            return a[i] < n[i]
+    false
 
 ## The key's JWK with members in the order RFC 7638 hashes them.
 fn jwk(key bytes) str
@@ -1159,6 +1172,10 @@ fn sec1_secret(b bytes, outer Tlv) bytes?
     s := content(b, kids[1])
     if s.len() > 32
         return none
+    # acme.4: the curve in the [0] parameters, when written, is P-256: another curve's 32-byte scalar is not a P-256 key.
+    for k in kids[2..]
+        if k.tag == 0xA0 and content(b, k) != der_oid(OID_P256)
+            return none
     bytes.from_list([0.to_u8() for _ in 0..(32 - s.len())]) + s
 
 ## acme.4: the P-256 secret key in a PEM `EC PRIVATE KEY` (SEC 1) or

@@ -159,9 +159,28 @@ fn http_parse(url str, at str) int
     store64(u + 32, str_addr(auth))
     u
 
+## Whether `s` starts with `scheme://`: a letter, then letters, digits, `+`, `-` or `.`.
+fn http_has_scheme(s str) bool
+    p := str_addr(s)
+    n := load64(p)
+    for i in 0..n
+        c := load8(p + 16 + i)
+        lower := c.bit_or(32)
+        if lower >= 97 and lower <= 122
+            continue
+        if i > 0 and ((c >= 48 and c <= 57) or c == 43 or c == 45 or c == 46)
+            continue
+        return i > 0
+            and c == 58
+            and i + 2 < n
+            and load8(p + 17 + i) == 47
+            and load8(p + 18 + i) == 47
+    false
+
 ## A redirect's `Location` made absolute against the URL that gave it.
 fn http_resolve(base str, location str) str
-    if net_has(location, "://")
+    # std.url.6: only a scheme before anything else makes it absolute; `://` in a query doesn't.
+    if http_has_scheme(location)
         return location
     bp := str_addr(base)
     bn := load64(bp)
