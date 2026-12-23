@@ -479,7 +479,13 @@ any frame while no surface is on screen, is waited for as before. That is one
 refresh more between a `show` and its picture where the program's work and the
 GPU's would have fitted one refresh together, and twice the frame rate where
 they would not. `Viewport.set_ahead(false)`, or `AIL_3D_FRAMES=wait` in the
-environment, makes every `show` wait for its frame instead. *(ADR 1692)*
+environment, makes every `show` wait for its frame instead. With
+`AIL_3D_FRAMES=ahead2` (an experiment) the next `show` does not wait first: it
+records its frame while the GPU draws the one before, into a second set of the
+buffers the program writes, hands it over, and only then names the frame
+before; a frame is then shown two answers after its `show` began, and a program
+whose own work and whose GPU work each fit a refresh keeps the refresh rate
+where their sum does not. *(ADR 1692)*
 
 **std.gfx3d.35** — `view.resize(w, h)` makes the view `w` by `h` points from the
 next `show`. That `show` first lets go of everything made for the old size (the
@@ -555,7 +561,19 @@ the lamp's side (`lamp_shift`) and nearer the lamp by `lamp_bias`, against
 stripes of its own shadow. With lamps' shadows the sun's map has the other
 three quarters: `shadow_steps` (std.gfx3d.43) is at most 3, and one step is a
 quarter of the map. The CPU and GPU renderers agree as for the sun's shadows.
-*(ADR 1725)*
+A renderer may keep a lamp's squares from the frame before instead of drawing
+them again, which gives the same picture. `scene.held_lamps(mut keep, placed,
+drawable, lamps, meshes)` says for each casting lamp whether it may: the map
+was drawn with as many meshes, items and casting lamps, the lamp is in the same
+place of `lamps` with the same reach, and no item that casts or did cast was
+placed anew by `Scene.place` (`Places.moved_from` has where each was), or
+changed whether it casts, is see-through or has holes, within the lamp's reach,
+where it was or where it is; `keep.why` names what had a lamp drawn again.
+Where the camera is and what it sees play no part: `keep.settled(lamps,
+casting)` puts each lamp that still casts where it was among the casting ones,
+whichever is nearest now. `Scene.plan_kept` with `lamps_held` gives a held
+lamp no draws. Metal does this; `AIL_3D_LAMP_KEEP=0` draws every lamp's
+squares every frame. *(ADR 1725)*
 
 **std.gfx3d.59** — `PointLight.halo`, 0 by default, makes the air around a lamp
 glow, for each of the first `MAX_POINT_LIGHTS` lamps and a camera with an eye.
@@ -644,6 +662,30 @@ places reached, times the length asked as a share of the reach, times
 straight towards it; `light.shaft_light` is that times the sun's color,
 `diffuse` and `shafts`. `shaft_reach()` is `shadow_reach`, or `SHAFT_REACH`
 (60) without one.
+
+**std.gfx3d.63** — `renderer.prepare(scene, w, h)` makes at once what the
+first `w` by `h` frame of `scene` would make on a GPU: the frame's target,
+the passes over the frame that its effects need (std.gfx3d.45, .46, .59, .62)
+and the shaders for the set of effects it uses, so that a game makes them
+while it loads and no frame waits for them. Only the scene's settings count,
+not its items; the software renderer has nothing to make. Without it nothing
+is lost but time: a GPU that builds its shaders for each set of effects keeps
+one set with every effect from the first frame with lamps or shadows, draws
+the first frames of a new set with that, the same picture, and makes the
+set's own a shader a frame. *(ADR 1733)*
+
+**std.gfx3d.66** — `Instance.patches`, 0 by default and at most 1, also
+shades the item's `texture` in patches `PATCH_SPAN` (8) times its size, so
+that ground a picture repeats over is not the same everywhere and keeps
+detail where the picture itself has shrunk to one color. Each of the red,
+green and blue the texture gives a pixel is multiplied by
+`1 + patches * (wide / mean - 1)` and kept between 0 and 1
+(`patch_tint`), where `wide` is the same texture read at the pixel's place
+divided by `PATCH_SPAN`, with the copy and the anisotropy that place asks for
+(std.gfx3d.17, .31), and `mean` is the texture's smallest copy, taken as no
+less than 1 / 255. The renderers take `patches` in 255 steps
+(`Instance.patched`). An item with no `texture`, or with `layers`
+(std.gfx3d.34), has none. *(ADR 1738)*
 
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
@@ -1411,4 +1453,61 @@ fn main() ! render.RenderError
     img := r.render(scene, 128, 128)?
     # The air under the roof is darker than the air in the sun.
     print(img.pixel(20, 60) != img.pixel(100, 60))
+```
+
+```ail rules=std.gfx3d.63
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        [gfx3d.Instance(mesh: box, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xc06040)],
+        0x101018,
+    )
+    # While loading: the night's settings, which the game turns on later.
+    mut night := scene
+    night.light.points = [gfx3d.PointLight(at: gfx3d.v3(1.0, 2.0, 1.0), color: 0xffd0a0, reach: 6.0, halo: 0.3)]
+    night.bloom = gfx3d.Bloom()
+    r.prepare(night, 64, 64)?
+    img := r.render(scene, 64, 64)?
+    print(img.width)
+```
+
+```ail rules=std.gfx3d.66
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    mut px := List[u8]()
+    for _ in 0..16
+        for x in 0..16
+            px.push(40.to_u8())
+            px.push((if x < 8 then 80 else 160).to_u8())
+            px.push(40.to_u8())
+            px.push(255.to_u8())
+    img := image.image(16, 16, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+    skin := r.add_texture(img)
+    # The picture 8 times across the wall: every repeat looks the same.
+    mut wall := gfx3d.box(8.0, 8.0, 0.2)
+    for k in 0..wall.uvs.len()
+        wall.uvs[k] = wall.uvs[k] * 8.0
+    mesh := r.add_mesh(wall)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 8.0), origin, 53.13, 1.0),
+        [gfx3d.Instance(mesh: mesh, at: origin, color: 0xffffff, texture: skin)],
+        0x000000,
+    )
+    plain := r.render(scene, 128, 128)?
+    print(plain.pixel(28, 64) == plain.pixel(108, 64))
+    # In patches the left of the wall is darker than the right.
+    scene.items[0].patches = 1.0
+    patchy := r.render(scene, 128, 128)?
+    print(patchy.pixel(28, 64) == patchy.pixel(108, 64))
 ```

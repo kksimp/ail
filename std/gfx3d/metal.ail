@@ -7,6 +7,7 @@
 use std.env
 use std.gfx3d
 use std.image
+use std.io
 use std.mem
 use std.time
 
@@ -230,6 +231,14 @@ SHADERS := """
             return float4(sky, f.flags.w > 1.5 ? 1.0 : f.flags.w);
         }
         int maps = int(in.mat.z + 0.5);
+        // The picture in patches 8 times its size (std.gfx3d.66,
+        // gfx3d.patch_tint): mat.z from 4096 up, in 255ths.
+        float patches = float(maps >> 12) / 255.0;
+        if (patches > 0.0) \{
+            float3 wide = picture.sample(smooth, in.uv * 0.125, gradient2d(dfdx(in.uv) * 0.125, dfdy(in.uv) * 0.125)).rgb;
+            float3 mean = max(picture.sample(smooth, in.uv, level(100.0)).rgb, float3(1.0 / 255.0));
+            sampled.rgb = saturate(sampled.rgb * (1.0 + patches * (wide / mean - 1.0)));
+        }
         // Ground layers (std.gfx3d.34): `picture` is the first, `bumps` the
         // weights, and mat.w how often the layers repeat.
         float4 weights = bumps.sample(smooth_bumps, in.uv);
@@ -270,7 +279,7 @@ SHADERS := """
         }
         // Light on the far side comes through by the item's `through`
         // (std.gfx3d.55): mat.z from 16 up, in 255ths.
-        float through = float(maps >> 4) / 255.0;
+        float through = float((maps >> 4) & 255) / 255.0;
         float sun_facing = -dot(n, in.dir);
         float lambert = max(0.0, sun_facing) + max(0.0, -sun_facing) * through;
         float share = 1.0;
@@ -471,6 +480,12 @@ SHADERS := """
     vertex float4 back_v(uint vid [[vertex_id]]) \{
         float2 q = float2((vid << 1) & 2, vid & 2);
         return float4(q * 2.0 - 1.0, 0.0, 1.0);
+    }
+    // The same triangle at the farthest depth: it empties a square of the
+    // shadow map whose other squares are kept (std.gfx3d.58).
+    vertex float4 wipe_v(uint vid [[vertex_id]]) \{
+        float2 q = float2((vid << 1) & 2, vid & 2);
+        return float4(q * 2.0 - 1.0, 1.0, 1.0);
     }
     fragment float4 back_f(constant float4& color [[buffer(0)]]) \{
         return color;
@@ -883,6 +898,14 @@ pub struct Metal
     ## The same for the halos around lamps (std.gfx3d.59).
     haze int = 0
     haze_psos List[int] = []
+    ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
+    lamps_now List[gfx3d.PointLight] = []
+    ## Where the items were and what their records held, kept between frames
+    ## (`Scene.place`, `Scene.plan_kept`).
+    places gfx3d.Places
+    ## `AIL_3D_CLOCKS=1`: a line a frame on standard error with the time of
+    ## each step, as the Vulkan renderer prints.
+    clocks bool
     ## What bloom needs (std.gfx3d.46): the pipelines of what is bright, of the
     ## blur and of the adding, and the two small pictures, of the frame's size
     ## over `gfx3d.BLOOM_SHRINK`.
@@ -912,6 +935,24 @@ pub struct Metal
     ## own; and what is known of its cost so far.
     flight int = 0
     flight_first int = 0
+    ## The second set of the buffers the program writes each frame (instance
+    ## records, joints, particles): a frame takes the set the frame under way
+    ## does not read, so it can be recorded while that one is drawn.
+    ## What the lamps' squares of the shadow map were drawn from, to keep a
+    ## lamp's while nothing changes within its reach (`Scene.held_lamps`), and
+    ## how many were kept in the last frame. Then the pipeline and depth state
+    ## that empty a square beside kept ones, and `AIL_3D_LAMP_KEEP=0`.
+    lamp_keep gfx3d.LampKeep
+    lamps_kept int = 0
+    wipe_pso int = 0
+    wipe_depth int = 0
+    keeps_lamps bool = true
+    spare_instances int = 0
+    spare_instance_bytes int = 0
+    spare_bones int = 0
+    spare_bone_bytes int = 0
+    spare_flakes int = 0
+    spare_flake_bytes int = 0
     flight_cost gfx3d.Timings? = none
 
 fn address(p *u8) int
@@ -1143,9 +1184,17 @@ fn Metal.hold_sparks(mut self, records List[u8]) ! MetalError
     copy_bytes(msg0(self.flakes, "contents"), records)
 
 ## The pipeline that writes only depth, of one sample, for the shadow map.
-fn depth_pipeline(device int, library int, cut bool, bends bool = false) int ! MetalError
+fn depth_pipeline(
+    device int,
+    library int,
+    cut bool,
+    bends bool = false,
+    wipe bool = false,
+) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     mut shader := if bends then "map_bent_v" else "map_v"
+    if wipe
+        shader = "wipe_v"
     if cut
         shader = if bends then "map_cut_bent_v" else "map_cut_v"
         ff := msg1(library, "newFunctionWithName:", ns_string("map_cut_f"))
@@ -1249,6 +1298,10 @@ pub fn open() Metal ! MetalError
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
         timings: none,
         hot: hot(),
+        places: gfx3d.Places(),
+        lamp_keep: gfx3d.LampKeep(),
+        clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
+        keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
         tiles: tile_memory(device),
         enlarges: metalfx(device),
     )
@@ -1630,6 +1683,7 @@ fn Metal.load(mut self, meshes List[gfx3d.Mesh])
 ## not yet uploaded is left for the next frame.
 pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
     self.land()
+    self.lamp_keep.forget()
     if handle < 0 or handle >= self.loaded.len()
         return
     old := self.loaded[handle]
@@ -1637,6 +1691,8 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
         if buffer != 0
             msg0(buffer, "release")
     self.loaded[handle] = buffers_of(self.device, mesh)
+    # Its box may differ: every item is placed again.
+    self.places.from.clear()
 
 ## A texture holding `tex` and all its sizes.
 fn upload(device int, tex gfx3d.Texture) int
@@ -1800,6 +1856,7 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
 ## yet uploaded is left for the next frame.
 pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
     self.land()
+    self.lamp_keep.forget()
     at := handle + 1
     if at <= 0 or at >= self.textures.len()
         return
@@ -2070,7 +2127,17 @@ fn Metal.encode_map(
     squares List[gfx3d.ShadowStep],
     slots List[float],
     plan gfx3d.Plan,
+    held List[bool] = [],
 ) ! MetalError
+    lamps_held := held.contains(true)
+    if lamps_held and self.wipe_pso == 0
+        self.wipe_pso = depth_pipeline(self.device, self.library, false, wipe: true)?
+        wipe_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
+        # MTLCompareFunctionAlways is 7.
+        msg1(wipe_desc, "setDepthCompareFunction:", 7)
+        msg1(wipe_desc, "setDepthWriteEnabled:", 1)
+        self.wipe_depth = msg1(self.device, "newDepthStencilStateWithDescriptor:", wipe_desc)
+        msg0(wipe_desc, "release")
     if self.map == 0
         self.map_pso = depth_pipeline(self.device, self.library, false)?
         self.map_cut_pso = depth_pipeline(self.device, self.library, true)?
@@ -2091,8 +2158,10 @@ fn Metal.encode_map(
     pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
     zs := msg0(pass_desc, "depthAttachment")
     msg1(zs, "setTexture:", self.map)
-    # Clear (2) to the default 1, and keep the result (store is 1).
-    msg1(zs, "setLoadAction:", 2)
+    # Clear (2) to the default 1, and keep the result (store is 1). With a
+    # lamp's squares held the map is loaded (1), and every other square is
+    # emptied before it is drawn.
+    msg1(zs, "setLoadAction:", if lamps_held then 1 else 2)
     msg1(zs, "setStoreAction:", 1)
     enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     msg1(enc, "setRenderPipelineState:", self.map_pso)
@@ -2106,7 +2175,9 @@ fn Metal.encode_map(
         # reference.
         inner := mem.alloc(4, 4)
         port := mem.alloc(48, 0.to_u8())
-        for part in gfx3d.map_parts(scene, squares, plan, flip: true)
+        for part in gfx3d.map_parts(scene, squares, plan, flip: true, lamps: self.lamps_now)
+            if part.lamp >= 0 and part.lamp < held.len() and held[part.lamp]
+                continue
             # Each square of the map in turn (std.gfx3d.43, .58); the outermost
             # four texels of the sun's stay empty (std.gfx3d.27).
             mut edges := List[u8]()
@@ -2117,6 +2188,18 @@ fn Metal.encode_map(
             for i in 0..48
                 port.offset(i).write(edges[i])
             msg1(enc, "setViewport:", address(port))
+            if lamps_held
+                inner.offset(0).write(part.x)
+                inner.offset(1).write(part.y)
+                inner.offset(2).write(part.side)
+                inner.offset(3).write(part.side)
+                msg1(enc, "setScissorRect:", address(mem.cast(inner, 0.to_u8())))
+                msg1(enc, "setRenderPipelineState:", self.wipe_pso)
+                msg1(enc, "setDepthStencilState:", self.wipe_depth)
+                # MTLPrimitiveTypeTriangle is 3.
+                msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+                msg1(enc, "setDepthStencilState:", self.depth)
+                current = 0
             inner.offset(0).write(part.x + part.inset)
             inner.offset(1).write(part.y + part.inset)
             inner.offset(2).write(part.side - 2 * part.inset)
@@ -2270,7 +2353,7 @@ fn haze_values(block List[float], swap bool) List[float]
 ## `Scene.halo_pass`.
 fn Metal.encode_haze(self, command int, block List[float], frame int, swap bool, scene gfx3d.Scene)
     values := haze_values(block, swap)
-    lamps := lamp_values(scene.light.points)
+    lamps := lamp_values(self.lamps_now)
     unsafe
         held := mem.alloc(values.len() * 4, 0.to_u8())
         put_floats(held, values)
@@ -2377,7 +2460,7 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
     msg1(enc, "setFrontFacingWinding:", 1)
     if scene.light.shadows
         msg2(enc, "setFragmentTexture:atIndex:", self.map, 0)
-    values := lamp_values(scene.light.points)
+    values := lamp_values(self.lamps_now)
     unsafe
         lamp_block := mem.alloc(values.len() * 4, 0.to_u8())
         put_floats(lamp_block, values)
@@ -2555,8 +2638,13 @@ fn Metal.run(
     ahead bool = false,
 ) ! MetalError
     swap := target == 0
-    # At most one frame is under way: this one writes what that one reads.
-    self.settle()?
+    # At most one frame is under way. A frame that is itself handed over
+    # (`ahead`) is recorded while that one is drawn, into the other set of
+    # buffers, and waits for it only once it is handed over itself; any other
+    # frame waits first.
+    if not ahead or target == 0
+        self.settle()?
+    self.turn_buffers()
     start := time.mono_ns()
     self.resize(w, h)?
     self.load(meshes)
@@ -2605,6 +2693,7 @@ fn Metal.run(
         # MTLStoreActionMultisampleResolve is 2; the background triangle covers every sample.
         msg1(first, "setStoreAction:", 2)
     command := msg0(self.queue, "commandBuffer")
+    c0 := time.mono_ns()
     drawable := [
         n
         for n in scene.draw_order() if scene.items[n].mesh >= 0
@@ -2615,38 +2704,70 @@ fn Metal.run(
     # culling and its records.
     boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
     bent := [mesh.joints > 0 for mesh in self.loaded]
-    placed := scene.placed(boxes, bent)
+    # Kept from frame to frame: only what moved is placed again, and the
+    # records of what stood still are copied (`Scene.plan_kept`).
+    scene.place(mut self.places, boxes, bent)
+    shadows := scene.light.shadows
+    if shadows
+        scene.reach(mut self.places, meshes)
+    spans := if shadows then self.places.reach else none
+    c1 := time.mono_ns()
     mut seen := List[int]()
     sight := scene.camera.sight()
     for n in drawable
-        if placed.seen(n, sight)
+        if self.places.seen(n, sight)
             seen.push(n)
-    casters := scene.casters(drawable, boxes, bent, placed: placed)
-    plan := scene.plan(
+    casters := scene.casters(drawable, boxes, bent, placed: self.places, spans: spans)
+    self.lamps_now = scene.lamps_in_order()
+    if shadows and self.keeps_lamps
+        # A lamp that still casts keeps its squares of the map.
+        self.lamps_now = self.lamp_keep.settled(self.lamps_now, scene.lamp_shadows())
+    # A lamp's squares of the shadow map are kept while nothing changes
+    # within its reach (std.gfx3d.58).
+    mut lamps_held := List[bool]()
+    if shadows and self.keeps_lamps
+        lamps_held = scene.held_lamps(
+            mut self.lamp_keep,
+            self.places,
+            drawable,
+            self.lamps_now,
+            self.loaded.len(),
+            drew: self.map != 0,
+        )
+    else
+        # What moves now is not followed.
+        self.lamp_keep.forget()
+    self.lamps_kept = lamps_held.count(|h| h)
+    plan := scene.plan_kept(
+        mut self.places,
         drawable,
         seen,
-        joints: [mesh.joints for mesh in self.loaded],
-        casters: casters,
-        placed: placed,
+        [mesh.joints for mesh in self.loaded],
+        casters,
+        ordered: self.lamps_now,
+        lamps_held: lamps_held,
     )
+    c2 := time.mono_ns()
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
-    shadows := scene.light.shadows
+    c3 := time.mono_ns()
     lm := if shadows then scene.light_matrix(
         meshes,
         boxes: boxes,
-        placed: placed,
+        placed: self.places,
+        spans: spans,
     ) else gfx3d.identity()
-    squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: placed)
+    squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: self.places, spans: spans)
     slots := gfx3d.shadow_slots(squares, flip: true)
     # The shadow map has its own command buffer, so that its GPU time is known.
     mut first_command := command
     if shadows
         first_command = msg0(self.queue, "commandBuffer")
-        self.encode_map(first_command, scene, squares, slots, plan)?
+        self.encode_map(first_command, scene, squares, slots, plan, held: lamps_held)?
         msg0(first_command, "commit")
+    c4 := time.mono_ns()
     mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     mut draws := 0
     mut indices := 0
@@ -2791,10 +2912,20 @@ fn Metal.run(
             msg2(blit, "copyFromTexture:toTexture:", self.large, target)
             msg0(blit, "endEncoding")
     prepared := time.mono_ns()
+    if self.clocks
+        ms := |a int, b int| "{(b - a).to_float() / 1000000.0:.2}"
+        io.eprint("std.gfx3d clocks, ms: sizing and passes {ms(start, c0)}, places and light {ms(c0, c1)}, plan {ms(c1, c2)}, handing over records {ms(c2, c3)}, shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, lamps kept {self.lamps_kept} of {lamps_held.len()} {self.lamp_keep.why}")
     msg0(command, "commit")
     # Kept past the frame's autorelease pool, until `settle`.
-    self.flight = msg0(command, "retain")
-    self.flight_first = if shadows then msg0(first_command, "retain") else 0
+    kept := msg0(command, "retain")
+    kept_first := if shadows then msg0(first_command, "retain") else 0
+    # The frame before, if it is still under way: the GPU goes on to this one
+    # as soon as it has finished that one.
+    mut before := ""
+    self.settle() else err
+        before = err.why
+    self.flight = kept
+    self.flight_first = kept_first
     self.flight_cost = gfx3d.Timings(
         gpu_ms: 0.0,
         shadows_ms: 0.0,
@@ -2805,6 +2936,8 @@ fn Metal.run(
         draws: draws,
         triangles: indices / 3,
     )
+    if before != ""
+        return MetalError(why: before)
     if ahead and target != 0
         # The frame is under way (std.gfx3d.64): whoever shows the surface
         # waits for `under_way()` first.
@@ -2835,6 +2968,27 @@ fn Metal.run(
             timed.copy_ms = (time.mono_ns() - copying).to_float() / 1000000.0
             self.timings = timed
 
+## Takes the other set of the buffers the program writes each frame.
+fn Metal.turn_buffers(mut self)
+    instances := self.instances
+    self.instances = self.spare_instances
+    self.spare_instances = instances
+    instance_bytes := self.instance_bytes
+    self.instance_bytes = self.spare_instance_bytes
+    self.spare_instance_bytes = instance_bytes
+    bones := self.bones
+    self.bones = self.spare_bones
+    self.spare_bones = bones
+    bone_bytes := self.bone_bytes
+    self.bone_bytes = self.spare_bone_bytes
+    self.spare_bone_bytes = bone_bytes
+    flakes := self.flakes
+    self.flakes = self.spare_flakes
+    self.spare_flakes = flakes
+    flake_bytes := self.flake_bytes
+    self.flake_bytes = self.spare_flake_bytes
+    self.spare_flake_bytes = flake_bytes
+
 ## Waits for the frame under way, if there is one, and takes its times
 ## (std.gfx3d.29). An error when the GPU did not complete it.
 fn Metal.settle(mut self) ! MetalError
@@ -2849,12 +3003,18 @@ fn Metal.settle(mut self) ! MetalError
     if status == 4
         if found := self.flight_cost
             mut cost := found
-            ended := gpu_seconds(command, "GPUEndTime")
-            began := gpu_seconds(if first != 0 then first else command, "GPUStartTime")
+            # The shadow map's command buffer is handed over before the main
+            # pass is recorded, so the two are timed apart: the time between
+            # them is the program's, not the GPU's.
+            shadow_ms := if first
+                != 0 then (gpu_seconds(first, "GPUEndTime") - gpu_seconds(first, "GPUStartTime")) * 1000.0 else 0.0
+            main_ms := (gpu_seconds(command, "GPUEndTime") - gpu_seconds(command, "GPUStartTime"))
+                * 1000.0
             # The passes inside one encoder have no times of their own.
-            cost.gpu_ms = (ended - began) * 1000.0
-            if first != 0
-                cost.shadows_ms = (gpu_seconds(first, "GPUEndTime") - began) * 1000.0
+            cost.gpu_ms = shadow_ms + main_ms
+            cost.shadows_ms = shadow_ms
+            if self.clocks
+                io.eprint("std.gfx3d clocks, ms: gpu {shadow_ms + main_ms:.2} of it the shadow map {shadow_ms:.2}")
             self.timings = cost
     msg0(command, "release")
     if first != 0

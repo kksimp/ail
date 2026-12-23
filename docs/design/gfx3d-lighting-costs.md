@@ -35,7 +35,7 @@ lamps went from 3.86 to 5.82 ms of GPU time on the RTX 3070 while using none of 
 lamps' shaders without the code of the ones a scene does not use (halos have since left that shader for a pass of
 their own, ADR 1729) (`Scene.lit_extras`, `spirv.lit_fragment_words`'s
 `extras`), a set of pipelines for each combination, made when a frame first asks for it; a frame with none runs the
-shader as it was before them. The first frame with a new combination pays for building its pipelines. Metal's one
+shader as it was before them. `Renderer.prepare` builds a combination ahead (std.gfx3d.63); unprepared, its first frames draw with the full shader while its own is made one pipeline a frame. Metal's one
 shader skips each effect behind a branch.
 
 Not measured here: Metal, integrated GPUs, and a large scene (see `tools/job3d/world.ail`).
