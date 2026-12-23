@@ -39,7 +39,7 @@ the results, so `pipeline` of the same two only loads them; a kernel that does
 not translate is left to `pipeline`, which says why. `dense.open`, `conv.open`
 and `conv.open2` do it for their own kernels, and `dense.kernels(dev, kind)` and
 `conv.kernels2(dev, kind)` give them to translate several modules' together.
-*(ADR 1319)*
+*(ADR 1319, ADR 1706)*
 
 **std.gpu.5** — `Device.run(p, bufs, consts, n) ! GpuError` runs `p` over `n`
 threads and waits for it to finish. `bufs` are bound to buffer indices
