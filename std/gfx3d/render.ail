@@ -142,7 +142,8 @@ pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
 ## mirror the scene itself (std.gfx3d.57). Nothing nearer `at` than `near` is
 ## drawn, which leaves out a thing standing there. The scene's camera,
 ## ambient occlusion and bloom play no part. Six frames are drawn and read
-## back: for now and then, not for every frame.
+## back: for now and then, not for every frame. `capture_side` draws one of
+## them, for a game that spreads the six over as many frames.
 pub fn Renderer.capture(
     mut self,
     scene gfx3d.Scene,
@@ -151,25 +152,41 @@ pub fn Renderer.capture(
     near float = 0.1,
 ) List[image.Image] ! RenderError
     requires size > 0 and near > 0.0 and near < 1000.0
+    mut faces := List[image.Image]()
+    for side in 0..6
+        faces.push(self.capture_side(scene, at, side, size: size, near: near)?)
+    faces
+
+## Side `side` of what `capture` draws, 0 to 5 in the order `add_environment`
+## takes: one frame drawn and read back, so that a game can draw one side a
+## frame and hand the six to `update_environment` after the last
+## (std.gfx3d.57). A GPU keeps what it made for the frames of the game's own
+## size meanwhile.
+pub fn Renderer.capture_side(
+    mut self,
+    scene gfx3d.Scene,
+    at gfx3d.Vec3,
+    side int,
+    size int = 128,
+    near float = 0.1,
+) image.Image ! RenderError
+    requires side >= 0 and side < 6
+    requires size > 0 and near > 0.0 and near < 1000.0
     mut seen := scene
     seen.occlusion = none
     seen.bloom = none
-    mut faces := List[image.Image]()
-    for side in 0..6
-        seen.camera = gfx3d.cube_camera(at, side, near: near)
-        drawn := self.render(seen, size, size)?
-        # A side of the surroundings is the view turned left to right.
-        mut px := List[u8]()
-        px.reserve(size * size * 4)
-        for y in 0..size
-            for x in 0..size
-                from := (y * size + size - 1 - x) * 4
-                for k in 0..4
-                    px.push(drawn.pixels[from + k])
-        face := image.image(size, size, bytes.from_list(px)) else err
-            return RenderError(why: err.why)
-        faces.push(face)
-    faces
+    seen.camera = gfx3d.cube_camera(at, side, near: near)
+    drawn := self.render(seen, size, size)?
+    # A side of the surroundings is the view turned left to right.
+    mut px := List[u8]()
+    px.reserve(size * size * 4)
+    for y in 0..size
+        for x in 0..size
+            from := (y * size + size - 1 - x) * 4
+            for k in 0..4
+                px.push(drawn.pixels[from + k])
+    image.image(size, size, bytes.from_list(px)) else err
+        return RenderError(why: err.why)
 
 ## Replaces the surroundings `handle` by six new pictures, on the GPU too
 ## (std.gfx3d.57).

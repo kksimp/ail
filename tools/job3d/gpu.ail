@@ -809,6 +809,22 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
                 if not near(a[side].pixel(x, y), b[side].pixel(x, y))
                     off += 1
         print("capture, side {side}: {off} of 4096 pixels differ {off < 250}, middle gpu {a[side].pixel(32, 32).to_hex()} cpu {b[side].pixel(32, 32).to_hex()}")
+    # A side a frame between a game's own frames: the same pictures, and the
+    # frames of the game's size, with their passes, come out as before.
+    mut full := scene
+    full.occlusion = gfx3d.Occlusion(radius: 0.6)
+    full.bloom = gfx3d.Bloom()
+    before := gpu.render(full, 256, 256)?
+    mut sides := true
+    mut frames := true
+    for side in 0..6
+        one := gpu.capture_side(scene, origin, side, size: 64)?
+        if one.pixels != a[side].pixels
+            sides = false
+        if gpu.render(full, 256, 256)?.pixels != before.pixels
+            frames = false
+    print("capture, a side a frame: the same sides {sides}")
+    print("capture, a side a frame: the frames between unchanged {frames}")
     mut faces := List[image.Image]()
     for color in [0x404060ff, 0x406040ff, 0x8090c0ff, 0x302010ff, 0x604040ff, 0x505050ff]
         face := image.solid(16, 16, color) else err

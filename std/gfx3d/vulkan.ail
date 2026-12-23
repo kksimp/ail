@@ -429,6 +429,12 @@ pub struct Vulkan
     ## What shadows need, made for the first frame that has them.
     shade Shade?
     target Target?
+    ## The target of the size drawn before this one, with its ambient
+    ## occlusion and bloom: a frame of another size now and then, such as a
+    ## side of `capture`, does not make the game's own be built again.
+    other Target? = none
+    other_creases Creases? = none
+    other_glow Glow? = none
     loaded List[Loaded]
     ## What a fragment shader reads a texture through (std.gfx3d.17): one for
     ## each anisotropy 1, 2, 4, 8 and 16 (std.gfx3d.31).
@@ -1521,8 +1527,40 @@ fn Vulkan.drop_target(mut self)
         vkFreeMemory(self.device, t.readback.memory, 0)
     self.target = none
 
-## The target of a `w` by `h` frame, made anew when the size changes.
+## Lets go of the targets of both sizes kept.
+fn Vulkan.drop_targets(mut self)
+    self.drop_target()
+    creases := self.creases
+    glow := self.glow
+    self.target = self.other
+    self.creases = self.other_creases
+    self.glow = self.other_glow
+    self.other = none
+    self.other_creases = none
+    self.other_glow = none
+    self.drop_target()
+    # Their pipelines stay for the next window.
+    if creases != none
+        self.creases = creases
+    if glow != none
+        self.glow = glow
+
+## The target of a `w` by `h` frame, made anew when the size is neither this
+## one's nor the one before it.
 fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
+    if t := self.target
+        if t.w == w and t.h == h
+            return t
+    # The size before this one is kept: two sizes taking turns build nothing.
+    was := self.target
+    was_creases := self.creases
+    was_glow := self.glow
+    self.target = self.other
+    self.creases = self.other_creases
+    self.glow = self.other_glow
+    self.other = was
+    self.other_creases = was_creases
+    self.other_glow = was_glow
     if t := self.target
         if t.w == w and t.h == h
             return t
@@ -3955,7 +3993,7 @@ pub fn Vulkan.detach(mut self)
         vkDestroyBuffer(self.device, win.overlay.buffer, 0)
         vkFreeMemory(self.device, win.overlay.memory, 0)
     self.window = none
-    self.drop_target()
+    self.drop_targets()
 
 ## Draws `scene` and shows it in the attached window at its next refresh. The
 ## pixels stay on the GPU. A frame the window cannot take just now (minimised,
