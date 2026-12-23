@@ -885,7 +885,7 @@ A written `par for`, or `par for` comprehension, may walk any list: a list of li
 `List[T]()`, `Set[T]()` or `Map[K, V]()` in the body belongs to the iteration, as `[]` does. Its body may call
 methods that only read a captured collection (`rows[i].sum()`, `res.is_empty()`, `m.get(k)`, `xs.slice(a, b)`).
 A loop the judge keeps in order may still run its head on the pool (`conc.par.20`).
-*(ADR 0272, ADR 0275, ADR 0911, ADR 0946, ADR 1143, ADR 1668, ADR 1696)*
+*(ADR 0272, ADR 0275, ADR 0911, ADR 0946, ADR 1143, ADR 1668, ADR 1699)*
 
 **conc.par.14** — A loop the compiler chose (not a written `par for`) runs
 in order unless its iterations together cost at least 65536 operations, where
@@ -916,7 +916,7 @@ fewer than 16 operations, and when it costs fewer than 256 and an element of a b
 not a number (`int`, `float`, `bool`, `char`, a byte or a sized number): the chunks' lists are
 copied once more when they are joined, and making structs, lists and texts is bound by memory,
 which the pool does not speed up.
-*(ADR 0911, ADR 0987, ADR 1155, ADR 1157, ADR 1696)*
+*(ADR 0911, ADR 0987, ADR 1155, ADR 1157, ADR 1699)*
 
 ```ail rules=conc.par.14
 fn main()
@@ -939,7 +939,7 @@ captured list, an assignment to a field of `self`, and so on), prints
 `FILE:LINE:COL: warning[conc.par.13]: `par for V` runs in order: REASON` on standard error
 when the program is built, and `ail check` warns the same way. A `par for` comprehension does the same; one with an `if`
 or that takes each element apart always runs in order. The result is the sequential one. A loop the compiler chose
-says nothing. *(ADR 0911, ADR 1143, ADR 1668, ADR 1696)*
+says nothing. *(ADR 0911, ADR 1143, ADR 1668, ADR 1699)*
 
 **conc.par.9** — The pool has at most one thread per hardware thread, up to 64,
 unless the environment variable `AIL_THREADS` sets the number. A region

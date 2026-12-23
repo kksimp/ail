@@ -1,4 +1,4 @@
-# 1696. A written `par for` may call read-only methods on a captured collection
+# 1699. A written `par for` may call read-only methods on a captured collection
 
 - **Status:** Accepted
 - **Date:** 2026-12-22
