@@ -75,6 +75,11 @@ fn http_parse(url str, at str) int
     if i + 2 >= n
         return net_fail(url, "bad_url", "a URL starts with `http://` or `https://`", at)
     scheme := http_lower(p + 16, i)
+    # std.net.29: a control character would end the request line or a header.
+    for k0 in 0..n
+        c0 := load8(p + 16 + k0)
+        if c0 < 32 or c0 == 127
+            return net_fail(url, "bad_url", "the URL has a control character", at)
     if scheme != "http" and scheme != "https"
         return net_fail(
             url,
@@ -93,7 +98,12 @@ fn http_parse(url str, at str) int
     sb_reset()
     if e >= n or load8(p + 16 + e) != 47
         sb_byte(47)
-    sb_bytes(p + 16 + e, fend - e)
+    for t0 in e..fend
+        # A space, as in a redirect's `Location`, would split the request line.
+        if load8(p + 16 + t0) == 32
+            sb_text("%20")
+        else
+            sb_byte(load8(p + 16 + t0))
     target := sb_str()
     # The authority: after the last `@`.
     mut a := start
@@ -103,6 +113,8 @@ fn http_parse(url str, at str) int
             a = k + 1
         k += 1
     auth := str_sub(p, a, e)
+    if net_has(auth, " ")
+        return net_fail(url, "bad_url", "the URL has a space in its host", at)
     ap := str_addr(auth)
     an := load64(ap)
     mut host := auth
@@ -1280,6 +1292,8 @@ fn http_request(method str, url str, body str, ctype str, spec int, redirects in
         stubbed := stub_http(method, url)
         if stubbed != 0
             return stubbed
+    if net_has(ctype, "\r") or net_has(ctype, "\n") or net_has(ctype, "\0")
+        return net_fail(url, "bad_request", "the content type has a line break", at)
     follows := method == "GET" or method == "HEAD"
     next := alloc_raw(8, KIND_BYTES)
     mut cur := url
