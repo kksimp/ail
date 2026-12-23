@@ -2402,8 +2402,9 @@ connections and never share a live one. *(ADR 0637)*
 **std.net.20** — `use std.net.jar` gives a cookie jar, `jar.new() Jar`
 (RFC 6265 basics). `j.set_cookie(url, line) bool` stores one `Set-Cookie`
 line received from `url`: the `Domain` must be the host or a parent of it
-(else the line is dropped and the result is `false`; there is no public
-suffix list), no `Domain` makes the cookie host-only, `Path` defaults to the
+and not a public suffix (`std.net.94`) other than the host itself, which
+makes the cookie host-only (else the line is dropped and the result is
+`false`), no `Domain` makes the cookie host-only, `Path` defaults to the
 request path's directory, `Max-Age` wins over `Expires`, a cookie whose time
 has passed (or `Max-Age` 0 or less) removes any cookie of the same name,
 domain and path, and a cookie of the same name, domain and path replaces the
