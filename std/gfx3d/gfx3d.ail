@@ -989,7 +989,7 @@ pub fn Scene.plan(
     seen List[int],
     joints List[int] = [],
     casters List[int]? = none,
-    placed List[Placed]? = none,
+    placed Places? = none,
 ) Plan
     mut records := List[u8]()
     mut bones := List[u8]()
@@ -1017,7 +1017,7 @@ fn Scene.run_of(
     mut records List[u8],
     mut bones List[u8],
     mut starts Map[int, int],
-    placed List[Placed]?,
+    placed Places?,
 ) Run
     first := records.len() / INSTANCE_BYTES
     for n in batch.items
@@ -1035,7 +1035,16 @@ fn Scene.run_of(
                     for v in (if j < item.pose.len() then item.pose[j].m else still.m)
                         bones.push_f32_le(v)
         if known := placed
-            self.put_record(n, known[n].x, known[n].y, known[n].z, mut records, start)
+            # Read in place: a list bound to a name here is copied.
+            k := n * PLACE_FLOATS
+            self.put_record(
+                n,
+                v3(known.at[k], known.at[k + 1], known.at[k + 2]),
+                v3(known.at[k + 3], known.at[k + 4], known.at[k + 5]),
+                v3(known.at[k + 6], known.at[k + 7], known.at[k + 8]),
+                mut records,
+                start,
+            )
         else
             self.put_instance(n, mut records, bones: start)
     Run(item: batch.item, first: first, count: batch.items.len(), bends: batch.bends)
@@ -1458,29 +1467,71 @@ fn Instance.span_of(self, x Vec3, y Vec3, z Vec3, low Vec3, high Vec3) Span
         hz: z.times((high.z - low.z) * 0.5 * sc.z),
     )
 
-## Where an item puts its mesh: the directions of the mesh's three axes and the
-## box around it in the world. Worked out once a frame by `Scene.placed`, for
-## everything that asks where the items are.
-pub struct Placed
-    pub x Vec3
-    pub y Vec3
-    pub z Vec3
-    pub box Span
+## Where a scene's items put their meshes, worked out once a frame by
+## `Scene.placed` for everything that asks where the items are. `at` holds
+## `PLACE_FLOATS` numbers an item, in the items' order: the directions of the
+## mesh's three axes, then the middle of the box around it in the world and
+## half of each of the box's three edges. One list of numbers, not a list of
+## structs: the collector walks every struct of a list at each of its runs,
+## about 100 ns each, and walks no numbers.
+pub struct Places
+    pub at List[float] = []
 
-## Where every item puts its mesh, one for each of `scene.items` in their
-## order. `boxes` holds `Mesh.bounds` of the meshes and `bent` whether each has
-## joints. The box of an item whose mesh is not in `boxes` is a point at the item.
-pub fn Scene.placed(self, boxes List[(Vec3, Vec3)], bent List[bool]) List[Placed]
-    mut out := List[Placed]()
+## The numbers `Places.at` holds for one item.
+pub PLACE_FLOATS := 21
+
+## How many items it places.
+pub fn Places.len(self) int
+    self.at.len() / PLACE_FLOATS
+
+## The box around item `n`.
+pub fn Places.box(self, n int) Span
+    k := n * PLACE_FLOATS + 9
+    Span(
+        mid: v3(self.at[k], self.at[k + 1], self.at[k + 2]),
+        hx: v3(self.at[k + 3], self.at[k + 4], self.at[k + 5]),
+        hy: v3(self.at[k + 6], self.at[k + 7], self.at[k + 8]),
+        hz: v3(self.at[k + 9], self.at[k + 10], self.at[k + 11]),
+    )
+
+## The least and the most of `d.dot(p)` over the points `p` of item `n`'s box,
+## as `Span.along` gives.
+pub fn Places.along(self, n int, d Vec3)(float, float)
+    k := n * PLACE_FLOATS + 9
+    at := d.x * self.at[k] + d.y * self.at[k + 1] + d.z * self.at[k + 2]
+    r := (d.x * self.at[k + 3] + d.y * self.at[k + 4] + d.z * self.at[k + 5]).abs()
+        + (d.x * self.at[k + 6] + d.y * self.at[k + 7] + d.z * self.at[k + 8]).abs()
+        + (d.x * self.at[k + 9] + d.y * self.at[k + 10] + d.z * self.at[k + 11]).abs()
+    (at - r, at + r)
+
+## Whether any of item `n`'s box may be in the picture, as `Sight.sees` says.
+pub fn Places.seen(self, n int, sight Sight) bool
+    k := n * PLACE_FLOATS + 9
+    for side in 0..6
+        x := sight.sides[side * 4]
+        y := sight.sides[side * 4 + 1]
+        z := sight.sides[side * 4 + 2]
+        at := x * self.at[k] + y * self.at[k + 1] + z * self.at[k + 2] + sight.sides[side * 4 + 3]
+        r := (x * self.at[k + 3] + y * self.at[k + 4] + z * self.at[k + 5]).abs()
+            + (x * self.at[k + 6] + y * self.at[k + 7] + z * self.at[k + 8]).abs()
+            + (x * self.at[k + 9] + y * self.at[k + 10] + z * self.at[k + 11]).abs()
+        if at + r < 0.0
+            return false
+    true
+
+## Where every item puts its mesh. `boxes` holds `Mesh.bounds` of the meshes
+## and `bent` whether each has joints. The box of an item whose mesh is not in
+## `boxes` is a point at the item.
+pub fn Scene.placed(self, boxes List[(Vec3, Vec3)], bent List[bool]) Places
+    mut out := Places()
     self.place(mut out, boxes, bent)
     out
 
 ## The same into `out`, whose storage a renderer keeps from frame to frame:
 ## a new list for a large scene is megabytes for the collector every frame.
-pub fn Scene.place(self, mut out List[Placed], boxes List[(Vec3, Vec3)], bent List[bool])
-    out.clear()
-    out.reserve(self.items.len())
-    nowhere := v3(0.0, 0.0, 0.0)
+pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[bool])
+    out.at.clear()
+    out.at.reserve(self.items.len() * PLACE_FLOATS)
     for item in self.items
         # Written out, as `Instance.axes` and `Instance.span` have it: a struct
         # that a call returns takes memory from the collector, and this runs
@@ -1494,13 +1545,21 @@ pub fn Scene.place(self, mut out List[Placed], boxes List[(Vec3, Vec3)], bent Li
         x := v3(ct * cr + st * sp * sr, cp * sr, ct * sp * sr - st * cr)
         y := v3(st * sp * cr - ct * sr, cp * cr, st * sr + ct * sp * cr)
         z := v3(st * cp, 0.0 - sp, ct * cp)
+        out.at.push(x.x)
+        out.at.push(x.y)
+        out.at.push(x.z)
+        out.at.push(y.x)
+        out.at.push(y.y)
+        out.at.push(y.z)
+        out.at.push(z.x)
+        out.at.push(z.y)
+        out.at.push(z.z)
         if item.mesh < 0 or item.mesh >= boxes.len()
-            out.push(Placed(x: x, y: y, z: z, box: Span(
-                mid: item.at,
-                hx: nowhere,
-                hy: nowhere,
-                hz: nowhere,
-            )))
+            out.at.push(item.at.x)
+            out.at.push(item.at.y)
+            out.at.push(item.at.z)
+            for _ in 0..9
+                out.at.push(0.0)
             continue
         mut low, mut high := boxes[item.mesh]
         bends := item.mesh < bent.len() and bent[item.mesh]
@@ -1513,16 +1572,21 @@ pub fn Scene.place(self, mut out List[Placed], boxes List[(Vec3, Vec3)], bent Li
         cx := (low.x + high.x) * 0.5 * sc.x
         cy := (low.y + high.y) * 0.5 * sc.y
         cz := (low.z + high.z) * 0.5 * sc.z
-        out.push(Placed(x: x, y: y, z: z, box: Span(
-            mid: v3(
-                item.at.x + x.x * cx + y.x * cy + z.x * cz,
-                item.at.y + x.y * cx + y.y * cy + z.y * cz,
-                item.at.z + x.z * cx + y.z * cy + z.z * cz,
-            ),
-            hx: x.times((high.x - low.x) * 0.5 * sc.x),
-            hy: y.times((high.y - low.y) * 0.5 * sc.y),
-            hz: z.times((high.z - low.z) * 0.5 * sc.z),
-        )))
+        out.at.push(item.at.x + x.x * cx + y.x * cy + z.x * cz)
+        out.at.push(item.at.y + x.y * cx + y.y * cy + z.y * cz)
+        out.at.push(item.at.z + x.z * cx + y.z * cy + z.z * cz)
+        wx := (high.x - low.x) * 0.5 * sc.x
+        wy := (high.y - low.y) * 0.5 * sc.y
+        wz := (high.z - low.z) * 0.5 * sc.z
+        out.at.push(x.x * wx)
+        out.at.push(x.y * wx)
+        out.at.push(x.z * wx)
+        out.at.push(y.x * wy)
+        out.at.push(y.y * wy)
+        out.at.push(y.z * wy)
+        out.at.push(z.x * wz)
+        out.at.push(z.y * wz)
+        out.at.push(z.z * wz)
 
 ## The least and the most of `d.dot(p)` over the points `p` of the box.
 pub fn Span.along(self, d Vec3)(float, float)
@@ -1604,7 +1668,7 @@ pub fn Scene.casters(
     order List[int],
     boxes List[(Vec3, Vec3)],
     bent List[bool],
-    placed List[Placed]? = none,
+    placed Places? = none,
 ) List[int]
     mut out := List[int]()
     if not self.light.shadows
@@ -1622,10 +1686,9 @@ pub fn Scene.casters(
         if mid := middle
             if item.mesh < 0 or item.mesh >= boxes.len()
                 continue
-            # Read where it lies: a box taken out of the list is a copy.
             if known := placed
-                fx, tx := known[n].box.along(side)
-                fy, ty := known[n].box.along(up)
+                fx, tx := known.along(n, side)
+                fy, ty := known.along(n, up)
                 if fx > mid.x + reach
                     or tx < mid.x - reach
                     or fy > mid.y + reach
@@ -1656,7 +1719,7 @@ fn Scene.cast_spans(
     meshes List[Mesh],
     boxes List[(Vec3, Vec3)],
     space Mat4,
-    placed List[Placed]? = none,
+    placed Places? = none,
 ) List[float]
     # Six numbers a box, its least x, y and z and then its most: a list of
     # pairs of points takes memory from the collector for each.
@@ -1676,10 +1739,9 @@ fn Scene.cast_spans(
         # The least and the most along each row of `space`, which keeps
         # straight lines straight.
         if known := placed
-            # Read where it lies: a box taken out of the list is a copy.
-            fx, tx := known[n].box.along(rx)
-            fy, ty := known[n].box.along(ry)
-            fz, tz := known[n].box.along(rz)
+            fx, tx := known.along(n, rx)
+            fy, ty := known.along(n, ry)
+            fz, tz := known.along(n, rz)
             out.push(fx + t[12])
             out.push(fy + t[13])
             out.push(fz + t[14])
@@ -1712,7 +1774,7 @@ pub fn Scene.light_matrix(
     self,
     meshes List[Mesh],
     boxes List[(Vec3, Vec3)] = [],
-    placed List[Placed]? = none,
+    placed Places? = none,
 ) Mat4
     side, up, along := self.light.frame()
     mut low := v3(1.0e30, 1.0e30, 1.0e30)
@@ -1835,7 +1897,7 @@ pub fn Scene.shadow_squares(
     lm Mat4,
     meshes List[Mesh],
     boxes List[(Vec3, Vec3)] = [],
-    placed List[Placed]? = none,
+    placed Places? = none,
 ) List[ShadowStep]
     count := self.shadow_steps()
     eye := self.camera.eye() else v3(0.0, 0.0, 0.0)

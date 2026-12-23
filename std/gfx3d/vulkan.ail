@@ -421,7 +421,7 @@ pub struct Vulkan
     instance_bytes int
     ## Where the last frame's items were: kept for its storage, which the next
     ## frame fills again.
-    places List[gfx3d.Placed] = []
+    places gfx3d.Places
     ## The particles' pipelines and records, made for the first frame with any
     ## (std.gfx3d.40), and the groups of the frame being drawn.
     flakes Flakes?
@@ -1357,6 +1357,7 @@ pub fn open() Vulkan ! VulkanError
         connected: "",
         instances: none,
         instance_bytes: 0,
+        places: gfx3d.Places(),
         flakes: none,
         groups: [],
         bones: none,
@@ -1768,12 +1769,7 @@ fn Vulkan.drawable(self, scene gfx3d.Scene, order List[int]) List[int]
     ]
 
 ## The light's matrix of a frame, the identity without shadows.
-fn Vulkan.light_of(
-    self,
-    meshes List[gfx3d.Mesh],
-    scene gfx3d.Scene,
-    placed List[gfx3d.Placed],
-) gfx3d.Mat4
+fn Vulkan.light_of(self, meshes List[gfx3d.Mesh], scene gfx3d.Scene, placed gfx3d.Places) gfx3d.Mat4
     if not scene.light.shadows
         return gfx3d.identity()
     scene.light_matrix(
@@ -1797,7 +1793,7 @@ fn Vulkan.squares_of(
     meshes List[gfx3d.Mesh],
     scene gfx3d.Scene,
     lm gfx3d.Mat4,
-    placed List[gfx3d.Placed],
+    placed gfx3d.Places,
 ) List[gfx3d.ShadowStep]
     scene.shadow_squares(
         lm,
@@ -1813,7 +1809,7 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
     mut seen := List[int]()
     sight := scene.camera.sight()
     for n in order
-        if sight.sees(self.places[n].box)
+        if self.places.seen(n, sight)
             seen.push(n)
     casters := scene.casters(
         order,
