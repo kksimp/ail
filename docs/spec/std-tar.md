@@ -135,7 +135,12 @@ fn main() !
 
 **std.tar.10** — A symbolic link is extracted only when its target is written as a relative path that, read as text
 from the link's directory (`path.clean`), stays below `dir`; an absolute target, or one that climbs out, fails with
-`UnsafePath`, and so does an entry whose path runs through a symbolic link of the same archive. A hard link entry
+`UnsafePath`. The text of a path says where it leads only while no directory on it is a symbolic link, so these fail
+with `UnsafePath` too, for a link the archive makes (earlier or later than the entry) and for one that is already in
+`dir`: an entry whose path runs through a link (`lies below a symbolic link`), a link whose target runs through
+another link (`runs through a symbolic link`; a target whose last name is a link is fine), and a hard link whose
+target is a link or runs through one. They are checked before anything is written, like the names of `std.tar.9`;
+a link made in `dir` by another program while `extract` runs is not seen. A hard link entry
 becomes a copy of the file it names, which must be an earlier entry with a safe name (`NotFound` from `fs.copy`
 otherwise). Where the platform cannot make symbolic links the call fails with the I/O kind `permission`
 (`std.fs.32`). *(ADR 1251)*
@@ -152,8 +157,11 @@ fn main() !
 ```
 
 **std.tar.11** — `extract` sets a file's permission bits to the low nine bits of its `mode` (no setuid, setgid or
-sticky bit) and its modification time to `mtime` seconds when that is above 0; a directory gets the default mode. A
-file that exists is overwritten. An entry repeated in the archive is written again, so the last one wins. *(ADR 1251)*
+sticky bit) and its modification time to `mtime` seconds when that is above 0 (at most 8589934591, whatever a pax
+record says); a directory gets the default mode. A
+file that exists is overwritten, and a symbolic link of that name is removed first, so the file takes the link's place
+and nothing is written where the link pointed. An entry repeated in the archive is written again, so the last one
+wins. *(ADR 1251)*
 
 ```ail rules=std.tar.11
 fn main() !
