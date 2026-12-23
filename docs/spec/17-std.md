@@ -2461,7 +2461,15 @@ earlier one. `j.store(url, r)` stores every `set-cookie` value of a
 unexpired, the longest path first and then the oldest; `j.matching(url)`
 gives them as `Cookie` values and `j.value(url, name) str?` one value.
 `j.for_script(url)` gives the ones a script may read (not `HttpOnly`) by
-name, and `j.set_from_script(url, line)` is `set_cookie` refusing `HttpOnly`.
+name, and `j.set_from_script(url, line)` is `set_cookie` refusing `HttpOnly`
+and any line that would replace or remove an `HttpOnly` cookie.
+A line is also dropped when it holds a control character other than a tab; when
+its name and value pass 4096 bytes (an attribute value past 1024 is ignored);
+when a URL that is not `https` sets `Secure`, or names a `Secure` cookie of a
+matching domain and path; and when a `__Secure-` name lacks `Secure` or a
+`__Host-` name lacks `Secure`, `Path=/` or sets `Domain`. A jar keeps 180
+cookies for one domain and 3000 in all, dropping the oldest. Only ASCII letters
+of a host are case-folded.
 `j.len()`, `j.clear()` and `j.drop_expired()`. *(ADR 0638)*
 
 **std.net.21** — `j.request(method, url, opts) Response ! NetError` is

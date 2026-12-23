@@ -1,0 +1,52 @@
+## std.net.20: what a server or a script cannot do to a cookie jar, and how much
+## a server can put in it.
+use std.net
+use std.net.http
+use std.net.jar
+
+fn site(r net.Request) net.Response
+    if r.path == "/"
+        return net.Response(status: 302, headers: {"location": "in?next=http://x"}, body: "")
+    net.Response(status: 200, headers: {}, body: r.path)
+
+fn main() !
+    mut j := jar.new()
+    # A public suffix written as an FQDN is still a public suffix.
+    print(j.set_cookie("http://evil.com./", "s=1; Domain=com."))
+    # A script neither replaces nor removes an HttpOnly cookie, nor makes one.
+    j.set_cookie("https://a.test/", "sid=good; HttpOnly; Secure")
+    print(j.set_from_script("https://a.test/", "sid=evil"))
+    print(j.set_from_script("https://a.test/", "sid=; Max-Age=0"))
+    print(j.set_from_script("https://a.test/", "n=1; HttpOnly=x"))
+    # An insecure origin neither makes a Secure cookie nor shadows one.
+    print(j.set_cookie("http://a.test/", "sid=evil"))
+    print(j.set_cookie("http://sub.a.test/", "sid=evil; Domain=a.test"))
+    print(j.set_cookie("http://a.test/", "z=1; Secure"))
+    print(j.value("https://a.test/", "sid") else "-")
+    # The name prefixes keep their promises.
+    print(j.set_cookie("https://a.test/", "__Secure-a=1"))
+    print(j.set_cookie("https://a.test/", "__Host-a=1; Secure; Path=/; Domain=a.test"))
+    print(j.set_cookie("https://a.test/", "__Host-a=1; Secure; Path=/"))
+    # No control characters in the header the jar writes.
+    print(j.set_cookie("http://a.test/", "y=1\r\nX-Evil: 1"))
+    # A short word in a date is skipped, not a trap.
+    print(j.set_cookie("http://a.test/", "d=1; Expires=a b"))
+    # Only ASCII case is folded in a host: U+212A is not `k`.
+    j.set_cookie("https://bank.test/", "k=1")
+    print("[{j.header("https://ban\u{212A}.test/")}]")
+    # Size limits.
+    long := "v".repeat(5000)
+    print(j.set_cookie("https://a.test/", "big={long}"))
+    mut m := jar.new()
+    for i in 0..200
+        m.set_cookie("http://a.test/", "c{i}=1")
+    print(m.len())
+    print(m.value("http://a.test/", "c0") else "-")
+    print(m.value("http://a.test/", "c199") else "-")
+    # std.net.21: a relative `Location` with `://` in its query is still relative.
+    srv := net.serve("127.0.0.1:0")?
+    t := spawn http.run(srv, site)
+    mut r := jar.new()
+    print(r.get("http://{srv.addr()}/")?.body)
+    srv.close()
+    t.wait()?
