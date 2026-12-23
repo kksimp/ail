@@ -640,14 +640,29 @@ fn list_join(xs List[int], sep str) str
         chars += (k - 1) * load64(sp + 8)
     r := str_new(n, chars)
     mut at := r + 16
+    end := at + n
+    m := load64(sp)
     for i in 0..k
         if i > 0
-            copy_bytes(at, sp + 16, load64(sp))
-            at += load64(sp)
+            join_piece(at, sp + 16, m, end)
+            at += m
         e := load64(items + 8 * i)
-        copy_bytes(at, e + 16, load64(e))
+        join_piece(at, e + 16, load64(e), end)
         at += load64(e)
     str_at(r)
+
+## Copy the `m` bytes of a string at `src` to `dst`, in a result ending at `end`
+## that is written front to back. Words are copied whole: a string's block ends on
+## a word (ADR 0766), so reading past `m` is safe, and the bytes written past `m`
+## are written again by the pieces that follow.
+fn join_piece(dst int, src int, m int, end int)
+    if m <= 8 and dst + 8 <= end
+        store64(dst, load64(src))
+    elif m > 8 and m <= 16
+        store64(dst, load64(src))
+        store64(dst + m - 8, load64(src + m - 8))
+    else
+        copy_bytes(dst, src, m)
 
 ## UTF-8 bytes of the scalar value `c`.
 fn char_width(c int) int
