@@ -9,6 +9,7 @@
 ## `AIL_WORLD` takes `lit` and `lampshadows` as `world.ail` does, and
 ## `AIL_WORLD_ITEMS` the number of props (20000).
 use std.app
+use std.gc
 use std.gfx3d
 use std.gfx3d.render
 use std.gfx3d.viewport
@@ -89,15 +90,27 @@ struct World
     times List[float]
     cpus List[float]
     gpus List[float]
+    ## The collector's runs and pauses (microseconds) when the last frame began.
+    runs int
+    paused int
 
 impl app.App for World
     fn update(mut self, ev app.Event)
         dt := self.view.tick(ev) else return
         self.spin += dt
         now := time.mono_ns()
+        held := gc.stats()
+        runs := held.get("collections") else 0
+        paused := held.get("pause_us") else 0
         if self.last > 0
-            self.times.push((now - self.last).to_float() / 1000000.0)
+            spent := (now - self.last).to_float() / 1000000.0
+            self.times.push(spent)
+            # A frame that missed two refreshes says what it knows of itself.
+            if spent > 40.0 and self.times.len() > WARMUP
+                io.eprint("long frame {self.times.len()}: {spent:.2} ms; collector {runs - self.runs} runs, {(paused - self.paused).to_float() / 1000.0:.2} ms of pauses; renderer {self.renderer.timings()}")
         self.last = now
+        self.runs = runs
+        self.paused = paused
         if t := self.renderer.timings()
             self.cpus.push(t.cpu_ms)
             self.gpus.push(t.gpu_ms else 0.0)
@@ -268,5 +281,7 @@ fn main() ! app.AppError
         times: [],
         cpus: [],
         gpus: [],
+        runs: 0,
+        paused: 0,
     )
     app.run(mut m)?
