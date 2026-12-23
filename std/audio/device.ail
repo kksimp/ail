@@ -22,6 +22,8 @@ pub enum DeviceKind
     Version
     Device
     Protocol
+    ## The system doesn't let the app record (std.audio.15).
+    NotAllowed
 
 ## The audio host program: `AIL_AUDIO_HOST`, else the one built under the
 ## toolchain's directory (`AIL_ROOT`) by `tools/audio-host/macos/run.sh`,
@@ -80,8 +82,9 @@ pub fn open_null() proc.Child ! DeviceError
 
 fn answer(mut c proc.Child) str ! DeviceError
     line := c.out.recv() else return DeviceError(kind: HostExited, message: "the audio host closed")
-    if line.starts_with("error ")
-        return DeviceError(kind: Device, message: line.slice(6, line.len()))
+    if why := line.strip_prefix("error ")
+        kind := if why.starts_with("input not allowed") then DeviceKind.NotAllowed else DeviceKind.Device
+        return DeviceError(kind: kind, message: why)
     line
 
 ## Plays `c` on the default output and returns when it has finished

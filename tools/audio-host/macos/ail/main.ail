@@ -1,7 +1,7 @@
 ## The std.audio host for macOS, written in AIL (std.audio.9-15, ADR 1711). It speaks the same lines as the Swift host
 ## in ../Sources, which stays the one in use until this one has matched it on a Mac. With `--null` (or
 ## AIL_AUDIO_NULL=1) streams and input use a silent device whose clock runs in real time, on any system.
-## Device sound is in coreaudio.ail.
+## Device sound is in coreaudio.ail, and the question whether the app may record in access.ail (std.audio.15).
 use std.audio
 use std.env
 use std.io
@@ -248,7 +248,10 @@ fn Host.request(mut self, line str)
                 reply("error bad format")
         "open_input" if p.len() >= 3 =>
             self.close_input()
-            if input := open_input(number(p, 1, 48000), number(p, 2, 1).max(1), self.silent)
+            no := if self.silent then "" else input_refusal()
+            if no != ""
+                reply(no)
+            elif input := open_input(number(p, 1, 48000), number(p, 2, 1).max(1), self.silent)
                 self.input = input
                 self.has_input = true
                 reply(self.input.info())
@@ -263,6 +266,9 @@ fn Host.request(mut self, line str)
 
 ## `rec`: `ms` milliseconds from the default input, as `data RATE CH BASE64` in 16 bits (std.audio.10).
 fn record_once(ms int) str
+    no := input_refusal()
+    if no != ""
+        return no
     mut q := no_queue()
     if not q.open_input(MAX_SECONDS)
         return "error no input device"

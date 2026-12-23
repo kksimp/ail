@@ -6,7 +6,8 @@
 // `close_stream` -> `ok`. Audio is little-endian 16-bit PCM, interleaved;
 // `writef BASE64` queues 32-bit floats (std.audio.13). The status line ends
 // `routes R delay D`, the output changes so far (std.audio.14) and the output's
-// own delay in frames (std.audio.41). Input (std.audio.15) is in Input.swift.
+// own delay in frames (std.audio.41). Input (std.audio.15) is in Input.swift, and the
+// question whether the app may record (std.audio.15) in Access.swift.
 
 import AVFoundation
 import Foundation
@@ -60,6 +61,7 @@ func play(rate: Double, ch: Int, data: Data) {
 }
 
 func record(ms: Int, rate: Double, ch: Int) {
+    if let no = inputRefusal() { return reply(no) }
     let engine = AVAudioEngine()
     let input = engine.inputNode
     let fmt = input.outputFormat(forBus: 0)
@@ -221,6 +223,8 @@ while let line = readLine() {
         reply(stream!.status())
     case "open_input" where p.count >= 3:
         input?.close()
+        input = nil
+        if !nullMode, let no = inputRefusal() { reply(no); break }
         input = InStream(rate: Double(p[1]) ?? 48000, ch: max(1, Int(p[2]) ?? 1))
         reply(input?.info() ?? "error no input device")
     case "read" where input != nil:

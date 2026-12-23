@@ -1,0 +1,35 @@
+## The check of the microphone question (std.audio.15): run.sh --mic puts this program and an audio host in an app
+## bundle and starts it once for each answer. It writes what it saw to the file named by its first argument, and passes
+## when that is what its second argument, `allow` or `refuse`, asks for.
+use std.audio
+use std.audio.device
+use std.env
+use std.fs
+use std.path
+
+fn main()
+    args := env.args()
+    if args.len() != 2
+        print("usage: mic LOG allow|refuse")
+        return
+    seen := listen() else err
+        if args[1] == "refuse"
+            and err.kind == NotAllowed then "ok   {err}" else "FAIL {err.kind}: {err}"
+    line := if args[1] == "refuse"
+        and seen.starts_with("heard") then "FAIL {seen}, though it was refused" else seen
+    fs.write_text(args[0], "{line}\n") else err
+        print(err)
+
+## Records for two seconds from the default input.
+fn listen() str ! device.DeviceError
+    host := path.join(path.dir(env.executable() else ""), "ail-audio-host")
+    mut c := device.open_at(host)?
+    info := device.input_open(mut c, 48000, 1)?
+    time.sleep_ms(2000)
+    got := device.input_read(mut c)?
+    device.close(move c)
+    n := audio.frames(got)
+    peak := audio.peak(got)
+    said := "{n} frames at {info.rate} Hz from {info.name}, peak {peak:.5}"
+    # A blocked microphone can give silence, which is exactly 0; a room never is.
+    if n > info.rate and peak > 0.0 then "heard {said}" else "FAIL silence: {said}"
