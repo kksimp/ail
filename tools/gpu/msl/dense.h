@@ -78,6 +78,10 @@ kernel void dense_gemm(
 #include "tile_end.h"
 }
 
+#if !DN_SG
+#include "densep.h"
+#endif
+
 #if DN_COOP
 #include "densec.h"
 #endif

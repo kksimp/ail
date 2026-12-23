@@ -22,6 +22,7 @@ for kind in "0 0 0" "0 0 1" "1 0 0" "1 0 1" "0 1 0" "1 1 1"; do
         "$out/dense"
     done
 done
+# the packed product (std.gpu.71) is in every Metal build above: `dense_packed` lines
 # the tensor-core form: an activation as two halves, or rounded to one
 for kind in "0 0" "0 1" "1 1"; do
     read -r bf16 gelu <<<"$kind"
