@@ -1,0 +1,64 @@
+# conc.par.2: a loop that writes through a ref hidden in a value runs in order (issue 3219).
+struct Cell
+    n int
+
+struct Box
+    cell ref Cell
+
+struct WithRef
+    a float
+    cell ref Cell
+
+trait Bump
+    fn bump(self)
+
+impl Bump for Box
+    fn bump(self)
+        self.cell.n += 1
+
+fn check(refs List[WithRef?], n int, round int) int
+    mut bad := 0
+    for i in 0..n
+        if w := refs[i]
+            if w.cell.n != i + round
+                bad += 1
+    bad
+
+fn hidden_in_optional() int
+    n := 64
+    mut refs := List[WithRef?]()
+    for i in 0..n
+        refs.push(WithRef(a: 1.0, cell: ref Cell(n: i)))
+    mut bad := 0
+    for r in 0..2000
+        bad += check(refs, n, r)
+        for i in 0..n
+            if w := refs[i]
+                w.cell.n += 1
+    bad
+
+# Every element shares one cell, so an update lost to a race changes the total.
+fn shared(xs List[Box])
+    for i in 0..xs.len()
+        b := xs[i]
+        b.cell.n += 1
+
+fn generic[T Bump](xs List[T])
+    for i in 0..xs.len()
+        xs[i].bump()
+
+fn through_value(xs List[Box], f fn(Box))
+    for i in 0..xs.len()
+        f(xs[i])
+
+fn touch(b Box)
+    b.cell.n += 1
+
+fn main()
+    print("bad {hidden_in_optional()}")
+    c := ref Cell(n: 0)
+    xs := [Box(cell: c) for _ in 0..200000]
+    shared(xs)
+    generic(xs)
+    through_value(xs, touch)
+    print(c.n)
