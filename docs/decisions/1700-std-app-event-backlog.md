@@ -1,4 +1,4 @@
-# 1698. A slow view does not fall behind its events
+# 1700. A slow view does not fall behind its events
 
 - **Status:** Accepted
 - **Date:** 2026-12-23
