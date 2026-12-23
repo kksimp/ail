@@ -1,0 +1,121 @@
+# Long writes on a TLS connection: records are sealed several at a time and sent together, so sizes
+# around one record (16,384 bytes) and around such a batch (65,536) arrive whole and in order, under
+# each cipher, from the server and from the client.
+use std.env
+use std.fs
+use std.net
+use std.proc
+
+SIZES := [1, 16383, 16384, 16385, 32768, 65535, 65536, 65537, 81920, 131072, 131073, 300001]
+
+fn data(n int) bytes
+    bytes.from_list([((i * 31 + i / 251) % 256).to_u8() for i in 0..n])
+
+fn read_all(c net.Conn, n int) bytes ! net.NetError
+    mut parts := List[bytes]()
+    mut left := n
+    while left > 0
+        b := c.read_bytes(left)?
+        if b.len() == 0
+            break
+        left -= b.len()
+        parts.push(b)
+    bytes.concat(parts)
+
+## Read `n` bytes, check them, and send them back.
+fn echo(c net.Conn, whole bytes) !
+    for n in SIZES
+        got := read_all(c, n)?
+        if got != whole[0..n]
+            print("the server read {n} bytes wrong")
+        c.write_bytes(got)?
+
+fn answer(l net.Listener) !
+    c := l.accept()?
+    echo(c, data(300001))?
+    c.close()
+
+fn client(port int) !
+    whole := data(300001)
+    c := net.connect("127.0.0.1", port)?
+    c.start_tls("a.test")?
+    mut right := 0
+    for n in SIZES
+        c.write_bytes(whole[0..n])?
+        if read_all(c, n)? == whole[0..n]
+            right += 1
+        else
+            print("the client read {n} bytes wrong")
+    c.close()
+    print("{right} of {SIZES.len()} sizes came back")
+
+fn main() !
+    args := env.args()
+    if args.len() == 2 and args[0] == "client"
+        client(args[1].to_int() else 0)?
+        return
+    dir := fs.make_temp_dir("ail-large-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: a_pem(), key: a_key())], [])?
+    for suite in [
+        "TLS_AES_128_GCM_SHA256",
+        "TLS_AES_256_GCM_SHA384",
+        "TLS_CHACHA20_POLY1305_SHA256",
+    ]
+        l.tls_suites([suite])?
+        t := spawn answer(l)
+        mut opts := proc.options()
+        opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+        opts.timeout_ms = 60000
+        out := proc.run_with(env.program(), ["client", l.addr().split(":")[1]], opts)?
+        print("{suite}: {out.out.trim()}{out.err.trim()}")
+        t.wait()?
+    l.close()
+    fs.remove("{dir}/ca.pem")?
+    fs.remove(dir)?
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
