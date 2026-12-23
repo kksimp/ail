@@ -140,7 +140,7 @@ into `Part.normals` and `Part.roughness`, when they use the texture coordinates
 of the material's first picture; their factors and scales are not applied.
 Animation, skins, cameras, lights and the other material maps are not read;
 only triangle lists with their geometry inside the file are accepted, else
-`ModelError`. *(ADR 1692)*
+`ModelError`, as is a scene that reaches one node twice. *(ADR 1692)*
 
 **std.gfx3d.17** — `renderer.add_texture(img)` keeps an `image.Image` and
 returns a handle for `Instance.texture`. The picture is laid on the mesh by

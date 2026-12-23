@@ -759,6 +759,8 @@ struct Gathered
     joints List[Joint]
     ## The first joint of each skin already read.
     skins Map[int, int]
+    ## The nodes the walk has been at.
+    walked Set[int]
     ## The nodes that an animation moves.
     moved Set[int]
 
@@ -800,6 +802,10 @@ fn File.walk(
 ) ! ModelError
     if depth > 64
         return bad("the nodes are nested too deeply")
+    ## glTF's nodes are trees (no node has two parents); shared ones could multiply without end
+    if out.walked.contains(n)
+        return bad("node {n} is reached twice")
+    out.walked.add(n)
     node := self.item("nodes", n)?
     mut world := parent.mul(local(node))
     moves := animated or out.moved.contains(n)
@@ -925,7 +931,7 @@ pub fn glb(data bytes) Model ! ModelError
     for clip in clips
         for track in clip.tracks
             moved.add(track.node)
-    mut out := Gathered(parts: [], joints: [], skins: {}, moved: moved)
+    mut out := Gathered(parts: [], joints: [], skins: {}, moved: moved, walked: Set[int]())
     mut found := Pictures(list: [], numbers: {})
     for node in scene.arr("nodes") else []
         n := (node.as_num() else -1.0).to_int()

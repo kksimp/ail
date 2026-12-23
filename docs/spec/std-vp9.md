@@ -15,7 +15,8 @@ frames, probability contexts and segmentation state between packets.
 `d.decode(packet) List[Frame] ! Vp9Error` takes one packet as WebM and IVF
 carry it: one frame, or a superframe (several frames with an index at the
 end). It returns the frames the packet shows, in order: usually one, none for
-a hidden frame, and a copy of a stored frame for `show_existing_frame`.
+a hidden frame, and a copy of a stored frame for `show_existing_frame`. A frame of
+more than 35,651,584 luma samples (level 6.2, the largest) fails with `Vp9Error`.
 
 **std.vpx.3** — A `Frame` has `width`, `height` and I420 planes without
 padding: `y` (`width * height` bytes) and `u` and `v` (`cw() * ch()` bytes

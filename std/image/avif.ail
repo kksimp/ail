@@ -115,8 +115,8 @@ fn brands(data bytes) str
 ## One item's id from a `u16` (version 0) or `u32` field at `at`.
 fn item_id(data bytes, at int, wide bool) int
     if wide
-        return data.u32_be(at)
-    data.u16_be(at)
+        return read_n(data, at, 4)
+    read_n(data, at, 2)
 
 ## The brands, size, bit depth, chroma format and alpha of an AVIF file, read from its boxes (std.avif.2).
 pub fn info(data bytes) Info ! AvifError
@@ -208,8 +208,10 @@ fn Heif.item(self, id int) Item?
 ## An unsigned big-endian number of `n` bytes (0, 4 or 8; iloc field sizes).
 fn read_n(data bytes, at int, n int) int
     mut v := 0
+    ## capped at 2^48, past any real offset; bytes outside the file count as 0
     for i in 0..n
-        v = v * 256 + data[at + i].to_int()
+        x := if at + i < data.len() then data[at + i].to_int() else 0
+        v = (v * 256 + x).min(1.shl(48))
     v
 
 ## The meta box of an AVIF file: brands, primary item, items, properties and references.
@@ -232,7 +234,7 @@ fn read_heif(data bytes) Heif ! AvifError
     # item id -> the properties associated with it
     version := data[ipma.body].to_int()
     flags := data[ipma.body + 3].to_int()
-    count := data.u32_be(ipma.body + 4)
+    count := read_n(data, ipma.body + 4, 4)
     mut at := ipma.body + 8
     mut assoc := Map[int, List[int]]()
     for _ in 0..count
@@ -240,15 +242,15 @@ fn read_heif(data bytes) Heif ! AvifError
             return bad(AvifKind.Truncated, "the ipma box ends inside an entry")
         id := item_id(data, at, version != 0)
         at += if version != 0 then 4 else 2
-        n := data[at].to_int()
+        n := read_n(data, at, 1)
         at += 1
         mut list := List[int]()
         for _ in 0..n
             if (flags & 1) != 0
-                list.push(data.u16_be(at) & 32767)
+                list.push(read_n(data, at, 2) & 32767)
                 at += 2
             else
-                list.push(data[at].to_int() & 127)
+                list.push(read_n(data, at, 1) & 127)
                 at += 1
         assoc[id] = list
     # the references: kind -> (from, to) pairs
@@ -262,7 +264,7 @@ fn read_heif(data bytes) Heif ! AvifError
         w := if wide then 4 else 2
         for b in children(data, r.body + 4, r.end)?
             from := item_id(data, b.body, wide)
-            n := data.u16_be(b.body + w)
+            n := read_n(data, b.body + w, 2)
             for i in 0..n
                 to := item_id(data, b.body + w + 2 + i * w, wide)
                 if b.kind == "auxl"
@@ -329,23 +331,23 @@ fn read_iloc(data bytes, b Box) List[Item] ! AvifError
     base_size := sizes2 >> 4
     index_size := if version >= 1 then sizes2 & 15 else 0
     mut at := b.body + 6
-    count := if version < 2 then data.u16_be(at) else data.u32_be(at)
+    count := if version < 2 then read_n(data, at, 2) else read_n(data, at, 4)
     at += if version < 2 then 2 else 4
     mut out := List[Item]()
     for _ in 0..count
         head := (if version < 2 then 2 else 4) + (if version >= 1 then 2 else 0) + 2 + base_size + 2
         if at + head > b.end
             return bad(AvifKind.Truncated, "the iloc box ends inside an entry")
-        id := if version < 2 then data.u16_be(at) else data.u32_be(at)
+        id := if version < 2 then read_n(data, at, 2) else read_n(data, at, 4)
         at += if version < 2 then 2 else 4
         mut method := 0
         if version >= 1
-            method = data.u16_be(at) & 15
+            method = read_n(data, at, 2) & 15
             at += 2
         at += 2
         base := read_n(data, at, base_size)
         at += base_size
-        n := data.u16_be(at)
+        n := read_n(data, at, 2)
         at += 2
         mut extents := List[(int, int)]()
         for _ in 0..n
@@ -382,6 +384,9 @@ fn item_bytes(data bytes, h Heif, it Item) bytes ! AvifError
         end := if e.1 == 0 then limit else start + e.1
         if start < base or end > limit or start > end
             return bad(AvifKind.Truncated, "item {it.id} runs past the data")
+        ## extents don't overlap in a real file, and many that do would fill memory
+        if out.len() + (end - start) > data.len()
+            return bad(AvifKind.BadImage, "item {it.id}'s extents add up to more than the file")
         out.push_bytes(data[start..end])
     bytes.from_list(out)
 
@@ -492,6 +497,8 @@ fn clean_aperture(img image.Image, data bytes, at int) image.Image ! AvifError
         return bad(AvifKind.BadImage, why)
     cw := wn / wd
     ch := hn / hd
+    if cw > img.width or ch > img.height
+        return bad(AvifKind.BadImage, why)
     # left = offset + (width - cw) / 2, as one fraction over 2 * od.
     xn := 2 * on + (img.width - cw) * od
     yn := 2 * vn + (img.height - ch) * vd
@@ -550,6 +557,11 @@ fn decode_grid(data bytes, h Heif, id int, desc bytes) Pic ! AvifError
         return bad(
             AvifKind.BadImage,
             "the grid of item {id} is {rows}x{cols} and has {tiles.len()} tiles",
+        )
+    if out_w > image.MAX_PIXELS / out_h.max(1)
+        return bad(
+            AvifKind.Unsupported,
+            "the grid of item {id} has more than {image.MAX_PIXELS} pixels",
         )
     first := decode_item(data, h, tiles[0], false)?
     tw := first.width
