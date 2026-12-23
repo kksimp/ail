@@ -2669,7 +2669,10 @@ and `listen_tls(addr str, cert str, key str) Listener ! NetError` are `serve`
 and `listen` (`std.net.9`, `std.net.12`) over TLS 1.3. `cert` is a PEM file
 of the certificate chain, the server's own certificate first; `key` is a PEM
 file of its unencrypted private key: ECDSA P-256 (`PRIVATE KEY` or `EC PRIVATE
-KEY`) or RSA of 2048 to 8192 bits (`PRIVATE KEY` or `RSA PRIVATE KEY`). Both
+KEY`) or RSA of 2048 to 8192 bits (`PRIVATE KEY` or `RSA PRIVATE KEY`), whose
+numbers fit each other (`p * q = n`, parts no longer than `n`, an odd public
+exponent equal to the certificate's, and a private operation the public key
+undoes; otherwise the key is malformed or not the certificate's). Both
 files are read once, before listening; a file that can't be read, holds no
 certificate or key, holds an encrypted key or another kind of key, or a key
 that is not the first certificate's fails with kind `tls` and a message

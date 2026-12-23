@@ -1,0 +1,17 @@
+## std.net.46: an RSA key whose numbers don't fit each other is refused at load, not left to fail
+## (or run without bound) in every handshake. The keys are tests/data/net/x509's `rsa_leaf` with one
+## number changed.
+use std.fs
+use std.net
+
+fn load(cert str, name str) str
+    key := fs.read_text("tests/data/net/x509/{name}.key.pem") else return "no key file"
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: cert, key: key)], []) else err
+        return "{err.kind}: {err.message}"
+    l.close()
+    "loaded"
+
+fn main() !
+    cert := fs.read_text("tests/data/net/x509/rsa_leaf.pem")?
+    for name in ["rsa_leaf", "rsa_bad_p0", "rsa_bad_p", "rsa_bad_huge", "rsa_bad_dp", "rsa_bad_e"]
+        print("{name}: {load(cert, name)}")
