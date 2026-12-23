@@ -241,6 +241,9 @@ struct Loaded
     count int
     ## The memory behind the four buffers.
     memories List[int]
+    ## `Mesh.bounds`, to leave out what the camera cannot see.
+    low gfx3d.Vec3
+    high gfx3d.Vec3
 
 ## The images of one frame size.
 struct Target
@@ -1180,7 +1183,10 @@ fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError
     indices := block(self.device, self.physical, mesh.indices.len().max(1) * 4, 0x40)?
     for i in 0..mesh.indices.len()
         u32_at(indices.map, i * 4, mesh.indices[i])
+    low, high := mesh.bounds()
     Loaded(
+        low: low,
+        high: high,
         positions: positions.buffer,
         normals: normals.buffer,
         uvs: uvs.buffer,
@@ -1474,7 +1480,8 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
 fn Vulkan.record_map(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) ! VulkanError
     order := scene.draw_order()
     made := self.shading(order.len())?
-    lm := scene.light_matrix(meshes)
+    boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
+    lm := scene.light_matrix(meshes, boxes: boxes)
     size := gfx3d.SHADOW_SIZE
     clears := rec(16)
     f32_at(clears, 0, 1.0)
@@ -1625,7 +1632,7 @@ fn Vulkan.record(mut self, scene gfx3d.Scene, target Target, over bool)
             if item.mesh < 0 or item.mesh >= self.loaded.len()
                 continue
             mesh := self.loaded[item.mesh]
-            if mesh.count == 0
+            if mesh.count == 0 or not scene.camera.sees(item.model(), mesh.low, mesh.high)
                 continue
             if item.alpha < 1.0
                 if not blending

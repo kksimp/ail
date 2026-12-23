@@ -604,13 +604,17 @@ pub fn draw(
         px[at * 4 + 3] = 255.to_u8()
     mut depth := [1.0 for _ in 0..w * h]
     shadows := scene.light.shadows
-    lm := if shadows then scene.light_matrix(meshes) else gfx3d.identity()
+    boxes := [mesh.bounds() for mesh in meshes]
+    lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
     map := if shadows then shadow_map(meshes, scene, lm, textures) else List[float]()
     for n in scene.draw_order()
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
             continue
         mesh := meshes[item.mesh]
+        low, high := boxes[item.mesh]
+        if not scene.camera.sees(item.model(), low, high)
+            continue
         mvp := scene.camera.view_proj.mul(item.model())
         nm := item.normal_matrix()
         lmm := lm.mul(item.model())
