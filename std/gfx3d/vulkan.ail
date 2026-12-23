@@ -531,6 +531,10 @@ pub struct Vulkan
     ## Which of `lit_sets` the frame being drawn uses; -1 for the pipelines
     ## with none of the effects.
     lit_now int = -1
+    ## The set for the items with no cut-off (std.gfx3d.25) in a scene that has
+    ## cut-outs: the same effects, and a shader that throws no pixel away. -1
+    ## for the pipelines made with the shading.
+    lit_bare int = -1
     ## The mesh of the sky's square (`gfx3d.sky_square`), -1 before a renderer
     ## has one, and the sky of the frame being drawn: the item of the run
     ## whose `item` is -1.
@@ -2408,15 +2412,25 @@ fn Vulkan.build_lit(mut self, at int, most int) bool ! VulkanError
 fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
     mask := scene.lit_extras()
     self.lit_now = -1
+    self.lit_bare = -1
     if mask == 0
         return
     at := self.lit_set(mask)
-    if self.build_lit(at, 1)?
+    mut ready := self.build_lit(at, 1)?
+    # The same without the cut-outs' code, for the items that have no cut-off.
+    bare_mask := mask - (mask & gfx3d.EXTRA_CUTOUTS)
+    mut bare := if bare_mask == mask then at else -1
+    if ready and bare_mask != mask and bare_mask != 0
+        bare = self.lit_set(bare_mask)
+        ready = self.build_lit(bare, 1)?
+    if ready
         self.lit_now = at
+        self.lit_bare = bare
         return
     full := self.lit_set(LIT_FULL)
     _ := self.build_lit(full, 1000000)?
     self.lit_now = full
+    self.lit_bare = full
 
 ## Makes now everything a `w` by `h` frame of `scene` would make at its first
 ## frame: the target, the passes over the frame and the lamps' pipelines for
@@ -2722,6 +2736,9 @@ fn Vulkan.record(
     shade := if scene.light.shadows or lamps then self.shade else none
     mut solid := self.pipeline
     mut glass := self.clear_pipeline
+    # The same two for an item with no cut-off.
+    mut solid_bare := solid
+    mut glass_bare := glass
     mut layout := self.layout
     sets := rec(8)
     picture := rec(8)
@@ -2731,6 +2748,15 @@ fn Vulkan.record(
         if lamps and self.lit_now >= 0
             solid = self.lit_sets[self.lit_now].pipes[0]
             glass = self.lit_sets[self.lit_now].pipes[1]
+        if lamps and self.lit_bare >= 0
+            solid_bare = self.lit_sets[self.lit_bare].pipes[0]
+            glass_bare = self.lit_sets[self.lit_bare].pipes[1]
+        elif lamps
+            solid_bare = made.lit_pipeline
+            glass_bare = made.lit_clear_pipeline
+        else
+            solid_bare = solid
+            glass_bare = glass
         layout = made.layout
         i64_at(sets, 0, made.set)
     cb := self.command
@@ -2824,16 +2850,20 @@ fn Vulkan.record(
                     or item.cutoff > 0.0
                     or item.layers != none
                     or (item.mapped() and not (glow_only and item.emissive != none))
-            mut chosen := if item.alpha < 1.0 then glass else solid
+            # A cut-out is drawn by the shaders that throw pixels away.
+            now := if item.cutoff > 0.0 then self.lit_now else self.lit_bare
+            mut chosen := if item.alpha < 1.0 then glass_bare else solid_bare
+            if item.cutoff > 0.0
+                chosen = if item.alpha < 1.0 then glass else solid
             if made := shade
                 if run.bends
                     chosen = made.bent[(if lit then 4 else 2) + (if item.alpha < 1.0 then 1 else 0)]
-                    if lit and self.lit_now >= 0
-                        chosen = self.lit_sets[self.lit_now].pipes[(if item.alpha < 1.0 then 4 else 3)]
+                    if lit and now >= 0
+                        chosen = self.lit_sets[now].pipes[(if item.alpha < 1.0 then 4 else 3)]
                 elif item.layers != none
                     chosen = made.layered_pipeline
-                    if self.lit_now >= 0
-                        chosen = self.lit_sets[self.lit_now].pipes[2]
+                    if now >= 0
+                        chosen = self.lit_sets[now].pipes[2]
                 elif lamps and not lit
                     chosen = if item.alpha < 1.0 then made.clear_pipeline else made.pipeline
                     if item.emissive != none and made.glow_pipeline != 0
@@ -2842,8 +2872,8 @@ fn Vulkan.record(
                 if at < self.painted.len()
                     which := (if run.bends then 2 else 0) + (if item.alpha < 1.0 then 1 else 0)
                     chosen = self.painted[at][which]
-                    if self.lit_now >= 0
-                        chosen = self.lit_sets[self.lit_now].pipes[5 + 4 * at + which]
+                    if now >= 0
+                        chosen = self.lit_sets[now].pipes[5 + 4 * at + which]
             if chosen != current
                 current = chosen
                 vkCmdBindPipeline(cb, 0, current)

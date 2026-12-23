@@ -828,6 +828,10 @@ pub struct Metal
     device int
     queue int
     mesh_pso int
+    ## The solid items with no cut-off: `mesh_f` without its discard, and its
+    ## pipeline for meshes that bend, 0 before the first bent frame.
+    whole_pso int
+    bent_whole_pso int = 0
     clear_pso int
     back_pso int
     depth int
@@ -968,6 +972,23 @@ fn error_text(err int) str
     unsafe
         mem.from_cstr(ptr_of(utf))
 
+## The Metal source with one more fragment function, `mesh_whole_f`: `mesh_f`
+## without the line that throws a pixel away. A shader that may do so makes a
+## GPU shade a pixel before it knows whether something nearer hides it, so the
+## solid items with no cut-off (std.gfx3d.25) are drawn by this one.
+fn with_whole(source str) str
+    after := source.split("/*SHADE*/")
+    if after.len() != 2
+        return source
+    body := after[1].split("    // Particles (std.gfx3d.40)")[0]
+    whole := body
+        .replace("fragment float4 mesh_f(", "fragment float4 mesh_whole_f(")
+        .replace(
+            "if (solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut)) discard_fragment();",
+            "",
+        )
+    "{source}\n{whole}"
+
 fn pipeline(
     device int,
     library int,
@@ -975,6 +996,7 @@ fn pipeline(
     fragment str,
     blend bool,
     covered bool = false,
+    whole bool = false,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
@@ -992,6 +1014,10 @@ fn pipeline(
         # The alpha a solid item's shader writes chooses how many samples are
         # drawn (std.gfx3d.47) and is not the frame's: red 8, green 4, blue 2.
         msg1(desc, "setAlphaToCoverageEnabled:", 1)
+        msg1(first, "setWriteMask:", 14)
+    if whole
+        # No samples to choose: every one is drawn, and the alpha is still not
+        # the frame's.
         msg1(first, "setWriteMask:", 14)
     if blend
         msg1(first, "setBlendingEnabled:", 1)
@@ -1126,7 +1152,7 @@ pub fn open() Metal ! MetalError
         library = msg3(
             device,
             "newLibraryWithSource:options:error:",
-            ns_string(SHADERS),
+            ns_string(with_whole(SHADERS)),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
@@ -1135,6 +1161,7 @@ pub fn open() Metal ! MetalError
         if library == 0
             return MetalError(why: "std.gfx3d.8: {why}")
     mesh_pso := pipeline(device, library, "mesh_v", "mesh_f", false, covered: true)?
+    whole_pso := pipeline(device, library, "mesh_v", "mesh_whole_f", false, whole: true)?
     clear_pso := pipeline(device, library, "mesh_v", "mesh_f", true)?
     back_pso := pipeline(device, library, "back_v", "back_f", false)?
     depth_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
@@ -1150,6 +1177,7 @@ pub fn open() Metal ! MetalError
         device: device,
         queue: queue,
         mesh_pso: mesh_pso,
+        whole_pso: whole_pso,
         clear_pso: clear_pso,
         back_pso: back_pso,
         depth: depth,
@@ -1828,6 +1856,14 @@ fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
             covered: true,
         )?
         self.bent_clear_pso = pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", true)?
+        self.bent_whole_pso = pipeline(
+            self.device,
+            self.library,
+            "mesh_bent_v",
+            "mesh_whole_f",
+            false,
+            whole: true,
+        )?
         self.bent_map_pso = depth_pipeline(self.device, self.library, false, bends: true)?
         self.bent_map_cut_pso = depth_pipeline(self.device, self.library, true, bends: true)?
     if joints.len() > self.bone_bytes
@@ -2410,9 +2446,11 @@ fn Metal.run(
                 msg1(enc, "setDepthStencilState:", self.clear_depth)
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
-            mut chosen := if blending then self.clear_pso else self.mesh_pso
+            # A solid item with no cut-off throws no pixel away.
+            whole := not blending and item.cutoff <= 0.0
+            mut chosen := if blending then self.clear_pso elif whole then self.whole_pso else self.mesh_pso
             if run.bends
-                chosen = if blending then self.bent_clear_pso else self.bent_pso
+                chosen = if blending then self.bent_clear_pso elif whole then self.bent_whole_pso else self.bent_pso
                 msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.skin, 0, 6)
                 msg3(enc, "setVertexBuffer:offset:atIndex:", self.bones, 0, 7)
             if at := item.shader
