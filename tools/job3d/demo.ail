@@ -5,6 +5,7 @@
 ## the frame times. `AIL_DEMO_SIZE=1920x1080` sets the size of the view, and
 ## `AIL_DEMO_UPSCALE=1.5` draws it with that many times fewer pixels each way
 ## (std.gfx3d.65).
+## `AIL_DEMO_BUSY=10` adds 10 ms of program work to each frame.
 ##
 ##     tools/app-host/macos/run.sh --native tools/job3d/demo.ail
 use std.app
@@ -98,6 +99,15 @@ struct World
     ## When the last frame began, and the milliseconds between frames so far.
     last int
     times List[float]
+
+## Spends `AIL_DEMO_BUSY` milliseconds, as a game's own work would, to see
+## whether the GPU's frame is drawn alongside it (std.gfx3d.64).
+fn program_work()
+    ms := (env.get("AIL_DEMO_BUSY") else "0").to_int() else 0
+    start := time.mono_ns()
+    mut turns := 0
+    while time.mono_ns() - start < ms * 1000000
+        turns += 1
 
 ## The frames at the start that are not counted: loading and the window opening.
 WARMUP := 60
@@ -212,6 +222,7 @@ impl app.App for World
                 self.frames = 0
                 self.seconds = 0.0
             s := self.scene()
+            program_work()
             self.view.show(mut self.renderer, s)
         elif ev.kind == app.EventKind.Click
             self.chosen = self.renderer.pick(
