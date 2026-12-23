@@ -2745,6 +2745,134 @@ pub fn occlusion_depth_fragment_words() List[int]
     m.op(56, [])
     finish(m)
 
+## The shade of one ring of ambient occlusion (std.gfx3d.45) around the pixel
+## `x`, `y` (middle `cx`, `cy`) at the place `p` with normal `n`: of `radius`
+## and that `strength`. `per` is a pixel's width in the world there. `k` holds
+## 2.0, 0.5, 4.0, 48.0, 0.02, 0.0001, 1 / 16, 1.0e-20, a sixteenth of a turn,
+## and the whole numbers 3, 4, 7 and 15.
+fn crease_ring(
+    mut m Module,
+    c Crease,
+    ring List[int],
+    k List[int],
+    back int,
+    sizes List[int],
+    cx int,
+    cy int,
+    x int,
+    y int,
+    last_x int,
+    last_y int,
+    p int,
+    n int,
+    per int,
+    radius int,
+    strength int,
+) int
+    two := k[0]
+    half := k[1]
+    four := k[2]
+    widest := k[3]
+    fiftieth := k[4]
+    small := k[5]
+    sixteenth := k[6]
+    tiny := k[7]
+    step := k[8]
+    c3 := k[9]
+    c4 := k[10]
+    c7 := k[11]
+    c15 := k[12]
+    reach := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        37,
+        emit(mut m, 136, c.float_t, [radius, emit(mut m, 12, c.float_t, [c.glsl, 40, per, tiny])]),
+        widest,
+    ])
+    fade := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        43,
+        emit(mut m, 136, c.float_t, [emit(mut m, 131, c.float_t, [reach, two]), four]),
+        c.zero,
+        c.one,
+    ])
+    bias := emit(mut m, 129, c.float_t, [per, emit(mut m, 133, c.float_t, [fiftieth, radius])])
+    square := emit(mut m, 133, c.float_t, [radius, radius])
+    least := emit(mut m, 133, c.float_t, [small, square])
+    # The ring's turn here: ((x & 3) + (y & 3) * 4) * 7 & 15 sixteenths of a
+    # turn. OpBitwiseAnd 199, OpIMul 132.
+    low_x := emit(mut m, 199, c.int_t, [x, c3])
+    low_y := emit(mut m, 199, c.int_t, [y, c3])
+    cell := emit(mut m, 128, c.int_t, [low_x, emit(mut m, 132, c.int_t, [low_y, c4])])
+    turn_n := emit(mut m, 199, c.int_t, [emit(mut m, 132, c.int_t, [cell, c7]), c15])
+    turn := emit(mut m, 133, c.float_t, [emit(mut m, 111, c.float_t, [turn_n]), step])
+    cos := emit(mut m, 133, c.float_t, [emit(mut m, 12, c.float_t, [c.glsl, 14, turn]), reach])
+    sin := emit(mut m, 133, c.float_t, [emit(mut m, 12, c.float_t, [c.glsl, 13, turn]), reach])
+    mut sum := c.zero
+    for tap in 0..gfx3d.OCCLUSION_TAPS
+        ox := ring[tap * 2]
+        oy := ring[tap * 2 + 1]
+        fx := emit(mut m, 131, c.float_t, [
+            emit(mut m, 129, c.float_t, [cx, emit(mut m, 133, c.float_t, [ox, cos])]),
+            emit(mut m, 133, c.float_t, [oy, sin]),
+        ])
+        fy := emit(mut m, 129, c.float_t, [
+            emit(mut m, 129, c.float_t, [cy, emit(mut m, 133, c.float_t, [ox, sin])]),
+            emit(mut m, 133, c.float_t, [oy, cos]),
+        ])
+        tx := emit(mut m, 110, c.int_t, [emit(mut m, 12, c.float_t, [c.glsl, 8, fx])])
+        ty := emit(mut m, 110, c.int_t, [emit(mut m, 12, c.float_t, [c.glsl, 8, fy])])
+        # OpSGreaterThanEqual 175, OpSLessThanEqual 179.
+        inside := emit(mut m, 167, c.bool_t, [
+            emit(mut m, 167, c.bool_t, [
+                emit(mut m, 175, c.bool_t, [tx, c.c0]),
+                emit(mut m, 175, c.bool_t, [ty, c.c0]),
+            ]),
+            emit(mut m, 167, c.bool_t, [
+                emit(mut m, 179, c.bool_t, [tx, last_x]),
+                emit(mut m, 179, c.bool_t, [ty, last_y]),
+            ]),
+        ])
+        held := crease_fetch(
+            mut m,
+            c,
+            false,
+            emit(mut m, 12, c.int_t, [c.glsl, 45, tx, c.c0, last_x]),
+            emit(mut m, 12, c.int_t, [c.glsl, 45, ty, c.c0, last_y]),
+        )
+        there := emit(mut m, 169, c.float_t, [inside, held, c.one])
+        mid_x := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [tx]), half])
+        mid_y := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [ty]), half])
+        v := emit(mut m, 131, c.v3, [crease_place(mut m, c, back, sizes, mid_x, mid_y, there), p])
+        far := emit(mut m, 148, c.float_t, [v, v])
+        rise := emit(mut m, 12, c.float_t, [
+            c.glsl,
+            40,
+            emit(mut m, 131, c.float_t, [emit(mut m, 148, c.float_t, [v, n]), bias]),
+            c.zero,
+        ])
+        within := emit(mut m, 12, c.float_t, [
+            c.glsl,
+            40,
+            emit(mut m, 131, c.float_t, [c.one, emit(mut m, 136, c.float_t, [far, square])]),
+            c.zero,
+        ])
+        term := emit(mut m, 133, c.float_t, [
+            emit(mut m, 136, c.float_t, [rise, emit(mut m, 129, c.float_t, [far, least])]),
+            within,
+        ])
+        counted := emit(mut m, 184, c.bool_t, [there, c.one])
+        sum = emit(mut m, 129, c.float_t, [sum, emit(
+            mut m,
+            169,
+            c.float_t,
+            [counted, term, c.zero],
+        )])
+    # sum / 16 * radius * 2 * strength * fade, in that order.
+    mut shade := emit(mut m, 133, c.float_t, [sum, sixteenth])
+    for factor in [radius, two, strength, fade]
+        shade = emit(mut m, 133, c.float_t, [shade, factor])
+    shade
+
 ## The fragment shader that writes each pixel's share of light kept
 ## (std.gfx3d.45), as `std.gfx3d.soft` computes `open_share`, from the depths
 ## `occlusion_depth_fragment_words` wrote, at set 0, binding 0.
@@ -2773,7 +2901,10 @@ pub fn occlusion_fragment_words() List[int]
     m.op(248, [m.id()])
     result := m.id()
     m.op(59, [float_fn, result, 7])
+    extra := m.id()
+    m.op(59, [float_fn, extra, 7])
     m.op(62, [result, c.one])
+    m.op(62, [extra, c.zero])
     back := emit(mut m, 61, c.mat4, [emit(mut m, 65, c.push_mat4, [c.push, c.c0])])
     how := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c0])])
     radius := emit(mut m, 81, c.float_t, [how, 0])
@@ -2882,82 +3013,59 @@ pub fn occlusion_fragment_words() List[int]
         c.float_t,
         [c.glsl, 40, size, tiny],
     )])])
-    bias := emit(mut m, 129, c.float_t, [per, emit(mut m, 133, c.float_t, [fiftieth, radius])])
-    square := emit(mut m, 133, c.float_t, [radius, radius])
-    least := emit(mut m, 133, c.float_t, [small, square])
-    # The ring's turn here: ((x & 3) + (y & 3) * 4) * 7 & 15 sixteenths of a
-    # turn. OpBitwiseAnd 199, OpIMul 132.
-    low_x := emit(mut m, 199, c.int_t, [x, c3])
-    low_y := emit(mut m, 199, c.int_t, [y, c3])
-    cell := emit(mut m, 128, c.int_t, [low_x, emit(mut m, 132, c.int_t, [low_y, c4])])
-    turn_n := emit(mut m, 199, c.int_t, [emit(mut m, 132, c.int_t, [cell, c7]), c15])
-    turn := emit(mut m, 133, c.float_t, [emit(mut m, 111, c.float_t, [turn_n]), step])
-    cos := emit(mut m, 133, c.float_t, [emit(mut m, 12, c.float_t, [c.glsl, 14, turn]), reach])
-    sin := emit(mut m, 133, c.float_t, [emit(mut m, 12, c.float_t, [c.glsl, 13, turn]), reach])
-    mut sum := c.zero
-    for k in 0..gfx3d.OCCLUSION_TAPS
-        ox := ring[k * 2]
-        oy := ring[k * 2 + 1]
-        fx := emit(mut m, 131, c.float_t, [
-            emit(mut m, 129, c.float_t, [cx, emit(mut m, 133, c.float_t, [ox, cos])]),
-            emit(mut m, 133, c.float_t, [oy, sin]),
-        ])
-        fy := emit(mut m, 129, c.float_t, [
-            emit(mut m, 129, c.float_t, [cy, emit(mut m, 133, c.float_t, [ox, sin])]),
-            emit(mut m, 133, c.float_t, [oy, cos]),
-        ])
-        tx := emit(mut m, 110, c.int_t, [emit(mut m, 12, c.float_t, [c.glsl, 8, fx])])
-        ty := emit(mut m, 110, c.int_t, [emit(mut m, 12, c.float_t, [c.glsl, 8, fy])])
-        # OpSGreaterThanEqual 175, OpSLessThanEqual 179.
-        inside := emit(mut m, 167, c.bool_t, [
-            emit(mut m, 167, c.bool_t, [
-                emit(mut m, 175, c.bool_t, [tx, c.c0]),
-                emit(mut m, 175, c.bool_t, [ty, c.c0]),
-            ]),
-            emit(mut m, 167, c.bool_t, [
-                emit(mut m, 179, c.bool_t, [tx, last_x]),
-                emit(mut m, 179, c.bool_t, [ty, last_y]),
-            ]),
-        ])
-        held := crease_fetch(
-            mut m,
-            c,
-            false,
-            emit(mut m, 12, c.int_t, [c.glsl, 45, tx, c.c0, last_x]),
-            emit(mut m, 12, c.int_t, [c.glsl, 45, ty, c.c0, last_y]),
-        )
-        there := emit(mut m, 169, c.float_t, [inside, held, c.one])
-        mid_x := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [tx]), half])
-        mid_y := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [ty]), half])
-        v := emit(mut m, 131, c.v3, [crease_place(mut m, c, back, sizes, mid_x, mid_y, there), p])
-        far := emit(mut m, 148, c.float_t, [v, v])
-        rise := emit(mut m, 12, c.float_t, [
-            c.glsl,
-            40,
-            emit(mut m, 131, c.float_t, [emit(mut m, 148, c.float_t, [v, n]), bias]),
-            c.zero,
-        ])
-        within := emit(mut m, 12, c.float_t, [
-            c.glsl,
-            40,
-            emit(mut m, 131, c.float_t, [c.one, emit(mut m, 136, c.float_t, [far, square])]),
-            c.zero,
-        ])
-        term := emit(mut m, 133, c.float_t, [
-            emit(mut m, 136, c.float_t, [rise, emit(mut m, 129, c.float_t, [far, least])]),
-            within,
-        ])
-        counted := emit(mut m, 184, c.bool_t, [there, c.one])
-        sum = emit(mut m, 129, c.float_t, [sum, emit(
-            mut m,
-            169,
-            c.float_t,
-            [counted, term, c.zero],
-        )])
-    # sum / 16 * radius * 2 * strength * fade, in that order.
-    mut shade := emit(mut m, 133, c.float_t, [sum, sixteenth])
-    for factor in [radius, two, strength, fade]
-        shade = emit(mut m, 133, c.float_t, [shade, factor])
+    consts := [two, half, four, widest, fiftieth, small, sixteenth, tiny, step, c3, c4, c7, c15]
+    wide_shade := crease_ring(
+        mut m,
+        c,
+        ring,
+        consts,
+        back,
+        sizes,
+        cx,
+        cy,
+        x,
+        y,
+        last_x,
+        last_y,
+        p,
+        n,
+        per,
+        radius,
+        strength,
+    )
+    # The tighter shade where things touch (std.gfx3d.61): the block's second
+    # vector after the matrix holds its strength and its radius.
+    tighter := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c1])])
+    contact := emit(mut m, 81, c.float_t, [tighter, 0])
+    tight_work := m.id()
+    tight_done := m.id()
+    touching := emit(mut m, 186, c.bool_t, [contact, c.zero])
+    m.op(247, [tight_done, 0])
+    m.op(250, [touching, tight_work, tight_done])
+    m.op(248, [tight_work])
+    tight_shade := crease_ring(
+        mut m,
+        c,
+        ring,
+        consts,
+        back,
+        sizes,
+        cx,
+        cy,
+        x,
+        y,
+        last_x,
+        last_y,
+        p,
+        n,
+        per,
+        emit(mut m, 81, c.float_t, [tighter, 1]),
+        contact,
+    )
+    m.op(62, [extra, tight_shade])
+    m.op(249, [tight_done])
+    m.op(248, [tight_done])
+    shade := emit(mut m, 129, c.float_t, [wide_shade, emit(mut m, 61, c.float_t, [extra])])
     kept := emit(mut m, 131, c.float_t, [c.one, emit(mut m, 12, c.float_t, [
         c.glsl,
         43,

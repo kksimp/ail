@@ -584,6 +584,16 @@ below, nothing is added. The light is as seen from where the surroundings
 were drawn, the same for every surface that faces the same way, and nothing
 shades it but ambient occlusion (std.gfx3d.45). *(ADR 1730)*
 
+**std.gfx3d.61** — `Occlusion.contact`, 0 by default, adds the contact shade:
+a second ring of std.gfx3d.45 of radius `radius * CONTACT_SHARE` (a quarter)
+and strength `contact`, whose shade is added to the first ring's before the
+share of light kept is taken. So the line where a thing meets the ground
+darkens within a quarter of `radius` while the wider shade stays soft. It has
+the first ring's limits: at most 48 pixels wide, fading out under 6. At 0 or
+below the frame is drawn as with `radius` and `strength` alone, at no cost;
+above 0 it doubles the samples of the occlusion pass. The strength and radius
+are floats 20 and 21 of `scene.occlusion_block`. *(ADR 1731)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -1267,4 +1277,30 @@ fn main() ! render.RenderError
     scene.items.push(gfx3d.Instance(mesh: box, at: origin, color: 0xffffff))
     img := r.render(scene, 64, 64)?
     print(img.width)
+```
+
+```ail rules=std.gfx3d.61
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    floor := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(0.0, -0.5, 0.0),
+        color: 0xffffff,
+        scale: gfx3d.v3(12.0, 1.0, 12.0),
+    )
+    crate := gfx3d.Instance(mesh: box, at: gfx3d.v3(0.0, 0.5, 0.0), color: 0xffffff)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0),
+        [floor, crate],
+        0x204060,
+    )
+    scene.occlusion = gfx3d.Occlusion(radius: 1.0)
+    soft := r.render(scene, 128, 128)?
+    scene.occlusion = gfx3d.Occlusion(radius: 1.0, contact: 1.5)
+    seated := r.render(scene, 128, 128)?
+    print(soft.pixel(64, 68) != seated.pixel(64, 68))
 ```
