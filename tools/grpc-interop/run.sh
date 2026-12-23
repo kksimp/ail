@@ -22,5 +22,7 @@ pid=$!
 for _ in $(seq 1 50); do [ -s "$work/pyport" ] && break; sleep 0.1; done
 "$work/client" "$(head -n1 "$work/pyport")"
 if command -v grpcurl >/dev/null; then
-  grpcurl -plaintext -d '' "127.0.0.1:$port" t.S/Nope 2>&1 | grep -q Unimplemented && echo "ok   grpcurl unimplemented"
+  # grpcurl exits with an error here, as it should; its text is what counts.
+  out=$(grpcurl -plaintext -d '' "127.0.0.1:$port" t.S/Nope 2>&1 || true)
+  grep -q Unimplemented <<< "$out" && echo "ok   grpcurl unimplemented"
 fi
