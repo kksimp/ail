@@ -54,6 +54,10 @@ the near plane is cut off. The CPU draws one sample a pixel.
 **std.gfx3d.8** — On macOS the GPU renderer is a Metal render pipeline with a
 depth buffer and 4 samples a pixel, so edges are smoothed and can differ from
 the CPU's; inside a face the colors agree within 2 in 255. *(ADR 1692)*
+On a GPU that draws in tiles (every Apple chip) the 4 samples of a frame that no
+later pass reads are kept in the tiles' own memory and take none of the
+machine's, 64 MB at 1920 by 1080; the picture is the same. `AIL_3D_TILE_MEMORY=0`
+turns that off, for comparison.
 
 **std.gfx3d.9** — `use std.gfx3d.viewport`: `new(id, w, h)` is a view in a
 `std.app` window. `node(ops)` is the canvas to put in the tree, with `ops` drawn
@@ -460,6 +464,23 @@ stays sharp into the distance. `n` is 1 (the default: off) to 16; the GPU rounds
 it down to a power of two and holds it to what the device allows. The renderers
 agree closely but not to the bit. *(ADR 1692)*
 
+**std.gfx3d.64** — Where a `Viewport` presents into a window of its own on
+Linux or Windows (std.gfx3d.10), `show` returns once the frame is given to the
+GPU, not once it is drawn, so the program builds the next frame while the GPU
+draws this one. At most one frame is under way: the next `show` waits for it,
+as does anything that changes or frees what it reads (a mesh or texture being
+replaced or removed, another `render`, a resize, `close`). `renderer.timings()`
+there is the last frame the GPU finished, one behind, and `none` after the first
+`show`. `render`, `render_to` and copied frames still wait for their own
+frame. On macOS a view's surface must not be shown before its frame is drawn,
+so a frame is given to the GPU by one `show` and shown at the host's next
+answer, one refresh later, when `tick` has waited for it; the first frame, and
+any frame while no surface is on screen, is waited for as before. That is one
+refresh more between a `show` and its picture where the program's work and the
+GPU's would have fitted one refresh together, and twice the frame rate where
+they would not. `Viewport.set_ahead(false)`, or `AIL_3D_FRAMES=wait` in the
+environment, makes every `show` wait for its frame instead. *(ADR 1692)*
+
 **std.gfx3d.35** — `view.resize(w, h)` makes the view `w` by `h` points from the
 next `show`. That `show` first lets go of everything made for the old size (the
 shared surfaces or mapping, on a Mac its IOSurfaces, the swapchain and overlay),
@@ -543,17 +564,23 @@ Air a distance `d` from the lamp glows by
 (0.05) times the lamp's reach: nothing at the reach and beyond. A pixel gains
 the lamp's color times its strength times `halo` times
 `halo_share(eye, towards, far, at, reach)`, which is that glow summed along
-the pixel's line of sight from the eye as far as the surface it shows, times
-`c / pi`: about 1 for a line through the lamp that meets nothing. So a halo is
-hidden by what stands in front of the lamp and lies over what is behind it. It
-is added to the pixel's finished color, after a grade (std.gfx3d.39) and fog
-(std.gfx3d.38), and before ambient occlusion and bloom (std.gfx3d.45, .46); a
-see-through item's pixel gains its own before it is laid over what is behind.
-Where no item is drawn the line has no end, and the halo is added to the
-background color or the sky (std.gfx3d.56). `scene.halos()` says whether any
-shows. A GPU draws the background under halos as one item more, as it does
-the sky, on a square whose mesh takes one handle of the renderer at the first
-such frame, on every backend. *(ADR 1729)*
+the pixel's line of sight from the eye as far as the solid surface it shows,
+or the far end of sight where it shows none, times `c / pi`: about 1 for a
+line through the lamp that meets nothing. So a halo is hidden by what stands
+in front of the lamp and lies over what is behind it, the background and the
+sky (std.gfx3d.56) too. A lamp whose strength times `halo` is under
+`HALO_LEAST` (0.002) has none. The halos are worked out as the shafts of
+light are (std.gfx3d.62): for one pixel in each `SHAFT_SHRINK` (4) by 4, on
+the line through the middle of the four by four, kept with how far that line
+goes; each pixel of the picture then takes the four of those around it, each
+by how near it lies and by `shaft_fit` of the two distances, so a halo does
+not run over the edge of something nearer. In that sum `c` is at least half
+the width of those four pixels at the lamp's distance (`halo_share`'s
+`spread`), with the share as much less at the lamp's middle: a far halo is as
+bright in all and does not flicker as the camera moves. They are added to the
+picture of the solid items after ambient occlusion (std.gfx3d.45) and before
+the see-through items, which are laid over them, and before bloom
+(std.gfx3d.46). `scene.halos()` says whether any shows. *(ADR 1729)*
 
 **std.gfx3d.57** — Shiny things can mirror the scene itself.
 `renderer.capture(scene, at, size: 128, near: 0.1)` draws the scene as it is
@@ -563,6 +590,11 @@ seen from `at`, six square pictures `size` pixels a side in the order
 scene's own ambient occlusion and bloom left out. Nothing nearer `at` than
 `near` is drawn, which leaves out a thing that stands there. It draws six
 frames and reads them back, so it is for now and then, not for every frame.
+`renderer.capture_side(scene, at, side, size: 128, near: 0.1)` is one of the
+six, `side` from 0 to 5, so that a game can draw one a frame and hand the six
+to `update_environment` after the last. A GPU keeps what it made for the
+frames of one other size, so the game's own frames build nothing again after
+a side.
 `Scene.reflections`, a handle of `add_environment`, is what shiny surfaces
 mirror in place of `environment`, at the copy their gloss asks for, while
 `environment` stays what `Scene.sky` shows (std.gfx3d.56);
@@ -593,6 +625,52 @@ the first ring's limits: at most 48 pixels wide, fading out under 6. At 0 or
 below the frame is drawn as with `radius` and `strength` alone, at no cost;
 above 0 it doubles the samples of the occlusion pass. The strength and radius
 are floats 20 and 21 of `scene.occlusion_block`. *(ADR 1731)*
+
+**std.gfx3d.62** — `Light.shafts`, 0 by default, lets the air show the sun's
+light: shafts where the sun comes past what casts shadows, and haze in the
+open. It needs `shadows` and a camera with an eye; `scene.shafts()` says
+whether it applies. After the solid items and ambient occlusion
+(std.gfx3d.45), and before the see-through items, the particles and bloom, the
+light is worked out from the frame's depth on a picture `SHAFT_SHRINK` (4)
+times smaller each way, rounded up. A texel `i`, `j` stands for the pixel
+`4i + 2`, `4j + 2` (the last, past the edge). That pixel's sight line is asked
+at `SHAFT_STEPS` (12) places, evenly spaced over its first
+`light.shaft_reach()` world units or as far as the surface it meets, whether
+the sun reaches the place: one texel of the shadow map (std.gfx3d.14, .43),
+with no softening. The first place lies `shaft_start(i, j)` of a step along,
+one of sixteen values over any 4 by 4 texels. The texel holds the share of
+places reached, times the length asked as a share of the reach, times
+`shaft_glare`, which is 0.25 across and away from the sun and rises to 1
+straight towards it; `light.shaft_light` is that times the sun's color,
+`diffuse` and `shafts`. `shaft_reach()` is `shadow_reach`, or `SHAFT_REACH`
+(60) without one.
+
+Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
+of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
+/ 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
+1, 1 and `f`, where `f` is `u`'s fraction, so every pixel takes four texels'
+worth each way and the sixteen starts even out. Each texel counts besides by
+`shaft_fit(far, near)`, `1 / (0.02 * far + |far - near|)`, of the pixel's own
+distance from the eye and the texel's, so the air's light before the sky does
+not run over the edge of something near. Texels past the picture's edge are
+the edge's. The light is added to what the pixel shows, after its grade and
+fog. Lamps' shadows take no part, and a see-through item is drawn over the
+light, not lit by the air before it. `scene.shaft_pass(w, h)` and
+`shaft_block(scene, lm)` are what a renderer works from. The renderers agree
+as closely as for ambient occlusion. *(ADR 1732)*
+
+**std.gfx3d.65** — `view.set_upscale(f)`, from 1 to 4 and 1 by default, draws
+the scene with `f` times fewer pixels each way from the next `show` and
+enlarges it to the view's size: `view.drawn_size()` is `pixel_size()` over
+`f`, rounded, at least 1 by 1, and `pixel_size()` does not change. Another
+factor is an error. The canvas's ops are drawn by the host at the window's
+own sharpness whatever the factor. Where `renderer.can_upscale()` (Metal on
+macOS 13 or later with an Apple GPU, by MetalFX's spatial scaler) the GPU
+enlarges the frame, which keeps edges sharper than stretching; elsewhere the
+host stretches the small frame over the canvas. A view the program presents
+to a window of its own (std.gfx3d.9) is drawn at its full size. A picture read
+with `render` or `render_to` has the size asked for and is never enlarged.
+`AIL_3D_METALFX=0` turns the GPU's enlarging off, for comparison. *(ADR 1737)*
 
 ## Examples
 
@@ -1303,4 +1381,34 @@ fn main() ! render.RenderError
     scene.occlusion = gfx3d.Occlusion(radius: 1.0, contact: 1.5)
     seated := r.render(scene, 128, 128)?
     print(soft.pixel(64, 68) != seated.pixel(64, 68))
+```
+
+```ail rules=std.gfx3d.62
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    roof := gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(6.0, 7.0, 2.0),
+        color: 0x404040,
+        scale: gfx3d.v3(12.0, 0.5, 22.0),
+    )
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.0, -12.0), gfx3d.v3(0.0, 2.0, 14.0), 60.0, 1.0),
+        [roof],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.0, -1.0, 0.1).unit(),
+        ambient: 0.0,
+        diffuse: 1.0,
+        shadows: true,
+        shafts: 2.0,
+    )
+    img := r.render(scene, 128, 128)?
+    # The air under the roof is darker than the air in the sun.
+    print(img.pixel(20, 60) != img.pixel(100, 60))
 ```

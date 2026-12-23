@@ -1930,6 +1930,33 @@ fn main()
     print("{a.len()} {r.xs.len()}")
 ```
 
+**native.sroa.5** — A field of struct type lies in place in its struct
+(mem.layout.6), and a read or write of a field inside it (`b.fwd.z`) uses the
+outer struct's own address with the two offsets added. So a struct with struct
+fields is followed by native.sroa.1 and 2 and native.stack.1 and 2 as one of
+plain fields is: a local one may have no object, and a result may be built in
+the caller's frame. The bytes read and written are the same; nothing a program
+can observe changes. `AIL_OPT_OFF=fieldbase` turns it off. *(ADR 1726)*
+
+```ail rules=native.sroa.5
+struct V
+    x float
+    y float
+
+struct Box
+    low V
+    high V
+
+fn grow(b Box, by float) Box
+    Box(low: V(x: b.low.x - by, y: b.low.y - by), high: V(x: b.high.x + by, y: b.high.y + by))
+
+fn main()
+    a := Box(low: V(x: 0.0, y: 0.0), high: V(x: 1.0, y: 2.0))
+    mut b := grow(a, 0.5)
+    b.high.y = 9.0
+    print("{a.high.y} {b.low.x} {b.high.y}")
+```
+
 **native.stack.1** — A struct built in a function that nothing but calls and
 field accesses ever sees may live in the function's frame, not the heap: when
 every use is a field read or write, or an argument for a parameter that the
@@ -2044,6 +2071,68 @@ fn main()
     for i in 0..10
         v := V.Num(i.to_float())
         total += weight(v)
+    print(total)
+```
+
+**native.stack.7** — native.stack.2 holds for a function that returns a tuple
+too. When a slot of the returned struct or tuple is always filled with an
+object the function builds for that slot and otherwise only reads, writes or
+lends (`(a.unit(), b.unit())`), that object is a part of the result and the
+caller provides it as well. The result lives in the caller's frame as
+native.stack.2 says; a part lives there too when the result does, the caller
+lends the result to no call and only reads, writes or lends that part when it
+takes it out, and is allocated as before otherwise. Tuple results and parts
+count against a frame limit of their own, so they push no struct result out of
+the frame. A function whose result is handed over at a join, or whose result
+and parts exceed the frame's limit, has no parts. `AIL_OPT_OFF=sretparts` turns the
+parts off. *(ADR 1727)*
+
+```ail rules=native.stack.7
+struct V
+    x float
+    y float
+
+fn ends(a float, n int) (V, V)
+    mut s := 0.0
+    for k in 0..n
+        s += a + k.to_float()
+    (V(x: a, y: s), V(x: s, y: a))
+
+fn main()
+    mut kept := List[V]()
+    mut total := 0.0
+    for i in 0..3
+        low, high := ends(i.to_float(), 4)
+        total += low.y + high.x
+        kept.push(high)
+    print("{total} {kept[2].x}")
+```
+
+**native.stack.8** — native.stack.1 holds for a struct that is handed to a
+block parameter as well (a value picked in a branch, `p := if c then A(..)
+else B(..)`), when the parameter, and every parameter it is handed on to, is
+itself only read, written or lent. The object's place in the frame is fixed,
+so this applies only when the code that builds the object cannot run again
+while such a parameter still holds the object built there before: a value
+carried round a loop and read after the next one is built stays on the heap.
+Tuples that meet at a block parameter are replaced under native.sroa.2 as
+structs are. *(ADR 1727)*
+
+```ail rules=native.stack.8
+struct V
+    x float
+    y float
+
+fn dot(a V, b V) float
+    a.x * b.x + a.y * b.y
+
+fn main()
+    mut prev := V(x: 0.0, y: 0.0)
+    mut total := 0.0
+    for i in 0..5
+        cur := if i % 2 == 0 then V(x: i.to_float(), y: 1.0) else V(x: 1.0, y: i.to_float())
+        total += dot(prev, cur)
+        prev = cur
     print(total)
 ```
 

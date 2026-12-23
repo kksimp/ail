@@ -776,6 +776,73 @@ fn haloed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         for x, y in [(140, 60), (250, 5), (40, 110)]
             print("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()} {near(a.pixel(x, y), b.pixel(x, y))}")
 
+## Shafts of light (std.gfx3d.62): posts between the eye and a low sun, over a
+## floor and the bare background, a pane of glass before them, with one shadow
+## map and with three steps, plain and under fog, a grade, ambient occlusion
+## and bloom. The GPU and the CPU agree, and the air shows the sun.
+fn shafted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    box := gpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    _ := cpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut items := [gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(0.0, -0.5, 0.0),
+        color: 0x506050,
+        scale: gfx3d.v3(40.0, 1.0, 40.0),
+    )]
+    for k in 0..6
+        items.push(gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(-5.0 + k.to_float() * 2.0, 4.0, -6.0),
+            color: 0x403020,
+            scale: gfx3d.v3(0.8, 8.0, 0.8),
+        ))
+    items.push(gfx3d.Instance(
+        mesh: box,
+        at: gfx3d.v3(2.0, 1.5, 3.0),
+        color: 0x4080ff,
+        alpha: 0.5,
+        scale: gfx3d.v3(2.0, 2.0, 0.1),
+    ))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.6, 8.0), gfx3d.v3(0.0, 3.0, -6.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, items, 0x203040)
+    for steps in [1, 3]
+        for dressed in [false, true]
+            scene.light = gfx3d.Light(
+                dir: gfx3d.v3(0.1, -0.5, 1.0).unit(),
+                ambient: 0.3,
+                diffuse: 0.8,
+                shadows: true,
+            )
+            if steps > 1
+                scene.light.shadow_reach = 40.0
+                scene.light.shadow_steps = steps
+            scene.fog = if dressed then gfx3d.Fog(color: 0x8090a0, density: 0.01) else none
+            scene.grade = if dressed then gfx3d.Grade(exposure: 1.1) else none
+            # With the passes they share a frame with, too.
+            scene.occlusion = if dressed then gfx3d.Occlusion(radius: 0.5) else none
+            scene.bloom = if dressed then gfx3d.Bloom(threshold: 0.7) else none
+            plain := gpu.render(scene, 256, 256)?
+            flat := cpu.render(scene, 256, 256)?
+            scene.light.shafts = 0.4
+            a := gpu.render(scene, 256, 256)?
+            b := cpu.render(scene, 256, 256)?
+            mut off := 0
+            mut before := 0
+            mut brighter := 0
+            for y in 0..256
+                for x in 0..256
+                    if not near(a.pixel(x, y), b.pixel(x, y))
+                        off += 1
+                    if not near(plain.pixel(x, y), flat.pixel(x, y))
+                        before += 1
+                    if not near(a.pixel(x, y), plain.pixel(x, y))
+                        brighter += 1
+            print("shafts of light (steps {steps}, fog, grade, occlusion and bloom {dressed}): {off} of 65536 pixels differ, {before} without them {off < before + 800}")
+            print("  the air shows in {brighter} pixels {brighter > 30000}")
+            # The sky above the posts, and the floor in a post's shadow.
+            for x, y in [(128, 20), (128, 240)]
+                print("  at {x},{y}: gpu {a.pixel(x, y).to_hex()} cpu {b.pixel(x, y).to_hex()} {near(a.pixel(x, y), b.pixel(x, y))}")
+
 ## Colored walls around a mirror box (std.gfx3d.57): the six pictures
 ## `capture` draws from the middle, then the box mirroring them as
 ## `reflections` while the sky shows other surroundings.
@@ -809,6 +876,22 @@ fn reflected(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderEr
                 if not near(a[side].pixel(x, y), b[side].pixel(x, y))
                     off += 1
         print("capture, side {side}: {off} of 4096 pixels differ {off < 250}, middle gpu {a[side].pixel(32, 32).to_hex()} cpu {b[side].pixel(32, 32).to_hex()}")
+    # A side a frame between a game's own frames: the same pictures, and the
+    # frames of the game's size, with their passes, come out as before.
+    mut full := scene
+    full.occlusion = gfx3d.Occlusion(radius: 0.6)
+    full.bloom = gfx3d.Bloom()
+    before := gpu.render(full, 256, 256)?
+    mut sides := true
+    mut frames := true
+    for side in 0..6
+        one := gpu.capture_side(scene, origin, side, size: 64)?
+        if one.pixels != a[side].pixels
+            sides = false
+        if gpu.render(full, 256, 256)?.pixels != before.pixels
+            frames = false
+    print("capture, a side a frame: the same sides {sides}")
+    print("capture, a side a frame: the frames between unchanged {frames}")
     mut faces := List[image.Image]()
     for color in [0x404060ff, 0x406040ff, 0x8090c0ff, 0x302010ff, 0x604040ff, 0x505050ff]
         face := image.solid(16, 16, color) else err
@@ -1746,6 +1829,7 @@ fn main() ! render.RenderError
     lamp_shadowed(mut gpu, mut cpu)?
     haloed(mut gpu, mut cpu)?
     reflected(mut gpu, mut cpu)?
+    shafted(mut gpu, mut cpu)?
     low_floor(mut gpu, mut cpu)?
     mapped(mut gpu, mut cpu)?
     cut(mut gpu, mut cpu)?

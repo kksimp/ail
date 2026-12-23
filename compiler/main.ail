@@ -1034,6 +1034,10 @@ fn lower_file_sources(path_arg str, rt ast.Program?, std str, over str, mode str
     for src in srcs
         for n in syntax.generic_names(syntax.lex(src.text).tokens).sorted()
             generics.add(n)
+    # The prelude's too: `Heap[int]()` in a file that also names `ordcoll.OrdMap[...]`.
+    mut known := prelude_generic_names()
+    for n in generics.sorted()
+        known.add(n)
     for i in 0..srcs.len()
         if srcs[i].path != "<prelude>" and [
             n
@@ -1044,7 +1048,7 @@ fn lower_file_sources(path_arg str, rt ast.Program?, std str, over str, mode str
             mut implicit := Set[str]()
             for u in kept_uses
                 implicit.add(if a := u.alias then a.name else u.path[u.path.len() - 1].name)
-            srcs[i] = parse_aliased(srcs[i].module, srcs[i].path, srcs[i].text, generics, implicit)
+            srcs[i] = parse_aliased(srcs[i].module, srcs[i].path, srcs[i].text, known, implicit)
             srcs[i].prog.uses.extend(kept_uses)
     # Imports name modules by their place in the program (`shapes` in package
     # `geo` is `geo.shapes`), keeping the name the file uses for them.

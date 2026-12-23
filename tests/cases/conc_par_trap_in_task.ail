@@ -1,0 +1,49 @@
+# conc.task.6, conc.par.11: a trap in a parallel loop of a spawned task is the task's trap,
+# however many of its chunks trap (#3158).
+fn all_trap(n int) int
+    ys := [i for i in 0..10]
+    zs := [ys[i + 10] par for i in 0..n]
+    zs.len()
+
+fn last_traps(n int) int
+    ys := [i for i in 0..n - 1]
+    zs := [ys[i] par for i in 0..n]
+    zs.len()
+
+# Iterations that ran can't be undone, so this loop is not run again in order (conc.atomic.6).
+fn counted(n int) int
+    ys := [7 for _ in 0..10]
+    total := Atomic(0)
+    par for i in 0..n
+        total.add(ys[i + 10])
+    total.load()
+
+fn all_text(n int) str
+    t := spawn all_trap(n)
+    v := t.wait() else err
+        return "{err}"
+    "no trap: {v}"
+
+fn last_text(n int) str
+    t := spawn last_traps(n)
+    v := t.wait() else err
+        return "{err}"
+    "no trap: {v}"
+
+fn counted_text(n int) str
+    t := spawn counted(n)
+    v := t.wait() else err
+        return "{err}"
+    "no trap: {v}"
+
+fn main()
+    print(all_text(50))
+    print(last_text(1000))
+    print(counted_text(400))
+    # The regions after a trapped one run as usual.
+    mut seen := Set[str]()
+    for k in 0..200
+        seen.add(all_text(64 + k))
+    print(seen.len())
+    good := [i * 2 par for i in 0..1000]
+    print(good.sum())

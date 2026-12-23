@@ -83,11 +83,19 @@ pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
         mut device := gpu
         device.replace(handle, mesh)
         self.gpu = device
+    # The device is stored back before an error leaves: after a call that
+    # failed it is as that call left it, which the copy taken out no longer
+    # describes. Written so that the compiler changes it in place.
+    mut why := ""
+    mut failed := false
     if found := self.vk
         mut other := found
         other.replace(handle, mesh) else err
-            return RenderError(why: err.why)
+            failed = true
+            why = err.why
         self.vk = other
+    if failed
+        return RenderError(why: why)
 
 ## Frees the mesh of `handle`; instances that still name it draw nothing
 ## (std.gfx3d.20).
@@ -99,16 +107,25 @@ pub fn Renderer.remove_mesh(mut self, handle int) ! RenderError
 pub fn Renderer.add_shader(mut self, shader gfx3d.Shader) int ! RenderError
     if (self.gpu != none or self.vk != none) and shader.code.len() == 0
         return RenderError(why: "std.gfx3d.41: make the shader with `gfx3d.shader(name_of_a_function)`")
+    code := shader.code
+    mut why := ""
+    mut failed := false
     if gpu := self.gpu
         mut device := gpu
-        device.add_shader(shader.code) else err
-            return RenderError(why: err.why)
+        device.add_shader(code) else err
+            failed = true
+            why = err.why
         self.gpu = device
+    if failed
+        return RenderError(why: why)
     if found := self.vk
         mut other := found
-        other.add_shader(shader.code) else err
-            return RenderError(why: err.why)
+        other.add_shader(code) else err
+            failed = true
+            why = err.why
         self.vk = other
+    if failed
+        return RenderError(why: why)
     self.shaders.push(shader)
     self.shaders.len() - 1
 
@@ -142,7 +159,8 @@ pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
 ## mirror the scene itself (std.gfx3d.57). Nothing nearer `at` than `near` is
 ## drawn, which leaves out a thing standing there. The scene's camera,
 ## ambient occlusion and bloom play no part. Six frames are drawn and read
-## back: for now and then, not for every frame.
+## back: for now and then, not for every frame. `capture_side` draws one of
+## them, for a game that spreads the six over as many frames.
 pub fn Renderer.capture(
     mut self,
     scene gfx3d.Scene,
@@ -151,25 +169,41 @@ pub fn Renderer.capture(
     near float = 0.1,
 ) List[image.Image] ! RenderError
     requires size > 0 and near > 0.0 and near < 1000.0
+    mut faces := List[image.Image]()
+    for side in 0..6
+        faces.push(self.capture_side(scene, at, side, size: size, near: near)?)
+    faces
+
+## Side `side` of what `capture` draws, 0 to 5 in the order `add_environment`
+## takes: one frame drawn and read back, so that a game can draw one side a
+## frame and hand the six to `update_environment` after the last
+## (std.gfx3d.57). A GPU keeps what it made for the frames of the game's own
+## size meanwhile.
+pub fn Renderer.capture_side(
+    mut self,
+    scene gfx3d.Scene,
+    at gfx3d.Vec3,
+    side int,
+    size int = 128,
+    near float = 0.1,
+) image.Image ! RenderError
+    requires side >= 0 and side < 6
+    requires size > 0 and near > 0.0 and near < 1000.0
     mut seen := scene
     seen.occlusion = none
     seen.bloom = none
-    mut faces := List[image.Image]()
-    for side in 0..6
-        seen.camera = gfx3d.cube_camera(at, side, near: near)
-        drawn := self.render(seen, size, size)?
-        # A side of the surroundings is the view turned left to right.
-        mut px := List[u8]()
-        px.reserve(size * size * 4)
-        for y in 0..size
-            for x in 0..size
-                from := (y * size + size - 1 - x) * 4
-                for k in 0..4
-                    px.push(drawn.pixels[from + k])
-        face := image.image(size, size, bytes.from_list(px)) else err
-            return RenderError(why: err.why)
-        faces.push(face)
-    faces
+    seen.camera = gfx3d.cube_camera(at, side, near: near)
+    drawn := self.render(seen, size, size)?
+    # A side of the surroundings is the view turned left to right.
+    mut px := List[u8]()
+    px.reserve(size * size * 4)
+    for y in 0..size
+        for x in 0..size
+            from := (y * size + size - 1 - x) * 4
+            for k in 0..4
+                px.push(drawn.pixels[from + k])
+    image.image(size, size, bytes.from_list(px)) else err
+        return RenderError(why: err.why)
 
 ## Replaces the surroundings `handle` by six new pictures, on the GPU too
 ## (std.gfx3d.57).
@@ -233,11 +267,16 @@ fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture) ! RenderError
         mut device := gpu
         device.replace_texture(handle, tex)
         self.gpu = device
+    mut why := ""
+    mut failed := false
     if found := self.vk
         mut other := found
         other.replace_texture(handle, tex) else err
-            return RenderError(why: err.why)
+            failed = true
+            why = err.why
         self.vk = other
+    if failed
+        return RenderError(why: why)
 
 ## Leaves `item` naming only textures that are what each field takes: layers
 ## where `layers` points, single pictures elsewhere. A see-through or bent item
@@ -319,7 +358,7 @@ fn Renderer.detail(self, mut shown gfx3d.Scene)
             shown.items[i].mesh = wanted
 
 ## Whether `scene` is drawn other than as it is given: with levels of detail,
-## with something `clean` would take off it, with a sky, halos or lamp shadows. A scene
+## with something `clean` would take off it, with a sky or lamp shadows. A scene
 ## that is not is drawn with no copy made of it, which for a large one costs milliseconds
 ## a frame; that a renderer holds layers, surroundings or shaders does not by itself
 ## ask for the copy.
@@ -333,12 +372,6 @@ fn Renderer.changes(mut self, scene gfx3d.Scene) bool
         if not self.surrounds(t)
             return true
     if scene.lamp_shadows() > 0
-        return true
-    if scene.halos()
-        if self.sky_square == none
-            # The square halos glow on over the background (std.gfx3d.59), on
-            # every backend, so that mesh handles are the same on all.
-            self.sky_square = self.add_mesh(gfx3d.sky_square())
         return true
     for group in scene.particles
         if t := group.texture
@@ -406,9 +439,8 @@ fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
     if shown.lamp_shadows() > 0
         # The lamps that cast shadows come first (std.gfx3d.58).
         shown.light.points = shown.lamps_in_order()
-    # A GPU draws the sky, or the background under halos, as one item more;
-    # the CPU paints them (std.gfx3d.56, .59).
-    if (shown.sky or shown.halos()) and self.backend() != "software"
+    # A GPU draws the sky as one item more; the CPU paints it (std.gfx3d.56).
+    if shown.sky and self.backend() != "software"
         if square := self.sky_square
             if item := shown.sky_item(square)
                 shown.items.push(item)
@@ -519,19 +551,31 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
 
 ## Draws `scene_shown`, which is `Renderer.live` of the scene asked for.
 fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! RenderError
+    # The device is stored back before an error leaves: after a call that
+    # failed it is as that call left it, which the copy taken out no longer
+    # describes. Written so that the compiler changes it in place.
+    mut why := ""
+    mut failed := false
+    mut drawn := false
     if gpu := self.gpu
         mut device := gpu
         device.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
-            return RenderError(why: err.why)
-        self.gpu = device
+            failed = true
+            why = err.why
         self.last = device.timings
-        return
+        self.gpu = device
+        drawn = true
     if found := self.vk
         mut other := found
         other.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
-            return RenderError(why: err.why)
-        self.vk = other
+            failed = true
+            why = err.why
         self.last = other.timings
+        self.vk = other
+        drawn = true
+    if failed
+        return RenderError(why: why)
+    if drawn
         return
     px := self.rasterize(scene_shown, w, h)
     unsafe
@@ -562,16 +606,25 @@ pub fn Renderer.can_present(self) bool
 
 ## Presents into the native window `handle` from now on, `w` by `h` frames.
 pub fn Renderer.attach(mut self, handle int, display str, w int, h int) ! RenderError
-    mut device := self.vk else return RenderError(why: "std.gfx3d.9: there is no GPU")
-    device.attach(handle, display, w, h) else err
-        return RenderError(why: err.why)
-    self.vk = device
+    if self.vk == none
+        return RenderError(why: "std.gfx3d.9: there is no GPU")
+    mut why := ""
+    mut failed := false
+    if found := self.vk
+        mut other := found
+        other.attach(handle, display, w, h) else err
+            failed = true
+            why = err.why
+        self.vk = other
+    if failed
+        return RenderError(why: why)
 
 ## Lets go of the attached window.
 pub fn Renderer.detach(mut self)
-    mut device := self.vk else return
-    device.detach()
-    self.vk = device
+    if found := self.vk
+        mut other := found
+        other.detach()
+        self.vk = other
 
 ## Replaces what lies over the window's frames with the premultiplied BGRA
 ## pixels at `src`, of the frame's size.
@@ -579,35 +632,88 @@ pub fn Renderer.set_overlay(self, src *u8)
     device := self.vk else return
     device.set_overlay(src)
 
+## Presents `scene_shown`, which is `Renderer.live` of the scene asked for.
+fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
+    mut why := ""
+    mut failed := false
+    if found := self.vk
+        mut other := found
+        other.present(self.meshes, self.textures, scene_shown) else err
+            failed = true
+            why = err.why
+        self.last = other.timings
+        self.vk = other
+    if failed
+        return RenderError(why: why)
+
 ## Draws `scene` into the attached window, with no copy through the program.
 pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
-    mut device := self.vk else return RenderError(why: "std.gfx3d.9: there is no GPU")
+    if self.vk == none
+        return RenderError(why: "std.gfx3d.9: there is no GPU")
     if self.changes(scene)
-        device.present(self.meshes, self.textures, self.live(scene)) else err
-            return RenderError(why: err.why)
-    else
-        device.present(self.meshes, self.textures, scene) else err
-            return RenderError(why: err.why)
-    self.vk = device
-    self.last = device.timings
+        return self.show(self.live(scene))?
+    self.show(scene)?
 
-## Draws `scene` into `target`, with no copy through the program.
+## Whether `render_shared` can draw a scene smaller than its target and
+## enlarge it (std.gfx3d.65): Metal with MetalFX, macOS 13 and later.
+pub fn Renderer.can_upscale(self) bool
+    device := self.gpu else return false
+    device.enlarges
+
+## The frame `render_shared` gave the GPU with `ahead` and has not waited for
+## (std.gfx3d.64): its command buffer for `metal.keep_flight` and
+## `metal.landed`, or 0.
+pub fn Renderer.under_way(self) int
+    device := self.gpu else return 0
+    device.under_way()
+
+## Draws `scene`, `w` by `h`, into `target`, with no copy through the program.
+## A larger `target` gets the picture enlarged, where `can_upscale()`. With
+## `ahead` the call returns once the GPU has the frame, and `target` must not
+## be shown before `under_way()` has finished (std.gfx3d.64).
 pub fn Renderer.render_shared(
     mut self,
     scene gfx3d.Scene,
     w int,
     h int,
     target metal.Shared,
+    ahead bool = false,
 ) ! RenderError
-    mut device := self.gpu else return RenderError(why: "std.gfx3d.9: there is no GPU")
+    if self.gpu == none
+        return RenderError(why: "std.gfx3d.9: there is no GPU")
     if self.changes(scene)
-        device.draw_shared(self.meshes, self.textures, self.live(scene), w, h, target) else err
-            return RenderError(why: err.why)
-    else
-        device.draw_shared(self.meshes, self.textures, scene, w, h, target) else err
-            return RenderError(why: err.why)
-    self.gpu = device
-    self.last = device.timings
+        return self.share(self.live(scene), w, h, target, ahead)?
+    self.share(scene, w, h, target, ahead)?
+
+## Draws `scene_shown`, which is `Renderer.live` of the scene asked for, into
+## a shared surface.
+fn Renderer.share(
+    mut self,
+    scene_shown gfx3d.Scene,
+    w int,
+    h int,
+    target metal.Shared,
+    ahead bool,
+) ! RenderError
+    mut why := ""
+    mut failed := false
+    if gpu := self.gpu
+        mut device := gpu
+        device.draw_shared(
+            self.meshes,
+            self.textures,
+            scene_shown,
+            w,
+            h,
+            target,
+            ahead: ahead,
+        ) else err
+            failed = true
+            why = err.why
+        self.last = device.timings
+        self.gpu = device
+    if failed
+        return RenderError(why: why)
 
 ## `scene` as a `w` by `h` picture.
 pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError

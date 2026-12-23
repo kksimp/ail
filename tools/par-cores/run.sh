@@ -12,7 +12,8 @@ trap 'rm -rf "$tmp"' EXIT
 ./ail build tools/par-cores/par.ail -o "$tmp/par"
 bad=0
 check() { # tree expected-suffix
-  out=$(AIL_CPU_SYSFS="$1" AIL_PAR_LOG=1 "$tmp/par" 2>&1 >/dev/null | head -1)
+  out=$(AIL_CPU_SYSFS="$1" AIL_PAR_LOG=1 "$tmp/par" 2>&1 >/dev/null)
+  out=${out%%$'\n'*}
   case "$out" in
     *"$2") ;;
     *) echo "par-cores: tree '$1' wanted '$2', got: $out"; bad=1 ;;

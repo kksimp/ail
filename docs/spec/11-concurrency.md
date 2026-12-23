@@ -85,7 +85,7 @@ functions a loop body calls, makes a `for` loop not proven independent
 may run on the pool (`conc.par.8`): iterations then update the one cell in
 any order. Iterations that already ran can't be undone, so if one traps
 the loop reports that trap instead of running again in order
-(`conc.par.11`). A task that calls atomic methods but has no other
+(`conc.par.11`); in a spawned task it is the task's trap (`conc.task.6`). A task that calls atomic methods but has no other
 ordering effect may still run on its own thread (`conc.par.10`).
 *(ADR 0320)*
 

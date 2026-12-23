@@ -15,7 +15,8 @@
 ##   +48 index  (mask + 1) * 8 bytes: 0 empty, else entry number + 1
 ##   +56 vmode  0 plain values, 1 lists (copied on copy), 2 maps and sets
 ##   +64 vinfo  vmode 1: nesting depth * 256 + element bytes
-##   +72 lastkey, +80 laste: the last key found or added and its entry (0: none)
+##   +72 lastkey, +80 laste: the last key found or added and its entry (0: none);
+##       for a key with a shape only a hint, `map_same` compares it
 ##   +88 misskey, +96 misshash: the last key a probe missed and its hash, so
 ##       the insert that follows does not hash it again (ADR 0936)
 ##   +104 shift: a hash's index slot is `hash >> shift`, its top bits (ADR 1148)
@@ -514,11 +515,17 @@ fn map_ins_word(m int, k int, v int) int
     store64(m + 80, e)
     0
 
+## Whether the last key found, at the address of `k`, is still its entry's key: a list, tuple,
+## struct or enum may have been changed in place since (own.val.1). The compare costs no hash.
+fn map_same(m int, k int) bool
+    kind := load64(m + 32)
+    kind <= 15 or shape_eq(kind, 0, load64(load64(m + 80) + 8), k)
+
 ## `get` then assignment on one key is the common pattern: the entry of the
 ## last key found or added is remembered, so the second lookup skips the
 ## hash and the probe. A rebuild or a removal forgets it.
 fn map_find(m int, k int) int
-    if load64(m + 80) != 0 and load64(m + 72) == k
+    if load64(m + 80) != 0 and load64(m + 72) == k and map_same(m, k)
         return load64(m + 80)
     kind := load64(m + 32)
     if map_word_kind(kind)
@@ -665,7 +672,7 @@ fn map_ent(m int, i int) int
 fn map_set(m int, k int, v int)
     # The key just found by `get` is remembered: store without a call.
     c := load64(m + 80)
-    if c != 0 and load64(m + 72) == k
+    if c != 0 and load64(m + 72) == k and map_same(m, k)
         if store_wb_on()
             store_wb_at(c + 16)
         store64(c + 16, v)

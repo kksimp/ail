@@ -4496,8 +4496,9 @@ the trailing blank lines too. *(ADR 1090)*
 what to write instead; it never reads such text another way. Refused: anchors
 (`&a`), aliases (`*a`), tags (`!t`), merge keys (`<<`), complex keys (`?`),
 directives (`%`), explicit block indentation indicators (`|2`), several
-documents in the text, multi-line plain or quoted scalars, and a map that
-starts on its key's line (`a: b: c`). *(ADR 1090)*
+documents in the text, multi-line plain or quoted scalars outside `[...]` and
+`{...}` (inside, a line break folds to a space and a blank line to a line
+break), and a map that starts on its key's line (`a: b: c`). *(ADR 1090)*
 
 **std.yaml.8** — Indentation is spaces. A tab in the indentation fails.
 *(ADR 1090)*
@@ -4555,10 +4556,11 @@ dash's line (`- key: v`). Details: [below](#more-on-stdyaml11). *(ADR 1257)*
 string, and in `"..."` otherwise: empty or with outer blanks, one that
 resolves to another type (`"no"`, `"3"`, `"null"`), one that starts with an
 indicator (`-?:,[]{}#&*!|>'"%@` or `` ` `` or `.`), holds `: ` or ` #`, ends in
-`:`, holds a control character, or, inside `[...]` or `{...}`, holds `,[]{}`.
+`:`, holds a control character (U+0000-U+001F, U+007F-U+009F), U+2028, U+2029,
+U+FEFF, U+FFFE or U+FFFF, or, inside `[...]` or `{...}`, holds `,[]{}`.
 `yes`, `no`, `on` and `off` in any case are quoted too, for readers that take
-them as booleans. Keys follow the same rule. Inside quotes `"`, `\` and the
-control characters are escaped. A string with a line break is written on one
+them as booleans. Keys follow the same rule. Inside quotes `"`, `\` and those
+control and special characters are escaped. A string with a line break is written on one
 line with `\n`. *(ADR 1257)*
 
 **std.yaml.13** — A `Num` that is whole and below 1e15 in size is written

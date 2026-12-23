@@ -106,19 +106,39 @@ fn stack_objects(mut f Func, sum Map[str, List[bool]]) bool
                     found = true
     if not found
         return false
+    # An object may also be handed to a block's parameter (a value picked in a branch): `carries[p]` says
+    # that parameter `p` may hold one. A parameter is held to the same uses as the object.
+    mut carries := [false for _ in 0..n]
+    mut joined := false
+    mut grew := true
+    while grew
+        grew = false
+        for blk in f.blocks
+            t := blk.term
+            for e in 0..t.targets.len()
+                ps := f.blocks[t.targets[e]].params
+                for j in 0..t.args[e].len()
+                    a := t.args[e][j]
+                    if (size[a] > 0 or carries[a]) and not carries[ps[j]]
+                        carries[ps[j]] = true
+                        joined = true
+                        grew = true
     mut bad := [false for _ in 0..n]
     for blk in f.blocks
         for i in blk.insts
             for j in 0..i.argc()
                 v := i.arg(j)
-                if v < 0 or size[v] == 0
+                if v < 0 or size[v] == 0 and not carries[v]
                     continue
                 lent := i.op == "call" and st_call_borrows(sum, i.name, j)
                 if not (((i.op == "load" or i.op == "store") and j == 0) or lent)
                     bad[v] = true
-        for v in blk.term.uses()
-            if size[v] > 0
-                bad[v] = true
+        if blk.term.cond >= 0
+            bad[blk.term.cond] = true
+        if blk.term.value >= 0
+            bad[blk.term.value] = true
+    if joined
+        stack_joins(f, size, carries, mut bad)
     mut words := 0
     mut take := [false for _ in 0..n]
     for v in 0..n
@@ -147,3 +167,87 @@ fn stack_objects(mut f Func, sum Map[str, List[bool]]) bool
                 out.push(i)
         f.blocks[b].insts = out
     true
+
+## Objects that meet at a block's parameter (native.stack.8). `bad[v]` comes in set for every object and
+## parameter with a use the frame can't serve; it goes out set as well for every object that reaches such a
+## parameter, and for every object whose frame words could be written again while a parameter still holds
+## the object made there before: an object's place in the frame is fixed, so the code that makes it must not
+## run while a parameter it reached is still to be read. That is so when its block is the parameter's own, or
+## one from which a use of the parameter is reached without passing the parameter's block.
+fn stack_joins(f Func, size List[int], carries List[bool], mut bad List[bool])
+    n := f.vals.len()
+    nb := f.blocks.len()
+    # into[p]: the values handed to parameter p.
+    mut into := Map[int, List[int]]()
+    mut preds := [List[int]() for _ in 0..nb]
+    for b in 0..nb
+        t := f.blocks[b].term
+        for e in 0..t.targets.len()
+            preds[t.targets[e]].push(b)
+            ps := f.blocks[t.targets[e]].params
+            for j in 0..t.args[e].len()
+                if carries[ps[j]]
+                    mut xs := into.get(ps[j]) else List[int]()
+                    xs.push(t.args[e][j])
+                    into[ps[j]] = xs
+    mut home := [-1 for _ in 0..n]
+    for b in 0..nb
+        for p in f.blocks[b].params
+            home[p] = b
+        for i in f.blocks[b].insts
+            if i.dst >= 0
+                home[i.dst] = b
+    # A parameter with a use the frame can't serve spoils what it is handed, and so on back.
+    mut grew := true
+    while grew
+        grew = false
+        for p in into.keys()
+            if not bad[p]
+                continue
+            for a in into[p]
+                if not bad[a] and (size[a] > 0 or carries[a])
+                    bad[a] = true
+                    grew = true
+    # The blocks that read each such parameter, its own left out.
+    mut readers := Map[int, List[int]]()
+    for b in 0..nb
+        mut vs := f.blocks[b].term.uses()
+        for i in f.blocks[b].insts
+            for j in 0..i.argc()
+                vs.push(i.arg(j))
+        for v in vs
+            if v >= 0 and carries[v] and not bad[v] and home[v] != b
+                mut bs := readers.get(v) else List[int]()
+                if bs.len() == 0 or bs[bs.len() - 1] != b
+                    bs.push(b)
+                    readers[v] = bs
+    none_in := List[int]()
+    for p in into.keys()
+        if bad[p]
+            continue
+        # The blocks at whose start p is still to be read.
+        mut live := [false for _ in 0..nb]
+        mut work := readers.get(p) else List[int]()
+        for b in work
+            live[b] = true
+        while work.len() > 0
+            b := work.pop() else break
+            for q in preds[b]
+                if q != home[p] and not live[q]
+                    live[q] = true
+                    work.push(q)
+        # Every object that reaches p, through other parameters too.
+        mut seen := Set[int]()
+        mut pending := [p]
+        while pending.len() > 0
+            x := pending.pop() else break
+            handed := into.get(x) else none_in
+            for a in handed
+                if seen.contains(a)
+                    continue
+                seen.add(a)
+                if size[a] > 0
+                    if home[a] == home[p] or live[home[a]]
+                        bad[a] = true
+                elif carries[a]
+                    pending.push(a)

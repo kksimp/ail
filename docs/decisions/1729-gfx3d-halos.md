@@ -46,8 +46,31 @@ The halo is added to the finished color, after the grade and fog, like bloom: it
 
 ## Consequences
 
-- A scene with a halo draws one item more on a GPU and is copied once a frame to add it; every pixel pays two
-  arctangents per lamp with a halo that its line passes.
-- The first frame with a halo takes one mesh handle of the renderer when no surroundings were added before.
-- A see-through item's own halo is laid over the halo behind it by its alpha, as fog is.
+- As first built (see the amendment below for what replaced these): a scene with a halo drew one item more on a
+  GPU and was copied once a frame to add it, every pixel paid two arctangents per lamp, the first frame with a halo
+  took one mesh handle, and a see-through item's own halo was laid over the halo behind it.
 - A camera that sees along parallel lines has no halos.
+
+## Amended 2026-12-23: a quarter-size pass
+
+Measured on an RTX 3070 in a 20,576-item world at 1920x1080 with 16 lamps, the halos in the lamps' fragment shader
+cost 2.0 ms of GPU time and 4.2 ms of the frame: the two arctangents ran for every lamp at every lit pixel, and the
+background item made the renderer copy the scene every frame. Decided by: AI (delegated, ADR 0076), on the
+coordinator's request to make them as cheap as the shafts of light (ADR 1732).
+
+- The halos are a pass of their own, as the shafts are: summed for one pixel in each 4 by 4 into a small picture
+  with the sight line's length, then spread over the frame by the four texels around each pixel, weighted by
+  `shaft_fit`, and added. The CPU renderer does the same, so the pictures still match.
+- A lamp is worked out only where the sight line enters its reach (a branch before the arctangents), and not at all
+  when its strength times `halo` is under `HALO_LEAST`.
+- The line ends at the solid surface the pixel shows or at the far end of sight, so the pass covers the background
+  and the sky: the extra item, its mesh handle and the scene copy are gone, and so is the halos' code in the lamps'
+  shaders.
+- They are added after ambient occlusion, which no longer darkens the glowing air, and before the see-through
+  items, which no longer gain a halo of their own for the air in front of them.
+- A lamp's size in the glow is at least half a texel of the small picture at its distance, with its middle as much
+  dimmer: without that a far halo, narrower than a texel, flickers as the camera moves.
+
+Rejected: keeping the sum per pixel and only skipping lamps (still every lamp near the line at every pixel, and the
+copy stays); the shafts' 5 by 5 spread for halos too (it blurs a small halo over 16 pixels); one small picture for
+shafts and halos (they need different spreads, and four numbers do not hold a color, a share and a distance).

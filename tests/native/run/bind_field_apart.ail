@@ -1,0 +1,135 @@
+# `xs := self.items` reads the list in place while nothing changes it (own.val.1). A change of another
+# field of the same value (`self.marks.push(k)`) is apart from it and no longer makes the binding copy;
+# a change that overlaps the bound place (the field itself, a field inside it, the value that holds it,
+# another element of the same list, a `mut` argument) still does, and the binding keeps what it read.
+struct P
+    x int
+    y int
+
+struct Pair
+    a P
+    b P
+    tags List[int]
+
+struct Inner
+    items List[int]
+    marks List[int]
+    pair Pair
+    rows List[List[int]]
+    n int
+
+fn fill(mut xs List[int])
+    xs.push(8)
+
+fn Inner.reset(mut self)
+    self.items = [0]
+
+# Apart: the other field changes, the binding reads in place.
+fn Inner.a1(mut self) int
+    xs := self.items
+    mut t := 0
+    for k in 0..xs.len()
+        t += xs[k]
+        self.marks.push(k)
+    self.n = t
+    t + xs.len()
+
+fn Inner.a2(mut self) int
+    p := self.pair.a
+    self.pair.b.x = 70
+    self.pair.tags.push(1)
+    fill(mut self.marks)
+    p.x
+
+# Overlap: the binding must keep the value it read.
+fn Inner.o1(mut self) int
+    xs := self.items
+    self.items.push(5)
+    xs.len()
+
+fn Inner.o2(mut self) int
+    xs := self.items
+    self.reset()
+    xs.len()
+
+fn Inner.o3(mut self) int
+    xs := self.items
+    fill(mut self.items)
+    xs.len()
+
+fn Inner.o4(mut self) int
+    p := self.pair.a
+    self.pair.a.x = 99
+    p.x
+
+fn Inner.o5(mut self) int
+    p := self.pair.a
+    self.pair = Pair(a: P(x: 99, y: 99), b: P(x: 99, y: 99), tags: [])
+    p.x
+
+fn Inner.o6(mut self) int
+    pr := self.pair
+    self.pair.b.y = 99
+    pr.b.y
+
+fn Inner.o7(mut self) int
+    r := self.rows[0]
+    self.rows[1].push(4)
+    self.rows[0].push(4)
+    r.len()
+
+fn Inner.o8(mut self) int
+    r := self.rows[0]
+    self.rows = [[9, 9, 9]]
+    r.len()
+
+fn Inner.o9(mut self) int
+    xs := self.items
+    for k in 0..2
+        if k == 1
+            self.items[0] = 50
+    xs[0]
+
+fn fresh() Inner
+    Inner(
+        items: [1, 2, 3],
+        marks: [],
+        pair: Pair(a: P(x: 1, y: 1), b: P(x: 2, y: 2), tags: [7]),
+        rows: [[1], [2, 2]],
+        n: 0,
+    )
+
+# The same with a local as the root.
+fn local_apart() int
+    mut v := fresh()
+    xs := v.items
+    v.marks.push(3)
+    v.n = 9
+    ys := v.items
+    v.items.push(4)
+    xs.len() * 10 + ys.len()
+
+fn main()
+    mut a := fresh()
+    print("a1 {a.a1()} {a.marks.len()} {a.n}")
+    a = fresh()
+    print("a2 {a.a2()} {a.pair.b.x} {a.pair.tags.len()} {a.marks.len()}")
+    a = fresh()
+    print("o1 {a.o1()} {a.items.len()}")
+    a = fresh()
+    print("o2 {a.o2()} {a.items.len()}")
+    a = fresh()
+    print("o3 {a.o3()} {a.items.len()}")
+    a = fresh()
+    print("o4 {a.o4()} {a.pair.a.x}")
+    a = fresh()
+    print("o5 {a.o5()} {a.pair.a.x}")
+    a = fresh()
+    print("o6 {a.o6()} {a.pair.b.y}")
+    a = fresh()
+    print("o7 {a.o7()} {a.rows[0].len()}")
+    a = fresh()
+    print("o8 {a.o8()} {a.rows[0].len()}")
+    a = fresh()
+    print("o9 {a.o9()} {a.items[0]}")
+    print("local {local_apart()}")
