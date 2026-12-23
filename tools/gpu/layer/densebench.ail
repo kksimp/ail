@@ -3,7 +3,7 @@
 ## the device. Beside it the only product there was before: `std.gpu.conv`'s with the weights widened to f32 (no GELU). Then a
 ## decoder's step: the same layer for 1 token, and one head's weights over 1500 keys. The weights are made up, so only the
 ## time counts. On Metal also a whole encoder window: 32 layers with their norms, attention and
-## residuals. `AIL_GPU_TILE` picks the tile off Metal (`dense.open`). `ail run tools/gpu/layer/densebench.ail` with `cuda` as an argument for the CUDA device.
+## residuals. `AIL_GPU_TILE` picks the tile off Metal (`dense.open`); with `cores` as an argument only the tensor-core forms. `ail run tools/gpu/layer/densebench.ail` with `cuda` as an argument for the CUDA device.
 use std.env
 use std.gpu
 use std.gpu.conv
@@ -121,6 +121,19 @@ fn window(dev gpu.Device, w gpu.Buffer) ! gpu.GpuError
     print("cross keys and values of 4 decoder layers: {cross:.1} ms")
     assert(x.read_f32(1)[0].abs() < 1.0e30, "the window's numbers stay finite")
 
+## The layer on tensor cores (`split`, and `half` rounded once) with the tile `AIL_GPU_TILE` asks for, or beside the f32 tiles
+## without one.
+fn cores(dev gpu.Device, w gpu.Buffer, x gpu.Buffer, h gpu.Buffer, b gpu.Buffer) ! gpu.GpuError
+    knob := env.get("AIL_GPU_TILE") else ""
+    names := if knob == "" then ["f32", "split", "half"] else ["split", "half"]
+    for name in names
+        up := dense.open(dev, dense.Kind(gelu: true, half: name == "half", split: name == "split"))?
+        down := dense.open(dev, dense.Kind(half: name == "half", split: name == "split"))?
+        mut line := "tile {if knob == "" then "default" else knob}, {name}, ms a layer:"
+        for n in [32, 64, 128, 256, 512, 1500]
+            line = "{line} {n} tokens {best(dev, layer(up, down, w, x, h, b, n), 5)?:.2}"
+        print(line)
+
 fn main() ! gpu.GpuError
     dev := if env.args().contains("cuda") then gpu.open_cuda()? else gpu.open()?
     print("device {dev.name()}")
@@ -139,6 +152,8 @@ fn main() ! gpu.GpuError
     x.write_f32([((i * 7) % 13 - 6).to_float() / 8.0 for i in 0..nt * W])
     h := dev.buffer(4 * nt * H)?
     b := dev.buffer(4 * H)?
+    if env.args().contains("cores")
+        return cores(dev, w16, x, h, b)
     for half in [false, true]
         for bf16 in [false, true]
             up := dense.open(dev, dense.Kind(bf16: bf16, gelu: true, half: half))?
