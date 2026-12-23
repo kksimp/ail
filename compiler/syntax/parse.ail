@@ -3943,7 +3943,7 @@ fn Parser.plain_pattern(mut self) ast.Pattern?
                     if lab != "" and s == ":"
                         self.i += 2
                         labels.push(lab)
-                        subs.push(self.pattern()?)
+                        subs.push(self.field_pattern()?)
                         labeled = true
                     elif f != "" and (s == "," or s == ")")
                         nm := self.take_name("a name or `_` for the field", "expr.match.6")?
@@ -4046,6 +4046,17 @@ fn Parser.plain_pattern(mut self) ast.Pattern?
         Bytes(_) | Newline | Indent | Dedent | Eof => self.i += 0
     self.unexpected("a pattern (a variant name or `_`)", "expr.match.4")
     none
+
+## The pattern of `name: pattern` (expr.match.14). A plain lower-case name
+## binds the field, as in any other field position (expr.match.13); a
+## capitalised one is left as a variant.
+fn Parser.field_pattern(mut self) ast.Pattern?
+    n := self.ident() else ""
+    s := self.sym_at(1)
+    if n != "" and n != "_" and n.chars()[0].is_lower() and (s == "," or s == ")")
+        npos := self.bump().pos
+        return ast.Pattern.BindName(name: n, pos: npos)
+    self.pattern()
 
 ## `(p, q, ...)` at `(` (type.tuple.6); a plain name in it binds the element.
 fn Parser.tuple_pattern(mut self, pos ast.Pos) ast.Pattern?
