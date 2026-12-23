@@ -19,6 +19,8 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkEnumeratePhysicalDevices(
 ) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceProperties(pd int, out int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceFeatures(pd int, out int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyDescriptorPool(dev int, pool int, alloc int)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceQueueFamilyProperties(
     pd int,
@@ -325,12 +327,15 @@ pub struct Vulkan
     shade Shade?
     target Target?
     loaded List[Loaded]
-    ## What a fragment shader reads a texture through (std.gfx3d.17).
-    sampler int
+    ## What a fragment shader reads a texture through (std.gfx3d.17): one for
+    ## each anisotropy 1, 2, 4, 8 and 16 (std.gfx3d.31).
+    samplers List[int]
     texture_layout int
     ## One descriptor set per texture uploaded, after the plain white one that
     ## untextured items use.
     textures List[int]
+    ## The image, memory, view and descriptor pool behind each of `textures`.
+    held List[List[int]]
     instance int
     family int
     ## Whether the instance and device can present to a window.
@@ -622,15 +627,26 @@ fn make_render_pass(device int) int ! VulkanError
         check(vkCreateRenderPass(device, a, 0, cell), "vkCreateRenderPass")?
     take(cell)
 
+## Samplers for anisotropy 1, 2, 4, 8 and 16, each held to what the device
+## allows (`most`, 1 where it has none).
+fn make_samplers(device int, most float) List[int] ! VulkanError
+    mut out := List[int]()
+    for n in [1.0, 2.0, 4.0, 8.0, 16.0]
+        out.push(make_sampler(device, n.min(most))?)
+    out
+
 ## A sampler that repeats the picture and blends both between pixels and
 ## between the two nearest sizes.
-fn make_sampler(device int) int ! VulkanError
+fn make_sampler(device int, anisotropy float) int ! VulkanError
     # VkSamplerCreateInfo: linear magnify, minify and between levels; repeat is 0.
     a := info(31, 80)
     u32_at(a, 20, 1)
     u32_at(a, 24, 1)
     u32_at(a, 28, 1)
     f32_at(a, 68, 1000.0)
+    if anisotropy > 1.0
+        u32_at(a, 48, 1)
+        f32_at(a, 52, anisotropy)
     cell := rec(8)
     unsafe
         check(vkCreateSampler(device, a, 0, cell), "vkCreateSampler")?
@@ -1008,6 +1024,22 @@ pub fn open() Vulkan ! VulkanError
     swapchain_name := name_list(["VK_KHR_swapchain"])
     u32_at(device_info, 48, 1)
     i64_at(device_info, 56, swapchain_name)
+    # VkPhysicalDeviceFeatures.samplerAnisotropy, and the limit on it.
+    features := rec(220)
+    props := rec(1040)
+    unsafe
+        vkGetPhysicalDeviceFeatures(physical, features)
+        vkGetPhysicalDeviceProperties(physical, props)
+    mut aniso := 1.0
+    wanted_features := rec(220)
+    if read_u32(features, 76) != 0
+        mut raw := List[u8]()
+        raw.push_u32_le(read_u32(props, 568))
+        aniso = bytes.from_list(raw).f32_le(0)
+        u32_at(wanted_features, 76, 1)
+        i64_at(device_info, 64, wanted_features)
+    release(features)
+    release(props)
     device_cell := rec(8)
     unsafe
         if not windows or vkCreateDevice(physical, device_info, 0, device_cell).to_int() != 0
@@ -1056,9 +1088,10 @@ pub fn open() Vulkan ! VulkanError
         shade: none,
         target: none,
         loaded: [],
-        sampler: make_sampler(device)?,
+        samplers: make_samplers(device, aniso)?,
         texture_layout: texture_layout,
         textures: [],
+        held: [],
         instance: instance,
         family: family,
         windows: windows,
@@ -1184,7 +1217,7 @@ fn Vulkan.float_block(self, values List[float]) Block ! VulkanError
 
 ## Copies `tex` and all its sizes to an image on the GPU and returns the
 ## descriptor set that names it.
-fn Vulkan.upload(self, tex gfx3d.Texture) int ! VulkanError
+fn Vulkan.upload(self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     count := tex.levels.len()
     w := tex.levels[0].width
     h := tex.levels[0].height
@@ -1270,10 +1303,11 @@ fn Vulkan.upload(self, tex gfx3d.Texture) int ! VulkanError
             vkCreateDescriptorPool(self.device, pool_info, 0, pool_cell),
             "vkCreateDescriptorPool",
         )?
+    pool := take(pool_cell)
     layouts := rec(8)
     i64_at(layouts, 0, self.texture_layout)
     alloc := info(34, 40)
-    i64_at(alloc, 16, take(pool_cell))
+    i64_at(alloc, 16, pool)
     u32_at(alloc, 24, 1)
     i64_at(alloc, 32, layouts)
     set_cell := rec(8)
@@ -1282,8 +1316,13 @@ fn Vulkan.upload(self, tex gfx3d.Texture) int ! VulkanError
     set := take(set_cell)
     # VkDescriptorImageInfo: sampler, view, layout.
     image_info := rec(24)
-    i64_at(image_info, 0, self.sampler)
-    i64_at(image_info, 8, take(view_cell))
+    view := take(view_cell)
+    mut rung := 0
+    for n in [2, 4, 8, 16]
+        if tex.anisotropy >= n
+            rung += 1
+    i64_at(image_info, 0, self.samplers[rung])
+    i64_at(image_info, 8, view)
     u32_at(image_info, 16, 5)
     write := info(35, 64)
     i64_at(write, 16, set)
@@ -1294,7 +1333,7 @@ fn Vulkan.upload(self, tex gfx3d.Texture) int ! VulkanError
         vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
     for r in [pool_size, pool_info, layouts, alloc, image_info, write]
         release(r)
-    set
+    (set, [handle, memory, view, pool])
 
 ## Uploads the textures not yet on the GPU, after the white one.
 fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
@@ -1304,11 +1343,30 @@ fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
             height: 1,
             pixels: bytes.from_list([255.to_u8() for _ in 0..4]),
         )
-        set := self.upload(gfx3d.texture(white))?
+        set, held := self.upload(gfx3d.texture(white))?
         self.textures.push(set)
+        self.held.push(held)
     while self.textures.len() <= textures.len()
-        set := self.upload(textures[self.textures.len() - 1])?
+        set, held := self.upload(textures[self.textures.len() - 1])?
         self.textures.push(set)
+        self.held.push(held)
+
+## Frees the uploaded texture of `handle` and uploads `tex` in its place; one not
+## yet uploaded is left for the next frame.
+pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanError
+    at := handle + 1
+    if at <= 0 or at >= self.textures.len()
+        return
+    old := self.held[at]
+    set, held := self.upload(tex)?
+    self.textures[at] = set
+    self.held[at] = held
+    unsafe
+        check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        vkDestroyDescriptorPool(self.device, old[3], 0)
+        vkDestroyImageView(self.device, old[2], 0)
+        vkDestroyImage(self.device, old[0], 0)
+        vkFreeMemory(self.device, old[1], 0)
 
 ## `mesh` in buffers the GPU reads.
 fn Vulkan.buffers_of(self, mesh gfx3d.Mesh) Loaded ! VulkanError

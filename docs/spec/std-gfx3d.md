@@ -211,6 +211,18 @@ device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
 rasteriser gives `cpu_ms` alone, its whole drawing time. A tile-based GPU may
 report a pass's share only roughly. *(ADR 1692)*
 
+**std.gfx3d.30** — `renderer.update_texture(handle, img)` replaces a texture's
+picture, on the GPU too, and keeps its anisotropy. `renderer.remove_texture(handle)`
+frees it: instances that still name it are drawn as if they named none, for any
+of `texture`, `normals` and `roughness`. A handle is not given out again, and a
+removed one cannot be updated. *(ADR 1692)*
+
+**std.gfx3d.31** — `renderer.add_texture(img, anisotropy: n)` reads a surface
+seen at a low angle from up to `n` places along the way it is stretched, so it
+stays sharp into the distance. `n` is 1 (the default: off) to 16; the GPU rounds
+it down to a power of two and holds it to what the device allows. The renderers
+agree closely but not to the bit. *(ADR 1692)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -421,4 +433,19 @@ fn main() ! render.RenderError
     _ := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
     if t := r.timings()
         print("{t.draws} {t.triangles} {t.cpu_ms >= 0.0}")
+```
+
+```ail rules=std.gfx3d.30,std.gfx3d.31
+use std.gfx3d.render
+use std.image
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    ground := image.solid(64, 64, 0x3d6b2eff) else err
+        return render.RenderError(why: err.why)
+    mud := image.solid(64, 64, 0x6e4a24ff) else err
+        return render.RenderError(why: err.why)
+    path := r.add_texture(ground, anisotropy: 16)
+    r.update_texture(path, mud)?
+    r.remove_texture(path)?
 ```

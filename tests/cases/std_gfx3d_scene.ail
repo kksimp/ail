@@ -55,6 +55,7 @@ fn main() ! render.RenderError
     r.detach()
     print(r.can_present())
     print(r.timings() != none)
+    textures()?
     words := [
         spirv.shadow_vertex_words(),
         spirv.shadow_fragment_words(),
@@ -84,6 +85,28 @@ fn main() ! render.RenderError
 
 ## A bar stood up by pitch and roll, a camera that circles it, and a mesh
 ## replaced and removed (std.gfx3d.19, .20).
+## A texture replaced and removed (std.gfx3d.30), and one read with anisotropy
+## (std.gfx3d.31).
+fn textures() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    red := image.solid(8, 8, 0xff0000ff) else err
+        return render.RenderError(why: err.why)
+    green := image.solid(8, 8, 0x00ff00ff) else err
+        return render.RenderError(why: err.why)
+    paint := r.add_texture(red, anisotropy: 16)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 3.0, 5.0), origin, 50.0, 1.0)
+    item := gfx3d.Instance(mesh: floor, at: origin, color: 0xffffff, texture: paint)
+    scene := gfx3d.scene(cam, [item], 0)
+    print(at_pixel(r.render(scene, 64, 64)?, 32, 32))
+    r.update_texture(paint, green)?
+    print(at_pixel(r.render(scene, 64, 64)?, 32, 32))
+    r.remove_texture(paint)?
+    print(at_pixel(r.render(scene, 64, 64)?, 32, 32))
+    r.update_texture(paint, green) else err
+        print(err.why)
+
 fn motion(mut r render.Renderer) ! render.RenderError
     origin := gfx3d.v3(0.0, 0.0, 0.0)
     light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.25, diffuse: 0.75)
