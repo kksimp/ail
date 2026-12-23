@@ -262,6 +262,16 @@ by `1 - exp(-density * (distance - start))`, the density multiplied by
 maps and `glow` make of a surface; the background is not fogged, so a program
 gives it the fog's color. A camera without an eye has no fog. *(ADR 1692)*
 
+**std.gfx3d.39** — A scene with a `grade` is lit in linear light and then tone
+mapped. A surface's color (item, texture and vertex colors together) and its
+emissive map are decoded as `v^2.2`; the lights' strengths and colors and `glow`
+are linear amounts. The sum is multiplied by `exposure`, fitted by `tone`
+(`Clamp`: `min(v, 1)`; `Reinhard`: `v / (1 + v)`; `Filmic`:
+`(v(2.51v + 0.03)) / (v(2.43v + 0.59) + 0.14)`, no more than 1) and encoded as
+`v^(1/2.2)`. Fog and see-through blending work on the encoded colors, and the
+background stays as given. Without a `grade` pictures are as before.
+*(ADR 1692)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -525,6 +535,16 @@ fn main()
     ground.weights = r.add_weights(splat)
     ground.tile = 16.0
     print(ground.layers != none)
+```
+
+```ail rules=std.gfx3d.39
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 10.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.6)
+    mut world := gfx3d.scene(cam, [], 0x102030)
+    world.grade = gfx3d.Grade(exposure: 1.2, tone: gfx3d.Tone.Filmic)
+    print(world.needs_lamps())
 ```
 
 ```ail rules=std.gfx3d.38

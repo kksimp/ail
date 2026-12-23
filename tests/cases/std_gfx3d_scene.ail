@@ -90,6 +90,7 @@ fn main() ! render.RenderError
     lit_windows(mut r)?
     ground(mut r)?
     foggy(mut r)?
+    graded(mut r)?
 
 ## A bar stood up by pitch and roll, a camera that circles it, and a mesh
 ## replaced and removed (std.gfx3d.19, .20).
@@ -494,6 +495,26 @@ fn foggy(mut r render.Renderer) ! render.RenderError
         scene.fog = gfx3d.Fog(color: 0xc8c8c8, density: 2.0.ln(), start: start)
         img := r.render(scene, 64, 64)?
         print(at_pixel(img, 32, 32))
+
+## A grey face in half the light: as screen values, then in linear light with
+## each tone, then with twice the exposure (std.gfx3d.39).
+fn graded(mut r render.Renderer) ! render.RenderError
+    mesh := r.add_mesh(gfx3d.box(2.0, 2.0, 0.1))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.05), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.5, diffuse: 0.0)
+    item := gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x808080)
+    mut scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
+    for grade in [
+        gfx3d.Grade(tone: gfx3d.Tone.Clamp),
+        gfx3d.Grade(tone: gfx3d.Tone.Reinhard),
+        gfx3d.Grade(),
+        gfx3d.Grade(exposure: 2.0, tone: gfx3d.Tone.Clamp),
+    ]
+        scene.grade = grade
+        img := r.render(scene, 64, 64)?
+        print(at_pixel(img, 32, 32))
+    exposure, tone := scene.graded()
+    print("{exposure} {tone}")
 
 ## The floor under a floating box is lit by the ambient light alone when the
 ## light casts shadows (std.gfx3d.14).

@@ -626,7 +626,10 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
     seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
     own := emit(mut m, 61, b.v3, [in_tint])
     rgb := emit(mut m, 133, b.v3, [emit(mut m, 133, b.v3, [plain, seen]), own])
-    mut shaded := emit(mut m, 133, b.v3, [rgb, total])
+    mut albedo := rgb
+    if lit
+        albedo = decoded(mut m, b, d, lamps, glsl, rgb)
+    mut shaded := emit(mut m, 133, b.v3, [albedo, total])
     if lit
         shaded = lamp_light(
             mut m,
@@ -638,7 +641,7 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
             dir,
             lambert,
             share,
-            rgb,
+            albedo,
             shaded,
             shine,
             gloss,
@@ -654,8 +657,10 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
             named := has_map(mut m, b, d, lamps, mat, 4)
             k := emit(mut m, 169, b.float_t, [named, b.one, b.zero])
             rgb_given = emit(mut m, 142, b.v3, [rgb_given, k])
+            rgb_given = decoded(mut m, b, d, lamps, glsl, rgb_given)
         shaded = emit(mut m, 129, b.v3, [shaded, rgb_given])
     if lit
+        shaded = toned(mut m, b, d, lamps, glsl, shaded)
         shaded = fogged(mut m, b, d, lamps, glsl, shaded)
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
@@ -678,6 +683,50 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+## The frame's `haze`: exposure in z, and in w the tone of a graded frame, 0 for
+## none, 1 clamp, 2 Reinhard, 3 filmic (std.gfx3d.39).
+fn haze_of(mut m Module, b Base, l Lamps) int
+    emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c4])])
+
+## 1 where the tone of `haze` is above `level`, else 0.
+fn above(mut m Module, b Base, d Depth, haze int, level int) int
+    on := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [haze, 3]), level])
+    emit(mut m, 169, b.float_t, [on, b.one, b.zero])
+
+fn thrice(mut m Module, b Base, v int) int
+    emit(mut m, 80, b.v3, [v, v, v])
+
+## The linear light of the screen color `color` in a graded frame, `color` itself
+## in any other. GLSL.std.450 Pow 26, FMix 46.
+fn decoded(mut m Module, b Base, d Depth, l Lamps, glsl int, color int) int
+    k := above(mut m, b, d, haze_of(mut m, b, l), l.half)
+    lin := emit(mut m, 12, b.v3, [glsl, 26, color, thrice(mut m, b, l.gamma)])
+    emit(mut m, 12, b.v3, [glsl, 46, color, lin, thrice(mut m, b, k)])
+
+## `shaded` exposed, tone mapped and encoded for the screen in a graded frame,
+## `shaded` itself in any other. GLSL.std.450 FClamp 43; OpFDiv 136.
+fn toned(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
+    haze := haze_of(mut m, b, l)
+    v := emit(mut m, 142, b.v3, [shaded, emit(mut m, 81, b.float_t, [haze, 2])])
+    ones := thrice(mut m, b, b.one)
+    soft := emit(mut m, 136, b.v3, [v, emit(mut m, 129, b.v3, [v, ones])])
+    top := emit(mut m, 133, b.v3, [v, emit(mut m, 129, b.v3, [
+        emit(mut m, 142, b.v3, [v, l.fa]),
+        thrice(mut m, b, l.fb),
+    ])])
+    under := emit(mut m, 133, b.v3, [v, emit(mut m, 129, b.v3, [
+        emit(mut m, 142, b.v3, [v, l.fc]),
+        thrice(mut m, b, l.fd),
+    ])])
+    film := emit(mut m, 136, b.v3, [top, emit(mut m, 129, b.v3, [under, thrice(mut m, b, l.fe)])])
+    curved := emit(mut m, 12, b.v3, [glsl, 46, v, soft, thrice(mut m, b, above(mut m, b, d, haze, l.mid))])
+    curved2 := emit(mut m, 12, b.v3, [glsl, 46, curved, film, thrice(mut m, b, above(mut m, b, d, haze, l.high))])
+    zeros := thrice(mut m, b, b.zero)
+    fitted := emit(mut m, 12, b.v3, [glsl, 43, curved2, zeros, ones])
+    seen := emit(mut m, 12, b.v3, [glsl, 26, fitted, thrice(mut m, b, l.ungamma)])
+    graded := above(mut m, b, d, haze, l.half)
+    emit(mut m, 12, b.v3, [glsl, 46, shaded, seen, thrice(mut m, b, graded)])
 
 ## `shaded`, clamped to 1, behind the frame's fog (std.gfx3d.38): as
 ## `soft.fill_triangle`. A density of 0, or an eye at no place, leaves it be.
@@ -857,6 +906,16 @@ struct Lamps
     least int
     minus int
     half int
+    ## The constants of a graded frame (std.gfx3d.39).
+    gamma int
+    ungamma int
+    fa int
+    fb int
+    fc int
+    fd int
+    fe int
+    mid int
+    high int
 
 fn lamp_ids(mut m Module) Lamps
     Lamps(
@@ -880,6 +939,15 @@ fn lamp_ids(mut m Module) Lamps
         least: m.id(),
         minus: m.id(),
         half: m.id(),
+        gamma: m.id(),
+        ungamma: m.id(),
+        fa: m.id(),
+        fb: m.id(),
+        fc: m.id(),
+        fd: m.id(),
+        fe: m.id(),
+        mid: m.id(),
+        high: m.id(),
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -921,6 +989,16 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     m.op(43, [b.float_t, l.least, 0x1E3CE508])
     m.op(43, [b.float_t, l.minus, 0xBF800000])
     m.op(43, [b.float_t, l.half, 0x3F000000])
+    # 2.2, 1 / 2.2, 2.51, 0.03, 2.43, 0.59, 0.14, 1.5, 2.5 as bits.
+    m.op(43, [b.float_t, l.gamma, 0x400CCCCD])
+    m.op(43, [b.float_t, l.ungamma, 0x3EE8BA2F])
+    m.op(43, [b.float_t, l.fa, 0x4020A3D7])
+    m.op(43, [b.float_t, l.fb, 0x3CF5C28F])
+    m.op(43, [b.float_t, l.fc, 0x401B851F])
+    m.op(43, [b.float_t, l.fd, 0x3F170A3D])
+    m.op(43, [b.float_t, l.fe, 0x3E0F5C29])
+    m.op(43, [b.float_t, l.mid, 0x3FC00000])
+    m.op(43, [b.float_t, l.high, 0x40200000])
 
 ## `a . b`, but no less than `tiny`, raised to `gloss`; 0 when it is not above 0.
 fn highlight(mut m Module, b Base, d Depth, l Lamps, glsl int, unit int, halfway int, gloss int) int
