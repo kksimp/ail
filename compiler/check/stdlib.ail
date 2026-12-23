@@ -135,6 +135,7 @@ STD_FUNCTIONS := [
         "io",
         "eprint",
         "exit",
+        "flush",
         "input_ready",
         "read_all",
         "read_bytes",
@@ -211,12 +212,14 @@ STD_FUNCTIONS := [
         "memory",
         "options",
         "pid",
+        "resize",
         "run",
         "run_bytes",
         "run_bytes_with",
         "run_with",
         "start",
         "start_detached",
+        "start_pty",
         "start_with",
         "terminate",
         "wait",
@@ -239,7 +242,7 @@ STD_FUNCTIONS := [
         "split",
     ],
     ["tensor", "from", "from_f32", "from_f32_le", "from_fn", "zeros"],
-    ["gc", "hint", "stats", "tune"],
+    ["gc", "hint", "reserve", "stats", "tune"],
     [
         "task",
         "cancelled",
@@ -619,6 +622,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
     # std.io.6: `write_bytes` writes raw bytes to standard output.
     if key == "io.write_bytes"
         return StdSig(params: [Ty.Bytes], ret: Ty.Unit)
+    # std.io.10: `flush` hands buffered standard output to the system.
+    if key == "io.flush"
+        return StdSig(params: [], ret: Ty.Unit)
     # std.io.9: `redirect_stderr` reopens standard error on a file.
     if key == "io.redirect_stderr"
         return StdSig(params: [text, Ty.Bool], ret: self.fails_with("fs.IoError", Ty.Unit))
@@ -674,6 +680,15 @@ fn Checker.std_signature(self, module str, f str) StdSig
             params: [text, Ty.ListOf(text), self.std_struct("proc.RunOptions")],
             ret: self.fails_with("proc.ProcError", Ty.Int),
         )
+    # std.proc.23 (ADR 1664): a child on a terminal of `cols` columns and `rows` rows.
+    if key == "proc.start_pty"
+        return StdSig(
+            params: [text, Ty.ListOf(text), self.std_struct("proc.RunOptions"), Ty.Int, Ty.Int],
+            ret: self.fails_with("proc.ProcError", self.std_struct("proc.Child")),
+        )
+    # std.proc.26 (ADR 1664): the child is lent, not consumed.
+    if key == "proc.resize"
+        return StdSig(params: [self.std_struct("proc.Child"), Ty.Int, Ty.Int], ret: Ty.Unit)
     # std.proc.16 (ADR 1538): run on as another user after binding ports.
     if key == "proc.drop_privileges"
         return StdSig(params: [text, text], ret: self.fails_with("proc.ProcError", Ty.Unit))
@@ -736,6 +751,8 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [text, Ty.Int], ret: Ty.Unit)
     if key == "gc.tune"
         return StdSig(params: [Ty.Int, Ty.Int], ret: Ty.Unit)
+    if key == "gc.reserve"
+        return StdSig(params: [Ty.Int], ret: Ty.Unit)
     if key == "gc.hint"
         return StdSig(params: [], ret: Ty.Bool)
     if key == "gc.stats" or key == "net.stats"

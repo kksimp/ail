@@ -38,14 +38,14 @@ pub error struct MetalError "{self.why}"
     pub why str
 
 ## The vertex and fragment functions (std.gfx3d.4 and .14 in MSL). `U` is 76
-## floats: view-projection, model and normal matrices, color, light (direction,
+## floats and a cut-off: view-projection, model and normal matrices, color, light (direction,
 ## ambient), (diffuse, glow, 1 with shadows, 1 when red and blue are exchanged)
 ## the light's matrix, (shine, gloss, number of point lights) and (the eye, 1)
 ## or (the sight's direction, 0). Each point light is (at, reach) and (color).
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct U \{ float4x4 vp; float4x4 model; float4x4 nm; float4 color; float4 light; float4 more; float4x4 lm; float4 material; float4 eye; };
+    struct U \{ float4x4 vp; float4x4 model; float4x4 nm; float4 color; float4 light; float4 more; float4x4 lm; float4 material; float4 eye; float4 cut; };
     struct Lamp \{ float4 at; float4 color; };
     struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world; };
     vertex V mesh_v(uint vid [[vertex_id]],
@@ -69,14 +69,57 @@ SHADERS := """
                         constant U& u [[buffer(3)]]) \{
         return u.lm * (u.model * float4(float3(p[idx[vid]]), 1.0));
     }
-    fragment float4 mesh_f(V in [[stage_in]], constant U& u [[buffer(0)]],
+    struct C \{ float4 pos [[position]]; float2 uv; };
+    vertex C map_cut_v(uint vid [[vertex_id]],
+                       device const packed_float3* p [[buffer(0)]],
+                       device const uint* idx [[buffer(2)]],
+                       constant U& u [[buffer(3)]],
+                       device const packed_float2* uv [[buffer(4)]]) \{
+        C o;
+        o.pos = u.lm * (u.model * float4(float3(p[idx[vid]]), 1.0));
+        o.uv = float2(uv[idx[vid]]);
+        return o;
+    }
+    fragment void map_cut_f(C in [[stage_in]], constant U& u [[buffer(0)]],
+                            texture2d<float> picture [[texture(1)]]) \{
+        constexpr sampler smooth(address::repeat, filter::linear, mip_filter::linear);
+        if (picture.sample(smooth, in.uv).a < u.cut.x) discard_fragment();
+    }
+    fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
+                           constant U& u [[buffer(0)]],
                            depth2d<float> map [[texture(0)]],
                            texture2d<float> picture [[texture(1)]],
-                           constant Lamp* lamps [[buffer(1)]]) \{
+                           constant Lamp* lamps [[buffer(1)]],
+                           texture2d<float> bumps [[texture(2)]],
+                           texture2d<float> rough [[texture(3)]]) \{
         constexpr sampler smooth(address::repeat, filter::linear, mip_filter::linear);
-        float3 texel = picture.sample(smooth, in.uv).rgb;
+        float4 sampled = picture.sample(smooth, in.uv);
+        float3 texel = sampled.rgb;
         if (u.more.w > 0.5) texel = texel.bgr;
         float3 n = normalize(in.n);
+        // A cut-out seen from behind is lit on that side.
+        if (u.cut.x > 0.0 && !front) n = -n;
+        int maps = int(u.material.w);
+        float3 bump = bumps.sample(smooth, in.uv).rgb * 2.0 - 1.0;
+        float roughness = rough.sample(smooth, in.uv).g;
+        float3 px = dfdx(in.world);
+        float3 py = dfdy(in.world);
+        float2 tx = dfdx(in.uv);
+        float2 ty = dfdy(in.uv);
+        if ((maps & 1) != 0) \{
+            // Where u and v grow across the surface, in the world.
+            float side = sign(tx.x * ty.y - ty.x * tx.y);
+            float3 across = (px * ty.y - py * tx.y) * side;
+            float3 down = (py * tx.x - px * ty.x) * side;
+            float3 t = across - n * dot(n, across);
+            float len = length(t);
+            if (len > 1.0e-20) \{
+                t /= len;
+                float3 up = cross(n, t);
+                if (dot(up, down) > 0.0) up = -up;
+                n = normalize(t * bump.x + up * bump.y + n * bump.z);
+            }
+        }
         float lambert = u.more.x * max(0.0, -dot(n, u.light.xyz));
         if (u.more.z > 0.0 && lambert > 0.0) \{
             // The map is 2048 texels wide, its first row at y = 1.
@@ -93,6 +136,11 @@ SHADERS := """
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
         float shine = u.material.x;
+        float gloss = u.material.y;
+        if ((maps & 2) != 0) \{
+            shine *= 1.0 - roughness;
+            gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
+        }
         if (u.material.z > 0.0 || shine > 0.0) \{
             float3 sight = u.eye.w > 0.0 ? normalize(u.eye.xyz - in.world) : u.eye.xyz;
             for (int k = 0; k < int(u.material.z); k++) \{
@@ -108,17 +156,19 @@ SHADERS := """
                 added += c * facing;
                 if (shine > 0.0) \{
                     float h = dot(n, normalize(l + sight));
-                    if (h > 0.0) mirrored += c * shine * pow(h, u.material.y);
+                    if (h > 0.0) mirrored += c * shine * pow(h, gloss);
                 }
             }
             if (shine > 0.0 && lambert > 0.0) \{
                 float h = dot(n, normalize(sight - u.light.xyz));
                 float facing = -dot(n, u.light.xyz);
-                if (h > 0.0 && facing > 0.0) mirrored += float3(shine * lambert / facing * pow(h, u.material.y));
+                if (h > 0.0 && facing > 0.0) mirrored += float3(shine * lambert / facing * pow(h, gloss));
             }
         }
         float3 base = u.color.rgb * texel;
         if (u.more.w > 0.5) \{ added = added.bgr; mirrored = mirrored.bgr; }
+        // After every sample: a discarded pixel takes no part in derivatives.
+        if (sampled.a < u.cut.x) discard_fragment();
         return float4(saturate(base * (lit + added) + mirrored), u.color.a);
     }
     vertex float4 back_v(uint vid [[vertex_id]]) \{
@@ -130,7 +180,7 @@ SHADERS := """
     }
     """
 
-UNIFORM_FLOATS := 84
+UNIFORM_FLOATS := 88
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -158,6 +208,7 @@ pub struct Metal
     library int
     ## The shadow map and its pipeline, made for the first frame with shadows.
     map_pso int
+    map_cut_pso int
     map int
     color int
     resolved int
@@ -271,9 +322,17 @@ fn pipeline(device int, library int, vertex str, fragment str, blend bool) int !
         pso
 
 ## The pipeline that writes only depth, of one sample, for the shadow map.
-fn depth_pipeline(device int, library int) int ! MetalError
+fn depth_pipeline(device int, library int, cut bool) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
-    vf := msg1(library, "newFunctionWithName:", ns_string("map_v"))
+    mut shader := "map_v"
+    if cut
+        shader = "map_cut_v"
+        ff := msg1(library, "newFunctionWithName:", ns_string("map_cut_f"))
+        if ff == 0
+            return MetalError(why: "std.gfx3d.25: cannot load the shader `map_cut_f`")
+        msg1(desc, "setFragmentFunction:", ff)
+        msg0(ff, "release")
+    vf := msg1(library, "newFunctionWithName:", ns_string(shader))
     if desc == 0 or vf == 0
         return MetalError(why: "std.gfx3d.14: cannot load the shader `map_v`")
     msg1(desc, "setVertexFunction:", vf)
@@ -343,6 +402,7 @@ pub fn open() Metal ! MetalError
         clear_depth: clear_depth,
         library: library,
         map_pso: 0,
+        map_cut_pso: 0,
         map: 0,
         color: 0,
         resolved: 0,
@@ -587,6 +647,13 @@ fn upload(device int, tex gfx3d.Texture) int
             mem.free(block)
     made
 
+## The GPU texture a handle names, or the white one.
+fn Metal.uploaded(self, handle int?) int
+    if t := handle
+        if t >= 0 and t + 1 < self.textures.len()
+            return self.textures[t + 1]
+    self.textures[0]
+
 ## Uploads the textures not yet on the GPU, after the white one.
 fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
     if self.textures.len() == 0
@@ -653,15 +720,17 @@ fn uniforms(scene gfx3d.Scene, item gfx3d.Instance, lm gfx3d.Mat4, swap bool) Li
         item.shine.max(0.0),
         item.gloss,
         scene.light.points.len().min(gfx3d.MAX_POINT_LIGHTS).to_float(),
-        0.0,
+        (if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0),
     ])
     block.extend(sight_of(scene.camera))
+    block.extend([item.cutoff.max(0.0), 0.0, 0.0, 0.0])
     block
 
 ## Encodes the pass that draws the shadow map of `scene` into `command`.
 fn Metal.encode_map(mut self, command int, scene gfx3d.Scene, lm gfx3d.Mat4) ! MetalError
     if self.map == 0
-        self.map_pso = depth_pipeline(self.device, self.library)?
+        self.map_pso = depth_pipeline(self.device, self.library, false)?
+        self.map_cut_pso = depth_pipeline(self.device, self.library, true)?
         desc := msg4(
             class_of("MTLTextureDescriptor"),
             "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
@@ -685,6 +754,7 @@ fn Metal.encode_map(mut self, command int, scene gfx3d.Scene, lm gfx3d.Mat4) ! M
     enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     msg1(enc, "setRenderPipelineState:", self.map_pso)
     msg1(enc, "setDepthStencilState:", self.depth)
+    mut cutting := false
     unsafe
         u := mem.alloc(UNIFORM_FLOATS * 4, 0.to_u8())
         for item in scene.items
@@ -694,6 +764,18 @@ fn Metal.encode_map(mut self, command int, scene gfx3d.Scene, lm gfx3d.Mat4) ! M
             if mesh.count == 0
                 continue
             put_floats(u, uniforms(scene, item, lm, false))
+            holes := item.cutoff > 0.0
+            if holes != cutting
+                cutting = holes
+                msg1(
+                    enc,
+                    "setRenderPipelineState:",
+                    if holes then self.map_cut_pso else self.map_pso,
+                )
+            if holes
+                msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.texture), 1)
+                msg3(enc, "setFragmentBytes:length:atIndex:", address(u), UNIFORM_FLOATS * 4, 0)
+                msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.uvs, 0, 4)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
             msg3(enc, "setVertexBytes:length:atIndex:", address(u), UNIFORM_FLOATS * 4, 3)
@@ -782,6 +864,8 @@ fn Metal.run(
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg1(enc, "setRenderPipelineState:", self.mesh_pso)
         msg1(enc, "setDepthStencilState:", self.depth)
+        # Counter-clockwise is the front, for `front_facing` (std.gfx3d.25).
+        msg1(enc, "setFrontFacingWinding:", 1)
         if shadows
             msg2(enc, "setFragmentTexture:atIndex:", self.map, 0)
         values := lamp_values(scene.light.points)
@@ -801,14 +885,11 @@ fn Metal.run(
                 blending = true
                 msg1(enc, "setRenderPipelineState:", self.clear_pso)
                 msg1(enc, "setDepthStencilState:", self.clear_depth)
-                # Front faces only: MTLWinding counter-clockwise 1, cull back 2.
-                msg1(enc, "setFrontFacingWinding:", 1)
+                # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
-            mut wanted := 0
-            if t := item.texture
-                if t >= 0 and t + 1 < self.textures.len()
-                    wanted = t + 1
-            msg2(enc, "setFragmentTexture:atIndex:", self.textures[wanted], 1)
+            msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.texture), 1)
+            msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.normals), 2)
+            msg2(enc, "setFragmentTexture:atIndex:", self.uploaded(item.roughness), 3)
             block := uniforms(scene, item, lm, swap)
             put_floats(u, block)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)

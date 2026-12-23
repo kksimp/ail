@@ -1,0 +1,99 @@
+# conc.par.8: a written `par for` may call methods that only read a captured
+# list, map, set or field; the results are the sequential ones (ADR 1699).
+struct Scale
+    k int
+
+fn Scale.of(self, i int) int
+    self.k * i
+
+struct Table
+    rows List[List[int]]
+    raw List[u8]
+    scale Scale
+
+fn Table.sums(self) List[int]
+    [
+        self.rows[i].sum() + self.rows[i].slice(1, 3).sum() + (self.rows[i].get(500) else -1) par
+        for i in 0..self.rows.len()
+    ]
+
+fn Table.ends(self) List[int]
+    [
+        (self.rows[i].first() else 0) * 10 + (self.rows[i].last() else 0) par
+        for i in 0..self.rows.len()
+    ]
+
+fn Table.words(self) List[int]
+    [self.raw.u32_le(i * 4) par for i in 0..64]
+
+fn Table.scaled(self) List[int]
+    [self.scale.of(i) par for i in 0..64]
+
+## `self.x` is the field also where a local `x` hides it (that loop runs in order).
+struct Pair
+    x int
+    y int
+
+struct Grid
+    x int
+    y int
+    cells List[int]
+
+fn Grid.each(self) List[int]
+    [spin(self.x + i) + self.cells[i] * self.y par for i in 0..self.cells.len()]
+
+fn Grid.double(mut self)
+    par for i in 0..self.cells.len()
+        self.cells[i] = self.cells[i] * 2 + spin(i) % 3
+
+fn Grid.hidden(self) List[int]
+    mut out := [0 for _ in 0..64]
+    par for i in 0..64
+        x := i * 1000
+        out[i] = x + self.x
+    out
+
+fn Grid.pairs(self) List[int]
+    mut out := [0 for _ in 0..64]
+    par for i in 0..64
+        p := Pair(x: self.y, y: self.x)
+        out[i] = p.x * 100 + p.y + i
+    out
+
+fn spin(n int) int
+    mut s := n
+    for j in 0..200
+        s = (s * 31 + j) % 10007
+    s
+
+fn pick(res List[List[int]], n int) List[int]
+    e := [7]
+    [(if res.is_empty() then e else res[i]).sum() par for i in 0..n]
+
+fn lookups(m Map[int, List[int]], s Set[int]) List[int]
+    [
+        m.keys().len()
+            + (if m.contains(i) then m[i].len() else 0)
+            + (if s.contains(i) then 100 else 0) par
+        for i in 0..64
+    ]
+
+fn sorted_heads(rows List[List[int]]) List[int]
+    mut out := [0 for _ in 0..rows.len()]
+    par for i in 0..rows.len()
+        r := rows[i].sorted(by: |x| 0 - x)
+        out[i] = r[0] + rows[i].reversed()[0]
+    out
+
+fn main()
+    rows := [[(i * 37 + j * 11) % 101 for j in 0..400] for i in 0..64]
+    t := Table(rows: rows, raw: [(i % 251).to_u8() for i in 0..256], scale: Scale(k: 4))
+    print("{t.sums().sum()} {t.ends().sum()} {t.words().sum()} {t.scaled().sum()}")
+    print("{pick(rows, 64).sum()} {pick([], 3)}")
+    print("{lookups({1: [1], 7: [2, 3]}, {3, 9}).sum()}")
+    print("{sorted_heads(rows).sum()}")
+    print("{rows[5].len()} {rows[63][0]}")
+    mut g := Grid(x: 3, y: 5, cells: [i % 9 for i in 0..64])
+    print("{g.each().sum()} {g.hidden()[2]} {g.pairs()[1]}")
+    g.double()
+    print("{g.cells.sum()} {g.cells[63]}")

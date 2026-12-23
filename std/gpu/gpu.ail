@@ -3761,6 +3761,8 @@ VK_MSL_FULL := 32
 ## std.gpu.61: `VK_KHR_cooperative_matrix` is enabled and its 16 x 16 half products with `float` sums are taken
 ## (`Device.coop_matrix`).
 VK_MSL_COOP := 64
+## std.gpu.61: SIMD groups are split over lavapipe's narrower subgroups (`AIL_GPU_VK_SPLIT=1`, `msl.Library.with_split`).
+VK_MSL_SPLIT := 128
 
 ## `n` zeroed words of host memory for a Vulkan structure.
 fn vk_rec(n int) *int
@@ -3962,6 +3964,8 @@ fn vk_open() Device ! GpuError
             st.offset(VK_ST_SUB).write(sub[0])
             st.offset(VK_ST_SUBMIN).write(sub[1])
             st.offset(VK_ST_SUBMAX).write(sub[2])
+            if sub[3] == 1 and (env.get("AIL_GPU_VK_SPLIT") else "") == "1"
+                st.offset(VK_ST_MSL).write(msl_bits.bit_or(VK_MSL_SPLIT))
         Device(
             dev: dev,
             queue: queue,
@@ -4091,7 +4095,10 @@ fn vk_coop_enable(feat *int, dci *int)
         dci.offset(6).write(1)
         dci.offset(7).write(addr_int(names))
 
-## The device's subgroup sizes: the default, the smallest and the largest (equal without size control).
+## `VK_DRIVER_ID_MESA_LLVMPIPE`: lavapipe.
+VK_LLVMPIPE := 13
+
+## The device's subgroup sizes: the default, the smallest and the largest (equal without size control), then 1 on lavapipe.
 fn vk_subgroups(pd int, api int) List[int]
     unsafe
         sg := vk_rec(4)
@@ -4107,7 +4114,17 @@ fn vk_subgroups(pd int, api int) List[int]
         size := vk_u32(addr_int(sg), 16)
         lo := vk_u32(addr_int(sc), 16)
         hi := vk_u32(addr_int(sc), 20)
-        [size, if lo > 0 then lo else size, if hi > 0 then hi else size]
+        if api >= 4202496
+            # lavapipe says `LP_NATIVE_VECTOR_WIDTH / 32`, but its compute shaders never run more than 16 lanes
+            # (Mesa's lp_state_cs.c), so the 32 and 64 it can report are not there (kksimp/ail#2570)
+            drv := vk_rec(67)
+            drv.write(1000196000)
+            p2.offset(1).write(addr_int(drv))
+            vkGetPhysicalDeviceProperties2(pd, addr_int(p2))
+            if vk_u32(addr_int(drv), 16) == VK_LLVMPIPE
+                real := size.min(16)
+                return [real, real, real, 1]
+        [size, if lo > 0 then lo else size, if hi > 0 then hi else size, 0]
 
 ## A host-visible, coherent Vulkan buffer of `size` bytes (rounded up to whole words), zeroed and mapped for good.
 fn Device.vk_buffer(self, size int) Buffer ! GpuError
@@ -4490,7 +4507,9 @@ fn Device.vk_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
         blk := vk_rec(VK_MSL_WORDS)
         blk.write(module)
         blk.offset(1).write(cell.read())
-        blk.offset(2).write((if k.grouped then 1 else 0) + (if k.simd then 2 else 0))
+        blk
+            .offset(2)
+            .write((if k.grouped then 1 else 0) + (if k.split then 4 elif k.simd then 2 else 0))
         Pipeline(
             lib: module,
             func: 0,
@@ -4503,8 +4522,14 @@ fn Device.vk_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
             msl: addr_int(blk),
         )
 
+## True when SIMD groups are split over narrower subgroups (std.gpu.61): lavapipe under `AIL_GPU_VK_SPLIT=1`.
+fn Device.vk_split(self) bool
+    vk_st(self.vk, VK_ST_MSL).bit_and(VK_MSL_SPLIT) != 0
+
 ## True when the device runs subgroups of 32 lanes, or of 64 (a SIMD group is then half of one, std.gpu.61).
 fn Device.vk_simd32(self) bool
+    if self.vk_split()
+        return true
     lo := vk_st(self.vk, VK_ST_SUBMIN)
     hi := vk_st(self.vk, VK_ST_SUBMAX)
     sized := vk_st(self.vk, VK_ST_MSL).bit_and(VK_MSL_SIZES) != 0
@@ -4535,6 +4560,8 @@ fn Device.vk_msl_pso(self, p Pipeline, width int) int ! GpuError
         cpci.write(29)
         cpci.offset(3).write(18)
         cpci.offset(5).write(w32(0, 32))
+        if flags.bit_and(4) != 0 and width % 32 != 0
+            return GpuError(why: "std.gpu.61: a threadgroup of {width} threads is not whole SIMD groups")
         if flags.bit_and(2) != 0
             bits := vk_st(self.vk, VK_ST_MSL)
             lo := vk_st(self.vk, VK_ST_SUBMIN)
@@ -5024,7 +5051,11 @@ pub fn Device.library(self, source str) Library ! GpuError
     if self.vk != 0 or self.cu != 0
         lib := msl.compile(source) else e
             return GpuError(why: e.why)
-        return Library(lib: 0, tr: [lib.with_mma(self.msl_mma())])
+        made := lib.with_mma(self.msl_mma())
+        return Library(
+            lib: 0,
+            tr: [if self.vk != 0 and self.vk_split() then made.with_split() else made],
+        )
     if self.spirv()
         return GpuError(why: "std.gpu.61: MSL source runs on Metal and Vulkan; the CUDA host takes a kernel's own pipeline function")
     unsafe
