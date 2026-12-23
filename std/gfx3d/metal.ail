@@ -367,6 +367,92 @@ SHADERS := """
     fragment float4 back_f(constant float4& color [[buffer(0)]]) \{
         return color;
     }
+    // Ambient occlusion (std.gfx3d.45), as std.gfx3d.soft has it. `Crease` is
+    // gfx3d.Scene.occlusion_block: the matrix back to the world, then radius,
+    // strength, width and height.
+    struct Crease \{ float4x4 back; float4 how; };
+    static float3 crease_place(constant Crease& c, float2 mid, float d) \{
+        float4 q = c.back * float4(mid.x * 2.0 / c.how.z - 1.0, 1.0 - mid.y * 2.0 / c.how.w, d, 1.0);
+        return q.xyz / q.w;
+    }
+    // The depth at the pixel's middle. The four samples lie in two pairs about
+    // it, so on one flat surface the pairs' sums agree and the mean is exact.
+    fragment float4 crease_depth_f(float4 pos [[position]], depth2d_ms<float> deep [[texture(0)]]) \{
+        uint2 at = uint2(int(pos.x), int(pos.y));
+        float s0 = deep.read(at, 0);
+        float outer = s0 + deep.read(at, 3);
+        float inner = deep.read(at, 1) + deep.read(at, 2);
+        float d = abs(outer - inner) < 1.0e-6 ? (outer + inner) * 0.25 : s0;
+        return float4(d, d, d, 1.0);
+    }
+    fragment float4 crease_f(float4 pos [[position]], constant Crease& c [[buffer(0)]],
+                             texture2d<float> deep [[texture(0)]]) \{
+        // gfx3d.occlusion_ring.
+        const float ring[32] = \{
+            0.1768, 0.0000, -0.2258, 0.2068, 0.0346, -0.3938, 0.2846, 0.3712,
+            -0.5222, -0.0924, 0.4947, -0.3147, -0.1655, 0.6155, -0.3156, -0.6076,
+            0.6846, 0.2500, -0.7123, 0.2940, 0.3434, -0.7337, 0.2537, 0.8089,
+            -0.7647, -0.4432, 0.8971, -0.1972, -0.5475, 0.7788, -0.1265, -0.9761 };
+        int x = int(pos.x);
+        int y = int(pos.y);
+        int last_x = int(c.how.z) - 1;
+        int last_y = int(c.how.w) - 1;
+        float radius = c.how.x;
+        float d = deep.read(uint2(x, y)).x;
+        float3 p = crease_place(c, pos.xy, d);
+        float per = length(crease_place(c, pos.xy + float2(1.0, 0.0), d) - p);
+        float reach = min(radius / max(per, 1.0e-20), 48.0);
+        float fade = min(max((reach - 2.0) / 4.0, 0.0), 1.0);
+        if (!(d < 1.0 && per > 0.0 && fade > 0.0)) return float4(1.0);
+        // The surface's normal, from the neighbor each way that is nearer in depth.
+        float left = x > 0 ? deep.read(uint2(x - 1, y)).x : 2.0;
+        float right = x < last_x ? deep.read(uint2(x + 1, y)).x : 2.0;
+        float up = y > 0 ? deep.read(uint2(x, y - 1)).x : 2.0;
+        float down = y < last_y ? deep.read(uint2(x, y + 1)).x : 2.0;
+        float3 across = abs(left - d) < abs(right - d)
+            ? p - crease_place(c, pos.xy - float2(1.0, 0.0), left)
+            : crease_place(c, pos.xy + float2(1.0, 0.0), right) - p;
+        float3 along = abs(up - d) < abs(down - d)
+            ? p - crease_place(c, pos.xy - float2(0.0, 1.0), up)
+            : crease_place(c, pos.xy + float2(0.0, 1.0), down) - p;
+        float3 turned = cross(along, across);
+        float size = length(turned);
+        if (!(size > 0.0)) return float4(1.0);
+        float3 n = turned / size;
+        float bias = per + 0.02 * radius;
+        float least = 0.0001 * radius * radius;
+        float turn = float((((x & 3) + (y & 3) * 4) * 7) & 15) * 0.39269908;
+        float co = cos(turn) * reach;
+        float si = sin(turn) * reach;
+        float sum = 0.0;
+        for (int k = 0; k < 16; k++) \{
+            int tx = int(floor(pos.x + ring[k * 2] * co - ring[k * 2 + 1] * si));
+            int ty = int(floor(pos.y + ring[k * 2] * si + ring[k * 2 + 1] * co));
+            if (tx < 0 || ty < 0 || tx > last_x || ty > last_y) continue;
+            float there = deep.read(uint2(tx, ty)).x;
+            if (there >= 1.0) continue;
+            float3 v = crease_place(c, float2(float(tx) + 0.5, float(ty) + 0.5), there) - p;
+            float far = dot(v, v);
+            sum += max(dot(v, n) - bias, 0.0) / (far + least) * max(1.0 - far / (radius * radius), 0.0);
+        }
+        float share = 1.0 - min(max(sum / 16.0 * radius * 2.0 * c.how.y * fade, 0.0), 1.0);
+        return float4(share, share, share, 1.0);
+    }
+    // The mean of the 4 by 4 shares around the pixel; blending multiplies the
+    // frame by it.
+    fragment float4 crease_mix_f(float4 pos [[position]], constant Crease& c [[buffer(0)]],
+                                 texture2d<float> shares [[texture(0)]]) \{
+        int x = int(pos.x);
+        int y = int(pos.y);
+        int last_x = int(c.how.z) - 1;
+        int last_y = int(c.how.w) - 1;
+        float sum = 0.0;
+        for (int j = -2; j < 2; j++)
+            for (int i = -2; i < 2; i++)
+                sum += shares.read(uint2(clamp(x + i, 0, last_x), clamp(y + j, 0, last_y))).x;
+        float mean = sum / 16.0;
+        return float4(mean, mean, mean, 1.0);
+    }
     """
 
 FRAME_FLOATS := 104
@@ -444,6 +530,13 @@ pub struct Metal
     ## Each shader's pipelines (std.gfx3d.41): solid, see-through, then the
     ## same two for meshes that bend.
     painted List[List[int]] = []
+    ## What ambient occlusion needs (std.gfx3d.45): the pipelines that write
+    ## the depths, the shares and the frame times the shares, made for the
+    ## first frame that asks, and the two pictures between them, of the
+    ## frame's size.
+    crease_psos List[int] = []
+    deep int = 0
+    shares int = 0
 
 fn address(p *u8) int
     unsafe
@@ -714,7 +807,7 @@ pub fn open() Metal ! MetalError
 
 ## A texture of `format`: 4 samples and private to the GPU, or one sample that
 ## the program can read.
-fn texture(device int, format int, w int, h int, samples int) int
+fn texture(device int, format int, w int, h int, samples int, read bool = false) int
     desc := msg4(
         class_of("MTLTextureDescriptor"),
         "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
@@ -723,8 +816,8 @@ fn texture(device int, format int, w int, h int, samples int) int
         h,
         0,
     )
-    # MTLTextureUsageRenderTarget is 4.
-    msg1(desc, "setUsage:", 4)
+    # MTLTextureUsageRenderTarget is 4, MTLTextureUsageShaderRead 1.
+    msg1(desc, "setUsage:", if read then 5 else 4)
     if samples > 1
         # MTLTextureType2DMultisample is 4, MTLStorageModePrivate is 2.
         msg1(desc, "setTextureType:", 4)
@@ -844,12 +937,15 @@ fn gpu_seconds(command int, key str) float
 fn Metal.resize(mut self, w int, h int) ! MetalError
     if self.w == w and self.h == h
         return
-    for old in [self.color, self.resolved, self.zbuffer]
+    for old in [self.color, self.resolved, self.zbuffer, self.deep, self.shares]
         if old != 0
             msg0(old, "release")
+    self.deep = 0
+    self.shares = 0
     self.color = texture(self.device, PIXEL_FORMAT, w, h, 4)
     self.resolved = texture(self.device, PIXEL_FORMAT, w, h, 1)
-    self.zbuffer = texture(self.device, 252, w, h, 4)
+    # Read by ambient occlusion (std.gfx3d.45).
+    self.zbuffer = texture(self.device, 252, w, h, 4, read: true)
     self.w = w
     self.h = h
     if self.color == 0 or self.resolved == 0 or self.zbuffer == 0
@@ -1386,6 +1482,124 @@ fn Metal.encode_map(
         mem.free(f)
     msg0(enc, "endEncoding")
 
+# ---- Ambient occlusion (std.gfx3d.45) ----
+
+## A pipeline that runs `fragment` once for each pixel of a picture of `format`.
+## `multiply` makes what it writes a factor of the color already there.
+fn flat_pipeline(
+    device int,
+    library int,
+    fragment str,
+    format int,
+    samples int,
+    multiply bool,
+) int ! MetalError
+    desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
+    vf := msg1(library, "newFunctionWithName:", ns_string("back_v"))
+    ff := msg1(library, "newFunctionWithName:", ns_string(fragment))
+    if desc == 0 or vf == 0 or ff == 0
+        return MetalError(why: "std.gfx3d.8: cannot load the shader `{fragment}`")
+    msg1(desc, "setVertexFunction:", vf)
+    msg1(desc, "setFragmentFunction:", ff)
+    msg1(desc, "setRasterSampleCount:", samples)
+    first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+    msg1(first, "setPixelFormat:", format)
+    if multiply
+        msg1(first, "setBlendingEnabled:", 1)
+        # MTLBlendFactor: zero 0, one 1, destination color 6. The alpha stays.
+        msg1(first, "setSourceRGBBlendFactor:", 6)
+        msg1(first, "setDestinationRGBBlendFactor:", 0)
+        msg1(first, "setSourceAlphaBlendFactor:", 0)
+        msg1(first, "setDestinationAlphaBlendFactor:", 1)
+    unsafe
+        err := mem.alloc(1, 0)
+        err.write(0)
+        pso := msg2(
+            device,
+            "newRenderPipelineStateWithDescriptor:error:",
+            desc,
+            address(mem.cast(err, 0.to_u8())),
+        )
+        why := if pso == 0 then error_text(err.read()) else ""
+        mem.free(err)
+        msg0(desc, "release")
+        msg0(vf, "release")
+        msg0(ff, "release")
+        if pso == 0
+            return MetalError(why: "std.gfx3d.8: {why}")
+        pso
+
+## Makes what ambient occlusion needs and the frame does not have yet.
+fn Metal.hold_creases(mut self) ! MetalError
+    if self.crease_psos.len() == 0
+        # MTLPixelFormatR32Float is 55, MTLPixelFormatR8Unorm 10.
+        self.crease_psos = [
+            flat_pipeline(self.device, self.library, "crease_depth_f", 55, 1, false)?,
+            flat_pipeline(self.device, self.library, "crease_f", 10, 1, false)?,
+            flat_pipeline(self.device, self.library, "crease_mix_f", PIXEL_FORMAT, 4, true)?,
+        ]
+    if self.deep == 0
+        self.deep = texture(self.device, 55, self.w, self.h, 1, read: true)
+        self.shares = texture(self.device, 10, self.w, self.h, 1, read: true)
+        if self.deep == 0 or self.shares == 0
+            return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+
+## Darkens the creases of the solid items drawn so far (std.gfx3d.45), between
+## two encoders of the frame: the depth at each pixel's middle, each pixel's
+## share of light from it, then the frame times the shares.
+fn Metal.encode_creases(self, command int, block List[float])
+    unsafe
+        held := mem.alloc(block.len() * 4, 0.to_u8())
+        put_floats(held, block)
+        for i, target, from in [
+            (0, self.deep, self.zbuffer),
+            (1, self.shares, self.deep),
+            (2, self.color, self.shares),
+        ]
+            desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+            first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+            msg1(first, "setTexture:", target)
+            # The frame's own color is taken up again (MTLLoadActionLoad is 1);
+            # all three are kept (MTLStoreActionStore is 1).
+            msg1(first, "setLoadAction:", if i == 2 then 1 else 0)
+            msg1(first, "setStoreAction:", 1)
+            enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+            msg1(enc, "setRenderPipelineState:", self.crease_psos[i])
+            msg2(enc, "setFragmentTexture:atIndex:", from, 0)
+            msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
+            msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+            msg0(enc, "endEncoding")
+        mem.free(held)
+
+## What every encoder of the frame's main pass starts with.
+fn Metal.start_main(self, enc int, scene gfx3d.Scene)
+    msg1(enc, "setDepthStencilState:", self.depth)
+    # Counter-clockwise is the front, for `front_facing` (std.gfx3d.25).
+    msg1(enc, "setFrontFacingWinding:", 1)
+    if scene.light.shadows
+        msg2(enc, "setFragmentTexture:atIndex:", self.map, 0)
+    values := lamp_values(scene.light.points)
+    unsafe
+        lamp_block := mem.alloc(values.len() * 4, 0.to_u8())
+        put_floats(lamp_block, values)
+        msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 1)
+        mem.free(lamp_block)
+
+## The frame's main pass again after ambient occlusion: the color and depth
+## are taken up as they were left, and the color is resolved at the end.
+fn Metal.resume_main(self, command int, pass_desc int, resolve int, scene gfx3d.Scene) int
+    self.encode_creases(command, scene.occlusion_block(self.w, self.h) else [])
+    first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+    msg1(first, "setLoadAction:", 1)
+    msg1(first, "setResolveTexture:", resolve)
+    msg1(first, "setStoreAction:", 2)
+    zs := msg0(pass_desc, "depthAttachment")
+    msg1(zs, "setLoadAction:", 1)
+    msg1(zs, "setStoreAction:", 0)
+    enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
+    self.start_main(enc, scene)
+    enc
+
 ## Writes `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
 pub fn Metal.draw(
     mut self,
@@ -1445,13 +1659,22 @@ fn Metal.run(
     pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
     msg1(first, "setTexture:", self.color)
-    msg1(first, "setResolveTexture:", if target != 0 then target else self.resolved)
-    # MTLStoreActionMultisampleResolve is 2; the background triangle covers every sample.
-    msg1(first, "setStoreAction:", 2)
+    resolve := if target != 0 then target else self.resolved
     zs := msg0(pass_desc, "depthAttachment")
     msg1(zs, "setTexture:", self.zbuffer)
     # MTLLoadActionClear is 2; the depth clears to 1.
     msg1(zs, "setLoadAction:", 2)
+    # With ambient occlusion (std.gfx3d.45) the solid items' color and depth
+    # are kept (MTLStoreActionStore is 1) for the passes between.
+    mut owed := scene.occlusion_block(w, h) != none
+    if owed
+        self.hold_creases()?
+        msg1(first, "setStoreAction:", 1)
+        msg1(zs, "setStoreAction:", 1)
+    else
+        msg1(first, "setResolveTexture:", resolve)
+        # MTLStoreActionMultisampleResolve is 2; the background triangle covers every sample.
+        msg1(first, "setStoreAction:", 2)
     command := msg0(self.queue, "commandBuffer")
     drawable := [
         n
@@ -1493,7 +1716,7 @@ fn Metal.run(
         first_command = msg0(self.queue, "commandBuffer")
         self.encode_map(first_command, scene, squares, slots, plan)?
         msg0(first_command, "commit")
-    enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
+    mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     mut draws := 0
     mut indices := 0
     unsafe
@@ -1505,16 +1728,7 @@ fn Metal.run(
         # MTLPrimitiveTypeTriangle is 3.
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg1(enc, "setRenderPipelineState:", self.mesh_pso)
-        msg1(enc, "setDepthStencilState:", self.depth)
-        # Counter-clockwise is the front, for `front_facing` (std.gfx3d.25).
-        msg1(enc, "setFrontFacingWinding:", 1)
-        if shadows
-            msg2(enc, "setFragmentTexture:atIndex:", self.map, 0)
-        values := lamp_values(scene.light.points)
-        lamp_block := mem.alloc(values.len() * 4, 0.to_u8())
-        put_floats(lamp_block, values)
-        msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 1)
-        mem.free(lamp_block)
+        self.start_main(enc, scene)
         mut blending := false
         mut current := self.mesh_pso
         for run in plan.main
@@ -1522,6 +1736,11 @@ fn Metal.run(
             mesh := self.loaded[item.mesh]
             if item.alpha < 1.0 and not blending
                 blending = true
+                if owed
+                    owed = false
+                    msg0(enc, "endEncoding")
+                    enc = self.resume_main(command, pass_desc, resolve, scene)
+                    current = 0
                 msg1(enc, "setDepthStencilState:", self.clear_depth)
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
@@ -1566,6 +1785,9 @@ fn Metal.run(
             )
             draws += 1
             indices += mesh.count * run.count
+        if owed
+            msg0(enc, "endEncoding")
+            enc = self.resume_main(command, pass_desc, resolve, scene)
         if groups.len() > 0
             right, up := scene.camera.axes()
             facing := mem.alloc(32, 0.to_u8())

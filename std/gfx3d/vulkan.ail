@@ -339,6 +339,31 @@ struct Shade
     ## `bent_pipelines` makes them.
     bent List[int]
 
+## What ambient occlusion needs (std.gfx3d.45), made for the first frame that
+## asks for it. The frame is then drawn in five render passes: the solid items
+## (`first`), the depth at each pixel's middle (`depths`), each pixel's share
+## of light from it (`shares`), the frame times the shares (`mix`), and all the
+## rest (`rest`).
+struct Creases
+    first int
+    depths int
+    shares int
+    mix int
+    rest int
+    depth_pipeline int
+    pipeline int
+    mix_pipeline int
+    ## For one frame size: the pictures of depths and of shares, each an image,
+    ## its memory and its view, the framebuffers of `depths`, `shares` and
+    ## `mix`, and the pool of the three sets that read the frame's depth, the
+    ## depths and the shares.
+    w int
+    h int
+    pictures List[int]
+    frames List[int]
+    pool int
+    sets List[int]
+
 ## The device and what does not depend on the frame size.
 pub struct Vulkan
     device int
@@ -402,6 +427,7 @@ pub struct Vulkan
     ## Each shader's pipelines (std.gfx3d.41): solid, see-through, then the
     ## same two for meshes that bend.
     painted List[List[int]] = []
+    creases Creases? = none
 
 # ---- Records: zeroed memory for the structures the loader reads ----
 
@@ -1393,6 +1419,7 @@ fn Vulkan.image(
     (handle, memory, take(view_cell))
 
 fn Vulkan.drop_target(mut self)
+    self.drop_creases()
     t := self.target else return
     unsafe
         vkDestroyFramebuffer(self.device, t.framebuffer, 0)
@@ -1415,7 +1442,8 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     # Usage: transfer source 1, color attachment 0x10, depth attachment 0x20.
     c, cm, cv := self.image(w, h, 37, 4, 0x10, 1)?
     r, rm, rv := self.image(w, h, 37, 1, 0x11, 1)?
-    d, dm, dv := self.image(w, h, 126, 4, 0x20, 2)?
+    # Sampled 4 too: ambient occlusion reads the depth (std.gfx3d.45).
+    d, dm, dv := self.image(w, h, 126, 4, 0x24, 2)?
     views := rec(24)
     i64_at(views, 0, cv)
     i64_at(views, 8, rv)
@@ -2225,6 +2253,7 @@ fn Vulkan.record(
     plan gfx3d.Plan,
     target Target,
     over bool,
+    creases Creases? = none,
 )
     w := target.w
     h := target.h
@@ -2277,6 +2306,11 @@ fn Vulkan.record(
         i64_at(sets, 0, made.set)
     cb := self.command
     mut current := solid
+    # The shares of light still to apply, after the solid items (std.gfx3d.45).
+    mut owed := if _ := creases then scene.occlusion_block(w, h) else none
+    if made := creases
+        if _ := owed
+            i64_at(pass_info, 16, made.first)
     unsafe
         vkCmdBeginRenderPass(cb, pass_info, 0)
         vkCmdBindPipeline(cb, 0, solid)
@@ -2292,6 +2326,18 @@ fn Vulkan.record(
             if item.alpha < 1.0
                 if not blending
                     blending = true
+                    if made := creases
+                        if block := owed
+                            self.record_creases(made, block, pass_info)
+                            owed = none
+                            # The passes between bound their own of all these.
+                            current = 0
+                            bound = [-1, -1, -1, -1]
+                            vkCmdSetViewport(cb, 0, 1, viewport)
+                            vkCmdSetScissor(cb, 0, 1, scissor)
+                            vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
+                            if _ := shade
+                                vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
                     self.stamp(2)
                 f32_at(constants, 12, item.alpha)
                 vkCmdSetBlendConstants(cb, constants)
@@ -2364,6 +2410,11 @@ fn Vulkan.record(
             vkCmdDrawIndexed(cb, mesh.count, run.count, 0, 0, run.first)
             draws += 1
             indices += mesh.count * run.count
+        if made := creases
+            if block := owed
+                self.record_creases(made, block, pass_info)
+                vkCmdSetViewport(cb, 0, 1, viewport)
+                vkCmdSetScissor(cb, 0, 1, scissor)
         if not blending
             self.stamp(2)
         if flakes := self.flakes
@@ -2460,6 +2511,10 @@ pub fn Vulkan.draw(
     u32_at(barrier, 16, 0x1000)
     u32_at(barrier, 20, 0x2000)
     cb := self.command
+    creases := if scene.occlusion_block(
+        target.w,
+        target.h,
+    ) != none then self.creased(target)? else none
     self.begin()?
     self.first_stamp()
     lm := self.light_of(meshes, scene)
@@ -2470,7 +2525,7 @@ pub fn Vulkan.draw(
     if scene.light.shadows
         self.record_map(squares, plan, scene)?
     self.stamp(1)
-    self.record(scene, lm, plan, target, false)
+    self.record(scene, lm, plan, target, false, creases: creases)
     unsafe
         vkCmdCopyImageToBuffer(cb, target.images[1], 6, target.readback.buffer, 1, region)
         # Stages: transfer 0x1000, host 0x4000.
@@ -2489,6 +2544,367 @@ pub fn Vulkan.draw(
     self.timings = times
     release(region)
     release(barrier)
+
+# ---- Ambient occlusion (std.gfx3d.45) ----
+
+## The frame's render pass in two parts, each compatible with `make_render_pass`
+## so that every pipeline draws in both. The first keeps the color and leaves the
+## depth to be read (layout 4); the second takes both up again and resolves.
+fn make_part_pass(device int, first bool) int ! VulkanError
+    attachments := rec(3 * 36)
+    if first
+        attachment(attachments, 0, 37, 4, 1, 0, 2)
+        attachment(attachments, 1, 37, 1, 2, 1, 2)
+        attachment(attachments, 2, 126, 4, 1, 0, 4)
+    else
+        # LOAD is 0. Offset 28 of an attachment is the layout it comes in.
+        attachment(attachments, 0, 37, 4, 0, 1, 2)
+        u32_at(attachments, 28, 2)
+        attachment(attachments, 1, 37, 1, 2, 0, 6)
+        attachment(attachments, 2, 126, 4, 0, 1, 3)
+        u32_at(attachments, 2 * 36 + 28, 4)
+    color_ref := rec(8)
+    u32_at(color_ref, 4, 2)
+    resolve_ref := rec(8)
+    u32_at(resolve_ref, 0, 1)
+    u32_at(resolve_ref, 4, 2)
+    depth_ref := rec(8)
+    u32_at(depth_ref, 0, 2)
+    u32_at(depth_ref, 4, 3)
+    subpass := rec(72)
+    u32_at(subpass, 24, 1)
+    i64_at(subpass, 32, color_ref)
+    i64_at(subpass, 40, resolve_ref)
+    i64_at(subpass, 48, depth_ref)
+    a := info(38, 64)
+    u32_at(a, 20, 3)
+    i64_at(a, 24, attachments)
+    u32_at(a, 32, 1)
+    i64_at(a, 40, subpass)
+    u32_at(a, 48, 2)
+    i64_at(a, 56, part_deps())
+    cell := rec(8)
+    unsafe
+        check(vkCreateRenderPass(device, a, 0, cell), "vkCreateRenderPass")?
+    take(cell)
+
+## What the passes of a frame in parts wait for: everything a pass before wrote,
+## and after, everything that reads what this one wrote. Stages: fragment shader
+## 0x80, depth tests 0x300, color output 0x400, transfer 0x1000. Access: shader
+## read 0x20, color 0x180, depth 0x600, transfer read 0x800.
+fn part_deps() int
+    deps := rec(2 * 28)
+    u32_at(deps, 0, 0xFFFFFFFF)
+    u32_at(deps, 8, 0x1780)
+    u32_at(deps, 12, 0x780)
+    u32_at(deps, 16, 0x500)
+    u32_at(deps, 20, 0x7A0)
+    u32_at(deps, 32, 0xFFFFFFFF)
+    u32_at(deps, 36, 0x780)
+    u32_at(deps, 40, 0x1780)
+    u32_at(deps, 44, 0x500)
+    u32_at(deps, 48, 0xFA0)
+    deps
+
+## A render pass of one color image: the shares (R8 is 9, left to be read,
+## layout 5) or the frame's own color taken up again (`load`, layout 2).
+fn make_flat_pass(device int, format int, samples int, load bool) int ! VulkanError
+    attachments := rec(36)
+    attachment(attachments, 0, format, samples, if load then 0 else 2, 0, if load then 2 else 5)
+    if load
+        u32_at(attachments, 28, 2)
+    color_ref := rec(8)
+    u32_at(color_ref, 4, 2)
+    subpass := rec(72)
+    u32_at(subpass, 24, 1)
+    i64_at(subpass, 32, color_ref)
+    a := info(38, 64)
+    u32_at(a, 20, 1)
+    i64_at(a, 24, attachments)
+    u32_at(a, 32, 1)
+    i64_at(a, 40, subpass)
+    u32_at(a, 48, 2)
+    i64_at(a, 56, part_deps())
+    cell := rec(8)
+    unsafe
+        check(vkCreateRenderPass(device, a, 0, cell), "vkCreateRenderPass")?
+    take(cell)
+
+## A pipeline that runs `words` once for each pixel of the picture. `multiply`
+## makes what it writes a factor of the color already there.
+fn make_flat_pipeline(
+    device int,
+    layout int,
+    render_pass int,
+    words List[int],
+    samples int,
+    multiply bool,
+) int ! VulkanError
+    vs := shader(device, spirv.overlay_vertex_words())?
+    fs_module := shader(device, words)?
+    mut name := 0
+    unsafe
+        name = address(mem.cstr("main"))
+    stages := rec(2 * 48)
+    for i, code in [vs, fs_module].enumerate()
+        o := i * 48
+        u32_at(stages, o, 18)
+        u32_at(stages, o + 20, if i == 0 then 1 else 0x10)
+        i64_at(stages, o + 24, code)
+        i64_at(stages, o + 32, name)
+    vertex_input := info(19, 48)
+    assembly := info(20, 32)
+    u32_at(assembly, 20, 3)
+    viewport := info(22, 48)
+    u32_at(viewport, 20, 1)
+    u32_at(viewport, 32, 1)
+    raster := info(23, 64)
+    f32_at(raster, 56, 1.0)
+    sampling := info(24, 48)
+    u32_at(sampling, 20, samples)
+    depth := info(25, 104)
+    blend_attachment := rec(32)
+    if multiply
+        # Color: source times the destination (DST_COLOR is 4) plus nothing.
+        # Alpha: the destination's own (ONE is 1).
+        u32_at(blend_attachment, 0, 1)
+        u32_at(blend_attachment, 4, 4)
+        u32_at(blend_attachment, 20, 1)
+    u32_at(blend_attachment, 28, 15)
+    blend := info(26, 56)
+    u32_at(blend, 28, 1)
+    i64_at(blend, 32, blend_attachment)
+    states := rec(8)
+    u32_at(states, 4, 1)
+    changing := info(27, 32)
+    u32_at(changing, 20, 2)
+    i64_at(changing, 24, states)
+    a := info(28, 144)
+    u32_at(a, 20, 2)
+    i64_at(a, 24, stages)
+    i64_at(a, 32, vertex_input)
+    i64_at(a, 40, assembly)
+    i64_at(a, 56, viewport)
+    i64_at(a, 64, raster)
+    i64_at(a, 72, sampling)
+    i64_at(a, 80, depth)
+    i64_at(a, 88, blend)
+    i64_at(a, 96, changing)
+    i64_at(a, 104, layout)
+    i64_at(a, 112, render_pass)
+    u32_at(a, 136, 0xFFFFFFFF)
+    cell := rec(8)
+    unsafe
+        check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        vkDestroyShaderModule(device, vs, 0)
+        vkDestroyShaderModule(device, fs_module, 0)
+    for r in [
+        name,
+        stages,
+        vertex_input,
+        assembly,
+        viewport,
+        raster,
+        sampling,
+        depth,
+        blend_attachment,
+        blend,
+        states,
+        changing,
+        a,
+    ]
+        release(r)
+    take(cell)
+
+## A framebuffer of `pass` over the one image `view`.
+fn Vulkan.flat_frame(self, pass int, view int, w int, h int) int ! VulkanError
+    views := rec(8)
+    i64_at(views, 0, view)
+    a := info(37, 64)
+    i64_at(a, 24, pass)
+    u32_at(a, 32, 1)
+    i64_at(a, 40, views)
+    u32_at(a, 48, w)
+    u32_at(a, 52, h)
+    u32_at(a, 56, 1)
+    cell := rec(8)
+    unsafe
+        check(vkCreateFramebuffer(self.device, a, 0, cell), "vkCreateFramebuffer")?
+    release(a)
+    release(views)
+    take(cell)
+
+## Lets go of what ambient occlusion made for the frame's size.
+fn Vulkan.drop_creases(mut self)
+    mut made := self.creases else return
+    if made.w == 0
+        return
+    unsafe
+        for frame in made.frames
+            vkDestroyFramebuffer(self.device, frame, 0)
+        # The sets go with their pool.
+        vkDestroyDescriptorPool(self.device, made.pool, 0)
+        for at in [0, 3]
+            vkDestroyImageView(self.device, made.pictures[at + 2], 0)
+            vkDestroyImage(self.device, made.pictures[at], 0)
+            vkFreeMemory(self.device, made.pictures[at + 1], 0)
+    made.w = 0
+    made.h = 0
+    self.creases = made
+
+## What ambient occlusion needs for `target`, made anew when its size changes.
+fn Vulkan.creased(mut self, target Target) Creases ! VulkanError
+    mut made := Creases(
+        first: 0,
+        depths: 0,
+        shares: 0,
+        mix: 0,
+        rest: 0,
+        depth_pipeline: 0,
+        pipeline: 0,
+        mix_pipeline: 0,
+        w: 0,
+        h: 0,
+        pictures: [],
+        frames: [],
+        pool: 0,
+        sets: [],
+    )
+    if held := self.creases
+        if held.w == target.w and held.h == target.h
+            return held
+        made = held
+    else
+        made.first = make_part_pass(self.device, true)?
+        made.rest = make_part_pass(self.device, false)?
+        # R32 float is 100, R8 9.
+        made.depths = make_flat_pass(self.device, 100, 1, false)?
+        made.shares = make_flat_pass(self.device, 9, 1, false)?
+        made.depth_pipeline = make_flat_pipeline(
+            self.device,
+            self.layout,
+            made.depths,
+            spirv.occlusion_depth_fragment_words(),
+            1,
+            false,
+        )?
+        made.mix = make_flat_pass(self.device, 37, 4, true)?
+        made.pipeline = make_flat_pipeline(
+            self.device,
+            self.layout,
+            made.shares,
+            spirv.occlusion_fragment_words(),
+            1,
+            false,
+        )?
+        made.mix_pipeline = make_flat_pipeline(
+            self.device,
+            self.layout,
+            made.mix,
+            spirv.occlusion_blend_fragment_words(),
+            4,
+            true,
+        )?
+    self.creases = made
+    self.drop_creases()
+    w := target.w
+    h := target.h
+    # Usage: sampled 4, color attachment 0x10.
+    deep, deep_memory, deep_view := self.image(w, h, 100, 1, 0x14, 1)?
+    image, memory, view := self.image(w, h, 9, 1, 0x14, 1)?
+    made.pictures = [deep, deep_memory, deep_view, image, memory, view]
+    made.frames = [
+        self.flat_frame(made.depths, deep_view, w, h)?,
+        self.flat_frame(made.shares, view, w, h)?,
+        self.flat_frame(made.mix, target.views[0], w, h)?,
+    ]
+    # Three sets of one combined image and sampler each.
+    pool_size := rec(8)
+    u32_at(pool_size, 0, 1)
+    u32_at(pool_size, 4, 3)
+    pool_info := info(33, 40)
+    u32_at(pool_info, 20, 3)
+    u32_at(pool_info, 24, 1)
+    i64_at(pool_info, 32, pool_size)
+    pool_cell := rec(8)
+    unsafe
+        check(
+            vkCreateDescriptorPool(self.device, pool_info, 0, pool_cell),
+            "vkCreateDescriptorPool",
+        )?
+    made.pool = take(pool_cell)
+    layouts := rec(24)
+    for i in 0..3
+        i64_at(layouts, i * 8, self.texture_layout)
+    alloc := info(34, 40)
+    i64_at(alloc, 16, made.pool)
+    u32_at(alloc, 24, 3)
+    i64_at(alloc, 32, layouts)
+    sets := rec(24)
+    unsafe
+        check(vkAllocateDescriptorSets(self.device, alloc, sets), "vkAllocateDescriptorSets")?
+    made.sets = [read_i64(sets, 0), read_i64(sets, 8), read_i64(sets, 16)]
+    # The frame's depth is read in layout 4 (read only), the others in 5. All
+    # are fetched texel by texel, so the sampler does not matter.
+    for set, seen, layout in [
+        (made.sets[0], target.views[2], 4),
+        (made.sets[1], deep_view, 5),
+        (made.sets[2], view, 5),
+    ]
+        image_info := rec(24)
+        i64_at(image_info, 0, self.samplers[0])
+        i64_at(image_info, 8, seen)
+        u32_at(image_info, 16, layout)
+        write := info(35, 64)
+        i64_at(write, 16, set)
+        u32_at(write, 32, 1)
+        u32_at(write, 36, 1)
+        i64_at(write, 40, image_info)
+        unsafe
+            vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
+        release(image_info)
+        release(write)
+    for r in [pool_size, pool_info, layouts, alloc, sets]
+        release(r)
+    made.w = w
+    made.h = h
+    self.creases = made
+    made
+
+## Ends the pass of the solid items, darkens the creases of what it drew
+## (std.gfx3d.45) and opens the pass of the rest. `pass_info` is the frame's
+## own, with `rest` as its pass from here on.
+fn Vulkan.record_creases(self, made Creases, block List[float], pass_info int)
+    cb := self.command
+    push := rec(128)
+    for i, v in block.enumerate()
+        f32_at(push, i * 4, v)
+    flat := info(43, 64)
+    u32_at(flat, 40, made.w)
+    u32_at(flat, 44, made.h)
+    sets := rec(8)
+    unsafe
+        vkCmdEndRenderPass(cb)
+        for i, pass, pipeline in [
+            (0, made.depths, made.depth_pipeline),
+            (1, made.shares, made.pipeline),
+            (2, made.mix, made.mix_pipeline),
+        ]
+            frame := made.frames[i]
+            set := made.sets[i]
+            i64_at(flat, 16, pass)
+            i64_at(flat, 24, frame)
+            i64_at(sets, 0, set)
+            vkCmdBeginRenderPass(cb, flat, 0)
+            vkCmdBindPipeline(cb, 0, pipeline)
+            vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, sets, 0, 0)
+            vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
+            vkCmdDraw(cb, 3, 1, 0, 0)
+            vkCmdEndRenderPass(cb)
+        i64_at(pass_info, 16, made.rest)
+        vkCmdBeginRenderPass(cb, pass_info, 0)
+    for r in [push, flat, sets]
+        release(r)
 
 # ---- Windows: frames presented by a swapchain, with no copy to the CPU ----
 
@@ -3019,6 +3435,10 @@ pub fn Vulkan.present(
     u32_at(blit, 68, win.pw)
     u32_at(blit, 72, win.ph)
     u32_at(blit, 76, 1)
+    creases := if scene.occlusion_block(
+        target.w,
+        target.h,
+    ) != none then self.creased(target)? else none
     self.begin()?
     self.first_stamp()
     lm := self.light_of(meshes, scene)
@@ -3029,7 +3449,7 @@ pub fn Vulkan.present(
     if scene.light.shadows
         self.record_map(squares, plan, scene)?
     self.stamp(1)
-    self.record(scene, lm, plan, target, true)
+    self.record(scene, lm, plan, target, true, creases: creases)
     # Layouts: undefined 0, transfer destination 7, present 1000001002.
     self.transition(image, 0, 7, 0, 0x1000, 0x1000, 0x1000)
     unsafe

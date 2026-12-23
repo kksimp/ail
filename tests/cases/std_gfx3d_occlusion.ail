@@ -1,0 +1,89 @@
+## Ambient occlusion (std.gfx3d.45): the crease where a wall meets the floor
+## is darkened, open ground and the background are not, and a see-through
+## item drawn over the crease is not darkened itself.
+
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+use std.gfx3d.spirv
+use std.image
+
+## The red of the pixel `x`, `y`.
+fn red(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    wall := r.add_mesh(gfx3d.box(12.0, 4.0, 0.2))
+    pane := r.add_mesh(gfx3d.box(1.0, 1.0, 0.1))
+    mut items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xffffff),
+        gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 2.0, -1.0), color: 0xffffff),
+    ]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 0.0, -1.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, items, 0x204060)
+    # No sun: every surface is the same white before the creases darken.
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 1.0, diffuse: 0.0)
+    print(scene.occlusion_block(64, 64) == none)
+    plain := r.render(scene, 64, 64)?
+    scene.occlusion = gfx3d.Occlusion(radius: 0.6)
+    lit := r.render(scene, 64, 64)?
+    # The crease is the row where the wall meets the floor.
+    mut crease := 0
+    for y in 0..64
+        if red(lit, 32, y) < red(lit, 32, crease)
+            crease = y
+    print("crease darker {red(lit, 32, crease) < red(plain, 32, crease) - 10}")
+    print("open floor the same {lit.pixel(32, 62) == plain.pixel(32, 62)}")
+    print("wall above the same {lit.pixel(32, 20) == plain.pixel(32, 20)}")
+    mut sky := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 9.0, 4.1), 50.0, 1.0),
+        items,
+        0x204060,
+    )
+    sky.occlusion = scene.occlusion
+    print("background the same {r.render(sky, 64, 64)?.pixel(32, 32).to_hex()}")
+    # More strength, more shade; none, and the scene asks for nothing.
+    scene.occlusion = gfx3d.Occlusion(radius: 0.6, strength: 2.0)
+    strong := r.render(scene, 64, 64)?
+    print("stronger darker {red(strong, 32, crease) < red(lit, 32, crease)}")
+    scene.occlusion = gfx3d.Occlusion(radius: 0.6, strength: 0.0)
+    print(scene.occlusion_block(64, 64) == none)
+    # Glass over the crease: drawn after the shade, so it is as it would be
+    # over a floor that dark.
+    scene.occlusion = gfx3d.Occlusion(radius: 0.6)
+    items.push(gfx3d.Instance(mesh: pane, at: gfx3d.v3(0.0, 0.5, 0.5), color: 0xff0000, alpha: 0.5))
+    scene.items = items
+    glass := r.render(scene, 64, 64)?
+    under := red(lit, 32, crease)
+    over := red(glass, 32, crease)
+    print("glass over the crease {over > under and over < 255}")
+    # The 16 turns of the ring each come once in 4 by 4 pixels.
+    mut turns := Set[int]()
+    for y in 0..4
+        for x in 0..4
+            turns.add((gfx3d.occlusion_turn(x, y) / 0.39269908 + 0.5).to_int())
+    print("turns {turns.len()}")
+    # The Metal shader holds the same ring.
+    source := metal.shader_source([0, 0, 0, 0])
+    mut held := true
+    for v in gfx3d.occlusion_ring()
+        if not source.contains("{v:.4}")
+            held = false
+    print("ring in the Metal shader {held}")
+    # A matrix times its inverse is the identity.
+    m := cam.view_proj
+    if back := m.inverse()
+        one := m.mul(back)
+        mut off := 0.0
+        for i in 0..16
+            off = off.max((one.m[i] - (if i % 5 == 0 then 1.0 else 0.0)).abs())
+        print("inverse {off < 0.000001}")
+    # Its Vulkan shaders start with the SPIR-V magic number.
+    words := [
+        spirv.occlusion_depth_fragment_words(),
+        spirv.occlusion_fragment_words(),
+        spirv.occlusion_blend_fragment_words(),
+    ]
+    print("shaders {words.all(|w| w[0] == 0x07230203)}")
