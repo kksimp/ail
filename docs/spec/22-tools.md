@@ -2145,6 +2145,30 @@ fn main()
     print(mix("ab", 2))
 ```
 
+**tool.perf.7** — The remarks name every place where `FN` copies a list, a table, a set, or a struct with
+what it holds ([own.val.1](07-ownership.md)): the type, what the copy is for (the name it is bound to, the
+function it is passed to, a store, a push, a return), and the line or the nearest line before it when the
+executable has one. A copy made on every pass of a loop is printed under that loop as `copies:`; one made
+once a call is printed with the function's own lines. Copies inside the functions `FN` calls are reported
+when those are asked about. Nothing is printed for a value that is read in place. *(ADR pending)*
+
+```ail tool=perf,--explain,frames,FILE expect=copies: rules=tool.perf.7
+struct Scene
+    items List[int]
+    frame int
+
+fn frames(s Scene, k int) int
+    mut t := 0
+    for f in 0..k
+        mut ws := s.items
+        ws.push(f)
+        t += ws.len()
+    t
+
+fn main()
+    print(frames(Scene(items: [1, 2, 3], frame: 0), 4))
+```
+
 ```ail tool=perf,--explain,total,FILE expect=removed rules=tool.perf.1,tool.perf.2
 fn total(xs List[int]) int
     mut sum := 0
