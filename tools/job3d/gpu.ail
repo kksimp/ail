@@ -640,7 +640,8 @@ fn glow_cost(mut gpu render.Renderer) ! render.RenderError
         shadows: true,
     )
     cam := gfx3d.camera(gfx3d.v3(0.0, 25.0, 45.0), gfx3d.v3(0.0, 0.0, 0.0), 55.0, 1.6)
-    for glowing in [false, true]
+    # Twice over, so that an order or clock effect does not pass for a cost.
+    for glowing in [false, true, false, true]
         mut items := [gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x608040)]
         for n in 0..400
             at := gfx3d.v3((n % 20).to_float() * 5.0 - 47.5, 1.5, (n / 20).to_float() * 5.0 - 47.5)
@@ -651,11 +652,18 @@ fn glow_cost(mut gpu render.Renderer) ! render.RenderError
         scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0x102030)
         _ := gpu.render(scene, 1280, 800)?
         mut sum := 0.0
-        for _ in 0..10
+        mut shadows := 0.0
+        mut opaque := 0.0
+        mut copy := 0.0
+        for _ in 0..50
             _ := gpu.render(scene, 1280, 800)?
             if times := gpu.timings()
                 sum += times.gpu_ms else 0.0
-        print("emissive {glowing}: gpu {sum / 10.0:.1} ms a frame")
+                shadows += times.shadows_ms else 0.0
+                opaque += times.opaque_ms else 0.0
+                copy += times.copy_ms else 0.0
+        print("emissive {glowing}: gpu {sum / 50.0:.1} ms a frame")
+        print("  shadows {shadows / 50.0:.2} opaque {opaque / 50.0:.2} copy {copy / 50.0:.2} ms")
 
 ## What the last frame cost, pass by pass (std.gfx3d.29).
 fn timed(r render.Renderer, what str)
