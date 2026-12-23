@@ -360,6 +360,14 @@ With no `bloom` (the default), a `strength` or `radius` of 0 or below, or a
 are the frame's own, after tone mapping (std.gfx3d.39), so nothing is brighter
 than white. The renderers agree closely but not to the bit. *(ADR 1714)*
 
+**std.gfx3d.47** — On a GPU the edge of a solid cut-out (std.gfx3d.25) is
+smoothed: of a pixel's four samples, as many are drawn as the share of the
+pixel inside the edge, which is `(alpha - cutoff) / w + 0.5` held to 0 to 1,
+where `w` is how much the texture's alpha changes over one pixel. A pixel whose
+share is 0 is not drawn. So the edge lies where the alpha crosses `cutoff`, as
+on the CPU rasteriser, which draws a pixel or not by its middle. A see-through
+cut-out and the shadow map keep the plain test. *(ADR 1715)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -839,4 +847,14 @@ fn main()
     scene.bloom = gfx3d.Bloom(threshold: 0.7, strength: 0.8)
     if block := scene.bloom_block(1280, 720)
         print("{block[0]} {block[1]} {block[4]} {block[5]}")
+```
+
+```ail rules=std.gfx3d.47
+use std.gfx3d
+
+fn main()
+    # A leaf card: on a GPU the holes' edges take one to three of a pixel's
+    # four samples.
+    leaf := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 1.0, 0.0), color: 0xffffff, texture: 0, cutoff: 0.5)
+    print(leaf.cutoff)
 ```

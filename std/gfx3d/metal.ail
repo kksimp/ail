@@ -303,7 +303,12 @@ SHADERS := """
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
         if ((maps & 4) == 0) given = float3(0.0);
         // After every sample: a discarded pixel takes no part in derivatives.
-        if (sampled.a < cut) discard_fragment();
+        // A cut-out's edge (std.gfx3d.47): how much of the pixel is inside, 0.5
+        // where the alpha crosses the cutoff and all or none a pixel to either
+        // side. A solid item's pipeline turns it into samples; flags.w is 2 there.
+        float inside = saturate((sampled.a - cut) / max(fwidth(sampled.a), 1.0e-6) + 0.5);
+        bool solid = f.flags.w > 1.5;
+        if (solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut)) discard_fragment();
         float3 done = saturate(base * (lit + added) + mirrored + given);
         // Grade (std.gfx3d.39): haze.z is the exposure, haze.w the tone, 0 for
         // none, 1 clamp, 2 Reinhard, 3 filmic.
@@ -323,7 +328,7 @@ SHADERS := """
             done = mix(done, f.fog.rgb, 1.0 - exp(-thick * far));
         }
         if (f.flags.y > 0.5) done = done.bgr;
-        return float4(done, f.flags.w);
+        return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);
     }
     // Particles (std.gfx3d.40): a square facing the camera around each record.
     struct Spark \{ float4 place; float4 color; float4 fog; };
@@ -662,7 +667,14 @@ fn error_text(err int) str
     unsafe
         mem.from_cstr(ptr_of(utf))
 
-fn pipeline(device int, library int, vertex str, fragment str, blend bool) int ! MetalError
+fn pipeline(
+    device int,
+    library int,
+    vertex str,
+    fragment str,
+    blend bool,
+    covered bool = false,
+) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
     ff := msg1(library, "newFunctionWithName:", ns_string(fragment))
@@ -675,6 +687,11 @@ fn pipeline(device int, library int, vertex str, fragment str, blend bool) int !
     # MTLPixelFormatDepth32Float is 252.
     msg1(first, "setPixelFormat:", PIXEL_FORMAT)
     msg1(desc, "setDepthAttachmentPixelFormat:", 252)
+    if covered
+        # The alpha a solid item's shader writes chooses how many samples are
+        # drawn (std.gfx3d.47) and is not the frame's: red 8, green 4, blue 2.
+        msg1(desc, "setAlphaToCoverageEnabled:", 1)
+        msg1(first, "setWriteMask:", 14)
     if blend
         msg1(first, "setBlendingEnabled:", 1)
         # MTLBlendFactor: one 1, source alpha 4, one minus source alpha 5.
@@ -819,7 +836,7 @@ pub fn open() Metal ! MetalError
         mem.free(err)
         if library == 0
             return MetalError(why: "std.gfx3d.8: {why}")
-    mesh_pso := pipeline(device, library, "mesh_v", "mesh_f", false)?
+    mesh_pso := pipeline(device, library, "mesh_v", "mesh_f", false, covered: true)?
     clear_pso := pipeline(device, library, "mesh_v", "mesh_f", true)?
     back_pso := pipeline(device, library, "back_v", "back_f", false)?
     depth_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
@@ -1338,9 +1355,9 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
         if library == 0
             return MetalError(why: "std.gfx3d.41: {why}")
     self.painted.push([
-        pipeline(self.device, library, "mesh_v", "mesh_f", false)?,
+        pipeline(self.device, library, "mesh_v", "mesh_f", false, covered: true)?,
         pipeline(self.device, library, "mesh_v", "mesh_f", true)?,
-        pipeline(self.device, library, "mesh_bent_v", "mesh_f", false)?,
+        pipeline(self.device, library, "mesh_bent_v", "mesh_f", false, covered: true)?,
         pipeline(self.device, library, "mesh_bent_v", "mesh_f", true)?,
     ])
 
@@ -1438,7 +1455,14 @@ fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
     if joints.len() == 0
         return
     if self.bent_pso == 0
-        self.bent_pso = pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", false)?
+        self.bent_pso = pipeline(
+            self.device,
+            self.library,
+            "mesh_bent_v",
+            "mesh_f",
+            false,
+            covered: true,
+        )?
         self.bent_clear_pso = pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", true)?
         self.bent_map_pso = depth_pipeline(self.device, self.library, false, bends: true)?
         self.bent_map_cut_pso = depth_pipeline(self.device, self.library, true, bends: true)?
@@ -1888,7 +1912,13 @@ fn Metal.run(
             self.bind_texture(enc, item.roughness, 3)
             self.bind_texture(enc, item.emissive, 4)
             self.bind_ground(enc, item.layers, item.weights)
-            put_floats(f, frame_values(scene, lm, swap, item.alpha.min(1.0), slots))
+            put_floats(f, frame_values(
+                scene,
+                lm,
+                swap,
+                if blending then item.alpha.min(1.0) else 2.0,
+                slots,
+            ))
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.normals, 0, 1)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
