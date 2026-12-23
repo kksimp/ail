@@ -60,8 +60,8 @@ python3 "$tmp/pyserver.py" > "$tmp/port" & pids="$pids $!"
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$tmp/port" ] && break; sleep 0.2; done
 port=$(cat "$tmp/port")
 out=$(./ail run "$tmp/client.ail" "http://[::1]:$port/" "$port" 2>&1)
-echo "$out" | grep -q "^200 v6" && ok "net.get http://[::1]:port/" || bad "net.get [::1]: $out"
-echo "$out" | grep -q "^peer \[::1\]:$port" && ok "connect(\"::1\", port) peer text" || bad "peer text: $out"
+grep -q "^200 v6" <<< "$out" && ok "net.get http://[::1]:port/" || bad "net.get [::1]: $out"
+grep -q "^peer \[::1\]:$port" <<< "$out" && ok "connect(\"::1\", port) peer text" || bad "peer text: $out"
 
 # 2. curl against an AIL server on [::1] and on [::].
 # A fixed port each: a redirected `print` is not flushed, so the server cannot announce its port.
@@ -92,7 +92,7 @@ fn main() !
     print("peer {c.peer()}")
 P
 out=$(./ail run "$tmp/he.ail" 2>&1)
-echo "$out" | grep -q '^\["::1", "127.0.0.1"\]' && echo "$out" | grep -q "^peer 127.0.0.1:" \
+grep -q '^\["::1", "127.0.0.1"\]' <<< "$out" && grep -q "^peer 127.0.0.1:" <<< "$out" \
   && ok "refused ::1 falls back to 127.0.0.1" || bad "fallback: $out"
 
 # 4. RFC 8305 timing: SYNs to [::1]:PORT dropped, so the IPv6 attempt hangs and IPv4 starts at 250 ms.
