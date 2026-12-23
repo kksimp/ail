@@ -3328,3 +3328,247 @@ pub fn Scene.bloom_block(self, w int, h int) List[float]?
     out.extend(bloom_weights(sigma))
     out.extend([0.0 for _ in 0..11])
     out
+
+## A sky worked out from the air (std.gfx3d.72): sunlight scattered once by the
+## air and its haze on the way to the eye, with one layer of clouds lit by the
+## sun. `sky_faces` gives its six pictures for `environment`, so the drawn sky,
+## mirrors, sky light and bounced light all take it.
+pub struct Sky
+    ## The direction to the sun; below the horizon gives dusk, then night.
+    pub sun Vec3
+    ## Dust and damp in the air: 1 a clear day, more whitens the sky near the
+    ## horizon and widens the glow around the sun.
+    pub haze float = 1.0
+    ## The share of the sky that clouds cover, 0 to 1.
+    pub clouds float = 0.0
+    ## How many cloud lumps cross the sky overhead.
+    pub lumps float = 3.0
+    ## Which clouds: the same number gives the same sky.
+    pub seed int = 1
+    ## How bright the pictures are: the light of the sky times this, then
+    ## rolled off towards white.
+    pub bright float = 1.0
+
+## The round ground and the top of the air in kilometres, and how fast the
+## air (per colour) and the haze thin out with height.
+SKY_GROUND := 6360.0
+SKY_TOP := 6420.0
+SKY_AIR_HIGH := 8.0
+SKY_HAZE_HIGH := 1.2
+SKY_STEPS := 12
+SKY_SUN_STEPS := 6
+SKY_SUN_LIGHT := 20.0
+SKY_REFILL := 0.4
+
+## How far along `way` from `from` the ball of radius `r` about the origin
+## ends, or a negative number when the line misses it.
+fn sky_reach(from Vec3, way Vec3, r float) float
+    b := from.dot(way)
+    c := from.dot(from) - r * r
+    d := b * b - c
+    if d < 0.0
+        return -1.0
+    d.sqrt() - b
+
+## The air and the haze between `from` and the top of the air along `way`, as
+## thicknesses: (air, haze). The second is negative when the ground is in the
+## way.
+fn sky_depth(from Vec3, way Vec3)(float, float)
+    far := sky_reach(from, way, SKY_TOP)
+    step := far / SKY_SUN_STEPS.to_float()
+    mut air := 0.0
+    mut haze := 0.0
+    for k in 0..SKY_SUN_STEPS
+        p := from.plus(way.times((k.to_float() + 0.5) * step))
+        high := p.length() - SKY_GROUND
+        if high < 0.0
+            return (air, -1.0)
+        air += (0.0 - high / SKY_AIR_HIGH).exp() * step
+        haze += (0.0 - high / SKY_HAZE_HIGH).exp() * step
+    (air, haze)
+
+## What is left of white light after `air` and `haze` thicknesses of
+## std.gfx3d.72, per colour.
+pub fn sky_left(air float, haze float, much float) Vec3
+    h := 0.021 * 1.1 * much * haze
+    v3(
+        (0.0 - 0.0058 * air - h).exp(),
+        (0.0 - 0.0135 * air - h).exp(),
+        (0.0 - 0.0331 * air - h).exp(),
+    )
+
+## The light of the clear sky `sky` towards `towards` (unit length, std.gfx3d.72)
+## in linear light, red, green and blue as x, y and z: twelve steps along the
+## sight line, each lit by the sun through the air above it. A direction below
+## the horizon gives the haze over far ground: the horizon's light under it,
+## turning further down into a quarter of the horizon's light away from the
+## sun.
+pub fn sky_light(sky Sky, towards Vec3) Vec3
+    if towards.y < 0.0
+        flat := v3(towards.x, 0.0, towards.z)
+        level := (if flat.length() < 0.0001 then v3(1.0, 0.0, 0.0) else flat.unit())
+        sunward := v3(sky.sun.x, 0.0, sky.sun.z)
+        away := (if sunward.length() < 0.0001 then v3(1.0, 0.0, 0.0) else sunward.unit().times(-1.0))
+        near := (towards.y * 12.0).exp()
+        return sky_light(sky, level)
+            .times(near)
+            .plus(sky_light(sky, away).times(0.25 * (1.0 - near)))
+    sun := sky.sun.unit()
+    eye := v3(0.0, SKY_GROUND + 0.002, 0.0)
+    far := sky_reach(eye, towards, SKY_TOP)
+    step := far / SKY_STEPS.to_float()
+    mu := towards.dot(sun)
+    air_share := 0.0596831 * (1.0 + mu * mu)
+    g := 0.76
+    base := 1.0 + g * g - 2.0 * g * mu
+    haze_share := 0.1193662 * (1.0 - g * g) * (1.0 + mu * mu) / ((2.0 + g * g) * base * base.sqrt())
+    mut air := 0.0
+    mut haze := 0.0
+    mut by_air := v3(0.0, 0.0, 0.0)
+    mut by_haze := v3(0.0, 0.0, 0.0)
+    for k in 0..SKY_STEPS
+        p := eye.plus(towards.times((k.to_float() + 0.5) * step))
+        high := (p.length() - SKY_GROUND).max(0.0)
+        da := (0.0 - high / SKY_AIR_HIGH).exp() * step
+        dh := (0.0 - high / SKY_HAZE_HIGH).exp() * step
+        air += da
+        haze += dh
+        above := sky_depth(p, sun)
+        if above.1 >= 0.0
+            # Light scattered more than once fills in much of what the air takes
+            # on the way to the eye: count that air at SKY_REFILL of its thickness.
+            left := sky_left(air * SKY_REFILL + above.0, haze + above.1, sky.haze)
+            by_air = by_air.plus(left.times(da))
+            by_haze = by_haze.plus(left.times(dh))
+    m := 0.021 * sky.haze * haze_share
+    v3(
+        (by_air.x * 0.0058 * air_share + by_haze.x * m) * SKY_SUN_LIGHT,
+        (by_air.y * 0.0135 * air_share + by_haze.y * m) * SKY_SUN_LIGHT,
+        (by_air.z * 0.0331 * air_share + by_haze.z * m) * SKY_SUN_LIGHT,
+    )
+
+## The sunlight that reaches the ground under `sky` (std.gfx3d.72), in linear
+## light: white at noon, red at dusk, nothing once the sun is down.
+pub fn sky_sun(sky Sky) Vec3
+    above := sky_depth(v3(0.0, SKY_GROUND + 0.002, 0.0), sky.sun.unit())
+    if above.1 < 0.0
+        return v3(0.0, 0.0, 0.0)
+    sky_left(above.0, above.1, sky.haze).times(SKY_SUN_LIGHT)
+
+## A number from 0 to 1 for the place `x`, `y` of the lattice.
+fn sky_speck(x int, y int, seed int) float
+    mut n := ((x & 0xffff) * 374761393 + (y & 0xffff) * 668265263 + (seed & 0xffff) * 1442695041)
+        % 2147483648
+    n = ((n / 8192) ^ n) * 1274126177 % 2147483648
+    (n / 4096 % 1024).to_float() / 1023.0
+
+## Smooth noise from 0 to 1 at `x`, `y`, one lump a unit.
+fn sky_lump(x float, y float, seed int) float
+    px := x + 4096.0
+    py := y + 4096.0
+    cx := px.to_int()
+    cy := py.to_int()
+    fx := px - cx.to_float()
+    fy := py - cy.to_float()
+    sx := fx * fx * (3.0 - 2.0 * fx)
+    sy := fy * fy * (3.0 - 2.0 * fy)
+    a := sky_speck(cx, cy, seed)
+    b := sky_speck(cx + 1, cy, seed)
+    c := sky_speck(cx, cy + 1, seed)
+    d := sky_speck(cx + 1, cy + 1, seed)
+    (a + (b - a) * sx) * (1.0 - sy) + (c + (d - c) * sx) * sy
+
+## How thick the clouds of `sky` are over the place `x`, `y` of their layer,
+## 0 to 1 (std.gfx3d.72): four sizes of lumps, and the share `sky.clouds` of
+## the layer above nothing.
+pub fn sky_cloud(sky Sky, x float, y float) float
+    sky_heap(sky, x, y).min(1.0)
+
+## `sky_cloud` before it is held to 1: more where the cloud is deeper.
+fn sky_heap(sky Sky, x float, y float) float
+    if sky.clouds <= 0.0
+        return 0.0
+    mut sum := 0.0
+    mut size := 1.0
+    mut weight := 0.5333
+    for k in 0..4
+        sum += sky_lump(x * size, y * size, sky.seed + k * 17) * weight
+        size = size * 2.0
+        weight = weight * 0.5
+    # The noise gathers about a half, so the level that leaves the share
+    # `clouds` above it moves slowly near a half and fast at the ends.
+    t := 0.5 - sky.clouds.min(1.0)
+    least := 0.5 + t * 0.3 + t * t * t * 1.2
+    ((sum - least) / 0.18).max(0.0)
+
+## What `sky_faces` works out once for a sky.
+struct SkyKit
+    sun Vec3
+    sunlight Vec3
+    overhead Vec3
+
+## The light of `sky` towards `towards` with its sun and clouds, in linear
+## light.
+fn sky_seen(sky Sky, kit SkyKit, towards Vec3) Vec3
+    mut out := sky_light(sky, towards)
+    mut open := 1.0
+    if sky.clouds > 0.0 and towards.y > 0.01
+        # The layer is flat, one unit up; far clouds fade into the air.
+        k := sky.lumps / (towards.y + 0.12)
+        x := towards.x * k
+        y := towards.z * k
+        heap := sky_heap(sky, x, y)
+        thick := heap.min(1.0)
+        if thick > 0.0
+            # Less sun where more cloud lies towards it.
+            shade := sky_cloud(sky, x + kit.sun.x * 0.35, y + kit.sun.z * 0.35)
+            lit := (0.0 - 1.6 * shade).exp() * 0.08 + 0.012
+            # A deep cloud is darker underneath.
+            under := (0.0 - 0.3 * (heap - 1.0).max(0.0)).exp()
+            cloud := kit.sunlight.times(lit).plus(kit.overhead.times(0.9)).times(under)
+            share := thick * (0.0 - 0.02 / (towards.y * towards.y + 0.0004)).exp()
+            out = out.times(1.0 - share).plus(cloud.times(share))
+            open = 1.0 - share
+    # The sun: a soft disc, wider than the real one so that a small picture holds it.
+    near := (towards.dot(kit.sun) - 0.9994) / 0.0004
+    if near > 0.0 and towards.y >= 0.0
+        out = out.plus(kit.sunlight.times(near.min(1.0) * 6.0 * open))
+    out
+
+## A light as a screen value, 0 to 255: rolled off towards white, then coded
+## with a gamma of 2.2.
+fn sky_byte(light float, bright float) u8
+    rolled := 1.0 - (0.0 - light.max(0.0) * bright).exp()
+    (rolled.pow(1.0 / 2.2) * 255.0 + 0.5).to_int().min(255).to_u8()
+
+## The six pictures of `sky`, `size` on a side, in the order `environment`
+## takes them (std.gfx3d.72). The work is `size` squared times six sight
+## lines of `sky_light`: about a quarter of a second at 128, so build it when
+## the sun or the clouds change and not every frame.
+pub fn sky_faces(sky Sky, size int = 128) List[image.Image] ! image.ImageError
+    requires size >= 1
+    probe := Sky(sun: sky.sun, haze: sky.haze)
+    kit := SkyKit(
+        sun: sky.sun.unit(),
+        sunlight: sky_sun(sky),
+        overhead: sky_light(probe, v3(0.0, 1.0, 0.0)),
+    )
+    mut faces := List[image.Image]()
+    for side in 0..6
+        mut px := List[u8]()
+        for y in 0..size
+            for x in 0..size
+                d := cube_towards(
+                    side,
+                    (x.to_float() + 0.5) / size.to_float(),
+                    (y.to_float() + 0.5) / size.to_float(),
+                ).unit()
+                c := sky_seen(sky, kit, d)
+                px.extend([
+                    sky_byte(c.x, sky.bright),
+                    sky_byte(c.y, sky.bright),
+                    sky_byte(c.z, sky.bright),
+                    255.to_u8(),
+                ])
+        faces.push(image.image(size, size, bytes.from_list(px))?)
+    faces

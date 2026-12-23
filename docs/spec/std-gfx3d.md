@@ -751,6 +751,37 @@ mean as at full size. The shade is slightly softer than at full size, keeps
 to the surface it belongs to at an edge, and costs about a third of the
 work. *(ADR 1743)*
 
+**std.gfx3d.72** — `sky_faces(sky, size = 128)` is the six pictures of a sky
+worked out from the air, in the order `environment` takes them (std.gfx3d.50),
+so the drawn sky (std.gfx3d.56), mirrors, sky light and bounced light take it
+like any surroundings; a renderer has no part in it. `Sky` has `sun` (the
+direction to the sun), `haze` (1 by default, a clear day), `clouds` (the share
+of the sky covered, 0 by default), `lumps` (3), `seed` (1) and `bright` (1).
+`sky_light(sky, towards)` is the light of the clear sky towards a unit
+direction, in linear light: sunlight scattered once, summed over twelve even
+steps of the sight line from 2 m above a ground of radius 6,360 km to the top
+of the air at 6,420 km. The air scatters 0.0058, 0.0135 and 0.0331 a
+kilometre of red, green and blue at the ground and thins by `e` every 8 km,
+by `3 / (16 pi) * (1 + mu * mu)` of the angle to the sun; the haze scatters
+`0.021 * haze` and takes 1.1 times that, thins every 1.2 km, and scatters
+forwards (Henyey-Greenstein, `g` 0.76). Each step is lit by the sun, 20 units
+of white, through the air above it (six steps) and not at all where the
+ground is in the way; on the way to the eye the air counts at 0.4 of its
+thickness, standing in for light scattered more than once. A direction below
+the horizon gives `n` times the horizon's light under it plus `0.25 * (1 -
+n)` times the horizon's light straight away from the sun, with `n = exp(12 *
+towards.y)`. `sky_sun(sky)` is the sunlight left at the ground: white at
+noon, red when low, nothing once the ground hides the sun. `sky_cloud(sky, x,
+y)`, 0 to 1, is how thick the clouds are over a place of their flat layer:
+four sizes of smooth noise, of which about the share `clouds` is above
+nothing; the same `seed` gives the same clouds. A sight line with `towards.y`
+above 0.01 meets the layer at `towards.x` and `.z` times `lumps / (towards.y
++ 0.12)`; the cloud there is lit by the sun, less where more cloud lies
+towards it, and by the sky overhead, and fades into the air near the horizon.
+The sun is a soft disc about 2 degrees across, hidden by cloud. A picture's
+values are `1 - exp(-light * bright)` coded with a gamma of 2.2. The pictures
+for one `Sky` are the same on every host. *(ADR 1744)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1663,4 +1694,17 @@ fn main() ! render.RenderError
     frame := r.render(scene, 64, 64)?
     print(frame.pixel(0, 0) == 0x101418ff)
     print(scene.occlusion_half())
+```
+
+```ail rules=std.gfx3d.72
+use std.gfx3d
+use std.image
+
+fn main() ! image.ImageError
+    sky := gfx3d.Sky(sun: gfx3d.v3(0.3, 0.8, -0.5), clouds: 0.5)
+    over := gfx3d.sky_light(sky, gfx3d.v3(0.0, 1.0, 0.0))
+    print(over.z > over.x)
+    faces := gfx3d.sky_faces(sky, size: 8)?
+    print(faces.len())
+    print(gfx3d.environment(faces).cube)
 ```

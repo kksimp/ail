@@ -227,41 +227,6 @@ fn bark(seed int) image.Image ! image.ImageError
             high.push(lumps(x, y / 6, 4, 32, seed))
     bumps(high, n, 3.0)
 
-## One side of the dusk around the scene: blue above, warm near the horizon
-## and warmest towards the sun, a dim haze below.
-fn dusk(side int) image.Image ! image.ImageError
-    n := 128
-    sun := gfx3d.v3(0.45, 0.0, -0.8).unit()
-    mut px := List[u8]()
-    for y in 0..n
-        for x in 0..n
-            d := gfx3d
-                .cube_towards(
-                    side,
-                    (x.to_float() + 0.5) / n.to_float(),
-                    (y.to_float() + 0.5) / n.to_float(),
-                )
-                .unit()
-            warm := (0.5 + 0.5 * (d.x * sun.x + d.z * sun.z)).max(0.0)
-            low := 1.0 - d.y.abs().min(1.0)
-            near := low * low * low
-            mut r := 0.16 + near * (0.50 + 0.50 * warm * warm - 0.16)
-            mut g := 0.22 + near * (0.40 + 0.28 * warm * warm - 0.22)
-            mut b := 0.42 + near * (0.46 - 0.26 * warm - 0.42)
-            if d.y < 0.0
-                # Below the horizon: the haze over the ground, darker further down.
-                under := (1.0 + d.y * 6.0).max(0.0)
-                r = 0.16 + (r - 0.16) * under
-                g = 0.17 + (g - 0.17) * under
-                b = 0.22 + (b - 0.22) * under
-            px.extend([
-                (r * 255.0).to_int().to_u8(),
-                (g * 255.0).to_int().to_u8(),
-                (b * 255.0).to_int().to_u8(),
-                255.to_u8(),
-            ])
-    image.image(n, n, bytes.from_list(px))
-
 ## A soft round puff: white, clear towards its edge, uneven inside.
 fn puff(seed int) image.Image ! image.ImageError
     n := 64
@@ -291,9 +256,8 @@ fn square() gfx3d.Mesh
     )
 
 fn kit(mut r render.Renderer) Kit ! image.ImageError
-    mut faces := List[image.Image]()
-    for side in 0..6
-        faces.push(dusk(side)?)
+    # The dusk around the scene: a low sun, some haze and broken cloud.
+    faces := gfx3d.sky_faces(gfx3d.Sky(sun: gfx3d.v3(0.45, 0.07, -0.8), clouds: 0.4, bright: 0.3))?
     ground := road(23)?
     Kit(
         slab: r.add_mesh(gfx3d.box(1.0, 1.0, 1.0)),
