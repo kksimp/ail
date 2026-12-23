@@ -149,7 +149,7 @@ fn vec_rq5ks_a2(blk int)
 ## `k` tokens in `tw` lanes (4 to 16) by `rt.vec_rq5ks`, as `rows_q4kfs` for Q4_K.
 fn rows_q5kfs(ys List[float], wa int, xt str, sd int, nb int, k int, tw int, rows int)
     zmm := tw == 16 and rows >= 8 and zmm_on()
-    need := 128 + 4 * tw * nb + 4 * tw * RQ4KS_ROWS + (if zmm then RQ4KZ_SCR else 0)
+    need := 128 + 4 * tw * nb + 4 * tw * RQ4KS_ROWS + (if zmm then kz_scr(RQ4KZ_SCR) else 0)
     mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
@@ -175,15 +175,15 @@ fn rows_q5kfs(ys List[float], wa int, xt str, sd int, nb int, k int, tw int, row
     mut a := 0
     while a < rows
         mut b := rows.min(a + RQ4KS_ROWS)
-        eights := zmm and b - a >= 8
-        if eights
-            b = a + (b - a) / 8 * 8
+        eights := kz_rows(b - a, zmm)
+        if eights > 0
+            b = a + eights
         yo := load64(yq + 16) + 8 * load64(yq)
         fill(sc, (b - a) * tw / 2, 0, 8)
         store64(blk, wa + 176 * nb * a)
         store64(blk + 16, b - a)
-        if eights
-            vec_rq5kz(blk)
+        if eights > 0
+            rq4kz_call(blk, true)
         elif dp_z()
             vec_rq5ks_dz(blk)
         elif dp_ok()
