@@ -193,37 +193,6 @@ SHADERS := """
         if (picture.sample(smooth, in.uv).a < in.cut) discard_fragment();
     }
     /*SHADE*/
-    // What the air around the lamps gives a sight line from the eye through
-    // `world`, as far as it or without end (std.gfx3d.59, gfx3d.halo_share);
-    // a lamp's color.w is its halo.
-    static float3 halos(constant Frame& f, constant Lamp* lamps, float3 world, bool endless) \{
-        float3 air = float3(0.0);
-        if (f.eye.w <= 0.0) return air;
-        float3 way = world - f.eye.xyz;
-        float reached = length(way);
-        if (reached <= 0.0) return air;
-        float3 line = way / reached;
-        float far = endless ? 1.0e9 : reached;
-        int count = int(f.flags.z);
-        for (int k = 0; k < count; k++) \{
-            float halo = lamps[k].color.w;
-            float reach = lamps[k].at.w;
-            if (halo <= 0.0 || reach <= 0.0) continue;
-            float3 q = lamps[k].at.xyz - f.eye.xyz;
-            float nearest = dot(q, line);
-            float h2 = max(dot(q, q) - nearest * nearest, 0.0);
-            float r2 = reach * reach;
-            float core = 0.05 * reach;
-            float w = sqrt(max(r2 - h2, 0.0));
-            float a = max(-nearest, -w);
-            float b = min(far - nearest, w);
-            if (b <= a) continue;
-            float hh = sqrt(h2 + core * core);
-            float sum = (atan(b / hh) - atan(a / hh)) / hh - (b - a) / (r2 + core * core);
-            air += lamps[k].color.rgb * (halo * max(sum, 0.0) * core * 0.31830988);
-        }
-        return air;
-    }
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
                            depth2d<float> map [[texture(0)]],
@@ -255,10 +224,6 @@ SHADERS := """
                     v = v / (v + 1.0);
                 sky = pow(saturate(v), float3(1.0 / 2.2));
             }
-            // With no sky drawn the item's own color, the background's: the
-            // cut-off is -2 then. Halos glow over either (std.gfx3d.59).
-            if (cut < -1.5) sky = in.color.rgb;
-            sky = saturate(sky + halos(f, lamps, in.world, true));
             if (f.flags.y > 0.5) sky = sky.bgr;
             return float4(sky, f.flags.w > 1.5 ? 1.0 : f.flags.w);
         }
@@ -467,8 +432,6 @@ SHADERS := """
             float thick = f.haze.x * exp(-f.haze.y * max(in.world.y, 0.0));
             done = mix(done, f.fog.rgb, 1.0 - exp(-thick * far));
         }
-        // What the air around the lamps adds on the way (std.gfx3d.59).
-        done = saturate(done + halos(f, lamps, in.world, false));
         if (f.flags.y > 0.5) done = done.bgr;
         return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);
     }
@@ -671,7 +634,7 @@ SHADERS := """
     // `shine_air`. `Air` is gfx3d.Scene.shaft_pass: the matrix back to the
     // world; two zeros, width and height; the small picture's width and
     // height, then the light's red and green; its blue and the eye.
-    struct Air \{ float4x4 back; float4 how; float4 small; float4 more; };
+    struct Air \{ float4x4 back; float4 how; float4 small; float4 more; float4 last; };
     static float3 air_place(constant Air& a, float2 mid, float d) \{
         float4 q = a.back * float4(mid.x * 2.0 / a.how.z - 1.0, 1.0 - mid.y * 2.0 / a.how.w, d, 1.0);
         return q.xyz / q.w;
@@ -755,6 +718,77 @@ SHADERS := """
         }
         float k = sum / max(weight, 1.0e-20);
         return float4(float3(a.small.z, a.small.w, a.more.x) * k, 0.0);
+    }
+    // For a texel of the small picture: what the air around the lamps gives
+    // its sight line, as far as what it shows, and how far the line goes
+    // (std.gfx3d.59, gfx3d.halo_share); a lamp's color.w is its halo. A lamp
+    // whose reach the line never enters is left out before the costly part.
+    fragment float4 halo_f(float4 pos [[position]], constant Air& a [[buffer(0)]],
+                           constant Frame& f [[buffer(1)]],
+                           constant Lamp* lamps [[buffer(2)]],
+                           texture2d<float> deep [[texture(0)]]) \{
+        int x = min(int(pos.x) * 4 + 2, int(a.how.z) - 1);
+        int y = min(int(pos.y) * 4 + 2, int(a.how.w) - 1);
+        // Through the texel's middle, which is that pixel's corner.
+        float3 p = air_place(a, float2(float(x), float(y)), deep.read(uint2(x, y)).x);
+        float3 way = p - f.eye.xyz;
+        float reached = length(way);
+        float far = max(reached, 1.0e-20);
+        float3 line = way / far;
+        float3 air = float3(0.0);
+        int count = int(f.flags.z);
+        for (int k = 0; k < count; k++) \{
+            float halo = lamps[k].color.w;
+            float reach = max(lamps[k].at.w, 1.0e-20);
+            float3 q = lamps[k].at.xyz - f.eye.xyz;
+            float nearest = dot(q, line);
+            float h2 = max(dot(q, q) - nearest * nearest, 0.0);
+            float r2 = reach * reach;
+            if (halo <= 0.0 || h2 >= r2) continue;
+            float core = 0.05 * reach;
+            float w = sqrt(r2 - h2);
+            float from = max(-nearest, -w);
+            float to = min(far - nearest, w);
+            if (to <= from) continue;
+            float wide = max(core, a.last.y * length(q));
+            float hh = sqrt(h2 + wide * wide);
+            float sum = (atan(to / hh) - atan(from / hh)) / hh - (to - from) / (r2 + wide * wide);
+            air += lamps[k].color.rgb * (halo * max(sum, 0.0) * core * 0.31830988);
+        }
+        return float4(air, reached);
+    }
+    // Each pixel takes the four texels of the small picture around it, each
+    // by how near it lies and how well its distance fits the pixel's own
+    // (gfx3d.shaft_fit); blending adds the light to the frame. a.last.x says
+    // the frame holds blue first.
+    fragment float4 halo_add_f(float4 pos [[position]], constant Air& a [[buffer(0)]],
+                               texture2d<float> small [[texture(0)]],
+                               texture2d<float> deep [[texture(1)]]) \{
+        int last_x = int(a.small.x) - 1;
+        int last_y = int(a.small.y) - 1;
+        float3 p = air_place(a, pos.xy, deep.read(uint2(int(pos.x), int(pos.y))).x);
+        float far = length(p - a.more.yzw);
+        float u = pos.x * 0.25 - 0.5;
+        float v = pos.y * 0.25 - 0.5;
+        float fu = floor(u);
+        float fv = floor(v);
+        float ax = u - fu;
+        float ay = v - fv;
+        float3 sum = float3(0.0);
+        float weight = 0.0;
+        for (int b = 0; b < 2; b++) \{
+            float down = b == 0 ? 1.0 - ay : ay;
+            for (int n = 0; n < 2; n++) \{
+                float across = n == 0 ? 1.0 - ax : ax;
+                float4 seen = small.read(uint2(clamp(int(fu) + n, 0, last_x), clamp(int(fv) + b, 0, last_y)));
+                float fit = across * down / max(0.02 * far + abs(far - seen.w), 1.0e-20);
+                sum += seen.rgb * fit;
+                weight += fit;
+            }
+        }
+        float3 light = sum / max(weight, 1.0e-20);
+        if (a.last.x > 0.5) light = light.bgr;
+        return float4(light, 0.0);
     }
     """
 
@@ -844,6 +878,9 @@ pub struct Metal
     ## the two pipelines.
     air int = 0
     air_psos List[int] = []
+    ## The same for the halos around lamps (std.gfx3d.59).
+    haze int = 0
+    haze_psos List[int] = []
     ## What bloom needs (std.gfx3d.46): the pipelines of what is bright, of the
     ## blur and of the adding, and the two small pictures, of the frame's size
     ## over `gfx3d.BLOOM_SHRINK`.
@@ -1275,12 +1312,14 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
         self.deep,
         self.shares,
         self.air,
+        self.haze,
     ].concat(self.glows)
         if old != 0
             msg0(old, "release")
     self.deep = 0
     self.shares = 0
     self.air = 0
+    self.haze = 0
     self.glows = []
     # Read by bloom (std.gfx3d.46).
     self.color = texture(self.device, PIXEL_FORMAT, w, h, 4, read: true)
@@ -1574,7 +1613,7 @@ fn lamp_values(points List[gfx3d.PointLight]) List[float]
             (lamp.color / 65536 % 256).to_float() / 255.0 * k,
             (lamp.color / 256 % 256).to_float() / 255.0 * k,
             (lamp.color % 256).to_float() / 255.0 * k,
-            lamp.halo.max(0.0),
+            lamp.haloed(),
         ])
     if out.len() == 0
         out = [0.0 for _ in 0..8]
@@ -1967,6 +2006,58 @@ fn Metal.hold_air(mut self) ! MetalError
         if self.air == 0
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
 
+## Makes what the halos need and the frame does not have yet.
+fn Metal.hold_haze(mut self) ! MetalError
+    if self.haze_psos.len() == 0
+        self.haze_psos = [
+            flat_pipeline(self.device, self.library, "halo_f", 115, 1, 0)?,
+            flat_pipeline(self.device, self.library, "halo_add_f", PIXEL_FORMAT, 4, 2)?,
+        ]
+    if self.haze == 0
+        qw := (self.w + gfx3d.SHAFT_SHRINK - 1) / gfx3d.SHAFT_SHRINK
+        qh := (self.h + gfx3d.SHAFT_SHRINK - 1) / gfx3d.SHAFT_SHRINK
+        self.haze = texture(self.device, 115, qw, qh, 1, read: true)
+        if self.haze == 0
+            return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+
+## Adds the halos around the lamps to the solid items drawn so far
+## (std.gfx3d.59), as `encode_air` adds the shafts of light. `block` is
+## `Scene.halo_pass`.
+fn Metal.encode_haze(self, command int, block List[float], frame int, swap bool, scene gfx3d.Scene)
+    mut values := block
+    values[28] = if swap then 1.0 else 0.0
+    lamps := lamp_values(scene.light.points)
+    unsafe
+        held := mem.alloc(values.len() * 4, 0.to_u8())
+        put_floats(held, values)
+        lamp_block := mem.alloc(lamps.len() * 4, 0.to_u8())
+        put_floats(lamp_block, lamps)
+        for i, target, from in [(0, self.haze, self.deep), (1, self.color, self.haze)]
+            desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+            first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+            msg1(first, "setTexture:", target)
+            msg1(first, "setLoadAction:", if i == 1 then 1 else 0)
+            msg1(first, "setStoreAction:", 1)
+            enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+            msg1(enc, "setRenderPipelineState:", self.haze_psos[i])
+            msg2(enc, "setFragmentTexture:atIndex:", from, 0)
+            msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
+            if i == 0
+                msg3(enc, "setFragmentBytes:length:atIndex:", frame, FRAME_FLOATS * 4, 1)
+                msg3(
+                    enc,
+                    "setFragmentBytes:length:atIndex:",
+                    address(lamp_block),
+                    lamps.len() * 4,
+                    2,
+                )
+            else
+                msg2(enc, "setFragmentTexture:atIndex:", self.deep, 1)
+            msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+            msg0(enc, "endEncoding")
+        mem.free(held)
+        mem.free(lamp_block)
+
 ## Adds the light of the air before the solid items drawn so far
 ## (std.gfx3d.62), after `encode_creases` has written the depths: into the
 ## small picture, then onto the frame. `block` is `Scene.shaft_pass`, `frame`
@@ -2058,6 +2149,8 @@ fn Metal.resume_main(
     self.encode_creases(command, scene.occlusion_block(self.w, self.h) else [])
     if block := scene.shaft_pass(self.w, self.h)
         self.encode_air(command, block, frame, swap)
+    if block := scene.halo_pass(self.w, self.h)
+        self.encode_haze(command, block, frame, swap, scene)
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
     msg1(first, "setLoadAction:", 1)
     if resolve != 0
@@ -2206,7 +2299,8 @@ fn Metal.run(
     # With ambient occlusion (std.gfx3d.45) the solid items' color and depth
     # are kept (MTLStoreActionStore is 1) for the passes between.
     aired := scene.shaft_pass(w, h) != none
-    mut owed := scene.occlusion_block(w, h) != none or aired
+    hazy := scene.halo_pass(w, h) != none
+    mut owed := scene.occlusion_block(w, h) != none or aired or hazy
     # With bloom (std.gfx3d.46) the frame's last encoder keeps the color too,
     # and the glow's last pass resolves it.
     glow := scene.bloom_block(w, h)
@@ -2215,6 +2309,8 @@ fn Metal.run(
         self.hold_glow()?
     if aired
         self.hold_air()?
+    if hazy
+        self.hold_haze()?
     if owed
         self.hold_creases()?
         msg1(first, "setStoreAction:", 1)

@@ -428,6 +428,8 @@ struct Beams
 struct Post
     creases Creases?
     beams Beams?
+    ## The same for the halos around lamps (std.gfx3d.59).
+    hazes Beams?
     glow Glow?
     first int
     middle int
@@ -518,6 +520,9 @@ pub struct Vulkan
     glow Glow? = none
     beams Beams? = none
     other_beams Beams? = none
+    ## What the halos' pass made (std.gfx3d.59), as `beams`.
+    hazes Beams? = none
+    other_hazes Beams? = none
     ## Each shader's code, for the pipelines of `lit_sets`.
     codes List[List[int]] = []
     lit_sets List[LitSet] = []
@@ -1538,7 +1543,8 @@ fn Vulkan.image(
 fn Vulkan.drop_target(mut self)
     self.drop_creases()
     self.drop_glow()
-    self.drop_beams()
+    self.drop_beams(false)
+    self.drop_beams(true)
     t := self.target else return
     unsafe
         vkDestroyFramebuffer(self.device, t.framebuffer, 0)
@@ -1558,17 +1564,22 @@ fn Vulkan.drop_targets(mut self)
     creases := self.creases
     glow := self.glow
     beams := self.beams
+    hazes := self.hazes
     self.target = self.other
     self.creases = self.other_creases
     self.glow = self.other_glow
     self.beams = self.other_beams
+    self.hazes = self.other_hazes
     self.other = none
     self.other_creases = none
     self.other_glow = none
     self.other_beams = none
+    self.other_hazes = none
     self.drop_target()
     if beams != none
         self.beams = beams
+    if hazes != none
+        self.hazes = hazes
     # Their pipelines stay for the next window.
     if creases != none
         self.creases = creases
@@ -1586,6 +1597,9 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     was_creases := self.creases
     was_glow := self.glow
     was_beams := self.beams
+    was_hazes := self.hazes
+    self.hazes = self.other_hazes
+    self.other_hazes = was_hazes
     self.target = self.other
     self.creases = self.other_creases
     self.glow = self.other_glow
@@ -2490,7 +2504,7 @@ fn Vulkan.set_lamps(
         f32_at(o, 20, (lamp.color / 256 % 256).to_float() / 255.0 * lamp.strength)
         f32_at(o, 24, (lamp.color % 256).to_float() / 255.0 * lamp.strength)
         # The lamp's halo (std.gfx3d.59).
-        f32_at(o, 28, lamp.halo.max(0.0))
+        f32_at(o, 28, lamp.haloed())
 
 ## Records the pass that draws the shadow map of `scene` and its copy to where
 ## the fragment shader reads it.
@@ -2682,6 +2696,7 @@ fn Vulkan.record(
     # The shares of light still to apply, after the solid items (std.gfx3d.45).
     creases := if parts := post then parts.creases else none
     beams := if parts := post then parts.beams else none
+    hazes := if parts := post then parts.hazes else none
     mut owed := creases != none
     middle := if parts := post then parts.middle else 0
     if parts := post
@@ -2711,6 +2726,7 @@ fn Vulkan.record(
                                 scene,
                                 shade,
                                 beams,
+                                hazes,
                                 pass_info,
                                 middle,
                                 viewport,
@@ -2816,7 +2832,17 @@ fn Vulkan.record(
             indices += mesh.count * run.count
         if made := creases
             if owed
-                self.record_creases(made, scene, shade, beams, pass_info, middle, viewport, scissor)
+                self.record_creases(
+                    made,
+                    scene,
+                    shade,
+                    beams,
+                    hazes,
+                    pass_info,
+                    middle,
+                    viewport,
+                    scissor,
+                )
                 vkCmdSetViewport(cb, 0, 1, viewport)
                 vkCmdSetScissor(cb, 0, 1, scissor)
         if not blending
@@ -3317,6 +3343,7 @@ fn Vulkan.record_creases(
     scene gfx3d.Scene,
     shade Shade?,
     beams Beams?,
+    hazes Beams?,
     pass_info int,
     next int,
     viewport int,
@@ -3356,6 +3383,10 @@ fn Vulkan.record_creases(
             vkCmdEndRenderPass(cb)
     if lit := beams
         if values := air
+            if shaded := shade
+                self.record_beams(lit, made, values, shaded, viewport, scissor)
+    if lit := hazes
+        if values := scene.halo_pass(lit.w, lit.h)
             if shaded := shade
                 self.record_beams(lit, made, values, shaded, viewport, scissor)
     unsafe
@@ -3428,8 +3459,8 @@ fn Vulkan.record_beams(
         release(r)
 
 ## Lets go of what the shafts of light made for the frame's size.
-fn Vulkan.drop_beams(mut self)
-    mut made := self.beams else return
+fn Vulkan.drop_beams(mut self, halos bool)
+    mut made := (if halos then self.hazes else self.beams) else return
     if made.w == 0
         return
     unsafe
@@ -3442,11 +3473,14 @@ fn Vulkan.drop_beams(mut self)
         vkFreeMemory(self.device, made.pictures[1], 0)
     made.w = 0
     made.h = 0
-    self.beams = made
+    if halos
+        self.hazes = made
+    else
+        self.beams = made
 
 ## What the shafts of light need for `target`, made anew when its size
 ## changes.
-fn Vulkan.beaming(mut self, target Target) Beams ! VulkanError
+fn Vulkan.beaming(mut self, target Target, halos bool) Beams ! VulkanError
     mut made := Beams(
         small: 0,
         add: 0,
@@ -3459,7 +3493,7 @@ fn Vulkan.beaming(mut self, target Target) Beams ! VulkanError
         pool: 0,
         sets: [],
     )
-    if held := self.beams
+    if held := (if halos then self.hazes else self.beams)
         if held.w == target.w and held.h == target.h
             return held
         made = held
@@ -3473,7 +3507,7 @@ fn Vulkan.beaming(mut self, target Target) Beams ! VulkanError
             self.device,
             shade.layout,
             made.small,
-            spirv.shaft_fragment_words(),
+            if halos then spirv.halo_fragment_words() else spirv.shaft_fragment_words(),
             1,
             0,
         )?
@@ -3481,12 +3515,15 @@ fn Vulkan.beaming(mut self, target Target) Beams ! VulkanError
             self.device,
             shade.layout,
             made.add,
-            spirv.shaft_add_fragment_words(),
+            if halos then spirv.halo_add_fragment_words() else spirv.shaft_add_fragment_words(),
             4,
             2,
         )?
-    self.beams = made
-    self.drop_beams()
+    if halos
+        self.hazes = made
+    else
+        self.beams = made
+    self.drop_beams(halos)
     w := target.w
     h := target.h
     qw := (w + gfx3d.SHAFT_SHRINK - 1) / gfx3d.SHAFT_SHRINK
@@ -3503,7 +3540,10 @@ fn Vulkan.beaming(mut self, target Target) Beams ! VulkanError
     made.sets = sets
     made.w = w
     made.h = h
-    self.beams = made
+    if halos
+        self.hazes = made
+    else
+        self.beams = made
     made
 
 # ---- Bloom (std.gfx3d.46) ----
@@ -3733,8 +3773,10 @@ fn Vulkan.part(
 ## render pass draws it all.
 fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
     aired := scene.shaft_pass(target.w, target.h) != none
-    # The shafts of light read the depths that ambient occlusion reads.
-    shaded := scene.occlusion_block(target.w, target.h) != none or aired
+    hazy := scene.halo_pass(target.w, target.h) != none
+    # The shafts of light and the halos read the depths that ambient
+    # occlusion reads.
+    shaded := scene.occlusion_block(target.w, target.h) != none or aired or hazy
     lit := scene.bloom_block(target.w, target.h) != none
     if not shaded and not lit
         return none
@@ -3745,8 +3787,17 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
     last := if lit then self.part(2, -2, 2, false, true)? else 0
     creases := if shaded then self.creased(target)? else none
     glow := if lit then self.glowing(target)? else none
-    beams := if aired then self.beaming(target)? else none
-    Post(creases: creases, beams: beams, glow: glow, first: first, middle: middle, last: last)
+    beams := if aired then self.beaming(target, false)? else none
+    hazes := if hazy then self.beaming(target, true)? else none
+    Post(
+        creases: creases,
+        beams: beams,
+        hazes: hazes,
+        glow: glow,
+        first: first,
+        middle: middle,
+        last: last,
+    )
 
 # ---- Windows: frames presented by a swapchain, with no copy to the CPU ----
 
