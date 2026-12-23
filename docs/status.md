@@ -352,6 +352,7 @@ All verified on Linux x86-64 and macOS ARM64.
 - CRLF checkouts (ADR 1513, #2249): `ail fmt` keeps a file's CRLF line endings (tool.fmt.1), and `test.golden` and `ail test`'s `.out` snapshots read a file's CRLF as LF when the output has no carriage return.
 - `std.net.http` gzip responses (ADR 1230, `http.gzip.1-3`): `r.gzip()` and `http.accepts_gzip`.
 - `std.args` subcommands, environment fallbacks and `--version` (ADR 1231, `std.args.9-11`).
+- `JsonView` and `parse_json_view` (experimental): a read-only reader of a JSON document that keeps it in a few lists (ADR 1704, `json.view.1-5`; `tests/cases/json_view.ail`).
 - `Json.pointer` and `Json.merge` (ADR 1232, `json.pointer.1`, `json.merge.1` in [std-json](spec/std-json.md)).
 - Other libraries' names for standard functions (ADR 1357): `fs.mkdir`, `json.loads`, `yaml.load`, `uuid.uuid4`, `log.error` and about 550 other spellings are renamed by a certain fix when the arguments are the same, and get help naming the AIL form otherwise (`fs.is_dir`, `time.sleep`, `random.choice`, `math.sqrt`); the help for an unknown item of a standard module lists only its `pub` items. `Json.pretty(indent)` (`json.print.4`) and `Logger.debug_kv`/`warn_kv` (`std.log.6`).
 - `fs.glob` (ADR 1362): a pattern ending in `/` matches directories only, and a `*` component goes through a link to a directory; checked against Python's `glob` (`tests/cases/std_fs_glob_dirs.ail`). A prelude name inside a string's `{...}` counts as a mention (`json.prelude.1`).

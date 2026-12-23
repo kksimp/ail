@@ -251,6 +251,16 @@ STD_TYPES := {
 JSON_NAMES := ["Json", "JsonMember", "JsonError", "parse_json", "parse_json_lines"]
 JSON_DERIVE_NAMES := ["ToJson", "FromJson", "load_json", "print_json", "with_opt"]
 ARGS_DERIVE_NAMES := ["FromArgs", "ArgsFailure"]
+
+JSON_VIEW_NAMES := [
+    "JsonView",
+    "JsonViewMember",
+    "JsonViewItems",
+    "JsonViewMembers",
+    "parse_json_view",
+    "parse_json_view_with",
+]
+
 DERIVE_NAMES := ["TypeInfo", "TypeKind", "FieldInfo", "VariantInfo", "DeriveError"]
 
 ## Read the program at `arg`, a file or a package directory, with every module
@@ -582,11 +592,12 @@ fn prelude_tokens(
 
 ## The always-read prelude, plus the optional modules the program names
 ## (json.prelude.1, ADR 0161): `json`, `jsonderive`, `default`, `argsderive`, `derive`,
-## `grid` (ADR 0937), `heap` and `deque` (ADR 1086), `seq` (ADR 1073), and `fail` (ADR 1140).
+## `grid` (ADR 0937), `heap` and `deque` (ADR 1086), `seq` (ADR 1073), `fail` (ADR 1140), and `jsonview`.
 @allow("expr.match.3")
 fn prelude_text(tokens List[syntax.Token], files List[ast.SourceFile], parts List[str]) str
     want_json_derive := wants(tokens, files, JSON_DERIVE_NAMES)
-    want_json := want_json_derive or wants(tokens, files, JSON_NAMES)
+    want_json_view := wants(tokens, files, JSON_VIEW_NAMES)
+    want_json := want_json_view or want_json_derive or wants(tokens, files, JSON_NAMES)
     mut at_derive := false
     for i in 1..tokens.len()
         match tokens[i].tok
@@ -628,10 +639,13 @@ fn prelude_text(tokens List[syntax.Token], files List[ast.SourceFile], parts Lis
     own_fail := name_uses(tokens, files, ["Fail"])
     if own_fail.used.len() > 0 and own_fail.declared.len() == 0
         text = "{text}{parts[10]}"
+    # json.view.1: the read-only JSON reader.
+    if want_json_view
+        text = "{text}{parts[11]}"
     text
 
 ## The prelude cut at its `## @module` markers: core, json, jsonderive,
-## default, argsderive, derive, grid, heap, deque, seq, fail. Each part after the first starts after its marker line.
+## default, argsderive, derive, grid, heap, deque, seq, fail, jsonview. Each part after the first starts after its marker line.
 fn split_modules(text str) List[str]
     mut parts := List[str]()
     mut cur := List[str]()
