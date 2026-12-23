@@ -644,16 +644,31 @@ fn serve_idle_take(h int, c int) int
         return 0
     deadline := load64(o + NET_TIMEOUT)
     store64(o + NET_TIMEOUT, 5000)
-    # std.net.46: a TLS handshake moves one flight per wake-up.
-    if ts_handshaking(o)
+    # std.net.46: a TLS handshake moves one flight per wake-up. std.net.10: a flight or record is
+    # gathered without waiting (`tsg_ready`), so one that arrives in pieces parks the connection.
+    mut ready := tsg_ready(o)
+    mut stepped := false
+    if ready == 1 and ts_handshaking(o)
         if not ts_serve_step(o)
             return 0
-        if not ts_ready(o)
-            serve_park(h, o, SERVE_REQUEST_MS)
-            return 0
+        stepped = true
+        ready = if ts_handshaking(o) then 0 else tsg_ready(o)
+    if ready < 0
+        serve_end(o)
+        return 0
+    if ready == 0
+        # A handshake flight that is still arriving keeps its deadline.
+        left := deadline - time_mono_ms()
+        serve_park(h, o, if stepped or not ts_handshaking(o) then SERVE_REQUEST_MS else if left > 0 then left else 0)
+        return 0
+    st := load64(o + NET_TLS)
+    if st != 0
+        store64(st + TSS_DEADLINE, time_mono_ms() + 5000)
     if net_fill(o) < 0
         serve_end(o)
         return 0
+    if st != 0
+        store64(st + TSS_DEADLINE, 0)
     flags := load64(o + NET_FLAGS).bit_and(-33)
     store64(o + NET_FLAGS, flags.bit_or(SERVE_PENDING))
     req := serve_try(c, o, h)

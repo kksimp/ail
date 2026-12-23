@@ -2622,7 +2622,10 @@ files are read once, before listening; a file that can't be read, holds no
 certificate or key, holds an encrypted key or another kind of key, or a key
 that is not the first certificate's fails with kind `tls` and a message
 naming the file and the cause. On a `Server` the handshake runs inside
-`accept` between other connections' requests, and the requests and answers
+`accept` between other connections' requests: a flight of the client's that is
+still arriving parks its connection, and must be complete within 10 seconds.
+On a `Listener` each flight must be complete within 10 seconds however the
+client splits it. The requests and answers
 are those of `std.net.9-11` and `std.net.22`; on a `Listener`, `accept`
 returns a `Conn` (`std.net.12`) after a finished handshake. A client whose
 handshake fails is told why with an alert and dropped, and `accept` waits for

@@ -62,6 +62,8 @@ TLS_ROOTS := 42
 
 TC_ERR := -1000000
 TC_REC_MAX := 16640
+# The most change_cipher_spec records skipped while waiting for a handshake message.
+TC_CCS_MAX := 32
 TC_HS_MAX := 140000
 TC_TR_MAX := 262144
 
@@ -207,7 +209,7 @@ fn tc_raw_read(o int, p int, n int) int
             continue
         if r != -11 and r != -35
             return r
-        w := net_wait_again(fd, 1, load64(o + NET_TIMEOUT))
+        w := net_wait_again(fd, 1, tc_read_wait(o))
         if load64(o + NET_FD) != fd
             return -9
         if w == 0
@@ -215,6 +217,18 @@ fn tc_raw_read(o int, p int, n int) int
         if w < 0
             return w
     0
+
+## How long `tc_raw_read` may wait: the connection's timeout, cut to what is left of a server
+## step's deadline (`TSS_DEADLINE`), so a client can't hold the reader with a byte at a time.
+fn tc_read_wait(o int) int
+    t := load64(o + NET_TIMEOUT)
+    st := load64(o + NET_TLS)
+    if st == 0 or load64(st + TS_ROLE) != 1 or load64(st + TSS_DEADLINE) == 0
+        return t
+    left := load64(st + TSS_DEADLINE) - time_mono_ms()
+    if left < 1
+        return 1
+    if left < t then left else t
 
 fn tc_raw_write(o int, p int, n int) int
     fd := load64(o + NET_FD)
@@ -485,6 +499,7 @@ fn tc_write_record_locked(o int, ty int, p int, n int) int
 fn tc_msg(o int, ccs bool) int
     st := load64(o + NET_TLS)
     mut hs := load64(st + TS_HS)
+    mut skipped := 0
     while true
         n := load64(st + TS_HSN)
         if n >= 4
@@ -510,7 +525,9 @@ fn tc_msg(o int, ccs bool) int
                 return tc_err(st, 0, "{tc_peer(st)} sent too much handshake data")
             copy_bytes(hs + n, pp, pl)
             store64(st + TS_HSN, n + pl)
-        elif ty == 20 and ccs and pl == 1 and load8(pp) == 1
+        elif ty == 20 and ccs and pl == 1 and load8(pp) == 1 and skipped < TC_CCS_MAX
+            # A client sends one; a stream of them must not keep the handshake going.
+            skipped += 1
             continue
         elif ty == 21
             return tc_alert(st, pp, pl)
