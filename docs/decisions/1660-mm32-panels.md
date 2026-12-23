@@ -90,3 +90,21 @@ and it builds tensors from lists. PyTorch's AVX2 `f32` GEMM reaches about 100 GF
 - **Rejected:** a start list on `mm32_panels_at` (its lists are doubles; the narrowing is half of what this removes); a 2-D
   convolution as one call (padding, strides, dilation and strips are the caller's; the starts cover them all);
   packing still, but from singles (the copy stays).
+
+## Amendment 2026-12-22: AVX-512, two panels at once
+
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer asked for the music engine's word
+  aligner at PyTorch speed on the CPU.
+- **Runtime dispatch over the x86-64-v3 baseline** ([ADR 0005](0005-x86-64-baseline-v3.md)): where the CPU has AVX512F and the
+  system saves its registers (`rt.z512_ok`), `mm32_panels`, `mm32_panels_at`, `mm32_panels_packed`, `mm32_conv` and
+  `attend_full_f32` run `rt.vec_mm32z` and `rt.vec_mm32cz` (`compiler/x64/kernels_mm32z.ail`), two panels of sixteen rows
+  at once. A number is still its own in-order chain, so the results are the same bits. `AIL_AVX512=0` turns it off, for timing.
+- **Tiles**: six heads by thirty-two rows in zmm16 to zmm27, the packed layout's six heads. `mm32_conv` reads its heads
+  where they are, so its tile is free: fourteen heads by thirty-two rows (twenty-eight chains). Two panels' run of 512
+  numbers is 64 KiB, more than the first level of the cache, and with every thread busy the six-head tile waited for it; the
+  taller tile takes 2.3 times the products from each step of the run.
+- **Measured** (4-core cloud Xeon with AVX-512, `mm32_conv`, 96 heads by 256 rows, four threads, medians of ten to fifteen
+  alternated runs, GMAC/s): heads of 768, 1,536 and 3,072 numbers 72, 61, 59 with AVX2; 92, 92, 86 with the six-head tile;
+  112, 105, 96 with fourteen.
+- **Rejected:** a tall tile for the packed forms (a pack's layout is six heads on every target, and callers keep packs);
+  shorter runs (128 numbers reach the same rate alone, but the sums are then stored and loaded four times as often).

@@ -97,6 +97,8 @@ pub struct Asm
     ## When true, the kernel is the `_a2` form for x86-64 CPUs where the VNNI kernels do not run (kksimp/ail#2370):
     ## `dpbusd_k` and `dpbusd_kr` assemble each `vpdpbusd` as `vpmaddubsw`, `vpmaddwd` and `vpaddd`.
     pub novnni bool
+    ## Set by the Q4_K kernels of `rows_q4_k_odd` (type.bytes.104): the fold takes the minimum as 7.5 times `d`.
+    pub q4odd bool
     pub rg PadRegion
 
 ## The bytes of a line of code for `Asm.window`: processors of 2015 to 2019
@@ -119,6 +121,7 @@ pub fn new_asm() Asm
         st_reg: -1,
         evex: false,
         novnni: false,
+        q4odd: false,
         rg: PadRegion(bounds: [], bused: [], jumps: [], bound: [], bfrom: 0, jfrom: 0, lfrom: 0),
     )
 
@@ -1194,7 +1197,10 @@ pub fn Asm.evex_rr(mut self, l int, map int, op int, dst int, a int, b int)
 pub fn Asm.evex_rm(mut self, l int, map int, op int, dst int, a int, m Mem)
     self.evex_prefix(l, map, dst, index_of(m), base_of(m), a)
     self.byte(op)
-    n := if l == 1 then 32 else 16
+    self.evex_mem(dst, m, if l == 1 then 32 else 16)
+
+## ModRM, SIB and displacement of an EVEX memory operand whose one-byte displacement counts units of `n` bytes.
+fn Asm.evex_mem(mut self, dst int, m Mem, n int)
     r := low(dst) * 8
     need_sib := m.index >= 0 or low(m.base) == 4
     rm := if need_sib then 4 else low(m.base)

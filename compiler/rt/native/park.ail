@@ -85,7 +85,8 @@ PARK_BUCKETS := 512
 PARK_RING_N := 4096
 ## How often a worker looks through its whole word list for a change no wake reported (a
 ## word changed without `futex_wake`, a wake lost to a full ring) or a time that is up,
-## in nanoseconds. Woken words come through the ring at once (#2560).
+## in nanoseconds; less often when the look takes long (`park_take`). Woken words come
+## through the ring at once (#2560).
 PARK_WORDS_SCAN_NS := 1000000
 ## How often a worker with tasks parked on a word looks at the words, in milliseconds.
 PARK_POLL_MS := 1
@@ -729,7 +730,8 @@ fn park_due(p int, idx int) int
 ## whose time is up, then, in turns, one whose descriptors are ready (looked at without
 ## waiting while the worker is busy) and one a wake named in the ring; then one whose word
 ## changed or whose time is up, found by looking through the word list, which is done at
-## most every `PARK_WORDS_SCAN_NS` unless the ring overflowed.
+## most every `PARK_WORDS_SCAN_NS`, and for at most 1/16 of the time, unless the ring
+## overflowed.
 fn park_take(w int) int
     now := time_mono_ns()
     buf := load64(w + PW_HEAD)
@@ -761,6 +763,12 @@ fn park_take(w int) int
                 park_word_out(w, at)
                 return at
             at = load64(at + PB_NEXT)
+        # A long list costs a cache miss a task: the next look waits until looking takes at
+        # most 1/16 of the time.
+        end := time_mono_ns()
+        rest := (end - now) * 15 - PARK_WORDS_SCAN_NS
+        if rest > 0
+            store64(w + PW_WSEEN, end + rest)
     if ready != 0
         store_wb_put(w + PW_RDY, load64(ready + PB_NEXT))
         store_wb_put(ready + PB_NEXT, 0)

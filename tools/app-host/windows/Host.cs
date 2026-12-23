@@ -1316,7 +1316,7 @@ class CanvasView : Control
     {
         base.OnMouseWheel(e);
         // Positive when the content should move up (scrolling down); one notch is 48 px.
-        Outbox.Send("scroll", ModArgs("id", CanvasId, "dx", 0.0, "dy", -e.Delta / 120.0 * 48));
+        Outbox.Send("scroll", ModArgs("id", CanvasId, "x", e.X / Dpi.Scale, "y", e.Y / Dpi.Scale, "dx", 0.0, "dy", -e.Delta / 120.0 * 48));
     }
 
     public static string KeyName(Keys k)
@@ -1327,6 +1327,7 @@ class CanvasView : Control
             case Keys.Tab: return "tab";
             case Keys.Back: return "backspace";
             case Keys.Delete: return "delete";
+            case Keys.Insert: case Keys.Help: return "insert";
             case Keys.Escape: return "escape";
             case Keys.Up: return "up";
             case Keys.Down: return "down";
@@ -1542,7 +1543,8 @@ class GpuWindow : Control
         Pads.Poll();
         double dt = g.since.Elapsed.TotalSeconds;
         g.since.Reset(); g.since.Start();
-        Reply(id, dt, "w " + g.gen.ToString(CultureInfo.InvariantCulture) + " " + g.buf);
+        uint gen = g.gen; // a local: CS1690 on a field of a Control
+        Reply(id, dt, "w " + gen.ToString(CultureInfo.InvariantCulture) + " " + g.buf);
     }
 }
 
@@ -2507,7 +2509,19 @@ class HostForm : Form
         if (v == null) return;
         v.Focus();
         int dx = Dpi.Px(w) - v.Width, dy = Dpi.Px(h) - v.Height;
-        if (dx != 0 || dy != 0) ClientSize = new Size(ClientSize.Width + dx, ClientSize.Height + dy);
+        // A canvas that is the whole view (a std.gfx program) has a fixed size, so the window is
+        // measured by the panel holding it. AIL_APP_SIZE wins.
+        bool alone = current != null && current.Kind == "Canvas" && !sizeFromEnv;
+        if (alone)
+        {
+            dx = Dpi.Px(w) + body.Padding.Horizontal - body.Width;
+            dy = Dpi.Px(h) + body.Padding.Vertical - body.Height;
+        }
+        if (dx != 0 || dy != 0)
+        {
+            ClientSize = new Size(ClientSize.Width + dx, ClientSize.Height + dy);
+            if (alone) FitWorkArea(Screen.FromHandle(Handle), true);
+        }
         v.Invalidate();
     }
 

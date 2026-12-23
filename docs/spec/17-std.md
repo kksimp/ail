@@ -54,7 +54,8 @@ and behaviour may change in a minor release. Each is tested like the others. The
 `std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.conv`, `std.gpu.dense`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
 `std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
 `std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
-`std.net.acme`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
+`std.net.acme`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sntp`,
+`std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.neural`, `std.oauth2`, `std.onnx`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`,
 `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.textdiff`, `std.textwrap`,
 `std.throttle`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm` and `std.xml`. The signing,
@@ -117,7 +118,7 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 | `i18n` | message catalogs: `.po`, `.mo`, JSON, plural rules, fallback, `{name}` holes | [std-i18n.md](std-i18n.md) |
 | `cloud.s3` | S3-compatible object storage: SigV4, get/put/list, multipart, presigned URLs | [std-cloud-s3.md](std-cloud-s3.md) |
 | `once` | process-wide `int` constants set once and readable inside `par` | `once.set(name, v)`, `once.get(name)` ([11](11-concurrency.md), `conc.par.25`) |
-| `gc` | a collector hint and the collector's pause counts | `gc.hint()`, `gc.stats()`, `gc.tune(goal_mb, growth)` ([06](06-memory.md), `mem.gc.8`, `mem.gc.9`) |
+| `gc` | a collector hint, the collector's pause counts and heap pages readied ahead | `gc.hint()`, `gc.stats()`, `gc.tune(goal_mb, growth)`, `gc.reserve(mb)` ([06](06-memory.md), `mem.gc.8`, `mem.gc.9`, `mem.gc.13`) |
 | `tensor`, `mem`, `hw` | arrays of numbers, memory for C, fences | `std.tensor`, `std.mem`, [13](13-unsafe.md), [14](14-ffi.md) |
 | `ui`, `app`, `kit`, `gfx`, `gfx3d`, `screen`, `audio`, `attach` | windows, apps, drawn widgets, graphics, sound, agent control | `std.ui`, [std-app.md](std-app.md), [std-kit.md](std-kit.md), [std-gfx.md](std-gfx.md), [std-gfx3d.md](std-gfx3d.md), [std-screen.md](std-screen.md), [std-audio.md](std-audio.md), [std-attach.md](std-attach.md) |
 | `webm`, `vp9`, `opus` | media formats | [std-webm.md](std-webm.md), [std-vp9.md](std-vp9.md), [std-opus.md](std-opus.md) |
@@ -375,14 +376,16 @@ index `at` before the program touches them, for a `view` that `map` (`std.fs.36`
 `MADV_WILLNEED` on Linux and macOS (the range widened to whole pages). A range outside the view is clipped,
 and an `n` that is not positive or a range with nothing in it does nothing. It has no result and never changes what the view
 holds, so a program's output does not depend on it; the system may ignore it, and on Windows it does nothing. On
-bytes that are not a view it is harmless. It is experimental in 0.3 (`std.fs.42` may change in a minor release). *(ADR 1331)*
+bytes that are not a view it is harmless. It returns at once, and Linux reads only about the disk's read-ahead size
+(often a few MiB) for one call: a program that wants a large file in memory asks in pieces from a task, or waits
+with `fs.prefault` (`std.fs.58`). It is experimental in 0.3 (`std.fs.42` may change in a minor release). *(ADR 1331)*
 
 ```ail norun rules=std.fs.42
 use std.fs
 
 fn main() !
     w := fs.map("model.bin")?
-    fs.will_need(w, 0, w.len())               # start reading the whole file
+    fs.will_need(w, 0, 1048576)               # start reading the first MiB
     fs.will_need(w, 4096, 1048576)            # or one tensor's pages
     print(w[0])
 ```
@@ -392,7 +395,7 @@ fn main() !
 mapping is private and read-only, so a page touched again is read from the file again with the same contents. `lock(view bytes, at int, n int) ! IoError` pins the pages of the range in
 memory (`mlock`) so that the system does not page them out, and `unlock(view, at, n) ! IoError` releases the pin
 (`munlock`). The range is clipped to the view and widened to whole pages as in `std.fs.42`, and an empty range
-does nothing. A `lock` the system refuses (the limit on locked memory, no permission) fails with the kind of its
+does nothing, and on bytes that are not a view `drop` does nothing. A `lock` the system refuses (the limit on locked memory, no permission) fails with the kind of its
 error; on Windows `lock` and `unlock` fail with kind `other`. None changes what a view
 holds. They need `fs` like the other `fs` functions and are experimental in 0.3. *(ADR 1331)*
 
@@ -423,7 +426,7 @@ fn main() !
     fs.unmap(cache)                           # `cache` must not be read again
 ```
 
-**std.fs.56** — *(experimental)* Two additions for mapped files (ADR 1400).
+**std.fs.56** — *(experimental)* Three additions for mapped files (ADR 1400).
 `fs.will_need_ranges(view bytes, ranges List[int])` is `fs.will_need` (`std.fs.42`) for each pair
 `ranges[2 * i]` (an offset) and `ranges[2 * i + 1]` (a length), in the order of the list, so the system starts
 reading the pages in the order the program will touch them; an unpaired last entry is ignored, and it is a hint with
@@ -435,7 +438,12 @@ cache, not in the program's heap, so the system can drop them under pressure. Th
 bytes, or the call fails with kind `other`: a view past the end of its file would fault. To grow a cache, extend
 the file with `write_at`, map again with the larger `len` and `fs.unmap` (`std.fs.44`) the old view; no bytes are
 copied. A file made shorter while it is mapped faults when the missing part is read, as in any program that maps a
-file. On Windows the view is a read-only view of the file's own mapping (`FILE_MAP_READ` over `PAGE_READONLY`), which the system keeps coherent with `WriteFile`, so writes show through as on the other systems (checked on ail-win, kksimp/ail#1951). *(ADR 1400)*
+file. On Windows the view is a read-only view of the file's own mapping (`FILE_MAP_READ` over `PAGE_READONLY`), which the system keeps coherent with `WriteFile`, so writes show through as on the other systems (checked on ail-win, kksimp/ail#1951).
+`fs.map_all(paths List[str]) bytes ! IoError` maps files that belong together (a model split into parts) one after
+the other as one view, read as `fs.map`'s (`std.fs.36`): the first file starts at 0 and each other one at the next
+multiple of 65536 after the end of the one before, on every system; the bytes between are 0, and the view ends
+where the last file does. The first file that cannot be mapped gives the error; an empty list gives empty `bytes`.
+`fs.unmap` releases the whole view. On Windows the result is a copy of the files for now. *(ADR 1400)*
 
 ```ail norun rules=std.fs.56
 use std.fs
@@ -447,6 +455,8 @@ fn main() !
     w := fs.map_shared("prefix.cache", 4106)?      # the same pages, plus the new block
     fs.unmap(v)
     print(w[4096])
+    both := fs.map_all(["part-1.bin", "part-2.bin"])?   # part 2 starts at a multiple of 65536
+    print(both.len())
 ```
 
 
@@ -634,7 +644,10 @@ modification time to `ms` milliseconds since 1970-01-01T00:00:00Z, so that
 
 **std.fs.31** — `read_link(path str) str ! IoError` returns the text a symbolic
 link holds, as it was written and not resolved. A path that is not a link
-fails with kind `other`. On Windows the text has `\` where `/` was written.
+fails with kind `other`. On Windows the text has `\` where `/` was written,
+and a junction (or a volume mounted in a directory) is read as a link too: its
+target is the absolute path the system follows. Where a run is limited to some
+paths, `read_link` needs the place of the link, not of its target.
 *(ADR 0977)*
 
 **std.fs.32** — `symlink(target str, path str) ! IoError` makes a symbolic link
@@ -1610,6 +1623,36 @@ fn main() ! fs.IoError
     print(fs.read_text(log)?.trim())
 ```
 
+**std.io.10** — `flush()` writes out what `print` and `write_bytes` have written so far. Standard output that is a
+terminal is written line by line; a pipe or a file is buffered, so a program that reports progress to the program
+reading its pipe calls `io.flush()` after a line that must arrive before a long computation. *(ADR 1698)*
+
+```ail rules=std.io.10
+use std.io
+
+fn main()
+    print("step 1 of 2")
+    io.flush()
+    mut n := 0
+    for i in 0..1000
+        n += i
+    print("done {n}")
+```
+
+**std.io.11** — Buffered standard output is also written out before a thread waits for something outside the program:
+`time.sleep_ms`, a child process, a network connection or a read of standard input that is not ready. Waiting for
+another task (a channel, `t.wait()`, a mutex) does not write it out; `io.flush()` does. While another thread is inside a
+`print`, a wait leaves the buffer alone. *(ADR 1698)*
+
+```ail rules=std.io.11
+use std.time
+
+fn main()
+    print("waiting")      # a reader of the pipe sees this before the sleep
+    time.sleep_ms(10)
+    print("done")
+```
+
 ## Processes: `std.proc`
 
 **std.proc.1** — `run(cmd str, args List[str], input str?, timeout_ms int?) Output ! ProcError`
@@ -1928,6 +1971,60 @@ fn main() !
         print(err.kind)                    # proc.ProcKind.OverMemory
         return
     print(r.status)
+```
+
+**std.proc.23** — `start_pty(cmd str, args List[str], opts RunOptions, cols
+int, rows int) Child ! ProcError` starts a program as `start_with` does
+(`std.proc.14`), on a terminal of its own (a pseudo-terminal; a pseudo console
+on Windows) of `cols` columns and `rows` rows instead of pipes. The program
+finds a terminal on its standard input, output and error, so it behaves as it
+does in a terminal window: a shell prompts and edits lines, and tools use
+colour and draw full screens. The terminal is the controlling terminal of a new
+session, and Ctrl+C typed to it reaches only the programs on it. The child gets
+`TERM=xterm-256color` whatever this program's own `TERM` is, unless `opts.env`
+sets `TERM` or `opts.clear_env` is true. `cols` and `rows` are from 1 to
+32767; any other number traps, as do options with `input` or `data` set.
+Failures are those of `start_with`, and kind `other` when the system gives no
+terminal (Windows before 10 version 1809). Needs the `proc` and `io`
+capabilities. *(ADR 1664)*
+
+**std.proc.24** — The streams of a child on a terminal are channels as in
+`std.proc.5`, but they carry what the terminal carries. `c.out` gives the
+output in pieces as it arrives, not in lines: nothing is removed, a prompt with
+no line end arrives at once, and where one piece ends and the next begins means
+nothing. A character is never split between two pieces, and bytes that aren't
+UTF-8 are U+FFFD. The output holds escape sequences, the echo of what is typed,
+and `\r\n` for a line end. A terminal has one output, so what the program
+writes to standard error is in `c.out` too and `c.err` is closed from the
+start. `c.stdin.send(text)` types `text`: Enter is `"\r"`, Ctrl+C `"\u{3}"`,
+and the other keys are the sequences a terminal sends. `c.stdin.close()` types
+the end of input (Ctrl+D; Ctrl+Z and Enter on Windows), and nothing can be sent
+after it. *(ADR 1664)*
+
+**std.proc.25** — `wait` and `kill` take a child on a terminal as any other
+(`std.proc.6`, `std.proc.7`), and `timeout_ms` and `memory_limit` apply. When
+the child ends its terminal closes: what it wrote before stays readable from
+`c.out`, which is then closed, and programs it left on the terminal lose it.
+*(ADR 1664)*
+
+**std.proc.26** — `resize(c Child, cols int, rows int)` changes the size of the
+child's terminal, and the programs on it are told (`SIGWINCH` on Linux and
+macOS). It does not consume `c`. A child that has ended is not an error. It
+traps for a child that `start_pty` did not start, and for a size outside
+`std.proc.23`'s range. Needs the `proc` and `io` capabilities. *(ADR 1664)*
+
+```ail norun rules=std.proc.23,std.proc.24,std.proc.25,std.proc.26
+use std.proc
+
+fn main() !
+    c := proc.start_pty("sh", ["-c", "stty size; read name; echo hello $name"], proc.options(), 80, 24)?
+    c.stdin.send("ann\r")
+    proc.resize(c, 120, 40)
+    mut screen := ""
+    for piece in c.out
+        screen = "{screen}{piece}"
+    print(screen.contains("hello ann"))    # true
+    print(proc.wait(move c)?)              # 0
 ```
 
 ## Signals: `std.os`
@@ -2927,6 +3024,25 @@ fn main() !
     t.wait()?
 ```
 
+**std.net.128** — `ex.client_gone() bool` says whether nobody waits for an exchange's answer any more: the client closed its connection (or its sending half, which HTTP clients do only when they leave) or it was reset, or the exchange was already answered. It returns at once and takes nothing off the connection, so a server with long answers can ask between steps of its work and drop a request whose client left. While the client has sent bytes past the request (more data, or the closing alert of a TLS connection) the end behind them is not seen and the answer is false.
+
+```ail norun rules=std.net.128
+use std.net
+
+fn answer(ex net.Exchange) ! net.NetError
+    mut sum := 0
+    for part in 0..1000
+        if ex.client_gone()
+            return
+        sum += part
+    ex.respond(net.Response(status: 200, headers: {}, body: "{sum}"))?
+
+fn main() !
+    srv := net.serve("127.0.0.1:8080")?
+    while true
+        answer(srv.accept()?)?
+```
+
 **std.net.53** — `ex.hijack() net.Conn ! NetError` gives the caller the connection of a request taken with `srv.accept()` and not yet answered. Details: [below](#more-on-stdnet53). *(ADR 1280)*
 
 ```ail rules=std.net.33,std.net.34,std.net.35,std.net.36,std.net.37,std.net.38,std.net.39,std.net.40,std.net.41
@@ -3015,7 +3131,7 @@ fn main() !
 The tests are `tests/native/run/net_grpc.ail` (the protocol layer) and `tests/native/run/net_grpc_server.ail` (calls over raw HTTP/2 frames) and `tests/native/run/net_grpc_client.ail` (the client against the server); `tools/grpc-interop/run.sh` checks the server against Python grpcio (unary, all streaming kinds, errors, a 1 MB message).
 
 
-**std.net.73** — `udp(addr str) Udp ! NetError` opens a UDP socket bound to `addr`, `HOST:PORT` as for `listen` (`std.net.12`): port 0 takes a free port, host `0.0.0.0` every interface. `u.addr() str` is the bound `ip:port`. `u.close()` closes the socket; after it every call fails with kind `Closed`. Like the rest of `std.net` it is IPv4 only, and a `Udp` is used from one task at a time. The effects are `net` and `io` (`std.net.1`): a socket is a client until it sends. Under `--allow` (`eff.allow.4`) binding a port other than 0 needs `net.serve` for that port, since other programs send to it. *(ADR 1239)*
+**std.net.73** — `udp(addr str) Udp ! NetError` opens a UDP socket bound to `addr`, `HOST:PORT` as for `listen` (`std.net.12`): port 0 takes a free port, host `0.0.0.0` every interface. `u.addr() str` is the bound `ip:port`. `u.close()` closes the socket; after it every call fails with kind `Closed`. Like the rest of `std.net` it is IPv4 only, and one task at a time receives on a `Udp`; any task may send on it, also while another receives, and each datagram goes out whole (ADR 1239 amendment). It is closed once, when no task uses it. The effects are `net` and `io` (`std.net.1`): a socket is a client until it sends. Under `--allow` (`eff.allow.4`) binding a port other than 0 needs `net.serve` for that port, since other programs send to it. *(ADR 1239)*
 
 **std.net.74** — `u.send_to(addr str, data bytes) ! NetError` sends `data` as one datagram to `HOST:PORT`, the host resolved as for `connect`. A datagram holds at most 65507 bytes (more fails with kind `Other`) and may be empty. Sending does not mean arriving: a datagram can be lost, repeated or reordered, and a send to a port where nothing listens still succeeds. A name that has no address fails with kind `NotFound`, a malformed address with `BadUrl`. Under `--allow` the destination needs `net` for its host and port. *(ADR 1239)*
 

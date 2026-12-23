@@ -63,7 +63,7 @@ fn rows_q4ks(
         return
     if k >= 2
         # Elsewhere (ARM64): `block_q4_k`'s sums by `rows_q4k_lanes` and the fold `vec_fold_q4kks`.
-        rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 1, true)
+        rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 1, 1)
         return
     rows_q4ks_def(wa, rb, x, sd, nb, k, tw, rows, y)
     store64(yq, load64(yq) + rows * k)
@@ -80,6 +80,8 @@ fn rows_q4ks4(blk int, wa int, x int, nb int, sd int, y int, rb int, quads int, 
     store64(blk + 56, rb)
     # The kernel's scratch: the activation sums of the token's sub-blocks.
     store64(blk + 64, blk + 128)
+    # Which prefetch (`pf_lines`): `blk` is reused memory, so a word left out is a stale one.
+    store64(blk + 72, if pf_nta() then 1 else 0)
     if a2
         vec_rows4q_1sa(blk)
     else

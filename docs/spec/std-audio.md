@@ -141,6 +141,33 @@ skipped) and `mp4(b)` give title, artist, album, album artist, genre, year,
 track number, comment, lyrics, the cover picture and every text field by
 key; reading never fails. *(ADR 1646)*
 
+**std.audio.42** — `use std.audio.ogg`: `decode(b bytes) Clip ! AudioError`
+reads an Ogg file (RFC 3533) whose first sound stream is Vorbis I, Opus
+(RFC 7845, at 48 kHz) or FLAC. `info(b) Info ! AudioError` gives its `codec`,
+`rate`, `channels` and `frames` without decoding, and `comments(b)` its tags as
+`(KEY, value)` with keys in capitals. The page positions trim the clip: a first
+page that ends before its packets do cuts the start, the last page cuts the
+end, and Opus drops its pre-skip and applies its header gain. Streams joined
+one after another are read through when their rates and channel counts agree,
+else they are an error; of streams that play together the first counts. Vorbis
+channels are put in WAV order. An Opus packet that can't be decoded is silence
+of its length. Vorbis floor type 0, Opus with more than two channels and Speex
+are an `AudioError`. `use std.audio.vorbis` has the Vorbis decoder alone, for
+packets from another container: `setup`, `Setup.block` and `decode`.
+*(ADR 1695)*
+
+**std.audio.43** — `use std.audio.aiff`: `decode(b bytes) Clip ! AudioError`
+reads AIFF and AIFF-C: integers of 1 to 32 bits (`NONE`, `twos`, `in24`,
+`in32`; little-endian `sowt`, `42ni`, `23ni`; unsigned `raw `), floats (`fl32`,
+`fl64`) and G.711 (`ulaw`, `alaw`); other compression is an `AudioError`.
+`head(b)` gives the format and where the samples are, `chunks(b)` every chunk
+as `(name, start, end)`, and `is_aiff(b)` tests the first bytes. *(ADR 1695)*
+
+**std.audio.44** — `use std.audio.alac`: `decode_m4a(b bytes) Clip ! AudioError`
+decodes the first Apple Lossless track of an MP4 or M4A file: mono or stereo,
+16, 20, 24 or 32 bits. The first edit of the edit list trims it, except by less
+than one movie tick. *(ADR 1695)*
+
 ## Devices
 
 **std.audio.9** — `use std.audio.device` plays and records through a host
@@ -166,14 +193,14 @@ channels)` opens one continuous output on the host; `stream_write(mut d, clip)`
 queues a chunk (the clip must have the stream's rate and channels; about 20 ms
 is a good size) and returns at once with a `StreamStatus`; `stream_status`,
 `stream_pause`, `stream_resume` and `stream_flush` do what they say and return
-the `StreamStatus` too; `stream_close` returns nothing. `StreamStatus` has `played`, the frames the device has finished, and
+the `StreamStatus` too; `stream_close` returns nothing. `StreamStatus` has `played`, the frames that have been heard, and
 `buffered`, the frames queued and not yet played: `played` is the clock to
 time video frames to, accurate to one chunk. `stream_flush` drops the queue and
 zeroes both counts, for a seek. `stream_write` does not wait for playback and
 the host's queue has no limit, so the caller applies back-pressure: write while
 `buffered` is under about 200 ms of frames and sleep otherwise. The host protocol adds `open_stream RATE CH`,
 `write BASE64`, `clock`, `pause`, `resume`, `flush` and `close_stream`, each
-answered by `played N buffered M` (`ok` for open and close). All three hosts
+answered by the status line (`std.audio.14`; `ok` for open and close). All three hosts
 (macOS, Linux, Windows) implement it. A host started with `--null` (or with
 `AIL_AUDIO_NULL=1`) streams to a silent device whose clock runs in real time
 and stops while paused; `open_null()` starts it that way, so a test or a
@@ -190,7 +217,7 @@ device changed under the stream (headphones plugged in or out, Bluetooth
 connected, the default output switched). On a change the host carries on on
 the new output, drops what was queued and zeroes `played` and `buffered`, as
 `stream_flush` does; a program that sees `routes` rise writes again from where
-its own clock had got to. The status line is `played N buffered M routes R`.
+its own clock had got to. The status line is `played N buffered M routes R delay D` (`std.audio.41`).
 The Linux host reports 0: ALSA's `default` follows the user's output itself.
 *(ADR 1620)*
 
@@ -209,8 +236,17 @@ d)` stops it; `input_read` after it fails with kind `Device`. The protocol adds
 [BASE64]` and `close_input` -> `ok`. On the silent device (`open_null`) the
 input is silence, as many frames as real time has passed. *(ADR 1620)*
 
+**std.audio.41** — `StreamStatus` also has `delay`, the frames at the stream's rate
+between the output taking a frame and it being heard: a few milliseconds for
+built-in speakers, often over a hundred for Bluetooth headphones. It is already
+counted: a frame on its way is in `buffered`, and `played` is what has been heard,
+on every host. So time pictures to `played`, and use `delay` to know how soon a
+change can be heard. It is the delay the system reports; a wireless output that
+reports less is heard later than `played` says. The silent device's is 0, and
+Linux gives the last one measured while playing. *(ADR 1670)*
+
 **Planned (no rule ID yet):** a PipeWire host; mixing several
-plays in a task off the audio thread; the output's own delay as a number.
+plays in a task off the audio thread.
 
 ## Sound toolkit
 
@@ -338,7 +374,11 @@ zero crossings, peaks and dips interpolated to the frame times, their mean the b
 candidate and their spread its score; per frame the best-scored candidate, then WORLD's
 four clean-up passes. `Track` holds `f0` (Hz, 0.0 where unvoiced) and `times` (s), one
 frame every `frame_ms`, `1000 * frames / rate / frame_ms + 1` of them. The results equal
-WORLD's to rounding. *(ADR 1641)*
+WORLD's to rounding, except that a frame inside a stretch of one repeated value (digital
+silence) longer than the filters is always unvoiced, where WORLD's answer there rests on
+its transform's rounding. The bands are filtered in blocks, so memory grows with the
+length of the track and its zero crossings, not with a transform of the whole song per
+band. *(ADR 1641)*
 
 **std.audio.36** — `stonemask(x, channels, rate, t Track) List[float]` refines each
 frame of `t` by WORLD's StoneMask: the instantaneous frequency of the first 2, then 6,
@@ -590,6 +630,28 @@ fn main() !
     print(r.rate)
 ```
 
+```ail rules=std.audio.42,std.audio.43,std.audio.44
+use std.audio
+use std.audio.aiff
+use std.audio.alac
+use std.audio.ogg
+
+fn main()
+    form := b"FORM\x00\x00\x00\x32AIFFCOMM\x00\x00\x00\x12\x00\x01\x00\x00\x00\x02\x00\x10"
+    rate := b"\x40\x0e\xac\x44\x00\x00\x00\x00\x00\x00"
+    sound := b"SSND\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\xe0\x00"
+    print(aiff.decode(form + rate + sound) else audio.silence(1, 1, 0))
+    print(ogg.comments(b"").len())
+    lost := ogg.decode(b"not a song") else err
+        print("error: {err}")
+        c := alac.decode_m4a(b"") else err2
+            print("error: {err2}")
+            return
+        print(c.rate)
+        return
+    print(lost.rate)
+```
+
 ```ail norun rules=std.audio.12
 use std.audio
 use std.audio.device
@@ -637,12 +699,12 @@ fn main() !
     device.close(move d)
 ```
 
-```ail rules=std.audio.13,std.audio.14,std.audio.15
+```ail rules=std.audio.13,std.audio.14,std.audio.15,std.audio.41
 use std.audio.device
 
 fn main() !
     st := device.StreamStatus(played: 960, buffered: 4800)
-    print(st.routes)                       # 0: no output change yet
+    print("{st.routes} {st.delay}")          # 0 0: no output change, no delay known
     mic := device.InputInfo(rate: 48000, channels: 1, bluetooth: false, name: "MacBook Air Microphone")
     print("{mic.name} at {mic.rate} Hz")
     c := device.open_at("/nonexistent/ail-audio-host") else err

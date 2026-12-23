@@ -38,16 +38,24 @@ fn flat_push(xs List[int], w int) int
     store64(p, n + 1)
     data + n * w
 
+## A list of no elements: it shares the block of `empty_data`, whose room is 0, so the first push
+## takes a block of its own.
+fn flat_empty(atomic int) List[int]
+    q := alloc(24, KIND_LIST)
+    store64(q + 16, empty_data(atomic))
+    list_at(q)
+
 ## A copy of `xs` with its own elements (own.val.1).
 fn flat_copy(xs List[int], w int) List[int]
     p := list_addr(xs)
     n := load64(p)
+    if n < 1
+        return flat_empty(1)
     q := alloc(24, KIND_LIST)
-    c := if n < 1 then 1 else n
-    data := alloc_raw(c * w, KIND_ATOMIC)
+    data := alloc_raw(n * w, KIND_ATOMIC)
     copy_list(data, load64(p + 16), n * w)
     store64(q, n)
-    store64(q + 8, c)
+    store64(q + 8, n)
     store64(q + 16, data)
     list_at(q)
 
@@ -97,11 +105,12 @@ fn flat_push_refs(xs List[int], w int) int
 fn flat_copy_refs(xs List[int], w int) List[int]
     p := list_addr(xs)
     n := load64(p)
+    if n < 1
+        return flat_empty(0)
     q := alloc(24, KIND_LIST)
-    c := if n < 1 then 1 else n
-    data := alloc_raw(c * w, flat_kind(w))
+    data := alloc_raw(n * w, flat_kind(w))
     copy_list(data, load64(p + 16), n * w)
-    store64(q + 8, c)
+    store64(q + 8, n)
     store64(q + 16, data)
     store64(q, n)
     list_at(q)
@@ -146,10 +155,11 @@ fn flat_gather(grp int, word int, out List[int], w int)
 
 ## An empty list with room for `n` such elements.
 fn flat_new_refs(n int, w int) List[int]
-    c := if n < 1 then 1 else n
+    if n < 1
+        return flat_empty(0)
     q := alloc(24, KIND_LIST)
-    store64(q + 8, c)
-    store64(q + 16, alloc_raw(c * w, flat_kind(w)))
+    store64(q + 8, n)
+    store64(q + 16, alloc_raw(n * w, flat_kind(w)))
     list_at(q)
 
 ## Room for `(hi - lo) * per` more elements of `w` bytes, at most 256 MiB of

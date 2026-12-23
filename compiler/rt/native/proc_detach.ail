@@ -47,20 +47,9 @@ fn pd_launch(cmd str, args List[int], at str, st int, opts int) int
     if exe <= 0
         return proc_fail(cmd, if exe < 0 then "permission" else "not_found", at)
     # The argument vector, the environment and the directory, as proc_launch builds them.
-    al := list_addr(args)
-    nargs := load64(al)
-    data := load64(al + 16)
-    argv := alloc(8 * (nargs + 2), PROC_STRUCT)
-    c0 := proc_cstr(cmd)
-    if c0 == 0
-        return proc_fail(cmd, "other", at)
-    store64(argv, c0)
-    for i in 0..nargs
-        c := proc_cstr(str_at(load64(data + 8 * i)))
-        if c == 0
-            return proc_fail(cmd, "other", at)
-        store64(argv + 8 * (i + 1), c)
-    store64(argv + 8 * (nargs + 1), 0)
+    argv := proc_argv(cmd, args, at)
+    if argv == 0
+        return 0
     envp := proc_envp(cmd, opts, at)
     if envp == 0
         return 0
@@ -129,20 +118,24 @@ fn pd_fork() int
         return if r < 0 then -35 else r
     syscall(os_pick(56, 220, 0), 17, 0, 0, 0, 0, 0)
 
+## Signal `sig` back to its default action, in a child (`st + 16` is 32 bytes of scratch).
+fn pd_signal_default(sig int, st int)
+    if target() == 2
+        import_call("_signal", sig, 0, 0, 0)
+        return
+    # rt_sigaction(sig, {SIG_DFL}, NULL, 8)
+    store64(st + 16, 0)
+    store64(st + 24, 0)
+    store64(st + 32, 0)
+    store64(st + 40, 0)
+    syscall(os_pick(13, 134, 0), sig, st + 16, 0, 8, 0, 0)
+
 ## The new program's side: `SIGPIPE` back to the default action (this program
 ## ignores it while it feeds children, and an ignored signal stays ignored
 ## across `execve`), the directory, then the program. A failure writes its
 ## `errno` to `wr` and exits.
 fn pd_child(exe int, argv int, envp int, wd int, wr int, st int)
-    if target() == 2
-        import_call("_signal", 13, 0, 0, 0)
-    else
-        # rt_sigaction(SIGPIPE, {SIG_DFL}, NULL, 8)
-        store64(st + 16, 0)
-        store64(st + 24, 0)
-        store64(st + 32, 0)
-        store64(st + 40, 0)
-        syscall(os_pick(13, 134, 0), 13, st + 16, 0, 8, 0, 0)
+    pd_signal_default(13, st)
     if wd != 0
         c := syscall(os_pick(80, 49, 12), wd, 0, 0, 0, 0, 0)
         if c < 0

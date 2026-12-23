@@ -47,7 +47,9 @@ fn net_relay(ca int, cb int, idle int, at str) int
             continue
         if nr_eof(a) or nr_eof(b)
             return nr_pair(ab, ba)
-        w := nr_poll2(load64(a + NET_FD), load64(b + NET_FD), idle)
+        # Records already taken from a socket are read before a wait for either.
+        ahead := (if tsd_held(a) then 1 else 0) + (if tsd_held(b) then 2 else 0)
+        w := if ahead != 0 then ahead else nr_poll2(load64(a + NET_FD), load64(b + NET_FD), idle)
         if w == 0
             return nr_pair(ab, ba)
         if w < 0

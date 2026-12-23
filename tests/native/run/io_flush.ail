@@ -1,0 +1,52 @@
+# io.flush (std.io.10) and the flush before a wait (std.io.11): a child whose standard output is a pipe prints a line,
+# then goes on; the parent must see the line long before the child ends. Each child stays alive for 3 s after its line
+# unless the parent, which reads the line first, kills it.
+use std.env
+use std.io
+use std.net
+use std.proc
+use std.time
+
+fn main() !
+    args := env.args()
+    if args.len() == 1
+        child(args[0])?
+        return
+    for how in ["flush", "sleep", "child", "accept", "task"]
+        c := proc.start(env.program(), [how])?
+        t0 := time.mono_ns() / 1000000
+        got := c.out.recv() else "nothing"
+        early := time.mono_ns() / 1000000 - t0 < 2500
+        _ := proc.kill(move c)
+        print("{how}: {got}, {if early then "at once" else "only at the end"}")
+    # The order of the output does not change.
+    io.write_bytes(b"a")
+    io.flush()
+    io.write_bytes(b"b\n")
+    io.flush()
+    io.flush()
+
+fn child(how str) !
+    print("line from {how}")
+    if how == "flush"
+        io.flush()
+        t0 := time.mono_ns() / 1000000
+        mut n := 0
+        while time.mono_ns() / 1000000 - t0 < 3000
+            n += 1
+    elif how == "child"
+        _ := proc.run(env.program(), ["quiet"])?
+    elif how == "quiet"
+        time.sleep_ms(3000)
+    elif how == "accept"
+        l := net.listen("127.0.0.1:0")?
+        _ := l.accept()?
+    elif how == "task"
+        g := TaskGroup()
+        g.add(spawn nap(3000))
+        g.wait_all()?
+    else
+        time.sleep_ms(3000)
+
+fn nap(ms int)
+    time.sleep_ms(ms)

@@ -1,0 +1,74 @@
+# std.net.sntp: a fake time server on the loopback. Its clock is an hour ahead.
+use std.net
+use std.net.sntp
+use std.time
+
+fn be32(mut out List[u8], v int)
+    out.push_u32_be(v)
+
+## One reply to `request`; `fault` spoils it in one way.
+fn reply(request bytes, ahead_ms int, fault str) bytes
+    now := time.now_ms() + ahead_ms
+    mut out := List[u8]()
+    out.push(if fault == "unsynchronised" then 0xe4 else 0x24)
+    out.push(if fault == "kiss" then 0 else 2)
+    out.push(0)
+    out.push(0)
+    be32(mut out, 0)
+    be32(mut out, 0)
+    out.push_bytes(if fault == "kiss" then b"RATE" else b"LOCL")
+    be32(mut out, 0)
+    be32(mut out, 0)
+    origin := if fault == "forged" then b"00000000" else request[40..48]
+    out.push_bytes(origin)
+    for _ in 0..2
+        be32(mut out, (now / 1000 + 2208988800) & 4294967295)
+        be32(mut out, now % 1000 * 4294967296 / 1000)
+    bytes.from_list(out)
+
+## Answer one request per name in `faults`.
+fn serve(u net.Udp, ahead_ms int, faults List[str]) !
+    for fault in faults
+        got := u.recv(5000)?
+        d := got else return
+        if fault == "forged"
+            # A forged reply first: the real one must still be taken.
+            u.send_to(d.from, reply(d.data, -86400000, "forged"))?
+            u.send_to(d.from, reply(d.data, ahead_ms, ""))?
+        else
+            u.send_to(d.from, reply(d.data, ahead_ms, fault))?
+
+fn hours(t sntp.SntpTime) int
+    (t.offset_ms + 1800000) / 3600000
+
+fn main() !
+    u := net.udp("127.0.0.1:0")?
+    server := spawn serve(u, 3600000, ["", "forged", "kiss", "unsynchronised"])
+    t := sntp.query(u.addr(), 3000)?
+    print("hours ahead: {hours(t)}, stratum {t.stratum}")
+    print("near the reply: {t.unix_ms - time.now_ms() > 3590000}, delay ok: {t.delay_ms < 3000}")
+    print("after a forgery: {hours(sntp.query(u.addr(), 3000)?)}")
+    for _ in 0..2
+        got := sntp.query(u.addr(), 3000) else err
+            print(err.message.replace(u.addr(), "SERVER"))
+            continue
+        print("unexpected {got.stratum}")
+    server.wait()?
+
+    # The median outvotes one wrong server of three.
+    a := net.udp("127.0.0.1:0")?
+    b := net.udp("127.0.0.1:0")?
+    c := net.udp("127.0.0.1:0")?
+    sa := spawn serve(a, 0, [""])
+    sb := spawn serve(b, 36000000, [""])
+    sc := spawn serve(c, 100, [""])
+    m := sntp.median([a.addr(), b.addr(), c.addr()], 3000)?
+    print("median hours: {hours(m)}")
+    sa.wait()?
+    sb.wait()?
+    sc.wait()?
+    silent := net.udp("127.0.0.1:0")?
+    unmet := sntp.median([silent.addr()], 100) else err
+        print(err.message.replace(silent.addr(), "SERVER"))
+        return
+    print("unexpected {unmet.stratum}")

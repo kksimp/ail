@@ -42,6 +42,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_dot_u8i8"
         or name == "rt.vec_dot_u4i8"
         or is_bsum_kernel(name)
+        or is_mm32z_kernel(name)
         or name == "rt.vec_blk_u4i8_1"
         or name == "rt.vec_blk_u4i8_4"
         or name == "rt.vec_blk_u4i8_8"
@@ -50,6 +51,7 @@ pub fn is_kernel(name str) bool
         or is_silu_kernel(name)
         or name == "rt.fill"
         or is_aes_kernel(name)
+        or is_gcm_kernel(name)
         or is_sha512_kernel(name)
         or is_x5_kernel(name)
         or is_sha_kernel(name)
@@ -70,6 +72,7 @@ pub fn is_kernel(name str) bool
         or is_rows4q5_kernel(name)
         or is_rows4q3_kernel(name)
         or is_rows4q8_kernel(name)
+        or is_rows4q8t_kernel(name)
         or is_iq2_kernel(name)
         or is_iq3_kernel(name)
         or is_iqrun_kernel(name)
@@ -160,6 +163,7 @@ fn dz_base(name str) str
         "rt.vec_rq84f_dz" => "rt.vec_rq84f"
         "rt.vec_rq85f_dz" => "rt.vec_rq85f"
         "rt.vec_rq8nf_dz" => "rt.vec_rq8nf"
+        "rt.vec_rqmxf_dz" => "rt.vec_rqmxf"
         "rt.vec_rq84_dz" => "rt.vec_rq84"
         "rt.vec_rq85_dz" => "rt.vec_rq85"
         "rt.vec_rq8n_dz" => "rt.vec_rq8n"
@@ -171,6 +175,7 @@ fn dz_base(name str) str
         "rt.vec_rqt2_dz" => "rt.vec_rqt2"
         "rt.vec_rq4k_dz" => "rt.vec_rq4k"
         "rt.vec_rq4ks_dz" => "rt.vec_rq4ks"
+        "rt.vec_rq4ko_dz" => "rt.vec_rq4ko"
         "rt.vec_rq5k_dz" => "rt.vec_rq5k"
         "rt.vec_rq5ks_dz" => "rt.vec_rq5ks"
         "rt.vec_rows4q6f_dz" => "rt.vec_rows4q6f"
@@ -208,6 +213,7 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_mm32t" => kernel_mm32t(mut a)
         "rt.vec_mm32f" => kernel_mm32f(mut a, false)
         "rt.vec_mm32c" => kernel_mm32f(mut a, true)
+        "rt.vec_mm32z" | "rt.vec_mm32cz" | "rt.z512_ok" => gen_mm32z_kernel(mut a, kn)
         "rt.vec_zip32" => kernel_zip32(mut a)
         "rt.vec_widen" => kernel_widen(mut a)
         "rt.vec_narrow" => kernel_narrow(mut a)
@@ -240,6 +246,10 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_silux" => gen_silu_kernel(mut a, kn)
         "rt.fill" => kernel_fill(mut a)
         "rt.aes_hw_ok" | "rt.aes_hw_blocks" | "rt.aes_hw_ghash" | "rt.aes_hw_sub" => gen_aes_kernel(
+            mut a,
+            kn,
+        )
+        "rt.aes_hw_wide" | "rt.aes_hw_ctr" | "rt.aes_hw_ctrw" | "rt.aes_hw_gmac" | "rt.aes_hw_gmacw" => gen_gcm_kernel(
             mut a,
             kn,
         )
@@ -316,6 +326,8 @@ pub fn gen_kernel(mut img codegen.Image, name str)
                 gen_rows4q3_kernel(mut a, kn)
             elif is_rows4q8_kernel(kn)
                 gen_rows4q8_kernel(mut a, kn)
+            elif is_rows4q8t_kernel(kn)
+                gen_rows4q8t_kernel(mut a, kn)
             elif is_iq2_kernel(kn)
                 gen_iq2_kernel(mut a, kn)
             elif is_iq3_kernel(kn)
@@ -1538,24 +1550,11 @@ fn kernel_blk1_u4i8(mut a Asm)
 ## stack frame in this order: |x| mask, 700, 2^-28, ln2/2, 1.5 ln2, 1, 2, 0.5,
 ## 1/ln2, ln2 hi, ln2 lo, the five polynomial coefficients, -1, and the integer 1023.
 VX_CONSTS := [
-    9223372036854775807,
-    4649368480934526976,
-    4481081629233643520,
-    4599914934686071279,
-    4607361305248770931,
-    4607182418800017408,
-    4611686018427387904,
-    4602678819172646912,
-    4609176140021203710,
-    4604418534311723008,
-    4461442080421002358,
-    4595172819793696062,
-    -4654820494858601069,
-    4544508515198557740,
-    -4702957295668925455,
-    4496342204012209360,
-    -4616189618054758400,
-    1023,
+    9223372036854775807, 4649368480934526976, 4481081629233643520, 4599914934686071279,
+    4607361305248770931, 4607182418800017408, 4611686018427387904, 4602678819172646912,
+    4609176140021203710, 4604418534311723008, 4461442080421002358, 4595172819793696062,
+    -4654820494858601069, 4544508515198557740, -4702957295668925455, 4496342204012209360,
+    -4616189618054758400, 1023,
 ]
 
 VX_ABS := 0

@@ -9,8 +9,9 @@
 // interleaved. The stream is opened as 16-bit PCM with the engine's
 // converter (AUTOCONVERTPCM) so the clip's own rate and channel count work
 // on any device. `writef BASE64` queues 32-bit floats (std.audio.13; the
-// stream is 16-bit, so they are rounded to it). The status ends `routes R`,
-// the output changes so far (std.audio.14): when the default output changes
+// stream is 16-bit, so they are rounded to it). The status ends `routes R delay D`,
+// the output changes so far (std.audio.14) and the output's own delay in frames
+// (std.audio.41): when the default output changes
 // the stream moves to the new one and drops what was queued. Streaming input
 // (std.audio.15): `open_input RATE CH` -> `input RATE CH 0 ` (no name here),
 // `read` -> `dataf RATE CH [BASE64]` (32-bit floats), `close_input` -> `ok`.
@@ -91,8 +92,9 @@ class HostError : Exception
 }
 
 // A running output stream (spec std.audio.12): a writer thread feeds the
-// WASAPI buffer from a queue; `played` is the frames written minus the
-// frames still in the device's buffer. With `--null` no device is opened
+// WASAPI buffer from a queue; the engine has taken the frames written minus
+// the frames still in its buffer, and `played` is what has been heard of
+// them: all but the stream's latency (std.audio.41). With `--null` no device is opened
 // and the clock runs in real time.
 static class Out
 {
@@ -111,6 +113,10 @@ static class Out
     static Thread th;
     static string failure;
     static int routes, channels;
+    // Frames of latency after the engine takes one, the frames it had taken at
+    // `tookAt`, and the most that has been heard.
+    static long delay, took, heard;
+    static DateTime tookAt;
 
     public static bool Open { get { return open; } }
 
@@ -121,7 +127,7 @@ static class Out
         {
             isNull = silent; rate = r; block = ch * 2; channels = ch; routes = 0;
             paused = quit = started = false;
-            q.Clear(); total = written = 0; nplayed = 0; failure = null;
+            Zero(); nplayed = 0; delay = 0; failure = null;
             last = DateTime.UtcNow;
         }
         if (!silent)
@@ -134,6 +140,13 @@ static class Out
         open = true;
     }
 
+    // An empty queue and a clock at zero. Caller holds mu.
+    static void Zero()
+    {
+        q.Clear(); total = written = took = heard = 0;
+        tookAt = DateTime.UtcNow;
+    }
+
     // The default output's client and render service. Caller holds mu or no thread runs.
     static void Connect()
     {
@@ -142,6 +155,19 @@ static class Out
         Host.Check(ac.GetService(ref Com.IID_RenderClient, out o), "render service");
         rc = (IAudioRenderClient)o;
         Host.Check(ac.GetBufferSize(out size), "buffer size");
+        long hns; // units of 100 ns
+        delay = ac.GetStreamLatency(out hns) >= 0 && hns > 0 ? hns * rate / 10000000L : 0;
+    }
+
+    // The frames heard so far, of the `taken` the engine has: the last `delay` are on
+    // their way, and arrive as time passes when it takes no more. Caller holds mu.
+    static long Heard(long taken)
+    {
+        DateTime now = DateTime.UtcNow;
+        if (taken != took) { took = taken; tookAt = now; }
+        long due = delay - (long)((now - tookAt).TotalSeconds * rate);
+        heard = Math.Max(heard, taken - Math.Max(0L, due));
+        return heard;
     }
 
     // The output went away (std.audio.14): move to the new default output, drop
@@ -149,7 +175,7 @@ static class Out
     static void Reconnect()
     {
         if (ac != null) { try { ac.Stop(); } catch (COMException) { } Marshal.ReleaseComObject(ac); ac = null; rc = null; }
-        q.Clear(); total = written = 0; started = false;
+        Zero(); started = false;
         routes++;
         Connect();
     }
@@ -217,8 +243,9 @@ static class Out
                 played = written - pad;
                 if (played < 0) played = 0;
                 if (played > written) played = written;
+                played = Heard(played);
             }
-            return "played " + played + " buffered " + (total - played) + " routes " + routes;
+            return "played " + played + " buffered " + (total - played) + " routes " + routes + " delay " + delay;
         }
     }
 
@@ -284,7 +311,7 @@ static class Out
     {
         lock (mu)
         {
-            q.Clear(); total = written = 0; nplayed = 0;
+            Zero(); nplayed = 0;
             if (!isNull && started) { ac.Stop(); ac.Reset(); started = false; }
         }
     }

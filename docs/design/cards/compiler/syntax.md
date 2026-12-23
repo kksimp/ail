@@ -12,6 +12,7 @@ pub struct syntax.SelfDone  ## What the pass changed: the program with the rewri
     pub program ast.Program
     pub diags List[syntax.Diag]
     pub sites List[ast.Pos]
+pub fn syntax.bare_fields(body List[ast.Stmt], fields Set[str]) List[ast.Stmt]  ## `body` with each `self.x` written as the bare `x`, for `x` in `fields` where no local of that name hides
 pub fn syntax.rewrite_self(prog ast.Program) syntax.SelfDone
 pub fn syntax.keywords() List[str]  ## The reserved words, sorted: what `ail help --keywords` prints for editors (tool.help.3).
 pub enum syntax.Tok  ## A token's kind and value.
@@ -68,4 +69,4 @@ pub fn syntax.parse_with(tokens List[syntax.Token], extra Set[str]) syntax.Parse
 pub fn syntax.parse_with_aliases(tokens List[syntax.Token], extra Set[str], aliases Set[str]) syntax.Parsed  ## `parse_with` of a file that names modules it has no `use` for: `aliases` are the
 ```
 
-trimmed to fit 2000 tokens (~1347); dropped: private items
+trimmed to fit 2000 tokens (~1415); dropped: private items

@@ -42,7 +42,7 @@ fn product(
     biased bool,
     add bool,
 ) ! gpu.GpuError
-    exact := not kind.half
+    exact := not kind.half and not (kind.split and kind.bf16)
     mut ws := [0.0 for _ in 0..wat]
     for i in 0..rows * cols
         v := ((i * 37 + i / 11) % 201 - 100).to_float() / 128.0
@@ -107,27 +107,29 @@ fn kinds() List[dense.Kind]
         for b in [false, true]
         for g in [false, true]
         for h in [false, true]
-    ]
+    ].concat([dense.Kind(bf16: b, gelu: g, split: true) for b in [false, true] for g in [false, true]])
 
 ## Every kind, tile and job as SPIR-V and PTX, with CUDA's tensor cores and without.
 fn translate()
     for kind in kinds()
-        for few in [false, true]
-            lib := msl.compile(dense.source(kind, few, true)) else e
+        for ntok in [32, 256, 1500]
+            lib := msl.compile(dense.source(kind, ntok, true)) else e
                 assert(false, "{e.why}")
                 return
             for mode in [0, 1]
-                k := lib.with_mma(mode).kernel("dense_gemm") else e
+                coop := kind.split or kind.half
+                k := lib.with_mma(mode).kernel(if coop then "dense_coop" else "dense_gemm") else e
                     assert(false, "{e.why}")
                     return
                 assert(
-                    k.nbufs == 4 and k.nconsts == 8 and k.simd,
-                    "dense_gemm: 4 buffers, 8 constants, SIMD-group operations",
+                    k.nbufs == 4 and k.nconsts == 8 and k.coop == coop and k.simd == coop,
+                    "a product: 4 buffers, 8 constants, cooperative matrices with `split` and `half` only",
                 )
-                _ := ptx.from_spirv(k.words) else e
-                    assert(false, "{e.why}")
-                    ""
-        one := msl.compile(dense.source(kind, false, true)) else e
+                for cc in [75, 80]
+                    _ := ptx.from_spirv_for(k.words, cc) else e
+                        assert(false, "{e.why}")
+                        ""
+        one := msl.compile(dense.source(kind, 1, true)) else e
             assert(false, "{e.why}")
             return
         g := one.kernel("dense_gemv") else e
@@ -137,7 +139,7 @@ fn translate()
         _ := ptx.from_spirv(g.words) else e
             assert(false, "{e.why}")
             ""
-    lib := msl.compile(dense.source(dense.Kind(), false, true)) else e
+    lib := msl.compile(dense.source(dense.Kind(), 1, true)) else e
         assert(false, "{e.why}")
         return
     for name in ["dense_gelu", "dense_probs"]
@@ -201,4 +203,5 @@ fn main() ! gpu.GpuError
         product(dev, kind, 33, 30, 33, 1, 40, 2, true, true)?
         product(dev, kind, 71, 2307, 1, 3, 80, 5, true, true)?
         product(dev, kind, 128, 256, 1, 0, 128, 0, false, false)?
+        product(dev, kind, 150, 45, 140, 3, 151, 1, true, false)?
     print("gpu dense ok")

@@ -745,8 +745,9 @@ fn win_pipe_take(h int, buf int, cap int, n int) int
 ## error slot set. The parent's ends of the child's input, output and error
 ## are left in `st` + 32, + 40 and + 48 and its process id at `st` + 56 (`st`
 ## is a block of 64 zeroed bytes), and at `st` its job when it has a memory
-## limit. `ibuf` sizes the input pipe; -1 starts it
-## detached, with no pipes (std.proc.17).
+## limit. `ibuf` sizes the input pipe; -1 starts it detached, with no pipes
+## (std.proc.17), and `PTY_IBUF` on a pseudo console (std.proc.23), whose `st`
+## is larger (proc_pty.ail).
 fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     exe := win_find(proc_opt_cmd(cmd, opts))
     if exe == 0
@@ -759,9 +760,11 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
             wcwd = win_cwd_wide(str_at(load64(opts)), at)
             if wcwd == 0
                 return 0
-        envp := proc_envp(cmd, opts, at)
+        mut envp := proc_envp(cmd, opts, at)
         if envp == 0
             return 0
+        if ibuf == PTY_IBUF
+            envp = pty_envp(envp, opts)
         if envp != os_envp()
             wenv = win_env_block(envp)
     elif os_env_vec() != os_envp()
@@ -796,6 +799,17 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     win_wide_raw(wline, line)
     wexe := alloc(2 * (os_c_len(exe) + 4), KIND_BYTES)
     win_wide(wexe, os_c_len(exe) + 4, exe)
+    if ibuf == PTY_IBUF
+        return pty_win_create(
+            cmd,
+            if script then 0 else wexe,
+            wline,
+            wenv,
+            wcwd,
+            st,
+            mw_wanted(opts),
+            at,
+        )
     # std.proc.17 (proc_detach.ail): no pipes, this program's own streams.
     if ibuf < 0
         return pd_win_create(cmd, if script then 0 else wexe, wline, wenv, wcwd, st, at)
@@ -1122,6 +1136,7 @@ fn win_read_nb(h int, buf int, cap int) int
 ## for output on either stream of the child, then read each stream that has some. A task
 ## that reads a child's output for as long as the child runs shares its worker meanwhile.
 fn win_ps_round(ps int, ms int)
+    pty_win_look(ps)
     start := win_tick()
     mut ro := false
     mut re := false
@@ -1132,6 +1147,17 @@ fn win_ps_round(ps int, ms int)
             break
         if ms > 0 and win_tick() - start >= ms
             break
+        # A console that is closing (proc_pty.ail) still writes though the child has exited.
+        if load64(ps + PS_PTY) == 1
+            if not park_turn(1)
+                multi := load64(global(MULTI)) != 0
+                mut parked := 0
+                if multi
+                    parked = blocked_enter()
+                import_call("Sleep", 1, 0, 0, 0)
+                if multi
+                    blocked_leave(parked)
+            continue
         # Wakes at once if the child exits, which `ps_reap` then notices.
         if win_proc_wait(load64(ps + PS_PID), 2)
             ro = win_pipe_ready(load64(ps + PS_OUT))
@@ -1169,7 +1195,9 @@ fn win_wait(a int, v int, ms int)
     if f == 0
         win_poll(a, v, ms)
         return
-    cmp := win_tmp()
+    # Its own bytes of the scratch (no call uses them): a wait inside `lock` or `blocked_leave`
+    # must not overwrite what an earlier system call left at the start (`wrdy_take`'s count, #2996).
+    cmp := win_tmp() + 120
     store64(cmp, v.bit_and(4294967295))
     t := if ms >= 0 and ms < WIN_WAIT_CAP_MS then ms else WIN_WAIT_CAP_MS
     win_sync_call(f, a, cmp, 4, t)

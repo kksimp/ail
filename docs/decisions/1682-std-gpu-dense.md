@@ -19,9 +19,10 @@ model doubles it, on an 8 GB machine. So Whisper runs on the CPU. Full attention
    computes in f32: weights widen exactly and activations are not rounded. `half` opts into half-precision tiles.
 2. The weights start at any 16-bit number of their buffer (`Shape.wat`). A whole model file can then be one no-copy buffer
    (`map_range` from 0, std.gpu.54) whatever alignment its tensors have; `Job.offs` needs multiples of 256.
-3. The tile is `gemm_mx`'s (std.gpu.55), 32 tokens by 64 rows by 32 columns, with a second one of 8 tokens by 128 rows that
+3. On Metal the tile is `gemm_mx`'s (std.gpu.55), 32 tokens by 64 rows by 32 columns, with a second one of 8 tokens by 128 rows that
    `job` takes for 2 to 8 tokens.
-4. One source, two forms: element loads of the fragments on Metal, `simdgroup_load` for Vulkan and CUDA (std.gpu.61).
+4. One source: element loads of the fragments on Metal, `simdgroup_load` for Vulkan and CUDA (std.gpu.61), and there also the plain tiles
+   of kksimp/ail#2988 (below).
 5. The erf GELU is fused into the product and is a job of its own. It is `max(x, 0) - |x| P(|x|) exp(-x * x / 2)`, one
    formula for every `x`, with a polynomial in `1 / (1 + 0.19 |x|)` fitted for this kernel, good to `1e-7 max(1, |x|)`.
 6. `probs` writes one head's softmax weights. A caller that wants several heads queues one job for each.
@@ -83,6 +84,77 @@ RTX 3070 (CUDA, Windows, driver 621.47), 2026-12-22, `densebench.ail` at 04d847f
 | bf16, `half` | 12.37 | 1.199 | 1.671 | 0.221 |
 | `conv_win_f32`, weights widened to f32, no GELU, 128 x 128 tiles | 13.95 | | | |
 
-So there the tile is the wrong one for f32 sums: it takes 1.8 times as long as the plain 128 x 128 tile, and the 8-token tile takes longer than
-a full 32-token one. Until that is fixed, `half` is the fast form on CUDA where its rounding is acceptable, and `conv_win_f32` where the
-sums must be f32 and the memory for widened weights is there.
+So there the tile was the wrong one for f32 sums: SIMD-group products are shuffles off Metal, and it took 1.8 times as long as the plain
+128 x 128 tile of `conv_win_f32`.
+
+### Plain tiles off Metal (2026-12-22, kksimp/ail#2988)
+
+CUDA and Vulkan now take tiles without SIMD-group matrices: 256 threads as 16 x 16, each summing its share of the tile with f32
+fused multiply-adds from threadgroup memory. The same card, `densebench.ail` with each tile (`AIL_GPU_TILE`), f16 weights, milliseconds a layer:
+
+| CUDA | 8 tokens | 32 | 64 | 128 | 256 | 512 | 1,500 |
+|---|---|---|---|---|---|---|---|
+| SIMD-group 32 x 64, f32 | 1.38 | 1.41 | 1.60 | 2.37 | 4.50 | 7.93 | 22.90 |
+| SIMD-group 32 x 64, `half` | 1.09 | 1.19 | 1.28 | 1.58 | 2.44 | 4.49 | 12.33 |
+| plain 32 x 32 | 0.91 | 0.93 | 1.47 | 2.65 | 4.63 | 8.96 | 25.69 |
+| plain 64 x 64 | 1.52 | 1.51 | 1.57 | 1.81 | 2.85 | 5.28 | 13.98 |
+| plain 128 x 128 | 3.05 | 3.02 | 3.09 | 3.21 | 3.44 | 4.02 | 10.06 |
+
+| Vulkan | 8 tokens | 32 | 64 | 128 | 256 | 512 | 1,500 |
+|---|---|---|---|---|---|---|---|
+| SIMD-group 32 x 64, f32 | 1.24 | 1.26 | 1.43 | 2.28 | 4.18 | 7.34 | 21.01 |
+| SIMD-group 32 x 64, `half` | 1.30 | 1.40 | 1.54 | 2.07 | 3.63 | 6.31 | 18.13 |
+| plain 32 x 32 | 0.97 | 0.99 | 1.50 | 2.74 | 4.71 | 8.96 | 25.87 |
+| plain 64 x 64 | 1.54 | 1.61 | 1.68 | 1.93 | 2.95 | 5.40 | 14.14 |
+| plain 128 x 128 | 2.74 | 2.77 | 2.94 | 3.17 | 3.39 | 3.94 | 9.94 |
+
+A large tile reads each number fewer times; a small one makes enough threadgroups of a few tokens to fill the card. So a product
+takes 32 x 32 up to 64 tokens, 64 x 64 up to 256 and 128 x 128 above. Metal keeps its tiles. (`half` took its SIMD-group tile on CUDA for 33
+to 256 tokens until the tensor-core tiles below.)
+
+- **One plain tile for every product**: rejected, 128 x 128 takes three times as long as 32 x 32 for 8 tokens.
+- **A 16 x 32 tile up to 16 tokens** (0.78 ms on CUDA): left out, one more pipeline to compile for 0.13 ms a layer.
+- **The 64 sums of a thread cleared in one loop**: std.gpu.msl unrolls loops of up to 16 rounds, so the array stayed in memory and the CUDA
+  layer took 282 ms. Two loops of 8 keep it in registers.
+
+### Tensor cores: `half` and `split` (2026-12-22, kksimp/ail#2784)
+
+Word times from a speech encoder moved by up to 0.08 s with `half`, so a caller that must match the CPU could not use tensor cores. `split`
+multiplies an f32 activation as two halves: `hi`, its first 11 bits, taken with an integer mask, and `lo = half(x - hi)`. Both products go onto one f32
+sum, so twice the tensor-core work buys 22 of 24 bits. `half` is the same kernel, `dense_coop`, with one product. It uses std.gpu.61's 16 x 16
+cooperative matrices, which are tensor-core instructions under CUDA and Vulkan both.
+
+The same card, milliseconds a layer, f16 weights, tiles as tokens x rows x columns a step:
+
+| | 32 tokens | 64 | 128 | 256 | 512 | 1,500 |
+|---|---|---|---|---|---|---|
+| CUDA, f32 (plain tiles) | 1.02 | 1.62 | 2.00 | 3.19 | 4.50 | 10.11 |
+| CUDA `split` 64 x 64 x 32 | 0.62 | 0.64 | 0.74 | 1.02 | 1.81 | 4.87 |
+| CUDA `split` 64 x 128 x 16 | 1.04 | 1.05 | 1.09 | 1.24 | 1.53 | 4.24 |
+| CUDA `split` 128 x 128 x 16 | 1.53 | 1.55 | 1.62 | 1.81 | 2.16 | 6.02 |
+| CUDA `half` 64 x 64 x 32 | 0.50 | 0.53 | 0.59 | 0.77 | 1.31 | 3.60 |
+| CUDA `half` 64 x 128 x 16 | 0.79 | 0.81 | 0.87 | 0.99 | 1.24 | 3.16 |
+| Vulkan, f32 (plain tiles) | 1.08 | 1.67 | 2.18 | 3.25 | 4.37 | 10.99 |
+| Vulkan `split` 64 x 64 x 32 | 0.68 | 0.69 | 0.76 | 0.91 | 1.66 | 4.01 |
+| Vulkan `split` 64 x 128 x 16 | 1.11 | 1.29 | 1.17 | 1.32 | 1.57 | 4.22 |
+| Vulkan `half` 64 x 64 x 32 | 0.54 | 0.55 | 0.58 | 0.67 | 1.06 | 2.48 |
+
+That table takes the threadgroups row by row. Making 8 rows of tiles together, all their tokens, lets tiles that run at the same time share weights and
+activations in the card's cache. Milliseconds a product of 1,500 tokens on CUDA, `split`, `rows x cols`:
+
+| Tile, order | 1280 x 1280 | 5120 x 1280 | 1280 x 5120 | a layer |
+|---|---|---|---|---|
+| 64 x 128 x 16, row by row | 0.368 | 1.410 | 1.318 | 4.20 |
+| 64 x 128 x 16, 8 rows | 0.346 | 1.183 | 1.242 | 3.81 |
+| 64 x 128 x 32, row by row | 0.331 | 1.143 | 1.177 | 3.64 |
+| 64 x 128 x 32, 8 rows | 0.336 | 1.120 | 1.178 | 3.64 |
+| 96 x 128 x 16, 8 rows | 0.346 | 1.112 | 1.262 | 3.76 |
+
+So `split` and `half` take 64 x 64 x 32 up to 256 tokens and 64 x 128 x 32 above, 8 rows of tiles together. Reading the same 64 columns at every
+step (no memory traffic) saves less than a tenth: what is left is work inside the threadgroup.
+
+- **`half(x)` as the high half**: rejected, NVIDIA's Vulkan compiler takes `float(half(x))` for `x`, the low half became 0 and the sums were `half`'s. The
+  mask is exact on every driver.
+- **Splitting the weights too**, for bf16's range: rejected, a third product at least for models whose bf16 weights rarely fall below 2^-14; they are rounded to half.
+- **`split` on Metal**: no tensor cores there, and f32 tiles are as fast as `half`'s.
+- **`split` by default**: a sum loses f32's last digits, and the range ends at 65504.

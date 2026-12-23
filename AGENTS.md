@@ -196,7 +196,7 @@ tools/
   check-doc-dupes.py      checks the ADR index, glossary and quick-reference std rows, and the cards' examples, for exact repeats
   coverage/               rule coverage report
   ailpackage/             `ail package`: installable apps for the three systems (ADR 1691); smoke.sh and smoke.ps1 make and check a real one
-  fmt/                    parity.sh: the AIL formatter (compiler/fmt/) against its frozen goldens
+  fmt/                    parity.sh: the AIL formatter (compiler/fmt/) against its frozen goldens; reformat.py: rewrites number tables after a layout change and proves the tokens are the same (ADR 1673)
   golden/                 golden.py: explain, fmt, fix, api and edit against outputs frozen from the Rust binary (tests/golden/), so they check with no Rust binary (D0)
   explain/                parity.sh: `ail explain` in AIL (compiler/explain/) against its frozen goldens
   fuzz/                   fuzz and differential harness (ADRs 0269-0271)

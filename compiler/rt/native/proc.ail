@@ -211,17 +211,9 @@ fn proc_wait(pid int, st int, deadline int) int
                 nap += 1
     0
 
-## Start `cmd` with `args` on three pipes (std.proc.1, ADR 0770): the child's
-## process id, with the parent's ends of its standard input, output and error
-## at `st + 32`, `+ 40` and `+ 48` (`st` is a 256-byte scratch block). 0 with
-## the error slot set when it can't start. `opts` is a `proc.RunOptions` or 0
-## (std.proc.11-13): the child changes to its `cwd` and gets the environment
-## `proc_envp` builds.
-fn proc_launch(cmd str, args List[int], at str, st int, opts int) int
-    exe := proc_find(proc_opt_cmd(cmd, opts))
-    if exe <= 0
-        return proc_fail(cmd, if exe < 0 then "permission" else "not_found", at)
-    # The argument vector, in an object whose words are scanned.
+## The argument vector of `cmd` with `args`, in an object whose words are scanned; 0 with
+## the error slot set when one holds a NUL.
+fn proc_argv(cmd str, args List[int], at str) int
     al := list_addr(args)
     nargs := load64(al)
     data := load64(al + 16)
@@ -236,6 +228,21 @@ fn proc_launch(cmd str, args List[int], at str, st int, opts int) int
             return proc_fail(cmd, "other", at)
         store64(argv + 8 * (i + 1), c)
     store64(argv + 8 * (nargs + 1), 0)
+    argv
+
+## Start `cmd` with `args` on three pipes (std.proc.1, ADR 0770): the child's
+## process id, with the parent's ends of its standard input, output and error
+## at `st + 32`, `+ 40` and `+ 48` (`st` is a 256-byte scratch block). 0 with
+## the error slot set when it can't start. `opts` is a `proc.RunOptions` or 0
+## (std.proc.11-13): the child changes to its `cwd` and gets the environment
+## `proc_envp` builds.
+fn proc_launch(cmd str, args List[int], at str, st int, opts int) int
+    exe := proc_find(proc_opt_cmd(cmd, opts))
+    if exe <= 0
+        return proc_fail(cmd, if exe < 0 then "permission" else "not_found", at)
+    argv := proc_argv(cmd, args, at)
+    if argv == 0
+        return 0
     mut envp := os_env_vec()
     mut wd := 0
     if opts != 0
@@ -514,7 +521,9 @@ PS_RAW := 152
 PS_SEQ := 168
 # The memory watch of `start_with` (proc_memlimit.ail): four words.
 PS_MW := 184
-PS_SIZE := 216
+# The terminal of `start_pty` (proc_pty.ail): 0 for pipes.
+PS_PTY := 216
+PS_SIZE := 224
 # The `source` word of a channel record (chan.ail).
 CH_SOURCE := 48
 
@@ -531,6 +540,9 @@ fn ps_push(ps int, ch int, p int, n int)
 ## Queue the complete lines of stream `k` (0 output, 1 error), and with `last`
 ## a final one with no end too. A line ends at `\n` or `\r\n` (std.proc.5).
 fn ps_lines(ps int, k int, last bool)
+    if load64(ps + PS_PTY) != 0
+        pty_pieces(ps, k, last)
+        return
     buf := load64(ps + PS_OBUF + 16 * k)
     n := load64(ps + PS_ON + 16 * k)
     ch := load64(ps + PS_OUTCH + 8 * k)
@@ -602,6 +614,8 @@ fn ps_drain(ps int)
 ## most `ms` milliseconds (negative: until something is ready), then a read
 ## of each stream that is ready.
 fn ps_round(ps int, want_in bool, ms int)
+    if ms != 0
+        wait_flush()
     if target() == 3
         win_ps_round(ps, ms)
         return
@@ -650,6 +664,11 @@ fn ps_reap(ps int) bool
             store64(ps + PS_DONE, 1)
     done := load64(ps + PS_DONE) != 0
     unlock(ps + PS_LOCK)
+    if done and target() == 3 and load64(ps + PS_PTY) != 0
+        # The console writes its last output after the child has ended (std.proc.25).
+        pty_win_end(ps)
+        if load64(ps + PS_OUT) >= 0
+            return false
     if done
         ps_drain(ps)
     done
@@ -774,10 +793,17 @@ fn chan_source_close(ch int)
         return
     if ch != load64(ps + PS_INCH)
         return
+    if load64(ps + PS_PTY) != 0
+        pty_type_end(ch)
     lock(ps + PS_INLOCK)
     fd := load64(ps + PS_IN)
     if fd >= 0
-        os_close(fd)
+        if target() == 3 and load64(ps + PS_PTY) != 0
+            # A pseudo console whose input pipe closes ends its programs, as when a window is
+            # closed. The pipe goes where `err`'s would be, and `ps_close` closes it.
+            store64(ps + PS_RAW + 8, fd)
+        else
+            os_close(fd)
         store64(ps + PS_IN, -1)
     unlock(ps + PS_INLOCK)
 
@@ -790,14 +816,7 @@ fn proc_start(cmd str, args List[int], timeout int, at str) int
 ## `start` and `start_with`: `opts` is a `proc.RunOptions` or 0.
 fn proc_start_core(cmd str, args List[int], timeout int, at str, opts int) int
     pol_proc(cmd, "proc.start")
-    mut limit := -1
-    if timeout != 0
-        limit = unbox(timeout)
-        if limit < 0
-            os_usage_trap("std.proc.4", str_cat(
-                str_cat("can't time out after ", fmt_int(limit)),
-                " milliseconds",
-            ))
+    limit := proc_start_limit(timeout)
     st := alloc_z(256, KIND_BYTES, 1)
     pid := if target() == 3 then win_launch(
         cmd,
@@ -809,6 +828,23 @@ fn proc_start_core(cmd str, args List[int], timeout int, at str, opts int) int
     ) else proc_launch(cmd, args, at, st, opts)
     if pid == 0
         return 0
+    proc_child(cmd, pid, st, limit, opts)
+
+## The time limit of a started child: the boxed integer `timeout`, or -1 for none (0).
+fn proc_start_limit(timeout int) int
+    if timeout == 0
+        return -1
+    limit := unbox(timeout)
+    if limit < 0
+        os_usage_trap("std.proc.4", str_cat(
+            str_cat("can't time out after ", fmt_int(limit)),
+            " milliseconds",
+        ))
+    limit
+
+## The `Child` object of the process `pid` (a process handle on Windows), whose streams'
+## descriptors a launch left in `st` (-1 for none).
+fn proc_child(cmd str, pid int, st int, limit int, opts int) int
     # A write to a child that has gone is an error, not SIGPIPE; every end
     # of ours is nonblocking (on Windows the reads peek first instead).
     if target() != 3
@@ -856,7 +892,7 @@ fn ps_code(raw int) int
 ## Close the child's pipes once it is reaped.
 fn ps_close(ps int)
     for k in 0..2
-        os_close(load64(ps + PS_RAW + 8 * k))
+        proc_close(load64(ps + PS_RAW + 8 * k))
         store64(ps + PS_RAW + 8 * k, -1)
     fd := load64(ps + PS_IN)
     if fd >= 0
