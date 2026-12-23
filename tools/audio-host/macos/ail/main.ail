@@ -1,7 +1,7 @@
 ## The std.audio host for macOS, written in AIL (std.audio.9-15, ADR 1711). It speaks the same lines as the Swift host
 ## in ../Sources, which stays the one in use until this one has matched it on a Mac. With `--null` (or
 ## AIL_AUDIO_NULL=1) streams and input use a silent device whose clock runs in real time, on any system.
-## Device sound is in coreaudio.ail, and the question whether the app may record in access.ail (std.audio.15).
+## Device sound is in coreaudio.ail, the input's own process in mic.ail, and the question whether the app may record in access.ail (std.audio.15).
 use std.audio
 use std.env
 use std.io
@@ -175,16 +175,24 @@ fn data_line(mut input Input) str
     "{head} {bytes.from_list(b).base64()}"
 
 ## The open stream and input, if any.
-struct Host
+unique struct Host
     silent bool
     out Output
     has_out bool = false
     input Input
     has_input bool = false
+    ## The processes of the open input and of `rec`, and whether this program is one.
+    mic Mic
+    once Mic
+    is_mic bool = false
 
 ## Whether a device is running, so the run loop has to be served between requests.
 fn Host.live(self) bool
     not self.silent and (self.has_out or self.has_input)
+
+## Whether input requests go to another process.
+fn Host.elsewhere(self) bool
+    not self.silent and not self.is_mic
 
 fn Host.stream(mut self, cmd str, p List[str])
     if not self.has_out
@@ -216,7 +224,11 @@ fn Host.close_input(mut self)
     self.has_input = false
 
 fn Host.record(mut self, cmd str)
-    if not self.has_input
+    if self.elsewhere()
+        reply(self.mic.ask(cmd))
+        if cmd == "close_input"
+            self.mic.stop()
+    elif not self.has_input
         reply("error no input open")
     elif cmd == "close_input"
         self.close_input()
@@ -237,6 +249,10 @@ fn Host.request(mut self, line str)
                 reply("done")
             else
                 reply("error cannot play on the default output")
+        "rec" if p.len() >= 4 and self.elsewhere() =>
+            reply(self.once.open(line, number(p, 1, 0)))
+            self.once.stop()
+        "open_input" if p.len() >= 3 and self.elsewhere() => reply(self.mic.open(line, 0))
         "rec" if p.len() >= 4 => reply(record_once(number(p, 1, 0)))
         "open_stream" if p.len() >= 3 =>
             self.close_stream()
@@ -251,7 +267,10 @@ fn Host.request(mut self, line str)
             no := if self.silent then "" else input_refusal()
             if no != ""
                 reply(no)
-            elif input := open_input(number(p, 1, 48000), number(p, 2, 1).max(1), self.silent)
+                return
+            if not self.silent
+                reply(MAY_RECORD)
+            if input := open_input(number(p, 1, 48000), number(p, 2, 1).max(1), self.silent)
                 self.input = input
                 self.has_input = true
                 reply(self.input.info())
@@ -269,6 +288,7 @@ fn record_once(ms int) str
     no := input_refusal()
     if no != ""
         return no
+    reply(MAY_RECORD)
     mut q := no_queue()
     if not q.open_input(MAX_SECONDS)
         return "error no input device"
@@ -294,9 +314,15 @@ fn main()
         silent: null_mode(),
         out: Output(rate: 0, ch: 0, silent: true, queue: no_queue()),
         input: Input(rate: 0, ch: 0, silent: true, queue: no_queue()),
+        mic: no_mic(),
+        once: no_mic(),
+        is_mic: is_input(),
     )
     lines := Channel[str](16)
     reader := spawn read_requests(lines)
+    mut watch := TaskGroup()
+    if host.is_mic
+        watch.add(spawn watch_host(host_pid()))
     reply("ready")
     while true
         if host.live()
@@ -310,3 +336,6 @@ fn main()
             host.request(line)
     reader.wait() else
         io.eprint("audio host: the input reader failed")
+    host.mic.stop()
+    # The watch of an input process has no end of its own.
+    io.exit(0)

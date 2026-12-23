@@ -2,7 +2,8 @@
 # Builds the std.audio host for macOS (ADR 0949). From the repository root:
 #   tools/audio-host/macos/run.sh           # build only
 #   tools/audio-host/macos/run.sh --beep    # build, then play a half-second 440 Hz tone
-#   tools/audio-host/macos/run.sh --check   # also build the host written in AIL (ail/, ADR 1711) and run check.ail on both
+#   tools/audio-host/macos/run.sh --check   # also build the host written in AIL (ail/, ADR 1711) and run check.ail on both, without the microphone
+#   tools/audio-host/macos/run.sh --input   # the microphone part of check.ail on both; needs nobody, ends within minutes
 #   tools/audio-host/macos/run.sh --mic     # does macOS ask for the microphone? Four questions to answer, on both hosts
 # Needs the Xcode command line tools (swiftc); no third-party packages.
 set -euo pipefail
@@ -16,15 +17,19 @@ if [ ! -x "$exe" ] || [ -n "$(find "$here/Sources" "$here/run.sh" -newer "$exe" 
     mkdir -p "$here/build"
     swiftc -O -target arm64-apple-macos13 -framework AVFoundation -framework CoreAudio "$here"/Sources/*.swift -o "$exe"
 fi
-if [ "${1:-}" = "--check" ]; then
+if [ "${1:-}" = "--check" ] || [ "${1:-}" = "--input" ]; then
     root="$(cd "$here/../../.." && pwd)"
     new="$here/build/ail-audio-host-ail"
     "$root/ail" build "$here/ail" -o "$new"
-    echo "== Swift host"
-    AIL_AUDIO_HOST="$exe" "$root/ail" run "$root/tools/audio-host/check.ail"
-    echo "== AIL host"
-    AIL_AUDIO_HOST="$new" "$root/ail" run "$root/tools/audio-host/check.ail"
-    exit
+    part="--output"
+    [ "$1" = "--check" ] || part="--input"
+    bad=0
+    # Each host on its own: one that fails does not keep the other from its turn.
+    for host in "$exe" "$new"; do
+        echo "== $(basename "$host")"
+        AIL_AUDIO_HOST="$host" "$root/ail" run "$root/tools/audio-host/check.ail" "$part" || { echo "FAIL the check itself ended with $?"; bad=1; }
+    done
+    exit "$bad"
 fi
 if [ "${1:-}" = "--mic" ]; then
     root="$(cd "$here/../../.." && pwd)"

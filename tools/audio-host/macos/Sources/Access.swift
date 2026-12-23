@@ -5,7 +5,7 @@ import AVFoundation
 import Foundation
 
 /// How long an open waits for the person to answer the system's question.
-let accessSeconds = 60.0
+let accessSeconds = 30.0
 
 /// Nil when recording is allowed; else the host's reply. The first time it asks the person and waits for the answer.
 func inputRefusal() -> String? {

@@ -7,7 +7,8 @@
 // `writef BASE64` queues 32-bit floats (std.audio.13). The status line ends
 // `routes R delay D`, the output changes so far (std.audio.14) and the output's
 // own delay in frames (std.audio.41). Input (std.audio.15) is in Input.swift, and the
-// question whether the app may record (std.audio.15) in Access.swift.
+// question whether the app may record (std.audio.15) in Access.swift. Input runs in a process of its
+// own (Mic.swift); the requests are read in Serve.swift.
 
 import AVFoundation
 import Foundation
@@ -61,7 +62,10 @@ func play(rate: Double, ch: Int, data: Data) {
 }
 
 func record(ms: Int, rate: Double, ch: Int) {
-    if let no = inputRefusal() { return reply(no) }
+    if !nullMode {
+        if let no = inputRefusal() { return reply(no) }
+        reply(Mic.allowed)
+    }
     let engine = AVAudioEngine()
     let input = engine.inputNode
     let fmt = input.outputFormat(forBus: 0)
@@ -199,60 +203,15 @@ final class OutStream {
     }
 }
 
-var stream: OutStream? = nil
-var input: InStream? = nil
-
+signal(SIGPIPE, SIG_IGN)
+if Mic.isInput { Mic.watchHost() }
 reply("ready")
-while let line = readLine() {
-    let p = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-    switch p.first ?? "" {
-    case "play" where p.count >= 3:
-        let data = p.count > 3 ? (Data(base64Encoded: p[3]) ?? Data()) : Data()
-        play(rate: Double(p[1]) ?? 44100, ch: max(1, Int(p[2]) ?? 1), data: data)
-    case "rec" where p.count >= 4:
-        record(ms: Int(p[1]) ?? 0, rate: Double(p[2]) ?? 44100, ch: Int(p[3]) ?? 1)
-    case "open_stream" where p.count >= 3:
-        stream?.close()
-        stream = OutStream(rate: Double(p[1]) ?? 44100, ch: max(1, Int(p[2]) ?? 1))
-        reply(stream == nil ? "error bad format" : "ok")
-    case "write" where stream != nil:
-        if p.count > 1 { stream!.write(Data(base64Encoded: p[1]) ?? Data()) }
-        reply(stream!.status())
-    case "writef" where stream != nil:
-        if p.count > 1 { stream!.write(Data(base64Encoded: p[1]) ?? Data(), f32: true) }
-        reply(stream!.status())
-    case "open_input" where p.count >= 3:
-        input?.close()
-        input = nil
-        if !nullMode, let no = inputRefusal() { reply(no); break }
-        input = InStream(rate: Double(p[1]) ?? 48000, ch: max(1, Int(p[2]) ?? 1))
-        reply(input?.info() ?? "error no input device")
-    case "read" where input != nil:
-        reply(input!.read())
-    case "close_input" where input != nil:
-        input!.close()
-        input = nil
-        reply("ok")
-    case "read", "close_input":
-        reply("error no input open")
-    case "clock" where stream != nil:
-        reply(stream!.status())
-    case "pause" where stream != nil:
-        stream!.pause()
-        reply(stream!.status())
-    case "resume" where stream != nil:
-        stream!.resume()
-        reply(stream!.status())
-    case "flush" where stream != nil:
-        stream!.flush()
-        reply(stream!.status())
-    case "close_stream" where stream != nil:
-        stream!.close()
-        stream = nil
-        reply("ok")
-    case "write", "writef", "clock", "pause", "resume", "flush", "close_stream":
-        reply("error no stream open")
-    default:
-        reply("error unknown request")
-    }
+// The requests are served on a thread of their own, and this one runs the main run loop: the system's audio code may
+// wait for something it has put there.
+Thread.detachNewThread {
+    Server.run()
+    exit(0)
 }
+// A run loop with nothing in it returns at once.
+_ = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in }
+RunLoop.main.run()

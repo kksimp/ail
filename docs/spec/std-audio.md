@@ -238,10 +238,18 @@ input is silence, as many frames as real time has passed. *(ADR 1620)*
 `input_open` and `record` fail with kind `NotAllowed` when the system doesn't let
 the app use a microphone, and with kind `Device` when there is none; `message` says
 which setting changes it. On macOS the first of them makes the system ask the person,
-and returns when they have answered, or after 60 seconds with `NotAllowed`. The answer
+and returns when they have answered, or after 30 seconds with `NotAllowed`; a later call looks again. The answer
 belongs to the app the program was started from: its bundle, which has to say why it
 records (`microphone`, `mod.pkg.14`), or the terminal. On Windows the setting is the one
 for desktop apps; Linux has none. The host's reply is `error input not allowed: TEXT`.
+Every call returns. `input_open(mut d, rate, channels, wait_ms)` and `record(mut d, ms, rate,
+channels, wait_ms)` give the host `wait_ms` milliseconds to answer (50000 when left out; `record`
+adds `ms`), and the other calls 30 seconds (`play` adds the clip's length). A host that says
+nothing for that long is stopped, so that a late answer isn't taken for the next one's: the error
+has kind `HostExited`, as every later call on that host has, and `open` starts another. The
+macOS hosts record in a process of their own, because a call into the system can wait without
+end there: they answer `error` when the input hasn't started 10 seconds after it was allowed,
+stop that process, and then take the next `open_input` as usual, with the output still playing.
 
 **std.audio.41** — `StreamStatus` also has `delay`, the frames at the stream's rate
 between the output taking a frame and it being heard: a few milliseconds for
