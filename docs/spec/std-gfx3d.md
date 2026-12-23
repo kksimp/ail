@@ -444,6 +444,20 @@ than 1 fills its canvas and leaves the window's size alone. *(ADR 1692)*
 to other content. Return `lines()` afterwards. A later `show` opens the view
 again. *(ADR 1692)*
 
+**std.gfx3d.54** — With `view.overlay_first` set, the ops drawn over a frame
+are that frame's. Where the GPU presents to a window the host makes
+(std.gfx3d.10), the host draws the ops and the program blends them over its
+frame, so without it the ops over a frame are those of the frame before: a
+label placed with `camera.project` trails what it names when the camera moves.
+With it, `show` only asks (`{"v":1,"t":"gpuask","id":I,"stamp":N}`), `node` adds
+`N` to the ops as a clear `Shade` of no size, and the host answers with a
+`vsync` whose `text` is `o G B` once it has drawn the ops stamped `N`; `tick`
+takes that event and returns `none`, `view.overlay_ready()` is then true, and
+the program calls `show` again with the same scene, which presents. It costs
+one more turn through the program's `update` and `view` for each frame. On the
+other routes `overlay_ready()` stays false and `show` presents at once: there
+the host draws the ops over the frame itself. *(ADR 1721)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -930,4 +944,45 @@ fn main() ! image.ImageError
     scene.environment = r.add_environment(faces)
     side, s, t := gfx3d.cube_side(gfx3d.v3(0.0, 1.0, 0.0))
     print("{side} {s} {t} {gfx3d.mirror_level(32.0, 2)}")
+```
+
+```ail rules=std.gfx3d.54
+use std.app
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.viewport
+
+struct Game
+    view viewport.Viewport
+    renderer render.Renderer
+    turn float
+
+fn Game.scene(self) gfx3d.Scene
+    eye := gfx3d.v3(8.0 * self.turn.sin(), 3.0, 8.0 * self.turn.cos())
+    gfx3d.scene(gfx3d.camera(eye, gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0), [], 0x102030)
+
+impl app.App for Game
+    fn update(mut self, ev app.Event)
+        if dt := self.view.tick(ev)
+            self.turn += dt
+            self.view.show(mut self.renderer, self.scene())
+        elif self.view.overlay_ready()
+            # The host has drawn this frame's label: now the frame is shown.
+            self.view.show(mut self.renderer, self.scene())
+
+    fn view(self) app.Node
+        at := self.scene().camera.project(gfx3d.v3(0.0, 1.0, 0.0), 400, 400) else gfx3d.v3(0.0, 0.0, 0.0)
+        self.view.node([app.Op.Fill(x: at.x, y: at.y, w: 4.0, h: 4.0, color: 0xffffff)])
+
+    fn title(self) str
+        "label"
+
+    fn lines(mut self) List[str]
+        self.view.lines()
+
+fn main()
+    mut view := viewport.new("v", 400, 400)
+    view.overlay_first = true
+    game := Game(view: view, renderer: render.software(), turn: 0.0)
+    print(game.view.overlay_ready())
 ```

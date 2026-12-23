@@ -56,6 +56,16 @@ pub struct Viewport
     attached bool
     overlay_gen str
     overlay_due int
+    ## With it, a frame waits for the host to draw the ops that came with it,
+    ## so that what is drawn over a frame is that frame's and not the one
+    ## before's (std.gfx3d.54): `show` asks, and the program calls `show` again
+    ## when `overlay_ready()`.
+    pub overlay_first bool = false
+    ## Whether the host has answered the frame's question, and the number that
+    ## tells the host which ops are the frame's: `node` adds it as a clear
+    ## `Shade` of no size.
+    answered bool = false
+    stamp int = 0
     ## How many frames went to the window from the GPU, and how many were copied.
     pub shared_frames int
     pub copied_frames int
@@ -167,9 +177,21 @@ fn Viewport.release(mut self, mut renderer render.Renderer)
 pub fn Viewport.close(mut self, mut renderer render.Renderer)
     self.release(mut renderer)
 
+## Whether the frame that waited for its ops can be shown now: call `show`
+## again with the same scene (std.gfx3d.54). Always false without
+## `overlay_first`.
+pub fn Viewport.overlay_ready(self) bool
+    self.answered and not self.waiting
+
 ## The canvas to put in the app's tree, with `ops` drawn over the 3D picture.
 pub fn Viewport.node(self, ops List[app.Op]) app.Node
-    app.canvas(self.id, self.w.to_float(), self.h.to_float(), ops)
+    if not self.overlay_first
+        return app.canvas(self.id, self.w.to_float(), self.h.to_float(), ops)
+    # The frame's number rides with its ops, as the view and the lines reach
+    # the host apart (std.gfx3d.54).
+    mut marked := ops
+    marked.push(app.Op.Shade(x: 0.0, y: 0.0, w: 0.0, h: 0.0, color: self.stamp, alpha: 0.0))
+    app.canvas(self.id, self.w.to_float(), self.h.to_float(), marked)
 
 ## The seconds since the last frame when `ev` asks this view for its next one
 ## (0 for the first, at most 0.1); `none` for every other event.
@@ -185,6 +207,16 @@ pub fn Viewport.tick(mut self, ev app.Event) float?
         self.waiting = false
         return 0.0
     words := ev.text.split(" ")
+    if self.shown == "asked"
+        # The host has drawn the ops of the frame that waits (std.gfx3d.54).
+        if words.len() != 3 or words[0] != "o"
+            return none
+        if words[1] != self.overlay_gen
+            self.overlay_gen = words[1]
+            self.overlay_due = words[2].to_int() else -1
+        self.answered = true
+        self.waiting = false
+        return none
     if self.shown == "window"
         # The window the host made: its kind and number, the overlay buffer it
         # filled, and the display's name.
@@ -266,6 +298,15 @@ fn Viewport.show_window(mut self, mut renderer render.Renderer, scene gfx3d.Scen
             return
         self.attached = true
         self.overlay_due = words[2].to_int() else -1
+    if self.overlay_first and not self.answered
+        # The host draws the ops that carry this frame's number and answers
+        # at once.
+        self.stamp = (self.stamp + 1) % 16000000
+        self.out.push("\{\"v\":1,\"t\":\"gpuask\",\"id\":{Json.Str(self.id).to_text()},\"stamp\":{self.stamp}}")
+        self.shown = "asked"
+        self.waiting = true
+        return
+    self.answered = false
     if self.overlay_due >= 0
         unsafe
             renderer.set_overlay(s.base.offset(self.overlay_due * s.stride * s.h))
