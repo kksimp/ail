@@ -91,6 +91,27 @@ pub fn find_loops(f Func) List[LoopInfo]
         out[k].exits = exits
     out
 
+## Whether every edge that leaves `lp` other than from its header goes to a block that only traps: a failed
+## range test, as in `xs.push(v.to_i32())`. Such an exit ends the program or the task, so a pass may treat the
+## loop as leaving from its header alone, provided it leaves every list right on those edges too.
+pub fn trap_exits_only(f Func, lp LoopInfo) bool
+    for b in lp.blocks
+        if b == lp.header
+            continue
+        for t in f.blocks[b].term.targets
+            if not lp.member[t] and not only_traps(f.blocks[t])
+                return false
+    true
+
+## Whether `blk` only traps.
+pub fn only_traps(blk Block) bool
+    if blk.term.kind != "unreachable"
+        return false
+    for i in blk.insts
+        if i.op == "trap"
+            return true
+    false
+
 ## Whether `lp` has no loop inside it.
 pub fn is_innermost(loops List[LoopInfo], lp LoopInfo) bool
     for other in loops

@@ -40,9 +40,10 @@ fn fail(why str) SafetensorsError
 pub fn read(file bytes) Header ! SafetensorsError
     if file.len() < 8
         return fail("shorter than the 8-byte header length")
-    n := file.u64_le(0).to_int()
-    if n < 2 or n > file.len() - 8
-        return fail("header length {n} does not fit a file of {file.len()} bytes")
+    size := file.u64_le(0)
+    if size < (2).to_u64() or size > (file.len() - 8).to_u64()
+        return fail("header length {size} does not fit a file of {file.len()} bytes")
+    n := size.to_int()
     text := file[8..8 + n].to_str() else return fail("the header is not UTF-8")
     j := parse_json(text) else err
         return fail("the header is not JSON: {err.message} at {err.at}")
@@ -76,14 +77,20 @@ fn tensor_of(name str, v Json, base int, room int) Entry ! SafetensorsError
         if x < 0.0 or x != x.floor() or x > 1e15
             return fail("{name} has the dimension {x}")
         shape.push(x.to_int())
+        if x > 0.0 and count > room / x.to_int()
+            return fail("{name} has more elements than the {room} data bytes")
         count = count * x.to_int()
     offs := v.arr("data_offsets") else return fail("{name} has no data_offsets")
     if offs.len() != 2
         return fail("{name} needs two data_offsets")
-    a := (offs[0].as_num() else -1.0).to_int()
-    b := (offs[1].as_num() else -1.0).to_int()
-    if a < 0 or b < a or b > room
-        return fail("{name} lies at {a}..{b}, outside the {room} data bytes")
+    lo := offs[0].as_num() else -1.0
+    hi := offs[1].as_num() else -1.0
+    if not (lo >= 0.0 and hi >= lo and hi <= room.to_float())
+        from := lo.max(-9.0e18).min(9.0e18).to_int()
+        to := hi.max(-9.0e18).min(9.0e18).to_int()
+        return fail("{name} lies at {from}..{to}, outside the {room} data bytes")
+    a := lo.to_int()
+    b := hi.to_int()
     if b - a != count * size
         return fail("{name} is {b - a} bytes, its shape and dtype need {count * size}")
     Entry(name: name, dtype: dtype, shape: shape, start: base + a, len: b - a)

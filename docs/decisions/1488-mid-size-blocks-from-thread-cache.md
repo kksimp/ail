@@ -61,3 +61,11 @@ task: level within noise.
 Rejected: a fixed run of 32 or 64 pages (a thread that makes few large blocks would hold and count them all), a larger share
 of the heap goal (a 16th and a 4th: no faster), and larger refills for the mid classes too (no faster for lists of 1,024 and
 2,048 numbers, and 30 MB more peak memory). Test: `tests/native/run/par_large_runs.ail`.
+
+Issue 3079: a grown run asked for all its pages at once, so it stepped over every free hole shorter than itself and took
+higher pages. The holes filled the pages the heap keeps (mem.gc.5), so the collection gave the higher pages back to the
+system, and the next run faulted them in again. Ail-LLM's prompts were 3 to 10% slower at 4 threads (gemma-2-2b: 2.7 GB
+given back a run instead of 0.55 GB, 578,000 page faults instead of 97,000). A run longer than 16 pages now takes the
+lowest free run of 16 pages or more, however short (`hr_take_upto`). With that, the same prompts are 4% faster to 1% slower
+than before issue 2640's change and the gains above stay (4 tasks, within 5%). Rejected: no growth (loses the gain); a
+smaller `LR_MOST` (the same effect, smaller).

@@ -331,7 +331,7 @@ pub fn Demuxer.push(mut self, chunk bytes) List[Frame] ! WebmError
         elif h.id == ID_CUES
             self.read_cues(at, end)?
         elif h.id == ID_TIMECODE
-            self.cluster_ns = be_uint(self.buf, at, h.size) * self.scale
+            self.cluster_ns = self.scaled(be_uint(self.buf, at, h.size))?
         elif h.id == ID_SIMPLE
             self.read_block(at, end, true, false, mut frames)?
         else
@@ -364,9 +364,19 @@ fn Demuxer.read_info(mut self, at int, end int) ! WebmError
     for k in children(self.buf, at, end)?
         if k.id == ID_SCALE
             self.scale = be_uint(self.buf, k.at, k.size)
+            ## nanoseconds a tick; a second a tick is already past any real file
+            if self.scale < 1 or self.scale > 1000000000
+                return WebmError(why: "bad timestamp scale {self.scale}")
         elif k.id == ID_DURATION
             duration = be_float(self.buf, k.at, k.size)
-    self.duration_ns = (duration * self.scale.to_float()).to_int()
+    ns := duration * self.scale.to_float()
+    self.duration_ns = if ns >= 0.0 and ns < 9.0e18 then ns.to_int() else 0
+
+## `ticks` in nanoseconds. A time too big for that is damage.
+fn Demuxer.scaled(self, ticks int) int ! WebmError
+    if ticks < 0 or ticks > 4000000000000000000 / self.scale
+        return WebmError(why: "bad timestamp at byte {self.consumed}")
+    ticks * self.scale
 
 fn Demuxer.read_tracks(mut self, at int, end int) ! WebmError
     for e in children(self.buf, at, end)?
@@ -421,7 +431,7 @@ fn Demuxer.read_cues(mut self, at int, end int) ! WebmError
         mut ns := 0
         for k in children(self.buf, pt.at, pt.at + pt.size)?
             if k.id == ID_CUETIME
-                ns = be_uint(self.buf, k.at, k.size) * self.scale
+                ns = self.scaled(be_uint(self.buf, k.at, k.size))?
             elif k.id == ID_CUEPOS
                 mut track := 0
                 mut cluster_pos := 0

@@ -438,6 +438,24 @@ fn Lower.recv_ty(self, e ast.Expr) Ty?
                         return none
                     self.callee_sig(n)?.ret
                 _ => none
+        # `(if c then a else b).m() else`: every branch has the same type (#3025).
+        If(branches, els, _, _) =>
+            for b in branches
+                if t := self.block_ty(b.body)
+                    return t
+            self.block_ty(els?)
+        OrElse(x, _, _) =>
+            t := self.recv_ty(x)?
+            if self.fallible_call(x) then t else t.opt_inner()
+        _ => none
+
+## The type of a block's value, when `recv_ty` can tell it.
+fn Lower.block_ty(self, body List[ast.Stmt]) Ty?
+    n := body.len()
+    if n == 0
+        return none
+    match body[n - 1]
+        Eval(e) => self.recv_ty(e)
         _ => none
 
 fn Lower.method_returns_error(self, recv ast.Expr, name str) bool

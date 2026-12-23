@@ -1,0 +1,40 @@
+# `List[i32]` loops as fast as `List[int]` ones (native.vec.13, native.range.1): the copy of a loop the pool may
+# take that stays on one thread is done in 32-bit lanes too, and a push loop with `to_i32()` in it is sized and
+# keeps its length as an `int` one does, its range test gone where the loop's guards bound the value.
+fn bump(mut xs List[i32])
+    for i in 0..xs.len()
+        xs[i] = (xs[i].to_int() + 1).to_i32()
+
+fn take(mut xs List[i32], k int)
+    for i in 0..xs.len()
+        xs[i] = (xs[i].to_int() - 1000).to_i32()
+    print("{k} {xs.len()}")
+
+fn residues(n int) List[i32]
+    mut xs := List[i32]()
+    for i in 0..n
+        xs.push(((i * 40503 + 12345) % n).to_i32())
+    xs
+
+## The range test stays: nothing bounds `i * step`, and it fails part way through.
+fn steps(mut xs List[i32], n int, step int)
+    defer print("kept {xs.len()} {xs[xs.len() - 1]}")
+    for i in 0..n
+        xs.push((i * step).to_i32())
+
+fn total(xs List[i32]) int
+    mut s := 0
+    for x in xs
+        s += x.to_int()
+    s
+
+fn main()
+    for n in [0, 1, 7, 31, 32, 33, 1000, 100000]
+        mut xs := residues(n)
+        bump(mut xs)
+        take(mut xs, n)
+        print("{n} {total(xs)}")
+    mut ys := List[i32]()
+    steps(mut ys, 10, 100)
+    steps(mut ys, 100000, 1000000)
+    print("not reached")
