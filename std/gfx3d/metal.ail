@@ -975,6 +975,9 @@ pub struct Metal
     wipe_pso int = 0
     wipe_depth int = 0
     keeps_lamps bool = true
+    ## A mesh's first three buffers go to the encoder in one call
+    ## (`AIL_3D_BIND_RANGE=0`: one call each).
+    ranged bool = true
     spare_instances int = 0
     spare_instance_bytes int = 0
     spare_bones int = 0
@@ -1041,6 +1044,7 @@ fn msg6(o int, name str, a int, b int, c int, d int, e int, f int) int
 struct Hot
     pipeline int
     buffer int
+    buffers int
     offset int
     picture int
     sampler int
@@ -1050,6 +1054,7 @@ fn hot() Hot
     Hot(
         pipeline: sel("setRenderPipelineState:"),
         buffer: sel("setVertexBuffer:offset:atIndex:"),
+        buffers: sel("setVertexBuffers:offsets:withRange:"),
         offset: sel("setVertexBufferOffset:atIndex:"),
         picture: sel("setFragmentTexture:atIndex:"),
         sampler: sel("setFragmentSamplerState:atIndex:"),
@@ -1334,6 +1339,7 @@ pub fn open() Metal ! MetalError
         lamp_keep: gfx3d.LampKeep(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
+        ranged: (env.get("AIL_3D_BIND_RANGE") else "") != "0",
         tiles: tile_memory(device),
         enlarges: metalfx(device),
     )
@@ -2164,9 +2170,9 @@ fn Metal.encode_map(
     squares List[gfx3d.ShadowStep],
     slots List[float],
     plan gfx3d.Plan,
-    held List[bool] = [],
+    faces List[int] = [],
 ) ! MetalError
-    lamps_held := held.contains(true)
+    lamps_held := faces.any(|sides| sides != 63)
     if lamps_held and self.wipe_pso == 0
         self.wipe_pso = depth_pipeline(self.device, self.library, false, wipe: true)?
         wipe_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
@@ -2213,7 +2219,9 @@ fn Metal.encode_map(
         inner := mem.alloc(4, 4)
         port := mem.alloc(48, 0.to_u8())
         for part in gfx3d.map_parts(scene, squares, plan, flip: true, lamps: self.lamps_now)
-            if part.lamp >= 0 and part.lamp < held.len() and held[part.lamp]
+            if part.lamp >= 0
+                and part.lamp < faces.len()
+                and ((faces[part.lamp] >> part.face) & 1) == 0
                 continue
             # Each square of the map in turn (std.gfx3d.43, .58); the outermost
             # four texels of the sun's stay empty (std.gfx3d.27).
@@ -2784,6 +2792,7 @@ fn Metal.run(
     else
         # What moves now is not followed.
         self.lamp_keep.forget()
+        self.lamp_keep.faces = []
     self.lamps_kept = lamps_held.count(|h| h)
     plan := scene.plan_kept(
         mut self.places,
@@ -2812,7 +2821,7 @@ fn Metal.run(
     mut first_command := command
     if shadows
         first_command = msg0(self.queue, "commandBuffer")
-        self.encode_map(first_command, scene, squares, slots, plan, held: lamps_held)?
+        self.encode_map(first_command, scene, squares, slots, plan, faces: self.lamp_keep.faces)?
         msg0(first_command, "commit")
     c4 := time.mono_ns()
     mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
@@ -2821,6 +2830,13 @@ fn Metal.run(
     unsafe
         f := mem.alloc(FRAME_FLOATS * 4, 0.to_u8())
         ptr := address(f)
+        # A mesh's positions, normals and indices, slots 0 to 2, and their
+        # offsets, all 0, for setVertexBuffers:offsets:withRange: (an NSRange
+        # is two words: the first slot and how many).
+        trio := mem.alloc(3, 0)
+        zeros := mem.alloc(3, 0)
+        trio_at := address(mem.cast(trio, 0.to_u8()))
+        zeros_at := address(mem.cast(zeros, 0.to_u8()))
         put_floats(f, color4(scene.background, swap))
         msg1(enc, "setRenderPipelineState:", self.back_pso)
         msg3(enc, "setFragmentBytes:length:atIndex:", ptr, 16, 0)
@@ -2904,9 +2920,15 @@ fn Metal.run(
                 msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
             if bound.mesh != item.mesh
                 bound.mesh = item.mesh
-                send3(enc, self.hot.buffer, mesh.positions, 0, 0)
-                send3(enc, self.hot.buffer, mesh.normals, 0, 1)
-                send3(enc, self.hot.buffer, mesh.indices, 0, 2)
+                if self.ranged
+                    trio.offset(0).write(mesh.positions)
+                    trio.offset(1).write(mesh.normals)
+                    trio.offset(2).write(mesh.indices)
+                    send4(enc, self.hot.buffers, trio_at, zeros_at, 0, 3)
+                else
+                    send3(enc, self.hot.buffer, mesh.positions, 0, 0)
+                    send3(enc, self.hot.buffer, mesh.normals, 0, 1)
+                    send3(enc, self.hot.buffer, mesh.indices, 0, 2)
                 send3(enc, self.hot.buffer, mesh.uvs, 0, 4)
                 send3(enc, self.hot.buffer, mesh.colors, 0, 8)
             self.recorded(enc, mut bound, run.first)
@@ -2954,6 +2976,8 @@ fn Metal.run(
                 draws += 1
                 indices += 6 * group.count
             mem.free(facing)
+        mem.free(trio)
+        mem.free(zeros)
         mem.free(f)
     msg0(enc, "endEncoding")
     if block := glow
@@ -2970,7 +2994,7 @@ fn Metal.run(
     prepared := time.mono_ns()
     if self.clocks
         ms := |a int, b int| "{(b - a).to_float() / 1000000.0:.2}"
-        io.eprint("std.gfx3d clocks, ms: sizing and passes {ms(start, c0)}, places and light {ms(c0, c1)}, plan {ms(c1, c2)}, handing over records {ms(c2, c3)}, shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, lamps kept {self.lamps_kept} of {lamps_held.len()} {self.lamp_keep.why}")
+        io.eprint("std.gfx3d clocks, ms: sizing and passes {ms(start, c0)}, places and light {ms(c0, c1)}, plan {ms(c1, c2)}, handing over records {ms(c2, c3)}, shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, lamps kept {self.lamps_kept} of {lamps_held.len()} {self.lamp_keep.why}, their sides drawn {self.lamp_keep.faces}")
     msg0(command, "commit")
     # Kept past the frame's autorelease pool, until `settle`.
     kept := msg0(command, "retain")

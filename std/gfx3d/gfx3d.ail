@@ -3069,6 +3069,9 @@ pub struct MapPart
     pub side int
     pub inset int
     pub lamp int
+    ## Which of a lamp's six sides this is, as `cube_side` numbers them; -1
+    ## for the sun's.
+    pub face int = -1
 
 ## Every square a GPU draws of the shadow map: the sun's `squares`, then six
 ## for each lamp that casts shadows (std.gfx3d.58). With `flip` the lamps' are
@@ -3100,6 +3103,7 @@ pub fn map_parts(
                 side: side,
                 inset: 0,
                 lamp: slot,
+                face: face,
             ))
     out
 
@@ -3115,6 +3119,34 @@ pub struct LampKeep
     pub flags List[int] = []
     pub spare List[int] = []
     pub why List[str] = []
+    ## For each lamp of the last call the sides to draw again, bit `face` for
+    ## side `face`: 0 for a lamp that was held, 63 for all six.
+    pub faces List[int] = []
+
+## The sides of a lamp, as bits, that a ball of radius `r` whose middle is
+## (`dx`, `dy`, `dz`) from the lamp may reach into: side +x holds what has
+## x >= |y| and x >= |z|, and so on. Never fewer than the ball touches.
+pub fn lamp_sides(dx float, dy float, dz float, r float) int
+    if dx * dx + dy * dy + dz * dz <= r * r
+        return 63
+    spare := r * 1.4143
+    ax := dx.abs()
+    ay := dy.abs()
+    az := dz.abs()
+    mut sides := 0
+    if dx - ay >= 0.0 - spare and dx - az >= 0.0 - spare
+        sides += 1
+    if 0.0 - dx - ay >= 0.0 - spare and 0.0 - dx - az >= 0.0 - spare
+        sides += 2
+    if dy - ax >= 0.0 - spare and dy - az >= 0.0 - spare
+        sides += 4
+    if 0.0 - dy - ax >= 0.0 - spare and 0.0 - dy - az >= 0.0 - spare
+        sides += 8
+    if dz - ax >= 0.0 - spare and dz - ay >= 0.0 - spare
+        sides += 16
+    if 0.0 - dz - ax >= 0.0 - spare and 0.0 - dz - ay >= 0.0 - spare
+        sides += 32
+    sides
 
 ## After this the next `held_lamps` holds no lamp: for a renderer that replaced
 ## a mesh or a texture, lost its map, or drew a frame without asking.
@@ -3201,6 +3233,7 @@ pub fn Scene.held_lamps(
     casting := self.lamp_shadows().min(lamps.len())
     count := self.items.len()
     keep.why = []
+    keep.faces = []
     if casting == 0
         keep.slots = []
         return []
@@ -3254,6 +3287,7 @@ pub fn Scene.held_lamps(
             for k in 0..4
                 if keep.slots[slot * 4 + k] != slots[slot * 4 + k]
                     why = "another lamp here"
+        mut sides := if why == "" then 0 else 63
         if why == ""
             for i in 0..balls.len() / 6
                 dx := balls[i * 6 + 1] - lamp.at.x
@@ -3261,10 +3295,14 @@ pub fn Scene.held_lamps(
                 dz := balls[i * 6 + 3] - lamp.at.z
                 far := lamp.reach + balls[i * 6 + 4]
                 if dx * dx + dy * dy + dz * dz <= far * far
-                    what := if balls[i * 6 + 5] > 0.5 then "moved" else "casts otherwise"
-                    why = "item {balls[i * 6].to_int()} {what}"
-                    break
+                    if why == ""
+                        what := if balls[i * 6 + 5] > 0.5 then "moved" else "casts otherwise"
+                        why = "item {balls[i * 6].to_int()} {what}"
+                    sides = sides | lamp_sides(dx, dy, dz, balls[i * 6 + 4])
+                    if sides == 63
+                        break
         keep.why.push(why)
+        keep.faces.push(sides)
         held.push(why == "")
     keep.slots = slots
     held

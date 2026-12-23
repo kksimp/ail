@@ -569,6 +569,9 @@ place of `lamps` with the same reach, and no item that casts or did cast was
 placed anew by `Scene.place` (`Places.moved_from` has where each was), or
 changed whether it casts, is see-through or has holes, within the lamp's reach,
 where it was or where it is; `keep.why` names what had a lamp drawn again.
+Of a lamp drawn again only for such items, `keep.faces` has the sides to draw,
+a bit each: the ones a changed item's ball reaches into (`lamp_sides`); the
+other squares are kept.
 Where the camera is and what it sees play no part: `keep.settled(lamps,
 casting)` puts each lamp that still casts where it was among the casting ones,
 whichever is nearest now. `Scene.plan_kept` with `lamps_held` gives a held
