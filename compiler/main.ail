@@ -1544,12 +1544,34 @@ fn build_knobs() str
         parts.push("{n}={env.get(n) else ""}")
     parts.join(" ")
 
+## native.build.5: the manifests and `.ail` files of the `path` dependencies of the package at
+## `root`, and of theirs: their files lie outside the program's tree (#3037). None when a tree is too
+## large to cache. A name is read once, as a program has one package of a name (mod.pkg.4).
+fn dep_stamp(root str) str?
+    mut lines := List[str]()
+    mut seen := Set[str]()
+    mut dirs := [root]
+    while dirs.len() > 0
+        dir := dirs.pop() else break
+        src := fs.read_text(path.join(if dir == "" then "." else dir, "ail.pkg")) else continue
+        lines.push("{dir} {hash.sha256(src)}")
+        for dep in pkg.parse(src).manifest.deps
+            rel := dep.dir else continue
+            if seen.contains(dep.name)
+                continue
+            seen.add(dep.name)
+            sub := path.join(dir, rel)
+            lines.push(tree_stamp("dep {dep.name}", sub, true)?)
+            dirs.push(sub)
+    lines.join("\n")
+
 ## The key of building `file` for `target`: everything that decides the
 ## executable's bytes; none when the program's tree is too large to cache (native.build.5).
 fn cache_key(file str, target str, ms str, mb str, attach bool, gc str) str?
     dir := compiler_dir()
     root := path.dir(file)
     program := tree_stamp("program", root, true)?
+    deps := dep_stamp(if file.ends_with(".ail") then root else file)?
     # `ail.lock` names the commit of every git dependency, whose files live in the cache outside `root`.
     # (`file` may be the package directory itself.)
     lock := "{fs.read_text(path.join(root, "ail.lock")) else ""}{fs.read_text(path.join(file, "ail.lock")) else ""}"
@@ -1558,6 +1580,7 @@ fn cache_key(file str, target str, ms str, mb str, attach bool, gc str) str?
         "ail-native-cache-3 {target} {ms} {mb} {attach} {file} {sched_points()} {parallel_on()} {env.get("AIL_INSTRUMENT") else ""} {env.get("AIL_SANITIZE") else ""} {env.get("AIL_OPT_OFF") else ""} accel {env.get("AIL_ACCEL") else ""}{env.get("AIL_ACCEL_DENY") else ""} knobs {build_knobs()}",
         tree_stamp("backend", dir, false) else "",
         program,
+        deps,
         "lock {hash.sha256(lock)}",
         "gc {pkg.gc_choice(file, gc)}",
         tree_stamp("std", std, false) else "",

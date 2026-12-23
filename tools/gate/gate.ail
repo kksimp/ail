@@ -2199,6 +2199,18 @@ fn Gate.build_cache(mut self, tmp str)
                 "build cache",
                 "an edit behind a linked module directory gave the old executable: {ran.out}",
             )
+    # A `path` dependency lies outside the program's tree and is part of the key (#3037).
+    sh_run("mkdir -p {d}/dep/app {d}/dep/lib/m")
+    fs.write_text("{d}/dep/lib/ail.pkg", "package lib\n") else return
+    fs.write_text("{d}/dep/app/ail.pkg", "package app\ndep lib path ../lib\n") else return
+    fs.write_text("{d}/dep/lib/m/m.ail", "pub fn word() str\n    \"one\"\n") else return
+    dprog := "{d}/dep/app/main.ail"
+    fs.write_text(dprog, "use lib.m\n\nfn main()\n    print(m.word())\n") else return
+    build_with(bin, backend, cache, dprog, "{d}/dep/one", "")
+    fs.write_text("{d}/dep/lib/m/m.ail", "pub fn word() str\n    \"two\"\n") else return
+    build_with(bin, backend, cache, dprog, "{d}/dep/two", "")
+    if sh_run("{d}/dep/two").out.trim() != "two"
+        self.red("build cache", "an edit in a `path` dependency gave the old executable")
     self.gc_pick(d, bin, backend)
     self.big_tree(d, bin, backend)
     sh_run("rm -rf {d} {backend}")
