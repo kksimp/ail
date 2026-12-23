@@ -99,6 +99,9 @@ fn Lower.declare_generic_fn(mut self, f ast.FnDecl, pre str) bool
 
 ## The key of the generic struct or enum a written name means here.
 fn Lower.generic_type_key(self, name str) str?
+    if gen.tsubst.contains(name)
+        # A type parameter here, whatever the program declares under that name (gen.decl.2).
+        return none
     parts := name.split(".")
     if parts.len() > 1
         m := aliases.get(parts[0])?
@@ -734,7 +737,9 @@ fn Lower.generic_member_ref(self, e ast.Expr) str?
                 return "#list"
             self.generic_type_key(n)
         Name(n, _) =>
-            if lookup(n) == none and traits.impls.contains(trait_key(n))
+            if lookup(n) == none
+                and not gen.tsubst.contains(n)
+                and traits.impls.contains(trait_key(n))
                 return trait_key(n)
             if lookup(n) == none
                 if t := gen.tsubst.get(n)
