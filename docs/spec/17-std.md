@@ -2230,7 +2230,9 @@ not the network's. *(ADR 0420)*
 is kind `bind`. `srv.addr() str` is the address it listens on, with the real
 port. `srv.accept() Exchange ! NetError` waits for the next complete
 request, from whichever connection finishes sending first, so a slow client
-doesn't hold up others, and any number of tasks may call it on one server (a
+doesn't hold up others (running out of file descriptors or buffers, or a
+client gone before it was taken, does not fail it: it waits for connections
+to end), and any number of tasks may call it on one server (a
 pool of workers). `srv.close()` stops listening: every waiting `accept`
 fails with kind `closed`, connections still sending a request are dropped,
 and an `Exchange` accepted earlier can still be answered (a graceful stop).

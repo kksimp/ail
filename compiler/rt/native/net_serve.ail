@@ -702,6 +702,19 @@ fn serve_idle_take(h int, c int) int
     store64(ex + 8, c)
     ex
 
+## Whether a failed `accept` says nothing about the server: ENOMEM, ENFILE, EMFILE, EPROTO,
+## ECONNABORTED and ENOBUFS (the last three as Linux and macOS number them).
+fn serve_passing(e int) bool
+    e == 12
+        or e == 23
+        or e == 24
+        or e == 71
+        or e == 100
+        or e == 103
+        or e == 53
+        or e == 105
+        or e == 55
+
 ## Fail `accept` with `closed`.
 fn serve_closed(at str) int
     net_closed("server", at)
@@ -744,7 +757,11 @@ fn serve_accept(h int, at str) int
             # A server closed by another task under the accept (Windows reports the socket, not the server) is `closed`.
             if net_obj(h) == 0
                 return serve_closed(at)
-            return net_fail("", net_errno_kind(-r), "can't accept a connection", at)
+            if not serve_passing(0 - r)
+                return net_fail("", net_errno_kind(-r), "can't accept a connection", at)
+            # std.net.9: out of descriptors or buffers, or a client gone before it was taken.
+            # Wait a moment and serve the connections there are: they end and free theirs.
+            time_sleep_ms(10)
         # A cancelled task ends its wait (std.net.9).
         if task_cancelled()
             return serve_closed(at)
