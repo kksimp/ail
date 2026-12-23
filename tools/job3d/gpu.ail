@@ -718,6 +718,39 @@ fn painted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                     off += 1
         print("shaders (graded {tone}): {off} of 65536 pixels differ {off < 2000}")
 
+## Wind (std.gfx3d.42): swaying posts and their shadows, the GPU's against the
+## CPU's, in two moments.
+fn windy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(30.0, 0.2, 30.0))
+    _ := cpu.add_mesh(gfx3d.box(30.0, 0.2, 30.0))
+    post := gpu.add_mesh(gfx3d.box(0.6, 4.0, 0.6))
+    _ := cpu.add_mesh(gfx3d.box(0.6, 4.0, 0.6))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    mut items := [gfx3d.Instance(mesh: floor, at: origin, color: 0x608040)]
+    for i in 0..5
+        at := gfx3d.v3((i - 2).to_float() * 2.0, 0.1, (i % 2).to_float() * 2.0)
+        # A post stands on its `at` when its middle is half its height up, so
+        # both halves lean; the middle holds still.
+        items.push(gfx3d.Instance(mesh: post, at: at, color: 0xc0a040, sway: 0.5))
+    cam := gfx3d.camera(gfx3d.v3(3.0, 6.0, 12.0), gfx3d.v3(0.0, 1.0, 0.0), 55.0, 1.0)
+    mut scene := gfx3d.Scene(
+        camera: cam,
+        items: items,
+        light: gfx3d.default_light(),
+        background: 0x203040,
+    )
+    scene.wind = gfx3d.v3(0.7, 0.0, 0.2)
+    for moment in [0.0, 1.7]
+        scene.time = moment
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+        print("wind (time {moment}): {off} of 65536 pixels differ {off < 2000}")
+
 ## Particles (std.gfx3d.40): see-through and adding ones, textured and plain,
 ## before, behind and among blocks, in fog.
 fn sparked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -962,6 +995,7 @@ fn main() ! render.RenderError
     toned(mut gpu, mut cpu)?
     sparked(mut gpu, mut cpu)?
     painted(mut gpu, mut cpu)?
+    windy(mut gpu, mut cpu)?
     glow_cost(mut gpu)?
     repainted(mut gpu)?
     first := gpu.add_mesh(gfx3d.extrude(region(0), 0.2))

@@ -299,6 +299,17 @@ error at its line. A handle no shader has, or an item with `layers`, is drawn
 without one. The GPUs' pictures agree with the CPU's closely but not to the
 bit. *(ADR 1709)*
 
+**std.gfx3d.42** — `scene.wind` is the direction the wind blows in and, as its
+length, how hard; `Instance.sway` is how far an item gives to it. A point of a
+swaying item, at `p` in the world, is drawn at `p` plus
+`wind * sway * h * (0.65 + 0.35 * sin(phase))`, where `h` is how far `p` is above
+or below the item's `at`, `phase` is `2.5 * scene.time - 1.5 * d`, and `d` is
+how far `p` lies along the wind's level direction, so gusts travel downwind and a
+mesh whose origin is where it is held (the foot of a blade, the top of hung
+cloth) stays fastened there. Shadows move with it; normals do not turn. Nothing
+sways without `wind`, or with a `sway` of 0. `scene.swayed(item, p)` is the
+moved point. *(ADR 1692)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -712,4 +723,17 @@ fn main()
     view.resize(800, 600)
     view.close(mut r)
     _ := view.lines()
+```
+
+```ail rules=std.gfx3d.42
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    grass := gfx3d.Instance(mesh: 0, at: origin, color: 0x40a040, sway: 1.0)
+    mut scene := gfx3d.scene(cam, [grass], 0x000000)
+    scene.wind = gfx3d.v3(0.3, 0.0, 0.0)
+    tip := scene.swayed(grass, gfx3d.v3(0.0, 1.0, 0.0))
+    print(tip.x > 0.0)
 ```
