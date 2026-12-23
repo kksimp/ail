@@ -477,6 +477,9 @@ pub fn Client.last_event_id(self) str
 pub fn Client.close(self)
     self.conn.close()
 
+## The largest chunk of an event stream a client takes.
+CHUNK_MAX := 16777216
+
 ## Moves complete chunks from `raw` to `buf`; true when it moved any. A
 ## final chunk sets `eof`.
 fn Client.unchunk(mut self) bool ! SseError
@@ -486,7 +489,8 @@ fn Client.unchunk(mut self) bool ! SseError
         size_text := self.raw[0..at].text().split(";")[0].trim()
         size := size_text.to_int(16) else
             return fail(SseKind.Protocol, "bad chunk size: {size_text}")
-        if size < 0
+        # A chunk is kept whole before it is read, so its size is bounded.
+        if size < 0 or size > CHUNK_MAX
             return fail(SseKind.Protocol, "bad chunk size: {size_text}")
         if size == 0
             self.eof = true

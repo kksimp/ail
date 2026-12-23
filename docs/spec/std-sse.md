@@ -175,7 +175,7 @@ sends `GET` with `Accept: text/event-stream`, `Cache-Control: no-cache` and
 `Content-Type` that starts with `text/event-stream`; any other status or type
 fails with kind `Status`, a URL of another form, one with a space or control
 character, or a port outside 1 to 65535 with `BadUrl`. The body is read as it comes, plain (until the connection closes) or
-`Transfer-Encoding: chunked`. `c.headers` is the response's headers, names in lower
+`Transfer-Encoding: chunked` (a chunk over 16 MiB fails with kind `Protocol`). `c.headers` is the response's headers, names in lower
 case. `c.set_retries(n int)` is how many times in a row `next` reconnects (default
 5; 0 turns it off), `c.set_retry(ms int)` the wait before a reconnect until the
 server sends `retry:` (default 3000), `c.set_timeout(ms int)` how long a read may
