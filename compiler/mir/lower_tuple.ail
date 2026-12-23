@@ -321,6 +321,9 @@ fn Lower.elem_lt(mut self, t Ty, x int, y int) int
         seal(join)
         cur = join
         return r
+    if t == Ty.Sized("u64")
+        # Signed order on the flipped top bits is unsigned order (type.num.14).
+        return op("lt", [self.flip_top(x), self.flip_top(y)], Ty.Bool)
     op("lt", [x, y], Ty.Bool)
 
 ## `lt.List[E](a, b)`: the first element that differs decides; a prefix is less.
@@ -469,6 +472,12 @@ fn has_tuple(t Ty) bool
     match t
         Struct | Enum | Bytes | Ref | Tensor => true
         _ => false
+
+## A list of `u64`, or lists of them: the runtime's whole-list output reads its
+## words as signed numbers, so the text is made here (type.num.14).
+fn u64_list(t Ty) bool
+    e := t.elem() else return false
+    e == Ty.Sized("u64") or u64_list(e)
 
 ## The text of a value of a type `text_ok` accepts, as inside a tuple or a
 ## list: strings in quotes, `(1, "a")`, `[(1, "a")]`.
