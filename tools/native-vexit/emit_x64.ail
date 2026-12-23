@@ -1,0 +1,26 @@
+## Prints the x86-64 `vrun` sequences (compiler/x64/asm_vexit.ail, native.vec.15) as an assembly file of
+## `.byte` lines, one function `vrun_K_L` per kind `K` and element size `1 << L`, in the System V convention:
+## `vrun_K_L(a, b_or_value, p)` gives the count. run.sh copies the encoder files next to this one as `x64/asm/`.
+
+use x64.asm
+
+fn main()
+    print(".text")
+    for kind in 0..4
+        for lg in 0..4
+            mut a := asm.new_asm()
+            # rdi (7) = a, rsi (6) = b or the value, rdx (2) = p; the count in rax (0); ymm14 and ymm15 scratch.
+            if kind < 2
+                a.vrun_first(lg, 14, 7, 2)
+                a.vrun_count(kind, lg, 0, 14, 14, 6, 2)
+            else
+                a.vrun_splat(lg, 15, 6)
+                a.vrun_count(kind, lg, 0, 14, 15, 7, 2)
+            a.vzeroupper()
+            a.ret()
+            print(".globl vrun_{kind}_{lg}")
+            print(".globl _vrun_{kind}_{lg}")
+            print("vrun_{kind}_{lg}:")
+            print("_vrun_{kind}_{lg}:")
+            for b in a.code
+                print(".byte {b}")

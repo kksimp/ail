@@ -1,0 +1,58 @@
+## The instructions of `prim vrun` on ARM64 (native.vec.15, ADR 1716; gen_vexit.ail, compiler/mir/vecexit.ail):
+## how many of the next 32 bytes of elements pass a test before the first that fails. Two 16-byte halves:
+## `cmeq`, then `shrn #4` leaves four bits per byte of the result in a general register, where `rbit` and `clz`
+## count to the first lane that fails (64 bits when none does). The sequences are run against a scalar count at
+## every stopping place, with the elements ending at the end of a page, by tools/native-vexit/run.sh.
+##
+## `kind` is the test (mir.VRUN_EQ 0, VRUN_NE 1, VRUN_IS 2, VRUN_NOT 3) and `lg` log2 of an element's bytes.
+
+## `cmeq vd.T, vn.T, vm.T`: all ones in each lane that is equal; `lg` 0 `.16b`, 1 `.8h`, 2 `.4s`, 3 `.2d`.
+pub fn Asm.vcmeq(mut self, lg int, d int, n int, m int)
+    self.word(rrr(1847626752 + lg * 4194304, d, n, m))
+
+## `shrn vd.8b, vn.8h, #4`: the middle byte of each 16-bit lane, so four bits per byte of a compare's result in
+## the low 64 bits of `vd`.
+pub fn Asm.vshrn4(mut self, d int, n int)
+    self.word(252478464 + n * 32 + d)
+
+## The value of a value test: general register `rc` in every lane of `x`.
+pub fn Asm.vrun_splat(mut self, lg int, x int, rc int)
+    if lg == 0
+        self.ldup16b(x, rc)
+    elif lg == 1
+        self.ldup8h(x, rc)
+    elif lg == 2
+        self.ldup4s(x, rc)
+    else
+        self.ldup2d(x, rc)
+
+## The count into `d`. `pa` is the address of the first range's 32 bytes and `pb` the second's; a value test
+## has `pb` -1 and its splat in `x1`. `pa` and the general register `t` are overwritten (`d` may be `pb`, not
+## `pa` or `t`); `x0` and `x1` are vector scratch.
+pub fn Asm.vrun_count(mut self, kind int, d int, lg int, pa int, pb int, t int, x0 int, x1 int)
+    # The low 16 bytes to `t`, the high 16 to `pa`.
+    self.ldr_q(x0, pa, 0)
+    if pb >= 0
+        self.ldr_q(x1, pb, 0)
+    self.vcmeq(lg, x0, x0, x1)
+    self.vshrn4(x0, x0)
+    self.fmov_xd(t, x0)
+    self.ldr_q(x0, pa, 16)
+    if pb >= 0
+        self.ldr_q(x1, pb, 16)
+    self.vcmeq(lg, x0, x0, x1)
+    self.vshrn4(x0, x0)
+    self.fmov_xd(pa, x0)
+    if kind == 0 or kind == 2
+        # The lanes that pass are the equal ones: count up to the first that is not.
+        self.mvn(t, t)
+        self.mvn(pa, pa)
+    self.rbit_x(t, t)
+    self.clz_x(t, t)
+    self.rbit_x(pa, pa)
+    self.clz_x(pa, pa)
+    # Four bits a byte: all of the low half passed when its count is 64, and the high half's count goes on.
+    self.cmp_ri(t, 64)
+    self.alu_ri("add", pa, pa, 64)
+    self.csel(d, pa, t, EQ)
+    self.shift_ri("lsr", d, d, 2 + lg)

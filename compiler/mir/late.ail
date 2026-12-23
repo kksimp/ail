@@ -1,6 +1,7 @@
 ## The last passes, one function at a time (#2896). They run after every pass that looks across functions, and each
 ## only makes a function longer: frees of strings (scopefree.ail), allocations at their call sites
-## (lower_allocfast.ail), fused loop bounds (boundfuse.ail), stop points in loops (gcpoll.ail) and store barriers
+## (lower_allocfast.ail), fused loop bounds (boundfuse.ail), stop points in loops (gcpoll.ail), vector passes for
+## loops that stop early (vecexit.ail) and store barriers
 ## (lower_barrier.ail). Over a whole program they add more than half to the module, so a build runs them on a
 ## function just before its code is written, and the module is never held in its longest form: `optimize_early`
 ## leaves the work in `Module.late`, and the code generators take it (`take_late`) and call `finish` before each
@@ -100,6 +101,7 @@ pub fn Late.finish(mut self, mut m Module, k int)
         # Last, after every loop pass (mem.gc.2).
         if self.polls
             gc_poll_loops(mut m.funcs[k])
+        vec_exits(mut m.funcs[k], self.polls)
         if self.barriers
             wb_func(mut m.funcs[k], self.always)
         self.rec.mark(mut m.funcs[k], mut m.sites)

@@ -1484,6 +1484,48 @@ fn main()
     print(st)
 ```
 
+**native.vec.15** — A loop that only searches or compares may run in vector passes of 32 bytes of elements. The
+loop has one counter `p` that steps by 1, and its loads are unchecked (native.bce.1) or behind a range test on
+`p + a` that the loop keeps; each way out of it is a limit test `p + a < b`, such a range test, or an element test (`==` or `!=` between two integer list elements at `p` plus fixed offsets,
+or between such an element and a value fixed in the loop), and nothing else runs in it: no store, no call, no checked
+operation. In front of the loop go three copies of one turn, then the vector loop. While `p + W - 1` is below every
+limit (`W` elements are 32 bytes), one compare per element test gives how many of the elements `p` to `p + W - 1`
+pass before the first that fails; `p` advances by the smallest of those counts, and the vector loop goes on only
+when that was `W`. The loop as written then runs from that `p`: the element that ends the loop is tested by the
+scalar code, so the result, the exit taken and every later check and trap are the scalar loop's. A pass reads
+elements after the one that stops the loop. Each is an element the scalar loop is free to read: a load is in bounds
+whenever the loop's limits and range tests pass at its `p`, whatever the elements hold; a kept range test
+`0 <= p + a < n` counts as the limit `p + a < n` (the three scalar turns have made it, so `p + a` is not negative);
+and a pass starts only while `p + W - 1` is below every limit. So no read goes past the last element of a list, and
+none leaves its block. A lane passes a
+vector test only when the scalar test passes: an element narrower than 8 bytes is compared with a value only when
+the value has the element's type or is a constant an element can hold, and two elements only when they have one
+type. Lists of `float` are left alone (`==` on floats does not compare bits). A loop whose range test fails
+stops its vector passes before that `p` and traps in the loop as written; an index made with a checked add keeps
+the loop scalar.
+`AIL_OPT_OFF=vexit` keeps the loops scalar. *(ADR 1716)*
+
+```ail rules=native.vec.15
+fn match_len(xs List[u8], a int, b int, limit int) int
+    mut k := 0
+    while k < limit and xs[a + k] == xs[b + k]
+        k += 1
+    k
+
+fn find(xs List[u8], from int, c u8) int
+    mut i := from
+    while i < xs.len() and xs[i] != c
+        i += 1
+    i
+
+fn main()
+    xs := [(k % 50).to_u8() for k in 0..200]
+    print(match_len(xs, 0, 100, 100))
+    print(match_len(xs, 3, 53, 40))
+    print(find(xs, 60, (7).to_u8()))
+    print(find(xs, 180, (9).to_u8()))
+```
+
 **native.vec.10** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `k` of a
 `bytes` `w` as `u8`, and adds to a carried `int` sum the product of its low nibble (`& 15`) and byte `k` of a `bytes` `x`
 read as `i8`, plus the product of its high nibble (`>> 4`) and byte `h + k` of `x` read as `i8`, with `h` fixed in the
