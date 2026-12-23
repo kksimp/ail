@@ -410,7 +410,8 @@ growth int)` of `std.gc` sets the same two while the program runs; 0 leaves one 
 automatic, and a goal over 1,048,576 megabytes or a growth over 100,000 percent traps. A
 setting replaces the matching part of the adaptive heap goal (`mem.gc.5`): the others keep
 adapting. The least takes effect at once, and so does going back to automatic with 0
-(ADR 1563); the growth takes effect at the next collection. Neither
+(ADR 1563), then with the growth given in the same call; otherwise the growth takes effect at the next
+collection. Neither
 changes what a program prints or returns, and neither needs a capability. *(ADR 1414)*
 
 An opt-in amends mem.gc.5: with `AIL_GC_BOUND=1` in the environment (off by default) and a pool of more than one
