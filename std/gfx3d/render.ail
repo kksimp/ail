@@ -104,6 +104,10 @@ pub fn Renderer.remove_mesh(mut self, handle int) ! RenderError
 ## (std.gfx3d.73). With a limit a large mesh arrives over several frames and
 ## is drawn once it is there whole.
 pub fn Renderer.set_load_limit(mut self, ms float)
+    if gpu := self.gpu
+        mut device := gpu
+        device.set_load_limit((ms * 1000000.0).round().to_int())
+        self.gpu = device
     if found := self.vk
         mut other := found
         other.set_load_limit((ms * 1000000.0).round().to_int())
@@ -113,12 +117,16 @@ pub fn Renderer.set_load_limit(mut self, ms float)
 ## on its way under a load limit (std.gfx3d.73).
 pub fn Renderer.ready(self, handle int) bool
     requires handle >= 0 and handle < self.meshes.len()
+    if gpu := self.gpu
+        return gpu.ready(handle)
     if found := self.vk
         return found.ready(handle)
     true
 
 ## How many meshes are still on their way (std.gfx3d.73).
 pub fn Renderer.loading(self) int
+    if gpu := self.gpu
+        return gpu.loading(self.meshes.len())
     if found := self.vk
         return found.loading(self.meshes.len())
     0

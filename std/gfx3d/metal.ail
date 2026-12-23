@@ -579,9 +579,25 @@ struct Loaded
     skin int
     colors int
 
+## A mesh on its way to the GPU under a load limit (std.gfx3d.73): its buffers,
+## made at their full size, and how far they are written.
+struct Coming
+    form gfx3d.MeshShape
+    cur gfx3d.MeshFeed
+    positions int
+    normals int
+    uvs int
+    colors int
+    skin int
+    indices int
+
 ## The device, the pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
 pub struct Metal
+    ## Most nanoseconds of a frame spent on handing meshes over, 0 for no limit
+    ## (std.gfx3d.73), and the mesh that is on its way.
+    load_ns int = 0
+    coming Coming? = none
     device int
     queue int
     mesh_pso int
@@ -1158,8 +1174,119 @@ fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
         count: if ok then mesh.indices.len() else 0,
     )
 
+## Copies `n` bytes of `data` from `from` on to the address `at`.
+fn copy_part(at int, data bytes, from int, n int)
+    if n <= 0
+        return
+    unsafe
+        _ := memcpy(at, gpu_vec_addr(data) + from, n)
+
+## An empty buffer the CPU and the GPU share, of at least four bytes.
+fn room_buffer(device int, size int) int
+    # MTLResourceStorageModeShared is 0.
+    msg2(device, "newBufferWithLength:options:", size.max(4), 0)
+
+## Buffers of their full size for the next mesh not yet on the GPU.
+fn Metal.begin_mesh(self, mesh gfx3d.Mesh) Coming
+    form := gfx3d.mesh_shape(mesh)
+    s := form.starts
+    Coming(
+        form: form,
+        cur: gfx3d.MeshFeed(),
+        positions: room_buffer(self.device, s[0]),
+        normals: room_buffer(self.device, s[1] - s[0]),
+        uvs: room_buffer(self.device, s[2] - s[1]),
+        colors: room_buffer(self.device, s[3] - s[2]),
+        skin: if form.joints > 0 then room_buffer(self.device, s[4] - s[3]) else 0,
+        indices: room_buffer(self.device, mesh.indices.len() * 4),
+    )
+
+## Frees the buffers of a mesh that will not arrive.
+fn drop_coming(c Coming)
+    for buffer in [c.positions, c.normals, c.uvs, c.colors, c.skin, c.indices]
+        if buffer != 0
+            msg0(buffer, "release")
+
+## Most bytes written between two looks at the clock under a load limit.
+SLICE_BYTES := 64 * 1024
+
+## Hands meshes over for at most `load_ns` of this frame (std.gfx3d.73). The
+## buffers are shared with the GPU, so a mesh is written straight into them, in
+## pieces, and is drawn once it is there whole. One piece is written in every
+## frame, so that loading ends whatever the limit.
+fn Metal.load_some(mut self, meshes List[gfx3d.Mesh])
+    start := time.mono_ns()
+    mut over := false
+    while not over and self.loaded.len() < meshes.len()
+        handle := self.loaded.len()
+        if self.coming == none
+            self.coming = self.begin_mesh(meshes[handle])
+        if found := self.coming
+            mut c := found
+            mut out := List[u8]()
+            mut whole := false
+            # Where each stream ends in the mesh's bytes, in the order written.
+            s := c.form.starts
+            ends := [s[0], s[1], s[2], s[3], s[4], s[4] + meshes[handle].indices.len() * 4]
+            buffers := [c.positions, c.normals, c.uvs, c.colors, c.skin, c.indices]
+            while not whole and not over
+                from := c.cur.wrote
+                whole = gfx3d.feed(meshes[handle], c.form, mut c.cur, mut out, SLICE_BYTES)
+                held := bytes.from_list(out)
+                mut begins := 0
+                for k in 0..6
+                    # The part of this piece that lies in stream `k`.
+                    low := from.max(begins)
+                    high := (from + held.len()).min(ends[k])
+                    if high > low and buffers[k] != 0
+                        copy_part(
+                            msg0(buffers[k], "contents") + low - begins,
+                            held,
+                            low - from,
+                            high - low,
+                        )
+                    begins = ends[k]
+                out.clear()
+                # A limit taken away while a mesh is on its way: all of it now.
+                over = self.load_ns > 0 and time.mono_ns() - start >= self.load_ns
+            if whole
+                self.loaded.push(Loaded(
+                    joints: c.form.joints,
+                    skin: c.skin,
+                    colors: c.colors,
+                    low: gfx3d.v3(c.cur.low[0], c.cur.low[1], c.cur.low[2]),
+                    high: gfx3d.v3(c.cur.high[0], c.cur.high[1], c.cur.high[2]),
+                    positions: c.positions,
+                    normals: c.normals,
+                    uvs: c.uvs,
+                    indices: c.indices,
+                    count: if c.cur.drawable(meshes[handle]) then meshes[handle].indices.len() else 0,
+                ))
+                self.coming = none
+            else
+                self.coming = c
+
+## Most nanoseconds of a frame that go to handing meshes over; 0 hands every
+## new mesh over in the frame that first follows it (std.gfx3d.73).
+pub fn Metal.set_load_limit(mut self, ns int)
+    self.load_ns = ns.max(0)
+
+## Whether the next frame draws the mesh of `handle`: every mesh without a
+## limit, as the frame hands them all over first.
+pub fn Metal.ready(self, handle int) bool
+    (self.load_ns == 0 and self.coming == none) or handle < self.loaded.len()
+
+## How many of `count` meshes the next frame does not draw yet.
+pub fn Metal.loading(self, count int) int
+    if self.load_ns == 0 and self.coming == none
+        return 0
+    (count - self.loaded.len()).max(0)
+
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Metal.load(mut self, meshes List[gfx3d.Mesh])
+    if self.load_ns > 0 or self.coming != none
+        self.load_some(meshes)
+        return
     while self.loaded.len() < meshes.len()
         self.loaded.push(buffers_of(self.device, meshes[self.loaded.len()]))
 
@@ -1167,6 +1294,10 @@ fn Metal.load(mut self, meshes List[gfx3d.Mesh])
 ## not yet uploaded is left for the next frame.
 pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
     if handle < 0 or handle >= self.loaded.len()
+        # One on its way starts again, from the mesh it is now.
+        if found := self.coming
+            drop_coming(found)
+            self.coming = none
         return
     old := self.loaded[handle]
     for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]

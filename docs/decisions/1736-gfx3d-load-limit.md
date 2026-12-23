@@ -44,4 +44,5 @@ is 6.4 ms (50 ms in one frame without the limit); 2.1 million over 110 frames.
 
 ## Consequences
 
-Pictures follow the same way (std.gfx3d.74). Metal takes no limit yet: `ready` is true there.
+Pictures follow the same way (std.gfx3d.74). On Metal a mesh's buffers are shared with the GPU, so the pieces are
+written straight into them and no copy follows. The writer (`gfx3d.mesh_shape`, `gfx3d.feed`) is shared by the two.

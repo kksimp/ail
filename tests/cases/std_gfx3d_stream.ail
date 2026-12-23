@@ -1,7 +1,7 @@
 ## std.gfx3d.73: with a load limit new meshes reach the GPU over several
 ## frames, each drawn once it is there whole, and the picture at the end is the
-## one of a world handed over at once. Without a GPU that takes a limit every
-## mesh is ready at once, and the lines are the same.
+## one of a world handed over at once. The CPU's renderer takes no limit: every
+## mesh is ready at once there, and the lines are the same.
 use std.gfx3d
 use std.gfx3d.render
 
@@ -30,14 +30,42 @@ fn land(n int, k int) gfx3d.Mesh
 fn view(handles List[int]) gfx3d.Scene
     mut items := List[gfx3d.Instance]()
     for k, mesh in handles.enumerate()
-        items.push(gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x60a040 + k * 0x200010))
+        items.push(gfx3d.Instance(
+            mesh: mesh,
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: 0x60a040 + k * 0x200010,
+        ))
     gfx3d.scene(
         gfx3d.camera(gfx3d.v3(0.0, 5.0, 6.0), gfx3d.v3(0.0, 0.5, 0.0), 50.0, 1.5),
         items,
         0x203040,
     )
 
+## The bytes of `mesh`'s buffer, written `room` bytes at a time.
+fn written(mesh gfx3d.Mesh, room int) List[u8]
+    form := gfx3d.mesh_shape(mesh)
+    mut cur := gfx3d.MeshFeed()
+    mut out := List[u8]()
+    mut whole := false
+    while not whole
+        whole = gfx3d.feed(mesh, form, mut cur, mut out, room)
+    out
+
 fn main() ! render.RenderError
+    # A mesh is written in pieces of any size to the same bytes.
+    mut odd := gfx3d.box(1.0, 2.0, 3.0)
+    odd.colors = [0.25 for _ in odd.positions]
+    odd.joints = [i % 3 for i in 0..odd.vertex_count() * 4]
+    odd.weights = [0.25 for _ in 0..odd.vertex_count() * 4]
+    full := written(odd, 1 << 20)
+    print("a mesh fills its buffer: {full.len() == gfx3d.mesh_shape(odd).bytes and full.len() % 16 == 0}")
+    print("in pieces of any size the bytes are the same: {[1, 7, 100, 4096].all(|room| written(odd, room) == full)}")
+    mut wild := odd
+    wild.indices[3] = 999
+    mut cur := gfx3d.MeshFeed()
+    mut sink := List[u8]()
+    _ := gfx3d.feed(wild, gfx3d.mesh_shape(wild), mut cur, mut sink, 1 << 20)
+    print("an index outside the vertices is found on the way: {not cur.drawable(wild)}")
     mut once := render.open()
     mut all := List[int]()
     for k in 0..4
@@ -47,7 +75,7 @@ fn main() ! render.RenderError
     # The smallest limit: one piece a frame.
     mut slow := render.open()
     slow.set_load_limit(0.001)
-    limited := slow.backend() == "vulkan"
+    limited := slow.backend() != "software"
     mut some := List[int]()
     for k in 0..4
         some.push(slow.add_mesh(land(64, k)))
@@ -62,7 +90,10 @@ fn main() ! render.RenderError
         last = slow.render(view(some), 96, 64)?
         frames += 1
         now := some.count(|h| slow.ready(h))
-        in_order = in_order and now >= shown and [slow.ready(h) for h in some] == [k < now for k in 0..4]
+        in_order = in_order and now >= shown and [
+            slow.ready(h)
+            for h in some
+        ] == [k < now for k in 0..4]
         shown = now
     print("it takes more than four frames: {not limited or frames > 4}")
     print("they arrive in the order they were added: {in_order}")
