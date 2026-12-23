@@ -1,0 +1,18 @@
+## std.fs.43: `drop` on bytes that are not a mapped view does nothing (#3014), and
+## on a view the pages are read from the file again.
+fn main() !
+    mut l := List[u8]()
+    for i in 0..100000
+        l.push(7)
+    b := bytes.from_list(l)
+    fs.drop(b, 0, b.len())
+    print("{b.len()} {b[50000]}")
+    path := "{env.get("TMPDIR") else env.get("TEMP") else "/tmp"}/ail-fs-drop-case"
+    fs.write_bytes(path, b)?
+    v := fs.map(path)?
+    fs.drop(v, 0, v.len())
+    print("{v.len()} {v[50000]}")
+    fs.unmap(v)
+    fs.drop(v, 0, 100000)
+    fs.remove(path)?
+    print("ok")

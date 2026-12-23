@@ -375,14 +375,16 @@ index `at` before the program touches them, for a `view` that `map` (`std.fs.36`
 `MADV_WILLNEED` on Linux and macOS (the range widened to whole pages). A range outside the view is clipped,
 and an `n` that is not positive or a range with nothing in it does nothing. It has no result and never changes what the view
 holds, so a program's output does not depend on it; the system may ignore it, and on Windows it does nothing. On
-bytes that are not a view it is harmless. It is experimental in 0.3 (`std.fs.42` may change in a minor release). *(ADR 1331)*
+bytes that are not a view it is harmless. It returns at once, and Linux reads only about the disk's read-ahead size
+(often a few MiB) for one call: a program that wants a large file in memory asks in pieces from a task, or waits
+with `fs.prefault` (`std.fs.58`). It is experimental in 0.3 (`std.fs.42` may change in a minor release). *(ADR 1331)*
 
 ```ail norun rules=std.fs.42
 use std.fs
 
 fn main() !
     w := fs.map("model.bin")?
-    fs.will_need(w, 0, w.len())               # start reading the whole file
+    fs.will_need(w, 0, 1048576)               # start reading the first MiB
     fs.will_need(w, 4096, 1048576)            # or one tensor's pages
     print(w[0])
 ```
@@ -392,7 +394,7 @@ fn main() !
 mapping is private and read-only, so a page touched again is read from the file again with the same contents. `lock(view bytes, at int, n int) ! IoError` pins the pages of the range in
 memory (`mlock`) so that the system does not page them out, and `unlock(view, at, n) ! IoError` releases the pin
 (`munlock`). The range is clipped to the view and widened to whole pages as in `std.fs.42`, and an empty range
-does nothing. A `lock` the system refuses (the limit on locked memory, no permission) fails with the kind of its
+does nothing, and on bytes that are not a view `drop` does nothing. A `lock` the system refuses (the limit on locked memory, no permission) fails with the kind of its
 error; on Windows `lock` and `unlock` fail with kind `other`. None changes what a view
 holds. They need `fs` like the other `fs` functions and are experimental in 0.3. *(ADR 1331)*
 

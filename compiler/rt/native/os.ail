@@ -2124,6 +2124,18 @@ fn fs_map_with(path str, at str, shared int, want int) str
     os_succeed()
     str_at(s)
 
+## The head block of `b` when `b` is a whole view `fs.map` or `fs.map_shared` made (its tag and size), else 0:
+## heap bytes, a literal, an unmapped view, and Windows, whose views have no head block.
+fn fs_view_base(b str) int
+    data := str_addr(b) + 16
+    if target() == 3 or data % 4096 != 0
+        return 0
+    base := data - 16384
+    size := load64(base + 8)
+    if load64(base) != 4704375180457170481 or size <= 0 or size != load64(str_addr(b))
+        return 0
+    base
+
 ## `fs.unmap(b)` (std.fs.44, ADR 1331): releases what a `fs.map` view holds. The file's pages and the file itself
 ## go (the range is mapped again, anonymous and with no access), and the view is marked unmapped, so a second call
 ## does nothing. A copy of the `bytes` that is read afterwards faults and stops the program; nothing is read or
@@ -2131,13 +2143,11 @@ fn fs_map_with(path str, at str, shared int, want int) str
 ## reuse. A `bytes` that is not a view of this kind is left alone (the tag in the head block says which is one),
 ## and Windows does nothing.
 fn fs_unmap(b str)
+    base := fs_view_base(b)
+    if base == 0
+        return
     data := str_addr(b) + 16
-    if target() == 3 or data % 4096 != 0
-        return
-    base := data - 16384
     size := load64(base + 8)
-    if load64(base) != 4704375180457170481 or size <= 0 or size != load64(str_addr(b))
-        return
     store64(base, 0)
     span := (size + 16383) / 16384 * 16384
     # PROT_NONE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS over the file's pages.
@@ -2191,7 +2201,8 @@ fn fs_will_need_ranges(b str, ranges List[int])
 
 ## `fs.drop(b, at, n)` (std.fs.43, ADR 1331): lets the system take the pages of the range out of memory
 ## (`madvise` with `MADV_DONTNEED`, 4 on Linux and macOS). The mapping is private and read-only, so a page
-## touched again is read from the file again with the same contents; a refusal is ignored. On Windows,
+## touched again is read from the file again with the same contents; a refusal is ignored. Bytes that are not a
+## view are left alone: over heap pages `MADV_DONTNEED` gives zero pages (kksimp/ail#3014). On Windows,
 ## `VirtualUnlock` over the pages (kksimp/ail#2484): on pages that are not locked it fails with
 ## `ERROR_NOT_LOCKED` but takes them out of the working set, which is the effect wanted; the view stays mapped.
 fn fs_drop(b str, at int, n int)
@@ -2199,6 +2210,8 @@ fn fs_drop(b str, at int, n int)
         w := fs_pages(b, at, n, 0)
         if w != 0
             import_call("VirtualUnlock", w, fs_pages(b, at, n, 1), 0, 0)
+        return
+    if fs_view_base(b) == 0
         return
     first := fs_page_span(b, at, n, 0)
     if first != 0
