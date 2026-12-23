@@ -139,6 +139,11 @@ fn glob_push(out int, s str)
 fn glob_in(prefix str, parts List[str], i int, out int)
     if i >= parts.len()
         return
+    # eff.allow.3: a wildcard can go through a link that leaves the scope; the directory is checked.
+    for j in 0..i
+        if glob_has_wild(parts[j])
+            pol_fs(prefix, false, "fs.glob")
+            break
     part := parts[i]
     last := i + 1 == parts.len()
     if not glob_has_wild(part)
@@ -178,16 +183,14 @@ fn glob_in(prefix str, parts List[str], i int, out int)
 ## `fs.glob(pattern)` (std.fs.9).
 fn fs_glob(pattern str) List[int]
     pol_glob(pattern)
-    p := str_addr(pattern) + 16
-    n := load64(str_addr(pattern))
-    mut parts := List[str]()
-    mut start := 0
-    for i in 0..n + 1
-        if i == n or load8(p + i) == 47
-            if i > start
-                parts.push(os_str_from(p + start, i - start))
-            start = i + 1
-    root := if n > 0 and load8(p) == 47 then "/" else ""
+    # On Windows `\` separates too, and a drive root or a share is a root (std.path.6).
+    text := path_norm(pattern)
+    p := str_addr(text) + 16
+    n := load64(str_addr(text))
+    rl := path_root_len(text)
+    rooted := path_rooted(rl)
+    parts := path_comps(text, if rooted then rl else 0)
+    root := if rooted then str_sub(str_addr(text), 0, rl) else ""
     mut out := List[int]()
     glob_in(root, parts, 0, list_addr(out))
     q := list_addr(out)

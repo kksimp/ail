@@ -413,17 +413,19 @@ fn pol_fs_link(path str, what str)
     pol_fs(path, false, what)
 
 ## eff.allow.3: a glob `pattern` is read from its first component with a wildcard down; a `..`
-## after a wildcard could leave the scope, so it is refused.
+## after a wildcard could leave the scope, so it is refused. On Windows `\` separates too, and a
+## component after a wildcard with a `:` (a drive or a stream) or of dots and spaces is refused.
 fn pol_glob(pattern str)
     spec := pol_spec()
     if pol_len(spec) == 0
         return
     mut base := List[str]()
     mut wild := false
-    for c in pattern.split("/")
+    text := path_norm(pattern)
+    for c in text.split("/")
         if c.contains("*") or c.contains("?") or c.contains("[") or c.contains("\{")
             wild = true
-        if wild and c == ".."
+        if wild and (c == ".." or pol_glob_leaves(c))
             os_usage_trap(
                 "eff.allow.3",
                 "fs.read by fs.glob of `{pattern}` is not allowed: `..` after a wildcard can leave the allowed scope; this run allows: {spec}",
@@ -433,9 +435,18 @@ fn pol_glob(pattern str)
     mut root := base.join("/")
     if pol_len(root) == 0
         root = "."
-        if pattern.starts_with("/")
+        if text.starts_with("/")
             root = "/"
+    elif target() == 3 and pol_len(root) == 2 and root.ends_with(":")
+        root = str_cat(root, "/")
     pol_fs(root, false, "fs.glob")
+
+## Whether the glob component `c` can name a place outside its directory on Windows, where the
+## system drops trailing dots and spaces and reads a `:` as a drive or a stream.
+fn pol_glob_leaves(c str) bool
+    if target() != 3
+        return false
+    c.contains(":") or (c != "." and c.starts_with(".") and c.replace(".", "").trim() == "")
 
 ## eff.allow.4: connecting to `host:port`.
 fn pol_net(host str, port int, what str)
