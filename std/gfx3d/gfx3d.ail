@@ -845,6 +845,9 @@ pub struct Batch
 pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     mut out := List[Batch]()
     mut opaque := Map[(int, int, int, int, int), int]()
+    # Most items have no emissive map, layers or shader: one number tells
+    # those apart, and finds their batch faster than five do.
+    mut plain := Map[int, int]()
     mut last := (-1, -1, -1, -1, -1)
     mut last_alpha := 0.0
     for n in order
@@ -858,6 +861,17 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             + (if item.cutoff > 0.0 then 1 else 0)
             + (if bends then 2 else 0)
             + (if item.shine > 0.0 then 4 else 0)
+        if item.alpha >= 1.0
+            and item.emissive == none
+            and item.layers == none
+            and item.weights == none
+            and item.shader == none
+            if at := plain.get(key)
+                out[at].items.push(n)
+            else
+                plain[key] = out.len()
+                out.push(Batch(item: n, items: [n], bends: bends))
+            continue
         both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1)
         if item.alpha >= 1.0
             if at := opaque.get(both)
