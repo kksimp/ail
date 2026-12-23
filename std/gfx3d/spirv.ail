@@ -377,6 +377,11 @@ pub fn fragment_words() List[int]
 pub fn shadow_fragment_words() List[int]
     mesh_fragment(true, false)
 
+## The shadowed fragment shader for an item whose only map is emissive: it
+## pays one texture read and none of the lamps' work (std.gfx3d.33).
+pub fn glow_fragment_words() List[int]
+    mesh_fragment(true, false, glows: true)
+
 ## The fragment shader of a frame with lamps: the shadowed one, shadows applied
 ## only when the frame's block says so, plus each point light of the block at
 ## set 1, binding 3 and the highlights of a shiny surface.
@@ -482,12 +487,12 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
         m.op(71, [bumps, 33, 0])
         m.op(71, [rough, 34, 3])
         m.op(71, [rough, 33, 0])
+        # BuiltIn FrontFacing is 17.
+        m.op(71, [in_front, 11, 17])
     if glows
         # The emissive map: binding 0 of set 4.
         m.op(71, [given_off, 34, 4])
         m.op(71, [given_off, 33, 0])
-        # BuiltIn FrontFacing is 17.
-        m.op(71, [in_front, 11, 17])
     decorate_block(mut m, b)
     declare_types(mut m, b)
     m.op(32, [in_v3, 1, b.v3])
@@ -643,10 +648,13 @@ fn mesh_fragment(shadows bool, lit bool, glows bool = false, layered bool = fals
         # The emissive map's colors, added when the item names one.
         uv2 := emit(mut m, 61, v2, [in_uv])
         own_light := emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [given_off]), uv2])
-        named := has_map(mut m, b, d, lamps, mat, 4)
-        k := emit(mut m, 169, b.float_t, [named, b.one, b.zero])
-        rgb_given := emit(mut m, 79, b.v3, [own_light, own_light, 0, 1, 2])
-        shaded = emit(mut m, 129, b.v3, [shaded, emit(mut m, 142, b.v3, [rgb_given, k])])
+        mut rgb_given := emit(mut m, 79, b.v3, [own_light, own_light, 0, 1, 2])
+        # Without the lamps every item drawn by this shader has the map.
+        if lit
+            named := has_map(mut m, b, d, lamps, mat, 4)
+            k := emit(mut m, 169, b.float_t, [named, b.one, b.zero])
+            rgb_given = emit(mut m, 142, b.v3, [rgb_given, k])
+        shaded = emit(mut m, 129, b.v3, [shaded, rgb_given])
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])

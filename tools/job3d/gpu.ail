@@ -594,6 +594,38 @@ fn splatted(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
                     off += 1
         print("ground layers (shadows {shadows}): {off} of 65536 pixels differ {off < 3000}")
 
+## What emissive maps cost: a shadowed town of 400 blocks at 1280 by 800, the
+## GPU's time with none and with one on every block and the ground.
+fn glow_cost(mut gpu render.Renderer) ! render.RenderError
+    pane := image.solid(4, 4, 0x201000ff) else err
+        return render.RenderError(why: err.why)
+    window := gpu.add_texture(pane)
+    ground := gpu.add_mesh(gfx3d.box(120.0, 0.2, 120.0))
+    block := gpu.add_mesh(gfx3d.box(2.0, 3.0, 2.0))
+    light := gfx3d.Light(
+        dir: gfx3d.v3(-0.3, -0.8, -0.4).unit(),
+        ambient: 0.35,
+        diffuse: 0.65,
+        shadows: true,
+    )
+    cam := gfx3d.camera(gfx3d.v3(0.0, 25.0, 45.0), gfx3d.v3(0.0, 0.0, 0.0), 55.0, 1.6)
+    for glowing in [false, true]
+        mut items := [gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x608040)]
+        for n in 0..400
+            at := gfx3d.v3((n % 20).to_float() * 5.0 - 47.5, 1.5, (n / 20).to_float() * 5.0 - 47.5)
+            items.push(gfx3d.Instance(mesh: block, at: at, color: 0x908070))
+        if glowing
+            for i in 0..items.len()
+                items[i].emissive = window
+        scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0x102030)
+        _ := gpu.render(scene, 1280, 800)?
+        mut sum := 0.0
+        for _ in 0..10
+            _ := gpu.render(scene, 1280, 800)?
+            if times := gpu.timings()
+                sum += times.gpu_ms else 0.0
+        print("emissive {glowing}: gpu {sum / 10.0:.1} ms a frame")
+
 ## What the last frame cost, pass by pass (std.gfx3d.29).
 fn timed(r render.Renderer, what str)
     times := r.timings() else return
@@ -696,6 +728,7 @@ fn main() ! render.RenderError
     hued(mut gpu, mut cpu)?
     windows_lit(mut gpu, mut cpu)?
     splatted(mut gpu, mut cpu)?
+    glow_cost(mut gpu)?
     first := gpu.add_mesh(gfx3d.extrude(region(0), 0.2))
     mut map := List[gfx3d.Instance]()
     for n in 0..73
