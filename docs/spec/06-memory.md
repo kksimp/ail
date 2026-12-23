@@ -184,7 +184,7 @@ Windows: available physical memory), and never below one times the live bytes; a
 program's own settings (`mem.gc.9`) are left as they are. After a
 collection, free pages the next goal does not need go back to the system
 (Linux and macOS). Blocks the collector never scans (strings, bytes and lists
-of bytes, bools, `int`s or `float`s) count an eighth of their size toward the live bytes the goal
+of bytes, bools, `char`s, `int`s, `float`s or sized numbers) count an eighth of their size toward the live bytes the goal
 is taken from. A list whose element block is larger than a size class grows
 where it stands when the pages after it are free, and otherwise moves, so a
 growing list leaves no dead copy behind. When the process has
