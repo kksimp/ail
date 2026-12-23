@@ -208,6 +208,21 @@ SHADERS := """
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
+        if (cut < 0.0) \{
+            // The sky (std.gfx3d.56): the surroundings at their sharpest along
+            // the line of sight, graded as light is and clear of fog.
+            float3 sky = around.sample(smooth, in.world - f.eye.xyz, level(0.0)).rgb;
+            if (f.haze.w > 0.5) \{
+                float3 v = pow(sky, float3(2.2)) * f.haze.z;
+                if (f.haze.w > 2.5)
+                    v = (v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14);
+                else if (f.haze.w > 1.5)
+                    v = v / (v + 1.0);
+                sky = pow(saturate(v), float3(1.0 / 2.2));
+            }
+            if (f.flags.y > 0.5) sky = sky.bgr;
+            return float4(sky, f.flags.w > 1.5 ? 1.0 : f.flags.w);
+        }
         int maps = int(in.mat.z + 0.5);
         // Ground layers (std.gfx3d.34): `picture` is the first, `bumps` the
         // weights, and mat.w how often the layers repeat.

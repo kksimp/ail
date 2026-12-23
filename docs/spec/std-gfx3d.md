@@ -469,6 +469,20 @@ viewer on both sides, so a leaf seen against the sun glows and one seen with
 the sun is lit as before. The value is held in 256 steps
 (`item.let_through()`). *(ADR 1722)*
 
+**std.gfx3d.56** — `Scene.sky`, false by default, draws the scene's
+`environment` (std.gfx3d.50) behind everything in place of `background`: each
+pixel that no item covers shows the surroundings' sharpest copy along its own
+line of sight, so the sky that is seen is the one shiny surfaces mirror. Under a
+grade (std.gfx3d.39) its colors are taken as light and graded as a surface's
+are; without one they show as they are. Fog (std.gfx3d.38) does not change it.
+Without surroundings, or with a camera that sees along parallel lines, the
+background color stays. `camera.sky_rays()` gives the lines of sight: through
+`x`, `y` of the view, each from -1 (left, bottom) to 1, the first vector plus
+`x` times the second plus `y` times the third. A GPU draws the sky as one item
+more, a square at depth `SKY_DEPTH`, which `Timings.draws` counts and which
+takes one mesh handle of the renderer the first time, on every backend.
+*(ADR 1723)*
+
 ## Examples
 
 ```ail rules=std.gfx3d.1,std.gfx3d.2,std.gfx3d.3,std.gfx3d.4,std.gfx3d.6,std.gfx3d.7
@@ -1012,4 +1026,22 @@ fn main()
         through: 0.6,
     )
     print("{leaf.let_through():.3}")
+```
+
+```ail rules=std.gfx3d.56
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() !
+    mut r := render.software()
+    mut faces := List[image.Image]()
+    for color in [0xff0000ff, 0x800000ff, 0x0000ffff, 0x604020ff, 0x00ff00ff, 0xffffffff]
+        faces.push(image.solid(16, 16, color)?)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 6.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x000000)
+    scene.environment = r.add_environment(faces)
+    scene.sky = true
+    # The camera looks along -z, at the sixth picture: white.
+    print(r.render(scene, 32, 32)?.pixel(16, 16).to_hex())
 ```

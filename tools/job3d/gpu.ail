@@ -338,6 +338,44 @@ fn surrounded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
                         changed += 1
             how := if graded then ", graded" else ""
             print("  surroundings, gloss {gloss}{how}: {off} of 65536 pixels differ, {changed} changed {off < 2500 and changed > 2000}")
+    # The sky drawn behind everything (std.gfx3d.56), from two cameras.
+    for kind in ["plain", "graded", "fog, creases and bloom"]
+        for eye in [gfx3d.v3(0.0, 2.5, 8.0), gfx3d.v3(-6.0, 0.8, -3.0)]
+            mut skied := gfx3d.Scene(
+                camera: gfx3d.camera(eye, gfx3d.v3(0.0, 1.5, 0.0), 70.0, 1.0),
+                items: [
+                    gfx3d.Instance(mesh: floor, at: origin, color: 0x202020, shine: 0.9),
+                    gfx3d.Instance(
+                        mesh: block,
+                        at: gfx3d.v3(1.6, 1.1, 0.0),
+                        color: 0xa0a0a0,
+                        turn: 1.1,
+                    ),
+                ],
+                light: gfx3d.default_light(),
+                background: 0x102030,
+            )
+            skied.light.mirror = 1.0
+            skied.environment = around
+            if kind != "plain"
+                skied.grade = gfx3d.Grade(exposure: 1.4)
+            if kind == "fog, creases and bloom"
+                skied.fog = gfx3d.Fog(color: 0x808890, density: 0.05)
+                skied.occlusion = gfx3d.Occlusion()
+                skied.bloom = gfx3d.Bloom()
+            without := cpu.render(skied, 256, 256)?
+            skied.sky = true
+            a := gpu.render(skied, 256, 256)?
+            b := cpu.render(skied, 256, 256)?
+            mut off := 0
+            mut changed := 0
+            for y in 0..256
+                for x in 0..256
+                    if not alike(a.pixel(x, y), b.pixel(x, y))
+                        off += 1
+                    if b.pixel(x, y) != without.pixel(x, y)
+                        changed += 1
+            print("  sky, {kind}: {off} of 65536 pixels differ, {changed} changed {off < 2500 and changed > 10000}")
     # Back to none: the white cube is bound again.
     scene := gfx3d.Scene(
         camera: cam,

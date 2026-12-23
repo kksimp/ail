@@ -264,13 +264,17 @@ fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
             shown.items[i] = item
     shown
 
-## `live(scene)` for a GPU, with the item that draws its sky (std.gfx3d.56).
+## `live(scene)` with, on a GPU, the item that draws its sky (std.gfx3d.56).
+## The CPU paints the sky itself, and still takes the mesh's handle, so that
+## handles are the same on every backend.
 fn Renderer.shown(mut self, scene gfx3d.Scene) gfx3d.Scene
     mut shown := self.live(scene)
     if not shown.sky or shown.environment == none
         return shown
     if self.sky_square == none
         self.sky_square = self.add_mesh(gfx3d.sky_square())
+    if self.backend() == "software"
+        return shown
     if item := shown.sky_item(self.sky_square else 0)
         shown.items.push(item)
     shown
@@ -318,7 +322,7 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return RenderError(why: "a picture needs a positive size")
-    scene_shown := if self.backend() == "software" then self.live(scene) else self.shown(scene)
+    scene_shown := self.shown(scene)
     if gpu := self.gpu
         mut device := gpu
         device.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
@@ -416,7 +420,8 @@ pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! 
             out = [block.offset(i).read() for i in 0..w * h * 4]
             mem.free(block)
     else
-        out = self.rasterize(self.live(scene), w, h)
+        shown := self.shown(scene)
+        out = self.rasterize(shown, w, h)
     image.image(w, h, bytes.from_list(out)) else err
         return RenderError(why: err.why)
 
