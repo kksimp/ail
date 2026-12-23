@@ -1045,3 +1045,17 @@ fn main()
     )
     print("{leaf.let_through():.3}")
 ```
+
+**std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
+of a frame that go to handing new meshes to the GPU. With the limit 0, as at
+the start, a frame first hands over every mesh added since the last one. With a
+limit a frame prepares and copies meshes, in the order they were added and in
+pieces, until the limit is used, and the next frame continues; every frame
+does at least one piece. A mesh is drawn, picked and casts shadows from the
+first frame after it is there whole; until then an item naming it is not
+drawn. `renderer.ready(handle)` says whether the next frame draws a mesh and
+`renderer.loading()` how many are still on their way. A mesh replaced by
+`update_mesh` while on its way arrives as the new one. The limit is a goal
+measured on the clock, not a promise: one piece may take longer. A renderer
+that takes no limit (the CPU's, and Metal's for now) hands every mesh over at
+once: `ready` is true and `loading` 0. *(ADR 1736)*

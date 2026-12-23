@@ -1,0 +1,92 @@
+## std.gfx3d.73: with a load limit new meshes reach the GPU over several
+## frames, each drawn once it is there whole, and the picture at the end is the
+## one of a world handed over at once. Without a GPU that takes a limit every
+## mesh is ready at once, and the lines are the same.
+use std.gfx3d
+use std.gfx3d.render
+
+## A square of hills, `n` by `n` squares, lifted by `k`.
+fn land(n int, k int) gfx3d.Mesh
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut indices := List[int]()
+    for j in 0..n + 1
+        for i in 0..n + 1
+            x := i.to_float() / n.to_float() * 4.0 - 2.0
+            z := j.to_float() / n.to_float() * 4.0 - 2.0
+            positions.push(x)
+            positions.push(0.3 * (x * 3.0 + k.to_float()).sin() * (z * 2.0).cos() + k.to_float() * 0.4)
+            positions.push(z)
+            normals.push(0.0)
+            normals.push(1.0)
+            normals.push(0.0)
+    for j in 0..n
+        for i in 0..n
+            a := j * (n + 1) + i
+            for v in [a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2]
+                indices.push(v)
+    gfx3d.Mesh(positions: positions, normals: normals, indices: indices)
+
+fn view(handles List[int]) gfx3d.Scene
+    mut items := List[gfx3d.Instance]()
+    for k, mesh in handles.enumerate()
+        items.push(gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x60a040 + k * 0x200010))
+    gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 5.0, 6.0), gfx3d.v3(0.0, 0.5, 0.0), 50.0, 1.5),
+        items,
+        0x203040,
+    )
+
+fn main() ! render.RenderError
+    mut once := render.open()
+    mut all := List[int]()
+    for k in 0..4
+        all.push(once.add_mesh(land(64, k)))
+    whole := once.render(view(all), 96, 64)?
+    print("without a limit nothing is on its way: {once.loading() == 0 and once.ready(all[3])}")
+    # The smallest limit: one piece a frame.
+    mut slow := render.open()
+    slow.set_load_limit(0.001)
+    limited := slow.backend() == "vulkan"
+    mut some := List[int]()
+    for k in 0..4
+        some.push(slow.add_mesh(land(64, k)))
+    first := slow.render(view(some), 96, 64)?
+    print("the first frame has not all of them: {not limited or (slow.loading() > 0 and not slow.ready(some[3]))}")
+    print("and shows fewer: {not limited or first.pixels != whole.pixels}")
+    mut frames := 1
+    mut last := first
+    mut shown := 0
+    mut in_order := true
+    while slow.loading() > 0 and frames < 10000
+        last = slow.render(view(some), 96, 64)?
+        frames += 1
+        now := some.count(|h| slow.ready(h))
+        in_order = in_order and now >= shown and [slow.ready(h) for h in some] == [k < now for k in 0..4]
+        shown = now
+    print("it takes more than four frames: {not limited or frames > 4}")
+    print("they arrive in the order they were added: {in_order}")
+    print("all are ready at the end: {slow.loading() == 0 and some.all(|h| slow.ready(h))}")
+    print("the picture is the one of a world handed over at once: {last.pixels == whole.pixels}")
+    # A mesh replaced while it is on its way arrives as the new one.
+    late := slow.add_mesh(land(64, 9))
+    _ := slow.render(view(some), 96, 64)?
+    slow.update_mesh(late, land(64, 2))?
+    mut using := some
+    using.push(late)
+    mut after := last
+    frames = 0
+    while (frames == 0 or slow.loading() > 0) and frames < 10000
+        after = slow.render(view(using), 96, 64)?
+        frames += 1
+    mut same := all
+    same.push(once.add_mesh(land(64, 2)))
+    expect := once.render(view(same), 96, 64)?
+    print("a mesh replaced on its way arrives as the new one: {after.pixels == expect.pixels}")
+    # The limit taken away: what is left arrives in the next frame.
+    slow.set_load_limit(0.001)
+    more := slow.add_mesh(land(64, 5))
+    _ := slow.render(view(using), 96, 64)?
+    slow.set_load_limit(0.0)
+    _ := slow.render(view(using), 96, 64)?
+    print("without the limit the rest arrives at once: {slow.loading() == 0 and slow.ready(more)}")

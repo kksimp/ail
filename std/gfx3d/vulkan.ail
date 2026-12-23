@@ -443,6 +443,15 @@ pub struct Vulkan
     ## The buffer pictures go to the GPU through, and its size.
     staging Block?
     staging_bytes int
+    ## Most nanoseconds of a frame spent on handing meshes over, 0 for no limit
+    ## (std.gfx3d.73), and the meshes that are on their way.
+    load_ns int = 0
+    batch Batch? = none
+    ## What the last copy of a batch took for each 1024 bytes, in nanoseconds:
+    ## how much of a frame's limit to leave for the next one.
+    copy_cost int = 0
+    ## How far past the limit loading went lately, taken off the next frame's.
+    load_over int = 0
     instance int
     family int
     ## Whether the instance and device can present to a window.
@@ -2013,6 +2022,8 @@ fn stream_starts(offsets int, starts List[int])
 
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
+    if self.load_ns > 0 or self.batch != none
+        return self.load_some(meshes)
     while self.loaded.len() < meshes.len()
         first := self.loaded.len()
         mut forms := List[Shape]()
@@ -2030,11 +2041,172 @@ fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
         self.own(mut made, staging)?
         self.loaded.extend(made)
 
+## Meshes on their way to the GPU when loading has a time limit (std.gfx3d.73):
+## they are written to `staging` and copied from there piece by piece, over as
+## many frames as the limit asks for.
+struct Batch
+    ## The handle of the first, and each one's place in its buffer.
+    first int
+    forms List[Shape]
+    staging Block
+    ## The mesh being written, counted from `first`, and how far it is.
+    k int = 0
+    cur Feed
+    ## What the meshes written whole keep, in order.
+    made List[Loaded] = []
+    ## The bytes of `staging` written, and those copied to the GPU's memory.
+    fed int = 0
+    copied int = 0
+    ## The meshes that are whole in the GPU's memory and drawn, where the next
+    ## one starts in `staging`, and its buffer and memory once it has them.
+    passed int = 0
+    base int = 0
+    buffer int = 0
+    memory int = 0
+
+## The next meshes not yet on the GPU, with room for their bytes.
+fn Vulkan.open_batch(self, meshes List[gfx3d.Mesh]) Batch ! VulkanError
+    first := self.loaded.len()
+    mut forms := List[Shape]()
+    mut total := 0
+    while first + forms.len() < meshes.len() and (forms.len() == 0 or total < LOAD_BYTES)
+        form := shape(meshes[first + forms.len()])
+        total += form.bytes
+        forms.push(form)
+    # TRANSFER_SRC is 1.
+    staging := block(self.device, self.physical, total, 1)?
+    Batch(first: first, forms: forms, staging: staging, cur: Feed())
+
+## Copies what `b` has written since the last call to the GPU's memory and
+## waits for it; a mesh whose last byte is there joins `loaded` and is drawn
+## from the next frame on.
+fn Vulkan.pass_on(mut self, mut b Batch) ! VulkanError
+    if b.copied >= b.fed
+        return
+    self.begin()?
+    region := rec(24)
+    mut whole := 0
+    mut j := b.passed
+    while b.copied < b.fed and j < b.forms.len()
+        size := b.forms[j].bytes
+        if b.buffer == 0
+            # TRANSFER_DST is 2, VERTEX_BUFFER 0x80, INDEX_BUFFER 0x40.
+            buffer, memory := own_block(self.device, self.physical, size, 0xc2)?
+            b.buffer = buffer
+            b.memory = memory
+        upto := b.fed.min(b.base + size)
+        i64_at(region, 0, b.copied)
+        i64_at(region, 8, b.copied - b.base)
+        i64_at(region, 16, upto - b.copied)
+        unsafe
+            vkCmdCopyBuffer(self.command, b.staging.buffer, b.buffer, 1, region)
+        b.copied = upto
+        if upto < b.base + size
+            break
+        # Its last byte: it was written whole, so `made` has it.
+        b.made[j].positions = b.buffer
+        b.made[j].normals = b.buffer
+        b.made[j].uvs = b.buffer
+        b.made[j].indices = b.buffer
+        b.made[j].colors = b.buffer
+        if b.made[j].joints > 0
+            b.made[j].skin = b.buffer
+        b.made[j].memories = [b.memory]
+        b.buffer = 0
+        b.memory = 0
+        b.base += size
+        j += 1
+        whole += 1
+    release(region)
+    unsafe
+        check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
+    self.submit()?
+    for _ in 0..whole
+        self.loaded.push(b.made[b.passed])
+        b.passed += 1
+
+## Frees what a batch holds besides the meshes it has handed to `loaded`.
+fn Vulkan.close_batch(self, b Batch)
+    unsafe
+        if b.buffer != 0
+            vkDestroyBuffer(self.device, b.buffer, 0)
+            vkFreeMemory(self.device, b.memory, 0)
+        vkDestroyBuffer(self.device, b.staging.buffer, 0)
+        vkFreeMemory(self.device, b.staging.memory, 0)
+
+## Most bytes written between two looks at the clock under a load limit.
+SLICE_BYTES := 64 * 1024
+
+## Hands meshes over for at most `load_ns` of this frame (std.gfx3d.73): they
+## are written in pieces until the limit less what the copy of those pieces
+## will take, going by the last copy; half the limit before there was one. One
+## piece is written in every frame, so that loading ends whatever the limit.
+fn Vulkan.load_some(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
+    start := time.mono_ns()
+    mut over := false
+    mut why := ""
+    while not over and why == "" and self.loaded.len() < meshes.len()
+        if self.batch == none
+            self.batch = self.open_batch(meshes)?
+        if found := self.batch
+            mut b := found
+            mut out := List[u8]()
+            from := b.fed
+            while b.k < b.forms.len() and not over
+                whole := feed(meshes[b.first + b.k], b.forms[b.k], mut b.cur, mut out, SLICE_BYTES)
+                copy_bytes(b.staging.map + b.fed, out)
+                b.fed += out.len()
+                out.clear()
+                if whole
+                    b.made.push(loaded_of(meshes[b.first + b.k], b.forms[b.k], b.cur))
+                    b.k += 1
+                    b.cur = Feed()
+                spent := time.mono_ns() - start
+                copy := if self.copy_cost > 0 then (b.fed - from) / 1024 * self.copy_cost else spent
+                # A limit taken away while meshes are on their way: all of them now.
+                over = self.load_ns > 0 and spent + copy + self.load_over >= self.load_ns
+            copying := time.mono_ns()
+            self.pass_on(mut b) else err
+                why = err.why
+            if b.fed - from >= 16384
+                self.copy_cost = ((time.mono_ns() - copying) * 1024 / (b.fed - from)).max(1)
+            if why == "" and b.passed == b.forms.len()
+                self.close_batch(b)
+                self.batch = none
+            else
+                self.batch = b
+    # A frame that went past its limit leaves the next one less: half of what
+    # it was over, so that one slow frame does not hold loading up for long.
+    past := time.mono_ns() - start - self.load_ns
+    self.load_over = (self.load_over + past / 2).max(0).min(self.load_ns * 3 / 4)
+    if why != ""
+        return VulkanError(why: why)
+
+## Most nanoseconds of a frame that go to handing meshes over; 0 hands every
+## new mesh over in the frame that first follows it (std.gfx3d.73).
+pub fn Vulkan.set_load_limit(mut self, ns int)
+    self.load_ns = ns.max(0)
+
+## Whether the next frame draws the mesh of `handle`: every mesh without a
+## limit, as the frame hands them all over first.
+pub fn Vulkan.ready(self, handle int) bool
+    (self.load_ns == 0 and self.batch == none) or handle < self.loaded.len()
+
+## How many of `count` meshes the next frame does not draw yet.
+pub fn Vulkan.loading(self, count int) int
+    if self.load_ns == 0 and self.batch == none
+        return 0
+    (count - self.loaded.len()).max(0)
+
 ## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
 ## not yet uploaded is left for the next frame. No frame is in flight between
 ## calls, as each one waits for the queue.
 pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
     if handle < 0 or handle >= self.loaded.len()
+        # One on its way starts again, from the mesh it is now.
+        if found := self.batch
+            self.close_batch(found)
+            self.batch = none
         return
     old := self.loaded[handle]
     unsafe
