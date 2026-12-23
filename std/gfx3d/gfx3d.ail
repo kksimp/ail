@@ -332,6 +332,9 @@ pub struct Instance
     ## Whether the item casts a shadow: not for a sky or the land under
     ## everything, which would widen the shadow map (std.gfx3d.27).
     pub casts bool = true
+    ## The handle of a shader from `Renderer.add_shader` that gives the surface
+    ## its color (std.gfx3d.41).
+    pub shader int? = none
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints.
@@ -622,9 +625,21 @@ pub struct Scene
     pub grade Grade? = none
     ## Drawn after the items, in this order (std.gfx3d.40).
     pub particles List[Particles] = []
+    ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
+    ## four numbers (std.gfx3d.41).
+    pub time float = 0.0
+    pub params List[float] = []
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
+
+## The five numbers shaders read: `time`, then `params`, 0 where there are
+## fewer than four (std.gfx3d.41).
+pub fn Scene.knobs(self) List[float]
+    mut out := [self.time, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..self.params.len().min(4)
+        out[i + 1] = self.params[i]
+    out
 
 ## Whether drawing the scene needs where each pixel is in the world: it has
 ## point lights, a shiny item, a normal, roughness or emissive map, layers, or the scene has fog
@@ -633,7 +648,7 @@ pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
         or self.fog != none
         or self.grade != none
-        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0)
+        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none)
 
 ## Whether the item names a normal, roughness or emissive map.
 pub fn Instance.mapped(self) bool
@@ -664,6 +679,45 @@ pub fn Scene.draw_order(self) List[int]
         solid.push(i)
     solid
 
+# ---- Shaders (std.gfx3d.41) ----
+
+## A color as a shader gives it, each part from 0 to 1 as on the screen.
+pub struct Color
+    pub r float
+    pub g float
+    pub b float
+
+## What a shader knows of the pixel it colors: where it lies on the mesh's
+## texture, where it is and which way it faces in the world, the color it would
+## have had (the item's color times its texture's and its corners'), and the
+## scene's `time` and `params`.
+pub struct Surface
+    pub u float
+    pub v float
+    pub at Vec3
+    pub normal Vec3
+    pub color Color
+    pub time float
+    pub p0 float
+    pub p1 float
+    pub p2 float
+    pub p3 float
+
+## A shader: the function, which the CPU rasteriser calls, and its code for the
+## GPU, which the compiler makes from it.
+pub struct Shader
+    pub run fn(Surface) Color
+    pub code List[int]
+
+## The shader that colors a surface as `run` says. Give the function by its
+## name: the compiler reads its body to make the GPU's code.
+pub fn shader(run fn(Surface) Color) Shader
+    Shader(run: run, code: [])
+
+## What the compiler turns `shader(run)` into.
+pub fn shader_code(run fn(Surface) Color, code List[int]) Shader
+    Shader(run: run, code: code)
+
 # ---- Many copies in one draw (std.gfx3d.11) ----
 
 ## Items a GPU draws with one call: the same mesh, textures and kind, so that
@@ -684,8 +738,8 @@ pub struct Batch
 ## without.
 pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     mut out := List[Batch]()
-    mut opaque := Map[(int, int, int, int), int]()
-    mut last := (-1, -1, -1, -1)
+    mut opaque := Map[(int, int, int, int, int), int]()
+    mut last := (-1, -1, -1, -1, -1)
     mut last_alpha := 0.0
     for n in order
         item := self.items[n]
@@ -698,7 +752,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             + (if item.cutoff > 0.0 then 1 else 0)
             + (if bends then 2 else 0)
             + (if item.shine > 0.0 then 4 else 0)
-        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1)
+        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1)
         if item.alpha >= 1.0
             if at := opaque.get(both)
                 out[at].items.push(n)
