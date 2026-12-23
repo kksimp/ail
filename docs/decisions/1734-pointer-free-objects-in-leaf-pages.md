@@ -67,7 +67,10 @@ Checks: gate suites `nativex`, `stress` and `native_misc` green on Linux x86-64 
 goals, `AIL_GC_VERIFY=snapshot`): 372 runs, none failed. `tests/native/run/gc_leaf_objects.ail` keeps leaf
 structs, tuples, optionals of them, 240-byte structs and lists that start empty through more than 40
 collections, alone and from six tasks; it crashes when the runtime is changed to leave a list's elements or a
-struct's string unmarked. Real-host timings (a Ryzen and the Mac) are owed: `gc1734.tgz`, prebuilt.
+struct's string unmarked. `gc_leaf_shapes.ail` does the same for structs that look like numbers and hold a
+reference: a function value, an optional number, an enum with a payload, a generic struct filled in with a
+string, a list, a struct and a number, a `ref` cell, and tuples; it crashes when every struct object is sent to
+the leaf pages. Real-host timings (a Ryzen and the Mac) are owed: `gc1734.tgz`, prebuilt.
 
 ## Rejected alternatives
 
