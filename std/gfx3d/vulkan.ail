@@ -418,6 +418,10 @@ pub struct Vulkan
     ## What a fragment shader reads a texture through (std.gfx3d.17): one for
     ## each anisotropy 1, 2, 4, 8 and 16 (std.gfx3d.31).
     samplers List[int]
+    ## The white surroundings' view, and the view at binding 5 of the frame's
+    ## set (std.gfx3d.50).
+    sky_blank int = 0
+    sky_view int = 0
     texture_layout int
     ## One descriptor set per texture uploaded, after the plain white one that
     ## untextured items use.
@@ -1585,6 +1589,9 @@ fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     w := tex.levels[0].width
     h := tex.levels[0].height
     a := info(14, 88)
+    # VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT is 0x10.
+    if tex.cube
+        u32_at(a, 16, 0x10)
     u32_at(a, 20, 1)
     # RGBA8 is 37.
     u32_at(a, 24, 37)
@@ -1612,8 +1619,8 @@ fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
     self.fill(handle, tex, 0)?
     view_info := info(15, 80)
     i64_at(view_info, 24, handle)
-    # VK_IMAGE_VIEW_TYPE_2D is 1, 2D_ARRAY 5.
-    u32_at(view_info, 32, if slices > 1 then 5 else 1)
+    # VK_IMAGE_VIEW_TYPE_2D is 1, CUBE 3, 2D_ARRAY 5.
+    u32_at(view_info, 32, if tex.cube then 3 else if slices > 1 then 5 else 1)
     u32_at(view_info, 36, 37)
     u32_at(view_info, 56, 1)
     u32_at(view_info, 64, count)
@@ -1665,7 +1672,11 @@ fn Vulkan.upload(mut self, tex gfx3d.Texture)(int, List[int]) ! VulkanError
         vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
     for r in [pool_size, pool_info, layouts, alloc, image_info, write]
         release(r)
-    (set, [handle, memory, view, pool, w, h, count, tex.anisotropy, slices])
+    cube := if tex.cube then 1 else 0
+    (set, [handle, memory, view, pool, w, h, count, tex.anisotropy, slices, cube, tex.blurriest()])
+
+fn white_pixel() image.Image
+    image.Image(width: 1, height: 1, pixels: bytes.from_list([255.to_u8() for _ in 0..4]))
 
 ## Uploads the textures not yet on the GPU, after the white one.
 fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
@@ -1678,6 +1689,10 @@ fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
         set, held := self.upload(gfx3d.texture(white))?
         self.textures.push(set)
         self.held.push(held)
+    if self.sky_blank == 0
+        # The surroundings of a scene that names none: six white pixels.
+        _, blank := self.upload(gfx3d.environment([white_pixel() for _ in 0..6]))?
+        self.sky_blank = blank[2]
     while self.textures.len() <= textures.len()
         set, held := self.upload(textures[self.textures.len() - 1])?
         self.textures.push(set)
@@ -1690,11 +1705,13 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
     if at <= 0 or at >= self.textures.len()
         return
     old := self.held[at]
+    if old[2] == self.sky_view
+        self.sky_view = 0
     size := tex.levels[0]
     # A picture of the same size is written into the image there is (std.gfx3d.30):
     # no frame is in flight between calls.
     if old[4] == size.width and old[5] == size.height and old[6] == tex.levels.len()
-        if old[7] == tex.anisotropy and old[8] == 1 + tex.more.len()
+        if old[7] == tex.anisotropy and old[8] == 1 + tex.more.len() and (old[9] == 1) == tex.cube
             self.fill(old[0], tex, 5)?
             return
     set, held := self.upload(tex)?
@@ -1959,8 +1976,13 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     # STORAGE_BUFFER 0x20 and TRANSFER_DST 2.
     texels := device_block(self.device, self.physical, size * size * 4, 0x22)?
     # Storage buffers (type 7): bindings 1 and 3 for the fragment stage (0x10),
-    # 4, the joint matrices, for the vertex stage (1).
-    bindings := rec(3 * 24)
+    # 4, the joint matrices, for the vertex stage (1). Binding 5 is the
+    # surroundings, a sampled image (type 1), for the fragment stage.
+    bindings := rec(4 * 24)
+    u32_at(bindings, 72, 5)
+    u32_at(bindings, 76, 1)
+    u32_at(bindings, 80, 1)
+    u32_at(bindings, 84, 0x10)
     u32_at(bindings, 0, 1)
     u32_at(bindings, 4, 7)
     u32_at(bindings, 8, 1)
@@ -1974,7 +1996,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(bindings, 56, 1)
     u32_at(bindings, 60, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 3)
+    u32_at(set_info, 20, 4)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -1983,12 +2005,14 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
             "vkCreateDescriptorSetLayout",
         )?
     set_layout := take(layout_cell)
-    pool_size := rec(8)
+    pool_size := rec(16)
     u32_at(pool_size, 0, 7)
     u32_at(pool_size, 4, 3)
+    u32_at(pool_size, 8, 1)
+    u32_at(pool_size, 12, 1)
     pool_info := info(33, 40)
     u32_at(pool_info, 20, 1)
-    u32_at(pool_info, 24, 1)
+    u32_at(pool_info, 24, 2)
     i64_at(pool_info, 32, pool_size)
     pool_cell := rec(8)
     unsafe
@@ -2117,7 +2141,7 @@ fn bent_pipelines(
 
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
 ## color and start, density and falloff.
-LAMP_BYTES := 1312
+LAMP_BYTES := 1328
 
 ## What shadows and lamps share.
 fn Vulkan.shading(mut self) Shade ! VulkanError
@@ -2161,6 +2185,31 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene, squares List[gfx3d.ShadowStep])
     # The sky mirrored and rain (std.gfx3d.48 and .49).
     f32_at(at, 24, scene.light.mirror.max(0.0))
     f32_at(at, 28, scene.wetness)
+    # The surroundings (std.gfx3d.50): their blurriest copy, -1 for none, and
+    # their cube at binding 5, the white one without.
+    mut last := -1.0
+    mut view := self.sky_blank
+    if t := scene.environment
+        if t >= 0 and t + 1 < self.held.len() and self.held[t + 1][9] == 1
+            last = self.held[t + 1][10].to_float()
+            view = self.held[t + 1][2]
+    f32_at(at, 1312, last)
+    if view != self.sky_view and view != 0
+        image_info := rec(24)
+        i64_at(image_info, 0, self.samplers[0])
+        i64_at(image_info, 8, view)
+        u32_at(image_info, 16, 5)
+        write := info(35, 64)
+        i64_at(write, 16, made.set)
+        u32_at(write, 24, 5)
+        u32_at(write, 32, 1)
+        u32_at(write, 36, 1)
+        i64_at(write, 40, image_info)
+        unsafe
+            vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
+        release(write)
+        release(image_info)
+        self.sky_view = view
     mut haze := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     if fog := scene.fog
         haze = [

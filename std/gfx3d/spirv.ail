@@ -1095,6 +1095,9 @@ struct Lamps
     ## Rain and the mirrored sky (std.gfx3d.48 and .49): gfx3d.WET_DARK,
     ## WET_SHINE is `half`, WET_GLOSS, then 0.25, 0.75, 0.125 and 2.0.
     sky List[int]
+    ## The surroundings (std.gfx3d.50): the cube's image type, its sampled
+    ## type, the pointer to one, the variable, and 1 / 64.
+    cube List[int]
 
 fn lamp_ids(mut m Module) Lamps
     Lamps(
@@ -1134,6 +1137,7 @@ fn lamp_ids(mut m Module) Lamps
         eight: m.id(),
         seven: m.id(),
         sky: [m.id() for _ in 0..6],
+        cube: [m.id() for _ in 0..5],
     )
 
 ## The frame block: the eye, the flags (x: point lights, y: shadows) and 32
@@ -1155,6 +1159,11 @@ fn decorate_lamps(mut m Module, l Lamps)
     m.op(72, [l.frame_t, 6, 35, 1104])
     m.op(71, [l.slots_t, 6, 16])
     m.op(72, [l.frame_t, 7, 35, 1120])
+    # The surroundings: x is their blurriest copy, under 0 for none; binding 5
+    # of set 1.
+    m.op(72, [l.frame_t, 8, 35, 1312])
+    m.op(71, [l.cube[3], 34, 1])
+    m.op(71, [l.cube[3], 33, 5])
     m.op(71, [l.frame, 34, 1])
     m.op(71, [l.frame, 33, 3])
 
@@ -1172,7 +1181,14 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps)
     # 8.0 and 7.0 as bits.
     m.op(43, [b.float_t, l.eight, 0x41000000])
     m.op(43, [b.float_t, l.seven, 0x40E00000])
-    m.op(30, [l.frame_t, b.v4, b.v4, l.lamps_t, b.v4, b.v4, b.v4, b.v4, l.slots_t])
+    m.op(30, [l.frame_t, b.v4, b.v4, l.lamps_t, b.v4, b.v4, b.v4, b.v4, l.slots_t, b.v4])
+    # OpTypeImage with Dim Cube (3), sampled.
+    m.op(25, [l.cube[0], b.float_t, 3, 0, 0, 0, 1, 0])
+    m.op(27, [l.cube[1], l.cube[0]])
+    m.op(32, [l.cube[2], 0, l.cube[1]])
+    m.op(59, [l.cube[2], l.cube[3], 0])
+    # 1 / 64 as bits.
+    m.op(43, [b.float_t, l.cube[4], 0x3C800000])
     m.op(32, [l.frame_ptr, 2, l.frame_t])
     m.op(59, [l.frame_ptr, l.frame, 2])
     m.op(32, [l.u_v4, 2, b.v4])
@@ -1338,7 +1354,32 @@ fn lamp_light(
     sixth := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[6]])])
     under := emit(mut m, 79, b.v3, [sixth, sixth, 1, 2, 3])
     low := emit(mut m, 131, b.float_t, [b.one, high_up])
-    seen_sky := emit(mut m, 131, b.v3, [sky, emit(mut m, 142, b.v3, [under, low])])
+    two := emit(mut m, 131, b.v3, [sky, emit(mut m, 142, b.v3, [under, low])])
+    # Surroundings stand in for the two colors (std.gfx3d.50): the cube towards
+    # the mirrored line of sight, at the copy `gfx3d.mirror_level` names.
+    # OpImageSampleExplicitLod is 88 and its Lod operand 2; OpFOrdGreaterThanEqual 190.
+    back_way := emit(mut m, 131, b.v3, [
+        emit(mut m, 142, b.v3, [unit, emit(mut m, 133, b.float_t, [l.sky[5], facing_eye])]),
+        sight,
+    ])
+    around := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[8]])])
+    last := emit(mut m, 81, b.float_t, [around, 0])
+    held := emit(mut m, 12, b.float_t, [glsl, 43, gloss, b.zero, emit(
+        mut m,
+        133,
+        b.float_t,
+        [l.eight, l.eight],
+    )])
+    rough := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [held, l.cube[4]])])
+    copy := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [rough, rough]),
+        emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
+    ])
+    shown := emit(mut m, 88, b.v4, [emit(mut m, 61, l.cube[1], [l.cube[3]]), back_way, 2, copy])
+    cube_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [shown, shown, 0, 1, 2]))
+    there := emit(mut m, 190, d.bool_t, [last, b.zero])
+    pick := emit(mut m, 169, b.float_t, [there, b.one, b.zero])
+    seen_sky := emit(mut m, 12, b.v3, [glsl, 46, two, cube_rgb, thrice(mut m, b, pick)])
     amount := emit(mut m, 133, b.float_t, [
         emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [flags, 2]), shine]),
         fresnel,

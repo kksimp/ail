@@ -9,7 +9,17 @@ use std.image
 use std.mem
 use std.time
 
-extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(r int, s int, a int, b int, c int, d int) int
+extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(
+    r int,
+    s int,
+    a int,
+    b int,
+    c int,
+    d int,
+    e int,
+    f int,
+) int
+
 extern c "/usr/lib/libobjc.A.dylib" fn objc_getClass(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPush() int
@@ -197,7 +207,8 @@ SHADERS := """
                            sampler smooth_glows [[sampler(3)]],
                            texture2d<float> ground1 [[texture(5)]],
                            texture2d<float> ground2 [[texture(6)]],
-                           texture2d<float> ground3 [[texture(7)]]) \{
+                           texture2d<float> ground3 [[texture(7)]],
+                           texturecube<float> around [[texture(8)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
@@ -309,7 +320,15 @@ SHADERS := """
             float facing_eye = dot(n, sight);
             float grazing = 1.0 - max(facing_eye, 0.0);
             float high_up = min(max(0.5 + (2.0 * facing_eye * n.y - sight.y) * (0.5 + 0.125 * gloss), 0.0), 1.0);
-            mirrored += (in.ambient - f.more.yzw * (1.0 - high_up))
+            float3 seen_sky = in.ambient - f.more.yzw * (1.0 - high_up);
+            if (f.sky.z >= 0.0) \{
+                // Surroundings stand in for the two colors (std.gfx3d.50), at
+                // the copy gfx3d.mirror_level names, in linear light under a grade.
+                float dull = 1.0 - min(max(gloss, 0.0), 64.0) / 64.0;
+                seen_sky = around.sample(smooth, n * (2.0 * facing_eye) - sight, level(dull * dull * f.sky.z)).rgb;
+                if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
+            }
+            mirrored += seen_sky
                         * (f.sky.x * shine * (0.25 + 0.75 * grazing * grazing * grazing * grazing * grazing));
         }
         float3 base = in.color.rgb * sampled.rgb * in.tint;
@@ -617,6 +636,8 @@ pub struct Metal
     ## over `gfx3d.BLOOM_SHRINK`.
     glow_psos List[int] = []
     glows List[int] = []
+    ## The white surroundings (std.gfx3d.50).
+    sky_blank int = 0
 
 fn address(p *u8) int
     unsafe
@@ -643,27 +664,32 @@ fn class_of(name str) int
 fn msg0(o int, name str) int
     s := sel(name)
     unsafe
-        objc_msgSend(o, s, 0, 0, 0, 0)
+        objc_msgSend(o, s, 0, 0, 0, 0, 0, 0)
 
 fn msg1(o int, name str, a int) int
     s := sel(name)
     unsafe
-        objc_msgSend(o, s, a, 0, 0, 0)
+        objc_msgSend(o, s, a, 0, 0, 0, 0, 0)
 
 fn msg2(o int, name str, a int, b int) int
     s := sel(name)
     unsafe
-        objc_msgSend(o, s, a, b, 0, 0)
+        objc_msgSend(o, s, a, b, 0, 0, 0, 0)
 
 fn msg3(o int, name str, a int, b int, c int) int
     s := sel(name)
     unsafe
-        objc_msgSend(o, s, a, b, c, 0)
+        objc_msgSend(o, s, a, b, c, 0, 0, 0)
 
 fn msg4(o int, name str, a int, b int, c int, d int) int
     s := sel(name)
     unsafe
-        objc_msgSend(o, s, a, b, c, d)
+        objc_msgSend(o, s, a, b, c, d, 0, 0)
+
+fn msg6(o int, name str, a int, b int, c int, d int, e int, f int) int
+    s := sel(name)
+    unsafe
+        objc_msgSend(o, s, a, b, c, d, e, f)
 
 fn ns_string(text str) int
     unsafe
@@ -1142,6 +1168,8 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
 
 ## A texture holding `tex` and all its sizes.
 fn upload(device int, tex gfx3d.Texture) int
+    if tex.cube
+        return upload_cube(device, tex)
     # MTLPixelFormatRGBA8Unorm is 70.
     desc := msg4(
         class_of("MTLTextureDescriptor"),
@@ -1170,6 +1198,47 @@ fn upload(device int, tex gfx3d.Texture) int
                 level.width * 4,
             )
             mem.free(region)
+    made
+
+## The six sides of an environment and all their sizes as one cube texture
+## (std.gfx3d.50).
+fn upload_cube(device int, tex gfx3d.Texture) int
+    # MTLPixelFormatRGBA8Unorm is 70.
+    desc := msg3(
+        class_of("MTLTextureDescriptor"),
+        "textureCubeDescriptorWithPixelFormat:size:mipmapped:",
+        70,
+        tex.levels[0].width,
+        1,
+    )
+    msg1(desc, "setMipmapLevelCount:", tex.levels.len())
+    made := msg1(device, "newTextureWithDescriptor:", desc)
+    if made == 0
+        return 0
+    mut sides := [tex.levels]
+    sides.extend(tex.more)
+    for side, levels in sides.enumerate()
+        for i, level in levels.enumerate()
+            unsafe
+                block := mem.alloc(level.pixels.len(), 0.to_u8())
+                for k in 0..level.pixels.len()
+                    block.offset(k).write(level.pixels[k])
+                region := mem.alloc(6, 0)
+                region.offset(3).write(level.width)
+                region.offset(4).write(level.height)
+                region.offset(5).write(1)
+                msg6(
+                    made,
+                    "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+                    address(mem.cast(region, 0.to_u8())),
+                    i,
+                    side,
+                    address(block),
+                    level.width * 4,
+                    level.width * level.height * 4,
+                )
+                mem.free(region)
+                mem.free(block)
     made
 
 ## The other three layers of a ground at slots 5 to 7 (the white one without),
@@ -1226,6 +1295,8 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
         )
         self.textures.push(upload(self.device, gfx3d.texture(white)))
         self.chosen.push(self.sampler_for(1))
+        # The surroundings of a scene that names none: six white pixels.
+        self.sky_blank = upload(self.device, gfx3d.environment([white for _ in 0..6]))
     while self.textures.len() <= textures.len()
         tex := textures[self.textures.len() - 1]
         self.textures.push(upload(self.device, tex))
@@ -1251,7 +1322,7 @@ pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
 
 ## Uploads the other layers of `tex`, the texture at place `at`, if it has them.
 fn Metal.keep_slices(mut self, at int, tex gfx3d.Texture)
-    if tex.more.len() > 0
+    if tex.more.len() > 0 and not tex.cube
         self.slices[at] = [
             upload(self.device, gfx3d.Texture(levels: levels))
             for levels in tex.more
@@ -1289,13 +1360,15 @@ fn lamp_values(points List[gfx3d.PointLight]) List[float]
     out
 
 ## The `Frame` of a draw with `alpha`; `lm` is the light's matrix when there are
-## shadows and `slots` the squares of their map (`gfx3d.shadow_slots`).
+## shadows and `slots` the squares of their map (`gfx3d.shadow_slots`). `last` is
+## the blurriest copy of the surroundings, under 0 for none (std.gfx3d.50).
 fn frame_values(
     scene gfx3d.Scene,
     lm gfx3d.Mat4,
     swap bool,
     alpha float,
     slots List[float],
+    last float = -1.0,
 ) List[float]
     mut block := List[float]()
     block.extend(scene.camera.view_proj.m)
@@ -1329,7 +1402,7 @@ fn frame_values(
     block.extend([knobs[4], under.x, under.y, under.z])
     block.extend(slots)
     # The sky mirrored and rain (std.gfx3d.48 and .49).
-    block.extend([scene.light.mirror.max(0.0), scene.wetness, 0.0, 0.0])
+    block.extend([scene.light.mirror.max(0.0), scene.wetness, last, 0.0])
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -1819,6 +1892,13 @@ fn Metal.run(
     self.resize(w, h)?
     self.load(meshes)
     self.load_textures(textures)?
+    # The surroundings (std.gfx3d.50): the white cube without.
+    mut around := self.sky_blank
+    mut last_copy := -1.0
+    if t := scene.environment
+        if t >= 0 and t < textures.len() and textures[t].cube and t + 1 < self.textures.len()
+            around = self.textures[t + 1]
+            last_copy = textures[t].blurriest().to_float()
     pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
     first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
     msg1(first, "setTexture:", self.color)
@@ -1931,12 +2011,14 @@ fn Metal.run(
             self.bind_texture(enc, item.roughness, 3)
             self.bind_texture(enc, item.emissive, 4)
             self.bind_ground(enc, item.layers, item.weights)
+            msg2(enc, "setFragmentTexture:atIndex:", around, 8)
             put_floats(f, frame_values(
                 scene,
                 lm,
                 swap,
                 if blending then item.alpha.min(1.0) else 2.0,
                 slots,
+                last: last_copy,
             ))
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.normals, 0, 1)

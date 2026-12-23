@@ -456,6 +456,9 @@ pub struct Texture
     ## The other pictures of a texture of layers, each with its sizes: three, the
     ## ones not given clear (std.gfx3d.34). Empty for a single picture.
     pub more List[List[image.Image]] = []
+    ## Whether the six pictures are the sides of a cube around the scene
+    ## (std.gfx3d.50), not layers.
+    pub cube bool = false
 
 ## What is wrong with a texture not made by this module, or `none`
 ## (std.gfx3d.51): it has a picture of at most `TEXTURE_SIZE` a side, each size
@@ -497,6 +500,67 @@ pub fn layered(images List[image.Image], anisotropy int = 1) Texture
     for k in 1..LAYERS
         out.more.push(texture(if k < images.len() then images[k] else clear).levels)
     out
+
+## Six square pictures of one size as the surroundings shiny surfaces mirror
+## (std.gfx3d.50): what is seen towards +x, -x, +y, -y, +z and -z, each the
+## right way up as seen from the middle, the two for y with -z and +z at the
+## top.
+pub fn environment(faces List[image.Image]) Texture
+    requires faces.len() == 6
+    requires faces.all(|f| f.width == faces[0].width and f.height == f.width)
+    mut out := texture(faces[0])
+    for k in 1..6
+        out.more.push(texture(faces[k]).levels)
+    out.cube = true
+    out
+
+## The smallest copy of an environment that is mirrored: the last one at least
+## four pixels wide, so that its sides blend alike on every renderer.
+pub fn Texture.blurriest(self) int
+    mut last := 0
+    for k, level in self.levels.enumerate()
+        if level.width >= 4
+            last = k
+    last
+
+## Which copy of an environment with `last` as its blurriest a surface of that
+## `gloss` mirrors: 0, the sharpest, from a gloss of 64 (std.gfx3d.50).
+pub fn mirror_level(gloss float, last int) float
+    rough := 1.0 - gloss.max(0.0).min(64.0) / 64.0
+    rough * rough * last.to_float()
+
+## Which side of a cube the direction `d` points at, 0 to 5 in the order of
+## `environment`, and where on it, each of the two from 0 to 1.
+pub fn cube_side(d Vec3)(int, float, float)
+    ax := d.x.abs()
+    ay := d.y.abs()
+    az := d.z.abs()
+    if ax >= ay and ax >= az
+        if ax == 0.0
+            return (0, 0.5, 0.5)
+        if d.x > 0.0
+            return (0, 0.5 - 0.5 * d.z / ax, 0.5 - 0.5 * d.y / ax)
+        return (1, 0.5 + 0.5 * d.z / ax, 0.5 - 0.5 * d.y / ax)
+    if ay >= az
+        if d.y > 0.0
+            return (2, 0.5 + 0.5 * d.x / ay, 0.5 + 0.5 * d.z / ay)
+        return (3, 0.5 + 0.5 * d.x / ay, 0.5 - 0.5 * d.z / ay)
+    if d.z > 0.0
+        return (4, 0.5 + 0.5 * d.x / az, 0.5 - 0.5 * d.y / az)
+    (5, 0.5 - 0.5 * d.x / az, 0.5 - 0.5 * d.y / az)
+
+## The direction of the place `s`, `t` on side `side` of a cube: `cube_side`
+## the other way round, also for a place just past the side's edge.
+pub fn cube_towards(side int, s float, t float) Vec3
+    a := 2.0 * s - 1.0
+    b := 2.0 * t - 1.0
+    match side
+        0 => v3(1.0, 0.0 - b, 0.0 - a)
+        1 => v3(-1.0, 0.0 - b, a)
+        2 => v3(a, 1.0, b)
+        3 => v3(a, -1.0, 0.0 - b)
+        4 => v3(a, 0.0 - b, 1.0)
+        _ => v3(0.0 - a, 0.0 - b, -1.0)
 
 ## `img` as the weights of layers (std.gfx3d.34): its four channels are numbers,
 ## so each smaller size is their plain mean.
@@ -727,6 +791,9 @@ pub struct Scene
     ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
     ## face up get darker, shinier and glossier (std.gfx3d.49).
     pub wetness float = 0.0
+    ## The surroundings that shiny surfaces mirror in place of the sky's two
+    ## colors: a handle from `renderer.add_environment` (std.gfx3d.50).
+    pub environment int? = none
     ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
     ## four numbers (std.gfx3d.41).
     pub time float = 0.0

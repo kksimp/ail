@@ -210,6 +210,86 @@ fn creased(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
         print("  it darkens {darker} pixels {darker > 2000}")
         print("  at 60,200: gpu {a.pixel(60, 200).to_hex()} cpu {b.pixel(60, 200).to_hex()}")
 
+## Surroundings (std.gfx3d.50): six pictures of stripes around a mirror floor,
+## a glossy box and a dull one. The GPU and the CPU agree, sharp and blurred,
+## and the surroundings change the picture.
+fn surrounded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    mut faces := List[image.Image]()
+    for side in 0..6
+        mut pixels := List[u8]()
+        for y in 0..64
+            for x in 0..64
+                bright := if (x / 8 + y / 8) % 2 == 0 then 255 else 90
+                pixels.extend([
+                    (if side % 3 == 0 then bright else 60).to_u8(),
+                    (if side % 3 == 1 then bright else 60).to_u8(),
+                    (if side % 3 == 2 then bright else 60 + side * 30).to_u8(),
+                    255.to_u8(),
+                ])
+        face := image.image(64, 64, bytes.from_list(pixels)) else err
+            return render.RenderError(why: err.why)
+        faces.push(face)
+    around := gpu.add_environment(faces)
+    _ := cpu.add_environment(faces)
+    floor := gpu.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    _ := cpu.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    block := gpu.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    _ := cpu.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.5, 8.0), origin, 50.0, 1.0)
+    for gloss in [64.0, 24.0, 2.0]
+        items := [
+            gfx3d.Instance(mesh: floor, at: origin, color: 0x202020, shine: 0.9, gloss: gloss),
+            gfx3d.Instance(
+                mesh: block,
+                at: gfx3d.v3(-1.6, 1.1, 0.0),
+                color: 0x303030,
+                turn: 0.5,
+                shine: 0.8,
+                gloss: gloss,
+            ),
+            gfx3d.Instance(mesh: block, at: gfx3d.v3(1.6, 1.1, 0.0), color: 0xa0a0a0, turn: 1.1),
+        ]
+        for graded in [false, true]
+            mut scene := gfx3d.Scene(
+                camera: cam,
+                items: items,
+                light: gfx3d.default_light(),
+                background: 0x102030,
+            )
+            scene.light.mirror = 1.0
+            if graded
+                scene.grade = gfx3d.Grade()
+            plain := cpu.render(scene, 256, 256)?
+            scene.environment = around
+            a := gpu.render(scene, 256, 256)?
+            b := cpu.render(scene, 256, 256)?
+            mut off := 0
+            mut changed := 0
+            for y in 0..256
+                for x in 0..256
+                    if not alike(a.pixel(x, y), b.pixel(x, y))
+                        off += 1
+                    if b.pixel(x, y) != plain.pixel(x, y)
+                        changed += 1
+            how := if graded then ", graded" else ""
+            print("  surroundings, gloss {gloss}{how}: {off} of 65536 pixels differ, {changed} changed {off < 2500 and changed > 2000}")
+    # Back to none: the white cube is bound again.
+    scene := gfx3d.Scene(
+        camera: cam,
+        items: [gfx3d.Instance(mesh: floor, at: origin, color: 0x202020, shine: 0.9)],
+        light: gfx3d.default_light(),
+        background: 0x102030,
+    )
+    a := gpu.render(scene, 256, 256)?
+    b := cpu.render(scene, 256, 256)?
+    mut off := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(a.pixel(x, y), b.pixel(x, y))
+                off += 1
+    print("  surroundings taken away: {off} of 65536 pixels differ {off < 1500}")
+
 ## The sky mirrored and rain (std.gfx3d.48 and .49): a shiny floor and a matte
 ## one under a two-color sky, dry and wet, plain and graded. The GPU and the
 ## CPU agree, and each addition changes the picture.
@@ -1328,6 +1408,7 @@ fn main() ! render.RenderError
     creased(mut gpu, mut cpu)?
     bloomed(mut gpu, mut cpu)?
     mirrored(mut gpu, mut cpu)?
+    surrounded(mut gpu, mut cpu)?
     glow_cost(mut gpu)?
     repainted(mut gpu)?
     first := gpu.add_mesh(gfx3d.extrude(region(0), 0.2))
