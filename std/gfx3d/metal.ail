@@ -52,8 +52,14 @@ SHADERS := """
     struct Bent \{ float4 at; float3 n; };
     struct Lamp \{ float4 at; float4 color; };
     struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world;
-               float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; };
-    static V placed(device const Inst& d, constant Frame& f, float4 p, float3 local, float2 uv) \{
+               float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; float3 tint;
+               float3 ambient [[flat]]; float3 sun [[flat]]; };
+    static float3 rgb_of(float packed) \{
+        uint c = uint(packed);
+        return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
+    }
+    static V placed(device const Inst& d, constant Frame& f, float4 p, float3 local, float2 uv,
+                    float3 tint) \{
         float4 world = d.model * p;
         V o;
         o.pos = f.vp * world;
@@ -64,6 +70,9 @@ SHADERS := """
         o.mat = d.mat;
         o.color = d.color;
         o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
+        o.tint = tint;
+        o.sun = rgb_of(d.bones.y);
+        o.ambient = (d.color.w - d.bones.w) * rgb_of(d.bones.z) + d.bones.w;
         return o;
     }
     // Where a vertex's four joints take it, each times its weight (std.gfx3d.26).
@@ -87,9 +96,11 @@ SHADERS := """
                     device const uint* idx [[buffer(2)]],
                     constant Frame& f [[buffer(3)]],
                     device const packed_float2* uv [[buffer(4)]],
-                    device const Inst* inst [[buffer(5)]]) \{
+                    device const Inst* inst [[buffer(5)]],
+                    device const packed_float3* tints [[buffer(8)]]) \{
         uint i = idx[vid];
-        return placed(inst[iid], f, float4(float3(p[i]), 1.0), float3(n[i]), float2(uv[i]));
+        return placed(inst[iid], f, float4(float3(p[i]), 1.0), float3(n[i]), float2(uv[i]),
+                      float3(tints[i]));
     }
     vertex V mesh_bent_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                          device const packed_float3* p [[buffer(0)]],
@@ -99,10 +110,11 @@ SHADERS := """
                          device const packed_float2* uv [[buffer(4)]],
                          device const Inst* inst [[buffer(5)]],
                          device const Skin* skin [[buffer(6)]],
-                         device const float4x4* bones [[buffer(7)]]) \{
+                         device const float4x4* bones [[buffer(7)]],
+                         device const packed_float3* tints [[buffer(8)]]) \{
         uint i = idx[vid];
         Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(n[i]));
-        return placed(inst[iid], f, b.at, b.n, float2(uv[i]));
+        return placed(inst[iid], f, b.at, b.n, float2(uv[i]), float3(tints[i]));
     }
     vertex float4 map_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                         device const packed_float3* p [[buffer(0)]],
@@ -162,15 +174,36 @@ SHADERS := """
                            constant Lamp* lamps [[buffer(1)]],
                            texture2d<float> bumps [[texture(2)]],
                            texture2d<float> rough [[texture(3)]],
+                           texture2d<float> glows [[texture(4)]],
                            sampler smooth [[sampler(0)]],
                            sampler smooth_bumps [[sampler(1)]],
-                           sampler smooth_rough [[sampler(2)]]) \{
+                           sampler smooth_rough [[sampler(2)]],
+                           sampler smooth_glows [[sampler(3)]],
+                           texture2d<float> ground1 [[texture(5)]],
+                           texture2d<float> ground2 [[texture(6)]],
+                           texture2d<float> ground3 [[texture(7)]]) \{
         float4 sampled = picture.sample(smooth, in.uv);
         float3 n = normalize(in.n);
         float cut = in.mat.w;
+        int maps = int(in.mat.z + 0.5);
+        // Ground layers (std.gfx3d.34): `picture` is the first, `bumps` the
+        // weights, and mat.w how often the layers repeat.
+        float4 share = bumps.sample(smooth_bumps, in.uv);
+        float2 tiled = in.uv * in.mat.w;
+        float4 g0 = picture.sample(smooth, tiled);
+        float4 g1 = ground1.sample(smooth, tiled);
+        float4 g2 = ground2.sample(smooth, tiled);
+        float4 g3 = ground3.sample(smooth, tiled);
+        if ((maps & 8) != 0) \{
+            float4 w = share * float4(g0.a, g1.a, g2.a, g3.a);
+            float total = w.r + w.g + w.b + w.a;
+            float3 mixed = total > 0.0001
+                ? (g0.rgb * w.r + g1.rgb * w.g + g2.rgb * w.b + g3.rgb * w.a) / total : g0.rgb;
+            sampled = float4(mixed, 1.0);
+            cut = 0.0;
+        }
         // A cut-out seen from behind is lit on that side.
         if (cut > 0.0 && !front) n = -n;
-        int maps = int(in.mat.z + 0.5);
         float3 bump = bumps.sample(smooth_bumps, in.uv).rgb * 2.0 - 1.0;
         float roughness = rough.sample(smooth_rough, in.uv).g;
         float3 px = dfdx(in.world);
@@ -197,14 +230,14 @@ SHADERS := """
             // The map is 2048 texels wide, its first row at y = 1.
             int x = int((in.s.x + 1.0) * 1024.0);
             int y = int((1.0 - in.s.y) * 1024.0);
-            float near = in.s.z - (0.0015 + 0.006 * (1.0 - lambert));
+            float near = min(in.s.z, 1.0) - (0.0015 + 0.006 * (1.0 - lambert));
             float seen = 0.0;
             for (int j = -1; j <= 1; j++)
                 for (int i = -1; i <= 1; i++)
                     seen += near <= map.read(uint2(clamp(x + i, 0, 2047), clamp(y + j, 0, 2047))) ? 1.0 : 0.0;
             share = seen / 9.0;
         }
-        float lit = in.color.w + lambert * share;
+        float3 lit = in.ambient + in.sun * (lambert * share);
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
         float shine = in.mat.x;
@@ -235,13 +268,15 @@ SHADERS := """
             if (shine > 0.0 && lambert > 0.0) \{
                 float strength = length(in.dir);
                 float h = dot(n, normalize(sight - in.dir / strength));
-                if (h > 0.0) mirrored += float3(shine * share * strength * pow(h, gloss));
+                if (h > 0.0) mirrored += in.sun * (shine * share * strength * pow(h, gloss));
             }
         }
-        float3 base = in.color.rgb * sampled.rgb;
+        float3 base = in.color.rgb * sampled.rgb * in.tint;
+        float3 given = glows.sample(smooth_glows, in.uv).rgb;
+        if ((maps & 4) == 0) given = float3(0.0);
         // After every sample: a discarded pixel takes no part in derivatives.
         if (sampled.a < cut) discard_fragment();
-        float3 done = saturate(base * (lit + added) + mirrored);
+        float3 done = saturate(base * (lit + added) + mirrored + given);
         if (f.flags.y > 0.5) done = done.bgr;
         return float4(done, f.flags.w);
     }
@@ -274,6 +309,7 @@ struct Loaded
     ## `Mesh.joint_count`; above 0, `skin` holds each vertex's joints and weights.
     joints int
     skin int
+    colors int
 
 ## The device, the pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
@@ -313,6 +349,9 @@ pub struct Metal
     ## The sampler of each of `textures`, one of `samplers` by its anisotropy
     ## 1, 2, 4, 8 or 16 (std.gfx3d.31).
     chosen List[int]
+    ## For a texture of layers, by its place in `textures`, its other three
+    ## (std.gfx3d.34).
+    slices Map[int, List[int]]
     samplers List[int]
     ## What the last frame cost, without its counts (std.gfx3d.29).
     pub timings gfx3d.Timings?
@@ -518,6 +557,7 @@ pub fn open() Metal ! MetalError
         bones: 0,
         bone_bytes: 0,
         chosen: [],
+        slices: Map[int, List[int]](),
         samplers: [sampler(device, n) for n in [1, 2, 4, 8, 16]],
         timings: none,
     )
@@ -724,6 +764,13 @@ fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
     Loaded(
         joints: joints,
         skin: skin,
+        colors: float_buffer(
+            device,
+            if mesh.colors.len() == mesh.positions.len() then mesh.colors else [
+                1.0
+                for _ in 0..limit * 3
+            ],
+        ),
         low: low,
         high: high,
         positions: float_buffer(device, mesh.positions),
@@ -744,7 +791,7 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
     if handle < 0 or handle >= self.loaded.len()
         return
     old := self.loaded[handle]
-    for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin]
+    for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
         if buffer != 0
             msg0(buffer, "release")
     self.loaded[handle] = buffers_of(self.device, mesh)
@@ -784,6 +831,18 @@ fn upload(device int, tex gfx3d.Texture) int
             mem.free(region)
             mem.free(block)
     made
+
+## The other three layers of a ground at slots 5 to 7 (the white one without),
+## the first at slot 1 and the weights where a normal map would be.
+fn Metal.bind_ground(self, enc int, layers int?, weights int?)
+    mut slices := [self.textures[0], self.textures[0], self.textures[0]]
+    if t := layers
+        self.bind_texture(enc, t, 1)
+        self.bind_texture(enc, weights, 2)
+        if held := self.slices.get(t + 1)
+            slices = held
+    for k, slice in slices.enumerate()
+        msg2(enc, "setFragmentTexture:atIndex:", slice, 5 + k)
 
 ## Gives `enc` the texture a handle names (the white one for none) at `slot`,
 ## 1 to 3, with its sampler.
@@ -831,6 +890,7 @@ fn Metal.load_textures(mut self, textures List[gfx3d.Texture]) ! MetalError
         tex := textures[self.textures.len() - 1]
         self.textures.push(upload(self.device, tex))
         self.chosen.push(self.sampler_for(tex.anisotropy))
+        self.keep_slices(self.textures.len() - 1, tex)
     if self.textures.contains(0)
         return MetalError(why: "std.gfx3d.17: cannot make a texture")
 
@@ -841,8 +901,21 @@ pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
     if at <= 0 or at >= self.textures.len()
         return
     msg0(self.textures[at], "release")
+    if held := self.slices.get(at)
+        for slice in held
+            msg0(slice, "release")
+        self.slices.remove(at)
     self.textures[at] = upload(self.device, tex)
     self.chosen[at] = self.sampler_for(tex.anisotropy)
+    self.keep_slices(at, tex)
+
+## Uploads the other layers of `tex`, the texture at place `at`, if it has them.
+fn Metal.keep_slices(mut self, at int, tex gfx3d.Texture)
+    if tex.more.len() > 0
+        self.slices[at] = [
+            upload(self.device, gfx3d.Texture(levels: levels))
+            for levels in tex.more
+        ]
 
 ## Color `rgb` as four floats, red and blue exchanged when `swap`.
 fn color4(rgb int, swap bool) List[float]
@@ -967,6 +1040,13 @@ fn Metal.encode_map(
     msg1(enc, "setDepthStencilState:", self.depth)
     mut current := self.map_pso
     unsafe
+        # The outermost four texels stay empty (std.gfx3d.27). An MTLScissorRect
+        # (x, y, width, height) is passed by reference.
+        inner := mem.alloc(4, 4)
+        inner.offset(2).write(gfx3d.SHADOW_SIZE - 8)
+        inner.offset(3).write(gfx3d.SHADOW_SIZE - 8)
+        msg1(enc, "setScissorRect:", address(mem.cast(inner, 0.to_u8())))
+        mem.free(inner)
         f := mem.alloc(FRAME_FLOATS * 4, 0.to_u8())
         put_floats(f, frame_values(scene, lm, false, 1.0))
         msg3(enc, "setVertexBytes:length:atIndex:", address(f), FRAME_FLOATS * 4, 3)
@@ -1140,12 +1220,15 @@ fn Metal.run(
             self.bind_texture(enc, item.texture, 1)
             self.bind_texture(enc, item.normals, 2)
             self.bind_texture(enc, item.roughness, 3)
+            self.bind_texture(enc, item.emissive, 4)
+            self.bind_ground(enc, item.layers, item.weights)
             put_floats(f, frame_values(scene, lm, swap, item.alpha.min(1.0)))
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.positions, 0, 0)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.normals, 0, 1)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
             msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.uvs, 0, 4)
+            msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.colors, 0, 8)
             msg3(
                 enc,
                 "setVertexBuffer:offset:atIndex:",

@@ -678,6 +678,17 @@ fn File.part(
                 share := if all > 0.0 then much[i * 4 + k].max(0.0) / all elif k
                     == 0 then 1.0 else 0.0
                 weights.push(share)
+    # A vertex's color (`COLOR_0`) is linear, like a material's.
+    mut tints := List[float]()
+    if attributes.num("COLOR_0") != none
+        which := whole(attributes, "COLOR_0", -1)
+        width := if self.item("accessors", which)?.text("type", "") == "VEC4" then 4 else 3
+        read := self.values(which, width)?
+        if read.len() != count * width
+            return bad("vertex colors do not fit the vertices")
+        for i in 0..count
+            for k in 0..3
+                tints.push(srgb(read[i * width + k].max(0.0).min(1.0)))
     mut mesh := gfx3d.empty_mesh()
     for i in 0..count
         x := points[i * 3]
@@ -703,9 +714,14 @@ fn File.part(
         mesh.uvs = spots
         mesh.joints = joints
         mesh.weights = weights
+        mesh.colors = tints
     else
         mesh = flatten(mesh.positions, spots, indices)
-        # A flat triangle's corners are new vertices; each keeps its joints.
+        # A flat triangle's corners are new vertices; each keeps its color and joints.
+        if tints.len() > 0
+            for i in indices
+                for k in 0..3
+                    mesh.colors.push(tints[i * 3 + k])
         if joints.len() > 0
             for i in indices
                 for k in 0..4
