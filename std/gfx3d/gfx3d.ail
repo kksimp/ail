@@ -358,6 +358,9 @@ pub struct Instance
     ## through it, 0 to 1: a leaf or a blade of grass with the sun behind it
     ## (std.gfx3d.55).
     pub through float = 0.0
+    ## Drawn as the sky: the renderer adds one such item for a scene with
+    ## `sky` (std.gfx3d.56). Programs leave it false.
+    pub backdrop bool = false
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints.
@@ -767,6 +770,9 @@ pub struct Scene
     ## The surroundings that shiny surfaces mirror in place of the sky's two
     ## colors: a handle from `renderer.add_environment` (std.gfx3d.50).
     pub environment int? = none
+    ## Whether the surroundings are drawn behind everything, in place of
+    ## `background` (std.gfx3d.56).
+    pub sky bool = false
     ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
     ## four numbers (std.gfx3d.41).
     pub time float = 0.0
@@ -774,6 +780,72 @@ pub struct Scene
     ## The direction the wind blows in and, as its length, how hard: it sways
     ## the items with a `sway`, in time with `time` (std.gfx3d.42).
     pub wind Vec3? = none
+
+## The line of sight through each place of the view (std.gfx3d.56): through
+## `x`, `y`, each from -1 at the left and bottom to 1, it is the first plus `x`
+## times the second plus `y` times the third. `none` for a camera that sees
+## along parallel lines.
+pub fn Camera.sky_rays(self)(Vec3, Vec3, Vec3)?
+    if self.eye() == none
+        return none
+    m := self.view_proj.m
+    across := v3(m[0], m[4], m[8])
+    upward := v3(m[1], m[5], m[9])
+    ahead := v3(m[3], m[7], m[11])
+    mut middle := across.cross(upward)
+    mut side := upward.cross(ahead)
+    mut rise := ahead.cross(across)
+    if ahead.dot(middle) < 0.0
+        middle = middle.times(-1.0)
+        side = side.times(-1.0)
+        rise = rise.times(-1.0)
+    if ahead.dot(middle) < 1.0e-12
+        return none
+    (middle, side, rise)
+
+## How near the far end of sight the sky is drawn: its depth, of 1.
+pub SKY_DEPTH := 0.9999
+
+## The square the sky is drawn on (std.gfx3d.56): corners at -1 and 1 in x and
+## y, both sides showing.
+pub fn sky_square() Mesh
+    Mesh(
+        positions: [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0],
+        normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        indices: [0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2],
+    )
+
+## Where `sky_square` goes to fill the view at depth `SKY_DEPTH`: its middle,
+## and the steps to its right and upper edges. `none` when the camera has no
+## such place.
+pub fn Camera.sky_place(self)(Vec3, Vec3, Vec3)?
+    eye := self.eye() else return none
+    middle, side, rise := self.sky_rays() else return none
+    m := self.view_proj.m
+    deep := v3(m[2], m[6], m[10])
+    start := deep.dot(eye) + m[14]
+    by := SKY_DEPTH * v3(m[3], m[7], m[11]).dot(middle) - deep.dot(middle)
+    if by.abs() < 1.0e-12 or start / by <= 0.0
+        return none
+    t := start / by
+    (eye.plus(middle.times(t)), side.times(t), rise.times(t))
+
+## The item a renderer adds to draw the sky of a scene with `sky` and
+## surroundings, on the mesh `square` (a handle of `sky_square`), or `none`
+## when the scene has no sky to draw.
+pub fn Scene.sky_item(self, square int) Instance?
+    if not self.sky or self.environment == none
+        return none
+    middle, side, rise := self.camera.sky_place() else return none
+    wide := side.length() + rise.length()
+    Instance(
+        mesh: square,
+        at: middle,
+        color: 0xffffff,
+        scale: v3(wide, wide, wide),
+        casts: false,
+        backdrop: true,
+    )
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
@@ -828,7 +900,7 @@ pub fn Scene.needs_lamps(self) bool
         or self.shadow_steps() > 1
         or self.fog != none
         or self.grade != none
-        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none or i.through > 0.0)
+        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none or i.through > 0.0 or i.backdrop)
 
 ## `through` as the renderers take it: one of 256 steps from 0 to 1, which is
 ## what an instance's record holds (std.gfx3d.55).
@@ -966,7 +1038,12 @@ pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0)
     # take that for granted, and get the lean of the wind and its clock there.
     blows := self.blows(item)
     lean := (self.wind else v3(0.0, 0.0, 0.0)).times(item.sway)
-    for k, v in item.model().m.enumerate()
+    mut model := item.model()
+    if item.backdrop
+        # The sky's square, set across the far end of sight (std.gfx3d.56).
+        if place := self.camera.sky_place()
+            model = placed(place.1, place.2, v3(0.0, 0.0, 1.0), place.0)
+    for k, v in model.m.enumerate()
         if blows and k == 3
             out.push_f32_le(lean.x)
         elif blows and k == 7
@@ -992,7 +1069,8 @@ pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0)
     out.push_f32_le(item.gloss)
     # From 16 up, `through` in 255ths (std.gfx3d.55).
     out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0)
-    out.push_f32_le(if item.layers != none then item.tile else item.cutoff.max(0.0))
+    # Under 0 for the sky (std.gfx3d.56).
+    out.push_f32_le(if item.backdrop then -1.0 elif item.layers != none then item.tile else item.cutoff.max(0.0))
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,
     # which neither color tints.

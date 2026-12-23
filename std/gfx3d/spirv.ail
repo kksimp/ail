@@ -696,7 +696,14 @@ fn mesh_fragment(
     facing := emit(mut m, 127, b.float_t, [along])
     mut lambert := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
     mut through := b.zero
+    # 1 for the item that draws the sky (std.gfx3d.56): mat.w under 0.
+    mut backdrop := b.zero
     if lit
+        backdrop = emit(mut m, 169, b.float_t, [
+            emit(mut m, 184, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero]),
+            b.one,
+            b.zero,
+        ])
         # Light on the far side comes through by the item's `through`
         # (std.gfx3d.55): mat.z from 16 up, in 255ths. OpShiftRightArithmetic
         # is 195, OpConvertSToF 111.
@@ -799,6 +806,7 @@ fn mesh_fragment(
             emit(mut m, 61, b.v3, [in_ambient]),
             facing,
             through,
+            backdrop,
         )
     if glows
         # The emissive map's colors, added when the item names one.
@@ -814,7 +822,10 @@ fn mesh_fragment(
         shaded = emit(mut m, 129, b.v3, [shaded, rgb_given])
     if lit
         shaded = toned(mut m, b, d, lamps, glsl, shaded)
+        # Fog leaves the sky as it is (std.gfx3d.56).
+        clear := shaded
         shaded = fogged(mut m, b, d, lamps, glsl, shaded)
+        shaded = emit(mut m, 12, b.v3, [glsl, 46, shaded, clear, thrice(mut m, b, backdrop)])
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
     bl := emit(mut m, 81, b.float_t, [shaded, 2])
@@ -1275,6 +1286,7 @@ fn lamp_light(
     sky int,
     sun_facing int,
     through int,
+    backdrop int,
 ) int
     world := emit(mut m, 61, b.v3, [l.in_world])
     eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
@@ -1401,6 +1413,10 @@ fn lamp_light(
         emit(mut m, 142, b.v3, [unit, emit(mut m, 133, b.float_t, [l.sky[5], facing_eye])]),
         sight,
     ])
+    # The sky itself is seen straight along the line of sight, at its
+    # sharpest (std.gfx3d.56). OpFNegate is 127.
+    behind := thrice(mut m, b, backdrop)
+    seen_way := emit(mut m, 12, b.v3, [glsl, 46, back_way, emit(mut m, 127, b.v3, [sight]), behind])
     around := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[8]])])
     last := emit(mut m, 81, b.float_t, [around, 0])
     held := emit(mut m, 12, b.float_t, [glsl, 43, gloss, b.zero, emit(
@@ -1414,7 +1430,8 @@ fn lamp_light(
         emit(mut m, 133, b.float_t, [rough, rough]),
         emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
     ])
-    shown := emit(mut m, 88, b.v4, [emit(mut m, 61, l.cube[1], [l.cube[3]]), back_way, 2, copy])
+    sharp := emit(mut m, 133, b.float_t, [copy, emit(mut m, 131, b.float_t, [b.one, backdrop])])
+    shown := emit(mut m, 88, b.v4, [emit(mut m, 61, l.cube[1], [l.cube[3]]), seen_way, 2, sharp])
     cube_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [shown, shown, 0, 1, 2]))
     there := emit(mut m, 190, d.bool_t, [last, b.zero])
     pick := emit(mut m, 169, b.float_t, [there, b.one, b.zero])
@@ -1424,7 +1441,8 @@ fn lamp_light(
         fresnel,
     ])
     whole := emit(mut m, 129, b.v3, [mirror, emit(mut m, 142, b.v3, [seen_sky, amount])])
-    emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [shaded, extra]), whole])
+    lit := emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [shaded, extra]), whole])
+    emit(mut m, 12, b.v3, [glsl, 46, lit, cube_rgb, behind])
 
 ## The normal `n` turned by the normal map (std.gfx3d.23), when `mat.z` says
 ## the item names one. Where u and v grow in the world comes from how the place

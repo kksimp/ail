@@ -27,6 +27,8 @@ pub struct Renderer
     gpu metal.Metal?
     vk vulkan.Vulkan?
     last gfx3d.Timings?
+    ## The mesh the sky is drawn on, once a scene has had one (std.gfx3d.56).
+    sky_square int? = none
 
 ## The GPU when there is one std.gfx3d supports, else the CPU. `AIL_3D=software`
 ## picks the CPU.
@@ -262,6 +264,17 @@ fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
             shown.items[i] = item
     shown
 
+## `live(scene)` for a GPU, with the item that draws its sky (std.gfx3d.56).
+fn Renderer.shown(mut self, scene gfx3d.Scene) gfx3d.Scene
+    mut shown := self.live(scene)
+    if not shown.sky or shown.environment == none
+        return shown
+    if self.sky_square == none
+        self.sky_square = self.add_mesh(gfx3d.sky_square())
+    if item := shown.sky_item(self.sky_square else 0)
+        shown.items.push(item)
+    shown
+
 ## What the last frame drawn or presented cost (std.gfx3d.29), or `none` before
 ## the first.
 pub fn Renderer.timings(self) gfx3d.Timings?
@@ -305,7 +318,7 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return RenderError(why: "a picture needs a positive size")
-    scene_shown := self.live(scene)
+    scene_shown := if self.backend() == "software" then self.live(scene) else self.shown(scene)
     if gpu := self.gpu
         mut device := gpu
         device.draw(self.meshes, self.textures, scene_shown, w, h, dst) else err
@@ -368,8 +381,9 @@ pub fn Renderer.set_overlay(self, src *u8)
 
 ## Draws `scene` into the attached window, with no copy through the program.
 pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
+    shown := self.shown(scene)
     mut device := self.vk else return RenderError(why: "std.gfx3d.9: there is no GPU")
-    device.present(self.meshes, self.textures, self.live(scene)) else err
+    device.present(self.meshes, self.textures, shown) else err
         return RenderError(why: err.why)
     self.vk = device
     self.last = device.timings
@@ -382,8 +396,9 @@ pub fn Renderer.render_shared(
     h int,
     target metal.Shared,
 ) ! RenderError
+    shown := self.shown(scene)
     mut device := self.gpu else return RenderError(why: "std.gfx3d.9: there is no GPU")
-    device.draw_shared(self.meshes, self.textures, self.live(scene), w, h, target) else err
+    device.draw_shared(self.meshes, self.textures, shown, w, h, target) else err
         return RenderError(why: err.why)
     self.gpu = device
     self.last = device.timings
