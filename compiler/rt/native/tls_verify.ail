@@ -8,6 +8,9 @@
 ## name constraints. A certificate is a `List[int]` of tls_x509.ail.
 
 TV_MAX_DEPTH := 8
+# The most signatures one path search checks (std.tls.2): a peer may send hundreds of certificates of
+# one name signed by one key, whose orderings would otherwise take for ever.
+TV_MAX_CHECKS := 100
 TV_DIGITAL_SIGNATURE := 1
 TV_KEY_CERT_SIGN := 32
 
@@ -220,6 +223,22 @@ fn tv_dns_within(name0 str, base str) bool
         return name.ends_with(base)
     name == base or name.ends_with(".{base}")
 
+## Whether the wildcard name `name` (`*.x`) can stand for a name of the excluded subtree `base`: one
+## label under `x` (`www.x`), which `tv_dns_within` doesn't see in `*.x` itself.
+fn tv_wildcard_meets(name0 str, base0 str) bool
+    mut name := http_lower(str_addr(name0) + 16, load64(str_addr(name0)))
+    while name.ends_with(".")
+        name = name.slice(0, name.len() - 1)
+    if not name.starts_with("*.")
+        return false
+    mut base := base0
+    while base.ends_with(".")
+        base = base.slice(0, base.len() - 1)
+    sfx := name.slice(1, name.len())
+    if base.len() <= sfx.len() or not base.ends_with(sfx)
+        return false
+    not base.slice(0, base.len() - sfx.len()).contains(".")
+
 ## 1 if the subtree `[ta, ta + tn)` (a GeneralName) covers the name (kind 130
 ## DNS or 135 IP, bytes `na`/`nn`), 0 if it applies and does not, -1 if it is
 ## of another form.
@@ -251,6 +270,11 @@ fn tv_allowed(ca List[int], kind int, na int, nn int) str
             base := der_any(p, st[1], st[1] + st[2])
             if tv_subtree(p, base, kind, na, nn) == 1
                 return msg
+            if kind == 130 and base[0] == 130 and tv_wildcard_meets(
+                net_text(na, nn),
+                http_lower(p + base[1], base[2]),
+            )
+                return msg
             i = st[3]
     if ca[X_NCP] >= 0
         end := ca[X_NCP] + ca[X_NCPN]
@@ -276,6 +300,15 @@ fn tv_note(mut best List[int], msg str)
     if best[0] == 0
         best[0] = str_addr(msg)
 
+## Count one signature check of the search (`best[1]`): false once there were `TV_MAX_CHECKS`,
+## with that as the search's message.
+fn tv_spend(mut best List[int], leaf List[int]) bool
+    if best[1] >= TV_MAX_CHECKS
+        best[0] = str_addr("the certificate chain for `{x_name(leaf)}` takes too many signature checks to verify")
+        return false
+    best[1] += 1
+    true
+
 ## Whether every name of the leaf `path[0]` is allowed by the other certificates
 ## of the path and by `root` (an empty list for nobody).
 fn tv_constraints(path List[List[int]], root List[List[int]], mut best List[int]) bool
@@ -298,14 +331,17 @@ fn tv_constraints(path List[List[int]], root List[List[int]], mut best List[int]
                 return false
     true
 
-## "" if `ca` may issue the next certificate of `path`, else the message.
-fn tv_usable_ca(ca List[int], path List[List[int]], now int) str
+## "" if `ca` may issue the next certificate of `path`, a client's chain when `client`, else the
+## message. A CA with an extended key usage must allow the leaf's purpose (std.net.102).
+fn tv_usable_ca(ca List[int], path List[List[int]], now int, client bool) str
     name := x_name(ca)
     if ca[X_CA] == 0
         return "`{name}` issued a certificate but isn't a certificate authority"
     if ca[X_KU] >= 0 and ca[X_KU].bit_and(TV_KEY_CERT_SIGN) == 0
         return "`{name}` isn't allowed to sign certificates (key usage)"
-    if not tv_eku_ok(ca)
+    if client and not tsm_eku_ok(ca)
+        return "`{name}` isn't allowed to issue client certificates (extended key usage)"
+    if not client and not tv_eku_ok(ca)
         return "`{name}` isn't allowed to issue server certificates (extended key usage)"
     d := tv_dates(ca, now)
     if d != ""
@@ -325,6 +361,7 @@ fn tv_extend(
     now int,
     mut used List[int],
     mut best List[int],
+    client bool,
 ) bool
     c := path[path.len() - 1]
     nobody := List[List[int]]()
@@ -335,6 +372,8 @@ fn tv_extend(
     for r in roots
         if not x_same_name(r[X_DER], r[X_SUB], r[X_SUBN], c[X_DER], c[X_ISS], c[X_ISSN])
             continue
+        if not tv_spend(mut best, path[0])
+            return false
         e := x_signed_by(c, r)
         if e == ""
             if tv_constraints(path, [r], mut best)
@@ -361,17 +400,19 @@ fn tv_extend(
                 seen = true
         if seen
             continue
-        u := tv_usable_ca(cand, path, now)
+        u := tv_usable_ca(cand, path, now, client)
         if u != ""
             tv_note(mut best, u)
             continue
+        if not tv_spend(mut best, path[0])
+            return false
         e := x_signed_by(c, cand)
         if e != ""
             tv_note(mut best, e)
             continue
         used[i] = 1
         path.push(cand)
-        if tv_extend(mut path, pool, roots, now, mut used, mut best)
+        if tv_extend(mut path, pool, roots, now, mut used, mut best, client)
             return true
         path.pop()
         used[i] = 0
@@ -407,8 +448,8 @@ fn tv_chain(chain List[List[int]], roots List[List[int]], host str, now int) str
     for i in 0..pool.len()
         used.push(0)
     mut path := [leaf]
-    mut best := [0]
-    if tv_extend(mut path, pool, roots, now, mut used, mut best)
+    mut best := [0, 0]
+    if tv_extend(mut path, pool, roots, now, mut used, mut best, false)
         return ""
     if best[0] != 0
         return str_at(best[0])

@@ -1,0 +1,57 @@
+## std.postgres.7: once a SCRAM login has begun, AuthenticationOk without the server's final message (its
+## signature) is refused. A server that does not know the password cannot sign, so it must not be able to skip it.
+use std.net
+use std.db.postgres
+
+fn msg(kind int, body bytes) bytes
+    mut h := List[u8]()
+    h.push_u8(kind)
+    h.push_u32_be(body.len() + 4)
+    bytes.from_list(h) + body
+
+fn int32(n int) bytes
+    mut h := List[u8]()
+    h.push_u32_be(n)
+    bytes.from_list(h)
+
+## Offers SCRAM, then says the login succeeded: `early` right after the offer, else after the client's proof.
+fn serve(l net.Listener, early bool) ! net.NetError
+    c := l.accept()?
+    _ := c.read_bytes(4096)?
+    c.write_bytes(msg(82, int32(10) + b"SCRAM-SHA-256\x00\x00"))?
+    first := c.read_bytes(4096)?
+    if not early
+        text := first[5..first.len()].text()
+        nonce := text.slice((text.find("r=") else 0) + 2)
+        c.write_bytes(msg(82, int32(11) + "r={nonce}server,s=c2FsdA==,i=4096".to_bytes()))?
+        _ := c.read_bytes(4096)?
+    c.write_bytes(msg(82, int32(0)) + msg(90, b"I"))?
+    c.close()
+
+fn attempt(early bool) !str
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":").last() else "0").to_int() else 0
+    t := spawn serve(l, early)
+    cfg := postgres.Config(
+        host: "127.0.0.1",
+        port: port,
+        user: "ann",
+        password: "pw",
+        database: "db",
+        timeout_ms: 5000,
+        tls: postgres.Tls.Disable,
+    )
+    out := login(cfg)
+    t.wait()?
+    l.close()
+    out
+
+fn login(cfg postgres.Config) str
+    mut c := postgres.connect_with(cfg) else err
+        return "{err.kind.name()}: {err.message}"
+    c.close()
+    "connected"
+
+fn main() !
+    print(attempt(true)?)
+    print(attempt(false)?)
