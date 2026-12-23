@@ -39,6 +39,7 @@ Ail-LLM on Linux x86-64, 4 cores, the three built side by side, with the late pa
 ## Consequences
 
 - With the two compiler changes of the same pull request, which remove needless copies and hold one function at a time in
-  its longest form, the Ail-LLM build goes from 146 s and 3,563 MB to about 114 s and 1,782 MB.
+  its longest form, the Ail-LLM build goes from 168 s and 3,653 MB to 146 s and 1,829 MB (medians of 5 pairs, old and
+  new side by side on a shared machine).
 - `ail check` on Ail-LLM, the same compiler, peaks at 1,477 MB instead of 2,550 MB in the same time.
 - As with ADR 1226, the shipped CLI has it from the first seed cut after it lands.
