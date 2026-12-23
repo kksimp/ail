@@ -2,7 +2,8 @@
 # the client announces (SETTINGS_MAX_HEADER_LIST_SIZE) fails the request: a few
 # kilobytes of references to one long table entry would otherwise name many
 # megabytes. The program is the server (a test CA, `h2` by ALPN) and runs
-# itself as the client.
+# itself as the client. A field with CR or LF, which would start another line
+# in an HTTP/1.1 message built from it, fails the request too (RFC 9113 8.2.1).
 use std.env
 use std.fs
 use std.net
@@ -32,6 +33,13 @@ fn bomb(n int) bytes
     for _ in 0..n
         b.push_u8(190)
     bytes.from_list(b)
+
+## HEADERS with status 200 and one field, literal and not indexed.
+fn field(name str, value str) bytes
+    http2.encode([
+        http2.Field(name: ":status", value: "200"),
+        http2.Field(name: name, value: value),
+    ])
 
 ## One connection: the client's preface and request are read, `block` is the
 ## response's header block, and the server waits for the client to leave.
@@ -80,8 +88,8 @@ fn main() !
     fs.write_text("{dir}/ca.pem", ca_pem())?
     fs.write_text("{dir}/ec.pem", ec_pem())?
     fs.write_text("{dir}/ec.key", ec_key())?
-    names := ["within the limit", "over the limit"]
-    blocks := [bomb(3), bomb(1000)]
+    names := ["within the limit", "over the limit", "CR LF in a value", "CR LF in a name"]
+    blocks := [bomb(3), bomb(1000), field("x-a", "1\r\nset-cookie: a=b"), field("x\r\ny", "1")]
     for i in 0..names.len()
         l := net.listen_tls_alpn("127.0.0.1:0", "{dir}/ec.pem", "{dir}/ec.key", ["h2"])?
         server := spawn answer(l, blocks[i])
