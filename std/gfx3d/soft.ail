@@ -211,6 +211,9 @@ fn shade(
     camera gfx3d.Camera,
     shine float,
     gloss float,
+    grade gfx3d.Grade?,
+    given gfx3d.Vec3,
+    painted gfx3d.Color?,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     mut lambert := light.diffuse * (if facing > 0.0 then facing else 0.0)
@@ -223,10 +226,19 @@ fn shade(
         light.ambient * sky.y + item.glow + lambert * sun.y,
         light.ambient * sky.z + item.glow + lambert * sun.z,
     )
-    r := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
-    g := (item.color / 256 % 256).to_float() / 255.0 * tint.y
-    b := (item.color % 256).to_float() / 255.0 * tint.z
-    if light.points.len() == 0 and item.shine <= 0.0
+    mut r := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
+    mut g := (item.color / 256 % 256).to_float() / 255.0 * tint.y
+    mut b := (item.color % 256).to_float() / 255.0 * tint.z
+    # A shader's color stands in for the surface's own (std.gfx3d.41).
+    if own := painted
+        r = own.r.max(0.0)
+        g = own.g.max(0.0)
+        b = own.b.max(0.0)
+    if grade != none
+        r = r.pow(2.2)
+        g = g.pow(2.2)
+        b = b.pow(2.2)
+    if grade == none and light.points.len() == 0 and item.shine <= 0.0
         return (byte_of(r * lit.x), byte_of(g * lit.y), byte_of(b * lit.z))
     unit := n.unit()
     sight := camera.towards(at)
@@ -236,7 +248,20 @@ fn shade(
         toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
         k := shine * lambert / facing * highlight(unit, toward, sight, gloss)
         mirrored = mirrored.plus(sun.times(k))
-    (byte_of(r * (lit.x + added.x) + mirrored.x), byte_of(g * (lit.y + added.y) + mirrored.y), byte_of(b * (lit.z + added.z) + mirrored.z))
+    x := r * (lit.x + added.x) + mirrored.x
+    y := g * (lit.y + added.y) + mirrored.y
+    z := b * (lit.z + added.z) + mirrored.z
+    how := grade else return (byte_of(x), byte_of(y), byte_of(z))
+    (toned(x + given.x.pow(2.2), how), toned(y + given.y.pow(2.2), how), toned(z + given.z.pow(2.2), how))
+
+## A linear amount of light as the byte a graded frame shows (std.gfx3d.39).
+fn toned(light float, grade gfx3d.Grade) u8
+    e := light * grade.exposure
+    v := match grade.tone
+        gfx3d.Tone.Clamp => e
+        gfx3d.Tone.Reinhard => e / (e + 1.0)
+        gfx3d.Tone.Filmic => (e * (e * 2.51 + 0.03)) / (e * (e * 2.43 + 0.59) + 0.14)
+    byte_of(v.max(0.0).min(1.0).pow(1.0 / 2.2))
 
 ## The parts of `0xRRGGBB`, each from 0 to 1.
 fn rgb_of(color int) gfx3d.Vec3
@@ -451,6 +476,9 @@ fn fill_triangle(
     maps Maps,
     camera gfx3d.Camera,
     fog gfx3d.Fog?,
+    grade gfx3d.Grade?,
+    painter gfx3d.Shader?,
+    knobs List[float],
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -514,9 +542,38 @@ fn fill_triangle(
                 shine = item.shine * smooth
                 gloss = 1.0 + (item.gloss - 1.0) * smooth
             mut at_world := gfx3d.v3(0.0, 0.0, 0.0)
-            if light.points.len() > 0 or item.shine > 0.0 or fog != none
+            painting := if _ := painter then true else false
+            if light.points.len() > 0
+                or item.shine > 0.0
+                or fog != none
+                or grade != none
+                or painting
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
+            # What a graded frame adds in linear light; any other adds it after.
+            mut given := gfx3d.v3(0.0, 0.0, 0.0)
+            if grade != none
+                if picture := maps.emissive
+                    given = textured(picture, a, b, c, area, cx, cy)
+            mut painted := none
+            if shading := painter
+                u, v := mapped(a, b, c, area, cx, cy)
+                kept := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
+                green := (item.color / 256 % 256).to_float() / 255.0 * tint.y
+                blue := (item.color % 256).to_float() / 255.0 * tint.z
+                run := shading.run
+                painted = run(gfx3d.Surface(
+                    u: u,
+                    v: v,
+                    at: at_world,
+                    normal: normal.unit(),
+                    color: gfx3d.Color(r: kept, g: green, b: blue),
+                    time: knobs[0],
+                    p0: knobs[1],
+                    p1: knobs[2],
+                    p2: knobs[3],
+                    p3: knobs[4],
+                ))
             mut r, mut g, mut bl := shade(
                 light,
                 item,
@@ -528,12 +585,17 @@ fn fill_triangle(
                 camera,
                 shine,
                 gloss,
+                grade,
+                given,
+                painted,
             )
-            if picture := maps.emissive
-                own_light := textured(picture, a, b, c, area, cx, cy)
-                r = byte_of(r.to_float() / 255.0 + own_light.x)
-                g = byte_of(g.to_float() / 255.0 + own_light.y)
-                bl = byte_of(bl.to_float() / 255.0 + own_light.z)
+            # A graded frame has added what the surface gives off already.
+            if grade == none
+                if picture := maps.emissive
+                    own_light := textured(picture, a, b, c, area, cx, cy)
+                    r = byte_of(r.to_float() / 255.0 + own_light.x)
+                    g = byte_of(g.to_float() / 255.0 + own_light.y)
+                    bl = byte_of(bl.to_float() / 255.0 + own_light.z)
             if haze := fog
                 if eye := camera.eye()
                     far := (at_world.minus(eye).length() - haze.start).max(0.0)
@@ -728,6 +790,7 @@ pub fn draw(
     w int,
     h int,
     textures List[gfx3d.Texture] = [],
+    shaders List[gfx3d.Shader] = [],
 ) List[u8]
     requires w > 0 and h > 0
     mut px := [0.to_u8() for _ in 0..w * h * 4]
@@ -742,6 +805,7 @@ pub fn draw(
     boxes := [mesh.bounds() for mesh in meshes]
     lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
     map := if shadows then shadow_map(meshes, scene, lm, textures) else List[float]()
+    knobs := scene.knobs()
     for n in scene.draw_order()
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
@@ -756,6 +820,7 @@ pub fn draw(
         lmm := lm.mul(item.model())
         model := item.model()
         tex := picture_of(textures, item.texture)
+        painter := shader_of(shaders, item.shader)
         normals := picture_of(textures, item.normals)
         roughness := picture_of(textures, item.roughness)
         for t in 0..mesh.indices.len() / 3
@@ -792,8 +857,93 @@ pub fn draw(
                     maps,
                     scene.camera,
                     scene.fog,
+                    scene.grade,
+                    painter,
+                    knobs,
                 )
+    sparkle(mut px, depth, scene, textures, w, h)
     px
+
+fn shader_of(shaders List[gfx3d.Shader], handle int?) gfx3d.Shader?
+    at := handle else return none
+    if at < 0 or at >= shaders.len()
+        return none
+    shaders[at]
+
+## Draws the scene's particles over the items (std.gfx3d.40): each a rectangle
+## on the screen at one depth, hidden by what is nearer and hiding nothing.
+fn sparkle(
+    mut px List[u8],
+    depth List[float],
+    scene gfx3d.Scene,
+    textures List[gfx3d.Texture],
+    w int,
+    h int,
+)
+    records, groups := scene.sparks()
+    if groups.len() == 0
+        return
+    right, up := scene.camera.axes()
+    m := scene.camera.view_proj.m
+    packed := bytes.from_list(records)
+    mut n := 0
+    for group in groups
+        tex := picture_of(textures, group.texture)
+        for _ in 0..group.count
+            values := [packed.f32_le(n * gfx3d.PARTICLE_BYTES + k * 4) for k in 0..12]
+            n += 1
+            half := values[3] * 0.5
+            center := gfx3d.v3(values[0], values[1], values[2])
+            mid := clip_of(m, center)
+            # The square faces the camera, so all of it is at its center's depth.
+            if mid.3 <= 0.0 or mid.2 < 0.0 or mid.2 > mid.3
+                continue
+            z := mid.2 / mid.3
+            a := clip_of(m, center.minus(right.times(half)).plus(up.times(half)))
+            c := clip_of(m, center.plus(right.times(half)).minus(up.times(half)))
+            left := (a.0 / a.3 + 1.0) * 0.5 * w.to_float()
+            top := (1.0 - a.1 / a.3) * 0.5 * h.to_float()
+            wide := (c.0 / c.3 + 1.0) * 0.5 * w.to_float() - left
+            tall := (1.0 - c.1 / c.3) * 0.5 * h.to_float() - top
+            if not (wide > 0.0 and tall > 0.0)
+                continue
+            mut level := 0.0
+            if picture := tex
+                across := picture.levels[0].width.to_float() / wide
+                down := picture.levels[0].height.to_float() / tall
+                level = level_of((across * across).max(down * down))
+            for y in pixel(top - 0.5, h)..pixel(top + tall + 0.5, h)
+                v := (y.to_float() + 0.5 - top) / tall
+                if v < 0.0 or v >= 1.0
+                    continue
+                for x in pixel(left - 0.5, w)..pixel(left + wide + 0.5, w)
+                    u := (x.to_float() + 0.5 - left) / wide
+                    at := y * w + x
+                    if u < 0.0 or u >= 1.0 or z >= depth[at]
+                        continue
+                    mut texel := gfx3d.v3(1.0, 1.0, 1.0)
+                    mut alpha := values[7]
+                    if picture := tex
+                        texel = sample(picture, u, v, level)
+                        alpha *= sample_alpha(picture, u, v, level)
+                    keep := values[11]
+                    shown := [
+                        byte_of(texel.x * values[4] * keep + values[8]),
+                        byte_of(texel.y * values[5] * keep + values[9]),
+                        byte_of(texel.z * values[6] * keep + values[10]),
+                    ]
+                    for k, color in shown.enumerate()
+                        under := px[at * 4 + k]
+                        if group.add
+                            sum := under.to_int()
+                                + (color.to_int().to_float() * alpha + 0.5).to_int()
+                            px[at * 4 + k] = sum.min(255).to_u8()
+                        else
+                            px[at * 4 + k] = mix(color, under, alpha)
+
+## `p` in clip space: x, y, z and w.
+fn clip_of(m List[float], p gfx3d.Vec3)(float, float, float, float)
+    (m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12], m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13], m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14], m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15])
 
 ## The number in `scene.items` of the nearest instance under the pixel
 ## position `x`, `y` of a `w` by `h` view, or `none` (std.gfx3d.6). Triangles

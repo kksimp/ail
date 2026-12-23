@@ -19,14 +19,15 @@ fixrun  18 items
 fmt  74 items
 help  14 items
 load  199 items
-mir  1654 items
+mir  1655 items
 msl  55 items
 obj  69 items
 pkg  76 items
 ptx  81 items
 scaffold  9 items
+shader  25 items
 spirv  16 items
 std.args  40 items
 syntax  159 items
 watch  5 items
-x64  936 items
+x64  995 items

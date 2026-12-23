@@ -45,21 +45,33 @@ float3 dfdx(float3); float3 dfdy(float3); float2 dfdx(float2); float2 dfdy(float
 float max(float, float); float min(float, float); int clamp(int, int, int);
 float sign(float); float pow(float, float); float exp(float);
 float3 saturate(float3);
+float3 pow(float3, float3);
 float mix(float, float, float); float3 mix(float3, float3, float);
+// What a shader's own function may call (std.gfx3d.41).
+template <class T> T as_type(uint);
+float sin(float); float cos(float); float tan(float); float sqrt(float); float abs(float);
+float floor(float); float ceil(float); float log(float); float log2(float); float atan2(float, float);
+float3 max(float3, float3);
 """
 
 
 def shaders(path):
     text = path.read_text()
+    if path.suffix == ".metal":
+        # A source a program built, as `tools/job3d/spirv.ail` writes one.
+        return prepared(text, 1, path)
     found = re.search(r'^SHADERS := """\n(.*?)\n    """$', text, re.M | re.S)
     if not found:
         sys.exit(f"{path}: no SHADERS string found")
-    body = found.group(1).replace("\\{", "{")
-    body = body.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
-    body = re.sub(r"\b(float[234]|uint2)\(", r"make_\1(", body)
     # Line 1 of the result is the string's first line in the .ail file.
     line = text[: found.start(1)].count("\n") + 1
-    return f'#line {line} "{path.relative_to(ROOT)}"\n{body}\n'
+    return prepared(found.group(1).replace("\\{", "{"), line, path.relative_to(ROOT))
+
+
+def prepared(body, line, path):
+    body = body.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
+    body = re.sub(r"\b(float[234]|uint2)\(", r"make_\1(", body)
+    return f'#line {line} "{path}"\n{body}\n'
 
 
 def main():
@@ -67,7 +79,8 @@ def main():
     if clang is None:
         print("check-msl: clang++ not found; skipping")
         return 0
-    source = STUB + shaders(ROOT / "std/gfx3d/metal.ail")
+    given = sys.argv[1] if len(sys.argv) > 1 else ROOT / "std/gfx3d/metal.ail"
+    source = STUB + shaders(pathlib.Path(given))
     done = subprocess.run(
         [clang, "-x", "c++", "-std=c++17", "-fsyntax-only", "-"],
         input=source,

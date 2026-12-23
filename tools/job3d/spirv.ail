@@ -1,7 +1,17 @@
 ## Writes the Vulkan shaders of std.gfx3d for spirv-val.
 use std.env
 use std.fs
+use std.gfx3d
+use std.gfx3d.metal
 use std.gfx3d.spirv
+
+fn banded(s gfx3d.Surface) gfx3d.Color
+    mut shade := s.time
+    if s.u > s.p0 and s.at.y < 1.0
+        shade = (shade + s.normal.x).sin().max(0.0).pow(2.0)
+    elif not (s.v > 0.5 or s.p1 > 0.0)
+        shade = s.color.r.sqrt().atan2(0.5).floor()
+    gfx3d.Color(r: shade, g: (-shade).abs(), b: (s.at.z.exp() + 1.0).ln())
 
 fn write(path str, words List[int]) ! fs.IoError
     mut out := List[u8]()
@@ -18,6 +28,13 @@ fn main() !
     write("{dir}/gfx3d_lvs.spv", spirv.lit_vertex_words())?
     write("{dir}/gfx3d_lfs.spv", spirv.lit_fragment_words())?
     write("{dir}/gfx3d_gfs.spv", spirv.glow_fragment_words())?
+    # A shader in the lit fragment shader (std.gfx3d.41).
+    code := gfx3d.shader(banded).code
+    write("{dir}/gfx3d_shfs.spv", spirv.lit_fragment_words(code: code))?
+    # Its Metal source, for `tools/check-msl.py FILE`.
+    fs.write_text("{dir}/gfx3d_shader.metal", metal.shader_source(code))?
+    write("{dir}/gfx3d_pvs.spv", spirv.particle_vertex_words())?
+    write("{dir}/gfx3d_pfs.spv", spirv.particle_fragment_words())?
     write("{dir}/gfx3d_ovs.spv", spirv.overlay_vertex_words())?
     write("{dir}/gfx3d_ofs.spv", spirv.overlay_fragment_words())?
     write("{dir}/gfx3d_cfs.spv", spirv.cut_fragment_words())?

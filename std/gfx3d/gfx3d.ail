@@ -332,6 +332,9 @@ pub struct Instance
     ## Whether the item casts a shadow: not for a sky or the land under
     ## everything, which would widen the shadow map (std.gfx3d.27).
     pub casts bool = true
+    ## The handle of a shader from `Renderer.add_shader` that gives the surface
+    ## its color (std.gfx3d.41).
+    pub shader int? = none
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints.
@@ -507,6 +510,109 @@ pub struct Fog
     pub start float = 0.0
     pub falloff float = 0.0
 
+## How a graded frame fits the light it adds up into what a screen shows:
+## `Clamp` cuts off at white, `Reinhard` is `v / (1 + v)`, and `Filmic` holds
+## contrast in the middle and rolls off the bright end.
+pub enum Tone
+    Clamp
+    Reinhard
+    Filmic
+
+## Lighting in linear light, then tone mapping (std.gfx3d.39). A surface's color
+## and what it gives off are decoded from screen values with a gamma of 2.2, lit,
+## multiplied by `exposure`, fitted by `tone` and encoded again. Lights'
+## strengths and colors are amounts of light as they stand. The background and
+## the fog's color stay as given.
+pub struct Grade
+    pub exposure float = 1.0
+    pub tone Tone = Tone.Filmic
+
+## `exposure` and the number of `tone`, as a GPU's frame block takes them: the
+## number is 0 for no grade.
+pub fn Scene.graded(self)(float, float)
+    g := self.grade else return (1.0, 0.0)
+    number := match g.tone
+        Tone.Clamp => 1.0
+        Tone.Reinhard => 2.0
+        Tone.Filmic => 3.0
+    (g.exposure, number)
+
+## One particle (std.gfx3d.40): a square of side `size` in the world, centered
+## `at`, that faces the camera.
+pub struct Particle
+    pub at Vec3
+    pub size float
+    pub color int = 0xffffff
+    pub alpha float = 1.0
+
+## Particles drawn alike (std.gfx3d.40): with `texture`, or plain squares. With
+## `add` their light adds to what is behind, as fire and sparks do.
+pub struct Particles
+    pub points List[Particle]
+    pub texture int? = none
+    pub add bool = false
+
+## The bytes of one particle's record.
+pub PARTICLE_BYTES := 48
+
+## What a renderer draws of one group: which texture, how it blends and how many
+## records it has.
+pub struct Sparks
+    pub texture int?
+    pub add bool
+    pub count int
+
+## The records of every group for a renderer, and the groups that have any. A
+## record is 12 32-bit floats: center and size; the color and alpha; the fog's
+## color times the share of it that the particle takes (none for a group that
+## adds), and the share left to the particle. Each group goes farthest first.
+pub fn Scene.sparks(self)(List[u8], List[Sparks])
+    mut records := List[u8]()
+    mut groups := List[Sparks]()
+    eye := self.camera.eye()
+    for group in self.particles
+        mut order := [
+            i
+            for i in 0..group.points.len() if group.points[i].size > 0.0
+                and group.points[i].alpha > 0.0
+        ]
+        if order.len() == 0
+            continue
+        order.sort(by: |i| 0.0 - self.camera.depth_of(group.points[i].at))
+        for i in order
+            p := group.points[i]
+            mut taken := 0.0
+            mut haze := 0
+            if fog := self.fog
+                if from := eye
+                    far := (p.at.minus(from).length() - fog.start).max(0.0)
+                    thick := fog.density * (0.0 - fog.falloff * p.at.y.max(0.0)).exp()
+                    taken = 1.0 - (0.0 - thick * far).exp()
+                    haze = fog.color
+            shown := if group.add then 0.0 else taken / 255.0
+            for v in [
+                p.at.x,
+                p.at.y,
+                p.at.z,
+                p.size,
+                (p.color / 65536 % 256).to_float() / 255.0,
+                (p.color / 256 % 256).to_float() / 255.0,
+                (p.color % 256).to_float() / 255.0,
+                p.alpha.min(1.0),
+                (haze / 65536 % 256).to_float() * shown,
+                (haze / 256 % 256).to_float() * shown,
+                (haze % 256).to_float() * shown,
+                1.0 - taken,
+            ]
+                records.push_f32_le(v)
+        groups.push(Sparks(texture: group.texture, add: group.add, count: order.len()))
+    (records, groups)
+
+## The camera's right and up directions in the world, of length 1.
+pub fn Camera.axes(self)(Vec3, Vec3)
+    m := self.view_proj.m
+    (v3(m[0], m[4], m[8]).unit(), v3(m[1], m[5], m[9]).unit())
+
 ## What one frame shows.
 pub struct Scene
     pub camera Camera
@@ -515,17 +621,34 @@ pub struct Scene
     pub background int
     ## Not the background: give that the fog's color to make them meet.
     pub fog Fog? = none
+    ## Linear light and tone mapping; `none` adds screen values as they are.
+    pub grade Grade? = none
+    ## Drawn after the items, in this order (std.gfx3d.40).
+    pub particles List[Particles] = []
+    ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
+    ## four numbers (std.gfx3d.41).
+    pub time float = 0.0
+    pub params List[float] = []
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
 
+## The five numbers shaders read: `time`, then `params`, 0 where there are
+## fewer than four (std.gfx3d.41).
+pub fn Scene.knobs(self) List[float]
+    mut out := [self.time, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..self.params.len().min(4)
+        out[i + 1] = self.params[i]
+    out
+
 ## Whether drawing the scene needs where each pixel is in the world: it has
 ## point lights, a shiny item, a normal, roughness or emissive map, layers, or the scene has fog
-## (std.gfx3d.21 to .24 and .33, .34 and .38).
+## or a grade (std.gfx3d.21 to .24, .33, .34, .38 and .39).
 pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
         or self.fog != none
-        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0)
+        or self.grade != none
+        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none)
 
 ## Whether the item names a normal, roughness or emissive map.
 pub fn Instance.mapped(self) bool
@@ -556,6 +679,45 @@ pub fn Scene.draw_order(self) List[int]
         solid.push(i)
     solid
 
+# ---- Shaders (std.gfx3d.41) ----
+
+## A color as a shader gives it, each part from 0 to 1 as on the screen.
+pub struct Color
+    pub r float
+    pub g float
+    pub b float
+
+## What a shader knows of the pixel it colors: where it lies on the mesh's
+## texture, where it is and which way it faces in the world, the color it would
+## have had (the item's color times its texture's and its corners'), and the
+## scene's `time` and `params`.
+pub struct Surface
+    pub u float
+    pub v float
+    pub at Vec3
+    pub normal Vec3
+    pub color Color
+    pub time float
+    pub p0 float
+    pub p1 float
+    pub p2 float
+    pub p3 float
+
+## A shader: the function, which the CPU rasteriser calls, and its code for the
+## GPU, which the compiler makes from it.
+pub struct Shader
+    pub run fn(Surface) Color
+    pub code List[int]
+
+## The shader that colors a surface as `run` says. Give the function by its
+## name: the compiler reads its body to make the GPU's code.
+pub fn shader(run fn(Surface) Color) Shader
+    Shader(run: run, code: [])
+
+## What the compiler turns `shader(run)` into.
+pub fn shader_code(run fn(Surface) Color, code List[int]) Shader
+    Shader(run: run, code: code)
+
 # ---- Many copies in one draw (std.gfx3d.11) ----
 
 ## Items a GPU draws with one call: the same mesh, textures and kind, so that
@@ -576,8 +738,8 @@ pub struct Batch
 ## without.
 pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     mut out := List[Batch]()
-    mut opaque := Map[(int, int, int, int), int]()
-    mut last := (-1, -1, -1, -1)
+    mut opaque := Map[(int, int, int, int, int), int]()
+    mut last := (-1, -1, -1, -1, -1)
     mut last_alpha := 0.0
     for n in order
         item := self.items[n]
@@ -590,7 +752,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             + (if item.cutoff > 0.0 then 1 else 0)
             + (if bends then 2 else 0)
             + (if item.shine > 0.0 then 4 else 0)
-        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1)
+        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1)
         if item.alpha >= 1.0
             if at := opaque.get(both)
                 out[at].items.push(n)

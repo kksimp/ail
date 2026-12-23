@@ -46,7 +46,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -167,6 +167,7 @@ SHADERS := """
                             sampler smooth [[sampler(0)]]) \{
         if (picture.sample(smooth, in.uv).a < in.cut) discard_fragment();
     }
+    /*SHADE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
                            depth2d<float> map [[texture(0)]],
@@ -272,11 +273,23 @@ SHADERS := """
             }
         }
         float3 base = in.color.rgb * sampled.rgb * in.tint;
+        /*PAINT*/
         float3 given = glows.sample(smooth_glows, in.uv).rgb;
         if ((maps & 4) == 0) given = float3(0.0);
         // After every sample: a discarded pixel takes no part in derivatives.
         if (sampled.a < cut) discard_fragment();
         float3 done = saturate(base * (lit + added) + mirrored + given);
+        // Grade (std.gfx3d.39): haze.z is the exposure, haze.w the tone, 0 for
+        // none, 1 clamp, 2 Reinhard, 3 filmic.
+        if (f.haze.w > 0.5) \{
+            float3 v = (pow(base, float3(2.2)) * (lit + added) + mirrored + pow(given, float3(2.2)))
+                       * f.haze.z;
+            if (f.haze.w > 2.5)
+                v = (v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14);
+            else if (f.haze.w > 1.5)
+                v = v / (v + 1.0);
+            done = pow(saturate(v), float3(1.0 / 2.2));
+        }
         // Fog (std.gfx3d.38): fog is (color, start), haze (density, falloff).
         if (f.haze.x > 0.0 && f.eye.w > 0.0) \{
             float far = max(length(f.eye.xyz - in.world) - f.fog.w, 0.0);
@@ -285,6 +298,37 @@ SHADERS := """
         }
         if (f.flags.y > 0.5) done = done.bgr;
         return float4(done, f.flags.w);
+    }
+    // Particles (std.gfx3d.40): a square facing the camera around each record.
+    struct Spark \{ float4 place; float4 color; float4 fog; };
+    struct Facing \{ float4 right; float4 up; };
+    struct P \{ float4 pos [[position]]; float2 uv; float4 color [[flat]]; float4 fog [[flat]]; };
+    vertex P particle_v(uint vid [[vertex_id]], uint iid [[instance_id]],
+                        device const Spark* sparks [[buffer(0)]],
+                        constant Facing& facing [[buffer(1)]],
+                        constant Frame& f [[buffer(3)]]) \{
+        // The corners (-1,-1) (1,-1) (1,1) (-1,-1) (1,1) (-1,1).
+        float cx = (vid == 1 || vid == 2 || vid == 4) ? 1.0 : -1.0;
+        float cy = (vid == 2 || vid == 4 || vid == 5) ? 1.0 : -1.0;
+        float4 place = sparks[iid].place;
+        float reach = place.w * 0.5;
+        float4 world = place + facing.right * (cx * reach) + facing.up * (cy * reach);
+        world.w = 1.0;
+        P o;
+        o.pos = f.vp * world;
+        o.uv = float2(cx * 0.5 + 0.5, 0.5 - cy * 0.5);
+        o.color = sparks[iid].color;
+        o.fog = sparks[iid].fog;
+        return o;
+    }
+    fragment float4 particle_f(P in [[stage_in]],
+                               constant Frame& f [[buffer(0)]],
+                               texture2d<float> picture [[texture(1)]],
+                               sampler smooth [[sampler(0)]]) \{
+        float4 c = picture.sample(smooth, in.uv) * in.color;
+        float3 seen = c.rgb * in.fog.w + in.fog.rgb;
+        if (f.flags.y > 0.5) seen = seen.bgr;
+        return float4(seen, c.a);
     }
     vertex float4 back_v(uint vid [[vertex_id]]) \{
         float2 q = float2((vid << 1) & 2, vid & 2);
@@ -295,7 +339,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 48
+FRAME_FLOATS := 56
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -349,6 +393,12 @@ pub struct Metal
     ## The buffer of the frame's instance records, 0 before the first, and its size.
     instances int
     instance_bytes int
+    ## The particles' pipelines (over what is behind, and added to it) and the
+    ## buffer of their records, made for the first frame with any (std.gfx3d.40).
+    flake_over int
+    flake_add int
+    flakes int
+    flake_bytes int
     ## The joint matrices of a frame's bent items, and the buffer's size.
     bones int
     bone_bytes int
@@ -361,6 +411,9 @@ pub struct Metal
     samplers List[int]
     ## What the last frame cost, without its counts (std.gfx3d.29).
     pub timings gfx3d.Timings?
+    ## Each shader's pipelines (std.gfx3d.41): solid, see-through, then the
+    ## same two for meshes that bend.
+    painted List[List[int]] = []
 
 fn address(p *u8) int
     unsafe
@@ -464,6 +517,66 @@ fn pipeline(device int, library int, vertex str, fragment str, blend bool) int !
             return MetalError(why: "std.gfx3d.8: {why}")
         pso
 
+## The pipeline of particles: blended by their alpha over what is behind, or
+## added to it; the frame's alpha stays.
+fn particle_pipeline(device int, library int, add bool) int ! MetalError
+    desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
+    vf := msg1(library, "newFunctionWithName:", ns_string("particle_v"))
+    ff := msg1(library, "newFunctionWithName:", ns_string("particle_f"))
+    if desc == 0 or vf == 0 or ff == 0
+        return MetalError(why: "std.gfx3d.8: cannot load the shader `particle_v`")
+    msg1(desc, "setVertexFunction:", vf)
+    msg1(desc, "setFragmentFunction:", ff)
+    msg1(desc, "setRasterSampleCount:", 4)
+    first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+    msg1(first, "setPixelFormat:", PIXEL_FORMAT)
+    msg1(desc, "setDepthAttachmentPixelFormat:", 252)
+    msg1(first, "setBlendingEnabled:", 1)
+    # MTLBlendFactor: zero 0, one 1, source alpha 4, one minus source alpha 5.
+    msg1(first, "setSourceRGBBlendFactor:", 4)
+    msg1(first, "setDestinationRGBBlendFactor:", if add then 1 else 5)
+    msg1(first, "setSourceAlphaBlendFactor:", 0)
+    msg1(first, "setDestinationAlphaBlendFactor:", 1)
+    unsafe
+        err := mem.alloc(1, 0)
+        err.write(0)
+        pso := msg2(
+            device,
+            "newRenderPipelineStateWithDescriptor:error:",
+            desc,
+            address(mem.cast(err, 0.to_u8())),
+        )
+        why := if pso == 0 then error_text(err.read()) else ""
+        mem.free(err)
+        msg0(desc, "release")
+        msg0(vf, "release")
+        msg0(ff, "release")
+        if pso == 0
+            return MetalError(why: "std.gfx3d.8: {why}")
+        pso
+
+## Makes the particles' pipelines when first needed and copies the frame's
+## records to a buffer the GPU reads.
+fn Metal.hold_sparks(mut self, records List[u8]) ! MetalError
+    if records.len() == 0
+        return
+    if self.flake_over == 0
+        self.flake_over = particle_pipeline(self.device, self.library, false)?
+        self.flake_add = particle_pipeline(self.device, self.library, true)?
+    if records.len() > self.flake_bytes
+        if self.flakes != 0
+            msg0(self.flakes, "release")
+        self.flake_bytes = records.len() * 2
+        # MTLResourceStorageModeShared is 0.
+        self.flakes = msg2(self.device, "newBufferWithLength:options:", self.flake_bytes, 0)
+        if self.flakes == 0
+            self.flake_bytes = 0
+            return MetalError(why: "std.gfx3d.8: cannot make the particle buffer")
+    unsafe
+        dst := ptr_of(msg0(self.flakes, "contents"))
+        for i in 0..records.len()
+            dst.offset(i).write(records[i])
+
 ## The pipeline that writes only depth, of one sample, for the shadow map.
 fn depth_pipeline(device int, library int, cut bool, bends bool = false) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
@@ -544,6 +657,10 @@ pub fn open() Metal ! MetalError
         depth: depth,
         clear_depth: clear_depth,
         library: library,
+        flake_over: 0,
+        flake_add: 0,
+        flakes: 0,
+        flake_bytes: 0,
         map_pso: 0,
         map_cut_pso: 0,
         bent_pso: 0,
@@ -980,6 +1097,12 @@ fn frame_values(scene gfx3d.Scene, lm gfx3d.Mat4, swap bool, alpha float) List[f
         ])
     else
         block.extend([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    exposure, tone := scene.graded()
+    block[block.len() - 2] = exposure
+    block[block.len() - 1] = tone
+    knobs := scene.knobs()
+    block.extend(knobs[0..4])
+    block.extend([knobs[4], 0.0, 0.0, 0.0])
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -999,6 +1122,119 @@ fn Metal.hold_records(mut self, records List[u8]) ! MetalError
         dst := ptr_of(msg0(self.instances, "contents"))
         for i in 0..records.len()
             dst.offset(i).write(records[i])
+
+## Builds the pipelines of the shader with `code` (std.gfx3d.41): the mesh
+## shaders with the shader's function in them.
+pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
+    mut library := 0
+    unsafe
+        err := mem.alloc(1, 0)
+        err.write(0)
+        library = msg3(
+            self.device,
+            "newLibraryWithSource:options:error:",
+            ns_string(shader_source(code)),
+            0,
+            address(mem.cast(err, 0.to_u8())),
+        )
+        why := if library == 0 then error_text(err.read()) else ""
+        mem.free(err)
+        if library == 0
+            return MetalError(why: "std.gfx3d.41: {why}")
+    self.painted.push([
+        pipeline(self.device, library, "mesh_v", "mesh_f", false)?,
+        pipeline(self.device, library, "mesh_v", "mesh_f", true)?,
+        pipeline(self.device, library, "mesh_bent_v", "mesh_f", false)?,
+        pipeline(self.device, library, "mesh_bent_v", "mesh_f", true)?,
+    ])
+
+## The source of the mesh shaders in which the shader with `code` gives the
+## surface its color.
+pub fn shader_source(code List[int]) str
+    head := "static float3 shade(float2 uv, float3 at, float3 normal, float3 color,"
+    function := "{head} float4 knobs, float4 more) \{ {shader_body(code)} }"
+    paint := "base = max(shade(in.uv, in.world, n, base, f.knobs, f.more), float3(0.0));"
+    SHADERS.replace("/*SHADE*/", function).replace("/*PAINT*/", paint)
+
+## The statements of a shader's function, one for each operation.
+fn shader_body(code List[int]) str
+    inputs := [
+        "uv.x",
+        "uv.y",
+        "at.x",
+        "at.y",
+        "at.z",
+        "normal.x",
+        "normal.y",
+        "normal.z",
+        "color.x",
+        "color.y",
+        "color.z",
+        "knobs.x",
+        "knobs.y",
+        "knobs.z",
+        "knobs.w",
+        "more.x",
+    ]
+    calls := {
+        7: "min",
+        8: "max",
+        9: "sin",
+        10: "cos",
+        11: "sqrt",
+        12: "abs",
+        13: "floor",
+        14: "pow",
+        15: "exp",
+        16: "log",
+        17: "atan2",
+        18: "tan",
+        19: "ceil",
+        20: "log2",
+    }
+    signs := {
+        2: "+",
+        3: "-",
+        4: "*",
+        5: "/",
+        21: "<",
+        22: "<=",
+        23: "==",
+        24: "!=",
+        25: "&&",
+        26: "||",
+    }
+    mut lines := List[str]()
+    for n in 0..code[0]
+        op := code[1 + n * 4]
+        a := code[2 + n * 4]
+        x := code[3 + n * 4]
+        y := code[4 + n * 4]
+        kind := if (op >= 21 and op <= 27) or op >= 30 then "bool" else "float"
+        value := if op == 0
+            "as_type<float>(0x{a:08x}u)"
+        elif op == 1
+            inputs[a]
+        elif op == 30
+            if a == 1 then "true" else "false"
+        elif op == 6
+            "-v{a}"
+        elif op == 27
+            "!v{a}"
+        elif op == 28 or op == 31
+            "v{a} ? v{x} : v{y}"
+        elif sign := signs.get(op)
+            "v{a} {sign} v{x}"
+        elif op == 7 or op == 8 or op == 14 or op == 17
+            name := calls[op]
+            "{name}(v{a}, v{x})"
+        else
+            name := calls[op]
+            "{name}(v{a})"
+        lines.push("{kind} v{n} = {value};")
+    at := 1 + code[0] * 4
+    lines.push("return float3(v{code[at]}, v{code[at + 1]}, v{code[at + 2]});")
+    lines.join(" ")
 
 ## Makes the pipelines for bent meshes and copies the frame's joint matrices to
 ## a buffer the GPU reads.
@@ -1187,6 +1423,8 @@ fn Metal.run(
     plan := scene.plan(drawable, seen, joints: [mesh.joints for mesh in self.loaded])
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
+    records, groups := scene.sparks()
+    self.hold_sparks(records)?
     shadows := scene.light.shadows
     boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
     lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
@@ -1233,6 +1471,9 @@ fn Metal.run(
                 chosen = if blending then self.bent_clear_pso else self.bent_pso
                 msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.skin, 0, 6)
                 msg3(enc, "setVertexBuffer:offset:atIndex:", self.bones, 0, 7)
+            if at := item.shader
+                if at < self.painted.len()
+                    chosen = self.painted[at][(if run.bends then 2 else 0) + (if blending then 1 else 0)]
             if chosen != current
                 current = chosen
                 msg1(enc, "setRenderPipelineState:", current)
@@ -1266,6 +1507,43 @@ fn Metal.run(
             )
             draws += 1
             indices += mesh.count * run.count
+        if groups.len() > 0
+            right, up := scene.camera.axes()
+            facing := mem.alloc(32, 0.to_u8())
+            put_floats(facing, [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0])
+            put_floats(f, frame_values(scene, lm, swap, 1.0))
+            msg1(enc, "setDepthStencilState:", self.clear_depth)
+            msg1(enc, "setCullMode:", 0)
+            msg3(enc, "setVertexBytes:length:atIndex:", address(facing), 32, 1)
+            msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
+            msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
+            mut first_spark := 0
+            for group in groups
+                msg1(
+                    enc,
+                    "setRenderPipelineState:",
+                    if group.add then self.flake_add else self.flake_over,
+                )
+                self.bind_texture(enc, group.texture, 1)
+                msg3(
+                    enc,
+                    "setVertexBuffer:offset:atIndex:",
+                    self.flakes,
+                    first_spark * gfx3d.PARTICLE_BYTES,
+                    0,
+                )
+                msg4(
+                    enc,
+                    "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+                    3,
+                    0,
+                    6,
+                    group.count,
+                )
+                first_spark += group.count
+                draws += 1
+                indices += 6 * group.count
+            mem.free(facing)
         mem.free(f)
     msg0(enc, "endEncoding")
     prepared := time.mono_ns()
