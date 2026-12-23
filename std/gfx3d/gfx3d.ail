@@ -2303,6 +2303,156 @@ pub fn Mesh.bounds(self)(Vec3, Vec3)
         high = v3(high.x.max(x), high.y.max(y), high.z.max(z))
     (low, high)
 
+## Where the streams of a mesh lie in its one buffer, known before a number of
+## it is written: the positions at 0, then the normals, the uvs, the colors, the
+## joints with their weights, and the indices. One buffer and one allocation
+## for a mesh: a world of thousands of meshes must stay under the device's
+## limit on allocations, often 4096.
+pub struct MeshShape
+    pub starts List[int]
+    ## The buffer's size, a multiple of 16.
+    pub bytes int
+    pub mapped bool
+    pub tinted bool
+    pub joints int
+
+pub fn mesh_shape(mesh Mesh) MeshShape
+    limit := mesh.vertex_count()
+    joints := mesh.joint_count()
+    mut starts := List[int]()
+    mut at := mesh.positions.len() * 4
+    starts.push(at)
+    at += mesh.normals.len() * 4
+    starts.push(at)
+    at += limit * 8
+    starts.push(at)
+    at += if mesh.colors.len() == mesh.positions.len() then mesh.colors.len() * 4 else limit * 12
+    starts.push(at)
+    if joints > 0
+        at += limit * 32
+    starts.push(at)
+    # A stream that is empty still has four bytes behind its start.
+    at += mesh.indices.len() * 4 + 4
+    MeshShape(
+        starts: starts,
+        bytes: (at + 15) / 16 * 16,
+        mapped: mesh.uvs.len() == limit * 2,
+        tinted: mesh.colors.len() == mesh.positions.len(),
+        joints: joints,
+    )
+
+## How far a mesh has been written, and what its numbers showed so far.
+pub struct MeshFeed
+    ## The stream being written, 0 to 5 as in `MeshShape`, 6 for the end, 7 when done.
+    pub stream int = 0
+    ## The next number of that stream.
+    pub at int = 0
+    pub low List[float] = [0.0, 0.0, 0.0]
+    pub high List[float] = [0.0, 0.0, 0.0]
+    ## The lowest and the highest index.
+    pub least int = 0
+    pub most int = 0
+    ## The bytes written so far.
+    pub wrote int = 0
+
+## Most numbers `feed` turns into bytes in one go: they stay in the CPU's cache.
+FEED_RUN := 16384
+
+## Adds the next bytes of `mesh`'s buffer to `out`, about `room` of them, and
+## moves `cur` on. True when the mesh is written whole. In pieces, so that a
+## large mesh need not be prepared within one frame, and by whole runs of
+## numbers: one call for each number took three times as long.
+pub fn feed(mesh Mesh, form MeshShape, mut cur MeshFeed, mut out List[u8], room int) bool
+    limit := mesh.vertex_count()
+    before := out.len()
+    goal := before + room
+    while cur.stream < 7 and out.len() < goal
+        run := FEED_RUN.min((goal - out.len() + 3) / 4)
+        from := cur.at
+        mut total := 0
+        if cur.stream == 0
+            total = mesh.positions.len()
+            to := total.min(from + run)
+            out.push_f32s_le([mesh.positions[i].to_f32() for i in from..to])
+            # `Mesh.bounds`, of whole vertices.
+            for i in from..to.min(limit * 3)
+                v := mesh.positions[i]
+                k := i % 3
+                if i < 3 or v < cur.low[k]
+                    cur.low[k] = v
+                if i < 3 or v > cur.high[k]
+                    cur.high[k] = v
+            cur.at = to
+        elif cur.stream == 1
+            total = mesh.normals.len()
+            to := total.min(from + run)
+            out.push_f32s_le([mesh.normals[i].to_f32() for i in from..to])
+            cur.at = to
+        elif cur.stream == 2
+            total = limit * 2
+            to := total.min(from + run)
+            if form.mapped
+                out.push_f32s_le([mesh.uvs[i].to_f32() for i in from..to])
+            else
+                out.push_f32s_le([0.0.to_f32() for _ in from..to])
+            cur.at = to
+        elif cur.stream == 3
+            total = if form.tinted then mesh.colors.len() else limit * 3
+            to := total.min(from + run)
+            if form.tinted
+                out.push_f32s_le([mesh.colors[i].to_f32() for i in from..to])
+            else
+                out.push_f32s_le([1.0.to_f32() for _ in from..to])
+            cur.at = to
+        elif cur.stream == 4
+            # Four joints and four weights a vertex; `at` counts vertices.
+            total = if form.joints > 0 then limit else 0
+            to := total.min(from + (run / 8).max(1))
+            for i in from..to
+                for k in 0..4
+                    out.push_f32_le(mesh.joints[i * 4 + k].max(0).min(65535).to_float())
+                for k in 0..4
+                    out.push_f32_le(mesh.weights[i * 4 + k])
+            cur.at = to
+        elif cur.stream == 5
+            total = mesh.indices.len()
+            to := total.min(from + run)
+            mut least := cur.least
+            mut most := cur.most
+            if from == 0 and total > 0
+                least = mesh.indices[0]
+                most = least
+            for i in from..to
+                v := mesh.indices[i]
+                # A mesh with an index outside its vertices is not drawn
+                # (`MeshFeed.drawable`), so what is written for it does not matter.
+                out.push_u32_le(v & 4294967295)
+                if v < least
+                    least = v
+                if v > most
+                    most = v
+            cur.least = least
+            cur.most = most
+            cur.at = to
+        else
+            out.push_u32_le(0)
+            # The next mesh starts on a multiple of 16 bytes.
+            while (cur.wrote + out.len() - before) % 16 != 0
+                out.push(0)
+            total = 0
+        if cur.at >= total
+            cur.stream += 1
+            cur.at = 0
+    cur.wrote += out.len() - before
+    cur.stream >= 7
+
+## Whether a mesh that `cur` has written whole can be drawn: its normals fit
+## its positions, and no index is outside its vertices, which would read past
+## the buffer on the GPU.
+pub fn MeshFeed.drawable(self, mesh Mesh) bool
+    inside := self.least >= 0 and self.most < mesh.vertex_count()
+    mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
+
 ## Whether any of the box from `low` to `high`, placed by `model`, may be in the
 ## picture. A renderer leaves out what this says no to; the picture is the same.
 pub fn Camera.sees(self, model Mat4, low Vec3, high Vec3) bool

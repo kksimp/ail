@@ -1595,6 +1595,6 @@ first frame after it is there whole; until then an item naming it is not
 drawn. `renderer.ready(handle)` says whether the next frame draws a mesh and
 `renderer.loading()` how many are still on their way. A mesh replaced by
 `update_mesh` while on its way arrives as the new one. The limit is a goal
-measured on the clock, not a promise: one piece may take longer. A renderer
-that takes no limit (the CPU's, and Metal's for now) hands every mesh over at
-once: `ready` is true and `loading` 0. *(ADR 1736)*
+measured on the clock, not a promise: one piece may take longer. The CPU's
+renderer takes no limit and hands every mesh over at once: `ready` is true and
+`loading` 0. *(ADR 1736)*
