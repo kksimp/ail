@@ -1,0 +1,71 @@
+## eff.allow.3-6: the checks that go by the name a call really uses. The gate (`agent_tools`) runs it
+## in a directory with `box` (the scope) and `out` (outside it), once per case, under
+## `--allow fs=./box,env,proc=./tool.sh,proc=sh,net=allowed.example,net.serve=0`.
+use std.env
+use std.fs
+use std.net
+use std.proc
+
+fn main() !
+    a := env.args()
+    what := if a.len() > 0 then a[0] else ""
+    match what
+        # A tree with a link to a file outside (`box/src/leak`), and one written through a link (`box/dst/over`).
+        "copy" => fs.copy("box/src", "box/dst")?
+        # `out/in1`..`out/in3` are links outside the scope that point into it: the calls act on the links.
+        "remove" => fs.remove("out/in1")?
+        "atomic" => fs.write_atomic("out/in2", "x")?
+        "rename" => fs.rename("box/a", "out/in3")?
+        "rename_from" => fs.rename("out/in3", "box/moved")?
+        # Each missing directory the path spells is made, also one outside the scope.
+        "parents" => fs.make_dir("box/../made/sub/../../box/new")?
+        "parents_in" => fs.make_dir("box/p/../q/r")?
+        # The prefix is part of the path made.
+        "temp" => print(fs.make_temp_dir("../../../../../../../../../../../../../../../../ail-no-such/x-")?)
+        "long" => long()?
+        "cwd" => cwd()?
+        "path" => path()?
+        "proxy" => proxy()?
+        "tls" => print(net.listen_tls("127.0.0.1:0", "out/cert.pem", "out/key.pem")?.addr())
+        # A link inside the scope is the program's own, wherever it points.
+        "own" => own()?
+        _ => print("?")
+    print("done {what}")
+
+## A link below a path too long to name from the root, reached by a shorter relative name.
+fn long() !
+    here := env.cwd()
+    seg := "a".repeat(200)
+    mut p := "box"
+    while here.len() + p.len() + 220 <= 4095
+        p = "{p}/{seg}"
+    p = "{p}/{"b".repeat(4100 - here.len() - p.len() - 4)}"
+    fs.make_dir(p)?
+    fs.symlink("{here}/out", "{p}/l")?
+    print(fs.read_text("{p}/l/secret.txt")?)
+
+## `proc=./tool.sh` names the file in the working directory, not one of that name elsewhere.
+fn cwd() !
+    mut o := proc.options()
+    o.cwd = "{env.cwd()}/box"
+    print(proc.run_with("./tool.sh", [], o)?.out)
+
+## `proc=sh` is the `sh` of the `PATH` the program started with.
+fn path() !
+    env.set("PATH", "{env.cwd()}/box/bin")
+    print(proc.run("sh", ["-c", "echo real"])?.out)
+
+## A proxy the program sets is a host it connects to.
+fn proxy() !
+    env.set("HTTP_PROXY", "http://127.0.0.1:9")
+    env.set("http_proxy", "http://127.0.0.1:9")
+    print(net.get("http://allowed.example/")?.status)
+
+fn own() !
+    fs.symlink("/etc/hosts", "box/l1")?
+    fs.rename("box/l1", "box/l2")?
+    fs.write_atomic("box/l2", "mine")?
+    print(fs.read_text("box/l2")?)
+    fs.symlink("../out/secret.txt", "box/l3")?
+    fs.remove("box/l3")?
+    print(fs.exists("box/l3"))
