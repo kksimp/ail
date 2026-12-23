@@ -889,6 +889,8 @@ pub struct Metal
     ## The same for the halos around lamps (std.gfx3d.59).
     haze int = 0
     haze_psos List[int] = []
+    ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
+    lamps_now List[gfx3d.PointLight] = []
     ## What bloom needs (std.gfx3d.46): the pipelines of what is bright, of the
     ## blur and of the adding, and the two small pictures, of the frame's size
     ## over `gfx3d.BLOOM_SHRINK`.
@@ -1881,7 +1883,7 @@ fn Metal.encode_map(
         # reference.
         inner := mem.alloc(4, 4)
         port := mem.alloc(48, 0.to_u8())
-        for part in gfx3d.map_parts(scene, squares, plan, flip: true)
+        for part in gfx3d.map_parts(scene, squares, plan, flip: true, lamps: self.lamps_now)
             # Each square of the map in turn (std.gfx3d.43, .58); the outermost
             # four texels of the sun's stay empty (std.gfx3d.27).
             mut edges := List[u8]()
@@ -2034,7 +2036,7 @@ fn Metal.hold_haze(mut self) ! MetalError
 fn Metal.encode_haze(self, command int, block List[float], frame int, swap bool, scene gfx3d.Scene)
     mut values := block
     values[28] = if swap then 1.0 else 0.0
-    lamps := lamp_values(scene.light.points)
+    lamps := lamp_values(self.lamps_now)
     unsafe
         held := mem.alloc(values.len() * 4, 0.to_u8())
         put_floats(held, values)
@@ -2134,7 +2136,7 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
     msg1(enc, "setFrontFacingWinding:", 1)
     if scene.light.shadows
         msg2(enc, "setFragmentTexture:atIndex:", self.map, 0)
-    values := lamp_values(scene.light.points)
+    values := lamp_values(self.lamps_now)
     unsafe
         lamp_block := mem.alloc(values.len() * 4, 0.to_u8())
         put_floats(lamp_block, values)
@@ -2347,12 +2349,14 @@ fn Metal.run(
         if placed.seen(n, sight)
             seen.push(n)
     casters := scene.casters(drawable, boxes, bent, placed: placed)
+    self.lamps_now = scene.lamps_in_order()
     plan := scene.plan(
         drawable,
         seen,
         joints: [mesh.joints for mesh in self.loaded],
         casters: casters,
         placed: placed,
+        ordered: self.lamps_now,
     )
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?

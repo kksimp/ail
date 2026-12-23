@@ -1519,6 +1519,7 @@ pub fn Scene.plan(
     joints List[int] = [],
     casters List[int]? = none,
     placed Places? = none,
+    ordered List[PointLight]? = none,
 ) Plan
     mut records := List[u8]()
     mut bones := List[u8]()
@@ -1536,8 +1537,10 @@ pub fn Scene.plan(
         # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), also what the sun's map leaves out; without
         # `placed`, every caster.
+        # `ordered` is `lamps_in_order`, when the caller has worked it out.
+        points := ordered else self.lamps_in_order()
         for slot in 0..self.lamp_shadows()
-            lamp := self.light.points[slot]
+            lamp := points[slot]
             mut near := List[int]()
             for n in order
                 if self.items[n].alpha < 1.0 or not self.items[n].casts
@@ -2458,8 +2461,9 @@ pub fn Light.casting(self) int
     self.lamp_shadows.max(0).min(MAX_LAMP_SHADOWS).min(self.points.len().min(MAX_POINT_LIGHTS))
 
 ## The lamps with those that cast shadows first: the `lamp_shadows()` nearest
-## the camera's eye, the nearest first, then the others as they were. A
-## renderer draws a scene whose lamps are in this order.
+## the camera's eye, the nearest first, then the others as they were. Each
+## renderer works this out once a frame and lights the scene by it, so the
+## scene itself is drawn as it is given, with no copy made.
 pub fn Scene.lamps_in_order(self) List[PointLight]
     points := self.light.points
     count := self.lamp_shadows()
@@ -2563,15 +2567,22 @@ pub struct MapPart
 ## Every square a GPU draws of the shadow map: the sun's `squares`, then six
 ## for each lamp that casts shadows (std.gfx3d.58). With `flip` the lamps' are
 ## drawn the other way up, as Metal needs.
-pub fn map_parts(scene Scene, squares List[ShadowStep], plan Plan, flip bool = false) List[MapPart]
+pub fn map_parts(
+    scene Scene,
+    squares List[ShadowStep],
+    plan Plan,
+    flip bool = false,
+    lamps List[PointLight]? = none,
+) List[MapPart]
     mut out := [
         MapPart(matrix: q.matrix, x: q.x, y: q.y, side: q.side, inset: 4, lamp: -1)
         for q in squares
     ]
     casting := scene.lamp_shadows().min(plan.lamps.len())
     side := lamp_face_side(casting)
+    points := lamps else scene.lamps_in_order()
     for slot in 0..casting
-        lamp := scene.light.points[slot]
+        lamp := points[slot]
         if lamp.reach <= LAMP_NEAR
             continue
         for face in 0..6
