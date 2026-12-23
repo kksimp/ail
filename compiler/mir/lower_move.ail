@@ -146,9 +146,32 @@ fn Lower.note_let_rest(mut self, body List[ast.Stmt], at int)
             for k in at + 1..last + 1
                 if stmt_mutates(body[k], root)
                     return
+            if root == "self" and self.bare_self_change(src, body, at + 1, last + 1)
+                return
             p := expr_pos(value)
             facts.rest_ok = "{fname}|{p.line}:{p.col}"
         _ => return
+
+## Whether statements `from` to `to` of `body`, in a method, may change the place `src` inside `self` without
+## writing `self`: a field may be named bare (`items.push(5)`, `pos.x = 9`, `items = []`), and a bare call
+## may be one of `self`'s `mut self` methods, which is given `self` and may change it (own.val.1). `stmt_mutates` looks
+## for a root's name, so it sees neither. Yes for a place with no field to look for.
+fn Lower.bare_self_change(mut self, src ast.Expr, body List[ast.Stmt], from int, to int) bool
+    place := place_steps(src)
+    if place.len() < 2 or place[1] == "[]"
+        return true
+    field := place[1].slice(1, place[1].len())
+    mut names := Set[str]()
+    for k in from..to
+        if stmt_mutates(body[k], field)
+            return true
+        ast.stmt_names(body[k], mut names)
+    for n in names.sorted()
+        # A method known not to take `mut self` changes nothing.
+        key := "{self_ty}.{n}"
+        if self.names_method(n) and not (sigs.contains(key) and not traits.mut_self.contains(key))
+            return true
+    false
 
 ## The loop variable `var` of `for var in iter` over elements of type
 ## `elem`, not `mut`. When the loop reads its own copy, or a list nothing
