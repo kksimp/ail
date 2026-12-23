@@ -172,6 +172,12 @@ pub struct Light
     ## camera's eye, across the light, which keeps shadows sharp in a large world
     ## (std.gfx3d.27).
     pub shadow_reach float = 0.0
+    ## Above 1, with a `shadow_reach`, the shadow map is shared by that many
+    ## squares around the eye, 4 at most: the last reaches `shadow_reach` and
+    ## each one before it a third as far as the next. A surface reads the
+    ## smallest square it lies in, so shadows are sharp nearby and still fall
+    ## far away (std.gfx3d.43).
+    pub shadow_steps int = 1
     ## `0xRRGGBB`: what the directional light and the ambient light are
     ## multiplied by, as a warm sun and a blue sky (std.gfx3d.32).
     pub sun_color int = 0xffffff
@@ -716,6 +722,7 @@ pub fn Scene.knobs(self) List[float]
 ## or a grade (std.gfx3d.21 to .24, .33, .34, .38 and .39).
 pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
+        or self.shadow_steps() > 1
         or self.fog != none
         or self.grade != none
         or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none)
@@ -1335,34 +1342,17 @@ pub fn Camera.sees(self, model Mat4, low Vec3, high Vec3) bool
         outside &= here
     outside == 0
 
-## The matrix from world space to the light's: x and y from -1 to 1 across the
-## shadow map and z, the distance along the light, from 0 to 1. It fits every
-## drawn item that casts, closely, or with `Light.shadow_reach` a square around
-## the camera's eye and what casts into it. `boxes` holds `Mesh.bounds` of the
-## meshes, for a caller that keeps them.
-pub fn Scene.light_matrix(self, meshes List[Mesh], boxes List[(Vec3, Vec3)] = []) Mat4
-    along := self.light.dir.unit()
-    mut side := along.cross(v3(0.0, 1.0, 0.0))
-    if side.length() < 1.0e-6
-        side = along.cross(v3(1.0, 0.0, 0.0))
-    side = side.unit()
-    up := side.cross(along)
+## A box around each drawn item that casts, in the space that `space`
+## takes the world to. `boxes` holds `Mesh.bounds` of the meshes, for a caller that keeps them.
+fn Scene.cast_spans(
+    self,
+    meshes List[Mesh],
+    boxes List[(Vec3, Vec3)],
+    space Mat4,
+) List[(Vec3, Vec3)]
+    mut out := List[(Vec3, Vec3)]()
     mut seen := Map[int, (Vec3, Vec3)]()
-    mut low := v3(1.0e30, 1.0e30, 1.0e30)
-    mut high := v3(-1.0e30, -1.0e30, -1.0e30)
-    # With a reach, the square of the map: its middle, moved a whole texel at a
-    # time so that shadows' edges do not crawl as the camera moves.
-    reach := self.light.shadow_reach
-    spare := 1.0 + 8.0 / SHADOW_SIZE.to_float()
-    mut middle := none
-    if reach > 0.0
-        if eye := self.camera.eye()
-            texel := 2.0 * reach * spare / SHADOW_SIZE.to_float()
-            middle = v3(
-                (side.dot(eye) / texel).floor() * texel,
-                (up.dot(eye) / texel).floor() * texel,
-                along.dot(eye),
-            )
+    t := space.m
     for item in self.items
         if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0 or not item.casts
             continue
@@ -1384,9 +1374,64 @@ pub fn Scene.light_matrix(self, meshes List[Mesh], boxes List[(Vec3, Vec3)] = []
                 m[1] * x + m[5] * y + m[9] * z + m[13],
                 m[2] * x + m[6] * y + m[10] * z + m[14],
             )
-            q := v3(side.dot(p), up.dot(p), along.dot(p))
+            q := v3(
+                t[0] * p.x + t[4] * p.y + t[8] * p.z + t[12],
+                t[1] * p.x + t[5] * p.y + t[9] * p.z + t[13],
+                t[2] * p.x + t[6] * p.y + t[10] * p.z + t[14],
+            )
             from = v3(from.x.min(q.x), from.y.min(q.y), from.z.min(q.z))
             to = v3(to.x.max(q.x), to.y.max(q.y), to.z.max(q.z))
+        out.push((from, to))
+    out
+
+## The matrix from world space to the light's: x and y from -1 to 1 across the
+## shadow map and z, the distance along the light, from 0 to 1. It fits every
+## drawn item that casts, closely, or with `Light.shadow_reach` a square around
+## the camera's eye and what casts into it. `boxes` holds `Mesh.bounds` of the
+## meshes, for a caller that keeps them.
+pub fn Scene.light_matrix(self, meshes List[Mesh], boxes List[(Vec3, Vec3)] = []) Mat4
+    along := self.light.dir.unit()
+    mut side := along.cross(v3(0.0, 1.0, 0.0))
+    if side.length() < 1.0e-6
+        side = along.cross(v3(1.0, 0.0, 0.0))
+    side = side.unit()
+    up := side.cross(along)
+    mut low := v3(1.0e30, 1.0e30, 1.0e30)
+    mut high := v3(-1.0e30, -1.0e30, -1.0e30)
+    # With a reach, the square of the map: its middle, moved a whole texel at a
+    # time so that shadows' edges do not crawl as the camera moves.
+    reach := self.light.shadow_reach
+    # With steps the square has a quarter of the map (std.gfx3d.43).
+    across := (if self.shadow_steps() > 1 then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
+    spare := 1.0 + 8.0 / across
+    mut middle := none
+    if reach > 0.0
+        if eye := self.camera.eye()
+            texel := 2.0 * reach * spare / across
+            middle = v3(
+                (side.dot(eye) / texel).floor() * texel,
+                (up.dot(eye) / texel).floor() * texel,
+                along.dot(eye),
+            )
+    turned := Mat4(m: [
+        side.x,
+        up.x,
+        along.x,
+        0.0,
+        side.y,
+        up.y,
+        along.y,
+        0.0,
+        side.z,
+        up.z,
+        along.z,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ])
+    for from, to in self.cast_spans(meshes, boxes, turned)
         # What lies wholly beside the square casts nothing into it.
         if mid := middle
             if from.x > mid.x + reach
@@ -1432,3 +1477,159 @@ pub fn Scene.light_matrix(self, meshes List[Mesh], boxes List[(Vec3, Vec3)] = []
         0.0 - near * sz,
         1.0,
     ])
+
+# ---- Shadows in steps (std.gfx3d.43) ----
+
+## The most squares a shadow map is shared by.
+pub MAX_SHADOW_STEPS := 4
+
+## One square of the shadow map (std.gfx3d.43): `matrix` takes the world to it,
+## as `Scene.light_matrix` does to the whole map, and it is drawn into the
+## `side` by `side` texels from `x`, `y` of the map.
+pub struct ShadowStep
+    pub matrix Mat4
+    pub x int
+    pub y int
+    pub side int
+    ## For a place `s` in the square that reaches farthest, where it is in this
+    ## one: `s.x * scale + shift_x`, `s.y * scale + shift_y` and
+    ## `s.z * deep + shift_z`.
+    pub scale float = 1.0
+    pub shift_x float = 0.0
+    pub shift_y float = 0.0
+    pub deep float = 1.0
+    pub shift_z float = 0.0
+    ## What the depth a surface must be behind a caster by is multiplied by:
+    ## 1 for a map of one square, and with steps what makes it a texel of the
+    ## square, in the world, and up to four more on a surface the light grazes.
+    pub bias float = 1.0
+
+## How many squares the scene's shadow map is shared by: `Light.shadow_steps`,
+## from 1 to `MAX_SHADOW_STEPS`, and 1 without a `shadow_reach` or for a camera
+## that has no eye.
+pub fn Scene.shadow_steps(self) int
+    if not self.light.shadows or self.light.shadow_reach <= 0.0 or self.camera.eye() == none
+        return 1
+    self.light.shadow_steps.max(1).min(MAX_SHADOW_STEPS)
+
+## The squares of the shadow map, nearest first, for `lm` from
+## `Scene.light_matrix`: one that is the whole map, or `Scene.shadow_steps` of
+## them, each a quarter of it. Every square's middle moves a whole texel of its
+## own at a time, and its depth runs over only what casts into it, which keeps
+## a near shadow joined to its caster. `boxes` is as for `light_matrix`.
+pub fn Scene.shadow_squares(
+    self,
+    lm Mat4,
+    meshes List[Mesh],
+    boxes List[(Vec3, Vec3)] = [],
+) List[ShadowStep]
+    count := self.shadow_steps()
+    eye := self.camera.eye() else v3(0.0, 0.0, 0.0)
+    m := lm.m
+    if count <= 1 or (m[0] == 0.0 and m[4] == 0.0 and m[8] == 0.0)
+        return [ShadowStep(matrix: lm, x: 0, y: 0, side: SHADOW_SIZE)]
+    side := SHADOW_SIZE / 2
+    # Where the eye is across the light, in the farthest square.
+    ex := m[0] * eye.x + m[4] * eye.y + m[8] * eye.z + m[12]
+    ey := m[1] * eye.x + m[5] * eye.y + m[9] * eye.z + m[13]
+    spans := self.cast_spans(meshes, boxes, lm)
+    # A texel of the farthest square over 0.0015 of its depth, both in the
+    # world: `sx` and `sz` are what a meter is across and along the light.
+    sx := v3(m[0], m[4], m[8]).length()
+    deepness := v3(m[2], m[6], m[10]).length()
+    texels := 2.0 / (side.to_float() * sx * 0.0015)
+    mut out := List[ShadowStep]()
+    mut scale := 1.0
+    for _ in 1..count
+        scale = scale * 3.0
+    for i in 0..count
+        if i == count - 1
+            out.push(ShadowStep(
+                matrix: lm,
+                x: i % 2 * side,
+                y: i / 2 * side,
+                side: side,
+                bias: texels * deepness,
+            ))
+            break
+        # A texel of this square, and half its width, in the farthest square's
+        # measure.
+        texel := 2.0 / (scale * side.to_float())
+        half := 1.0 / scale
+        mx := (ex / texel).floor() * texel
+        my := (ey / texel).floor() * texel
+        mut near := 1.0e30
+        mut far := -1.0e30
+        for from, to in spans
+            if from.x > mx + half or to.x < mx - half or from.y > my + half or to.y < my - half
+                continue
+            near = near.min(from.z)
+            far = far.max(to.z)
+        mut deep := 1.0
+        mut shift_z := 0.0
+        if near < far
+            deep = 1.0 / ((far - near).max(1.0e-6) * 1.02)
+            shift_z = 0.0 - near * deep
+        shift_x := 0.0 - mx * scale
+        shift_y := 0.0 - my * scale
+        out.push(ShadowStep(
+            matrix: Mat4(m: [
+                m[0] * scale,
+                m[1] * scale,
+                m[2] * deep,
+                m[3],
+                m[4] * scale,
+                m[5] * scale,
+                m[6] * deep,
+                m[7],
+                m[8] * scale,
+                m[9] * scale,
+                m[10] * deep,
+                m[11],
+                m[12] * scale + shift_x,
+                m[13] * scale + shift_y,
+                m[14] * deep + shift_z,
+                m[15],
+            ]),
+            x: i % 2 * side,
+            y: i / 2 * side,
+            side: side,
+            scale: scale,
+            shift_x: shift_x,
+            shift_y: shift_y,
+            deep: deep,
+            shift_z: shift_z,
+            bias: texels * deepness * deep / scale,
+        ))
+        scale = scale / 3.0
+    out
+
+## The floats of one shader slot of a shadow square.
+pub SHADOW_SLOT_FLOATS := 12
+
+## What a shader reads to find a place in the shadow map (std.gfx3d.43): four
+## slots of 12 floats. A slot holds `ax, ay, bx, by`, so that a place `s` of the
+## farthest square is at texel `s.x * ax + bx`, `s.y * ay + by` of the map; the
+## first and last texel of the slot's square each way; and `az, bz, bias, 0`, so
+## that its depth there is `s.z * az + bz` and `bias` is `ShadowStep.bias`. A surface reads the first slot
+## whose square it lies in, 8 texels from its edge, else the last; slots past
+## the squares repeat the farthest one. With `flip` the map's first row is at
+## y = 1, as Metal has it.
+pub fn shadow_slots(squares List[ShadowStep], flip bool = false) List[float]
+    mut out := List[float]()
+    for slot in 0..MAX_SHADOW_STEPS
+        q := squares[slot.min(squares.len() - 1)]
+        half := q.side.to_float() * 0.5
+        out.push(q.scale * half)
+        out.push(if flip then 0.0 - q.scale * half else q.scale * half)
+        out.push((q.shift_x + 1.0) * half + q.x.to_float())
+        out.push((if flip then 1.0 - q.shift_y else q.shift_y + 1.0) * half + q.y.to_float())
+        out.push(q.x.to_float())
+        out.push(q.y.to_float())
+        out.push((q.x + q.side - 1).to_float())
+        out.push((q.y + q.side - 1).to_float())
+        out.push(q.deep)
+        out.push(q.shift_z)
+        out.push(q.bias)
+        out.push(0.0)
+    out

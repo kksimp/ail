@@ -1722,6 +1722,15 @@ fn Vulkan.light_of(self, meshes List[gfx3d.Mesh], scene gfx3d.Scene) gfx3d.Mat4
         return gfx3d.identity()
     scene.light_matrix(meshes, boxes: [(mesh.low, mesh.high) for mesh in self.loaded])
 
+## The squares of a frame's shadow map (std.gfx3d.43).
+fn Vulkan.squares_of(
+    self,
+    meshes List[gfx3d.Mesh],
+    scene gfx3d.Scene,
+    lm gfx3d.Mat4,
+) List[gfx3d.ShadowStep]
+    scene.shadow_squares(lm, meshes, boxes: [(mesh.low, mesh.high) for mesh in self.loaded])
+
 ## Writes the instance records of a frame and says what to draw: for the shadow
 ## map every opaque item, for the picture those the camera can see.
 fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
@@ -2010,7 +2019,7 @@ fn bent_pipelines(
 
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
 ## color and start, density and falloff.
-LAMP_BYTES := 1120
+LAMP_BYTES := 1312
 
 ## What shadows and lamps share.
 fn Vulkan.shading(mut self) Shade ! VulkanError
@@ -2040,7 +2049,7 @@ pub fn Vulkan.add_shader(mut self, code List[int]) ! VulkanError
     self.painted.push(four)
 
 ## Writes the frame's block.
-fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
+fn Vulkan.set_lamps(mut self, scene gfx3d.Scene, squares List[gfx3d.ShadowStep]) ! VulkanError
     made := self.shading()?
     at := made.lamps.map
     eye := scene.camera.eye()
@@ -2070,6 +2079,9 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
         f32_at(at, 1056 + k * 4, value)
     for k, value in scene.knobs().enumerate()
         f32_at(at, 1088 + k * 4, value)
+    # Where each square of the shadow map lies (std.gfx3d.43).
+    for k, value in gfx3d.shadow_slots(squares).enumerate()
+        f32_at(at, 1120 + k * 4, value)
     for i in 0..count
         lamp := scene.light.points[i]
         o := at + 32 + i * 32
@@ -2083,7 +2095,12 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
 
 ## Records the pass that draws the shadow map of `scene` and its copy to where
 ## the fragment shader reads it.
-fn Vulkan.record_map(mut self, lm gfx3d.Mat4, plan gfx3d.Plan, scene gfx3d.Scene) ! VulkanError
+fn Vulkan.record_map(
+    mut self,
+    squares List[gfx3d.ShadowStep],
+    plan gfx3d.Plan,
+    scene gfx3d.Scene,
+) ! VulkanError
     made := self.shading()?
     size := gfx3d.SHADOW_SIZE
     clears := rec(16)
@@ -2096,19 +2113,11 @@ fn Vulkan.record_map(mut self, lm gfx3d.Mat4, plan gfx3d.Plan, scene gfx3d.Scene
     u32_at(pass_info, 48, 1)
     i64_at(pass_info, 56, clears)
     viewport := rec(24)
-    f32_at(viewport, 8, size.to_float())
-    f32_at(viewport, 12, size.to_float())
     f32_at(viewport, 20, 1.0)
-    # The outermost four texels stay empty (std.gfx3d.27).
     scissor := rec(16)
-    u32_at(scissor, 0, 4)
-    u32_at(scissor, 4, 4)
-    u32_at(scissor, 8, size - 8)
-    u32_at(scissor, 12, size - 8)
     buffers := rec(48)
     offsets := rec(48)
     push := rec(128)
-    push_matrices(push, lm, lm)
     sets := rec(8)
     i64_at(sets, 0, made.set)
     picture := rec(8)
@@ -2131,35 +2140,47 @@ fn Vulkan.record_map(mut self, lm gfx3d.Mat4, plan gfx3d.Plan, scene gfx3d.Scene
         vkCmdBindPipeline(cb, 0, current)
         if plan.joints.len() > 0
             vkCmdBindDescriptorSets(cb, 0, made.layout, 1, 1, sets, 0, 0)
-        vkCmdSetViewport(cb, 0, 1, viewport)
-        vkCmdSetScissor(cb, 0, 1, scissor)
-        vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
-        for run in plan.map
-            item := scene.items[run.item]
-            mesh := self.loaded[item.mesh]
-            i64_at(buffers, 0, mesh.positions)
-            i64_at(buffers, 8, mesh.normals)
-            i64_at(buffers, 16, mesh.uvs)
-            i64_at(buffers, 24, instances)
-            i64_at(buffers, 32, mesh.colors)
-            i64_at(buffers, 40, mesh.skin)
-            vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
-            vkCmdBindIndexBuffer(cb, mesh.indices, 0, 1)
-            holes := item.cutoff > 0.0
-            mut chosen := if holes then made.map_cut_pipeline else made.map_pipeline
-            if run.bends
-                chosen = made.bent[(if holes then 1 else 0)]
-            if chosen != current
-                current = chosen
-                vkCmdBindPipeline(cb, 0, current)
-            if holes
-                mut wanted := 0
-                if t := item.texture
-                    if t >= 0 and t + 1 < self.textures.len()
-                        wanted = t + 1
-                i64_at(picture, 0, self.textures[wanted])
-                vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, picture, 0, 0)
-            vkCmdDrawIndexed(cb, mesh.count, run.count, 0, 0, run.first)
+        for square in squares
+            # Each square of the map in turn (std.gfx3d.43); its outermost
+            # four texels stay empty (std.gfx3d.27).
+            f32_at(viewport, 0, square.x.to_float())
+            f32_at(viewport, 4, square.y.to_float())
+            f32_at(viewport, 8, square.side.to_float())
+            f32_at(viewport, 12, square.side.to_float())
+            u32_at(scissor, 0, square.x + 4)
+            u32_at(scissor, 4, square.y + 4)
+            u32_at(scissor, 8, square.side - 8)
+            u32_at(scissor, 12, square.side - 8)
+            push_matrices(push, square.matrix, square.matrix)
+            vkCmdSetViewport(cb, 0, 1, viewport)
+            vkCmdSetScissor(cb, 0, 1, scissor)
+            vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
+            for run in plan.map
+                item := scene.items[run.item]
+                mesh := self.loaded[item.mesh]
+                i64_at(buffers, 0, mesh.positions)
+                i64_at(buffers, 8, mesh.normals)
+                i64_at(buffers, 16, mesh.uvs)
+                i64_at(buffers, 24, instances)
+                i64_at(buffers, 32, mesh.colors)
+                i64_at(buffers, 40, mesh.skin)
+                vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
+                vkCmdBindIndexBuffer(cb, mesh.indices, 0, 1)
+                holes := item.cutoff > 0.0
+                mut chosen := if holes then made.map_cut_pipeline else made.map_pipeline
+                if run.bends
+                    chosen = made.bent[(if holes then 1 else 0)]
+                if chosen != current
+                    current = chosen
+                    vkCmdBindPipeline(cb, 0, current)
+                if holes
+                    mut wanted := 0
+                    if t := item.texture
+                        if t >= 0 and t + 1 < self.textures.len()
+                            wanted = t + 1
+                    i64_at(picture, 0, self.textures[wanted])
+                    vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, picture, 0, 0)
+                vkCmdDrawIndexed(cb, mesh.count, run.count, 0, 0, run.first)
         vkCmdEndRenderPass(cb)
         vkCmdCopyImageToBuffer(cb, made.image, 6, made.texels, 1, region)
         # Stages: transfer 0x1000, fragment shader 0x80.
@@ -2280,6 +2301,7 @@ fn Vulkan.record(
                 and scene.light.points.len() == 0
                 and scene.fog == none
                 and scene.grade == none
+                and scene.shadow_steps() == 1
                 glow_only := not run.bends
                     and item.alpha >= 1.0
                     and item.normals == none
@@ -2430,11 +2452,12 @@ pub fn Vulkan.draw(
     self.begin()?
     self.first_stamp()
     lm := self.light_of(meshes, scene)
+    squares := self.squares_of(meshes, scene, lm)
     plan := self.plan(scene)?
     if needs_frame(scene, plan)
-        self.set_lamps(scene)?
+        self.set_lamps(scene, squares)?
     if scene.light.shadows
-        self.record_map(lm, plan, scene)?
+        self.record_map(squares, plan, scene)?
     self.stamp(1)
     self.record(scene, lm, plan, target, false)
     unsafe
@@ -2988,11 +3011,12 @@ pub fn Vulkan.present(
     self.begin()?
     self.first_stamp()
     lm := self.light_of(meshes, scene)
+    squares := self.squares_of(meshes, scene, lm)
     plan := self.plan(scene)?
     if needs_frame(scene, plan)
-        self.set_lamps(scene)?
+        self.set_lamps(scene, squares)?
     if scene.light.shadows
-        self.record_map(lm, plan, scene)?
+        self.record_map(squares, plan, scene)?
     self.stamp(1)
     self.record(scene, lm, plan, target, true)
     # Layouts: undefined 0, transfer destination 7, present 1000001002.
