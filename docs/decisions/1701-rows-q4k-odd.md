@@ -7,8 +7,6 @@
 - **Spec rules:** [type.bytes.104](../spec/04-types.md)
 - **Relates to:** [ADR 1582](1582-rows-q6k-sb.md), [ADR 1680](1680-rows-runs-of-sixteen.md)
 
-The ADR and spec rule numbers are provisional; the integrator assigns them.
-
 ## Context
 
 ail-llm unpacks GGUF IQ3_S matrices at load, because the format's codebook lookups are slow in the one-token kernels. An
