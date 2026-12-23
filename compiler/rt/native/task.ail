@@ -123,7 +123,11 @@ P_REGS := 4096
 # The text builders (`P_SB`, 9344) and failures (`P_ERR`, 10944) of core.ail lie
 # between; each holds 24 bytes per slot (ADR 0946: the layout fits 64 workers).
 P_HELD := 12544
-POOL_SZ := 32768
+# What each thread of a held region writes (hold_fast.ail), `HT_STEP` bytes a thread slot, 65 slots
+# (the main thread first) to 41088, then the chunks of the running held region that have ended.
+P_HTHR := 32768
+P_HDONE := 41216
+POOL_SZ := 45056
 # Heap kinds of the blocks tasks use: every word may be a pointer, except an
 # atomic cell, which is `KIND_ATOMIC` (heap.ail).
 KIND_TASK := 12
@@ -1115,7 +1119,7 @@ fn fork_ok(n int) bool
     if det_on()
         return false
     t := cap_here(pool())
-    t >= 2 and atomic_load(global(TASKS_LIVE)) + n <= 2 * t
+    t >= 2 and tasks_live() + n <= 2 * t
 
 ## `n` zeroed words: the values a loop body reads and the accumulators.
 fn env_new(n int) int
@@ -1650,6 +1654,11 @@ fn par_run(rec int, idx int)
 ## which was counted as a live task.
 fn chunk_end(rec int, state int)
     grp := load64(rec + T_GRP)
+    if hold_own(grp)
+        # A trapped chunk of a held region (hold_fast.ail), which counts no live task.
+        chunk_keep(rec, grp, state)
+        hold_ended(p_hthr(worker_index() + 1), grp, 1)
+        return
     if load64(g_fast(grp)) != 0
         chunk_keep(rec, grp, state)
     else
@@ -1671,7 +1680,9 @@ fn chunk_keep(rec int, grp int, state int)
         if load64(rec + T_ARGS + 8 * a) != 0
             keep = true
     if not keep
-        atomic_store(slot, 1)
+        # A plain store: the count of ended chunks orders what the chunk wrote, and `main_chunk_trap`
+        # only learns from it that this one did not trap.
+        store64(slot, 1)
         return
     p := load64(global(TASKS))
     k := worker_index()
@@ -1852,17 +1863,31 @@ fn hold_start(p int, id int, env int, lo int, hi int) int
     mut chunks := 4 * nt
     if chunks > n
         chunks = n
-    size := (n + chunks - 1) / chunks
-    chunks = (n + size - 1) / size
+    size := n / chunks
+    big := n % chunks
     par_log(n, 0, nt, chunks)
     grp := alloc(8 * chunks + PT_END, KIND_ENV)
     store64(grp, chunks)
     store64(g_hw(grp), nt)
     if target() == 3
         store64(grp + 8 + 8 * chunks, win_tick())
+    if load64(p + P_LOG) == 2
+        par_time_start(p, grp, id, n, nt)
+    # As in `par_start_in`: the threads fill their own records, except in a region inside a chunk
+    # and under the race check.
+    if load64(p + P_MCHUNK) == 0 and load64(global(RACE)) == 0
+        store64(g_fast(grp), id + 1)
+        store64(g_fast(grp) + 16, env)
+        store64(g_fast(grp) + 24, lo)
+        store64(g_fast(grp) + 32, hi)
+        store64(g_fast(grp) + 40, size)
+        store64(g_fast(grp) + 48, big)
+        hold_open(p, grp)
+        return grp
     for c in 0..chunks
-        off := c * size
-        len := if size < n - off then size else n - off
+        # The first `big` chunks take one iteration more.
+        off := c * size + (if c < big then c else big)
+        len := if c < big then size + 1 else size
         rec := task_new(id)
         store64(rec + T_ARGS, env)
         store64(rec + T_ARGS + 8, lo + off)
@@ -1881,6 +1906,9 @@ fn hold_start(p int, id int, env int, lo int, hi int) int
 ## main thread's block is the first and it takes the rest in order from there, so every chunk before
 ## one it runs has been started (a trap there is reported in order, `main_chunk_trap`).
 fn hold_take(p int, grp int, slot int, idx int)
+    if load64(g_fast(grp)) != 0
+        hold_share(p, grp, slot, idx)
+        return
     n := load64(grp)
     nt := load64(g_hw(grp))
     if slot >= nt
@@ -1922,6 +1950,11 @@ fn hold_run(p int, grp int, c int, idx int)
 ## (the worker goes to take it), the worker is no longer one of the hold's (`set_threads`), or it
 ## slept. A region it has not seen yet is taken first, so one started while it was away is joined.
 fn hold_spin(p int, idx int)
+    hold_look(p, idx)
+    # `hold_share` leaves the worker's record there from chunk to chunk.
+    store64(p + P_CUR + 8 * idx, 0)
+
+fn hold_look(p int, idx int)
     mut seen := atomic_load(p + P_HGEN)
     mut fresh := true
     lowp := can_wait()
@@ -1965,8 +1998,11 @@ fn par_wait(grp int) bool
     k := worker_index()
     if load64(g_hw(grp)) != 0
         hold_take(p, grp, 0, -1)
-        if atomic_load(p + P_HGRP) == grp
-            atomic_store(p + P_HGRP, 0)
+        # A `hold_share` region stays there until the next one: every chunk is taken, so a late
+        # worker finds none, and the line the workers look at is written once a region.
+        if not hold_own(grp) and atomic_load(p + P_HGRP) == grp
+            # A region inside a chunk of the main thread's gives way to the one around it.
+            atomic_store(p + P_HGRP, load64(p_hthr(0) + HT_ACT))
     elif k < 0 and atomic_load(g_held(grp)) == 0
         # A region started inside a chunk of the main thread's: put that chunk back after each of
         # this one's, so a later region of the same chunk does not take its record (`P_MREC`).
@@ -1984,12 +2020,16 @@ fn par_wait(grp int) bool
             chunk_end(crec, 2)
     if atomic_load(p + P_JOIN) == grp
         atomic_store(p + P_JOIN, 0)
-    if atomic_load(g_fin(grp)) == 0
+    # The word the end shows in, and its value then.
+    own := hold_own(grp)
+    fin := if own then p + P_HDONE else g_fin(grp)
+    all := if own then n else 1
+    if atomic_load(fin) != all
         if k < 0
             t0 := time_mono_ns()
             step := load64(p + P_STEP)
             mut i := 0
-            while atomic_load(g_fin(grp)) == 0
+            while atomic_load(fin) != all
                 if atomic_load(global(GC_REQ)) != 0
                     gc_park()
                 cpu_pause()
@@ -1997,10 +2037,12 @@ fn par_wait(grp int) bool
                 if i % 256 == 0
                     and time_mono_ns() - t0 > (if step > 0 then step else SPIN_CALLER_NS)
                     break
-        if atomic_load(g_fin(grp)) == 0
+        if atomic_load(fin) != all
             atomic_store(g_sleep(grp), 1)
             while atomic_load(g_fin(grp)) == 0
                 prog_wait(g_fin(grp), 0, "a parallel loop", false)
+    if own
+        store64(p_hthr(0) + HT_ACT, 0)
     mut ok := true
     if load64(g_fast(grp)) != 0
         ok = atomic_load(g_fast(grp) + 8) == 0

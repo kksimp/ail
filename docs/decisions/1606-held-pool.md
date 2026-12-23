@@ -43,6 +43,14 @@ exact and `--act 8`, ail-llm `samebits` green. The hold removes the per-region q
 work or the spread of chunk times, which is where the rest of the gap is; it is the base for running that
 serial work in the region (each worker a slice) without a wake per region. Mac not measured.
 
+Amended 2026-12-23 (hold_fast.ail; the rule does not change). A hybrid model's token is about 155 regions
+of 20 to 70 us, so what a region costs besides its chunks shows. The first form made a task record a chunk on
+the main thread and touched four contended words a chunk. Now each thread claims its block's chunks from a
+word of its own, runs them with its own record and counts them as ended once a block, as at a spin
+barrier; where a region has at most one chunk a thread, a thread that is done waits a moment before it
+takes another's. A region of 4 chunks of 1.6 us on 4 threads: 6.0 -> 4.6 us (a C spin barrier on the same
+box: 2.4 us with 1.4 us of work).
+
 ## Rejected alternatives
 
 - **`par.phases(n, f)`, a region of function phases with a barrier.** A new form whose writes the checker
