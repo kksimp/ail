@@ -169,9 +169,13 @@ the last one exceed the heap goal: the live bytes after it, and at least
 more than about 6% of recent run time the goal widens, to at most three times
 the live bytes and 32 MiB, and it narrows again when the share falls. When more
 than half of the bytes allocated since the last collection survive it, the
-4 MiB minimum doubles at once, without a trial, up to the same 32 MiB (ADR 1563). With
-threads a collection's pause counts once for every thread of the pool it
-holds, and the 32 MiB becomes 32 MiB times those threads, at most 256 MiB. On a
+4 MiB minimum doubles at once, without a trial, up to the same 32 MiB (ADR 1563). While
+collecting still takes more than the 6% at 32 MiB, the minimum may widen once more, to
+64 MiB (ADR 1736). With threads a collection's pause counts once for every thread it takes
+from work (the thread that collects, and each pool thread that was neither waiting for a
+task nor blocked when the collection began), and the 32 MiB becomes 32 MiB times those
+threads, at most 256 MiB; the low-pause collector (`mem.gc.11`) counts every thread of the
+pool. On a
 heap under 48 MiB a widening is a trial: it is undone, and not tried again for
 a while, when the run time per allocated byte rose by more than 1% over the
 next few collections; the
@@ -191,7 +195,7 @@ growing list leaves no dead copy behind. When the process has
 worker threads, each thread allocates from a cache of its own and takes the
 shared lock only to refill it. When the heap spans 32 MB or more, the threads
 parked for the collection help mark. Neither changes what a program observes.
-*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464, ADR 1686, ADR 1697)*
+*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464, ADR 1686, ADR 1697, ADR 1736)*
 
 ```ail rules=mem.gc.2,mem.gc.3,mem.gc.4,mem.gc.5
 fn main()
