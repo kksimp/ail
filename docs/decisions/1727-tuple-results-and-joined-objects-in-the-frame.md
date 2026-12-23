@@ -34,9 +34,13 @@ Three steps, each in the pass that already had the mechanism.
    that returns a struct is. A slot of the returned object is a part when every store into it stores an
    object of one size that the function builds and otherwise only reads, writes or lends, and the function
    never reads the slot back. The function gets one more parameter for each part and builds the part
-   there. At each call the caller makes the result and its parts together: all in its frame when it lends
-   the result to no call and only reads, writes or lends every part it loads from it, all on the heap as
-   before otherwise. A result handed over at a join has no parts, nor one whose result and parts are more
+   there. At each call the caller makes the result and its parts. The result is in the frame or not as
+   native.stack.2 decides. A part is in the frame when the result is, the caller lends the result to no
+   call and only reads, writes or lends that part when it loads it, and on the heap as before otherwise (a
+   frame result may point at a heap part, never the other way round). Tuple results and parts count
+   against a 24-word limit of their own: counted with the struct results, they took the allowance first and
+   pushed a struct made in the software renderer's triangle loop to the heap (one more collection a frame
+   in `tools/job3d/world.ail`). A result handed over at a join has no parts, nor one whose result and parts are more
    than the frame limit of 24 words.
 
 A frame object may now hold the address of another frame object (the tuple and its structs). That is why a
