@@ -188,7 +188,8 @@ before the handler runs (`std.net.10`); there is no streaming to disk. *(ADR 126
 (10) and `max_fields` (100). `multipart` fails with a `FormError` whose `kind` is `NotMultipart`, `NoBoundary` (no
 `boundary` of 1 to 70 characters, quoted or not, in any case), `Malformed` (no opening boundary, a part without
 header end, name or closing boundary, a part that is not `form-data`, headers over 8 KiB), `TooLarge`,
-`TooManyParts`, `FieldTooLarge` or `FileTooLarge`. *(ADR 1269)*
+`TooManyParts` (also more than `max_files + max_fields` parts of any sort, empty file inputs and repeated names
+included), `FieldTooLarge` or `FileTooLarge`. *(ADR 1269)*
 
 **std.net.web.12** — `safe_filename(name str) str` keeps the last component after `/` or `\`, drops control
 characters and `<>:"|?*`, strips leading dots and cuts to 255 characters; it gives `upload` when nothing is left.

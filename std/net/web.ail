@@ -769,6 +769,7 @@ pub fn multipart(req http.Req, limits UploadLimits) Form ! FormError
     mut pos := first + delim.len()
     mut fields := Map[str, str]()
     mut files := List[Part]()
+    mut parts := 0
     while true
         if pos + 2 > body.len()
             return form_error(FormKind.Malformed, "the body ends before the closing boundary")
@@ -777,6 +778,14 @@ pub fn multipart(req http.Req, limits UploadLimits) Form ! FormError
             break
         if mark != b"\r\n"
             return form_error(FormKind.Malformed, "a boundary is not followed by a line end")
+        # std.net.web.11: every part counts, the empty file inputs and repeated names too:
+        # each one costs time in proportion to the body.
+        parts += 1
+        if parts > limits.max_files + limits.max_fields
+            return form_error(
+                FormKind.TooManyParts,
+                "more than {limits.max_files + limits.max_fields} parts",
+            )
         pos += 2
         rest := body[pos..]
         hend := rest.find(b"\r\n\r\n") else return form_error(
