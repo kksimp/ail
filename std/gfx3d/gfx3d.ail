@@ -2506,6 +2506,13 @@ pub fn shadow_slots(squares List[ShadowStep], flip bool = false) List[float]
 pub struct Occlusion
     pub radius float = 0.5
     pub strength float = 1.0
+    ## How strong a second, tighter shade is, 0 for none: the same within
+    ## `CONTACT_SHARE` of `radius`, which darkens the line where a thing stands
+    ## on the floor (std.gfx3d.61).
+    pub contact float = 0.0
+
+## How wide the tighter shade of `Occlusion.contact` is, as a share of `radius`.
+pub CONTACT_SHARE := 0.25
 
 ## How many places around a pixel ambient occlusion looks at.
 pub OCCLUSION_TAPS := 16
@@ -2654,7 +2661,9 @@ pub fn Scene.occlusion_block(self, w int, h int) List[float]?
     back := self.camera.view_proj.inverse() else return none
     mut out := back.m
     out.extend([how.radius, how.strength, w.to_float(), h.to_float()])
-    out.extend([0.0 for _ in 0..12])
+    # The tighter shade (std.gfx3d.61): its strength and its radius.
+    out.extend([how.contact.max(0.0), how.radius * CONTACT_SHARE])
+    out.extend([0.0 for _ in 0..10])
     out
 
 # ---- Bloom (std.gfx3d.46) ----

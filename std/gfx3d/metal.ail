@@ -513,7 +513,7 @@ SHADERS := """
     // Ambient occlusion (std.gfx3d.45), as std.gfx3d.soft has it. `Crease` is
     // gfx3d.Scene.occlusion_block: the matrix back to the world, then radius,
     // strength, width and height.
-    struct Crease \{ float4x4 back; float4 how; };
+    struct Crease \{ float4x4 back; float4 how; float4 more; };
     static float3 crease_place(constant Crease& c, float2 mid, float d) \{
         float4 q = c.back * float4(mid.x * 2.0 / c.how.z - 1.0, 1.0 - mid.y * 2.0 / c.how.w, d, 1.0);
         return q.xyz / q.w;
@@ -562,23 +562,35 @@ SHADERS := """
         float size = length(turned);
         if (!(size > 0.0)) return float4(1.0);
         float3 n = turned / size;
-        float bias = per + 0.02 * radius;
-        float least = 0.0001 * radius * radius;
         float turn = float((((x & 3) + (y & 3) * 4) * 7) & 15) * 0.39269908;
-        float co = cos(turn) * reach;
-        float si = sin(turn) * reach;
-        float sum = 0.0;
-        for (int k = 0; k < 16; k++) \{
-            int tx = int(floor(pos.x + ring[k * 2] * co - ring[k * 2 + 1] * si));
-            int ty = int(floor(pos.y + ring[k * 2] * si + ring[k * 2 + 1] * co));
-            if (tx < 0 || ty < 0 || tx > last_x || ty > last_y) continue;
-            float there = deep.read(uint2(tx, ty)).x;
-            if (there >= 1.0) continue;
-            float3 v = crease_place(c, float2(float(tx) + 0.5, float(ty) + 0.5), there) - p;
-            float far = dot(v, v);
-            sum += max(dot(v, n) - bias, 0.0) / (far + least) * max(1.0 - far / (radius * radius), 0.0);
+        float shade = 0.0;
+        // The wide ring, then the tighter one where things touch
+        // (std.gfx3d.61): more.x is its strength, more.y its radius.
+        for (int pass = 0; pass < 2; pass++) \{
+            float strong = pass == 0 ? c.how.y : c.more.x;
+            float wide = pass == 0 ? radius : c.more.y;
+            if (strong <= 0.0) continue;
+            float far_out = min(wide / max(per, 1.0e-20), 48.0);
+            float faded = min(max((far_out - 2.0) / 4.0, 0.0), 1.0);
+            if (faded <= 0.0) continue;
+            float bias = per + 0.02 * wide;
+            float least = 0.0001 * wide * wide;
+            float co = cos(turn) * far_out;
+            float si = sin(turn) * far_out;
+            float sum = 0.0;
+            for (int k = 0; k < 16; k++) \{
+                int tx = int(floor(pos.x + ring[k * 2] * co - ring[k * 2 + 1] * si));
+                int ty = int(floor(pos.y + ring[k * 2] * si + ring[k * 2 + 1] * co));
+                if (tx < 0 || ty < 0 || tx > last_x || ty > last_y) continue;
+                float there = deep.read(uint2(tx, ty)).x;
+                if (there >= 1.0) continue;
+                float3 v = crease_place(c, float2(float(tx) + 0.5, float(ty) + 0.5), there) - p;
+                float far = dot(v, v);
+                sum += max(dot(v, n) - bias, 0.0) / (far + least) * max(1.0 - far / (wide * wide), 0.0);
+            }
+            shade += sum / 16.0 * wide * 2.0 * strong * faded;
         }
-        float share = 1.0 - min(max(sum / 16.0 * radius * 2.0 * c.how.y * fade, 0.0), 1.0);
+        float share = 1.0 - min(max(shade, 0.0), 1.0);
         return float4(share, share, share, 1.0);
     }
     // The mean of the 4 by 4 shares around the pixel; blending multiplies the
