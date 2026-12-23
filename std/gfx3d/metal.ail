@@ -2127,9 +2127,9 @@ fn Metal.encode_map(
     squares List[gfx3d.ShadowStep],
     slots List[float],
     plan gfx3d.Plan,
-    held List[bool] = [],
+    faces List[int] = [],
 ) ! MetalError
-    lamps_held := held.contains(true)
+    lamps_held := faces.any(|sides| sides != 63)
     if lamps_held and self.wipe_pso == 0
         self.wipe_pso = depth_pipeline(self.device, self.library, false, wipe: true)?
         wipe_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
@@ -2176,7 +2176,9 @@ fn Metal.encode_map(
         inner := mem.alloc(4, 4)
         port := mem.alloc(48, 0.to_u8())
         for part in gfx3d.map_parts(scene, squares, plan, flip: true, lamps: self.lamps_now)
-            if part.lamp >= 0 and part.lamp < held.len() and held[part.lamp]
+            if part.lamp >= 0
+                and part.lamp < faces.len()
+                and ((faces[part.lamp] >> part.face) & 1) == 0
                 continue
             # Each square of the map in turn (std.gfx3d.43, .58); the outermost
             # four texels of the sun's stay empty (std.gfx3d.27).
@@ -2737,6 +2739,7 @@ fn Metal.run(
     else
         # What moves now is not followed.
         self.lamp_keep.forget()
+        self.lamp_keep.faces = []
     self.lamps_kept = lamps_held.count(|h| h)
     plan := scene.plan_kept(
         mut self.places,
@@ -2765,7 +2768,7 @@ fn Metal.run(
     mut first_command := command
     if shadows
         first_command = msg0(self.queue, "commandBuffer")
-        self.encode_map(first_command, scene, squares, slots, plan, held: lamps_held)?
+        self.encode_map(first_command, scene, squares, slots, plan, faces: self.lamp_keep.faces)?
         msg0(first_command, "commit")
     c4 := time.mono_ns()
     mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
@@ -2914,7 +2917,7 @@ fn Metal.run(
     prepared := time.mono_ns()
     if self.clocks
         ms := |a int, b int| "{(b - a).to_float() / 1000000.0:.2}"
-        io.eprint("std.gfx3d clocks, ms: sizing and passes {ms(start, c0)}, places and light {ms(c0, c1)}, plan {ms(c1, c2)}, handing over records {ms(c2, c3)}, shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, lamps kept {self.lamps_kept} of {lamps_held.len()} {self.lamp_keep.why}")
+        io.eprint("std.gfx3d clocks, ms: sizing and passes {ms(start, c0)}, places and light {ms(c0, c1)}, plan {ms(c1, c2)}, handing over records {ms(c2, c3)}, shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, lamps kept {self.lamps_kept} of {lamps_held.len()} {self.lamp_keep.why}, their sides drawn {self.lamp_keep.faces}")
     msg0(command, "commit")
     # Kept past the frame's autorelease pool, until `settle`.
     kept := msg0(command, "retain")
