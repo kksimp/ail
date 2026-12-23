@@ -1,0 +1,233 @@
+## EVEX instructions on 512-bit registers (zmm0 to zmm31, AVX-512), for the kernels that run where `rt.zmm_ok` says so
+## (compiler/x64/kernels_rq4kz.ail). `z<name>(dst, a, b)` is `dst = a op b` on registers, `z<name>_m` takes `b` from 64 bytes
+## of memory and `z<name>_b` from four bytes repeated in every lane (embedded broadcast). No masks, no rounding control.
+## Checked against objdump by tests/native/asm/x64_evex_encoder.ail (the `asm` gate suite).
+
+## The four-byte prefix: `map` 1 (0F) or 2 (0F38), `pp` 0 none, 1 66, 2 F3; `x` and `b` the inverted extension bits' registers:
+## the index and base of a memory operand, or for a register operand `x` its bit 4 (as 8) and `b` the register.
+fn Asm.zpre(mut self, map int, pp int, dst int, x int, b int, a int, bc bool)
+    inv := zbit3(dst) * 128 + zbit3(x) * 64 + zbit3(b) * 32 + zbit4(dst) * 16
+    self.byte(98)
+    self.byte(240 - inv + map)
+    self.byte((15 - a.bit_and(15)) * 8 + 4 + pp)
+    self.byte(64 + (if bc then 16 else 0) + 8 - 8 * zbit4(a))
+
+fn zbit3(r int) int
+    r.shr(3).bit_and(1)
+
+fn zbit4(r int) int
+    r.shr(4).bit_and(1)
+
+fn Asm.zrr(mut self, map int, pp int, op int, dst int, a int, b int)
+    self.zpre(map, pp, dst, zbit4(b) * 8, b, a, false)
+    self.byte(op)
+    self.modrm_reg(dst, b)
+
+## The memory form; a displacement that is a multiple of the operand's size `n` (64, or 4 for a broadcast) and in range
+## takes one byte.
+fn Asm.zrm(mut self, map int, pp int, op int, dst int, a int, m Mem, n int, bc bool)
+    self.zpre(map, pp, dst, index_of(m), base_of(m), a, bc)
+    self.byte(op)
+    r := low(dst) * 8
+    need_sib := m.index >= 0 or low(m.base) == 4
+    rm := if need_sib then 4 else low(m.base)
+    mut md := 2
+    if m.disp == 0 and low(m.base) != 5
+        md = 0
+    elif m.disp % n == 0 and fits8(m.disp / n)
+        md = 1
+    self.byte(md * 64 + r + rm)
+    if need_sib
+        idx := if m.index >= 0 then low(m.index) else 4
+        ss := match m.scale
+            2 => 1
+            4 => 2
+            8 => 3
+            _ => 0
+        self.byte(ss * 64 + idx * 8 + low(m.base))
+    if md == 1
+        self.byte((m.disp / n).bit_and(255))
+    elif md == 2
+        self.u32(m.disp)
+
+## `vmovdqu32 zmm, [m]` and back.
+pub fn Asm.zload(mut self, dst int, m Mem)
+    self.zrm(1, 2, 111, dst, 0, m, 64, false)
+
+pub fn Asm.zstore(mut self, m Mem, src int)
+    self.zrm(1, 2, 127, src, 0, m, 64, false)
+
+## `vmovdqa32 zmm, zmm`.
+pub fn Asm.zmov(mut self, dst int, src int)
+    self.zrr(1, 1, 111, dst, 0, src)
+
+## `vpbroadcastd zmm, [m]`.
+pub fn Asm.zbcastd_m(mut self, dst int, m Mem)
+    self.zrm(2, 1, 88, dst, 0, m, 4, false)
+
+## `vpbroadcastd zmm, xmm`.
+pub fn Asm.zbcastd(mut self, dst int, src int)
+    self.zrr(2, 1, 88, dst, 0, src)
+
+pub fn Asm.zpandd(mut self, dst int, a int, b int)
+    self.zrr(1, 1, 219, dst, a, b)
+
+pub fn Asm.zpord(mut self, dst int, a int, b int)
+    self.zrr(1, 1, 235, dst, a, b)
+
+pub fn Asm.zpxord(mut self, dst int, a int, b int)
+    self.zrr(1, 1, 239, dst, a, b)
+
+pub fn Asm.zpaddd(mut self, dst int, a int, b int)
+    self.zrr(1, 1, 254, dst, a, b)
+
+pub fn Asm.zpsubd(mut self, dst int, a int, b int)
+    self.zrr(1, 1, 250, dst, a, b)
+
+## `vpandd dst, a, [m]`, `m` one doubleword in every lane.
+pub fn Asm.zpandd_b(mut self, dst int, a int, m Mem)
+    self.zrm(1, 1, 219, dst, a, m, 4, true)
+
+pub fn Asm.zpsubw(mut self, dst int, a int, b int)
+    self.zrr(1, 1, 249, dst, a, b)
+
+pub fn Asm.zpunpckldq(mut self, dst int, a int, b int)
+    self.zrr(1, 1, 98, dst, a, b)
+
+pub fn Asm.zpunpckhdq(mut self, dst int, a int, b int)
+    self.zrr(1, 1, 106, dst, a, b)
+
+pub fn Asm.zpshufd_i(mut self, dst int, src int, imm int)
+    self.zrr(1, 1, 112, dst, 0, src)
+    self.byte(imm)
+
+## `vpalignr dst, a, b, imm`: in each 16 bytes, `a` above `b`, moved down by `imm` bytes.
+pub fn Asm.zpalignr_i(mut self, dst int, a int, b int, imm int)
+    self.zrr(3, 1, 15, dst, a, b)
+    self.byte(imm)
+
+## `vpternlogd dst, a, b, imm`: bit `4 dst + 2 a + b` of `imm`, for each bit.
+pub fn Asm.zpternlogd_i(mut self, dst int, a int, b int, imm int)
+    self.zrr(3, 1, 37, dst, a, b)
+    self.byte(imm)
+
+## `vpsrlvd`, `vpsllvd dst, a, [m]`: each doubleword by its own count.
+pub fn Asm.zpsrlvd_m(mut self, dst int, a int, m Mem)
+    self.zrm(2, 1, 69, dst, a, m, 64, false)
+
+pub fn Asm.zpsllvd_m(mut self, dst int, a int, m Mem)
+    self.zrm(2, 1, 71, dst, a, m, 64, false)
+
+## `vprolvd dst, a, [m]`: each doubleword rotated left by its own count.
+pub fn Asm.zprolvd_m(mut self, dst int, a int, m Mem)
+    self.zrm(2, 1, 21, dst, a, m, 64, false)
+
+## `vpshufb dst, a, b`: in each 16 bytes, the bytes of `a` that `b`'s bytes name.
+pub fn Asm.zpshufb(mut self, dst int, a int, b int)
+    self.zrr(2, 1, 0, dst, a, b)
+
+## `vbroadcasti32x4 zmm, [m]`: 16 bytes four times.
+pub fn Asm.zbcast16_m(mut self, dst int, m Mem)
+    self.zrm(2, 1, 90, dst, 0, m, 16, false)
+
+pub fn Asm.zpsubd_b(mut self, dst int, a int, m Mem)
+    self.zrm(1, 1, 250, dst, a, m, 4, true)
+
+## `vpmovzxbw zmm, [m]` (32 bytes) and `vpmovzxbd zmm, [m]` (16 bytes).
+pub fn Asm.zpmovzxbw_m(mut self, dst int, m Mem)
+    self.zrm(2, 1, 48, dst, 0, m, 32, false)
+
+pub fn Asm.zpmovzxbd_m(mut self, dst int, m Mem)
+    self.zrm(2, 1, 49, dst, 0, m, 16, false)
+
+## `vpmovsxbd zmm, [m]` (16 bytes).
+pub fn Asm.zpmovsxbd_m(mut self, dst int, m Mem)
+    self.zrm(2, 1, 33, dst, 0, m, 16, false)
+
+## `vinserti32x4 dst, a, [m], q`: `a` with its 16 bytes `q` from memory.
+pub fn Asm.zinsert16_m(mut self, dst int, a int, m Mem, q int)
+    self.zrm(3, 1, 56, dst, a, m, 16, false)
+    self.byte(q)
+
+## `vpsrlw`, `vpsllw`, `vpslld zmm, zmm, imm`.
+pub fn Asm.zpsrlw_i(mut self, dst int, src int, imm int)
+    self.zrr(1, 1, 113, 2, dst, src)
+    self.byte(imm)
+
+pub fn Asm.zpsllw_i(mut self, dst int, src int, imm int)
+    self.zrr(1, 1, 113, 6, dst, src)
+    self.byte(imm)
+
+pub fn Asm.zpslld_i(mut self, dst int, src int, imm int)
+    self.zrr(1, 1, 114, 6, dst, src)
+    self.byte(imm)
+
+## `vpdpbusd` (AVX512_VNNI): the unsigned bytes of `a` by the signed bytes of `b`, four products added to each doubleword.
+pub fn Asm.zpdpbusd(mut self, dst int, a int, b int)
+    self.zrr(2, 1, 80, dst, a, b)
+
+pub fn Asm.zpdpbusd_m(mut self, dst int, a int, m Mem)
+    self.zrm(2, 1, 80, dst, a, m, 64, false)
+
+## `vpdpwssd` (AVX512_VNNI): the words of `a` by those of `b`, two products added to each doubleword.
+pub fn Asm.zpdpwssd_b(mut self, dst int, a int, m Mem)
+    self.zrm(2, 1, 82, dst, a, m, 4, true)
+
+pub fn Asm.zpdpwssd_m(mut self, dst int, a int, m Mem)
+    self.zrm(2, 1, 82, dst, a, m, 64, false)
+
+## `vpmulld dst, a, [m]`, `m` one doubleword in every lane: the low 32 bits of each product.
+pub fn Asm.zpmulld_b(mut self, dst int, a int, m Mem)
+    self.zrm(2, 1, 64, dst, a, m, 4, true)
+
+pub fn Asm.zcvtdq2ps(mut self, dst int, src int)
+    self.zrr(1, 0, 91, dst, 0, src)
+
+pub fn Asm.zmulps_b(mut self, dst int, a int, m Mem)
+    self.zrm(1, 0, 89, dst, a, m, 4, true)
+
+## `vfmsub132ps dst, a, [m]`: `dst = dst * m - a`, rounded once, `m` one single in every lane.
+pub fn Asm.zfmsub132ps_b(mut self, dst int, a int, m Mem)
+    self.zrm(2, 1, 154, dst, a, m, 4, true)
+
+## `vfmadd213ps dst, a, [m]`: `dst = a * dst + m`, rounded once.
+pub fn Asm.zfmadd213ps_m(mut self, dst int, a int, m Mem)
+    self.zrm(2, 1, 168, dst, a, m, 64, false)
+
+## The doubles' instructions take the prefix's W bit, which `zrr` and `zrm` leave 0: `zwide` sets it in the instruction whose
+## prefix starts at `at0`.
+fn Asm.zwide(mut self, at0 int)
+    self.code[at0 + 2] = (self.code[at0 + 2].to_int() + 128).to_u8()
+
+## `vcvtdq2pd zmm, ymm`: eight doublewords as doubles.
+pub fn Asm.zcvtdq2pd(mut self, dst int, src int)
+    self.zrr(1, 2, 230, dst, 0, src)
+
+## `vextracti64x4 ymm, zmm, 1`: the upper half.
+pub fn Asm.zhigh(mut self, dst int, src int)
+    at0 := self.code.len()
+    self.zrr(3, 1, 59, src, 0, dst)
+    self.byte(1)
+    self.zwide(at0)
+
+pub fn Asm.zmulpd(mut self, dst int, a int, b int)
+    at0 := self.code.len()
+    self.zrr(1, 1, 89, dst, a, b)
+    self.zwide(at0)
+
+## `vmulpd dst, a, [m]`, `m` one double in every lane.
+pub fn Asm.zmulpd_b(mut self, dst int, a int, m Mem)
+    at0 := self.code.len()
+    self.zrm(1, 1, 89, dst, a, m, 8, true)
+    self.zwide(at0)
+
+pub fn Asm.zaddpd_m(mut self, dst int, a int, m Mem)
+    at0 := self.code.len()
+    self.zrm(1, 1, 88, dst, a, m, 64, false)
+    self.zwide(at0)
+
+## `vbroadcasti64x4 zmm, [m]`: 32 bytes twice.
+pub fn Asm.zbcast32_m(mut self, dst int, m Mem)
+    at0 := self.code.len()
+    self.zrm(2, 1, 91, dst, 0, m, 32, false)
+    self.zwide(at0)
