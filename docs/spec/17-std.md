@@ -2420,8 +2420,8 @@ name, and `j.set_from_script(url, line)` is `set_cookie` refusing `HttpOnly`.
 `net.request` with the jar's cookies in the `Cookie` header (added to one the
 program set) and every response's cookies stored, following the redirects of
 `GET` and `HEAD` itself, up to `opts.max_redirects`, so each hop carries and
-stores its own cookies; a redirect leaving the origin takes the program's own
-`Cookie` header along only if the jar has none for it. `j.get(url)` is
+stores its own cookies; a redirect leaving the origin takes neither the
+program's own `Cookie` header nor its `Authorization` header along. `j.get(url)` is
 `j.request("GET", url, net.options())`. *(ADR 0638)*
 
 **std.net.22** — Server keep-alive. After answering a request that is

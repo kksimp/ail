@@ -336,8 +336,8 @@ fn resolve(base str, location str) str
 ## `Set-Cookie` lines stored (spec std.net.21). Redirects of `GET` and `HEAD`
 ## are followed here, up to `opts.max_redirects`, so each hop sends and
 ## stores its own cookies; a `Cookie` header the program set is kept and the
-## jar's cookies are added to it. The `Cookie` header is not sent to a host
-## other than the first one's unless the jar holds cookies for it.
+## jar's cookies are added to it. A redirect that leaves the first origin takes
+## neither the program's `Cookie` header nor its `Authorization` along.
 pub fn Jar.request(mut self, method str, url str, opts net.Options) net.Response ! net.NetError
     mut o := opts
     o.max_redirects = 0
@@ -346,17 +346,21 @@ pub fn Jar.request(mut self, method str, url str, opts net.Options) net.Response
     mut cur := url
     first := parse_target(url)
     mut hops := 0
+    mut left := false
     while true
         mut hop := o
         hop.headers = {}
+        here := parse_target(cur)
+        # What the program set goes only to the origin it asked for: once a redirect has
+        # left it, `Cookie` and `Authorization` stay behind, as in `net.request`.
+        if here.scheme != first.scheme or here.authority != first.authority
+            left = true
         for k in o.headers.keys()
-            if k.to_lower() != "cookie"
+            name := k.to_lower()
+            if name != "cookie" and not (left and name == "authorization")
                 hop.headers[k] = o.headers[k]
         jar_part := self.header(cur)
-        # What the program set goes only to the origin it asked for.
-        here := parse_target(cur)
-        mine := if here.scheme == first.scheme
-            and here.authority == first.authority then given else ""
+        mine := if left then "" else given
         both := [p for p in [mine, jar_part] if p != ""].join("; ")
         if both != ""
             hop.headers["Cookie"] = both
