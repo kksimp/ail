@@ -230,6 +230,12 @@ texture; a mesh without it is white. `model.glb` reads `COLOR_0` into it,
 turned from linear light to screen colors like a material's color; its alpha is
 not read. *(ADR 1692)*
 
+**std.gfx3d.32** — `Light.sun_color` and `Light.ambient_color`, `0xRRGGBB` and
+white unless set, multiply what the directional light and the ambient light give
+a surface: its color times (`ambient` times the ambient color, plus `glow`,
+plus the sun's share times the sun color). The sun's highlight has the sun
+color. `glow` and the point lights are not changed by either.
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -439,6 +445,16 @@ fn main()
         shade := if roof.positions[i * 3 + 1] > 0.0 then 1.0 else 0.6
         roof.colors.extend([shade, shade, shade])
     print(roof.colors.len() == roof.positions.len())
+```
+
+```ail rules=std.gfx3d.32
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.sun_color = 0xffe0b0
+    light.ambient_color = 0x8090c0
+    print(light.sun_color > light.ambient_color)
 ```
 
 ```ail rules=std.gfx3d.21,std.gfx3d.22

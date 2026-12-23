@@ -51,7 +51,12 @@ SHADERS := """
     struct Bent \{ float4 at; float3 n; };
     struct Lamp \{ float4 at; float4 color; };
     struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world;
-               float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; float3 tint; };
+               float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; float3 tint;
+               float3 ambient [[flat]]; float3 sun [[flat]]; };
+    static float3 rgb_of(float packed) \{
+        uint c = uint(packed);
+        return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
+    }
     static V placed(device const Inst& d, constant Frame& f, float4 p, float3 local, float2 uv,
                     float3 tint) \{
         float4 world = d.model * p;
@@ -65,6 +70,8 @@ SHADERS := """
         o.color = d.color;
         o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
         o.tint = tint;
+        o.sun = rgb_of(d.bones.y);
+        o.ambient = (d.color.w - d.bones.w) * rgb_of(d.bones.z) + d.bones.w;
         return o;
     }
     // Where a vertex's four joints take it, each times its weight (std.gfx3d.26).
@@ -208,7 +215,7 @@ SHADERS := """
                     seen += near <= map.read(uint2(clamp(x + i, 0, 2047), clamp(y + j, 0, 2047))) ? 1.0 : 0.0;
             share = seen / 9.0;
         }
-        float lit = in.color.w + lambert * share;
+        float3 lit = in.ambient + in.sun * (lambert * share);
         float3 added = float3(0.0);
         float3 mirrored = float3(0.0);
         float shine = in.mat.x;
@@ -239,7 +246,7 @@ SHADERS := """
             if (shine > 0.0 && lambert > 0.0) \{
                 float strength = length(in.dir);
                 float h = dot(n, normalize(sight - in.dir / strength));
-                if (h > 0.0) mirrored += float3(shine * share * strength * pow(h, gloss));
+                if (h > 0.0) mirrored += in.sun * (shine * share * strength * pow(h, gloss));
             }
         }
         float3 base = in.color.rgb * sampled.rgb * in.tint;

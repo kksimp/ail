@@ -216,21 +216,35 @@ fn shade(
     mut lambert := light.diffuse * (if facing > 0.0 then facing else 0.0)
     if map.len() > 0 and lambert > 0.0
         lambert = lambert * visible(map, s, lambert)
-    lit := light.ambient + lambert + item.glow
+    sun := rgb_of(light.sun_color)
+    sky := rgb_of(light.ambient_color)
+    lit := gfx3d.v3(
+        light.ambient * sky.x + item.glow + lambert * sun.x,
+        light.ambient * sky.y + item.glow + lambert * sun.y,
+        light.ambient * sky.z + item.glow + lambert * sun.z,
+    )
     r := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
     g := (item.color / 256 % 256).to_float() / 255.0 * tint.y
     b := (item.color % 256).to_float() / 255.0 * tint.z
     if light.points.len() == 0 and item.shine <= 0.0
-        return (byte_of(r * lit), byte_of(g * lit), byte_of(b * lit))
+        return (byte_of(r * lit.x), byte_of(g * lit.y), byte_of(b * lit.z))
     unit := n.unit()
     sight := camera.towards(at)
     added, mut mirrored := lamps(light.points, shine, gloss, unit, at, sight)
     if shine > 0.0 and lambert > 0.0
         # The sun's highlight is as shadowed as its light.
-        sun := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
-        k := shine * lambert / facing * highlight(unit, sun, sight, gloss)
-        mirrored = mirrored.plus(gfx3d.v3(k, k, k))
-    (byte_of(r * (lit + added.x) + mirrored.x), byte_of(g * (lit + added.y) + mirrored.y), byte_of(b * (lit + added.z) + mirrored.z))
+        toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
+        k := shine * lambert / facing * highlight(unit, toward, sight, gloss)
+        mirrored = mirrored.plus(sun.times(k))
+    (byte_of(r * (lit.x + added.x) + mirrored.x), byte_of(g * (lit.y + added.y) + mirrored.y), byte_of(b * (lit.z + added.z) + mirrored.z))
+
+## The parts of `0xRRGGBB`, each from 0 to 1.
+fn rgb_of(color int) gfx3d.Vec3
+    gfx3d.v3(
+        (color / 65536 % 256).to_float() / 255.0,
+        (color / 256 % 256).to_float() / 255.0,
+        (color % 256).to_float() / 255.0,
+    )
 
 ## A corner on the screen: pixel position, depth, and 1 / w.
 struct Dot

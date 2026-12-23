@@ -161,7 +161,13 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     out_dir := m.id()
     in_tint := m.id()
     out_tint := m.id()
-    in_base := m.id()
+    in_rest := m.id()
+    out_ambient := m.id()
+    out_sun := m.id()
+    sixteen := m.id()
+    eight := m.id()
+    mask := m.id()
+    per_255 := m.id()
     in_joints := m.id()
     in_weights := m.id()
     glsl := m.id()
@@ -181,12 +187,13 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     mut seen := [pos, nrm, in_uv]
     seen.extend(rows)
     seen.extend([out_pos, out_n, out_uv, out_mat, out_color, out_dir, in_tint, out_tint])
+    seen.extend([in_rest, out_ambient, out_sun])
     if shadows
         seen.push(out_s)
     if lit
         seen.push(out_world)
     if bends
-        seen.extend([in_base, in_joints, in_weights])
+        seen.extend([in_joints, in_weights])
     # OpCapability Shader; OpMemoryModel Logical GLSL450; OpEntryPoint Vertex.
     m.op(17, [1])
     if bends
@@ -210,15 +217,18 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(71, [out_dir, 30, 6])
     m.op(71, [in_tint, 30, 15])
     m.op(71, [out_tint, 30, 7])
-    for flat in [out_mat, out_color, out_dir]
+    m.op(71, [in_rest, 30, 12])
+    m.op(71, [out_ambient, 30, 8])
+    m.op(71, [out_sun, 30, 9])
+    for flat in [out_mat, out_color, out_dir, out_ambient, out_sun]
         m.op(71, [flat, 14])
     if shadows
         m.op(71, [out_s, 30, 1])
     if lit
         m.op(71, [out_world, 30, 3])
     if bends
-        for i, input in [in_base, in_joints, in_weights].enumerate()
-            m.op(71, [input, 30, 12 + i])
+        for i, input in [in_joints, in_weights].enumerate()
+            m.op(71, [input, 30, 13 + i])
         # ArrayStride 6; BufferBlock 3; NonWritable 24; ColMajor 5; MatrixStride 7;
         # Offset 35; DescriptorSet 34; Binding 33.
         m.op(71, [bone_array, 6, 64])
@@ -250,8 +260,9 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(59, [in_v2, in_uv, 1])
     for row in rows
         m.op(59, [in_v4, row, 1])
+    m.op(59, [in_v4, in_rest, 1])
     if bends
-        for input in [in_base, in_joints, in_weights]
+        for input in [in_joints, in_weights]
             m.op(59, [in_v4, input, 1])
     m.op(59, [out_v4_t, out_pos, 3])
     m.op(59, [out_v3_t, out_n, 3])
@@ -261,6 +272,13 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(59, [out_v3_t, out_dir, 3])
     m.op(59, [in_v3, in_tint, 1])
     m.op(59, [out_v3_t, out_tint, 3])
+    m.op(59, [out_v3_t, out_ambient, 3])
+    m.op(59, [out_v3_t, out_sun, 3])
+    m.op(43, [b.int_t, sixteen, 16])
+    m.op(43, [b.int_t, eight, 8])
+    m.op(43, [b.int_t, mask, 255])
+    # 1 / 255 as bits.
+    m.op(43, [b.float_t, per_255, 0x3B808081])
     if shadows
         m.op(59, [out_v4_t, out_s, 3])
     if lit
@@ -284,7 +302,7 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
         ny := emit(mut m, 81, b.float_t, [n, 1])
         nz := emit(mut m, 81, b.float_t, [n, 2])
         n4 := emit(mut m, 80, b.v4, [nx, ny, nz, b.zero])
-        base := emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [in_base]), 0])
+        base := emit(mut m, 81, b.float_t, [emit(mut m, 61, b.v4, [in_rest]), 0])
         joints := emit(mut m, 61, b.v4, [in_joints])
         weights := emit(mut m, 61, b.v4, [in_weights])
         mut at := 0
@@ -319,6 +337,25 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(62, [out_dir, emit(mut m, 80, b.v3, toward)])
     m.op(62, [out_color, given[7]])
     m.op(62, [out_tint, emit(mut m, 61, b.v3, [in_tint])])
+    # The two lights' colors from their 24 bits: OpShiftRightLogical 194,
+    # OpBitwiseAnd 199, OpConvertSToF 111.
+    rest := emit(mut m, 61, b.v4, [in_rest])
+    mut colors := List[int]()
+    for k in [1, 2]
+        word := emit(mut m, 110, b.int_t, [emit(mut m, 81, b.float_t, [rest, k])])
+        mut channels := List[int]()
+        for shift in [sixteen, eight, b.c0]
+            low := emit(mut m, 199, b.int_t, [emit(mut m, 194, b.int_t, [word, shift]), mask])
+            channels.push(emit(mut m, 111, b.float_t, [low]))
+        colors.push(emit(mut m, 142, b.v3, [emit(mut m, 80, b.v3, channels), per_255]))
+    glow := emit(mut m, 81, b.float_t, [rest, 3])
+    plain := emit(mut m, 131, b.float_t, [emit(mut m, 81, b.float_t, [given[7], 3]), glow])
+    all := emit(mut m, 80, b.v3, [glow, glow, glow])
+    m.op(62, [out_sun, colors[0]])
+    m.op(62, [out_ambient, emit(mut m, 129, b.v3, [
+        emit(mut m, 142, b.v3, [colors[1], plain]),
+        all,
+    ])])
     m.op(62, [out_mat, given[8]])
     m.op(62, [out_uv, emit(mut m, 61, v2, [in_uv])])
     if shadows
@@ -392,8 +429,11 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     in_color := m.id()
     in_dir := m.id()
     in_tint := m.id()
+    in_ambient := m.id()
+    in_sun := m.id()
     flat_v4 := m.id()
     mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv, in_color, in_dir, in_tint]
+    entry_args.extend([in_ambient, in_sun])
     if shadows
         entry_args.push(in_s)
     if lit
@@ -411,6 +451,10 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     m.op(71, [in_color, 14])
     m.op(71, [in_dir, 14])
     m.op(71, [in_tint, 30, 7])
+    m.op(71, [in_ambient, 30, 8])
+    m.op(71, [in_sun, 30, 9])
+    m.op(71, [in_ambient, 14])
+    m.op(71, [in_sun, 14])
     m.op(71, [picture, 34, 0])
     m.op(71, [picture, 33, 0])
     if shadows
@@ -458,6 +502,8 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     m.op(59, [flat_v4, in_color, 1])
     m.op(59, [in_v3, in_dir, 1])
     m.op(59, [in_v3, in_tint, 1])
+    m.op(59, [in_v3, in_ambient, 1])
+    m.op(59, [in_v3, in_sun, 1])
     m.op(59, [out_v4_t, out_c, 3])
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
@@ -509,7 +555,6 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     along := emit(mut m, 148, b.float_t, [unit, dir])
     facing := emit(mut m, 127, b.float_t, [along])
     lambert := emit(mut m, 12, b.float_t, [glsl, 40, facing, b.zero])
-    base := emit(mut m, 81, b.float_t, [color, 3])
     mut added := lambert
     mut share := b.one
     if shadows
@@ -521,7 +566,9 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
             on := emit(mut m, 186, d.bool_t, [y, b.zero])
             share = emit(mut m, 169, b.float_t, [on, share, b.one])
         added = emit(mut m, 133, b.float_t, [lambert, share])
-    total := emit(mut m, 129, b.float_t, [base, added])
+    sun := emit(mut m, 61, b.v3, [in_sun])
+    ambient := emit(mut m, 61, b.v3, [in_ambient])
+    total := emit(mut m, 129, b.v3, [ambient, emit(mut m, 142, b.v3, [sun, added])])
     # OpImageSampleImplicitLod is 87; OpFMul of vectors 133.
     uv := emit(mut m, 61, v2, [in_uv])
     which := emit(mut m, 61, sampled_t, [picture])
@@ -530,7 +577,7 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
     own := emit(mut m, 61, b.v3, [in_tint])
     rgb := emit(mut m, 133, b.v3, [emit(mut m, 133, b.v3, [plain, seen]), own])
-    mut shaded := emit(mut m, 142, b.v3, [rgb, total])
+    mut shaded := emit(mut m, 133, b.v3, [rgb, total])
     if lit
         shaded = lamp_light(
             mut m,
@@ -546,6 +593,7 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
             shaded,
             shine,
             gloss,
+            sun,
         )
     r := emit(mut m, 81, b.float_t, [shaded, 0])
     g := emit(mut m, 81, b.float_t, [shaded, 1])
@@ -745,6 +793,7 @@ fn lamp_light(
     shaded int,
     shine int,
     gloss int,
+    sun_color int,
 ) int
     world := emit(mut m, 61, b.v3, [l.in_world])
     eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
@@ -815,7 +864,7 @@ fn lamp_light(
     ])
     sunny := emit(mut m, 186, d.bool_t, [lambert, b.zero])
     k_sun := emit(mut m, 169, b.float_t, [sunny, product, b.zero])
-    glint := emit(mut m, 80, b.v3, [k_sun, k_sun, k_sun])
+    glint := emit(mut m, 142, b.v3, [sun_color, k_sun])
     extra := emit(mut m, 133, b.v3, [rgb, emit(mut m, 61, b.v3, [l.added])])
     mirror := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.mirrored]), glint])
     emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [shaded, extra]), mirror])

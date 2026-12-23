@@ -448,6 +448,44 @@ fn repeated(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
     print("instances: {off} of 65536 pixels differ {off < 4000}")
     timed(gpu, "{items.len()} instances")
 
+## A warm sun and a blue ambient light (std.gfx3d.32) over a shiny floor with a
+## glowing block, lit, shadowed and with a lamp.
+fn hued(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(8.0, 0.2, 8.0))
+    _ := cpu.add_mesh(gfx3d.box(8.0, 0.2, 8.0))
+    block := gpu.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    _ := cpu.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    items := [
+        gfx3d.Instance(mesh: floor, at: origin, color: 0xc0c0c0, shine: 0.4),
+        gfx3d.Instance(
+            mesh: block,
+            at: gfx3d.v3(0.0, 1.6, 0.0),
+            color: 0x808080,
+            turn: 0.6,
+            glow: 0.2,
+        ),
+    ]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 4.0, 7.0), origin, 50.0, 1.0)
+    for shadows in [true, false]
+        mut light := gfx3d.Light(
+            dir: gfx3d.v3(-0.3, -0.8, -0.5).unit(),
+            ambient: 0.4,
+            diffuse: 0.7,
+            shadows: shadows,
+        )
+        light.sun_color = 0xffb060
+        light.ambient_color = 0x6080ff
+        scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0x102030)
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        for y in 0..256
+            for x in 0..256
+                if not alike(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+        print("light colors (shadows {shadows}): {off} of 65536 pixels differ {off < 3000}")
+
 ## What the last frame cost, pass by pass (std.gfx3d.29).
 fn timed(r render.Renderer, what str)
     times := r.timings() else return
@@ -547,6 +585,7 @@ fn main() ! render.RenderError
     reached(mut gpu, mut cpu)?
     colored(mut gpu, mut cpu)?
     repeated(mut gpu, mut cpu)?
+    hued(mut gpu, mut cpu)?
     first := gpu.add_mesh(gfx3d.extrude(region(0), 0.2))
     mut map := List[gfx3d.Instance]()
     for n in 0..73
