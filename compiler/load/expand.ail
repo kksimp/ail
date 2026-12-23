@@ -198,10 +198,10 @@ fn err_at(imp ast.ImplDecl, job Job, message str) syntax.Diag
         "derive_default" => derive.derive_default_skipping(job.info, job.defaulted)
         _ => derive.derive_from_args(job.info)
 
-## The fields of struct `name` in `prog` that declare a default (type.struct.8).
-fn defaulted_of(prog ast.Program, name str) List[str]
+## The fields of struct `name` of `module` that declare a default (type.struct.8).
+fn defaulted_of(prog ast.Program, name str, module str) List[str]
     for s in prog.structs
-        if last(s.name) == name
+        if last(s.name) == name and module_at(prog.files, s.pos) == module
             return [f.name for f in s.fields if f.default != none]
     []
 
@@ -242,23 +242,14 @@ fn find_jobs(prog ast.Program, mut errors List[syntax.Diag]) List[Job]
                 ))
             continue
         type_name := last(imp.target.name)
+        module := module_at(prog.files, imp.pos)
+        found_info := type_info(prog, imp.target.name, module)
         # `impl X for Pair[int, str]` names types where the parameters go: the
         # checker reports it (gen.method.2), so nothing is generated.
-        mut declared_params := List[str]()
-        mut got := false
-        for s in prog.structs
-            if not got and last(s.name) == type_name
-                declared_params = [p.name for p in s.generics]
-                got = true
-        for e in prog.enums
-            if not got and last(e.name) == type_name
-                declared_params = [p.name for p in e.generics]
-                got = true
         if ps := imp.target.params
-            if [p.name for p in ps] != declared_params
+            if [p.name for p in ps] != (if t := found_info then t.params else List[str]())
                 continue
-        module := module_at(prog.files, imp.pos)
-        info := type_info(prog, type_name, module) else
+        info := found_info else
             errors.push(diag(
                 "ct.derive.2",
                 imp.pos,
@@ -273,7 +264,7 @@ fn find_jobs(prog ast.Program, mut errors List[syntax.Diag]) List[Job]
             type_name: type_name,
             info: info,
             trait_name: tr.name,
-            defaulted: defaulted_of(prog, type_name),
+            defaulted: defaulted_of(prog, type_name, info.module),
         ))
     jobs
 
@@ -299,21 +290,36 @@ fn unqualify(text str, module str) str
         rest = chars[at + prefix.chars().len()..].join("")
     "{out}{rest}"
 
-## The `TypeInfo` describing the struct or enum `name`, preferring one declared
-## in `module` (refl.info.1, refl.info.3).
-fn type_info(prog ast.Program, name str, module str) derive.TypeInfo?
+## How well a declaration named `decl` at `pos` fits an `impl` of `target` in `module`: 2 for the
+## very name, 1 for one declared in the module, 0 for another module's type of the same short name.
+fn fit(prog ast.Program, decl str, pos ast.Pos, target str, module str) int
+    if decl == target
+        2
+    elif module_at(prog.files, pos) == module
+        1
+    else
+        0
+
+## The `TypeInfo` describing the struct or enum `target` of an `impl` in `module` (refl.info.1,
+## refl.info.3). Another module may declare a type of the same name, of either kind (#3009, #3035).
+fn type_info(prog ast.Program, target str, module str) derive.TypeInfo?
+    name := last(target)
     mut si := -1
+    mut sfit := -1
     for i in 0..prog.structs.len()
-        if last(prog.structs[i].name) == name
-            if si < 0
-                or (module_at(prog.files, prog.structs[i].pos) == module and module_at(prog.files, prog.structs[si].pos) != module)
-                si = i
+        d := prog.structs[i]
+        if last(d.name) == name and fit(prog, d.name, d.pos, target, module) > sfit
+            si = i
+            sfit = fit(prog, d.name, d.pos, target, module)
     mut ei := -1
+    mut efit := -1
     for i in 0..prog.enums.len()
-        if last(prog.enums[i].name) == name
-            if ei < 0
-                or (module_at(prog.files, prog.enums[i].pos) == module and module_at(prog.files, prog.enums[ei].pos) != module)
-                ei = i
+        d := prog.enums[i]
+        if last(d.name) == name and fit(prog, d.name, d.pos, target, module) > efit
+            ei = i
+            efit = fit(prog, d.name, d.pos, target, module)
+    if efit > sfit
+        si = -1
     if si >= 0
         s := prog.structs[si]
         return derive.TypeInfo(

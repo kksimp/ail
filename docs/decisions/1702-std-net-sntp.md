@@ -1,4 +1,4 @@
-# 1698. `std.net.sntp`: the time from a time server
+# 1702. `std.net.sntp`: the time from a time server
 
 - **Status:** Accepted
 - **Date:** 2026-12-23

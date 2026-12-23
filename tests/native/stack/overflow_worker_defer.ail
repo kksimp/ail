@@ -1,0 +1,27 @@
+# own.defer.1, err.trap.1: a task whose call stack ran out still runs its `defer`s, on the
+# emptied stack: one that needs a deep stack itself too.
+fn deep(n int) int
+    1 + deep(n + 1) * 2
+
+fn down(n int) int
+    if n == 0
+        return 0
+    1 + down(n - 1)
+
+fn note(log Channel[int], n int)
+    log.send(down(n))
+
+fn exhausted(log Channel[int])
+    defer note(log, 1000)
+    defer print(deep(0))
+    defer note(log, 2000)
+    print(deep(0))
+
+fn main()
+    log := Channel[int](4)
+    t := spawn exhausted(log)
+    t.wait() else err
+        print(err.message)
+    while n := log.try_recv()
+        print(n)
+    print(deep(0))

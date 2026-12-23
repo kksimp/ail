@@ -302,7 +302,11 @@ fn os_utf8_chars(p int, n int) int
     mut i := 0
     mut chars := 0
     while i < n
-        # Eight ASCII bytes at a time.
+        # Thirty-two ASCII bytes at a time, then eight.
+        while i + 32 <= n
+            and load64(p + i).bit_or(load64(p + i + 8)).bit_or(load64(p + i + 16)).bit_or(load64(p + i + 24)).bit_and(-9187201950435737472) == 0
+            i += 32
+            chars += 32
         while i + 8 <= n and load64(p + i).bit_and(-9187201950435737472) == 0
             i += 8
             chars += 8
@@ -1016,6 +1020,7 @@ fn time_sleep_ms(ms int)
         return
     if ms == 0 or task_cancelled()
         return
+    wait_flush()
     # A task gives its worker back while it sleeps (conc.task.12, park.ail).
     if park_sleep(ms)
         return
@@ -1411,6 +1416,8 @@ fn io_input_ready(ms int) bool
         os_usage_trap("std.io.8", "a negative wait")
     if load64(global(IN_POS)) < load64(global(IN_LEN))
         return true
+    if ms > 0
+        wait_flush()
     if target() == 3
         return win_stdin_ready(ms)
     # A task parks instead (conc.task.12, park.ail).
@@ -2124,6 +2131,134 @@ fn fs_map_with(path str, at str, shared int, want int) str
     os_succeed()
     str_at(s)
 
+## The head block of `b` when `b` is a whole view `fs.map` or `fs.map_shared` made (its tag and size), else 0:
+## heap bytes, a literal, an unmapped view, and Windows, whose views have no head block.
+fn fs_view_base(b str) int
+    data := str_addr(b) + 16
+    if target() == 3 or data % 4096 != 0
+        return 0
+    base := data - 16384
+    size := load64(base + 8)
+    if load64(base) != 4704375180457170481 or size <= 0 or size != load64(str_addr(b))
+        return 0
+    base
+
+## `fs.map_all(paths)` (std.fs.56, ADR 1400): the files one after the other in one view, each from the next
+## multiple of 65536 (a page or more on every system) after the end of the one before; the bytes between are 0.
+## Laid out as `fs_map_with` lays out one file: the files are mapped over one reserved block. Windows gives a copy
+## of the files: a view starts on a 65536-byte boundary there and nothing can be placed after its last page, so
+## reading between two views would fault.
+fn fs_map_all(paths List[str], at str) str
+    q := list_addr(paths)
+    n := load64(q)
+    d := load64(q + 16)
+    mut total := 0
+    for i in 0..n
+        path := str_at(load64(d + 8 * i))
+        pol_fs(path, false, "fs.map_all")
+        size := fs_map_part(path, 0, 0, at)
+        if size < 0
+            return ""
+        total = (total + 65535) / 65536 * 65536 + size
+    if total == 0
+        os_succeed()
+        return str_at(str_new(0, 0))
+    if target() == 3
+        return fs_map_all_copy(d, n, total, at)
+    head := 16384
+    slack := os_pick(0, 16384, 0)
+    span := (total + 16383) / 16384 * 16384
+    raw := sys_mmap_lazy(head + span + slack)
+    mut base := raw
+    if raw >= 0 and slack > 0
+        base = (raw + head + slack - 1) / slack * slack - head
+    if base < 0
+        os_fail_kind(K_OTHER)
+        os_error(str_at(load64(d)), K_OTHER, at)
+        return ""
+    mut off := 0
+    for i in 0..n
+        off = (off + 65535) / 65536 * 65536
+        # A file that grew since it was measured ends at the block's end, or the next file covers the rest.
+        size := fs_map_part(str_at(load64(d + 8 * i)), base + head + off, total - off, at)
+        if size < 0
+            syscall(os_pick(11, 215, 73), raw, head + span + slack, 0, 0, 0, 0)
+            return ""
+        off += size
+    if off != total
+        syscall(os_pick(11, 215, 73), raw, head + span + slack, 0, 0, 0, 0)
+        os_fail_kind(K_OTHER)
+        os_error(str_at(load64(d)), K_OTHER, at)
+        return ""
+    store64(base, 4704375180457170481)
+    store64(base + 8, total)
+    s := base + head - 16
+    store64(s, total)
+    store64(s + 8, total)
+    os_succeed()
+    str_at(s)
+
+## The size of the file `path`, mapped at `addr` when that is not 0 (at most `room` bytes of it); -1 when it
+## failed, the error set.
+fn fs_map_part(path str, addr int, room int, at str) int
+    p := os_cstr(OS_PATH_A, path)
+    if p == 0
+        os_fail_kind(K_NOT_FOUND)
+        os_error(path, K_NOT_FOUND, at)
+        return -1
+    fd := os_open(p, 0, 0)
+    if fd < 0
+        os_fail_errno(fd)
+        os_error(path, os_kind(), at)
+        return -1
+    st := os_scratch(OS_TMP)
+    mut r := os_fstat(fd, st)
+    if r < 0
+        os_close(fd)
+        os_fail_errno(r)
+        os_error(path, os_kind(), at)
+        return -1
+    moff := os_pick(24, 16, 8)
+    mode := (load8(st + moff) + load8(st + moff + 1) * 256).bit_and(61440)
+    size := load64(st + os_pick(48, 48, 72))
+    if mode == 16384
+        os_close(fd)
+        os_fail_kind(K_IS_DIR)
+        os_error(path, K_IS_DIR, at)
+        return -1
+    n := if size < room then size else room
+    if addr != 0 and n > 0
+        # PROT_READ, MAP_PRIVATE | MAP_FIXED, over the reserved block.
+        r = syscall(os_pick(9, 222, 197), addr, n, 1, 18, fd, 0)
+    os_close(fd)
+    if r < 0
+        os_fail_errno(r)
+        os_error(path, os_kind(), at)
+        return -1
+    size
+
+## `fs.map_all` on Windows: the `n` files whose names lie at `d`, copied into one `bytes` of `total`.
+fn fs_map_all_copy(d int, n int, total int, at str) str
+    r := str_at(str_new(total, total))
+    to := str_addr(r) + 16
+    mut off := 0
+    for i in 0..n
+        next := (off + 65535) / 65536 * 65536
+        while off < next and off < total
+            store8(to + off, 0)
+            off += 1
+        path := str_at(load64(d + 8 * i))
+        b := os_fs_read_bytes(path)
+        if not os_ok() or b.len() > total - off
+            if os_ok()
+                os_fail_kind(K_OTHER)
+            os_error(path, os_kind(), at)
+            return ""
+        copy_bytes(to + off, str_addr(b) + 16, b.len())
+        off += b.len()
+    os_succeed()
+    r
+
 ## `fs.unmap(b)` (std.fs.44, ADR 1331): releases what a `fs.map` view holds. The file's pages and the file itself
 ## go (the range is mapped again, anonymous and with no access), and the view is marked unmapped, so a second call
 ## does nothing. A copy of the `bytes` that is read afterwards faults and stops the program; nothing is read or
@@ -2131,13 +2266,11 @@ fn fs_map_with(path str, at str, shared int, want int) str
 ## reuse. A `bytes` that is not a view of this kind is left alone (the tag in the head block says which is one),
 ## and Windows does nothing.
 fn fs_unmap(b str)
+    base := fs_view_base(b)
+    if base == 0
+        return
     data := str_addr(b) + 16
-    if target() == 3 or data % 4096 != 0
-        return
-    base := data - 16384
     size := load64(base + 8)
-    if load64(base) != 4704375180457170481 or size <= 0 or size != load64(str_addr(b))
-        return
     store64(base, 0)
     span := (size + 16383) / 16384 * 16384
     # PROT_NONE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS over the file's pages.
@@ -2191,7 +2324,8 @@ fn fs_will_need_ranges(b str, ranges List[int])
 
 ## `fs.drop(b, at, n)` (std.fs.43, ADR 1331): lets the system take the pages of the range out of memory
 ## (`madvise` with `MADV_DONTNEED`, 4 on Linux and macOS). The mapping is private and read-only, so a page
-## touched again is read from the file again with the same contents; a refusal is ignored. On Windows,
+## touched again is read from the file again with the same contents; a refusal is ignored. Bytes that are not a
+## view are left alone: over heap pages `MADV_DONTNEED` gives zero pages (kksimp/ail#3014). On Windows,
 ## `VirtualUnlock` over the pages (kksimp/ail#2484): on pages that are not locked it fails with
 ## `ERROR_NOT_LOCKED` but takes them out of the working set, which is the effect wanted; the view stays mapped.
 fn fs_drop(b str, at int, n int)
@@ -2199,6 +2333,8 @@ fn fs_drop(b str, at int, n int)
         w := fs_pages(b, at, n, 0)
         if w != 0
             import_call("VirtualUnlock", w, fs_pages(b, at, n, 1), 0, 0)
+        return
+    if fs_view_base(b) == 0
         return
     first := fs_page_span(b, at, n, 0)
     if first != 0

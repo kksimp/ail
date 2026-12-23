@@ -2876,14 +2876,24 @@ static void handle_line(const char *line) {
 
 /* One line per main-loop pass, from a watch that sits just below GDK_PRIORITY_REDRAW: a
    stream of view lines no longer starves drawing (#2077). The frame clock paints when its
-   frame is due, and lines keep being applied in between; the watch fires again while the
-   channel's buffer holds a line. */
+   frame is due, and lines keep being applied in between. A line already in the channel's
+   buffer needs `more_stdin`: GLib's watch only sees the buffer after a poll that something else
+   ended, and then every event of a higher priority goes first. The app waits for `measured`,
+   so a `measure` that came in one read with the view before it froze both for good. */
+static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d);
+static guint more_id;
+static gboolean more_stdin(gpointer ch) {
+    more_id = 0;
+    if (g_io_channel_get_buffer_condition(ch) & G_IO_IN) on_stdin(ch, G_IO_IN, NULL);
+    return G_SOURCE_REMOVE;
+}
 static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
     (void)d; (void)cond;
     gchar *line = NULL;
     gsize len;
     GIOStatus st = g_io_channel_read_line(ch, &line, &len, NULL, NULL);
     if (st == G_IO_STATUS_NORMAL) {
+        if (!more_id) more_id = g_idle_add_full(GDK_PRIORITY_REDRAW + 1, more_stdin, ch, NULL);
         handle_line(line);
         g_free(line);
         return TRUE;

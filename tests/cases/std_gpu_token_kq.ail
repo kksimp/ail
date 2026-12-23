@@ -1,7 +1,7 @@
 ## std.gpu.53: a decode token with GGUF K-quant matrices (`upload_kmat`; Q4_K and Q6_K parts stacked in one matrix) against
 ## the same weights in MLX's 4-bit format. Every weight is `s * q - 8 s` with `s = 1/64` and `q` a 4-bit code, which both
 ## formats hold exactly (Q4_K: d 1/512, scale 8, dmin 1/256, min 32; Q6_K: d 1/512, scale 8, code q + 24), so the two models'
-## logits differ only by the order of the sums. A batch through each model's `Prefiller` chooses the same tokens (std.gpu.55). Prints `gpu token kq ok` on every host: where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
+## logits differ only by the order of the sums. So does a layer in Q8_0, Q4_0 and F16 beside Q4_K. A batch through each model's `Prefiller` chooses the same tokens (std.gpu.55). Prints `gpu token kq ok` on every host: where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
 use std.gpu
 use std.gpu.token
 
@@ -56,6 +56,25 @@ fn k_part(fmt int, r0 int, rows int, cols int) token.KPart
                 for _i in 0..16
                     b.push(8.to_u8())
                 b.extend([0x00.to_u8(), 0x18.to_u8()])
+    token.KPart(fmt: fmt, rows: rows, w: bytes.from_list(b), bias: [])
+
+## The same rows in Q8_0 (fmt 8), Q4_0 (fmt 40) or F16 (fmt 16): `(q - 8) / 64` is exact in each.
+fn g_part(fmt int, r0 int, rows int, cols int) token.KPart
+    # (q - 8) / 64 for q = 0 .. 15 as halves
+    top := [
+        0xB0, 0xAF, 0xAE, 0xAD, 0xAC, 0xAA, 0xA8, 0xA4, 0, 0x24, 0x28, 0x2A, 0x2C, 0x2D, 0x2E, 0x2F,
+    ]
+    mut b := List[u8]()
+    for r in r0..r0 + rows
+        for k in 0..cols / 32
+            q := |l int| code(r, 32 * k + l)
+            if fmt == 16
+                for l in 0..32
+                    b.extend([0.to_u8(), top[q(l)].to_u8()])
+                continue
+            b.extend([0x00.to_u8(), 0x24.to_u8()])
+            for l in 0..(if fmt == 8 then 32 else 16)
+                b.push((if fmt == 8 then (q(l) + 248) % 256 else q(l) + 16 * q(16 + l)).to_u8())
     token.KPart(fmt: fmt, rows: rows, w: bytes.from_list(b), bias: [])
 
 fn main() ! gpu.GpuError
@@ -181,4 +200,40 @@ fn main() ! gpu.GpuError
     if tm != tk
         bad += 1
         print("prefill: K-quant tokens {tk}, MLX tokens {tm}")
+    # the other GGUF formats (`KQuant.with_formats`), beside Q4_K in one matrix and alone: a step and the batch
+    lg := [
+        token.TokenLayer(
+            qkv: token.upload_kmat(dev, 256, [
+                g_part(8, 0, 256, 256),
+                k_part(4, 256, 128, 256),
+                g_part(16, 384, 128, 256),
+            ])?,
+            o: token.upload_kmat(dev, 256, [g_part(40, 0, 256, 256)])?,
+            gu: token.upload_kmat(dev, 256, [g_part(8, 0, 1024, 256)])?,
+            down: token.upload_kmat(dev, 512, [g_part(16, 0, 256, 512)])?,
+            ln1: ones(256)?,
+            ln2: ones(256)?,
+        ),
+        lk[1],
+    ]
+    dg := token.open_decoder(
+        dev,
+        cfg,
+        lg,
+        ones(256)?,
+        token.upload_kmat(dev, 256, [g_part(8, 0, 100, 256)])?,
+    )?
+    dg.step(x0, 0)?
+    g2 := dg.read_logits()?
+    mut diff3 := 0.0
+    for i in 0..100
+        diff3 = diff3.max((a2[i] - g2[i]).abs())
+    if not (diff3 <= 0.001 * big2)
+        bad += 1
+        print("other formats: max |logit| {big2}, max difference {diff3}")
+    mut pfg := token.open_prefiller(dg, 8)?
+    tg := pfg.run(xs, 1, true)?
+    if tg != tk
+        bad += 1
+        print("prefill: other formats' tokens {tg}, K-quant tokens {tk}")
     print(if bad == 0 then "gpu token kq ok" else "gpu token kq: {bad} positions differ")

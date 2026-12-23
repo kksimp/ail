@@ -8,8 +8,8 @@
 ## (`rows_q_scale`: a half, or MXFP4's `2^(e - 128)`, a single exactly) and `sx`, `cx` the given floats rounded to
 ## singles, `acc` from 0 and given back as a float (exact). One token runs four rows at a time in `rt.vec_rows4q8_1s`,
 ## `_q4s`, `_q5s`, `_nls` and `_mxs` (`a` with AVX2 only: compiler/x64/kernels_rows4q8.ail), 2 to 16 tokens in
-## `rt.vec_rq80f`, `_rq84f`, `_rq85f` and `_rq8nf` (compiler/x64/kernels_rq80.ail, `rows_q8f` with the kind plus 64; MXFP4
-## rewritten as Q8_0 blocks with their scales, as `rows_qx_lanes` does); `rows_qs_def` is their definition and runs where
+## `rt.vec_rq80f`, `_rq84f`, `_rq85f`, `_rq8nf` and `_rqmxf` (compiler/x64/kernels_rq80.ail, `rows_q8f` with the kind plus
+## 64); `rows_qs_def` is their definition and runs where
 ## they are not assembled.
 
 ## Rows `r0..r1` of `w` (from byte `wo`, `nb` blocks a row) of `kind` (1 Q8_0, 0 Q4_0, 7 Q5_0, 8 MXFP4, 9 IQ4_NL) against
@@ -52,24 +52,12 @@ fn rows_qs(
             rows_qs4(kind, blk, wa + (rows - 4) * rb, x, nb, sd, cd, y + 8 * (rows - 4), rb, 1)
         store64(yq, load64(yq) + rows)
         return
+    # A few tokens of Q8_0 or Q4_0: four rows at a time (rows_q8t.ail).
+    if rows_q8t(kind, wa, rb, x, sd, cd, nb, k, tw, rows, y)
+        store64(yq, load64(yq) + rows * k)
+        return
     if k >= 2 and rq80_ok(tw)
         base := rq80_need(nb, tw)
-        if kind == 8
-            # MXFP4: chunks of rows rewritten as Q8_0 blocks with their scales (`vec_qx8`), then `vec_rq80f` with them.
-            need := base + 42 * nb * RQ80_ROWS
-            mut fb := rows_scratch(need)
-            if fb == 0
-                fb = alloc_raw(need, KIND_ATOMIC)
-            q := fb + base
-            scs := q + 34 * nb * RQ80_ROWS
-            mut a := 0
-            while a < rows
-                b := rows.min(a + RQ80_ROWS)
-                for i in 0..b - a
-                    vec_qx8(8, wa + (a + i) * rb, q + 34 * nb * i, nb, scs + 8 * nb * i)
-                rows_q8f(65, ys, q, 34 * nb, scs, 8 * nb, x, sd, cd, nb, k, tw, b - a, fb)
-                a = b
-            return
         mut fb := rows_scratch(base)
         if fb == 0
             fb = alloc_raw(base, KIND_ATOMIC)

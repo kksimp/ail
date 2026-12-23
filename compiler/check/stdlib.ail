@@ -63,6 +63,7 @@ STD_FUNCTIONS := [
         "will_need_ranges",
         "prefault",
         "map_shared",
+        "map_all",
         "drop",
         "unmap",
         "lock",
@@ -136,6 +137,7 @@ STD_FUNCTIONS := [
         "io",
         "eprint",
         "exit",
+        "flush",
         "input_ready",
         "read_all",
         "read_bytes",
@@ -242,7 +244,7 @@ STD_FUNCTIONS := [
         "split",
     ],
     ["tensor", "from", "from_f32", "from_f32_le", "from_fn", "zeros"],
-    ["gc", "hint", "stats", "tune"],
+    ["gc", "hint", "reserve", "stats", "tune"],
     [
         "task",
         "cancelled",
@@ -446,6 +448,8 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Bytes))
     if key == "fs.map_shared"
         return StdSig(params: [text, Ty.Int], ret: self.fails_with("fs.IoError", Ty.Bytes))
+    if key == "fs.map_all"
+        return StdSig(params: [Ty.ListOf(text)], ret: self.fails_with("fs.IoError", Ty.Bytes))
     if key == "fs.will_need_ranges"
         return StdSig(params: [Ty.Bytes, Ty.ListOf(Ty.Int)], ret: Ty.Unit)
     # std.fs.42 (ADR 1331): a paging hint on a view, no result.
@@ -627,6 +631,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
     # std.io.6: `write_bytes` writes raw bytes to standard output.
     if key == "io.write_bytes"
         return StdSig(params: [Ty.Bytes], ret: Ty.Unit)
+    # std.io.10: `flush` hands buffered standard output to the system.
+    if key == "io.flush"
+        return StdSig(params: [], ret: Ty.Unit)
     # std.io.9: `redirect_stderr` reopens standard error on a file.
     if key == "io.redirect_stderr"
         return StdSig(params: [text, Ty.Bool], ret: self.fails_with("fs.IoError", Ty.Unit))
@@ -753,6 +760,8 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [text, Ty.Int], ret: Ty.Unit)
     if key == "gc.tune"
         return StdSig(params: [Ty.Int, Ty.Int], ret: Ty.Unit)
+    if key == "gc.reserve"
+        return StdSig(params: [Ty.Int], ret: Ty.Unit)
     if key == "gc.hint"
         return StdSig(params: [], ret: Ty.Bool)
     if key == "gc.stats" or key == "net.stats"

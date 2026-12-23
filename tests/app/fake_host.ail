@@ -1,5 +1,7 @@
 ## A host for std.app written in AIL (std.app.7-10): it checks the protocol
-## and sends a fixed list of events, so the selftest needs no window.
+## and sends a fixed list of events, so the selftest needs no window. After an
+## event that changes the view it waits for that view, as a person does: events
+## sent without waiting are joined into fewer views (std.app.54).
 
 fn send(line str)
     print(line)
@@ -15,20 +17,30 @@ fn converse() str
         return "first line lacks v 1 and t view"
     send("\{\"v\":1,\"kind\":\"start\"}")
     send("\{\"kind\":\"resize\",\"dx\":640,\"dy\":400,\"cell_w\":8,\"cell_h\":16}")
-    send("\{\"kind\":\"edit\",\"id\":\"draft\",\"text\":\"milk\"}")
-    send("\{\"kind\":\"press\",\"id\":\"add\"}")
-    send("\{\"kind\":\"edit\",\"id\":\"draft\",\"text\":\"eggs\"}")
-    send("\{\"kind\":\"submit\",\"id\":\"draft\"}")
+    mut views := 1
+    mut title := j.text("title", "")
+    for ev in [
+        "\{\"kind\":\"edit\",\"id\":\"draft\",\"text\":\"milk\"}",
+        "\{\"kind\":\"press\",\"id\":\"add\"}",
+        "\{\"kind\":\"edit\",\"id\":\"draft\",\"text\":\"eggs\"}",
+        "\{\"kind\":\"submit\",\"id\":\"draft\"}",
+    ]
+        send(ev)
+        line := io.read_line() else return "no view after {ev}"
+        title = view_title(line) else return "not a view: {line}"
+        views += 1
     send("\{\"kind\":\"click\",\"id\":\"pad\",\"x\":12.5,\"y\":3,\"text\":\"left\"}")
     send("not json")
     send("\{\"kind\":\"close\"}")
-    mut views := 1
-    mut title := j.text("title", "")
     while true
         line := io.read_line() else break
-        v := parse_json(line) else return "a line is not JSON: {line}"
-        if v.text("t", "") != "view" or v.get("tree") == none
-            return "not a view: {line}"
+        title = view_title(line) else return "not a view: {line}"
         views += 1
-        title = v.text("title", "")
     "{views} views, last title {title}"
+
+## The title of the view in `line`; none when it is not one.
+fn view_title(line str) str?
+    v := parse_json(line) else return none
+    if v.text("t", "") != "view" or v.get("tree") == none
+        return none
+    v.text("title", "")

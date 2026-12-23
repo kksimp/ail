@@ -500,12 +500,19 @@ fn Session.send_frame(
     if self.wbuf.len() >= 65536
         self.push_out()?
 
+## The largest write after which a connection keeps its write buffer.
+WBUF_KEEP := 16384
+
 ## Writes the buffered frames.
 fn Session.push_out(mut self) ! H2Error
     if self.wbuf.len() == 0
         return
     data := bytes.from_list(self.wbuf)
-    self.wbuf = List[u8]()
+    # The buffer keeps its room for the next frames, unless it grew large.
+    if data.len() <= WBUF_KEEP
+        self.wbuf.clear()
+    else
+        self.wbuf = List[u8]()
     self.conn.write_bytes(data) else err
         return from_net(err)
 
@@ -531,9 +538,12 @@ fn Session.forget(mut self, sid int)
     if self.streams.contains(sid) and self.streams[sid].tunnel
         self.drop_tunnel(sid)
     self.streams.remove(sid)
-    self.ready = self.ready.filter(|x| x != sid)
-    self.sending = self.sending.filter(|x| x != sid)
-    self.opened = self.opened.filter(|x| x != sid)
+    if self.ready.len() > 0
+        self.ready = self.ready.filter(|x| x != sid)
+    if self.sending.len() > 0
+        self.sending = self.sending.filter(|x| x != sid)
+    if self.opened.len() > 0
+        self.opened = self.opened.filter(|x| x != sid)
 
 ## A stream error (RFC 9113 5.4.2): RST_STREAM with `code`; the stream is dropped.
 fn Session.reset(mut self, sid int, code int) ! H2Error
@@ -979,15 +989,28 @@ fn unescape(s str) str
         i += 1
     bytes.from_list(out).text()
 
+## The headers of `fields` with repeats. They are gathered, then joined once:
+## joining as they come copies the value so far for every repeat.
+fn joined(fields List[Field]) Map[str, str]
+    mut parts := Map[str, List[str]]()
+    for f in fields
+        if f.name.starts_with(":")
+            continue
+        if not parts.contains(f.name)
+            parts[f.name] = List[str]()
+        parts[f.name].push(f.value)
+    mut headers := Map[str, str]()
+    for name, got in parts
+        headers[name] = got.join(if name == "cookie" then "; " else ", ")
+    headers
+
 ## std.net.http2.4: the `net.Request` of a complete stream.
 fn request_of(st StreamState, peer str) net.Request
     mut method := ""
     mut target := ""
     mut authority := ""
-    # Repeated fields are gathered, then joined once: joining as they come
-    # copies the value so far for every repeat.
-    mut parts := Map[str, List[str]]()
-    mut order := List[str]()
+    mut headers := Map[str, str]()
+    mut repeats := false
     for f in st.fields
         if f.name == ":method"
             method = f.value
@@ -996,15 +1019,12 @@ fn request_of(st StreamState, peer str) net.Request
         elif f.name == ":authority"
             authority = f.value
         elif not f.name.starts_with(":")
-            if not parts.contains(f.name)
-                order.push(f.name)
-                parts[f.name] = List[str]()
-            mut got := parts[f.name]
-            got.push(f.value)
-            parts[f.name] = got
-    mut headers := Map[str, str]()
-    for name in order
-        headers[name] = parts[name].join(if name == "cookie" then "; " else ", ")
+            if headers.contains(f.name)
+                repeats = true
+            else
+                headers[f.name] = f.value
+    if repeats
+        headers = joined(st.fields)
     if authority != "" and not headers.contains("host")
         headers["host"] = authority
     mut query := Map[str, str]()
@@ -1122,6 +1142,8 @@ fn Session.flush(mut self) ! H2Error
 ## when none could go.
 fn Session.send_round(mut self) bool ! H2Error
     mut moved := false
+    if self.sending.len() == 0
+        return false
     turn := self.sending
     for sid in turn
         if not self.streams.contains(sid)
@@ -1862,8 +1884,11 @@ fn par_read(conn net.Conn, got Channel[Got], stop Atomic[int], idle_ms int)
     got.send(Got(data: b"", idle: false, eof: true))
 
 ## A handler call in a task of its own, so that a trap ends the stream, not
-## the connection.
+## the connection. The connection's task hears of its end from the `defer`,
+## which runs after a trap too (own.defer.1), with `code` still 1.
 fn par_call(conn net.Conn, peer str, sid int, fields List[Field], link Link, handler fn(Stream))
+    mut code := 1
+    defer link.cmds.send(done_cmd(sid, link, code))
     mut solo := new_session(conn)
     sess := ref solo
     st := StreamState(
@@ -1889,13 +1914,13 @@ fn par_call(conn net.Conn, peer str, sid int, fields List[Field], link Link, han
         protocol: protocol_of(fields),
         link: link,
     ))
+    code = 0
 
-fn par_stream(conn net.Conn, peer str, sid int, fields List[Field], link Link, handler fn(Stream))
-    t := spawn par_call(conn, peer, sid, fields, link, handler)
-    mut c := cmd_of(C_DONE, sid, link)
-    t.wait() else err
-        c.code = 1
-    link.cmds.send(c)
+## The end of stream `sid`'s handler: `code` 1 when it trapped.
+fn done_cmd(sid int, l Link, code int) Cmd
+    mut c := cmd_of(C_DONE, sid, l)
+    c.code = code
+    c
 
 ## The whole frames buffered: handled.
 fn Session.par_frames(mut self) ! H2Error
@@ -2184,7 +2209,7 @@ fn par_serve(first Session, idle_ms int, handler fn(Stream)) ! H2Error
                 bare: st.ended and st.data.len() == 0,
             )
             s.busy += 1
-            g.add(spawn par_stream(conn, s.peer, sid, s.streams[sid].fields, link, handler))
+            g.add(spawn par_call(conn, s.peer, sid, s.streams[sid].fields, link, handler))
         # The frames of the calls that are ready go out in one write, not one each
         # (std.net.http2.19): a reply's head, body and end, and those of other streams.
         if batch < PAR_BATCH

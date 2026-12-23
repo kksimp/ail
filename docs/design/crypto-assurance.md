@@ -17,7 +17,7 @@ not show the absence of side channels or of bugs in untried inputs.
 - Public authenticated encryption, `crypto.seal`/`open` (std.crypto.9-10):
   `crypto_aead.ail` over the TLS ChaCha20-Poly1305 and AES-256-GCM below.
 - TLS primitives: AES-128/256-GCM (`tls_aes.ail`, hardware kernels in
-  `tls_aes_hw.ail`), ChaCha20-Poly1305 (`tls_chacha.ail`), X25519 (`tls_x25519.ail`),
+  `tls_aes_hw.ail`, assembled by `kernels_aes.ail` and, for many blocks at once, `kernels_gcm.ail`), ChaCha20-Poly1305 (`tls_chacha.ail`), X25519 (`tls_x25519.ail`),
   HKDF and the key schedule (`tls_kdf.ail`), big numbers (`tls_big.ail`), ECDSA and
   RSA signatures (`tls_sig.ail`).
 - X.509 and DER: `tls_der.ail`, `tls_x509.ail`, chain checks in `tls_verify.ail`.
@@ -112,7 +112,8 @@ ECDSA with other hashes or curves (no public call), DER-encoded ECDSA (the API t
 ## Constant time
 
 - `crypto.ct_eq` reads every byte and has no data-dependent branch (std.crypto.1).
-- AES uses hardware instructions where present (AES-NI/PCLMULQDQ, ARM AES/PMULL);
+- AES uses hardware instructions where present (AES-NI/PCLMULQDQ, on 256-bit registers with VAES/VPCLMULQDQ,
+  ARM AES/PMULL); no branch or address in those kernels depends on a key or on the data;
   otherwise a bit-sliced software AES with no secret-indexed table.
 - ChaCha20, Poly1305 and X25519 have no secret-dependent branch or index, by
   construction and by review.

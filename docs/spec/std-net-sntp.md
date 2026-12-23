@@ -2,7 +2,7 @@
 
 Chapter key: `sntp`
 
-> **Status:** Drafted. Implemented in AIL (`std/net/sntp.ail`; ADR 1698) over `std.net`, `std.time` and `std.crypto`.
+> **Status:** Drafted. Implemented in AIL (`std/net/sntp.ail`; ADR 1702) over `std.net`, `std.time` and `std.crypto`.
 > Tested on the loopback against a server written in the test (`tests/cases/std_net_sntp.ail`); not yet run against a
 > public time server.
 

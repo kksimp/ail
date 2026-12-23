@@ -765,7 +765,7 @@ fn main() ! gpu.GpuError
 ```
 
 **std.gpu.53** — *(experimental)* `use std.gpu.kquant`: `kquant.open(dev)?` compiles float products of GGUF Q4_K and Q6_K matrices
-by one vector (Metal only). `kq.q4_k(w, x, half_x, res, has_res, out, rows, cols)` and `kq.q6_k(...)` return a `Job` that
+by one vector (Metal, and Vulkan and CUDA as std.gpu.61 translates them). `kq.q4_k(w, x, half_x, res, has_res, out, rows, cols)` and `kq.q6_k(...)` return a `Job` that
 writes `out[r] = res[r] + sum_c W[r][c] * x[c]` (`res` only with `has_res`) for the `rows` rows of the matrix `w` as the file
 stores it (row after row of 144-byte Q4_K or 210-byte Q6_K blocks of 256 columns; `cols` a multiple of 256) and the `cols`
 activations in `x`, `f32`, or half precision with `half_x`. A lane dequantises its part of a block in registers (Q4_K: a 32-byte chunk, two
@@ -775,10 +775,16 @@ product of the format's dequantised weights to `f32` rounding (relative `1e-5` o
 tests/cases/std_gpu_kquant.ail and `tools/gpu/test_msl.sh` check. On the M2, alone and with half activations, a 151936 x 1536
 Q4_K matrix takes 1.51 ms (87 GB/s) and in Q6_K 2.37 ms (81 GB/s). `kq.q4_k_at(..., obase)` and `kq.q6_k_at` write row `r` to
 `out[obase + r]` and add `res[obase + r]`, so the parts of a stacked matrix can each be in its own format. In `std.gpu.token`,
-`token.upload_kmat(dev, cols, parts)` makes a `QMat` of `KPart`s (`fmt` 4 or 6, `rows`, the blocks, a bias) that `Decoder.step`
+`token.upload_kmat(dev, cols, parts)` makes a `QMat` of `KPart`s (`fmt` 4, 6 or one below, `rows`, the blocks, a bias) that `Decoder.step`
 multiplies with these products, one job a part, in the float modes only (`planes` 0 or -1; `open_decoder` fails otherwise);
-`Decoder.profile` names a matrix's later parts `qkv.1`, `qkv.2`, .... A `Prefiller` takes no K-quant matrices yet.
-tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. With half activations the products take
+`Decoder.profile` names a matrix's later parts `qkv.1`, `qkv.2`, ....
+The other GGUF formats have plainer products: `kq.with_formats(dev, fmts)?` adds their kernels and `kq.block_at(fmt, w, x,
+half_x, res, has_res, out, rows, cols, obase, ntok, ostride)` multiplies by `ntok` vectors of `cols` activations one after
+another, writing row `r` of vector `t` to `out[t * ostride + obase + r]`; `fmt` is 2 (Q2_K), 3 (Q3_K), 5 (Q5_K), 8 (Q8_0), 16
+(F16), 17 (BF16), 32 (F32), 40 (Q4_0), 41 (Q4_1), 48 (MXFP4), 50 (Q5_0) or 51 (Q5_1), and `kquant.row_bytes(fmt, cols)` is a row's bytes, 0
+where `cols` is not whole blocks (256 weights of a K-quant, 32 of the others). One thread makes a row for up to 8 vectors, with
+the same bound on the sums (tests/cases/std_gpu_blocks.ail). A `KPart` takes any of these formats, in `Decoder.step` and in a
+`Prefiller`. tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. With half activations the products take
 the stream form (`tools/gpu/msl/gemvk.h`, GEMVKS): a long row is split over two SIMD groups that add their sums in threadgroup
 memory, a matrix of up to 4,096 rows takes one row a SIMD group, and the head eight; the same bound on the sums. At the 7B shapes
 (3,584 columns) only rows over 4,096 columns are split; a Q4_K matrix of more rows than twice its columns (gate and up) takes eight
@@ -1013,6 +1019,17 @@ RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the
 and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
 The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR 1677)*
 
+`TokenLayer.moe` (one `TokenMoe`, or none) makes the feed-forward a mixture of experts: the router's product, then for each
+token the `used` best of `n` experts (`kquant.ExpertShape`: `gating` 0 the softmax of the router's logits, 1 their sigmoid, 2
+the best logits with the softmax over the picked ones; `sel_bias` added to pick, not to weigh; `norm` the weights over
+their sum, then times `scale`), their gated products (`act` 0 SiLU, 1 GELU in its tanh form, 4 ReLU, 5 `y * sigmoid(1.702 y)
+* (clamp(u, -7, 7) + 1)` with `y = min(g, 7)`) and the weighted sum. The expert matrices stay stacked as GGUF's `ffn_*_exps`,
+one part each in any format of std.gpu.53, a fused gate and up by `stride`, `goff` and `uoff`. The layer's `gu` and `down` are
+then the shared expert's, times the sigmoid of `sh_gate`'s product with the input where given, or `no_mat(dev)`; their width
+may differ from `TokenCfg.ffn`, the widest. `raw`: the router reads the layer's input. The kernels (`kquant.open_experts`,
+tools/gpu/msl/experts.h) are one thread a number with no SIMD-group operations, for a step and for a batch.
+tests/cases/std_gpu_token_moe.ail checks four such models as std_gpu_token_ln.ail does. *(ADR 1677)*
+
 **std.gpu.63** — *(experimental)* Residual scale and missing pre-norms. `TokenCfg.res_scale` (default 1) multiplies the
 attention's and the feed-forward's outputs, after their post norms, before each is added to the residual;
 `TokenLayer.pre1` and `pre2` (default true) say whether the RMSNorm `ln1` comes before the attention and `ln2` before the
@@ -1027,7 +1044,7 @@ before the attention and the feed-forward and the final norm are LayerNorm (the 
 `TokenCfg.parallel` makes each block parallel: the feed-forward reads the block's input through `ln2` (with `pre2` false,
 the attention's normed input) and the attention's and the feed-forward's outputs both join that input. A layer with
 `TokenLayer.gated` false has a plain feed-forward, `down(act(up))`: its `gu` holds the up rows only and `TokenCfg.act` is 0
-(SiLU), 1 (GELU in its tanh form) or 2 (ReLU squared) (`act_tok_f32`). A model with any of them is not `plain()` and runs
+(SiLU), 1 (GELU in its tanh form), 2 (ReLU squared), 3 (GELU in its erf form) or 4 (ReLU) (`act_tok_f32`). A model with any of them is not `plain()` and runs
 as std.gpu.62's do. tests/cases/std_gpu_token_ln.ail checks the steps' logits against a double-precision reference and
 the batch's tokens against the steps'. *(ADR 1677)*
 
@@ -1089,7 +1106,7 @@ fn main() ! gpu.GpuError
     print(out.read_f32(4))
 ```
 
-**std.gpu.69** — *(experimental)* `conv.open2(dev, conv.Kind2(f16: false, half: false))?` compiles the 2-D product of
+**std.gpu.69** — *(experimental)* `conv.open2(dev, conv.Kind2(f16: false, half: false, split: false))?` compiles the 2-D product of
 `std.gpu.conv`, and `c.job(w, x, b, res, out, s)?` is one job for `run_all`, sized by a `conv.Shape2`. The input is `h` x `w`
 positions of `cin` f32 numbers, channels last: position (y, x) starts at number `xat + (y * w + x) * xs` (`xs` 0 means `cin`).
 The weights are `heads` filters of `kh * kw * cin` numbers (tap row, tap column, channel) from number `wat` of their buffer, f32
@@ -1103,8 +1120,10 @@ default) adds `b[f]`, a negative result is multiplied by `slope` (default 1.0; 0
 GELU, and `res` gives `res + scale * v` with `res` read at the output's place.
 Weights widen exactly and sums are f32, within 4e-6 of the sum of the terms' magnitudes in the tests' shapes; `half` rounds
 the activations and f32 weights to half precision (within 2e-3; beyond 65504 a number becomes infinite) where that is faster: on
-Metal, and on CUDA for up to 32 rows and for 65 to 128; elsewhere it changes nothing. The tiles, `c.tiles`, are chosen by the number of
-rows (`heads`, times `sh * sw` when transposed), and `AIL_GPU_TILE` sets them as in std.gpu.68. The
+Metal, and on devices with cooperative matrices (`dev.coop_matrix()`), an NVIDIA card's tensor cores under CUDA and Vulkan; elsewhere it changes nothing.
+`split`, for `f16` weights, takes the tensor cores as in std.gpu.68: activations below 65504 count with 22 of their 24 bits, within 4e-6 of that sum;
+elsewhere, and with f32 weights, it changes nothing. `half` and `split` together are a `GpuError` from `open2`. The tiles, `c.tiles`, are chosen by the number of
+rows (`heads`, times `sh * sw` when transposed), one of 128 by 64 on tensor cores, and `AIL_GPU_TILE` sets them as in std.gpu.68. The
 numbers are the GPU's, with no bit promise against the CPU. A size below 1, a negative padding or offset, a kernel that fits
 nowhere, a filter of more than 2^20 numbers (`kh * kw * cin`), or a buffer too small for the shape is a `GpuError` starting `std.gpu.69` from `job`; nothing runs. `out` may be `x` only
 where the channels written are not channels read. It needs `dev.msl_simd()`, as std.gpu.68; elsewhere `open2` is a `GpuError`.
@@ -1133,7 +1152,7 @@ fn main() ! gpu.GpuError
 
 ## Products over f16 and bf16 weights (`std.gpu.dense`)
 
-**std.gpu.68** — *(experimental)* `use std.gpu.dense`: `dense.open(dev, dense.Kind(bf16: false, gelu: false, half: false))?`
+**std.gpu.68** — *(experimental)* `use std.gpu.dense`: `dense.open(dev, dense.Kind(bf16: false, gelu: false, half: false, split: false))?`
 compiles a product over weights stored as f16, or bf16 with `bf16`. `p.job(w, x, bias, out, s)` is one job for `run_all`,
 sized by a `dense.Shape`: row `r` (of `rows`) of token `t` (of `ntok`) is the sum over the `cols` columns of
 `w[wat + r * cols + c] * x[t * cols + c]`, plus `bias[r]` where `biased` (the default), at `out[t * ostride + obase + r]`
@@ -1142,13 +1161,17 @@ otherwise it is written over it. `x`, `bias` and `out` are f32; `wat` counts 16-
 any, so `w` can be a whole model file mapped by `dev.map_range(file, 0, file.len())`. `cols` may be any number. The weights
 widen to f32 exactly and every sum is f32: the error against the exact sum is at most 4e-6 of the sum of the terms'
 magnitudes in the tests' shapes, for f16 and for bf16. With `half` the activations and the bf16 weights are rounded to half precision as they are read
-(within 2e-3 of that sum; beyond 65504 a number becomes infinite; f16 weights stay exact) where that is faster: on Metal, and for
-33 to 256 tokens on CUDA, whose tensor cores it uses; elsewhere `half` changes nothing. With `gelu` the result is
+(within 2e-3 of that sum; beyond 65504 a number becomes infinite; f16 weights stay exact) where that is faster: on Metal, and
+on devices with cooperative matrices (`dev.coop_matrix()`, std.gpu.61), an NVIDIA card's tensor cores under CUDA and Vulkan; elsewhere `half` changes nothing.
+`split` also takes the tensor cores, with nearly all of f32's digits: an activation is multiplied as two halves, its first 11 bits and the
+rest rounded to half precision, so 22 of its 24 bits (at best to 2^-25), sums are f32 and f16 weights exact, within 4e-6 of that sum; bf16 weights are rounded
+to half, and an activation beyond 65504 is not finite. Elsewhere, Metal included, `split` changes nothing. `half` and `split` together are not a kind. With `gelu` the result is
 `gelu(sum + bias)`. A product makes tiles, `p.tiles`, of a size chosen by `ntok`: on Metal 8 tokens by 128 rows up to 8 tokens and
-32 by 64 above, on CUDA and Vulkan 32 by 32 up to 64 tokens (32 with CUDA's `half`), 64 by 64 (32 by 64 with CUDA's `half`) up to 256
-and 128 by 128 above. There the environment variable `AIL_GPU_TILE=64x128` makes every tile 64 tokens by 128 rows, both multiples of
-16, and `AIL_GPU_TILE=simd` takes the SIMD-group tiles, to compare them.
-One token takes a kernel without tiles (`dense_gemv`), in f32 also with `half`. It needs
+32 by 64 above, on CUDA and Vulkan 32 by 32 up to 64 tokens, 64 by 64 up to 256
+and 128 by 128 above, and on tensor cores 64 by 64 up to 256 tokens and 64 by 128 above. There the environment variable `AIL_GPU_TILE=64x128` makes every tile 64 tokens by 128 rows, both multiples of
+16, and `AIL_GPU_TILE=simd` takes the SIMD-group tiles, to compare them; `AIL_GPU_TILE=64x128x16` is `half`'s and `split`'s tile on tensor cores,
+tokens a multiple of 32, rows of 64, with 16 or 32 columns a step.
+One token takes a kernel without tiles (`dense_gemv`), in f32 also with `half` and `split`. It needs
 `dev.msl_simd()` (Metal, CUDA, and Vulkan where std.gpu.61's SIMD-group kernels run); elsewhere `open` is a `GpuError`.
 `dense.ops(dev)?` compiles two jobs that need only `dev.msl()`. `o.gelu(x, out, n, offs)` is the erf GELU,
 `x * (1 + erf(x / sqrt(2))) / 2`, of `n` numbers, in place if `out` is `x`; it is computed as
@@ -1287,7 +1310,9 @@ SIMD-group sums, maxima, minima, shuffles and broadcasts over 32 lanes, and 8 x 
 `std.gpu.61` that names the construct and kernel; `pipeline` reports it. Device pointers are buffer device addresses
 (`bufferDeviceAddress`), so the device needs Vulkan 1.2 with that feature, and `shaderFloat16`, `shaderInt8` and 8- and
 16-bit storage where a kernel uses them. A kernel with SIMD-group operations needs subgroups of 32 or 64 lanes, required
-through `subgroupSizeControl` where the device offers it; elsewhere its pipeline fails with `std.gpu.61`. A kernel with
+through `subgroupSizeControl` where the device offers it; elsewhere its pipeline fails with `std.gpu.61`. lavapipe, Mesa's
+Vulkan on the CPU, runs at most 16 lanes whatever it reports, so it is one of those, unless `AIL_GPU_VK_SPLIT=1` (lavapipe
+only, for checks): SIMD-group operations then go through `threadgroup` memory and barriers, slowly. A kernel with
 barriers or SIMD-group operations runs whole threadgroups: a job's `n` must be a multiple of its `tg` (64 when `tg` is 0).
 `precise::divide` and `precise::sqrt` are correctly rounded in f32, as Metal promises. In a source with `#pragma METAL fp
 contract(off)` (the f32 profile) no multiply and add are fused, and on Vulkan f32 `/` and `sqrt` are also correctly

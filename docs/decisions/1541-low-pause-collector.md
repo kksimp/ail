@@ -518,3 +518,17 @@ before, 0.2 MB after).
 Rejected: taking a share of those bytes off the goal instead of all: the share that lives on is not known at the finish,
 and the next collection counts it anyway. Rejected: a lower hard limit: a mark that is paced right ends well before it,
 and a lower one only makes the final stop longer when it does not.
+
+## Amendment 2026-12-23: a payment that finds no work lets its holder run
+
+Decided by: AI (delegated, ADR 0076).
+
+With more threads than cores a low-pause mark ran to its hard limit on almost every collection: the queued work sat on
+the stack of a thread waiting for a core, and every allocating thread paid for nothing and went on allocating. In
+`gc_lowpause_blocked` with 8 threads on 4 cores each collection left 98 MB where 25 were live, and 94% of the payments
+scanned nothing. A thread whose payment finds no work, while another is in a slice, now yields its core
+(`gc_inc_pay`). Each collection then leaves 36 MB and the longest pause falls from 10 to 2.5 ms; with as many threads as
+cores nothing changes. `tools/stress/gc_lowpause.sh` now also runs at twice the cores.
+
+Rejected: handing the unpaid budget back to the debt as well: 5 to 10 MB less, but the debt then grows while there is
+no work at all and every later slice is the largest.
