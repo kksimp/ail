@@ -460,7 +460,10 @@ fn att32_run(
     storef32(tb + 32 * 19, alibi)
     att32_splat(tb + 32 * 19, 4 * 8)
     if hd % 16 == 0 and hd <= 1024
-        vec_att32(blk)
+        if zmm_on()
+            vec_att32z(blk)
+        else
+            vec_att32(blk)
     else
         att32_def(blk)
     if ml == 1
@@ -472,7 +475,7 @@ fn att32_run(
             storef(at + 16 * r + 8, ld32(ls + 4 * r))
     store64(p, len + rows * hd + 2 * rows * ml)
 
-## A call's block and scratch (one piece of memory, the vectors 32-byte aligned), the counts' words and the constants
+## A call's block and scratch (one piece of memory, the vectors 64-byte aligned), the counts' words and the constants
 ## filled. The piece is the thread's `rows_scratch` (rows.ail): a new heap block every call took the heap's lock and
 ## woke its waiters, which made one-token calls (a query row or a few at a time) cost several times their attention
 ## (OLMoE 1B-7B, 216-token prompt on 4 x86 cores, token by token: 760 ms against 150 for the exact path). The keys' and
@@ -481,7 +484,7 @@ fn att32_block(rows int, hd int) int
     a := 4 * rows * hd
     b := 64 * hd
     size := ATT32_BLK
-        + 32
+        + 256
         + 2 * a
         + 3 * b
         + 8 * rows
@@ -493,11 +496,11 @@ fn att32_block(rows int, hd int) int
     reused := blk != 0
     if not reused
         blk = alloc(size, KIND_ATOMIC)
-    mut at := (blk + ATT32_BLK + 31) / 32 * 32
+    mut at := (blk + ATT32_BLK + 63) / 64 * 64
     store64(blk + 88, at)
-    at += (a + 31) / 32 * 32
+    at += (a + 63) / 64 * 64
     store64(blk + 96, at)
-    at += (a + 31) / 32 * 32
+    at += (a + 63) / 64 * 64
     store64(blk + 104, at)
     at += b
     store64(blk + 112, at)
@@ -541,6 +544,10 @@ fn att32_splat(p int, n int)
 ## The assembled kernel's definition (x86-64 and ARM64 replace this body).
 fn vec_att32(blk int)
     att32_def(blk)
+
+## The same on x86-64 CPUs with AVX-512 (`zmm_on`, rows_q4kz.ail; compiler/x64/kernels_att32z.ail).
+fn vec_att32z(blk int)
+    vec_att32(blk)
 
 ## `x` rounded to `f32`.
 fn r32(x float) float
