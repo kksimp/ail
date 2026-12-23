@@ -81,6 +81,10 @@ pub struct Viewport
     flying str = ""
     flight int = 0
     on_screen str = ""
+    ## The frame of a copied view under way on Linux or Windows (std.gfx3d.64):
+    ## what `render.landed` takes, 0 for none. Its pixels go to the surface's
+    ## back buffer, which the host is then told to show.
+    copying int = 0
     ## How many frames went to the window from the GPU, and how many were copied.
     pub shared_frames int
     pub copied_frames int
@@ -187,6 +191,10 @@ fn Viewport.release(mut self, mut renderer render.Renderer)
     self.flight = 0
     self.flying = ""
     self.on_screen = ""
+    # So does a copied one, before its pixels' place goes.
+    render.landed(self.copying) else err
+        self.failed = err.why
+    self.copying = 0
     mut ids := List[str]()
     for t in self.targets
         ids.push("{t.id}")
@@ -293,6 +301,13 @@ pub fn Viewport.tick(mut self, ev app.Event) float?
         self.flight = 0
         self.name_surface(self.flying)
         self.flying = ""
+    if self.copying != 0
+        # The same for a copied frame: its pixels are in the back buffer by
+        # now, or are waited for here.
+        render.landed(self.copying) else err
+            self.failed = err.why
+        self.copying = 0
+        self.present_back()
     if ev.dx > 0.1 then 0.1 else ev.dx
 
 ## Whether frames go from the GPU to the window with no copy. `AIL_3D_PRESENT=copy`
@@ -373,6 +388,9 @@ fn Viewport.show_window(mut self, mut renderer render.Renderer, scene gfx3d.Scen
         self.copy_from_now(lost)
         self.show(mut renderer, scene)
         return
+    if not self.ahead
+        renderer.wait_frame() else err
+            self.failed = err.why
     self.out.push("\{\"v\":1,\"t\":\"gpupresented\",\"id\":{Json.Str(self.id).to_text()}}")
     self.shown = "presented"
     self.shared_frames += 1
@@ -482,15 +500,41 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
             return
         self.surface = made
         self.out.push(self.sized_line(host.surface_line(made, self.id), enlarged: self.upscale))
-    mut s := self.surface else return
+    s := self.surface else return
+    # Once a frame is on screen, the next can be under way while the program
+    # goes on (std.gfx3d.64): the host's next answer copies and shows it. One
+    # still here had no answer since its `show`, and is not shown.
+    early := self.ahead and self.on_screen != ""
+    self.copying = 0
+    mut flight := 0
     unsafe
         dst := s.base.offset(s.back * s.stride * s.h)
-        renderer.render_to(scene, s.w, s.h, dst) else err
-            self.failed = err.why
-            return
+        if early
+            flight = renderer.render_to_ahead(scene, s.w, s.h, dst) else err
+                self.failed = err.why
+                return
+        else
+            renderer.render_to(scene, s.w, s.h, dst) else err
+                self.failed = err.why
+                return
+    if flight == 0
+        self.present_back()
+        return
+    self.copying = flight
+    # With no answer on its way, the buffer on screen is named again for one.
+    if not self.waiting
+        self.out.push(host.present_line(1 - s.back, self.id))
+        self.shown = "{1 - s.back}"
+        self.waiting = true
+
+## Tells the host to show the back buffer of the copied frames, and waits for
+## its answer.
+fn Viewport.present_back(mut self)
+    mut s := self.surface else return
     self.out.push(host.present_line(s.back, self.id))
     self.copied_frames += 1
     self.shown = "{s.back}"
+    self.on_screen = self.shown
     self.waiting = true
     s.back = 1 - s.back
     self.surface = s
