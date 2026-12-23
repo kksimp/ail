@@ -910,6 +910,19 @@ fn serve_hijack(h int, at str) int
     store64(o + NET_TIMEOUT, NET_DEFAULT_MS)
     net_wrap(h)
 
+## `ex.client_gone()` (std.net.128): whether nobody waits for this exchange's
+## answer. It never waits and reads nothing off the socket.
+fn serve_client_gone(h int) bool
+    o := net_obj(h)
+    if o == 0 or load64(o + NET_KIND) != SERVE_EXCHANGE
+        return true
+    fd := load64(o + NET_FD)
+    if net_poll(fd, 1, 0) == 0
+        return false
+    n := net_sys_peek(fd)
+    # -11 and -35 are EAGAIN: nothing to read after all.
+    n == 0 or n < 0 and n != -11 and n != -35
+
 fn serve_respond(h int, r int, at str)
     serve_answer(h, load64(r), load64(r + 8), load64(r + 24), load64(r + 16), at)
 

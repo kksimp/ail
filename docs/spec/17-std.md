@@ -2981,6 +2981,25 @@ fn main() !
     t.wait()?
 ```
 
+**std.net.128** — `ex.client_gone() bool` says whether nobody waits for an exchange's answer any more: the client closed its connection (or its sending half, which HTTP clients do only when they leave) or it was reset, or the exchange was already answered. It returns at once and takes nothing off the connection, so a server with long answers can ask between steps of its work and drop a request whose client left. While the client has sent bytes past the request (more data, or the closing alert of a TLS connection) the end behind them is not seen and the answer is false.
+
+```ail norun rules=std.net.128
+use std.net
+
+fn answer(ex net.Exchange) ! net.NetError
+    mut sum := 0
+    for part in 0..1000
+        if ex.client_gone()
+            return
+        sum += part
+    ex.respond(net.Response(status: 200, headers: {}, body: "{sum}"))?
+
+fn main() !
+    srv := net.serve("127.0.0.1:8080")?
+    while true
+        answer(srv.accept()?)?
+```
+
 **std.net.53** — `ex.hijack() net.Conn ! NetError` gives the caller the connection of a request taken with `srv.accept()` and not yet answered. Details: [below](#more-on-stdnet53). *(ADR 1280)*
 
 ```ail rules=std.net.33,std.net.34,std.net.35,std.net.36,std.net.37,std.net.38,std.net.39,std.net.40,std.net.41
