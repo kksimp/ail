@@ -2278,8 +2278,8 @@ fn Metal.hold_meter(mut self) ! MetalError
 
 ## After the frame's last encoder and smoothing: samples the frame, resolved
 ## into the Metal's own picture, at the places `gfx3d.metered` reads
-## (std.gfx3d.77), and copies the frame to `target` when there is one.
-fn Metal.encode_meter(self, command int, target int)
+## (std.gfx3d.77). `frame` is the picture that holds it.
+fn Metal.encode_meter(self, command int, frame int)
     unsafe
         values := [self.w.to_float(), self.h.to_float(), gfx3d.METER.to_float(), 0.0]
         held := mem.alloc(16, 0.to_u8())
@@ -2291,15 +2291,11 @@ fn Metal.encode_meter(self, command int, target int)
         msg1(first, "setStoreAction:", 1)
         enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
         msg1(enc, "setRenderPipelineState:", self.meter_pso)
-        msg2(enc, "setFragmentTexture:atIndex:", self.resolved, 0)
+        msg2(enc, "setFragmentTexture:atIndex:", frame, 0)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), 16, 0)
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg0(enc, "endEncoding")
         mem.free(held)
-    if target != 0
-        copy := msg0(command, "blitCommandEncoder")
-        msg2(copy, "copyFromTexture:toTexture:", self.resolved, target)
-        msg0(copy, "endEncoding")
 
 ## Once the frame is done: reads its sample and moves the eye (std.gfx3d.77).
 ## The picture's bytes are blue, green, red; a frame drawn to be read back
@@ -2345,11 +2341,11 @@ fn Metal.hold_look(mut self) ! MetalError
         if self.graded == 0
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
 
-## After the frame's last encoder and smoothing: grades the frame, resolved
-## into the Metal's own picture (std.gfx3d.73), and copies it to `target`
-## when there is one. `block` is `Scene.look_block`; with `swap` the frame
-## holds blue first.
-fn Metal.encode_look(self, command int, block List[float], target int, swap bool)
+## After the frame's last encoder and smoothing: grades the frame, held by
+## the picture `frame` (std.gfx3d.73), into a picture of its own, which is the
+## answer. `block` is `Scene.look_block`; with `swap` the frame holds blue
+## first.
+fn Metal.encode_look(self, command int, block List[float], frame int, swap bool) int
     mut values := block
     values.extend([if swap then 1.0 else 0.0, 0.0, 0.0, 0.0])
     unsafe
@@ -2362,17 +2358,12 @@ fn Metal.encode_look(self, command int, block List[float], target int, swap bool
         msg1(first, "setStoreAction:", 1)
         enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
         msg1(enc, "setRenderPipelineState:", self.look_pso)
-        msg2(enc, "setFragmentTexture:atIndex:", self.resolved, 0)
+        msg2(enc, "setFragmentTexture:atIndex:", frame, 0)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg0(enc, "endEncoding")
         mem.free(held)
-    # Whole pictures of one size and format, copied by the GPU.
-    copy := msg0(command, "blitCommandEncoder")
-    msg2(copy, "copyFromTexture:toTexture:", self.graded, self.resolved)
-    if target != 0
-        msg2(copy, "copyFromTexture:toTexture:", self.resolved, target)
-    msg0(copy, "endEncoding")
+    self.graded
 
 ## Makes what smoothing over frames needs and the frame does not have yet.
 fn Metal.hold_settle(mut self) ! MetalError
@@ -2391,9 +2382,11 @@ fn Metal.hold_settle(mut self) ! MetalError
         self.kept_vp = none
 
 ## After the frame's last encoder: mixes the frame, resolved into the Metal's
-## own picture, with the one before (std.gfx3d.70), keeps it for the next and
-## copies it to `target` when there is one.
-fn Metal.encode_settle(mut self, command int, scene gfx3d.Scene, target int)
+## own picture, with the one before (std.gfx3d.70) and keeps it for the next.
+## The answer is the picture that now holds the frame. Nothing is copied: the
+## mix is drawn into the picture kept, and the depths change places with
+## those kept.
+fn Metal.encode_settle(mut self, command int, scene gfx3d.Scene) int
     next := if self.kept_turn == 0 then 1 else 0
     block := if self.kept_turn >= 0 then scene.smooth_block(self.kept_vp, self.w, self.h) else none
     if values := block
@@ -2415,20 +2408,19 @@ fn Metal.encode_settle(mut self, command int, scene gfx3d.Scene, target int)
             msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
             msg0(enc, "endEncoding")
             mem.free(held)
-    # Whole pictures of one size and format, copied by the GPU.
-    copy := msg0(command, "blitCommandEncoder")
-    if block != none
-        msg2(copy, "copyFromTexture:toTexture:", self.kept[next], self.resolved)
     else
         # Nothing to take from: the frame as it is becomes the one before.
-        msg2(copy, "copyFromTexture:toTexture:", self.resolved, self.kept[next])
-    if target != 0
-        msg2(copy, "copyFromTexture:toTexture:", self.resolved, target)
-    # This frame's depths for the next.
-    msg2(copy, "copyFromTexture:toTexture:", self.deep, self.kept_deep)
-    msg0(copy, "endEncoding")
+        # The two pictures are alike, so they change places.
+        drawn := self.resolved
+        self.resolved = self.kept[next]
+        self.kept[next] = drawn
+    # This frame's depths for the next: alike too.
+    deep := self.deep
+    self.deep = self.kept_deep
+    self.kept_deep = deep
     self.kept_turn = next
     self.kept_vp = scene.camera.view_proj
+    self.kept[next]
 
 ## Adds the halos around the lamps to the solid items drawn so far
 ## (std.gfx3d.59), as `encode_air` adds the shafts of light. `block` is
@@ -2980,12 +2972,19 @@ fn Metal.run(
     msg0(enc, "endEncoding")
     if block := glow
         self.encode_glow(command, block, resolve)
+    # The picture that holds the finished frame.
+    mut shown := resolve
     if settling
-        self.encode_settle(command, scene, if look == none then target else 0)
+        shown = self.encode_settle(command, scene)
     if adapt != none
-        self.encode_meter(command, if settling or look != none then 0 else target)
+        self.encode_meter(command, shown)
     if values := look
-        self.encode_look(command, values, target, swap)
+        shown = self.encode_look(command, values, shown, swap)
+    if target != 0 and shown != target
+        # A whole picture of one size and format, copied by the GPU.
+        copy := msg0(command, "blitCommandEncoder")
+        msg2(copy, "copyFromTexture:toTexture:", shown, target)
+        msg0(copy, "endEncoding")
     prepared := time.mono_ns()
     msg0(command, "commit")
     msg0(command, "waitUntilCompleted")
@@ -3002,7 +3001,7 @@ fn Metal.run(
             region.offset(4).write(h)
             region.offset(5).write(1)
             msg4(
-                self.resolved,
+                shown,
                 "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
                 address(dst),
                 w * 4,
