@@ -387,6 +387,10 @@ pub struct Vulkan
     ## The instance records of a frame, and the bytes their buffer holds.
     instances Block?
     instance_bytes int
+    ## The particles' pipelines and records, made for the first frame with any
+    ## (std.gfx3d.40), and the groups of the frame being drawn.
+    flakes Flakes?
+    groups List[gfx3d.Sparks]
     ## The joint matrices of a frame, and the bytes their buffer holds.
     bones Block?
     bone_bytes int
@@ -876,6 +880,135 @@ fn make_pipeline(
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
     take(cell)
 
+## What particles are drawn with: one pipeline that lays them over what is
+## behind, one that adds to it, and the buffer of their records.
+struct Flakes
+    over int
+    add int
+    records Block?
+    size int
+
+## The pipeline of particles: a record an instance, tested against the depth and
+## not writing it, blending by the alpha over (or added to) what is behind.
+fn make_particle_pipeline(device int, layout int, render_pass int, add bool) int ! VulkanError
+    vs := shader(device, spirv.particle_vertex_words())?
+    fs_module := shader(device, spirv.particle_fragment_words())?
+    mut name := 0
+    unsafe
+        name = address(mem.cstr("main"))
+    stages := rec(2 * 48)
+    for i, code in [vs, fs_module].enumerate()
+        o := i * 48
+        u32_at(stages, o, 18)
+        u32_at(stages, o + 20, if i == 0 then 1 else 0x10)
+        i64_at(stages, o + 24, code)
+        i64_at(stages, o + 32, name)
+    bindings := rec(12)
+    u32_at(bindings, 4, gfx3d.PARTICLE_BYTES)
+    u32_at(bindings, 8, 1)
+    attributes := rec(3 * 16)
+    for k in 0..3
+        u32_at(attributes, k * 16, k)
+        u32_at(attributes, k * 16 + 8, 109)
+        u32_at(attributes, k * 16 + 12, k * 16)
+    vertex_input := info(19, 48)
+    u32_at(vertex_input, 20, 1)
+    i64_at(vertex_input, 24, bindings)
+    u32_at(vertex_input, 32, 3)
+    i64_at(vertex_input, 40, attributes)
+    assembly := info(20, 32)
+    # TRIANGLE_LIST is 3.
+    u32_at(assembly, 20, 3)
+    viewport := info(22, 48)
+    u32_at(viewport, 20, 1)
+    u32_at(viewport, 32, 1)
+    raster := info(23, 64)
+    f32_at(raster, 56, 1.0)
+    samples := info(24, 48)
+    u32_at(samples, 20, 4)
+    depth := info(25, 104)
+    u32_at(depth, 20, 1)
+    # VK_COMPARE_OP_LESS is 1.
+    u32_at(depth, 28, 1)
+    blend_attachment := rec(32)
+    # Color: source times its alpha (6) plus destination times one (1) or one
+    # minus that alpha (7). The frame's alpha stays.
+    u32_at(blend_attachment, 0, 1)
+    u32_at(blend_attachment, 4, 6)
+    u32_at(blend_attachment, 8, if add then 1 else 7)
+    u32_at(blend_attachment, 20, 1)
+    u32_at(blend_attachment, 28, 15)
+    blend := info(26, 56)
+    u32_at(blend, 28, 1)
+    i64_at(blend, 32, blend_attachment)
+    states := rec(8)
+    u32_at(states, 4, 1)
+    changing := info(27, 32)
+    u32_at(changing, 20, 2)
+    i64_at(changing, 24, states)
+    a := info(28, 144)
+    u32_at(a, 20, 2)
+    i64_at(a, 24, stages)
+    i64_at(a, 32, vertex_input)
+    i64_at(a, 40, assembly)
+    i64_at(a, 56, viewport)
+    i64_at(a, 64, raster)
+    i64_at(a, 72, samples)
+    i64_at(a, 80, depth)
+    i64_at(a, 88, blend)
+    i64_at(a, 96, changing)
+    i64_at(a, 104, layout)
+    i64_at(a, 112, render_pass)
+    u32_at(a, 136, 0xFFFFFFFF)
+    cell := rec(8)
+    unsafe
+        check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        vkDestroyShaderModule(device, vs, 0)
+        vkDestroyShaderModule(device, fs_module, 0)
+    for r in [
+        name,
+        stages,
+        bindings,
+        attributes,
+        vertex_input,
+        assembly,
+        viewport,
+        raster,
+        samples,
+        depth,
+        blend_attachment,
+        blend,
+        states,
+        changing,
+        a,
+    ]
+        release(r)
+    take(cell)
+
+## Copies the frame's particle records to a buffer the GPU reads.
+fn Vulkan.hold_sparks(mut self, scene gfx3d.Scene) ! VulkanError
+    records, groups := scene.sparks()
+    self.groups = groups
+    if groups.len() == 0
+        return
+    mut flakes := self.flakes else Flakes(
+        over: make_particle_pipeline(self.device, self.layout, self.render_pass, false)?,
+        add: make_particle_pipeline(self.device, self.layout, self.render_pass, true)?,
+        records: none,
+        size: 0,
+    )
+    if records.len() > flakes.size
+        if old := flakes.records
+            unsafe
+                vkDestroyBuffer(self.device, old.buffer, 0)
+                vkFreeMemory(self.device, old.memory, 0)
+        flakes.size = records.len() * 2
+        # VERTEX_BUFFER is 0x80.
+        flakes.records = block(self.device, self.physical, flakes.size, 0x80)?
+    if held := flakes.records
+        copy_bytes(held.map, records)
+    self.flakes = flakes
+
 ## The mesh pipeline without depth or vertex input, blending premultiplied color.
 fn make_overlay_pipeline(device int, layout int, render_pass int) int ! VulkanError
     vs := shader(device, spirv.overlay_vertex_words())?
@@ -1184,6 +1317,8 @@ pub fn open() Vulkan ! VulkanError
         connected: "",
         instances: none,
         instance_bytes: 0,
+        flakes: none,
+        groups: [],
         bones: none,
         bone_bytes: 0,
         stamps: stamps,
@@ -1620,6 +1755,7 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene) gfx3d.Plan ! VulkanError
         self.instances = block(self.device, self.physical, self.instance_bytes, 0x80)?
     if held := self.instances
         copy_bytes(held.map, plan.records)
+    self.hold_sparks(scene)?
     plan
 
 fn copy_bytes(at int, data List[u8])
@@ -2165,6 +2301,31 @@ fn Vulkan.record(
             indices += mesh.count * run.count
         if not blending
             self.stamp(2)
+        if flakes := self.flakes
+            placed := rec(96)
+            for i in 0..16
+                f32_at(placed, i * 4, to_clip[i])
+            right, up := scene.camera.axes()
+            for i, x in [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0].enumerate()
+                f32_at(placed, 64 + i * 4, x)
+            vkCmdPushConstants(cb, self.layout, 0x11, 0, 96, placed)
+            if held := flakes.records
+                i64_at(buffers, 0, held.buffer)
+                vkCmdBindVertexBuffers(cb, 0, 1, buffers, offsets)
+            mut first := 0
+            for group in self.groups
+                vkCmdBindPipeline(cb, 0, if group.add then flakes.add else flakes.over)
+                mut wanted := 0
+                if t := group.texture
+                    if t >= 0 and t + 1 < self.textures.len()
+                        wanted = t + 1
+                i64_at(picture, 0, self.textures[wanted])
+                vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, picture, 0, 0)
+                vkCmdDraw(cb, 6, group.count, 0, first)
+                first += group.count
+                draws += 1
+                indices += 6 * group.count
+            release(placed)
         self.stamp(3)
         if over
             self.record_overlay(w)
