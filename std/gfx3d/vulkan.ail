@@ -1776,82 +1776,192 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
         vkDestroyImage(self.device, old[0], 0)
         vkFreeMemory(self.device, old[1], 0)
 
-## `mesh` as the bytes of its one buffer, added to `packed`, and what is known of
-## it before the buffer is made. `at` is where its bytes start in `packed`.
-fn pack(mesh gfx3d.Mesh, mut packed List[u8]) Loaded
-    at := packed.len()
-    # Indices past the vertices would read outside the buffer on the GPU.
+## Where the streams of a mesh lie in its one buffer, known before a number of
+## it is written: the positions at 0, then the normals, the uvs, the colors, the
+## joints with their weights, and the indices. One buffer and one allocation
+## for a mesh: a world of thousands of meshes must stay under the device's
+## limit on allocations, often 4096.
+struct Shape
+    starts List[int]
+    ## The buffer's size, a multiple of 16.
+    bytes int
+    mapped bool
+    tinted bool
+    joints int
+
+fn shape(mesh gfx3d.Mesh) Shape
     limit := mesh.vertex_count()
-    inside := (mesh.indices.min() else 0) >= 0 and (mesh.indices.max() else 0) < limit
-    ok := mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
-    mapped := mesh.uvs.len() == limit * 2
-    tinted := mesh.colors.len() == mesh.positions.len()
     joints := mesh.joint_count()
-    # One buffer and one allocation for the mesh: a world of thousands of
-    # meshes must stay under the device's limit on allocations, often 4096.
     mut starts := List[int]()
-    for v in mesh.positions
-        packed.push_f32_le(v)
-    starts.push(packed.len() - at)
-    for v in mesh.normals
-        packed.push_f32_le(v)
-    starts.push(packed.len() - at)
-    if mapped
-        for v in mesh.uvs
-            packed.push_f32_le(v)
-    else
-        for _ in 0..limit * 2
-            packed.push_f32_le(0.0)
-    starts.push(packed.len() - at)
-    if tinted
-        for v in mesh.colors
-            packed.push_f32_le(v)
-    else
-        for _ in 0..limit * 3
-            packed.push_f32_le(1.0)
-    starts.push(packed.len() - at)
+    mut at := mesh.positions.len() * 4
+    starts.push(at)
+    at += mesh.normals.len() * 4
+    starts.push(at)
+    at += limit * 8
+    starts.push(at)
+    at += if mesh.colors.len() == mesh.positions.len() then mesh.colors.len() * 4 else limit * 12
+    starts.push(at)
     if joints > 0
-        for i in 0..limit
-            for k in 0..4
-                packed.push_f32_le(mesh.joints[i * 4 + k].max(0).min(65535).to_float())
-            for k in 0..4
-                packed.push_f32_le(mesh.weights[i * 4 + k])
-    starts.push(packed.len() - at)
-    for v in mesh.indices
-        packed.push_u32_le(v)
+        at += limit * 32
+    starts.push(at)
     # A stream that is empty still has four bytes behind its start.
-    packed.push_u32_le(0)
-    # The next mesh starts on a multiple of 16 bytes.
-    while packed.len() % 16 != 0
-        packed.push(0)
-    low, high := mesh.bounds()
+    at += mesh.indices.len() * 4 + 4
+    Shape(
+        starts: starts,
+        bytes: (at + 15) / 16 * 16,
+        mapped: mesh.uvs.len() == limit * 2,
+        tinted: mesh.colors.len() == mesh.positions.len(),
+        joints: joints,
+    )
+
+## How far a mesh has been written, and what its numbers showed so far.
+struct Feed
+    ## The stream being written, 0 to 5 as in `Shape`, 6 for the end, 7 when done.
+    stream int = 0
+    ## The next number of that stream.
+    at int = 0
+    low List[float] = [0.0, 0.0, 0.0]
+    high List[float] = [0.0, 0.0, 0.0]
+    ## The lowest and the highest index.
+    least int = 0
+    most int = 0
+
+## Most numbers `feed` turns into bytes in one go: they stay in the CPU's cache.
+FEED_RUN := 16384
+
+## Adds the next bytes of `mesh`'s buffer to `out`, about `room` of them, and
+## moves `cur` on. True when the mesh is written whole. In pieces, so that a
+## large mesh need not be prepared within one frame, and by whole runs of
+## numbers: one call for each number took three times as long.
+fn feed(mesh gfx3d.Mesh, form Shape, mut cur Feed, mut out List[u8], room int) bool
+    limit := mesh.vertex_count()
+    goal := out.len() + room
+    while cur.stream < 7 and out.len() < goal
+        run := FEED_RUN.min((goal - out.len() + 3) / 4)
+        from := cur.at
+        mut total := 0
+        if cur.stream == 0
+            total = mesh.positions.len()
+            to := total.min(from + run)
+            out.push_f32s_le([mesh.positions[i].to_f32() for i in from..to])
+            # `Mesh.bounds`, of whole vertices.
+            for i in from..to.min(limit * 3)
+                v := mesh.positions[i]
+                k := i % 3
+                if i < 3 or v < cur.low[k]
+                    cur.low[k] = v
+                if i < 3 or v > cur.high[k]
+                    cur.high[k] = v
+            cur.at = to
+        elif cur.stream == 1
+            total = mesh.normals.len()
+            to := total.min(from + run)
+            out.push_f32s_le([mesh.normals[i].to_f32() for i in from..to])
+            cur.at = to
+        elif cur.stream == 2
+            total = limit * 2
+            to := total.min(from + run)
+            if form.mapped
+                out.push_f32s_le([mesh.uvs[i].to_f32() for i in from..to])
+            else
+                out.push_f32s_le([0.0.to_f32() for _ in from..to])
+            cur.at = to
+        elif cur.stream == 3
+            total = if form.tinted then mesh.colors.len() else limit * 3
+            to := total.min(from + run)
+            if form.tinted
+                out.push_f32s_le([mesh.colors[i].to_f32() for i in from..to])
+            else
+                out.push_f32s_le([1.0.to_f32() for _ in from..to])
+            cur.at = to
+        elif cur.stream == 4
+            # Four joints and four weights a vertex; `at` counts vertices.
+            total = if form.joints > 0 then limit else 0
+            to := total.min(from + (run / 8).max(1))
+            for i in from..to
+                for k in 0..4
+                    out.push_f32_le(mesh.joints[i * 4 + k].max(0).min(65535).to_float())
+                for k in 0..4
+                    out.push_f32_le(mesh.weights[i * 4 + k])
+            cur.at = to
+        elif cur.stream == 5
+            total = mesh.indices.len()
+            to := total.min(from + run)
+            mut least := cur.least
+            mut most := cur.most
+            if from == 0 and total > 0
+                least = mesh.indices[0]
+                most = least
+            for i in from..to
+                v := mesh.indices[i]
+                # A mesh with an index outside its vertices is not drawn
+                # (`loaded_of`), so what is written for it does not matter.
+                out.push_u32_le(v & 4294967295)
+                if v < least
+                    least = v
+                if v > most
+                    most = v
+            cur.least = least
+            cur.most = most
+            cur.at = to
+        else
+            out.push_u32_le(0)
+            # The next mesh starts on a multiple of 16 bytes.
+            while out.len() % 16 != 0
+                out.push(0)
+            total = 0
+        if cur.at >= total
+            cur.stream += 1
+            cur.at = 0
+    cur.stream >= 7
+
+## What the renderer keeps of `mesh` once `cur` has written it whole; its
+## buffers are filled in by `own`.
+fn loaded_of(mesh gfx3d.Mesh, form Shape, cur Feed) Loaded
+    # Indices past the vertices would read outside the buffer on the GPU.
+    inside := cur.least >= 0 and cur.most < mesh.vertex_count()
+    ok := mesh.normals.len() == mesh.positions.len() and (mesh.indices.len() == 0 or inside)
     Loaded(
-        low: low,
-        high: high,
+        low: gfx3d.v3(cur.low[0], cur.low[1], cur.low[2]),
+        high: gfx3d.v3(cur.high[0], cur.high[1], cur.high[2]),
         positions: 0,
         normals: 0,
         uvs: 0,
         indices: 0,
         count: if ok then mesh.indices.len() else 0,
         memories: [],
-        joints: joints,
+        joints: form.joints,
         skin: 0,
         colors: 0,
-        starts: starts,
-        bytes: packed.len() - at,
+        starts: form.starts,
+        bytes: form.bytes,
     )
+
+## Most bytes of a mesh that pass from its lists to the staging buffer at once.
+FEED_BYTES := 256 * 1024
+
+## Writes `mesh` whole to the address `at`, where `form.bytes` bytes are free.
+fn write_mesh(mesh gfx3d.Mesh, form Shape, at int) Loaded
+    mut cur := Feed()
+    mut out := List[u8]()
+    mut done := false
+    mut off := 0
+    while not done
+        done = feed(mesh, form, mut cur, mut out, FEED_BYTES)
+        copy_bytes(at + off, out)
+        off += out.len()
+        out.clear()
+    loaded_of(mesh, form, cur)
 
 ## Most bytes of meshes that go to the GPU in one copy command, and the most
 ## the staging buffer keeps between uploads.
 LOAD_BYTES := 8 * 1024 * 1024
 
 ## Makes a buffer in the GPU's own memory for each of `made`, whose bytes follow
-## each other in `packed`, and copies them there with one command for all. A
+## each other in `staging`, and copies them there with one command for all. A
 ## graphics card reads the vertices of every frame from its own memory; from the
 ## computer's they cross the bus each time, and filling them there is slow too.
-fn Vulkan.own(mut self, mut made List[Loaded], packed List[u8]) ! VulkanError
-    staging := self.staged(packed.len())?
-    copy_bytes(staging.map, packed)
+fn Vulkan.own(mut self, mut made List[Loaded], staging Block) ! VulkanError
     self.begin()?
     region := rec(24)
     mut from := 0
@@ -1899,14 +2009,20 @@ fn stream_starts(offsets int, starts List[int])
 ## Uploads the meshes not yet on the GPU. A mesh's handle is its place in the list.
 fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
     while self.loaded.len() < meshes.len()
-        mut packed := List[u8]()
+        first := self.loaded.len()
+        mut forms := List[Shape]()
+        mut total := 0
+        while first + forms.len() < meshes.len() and (forms.len() == 0 or total < LOAD_BYTES)
+            form := shape(meshes[first + forms.len()])
+            total += form.bytes
+            forms.push(form)
+        staging := self.staged(total)?
         mut made := List[Loaded]()
-        mut next := self.loaded.len()
-        while next < meshes.len() and (made.len() == 0 or packed.len() < LOAD_BYTES)
-            mut one := pack(meshes[next], mut packed)
-            made.push(one)
-            next += 1
-        self.own(mut made, packed)?
+        mut at := staging.map
+        for k in 0..forms.len()
+            made.push(write_mesh(meshes[first + k], forms[k], at))
+            at += forms[k].bytes
+        self.own(mut made, staging)?
         self.loaded.extend(made)
 
 ## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
@@ -1921,9 +2037,10 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
         vkDestroyBuffer(self.device, old.positions, 0)
         for memory in old.memories
             vkFreeMemory(self.device, memory, 0)
-    mut packed := List[u8]()
-    mut made := [pack(mesh, mut packed)]
-    self.own(mut made, packed)?
+    form := shape(mesh)
+    staging := self.staged(form.bytes)?
+    mut made := [write_mesh(mesh, form, staging.map)]
+    self.own(mut made, staging)?
     self.loaded[handle] = made[0]
     # Its box may differ: every item is placed again.
     self.places.from.clear()
