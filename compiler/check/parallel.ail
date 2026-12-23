@@ -70,7 +70,8 @@ struct Read
     len_only bool
     pos ast.Pos
 
-## What every loop's analysis shares.
+## What every loop's analysis shares. It holds the whole program, so it is passed as a `ref`: a `Scan` keeps it, and a
+## copy for each function and each loop was most of the time of `ail check` on a large program.
 struct ParContext
     prog ast.Program
     fx Facts
@@ -80,7 +81,7 @@ struct ParContext
 
 ## The analysis of one loop body.
 struct Scan
-    cx ParContext
+    cx ref ParContext
     var str
     ## The loop is over a range, so `var` differs in every iteration.
     range bool
@@ -95,7 +96,7 @@ struct Scan
     ## Where the built-in `push` calls name their receiver (`at_key`), for conc.par.16.
     pushes List[int]
 
-fn new_scan(cx ParContext, var str, range bool) Scan
+fn new_scan(cx ref ParContext, var str, range bool) Scan
     Scan(
         cx: cx,
         var: var,
@@ -786,7 +787,7 @@ fn unproven_steps(k WriteKind) List[str]?
         Whole | AddTo | Element => none
 
 ## The verdict on loop `s` of function `f` (conc.par.2-5).
-@allow("expr.match.3") fn judge(cx ParContext, f ast.FnDecl, s ast.Stmt) Verdict?
+@allow("expr.match.3") fn judge(cx ref ParContext, f ast.FnDecl, s ast.Stmt) Verdict?
     match s
         For(is_par, var, _, mutable, iter, body, pos) => judge_for(
             cx,
@@ -801,7 +802,7 @@ fn unproven_steps(k WriteKind) List[str]?
         _ => none
 
 fn judge_for(
-    cx ParContext,
+    cx ref ParContext,
     f ast.FnDecl,
     is_par bool,
     var str,
@@ -1013,13 +1014,14 @@ fn is_builder(scan Scan, tops Map[str, int], root str, ws List[Write], reads_of 
 
 ## Which functions synchronise through a handle or an atomic: directly, or
 ## by calling a function that does (a fixed point over the call graph).
-fn Checker.par_context(self) ParContext
+fn Checker.par_context(self) ref ParContext
     fx := facts()
     effects := infer_effects(prog, fx)
     mut cx := ParContext(prog: prog, fx: fx, effects: effects, sync: [])
     mut direct := List[int]()
-    mut bare := cx
-    bare.fx.free = Map[str, int]()
+    mut no_names := cx
+    no_names.fx.free = Map[str, int]()
+    bare := ref no_names
     for f in prog.fns
         mut flags := 0
         if body := f.body
@@ -1054,7 +1056,7 @@ fn Checker.par_context(self) ParContext
                 changed = true
         sync = next
     cx.sync = sync
-    cx
+    ref cx
 
 ## conc.par.5: a `par for` whose iterations provably interfere is an error.
 fn Checker.check_par(self) List[Diag]
@@ -1320,7 +1322,7 @@ fn par_comps_block(b List[ast.Stmt], mut out List[ParComp], fi int)
 ## The verdict on `[elem par for c.var in c.iter if c.cond]` (conc.par.12):
 ## each element is computed as an iteration of a loop that writes nothing
 ## outside it.
-fn judge_comp(cx ParContext, elem ast.Expr, c ast.CompFor) Verdict
+fn judge_comp(cx ref ParContext, elem ast.Expr, c ast.CompFor) Verdict
     mut scan := new_scan(cx, c.var, false)
     scan.scopes = [[]]
     scan.channel_loop(c.iter)
@@ -1464,7 +1466,7 @@ fn has_loop(b List[ast.Stmt]) bool
 
 ## Whether calling function `i` is expensive enough to fork: it has a loop, or
 ## it can reach itself, or it reaches a function that has a loop.
-fn heavy_fn(cx ParContext, i int) bool
+fn heavy_fn(cx ref ParContext, i int) bool
     mut seen := Set[int]()
     mut queue := [i]
     mut first := true
@@ -1507,7 +1509,7 @@ fn heavy_fn(cx ParContext, i int) bool
         _ => false
 
 ## The call of a `name := f(args)` statement that conc.par.15 may fork, or none.
-@allow("expr.match.3") fn fork_call(cx ParContext, s ast.Stmt) ForkCall?
+@allow("expr.match.3") fn fork_call(cx ref ParContext, s ast.Stmt) ForkCall?
     match s
         Let(name, _, _, value, o) =>
             if o != none
@@ -1541,7 +1543,7 @@ fn heavy_fn(cx ParContext, i int) bool
         Assign | While | For | Break | Continue | Return | Eval | Handle | Defer | With | Unsafe | LetTuple | LocalFn | Select => return none
 
 ## The rows of the runs in `b` and the blocks inside it.
-fn fork_block(cx ParContext, fname str, b List[ast.Stmt], mut out List[ForkRow])
+fn fork_block(cx ref ParContext, fname str, b List[ast.Stmt], mut out List[ForkRow])
     mut run := List[ForkCall]()
     mut defined := Set[str]()
     for s in b
@@ -1567,7 +1569,7 @@ fn fork_block(cx ParContext, fname str, b List[ast.Stmt], mut out List[ForkRow])
             fork_block(cx, fname, inner, mut out)
     flush_fork(cx, fname, run, mut out)
 
-fn flush_fork(cx ParContext, fname str, run List[ForkCall], mut out List[ForkRow])
+fn flush_fork(cx ref ParContext, fname str, run List[ForkCall], mut out List[ForkRow])
     if run.len() < 2
         return
     out.push(ForkRow(

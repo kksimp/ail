@@ -4,6 +4,7 @@
 ## magnitudes in f32 and 2e-3 in half precision, and a shape that does not fit is an error. Prints `gpu conv2d ok`.
 use std.gpu
 use std.gpu.conv
+use std.gpu.dense
 use std.gpu.msl
 use std.gpu.ptx
 
@@ -146,6 +147,13 @@ fn main() ! gpu.GpuError
         print("gpu conv2d ok")
         return
     no_kind(dev)
+    # translated together, across two modules; `open2` below then only loads them
+    mut ks := dense.kernels(dev, dense.Kind())
+    for kind in kinds()
+        ks.extend(conv.kernels2(dev, kind))
+    assert(ks.len() > kinds().len(), "std.gpu.69: every kind has a kernel")
+    dev.translate(ks)
+    dev.translate(ks)
     for kind in kinds()
         c := conv.open2(dev, kind)?
         check(dev, c, same, "3 x 3")?

@@ -35,9 +35,17 @@ fn Tarjan.visit(mut self, v int)
             done = w == v
         self.comps += 1
 
+## The call graph's components: a call recurses when its callee is in its caller's.
+struct Recursion
+    by_name Map[str, int]
+    comp List[int]
+
+fn no_recursion() Recursion
+    Recursion(by_name: Map[str, int](), comp: [])
+
 ## Clear the trap site of every call that can't recurse, so it gets no
 ## stack check; one copied in by inlining keeps it as a `frame` site.
-pub fn mark_recursion(mut m Module)
+fn mark_recursion(mut m Module) Recursion
     n := m.funcs.len()
     mut by_name := Map[str, int]()
     for k in 0..n
@@ -64,20 +72,28 @@ pub fn mark_recursion(mut m Module)
     for v in 0..n
         if t.index[v] < 0
             t.visit(v)
+    rec := Recursion(by_name: by_name, comp: t.comp)
     for k in 0..n
-        for b in 0..m.funcs[k].blocks.len()
-            for j in 0..m.funcs[k].blocks[b].insts.len()
-                i := m.funcs[k].blocks[b].insts[j]
-                if i.op == "call" and i.site >= 0
-                    callee := by_name.get(i.name) else -1
-                    if callee < 0 or t.comp[callee] != t.comp[k]
-                        if m.sites[i.site].from >= 0
-                            # A call copied in by inlining keeps its site for the
-                            # frames it stands for (trace.frame.2), as a `frame`
-                            # site, which has no stack check.
-                            m.sites[i.site].kind = "frame"
-                        else
-                            m.funcs[k].blocks[b].insts[j].site = -1
+        rec.mark(mut m.funcs[k], mut m.sites)
+    rec
+
+## The same for the calls of `f` alone, which the late passes add to (late.ail): what they copy in calls only the
+## runtime, so it closes no new cycle, and marking a call twice changes nothing.
+fn Recursion.mark(self, mut f Func, mut sites List[Site])
+    k := self.by_name.get(f.name) else return
+    for b in 0..f.blocks.len()
+        for j in 0..f.blocks[b].insts.len()
+            i := f.blocks[b].insts[j]
+            if i.op == "call" and i.site >= 0
+                callee := self.by_name.get(i.name) else -1
+                if callee < 0 or self.comp[callee] != self.comp[k]
+                    if sites[i.site].from >= 0
+                        # A call copied in by inlining keeps its site for the
+                        # frames it stands for (trace.frame.2), as a `frame`
+                        # site, which has no stack check.
+                        sites[i.site].kind = "frame"
+                    else
+                        f.blocks[b].insts[j].site = -1
 
 ## The names of the functions that can call themselves, directly or through
 ## others: those on a cycle of the call graph (the inliner leaves them alone,
