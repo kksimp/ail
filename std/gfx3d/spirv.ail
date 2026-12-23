@@ -3116,7 +3116,7 @@ fn crease_ring(
 ## The fragment shader that writes each pixel's share of light kept
 ## (std.gfx3d.45), as `std.gfx3d.soft` computes `open_share`, from the depths
 ## `occlusion_depth_fragment_words` wrote, at set 0, binding 0.
-pub fn occlusion_fragment_words() List[int]
+pub fn occlusion_fragment_words(coarse bool = false) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     c := crease_start(mut m, entry, false)
@@ -3132,6 +3132,7 @@ pub fn occlusion_fragment_words() List[int]
     sixteenth := crease_float(mut m, c, 0x3D800000)
     tiny := crease_float(mut m, c, 0x1E3CE508)
     step := crease_float(mut m, c, 0x3EC90FDB)
+    c2 := crease_int(mut m, c, 2)
     c3 := crease_int(mut m, c, 3)
     c4 := crease_int(mut m, c, 4)
     c7 := crease_int(mut m, c, 7)
@@ -3156,10 +3157,19 @@ pub fn occlusion_fragment_words() List[int]
     last_x := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [wide]), c.c1])
     last_y := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [tall]), c.c1])
     at := emit(mut m, 61, c.v4, [c.coord])
-    cx := emit(mut m, 81, c.float_t, [at, 0])
-    cy := emit(mut m, 81, c.float_t, [at, 1])
-    x := emit(mut m, 110, c.int_t, [cx])
-    y := emit(mut m, 110, c.int_t, [cy])
+    mut cx := emit(mut m, 81, c.float_t, [at, 0])
+    mut cy := emit(mut m, 81, c.float_t, [at, 1])
+    mut x := emit(mut m, 110, c.int_t, [cx])
+    mut y := emit(mut m, 110, c.int_t, [cy])
+    # The ring's turn goes by the texel written; at half size (std.gfx3d.71)
+    # that stands for the pixel twice as far along. OpIMul is 132.
+    turn_x := x
+    turn_y := y
+    if coarse
+        x = emit(mut m, 132, c.int_t, [x, c2])
+        y = emit(mut m, 132, c.int_t, [y, c2])
+        cx = emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [x]), half])
+        cy = emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [y]), half])
     d := crease_fetch(mut m, c, false, x, y)
     p := crease_place(mut m, c, back, sizes, cx, cy, d)
     beside := crease_place(mut m, c, back, sizes, emit(mut m, 129, c.float_t, [cx, c.one]), cy, d)
@@ -3263,8 +3273,8 @@ pub fn occlusion_fragment_words() List[int]
         sizes,
         cx,
         cy,
-        x,
-        y,
+        turn_x,
+        turn_y,
         last_x,
         last_y,
         p,
@@ -3292,8 +3302,8 @@ pub fn occlusion_fragment_words() List[int]
         sizes,
         cx,
         cy,
-        x,
-        y,
+        turn_x,
+        turn_y,
         last_x,
         last_y,
         p,
@@ -3365,6 +3375,126 @@ pub fn occlusion_blend_fragment_words() List[int]
             ])
             sum = emit(mut m, 129, c.float_t, [sum, crease_fetch(mut m, c, false, col, row)])
     mean := emit(mut m, 133, c.float_t, [sum, sixteenth])
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [mean, mean, mean, c.one])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## `occlusion_blend_fragment_words` for shares worked out at half size
+## (std.gfx3d.71), as `std.gfx3d.soft` has it in `occlude_half`: the mean of
+## the four nearest shares, each counted by `gfx3d.shaft_fit` of the pixel's
+## distance from the eye and its own. The shares are at set 0 and the depths
+## at set 1, each at binding 0.
+pub fn occlusion_blend_half_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    depths := m.id()
+    c := crease_start(mut m, entry, false, marks: [[71, depths, 34, 1], [71, depths, 33, 0]])
+    m.op(59, [c.sampled_ptr, depths, 0])
+    c2 := crease_int(mut m, c, 2)
+    minus := crease_int(mut m, c, 0xFFFFFFFF)
+    fiftieth := crease_float(mut m, c, 0x3CA3D70A)
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    how := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c0])])
+    curve := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c2])])
+    bend_b := emit(mut m, 81, c.float_t, [curve, 0])
+    bend_d := emit(mut m, 81, c.float_t, [curve, 1])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    own_at := [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])]),
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])]),
+    ]
+    # For x and for y, the two texels of shares: (x - 1, not below 0) / 2 and
+    # the next, not past the last. GLSL.std.450 SMax 42, SMin 39; OpSDiv 135.
+    mut places := List[List[int]]()
+    for axis in 0..2
+        last := emit(mut m, 135, c.int_t, [
+            emit(mut m, 130, c.int_t, [
+                emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [how, axis + 2])]),
+                c.c1,
+            ]),
+            c2,
+        ])
+        first := emit(mut m, 135, c.int_t, [
+            emit(mut m, 12, c.int_t, [
+                c.glsl,
+                42,
+                emit(mut m, 128, c.int_t, [own_at[axis], minus]),
+                c.c0,
+            ]),
+            c2,
+        ])
+        places.push([first, emit(mut m, 12, c.int_t, [
+            c.glsl,
+            39,
+            emit(mut m, 128, c.int_t, [first, c.c1]),
+            last,
+        ])])
+    mut deep := List[int]()
+    deep.push(emit(mut m, 81, c.float_t, [
+        emit(mut m, 95, c.v4, [
+            emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [depths])]),
+            emit(mut m, 80, c.iv2, [own_at[0], own_at[1]]),
+            0x2,
+            c.c0,
+        ]),
+        0,
+    ]))
+    own := emit(mut m, 136, c.float_t, [emit(mut m, 133, c.float_t, [bend_b, deep[0]]), emit(
+        mut m,
+        129,
+        c.float_t,
+        [c.one, emit(mut m, 133, c.float_t, [bend_d, deep[0]])],
+    )])
+    mut sum := c.zero
+    mut total := c.zero
+    for row in places[1]
+        for column in places[0]
+            there := emit(mut m, 81, c.float_t, [
+                emit(mut m, 95, c.v4, [
+                    emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [depths])]),
+                    emit(mut m, 80, c.iv2, [
+                        emit(mut m, 132, c.int_t, [column, c2]),
+                        emit(mut m, 132, c.int_t, [row, c2]),
+                    ]),
+                    0x2,
+                    c.c0,
+                ]),
+                0,
+            ])
+            far := emit(mut m, 136, c.float_t, [emit(mut m, 133, c.float_t, [bend_b, there]), emit(
+                mut m,
+                129,
+                c.float_t,
+                [c.one, emit(mut m, 133, c.float_t, [bend_d, there])],
+            )])
+            # gfx3d.shaft_fit, and nothing for a texel with no surface.
+            # GLSL.std.450 FAbs is 4; OpFOrdLessThan 184, OpSelect 169.
+            fit := emit(mut m, 169, c.float_t, [
+                emit(mut m, 184, c.bool_t, [there, c.one]),
+                emit(mut m, 136, c.float_t, [c.one, emit(mut m, 129, c.float_t, [
+                    emit(mut m, 133, c.float_t, [fiftieth, own]),
+                    emit(mut m, 12, c.float_t, [c.glsl, 4, emit(mut m, 131, c.float_t, [own, far])]),
+                ])]),
+                c.zero,
+            ])
+            sum = emit(mut m, 129, c.float_t, [sum, emit(mut m, 133, c.float_t, [fit, crease_fetch(
+                mut m,
+                c,
+                false,
+                column,
+                row,
+            )])])
+            total = emit(mut m, 129, c.float_t, [total, fit])
+    # No surface here, or none about: the frame as it is. OpFOrdGreaterThan
+    # 186, OpLogicalAnd 167. GLSL.std.450 FMax is 40.
+    fits := emit(mut m, 167, c.bool_t, [
+        emit(mut m, 184, c.bool_t, [deep[0], c.one]),
+        emit(mut m, 186, c.bool_t, [total, c.zero]),
+    ])
+    tiny := emit(mut m, 12, c.float_t, [c.glsl, 40, total, fiftieth])
+    mean := emit(mut m, 169, c.float_t, [fits, emit(mut m, 136, c.float_t, [sum, tiny]), c.one])
     m.op(62, [c.out_c, emit(mut m, 80, c.v4, [mean, mean, mean, c.one])])
     m.op(253, [])
     m.op(56, [])

@@ -2975,6 +2975,10 @@ pub struct Occlusion
     ## `CONTACT_SHARE` of `radius`, which darkens the line where a thing stands
     ## on the floor (std.gfx3d.61).
     pub contact float = 0.0
+    ## Worked out for every second pixel each way and spread over the others
+    ## by how well their distances fit (std.gfx3d.71): about a third of the
+    ## work, a slightly softer shade.
+    pub half bool = false
 
 ## How wide the tighter shade of `Occlusion.contact` is, as a share of `radius`.
 pub CONTACT_SHARE := 0.25
@@ -3117,7 +3121,8 @@ pub fn Mat4.inverse(self) Mat4?
 
 ## What a renderer needs to shade a `w` by `h` picture's creases, or `none`
 ## when the scene asks for none: 32 floats, the matrix from the picture back to
-## the world, then `radius`, `strength`, `w` and `h`, then zeros. The picture's
+## the world, then `radius`, `strength`, `w` and `h`, then what `contact` and
+## `half` need, then zeros. The picture's
 ## x and y run from -1 to 1 with y up, and its depth from 0 to 1.
 pub fn Scene.occlusion_block(self, w int, h int) List[float]?
     how := self.occlusion else return none
@@ -3126,10 +3131,20 @@ pub fn Scene.occlusion_block(self, w int, h int) List[float]?
     back := self.camera.view_proj.inverse() else return none
     mut out := back.m
     out.extend([how.radius, how.strength, w.to_float(), h.to_float()])
-    # The tighter shade (std.gfx3d.61): its strength and its radius.
+    # The tighter shade (std.gfx3d.61): its strength and its radius. Then 1
+    # for `half` (std.gfx3d.71), a zero, and the camera's `depth_curve`.
     out.extend([how.contact.max(0.0), how.radius * CONTACT_SHARE])
-    out.extend([0.0 for _ in 0..10])
+    curve := self.camera.depth_curve()
+    out.extend([if how.half then 1.0 else 0.0, 0.0, curve.0, curve.1])
+    out.extend([0.0 for _ in 0..6])
     out
+
+## Whether the scene's ambient occlusion is worked out at half size
+## (std.gfx3d.71).
+pub fn Scene.occlusion_half(self) bool
+    if how := self.occlusion
+        return how.half
+    false
 
 # ---- Bloom (std.gfx3d.46) ----
 

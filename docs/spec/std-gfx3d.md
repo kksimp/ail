@@ -736,6 +736,21 @@ edges of color while it moves, the more the larger `keep`. Alpha is not
 changed. A renderer drawing without smoothing leaves what it kept, and the
 count of frames, alone. *(ADR 1742)*
 
+**std.gfx3d.71** — With `Occlusion.half` the shade of std.gfx3d.45 and .61 is
+worked out for every second pixel each way and spread over the others. For a
+`w` by `h` picture the shares are `(w + 1) / 2` by `(h + 1) / 2`: share
+`(X, Y)` is that of the pixel `(2X, 2Y)`, with the ring turned by
+`occlusion_turn(X, Y)`. A pixel `(x, y)` with a surface at depth `d` then
+takes the mean of four shares, those at `X0 = max(x - 1, 0) / 2` and
+`min(X0 + 1, (w - 1) / 2)` and the same in y, each counted by
+`shaft_fit(own, far)`, `1 / (0.02 * own + |own - far|)`, of the pixel's own
+distance from the eye and that of the share's pixel (by `Camera.depth_curve`),
+and not at all where that pixel shows no surface; a pixel with no surface, or
+with no share that counts, is left as it is. The frame is multiplied by the
+mean as at full size. The shade is slightly softer than at full size, keeps
+to the surface it belongs to at an edge, and costs about a third of the
+work. *(ADR 1743)*
+
 Each pixel then gains the sun's color times `diffuse`, `shafts` and the mean
 of the 5 by 5 texels around it. Along each axis the pixel lies `u = (x + 0.5)
 / 4 - 1` texels in; the five start one before `floor(u)` and count `1 - f`, 1,
@@ -1626,4 +1641,26 @@ fn main() ! render.RenderError
     second := r.render(scene, 64, 64)?
     print(first.pixel(32, 32) == second.pixel(32, 32))
     print(gfx3d.smooth_mix(0.2, 0.6, 0.0, 1.0, 0.9))
+```
+
+```ail rules=std.gfx3d.71
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    block := r.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    mut scene := gfx3d.scene(
+        gfx3d.orbit(gfx3d.v3(0.0, 0.5, 0.0), 7.0, 0.5, 0.45, 50.0, 1.0),
+        [
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xc0c0c0),
+            gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 0.75, 0.0), color: 0xc0c0c0),
+        ],
+        0x101418,
+    )
+    scene.occlusion = gfx3d.Occlusion(radius: 0.8, half: true)
+    frame := r.render(scene, 64, 64)?
+    print(frame.pixel(0, 0) == 0x101418ff)
+    print(scene.occlusion_half())
 ```

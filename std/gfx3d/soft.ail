@@ -1610,6 +1610,8 @@ fn open_share(
     h int,
     x int,
     y int,
+    turn_x int,
+    turn_y int,
 ) float
     d := depth[y * w + x]
     if d >= 1.0
@@ -1642,16 +1644,17 @@ fn open_share(
     if not (size > 0.0)
         return 1.0
     n := turned.times(1.0 / size)
-    mut shade := ring_shade(depth, block, ring, w, h, x, y, p, n, per, radius, block[17])
+    turn := gfx3d.occlusion_turn(turn_x, turn_y)
+    mut shade := ring_shade(depth, block, ring, w, h, x, y, p, n, per, radius, block[17], turn)
     if block[20] > 0.0
         # The tighter shade where things touch (std.gfx3d.61).
-        shade += ring_shade(depth, block, ring, w, h, x, y, p, n, per, block[21], block[20])
+        shade += ring_shade(depth, block, ring, w, h, x, y, p, n, per, block[21], block[20], turn)
     1.0 - shade.max(0.0).min(1.0)
 
 ## How much of what lies within `radius` of the place `p`, at pixel `x`, `y`
 ## with normal `n`, rises in front of it: the shade of one ring of
-## std.gfx3d.45 at that `strength`. `per` is a pixel's width in the world
-## there.
+## std.gfx3d.45 at that `strength`, turned by `turn`. `per` is a pixel's width
+## in the world there.
 fn ring_shade(
     depth List[float],
     block List[float],
@@ -1665,6 +1668,7 @@ fn ring_shade(
     per float,
     radius float,
     strength float,
+    turn float,
 ) float
     reach := (radius / per).min(gfx3d.OCCLUSION_REACH)
     fade := ((reach - 2.0) / 4.0).max(0.0).min(1.0)
@@ -1673,7 +1677,6 @@ fn ring_shade(
     bias := per + 0.02 * radius
     least := 0.0001 * radius * radius
     mut sum := 0.0
-    turn := gfx3d.occlusion_turn(x, y)
     c := turn.cos() * reach
     t := turn.sin() * reach
     for k in 0..gfx3d.OCCLUSION_TAPS
@@ -1693,10 +1696,13 @@ fn ring_shade(
 ## then the mean of the 4 by 4 shares around it times its color.
 fn occlude(mut px List[u8], depth List[float], block List[float], w int, h int)
     ring := gfx3d.occlusion_ring()
+    if block[22] > 0.0
+        occlude_half(mut px, depth, block, ring, w, h)
+        return
     mut shares := [255.to_u8() for _ in 0..w * h]
     for y in 0..h
         for x in 0..w
-            shares[y * w + x] = byte_of(open_share(depth, block, ring, w, h, x, y))
+            shares[y * w + x] = byte_of(open_share(depth, block, ring, w, h, x, y, x, y))
     for y in 0..h
         for x in 0..w
             mut sum := 0
@@ -1706,6 +1712,49 @@ fn occlude(mut px List[u8], depth List[float], block List[float], w int, h int)
             if sum == 16 * 255
                 continue
             share := sum.to_float() / (16.0 * 255.0)
+            at := (y * w + x) * 4
+            for c in 0..3
+                px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 * share)
+
+## `occlude` at half size (std.gfx3d.71): the share of every second pixel each
+## way, its ring turned by its place among those, then for each pixel the mean
+## of the four nearest of them, each counted by `gfx3d.shaft_fit` of the
+## pixel's distance from the eye and its own.
+fn occlude_half(
+    mut px List[u8],
+    depth List[float],
+    block List[float],
+    ring List[float],
+    w int,
+    h int,
+)
+    hw := (w + 1) / 2
+    hh := (h + 1) / 2
+    mut shares := [255.to_u8() for _ in 0..hw * hh]
+    for y in 0..hh
+        for x in 0..hw
+            shares[y * hw + x] = byte_of(open_share(depth, block, ring, w, h, x * 2, y * 2, x, y))
+    for y in 0..h
+        for x in 0..w
+            d := depth[y * w + x]
+            if d >= 1.0
+                continue
+            own := block[24] * d / (1.0 + block[25] * d)
+            x0 := (x - 1).max(0) / 2
+            y0 := (y - 1).max(0) / 2
+            mut sum := 0.0
+            mut total := 0.0
+            for hy in [y0, (y0 + 1).min(hh - 1)]
+                for hx in [x0, (x0 + 1).min(hw - 1)]
+                    there := depth[hy * 2 * w + hx * 2]
+                    if there >= 1.0
+                        continue
+                    fit := gfx3d.shaft_fit(own, block[24] * there / (1.0 + block[25] * there))
+                    sum += fit * shares[hy * hw + hx].to_int().to_float()
+                    total += fit
+            if not (total > 0.0)
+                continue
+            share := sum / total / 255.0
             at := (y * w + x) * 4
             for c in 0..3
                 px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 * share)

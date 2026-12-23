@@ -370,6 +370,14 @@ struct Creases
     depth_pipeline int
     pipeline int
     mix_pipeline int
+    ## For shares at half size (std.gfx3d.71), made when first asked for: the
+    ## pipeline that writes them, the layout of two pictures and the pipeline
+    ## that mixes them into the frame.
+    half_pipeline int
+    half_layout int
+    half_mix_pipeline int
+    ## Whether the picture of shares is of half the frame's size.
+    half bool
     ## For one frame size: the pictures of depths and of shares, each an image,
     ## its memory and its view, the framebuffers of `depths`, `shares` and
     ## `mix`, and the pool of the three sets that read the frame's depth, the
@@ -3342,7 +3350,7 @@ fn Vulkan.drop_creases(mut self)
     self.deep_view = 0
 
 ## What ambient occlusion needs for `target`, made anew when its size changes.
-fn Vulkan.creased(mut self, target Target) Creases ! VulkanError
+fn Vulkan.creased(mut self, target Target, half bool) Creases ! VulkanError
     mut made := Creases(
         depths: 0,
         shares: 0,
@@ -3350,6 +3358,10 @@ fn Vulkan.creased(mut self, target Target) Creases ! VulkanError
         depth_pipeline: 0,
         pipeline: 0,
         mix_pipeline: 0,
+        half_pipeline: 0,
+        half_layout: 0,
+        half_mix_pipeline: 0,
+        half: false,
         w: 0,
         h: 0,
         pictures: [],
@@ -3358,7 +3370,7 @@ fn Vulkan.creased(mut self, target Target) Creases ! VulkanError
         sets: [],
     )
     if held := self.creases
-        if held.w == target.w and held.h == target.h
+        if held.w == target.w and held.h == target.h and held.half == half
             return held
         made = held
     else
@@ -3390,18 +3402,58 @@ fn Vulkan.creased(mut self, target Target) Creases ! VulkanError
             4,
             1,
         )?
+    if half and made.half_pipeline == 0
+        made.half_pipeline = make_flat_pipeline(
+            self.device,
+            self.layout,
+            made.shares,
+            spirv.occlusion_fragment_words(coarse: true),
+            1,
+            0,
+        )?
+        # Two sets of one picture each: the shares and the depths.
+        push_range := rec(12)
+        u32_at(push_range, 0, 0x11)
+        u32_at(push_range, 8, 128)
+        two := rec(16)
+        for i in 0..2
+            i64_at(two, i * 8, self.texture_layout)
+        a := info(30, 48)
+        u32_at(a, 20, 2)
+        i64_at(a, 24, two)
+        u32_at(a, 32, 1)
+        i64_at(a, 40, push_range)
+        cell := rec(8)
+        unsafe
+            check(vkCreatePipelineLayout(self.device, a, 0, cell), "vkCreatePipelineLayout")?
+        made.half_layout = take(cell)
+        release(push_range)
+        release(two)
+        release(a)
+        made.half_mix_pipeline = make_flat_pipeline(
+            self.device,
+            made.half_layout,
+            made.mix,
+            spirv.occlusion_blend_half_fragment_words(),
+            4,
+            1,
+        )?
     self.creases = made
     self.drop_creases()
+    made.half = half
     w := target.w
     h := target.h
+    # The shares' own size: every second pixel each way at half size.
+    sw := if half then (w + 1) / 2 else w
+    sh := if half then (h + 1) / 2 else h
     # Usage: sampled 4, color attachment 0x10.
     # Transfer source 1 too: smoothing over frames keeps a copy (std.gfx3d.70).
     deep, deep_memory, deep_view := self.image(w, h, 100, 1, 0x15, 1)?
-    image, memory, view := self.image(w, h, 9, 1, 0x14, 1)?
+    image, memory, view := self.image(sw, sh, 9, 1, 0x14, 1)?
     made.pictures = [deep, deep_memory, deep_view, image, memory, view]
     made.frames = [
         self.flat_frame(made.depths, deep_view, w, h)?,
-        self.flat_frame(made.shares, view, w, h)?,
+        self.flat_frame(made.shares, view, sw, sh)?,
         self.flat_frame(made.mix, target.views[0], w, h)?,
     ]
     # Three sets of one combined image and sampler each.
@@ -3484,6 +3536,13 @@ fn Vulkan.record_creases(
     u32_at(flat, 40, made.w)
     u32_at(flat, 44, made.h)
     sets := rec(8)
+    small_view := rec(24)
+    f32_at(small_view, 8, ((made.w + 1) / 2).to_float())
+    f32_at(small_view, 12, ((made.h + 1) / 2).to_float())
+    f32_at(small_view, 20, 1.0)
+    small_cut := rec(16)
+    u32_at(small_cut, 8, (made.w + 1) / 2)
+    u32_at(small_cut, 12, (made.h + 1) / 2)
     unsafe
         vkCmdEndRenderPass(cb)
         for i, pass, pipeline in [
@@ -3496,15 +3555,34 @@ fn Vulkan.record_creases(
                 continue
             frame := made.frames[i]
             set := made.sets[i]
+            # At half size (std.gfx3d.71) the shares are a smaller picture,
+            # and mixing them in reads the depths too.
+            small := made.half and i == 1
+            mixing := made.half and i == 2
             i64_at(flat, 16, pass)
             i64_at(flat, 24, frame)
+            u32_at(flat, 40, if small then (made.w + 1) / 2 else made.w)
+            u32_at(flat, 44, if small then (made.h + 1) / 2 else made.h)
             i64_at(sets, 0, set)
+            if small
+                vkCmdSetViewport(cb, 0, 1, small_view)
+                vkCmdSetScissor(cb, 0, 1, small_cut)
             vkCmdBeginRenderPass(cb, flat, 0)
-            vkCmdBindPipeline(cb, 0, pipeline)
-            vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, sets, 0, 0)
-            vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
+            if mixing
+                vkCmdBindPipeline(cb, 0, made.half_mix_pipeline)
+                vkCmdBindDescriptorSets(cb, 0, made.half_layout, 0, 1, sets, 0, 0)
+                i64_at(sets, 0, made.sets[1])
+                vkCmdBindDescriptorSets(cb, 0, made.half_layout, 1, 1, sets, 0, 0)
+                vkCmdPushConstants(cb, made.half_layout, 0x11, 0, 128, push)
+            else
+                vkCmdBindPipeline(cb, 0, if small then made.half_pipeline else pipeline)
+                vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, sets, 0, 0)
+                vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
             vkCmdDraw(cb, 3, 1, 0, 0)
             vkCmdEndRenderPass(cb)
+            if small
+                vkCmdSetViewport(cb, 0, 1, viewport)
+                vkCmdSetScissor(cb, 0, 1, scissor)
     if lit := beams
         if values := air
             if shaded := shade
@@ -3516,7 +3594,7 @@ fn Vulkan.record_creases(
     unsafe
         i64_at(pass_info, 16, next)
         vkCmdBeginRenderPass(cb, pass_info, 0)
-    for r in [push, flat, sets]
+    for r in [push, flat, sets, small_view, small_cut]
         release(r)
 
 ## Between render passes: the air's light into the small picture, then added
@@ -4158,7 +4236,7 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
     first := self.part(-1, -1, if shaded then 2 else 5, shaded, false)?
     middle := if shaded then self.part(2, 4, if lit then 5 else 2, false, not lit)? else 0
     last := if lit then self.part(2, -2, 2, false, true)? else 0
-    creases := if shaded then self.creased(target)? else none
+    creases := if shaded then self.creased(target, scene.occlusion_half())? else none
     glow := if lit then self.glowing(target)? else none
     beams := if aired then self.beaming(target, false)? else none
     hazes := if hazy then self.beaming(target, true)? else none

@@ -530,7 +530,7 @@ SHADERS := """
     // Ambient occlusion (std.gfx3d.45), as std.gfx3d.soft has it. `Crease` is
     // gfx3d.Scene.occlusion_block: the matrix back to the world, then radius,
     // strength, width and height.
-    struct Crease \{ float4x4 back; float4 how; float4 more; };
+    struct Crease \{ float4x4 back; float4 how; float4 more; float4 curve; float4 rest; };
     static float3 crease_place(constant Crease& c, float2 mid, float d) \{
         float4 q = c.back * float4(mid.x * 2.0 / c.how.z - 1.0, 1.0 - mid.y * 2.0 / c.how.w, d, 1.0);
         return q.xyz / q.w;
@@ -545,7 +545,7 @@ SHADERS := """
         float d = abs(outer - inner) < 1.0e-6 ? (outer + inner) * 0.25 : s0;
         return float4(d, d, d, 1.0);
     }
-    fragment float4 crease_f(float4 pos [[position]], constant Crease& c [[buffer(0)]],
+    fragment float4 crease_f(float4 at [[position]], constant Crease& c [[buffer(0)]],
                              texture2d<float> deep [[texture(0)]]) \{
         // gfx3d.occlusion_ring.
         const float ring[32] = \{
@@ -553,8 +553,13 @@ SHADERS := """
             -0.5222, -0.0924, 0.4947, -0.3147, -0.1655, 0.6155, -0.3156, -0.6076,
             0.6846, 0.2500, -0.7123, 0.2940, 0.3434, -0.7337, 0.2537, 0.8089,
             -0.7647, -0.4432, 0.8971, -0.1972, -0.5475, 0.7788, -0.1265, -0.9761 };
-        int x = int(pos.x);
-        int y = int(pos.y);
+        // The ring's turn goes by the texel written; at half size
+        // (std.gfx3d.71, more.z) that stands for the pixel twice as far along.
+        int turn_x = int(at.x);
+        int turn_y = int(at.y);
+        int x = c.more.z > 0.0 ? turn_x * 2 : turn_x;
+        int y = c.more.z > 0.0 ? turn_y * 2 : turn_y;
+        float2 pos = float2(float(x) + 0.5, float(y) + 0.5);
         int last_x = int(c.how.z) - 1;
         int last_y = int(c.how.w) - 1;
         float radius = c.how.x;
@@ -579,7 +584,7 @@ SHADERS := """
         float size = length(turned);
         if (!(size > 0.0)) return float4(1.0);
         float3 n = turned / size;
-        float turn = float((((x & 3) + (y & 3) * 4) * 7) & 15) * 0.39269908;
+        float turn = float((((turn_x & 3) + (turn_y & 3) * 4) * 7) & 15) * 0.39269908;
         float shade = 0.0;
         // The wide ring, then the tighter one where things touch
         // (std.gfx3d.61): more.x is its strength, more.y its radius.
@@ -613,11 +618,41 @@ SHADERS := """
     // The mean of the 4 by 4 shares around the pixel; blending multiplies the
     // frame by it.
     fragment float4 crease_mix_f(float4 pos [[position]], constant Crease& c [[buffer(0)]],
-                                 texture2d<float> shares [[texture(0)]]) \{
+                                 texture2d<float> shares [[texture(0)]],
+                                 texture2d<float> deep [[texture(1)]]) \{
         int x = int(pos.x);
         int y = int(pos.y);
         int last_x = int(c.how.z) - 1;
         int last_y = int(c.how.w) - 1;
+        if (c.more.z > 0.0) \{
+            // Shares at half size (std.gfx3d.71), as std.gfx3d.soft has it in
+            // occlude_half: the four nearest, each by gfx3d.shaft_fit of the
+            // pixel's distance from the eye and its own; c.curve is the
+            // camera's depth curve.
+            float d = deep.read(uint2(x, y)).x;
+            if (d >= 1.0) return float4(1.0);
+            float own = c.curve.x * d / (1.0 + c.curve.y * d);
+            int x0 = max(x - 1, 0) / 2;
+            int y0 = max(y - 1, 0) / 2;
+            int x1 = min(x0 + 1, last_x / 2);
+            int y1 = min(y0 + 1, last_y / 2);
+            float sum = 0.0;
+            float total = 0.0;
+            for (int j = 0; j < 2; j++) \{
+                for (int i = 0; i < 2; i++) \{
+                    int hx = i == 0 ? x0 : x1;
+                    int hy = j == 0 ? y0 : y1;
+                    float there = deep.read(uint2(hx * 2, hy * 2)).x;
+                    if (there >= 1.0) continue;
+                    float fit = 1.0 / (0.02 * own + abs(own - c.curve.x * there / (1.0 + c.curve.y * there)));
+                    sum += fit * shares.read(uint2(hx, hy)).x;
+                    total += fit;
+                }
+            }
+            if (!(total > 0.0)) return float4(1.0);
+            float share = sum / total;
+            return float4(share, share, share, 1.0);
+        }
         float sum = 0.0;
         for (int j = -2; j < 2; j++)
             for (int i = -2; i < 2; i++)
@@ -998,6 +1033,8 @@ pub struct Metal
     crease_psos List[int] = []
     deep int = 0
     shares int = 0
+    ## The shares at half size (std.gfx3d.71), made when first asked for.
+    half_shares int = 0
     ## What the shafts of light need (std.gfx3d.62): the small picture and
     ## the two pipelines.
     air int = 0
@@ -1452,6 +1489,7 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
         self.zbuffer,
         self.deep,
         self.shares,
+        self.half_shares,
         self.air,
         self.haze,
     ]
@@ -1466,6 +1504,7 @@ fn Metal.resize(mut self, w int, h int) ! MetalError
     self.kept_vp = none
     self.deep = 0
     self.shares = 0
+    self.half_shares = 0
     self.air = 0
     self.haze = 0
     self.glows = []
@@ -2132,7 +2171,7 @@ fn flat_pipeline(
         pso
 
 ## Makes what ambient occlusion needs and the frame does not have yet.
-fn Metal.hold_creases(mut self) ! MetalError
+fn Metal.hold_creases(mut self, half bool = false) ! MetalError
     if self.crease_psos.len() == 0
         # MTLPixelFormatR32Float is 55, MTLPixelFormatR8Unorm 10.
         self.crease_psos = [
@@ -2144,6 +2183,18 @@ fn Metal.hold_creases(mut self) ! MetalError
         self.deep = texture(self.device, 55, self.w, self.h, 1, read: true)
         self.shares = texture(self.device, 10, self.w, self.h, 1, read: true)
         if self.deep == 0 or self.shares == 0
+            return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+    if half and self.half_shares == 0
+        # Every second pixel each way (std.gfx3d.71).
+        self.half_shares = texture(
+            self.device,
+            10,
+            (self.w + 1) / 2,
+            (self.h + 1) / 2,
+            1,
+            read: true,
+        )
+        if self.half_shares == 0
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
 
 ## Makes what the shafts of light need and the frame does not have yet.
@@ -2308,10 +2359,12 @@ fn Metal.encode_creases(self, command int, block List[float])
     unsafe
         held := mem.alloc(block.len().max(1) * 4, 0.to_u8())
         put_floats(held, block)
+        # At half size (std.gfx3d.71) the shares are a smaller picture.
+        shares := if block.len() > 22 and block[22] > 0.0 then self.half_shares else self.shares
         for i, target, from in [
             (0, self.deep, self.zbuffer),
-            (1, self.shares, self.deep),
-            (2, self.color, self.shares),
+            (1, shares, self.deep),
+            (2, self.color, shares),
         ]
             if i > 0 and block.len() == 0
                 continue
@@ -2325,6 +2378,8 @@ fn Metal.encode_creases(self, command int, block List[float])
             enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
             msg1(enc, "setRenderPipelineState:", self.crease_psos[i])
             msg2(enc, "setFragmentTexture:atIndex:", from, 0)
+            if i == 2
+                msg2(enc, "setFragmentTexture:atIndex:", self.deep, 1)
             msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
             msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
             msg0(enc, "endEncoding")
@@ -2541,7 +2596,7 @@ fn Metal.run(
     if hazy
         self.hold_haze()?
     if owed
-        self.hold_creases()?
+        self.hold_creases(half: scene.occlusion_half())?
         msg1(first, "setStoreAction:", 1)
         msg1(zs, "setStoreAction:", 1)
     elif glow != none

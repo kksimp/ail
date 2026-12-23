@@ -223,6 +223,29 @@ fn creased(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                     more += 1
         print("contact shade (shadows {shadows}): {apart} of 65536 pixels differ, {before} without it {apart < before + 800}")
         print("  it darkens {more} pixels more {more > 300}")
+        # At half size (std.gfx3d.71): the same on both, and near the full one.
+        scene.occlusion = gfx3d.Occlusion(radius: 0.5, strength: 1.0, contact: 1.5, half: true)
+        g := gpu.render(scene, 256, 256)?
+        k := cpu.render(scene, 256, 256)?
+        mut halves := 0
+        mut far_off := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(g.pixel(x, y), k.pixel(x, y))
+                    halves += 1
+                if not near(g.pixel(x, y), c.pixel(x, y))
+                    far_off += 1
+        print("ambient occlusion at half size (shadows {shadows}): {halves} of 65536 pixels differ, {before} without it {halves < before + 800}")
+        print("  and {far_off} pixels are not near the full size's {far_off < 6000}")
+        # Back to full size, as the size of the shares changes.
+        scene.occlusion = gfx3d.Occlusion(radius: 0.5, strength: 1.0)
+        back := gpu.render(scene, 256, 256)?
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if back.pixel(x, y) != a.pixel(x, y)
+                    changed += 1
+        print("  full size again: {changed} pixels changed {changed == 0}")
 
 ## Light through leaves (std.gfx3d.55): two cards with holes and a plain thin
 ## box, the sun and a lamp behind them. The GPU and the CPU agree, and the
