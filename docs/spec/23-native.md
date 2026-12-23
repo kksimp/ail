@@ -2191,15 +2191,12 @@ fn main()
 struct Box
     n int
 
-trait Measured
-    fn size(self) int
+fn Box.add(self, k int) int
+    self.n + k
 
-fn Box.size(self) int
-    self.n
-
-impl Measured for Box
-    fn size(self) int
-        self.n + 1
+impl Add for Box
+    fn add(self, other Box) Box
+        Box(n: self.n + other.n)
 
 fn main()
     print(Box(n: 1).n)
