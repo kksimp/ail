@@ -1,0 +1,308 @@
+## A value taken out of a place, changed, and stored back (own.val.1, own.val.2):
+##
+##     mut other := self.inner
+##     other.bump(3)
+##     self.inner = other
+##
+## `mut other := place` copies the object the place holds, so that a change through `other` does not show in
+## the place. Here the place is given `other` back, so the copy only matters while both can be seen. The
+## binding takes the place's own object instead (`facts.backs`, read by `stolen`), and the store-back then
+## stores what is already there, when a program can't tell:
+##
+## - the place is a field path with no element step, from a root that holds its own object, or a `mut`
+##   parameter of a function whose parameters hold no shared object (`facts.locals`, `facts.mut_roots`), and
+##   no step goes through a `ref` (`path_ty`): a call can't reach it unless it is given it;
+## - every statement between the two is a plain one that can't leave (no `return`, `break`, `continue`,
+##   `?`, `else` that leaves, `defer` or closure: a statement that left would leave the place unchanged), and
+##   reads the root only through fields apart from the place (`parted`) and no earlier local that reads
+##   another's object in place (`borrowed`); a trap stops the program;
+## - the store-back is a statement of the same block, and nothing after it reads the binding.
+##
+## The same holds for the content of an optional field taken through `if found := place` (`note_back_opt`).
+
+use ast
+
+## Before statement `at` of `body`: note a `mut` binding that may take its place's object (see the top of
+## the file).
+fn Lower.note_back(mut self, body List[ast.Stmt], at int)
+    facts.back_now = false
+    if self.is_rt
+        return
+    if target := back_target(body[at])
+        tp := expr_pos(target)
+        facts.back_now = facts.backs.contains("{fname}|={tp.line}:{tp.col}")
+        return
+    match body[at]
+        Let(binder, _, mutable, value, other) =>
+            if not mutable or other != none
+                return
+            steps := place_steps(value)
+            t := self.back_place(value, steps) else return
+            if t.opt_inner() != none or self.is_uniq(t) or not (t.is_coll() or needs_copy(t))
+                return
+            if self.back_window(body, at, binder, steps, t.elem() != none)
+                p := expr_pos(value)
+                facts.backs.add("{fname}|{p.line}:{p.col}")
+        Eval(e) => match e
+            If(branches, _, _, _) =>
+                if branches.len() == 0
+                    return
+                match branches[0].cond
+                    Bind(n, _, x) => self.note_back_opt(n, x, branches[0].body)
+                    Test => return
+            _ => return
+        _ => return
+
+## The type of the place `value` with the steps `steps` when a binding may take its object: a field path
+## with no element step from a root that nothing else reaches.
+fn Lower.back_place(self, value ast.Expr, steps List[str]) Ty?
+    if steps.len() < 2 or steps.contains("[]")
+        return none
+    key := lookup(steps[0]) else return none
+    rkey := "{fname}|{key}"
+    if not (facts.locals.contains(rkey) or facts.mut_roots.contains(rkey))
+        return none
+    self.path_ty(value)
+
+## The optional form: `if found := place`, whose block starts with `mut other := found` and stores `other`
+## back. Copies of an optional share its content (lower_optcopy.ail), so the field must be one whose content
+## is its own (`taken_fields` reads this shape too), and `found` is read nowhere else.
+fn Lower.note_back_opt(mut self, found str, place ast.Expr, body List[ast.Stmt])
+    if body.len() < 2
+        return
+    match body[0]
+        Let(binder, _, mutable, value, other) =>
+            if not mutable or other != none
+                return
+            match value
+                Name(m, _) =>
+                    if m != found
+                        return
+                _ => return
+            steps := place_steps(place)
+            t := self.back_place(place, steps) else return
+            inner := t.opt_inner() else return
+            field := steps[steps.len() - 1]
+            if not self.opt_object(t) or not lay.taken.contains(field.slice(1, field.len()))
+                return
+            mut names := Set[str]()
+            for k in 1..body.len()
+                ast.stmt_names(body[k], mut names)
+            if names.contains(found)
+                return
+            if self.back_window(body, 0, binder, steps, inner.elem() != none)
+                p := expr_pos(value)
+                facts.backs.add("{fname}|{p.line}:{p.col}")
+        _ => return
+
+## Whether the statements after `at`, which binds `binder` to the place with the steps `steps`, change it
+## and store it back with nothing able to tell (see the top of the file). Notes the store-back.
+fn Lower.back_window(
+    mut self,
+    body List[ast.Stmt],
+    at int,
+    binder str,
+    steps List[str],
+    is_list bool,
+) bool
+    mut known := Set[str]()
+    known.add(binder)
+    mut back := -1
+    for k in at + 1..body.len()
+        if back_store(body[k], binder, steps)
+            back = k
+            break
+        if not self.back_calm_stmt(body[k], steps, mut known)
+            return false
+    if back < 0
+        return false
+    # A list's words are kept in their owner (mem.layout.7): the store-back leaves them alone, which
+    # is only right while the binding is still that list.
+    if known.contains("=") and is_list
+        return false
+    mut later := Set[str]()
+    for k in back + 1..body.len()
+        ast.stmt_names(body[k], mut later)
+    if later.contains(binder)
+        return false
+    target := back_target(body[back]) else return false
+    tp := expr_pos(target)
+    facts.backs.add("{fname}|={tp.line}:{tp.col}")
+    true
+
+## The target of a plain assignment of a name.
+fn back_target(s ast.Stmt) ast.Expr?
+    match s
+        Assign(target, op, value, _) =>
+            if op != none
+                return none
+            match value
+                Name => target
+                _ => none
+        _ => none
+
+## Whether `s` is `place = binder` for the place with the steps `steps`.
+fn back_store(s ast.Stmt, binder str, steps List[str]) bool
+    match s
+        Assign(target, op, value, _) =>
+            if op != none or place_steps(target) != steps
+                return false
+            match value
+                Name(n, _) => n == binder
+                _ => false
+        _ => false
+
+fn Lower.back_calm_block(mut self, body List[ast.Stmt], steps List[str], mut known Set[str]) bool
+    for s in body
+        if not self.back_calm_stmt(s, steps, mut known)
+            return false
+    true
+
+## Whether `s` can't leave its block and reads the root of `steps` only through fields apart from that
+## place. `known` holds the locals the statements so far declare.
+fn Lower.back_calm_stmt(mut self, s ast.Stmt, steps List[str], mut known Set[str]) bool
+    match s
+        Eval(e) => match e
+            If(branches, els, else_err, _) =>
+                if else_err != none
+                    return false
+                for b in branches
+                    match b.cond
+                        Test(x) =>
+                            if not self.back_calm(x, steps, known)
+                                return false
+                        Bind => return false
+                    if not self.back_calm_block(b.body, steps, mut known)
+                        return false
+                rest := els else return true
+                self.back_calm_block(rest, steps, mut known)
+            OrElse(value, otherwise, _) => self.back_calm_else(value, otherwise, steps, mut known)
+            _ => self.back_calm(e, steps, known)
+        Let(name, _, _, value, other) =>
+            if other != none or not self.back_calm(value, steps, known)
+                return false
+            known.add(name)
+            true
+        Assign(target, _, value, _) =>
+            at := place_steps(target)
+            if at.len() == 0
+                return false
+            if at.len() == 1
+                # The binding itself may be given a new value ("=" in `known`).
+                known.add("=")
+            self.back_calm(target, steps, known) and self.back_calm(value, steps, known)
+        While(cond, body, _) => self.back_calm(cond, steps, known) and self.back_calm_block(
+            body,
+            steps,
+            mut known,
+        )
+        Handle(value, otherwise) => self.back_calm_else(value, otherwise, steps, mut known)
+        For(is_par, var, _, _, iter, body, _) =>
+            if is_par or not self.back_calm(iter, steps, known)
+                return false
+            known.add(var)
+            self.back_calm_block(body, steps, mut known)
+        _ => false
+
+## Whether `n` is a local that can't be reading the place in place: one a statement in between declares,
+## or an earlier one that holds its own object (`borrowed` has those that read somebody else's).
+fn Lower.back_local(self, n str, known Set[str]) bool
+    if known.contains(n)
+        return true
+    key := lookup(n) else return false
+    if not borrowed.contains(key)
+        return true
+    # A parameter holds its caller's object, which is not the place (own.excl.1). Parameters are the
+    # first locals a function declares.
+    sig := sigs.get(fname) else return false
+    num := (key.split("#").last() else "").to_int() else return false
+    num <= sig.params.len()
+
+## `value else err` with a handler that stays in the block: the failure is kept for after the store-back.
+fn Lower.back_calm_else(
+    mut self,
+    value ast.Expr,
+    otherwise ast.Else,
+    steps List[str],
+    mut known Set[str],
+) bool
+    if not self.back_calm(value, steps, known)
+        return false
+    match otherwise
+        Handler(err, handler, _) =>
+            if id := err
+                known.add(id.name)
+            self.back_calm_block(handler, steps, mut known)
+        Fallback(x) => self.back_calm(x, steps, known)
+        Leave => false
+
+fn Lower.back_calm_all(mut self, xs List[ast.Expr], steps List[str], known Set[str]) bool
+    for x in xs
+        if not self.back_calm(x, steps, known)
+            return false
+    true
+
+## Whether `e` only computes: literals, locals, places, operators and calls of them. The root of `steps`
+## is read only inside a place apart from it, and no bare name stands for a field or a method of `self`.
+fn Lower.back_calm(mut self, e ast.Expr, steps List[str], known Set[str]) bool
+    match e
+        Str | Bytes | Int | Float | Char | Bool | NoneLit => true
+        Interp(parts, _) =>
+            for part in parts
+                ok := match part
+                    Lit => true
+                    Hole(x) => self.back_calm(x, steps, known)
+                    Fmt(x, _) => self.back_calm(x, steps, known)
+                if not ok
+                    return false
+            true
+        Name(n, _) => n != steps[0] and self.back_local(n, known)
+        Member | Index =>
+            at := place_steps(e)
+            if at.len() == 0
+                return match e
+                    Member(r, _, _) => self.back_calm(r, steps, known)
+                    Index(r, ix, _) => self.back_calm(r, steps, known) and self.back_calm(
+                        ix,
+                        steps,
+                        known,
+                    )
+                    _ => false
+            if at[0] == steps[0]
+                if not self.parted(steps, e)
+                    return false
+            elif not self.back_local(at[0], known)
+                return false
+            mut ixs := List[ast.Expr]()
+            parted_indexes(e, mut ixs)
+            self.back_calm_all(ixs, steps, known)
+        Method(recv, _, _, args) =>
+            if not self.back_calm(recv, steps, known)
+                return false
+            for a in args
+                if not self.back_calm(a.value, steps, known)
+                    return false
+            true
+        Call(callee, args, _) =>
+            match callee
+                Name(n, _) =>
+                    if n == steps[0] or self.names_method(n)
+                        return false
+                _ => return false
+            for a in args
+                if not self.back_calm(a.value, steps, known)
+                    return false
+            true
+        Unary(_, x, _) => self.back_calm(x, steps, known)
+        Binary(_, a, b, _) => self.back_calm(a, steps, known) and self.back_calm(b, steps, known)
+        ListLit(items, _) => self.back_calm_all(items, steps, known)
+        TupleLit(items, _) => self.back_calm_all(items, steps, known)
+        Range(lo, hi, _, _) =>
+            if x := lo
+                if not self.back_calm(x, steps, known)
+                    return false
+            if x := hi
+                if not self.back_calm(x, steps, known)
+                    return false
+            true
+        _ => false

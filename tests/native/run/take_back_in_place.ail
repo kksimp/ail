@@ -1,0 +1,362 @@
+## A value taken out of a field, changed and stored back is changed in place when nothing can tell
+## (lower_back.ail, own.val.1): the `p` cases. The `q` cases, an early return and a second holder of an
+## optional must see the old value.
+struct Item
+    a float
+    e int
+
+struct Small
+    x int
+    y int
+
+struct Inner
+    items List[Item]
+    names Map[str, int]
+    n int
+    a int
+    b int
+    c int
+    d int
+    e int
+    f int
+    g int
+
+fn Inner.bump(mut self, k int)
+    self.n += k
+    self.items.push(Item(a: 1.0, e: self.n))
+    self.names["n"] = self.n
+
+fn Inner.fail(mut self, k int) int ! str
+    self.n += k
+    if k > 5
+        return "too big"
+    self.n
+
+fn Small.grow(mut self)
+    self.x += 1
+    self.y += 2
+
+struct Outer
+    inner Inner
+    small Small
+    rows List[int]
+    names Map[str, int]
+    deep Wrap
+    k int
+
+struct Wrap
+    inner Inner
+    tag int
+
+fn mk() Inner
+    Inner(
+        items: [Item(a: 0.5, e: 1)],
+        names: {"n": 0},
+        n: 0,
+        a: 1,
+        b: 2,
+        c: 3,
+        d: 4,
+        e: 5,
+        f: 6,
+        g: 7,
+    )
+
+fn mko() Outer
+    Outer(
+        inner: mk(),
+        small: Small(x: 1, y: 2),
+        rows: [1, 2, 3],
+        names: {"a": 1},
+        deep: Wrap(inner: mk(), tag: 9),
+        k: 0,
+    )
+
+fn show(o Outer) str
+    "{o.inner.n}/{o.inner.items.len()}/{o.inner.names["n"]} {o.small.x},{o.small.y} {o.rows} {o.names.len()} {o.deep.inner.n} {o.k}"
+
+# In place: nothing can tell.
+fn Outer.p1(mut self)
+    mut other := self.inner
+    other.bump(3)
+    self.inner = other
+
+fn Outer.p2(mut self)
+    mut s := self.small
+    s.grow()
+    self.small = s
+
+fn Outer.p3(mut self)
+    mut r := self.rows
+    r.push(r.len() + 1)
+    r[0] += 10
+    self.rows = r
+
+fn Outer.p4(mut self)
+    mut m := self.names
+    m["k{m.len()}"] = m.len()
+    self.names = m
+
+fn Outer.p5(mut self)
+    mut other := self.deep.inner
+    other.bump(self.deep.tag)
+    self.k = other.n + self.rows.len()
+    self.deep.inner = other
+
+fn Outer.p6(mut self, times int)
+    mut other := self.inner
+    for i in 0..times
+        if i % 2 == 0
+            other.bump(i)
+        else
+            other.n += 100
+    mut j := 0
+    while j < 2
+        other.a += j
+        j += 1
+    self.inner = other
+
+fn Outer.p7(mut self)
+    mut r := self.rows
+    r = [7, 8]
+    r.push(9)
+    self.rows = r
+
+# Must keep the old value apart.
+fn Outer.q1(mut self) int ! str
+    mut other := self.inner
+    got := other.fail(9)?
+    self.inner = other
+    got
+
+fn Outer.q2(mut self) int
+    mut other := self.inner
+    other.bump(3)
+    seen := self.inner.n
+    self.inner = other
+    seen
+
+fn Outer.q3(mut self) int
+    mut other := self.inner
+    other.bump(3)
+    self.inner = other
+    self.inner.n += 1000
+    other.n
+
+fn Outer.q4(mut self) str
+    mut other := self.inner
+    other.bump(3)
+    seen := show(self)
+    self.inner = other
+    seen
+
+fn Outer.q5(mut self) int
+    mut other := self.inner
+    other.bump(3)
+    seen := self.inner.n
+    self.inner = other
+    seen
+
+fn Outer.peek(self) int
+    self.inner.n
+
+fn Outer.q6(mut self) int
+    mut other := self.inner
+    other.bump(3)
+    seen := self.peek()
+    self.inner = other
+    seen
+
+fn Outer.q7(mut self, yes bool)
+    mut other := self.inner
+    other.bump(3)
+    if yes
+        self.inner = other
+
+fn Outer.q8(mut self) int
+    mut total := 0
+    for i in 0..3
+        mut other := self.inner
+        other.bump(1)
+        if i == 1
+            break
+        self.inner = other
+        total += 1
+    total
+
+fn Outer.q9(mut self) int
+    saved := self.inner
+    mut other := self.inner
+    other.bump(3)
+    seen := saved.n
+    self.inner = other
+    seen
+
+fn Outer.q10(mut self) int
+    mut total := 0
+    for x in self.rows
+        mut r := self.rows
+        r.push(x * 2)
+        self.rows = r
+        total += x
+    total
+
+fn Outer.q11(mut self) int
+    mut other := self.inner
+    f := || other.n
+    other.bump(3)
+    self.inner = other
+    f()
+
+fn Outer.q12(mut self) int
+    mut other := self.inner
+    other.bump(3)
+    self.inner = other
+    mut kept := other
+    kept.n += 5000
+    self.inner.n
+
+fn Outer.q13(mut self) int
+    mut other := self.inner
+    other.bump(3)
+    mut twin := other
+    twin.n += 7
+    self.inner = other
+    twin.n - self.inner.n
+
+fn Outer.q14(mut self) int
+    w := self.deep
+    mut other := self.deep.inner
+    other.bump(3)
+    self.deep.inner = other
+    w.inner.n
+
+fn Outer.q15(mut self, i Inner) int
+    mut other := self.inner
+    other.bump(3)
+    seen := i.n
+    self.inner = other
+    seen
+
+fn Outer.p8(mut self, i Inner, w Wrap)
+    mut other := self.inner
+    other.bump(i.a + w.inner.b)
+    other.n += i.items.len()
+    self.inner = other
+
+fn local() str
+    mut o := mko()
+    mut other := o.inner
+    other.bump(4)
+    o.inner = other
+    mut twin := o
+    mut again := o.inner
+    again.bump(5)
+    o.inner = again
+    "{show(o)} | {show(twin)}"
+
+struct Part
+    items List[int]
+    n int
+
+fn Part.fail(mut self, k int) ! Fail
+    self.n += k
+    self.items.push(k)
+    if k > 5
+        return Fail(msg: "too big")
+
+struct Holder
+    inner Part
+    vk Part?
+
+fn Holder.b(mut self, k int) ! Fail
+    mut other := self.inner
+    mut why := ""
+    other.fail(k) else err
+        why = err.msg
+    self.inner = other
+    if why != ""
+        return Fail(msg: why)
+
+fn failing()
+    mut o := Holder(inner: Part(items: [], n: 0), vk: none)
+    o.b(3) else err
+        print("b3 {err.msg}")
+    o.b(9) else err
+        print("b9 {err.msg}")
+    print("{o.inner.n} {o.inner.items}")
+    optional()
+
+fn Holder.c(mut self, k int) ! Fail
+    mut why := ""
+    if found := self.vk
+        mut other := found
+        other.fail(k) else err
+            why = err.msg
+        self.vk = other
+    if why != ""
+        return Fail(msg: why)
+
+fn Holder.d(mut self, k int) ! Fail
+    if found := self.vk
+        mut other := found
+        other.fail(k) else err
+            return Fail(msg: err.msg)
+        self.vk = other
+
+fn optional()
+    mut o := Holder(inner: Part(items: [], n: 0), vk: Part(items: [1], n: 1))
+    saved := o.vk
+    twin := o
+    o.c(3) else err
+        print("c3 {err.msg}")
+    o.c(9) else err
+        print("c9 {err.msg}")
+    o.d(2) else err
+        print("d2 {err.msg}")
+    o.d(8) else err
+        print("d8 {err.msg}")
+    if v := o.vk
+        print("vk {v.n} {v.items}")
+    if v := saved
+        print("saved {v.n} {v.items}")
+    if v := twin.vk
+        print("twin {v.n} {v.items}")
+
+fn main()
+    mut o := mko()
+    for i in 0..3
+        o.p1()
+        o.p2()
+        o.p3()
+        o.p4()
+        o.p5()
+    o.p6(4)
+    print("p {show(o)}")
+    o.p7()
+    print("p7 {show(o)}")
+    before := o
+    r := o.q1() else -1
+    print("q1 {r} {show(o)}")
+    print("q2 {o.q2()} {show(o)}")
+    print("q3 {o.q3()} {show(o)}")
+    print("q4 {o.q4()} | {show(o)}")
+    print("q5 {o.q5()} {show(o)}")
+    print("q6 {o.q6()} {show(o)}")
+    o.q7(false)
+    print("q7 {show(o)}")
+    o.q7(true)
+    print("q7 {show(o)}")
+    print("q8 {o.q8()} {show(o)}")
+    print("q9 {o.q9()} {show(o)}")
+    print("q10 {o.q10()} {show(o)}")
+    print("q11 {o.q11()} {show(o)}")
+    print("q12 {o.q12()} {show(o)}")
+    print("q13 {o.q13()} {show(o)}")
+    print("q14 {o.q14()} {show(o)}")
+    print("q15 {o.q15(o.inner)} {show(o)}")
+    o.p8(o.inner, o.deep)
+    print("p8 {show(o)}")
+    print("before {show(before)}")
+    print("local {local()}")
+    failing()
