@@ -507,6 +507,33 @@ pub struct Fog
     pub start float = 0.0
     pub falloff float = 0.0
 
+## How a graded frame fits the light it adds up into what a screen shows:
+## `Clamp` cuts off at white, `Reinhard` is `v / (1 + v)`, and `Filmic` holds
+## contrast in the middle and rolls off the bright end.
+pub enum Tone
+    Clamp
+    Reinhard
+    Filmic
+
+## Lighting in linear light, then tone mapping (std.gfx3d.39). A surface's color
+## and what it gives off are decoded from screen values with a gamma of 2.2, lit,
+## multiplied by `exposure`, fitted by `tone` and encoded again. Lights'
+## strengths and colors are amounts of light as they stand. The background and
+## the fog's color stay as given.
+pub struct Grade
+    pub exposure float = 1.0
+    pub tone Tone = Tone.Filmic
+
+## `exposure` and the number of `tone`, as a GPU's frame block takes them: the
+## number is 0 for no grade.
+pub fn Scene.graded(self)(float, float)
+    g := self.grade else return (1.0, 0.0)
+    number := match g.tone
+        Tone.Clamp => 1.0
+        Tone.Reinhard => 2.0
+        Tone.Filmic => 3.0
+    (g.exposure, number)
+
 ## What one frame shows.
 pub struct Scene
     pub camera Camera
@@ -515,16 +542,19 @@ pub struct Scene
     pub background int
     ## Not the background: give that the fog's color to make them meet.
     pub fog Fog? = none
+    ## Linear light and tone mapping; `none` adds screen values as they are.
+    pub grade Grade? = none
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
 
 ## Whether drawing the scene needs where each pixel is in the world: it has
 ## point lights, a shiny item, a normal, roughness or emissive map, layers, or the scene has fog
-## (std.gfx3d.21 to .24 and .33, .34 and .38).
+## or a grade (std.gfx3d.21 to .24, .33, .34, .38 and .39).
 pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
         or self.fog != none
+        or self.grade != none
         or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0)
 
 ## Whether the item names a normal, roughness or emissive map.
