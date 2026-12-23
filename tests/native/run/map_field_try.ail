@@ -1,0 +1,53 @@
+# err.prop.1: `?` and `else` on a fallible `mut self` method called on a field of a map's value (#2977).
+struct Inner
+    n int = 0
+
+fn Inner.add(mut self, k int) int ! str
+    if k < 0
+        return "negative"
+    self.n += k
+    self.n
+
+fn Inner.plain(mut self, k int) int
+    self.n += k
+    self.n
+
+fn Inner.bump(mut self) int?
+    if self.n > 2
+        return none
+    self.n += 1
+    self.n
+
+struct Outer
+    inner Inner
+
+struct Box
+    items Map[int, Outer] = {}
+
+fn Box.go(mut self, id int, k int) int ! str
+    got := self.items[id].inner.add(k)?
+    got
+
+fn Box.els(mut self, id int, k int) int
+    self.items[id].inner.add(k) else -7
+
+fn Box.opt(mut self, id int) int?
+    self.items[id].inner.bump()
+
+fn main()
+    mut b := Box()
+    b.items[1] = Outer(inner: Inner())
+    print(b.go(1, 2) else -1)
+    print(b.go(1, -2) else -1)
+    print(b.els(1, 3))
+    print(b.els(1, -3))
+    print(b.items[1].inner.plain(4))
+    mut m := {"a": Outer(inner: Inner())}
+    print(m["a"].inner.add(5) else -1)
+    print(m["a"].inner.add(-5) else -1)
+    print(m["a"].inner.n)
+    m["b"] = Outer(inner: Inner(n: 2))
+    b.items[2] = m["b"]
+    print(b.opt(2) else -9)
+    print(b.opt(2) else -9)
+    print("{b.items[1].inner.n} {b.items[2].inner.n} {m["b"].inner.n}")

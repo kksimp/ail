@@ -31,6 +31,33 @@ struct SelfCx
     scope List[str]
     diags List[Diag]
     sites List[ast.Pos]
+    ## Write `self.x` as `x` instead (`bare_fields`).
+    back bool = false
+
+## `body` with each `self.x` written as the bare `x`, for `x` in `fields` where no local of that name hides
+## it: the same program, in the form whose fields a chunk of a parallel loop captures (conc.par.8). A
+## `self.x` alone as an argument of a constructor stays: a bare name there sets the field it names (type.struct.7).
+pub fn bare_fields(body List[ast.Stmt], fields Set[str]) List[ast.Stmt]
+    mut cx := SelfCx(
+        owner: "",
+        fields: fields,
+        methods: Set[str](),
+        free: Set[str](),
+        scope: [],
+        diags: [],
+        sites: [],
+        back: true,
+    )
+    cx.block(body)
+
+## The field `x` where `e` is `self.x`.
+fn self_field(e ast.Expr) str?
+    match e
+        Member(recv, n, _) =>
+            match recv
+                Name(s, _) => if s == "self" then n else none
+                _ => none
+        _ => none
 
 pub fn rewrite_self(prog ast.Program) SelfDone
     mut out := prog
@@ -298,9 +325,21 @@ fn SelfCx.exprs(mut self, xs List[ast.Expr]) List[ast.Expr]
         out.push(self.expr(x))
     out
 
-fn SelfCx.args(mut self, args List[ast.Arg]) List[ast.Arg]
+## The name a call's callee ends with, "" for a value.
+fn callee_name(callee ast.Expr) str
+    match callee
+        Name(n, _) => n.split(".").last() else ""
+        TypeArgs(n, _, _) => n.split(".").last() else ""
+        _ => ""
+
+## The arguments of a call; `callee` is its name in `bare_fields`, else "".
+fn SelfCx.args(mut self, callee str, args List[ast.Arg]) List[ast.Arg]
+    ctor := callee != "" and callee.slice(0, 1) >= "A" and callee.slice(0, 1) <= "Z"
     mut out := List[ast.Arg]()
     for a in args
+        if ctor and a.label == none and self_field(a.value) != none
+            out.push(a)
+            continue
         mut na := a
         na.value = self.expr(a.value)
         out.push(na)
@@ -314,12 +353,12 @@ fn SelfCx.args(mut self, args List[ast.Arg]) List[ast.Arg]
 @allow("expr.match.3") fn SelfCx.expr(mut self, e ast.Expr) ast.Expr
     match e
         Name(n, pos) =>
-            if self.fields.contains(n) and not self.scope.contains(n)
+            if not self.back and self.fields.contains(n) and not self.scope.contains(n)
                 self.sites.push(pos)
                 return ast.Expr.Member(ast.Expr.Name("self", pos), n, pos)
             e
         Call(callee, args, pos) =>
-            new_args := self.args(args)
+            new_args := self.args(if self.back then callee_name(callee) else "", args)
             match callee
                 Name(n, npos) =>
                     if not self.methods.contains(n)
@@ -376,14 +415,14 @@ fn SelfCx.args(mut self, args List[ast.Arg]) List[ast.Arg]
             ast.Expr.MapLit(out, pos)
         Method(recv, name, npos, args) =>
             r := self.expr(recv)
-            mut out := List[ast.Arg]()
-            for a in args
-                # expr.key.2: a key function's parameter is a new local (the literal declares it).
-                mut na := a
-                na.value = self.expr(a.value)
-                out.push(na)
-            ast.Expr.Method(r, name, npos, out)
-        Member(recv, name, npos) => ast.Expr.Member(self.expr(recv), name, npos)
+            # expr.key.2: a key function's parameter is a new local (the literal declares it).
+            ast.Expr.Method(r, name, npos, self.args(if self.back then name else "", args))
+        Member(recv, name, npos) =>
+            if self.back
+                if n := self_field(e)
+                    if self.fields.contains(n) and not self.scope.contains(n)
+                        return ast.Expr.Name(n, npos)
+            ast.Expr.Member(self.expr(recv), name, npos)
         Index(recv, index, pos) =>
             r := self.expr(recv)
             ast.Expr.Index(recv: r, index: self.expr(index), pos: pos)

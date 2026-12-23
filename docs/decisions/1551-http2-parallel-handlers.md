@@ -93,6 +93,18 @@ requests/s, server CPU per request 87 -> 71 µs; most answers now take one write
 
 Rejected: waiting a moment for the rest of an answer: it delays every response that is written in pieces on purpose.
 
+## Amendment 2026-12-22: one task per stream
+
+Each stream had two tasks: one ran the handler, the other only waited for it, to report its end to the connection's
+task even after a trap. The waiting one cost a second task record, a saved stack and a wake per request, and thousands
+of parked tasks for a worker to look through. A trapped task now runs its `defer`s (own.defer.1, ADR 0047 amendment
+2026-12-22), so the handler's own task reports its end in a `defer`. The connection also keeps its write buffer between
+writes of up to 16 KiB, and `request_of` builds one map unless a header repeats. Allium's HTTP/2 bench row allocates
+8 KB a request instead of 14.
+
+Rejected: tasks kept for the next streams: a handler may wait for long, so a stream must never wait for a free task,
+and idle ones would hold their stacks.
+
 ## Rejected alternatives
 
 - **Parallel by default.** Handlers that share state without a `Mutex` would start to race; a server opts in.

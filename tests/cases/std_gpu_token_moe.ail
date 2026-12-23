@@ -1,0 +1,307 @@
+## std.gpu.62: a model whose second layer is a mixture of experts (`TokenLayer.moe`), beside a dense first layer, against a
+## reference in double precision here, for the four ways models route and shape them: softmax weights over their sum; sigmoid
+## scores with a selection bias, a scale and a shared expert; the softmax over the picked experts with a fused gate and up
+## matrix and biases; softmax weights with a gated shared expert. Every weight is `(q - 8) / 64` for a 4-bit code `q`, which Q4_K and
+## Q6_K hold exactly (as in std_gpu_token_kq.ail). The steps' logits are the reference's within the float mode's error, and a
+## batch through the `Prefiller` chooses the tokens of the steps. Prints `gpu token moe ok` on every host: where the MSL
+## kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
+use std.gpu
+use std.gpu.kquant
+use std.gpu.token
+
+fn code(r int, c int) int
+    (r * 7 + c * 3 + r * c) % 16
+
+## The same rows as Q4_K (fmt 4) or Q6_K (fmt 6) blocks.
+fn k_part(fmt int, r0 int, rows int, cols int) token.KPart
+    mut b := List[u8]()
+    for r in r0..r0 + rows
+        for k in 0..cols / 256
+            q := |l int| code(r, 256 * k + l)
+            if fmt == 4
+                b.extend([0x00.to_u8(), 0x18.to_u8(), 0x00.to_u8(), 0x1C.to_u8()])
+                b.extend([8, 8, 8, 8, 160, 160, 160, 160, 8, 8, 8, 8].map(|v| v.to_u8()))
+                for c in 0..4
+                    for l in 0..32
+                        b.push((q(64 * c + l) + 16 * q(64 * c + 32 + l)).to_u8())
+            else
+                v := |l int| q(l) + 24
+                for n in 0..2
+                    for l in 0..32
+                        b.push(((v(128 * n + l) & 15) + 16 * (v(128 * n + l + 64) & 15)).to_u8())
+                    for l in 0..32
+                        b.push(((v(128 * n + l + 32) & 15) + 16 * (v(128 * n + l + 96) & 15)).to_u8())
+                for n in 0..2
+                    for l in 0..32
+                        h := (v(128 * n + l) >> 4)
+                            + 4 * (v(128 * n + l + 32) >> 4)
+                            + 16 * (v(128 * n + l + 64) >> 4)
+                            + 64 * (v(128 * n + l + 96) >> 4)
+                        b.push(h.to_u8())
+                for _i in 0..16
+                    b.push(8.to_u8())
+                b.extend([0x00.to_u8(), 0x18.to_u8()])
+    token.KPart(fmt: fmt, rows: rows, w: bytes.from_list(b), bias: [])
+
+## Row `r` of a matrix of `cols` columns made of `code`s from row `r0`, as numbers.
+fn row(r int, cols int) List[float]
+    [(code(r, c) - 8).to_float() / 64.0 for c in 0..cols]
+
+## `x` by the rows of codes `r0 ..`.
+fn matvec(r0 int, rows int, x List[float]) List[float]
+    mut y := List[float]()
+    for r in r0..r0 + rows
+        w := row(r, x.len())
+        mut s := 0.0
+        for c in 0..x.len()
+            s += w[c] * x[c]
+        y.push(s)
+    y
+
+## The sum of `x[c] * w(c)`.
+fn dot(x List[float], w fn(int) float) float
+    mut s := 0.0
+    for c in 0..x.len()
+        s += x[c] * w(c)
+    s
+
+fn rms(x List[float]) List[float]
+    mut q := 0.0
+    for v in x
+        q += v * v
+    k := 1.0 / (q / x.len().to_float() + 0.000001).sqrt()
+    [v * k for v in x]
+
+## RoPE of `heads` heads of 128 at `pos`, the halves turning (theta 10000).
+fn rope(v List[float], heads int, pos int) List[float]
+    mut out := v
+    for h in 0..heads
+        for i in 0..64
+            f := 1.0 / (10000.0).pow(2.0 * i.to_float() / 128.0)
+            c := (pos.to_float() * f).cos()
+            s := (pos.to_float() * f).sin()
+            a := v[h * 128 + i]
+            b := v[h * 128 + 64 + i]
+            out[h * 128 + i] = a * c - b * s
+            out[h * 128 + 64 + i] = b * c + a * s
+    out
+
+fn sigmoid(v float) float
+    1.0 / (1.0 + (-v).exp())
+
+fn silu(v float) float
+    v * sigmoid(v)
+
+fn dense(r0 int, ffn int, x List[float]) List[float]
+    gu := matvec(r0, 2 * ffn, x)
+    matvec(r0, 256, [silu(gu[i]) * gu[ffn + i] for i in 0..ffn])
+
+## Router weight `c` of expert `e`.
+fn rw(e int, c int) float
+    ((e * 31 + c * 17 + e * c * 5) % 23 - 11).to_float() / 90.0
+
+N := 5
+
+SEL := [0.0, 0.3, -0.2, 0.1, 0.05]
+
+fn sh_gate() List[float]
+    [((c * 5) % 11 - 5).to_float() / 60.0 for c in 0..256]
+
+## The bias of 256 rows of an expert matrix from row `r`, case 2's.
+fn bias(r int) float
+    ((r / 256 * 7) % 11).to_float() / 8.0 - 0.6
+
+## The experts of case `kind` (0 to 3) for the input `h`: expert `e`'s gate, up and down start at code rows 5 e, 5 e + 2, 5 e + 1.
+fn experts(kind int, h List[float]) List[float]
+    lg := [dot(h, |c| rw(e, c)) for e in 0..N]
+    mut sum := 0.0
+    for v in lg
+        sum += v.exp()
+    p := [if kind == 1 then sigmoid(v) elif kind == 2 then v else v.exp() / sum for v in lg]
+    mut ids := List[int]()
+    for _s in 0..2
+        mut best := -1
+        for e in 0..N
+            sc := |i int| if kind == 1 then p[i] + SEL[i] else p[i]
+            if not ids.contains(e) and (best < 0 or sc(e) > sc(best))
+                best = e
+        ids.push(best)
+    mut w := [if kind == 2 then p[e].exp() else p[e] for e in ids]
+    tot := w[0] + w[1]
+    if kind != 3
+        w = [v / tot for v in w]
+    if kind == 1
+        w = [v * 1.5 for v in w]
+    mut y := [0.0 for _ in 0..256]
+    for s in 0..2
+        e := ids[s]
+        b := if kind == 2 then 1.0 else 0.0
+        g := [v + b * bias(e * 512) for v in matvec(5 * e, 256, h)]
+        u := [v + b * bias(e * 512 + 256) for v in matvec(5 * e + 2, 256, h)]
+        a := [
+            if kind
+                == 2 then sigmoid(1.702 * g[i].min(7.0)) * g[i].min(7.0) * (u[i].min(7.0).max(-7.0) + 1.0) else silu(g[i]) * u[i]
+            for i in 0..256
+        ]
+        d := [v + b * bias(e * 256) for v in matvec(5 * e + 1, 256, a)]
+        y = [y[i] + w[s] * d[i] for i in 0..256]
+    if kind == 1 or kind == 3
+        g := if kind == 1 then 1.0 else sigmoid(dot(h, |c| sh_gate()[c]))
+        sh := dense(3, 256, h)
+        y = [y[i] + g * sh[i] for i in 0..256]
+    y
+
+## The reference's logits for inputs `xs` at positions 0 ..
+fn reference(kind int, xs List[List[float]]) List[List[float]]
+    mut ks := [List[List[float]](), List[List[float]]()]
+    mut vs := [List[List[float]](), List[List[float]]()]
+    mut out := List[List[float]]()
+    for pos in 0..xs.len()
+        mut x := xs[pos]
+        for l in 0..2
+            h := rms(x)
+            q := rope(matvec(0, 256, h), 2, pos)
+            ks[l].push(rope(matvec(256, 128, h), 1, pos))
+            vs[l].push(matvec(384, 128, h))
+            mut att := List[float]()
+            for hh in 0..2
+                sc := [dot(ks[l][t], |j| q[hh * 128 + j]) / (128.0).sqrt() for t in 0..pos + 1]
+                mut mx := sc[0]
+                for s in sc
+                    mx = mx.max(s)
+                mut sum := 0.0
+                for s in sc
+                    sum += (s - mx).exp()
+                for j in 0..128
+                    mut a := 0.0
+                    for t in 0..pos + 1
+                        a += (sc[t] - mx).exp() / sum * vs[l][t][j]
+                    att.push(a)
+            o := matvec(0, 256, att)
+            x = [x[i] + o[i] for i in 0..256]
+            h2 := rms(x)
+            dn := if l == 0 then dense(0, 512, h2) else experts(kind, h2)
+            x = [x[i] + dn[i] for i in 0..256]
+        out.push(matvec(0, 100, rms(x)))
+    out
+
+## One part of all the experts' rows, expert `e`'s from the code rows `5 e + k` for each `k` of `offs`.
+fn ex_mat(dev gpu.Device, fmt int, offs List[int], biased bool) token.QMat ! gpu.GpuError
+    mut b := List[u8]()
+    for e in 0..N
+        for k in offs
+            b.extend(k_part(fmt, 5 * e + k, 256, 256).w.to_list())
+    token.upload_kmat(dev, 256, [token.KPart(
+        fmt: fmt,
+        rows: N * 256 * offs.len(),
+        w: bytes.from_list(b),
+        bias: if biased then [bias(r) for r in 0..N * 256 * offs.len()] else [],
+    )])
+
+fn moe_of(dev gpu.Device, kind int) token.TokenMoe ! gpu.GpuError
+    mut r := List[u8]()
+    for e in 0..N
+        r.push_f32s_le([rw(e, c).to_f32() for c in 0..256])
+    fused := kind == 2
+    gate := ex_mat(dev, 4, if fused then [0, 2] else [0], fused)?
+    token.TokenMoe(
+        shape: kquant.ExpertShape(
+            n: N,
+            used: 2,
+            dim: 256,
+            ffn: 256,
+            gating: if kind == 1 then 1 elif kind == 2 then 2 else 0,
+            norm: kind < 2,
+            scale: if kind == 1 then 1.5 else 1.0,
+            act: if kind == 2 then 5 else 0,
+            stride: if fused then 512 else 256,
+            uoff: if fused then 256 else 0,
+        ),
+        router: token.upload_kmat(dev, 256, [token.KPart(
+            fmt: 32,
+            rows: N,
+            w: bytes.from_list(r),
+            bias: [],
+        )])?,
+        gate: gate,
+        up: if fused then gate else ex_mat(dev, 4, [2], false)?,
+        down: ex_mat(dev, 6, [1], fused)?,
+        sel_bias: if kind == 1 then SEL else [],
+        sh_gate: if kind == 3 then sh_gate() else [],
+    )
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu token moe ok")
+        return
+    if not dev.msl_simd()
+        print("gpu token moe ok")
+        return
+    mut bad := 0
+    cfg := token.TokenCfg(
+        dim: 256,
+        nh: 2,
+        nkv: 1,
+        hd: 128,
+        ffn: 512,
+        layers: 2,
+        vocab: 100,
+        group: 64,
+        maxn: 8,
+        planes: 0,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    ones := token.upload_f32(dev, [1.0 for _i in 0..256])?
+    for kind in 0..4
+        mut ls := List[token.TokenLayer]()
+        for l in 0..2
+            shared := kind == 1 or kind == 3
+            ls.push(token.TokenLayer(
+                qkv: token.upload_kmat(dev, 256, [
+                    k_part(4, 0, 256, 256),
+                    k_part(4, 256, 128, 256),
+                    k_part(6, 384, 128, 256),
+                ])?,
+                o: token.upload_kmat(dev, 256, [k_part(4, 0, 256, 256)])?,
+                gu: if l
+                    == 0 then token.upload_kmat(dev, 256, [k_part(4, 0, 1024, 256)])? elif shared then token.upload_kmat(
+                        dev,
+                        256,
+                        [k_part(4, 3, 512, 256)],
+                    )? else token.no_mat(dev)?,
+                down: if l
+                    == 0 then token.upload_kmat(dev, 512, [k_part(6, 0, 256, 512)])? elif shared then token.upload_kmat(
+                        dev,
+                        256,
+                        [k_part(6, 3, 256, 256)],
+                    )? else token.no_mat(dev)?,
+                ln1: ones,
+                ln2: ones,
+                moe: if l == 0 then [] else [moe_of(dev, kind)?],
+            ))
+        head := token.upload_kmat(dev, 256, [k_part(6, 0, 100, 256)])?
+        dk := token.open_decoder(dev, cfg, ls, ones, head)?
+        assert(not dk.plain(), "std.gpu.62: experts are a model option")
+        xs := [[((t * 7 + i * 3) % 13).to_float() / 8.0 - 0.7 for i in 0..256] for t in 0..4]
+        want := reference(kind, xs)
+        mut steps := List[int]()
+        for pos in 0..xs.len()
+            steps.push(dk.step(xs[pos], pos)?)
+            a := dk.read_logits()?
+            mut big := 0.0
+            mut diff := 0.0
+            for i in 0..100
+                big = big.max(want[pos][i].abs())
+                diff = diff.max((a[i] - want[pos][i]).abs())
+            if not (diff <= 0.002 * big) or big == 0.0
+                print("case {kind}, position {pos}: max |logit| {big}, max difference {diff}")
+                bad += 1
+        mut pf := token.open_prefiller(token.open_decoder(dev, cfg, ls, ones, head)?, 8)?
+        got := pf.run(xs, 0, true)?
+        if got != steps
+            bad += 1
+            print("case {kind}, prefill: tokens {got}, steps {steps}")
+    print(if bad == 0 then "gpu token moe ok" else "gpu token moe: {bad} checks differ")

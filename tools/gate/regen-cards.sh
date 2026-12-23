@@ -15,5 +15,7 @@ for pair in std:std compiler:compiler; do
   fi
 done
 $A run examples/tool_explain_chapters.ail > examples/tool_explain_chapters.out 2>/dev/null
-for x in tool_explain_rules tool_card_budgets; do [ -f examples/$x.ail ] && $A run examples/$x.ail > examples/$x.out 2>/dev/null; done
+for x in tool_explain_rules tool_explain_family tool_card_budgets; do [ -f examples/$x.ail ] && $A run examples/$x.ail > examples/$x.out 2>/dev/null; done
+# A spec edit makes every `ail explain` golden stale, and a stale row is skipped: refreeze, or the suite checks nothing.
+python3 tools/golden/golden.py freeze explain --bin "$PWD/ail" || { echo "explain goldens failed" >&2; exit 1; }
 git status --short | head -30
