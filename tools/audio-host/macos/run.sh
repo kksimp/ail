@@ -3,6 +3,7 @@
 #   tools/audio-host/macos/run.sh           # build only
 #   tools/audio-host/macos/run.sh --beep    # build, then play a half-second 440 Hz tone
 #   tools/audio-host/macos/run.sh --check   # also build the host written in AIL (ail/, ADR 1711) and run check.ail on both
+#   tools/audio-host/macos/run.sh --mic     # does macOS ask for the microphone? Four questions to answer, on both hosts
 # Needs the Xcode command line tools (swiftc); no third-party packages.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +25,60 @@ if [ "${1:-}" = "--check" ]; then
     echo "== AIL host"
     AIL_AUDIO_HOST="$new" "$root/ail" run "$root/tools/audio-host/check.ail"
     exit
+fi
+if [ "${1:-}" = "--mic" ]; then
+    root="$(cd "$here/../../.." && pwd)"
+    new="$here/build/ail-audio-host-ail"
+    check="$here/build/mic-check"
+    "$root/ail" build "$here/ail" -o "$new"
+    "$root/ail" build "$root/tools/audio-host/mic.ail" -o "$check"
+    bad=0
+    n=0
+    for want in allow refuse; do
+        for host in "$exe" "$new"; do
+            n=$((n + 1))
+            press="Allow"
+            [ "$want" = allow ] || press="Don't Allow"
+            # Each has an id of its own, so the answers given to other apps are not touched.
+            id="us.voltare.ail.mic-check-$n"
+            app="$here/build/mic/AIL Microphone Check $n.app"
+            log="$here/build/mic/$n.log"
+            rm -rf "$app" "$log"
+            mkdir -p "$app/Contents/MacOS"
+            cp "$check" "$app/Contents/MacOS/mic-check"
+            # The answer belongs to the app wherever its host is: outside the bundle for one answer, inside for the other.
+            at="$host"
+            if [ "$want" = refuse ]; then
+                at="$app/Contents/MacOS/ail-audio-host"
+                cp "$host" "$at"
+            fi
+            cat >"$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>mic-check</string>
+<key>CFBundleIdentifier</key><string>$id</string>
+<key>CFBundleName</key><string>AIL Microphone Check $n</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>LSUIElement</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Check $n of 4: press $press.</string>
+</dict></plist>
+PLIST
+            [ "$want" = allow ] || codesign --force --sign - "$at" 2>/dev/null
+            codesign --force --sign - "$app" 2>/dev/null
+            tccutil reset Microphone "$id" >/dev/null 2>&1 || true
+            echo "== $n of 4 ($(basename "$host")): press $press"
+            open -W -n "$app" --args "$log" "$want" "$at" || true
+            line="$(cat "$log" 2>/dev/null || echo "FAIL the check ended without an answer")"
+            echo "$line"
+            case "$line" in FAIL*) bad=1 ;; esac
+            tccutil reset Microphone "$id" >/dev/null 2>&1 || true
+        done
+    done
+    rm -rf "$here/build/mic"
+    [ "$bad" = 0 ] && echo "MIC OK" || echo "MIC FAILED"
+    exit "$bad"
 fi
 if [ "${1:-}" = "--beep" ]; then
     root="$(cd "$here/../../.." && pwd)"
