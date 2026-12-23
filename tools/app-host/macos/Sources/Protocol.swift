@@ -332,12 +332,19 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                WindowSize.requested == nil {
                 WindowSize.requested = (w, h)
             }
+            // std.app.55, std.app.56.
+            var least: (Int, Int)?
+            if let z = obj["min"] as? [String: Any], let w = (z["w"] as? NSNumber)?.intValue, let h = (z["h"] as? NSNumber)?.intValue {
+                least = (w, h)
+            }
+            let full = flag(obj, "fullscreen")
             viewSeq += 1
             let seq = viewSeq
             let drops = flag(obj, "drops")
             DispatchQueue.main.async {
                 Drops.set(drops)
                 onView(title, focus, tree)
+                WindowSize.shape(least, full)
                 // std.app.40: tell the app when the frame of this view line has been committed to the screen.
                 CATransaction.begin()
                 CATransaction.setCompletionBlock {

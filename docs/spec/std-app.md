@@ -281,6 +281,18 @@ and to the screen); later lines never resize the window. The environment
 variable `AIL_APP_SIZE=WxH` overrides it. A host that cannot size its window
 ignores the field. *(ADR 1405)*
 
+**std.app.55** — `trait App` has `min_size(self) WindowSize?` (default `none`).
+When it is `some`, the `view` line carries `"min":{"w":W,"h":H}`, and the
+window cannot be made smaller than that many points (held to what the screen
+has room for, and never below the host's own minimum). A window that is smaller
+grows. *(ADR 1735)*
+
+**std.app.56** — `trait App` has `fullscreen(self) bool` (default `false`).
+While it is `true`, `view` lines carry `"fullscreen":true`, and the window
+covers its whole screen, with no title bar. A host acts when the value changes,
+so a player who leaves full screen by the system's own means stays out until
+the app asks again. The app binds its own keys for it. *(ADR 1735)*
+
 **std.app.36** — `Op.StrSpaced(x, y, text, font, size, fg, bold, italic,
 underline, spacing)` is `Str` with `spacing` (float, points, may be negative)
 added after each grapheme (CSS `letter-spacing`). The host lays the run out as

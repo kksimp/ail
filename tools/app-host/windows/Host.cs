@@ -2171,10 +2171,56 @@ class HostForm : Form
         return p.Length == 2 && int.TryParse(p[0], out w) && int.TryParse(p[1], out h) && w >= 340 && h >= 240 && w <= 16384 && h <= 16384;
     }
 
+    int leastW, leastH;
+    bool full;
+    FormBorderStyle borderWas;
+    Rectangle boundsWas;
+    FormWindowState stateWas;
+
+    /// std.app.55: the smallest the window can be made, never more than the screen has room for.
+    public void SetLeast(int w, int h)
+    {
+        if (w == leastW && h == leastH) return;
+        leastW = w; leastH = h;
+        ApplyLeast();
+    }
+
+    void ApplyLeast()
+    {
+        Size floor = new Size(Dpi.Px(340), Dpi.Px(240));
+        if (leastW <= 0 && leastH <= 0) { MinimumSize = floor; return; }
+        Size outer = SizeFromClientSize(new Size(Dpi.Px(leastW), Dpi.Px(leastH)));
+        Rectangle wa = (IsHandleCreated ? Screen.FromHandle(Handle) : Screen.PrimaryScreen).WorkingArea;
+        MinimumSize = new Size(Math.Max(floor.Width, Math.Min(outer.Width, wa.Width)),
+                               Math.Max(floor.Height, Math.Min(outer.Height, wa.Height)));
+    }
+
+    /// std.app.56: a borderless window over the whole monitor. Acted on when the app's wish changes.
+    public void SetFullScreen(bool on)
+    {
+        if (on == full) return;
+        full = on;
+        if (on)
+        {
+            stateWas = WindowState;
+            WindowState = FormWindowState.Normal;
+            boundsWas = Bounds;
+            borderWas = FormBorderStyle;
+            FormBorderStyle = FormBorderStyle.None;
+            Bounds = Screen.FromHandle(Handle).Bounds;
+        }
+        else
+        {
+            FormBorderStyle = borderWas;
+            Bounds = boundsWas;
+            WindowState = stateWas;
+        }
+    }
+
     /// std.app.35: the size the app asks for on its first `view` line, unless AIL_APP_SIZE was set.
     public void ApplySize(int w, int h)
     {
-        if (sizeSeen) return;
+        if (sizeSeen || full) return;
         sizeSeen = true;
         if (sizeFromEnv || w < 340 || h < 240 || w > 16384 || h > 16384) return;
         startW = w; startH = h;
@@ -2250,7 +2296,7 @@ class HostForm : Form
         {
             // The window is on a monitor with another scale than the primary one.
             ClientSize = new Size(Dpi.Px(startW), Dpi.Px(startH));
-            MinimumSize = new Size(Dpi.Px(340), Dpi.Px(240));
+            ApplyLeast();
             Font = new Font(Fonts.Sans, (float)(14 * Dpi.Scale), FontStyle.Regular, GraphicsUnit.Pixel);
         }
         Chrome();
@@ -2264,7 +2310,7 @@ class HostForm : Form
             Dpi.Refresh(Handle);
             var r = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
             SetBounds(r.L, r.T, r.R - r.L, r.B - r.T);
-            MinimumSize = new Size(Dpi.Px(340), Dpi.Px(240));
+            ApplyLeast();
             Font = new Font(Fonts.Sans, (float)(14 * Dpi.Scale), FontStyle.Regular, GraphicsUnit.Pixel);
             if (current != null)
             {
@@ -2317,7 +2363,7 @@ class HostForm : Form
             return;
         }
         base.WndProc(ref m);
-        if (EdgeMode.On && m.Msg == WM_NCHITTEST && (int)m.Result == HTCLIENT && WindowState == FormWindowState.Normal)
+        if (EdgeMode.On && m.Msg == WM_NCHITTEST && (int)m.Result == HTCLIENT && WindowState == FormWindowState.Normal && !full)
         {
             long l = m.LParam.ToInt64();
             Point p = PointToClient(new Point((short)(l & 0xffff), (short)((l >> 16) & 0xffff)));
@@ -2585,7 +2631,7 @@ class HostForm : Form
         CanvasView v = CanvasById(id);
         if (v == null) return;
         if (focus) v.Focus();
-        if (!fit) { v.Invalidate(); return; }
+        if (!fit || full) { v.Invalidate(); return; }
         int dx = Dpi.Px(w) - v.Width, dy = Dpi.Px(h) - v.Height;
         // A canvas that is the whole view (a std.gfx program) has a fixed size, so the window is
         // measured by the panel holding it. AIL_APP_SIZE wins.
@@ -2980,6 +3026,9 @@ static class Program
                 firstMenus = null;
                 object zobj = Json.Get(obj, "size");
                 int zw = (int)Json.Num(Json.Get(zobj, "w")), zh = (int)Json.Num(Json.Get(zobj, "h"));
+                object least = Json.Get(obj, "min");
+                int lw = (int)Json.Num(Json.Get(least, "w")), lh = (int)Json.Num(Json.Get(least, "h"));
+                bool full = Json.Flag(Json.Get(obj, "fullscreen"));
                 Node tree = Node.Decode(Json.Get(obj, "tree"));
                 viewSeq++;
                 long seq = viewSeq;
@@ -2987,6 +3036,7 @@ static class Program
                 {
                     if (early != null) form.ShowMenus(early);
                     form.ApplySize(zw, zh); form.ShowView(title.Length > 0 ? title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", focus, tree, hover, edge, drops);
+                    form.SetLeast(lw, lh); form.SetFullScreen(full);
                     // std.app.40: paint what changed now, then tell the app which view line is on screen.
                     form.Update();
                     Outbox.Send("presented", "frame", seq, "at", System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency);

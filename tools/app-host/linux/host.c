@@ -2169,6 +2169,40 @@ static void gpu_free(Gpu *g) {
 }
 
 /* `{"t":"gpuwin",...}` with the fields of a `surface` line: the mapping is the overlay's. */
+/* std.app.55: the smallest the window can be made, never more than the screen has room for. */
+static void set_least(const JVal *z) {
+    static int had_w = 320, had_h = 200;
+    int w = z ? (int)jnum(z, "w") : 0, h = z ? (int)jnum(z, "h") : 0;
+    GdkDisplay *d = gdk_display_get_default();
+    GdkMonitor *m = gdk_display_get_primary_monitor(d);
+    if (!m && gdk_display_get_n_monitors(d) > 0) m = gdk_display_get_monitor(d, 0);
+    if (m) {
+        GdkRectangle room;
+        gdk_monitor_get_workarea(m, &room);
+        w = MIN(w, room.width);
+        h = MIN(h, room.height);
+    }
+    w = MAX(w, 320);
+    h = MAX(h, 200);
+    if (w == had_w && h == had_h) return;
+    had_w = w;
+    had_h = h;
+    GdkGeometry g = { .min_width = w, .min_height = h };
+    gtk_window_set_geometry_hints(GTK_WINDOW(window), NULL, &g, GDK_HINT_MIN_SIZE);
+    int now_w, now_h;
+    gtk_window_get_size(GTK_WINDOW(window), &now_w, &now_h);
+    if (now_w < w || now_h < h) gtk_window_resize(GTK_WINDOW(window), MAX(now_w, w), MAX(now_h, h));
+}
+
+/* std.app.56: acted on when the app's wish changes, so leaving by the system's own means stands. */
+static void set_fullscreen(gboolean on) {
+    static gboolean was = FALSE;
+    if (on == was) return;
+    was = on;
+    if (on) gtk_window_fullscreen(GTK_WINDOW(window));
+    else gtk_window_unfullscreen(GTK_WINDOW(window));
+}
+
 static void gpu_attach(const JVal *obj) {
     const char *id = jstr(obj, "id"), *path = jstr(obj, "path");
     int w = (int)jnum(obj, "w"), h = (int)jnum(obj, "h"), stride = (int)jnum(obj, "stride"), offset = (int)jnum(obj, "offset");
@@ -2966,6 +3000,8 @@ static void handle_line(const char *line) {
             int zw = z ? (int)jnum(z, "w") : 0, zh = z ? (int)jnum(z, "h") : 0;
             if (!size_from_env && zw >= 320 && zh >= 200 && zw <= 16384 && zh <= 16384) gtk_window_resize(GTK_WINDOW(window), zw, zh);
         }
+        set_least(jget(obj, "min"));
+        set_fullscreen(jflag(obj, "fullscreen"));
         Node *tree = decode_node(jget(obj, "tree"));
         show_view(title && title->kind == J_STR && *title->str ? title->str : app_name ? app_name : "AIL", jstr(obj, "focus"), tree, jflag(obj, "edge"));
         arm_presented();
@@ -3077,7 +3113,14 @@ int main(int argc, char **argv) {
     }
     gtk_window_set_default_size(GTK_WINDOW(window), win_w, win_h);
     const char *icon = g_getenv("AIL_APP_ICON"); /* a PNG; run.sh sets it for Garlic */
-    if (icon && *icon) gtk_window_set_icon_from_file(GTK_WINDOW(window), icon, NULL);
+    if (icon && *icon) {
+        /* X11 takes no icon that does not fit one request, so a large picture is shrunk first. */
+        GdkPixbuf *small = gdk_pixbuf_new_from_file_at_size(icon, 256, 256, NULL);
+        if (small) {
+            gtk_window_set_icon(GTK_WINDOW(window), small);
+            g_object_unref(small);
+        }
+    }
     GdkGeometry g = { .min_width = 320, .min_height = 200 };
     gtk_window_set_geometry_hints(GTK_WINDOW(window), NULL, &g, GDK_HINT_MIN_SIZE);
     g_signal_connect(window, "delete-event", G_CALLBACK(on_delete), NULL);
