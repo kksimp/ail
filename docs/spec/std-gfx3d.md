@@ -78,8 +78,11 @@ program. A `Viewport` on an X11 display does not: the host makes a child window
 inside the canvas (`{"v":1,"t":"gpuwin",...}`, the fields of a `surface` line),
 the program presents a swapchain into it and blends over each frame the canvas's
 ops, which the host draws into that mapping; `{"t":"gpupresented"}` asks for the
-next `vsync`. Where the host cannot make the window (Wayland) the view copies
-its frames and says so on stderr. Windows copies them too unless
+next `vsync`. A frame the window cannot take just now (it is minimised or being
+resized) is dropped, and the swapchain follows the window's size. Where the host
+cannot make the window (Wayland), the device cannot present to it, or presenting
+fails later, the view copies its frames from then on and says so on stderr; its
+first `surface` line takes the host's window away. Windows copies them too unless
 `AIL_3D_PRESENT=direct` asks for the window: that route has not run on a Windows
 GPU yet. *(ADR 1692)*
 

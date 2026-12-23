@@ -1531,6 +1531,16 @@ class GpuWindow : Control
         Stale = false;
     }
 
+    /// std.gfx3d.10: a program that goes over to copied frames sends a `surface` line, which takes the window away.
+    public static void Remove(CanvasView v)
+    {
+        if (v == null || v.Gpu == null) return;
+        v.Controls.Remove(v.Gpu);
+        v.Gpu.Dispose();
+        v.Gpu = null;
+        v.Invalidate();
+    }
+
     /// `{"t":"gpupresented"}`: bring the overlay up to date, wait for the compositor and ask for the next frame.
     public static void Presented(CanvasView v, string id)
     {
@@ -2786,7 +2796,7 @@ static class Program
                 {
                     string sid = Json.Text(Json.Get(obj, "id"));
                     int sw = (int)Json.Num(Json.Get(obj, "w")), sh = (int)Json.Num(Json.Get(obj, "h"));
-                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { form.FitSurface(sid, sw, sh); });
+                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { GpuWindow.Remove(form.CanvasFor(sid)); form.FitSurface(sid, sw, sh); });
                     else Console.Error.WriteLine("AIL App Host: cannot map the surface");
                     continue;
                 }

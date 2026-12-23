@@ -728,6 +728,7 @@ static const char *cid(GtkWidget *w);
 static void surface_draw(cairo_t *cr, GtkWidget *wd);
 static void paint_ops(const Node *n, GtkWidget *wd, cairo_t *cr);
 static void gpu_stale(const char *id);
+static GHashTable *gpus; /* id -> Gpu* (std.gfx3d) */
 
 static void shot_arm(void);
 
@@ -1992,6 +1993,8 @@ static void surface_attach(const JVal *obj) {
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (p == MAP_FAILED) { fprintf(stderr, "AIL App Host: cannot map the surface\n"); return; }
+    /* std.gfx3d.10: a program that goes over to copied frames takes its GPU window away. */
+    if (gpus) g_hash_table_remove(gpus, id);
     Surf *m = g_new0(Surf, 1);
     m->map = p; m->base = (guchar *)p + offset; m->bytes = bytes;
     m->w = w; m->h = h; m->stride = stride; m->count = count;
@@ -2039,8 +2042,6 @@ typedef struct {
     GdkWindow *child;
     gint64 last;
 } Gpu;
-
-static GHashTable *gpus; /* id -> Gpu* */
 
 static Gpu *gpu_of(const char *id) { return gpus && id ? g_hash_table_lookup(gpus, id) : NULL; }
 

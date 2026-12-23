@@ -2081,35 +2081,95 @@ fn Vulkan.transition(
         vkCmdPipelineBarrier(self.command, src_stage, dst_stage, 0, 0, 0, 0, 0, 1, b)
     release(b)
 
+## The window's size in pixels as the surface reports it, (0, 0) while it is
+## minimised. All ones means the swapchain decides, so the old size stands.
+fn Vulkan.window_size(self, win Window)(int, int) ! VulkanError
+    caps := rec(56)
+    unsafe
+        check(
+            vkGetPhysicalDeviceSurfaceCapabilitiesKHR(self.physical, win.surface, caps),
+            "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+        )?
+    pw := read_u32(caps, 8)
+    ph := read_u32(caps, 12)
+    release(caps)
+    if pw == 4294967295
+        return (win.pw, win.ph)
+    (pw, ph)
+
+## Makes the swapchain anew after the window changed. `false` while the window
+## has no size: there is nothing to draw into until it has one again.
+fn Vulkan.renew(mut self) bool ! VulkanError
+    win := self.window else return false
+    pw, ph := self.window_size(win)?
+    if pw == 0 or ph == 0
+        return false
+    unsafe
+        check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        # A window takes one swapchain at a time, so the old one goes first.
+        vkDestroySwapchainKHR(self.device, win.swapchain, 0)
+    chain, images, nw, nh := self.swapchain_of(win.surface, win.w, win.h)?
+    mut next := win
+    next.swapchain = chain
+    next.images = images
+    next.pw = nw
+    next.ph = nh
+    self.window = next
+    true
+
+## Lets go of the window, before the host takes it away.
+pub fn Vulkan.detach(mut self)
+    win := self.window else return
+    unsafe
+        _ := vkQueueWaitIdle(self.queue)
+        vkDestroySwapchainKHR(self.device, win.swapchain, 0)
+        vkDestroySurfaceKHR(self.instance, win.surface, 0)
+    self.window = none
+
 ## Draws `scene` and shows it in the attached window at its next refresh. The
-## pixels stay on the GPU.
+## pixels stay on the GPU. A frame the window cannot take just now (minimised,
+## or being resized) is dropped.
 pub fn Vulkan.present(
     mut self,
     meshes List[gfx3d.Mesh],
     textures List[gfx3d.Texture],
     scene gfx3d.Scene,
 ) ! VulkanError
-    win := self.window else return VulkanError(why: "std.gfx3d.10: no window is attached")
+    mut win := self.window else return VulkanError(why: "std.gfx3d.10: no window is attached")
     target := self.sized(win.w, win.h)?
     self.load(meshes)?
     self.load_textures(textures)?
     fences := rec(8)
     i64_at(fences, 0, win.fence)
     index := rec(8)
+    mut got := 0
+    for again in [false, true]
+        unsafe
+            got = vkAcquireNextImageKHR(
+                self.device,
+                win.swapchain,
+                1000000000,
+                0,
+                win.fence,
+                index,
+            ).to_int()
+        # -1000001004 is OUT_OF_DATE: the window changed size.
+        if got != -1000001004 or again
+            break
+        if not self.renew()?
+            break
+        win = self.window else break
+    # 1 is NOT_READY, 2 TIMEOUT.
+    if got == -1000001004 or got == 1 or got == 2
+        release(fences)
+        release(index)
+        return
+    # 1000001003 is SUBOPTIMAL: the image can still be used.
+    if got != 0 and got != 1000001003
+        release(fences)
+        release(index)
+        return VulkanError(why: "std.gfx3d.10: cannot get the window's next image (VkResult {got})")
     unsafe
-        got := vkAcquireNextImageKHR(
-            self.device,
-            win.swapchain,
-            1000000000,
-            0,
-            win.fence,
-            index,
-        ).to_int()
-        # 1000001003 is SUBOPTIMAL: the image can still be used.
-        if got != 0 and got != 1000001003
-            release(fences)
-            release(index)
-            return VulkanError(why: "std.gfx3d.10: cannot get the window's next image (VkResult {got})")
         check(vkWaitForFences(self.device, 1, fences, 1, 1000000000), "vkWaitForFences")?
         check(vkResetFences(self.device, 1, fences), "vkResetFences")?
     image := win.images[read_u32(index, 0)]
@@ -2150,5 +2210,12 @@ pub fn Vulkan.present(
         shown = vkQueuePresentKHR(self.queue, a).to_int()
     for r in [fences, index, blit, chains, a]
         release(r)
-    if shown != 0 and shown != 1000001003
+    if shown == -1000001004
+        _ := self.renew()?
+    elif shown == 1000001003 or got == 1000001003
+        # Suboptimal also covers rotation and the like: only a new size matters.
+        pw, ph := self.window_size(win)?
+        if pw != win.pw or ph != win.ph
+            _ := self.renew()?
+    elif shown != 0
         return VulkanError(why: "std.gfx3d.10: cannot present (VkResult {shown})")

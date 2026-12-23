@@ -1,7 +1,8 @@
 ## A 3D map in a std.app window (std.gfx3d.9): raised regions on a textured
 ## ground, houses loaded from an OBJ file and wooden crates standing on them, a
 ## camera that pans with the arrow keys and zooms with the wheel, a click that
-## picks a region, and labels drawn over the picture. Prints the frame rate.
+## picks a region, and labels drawn over the picture. Prints the frame rate and
+## the frame times. `AIL_DEMO_SIZE=1920x1080` sets the size of the view.
 ##
 ##     tools/app-host/macos/run.sh --native tools/job3d/demo.ail
 use std.app
@@ -10,6 +11,7 @@ use std.gfx3d.model
 use std.gfx3d.render
 use std.gfx3d.viewport
 use std.image
+use std.time
 
 ## A house: walls of brick under a roof of tiles.
 HOUSE := """
@@ -91,6 +93,30 @@ struct World
     frames int
     seconds float
     told bool
+    ## When the last frame began, and the milliseconds between frames so far.
+    last int
+    times List[float]
+
+## The frames at the start that are not counted: loading and the window opening.
+WARMUP := 60
+
+## Average, the average of the slowest 1% and the longest of the frame times.
+fn report(times List[float])
+    if times.len() <= WARMUP
+        return
+    mut kept := [times[i] for i in WARMUP..times.len()]
+    kept.sort()
+    mut sum := 0.0
+    for t in kept
+        sum += t
+    worst := (kept.len() + 99) / 100
+    mut slow := 0.0
+    for i in kept.len() - worst..kept.len()
+        slow += kept[i]
+    average := sum / kept.len().to_float()
+    io.eprint(
+        "frame times: {kept.len()} frames, average {average:.2} ms, slowest 1% {slow / worst.to_float():.2} ms, longest {kept[kept.len() - 1]:.2} ms",
+    )
 
 fn hexagon() List[float]
     mut xz := List[float]()
@@ -164,6 +190,10 @@ impl app.App for World
     fn update(mut self, ev app.Event)
         if dt := self.view.tick(ev)
             self.spin += dt
+            now := time.mono_ns()
+            if self.last > 0
+                self.times.push((now - self.last).to_float() / 1000000.0)
+            self.last = now
             self.frames += 1
             self.seconds += dt
             if self.seconds >= 1.0
@@ -172,6 +202,7 @@ impl app.App for World
                 io.eprint("{self.view.shared_frames} frames shared, {self.view.copied_frames} copied")
                 if self.view.failed != ""
                     io.eprint(self.view.failed)
+                report(self.times)
                 self.frames = 0
                 self.seconds = 0.0
             s := self.scene()
@@ -249,8 +280,14 @@ fn main() ! app.AppError
     house := load_house(mut r) else err
         io.eprint(err.why)
         List[Piece]()
+    mut w := 1000
+    mut h := 700
+    size := (env.get("AIL_DEMO_SIZE") else "").split("x")
+    if size.len() == 2
+        w = size[0].to_int() else w
+        h = size[1].to_int() else h
     mut m := World(
-        view: viewport.new("map", 1000, 700),
+        view: viewport.new("map", w, h),
         renderer: r,
         region: hex,
         ground: ground,
@@ -266,5 +303,7 @@ fn main() ! app.AppError
         frames: 0,
         seconds: 0.0,
         told: false,
+        last: 0,
+        times: [],
     )
     app.run(mut m)?

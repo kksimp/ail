@@ -186,8 +186,14 @@ fn Viewport.show_window(mut self, mut renderer render.Renderer, scene gfx3d.Scen
         unsafe
             renderer.set_overlay(s.base.offset(self.overlay_due * s.stride * s.h))
         self.overlay_due = -1
+    mut lost := ""
     renderer.present(scene) else err
-        self.failed = err.why
+        lost = err.why
+    if lost != ""
+        # The `surface` line of the copy route takes the host's window away.
+        renderer.detach()
+        self.copy_from_now(lost)
+        self.show(mut renderer, scene)
         return
     self.out.push("\{\"v\":1,\"t\":\"gpupresented\",\"id\":{Json.Str(self.id).to_text()}}")
     self.shown = "presented"
