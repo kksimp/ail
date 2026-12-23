@@ -1983,10 +1983,17 @@ fn Vulkan.record(
             i64_at(buffers, 32, mesh.colors)
             i64_at(buffers, 40, mesh.skin)
             vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
+            # With shadows and no point lights, only the items that shine or
+            # have maps pay for the lamp pipelines.
+            mut lit := lamps
+            if scene.light.shadows and scene.light.points.len() == 0
+                lit = item.shine > 0.0 or item.mapped() or item.cutoff > 0.0
             mut chosen := if item.alpha < 1.0 then glass else solid
-            if run.bends
-                if made := shade
-                    chosen = made.bent[(if lamps then 4 else 2) + (if item.alpha < 1.0 then 1 else 0)]
+            if made := shade
+                if run.bends
+                    chosen = made.bent[(if lit then 4 else 2) + (if item.alpha < 1.0 then 1 else 0)]
+                elif lamps and not lit
+                    chosen = if item.alpha < 1.0 then made.clear_pipeline else made.pipeline
             if chosen != current
                 current = chosen
                 vkCmdBindPipeline(cb, 0, current)
