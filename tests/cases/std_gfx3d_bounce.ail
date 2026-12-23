@@ -1,0 +1,50 @@
+## Bounced light (std.gfx3d.60): with `Light.bounce` a surface is lit by the
+## surroundings' blurriest copy towards its normal, so it takes the color of
+## what it faces.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    # Surroundings: red towards +x, blue above, black elsewhere.
+    mut faces := List[image.Image]()
+    for color in [0xff0000ff, 0x000000ff, 0x0000ffff, 0x000000ff, 0x000000ff, 0x000000ff]
+        face := image.solid(16, 16, color) else err
+            return render.RenderError(why: err.why)
+        faces.push(face)
+    around := r.add_environment(faces)
+    # A white box seen from +x and above: its +x side and its top.
+    cam := gfx3d.camera(gfx3d.v3(3.0, 3.0, 0.0), origin, 40.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [gfx3d.Instance(mesh: box, at: origin, color: 0xffffff)],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.1, diffuse: 0.0)
+    scene.environment = around
+    plain := r.render(scene, 64, 64)?
+    print("bounce 0: side {plain.pixel(32, 44).to_hex()} top {plain.pixel(32, 22).to_hex()}")
+    scene.light.bounce = 0.5
+    lit := r.render(scene, 64, 64)?
+    print("bounce 0.5: side {lit.pixel(32, 44).to_hex()} top {lit.pixel(32, 22).to_hex()}")
+    scene.light.bounce = 1.0
+    more := r.render(scene, 64, 64)?
+    print("bounce 1: side {more.pixel(32, 44).to_hex()} top {more.pixel(32, 22).to_hex()}")
+    # `reflections` is what bounces when it is set (std.gfx3d.57).
+    mut greens := List[image.Image]()
+    for _ in 0..6
+        green := image.solid(16, 16, 0x00ff00ff) else err
+            return render.RenderError(why: err.why)
+        greens.push(green)
+    scene.reflections = r.add_environment(greens)
+    other := r.render(scene, 64, 64)?
+    print("with green reflections: side {other.pixel(32, 44).to_hex()}")
+    # Without surroundings nothing bounces.
+    scene.reflections = none
+    scene.environment = none
+    none_there := r.render(scene, 64, 64)?
+    print("without surroundings: {none_there.pixel(32, 44) == plain.pixel(32, 44)}")
