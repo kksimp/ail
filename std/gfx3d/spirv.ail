@@ -513,7 +513,13 @@ fn mesh_fragment(
     sampled_t := m.id()
     sampled_ptr := m.id()
     picture := m.id()
-    lamps := lamp_ids(mut m)
+    mut lamps := lamp_ids(mut m)
+    if lit
+        lamps.graded = (extras & gfx3d.EXTRA_GRADE) != 0
+        lamps.foggy = (extras & gfx3d.EXTRA_FOG) != 0
+        lamps.steps = (extras & gfx3d.EXTRA_STEPS) != 0
+    # The sky's item is drawn by the mirror's code.
+    mirrors := (extras & (gfx3d.EXTRA_MIRROR + gfx3d.EXTRA_SKY)) != 0
     bumps := m.id()
     rough := m.id()
     given_off := m.id()
@@ -676,6 +682,8 @@ fn mesh_fragment(
         shine = emit(mut m, 133, b.float_t, [shine, smooth])
         over := emit(mut m, 131, b.float_t, [gloss, b.one])
         gloss = emit(mut m, 129, b.float_t, [b.one, emit(mut m, 133, b.float_t, [over, smooth])])
+        wet = b.zero
+    if lit and mirrors
         # Rain (std.gfx3d.49, gfx3d.soaked): the block's flags.w is the wetness.
         flags := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])])
         wetness := emit(mut m, 12, b.float_t, [
@@ -838,13 +846,14 @@ fn mesh_fragment(
         albedo = painted(mut m, b, lamps, d, painter, code, glsl, uv, unit, rgb)
     if lit
         albedo = decoded(mut m, b, d, lamps, glsl, albedo)
-        left := emit(mut m, 131, b.float_t, [b.one, emit(
-            mut m,
-            133,
-            b.float_t,
-            [lamps.sky[0], wet],
-        )])
-        albedo = emit(mut m, 142, b.v3, [albedo, left])
+        if mirrors
+            left := emit(mut m, 131, b.float_t, [b.one, emit(
+                mut m,
+                133,
+                b.float_t,
+                [lamps.sky[0], wet],
+            )])
+            albedo = emit(mut m, 142, b.v3, [albedo, left])
     mut shaded := emit(mut m, 133, b.v3, [albedo, total])
     if lit
         shaded = lamp_light(
@@ -957,6 +966,8 @@ fn thrice(mut m Module, b Base, v int) int
 ## The linear light of the screen color `color` in a graded frame, `color` itself
 ## in any other. GLSL.std.450 Pow 26, FMix 46.
 fn decoded(mut m Module, b Base, d Depth, l Lamps, glsl int, color int) int
+    if not l.graded
+        return color
     k := above(mut m, b, d, haze_of(mut m, b, l), l.half)
     lin := emit(mut m, 12, b.v3, [glsl, 26, color, thrice(mut m, b, l.gamma)])
     emit(mut m, 12, b.v3, [glsl, 46, color, lin, thrice(mut m, b, k)])
@@ -964,6 +975,8 @@ fn decoded(mut m Module, b Base, d Depth, l Lamps, glsl int, color int) int
 ## `shaded` exposed, tone mapped and encoded for the screen in a graded frame,
 ## `shaded` itself in any other. GLSL.std.450 FClamp 43; OpFDiv 136.
 fn toned(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
+    if not l.graded
+        return shaded
     haze := haze_of(mut m, b, l)
     v := emit(mut m, 142, b.v3, [shaded, emit(mut m, 81, b.float_t, [haze, 2])])
     ones := thrice(mut m, b, b.one)
@@ -990,6 +1003,13 @@ fn toned(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
 ## `shaded`, clamped to 1, behind the frame's fog (std.gfx3d.38): as
 ## `soft.fill_triangle`. A density of 0, or an eye at no place, leaves it be.
 fn fogged(mut m Module, b Base, d Depth, l Lamps, glsl int, shaded int) int
+    if not l.foggy
+        # No fog: only the clamp is left of it.
+        return emit(mut m, 12, b.v3, [glsl, 37, shaded, emit(mut m, 80, b.v3, [
+            b.one,
+            b.one,
+            b.one,
+        ])])
     world := emit(mut m, 61, b.v3, [l.in_world])
     eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
     fog := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c3])])
@@ -1145,6 +1165,11 @@ pub fn cut_fragment_words() List[int]
 
 ## The ids of what the lamps declare.
 struct Lamps
+    ## Whether the shader holds the code of a graded frame, of fog, and of a
+    ## shadow map in steps: one without pays nothing for them.
+    graded bool = true
+    foggy bool = true
+    steps bool = true
     in_world int
     in_mat int
     lamp_t int
@@ -1704,6 +1729,11 @@ fn lamp_light(
     glint := emit(mut m, 142, b.v3, [sun_color, k_sun])
     extra := emit(mut m, 133, b.v3, [rgb, emit(mut m, 61, b.v3, [l.added])])
     mirror := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.mirrored]), glint])
+    if (extras & (gfx3d.EXTRA_MIRROR + gfx3d.EXTRA_SKY + gfx3d.EXTRA_BOUNCE)) == 0
+        # Nothing is mirrored and nothing bounces: the lamps and the sun's
+        # highlight are all there is to add.
+        m.op(62, [l.bounced, emit(mut m, 80, b.v3, [b.zero, b.zero, b.zero])])
+        return emit(mut m, 129, b.v3, [emit(mut m, 129, b.v3, [shaded, extra]), mirror])
     # The sky's light, mirrored (std.gfx3d.48, gfx3d.sky_mirror): the block's
     # flags.z is how much, its sixth vector what the sky loses from below.
     facing_eye := emit(mut m, 148, b.float_t, [unit, sight])
@@ -2001,7 +2031,9 @@ fn stepped_at(mut m Module, b Base, d Depth, l Lamps, glsl int, s int, lambert i
     # The chosen slot's texel, first and last texels, and depth's scale, shift
     # and bias.
     mut chosen := List[int]()
-    for back in 0..4
+    # A map of one square has it in every slot (gfx3d.shadow_slots): a shader
+    # without steps reads the last and looks no further.
+    for back in 0..(if l.steps then 4 else 1)
         slot := 3 - back
         place := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
             l.frame,
