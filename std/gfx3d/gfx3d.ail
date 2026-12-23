@@ -497,20 +497,34 @@ fn covering(img image.Image, share float) image.Image
         out.push(((alpha * 128 + edge - 1) / edge).min(255).to_u8())
     image.Image(width: img.width, height: img.height, pixels: bytes.from_list(out))
 
+## Haze between the eye and what it sees (std.gfx3d.35). Past `start` from the
+## camera a surface takes on `color`, 0xRRGGBB, more the farther it is:
+## `1 - exp(-density * (distance - start))` of it. `falloff` above 0 thins the
+## fog by `exp(-falloff * y)` at a surface `y` above the ground at 0.
+pub struct Fog
+    pub color int
+    pub density float
+    pub start float = 0.0
+    pub falloff float = 0.0
+
 ## What one frame shows.
 pub struct Scene
     pub camera Camera
     pub items List[Instance]
     pub light Light
     pub background int
+    ## Not the background: give that the fog's color to make them meet.
+    pub fog Fog? = none
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
 
 ## Whether drawing the scene needs where each pixel is in the world: it has
-## point lights, a shiny item, a normal, roughness or emissive map, or layers (std.gfx3d.21 to .24, .33 and .34).
+## point lights, a shiny item, a normal, roughness or emissive map, layers, or the scene has fog
+## (std.gfx3d.21 to .24 and .33 to .35).
 pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
+        or self.fog != none
         or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0)
 
 ## Whether the item names a normal, roughness or emissive map.

@@ -450,6 +450,7 @@ fn fill_triangle(
     tex gfx3d.Texture?,
     maps Maps,
     camera gfx3d.Camera,
+    fog gfx3d.Fog?,
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -513,7 +514,7 @@ fn fill_triangle(
                 shine = item.shine * smooth
                 gloss = 1.0 + (item.gloss - 1.0) * smooth
             mut at_world := gfx3d.v3(0.0, 0.0, 0.0)
-            if light.points.len() > 0 or item.shine > 0.0
+            if light.points.len() > 0 or item.shine > 0.0 or fog != none
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
             mut r, mut g, mut bl := shade(
@@ -533,6 +534,14 @@ fn fill_triangle(
                 r = byte_of(r.to_float() / 255.0 + own_light.x)
                 g = byte_of(g.to_float() / 255.0 + own_light.y)
                 bl = byte_of(bl.to_float() / 255.0 + own_light.z)
+            if haze := fog
+                if eye := camera.eye()
+                    far := (at_world.minus(eye).length() - haze.start).max(0.0)
+                    thick := haze.density * (0.0 - haze.falloff * at_world.y.max(0.0)).exp()
+                    amount := 1.0 - (0.0 - thick * far).exp()
+                    r = mix((haze.color / 65536 % 256).to_u8(), r, amount)
+                    g = mix((haze.color / 256 % 256).to_u8(), g, amount)
+                    bl = mix((haze.color % 256).to_u8(), bl, amount)
             if item.alpha >= 1.0
                 depth[at] = z
                 px[at * 4] = r
@@ -782,6 +791,7 @@ pub fn draw(
                     tex,
                     maps,
                     scene.camera,
+                    scene.fog,
                 )
     px
 

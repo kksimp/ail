@@ -1790,8 +1790,9 @@ fn bent_pipelines(
         )?,
     ]
 
-## The frame block of lamps: the eye, the flags and 32 point lights.
-LAMP_BYTES := 1056
+## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
+## color and start, density and falloff.
+LAMP_BYTES := 1088
 
 ## What shadows and lamps share.
 fn Vulkan.shading(mut self) Shade ! VulkanError
@@ -1811,6 +1812,20 @@ fn Vulkan.set_lamps(mut self, scene gfx3d.Scene) ! VulkanError
     count := scene.light.points.len().min(gfx3d.MAX_POINT_LIGHTS)
     f32_at(at, 16, count.to_float())
     f32_at(at, 20, if scene.light.shadows then 1.0 else 0.0)
+    mut haze := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if fog := scene.fog
+        haze = [
+            (fog.color / 65536 % 256).to_float() / 255.0,
+            (fog.color / 256 % 256).to_float() / 255.0,
+            (fog.color % 256).to_float() / 255.0,
+            fog.start,
+            fog.density,
+            fog.falloff,
+            0.0,
+            0.0,
+        ]
+    for k, value in haze.enumerate()
+        f32_at(at, 1056 + k * 4, value)
     for i in 0..count
         lamp := scene.light.points[i]
         o := at + 32 + i * 32
@@ -2017,7 +2032,7 @@ fn Vulkan.record(
             # An emissive map alone needs none of them either, for a solid
             # item that does not bend.
             mut lit := lamps
-            if scene.light.shadows and scene.light.points.len() == 0
+            if scene.light.shadows and scene.light.points.len() == 0 and scene.fog == none
                 glow_only := not run.bends
                     and item.alpha >= 1.0
                     and item.normals == none

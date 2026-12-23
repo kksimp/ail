@@ -45,7 +45,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -276,6 +276,12 @@ SHADERS := """
         // After every sample: a discarded pixel takes no part in derivatives.
         if (sampled.a < cut) discard_fragment();
         float3 done = saturate(base * (lit + added) + mirrored + given);
+        // Fog (std.gfx3d.35): fog is (color, start), haze (density, falloff).
+        if (f.haze.x > 0.0 && f.eye.w > 0.0) \{
+            float far = max(length(f.eye.xyz - in.world) - f.fog.w, 0.0);
+            float thick = f.haze.x * exp(-f.haze.y * max(in.world.y, 0.0));
+            done = mix(done, f.fog.rgb, 1.0 - exp(-thick * far));
+        }
         if (f.flags.y > 0.5) done = done.bgr;
         return float4(done, f.flags.w);
     }
@@ -288,7 +294,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 40
+FRAME_FLOATS := 48
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -954,6 +960,19 @@ fn frame_values(scene gfx3d.Scene, lm gfx3d.Mat4, swap bool, alpha float) List[f
         scene.light.points.len().min(gfx3d.MAX_POINT_LIGHTS).to_float(),
         alpha,
     ])
+    if fog := scene.fog
+        block.extend([
+            (fog.color / 65536 % 256).to_float() / 255.0,
+            (fog.color / 256 % 256).to_float() / 255.0,
+            (fog.color % 256).to_float() / 255.0,
+            fog.start,
+            fog.density,
+            fog.falloff,
+            0.0,
+            0.0,
+        ])
+    else
+        block.extend([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.

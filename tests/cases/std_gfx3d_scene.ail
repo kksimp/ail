@@ -89,6 +89,7 @@ fn main() ! render.RenderError
     hued(mut r)?
     lit_windows(mut r)?
     ground(mut r)?
+    foggy(mut r)?
 
 ## A bar stood up by pitch and roll, a camera that circles it, and a mesh
 ## replaced and removed (std.gfx3d.19, .20).
@@ -480,6 +481,19 @@ fn ground(mut r render.Renderer) ! render.RenderError
         kept = true
     print(kept)
     r.remove_texture(stack)?
+
+## A card 4 away behind fog of density ln 2 that starts 3 away is half fog; a
+## start past it leaves it clear (std.gfx3d.35).
+fn foggy(mut r render.Renderer) ! render.RenderError
+    mesh := r.add_mesh(gfx3d.box(2.0, 2.0, 0.1))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.05), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    item := gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x000000)
+    for start in [3.0, 9.0]
+        mut scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
+        scene.fog = gfx3d.Fog(color: 0xc8c8c8, density: 2.0.ln(), start: start)
+        img := r.render(scene, 64, 64)?
+        print(at_pixel(img, 32, 32))
 
 ## The floor under a floating box is lit by the ambient light alone when the
 ## light casts shadows (std.gfx3d.14).
