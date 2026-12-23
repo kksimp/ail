@@ -592,8 +592,12 @@ fn serve_poll_raw(pf int, n int, ms int) int
 
 ## Park connection `c` of server `h` until `ms` from now.
 fn serve_park(h int, o int, ms int)
+    serve_park_until(h, o, time_mono_ms() + ms)
+
+## `serve_park` with the deadline itself (a `time_mono_ms` value).
+fn serve_park_until(h int, o int, deadline int)
     store64(o + NET_KIND, NET_CONN)
-    store64(o + NET_TIMEOUT, time_mono_ms() + ms)
+    store64(o + NET_TIMEOUT, deadline)
     atomic_store(o + NET_STREAM, h)
     serve_arm(h, o)
 
@@ -643,13 +647,16 @@ fn serve_idle_take(h int, c int) int
         serve_arm(h, o)
         return 0
     deadline := load64(o + NET_TIMEOUT)
+    # std.net.10: a new connection has until this deadline for its whole request, and so
+    # has a request whose first bytes are in: more bytes never move it.
+    begun := load64(o + NET_FLAGS).bit_and(SERVE_PENDING.bit_or(SERVE_FRESH)) != 0
     store64(o + NET_TIMEOUT, 5000)
     # std.net.46: a TLS handshake moves one flight per wake-up.
     if ts_handshaking(o)
         if not ts_serve_step(o)
             return 0
         if not ts_ready(o)
-            serve_park(h, o, SERVE_REQUEST_MS)
+            serve_park_until(h, o, deadline)
             return 0
     if net_fill(o) < 0
         serve_end(o)
@@ -660,8 +667,8 @@ fn serve_idle_take(h int, c int) int
     if req == 0
         return 0
     if req < 0
-        # Progress: the client has another SERVE_REQUEST_MS from now.
-        serve_park(h, o, SERVE_REQUEST_MS)
+        # A connection that waited idle starts its 10 seconds with the request's first bytes.
+        serve_park_until(h, o, if begun then deadline else time_mono_ms() + SERVE_REQUEST_MS)
         return 0
     ex := obj_new(16, 4)
     store64(ex, req)
