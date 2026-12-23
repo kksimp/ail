@@ -187,6 +187,10 @@ pub struct Light
     ## back by the ground, and one between them a mix by how far up its normal
     ## points (std.gfx3d.44).
     pub ground_color int? = none
+    ## How much of the sky's light shiny surfaces mirror, 0 for none: the
+    ## ambient light from where the mirrored line of sight points, by the
+    ## surface's `shine` and more at a flat angle (std.gfx3d.48).
+    pub mirror float = 0.0
 
 pub fn default_light() Light
     Light(dir: v3(-0.4, -0.8, -0.45).unit(), ambient: 0.35, diffuse: 0.65)
@@ -668,6 +672,12 @@ pub fn Camera.axes(self)(Vec3, Vec3)
     (v3(m[0], m[4], m[8]).unit(), v3(m[1], m[5], m[9]).unit())
 
 ## What one frame shows.
+## What a soaked surface loses of its color, and the shine and gloss it has at
+## least (std.gfx3d.49).
+pub WET_DARK := 0.3
+pub WET_SHINE := 0.5
+pub WET_GLOSS := 48.0
+
 pub struct Scene
     pub camera Camera
     pub items List[Instance]
@@ -683,6 +693,9 @@ pub struct Scene
     pub occlusion Occlusion? = none
     ## A glow around what is bright, over everything drawn (std.gfx3d.46).
     pub bloom Bloom? = none
+    ## How wet the weather has made things, 0 dry to 1 soaked: surfaces that
+    ## face up get darker, shinier and glossier (std.gfx3d.49).
+    pub wetness float = 0.0
     ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
     ## four numbers (std.gfx3d.41).
     pub time float = 0.0
@@ -716,12 +729,31 @@ pub fn Light.under(self) Vec3
         (sky % 256 - ground % 256).to_float() * k,
     )
 
+## What rain does to a surface whose unit normal has the height `up`, with
+## the scene's `wetness`: how much of its color is left, and its shine and gloss
+## (std.gfx3d.49).
+pub fn soaked(wetness float, up float, shine float, gloss float)(float, float, float)
+    wet := wetness.max(0.0).min(1.0) * up.max(0.0).min(1.0)
+    (1.0 - WET_DARK * wet, shine + (WET_SHINE - shine).max(0.0) * wet, gloss + (WET_GLOSS - gloss).max(0.0) * wet)
+
+## How much of the sky's light a surface mirrors and from how high up
+## (std.gfx3d.48): `facing` is its unit normal times the direction to the eye,
+## `up` the normal's height and `sight_up` that direction's. The first value
+## times `Light.mirror` times the surface's shine is the share, the second is 1
+## for the sky's color and 0 for the ground's.
+pub fn sky_mirror(facing float, up float, sight_up float, gloss float)(float, float)
+    grazing := 1.0 - facing.max(0.0)
+    twice := grazing * grazing
+    high := 0.5 + (2.0 * facing * up - sight_up) * (0.5 + 0.125 * gloss)
+    (0.25 + 0.75 * twice * twice * grazing, high.max(0.0).min(1.0))
+
 ## Whether drawing the scene needs where each pixel is in the world: it has
 ## point lights, a shiny item, a normal, roughness or emissive map, layers, or the scene has fog
 ## or a grade (std.gfx3d.21 to .24, .33, .34, .38 and .39).
 pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
         or self.light.ground_color != none
+        or self.wetness > 0.0
         or self.shadow_steps() > 1
         or self.fog != none
         or self.grade != none

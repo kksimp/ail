@@ -254,6 +254,7 @@ fn shade(
     grade gfx3d.Grade?,
     given gfx3d.Vec3,
     painted gfx3d.Color?,
+    wetness float = 0.0,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     mut lambert := light.diffuse * (if facing > 0.0 then facing else 0.0)
@@ -281,15 +282,30 @@ fn shade(
         r = r.pow(2.2)
         g = g.pow(2.2)
         b = b.pow(2.2)
-    if grade == none and light.points.len() == 0 and item.shine <= 0.0
+    if grade == none and light.points.len() == 0 and item.shine <= 0.0 and wetness <= 0.0
         return (byte_of(r * lit.x), byte_of(g * lit.y), byte_of(b * lit.z))
     unit := n.unit()
     sight := camera.towards(at)
-    added, mut mirrored := lamps(light.points, shine, gloss, unit, at, sight)
-    if shine > 0.0 and lambert > 0.0
+    # Rain: darker, shinier and glossier where the surface faces up
+    # (std.gfx3d.49).
+    left, glint, polish := gfx3d.soaked(wetness, unit.y, shine, gloss)
+    r = r * left
+    g = g * left
+    b = b * left
+    added, mut mirrored := lamps(light.points, glint, polish, unit, at, sight)
+    if light.mirror > 0.0 and glint > 0.0
+        # The sky's light, mirrored (std.gfx3d.48).
+        share, high := gfx3d.sky_mirror(unit.dot(sight), unit.y, sight.y, polish)
+        k := light.mirror * glint * share
+        mirrored = mirrored.plus(gfx3d.v3(
+            k * (light.ambient * sky.x - under.x * (1.0 - high)),
+            k * (light.ambient * sky.y - under.y * (1.0 - high)),
+            k * (light.ambient * sky.z - under.z * (1.0 - high)),
+        ))
+    if glint > 0.0 and lambert > 0.0
         # The sun's highlight is as shadowed as its light.
         toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
-        k := shine * lambert / facing * highlight(unit, toward, sight, gloss)
+        k := glint * lambert / facing * highlight(unit, toward, sight, polish)
         mirrored = mirrored.plus(sun.times(k))
     x := r * (lit.x + added.x) + mirrored.x
     y := g * (lit.y + added.y) + mirrored.y
@@ -523,6 +539,7 @@ fn fill_triangle(
     grade gfx3d.Grade?,
     painter gfx3d.Shader?,
     knobs List[float],
+    wetness float,
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -592,6 +609,7 @@ fn fill_triangle(
                 or fog != none
                 or grade != none
                 or painting
+                or wetness > 0.0
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
             # What a graded frame adds in linear light; any other adds it after.
@@ -633,6 +651,7 @@ fn fill_triangle(
                 grade,
                 given,
                 painted,
+                wetness: wetness,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -928,6 +947,7 @@ pub fn draw(
                     scene.grade,
                     painter,
                     knobs,
+                    scene.wetness,
                 )
     if block := creases
         occlude(mut px, depth, block, w, h)
