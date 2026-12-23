@@ -1,0 +1,190 @@
+## `rt.vec_rq80fz(blk)` (Q8_0) and `rt.vec_rq84fz` (Q4_0) on x86-64 with AVX-512 and AVX512-VNNI (`rt.zmm_ok`, type.bytes.98):
+## `rt.vec_rq80f`'s sums, fold and bits for 16 tokens in 512-bit registers, eight rows at a time (definition `rq8x_def_s` in
+## compiler/rt/native/rows_q8f.ail, the words of `blk` in compiler/rt/native/rows_q8fz.ail).
+##
+## A block of eight rows is made unsigned bytes in the scratch (Q8_0 plus 128, Q4_0's nibbles as they are), then each four
+## columns are a `vpbroadcastd` a row against the 64 bytes of 16 tokens, into sums started at `-128 xs` or `-8 xs`, `xs` a block's
+## sum of activations. The fold is `acc = fma(d, fma(sx, v, cx), acc)` in singles, `acc` in a register a row. The blocks go in
+## tiles of `Z8_TILE`, every row over one tile and then the next, so that a tile's activations stay in the first cache.
+##
+## rbx the scratch, rdi `cx - sx`, r12 a row's bytes, r15 three of them, r13 and r14 the tile's activations and first row, rbp the
+## blocks left; in a tile r8 the rows left, r11 their `acc`, r10 the block of row 0 and rax of row 4, rcx the blocks left, rsi, rdx
+## and r9 the block's activations, `sx` and start. zmm0 to zmm5 and zmm16 to zmm31 only, as `rt.vec_rq4kz`.
+use codegen
+
+## The scratch: the constant byte four times at 0, `sx` and the starts of the tile at 8 and 16, the tile's blocks at 24, the rows at
+## 32, the first row's place at 40, the starts' first at 48, then row `r`'s `d` as a single at `Z8_D + 4 r`, the byte 15 and the
+## shifts of Q4_0's halves (32 bytes each), row `r`'s weights at `Z8_W + 32 r` and `acc` at `Z8_ACC + 64 r`.
+Z8_D := 128
+Z8_M := 160
+Z8_SH := 192
+Z8_W := 256
+Z8_ACC := 512
+Z8_TILE := 16
+
+fn is_rq8kz_kernel(name str) bool
+    name == "rt.vec_rq80fz" or name == "rt.vec_rq84fz"
+
+fn gen_rq8kz_kernel(mut a Asm, name str)
+    q4 := name == "rt.vec_rq84fz"
+    sbb := if q4 then 18 else 34
+    saved := [RBX, RBP, 12, 13, 14, 15]
+    for r in saved
+        a.push(r)
+    a.mov_rm(RBX, at(RDI, 80))
+    a.mov_ri(RAX, if q4 then 134744072 else 2155905152)
+    a.mov32_mr(at(RBX, 0), RAX)
+    a.mov_ri(RAX, if q4 then 1085102592571150095 else -9187201950435737472)
+    for i in 0..4
+        a.mov_mr(at(RBX, Z8_M + 8 * i), RAX)
+    a.mov_ri(RAX, 0)
+    a.mov_mr(at(RBX, Z8_SH), RAX)
+    a.mov_mr(at(RBX, Z8_SH + 8), RAX)
+    a.mov_ri(RAX, 17179869188)
+    a.mov_mr(at(RBX, Z8_SH + 16), RAX)
+    a.mov_mr(at(RBX, Z8_SH + 24), RAX)
+    a.mov_rm(RBP, at(RDI, 8))
+    a.mov_rm(F13, at(RDI, 24))
+    a.mov_rm(F14, at(RDI, 0))
+    a.mov_rm(F12, at(RDI, 64))
+    a.lea(F15, at_index(F12, F12, 2, 0))
+    a.mov_rm(R9, at(RDI, 88))
+    a.mov_mr(at(RBX, 16), R9)
+    a.mov_rm(RAX, at(RDI, 32))
+    a.mov_mr(at(RBX, 8), RAX)
+    a.mov_rm(R8, at(RDI, 16))
+    a.mov_mr(at(RBX, 32), R8)
+    a.push(RDI)
+    a.mov_rm(RDI, at(RDI, 40))
+    a.alu_rr("sub", RDI, RAX)
+    rq8kz_starts(mut a, q4)
+    a.zpxord(0, 0, 0)
+    a.lea(R11, at(RBX, Z8_ACC))
+    zero := a.label()
+    a.bind(zero)
+    a.zstore(at(R11, 0), 0)
+    a.alu_ri("add", R11, 64)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, zero)
+    a.vmovdqu_rm(1, 3, at(RBX, Z8_M))
+    tile := a.label()
+    row := a.label()
+    top := a.label()
+    a.bind(tile)
+    a.mov_rr(RAX, RBP)
+    a.mov_ri(RDX, Z8_TILE)
+    a.alu_rr("cmp", RAX, RDX)
+    a.cmov_rr(CC_G, RAX, RDX)
+    a.mov_mr(at(RBX, 24), RAX)
+    a.mov_rm(R8, at(RBX, 32))
+    a.mov_rr(R10, F14)
+    a.lea(R11, at(RBX, Z8_ACC))
+    a.bind(row)
+    for r in 0..8
+        a.zload(24 + r, at(R11, 64 * r))
+    a.mov_mr(at(RBX, 40), R10)
+    a.lea(RAX, at_index(R10, F12, 4, 0))
+    a.mov_rr(RSI, F13)
+    a.mov_rm(RDX, at(RBX, 8))
+    a.mov_rm(R9, at(RBX, 16))
+    a.mov_rm(RCX, at(RBX, 24))
+    a.bind(top)
+    rq8kz_block(mut a, q4)
+    a.alu_ri("add", R10, sbb)
+    a.alu_ri("add", RAX, sbb)
+    a.alu_ri("add", RSI, 512)
+    a.alu_ri("add", RDX, 64)
+    a.alu_ri("add", R9, 64)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, top)
+    for r in 0..8
+        a.zstore(at(R11, 64 * r), 24 + r)
+    a.mov_rm(R10, at(RBX, 40))
+    a.lea(R10, at_index(R10, F12, 8, 0))
+    a.alu_ri("add", R11, 512)
+    a.alu_ri("sub", R8, 8)
+    a.jcc(CC_NE, row)
+    a.alu_mi("add", at(RBX, 8), 64 * Z8_TILE)
+    a.alu_mi("add", at(RBX, 16), 64 * Z8_TILE)
+    a.alu_ri("add", F13, 512 * Z8_TILE)
+    a.alu_ri("add", F14, sbb * Z8_TILE)
+    a.alu_ri("sub", RBP, Z8_TILE)
+    a.jcc(CC_G, tile)
+    # Each row's 16 singles to its doubles out.
+    a.pop(RDI)
+    a.mov_rm(RDX, at(RDI, 48))
+    a.mov_rm(R8, at(RBX, 32))
+    a.lea(R11, at(RBX, Z8_ACC))
+    out := a.label()
+    a.bind(out)
+    for h in 0..2
+        a.zcvtps2pd_m(0, at(R11, 32 * h))
+        a.zstore(at(RDX, 64 * h), 0)
+    a.alu_ri("add", R11, 64)
+    a.alu_ri("add", RDX, 128)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, out)
+    a.vzeroupper()
+    for i in 0..saved.len()
+        a.pop(saved[saved.len() - 1 - i])
+    a.ret()
+
+## Every block's starts, `-k xs` of its 16 tokens (`k` 128 or 8), at r9 (moved past them).
+fn rq8kz_starts(mut a Asm, _q4 bool)
+    a.zbcastd_m(4, at(RBX, 0))
+    a.zpxord(5, 5, 5)
+    a.mov_rr(RSI, F13)
+    a.mov_rr(RCX, RBP)
+    top := a.label()
+    a.bind(top)
+    a.zpxord(2, 2, 2)
+    for m in 0..8
+        a.zpdpbusd_m(2, 4, at(RSI, 64 * m))
+    a.zpsubd(2, 5, 2)
+    a.zstore(at(R9, 0), 2)
+    a.alu_ri("add", RSI, 512)
+    a.alu_ri("add", R9, 64)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, top)
+
+## Byte `o` of row `r`'s block.
+fn rq8kz_row(r int, o int) Mem
+    b := if r < 4 then R10 else RAX
+    match r % 4
+        0 => at(b, o)
+        1 => at_index(b, F12, 1, o)
+        2 => at_index(b, F12, 2, o)
+        _ => at_index(b, F15, 1, o)
+
+## One block of eight rows: `d`, the unsigned weights, the sums in zmm16 up and the fold into zmm24 up.
+fn rq8kz_block(mut a Asm, q4 bool)
+    # The weights two tiles on: the rows lie too far apart for the hardware's prefetch.
+    if q4
+        a.vmovdqu_rm(1, 5, at(RBX, Z8_SH))
+    a.vpxor(0, 1, 1, 1)
+    for r in 0..8
+        a.prefetch(rq8kz_row(r, 1088), 1)
+        a.q8r_pinsrw(1, rq8kz_row(r, 0), r)
+        if q4
+            a.vbroadcasti128_rm(0, rq8kz_row(r, 2))
+            a.vpsrlvd256(0, 0, 5)
+            a.vint_rr(1, 1, 219, 0, 0, 3)
+        else
+            a.vpxor_m(1, 0, 3, rq8kz_row(r, 2))
+        a.vmovdqu_mr(1, at(RBX, Z8_W + 32 * r), 0)
+    a.vcvtph2ps_y(1, 1)
+    a.vmovdqu_mr(1, at(RBX, Z8_D), 1)
+    a.zload(0, at(R9, 0))
+    for r in 0..8
+        a.zmov(16 + r, 0)
+    for m in 0..8
+        a.zload(1, at(RSI, 64 * m))
+        for r in 0..8
+            a.zbcastd_m(2, at(RBX, Z8_W + 32 * r + 4 * m))
+            a.zpdpbusd(16 + r, 2, 1)
+    a.zload(4, at(RDX, 0))
+    a.zload(5, at_index(RDX, RDI, 1, 0))
+    for r in 0..8
+        a.zcvtdq2ps(16 + r, 16 + r)
+        a.zfmadd213ps(16 + r, 4, 5)
+        a.zfmadd231ps_b(24 + r, 16 + r, at(RBX, Z8_D + 4 * r))

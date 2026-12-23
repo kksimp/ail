@@ -26,14 +26,19 @@ fn rxsk_def(blk int)
             mut acc := 0.0
             for b in 0..nb
                 bp := w + rb * r + 136 * b
-                mut sumi := 0
-                for j in 0..8
-                    mut dot := 0
-                    for i in 0..32
-                        dot = dot + bq_iq4_w(10, bp, j, i) * bmq_x(x, tw, l, 256 * b + 32 * j + i)
-                    sumi = sumi + (rxsk_ls(bp, j) - 32) * dot
+                sumi := rxsk_isum(bp, x, tw, l, b)
                 acc = acc + loadf(sx + 8 * (b * tw + l)) * (rows_f16(bp) * sumi.to_float())
             storef(out + 8 * (r * tw + l), acc)
+
+## The super-block at `bp`'s exact sum against lane `l` of super-block `b` of the activations at `x` (`tw` lanes).
+fn rxsk_isum(bp int, x int, tw int, l int, b int) int
+    mut sumi := 0
+    for j in 0..8
+        mut dot := 0
+        for i in 0..32
+            dot = dot + bq_iq4_w(10, bp, j, i) * bmq_x(x, tw, l, 256 * b + 32 * j + i)
+        sumi = sumi + (rxsk_ls(bp, j) - 32) * dot
+    sumi
 
 ## The 6-bit scale `ls` of block `j` of the IQ4_XS super-block at `sb`.
 fn rxsk_ls(sb int, j int) int
@@ -122,6 +127,21 @@ fn rows_xsk(
         store64(yq, load64(yq) + 4 * quads)
         if r0 + 4 * quads < r1
             rows_xsk(ys, w, wo, xt, sx, nb, k, tw0, r0 + 4 * quads, r1)
+        return
+    # Sixteen lanes: rows in eights in 512-bit registers where the CPU has them (rows_q6kz.ail), the rest below.
+    if tw0 == 16 and r1 - r0 >= 8 and zmm_on()
+        n := (r1 - r0) / 8 * 8
+        rows_xskz(
+            ys,
+            str_addr(w) + 16 + wo + 136 * nb * r0,
+            str_addr(xt) + 16,
+            load64(list_addr(sx) + 16),
+            nb,
+            k,
+            n,
+        )
+        if r0 + n < r1
+            rows_xsk(ys, w, wo, xt, sx, nb, k, tw0, r0 + n, r1)
         return
     tw := tw0.max(4)
     xn := if tw0 == 1 then 1024 * nb else 0
