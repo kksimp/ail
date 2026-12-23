@@ -534,6 +534,82 @@ pub fn Scene.graded(self)(float, float)
         Tone.Filmic => 3.0
     (g.exposure, number)
 
+## One particle (std.gfx3d.40): a square of side `size` in the world, centered
+## `at`, that faces the camera.
+pub struct Particle
+    pub at Vec3
+    pub size float
+    pub color int = 0xffffff
+    pub alpha float = 1.0
+
+## Particles drawn alike (std.gfx3d.40): with `texture`, or plain squares. With
+## `add` their light adds to what is behind, as fire and sparks do.
+pub struct Particles
+    pub points List[Particle]
+    pub texture int? = none
+    pub add bool = false
+
+## The bytes of one particle's record.
+pub PARTICLE_BYTES := 48
+
+## What a renderer draws of one group: which texture, how it blends and how many
+## records it has.
+pub struct Sparks
+    pub texture int?
+    pub add bool
+    pub count int
+
+## The records of every group for a renderer, and the groups that have any. A
+## record is 12 32-bit floats: center and size; the color and alpha; the fog's
+## color times the share of it that the particle takes (none for a group that
+## adds), and the share left to the particle. Each group goes farthest first.
+pub fn Scene.sparks(self)(List[u8], List[Sparks])
+    mut records := List[u8]()
+    mut groups := List[Sparks]()
+    eye := self.camera.eye()
+    for group in self.particles
+        mut order := [
+            i
+            for i in 0..group.points.len() if group.points[i].size > 0.0
+                and group.points[i].alpha > 0.0
+        ]
+        if order.len() == 0
+            continue
+        order.sort(by: |i| 0.0 - self.camera.depth_of(group.points[i].at))
+        for i in order
+            p := group.points[i]
+            mut taken := 0.0
+            mut haze := 0
+            if fog := self.fog
+                if from := eye
+                    far := (p.at.minus(from).length() - fog.start).max(0.0)
+                    thick := fog.density * (0.0 - fog.falloff * p.at.y.max(0.0)).exp()
+                    taken = 1.0 - (0.0 - thick * far).exp()
+                    haze = fog.color
+            shown := if group.add then 0.0 else taken / 255.0
+            for v in [
+                p.at.x,
+                p.at.y,
+                p.at.z,
+                p.size,
+                (p.color / 65536 % 256).to_float() / 255.0,
+                (p.color / 256 % 256).to_float() / 255.0,
+                (p.color % 256).to_float() / 255.0,
+                p.alpha.min(1.0),
+                (haze / 65536 % 256).to_float() * shown,
+                (haze / 256 % 256).to_float() * shown,
+                (haze % 256).to_float() * shown,
+                1.0 - taken,
+            ]
+                records.push_f32_le(v)
+        groups.push(Sparks(texture: group.texture, add: group.add, count: order.len()))
+    (records, groups)
+
+## The camera's right and up directions in the world, of length 1.
+pub fn Camera.axes(self)(Vec3, Vec3)
+    m := self.view_proj.m
+    (v3(m[0], m[4], m[8]).unit(), v3(m[1], m[5], m[9]).unit())
+
 ## What one frame shows.
 pub struct Scene
     pub camera Camera
@@ -544,6 +620,8 @@ pub struct Scene
     pub fog Fog? = none
     ## Linear light and tone mapping; `none` adds screen values as they are.
     pub grade Grade? = none
+    ## Drawn after the items, in this order (std.gfx3d.40).
+    pub particles List[Particles] = []
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)

@@ -823,7 +823,83 @@ pub fn draw(
                     scene.fog,
                     scene.grade,
                 )
+    sparkle(mut px, depth, scene, textures, w, h)
     px
+
+## Draws the scene's particles over the items (std.gfx3d.40): each a rectangle
+## on the screen at one depth, hidden by what is nearer and hiding nothing.
+fn sparkle(
+    mut px List[u8],
+    depth List[float],
+    scene gfx3d.Scene,
+    textures List[gfx3d.Texture],
+    w int,
+    h int,
+)
+    records, groups := scene.sparks()
+    if groups.len() == 0
+        return
+    right, up := scene.camera.axes()
+    m := scene.camera.view_proj.m
+    packed := bytes.from_list(records)
+    mut n := 0
+    for group in groups
+        tex := picture_of(textures, group.texture)
+        for _ in 0..group.count
+            values := [packed.f32_le(n * gfx3d.PARTICLE_BYTES + k * 4) for k in 0..12]
+            n += 1
+            half := values[3] * 0.5
+            center := gfx3d.v3(values[0], values[1], values[2])
+            mid := clip_of(m, center)
+            # The square faces the camera, so all of it is at its center's depth.
+            if mid.3 <= 0.0 or mid.2 < 0.0 or mid.2 > mid.3
+                continue
+            z := mid.2 / mid.3
+            a := clip_of(m, center.minus(right.times(half)).plus(up.times(half)))
+            c := clip_of(m, center.plus(right.times(half)).minus(up.times(half)))
+            left := (a.0 / a.3 + 1.0) * 0.5 * w.to_float()
+            top := (1.0 - a.1 / a.3) * 0.5 * h.to_float()
+            wide := (c.0 / c.3 + 1.0) * 0.5 * w.to_float() - left
+            tall := (1.0 - c.1 / c.3) * 0.5 * h.to_float() - top
+            if not (wide > 0.0 and tall > 0.0)
+                continue
+            mut level := 0.0
+            if picture := tex
+                across := picture.levels[0].width.to_float() / wide
+                down := picture.levels[0].height.to_float() / tall
+                level = level_of((across * across).max(down * down))
+            for y in pixel(top - 0.5, h)..pixel(top + tall + 0.5, h)
+                v := (y.to_float() + 0.5 - top) / tall
+                if v < 0.0 or v >= 1.0
+                    continue
+                for x in pixel(left - 0.5, w)..pixel(left + wide + 0.5, w)
+                    u := (x.to_float() + 0.5 - left) / wide
+                    at := y * w + x
+                    if u < 0.0 or u >= 1.0 or z >= depth[at]
+                        continue
+                    mut texel := gfx3d.v3(1.0, 1.0, 1.0)
+                    mut alpha := values[7]
+                    if picture := tex
+                        texel = sample(picture, u, v, level)
+                        alpha *= sample_alpha(picture, u, v, level)
+                    keep := values[11]
+                    shown := [
+                        byte_of(texel.x * values[4] * keep + values[8]),
+                        byte_of(texel.y * values[5] * keep + values[9]),
+                        byte_of(texel.z * values[6] * keep + values[10]),
+                    ]
+                    for k, color in shown.enumerate()
+                        under := px[at * 4 + k]
+                        if group.add
+                            sum := under.to_int()
+                                + (color.to_int().to_float() * alpha + 0.5).to_int()
+                            px[at * 4 + k] = sum.min(255).to_u8()
+                        else
+                            px[at * 4 + k] = mix(color, under, alpha)
+
+## `p` in clip space: x, y, z and w.
+fn clip_of(m List[float], p gfx3d.Vec3)(float, float, float, float)
+    (m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12], m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13], m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14], m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15])
 
 ## The number in `scene.items` of the nearest instance under the pixel
 ## position `x`, `y` of a `w` by `h` view, or `none` (std.gfx3d.6). Triangles

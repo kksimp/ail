@@ -91,6 +91,7 @@ fn main() ! render.RenderError
     ground(mut r)?
     foggy(mut r)?
     graded(mut r)?
+    particled(mut r)?
 
 ## A bar stood up by pitch and roll, a camera that circles it, and a mesh
 ## replaced and removed (std.gfx3d.19, .20).
@@ -515,6 +516,29 @@ fn graded(mut r render.Renderer) ! render.RenderError
         print(at_pixel(img, 32, 32))
     exposure, tone := scene.graded()
     print("{exposure} {tone}")
+
+## A red particle over grey: whole, half see-through, added, behind the box,
+## and then the counts of its records (std.gfx3d.40).
+fn particled(mut r render.Renderer) ! render.RenderError
+    mesh := r.add_mesh(gfx3d.box(2.0, 2.0, 0.1))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.05), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    item := gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x404040)
+    mut scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
+    front := gfx3d.v3(0.0, 0.0, 1.0)
+    for group in [
+        gfx3d.Particles(points: [gfx3d.Particle(at: front, size: 0.5, color: 0xff0000)]),
+        gfx3d.Particles(points: [gfx3d.Particle(at: front, size: 0.5, color: 0xff0000, alpha: 0.5)]),
+        gfx3d.Particles(points: [gfx3d.Particle(at: front, size: 0.5, color: 0x800000)], add: true),
+        gfx3d.Particles(points: [gfx3d.Particle(at: gfx3d.v3(0.0, 0.0, -1.0), size: 0.5)]),
+    ]
+        scene.particles = [group]
+        img := r.render(scene, 64, 64)?
+        print(at_pixel(img, 32, 32))
+    records, groups := scene.sparks()
+    print("{records.len() / gfx3d.PARTICLE_BYTES} {groups.len()}")
+    right, up := cam.axes()
+    print("{right.x:.1} {up.y:.1}")
 
 ## The floor under a floating box is lit by the ambient light alone when the
 ## light casts shadows (std.gfx3d.14).

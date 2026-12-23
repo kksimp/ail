@@ -272,6 +272,16 @@ are linear amounts. The sum is multiplied by `exposure`, fitted by `tone`
 background stays as given. Without a `grade` pictures are as before.
 *(ADR 1692)*
 
+**std.gfx3d.40** — `Scene.particles` are groups drawn after the items, in the
+list's order. Each `Particle` is a square of side `size` centered `at`, facing
+the camera, in its `color` and `alpha` times its group's `texture` (color and
+alpha), unlit, hidden by nearer surfaces and hiding none. A group's particles
+are drawn farthest first, laid over what is behind by their alpha, or with `add`
+added to it times their alpha. Fog applies by the particle's center (an adding
+particle fades with it); a `grade` and shadows do not. A particle without size
+or alpha, or one whose center is outside the camera's near and far, is not
+drawn. *(ADR 1692)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -535,6 +545,18 @@ fn main()
     ground.weights = r.add_weights(splat)
     ground.tile = 16.0
     print(ground.layers != none)
+```
+
+```ail rules=std.gfx3d.40
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 10.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.6)
+    mut world := gfx3d.scene(cam, [], 0x102030)
+    spark := gfx3d.Particle(at: gfx3d.v3(0.0, 1.0, 0.0), size: 0.2, color: 0xff8020)
+    world.particles = [gfx3d.Particles(points: [spark], add: true)]
+    _, groups := world.sparks()
+    print(groups.len())
 ```
 
 ```ail rules=std.gfx3d.39

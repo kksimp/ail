@@ -665,6 +665,70 @@ fn toned(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         number := scene.graded().1
         print("graded (tone {number}): {off} of 65536 pixels differ {off < 3000}")
 
+## Particles (std.gfx3d.40): see-through and adding ones, textured and plain,
+## before, behind and among blocks, in fog.
+fn sparked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(30.0, 0.2, 30.0))
+    _ := cpu.add_mesh(gfx3d.box(30.0, 0.2, 30.0))
+    block := gpu.add_mesh(gfx3d.box(2.0, 4.0, 2.0))
+    _ := cpu.add_mesh(gfx3d.box(2.0, 4.0, 2.0))
+    mut dot := List[u8]()
+    for y in 0..32
+        for x in 0..32
+            far := ((x - 16) * (x - 16) + (y - 16) * (y - 16)).to_float().sqrt()
+            dot.extend([
+                255.to_u8(),
+                255.to_u8(),
+                255.to_u8(),
+                (255 - (far * 16.0).to_int()).max(0).to_u8(),
+            ])
+    round := image.image(32, 32, bytes.from_list(dot)) else err
+        return render.RenderError(why: err.why)
+    soft_dot := gpu.add_texture(round)
+    _ := cpu.add_texture(round)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    items := [
+        gfx3d.Instance(mesh: floor, at: origin, color: 0x608040),
+        gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 2.0, 0.0), color: 0xc06040),
+    ]
+    mut smoke := List[gfx3d.Particle]()
+    mut fire := List[gfx3d.Particle]()
+    for n in 0..40
+        turn := n.to_float() * 0.7
+        at := gfx3d.v3(turn.cos() * 4.0, 0.5 + n.to_float() * 0.12, turn.sin() * 4.0)
+        smoke.push(gfx3d.Particle(at: at, size: 1.5, color: 0xd0d0d0, alpha: 0.6))
+        fire.push(gfx3d.Particle(at: at.plus(gfx3d.v3(0.0, 2.0, 0.0)), size: 0.8, color: 0xff8020))
+    cam := gfx3d.camera(gfx3d.v3(3.0, 6.0, 12.0), gfx3d.v3(0.0, 2.0, 0.0), 55.0, 1.0)
+    mut scene := gfx3d.Scene(
+        camera: cam,
+        items: items,
+        light: gfx3d.default_light(),
+        background: 0x203040,
+    )
+    scene.particles = [
+        gfx3d.Particles(points: smoke, texture: soft_dot),
+        gfx3d.Particles(points: fire, add: true),
+    ]
+    scene.fog = gfx3d.Fog(color: 0x203040, density: 0.05, start: 10.0)
+    plain := gfx3d.Scene(
+        camera: cam,
+        items: items,
+        light: gfx3d.default_light(),
+        background: 0x203040,
+    )
+    a := gpu.render(scene, 256, 256)?
+    b := cpu.render(scene, 256, 256)?
+    c := gpu.render(plain, 256, 256)?
+    mut off := 0
+    mut covered := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(a.pixel(x, y), b.pixel(x, y))
+                off += 1
+            if not alike(a.pixel(x, y), c.pixel(x, y))
+                covered += 1
+    print("particles: {off} of 65536 pixels differ, {covered} drawn on {off < 3000 and covered > 3000}")
+
 ## What emissive maps cost: a shadowed town of 400 blocks at 1280 by 800, the
 ## GPU's time with none and with one on every block and the ground.
 fn glow_cost(mut gpu render.Renderer) ! render.RenderError
@@ -843,6 +907,7 @@ fn main() ! render.RenderError
     splatted(mut gpu, mut cpu)?
     hazy(mut gpu, mut cpu)?
     toned(mut gpu, mut cpu)?
+    sparked(mut gpu, mut cpu)?
     glow_cost(mut gpu)?
     repainted(mut gpu)?
     first := gpu.add_mesh(gfx3d.extrude(region(0), 0.2))
