@@ -319,6 +319,8 @@ fn serve_head(p int, end int, req int, st int) int
         name := http_lower(p + at, colon - at)
         value := os_str_from(p + vs, ve - vs)
         old := map_find(headers, str_addr(name))
+        if old != 0 and name == "host"
+            return serve_bad(st, 400, "a request has one Host header")
         if old == 0
             map_set(headers, str_addr(name), str_addr(value))
         else
@@ -335,6 +337,8 @@ fn serve_head(p int, end int, req int, st int) int
     te := map_find(headers, str_addr("transfer-encoding"))
     cl := map_find(headers, str_addr("content-length"))
     mut chunked := false
+    if te != 0 and not http11
+        return serve_bad(st, 400, "an HTTP/1.0 request has no Transfer-Encoding")
     if te != 0
         tv := str_addr(str_at(load64(te + 16)))
         if http_ieq(tv + 16, load64(tv), "chunked")
