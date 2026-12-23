@@ -5,7 +5,8 @@
 # the default mode only and says so), then runs each against its golden in
 # tests/native/golden with AIL_GC_VERIFY=snapshot, which re-marks the heap
 # after every mark and fails on a reachable object left unmarked. Each program
-# runs at the default thread count and at AIL_THREADS=1, with the default heap
+# runs at the default thread count, at AIL_THREADS=1 and at twice the cores (a
+# thread holding mark work then waits for a core), with the default heap
 # goal and with AIL_GC_GROWTH=25 (a collection each time a quarter of the live
 # bytes is allocated, so marks overlap more of the program). First it checks
 # that the check works: AIL_GC_VERIFY=snapshot-drop must fail.
@@ -17,6 +18,7 @@ set -u
 cd "$(dirname "$0")/../.."
 pat=${1:-.}
 limit=${LIMIT:-120}
+over=$(($(getconf _NPROCESSORS_ONLN) * 2))
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fail=0
@@ -76,9 +78,9 @@ for mode in "${modes[@]}"; do
     fi
     want_status=0
     [ -f "tests/native/golden/$s.status" ] && want_status=$(tr -d '[:space:]' <"tests/native/golden/$s.status")
-    for threads in default 1; do
+    for threads in default 1 "$over"; do
       for growth in default 25; do
-        if [ "$threads" = 1 ]; then export AIL_THREADS=1; else unset AIL_THREADS; fi
+        if [ "$threads" = default ]; then unset AIL_THREADS; else export AIL_THREADS="$threads"; fi
         if [ "$growth" = 25 ]; then export AIL_GC_GROWTH=25; else unset AIL_GC_GROWTH; fi
         AIL_GC_VERIFY=snapshot run_one "$exe" "$s"
         runs=$((runs + 1))

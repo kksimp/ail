@@ -100,7 +100,7 @@ names (so `Other`), is skipped. *(ADR 0838, ADR 1068)*
 implements `App`, start the
 host, send the first view, and wait for the host's first line. Then each
 event goes to `a.update`, and the view is sent again when its line differs
-from the last one sent. A `close` event is passed to `update`, then the
+from the last one sent (std.app.54 says when events that wait are joined). A `close` event is passed to `update`, then the
 program closes the host's input, copies the host's standard error to its
 own, waits for the host, and returns. The program's own standard output is
 free for `print`. `AppError` is `error struct AppError { kind AppKind,
@@ -484,6 +484,20 @@ none. The host has no part in it.
 `match` on one ends with a `_` arm: `_` there never warns, and it may follow arms
 for every variant. A `match` without `_` still builds and warns, with the arm as
 its fix (`expr.match.3`). *(ADR 1666)*
+
+**std.app.54** — `run` keeps up with events that come faster than the view can be built.
+
+- While more events wait after an `update`, `run` handles them before it builds the view, and
+  still builds one at least every 16 ms. What `update` asks for (`measures`, `lines`, `popup`,
+  `pick`, `menu_bar`) is done after each event, as before.
+- A run of waiting `move` events with the same `id`, `text` and modifiers reaches `update` as one,
+  the last. A run of `scroll` events likewise, its `dx` and `dy` added up. Another event between
+  two of them ends the run, so the order of events stays.
+- A view equal to the last one is not written out again (std.app.9).
+
+`trait App` has `every_move(self) bool` (default `false`). While it is `true`, no `move` events
+are joined, so an app that draws along the pointer's path gets every one the host sends, however
+far behind it is. `script` and `step` join nothing. *([ADR 1700](../decisions/1700-std-app-event-backlog.md))*
 
 ## Examples
 

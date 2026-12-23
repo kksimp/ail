@@ -1,0 +1,33 @@
+# Objects that repeat the keys of the value before (json.parse.1): a key is taken as it is written,
+# whatever an earlier object had at that place. Then short and long strings written back (json.print.1).
+
+fn show(text str)
+    if d := parse_json(text)
+        print(d.to_text())
+    else e
+        print("at {e.at}: {e.message}")
+
+fn main() !
+    show("[\{\"id\":1,\"name\":\"a\"},\{\"id\":2,\"name\":\"b\"},\{\"name\":\"c\",\"id\":3}]")
+    show("[\{\"ab\":1},\{\"a\":2},\{\"abc\":3},\{\"ab\":4},\{},\{\"\":5},\{\"\":6}]")
+    show("[\{\"a\\\"b\":1},\{\"a\":2},\{\"a\\\"b\":3},\{\"a\\nb\":4},\{\"a\\u0062\":5},\{\"ab\":6}]")
+    show("[\{\"né\":1},\{\"né\":2},\{\"ne\":3}]")
+    show("\{\"x\":\{\"w\":1,\"h\":2},\"y\":\{\"w\":3,\"h\":4},\"z\":\{\"h\":5}}")
+    show("[[\{\"k\":[\{\"m\":1}]}],[\{\"k\":[\{\"m\":2},\{\"m\":3}]}]]")
+    show("[\{\"id\":1},\{\"id\" 2}]")
+    show("[\{\"id\":1},\{\"id")
+    show("[\{\"id\":1},\{\"id\t\":2}]")
+    for n in [0, 1, 15, 16, 17, 40]
+        s := "x".repeat(n)
+        quote := "\""
+        slash := "\\"
+        line := "\n"
+        ctrl := "\u{1}"
+        for t in [s, "{s}{quote}", "{line}{s}", "{s}{slash}{s}", "{s}é", "{s}{ctrl}"]
+            doc := Json.Str(t)
+            text := doc.to_text()
+            back := parse_json(text)?.as_str() else ""
+            if back != t
+                print("differs: {n}")
+        tail := "\t\u{1}\""
+        print(Json.Str("{s}{tail}").to_text())

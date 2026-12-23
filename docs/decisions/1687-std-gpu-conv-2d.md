@@ -101,7 +101,54 @@ CUDA and Vulkan now take the plain tiles of [ADR 1682](1682-std-gpu-dense.md), b
 | 3x3, 8x336, 384 to 768 | 768 | 5.17 | 4.52 | 4.59 | 3.50 | 3.57 | **2.54** | 3.67 |
 | 3x1 stride 2, 3000x1, 1280 to 1280 | 1280 | 5.45 | 4.77 | 5.26 | 3.76 | 4.06 | **2.93** | 4.25 |
 
-So 32 rows take 256 x 32, up to 64 take 64 x 64, and more take 128 x 128, with 128 x 64 between 65 and 192 rows on CUDA. `half` keeps its SIMD-group tile, which is
-tensor cores, on CUDA for up to 32 rows and for 65 to 128 (64 by 32); elsewhere off Metal it is f32 and faster than it was. For the one shape
+So 32 rows take 256 x 32, up to 64 take 64 x 64, and more take 128 x 128, with 128 x 64 between 65 and 192 rows on CUDA. (`half` kept
+its SIMD-group tile on CUDA for up to 32 rows and for 65 to 128 until the tensor-core tile below.) For the one shape
 of 32 rows Vulkan is 0.09 ms slower than before. A convolution along one side is still a little faster in `conv_win_f32` on CUDA
 between 65 and 384 rows. Metal keeps its tiles.
+
+### Tensor cores: `half` and `split` (2026-12-23, kksimp/ail#2988)
+
+`half` and `split` take the cooperative matrices of [ADR 1682](1682-std-gpu-dense.md)'s tensor-core product on CUDA and Vulkan, with the gathering of
+activations and weights unchanged (`tilec_begin.h`, `tilec_step.h`, `tilec_end.h`). One tile serves any number of rows. The same card, `conv2dbench.ail`,
+milliseconds. f16 weights, tiles as tokens x rows x columns a step; "f16" is the plain f32 tile that `split` replaces:
+
+| CUDA | f16 | `split` 64 x 64 x 32 | `split` 64 x 128 x 32 | `split` 128 x 64 x 16 | `half` 64 x 64 x 32 | `half` 128 x 64 x 16 | 1-D |
+|---|---|---|---|---|---|---|---|
+| 3x3 180x180 64 to 32 | 0.52 | 0.40 | 0.99 | 0.37 | 0.33 | 0.31 | 0.95 |
+| 3x3 180x180 192 to 64 | 2.25 | 1.13 | 2.72 | 1.11 | 0.93 | 0.97 | 3.19 |
+| 8x1 stride 4, 2048x336 4 to 48 | 0.37 | 0.44 | 1.18 | 0.41 | 0.42 | 0.40 | 0.35 |
+| 8x1 stride 4, 512x336 48 to 96 | 1.09 | 0.73 | 1.06 | 0.72 | 0.62 | 0.61 | 0.84 |
+| 8x1 stride 4, 128x336 96 to 192 | 0.92 | 0.52 | 0.86 | 0.51 | 0.43 | 0.41 | 0.83 |
+| 8x1 stride 4, 32x336 192 to 384 | 1.04 | 0.49 | 0.68 | 0.58 | 0.41 | 0.46 | 0.83 |
+| 3x3 8x336 384 to 768 | 3.15 | 1.95 | 2.71 | 1.81 | 1.64 | 1.43 | 3.68 |
+| 3x3 32x336 192 to 384 | 3.17 | 1.78 | 2.63 | 1.74 | 1.50 | 1.39 | 2.60 |
+| 3x3 128x336 96 to 192 | 3.21 | 1.86 | 3.08 | 1.75 | 1.56 | 1.40 | 3.15 |
+| 3x3 512x336 48 to 96 | 4.03 | 2.78 | 3.64 | 2.56 | 2.39 | 2.09 | 3.18 |
+| 8x1 up 4, 8x336 384 to 192 | 1.04 | 0.56 | 0.84 | 0.58 | 0.48 | 0.48 | 1.36 |
+| 3x1 3000x1 128 to 1280 | 0.95 | 0.48 | 0.70 | 0.51 | 0.42 | 0.42 | 0.58 |
+| 3x1 stride 2, 3000x1 1280 to 1280 | 3.36 | 2.13 | 3.18 | 2.22 | 1.79 | 1.72 | 3.61 |
+
+| Vulkan | f16 | `split` 64 x 64 x 32 | `split` 64 x 128 x 32 | `split` 128 x 64 x 16 | `half` 64 x 64 x 32 | `half` 128 x 64 x 16 | 1-D |
+|---|---|---|---|---|---|---|---|
+| 3x3 180x180 64 to 32 | 0.54 | 0.27 | 0.45 | 0.28 | 0.22 | 0.25 | 0.94 |
+| 3x3 180x180 192 to 64 | 2.05 | 0.70 | 5.18 | 0.75 | 0.65 | 0.65 | 3.34 |
+| 8x1 stride 4, 2048x336 4 to 48 | 0.33 | 0.31 | 0.53 | 0.27 | 0.28 | 0.26 | 0.39 |
+| 8x1 stride 4, 512x336 48 to 96 | 0.89 | 0.45 | 0.69 | 0.40 | 0.40 | 0.38 | 0.94 |
+| 8x1 stride 4, 128x336 96 to 192 | 0.91 | 0.34 | 0.52 | 0.32 | 0.30 | 0.27 | 0.93 |
+| 8x1 stride 4, 32x336 192 to 384 | 0.91 | 0.34 | 0.52 | 0.30 | 0.31 | 0.25 | 0.98 |
+| 3x3 8x336 384 to 768 | 2.76 | 1.13 | 1.40 | 1.05 | 0.96 | 0.79 | 3.80 |
+| 3x3 32x336 192 to 384 | 2.44 | 1.03 | 1.39 | 0.96 | 0.88 | 0.84 | 2.74 |
+| 3x3 128x336 96 to 192 | 2.83 | 1.02 | 1.40 | 0.98 | 0.84 | 0.85 | 3.25 |
+| 3x3 512x336 48 to 96 | 2.79 | 1.48 | 1.99 | 1.32 | 1.19 | 1.11 | 3.30 |
+| 8x1 up 4, 8x336 384 to 192 | 0.78 | 0.36 | 0.55 | 0.36 | 0.30 | 0.31 | 1.43 |
+| 3x1 3000x1 128 to 1280 | 0.65 | 0.32 | 0.53 | 0.31 | 0.28 | 0.31 | 0.70 |
+| 3x1 stride 2, 3000x1 1280 to 1280 | 2.84 | 1.11 | 1.44 | 1.17 | 0.96 | 0.90 | 4.15 |
+
+So both take 128 x 64 x 16: on the splitter's 3x3 shapes it is mostly a little faster than 64 x 64 x 32, and elsewhere at most 0.09 ms slower.
+`split` is 1.4 to 2.0 times as fast as f32 on CUDA, but 0.04 ms slower for the shape with 4 channels in, and 1.2 to 3.0 times on Vulkan. The first
+runs on Vulkan had stretches of neighbouring shapes 2 to 6 times slower in every kernel, the 1-D one too: the 5.18 is one, and the other columns
+are from runs without them.
+
+- **`split` with f32 weights**: changes nothing. Those weights are not exact in half, and splitting them too needs up to four products.
+- **`half` and `split` together**: an error from `open2`, since they ask for different sums.
+- **`split` by default for f16 weights**: rejected as in ADR 1682, for the range that ends at 65504 and the last digits.

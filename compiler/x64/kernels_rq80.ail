@@ -17,8 +17,11 @@
 ## (even and odd bytes apart) to the scratch, and each block's weights as words to the frame; `vpmaddwd` of even against
 ## even and odd against odd, added by `vpaddd` into lanes started at 0, is the same exact `v` for every byte. Q4_0's and
 ## Q5_0's (`rq80_ub`) instead keep the activation bytes and take the weights unsigned (0 to 15, 0 to 31) by `vpmaddubsw`
-## from lanes started at `-8 * sum(x)` or `-16 * sum(x)`: exact too, and Q4_0's AVX2 prompt in Ail-LLM (1.5B, 97 tokens,
-## cloud x86) went from 57 to 70 tok/s on 4 threads and 19 to 26 on 1 (Q5_0 56 to 75, 20 to 25).
+## from lanes started at `-8 * sum(x)` or `-16 * sum(x)` (`rt.vec_rqmxf`, MXFP4: 0 to 24 from `-12 * sum(x)`): exact too,
+## and Q4_0's AVX2 prompt in Ail-LLM (1.5B, 97 tokens, cloud x86) went from 57 to 70 tok/s on 4 threads and 19 to 26 on 1
+## (Q5_0 56 to 75, 20 to 25). The other AVX2 forms look for an activation of -128 first (`rq80_scan`) and, with none, take
+## the weights' sizes against the activations with the weights' signs (`rq80_signs`) in place of the words: the same `v`,
+## half the loads.
 use codegen
 
 RQ80_FRAME := 288
@@ -37,6 +40,7 @@ fn is_rq80_kernel(name str) bool
         or name == "rt.vec_rq84f"
         or name == "rt.vec_rq85f"
         or name == "rt.vec_rq8nf"
+        or name == "rt.vec_rqmxf"
         or rq80_avx2(name)
 
 ## The AVX2 forms (no AVX-VNNI): the sums by `vpmaddwd` on words, exact for every byte.
@@ -54,20 +58,22 @@ fn rq80_avx2(name str) bool
         or name == "rt.vec_rq84fa"
         or name == "rt.vec_rq85fa"
         or name == "rt.vec_rq8nfa"
+        or name == "rt.vec_rqmxfa"
 
-## Whether the AVX2 form of `kind` takes its weights unsigned (Q4_0's nibble, Q5_0's five bits) against the activation
+## Whether the AVX2 form of `kind` takes its weights unsigned (Q4_0's nibble, Q5_0's five bits, MXFP4's value plus 12) against the activation
 ## bytes by `vpmaddubsw`, the small products summed as words and once (Q5_0: twice) a block made doublewords, from lanes
-## started at `-k * sum(x)` (`rq80_ksum`; `k` 8 or 16): the same exact `v`, about half the multiplies of `vpmaddwd` on words.
+## started at `-k * sum(x)` (`rq80_ksum`; `k` 8, 16 or 12): the same exact `v`, about half the multiplies of `vpmaddwd` on words.
 fn rq80_ub(kind int) bool
-    kind == 0 or kind == 7 or kind == 11 or kind == 13 or kind == 14
+    kind == 0 or kind == 7 or kind == 8 or kind == 11 or kind == 13 or kind == 14
 
-## The format of the kernel `name`: 1 Q8_0, 0 Q4_0, 7 Q5_0, 9 IQ4_NL, 10 IQ4_XS, 11 TQ2_0, 12 IQ4_XS-K (`rows_iq4_xs_k`, its
+## The format of the kernel `name`: 1 Q8_0, 0 Q4_0, 7 Q5_0, 8 MXFP4 (in singles only), 9 IQ4_NL, 10 IQ4_XS, 11 TQ2_0, 12 IQ4_XS-K (`rows_iq4_xs_k`, its
 ## own loop in kernels_rxsk.ail), 13 Q4_1, 14 Q5_1 (`rows_q4_1`, `rows_q5_1`).
 fn rq80_kind(name str) int
     match name
         "rt.vec_rq84" | "rt.vec_rq84a" | "rt.vec_rq84f" | "rt.vec_rq84fa" => 0
         "rt.vec_rq85" | "rt.vec_rq85a" | "rt.vec_rq85f" | "rt.vec_rq85fa" => 7
         "rt.vec_rq8n" | "rt.vec_rq8na" | "rt.vec_rq8nf" | "rt.vec_rq8nfa" => 9
+        "rt.vec_rqmxf" | "rt.vec_rqmxfa" => 8
         "rt.vec_rq8x" | "rt.vec_rq8xa" => 10
         "rt.vec_rq8xk" | "rt.vec_rq8xka" => 12
         "rt.vec_rq41" | "rt.vec_rq41a" => 13
@@ -96,13 +102,14 @@ fn gen_rq80_kernel(mut a Asm, name str)
     if kind >= 10
         a.mov_mr(at(RSP, 80), RBX)
     if kind != 1
-        rq80_consts(mut a, kind)
+        rq80_consts(mut a, kind, a2)
     if a2 and rq80_ub(kind)
         # Words of 1 at the frame's 96 and bytes of `k` at 128 (`rq80_ksum`, `rq80_block`).
         qmoe_splat(mut a, 6, 281479271743489)
         a.vmovdqu_mr(1, at(RSP, 96), 6)
         kb := match kind
             7 => 1157442765409226768
+            8 => 868082074056920076
             11 | 13 | 14 => 72340172838076673
             _ => 578721382704613384
         qmoe_splat(mut a, 6, kb)
@@ -127,8 +134,13 @@ fn gen_rq80_kernel(mut a Asm, name str)
     a.mov_mr(at(RSP, 64), RAX)
     a.mov_rm(RAX, at(RDI, 72))
     a.mov_mr(at(RSP, 72), RAX)
-    l16 := a.label()
-    l8 := a.label()
+    if a2 and kind != 12 and not rq80_ub(kind)
+        # No activation of -128: the byte form (`rq80_signs`), else the words' below.
+        words := a.label()
+        rq80_scan(mut a, words)
+        qmoe_splat(mut a, 14, 281479271743489)
+        rq80_bodies(mut a, kind, a2, sf, true)
+        a.bind(words)
     a.mov_rm(RAX, at(RDI, 56))
     if kind == 12
         # IQ4_XS-K's run mode (`rxsk_runs`, compiler/x64/kernels_rxsk.ail).
@@ -137,21 +149,47 @@ fn gen_rq80_kernel(mut a Asm, name str)
         a.jcc(CC_NE, lr)
         rxsk_runs(mut a, a2)
         a.bind(lr)
+    rq80_bodies(mut a, kind, a2, sf, false)
+
+## `rq80_body` for 4, 8 and 16 lanes (`blk[56]`), each ending in `ret`; rdi = blk.
+fn rq80_bodies(mut a Asm, kind int, a2 bool, sf bool, sg bool)
+    l16 := a.label()
+    l8 := a.label()
+    a.mov_rm(RAX, at(RDI, 56))
     a.alu_ri("cmp", RAX, 16)
     a.jcc(CC_E, l16)
     a.alu_ri("cmp", RAX, 8)
     a.jcc(CC_E, l8)
-    rq80_body(mut a, kind, a2, sf, 0, 1, 4)
+    rq80_body(mut a, kind, a2, sf, sg, 0, 1, 4)
     a.bind(l8)
-    rq80_body(mut a, kind, a2, sf, 1, 1, 8)
+    rq80_body(mut a, kind, a2, sf, sg, 1, 1, 8)
     a.bind(l16)
-    rq80_body(mut a, kind, a2, sf, 1, 2, 16)
+    rq80_body(mut a, kind, a2, sf, sg, 1, 2, 16)
+
+## Jumps to `found` when an activation is -128 (`32 * tw * nb` bytes at `blk[24]`, ymm15 0x80 bytes), whose sign
+## `vpsignb` cannot turn; rdi = blk, kept.
+fn rq80_scan(mut a Asm, found int)
+    a.mov_rm(RSI, at(RDI, 24))
+    a.mov_rm(RAX, at(RDI, 56))
+    a.mov_rm(RDX, at(RSP, 32))
+    a.imul_rr(RAX, RDX)
+    a.vpxor(1, 0, 0, 0)
+    top := a.label()
+    a.bind(top)
+    a.vpcmpeqb_m(1, 1, 15, at(RSI, 0))
+    a.vpor(1, 0, 0, 1)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("sub", RAX, 1)
+    a.jcc(CC_NE, top)
+    a.vptest(1, 0, 0)
+    a.jcc(CC_NE, found)
 
 ## The bytes of a block of `kind`.
 fn rq80_stride(kind int) int
     match kind
         0 => 18
         7 => 22
+        8 => 17
         9 => 18
         10 => 136
         12 => 136
@@ -161,9 +199,9 @@ fn rq80_stride(kind int) int
         _ => 34
 
 ## Q5_0's and IQ4_NL's constants (as `q8x_consts`, other registers): ymm4 15 in every byte, ymm7 the shift counts (0 in the
-## low lane, 4 in the high), ymm12 the table `kvalues_iq4nl` (IQ4_NL), -8..7 (Q4_0) or the index `i / 8` of byte `i` (Q5_0), ymm13 the bits
+## low lane, 4 in the high), ymm12 the table `kvalues_iq4nl` (IQ4_NL), -8..7 (Q4_0) or the index `i / 8` of byte `i` (Q5_0), MXFP4's values, ymm13 the bits
 ## `1 << (i % 8)` and ymm14 16 in every byte (Q5_0). Through the frame's first 32 bytes.
-fn rq80_consts(mut a Asm, kind int)
+fn rq80_consts(mut a Asm, kind int, a2 bool)
     if kind == 11
         # TQ2_0: ymm4 3 in every byte, the mask of a 2-bit code.
         qmoe_splat(mut a, 4, 217020518514230019)
@@ -178,6 +216,11 @@ fn rq80_consts(mut a Asm, kind int)
         lo := -283686952306184
         hi := 506097522914230528
         qmoe_quads(mut a, 12, lo, hi, lo, hi)
+    elif kind == 8
+        # `bq_mxv` of each nibble, plus 12 (0 to 24) for `vpmaddubsw` in the AVX2 form.
+        lo := if a2 then 1735031616625839372 else 866949542568919296
+        hi := if a2 then 1132531488000780 else -794609369730842880
+        qmoe_quads(mut a, 12, lo, hi, lo, hi)
     else
         lo := -654466911485192063
         hi := 8167635493787864321
@@ -187,12 +230,13 @@ fn rq80_consts(mut a Asm, kind int)
 ## IQ4_NL and block `k` of an IQ4_XS super-block made as `q8x_weights` makes them (the 16 nibble bytes in both lanes, the
 ## high lane shifted right by 4, masked; IQ4_NL and IQ4_XS looked up in the table, Q5_0 less 16 where the fifth bit of `qh`
 ## is clear). Uses ymm2 and ymm3.
-fn rq80_weights(mut a Asm, kind int, a2 bool, k int)
+fn rq80_weights(mut a Asm, kind int, a2 bool, sg bool, k int)
     if kind == 1
         a.vmovdqu_rm(1, 2, at(R10, 2))
     else
         qs := match kind
             7 => 6
+            8 => 1
             0 => 2
             9 => 2
             13 => 4
@@ -216,12 +260,19 @@ fn rq80_weights(mut a Asm, kind int, a2 bool, k int)
             else
                 a.vint_rr(1, 1, 223, 3, 3, 14)
                 a.vint_rr(1, 1, 248, 2, 2, 3)
-        elif not ub
+        elif not ub or kind == 8
             a.vint_rr(1, 2, 0, 2, 12, 2)
         if ub
             # Unsigned bytes at the frame's first 32 for `vpmaddubsw`.
             a.vmovdqu_mr(1, at(RSP, 0), 2)
             return
+    if sg
+        # Signed bytes at 96 (Q8_0's are read from the block) and their sizes at 128.
+        if kind != 1
+            a.vmovdqu_mr(1, at(RSP, 96), 2)
+        a.vpabsb_r(1, 2, 2)
+        a.vmovdqu_mr(1, at(RSP, 128), 2)
+        return
     if a2
         # Signed words: the even bytes at 96 (`vpsllw` 8, `vpsraw` 8), the odd ones at 128 (`vpsraw` 8).
         a.vpsllw_i(1, 3, 2, 8)
@@ -232,6 +283,24 @@ fn rq80_weights(mut a Asm, kind int, a2 bool, k int)
         return
     a.vpxor(1, 2, 2, 15)
     a.vmovdqu_mr(1, at(RSP, 0), 2)
+
+## The AVX2 byte form (Q8_0, IQ4_NL, IQ4_XS; no activation is -128): four weights at a time, `|w|` (ymm2, 0 to 128) by
+## `vpmaddubsw` against each token's four activations with the signs of the weights (`vpsignb` by ymm3), a word at most
+## `2 * 128 * 127` in size, made doublewords by `vpmaddwd` of ones (ymm14) into lanes started at 0: the same exact `v` as
+## the words of `rq80_wide`, with half the loads and as many steps.
+fn rq80_signs(mut a Asm, kind int, l int, nch int, tw int)
+    for c in 0..nch
+        a.vpxor(l, c, c, c)
+    for m in 0..8
+        a.vpbroadcastd_m(l, 2, at(RSP, 128 + 4 * m))
+        a.vpbroadcastd_m(l, 3, if kind == 1 then at(R10, 2 + 4 * m) else at(RSP, 96 + 4 * m))
+        for c in 0..nch
+            t := if c == 0 then 15 else 6
+            a.vmovdqu_rm(l, t, rq80_x(RSI, m, tw, c))
+            a.vpsignb(l, t, t, 3)
+            a.vpmaddubsw(l, t, 2, t)
+            a.vpmaddwd(l, t, t, 14)
+            a.vpaddd(l, c, c, t)
 
 ## `-128 * sum(x)` of every block and chunk of tokens into the scratch (`4 * tw` bytes a block); rdi = blk.
 fn rq80_neg(mut a Asm, l int, nch int, tw int)
@@ -310,8 +379,9 @@ fn rq80_fold(mut a Asm, l int, nq int)
         a.vpd256_rrr("fmul", 6, 5, 6)
         a.vpd256_rrr("fadd", 8 + q, 8 + q, 6)
 
-## The kernel for `tw` lanes: `l` 0 (xmm, 4 tokens) or 1 (ymm), `nch` chunks of 8 tokens (1 or 2); ends in `ret`.
-fn rq80_body(mut a Asm, kind int, a2 bool, sf bool, l int, nch int, tw int)
+## The kernel for `tw` lanes (`sg`: the AVX2 byte form, `rq80_signs`): `l` 0 (xmm, 4 tokens) or 1 (ymm), `nch` chunks of
+## 8 tokens (1 or 2); ends in `ret`.
+fn rq80_body(mut a Asm, kind int, a2 bool, sf bool, sg bool, l int, nch int, tw int)
     if kind == 12
         rxsk_body(mut a, a2, l, nch, tw)
         return
@@ -323,13 +393,14 @@ fn rq80_body(mut a Asm, kind int, a2 bool, sf bool, l int, nch int, tw int)
     elif a2 and rq80_ub(kind)
         rq80_ksum(mut a, l, nch, tw)
     elif a2
-        rq80_wide(mut a, tw)
+        if not sg
+            rq80_wide(mut a, tw)
     else
         rq80_neg(mut a, l, nch, tw)
     # The blocks in chunks of `kt` (`rq80_ktile`): every row of the call over one chunk, then the next, each row's `acc`
     # stored to its doubles out between chunks and loaded back (the same adds in the same order), so the chunk's
     # activations, sums and scales stay in L1 across the rows instead of a whole row's (Zen 3: 32 KiB L1).
-    kt := rq80_ktile(kind, a2, tw)
+    kt := rq80_ktile(kind, a2 and not sg, tw)
     # Bytes a block of 32 at r9, rdx and rcx (TQ2_0 keeps one sum, `sx` and `cx` a super-block of eight).
     xs := if kind == 11 then tw / 2 else rq80_xstride(kind, a2, tw)
     ss := if kind == 11 then tw elif sf then 4 * tw else 8 * tw
@@ -401,7 +472,7 @@ fn rq80_body(mut a Asm, kind int, a2 bool, sf bool, l int, nch int, tw int)
     a.prefetch(at(R10, 2048), 1)
     if kind == 10
         for k in 0..8
-            rq80_block(mut a, kind, a2, sf, l, nch, tw, k)
+            rq80_block(mut a, kind, a2, sf, sg, l, nch, tw, k)
         a.alu_ri("add", R10, 136)
         a.alu_mi("sub", at(RSP, 40), 8)
     elif kind == 11
@@ -409,7 +480,7 @@ fn rq80_body(mut a Asm, kind int, a2 bool, sf bool, l int, nch int, tw int)
         a.alu_ri("add", R10, 66)
         a.alu_mi("sub", at(RSP, 40), 8)
     else
-        rq80_block(mut a, kind, a2, sf, l, nch, tw, 0)
+        rq80_block(mut a, kind, a2, sf, sg, l, nch, tw, 0)
         a.alu_ri("add", R10, rq80_stride(kind))
         a.alu_mi("sub", at(RSP, 40), 1)
     a.jcc(CC_NE, top)
@@ -457,16 +528,16 @@ RQ80_TILE := 16384
 ## One block (block `k` of the super-block at r10 for IQ4_XS): its sums into ymm0 and ymm1, `d` into ymm5 and the fold;
 ## rsi, rdx, rcx and r9 move to the next block. IQ4_XS's `d` is the super-block's half times `ls - 32` (`bq_iq4_scale`:
 ## the low 4 bits of byte `4 + k / 2`, the high 2 of byte `2 + k / 4`), exact, made in rax and rbx.
-fn rq80_block(mut a Asm, kind int, a2 bool, sf bool, l int, nch int, tw int, k int)
+fn rq80_block(mut a Asm, kind int, a2 bool, sf bool, sg bool, l int, nch int, tw int, k int)
     nq := tw / 4
     half := a.label()
     scaled := a.label()
-    rq80_weights(mut a, kind, a2, k)
+    rq80_weights(mut a, kind, a2, sg, k)
     ub := a2 and rq80_ub(kind)
     q41 := kind == 13 or kind == 14
     if ub
         # Four unsigned weights at a time against each token's four activation bytes by `vpmaddubsw` (ymm6), the words
-        # added in ymm3 and ymm15 (at most `15 * 128 * 2 * 8` or `31 * 128 * 2 * 4`: exact), made doublewords by
+        # added in ymm3 and ymm15 (at most `15 * 128 * 2 * 8`, `31 * 128 * 2 * 4` or `24 * 128 * 2 * 4`: exact), made doublewords by
         # `vpmaddwd` of ones and added to the lanes started at `-k * sum(x)`.
         for c in 0..nch
             if q41
@@ -480,13 +551,15 @@ fn rq80_block(mut a Asm, kind int, a2 bool, sf bool, l int, nch int, tw int, k i
                 w := [3, 15][c]
                 a.vpmaddubsw_m(l, 6, 2, rq80_x(RSI, m, tw, c))
                 a.vpaddw(l, w, w, 6)
-            if m == 7 or ((kind == 7 or kind == 14) and m == 3)
+            if m == 7 or ((kind == 7 or kind == 8 or kind == 14) and m == 3)
                 for c in 0..nch
                     w := [3, 15][c]
                     a.vpmaddwd_m(l, w, w, at(RSP, 96))
                     a.vpaddd(l, c, c, w)
                     if m == 3
                         a.vpxor(l, w, w, w)
+    elif sg
+        rq80_signs(mut a, kind, l, nch, tw)
     elif a2
         # The words of group `m`: even weights against even activations and odd against odd, by `vpmaddwd` (ymm15 and
         # ymm6 the products), into lanes started at 0.
@@ -519,6 +592,8 @@ fn rq80_block(mut a Asm, kind int, a2 bool, sf bool, l int, nch int, tw int, k i
             a.vmovdqu_rm(l, 6, at(R9, 32 * c))
             a.vpaddd(l, c, c, 6)
         rq41_fold(mut a, l, nq)
+    elif kind == 8
+        rq80f_dmx(mut a, l)
     elif sf
         rq80f_d(mut a, l)
     elif kind >= 10
