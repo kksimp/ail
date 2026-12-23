@@ -9,7 +9,7 @@ use ast
 ## its captures in place. `lower_closure_lit` takes the note at once, so it reaches no other literal.
 fn Lower.note_lent_lit(mut self, decl ast.FnDecl?, args List[ast.Arg], i int)
     fl.lend = false
-    if is_rt or not is_literal(args[i].value)
+    if is_rt or not is_fn_lit(args[i].value)
         return
     f := decl else return
     fl.lend = args.len() == f.params.len()
@@ -17,7 +17,7 @@ fn Lower.note_lent_lit(mut self, decl ast.FnDecl?, args List[ast.Arg], i int)
         and not changed_after(args, i)
         and only_calls(f, f.params[i].name, i)
 
-fn is_literal(e ast.Expr) bool
+fn is_fn_lit(e ast.Expr) bool
     match e
         Closure => true
         _ => false
@@ -42,7 +42,7 @@ fn changed_after(args List[ast.Arg], i int) bool
     ast.expr_names(args[i].value, mut used)
     for j in i + 1..args.len()
         e := args[j].value
-        if is_literal(e)
+        if is_fn_lit(e)
             continue
         if expr_mutates(e, "#call") or expr_mutates(e, "#store")
             return true
@@ -119,7 +119,7 @@ fn LentCall.expr(self, e ast.Expr) bool
             if n != "" and n == self.name
                 for k in 0..args.len()
                     a := args[k]
-                    same := k == self.at and a.label == none and is_name(a.value, self.p)
+                    same := k == self.at and a.label == none and names_it(a.value, self.p)
                     if not same and not self.expr(a.value)
                         return false
                 return true
@@ -167,7 +167,7 @@ fn callee_name(e ast.Expr) str
         Name(n, _) => n
         _ => ""
 
-fn is_name(e ast.Expr, n str) bool
+fn names_it(e ast.Expr, n str) bool
     callee_name(e) == n
 
 ## The declaration a call of `key` reaches, when it is one written in AIL.
