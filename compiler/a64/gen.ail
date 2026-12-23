@@ -182,7 +182,10 @@ pub fn generate(mut m mir.Module, os int) codegen.Image
         a.bl("rt.exit")
         a.brk()
     add_code(mut img, a, "")
+    mut late := mir.take_late(mut m)
     for i in 0..m.funcs.len()
+        late.finish(mut m, i)
+        codegen.add_sites(sites, m)
         if is_kernel(m.funcs[i].name)
             gen_kernel(mut img, m.funcs[i].name)
         else
@@ -212,7 +215,8 @@ fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir
         for i in blk.insts
             if codegen.is_remat(i)
                 remat[i.dst] = i
-            for u in i.operands()
+            for op_k in 0..i.argc()
+                u := i.arg(op_k)
                 uses[u] += 1
         for u in blk.term.uses()
             uses[u] += 1
@@ -459,7 +463,8 @@ fn Gen.out_checked(self, v int, i mir.Inst) int
     d := self.loc[v]
     if not is_reg(d) or i.site < 0
         return self.out_gpr(v, S1)
-    for x in i.operands()
+    for op_k in 0..i.argc()
+        x := i.arg(op_k)
         if self.loc[x] == d
             return S1
     d

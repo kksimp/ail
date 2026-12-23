@@ -23,6 +23,7 @@ pub fn codegen.add_str(mut codegen.Image, str, str) [mutates]  ## A string objec
 pub fn codegen.f64_sym(float) str  ## The symbol of a float constant in the read-only data (`add_f64`).
 pub fn codegen.add_v32(mut codegen.Image, int) str [mutates]  ## A vector constant in the read-only data: the 64 bits `bits` four times (32 bytes, aligned to 32), which a `Vec4` or a
 pub struct codegen.Sites  ## The module's sites, shared by reference: a code generator keeps one per
+pub fn codegen.add_sites(ref codegen.Sites, mir.Module) [mutates]  ## The sites the late passes (mir/late.ail) added to `m` since the last function.
 pub fn codegen.add_f64(mut codegen.Image, float) str [mutates]  ## A float constant in the read-only data; gives its symbol.
 pub fn codegen.linux_import(str) bool  ## Whether `sym` (a `libsys.` name without its prefix) is a libc function a
 pub fn codegen.import_slot(mut codegen.Image, str) int [mutates]  ## The slot of import `sym`, added on first use.
@@ -74,4 +75,4 @@ pub fn codegen.wrap_block(mir.Func, List[int], mir.Doms, List[int]) int  ## The 
 pub fn codegen.div_magic(int) List[int]  ## Division by the constant `d` (3 <= d < 2^31) with a multiply, after
 ```
 
-trimmed to fit 2000 tokens (~1564); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence)
+trimmed to fit 2000 tokens (~1614); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence)

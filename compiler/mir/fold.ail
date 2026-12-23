@@ -46,6 +46,7 @@ fn cse(mut g Func, dom Doms)
     mut where := [-1 for _ in 0..g.vals.len()]
     # Instructions that repeat an earlier one: the first would have trapped.
     mut dup := [[false for _ in blk.insts] for blk in g.blocks]
+    mut some_ := false
     for b in rpo(g)
         for k in 0..g.blocks[b].insts.len()
             i := g.blocks[b].insts[k]
@@ -62,11 +63,14 @@ fn cse(mut g Func, dom Doms)
             if found >= 0
                 repl[i.dst] = found
                 dup[b][k] = true
+                some_ = true
             else
                 where[i.dst] = b
                 if not seen.contains(key)
                     seen[key] = []
                 seen[key].push(i.dst)
+    if not some_
+        return
     for b in 0..n
         for k in 0..g.blocks[b].insts.len()
             g.blocks[b].insts[k] = g.blocks[b].insts[k].with_args([

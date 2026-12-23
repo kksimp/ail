@@ -20,7 +20,8 @@ pub GC_REQ_SLOT := 23
 ## The runtime function a poll calls when a collection waits (task.ail).
 pub GC_POLL := "rt.gc_poll"
 
-pub fn gc_polls(mut m Module)
+## Whether the program's loops get stop points: only the task runtime has other threads to wait for (notask.ail).
+fn gc_polls_on(m Module) bool
     mut polls := false
     mut pool := false
     for f in m.funcs
@@ -28,12 +29,7 @@ pub fn gc_polls(mut m Module)
             polls = true
         elif f.name == "rt.worker_main"
             pool = true
-    # Only the task runtime has other threads to wait for (notask.ail).
-    if not polls or not pool or opt_off("gcpoll")
-        return
-    for k in 0..m.funcs.len()
-        if not m.funcs[k].name.starts_with("rt.")
-            gc_poll_loops(mut m.funcs[k])
+    polls and pool and not opt_off("gcpoll")
 
 ## A counted loop that runs at most this many times per entry gets no stop
 ## point: its turns are bounded, and the loop around it, if any, has one.

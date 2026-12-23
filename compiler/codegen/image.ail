@@ -80,6 +80,11 @@ pub fn add_v32(mut img Image, bits int) str
 pub struct Sites
     pub list List[mir.Site]
 
+## The sites the late passes (mir/late.ail) added to `m` since the last function.
+pub fn add_sites(sites ref Sites, m mir.Module)
+    for k in sites.list.len()..m.sites.len()
+        sites.list.push(m.sites[k])
+
 ## A float constant in the read-only data; gives its symbol.
 pub fn add_f64(mut img Image, x float) str
     bits := f64_bits(x)
@@ -138,13 +143,17 @@ pub fn utf8(s str) List[u8]
 pub fn emitted(f mir.Func) mir.Func
     mir.Func(name: f.name, params: f.params, ret: f.ret, blocks: [], vals: [], names: [])
 
+## Line `n` of a file, "" past its ends. The lines are read in place: a file's list is long, and a program has a trap
+## site every few lines.
+fn line_at(lines List[str], n int) str
+    if n >= 1 and n <= lines.len() then lines[n - 1] else ""
+
 ## The constant texts a trap stub passes to `rt.trap` (native-abi.md §7):
 ## `PATH:LINE:COL: trap[RULE]: ` as `d:hK`, the source excerpt as `d:tK`,
 ## and the operator as `d:oOP`.
 pub fn add_trap_texts(mut img Image, m mir.Module, k int, op str)
     site := m.sites[k]
     path := if site.file < m.files.len() then m.files[site.file] else m.path
-    lines := if site.file < m.file_lines.len() then m.file_lines[site.file] else m.lines
     # `std.unreachable`: the runtime prints the rule from the message (rt kind 17).
     head := "{path}:{site.line}:{site.col}: trap["
     add_str(
@@ -152,7 +161,10 @@ pub fn add_trap_texts(mut img Image, m mir.Module, k int, op str)
         "d:h{k}",
         if site.rule == "std.unreachable" then head else "{head}{site.rule}]: ",
     )
-    line := if site.line >= 1 and site.line <= lines.len() then lines[site.line - 1] else ""
+    line := if site.file < m.file_lines.len() then line_at(
+        m.file_lines[site.file],
+        site.line,
+    ) else line_at(m.lines, site.line)
     excerpt := mir.excerpt(line, site.line, site.col)
     # The stack's innermost lines: the trapping function and the functions
     # inlined into (trace.frame.1-2).
