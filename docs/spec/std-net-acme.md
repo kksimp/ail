@@ -94,7 +94,9 @@ lowercase. No names, or a name with a space, `/` or `:`, fails with
 `BadArgument`; IPv6 identifiers are not supported. *(ADR 1539)*
 
 **acme.7** — `c.authorization(url) Authorization ! AcmeError` reads one of an
-order's `authorizations`, with its `challenges`. `c.respond(ch)` tells the
+order's `authorizations`, with its `challenges`; an authorization with a
+challenge token that is not base64url (RFC 8555 section 8.3) fails with
+`Protocol`, since a solver names files and records by it. `c.respond(ch)` tells the
 server a challenge's answer is in place; `c.wait_authorization(url)` polls until
 it is `Valid` (returned) or not `Pending` any more (`Invalid`, with the failed
 challenge's detail), at most `Options.wait_ms` (`Timeout`). `c.deactivate(url)`

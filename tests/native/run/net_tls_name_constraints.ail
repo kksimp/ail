@@ -1,0 +1,126 @@
+# Name constraints and wildcards (std.tls.2): a CA permitted `example.test`
+# but not `secret.example.test` issues `*.example.test`, which would serve the
+# excluded name, so the client refuses it; a plain name outside the excluded
+# subtree is accepted.
+use std.net
+
+fn answer(l net.Listener)
+    while true
+        c := l.accept() else err
+            # A refused handshake is an error too; only a closed listener ends the loop.
+            if err.kind == net.NetKind.Closed
+                return
+            continue
+        c.close()
+
+fn ask(port int, host str)
+    mut o := net.tls_options()
+    o.server_name = host
+    o.roots = root_pem()
+    c := net.connect_tls_with("127.0.0.1", port, 20000, o) else err
+        print("{host}: {err.kind}: {err.message}")
+        return
+    print("{host}: connected")
+    c.close()
+
+fn main() !
+    wild := net.TlsCert(cert: wild_pem(), key: wild_key())
+    ok := net.TlsCert(cert: ok_pem(), key: ok_key())
+    l := net.listen_tls_certs("127.0.0.1:0", [wild, ok], [])?
+    t := spawn answer(l)
+    port := l.addr().split(":")[1].to_int() else 0
+    ask(port, "secret.example.test")
+    ask(port, "www.example.test")
+    ask(port, "ok.example.test")
+    l.close()
+    t.wait()?
+
+## Valid to 2126; never trusted outside this test.
+fn root_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBXjCCAQOgAwIBAgIUE4c0A5ICciJOHOieiCPCHhyvGzQwCgYIKoZIzj0EAwIw",
+        "GzEZMBcGA1UEAwwQQUlMIE5DIFRlc3QgUm9vdDAgFw0yNjEyMjIwMTU0MzRaGA8y",
+        "MTI2MTEyOTAxNTQzNFowGzEZMBcGA1UEAwwQQUlMIE5DIFRlc3QgUm9vdDBZMBMG",
+        "ByqGSM49AgEGCCqGSM49AwEHA0IABK3NWAuQd4odCcImr5UgB/CurIi7EeBsxtvz",
+        "jeDxaRYjyW3VW6CnzYXuBqEsdYaYiSNuKGfOcZmWZ4BsAQBf40ejIzAhMA8GA1Ud",
+        "EwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgGGMAoGCCqGSM49BAMCA0kAMEYCIQD4",
+        "3lGvxjQFmMahywvqWEeydXxNEj7lLFHBzac4ClktdAIhAMX1e3+APHcPgY9CW2LQ",
+        "+N+yI5YgbsDEGoLaQ1qsR01z",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## `*.example.test`, then the constrained CA.
+fn wild_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBZzCCAQ2gAwIBAgIUD/fBkwfJF2gdbxz8jY/p0J7qhVYwCgYIKoZIzj0EAwIw",
+        "GTEXMBUGA1UEAwwOQUlMIE5DIFRlc3QgQ0EwIBcNMjYxMjIyMDE1NDM0WhgPMjEy",
+        "NjExMjkwMTU0MzRaMA8xDTALBgNVBAMMBHdpbGQwWTATBgcqhkjOPQIBBggqhkjO",
+        "PQMBBwNCAATPASZdkqkzS5bFdUynIV2k+qRdY+DmBHVuJglienoHHCuT3e3iVIBu",
+        "GCdHDOJVPA4UXh+yScfYExNI5tKCXxiYozswOTAMBgNVHRMBAf8EAjAAMA4GA1Ud",
+        "DwEB/wQEAwIHgDAZBgNVHREEEjAQgg4qLmV4YW1wbGUudGVzdDAKBggqhkjOPQQD",
+        "AgNIADBFAiBOnPZ70MJkxTd3o8Y1aBJx9jWWT+iq9nF1vOK0haI/TwIhAPquRGh9",
+        "UKOPOjIHOsaLueirBb56svymyR8OY2V3tmBF",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBlDCCATqgAwIBAgIUe6sN7LxlVwtIekg9rOlW8mA+vWUwCgYIKoZIzj0EAwIw",
+        "GzEZMBcGA1UEAwwQQUlMIE5DIFRlc3QgUm9vdDAgFw0yNjEyMjIwMTU0MzRaGA8y",
+        "MTI2MTEyOTAxNTQzNFowGTEXMBUGA1UEAwwOQUlMIE5DIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAQ/1zGqXmrr5mfi2SRb4KG0rzqR4GgzqgwuQxXn",
+        "8QuxT05AhEQC26LSGY1r6wLxwnAFJNdgI0t3A5hfpzCt+0Dso1wwWjAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjA3BgNVHR4BAf8ELTAroBAwDoIMZXhh",
+        "bXBsZS50ZXN0oRcwFYITc2VjcmV0LmV4YW1wbGUudGVzdDAKBggqhkjOPQQDAgNI",
+        "ADBFAiEA4vBMS3fW28r8u3tpdFraJAms90J7N7a/EZeL4qw8p2ECIAojnz2leQ4x",
+        "0WiUnYvPqlmbMth0zSit5vrJrxzOye4T",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+fn wild_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgdjkLS5wUFEMTv3KH",
+        "/UxjuGpxjVBrEKSNIavlXWCAMXqhRANCAATPASZdkqkzS5bFdUynIV2k+qRdY+Dm",
+        "BHVuJglienoHHCuT3e3iVIBuGCdHDOJVPA4UXh+yScfYExNI5tKCXxiY",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
+
+## `ok.example.test`, then the constrained CA.
+fn ok_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBZzCCAQygAwIBAgIUb9xJuHRm24cP8UYFoZ1/6dhBF+kwCgYIKoZIzj0EAwIw",
+        "GTEXMBUGA1UEAwwOQUlMIE5DIFRlc3QgQ0EwIBcNMjYxMjIyMDE1NDM0WhgPMjEy",
+        "NjExMjkwMTU0MzRaMA0xCzAJBgNVBAMMAm9rMFkwEwYHKoZIzj0CAQYIKoZIzj0D",
+        "AQcDQgAElpkB2qTuFlpp+AK3+efDm4+CnLzScEWVqGLPJdNicv45ks9K0UADgGQU",
+        "PVDrMG7rYqB8P1JwbZSnHHHVlQa8/aM8MDowDAYDVR0TAQH/BAIwADAOBgNVHQ8B",
+        "Af8EBAMCB4AwGgYDVR0RBBMwEYIPb2suZXhhbXBsZS50ZXN0MAoGCCqGSM49BAMC",
+        "A0kAMEYCIQCsn/+mpwLgkb9XV4ZOX8Nha+M9efpvbDi07qLDeUHmwgIhAIPxEDl4",
+        "oXhtgkkMJSZ52zmmG/6hvJl50f2fw1tTNw2E",
+        "-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBlDCCATqgAwIBAgIUe6sN7LxlVwtIekg9rOlW8mA+vWUwCgYIKoZIzj0EAwIw",
+        "GzEZMBcGA1UEAwwQQUlMIE5DIFRlc3QgUm9vdDAgFw0yNjEyMjIwMTU0MzRaGA8y",
+        "MTI2MTEyOTAxNTQzNFowGTEXMBUGA1UEAwwOQUlMIE5DIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAQ/1zGqXmrr5mfi2SRb4KG0rzqR4GgzqgwuQxXn",
+        "8QuxT05AhEQC26LSGY1r6wLxwnAFJNdgI0t3A5hfpzCt+0Dso1wwWjAPBgNVHRMB",
+        "Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjA3BgNVHR4BAf8ELTAroBAwDoIMZXhh",
+        "bXBsZS50ZXN0oRcwFYITc2VjcmV0LmV4YW1wbGUudGVzdDAKBggqhkjOPQQDAgNI",
+        "ADBFAiEA4vBMS3fW28r8u3tpdFraJAms90J7N7a/EZeL4qw8p2ECIAojnz2leQ4x",
+        "0WiUnYvPqlmbMth0zSit5vrJrxzOye4T",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+fn ok_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgPAXkUgIsRSkZDoqI",
+        "0HwO3C58jM9Mg6xdPxsM90b4kOShRANCAASWmQHapO4WWmn4Arf558Obj4KcvNJw",
+        "RZWoYs8l02Jy/jmSz0rRQAOAZBQ9UOswbutioHw/UnBtlKcccdWVBrz9",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

@@ -4,8 +4,7 @@
 ## a URL. `Jar.request` and `Jar.get` do both around `net.request`, following
 ## redirects themselves so that every hop's cookies are sent and kept.
 ##
-## Not here: cookie rejection for public suffixes (a response may set a cookie for `com`),
-## and a size limit per host. A site is `psl.site_of` (std.net.94) for `SameSite`.
+## Not here: a size limit per host. A site is `psl.site_of` (std.net.94) for `SameSite`.
 use std.net
 use std.net.psl
 use std.time
@@ -183,6 +182,12 @@ pub fn Jar.set_cookie(mut self, url str, line str) bool
             d := val.to_lower().strip_prefix(".") else val.to_lower()
             if not domain_matches(t.host, d)
                 return false
+            # std.net.20, RFC 6265 5.3 step 5: no cookie for a whole public suffix; a
+            # host that is one itself keeps the cookie to itself.
+            if psl.public_suffix(d) == d
+                if d != t.host
+                    return false
+                continue
             domain = d
             host_only = false
         elif key == "path" and val.starts_with("/")
@@ -210,7 +215,8 @@ pub fn Jar.set_cookie(mut self, url str, line str) bool
         if age <= 0
             gone = true
         else
-            expires = now + age * 1000
+            # A server chooses the number: a hundred years is as long as it gets.
+            expires = now + age.min(3153600000) * 1000
     elif expires != 0 and expires <= now
         gone = true
     mut kept := List[Cookie]()
@@ -336,8 +342,8 @@ fn resolve(base str, location str) str
 ## `Set-Cookie` lines stored (spec std.net.21). Redirects of `GET` and `HEAD`
 ## are followed here, up to `opts.max_redirects`, so each hop sends and
 ## stores its own cookies; a `Cookie` header the program set is kept and the
-## jar's cookies are added to it. The `Cookie` header is not sent to a host
-## other than the first one's unless the jar holds cookies for it.
+## jar's cookies are added to it. A redirect that leaves the first origin takes
+## neither the program's `Cookie` header nor its `Authorization` along.
 pub fn Jar.request(mut self, method str, url str, opts net.Options) net.Response ! net.NetError
     mut o := opts
     o.max_redirects = 0
@@ -346,17 +352,21 @@ pub fn Jar.request(mut self, method str, url str, opts net.Options) net.Response
     mut cur := url
     first := parse_target(url)
     mut hops := 0
+    mut left := false
     while true
         mut hop := o
         hop.headers = {}
+        here := parse_target(cur)
+        # What the program set goes only to the origin it asked for: once a redirect has
+        # left it, `Cookie` and `Authorization` stay behind, as in `net.request`.
+        if here.scheme != first.scheme or here.authority != first.authority
+            left = true
         for k in o.headers.keys()
-            if k.to_lower() != "cookie"
+            name := k.to_lower()
+            if name != "cookie" and not (left and name == "authorization")
                 hop.headers[k] = o.headers[k]
         jar_part := self.header(cur)
-        # What the program set goes only to the origin it asked for.
-        here := parse_target(cur)
-        mine := if here.scheme == first.scheme
-            and here.authority == first.authority then given else ""
+        mine := if left then "" else given
         both := [p for p in [mine, jar_part] if p != ""].join("; ")
         if both != ""
             hop.headers["Cookie"] = both
