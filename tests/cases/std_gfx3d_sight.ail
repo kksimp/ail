@@ -1,0 +1,59 @@
+## What a frame leaves out (std.gfx3d.11, .27): `Sight.sees` agrees with
+## `Camera.sees` on turned, scaled boxes all around the camera, and with a
+## shadow reach only the items over the map's square go into the shadow map.
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 4.0, 30.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.5)
+    low, high := gfx3d.box(1.0, 2.0, 3.0).bounds()
+    mut items := List[gfx3d.Instance]()
+    mut seed := 11
+    for n in 0..4000
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        x := (seed / 256 % 2000).to_float() / 10.0 - 100.0
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        z := (seed / 256 % 2000).to_float() / 10.0 - 100.0
+        mut item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(x, 0.0, z), color: 0x808080, turn: x * 0.1)
+        if n % 3 == 0
+            item.pitch = z * 0.05
+            item.roll = x * 0.02
+        if n % 4 == 0
+            item.scale = gfx3d.v3(2.0, 0.5, 1.0 + z.abs() * 0.01)
+        if n % 10 == 0
+            item.casts = false
+        if n % 25 == 0
+            item.alpha = 0.5
+        items.push(item)
+    sight := cam.sight()
+    mut same := 0
+    mut seen := List[int]()
+    for n, item in items.enumerate()
+        a := cam.sees(item.model(), low, high)
+        b := sight.sees(item.span(low, high))
+        if a == b
+            same += 1
+        if b
+            seen.push(n)
+    print("agree on {same} of {items.len()}; {seen.len()} in view")
+    box := items[1].span(low, high)
+    from, to := box.along(gfx3d.v3(0.0, 1.0, 0.0))
+    print("a box 2 tall, unscaled and only turned, spans {to - from:.3} upwards")
+
+    mut scene := gfx3d.scene(cam, items, 0)
+    order := scene.draw_order()
+    print("no shadows: {scene.casters(order, [(low, high)], [false]).len()} casters")
+    scene.light.shadows = true
+    every := scene.casters(order, [(low, high)], [false])
+    print("shadows: {every.len()} casters of {order.len()}")
+    scene.light.shadow_reach = 20.0
+    near := scene.casters(order, [(low, high)], [false])
+    print("with a reach of 20: {near.len() < every.len() / 4} {near.len() > 0}")
+    # The same light matrix whichever way the map's items were chosen, and a
+    # plan that maps only the near ones.
+    whole := scene.plan(order, seen)
+    lean := scene.plan(order, seen, casters: near)
+    mut mapped := 0
+    for run in lean.map
+        mapped += run.count
+    print("mapped {mapped == near.len()} drawn the same {whole.main.len() == lean.main.len()}")
+    print("records {(lean.records.len() / gfx3d.INSTANCE_BYTES) == near.len() + seen.len()}")
