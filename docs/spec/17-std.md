@@ -6678,4 +6678,4 @@ A `Client` runs one call at a time; `start` while a call is unfinished fails wit
 
 #### More on std.net.72
 
-Unary, server-streaming, client-streaming and bidirectional calls are all `start` with `send` and `recv` in the order the method needs. A deadline (`timeout_ms`) is checked with `time.mono_ns()` before every read; when it passes the call sends RST_STREAM CANCEL and fails with `DeadlineExceeded`.
+Unary, server-streaming, client-streaming and bidirectional calls are all `start` with `send` and `recv` in the order the method needs. A deadline (`timeout_ms`) is checked with `time.mono_ns()` before every read; when it passes the call sends RST_STREAM CANCEL and fails with `DeadlineExceeded`. A frame over 16384 bytes, one whose length its type does not allow, a `SETTINGS_MAX_FRAME_SIZE` outside 16384 to 16777215, a header block over 65536 bytes or more than 1000 response fields after the headers fails the call with `Internal`.
