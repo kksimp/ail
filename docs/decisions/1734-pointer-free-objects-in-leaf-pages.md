@@ -54,6 +54,17 @@ peak memory in MB.
 | structs of 16 floats and a `V3` kept in place | 4.6, 38 | 0.6, 38 |
 | structs of 16 floats, a `V3` and a list kept in place | 6.0, 46 | 5.2, 46 |
 
+A Ryzen 9 5900X (WSL2), the same binaries and runs:
+
+| kept list | main | this change |
+|---|---:|---:|
+| `List[gfx3d.Instance]` | 6.8, 56 | 4.8, 58 |
+| the same with `scale` set | 8.5, 62 | 6.1, 66 |
+| structs of 17 floats | 2.8, 35 | 0.5, 35 |
+| the same, list shuffled | 15.2, 72 | 2.0, 75 |
+| 16 floats and a `V3` kept in place | 3.0, 37 | 0.5, 38 |
+| 16 floats, a `V3` and a list kept in place | 4.2, 46 | 4.1, 46 |
+
 Instructions for the `Instance` list (callgrind, 10 collections): 1,438 M to 1,015 M in all; marking 1,217 M to
 808 M. The low-pause collector: 17-float structs 4.7 to 1.0 ms; `Instance` 20.3 to 15.5 ms at the median, the
 least the same (its own marking loop still queues empty lists, see below). Peak memory moves by 0 to 3 MB: leaf
@@ -70,7 +81,7 @@ collections, alone and from six tasks; it crashes when the runtime is changed to
 struct's string unmarked. `gc_leaf_shapes.ail` does the same for structs that look like numbers and hold a
 reference: a function value, an optional number, an enum with a payload, a generic struct filled in with a
 string, a list, a struct and a number, a `ref` cell, and tuples; it crashes when every struct object is sent to
-the leaf pages. Real-host timings (a Ryzen and the Mac) are owed: `gc1734.tgz`, prebuilt.
+the leaf pages. The Mac's timings are owed: `gc1734.tgz`, prebuilt.
 
 ## Rejected alternatives
 
