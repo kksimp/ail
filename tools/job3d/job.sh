@@ -60,6 +60,7 @@ if [ "${1:-linux}" = linux ]; then
         run spirv-val --target-env vulkan1.1 /tmp/gfx3d_sfs.spv
         run spirv-val --target-env vulkan1.1 /tmp/gfx3d_lvs.spv
         run spirv-val --target-env vulkan1.1 /tmp/gfx3d_lfs.spv
+        run spirv-val --target-env vulkan1.1 /tmp/gfx3d_cfs.spv
         run spirv-val --target-env vulkan1.1 /tmp/gfx3d_ovs.spv
         run spirv-val --target-env vulkan1.1 /tmp/gfx3d_ofs.spv
     else

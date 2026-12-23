@@ -33,6 +33,8 @@ pub struct Part
     pub texture_file str = ""
     pub normals int? = none
     pub roughness int? = none
+    ## Above 0 for a cut-out material (`alphaMode` `MASK`): see `Instance.cutoff`.
+    pub cutoff float = 0.0
 
 ## The parts, and the pictures stored inside the file.
 pub struct Model
@@ -411,6 +413,7 @@ fn File.part(self, name str, prim Json, world gfx3d.Mat4, mut found Pictures) Pa
     nz := u.cross(v).times(side)
     mut color := PLAIN
     mut alpha := 1.0
+    mut cutoff := 0.0
     mut picture := none
     mut normal_map := none
     mut rough_map := none
@@ -446,8 +449,11 @@ fn File.part(self, name str, prim Json, world gfx3d.Mat4, mut found Pictures) Pa
                 mut found,
             )?
         color = color_of(srgb(base[0]), srgb(base[1]), srgb(base[2]))
-        if material.text("alphaMode", "OPAQUE") == "BLEND"
+        kind := material.text("alphaMode", "OPAQUE")
+        if kind == "BLEND"
             alpha = base[3]
+        elif kind == "MASK"
+            cutoff = material.num("alphaCutoff") else 0.5
     mut spots := [0.0 for _ in 0..count * 2]
     if attributes.num("TEXCOORD_{set}") != none
         spots = self.values(whole(attributes, "TEXCOORD_{set}", -1), 2)?
@@ -487,6 +493,7 @@ fn File.part(self, name str, prim Json, world gfx3d.Mat4, mut found Pictures) Pa
         texture_file: file,
         normals: normal_map,
         roughness: rough_map,
+        cutoff: cutoff,
     )
 
 ## The triangles of `indices` with a vertex of their own and a flat normal each.
