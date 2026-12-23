@@ -156,6 +156,11 @@ fn split_ok(
     # A call in the tail may write through a `ref` the head reads.
     if refs and tail_writes.contains("#call")
         return false
+    # So may a write in the tail itself, to a cell reached from a name the head doesn't read.
+    mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false, hidden_ref: false)
+    w.block(cx.prog, cx.fx, tail)
+    if may_write_ref(cx, w)
+        return false
     # The tail may not leave the loop: the head ran ahead for later iterations.
     mut scan := new_scan(cx, var, is_range(iter))
     scan.block(tail)
