@@ -2518,7 +2518,19 @@ class HostForm : Form
         if (v == null) return;
         v.Focus();
         int dx = Dpi.Px(w) - v.Width, dy = Dpi.Px(h) - v.Height;
-        if (dx != 0 || dy != 0) ClientSize = new Size(ClientSize.Width + dx, ClientSize.Height + dy);
+        // A canvas that is the whole view (a std.gfx program) has a fixed size, so the window is
+        // measured by the panel holding it. AIL_APP_SIZE wins.
+        bool alone = current != null && current.Kind == "Canvas" && !sizeFromEnv;
+        if (alone)
+        {
+            dx = Dpi.Px(w) + body.Padding.Horizontal - body.Width;
+            dy = Dpi.Px(h) + body.Padding.Vertical - body.Height;
+        }
+        if (dx != 0 || dy != 0)
+        {
+            ClientSize = new Size(ClientSize.Width + dx, ClientSize.Height + dy);
+            if (alone) FitWorkArea(Screen.FromHandle(Handle), true);
+        }
         v.Invalidate();
     }
 

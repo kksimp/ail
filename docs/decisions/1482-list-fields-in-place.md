@@ -23,6 +23,10 @@ value like any other, so pushes, indexing, `mut` arguments and the runtime see n
 
 - **Storing** a list into such a field copies its three words; the list stored is always one nobody else holds (the
   existing copy rules), so its old header block is garbage.
+  *(2026-12-22, #2831)* The old header also gives up the elements block (its data word is set to 0). A stale word on a
+  stack or in a reused block can still lead the collector to that header, and a list's scan marks the elements block
+  after reading only as many elements as the header's length says. Elements pushed later through the struct were
+  therefore freed while in use.
 - **Copying** the struct copies the list deeply, then its words.
 - **Map keys and sets:** the shape marks such a field `J` before its `L` shape; the runtime walks it at the field's
   address and steps three words (`map.ail`).

@@ -45,7 +45,13 @@ TSS_QUIC := 512
 TSS_PRE := 520
 TSS_PREPOS := 528
 # 536: TS_TRH, the transcript's running hash (tls_client.ail).
-TSS_BYTES := 544
+TSS_BYTES := 576
+# Bytes read ahead (tls_ahead.ail): their block or 0, the next one, how many came, and 1 when the
+# read that brought them emptied the socket.
+TSS_AHEAD := 544
+TSS_AHPOS := 552
+TSS_AHLEN := 560
+TSS_AHSHORT := 568
 
 # A set of certificate and key pairs (std.net.97): the list of pair objects
 # (tls_keys.ail), the first the default; the application protocols (a list
@@ -163,7 +169,7 @@ fn ts_ready(o int) bool
         return false
     if load64(st + TS_PPOS) < load64(st + TS_PLEN) and load64(st + TS_TYPE) == 23
         return true
-    net_wait(load64(o + NET_FD), 1, 0) > 0
+    tsd_held(o) or net_wait(load64(o + NET_FD), 1, 0) > 0
 
 fn ts_tr_add(st int, p int, n int) int
     t := load64(st + TS_TRN)

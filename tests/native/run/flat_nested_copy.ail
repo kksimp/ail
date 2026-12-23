@@ -1,6 +1,8 @@
-## A list of structs that holds lists of structs holding lists, deep-copied (the shape of the checker's diagnostics):
-## the layout's own address copies must not hide the nested lists from `flat_scan` (#2831).
-## It fails only under a small heap goal (AIL_GC_GOAL_MB=4); the output is the same either way.
+## A list of structs that holds lists of structs holding lists, deep-copied (the shape of the checker's diagnostics).
+## A list made with no elements, moved into its struct and pushed to there leaves a dead header of length 0 behind;
+## the collector must not read the elements' block through it (#2831). The small heap goal makes it collect often.
+use std.gc
+
 struct Edit
     pos int
     end int
@@ -71,6 +73,7 @@ fn verify(ds List[Diag], what str)
     print("{what} bad {bad}")
 
 fn main()
+    gc.tune(4, 0)
     mut ds := List[Diag]()
     for i in 0..60000
         ds.push(mk(i))

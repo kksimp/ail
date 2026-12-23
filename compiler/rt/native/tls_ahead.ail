@@ -1,0 +1,54 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Reading ahead on a server's TLS connection. A record is read as its 5-byte head and then
+## its body, two system calls, and a third hears `EAGAIN` before the next request. Here the
+## head's read asks for `TRA_SIZE` bytes: a small request, or the last flight of a handshake,
+## comes in one call, and a read that came back short has emptied the socket, so the next one
+## waits first (as `NET_DRAINED` does in `net_fill`).
+##
+## `tc_raw_read` is the only reader of these bytes, and whoever waits for the socket asks
+## `tsd_held` first. A connection of `http.serve` waits in the server's readiness set, which
+## knows the socket only, so it reads as before.
+
+# Records up to this size, head included, come in one read.
+TRA_SIZE := 2048
+
+## Up to `n` bytes of `o`'s stream to `p`: `net_sys_recv`'s result.
+fn tra_recv(o int, p int, n int) int
+    fd := load64(o + NET_FD)
+    st := load64(o + NET_TLS)
+    if st == 0 or load64(st + TS_ROLE) != 1
+        return net_sys_recv(fd, p, n)
+    if tra_left(st) > 0
+        return tra_take(st, p, n)
+    if load64(o + NET_STREAM) != 0
+        return net_sys_recv(fd, p, n)
+    if load64(st + TSS_AHSHORT) != 0
+        store64(st + TSS_AHSHORT, 0)
+        return -11
+    if n >= TRA_SIZE
+        r := net_sys_recv(fd, p, n)
+        store64(st + TSS_AHSHORT, if r > 0 and r < n then 1 else 0)
+        return r
+    if load64(st + TSS_AHEAD) == 0
+        store_wb_put(st + TSS_AHEAD, alloc_raw(TRA_SIZE, KIND_BYTES))
+    r := net_sys_recv(fd, load64(st + TSS_AHEAD), TRA_SIZE)
+    if r <= 0
+        return r
+    store64(st + TSS_AHPOS, 0)
+    store64(st + TSS_AHLEN, r)
+    store64(st + TSS_AHSHORT, if r < TRA_SIZE then 1 else 0)
+    tra_take(st, p, n)
+
+## How many bytes read ahead are left on the server's TLS state `st`.
+fn tra_left(st int) int
+    load64(st + TSS_AHLEN) - load64(st + TSS_AHPOS)
+
+fn tra_take(st int, p int, n int) int
+    at := load64(st + TSS_AHPOS)
+    left := tra_left(st)
+    k := if n < left then n else left
+    copy_bytes(p, load64(st + TSS_AHEAD) + at, k)
+    store64(st + TSS_AHPOS, at + k)
+    k
