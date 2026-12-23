@@ -1,0 +1,118 @@
+# std.file streams (std.file.1-13) and `b[lo..hi].text()` (type.bytes.4, type.bytes.8): line endings,
+# invalid UTF-8, lines longer than a chunk, buffered writes around the 64 KiB flush, direct reads.
+use std.file
+
+fn sum(s str) int
+    mut h := 0
+    for c in s.chars()
+        h = (h * 31 + c.code()) % 1000000007
+    h
+
+fn show(p str) !
+    mut r := file.open(p)?
+    mut n := 0
+    mut chars := 0
+    mut h := 0
+    while line := r.read_line()?
+        n += 1
+        chars += line.len()
+        h = (h * 7 + sum(line)) % 1000000007
+        if n <= 6
+            head := if line.len() > 20 then line.chars()[0..20].join("") else line
+            print("  [{head}] {line.len()}")
+    print("  lines {n}, chars {chars}, hash {h}")
+
+fn main() !
+    dir := path.join(fs.temp_dir(), "ail-std-file-stream")
+    fs.make_dir(dir)?
+    p := path.join(dir, "t.txt")
+    cases := [
+        "",
+        "\n",
+        "one",
+        "a\r\nb\r\n\r\nc",
+        "x\r",
+        "\r\n\r",
+        "héllo\nwörld €\n😀\n",
+        "0123456\n01234567\n012345678\n",
+    ]
+    for c in cases
+        fs.write_text(p, c)?
+        print("case {c.len()}")
+        show(p)?
+    # Invalid UTF-8 becomes U+FFFD, in every position of a word.
+    bad := [97, 255, 10, 226, 130, 10, 98, 99, 100, 101, 102, 103, 104, 192, 128, 13, 10, 240, 159, 152]
+    fs.write_bytes(p, bytes.from_list([x.to_u8() for x in bad]))?
+    print("invalid")
+    show(p)?
+    b := fs.read_bytes(p)?
+    for lo in 0..5
+        print("slice {lo} [{b[lo..b.len() - lo].text()}]")
+    # Lines longer than a chunk and across chunk ends.
+    mut w := file.create(p)?
+    long := "y".repeat(70000)
+    w.write_line("short")?
+    w.write_line(long)?
+    for i in 0..30000
+        w.write_line("{i},{i * 7},né{i % 100}")?
+    print("tell {w.tell()}")
+    w.write("z".repeat(65535))?
+    w.write_line("")?
+    w.write_line("q".repeat(65535))?
+    w.write("tail")?
+    print("tell {w.tell()}")
+    w.flush()?
+    w.seek(0)?
+    w.write("SHORT")?
+    w.close()?
+    w.close()?
+    print("size {fs.metadata(p)?.size}")
+    show(p)?
+    mut a := file.append(p)?
+    a.write_line("")?
+    a.write_line("appended\r")?
+    a.write_bytes(bytes.from_list([x.to_u8() for x in [1, 2, 3]]))?
+    print("tell {a.tell()}")
+    a.close()?
+    show(p)?
+    # A writer left open flushes when it goes out of scope.
+    drop_writer(p)?
+    show(p)?
+    # read_into: served from the buffer, then straight from the file.
+    mut big := List[u8]()
+    for i in 0..300000
+        big.push((i * 31 % 251).to_u8())
+    fs.write_bytes(p, bytes.from_list(big))?
+    for size in [1000, 65536, 100000, 262144]
+        mut r := file.open(p)?
+        mut buf := List[u8]()
+        mut total := 0
+        mut check := 0
+        mut calls := 0
+        while true
+            k := r.read_into(mut buf, size)?
+            if k == 0
+                break
+            calls += 1
+            total += k
+            check = (check * 31 + buf[0].to_int() + buf[k - 1].to_int() + buf.len()) % 1000000007
+            if calls == 2
+                some := r.read(10)?
+                total += some.len()
+                if some.len() > 0
+                    check += some[0].to_int()
+        print("into {size}: {total} {check} {calls} at {r.tell()} left {buf.len()}")
+    mut r := file.open(p)?
+    mut buf := List[u8]()
+    r.seek(70000)
+    a1 := r.read_into(mut buf, 70000)?
+    a2 := r.read_into(mut buf, 5)?
+    a3 := r.read_into(mut buf, 70000)?
+    print("mixed {a1} {a2} {a3} {r.tell()} {buf[0]}")
+    fs.remove(p)?
+    fs.remove(dir)?
+
+fn drop_writer(p str) !
+    mut w := file.create(p)?
+    w.write_line("dropped")?
+    w.write("no newline")?

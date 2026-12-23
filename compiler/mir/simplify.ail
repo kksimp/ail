@@ -81,6 +81,14 @@ fn remove_trivial_params(mut g Func)
                     g.blocks[from_block[b][j]].term.args[from_edge[b][j]].remove_at(k)
                 changed = true
     final := [resolve(repl, v) for v in 0..repl.len()]
+    # Nothing replaced: every operand stays as it is.
+    mut same := true
+    for v in 0..final.len()
+        if final[v] != v
+            same = false
+            break
+    if same
+        return
     for b in 0..g.blocks.len()
         for i in 0..g.blocks[b].insts.len()
             g.blocks[b].insts[i] = g.blocks[b].insts[i].with_args([
@@ -104,9 +112,9 @@ fn branch_on_inner(mut g Func)
             if i.op == "not" and i.dst >= 0
                 negated[i.dst] = i.arg(0)
     for b in 0..g.blocks.len()
-        mut t := g.blocks[b].term
-        if t.kind != "branch" or not negated.contains(t.cond)
+        if g.blocks[b].term.kind != "branch" or not negated.contains(g.blocks[b].term.cond)
             continue
+        mut t := g.blocks[b].term
         t.cond = negated[t.cond]
         t.targets = [t.targets[1], t.targets[0]]
         t.args = [t.args[1], t.args[0]]
@@ -123,7 +131,8 @@ fn thread_bools(mut g Func)
     mut consts := Map[int, int]()
     for blk in g.blocks
         for i in blk.insts
-            for u in i.operands()
+            for op_k in 0..i.argc()
+                u := i.arg(op_k)
                 uses[u] += 1
             if i.op == "const" and i.dst >= 0
                 consts[i.dst] = i.imm
@@ -141,7 +150,8 @@ fn thread_bools(mut g Func)
         if t.args[0].len() != 0 or t.args[1].len() != 0 or t.targets[0] == b or t.targets[1] == b
             continue
         for q in 0..n
-            if q == b
+            # The terminator is copied only when it goes to `b`: most don't.
+            if q == b or not g.blocks[q].term.targets.contains(b)
                 continue
             mut qt := g.blocks[q].term
             mut changed := false
@@ -203,7 +213,8 @@ fn remove_dead(mut g Func)
     mut work := List[int]()
     for b in 0..nb
         for i in 0..g.blocks[b].insts.len()
-            for u in g.blocks[b].insts[i].operands()
+            for op_k in 0..g.blocks[b].insts[i].argc()
+                u := g.blocks[b].insts[i].arg(op_k)
                 uses[u] += 1
             d := g.blocks[b].insts[i].dst
             if d >= 0
@@ -227,7 +238,8 @@ fn remove_dead(mut g Func)
             continue
         dead[b][i] = true
         removed = true
-        for u in ins.operands()
+        for op_k in 0..ins.argc()
+            u := ins.arg(op_k)
             uses[u] -= 1
             if uses[u] == 0 and def_block[u] >= 0
                 work.push(u)

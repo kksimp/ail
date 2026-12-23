@@ -1,0 +1,48 @@
+## `io.eprint` from several tasks while others sleep (std.io.3, std.io.11):
+## each line comes out once and whole, on standard error only.
+use std.env
+use std.io
+use std.proc
+use std.time
+
+TASKS := 4
+LINES := 300
+
+fn nap(stop Atomic[bool])
+    while not stop.load()
+        time.sleep_ms(1)
+
+fn talk(who int)
+    for i in 0..LINES
+        io.eprint("task {who} line {i}")
+        if i % 16 == 0
+            time.sleep_ms(1)
+
+fn child()
+    stop := Atomic(false)
+    naps := TaskGroup()
+    for _ in 0..4
+        naps.add(spawn nap(stop))
+    talks := TaskGroup()
+    for who in 0..TASKS
+        talks.add(spawn talk(who))
+    talks.wait_all() else return
+    stop.store(true)
+    naps.wait_all() else return
+
+fn main() !
+    if env.args().contains("child")
+        child()
+        return
+    out := proc.run(env.program(), ["child"])?
+    mut seen := Map[str, int]()
+    for line in out.err.lines()
+        seen[line] = (seen.get(line) else 0) + 1
+    mut once := 0
+    for who in 0..TASKS
+        for i in 0..LINES
+            if (seen.get("task {who} line {i}") else 0) == 1
+                once += 1
+    print("lines once: {once} of {TASKS * LINES}")
+    print("other lines: {seen.len() - once}")
+    print("standard output: {out.out.len()} bytes")

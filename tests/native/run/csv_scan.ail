@@ -1,0 +1,60 @@
+# The record scanner of `std.csv` (std.csv.1, std.csv.6, std.csv.9, std.csv.12):
+# quotes, escapes, line endings, long fields and UTF-8 text.
+use std.csv
+
+fn show(text str, d csv.Dialect)
+    rows := csv.parse_with(text, d) else e
+        print("error {e.why} {e.row}")
+        return
+    mut out := List[str]()
+    for r in rows
+        out.push("[{r.join("|")}]:{r.len()}")
+    print(out.join(" "))
+
+fn main() !
+    d := csv.dialect()
+    for text in [
+        "",
+        "a",
+        "a,",
+        ",",
+        "a\n",
+        "a\r\nb",
+        "a\rb",
+        "a\n\nb\r\n\r\n",
+        "\"a,b\",c",
+        "\"say \"\"hi\"\" there\",2",
+        "\"two\nlines\",x",
+        "\"tail\"text,y",
+        "\"\"",
+        "\"\",\"\"",
+        "\"\"\"\"",
+        "ab\"cd,e\"f",
+        "\"open",
+        "x\n\"open",
+        "name,gr\u{fc}n,\"d\u{fc}ne \"\"\u{e9}t\u{e9}\"\"\",\u{65e5}\u{672c}\u{8a9e}\n",
+        "abcdefghijklmnopqrstuvwxyz0123456789,\"abcdefghijklmnopqrstuvwxyz \"\"0123456789\"\" abcdefghij\",z\n",
+    ]
+        show(text, d)
+    mut b := csv.dialect()
+    b.backslash = true
+    for text in [
+        "\"a\\\"b\",c",
+        "\"a\\\\b\"",
+        "\"a\\\u{e9}b\",c",
+        "\"a\\",
+        "\"a\\\"",
+        "a\\,b",
+        "\"abcdefgh\\\"ijklmnop\\\"q\"tail,2",
+    ]
+        show(text, b)
+    show("a\tb\t\"c\td\"", csv.tsv())
+    show("a;b", csv.semicolon())
+    mut u := csv.dialect()
+    u.sep = '\u{a7}'
+    show("a\u{a7}b\n\"c\u{a7}d\"\u{a7}e", u)
+    mut n := csv.dialect()
+    n.sep = '\n'
+    show("a\nb\rc", n)
+    fields := csv.parse("x,\u{e9}\u{e9},\"\u{e9} \"\"q\"\"\"")?
+    print("{fields[0][1].len()} {fields[0][1].byte_len()} {fields[0][2].len()}")

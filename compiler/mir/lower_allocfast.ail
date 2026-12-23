@@ -9,8 +9,8 @@
 ## path would have given it, with the same header, contents and accounting.
 ##
 ## The pass runs after every pass that removes allocations (`sroa`,
-## `stackify`, `scalar_lists`) and before `drop_unused`, so the leaves are
-## still in the module. A low-pause build is left alone: its barrier pass
+## `stackify`, `scalar_lists`), one function at a time (late.ail), with the
+## leaves `alloc_leaves` read before `drop_unused`. A low-pause build is left alone: its barrier pass
 ## knows a new object by its `rt.obj_new` call (lower_barrier.ail `WB_FRESH`).
 ## `AIL_OPT_OFF=allocfast` turns it off.
 
@@ -23,20 +23,14 @@ AF_KIND_ATOMIC := 11
 ## so one huge function does not grow without bound.
 AF_MAX_SITES := 64
 
-pub fn alloc_fast(mut m Module)
-    if opt_off("allocfast") or gc_lowpause_module(m)
-        return
+fn alloc_leaves(m Module) Map[str, Func]
     mut leaves := Map[str, Func]()
+    if opt_off("allocfast") or gc_lowpause_module(m)
+        return leaves
     for f in m.funcs
         if f.name.starts_with("rt.alloc_fast_") and af_is_leaf(f)
             leaves[f.name] = f
-    if leaves.len() == 0
-        return
-    mut specs := Map[str, Func]()
-    for k in 0..m.funcs.len()
-        if not m.funcs[k].name.starts_with("rt.")
-            if af_func(mut m.funcs[k], leaves, mut specs)
-                merge_blocks_in(mut m.funcs[k])
+    leaves
 
 ## A function this small gets copies at every site, in a loop or not.
 AF_SMALL_FUNC := 80

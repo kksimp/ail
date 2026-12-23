@@ -17,7 +17,7 @@ use std.gpu
 ## half precision for the activations and bf16 weights as they are read, which is what a model run in f16 does (an activation
 ## beyond 65504 becomes infinite). It is used where it is faster: on Metal, and on devices with cooperative matrices (`dev.coop_matrix()`), which are an NVIDIA
 ## card's tensor cores. `split` takes those cores too, with nearly all of f32's digits: an activation is multiplied as two halves,
-## its first 11 bits and the rest, so 22 of its 24 bits (at best to 2^-25; not for one beyond 65504), and bf16 weights are rounded
+## its first 11 bits and the rest, so 22 of its 24 bits (at best to 2^-25; activations must stay within 65504), and bf16 weights are rounded
 ## to half. Elsewhere it changes nothing. Not with `half`.
 pub struct Kind
     pub bf16 bool = false
@@ -111,6 +111,33 @@ pub fn source(kind Kind, ntok int, portable bool) str
 ## of more than one token, `AIL_GPU_TILE=simd` the SIMD-group tile, and `AIL_GPU_TILE=64x128x16` for `split` and `half` the tile of
 ## cooperative matrices with 16 columns a step (tokens a multiple of 32, rows of 64, columns 16 or 32), to compare them.
 pub fn open(dev gpu.Device, kind Kind) Product ! gpu.GpuError
+    assert(not (kind.half and kind.split), "std.gpu.68: `half` and `split` together are not a kind")
+    port := dev.spirv()
+    cs := picks(dev, kind)
+    dev.translate(kernels(dev, kind))
+    mut tiles := List[Tile]()
+    for c in cs
+        tiles.push(Tile(
+            p: dev.pipeline(text(kind, c, port), if c.ck > 0 then "dense_coop" else "dense_gemm")?,
+            bm: c.bm,
+            bn: c.bn,
+            threads: if c.plain or c.ck > 0 then 256 else 128,
+            upto: c.upto,
+        ))
+    Product(tiles: tiles, one: dev.pipeline(source(kind, 1, port), "dense_gemv")?)
+
+## The kernels `open` compiles for `kind`, for `dev.translate` with those of other modules (std.gpu.68).
+pub fn kernels(dev gpu.Device, kind Kind) List[(str, str)]
+    port := dev.spirv()
+    mut ks := [
+        (text(kind, c, port), if c.ck > 0 then "dense_coop" else "dense_gemm")
+        for c in picks(dev, kind)
+    ]
+    ks.push((source(kind, 1, port), "dense_gemv"))
+    ks
+
+## The tiles of `kind` on `dev`, or the one `AIL_GPU_TILE` asks for.
+fn picks(dev gpu.Device, kind Kind) List[Cut]
     port := dev.spirv()
     knob := (env.get("AIL_GPU_TILE") else "").split("x")
     coop := port and dev.coop_matrix()
@@ -132,16 +159,7 @@ pub fn open(dev gpu.Device, kind Kind) Product ! gpu.GpuError
             upto: ANY,
             ck: knob[2].to_int() else 16,
         )]
-    mut tiles := List[Tile]()
-    for c in cs
-        tiles.push(Tile(
-            p: dev.pipeline(text(kind, c, port), if c.ck > 0 then "dense_coop" else "dense_gemm")?,
-            bm: c.bm,
-            bn: c.bn,
-            threads: if c.plain or c.ck > 0 then 256 else 128,
-            upto: c.upto,
-        ))
-    Product(tiles: tiles, one: dev.pipeline(source(kind, 1, port), "dense_gemv")?)
+    cs
 
 ## The job of one product (std.gpu.68): `w` the weights as the file stores them (row after row), `x` f32, `bias` `rows` f32
 ## numbers (any buffer where not `biased`), `out` f32. `out` must not overlap `x`.

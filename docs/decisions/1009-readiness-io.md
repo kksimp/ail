@@ -74,3 +74,7 @@ Rejected alternatives:
 
 - **Looking the calls up at run time with `GetProcAddress`:** the runtime has no indirect C call.
 - **Opening AFD through `CreateFileW` on `\\.\GLOBALROOT\Device\Afd` and using `DeviceIoControl`:** this was not tested on ail-win. It also departs from the design that wepoll, mio and libuv share, and that this ADR chose.
+
+## Amendment 2026-12-23: one tag per wait
+
+`rdy_wait` now asks the set for one tag (`epoll_wait` with `maxevents` 1, the same for `kevent` and `GetQueuedCompletionStatusEx`). It took up to 64 before, and `serve_accept`, which returns after one request, armed the rest again: at 48 busy connections that was about 12 `epoll_ctl` calls a request. Taken one at a time, the others stay armed for the next wait or another task. Measured on a 4-core Linux x86-64 cloud box, `http.run` with 48 keep-alive connections: about 27,000-55,000 requests a second before, 93,000-105,000 after, with tasks parked or not. A worker's own set (ADR 1516) still takes up to 64.

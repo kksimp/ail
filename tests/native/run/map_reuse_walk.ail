@@ -1,0 +1,104 @@
+# Lookups that reuse an entry while nothing changes the table (native.map.1), and `for k, v in m`
+# that walks the table itself (type.map.5, type.tuple.5), under GC pressure.
+struct Account
+    balance int
+    deposits int
+    last int
+
+fn poke(mut m Map[int, int])
+    for i in 100..400
+        m[i] = i
+
+fn accounts(n int)
+    mut accts := Map[int, Account]()
+    mut seed := 3
+    for i in 0..n
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        id := (seed >> 4) % 500
+        if not accts.contains(id)
+            accts[id] = Account(balance: 0, deposits: 0, last: 0)
+        accts[id].balance += seed % 1000 - 400
+        if seed % 3 == 0
+            accts[id].deposits += 1
+        else
+            accts[id].balance -= 1
+        accts[id].last = i
+    mut sum := 0
+    for k, a in accts
+        sum += k + a.balance + a.deposits * 3 + a.last * 7
+    print("accounts {accts.len()} {sum}")
+
+fn changes()
+    mut m := Map[int, int]()
+    m[1] = 10
+    k := 1
+    a := m[k]
+    poke(mut m)
+    b := m[k]
+    m.remove(k)
+    print("{a} {b} {m.contains(k)} {m.get(k) else -1}")
+    m[k] = 11
+    c := m.contains(k)
+    d := m[k]
+    m = Map[int, int]()
+    print("{c} {d} {m.contains(k)} {m.len()}")
+    for i in 0..40
+        key := i % 4
+        if not m.contains(key)
+            m[key] = 0
+        x := m[key]
+        m[key] = x + 1
+        if m.contains(key) and i % 7 == 0
+            m.remove(key)
+        if m.contains(key)
+            m[key] += m[key]
+    print("{m}")
+
+fn walk()
+    mut m := Map[str, str]()
+    for i in 0..3000
+        m["k{i}"] = "v{i * 3}"
+    for i in 0..3000
+        if i % 3 != 0
+            m.remove("k{i}")
+    mut keys := List[str]()
+    mut chars := 0
+    mut seen := 0
+    for k, v in m
+        seen += 1
+        if seen % 5 == 0
+            continue
+        if seen > 900
+            break
+        keys.push(k)
+        junk := "{k}={v}{v}{v}"
+        chars += junk.len()
+    print("{seen} {keys.len()} {keys[0]} {keys[keys.len() - 1]} {chars}")
+    mut pairs := 0
+    for _, v in m
+        for k2, _ in m
+            if k2.len() + v.len() > 9
+                pairs += 1
+    print(pairs)
+    # A body that changes the map sees it as it was when the loop started.
+    mut n := Map[int, float]()
+    for i in 0..5
+        n[i] = i.to_float() / 2.0
+    mut total := 0.0
+    for k, v in n
+        n[k + 100] = v
+        n.remove(k)
+        total += v
+    print("{total} {n}")
+    mut empty := Map[int, bool]()
+    for k, v in empty
+        print("never {k} {v}")
+    empty[2] = true
+    empty[3] = false
+    for k, v in empty
+        print("{k} {v}")
+
+fn main()
+    accounts(20000)
+    changes()
+    walk()

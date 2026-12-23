@@ -334,19 +334,30 @@ fn nn_scores32(
 ## The fewest numbers a row has for `s32_direct`: with 64 heads of 64 numbers the buffer was 7% faster, 256 were level.
 S32_DIRECT_MIN := 256
 
-## The most heads of bfloat16 rows `s32_direct` takes: with 64 heads widening once for all of them was 2-7% faster.
+## The most heads of bfloat16 rows `s32_direct` takes: with 64 heads widening once for all of them was 4% faster (its
+## conversion takes two steps a key, half precision's one).
 S32_DIRECT_BF := 32
 
 ## Whether `rep` heads (at least four) go against the keys as they are in memory (`s32_keys`), each widened as it is
 ## loaded, rather than against a buffer of widened keys: half precision and bfloat16 rows on x86-64. Four copies at once
 ## on a 4-core x86-64 VM, GFLOP/s a core, buffer and as they are: F16 2,048 numbers by 4 heads 23 and 36, by 16 42 and
-## 62, by 64 59 and 69; 8,192 by 64 56 and 65; BF16 2,048 by 4 23 and 37, by 32 52 and 55, by 64 60 and 59. ARM64 keeps
-## the buffer (not timed).
+## 62, by 64 60 and 69; BF16 by 4 23 and 38, by 16 45 and 56, by 64 60 and 61. A large list's data starts 8 bytes past a
+## 32-byte boundary, so half the loads of a `_singles` call's heads straddle two cache lines; with 6 numbers before the
+## first head they do not, and 64 heads ran 69 and 69 (F16), 69 and 66 (BF16). ARM64 keeps
+## the buffer until the kernels are timed there; `AIL_S32_DIRECT` 1 or 0 turns this on or off on either (found once a
+## thread and kept in its scratch words, `OS_S32` + 32, plus one).
 fn s32_direct(bf int, rep int, hd int) bool
-    (target() == 0 or target() == 3)
-        and hd % 16 == 0
-        and hd >= S32_DIRECT_MIN
-        and (bf == 0 or bf == 1 and rep <= S32_DIRECT_BF)
+    if hd % 16 != 0 or hd < S32_DIRECT_MIN or bf == 2 or bf == 1 and rep > S32_DIRECT_BF
+        return false
+    cell := os_scratch(OS_S32)
+    mut v := load64(cell + 32)
+    if v == 0
+        v = if target() == 0 or target() == 3 then 2 else 1
+        e := os_env_get("AIL_S32_DIRECT")
+        if os_ok() and str_addr(e) != 0 and load64(str_addr(e)) > 0
+            v = s32_digits(str_addr(e) + 16, load64(str_addr(e))).min(1) + 1
+        store64(cell + 32, v)
+    v == 2
 
 ## Numbers a slice of `s32_keys` holds with more than `S32_KEYS_WHOLE` heads: four heads of 1,024 singles and three keys
 ## of 1,024 halves are 22 KiB, in the first level of the cache.
@@ -661,7 +672,7 @@ fn vec_s32x4(blk int)
     s32_def(blk, load64(blk + 56))
 
 ## `vec_s32x4` for half precision keys as they are (word 4 the first key's bytes, word 5 the bytes from one to the
-## next): the same numbers as with each key widened first. x86-64 assembles it.
+## next): the same numbers as with each key widened first. x86-64 and ARM64 assemble it.
 fn vec_s32x4h(blk int)
     s32_keys_def(blk, 0)
 

@@ -121,7 +121,8 @@ fn spilled_loops(f mir.Func, loc List[int]) List[int]
         for b in lp.blocks
             blk := f.blocks[b]
             for i in blk.insts
-                for a in i.operands()
+                for op_k in 0..i.argc()
+                    a := i.arg(op_k)
                     if loc[a] >= SLOT_BASE
                         found = true
                 if i.dst >= 0 and loc[i.dst] >= SLOT_BASE
@@ -175,7 +176,8 @@ fn allocate_with(f mir.Func, t Target, heads List[int]) Alloc
             touched.push(p)
         mut k := bstart[b] + 2
         for i in blk.insts
-            for a in i.operands()
+            for op_k in 0..i.argc()
+                a := i.arg(op_k)
                 last[a] = k
             if i.dst >= 0
                 first[i.dst] = k + 1
@@ -250,7 +252,8 @@ fn allocate_with(f mir.Func, t Target, heads List[int]) Alloc
             if is_call(i) and i.op == "call"
                 mut ni2 := 0
                 mut nf2 := 0
-                for a in i.operands()
+                for op_k in 0..i.argc()
+                    a := i.arg(op_k)
                     if f.vals[a].is_float()
                         if nf2 < t.float_args.len() and arrive[a] < 0 and short_lived(
                             start,
@@ -406,7 +409,8 @@ fn carve_holes(
             for i in blk.insts
                 if i.dst >= 0
                     hot[i.dst] = true
-                for a in i.operands()
+                for op_k in 0..i.argc()
+                    a := i.arg(op_k)
                     hot[a] = true
             for a in blk.term.uses()
                 hot[a] = true
@@ -495,7 +499,8 @@ fn use_weights(f mir.Func) List[int]
         for i in blk.insts
             if i.dst >= 0
                 w[i.dst] += unit
-            for a in i.operands()
+            for op_k in 0..i.argc()
+                a := i.arg(op_k)
                 w[a] += unit
         for a in blk.term.uses()
             w[a] += unit
@@ -515,7 +520,8 @@ fn in_loops(f mir.Func) List[bool]
             for i in blk.insts
                 if i.dst >= 0
                     h[i.dst] = true
-                for a in i.operands()
+                for op_k in 0..i.argc()
+                    a := i.arg(op_k)
                     h[a] = true
             for a in blk.term.uses()
                 h[a] = true
@@ -609,7 +615,8 @@ fn liveness(f mir.Func, order List[int]) List[List[int]]
                 def_at[p] = b
                 defs[b].push(p)
         for inst in blk.insts
-            for a in inst.operands()
+            for op_k in 0..inst.argc()
+                a := inst.arg(op_k)
                 if def_at[a] != b and read_at[a] != b
                     read_at[a] = b
                     reads[b].push(a)
@@ -827,7 +834,8 @@ fn soft_compares(f mir.Func) List[bool]
     mut uses := [0 for _ in 0..f.vals.len()]
     for blk in f.blocks
         for i in blk.insts
-            for a in i.operands()
+            for op_k in 0..i.argc()
+                a := i.arg(op_k)
                 uses[a] += 1
         for a in blk.term.uses()
             uses[a] += 1
