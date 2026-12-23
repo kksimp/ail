@@ -1,0 +1,68 @@
+## Wind (std.gfx3d.42): a swaying item leans downwind, more the higher above its
+## `at`, and holds still at `at`'s height; nothing moves without wind or sway.
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn blade() gfx3d.Mesh
+    # A thin upright strip from y = 0 to y = 2.
+    gfx3d.Mesh(
+        positions: [-0.1, 0.0, 0.0, 0.1, 0.0, 0.0, 0.1, 2.0, 0.0, -0.1, 2.0, 0.0],
+        normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        indices: [0, 1, 2, 0, 2, 3],
+    )
+
+## The middle column lit in row `y` of a 64 by 64 picture, or -1.
+fn column(px bytes, y int) int
+    mut sum := 0
+    mut n := 0
+    for x in 0..64
+        if px[(y * 64 + x) * 4 + 1].to_int() > 0
+            sum += x
+            n += 1
+    if n == 0 then -1 else sum / n
+
+fn shot(r render.Renderer, scene gfx3d.Scene) bytes ! render.RenderError
+    mut target := r
+    target.render(scene, 64, 64)?.pixels
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    print(r.add_mesh(blade()))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.0, 5.0), gfx3d.v3(0.0, 1.0, 0.0), 45.0, 1.0)
+
+    item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x00ff00)
+    mut scene := gfx3d.scene(camera, [item], 0x000000)
+    scene.light.shadows = false
+    still := shot(r, scene)?
+    print("still: top {column(still, 18)} foot {column(still, 46)}")
+
+    # Wind alone, or sway alone, moves nothing.
+    scene.wind = gfx3d.v3(0.3, 0.0, 0.0)
+    print("no sway: {shot(r, scene)? == still}")
+    scene.wind = none
+    scene.items[0].sway = 1.0
+    print("no wind: {shot(r, scene)? == still}")
+
+    scene.wind = gfx3d.v3(0.3, 0.0, 0.0)
+    bent := shot(r, scene)?
+    print("blown: top {column(bent, 18)} foot {column(bent, 46)}")
+    scene.time = 2.0
+    later := shot(r, scene)?
+    print("later: top {column(later, 18)} moves {later != bent}")
+
+    blowing := scene.items[0]
+    print("blows: {scene.blows(blowing)}")
+    p := scene.swayed(blowing, gfx3d.v3(0.0, 2.0, 0.0))
+    foot := scene.swayed(blowing, gfx3d.v3(0.0, 0.0, 0.0))
+    print("tip leans {p.x > 0.0} by at most {p.x <= 0.6}; foot stays {foot.x == 0.0}")
+    low, high := blowing.reach(
+        false,
+        gfx3d.v3(-0.1, 0.0, 0.0),
+        gfx3d.v3(0.1, 2.0, 0.0),
+        wind: scene.wind,
+    )
+    print("reach {low.x < -0.6} {high.x > 0.6}")
+    mut record := List[u8]()
+    scene.put_instance(0, mut record)
+    print("record {record.len() == gfx3d.INSTANCE_BYTES}")

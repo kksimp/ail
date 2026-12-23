@@ -332,11 +332,57 @@ pub struct Instance
     ## Whether the item casts a shadow: not for a sky or the land under
     ## everything, which would widen the shadow map (std.gfx3d.27).
     pub casts bool = true
+    ## The handle of a shader from `Renderer.add_shader` that gives the surface
+    ## its color (std.gfx3d.41).
+    pub shader int? = none
+    ## How far the scene's wind sways the item: a point as high above or below
+    ## `at` as 1 leans by `sway` times `Scene.wind` in a full gust, and the point
+    ## at `at`'s height holds still (std.gfx3d.42).
+    pub sway float = 0.0
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints.
-pub fn Instance.reach(self, bends bool, low Vec3, high Vec3)(Vec3, Vec3)
-    if bends then posed_bounds(low, high, self.pose) else (low, high)
+pub fn Instance.reach(self, bends bool, low Vec3, high Vec3, wind Vec3? = none)(Vec3, Vec3)
+    a, b := if bends then posed_bounds(low, high, self.pose) else (low, high)
+    blowing := wind else return (a, b)
+    lean := blowing.length() * self.sway.abs()
+    if lean == 0.0
+        return (a, b)
+    # A wider box, by as far as the highest or lowest corner can lean.
+    m := self.model().m
+    mut height := 0.0
+    for corner in 0..8
+        x := if corner % 2 == 0 then a.x else b.x
+        y := if corner / 2 % 2 == 0 then a.y else b.y
+        z := if corner / 4 == 0 then a.z else b.z
+        height = height.max((m[1] * x + m[5] * y + m[9] * z + m[13] - self.at.y).abs())
+    far := lean * height
+    size := self.size()
+    pad := v3(
+        far / size.x.abs().max(1.0e-6),
+        far / size.y.abs().max(1.0e-6),
+        far / size.z.abs().max(1.0e-6),
+    )
+    (a.minus(pad), b.plus(pad))
+
+## How fast a swaying point swings, in radians a second, and how much a gust
+## changes across one unit of the world.
+SWAY_RATE := 2.5
+SWAY_WAVE := 1.5
+
+## Where the wind takes the world point `p` of `item` at the scene's `time`
+## (std.gfx3d.42). The GPU's vertex shaders do the same.
+pub fn Scene.swayed(self, item Instance, p Vec3) Vec3
+    blowing := self.wind else return p
+    w := blowing.times(item.sway)
+    across := (w.x * w.x + w.z * w.z).sqrt().max(1.0e-6)
+    phase := self.time * SWAY_RATE - (p.x * w.x + p.z * w.z) / across * SWAY_WAVE
+    p.plus(w.times((p.y - item.at.y).abs() * (0.65 + 0.35 * phase.sin())))
+
+## Whether the wind moves the item at all.
+pub fn Scene.blows(self, item Instance) bool
+    blowing := self.wind else return false
+    item.sway != 0.0 and blowing.length() > 0.0
 
 fn Instance.size(self) Vec3
     self.scale else v3(1.0, 1.0, 1.0)
@@ -622,9 +668,24 @@ pub struct Scene
     pub grade Grade? = none
     ## Drawn after the items, in this order (std.gfx3d.40).
     pub particles List[Particles] = []
+    ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
+    ## four numbers (std.gfx3d.41).
+    pub time float = 0.0
+    pub params List[float] = []
+    ## The direction the wind blows in and, as its length, how hard: it sways
+    ## the items with a `sway`, in time with `time` (std.gfx3d.42).
+    pub wind Vec3? = none
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
     Scene(camera: cam, items: items, light: default_light(), background: background)
+
+## The five numbers shaders read: `time`, then `params`, 0 where there are
+## fewer than four (std.gfx3d.41).
+pub fn Scene.knobs(self) List[float]
+    mut out := [self.time, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..self.params.len().min(4)
+        out[i + 1] = self.params[i]
+    out
 
 ## Whether drawing the scene needs where each pixel is in the world: it has
 ## point lights, a shiny item, a normal, roughness or emissive map, layers, or the scene has fog
@@ -633,7 +694,7 @@ pub fn Scene.needs_lamps(self) bool
     self.light.points.len() > 0
         or self.fog != none
         or self.grade != none
-        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0)
+        or self.items.any(|i| i.shine > 0.0 or i.mapped() or i.layers != none or i.cutoff > 0.0 or i.shader != none)
 
 ## Whether the item names a normal, roughness or emissive map.
 pub fn Instance.mapped(self) bool
@@ -664,6 +725,45 @@ pub fn Scene.draw_order(self) List[int]
         solid.push(i)
     solid
 
+# ---- Shaders (std.gfx3d.41) ----
+
+## A color as a shader gives it, each part from 0 to 1 as on the screen.
+pub struct Color
+    pub r float
+    pub g float
+    pub b float
+
+## What a shader knows of the pixel it colors: where it lies on the mesh's
+## texture, where it is and which way it faces in the world, the color it would
+## have had (the item's color times its texture's and its corners'), and the
+## scene's `time` and `params`.
+pub struct Surface
+    pub u float
+    pub v float
+    pub at Vec3
+    pub normal Vec3
+    pub color Color
+    pub time float
+    pub p0 float
+    pub p1 float
+    pub p2 float
+    pub p3 float
+
+## A shader: the function, which the CPU rasteriser calls, and its code for the
+## GPU, which the compiler makes from it.
+pub struct Shader
+    pub run fn(Surface) Color
+    pub code List[int]
+
+## The shader that colors a surface as `run` says. Give the function by its
+## name: the compiler reads its body to make the GPU's code.
+pub fn shader(run fn(Surface) Color) Shader
+    Shader(run: run, code: [])
+
+## What the compiler turns `shader(run)` into.
+pub fn shader_code(run fn(Surface) Color, code List[int]) Shader
+    Shader(run: run, code: code)
+
 # ---- Many copies in one draw (std.gfx3d.11) ----
 
 ## Items a GPU draws with one call: the same mesh, textures and kind, so that
@@ -684,8 +784,8 @@ pub struct Batch
 ## without.
 pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     mut out := List[Batch]()
-    mut opaque := Map[(int, int, int, int), int]()
-    mut last := (-1, -1, -1, -1)
+    mut opaque := Map[(int, int, int, int, int), int]()
+    mut last := (-1, -1, -1, -1, -1)
     mut last_alpha := 0.0
     for n in order
         item := self.items[n]
@@ -698,7 +798,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             + (if item.cutoff > 0.0 then 1 else 0)
             + (if bends then 2 else 0)
             + (if item.shine > 0.0 then 4 else 0)
-        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1)
+        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1)
         if item.alpha >= 1.0
             if at := opaque.get(both)
                 out[at].items.push(n)
@@ -723,8 +823,21 @@ pub INSTANCE_BYTES := 160
 ## and where its joints start, the colors of the lights and its glow.
 pub fn Scene.put_instance(self, n int, mut out List[u8], bones int = 0)
     item := self.items[n]
-    for v in item.model().m
-        out.push_f32_le(v)
+    # The model matrix, whose bottom row is 0 0 0 1 for every item: the shaders
+    # take that for granted, and get the lean of the wind and its clock there.
+    blows := self.blows(item)
+    lean := (self.wind else v3(0.0, 0.0, 0.0)).times(item.sway)
+    for k, v in item.model().m.enumerate()
+        if blows and k == 3
+            out.push_f32_le(lean.x)
+        elif blows and k == 7
+            out.push_f32_le(lean.y)
+        elif blows and k == 11
+            out.push_f32_le(lean.z)
+        elif blows and k == 15
+            out.push_f32_le(self.time * SWAY_RATE)
+        else
+            out.push_f32_le(v)
     nm := item.normal_matrix().m
     dir := self.light.dir.times(self.light.diffuse)
     toward := [dir.x, dir.y, dir.z]
@@ -1234,7 +1347,7 @@ pub fn Scene.light_matrix(self, meshes List[Mesh], boxes List[(Vec3, Vec3)] = []
         if not seen.contains(item.mesh)
             seen[item.mesh] = if item.mesh < boxes.len() then boxes[item.mesh] else meshes[item.mesh].bounds()
         unposed, far := seen[item.mesh]
-        a, b := item.reach(meshes[item.mesh].skinned(), unposed, far)
+        a, b := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: self.wind)
         m := item.model().m
         mut from := v3(1.0e30, 1.0e30, 1.0e30)
         mut to := v3(-1.0e30, -1.0e30, -1.0e30)

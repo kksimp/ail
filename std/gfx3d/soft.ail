@@ -67,6 +67,26 @@ fn corner(
         ) else gfx3d.v3(1.0, 1.0, 1.0),
     )
 
+## The mesh to draw for `item` and the matrix that places it: for one the wind
+## sways, its points already in the world (std.gfx3d.42).
+fn blown(scene gfx3d.Scene, item gfx3d.Instance, mesh gfx3d.Mesh)(gfx3d.Mesh, gfx3d.Mat4)
+    model := item.model()
+    if not scene.blows(item)
+        return (mesh, model)
+    mut out := mesh
+    for i in 0..mesh.vertex_count()
+        p := moved(
+            model,
+            mesh.positions[i * 3],
+            mesh.positions[i * 3 + 1],
+            mesh.positions[i * 3 + 2],
+        )
+        q := scene.swayed(item, p)
+        out.positions[i * 3] = q.x
+        out.positions[i * 3 + 1] = q.y
+        out.positions[i * 3 + 2] = q.z
+    (out, gfx3d.identity())
+
 ## The point where the edge `a b` crosses the near plane `z = 0`.
 fn cut(a Corner, b Corner) Corner
     t := a.z / (a.z - b.z)
@@ -213,6 +233,7 @@ fn shade(
     gloss float,
     grade gfx3d.Grade?,
     given gfx3d.Vec3,
+    painted gfx3d.Color?,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     mut lambert := light.diffuse * (if facing > 0.0 then facing else 0.0)
@@ -228,6 +249,11 @@ fn shade(
     mut r := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
     mut g := (item.color / 256 % 256).to_float() / 255.0 * tint.y
     mut b := (item.color % 256).to_float() / 255.0 * tint.z
+    # A shader's color stands in for the surface's own (std.gfx3d.41).
+    if own := painted
+        r = own.r.max(0.0)
+        g = own.g.max(0.0)
+        b = own.b.max(0.0)
     if grade != none
         r = r.pow(2.2)
         g = g.pow(2.2)
@@ -471,6 +497,8 @@ fn fill_triangle(
     camera gfx3d.Camera,
     fog gfx3d.Fog?,
     grade gfx3d.Grade?,
+    painter gfx3d.Shader?,
+    knobs List[float],
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -534,7 +562,12 @@ fn fill_triangle(
                 shine = item.shine * smooth
                 gloss = 1.0 + (item.gloss - 1.0) * smooth
             mut at_world := gfx3d.v3(0.0, 0.0, 0.0)
-            if light.points.len() > 0 or item.shine > 0.0 or fog != none or grade != none
+            painting := if _ := painter then true else false
+            if light.points.len() > 0
+                or item.shine > 0.0
+                or fog != none
+                or grade != none
+                or painting
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
             # What a graded frame adds in linear light; any other adds it after.
@@ -542,6 +575,25 @@ fn fill_triangle(
             if grade != none
                 if picture := maps.emissive
                     given = textured(picture, a, b, c, area, cx, cy)
+            mut painted := none
+            if shading := painter
+                u, v := mapped(a, b, c, area, cx, cy)
+                kept := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
+                green := (item.color / 256 % 256).to_float() / 255.0 * tint.y
+                blue := (item.color % 256).to_float() / 255.0 * tint.z
+                run := shading.run
+                painted = run(gfx3d.Surface(
+                    u: u,
+                    v: v,
+                    at: at_world,
+                    normal: normal.unit(),
+                    color: gfx3d.Color(r: kept, g: green, b: blue),
+                    time: knobs[0],
+                    p0: knobs[1],
+                    p1: knobs[2],
+                    p2: knobs[3],
+                    p3: knobs[4],
+                ))
             mut r, mut g, mut bl := shade(
                 light,
                 item,
@@ -555,6 +607,7 @@ fn fill_triangle(
                 gloss,
                 grade,
                 given,
+                painted,
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -594,8 +647,8 @@ fn shadow_map(
     for item in scene.items
         if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha < 1.0 or not item.casts
             continue
-        mesh := meshes[item.mesh].posed(item.pose)
-        m := lm.mul(item.model())
+        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
+        m := lm.mul(model)
         mut at := List[gfx3d.Vec3]()
         for i in 0..mesh.vertex_count()
             p := moved(
@@ -757,6 +810,7 @@ pub fn draw(
     w int,
     h int,
     textures List[gfx3d.Texture] = [],
+    shaders List[gfx3d.Shader] = [],
 ) List[u8]
     requires w > 0 and h > 0
     mut px := [0.to_u8() for _ in 0..w * h * 4]
@@ -771,20 +825,21 @@ pub fn draw(
     boxes := [mesh.bounds() for mesh in meshes]
     lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
     map := if shadows then shadow_map(meshes, scene, lm, textures) else List[float]()
+    knobs := scene.knobs()
     for n in scene.draw_order()
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
             continue
         unposed, far := boxes[item.mesh]
-        low, high := item.reach(meshes[item.mesh].skinned(), unposed, far)
+        low, high := item.reach(meshes[item.mesh].skinned(), unposed, far, wind: scene.wind)
         if not scene.camera.sees(item.model(), low, high)
             continue
-        mesh := meshes[item.mesh].posed(item.pose)
-        mvp := scene.camera.view_proj.mul(item.model())
+        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
+        mvp := scene.camera.view_proj.mul(model)
         nm := item.normal_matrix()
-        lmm := lm.mul(item.model())
-        model := item.model()
+        lmm := lm.mul(model)
         tex := picture_of(textures, item.texture)
+        painter := shader_of(shaders, item.shader)
         normals := picture_of(textures, item.normals)
         roughness := picture_of(textures, item.roughness)
         for t in 0..mesh.indices.len() / 3
@@ -822,9 +877,17 @@ pub fn draw(
                     scene.camera,
                     scene.fog,
                     scene.grade,
+                    painter,
+                    knobs,
                 )
     sparkle(mut px, depth, scene, textures, w, h)
     px
+
+fn shader_of(shaders List[gfx3d.Shader], handle int?) gfx3d.Shader?
+    at := handle else return none
+    if at < 0 or at >= shaders.len()
+        return none
+    shaders[at]
 
 ## Draws the scene's particles over the items (std.gfx3d.40): each a rectangle
 ## on the screen at one depth, hidden by what is nearer and hiding nothing.
@@ -911,8 +974,8 @@ pub fn pick(meshes List[gfx3d.Mesh], scene gfx3d.Scene, x float, y float, w int,
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0
             continue
-        mesh := meshes[item.mesh].posed(item.pose)
-        mvp := scene.camera.view_proj.mul(item.model())
+        mesh, model := blown(scene, item, meshes[item.mesh].posed(item.pose))
+        mvp := scene.camera.view_proj.mul(model)
         nm := item.normal_matrix()
         for t in 0..mesh.indices.len() / 3
             ca := corner(mvp, nm, mvp, mvp, mesh, mesh.indices[t * 3])

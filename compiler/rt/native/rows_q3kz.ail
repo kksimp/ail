@@ -1,0 +1,29 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `rows_q3_k_sb` (type.bytes.81) for 16 lanes on x86-64 CPUs with AVX-512 and AVX512-VNNI (`zmm_on`, rows_q4kz.ail): `rt.vec_rq3sz`
+## takes eight rows at a time in 512-bit registers and `rt.vec_rq3st` sixteen in Intel AMX's tiles (`amx_on`), both in
+## compiler/x64/kernels_rq3kz.ail, with `rt.vec_rq3s`'s sums, fold and bits. `rows_q3sb_lanes` gives them the rows that come in eights
+## or sixteens (`kz_rows`).
+
+## The words of `blk` (128 bytes), a scratch (`Q3_X + 4096` bytes in kernels_rq3kz.ail) and room to align it to 64.
+RQ3KZ_SCR := 10880
+
+## `vec_rq3s`'s words of `blk` with 16 the rows a multiple of 8, 56 `tw` 16 and 80 the scratch, aligned to 64. This body is the kernel's
+## definition.
+fn vec_rq3sz(blk int)
+    rq3s_def(blk)
+
+## The rows a multiple of 16.
+fn vec_rq3st(blk int)
+    rq3s_def(blk)
+
+## The rows `kz_rows` gave, `blk`'s words (up to 64 bytes) copied to `pad`, where there is room for the scratch's.
+fn rq3kz_call(blk int, pad int)
+    for i in 0..8
+        store64(pad + 8 * i, load64(blk + 8 * i))
+    store64(pad + 80, (pad + 191) / 64 * 64)
+    if kt_rows(pad)
+        vec_rq3st(pad)
+    else
+        vec_rq3sz(pad)

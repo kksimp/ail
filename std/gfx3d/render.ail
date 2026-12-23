@@ -21,6 +21,7 @@ pub error struct RenderError "{self.why}"
 pub struct Renderer
     meshes List[gfx3d.Mesh]
     textures List[gfx3d.Texture]
+    shaders List[gfx3d.Shader] = []
     ## The texture handles removed: items that name one are drawn without it.
     gone Map[int, bool]
     gpu metal.Metal?
@@ -87,6 +88,24 @@ pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
 ## (std.gfx3d.20).
 pub fn Renderer.remove_mesh(mut self, handle int) ! RenderError
     self.update_mesh(handle, gfx3d.empty_mesh())?
+
+## Keeps `shader` and returns the handle an `Instance.shader` names it by,
+## building its GPU code (std.gfx3d.41).
+pub fn Renderer.add_shader(mut self, shader gfx3d.Shader) int ! RenderError
+    if (self.gpu != none or self.vk != none) and shader.code.len() == 0
+        return RenderError(why: "std.gfx3d.41: make the shader with `gfx3d.shader(name_of_a_function)`")
+    if gpu := self.gpu
+        mut device := gpu
+        device.add_shader(shader.code) else err
+            return RenderError(why: err.why)
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        other.add_shader(shader.code) else err
+            return RenderError(why: err.why)
+        self.vk = other
+    self.shaders.push(shader)
+    self.shaders.len() - 1
 
 ## Keeps `img` and returns the handle an `Instance.texture` names it by
 ## (std.gfx3d.17). It is uploaded to the GPU once.
@@ -180,7 +199,8 @@ fn Renderer.holds_layers(self, handle int) bool
 ## `scene` with no item naming a removed texture.
 fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
     layering := scene.items.any(|i| i.layers != none) or self.textures.any(|t| t.more.len() > 0)
-    if self.gone.len() == 0 and not layering
+    shading := scene.items.any(|i| i.shader != none)
+    if self.gone.len() == 0 and not layering and not shading
         return scene
     mut shown := scene
     for i in 0..shown.particles.len()
@@ -194,6 +214,11 @@ fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
         mut changed := false
         if layering and self.fit_layers(mut item)
             changed = true
+        # A handle no shader has, or a ground of layers, is drawn without one.
+        if at := item.shader
+            if at < 0 or at >= self.shaders.len() or item.layers != none
+                item.shader = none
+                changed = true
         if t := item.texture
             if self.gone.contains(t)
                 item.texture = none
@@ -231,7 +256,7 @@ pub fn Renderer.timings(self) gfx3d.Timings?
 ## camera can see.
 fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     start := time.mono_ns()
-    px := soft.draw(self.meshes, scene, w, h, textures: self.textures)
+    px := soft.draw(self.meshes, scene, w, h, textures: self.textures, shaders: self.shaders)
     spent := (time.mono_ns() - start).to_float() / 1000000.0
     mut draws := 0
     mut triangles := 0
