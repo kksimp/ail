@@ -947,6 +947,9 @@ pub struct Metal
     wipe_pso int = 0
     wipe_depth int = 0
     keeps_lamps bool = true
+    ## A mesh's first three buffers go to the encoder in one call
+    ## (`AIL_3D_BIND_RANGE=0`: one call each).
+    ranged bool = true
     spare_instances int = 0
     spare_instance_bytes int = 0
     spare_bones int = 0
@@ -1013,6 +1016,7 @@ fn msg6(o int, name str, a int, b int, c int, d int, e int, f int) int
 struct Hot
     pipeline int
     buffer int
+    buffers int
     offset int
     picture int
     sampler int
@@ -1022,6 +1026,7 @@ fn hot() Hot
     Hot(
         pipeline: sel("setRenderPipelineState:"),
         buffer: sel("setVertexBuffer:offset:atIndex:"),
+        buffers: sel("setVertexBuffers:offsets:withRange:"),
         offset: sel("setVertexBufferOffset:atIndex:"),
         picture: sel("setFragmentTexture:atIndex:"),
         sampler: sel("setFragmentSamplerState:atIndex:"),
@@ -1302,6 +1307,7 @@ pub fn open() Metal ! MetalError
         lamp_keep: gfx3d.LampKeep(),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
+        ranged: (env.get("AIL_3D_BIND_RANGE") else "") != "0",
         tiles: tile_memory(device),
         enlarges: metalfx(device),
     )
@@ -2777,6 +2783,13 @@ fn Metal.run(
     unsafe
         f := mem.alloc(FRAME_FLOATS * 4, 0.to_u8())
         ptr := address(f)
+        # A mesh's positions, normals and indices, slots 0 to 2, and their
+        # offsets, all 0, for setVertexBuffers:offsets:withRange: (an NSRange
+        # is two words: the first slot and how many).
+        trio := mem.alloc(3, 0)
+        zeros := mem.alloc(3, 0)
+        trio_at := address(mem.cast(trio, 0.to_u8()))
+        zeros_at := address(mem.cast(zeros, 0.to_u8()))
         put_floats(f, color4(scene.background, swap))
         msg1(enc, "setRenderPipelineState:", self.back_pso)
         msg3(enc, "setFragmentBytes:length:atIndex:", ptr, 16, 0)
@@ -2851,9 +2864,15 @@ fn Metal.run(
                 msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
             if bound.mesh != item.mesh
                 bound.mesh = item.mesh
-                send3(enc, self.hot.buffer, mesh.positions, 0, 0)
-                send3(enc, self.hot.buffer, mesh.normals, 0, 1)
-                send3(enc, self.hot.buffer, mesh.indices, 0, 2)
+                if self.ranged
+                    trio.offset(0).write(mesh.positions)
+                    trio.offset(1).write(mesh.normals)
+                    trio.offset(2).write(mesh.indices)
+                    send4(enc, self.hot.buffers, trio_at, zeros_at, 0, 3)
+                else
+                    send3(enc, self.hot.buffer, mesh.positions, 0, 0)
+                    send3(enc, self.hot.buffer, mesh.normals, 0, 1)
+                    send3(enc, self.hot.buffer, mesh.indices, 0, 2)
                 send3(enc, self.hot.buffer, mesh.uvs, 0, 4)
                 send3(enc, self.hot.buffer, mesh.colors, 0, 8)
             self.recorded(enc, mut bound, run.first)
@@ -2901,6 +2920,8 @@ fn Metal.run(
                 draws += 1
                 indices += 6 * group.count
             mem.free(facing)
+        mem.free(trio)
+        mem.free(zeros)
         mem.free(f)
     msg0(enc, "endEncoding")
     if block := glow
