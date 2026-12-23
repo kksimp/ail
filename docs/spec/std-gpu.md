@@ -1153,7 +1153,7 @@ magnitudes in the tests' shapes, for f16 and for bf16. With `half` the activatio
 on devices with cooperative matrices (`dev.coop_matrix()`, std.gpu.61), an NVIDIA card's tensor cores under CUDA and Vulkan; elsewhere `half` changes nothing.
 `split` also takes the tensor cores, with nearly all of f32's digits: an activation is multiplied as two halves, its first 11 bits and the
 rest rounded to half precision, so 22 of its 24 bits (at best to 2^-25), sums are f32 and f16 weights exact, within 4e-6 of that sum; bf16 weights are rounded
-to half, and an activation beyond 65504 is not finite. Elsewhere, Metal included, `split` changes nothing. `half` and `split` together are not a kind. With `gelu` the result is
+to half, and activations must stay within 65504 (one beyond it may give a sum that is not finite). Elsewhere, Metal included, `split` changes nothing. `half` and `split` together are not a kind (a trap). With `gelu` the result is
 `gelu(sum + bias)`. A product makes tiles, `p.tiles`, of a size chosen by `ntok`: on Metal 8 tokens by 128 rows up to 8 tokens and
 32 by 64 above, on CUDA and Vulkan 32 by 32 up to 64 tokens, 64 by 64 up to 256
 and 128 by 128 above, and on tensor cores 64 by 64 up to 256 tokens and 64 by 128 above. There the environment variable `AIL_GPU_TILE=64x128` makes every tile 64 tokens by 128 rows, both multiples of
