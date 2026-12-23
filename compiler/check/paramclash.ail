@@ -1,35 +1,20 @@
-## A program's type named like a type parameter of the standard library (`struct T`): the
-## prelude's `fn f[T](...)` would report gen.decl.2 at a prelude line the author can't see.
-## The report goes to the program's type instead, once (gen.decl.2, ADR 1179).
+## Whether a type parameter clashes with a declared type or trait (gen.decl.2). Only the items its
+## own module can name count: a program's `struct K` is not in scope in the standard library or in
+## a module the program imports, so their `[K, V]` is a parameter whatever the program declares.
 use ast
 
-fn Checker.prelude_param_clash(mut self, n str)
-    t := types.get(n) else return
-    where := def_pos(t)
-    if is_prelude_line(where.line)
-        return
-    for d in diags
-        if d.rule == "gen.decl.2" and d.pos == where
-            return
-    err_help(
-        "gen.decl.2",
-        where,
-        "`{n}` names a type parameter in the standard library, so a type can't have that name",
-        "rename the type; one-letter capitals such as `T`, `K` and `V` are type parameter names",
-    )
+fn Checker.type_in_scope(self, n str, at ast.Pos) bool
+    t := types.get(n) else return false
+    self.names_item_at(def_pos(t), at)
 
-## The same for a program's trait (`trait T`): reported at the trait, once (gen.decl.2).
-fn Checker.prelude_trait_clash(mut self, n str)
-    i := traits.get(n) else return
-    where := prog.traits[i].pos
-    if is_prelude_line(where.line)
-        return
-    for d in diags
-        if d.rule == "gen.decl.2" and d.pos == where
-            return
-    err_help(
-        "gen.decl.2",
-        where,
-        "`{n}` names a type parameter in the standard library, so a trait can't have that name",
-        "rename the trait; one-letter capitals such as `T`, `K` and `V` are type parameter names",
-    )
+fn Checker.trait_in_scope(self, n str, at ast.Pos) bool
+    i := traits.get(n) else return false
+    self.names_item_at(prog.traits[i].pos, at)
+
+## Whether an unqualified name at `at` can mean the item declared at `item`.
+fn Checker.names_item_at(self, item ast.Pos, at ast.Pos) bool
+    if is_prelude_line(item.line)
+        return true
+    if is_prelude_line(at.line)
+        return false
+    module_at(prog, item) == module_at(prog, at)
