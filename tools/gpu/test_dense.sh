@@ -13,7 +13,7 @@ python3 -I tools/gpu/gen_dense_msl.py --text | sed -e '/^#include/d' -e '/^using
 [ "$(grep -c '^    static \(float\|half\)' "$out/dense.cpp.h")" = 8 ]
 for kind in "0 0 0" "0 0 1" "1 0 0" "1 0 1" "0 1 0" "1 1 1"; do
     read -r bf16 half gelu <<<"$kind"
-    for tile in "32 64 2 0" "32 64 2 1" "8 128 1 0" "8 128 1 1" "128 128 2 1 1" "64 64 2 1 1" "32 32 2 1 1"; do
+    for tile in "32 64 2 0" "32 64 2 1" "64 64 2 0" "64 64 2 1" "8 128 1 0" "8 128 1 1" "128 128 2 1 1" "64 64 2 1 1" "32 32 2 1 1"; do
         read -r bm bn wm sg plain <<<"$tile"
         [ "$half" = 1 ] && [ -n "$plain" ] && continue
         g++ -O1 -g -std=c++20 -pthread -Wno-attributes -fno-strict-aliasing -fsanitize=address,undefined -DDN_BF16=$bf16 \

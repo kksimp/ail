@@ -119,6 +119,11 @@ using namespace metal;
 #define DN_SMEM (DN_TILES > DN_BM * DN_BN ? DN_TILES : DN_BM * DN_BN)
 #endif
 #define DN_UNROLL _Pragma("clang loop unroll(full)")
+// DN_STEP goes before each loop of a step's products (Metal form only): dense.h makes it DN_UNROLL, which a tile of 64 by 64
+// needs (its accumulators are otherwise indexed by a variable and it is 3 times slower on an M2, kksimp/ail#3001)
+#ifndef DN_STEP
+#define DN_STEP
+#endif
 
 // gelu(x) = x Phi(x) = max(x, 0) - |x| Phi(-|x|). Phi(-a) = exp(-a a / 2) t P(t) with t = 1 / (1 + 0.19 a) and P of degree 9,
 // a relative minimax fit over 0 <= a <= 14 made for this file (relative error 6e-9 before rounding). In f32 the result is
