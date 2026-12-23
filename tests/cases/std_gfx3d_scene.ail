@@ -76,6 +76,8 @@ fn main() ! render.RenderError
     skin(mut r)?
     motion(mut r)?
     lamps(mut r)?
+    relief(mut r)?
+    leaves(mut r)?
 
 ## A bar stood up by pitch and roll, a camera that circles it, and a mesh
 ## replaced and removed (std.gfx3d.19, .20).
@@ -152,6 +154,106 @@ fn skin(mut r render.Renderer) ! render.RenderError
         scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
         img := r.render(scene, 64, 64)?
         print("{at_pixel(img, 20, 32)} {at_pixel(img, 44, 32)}")
+
+## A texture of one color, `0xRRGGBB`.
+fn flat(mut r render.Renderer, rgb int) int ! render.RenderError
+    picture := image.solid(2, 2, rgb * 256 + 255) else err
+        return render.RenderError(why: err.why)
+    r.add_texture(picture)
+
+## A floor seen from above with a normal map that leans its surface along u
+## (+x), against u, and up the picture (-z), each lit from that side, so that a
+## wrong sign shows (std.gfx3d.23); then a roughness map that keeps the shine
+## (black) and one that takes it away (white, std.gfx3d.24).
+fn relief(mut r render.Renderer) ! render.RenderError
+    floor := r.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 5.0, 0.01), origin, 40.0, 1.0)
+    level := flat(mut r, 0x8080ff)?
+    right := flat(mut r, 0xda80da)?
+    up := flat(mut r, 0x80dada)?
+    cases := [
+        (level, gfx3d.v3(-1.0, -1.0, 0.0)),
+        (right, gfx3d.v3(-1.0, -1.0, 0.0)),
+        (right, gfx3d.v3(1.0, -1.0, 0.0)),
+        (up, gfx3d.v3(0.0, -1.0, 1.0)),
+        (up, gfx3d.v3(0.0, -1.0, -1.0)),
+    ]
+    for bumps, dir in cases
+        light := gfx3d.Light(dir: dir.unit(), ambient: 0.2, diffuse: 0.7)
+        item := gfx3d.Instance(mesh: floor, at: origin, color: 0x808080, normals: bumps)
+        scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
+        img := r.render(scene, 64, 64)?
+        print("{at_pixel(img, 32, 32)} {item.mapped()}")
+    black := flat(mut r, 0x000000)?
+    white := flat(mut r, 0xffffff)?
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.2, diffuse: 0.5)
+    for rough in [black, white]
+        item := gfx3d.Instance(
+            mesh: floor,
+            at: origin,
+            color: 0x404040,
+            shine: 0.5,
+            gloss: 8.0,
+            roughness: rough,
+        )
+        scene := gfx3d.Scene(camera: cam, items: [item], light: light, background: 0)
+        print(at_pixel(r.render(scene, 64, 64)?, 32, 32))
+
+## A cut-out card: a picture with a hole in the middle hides the floor behind
+## only where it is opaque, casts that shape as its shadow and is lit from
+## behind; its small copies keep the share of opaque pixels (std.gfx3d.25).
+fn leaves(mut r render.Renderer) ! render.RenderError
+    mut pixels := List[u8]()
+    for y in 0..16
+        for x in 0..16
+            hole := x >= 4 and x < 12 and y >= 4 and y < 12
+            pixels.extend([40.to_u8(), 160.to_u8(), 40.to_u8(), (if hole then 0 else 255).to_u8()])
+    picture := image.image(16, 16, bytes.from_list(pixels)) else err
+        return render.RenderError(why: err.why)
+    made := gfx3d.texture(picture)
+    for level in made.levels
+        mut solid := 0
+        for y in 0..level.height
+            for x in 0..level.width
+                if level.pixel(x, y) % 256 >= 128
+                    solid += 1
+        print("{level.width}: {solid} of {level.width * level.height}, {level.pixel(0, 0).to_hex()}")
+    floor := r.add_mesh(gfx3d.box(8.0, 0.2, 8.0))
+    card := r.add_mesh(gfx3d.box(2.0, 0.01, 2.0))
+    skin := r.add_texture(picture)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 8.0, 0.01), origin, 50.0, 1.0)
+    light := gfx3d.Light(
+        dir: gfx3d.v3(-0.6, -0.8, 0.0).unit(),
+        ambient: 0.25,
+        diffuse: 0.75,
+        shadows: true,
+    )
+    for cutoff in [0.0, 0.5]
+        items := [
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x808080),
+            gfx3d.Instance(
+                mesh: card,
+                at: gfx3d.v3(0.0, 2.0, 0.0),
+                color: 0xffffff,
+                texture: skin,
+                cutoff: cutoff,
+            ),
+        ]
+        scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0)
+        img := r.render(scene, 64, 64)?
+        # The middle of the card, its rim, and the shadow's middle and rim.
+        print("{at_pixel(img, 32, 32)} {at_pixel(img, 25, 32)} {at_pixel(img, 20, 32)} {at_pixel(img, 13, 32)}")
+    # From below, the card's underside is lit by a light from below.
+    under := gfx3d.camera(gfx3d.v3(0.0, -6.0, 0.01), origin, 50.0, 1.0)
+    up := gfx3d.Light(dir: gfx3d.v3(0.0, 1.0, 0.0), ambient: 0.25, diffuse: 0.75)
+    item := gfx3d.Instance(mesh: card, at: origin, color: 0xffffff, texture: skin, cutoff: 0.5)
+    print(at_pixel(
+        r.render(gfx3d.Scene(camera: under, items: [item], light: up, background: 0), 64, 64)?,
+        24,
+        32,
+    ))
 
 ## The floor under a floating box is lit by the ambient light alone when the
 ## light casts shadows (std.gfx3d.14).

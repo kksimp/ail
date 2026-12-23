@@ -133,6 +133,9 @@ the material's base color (given in sRGB), and its alpha when `alphaMode` is
 `BLEND`. A primitive without normals is flat. A base color texture stored in
 the file as PNG or JPEG is decoded into `Model.pictures`, and `Part.picture` is
 its number there; one kept in another file is named in `Part.texture_file`.
+A stored `normalTexture` and `metallicRoughnessTexture` are read the same way
+into `Part.normals` and `Part.roughness`, when they use the texture coordinates
+of the material's first picture; their factors and scales are not applied.
 Animation, skins, cameras, lights and the other material maps are not read;
 only triangle lists with their geometry inside the file are accepted, else
 `ModelError`. *(ADR 1692)*
@@ -140,8 +143,9 @@ only triangle lists with their geometry inside the file are accepted, else
 **std.gfx3d.17** — `renderer.add_texture(img)` keeps an `image.Image` and
 returns a handle for `Instance.texture`. The picture is laid on the mesh by
 `Mesh.uvs` (u, v per vertex; 0, 0 is the top left) and repeats outside 0 to 1.
-Its red, green and blue are multiplied by `color` and then lit; its alpha is not
-used. A mesh without `uvs` shows the top left pixel. `box` shows the picture
+Its red, green and blue are multiplied by `color` and then lit; its alpha is
+used only by a cut-out (std.gfx3d.25). A mesh without `uvs` shows the top left
+pixel. `box` shows the picture
 once on each face; `extrude` repeats it every unit of the world. *(ADR 1692)*
 
 **std.gfx3d.18** — A texture is read by blending the four nearest pixels of the
@@ -171,6 +175,29 @@ lamps: each adds its light times `shine` times `cos^gloss` of the angle between
 the surface's normal and the direction halfway to the light and to the camera,
 in the light's color whatever the surface's. `camera.eye()` is where the camera
 stands, `none` for one that sees along parallel lines. *(ADR 1692)*
+
+**std.gfx3d.23** — `Instance.normals` names a texture, from `add_texture`, that
+holds a normal map laid out by `Mesh.uvs`. Its red, green and blue, taken from
+0..255 to -1..1, are the surface's direction along u, up the picture (against v)
+and out of the surface, the glTF convention, and lighting uses the normal so
+turned. The directions come from each triangle's positions and uvs, so a mesh
+carries no tangents; where uvs do not spread, the mesh's normal stands.
+*(ADR 1692)*
+
+**std.gfx3d.24** — `Instance.roughness` names a texture whose green channel is
+the roughness at that place, 0 for as shiny as the instance says and 255 for
+matte: the pixel's shine is `shine * (1 - r)` and its gloss
+`1 + (gloss - 1) * (1 - r)`, `r` being green / 255. With `shine` 0 it changes
+nothing. *(ADR 1692)*
+
+**std.gfx3d.25** — An `Instance` with `cutoff` above 0 is a cut-out: a pixel
+whose texture alpha (std.gfx3d.18) is below `cutoff` is not drawn and casts no
+shadow, and a face seen from behind is lit with its normal reversed. Picking
+still takes the whole triangle. In a texture whose pixels are not all opaque or
+all clear, each smaller copy's colors are weighed by alpha, and its alpha is
+scaled so that the share of pixels at least half opaque stays as near the
+picture's as it can. `model.glb` gives a part of a `MASK` material its
+`alphaCutoff`, 0.5 when the file names none, in `Part.cutoff`. *(ADR 1692)*
 
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
@@ -275,6 +302,49 @@ fn main() ! render.RenderError
     img := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
     print(img.pixel(32, 32) != 255)
     r.remove_mesh(bar)?
+```
+
+```ail rules=std.gfx3d.23,std.gfx3d.24
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    bumps := image.solid(4, 4, 0xda80daff) else err
+        return render.RenderError(why: err.why)
+    dull := image.solid(4, 4, 0x808080ff) else err
+        return render.RenderError(why: err.why)
+    floor := r.add_mesh(gfx3d.box(6.0, 0.2, 6.0))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 4.0, 4.0), origin, 50.0, 1.0)
+    item := gfx3d.Instance(
+        mesh: floor,
+        at: origin,
+        color: 0x808080,
+        shine: 0.5,
+        normals: r.add_texture(bumps),
+        roughness: r.add_texture(dull),
+    )
+    img := r.render(gfx3d.scene(cam, [item], 0), 64, 64)?
+    print(img.pixel(32, 32).to_hex())
+```
+
+```ail rules=std.gfx3d.25
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    leaf := image.solid(8, 8, 0x30a03000) else err
+        return render.RenderError(why: err.why)
+    card := r.add_mesh(gfx3d.box(2.0, 2.0, 0.01))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), origin, 60.0, 1.0)
+    item := gfx3d.Instance(mesh: card, at: origin, color: 0xffffff, texture: r.add_texture(leaf), cutoff: 0.5)
+    img := r.render(gfx3d.scene(cam, [item], 0x102030), 64, 64)?
+    print(img.pixel(32, 32).to_hex())
 ```
 
 ```ail rules=std.gfx3d.21,std.gfx3d.22
