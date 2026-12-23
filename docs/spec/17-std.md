@@ -1667,11 +1667,18 @@ runs the
 program `cmd` with the arguments `args`, directly and without a shell, and
 waits for it. `cmd` is found on `PATH` unless it contains a path separator.
 On Windows the search also tries each extension of `PATHEXT`, so `"npm"`
-starts `npm.cmd` (ADR 0504). A batch file (`.cmd`, `.bat`) runs through the
-system's command interpreter and fails as a `ProcError` when an argument has
-characters the system won't pass to it. The process inherits the working directory and the environment (`run_with` changes them, std.proc.11-13), reads an
+starts `npm.cmd` (ADR 0504), and it looks in the directories of `PATH` only:
+the current directory is searched when `PATH` names it, as on the other
+systems. A batch file (`.cmd`, `.bat`) runs through the
+system's command interpreter, which reads its command line as a shell does:
+an argument with `&`, `|`, `<`, `>`, `^`, `(` or `)` is passed between quotes,
+and one with `"`, `%` or a line break, which no quoting keeps from being read
+as a command, fails as a `ProcError` of kind `other`, as does an argument
+with a NUL on every system. The process inherits the working directory and the environment (`run_with` changes them, std.proc.11-13), reads an
 empty standard input, and its standard output and standard error are
-captured. The result is `struct Output { status int, out str, err str }`:
+captured. It gets no other file or connection this program has open (a
+listener or a UDP socket stays open in it, `std.net.103`, `std.net.118`), and
+`SIGPIPE` at its default action. The result is `struct Output { status int, out str, err str }`:
 the exit status (128 plus the signal number if a signal ended it, as shells
 report it) and the captured text, with bytes that aren't UTF-8 as U+FFFD. A
 process that runs and fails is a successful `run` with a nonzero
@@ -1699,7 +1706,8 @@ is written before the process starts. *(ADR 0282)*
 that `run(name, ...)` would start, or `none` when there is none: `name`
 itself when it contains a separator and is an executable file, otherwise
 the first executable `DIR/name` for the directories of `PATH` in order
-(on Windows, also with each extension of `PATHEXT`). *(ADR 0282)*
+(on Windows, also with each extension of `PATHEXT`, and as `run` in no
+directory `PATH` doesn't name, `std.proc.1`). *(ADR 0282)*
 
 ```ail rules=std.proc.2,std.proc.3
 use std.proc
@@ -1914,7 +1922,9 @@ fn main() !
 (`SIGTERM`), so a program that cleans up on that signal (stops its own
 children, removes its temporary files) can. It returns whether the request
 was delivered: `false` for no such process or one this program may not
-signal. On Windows no signal asks a process without a console to end, so it
+signal. An id outside 1 to 2^31 - 1 names no process here and in
+`std.proc.19`-`std.proc.21` (to the system -1 and its 32-bit twin 4294967295
+are every process, and 0 the program's own group): nothing is signalled. On Windows no signal asks a process without a console to end, so it
 ends at once as `kill_pid` does. The process is not waited: a `Child` is
 still waited with `wait`. Needs the `proc` and `io` capabilities. *(ADR 1632)*
 
@@ -2341,7 +2351,7 @@ may be read in one task while another writes, `std.net.http2.19`). After
 `close`, every operation fails with kind `closed`. `read_bytes` and
 `write_bytes` are the undecoded forms (`std.net.16`). *(ADR 0421)*
 
-**std.net.103** — `listen_with(addr str, opts ListenOptions) Listener ! NetError` is `listen` with options. `listen_options() ListenOptions` gives the defaults: `reuse_port` false, `backlog` 511, `fd` -1; `backlog` (1 to 65535, else kind `bad_request`) is how many connections the kernel queues before `accept` takes them, capped by the system's own limit; `listen` asks for 4096 ([ADR 1516](../decisions/1516-tasks-park-on-their-worker.md)); `reuse_port` true sets `SO_REUSEPORT`, so listeners of any process of the same user can bind the same address and port, each also asking for it; on Linux the kernel spreads new connections over them. It fails with kind `other` on Windows. `fd` 0 or more adopts an inherited listening socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't a listening TCP socket fails with kind `bad_request`, and Windows fails with kind `other`. `l.fd() int` is the listener's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS a listener's descriptor stays open in child processes (`std.proc`), so a program hands its listeners to a new version of itself by passing `l.fd()` to it, for upgrades with no refused connection. *(ADR 1537)*
+**std.net.103** — `listen_with(addr str, opts ListenOptions) Listener ! NetError` is `listen` with options. `listen_options() ListenOptions` gives the defaults: `reuse_port` false, `backlog` 511, `fd` -1; `backlog` (1 to 65535, else kind `bad_request`) is how many connections the kernel queues before `accept` takes them, capped by the system's own limit; `listen` asks for 4096 ([ADR 1516](../decisions/1516-tasks-park-on-their-worker.md)); `reuse_port` true sets `SO_REUSEPORT`, so listeners of any process of the same user can bind the same address and port, each also asking for it; on Linux the kernel spreads new connections over them. It fails with kind `other` on Windows. `fd` 0 or more adopts an inherited listening socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't a listening TCP socket fails with kind `bad_request`, and Windows fails with kind `other`. `l.fd() int` is the listener's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS a listener's descriptor stays open in child processes (`std.proc`; a connection's does not, `std.proc.1`), so a program hands its listeners to a new version of itself by passing `l.fd()` to it, for upgrades with no refused connection. *(ADR 1537)*
 
 ```ail norun rules=std.net.103
 use std.net

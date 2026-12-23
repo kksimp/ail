@@ -10,7 +10,6 @@ use std.crypto
 use std.env
 use std.fs
 use std.net
-use std.proc
 use std.screen
 use std.screen.view
 
@@ -234,6 +233,10 @@ pub fn token_path(port str) str
     dir := env.get("TMPDIR") else (env.get("TEMP") else "/tmp")
     "{dir}/ail-attach-{port}.json"
 
+## Remove what is at `path`, if anything (a link itself, not what it names).
+fn clear(path str)
+    fs.remove(path) else return
+
 ## A listener on 127.0.0.1 whose address and token are published (attach.wire.1).
 pub struct Served
     pub l net.Listener
@@ -251,15 +254,24 @@ pub fn open() Served ! app.AppError
     port := addr.split(":").last() else addr
     path := token_path(port)
     token := make_token()
-    # Create the file empty, restrict it, then put the token in it.
+    # Create the file empty, restrict it, then put the token in it. What is at the path already goes first:
+    # in a directory others can write (`/tmp`), a file or a link left there by another user would take the token.
+    clear(path)
     fs.write_text(path, "") else err
         l.close()
         return app.AppError(kind: app.AppKind.Attach, message: "can't write {path}: {err}")
     # The owner-only mode is a Unix one; on Windows the file is the user's by its folder (ADR 1045).
+    # A file this user doesn't own can't be restricted, and a link is never the file made above.
     if (env.get("OS") else "") != "Windows_NT"
-        chmod := proc.run("chmod", ["600", path], none, none) else err
+        fs.set_mode(path, 384) else err
             l.close()
             return app.AppError(kind: app.AppKind.Attach, message: "can't restrict {path}: {err}")
+        if (fs.read_link(path) else "") != ""
+            l.close()
+            return app.AppError(
+                kind: app.AppKind.Attach,
+                message: "can't restrict {path}: it is a link",
+            )
     fs.write_text(path, "\{\"addr\":\"{addr}\",\"token\":\"{token}\"}\n") else err
         l.close()
         return app.AppError(kind: app.AppKind.Attach, message: "can't write {path}: {err}")

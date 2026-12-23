@@ -83,11 +83,13 @@ pub fn read_lock(root str) Lock
         n += 1
         mut ds := List[syntax.Diag]()
         ws := [w.text for w in words(line, n, mut ds)]
+        # A commit that isn't a full hexadecimal id is malformed too: it becomes a `git` argument and a cache path.
         if ws.len() == 8
             and ws[0] == "dep"
             and ws[2] == "git"
             and ws[6] == "commit"
             and (ws[4] == "rev" or ws[4] == "tag")
+            and is_commit(ws[7])
             lock.entries.push(Entry(
                 name: ws[1],
                 source: Source(url: ws[3], kind: ws[4], pin: ws[5]),
@@ -167,6 +169,21 @@ GIT_WINDOWS_MS := 600000
 ## The name every temporary directory of a fetch starts with (ADR 1059); `remove_scrap` removes nothing else.
 SCRAP_PREFIX := ".fetch-"
 
+## Is `s` a full commit id as `git rev-list` prints it: 40 (SHA-1) or 64 (SHA-256) lowercase hexadecimal digits?
+fn is_commit(s str) bool
+    chars := s.chars()
+    if chars.len() != 40 and chars.len() != 64
+        return false
+    for c in chars
+        if not ((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))
+            return false
+    true
+
+## Would `git` read `w`, a URL or a pin from a manifest, as an option (`--output=FILE`, `--upload-pack=CMD`)
+## or as no word at all? A manifest may come from a dependency, so its words are not trusted (mod.pkg.7).
+fn unsafe_word(w str) bool
+    w == "" or w.starts_with("-")
+
 fn run_git(args List[str]) proc.Output ! proc.ProcError
     # Never wait on a password prompt.
     # Windows has no `env` program (ADR 1059): git runs directly there, and a credential prompt is cut off by the timeout.
@@ -201,12 +218,22 @@ fn fetch(name str, source Source, locked str?, offline bool) Fetched
     result
 
 fn clone(name str, source Source, locked str?, tmp str, deps str) Fetched
+    if unsafe_word(source.url)
+        return failed(
+            "dependency `{name}`: `{source.url}` is not a repository URL",
+            "a URL can't be empty or start with `-`",
+        )
+    if unsafe_word(source.pin)
+        return failed(
+            "dependency `{name}`: `{source.pin}` is not a {source.kind}",
+            "a {source.kind} can't be empty or start with `-`",
+        )
     if proc.which("git") == none
         return failed(
             "can't run `git` to fetch dependency `{name}`: not found on PATH",
             "install `git`, or depend on a local copy with `path DIR`",
         )
-    out := run_git(["clone", "--quiet", "--no-checkout", source.url, tmp]) else err
+    out := run_git(["clone", "--quiet", "--no-checkout", "--", source.url, tmp]) else err
         return failed(
             "can't run `git` to fetch dependency `{name}`: {err}",
             "install `git`, or depend on a local copy with `path DIR`",
@@ -236,6 +263,11 @@ fn clone(name str, source Source, locked str?, tmp str, deps str) Fetched
             help = "`ail pkg update {name}` locks what the manifest names now"
         return failed("dependency `{name}`: `{source.url}` has no {what}", help)
     commit := found.out.trim()
+    if not is_commit(commit)
+        return failed(
+            "dependency `{name}`: `git` gave no commit for {source.kind} `{source.pin}`",
+            "pin a {source.kind} that `{source.url}` has",
+        )
     checked := run_git([
         "-C",
         tmp,

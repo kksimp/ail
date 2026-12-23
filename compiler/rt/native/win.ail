@@ -598,8 +598,8 @@ fn win_wide_raw(w int, p int) int
     o
 
 ## `name` as the C string of the file `run(name, ...)` would start, or 0:
-## itself (or with `.exe`) when it names a path, else the first match on `PATH`
-## that `SearchPathW` finds, trying `.exe`.
+## itself (or with `.exe`) when it names a path, else the first match in the
+## directories of `PATH` that `SearchPathW` finds, trying `.exe` (std.proc.1).
 fn win_find(name str) int
     np := str_addr(name)
     n := load64(np)
@@ -649,6 +649,16 @@ fn win_find(name str) int
         return 0
     ext := win_tmp() + 64
     b := os_scratch(OS_WIN_B)
+    # The directories of `PATH` and no others (std.proc.1, std.proc.3): with no list of its own `SearchPathW`
+    # looks in the current directory before `PATH`, so a `git.exe` planted in a directory the program works
+    # in would be started. Only a program with no `PATH` at all is left with the system's own order.
+    mut dirs := 0
+    path := os_env_get("PATH")
+    if os_ok()
+        pc := proc_cstr(path)
+        if pc != 0
+            dirs = alloc(2 * (os_c_len(pc) + 4), KIND_BYTES)
+            win_wide_raw(dirs, pc)
     for k in 0..3
         # `.exe`, then the scripts `cmd.exe` starts for the caller (`PATHEXT`).
         win_put16(ext, 0, 46)
@@ -660,16 +670,19 @@ fn win_find(name str) int
             win_put16(ext, 1, 98)
             win_put16(ext, 2, 97)
             win_put16(ext, 3, 116)
-        got := import_call("SearchPathW", 0, a, ext, 1000, b, 0)
+        got := import_call("SearchPathW", dirs, a, ext, 1000, b, 0)
         if got > 0 and got <= 1000
             out := alloc(3 * got + 4, KIND_BYTES)
             win_narrow(b, out)
             return out
     0
 
-## Whether the C string `p` ends in `.cmd` or `.bat` (any case).
+## Whether the C string `p` ends in `.cmd` or `.bat` (any case). Windows drops the spaces and dots a file
+## name ends with, so `x.bat.` names the batch file too.
 fn win_is_script(p int) bool
-    n := os_c_len(p)
+    mut n := os_c_len(p)
+    while n > 0 and (load8(p + n - 1) == 32 or load8(p + n - 1) == 46)
+        n -= 1
     if n < 4 or load8(p + n - 4) != 46
         return false
     a := load8(p + n - 3).bit_or(32)
@@ -677,10 +690,28 @@ fn win_is_script(p int) bool
     c := load8(p + n - 1).bit_or(32)
     (a == 99 and b == 109 and c == 100) or (a == 98 and b == 97 and c == 116)
 
+## How cmd.exe, which runs a batch file (`.cmd`, `.bat`), would read the `n` bytes at `p` as one word of the
+## command line (std.proc.1): 0 as they are, 1 only between quotes (`&`, `|`, `<`, `>`, `^`, `(` and `)` are
+## commands to it elsewhere), 2 never: it ends a quoted word at any `"`, expands `%NAME%` inside one, and
+## ends the command at a line break, so such a word could run another command.
+fn win_script_word(p int, n int) int
+    mut r := 0
+    for i in 0..n
+        c := load8(p + i)
+        if c == 34 or c == 37 or c == 10 or c == 13
+            return 2
+        if c == 38 or c == 124 or c == 60 or c == 62 or c == 94 or c == 40 or c == 41
+            r = 1
+    r
+
 ## Append `n` bytes at `p` to `out` as one command-line word, quoted by the
 ## rules `CommandLineToArgvW` reads back; the address after it.
 fn win_quote_arg(out int, p int, n int) int
-    mut need := n == 0
+    win_quote_word(out, p, n, false)
+
+## `win_quote_arg`, always between quotes with `force`.
+fn win_quote_word(out int, p int, n int, force bool) int
+    mut need := n == 0 or force
     for i in 0..n
         c := load8(p + i)
         if c == 32 or c == 9 or c == 34 or c == 10 or c == 11
@@ -780,20 +811,27 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
         for k in 0..os_c_len(exe)
             if load8(exe + k) == 47
                 store8(exe + k, 92)
-    mut total := load64(str_addr(cmd)) + os_c_len(exe) + 8
+    # std.proc.1: a batch file's own name is a word cmd.exe reads too.
+    if script and win_script_word(exe, os_c_len(exe)) == 2
+        return proc_fail(cmd, "other", at)
+    mut total := 2 * load64(str_addr(cmd)) + 2 * os_c_len(exe) + 8
     for i in 0..nargs
         total += 2 * load64(load64(data + 8 * i)) + 4
     line := alloc(total + 4, KIND_BYTES)
     # A script is started by name (cmd.exe runs it); a program by its path.
     mut o := win_quote_arg(line, str_addr(cmd) + 16, load64(str_addr(cmd)))
     if script
-        o = win_quote_arg(line, exe, os_c_len(exe))
+        o = win_quote_word(line, exe, os_c_len(exe), win_script_word(exe, os_c_len(exe)) == 1)
     for i in 0..nargs
         sp := load64(data + 8 * i)
         if os_has_nul(str_at(sp))
             return proc_fail(cmd, "other", at)
+        # std.proc.1: what cmd.exe would read as a command never reaches a batch file.
+        how := if script then win_script_word(sp + 16, load64(sp)) else 0
+        if how == 2
+            return proc_fail(cmd, "other", at)
         store8(o, 32)
-        o = win_quote_arg(o + 1, sp + 16, load64(sp))
+        o = win_quote_word(o + 1, sp + 16, load64(sp), how == 1)
     store8(o, 0)
     wline := alloc(2 * (total + 4), KIND_BYTES)
     win_wide_raw(wline, line)
