@@ -61,3 +61,19 @@ task: level within noise.
 Rejected: a fixed run of 32 or 64 pages (a thread that makes few large blocks would hold and count them all), a larger share
 of the heap goal (a 16th and a 4th: no faster), and larger refills for the mid classes too (no faster for lists of 1,024 and
 2,048 numbers, and 30 MB more peak memory). Test: `tests/native/run/par_large_runs.ail`.
+
+## Amendment (2026-12-23, kksimp/ail#3079): a grown run fits the lowest free stretch
+
+A grown run was asked for in one piece of up to 64 pages, so it passed by the shorter stretches a sweep leaves free and
+took new pages at the top of the heap, which no cache held. Prompts of ail-llm at 4 threads lost 5 to 14%. A run is now as
+long as the lowest free stretch of 16 pages (`LR_PAGES`) or more, up to the length the thread asks for, and 16 pages when
+there is none. Doubling, halving and the sizes cut from a run are as before.
+
+ail-llm on a 4-core cloud x86-64 host, 4 threads, prompts of about 456 tokens, interleaved runs, paired medians against the
+AIL before this change: a 350M hybrid model +7.9% (25 runs, peak memory 447 to 405 MB), a 1.7B model +4.6% (15 runs, 1,279 to
+1,241 MB), a 1B model level (21 runs, same memory); the same tokens. The four-task benchmark of #2640, ns a list a task
+(median of 13), before, after, and with runs of 16 pages only: 4,096 numbers 388, 374, 582; 8,960 numbers 733, 757, 1,308;
+16,384 numbers 1,002, 1,009, 2,620; 32,768 numbers 1,932, 1,858, 3,198.
+
+Rejected: runs of 16 pages only (the prompts come back and #2640's gain is lost), and the whole length from new pages when
+no stretch is free (no faster on either).

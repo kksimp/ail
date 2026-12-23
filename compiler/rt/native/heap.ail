@@ -1148,12 +1148,16 @@ fn tb_large(n int, kind int, zero int) int
     store64(b, kind + n * 65536)
     b + 8
 
-## The pages of the next run of the cache at `s`, doubled for the one after (`TB_LRUN`).
+## The pages of the next run of the cache at `s`: at most its `TB_LRUN`, doubled for the one after. A run is as long
+## as the lowest free stretch that holds `LR_PAGES`, so it fills the holes a sweep left: asking for the whole `np` in one
+## piece passed them by, and the heap grew over pages no cache held (#3079).
 fn tb_run_grow(s int) int
     np := load64(s + 8 * TB_LRUN).max(LR_PAGES)
     room := hs(H_THRESH) / PAGE / LR_SHARE
     store64(s + 8 * TB_LRUN, (2 * np).min(LR_MOST).min(room.max(LR_PAGES)))
-    np
+    if np == LR_PAGES or hs(H_SWTOP) != 0 or not hr_ready()
+        return LR_PAGES
+    hr_lowest(LR_PAGES).min(np).max(LR_PAGES)
 
 ## Give the running thread a new run of pages, the rest of its old run
 ## handed back first; the caller holds the allocation lock. False when counting the
