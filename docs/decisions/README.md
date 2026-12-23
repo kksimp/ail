@@ -1450,4 +1450,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1702](1702-std-net-sntp.md) | `std.net.sntp`: the time from a time server, with a median of several (sntp.1-4) *(delegated)* | Accepted | 2026-12-23 |
 | [1706](1706-decoders-bound-hostile-input.md) | The std decoders bound what a hostile file can cost: JPEG scans, VP9 and AV1 frame sizes, glTF nodes (std.jpeg.1, std.vpx.2, std.avif.10, std.gfx3d.16) *(delegated)* | Accepted | 2026-12-22 |
 | [1703](1703-short-divide-x86.md) | x86-64 divides in 32 bits when both operands are in 0 .. 2^32 - 1, with no test where the value ranges prove it (native.div.1) *(delegated)* | Accepted | 2026-12-23 |
+| [1709](1709-gfx3d-shader-functions.md) | `std.gfx3d` shaders are ordinary AIL functions that the compiler turns into Metal and SPIR-V; no new syntax (std.gfx3d.41) *(delegated)* | Accepted | 2026-12-23 |
 | [1704](1704-json-view-read-only-reader.md) | `JsonView`: an experimental read-only JSON reader beside `Json`, for large documents read once (json.view.1-5) *(delegated)* | Accepted | 2026-12-23 |

@@ -42,7 +42,7 @@ tests: 15 (`ail test` lists them)
 
 ## load (199 items)
 
-## mir (1654 items)
+## mir (1655 items)
 
 ## msl (55 items)
 
@@ -54,6 +54,8 @@ tests: 15 (`ail test` lists them)
 
 ## scaffold (9 items)
 
+## shader (25 items)
+
 ## spirv (16 items)
 
 ## std.args (40 items)
@@ -64,4 +66,4 @@ tests: 15 (`ail test` lists them)
 
 ## x64 (995 items)
 
-trimmed to fit 4000 tokens (~318); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)
+trimmed to fit 4000 tokens (~328); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)
