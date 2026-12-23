@@ -3430,38 +3430,61 @@ fn Lw.split(mut self, t int, x int)(int, int)
     (hi, self.nc(131, t, [x, hi]))
 
 ## `a / b` in f32, correctly rounded, where the source has `fp contract(off)` (std.gpu.61): Vulkan allows 2.5 ULP, and the
-## f32 profile needs the CPU's bits. One Newton step brings the device quotient within an ULP; of it and its neighbour
-## toward `a / b`, the one with the smaller exact remainder `|a - q b|` is the nearest. Infinite, NaN and zero divisors and
-## quotients keep the device quotient.
+## f32 profile needs the CPU's bits. The quotient is of the significands, both in [1, 2), so that no exact product below
+## overflows or underflows whatever the operands' exponents (`split` overflows from 2^116, and a SwiGLU gate of -81 divides
+## by more). One Newton step brings the device quotient within an ULP; of it and its neighbour toward `a / b`, the one with
+## the smaller exact remainder `|a - q b|` is the nearest. The difference of the exponents is then added to the quotient's.
+## Zero, subnormal, infinite and NaN operands, and quotients that are not normal numbers, keep the device quotient.
 fn Lw.fdiv_exact(mut self, t int, a int, b int) int
     if self.lanes(t) > 1
         return self.exact_lanes(t, a, b, true)
     u := self.u32()
     bt := self.t_bool()
     zero := self.cfloat_bits(t, 0)
-    inf := self.cfloat_bits(t, 2139095040)
-    q0 := self.r(136, t, [a, b])
-    y := self.r(136, t, [self.cfloat_bits(t, 1065353216), b])
-    q1 := self.nc(129, t, [q0, self.nc(133, t, [self.rem_exact(t, a, q0, b), y])])
-    r1 := self.rem_exact(t, a, q1, b)
+    one := self.cfloat_bits(t, 1065353216)
+    ma, ea := self.significand(t, a)
+    mb, eb := self.significand(t, b)
+    y := self.r(136, t, [one, mb])
+    q0 := self.nc(133, t, [ma, y])
+    q1 := self.nc(129, t, [q0, self.nc(133, t, [self.rem_exact(t, ma, q0, mb), y])])
+    r1 := self.rem_exact(t, ma, q1, mb)
     qb := self.r(124, u, [q1])
     neg := self.r(172, bt, [qb, self.u32c(2147483647)])
-    up := self.r(164, bt, [self.r(186, bt, [r1, zero]), self.r(186, bt, [b, zero])])
+    up := self.r(164, bt, [self.r(186, bt, [r1, zero]), self.r(186, bt, [mb, zero])])
     inc := self.r(165, bt, [up, neg])
     nb := self.r(169, u, [
         inc,
         self.r(128, u, [qb, self.u32c(1)]),
         self.r(130, u, [qb, self.u32c(1)]),
     ])
-    qn := self.r(124, t, [nb])
-    rn := self.rem_exact(t, a, qn, b)
+    rn := self.rem_exact(t, ma, self.r(124, t, [nb]), mb)
     better := self.r(184, bt, [self.ext(t, 4, [rn]), self.ext(t, 4, [r1])])
-    q := self.r(169, t, [better, qn, q1])
-    finq := self.r(184, bt, [self.ext(t, 4, [q0]), inf])
-    finb := self.r(184, bt, [self.ext(t, 4, [b]), inf])
-    nz := self.r(186, bt, [self.ext(t, 4, [q0]), zero])
-    ok := self.r(167, bt, [self.r(167, bt, [finq, finb]), nz])
-    self.r(169, t, [ok, q, q0])
+    q := self.r(169, u, [better, nb, qb])
+    # The exponent field of the quotient, below 1 (as an unsigned number: far above 254) or above 254 when it is not normal
+    d := self.r(130, u, [ea, eb])
+    e := self.r(128, u, [self.exponent(q), d])
+    scaled := self.r(124, t, [self.r(128, u, [q, self.r(196, u, [d, self.u32c(23)])])])
+    ok := self.r(167, bt, [
+        self.r(167, bt, [self.normal_exponent(ea), self.normal_exponent(eb)]),
+        self.normal_exponent(e),
+    ])
+    self.r(169, t, [ok, scaled, self.r(136, t, [a, b])])
+
+## The exponent field of the f32 bits `x`.
+fn Lw.exponent(mut self, x int) int
+    u := self.u32()
+    self.r(199, u, [self.r(194, u, [x, self.u32c(23)]), self.u32c(255)])
+
+## Whether the exponent field `e` is a normal number's, 1 to 254.
+fn Lw.normal_exponent(mut self, e int) int
+    self.r(176, self.t_bool(), [self.r(130, self.u32(), [e, self.u32c(1)]), self.u32c(254)])
+
+## The f32 `x` with its exponent made 0, so in [1, 2) but for the sign, and its exponent field.
+fn Lw.significand(mut self, t int, x int)(int, int)
+    u := self.u32()
+    bits := self.r(124, u, [x])
+    m := self.r(197, u, [self.r(199, u, [bits, self.u32c(2155872255)]), self.u32c(1065353216)])
+    (self.r(124, t, [m]), self.exponent(bits))
 
 ## `sqrt(x)` in f32, correctly rounded, where the source has `fp contract(off)` (std.gpu.61). One Newton step, then `lo`, the
 ## float at or below the root, from the sign of `x - s s`; the root is past the midpoint of `lo` and the next float exactly
