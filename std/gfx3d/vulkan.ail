@@ -312,6 +312,9 @@ struct Shade
     ## The pipelines of a frame with lamps (std.gfx3d.21), and its frame block.
     lit_pipeline int
     lit_clear_pipeline int
+    ## For an item whose only map is emissive, in a shadowed frame; 0 where the
+    ## device has no emissive maps.
+    glow_pipeline int
     lamps Block
     ## The same pipelines for meshes that bend (std.gfx3d.26), in the order
     ## `bent_pipelines` makes them.
@@ -727,6 +730,8 @@ fn make_pipeline(
     if lit
         vs_words = spirv.lit_vertex_words(bends: bends)
         fs_words = spirv.lit_fragment_words(glows: glows)
+    elif glows
+        fs_words = spirv.glow_fragment_words()
     if kind == Kind.CutMap
         fs_words = spirv.cut_fragment_words()
     vs := shader(device, vs_words)?
@@ -1692,6 +1697,9 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     self.bind_storage(set, 1, texels, size * size * 4)
     lamps := block(self.device, self.physical, LAMP_BYTES, 0x20)?
     self.bind_storage(set, 3, lamps.buffer, LAMP_BYTES)
+    mut glow := 0
+    if self.glows
+        glow = make_pipeline(self.device, layout, self.render_pass, Kind.Solid, true, glows: true)?
     Shade(
         pass: pass,
         image: image,
@@ -1722,6 +1730,7 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
             glows: self.glows,
         )?,
         lamps: lamps,
+        glow_pipeline: glow,
         bent: bent_pipelines(self.device, layout, self.render_pass, pass, self.glows)?,
     )
 
@@ -1985,15 +1994,26 @@ fn Vulkan.record(
             vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
             # With shadows and no point lights, only the items that shine or
             # have maps pay for the lamp pipelines.
+            # An emissive map alone needs none of them either, for a solid
+            # item that does not bend.
             mut lit := lamps
             if scene.light.shadows and scene.light.points.len() == 0
-                lit = item.shine > 0.0 or item.mapped() or item.cutoff > 0.0
+                glow_only := not run.bends
+                    and item.alpha >= 1.0
+                    and item.normals == none
+                    and item.roughness == none
+                    and self.glows
+                lit = item.shine > 0.0
+                    or item.cutoff > 0.0
+                    or (item.mapped() and not (glow_only and item.emissive != none))
             mut chosen := if item.alpha < 1.0 then glass else solid
             if made := shade
                 if run.bends
                     chosen = made.bent[(if lit then 4 else 2) + (if item.alpha < 1.0 then 1 else 0)]
                 elif lamps and not lit
                     chosen = if item.alpha < 1.0 then made.clear_pipeline else made.pipeline
+                    if item.emissive != none and made.glow_pipeline != 0
+                        chosen = made.glow_pipeline
             if chosen != current
                 current = chosen
                 vkCmdBindPipeline(cb, 0, current)
