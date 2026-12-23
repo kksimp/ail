@@ -84,6 +84,7 @@ fn main() ! render.RenderError
     batched()
     bent(mut r)?
     reach(mut r)?
+    tinted(mut r)?
 
 ## A bar stood up by pitch and roll, a camera that circles it, and a mesh
 ## replaced and removed (std.gfx3d.19, .20).
@@ -387,6 +388,23 @@ fn reach(mut r render.Renderer) ! render.RenderError
         order := scene.draw_order()
         mapped := scene.plan(order, order).map.len()
         print("{line}{mapped}")
+
+## A white box whose top corners are red and bottom corners blue: the colors
+## blend across the face and stay when the mesh is bent (std.gfx3d.28).
+fn tinted(mut r render.Renderer) ! render.RenderError
+    mut card := gfx3d.box(2.0, 2.0, 0.1)
+    for i in 0..card.vertex_count()
+        top := card.positions[i * 3 + 1] > 0.0
+        card.colors.extend([(if top then 1.0 else 0.0), 0.0, (if top then 0.0 else 1.0)])
+        card.joints.extend([0, 0, 0, 0])
+        card.weights.extend([1.0, 0.0, 0.0, 0.0])
+    mesh := r.add_mesh(card)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    light := gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.5, diffuse: 0.5)
+    item := gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)
+    img := r.render(gfx3d.Scene(camera: cam, items: [item], light: light, background: 0), 64, 64)?
+    print("{at_pixel(img, 32, 18)} {at_pixel(img, 32, 32)} {at_pixel(img, 32, 46)}")
+    print(card.posed([gfx3d.identity()]).colors.len() == card.colors.len())
 
 ## The floor under a floating box is lit by the ambient light alone when the
 ## light casts shadows (std.gfx3d.14).

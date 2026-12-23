@@ -21,6 +21,8 @@ struct Corner
     v float
     ## Where it is in the world (std.gfx3d.21).
     p gfx3d.Vec3
+    ## The vertex's color (std.gfx3d.28).
+    c gfx3d.Vec3
 
 ## `m` applied to the point `x`, `y`, `z`, for a matrix that leaves w alone.
 fn moved(m gfx3d.Mat4, x float, y float, z float) gfx3d.Vec3
@@ -58,6 +60,11 @@ fn corner(
         u: if mesh.uvs.len() == mesh.positions.len() / 3 * 2 then mesh.uvs[i * 2] else 0.0,
         v: if mesh.uvs.len() == mesh.positions.len() / 3 * 2 then mesh.uvs[i * 2 + 1] else 0.0,
         p: moved(model, px, py, pz),
+        c: if mesh.colors.len() == mesh.positions.len() then gfx3d.v3(
+            mesh.colors[i * 3],
+            mesh.colors[i * 3 + 1],
+            mesh.colors[i * 3 + 2],
+        ) else gfx3d.v3(1.0, 1.0, 1.0),
     )
 
 ## The point where the edge `a b` crosses the near plane `z = 0`.
@@ -73,6 +80,7 @@ fn cut(a Corner, b Corner) Corner
         u: a.u + (b.u - a.u) * t,
         v: a.v + (b.v - a.v) * t,
         p: a.p.plus(b.p.minus(a.p).times(t)),
+        c: a.c.plus(b.c.minus(a.c).times(t)),
     )
 
 ## The part of a triangle in front of the near plane: 0, 3 or 4 corners.
@@ -235,6 +243,7 @@ struct Dot
     u float
     v float
     p gfx3d.Vec3
+    c gfx3d.Vec3
 
 fn on_screen(c Corner, w int, h int) Dot
     iw := 1.0 / c.w
@@ -248,6 +257,7 @@ fn on_screen(c Corner, w int, h int) Dot
         u: c.u,
         v: c.v,
         p: c.p,
+        c: c.c,
     )
 
 fn edge(a Dot, b Dot, x float, y float) float
@@ -416,11 +426,12 @@ fn fill_triangle(
                 continue
             # Normals are interpolated in world space, so weigh them by 1 / w.
             n := a.n.times(wa * a.iw).plus(b.n.times(wb * b.iw)).plus(c.n.times(wc * c.iw))
+            # Perspective-correct weights.
+            pa := wa * a.iw
+            pb := wb * b.iw
+            pc := wc * c.iw
             mut at_map := gfx3d.v3(0.0, 0.0, 0.0)
             if map.len() > 0
-                pa := wa * a.iw
-                pb := wb * b.iw
-                pc := wc * c.iw
                 sum := a.s.times(pa).plus(b.s.times(pb)).plus(c.s.times(pc))
                 at_map = sum.times(1.0 / (pa + pb + pc))
             mut tint := gfx3d.v3(1.0, 1.0, 1.0)
@@ -430,6 +441,8 @@ fn fill_triangle(
                     if sample_alpha(picture, u, v, level) < item.cutoff
                         continue
                 tint = textured(picture, a, b, c, area, cx, cy)
+            own := a.c.times(pa).plus(b.c.times(pb)).plus(c.c.times(pc)).times(1.0 / (pa + pb + pc))
+            tint = gfx3d.v3(tint.x * own.x, tint.y * own.y, tint.z * own.z)
             # A cut-out seen from behind is lit on that side.
             mut normal := if item.cutoff > 0.0 and area > 0.0 then n.times(-1.0) else n
             if bumps := maps.normals
@@ -442,9 +455,6 @@ fn fill_triangle(
                 gloss = 1.0 + (item.gloss - 1.0) * smooth
             mut at_world := gfx3d.v3(0.0, 0.0, 0.0)
             if light.points.len() > 0 or item.shine > 0.0
-                pa := wa * a.iw
-                pb := wb * b.iw
-                pc := wc * c.iw
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
             r, g, bl := shade(

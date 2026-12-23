@@ -10,6 +10,7 @@
 ## inputs 3 to 11, one for every instance of a draw. The shaders of a mesh that
 ## bends (std.gfx3d.26) take the record's tenth vector at input 12, the vertex's
 ## joints and weights at 13 and 14, and the joint matrices at binding 4 of set 1.
+## Input 15 is the vertex's color.
 
 ## A module being written: the words and the next free id.
 struct Module
@@ -158,6 +159,8 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     out_mat := m.id()
     out_color := m.id()
     out_dir := m.id()
+    in_tint := m.id()
+    out_tint := m.id()
     in_base := m.id()
     in_joints := m.id()
     in_weights := m.id()
@@ -177,7 +180,7 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     out_v2 := m.id()
     mut seen := [pos, nrm, in_uv]
     seen.extend(rows)
-    seen.extend([out_pos, out_n, out_uv, out_mat, out_color, out_dir])
+    seen.extend([out_pos, out_n, out_uv, out_mat, out_color, out_dir, in_tint, out_tint])
     if shadows
         seen.push(out_s)
     if lit
@@ -205,6 +208,8 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(71, [out_mat, 30, 4])
     m.op(71, [out_color, 30, 5])
     m.op(71, [out_dir, 30, 6])
+    m.op(71, [in_tint, 30, 15])
+    m.op(71, [out_tint, 30, 7])
     for flat in [out_mat, out_color, out_dir]
         m.op(71, [flat, 14])
     if shadows
@@ -254,6 +259,8 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(59, [out_v4_t, out_mat, 3])
     m.op(59, [out_v4_t, out_color, 3])
     m.op(59, [out_v3_t, out_dir, 3])
+    m.op(59, [in_v3, in_tint, 1])
+    m.op(59, [out_v3_t, out_tint, 3])
     if shadows
         m.op(59, [out_v4_t, out_s, 3])
     if lit
@@ -311,6 +318,7 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(62, [out_n, sum])
     m.op(62, [out_dir, emit(mut m, 80, b.v3, toward)])
     m.op(62, [out_color, given[7]])
+    m.op(62, [out_tint, emit(mut m, 61, b.v3, [in_tint])])
     m.op(62, [out_mat, given[8]])
     m.op(62, [out_uv, emit(mut m, 61, v2, [in_uv])])
     if shadows
@@ -383,8 +391,9 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     in_front := m.id()
     in_color := m.id()
     in_dir := m.id()
+    in_tint := m.id()
     flat_v4 := m.id()
-    mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv, in_color, in_dir]
+    mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv, in_color, in_dir, in_tint]
     if shadows
         entry_args.push(in_s)
     if lit
@@ -401,6 +410,7 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     m.op(71, [in_dir, 30, 6])
     m.op(71, [in_color, 14])
     m.op(71, [in_dir, 14])
+    m.op(71, [in_tint, 30, 7])
     m.op(71, [picture, 34, 0])
     m.op(71, [picture, 33, 0])
     if shadows
@@ -447,6 +457,7 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     m.op(32, [flat_v4, 1, b.v4])
     m.op(59, [flat_v4, in_color, 1])
     m.op(59, [in_v3, in_dir, 1])
+    m.op(59, [in_v3, in_tint, 1])
     m.op(59, [out_v4_t, out_c, 3])
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
@@ -517,7 +528,8 @@ fn mesh_fragment(shadows bool, lit bool) List[int]
     texel := emit(mut m, 87, b.v4, [which, uv])
     plain := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
     seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
-    rgb := emit(mut m, 133, b.v3, [plain, seen])
+    own := emit(mut m, 61, b.v3, [in_tint])
+    rgb := emit(mut m, 133, b.v3, [emit(mut m, 133, b.v3, [plain, seen]), own])
     mut shaded := emit(mut m, 142, b.v3, [rgb, total])
     if lit
         shaded = lamp_light(

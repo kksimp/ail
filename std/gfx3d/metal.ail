@@ -51,8 +51,9 @@ SHADERS := """
     struct Bent \{ float4 at; float3 n; };
     struct Lamp \{ float4 at; float4 color; };
     struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world;
-               float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; };
-    static V placed(device const Inst& d, constant Frame& f, float4 p, float3 local, float2 uv) \{
+               float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; float3 tint; };
+    static V placed(device const Inst& d, constant Frame& f, float4 p, float3 local, float2 uv,
+                    float3 tint) \{
         float4 world = d.model * p;
         V o;
         o.pos = f.vp * world;
@@ -63,6 +64,7 @@ SHADERS := """
         o.mat = d.mat;
         o.color = d.color;
         o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
+        o.tint = tint;
         return o;
     }
     // Where a vertex's four joints take it, each times its weight (std.gfx3d.26).
@@ -86,9 +88,11 @@ SHADERS := """
                     device const uint* idx [[buffer(2)]],
                     constant Frame& f [[buffer(3)]],
                     device const packed_float2* uv [[buffer(4)]],
-                    device const Inst* inst [[buffer(5)]]) \{
+                    device const Inst* inst [[buffer(5)]],
+                    device const packed_float3* tints [[buffer(8)]]) \{
         uint i = idx[vid];
-        return placed(inst[iid], f, float4(float3(p[i]), 1.0), float3(n[i]), float2(uv[i]));
+        return placed(inst[iid], f, float4(float3(p[i]), 1.0), float3(n[i]), float2(uv[i]),
+                      float3(tints[i]));
     }
     vertex V mesh_bent_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                          device const packed_float3* p [[buffer(0)]],
@@ -98,10 +102,11 @@ SHADERS := """
                          device const packed_float2* uv [[buffer(4)]],
                          device const Inst* inst [[buffer(5)]],
                          device const Skin* skin [[buffer(6)]],
-                         device const float4x4* bones [[buffer(7)]]) \{
+                         device const float4x4* bones [[buffer(7)]],
+                         device const packed_float3* tints [[buffer(8)]]) \{
         uint i = idx[vid];
         Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(n[i]));
-        return placed(inst[iid], f, b.at, b.n, float2(uv[i]));
+        return placed(inst[iid], f, b.at, b.n, float2(uv[i]), float3(tints[i]));
     }
     vertex float4 map_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                         device const packed_float3* p [[buffer(0)]],
@@ -237,7 +242,7 @@ SHADERS := """
                 if (h > 0.0) mirrored += float3(shine * share * strength * pow(h, gloss));
             }
         }
-        float3 base = in.color.rgb * sampled.rgb;
+        float3 base = in.color.rgb * sampled.rgb * in.tint;
         // After every sample: a discarded pixel takes no part in derivatives.
         if (sampled.a < cut) discard_fragment();
         float3 done = saturate(base * (lit + added) + mirrored);
@@ -273,6 +278,7 @@ struct Loaded
     ## `Mesh.joint_count`; above 0, `skin` holds each vertex's joints and weights.
     joints int
     skin int
+    colors int
 
 ## The device, the pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
@@ -717,6 +723,13 @@ fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
     Loaded(
         joints: joints,
         skin: skin,
+        colors: float_buffer(
+            device,
+            if mesh.colors.len() == mesh.positions.len() then mesh.colors else [
+                1.0
+                for _ in 0..limit * 3
+            ],
+        ),
         low: low,
         high: high,
         positions: float_buffer(device, mesh.positions),
@@ -737,7 +750,7 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
     if handle < 0 or handle >= self.loaded.len()
         return
     old := self.loaded[handle]
-    for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin]
+    for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
         if buffer != 0
             msg0(buffer, "release")
     self.loaded[handle] = buffers_of(self.device, mesh)
@@ -1146,6 +1159,7 @@ fn Metal.run(
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.indices, 0, 2)
             msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
             msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.uvs, 0, 4)
+            msg3(enc, "setVertexBuffer:offset:atIndex:", mesh.colors, 0, 8)
             msg3(
                 enc,
                 "setVertexBuffer:offset:atIndex:",

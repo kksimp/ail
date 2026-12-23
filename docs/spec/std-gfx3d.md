@@ -224,6 +224,12 @@ from the camera's eye, across the light, with what casts into it: shadows stay
 sharp in a large world, and beyond the square things are lit. A camera without
 an eye ignores it. *(ADR 1692)*
 
+**std.gfx3d.28** — `Mesh.colors` holds red, green and blue, 0 to 1, for every
+vertex, blended across each triangle and multiplying the instance's color and
+texture; a mesh without it is white. `model.glb` reads `COLOR_0` into it,
+turned from linear light to screen colors like a material's color; its alpha is
+not read. *(ADR 1692)*
+
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
@@ -422,6 +428,17 @@ fn main()
     scene := gfx3d.Scene(camera: cam, items: [land], light: light, background: 0)
     order := scene.draw_order()
     print(scene.plan(order, order).map.len())
+```
+
+```ail rules=std.gfx3d.28
+use std.gfx3d
+
+fn main()
+    mut roof := gfx3d.box(2.0, 1.0, 2.0)
+    for i in 0..roof.vertex_count()
+        shade := if roof.positions[i * 3 + 1] > 0.0 then 1.0 else 0.6
+        roof.colors.extend([shade, shade, shade])
+    print(roof.colors.len() == roof.positions.len())
 ```
 
 ```ail rules=std.gfx3d.21,std.gfx3d.22
